@@ -43,9 +43,11 @@
 #include "common/platform/platform_services.h"
 #include "common/provider/provider_profile_constants.h"
 #include "common/runtime/acp/acp_protocol_methods.h"
+#include "common/runtime/acp/acp_session_internal.h"
 #include "common/runtime/acp/acp_session_runtime.h"
 #include "common/runtime/acp/acp_control_capability_retention.h"
 #include "common/runtime/app_time.h"
+#include "common/security/command_rules.h"
 #include "common/security/command_safety.h"
 #include "common/utils/env_utils.h"
 #include "common/utils/hash_utils.h"
@@ -430,6 +432,29 @@ namespace uam
 			return method == "worktree_status" || method == "memory_search";
 		}
 
+		/// <summary>Tools marked with the standard MCP readOnlyHint: they change no workspace, chat, run or goal state
+		/// (only audit and pending-request bookkeeping; user_question reads the user's answer, notify marks this chat
+		/// for attention, HTML views add a display card to this chat's own transcript).</summary>
+		bool HasReadOnlyHint(std::string_view name)
+		{
+			return name == "agent_list" || name == "agent_status" || name == "agent_wait" || name == "skill_list" ||
+			    name == "skill_read" || name == "goal_get" || name == "user_question" || name == "usage_report" ||
+			    name == "notify" || IsBackgroundReadMethod(name) || IsHtmlViewMethod(name);
+		}
+
+		/// <summary>Tools a permission ask rule can hold for the user although they show no card of their own. The
+		/// stdio server watches these for a provider cancellation and waits for an answer once UAM marks one held.</summary>
+		bool RuleHoldableMethod(std::string_view name)
+		{
+			return name == "agent_delegate" || name == "agent_cancel" || name == "pr_watch" || name == "pr_unwatch" || name == "schedule";
+		}
+
+		/// <summary>Marker beside a request's reply: UAM holds the call for the user, so its caller waits like a card.</summary>
+		std::filesystem::path HeldMarkerPath(const std::filesystem::path& capability_directory, std::string_view request_id)
+		{
+			return capability_directory / "responses" / (std::string(request_id) + ".held");
+		}
+
 		std::size_t RequestLimit(std::string_view method)
 		{
 			return IsHtmlViewMethod(method) ? html_view::kMaxRequestBytes : kMaxRequestBytes;
@@ -546,6 +571,32 @@ namespace uam
 			           uam::approval_modes::kPlanApprovalMode &&
 			       uam::command_safety::ParseTier(chat.command_safety_tier) ==
 			           uam::command_safety::Tier::Yolo;
+		}
+
+		/// <summary>The user's permission rules for one UAM tool call. Every provider runs the uam-control tools without
+		/// a prompt of its own, so UAM applies the rules here instead, the same way on every provider. A UAM tool is an
+		/// "other tools" request. YOLO has no checks, and the read-only tools (readOnlyHint), which change nothing, are not
+		/// subject to rules, as a provider honouring the hint would not have asked about them either.</summary>
+		uam::command_rules::Decision ToolRuleDecision(const AppState& app, const UamControlCapability& capability, std::string_view method)
+		{
+			if (HasReadOnlyHint(method) || method.starts_with("_mcp_")) return {};
+			const ChatSession* chat = ChatDomainService().FindChatById(app, capability.session_chat_id);
+			if (chat == nullptr || uam::command_safety::ParseTier(chat->command_safety_tier) == uam::command_safety::Tier::Yolo) return {};
+			// A worktree chat runs in its worktree; rules for the source folder and the chat's own folder still apply.
+			const std::string workspace = uam::strings::NonEmptyOrFallback(chat->workspace_worktree_directory, chat->workspace_directory);
+			uam::command_rules::Context context;
+			context.category = uam::command_rules::Category::Other;
+			context.provider_id = capability.provider_id;
+			context.workspace = workspace;
+			context.source_workspace = chat->workspace_source_directory;
+			context.folder_workspace = chat->workspace_directory;
+			context.remote_commit_override = app.settings.permission_remote_commits_without_approval;
+			return uam::command_rules::Evaluate(app.settings.permission_command_rules, context);
+		}
+
+		bool AiReviewTier(const ChatSession& chat)
+		{
+			return uam::command_safety::ParseTier(chat.command_safety_tier) == uam::command_safety::Tier::AiReview;
 		}
 
 		bool OutstandingRequest(const UamControlCapability& capability, std::string_view request_id)
@@ -1056,7 +1107,7 @@ namespace uam
 			                   {"agentGoalManagementEnabled", goal_creation_allowed}, {"lifecycleOwner", "uam"},
 			                   {"modelMayCreateOnly", goal_creation_allowed},
 			                   {"goalCreationPolicy", !goal_creation_allowed ? "disabled" :
-			                       mutations_allowed ? "yoloAutoApprove" : "userApproval"}},
+			                       mutations_allowed ? "yoloAutoApprove" : AiReviewTier(*chat) ? "aiReviewThenUser" : "userApproval"}},
 			        .reason = "Read current-chat goal state and immutable ceilings."};
 		}
 
@@ -1655,7 +1706,7 @@ namespace uam
 			    (!(*session)->pending_user_input.request_id_json.empty() ||
 			     !(*session)->pending_permission.request_id_json.empty()))
 				return {.error = "Finish the current provider question or permission request first."};
-			const std::string_view target_chat_id = pending.method == "goal_create" || pending.method == "chat_create" || pending.method == "secret_request"
+			const std::string_view target_chat_id = pending.method == "goal_create" || pending.method == "chat_create" || pending.method == "secret_request" || pending.rule_hold
 			    ? std::string_view(capability.chat_id) : std::string_view(capability.session_chat_id);
 			if (std::ranges::any_of(app.uam_control_capabilities, [&](const UamControlCapability& value) {
 				    return value.pending_approval.has_value() && ApprovalChatId(value) == target_chat_id;
@@ -1673,9 +1724,49 @@ namespace uam
 			return {.deferred = true};
 		}
 
+		/// Test seam: replaces the isolated reviewer launch, so tests never start a provider process.
+		UamControlService::ToolReviewStarter& ToolReviewStarterOverride()
+		{
+			static UamControlService::ToolReviewStarter starter;
+			return starter;
+		}
+
+		/// <summary>AI Review's step after the rules for goal_create and chat_create: UAM's isolated reviewer judges the
+		/// queued request while its card stays hidden. Approve runs it, deny refuses it, and anything else (uncertain,
+		/// failed, AI review off, no reviewer) shows the card. The reviewer sees the arguments only as untrusted data.</summary>
+		void StartToolReview(AppState& app, UamControlCapability& capability)
+		{
+			UamControlCapability::PendingApproval& pending = *capability.pending_approval;
+			const bool chat_create = pending.method == "chat_create";
+			AcpPendingPermissionState request;
+			request.title = "UAM tool " + pending.method;
+			request.kind = "other";
+			request.provider_request_method = "tools/call";
+			request.provider_request_kind = "uam-control";
+			request.content = chat_create
+			    ? "Start one new top-level chat in the caller's workspace, in its own Git worktree and with the caller's permission level, and send it this task as its first prompt."
+			    : "Create one goal for the calling chat: UAM keeps prompting that chat toward the objective until the goal is met, stopped or out of budget.";
+			request.provider_input_json = (chat_create ? pending.chat_create_arguments : nlohmann::json{{"objective", pending.objective}}).dump();
+			auto review = std::make_shared<UamControlToolReview>();
+			std::string reason;
+			const UamControlService::ToolReviewStarter& starter = ToolReviewStarterOverride();
+			const bool started = starter ? starter(app, request, review->state, review->worker, &reason)
+			                             : acp_detail::StartIsolatedPermissionReview(app, request, review->state, review->worker, &reason);
+			if (started && review->state != nullptr) pending.review = std::move(review);
+			uam::diagnostics::Write("UAM " + pending.method + ": " + (pending.review ? std::string("AI review started") : "card shown: " + reason) +
+			                        " for chat " + capability.chat_id + ".");
+		}
+
+		ToolResult QueueApprovalAfterRules(AppState& app, UamControlCapability& capability, UamControlCapability::PendingApproval pending, bool review)
+		{
+			ToolResult queued = QueueApproval(app, capability, std::move(pending));
+			if (queued.deferred && review) StartToolReview(app, capability);
+			return queued;
+		}
+
 		ToolResult GoalCreateRequest(AppState& app, UamControlCapability& capability,
 		                             std::string_view request_id, const nlohmann::json& arguments,
-		                             int64_t)
+		                             bool review)
 		{
 			const ChatSession* chat = ChatDomainService().FindChatById(app, capability.chat_id);
 			if (!ControlEnabled(chat, capability, true))
@@ -1696,14 +1787,14 @@ namespace uam
 			})) return {.error = "Goal creation idempotency key was already used."};
 			if (GoalService::FindActiveGoal(app, capability.chat_id) != nullptr)
 				return {.error = "This chat already has an active goal."};
-			return QueueApproval(app, capability, {.request_id = std::string(request_id),
+			return QueueApprovalAfterRules(app, capability, {.request_id = std::string(request_id),
 			                                     .method = "goal_create", .objective = objective,
-			                                     .idempotency_key = key});
+			                                     .idempotency_key = key}, review);
 		}
 
 		ToolResult ChatCreateRequest(AppState& app, UamControlCapability& capability,
 		                             std::string_view request_id, const nlohmann::json& arguments,
-		                             int64_t)
+		                             bool review)
 		{
 			const ChatSession* caller = ChatDomainService().FindChatById(app, capability.chat_id);
 			if (std::string refusal = ChatCreateRefusal(app, capability, caller); !refusal.empty()) return {.error = std::move(refusal)};
@@ -1711,8 +1802,8 @@ namespace uam
 			// Refuse before asking the user when the token could not take a new chat; ChatCreate checks again on Allow.
 			if (ExistingChatCreate(app, *caller, ChatCreateKey(*caller, arguments)) == nullptr)
 				if (std::string refusal = AutomationApiService::StartedChatRefusal(app, *caller); !refusal.empty()) return {.error = std::move(refusal)};
-			return QueueApproval(app, capability, {.request_id = std::string(request_id), .method = "chat_create",
-			                                     .chat_create_arguments = arguments});
+			return QueueApprovalAfterRules(app, capability, {.request_id = std::string(request_id), .method = "chat_create",
+			                                     .chat_create_arguments = arguments}, review);
 		}
 
 		/// Capture only the original user message owned by this active structured turn.
@@ -1963,7 +2054,9 @@ namespace uam
 			ChatSession* chat = ChatDomainService().FindChatById(app, capability.chat_id);
 			if (!ControlEnabled(chat, capability, true))
 				return {.error = "Agent-goal management is disabled or the owning chat is unavailable."};
-			if (method != "agent_delegate" && IsMutation(method) && !MutationsAllowed(*chat))
+			// Delegation and cancelling the caller's own children need no approval in any mode: they act only on work this
+			// chat started, and a read-only agent is still refused cancellation. Goal creation reaches here only when it may run at once.
+			if (method != "agent_delegate" && method != "agent_cancel" && IsMutation(method) && !MutationsAllowed(*chat))
 				return {.error = "UAM Control mutations require the owning chat's YOLO permission mode and are forbidden in Plan mode; this request was rejected without changing state."};
 			if (method == "skill_list") return SkillList(app, capability, *chat);
 			if (method == "skill_read") return SkillRead(app, capability, *chat, arguments);
@@ -2372,6 +2465,9 @@ namespace uam
 			return true;
 		}
 
+		nlohmann::json RunTool(AppState& app, const std::string& capability_id, const std::string& request_id, const std::string& method,
+		                       const nlohmann::json& arguments, int64_t now_epoch_ms, bool defer_audit, bool rule_hold);
+
 		nlohmann::json HandleRequest(AppState& app, const std::string& capability_id,
 		                             const nlohmann::json& request, int64_t now_epoch_ms, bool defer_audit = false)
 		{
@@ -2480,6 +2576,39 @@ namespace uam
 				return reject("Control capability exceeded the bounded request rate.");
 			capability->request_times_epoch_ms.push_back(now_epoch_ms);
 
+			// The permission ladder below YOLO: the user's deny and ask rules come before any tool, card or reviewer.
+			const uam::command_rules::Decision rule = ToolRuleDecision(app, *capability, method);
+			if (rule.outcome == uam::command_rules::Outcome::Deny)
+			{
+				uam::diagnostics::Write("UAM control: permission rule " + uam::strings::SafeLine(rule.rule_id, 128, true) + " denied " + method +
+				                        " for chat " + capability->session_chat_id + ".");
+				return reject("A permission rule denies this UAM tool call, so it did not run. Do not retry it unless the user changes their rules.");
+			}
+			const bool rule_hold = rule.outcome == uam::command_rules::Outcome::AskUser;
+			if (rule_hold && RuleHoldableMethod(method))
+			{
+				// No card of its own: the ask rule shows one, and the tool runs only after the user's Allow.
+				ToolResult held = QueueApproval(app, *capability, {.request_id = request_id, .method = method, .rule_hold = true, .tool_arguments = arguments});
+				if (!held.deferred) return reject(std::move(held.error));
+				// Tells the caller's tool server to wait for the answer instead of its usual short budget.
+				(void)uam::io::WriteTextFile(HeldMarkerPath(capability->directory, request_id), "held");
+				uam::diagnostics::Write("UAM control: permission rule " + uam::strings::SafeLine(rule.rule_id, 128, true) + " holds " + method +
+				                        " for the user in chat " + capability->chat_id + ".");
+				return {{"pendingApproval", true}};
+			}
+			return RunTool(app, capability_id, request_id, method, arguments, now_epoch_ms, defer_audit, rule_hold);
+		}
+
+		/// <summary>Runs one admitted UAM tool request (after shape, authority, replay, rate and rule checks). A rule-held
+		/// tool also runs here, once the user allows it.</summary>
+		nlohmann::json RunTool(AppState& app, const std::string& capability_id, const std::string& request_id, const std::string& method,
+		                       const nlohmann::json& arguments, int64_t now_epoch_ms, bool defer_audit, bool rule_hold)
+		{
+			auto reject = [](std::string error) {
+				return nlohmann::json{{"ok", false}, {"error", std::move(error)}};
+			};
+			UamControlCapability* capability = FindCapability(app, capability_id);
+			if (capability == nullptr) return reject("Control capability is stale, expired, revoked, or outside its provider session.");
 			// A delegation retried in the same turn whose first reply was never collected gets that reply again instead of a second child.
 			// Removing the uncollected reply is the proof: a caller that read it has already removed it.
 			const AcpSessionState* delegate_session = method == "agent_delegate" ? WaitSession(app, *capability) : nullptr;
@@ -2494,8 +2623,11 @@ namespace uam
 
 			const ChatSession* before_chat = ChatDomainService().FindChatById(app, capability->chat_id);
 			const std::optional<ChatSession> rollback = before_chat == nullptr || method == "agent_wait" || ReadOnlyTool(method) ? std::nullopt : std::optional<ChatSession>{*before_chat};
+			// Below YOLO these wait for the user's card. Under AI Review UAM's reviewer answers first, unless an ask rule
+			// matched: then the card shows at once. (YOLO evaluates no rules, so rule_hold is only ever set below it.)
 			const bool needs_approval = (method == "goal_create" || method == "chat_create") && before_chat != nullptr &&
 			    !MutationsAllowed(*before_chat);
+			const bool review = needs_approval && !rule_hold && AiReviewTier(*before_chat);
 			ToolResult result = method == "html_view_preview"
 			                        ? HtmlViewPreview(arguments)
 			                        : method == "html_view_publish"
@@ -2509,8 +2641,8 @@ namespace uam
 			                        : method == "secret_request"
 			                            ? SecretRequest(app, *capability, request_id, arguments)
 			                        : needs_approval
-			                            ? (method == "goal_create" ? GoalCreateRequest(app, *capability, request_id, arguments, now_epoch_ms)
-			                                                       : ChatCreateRequest(app, *capability, request_id, arguments, now_epoch_ms))
+			                            ? (method == "goal_create" ? GoalCreateRequest(app, *capability, request_id, arguments, review)
+			                                                       : ChatCreateRequest(app, *capability, request_id, arguments, review))
 			                        : method == "chat_create"
 			                            ? ChatCreate(app, *capability, request_id, arguments)
 			                            : ExecuteTool(app, *capability, request_id, method, arguments);
@@ -2611,7 +2743,7 @@ namespace uam
 			    "goal_create", {{"objective", {{"type", "string"}}},
 			                    {"idempotencyKey", {{"type", "string"}}}},
 			    {"objective", "idempotencyKey"});
-			goal_create["description"] = "Create one bounded UAM goal. In Plan mode this is unavailable; in YOLO mode it runs immediately; otherwise it waits for the user's approval in UAM. Do not retry after denial or timeout.";
+			goal_create["description"] = "Create one bounded UAM goal. In Plan mode this is unavailable; in YOLO mode it runs immediately; in AI Review mode UAM's reviewer may approve or deny it first; otherwise it waits for the user's approval in UAM. Do not retry after denial or timeout.";
 			nlohmann::json user_question = ToolSchema(
 			    "user_question", { {"question", {{"type", "string"}}},
 			                       {"options", {{"type", "array"}, {"items", {{"type", "string"}}}, {"maxItems", 3}}} },
@@ -2634,7 +2766,7 @@ namespace uam
 			nlohmann::json agent_status = ToolSchema("agent_status", {{"runId", {{"type", "string"}}}}, {"runId"});
 			agent_status["description"] = "Read the current status and, once finished, the bounded result of one child run this chat started. Returns at once; use agent_wait to wait.";
 			nlohmann::json agent_cancel = MutationToolSchema("agent_cancel", {{"runId", {{"type", "string"}}}}, {"runId"});
-			agent_cancel["description"] = "Cancel one child run this chat started. Requires this chat's YOLO permission mode; refused in Plan mode.";
+			agent_cancel["description"] = "Cancel one child run this chat started, with everything it started. Like agent_delegate it needs no approval; refused to read-only agents.";
 			nlohmann::json goal_get = ToolSchema("goal_get");
 			goal_get["description"] = "Read this chat's current goal: objective, status, progress, budget, and whether goal creation is allowed.";
 			nlohmann::json worktree_status = ToolSchema("worktree_status");
@@ -2648,7 +2780,7 @@ namespace uam
 			agent_delegate["description"] = "Start one permitted agent using optional providerId, modelId and reasoningEffort from agent_list providerTargets. Omit reasoningEffort to keep normal inheritance, or use an empty string for provider Default. Unsupported explicit efforts are refused. Omitting providerId inherits the parent provider; switching provider without modelId uses the target provider's default. CLI availability does not verify login. resultDelivery reports cooperative-only, automatic-pending or held. An accepted direct-root delegation may deliver bounded child results after a normal turn end on the SAME still-live local Codex session; it never restarts a parent or replays uncertain input.";
 			nlohmann::json chat_create = MutationToolSchema("chat_create", {{"task", {{"type", "string"}, {"description", "First prompt for the new chat."}}},
 			    {"providerId", {{"type", "string"}}}, {"modelId", {{"type", "string"}}}, {"title", {{"type", "string"}}}}, {"task"});
-			chat_create["description"] = "Start one separate top-level UAM chat in this chat's workspace and execution host and send task as its first prompt. Optional providerId and modelId come from agent_list providerTargets; omitted values inherit this chat's provider and model. The new chat copies this chat's permission modes, so it is never more permissive, and always gets its own Git worktree; UAM refuses when Git automatic worktrees are off or the workspace cannot be isolated. In YOLO it starts immediately; otherwise it waits for the user's approval in UAM. Unavailable in Plan mode, to read-only agents and to subagents. At most 2 per turn and 8 per chat; a chat started this way cannot start others. Retrying identical arguments returns the same chat. The reply arrives after the first prompt is sent; if it cannot be sent the empty chat is removed and an error is returned.";
+			chat_create["description"] = "Start one separate top-level UAM chat in this chat's workspace and execution host and send task as its first prompt. Optional providerId and modelId come from agent_list providerTargets; omitted values inherit this chat's provider and model. The new chat copies this chat's permission modes, so it is never more permissive, and always gets its own Git worktree; UAM refuses when Git automatic worktrees are off or the workspace cannot be isolated. In YOLO it starts immediately; in AI Review UAM's reviewer may approve or deny it first; otherwise it waits for the user's approval in UAM. Unavailable in Plan mode, to read-only agents and to subagents. At most 2 per turn and 8 per chat; a chat started this way cannot start others. Retrying identical arguments returns the same chat. The reply arrives after the first prompt is sent; if it cannot be sent the empty chat is removed and an error is returned.";
 			const nlohmann::json pull_request_properties = {
 			    {"url", {{"type", "string"}, {"description", "github.com pull request link. Use this, or repository with number."}}},
 			    {"repository", {{"type", "string"}, {"description", "owner/name on github.com."}}},
@@ -2703,12 +2835,7 @@ namespace uam
 			// the user's answer). The server still enforces every ceiling.
 			for (nlohmann::json& tool : tools)
 			{
-				const std::string name = tool.value("name", "");
-				if (name == "agent_list" || name == "agent_status" || name == "agent_wait" || name == "skill_list" ||
-				    name == "skill_read" || name == "goal_get" || name == "user_question" || name == "usage_report" ||
-				    name == "notify" || // Only marks this chat for the user's attention.
-				    IsBackgroundReadMethod(name) || IsHtmlViewMethod(name)) // HTML views only add a display card to this chat's own transcript.
-					tool["annotations"] = {{"readOnlyHint", true}};
+				if (HasReadOnlyHint(tool.value("name", ""))) tool["annotations"] = {{"readOnlyHint", true}};
 			}
 			return tools;
 		}
@@ -2803,7 +2930,7 @@ namespace uam
 		{
 			if (budget_expired_out != nullptr) *budget_expired_out = false;
 			const bool wait_method = method == "agent_wait";
-			const bool card_method = IsCardMethod(method);
+			bool card_method = IsCardMethod(method);
 			const bool cancel_receipt = method == "_mcp_cancel_request";
 			const auto deadline = std::chrono::steady_clock::now() +
 			    std::chrono::milliseconds(wait_method ? 100000 : cancel_receipt ? 2000 : 0);
@@ -2837,6 +2964,7 @@ namespace uam
 			const std::filesystem::path request_path = capability / "requests" / (id + ".json");
 			if (request_text.size() > RequestLimit(method) || !uam::io::WriteTextFile(request_path, request_text)) return std::nullopt;
 			const std::filesystem::path response_path = capability / "responses" / (id + ".json");
+			const std::filesystem::path held_path = HeldMarkerPath(capability, id);
 			// Measured on the clock, not in polls: a poll's 25 ms sleep can stretch several times over on a loaded or
 			// timer-throttled machine, and the caller's wait must not stretch with it. HTML views wait for their bounded runtime check.
 			auto budget_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(IsHtmlViewMethod(method) || IsBackgroundReadMethod(method) ? 20 : 10);
@@ -2845,6 +2973,8 @@ namespace uam
 			while (!cancel.stop_requested())
 			{
 				if (aborted()) break;
+				// A permission ask rule turned this call into a card: wait for the user's answer like any other card.
+				if (!card_method && RuleHoldableMethod(method) && uam::paths::PathExistsNoThrow(held_path)) card_method = true;
 				if (wait_method || cancel_receipt)
 				{
 					if (std::chrono::steady_clock::now() >= deadline) break;
@@ -2875,6 +3005,7 @@ namespace uam
 					if (uam::io::TryReadTextFile(response_path, text) && text.size() == *size)
 					{
 						uam::paths::RemoveFileNoThrow(response_path);
+						(void)uam::paths::RemoveFileNoThrow(held_path);
 						const nlohmann::json response = nlohmann::json::parse(text, nullptr, false);
 						if (!response.is_object() || !response.contains("ok") || !response["ok"].is_boolean()) return std::nullopt;
 						if (response["ok"].get<bool>() ? !response.contains("result") :
@@ -2893,6 +3024,7 @@ namespace uam
 			// An abandoned card the manager has not claimed yet is withdrawn here, so it can never be shown after its
 			// caller's cancellation was processed. A claimed one is declined by that cancellation.
 			if (card_method) (void)uam::paths::RemoveFileNoThrow(request_path);
+			(void)uam::paths::RemoveFileNoThrow(held_path);
 			if (budget_expired_out != nullptr) *budget_expired_out = timeout_reply.has_value();
 			return timeout_reply;
 		}
@@ -3020,7 +3152,8 @@ namespace uam
 					// Waits, cards and background reads can outlast the provider's interest: they watch the input for a
 					// cancellation or its end. A background read whose budget runs out is cancelled too, so its result is dropped.
 					const bool read_call = IsBackgroundReadMethod(name);
-					const bool wait_call = name == "agent_wait" || IsCardMethod(name) || read_call;
+					// A rule-holdable call may become a card (HeldMarkerPath), so it watches for cancellation too.
+					const bool wait_call = name == "agent_wait" || IsCardMethod(name) || RuleHoldableMethod(name) || read_call;
 					if (resumed && !connection_recorded) record_connection();
 					if (wait_call) input.BeginWait(id);
 					std::string wait_request_id;
@@ -3241,7 +3374,11 @@ namespace uam
 		session.chat_id = chat.id;
 		session.provider_id = chat.provider_id;
 		session.active_uam_agent_id = selected->id;
-		session.active_uam_agent_workspace_access = selected->workspace_access;
+		// A managed child runs under its run's narrowed access, never wider than the agent file allows: a child narrowed
+		// to read-only (a read-only parent or Plan) keeps that ceiling in CLI View. A missing run counts as read-only.
+		const AgentRun* run = chat.agent_run_id.empty() ? nullptr : FindRun(app, chat.agent_run_id);
+		session.active_uam_agent_workspace_access = chat.agent_run_id.empty() ? selected->workspace_access
+		    : run != nullptr && run->effective_workspace_access == "write" && selected->workspace_access == "write" ? "write" : "read";
 		session.active_uam_agent_skills = selected->skills;
 		session.active_uam_agent_delegates = selected->delegates;
 		nlohmann::json request = {{"params", {{"mcpServers", nlohmann::json::array()}}}};
@@ -3312,10 +3449,28 @@ namespace uam
 		const int64_t now = uam::time::SystemEpochMillisecondsNow();
 		for (const UamControlCapability& capability : app.uam_control_capabilities)
 		{
-			if (!capability.pending_approval.has_value() || ApprovalChatId(capability) != chat_id ||
+			// While UAM's AI reviewer judges a request its card stays hidden; it shows only if the reviewer gives no verdict.
+			if (!capability.pending_approval.has_value() || capability.pending_approval->review != nullptr || ApprovalChatId(capability) != chat_id ||
 			    !HasAuthority(app, capability, now) || !ComputerUseApprovalCurrent(app, capability)) continue;
 			const ChatSession* chat = ChatDomainService().FindChatById(app, std::string(chat_id));
 			if (chat == nullptr) continue;
+			if (capability.pending_approval->rule_hold)
+			{
+				AcpPendingUserInputState input;
+				input.request_id_json = ApprovalRequestId(capability);
+				input.status = "pending";
+				input.attention_kind = "question";
+				AcpUserInputQuestionState question;
+				question.id = "uamTool";
+				question.header = "UAM tool";
+				question.question = "Allow " + uam::strings::SafeLine(capability.provider_id, 64, true) +
+				                   (capability.session_chat_id == capability.chat_id ? std::string{} : std::string(" (a subagent)")) + " in " +
+				                   uam::strings::SafeLine(chat->title, 120, true) + " to use the UAM tool " + capability.pending_approval->method +
+				                   "? A permission rule asks before this tool runs.";
+				question.options = {{"Allow", "Run this tool call once."}, {"Deny", "Do not run it."}};
+				input.questions.push_back(std::move(question));
+				return input;
+			}
 			if (capability.pending_approval->method == "secret_request")
 				return SecretRequestService::Projection(app, capability, ApprovalRequestId(capability));
 			AcpPendingUserInputState input;
@@ -3394,6 +3549,31 @@ namespace uam
 				return fail("This computer-use approval no longer belongs to the active user turn.");
 			}
 			if (!authority_current) return fail("This UAM request is no longer active in this chat.");
+			if (capability.pending_approval->review != nullptr) return fail("UAM's AI reviewer is still checking this request.");
+			if (capability.pending_approval->rule_hold)
+			{
+				const auto answer = answers.find("uamTool");
+				if (answers.size() != 1 || answer == answers.end() || answer->second.size() != 1 ||
+				    (answer->second.front() != "Allow" && answer->second.front() != "Deny"))
+					return fail("Choose Allow or Deny for this UAM request.");
+				const UamControlCapability::PendingApproval pending = *capability.pending_approval;
+				if (answer->second.front() == "Deny")
+				{
+					const ToolResult denied{.error = "The user denied this UAM tool call. Do not retry it without a new user request."};
+					(void)AppendAuditAndSave(app, capability, pending.request_id, pending.method, denied);
+					if (!WriteResponse(capability.directory, pending.request_id, {{"ok", false}, {"error", denied.error}}))
+						return fail("UAM decision could not be delivered. Try again.");
+					capability.pending_approval.reset();
+					return true;
+				}
+				// Allowed once: the tool runs now through the ordinary path, with its own refusals, audit and reply.
+				const std::string capability_id = capability.id;
+				const std::filesystem::path directory = capability.directory;
+				capability.pending_approval.reset();
+				const nlohmann::json response = RunTool(app, capability_id, pending.request_id, pending.method, pending.tool_arguments, now, false, false);
+				if (response.contains("ok")) (void)WriteResponse(directory, pending.request_id, response);
+				return true;
+			}
 			if (capability.pending_approval->method == "secret_request")
 			{
 				// Only the Plan-mode Allow once and Deny travel this generic path; the value has its own route.
@@ -3594,10 +3774,66 @@ namespace uam
 		return ProcessPendingRequests(app, {});
 	}
 
+	void UamControlService::SetToolReviewStarterForTests(ToolReviewStarter starter)
+	{
+		ToolReviewStarterOverride() = std::move(starter);
+	}
+
+	bool UamControlService::FinishToolReviews(AppState& app)
+	{
+		bool changed = false;
+		for (std::size_t index = 0; index < app.uam_control_capabilities.size(); ++index)
+		{
+			UamControlCapability& capability = app.uam_control_capabilities[index];
+			if (!capability.pending_approval.has_value() || capability.pending_approval->review == nullptr ||
+			    capability.pending_approval->review->state == nullptr || !capability.pending_approval->review->state->completed) continue;
+			// Taking the review shows the card unless a verdict below answers the request; the finished worker is joined here.
+			const std::shared_ptr<UamControlToolReview> review = std::move(capability.pending_approval->review);
+			capability.pending_approval->review.reset();
+			changed = true;
+			const std::string method = capability.pending_approval->method;
+			const std::string request_id = capability.pending_approval->request_id;
+			const std::optional<acp_detail::PermissionReviewDecision> decision = acp_detail::IsolatedPermissionReviewDecision(*review->state);
+			// A rule added or changed while the reviewer ran decides instead of its verdict.
+			const uam::command_rules::Decision rule = ToolRuleDecision(app, capability, method);
+			if (rule.outcome == uam::command_rules::Outcome::Deny)
+			{
+				const ToolResult denied{.error = "A permission rule denies this UAM tool call, so it did not run. Do not retry it unless the user changes their rules."};
+				(void)AppendAuditAndSave(app, capability, request_id, method, denied);
+				(void)WriteResponse(capability.directory, request_id, {{"ok", false}, {"error", denied.error}});
+				capability.pending_approval.reset();
+				continue;
+			}
+			if (rule.outcome == uam::command_rules::Outcome::AskUser || !decision.has_value() || decision->decision == "uncertain")
+			{
+				uam::diagnostics::Write("UAM " + method + ": " + (rule.outcome == uam::command_rules::Outcome::AskUser ? std::string("a permission rule now asks")
+				                        : decision.has_value() ? std::string("AI review was uncertain") : std::string("AI review gave no valid decision")) +
+				                        "; card shown for chat " + capability.chat_id + ".");
+				continue;
+			}
+			if (decision->decision == "approve")
+			{
+				uam::diagnostics::Write("UAM " + method + ": AI review approved the request for chat " + capability.chat_id + ".");
+				std::string error;
+				const std::string chat_id(ApprovalChatId(capability));
+				// The same path as the user's Allow, with every check it makes; a refusal there is the tool's reply.
+				if (!ResolveApproval(app, chat_id, ApprovalRequestId(capability), {{method == "chat_create" ? "chatCreate" : "goalCreate", {"Allow"}}}, &error))
+					uam::diagnostics::Write("UAM " + method + ": the approved request could not run (" + uam::strings::SafeLine(error, 200, true) + ").");
+				continue;
+			}
+			uam::diagnostics::Write("UAM " + method + ": AI review denied the request for chat " + capability.chat_id + ".");
+			const ToolResult denied{.error = "UAM's AI reviewer denied this request (" + decision->reason + "). Do not retry it without a new user request."};
+			(void)AppendAuditAndSave(app, capability, request_id, method, denied);
+			(void)WriteResponse(capability.directory, request_id, {{"ok", false}, {"error", denied.error}});
+			capability.pending_approval.reset();
+		}
+		return changed;
+	}
+
 	bool UamControlService::ProcessPendingRequests(AppState& app,
 	    const std::function<bool(io::AtomicWriteStage)>& response_write_hook)
 	{
-		bool changed = false;
+		bool changed = FinishToolReviews(app);
 		const int64_t now = uam::time::SystemEpochMillisecondsNow();
 		const auto steady_now = std::chrono::steady_clock::now();
 		// ponytail: per-capability budget, so one agent's bad files never delay another's requests; total work

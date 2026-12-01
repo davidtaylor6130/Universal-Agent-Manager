@@ -921,6 +921,40 @@ void AdvanceAcpPermissionQueue(AppState& app, AcpSessionState& session, const Ch
 	(void)TryAutoApprovePendingPermission(app, session, chat, error_out);
 }
 
+bool StartIsolatedPermissionReview(AppState& app, const AcpPendingPermissionState& request, std::shared_ptr<AsyncProcessTaskState>& state,
+                                   std::unique_ptr<std::jthread>& worker, std::string* reason_out)
+{
+	const auto refuse = [&](std::string reason)
+	{
+		if (reason_out != nullptr) *reason_out = std::move(reason);
+		return false;
+	};
+	if (!app.settings.permission_ai_review_enabled) return refuse("AI review is off; no rule decided this request, so it waits for you.");
+	const std::string prompt = BuildPermissionReviewPrompt(request);
+	if (prompt.empty()) return refuse("AI Review could not read the complete request. Review it manually.");
+	if (uam::sensitive::LooksSensitiveText(prompt)) return refuse("AI Review left this request for the user because its content looked sensitive.");
+	const std::string provider_id = uam::provider_ids::NormalizeCliProviderAliasOrSelf(app.settings.permission_reviewer_provider_id);
+	const ProviderProfile* provider = ProviderProfileStore::FindById(app.provider_profiles, provider_id);
+	if (provider == nullptr || !ProviderRuntime::IsRuntimeEnabled(*provider))
+		return refuse("AI Review left this request for the user because no available reviewer provider is configured.");
+	ProviderWorkerInvocation invocation = BuildProviderWorkerInvocation(app, *provider, app.settings, prompt, app.settings.permission_reviewer_model_id, ProviderWorkerPathMode::BasePath);
+	if (invocation.Empty()) return refuse("AI Review left this request for the user because the isolated reviewer could not start.");
+	state = std::make_shared<AsyncProcessTaskState>();
+	state->launch_time = std::chrono::steady_clock::now();
+	state->provider_id = provider->id;
+	worker = std::make_unique<std::jthread>([state, invocation = std::move(invocation)](std::stop_token stop_token) {
+		state->result = ExecuteProviderWorkerInvocation(invocation, uam::paths::CurrentPathOrDot(), kPermissionReviewTimeoutMs, stop_token);
+		state->completed = true;
+	});
+	return true;
+}
+
+std::optional<PermissionReviewDecision> IsolatedPermissionReviewDecision(const AsyncProcessTaskState& state)
+{
+	if (!state.completed || !state.result.ok || state.result.output_truncated) return std::nullopt;
+	return ParsePermissionReviewWorkerOutput(state.provider_id, state.result.output);
+}
+
 void StopPermissionReviewTasks(AppState& app, std::string_view chat_id, std::string_view request_id_json)
 {
 	for (auto it = app.permission_review_tasks.begin(); it != app.permission_review_tasks.end();)

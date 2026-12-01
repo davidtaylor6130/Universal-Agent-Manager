@@ -7,9 +7,11 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace uam::io { enum class AtomicWriteStage; }
@@ -72,6 +74,13 @@ namespace uam
 		/// <summary>Sends a chat_create first prompt; production uses the ordinary structured send.</summary>
 		using ChatCreateSender = std::function<bool(AppState&, const std::string&, const std::string&, std::string*)>;
 		static void FlushChatCreateLaunchesForTests(AppState& app, const ChatCreateSender& send);
+		/// <summary>Starts UAM's AI reviewer for a goal_create or chat_create request under AI Review; production uses
+		/// the isolated provider reviewer. False, with the reason, when no review can run.</summary>
+		using ToolReviewStarter = std::function<bool(AppState&, const AcpPendingPermissionState&, std::shared_ptr<AsyncProcessTaskState>&,
+		                                             std::unique_ptr<std::jthread>&, std::string*)>;
+		static void SetToolReviewStarterForTests(ToolReviewStarter starter);
+		/// <summary>Applies finished AI reviews of UAM tool requests (also run by ProcessPendingRequests).</summary>
+		static bool FinishToolReviews(AppState& app);
 		/// <summary>Why a new chat could not get its own worktree; empty when it can.</summary>
 		static std::string ChatWorktreeIsolationRefusal(const AppState& app, const ChatSession& chat);
 	};

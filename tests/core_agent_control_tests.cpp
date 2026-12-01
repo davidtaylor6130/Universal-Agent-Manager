@@ -1331,6 +1331,8 @@ UAM_TEST(UamControlComputerUseRequiresVisibleGuiApproval)
 	chat.id = "chat-computer-use-approval";
 	chat.uam_control_enabled = true;
 	chat.execution_host_id = "local";
+	// David's exception to "YOLO has no checks": Computer Use still waits for the user's card on YOLO.
+	chat.command_safety_tier = "yolo";
 	const std::string chat_id = chat.id;
 	chat.messages.push_back(Message{MessageRole::User, "Open Safari for my task."});
 	chat.messages.back().created_at = "owned-user-turn";
@@ -1812,6 +1814,56 @@ UAM_TEST(UamControlListsOnlyToolsTheSessionCanUse)
 	for (const std::string name : {"agent_wait", "html_view_preview", "html_view_publish"})
 		UAM_ASSERT(!uam::ranges::Contains(cli_tools, name));
 	UAM_ASSERT(uam::ranges::Contains(cli_tools, "user_question"));
+	uam::UamControlService::Shutdown(app);
+}
+
+UAM_TEST(UamControlCliViewKeepsAManagedChildsNarrowedAccess)
+{
+	TempDir temp("uam-control-cli-child-access");
+	uam::AppState app;
+	app.data_root = temp.root;
+	ChatSession root = ChatDomainService().CreateNewChat("", "opencode-cli");
+	root.id = "chat-cli-root";
+	root.uam_control_enabled = true;
+	root.execution_host_id = "local";
+	root.approval_mode = "default";
+	root.uam_agent_id = "build";
+	ChatSession child = root;
+	child.id = "chat-cli-child";
+	child.agent_run_id = "run-cli-child";
+	app.chats = {root, child};
+	AgentRun run;
+	run.id = child.agent_run_id;
+	run.root_chat_id = root.id;
+	run.transcript_chat_id = child.id;
+	run.agent_id = "build";
+	run.provider_id = "opencode-cli";
+	run.effective_workspace_access = "read"; // Narrowed by a read-only parent, although build itself may write.
+	run.status = "running";
+	app.agent_runs.push_back(run);
+	std::string error;
+	UAM_ASSERT(uam::UamControlService::Initialize(app, &error));
+	const auto hidden_for_child = [&]() {
+		app.cli_terminals.push_back(std::make_unique<uam::CliTerminalState>());
+		nlohmann::json server;
+		UAM_ASSERT(uam::UamControlService::PrepareTerminalMcpServer(app, *app.cli_terminals.back(), app.chats.back(), server, error));
+		UAM_ASSERT(app.cli_terminals.back()->uam_control_session != nullptr);
+		return std::pair{uam::UamControlService::HiddenToolsForTests(server), app.cli_terminals.back()->uam_control_session->active_uam_agent_workspace_access};
+	};
+	// The run's read-only access holds in CLI View: no secret_request, cancellation or goals.
+	auto [hidden, access] = hidden_for_child();
+	UAM_ASSERT_EQ(access, std::string("read"));
+	for (const std::string name : {"secret_request", "agent_cancel", "goal_create", "chat_create"})
+		UAM_ASSERT(hidden.find(name) != std::string::npos);
+	// A run with write access keeps it; a missing run counts as read-only.
+	app.agent_runs.front().effective_workspace_access = "write";
+	std::tie(hidden, access) = hidden_for_child();
+	UAM_ASSERT_EQ(access, std::string("write"));
+	UAM_ASSERT(hidden.find("secret_request") == std::string::npos);
+	app.agent_runs.clear();
+	app.chats.back().agent_run_id = "run-missing";
+	std::tie(hidden, access) = hidden_for_child();
+	UAM_ASSERT_EQ(access, std::string("read"));
 	uam::UamControlService::Shutdown(app);
 }
 
@@ -4066,13 +4118,21 @@ UAM_TEST(UamControlDelegationUsesCapabilityAndRunSnapshotsAcrossProviders)
 	              uam::AgentDefinitionService::ExecutionCapabilityForProvider(child_provider));
 	UAM_ASSERT_EQ(status["result"].value("definitionHash", ""), child->definition_hash);
 	UAM_ASSERT_EQ(status["result"].value("transcriptChatId", ""), child->transcript_chat_id);
+	// Cancelling an owned child needs no YOLO, like delegating it; only a read-only agent session is refused.
 	app.chats.front().command_safety_tier = "off";
+	app.acp_sessions.front()->active_uam_agent_workspace_access = "read";
 	const nlohmann::json rejected_cancel = uam::UamControlService::HandleRequestForTests(
 	    app, capability.id,
 	    {{"requestId", "cancel-rejected"}, {"method", "agent_cancel"},
 	     {"arguments", {{"runId", child_id}}}}, 1004);
 	UAM_ASSERT(!rejected_cancel.value("ok", true));
 	UAM_ASSERT(std::ranges::find(app.agent_runs, child_id, &AgentRun::id)->status != "cancelled");
+	app.acp_sessions.front()->active_uam_agent_workspace_access = "write";
+	const nlohmann::json cancelled = uam::UamControlService::HandleRequestForTests(
+	    app, capability.id,
+	    {{"requestId", "cancel-allowed"}, {"method", "agent_cancel"},
+	     {"arguments", {{"runId", child_id}}}}, 1005);
+	UAM_ASSERT(cancelled.value("ok", false));
 }
 
 UAM_TEST(AgentRunLedgerRecoversBackupAndInterruptsWithoutRelaunch)

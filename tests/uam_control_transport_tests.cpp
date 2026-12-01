@@ -1513,8 +1513,10 @@ UAM_TEST(UamControlPublicDelegationKeepsGoalCancelAndComputerUseGates)
 	{
 		ControlDelegationPermissionFixture fixture("default", "off", captured_read);
 		const auto id = fixture.Delegate(fixture.capability_id, "delegate-before-other-gates", "policy-worker");
-		UAM_ASSERT(!fixture.Call(fixture.capability_id, "cancel", "agent_cancel", {{"runId", id}}).value("ok", true));
-		UAM_ASSERT_EQ(fixture.Run(id).status, std::string("queued"));
+		// Cancelling its own child needs no YOLO, like delegating it; a read-only agent is still refused.
+		const auto cancel = fixture.Call(fixture.capability_id, "cancel", "agent_cancel", {{"runId", id}});
+		UAM_ASSERT_EQ(cancel.value("ok", false), !captured_read);
+		if (captured_read) UAM_ASSERT_EQ(fixture.Run(id).status, std::string("queued"));
 		const auto computer = fixture.Call(fixture.capability_id, "computer", "computer_use_request", {{"reason", "Private fixture request"}});
 		UAM_ASSERT(!computer.value("ok", true));
 		// A read-only session is never offered Computer Use, so the manager refuses it as unavailable.

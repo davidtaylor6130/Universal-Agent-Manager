@@ -518,6 +518,13 @@ namespace uam
 	struct ControlAuditSaveTicket;
 	struct RemoteOutputAckSaveTicket;
 
+	/// <summary>UAM's isolated AI reviewer judging one UAM tool request under AI Review; the card stays hidden meanwhile.</summary>
+	struct UamControlToolReview
+	{
+		std::shared_ptr<AsyncProcessTaskState> state;
+		std::unique_ptr<std::jthread> worker; // Stopped and joined when the request is answered or dropped.
+	};
+
 	struct UamControlCapability
 	{
 		struct PendingApproval
@@ -539,6 +546,12 @@ namespace uam
 			nlohmann::json secret_request;
 			/// The caller's structured turn when the card was shown, or -1 when it was shown outside one.
 			int turn_serial = -1;
+			/// A permission ask rule holds this tool call, which has no card of its own; it runs with these
+			/// validated arguments only after the user's Allow.
+			bool rule_hold = false;
+			nlohmann::json tool_arguments;
+			/// Present while UAM's AI reviewer judges this request; the card shows only if it returns no verdict.
+			std::shared_ptr<UamControlToolReview> review;
 		};
 
 		std::string id;
