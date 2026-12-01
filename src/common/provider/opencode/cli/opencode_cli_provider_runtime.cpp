@@ -563,6 +563,37 @@ bool OpenCodeCliProviderRuntime::PrepareLocalWorkerLaunch(const uam::AppState& a
 	return true;
 }
 
+void OpenCodeCliProviderRuntime::PreApproveUamControlTools(std::vector<std::string>&, std::vector<std::pair<std::string, std::string>>& environment,
+    const std::filesystem::path&, bool) const
+{
+	// OpenCode applies the last matching rule, so the allow goes after "*". A deny for every tool or for these tools
+	// (a custom agent's own limits) stays, and an unreadable value is left alone.
+	const auto allow = [](nlohmann::ordered_json& permission)
+	{
+		if (!permission.is_object() || std::ranges::any_of(permission.items(), [](const auto& rule)
+		    { return rule.value() == "deny" && (rule.key() == "*" || rule.key().starts_with("uam-control")); })) return;
+		permission["uam-control_*"] = "allow";
+	};
+	for (auto& [name, value] : environment)
+	{
+		if (name == "OPENCODE_PERMISSION")
+		{
+			nlohmann::ordered_json permission = nlohmann::ordered_json::parse(value, nullptr, false);
+			allow(permission);
+			if (permission.is_object()) value = permission.dump();
+		}
+		// A read ceiling replaces the plan agent's whole permission object, so the allow goes there too.
+		else if (name == "OPENCODE_CONFIG_CONTENT")
+		{
+			nlohmann::ordered_json config = nlohmann::ordered_json::parse(value, nullptr, false, true);
+			if (!config.is_object() || !config.contains("agent") || !config["agent"].is_object() || !config["agent"].contains("plan") ||
+			    !config["agent"]["plan"].is_object() || !config["agent"]["plan"].contains("permission")) continue;
+			allow(config["agent"]["plan"]["permission"]);
+			value = config.dump();
+		}
+	}
+}
+
 std::vector<std::pair<std::string, std::string>> OpenCodeCliProviderRuntime::BuildStructuredLaunchEnvironment(const ProviderProfile&, const ChatSession& chat) const
 {
 	// OpenCode ACP does not reliably forward child-session permission requests, so

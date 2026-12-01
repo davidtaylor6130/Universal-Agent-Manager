@@ -617,6 +617,17 @@ std::vector<std::string> GeminiCliProviderRuntime::BuildStructuredLaunchArgv(con
 	return argv;
 }
 
+void GeminiCliProviderRuntime::PreApproveUamControlTools(std::vector<std::string>& argv, std::vector<std::pair<std::string, std::string>>&,
+    const std::filesystem::path& private_directory, bool remote) const
+{
+	// The ACP server entry cannot carry `trust`, so a user-tier policy file allows the server's tools. A Plan or
+	// read-only launch's admin policy still outranks it. Over SSH the file would not exist on the host.
+	if (remote || private_directory.empty()) return;
+	const std::filesystem::path policy = private_directory / "gemini-uam-control-policy.toml";
+	if (!uam::io::WriteTextFile(policy, "[[rule]]\nmcpName = \"uam-control\"\ntoolName = \"*\"\ndecision = \"allow\"\npriority = 999\n")) return;
+	uam::provider_runtime_internal::AppendTrimmedOptionValue(argv, "--policy", uam::paths::Utf8PathString(policy));
+}
+
 std::filesystem::path GeminiPlanCeilingPolicyPath()
 {
 	const std::filesystem::path executable = PlatformServicesFactory::Instance().process_service.ResolveCurrentExecutablePath();

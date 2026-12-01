@@ -2562,6 +2562,10 @@ bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession
 		const std::vector<std::string> skill_argv = runtime.CustomAgentNativeSkillArgv();
 		launch_argv.insert(launch_argv.end(), skill_argv.begin(), skill_argv.end());
 	}
+	// UAM's tool server enforces every ceiling and the user's permission rules itself, so the provider runs its tools
+	// without a native prompt; launches that take the server from provider_setup::Apply (Claude, Antigravity) get it there.
+	if (!prepared && !session.model_discovery_only && UamControlService::EnabledForChat(app.settings, chat))
+		runtime.PreApproveUamControlTools(launch_argv, launch_environment, app.data_root / "uam-control", remote);
 	nlohmann::json launch_control_servers = nlohmann::json::array();
 	std::function<void(AcpSessionState&)> start_control_relay;
 	AppSettings configuration_settings = app.settings;

@@ -727,6 +727,11 @@ namespace uam::provider_setup
 		if (argv.empty() || (provider != uam::provider_ids::kCodexCli && provider != uam::provider_ids::kClaudeCli && provider != uam::provider_ids::kGeminiCli && provider != uam::provider_ids::kOpenCodeCli && provider != uam::provider_ids::kCopilotCli && provider != uam::provider_ids::kAntigravityCli))
 		{ error = "Central configuration does not support this provider."; return false; }
 		if (!session_servers.is_array()) { error = "Session MCP configuration is invalid."; return false; }
+		// UAM's own tool server enforces every ceiling and the user's permission rules itself (UamControlService), so
+		// when UAM attaches it the provider runs its tools without a native prompt that a Plan or read-only ceiling
+		// would refuse. Only the server UAM attached: a repository's own server by that name gets no such approval.
+		const bool uam_control_attached = std::ranges::any_of(session_servers, [](const nlohmann::json& server)
+		{ return server.is_object() && server.contains("name") && server["name"] == "uam-control"; });
 		std::string owner;
 		if (!ReadFile(directory / "owner.json", owner, error)) return false;
 		const nlohmann::json manifest = nlohmann::json::parse(owner, nullptr, false);
@@ -858,6 +863,8 @@ namespace uam::provider_setup
 				if (!WriteRuntimeFile(mcp_path, nlohmann::json{{"mcpServers", native_servers}}.dump(), error)) return false;
 				InsertLaunchOptions(argv, {"--mcp-config", uam::paths::Utf8PathString(mcp_path)});
 			}
+			// A server name alone allows all of its tools; the = form cannot take a following value into the list.
+			if (uam_control_attached) InsertLaunchOptions(argv, {"--allowedTools=mcp__uam-control"});
 		}
 		else if (provider == uam::provider_ids::kCodexCli)
 		{
@@ -960,6 +967,8 @@ namespace uam::provider_setup
 				for (std::size_t index = 1; index <= argv.size() - arguments_before; ++index) bytes += argv[index].size();
 				if (bytes > largest_bytes) { largest_bytes = bytes; largest_server = name; }
 			}
+			if (uam_control_attached)
+				argv.insert(argv.begin() + 1, {"-c", "mcp_servers." + CodexServerKey("uam-control") + ".default_tools_approval_mode=" + TomlValue("approve")});
 			// Env values that used to sit in the environment block now count against the command line; refuse clearly
 			// instead of an opaque launch failure, naming only the server that adds the most (never its values).
 			if (!WithinCodexLaunchLimit(argv))
@@ -974,6 +983,8 @@ namespace uam::provider_setup
 			const std::string existing = EnvironmentValue(environment, "COPILOT_CUSTOM_INSTRUCTIONS_DIRS");
 			if (!mcp_only) SetEnvironment(environment, "COPILOT_CUSTOM_INSTRUCTIONS_DIRS", uam::paths::Utf8PathString(runtime) + (existing.empty() ? "" : "," + existing));
 			if (!servers.empty()) InsertLaunchOptions(argv, {"--additional-mcp-config", "@" + uam::paths::Utf8PathString(mcp_path)});
+			// A server name alone allows all of its tools.
+			if (uam_control_attached) InsertLaunchOptions(argv, {"--allow-tool=uam-control"});
 		}
 #if UAM_ENABLE_RUNTIME_OPENCODE_CLI
 		else if (provider == uam::provider_ids::kOpenCodeCli)
@@ -1013,6 +1024,15 @@ namespace uam::provider_setup
 				}
 				else native = {{"type", "remote"}, {"url", server["url"]}, {"headers", server["headers"]}, {"enabled", true}};
 				config["mcp"][name] = std::move(native);
+			}
+			if (uam_control_attached)
+			{
+				if (config.contains("permission") && config["permission"].is_string()) config["permission"] = {{"*", config["permission"]}};
+				if (config.contains("permission") && !config["permission"].is_object()) { error = "OpenCode permission settings must be an object or a string."; return false; }
+				// The user's own deny for these tools, or for everything, stays.
+				const bool denied = config.contains("permission") && std::ranges::any_of(config["permission"].items(), [](const auto& rule)
+				{ return rule.value() == "deny" && (rule.key() == "*" || rule.key().starts_with("uam-control")); });
+				if (!denied) config["permission"]["uam-control_*"] = "allow";
 			}
 			if (uam_control_deadline && !inline_uam_control)
 			{
@@ -1121,6 +1141,7 @@ namespace uam::provider_setup
 			{
 				nlohmann::json native = server;
 				if (native.contains("type")) { native.erase("type"); if (server["type"] == "http") { native["httpUrl"] = native["url"]; native.erase("url"); } }
+				if (uam_control_attached && name == "uam-control") native["trust"] = true;
 				config["mcpServers"][name] = std::move(native);
 			}
 			const std::string snapshot = config.dump();

@@ -1873,6 +1873,107 @@ UAM_TEST(UamControlSigningKeyStaysOutOfConfigurationFilesWhereTheProviderCanTake
 	}
 }
 
+UAM_TEST(UamControlToolsArePreApprovedOnlyWhereUamAttachedItsServer)
+{
+	TempDir temp("uam-control-pre-approval");
+	AppSettings settings;
+	const nlohmann::json session_servers = nlohmann::json::array({{{"name", "uam-control"}, {"command", "private-owned-uam"},
+	    {"args", {"--uam-control-mcp"}}, {"env", nlohmann::json::array({{{"name", "UAM_CONTROL_CAPABILITY_DIR"}, {"value", "/private/capability"}}})}}});
+	const auto has = [](const std::vector<std::string>& argv, std::string_view value) { return std::ranges::find(argv, value) != argv.end(); };
+	for (const std::string& provider : {"claude-cli", "gemini-cli", "codex-cli", "opencode-cli", "copilot-cli"})
+	{
+		for (const bool attached : {true, false})
+		{
+			ChatSession chat;
+			chat.id = "pre-approval-" + provider;
+			chat.provider_id = provider;
+			chat.uam_control_enabled = true;
+			uam::ProviderConfigurationBundle bundle;
+			std::string error;
+			UAM_ASSERT(uam::PrepareProviderConfiguration(temp.root / provider, settings, chat, uam::execution_hosts::LocalHost(), temp.root, bundle, error, nullptr, {}, true));
+			std::vector<std::string> argv{provider == "claude-cli" ? "claude" : provider == "gemini-cli" ? "gemini" : provider == "codex-cli" ? "codex" : provider == "copilot-cli" ? "copilot" : "opencode"};
+			uam::provider_setup::Environment environment;
+			UAM_ASSERT(uam::provider_setup::Apply(provider, bundle.local_directory, temp.root, argv, environment, error, attached ? session_servers : nlohmann::json::array()));
+			if (provider == "claude-cli") UAM_ASSERT_EQ(has(argv, "--allowedTools=mcp__uam-control"), attached);
+			if (provider == "copilot-cli") UAM_ASSERT_EQ(has(argv, "--allow-tool=uam-control"), attached);
+			if (provider == "codex-cli") UAM_ASSERT_EQ(has(argv, "mcp_servers.uam-control.default_tools_approval_mode=\"approve\""), attached);
+			if (provider == "opencode-cli")
+			{
+				const nlohmann::json config = nlohmann::json::parse(uam::provider_setup::EnvironmentValue(environment, "OPENCODE_CONFIG_CONTENT"));
+				UAM_ASSERT_EQ(config.contains("permission") && config["permission"].value("uam-control_*", "") == "allow", attached);
+			}
+			if (provider == "gemini-cli" && attached)
+			{
+				const std::string settings_path = uam::provider_setup::EnvironmentValue(environment, "GEMINI_CLI_SYSTEM_SETTINGS_PATH");
+				const nlohmann::json config = nlohmann::json::parse(ReadFile(uam::paths::PathFromUtf8(settings_path)));
+				UAM_ASSERT(config["mcpServers"]["uam-control"].value("trust", false));
+			}
+		}
+	}
+
+	// OpenCode keeps a deny for every tool or for these tools; it is never widened to allow.
+	ChatSession chat;
+	chat.id = "pre-approval-opencode-deny";
+	chat.provider_id = "opencode-cli";
+	chat.uam_control_enabled = true;
+	uam::ProviderConfigurationBundle bundle;
+	std::string error;
+	UAM_ASSERT(uam::PrepareProviderConfiguration(temp.root / "opencode-deny", settings, chat, uam::execution_hosts::LocalHost(), temp.root, bundle, error, nullptr, {}, true));
+	std::vector<std::string> argv{"opencode"};
+	uam::provider_setup::Environment environment{{"OPENCODE_CONFIG_CONTENT", R"({"permission":"deny"})"}};
+	UAM_ASSERT(uam::provider_setup::Apply("opencode-cli", bundle.local_directory, temp.root, argv, environment, error, session_servers));
+	const nlohmann::json config = nlohmann::json::parse(uam::provider_setup::EnvironmentValue(environment, "OPENCODE_CONFIG_CONTENT"));
+	UAM_ASSERT_EQ(config["permission"]["*"], nlohmann::json("deny"));
+	UAM_ASSERT(!config["permission"].contains("uam-control_*"));
+}
+
+UAM_TEST(UamControlStructuredLaunchesPreApproveTheToolsThroughTheirRuntime)
+{
+	TempDir temp("uam-control-runtime-pre-approval");
+	using Environment = std::vector<std::pair<std::string, std::string>>;
+	const auto value = [](const Environment& environment, std::string_view name)
+	{
+		const auto found = std::ranges::find(environment, name, &std::pair<std::string, std::string>::first);
+		return found == environment.end() ? std::string{} : found->second;
+	};
+	// Copilot: a server-wide allow next to the read ceiling's deny rules, which name no UAM tool.
+	std::vector<std::string> argv{"copilot", "--deny-tool=shell"};
+	Environment environment;
+	ProviderRuntimeRegistry::ResolveById(uam::provider_ids::kCopilotCli).PreApproveUamControlTools(argv, environment, temp.root, false);
+	UAM_ASSERT(std::ranges::find(argv, "--allow-tool=uam-control") != argv.end());
+#if UAM_ENABLE_RUNTIME_OPENCODE_CLI
+	// OpenCode: the allow follows "*" so it wins, in the global rules and in a read ceiling's plan agent; a custom
+	// agent's deny for every tool stays.
+	argv = {"opencode", "acp"};
+	environment = {{"OPENCODE_PERMISSION", R"({"*":"ask","task":"deny"})"}, {"OPENCODE_CONFIG_CONTENT", R"({"agent":{"plan":{"permission":{"*":"ask"}}}})"}};
+	ProviderRuntimeRegistry::ResolveById(uam::provider_ids::kOpenCodeCli).PreApproveUamControlTools(argv, environment, temp.root, false);
+	const nlohmann::ordered_json permission = nlohmann::ordered_json::parse(value(environment, "OPENCODE_PERMISSION"));
+	UAM_ASSERT_EQ(permission.items().begin().key(), std::string("*"));
+	UAM_ASSERT_EQ(permission["uam-control_*"], nlohmann::ordered_json("allow"));
+	UAM_ASSERT_EQ(std::prev(permission.end()).key(), std::string("uam-control_*"));
+	UAM_ASSERT_EQ(nlohmann::json::parse(value(environment, "OPENCODE_CONFIG_CONTENT"))["agent"]["plan"]["permission"]["uam-control_*"], nlohmann::json("allow"));
+	environment = {{"OPENCODE_PERMISSION", R"({"*":"deny"})"}};
+	ProviderRuntimeRegistry::ResolveById(uam::provider_ids::kOpenCodeCli).PreApproveUamControlTools(argv, environment, temp.root, false);
+	UAM_ASSERT(!nlohmann::json::parse(value(environment, "OPENCODE_PERMISSION")).contains("uam-control_*"));
+#endif
+#if UAM_ENABLE_RUNTIME_GEMINI_CLI
+	// Gemini: a user-tier policy file in UAM's private folder, locally only.
+	argv = {"gemini", "--acp"};
+	ProviderRuntimeRegistry::ResolveById(uam::provider_ids::kGeminiCli).PreApproveUamControlTools(argv, environment, temp.root, false);
+	const auto policy = std::ranges::find(argv, "--policy");
+	UAM_ASSERT(policy != argv.end() && std::next(policy) != argv.end());
+	const std::string rules = ReadFile(uam::paths::PathFromUtf8(*std::next(policy)));
+	UAM_ASSERT(rules.find("mcpName = \"uam-control\"") != std::string::npos && rules.find("decision = \"allow\"") != std::string::npos);
+	argv = {"gemini", "--acp"};
+	ProviderRuntimeRegistry::ResolveById(uam::provider_ids::kGeminiCli).PreApproveUamControlTools(argv, environment, temp.root, true);
+	UAM_ASSERT(std::ranges::find(argv, "--policy") == argv.end());
+#endif
+	// Codex already approves them in its per-thread configuration; Claude and Antigravity take theirs from Apply.
+	argv = {"codex"};
+	ProviderRuntimeRegistry::ResolveById(uam::provider_ids::kCodexCli).PreApproveUamControlTools(argv, environment, temp.root, false);
+	UAM_ASSERT_EQ(argv.size(), std::size_t{1});
+}
+
 UAM_TEST(SharedMcpFollowsSourceWorkspaceIntoAnIsolatedWorktree)
 {
 	TempDir temp("uam-mcp-worktree-scope");

@@ -227,6 +227,12 @@ class IProviderRuntime
 	/// <summary>Launch arguments that remove the provider's own skill tool for a custom UAM agent, whose
 	/// approved skills reach it through UAM. Empty when the provider offers no such option.</summary>
 	virtual std::vector<std::string> CustomAgentNativeSkillArgv() const { return {}; }
+	/// <summary>Structured launches with UAM's tool server attached through the session setup request: make the provider
+	/// run the uam-control tools without its own prompt, because that server enforces every ceiling and the user's
+	/// permission rules itself. Launches that receive the server through provider_setup::Apply are handled there.
+	/// private_directory is UAM's owner-only folder for a generated file.</summary>
+	virtual void PreApproveUamControlTools(std::vector<std::string>&, std::vector<std::pair<std::string, std::string>>&,
+	    const std::filesystem::path&, bool) const {}
 	/// Adds provider-native files or arguments that make a CLI View load the staged handoff. False refuses the launch with the error set.
 	virtual bool StageCliHandoffContext(const ProviderCliHandoffStaging&, std::vector<std::string>&, std::string&) const { return true; }
 	/// <summary>Recognizes the provider's idle prompt in recent native terminal output.</summary>
