@@ -214,7 +214,8 @@ namespace
 		// Recognized non-action questions are answers, not tool calls; rules do not apply to them.
 		if (ProviderRuntimeRegistry::ResolveById(session.provider_id).AcpPermissionIsNonActionQuestion(pending)) return {};
 		const uam::command_rules::Category category = uam::command_rules::CategoryForKind(pending.kind, PermissionUsesNetwork(pending) || pending.kind == uam::acp_permissions::kPermissionsToolKind);
-		const bool ai_review_tier = uam::command_safety::ParseTier(chat.command_safety_tier) == uam::command_safety::Tier::AiReview;
+		const uam::command_safety::Tier tier = uam::command_safety::ParseTier(chat.command_safety_tier);
+		const bool ai_review_tier = tier == uam::command_safety::Tier::AiReview;
 		const bool read_only = ai_review_tier && PermissionIsReadOnlyWork(session, pending, category);
 		const std::string workspace = uam::paths::PortablePathString(pending.read_scope.workspace);
 		// A worktree chat runs in its worktree; rules for the source folder and the chat's own folder still apply.
@@ -228,6 +229,7 @@ namespace
 		context.workspace = workspace;
 		context.source_workspace = source_workspace;
 		context.remote_commit_override = app.settings.permission_remote_commits_without_approval;
+		context.yolo = tier == uam::command_safety::Tier::Yolo;
 		context.folder_workspace = folder_workspace;
 		context.allow_permitted = ai_review_tier && RuleApprovalWithinCeiling(session, chat, context.category, read_only);
 		return uam::command_rules::Evaluate(app.settings.permission_command_rules, context);
@@ -719,7 +721,7 @@ bool TryAutoApprovePendingPermission(AppState& app, AcpSessionState& session, co
 		}
 
 		// User rules run locally before any automatic approval or AI review. Deny answers once with a rejection
-		// (Cancel when none is offered), ask keeps the request for the user under every tier including YOLO, and
+		// (Cancel when none is offered), ask keeps the request for the user under every tier below YOLO (YOLO has no checks), and
 		// allow approves once only within the AI reviewer's own ceiling (EvaluatePermissionRules).
 		session.pending_permission.command_rule_hold = false;
 		session.pending_permission.command_rule_notice.clear();

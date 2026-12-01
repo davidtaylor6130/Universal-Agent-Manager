@@ -3,9 +3,10 @@
 // User allow/ask/deny rules for permission requests, evaluated locally before any AI review.
 //
 // Rules only narrow: a deny rule answers with a one-time rejection, an ask rule keeps the request for the
-// user (even under YOLO), and an allow rule can only stand in for the AI reviewer's own one-time approval
+// user, and an allow rule can only stand in for the AI reviewer's own one-time approval
 // when the caller says that approval would have been permitted (Context::allow_permitted). Nothing here can
 // approve a request outside the provider ceilings or the high-risk refusals; the caller owns that gate.
+// YOLO is the one level with no checks: there no rule, including the built-in remote-commit rule, applies.
 //
 // Kept free of JSON, provider and platform types so it can be tested in isolation.
 
@@ -74,8 +75,10 @@ struct Context
 	// Settings tester only: report scoped rules as if their provider and workspace applied.
 	bool ignore_scope = false;
 	// The hidden advanced override (settings key permission_remote_commits_without_approval). Off by default:
-	// pushes and other remote commits then wait for the user under every permission level, YOLO included.
+	// pushes and other remote commits then wait for the user under every permission level below YOLO.
 	bool remote_commit_override = false;
+	// The chat's permission level is YOLO, which has no checks: no rule holds, denies or approves anything.
+	bool yolo = false;
 	// The caller's ceiling: true only when the AI reviewer itself could have approved this request once
 	// (AI Review tier, reviewer-eligible, within Plan/captured ceilings, not high risk, category checks passed).
 	bool allow_permitted = false;
@@ -1428,10 +1431,12 @@ inline detail::Certainty RuleMatches(const Rule& rule, const Context& context, c
 /// <summary>Evaluates every enabled rule. Deny wins over ask, ask over allow. A deny or ask rule the command
 /// might match once the shell expands it, and a command whose program is computed at run time (or that does not
 /// parse), cannot be proven clear of those rules, so it is left for the user whenever such rules exist. An allow
-/// match approves only when the caller's ceiling permits; otherwise the normal flow continues.</summary>
+/// match approves only when the caller's ceiling permits; otherwise the normal flow continues. Under YOLO nothing
+/// applies, the built-in remote-commit rule included.</summary>
 inline Decision Evaluate(const std::vector<Rule>& rules, const Context& context)
 {
 	Decision decision;
+	if (context.yolo) return decision;
 	detail::CommandView view;
 	const bool command = context.category == Category::Command;
 	// A request with no typed command gives command rules nothing to read; only any-request rules apply.

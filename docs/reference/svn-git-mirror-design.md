@@ -13,7 +13,7 @@ The person's own SVN checkout is never modified by either action. It stays at it
 
 ## Approval for changes to SVN
 
-[David's rule of 2026-11-23](../providers/permissions/permissions.md#remote-commits) covers every action that permanently commits somewhere other than the person's computer, here every `svn commit` from Publish and every `svn copy` to a repository URL that creates a branch. By default each one needs the person's explicit approval, even when the chat runs in YOLO or another full-auto mode. Each approval names the SVN path and shows the commit, or the branch with the default message for a copy. **Interim reading, for David to confirm:** the person's own Publish or branch creation, from a control that shows the path and the commits or the copy, is itself that approval; the separate approval is for what an agent requests. Only a hidden advanced setting may turn the rule off. Pull commits nothing to SVN, but an agent's request to pull still waits for approval, as David decided; a Pull the person starts needs none. **Interim reading, for David to confirm:** "every" commit is read strictly, so a Publish an agent requests asks once per commit; whether one approval may cover a listed batch is his decision ([documentation review](../documentation-review.md#svn-through-git)).
+[David's rule of 2026-11-23](../providers/permissions/permissions.md#remote-commits) covers every action that permanently commits somewhere other than the person's computer, here every `svn commit` from Publish and every `svn copy` to a repository URL that creates a branch. By default each one needs the person's explicit approval in every permission level below YOLO, which has no checks (David, 2026-12-01). Each approval names the SVN path and shows the commit, or the branch with the default message for a copy. **Interim reading, for David to confirm:** the person's own Publish or branch creation, from a control that shows the path and the commits or the copy, is itself that approval; the separate approval is for what an agent requests. Only a hidden advanced setting may turn the rule off. Pull commits nothing to SVN, but an agent's request to pull still waits for approval, as David decided; a Pull the person starts needs none. **Interim reading, for David to confirm:** "every" commit is read strictly, so a Publish an agent requests asks once per commit; whether one approval may cover a listed batch is his decision ([documentation review](../documentation-review.md#svn-through-git)).
 
 ## Layout
 
@@ -170,7 +170,7 @@ Following the [VCS boundaries](../architecture/vcs-boundaries.md), the product v
 3. Branch publish through #520's branch creation. Test: S9.
 4. SSH workspaces, renames with `svn move`, and Windows and macOS line-ending and case checks.
 
-Each slice needs its own UI for the two actions, their approvals and their errors, which needs Claude review and David's approval under [AGENTS.md](../../AGENTS.md). Slice 2 also needs the approval rule above in UAM's approval handling, which today lets YOLO skip approvals; the hidden setting that turns the rule off is part of it.
+Each slice needs its own UI for the two actions, their approvals and their errors, which needs Claude review and David's approval under [AGENTS.md](../../AGENTS.md). Slice 2 also needs the approval rule above in UAM's approval handling below YOLO; the hidden setting that turns the rule off is part of it.
 
 ## Decisions
 

@@ -2,8 +2,6 @@
 
 YOLO automatically approves permission requests through the least restrictive behaviour supported by the selected runtime. It is the deliberately dangerous choice and must be identifiable as such. It cannot override OS restrictions, managed policy, a read-only agent or Plan mode, and UAM must not claim it can force a provider to perform a capability the provider does not expose.
 
-By default YOLO does not approve an action that permanently commits somewhere other than the person's computer, such as `git push` or an SVN commit; [remote commits](permissions.md#remote-commits) need explicit approval in every mode (decided 2026-11-23, not built).
+YOLO is the only level with no rule checks. [Permission rules](rules.md), the user's own ask and deny rules and the built-in rule that holds [remote commits](permissions.md#remote-commits) such as `git push` or an SVN commit, do not apply, so YOLO approves those requests like any other (David, 2026-12-01). “Everything goes” covers permission rules and approval prompts only: a custom agent file's own limits (workspace access, allowed commands, skills and delegates) and the [captured read-only ceilings](permissions.md#captured-read-restrictions) of read-only agents, goal-review turns and Plan still hold under YOLO, so a read-only agent's write request is still refused.
 
 [All permission modes](permissions.md).
-
-Even under YOLO, pushes, merges and other [remote commits always ask](rules.md#remote-commits-always-ask) for explicit approval, and the user's own [ask and deny rules](rules.md) still apply.
