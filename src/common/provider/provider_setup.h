@@ -323,6 +323,7 @@ namespace uam::provider_setup
 		}
 #endif
 		if (manifest.contains("claudeTerminalFastMode") && !manifest["claudeTerminalFastMode"].is_boolean()) { error = "Claude terminal fast-mode metadata must be boolean."; return false; }
+		if (manifest.contains("geminiCustomAgentLimits") && manifest["geminiCustomAgentLimits"] != true) { error = "Gemini custom agent limit metadata must be true when present."; return false; }
 		if (manifest.contains("geminiThinking"))
 		{
 			const auto& thinking = manifest["geminiThinking"];
@@ -493,6 +494,24 @@ namespace uam::provider_setup
 		if (first.empty() || second.empty()) return false;
 		std::error_code ec;
 		return first == second || std::filesystem::equivalent(first, second, ec);
+	}
+
+	/// <summary>Keeps Gemini's own skills and subagents within a custom UAM agent's lists: system settings outrank user and
+	/// workspace settings, so agent skills and subagents stay off and their tools excluded (checked on Gemini 0.55.1 and
+	/// 0.71.1, where the tools are activate_skill and invoke_agent). Approved skills and delegates reach the agent through UAM.</summary>
+	inline bool ApplyGeminiCustomAgentLimits(nlohmann::json& system, std::string& error)
+	{
+		for (const char* key : {"skills", "experimental", "tools"})
+			if (system.contains(key) && !system[key].is_object()) { error = "Gemini skills, experimental and tools settings must be objects."; return false; }
+		if (system.contains("tools") && system["tools"].contains("exclude") && !system["tools"]["exclude"].is_array())
+		{ error = "Gemini excluded tools must be a list."; return false; }
+		system["skills"]["enabled"] = false;
+		system["experimental"]["enableAgents"] = false;
+		nlohmann::json& excluded = system["tools"]["exclude"];
+		if (!excluded.is_array()) excluded = nlohmann::json::array();
+		for (const char* tool : {"activate_skill", "invoke_agent"})
+			if (std::find(excluded.begin(), excluded.end(), nlohmann::json(tool)) == excluded.end()) excluded.push_back(tool);
+		return true;
 	}
 
 	/// <summary>Preserve native customOverrides array precedence without promoting untrusted workspace settings.</summary>
@@ -1066,6 +1085,7 @@ namespace uam::provider_setup
 			}
 			if ((config.contains("context") && !config["context"].is_object()) || (config.contains("mcpServers") && !config["mcpServers"].is_object()))
 			{ error = "Gemini context and MCP settings must be objects."; return false; }
+			if (manifest.contains("geminiCustomAgentLimits") && !ApplyGeminiCustomAgentLimits(config, error)) return false;
 			if (!mcp_only)
 			{
 				config["context"]["loadMemoryFromIncludeDirectories"] = true;

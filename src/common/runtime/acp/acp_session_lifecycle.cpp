@@ -2555,12 +2555,23 @@ bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession
 			}
 		}
 	}
-	// A custom agent's skill allowlist covers UAM's skills; remove the provider's own skill tool where it offers
-	// a launch option. This holds on every route, including SSH and central setup, where no adapter is written.
-	if (!prepared && !session.model_discovery_only && AgentDefinitionService::IsCustomAgentId(session.active_uam_agent_id))
+	// A custom agent's skills and delegates lists are a ceiling in every permission mode, YOLO included, on every
+	// route: the provider's own skill and subagent tools are switched off, or the agent is not started.
+	bool custom_agent_configuration_limits = false;
+	if (!prepared && !session.model_discovery_only && !session.recovering_remote_turn && !session.recovering_remote_process &&
+	    AgentDefinitionService::IsCustomAgentId(session.active_uam_agent_id))
 	{
-		const std::vector<std::string> skill_argv = runtime.CustomAgentNativeSkillArgv();
-		launch_argv.insert(launch_argv.end(), skill_argv.begin(), skill_argv.end());
+		const CustomAgentNativeLimits limits = runtime.CustomAgentNativeLimitsFor({.cli_view = false, .remote = remote,
+		    .execution_capability = session.active_uam_agent_execution_capability});
+		if (!limits.supported || (limits.provider_configuration && !runtime.UsesCentralLaunchConfiguration()))
+		{
+			session.lifecycle_state = kAcpLifecycleError;
+			session.last_error = CustomAgentNativeLimitRefusal(provider.title, false);
+			if (error_out) *error_out = session.last_error;
+			return false;
+		}
+		launch_argv.insert(launch_argv.end(), limits.launch_arguments.begin(), limits.launch_arguments.end());
+		custom_agent_configuration_limits = limits.provider_configuration;
 	}
 	nlohmann::json launch_control_servers = nlohmann::json::array();
 	std::function<void(AcpSessionState&)> start_control_relay;
@@ -2640,7 +2651,7 @@ bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession
 		{
 			task->worker = std::make_unique<std::jthread>([result, provider, launch_chat = std::move(launch_chat), configuration_settings,
 			    workspace_root, launch_argv = std::move(launch_argv), launch_environment = std::move(launch_environment),
-			    launch_control_servers, central_native, central_instructions, configuration_provider_version](std::stop_token) mutable
+			    launch_control_servers, central_native, central_instructions, configuration_provider_version, custom_agent_configuration_limits](std::stop_token) mutable
 			{
 				uam::platform::LowerCurrentThreadToBackgroundPriority();
 				try
@@ -2651,7 +2662,7 @@ bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession
 					const uam::provider_setup::Environment runtime_environment = ProviderRuntimeRegistry::ResolveById(provider.id).BuildStructuredLaunchEnvironment(provider, launch_chat);
 					result->environment.insert(result->environment.end(), runtime_environment.begin(), runtime_environment.end());
 					result->environment.insert(result->environment.end(), launch_environment.begin(), launch_environment.end());
-					result->success = PrepareProviderConfiguration(result->root, configuration_settings, launch_chat, result->host, workspace_root, result->bundle, result->error, central_native ? &central_instructions : nullptr, configuration_provider_version, !launch_control_servers.empty(), ProviderRuntimeRegistry::ResolveById(provider.id).DeliversHostInstructionsInFirstPrompt()) && (result->bundle.local_directory.empty() || uam::provider_setup::Apply(provider.id, result->bundle.local_directory, workspace_root, result->argv, result->environment, result->error, launch_control_servers, &result->instructions));
+					result->success = PrepareProviderConfiguration(result->root, configuration_settings, launch_chat, result->host, workspace_root, result->bundle, result->error, central_native ? &central_instructions : nullptr, configuration_provider_version, !launch_control_servers.empty(), ProviderRuntimeRegistry::ResolveById(provider.id).DeliversHostInstructionsInFirstPrompt(), custom_agent_configuration_limits) && (result->bundle.local_directory.empty() || uam::provider_setup::Apply(provider.id, result->bundle.local_directory, workspace_root, result->argv, result->environment, result->error, launch_control_servers, &result->instructions));
 				}
 				catch (const std::exception& exception) { uam::diagnostics::Write(std::string("[acp] Local configuration preparation failed: ") + exception.what()); result->error = "Local configuration preparation failed."; }
 				catch (...) { result->error = "Local configuration preparation failed."; }
@@ -2696,7 +2707,7 @@ bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession
 			*error_out = session.last_error;
 		return false;
 	}
-	if (!prepared && !session.model_discovery_only && !session.recovering_remote_turn && !session.recovering_remote_process && runtime.UsesCentralLaunchConfiguration() && (!PrepareProviderConfiguration(app.data_root, configuration_settings, launch_chat, *execution_host, workspace_root, configuration_bundle, startup_error, session.active_uam_agent_execution_capability == "uam-central-native-setup" ? &session.active_uam_agent_instructions : nullptr, configuration_provider_version, !launch_control_servers.empty(), ProviderRuntimeRegistry::ResolveById(provider.id).DeliversHostInstructionsInFirstPrompt()) || (!remote && !configuration_bundle.local_directory.empty() && !uam::provider_setup::Apply(provider.id, configuration_bundle.local_directory, workspace_root, launch_argv, launch_environment, startup_error, launch_control_servers, &session.provider_protocol_instructions))))
+	if (!prepared && !session.model_discovery_only && !session.recovering_remote_turn && !session.recovering_remote_process && runtime.UsesCentralLaunchConfiguration() && (!PrepareProviderConfiguration(app.data_root, configuration_settings, launch_chat, *execution_host, workspace_root, configuration_bundle, startup_error, session.active_uam_agent_execution_capability == "uam-central-native-setup" ? &session.active_uam_agent_instructions : nullptr, configuration_provider_version, !launch_control_servers.empty(), ProviderRuntimeRegistry::ResolveById(provider.id).DeliversHostInstructionsInFirstPrompt(), custom_agent_configuration_limits) || (!remote && !configuration_bundle.local_directory.empty() && !uam::provider_setup::Apply(provider.id, configuration_bundle.local_directory, workspace_root, launch_argv, launch_environment, startup_error, launch_control_servers, &session.provider_protocol_instructions))))
 	{
 		session.lifecycle_state = kAcpLifecycleError;
 		session.last_error = startup_error;

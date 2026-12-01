@@ -330,6 +330,7 @@ std::optional<int> RunRemoteOpenCodeCreateFixture(int argc, char** argv)
 		if (mode == "native-result-missing" && type == "opencode.native") response.erase("result");
 		if (type == "configuration.prepare") response["result"]["missing"] = nlohmann::json::array();
 		if (mode == "old-gemini-options" && type == "hello") response["capabilities"].erase("geminiThinkingConfiguration");
+		if (mode == "old-gemini-agent-limits" && type == "hello") response["capabilities"].erase("geminiCustomAgentLimitsConfiguration");
 		if (mode == "old-host-instructions" && type == "hello") response["capabilities"].erase("hostInstructionsOnlyConfiguration");
 		if (mode == "old-claude-options" && type == "hello") response["capabilities"].erase("claudeTerminalFastConfiguration");
 		if (mode == "old-context-capability" && type == "hello") response["capabilities"].erase("providerNativeContext");
@@ -10407,6 +10408,25 @@ UAM_TEST(RemoteConfigurationRequiredThinkingAndFastRejectOlderSameProtocolHelper
 		std::istringstream requests(ReadFile(log)); std::string line; int prepares = 0;
 		while (std::getline(requests, line)) if (nlohmann::json::parse(line).value("type", "") == "configuration.prepare") ++prepares;
 		UAM_ASSERT_EQ(prepares, available ? 1 : 0);
+	}
+}
+
+UAM_TEST(RemoteGeminiCustomAgentLimitsRequireACapableHelper)
+{
+	// An older helper would drop the key and start Gemini with its own skills and subagents, so it is refused.
+	auto& service = PlatformServicesFactory::Instance().process_service;
+	for (const bool available : {true, false})
+	{
+		TempDir temp("uam-gemini-agent-limits-helper");
+		ScopedEnvVar log_env("UAM_TEST_CREATE_LOG", (temp.root / "requests.jsonl").string());
+		ScopedEnvVar mode_env("UAM_TEST_CREATE_MODE", available ? "healthy" : "old-gemini-agent-limits");
+		nlohmann::json manifest{{"format", 1}, {"mcpOnly", true}, {"geminiCustomAgentLimits", true}, {"files", nlohmann::json::object()}};
+		const auto source = temp.root / uam::provider_setup::Digest(manifest.dump());
+		std::vector<std::string> missing; std::string error;
+		UAM_ASSERT(uam::provider_setup::Prepare(source, manifest, missing, error));
+		uam::remote::RunnerClient client(service, {service.ResolveCurrentExecutablePath().string(), "--uam-test-remote-opencode-create"}, "development", uam::remote::kRunnerProtocolVersion);
+		UAM_ASSERT_EQ(client.InstallProviderConfiguration(source, temp.root / "target", &error), available);
+		if (!available) UAM_ASSERT_EQ(error, std::string("Update the SSH helper before using a custom agent with Gemini."));
 	}
 }
 

@@ -159,12 +159,14 @@ bool ClaudeCliProviderRuntime::StageInteractiveAgentInstructions(const Execution
 	return true;
 }
 
-std::vector<std::string> ClaudeCliProviderRuntime::CustomAgentNativeSkillArgv() const
+CustomAgentNativeLimits ClaudeCliProviderRuntime::CustomAgentNativeLimitsFor(const CustomAgentNativeLimitRoute&) const
 {
 	// Deny rules outrank allow rules in Claude, so native skills cannot be narrowed to the agent's allowlist;
 	// remove the model's skill and slash-command tools instead. Approved skills reach it only through UAM's skill tools
 	// or Central Setup's skill index, so with both off the agent has no skills at all, which is narrower, not wider.
-	return {"--disallowedTools", "Skill", "SlashCommand"};
+	// Its subagent tool (Agent, formerly Task) goes too: delegation happens through UAM, which checks the delegates list.
+	// The same arguments hold on every route, including SSH, Central Setup and CLI View.
+	return {.supported = true, .launch_arguments = {"--disallowedTools", "Skill", "SlashCommand", "Agent", "Task"}};
 }
 
 MessageRole ClaudeCliProviderRuntime::RoleFromNativeType(const ProviderProfile& profile, std::string_view native_type) const

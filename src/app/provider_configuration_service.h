@@ -42,7 +42,8 @@ namespace uam
 	inline bool PrepareProviderConfiguration(const std::filesystem::path& data_root, const AppSettings& settings,
 	    const ChatSession& chat, const ExecutionHost& host, const std::filesystem::path& workspace,
 	    ProviderConfigurationBundle& bundle, std::string& error, const std::string* selected_agent_instructions = nullptr,
-	    std::string_view checked_provider_version = {}, bool require_session_mcp_configuration = false, bool host_instructions_in_prompt = false)
+	    std::string_view checked_provider_version = {}, bool require_session_mcp_configuration = false, bool host_instructions_in_prompt = false,
+	    bool custom_agent_native_limits = false)
 	{
 		bundle = {};
 		// Source workspace settings follow isolated worktrees; the active workspace can override them.
@@ -71,6 +72,8 @@ namespace uam
 		    (chat.service_tier == "fast" || chat.service_tier_explicit);
 		// Launch gates admit an empty version only after a failed local check; named levels are version-scoped, so that launch uses Default.
 		const bool gemini_thinking_override = provider_ids::IsCliProviderAliasOf(chat.provider_id, provider_ids::kGeminiCli) && !chat.reasoning_effort.empty() && !checked_provider_version.empty();
+		// A custom agent's skills and delegates lists bound Gemini's own skills and subagents through its system settings.
+		const bool gemini_agent_limits = custom_agent_native_limits && provider_ids::IsCliProviderAliasOf(chat.provider_id, provider_ids::kGeminiCli);
 		if (gemini_thinking_override && !gemini::SupportsReasoningEffort(chat.model_id, chat.reasoning_effort, checked_provider_version))
 		{ error = "The selected Gemini model and checked executing-host CLI version do not support that thinking level; select Default or refresh the host CLI version."; return false; }
 		// OpenCode's own provider request timeout follows UAM's turn timeout so it cannot end the turn first.
@@ -86,7 +89,7 @@ namespace uam
 #endif
 		// Launch configuration is the only channel for host instructions, so every route on this process has them.
 		const bool host_instructions = execution_hosts::HasInstructions(host) && !host_instructions_in_prompt;
-		if (!configuration.enabled && selected_servers.empty() && !open_code_discovery && !open_code_uam_control_deadline && !open_code_request_timeout && !claude_fast_override && !gemini_thinking_override && !require_session_mcp_configuration && !host_instructions) return true;
+		if (!configuration.enabled && selected_servers.empty() && !open_code_discovery && !open_code_uam_control_deadline && !open_code_request_timeout && !claude_fast_override && !gemini_thinking_override && !gemini_agent_limits && !require_session_mcp_configuration && !host_instructions) return true;
 		if (host.instruction_text && host.instruction_text->size() > execution_hosts::kMaxInstructionTextBytes)
 		{ error = "Host instruction text exceeds 256 KiB."; return false; }
 		std::set<std::string> executable_files;
@@ -249,6 +252,7 @@ namespace uam
 		// The host resolves expert --settings paths; only the requested override crosses SSH.
 		if (claude_fast_override) bundle.manifest["claudeTerminalFastMode"] = chat.service_tier == "fast";
 		if (gemini_thinking_override) bundle.manifest["geminiThinking"] = {{"model", chat.model_id}, {"effort", chat.reasoning_effort}, {"cliVersion", checked_provider_version}};
+		if (gemini_agent_limits) bundle.manifest["geminiCustomAgentLimits"] = true;
 		for (const auto& [name, bytes] : bundle.files)
 			bundle.manifest["files"][name] = {{"size", bytes.size()}, {"digest", provider_setup::Digest(bytes)}, {"executable", executable_files.contains(name)}};
 		std::string memory_manifest_error;

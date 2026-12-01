@@ -953,7 +953,7 @@ namespace uam
 			for (const AgentDefinition& definition : catalog.definitions)
 			{
 				if (definition.mode != "subagent" && definition.mode != "both") continue;
-				if (!capability.agent_run_id.empty() && !Contains(capability.agent_delegates, definition.id)) continue;
+				if ((!capability.agent_run_id.empty() || AgentDefinitionService::IsCustomAgentId(capability.agent_id)) && !Contains(capability.agent_delegates, definition.id)) continue;
 				const bool forced_read = caller_read || definition.workspace_access != "write";
 				agents.push_back({{"id", definition.id}, {"description", definition.description},
 				                  {"workspaceAccess", forced_read ? "read" : "write"}, {"providerNeutral", true}});
@@ -990,9 +990,12 @@ namespace uam
 				return {.error = "UAM may start at most 8 agents per turn."};
 			std::string run_id;
 			std::string error;
+			// A top-level custom agent delegates only within its captured list; a child's list is its run's snapshot.
+			const bool custom_root = capability.agent_run_id.empty() && AgentDefinitionService::IsCustomAgentId(capability.agent_id);
 			if (!AgentRunScheduler::Enqueue(app, capability.chat_id, capability.agent_run_id,
 			                                agent_id, task, &run_id, &error, provider_id, model_id, ReadOnlyAgent(app, capability),
-		                                arguments.contains("reasoningEffort") ? std::optional<std::string>{arguments["reasoningEffort"].get<std::string>()} : std::nullopt))
+		                                arguments.contains("reasoningEffort") ? std::optional<std::string>{arguments["reasoningEffort"].get<std::string>()} : std::nullopt,
+		                                custom_root ? &capability.agent_delegates : nullptr))
 				return {.error = std::move(error)};
 			++capability.delegate_turn_count;
 			capability.owned_agent_run_ids.insert(run_id);

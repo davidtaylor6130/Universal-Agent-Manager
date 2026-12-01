@@ -8768,7 +8768,8 @@ AgentRun CompleteManagedCopilotSupportedReadPolicyInitial(ManagedCopilotBindingF
 	// prerequisites. The native request, not a copied ledger binding, must carry the ceiling.
 	const auto& params = setup.at("request").at("params");
 	UAM_ASSERT_EQ(params.value("availableTools", nlohmann::json()), nlohmann::json::array({"builtin:view", "builtin:grep", "builtin:glob"}));
-	UAM_ASSERT_EQ(params.value("excludedTools", nlohmann::json()), nlohmann::json::array({"mcp:*", "custom:*"}));
+	// The custom reviewer's lists also exclude Copilot's own skill and subagent tools.
+	UAM_ASSERT_EQ(params.value("excludedTools", nlohmann::json()), nlohmann::json::array({"mcp:*", "custom:*", "builtin:skill", "builtin:task", "builtin:read_agent", "builtin:write_agent", "builtin:list_agents"}));
 	UAM_ASSERT_EQ(params.value("toolFilterPrecedence", std::string{}), std::string("excluded"));
 	UAM_ASSERT(params.contains("managedSettings") && params.at("managedSettings").is_object());
 	const auto& permissions = params.at("managedSettings").at("permissions");
@@ -8895,7 +8896,7 @@ namespace
             assert child['native_session_id'] == native and child['approval_mode'] == 'plan'
             policy = params.get('managedSettings', {}).get('permissions', {})
             has_policy = (params.get('availableTools') == ['builtin:view', 'builtin:grep', 'builtin:glob'] and
-                          params.get('excludedTools') == ['mcp:*', 'custom:*'] and
+                          params.get('excludedTools') == ['mcp:*', 'custom:*', 'builtin:skill', 'builtin:task', 'builtin:read_agent', 'builtin:write_agent', 'builtin:list_agents'] and
                           params.get('toolFilterPrecedence') == 'excluded' and
                           policy.get('disableBypassPermissionsMode') == 'disable' and
                           policy.get('deny') == ['shell', 'write'])

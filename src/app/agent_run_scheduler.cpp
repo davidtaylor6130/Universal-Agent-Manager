@@ -3335,7 +3335,8 @@ namespace uam
 	                                const std::string& task, std::string* run_id_out,
 	                                std::string* error_out, const std::string& provider_id,
 	                                const std::string& model_id, bool additional_read_only_ceiling,
-	                                const std::optional<std::string>& reasoning_effort)
+	                                const std::optional<std::string>& reasoning_effort,
+	                                const std::vector<std::string>* caller_delegates)
 	{
 		ChatSession* root_chat = ChatDomainService().FindChatById(app, uam::strings::Trim(root_chat_id));
 		if (root_chat && HasPendingInitialMention(app, root_chat->id))
@@ -3445,6 +3446,12 @@ namespace uam
 				if (error_out != nullptr) *error_out = "The parent run does not authorise this delegate under its saved definition.";
 				return false;
 			}
+		}
+		// A top-level custom agent's delegates list is a ceiling too, in every permission mode.
+		else if (caller_delegates != nullptr && !uam::ranges::Contains(*caller_delegates, requested_agent))
+		{
+			if (error_out != nullptr) *error_out = "This agent's definition does not allow delegating to " + requested_agent + ".";
+			return false;
 		}
 
 		const AcpSessionState* root_session = FindAcpSessionForChat(app, root_chat->id);

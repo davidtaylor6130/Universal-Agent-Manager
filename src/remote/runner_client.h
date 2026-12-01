@@ -321,6 +321,7 @@ namespace uam::remote
 		bool m_providerNativeContext = false;
 		bool m_centralProviderConfiguration = false;
 		bool m_geminiThinkingConfiguration = false;
+		bool m_geminiCustomAgentLimitsConfiguration = false;
 		bool m_hostInstructionsOnlyConfiguration = false;
 		bool m_providerConfigurationLocation = false;
 		bool m_claudeTerminalFastConfiguration = false;

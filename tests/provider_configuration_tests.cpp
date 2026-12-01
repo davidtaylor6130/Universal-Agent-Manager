@@ -2904,6 +2904,51 @@ UAM_TEST(GeminiThinkingDisabledCentralSetupProducesExactImmutableManifest)
 	UAM_ASSERT(!uam::PrepareProviderConfiguration(temp.root / "data", settings, chat, host, temp.root, inherited, error, nullptr, "0.38.1"));
 }
 
+UAM_TEST(GeminiCustomAgentLimitsTurnOffNativeSkillsAndSubagentsInSystemSettings)
+{
+	TempDir temp("uam-gemini-agent-limits");
+	AppSettings settings; settings.central_provider_configuration.enabled = false;
+	ChatSession chat; chat.provider_id = "gemini-cli";
+	const auto host = uam::execution_hosts::LocalHost();
+	std::string error;
+	// Without a custom agent nothing is staged; with one, the immutable launch configuration carries the limits.
+	uam::ProviderConfigurationBundle plain;
+	UAM_ASSERT(uam::PrepareProviderConfiguration(temp.root / "data", settings, chat, host, temp.root, plain, error));
+	UAM_ASSERT(plain.local_directory.empty());
+	uam::ProviderConfigurationBundle limited;
+	UAM_ASSERT(uam::PrepareProviderConfiguration(temp.root / "data", settings, chat, host, temp.root, limited, error, nullptr, {}, false, false, true));
+	UAM_ASSERT(!limited.local_directory.empty());
+	UAM_ASSERT_EQ(limited.manifest["geminiCustomAgentLimits"], nlohmann::json(true));
+	auto invalid = limited.manifest; invalid["geminiCustomAgentLimits"] = false;
+	UAM_ASSERT(!uam::provider_setup::ValidateManifest(invalid, error));
+	// Another provider never receives the Gemini key.
+	ChatSession codex = chat; codex.provider_id = "codex-cli";
+	uam::ProviderConfigurationBundle other;
+	UAM_ASSERT(uam::PrepareProviderConfiguration(temp.root / "data", settings, codex, host, temp.root, other, error, nullptr, {}, false, false, true));
+	UAM_ASSERT(!other.manifest.contains("geminiCustomAgentLimits"));
+
+	// The host's own settings survive; the limits win over a host that enabled skills and agents.
+	const auto source = temp.root / "system.json";
+	const auto original = nlohmann::json{{"skills", {{"enabled", true}, {"disabled", nlohmann::json::array({"private-skill"})}}},
+	    {"experimental", {{"enableAgents", true}}}, {"tools", {{"exclude", nlohmann::json::array({"web_fetch"})}}}, {"security", {{"auth", {{"selectedType", "oauth-personal"}}}}}};
+	UAM_ASSERT(uam::io::WriteTextFile(source, original.dump()));
+	uam::provider_setup::Environment environment{{"GEMINI_CLI_SYSTEM_SETTINGS_PATH", source.string()}, {"GEMINI_CLI_HOME", (temp.root / "home").string()}};
+	std::vector<std::string> argv{"gemini", "--acp"};
+	UAM_ASSERT(uam::provider_setup::Apply("gemini-cli", limited.local_directory, temp.root, argv, environment, error));
+	const auto snapshot = nlohmann::json::parse(ReadFile(uam::paths::PathFromUtf8(uam::provider_setup::EnvironmentValue(environment, "GEMINI_CLI_SYSTEM_SETTINGS_PATH"))));
+	UAM_ASSERT_EQ(snapshot["skills"]["enabled"], nlohmann::json(false));
+	UAM_ASSERT_EQ(snapshot["skills"]["disabled"], original["skills"]["disabled"]);
+	UAM_ASSERT_EQ(snapshot["experimental"]["enableAgents"], nlohmann::json(false));
+	UAM_ASSERT_EQ(snapshot["tools"]["exclude"], nlohmann::json::array({"web_fetch", "activate_skill", "invoke_agent"}));
+	UAM_ASSERT_EQ(snapshot["security"], original["security"]);
+	UAM_ASSERT_EQ(ReadFile(source), original.dump());
+	// A malformed host setting refuses the launch instead of starting Gemini without the limits.
+	UAM_ASSERT(uam::io::WriteTextFile(source, nlohmann::json{{"tools", {{"exclude", "web_fetch"}}}}.dump()));
+	auto refused = uam::provider_setup::Environment{{"GEMINI_CLI_SYSTEM_SETTINGS_PATH", source.string()}, {"GEMINI_CLI_HOME", (temp.root / "home").string()}};
+	argv = {"gemini", "--acp"};
+	UAM_ASSERT(!uam::provider_setup::Apply("gemini-cli", limited.local_directory, temp.root, argv, refused, error));
+}
+
 UAM_TEST(RequiredSessionMcpPreparationSurvivesDisabledCentralSetup)
 {
 	TempDir temp("uam-required-session-mcp");

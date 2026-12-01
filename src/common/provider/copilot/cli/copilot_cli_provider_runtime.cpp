@@ -529,6 +529,15 @@ bool CopilotCliProviderRuntime::StageInteractiveAgentInstructions(const Executio
 	return true;
 }
 
+CustomAgentNativeLimits CopilotCliProviderRuntime::CustomAgentNativeLimitsFor(const CustomAgentNativeLimitRoute& route) const
+{
+	// Checked on Copilot CLI 1.0.117: `skill` carries the skill list and `task` (with read_agent, write_agent and
+	// list_agents) delegates to subagents. CLI View hides them with --excluded-tools; Chat excludes them in the SDK
+	// session setup (see OnAcpBuildSessionSetupRequest), locally and over SSH.
+	if (route.cli_view) return {.supported = true, .launch_arguments = {"--excluded-tools=skill,task,read_agent,write_agent,list_agents"}};
+	return {.supported = true, .structured_setup = true};
+}
+
 MessageRole CopilotCliProviderRuntime::RoleFromNativeType(const ProviderProfile& profile, std::string_view native_type) const
 {
 	return uam::provider_runtime_internal::RoleFromNativeType(profile, native_type);

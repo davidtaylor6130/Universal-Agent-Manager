@@ -166,6 +166,91 @@ UAM_TEST(ImportedOpenCodePolicyReachesActualChildEnvironment)
 }
 #endif
 
+UAM_TEST(CustomAgentNativeLimitsMatchEachProviderRoute)
+{
+	const auto limits = [](const char* provider, bool cli_view, bool remote, const char* capability)
+	{ return ProviderRuntimeRegistry::ResolveById(provider).CustomAgentNativeLimitsFor({.cli_view = cli_view, .remote = remote, .execution_capability = capability}); };
+	for (const bool cli_view : {false, true})
+		for (const bool remote : {false, true})
+		{
+			const auto claude = limits("claude-cli", cli_view, remote, "uam-prompt-injected");
+			UAM_ASSERT(claude.supported);
+			UAM_ASSERT_EQ(claude.launch_arguments, (std::vector<std::string>{"--disallowedTools", "Skill", "SlashCommand", "Agent", "Task"}));
+			const auto codex = limits("codex-cli", cli_view, remote, "uam-central-native-setup");
+			UAM_ASSERT(codex.supported);
+			UAM_ASSERT(uam::ranges::Contains(codex.launch_arguments, "agents.enabled=false"));
+			UAM_ASSERT(uam::ranges::Contains(codex.launch_arguments, "features.multi_agent_v2=false"));
+			UAM_ASSERT(uam::ranges::Contains(codex.launch_arguments, "skills.include_instructions=false"));
+			UAM_ASSERT(uam::ranges::Contains(codex.launch_arguments, "features.skill_search=false"));
+			UAM_ASSERT(std::ranges::find(codex.launch_arguments, "--disable") == codex.launch_arguments.end());
+			const auto gemini = limits("gemini-cli", cli_view, remote, "uam-prompt-injected");
+			UAM_ASSERT(gemini.supported && gemini.provider_configuration && gemini.launch_arguments.empty());
+			const auto copilot = limits("copilot-cli", cli_view, remote, "copilot-native-agent-plugin");
+			UAM_ASSERT(copilot.supported);
+			UAM_ASSERT_EQ(copilot.structured_setup, !cli_view);
+			UAM_ASSERT_EQ(copilot.launch_arguments, cli_view ? std::vector<std::string>{"--excluded-tools=skill,task,read_agent,write_agent,list_agents"} : std::vector<std::string>{});
+			UAM_ASSERT(!limits("antigravity-cli", cli_view, remote, "uam-prompt-injected").supported);
+			// OpenCode holds them only through local Chat's agent adapter, where the custom agent is OpenCode's own agent.
+			UAM_ASSERT_EQ(limits("opencode-cli", cli_view, remote, "opencode-native-agent-config").supported, !cli_view);
+			UAM_ASSERT(!limits("opencode-cli", cli_view, remote, "uam-prompt-injected").supported);
+			UAM_ASSERT(!limits("opencode-cli", cli_view, remote, "uam-central-native-setup").supported);
+		}
+	UAM_ASSERT_EQ(uam::CustomAgentNativeLimitRefusal("Antigravity CLI", false),
+	              std::string("Antigravity CLI cannot keep its own skills and subagents within this agent's lists, so UAM will not start the agent there."));
+}
+
+UAM_TEST(CopilotChatSetupExcludesNativeSkillAndSubagentToolsForCustomAgents)
+{
+	const IProviderRuntime& runtime = ProviderRuntimeRegistry::ResolveById("copilot-cli");
+	ChatSession chat;
+	chat.id = "copilot-agent-limits";
+	chat.provider_id = "copilot-cli";
+	for (const std::string agent : {"reviewer", "build", "plan", ""})
+	{
+		uam::AcpSessionState session;
+		session.provider_id = chat.provider_id;
+		session.active_uam_agent_id = agent;
+		std::string method;
+		const nlohmann::json request = runtime.OnAcpBuildSessionSetupRequest(session, 7, chat, "/workspace", true, method);
+		UAM_ASSERT_EQ(method, std::string("session.create"));
+		const nlohmann::json& params = request.at("params");
+		if (agent == "reviewer")
+			UAM_ASSERT_EQ(params.at("excludedTools"), nlohmann::json::array({"builtin:skill", "builtin:task", "builtin:read_agent", "builtin:write_agent", "builtin:list_agents"}));
+		else
+			UAM_ASSERT(!params.contains("excludedTools"));
+	}
+}
+
+UAM_TEST(ChatRefusesCustomAgentWhoseProviderCannotHoldItsLists)
+{
+	TempDir temp("uam-agent-limits-refusal");
+	for (const std::string provider : {"antigravity-cli", "opencode-cli"})
+	{
+		uam::AppState app;
+		app.data_root = temp.root / ("data-" + provider);
+		app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+		ChatSession chat;
+		chat.id = "agent-limits-" + provider;
+		chat.provider_id = provider;
+		chat.workspace_directory = temp.root.string();
+		chat.execution_host_id = "local";
+		chat.uam_control_enabled = false;
+		app.chats.push_back(chat);
+		uam::AcpSessionState session;
+		session.active_uam_agent_id = "reviewer";
+		session.active_uam_agent_instructions = "Review the release.";
+		session.active_uam_agent_workspace_access = "write";
+		// Central Setup carries the role but runs OpenCode's own agent, so its skills and Task would stay open.
+		session.active_uam_agent_execution_capability = "uam-central-native-setup";
+		std::string error;
+		UAM_ASSERT(!uam::acp_detail::StartAcpProcessForChat(app, session, app.chats.front(), &error));
+		const std::string title = provider == "opencode-cli" ? "OpenCode" : "Antigravity CLI";
+		UAM_ASSERT_EQ(error, title + " cannot keep its own skills and subagents within this agent's lists, so UAM will not start the agent there.");
+		UAM_ASSERT_EQ(session.last_error, error);
+		UAM_ASSERT(!session.running);
+	}
+}
+
 UAM_TEST(GenericAcpPermissionReviewPreservesNonObjectJsonInput)
 {
 	for (const nlohmann::json input : {nlohmann::json("git status"), nlohmann::json::array({"git", "status"}), nlohmann::json(7), nlohmann::json(true), nlohmann::json(nullptr)})
