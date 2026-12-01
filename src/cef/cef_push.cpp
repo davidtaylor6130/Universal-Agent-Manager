@@ -22,6 +22,7 @@
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 // ---------------------------------------------------------------------------
@@ -46,6 +47,7 @@ namespace
 	// progress. Summaries that introduce a pending permission or user-input
 	// request, or a new CLI launch, bypass the throttle so prompts are never delayed.
 	constexpr std::chrono::milliseconds kChatSummaryMinPushInterval{100};
+	constexpr std::chrono::seconds kInitialDesktopSnapshotHold{1};
 
 	std::unordered_map<std::string, std::chrono::steady_clock::time_point> g_last_summary_push_time_by_chat_id;
 	bool g_state_push_deferred = false;
@@ -70,11 +72,37 @@ namespace
 	nlohmann::json g_last_pushed_cli_version_manager_fingerprint;
 	nlohmann::json g_last_pushed_shell_actions_fingerprint;
 	nlohmann::json g_last_pushed_compute_pool_usage_fingerprint;
+	nlohmann::json g_last_pushed_execution_host_load_fingerprint;
 	nlohmann::json g_last_pushed_pr_watches_fingerprint;
+	nlohmann::json g_last_pushed_timers_fingerprint;
 	std::string g_last_pushed_shell_action_notification;
 	std::string g_last_pushed_status_line;
 	std::string g_last_pushed_selected_chat_id;
 	nlohmann::json g_last_pushed_chat_order_fingerprint;
+	// Model catalogue ids the page holds from patches; patches send only catalogues missing here.
+	std::unordered_set<std::string> g_sent_model_catalog_ids;
+	// After the set is cleared, the next patch with chats tells the page to clear its table too, so both stay equal.
+	bool g_model_catalogs_reset_pending = false;
+	// Large fields of each chat as the page last received them in a patch, under a revision the page keeps beside
+	// its copy. A patch leaves out a field (or the leading array entries) that still matches (#947).
+	struct RetainedChatFields
+	{
+		std::uint64_t revision = 0;
+		nlohmann::json fields = nlohmann::json::object();
+	};
+	std::unordered_map<std::string, RetainedChatFields> g_retained_chat_fields_by_chat_id;
+	// Process-wide and never reused, so a page copy from before a reset can never match a later revision.
+	std::uint64_t g_last_retained_chat_fields_revision = 0;
+	// Live-session fields that grow with a turn or a session (tool calls carry up to 64 KB of content each) or are
+	// long lists that rarely change. Every other acpSession field is small and always sent.
+	constexpr const char* kRetainedAcpSessionFields[] = {"toolCalls", "turnEvents", "availableCommands", "availableModes",
+	    "diagnostics", "planEntries", "nativeModelOptions", "providerUsage", "recentStderr"};
+	// The first desktop full reply supplies the initial state; a prior poll must not duplicate that catalogue.
+	// Preparation is not a browser acknowledgement. Reloads and IPC recovery keep using full state pulls.
+	bool g_initial_desktop_snapshot_prepared = false;
+	std::optional<std::chrono::steady_clock::time_point> g_initial_desktop_snapshot_hold_started_at;
+	// ponytail: a cap instead of tracking which ids the page still references; a reset only resends catalogues.
+	constexpr std::size_t kMaxSentModelCatalogIds = 256;
 	// Digest of each chat's compact summary at its last push; a poll tick builds JSON only for chats whose digest moved.
 	std::unordered_map<std::string, std::uint64_t> g_last_pushed_chat_digests_by_chat_id;
 	// Pushes reuse values by revision stamp (see StateSerializer::StampedCacheMode). A push that starts at least
@@ -205,32 +233,41 @@ namespace
 	void ResetPatchBaselines(const uam::AppState& app, nlohmann::json fingerprint_state)
 	{
 		StripVolatileAcpWaitTelemetry(fingerprint_state);
-		g_last_pushed_folders_fingerprint = fingerprint_state.at("folders");
-		g_last_pushed_resource_collections_fingerprint = fingerprint_state.at("resourceCollections");
-		g_last_pushed_providers_fingerprint = fingerprint_state.at("providers");
-		g_last_pushed_provider_model_catalogs_fingerprint = fingerprint_state.at("providerModelCatalogs");
+		g_last_pushed_folders_fingerprint = std::move(fingerprint_state.at("folders"));
+		g_last_pushed_resource_collections_fingerprint = std::move(fingerprint_state.at("resourceCollections"));
+		g_last_pushed_providers_fingerprint = std::move(fingerprint_state.at("providers"));
+		g_last_pushed_provider_model_catalogs_fingerprint = std::move(fingerprint_state.at("providerModelCatalogs"));
 		// The serializer may omit the slice only relative to a baseline it saw compared; this one came from elsewhere.
 		uam::StateSerializer::ForgetCatalogMemo();
-		g_last_pushed_startup_native_imports_fingerprint = fingerprint_state.at("startupNativeImports");
+		g_last_pushed_startup_native_imports_fingerprint = std::move(fingerprint_state.at("startupNativeImports"));
 		g_last_pushed_settings_fingerprint = SerializeSettingsForPatch(app);
-		g_last_pushed_memory_fingerprint = fingerprint_state.at("memoryActivity");
-		g_last_pushed_cli_version_manager_fingerprint = fingerprint_state.at("cliVersionManager");
-		g_last_pushed_shell_actions_fingerprint = fingerprint_state.at("shellActions");
-		g_last_pushed_compute_pool_usage_fingerprint = fingerprint_state.at("computePoolUsage");
-		g_last_pushed_pr_watches_fingerprint = fingerprint_state.at("prWatches");
+		g_last_pushed_memory_fingerprint = std::move(fingerprint_state.at("memoryActivity"));
+		g_last_pushed_cli_version_manager_fingerprint = std::move(fingerprint_state.at("cliVersionManager"));
+		g_last_pushed_shell_actions_fingerprint = std::move(fingerprint_state.at("shellActions"));
+		g_last_pushed_compute_pool_usage_fingerprint = std::move(fingerprint_state.at("computePoolUsage"));
+		g_last_pushed_execution_host_load_fingerprint = std::move(fingerprint_state.at("executionHostLoad"));
+		g_last_pushed_pr_watches_fingerprint = std::move(fingerprint_state.at("prWatches"));
+		g_last_pushed_timers_fingerprint = std::move(fingerprint_state.at("timers"));
 		g_last_pushed_shell_action_notification = uam::nlohmann_json::TrimmedStringValue(fingerprint_state, {"shellActionNotification"});
 		g_last_pushed_status_line = fingerprint_state.value("statusLine", std::string{});
 		g_last_pushed_selected_chat_id = ChatDomainService().SelectedChatId(app);
 		g_last_pushed_chat_order_fingerprint = ChatOrderForPatch(app);
 		g_last_pushed_chat_summaries_by_chat_id.clear();
 		g_last_summary_push_time_by_chat_id.clear();
+		g_sent_model_catalog_ids.clear();
+		g_model_catalogs_reset_pending = false;
+		// Patches after a full state send each chat's large fields whole once; the page's older copies are then replaced.
+		g_retained_chat_fields_by_chat_id.clear();
+		if (const nlohmann::json::const_iterator catalogs = fingerprint_state.find("modelCatalogs"); catalogs != fingerprint_state.end() && catalogs->is_object())
+			for (const auto& entry : catalogs->items()) g_sent_model_catalog_ids.insert(entry.key());
 		g_last_runtime_state_rebuild_at = {};
 		g_last_runtime_urgent_signature.clear();
 		g_state_push_deferred = false;
 
-		const nlohmann::json& chats = fingerprint_state.at("chats");
+		// This snapshot is owned here and discarded after baseline extraction; transfer its summaries.
+		nlohmann::json& chats = fingerprint_state.at("chats");
 
-		for (const nlohmann::json& chat : chats)
+		for (nlohmann::json& chat : chats)
 		{
 			if (!chat.is_object())
 			{
@@ -243,7 +280,7 @@ namespace
 				continue;
 			}
 
-			g_last_pushed_chat_summaries_by_chat_id[chat_id] = chat;
+			g_last_pushed_chat_summaries_by_chat_id[chat_id] = std::move(chat);
 		}
 
 		// The pushed state covers every compact summary field, so its digests are the next tick's baseline.
@@ -397,7 +434,7 @@ namespace
 				}
 				else
 				{
-					diff.changed_chats.push_back(chat);
+					diff.changed_chats.push_back(std::move(chat));
 					diff.changed_digests.push_back(digest);
 					g_last_summary_push_time_by_chat_id[chat_id] = now;
 				}
@@ -434,9 +471,78 @@ namespace
 			{
 				g_last_pushed_chat_summaries_by_chat_id.erase(chat_id.get<std::string>());
 				g_last_pushed_chat_digests_by_chat_id.erase(chat_id.get<std::string>());
+				g_retained_chat_fields_by_chat_id.erase(chat_id.get<std::string>());
 			}
 			data["removedChatIds"] = std::move(diff.removed_chat_ids);
 		}
+	}
+
+	bool IsEmptyRetainedField(const nlohmann::json& value)
+	{
+		return value.is_null() || ((value.is_array() || value.is_object()) && value.empty()) || (value.is_string() && value.get_ref<const std::string&>().empty());
+	}
+
+	/// <summary>
+	/// Leaves out of a patched chat the large fields the page already holds for it (#947): a PNG customIcon with its
+	/// data URL, and the live-session fields in kRetainedAcpSessionFields (named "acpSession.toolCalls" and so on).
+	/// "reusedFields" maps a field to true (unchanged, omitted) or, for an array, to the count of leading entries the
+	/// page keeps from its copy, the patch carrying only the entries after them; "reusedFieldsFrom" names the
+	/// revision of that copy. While any such field is non-empty, "retainedFieldsRevision" asks the page to keep this
+	/// patch's values. A page without that revision leaves the chat out, applies the rest and pulls full state, which clears this record.
+	/// </summary>
+	void ReuseRetainedChatFields(nlohmann::json& chat)
+	{
+		const std::string chat_id = uam::nlohmann_json::TrimmedStringValue(chat, {"id"});
+		if (chat_id.empty()) return;
+		const auto known = g_retained_chat_fields_by_chat_id.find(chat_id);
+		nlohmann::json current = nlohmann::json::object();
+		nlohmann::json reused = nlohmann::json::object();
+		const auto reuse = [&](nlohmann::json& owner, const char* field_name, const std::string& name)
+		{
+			const nlohmann::json::iterator field = owner.find(field_name);
+			if (field == owner.end() || IsEmptyRetainedField(*field)) return;
+			nlohmann::json value = std::move(*field);
+			const nlohmann::json* previous = nullptr;
+			if (known != g_retained_chat_fields_by_chat_id.end())
+				if (const nlohmann::json::const_iterator found = known->second.fields.find(name); found != known->second.fields.end()) previous = &*found;
+			std::size_t kept = 0;
+			const bool arrays = previous != nullptr && previous->is_array() && value.is_array();
+			if (arrays)
+				while (kept < value.size() && kept < previous->size() && (*previous)[kept] == value[kept]) ++kept;
+			// The prefix scan already compared every entry of two arrays; only other values need a full comparison.
+			if (arrays ? kept == value.size() && kept == previous->size() : previous != nullptr && *previous == value)
+			{
+				owner.erase(field);
+				reused[name] = true;
+			}
+			else if (kept > 0)
+			{
+				// A streamed turn appends: earlier turn events and finished tool calls stay with the page.
+				*field = nlohmann::json(value.begin() + static_cast<std::ptrdiff_t>(kept), value.end());
+				reused[name] = kept;
+			}
+			else
+				*field = value;
+			current[name] = std::move(value);
+		};
+		// Other icons are a few bytes; a PNG icon carries its whole file as a data URL.
+		if (const nlohmann::json::const_iterator icon = chat.find("customIcon"); icon != chat.end() && icon->is_object() && icon->contains("dataUrl"))
+			reuse(chat, "customIcon", "customIcon");
+		if (const nlohmann::json::iterator acp = chat.find("acpSession"); acp != chat.end() && acp->is_object())
+			for (const char* field_name : kRetainedAcpSessionFields) reuse(*acp, field_name, std::string("acpSession.") + field_name);
+		if (!reused.empty())
+		{
+			chat["reusedFields"] = std::move(reused);
+			chat["reusedFieldsFrom"] = known->second.revision;
+		}
+		if (current.empty())
+		{
+			if (known != g_retained_chat_fields_by_chat_id.end()) g_retained_chat_fields_by_chat_id.erase(known);
+			return;
+		}
+		const std::uint64_t revision = ++g_last_retained_chat_fields_revision;
+		chat["retainedFieldsRevision"] = revision;
+		g_retained_chat_fields_by_chat_id[chat_id] = RetainedChatFields{revision, std::move(current)};
 	}
 
 	std::string BuildStatePatchMessage(const uam::AppState& app, const nlohmann::json& fingerprint_state, bool* has_payload = nullptr)
@@ -467,7 +573,9 @@ namespace
 
 		AddChangedJsonField(data, "shellActions", fingerprint_state.at("shellActions"), g_last_pushed_shell_actions_fingerprint);
 		AddChangedJsonField(data, "computePoolUsage", fingerprint_state.at("computePoolUsage"), g_last_pushed_compute_pool_usage_fingerprint);
+		AddChangedJsonField(data, "executionHostLoad", fingerprint_state.at("executionHostLoad"), g_last_pushed_execution_host_load_fingerprint);
 		AddChangedJsonField(data, "prWatches", fingerprint_state.at("prWatches"), g_last_pushed_pr_watches_fingerprint);
+		AddChangedJsonField(data, "timers", fingerprint_state.at("timers"), g_last_pushed_timers_fingerprint);
 
 		const std::string shell_notification = uam::nlohmann_json::TrimmedStringValue(fingerprint_state, {"shellActionNotification"});
 		if (shell_notification != g_last_pushed_shell_action_notification)
@@ -492,21 +600,42 @@ namespace
 		ApplyChatPatchDiff(data, BuildChatPatchDiff(app));
 		if (nlohmann::json::iterator chats = data.find("chats"); chats != data.end())
 		{
+			// Chats reference their catalogue by id; only catalogues the page has not been sent yet travel with them.
+			nlohmann::json catalogs = nlohmann::json::object();
 			for (nlohmann::json& chat : *chats)
 			{
 				const ChatSession* source = ChatDomainService().FindChatById(app, chat.value("id", ""));
-				if (source == nullptr) continue;
-				const nlohmann::json::const_iterator acp = chat.find("acpSession");
+				if (source == nullptr)
+				{
+					// Sent without a revision, so the page drops its copy; native must forget its own too.
+					g_retained_chat_fields_by_chat_id.erase(uam::nlohmann_json::TrimmedStringValue(chat, {"id"}));
+					continue;
+				}
+				const nlohmann::json::iterator acp = chat.find("acpSession");
 				if (acp != chat.end() && acp->contains("catalogDigest"))
 				{
 					// Hydration rebuilds the session summary only; keep the scan's managed subagent count.
 					const nlohmann::json managed_subagent_count = chat.value("managedSubagentCount", nlohmann::json(0));
-					chat = uam::StateSerializer::SerializeChatSummary(app, *source);
+					chat = uam::StateSerializer::SerializeChatSummary(app, *source, &catalogs);
 					chat["managedSubagentCount"] = managed_subagent_count;
 				}
+				else if (acp != chat.end())
+					uam::StateSerializer::ReferenceModelCatalog(*acp, catalogs);
 				// The frontend replaces the whole chat, so a patched PNG icon needs its data URL as in stateUpdate.
 				uam::icons::AddFrontendAsset(chat, app.data_root, source->custom_icon);
+				// ...unless the page already holds it, or the chat's other large fields, from an earlier patch.
+				ReuseRetainedChatFields(chat);
 			}
+			nlohmann::json unsent = nlohmann::json::object();
+			if (g_model_catalogs_reset_pending || g_sent_model_catalog_ids.size() > kMaxSentModelCatalogIds)
+			{
+				g_sent_model_catalog_ids.clear();
+				g_model_catalogs_reset_pending = false;
+				data["modelCatalogsReset"] = true;
+			}
+			for (auto& entry : catalogs.items())
+				if (g_sent_model_catalog_ids.insert(entry.key()).second) unsent[entry.key()] = std::move(entry.value());
+			if (!unsent.empty()) data["modelCatalogs"] = std::move(unsent);
 		}
 		AddChangedJsonField(data, "chatOrder", ChatOrderForPatch(app), g_last_pushed_chat_order_fingerprint);
 		if (has_payload != nullptr)
@@ -580,6 +709,28 @@ namespace uam
 	void SetStatePatchObserverForTests(void (*observer)(const std::string& message))
 	{
 		g_state_patch_observer = observer;
+	}
+
+	void ForgetSentModelCatalogs()
+	{
+		g_sent_model_catalog_ids.clear();
+		g_model_catalogs_reset_pending = true;
+		// A reloaded page holds no chat field copies either; the next patch sends each chat's large fields whole.
+		g_retained_chat_fields_by_chat_id.clear();
+	}
+
+	void PrepareInitialDesktopStatePushBaseline(const AppState& app, nlohmann::json snapshot, bool summary_only)
+	{
+		const bool first_snapshot = !std::exchange(g_initial_desktop_snapshot_prepared, true);
+		// Even a loading or non-summary reply releases the initial poll hold. A loading summary is an exact
+		// baseline too: the later loaded chat catalogue must still publish its ordinary changed-chat patch.
+		if (!first_snapshot || !summary_only || app.state_revision != 0) return;
+		const StateSerializer::ScopedStampedCacheMode exact(StateSerializer::StampedCacheMode::Exact);
+		const StateSerializer::StablePass stable_pass;
+		StateSerializer::CaptureCatalogInputs(app);
+		ResetPatchBaselines(app, std::move(snapshot));
+		// Desktop pulls retain the existing reset/resend contract for the next patch that carries chats.
+		ForgetSentModelCatalogs();
 	}
 
 	bool HasDeferredStatePush()
@@ -696,6 +847,22 @@ namespace uam
 	{
 		const auto now = g_state_push_clock();
 		std::string urgent_signature = RuntimeUrgentSignature(app);
+		// A real desktop has not received any full state yet. Its first bridge snapshot covers these changes;
+		// sending a diff now duplicates all chats and can overtake that snapshot on the separate push channel.
+		// Headless polling and explicit request-handler pushes retain their ordinary revision/publication path.
+		if (browser && !g_initial_desktop_snapshot_prepared && app.state_revision == 0 && urgent_signature.empty())
+		{
+			if (!g_initial_desktop_snapshot_hold_started_at) g_initial_desktop_snapshot_hold_started_at = now;
+			const auto due = *g_initial_desktop_snapshot_hold_started_at + kInitialDesktopSnapshotHold;
+			// A failed frontend must not stop revisions advancing for phone clients. Schedule the existing
+			// deferred-push wakeup too, so even a single held change publishes when this bounded hold ends.
+			if (now >= *g_initial_desktop_snapshot_hold_started_at && now < due)
+			{
+				if (!g_state_push_deferred || due < g_deferred_state_push_due_at || g_deferred_state_push_due_at <= now) g_deferred_state_push_due_at = due;
+				g_state_push_deferred = true;
+				return false;
+			}
+		}
 		if (urgent_signature != g_last_runtime_urgent_signature) urgent = true;
 		if (!urgent && g_last_runtime_state_rebuild_at != std::chrono::steady_clock::time_point{} &&
 		    now - g_last_runtime_state_rebuild_at < kChatSummaryMinPushInterval)

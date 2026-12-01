@@ -161,6 +161,8 @@ UAM_TEST(ImportedOpenCodePolicyReachesActualChildEnvironment)
 	UAM_ASSERT_EQ(permission["task"], nlohmann::json("deny"));
 	UAM_ASSERT_EQ(permission["uam-computer_computer_observe"], nlohmann::json("deny"));
 	UAM_ASSERT_EQ(permission["uam-computer_computer_action"], nlohmann::json("deny"));
+	// The agent approves no skills, so OpenCode's own skill tool is denied in the global copy too.
+	UAM_ASSERT_EQ(permission["skill"], nlohmann::json({{"*", "deny"}}));
 }
 #endif
 
@@ -357,7 +359,7 @@ namespace
 		uam::AcpSessionState& Session() { return *app.acp_sessions.front(); }
 		std::size_t Count()
 		{
-			return uam::StateSerializer::Serialize(app)["chats"][0]["acpSession"]["backgroundTaskCount"].get<std::size_t>();
+			return uam_test::SerializeStateInline(app)["chats"][0]["acpSession"]["backgroundTaskCount"].get<std::size_t>();
 		}
 		void Event(const std::string& method, const nlohmann::json& params)
 		{
@@ -976,11 +978,11 @@ UAM_TEST(CliProviderInstallBlocksMatchingRuntimeStarts)
 	session.running = true;
 	std::string error;
 	UAM_ASSERT(!uam::acp_detail::StartAcpProcessForChat(app, session, chat, &error));
-	UAM_ASSERT_EQ(error, std::string("This provider is being updated on this machine. Retry when the update finishes."));
+	UAM_ASSERT_EQ(error, std::string("This provider is being updated on this machine; retry when it finishes."));
 	UAM_ASSERT(session.running);
 	error.clear();
 	UAM_ASSERT(!uam::PrepareAcpSessionForCliTerminalLaunch(app, chat, &error));
-	UAM_ASSERT_EQ(error, std::string("This provider is being updated on this machine. Retry when the update finishes."));
+	UAM_ASSERT_EQ(error, std::string("This provider is being updated on this machine; retry when it finishes."));
 	app.chats.push_back(chat);
 	std::unique_ptr<uam::CliTerminalState> terminal = std::make_unique<uam::CliTerminalState>();
 	terminal->frontend_chat_id = chat.id;
@@ -1402,7 +1404,7 @@ UAM_TEST(StoppingDisconnectedRemoteTurnDoesNotClaimSuccessOrClearRecovery)
 	UAM_ASSERT(!uam::CancelAcpTurn(app, chat.id, &error));
 	UAM_ASSERT(app.acp_sessions.front()->remote_stop_unconfirmed);
 	UAM_ASSERT(app.chats.front().remote_stop_cleanup_pending);
-	UAM_ASSERT(error.find("Reconnecting to confirm") != std::string::npos);
+	UAM_ASSERT(error.find("reconnecting to confirm") != std::string::npos);
 	UAM_ASSERT(!uam::StopAcpSession(app, chat.id));
 	UAM_ASSERT(app.chats.front().remote_turn_reconnect_pending);
 	UAM_ASSERT(app.acp_sessions.front()->reconnect_pending);
@@ -2305,7 +2307,7 @@ UAM_TEST(AcpTimeoutStoppedTurnRestartsItsOutputLessDeliveredPrompt)
 		session->provider_id = chat.provider_id;
 		session->session_id = chat.native_session_id;
 		session->lifecycle_state = "error";
-		session->last_error = "Codex turn timed out after 60 seconds without provider activity. The delivered prompt was not replayed.";
+		session->last_error = "Codex turn timed out after 60 seconds without provider activity; the delivered prompt was not replayed.";
 		if (scenario != "plain-stop") session->timeout_stop_error = session->last_error;
 		if (scenario == "stopping") session->local_stop_pending = true;
 		app.acp_sessions.push_back(std::move(session));
@@ -2471,7 +2473,7 @@ UAM_TEST(AcpColdUnsentCacheRequiresRetainedNativeHistoryForAuthoritativeProjecti
 	UAM_ASSERT(app.chats.front().messages_loaded && app.chats.front().messages.size() == 2);
 	UAM_ASSERT_EQ(uam::KnownUnsentAcpMessageIndices(app, app.chats.front()), std::vector<int>({0, 1}));
 	UAM_ASSERT_EQ(uam::RecoverableUnsentAcpMessageIndices(app, app.chats.front()), std::vector<int>({1}));
-	const nlohmann::json state = uam::StateSerializer::Serialize(app);
+	const nlohmann::json state = uam_test::SerializeStateInline(app);
 	UAM_ASSERT(state.at("chats").at(0).at("acpSession").at("unsentMessageIndices") == nlohmann::json::array({0, 1}));
 	UAM_ASSERT(state.at("chats").at(0).at("acpSession").at("recoverableUnsentMessageIndices") == nlohmann::json::array({1}));
 }
@@ -2927,7 +2929,7 @@ UAM_TEST(AcpPromptMarkerSaveFailurePreservesRetryAffordanceBeforeWrite)
 	UAM_ASSERT(app.chats.front().messages.front().interrupted);
 	UAM_ASSERT(app.chats.front().messages.front().acp_prompt_not_sent);
 	UAM_ASSERT_EQ(raw_session->last_error,
-	              std::string("Prompt is waiting for its delivery intent to be saved."));
+	              std::string("The prompt is waiting to be saved before it is sent."));
 	UAM_ASSERT_EQ(raw_session->prompt_request_id, 0);
 	UAM_ASSERT(raw_session->pending_request_methods.empty());
 	PlatformServicesFactory::Instance().process_service.StopStdioProcess(*raw_session, true);
@@ -3110,11 +3112,11 @@ UAM_TEST(AcpOpenCodeRequestTimeoutIsLabelledOnlyAfterItsLaunchLimit)
 		UAM_ASSERT_EQ(raw->timeout_stop_error, raw->last_error);
 		UAM_ASSERT_EQ(raw->timeout_stop_label, std::string(past_limit ? "OpenCode request timeout" : "An OpenCode provider timeout"));
 		UAM_ASSERT_EQ(raw->timeout_stop_seconds, past_limit ? 1800 : 0);
-		nlohmann::json acp = uam::StateSerializer::Serialize(app)["chats"][0]["acpSession"];
+		nlohmann::json acp = uam_test::SerializeStateInline(app)["chats"][0]["acpSession"];
 		UAM_ASSERT_EQ(acp["timeoutStop"], (nlohmann::json{{"label", raw->timeout_stop_label}, {"seconds", raw->timeout_stop_seconds}}));
 		// Any later error retires the timeout presentation.
 		raw->last_error = "A different later failure.";
-		acp = uam::StateSerializer::Serialize(app)["chats"][0]["acpSession"];
+		acp = uam_test::SerializeStateInline(app)["chats"][0]["acpSession"];
 		UAM_ASSERT(acp["timeoutStop"].is_null());
 	}
 }
@@ -3450,11 +3452,39 @@ namespace
 	};
 }
 
+UAM_TEST(MemoryPushThrottleCapsABacklogButPublishesALoneChange)
+{
+	using namespace std::chrono_literals;
+	const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+	uam::MemoryPushThrottle throttle;
+	UAM_ASSERT(!throttle.Due(false, t0));
+	// A lone change publishes on its own tick.
+	UAM_ASSERT(throttle.Due(true, t0));
+	throttle.Pushed(t0);
+	// A backlog finishing a chat every 250 ms tick waits out the 2 s interval, then publishes once.
+	UAM_ASSERT(!throttle.Due(true, t0 + 250ms));
+	UAM_ASSERT(!throttle.Due(false, t0 + 1750ms));
+	UAM_ASSERT(throttle.Due(false, t0 + 2s));
+	throttle.Pushed(t0 + 2s);
+	// A push for another reason carries a pending change, so nothing is left owing.
+	UAM_ASSERT(!throttle.Due(true, t0 + 3s));
+	throttle.Pushed(t0 + 3s);
+	UAM_ASSERT(!throttle.Due(false, t0 + 6s));
+	// A push with nothing pending does not restart the interval.
+	throttle.Pushed(t0 + 6s);
+	UAM_ASSERT(throttle.Due(true, t0 + 6500ms));
+}
+
 UAM_TEST(PollCadenceIdlesWhileAProviderIsOnlyAlive)
 {
 	uam::AppState empty;
 	UAM_ASSERT_EQ(uam::NextPollDelayMs(empty, false, true), 1000);
 	UAM_ASSERT_EQ(uam::NextPollDelayMs(empty, true, true), 50);
+	// An automatic memory backlog only waiting in the queue (worker slot, idle delay or retry) keeps the idle cadence;
+	// a running memory task or a queued manual scan keeps 250 ms (the busy_states table below).
+	uam::AppState memory;
+	memory.memory_extraction_queue.push_back(uam::QueuedMemoryExtractionTask{});
+	UAM_ASSERT_EQ(uam::NextPollDelayMs(memory, false, true), 1000);
 
 	// The regression: an idle provider kept the poll at 250 ms for the whole idle timeout after every turn.
 	IdlePollCadenceFixture idle;
@@ -3490,7 +3520,8 @@ UAM_TEST(PollCadenceIdlesWhileAProviderIsOnlyAlive)
 	    {"unread stderr", [](IdlePollCadenceFixture& f) { f.Session().stderr_poll_pending = true; }},
 	    {"unhandled line", [](IdlePollCadenceFixture& f) { f.Session().stdout_buffer = "{}\n"; }},
 	    {"worktree", [](IdlePollCadenceFixture& f) { f.app.worktree_operation_chat_ids.insert("idle-chat"); }},
-	    {"memory", [](IdlePollCadenceFixture& f) { f.app.memory_extraction_queue.emplace_back(); }},
+	    {"memory task", [](IdlePollCadenceFixture& f) { f.app.memory_extraction_tasks.emplace_back(); }},
+	    {"queued manual memory scan", [](IdlePollCadenceFixture& f) { f.app.memory_extraction_queue.push_back(uam::QueuedMemoryExtractionTask{.manual = true}); }},
 	    // Both types are private to their runtime files; only a non-null owner matters here, so it aliases an int.
 	    {"agent input", [](IdlePollCadenceFixture& f)
 	        {
@@ -3520,6 +3551,32 @@ UAM_TEST(PollCadenceIdlesWhileAProviderIsOnlyAlive)
 	partial.Session().running = false;
 	partial.Session().local_stop_pending = true;
 	UAM_ASSERT_EQ(partial.Delay(), 250);
+}
+
+UAM_TEST(PollCadenceAdvancesSelectedColdLaunchAtInteractiveCadence)
+{
+	IdlePollCadenceFixture fixture;
+	fixture.Session().running = false;
+	fixture.Session().processing = true;
+	const std::shared_ptr<int> owner = std::make_shared<int>(0);
+	fixture.Session().pending_local_launch = std::shared_ptr<uam::PendingLocalAcpLaunch>(owner, reinterpret_cast<uam::PendingLocalAcpLaunch*>(owner.get()));
+	// A background launch keeps its bounded cadence. Selecting the turn removes the repeated startup waits.
+	UAM_ASSERT_EQ(fixture.Delay(), 250);
+	fixture.app.selected_chat_index = 0;
+	UAM_ASSERT_EQ(fixture.Delay(), 16);
+	UAM_ASSERT(fixture.Session().pending_local_launch != nullptr);
+	UAM_ASSERT(!fixture.Session().running);
+	// Cancellation/ownership loss revokes the launch. Retained input alone must not force rapid polling.
+	fixture.Session().pending_local_launch.reset();
+	UAM_ASSERT_EQ(fixture.Delay(), 1000);
+	fixture.Session().processing = false;
+	fixture.Session().queued_prompt = "held input";
+	UAM_ASSERT_EQ(fixture.Delay(), 1000);
+	// Successful startup stays interactive for the turn and returns to idle after it completes.
+	fixture.Session().running = true;
+	UAM_ASSERT_EQ(fixture.Delay(), 16);
+	fixture.Session().queued_prompt.clear();
+	UAM_ASSERT_EQ(fixture.Delay(), 1000);
 }
 
 UAM_TEST(PollCadenceIdlesWhileATerminalWaitsAtItsPrompt)
@@ -3806,7 +3863,7 @@ UAM_TEST(AcpStreamLoopStopsTheTurnThroughTheCancelPath)
 	UAM_ASSERT_EQ(fixture.Chat().messages.size(), messages);
 	UAM_ASSERT_EQ(fixture.Chat().messages[1].tool_calls.size(), std::size_t{11});
 	UAM_ASSERT_EQ(fixture.session->queued_user_prompts.size(), std::size_t{1});
-	const nlohmann::json stop = uam::StateSerializer::Serialize(fixture.app)["chats"][0]["acpSession"]["timeoutStop"];
+	const nlohmann::json stop = uam_test::SerializeStateInline(fixture.app)["chats"][0]["acpSession"]["timeoutStop"];
 	UAM_ASSERT_EQ(stop.value("kind", ""), std::string("loop"));
 	UAM_ASSERT_EQ(stop.value("count", 0), 10);
 	UAM_ASSERT_EQ(stop.value("seconds", -1), 0);
@@ -3882,7 +3939,7 @@ UAM_TEST(AcpStreamStallStopsOnlyAfterSilenceAndReportsItsDuration)
 	UAM_ASSERT_EQ(fixture.session->timeout_stop_seconds, 60);
 	UAM_ASSERT_EQ(fixture.session->timeout_stop_error, fixture.session->last_error);
 	UAM_ASSERT_EQ(fixture.session->queued_user_prompts.size(), std::size_t{1});
-	const nlohmann::json stop = uam::StateSerializer::Serialize(fixture.app)["chats"][0]["acpSession"]["timeoutStop"];
+	const nlohmann::json stop = uam_test::SerializeStateInline(fixture.app)["chats"][0]["acpSession"]["timeoutStop"];
 	UAM_ASSERT(!stop.contains("kind"));
 	UAM_ASSERT_EQ(stop.value("seconds", 0), 60);
 }
@@ -3964,7 +4021,7 @@ UAM_TEST(AcpQuietToolCallHoldsTheTurnUntilItsOwnDeadline)
 	UAM_ASSERT_EQ(fixture.session->timeout_stop_seconds, 600);
 	UAM_ASSERT(uam::strings::Contains(fixture.session->last_error, "a tool call exceeded its 10-minute limit"));
 	UAM_ASSERT_EQ(fixture.session->queued_user_prompts.size(), std::size_t{1});
-	const nlohmann::json stop = uam::StateSerializer::Serialize(fixture.app)["chats"][0]["acpSession"]["timeoutStop"];
+	const nlohmann::json stop = uam_test::SerializeStateInline(fixture.app)["chats"][0]["acpSession"]["timeoutStop"];
 	UAM_ASSERT_EQ(stop.value("kind", ""), std::string("tool"));
 	UAM_ASSERT_EQ(stop.value("seconds", 0), 600);
 }
@@ -5407,6 +5464,24 @@ UAM_TEST(RemoteAcpRetryIgnoresLocalCliCompatibility)
 	}
 }
 
+UAM_TEST(ProviderVersionFloorsStayWithinTheirInstallFallbacks)
+{
+	// A floor above the CLI policy's install fallback would make a fallback install fail its own gate. Tests reach
+	// providers only through the public runtime interface, so the Copilot floor is restated here.
+#if UAM_ENABLE_RUNTIME_COPILOT_CLI
+	const ProviderCliPolicy* copilot = ProviderRuntimeRegistry::ResolveById(uam::provider_ids::kCopilotCli).CliVersionPolicy();
+	UAM_ASSERT(copilot != nullptr && copilot->fallback_version != nullptr);
+	// uam::copilot::managed_read::kStableCliMinimumVersion
+	UAM_ASSERT(CliProviderVersionAtLeast(copilot->fallback_version, "1.0.98"));
+#endif
+#if UAM_ENABLE_RUNTIME_OPENCODE_CLI
+	// The OpenCode policy's minimum_version is uam::opencode::kAcpPermissionMediationMinimumVersion.
+	const ProviderCliPolicy* opencode = ProviderRuntimeRegistry::ResolveById(uam::provider_ids::kOpenCodeCli).CliVersionPolicy();
+	UAM_ASSERT(opencode != nullptr && opencode->fallback_version != nullptr && opencode->minimum_version != nullptr);
+	UAM_ASSERT(CliProviderVersionAtLeast(opencode->fallback_version, opencode->minimum_version));
+#endif
+}
+
 UAM_TEST(ProviderAcpRetriesPendingCompatibilityAndPreservesUndeliveredPrompt)
 {
 	for (const std::string provider_id : {uam::provider_ids::kCopilotCli, uam::provider_ids::kOpenCodeCli})
@@ -5502,7 +5577,7 @@ UAM_TEST(ProviderAcpRetriesPendingCompatibilityAndPreservesUndeliveredPrompt)
 
 		const auto visible_queue = [&]() -> nlohmann::json
 		{
-			return uam::StateSerializer::Serialize(app)["chats"][0]["acpSession"]["queuedPrompts"];
+			return uam_test::SerializeStateInline(app)["chats"][0]["acpSession"]["queuedPrompts"];
 		};
 		UAM_ASSERT(uam::SendAcpPrompt(app, pending_chat.id, "Remove before the check.", {}, {}, false, &error));
 		UAM_ASSERT_EQ(pending_session->queued_user_prompts.size(), std::size_t{1});
@@ -5792,7 +5867,7 @@ UAM_TEST(AcpTurnTimelinePreservesStreamOrder)
 	UAM_ASSERT_EQ(raw_session->turn_events[4].text, std::string("After"));
 	UAM_ASSERT_EQ(app.chats.front().messages[1].content, std::string("Before After"));
 
-	const nlohmann::json serialized = uam::StateSerializer::Serialize(app);
+	const nlohmann::json serialized = uam_test::SerializeStateInline(app);
 	const nlohmann::json acp = serialized["chats"][0]["acpSession"];
 	UAM_ASSERT_EQ(acp["turnEvents"].size(), static_cast<std::size_t>(5));
 	UAM_ASSERT_EQ(acp.value("turnUserMessageIndex", -2), 0);
@@ -6028,7 +6103,7 @@ UAM_TEST(AcpJsonRpcErrorsIncludeRequestDiagnostics)
 
 	raw_session->has_last_exit_code = true;
 	raw_session->last_exit_code = 137;
-	const nlohmann::json serialized = uam::StateSerializer::Serialize(app);
+	const nlohmann::json serialized = uam_test::SerializeStateInline(app);
 	const nlohmann::json acp = serialized["chats"][0]["acpSession"];
 	UAM_ASSERT_EQ(acp.value("lastExitCode", 0), 137);
 	UAM_ASSERT(!acp["diagnostics"].empty());
@@ -6177,7 +6252,7 @@ UAM_TEST(CodexUsageNotificationsSurviveStateSerialization)
 	UAM_ASSERT(uam::ProcessAcpLineForTests(app, *raw_session, app.chats.front(), R"({"jsonrpc":"2.0","id":16,"result":{"rateLimits":{"limitId":"codex","limitName":"Codex","primary":{"usedPercent":42,"resetsAt":1786118400,"windowDurationMins":300},"secondary":{"usedPercent":20,"resetsAt":1786723200,"windowDurationMins":10080},"credits":{"hasCredits":true,"unlimited":false,"balance":"12.50"},"individualLimit":{"limit":"100.00","used":"75.00","remainingPercent":25,"resetsAt":1786723200},"spendControlReached":true,"planType":"pro","rateLimitReachedType":"workspace_member_usage_limit_reached"}}})"));
 	UAM_ASSERT(uam::ProcessAcpLineForTests(app, *raw_session, app.chats.front(), R"({"jsonrpc":"2.0","method":"account/rateLimits/updated","params":{"rateLimits":{"primary":{"usedPercent":43}}}})"));
 
-	const nlohmann::json serialized = uam::StateSerializer::Serialize(app);
+	const nlohmann::json serialized = uam_test::SerializeStateInline(app);
 	const nlohmann::json acp = serialized["chats"][0]["acpSession"];
 	UAM_ASSERT(acp.contains("providerUsage"));
 	UAM_ASSERT(acp["providerUsage"].is_object());
@@ -6196,7 +6271,7 @@ UAM_TEST(CodexUsageNotificationsSurviveStateSerialization)
 	UAM_ASSERT_EQ(acp["providerUsage"]["rateLimits"].value("rateLimitReachedType", ""), std::string("workspace_member_usage_limit_reached"));
 
 	UAM_ASSERT(uam::ProcessAcpLineForTests(app, *raw_session, app.chats.front(), R"({"jsonrpc":"2.0","method":"account/rateLimits/updated","params":{"rateLimits":{"limitName":null,"primary":{"usedPercent":44,"resetsAt":null,"windowDurationMins":null},"secondary":null,"credits":null,"individualLimit":null,"spendControlReached":null,"planType":null,"rateLimitReachedType":null}}})"));
-	const nlohmann::json cleared_notification_limits = uam::StateSerializer::Serialize(app)["chats"][0]["acpSession"]["providerUsage"]["rateLimits"];
+	const nlohmann::json cleared_notification_limits = uam_test::SerializeStateInline(app)["chats"][0]["acpSession"]["providerUsage"]["rateLimits"];
 	UAM_ASSERT_EQ(cleared_notification_limits.value("limitId", ""), std::string("codex"));
 	UAM_ASSERT_EQ(cleared_notification_limits.value("limitName", ""), std::string{});
 	UAM_ASSERT_EQ(cleared_notification_limits["primary"].value("usedPercent", 0), 44);
@@ -6209,11 +6284,11 @@ UAM_TEST(CodexUsageNotificationsSurviveStateSerialization)
 	UAM_ASSERT(cleared_notification_limits["planType"].is_null());
 	UAM_ASSERT(cleared_notification_limits["rateLimitReachedType"].is_null());
 	UAM_ASSERT(uam::ProcessAcpLineForTests(app, *raw_session, app.chats.front(), R"({"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{"threadId":"thread-codex-usage","turnId":"turn-2","tokenUsage":{"total":{"totalTokens":12346},"last":{"totalTokens":1},"modelContextWindow":null}}})"));
-	UAM_ASSERT(uam::StateSerializer::Serialize(app)["chats"][0]["acpSession"]["providerUsage"]["tokenUsage"]["modelContextWindow"].is_null());
+	UAM_ASSERT(uam_test::SerializeStateInline(app)["chats"][0]["acpSession"]["providerUsage"]["tokenUsage"]["modelContextWindow"].is_null());
 
 	raw_session->pending_request_methods[18] = uam::acp_methods::kAccountRateLimitsRead;
 	UAM_ASSERT(uam::ProcessAcpLineForTests(app, *raw_session, app.chats.front(), R"({"jsonrpc":"2.0","id":18,"result":{"rateLimits":{"limitId":"codex","limitName":null,"primary":{"usedPercent":10,"resetsAt":null,"windowDurationMins":null},"secondary":null,"credits":null,"individualLimit":null,"spendControlReached":null,"planType":null,"rateLimitReachedType":null}}})"));
-	const nlohmann::json refreshed_limits = uam::StateSerializer::Serialize(app)["chats"][0]["acpSession"]["providerUsage"]["rateLimits"];
+	const nlohmann::json refreshed_limits = uam_test::SerializeStateInline(app)["chats"][0]["acpSession"]["providerUsage"]["rateLimits"];
 	UAM_ASSERT_EQ(refreshed_limits["primary"].value("usedPercent", 0), 10);
 	UAM_ASSERT(refreshed_limits["secondary"].is_null());
 	UAM_ASSERT(refreshed_limits["credits"].is_null());
@@ -6222,7 +6297,7 @@ UAM_TEST(CodexUsageNotificationsSurviveStateSerialization)
 	raw_session->session_setup_request_id = 17;
 	raw_session->pending_request_methods[17] = uam::acp_methods::kThreadStart;
 	UAM_ASSERT(uam::ProcessAcpLineForTests(app, *raw_session, app.chats.front(), R"({"jsonrpc":"2.0","id":17,"result":{"thread":{"id":"6a6f0f3b-1a0b-4a9c-8a01-222222222222"}}})"));
-	const nlohmann::json replaced_usage = uam::StateSerializer::Serialize(app)["chats"][0]["acpSession"]["providerUsage"];
+	const nlohmann::json replaced_usage = uam_test::SerializeStateInline(app)["chats"][0]["acpSession"]["providerUsage"];
 	UAM_ASSERT(replaced_usage["tokenUsage"].is_null());
 	UAM_ASSERT(replaced_usage["rateLimits"].is_object());
 }
@@ -6821,7 +6896,7 @@ UAM_TEST(CodexAppServerReasoningAndPlansPersistToAssistantMessage)
 	const bool has_plan_event = std::ranges::any_of(raw_session->turn_events, [](const uam::AcpTurnEventState& event) { return event.type == "plan"; });
 	UAM_ASSERT(has_plan_event);
 
-	const nlohmann::json serialized = uam::StateSerializer::Serialize(app);
+	const nlohmann::json serialized = uam_test::SerializeStateInline(app);
 	UAM_ASSERT_EQ(serialized["chats"][0]["acpSession"].value("planSummary", ""), std::string("Plan summary"));
 	UAM_ASSERT_EQ(serialized["chats"][0]["acpSession"]["planEntries"][0].value("content", ""), std::string("Inspect files"));
 	UAM_ASSERT_EQ(serialized["chats"][0]["messages"][0].value("planSummary", ""), std::string("Plan summary"));
@@ -6953,7 +7028,7 @@ UAM_TEST(CodexAppServerPersistsOrderedBlocksAcrossReload)
 	UAM_ASSERT_EQ(loaded.front().messages[0].blocks[2].tool_call_id, std::string("cmd-1"));
 	UAM_ASSERT_EQ(loaded.front().messages[0].blocks[4].type, std::string("plan"));
 
-	const nlohmann::json serialized = uam::StateSerializer::Serialize(app);
+	const nlohmann::json serialized = uam_test::SerializeStateInline(app);
 	UAM_ASSERT_EQ(serialized["chats"][0]["messages"][0]["blocks"][0].value("type", ""), std::string("thought"));
 	UAM_ASSERT_EQ(serialized["chats"][0]["messages"][0]["blocks"][1].value("text", ""), std::string("First visible text."));
 	UAM_ASSERT_EQ(serialized["chats"][0]["messages"][0]["blocks"][2].value("toolCallId", ""), std::string("cmd-1"));
@@ -7140,7 +7215,7 @@ UAM_TEST(AcpSessionNewParsesModesModelsAndModeUpdates)
 	UAM_ASSERT(app.provider_model_catalog->RememberSuccessfulModels(app.chats.front().provider_id,
 	    nlohmann::json::array({{{"id", "stale-model"}, {"name", "Stale"}}}), model_workspace));
 
-	const nlohmann::json serialized = uam::StateSerializer::Serialize(app);
+	const nlohmann::json serialized = uam_test::SerializeStateInline(app);
 	const nlohmann::json acp = serialized["chats"][0]["acpSession"];
 	UAM_ASSERT_EQ(acp["availableModes"].size(), static_cast<std::size_t>(2));
 	UAM_ASSERT_EQ(acp.value("currentModeId", ""), std::string("plan"));
@@ -7234,7 +7309,7 @@ UAM_TEST(CopilotAvailableCommandsUpdateIsStoredOutsideATurnAndSerialized)
 	UAM_ASSERT_EQ(raw_session->available_commands[1].name, std::string("context"));
 	UAM_ASSERT(raw_session->available_commands[1].input_hint.empty());
 
-	const nlohmann::json serialized = uam::StateSerializer::Serialize(app);
+	const nlohmann::json serialized = uam_test::SerializeStateInline(app);
 	const nlohmann::json available_commands = serialized["chats"][0]["acpSession"]["availableCommands"];
 	UAM_ASSERT_EQ(available_commands.size(), static_cast<std::size_t>(2));
 	UAM_ASSERT_EQ(available_commands[0].value("name", ""), std::string("security-review"));
@@ -7359,7 +7434,7 @@ UAM_TEST(OpenCodeConfigModelProjectionUsesFirstAuthoritativeOption)
 		    nlohmann::json({{"jsonrpc", "2.0"}, {"id", 1}, {"result", {{"sessionId", "ses_model_precedence"}, {"configOptions", options}}}}).dump()));
 		const std::string expected_current = first_current_empty ? "retained/prior" : "provider/A";
 		UAM_ASSERT_EQ(runtime.current_model_id, expected_current);
-		const auto state = uam::StateSerializer::Serialize(app)["chats"][0]["acpSession"];
+		const auto state = uam_test::SerializeStateInline(app)["chats"][0]["acpSession"];
 		UAM_ASSERT_EQ(state.value("currentModelId", ""), expected_current);
 		UAM_ASSERT_EQ(runtime.current_mode_id, std::string("plan"));
 		UAM_ASSERT_EQ(app.chats.front().model_id, std::string("provider/A"));
@@ -7409,7 +7484,7 @@ UAM_TEST(OpenCodeConfigOnlySetupReportsTheCurrentModelAndMode)
 		    nlohmann::json({{"jsonrpc", "2.0"}, {"id", 1}, {"result", {{"sessionId", "opencode-session"}, {"configOptions", options}}}}).dump()));
 		UAM_ASSERT_EQ(runtime.current_model_id, std::string("provider/current"));
 		UAM_ASSERT_EQ(runtime.current_mode_id, std::string("build"));
-		const nlohmann::json state = uam::StateSerializer::Serialize(app)["chats"][0]["acpSession"];
+		const nlohmann::json state = uam_test::SerializeStateInline(app)["chats"][0]["acpSession"];
 		UAM_ASSERT_EQ(state.value("currentModelId", ""), std::string("provider/current"));
 		UAM_ASSERT_EQ(state.value("currentModeId", ""), std::string("build"));
 	}
@@ -7470,7 +7545,7 @@ UAM_TEST(OpenCodeAcpPreservesAndConfirmsProviderModelVariants)
 	UAM_ASSERT_EQ(raw_session->available_config_options.size(), static_cast<std::size_t>(1));
 	UAM_ASSERT_EQ(raw_session->available_config_options[0].category, std::string("custom/provider-category"));
 	UAM_ASSERT_EQ(raw_session->available_config_options[0].choices[1].value, std::string("deep/custom"));
-	const nlohmann::json serialized = uam::StateSerializer::Serialize(app)["chats"][0]["acpSession"]["configOptions"][0];
+	const nlohmann::json serialized = uam_test::SerializeStateInline(app)["chats"][0]["acpSession"]["configOptions"][0];
 	UAM_ASSERT_EQ(serialized.value("name", ""), std::string("Thinking Style"));
 	UAM_ASSERT_EQ(serialized["options"][1].value("name", ""), std::string("Deep + Custom"));
 
@@ -7751,7 +7826,7 @@ UAM_TEST(CodexCachedModelsPopulateSelectorBeforeAppServerStarts)
 	app.provider_model_catalog = std::make_unique<uam::ProviderModelCatalogService>();
 	app.provider_model_catalog->Initialize(app.data_root);
 
-	const nlohmann::json serialized = uam::StateSerializer::Serialize(app);
+	const nlohmann::json serialized = uam_test::SerializeStateInline(app);
 	const nlohmann::json acp = serialized["chats"][0]["acpSession"];
 	UAM_ASSERT_EQ(acp["availableModels"].size(), static_cast<std::size_t>(2));
 	UAM_ASSERT_EQ(acp["availableModels"][0].value("id", ""), std::string("gpt-5.4"));
@@ -7818,7 +7893,7 @@ UAM_TEST(OpenCodeConfigModelsPopulateSelectorBeforeAcpStarts)
 	app.provider_model_catalog = std::make_unique<uam::ProviderModelCatalogService>();
 	app.provider_model_catalog->Initialize(app.data_root);
 
-	const nlohmann::json serialized = uam::StateSerializer::Serialize(app);
+	const nlohmann::json serialized = uam_test::SerializeStateInline(app);
 	const nlohmann::json acp = serialized["chats"][0]["acpSession"];
 	auto model_by_id = [&](const std::string& id) -> nlohmann::json
 	{
@@ -7952,7 +8027,7 @@ UAM_TEST(ProviderModelCatalogPersistsSuccessfulRefreshAndIsolatesConfigurations)
 		app.provider_model_catalog = std::make_unique<uam::ProviderModelCatalogService>();
 		app.provider_model_catalog->Initialize(app.data_root, app.provider_profiles);
 		UAM_ASSERT(app.provider_model_catalog->RememberSuccessfulModels(first.id, models, temp.root.string(), config_options));
-		const nlohmann::json serialized = uam::StateSerializer::Serialize(app);
+		const nlohmann::json serialized = uam_test::SerializeStateInline(app);
 		UAM_ASSERT_EQ(serialized["chats"][0]["acpSession"]["configOptions"], config_options);
 	}
 
@@ -8000,7 +8075,7 @@ UAM_TEST(ProviderModelDiscoveryCompatibilityBlockRetriesOnceWithoutAStartupLoop)
 	UAM_ASSERT(uam::RetryCompatibilityBlockedAcpModelDiscoveries(app));
 	UAM_ASSERT(app.pending_model_discovery_retries.empty());
 	UAM_ASSERT(!app.provider_model_catalog->IsDiscoveryPending(uam::provider_ids::kOpenCodeCli, workspace));
-	UAM_ASSERT(app.provider_model_catalog->GetProviderRefreshError(uam::provider_ids::kOpenCodeCli, workspace).find("Structured provider not found") != std::string::npos);
+	UAM_ASSERT(app.provider_model_catalog->GetProviderRefreshError(uam::provider_ids::kOpenCodeCli, workspace).find("This provider isn't available for structured chat.") != std::string::npos);
 	UAM_ASSERT(!uam::RetryCompatibilityBlockedAcpModelDiscoveries(app));
 	// The pre-launch failure did not consume the stale-discovery attempt forever.
 	UAM_ASSERT(app.provider_model_catalog->BeginDiscoveryIfStale(uam::provider_ids::kOpenCodeCli, workspace));
@@ -8150,7 +8225,7 @@ UAM_TEST(OpenCodeZenFreeModelsRefreshFromFixtureAndCache)
 	}
 	UAM_ASSERT(refreshed);
 
-	const nlohmann::json serialized = uam::StateSerializer::Serialize(app);
+	const nlohmann::json serialized = uam_test::SerializeStateInline(app);
 	const nlohmann::json acp = serialized["chats"][0]["acpSession"];
 	// The Zen refresh remains cached for diagnostics, but unconfirmed IDs must
 	// not become selectable OpenCode models.
@@ -8208,7 +8283,7 @@ UAM_TEST(OpenCodeRuntimeModelsMergeWithConfiguredModels)
 	app.provider_model_catalog = std::make_unique<uam::ProviderModelCatalogService>();
 	app.provider_model_catalog->Initialize(app.data_root);
 
-	const nlohmann::json serialized = uam::StateSerializer::Serialize(app);
+	const nlohmann::json serialized = uam_test::SerializeStateInline(app);
 	const nlohmann::json acp = serialized["chats"][0]["acpSession"];
 	UAM_ASSERT_EQ(acp["availableModels"].size(), static_cast<std::size_t>(2));
 	UAM_ASSERT_EQ(acp["availableModels"][0].value("id", ""), std::string("ollama-r9700/qwen3-coder:30b"));
@@ -8273,7 +8348,7 @@ UAM_TEST(LiveModelCapabilitiesSurviveCatalogPersistenceFailure)
 			model.supported_reasoning_efforts = {"high"};
 			session->available_models.push_back(model);
 			app.acp_sessions.push_back(std::move(session));
-			const nlohmann::json acp = uam::StateSerializer::Serialize(app)["chats"][0]["acpSession"];
+			const nlohmann::json acp = uam_test::SerializeStateInline(app)["chats"][0]["acpSession"];
 			UAM_ASSERT_EQ(acp["availableModels"][0]["supportedReasoningEfforts"], nlohmann::json::array({"high"}));
 			UAM_ASSERT(acp["availableModels"][0]["additionalSpeedTiers"].empty());
 			UAM_ASSERT_EQ(acp["availableModels"][0]["name"], nlohmann::json("Current"));
@@ -8581,7 +8656,7 @@ UAM_TEST(ProviderModelCatalogSerializesForAWorkspaceWithZeroChats)
 	UAM_ASSERT(app.provider_model_catalog->RememberSuccessfulModels("codex-cli",
 	    remote_models, "/srv/project", remote_options, "ssh-lab"));
 
-	const nlohmann::json serialized = uam::StateSerializer::Serialize(app);
+	const nlohmann::json serialized = uam_test::SerializeStateInline(app);
 	UAM_ASSERT(serialized["chats"].empty());
 	UAM_ASSERT_EQ(serialized["providerModelCatalogs"].size(), static_cast<std::size_t>(3));
 	UAM_ASSERT_EQ(serialized["providerModelCatalogs"][0]["availableModels"][0].value("id", ""), std::string("gpt-zero-chat"));
@@ -9153,7 +9228,7 @@ UAM_TEST(CodexAppServerUserInputRequestsSurfaceAndSerialize)
 	UAM_ASSERT_EQ(raw_session->turn_events[0].request_id_json, std::string("11"));
 	UAM_ASSERT_EQ(raw_session->turn_events[0].tool_call_id, std::string("input-1"));
 
-	const nlohmann::json serialized = uam::StateSerializer::Serialize(app);
+	const nlohmann::json serialized = uam_test::SerializeStateInline(app);
 	const nlohmann::json pending = serialized["chats"][0]["acpSession"]["pendingUserInput"];
 	UAM_ASSERT_EQ(serialized["chats"][0]["acpSession"].value("lifecycleState", ""), std::string("waitingUserInput"));
 	UAM_ASSERT_EQ(pending.value("requestId", ""), std::string("11"));
@@ -9552,7 +9627,7 @@ UAM_TEST(AcpThoughtsPersistOnAssistantMessage)
 	UAM_ASSERT_EQ(app.chats.front().messages[1].thoughts, std::string("Need to inspect the file first."));
 	UAM_ASSERT_EQ(app.chats.front().messages[1].content, std::string("Done."));
 
-	const nlohmann::json serialized = uam::StateSerializer::Serialize(app);
+	const nlohmann::json serialized = uam_test::SerializeStateInline(app);
 	UAM_ASSERT_EQ(serialized["chats"][0]["messages"][1].value("thoughts", ""), std::string("Need to inspect the file first."));
 }
 
@@ -9753,7 +9828,7 @@ UAM_TEST(AcpToolCallsPersistOnAssistantMessage)
 	UAM_ASSERT_EQ(assistant.tool_calls[0].status, std::string("completed"));
 	UAM_ASSERT_EQ(assistant.tool_calls[0].result_text, std::string("file contents"));
 
-	const nlohmann::json serialized = uam::StateSerializer::Serialize(app);
+	const nlohmann::json serialized = uam_test::SerializeStateInline(app);
 	UAM_ASSERT_EQ(serialized["chats"][0]["messages"][1]["toolCalls"][0].value("title", ""), std::string("Read file"));
 }
 
@@ -9801,7 +9876,7 @@ UAM_TEST(AcpCancellationFinalizesActiveToolCallsAndIgnoresLateUpdates)
 	UAM_ASSERT(uam::ProcessAcpLineForTests(app, *raw_session, app.chats.front(), R"({"jsonrpc":"2.0","method":"item/started","params":{"item":{"id":"late","type":"commandExecution","status":"in_progress"}}})"));
 	UAM_ASSERT_EQ(raw_session->tool_calls.size(), static_cast<std::size_t>(4));
 
-	const nlohmann::json serialized = uam::StateSerializer::Serialize(app);
+	const nlohmann::json serialized = uam_test::SerializeStateInline(app);
 	UAM_ASSERT_EQ(serialized["chats"][0]["messages"][0]["toolCalls"][0].value("status", ""), std::string("cancelled"));
 }
 
@@ -10370,7 +10445,7 @@ UAM_TEST(AcpPermissionFloodStopsTheProviderAtTheBoundedQueueLimit)
 	UAM_ASSERT(!raw_session->processing);
 	UAM_ASSERT(raw_session->queued_permissions.empty());
 	UAM_ASSERT(raw_session->queued_user_prompts.empty());
-	UAM_ASSERT(raw_session->last_error.find("64-request") != std::string::npos);
+	UAM_ASSERT(raw_session->last_error.find("too many permission requests") != std::string::npos);
 	UAM_ASSERT(raw_session->last_error.find("resend") != std::string::npos);
 	UAM_ASSERT_EQ(raw_session->tool_calls.front().status, std::string("failed"));
 	const std::vector<ChatSession> reloaded = ChatRepository::LoadLocalChats(temp.root);
@@ -11134,7 +11209,7 @@ UAM_TEST(AcpQueuedPromptTextCannotGrowWithoutBound)
 	UAM_ASSERT(uam::SendAcpPrompt(app, chat.id, one_mib, {}, {}, false, &error));
 	UAM_ASSERT(uam::SendAcpPrompt(app, chat.id, one_mib, {}, {}, false, &error));
 	UAM_ASSERT(!uam::SendAcpPrompt(app, chat.id, "p", {}, {}, false, &error));
-	UAM_ASSERT(error.find("session limit") != std::string::npos);
+	UAM_ASSERT(error.find("Too many prompts are queued") != std::string::npos);
 	UAM_ASSERT_EQ(app.acp_sessions.front()->queued_user_prompts.size(), static_cast<std::size_t>(2));
 	UAM_ASSERT_EQ(app.acp_sessions.front()->queued_user_prompts.front().text.size(), one_mib.size());
 }
@@ -11166,7 +11241,7 @@ UAM_TEST(AcpQueuedPromptsKeepTheAgentSnapshotTheyWereCreatedWith)
 	UAM_ASSERT_EQ(queued[0].uam_agent_workspace_access, std::string("write"));
 	UAM_ASSERT_EQ(queued[1].uam_agent_id, std::string("plan"));
 	UAM_ASSERT_EQ(queued[1].uam_agent_workspace_access, std::string("read"));
-	UAM_ASSERT_EQ(uam::StateSerializer::Serialize(app)["chats"][0]["acpSession"]["queuedPrompts"][1].value("uamAgentId", ""), std::string("plan"));
+	UAM_ASSERT_EQ(uam_test::SerializeStateInline(app)["chats"][0]["acpSession"]["queuedPrompts"][1].value("uamAgentId", ""), std::string("plan"));
 }
 
 UAM_TEST(ManagedAgentSessionsNeverScheduleAnAutomaticRelaunch)
@@ -11585,7 +11660,7 @@ UAM_TEST(AcpQueuedUserPromptsPreserveFifoPayloadAndBeatGoalReview)
 	UAM_ASSERT_EQ(uam::SwitchChatProvider(app, "chat-queue", app.provider_profiles[1].id), uam::ChatProviderSwitchResult::ActiveRuntime);
 	raw_session->processing = true;
 
-	const nlohmann::json serialized = uam::StateSerializer::Serialize(app);
+	const nlohmann::json serialized = uam_test::SerializeStateInline(app);
 	const nlohmann::json queued = serialized["chats"][0]["acpSession"]["queuedPrompts"];
 	UAM_ASSERT_EQ(queued.size(), static_cast<std::size_t>(2));
 	UAM_ASSERT_EQ(queued[0].value("text", ""), std::string("First queued prompt"));
@@ -11714,7 +11789,7 @@ UAM_TEST(AcpCancelTurnHoldsQueuedInputIncludingDispatchedFrontAndGoalTurns)
 		UAM_ASSERT_EQ(stored.acp_queued_prompts.front().text, std::string("Queued one"));
 		UAM_ASSERT_EQ(stored.acp_queued_prompts.back().text, std::string("Queued two"));
 
-		const nlohmann::json acp = uam::StateSerializer::Serialize(app)["chats"][0]["acpSession"];
+		const nlohmann::json acp = uam_test::SerializeStateInline(app)["chats"][0]["acpSession"];
 		UAM_ASSERT(acp.value("queueHeld", false));
 		UAM_ASSERT_EQ(acp["queuedPrompts"].size(), std::size_t{2});
 		UAM_ASSERT_EQ(acp["queuedPrompts"][0].value("text", ""), std::string("Queued one"));
@@ -11781,7 +11856,7 @@ UAM_TEST(AcpCancelTurnOnDisconnectedSshTurnHoldsQueueUntilStopIsConfirmed)
 
 			std::string error;
 			UAM_ASSERT(!uam::CancelAcpTurn(app, chat.id, &error, true, true, true));
-			UAM_ASSERT_EQ(error, std::string("The remote turn is disconnected. Reconnecting to confirm it stops."));
+			UAM_ASSERT_EQ(error, std::string("The remote turn is disconnected; UAM is reconnecting to confirm it stops."));
 			uam::AcpSessionState* session = uam::FindAcpSessionForChat(app, chat.id);
 			UAM_ASSERT(session != nullptr);
 			UAM_ASSERT(session->remote_stop_unconfirmed);
@@ -11796,7 +11871,7 @@ UAM_TEST(AcpCancelTurnOnDisconnectedSshTurnHoldsQueueUntilStopIsConfirmed)
 			{
 				const std::vector<std::pair<std::string, int>> expected = {{"Remote queued one", 1}, {"Remote queued two", 1}};
 				UAM_ASSERT(!uam::ResumeQueuedAcpPrompts(app, chat.id, expected, &error));
-				UAM_ASSERT_EQ(error, std::string("UAM is stopping the previous process on this host. Resume these messages once the host is reachable and that has finished."));
+				UAM_ASSERT_EQ(error, std::string("Resume these messages after UAM stops the previous process on this host."));
 				UAM_ASSERT(session->queue_held && app.chats.front().acp_queue_held);
 				UAM_ASSERT_EQ(session->queued_user_prompts.size(), std::size_t{2});
 			}
@@ -12924,7 +12999,7 @@ UAM_TEST(AcpOptInRestartRecoveryBlocksMissingTurnWithoutReplayingAndRetainsGoal)
 		(void)uam::PollAllAcpSessions(app);
 		std::this_thread::sleep_for(std::chrono::milliseconds(10));
 	}
-	UAM_ASSERT(session->last_error.find("exact provider turn is gone") != std::string::npos);
+	UAM_ASSERT(session->last_error.find("The runner lost this turn on restart") != std::string::npos);
 	UAM_ASSERT_EQ(app.chats.front().remote_recovery_state, std::string("blocked"));
 	UAM_ASSERT(!session->reconnect_pending);
 	const Goal* retained = uam::GoalService::FindGoalById(app, chat.id, goal_id);
@@ -13099,18 +13174,20 @@ UAM_TEST(AcpConfirmedRemoteConfigurationFailurePreservesCauseWithoutReattach)
 		owned_session->turn_user_message_index = 0;
 		owned_session->turn_first_user_message_index = 0;
 		uam::AcpSessionState* session = owned_session.get();
+		// Older runners print the previous two-sentence text; UAM still recognizes it and shows the current one line.
+		const std::string legacy_stderr = "Codex central instructions exceed the OS launch limit. Move reference material into skills.";
 		const std::string expected_error = legacy
-		    ? "Codex central instructions exceed the OS launch limit. Move reference material into skills."
+		    ? "Codex central instructions are too long to launch; move reference material into skills."
 		    : rejection == "workspace" ? "Central resource folder does not belong to this workspace."
 		    : rejection == "apply" ? "Central resource manifest is invalid."
 		    : "Update the SSH helper before using central provider configuration.";
 		const int expected_exit = legacy ? 70 : 71;
 #if defined(_WIN32)
 		const std::vector<std::string> argv = {"cmd.exe", "/d", "/s", "/c",
-		    "echo " + expected_error + " 1>&2" + (legacy ? "" : " & echo UAM_REMOTE_STARTUP_FAILURE never-launched-authority configuration 1>&2") + " & exit /b " + std::to_string(expected_exit)};
+		    "echo " + (legacy ? legacy_stderr : expected_error) + " 1>&2" + (legacy ? "" : " & echo UAM_REMOTE_STARTUP_FAILURE never-launched-authority configuration 1>&2") + " & exit /b " + std::to_string(expected_exit)};
 #else
 		const std::vector<std::string> argv = {"/bin/sh", "-c",
-		    "printf '" + expected_error + "\\n" + (legacy ? "" : "UAM_REMOTE_STARTUP_FAILURE never-launched-authority configuration\\n") + "' >&2; exit " + std::to_string(expected_exit)};
+		    "printf '" + (legacy ? legacy_stderr : expected_error) + "\\n" + (legacy ? "" : "UAM_REMOTE_STARTUP_FAILURE never-launched-authority configuration\\n") + "' >&2; exit " + std::to_string(expected_exit)};
 #endif
 		std::string error;
 		UAM_ASSERT(PlatformServicesFactory::Instance().process_service.StartStdioProcess(*session, temp.root, argv, &error));
@@ -13649,7 +13726,7 @@ UAM_TEST(TreatAsStoppedIsOfferedOnlyAfterTheDelayAndNeverForAConfirmedStop)
 	uam::AcpSessionState* session = AddUnconfirmedRemoteStop(app, chat_id);
 	const auto offered_to_ui = [&app]
 	{
-		return uam::StateSerializer::Serialize(app).at("chats").at(0).at("acpSession").contains("remoteStopForceAvailable");
+		return uam_test::SerializeStateInline(app).at("chats").at(0).at("acpSession").contains("remoteStopForceAvailable");
 	};
 	// A stop that only just went unconfirmed is not offered, and the override is refused however it is asked for.
 	(void)uam::PollAllAcpSessions(app);
@@ -14268,7 +14345,7 @@ UAM_TEST(AcpLegacyRemoteHelperCannotSilentlyResumeAnActiveTurn)
 		std::string error;
 		UAM_ASSERT(!uam::acp_detail::StartAcpProcessForChat(
 		    app, session, app.chats.front(), &error));
-		UAM_ASSERT(uam::strings::Contains(error, "Update the helper"));
+		UAM_ASSERT(uam::strings::Contains(error, "Update the SSH helper"));
 		UAM_ASSERT_EQ(app.chats.front().remote_delivered_stdout_cursor,
 		              static_cast<std::uintmax_t>(123));
 		UAM_ASSERT(app.chats.front().remote_turn_reconnect_pending);
@@ -15052,7 +15129,7 @@ UAM_TEST(AcpRejectedModelChangeRestoresPersistedAndRuntimeModel)
 	UAM_ASSERT_EQ(raw_session->model_change_request_id, 0);
 	UAM_ASSERT(app.chats.front().model_id.empty());
 
-	const nlohmann::json serialized = uam::StateSerializer::Serialize(app);
+	const nlohmann::json serialized = uam_test::SerializeStateInline(app);
 	UAM_ASSERT(serialized["chats"][0].value("modelId", "missing").empty());
 	UAM_ASSERT_EQ(serialized["chats"][0]["acpSession"].value("currentModelId", ""), std::string("model-old"));
 
@@ -15275,7 +15352,7 @@ UAM_TEST(AcpModeChangeFailuresRestorePersistedAndRuntimeMode)
 	UAM_ASSERT_EQ(raw_session->current_mode_id, std::string("default"));
 	UAM_ASSERT_EQ(app.chats.front().approval_mode, std::string("default"));
 
-	const nlohmann::json rejected_state = uam::StateSerializer::Serialize(app);
+	const nlohmann::json rejected_state = uam_test::SerializeStateInline(app);
 	UAM_ASSERT_EQ(rejected_state["chats"][0].value("approvalMode", ""), std::string("default"));
 	UAM_ASSERT_EQ(rejected_state["chats"][0]["acpSession"].value("currentModeId", ""), std::string("default"));
 
@@ -15417,7 +15494,7 @@ UAM_TEST(CodexNativeSteerKeepsTurnAndTranscriptOrder)
 		UAM_ASSERT_EQ(app.chats.front().messages.back().role, MessageRole::User);
 		UAM_ASSERT(app.chats.front().messages.back().priority_steer);
 		UAM_ASSERT(app.chats.front().messages.back().continues_turn);
-		const nlohmann::json serialized_steer = uam::StateSerializer::Serialize(app);
+		const nlohmann::json serialized_steer = uam_test::SerializeStateInline(app);
 		UAM_ASSERT(serialized_steer["chats"][0]["messages"].back().value("continuesTurn", false));
 		UAM_ASSERT(!app.chats.front().messages.front().interrupted);
 		UAM_ASSERT_EQ(session.tool_calls.front().status, std::string("in_progress"));
@@ -16256,7 +16333,7 @@ UAM_TEST(SendIsRefusedDuringRetirementEvenWhileTheBaselineIsPending)
 	UAM_ASSERT(uam::PrepareChatRepositoryBaseline(fixture.app, chat, &error) == uam::ChatBaselineReadiness::Pending);
 	error.clear();
 	UAM_ASSERT(!uam::SendAcpPrompt(fixture.app, chat.id, "Too early.", &error));
-	UAM_ASSERT(error.find("stopping the previous process") != std::string::npos);
+	UAM_ASSERT(error.find("UAM stops the previous process") != std::string::npos);
 	// No receipt to turn into an interrupted row later, so a further switch needs no warning either.
 	UAM_ASSERT(chat.acp_queued_prompts.empty());
 	const uam::AcpSessionState* retiring = uam::FindAcpSessionForChat(fixture.app, chat.id);
@@ -21135,7 +21212,7 @@ UAM_TEST(AcpRevokedOwnerFailedWriterReportsOnceAcrossFivePollTicks)
 	UAM_ASSERT_EQ(HostBlockedTickReasonCount(session, "async_write_failed"), std::size_t{1});
 	UAM_ASSERT(changed.front());
 	UAM_ASSERT(std::none_of(changed.begin() + 1, changed.end(), [](bool value) { return value; }));
-	UAM_ASSERT(session.last_error.find(failure) != std::string::npos);
+	UAM_ASSERT(session.last_error == "The prompt could not be sent to the provider.");
 	UAM_ASSERT(session.running && session.processing && session.stdin_writer == failed_writer);
 	UAM_ASSERT_EQ(session.last_process_id, process_id);
 	UAM_ASSERT_EQ(uam::acp_detail::AcpProcessHandleLabel(session), process_id);
@@ -21647,7 +21724,9 @@ UAM_TEST(AcpRefusedHeldStopKeepsFailedTransportPausedUntilAcceptedStop)
 	UAM_ASSERT(std::none_of(changed.begin(), changed.end(), [](bool value) { return value; }));
 	UAM_ASSERT(fixture.app.pending_chat_save_at_by_chat_id == pending_after_refusal);
 	UAM_ASSERT(ChatRepository::ChatStorageRevision(good_root, chat.id) == revision);
-	UAM_ASSERT(session.last_error.find(failure) != std::string::npos);
+	// The shown line is one plain sentence; the writer's failure stays in the async_write_failed diagnostic.
+	UAM_ASSERT(std::ranges::any_of(session.diagnostics, [&failure](const uam::AcpDiagnosticEntryState& entry)
+	    { return entry.reason == "async_write_failed" && entry.message.find(failure) != std::string::npos; }));
 	UAM_ASSERT_EQ(session.next_request_id, request_id_after_refusal);
 	UAM_ASSERT_EQ(session.turn_serial, 9);
 	UAM_ASSERT_EQ(session.prompt_request_id, 22);
@@ -21679,7 +21758,7 @@ UAM_TEST(AcpRefusedHeldStopKeepsFailedTransportPausedUntilAcceptedStop)
 		std::string send_error;
 		UAM_ASSERT(!uam::SendAcpPrompt(fixture.app, chat.id, "Private rejected follow-up", &send_error));
 		UAM_ASSERT_EQ(send_error, empty_display
-		    ? std::string("The message was not sent because provider connection ownership could not be verified.")
+		    ? std::string("The message was not sent because UAM could not verify the provider connection.")
 		    : displayed_failure);
 		UAM_ASSERT_EQ(session.last_error, empty_display ? std::string{} : displayed_failure);
 		UAM_ASSERT_EQ(session.transport_ownership_error, latched_ownership);
@@ -22541,6 +22620,104 @@ UAM_TEST(CopilotRejectedEmptyMigrationRefusesDirectInputUntilExplicitStop)
 #endif
 }
 
+
+// A provider that answers initialize and refuses (Copilot without SDK protocol 3) has a healthy transport. On SSH
+// that refusal was treated as a disconnect: UAM relaunched the remote process, logged a reconnect, then read the
+// replacement's reply as an invalid native frame and lost the refusal. It must be final, with its own message.
+UAM_TEST(AcpRemoteInitializeRefusalIsFinalWithoutRemoteRecovery)
+{
+#if UAM_ENABLE_RUNTIME_COPILOT_CLI
+	// 0: idle chat; 1: chat whose first prompt waits for the session; 2: background model discovery.
+	for (const int scenario : {0, 1, 2})
+	{
+		const bool discovery = scenario == 2;
+		const bool undelivered_prompt = scenario == 1;
+		HostCallerPrivateSink fixture(true);
+		auto& session = *fixture.session;
+		ChatSession& chat = fixture.app.chats.front();
+		chat.provider_id = session.provider_id = uam::provider_ids::kCopilotCli;
+		chat.native_session_id.clear();
+		session.session_id.clear();
+		session.protocol_kind = uam::provider_profile_constants::kProtocolCopilotSdk;
+		session.initialized = session.session_ready = false;
+		session.lifecycle_state = "starting";
+		session.initialize_request_id = 1;
+		session.pending_request_methods[1] = uam::acp_methods::kInitialize;
+		fixture.app.provider_model_catalog = std::make_unique<uam::ProviderModelCatalogService>();
+		fixture.app.provider_model_catalog->Initialize(fixture.app.data_root);
+		fixture.app.provider_model_catalog->SetExecutionHostContext(fixture.app.settings.execution_hosts);
+		if (undelivered_prompt)
+		{
+			chat.messages.push_back({.role = MessageRole::User, .content = "Send once the session is ready."});
+			session.turn_first_user_message_index = session.turn_user_message_index = 0;
+			session.turn_serial = 1;
+			session.processing = true;
+			session.queued_prompt = "Send once the session is ready.";
+		}
+		if (discovery)
+		{
+			session.model_discovery_only = true;
+			session.model_catalog_scope_key = fixture.app.provider_model_catalog->CaptureScopeKey(
+			    chat.provider_id, chat.workspace_directory, chat.execution_host_id);
+			UAM_ASSERT(fixture.app.provider_model_catalog->BeginDiscovery(chat.provider_id,
+			    chat.workspace_directory, chat.execution_host_id));
+			fixture.app.provider_model_catalog->MarkDiscoveryLaunchStarted(chat.provider_id,
+			    chat.workspace_directory, chat.execution_host_id);
+		}
+		const std::string refusal = "This Copilot CLI uses protocol 2; UAM supports 3.";
+		(void)uam::ProcessAcpLineForTests(fixture.app, session, chat,
+		    nlohmann::json{{"jsonrpc", "2.0"}, {"id", 1}, {"result", {{"protocolVersion", 2}}}}.dump());
+		fixture.FlushWire();
+		// No remote recovery: nothing relaunches the provider that just refused.
+		UAM_ASSERT(!session.recovering_remote_process && !session.recovering_remote_turn);
+		UAM_ASSERT(!session.reconnect_pending);
+		UAM_ASSERT(std::ranges::none_of(session.diagnostics, [](const uam::AcpDiagnosticEntryState& entry)
+		    { return entry.reason == "remote_transport_recovery_scheduled"; }));
+		UAM_ASSERT(std::ranges::any_of(session.diagnostics, [&](const uam::AcpDiagnosticEntryState& entry)
+		    { return entry.reason == "initialize_refused" && entry.message == refusal; }));
+		// The refused process is stopped through the helper, with the exact stop line.
+		UAM_ASSERT(!session.running && session.remote_stop_pending);
+		UAM_ASSERT_EQ(*fixture.wire, std::string(uam::remote::kRemoteStopControlLine));
+		if (discovery)
+		{
+			UAM_ASSERT_EQ(fixture.app.provider_model_catalog->GetProviderRefreshError(chat.provider_id,
+			    chat.workspace_directory, chat.execution_host_id), refusal);
+			UAM_ASSERT(!fixture.app.provider_model_catalog->IsDiscoveryPending(chat.provider_id,
+			    chat.workspace_directory, chat.execution_host_id));
+		}
+		else
+		{
+			UAM_ASSERT_EQ(session.last_error, refusal);
+			UAM_ASSERT_EQ(session.lifecycle_state, std::string("error"));
+		}
+		if (undelivered_prompt)
+		{
+			// The waiting prompt returns as an unsent message with Retry: a launch would only meet the same refusal.
+			UAM_ASSERT(!session.processing && session.queued_prompt.empty());
+			UAM_ASSERT(chat.messages.front().acp_prompt_not_sent);
+			UAM_ASSERT(!session.queue_held);
+			UAM_ASSERT_EQ(fixture.app.pending_acp_remote_stops.size(), std::size_t{1});
+			// The helper confirms the stop: the stand-in exits cleanly once every copy of its input is closed (the
+			// fixture's transport writer holds a duplicate). Nothing relaunches afterwards either.
+			fixture.transport_writer->Stop();
+			PlatformServicesFactory::Instance().process_service.CloseStdioProcessInput(*fixture.app.pending_acp_remote_stops.front());
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+			while (!fixture.app.pending_acp_remote_stops.empty() && std::chrono::steady_clock::now() < deadline)
+			{
+				(void)uam::PollAllAcpSessions(fixture.app);
+				std::this_thread::sleep_for(std::chrono::milliseconds(5));
+			}
+			UAM_ASSERT(fixture.app.pending_acp_remote_stops.empty());
+			(void)uam::PollAllAcpSessions(fixture.app);
+			UAM_ASSERT(!session.running && !session.remote_stop_pending);
+			UAM_ASSERT(!session.reconnect_pending && !session.recovering_remote_process && !session.processing);
+			UAM_ASSERT(chat.messages.front().acp_prompt_not_sent);
+			UAM_ASSERT(std::ranges::none_of(session.diagnostics, [](const uam::AcpDiagnosticEntryState& entry)
+			    { return entry.reason == "remote_transport_recovery_scheduled"; }));
+		}
+	}
+#endif
+}
 
 UAM_TEST(AcpCapturedRecoveryCompletedRetryRetirementSaveFailureRetainsExactPolicy)
 {
@@ -23969,7 +24146,7 @@ namespace
 		chat.acp_queued_prompts = {prompt};
 		chat.acp_queue_held = true;
 		app.chats.push_back(chat);
-		auto projection = uam::StateSerializer::Serialize(app)["chats"][0]["acpSession"];
+		auto projection = uam_test::SerializeStateInline(app)["chats"][0]["acpSession"];
 		UAM_ASSERT(projection.at("queueHeld").get<bool>());
 		UAM_ASSERT_EQ(projection.at("queuedPrompts").size(), std::size_t{1});
 		UAM_ASSERT_EQ(projection.at("queuedPrompts")[0].at("id"), nlohmann::json("held-direct"));
@@ -23977,14 +24154,14 @@ namespace
 
 		// Possibly delivered input must never gain Resume, which could replay it.
 		app.chats.front().remote_prompt_delivery_id = "maybe-delivered";
-		projection = uam::StateSerializer::Serialize(app)["chats"][0]["acpSession"];
+		projection = uam_test::SerializeStateInline(app)["chats"][0]["acpSession"];
 		UAM_ASSERT(!projection.at("queueHeld").get<bool>() && projection.at("queuedPrompts").empty());
 		UAM_ASSERT_EQ(projection.at("pendingDirectPrompts").size(), std::size_t{1});
 		app.chats.front().remote_prompt_delivery_id.clear();
 
 		// Unheld direct receipts keep their existing receipt presentation.
 		app.chats.front().acp_queue_held = false;
-		projection = uam::StateSerializer::Serialize(app)["chats"][0]["acpSession"];
+		projection = uam_test::SerializeStateInline(app)["chats"][0]["acpSession"];
 		UAM_ASSERT(!projection.at("queueHeld").get<bool>() && projection.at("queuedPrompts").empty());
 	}
 
@@ -24063,7 +24240,7 @@ namespace
 			UAM_ASSERT(!captured.prepared_for_delivery && captured.append_user_message && captured.text == input);
 			UAM_ASSERT_EQ(Chat().acp_queued_prompts, (std::vector<uam::AcpQueuedUserPromptState>{captured}));
 			UAM_ASSERT(Chat().messages == rows_before && Chat().native_session_id.empty());
-			const auto projection = uam::StateSerializer::Serialize(app)["chats"][0]["acpSession"];
+			const auto projection = uam_test::SerializeStateInline(app)["chats"][0]["acpSession"];
 			UAM_ASSERT(projection.at("queuedPrompts").empty());
 			UAM_ASSERT(projection.at("unsentDirectPrompts").empty());
 			UAM_ASSERT_EQ(projection.at("pendingDirectPrompts").size(), std::size_t{1});
@@ -24219,7 +24396,7 @@ UAM_TEST(AcpPublicPendingWorkspaceAdmissionStopAndCancelNeverDispatch)
 		UAM_ASSERT(fixture.receipt->saved); // Actual durable post-action state; no native input occurred.
 		const auto saved = ChatRepository::LoadLocalChat(fixture.app.data_root, fixture.Chat().id);
 		UAM_ASSERT(saved && saved->messages == fixture.Chat().messages && saved->acp_queued_prompts.empty());
-		const auto state = uam::StateSerializer::Serialize(fixture.app)["chats"][0]["acpSession"];
+		const auto state = uam_test::SerializeStateInline(fixture.app)["chats"][0]["acpSession"];
 		UAM_ASSERT(state.at("queuedPrompts").empty() && state.at("pendingDirectPrompts").empty());
 		UAM_ASSERT(state.at("unsentDirectPrompts").empty()); // Stop's Unsent is the exact raw row above, not another receipt.
 		UAM_ASSERT(!fixture.Session().reconnect_pending);
@@ -24345,7 +24522,7 @@ for raw in sys.stdin.buffer:
 			UAM_ASSERT_EQ(std::ranges::count_if(frames, [](const auto& frame) { return frame.value("method", "") == "initialize"; }), 1);
 			UAM_ASSERT_EQ(std::ranges::count_if(frames, [](const auto& frame) { return frame.value("method", "") == "thread/start"; }), 1);
 			UAM_ASSERT_EQ(std::ranges::count(Chat().messages, input, &Message::content), 1);
-			const auto state = uam::StateSerializer::Serialize(app)["chats"][0]["acpSession"];
+			const auto state = uam_test::SerializeStateInline(app)["chats"][0]["acpSession"];
 			UAM_ASSERT(state.at("queuedPrompts").empty());
 		}
 		void AssertReadySaveBarrier()
@@ -24571,7 +24748,7 @@ UAM_TEST(AcpPendingWorkspaceDiagnosticSeparatesSavedBytesFromPolicyOwnership)
 	UAM_ASSERT_EQ(fixture.Session().queued_user_prompts, (std::deque<uam::AcpQueuedUserPromptState>{captured}));
 	UAM_ASSERT_EQ(fixture.Chat().acp_queued_prompts, (std::vector<uam::AcpQueuedUserPromptState>{captured}));
 	UAM_ASSERT_EQ(fixture.Chat().messages, fixture.rows_before);
-	UAM_ASSERT_EQ(fixture.Session().last_error, std::string("Direct input is held because its owned admission was not confirmed."));
+	UAM_ASSERT_EQ(fixture.Session().last_error, std::string("This message is held because UAM could not confirm it was accepted."));
 	UAM_ASSERT_EQ(log.HeldLines(), (std::vector<std::string>{
 	    "[acp-direct-admission] event=held save_callback_saved=1 admission_owned_evaluated=1 admission_owned=0 completion_owned_evaluated=0 completion_owned=0 failure_phase=admission failing_clause=policy"}));
 	for (int tick = 0; tick < 16; ++tick)
@@ -24721,7 +24898,7 @@ UAM_TEST(AcpManagedInitialPublicProducerRetainsMetadataPendingDirectAdmission)
 	UAM_ASSERT_EQ(child->acp_queued_prompts, (std::vector<uam::AcpQueuedUserPromptState>{direct}));
 	UAM_ASSERT(child->messages.empty() && child->native_session_id.empty());
 	UAM_ASSERT(fixture.app.pending_chat_save_at_by_chat_id.contains(child->id));
-	const auto state = uam::StateSerializer::Serialize(fixture.app);
+	const auto state = uam_test::SerializeStateInline(fixture.app);
 	const auto projected = std::ranges::find_if(state.at("chats"), [&](const auto& row) { return row.value("id", "") == child->id; });
 	// Managed transcripts intentionally stay out of the ordinary chat list.
 	UAM_ASSERT(projected == state.at("chats").end());

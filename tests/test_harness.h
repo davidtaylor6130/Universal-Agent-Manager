@@ -93,8 +93,8 @@
 #include "cef/cef_push.h"
 #endif
 #include "cef/state_serializer.h"
+#include "common/companion/protocol.h"
 #include "core/chat_import_utils.h"
-#include "core/gemini_cli_compat.h"
 #include "remote/runner_protocol.h"
 #include "remote/runner_proxy.h"
 #include "remote/runner_client.h"
@@ -296,6 +296,25 @@ namespace uam_test
 		return RunTestCommand("git --version");
 	}
 
+	/// <summary>Whether a real-svn case can run. Without svn and svnadmin the case is skipped, except under
+	/// UAM_REQUIRE_SVN=1 (set in CI, which installs both), where a missing client fails it instead.</summary>
+	inline bool RealSvnAvailable()
+	{
+		if (RunTestCommand("svn --version --quiet") && RunTestCommand("svnadmin --version --quiet")) return true;
+		if (uam::env::GetNonEmptyString("UAM_REQUIRE_SVN").value_or("") == "1")
+			throw TestFailure("UAM_REQUIRE_SVN=1, but svn or svnadmin is not installed");
+		std::fprintf(stderr, "SKIP real-svn case: svn or svnadmin is not installed\n");
+		return false;
+	}
+
+	/// <summary>The file:// URL svn accepts for a local repository folder, on POSIX and Windows paths alike.</summary>
+	inline std::string SvnFileUrlForTest(const fs::path& repository)
+	{
+		std::string path = uam::paths::Utf8PathString(repository);
+		std::ranges::replace(path, '\\', '/');
+		return "file://" + std::string(path.starts_with('/') ? "" : "/") + path;
+	}
+
 	inline bool RunGitForTest(const fs::path& repo, const std::string& args)
 	{
 		return RunTestCommand("git -C " + ShellQuoteForTest(uam::paths::Utf8PathString(repo)) + " " + args);
@@ -430,6 +449,17 @@ namespace uam_test
 		if (output.empty()) return {"/bin/cat"};
 		return {"/bin/sh", "-c", "cat > \"$1\"", "uam-test-stdio-cat", output.string()};
 #endif
+	}
+
+	/// <summary>
+	/// StateSerializer::Serialize with each chat's modelCatalogId expanded back into availableModels and configOptions,
+	/// as the frontend store and the phone projection do, for cases that check catalogue content rather than the wire shape.
+	/// </summary>
+	inline nlohmann::json SerializeStateInline(const uam::AppState& app, bool summary_only = false)
+	{
+		nlohmann::json state = uam::StateSerializer::Serialize(app, summary_only);
+		uam::companion::InlineModelCatalogs(state);
+		return state;
 	}
 } // namespace uam_test
 

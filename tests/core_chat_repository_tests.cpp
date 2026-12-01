@@ -872,6 +872,165 @@ UAM_TEST(ChatRepositoryRecoversValidatedBackupWhenPrimaryIsMissingOrCorrupt)
 	}
 }
 
+namespace
+{
+	/// <summary>Lowers the chat read limit for one case and restores it even when an assertion fails.</summary>
+	struct ScopedChatReadLimit
+	{
+		explicit ScopedChatReadLimit(std::size_t bytes) { ChatRepository::SetMaxChatReadBytesForTests(bytes); }
+		~ScopedChatReadLimit() { ChatRepository::SetMaxChatReadBytesForTests(0); }
+		ScopedChatReadLimit(const ScopedChatReadLimit&) = delete;
+		ScopedChatReadLimit& operator=(const ScopedChatReadLimit&) = delete;
+	};
+}
+
+UAM_TEST(BoundedFileReadRefusesOversizedFileBeforeReadingIt)
+{
+	TempDir temp("uam-bounded-read");
+	const fs::path file = temp.root / "large.json";
+	UAM_ASSERT(uam::io::WriteTextFile(file, std::string(100, 'x')));
+
+	std::string text = "stale";
+	const uam::io::BoundedReadResult refused = uam::io::TryReadFileWithinLimit(file, text, 99);
+	UAM_ASSERT(refused.status == uam::io::BoundedReadStatus::TooLarge);
+	UAM_ASSERT_EQ(refused.source_bytes, static_cast<std::uintmax_t>(100));
+	UAM_ASSERT(text.empty());
+
+	const uam::io::BoundedReadResult read = uam::io::TryReadFileWithinLimit(file, text, 100);
+	UAM_ASSERT(read.status == uam::io::BoundedReadStatus::Read);
+	UAM_ASSERT_EQ(text, std::string(100, 'x'));
+
+	const uam::io::BoundedReadResult missing = uam::io::TryReadFileWithinLimit(temp.root / "missing.json", text, 100);
+	UAM_ASSERT(missing.status == uam::io::BoundedReadStatus::Unreadable);
+}
+
+UAM_TEST(ChatRepositoryRefusesOversizedChatWithoutChangingItsFiles)
+{
+	TempDir temp("uam-chat-oversized");
+	ChatSession chat;
+	chat.id = "chat-oversized";
+	chat.provider_id = "codex-cli";
+	chat.title = "Small";
+	chat.created_at = "2026-01-01T00:00:00.000Z";
+	chat.updated_at = "2026-01-01T00:00:01.000Z";
+	chat.messages.push_back(Message{MessageRole::User, "small message"});
+	UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat));
+	// The second save leaves a small, valid backup that recovery must not adopt over the oversized primary.
+	chat.messages.push_back(Message{MessageRole::Assistant, std::string(64 * 1024, 'a')});
+	chat.updated_at = "2026-01-01T00:00:02.000Z";
+	UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat));
+
+	const fs::path primary = AppPaths::UamChatFilePath(temp.root, chat.id);
+	const fs::path backup = uam::io::MakeBackupPath(primary);
+	const std::string primary_before = uam::io::ReadTextFile(primary);
+	const std::string backup_before = uam::io::ReadTextFile(backup);
+	UAM_ASSERT(primary_before.size() > 64 * 1024);
+	UAM_ASSERT(!backup_before.empty() && backup_before.size() < 16 * 1024);
+	const std::optional<ChatSession> summary = ChatRepository::LoadLocalChat(temp.root, chat.id, false);
+	UAM_ASSERT(summary.has_value());
+
+	{
+		const ScopedChatReadLimit limit(16 * 1024);
+		std::string warning;
+		UAM_ASSERT(!ChatRepository::LoadLocalChat(temp.root, chat.id, true, &warning).has_value());
+		UAM_ASSERT_EQ(warning, std::string(ChatRepository::kChatTooLargeToOpenMessage));
+
+		ChatSession hydrating = *summary;
+		warning.clear();
+		UAM_ASSERT(!ChatRepository::HydrateChatMessages(temp.root, hydrating, &warning));
+		UAM_ASSERT_EQ(warning, std::string(ChatRepository::kChatTooLargeToOpenMessage));
+
+		// A full scan skips the chat instead of restoring the older backup over it.
+		warning.clear();
+		const std::vector<ChatSession> loaded = ChatRepository::LoadLocalChats(temp.root, &warning);
+		UAM_ASSERT(std::ranges::none_of(loaded, [&](const ChatSession& entry) { return entry.id == chat.id; }));
+		UAM_ASSERT(warning.find("too large to open") != std::string::npos);
+
+		UAM_ASSERT_EQ(uam::io::ReadTextFile(primary), primary_before);
+		UAM_ASSERT_EQ(uam::io::ReadTextFile(backup), backup_before);
+
+		// An oversized backup without a primary is not restored into a new primary.
+		const fs::path orphan_backup = uam::io::MakeBackupPath(AppPaths::UamChatFilePath(temp.root, "chat-orphan"));
+		UAM_ASSERT(uam::io::WriteTextFile(orphan_backup, primary_before));
+		warning.clear();
+		(void)ChatRepository::LoadLocalChats(temp.root, &warning);
+		UAM_ASSERT(warning.find("Skipped backup file chat-orphan.json.bak") != std::string::npos);
+		UAM_ASSERT(!fs::exists(AppPaths::UamChatFilePath(temp.root, "chat-orphan")));
+		UAM_ASSERT_EQ(uam::io::ReadTextFile(orphan_backup), primary_before);
+		std::error_code removed;
+		fs::remove(orphan_backup, removed);
+	}
+
+	const std::optional<ChatSession> reopened = ChatRepository::LoadLocalChat(temp.root, chat.id);
+	UAM_ASSERT(reopened.has_value());
+	UAM_ASSERT_EQ(reopened->messages.size(), static_cast<std::size_t>(2));
+}
+
+UAM_TEST(ChatRepositoryOversizedBoundedLoadSaveAndLegacyFolderLeaveFilesUnchanged)
+{
+	TempDir temp("uam-chat-oversized-paths");
+	// Bounded load reports only the chat-limit refusal.
+	{
+		ChatSession chat;
+		chat.id = "chat-bounded";
+		chat.provider_id = "codex-cli";
+		chat.created_at = "2026-01-01T00:00:00.000Z";
+		chat.updated_at = "2026-01-01T00:00:01.000Z";
+		chat.messages.push_back(Message{MessageRole::User, std::string(32 * 1024, 'b')});
+		UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat));
+		std::string warning;
+		UAM_ASSERT(!ChatRepository::LoadLocalChatBounded(temp.root, chat.id, 1024, &warning).has_value());
+		UAM_ASSERT(warning.empty());
+		const ScopedChatReadLimit limit(16 * 1024);
+		UAM_ASSERT(!ChatRepository::LoadLocalChatBounded(temp.root, chat.id, 8 * 1024 * 1024, &warning).has_value());
+		UAM_ASSERT(warning == std::string(ChatRepository::kChatTooLargeToOpenMessage));
+	}
+	// An unloaded save never adopts the older backup over an oversized, unindexable primary.
+	{
+		ChatSession chat;
+		chat.id = "chat-unindexable";
+		chat.provider_id = "codex-cli";
+		chat.title = "Backup";
+		chat.created_at = "2026-01-01T00:00:00.000Z";
+		chat.updated_at = "2026-01-01T00:00:01.000Z";
+		chat.messages.push_back(Message{MessageRole::User, "older message"});
+		UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat));
+		const fs::path primary = AppPaths::UamChatFilePath(temp.root, chat.id);
+		const fs::path backup = uam::io::MakeBackupPath(primary);
+		std::error_code copy_error;
+		fs::copy_file(primary, backup, fs::copy_options::overwrite_existing, copy_error);
+		UAM_ASSERT(!copy_error);
+		const std::string backup_before = uam::io::ReadTextFile(backup);
+		const std::string primary_before(20 * 1024, 'z');
+		UAM_ASSERT(uam::io::WriteTextFile(primary, primary_before));
+		ChatSession unloaded = chat;
+		unloaded.messages.clear();
+		unloaded.messages_loaded = false;
+		unloaded.persisted_message_count = 1;
+		unloaded.title = "Renamed";
+		{
+			const ScopedChatReadLimit limit(16 * 1024);
+			UAM_ASSERT(!ChatRepository::SaveChat(temp.root, unloaded));
+		}
+		UAM_ASSERT(uam::io::ReadTextFile(primary) == primary_before);
+		UAM_ASSERT(uam::io::ReadTextFile(backup) == backup_before);
+	}
+	// A legacy chat folder above the limit stays unmigrated and unchanged.
+	{
+		const fs::path folder = AppPaths::ChatsRootPath(temp.root) / "legacy-large";
+		UAM_ASSERT(uam::io::WriteTextFile(folder / "meta.txt", "title=Legacy large\n"));
+		const std::string body(20 * 1024, 'm');
+		UAM_ASSERT(uam::io::WriteTextFile(folder / "messages" / "0001_user.txt", body));
+		const ScopedChatReadLimit limit(16 * 1024);
+		std::string warning;
+		const std::vector<ChatSession> loaded = ChatRepository::LoadLocalChats(temp.root, &warning);
+		UAM_ASSERT(std::ranges::none_of(loaded, [](const ChatSession& entry) { return entry.id == "legacy-large"; }));
+		UAM_ASSERT(warning.find("Skipped legacy chat folder legacy-large: it is too large to open.") != std::string::npos);
+		UAM_ASSERT(!fs::exists(AppPaths::UamChatFilePath(temp.root, "legacy-large")));
+		UAM_ASSERT(uam::io::ReadTextFile(folder / "messages" / "0001_user.txt") == body);
+	}
+}
+
 UAM_TEST(ChatRepositoryRecoversBackupWhenPrimaryMessagesFieldIsNotAnArray)
 {
 	TempDir temp("uam-chat-backup-non-array-messages");
@@ -1051,7 +1210,7 @@ UAM_TEST(QueueJournalCorruptionHoldsRecoveryWithoutProviderDispatch)
 	UAM_ASSERT(!uam::DrainNextQueuedAcpUserPrompt(app, *holder, app.chats.front()));
 	std::string error;
 	UAM_ASSERT(!uam::SendAcpPrompt(app, chat.id, "New user request", &error));
-	UAM_ASSERT(error.find("journal") != std::string::npos);
+	UAM_ASSERT(error.find("saved recovery data") != std::string::npos);
 	UAM_ASSERT_EQ(ReadFile(journal), "{broken");
 }
 
@@ -1165,6 +1324,138 @@ UAM_TEST(QueueJournalForAnotherQueueRevisionStaysHeldWithStorageError)
 	const std::optional<ChatSession> held = ChatRepository::LoadLocalChat(temp.root, chat.id);
 	UAM_ASSERT(held && held->acp_queue_storage_error && held->acp_queue_held);
 	UAM_ASSERT_EQ(held->acp_queued_prompts.front().text, std::string("Edited"));
+	UAM_ASSERT(!ChatRepository::SaveChat(temp.root, *held));
+}
+
+namespace
+{
+	// The saved chat's workspace folder moved after its queue journal was written: the journal's owner
+	// differs from the primary only in workspace_directory.
+	void MoveSavedChatWorkspace(const fs::path& root, const std::string& chat_id, const fs::path& moved)
+	{
+		const fs::path primary = AppPaths::UamChatFilePath(root, chat_id);
+		nlohmann::json saved = nlohmann::json::parse(ReadFile(primary));
+		saved["workspace_directory"] = moved.string();
+		UAM_ASSERT(uam::io::WriteTextFile(primary, saved.dump(2)));
+		std::error_code ignored;
+		fs::remove(AppPaths::UamChatSummaryFilePath(root, chat_id), ignored);
+	}
+}
+
+UAM_TEST(EmptyQueueJournalForMovedWorkspaceDoesNotBlockSavesOrMemoryProgress)
+{
+	TempDir temp("uam-queue-journal-empty-moved");
+	ChatSession chat = QueueJournalFixture(temp.root);
+	chat.acp_queued_prompts.clear();
+	UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat));
+	UAM_ASSERT(ChatRepository::SaveQueuedPromptOutbox(temp.root, chat));
+	const fs::path moved = temp.root / "moved-workspace";
+	MoveSavedChatWorkspace(temp.root, chat.id, moved);
+	std::optional<ChatSession> loaded = ChatRepository::LoadLocalChat(temp.root, chat.id);
+	UAM_ASSERT(loaded.has_value());
+	// The journal holds no input and neither does the saved chat, so there is nothing to protect.
+	UAM_ASSERT(!loaded->acp_queue_storage_error);
+	UAM_ASSERT(!loaded->acp_queue_held);
+	UAM_ASSERT(loaded->acp_queued_prompts.empty());
+	UAM_ASSERT_EQ(loaded->workspace_directory, moved.string());
+	// Saves and memory progress persist again; a second load stays clear.
+	loaded->memory_last_processed_message_count = 1;
+	loaded->memory_last_processed_at = "2026-11-23T10:00:00Z";
+	UAM_ASSERT(ChatRepository::SaveChat(temp.root, *loaded));
+	std::optional<ChatSession> reloaded = ChatRepository::LoadLocalChat(temp.root, chat.id);
+	UAM_ASSERT(reloaded && !reloaded->acp_queue_storage_error && !reloaded->acp_queue_held);
+	UAM_ASSERT_EQ(reloaded->memory_last_processed_message_count, 1);
+	// The queue journal is written again under the current owner.
+	UAM_ASSERT(ChatRepository::SaveQueuedPromptOutbox(temp.root, *reloaded));
+	reloaded = ChatRepository::LoadLocalChat(temp.root, chat.id);
+	UAM_ASSERT(reloaded && !reloaded->acp_queue_storage_error && !reloaded->acp_queue_held);
+	UAM_ASSERT(ChatRepository::SaveChat(temp.root, *reloaded));
+}
+
+UAM_TEST(EmptyQueueJournalForMovedWorkspaceAcceptsQueueSaveMemoryProgressAndHydration)
+{
+	TempDir temp("uam-queue-journal-empty-moved-queue-save");
+	ChatSession chat = QueueJournalFixture(temp.root);
+	chat.acp_queued_prompts.clear();
+	// A saved chat already carries its native session id. An empty one is filled in on load, which changes the
+	// queue owner, and a queue save then rightly asks for a full save first; that is not what this case covers.
+	chat.native_session_id = chat.id;
+	UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat));
+	UAM_ASSERT(ChatRepository::SaveQueuedPromptOutbox(temp.root, chat));
+	MoveSavedChatWorkspace(temp.root, chat.id, temp.root / "moved-workspace");
+	// Startup reads metadata first (publishing a fresh summary), then hydrates the transcript.
+	std::optional<ChatSession> meta = ChatRepository::LoadLocalChat(temp.root, chat.id, false);
+	UAM_ASSERT(meta && !meta->acp_queue_storage_error && !meta->acp_queue_held);
+	// A second metadata load reads the summary that the first one published.
+	meta = ChatRepository::LoadLocalChat(temp.root, chat.id, false);
+	UAM_ASSERT(meta && !meta->acp_queue_storage_error && !meta->acp_queue_held);
+	UAM_ASSERT(ChatRepository::HydrateChatMessages(temp.root, *meta));
+	UAM_ASSERT(!meta->acp_queue_storage_error);
+	// Memory progress goes through the queue journal first; before any full save it must succeed alone.
+	meta->memory_last_processed_message_count = 1;
+	meta->memory_last_processed_at = "2026-11-23T10:00:00Z";
+	bool full_save_required = true;
+	UAM_ASSERT(ChatRepository::SaveQueuedPromptOutbox(temp.root, *meta, &full_save_required));
+	UAM_ASSERT(!full_save_required);
+	const std::optional<ChatSession> reloaded = ChatRepository::LoadLocalChat(temp.root, chat.id);
+	UAM_ASSERT(reloaded && !reloaded->acp_queue_storage_error && !reloaded->acp_queue_held);
+	UAM_ASSERT_EQ(reloaded->memory_last_processed_message_count, 1);
+	UAM_ASSERT(ChatRepository::SaveChat(temp.root, *reloaded));
+}
+
+UAM_TEST(EmptyQueueJournalCarryingOtherRecoveryRecordsStaysHeld)
+{
+	TempDir temp("uam-queue-journal-empty-recoveries");
+	ChatSession chat = QueueJournalFixture(temp.root);
+	chat.acp_queued_prompts.clear();
+	UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat));
+	UAM_ASSERT(ChatRepository::SaveQueuedPromptOutbox(temp.root, chat));
+	// The journal's owner may be the last copy of unsent-input recovery records the saved chat lacks.
+	const fs::path journal = temp.root / "queue-outboxes" / (chat.id + ".json");
+	nlohmann::json record = nlohmann::json::parse(ReadFile(journal));
+	nlohmann::json owner = nlohmann::json::parse(record["owner"].get<std::string>());
+	owner["acp_unsent_prompt_recoveries"] = nlohmann::json::array({nlohmann::json{{"id", "recovery"}}});
+	record["owner"] = owner.dump();
+	UAM_ASSERT(uam::io::WriteTextFile(journal, record.dump()));
+	const std::string journal_bytes = ReadFile(journal);
+	MoveSavedChatWorkspace(temp.root, chat.id, temp.root / "moved-workspace");
+	const std::optional<ChatSession> held = ChatRepository::LoadLocalChat(temp.root, chat.id);
+	UAM_ASSERT(held && held->acp_queue_storage_error && held->acp_queue_held);
+	UAM_ASSERT(!ChatRepository::SaveChat(temp.root, *held));
+	UAM_ASSERT_EQ(ReadFile(journal), journal_bytes);
+}
+
+UAM_TEST(QueueJournalWithInputForMovedWorkspaceStaysHeldWithStorageError)
+{
+	TempDir temp("uam-queue-journal-input-moved");
+	ChatSession chat = QueueJournalFixture(temp.root);
+	UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat));
+	chat.acp_queued_prompts.front().text = "Journalled input";
+	++chat.acp_queued_prompts.front().revision;
+	UAM_ASSERT(ChatRepository::SaveQueuedPromptOutbox(temp.root, chat));
+	const fs::path journal = temp.root / "queue-outboxes" / (chat.id + ".json");
+	const std::string journal_bytes = ReadFile(journal);
+	MoveSavedChatWorkspace(temp.root, chat.id, temp.root / "moved-workspace");
+	const std::optional<ChatSession> held = ChatRepository::LoadLocalChat(temp.root, chat.id);
+	// Real queued input is never dropped: the chat stays held and refuses saves that would orphan it.
+	UAM_ASSERT(held && held->acp_queue_storage_error && held->acp_queue_held);
+	UAM_ASSERT(!ChatRepository::SaveChat(temp.root, *held));
+	UAM_ASSERT_EQ(ReadFile(journal), journal_bytes);
+}
+
+UAM_TEST(EmptyQueueJournalOverSavedQueuedInputForMovedWorkspaceStaysHeld)
+{
+	TempDir temp("uam-queue-journal-empty-over-input");
+	ChatSession chat = QueueJournalFixture(temp.root);
+	UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat));
+	// The journal says the queue emptied while the saved chat still carries a queued prompt: which is
+	// newer is not provable, so the saved prompt is neither replayed nor dropped.
+	chat.acp_queued_prompts.clear();
+	UAM_ASSERT(ChatRepository::SaveQueuedPromptOutbox(temp.root, chat));
+	MoveSavedChatWorkspace(temp.root, chat.id, temp.root / "moved-workspace");
+	const std::optional<ChatSession> held = ChatRepository::LoadLocalChat(temp.root, chat.id);
+	UAM_ASSERT(held && held->acp_queue_storage_error && held->acp_queue_held);
+	UAM_ASSERT_EQ(held->acp_queued_prompts.size(), static_cast<std::size_t>(1));
 	UAM_ASSERT(!ChatRepository::SaveChat(temp.root, *held));
 }
 
@@ -3040,4 +3331,49 @@ UAM_TEST(MessageBranchRetryFailureCleansUpNewIsolatedWorktree)
 		if (entry.path().filename() == ".git" && entry.is_regular_file()) ++remaining_worktrees;
 	}
 	UAM_ASSERT_EQ(remaining_worktrees, static_cast<std::size_t>(1));
+}
+
+// Large catalogues are read by several workers; the result must match reading each chat on its own, including backup
+// recovery and the malformed-file warning, whether the summary caches are cold or current.
+UAM_TEST(ChatRepositoryParallelCatalogueReadMatchesPerChatReads)
+{
+	TempDir temp("uam-chat-parallel-catalogue");
+	std::vector<std::string> ids;
+	for (int index = 0; index < 130; ++index)
+	{
+		ChatSession chat;
+		chat.id = "parallel-" + std::to_string(index);
+		chat.provider_id = "codex-cli";
+		chat.title = "Parallel " + std::to_string(index);
+		chat.created_at = "2026-01-01T00:00:00.000Z";
+		chat.updated_at = "2026-01-01T00:00:" + std::string(index % 60 < 10 ? "0" : "") + std::to_string(index % 60) + ".000Z";
+		for (int message = 0; message <= index % 5; ++message) chat.messages.push_back(Message{MessageRole::User, "message " + std::to_string(message)});
+		UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat));
+		ids.push_back(chat.id);
+	}
+	// One corrupt primary recovers from its backup; one malformed chat without a backup is skipped with a warning.
+	UAM_ASSERT(ChatRepository::SaveChat(temp.root, [] { ChatSession chat; chat.id = "parallel-0"; chat.provider_id = "codex-cli"; chat.title = "Second save"; chat.created_at = "2026-01-01T00:00:00.000Z"; chat.updated_at = "2026-01-02T00:00:00.000Z"; chat.messages.push_back(Message{MessageRole::User, "message 0"}); return chat; }()));
+	UAM_ASSERT(uam::io::WriteTextFile(AppPaths::UamChatFilePath(temp.root, "parallel-0"), "{"));
+	UAM_ASSERT(uam::io::WriteTextFile(AppPaths::UamChatFilePath(temp.root, "malformed"), "{"));
+	std::error_code removed;
+	fs::remove_all(temp.root / "chat-summaries", removed);
+	for (const char* pass : {"cold", "current"})
+	{
+		std::string warning;
+		const std::vector<ChatSession> loaded = ChatRepository::LoadLocalChatSummaries(temp.root, &warning);
+		UAM_ASSERT_EQ(loaded.size(), ids.size());
+		UAM_ASSERT(warning.find("malformed") != std::string::npos);
+		for (const ChatSession& chat : loaded)
+		{
+			const std::optional<ChatSession> single = ChatRepository::LoadLocalChat(temp.root, chat.id, false);
+			UAM_ASSERT(single.has_value());
+			UAM_ASSERT_EQ(chat.title, single->title);
+			UAM_ASSERT_EQ(chat.updated_at, single->updated_at);
+			UAM_ASSERT_EQ(chat.persisted_message_count, single->persisted_message_count);
+			UAM_ASSERT_EQ(chat.persisted_messages_digest, single->persisted_messages_digest);
+		}
+		UAM_ASSERT(std::ranges::is_sorted(loaded, [](const ChatSession& left, const ChatSession& right) { return left.updated_at > right.updated_at; }));
+		UAM_ASSERT_EQ(std::ranges::count(loaded, std::string("Parallel 0"), &ChatSession::title), 1);
+		(void)pass;
+	}
 }

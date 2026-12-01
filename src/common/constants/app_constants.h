@@ -21,16 +21,11 @@ namespace uam::constants
 	/// <summary>
 	/// User-facing application version string.
 	/// </summary>
-	inline constexpr const char* kAppVersion = "V5.1.0";
+	inline constexpr const char* kAppVersion = "V5.2.0";
 
 	/// <summary>
 	/// Copyright footer displayed in About dialogs.
 	/// </summary>
 	inline constexpr const char* kAppCopyright = "(c) 2026 David Taylor (davidtaylor6130). All rights reserved.";
-
-	/// <summary>
-	/// Supported Gemini CLI version expected by this build.
-	/// </summary>
-	inline constexpr const char* kSupportedGeminiVersion = "0.55.1";
 
 } // namespace uam::constants
