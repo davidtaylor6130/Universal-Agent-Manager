@@ -404,6 +404,14 @@ The [UAM tools](providers/uam-tools.md) `usage_report`, `worktree_status` and `m
 - `memory_search` follows memory's Off setting but not the recall budget: a recall budget of zero stops automatic recall in prompts, while an agent can still search. It is not offered to chats on SSH hosts, where recall reads nothing.
 - `memory_save`, `skill_create`/`skill_update` and `agent_define` from #963, and `commit_propose` and the pull request tools from #964, wait for the decisions recorded on those issues.
 
+## UAM tool permissions
+
+**Decided by David, 2026-12-01.** UAM's own tools follow the same four-mode ladder as other requests on every provider: YOLO runs everything with no checks, except `computer_use_request`, which keeps its card on YOLO (David's explicit exception); AI Review applies the user's allow, ask and deny rules first and then the AI reviewer for anything no rule decides; Default and Accept Edits apply the rules and then the mode's own behaviour; agent-file limits and the read-only and Plan ceilings hold in every mode. See [UAM tool permissions](providers/uam-tools.md#permissions).
+
+**Interim interpretation, pending David's confirmation:** `agent_cancel` is treated like `agent_delegate` and needs no approval below YOLO, because it stops only runs the calling chat started and changes no workspace, so stopping work is never harder than starting it; a read-only agent is still refused it, and a user rule can still deny it or hold it for the user. The alternative was a card in Default and Accept Edits.
+
+Known gaps: Gemini's admin Plan policy outranks UAM's pre-approval, so in Gemini Plan UAM's non-read tools are refused and its read tools still ask (and are then refused by the Plan ceiling); Gemini structured chats on SSH, OpenCode V2 and Antigravity have no verified pre-approval route, so their own prompts still come first (Antigravity answers its own); a rule-held card over SSH does not survive 30 seconds of desktop silence. No provider has been run live to confirm it skips its prompt.
+
 ## Pull request watching
 
 [Pull request watching](chat/pull-request-watch.md) follows T3 Code where UAM has an equivalent. David decided on 2026-11-12: the read cadence stands (an unwatched linked pull request every 2 minutes while it is being updated, 5 once quiet for 30 minutes and 15 while closed); a merged or closed pull request wakes the agent once with a final message and then ends the watch; and a chat with an active watch stays in Active Chats between wakes until the watch ends.

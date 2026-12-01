@@ -1,6 +1,6 @@
 # Computer use
 
-Computer use lets the selected provider observe and act on an explicitly granted local window or display through UAM’s packaged controller, or use an explicitly selected native provider controller. For UAM control, the user grants a target before observations are returned; subsequent actions stay within that grant, and Pause, Stop or disabling the feature revokes further work. Stop cannot retract input already delivered. Provider-native control has its own permission and stop model and must not inherit claims about UAM’s grants. SSH desktop control is outside the current implementation.
+Computer use lets the selected provider observe and act on an explicitly granted local window or display through UAM’s packaged controller, or use an explicitly selected native provider controller. For UAM control, the agent's request to turn it on always waits for the user's explicit Allow or Deny in every permission mode, YOLO included (David's exception to YOLO's no-checks rule, [UAM tool permissions](providers/uam-tools.md#permissions)), and the user grants a target before observations are returned; subsequent actions stay within that grant, and Pause, Stop or disabling the feature revokes further work. Stop cannot retract input already delivered. Provider-native control has its own permission and stop model and must not inherit claims about UAM’s grants. SSH desktop control is outside the current implementation.
 
 - [Provider routing](providers/computer-use.md)
 - [Settings](settings/computer-use.md)
