@@ -2447,7 +2447,9 @@ namespace
 		TempDir executable_root{"uam-managed-guard-inert-gemini"};
 		ScopedEnvVar private_path{"PATH", (executable_root.root / "bin").string()};
 		MediaFixture media;
-		std::string root_id, agent_id = "private-root-media-reviewer";
+		std::string root_id;
+		// Gemini CLI refuses custom agents, whose skills and delegates lists it cannot keep.
+		std::string agent_id = "plan";
 		fs::path Executable() const
 		{
 			return executable_root.root / "bin" / "gemini";
@@ -2489,14 +2491,6 @@ namespace
 			UAM_ASSERT(root.metadata_incarnation && root.managed_followup_incarnation.empty());
 			UAM_ASSERT(ProviderResolutionService().ChatProviderIsAvailable(app, root));
 			UAM_ASSERT(ChatRepository::SaveChat(app.data_root, root));
-			uam::AgentDefinition definition;
-			definition.id = agent_id;
-			definition.mode = "subagent";
-			definition.description = "Private media prefix review";
-			definition.workspace_access = "read";
-			definition.instructions = "Read only and do not delegate.";
-			std::string error;
-			UAM_ASSERT(uam::AgentDefinitionService::SaveGlobalAgent(app.data_root, definition, &error));
 		}
 		void WriteJournalFromLivePrefix()
 		{
@@ -3406,15 +3400,8 @@ except Exception as error:
 			app.provider_profiles.front().interactive_command = ShellQuoteForTest(Executable().string());
 			const auto workspace = temp.root / "workspace";
 			fs::create_directories(workspace);
-			definition.id = "private-casing-reviewer";
-			definition.description = "Private model casing peer";
-			definition.mode = "subagent";
-			definition.workspace_access = "read";
-			definition.instructions = "Read only; return the private answer without tools or delegates.";
-			std::string error;
-			UAM_ASSERT(uam::AgentDefinitionService::SaveGlobalAgent(app.data_root, definition, &error));
 			const auto catalog = uam::AgentDefinitionService::Load(app.data_root, workspace);
-			const auto selected = std::ranges::find(catalog.definitions, definition.id, &uam::AgentDefinition::id);
+			const auto selected = std::ranges::find(catalog.definitions, std::string("plan"), &uam::AgentDefinition::id);
 			UAM_ASSERT(selected != catalog.definitions.end());
 			definition = *selected;
 			ChatSession root = ChatDomainService().CreateNewChat({}, "opencode-cli");
@@ -4450,6 +4437,10 @@ namespace
 			fs::permissions(executable, fs::perms::owner_all, fs::perm_options::replace);
 			fixture.app.provider_profiles = {ProviderProfileStore::DefaultOpenCodeProfile()};
 			fixture.app.provider_profiles.front().interactive_command = ShellQuoteForTest(executable.string());
+			const auto agents = uam::AgentDefinitionService::Load(fixture.app.data_root, fixture.temp.root / "workspace");
+			const auto plan = std::ranges::find(agents.definitions, std::string("plan"), &uam::AgentDefinition::id);
+			UAM_ASSERT(plan != agents.definitions.end());
+			fixture.definition = *plan;
 			AssertInvocationFileAbsent("constructor:profile");
 			auto* root = ChatDomainService().FindChatById(fixture.app, fixture.root_id);
 			UAM_ASSERT(root && root->native_session_id.empty() && root->managed_followup_incarnation.empty());
@@ -8768,7 +8759,8 @@ AgentRun CompleteManagedCopilotSupportedReadPolicyInitial(ManagedCopilotBindingF
 	// prerequisites. The native request, not a copied ledger binding, must carry the ceiling.
 	const auto& params = setup.at("request").at("params");
 	UAM_ASSERT_EQ(params.value("availableTools", nlohmann::json()), nlohmann::json::array({"builtin:view", "builtin:grep", "builtin:glob"}));
-	UAM_ASSERT_EQ(params.value("excludedTools", nlohmann::json()), nlohmann::json::array({"mcp:*", "custom:*"}));
+	// The custom reviewer's lists also exclude Copilot's own skill and subagent tools.
+	UAM_ASSERT_EQ(params.value("excludedTools", nlohmann::json()), nlohmann::json::array({"mcp:*", "custom:*", "builtin:skill", "builtin:task", "builtin:read_agent", "builtin:write_agent", "builtin:list_agents", "builtin:run_dynamic_workflow", "builtin:dynamic_workflows_manage"}));
 	UAM_ASSERT_EQ(params.value("toolFilterPrecedence", std::string{}), std::string("excluded"));
 	UAM_ASSERT(params.contains("managedSettings") && params.at("managedSettings").is_object());
 	const auto& permissions = params.at("managedSettings").at("permissions");
@@ -8895,7 +8887,8 @@ namespace
             assert child['native_session_id'] == native and child['approval_mode'] == 'plan'
             policy = params.get('managedSettings', {}).get('permissions', {})
             has_policy = (params.get('availableTools') == ['builtin:view', 'builtin:grep', 'builtin:glob'] and
-                          params.get('excludedTools') == ['mcp:*', 'custom:*'] and
+                          params.get('excludedTools') == ['mcp:*', 'custom:*', 'builtin:skill', 'builtin:task', 'builtin:read_agent', 'builtin:write_agent', 'builtin:list_agents',
+                               'builtin:run_dynamic_workflow', 'builtin:dynamic_workflows_manage'] and
                           params.get('toolFilterPrecedence') == 'excluded' and
                           policy.get('disableBypassPermissionsMode') == 'disable' and
                           policy.get('deny') == ['shell', 'write'])
@@ -11464,6 +11457,11 @@ namespace
 
 		ManagedGeminiDelegatePeerFixture() : ManagedOpenCodeCasingFixture(true, false)
 		{
+			// The built-in Plan agent: Gemini CLI refuses custom agents, whose skills and delegates lists it cannot keep.
+			const auto catalog = uam::AgentDefinitionService::Load(app.data_root, temp.root / "workspace");
+			const auto plan = std::ranges::find(catalog.definitions, std::string("plan"), &uam::AgentDefinition::id);
+			UAM_ASSERT(plan != catalog.definitions.end());
+			definition = *plan;
 			app.provider_profiles = {ProviderProfileStore::DefaultGeminiProfile()};
 			app.provider_profiles.front().interactive_command = ShellQuoteForTest(Executable().string());
 			auto& root = app.chats.front();
@@ -11825,6 +11823,11 @@ namespace
 
 		explicit ManagedGeminiInitialBindingFixture(const std::string& fault, const std::string& version) : ManagedOpenCodeCasingFixture(true, false)
 		{
+			// The built-in Plan agent: Gemini CLI refuses custom agents, whose skills and delegates lists it cannot keep.
+			const auto catalog = uam::AgentDefinitionService::Load(app.data_root, temp.root / "workspace");
+			const auto plan = std::ranges::find(catalog.definitions, std::string("plan"), &uam::AgentDefinition::id);
+			UAM_ASSERT(plan != catalog.definitions.end());
+			definition = *plan;
 			app.provider_profiles = {ProviderProfileStore::DefaultGeminiProfile()};
 			app.provider_profiles.front().interactive_command = ShellQuoteForTest(Executable().string());
 			app.chats.front().provider_id = "gemini-cli";

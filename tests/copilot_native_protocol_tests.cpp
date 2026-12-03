@@ -532,6 +532,32 @@ UAM_TEST(CopilotNativeRemoteCompactionResultReusesDurableCompletedDivider)
 	UAM_ASSERT(!recovered.processing);
 }
 
+UAM_TEST(CopilotCommandLimitsHoldShellForUserWithoutNativeApprovalFlag)
+{
+	uam::AppState app;
+	app.settings.permission_ai_review_enabled = true;
+	ChatSession chat;
+	chat.id = "limited-copilot-approval";
+	chat.provider_id = uam::provider_ids::kCopilotCli;
+	chat.command_safety_tier = "aiReview";
+	uam::AcpSessionState session;
+	session.chat_id = chat.id;
+	session.provider_id = chat.provider_id;
+	session.session_id = "native-session";
+	session.processing = true;
+	session.launch_command_ceiling = true;
+	session.active_uam_agent_command_limits = {{{}, {"git push"}}};
+
+	const auto& runtime = ProviderRuntimeRegistry::ResolveById(chat.provider_id);
+	const auto event = CopilotEvent("permission.requested", {{"requestId", "permission"},
+	    {"permissionRequest", {{"kind", "shell"}, {"fullCommandText", "pwd"}}}}, "approval");
+	UAM_ASSERT(runtime.OnAcpHandleMessage(app, session, chat, event, nullptr));
+	UAM_ASSERT(session.waiting_for_permission);
+	UAM_ASSERT(!runtime.AcpPermissionRequiresUserDecision(session.pending_permission));
+	UAM_ASSERT(session.pending_permission.command_rule_hold);
+	UAM_ASSERT(app.permission_review_tasks.empty());
+}
+
 UAM_TEST(CopilotNativeUnansweredPermissionsSurviveResetAndSavedAnswersReplay)
 {
 	TempDir root("uam-copilot-permission-replay");

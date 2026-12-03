@@ -299,8 +299,108 @@ bool ValidateCapturedAcpAgentPolicy(const AppState& app, const ChatSession& chat
 		effective_capability = "uam-central-native-setup";
 	if (provider_chat_defaults::ForProvider(app.settings, chat.provider_id, chat.execution_host_id).feature_preference == "provider")
 		effective_capability = "provider-native";
+	if (effective_capability == "provider-native" && AgentDefinitionService::IsCustomAgentId(agent_id))
+	{
+		if (error_out) *error_out = "Provider features cannot keep this custom agent's skills and delegates lists; choose Prefer UAM in the provider's settings.";
+		return false;
+	}
+	// A delegated run also carries its callers' command limits, which need the same route.
+	const auto run = chat.agent_run_id.empty() ? app.agent_runs.end() : std::ranges::find(app.agent_runs, chat.agent_run_id, &AgentRun::id);
+	const bool inherited_command_limits = run != app.agent_runs.end() && !run->caller_command_limits.empty();
+	if (chat.provider_id == provider_ids::kCopilotCli && !chat.active_goal_id.empty())
+	{
+		agent_command_limits::Limits own_limits;
+		(void)AgentDefinitionService::CapturedCommandLimits(agent_id, snapshot, own_limits);
+		if (inherited_command_limits || !own_limits.Empty())
+		{
+			if (error_out) *error_out = "A Copilot goal needs a read-only review turn, which cannot run with this agent's command limits.";
+			return false;
+		}
+	}
+	const bool local_writable_chat = chat.execution_host_id == execution_hosts::kLocalHostId &&
+	    approval_modes::AppApprovalModeOrEmpty(chat.approval_mode) != approval_modes::kPlanApprovalMode &&
+	    (run == app.agent_runs.end() || run->effective_workspace_access == "write");
 	return AgentDefinitionService::ValidateCapturedRuntimePolicy(agent_id, snapshot, chat.provider_id,
-	    effective_capability, error_out);
+	    effective_capability, error_out, inherited_command_limits, local_writable_chat);
+}
+
+std::vector<agent_command_limits::Limits> CapturedAgentCommandLimits(const AppState& app, const ChatSession& chat,
+    const std::string& agent_id, const std::string& snapshot)
+{
+	std::vector<agent_command_limits::Limits> layers;
+	agent_command_limits::Limits own;
+	(void)AgentDefinitionService::CapturedCommandLimits(agent_id, snapshot, own); // Unreadable: one layer refusing every command.
+	if (!own.Empty()) layers.push_back(std::move(own));
+	if (!chat.agent_run_id.empty())
+	{
+		const auto run = std::ranges::find(app.agent_runs, chat.agent_run_id, &AgentRun::id);
+		if (run != app.agent_runs.end())
+			for (const agent_command_limits::Limits& layer : run->caller_command_limits)
+				if (std::ranges::find(layers, layer) == layers.end()) layers.push_back(layer);
+	}
+	return layers;
+}
+
+bool RestoreRemoteLaunchAgentPolicy(const AppState& app, AcpSessionState& session, const ChatSession& chat)
+{
+	if (!chat.remote_process_exists)
+		return false;
+	if (!chat.agent_run_id.empty())
+	{
+		// Managed reconnects use the immutable run ledger for their own and inherited limits.
+		const auto run = std::ranges::find(app.agent_runs, chat.agent_run_id, &AgentRun::id);
+		if (run == app.agent_runs.end() || run->transcript_chat_id != chat.id)
+		{
+			session.active_uam_agent_command_limits = {agent_command_limits::Limits{.deny = {"**"}}};
+			return false;
+		}
+		session.active_uam_agent_command_limits = CapturedAgentCommandLimits(app, chat, run->agent_id, run->definition_snapshot);
+		return true;
+	}
+	if (!chat.remote_launch_agent_policy)
+		return false;
+	const auto& policy = *chat.remote_launch_agent_policy;
+	if (policy.process_control_token.empty() || policy.process_control_token != chat.remote_process_control_token ||
+	    (policy.workspace_access != "read" && policy.workspace_access != "write"))
+		return false;
+
+	AgentDefinition definition;
+	if (AgentDefinitionService::IsCustomAgentId(policy.agent_id))
+	{
+		if (!AgentDefinitionService::DecodeCapturedPrimary(policy.agent_id, policy.definition_snapshot, definition) ||
+		    (policy.workspace_access == "write" && definition.workspace_access != "write"))
+			return false;
+	}
+	else if ((policy.agent_id != "build" && policy.agent_id != "plan") ||
+	         (policy.agent_id == "plan" && policy.workspace_access != "read") || !policy.definition_snapshot.empty())
+		return false;
+
+	session.launch_uam_agent_id = policy.agent_id;
+	session.launch_uam_agent_definition_hash = definition.definition_hash;
+	session.active_uam_agent_id = policy.agent_id;
+	session.active_uam_agent_definition_hash = definition.definition_hash;
+	session.active_uam_agent_definition_snapshot = policy.definition_snapshot;
+	session.active_uam_agent_instructions = std::move(definition.instructions);
+	session.active_uam_agent_workspace_access = policy.workspace_access;
+	session.active_uam_agent_skills = std::move(definition.skills);
+	session.active_uam_agent_delegates = std::move(definition.delegates);
+	session.active_uam_agent_command_limits = CapturedAgentCommandLimits(app, chat, policy.agent_id, policy.definition_snapshot);
+	session.remote_control_agent_policy_unknown = false;
+	return true;
+}
+
+void RecordRemoteBuiltInTurnAgentPolicy(const AcpSessionState& session, ChatSession& chat)
+{
+	auto& policy = chat.remote_launch_agent_policy;
+	const std::string& active = session.active_uam_agent_id;
+	if (!chat.remote_process_exists || !policy || policy->process_control_token.empty() ||
+	    policy->process_control_token != chat.remote_process_control_token ||
+	    policy->process_control_token != session.remote_output_delivery_token ||
+	    (policy->agent_id != "build" && policy->agent_id != "plan") || (active != "build" && active != "plan"))
+		return;
+	policy->agent_id = active;
+	policy->workspace_access = active == "plan" || session.goal_review_turn ||
+	    session.active_uam_agent_workspace_access != "write" ? "read" : "write";
 }
 
 bool ShouldDeferLocalAcpConfiguration(const AppState& app, const AcpSessionState& session, const ChatSession& chat)
@@ -551,6 +651,7 @@ namespace
 				if (!task->cold_recovery && task->cold_authority == ColdLaunchAuthority(chat) && chat.execution_host_id != execution_hosts::kLocalHostId)
 				{
 					chat.remote_process_exists = false;
+					chat.remote_launch_agent_policy.reset();
 					chat.remote_structured_protocol.clear();
 					// Nothing started, so a delivery marker would leave no control able to retry the unsent row.
 					const auto last_input = static_cast<std::size_t>(std::max(task->cold_input_last, 0));
@@ -1271,7 +1372,7 @@ namespace
 	                            std::string_view method, const std::string& cwd,
 	                            nlohmann::json& request)
 	{
-		if (session.model_discovery_only) return true;
+		if (session.model_discovery_only || session.launch_command_ceiling) return true;
 		if (method == uam::acp_methods::kThreadStart || method == uam::acp_methods::kThreadResume)
 		{
 			ChatSession* chat = ChatDomainService().FindChatById(app, session.chat_id);
@@ -1528,6 +1629,8 @@ void ResetAcpRuntimeState(AppState& app, AcpSessionState& session, ChatSession& 
 	session.goal_turn_model_id.clear();
 	session.launch_model_options_id.clear();
 	session.launch_model_options_captured = false;
+	session.launch_uam_agent_id.clear();
+	session.launch_uam_agent_definition_hash.clear();
 	session.goal_internal_session = false;
 	session.goal_review_turn = false;
 	session.goal_review_ceiling_turn_serial = -1; // turn_serial restarts with the runtime.
@@ -2136,7 +2239,8 @@ bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession
 		if (error_out != nullptr) *error_out = update_error;
 		return false;
 	}
-	if (!attach_only_to_stop && !session.model_discovery_only && !ValidateCapturedAcpAgentPolicy(app, chat,
+	if (!attach_only_to_stop && !session.model_discovery_only && !session.recovering_remote_turn &&
+	    !session.recovering_remote_process && !ValidateCapturedAcpAgentPolicy(app, chat,
 	        session.active_uam_agent_id, session.active_uam_agent_definition_snapshot,
 	        session.active_uam_agent_execution_capability, error_out)) return false;
 	if (session.running)
@@ -2475,6 +2579,11 @@ bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession
 	}
 	session.lifecycle_state = kAcpLifecycleStarting;
 
+	if (!recovering_remote_turn && !recovering_remote_process)
+		session.remote_control_agent_policy_unknown = false;
+	else if (remote && (session.launch_uam_agent_id.empty() || !chat.agent_run_id.empty()))
+		session.remote_control_agent_policy_unknown = !RestoreRemoteLaunchAgentPolicy(app, session, chat);
+
 	std::string startup_error;
 	const std::filesystem::path workspace_root = uam::paths::ResolveWorkspaceRootPath(app, chat);
 	ChatSession launch_chat = remote ? chat : LocalLaunchMetadata(chat);
@@ -2483,6 +2592,9 @@ bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession
 	launch_chat.computer_use_globally_enabled = app.settings.computer_use_globally_enabled;
 	if (session.active_uam_agent_execution_capability == "uam-central-native-setup") launch_chat.uam_agent_id = session.active_uam_agent_id;
 	if (session.goal_review_turn || session.active_uam_agent_workspace_access != "write") launch_chat.approval_mode = uam::approval_modes::kPlanApprovalMode;
+	// Keep Computer Use outside a captured command ceiling and restart a process launched without it.
+	launch_chat.launch_command_ceiling = !session.active_uam_agent_command_limits.empty();
+	session.launch_command_ceiling = launch_chat.launch_command_ceiling;
 	if (!session.goal_turn_model_id.empty()) launch_chat.model_id = session.goal_turn_model_id;
 	if (runtime.ModelOptionsRequireRestart() && launch_chat.model_id != chat.model_id)
 		launch_chat.reasoning_effort.clear();
@@ -2507,7 +2619,8 @@ bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession
 			if (!AgentDefinitionService::PrepareRuntimeAdapter(
 			        app.data_root, chat.id, provider.id, session.active_uam_agent_id,
 			        session.active_uam_agent_instructions, &adapter, &startup_error,
-			        &session.active_uam_agent_definition_snapshot))
+			        &session.active_uam_agent_definition_snapshot, launch_chat.launch_command_ceiling,
+			        !remote && approval_modes::AppApprovalModeOrEmpty(launch_chat.approval_mode) != approval_modes::kPlanApprovalMode))
 			{
 				session.lifecycle_state = kAcpLifecycleError;
 				session.last_error = startup_error;
@@ -2555,12 +2668,21 @@ bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession
 			}
 		}
 	}
-	// A custom agent's skill allowlist covers UAM's skills; remove the provider's own skill tool where it offers
-	// a launch option. This holds on every route, including SSH and central setup, where no adapter is written.
-	if (!prepared && !session.model_discovery_only && AgentDefinitionService::IsCustomAgentId(session.active_uam_agent_id))
+	// A custom agent's skills and delegates lists are a ceiling in every permission mode, YOLO included, on every
+	// route: the provider's own skill and subagent tools are switched off, or the agent is not started.
+	if (!prepared && !session.model_discovery_only && !session.recovering_remote_turn && !session.recovering_remote_process &&
+	    AgentDefinitionService::IsCustomAgentId(session.active_uam_agent_id))
 	{
-		const std::vector<std::string> skill_argv = runtime.CustomAgentNativeSkillArgv();
-		launch_argv.insert(launch_argv.end(), skill_argv.begin(), skill_argv.end());
+		const CustomAgentNativeLimits limits = runtime.CustomAgentNativeLimitsFor({.cli_view = false, .remote = remote,
+		    .execution_capability = session.active_uam_agent_execution_capability});
+		if (!limits.supported)
+		{
+			session.lifecycle_state = kAcpLifecycleError;
+			session.last_error = limits.refusal.empty() ? CustomAgentNativeLimitRefusal(provider.title, false) : limits.refusal;
+			if (error_out) *error_out = session.last_error;
+			return false;
+		}
+		uam::provider_setup::InsertLaunchOptions(launch_argv, limits.launch_arguments);
 	}
 	// UAM's tool server enforces every ceiling and the user's permission rules itself, so the provider runs its tools
 	// without a native prompt; launches that take the server from provider_setup::Apply (Claude, Antigravity) get it there.
@@ -2863,9 +2985,21 @@ bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession
 	if (remote && startup_error.empty())
 	{
 		if (!session.recovering_remote_turn && !session.recovering_remote_process)
+		{
 			chat.remote_prompt_image_supported = false;
-		if (!session.recovering_remote_turn && !session.recovering_remote_process)
 			chat.remote_structured_protocol = session.protocol_kind;
+			chat.remote_launch_agent_policy.reset();
+			if (chat.agent_run_id.empty())
+			{
+				const std::string agent_id = session.model_discovery_only ? "build"
+				    : strings::NonEmptyOrFallback(session.active_uam_agent_id, "build");
+				chat.remote_launch_agent_policy = AcpRemoteLaunchAgentPolicy{
+				    .process_control_token = chat.remote_process_control_token,
+				    .agent_id = agent_id,
+				    .definition_snapshot = AgentDefinitionService::IsCustomAgentId(agent_id) ? session.active_uam_agent_definition_snapshot : std::string{},
+				    .workspace_access = agent_id == "plan" || session.goal_review_turn || session.active_uam_agent_workspace_access != "write" ? "read" : "write"};
+			}
+		}
 		chat.remote_process_exists = true;
 		if (!defer_cold_launch && !SaveChatQuietly(app, chat))
 			startup_error = "The remote process could not be registered before launch.";
@@ -2885,6 +3019,7 @@ bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession
 			if (remote && !recovering_remote_turn && !recovering_remote_process)
 			{
 				chat.remote_process_exists = false;
+				chat.remote_launch_agent_policy.reset();
 				chat.remote_structured_protocol.clear();
 				chat.remote_prompt_image_supported = false;
 				chat.remote_opencode_native_port = 0;
@@ -2909,6 +3044,10 @@ bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession
 		{
 			session.launch_model_options_id = launch_model_id;
 			session.launch_model_options_captured = true;
+			// Model discovery starts without any agent's limits, so it counts as Build if a chat turn follows.
+			const bool agent_limits_applied = !session.model_discovery_only && !session.active_uam_agent_id.empty();
+			session.launch_uam_agent_id = agent_limits_applied ? session.active_uam_agent_id : "build";
+			session.launch_uam_agent_definition_hash = agent_limits_applied ? session.active_uam_agent_definition_hash : std::string{};
 		}
 		session.reconnect_pending = false;
 		session.reconnect_not_before_time_s = 0.0;
@@ -3088,6 +3227,7 @@ bool SendSessionSetupIfReady(AppState& app, AcpSessionState& session, ChatSessio
 	if (session.provider_id == uam::provider_ids::kCodexCli) session.codex_approvals_reviewer.clear();
 	// Setup-time attachments (such as Computer Use servers) follow the captured read ceiling, as launch arguments do.
 	if (session.goal_review_turn || session.active_uam_agent_workspace_access != "write") resume_chat.approval_mode = uam::approval_modes::kPlanApprovalMode;
+	resume_chat.launch_command_ceiling = !session.active_uam_agent_command_limits.empty(); // No Computer Use for limited agents.
 	if (!session.goal_turn_model_id.empty()) resume_chat.model_id = session.goal_turn_model_id;
 
 	std::string setup_error;
@@ -3579,6 +3719,7 @@ static bool DeliverPreparedPrompt(AppState& app, AcpSessionState& session, ChatS
 		chat.remote_turn_user_message_index = session.turn_user_message_index;
 		chat.remote_active_turn_id = ProviderRuntimeRegistry::ResolveById(session.provider_id).AcpTurnIdentity(session);
 		chat.remote_turn_reconnect_pending = true;
+		RecordRemoteBuiltInTurnAgentPolicy(session, chat);
 		// "Recovery blocked" asks for a review of the lost turn; sending the next one is that review.
 		chat.remote_recovery_state.clear();
 		chat.remote_restart_pending = false;

@@ -128,26 +128,68 @@ UAM_TEST(PermissionRulesRunAfterThePlanCeiling)
 	UAM_ASSERT(!fixture.Diagnostic("approved_by_rule"));
 }
 
-UAM_TEST(PermissionRulesAskHoldsTheRequestEvenUnderYolo)
+UAM_TEST(PermissionRulesAskHoldsTheRequestBelowYolo)
 {
-	PermissionRuleFixture held("yolo", {CommandRule("ask-rm", rules::Action::Ask, "rm")});
-	held.Request(1, "execute", "rm -rf build");
-	UAM_ASSERT(held.Waiting(1));
-	UAM_ASSERT(held.session->pending_permission.command_rule_hold);
-	UAM_ASSERT(held.Diagnostic("held_by_rule"));
+	for (const std::string tier : {"off", "acceptEdits", "aiReview"})
+	{
+		PermissionRuleFixture held(tier, {CommandRule("ask-rm", rules::Action::Ask, "rm")});
+		held.Request(1, "execute", "rm -rf build");
+		UAM_ASSERT(held.Waiting(1));
+		UAM_ASSERT(held.session->pending_permission.command_rule_hold);
+		UAM_ASSERT(held.Diagnostic("held_by_rule"));
+		UAM_ASSERT(held.app.permission_review_tasks.empty());
 
-	PermissionRuleFixture dynamic("yolo", {CommandRule("ask-rm", rules::Action::Ask, "rm")});
-	dynamic.Request(1, "execute", "$TOOL -rf build");
-	UAM_ASSERT(dynamic.Waiting(1));
+		PermissionRuleFixture dynamic(tier, {CommandRule("ask-rm", rules::Action::Ask, "rm")});
+		dynamic.Request(1, "execute", "$TOOL -rf build");
+		UAM_ASSERT(dynamic.Waiting(1));
+		UAM_ASSERT(dynamic.session->pending_permission.command_rule_hold);
 
-	PermissionRuleFixture unmatched("yolo", {CommandRule("ask-rm", rules::Action::Ask, "rm")});
-	unmatched.Request(1, "execute", "ls");
-	UAM_ASSERT(!unmatched.Waiting(1));
+		PermissionRuleFixture unmatched(tier, {CommandRule("ask-rm", rules::Action::Ask, "rm")});
+		unmatched.Request(1, "execute", "ls");
+		UAM_ASSERT(!unmatched.session->pending_permission.command_rule_hold);
+		UAM_ASSERT(!unmatched.Diagnostic("held_by_rule"));
+	}
 }
 
-UAM_TEST(PermissionRulesDenyRejectsChainedCommandsUnderEveryTier)
+UAM_TEST(PermissionRulesYoloApprovesEverything)
 {
-	for (const std::string tier : {"off", "acceptEdits", "aiReview", "yolo"})
+	// YOLO is YOLO: rules never hold or deny there, so every request is auto-approved.
+	std::vector<rules::Rule> list = rules::DefaultRules();
+	list.push_back(CommandRule("ask-npm", rules::Action::Ask, "npm publish"));
+	list.push_back(CommandRule("deny-curl", rules::Action::Deny, "curl"));
+	for (const std::string_view command : {"rm foo", "cat $X", "cat .env", "npm publish", "curl https://example.invalid", "git push --force", "cat ~/.ss$E/id_rsa", "git push", "$TOOL x"})
+	{
+		PermissionRuleFixture fixture("yolo", list);
+		fixture.Request(1, "execute", std::string(command));
+		if (fixture.Waiting(1)) throw TestFailure("YOLO held: " + std::string(command));
+		if (fixture.Diagnostic("held_by_rule") || fixture.Diagnostic("denied_by_rule") || fixture.Diagnostic("remote_commit_held"))
+			throw TestFailure("A rule decided under YOLO: " + std::string(command));
+	}
+	// Other levels keep the rules.
+	PermissionRuleFixture accept_edits("acceptEdits", list);
+	accept_edits.Request(1, "execute", "rm foo");
+	UAM_ASSERT(accept_edits.Waiting(1));
+	UAM_ASSERT(accept_edits.Diagnostic("held_by_rule"));
+}
+
+UAM_TEST(PermissionRulesYoloStillKeepsAReadOnlyAgentsCeiling)
+{
+	// YOLO skips rules, not ceilings: a read-only agent's write is still refused, never approved.
+	for (const std::pair<std::string, std::string> request : {std::pair<std::string, std::string>{"edit", ""}, {"execute", "rm foo"}})
+	{
+		PermissionRuleFixture fixture("yolo", {});
+		fixture.session->active_uam_agent_workspace_access = "read";
+		fixture.Request(1, request.first, request.second);
+		UAM_ASSERT(!fixture.Waiting(1));
+		UAM_ASSERT(fixture.Diagnostic("rejected_by_access_ceiling"));
+		const auto tool = std::ranges::find(fixture.session->tool_calls, std::string("tool-1"), &uam::AcpToolCallState::id);
+		UAM_ASSERT(tool == fixture.session->tool_calls.end() || tool->approval_status != uam::acp_statuses::kAutoApproved);
+	}
+}
+
+UAM_TEST(PermissionRulesDenyRejectsChainedCommandsBelowYolo)
+{
+	for (const std::string tier : {"off", "acceptEdits", "aiReview"})
 	{
 		PermissionRuleFixture fixture(tier, rules::DefaultRules());
 		fixture.Request(1, "execute", "npm test && git push --force");
@@ -229,7 +271,7 @@ UAM_TEST(PermissionReviewCacheKeyCoversOnlyPlainTypedCommands)
 	UAM_ASSERT(uam::acp_detail::PermissionReviewCacheKey(fixture.app, *fixture.session, chat, "gemini-cli").empty());
 }
 
-UAM_TEST(PermissionRulesRemoteCommitsAskUnderYoloWithNoUserRules)
+UAM_TEST(PermissionRulesRemoteCommitsAskBelowYoloWithNoUserRules)
 {
 	for (const std::string_view command : {
 	         "git push", "git push --force origin main", "git push origin +main", "git push origin --delete feature", "git push origin refs/tags/v1",
@@ -237,28 +279,29 @@ UAM_TEST(PermissionRulesRemoteCommitsAskUnderYoloWithNoUserRules)
 	         "svn copy ^/trunk ^/branches/x -m b", "svn mkdir https://svn/r/branches/x -m b", "svn delete ^/branches/x -m d",
 	         "svn move ^/a ^/b -m m", "svn import dir https://svn/r/x -m i", "svn propset --revprop -r 5 svn:log msg"})
 	{
-		PermissionRuleFixture fixture("yolo", {});
+		PermissionRuleFixture fixture("acceptEdits", {});
 		fixture.Request(1, "execute", std::string(command));
-		if (!fixture.Waiting(1)) throw TestFailure("YOLO auto-approved a remote commit: " + std::string(command));
+		if (!fixture.Waiting(1)) throw TestFailure("Remote commit was not held: " + std::string(command));
 		UAM_ASSERT(fixture.Diagnostic("remote_commit_held"));
 		UAM_ASSERT_EQ(fixture.session->pending_permission.command_rule_notice, std::string(rules::kRemoteCommitNotice));
 	}
 	for (const std::string_view command : {"git commit -m x", "git status", "svn revert -R .", "svn update"})
 	{
-		PermissionRuleFixture fixture("yolo", {});
+		PermissionRuleFixture fixture("acceptEdits", {});
 		fixture.Request(1, "execute", std::string(command));
-		if (fixture.Waiting(1)) throw TestFailure("Local action was held under YOLO: " + std::string(command));
+		if (fixture.session->pending_permission.command_rule_hold || fixture.Diagnostic("remote_commit_held"))
+			throw TestFailure("Local action was held as a remote commit: " + std::string(command));
 	}
 }
 
-UAM_TEST(PermissionRulesHiddenOverrideRestoresRemoteCommitsUnderYolo)
+UAM_TEST(PermissionRulesHiddenOverrideLiftsTheRemoteCommitRule)
 {
 	for (const std::string_view command : {"git push", "gh pr merge 12", "svn commit -m x"})
 	{
-		PermissionRuleFixture fixture("yolo", {});
+		PermissionRuleFixture fixture("acceptEdits", {});
 		fixture.app.settings.permission_remote_commits_without_approval = true;
 		fixture.Request(1, "execute", std::string(command));
-		UAM_ASSERT(!fixture.Waiting(1));
+		UAM_ASSERT(!fixture.session->pending_permission.command_rule_hold);
 		UAM_ASSERT(!fixture.Diagnostic("remote_commit_held"));
 	}
 	// The override is a hidden settings key: absent by default, read when present.

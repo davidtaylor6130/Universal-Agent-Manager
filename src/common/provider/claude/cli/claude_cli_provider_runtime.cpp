@@ -159,12 +159,17 @@ bool ClaudeCliProviderRuntime::StageInteractiveAgentInstructions(const Execution
 	return true;
 }
 
-std::vector<std::string> ClaudeCliProviderRuntime::CustomAgentNativeSkillArgv() const
+CustomAgentNativeLimits ClaudeCliProviderRuntime::CustomAgentNativeLimitsFor(const CustomAgentNativeLimitRoute&) const
 {
 	// Deny rules outrank allow rules in Claude, so native skills cannot be narrowed to the agent's allowlist;
 	// remove the model's skill and slash-command tools instead. Approved skills reach it only through UAM's skill tools
 	// or Central Setup's skill index, so with both off the agent has no skills at all, which is narrower, not wider.
-	return {"--disallowedTools", "Skill", "SlashCommand"};
+	// Its subagent tool (Agent, formerly Task) goes too: delegation happens through UAM, which checks the delegates list.
+	// So do Workflow, which starts subagents from a script, the agent-to-agent messaging tools, and RemoteTrigger, which
+	// starts cloud agents. Claude Code 2.1.334 offered none of them with these arguments, even when --allowedTools named
+	// them. The same arguments hold on every route, including SSH, Central Setup and CLI View.
+	return {.supported = true, .launch_arguments = {"--disallowedTools", "Skill", "SlashCommand", "Agent", "Task", "Workflow",
+	    "SendMessage", "ListAgents", "RemoteTrigger"}};
 }
 
 MessageRole ClaudeCliProviderRuntime::RoleFromNativeType(const ProviderProfile& profile, std::string_view native_type) const
@@ -263,7 +268,8 @@ std::vector<std::string> ClaudeCliProviderRuntime::BuildStructuredLaunchArgv(con
 	uam::provider_runtime_internal::AppendTrimmedOptionValue(argv, "--resume", chat.native_session_id);
 	uam::computer_use::AppendClaudeMcpLaunchArguments(argv, chat);
 	// User, project and local settings (allow rules, hooks, plugins) and unlisted MCP servers can pre-approve
-	// tools without asking UAM; a read ceiling loads none of them. Local auth keys return in PrepareStructuredLaunch.
+	// tools without asking UAM; a read ceiling loads none of them. Local auth keys and restrictive deny/ask
+	// rules return in PrepareStructuredLaunch.
 	if (uam::provider_runtime_internal::LaunchHasReadCeiling(chat))
 		uam::provider_runtime_internal::AppendLiteralArgs(argv, {"--setting-sources", "", "--strict-mcp-config"});
 	return argv;

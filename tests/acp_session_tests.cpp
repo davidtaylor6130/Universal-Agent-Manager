@@ -116,19 +116,21 @@ UAM_TEST(ImportedOpenCodePolicyCannotStartTerminalFallback)
 }
 
 #if !defined(_WIN32)
-UAM_TEST(ImportedOpenCodePolicyReachesActualChildEnvironment)
+UAM_TEST(ImportedOpenCodePolicyRefusesLaunchWithoutCustomAgentLimits)
 {
 	TempDir temp("uam-bound-policy-child");
-	const fs::path script = temp.root / "capture.sh";
-	const fs::path captured = temp.root / "permission.json";
-	UAM_ASSERT(uam::io::WriteTextFile(script,
-	    "#!/bin/sh\nprintf '%s' \"$OPENCODE_PERMISSION\" > \"$1\"\nIFS= read -r line\n"));
+	const fs::path captured = temp.root / "child-started";
 	uam::AppState app;
 	app.data_root = temp.root / "data";
 	app.settings.central_provider_configuration.enabled = false;
 	ProviderProfile provider = ProviderProfileStore::DefaultOpenCodeProfile();
-	provider.interactive_command = "/bin/sh \"" + script.string() + "\" \"" + captured.string() + "\"";
+	provider.interactive_command = "/bin/sh -c \"printf started > '" + captured.string() + "'\"";
 	app.provider_profiles.push_back(provider);
+	auto& version = app.runtime_cli_versions_by_provider_id[provider.id];
+	version.provider_id = provider.id;
+	version.execution_host = uam::execution_hosts::LocalHost();
+	version.checked = version.supported = true;
+	version.installed_version = "1.18.15";
 	ChatSession chat;
 	chat.id = "private-bound-policy-child";
 	chat.provider_id = provider.id;
@@ -143,28 +145,128 @@ UAM_TEST(ImportedOpenCodePolicyReachesActualChildEnvironment)
 	session.active_uam_agent_instructions = "Inspect code.";
 	session.active_uam_agent_workspace_access = "read";
 	std::string error;
-	(void)uam::acp_detail::StartAcpProcessForChat(app, session, app.chats.front(), &error);
-	std::string bytes;
-	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
-	while (std::chrono::steady_clock::now() < deadline && bytes.empty())
-	{
-		(void)uam::io::TryReadTextFile(captured, bytes);
-		if (bytes.empty()) std::this_thread::sleep_for(std::chrono::milliseconds(5));
-	}
-	auto& process_service = PlatformServicesFactory::Instance().process_service;
-	process_service.StopStdioProcess(session, true);
-	process_service.CloseStdioProcessHandles(session);
-	const nlohmann::json permission = nlohmann::json::parse(bytes, nullptr, false);
-	UAM_ASSERT(permission.is_object());
-	UAM_ASSERT_EQ(permission["edit"], nlohmann::json("deny"));
-	UAM_ASSERT_EQ(permission["bash"], nlohmann::json("ask"));
-	UAM_ASSERT_EQ(permission["task"], nlohmann::json("deny"));
-	UAM_ASSERT_EQ(permission["uam-computer_computer_observe"], nlohmann::json("deny"));
-	UAM_ASSERT_EQ(permission["uam-computer_computer_action"], nlohmann::json("deny"));
-	// The agent approves no skills, so OpenCode's own skill tool is denied in the global copy too.
-	UAM_ASSERT_EQ(permission["skill"], nlohmann::json({{"*", "deny"}}));
+	UAM_ASSERT(!uam::acp_detail::StartAcpProcessForChat(app, session, app.chats.front(), &error));
+	UAM_ASSERT_EQ(error, CustomAgentNativeLimitRefusal(provider.title, false));
+	UAM_ASSERT(!session.running && !session.pending_local_launch);
+	UAM_ASSERT(!fs::exists(captured));
 }
 #endif
+
+UAM_TEST(CustomAgentNativeLimitsMatchEachProviderRoute)
+{
+	const auto limits = [](const char* provider, bool cli_view, bool remote, const char* capability)
+	{ return ProviderRuntimeRegistry::ResolveById(provider).CustomAgentNativeLimitsFor({.cli_view = cli_view, .remote = remote, .execution_capability = capability}); };
+	for (const bool cli_view : {false, true})
+		for (const bool remote : {false, true})
+		{
+			const auto claude = limits("claude-cli", cli_view, remote, "uam-prompt-injected");
+			UAM_ASSERT(claude.supported);
+			UAM_ASSERT_EQ(claude.launch_arguments, (std::vector<std::string>{"--disallowedTools", "Skill", "SlashCommand", "Agent", "Task", "Workflow", "SendMessage", "ListAgents", "RemoteTrigger"}));
+			const auto codex = limits("codex-cli", cli_view, remote, "uam-central-native-setup");
+			UAM_ASSERT(codex.supported);
+			UAM_ASSERT(uam::ranges::Contains(codex.launch_arguments, "agents.enabled=false"));
+			UAM_ASSERT(uam::ranges::Contains(codex.launch_arguments, "features.multi_agent_v2=false"));
+			UAM_ASSERT(uam::ranges::Contains(codex.launch_arguments, "skills.include_instructions=false"));
+			UAM_ASSERT(uam::ranges::Contains(codex.launch_arguments, "features.skill_search=false"));
+			UAM_ASSERT(std::ranges::find(codex.launch_arguments, "--disable") == codex.launch_arguments.end());
+			// Gemini CLI ignores a system settings file owned by the user, so nothing UAM writes can hold the lists.
+			for (const char* capability : {"uam-prompt-injected", "uam-central-native-setup"})
+			{
+				const auto gemini = limits("gemini-cli", cli_view, remote, capability);
+				UAM_ASSERT(!gemini.supported && gemini.launch_arguments.empty() && gemini.refusal.empty());
+			}
+			const auto copilot = limits("copilot-cli", cli_view, remote, "copilot-native-agent-plugin");
+			UAM_ASSERT(copilot.supported);
+			UAM_ASSERT_EQ(copilot.structured_setup, !cli_view);
+			UAM_ASSERT_EQ(copilot.launch_arguments, cli_view ? std::vector<std::string>{"--excluded-tools=skill,task,read_agent,write_agent,list_agents,run_dynamic_workflow,dynamic_workflows_manage"} : std::vector<std::string>{});
+			UAM_ASSERT(!limits("antigravity-cli", cli_view, remote, "uam-prompt-injected").supported);
+			// An OpenCode session can restore a different native agent even with UAM's adapter present.
+			UAM_ASSERT(!limits("opencode-cli", cli_view, remote, "opencode-native-agent-config").supported);
+			UAM_ASSERT(!limits("opencode-cli", cli_view, remote, "uam-prompt-injected").supported);
+			UAM_ASSERT(!limits("opencode-cli", cli_view, remote, "uam-central-native-setup").supported);
+		}
+	// A user's --available-tools is not proven to combine with the exclusions, so Copilot CLI View refuses the pair.
+	for (const std::vector<std::string>& command : {std::vector<std::string>{"copilot", "--available-tools", "task"}, std::vector<std::string>{"copilot", "--available-tools=task"}})
+	{
+		const auto refused = ProviderRuntimeRegistry::ResolveById("copilot-cli").CustomAgentNativeLimitsFor({.cli_view = true, .command_line = command});
+		UAM_ASSERT(!refused.supported && refused.launch_arguments.empty());
+		UAM_ASSERT(refused.refusal.starts_with("Remove --available-tools from the Copilot command"));
+	}
+	UAM_ASSERT_EQ(CustomAgentNativeLimitRefusal("Antigravity CLI", false),
+	              std::string("Antigravity CLI cannot keep its own skills and subagents within this agent's lists, so UAM will not start the agent there."));
+}
+
+UAM_TEST(CopilotChatSetupExcludesNativeSkillAndSubagentToolsForCustomAgents)
+{
+	const IProviderRuntime& runtime = ProviderRuntimeRegistry::ResolveById("copilot-cli");
+	ChatSession chat;
+	chat.id = "copilot-agent-limits";
+	chat.provider_id = "copilot-cli";
+	for (const std::string agent : {"reviewer", "build", "plan", ""})
+	{
+		uam::AcpSessionState session;
+		session.provider_id = chat.provider_id;
+		session.active_uam_agent_id = agent;
+		std::string method;
+		const nlohmann::json request = runtime.OnAcpBuildSessionSetupRequest(session, 7, chat, "/workspace", true, method);
+		UAM_ASSERT_EQ(method, std::string("session.create"));
+		const nlohmann::json& params = request.at("params");
+		if (agent == "reviewer")
+			UAM_ASSERT_EQ(params.at("excludedTools"), nlohmann::json::array({"builtin:skill", "builtin:task", "builtin:read_agent", "builtin:write_agent", "builtin:list_agents",
+			    "builtin:run_dynamic_workflow", "builtin:dynamic_workflows_manage"}));
+		else
+			UAM_ASSERT(!params.contains("excludedTools"));
+	}
+}
+
+UAM_TEST(ChatRefusesCustomAgentWhoseProviderCannotHoldItsLists)
+{
+	TempDir temp("uam-agent-limits-refusal");
+	for (const std::string provider : {"antigravity-cli", "opencode-cli", "gemini-cli"})
+	{
+		uam::AppState app;
+		app.data_root = temp.root / ("data-" + provider);
+		app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+		// An already checked installation reaches launch admission without starting the version worker.
+		auto& version = app.runtime_cli_versions_by_provider_id[provider];
+		version.provider_id = provider;
+		version.execution_host = uam::execution_hosts::LocalHost();
+		version.checked = version.supported = true;
+		version.installed_version = provider == "gemini-cli" ? "0.71.1" : "1.18.15";
+		ChatSession chat;
+		chat.id = "agent-limits-" + provider;
+		chat.provider_id = provider;
+		chat.workspace_directory = temp.root.string();
+		chat.execution_host_id = "local";
+		chat.uam_control_enabled = false;
+		app.chats.push_back(chat);
+		uam::AcpSessionState session;
+		session.active_uam_agent_id = "reviewer";
+		session.active_uam_agent_instructions = "Review the release.";
+		session.active_uam_agent_workspace_access = "write";
+		session.active_uam_agent_execution_capability = provider == "opencode-cli" ? "opencode-native-agent-config" : "uam-central-native-setup";
+		std::string error;
+		UAM_ASSERT(!uam::acp_detail::StartAcpProcessForChat(app, session, app.chats.front(), &error));
+		const std::string title = provider == "opencode-cli" ? "OpenCode" : provider == "gemini-cli" ? "Gemini CLI" : "Antigravity CLI";
+		UAM_ASSERT_EQ(error, title + " cannot keep its own skills and subagents within this agent's lists, so UAM will not start the agent there.");
+		UAM_ASSERT_EQ(session.last_error, error);
+		UAM_ASSERT(!session.running);
+	}
+}
+
+UAM_TEST(ProviderNativeFeaturesRefuseCustomAgentButKeepBuiltInAgents)
+{
+	uam::AppState app;
+	ChatSession chat;
+	chat.provider_id = "claude-cli";
+	chat.execution_host_id = "local";
+	app.settings.provider_chat_defaults[chat.provider_id].feature_preference = "provider";
+	std::string error;
+	UAM_ASSERT(!uam::acp_detail::ValidateCapturedAcpAgentPolicy(app, chat, "reviewer", "", "uam-prompt-injected", &error));
+	UAM_ASSERT(error.find("Prefer UAM") != std::string::npos);
+	UAM_ASSERT(uam::acp_detail::ValidateCapturedAcpAgentPolicy(app, chat, "build", "", "provider-native", &error));
+	UAM_ASSERT(uam::acp_detail::ValidateCapturedAcpAgentPolicy(app, chat, "plan", "", "provider-native", &error));
+}
 
 UAM_TEST(GenericAcpPermissionReviewPreservesNonObjectJsonInput)
 {
@@ -5278,6 +5380,97 @@ UAM_TEST(InvalidResumeSaveFailurePreservesIdentityAndUndeliveredPrompts)
 			UAM_ASSERT_EQ(session.queued_prompt, std::string("Original undelivered prompt"));
 		}
 
+	}
+}
+
+UAM_TEST(CopilotCommandLimitsHoldInputUntilNativePolicyAndToolsAreConfirmed)
+{
+	const IProviderRuntime& runtime = ProviderRuntimeRegistry::ResolveById(uam::provider_ids::kCopilotCli);
+	if (!runtime.IsEnabled()) return;
+	for (const std::string_view scenario : {"unknownTool", "mixedPolicy", "unsupportedVersion", "create", "resume"})
+	{
+		const bool confirm = scenario == "create" || scenario == "resume";
+		TempDir temp("uam-copilot-command-policy");
+		uam::AppState app;
+		app.data_root = temp.root;
+		ChatSession chat;
+		chat.id = "copilot-command-policy";
+		chat.provider_id = uam::provider_ids::kCopilotCli;
+		chat.workspace_directory = temp.root.string();
+		const std::string native_id = "6a6f0f3b-1a0b-4a9c-8a01-111111111111";
+		if (scenario != "create") chat.native_session_id = native_id;
+		chat.command_safety_tier = "yolo";
+		app.chats.push_back(chat);
+		auto& saved = app.chats.front();
+		uam::AcpSessionState session;
+		session.chat_id = chat.id;
+		session.provider_id = chat.provider_id;
+		session.protocol_kind = uam::provider_profile_constants::kProtocolCopilotSdk;
+		session.session_id = chat.native_session_id;
+		session.launch_command_ceiling = true;
+		session.active_uam_agent_command_limits = {uam::agent_command_limits::Limits{.deny = {"git push"}}};
+		auto& process = PlatformServicesFactory::Instance().process_service;
+		std::string error, method;
+		UAM_ASSERT(process.StartStdioProcess(session, temp.root, StdioCatArgv(), &error));
+		session.running = session.initialized = true;
+		const auto respond = [&](const std::string& response_method, const nlohmann::json& result)
+		{
+			const int id = session.next_request_id - 1;
+			UAM_ASSERT(session.pending_request_methods.contains(id));
+			UAM_ASSERT_EQ(session.pending_request_methods.at(id), response_method);
+			session.pending_request_methods.erase(id);
+			UAM_ASSERT(runtime.OnAcpHandleResult(app, session, saved, response_method, std::to_string(id), result));
+		};
+		UAM_ASSERT(runtime.OnAcpBuildPrompt(session, 1, "First prompt", saved, method).is_null());
+		UAM_ASSERT(runtime.OnAcpBuildSteer(session, 1, "First prompt", method).is_null());
+		UAM_ASSERT_EQ(runtime.OnAcpPrepareSetup(app, session, saved, temp.root.string(), error), AcpRequestPreflight::Pending);
+		respond("status.get", {{"protocolVersion", 3}, {"version", scenario == "unsupportedVersion" ? "1.0.98" : "1.0.112"}});
+		if (scenario == "unsupportedVersion")
+		{
+			UAM_ASSERT(!session.session_ready);
+			UAM_ASSERT(runtime.OnAcpBuildPrompt(session, 99, "First prompt", saved, method).is_null());
+			process.StopStdioProcess(session, true);
+			process.CloseStdioProcessHandles(session);
+			continue;
+		}
+		UAM_ASSERT_EQ(runtime.OnAcpPrepareSetup(app, session, saved, temp.root.string(), error), AcpRequestPreflight::Ready);
+		const std::string expected_method = scenario == "create" ? "session.create" : "session.resume";
+		const int setup_id = uam::acp_detail::NextAcpRequestId(session, expected_method);
+		const auto setup = runtime.OnAcpBuildSessionSetupRequest(session, setup_id, saved, temp.root.string(), true, method);
+		UAM_ASSERT_EQ(method, expected_method);
+		UAM_ASSERT_EQ(setup["params"]["managedSettings"]["permissions"]["ask"], nlohmann::json::array({"shell"}));
+		UAM_ASSERT_EQ(setup["params"]["enableConfigDiscovery"], nlohmann::json(false));
+		UAM_ASSERT_EQ(setup["params"]["enableFileHooks"], nlohmann::json(false));
+		UAM_ASSERT_EQ(setup["params"]["hookDirectories"], nlohmann::json::array());
+		UAM_ASSERT_EQ(setup["params"]["mcpServers"], nlohmann::json::object());
+		respond(method, {{"sessionId", native_id}});
+		UAM_ASSERT(!session.session_ready);
+		respond("session.tools.initializeAndValidate", nlohmann::json::object());
+		UAM_ASSERT(!session.session_ready);
+		respond("session.tools.getCurrentMetadata",
+		    {{"tools", nlohmann::json::array({{{"name", "bash"}}, {{"name", scenario == "unknownTool" ? "task" : "create"}}})}});
+		UAM_ASSERT(!session.session_ready);
+		if (scenario != "unknownTool")
+		{
+			respond("session.managedSettings.get", {{"source", scenario == "mixedPolicy" ? "mixed" : "client"}, {"clientManaged", true},
+			    {"bypassPermissionsDisabled", true}, {"failClosed", false}, {"managedKeys", nlohmann::json::array({"permissions"})}});
+		}
+		UAM_ASSERT_EQ(session.session_ready, confirm);
+		UAM_ASSERT_EQ(!runtime.OnAcpBuildPrompt(session, 99, "First prompt", saved, method).is_null(), confirm);
+		UAM_ASSERT_EQ(!runtime.OnAcpBuildSteer(session, 99, "First prompt", method).is_null(), confirm);
+		if (confirm)
+		{
+			const nlohmann::json event = scenario == "resume"
+			    ? nlohmann::json{{"type", "session.managed_settings_resolved"}, {"data", {{"source", "mixed"}}}}
+			    : nlohmann::json{{"type", "permission.requested"},
+			        {"data", {{"resolvedByHook", true}, {"permissionRequest", {{"kind", "shell"}}}}}};
+			UAM_ASSERT(runtime.OnAcpHandleMessage(app, session, saved,
+			    {{"method", "session.event"}, {"params", {{"sessionId", native_id}, {"event", event}}}}, nullptr));
+			UAM_ASSERT(runtime.OnAcpBuildPrompt(session, 100, "Later prompt", saved, method).is_null());
+			UAM_ASSERT(runtime.OnAcpBuildSteer(session, 100, "Later prompt", method).is_null());
+		}
+		process.StopStdioProcess(session, true);
+		process.CloseStdioProcessHandles(session);
 	}
 }
 
@@ -12065,14 +12258,14 @@ UAM_TEST(AcpUamAgentPromptContextRepeatsOnlyWhenDefinitionChanges)
 	uam::AcpSessionState* raw_session = session.get();
 	app.acp_sessions.push_back(std::move(session));
 
-	const auto dispatch_snapshot = [&](const std::string& hash, const std::string& instructions,
-	                                   const std::string& user_text) {
+	const auto dispatch_snapshot = [&](const uam::AgentDefinition& definition, const std::string& user_text) {
 		uam::AcpQueuedUserPromptState queued;
 		queued.text = user_text;
-		queued.uam_agent_id = "build";
-		queued.uam_agent_definition_hash = hash;
-		queued.uam_agent_definition_snapshot = instructions;
-		queued.uam_agent_instructions = instructions;
+		queued.uam_agent_id = definition.id;
+		queued.uam_agent_definition_hash = definition.definition_hash;
+		queued.uam_agent_definition_snapshot = definition.markdown_snapshot;
+		queued.uam_agent_instructions = definition.instructions;
+		queued.uam_agent_workspace_access = definition.workspace_access;
 		queued.uam_agent_execution_capability = "uam-prompt-injected";
 		raw_session->processing = true;
 		raw_session->queued_user_prompts.push_back(std::move(queued));
@@ -12099,28 +12292,28 @@ UAM_TEST(AcpUamAgentPromptContextRepeatsOnlyWhenDefinitionChanges)
 		raw_session->session_ready = false;
 	};
 
-	const std::string first_prompt = dispatch_snapshot(
-	    "agent-hash-1", "UAM_AGENT_CONTEXT_ONE", "First agent prompt");
-	UAM_ASSERT(first_prompt.find("UAM_AGENT_CONTEXT_ONE") != std::string::npos);
+	uam::AgentDefinition previous_build, current_build;
+	UAM_ASSERT(uam::AgentDefinitionService::DecodeCapturedPrimary("build", "builtin:build:v1", previous_build));
+	UAM_ASSERT(uam::AgentDefinitionService::DecodeCapturedPrimary("build", "builtin:build:v2", current_build));
+	UAM_ASSERT(previous_build.definition_hash != current_build.definition_hash);
+	UAM_ASSERT(!previous_build.instructions.empty() && !current_build.instructions.empty());
+	const std::string first_prompt = dispatch_snapshot(previous_build, "First agent prompt");
+	UAM_ASSERT(first_prompt.find(previous_build.instructions) != std::string::npos);
 	UAM_ASSERT(stored_chat.last_prompt_agent_definition_hash.empty());
 
 	send_to_sink();
-	UAM_ASSERT_EQ(stored_chat.last_prompt_agent_definition_hash, std::string("gemini-cli:agent-hash-1"));
-	const std::string unchanged_prompt = dispatch_snapshot(
-	    "agent-hash-1", "UAM_AGENT_CONTEXT_ONE", "Unchanged agent prompt");
-	UAM_ASSERT(unchanged_prompt.find("UAM_AGENT_CONTEXT_ONE") == std::string::npos);
+	UAM_ASSERT_EQ(stored_chat.last_prompt_agent_definition_hash, "gemini-cli:" + previous_build.definition_hash);
+	const std::string unchanged_prompt = dispatch_snapshot(previous_build, "Unchanged agent prompt");
+	UAM_ASSERT(unchanged_prompt.find(previous_build.instructions) == std::string::npos);
 
-	const std::string changed_prompt = dispatch_snapshot(
-	    "agent-hash-2", "UAM_AGENT_CONTEXT_TWO", "Changed agent prompt");
-	UAM_ASSERT(changed_prompt.find("UAM_AGENT_CONTEXT_TWO") != std::string::npos);
-	UAM_ASSERT(changed_prompt.find("UAM_AGENT_CONTEXT_ONE") == std::string::npos);
+	const std::string changed_prompt = dispatch_snapshot(current_build, "Changed agent prompt");
+	UAM_ASSERT_EQ(CountSubstring(changed_prompt, current_build.instructions), std::size_t{1});
 	send_to_sink();
 	AwaitChatSave(app, stored_chat);
 	const std::optional<ChatSession> reloaded = ChatRepository::LoadLocalChat(
 	    app.data_root, stored_chat.id);
 	UAM_ASSERT(reloaded.has_value());
-	UAM_ASSERT_EQ(reloaded->last_prompt_agent_definition_hash,
-	              std::string("gemini-cli:agent-hash-2"));
+	UAM_ASSERT_EQ(reloaded->last_prompt_agent_definition_hash, "gemini-cli:" + current_build.definition_hash);
 	UAM_ASSERT(uam::StopAcpSession(app, stored_chat.id));
 }
 
@@ -19720,6 +19913,350 @@ UAM_TEST(AcpNongenericRestartSettingsRetainRawInputBeforeOwnedRestart)
 	}
 }
 
+namespace
+{
+	uam::AgentDefinition SaveLimitedReviewer(const fs::path& data_root, const std::string& instructions,
+	                                         const uam::agent_command_limits::Limits& command_limits = {})
+	{
+		uam::AgentDefinition reviewer;
+		reviewer.id = "reviewer";
+		reviewer.description = "Reviews release changes";
+		reviewer.mode = "primary";
+		reviewer.workspace_access = "write";
+		reviewer.delegates = {"plan"};
+		reviewer.instructions = instructions;
+		reviewer.command_limits = command_limits;
+		std::string error;
+		UAM_ASSERT(uam::AgentDefinitionService::SaveGlobalAgent(data_root, reviewer, &error));
+		const uam::AgentDefinitionCatalog catalog = uam::AgentDefinitionService::Load(data_root, {});
+		const auto saved = std::ranges::find(catalog.definitions, reviewer.id, &uam::AgentDefinition::id);
+		UAM_ASSERT(saved != catalog.definitions.end());
+		return *saved;
+	}
+
+	void CaptureAgentForPrompt(uam::AcpQueuedUserPromptState& prompt, const uam::AgentDefinition& agent)
+	{
+		prompt.uam_agent_id = agent.id;
+		prompt.uam_agent_definition_hash = agent.definition_hash;
+		prompt.uam_agent_definition_snapshot = agent.markdown_snapshot;
+		prompt.uam_agent_instructions = agent.instructions;
+		prompt.uam_agent_skills = agent.skills;
+		prompt.uam_agent_delegates = agent.delegates;
+		prompt.uam_agent_workspace_access = "write";
+		prompt.uam_agent_execution_capability = "uam-prompt-injected";
+	}
+}
+
+// The limits of a custom agent are launch arguments, so a live chat must restart before another agent's first message.
+UAM_TEST(ClaudeChatRestartsAroundACustomAgentSoEachTurnHasItsOwnLimits)
+{
+#if UAM_ENABLE_RUNTIME_CLAUDE_CLI && !defined(_WIN32)
+	TempDir temp("uam-claude-agent-switch");
+	const fs::path shim = temp.root / "claude";
+	// Records each launch, then swallows input. No installed Claude Code or account is used.
+	UAM_ASSERT(uam::io::WriteTextFile(shim,
+	    "#!/bin/sh\n{ echo '--launch--'; printf '%s\\n' \"$@\"; } >> launches.txt\nexec /bin/cat >> received.jsonl\n"));
+	fs::permissions(shim, fs::perms::owner_all);
+	ScopedEnvVar path("PATH", temp.root.string() + ":" + uam::env::GetNonEmptyString("PATH").value_or("/usr/bin:/bin"));
+	ScopedEnvVar home("HOME", (temp.root / "home").string());
+	uam::AppState app;
+	app.data_root = temp.root / "data";
+	app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+	app.settings.execution_hosts = {uam::execution_hosts::LocalHost()};
+	app.settings.git_enabled = app.settings.git_auto_worktree = false;
+	app.settings.central_provider_configuration.enabled = false;
+	app.provider_model_catalog = std::make_unique<uam::ProviderModelCatalogService>();
+	app.provider_model_catalog->Initialize(app.data_root);
+	auto& version = app.runtime_cli_versions_by_provider_id["claude-cli"];
+	version.provider_id = "claude-cli";
+	version.execution_host = uam::execution_hosts::LocalHost();
+	version.checked = version.supported = true;
+	version.installed_version = "2.1.334";
+	uam::AgentDefinition reviewer = SaveLimitedReviewer(app.data_root, "Review the release.");
+	ChatSession chat;
+	chat.id = "claude-agent-switch";
+	chat.provider_id = "claude-cli";
+	chat.workspace_directory = temp.root.string();
+	chat.model_id = "opus";
+	chat.uam_agent_id = "build";
+	chat.memory_enabled = false;
+	chat.uam_control_enabled = true;
+	app.chats.push_back(chat);
+	std::string error;
+	UAM_ASSERT(uam::UamControlService::Initialize(app, &error));
+	struct Cleanup
+	{
+		uam::AppState& app;
+		~Cleanup()
+		{
+			uam::FastStopAcpSessionsForExit(app);
+			uam::UamControlService::Shutdown(app);
+		}
+	} cleanup{app};
+
+	const auto launches = [&]
+	{
+		std::vector<std::vector<std::string>> result;
+		std::istringstream lines(uam::io::ReadTextFile(temp.root / "launches.txt"));
+		for (std::string line; std::getline(lines, line);)
+		{
+			if (line == "--launch--") result.emplace_back();
+			else if (!result.empty()) result.back().push_back(line);
+		}
+		return result;
+	};
+	const std::vector<std::string> limits = ProviderRuntimeRegistry::ResolveById("claude-cli").CustomAgentNativeLimitsFor({}).launch_arguments;
+	UAM_ASSERT(uam::ranges::Contains(limits, "Workflow"));
+	// Sends one message as the selected agent, answers Claude's handshake and settles the turn.
+	const auto turn = [&](const std::string& agent, const std::string& text, std::size_t expected_launches)
+	{
+		app.chats.front().uam_agent_id = agent;
+		UAM_ASSERT(uam::SendAcpPrompt(app, chat.id, text, &error));
+		std::string received;
+		for (int attempt = 0; attempt < 500 && received.find(text) == std::string::npos; ++attempt)
+		{
+			uam::FlushPendingChatSaves(app);
+			(void)uam::PollAllAcpSessions(app);
+			uam::AcpSessionState* session = uam::FindAcpSessionForChat(app, chat.id);
+			if (session != nullptr && session->running && !session->initialized && session->initialize_request_id != 0)
+				UAM_ASSERT(uam::ProcessAcpLineForTests(app, *session, app.chats.front(), nlohmann::json{{"type", "control_response"}, {"response", {
+				    {"subtype", "success"}, {"request_id", std::to_string(session->initialize_request_id)},
+				    {"response", {{"models", nlohmann::json::array({{{"value", "opus"}}})}}}}}}.dump()));
+			(void)uam::io::TryReadTextFile(temp.root / "received.jsonl", received);
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+		}
+		UAM_ASSERT(received.find(text) != std::string::npos);
+		const auto started = launches();
+		UAM_ASSERT_EQ(started.size(), expected_launches);
+		const bool limited = std::ranges::search(started.back(), limits).begin() != started.back().end();
+		UAM_ASSERT_EQ(limited, agent == "reviewer");
+		UAM_ASSERT_EQ(uam::ranges::Contains(started.back(), "Workflow"), agent == "reviewer");
+		uam::AcpSessionState* session = uam::FindAcpSessionForChat(app, chat.id);
+		UAM_ASSERT(session != nullptr && session->running && session->processing);
+		UAM_ASSERT_EQ(session->launch_uam_agent_id, agent);
+		// UAM's own delegation tools hold the same agent's list as the launch.
+		const auto capability = std::ranges::find(app.uam_control_capabilities, session->uam_control_capability_id, &uam::UamControlCapability::id);
+		UAM_ASSERT(capability != app.uam_control_capabilities.end());
+		UAM_ASSERT_EQ(capability->agent_id, agent);
+		UAM_ASSERT_EQ(capability->agent_delegates, agent == "reviewer" ? reviewer.delegates : std::vector<std::string>{});
+		UAM_ASSERT(uam::ProcessAcpLineForTests(app, *session, app.chats.front(), R"({"type":"result","subtype":"success","is_error":false,"result":"Done."})"));
+		UAM_ASSERT(!session->processing);
+		AwaitChatSave(app, app.chats.front());
+	};
+	turn("build", "First build message", 1);
+	turn("build", "Second build message", 1);
+	turn("reviewer", "First reviewer message", 2);
+	UAM_ASSERT_EQ(uam::FindAcpSessionForChat(app, chat.id)->launch_uam_agent_definition_hash, reviewer.definition_hash);
+	turn("reviewer", "Second reviewer message", 2);
+	// An edited definition is a different agent as far as its limits are concerned.
+	reviewer = SaveLimitedReviewer(app.data_root, "Review the release again.");
+	turn("reviewer", "Edited reviewer message", 3);
+	UAM_ASSERT_EQ(uam::FindAcpSessionForChat(app, chat.id)->launch_uam_agent_definition_hash, reviewer.definition_hash);
+	turn("build", "Build after reviewer message", 4);
+#endif
+}
+
+UAM_TEST(AcpSshSessionRestartsWhenItsLaunchedCustomAgentDiffersOrIsUnknown)
+{
+	if (!ProviderRuntimeRegistry::ResolveById("claude-cli").IsEnabled()) return;
+	struct Case { std::string_view name, launched, next, last_prompt; bool restart; };
+	for (const Case& item : {
+	         Case{"reattached, then custom", "", "reviewer", "", true},
+	         Case{"reattached after a custom turn, then Build", "", "build", "custom", true},
+	         Case{"reattached with unverified control policy, then Build", "", "build", "unknown-control", true},
+	         Case{"reattached, then Build", "", "build", "build", false},
+	         Case{"Build to custom", "build", "reviewer", "build", true},
+	         Case{"custom to Build", "reviewer", "build", "custom", true},
+	         Case{"edited custom", "edited", "reviewer", "custom", true},
+	         Case{"same custom", "reviewer", "reviewer", "custom", false},
+	         Case{"Plan to Build", "plan", "build", "build", false}})
+	{
+		RestartQueuedSettingsFixture fixture("claude-cli");
+		auto& chat = fixture.app.chats.front();
+		auto& session = *fixture.session;
+		const uam::AgentDefinition reviewer = SaveLimitedReviewer(fixture.app.data_root, "Review the release.");
+		const uam::AgentDefinitionCatalog catalog = uam::AgentDefinitionService::Load(fixture.app.data_root, {});
+		const auto next = std::ranges::find(catalog.definitions, std::string(item.next), &uam::AgentDefinition::id);
+		UAM_ASSERT(next != catalog.definitions.end());
+		for (auto& prompt : session.queued_user_prompts) CaptureAgentForPrompt(prompt, *next);
+		session.launch_uam_agent_id = item.launched == "edited" ? "reviewer" : std::string(item.launched);
+		session.launch_uam_agent_definition_hash = item.launched == "edited" ? "fnv1a64:0000000000000000"
+		    : item.launched == "reviewer" ? reviewer.definition_hash : std::string{};
+		session.active_uam_agent_execution_capability = "uam-prompt-injected";
+		session.remote_control_agent_policy_unknown = item.last_prompt == "unknown-control";
+		chat.last_prompt_agent_definition_hash = item.last_prompt.empty() ? std::string{}
+		    : "claude-cli:" + (item.last_prompt == "custom" ? reviewer.definition_hash : std::string("builtin-build-v2"));
+		chat.acp_queued_prompts.assign(session.queued_user_prompts.begin(), session.queued_user_prompts.end());
+		UAM_ASSERT(ChatRepository::SaveChat(fixture.app.data_root, chat));
+		(void)uam::DrainNextQueuedAcpUserPrompt(fixture.app, session, chat);
+		if (session.remote_stop_pending != item.restart) throw TestFailure("Unexpected restart decision: " + std::string(item.name));
+		UAM_ASSERT_EQ(chat.remote_restart_pending, item.restart);
+		if (!item.restart) continue;
+		// The unsent messages wait for the replacement, which is launched as the captured agent.
+		UAM_ASSERT_EQ(session.queued_user_prompts.size(), std::size_t{2});
+		UAM_ASSERT_EQ(session.prompt_request_id, 0);
+		UAM_ASSERT_EQ(session.active_uam_agent_id, next->id);
+		UAM_ASSERT_EQ(session.active_uam_agent_definition_hash, next->definition_hash);
+	}
+}
+
+UAM_TEST(AcpRemoteLaunchAgentPolicyReloadsTheOwnedAgentInsteadOfTheCurrentSelection)
+{
+	TempDir temp("uam-remote-agent-policy");
+	uam::AppState app;
+	const auto reviewer = SaveLimitedReviewer(temp.root, "Review the release.", {.deny = {"git push"}});
+	ChatSession chat;
+	chat.id = "private-remote-agent";
+	chat.provider_id = "claude-cli";
+	chat.execution_host_id = "private-ssh";
+	chat.uam_agent_id = "build";
+	chat.remote_process_exists = true;
+	chat.remote_process_control_token = "private-process-token";
+	chat.remote_launch_agent_policy = uam::AcpRemoteLaunchAgentPolicy{
+	    .process_control_token = chat.remote_process_control_token,
+	    .agent_id = reviewer.id,
+	    .definition_snapshot = reviewer.markdown_snapshot,
+	    .workspace_access = "read"};
+	UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat));
+	auto saved = ChatRepository::LoadLocalChat(temp.root, chat.id);
+	UAM_ASSERT(saved && saved->remote_launch_agent_policy == chat.remote_launch_agent_policy);
+
+	uam::AcpSessionState restored;
+	UAM_ASSERT(uam::acp_detail::RestoreRemoteLaunchAgentPolicy(app, restored, *saved));
+	UAM_ASSERT_EQ(restored.launch_uam_agent_id, reviewer.id);
+	UAM_ASSERT_EQ(restored.launch_uam_agent_definition_hash, reviewer.definition_hash);
+	UAM_ASSERT_EQ(restored.active_uam_agent_workspace_access, std::string("read"));
+	UAM_ASSERT_EQ(restored.active_uam_agent_delegates, reviewer.delegates);
+	UAM_ASSERT_EQ(restored.active_uam_agent_command_limits,
+	    std::vector<uam::agent_command_limits::Limits>{reviewer.command_limits});
+
+	saved->remote_process_control_token = "different-process";
+	uam::AcpSessionState rejected;
+	UAM_ASSERT(!uam::acp_detail::RestoreRemoteLaunchAgentPolicy(app, rejected, *saved));
+	UAM_ASSERT(rejected.launch_uam_agent_id.empty());
+
+	chat.remote_launch_agent_policy = uam::AcpRemoteLaunchAgentPolicy{
+	    .process_control_token = chat.remote_process_control_token, .agent_id = "build", .workspace_access = "write"};
+	UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat));
+	const auto built_in = ChatRepository::LoadLocalChat(temp.root, chat.id);
+	UAM_ASSERT(built_in && uam::acp_detail::RestoreRemoteLaunchAgentPolicy(app, restored, *built_in));
+	UAM_ASSERT_EQ(restored.launch_uam_agent_id, std::string("build"));
+	UAM_ASSERT(restored.active_uam_agent_delegates.empty() && restored.active_uam_agent_skills.empty());
+	UAM_ASSERT(restored.active_uam_agent_command_limits.empty());
+}
+
+UAM_TEST(AcpRemoteManagedReattachRestoresOwnAndInheritedCommandLimits)
+{
+	uam::AppState app;
+	ChatSession chat;
+	chat.id = "remote-managed-child";
+	chat.agent_run_id = "retained-run";
+	chat.remote_process_exists = true;
+	AgentRun run;
+	run.id = chat.agent_run_id;
+	run.transcript_chat_id = chat.id;
+	run.agent_id = "worker";
+	run.definition_snapshot =
+	    "---\nversion: 1\nname: worker\ndescription: Inspect files\nmode: both\nworkspaceAccess: write\n"
+	    "denyCommands: [\"git push\"]\n---\nInspect files.\n";
+	const uam::agent_command_limits::Limits own{.deny = {"git push"}};
+	const uam::agent_command_limits::Limits inherited{.allow = {"git **"}};
+	run.caller_command_limits = {inherited};
+	app.agent_runs.push_back(std::move(run));
+	uam::AcpSessionState session;
+	UAM_ASSERT(uam::acp_detail::RestoreRemoteLaunchAgentPolicy(app, session, chat));
+	UAM_ASSERT_EQ(session.active_uam_agent_command_limits,
+	    (std::vector<uam::agent_command_limits::Limits>{own, inherited}));
+
+	app.agent_runs.front().transcript_chat_id = "different-chat";
+	UAM_ASSERT(!uam::acp_detail::RestoreRemoteLaunchAgentPolicy(app, session, chat));
+	const uam::agent_command_limits::Limits deny_all{.deny = {"**"}};
+	UAM_ASSERT_EQ(session.active_uam_agent_command_limits,
+	    std::vector<uam::agent_command_limits::Limits>{deny_all});
+}
+
+UAM_TEST(AcpRemoteLaunchAgentPolicyTracksBuiltInTurnsOnTheSameProcess)
+{
+	TempDir temp("uam-remote-builtin-policy");
+	uam::AppState app;
+	ChatSession chat;
+	chat.id = "private-remote-builtin";
+	chat.provider_id = "codex-cli";
+	chat.execution_host_id = "private-ssh";
+	chat.remote_process_exists = true;
+	chat.remote_process_control_token = "private-process-token";
+	chat.remote_launch_agent_policy = uam::AcpRemoteLaunchAgentPolicy{
+	    .process_control_token = chat.remote_process_control_token, .agent_id = "plan", .workspace_access = "read"};
+	uam::AcpSessionState session;
+	session.launch_uam_agent_id = "plan";
+	session.remote_output_delivery_token = chat.remote_process_control_token;
+	for (const std::string agent : {"build", "plan"})
+	{
+		session.active_uam_agent_id = agent;
+		session.active_uam_agent_workspace_access = agent == "plan" ? "read" : "write";
+		uam::acp_detail::RecordRemoteBuiltInTurnAgentPolicy(session, chat);
+		UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat));
+		const auto saved = ChatRepository::LoadLocalChat(temp.root, chat.id);
+		uam::AcpSessionState reattached;
+		UAM_ASSERT(saved && uam::acp_detail::RestoreRemoteLaunchAgentPolicy(app, reattached, *saved));
+		UAM_ASSERT_EQ(reattached.active_uam_agent_id, agent);
+		UAM_ASSERT_EQ(reattached.active_uam_agent_workspace_access, session.active_uam_agent_workspace_access);
+	}
+}
+
+UAM_TEST(CodexSteerRefusesAnotherCustomAgentWithoutTouchingTheTurn)
+{
+#if UAM_ENABLE_RUNTIME_CODEX_CLI
+	TempDir temp("uam-codex-steer-agent");
+	uam::AppState app;
+	app.data_root = temp.root;
+	app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+	const uam::AgentDefinition reviewer = SaveLimitedReviewer(app.data_root, "Review the release.");
+	ChatSession chat;
+	chat.id = "steer-agent";
+	chat.provider_id = "codex-cli";
+	chat.workspace_directory = temp.root.string();
+	chat.uam_agent_id = "reviewer";
+	app.chats.push_back(std::move(chat));
+	auto owned = std::make_unique<uam::AcpSessionState>();
+	uam::AcpSessionState& session = *owned;
+	session.chat_id = app.chats.front().id;
+	session.provider_id = "codex-cli";
+	session.process_execution_host_id = "local";
+	session.protocol_kind = "codex-app-server";
+	session.running = session.initialized = session.session_ready = session.processing = true;
+	session.lifecycle_state = "processing";
+	session.session_id = "6a6f0f3b-1a0b-4a9c-8a01-111111111111";
+	session.codex_turn_id = "turn-one";
+	session.turn_serial = 7;
+	session.active_uam_agent_id = session.launch_uam_agent_id = "build";
+	std::string error;
+	IPlatformProcessService& process = PlatformServicesFactory::Instance().process_service;
+	UAM_ASSERT(process.StartStdioProcess(session, temp.root, StdioCatArgv(), &error));
+	session.last_process_id = uam::acp_detail::AcpProcessHandleLabel(session);
+	app.acp_sessions.push_back(std::move(owned));
+
+	UAM_ASSERT(!uam::SteerAcpPrompt(app, session.chat_id, "Steer as the reviewer.", {}, {}, false, &error));
+	UAM_ASSERT_EQ(error, std::string("The selected agent changed. Queue this message so it starts with that agent's limits."));
+	UAM_ASSERT(app.chats.front().messages.empty());
+	UAM_ASSERT(session.pending_steer_requests.empty());
+	UAM_ASSERT(session.running && session.processing);
+	UAM_ASSERT_EQ(session.codex_turn_id, std::string("turn-one"));
+
+	// The turn already runs with this definition's limits, so steering continues to work.
+	UAM_ASSERT(uam::ProcessAcpLineForTests(app, session, app.chats.front(), R"({"method":"item/agentMessage/delta","params":{"itemId":"before","delta":"Before steer."}})"));
+	UAM_ASSERT_EQ(app.chats.front().messages.size(), std::size_t{1});
+	session.active_uam_agent_id = session.launch_uam_agent_id = reviewer.id;
+	session.active_uam_agent_definition_hash = session.launch_uam_agent_definition_hash = reviewer.definition_hash;
+	UAM_ASSERT(uam::SteerAcpPrompt(app, session.chat_id, "Steer as the reviewer.", {}, {}, false, &error));
+	AwaitChatSave(app, app.chats.front());
+	UAM_ASSERT_EQ(app.chats.front().messages.size(), std::size_t{2});
+	UAM_ASSERT_EQ(app.chats.front().messages.back().content, std::string("Steer as the reviewer."));
+	process.StopStdioProcess(session, true);
+	process.CloseStdioProcessHandles(session);
+#endif
+}
+
 UAM_TEST(AcpNongenericLocalRestartFailureRetainsDurableRawFifo)
 {
 	for (const std::string provider : {"claude-cli", "copilot-cli", "antigravity-cli"})
@@ -24768,6 +25305,7 @@ UAM_TEST(AcpManagedInitialPublicProducerRetainsMetadataPendingDirectAdmission)
 {
 #if UAM_ENABLE_RUNTIME_CODEX_CLI
 	WorkspacePendingDirectFixture fixture;
+	fixture.app.settings.provider_chat_defaults["codex-cli"].feature_preference = "uam";
 	// Finish the parent fixture's unrelated save before public managed creation.
 	(void)uam::FlushPendingChatSaves(fixture.app, true);
 	fixture.Chat().model_id = "private-managed-workspace-model";

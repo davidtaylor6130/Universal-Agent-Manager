@@ -911,12 +911,21 @@ namespace uam
 		std::string active_uam_agent_workspace_access = "write";
 		std::string active_uam_agent_instructions;
 		std::string active_uam_agent_execution_capability = "uam-prompt-injected";
+		/// Runtime-only: the bound agent's own command limits plus those its callers passed down; checked before any
+		/// rule, review or automatic approval. An unreadable captured definition is one layer refusing every command.
+		std::vector<uam::agent_command_limits::Limits> active_uam_agent_command_limits;
+		/// Runtime-only: the running process was launched without provider settings that run commands unasked.
+		bool launch_command_ceiling = false;
 		std::filesystem::path active_uam_agent_adapter_directory;
 		std::string managed_agent_run_id;
 		std::unique_ptr<std::jthread> uam_control_relay;
 		std::filesystem::path provider_configuration_directory;
 		std::string launch_model_options_id;
 		bool launch_model_options_captured = false; // Runtime-only: empty captured Default differs from an unknown reattached launch.
+		// Runtime-only: the agent whose limits the running process was started with. Empty is unknown, as after an SSH reattach.
+		std::string launch_uam_agent_id;
+		std::string launch_uam_agent_definition_hash;
+		bool remote_control_agent_policy_unknown = false; // A reattached control relay has no trusted root agent snapshot.
 		int launch_turn_timeout_seconds = 0; // Runtime-only: request timeout OpenCode actually received at launch; 0 is none or unknown.
 		int launch_turn_timeout_setting_seconds = 0; // Runtime-only: turn timeout setting an eligible OpenCode launch used; 0 is not eligible.
 		// Runtime-only: a timeout stop the UI presents as its own notice while last_error still equals timeout_stop_error.

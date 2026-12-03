@@ -1952,6 +1952,7 @@ if(UAM_BUILD_TESTS)
     tests/read_only_command_tests.cpp
     tests/command_rules_tests.cpp
     tests/acp_permission_rule_tests.cpp
+    tests/agent_command_limits_tests.cpp
     tests/compaction_runtime_sync_tests.cpp
     tests/installer_quiesce_tests.cpp
     tests/durable_retry_worktree_tests.cpp

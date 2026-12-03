@@ -4039,7 +4039,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                 void applyPermissionMode('yolo').then((result) => showPermissionResult(result, 'Failed to change permission mode to YOLO.'))
               }}
             >
-              {COMPUTER_USE_ENABLED ? 'YOLO automatically approves every permission in this chat, including computer use, commands, and file changes.' : 'YOLO automatically approves every permission in this chat, including commands and file changes.'}
+              YOLO automatically approves permission requests in this chat, including commands and file changes.{COMPUTER_USE_ENABLED && ' Enabling Computer Use still asks for approval.'}
             </ConfirmDialog>
             <ConfirmDialog
               open={rollbackConfirmation !== null}

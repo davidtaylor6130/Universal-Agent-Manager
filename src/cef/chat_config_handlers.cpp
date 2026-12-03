@@ -1640,6 +1640,16 @@ void UamQueryHandler::HandleSetChatUamAgent(CefRefPtr<CefBrowser> browser, const
 		cb->Success(nlohmann::json{{"uamAgentId", agent_id}}.dump());
 		return;
 	}
+	// CLI View captures the agent at startup and owns its in-progress input, including an idle terminal's draft.
+	const uam::CliTerminalState* terminal = uam::FindCliTerminalForChat(m_app, chat_id);
+	if ((uam::AgentDefinitionService::IsCustomAgentId(chat->uam_agent_id) || uam::AgentDefinitionService::IsCustomAgentId(agent_id)) &&
+	    terminal != nullptr && (terminal->running || (terminal->should_launch && terminal->last_error.empty()) || terminal->worktree_launch_pending ||
+	        terminal->repository_baseline_pending || terminal->context_preparation != nullptr ||
+	        terminal->native_session_setup_cancel != nullptr))
+	{
+		cb->Failure(409, "Finish or exit the provider session in CLI View before changing the custom agent.");
+		return;
+	}
 	const std::string previous_agent_id = chat->uam_agent_id;
 	const std::string previous_updated_at = chat->updated_at;
 	chat->uam_agent_id = agent_id;

@@ -542,12 +542,24 @@ namespace uam
 			return method == "agent_delegate" || method == "agent_cancel" || method == "goal_create" || method == "chat_create";
 		}
 
+		/// <summary>Whether the capability's session runs an agent with command limits (an unknown session counts as limited).</summary>
+		bool CommandLimitedAgent(const AppState& app, const UamControlCapability& capability)
+		{
+			for (const auto& session : app.acp_sessions)
+				if (session != nullptr && session->uam_control_capability_id == capability.id)
+					return !session->active_uam_agent_command_limits.empty();
+			for (const auto& terminal : app.cli_terminals)
+				if (terminal != nullptr && terminal->uam_control_session != nullptr && terminal->uam_control_session->uam_control_capability_id == capability.id)
+					return !terminal->uam_control_session->active_uam_agent_command_limits.empty();
+			return true;
+		}
+
 		/// <summary>The caller's read ceiling: a Plan or read agent, a goal reviewer, or a capability with no live session.</summary>
 		bool ReadOnlyAgent(const AppState& app, const UamControlCapability& capability)
 		{
 			if (capability.agent_id == "plan" || capability.read_only_at_launch) return true;
 			const auto read_only = [](const AcpSessionState& session)
-			{ return session.goal_review_turn || session.active_uam_agent_workspace_access != "write"; };
+		{ return session.goal_review_turn || session.remote_control_agent_policy_unknown || session.active_uam_agent_workspace_access != "write"; };
 			for (const auto& session : app.acp_sessions)
 				if (session != nullptr && session->uam_control_capability_id == capability.id)
 					return read_only(*session);
@@ -1020,7 +1032,7 @@ namespace uam
 			for (const AgentDefinition& definition : catalog.definitions)
 			{
 				if (definition.mode != "subagent" && definition.mode != "both") continue;
-				if (!capability.agent_run_id.empty() && !Contains(capability.agent_delegates, definition.id)) continue;
+				if ((!capability.agent_run_id.empty() || AgentDefinitionService::IsCustomAgentId(capability.agent_id)) && !Contains(capability.agent_delegates, definition.id)) continue;
 				const bool forced_read = caller_read || definition.workspace_access != "write";
 				agents.push_back({{"id", definition.id}, {"description", definition.description},
 				                  {"workspaceAccess", forced_read ? "read" : "write"}, {"providerNeutral", true}});
@@ -1057,9 +1069,12 @@ namespace uam
 				return {.error = "UAM may start at most 8 agents per turn."};
 			std::string run_id;
 			std::string error;
+			// A top-level custom agent delegates only within its captured list; a child's list is its run's snapshot.
+			const bool custom_root = capability.agent_run_id.empty() && AgentDefinitionService::IsCustomAgentId(capability.agent_id);
 			if (!AgentRunScheduler::Enqueue(app, capability.chat_id, capability.agent_run_id,
 			                                agent_id, task, &run_id, &error, provider_id, model_id, ReadOnlyAgent(app, capability),
-		                                arguments.contains("reasoningEffort") ? std::optional<std::string>{arguments["reasoningEffort"].get<std::string>()} : std::nullopt))
+		                                arguments.contains("reasoningEffort") ? std::optional<std::string>{arguments["reasoningEffort"].get<std::string>()} : std::nullopt,
+		                                custom_root ? &capability.agent_delegates : nullptr))
 				return {.error = std::move(error)};
 			++capability.delegate_turn_count;
 			capability.owned_agent_run_ids.insert(run_id);
@@ -2527,6 +2542,9 @@ namespace uam
 				return reject(std::string(kAgentCancellationRestricted));
 			if (method != "agent_delegate" && ReadOnlyAgent(app, *capability) && (IsMutation(method) || method == "computer_use_request" || method == "secret_request"))
 				return reject("This UAM agent has read-only access. Mutation tools are unavailable.");
+			// Computer Use could type commands into another app, outside the agent file's command limits.
+			if (method == "computer_use_request" && CommandLimitedAgent(app, *capability))
+				return reject("This UAM agent has command limits, so Computer Use is unavailable.");
 			if (!capability->seen_request_ids.insert(request_id).second)
 				return reject("Control request replay was rejected.");
 			capability->seen_request_order.push_back(request_id);
@@ -2935,7 +2953,7 @@ namespace uam
 			if (read_only || subagent || chat.imported_read_only || !chat.temporary_parent_chat_id.empty() ||
 			    !chat.goal_owner_chat_id.empty() || !chat.created_by_chat_id.empty())
 				hidden.push_back("chat_create");
-			if (read_only || !UAM_ENABLE_COMPUTER_USE || !(chat.execution_host_id.empty() || chat.execution_host_id == uam::execution_hosts::kLocalHostId))
+			if (read_only || !session.active_uam_agent_command_limits.empty() || !UAM_ENABLE_COMPUTER_USE || !(chat.execution_host_id.empty() || chat.execution_host_id == uam::execution_hosts::kLocalHostId))
 				hidden.push_back("computer_use_request");
 			// Recall reads nothing for a chat not on this computer (MemoryService::RecallRoots), so memory_search could never answer there.
 			if (chat.execution_host_id != uam::execution_hosts::kLocalHostId) hidden.push_back("memory_search");
@@ -3354,6 +3372,9 @@ namespace uam
 		capability.agent_delegates = session.active_uam_agent_delegates;
 		// A goal reviewer's capability stays read-only for its whole life, even after its review turn settles.
 		capability.read_only_at_launch = session.goal_review_turn;
+		if (chat.execution_host_id != execution_hosts::kLocalHostId && run == nullptr &&
+		    session.launch_uam_agent_id.empty() && (session.recovering_remote_turn || session.recovering_remote_process))
+			session.remote_control_agent_policy_unknown = true;
 		capability.expires_at_epoch_ms = uam::time::SystemEpochMillisecondsNow() + kCapabilityLifetimeMs;
 		capability.request_key = RandomRequestId() + RandomRequestId();
 		if (capability.id.empty() || capability.request_key.size() != 64 || !uam::paths::CreateDirectoriesNoThrow(capability.directory / "requests") ||
@@ -3390,6 +3411,15 @@ namespace uam
 		    {"env", std::move(environment)},
 		});
 		capability.hidden_tools = UnusableTools(capability, chat, *root_chat, session);
+		if (session.remote_control_agent_policy_unknown)
+		{
+			// Older processes can still wait for their children, report status and ask the user a question.
+			// A fresh launch is required for tools that depend on the missing agent policy.
+			capability.central_skills_enabled = false;
+			capability.hidden_tools.insert(capability.hidden_tools.end(),
+			    {"agent_list", "agent_delegate", "agent_cancel", "skill_list", "skill_read",
+			        "chat_create", "goal_create", "computer_use_request", "secret_request"});
+		}
 		// HandleRequest binary-searches the list, so it must stay sorted and unique whatever UnusableTools returns.
 		std::ranges::sort(capability.hidden_tools);
 		capability.hidden_tools.erase(std::ranges::unique(capability.hidden_tools).begin(), capability.hidden_tools.end());

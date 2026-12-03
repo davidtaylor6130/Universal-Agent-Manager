@@ -17,6 +17,7 @@
 #include "common/provider/runtime/provider_build_config.h"
 #include "common/utils/uuid.h"
 #include "common/models/revisioned_vector.h"
+#include "common/security/agent_command_limits.h"
 #include "common/security/command_rules.h"
 
 // Inert authored-input provenance. Never delivery, replay, cancellation or ownership authority.
@@ -348,6 +349,16 @@ namespace uam
 		std::string response_json;
 	};
 
+	/// The agent policy bound to one helper-owned provider process.
+	struct AcpRemoteLaunchAgentPolicy
+	{
+		std::string process_control_token;
+		std::string agent_id;
+		std::string definition_snapshot;
+		std::string workspace_access;
+		bool operator==(const AcpRemoteLaunchAgentPolicy&) const = default;
+	};
+
 	/// <summary>
 	/// Outgoing request correlation retained until the provider response is persisted.
 	/// </summary>
@@ -550,6 +561,8 @@ struct AgentRun
 	std::string execution_capability;
 	std::string task;
 	std::string effective_workspace_access;
+	/// Command limits of every caller above this run, captured at delegation; the run's own file adds its own.
+	std::vector<uam::agent_command_limits::Limits> caller_command_limits;
 	std::string status;
 	int depth = 1;
 	int expected_turn_serial = 0;
@@ -721,6 +734,7 @@ struct ChatSession
 	std::string remote_recovery_state;
 	// Capability required to reattach to or control the helper-owned process.
 	std::string remote_process_control_token;
+	std::optional<uam::AcpRemoteLaunchAgentPolicy> remote_launch_agent_policy;
 	std::uintmax_t remote_delivered_stdout_cursor = 0;
 	std::uintmax_t remote_delivered_stderr_cursor = 0;
 	bool remote_source_exit_pending = false;
@@ -862,6 +876,9 @@ struct ChatSession
 	// Only the backend preference is persisted with the chat.
 	/// <summary>Launch-only policy snapshot; global consent is persisted in AppSettings.</summary>
 	bool computer_use_globally_enabled = true;
+	/// <summary>Launch-only: the launched agent has command limits, so provider settings that run commands without
+	/// asking UAM are left out and Computer Use is not attached. Never persisted.</summary>
+	bool launch_command_ceiling = false;
 	bool computer_use_enabled = false;
 	std::string computer_use_backend = "auto";
 	std::string computer_use_target_kind = "window";
@@ -1220,7 +1237,7 @@ struct AppSettings
 	/// <summary>Whether AI Review asks the reviewer model about requests no rule decides; off leaves them for the user.</summary>
 	bool permission_ai_review_enabled = true;
 	/// <summary>Hidden advanced override, settings key only (permission_remote_commits_without_approval=1): lets pushes,
-	/// merges and other remote commits follow the chat's permission level. Off by default, so they always ask.</summary>
+	/// merges and other remote commits follow the chat's permission level. Off by default, so they ask below YOLO.</summary>
 	bool permission_remote_commits_without_approval = false;
 	std::string default_new_chat_provider_id = provider_build_config::FirstEnabledProviderId();
 	std::map<std::string, ProviderChatDefaults> provider_chat_defaults;
