@@ -904,6 +904,10 @@ namespace uam
 		std::filesystem::path provider_configuration_directory;
 		std::string launch_model_options_id;
 		bool launch_model_options_captured = false; // Runtime-only: empty captured Default differs from an unknown reattached launch.
+		// Runtime-only: the agent whose limits the running process was started with. Empty is unknown, as after an SSH reattach.
+		std::string launch_uam_agent_id;
+		std::string launch_uam_agent_definition_hash;
+		bool remote_control_agent_policy_unknown = false; // A reattached control relay has no trusted root agent snapshot.
 		int launch_turn_timeout_seconds = 0; // Runtime-only: request timeout OpenCode actually received at launch; 0 is none or unknown.
 		int launch_turn_timeout_setting_seconds = 0; // Runtime-only: turn timeout setting an eligible OpenCode launch used; 0 is not eligible.
 		// Runtime-only: a timeout stop the UI presents as its own notice while last_error still equals timeout_stop_error.

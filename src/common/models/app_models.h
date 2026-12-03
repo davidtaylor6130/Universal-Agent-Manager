@@ -348,6 +348,16 @@ namespace uam
 		std::string response_json;
 	};
 
+	/// The agent policy bound to one helper-owned provider process.
+	struct AcpRemoteLaunchAgentPolicy
+	{
+		std::string process_control_token;
+		std::string agent_id;
+		std::string definition_snapshot;
+		std::string workspace_access;
+		bool operator==(const AcpRemoteLaunchAgentPolicy&) const = default;
+	};
+
 	/// <summary>
 	/// Outgoing request correlation retained until the provider response is persisted.
 	/// </summary>
@@ -721,6 +731,7 @@ struct ChatSession
 	std::string remote_recovery_state;
 	// Capability required to reattach to or control the helper-owned process.
 	std::string remote_process_control_token;
+	std::optional<uam::AcpRemoteLaunchAgentPolicy> remote_launch_agent_policy;
 	std::uintmax_t remote_delivered_stdout_cursor = 0;
 	std::uintmax_t remote_delivered_stderr_cursor = 0;
 	bool remote_source_exit_pending = false;

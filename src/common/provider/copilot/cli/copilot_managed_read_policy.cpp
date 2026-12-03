@@ -1,6 +1,7 @@
 #include "common/provider/copilot/cli/copilot_managed_read_policy.h"
 #include "common/provider/copilot/cli/copilot_cli_provider_runtime.h"
 
+#include "app/agent_definition_service.h"
 #include "app/agent_run_scheduler.h"
 #include "common/config/approval_modes.h"
 #include "common/provider/copilot_sdk_protocol.h"
@@ -22,6 +23,9 @@ using namespace uam::acp_detail;
 using Json = nlohmann::json;
 
 constexpr const char* kState = "managedReadPolicy";
+/// Copilot's skill tool, its subagent tools (task with read_agent, write_agent and list_agents) and its workflow tools.
+constexpr const char* kCustomAgentExcludedTools[] = {"builtin:skill", "builtin:task", "builtin:read_agent", "builtin:write_agent", "builtin:list_agents",
+    "builtin:run_dynamic_workflow", "builtin:dynamic_workflows_manage"};
 constexpr const char* kStatus = "status.get";
 constexpr const char* kSettings = "session.managedSettings.get";
 constexpr const char* kPermissions = "session.permissions.getMode";
@@ -281,6 +285,14 @@ nlohmann::json CopilotCliProviderRuntime::OnAcpBuildSessionSetupRequest(uam::Acp
     const ChatSession& chat, const std::string& cwd, bool can_load, std::string& out_method) const
 {
 	auto request = OnAcpBuildSetupRequest(request_id, chat, cwd, can_load, out_method);
+	// A custom agent's skills and delegates lists are a ceiling: Copilot's own skill tool (which carries the skill list)
+	// and its subagent tools are excluded from the session, and exclusions win over any allowlist.
+	if (uam::AgentDefinitionService::IsCustomAgentId(session.active_uam_agent_id) && request.is_object() && request.contains("params"))
+	{
+		Json& excluded = request["params"]["excludedTools"];
+		if (!excluded.is_array()) excluded = Json::array();
+		for (const char* tool : kCustomAgentExcludedTools) excluded.push_back(tool);
+	}
 	auto* state = State(session);
 	if (!state || Failed(*state) || !Flag(*state, "supported")) return request;
 	const auto scope = CapturedScope(*state);
@@ -294,6 +306,8 @@ nlohmann::json CopilotCliProviderRuntime::OnAcpBuildSessionSetupRequest(uam::Acp
 	auto& params = request["params"];
 	params["availableTools"] = Json::array({"builtin:view", "builtin:grep", "builtin:glob"});
 	params["excludedTools"] = Json::array({"mcp:*", "custom:*"});
+	if (uam::AgentDefinitionService::IsCustomAgentId(session.active_uam_agent_id))
+		for (const char* tool : kCustomAgentExcludedTools) params["excludedTools"].push_back(tool);
 	params["toolFilterPrecedence"] = "excluded";
 	params["managedSettings"] = {{"permissions", {{"disableBypassPermissionsMode", "disable"}, {"deny", Json::array({"shell", "write"})}}}};
 	(*state)["setupId"] = std::to_string(request_id);

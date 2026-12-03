@@ -1759,7 +1759,10 @@ done
 				UAM_ASSERT(file.good());
 			}
 		}
-		app.chats.front().uam_agent_id = variation == "default" ? std::string{} : variation == "agentfailure" ? "missing-agent" : "workspace-47";
+		// Central Setup cannot hold a custom agent's skills and delegates lists in OpenCode, so a case that launches uses
+		// Build. Build still reads the whole catalogue, and the source-change case stops before launch.
+		app.chats.front().uam_agent_id = variation == "default" ? std::string{} : variation == "agentfailure" ? "missing-agent"
+		    : variation == "source" ? "workspace-47" : "build";
 	}
 	ScopedEnvVar durable_path("UAM_TEST_COLD_PRIMARY", AppPaths::UamChatFilePath(app.data_root, app.chats.front().id).string());
 	const int history_count = variation == "receiptexit" ? 2 : 200;
@@ -1816,9 +1819,7 @@ done
 	    std::max<std::chrono::steady_clock::duration>(std::chrono::seconds(10), 2 * (fixture_cost + 40 * save_cycle));
 	const std::chrono::steady_clock::duration input_budget =
 	    std::max<std::chrono::steady_clock::duration>(std::chrono::milliseconds(100), blocking_work / 2);
-	std::string expected_hash = "opencode-cli:builtin-build-v2";
-	if (app.chats.front().uam_agent_id == "workspace-47")
-		expected_hash = "opencode-cli:fnv1a64:" + uam::hashing::Hex64Padded(uam::hashing::Fnv1a64(ReadFile(temp.root / ".uam/agents/workspace-47.md")));
+	const std::string expected_hash = "opencode-cli:builtin-build-v2";
 	ScopedEnvVar binding_hash("UAM_TEST_COLD_AGENT_HASH", expected_hash);
 	ScopedEnvVar native_agent("UAM_TEST_COLD_NATIVE_AGENT", scope_override ? "1" : "0");
 	ScopedEnvVar exit_after_setup("UAM_TEST_COLD_EXIT_AFTER_SETUP", variation == "receiptexit" ? "1" : "0");
@@ -2116,6 +2117,7 @@ done
 			const std::string first_lifecycle = app.acp_sessions.front()->lifecycle_state;
 			const int first_request = app.acp_sessions.front()->prompt_request_id;
 			if (variation == "busyfailure") app.chats.front().uam_agent_id = "missing-agent";
+			if (variation == "busysource") app.chats.front().uam_agent_id = "workspace-47";
 			const std::chrono::steady_clock::time_point queued_started = std::chrono::steady_clock::now();
 			UAM_ASSERT(uam::SendAcpPrompt(app, app.chats.front().id, "Queue input against the current selected catalogue", &error));
 			UAM_ASSERT(std::chrono::steady_clock::now() - queued_started <= input_budget);
@@ -2469,11 +2471,8 @@ done
 	}
 	if (variation == "catalog" || variation == "prepare" || variation == "warm")
 	{
-		UAM_ASSERT_EQ(app.acp_sessions.front()->active_uam_agent_id, std::string("workspace-47"));
-		UAM_ASSERT(!app.acp_sessions.front()->active_uam_agent_definition_hash.empty());
-		const std::string selected = ReadFile(app.acp_sessions.front()->provider_configuration_directory / "agents/workspace-47.md");
-		UAM_ASSERT(selected.find("Retain selected agent instructions workspace-47") != std::string::npos);
-		UAM_ASSERT(selected.find(std::string(170 * 1024, 'x')) != std::string::npos);
+		UAM_ASSERT_EQ(app.acp_sessions.front()->active_uam_agent_id, std::string("build"));
+		UAM_ASSERT_EQ(app.acp_sessions.front()->active_uam_agent_definition_hash, std::string("builtin-build-v2"));
 	}
 	if (variation == "warm")
 	{

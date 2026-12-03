@@ -27,7 +27,7 @@ Capabilities follow strictly what the agent reports in `initialize` and `session
 | `computer-use` | Both | Needs verification | The local computer-use server is offered in `session/new` like other MCP servers; untested. |
 | `side-chats` | UAM | Needs verification | Shared related conversations; untested with this provider. |
 | `models` | Provider | Needs verification | Models and modes appear only when `session/new` reports them; selection uses the shared ACP requests. |
-| `agent-selection` | UAM | Needs verification | Launch arguments an agent definition adds for named CLIs are dropped, since this provider's launch is only its Settings configuration; prompt-delivered agent instructions are untested. |
+| `agent-selection` | UAM | Partial | Build and Plan are available; their prompt-delivered instructions are untested. UAM cannot switch off a generic agent's own skills and subagents, so every custom agent is [refused](../agent-selection.md#custom-agent-limits). |
 | `agent-history` | None | Not implemented | No provider subagent history format is known. |
 | `subagents` | UAM | Not implemented | Managed child chats rely on the UAM tool connection. |
 | `goals` | UAM | Needs verification | Shared goal turns are ordinary prompts; untested. |
