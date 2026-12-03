@@ -1653,7 +1653,8 @@ namespace
 		       lhs.routing_reservation_pending == rhs.routing_reservation_pending &&
 		       lhs.routing_reservation_runner_version == rhs.routing_reservation_runner_version &&
 		       lhs.routing_identity_current_format == rhs.routing_identity_current_format &&
-		       lhs.remote_process_control_token == rhs.remote_process_control_token &&
+	       lhs.remote_process_control_token == rhs.remote_process_control_token &&
+	       lhs.remote_launch_agent_policy == rhs.remote_launch_agent_policy &&
 		       lhs.remote_delivered_stdout_cursor == rhs.remote_delivered_stdout_cursor &&
 		       lhs.remote_delivered_stderr_cursor == rhs.remote_delivered_stderr_cursor &&
 		       lhs.remote_source_exit_pending == rhs.remote_source_exit_pending &&
@@ -2161,6 +2162,19 @@ namespace
 		    root.Find(kChatRemoteProcessControlTokenField));
 		if (chat.remote_process_control_token.size() > 256)
 			chat.remote_process_control_token.clear();
+		if (const auto* raw = root.Find("remote_launch_agent_policy");
+		    chat.remote_process_exists && raw != nullptr && raw->type == JsonValue::Type::Object)
+		{
+			uam::AcpRemoteLaunchAgentPolicy policy{
+			    .process_control_token = JsonStringOrEmpty(raw->Find("process_control_token")),
+			    .agent_id = JsonStringOrEmpty(raw->Find("agent_id")),
+			    .definition_snapshot = JsonStringOrEmpty(raw->Find("definition_snapshot")),
+			    .workspace_access = JsonStringOrEmpty(raw->Find("workspace_access"))};
+			if (!policy.process_control_token.empty() && policy.process_control_token == chat.remote_process_control_token &&
+			    !policy.agent_id.empty() && policy.agent_id.size() <= 64 && policy.definition_snapshot.size() <= 256U * 1024U &&
+			    (policy.workspace_access == "read" || policy.workspace_access == "write"))
+				chat.remote_launch_agent_policy = std::move(policy);
+		}
 		if (!chat.remote_manual_compaction_pending && !HasOwnedClaudeMaintenanceTerminalReceipt(chat))
 			chat.remote_manual_compaction_boundary_json.clear();
 		chat.remote_delivered_stdout_cursor = NonNegativeUintmaxFieldOrZero(
@@ -2354,6 +2368,7 @@ namespace
 		{
 			chat.remote_turn_reconnect_pending = false;
 			chat.remote_process_exists = false;
+			chat.remote_launch_agent_policy.reset();
 			chat.remote_structured_protocol.clear();
 			chat.remote_prompt_image_supported = false;
 			chat.remote_manual_compaction_pending = false;
@@ -4238,6 +4253,17 @@ try
 	                   chat.remote_restart_pending);
 	uam::json::SetString(root, kChatRemoteProcessControlTokenField,
 	                   chat.remote_process_control_token);
+	if (chat.remote_process_exists && chat.remote_launch_agent_policy &&
+	    chat.remote_launch_agent_policy->process_control_token == chat.remote_process_control_token)
+	{
+		const auto& policy = *chat.remote_launch_agent_policy;
+		JsonValue value = uam::json::Object();
+		uam::json::SetString(value, "process_control_token", policy.process_control_token);
+		uam::json::SetString(value, "agent_id", policy.agent_id);
+		uam::json::SetString(value, "definition_snapshot", policy.definition_snapshot);
+		uam::json::SetString(value, "workspace_access", policy.workspace_access);
+		root.object_value.emplace("remote_launch_agent_policy", std::move(value));
+	}
 	uam::json::SetNumber(root, kChatRemoteDeliveredStdoutCursorField,
 	                     static_cast<double>(chat.remote_delivered_stdout_cursor));
 	uam::json::SetNumber(root, kChatRemoteDeliveredStderrCursorField,
@@ -5772,6 +5798,7 @@ namespace
 		hydrated.remote_recovery_enabled = summary.remote_recovery_enabled;
 		hydrated.remote_recovery_state = summary.remote_recovery_state;
 		hydrated.remote_process_control_token = summary.remote_process_control_token;
+		hydrated.remote_launch_agent_policy = summary.remote_launch_agent_policy;
 		hydrated.routing_mode = summary.routing_mode;
 		hydrated.routing_inherited_default_fields = summary.routing_inherited_default_fields;
 		hydrated.routing_source_folder_id = summary.routing_source_folder_id;

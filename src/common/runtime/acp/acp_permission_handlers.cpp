@@ -16,6 +16,7 @@
 #include "common/runtime/acp/acp_tool_kinds.h"
 #include "common/runtime/acp/acp_tool_items.h"
 #include "common/paths/path_utils.h"
+#include "common/security/agent_command_limits.h"
 #include "common/security/command_rules.h"
 #include "common/security/command_safety.h"
 #include "common/security/read_only_command.h"
@@ -399,13 +400,42 @@ namespace
 		}
 		return false;
 	}
+
+	bool IsAgentLimitedCommand(const AcpSessionState& session, const AcpPendingPermissionState& pending)
+	{
+		if (session.active_uam_agent_command_limits.empty()) return false;
+		// A shell command is a command-kind request or any request whose native input names the command it runs.
+		const bool command = uam::command_rules::CategoryForKind(pending.kind, false) == uam::command_rules::Category::Command ||
+		                     !pending.execution_command.empty();
+		return command && !ProviderRuntimeRegistry::ResolveById(session.provider_id).AcpPermissionIsNonActionQuestion(pending);
+	}
 }
 
-/// <summary>Checks immutable captured restrictions before any manual or automatic response side effect.</summary>
+agent_command_limits::Verdict AgentCommandLimitsVerdict(const AcpSessionState& session, const AcpPendingPermissionState& pending)
+{
+	if (!IsAgentLimitedCommand(session, pending)) return {};
+	return agent_command_limits::Check(session.active_uam_agent_command_limits, pending.execution_command);
+}
+
+/// <summary>Checks immutable captured restrictions (the read ceiling and the agent's command limits) before any manual
+/// or automatic response side effect. Only a one-time denial or Cancel can answer a command outside the limits.</summary>
 bool CapturedReadCeilingAllowsPermissionResponse(const AcpSessionState& session, const AcpPendingPermissionState& pending, const std::string& option_id, bool cancelled, std::string* error_out)
 {
-	if (!CapturedReadTurn(session) || cancelled) return true;
+	if (cancelled) return true;
 	const auto option = std::ranges::find(pending.options, option_id, &AcpPermissionOptionState::id);
+	if (IsAgentLimitedCommand(session, pending))
+	{
+		const agent_command_limits::Verdict verdict = agent_command_limits::Check(session.active_uam_agent_command_limits, pending.execution_command);
+		const ProviderPermissionChoice choice = option == pending.options.end() ? ProviderPermissionChoice::Other
+		    : ProviderRuntimeRegistry::ResolveById(session.provider_id).AcpPermissionChoice(pending, *option);
+		if (choice == ProviderPermissionChoice::Denied && option->kind == "reject_once") return true;
+		if (!verdict.allowed || choice != ProviderPermissionChoice::AllowedOnce)
+		{
+			if (error_out) *error_out = verdict.allowed ? "Agent command limits allow one-time approvals only." : verdict.reason;
+			return false;
+		}
+	}
+	if (!CapturedReadTurn(session)) return true;
 	if (option != pending.options.end())
 	{
 		const ProviderPermissionChoice choice = ProviderRuntimeRegistry::ResolveById(session.provider_id).AcpPermissionChoice(pending, *option);
@@ -419,7 +449,7 @@ bool CapturedReadCeilingAllowsPermissionResponse(const AcpSessionState& session,
 // Exact native encoding proves the offered decision, payload, scope and request identity together.
 bool CapturedReadCeilingAllowsSavedPermissionResponse(const AcpSessionState& session, const AcpPendingPermissionState& pending, const nlohmann::json& response)
 {
-	if (!CapturedReadTurn(session)) return true;
+	if (!CapturedReadTurn(session) && !IsAgentLimitedCommand(session, pending)) return true;
 	if (pending.request_id_json.empty()) return false;
 	const IProviderRuntime& runtime = ProviderRuntimeRegistry::ResolveById(session.provider_id);
 	if (response == runtime.OnAcpBuildPermissionResponse(session, pending, "", true)) return true;
@@ -680,7 +710,34 @@ bool TryAutoApprovePendingPermission(AppState& app, AcpSessionState& session, co
 	bool approved = false;
 	while (!session.pending_permission.request_id_json.empty())
 	{
-		if (ProviderRuntimeRegistry::ResolveById(session.provider_id).AcpPermissionRequiresUserDecision(session.pending_permission))
+		// The agent file's command limits are a ceiling under every level, YOLO included: refuse before anything else.
+		if (const agent_command_limits::Verdict verdict = AgentCommandLimitsVerdict(session, session.pending_permission); !verdict.allowed)
+		{
+			const std::string option_id = RejectPermissionOptionId(session.pending_permission);
+			if (!SendPermissionResponse(session, session.pending_permission.request_id_json, option_id, option_id.empty(), error_out)) break;
+			if (!session.pending_permission.tool_call_id.empty())
+			{
+				AcpToolCallState& tool_call = UpsertToolCall(session, session.pending_permission.tool_call_id);
+				tool_call.status = uam::acp_statuses::kFailed;
+				tool_call.permission_review_decision = "agent limit";
+				tool_call.permission_review_reason = verdict.reason;
+			}
+			// The command itself is never logged; the reason names only the agent file's own pattern.
+			AppendAcpDiagnostic(session, "permission", "rejected_by_agent_command_limits", session.pending_permission.provider_request_method,
+			                    session.pending_permission.request_id_json, false, 0, verdict.reason);
+			session.pending_permission = AcpPendingPermissionState{};
+			if (!session.queued_permissions.empty())
+			{
+				session.pending_permission = std::move(session.queued_permissions.front());
+				session.queued_permissions.pop_front();
+			}
+			continue;
+		}
+		const bool provider_requires_decision =
+		    ProviderRuntimeRegistry::ResolveById(session.provider_id).AcpPermissionRequiresUserDecision(session.pending_permission);
+		const bool managed_shell_hold = session.launch_command_ceiling &&
+		    session.provider_id == uam::provider_ids::kCopilotCli && session.pending_permission.kind == "execute";
+		if (provider_requires_decision && !managed_shell_hold)
 		{
 			if (tier == uam::command_safety::Tier::AiReview)
 			{
@@ -755,6 +812,16 @@ bool TryAutoApprovePendingPermission(AppState& app, AcpSessionState& session, co
 			if (rule.remote_commit) session.pending_permission.command_rule_notice = rule.reason;
 			NoteRuleOutcome(session, "ask", rule);
 			AppendRuleDiagnostic(session, rule.remote_commit ? "remote_commit_held" : "held_by_rule", rule);
+			break;
+		}
+		// A user rule can deny a managed shell request. An allowed command still needs a human decision,
+		// even if the provider omits its approval flag.
+		if (managed_shell_hold)
+		{
+			session.pending_permission.command_rule_hold = true;
+			if (tier == uam::command_safety::Tier::AiReview)
+				AppendPermissionReviewDiagnostic(session, "user_decision_required", session.pending_permission.request_id_json,
+				    "This agent's managed shell policy requires a user decision; no model review ran.", "deterministic_gate", false);
 			break;
 		}
 		if (rule.outcome == uam::command_rules::Outcome::Approve)

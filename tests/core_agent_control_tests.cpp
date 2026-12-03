@@ -3023,7 +3023,7 @@ UAM_TEST(AgentRunSchedulerLaunchesThePersistedDefinitionSnapshot)
 	app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
 	ChatSession root;
 	root.id = "root-chat";
-	root.provider_id = app.provider_profiles.front().id;
+	root.provider_id = uam::provider_ids::kClaudeCli;
 	root.folder_id = "remote-workspace";
 	root.execution_host_id = "ssh-homelab";
 	root.workspace_directory = workspace.string();
@@ -3078,7 +3078,7 @@ UAM_TEST(AgentRunSchedulerRejectsCyclesDepthFanoutAndCancelsDescendants)
 	app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
 	ChatSession root;
 	root.id = "root-chat";
-	root.provider_id = app.provider_profiles.front().id;
+	root.provider_id = uam::provider_ids::kClaudeCli;
 	root.workspace_directory = workspace.string();
 	app.chats.push_back(root);
 	const uam::AgentDefinitionCatalog catalog = uam::AgentDefinitionService::Load(app.data_root, workspace);
@@ -3585,6 +3585,15 @@ UAM_TEST(AgentRunSchedulerKeepsMixedProviderChildrenInsideTheParentAccessCeiling
 				UAM_ASSERT_EQ(app.agent_runs.size(), std::size_t{1});
 				continue;
 			}
+			// Both routes refuse a custom child whose skills and delegate limits they cannot enforce.
+			if (child_provider == uam::provider_ids::kGeminiCli || child_provider == uam::provider_ids::kOpenCodeCli)
+			{
+				UAM_ASSERT(!uam::AgentRunScheduler::Enqueue(
+				    app, root.id, parent.id, "worker", "Do the child task.", &run_id, &error, child_provider));
+				UAM_ASSERT(error.find("skills and subagents within this agent's lists") != std::string::npos);
+				UAM_ASSERT_EQ(app.agent_runs.size(), std::size_t{1});
+				continue;
+			}
 			UAM_ASSERT(uam::AgentRunScheduler::Enqueue(
 			    app, root.id, parent.id, "worker", "Do the child task.", &run_id, &error, child_provider));
 			const AgentRun& child = app.agent_runs.back();
@@ -3610,7 +3619,7 @@ UAM_TEST(AgentRunSchedulerRoutesOnlyUnambiguousLeadingAgentMentions)
 	app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
 	ChatSession root;
 	root.id = "mention-root";
-	root.provider_id = app.provider_profiles.front().id;
+	root.provider_id = uam::provider_ids::kClaudeCli;
 	root.workspace_directory = workspace.string();
 	root.created_at = uam::time::TimestampNow();
 	root.updated_at = root.created_at;
@@ -3887,10 +3896,7 @@ UAM_TEST(AgentRunSchedulerTripsAProviderCrashCircuitBeforeLaunchingMoreChildren)
 {
 	TempDir temp("uam-agent-provider-crash-circuit");
 	const fs::path workspace = temp.root / "workspace";
-	const fs::path agents = workspace / ".uam" / "agents";
-	fs::create_directories(agents);
-	UAM_ASSERT(uam::io::WriteTextFile(agents / "reviewer.md",
-	    "---\nversion: 1\nname: reviewer\ndescription: Reviewer\nmode: subagent\nworkspaceAccess: read\nskills: []\ndelegates: []\n---\nReview.\n"));
+	fs::create_directories(workspace);
 
 	uam::AppState app;
 	app.data_root = temp.root / "data";
@@ -3906,7 +3912,7 @@ UAM_TEST(AgentRunSchedulerTripsAProviderCrashCircuitBeforeLaunchingMoreChildren)
 	std::string queued_id;
 	std::string error;
 	UAM_ASSERT(uam::AgentRunScheduler::Enqueue(
-	    app, root.id, "", "reviewer", "Queued after crashes.", &queued_id, &error,
+	    app, root.id, "", "plan", "Queued after crashes.", &queued_id, &error,
 	    uam::provider_ids::kOpenCodeCli));
 	for (int index = 0; index < 3; ++index)
 	{
@@ -3914,7 +3920,7 @@ UAM_TEST(AgentRunSchedulerTripsAProviderCrashCircuitBeforeLaunchingMoreChildren)
 		crashed.id = uam::AgentRunLedger::NewRunId();
 		crashed.root_chat_id = root.id;
 		crashed.transcript_chat_id = "crashed-transcript-" + std::to_string(index);
-		crashed.agent_id = "reviewer";
+		crashed.agent_id = "plan";
 		crashed.definition_hash = "snapshot";
 		crashed.definition_snapshot = "snapshot";
 		crashed.provider_id = uam::provider_ids::kOpenCodeCli;
@@ -3968,7 +3974,7 @@ UAM_TEST(UamControlDelegationUsesCapabilityAndRunSnapshotsAcrossProviders)
 	UAM_ASSERT(!app.provider_profiles.empty());
 	ChatSession root;
 	root.id = "root-chat";
-	root.provider_id = app.provider_profiles.front().id;
+	root.provider_id = uam::provider_ids::kClaudeCli;
 	root.workspace_directory = workspace.string();
 	root.uam_control_enabled = true;
 	root.command_safety_tier = "off";
@@ -4073,6 +4079,87 @@ UAM_TEST(UamControlDelegationUsesCapabilityAndRunSnapshotsAcrossProviders)
 	     {"arguments", {{"runId", child_id}}}}, 1004);
 	UAM_ASSERT(!rejected_cancel.value("ok", true));
 	UAM_ASSERT(std::ranges::find(app.agent_runs, child_id, &AgentRun::id)->status != "cancelled");
+}
+
+UAM_TEST(UamControlTopLevelCustomAgentDelegatesOnlyWithinItsList)
+{
+	TempDir temp("uam-control-root-delegates");
+	const fs::path workspace = temp.root / "workspace";
+	const fs::path agents = workspace / ".uam" / "agents";
+	fs::create_directories(agents);
+	for (const std::string name : {"worker", "other"})
+		UAM_ASSERT(uam::io::WriteTextFile(agents / (name + ".md"),
+		    "---\nversion: 1\nname: " + name + "\ndescription: Helper\nmode: subagent\nworkspaceAccess: write\nskills: []\ndelegates: []\n---\nHelp.\n"));
+
+	uam::AppState app;
+	app.data_root = temp.root / "data";
+	app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+	ChatSession root;
+	root.id = "root-chat";
+	root.provider_id = uam::provider_ids::kClaudeCli;
+	root.workspace_directory = workspace.string();
+	root.uam_control_enabled = true;
+	root.created_at = uam::time::TimestampNow();
+	root.updated_at = root.created_at;
+	app.chats.push_back(root);
+
+	const fs::path capability_directory = temp.root / "capability";
+	fs::create_directories(capability_directory);
+	const auto add_capability = [&](const std::string& id, const std::string& agent, std::vector<std::string> delegates)
+	{
+		uam::UamControlCapability capability;
+		capability.id = id;
+		capability.directory = capability_directory;
+		capability.chat_id = root.id;
+		capability.session_chat_id = root.id;
+		capability.provider_id = root.provider_id;
+		capability.agent_id = agent;
+		capability.agent_delegates = std::move(delegates);
+		capability.expires_at_epoch_ms = 100000;
+		app.uam_control_capabilities.push_back(capability);
+	};
+	// The root chat's own custom agent: its captured list allows only worker, in every permission mode.
+	add_capability("custom-root", "reviewer", {"worker"});
+	add_capability("empty-root", "lonely", {});
+	add_capability("build-root", "build", {});
+	auto session = std::make_unique<uam::AcpSessionState>();
+	session->chat_id = root.id;
+	session->provider_id = root.provider_id;
+	session->running = true;
+	session->active_uam_agent_workspace_access = "write";
+	app.acp_sessions.push_back(std::move(session));
+	app.chats.front().command_safety_tier = "yolo";
+
+	const auto call = [&](const std::string& capability, const std::string& id, const std::string& method, nlohmann::json arguments)
+	{
+		app.acp_sessions.front()->uam_control_capability_id = capability;
+		return uam::UamControlService::HandleRequestForTests(app, capability, {{"requestId", id}, {"method", method}, {"arguments", std::move(arguments)}}, 1000);
+	};
+	const auto listed_ids = [&](const std::string& capability)
+	{
+		std::vector<std::string> ids;
+		const nlohmann::json response = call(capability, capability + "-list", "agent_list", nlohmann::json::object());
+		UAM_ASSERT(response.value("ok", false));
+		for (const nlohmann::json& agent : response.at("result").at("agents"))
+			ids.push_back(agent.value("id", ""));
+		return ids;
+	};
+	const auto custom_agents = listed_ids("custom-root");
+	UAM_ASSERT(uam::ranges::Contains(custom_agents, "worker"));
+	UAM_ASSERT(!uam::ranges::Contains(custom_agents, "other"));
+	UAM_ASSERT(!uam::ranges::Contains(custom_agents, "plan"));
+	UAM_ASSERT(listed_ids("empty-root").empty());
+
+	const nlohmann::json refused = call("custom-root", "refused", "agent_delegate", {{"agentId", "other"}, {"task", "Must not start."}});
+	UAM_ASSERT_EQ(refused.value("error", ""), std::string("This agent's definition does not allow delegating to other."));
+	const nlohmann::json refused_builtin = call("empty-root", "refused-plan", "agent_delegate", {{"agentId", "plan"}, {"task", "Must not start."}});
+	UAM_ASSERT_EQ(refused_builtin.value("error", ""), std::string("This agent's definition does not allow delegating to plan."));
+	UAM_ASSERT(app.agent_runs.empty());
+
+	UAM_ASSERT(call("custom-root", "allowed", "agent_delegate", {{"agentId", "worker"}, {"task", "Do work."}}).value("ok", false));
+	// Build has no list and keeps delegating to any eligible agent; a person's @mention is not the agent's choice.
+	UAM_ASSERT(call("build-root", "build-any", "agent_delegate", {{"agentId", "other"}, {"task", "Do other work."}}).value("ok", false));
+	UAM_ASSERT_EQ(app.agent_runs.size(), static_cast<std::size_t>(2));
 }
 
 UAM_TEST(AgentRunLedgerRecoversBackupAndInterruptsWithoutRelaunch)

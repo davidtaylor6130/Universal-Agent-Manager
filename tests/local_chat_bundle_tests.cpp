@@ -243,6 +243,11 @@ UAM_TEST(LocalChatBundleExportOmitsPrivateProviderCompanionAuthority)
 	chat.execution_host_id = "remote-host";
 	chat.remote_process_exists = true;
 	chat.remote_process_control_token = "private-runner-control-token";
+	chat.remote_launch_agent_policy = uam::AcpRemoteLaunchAgentPolicy{
+	    .process_control_token = chat.remote_process_control_token,
+	    .agent_id = "private-agent",
+	    .definition_snapshot = "Private launch definition",
+	    .workspace_access = "read"};
 	chat.remote_opencode_native_port = 41234;
 	chat.remote_opencode_native_token = "private-native-companion-token";
 	chat.messages.push_back(Message{MessageRole::User, "Retain the conversation"});
@@ -252,6 +257,8 @@ UAM_TEST(LocalChatBundleExportOmitsPrivateProviderCompanionAuthority)
 	UAM_ASSERT(uam::LocalChatBundleService::Export(source, temp.root / "bundle").ok);
 	const auto exported = ReadFile(AppPaths::UamChatFilePath(temp.root / "bundle", chat.id));
 	UAM_ASSERT(exported.find(chat.remote_process_control_token) == std::string::npos);
+	UAM_ASSERT(exported.find("Private launch definition") == std::string::npos);
+	UAM_ASSERT(!nlohmann::json::parse(exported).contains("remote_launch_agent_policy"));
 	UAM_ASSERT(exported.find(chat.remote_opencode_native_token) == std::string::npos);
 	UAM_ASSERT_EQ(ReadFile(AppPaths::UamChatFilePath(source, chat.id)), before);
 	UAM_ASSERT(uam::LocalChatBundleService::Import(temp.root / "target", temp.root / "bundle").ok);
@@ -259,6 +266,7 @@ UAM_TEST(LocalChatBundleExportOmitsPrivateProviderCompanionAuthority)
 	UAM_ASSERT(loaded.has_value());
 	UAM_ASSERT_EQ(loaded->messages, chat.messages);
 	UAM_ASSERT(loaded->remote_opencode_native_token.empty() && loaded->remote_process_control_token.empty());
+	UAM_ASSERT(!loaded->remote_launch_agent_policy);
 	UAM_ASSERT(!loaded->remote_process_exists);
 }
 

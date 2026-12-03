@@ -59,6 +59,60 @@ namespace uam
 {
 	namespace
 	{
+		/// <summary>The command limits a delegated run inherits: the root chat's bound agent (its own limits and any it
+		/// inherited) and, for a nested run, the parent's own file and its callers'. Too many layers refuse every command.</summary>
+		std::vector<agent_command_limits::Limits> CallerCommandLimits(const AcpSessionState* root_session, const AgentDefinition* root_definition, const AgentRun* parent)
+		{
+			std::vector<agent_command_limits::Limits> layers;
+			const auto add = [&](const agent_command_limits::Limits& layer)
+			{
+				if (!layer.Empty() && std::ranges::find(layers, layer) == layers.end()) layers.push_back(layer);
+			};
+			if (root_session != nullptr)
+				for (const agent_command_limits::Limits& layer : root_session->active_uam_agent_command_limits) add(layer);
+			else if (root_definition != nullptr) add(root_definition->command_limits);
+			if (parent != nullptr)
+			{
+				agent_command_limits::Limits own;
+				(void)AgentDefinitionService::CapturedCommandLimits(parent->agent_id, parent->definition_snapshot, own);
+				add(own);
+				for (const agent_command_limits::Limits& layer : parent->caller_command_limits) add(layer);
+			}
+			if (layers.size() > agent_command_limits::kMaxLayers) layers = {agent_command_limits::Limits{{}, {"**"}}};
+			return layers;
+		}
+
+		/// <summary>Why the child's provider cannot keep the limits it would run under, or empty.</summary>
+		std::string DelegatedCommandLimitsRefusal(const AppState& app, const std::vector<agent_command_limits::Limits>& inherited,
+		    const AgentDefinition& definition, const ChatSession& transcript, bool read_only)
+		{
+			if (inherited.empty() && definition.command_limits.Empty()) return {};
+			const bool local_writable_chat = !read_only && transcript.execution_host_id == execution_hosts::kLocalHostId &&
+			    !app.settings.central_provider_configuration.enabled &&
+			    !central_configuration::McpEnabled(app.settings.central_provider_configuration, transcript.provider_id,
+			        transcript.execution_host_id, "shared-setup", false) &&
+			    provider_chat_defaults::ForProvider(app.settings, transcript.provider_id, transcript.execution_host_id).feature_preference != "provider";
+			return AgentDefinitionService::CommandLimitsRouteRefusal(transcript.provider_id,
+			    AgentDefinitionService::ExecutionCapabilityForProvider(transcript.provider_id), local_writable_chat);
+		}
+
+		/// <summary>Why this provider route cannot keep a custom agent's skills and delegates lists, or empty. Matches the launch
+		/// check, so a run that could never start is refused before it is created.</summary>
+		std::string DelegatedAgentListsRefusal(const AppState& app, const std::string& agent_id, const std::string& provider_id, const std::string& host_id)
+		{
+			if (!AgentDefinitionService::IsCustomAgentId(agent_id)) return {};
+			if (provider_chat_defaults::ForProvider(app.settings, provider_id, host_id).feature_preference == "provider")
+				return "Provider features cannot keep this custom agent's skills and delegates lists; choose Prefer UAM in the provider's settings.";
+			const bool remote = strings::NonEmptyOrFallback(host_id, execution_hosts::kLocalHostId) != execution_hosts::kLocalHostId;
+			const CustomAgentNativeLimits limits = ProviderRuntimeRegistry::ResolveById(provider_id).CustomAgentNativeLimitsFor({.cli_view = false, .remote = remote,
+			    .execution_capability = app.settings.central_provider_configuration.enabled ? "uam-central-native-setup"
+			        : remote ? "uam-prompt-injected" : AgentDefinitionService::ExecutionCapabilityForProvider(provider_id)});
+			if (limits.supported) return {};
+			if (!limits.refusal.empty()) return limits.refusal;
+			const ProviderProfile* profile = ProviderProfileStore::FindById(app.provider_profiles, provider_id);
+			return CustomAgentNativeLimitRefusal(profile != nullptr ? profile->title : provider_id, false);
+		}
+
 		using InitialClock = std::chrono::steady_clock;
 		struct InitialPreparation
 		{
@@ -647,7 +701,7 @@ namespace uam
 
 		bool InitialRunEquals(const AgentRun& a, const AgentRun& b)
 		{
-			return std::tie(a.managed_continuation, a.id, a.root_chat_id, a.parent_run_id, a.resumed_from_run_id, a.transcript_chat_id, a.goal_id, a.agent_id, a.definition_hash, a.definition_snapshot, a.definition_instructions, a.skills_snapshot, a.delegates_snapshot, a.provider_id, a.model_id, a.execution_capability, a.task, a.effective_workspace_access, a.status, a.depth, a.expected_turn_serial, a.started_at_epoch_ms, a.finished_at_epoch_ms, a.deadline_at_epoch_ms, a.created_at, a.started_at, a.finished_at, a.updated_at, a.result_delivery_id, a.deliver_result_to_root_chat, a.root_result_delivered, a.root_result_delivery_attempts, a.result_excerpt, a.diagnostic_code, a.diagnostic) == std::tie(b.managed_continuation, b.id, b.root_chat_id, b.parent_run_id, b.resumed_from_run_id, b.transcript_chat_id, b.goal_id, b.agent_id, b.definition_hash, b.definition_snapshot, b.definition_instructions, b.skills_snapshot, b.delegates_snapshot, b.provider_id, b.model_id, b.execution_capability, b.task, b.effective_workspace_access, b.status, b.depth, b.expected_turn_serial, b.started_at_epoch_ms, b.finished_at_epoch_ms, b.deadline_at_epoch_ms, b.created_at, b.started_at, b.finished_at, b.updated_at, b.result_delivery_id, b.deliver_result_to_root_chat, b.root_result_delivered, b.root_result_delivery_attempts, b.result_excerpt, b.diagnostic_code, b.diagnostic);
+			return std::tie(a.managed_continuation, a.id, a.root_chat_id, a.parent_run_id, a.resumed_from_run_id, a.transcript_chat_id, a.goal_id, a.agent_id, a.definition_hash, a.definition_snapshot, a.definition_instructions, a.skills_snapshot, a.delegates_snapshot, a.provider_id, a.model_id, a.execution_capability, a.task, a.effective_workspace_access, a.caller_command_limits, a.status, a.depth, a.expected_turn_serial, a.started_at_epoch_ms, a.finished_at_epoch_ms, a.deadline_at_epoch_ms, a.created_at, a.started_at, a.finished_at, a.updated_at, a.result_delivery_id, a.deliver_result_to_root_chat, a.root_result_delivered, a.root_result_delivery_attempts, a.result_excerpt, a.diagnostic_code, a.diagnostic) == std::tie(b.managed_continuation, b.id, b.root_chat_id, b.parent_run_id, b.resumed_from_run_id, b.transcript_chat_id, b.goal_id, b.agent_id, b.definition_hash, b.definition_snapshot, b.definition_instructions, b.skills_snapshot, b.delegates_snapshot, b.provider_id, b.model_id, b.execution_capability, b.task, b.effective_workspace_access, b.caller_command_limits, b.status, b.depth, b.expected_turn_serial, b.started_at_epoch_ms, b.finished_at_epoch_ms, b.deadline_at_epoch_ms, b.created_at, b.started_at, b.finished_at, b.updated_at, b.result_delivery_id, b.deliver_result_to_root_chat, b.root_result_delivered, b.root_result_delivery_attempts, b.result_excerpt, b.diagnostic_code, b.diagnostic);
 		}
 		bool InitialRootIdle(const AppState& app, const ChatSession& chat, bool require_loaded = true, const BranchPreparationOwnership* allowed = nullptr, bool allow_deferred_save = false)
 		{
@@ -987,6 +1041,8 @@ namespace uam
 		const auto provider = provider_ids::NormalizeCliProviderAliasOrSelf(root->provider_id);
 		if (!ProviderExists(app, provider) || !ProviderResolutionService().ChatProviderIsAvailable(app, *root))
 			return reject("The selected provider is unavailable.");
+		if (const std::string refusal = DelegatedAgentListsRefusal(app, definition->id, provider, root->execution_host_id); !refusal.empty())
+			return reject(refusal.c_str());
 		const std::string configuration = InitialConfiguration(app, *root);
 		if (configuration.empty())
 			return reject("The selected execution host is unavailable.");
@@ -1039,9 +1095,12 @@ namespace uam
 		transcript.reasoning_effort = root->reasoning_effort;
 		transcript.service_tier = root->service_tier;
 		transcript.service_tier_explicit = root->service_tier_explicit;
-		const auto* root_session = FindAcpSessionForChat(app, root_id);
-		const auto* root_agent = FindAgent(catalog, root->uam_agent_id);
-		const bool read_only = definition->workspace_access != "write" || (root_session ? root_session->active_uam_agent_workspace_access != "write" : root_agent && root_agent->workspace_access != "write") || approval_modes::AppApprovalModeOrEmpty(root->approval_mode) == approval_modes::kPlanApprovalMode;
+		// A user mention is new input from an idle root. Its selection may differ from the previous turn.
+		const auto* root_agent = FindAgent(catalog, strings::NonEmptyOrFallback(root->uam_agent_id, "build"));
+		if (!root_agent)
+			return reject("The selected UAM agent is unavailable for this request.");
+		const bool read_only = definition->workspace_access != "write" || root_agent->workspace_access != "write" ||
+		    approval_modes::AppApprovalModeOrEmpty(root->approval_mode) == approval_modes::kPlanApprovalMode;
 		transcript.approval_mode = read_only ? approval_modes::kPlanApprovalMode : root->approval_mode;
 		transcript.command_safety_tier = root->command_safety_tier;
 		transcript.uam_agent_id = definition->id;
@@ -1065,6 +1124,9 @@ namespace uam
 		run.execution_capability = AgentDefinitionService::ExecutionCapabilityForProvider(provider);
 		run.task = strings::Trim(text.substr(end));
 		run.effective_workspace_access = read_only ? "read" : "write";
+		run.caller_command_limits = CallerCommandLimits(nullptr, root_agent, nullptr);
+		if (const std::string refusal = DelegatedCommandLimitsRefusal(app, run.caller_command_limits, *definition, transcript, read_only); !refusal.empty())
+			return reject(refusal.c_str());
 		run.depth = 1;
 		run.status = "queued";
 		run.created_at = run.updated_at = time::TimestampNow();
@@ -3335,7 +3397,8 @@ namespace uam
 	                                const std::string& task, std::string* run_id_out,
 	                                std::string* error_out, const std::string& provider_id,
 	                                const std::string& model_id, bool additional_read_only_ceiling,
-	                                const std::optional<std::string>& reasoning_effort)
+	                                const std::optional<std::string>& reasoning_effort,
+	                                const std::vector<std::string>* caller_delegates, bool user_authored_mention)
 	{
 		ChatSession* root_chat = ChatDomainService().FindChatById(app, uam::strings::Trim(root_chat_id));
 		if (root_chat && HasPendingInitialMention(app, root_chat->id))
@@ -3446,9 +3509,24 @@ namespace uam
 				return false;
 			}
 		}
+		// A top-level custom agent's delegates list is a ceiling too, in every permission mode.
+		else if (caller_delegates != nullptr && !uam::ranges::Contains(*caller_delegates, requested_agent))
+		{
+			if (error_out != nullptr) *error_out = "This agent's definition does not allow delegating to " + requested_agent + ".";
+			return false;
+		}
 
 		const AcpSessionState* root_session = FindAcpSessionForChat(app, root_chat->id);
-		const AgentDefinition* root_definition = FindAgent(agents, root_chat->uam_agent_id);
+		// A side chat can reach this path for a user mention. Keep bound limits for active turns and agent calls.
+		const bool use_selection = user_authored_mention && parent == nullptr &&
+		    (!root_session || !AcpSessionHasActiveTurn(*root_session));
+		if (use_selection) root_session = nullptr;
+		const AgentDefinition* root_definition = FindAgent(agents, strings::NonEmptyOrFallback(root_chat->uam_agent_id, "build"));
+		if (use_selection && !root_definition)
+		{
+			if (error_out) *error_out = "The selected UAM agent is unavailable for this request.";
+			return false;
+		}
 		const bool root_agent_read_only = root_session != nullptr
 		                                      ? root_session->active_uam_agent_workspace_access != "write"
 		                                      : root_definition != nullptr && root_definition->workspace_access != "write";
@@ -3469,6 +3547,11 @@ namespace uam
 		if (!ProviderExists(app, selected_provider))
 		{
 			if (error_out != nullptr) *error_out = "Requested provider is unavailable.";
+			return false;
+		}
+		if (const std::string refusal = DelegatedAgentListsRefusal(app, requested_agent, selected_provider, root_chat->execution_host_id); !refusal.empty())
+		{
+			if (error_out != nullptr) *error_out = refusal;
 			return false;
 		}
 
@@ -3541,6 +3624,12 @@ namespace uam
 		    AgentDefinitionService::ExecutionCapabilityForProvider(selected_provider);
 		run.task = requested_task;
 		run.effective_workspace_access = read_only ? "read" : "write";
+		run.caller_command_limits = CallerCommandLimits(root_session, root_definition, parent);
+		if (const std::string refusal = DelegatedCommandLimitsRefusal(app, run.caller_command_limits, *definition, transcript, read_only); !refusal.empty())
+		{
+			if (error_out != nullptr) *error_out = refusal;
+			return false;
+		}
 		run.status = "queued";
 		run.depth = depth;
 		run.created_at = uam::time::TimestampNow();
@@ -3620,7 +3709,7 @@ namespace uam
 			return false;
 		}
 		std::string run_id;
-		if (!Enqueue(app, root_id, {}, agent_id, task, &run_id, error_out))
+		if (!Enqueue(app, root_id, {}, agent_id, task, &run_id, error_out, {}, {}, false, std::nullopt, nullptr, true))
 			return false;
 		AgentRun* run = FindRun(app, run_id);
 		if (run == nullptr)

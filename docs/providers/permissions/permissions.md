@@ -24,6 +24,21 @@ Command approval requires the actual typed native command; a display description
 
 A read-kind tool request (read, search, list, find and similar) counts as a read only when every file it names stays inside the same scope (a read must name at least one, and a search pattern that starts at a root, home or parent directory counts as a location) and it carries no URL, query or other network input. Web fetches and searches are never reads, whatever kind label the provider chose, so under a read ceiling they need the user.
 
+## Agent command limits
+
+An agent file's [command limits](../../settings/central-setup/agents.md#command-limits) are a captured ceiling like read access: under every level, YOLO included, a shell command outside them is answered with a one-time denial (Cancel when none is offered) before permission rules, AI review or automatic approval, and manual decisions, saved-response recovery and displayed choices allow only denial or Cancel for it. Shell calls within the limits can receive one-time approval only. A delegated run carries its callers' limits as well as its own. Because the check needs the typed native command, a route where a provider can run a command without asking UAM cannot run a limited agent, and UAM refuses to start it rather than starting it unbounded:
+
+- **Claude Code** refuses a limited agent because native shell commands can run without reaching UAM.
+- **OpenCode** refuses a limited agent because native shell execution can happen outside UAM's approval path. The V1 isolated agent did not persist across all resume and configuration cases.
+- **Gemini CLI** refuses a limited agent because the CLI may ignore the settings file that delivers UAM's native shell restriction.
+- **Copilot CLI** requires a writable local Chat on Apple silicon, Copilot CLI 1.0.112 (SDK protocol 3), and UAM agent setup with Central Setup off. UAM waits for Copilot to confirm its managed shell permissions and restricted built-in tool list before sending input. Allowed shell commands require one-time user approval, including in YOLO. This route excludes MCP, UAM tools and native delegation. Goals, Plan, read-only turns, remote sessions, other versions and sessions with administrator or organisation policies cannot use this route.
+- **Codex** runs commands inside its sandbox without asking, and **Antigravity** answers its own permission prompts, so both refuse a limited agent, as does a Custom ACP agent.
+- **CLI View** runs commands in the provider's own terminal and refuses every limited agent, and so does the provider-native feature preference.
+
+Computer Use is neither attached to nor requestable by a limited agent. A running process launched without the limited-agent launch settings is restarted before a limited agent's turn.
+
+**Implementation: Partial.** The shared ceiling, route refusals and import mapping have regression tests. The Copilot CLI route uses managed permissions rather than its shell denial launch flags, which SDK Chat can ignore. Desktop, live-account and user acceptance remain pending.
+
 ## Refused responses
 
 When UAM does not accept a permission response, the card keeps its choices and shows the reason UAM gave, such as the request no longer being active or the answer exceeding a captured read ceiling, instead of a generic failure. On SSH chats an answer is saved for recovery before it is sent; if sending it fails, a different answer to the same request is refused with a message that an earlier answer is still being delivered, and choosing the same answer sends it again.

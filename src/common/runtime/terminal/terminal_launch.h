@@ -321,6 +321,11 @@ namespace uam
 			return FailCliTerminalStart(terminal, CliTerminalLifecycleState::Stopped, session_id_error);
 		}
 
+		// The earlier agent check is skipped on re-entry, so the limits are confirmed again for the agent this launch carries.
+		if (const std::string limits_error = ProviderInteractiveAgentLimitsError(app, chat, *execution_host); !limits_error.empty())
+		{
+			return FailCliTerminalStart(terminal, CliTerminalLifecycleState::Stopped, limits_error);
+		}
 		std::vector<std::string> provider_argv = BuildProviderInteractiveArgv(app, chat);
 		if (provider_argv.empty())
 		{

@@ -1507,6 +1507,42 @@ UAM_TEST(UamControlReattachLaunchMarksItsToolServerAsResumed)
 	uam::UamControlService::Shutdown(app);
 }
 
+UAM_TEST(UamControlReattachedRootWithoutCapturedAgentRefusesSkillsAndDelegation)
+{
+	uam_test::TempDir temp("control-reattached-unknown-agent");
+	uam::AppState app;
+	app.data_root = temp.root;
+	ChatSession chat;
+	chat.id = "reattached-chat";
+	chat.provider_id = "claude-cli";
+	chat.execution_host_id = "private-ssh";
+	chat.command_safety_tier = "yolo";
+	chat.uam_control_enabled = true;
+	app.chats.push_back(chat);
+	UAM_ASSERT(uam::UamControlService::Initialize(app));
+	app.acp_sessions.push_back(std::make_unique<uam::AcpSessionState>());
+	uam::AcpSessionState& session = *app.acp_sessions.back();
+	session.chat_id = chat.id;
+	session.provider_id = chat.provider_id;
+	session.running = true;
+	session.recovering_remote_turn = true;
+	nlohmann::json setup{{"params", {{"mcpServers", nlohmann::json::array()}}}};
+	UAM_ASSERT(uam::UamControlService::AppendSessionMcpServer(app, session, app.chats.front(), "session/resume", setup));
+	UAM_ASSERT(session.remote_control_agent_policy_unknown);
+	const auto& hidden = app.uam_control_capabilities.front().hidden_tools;
+	UAM_ASSERT(!std::ranges::binary_search(hidden, std::string("agent_wait")));
+	UAM_ASSERT(!std::ranges::binary_search(hidden, std::string("user_question")));
+	for (const char* method : {"agent_list", "skill_list"})
+	{
+		const auto result = uam::UamControlService::HandleRequestForTests(app, session.uam_control_capability_id,
+		    {{"requestId", method}, {"method", method}, {"arguments", nlohmann::json::object()}}, uam::time::SystemEpochMillisecondsNow());
+		UAM_ASSERT(!result.value("ok", true));
+		UAM_ASSERT_EQ(result.value("error", ""), std::string("This UAM tool is not available in this session."));
+	}
+	UAM_ASSERT(app.agent_runs.empty());
+	uam::UamControlService::Shutdown(app);
+}
+
 UAM_TEST(UamControlPublicDelegationKeepsGoalCancelAndComputerUseGates)
 {
 	for (const bool captured_read : {false, true})
