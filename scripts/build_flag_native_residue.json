@@ -7,9 +7,9 @@
     "OPENCODE": "Residual OpenCode names in shared native code that every build compiles: settings and state field names, launch and import diagnostics, model catalogues, environment variable names and C++ symbol names. Source lists, bridge routes, id tables and folder reads are gated; removing the rest needs provider-adapter and state-schema work (follow-up: docs/build-flags.md).",
     "COPILOT": "Residual Copilot names in shared native code that every build compiles: settings and state field names, launch and import diagnostics, model catalogues, environment variable names and C++ symbol names. Source lists, bridge routes, id tables and folder reads are gated; removing the rest needs provider-adapter and state-schema work (follow-up: docs/build-flags.md).",
     "ANTIGRAVITY": "Residual Antigravity names in shared native code that every build compiles: settings and state field names, launch and import diagnostics, model catalogues, environment variable names and C++ symbol names. Source lists, bridge routes, id tables and folder reads are gated; removing the rest needs provider-adapter and state-schema work (follow-up: docs/build-flags.md).",
-    "SSH": "Residual SSH, remote host and execution routing names in shared native code that every build compiles: settings and state field names, launch and import diagnostics, model catalogues, environment variable names and C++ symbol names. Source lists, bridge routes, id tables and folder reads are gated; removing the rest needs provider-adapter and state-schema work (follow-up: docs/build-flags.md).",
+    "SSH": "Residual SSH, remote host and execution routing names in shared native code that every build compiles, including SVN tunnel validation and credential protection: settings and state field names, launch and import diagnostics, model catalogues, environment variable names and C++ symbol names. Source lists, bridge routes, id tables and folder reads are gated; removing the rest needs provider-adapter and state-schema work (follow-up: docs/build-flags.md).",
     "COMPUTER_USE": "Residual computer use names in shared native code that every build compiles: settings and state field names, launch and import diagnostics, model catalogues, environment variable names and C++ symbol names. Source lists, bridge routes, id tables and folder reads are gated; removing the rest needs provider-adapter and state-schema work (follow-up: docs/build-flags.md).",
-    "MOBILE_COMPANION": "Residual companion names in shared native code that every build compiles: settings and state field names, launch and import diagnostics, model catalogues, environment variable names and C++ symbol names. Source lists, bridge routes, id tables and folder reads are gated; removing the rest needs provider-adapter and state-schema work (follow-up: docs/build-flags.md)."
+    "MOBILE_COMPANION": "Residual companion names in shared native code that every build compiles, including OpenCode's local permission companion: settings and state field names, launch and import diagnostics, model catalogues, environment variable names and C++ symbol names. Source lists, bridge routes, id tables and folder reads are gated; removing the rest needs provider-adapter and state-schema work (follow-up: docs/build-flags.md)."
   },
   "artifacts": {
     "universal_agent_manager": {
@@ -763,6 +763,8 @@
         "leaseUnresolvedExecutionRoutingERNS_8AppStateERKNS_26ExecutionRoutingAssignmentEbRNSt3__112": 1,
         "leaseUnresolvedExecutionRoutingERNS_8AppStateERKNS_26ExecutionRoutingAssignmentEbRNSt3__112basic_stringIcNS5_11char_traitsIcEENS5": 1,
         "lper is too old to receive secrets; update it in Settings > Remote hosts.": 1,
+        "m33SerializeExecutionRoutingSettingsERK24ExecutionRoutingSettings": 2,
+        "m9ParseExecutionRoutingSettingsERKN8nlohmann16json_abi_v3_11_310basic_jsonINSt3__13": 1,
         "o9ParseExecutionRoutingSettingsERKN8nlohmann16json_abi_v3_11_310basic_jsonINSt3__13": 1,
         "ollRemoteHostRecoveryERNS_8AppStateE": 1,
         "onRoutingService19RestoreReservationsERKNSt3__16vectorINS_26ExecutionRoutingAssignmentENS1_9allocatorIS3_EEEE": 1,
