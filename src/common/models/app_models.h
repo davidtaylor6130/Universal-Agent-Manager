@@ -17,6 +17,7 @@
 #include "common/provider/runtime/provider_build_config.h"
 #include "common/utils/uuid.h"
 #include "common/models/revisioned_vector.h"
+#include "common/security/agent_command_limits.h"
 #include "common/security/command_rules.h"
 
 // Inert authored-input provenance. Never delivery, replay, cancellation or ownership authority.
@@ -560,6 +561,8 @@ struct AgentRun
 	std::string execution_capability;
 	std::string task;
 	std::string effective_workspace_access;
+	/// Command limits of every caller above this run, captured at delegation; the run's own file adds its own.
+	std::vector<uam::agent_command_limits::Limits> caller_command_limits;
 	std::string status;
 	int depth = 1;
 	int expected_turn_serial = 0;
@@ -873,6 +876,9 @@ struct ChatSession
 	// Only the backend preference is persisted with the chat.
 	/// <summary>Launch-only policy snapshot; global consent is persisted in AppSettings.</summary>
 	bool computer_use_globally_enabled = true;
+	/// <summary>Launch-only: the launched agent has command limits, so provider settings that run commands without
+	/// asking UAM are left out and Computer Use is not attached. Never persisted.</summary>
+	bool launch_command_ceiling = false;
 	bool computer_use_enabled = false;
 	std::string computer_use_backend = "auto";
 	std::string computer_use_target_kind = "window";

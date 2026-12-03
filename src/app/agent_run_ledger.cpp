@@ -3,6 +3,7 @@
 #include "common/chat/chat_ids.h"
 #include "common/provider/excluded_provider_data.h"
 #include "common/config/approval_modes.h"
+#include "common/security/agent_command_limits.h"
 #include "common/security/command_safety.h"
 #include "common/paths/path_utils.h"
 #include "common/platform/platform_services.h"
@@ -585,6 +586,31 @@ namespace uam
 			run.execution_capability = JsonString(value, "executionCapability");
 			run.task = JsonString(value, "task");
 			run.effective_workspace_access = JsonString(value, "effectiveWorkspaceAccess");
+			if (const auto limits = value.find("callerCommandLimits"); limits != value.end())
+			{
+				// A run inherits its callers' command limits; anything unreadable rejects the run rather than dropping them.
+				if (!limits->is_array() || limits->empty() || limits->size() > agent_command_limits::kMaxLayers) throw std::invalid_argument("caller command limits");
+				for (const nlohmann::json& layer : *limits)
+				{
+					if (!layer.is_object()) throw std::invalid_argument("caller command limit layer");
+					agent_command_limits::Limits parsed;
+					for (const bool allow : {true, false})
+					{
+						const auto list = layer.find(allow ? "allow" : "deny");
+						if (list == layer.end()) continue;
+						std::vector<std::string>& target = allow ? parsed.allow : parsed.deny;
+						if (!list->is_array()) throw std::invalid_argument("caller command limit list");
+						for (const nlohmann::json& pattern : *list)
+						{
+							if (!pattern.is_string()) throw std::invalid_argument("caller command limit pattern");
+							target.push_back(pattern.get<std::string>());
+						}
+						if (!agent_command_limits::ListError(target, allow).empty()) throw std::invalid_argument("caller command limit pattern");
+					}
+					if (parsed.Empty()) throw std::invalid_argument("caller command limit layer");
+					run.caller_command_limits.push_back(std::move(parsed));
+				}
+			}
 			run.status = JsonString(value, "status");
 			run.depth = value["depth"].get<int>();
 			run.expected_turn_serial = value["expectedTurnSerial"].get<int>();
@@ -645,6 +671,17 @@ namespace uam
 			        {"resultExcerpt", run.result_excerpt}, {"diagnosticCode", run.diagnostic_code},
 			        {"diagnostic", run.diagnostic}};
 			if (run.reasoning_effort_override) value["reasoningEffortOverride"] = *run.reasoning_effort_override;
+			if (!run.caller_command_limits.empty())
+			{
+				nlohmann::json& layers = value["callerCommandLimits"] = nlohmann::json::array();
+				for (const agent_command_limits::Limits& layer : run.caller_command_limits)
+				{
+					nlohmann::json entry = nlohmann::json::object();
+					if (!layer.allow.empty()) entry["allow"] = layer.allow;
+					if (!layer.deny.empty()) entry["deny"] = layer.deny;
+					layers.push_back(std::move(entry));
+				}
+			}
 			if (run.managed_continuation) value["managedContinuation"] = ManagedRunContinuationToJson(*run.managed_continuation);
 			return value;
 		}

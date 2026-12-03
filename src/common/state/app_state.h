@@ -898,6 +898,11 @@ namespace uam
 		std::string active_uam_agent_workspace_access = "write";
 		std::string active_uam_agent_instructions;
 		std::string active_uam_agent_execution_capability = "uam-prompt-injected";
+		/// Runtime-only: the bound agent's own command limits plus those its callers passed down; checked before any
+		/// rule, review or automatic approval. An unreadable captured definition is one layer refusing every command.
+		std::vector<uam::agent_command_limits::Limits> active_uam_agent_command_limits;
+		/// Runtime-only: the running process was launched without provider settings that run commands unasked.
+		bool launch_command_ceiling = false;
 		std::filesystem::path active_uam_agent_adapter_directory;
 		std::string managed_agent_run_id;
 		std::unique_ptr<std::jthread> uam_control_relay;

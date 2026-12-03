@@ -268,7 +268,8 @@ std::vector<std::string> ClaudeCliProviderRuntime::BuildStructuredLaunchArgv(con
 	uam::provider_runtime_internal::AppendTrimmedOptionValue(argv, "--resume", chat.native_session_id);
 	uam::computer_use::AppendClaudeMcpLaunchArguments(argv, chat);
 	// User, project and local settings (allow rules, hooks, plugins) and unlisted MCP servers can pre-approve
-	// tools without asking UAM; a read ceiling loads none of them. Local auth keys return in PrepareStructuredLaunch.
+	// tools without asking UAM; a read ceiling loads none of them. Local auth keys and restrictive deny/ask
+	// rules return in PrepareStructuredLaunch.
 	if (uam::provider_runtime_internal::LaunchHasReadCeiling(chat))
 		uam::provider_runtime_internal::AppendLiteralArgs(argv, {"--setting-sources", "", "--strict-mcp-config"});
 	return argv;

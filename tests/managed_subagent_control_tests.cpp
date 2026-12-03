@@ -750,13 +750,22 @@ UAM_TEST(ManagedSubagentFreshExplicitStopReplacesStaleReceiptAndRejectsPendingDe
 		fs::create_directories(agents);
 		UAM_ASSERT(uam::io::WriteTextFile(agents / "child.md",
 		    "---\nversion: 1\nname: child\ndescription: Child\nmode: subagent\nworkspaceAccess: read\nskills: []\ndelegates: []\n---\nInspect.\n"));
+		UAM_ASSERT(uam::io::WriteTextFile(agents / "worker.md",
+		    "---\nversion: 1\nname: worker\ndescription: Parent\nmode: subagent\nworkspaceAccess: read\nskills: []\ndelegates: [child]\n---\nCoordinate.\n"));
 		fixture.app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
 		fixture.app.chats.front().provider_id = "codex-cli";
 		fixture.app.chats.front().workspace_directory = workspace.string();
 		fixture.app.chats.front().created_at = "1970-01-01 00:00:00";
 		const auto parent = fixture.Add("root", {}, "running");
-		fixture.app.agent_runs.front().delegates_snapshot = {"child"};
-		UAM_ASSERT(uam::AgentRunLedger::Save(fixture.app.data_root, fixture.app.agent_runs.front()));
+		const auto catalog = uam::AgentDefinitionService::Load(fixture.app.data_root, workspace);
+		const auto worker = std::ranges::find(catalog.definitions, std::string("worker"), &uam::AgentDefinition::id);
+		UAM_ASSERT(worker != catalog.definitions.end());
+		auto& saved_parent = fixture.app.agent_runs.front();
+		saved_parent.definition_hash = worker->definition_hash;
+		saved_parent.definition_snapshot = worker->markdown_snapshot;
+		saved_parent.definition_instructions = worker->instructions;
+		saved_parent.delegates_snapshot = worker->delegates;
+		UAM_ASSERT(uam::AgentRunLedger::Save(fixture.app.data_root, saved_parent));
 		// Establish that the real Enqueue route admits this saved delegate before Stop.
 		std::string child, error;
 		UAM_ASSERT(uam::AgentRunScheduler::Enqueue(fixture.app, "root", parent, "child", "Inspect.", &child, &error, "codex-cli"));

@@ -145,7 +145,7 @@ bool PrepareAcpSessionForCliTerminalLaunch(AppState& app, ChatSession& chat, std
 			return false;
 		}
 		if (!AgentDefinitionService::ValidateCapturedRuntimePolicy(run->agent_id, run->definition_snapshot,
-		        provider.id, "terminal", error_out)) return false;
+		        provider.id, "terminal", error_out, !run->caller_command_limits.empty())) return false;
 	}
 	if (!provider_availability::IsEnabled(app.settings, provider.id, chat.execution_host_id))
 	{

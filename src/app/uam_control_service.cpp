@@ -517,6 +517,18 @@ namespace uam
 			return method == "agent_delegate" || method == "agent_cancel" || method == "goal_create" || method == "chat_create";
 		}
 
+		/// <summary>Whether the capability's session runs an agent with command limits (an unknown session counts as limited).</summary>
+		bool CommandLimitedAgent(const AppState& app, const UamControlCapability& capability)
+		{
+			for (const auto& session : app.acp_sessions)
+				if (session != nullptr && session->uam_control_capability_id == capability.id)
+					return !session->active_uam_agent_command_limits.empty();
+			for (const auto& terminal : app.cli_terminals)
+				if (terminal != nullptr && terminal->uam_control_session != nullptr && terminal->uam_control_session->uam_control_capability_id == capability.id)
+					return !terminal->uam_control_session->active_uam_agent_command_limits.empty();
+			return true;
+		}
+
 		/// <summary>The caller's read ceiling: a Plan or read agent, a goal reviewer, or a capability with no live session.</summary>
 		bool ReadOnlyAgent(const AppState& app, const UamControlCapability& capability)
 		{
@@ -2412,6 +2424,9 @@ namespace uam
 			}
 			if (method != "agent_delegate" && ReadOnlyAgent(app, *capability) && (IsMutation(method) || method == "computer_use_request" || method == "secret_request"))
 				return reject("This UAM agent has read-only access. Mutation tools are unavailable.");
+			// Computer Use could type commands into another app, outside the agent file's command limits.
+			if (method == "computer_use_request" && CommandLimitedAgent(app, *capability))
+				return reject("This UAM agent has command limits, so Computer Use is unavailable.");
 			if (!capability->seen_request_ids.insert(request_id).second)
 				return reject("Control request replay was rejected.");
 			capability->seen_request_order.push_back(request_id);
@@ -2772,7 +2787,7 @@ namespace uam
 			if (read_only || subagent || chat.imported_read_only || !chat.temporary_parent_chat_id.empty() ||
 			    !chat.goal_owner_chat_id.empty() || !chat.created_by_chat_id.empty())
 				hidden.push_back("chat_create");
-			if (read_only || !UAM_ENABLE_COMPUTER_USE || !(chat.execution_host_id.empty() || chat.execution_host_id == uam::execution_hosts::kLocalHostId))
+			if (read_only || !session.active_uam_agent_command_limits.empty() || !UAM_ENABLE_COMPUTER_USE || !(chat.execution_host_id.empty() || chat.execution_host_id == uam::execution_hosts::kLocalHostId))
 				hidden.push_back("computer_use_request");
 			// Recall reads nothing for a chat not on this computer (MemoryService::RecallRoots), so memory_search could never answer there.
 			if (chat.execution_host_id != uam::execution_hosts::kLocalHostId) hidden.push_back("memory_search");
