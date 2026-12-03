@@ -188,6 +188,13 @@ bool TryAutoApprovePendingPermission(AppState& app, AcpSessionState& session, co
 void QueueAcpPermission(AppState& app, AcpSessionState& session, ChatSession& chat, AcpPendingPermissionState pending);
 void AdvanceAcpPermissionQueue(AppState& app, AcpSessionState& session, const ChatSession& chat, std::string* error_out = nullptr);
 bool PollPermissionReviewTasks(AppState& app);
+/// <summary>Starts UAM's isolated text-only reviewer for one request that did not come from a provider permission
+/// prompt (a UAM tool call). False, with the reason, when no review can run: AI review off, unreadable or
+/// sensitive input, or no available reviewer. The worker honours its stop token and the usual 20-second limit.</summary>
+bool StartIsolatedPermissionReview(AppState& app, const AcpPendingPermissionState& request, std::shared_ptr<AsyncProcessTaskState>& state,
+                                   std::unique_ptr<std::jthread>& worker, std::string* reason_out = nullptr);
+/// <summary>The verdict of a finished isolated review, or nothing when it failed, timed out or gave no valid answer.</summary>
+std::optional<PermissionReviewDecision> IsolatedPermissionReviewDecision(const AsyncProcessTaskState& state);
 void StopPermissionReviewTasks(AppState& app, std::string_view chat_id = {}, std::string_view request_id_json = {});
 void CancelPendingAcpPermissions(AcpSessionState& session, std::string* error_out = nullptr);
 void AppendIgnoredRequestDuringCancelDiagnostic(AcpSessionState& session, const nlohmann::json& message, const char* reason, const char* diagnostic_message);

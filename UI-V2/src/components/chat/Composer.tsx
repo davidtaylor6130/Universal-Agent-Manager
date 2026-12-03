@@ -37,7 +37,7 @@ export type DictationState = 'idle' | 'starting' | 'listening' | 'stopping'
 export const PERMISSION_MODES = [
   { id: 'default', name: 'Default', description: 'Ask before commands and file changes.' },
   { id: 'acceptEdits', name: 'Accept edits', description: 'Automatically approve workspace file edits.' },
-  { id: 'yolo', name: 'YOLO', description: 'Automatically approve every permission request.' },
+  { id: 'yolo', name: 'YOLO', description: 'Automatically approve commands and file changes.' },
   { id: 'aiReview', name: 'AI review', description: 'Ask a configured isolated reviewer; failures and uncertainty come back to you.' },
 ] as const
 

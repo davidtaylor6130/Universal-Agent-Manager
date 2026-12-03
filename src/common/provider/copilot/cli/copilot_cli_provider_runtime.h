@@ -27,6 +27,8 @@ class CopilotCliProviderRuntime final : public IProviderRuntime
 	std::vector<std::string> BuildWorkerArgv(const ProviderProfile& profile, const AppSettings& settings, std::string_view prompt, std::string_view model_id) const override;
 	std::vector<std::string> BuildStructuredLaunchArgv(const ProviderProfile& profile, const ChatSession& chat) const override;
 	std::vector<std::pair<std::string, std::string>> BuildStructuredLaunchEnvironment(const ProviderProfile& profile, const ChatSession& chat) const override;
+	void PreApproveUamControlTools(std::vector<std::string>& argv, std::vector<std::pair<std::string, std::string>>& environment,
+	    const std::filesystem::path& private_directory, bool remote) const override;
 
 	const char* AcpProtocolKind() const override { return "copilot-sdk"; }
 	bool SupportsSavedImageRetry(const uam::AcpSessionState& session) const override;

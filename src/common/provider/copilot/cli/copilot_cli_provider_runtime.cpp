@@ -594,6 +594,13 @@ std::vector<std::string> CopilotCliProviderRuntime::BuildStructuredLaunchArgv(co
 	return argv;
 }
 
+void CopilotCliProviderRuntime::PreApproveUamControlTools(std::vector<std::string>& argv, std::vector<std::pair<std::string, std::string>>&,
+    const std::filesystem::path&, bool) const
+{
+	// A server name alone allows all of its tools. Read-ceiling --deny-tool rules name no UAM tool, so they still hold.
+	argv.push_back("--allow-tool=uam-control");
+}
+
 std::vector<std::pair<std::string, std::string>> CopilotCliProviderRuntime::BuildStructuredLaunchEnvironment(const ProviderProfile&, const ChatSession&) const
 {
 	// An inherited COPILOT_ALLOW_ALL would approve every tool before UAM is asked.
