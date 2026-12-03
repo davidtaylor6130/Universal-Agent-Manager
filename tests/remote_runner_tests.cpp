@@ -631,10 +631,15 @@ UAM_TEST(RemoteMcpShimBoundsIdleChannelPolling)
 	    shim, temp.root,
 	    {service.ResolveCurrentExecutablePath().string(), "--uam-test-mcp-lost-ack"},
 	    &error));
+	const auto startup_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+	while (ReadFile(log).empty() && std::chrono::steady_clock::now() < startup_deadline)
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	const bool polling_started = !ReadFile(log).empty();
+	// The polling budget starts after the child process and its bridge are ready.
 	std::this_thread::sleep_for(std::chrono::milliseconds(250));
 	service.StopStdioProcess(shim, true);
 	const std::string polls = ReadFile(log);
-	UAM_ASSERT(!polls.empty());
+	UAM_ASSERT(polling_started);
 	UAM_ASSERT(std::count(polls.begin(), polls.end(), '\n') <= 10);
 #endif
 }
