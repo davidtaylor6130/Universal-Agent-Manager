@@ -4224,8 +4224,13 @@ For desktop observation and input, use only the provider's built-in controller; 
 			BindQueuedAgentForLaunch(app, chat, session, queued);
 		const bool owned_direct_wait = !session.queue_held && std::ranges::any_of(session.queued_user_prompts,
 		    [](const AcpQueuedUserPromptState& prompt) { return prompt.direct_admission; });
+		// The resuming agent-prepared input is this Send itself, not work ahead of it: counting it made an idle
+		// Send a visible queue entry whenever it took the receipt route (such as a pending repository baseline).
+		// A held queue or an earlier queued message still puts this Send behind the queue.
+		const bool own_resuming_input = session.pending_agent_input && session.pending_agent_input->resuming &&
+		    !session.queue_held && session.queued_user_prompts.empty();
 		const bool active_provider_turn = session.prompt_request_id != 0 || session.processing || session.claude_self_started_turn ||
-		    !session.queued_prompt.empty() || AcpSessionIsWaitingForInput(session) || session.pending_agent_input ||
+		    !session.queued_prompt.empty() || AcpSessionIsWaitingForInput(session) || (session.pending_agent_input && !own_resuming_input) ||
 		    session.pending_prompt_delivery || session.pending_local_session_receipt ||
 		    (owned_direct_wait && (session.pending_local_launch || session.worktree_launch_pending || session.reconnect_pending ||
 		        session.remote_stop_pending || session.restart_marker_save_pending)) ||
