@@ -121,6 +121,41 @@ namespace uam
 			return parsed.dump();
 		}
 
+		/// A command-pattern list stored as a one-line JSON array of strings.
+		std::optional<std::vector<std::string>> ParsePatternList(const std::string& raw, bool allow, std::string* error_out)
+		{
+			const nlohmann::json parsed = nlohmann::json::parse(raw, nullptr, false);
+			std::vector<std::string> patterns;
+			if (parsed.is_array())
+				for (const nlohmann::json& item : parsed)
+					if (item.is_string()) patterns.push_back(item.get<std::string>());
+			if (!parsed.is_array() || patterns.size() != parsed.size())
+			{
+				*error_out = std::string(allow ? "allowCommands" : "denyCommands") + ": expected a JSON list of command patterns, such as [\"git status\"].";
+				return std::nullopt;
+			}
+			if (std::string error = agent_command_limits::ListError(patterns, allow); !error.empty())
+			{
+				*error_out = std::move(error);
+				return std::nullopt;
+			}
+			return patterns;
+		}
+
+		std::string PatternListMarkdown(const std::vector<std::string>& patterns)
+		{
+			return nlohmann::json(patterns).dump();
+		}
+
+		/// The frontmatter lines for an agent's command limits (empty when it has none).
+		std::string CommandLimitsMarkdown(const agent_command_limits::Limits& limits)
+		{
+			std::string text;
+			if (!limits.allow.empty()) text += "allowCommands: " + PatternListMarkdown(limits.allow) + "\n";
+			if (!limits.deny.empty()) text += "denyCommands: " + PatternListMarkdown(limits.deny) + "\n";
+			return text;
+		}
+
 		std::optional<std::vector<std::string>> ParseIdList(std::string_view raw)
 		{
 			raw = uam::strings::TrimAsciiView(raw);
@@ -220,7 +255,7 @@ namespace uam
 					return std::nullopt;
 				}
 				const std::string key = uam::strings::Trim(line.substr(0, colon));
-				if (!std::set<std::string>{"version", "name", "description", "mode", "workspaceAccess", "maxWorkspaceAccess", "skills", "delegates", "openCodePermission"}.contains(key) ||
+				if (!std::set<std::string>{"version", "name", "description", "mode", "workspaceAccess", "maxWorkspaceAccess", "skills", "delegates", "openCodePermission", "allowCommands", "denyCommands"}.contains(key) ||
 				    !fields.emplace(key, uam::strings::Trim(line.substr(colon + 1))).second)
 				{
 					*error_out = "Agent frontmatter contains an unknown or duplicate field: " + key;
@@ -267,6 +302,14 @@ namespace uam
 					return std::nullopt;
 				}
 				result.open_code_permission_json = *policy;
+			}
+			for (const bool allow : {true, false})
+			{
+				const char* key = allow ? "allowCommands" : "denyCommands";
+				if (!fields.contains(key)) continue;
+				const std::optional<std::vector<std::string>> patterns = ParsePatternList(fields[key], allow, error_out);
+				if (!patterns) return std::nullopt;
+				(allow ? result.command_limits.allow : result.command_limits.deny) = *patterns;
 			}
 			result.skills = *skills;
 			result.delegates = *delegates;
@@ -708,6 +751,13 @@ namespace uam
 			    !CapturedOpenCodePermission(id, previous, previous_policy, &policy_error) ||
 			    (!previous_policy.empty() && !provider_agent_import::PoliciesEquivalent(previous_policy, policy)))
 				return fail("permission: replacement cannot remove or change an existing provider-bound permission policy.");
+			// Command limits are a ceiling too: a replacement keeps them exactly or is refused.
+			std::string previous_error;
+			const std::optional<AgentDefinition> stored = ParseMarkdown(target, request.workspace_scope, previous, &previous_error);
+			const bool stored_limits = stored ? !stored->command_limits.Empty()
+			                                  : previous.find("\nallowCommands:") != std::string::npos || previous.find("\ndenyCommands:") != std::string::npos;
+			if (stored_limits && (!stored || stored->command_limits != preview.command_limits))
+				return fail("allowCommands/denyCommands: replacement cannot remove or change the existing agent's command limits.");
 		}
 
 		const std::string markdown = "---\nversion: 1\nname: " + id + "\ndescription: \"" +
@@ -715,7 +765,8 @@ namespace uam
 		                             "\nworkspaceAccess: " + request.workspace_access +
 		                             (preview.max_workspace_access == "read" ? "\nmaxWorkspaceAccess: read" : "") + "\nskills: " +
 		                             IdListMarkdown(request.skills) + "\ndelegates: []\n" +
-		                             (policy.empty() ? "" : "openCodePermission: " + policy + "\n") + "---\n" +
+		                             (policy.empty() ? "" : "openCodePermission: " + policy + "\n") +
+		                             CommandLimitsMarkdown(preview.command_limits) + "---\n" +
 		                             preview.instructions + "\n";
 		std::string parse_error;
 		const auto imported = ParseMarkdown(target, request.workspace_scope, markdown, &parse_error);
@@ -741,10 +792,19 @@ namespace uam
 		if (uam::paths::PathExistsNoThrow(target) && !uam::io::TryReadTextFile(target, previous)) return fail("The existing agent could not be read.");
 		std::string permission = agent.open_code_permission_json;
 		std::string ceiling;
+		// Settings edits never change command limits: a saved file keeps its own, and only a new file takes the given ones.
+		agent_command_limits::Limits command_limits = agent.command_limits;
 		if (!previous.empty())
 		{
 			std::string ceiling_error;
-			if (const auto stored = ParseMarkdown(target, false, previous, &ceiling_error)) ceiling = stored->max_workspace_access;
+			if (const auto stored = ParseMarkdown(target, false, previous, &ceiling_error))
+			{
+				ceiling = stored->max_workspace_access;
+				command_limits = stored->command_limits;
+			}
+			// An unreadable stored file keeps its recorded command limits rather than dropping them: refuse the edit.
+			else if (previous.find("\nallowCommands:") != std::string::npos || previous.find("\ndenyCommands:") != std::string::npos)
+				return fail("This agent's file has command limits that could not be read; fix the file before editing it here.");
 			// An unreadable stored file still keeps a recorded read-only limit rather than dropping it.
 			else if (previous.find("\nmaxWorkspaceAccess:") != std::string::npos) ceiling = "read";
 			if (ceiling == "read" && agent.workspace_access != "read")
@@ -770,7 +830,8 @@ namespace uam
 		                             "\"\nmode: " + agent.mode + "\nworkspaceAccess: " + agent.workspace_access +
 		                             (ceiling == "read" ? "\nmaxWorkspaceAccess: read" : "") +
 		                             "\nskills: " + IdListMarkdown(agent.skills) + "\ndelegates: " + IdListMarkdown(agent.delegates) +
-		                             "\n" + (permission.empty() ? "" : "openCodePermission: " + permission + "\n") + "---\n" + uam::strings::Trim(agent.instructions) + "\n";
+		                             "\n" + (permission.empty() ? "" : "openCodePermission: " + permission + "\n") +
+		                             CommandLimitsMarkdown(command_limits) + "---\n" + uam::strings::Trim(agent.instructions) + "\n";
 		std::string validation_error;
 		if (!ParseMarkdown(target, false, markdown, &validation_error)) return fail(uam::strings::NonEmptyOrFallback(validation_error, "The agent is invalid."));
 		if (!uam::io::WriteTextFile(target, markdown)) return fail("The agent could not be written.");
@@ -862,10 +923,79 @@ namespace uam
 		return true;
 	}
 
+	bool AgentDefinitionService::CapturedCommandLimits(const std::string& agent_id, const std::string& snapshot,
+	                                                   agent_command_limits::Limits& limits, bool* writable_snapshot)
+	{
+		limits = {};
+		if (writable_snapshot) *writable_snapshot = false;
+		if (snapshot.empty()) return true;
+		for (const bool legacy_v1 : {false, true})
+		{
+			if (const auto builtin = BuiltInPrimary(agent_id, legacy_v1); builtin && snapshot == builtin->markdown_snapshot)
+			{
+				if (writable_snapshot) *writable_snapshot = builtin->workspace_access == "write";
+				return true;
+			}
+		}
+		std::string error;
+		const std::optional<AgentDefinition> definition = ValidId(agent_id) && snapshot.size() <= kMaxDefinitionBytes && !HasDisallowedControl(snapshot)
+		    ? ParseMarkdown(std::filesystem::path(agent_id + ".md"), false, snapshot, &error) : std::nullopt;
+		if (!definition)
+		{
+			// Unreadable: the caller refuses every command rather than guessing the file had no limits.
+			limits.deny = {"**"};
+			return false;
+		}
+		limits = definition->command_limits;
+		if (writable_snapshot) *writable_snapshot = definition->workspace_access == "write";
+		return true;
+	}
+
+	std::string AgentDefinitionService::CommandLimitsRouteRefusal(const std::string& provider_id, const std::string& execution_capability,
+	                                                              [[maybe_unused]] bool local_writable_chat)
+	{
+		// Each route must deliver every shell command to UAM as a permission request or disable the shell at launch.
+		if (execution_capability == "terminal")
+			return "CLI View runs commands in the provider's own terminal without asking UAM, so it cannot keep this agent's command limits.";
+		if (execution_capability == "provider-native")
+			return "Provider features replace UAM's agent handling and cannot keep this agent's command limits.";
+		const std::string provider = provider_ids::NormalizeCliProviderAliasOrSelf(provider_id);
+		if (provider == provider_ids::kClaudeCli)
+			return "Claude Code can run shell commands without asking UAM, so it cannot keep this agent's command limits.";
+		if (provider == provider_ids::kOpenCodeCli)
+			return "OpenCode can run shell commands outside UAM's approval path, so it cannot keep this agent's command limits.";
+		if (provider == provider_ids::kGeminiCli)
+			return "Gemini CLI cannot reliably load the shell restrictions this agent needs, so it cannot keep this agent's command limits.";
+		if (provider == provider_ids::kCopilotCli)
+		{
+#if defined(__APPLE__) && defined(__aarch64__)
+			if (local_writable_chat && execution_capability == "copilot-native-agent-plugin")
+				return {}; // The native runtime verifies the running version and policy before accepting input.
+#endif
+			return "Copilot command limits require a writable local Chat on Apple silicon with Copilot CLI 1.0.112.";
+		}
+		if (provider == provider_ids::kCodexCli)
+			return "Codex runs commands inside its sandbox without asking UAM, so it cannot keep this agent's command limits.";
+		if (provider == provider_ids::kAntigravityCli)
+			return "Antigravity answers its own permission prompts, so it cannot keep this agent's command limits.";
+		return "This provider cannot keep this agent's command limits.";
+	}
+
 	bool AgentDefinitionService::ValidateCapturedRuntimePolicy(const std::string& agent_id, const std::string& snapshot,
 	                                                           const std::string& provider_id, const std::string& execution_capability,
-	                                                           std::string* error_out)
+	                                                           std::string* error_out, bool inherited_command_limits, bool local_writable_chat)
 	{
+		agent_command_limits::Limits own_limits;
+		bool writable_snapshot = false;
+		(void)CapturedCommandLimits(agent_id, snapshot, own_limits, &writable_snapshot);
+		if (inherited_command_limits || !own_limits.Empty())
+		{
+			if (std::string refusal = CommandLimitsRouteRefusal(provider_id, execution_capability, writable_snapshot && local_writable_chat); !refusal.empty())
+			{
+				if (error_out != nullptr) *error_out = std::move(refusal);
+				return false;
+			}
+		}
 		std::string permission;
 		if (!CapturedOpenCodePermission(agent_id, snapshot, permission, error_out)) return false;
 		if (permission.empty()) return true;
@@ -923,7 +1053,9 @@ namespace uam
 	                                                   const std::string& instructions,
 	                                                   ProviderAgentRuntimeAdapter* adapter_out,
 	                                                   std::string* error_out,
-	                                                   const std::string* definition_snapshot)
+	                                                   const std::string* definition_snapshot,
+	                                                   bool inherited_command_limits,
+	                                                   bool local_writable_chat)
 	{
 		if (adapter_out == nullptr || data_root.empty() || chat_id.empty() || !ValidId(agent_id) ||
 		    instructions.empty() || instructions.size() > kMaxInstructionsBytes || HasDisallowedControl(instructions))
@@ -935,7 +1067,8 @@ namespace uam
 		adapter.execution_capability = ExecutionCapabilityForProvider(provider_id);
 		std::string captured_permission;
 		if (definition_snapshot != nullptr &&
-		    (!ValidateCapturedRuntimePolicy(agent_id, *definition_snapshot, provider_id, adapter.execution_capability, error_out) ||
+		    (!ValidateCapturedRuntimePolicy(agent_id, *definition_snapshot, provider_id, adapter.execution_capability, error_out,
+		                                    inherited_command_limits, local_writable_chat) ||
 		     !CapturedOpenCodePermission(agent_id, *definition_snapshot, captured_permission, error_out))) return false;
 		if (adapter.execution_capability == "uam-prompt-injected")
 		{

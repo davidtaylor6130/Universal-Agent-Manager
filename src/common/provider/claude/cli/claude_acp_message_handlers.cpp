@@ -396,6 +396,7 @@ namespace uam::acp_detail
 			const nlohmann::json input = JsonObjectValue(request, "input");
 			const std::string tool_name = JsonDiagnosticStringValue(request, "tool_name");
 			const std::string tool_id = JsonDiagnosticStringValueOr(request, "tool_use_id", id);
+			const std::string tool_kind = uam::claude::ToolKind(tool_name, input);
 			if (uam::AcpSessionHasPendingCancel(session))
 			{
 				(void)WriteAcpMessage(session, uam::acp_claude_stream::ControlResponse(id, {{"behavior", "deny"}, {"message", "Turn cancelled."}}));
@@ -410,10 +411,11 @@ namespace uam::acp_detail
 				permission.provider_input_json = input.dump();
 				permission.tool_call_id = tool_id;
 				permission.title = uam::claude::ToolTitle(tool_name, input);
-				permission.kind = uam::claude::ToolKind(tool_name);
+				permission.kind = tool_kind;
 				permission.status = uam::acp_statuses::kPending;
-				permission.content = tool_name == "Bash" ? JsonDiagnosticStringValue(input, "command") : input.dump(2);
-				if (tool_name == "Bash")
+				const bool shell = uam::claude::IsShellTool(tool_name, input);
+				permission.content = shell ? JsonDiagnosticStringValue(input, "command") : input.dump(2);
+				if (shell)
 					if (const nlohmann::json* command = uam::nlohmann_json::FindStringField(input, "command"))
 						permission.execution_command = command->get_ref<const std::string&>();
 				permission.options = {{"allow", "Allow", "allow_once"}, {"deny", "Deny", "reject_once"}};
@@ -422,7 +424,7 @@ namespace uam::acp_detail
 			}
 			AcpToolCallState& tool = UpsertToolCall(session, tool_id);
 			tool.title = uam::claude::ToolTitle(tool_name, input);
-			tool.kind = uam::claude::ToolKind(tool_name);
+			tool.kind = tool_kind;
 			tool.is_sub_agent = tool.kind == "sub-agent";
 			tool.args_json = input.dump();
 			tool.declared_timeout_s = ProviderRuntimeRegistry::ResolveById(session.provider_id).AcpToolDeclaredTimeoutSeconds(tool.kind, input);
@@ -565,8 +567,9 @@ void HandleClaudeAssistantMessage(AppState& app, AcpSessionState& session, ChatS
 
 			AcpToolCallState& tool_call = RestoreToolCallFromChat(session, chat, tool_id);
 			const std::string tool_name = JsonDiagnosticStringValueOr(item, "name", tool_call.kind);
-			tool_call.kind = uam::claude::ToolKind(tool_name);
-			tool_call.title = uam::claude::ToolTitle(tool_name, JsonObjectValue(item, "input"));
+			const nlohmann::json tool_input = JsonObjectValue(item, "input");
+			tool_call.kind = uam::claude::ToolKind(tool_name, tool_input);
+			tool_call.title = uam::claude::ToolTitle(tool_name, tool_input);
 			tool_call.is_sub_agent = tool_call.kind == "sub-agent" || tool_call.is_sub_agent;
 			if (tool_call.status.empty() || uam::acp_statuses::IsActiveStatus(tool_call.status)) tool_call.status = uam::acp_statuses::kRunning;
 			if (const nlohmann::json* input = uam::nlohmann_json::FindField(item, "input"); input != nullptr)

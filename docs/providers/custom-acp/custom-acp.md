@@ -34,7 +34,7 @@ Capabilities follow strictly what the agent reports in `initialize` and `session
 | `resume` | Both | Partial | UAM keeps the chat; the native session continues only when the agent reports `loadSession`. |
 | `reasoning` | None | Not implemented | No reasoning levels are offered for a generic agent. |
 | `fast-mode` | None | Not applicable | Fast mode is a named-provider service tier with no ACP equivalent. |
-| `permissions` | Both | Needs verification | ACP permission requests go through UAM's shared generic ACP permission handling; only the fixture's allow and reject round trip with a test client is tested, not UAM's permission card. |
+| `permissions` | Both | Needs verification | ACP permission requests go through UAM's shared generic ACP permission handling; only the fixture's allow and reject round trip with a test client is tested, not UAM's permission card. Agents with [agent command limits](../permissions/permissions.md#agent-command-limits) are refused, because UAM cannot confirm the agent asks before every command. |
 | `usage` | None | Not implemented | ACP reports no token or cost figures UAM can read. Usage lists the agent with no data; turning the flag on changes the provider count, so usage summaries cached by a build without it are not reused. |
 | `memory` | UAM | Needs verification | This provider offers no text workers, so extraction needs another provider's worker; recall into prompts is untested. |
 | `central-setup` | None | Not implemented | Central launch configuration writes files for named CLIs and is skipped here. |

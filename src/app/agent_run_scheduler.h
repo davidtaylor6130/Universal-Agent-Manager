@@ -125,7 +125,8 @@ namespace uam
 		                    std::string* error_out = nullptr, const std::string& provider_id = {},
 		                    const std::string& model_id = {}, bool additional_read_only_ceiling = false,
 		                    const std::optional<std::string>& reasoning_effort = std::nullopt,
-		                    const std::vector<std::string>* caller_delegates = nullptr);
+		                    const std::vector<std::string>* caller_delegates = nullptr,
+		                    bool user_authored_mention = false);
 		static bool TryEnqueueMention(AppState& app, const std::string& root_chat_id,
 		                              const std::string& text, bool* handled_out,
 		                              std::string* run_id_out = nullptr,

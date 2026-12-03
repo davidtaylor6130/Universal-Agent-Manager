@@ -5383,6 +5383,97 @@ UAM_TEST(InvalidResumeSaveFailurePreservesIdentityAndUndeliveredPrompts)
 	}
 }
 
+UAM_TEST(CopilotCommandLimitsHoldInputUntilNativePolicyAndToolsAreConfirmed)
+{
+	const IProviderRuntime& runtime = ProviderRuntimeRegistry::ResolveById(uam::provider_ids::kCopilotCli);
+	if (!runtime.IsEnabled()) return;
+	for (const std::string_view scenario : {"unknownTool", "mixedPolicy", "unsupportedVersion", "create", "resume"})
+	{
+		const bool confirm = scenario == "create" || scenario == "resume";
+		TempDir temp("uam-copilot-command-policy");
+		uam::AppState app;
+		app.data_root = temp.root;
+		ChatSession chat;
+		chat.id = "copilot-command-policy";
+		chat.provider_id = uam::provider_ids::kCopilotCli;
+		chat.workspace_directory = temp.root.string();
+		const std::string native_id = "6a6f0f3b-1a0b-4a9c-8a01-111111111111";
+		if (scenario != "create") chat.native_session_id = native_id;
+		chat.command_safety_tier = "yolo";
+		app.chats.push_back(chat);
+		auto& saved = app.chats.front();
+		uam::AcpSessionState session;
+		session.chat_id = chat.id;
+		session.provider_id = chat.provider_id;
+		session.protocol_kind = uam::provider_profile_constants::kProtocolCopilotSdk;
+		session.session_id = chat.native_session_id;
+		session.launch_command_ceiling = true;
+		session.active_uam_agent_command_limits = {uam::agent_command_limits::Limits{.deny = {"git push"}}};
+		auto& process = PlatformServicesFactory::Instance().process_service;
+		std::string error, method;
+		UAM_ASSERT(process.StartStdioProcess(session, temp.root, StdioCatArgv(), &error));
+		session.running = session.initialized = true;
+		const auto respond = [&](const std::string& response_method, const nlohmann::json& result)
+		{
+			const int id = session.next_request_id - 1;
+			UAM_ASSERT(session.pending_request_methods.contains(id));
+			UAM_ASSERT_EQ(session.pending_request_methods.at(id), response_method);
+			session.pending_request_methods.erase(id);
+			UAM_ASSERT(runtime.OnAcpHandleResult(app, session, saved, response_method, std::to_string(id), result));
+		};
+		UAM_ASSERT(runtime.OnAcpBuildPrompt(session, 1, "First prompt", saved, method).is_null());
+		UAM_ASSERT(runtime.OnAcpBuildSteer(session, 1, "First prompt", method).is_null());
+		UAM_ASSERT_EQ(runtime.OnAcpPrepareSetup(app, session, saved, temp.root.string(), error), AcpRequestPreflight::Pending);
+		respond("status.get", {{"protocolVersion", 3}, {"version", scenario == "unsupportedVersion" ? "1.0.98" : "1.0.112"}});
+		if (scenario == "unsupportedVersion")
+		{
+			UAM_ASSERT(!session.session_ready);
+			UAM_ASSERT(runtime.OnAcpBuildPrompt(session, 99, "First prompt", saved, method).is_null());
+			process.StopStdioProcess(session, true);
+			process.CloseStdioProcessHandles(session);
+			continue;
+		}
+		UAM_ASSERT_EQ(runtime.OnAcpPrepareSetup(app, session, saved, temp.root.string(), error), AcpRequestPreflight::Ready);
+		const std::string expected_method = scenario == "create" ? "session.create" : "session.resume";
+		const int setup_id = uam::acp_detail::NextAcpRequestId(session, expected_method);
+		const auto setup = runtime.OnAcpBuildSessionSetupRequest(session, setup_id, saved, temp.root.string(), true, method);
+		UAM_ASSERT_EQ(method, expected_method);
+		UAM_ASSERT_EQ(setup["params"]["managedSettings"]["permissions"]["ask"], nlohmann::json::array({"shell"}));
+		UAM_ASSERT_EQ(setup["params"]["enableConfigDiscovery"], nlohmann::json(false));
+		UAM_ASSERT_EQ(setup["params"]["enableFileHooks"], nlohmann::json(false));
+		UAM_ASSERT_EQ(setup["params"]["hookDirectories"], nlohmann::json::array());
+		UAM_ASSERT_EQ(setup["params"]["mcpServers"], nlohmann::json::object());
+		respond(method, {{"sessionId", native_id}});
+		UAM_ASSERT(!session.session_ready);
+		respond("session.tools.initializeAndValidate", nlohmann::json::object());
+		UAM_ASSERT(!session.session_ready);
+		respond("session.tools.getCurrentMetadata",
+		    {{"tools", nlohmann::json::array({{{"name", "bash"}}, {{"name", scenario == "unknownTool" ? "task" : "create"}}})}});
+		UAM_ASSERT(!session.session_ready);
+		if (scenario != "unknownTool")
+		{
+			respond("session.managedSettings.get", {{"source", scenario == "mixedPolicy" ? "mixed" : "client"}, {"clientManaged", true},
+			    {"bypassPermissionsDisabled", true}, {"failClosed", false}, {"managedKeys", nlohmann::json::array({"permissions"})}});
+		}
+		UAM_ASSERT_EQ(session.session_ready, confirm);
+		UAM_ASSERT_EQ(!runtime.OnAcpBuildPrompt(session, 99, "First prompt", saved, method).is_null(), confirm);
+		UAM_ASSERT_EQ(!runtime.OnAcpBuildSteer(session, 99, "First prompt", method).is_null(), confirm);
+		if (confirm)
+		{
+			const nlohmann::json event = scenario == "resume"
+			    ? nlohmann::json{{"type", "session.managed_settings_resolved"}, {"data", {{"source", "mixed"}}}}
+			    : nlohmann::json{{"type", "permission.requested"},
+			        {"data", {{"resolvedByHook", true}, {"permissionRequest", {{"kind", "shell"}}}}}};
+			UAM_ASSERT(runtime.OnAcpHandleMessage(app, session, saved,
+			    {{"method", "session.event"}, {"params", {{"sessionId", native_id}, {"event", event}}}}, nullptr));
+			UAM_ASSERT(runtime.OnAcpBuildPrompt(session, 100, "Later prompt", saved, method).is_null());
+			UAM_ASSERT(runtime.OnAcpBuildSteer(session, 100, "Later prompt", method).is_null());
+		}
+		process.StopStdioProcess(session, true);
+		process.CloseStdioProcessHandles(session);
+	}
+}
+
 UAM_TEST(CopilotInvalidResumeKeepsIdentityAndExplicitNewSessionMcpServers)
 {
 	const IProviderRuntime& runtime = ProviderRuntimeRegistry::ResolveById(uam::provider_ids::kCopilotCli);
@@ -12167,14 +12258,14 @@ UAM_TEST(AcpUamAgentPromptContextRepeatsOnlyWhenDefinitionChanges)
 	uam::AcpSessionState* raw_session = session.get();
 	app.acp_sessions.push_back(std::move(session));
 
-	const auto dispatch_snapshot = [&](const std::string& hash, const std::string& instructions,
-	                                   const std::string& user_text) {
+	const auto dispatch_snapshot = [&](const uam::AgentDefinition& definition, const std::string& user_text) {
 		uam::AcpQueuedUserPromptState queued;
 		queued.text = user_text;
-		queued.uam_agent_id = "build";
-		queued.uam_agent_definition_hash = hash;
-		queued.uam_agent_definition_snapshot = instructions;
-		queued.uam_agent_instructions = instructions;
+		queued.uam_agent_id = definition.id;
+		queued.uam_agent_definition_hash = definition.definition_hash;
+		queued.uam_agent_definition_snapshot = definition.markdown_snapshot;
+		queued.uam_agent_instructions = definition.instructions;
+		queued.uam_agent_workspace_access = definition.workspace_access;
 		queued.uam_agent_execution_capability = "uam-prompt-injected";
 		raw_session->processing = true;
 		raw_session->queued_user_prompts.push_back(std::move(queued));
@@ -12201,28 +12292,28 @@ UAM_TEST(AcpUamAgentPromptContextRepeatsOnlyWhenDefinitionChanges)
 		raw_session->session_ready = false;
 	};
 
-	const std::string first_prompt = dispatch_snapshot(
-	    "agent-hash-1", "UAM_AGENT_CONTEXT_ONE", "First agent prompt");
-	UAM_ASSERT(first_prompt.find("UAM_AGENT_CONTEXT_ONE") != std::string::npos);
+	uam::AgentDefinition previous_build, current_build;
+	UAM_ASSERT(uam::AgentDefinitionService::DecodeCapturedPrimary("build", "builtin:build:v1", previous_build));
+	UAM_ASSERT(uam::AgentDefinitionService::DecodeCapturedPrimary("build", "builtin:build:v2", current_build));
+	UAM_ASSERT(previous_build.definition_hash != current_build.definition_hash);
+	UAM_ASSERT(!previous_build.instructions.empty() && !current_build.instructions.empty());
+	const std::string first_prompt = dispatch_snapshot(previous_build, "First agent prompt");
+	UAM_ASSERT(first_prompt.find(previous_build.instructions) != std::string::npos);
 	UAM_ASSERT(stored_chat.last_prompt_agent_definition_hash.empty());
 
 	send_to_sink();
-	UAM_ASSERT_EQ(stored_chat.last_prompt_agent_definition_hash, std::string("gemini-cli:agent-hash-1"));
-	const std::string unchanged_prompt = dispatch_snapshot(
-	    "agent-hash-1", "UAM_AGENT_CONTEXT_ONE", "Unchanged agent prompt");
-	UAM_ASSERT(unchanged_prompt.find("UAM_AGENT_CONTEXT_ONE") == std::string::npos);
+	UAM_ASSERT_EQ(stored_chat.last_prompt_agent_definition_hash, "gemini-cli:" + previous_build.definition_hash);
+	const std::string unchanged_prompt = dispatch_snapshot(previous_build, "Unchanged agent prompt");
+	UAM_ASSERT(unchanged_prompt.find(previous_build.instructions) == std::string::npos);
 
-	const std::string changed_prompt = dispatch_snapshot(
-	    "agent-hash-2", "UAM_AGENT_CONTEXT_TWO", "Changed agent prompt");
-	UAM_ASSERT(changed_prompt.find("UAM_AGENT_CONTEXT_TWO") != std::string::npos);
-	UAM_ASSERT(changed_prompt.find("UAM_AGENT_CONTEXT_ONE") == std::string::npos);
+	const std::string changed_prompt = dispatch_snapshot(current_build, "Changed agent prompt");
+	UAM_ASSERT_EQ(CountSubstring(changed_prompt, current_build.instructions), std::size_t{1});
 	send_to_sink();
 	AwaitChatSave(app, stored_chat);
 	const std::optional<ChatSession> reloaded = ChatRepository::LoadLocalChat(
 	    app.data_root, stored_chat.id);
 	UAM_ASSERT(reloaded.has_value());
-	UAM_ASSERT_EQ(reloaded->last_prompt_agent_definition_hash,
-	              std::string("gemini-cli:agent-hash-2"));
+	UAM_ASSERT_EQ(reloaded->last_prompt_agent_definition_hash, "gemini-cli:" + current_build.definition_hash);
 	UAM_ASSERT(uam::StopAcpSession(app, stored_chat.id));
 }
 
@@ -19824,7 +19915,8 @@ UAM_TEST(AcpNongenericRestartSettingsRetainRawInputBeforeOwnedRestart)
 
 namespace
 {
-	uam::AgentDefinition SaveLimitedReviewer(const fs::path& data_root, const std::string& instructions)
+	uam::AgentDefinition SaveLimitedReviewer(const fs::path& data_root, const std::string& instructions,
+	                                         const uam::agent_command_limits::Limits& command_limits = {})
 	{
 		uam::AgentDefinition reviewer;
 		reviewer.id = "reviewer";
@@ -19833,6 +19925,7 @@ namespace
 		reviewer.workspace_access = "write";
 		reviewer.delegates = {"plan"};
 		reviewer.instructions = instructions;
+		reviewer.command_limits = command_limits;
 		std::string error;
 		UAM_ASSERT(uam::AgentDefinitionService::SaveGlobalAgent(data_root, reviewer, &error));
 		const uam::AgentDefinitionCatalog catalog = uam::AgentDefinitionService::Load(data_root, {});
@@ -20010,7 +20103,8 @@ UAM_TEST(AcpSshSessionRestartsWhenItsLaunchedCustomAgentDiffersOrIsUnknown)
 UAM_TEST(AcpRemoteLaunchAgentPolicyReloadsTheOwnedAgentInsteadOfTheCurrentSelection)
 {
 	TempDir temp("uam-remote-agent-policy");
-	const auto reviewer = SaveLimitedReviewer(temp.root, "Review the release.");
+	uam::AppState app;
+	const auto reviewer = SaveLimitedReviewer(temp.root, "Review the release.", {.deny = {"git push"}});
 	ChatSession chat;
 	chat.id = "private-remote-agent";
 	chat.provider_id = "claude-cli";
@@ -20028,29 +20122,63 @@ UAM_TEST(AcpRemoteLaunchAgentPolicyReloadsTheOwnedAgentInsteadOfTheCurrentSelect
 	UAM_ASSERT(saved && saved->remote_launch_agent_policy == chat.remote_launch_agent_policy);
 
 	uam::AcpSessionState restored;
-	UAM_ASSERT(uam::acp_detail::RestoreRemoteLaunchAgentPolicy(restored, *saved));
+	UAM_ASSERT(uam::acp_detail::RestoreRemoteLaunchAgentPolicy(app, restored, *saved));
 	UAM_ASSERT_EQ(restored.launch_uam_agent_id, reviewer.id);
 	UAM_ASSERT_EQ(restored.launch_uam_agent_definition_hash, reviewer.definition_hash);
 	UAM_ASSERT_EQ(restored.active_uam_agent_workspace_access, std::string("read"));
 	UAM_ASSERT_EQ(restored.active_uam_agent_delegates, reviewer.delegates);
+	UAM_ASSERT_EQ(restored.active_uam_agent_command_limits,
+	    std::vector<uam::agent_command_limits::Limits>{reviewer.command_limits});
 
 	saved->remote_process_control_token = "different-process";
 	uam::AcpSessionState rejected;
-	UAM_ASSERT(!uam::acp_detail::RestoreRemoteLaunchAgentPolicy(rejected, *saved));
+	UAM_ASSERT(!uam::acp_detail::RestoreRemoteLaunchAgentPolicy(app, rejected, *saved));
 	UAM_ASSERT(rejected.launch_uam_agent_id.empty());
 
 	chat.remote_launch_agent_policy = uam::AcpRemoteLaunchAgentPolicy{
 	    .process_control_token = chat.remote_process_control_token, .agent_id = "build", .workspace_access = "write"};
 	UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat));
 	const auto built_in = ChatRepository::LoadLocalChat(temp.root, chat.id);
-	UAM_ASSERT(built_in && uam::acp_detail::RestoreRemoteLaunchAgentPolicy(restored, *built_in));
+	UAM_ASSERT(built_in && uam::acp_detail::RestoreRemoteLaunchAgentPolicy(app, restored, *built_in));
 	UAM_ASSERT_EQ(restored.launch_uam_agent_id, std::string("build"));
 	UAM_ASSERT(restored.active_uam_agent_delegates.empty() && restored.active_uam_agent_skills.empty());
+	UAM_ASSERT(restored.active_uam_agent_command_limits.empty());
+}
+
+UAM_TEST(AcpRemoteManagedReattachRestoresOwnAndInheritedCommandLimits)
+{
+	uam::AppState app;
+	ChatSession chat;
+	chat.id = "remote-managed-child";
+	chat.agent_run_id = "retained-run";
+	chat.remote_process_exists = true;
+	AgentRun run;
+	run.id = chat.agent_run_id;
+	run.transcript_chat_id = chat.id;
+	run.agent_id = "worker";
+	run.definition_snapshot =
+	    "---\nversion: 1\nname: worker\ndescription: Inspect files\nmode: both\nworkspaceAccess: write\n"
+	    "denyCommands: [\"git push\"]\n---\nInspect files.\n";
+	const uam::agent_command_limits::Limits own{.deny = {"git push"}};
+	const uam::agent_command_limits::Limits inherited{.allow = {"git **"}};
+	run.caller_command_limits = {inherited};
+	app.agent_runs.push_back(std::move(run));
+	uam::AcpSessionState session;
+	UAM_ASSERT(uam::acp_detail::RestoreRemoteLaunchAgentPolicy(app, session, chat));
+	UAM_ASSERT_EQ(session.active_uam_agent_command_limits,
+	    (std::vector<uam::agent_command_limits::Limits>{own, inherited}));
+
+	app.agent_runs.front().transcript_chat_id = "different-chat";
+	UAM_ASSERT(!uam::acp_detail::RestoreRemoteLaunchAgentPolicy(app, session, chat));
+	const uam::agent_command_limits::Limits deny_all{.deny = {"**"}};
+	UAM_ASSERT_EQ(session.active_uam_agent_command_limits,
+	    std::vector<uam::agent_command_limits::Limits>{deny_all});
 }
 
 UAM_TEST(AcpRemoteLaunchAgentPolicyTracksBuiltInTurnsOnTheSameProcess)
 {
 	TempDir temp("uam-remote-builtin-policy");
+	uam::AppState app;
 	ChatSession chat;
 	chat.id = "private-remote-builtin";
 	chat.provider_id = "codex-cli";
@@ -20070,7 +20198,7 @@ UAM_TEST(AcpRemoteLaunchAgentPolicyTracksBuiltInTurnsOnTheSameProcess)
 		UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat));
 		const auto saved = ChatRepository::LoadLocalChat(temp.root, chat.id);
 		uam::AcpSessionState reattached;
-		UAM_ASSERT(saved && uam::acp_detail::RestoreRemoteLaunchAgentPolicy(reattached, *saved));
+		UAM_ASSERT(saved && uam::acp_detail::RestoreRemoteLaunchAgentPolicy(app, reattached, *saved));
 		UAM_ASSERT_EQ(reattached.active_uam_agent_id, agent);
 		UAM_ASSERT_EQ(reattached.active_uam_agent_workspace_access, session.active_uam_agent_workspace_access);
 	}

@@ -6,13 +6,13 @@ An agent selects the instructions, approved skills and execution constraints for
 
 The desktop chat agent pickers also list delegate-only agents, after the chat agents and marked with a Delegate-only badge, so an imported helper is visible; they cannot be chosen as the chat's agent, and the backend refuses them if requested. Build/Plan/native provider modes and custom UAM agents retain their distinct restrictions. Provider-native features keep Build and Plan available. A selected custom agent needs **Prefer UAM** so its instructions and limits apply. Selecting a next-turn agent while work is active must bind that choice to the queued/authored request rather than mutate an already running turn.
 
-CLI View carries a custom agent's captured instructions into the native CLI at startup, through Central Setup when it applies and otherwise through a provider-native instruction route. A provider that cannot take them refuses CLI View for that agent with a one-line message; it never starts the agent without its role.
+CLI View carries a custom agent's captured instructions into the native CLI at startup, through Central Setup when it applies and otherwise through a provider-native instruction route. A provider that cannot take them refuses CLI View for that agent with a one-line message; it never starts the agent without its role. CLI View, the provider-native feature preference and providers that can run commands without asking UAM refuse an agent with [command limits](../settings/central-setup/agents.md#command-limits) the same way.
 
 Built-in Build and Plan support shared UAM delegation under the [agent definition agreement](../settings/central-setup/agents.md#built-in-delegation); native execution and environment restrictions still apply.
 
 ## Custom agent limits
 
-A custom agent's skills and delegates lists are a ceiling in every permission mode, YOLO included; YOLO removes only approval checks and permission rules. They govern UAM's skills and delegation and also the provider's own skill, subagent and workflow tools, so for a custom agent UAM switches those off at launch and approved skills and delegates reach it through UAM. Build and Plan have no lists and keep the provider's own tools.
+A custom agent's skills and delegates lists are a ceiling in every permission mode, YOLO included; YOLO removes only approval checks and permission rules. They govern UAM's skills and delegation and also the provider's own skill, subagent and workflow tools, so for a custom agent UAM switches those off at launch and approved skills and delegates reach it through UAM. The [command-limited Copilot route](../settings/central-setup/agents.md#command-limits) also disables UAM tools, so those sessions cannot request skills or delegate. Build and Plan have no lists and keep the provider's own tools.
 
 | Provider | Chat | CLI View |
 | --- | --- | --- |

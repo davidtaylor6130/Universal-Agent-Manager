@@ -14,7 +14,9 @@
 #include "common/utils/uuid.h"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
+#include <filesystem>
 
 namespace
 {
@@ -23,6 +25,9 @@ using namespace uam::acp_detail;
 using Json = nlohmann::json;
 
 constexpr const char* kState = "managedReadPolicy";
+constexpr const char* kCommandPolicy = "managedCommandPolicy";
+constexpr const char* kCommandPolicyVersion = "1.0.112";
+constexpr std::array<std::string_view, 7> kCommandPolicyTools{"bash", "view", "grep", "glob", "create", "edit", "apply_patch"};
 /// Copilot's skill tool, its subagent tools (task with read_agent, write_agent and list_agents) and its workflow tools.
 constexpr const char* kCustomAgentExcludedTools[] = {"builtin:skill", "builtin:task", "builtin:read_agent", "builtin:write_agent", "builtin:list_agents",
     "builtin:run_dynamic_workflow", "builtin:dynamic_workflows_manage"};
@@ -175,6 +180,63 @@ bool SettingsValid(const Json& result)
 	    std::ranges::any_of(*keys, [](const Json& key) { return key == "permissions"; });
 }
 
+Json* CommandPolicyState(AcpSessionState& session)
+{
+	const auto state = session.copilot_native_state.find(kCommandPolicy);
+	return state != session.copilot_native_state.end() && state->is_object() ? &*state : nullptr;
+}
+
+void RejectCommandPolicy(AppState& app, AcpSessionState& session, ChatSession& chat, Json& state, const std::string& error)
+{
+	state["phase"] = "failed";
+	state["error"] = error;
+	(void)FailAcpSessionSetupWrite(app, session, chat, error);
+	if (session.queued_user_prompts.empty()) InvalidateAcpTransport(app, session, chat, error);
+	else HoldAcpTransportForExplicitRecovery(app, session, chat, error);
+}
+
+bool SendCommandPolicyRequest(AcpSessionState& session, Json& state, const char* method, Json params)
+{
+	const int id = NextAcpRequestId(session, method);
+	state["requestId"] = std::to_string(id);
+	state["deadline"] = GetAppTimeSeconds() + kRequestSeconds;
+	return WriteAcpMessage(session, acp_json_rpc::Request(id, method, std::move(params)));
+}
+
+bool CommandPolicyToolsConfirmed(const Json& result)
+{
+	const auto tools = result.find("tools");
+	if (tools == result.end() || !tools->is_array() || tools->size() > kCommandPolicyTools.size()) return false;
+	bool shell = false;
+	bool write = false;
+	for (const auto& tool : *tools)
+	{
+		const std::string name = Text(tool, "name");
+		const std::string qualified = Text(tool, "namespacedName");
+		if (std::ranges::find(kCommandPolicyTools, name) == kCommandPolicyTools.end() ||
+		    (!qualified.empty() && qualified != "builtin:" + name) ||
+		    !Text(tool, "mcpServerName").empty() || !Text(tool, "mcpToolName").empty())
+			return false;
+		shell = shell || name == "bash";
+		write = write || name == "create" || name == "edit" || name == "apply_patch";
+	}
+	return shell && write;
+}
+
+bool CommandPolicyCanExcludePolicyHooks()
+{
+#if defined(__APPLE__)
+	// Copilot loads administrator policy hooks independently of session discovery.
+	std::error_code error;
+	const std::filesystem::directory_iterator directory("/etc/github-copilot/policy.d", error);
+	if (error == std::errc::no_such_file_or_directory) return true;
+	if (error) return false;
+	return directory == std::filesystem::directory_iterator{};
+#else
+	return true; // Common admission limits this policy to Apple silicon.
+#endif
+}
+
 bool ToolsValid(const Json& result)
 {
 	const auto tools = result.find("tools");
@@ -263,6 +325,38 @@ AcpRequestPreflight PreflightResult(const Json& state, std::string& error)
 AcpRequestPreflight CopilotCliProviderRuntime::OnAcpPrepareSetup(uam::AppState& app, uam::AcpSessionState& session,
     const ChatSession& chat, const std::string& cwd, std::string& error) const
 {
+	if (session.launch_command_ceiling)
+	{
+		if (session.goal_review_turn || session.active_uam_agent_workspace_access != "write" ||
+		    uam::approval_modes::AppApprovalModeOrEmpty(chat.approval_mode) == uam::approval_modes::kPlanApprovalMode)
+		{
+			error = "Copilot has no verified command policy for this read-only turn.";
+			return AcpRequestPreflight::Rejected;
+		}
+		auto* state = CommandPolicyState(session);
+		if (!state)
+		{
+			if (!CommandPolicyCanExcludePolicyHooks())
+			{
+				error = "This Mac has Copilot administrator policies that UAM cannot exclude from the command-limited session.";
+				return AcpRequestPreflight::Rejected;
+			}
+			session.copilot_native_state[kCommandPolicy] = {{"phase", "version"}};
+			state = CommandPolicyState(session);
+			if (!SendCommandPolicyRequest(session, *state, kStatus, Json::object()))
+			{
+				error = "Copilot could not verify its version for this agent's command limits.";
+				state->update({{"phase", "failed"}, {"error", error}});
+				return AcpRequestPreflight::Rejected;
+			}
+		}
+		if (Failed(*state))
+		{
+			error = Text(*state, "error");
+			return AcpRequestPreflight::Rejected;
+		}
+		return Text(*state, "phase") == "readyForSetup" ? AcpRequestPreflight::Ready : AcpRequestPreflight::Pending;
+	}
 	auto* state = State(session);
 	const auto scope = uam::AgentRunScheduler::ManagedReadOnlyNativeScope(app, session, chat);
 	if (!state)
@@ -292,6 +386,30 @@ nlohmann::json CopilotCliProviderRuntime::OnAcpBuildSessionSetupRequest(uam::Acp
 		Json& excluded = request["params"]["excludedTools"];
 		if (!excluded.is_array()) excluded = Json::array();
 		for (const char* tool : kCustomAgentExcludedTools) excluded.push_back(tool);
+	}
+	if (session.launch_command_ceiling)
+	{
+		auto* policy = CommandPolicyState(session);
+		if (!policy || Text(*policy, "phase") != "readyForSetup")
+			return nullptr;
+		auto& params = request["params"];
+		params["managedSettings"] = {{"permissions", {{"disableBypassPermissionsMode", "disable"}, {"ask", Json::array({"shell"})}}}};
+		params["enableConfigDiscovery"] = false;
+		params["enableFileHooks"] = false;
+		params["hookDirectories"] = Json::array();
+		params["mcpServers"] = Json::object();
+		params["availableTools"] = Json::array();
+		for (const auto name : kCommandPolicyTools)
+			params["availableTools"].push_back("builtin:" + std::string(name));
+		auto& excluded = params["excludedTools"];
+		if (!excluded.is_array()) excluded = Json::array();
+		excluded.push_back("mcp:*");
+		excluded.push_back("custom:*");
+		params["toolFilterPrecedence"] = "excluded";
+		(*policy)["phase"] = "setup";
+		(*policy)["requestId"] = std::to_string(request_id);
+		(*policy)["deadline"] = GetAppTimeSeconds() + kRequestSeconds;
+		return request;
 	}
 	auto* state = State(session);
 	if (!state || Failed(*state) || !Flag(*state, "supported")) return request;
@@ -328,9 +446,74 @@ AcpRequestPreflight CopilotCliProviderRuntime::OnAcpPrepareInput(uam::AppState& 
 
 namespace uam::copilot::managed_read
 {
+bool CommandPolicyReady(const AcpSessionState& session)
+{
+	const auto state = session.copilot_native_state.find(kCommandPolicy);
+	return state != session.copilot_native_state.end() && state->is_object() &&
+	    Text(*state, "phase") == "verified" && !session.session_id.empty() && Text(*state, "native") == session.session_id;
+}
+
 bool HandleResult(AppState& app, AcpSessionState& session, ChatSession& chat, const std::string& method,
     const std::string& request_id, const Json& result)
 {
+	if (auto* policy = CommandPolicyState(session); policy && !request_id.empty() && request_id == Text(*policy, "requestId"))
+	{
+		const std::string phase = Text(*policy, "phase");
+		if (policy->at("deadline").get<double>() <= GetAppTimeSeconds())
+		{
+			RejectCommandPolicy(app, session, chat, *policy, "Copilot returned its command policy evidence after the deadline.");
+			return true;
+		}
+		if (phase == "version" && method == kStatus)
+		{
+			if (!IsVerifiedSdkProtocolResult(result) || Text(result, "version") != kCommandPolicyVersion)
+			{
+				RejectCommandPolicy(app, session, chat, *policy, "This agent's command limits require Copilot CLI 1.0.112 (SDK protocol 3).");
+				return true;
+			}
+			(*policy)["phase"] = "readyForSetup";
+			policy->erase("requestId");
+			return true;
+		}
+		if (phase == "setup" && (method == "session.create" || method == "session.resume"))
+		{
+			const std::string native = Text(result, "sessionId");
+			if (uuid::IsCanonicalUuid(native) && (method == "session.create" || native == session.session_id))
+			{
+				(*policy)["phase"] = "initializeTools";
+				(*policy)["native"] = native;
+				(*policy)["setupMethod"] = method;
+				(*policy)["setupId"] = session.session_setup_request_id;
+				if (SendCommandPolicyRequest(session, *policy, kInitializeTools, {{"sessionId", native}}))
+					return true;
+			}
+		}
+		if ((phase == "initializeTools" && method == kInitializeTools && result.is_object()) ||
+		    (phase == "readTools" && method == kTools && CommandPolicyToolsConfirmed(result)))
+		{
+			const bool read_tools = phase == "initializeTools";
+			(*policy)["phase"] = read_tools ? "readTools" : "readback";
+			// Obtain the current policy immediately before marking the session ready.
+			if (SendCommandPolicyRequest(session, *policy, read_tools ? kTools : kSettings,
+			        {{"sessionId", Text(*policy, "native")}}))
+				return true;
+		}
+		if (phase == "readback" && method == kSettings && SettingsValid(result) && Text(result, "source") == "client")
+		{
+			const std::string native = Text(*policy, "native");
+			const std::string setup_method = Text(*policy, "setupMethod");
+			const int setup_id = policy->value("setupId", 0);
+			(*policy)["phase"] = "verified";
+			policy->erase("requestId");
+			// Use the ordinary readiness and persistence path once the native checks finish.
+			const bool handled = CopilotCliProviderRuntime().OnAcpHandleResult(app, session, chat, setup_method, "", {{"sessionId", native}});
+			if (session.session_ready)
+				AgentRunScheduler::InitialNativeResponse(session, setup_method, setup_id);
+			return handled;
+		}
+		RejectCommandPolicy(app, session, chat, *policy, "Copilot did not confirm the verified version, session or managed shell permission for this agent.");
+		return true;
+	}
 	auto* state = State(session);
 	if (!state) return false;
 	if ((method == "session.create" || method == "session.resume") && request_id == Text(*state, "setupId"))
@@ -391,6 +574,13 @@ bool HandleResult(AppState& app, AcpSessionState& session, ChatSession& chat, co
 
 bool HandleError(AppState& app, AcpSessionState& session, ChatSession& chat, const acp_detail::AcpResponseFailureDetails& details)
 {
+	if (auto* policy = CommandPolicyState(session); policy && !details.failure.request_id.empty() &&
+	    details.failure.request_id == Text(*policy, "requestId"))
+	{
+		RejectCommandPolicy(app, session, chat, *policy, strings::NonEmptyOrFallback(details.formatted_error,
+		    "Copilot could not establish the managed shell permission for this agent."));
+		return true;
+	}
 	auto* state = State(session);
 	if (!state) return false;
 	const auto history = (*state)["history"].find(details.failure.request_id);
@@ -402,6 +592,12 @@ bool HandleError(AppState& app, AcpSessionState& session, ChatSession& chat, con
 
 bool Poll(AppState& app, AcpSessionState& session, ChatSession& chat)
 {
+	if (auto* policy = CommandPolicyState(session); policy && !Failed(*policy) &&
+	    !Text(*policy, "requestId").empty() && policy->at("deadline").get<double>() <= GetAppTimeSeconds())
+	{
+		RejectCommandPolicy(app, session, chat, *policy, "Copilot did not confirm the managed shell permission before the deadline.");
+		return true;
+	}
 	auto* state = State(session);
 	return state && Drive(app, session, chat, *state);
 }
@@ -432,6 +628,28 @@ void ObserveEvent(AppState& app, AcpSessionState& session, ChatSession& chat, co
 		Reject(app, session, chat, *state, "Copilot changed the managed native model or session after its current policy observation.");
 	if ((Flag(*state, "beforeReady") || Flag(observations, kSettings)) && type == "session.managed_settings_resolved" && !SettingsValid(*data))
 		Reject(app, session, chat, *state, "Copilot changed or withdrew the current session-local managed restrictions.");
+}
+
+bool ObserveCommandPolicyEvent(AppState& app, AcpSessionState& session, ChatSession& chat, const Json& event)
+{
+	auto* policy = CommandPolicyState(session);
+	if (!policy || Text(*policy, "phase") != "verified") return false;
+	const auto data = event.find("data");
+	if (data == event.end() || !data->is_object()) return false;
+	const auto type = Text(event, "type");
+	if (type == "session.managed_settings_resolved" && (!SettingsValid(*data) || Text(*data, "source") != "client"))
+	{
+		RejectCommandPolicy(app, session, chat, *policy, "Copilot changed or withdrew this agent's managed shell permission.");
+		return true;
+	}
+	const auto request = data->find("permissionRequest");
+	if (type == "permission.requested" && Flag(*data, "resolvedByHook") &&
+	    request != data->end() && Text(*request, "kind") == "shell")
+	{
+		RejectCommandPolicy(app, session, chat, *policy, "Copilot reported that a hook answered a command permission. The session was stopped.");
+		return true;
+	}
+	return false;
 }
 
 void ObserveModel(AppState& app, AcpSessionState& session, const ChatSession& chat, std::string_view model)
