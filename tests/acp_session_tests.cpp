@@ -19913,6 +19913,53 @@ UAM_TEST(AcpNongenericDefaultConfiguredAndIdlessStreamsAdmitWithoutRestart)
 }
 
 #if UAM_ENABLE_RUNTIME_CLAUDE_CLI
+UAM_TEST(AgentPreparedSendStaysVisibleBehindEarlierQueuedInput)
+{
+	RestartQueuedSettingsFixture fixture("claude-cli");
+	auto& app = fixture.app;
+	auto& chat = app.chats.front();
+	auto& session = *fixture.session;
+	app.settings.central_provider_configuration.enabled = true;
+	app.settings.provider_chat_defaults[chat.provider_id].feature_preference = "uam";
+	chat.execution_host_id = session.process_execution_host_id = "local";
+	chat.workspace_directory = fixture.temp.root.string();
+	chat.remote_process_exists = false;
+	chat.remote_process_control_token.clear();
+	session.remote_runner_protocol_version = 0;
+	session.current_model_id = chat.model_id;
+	session.lifecycle_state = "ready";
+	session.queued_user_prompts.pop_back();
+	chat.acp_queued_prompts.pop_back();
+	const auto earlier = session.queued_user_prompts.front();
+	session.claude_live_background_task_ids.insert("private-background-task");
+	// The earlier head needs a restart, which waits for the live task.
+	session.claude_restart_wait_head = earlier.id + ":" + std::to_string(earlier.revision);
+	UAM_ASSERT(ChatRepository::SaveChat(app.data_root, chat));
+
+	const std::string text = "Send after the earlier queued message.";
+	std::string error;
+	UAM_ASSERT(uam::SendAcpPrompt(app, chat.id, text, &error));
+	UAM_ASSERT(session.pending_agent_input);
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+	while (session.pending_agent_input && std::chrono::steady_clock::now() < deadline)
+	{
+		(void)uam::PollAllAcpSessions(app);
+		std::this_thread::yield();
+	}
+	UAM_ASSERT(!session.pending_agent_input);
+	UAM_ASSERT_EQ(session.queued_user_prompts.size(), std::size_t{2});
+	UAM_ASSERT_EQ(session.queued_user_prompts.front().id, earlier.id);
+	const auto& later = session.queued_user_prompts.back();
+	UAM_ASSERT_EQ(later.text, text);
+	UAM_ASSERT(!later.direct_admission);
+	const auto projection = uam_test::SerializeStateInline(app).at("chats").at(0).at("acpSession");
+	const auto& queued = projection.at("queuedPrompts");
+	UAM_ASSERT_EQ(queued.size(), std::size_t{2});
+	UAM_ASSERT_EQ(queued.at(0).at("id"), nlohmann::json(earlier.id));
+	UAM_ASSERT_EQ(queued.at(1).at("id"), nlohmann::json(later.id));
+	UAM_ASSERT(projection.at("unsentDirectPrompts").empty());
+}
+
 // A finished Claude turn whose background Bash task is still live: idle Send and Steer reach the provider
 // beside the task; only a settings restart, which would end the task, waits for it.
 UAM_TEST(AcpClaudeIdleInputWithLiveBackgroundTaskAdmitsWithoutRestart)
