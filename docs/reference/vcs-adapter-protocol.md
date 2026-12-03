@@ -173,4 +173,4 @@ David answered this page's questions on 2026-11-23; each answer is applied above
 | What does approving an adapter cover? | Its executable and its own install folder; any change to either asks again |
 | Do adapters run on SSH workspaces? | Not in version 1; local only, SSH later |
 | The restart rule after a stop | As proposed: restart on the next request; off after three stops in ten minutes until turned back on |
-| Approval for writes | Every write that commits outside the person's computer needs explicit approval, even in YOLO, unless a hidden advanced setting turns that off |
+| Approval for writes | Every write that commits outside the person's computer needs explicit approval by default in modes below YOLO, following the [2026-12-01 decision](../documentation-review.md#yolo-has-no-checks) |

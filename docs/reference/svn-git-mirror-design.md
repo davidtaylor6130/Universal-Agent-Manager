@@ -185,4 +185,4 @@ David answered this note's questions on 2026-11-23; each answer is applied in th
 | Which revision does a new branch copy from? | As #520: ask each time, defaulting to the working copy's revision (which revision that is in this mode is an [interim reading](#publishing-a-new-branch)) |
 | How do several workspaces of one repository share a mirror? | Keyed by repository root URL and UUID, shared by workspaces at their own revisions |
 | A server refuses custom revision properties? | Fall back to a one-line `UAM-Git-Commit` trailer in the log message |
-| Approval for changes outside the computer | Every SVN commit and copy to a URL needs explicit approval, even in YOLO, unless a hidden advanced setting turns that off (whether one approval may cover several commits is an [interim reading](#approval-for-changes-to-svn)) |
+| Approval for changes outside the computer | Every SVN commit and copy to a URL needs explicit approval by default in modes below YOLO, following the [2026-12-01 decision](../documentation-review.md#yolo-has-no-checks) (whether one approval may cover several commits is an [interim reading](#approval-for-changes-to-svn)) |
