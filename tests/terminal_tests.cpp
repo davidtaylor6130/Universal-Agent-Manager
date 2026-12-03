@@ -3319,10 +3319,10 @@ UAM_TEST(CliViewStagesCustomAgentInstructionsForEachProviderOrRefuses)
 		const bool prepared = PrepareCliProviderHandoff(app, chat, host, argv, environment, channel, error);
 		UAM_ASSERT(prepared);
 		UAM_ASSERT(channel.empty());
-		// Staging still works, but OpenCode CLI View and Antigravity cannot hold the agent's skills and subagents
-		// within its lists, so the launch check refuses them before any of this runs.
+		// Staging still works, but Gemini, Antigravity and OpenCode CLI View cannot hold the agent's skills and
+		// subagents within its lists, so the launch check refuses them before any of this runs.
 		const std::string agent_error = uam::ProviderInteractiveAgentError(app, chat, host);
-		UAM_ASSERT_EQ(agent_error.empty(), provider != "opencode-cli" && provider != "antigravity-cli");
+		UAM_ASSERT_EQ(agent_error.empty(), provider != "opencode-cli" && provider != "antigravity-cli" && provider != "gemini-cli");
 		if (provider == "codex-cli")
 		{
 			// Developer instructions in argv; no context folder is staged or registered for cleanup.
@@ -3360,14 +3360,6 @@ UAM_TEST(CliViewStagesCustomAgentInstructionsForEachProviderOrRefuses)
 			UAM_ASSERT(include != argv.end() && std::next(include) != argv.end());
 			UAM_ASSERT_EQ(*std::next(include), uam::paths::Utf8PathString(directory));
 			UAM_ASSERT(uam::io::ReadTextFile(directory / "GEMINI.md").find(marker) != std::string::npos);
-			// The handoff's memory setting and the agent's limits land in one system settings snapshot.
-			const auto settings_path = std::ranges::find(environment, std::string("GEMINI_CLI_SYSTEM_SETTINGS_PATH"), &std::pair<std::string, std::string>::first);
-			UAM_ASSERT(settings_path != environment.end());
-			UAM_ASSERT_EQ(std::ranges::count(environment, std::string("GEMINI_CLI_SYSTEM_SETTINGS_PATH"), &std::pair<std::string, std::string>::first), std::ptrdiff_t{1});
-			const nlohmann::json settings = nlohmann::json::parse(uam::io::ReadTextFile(uam::paths::PathFromUtf8(settings_path->second)));
-			UAM_ASSERT_EQ(settings["context"]["loadMemoryFromIncludeDirectories"], nlohmann::json(true));
-			UAM_ASSERT_EQ(settings["skills"]["enabled"], nlohmann::json(false));
-			UAM_ASSERT_EQ(settings["experimental"]["enableAgents"], nlohmann::json(false));
 		}
 		else if (provider == "antigravity-cli")
 		{
@@ -3461,7 +3453,7 @@ UAM_TEST(CliViewKeepsNativeSkillsAndSubagentsWithinCustomAgentLists)
 	reviewer.instructions = "Review the release.";
 	std::string error;
 	UAM_ASSERT(uam::AgentDefinitionService::SaveGlobalAgent(app.data_root, reviewer, &error));
-	const std::vector<std::string> claude_limits{"--disallowedTools", "Skill", "SlashCommand", "Agent", "Task"};
+	const std::vector<std::string> claude_limits{"--disallowedTools", "Skill", "SlashCommand", "Agent", "Task", "Workflow", "SendMessage", "ListAgents", "RemoteTrigger"};
 	const ExecutionHost local = uam::execution_hosts::LocalHost();
 	for (const std::string provider : {"claude-cli", "codex-cli", "copilot-cli", "gemini-cli", "opencode-cli", "antigravity-cli"})
 	{
@@ -3478,18 +3470,34 @@ UAM_TEST(CliViewKeepsNativeSkillsAndSubagentsWithinCustomAgentLists)
 			UAM_ASSERT_EQ(has(claude_limits), custom && provider == "claude-cli");
 			UAM_ASSERT_EQ(has({"-c", "agents.enabled=false"}) && has({"-c", "skills.include_instructions=false"}) && has({"-c", "features.skill_search=false"}),
 			              custom && provider == "codex-cli");
-			UAM_ASSERT_EQ(has({"--excluded-tools=skill,task,read_agent,write_agent,list_agents"}), custom && provider == "copilot-cli");
+			UAM_ASSERT_EQ(has({"--excluded-tools=skill,task,read_agent,write_agent,list_agents,run_dynamic_workflow,dynamic_workflows_manage"}), custom && provider == "copilot-cli");
 			if (provider != "claude-cli") UAM_ASSERT(std::ranges::find(argv, "--disallowedTools") == argv.end());
-			// OpenCode CLI View runs OpenCode's own agent and Antigravity has no verified switch, so the agent is refused.
+			// OpenCode CLI View runs OpenCode's own agent, and neither Antigravity nor Gemini has a switch that is known to
+			// work, so the agent is refused. Build and Plan still open on all of them.
 			const std::string refusal = uam::ProviderInteractiveAgentError(app, chat, local);
 			if (custom && provider == "opencode-cli")
 				UAM_ASSERT_EQ(refusal, std::string("OpenCode CLI View cannot keep its own skills and subagents within this agent's lists, so UAM will not start the agent there."));
 			else if (custom && provider == "antigravity-cli")
 				UAM_ASSERT_EQ(refusal, std::string("Antigravity CLI View cannot keep its own skills and subagents within this agent's lists, so UAM will not start the agent there."));
+			else if (custom && provider == "gemini-cli")
+				UAM_ASSERT_EQ(refusal, std::string("Gemini CLI View cannot keep its own skills and subagents within this agent's lists, so UAM will not start the agent there."));
 			else
 				UAM_ASSERT(refusal.empty());
+			// The cheap check that runs again just before launch reaches the same answer.
+			UAM_ASSERT_EQ(uam::ProviderInteractiveAgentLimitsError(app, chat, local), refusal);
 		}
 	}
+	// A user's own --available-tools is refused with a custom agent and left alone with Build.
+	for (ProviderProfile& profile : app.provider_profiles)
+		if (profile.id == "copilot-cli") profile.interactive_command += " --available-tools=task";
+	ChatSession copilot;
+	copilot.id = "skills-copilot-available-tools";
+	copilot.provider_id = "copilot-cli";
+	copilot.workspace_directory = temp.root.string();
+	copilot.uam_agent_id = "reviewer";
+	UAM_ASSERT(uam::ProviderInteractiveAgentError(app, copilot, local).starts_with("Remove --available-tools from the Copilot command"));
+	copilot.uam_agent_id = "build";
+	UAM_ASSERT(uam::ProviderInteractiveAgentError(app, copilot, local).empty());
 }
 
 namespace

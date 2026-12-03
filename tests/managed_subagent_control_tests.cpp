@@ -493,10 +493,7 @@ UAM_TEST(ManagedSubagentRestartRequiredEffortInheritanceIsScopedToEffectiveModel
 		{
 			ManagedControlFixture fixture;
 			const auto workspace = fixture.temp.root / "workspace";
-			const auto agents = workspace / ".uam" / "agents";
-			fs::create_directories(agents);
-			UAM_ASSERT(uam::io::WriteTextFile(agents / "worker.md",
-			    "---\nversion: 1\nname: worker\ndescription: Worker\nmode: subagent\nworkspaceAccess: read\nskills: []\ndelegates: []\n---\nInspect.\n"));
+			fs::create_directories(workspace);
 			fixture.app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
 			auto& root = fixture.app.chats.front();
 			root.provider_id = provider;
@@ -506,7 +503,7 @@ UAM_TEST(ManagedSubagentRestartRequiredEffortInheritanceIsScopedToEffectiveModel
 			const auto requested = same_model ? root.model_id : "different-model";
 			const auto parent_model = root.model_id;
 			std::string run_id, error;
-			UAM_ASSERT(uam::AgentRunScheduler::Enqueue(fixture.app, "root", {}, "worker", "Inspect.", &run_id, &error, provider, requested));
+			UAM_ASSERT(uam::AgentRunScheduler::Enqueue(fixture.app, "root", {}, "plan", "Inspect.", &run_id, &error, provider, requested));
 			const auto& transcript = fixture.app.chats.back();
 			UAM_ASSERT_EQ(transcript.model_id, requested);
 			UAM_ASSERT_EQ(transcript.reasoning_effort, provider == "gemini-cli" && !same_model ? std::string{} : std::string("high"));

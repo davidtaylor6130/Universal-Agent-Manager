@@ -59,6 +59,23 @@ namespace uam
 {
 	namespace
 	{
+		/// <summary>Why this provider route cannot keep a custom agent's skills and delegates lists, or empty. Matches the launch
+		/// check, so a run that could never start is refused before it is created.</summary>
+		std::string DelegatedAgentListsRefusal(const AppState& app, const std::string& agent_id, const std::string& provider_id, const std::string& host_id)
+		{
+			if (!AgentDefinitionService::IsCustomAgentId(agent_id)) return {};
+			if (provider_chat_defaults::ForProvider(app.settings, provider_id, host_id).feature_preference == "provider")
+				return "Provider features cannot keep this custom agent's skills and delegates lists; choose Prefer UAM in the provider's settings.";
+			const bool remote = strings::NonEmptyOrFallback(host_id, execution_hosts::kLocalHostId) != execution_hosts::kLocalHostId;
+			const CustomAgentNativeLimits limits = ProviderRuntimeRegistry::ResolveById(provider_id).CustomAgentNativeLimitsFor({.cli_view = false, .remote = remote,
+			    .execution_capability = app.settings.central_provider_configuration.enabled ? "uam-central-native-setup"
+			        : remote ? "uam-prompt-injected" : AgentDefinitionService::ExecutionCapabilityForProvider(provider_id)});
+			if (limits.supported) return {};
+			if (!limits.refusal.empty()) return limits.refusal;
+			const ProviderProfile* profile = ProviderProfileStore::FindById(app.provider_profiles, provider_id);
+			return CustomAgentNativeLimitRefusal(profile != nullptr ? profile->title : provider_id, false);
+		}
+
 		using InitialClock = std::chrono::steady_clock;
 		struct InitialPreparation
 		{
@@ -987,6 +1004,8 @@ namespace uam
 		const auto provider = provider_ids::NormalizeCliProviderAliasOrSelf(root->provider_id);
 		if (!ProviderExists(app, provider) || !ProviderResolutionService().ChatProviderIsAvailable(app, *root))
 			return reject("The selected provider is unavailable.");
+		if (const std::string refusal = DelegatedAgentListsRefusal(app, definition->id, provider, root->execution_host_id); !refusal.empty())
+			return reject(refusal.c_str());
 		const std::string configuration = InitialConfiguration(app, *root);
 		if (configuration.empty())
 			return reject("The selected execution host is unavailable.");
@@ -3476,6 +3495,11 @@ namespace uam
 		if (!ProviderExists(app, selected_provider))
 		{
 			if (error_out != nullptr) *error_out = "Requested provider is unavailable.";
+			return false;
+		}
+		if (const std::string refusal = DelegatedAgentListsRefusal(app, requested_agent, selected_provider, root_chat->execution_host_id); !refusal.empty())
+		{
+			if (error_out != nullptr) *error_out = refusal;
 			return false;
 		}
 

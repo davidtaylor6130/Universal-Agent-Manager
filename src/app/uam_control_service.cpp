@@ -522,7 +522,7 @@ namespace uam
 		{
 			if (capability.agent_id == "plan" || capability.read_only_at_launch) return true;
 			const auto read_only = [](const AcpSessionState& session)
-			{ return session.goal_review_turn || session.active_uam_agent_workspace_access != "write"; };
+		{ return session.goal_review_turn || session.remote_control_agent_policy_unknown || session.active_uam_agent_workspace_access != "write"; };
 			for (const auto& session : app.acp_sessions)
 				if (session != nullptr && session->uam_control_capability_id == capability.id)
 					return read_only(*session);
@@ -3185,6 +3185,9 @@ namespace uam
 		capability.agent_delegates = session.active_uam_agent_delegates;
 		// A goal reviewer's capability stays read-only for its whole life, even after its review turn settles.
 		capability.read_only_at_launch = session.goal_review_turn;
+		if (chat.execution_host_id != execution_hosts::kLocalHostId && run == nullptr &&
+		    session.launch_uam_agent_id.empty() && (session.recovering_remote_turn || session.recovering_remote_process))
+			session.remote_control_agent_policy_unknown = true;
 		capability.expires_at_epoch_ms = uam::time::SystemEpochMillisecondsNow() + kCapabilityLifetimeMs;
 		capability.request_key = RandomRequestId() + RandomRequestId();
 		if (capability.id.empty() || capability.request_key.size() != 64 || !uam::paths::CreateDirectoriesNoThrow(capability.directory / "requests") ||
@@ -3221,6 +3224,15 @@ namespace uam
 		    {"env", std::move(environment)},
 		});
 		capability.hidden_tools = UnusableTools(capability, chat, *root_chat, session);
+		if (session.remote_control_agent_policy_unknown)
+		{
+			// Older processes can still wait for their children, report status and ask the user a question.
+			// A fresh launch is required for tools that depend on the missing agent policy.
+			capability.central_skills_enabled = false;
+			capability.hidden_tools.insert(capability.hidden_tools.end(),
+			    {"agent_list", "agent_delegate", "agent_cancel", "skill_list", "skill_read",
+			        "chat_create", "goal_create", "computer_use_request", "secret_request"});
+		}
 		// HandleRequest binary-searches the list, so it must stay sorted and unique whatever UnusableTools returns.
 		std::ranges::sort(capability.hidden_tools);
 		capability.hidden_tools.erase(std::ranges::unique(capability.hidden_tools).begin(), capability.hidden_tools.end());

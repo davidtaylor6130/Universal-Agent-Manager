@@ -442,14 +442,6 @@ bool GeminiCliProviderRuntime::StageInteractiveAgentInstructions(const Execution
 	return true;
 }
 
-CustomAgentNativeLimits GeminiCliProviderRuntime::CustomAgentNativeLimitsFor(const CustomAgentNativeLimitRoute&) const
-{
-	// Gemini has no launch argument for this; its system settings, which outrank user and workspace settings, turn
-	// off agent skills and subagents and exclude both tools. The immutable launch configuration writes them on the
-	// executing host for Chat and CLI View alike (see provider_setup::Apply).
-	return {.supported = true, .provider_configuration = true};
-}
-
 MessageRole GeminiCliProviderRuntime::RoleFromNativeType(const ProviderProfile& profile, std::string_view native_type) const
 {
 	return uam::provider_runtime_internal::RoleFromNativeType(profile, native_type);

@@ -436,7 +436,6 @@ namespace uam::remote
 		m_providerNativeContext = response["capabilities"].value("providerNativeContext", false);
 		m_centralProviderConfiguration = response["capabilities"].value("centralProviderConfiguration", false);
 		m_geminiThinkingConfiguration = response["capabilities"].value("geminiThinkingConfiguration", false);
-		m_geminiCustomAgentLimitsConfiguration = response["capabilities"].value("geminiCustomAgentLimitsConfiguration", false);
 		m_hostInstructionsOnlyConfiguration = response["capabilities"].value("hostInstructionsOnlyConfiguration", false);
 		m_providerConfigurationLocation = response["capabilities"].value("providerConfigurationLocation", false);
 		m_claudeTerminalFastConfiguration = response["capabilities"].value("claudeTerminalFastConfiguration", false);
@@ -665,12 +664,6 @@ namespace uam::remote
 		    (manifest.contains("claudeTerminalFastMode") && !m_claudeTerminalFastConfiguration))
 		{
 			if (error_out) *error_out = "Update the SSH helper before using the required Gemini thinking or Claude terminal speed override.";
-			return false;
-		}
-		// An older helper would ignore the key and start Gemini with its own skills and subagents.
-		if (manifest.contains("geminiCustomAgentLimits") && !m_geminiCustomAgentLimitsConfiguration)
-		{
-			if (error_out) *error_out = "Update the SSH helper before using a custom agent with Gemini.";
 			return false;
 		}
 		if (manifest.contains("hostInstructionsOnly") && !m_hostInstructionsOnlyConfiguration)
@@ -2146,7 +2139,6 @@ namespace uam::remote
 		m_providerNativeContext = false;
 		m_centralProviderConfiguration = false;
 		m_geminiThinkingConfiguration = false;
-		m_geminiCustomAgentLimitsConfiguration = false;
 		m_hostInstructionsOnlyConfiguration = false;
 		m_providerConfigurationLocation = false;
 		m_claudeTerminalFastConfiguration = false;

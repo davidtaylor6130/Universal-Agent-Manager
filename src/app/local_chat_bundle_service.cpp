@@ -573,6 +573,7 @@ namespace uam
 						return {};
 					}
 					const bool has_authority =
+					    portable.contains("remote_launch_agent_policy") ||
 					    (portable.contains("remote_opencode_native_token") && portable["remote_opencode_native_token"] != "") ||
 					    (portable.contains("remote_process_control_token") && portable["remote_process_control_token"] != "") ||
 					    (portable.contains("remote_manual_compaction_boundary_json") && portable["remote_manual_compaction_boundary_json"] != "");
@@ -581,6 +582,7 @@ namespace uam
 						portable["remote_opencode_native_token"] = "";
 						portable["remote_opencode_native_port"] = 0;
 						portable["remote_process_control_token"] = "";
+						portable.erase("remote_launch_agent_policy");
 						portable["remote_manual_compaction_pending"] = false;
 						portable["remote_manual_compaction_boundary_json"] = "";
 						canonical_text = portable.dump(2);
@@ -880,6 +882,7 @@ namespace uam
 			chat.remote_stop_cleanup_pending = false;
 			chat.remote_restart_pending = false;
 			chat.remote_process_control_token.clear();
+			chat.remote_launch_agent_policy.reset();
 			chat.remote_delivered_stdout_cursor = 0;
 			chat.remote_delivered_stderr_cursor = 0;
 			chat.folder_id.clear();

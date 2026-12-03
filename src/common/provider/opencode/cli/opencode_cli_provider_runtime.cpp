@@ -460,14 +460,6 @@ bool OpenCodeCliProviderRuntime::StageInteractiveAgentInstructions(const Executi
 	return true;
 }
 
-CustomAgentNativeLimits OpenCodeCliProviderRuntime::CustomAgentNativeLimitsFor(const CustomAgentNativeLimitRoute& route) const
-{
-	// Only the local Chat agent adapter makes the custom agent OpenCode's own default agent, whose permission denies
-	// task and every skill outside the allowlist. Elsewhere (SSH, Central Setup, CLI View) OpenCode runs its own agent,
-	// whose agent-level rules from the user's configuration would outrank a global deny, so the launch is refused.
-	return {.supported = !route.cli_view && route.execution_capability == "opencode-native-agent-config"};
-}
-
 std::vector<std::string> OpenCodeCliProviderRuntime::BuildNativeDiscoveryArgv(const ProviderProfile& profile) const
 {
 	std::vector<std::string> argv = uam::provider_runtime_internal::SplitInteractiveCommandOrDefault(profile, "opencode");

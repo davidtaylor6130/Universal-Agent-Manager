@@ -28,6 +28,7 @@
 #include "include/cef_load_handler.h"
 #include <future>
 #include "common/runtime/acp/acp_session_internal.h"
+#include "common/runtime/terminal/terminal_launch.h"
 #include "remote/runner_protocol.h"
 #include "remote/runner_proxy.h"
 #if !defined(_WIN32)
@@ -1360,6 +1361,85 @@ UAM_TEST(RenameRemoteFolderRefusesWhenIdleTerminalStopIsNotConfirmed)
 	UAM_ASSERT(RenameFolderById(app, "homelab", "Homelab", "/srv/moved"));
 	UAM_ASSERT(app.cli_terminals.empty());
 	UAM_ASSERT(app.chats.front().native_session_id.empty() && app.chats.front().native_session_reset_pending);
+}
+
+UAM_TEST(SetChatAgentPreservesOpenCliViewAroundCustomAgents)
+{
+	TempDir temp("uam-agent-change-cli-view");
+	uam::AppState app;
+	app.data_root = temp.root / "data";
+	app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+	uam::AgentDefinition reviewer;
+	reviewer.id = "reviewer";
+	reviewer.description = "Reviews release changes";
+	reviewer.mode = "primary";
+	reviewer.workspace_access = "write";
+	reviewer.instructions = "Review the release.";
+	std::string error;
+	UAM_ASSERT(uam::AgentDefinitionService::SaveGlobalAgent(app.data_root, reviewer, &error));
+	ChatSession chat = HandlerChat("agent-cli-view");
+	chat.uam_agent_id = "build";
+	app.chats.push_back(chat);
+	ComputerUseTerminalRuntimeFixture runtime;
+	const auto open_terminal = [&](const uam::CliTerminalLifecycleState lifecycle, const uam::CliTerminalTurnState turn)
+	{
+		app.cli_terminals.clear();
+		runtime.AddTerminal(app, chat.id);
+		app.cli_terminals.front()->lifecycle_state = lifecycle;
+		app.cli_terminals.front()->turn_state = turn;
+	};
+	auto handler_owner = UamQueryHandlerTestAccess::Create(app, "file:///private/index.html");
+	const auto select = [&](const char* agent_id)
+	{
+		CefRefPtr<RecordingIconCallback> callback = new RecordingIconCallback;
+		UAM_ASSERT(ChatIconHandlerTestAccess::InstructionInvoke(*handler_owner, "setChatUamAgent", {{"chatId", chat.id}, {"agentId", agent_id}}, callback));
+		return callback;
+	};
+
+	// Build and Plan carry no lists, so changing between them leaves the terminal running.
+	open_terminal(uam::CliTerminalLifecycleState::Idle, uam::CliTerminalTurnState::Idle);
+	UAM_ASSERT_EQ(select("plan")->successes, 1);
+	UAM_ASSERT_EQ(runtime.StopCount(chat.id), 0);
+	UAM_ASSERT_EQ(app.cli_terminals.size(), std::size_t{1});
+
+	// Busy and idle terminals both retain their input and their agent.
+	for (const bool busy : {true, false})
+	{
+		open_terminal(busy ? uam::CliTerminalLifecycleState::Busy : uam::CliTerminalLifecycleState::Idle,
+		              busy ? uam::CliTerminalTurnState::Busy : uam::CliTerminalTurnState::Idle);
+		const CefRefPtr<RecordingIconCallback> blocked = select("reviewer");
+		UAM_ASSERT_EQ(blocked->last_failure, 409);
+		UAM_ASSERT_EQ(blocked->failure_message, std::string("Finish or exit the provider session in CLI View before changing the custom agent."));
+		UAM_ASSERT_EQ(app.chats.front().uam_agent_id, std::string("plan"));
+		UAM_ASSERT_EQ(runtime.StopCount(chat.id), 0);
+		UAM_ASSERT_EQ(app.cli_terminals.size(), std::size_t{1});
+	}
+	// Switching away leaves a terminal record. Pending launch protects its captured settings.
+	auto& previous = *app.cli_terminals.front();
+	previous.running = false;
+	previous.lifecycle_state = uam::CliTerminalLifecycleState::Stopped;
+	previous.repository_baseline_pending = true;
+	UAM_ASSERT_EQ(select("reviewer")->last_failure, 409);
+	previous.repository_baseline_pending = false;
+	UAM_ASSERT_EQ(select("reviewer")->successes, 1);
+	UAM_ASSERT_EQ(app.cli_terminals.size(), std::size_t{1});
+
+	open_terminal(uam::CliTerminalLifecycleState::Idle, uam::CliTerminalTurnState::Idle);
+	UAM_ASSERT_EQ(select("build")->last_failure, 409);
+	UAM_ASSERT_EQ(app.chats.front().uam_agent_id, std::string("reviewer"));
+	UAM_ASSERT_EQ(runtime.StopCount(chat.id), 0);
+	UAM_ASSERT_EQ(app.cli_terminals.size(), std::size_t{1});
+	// A refused launch also leaves a record. It cannot prevent recovery by selecting Build.
+	runtime.ConfirmExit(chat.id);
+	app.cli_terminals.clear();
+	auto& unsupported = app.chats.front();
+	unsupported.execution_host_id = "missing-host";
+	auto& refused = uam::EnsureCliTerminalForChat(app, unsupported);
+	UAM_ASSERT(refused.should_launch);
+	UAM_ASSERT(!uam::StartCliTerminalForChat(app, refused, unsupported, 24, 80));
+	UAM_ASSERT(!refused.running && !refused.last_error.empty());
+	UAM_ASSERT_EQ(select("build")->successes, 1);
+	UAM_ASSERT_EQ(app.cli_terminals.size(), std::size_t{1});
 }
 
 UAM_TEST(ComputerUseHandlerOffWriteFailureCannotRestoreConsent)

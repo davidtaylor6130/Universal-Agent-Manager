@@ -160,6 +160,8 @@ struct CustomAgentNativeLimitRoute
 	bool remote = false;
 	/// Chat only: how the agent definition reaches the provider (for example "opencode-native-agent-config").
 	std::string execution_capability;
+	/// CLI View only: the command line without the limits, so a provider can refuse flags that could work around them.
+	std::vector<std::string> command_line;
 };
 
 /// <summary>What a provider changes at launch so its own skill and subagent tools stay within a custom agent's lists.</summary>
@@ -169,10 +171,10 @@ struct CustomAgentNativeLimits
 	bool supported = false;
 	/// Launch arguments inserted before any positional `--`.
 	std::vector<std::string> launch_arguments;
-	/// The immutable launch configuration applies the limits on the executing host (Gemini system settings).
-	bool provider_configuration = false;
 	/// Copilot's structured setup excludes the skill and subagent tools from the session.
 	bool structured_setup = false;
+	/// Unsupported only: one plain sentence for a cause the user can fix. Empty uses CustomAgentNativeLimitRefusal.
+	std::string refusal;
 };
 
 /// <summary>One plain sentence refusing a custom agent whose limits the provider route cannot hold.</summary>

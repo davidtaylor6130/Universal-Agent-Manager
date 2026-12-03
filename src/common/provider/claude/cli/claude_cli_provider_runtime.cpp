@@ -165,8 +165,11 @@ CustomAgentNativeLimits ClaudeCliProviderRuntime::CustomAgentNativeLimitsFor(con
 	// remove the model's skill and slash-command tools instead. Approved skills reach it only through UAM's skill tools
 	// or Central Setup's skill index, so with both off the agent has no skills at all, which is narrower, not wider.
 	// Its subagent tool (Agent, formerly Task) goes too: delegation happens through UAM, which checks the delegates list.
-	// The same arguments hold on every route, including SSH, Central Setup and CLI View.
-	return {.supported = true, .launch_arguments = {"--disallowedTools", "Skill", "SlashCommand", "Agent", "Task"}};
+	// So do Workflow, which starts subagents from a script, the agent-to-agent messaging tools, and RemoteTrigger, which
+	// starts cloud agents. Claude Code 2.1.334 offered none of them with these arguments, even when --allowedTools named
+	// them. The same arguments hold on every route, including SSH, Central Setup and CLI View.
+	return {.supported = true, .launch_arguments = {"--disallowedTools", "Skill", "SlashCommand", "Agent", "Task", "Workflow",
+	    "SendMessage", "ListAgents", "RemoteTrigger"}};
 }
 
 MessageRole ClaudeCliProviderRuntime::RoleFromNativeType(const ProviderProfile& profile, std::string_view native_type) const

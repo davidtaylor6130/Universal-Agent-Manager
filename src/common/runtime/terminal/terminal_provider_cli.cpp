@@ -279,14 +279,15 @@ bool ResolveCliViewAgent(const AppState& app, const ChatSession& chat, CliViewAg
 	return true;
 }
 
-namespace
+std::string ProviderInteractiveAgentLimitsError(const AppState& app, const ChatSession& chat, const ExecutionHost& host)
 {
-	/// A custom agent's skills and delegates lists bound the provider's own skill and subagent tools in CLI View too.
-	CustomAgentNativeLimits CliViewAgentLimits(const ChatSession& chat, const ExecutionHost& host)
-	{
-		return ProviderRuntimeRegistry::ResolveById(chat.provider_id).CustomAgentNativeLimitsFor(
-		    {.cli_view = true, .remote = host.id != uam::execution_hosts::kLocalHostId});
-	}
+	if (!AgentDefinitionService::IsCustomAgentId(CliViewAgentId(app, chat))) return {};
+	const ProviderProfile& provider = ProviderResolutionService().ProviderForChatOrDefault(app, chat);
+	const CustomAgentNativeLimits limits = ProviderRuntimeRegistry::ResolveById(chat.provider_id).CustomAgentNativeLimitsFor(
+	    {.cli_view = true, .remote = host.id != uam::execution_hosts::kLocalHostId, .execution_capability = {},
+	     .command_line = ProviderRuntime::BuildInteractiveArgv(provider, chat, app.settings)});
+	if (limits.supported) return {};
+	return limits.refusal.empty() ? CustomAgentNativeLimitRefusal(provider.title, true) : limits.refusal;
 }
 
 std::string ProviderInteractiveAgentError(const AppState& app, const ChatSession& chat, const ExecutionHost& host)
@@ -294,8 +295,7 @@ std::string ProviderInteractiveAgentError(const AppState& app, const ChatSession
 	CliViewAgent agent;
 	std::string error;
 	if (!ResolveCliViewAgent(app, chat, agent, error)) return error;
-	if (AgentDefinitionService::IsCustomAgentId(agent.id) && !CliViewAgentLimits(chat, host).supported)
-		return CustomAgentNativeLimitRefusal(ProviderResolutionService().ProviderForChatOrDefault(app, chat).title, true);
+	if (error = ProviderInteractiveAgentLimitsError(app, chat, host); !error.empty()) return error;
 	std::vector<std::string> argv{"provider"};
 	std::string staged_context;
 	if (!StageCliViewAgent(app.settings, chat, host, chat.uam_control_enabled, agent, argv, staged_context, error)) return error;
@@ -311,7 +311,7 @@ std::vector<std::string> BuildProviderInteractiveArgv(const AppState& app, const
 
 	std::vector<std::string> argv = ProviderRuntime::BuildInteractiveArgv(provider, effective_chat, app.settings);
 	// A custom agent's skills and delegates lists switch off the provider's own skill and subagent tools; a route
-	// that cannot do so was refused by ProviderInteractiveAgentError before launch.
+	// that cannot do so was refused by ProviderInteractiveAgentLimitsError before launch.
 	if (!argv.empty() && AgentDefinitionService::IsCustomAgentId(CliViewAgentId(app, chat)))
 	{
 		uam::provider_setup::InsertLaunchOptions(argv, ProviderRuntimeRegistry::Resolve(provider).CustomAgentNativeLimitsFor({.cli_view = true}).launch_arguments);
@@ -816,9 +816,8 @@ bool PrepareConfiguredCliProviderHandoff(AppState& app, ChatSession& chat, const
 	// itself or CLI View is refused; they are never dropped. Codex's argv route precedes setup's fold below.
 	std::string agent_context;
 	if (!StageCliViewAgent(settings, chat, host, false, agent, argv, agent_context, error)) return false;
-	const bool agent_configuration_limits = AgentDefinitionService::IsCustomAgentId(agent.id) && CliViewAgentLimits(chat, host).provider_configuration;
 	if (!PrepareProviderConfiguration(app.data_root, settings, chat, host, workspace, bundle, error, agent.instructions.empty() ? nullptr : &agent.instructions,
-	                                 CheckedProviderConfigurationVersion(app, chat.provider_id, host), false, false, agent_configuration_limits)) return false;
+	                                 CheckedProviderConfigurationVersion(app, chat.provider_id, host))) return false;
 	if (installed_directory) *installed_directory = bundle.local_directory;
 	std::filesystem::path target;
 	std::unique_ptr<uam::remote::RunnerClient> client;

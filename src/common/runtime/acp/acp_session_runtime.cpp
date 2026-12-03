@@ -885,6 +885,27 @@ namespace uam
 			session.active_uam_agent_execution_capability = first.uam_agent_execution_capability;
 		}
 
+		/// <summary>
+		/// True when the running process holds a different custom agent's skill and delegate limits than the next input needs.
+		/// Those limits are fixed at launch, so the process must restart first. Build and Plan carry no such limits.
+		/// </summary>
+		bool CustomAgentLimitsChanged(const AcpSessionState& session, const ChatSession& chat, const AcpQueuedUserPromptState& next)
+		{
+			const bool next_custom = AgentDefinitionService::IsCustomAgentId(next.uam_agent_id);
+			if (session.launch_uam_agent_id.empty() && chat.execution_host_id != execution_hosts::kLocalHostId)
+			{
+				// A reattached SSH process may predate these limits. A managed chat keeps one agent and is never relaunched.
+				if (!chat.agent_run_id.empty()) return false;
+				return session.remote_control_agent_policy_unknown || next_custom ||
+				    chat.last_prompt_agent_definition_hash.starts_with(chat.provider_id + ":fnv1a64:");
+			}
+			const bool known = !session.launch_uam_agent_id.empty();
+			const std::string& launched_id = known ? session.launch_uam_agent_id : session.active_uam_agent_id;
+			const std::string& launched_hash = known ? session.launch_uam_agent_definition_hash : session.active_uam_agent_definition_hash;
+			return (next_custom || AgentDefinitionService::IsCustomAgentId(launched_id)) &&
+			    (launched_id != next.uam_agent_id || launched_hash != next.uam_agent_definition_hash);
+		}
+
 		bool TryReconnectAcpSession(AppState& app, AcpSessionState& session, ChatSession& chat, double now_seconds)
 		{
 			if (session.queued_rollback_save_pending)
@@ -2813,11 +2834,12 @@ For desktop observation and input, use only the provider's built-in controller; 
 				       capability == "copilot-native-agent-plugin";
 			};
 			const bool native_adapter_changed = session.running &&
-			    (provider_native(session.active_uam_agent_execution_capability) ||
-			     provider_native(first.uam_agent_execution_capability)) &&
-			    (session.active_uam_agent_id != first.uam_agent_id ||
-			     session.active_uam_agent_definition_hash != first.uam_agent_definition_hash ||
-			     session.active_uam_agent_execution_capability != first.uam_agent_execution_capability);
+			    (CustomAgentLimitsChanged(session, chat, first) ||
+			     ((provider_native(session.active_uam_agent_execution_capability) ||
+			       provider_native(first.uam_agent_execution_capability)) &&
+			      (session.active_uam_agent_id != first.uam_agent_id ||
+			       session.active_uam_agent_definition_hash != first.uam_agent_definition_hash ||
+			       session.active_uam_agent_execution_capability != first.uam_agent_execution_capability)));
 			if (!runtime.IsGenericAcpSession() && session.running && session.session_ready &&
 			    !CanPrepareNongenericPromptSettings(app, session, chat, batch, queued_dispatch, native_adapter_changed || settings_require_restart))
 			{
@@ -3160,6 +3182,13 @@ For desktop observation and input, use only the provider's built-in controller; 
 			if (PendingRemoteSteerAdmission(session, chat))
 			{
 				if (error_out) *error_out = "Wait for the previous steer message to reach the remote host.";
+				return false;
+			}
+			// A running turn cannot take on another agent's limits. A reattached turn already run by this same definition can continue.
+			if (CustomAgentLimitsChanged(session, chat, prompt) &&
+			    !(session.launch_uam_agent_id.empty() && chat.last_prompt_agent_definition_hash == chat.provider_id + ":" + prompt.uam_agent_definition_hash))
+			{
+				if (error_out) *error_out = "The selected agent changed. Queue this message so it starts with that agent's limits.";
 				return false;
 			}
 			prompt.priority_steer = true;
@@ -5746,6 +5775,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 	{
 		chat.remote_process_exists = false;
 		chat.remote_process_control_token.clear();
+		chat.remote_launch_agent_policy.reset();
 		chat.remote_delivered_stdout_cursor = 0;
 		chat.remote_delivered_stderr_cursor = 0;
 		chat.remote_structured_protocol.clear();
@@ -6417,6 +6447,8 @@ For desktop observation and input, use only the provider's built-in controller; 
 		     session->active_uam_agent_definition_hash != queued.uam_agent_definition_hash ||
 		     session->active_uam_agent_execution_capability != queued.uam_agent_execution_capability))
 			return reject("Restore the original native agent before retrying.");
+		if (!held_prepared && !stopped_native && !timeout_stopped && session->running && CustomAgentLimitsChanged(*session, *chat, queued))
+			return reject("The selected agent changed. Send this as a new message so it starts with that agent's limits.");
 		std::shared_ptr<SavedImageRetryPermission> image_permission;
 		if (owned_images)
 		{
@@ -7372,6 +7404,8 @@ For desktop observation and input, use only the provider's built-in controller; 
 		session.goal_turn_model_id.clear();
 		session.launch_model_options_id.clear();
 		session.launch_model_options_captured = false;
+		session.launch_uam_agent_id.clear();
+		session.launch_uam_agent_definition_hash.clear();
 		session.goal_internal_session = false;
 		ClearGoalReviewState(session);
 		session.reconnect_pending = false;
@@ -8791,6 +8825,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 					session.recovering_remote_turn = false;
 					session.recovering_remote_process = false;
 					chat.remote_process_exists = false;
+					chat.remote_launch_agent_policy.reset();
 					chat.remote_structured_protocol.clear();
 					chat.remote_prompt_image_supported = false;
 					chat.remote_opencode_native_port = 0;
@@ -8817,6 +8852,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 					chat.remote_source_exit_pending = false;
 					chat.remote_source_exit_code = -1;
 					chat.remote_process_exists = false;
+					chat.remote_launch_agent_policy.reset();
 					chat.remote_structured_protocol.clear();
 					chat.remote_prompt_image_supported = false;
 					chat.remote_opencode_native_port = 0;
@@ -8828,6 +8864,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 				if (remote_process_missing)
 				{
 					chat.remote_process_exists = false;
+					chat.remote_launch_agent_policy.reset();
 					chat.remote_structured_protocol.clear();
 					chat.remote_prompt_image_supported = false;
 					chat.remote_opencode_native_port = 0;
@@ -9241,6 +9278,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 				stop.session->codex_live_background_thread_ids.clear();
 				stop.chat->remote_stop_cleanup_pending = false;
 				stop.chat->remote_process_exists = false;
+				stop.chat->remote_launch_agent_policy.reset();
 				stop.chat->remote_structured_protocol.clear();
 				stop.chat->remote_prompt_image_supported = false;
 				stop.chat->remote_opencode_native_port = 0;
@@ -10598,6 +10636,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 		    live.persisted_message_count == snapshot.persisted_message_count && live.persisted_messages_digest == snapshot.persisted_messages_digest &&
 		    live.remote_process_exists == snapshot.remote_process_exists && live.remote_structured_protocol == snapshot.remote_structured_protocol &&
 		    live.remote_prompt_image_supported == snapshot.remote_prompt_image_supported && live.remote_process_control_token == snapshot.remote_process_control_token &&
+		    live.remote_launch_agent_policy == snapshot.remote_launch_agent_policy &&
 		    live.remote_manual_compaction_pending == snapshot.remote_manual_compaction_pending && live.remote_manual_compaction_boundary_json == snapshot.remote_manual_compaction_boundary_json &&
 		    live.acp_dispatched_queued_prompt_count == snapshot.acp_dispatched_queued_prompt_count && live.acp_queue_held == snapshot.acp_queue_held && live.acp_queue_storage_error == snapshot.acp_queue_storage_error &&
 		    live.remote_opencode_native_port == snapshot.remote_opencode_native_port && live.remote_opencode_native_token == snapshot.remote_opencode_native_token &&

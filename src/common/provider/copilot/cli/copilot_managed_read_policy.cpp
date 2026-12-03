@@ -23,8 +23,9 @@ using namespace uam::acp_detail;
 using Json = nlohmann::json;
 
 constexpr const char* kState = "managedReadPolicy";
-/// Copilot's skill tool and its subagent tools (task with read_agent, write_agent and list_agents), checked on 1.0.117.
-constexpr const char* kCustomAgentExcludedTools[] = {"builtin:skill", "builtin:task", "builtin:read_agent", "builtin:write_agent", "builtin:list_agents"};
+/// Copilot's skill tool, its subagent tools (task with read_agent, write_agent and list_agents) and its workflow tools.
+constexpr const char* kCustomAgentExcludedTools[] = {"builtin:skill", "builtin:task", "builtin:read_agent", "builtin:write_agent", "builtin:list_agents",
+    "builtin:run_dynamic_workflow", "builtin:dynamic_workflows_manage"};
 constexpr const char* kStatus = "status.get";
 constexpr const char* kSettings = "session.managedSettings.get";
 constexpr const char* kPermissions = "session.permissions.getMode";

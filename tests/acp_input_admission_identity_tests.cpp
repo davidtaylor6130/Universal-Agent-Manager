@@ -232,6 +232,7 @@ UAM_TEST(AcpInputAdmissionQueuedProvenanceRoundTripsThroughRealRepository)
 UAM_TEST(AcpInputAdmissionManagedMentionKeepsSpecializedReceiptAndClearsOrdinaryOutput)
 {
 	AcpInputIdentityQueueFixture fixture;
+	fixture.app.settings.provider_chat_defaults["codex-cli"].feature_preference = "uam";
 	const fs::path agents = fixture.temp.root / "workspace" / ".uam" / "agents";
 	fs::create_directories(agents);
 	UAM_ASSERT(uam::io::WriteTextFile(agents / "worker.md",
@@ -255,6 +256,21 @@ UAM_TEST(AcpInputAdmissionManagedMentionKeepsSpecializedReceiptAndClearsOrdinary
 	UAM_ASSERT_EQ(fixture.app.queued_agent_run_ids.size(), std::size_t{1});
 	UAM_ASSERT_EQ(fixture.app.agent_runs.front().status, std::string("queued"));
 	UAM_ASSERT(fixture.app.agent_runs.front().deliver_result_to_root_chat);
+	fixture.AssertNoLaunchOrWorker();
+}
+
+UAM_TEST(AcpProviderFeaturesRefuseCustomMentionBeforeCreatingAChild)
+{
+	AcpInputIdentityQueueFixture fixture;
+	const fs::path agents = fixture.temp.root / "workspace" / ".uam" / "agents";
+	fs::create_directories(agents);
+	UAM_ASSERT(uam::io::WriteTextFile(agents / "worker.md",
+	    "---\nversion: 1\nname: worker\ndescription: Worker\nmode: subagent\nworkspaceAccess: read\nskills: []\ndelegates: []\n---\nInspect the fixture.\n"));
+	std::optional<uam::AcpInputAdmission> admission;
+	std::string error;
+	UAM_ASSERT(!fixture.Send("@worker Inspect this private fixture.", std::nullopt, admission, error));
+	UAM_ASSERT(error.find("Prefer UAM") != std::string::npos);
+	UAM_ASSERT(fixture.app.agent_runs.empty() && fixture.app.queued_agent_run_ids.empty());
 	fixture.AssertNoLaunchOrWorker();
 }
 UAM_TEST(AcpProviderFeaturePreferenceKeepsPlanAgentReadCeiling)
