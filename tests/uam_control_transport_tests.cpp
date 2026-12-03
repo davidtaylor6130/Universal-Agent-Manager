@@ -1513,10 +1513,22 @@ UAM_TEST(UamControlPublicDelegationKeepsGoalCancelAndComputerUseGates)
 	{
 		ControlDelegationPermissionFixture fixture("default", "off", captured_read);
 		const auto id = fixture.Delegate(fixture.capability_id, "delegate-before-other-gates", "policy-worker");
-		// Cancelling its own child needs no YOLO, like delegating it; a read-only agent is still refused.
 		const auto cancel = fixture.Call(fixture.capability_id, "cancel", "agent_cancel", {{"runId", id}});
-		UAM_ASSERT_EQ(cancel.value("ok", false), !captured_read);
-		if (captured_read) UAM_ASSERT_EQ(fixture.Run(id).status, std::string("queued"));
+		if (captured_read)
+		{
+			UAM_ASSERT(!cancel.value("ok", true));
+			UAM_ASSERT(!cancel.contains("pendingApproval"));
+		}
+		else
+		{
+			UAM_ASSERT(cancel.value("pendingApproval", false));
+			const auto card = uam::UamControlService::PendingApprovalForChat(fixture.app, fixture.root_id);
+			UAM_ASSERT(card.has_value());
+			UAM_ASSERT_EQ(card->questions.front().header, std::string("Cancel agent run"));
+			UAM_ASSERT(card->questions.front().question.find("policy-worker") != std::string::npos);
+			UAM_ASSERT(uam::UamControlService::ResolveApproval(fixture.app, fixture.root_id, card->request_id_json, {{"uamTool", {"Deny"}}}, nullptr));
+		}
+		UAM_ASSERT_EQ(fixture.Run(id).status, std::string("queued"));
 		const auto computer = fixture.Call(fixture.capability_id, "computer", "computer_use_request", {{"reason", "Private fixture request"}});
 		UAM_ASSERT(!computer.value("ok", true));
 		// A read-only session is never offered Computer Use, so the manager refuses it as unavailable.
@@ -1643,6 +1655,59 @@ UAM_TEST(UamControlPublicTerminalDelegationRetainsCapturedReadOnlyCeiling)
 	}
 }
 
+UAM_TEST(UamControlAgentCancellationHonoursPlanBeforeAndAfterApproval)
+{
+	for (const std::string tier : {"off", "yolo"})
+	{
+		ControlDelegationPermissionFixture fixture("plan", tier);
+		const auto id = fixture.Delegate(fixture.capability_id, "delegate-in-plan", "policy-worker");
+		const auto refused = fixture.Call(fixture.capability_id, "cancel-in-plan", "agent_cancel", {{"runId", id}});
+		UAM_ASSERT(!refused.value("ok", true));
+		UAM_ASSERT(!fixture.app.uam_control_capabilities.front().pending_approval);
+		UAM_ASSERT_EQ(fixture.Run(id).status, std::string("queued"));
+	}
+
+	ControlDelegationPermissionFixture fixture("default", "off");
+	const auto id = fixture.Delegate(fixture.capability_id, "delegate-before-plan", "policy-worker");
+	UAM_ASSERT(fixture.Call(fixture.capability_id, "cancel-before-plan", "agent_cancel", {{"runId", id}}).value("pendingApproval", false));
+	const auto card = uam::UamControlService::PendingApprovalForChat(fixture.app, fixture.root_id);
+	UAM_ASSERT(card.has_value());
+	fixture.app.chats.front().approval_mode = "plan";
+	UAM_ASSERT(uam::UamControlService::ResolveApproval(fixture.app, fixture.root_id, card->request_id_json, {{"uamTool", {"Allow"}}}, nullptr));
+	UAM_ASSERT_EQ(fixture.Run(id).status, std::string("queued"));
+}
+
+UAM_TEST(UamControlYoloCancelsAnOwnedChildWithoutAnApproval)
+{
+	ControlDelegationPermissionFixture fixture("default", "yolo");
+	const auto id = fixture.Delegate(fixture.capability_id, "delegate-owned", "policy-worker");
+	const auto reply = fixture.Call(fixture.capability_id, "cancel-owned", "agent_cancel", {{"runId", id}});
+	UAM_ASSERT(reply.value("ok", false));
+	UAM_ASSERT(!reply.contains("pendingApproval"));
+	UAM_ASSERT_EQ(fixture.Run(id).status, std::string("cancelled"));
+	UAM_ASSERT(!uam::UamControlService::PendingApprovalForChat(fixture.app, fixture.root_id));
+}
+
+UAM_TEST(UamControlCannotCancelASiblingRunInDefaultOrYolo)
+{
+	for (const std::string tier : {"off", "yolo"})
+	{
+		ControlDelegationPermissionFixture fixture("default", tier);
+		const auto caller_id = fixture.Delegate(fixture.capability_id, "delegate-caller", "policy-worker");
+		const auto sibling_id = fixture.Delegate(fixture.capability_id, "delegate-sibling", "policy-other");
+		fixture.Run(caller_id).status = "running";
+		UAM_ASSERT(uam::AgentRunLedger::Save(fixture.app.data_root, fixture.Run(caller_id)));
+		const AgentRun caller = fixture.Run(caller_id);
+		const auto capability = fixture.Attach(caller.transcript_chat_id, caller.effective_workspace_access, caller.agent_id, caller.delegates_snapshot);
+		const auto reply = fixture.Call(capability, "cancel-sibling", "agent_cancel", {{"runId", sibling_id}});
+		UAM_ASSERT(!reply.value("ok", true));
+		UAM_ASSERT_EQ(reply.value("error", ""), std::string("Agent run is outside this capability's descendant scope."));
+		UAM_ASSERT(!reply.contains("pendingApproval"));
+		UAM_ASSERT(!uam::UamControlService::PendingApprovalForChat(fixture.app, fixture.root_id));
+		UAM_ASSERT_EQ(fixture.Run(sibling_id).status, std::string("queued"));
+	}
+}
+
 UAM_TEST(UamControlPublicGoalDiscoverySeparatesDelegationFromMutationApproval)
 {
 	for (const bool read : {false, true})
@@ -1656,7 +1721,9 @@ UAM_TEST(UamControlPublicGoalDiscoverySeparatesDelegationFromMutationApproval)
 		UAM_ASSERT_EQ(policy.value("delegationPolicy", ""), std::string("inheritParentPermissions"));
 		const auto id = fixture.Delegate(fixture.capability_id, "discovered-delegate", "policy-worker");
 		UAM_ASSERT_EQ(fixture.Run(id).effective_workspace_access, std::string(read ? "read" : "write"));
-		UAM_ASSERT(!fixture.Call(fixture.capability_id, "still-no-cancel", "agent_cancel", {{"runId", id}}).value("ok", true));
+		const auto cancel = fixture.Call(fixture.capability_id, "cancel-after-discovery", "agent_cancel", {{"runId", id}});
+		UAM_ASSERT_EQ(cancel.value("pendingApproval", false), !read);
+		UAM_ASSERT_EQ(fixture.Run(id).status, std::string("queued"));
 	}
 }
 

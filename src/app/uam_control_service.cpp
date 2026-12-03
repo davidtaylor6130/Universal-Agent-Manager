@@ -565,6 +565,18 @@ namespace uam
 			{ return session != nullptr && session->uam_control_capability_id == capability.id && session->goal_review_turn; });
 		}
 
+		bool AgentCancellationRestricted(const AppState& app, const UamControlCapability& capability)
+		{
+			const auto in_plan = [&](const std::string& chat_id)
+			{
+				const auto* chat = ChatDomainService().FindChatById(app, chat_id);
+				return chat && uam::approval_modes::AppApprovalModeOrEmpty(chat->approval_mode) == uam::approval_modes::kPlanApprovalMode;
+			};
+			return ReadOnlyAgent(app, capability) || in_plan(capability.session_chat_id) || in_plan(capability.chat_id);
+		}
+
+		constexpr std::string_view kAgentCancellationRestricted = "Plan and read-only agents cannot cancel agent runs.";
+
 		bool MutationsAllowed(const ChatSession& chat)
 		{
 			return uam::approval_modes::AppApprovalModeOrEmpty(chat.approval_mode) !=
@@ -573,8 +585,7 @@ namespace uam
 			           uam::command_safety::Tier::Yolo;
 		}
 
-		/// <summary>The user's permission rules for one UAM tool call. Every provider runs the uam-control tools without
-		/// a prompt of its own, so UAM applies the rules here instead, the same way on every provider. A UAM tool is an
+		/// <summary>The user's permission rules are evaluated here when a UAM tool call reaches the manager. A UAM tool is an
 		/// "other tools" request. YOLO has no checks, and the read-only tools (readOnlyHint), which change nothing, are not
 		/// subject to rules, as a provider honouring the hint would not have asked about them either.</summary>
 		uam::command_rules::Decision ToolRuleDecision(const AppState& app, const UamControlCapability& capability, std::string_view method)
@@ -836,6 +847,11 @@ namespace uam
 		std::string ApprovalRequestId(const UamControlCapability& capability)
 		{
 			return "uam-control:" + capability.id + ":" + capability.pending_approval->request_id;
+		}
+
+		bool HasGenericToolApproval(const UamControlCapability::PendingApproval& pending)
+		{
+			return pending.rule_hold || pending.method == "agent_cancel";
 		}
 
 		std::string_view ApprovalChatId(const UamControlCapability& capability)
@@ -1706,7 +1722,7 @@ namespace uam
 			    (!(*session)->pending_user_input.request_id_json.empty() ||
 			     !(*session)->pending_permission.request_id_json.empty()))
 				return {.error = "Finish the current provider question or permission request first."};
-			const std::string_view target_chat_id = pending.method == "goal_create" || pending.method == "chat_create" || pending.method == "secret_request" || pending.rule_hold
+			const std::string_view target_chat_id = pending.method == "goal_create" || pending.method == "chat_create" || pending.method == "secret_request" || HasGenericToolApproval(pending)
 			    ? std::string_view(capability.chat_id) : std::string_view(capability.session_chat_id);
 			if (std::ranges::any_of(app.uam_control_capabilities, [&](const UamControlCapability& value) {
 				    return value.pending_approval.has_value() && ApprovalChatId(value) == target_chat_id;
@@ -2054,8 +2070,7 @@ namespace uam
 			ChatSession* chat = ChatDomainService().FindChatById(app, capability.chat_id);
 			if (!ControlEnabled(chat, capability, true))
 				return {.error = "Agent-goal management is disabled or the owning chat is unavailable."};
-			// Delegation and cancelling the caller's own children need no approval in any mode: they act only on work this
-			// chat started, and a read-only agent is still refused cancellation. Goal creation reaches here only when it may run at once.
+			// Delegation and cancellation are admitted before dispatch. Goal creation reaches here only when it may run at once.
 			if (method != "agent_delegate" && method != "agent_cancel" && IsMutation(method) && !MutationsAllowed(*chat))
 				return {.error = "UAM Control mutations require the owning chat's YOLO permission mode and are forbidden in Plan mode; this request was rejected without changing state."};
 			if (method == "skill_list") return SkillList(app, capability, *chat);
@@ -2063,7 +2078,12 @@ namespace uam
 			if (method == "agent_list") return AgentList(app, capability, *chat);
 			if (method == "agent_delegate") return AgentDelegate(app, capability, arguments);
 			if (method == "agent_status") return AgentStatus(app, capability, arguments);
-			if (method == "agent_cancel") return AgentCancel(app, capability, arguments);
+			if (method == "agent_cancel")
+			{
+				if (AgentCancellationRestricted(app, capability))
+					return {.error = std::string(kAgentCancellationRestricted)};
+				return AgentCancel(app, capability, arguments);
+			}
 			if (method == "goal_get") return GoalGet(app, capability);
 			if (method == "usage_report") return UsageReport(app, capability);
 			if (IsBackgroundReadMethod(method)) return StartBackgroundRead(app, capability, request_id, method, arguments);
@@ -2503,6 +2523,8 @@ namespace uam
 				}
 				return reject("This UAM tool is not available in this session.");
 			}
+			if (method == "agent_cancel" && AgentCancellationRestricted(app, *capability))
+				return reject(std::string(kAgentCancellationRestricted));
 			if (method != "agent_delegate" && ReadOnlyAgent(app, *capability) && (IsMutation(method) || method == "computer_use_request" || method == "secret_request"))
 				return reject("This UAM agent has read-only access. Mutation tools are unavailable.");
 			if (!capability->seen_request_ids.insert(request_id).second)
@@ -2585,15 +2607,32 @@ namespace uam
 				return reject("A permission rule denies this UAM tool call, so it did not run. Do not retry it unless the user changes their rules.");
 			}
 			const bool rule_hold = rule.outcome == uam::command_rules::Outcome::AskUser;
-			if (rule_hold && RuleHoldableMethod(method))
+			const ChatSession* caller = method == "agent_cancel" ? ChatDomainService().FindChatById(app, capability->session_chat_id) : nullptr;
+			const bool cancel_requires_approval = method == "agent_cancel" && (caller == nullptr ||
+			    uam::command_safety::ParseTier(caller->command_safety_tier) != uam::command_safety::Tier::Yolo);
+			if (cancel_requires_approval || (rule_hold && RuleHoldableMethod(method)))
 			{
-				// No card of its own: the ask rule shows one, and the tool runs only after the user's Allow.
-				ToolResult held = QueueApproval(app, *capability, {.request_id = request_id, .method = method, .rule_hold = true, .tool_arguments = arguments});
+				std::string cancellation_question;
+				if (method == "agent_cancel")
+				{
+					const AgentRun* run = FindRun(app, arguments.at("runId").get_ref<const std::string&>());
+					if (!run || !IsOwnedDescendant(app, *capability, *run))
+						return reject("Agent run is outside this capability's descendant scope.");
+					cancellation_question = "Cancel the " + uam::strings::SafeLine(run->agent_id, 64, true) +
+					    " run and its descendants? " + uam::strings::SafeLine(run->task, 160, true);
+				}
+				ToolResult held = QueueApproval(app, *capability, {.request_id = request_id, .method = method, .question = std::move(cancellation_question),
+				    .rule_hold = rule_hold, .tool_arguments = arguments});
 				if (!held.deferred) return reject(std::move(held.error));
-				// Tells the caller's tool server to wait for the answer instead of its usual short budget.
-				(void)uam::io::WriteTextFile(HeldMarkerPath(capability->directory, request_id), "held");
-				uam::diagnostics::Write("UAM control: permission rule " + uam::strings::SafeLine(rule.rule_id, 128, true) + " holds " + method +
-				                        " for the user in chat " + capability->chat_id + ".");
+				// The tool server can keep waiting only after it sees the held marker.
+				if (!uam::io::WriteTextFile(HeldMarkerPath(capability->directory, request_id), "held"))
+				{
+					capability->pending_approval.reset();
+					return reject("Could not record that this UAM request is waiting for approval.");
+				}
+				if (rule_hold)
+					uam::diagnostics::Write("UAM control: permission rule " + uam::strings::SafeLine(rule.rule_id, 128, true) + " holds " + method +
+					                        " for the user in chat " + capability->chat_id + ".");
 				return {{"pendingApproval", true}};
 			}
 			return RunTool(app, capability_id, request_id, method, arguments, now_epoch_ms, defer_audit, rule_hold);
@@ -2766,7 +2805,7 @@ namespace uam
 			nlohmann::json agent_status = ToolSchema("agent_status", {{"runId", {{"type", "string"}}}}, {"runId"});
 			agent_status["description"] = "Read the current status and, once finished, the bounded result of one child run this chat started. Returns at once; use agent_wait to wait.";
 			nlohmann::json agent_cancel = MutationToolSchema("agent_cancel", {{"runId", {{"type", "string"}}}}, {"runId"});
-			agent_cancel["description"] = "Cancel one child run this chat started, with everything it started. Like agent_delegate it needs no approval; refused to read-only agents.";
+			agent_cancel["description"] = "Cancel one child run this chat started, with everything it started. Requires approval below YOLO. Unavailable to read-only agents.";
 			nlohmann::json goal_get = ToolSchema("goal_get");
 			goal_get["description"] = "Read this chat's current goal: objective, status, progress, budget, and whether goal creation is allowed.";
 			nlohmann::json worktree_status = ToolSchema("worktree_status");
@@ -3454,7 +3493,7 @@ namespace uam
 			    !HasAuthority(app, capability, now) || !ComputerUseApprovalCurrent(app, capability)) continue;
 			const ChatSession* chat = ChatDomainService().FindChatById(app, std::string(chat_id));
 			if (chat == nullptr) continue;
-			if (capability.pending_approval->rule_hold)
+			if (HasGenericToolApproval(*capability.pending_approval))
 			{
 				AcpPendingUserInputState input;
 				input.request_id_json = ApprovalRequestId(capability);
@@ -3466,7 +3505,12 @@ namespace uam
 				question.question = "Allow " + uam::strings::SafeLine(capability.provider_id, 64, true) +
 				                   (capability.session_chat_id == capability.chat_id ? std::string{} : std::string(" (a subagent)")) + " in " +
 				                   uam::strings::SafeLine(chat->title, 120, true) + " to use the UAM tool " + capability.pending_approval->method +
-				                   "? A permission rule asks before this tool runs.";
+				                   (capability.pending_approval->rule_hold ? "? A permission rule asks before this tool runs." : "?");
+				if (capability.pending_approval->method == "agent_cancel")
+				{
+					question.header = "Cancel agent run";
+					question.question = capability.pending_approval->question;
+				}
 				question.options = {{"Allow", "Run this tool call once."}, {"Deny", "Do not run it."}};
 				input.questions.push_back(std::move(question));
 				return input;
@@ -3550,7 +3594,7 @@ namespace uam
 			}
 			if (!authority_current) return fail("This UAM request is no longer active in this chat.");
 			if (capability.pending_approval->review != nullptr) return fail("UAM's AI reviewer is still checking this request.");
-			if (capability.pending_approval->rule_hold)
+			if (HasGenericToolApproval(*capability.pending_approval))
 			{
 				const auto answer = answers.find("uamTool");
 				if (answers.size() != 1 || answer == answers.end() || answer->second.size() != 1 ||
@@ -3804,6 +3848,8 @@ namespace uam
 				capability.pending_approval.reset();
 				continue;
 			}
+			const ChatSession* chat = ChatDomainService().FindChatById(app, capability.chat_id);
+			if (!chat || !AiReviewTier(*chat) || !app.settings.permission_ai_review_enabled) continue;
 			if (rule.outcome == uam::command_rules::Outcome::AskUser || !decision.has_value() || decision->decision == "uncertain")
 			{
 				uam::diagnostics::Write("UAM " + method + ": " + (rule.outcome == uam::command_rules::Outcome::AskUser ? std::string("a permission rule now asks")

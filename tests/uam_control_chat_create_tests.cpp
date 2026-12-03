@@ -840,6 +840,24 @@ UAM_TEST(UamControlChatCreateUnderAiReviewRunsRulesThenTheReviewer)
 	UAM_ASSERT_EQ(fixture.CreatedCount(), std::size_t{1});
 }
 
+UAM_TEST(UamControlPendingReviewerRequiresCurrentAiReviewPolicy)
+{
+	for (const bool disable_reviewer : {false, true})
+	{
+		FakeToolReviewer reviewer;
+		ChatCreateFixture fixture;
+		fixture.app.chats.front().command_safety_tier = "aiReview";
+		fixture.app.chats.front().approval_mode = "default";
+		UAM_ASSERT(fixture.Call("review-before-change", {{"task", "Review this request."}}).value("pendingApproval", false));
+		UAM_ASSERT_EQ(reviewer.started, 1);
+		if (disable_reviewer) fixture.app.settings.permission_ai_review_enabled = false;
+		else fixture.app.chats.front().command_safety_tier = "off";
+		FakeToolReviewer::Finish(fixture.app, R"({"decision":"approve","reason":"Routine request."})");
+		UAM_ASSERT_EQ(fixture.CreatedCount(), std::size_t{0});
+		UAM_ASSERT(uam::UamControlService::PendingApprovalForChat(fixture.app, "caller").has_value());
+	}
+}
+
 UAM_TEST(UamControlGoalCreateFollowsThePermissionLadder)
 {
 	FakeToolReviewer reviewer;
@@ -883,26 +901,17 @@ UAM_TEST(UamControlRulesHoldOrDenyToolsWithoutTheirOwnCard)
 	caller.approval_mode = "default";
 	std::string error;
 
-	// No rule: agent_cancel runs below YOLO like agent_delegate (here it finds no owned run).
-	nlohmann::json cancel = Tool(fixture, "cancel-free", "agent_cancel", {{"runId", "missing"}});
-	UAM_ASSERT_EQ(cancel.value("error", ""), std::string("Agent run is outside this capability's descendant scope."));
+	const auto missing = Tool(fixture, "cancel-missing", "agent_cancel", {{"runId", "missing"}});
+	UAM_ASSERT_EQ(missing.value("error", ""), std::string("Agent run is outside this capability's descendant scope."));
+	UAM_ASSERT(!fixture.app.uam_control_capabilities.front().pending_approval);
 
-	// An ask rule holds a card-less tool for the user; the caller's tool server is told to wait.
 	fixture.app.settings.permission_command_rules = {OtherToolsRule("ask-other", uam::command_rules::Action::Ask)};
-	UAM_ASSERT(Tool(fixture, "cancel-held", "agent_cancel", {{"runId", "missing"}}).value("pendingApproval", false));
-	UAM_ASSERT(fs::exists(fixture.temp.root / "caller-capability" / "responses" / "cancel-held.held"));
-	auto card = uam::UamControlService::PendingApprovalForChat(fixture.app, "caller");
+	UAM_ASSERT(Tool(fixture, "schedule-held", "schedule", {{"minutes", 5}, {"note", "Check the build."}}).value("pendingApproval", false));
+	UAM_ASSERT(fs::exists(fixture.temp.root / "caller-capability" / "responses" / "schedule-held.held"));
+	const auto card = uam::UamControlService::PendingApprovalForChat(fixture.app, "caller");
 	UAM_ASSERT(card.has_value());
 	UAM_ASSERT_EQ(card->questions.front().id, std::string("uamTool"));
-	UAM_ASSERT(card->questions.front().question.find("agent_cancel") != std::string::npos);
-	// Allow runs it once through the ordinary path, with its own refusals.
-	UAM_ASSERT(uam::UamControlService::ResolveApproval(fixture.app, "caller", card->request_id_json, {{"uamTool", {"Allow"}}}, &error));
-	UAM_ASSERT_EQ(Response(fixture, "cancel-held").value("error", ""), std::string("Agent run is outside this capability's descendant scope."));
-	UAM_ASSERT(!fixture.app.uam_control_capabilities.front().pending_approval.has_value());
-	// Deny answers the agent without running it.
-	UAM_ASSERT(Tool(fixture, "schedule-held", "schedule", {{"minutes", 5}, {"note", "Check the build."}}).value("pendingApproval", false));
-	card = uam::UamControlService::PendingApprovalForChat(fixture.app, "caller");
-	UAM_ASSERT(card.has_value());
+	UAM_ASSERT(card->questions.front().question.find("schedule") != std::string::npos);
 	UAM_ASSERT(uam::UamControlService::ResolveApproval(fixture.app, "caller", card->request_id_json, {{"uamTool", {"Deny"}}}, &error));
 	UAM_ASSERT(Response(fixture, "schedule-held").value("error", "").find("user denied") != std::string::npos);
 	// Read-only tools change nothing and are not held.
@@ -910,7 +919,7 @@ UAM_TEST(UamControlRulesHoldOrDenyToolsWithoutTheirOwnCard)
 
 	// A deny rule refuses the call before it runs.
 	fixture.app.settings.permission_command_rules = {OtherToolsRule("deny-other", uam::command_rules::Action::Deny)};
-	cancel = Tool(fixture, "cancel-denied", "agent_cancel", {{"runId", "missing"}});
+	nlohmann::json cancel = Tool(fixture, "cancel-denied", "agent_cancel", {{"runId", "missing"}});
 	UAM_ASSERT(cancel.value("error", "").find("permission rule") != std::string::npos);
 
 	// YOLO has no checks: the same rule does nothing there.

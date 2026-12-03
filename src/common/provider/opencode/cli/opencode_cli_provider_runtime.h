@@ -53,8 +53,6 @@ class OpenCodeCliProviderRuntime final : public IProviderRuntime
 	    std::vector<std::pair<std::string, std::string>>* = nullptr) const override;
 	std::vector<std::string> BuildStructuredLaunchArgv(const ProviderProfile& profile, const ChatSession& chat) const override;
 	std::vector<std::pair<std::string, std::string>> BuildStructuredLaunchEnvironment(const ProviderProfile& profile, const ChatSession& chat) const override;
-	void PreApproveUamControlTools(std::vector<std::string>& argv, std::vector<std::pair<std::string, std::string>>& environment,
-	    const std::filesystem::path& private_directory, bool remote) const override;
 	bool OnAcpHandleError(uam::AppState& app, uam::AcpSessionState& session, ChatSession& chat,
 	    const uam::acp_detail::AcpResponseFailureDetails& details) const override;
 	bool OnAcpHoldUnconfirmedInput(uam::AppState&, uam::AcpSessionState&, ChatSession&,

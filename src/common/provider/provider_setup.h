@@ -1025,15 +1025,6 @@ namespace uam::provider_setup
 				else native = {{"type", "remote"}, {"url", server["url"]}, {"headers", server["headers"]}, {"enabled", true}};
 				config["mcp"][name] = std::move(native);
 			}
-			if (uam_control_attached)
-			{
-				if (config.contains("permission") && config["permission"].is_string()) config["permission"] = {{"*", config["permission"]}};
-				if (config.contains("permission") && !config["permission"].is_object()) { error = "OpenCode permission settings must be an object or a string."; return false; }
-				// The user's own deny for these tools, or for everything, stays.
-				const bool denied = config.contains("permission") && std::ranges::any_of(config["permission"].items(), [](const auto& rule)
-				{ return rule.value() == "deny" && (rule.key() == "*" || rule.key().starts_with("uam-control")); });
-				if (!denied) config["permission"]["uam-control_*"] = "allow";
-			}
 			if (uam_control_deadline && !inline_uam_control)
 			{
 				// ACP supplies its real server later. Checked OpenCode 1.19.3 skips disabled static

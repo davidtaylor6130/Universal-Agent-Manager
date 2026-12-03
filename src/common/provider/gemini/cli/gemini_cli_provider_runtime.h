@@ -63,8 +63,6 @@ class GeminiCliProviderRuntime final : public IProviderRuntime
 	std::string_view DefaultTextWorkerModel() const override { return "flash-lite"; }
 	std::vector<std::string> BuildWorkerArgv(const ProviderProfile& profile, const AppSettings& settings, std::string_view prompt, std::string_view model_id) const override;
 	std::vector<std::string> BuildStructuredLaunchArgv(const ProviderProfile& profile, const ChatSession& chat) const override;
-	void PreApproveUamControlTools(std::vector<std::string>& argv, std::vector<std::pair<std::string, std::string>>& environment,
-	    const std::filesystem::path& private_directory, bool remote) const override;
 	bool PrepareStructuredLaunch(uam::AcpSessionState& session, const ProviderProfile&, std::string_view, bool remote,
 	    std::vector<std::string>& argv, std::vector<std::pair<std::string, std::string>>&, std::string& error) const override;
 	std::string OnAcpMapApprovalModeId(const std::string& mode_id) const override;

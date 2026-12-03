@@ -408,9 +408,9 @@ The [UAM tools](providers/uam-tools.md) `usage_report`, `worktree_status` and `m
 
 **Decided by David, 2026-12-01.** UAM's own tools follow the same four-mode ladder as other requests on every provider: YOLO runs everything with no checks, except `computer_use_request`, which keeps its card on YOLO (David's explicit exception); AI Review applies the user's allow, ask and deny rules first and then the AI reviewer for anything no rule decides; Default and Accept Edits apply the rules and then the mode's own behaviour; agent-file limits and the read-only and Plan ceilings hold in every mode. See [UAM tool permissions](providers/uam-tools.md#permissions).
 
-**Interim interpretation, pending David's confirmation:** `agent_cancel` is treated like `agent_delegate` and needs no approval below YOLO, because it stops only runs the calling chat started and changes no workspace, so stopping work is never harder than starting it; a read-only agent is still refused it, and a user rule can still deny it or hold it for the user. The alternative was a card in Default and Accept Edits.
+Owned-run cancellation runs immediately in YOLO and asks for approval below YOLO. Plan and read-only agents cannot cancel runs.
 
-Known gaps: Gemini's admin Plan policy outranks UAM's pre-approval, so in Gemini Plan UAM's non-read tools are refused and its read tools still ask (and are then refused by the Plan ceiling); Gemini structured chats on SSH, OpenCode V2 and Antigravity have no verified pre-approval route, so their own prompts still come first (Antigravity answers its own); a rule-held card over SSH does not survive 30 seconds of desktop silence. No provider has been run live to confirm it skips its prompt.
+Known gaps: structured Gemini, OpenCode Chat and CLI View, and Antigravity still use provider-native prompts. Gemini's Plan policy can refuse native tool requests before they reach the UAM server. A rule-held card over SSH can time out after 30 seconds of desktop silence. The pre-approval routes still need live provider validation.
 
 ## Pull request watching
 

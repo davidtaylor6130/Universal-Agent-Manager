@@ -4061,7 +4061,7 @@ UAM_TEST(UamControlDelegationUsesCapabilityAndRunSnapshotsAcrossProviders)
 	capability.agent_id = parent.agent_id;
 	capability.agent_run_id = parent.id;
 	capability.agent_delegates = parent.delegates_snapshot;
-	capability.expires_at_epoch_ms = 100000;
+	capability.expires_at_epoch_ms = uam::time::SystemEpochMillisecondsNow() + 100000;
 	app.uam_control_capabilities.push_back(capability);
 	auto session = std::make_unique<uam::AcpSessionState>();
 	session->chat_id = capability.session_chat_id;
@@ -4118,7 +4118,7 @@ UAM_TEST(UamControlDelegationUsesCapabilityAndRunSnapshotsAcrossProviders)
 	              uam::AgentDefinitionService::ExecutionCapabilityForProvider(child_provider));
 	UAM_ASSERT_EQ(status["result"].value("definitionHash", ""), child->definition_hash);
 	UAM_ASSERT_EQ(status["result"].value("transcriptChatId", ""), child->transcript_chat_id);
-	// Cancelling an owned child needs no YOLO, like delegating it; only a read-only agent session is refused.
+	// A read-only caller cannot cancel. A writable caller outside YOLO needs the user's approval.
 	app.chats.front().command_safety_tier = "off";
 	app.acp_sessions.front()->active_uam_agent_workspace_access = "read";
 	const nlohmann::json rejected_cancel = uam::UamControlService::HandleRequestForTests(
@@ -4132,7 +4132,12 @@ UAM_TEST(UamControlDelegationUsesCapabilityAndRunSnapshotsAcrossProviders)
 	    app, capability.id,
 	    {{"requestId", "cancel-allowed"}, {"method", "agent_cancel"},
 	     {"arguments", {{"runId", child_id}}}}, 1005);
-	UAM_ASSERT(cancelled.value("ok", false));
+	UAM_ASSERT(cancelled.value("pendingApproval", false));
+	UAM_ASSERT(std::ranges::find(app.agent_runs, child_id, &AgentRun::id)->status != "cancelled");
+	const auto card = uam::UamControlService::PendingApprovalForChat(app, root.id);
+	UAM_ASSERT(card.has_value());
+	UAM_ASSERT(uam::UamControlService::ResolveApproval(app, root.id, card->request_id_json, {{"uamTool", {"Allow"}}}, nullptr));
+	UAM_ASSERT_EQ(std::ranges::find(app.agent_runs, child_id, &AgentRun::id)->status, std::string("cancelled"));
 }
 
 UAM_TEST(AgentRunLedgerRecoversBackupAndInterruptsWithoutRelaunch)
