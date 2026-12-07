@@ -4,6 +4,8 @@
 #include "common/security/agent_command_limits.h"
 #include "common/security/command_rules.h"
 
+#include <regex>
+
 using namespace uam_test;
 
 #if UAM_ENABLE_RUNTIME_GEMINI_CLI || UAM_ENABLE_RUNTIME_OPENCODE_CLI || UAM_ENABLE_RUNTIME_CLAUDE_CLI || UAM_ENABLE_RUNTIME_CODEX_CLI || UAM_ENABLE_RUNTIME_COPILOT_CLI
@@ -79,9 +81,12 @@ namespace
 			{
 				std::string bytes;
 				(void)uam::io::TryReadTextFile(captured, bytes);
+				// Copilot frames with Content-Length headers; every other provider with newlines.
+				bytes = std::regex_replace(bytes, std::regex("Content-Length: \\d+\r\n\r\n"), "\n") + "\n";
 				for (std::size_t cursor = 0, end = bytes.find('\n'); end != std::string::npos; cursor = end + 1, end = bytes.find('\n', cursor))
 				{
-					const nlohmann::json reply = nlohmann::json::parse(bytes.substr(cursor, end - cursor));
+					const nlohmann::json reply = nlohmann::json::parse(bytes.substr(cursor, end - cursor), nullptr, false);
+					if (!reply.is_object()) continue;
 					if ((reply.value("type", std::string()) == "control_response" ? reply.at("response").at("request_id") : reply.value("id", nlohmann::json())) == id) return reply;
 				}
 				std::this_thread::yield();
@@ -494,7 +499,12 @@ UAM_TEST(YoloReleaseGateKeepsAgentCommandLimits)
 		const auto fixture = YoloGateFixture(provider, "yolo");
 		fixture->session->active_uam_agent_command_limits = {uam::agent_command_limits::Limits{.deny = {"git push"}}};
 		const nlohmann::json reply_id = SendCommandPermission(*fixture, provider, 1, "git push origin main");
-		UAM_ASSERT(!fixture->session->waiting_for_permission);
+		if (fixture->session->waiting_for_permission)
+		{
+			std::string reasons;
+			for (const uam::AcpDiagnosticEntryState& entry : fixture->session->diagnostics) reasons += " " + entry.reason + "(" + entry.message + ")";
+			throw TestFailure("YOLO left an agent-limited command waiting on " + provider + ":" + reasons);
+		}
 		if (ReplyAllows(fixture->sink->ReplyTo(reply_id))) throw TestFailure("YOLO let an agent-limited command through on " + provider);
 	}
 #endif
