@@ -495,7 +495,8 @@ UAM_TEST(YoloReleaseGateKeepsAgentCommandLimits)
 	// UamControlComputerUseRequiresVisibleGuiApproval.)
 	for (const std::string& provider : kYoloGateProviders)
 	{
-		if (!ProviderRuntimeRegistry::IsEnabledRuntimeId(provider)) continue;
+		// Codex (like Antigravity) refuses agents with command limits at launch: it runs commands without asking UAM.
+		if (provider == "codex-cli" || !ProviderRuntimeRegistry::IsEnabledRuntimeId(provider)) continue;
 		const auto fixture = YoloGateFixture(provider, "yolo");
 		fixture->session->active_uam_agent_command_limits = {uam::agent_command_limits::Limits{.deny = {"git push"}}};
 		const nlohmann::json reply_id = SendCommandPermission(*fixture, provider, 1, "git push origin main");
