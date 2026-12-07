@@ -387,7 +387,7 @@ namespace
 	{
 		auto fixture = std::make_unique<ProviderPermissionFixture>(provider, false);
 		uam::AcpSessionState& session = *fixture->session;
-		session.active_uam_agent_workspace_access.clear();
+		session.active_uam_agent_workspace_access = "write"; // An ordinary chat, not a captured read-only turn.
 		session.active_uam_agent_id.clear();
 		if (provider == "codex-cli") session.protocol_kind = "codex-app-server", session.codex_thread_id = session.session_id;
 		if (provider == "copilot-cli") session.protocol_kind = "copilot-sdk";
@@ -471,7 +471,7 @@ UAM_TEST(YoloReleaseGateDefaultStillHoldsTheSameCommands)
 		{
 			const std::string& command = kYoloGateCommands[i];
 			(void)SendCommandPermission(*fixture, provider, static_cast<int>(i) + 1, command);
-			uam::AcpPendingPermissionState& pending = fixture->session->pending_permission;
+			const uam::AcpPendingPermissionState pending = fixture->session->pending_permission;
 			if (!fixture->session->waiting_for_permission || !pending.command_rule_hold)
 				throw TestFailure("Default did not hold on " + provider + ": " + command);
 			std::string error;
