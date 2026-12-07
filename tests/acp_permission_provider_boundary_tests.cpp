@@ -1,8 +1,12 @@
 #include "test_harness.h"
+#include "common/runtime/acp/acp_session_internal.h"
+#include "common/runtime/acp/acp_permissions.h"
+#include "common/security/agent_command_limits.h"
+#include "common/security/command_rules.h"
 
 using namespace uam_test;
 
-#if UAM_ENABLE_RUNTIME_GEMINI_CLI || UAM_ENABLE_RUNTIME_OPENCODE_CLI || UAM_ENABLE_RUNTIME_CLAUDE_CLI
+#if UAM_ENABLE_RUNTIME_GEMINI_CLI || UAM_ENABLE_RUNTIME_OPENCODE_CLI || UAM_ENABLE_RUNTIME_CLAUDE_CLI || UAM_ENABLE_RUNTIME_CODEX_CLI || UAM_ENABLE_RUNTIME_COPILOT_CLI
 namespace
 {
 	struct ProviderBoundarySink
@@ -65,6 +69,24 @@ namespace
 			}
 			UAM_ASSERT(false && "Private provider permission response fence was not delivered.");
 			return {};
+		}
+
+		/// <summary>The one reply (JSON-RPC or Claude control response) addressed to id, waiting for it to arrive.</summary>
+		nlohmann::json ReplyTo(const nlohmann::json& id) const
+		{
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+			while (std::chrono::steady_clock::now() < deadline)
+			{
+				std::string bytes;
+				(void)uam::io::TryReadTextFile(captured, bytes);
+				for (std::size_t cursor = 0, end = bytes.find('\n'); end != std::string::npos; cursor = end + 1, end = bytes.find('\n', cursor))
+				{
+					const nlohmann::json reply = nlohmann::json::parse(bytes.substr(cursor, end - cursor));
+					if ((reply.value("type", std::string()) == "control_response" ? reply.at("response").at("request_id") : reply.value("id", nlohmann::json())) == id) return reply;
+				}
+				std::this_thread::yield();
+			}
+			throw TestFailure("No provider reply to " + id.dump());
 		}
 	};
 
@@ -348,5 +370,132 @@ UAM_TEST(OpenCodeCapturedReadDoomLoopRequiresNativeQuestionMetadata)
 	}
 	UAM_ASSERT_EQ(mcp_refused.size(), std::size_t(2));
 	UAM_ASSERT(std::ranges::all_of(mcp_refused, [](bool value) { return value; }));
+#endif
+}
+
+// YOLO release gate. YOLO approves everything UAM is asked about: no built-in or user rule, possible-match hold or
+// remote-commit ask applies (docs/providers/permissions/rules.md). These cases drive each provider's real permission
+// path (generic ACP for Gemini/OpenCode, Claude stream-json, Codex app-server, Copilot SDK) through its wire parser and
+// read the reply the provider receives. Antigravity answers its own prompts headlessly, so it has no path to drive.
+#if UAM_ENABLE_RUNTIME_GEMINI_CLI || UAM_ENABLE_RUNTIME_OPENCODE_CLI || UAM_ENABLE_RUNTIME_CLAUDE_CLI || UAM_ENABLE_RUNTIME_CODEX_CLI || UAM_ENABLE_RUNTIME_COPILOT_CLI
+namespace
+{
+	// Each one is held by a built-in ask rule, a possible match or the remote-commit rule below YOLO.
+	const std::vector<std::string> kYoloGateCommands = {"echo $HOME", "rm -rf somedir", "make && rm x", "git push origin main", "cat .env", "cat *"};
+
+	std::unique_ptr<ProviderPermissionFixture> YoloGateFixture(const std::string& provider, const std::string& tier)
+	{
+		auto fixture = std::make_unique<ProviderPermissionFixture>(provider, false);
+		uam::AcpSessionState& session = *fixture->session;
+		session.active_uam_agent_workspace_access.clear();
+		session.active_uam_agent_id.clear();
+		if (provider == "codex-cli") session.protocol_kind = "codex-app-server", session.codex_thread_id = session.session_id;
+		if (provider == "copilot-cli") session.protocol_kind = "copilot-sdk";
+		fixture->app.chats.front().command_safety_tier = tier;
+		fixture->app.settings.permission_command_rules = uam::command_rules::DefaultRules();
+		return fixture;
+	}
+
+	/// <summary>Sends one shell-command permission request in the provider's own wire format; returns the id its reply carries.</summary>
+	nlohmann::json SendCommandPermission(ProviderPermissionFixture& fixture, const std::string& provider, int n, const std::string& command)
+	{
+		const std::string tool = "yolo-gate-" + std::to_string(n);
+		if (provider == "claude-cli")
+		{
+			fixture.ClaudeRequest(tool, "Bash", {{"command", command}});
+			return tool;
+		}
+		if (provider == "codex-cli" || provider == "copilot-cli")
+		{
+			const nlohmann::json line = provider == "codex-cli"
+			    ? nlohmann::json{{"jsonrpc", "2.0"}, {"id", n}, {"method", "item/commandExecution/requestApproval"},
+			          {"params", {{"threadId", fixture.session->codex_thread_id}, {"itemId", tool}, {"command", command}, {"cwd", fixture.temp.root.string()}}}}
+			    : nlohmann::json{{"jsonrpc", "2.0"}, {"method", "session.event"}, {"params", {{"sessionId", fixture.session->session_id},
+			          {"event", {{"type", "permission.requested"}, {"id", "event-" + tool}, {"data", {{"requestId", tool},
+			              {"permissionRequest", {{"kind", "shell"}, {"fullCommandText", command}, {"toolCallId", tool}}}}}}}}}};
+			UAM_ASSERT(uam::ProcessAcpLineForTests(fixture.app, *fixture.session, fixture.app.chats.front(), line.dump()));
+			return provider == "codex-cli" ? nlohmann::json(n) : nlohmann::json("uam-permission:" + nlohmann::json(tool).dump());
+		}
+		fixture.GenericRequest(n, "execute", "Run a command", "Allow once", {{"command", command}});
+		return n;
+	}
+
+	bool ReplyAllows(const nlohmann::json& reply)
+	{
+		if (reply.value("type", std::string()) == "control_response") return reply.at("response").at("response").at("behavior") == "allow";
+		if (reply.contains("params")) return reply.at("params").at("result").at("kind") == "approve-once";
+		const nlohmann::json& result = reply.at("result");
+		if (result.contains("decision")) return result.at("decision") == uam::acp_permissions::kAcceptDecision;
+		return result.at("outcome").at("outcome") == "selected" && result.at("outcome").at("optionId") == "once";
+	}
+
+	bool RuleDecided(const uam::AcpSessionState& session)
+	{
+		return std::ranges::any_of(session.diagnostics, [](const uam::AcpDiagnosticEntryState& entry) {
+			return entry.reason == "held_by_rule" || entry.reason == "denied_by_rule" || entry.reason == "remote_commit_held";
+		});
+	}
+
+	const std::vector<std::string> kYoloGateProviders = {"gemini-cli", "opencode-cli", "claude-cli", "codex-cli", "copilot-cli"};
+}
+#endif
+
+UAM_TEST(YoloReleaseGateApprovesEveryCommandOnEachProviderPath)
+{
+#if UAM_ENABLE_RUNTIME_GEMINI_CLI || UAM_ENABLE_RUNTIME_OPENCODE_CLI || UAM_ENABLE_RUNTIME_CLAUDE_CLI || UAM_ENABLE_RUNTIME_CODEX_CLI || UAM_ENABLE_RUNTIME_COPILOT_CLI
+	for (const std::string& provider : kYoloGateProviders)
+	{
+		if (!ProviderRuntimeRegistry::IsEnabledRuntimeId(provider)) continue;
+		const auto fixture = YoloGateFixture(provider, "yolo");
+		for (std::size_t i = 0; i < kYoloGateCommands.size(); ++i)
+		{
+			const std::string& command = kYoloGateCommands[i];
+			const nlohmann::json reply_id = SendCommandPermission(*fixture, provider, static_cast<int>(i) + 1, command);
+			if (fixture->session->waiting_for_permission || !fixture->session->pending_permission.request_id_json.empty() || RuleDecided(*fixture->session))
+				throw TestFailure("YOLO surfaced a prompt on " + provider + ": " + command);
+			if (!ReplyAllows(fixture->sink->ReplyTo(reply_id))) throw TestFailure("YOLO did not allow on " + provider + ": " + command);
+		}
+	}
+#endif
+}
+
+UAM_TEST(YoloReleaseGateDefaultStillHoldsTheSameCommands)
+{
+#if UAM_ENABLE_RUNTIME_GEMINI_CLI || UAM_ENABLE_RUNTIME_OPENCODE_CLI || UAM_ENABLE_RUNTIME_CLAUDE_CLI || UAM_ENABLE_RUNTIME_CODEX_CLI || UAM_ENABLE_RUNTIME_COPILOT_CLI
+	// The paired check: the same requests on the same path are held by rules below YOLO, so the gate above is live.
+	for (const std::string& provider : kYoloGateProviders)
+	{
+		if (!ProviderRuntimeRegistry::IsEnabledRuntimeId(provider)) continue;
+		const auto fixture = YoloGateFixture(provider, "off");
+		for (std::size_t i = 0; i < kYoloGateCommands.size(); ++i)
+		{
+			const std::string& command = kYoloGateCommands[i];
+			(void)SendCommandPermission(*fixture, provider, static_cast<int>(i) + 1, command);
+			uam::AcpPendingPermissionState& pending = fixture->session->pending_permission;
+			if (!fixture->session->waiting_for_permission || !pending.command_rule_hold)
+				throw TestFailure("Default did not hold on " + provider + ": " + command);
+			std::string error;
+			UAM_ASSERT(uam::ResolveAcpPermission(fixture->app, fixture->session->chat_id, pending.request_id_json,
+			    uam::acp_detail::RejectPermissionOptionId(pending), false, &error));
+		}
+		UAM_ASSERT(RuleDecided(*fixture->session));
+	}
+#endif
+}
+
+UAM_TEST(YoloReleaseGateKeepsAgentCommandLimits)
+{
+#if UAM_ENABLE_RUNTIME_GEMINI_CLI || UAM_ENABLE_RUNTIME_OPENCODE_CLI || UAM_ENABLE_RUNTIME_CLAUDE_CLI || UAM_ENABLE_RUNTIME_CODEX_CLI || UAM_ENABLE_RUNTIME_COPILOT_CLI
+	// An agent file's command limits still refuse under YOLO. (Computer Use still asking under YOLO is
+	// UamControlComputerUseRequiresVisibleGuiApproval.)
+	for (const std::string& provider : kYoloGateProviders)
+	{
+		if (!ProviderRuntimeRegistry::IsEnabledRuntimeId(provider)) continue;
+		const auto fixture = YoloGateFixture(provider, "yolo");
+		fixture->session->active_uam_agent_command_limits = {uam::agent_command_limits::Limits{.deny = {"git push"}}};
+		const nlohmann::json reply_id = SendCommandPermission(*fixture, provider, 1, "git push origin main");
+		UAM_ASSERT(!fixture->session->waiting_for_permission);
+		if (ReplyAllows(fixture->sink->ReplyTo(reply_id))) throw TestFailure("YOLO let an agent-limited command through on " + provider);
+	}
 #endif
 }
