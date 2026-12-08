@@ -632,7 +632,7 @@ UAM_TEST(HeldQueueJournalSaveStopsRetryingInsteadOfLoopingForEver)
 	queued.id = "held-follow-up";
 	queued.text = "Held follow-up.";
 	fixture.Chat().acp_queued_prompts.push_back(queued);
-	UAM_ASSERT(ChatRepository::SaveChat(fixture.app.data_root, fixture.Chat()));
+	UAM_ASSERT(ChatRepository::SaveQueuedPromptOutbox(fixture.app.data_root, fixture.Chat()));
 	UAM_ASSERT(fs::exists(fixture.app.data_root / "queue-outboxes" / "stall-chat.json"));
 	fixture.Chat().acp_queue_held = true;
 	fixture.Chat().acp_queue_storage_error = true;
