@@ -103,10 +103,12 @@ namespace uam::prompt_recovery
 		}
 		return true;
 	}
-	// A record bound to a provider the chat no longer uses can never match, so it would refuse every later send (#1186).
+	// A well-formed record bound to a provider the chat no longer uses can never match, so it would refuse every later
+	// send (#1186). Malformed records stay: they are the fail-closed marker for a recovery carrier that could not be read.
 	inline bool DropForeignProviderRecords(ChatSession& chat)
 	{
-		return std::erase_if(chat.acp_unsent_prompt_recoveries, [&chat](const AcpUnsentPromptRecovery& value) { return value.provider_id != chat.provider_id; }) > 0;
+		return std::erase_if(chat.acp_unsent_prompt_recoveries, [&chat](const AcpUnsentPromptRecovery& value)
+		{ return value.version == 1 && value.chat_id == chat.id && !value.provider_id.empty() && value.provider_id != chat.provider_id; }) > 0;
 	}
 	inline bool HasCapturedPolicy(const AcpQueuedUserPromptState& prompt)
 	{
