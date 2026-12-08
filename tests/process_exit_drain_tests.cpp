@@ -11,6 +11,7 @@
 #include "remote/runner_bootstrap.h"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <cstring>
@@ -237,26 +238,40 @@ UAM_TEST(StdioProcessOutputPipesHoldABurstWithoutAReader)
 UAM_TEST(StoppedFixtureChildNoLongerHoldsItsWorkingFolder)
 {
 	// A test removes its folder right after stopping its fake provider; a child still exiting keeps it (#1213).
-	// One stop rarely races the exit, so the case repeats it until a missing wait would show.
-	for (int attempt = 0; attempt < 30; ++attempt)
+	// Six lanes stop children at once, as parallel test processes do on a loaded host, where that exit races the removal.
+	std::atomic<int> unstarted{0};
+	std::atomic<int> held{0};
 	{
-		TempDir temp("uam-stopped-child-folder");
-		uam::platform::StdioProcessPlatformFields process;
+		std::vector<std::jthread> lanes;
+		for (int lane = 0; lane < 6; ++lane)
+			lanes.emplace_back([&unstarted, &held, lane]
+			{
+				for (int attempt = 0; attempt < 10; ++attempt)
+				{
+					TempDir temp("uam-stopped-child-folder-" + std::to_string(lane));
+					uam::platform::StdioProcessPlatformFields process;
 #if defined(_WIN32)
-		const std::vector<std::string> argv = {"cmd.exe", "/d", "/s", "/c", "more > held.txt"};
+					const std::vector<std::string> argv = {"cmd.exe", "/d", "/s", "/c", "more > held.txt"};
 #else
-		const std::vector<std::string> argv = {"/bin/sh", "-c", "cat > held.txt"};
+					const std::vector<std::string> argv = {"/bin/sh", "-c", "cat > held.txt"};
 #endif
-		std::string error;
-		UAM_ASSERT(PlatformServicesFactory::Instance().process_service.StartStdioProcess(process, temp.root, argv, &error));
-		const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-		while (!fs::exists(temp.root / "held.txt") && std::chrono::steady_clock::now() < deadline)
-			std::this_thread::sleep_for(std::chrono::milliseconds(5));
-		UAM_ASSERT(fs::exists(temp.root / "held.txt"));
-		StopStdioProcessAndWait(process);
-		std::error_code removed;
-		fs::remove_all(temp.root, removed);
-		UAM_ASSERT(!removed);
-		UAM_ASSERT(!fs::exists(temp.root));
+					std::string error;
+					if (!PlatformServicesFactory::Instance().process_service.StartStdioProcess(process, temp.root, argv, &error))
+					{
+						++unstarted;
+						continue;
+					}
+					const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+					while (!fs::exists(temp.root / "held.txt") && std::chrono::steady_clock::now() < deadline)
+						std::this_thread::sleep_for(std::chrono::milliseconds(5));
+					if (!fs::exists(temp.root / "held.txt")) ++unstarted;
+					StopStdioProcessAndWait(process);
+					std::error_code removed;
+					fs::remove_all(temp.root, removed);
+					if (removed || fs::exists(temp.root)) ++held;
+				}
+			});
 	}
+	UAM_ASSERT_EQ(unstarted.load(), 0);
+	UAM_ASSERT_EQ(held.load(), 0);
 }
