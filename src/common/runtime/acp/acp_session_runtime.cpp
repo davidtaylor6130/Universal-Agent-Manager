@@ -4473,11 +4473,10 @@ For desktop observation and input, use only the provider's built-in controller; 
 			}
 			return true;
 		}
+		// The turn ended before the steer arrived, so it is ordinary direct input and takes Send's admission,
+		// which also holds it while the provider's CLI check is pending instead of refusing it (#749).
 		if (!uam::AcpSessionHasActiveTurn(session))
-		{
-			steering_prompt.priority_steer = false;
-			return StartAcpUserPrompt(app, session, *chat, steering_prompt, error_out);
-		}
+			return SendAcpPrompt(app, chat_id, text, markdown_store_files, attachments, goal_mode, error_out, goal_id, computer_use_mode);
 		if (uam::compute_pools::IsWaiting(session, GetAppTimeSeconds()))
 		{
 			if (error_out != nullptr) *error_out = "Wait for a compute pool slot before steering.";
