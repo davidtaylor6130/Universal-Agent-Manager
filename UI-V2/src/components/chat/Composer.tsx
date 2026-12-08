@@ -353,8 +353,8 @@ export function ComposerToolbar({
     : [{ id: 'provider', name: 'Ask in provider', description: 'Respond to permission prompts in the provider interface.' }]
   const running = Boolean(acp?.processing)
   const steerPreferred = useAppStore((state) => state.steerActiveTurnOnSend)
-  // Saving an edit and submitting a composer question keep their own Send action.
-  const alternateSendEligible = !editing && !holdSend
+  // Saving an edit, submitting a composer question and a local command such as /compact keep their own Send action.
+  const alternateSendEligible = !editing && !holdSend && sendLabel === undefined
   // A turn held for a compute pool slot has not reached the provider, so Send queues behind it.
   const steerByDefault = running && steerPreferred && alternateSendEligible && !acp?.computePoolWait
   // Providers without native steering stop the running turn and send the steer first; say so before Send.

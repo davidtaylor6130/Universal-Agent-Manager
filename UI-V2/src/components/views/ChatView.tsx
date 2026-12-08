@@ -1826,6 +1826,15 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     }
   }
 
+  // Local commands neither queue nor steer, so Send names what the command does instead of Queue or Steer (#750).
+  const commandDraft = draft.trim()
+  const sideCommandsAvailable = !isCompanionContext()
+  const commandSendLabel = editingMessageIndex !== null ? undefined
+    : compactCommandInstructions(commandDraft) !== null ? 'Compact context'
+    : sideCommandsAvailable && !session.temporaryParentChatId && commandDraft === '/side' ? 'Open side chat'
+    : sideCommandsAvailable && session.temporaryParentChatId && commandDraft === '/side-return' ? 'Return to parent chat'
+    : sideCommandsAvailable && session.temporaryParentChatId && commandDraft === '/side-dismiss' ? 'Dismiss side chat'
+    : undefined
   const submit = async (event?: FormEvent, promptOverride?: string, steerOverride?: boolean) => {
     event?.preventDefault()
     // While a turn runs, Send follows the saved active-turn preference unless the alternate action overrides it.
@@ -4521,7 +4530,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
               providerSwitchUnlocked={providerSwitchOverrideUnlocks(acp)}
               canSend={questionInComposer ? questionSubmitState === 'ready' : editingMessageIndex !== null ? canSaveEdit : canSend}
               editing={editingMessageIndex !== null}
-              sendLabel={questionInComposer ? 'Submit answers' : undefined}
+              sendLabel={questionInComposer ? 'Submit answers' : commandSendLabel}
               sendTitle={staleUnsentEditor ? 'Save edit paused: open Notifications for recovery, or cancel the edit.' : undefined}
               holdSend={questionInComposer}
               runtimeStatusLabel={statusLabel(providerRuntime)}
