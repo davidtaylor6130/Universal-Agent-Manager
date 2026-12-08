@@ -798,6 +798,11 @@ UAM_TEST(SubprocessAndNetworkBridgeWorkersLeaveTheSharedFileLanes)
 	const std::size_t shutdown = application.find("void Application::Shutdown()");
 	const std::size_t first_statement = application.find_first_not_of(" \t\r\n", application.find('{', shutdown) + 1);
 	UAM_ASSERT(application.find("uam::remote::BeginRunnerShutdown();", shutdown) < application.find(';', first_statement) + 1);
+	// Closing the window joins the bridge workers before Application::Shutdown runs, so it starts the quit budget first (#872).
+	const std::string client = ReadFile(source_root / "src/cef/uam_cef_client.cpp");
+	const std::size_t close = client.find("void UamCefClient::OnBeforeClose(");
+	UAM_ASSERT(close != std::string::npos);
+	UAM_ASSERT(client.find("uam::remote::BeginRunnerShutdown();", close) < client.find("m_queryHandler.reset();", close));
 	for (const auto& [file, handlers] : workers)
 	{
 		const std::string source = ReadFile(source_root / file);

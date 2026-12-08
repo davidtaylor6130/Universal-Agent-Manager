@@ -8,6 +8,7 @@
 #include "include/views/cef_window.h"
 #include "common/runtime/app_time.h"
 #include "common/utils/diagnostic_log.h"
+#include "remote/runner_client.h"
 #include "include/cef_task.h"
 
 #include "include/wrapper/cef_helpers.h"
@@ -126,6 +127,9 @@ bool UamCefClient::DoClose(CefRefPtr<CefBrowser> /*browser*/)
 void UamCefClient::OnBeforeClose(CefRefPtr<CefBrowser> browser)
 {
 	CEF_REQUIRE_UI_THREAD();
+	// This browser closing always quits the app, and the handler reset below joins the bridge worker threads. A remote
+	// wait one of them is in must end within the quit budget, not after its 45-second contact or 15-second request (#872).
+	uam::remote::BeginRunnerShutdown();
 	if (m_router != nullptr)
 	{
 		m_router->OnBeforeClose(browser);
