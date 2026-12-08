@@ -1076,10 +1076,9 @@ void UamQueryHandler::HandleDiscoverProviderModels(CefRefPtr<CefBrowser> browser
 		}
 		else
 		{
-			const std::filesystem::path requested_workspace =
-			    uam::paths::NormalizeExistingPath(uam::paths::AbsolutePathNoThrow(
-			        PlatformServicesFactory::Instance().path_service.ExpandLeadingTildePath(
-			            requested_workspace_text)));
+			const std::filesystem::path absolute_workspace = uam::paths::AbsolutePathNoThrow(
+			    PlatformServicesFactory::Instance().path_service.ExpandLeadingTildePath(requested_workspace_text));
+			const std::filesystem::path requested_workspace = uam::paths::NormalizeExistingPath(absolute_workspace);
 			const auto matching_folder = std::ranges::find_if(
 			    m_app.folders, [&requested_workspace](const ChatFolder& folder) {
 				    if (!uam::paths::IsControllerLocalWorkspace(folder)) return false;
@@ -1091,8 +1090,22 @@ void UamQueryHandler::HandleDiscoverProviderModels(CefRefPtr<CefBrowser> browser
 			    });
 			if (matching_folder == m_app.folders.end())
 			{
-				cb->Failure(400, "Model discovery requires a configured workspace folder.");
-				return;
+				// The picker also uses the resolved workspace of an existing chat, including its worktree.
+				// Match the same path we publish to the picker, without probing every chat on disk.
+				const std::filesystem::path advertised_workspace = absolute_workspace.lexically_normal();
+				const bool matches_chat = !requested_workspace.empty() && std::ranges::any_of(
+				    m_app.chats, [&](const ChatSession& candidate) {
+					    const bool has_saved_workspace = !uam::strings::IsBlank(candidate.workspace_directory) ||
+					                                     uam::paths::HasGitWorktreeDirectory(candidate);
+					    return has_saved_workspace && !candidate.imported_read_only &&
+					           uam::paths::IsControllerLocalWorkspace(candidate) &&
+					           uam::paths::ResolveWorkspaceRootPath(m_app, candidate).lexically_normal() == advertised_workspace;
+				    });
+				if (!matches_chat)
+				{
+					cb->Failure(400, "Model discovery requires a configured folder or an existing chat workspace.");
+					return;
+				}
 			}
 			workspace_directory = uam::paths::PortablePathString(requested_workspace);
 		}

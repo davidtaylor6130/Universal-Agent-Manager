@@ -9,6 +9,7 @@
 #include "app/opencode_native_activity_service.h"
 #include "app/agent_definition_service.h"
 #include "app/attachment_preview_service.h"
+#include "app/provider_worker_command.h"
 #include "common/provider/structured_attachments.h"
 #include "common/utils/base64.h"
 #include "common/utils/diagnostic_log.h"
@@ -19,6 +20,7 @@
 #include "common/utils/string_utils.h"
 #include "common/utils/nlohmann_json_utils.h"
 #include "common/config/execution_host_config.h"
+#include "common/config/provider_chat_defaults.h"
 #include "common/paths/path_utils.h"
 #include "common/platform/platform_services.h"
 #include "common/platform/platform_state_fields.h"
@@ -28,6 +30,7 @@
 #include <chrono>
 #include <functional>
 #include <optional>
+#include <sstream>
 #include "common/runtime/acp/acp_protocol_methods.h"
 #include "common/runtime/acp/acp_statuses.h"
 #include "common/usage/transcript_usage.h"
@@ -433,6 +436,40 @@ const char* OpenCodeCliProviderRuntime::RuntimeId() const
 	return uam::provider_ids::kOpenCodeCli;
 }
 
+
+std::optional<nlohmann::json> OpenCodeCliProviderRuntime::ReadStandaloneModelCatalog(const ProviderProfile& profile,
+	const std::filesystem::path& workspace, std::stop_token stop, std::string& error) const
+{
+	uam::ProviderWorkerInvocation invocation;
+	invocation.direct_process = true;
+	invocation.structured_stdout = true;
+	invocation.argv = uam::provider_runtime_internal::SplitInteractiveCommandOrDefault(profile, "opencode");
+	invocation.argv.insert(invocation.argv.end(), {"models", "--standalone", "--log-level", "error"});
+	const auto result = uam::ExecuteProviderWorkerInvocation(invocation, workspace, 30000, stop);
+	if (stop.stop_requested() || result.canceled || !result.ok || result.exit_code != 0 || result.timed_out || result.output_truncated)
+	{
+		// The start error is UAM's own text; provider stderr stays out of the user-visible message.
+		error = result.timed_out ? "OpenCode model discovery timed out."
+		    : !result.error.empty() ? "OpenCode CLI could not list models: " + result.error
+		    : "OpenCode CLI could not list models (exit code " + std::to_string(result.exit_code) + ").";
+		return std::nullopt;
+	}
+
+	nlohmann::json models = nlohmann::json::array();
+	std::unordered_set<std::string> seen;
+	std::istringstream lines(result.output);
+	for (std::string line; std::getline(lines, line);)
+	{
+		const std::string id = uam::strings::Trim(line);
+		const auto slash = id.find('/');
+		if (slash == 0 || slash == std::string::npos || slash + 1 == id.size() ||
+		    !uam::provider_chat_defaults::IsAllowedModelId(id) || !seen.insert(id).second) continue;
+		models.push_back({{"id", id}, {"name", id}, {"description", "Advertised by OpenCode CLI."}});
+	}
+	if (!models.empty()) return models;
+	error = "OpenCode CLI did not return a model list.";
+	return std::nullopt;
+}
 
 std::vector<std::string> OpenCodeCliProviderRuntime::BuildInteractiveArgv(const ProviderProfile& profile, const ChatSession& chat, const AppSettings& settings) const
 {

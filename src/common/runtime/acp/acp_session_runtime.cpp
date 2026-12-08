@@ -5163,6 +5163,24 @@ For desktop observation and input, use only the provider's built-in controller; 
 				    *provider, version->second.installed_version, host_id != uam::execution_hosts::kLocalHostId);
 				if (!incompatible.empty())
 				{
+					if (app.provider_model_catalog != nullptr &&
+					    ProviderModelCatalogService::CanListModelsWithOpenCodeV2(normalized_provider_id, *host, version->second))
+					{
+						const std::string update_block = ProviderCliLaunchBlockReason(app, normalized_provider_id, host_id);
+						if (!update_block.empty())
+						{
+							if (error_out != nullptr) *error_out = update_block;
+							return false;
+						}
+						BackgroundAdmission admission = AdmitBackgroundStart(app, "discovery:" + provider->id + "@" + host_id + ":" + workspace, host_id);
+						if (!admission.admitted)
+						{
+							if (error_out) *error_out = admission.message;
+							if (admission_held != nullptr) *admission_held = true;
+							return false;
+						}
+						return app.provider_model_catalog->StartOpenCodeModelDiscovery(*provider, *host, workspace, error_out, std::move(admission.lease));
+					}
 					if (error_out != nullptr) *error_out = incompatible;
 					return false;
 				}
@@ -5291,7 +5309,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 			const std::string compatibility_error = ProviderRuntimeRegistry::ResolveById(retry->provider_id).LocalCliCompatibilityError(app);
 			std::string launch_error;
 			bool started = false;
-			if (compatibility_error.empty())
+			if (compatibility_error.empty() || retry->provider_id == uam::provider_ids::kOpenCodeCli)
 			{
 				started = StartEphemeralAcpModelDiscovery(app, retry->provider_id,
 				    retry->workspace_directory, retry->execution_host_id, &launch_error);
@@ -5304,8 +5322,8 @@ For desktop observation and input, use only the provider's built-in controller; 
 			else
 			{
 				app.provider_model_catalog->RememberRefreshFailure(retry->provider_id,
-				    uam::strings::NonEmptyOrFallback(compatibility_error,
-				        uam::strings::NonEmptyOrFallback(launch_error,
+				    uam::strings::NonEmptyOrFallback(launch_error,
+				        uam::strings::NonEmptyOrFallback(compatibility_error,
 				            "Provider model discovery retry failed.")),
 				    retry->workspace_directory, retry->execution_host_id);
 			}

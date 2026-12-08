@@ -2948,3 +2948,56 @@ UAM_TEST(ClaudeNativeDiscoveryKeepsSessionInStartingWorkspaceAfterCd)
 	UAM_ASSERT_EQ(global.chats.front().workspace_directory, workspace.string());
 #endif
 }
+
+#if UAM_ENABLE_RUNTIME_OPENCODE_CLI
+UAM_TEST(OpenCodeUnsupportedChatProtocolCanStillDiscoverModels)
+{
+	TempDir temp("uam-opencode-model-list");
+#if defined(_WIN32)
+	UAM_ASSERT(uam::io::WriteTextFile(temp.root / "opencode.cmd",
+	    "@echo off\r\nif not \"%~1\"==\"models\" exit /b 1\r\nif not \"%~2\"==\"--standalone\" exit /b 1\r\n"
+	    "echo fixture/model-one\r\necho fixture/model-one\r\necho Invalid output line\r\n"));
+	const char path_separator = ';';
+#else
+	const fs::path cli = temp.root / "opencode";
+	UAM_ASSERT(uam::io::WriteTextFile(cli,
+	    "#!/bin/sh\n[ \"$1\" = models ] && [ \"$2\" = --standalone ] || exit 1\n"
+	    "printf '%s\\n' 'fixture/model-one' 'fixture/model-one' 'Invalid output line'\n"));
+	fs::permissions(cli, fs::perms::owner_exec, fs::perm_options::add);
+	const char path_separator = ':';
+#endif
+	uam::AppState app;
+	app.data_root = temp.root;
+	app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+	app.settings.execution_hosts = {uam::execution_hosts::LocalHost()};
+	const std::string provider = "opencode-cli";
+	ProviderProfile* profile = ProviderProfileStore::FindById(app.provider_profiles, provider);
+	UAM_ASSERT(profile != nullptr);
+	ScopedEnvVar search_path("PATH", temp.root.string() + path_separator + uam::env::GetNonEmptyString("PATH").value_or(""));
+	auto& version = app.runtime_cli_versions_by_provider_id[provider];
+	version.checked = true;
+	version.installed_version = "2.3.2";
+	version.execution_host = app.settings.execution_hosts.front();
+	app.provider_model_catalog = std::make_unique<uam::ProviderModelCatalogService>();
+	app.provider_model_catalog->Initialize(app.data_root, app.provider_profiles);
+	app.provider_model_catalog->SetExecutionHostContext(app.settings.execution_hosts);
+
+	const std::string workspace = temp.root.string();
+	UAM_ASSERT(!ProviderRuntimeRegistry::Resolve(*profile).StructuredCliVersionError(*profile, version.installed_version, false).empty());
+	std::string error;
+	(void)ProviderRuntimeRegistry::Resolve(*profile).ReadStandaloneModelCatalog(*profile, temp.root, {}, error);
+	UAM_ASSERT_EQ(error, std::string{});
+	UAM_ASSERT(uam::StartEphemeralAcpModelDiscovery(app, provider, workspace, "local", &error));
+	UAM_ASSERT(app.acp_sessions.empty());
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+	while (app.provider_model_catalog->ActiveNativeModelDiscoveries() != 0 && std::chrono::steady_clock::now() < deadline)
+	{
+		(void)app.provider_model_catalog->Poll();
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	}
+	UAM_ASSERT_EQ(app.provider_model_catalog->ActiveNativeModelDiscoveries(), std::size_t{0});
+	const auto models = app.provider_model_catalog->GetCachedProviderModels(provider, workspace);
+	UAM_ASSERT_EQ(models.size(), std::size_t{1});
+	UAM_ASSERT_EQ(models.front().at("id").get<std::string>(), std::string("fixture/model-one"));
+}
+#endif

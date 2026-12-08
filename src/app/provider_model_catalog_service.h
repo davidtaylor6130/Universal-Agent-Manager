@@ -25,6 +25,7 @@ namespace uam
 {
 
 struct AsyncCommandTask;
+struct CliProviderVersionState;
 
 class ProviderModelCatalogService
 {
@@ -45,6 +46,9 @@ class ProviderModelCatalogService
 
 	/// Start an explicit background read of local OpenCode configuration, retaining the current cache.
 	bool StartConfiguredOpenCodeRefresh();
+	static bool CanListModelsWithOpenCodeV2(std::string_view provider_id, const ExecutionHost& host, const CliProviderVersionState& version);
+	/// <summary>Lists OpenCode models with its standalone catalogue command, independent of chat protocol compatibility.</summary>
+	bool StartOpenCodeModelDiscovery(const ProviderProfile& profile, const ExecutionHost& host, const std::string& workspace, std::string* error_out = nullptr, uam::host_admission::HeldLease admission = {});
 	/// <summary>Lists the native Antigravity catalogue without opening a conversation on the selected host.</summary>
 	/// <summary>admission is the host admission place the caller took for this background work; the worker holds it until it ends.</summary>
 	bool StartAntigravityModelDiscovery(const ProviderProfile& profile, const ExecutionHost& host, const std::string& workspace, std::string* error_out = nullptr, uam::host_admission::HeldLease admission = {});
@@ -255,6 +259,7 @@ class ProviderModelCatalogService
 	};
 	struct NativeModelDiscovery
 	{
+		std::string provider_id;
 		std::string scope_key;
 		bool metadata_only = false;
 		std::string workspace;

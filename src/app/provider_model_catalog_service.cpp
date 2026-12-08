@@ -383,7 +383,12 @@ bool ProviderModelCatalogService::Poll()
 	}
 	for (const auto& task : completed)
 	{
-		if (task->state->models)
+		if (task->state->models && task->provider_id == uam::provider_ids::kOpenCodeCli)
+		{
+			(void)RememberSuccessfulModels(task->provider_id, *task->state->models,
+			    task->workspace, nlohmann::json::array(), task->host_id, task->scope_key);
+		}
+		else if (task->state->models)
 		{
 			if (task->metadata_only && !task->state->models->empty())
 			{
@@ -404,7 +409,7 @@ bool ProviderModelCatalogService::Poll()
 			(void)RememberSuccessfulModels(uam::provider_ids::kAntigravityCli, models,
 			    task->workspace, nlohmann::json::array(), task->host_id, task->scope_key);
 		}
-		if (!task->state->error.empty() || !task->state->models) RememberRefreshFailure(uam::provider_ids::kAntigravityCli, task->state->error,
+		if (!task->state->error.empty() || !task->state->models) RememberRefreshFailure(task->provider_id, task->state->error,
 		    task->workspace, task->host_id, task->scope_key);
 		updated = true;
 	}
@@ -484,6 +489,7 @@ bool ProviderModelCatalogService::StartAntigravityEffortDiscovery(const Provider
 	if (m_native_model_discoveries.size() >= 2) return fail("Wait for another model discovery to finish, then retry reasoning discovery.");
 	m_refresh_attempted_provider_ids.insert(key);
 	auto task = std::make_unique<NativeModelDiscovery>();
+	task->provider_id = uam::provider_ids::kAntigravityCli;
 	task->scope_key = scope; task->workspace = workspace; task->host_id = host.id; task->metadata_only = true;
 	task->state = std::make_shared<NativeModelDiscoveryState>();
 	const auto state = task->state;
@@ -521,6 +527,49 @@ std::size_t ProviderModelCatalogService::ActiveNativeModelDiscoveries() const
 	return m_native_model_discoveries.size();
 }
 
+bool ProviderModelCatalogService::CanListModelsWithOpenCodeV2(std::string_view provider_id,
+	const ExecutionHost& host, const CliProviderVersionState& version)
+{
+	return uam::provider_ids::IsCliProviderAliasOf(provider_id, uam::provider_ids::kOpenCodeCli) &&
+	       host.id == uam::execution_hosts::kLocalHostId && host.transport == "local" &&
+	       version.checked && version.check_error.empty() && version.installed_version.starts_with("2.") &&
+	       uam::execution_hosts::SameConnection(version.execution_host, host);
+}
+
+bool ProviderModelCatalogService::StartOpenCodeModelDiscovery(const ProviderProfile& profile,
+	const ExecutionHost& host, const std::string& workspace, std::string* error_out, uam::host_admission::HeldLease admission)
+{
+	const auto fail = [&](const char* error) { if (error_out) *error_out = error; return false; };
+	if (host.transport != "local" || !uam::paths::IsDirectoryNoThrow(uam::paths::PathFromUtf8(workspace)))
+		return fail("OpenCode model discovery requires an accessible local workspace.");
+
+	const GenerationMutex::Write lock(m_mutex);
+	const std::string key = CatalogKey(profile.id, workspace, host.id);
+	if (key.empty()) return fail("The model catalogue execution host is no longer configured.");
+	if (m_native_model_discoveries.contains(key)) return true;
+	if (m_native_model_discoveries.size() >= 2) return fail("Wait for another model discovery to finish.");
+	auto task = std::make_unique<NativeModelDiscovery>();
+	task->provider_id = uam::provider_ids::kOpenCodeCli;
+	task->scope_key = key;
+	task->workspace = workspace;
+	task->host_id = host.id;
+	task->state = std::make_shared<NativeModelDiscoveryState>();
+	task->worker = std::make_unique<std::jthread>([state = task->state, profile, workspace, admission = std::move(admission)](std::stop_token stop)
+	{
+		(void)admission; // Released when this worker ends.
+		uam::platform::LowerCurrentThreadToBackgroundPriority();
+		try
+		{
+			state->models = ProviderRuntimeRegistry::Resolve(profile).ReadStandaloneModelCatalog(
+			    profile, uam::paths::PathFromUtf8(workspace), stop, state->error);
+		}
+		catch (...) { state->error = "OpenCode model discovery failed."; }
+		state->completed.store(true, std::memory_order_release);
+	});
+	m_native_model_discoveries.emplace(key, std::move(task));
+	return true;
+}
+
 bool ProviderModelCatalogService::StartAntigravityModelDiscovery(const ProviderProfile& profile,
 	const ExecutionHost& host, const std::string& workspace, std::string* error_out, uam::host_admission::HeldLease admission)
 {
@@ -543,6 +592,7 @@ bool ProviderModelCatalogService::StartAntigravityModelDiscovery(const ProviderP
 	std::erase_if(m_refresh_attempted_provider_ids, [&](const std::string& attempted) { return attempted.starts_with(key + "\neffort:"); });
 	if (m_native_model_discoveries.size() >= 2) return fail("Wait for another model discovery to finish.");
 	auto task = std::make_unique<NativeModelDiscovery>();
+	task->provider_id = uam::provider_ids::kAntigravityCli;
 	task->scope_key = key;
 	task->workspace = workspace;
 	task->host_id = host.id;
@@ -637,7 +687,7 @@ void ProviderModelCatalogService::SetExecutionHostContext(const std::vector<Exec
 		scope = m_scope_by_catalog_key.erase(scope);
 	}
 	for (const auto& [key, task] : m_native_model_discoveries)
-		if (task->scope_key != CatalogKey(uam::provider_ids::kAntigravityCli, task->workspace, task->host_id)) task->worker->request_stop();
+		if (task->scope_key != CatalogKey(task->provider_id, task->workspace, task->host_id)) task->worker->request_stop();
 }
 
 std::string ProviderModelCatalogService::CaptureScopeKey(const std::string& provider_id,
