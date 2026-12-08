@@ -133,6 +133,8 @@ namespace fs = std::filesystem;
 #include <cstdio>
 #include <fcntl.h>
 #include <io.h>
+#include <windows.h>
+#include <tlhelp32.h>
 #endif
 
 namespace uam_test
@@ -234,6 +236,17 @@ namespace uam_test
 				if (!entry->is_directory(held) && !fs::remove(entry->path(), held) && held)
 					std::cerr << "[temp]   held: " << fs::relative(entry->path(), root, held).string() << '\n';
 			}
+#if defined(_WIN32)
+			// A folder held with no file open is usually some child's working directory.
+			if (const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0); snapshot != INVALID_HANDLE_VALUE)
+			{
+				PROCESSENTRY32W process{.dwSize = sizeof(PROCESSENTRY32W)};
+				for (BOOL more = Process32FirstW(snapshot, &process); more; more = Process32NextW(snapshot, &process))
+					if (process.th32ParentProcessID == GetCurrentProcessId())
+						std::wcerr << L"[temp]   child: " << process.szExeFile << L" " << process.th32ProcessID << L'\n';
+				CloseHandle(snapshot);
+			}
+#endif
 		}
 	};
 
