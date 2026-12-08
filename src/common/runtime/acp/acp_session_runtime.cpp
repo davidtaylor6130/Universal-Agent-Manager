@@ -7285,7 +7285,9 @@ For desktop observation and input, use only the provider's built-in controller; 
 					}
 					process_service.CloseStdioProcessHandles(*owned);
 				}
-				else service.StopStdioProcess(*owned, true);
+				// Off the poll thread, so wait until the whole tree is gone: a provider's child that outlives the stop
+				// still holds the workspace it ran in (#1213).
+				else service.StopStdioProcessTree(*owned, std::chrono::seconds(2));
 			    finished->store(true);
 		    });
 		handoff.Commit();

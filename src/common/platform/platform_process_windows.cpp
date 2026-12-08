@@ -2,7 +2,10 @@
 #include "common/platform/data_root_lock.h"
 #include "platform_services_windows_impl_internal.h"
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <vector>
 #include "common/platform/powershell_selection.h"
 #include "remote/remote_workspace_terminal.h"
 
@@ -771,6 +774,39 @@ class WindowsProcessService final : public IPlatformProcessService
 	void StopStdioProcess(uam::platform::StdioProcessPlatformFields& process, bool fast_exit) const override
 	{
 		TerminateStdioProcess(process, fast_exit);
+		CloseStdioProcessHandles(process);
+	}
+
+	void StopStdioProcessTree(uam::platform::StdioProcessPlatformFields& process, std::chrono::milliseconds budget) const override
+	{
+		// A job's active-process count drops before a killed process has closed its handles, so wait on each member.
+		std::vector<HANDLE> members;
+		if (process.job_object != nullptr)
+		{
+			constexpr DWORD kMaxMembers = 64;
+			std::vector<ULONG_PTR> buffer((sizeof(JOBOBJECT_BASIC_PROCESS_ID_LIST) / sizeof(ULONG_PTR)) + kMaxMembers);
+			auto* ids = reinterpret_cast<JOBOBJECT_BASIC_PROCESS_ID_LIST*>(buffer.data());
+			if (QueryInformationJobObject(process.job_object, JobObjectBasicProcessIdList, ids, static_cast<DWORD>(buffer.size() * sizeof(ULONG_PTR)), nullptr))
+				for (DWORD index = 0; index < ids->NumberOfProcessIdsInList; ++index)
+					if (HANDLE member = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(ids->ProcessIdList[index])); member != nullptr)
+						members.push_back(member);
+		}
+		const auto deadline = std::chrono::steady_clock::now() + budget;
+		const auto remaining_ms = [deadline]
+		{
+			const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
+			return static_cast<DWORD>(std::max<long long>(0, left));
+		};
+		if (process.process_info.hProcess != INVALID_HANDLE_VALUE)
+		{
+			TerminateProcessTree(process.job_object, process.process_info.hProcess, 1);
+			(void)WaitForSingleObject(process.process_info.hProcess, remaining_ms());
+		}
+		for (HANDLE member : members)
+		{
+			(void)WaitForSingleObject(member, remaining_ms());
+			CloseHandle(member);
+		}
 		CloseStdioProcessHandles(process);
 	}
 
