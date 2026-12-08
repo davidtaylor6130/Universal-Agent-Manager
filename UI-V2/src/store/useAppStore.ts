@@ -712,6 +712,13 @@ const STATE_RESYNC_QUIET_RESET_MS = 60000
 const STATE_RESYNC_DEADLINE_MS = 10000
 const STATE_RESYNC_MAX_FAILURES = 5
 const STATE_RESYNC_MAX_HELD_PATCHES = 512
+// Typing while agents stream (#1025): a state patch costs a few milliseconds of store work and re-rendering, and a
+// keystroke that arrives during it waits. For this long after a typed character, patches are held instead of applied
+// in the push handler, then applied together shortly after the next typed character (once its frame has painted, and
+// well before a typist's following key), or after the hold cap.
+const TYPING_PATCH_HOLD_WINDOW_MS = 1000
+const TYPING_PATCH_DRAIN_AFTER_KEY_MS = 80
+const TYPING_PATCH_HOLD_MAX_MS = 250
 
 export const useAppStore = create<AppState>((set, get) => {
   const flushPendingCliTranscriptChunks = () => {
@@ -1421,7 +1428,7 @@ export const useAppStore = create<AppState>((set, get) => {
       }
     }
     // A failing handler must not throw into native code; report it and let the next push recover the status.
-    ownedUamPush = window.uamPush = (payload: unknown) => {
+    const dispatchPush = (payload: unknown) => {
       try {
         handlePush(payload)
       } catch (error) {
@@ -1429,6 +1436,52 @@ export const useAppStore = create<AppState>((set, get) => {
         console.error('[uamPush] Handler failed:', error)
         requestStateResync('push handler failed')
       }
+    }
+
+    // Pushes held while the user types (#1025). Once one is held every later push queues behind it, so the
+    // order native sent them in is kept; a drain applies them in one task, which React renders once.
+    let lastTypedAtMs = Number.NEGATIVE_INFINITY
+    let heldPushes: unknown[] = []
+    let heldPushCapTimer: ReturnType<typeof setTimeout> | null = null
+    let heldPushKeyTimer: ReturnType<typeof setTimeout> | null = null
+    const drainHeldPushes = () => {
+      if (heldPushCapTimer !== null) clearTimeout(heldPushCapTimer)
+      if (heldPushKeyTimer !== null) clearTimeout(heldPushKeyTimer)
+      heldPushCapTimer = null
+      heldPushKeyTimer = null
+      const batch = heldPushes
+      heldPushes = []
+      for (const payload of batch) dispatchPush(payload)
+    }
+    // Not right after the next frame: the work would then sit between the character's paint and anything that waits
+    // for it, and a fast typist's following key would queue behind it.
+    const drainHeldPushesAfterKeystroke = () => {
+      if (heldPushes.length === 0) return
+      if (heldPushKeyTimer !== null) clearTimeout(heldPushKeyTimer)
+      heldPushKeyTimer = setTimeout(drainHeldPushes, TYPING_PATCH_DRAIN_AFTER_KEY_MS)
+    }
+    const isTextEntryTarget = (target: EventTarget | null) =>
+      target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement || (target instanceof HTMLElement && target.isContentEditable)
+    // Only a plain character typed into a text field changes nothing but its own draft. Any other key or a pointer
+    // press may act on the store (send, shortcuts, clicks), so held pushes are applied before it is handled.
+    window.addEventListener('keydown', (event) => {
+      if (event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey && isTextEntryTarget(event.target)) {
+        lastTypedAtMs = performance.now()
+        drainHeldPushesAfterKeystroke()
+      } else if (heldPushes.length > 0) {
+        drainHeldPushes()
+      }
+    }, true)
+    window.addEventListener('pointerdown', () => { if (heldPushes.length > 0) drainHeldPushes() }, true)
+
+    ownedUamPush = window.uamPush = (payload: unknown) => {
+      const typing = performance.now() - lastTypedAtMs < TYPING_PATCH_HOLD_WINDOW_MS
+      if (heldPushes.length > 0 || (typing && isRecord(payload) && payload.type === 'statePatch')) {
+        heldPushes.push(payload)
+        if (heldPushCapTimer === null) heldPushCapTimer = setTimeout(drainHeldPushes, TYPING_PATCH_HOLD_MAX_MS)
+        return
+      }
+      dispatchPush(payload)
     }
   }
 
