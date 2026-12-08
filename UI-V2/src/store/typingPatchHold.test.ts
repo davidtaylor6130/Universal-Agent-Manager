@@ -56,6 +56,9 @@ describe('state patches while typing', () => {
     expect(store.getState().lastAppliedStateRevision).toBe(5)
     type('b')
     await flush(50)
+    // Not straight after the next character's frame, which would put the work in front of anything waiting on it.
+    expect(store.getState().lastAppliedStateRevision).toBe(5)
+    await flush(50)
     expect(store.getState().lastAppliedStateRevision).toBe(7)
     expect(store.getState().sessions[0].name).toBe('Latest')
     expect(pulls).toHaveLength(0)

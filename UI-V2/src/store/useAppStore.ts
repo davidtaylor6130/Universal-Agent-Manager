@@ -714,8 +714,10 @@ const STATE_RESYNC_MAX_FAILURES = 5
 const STATE_RESYNC_MAX_HELD_PATCHES = 512
 // Typing while agents stream (#1025): a state patch costs a few milliseconds of store work and re-rendering, and a
 // keystroke that arrives during it waits. For this long after a typed character, patches are held instead of applied
-// in the push handler, then applied together after the frame that shows the next character, or after the hold cap.
+// in the push handler, then applied together shortly after the next typed character (once its frame has painted, and
+// well before a typist's following key), or after the hold cap.
 const TYPING_PATCH_HOLD_WINDOW_MS = 1000
+const TYPING_PATCH_DRAIN_AFTER_KEY_MS = 80
 const TYPING_PATCH_HOLD_MAX_MS = 250
 
 export const useAppStore = create<AppState>((set, get) => {
@@ -1441,22 +1443,22 @@ export const useAppStore = create<AppState>((set, get) => {
     let lastTypedAtMs = Number.NEGATIVE_INFINITY
     let heldPushes: unknown[] = []
     let heldPushCapTimer: ReturnType<typeof setTimeout> | null = null
-    let heldPushAfterFrame = false
+    let heldPushKeyTimer: ReturnType<typeof setTimeout> | null = null
     const drainHeldPushes = () => {
       if (heldPushCapTimer !== null) clearTimeout(heldPushCapTimer)
+      if (heldPushKeyTimer !== null) clearTimeout(heldPushKeyTimer)
       heldPushCapTimer = null
-      heldPushAfterFrame = false
+      heldPushKeyTimer = null
       const batch = heldPushes
       heldPushes = []
       for (const payload of batch) dispatchPush(payload)
     }
-    // After the next frame, so the character typed last is painted before the held work runs.
-    const drainHeldPushesAfterFrame = () => {
-      if (heldPushes.length === 0 || heldPushAfterFrame) return
-      heldPushAfterFrame = true
-      const later = () => setTimeout(() => { if (heldPushAfterFrame) drainHeldPushes() }, 0)
-      if (typeof window.requestAnimationFrame === 'function') window.requestAnimationFrame(later)
-      else later()
+    // Not right after the next frame: the work would then sit between the character's paint and anything that waits
+    // for it, and a fast typist's following key would queue behind it.
+    const drainHeldPushesAfterKeystroke = () => {
+      if (heldPushes.length === 0) return
+      if (heldPushKeyTimer !== null) clearTimeout(heldPushKeyTimer)
+      heldPushKeyTimer = setTimeout(drainHeldPushes, TYPING_PATCH_DRAIN_AFTER_KEY_MS)
     }
     const isTextEntryTarget = (target: EventTarget | null) =>
       target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement || (target instanceof HTMLElement && target.isContentEditable)
@@ -1465,7 +1467,7 @@ export const useAppStore = create<AppState>((set, get) => {
     window.addEventListener('keydown', (event) => {
       if (event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey && isTextEntryTarget(event.target)) {
         lastTypedAtMs = performance.now()
-        drainHeldPushesAfterFrame()
+        drainHeldPushesAfterKeystroke()
       } else if (heldPushes.length > 0) {
         drainHeldPushes()
       }
