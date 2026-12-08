@@ -3074,6 +3074,17 @@ UAM_TEST(SharedAsciiStringUtilitiesBackStrictParsing)
 	UAM_ASSERT_EQ(uam::parse::DoubleStrict(" 1.25e2 ").value_or(0.0), 125.0);
 	UAM_ASSERT(!uam::parse::DoubleStrict("1.25x"));
 	UAM_ASSERT(!uam::parse::DoubleStrict("nan"));
+	// Builds for macOS below 26 parse floats with strtod_l (#921); both paths must accept and reject the same text.
+	UAM_ASSERT_EQ(uam::parse::DoubleStrict("-0.5").value_or(0.0), -0.5);
+	UAM_ASSERT_EQ(uam::parse::DoubleStrict(".5E1").value_or(0.0), 5.0);
+	UAM_ASSERT_EQ(uam::parse::FloatStrict("3").value_or(0.0f), 3.0f);
+	UAM_ASSERT(!uam::parse::DoubleStrict("+1"));
+	UAM_ASSERT(!uam::parse::DoubleStrict("0x10"));
+	UAM_ASSERT(!uam::parse::DoubleStrict("- 1"));
+	UAM_ASSERT(!uam::parse::DoubleStrict("1e"));
+	UAM_ASSERT(!uam::parse::DoubleStrict("1e999"));
+	UAM_ASSERT(!uam::parse::DoubleStrict("inf"));
+	UAM_ASSERT(!uam::parse::DoubleStrict("-"));
 }
 
 UAM_TEST(ShellEscapedArgumentJoiningPreservesEmptyArguments)

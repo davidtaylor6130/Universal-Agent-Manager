@@ -2,6 +2,13 @@ cmake_minimum_required(VERSION 3.20)
 if(POLICY CMP0091)
   cmake_policy(SET CMP0091 NEW)
 endif()
+# Every macOS binary (app, CEF helpers, Computer Use companion, runner, tests and the third-party code built here) must
+# run on the minimum the bundles declare (LSMinimumSystemVersion, CEF 156's own minimum). Without a target the compiler
+# uses the build machine's macOS, so a release would fail to load on older systems (#921). Must precede project().
+set(UAM_MACOS_MINIMUM_VERSION "13.0")
+if(CMAKE_HOST_APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
+  set(CMAKE_OSX_DEPLOYMENT_TARGET "${UAM_MACOS_MINIMUM_VERSION}" CACHE STRING "Minimum macOS version for UAM binaries." FORCE)
+endif()
 project(universal_agent_manager VERSION 5.2.0 LANGUAGES C CXX)
 # Make and Ninja ignore `cmake --build --config Release`: with no build type they compile without optimisation
 # and without NDEBUG, which shipped a local app whose state pushes ran several times slower than a release build.
@@ -9,6 +16,9 @@ get_property(_uam_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
 if(NOT _uam_multi_config AND NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type for single-configuration generators." FORCE)
   message(STATUS "No CMAKE_BUILD_TYPE given; using Release.")
+endif()
+if(APPLE AND CMAKE_OSX_DEPLOYMENT_TARGET VERSION_GREATER UAM_MACOS_MINIMUM_VERSION)
+  message(FATAL_ERROR "CMAKE_OSX_DEPLOYMENT_TARGET ${CMAKE_OSX_DEPLOYMENT_TARGET} is above the declared macOS minimum ${UAM_MACOS_MINIMUM_VERSION}.")
 endif()
 if(MSVC)
   # Sources and narrow literals are UTF-8; without this MSVC encodes "\u00e9" in the ANSI code page.
@@ -318,6 +328,12 @@ if(WIN32)
     message(FATAL_ERROR "The CEF distribution has no Release/bootstrap.exe, which the Windows sandbox layout ships as universal_agent_manager.exe.")
   endif()
 endif()
+endif()
+
+if(APPLE)
+  # APIs newer than the deployment target need an @available/__builtin_available guard, or the binary would crash on
+  # older macOS. Applies to UAM C++ and Objective-C++ targets declared from here on, not the C dependencies.
+  add_compile_options("$<$<COMPILE_LANGUAGE:CXX,OBJCXX>:-Werror=unguarded-availability-new>")
 endif()
 
 # FetchContent_MakeAvailable already processes the CEF CMakeLists.txt, which
@@ -1112,7 +1128,7 @@ endif()
   <key>CFBundleShortVersionString</key><string>${UAM_PRODUCT_VERSION}</string>
   <key>CFBundleVersion</key><string>${PROJECT_VERSION}</string>
   <key>LSBackgroundOnly</key><true/>
-  <key>LSMinimumSystemVersion</key><string>13.0</string>
+  <key>LSMinimumSystemVersion</key><string>${UAM_MACOS_MINIMUM_VERSION}</string>
   <key>NSMicrophoneUsageDescription</key><string>Universal Agent Manager uses the microphone when you choose to dictate a prompt.</string>${_uam_local_network_plist}
   <key>NSSpeechRecognitionUsageDescription</key><string>Universal Agent Manager converts your spoken prompt into text when dictation is active.</string>
 </dict>
@@ -1167,7 +1183,7 @@ sign_owned_code(\"\${UAM_BUNDLE_CONTENTS}/Frameworks/${_hname}.app\" \"${_jit_en
   <key>CFBundleShortVersionString</key><string>${UAM_PRODUCT_VERSION}</string>
   <key>CFBundleVersion</key><string>${PROJECT_VERSION}</string>
   <key>LSUIElement</key><true/>
-  <key>LSMinimumSystemVersion</key><string>13.0</string>
+  <key>LSMinimumSystemVersion</key><string>${UAM_MACOS_MINIMUM_VERSION}</string>
 </dict>
 </plist>")
     string(APPEND _helper_script_content
@@ -1710,6 +1726,15 @@ if(UAM_BUILD_TESTS)
       COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/macos_helper_signing_test.py"
         --cmake "${CMAKE_COMMAND}" --compiler "${CMAKE_C_COMPILER}")
     set_tests_properties(uam_macos_helper_signing PROPERTIES TIMEOUT 120)
+    add_test(NAME uam_macos_minos_check
+      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/macos_minos_check_test.py" --compiler "${CMAKE_C_COMPILER}")
+    set_tests_properties(uam_macos_minos_check PROPERTIES TIMEOUT 60)
+    if(UAM_MACOS_BUNDLE)
+      # Every Mach-O in the built app must run on the bundle's LSMinimumSystemVersion (#921).
+      add_test(NAME uam_macos_bundle_minimum_version
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/scripts/check_macos_minos.py" "$<TARGET_BUNDLE_DIR:universal_agent_manager>")
+      set_tests_properties(uam_macos_bundle_minimum_version PROPERTIES TIMEOUT 120)
+    endif()
     add_test(NAME uam_code_sign_clone_prune
       COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/code_sign_clone_prune_test.py")
     set_tests_properties(uam_code_sign_clone_prune PROPERTIES TIMEOUT 60)
