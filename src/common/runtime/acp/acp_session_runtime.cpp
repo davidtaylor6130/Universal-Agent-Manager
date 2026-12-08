@@ -1912,6 +1912,12 @@ namespace uam
 			const Message& row = chat.messages[static_cast<std::size_t>(message_index)];
 			if (!row.acp_prompt_not_sent || row.acp_prompt_discarded)
 				return reject();
+			// Its captured policy cannot be checked against this provider, and dropping it would retry the row as Build.
+			if (use == CapturedUnsentPolicyUse::Retry && prompt_recovery::BoundToEarlierProvider(chat, *captured))
+			{
+				if (error_out) *error_out = "This message was saved for the chat's previous provider, so it cannot be retried here. Remove it and send it again.";
+				return false;
+			}
 			AgentDefinition definition;
 			if (!AgentDefinitionService::DecodeCapturedPrimary(captured->uam_agent_id, captured->uam_agent_definition_snapshot, definition, error_out))
 				return false;
