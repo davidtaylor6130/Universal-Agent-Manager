@@ -257,12 +257,21 @@ namespace uam_test
 		PlatformServicesFactory::Instance().process_service.StopStdioProcessTree(process, std::chrono::seconds(10));
 	}
 
-	/// <summary>Stops every provider child an AppState still runs and waits for each process tree (#1213).
+	/// <summary>Stops every provider child an AppState still owns (sessions, pending remote stops, queued stops) and waits for each process tree (#1213).
 	/// Call it before FastStopAcpSessionsForExit, which closes the handles this waits on.</summary>
 	inline void StopAppProcessesAndWait(uam::AppState& app)
 	{
 		for (const std::unique_ptr<uam::AcpSessionState>& session : app.acp_sessions)
 			if (session != nullptr) StopStdioProcessAndWait(*session);
+		// A remote stop awaiting its helper's acknowledgement still owns that process; the app finalizes it at exit.
+		for (const std::unique_ptr<uam::PendingAcpRemoteStop>& stop : app.pending_acp_remote_stops)
+			if (stop != nullptr) StopStdioProcessAndWait(*stop);
+		// A queued stop's worker owns its process until it returns; an observed stop keeps the process after that.
+		for (uam::AsyncAcpProcessStopTask& task : app.acp_process_stop_tasks)
+		{
+			task.worker.reset();
+			if (task.owned_process != nullptr) StopStdioProcessAndWait(*task.owned_process);
+		}
 	}
 
 	/// <summary>StopAppProcessesAndWait on scope exit; declare it after the AppState (and its TempDir) so it runs first.</summary>

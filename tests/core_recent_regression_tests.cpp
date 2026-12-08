@@ -721,11 +721,7 @@ namespace
 		}
 		~UnobservedStopFixture()
 		{
-			for (uam::AsyncAcpProcessStopTask& task : app.acp_process_stop_tasks)
-			{
-				task.worker.reset();
-				if (task.owned_process) PlatformServicesFactory::Instance().process_service.StopStdioProcess(*task.owned_process, true);
-			}
+			StopAppProcessesAndWait(app);
 		}
 		uam::AsyncAcpProcessStopTask& Task() { return app.acp_process_stop_tasks.front(); }
 		ChatSession& Chat() { return app.chats.front(); }

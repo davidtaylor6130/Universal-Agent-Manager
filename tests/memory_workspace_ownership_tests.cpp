@@ -63,6 +63,8 @@ UAM_TEST(MemoryWorkerCompletionRetainsWorkspaceOwnershipAcrossMovesAndWorktreeCh
 		UAM_ASSERT_EQ(app.chats.front().memory_last_processed_message_count, change == "unchanged" ? 1 : 0);
 		UAM_ASSERT_EQ(fs::exists(MemoryService::LocalMemoryRoot(old_workspace)), change == "unchanged" && has_entry);
 		UAM_ASSERT(!fs::exists(MemoryService::LocalMemoryRoot(new_workspace)));
+		// The activity refresh reads this workspace's memory files on a detached worker (#1213).
+		MemoryService::WaitForActivityRefreshForTests(app);
 	}
 }
 
