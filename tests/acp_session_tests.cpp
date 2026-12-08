@@ -5834,16 +5834,21 @@ UAM_TEST(ProviderAcpRetriesPendingCompatibilityAndPreservesUndeliveredPrompt)
 		UAM_ASSERT(pending_session->queued_user_prompts.empty());
 		UAM_ASSERT(!pending_session->reconnect_pending);
 
-		// A steer that races turn completion finds no active turn and takes the ordinary start path (#688),
-		// never a priority-steer queue entry. That path refuses while the CLI check is pending, unlike Send,
-		// which admits direct input here; the refused steer leaves nothing queued or recorded.
+		// A steer that races turn completion finds no active turn and is ordinary direct input (#688), never a
+		// priority-steer queue entry. Like Send, it is admitted while the CLI check is pending (#749).
 		UAM_ASSERT(!uam::AcpSessionHasActiveTurn(*pending_session));
 		error.clear();
-		UAM_ASSERT(!uam::SteerAcpPrompt(app, pending_chat.id, "Steer after the turn ended.", {}, {}, false, &error));
-		UAM_ASSERT(error.find("compatibility") != std::string::npos);
-		UAM_ASSERT(pending_session->queued_user_prompts.empty());
+		UAM_ASSERT(uam::SteerAcpPrompt(app, pending_chat.id, "Steer after the turn ended.", {}, {}, false, &error));
+		UAM_ASSERT(error.empty());
+		UAM_ASSERT_EQ(pending_session->queued_user_prompts.size(), std::size_t{1});
+		UAM_ASSERT(pending_session->queued_user_prompts.front().direct_admission);
+		UAM_ASSERT(!pending_session->queued_user_prompts.front().priority_steer);
+		UAM_ASSERT_EQ(pending_session->queued_user_prompts.front().text, std::string("Steer after the turn ended."));
 		UAM_ASSERT(visible_queue().empty());
 		UAM_ASSERT(app.chats.front().messages.empty());
+		UAM_ASSERT(pending_session->reconnect_pending);
+		UAM_ASSERT(uam::CancelAcpTurn(app, pending_chat.id, &error));
+		UAM_ASSERT(pending_session->queued_user_prompts.empty());
 		UAM_ASSERT(!pending_session->reconnect_pending);
 		error.clear();
 
