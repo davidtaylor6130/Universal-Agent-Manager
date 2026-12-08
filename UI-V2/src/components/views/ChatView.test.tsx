@@ -2921,6 +2921,21 @@ describe('ChatView', () => {
       } finally { done() }
     })
 
+    it('names the command on Send for /compact and /side instead of Queue or Steer', () => {
+      useAppStore.setState({ steerActiveTurnOnSend: true })
+      const { host, done } = mount()
+      try {
+        for (const [command, label] of [['/compact', 'Compact context'], ['/compact keep the API notes', 'Compact context'], ['/side', 'Open side chat']]) {
+          typeDraft(host, command)
+          expect(host.querySelector(`button[aria-label="${label}"]`)).toBeTruthy()
+          expect(host.querySelector('button[aria-label="Interrupt and steer"]')).toBeNull()
+          expect((host.querySelector('button[aria-label="Interrupt and steer instead"]') as HTMLButtonElement).disabled).toBe(true)
+        }
+        typeDraft(host, 'Back to ordinary text')
+        expect(host.querySelector('button[aria-label="Interrupt and steer"]')).toBeTruthy()
+      } finally { done() }
+    })
+
     it('queues instead of steering while the turn is held for a compute slot', async () => {
       useAppStore.setState((state) => ({
         steerActiveTurnOnSend: true,
@@ -6061,7 +6076,7 @@ describe('ChatView', () => {
     }
     await act(async () => {
       if (operation === 'send' || operation === 'failure' || operation === 'not-accepted' || operation === 'new-draft') {
-        (host.querySelector('button[aria-label="Send prompt"]') as HTMLButtonElement).click()
+        (host.querySelector('button[aria-label="Compact context"]') as HTMLButtonElement).click()
       } else {
         setDraft('/compact')
         if (operation === 'palette') {
@@ -13594,7 +13609,7 @@ describe('ChatView conditional manual compaction offer', () => {
   it.each(['enter', 'send'] as const)('refuses typed unsupported OpenCode compaction before any bridge or ordinary send (%s)', async (operation) => {
     const f = await unsupportedCompactionFixture('/compact')
     try {
-      const send = f.host.querySelector<HTMLButtonElement>('button[aria-label="Send prompt"]')
+      const send = f.host.querySelector<HTMLButtonElement>('button[aria-label="Compact context"]')
       expect(send).not.toBeNull()
       expect(send!.disabled).toBe(false)
       await act(async () => {
@@ -13642,7 +13657,7 @@ describe('ChatView conditional manual compaction offer', () => {
       await act(async () => {
         if (operation === 'palette') row!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))
         else if (operation === 'enter') f.textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
-        else f.host.querySelector<HTMLButtonElement>('button[aria-label="Send prompt"]')!.click()
+        else f.host.querySelector<HTMLButtonElement>('button[aria-label="Compact context"]')!.click()
       })
       expect(f.requests.filter(request => request.action === 'compactAcpSession')).toEqual([
         { action: 'compactAcpSession', payload: { chatId: f.chat.id }, requestId: expect.any(String) },
@@ -13662,7 +13677,7 @@ describe('ChatView conditional manual compaction offer', () => {
     try {
       await act(async () => { publishCompactionChat(supportedCompactionChat(f.chat)); f.render() })
       window.cefQuery = ({ request, onSuccess }) => { f.requests.push(JSON.parse(request)); onSuccess(JSON.stringify({ accepted: true, instructionsUsed: used })) }
-      await act(async () => f.host.querySelector<HTMLButtonElement>('button[aria-label="Send prompt"]')!.click())
+      await act(async () => f.host.querySelector<HTMLButtonElement>('button[aria-label="Compact context"]')!.click())
       expect(f.requests.filter(request => request.action === 'compactAcpSession')).toEqual([
         { action: 'compactAcpSession', payload: { chatId: f.chat.id, instructions: 'keep the API notes' }, requestId: expect.any(String) },
       ])
@@ -13683,7 +13698,7 @@ describe('ChatView conditional manual compaction offer', () => {
         if (parsed.action === 'compactAcpSession') onFailure(409, 'This provider can compact only chats that run on this computer.')
         else onSuccess('{}')
       }
-      await act(async () => f.host.querySelector<HTMLButtonElement>('button[aria-label="Send prompt"]')!.click())
+      await act(async () => f.host.querySelector<HTMLButtonElement>('button[aria-label="Compact context"]')!.click())
       expect(f.requests.filter(request => request.action === 'compactAcpSession')).toHaveLength(1)
       expect(f.sendAcpPrompt).not.toHaveBeenCalled()
       expect(f.textarea.value).toBe('/compact keep the API notes')
@@ -13695,7 +13710,7 @@ describe('ChatView conditional manual compaction offer', () => {
   it('keeps a typed /compact with instructions out of ordinary send when compaction is unavailable', async () => {
     const f = await unsupportedCompactionFixture('/compact keep the API notes')
     try {
-      await act(async () => f.host.querySelector<HTMLButtonElement>('button[aria-label="Send prompt"]')!.click())
+      await act(async () => f.host.querySelector<HTMLButtonElement>('button[aria-label="Compact context"]')!.click())
       expect(f.requests.filter(request => request.action === 'compactAcpSession')).toEqual([])
       expect(f.sendAcpPrompt).not.toHaveBeenCalled()
       expect(f.requests.filter(request => request.action === 'sendAcpPrompt')).toEqual([])
@@ -13734,7 +13749,7 @@ describe('ChatView conditional manual compaction offer', () => {
         expect(readChatComposerDraft(f.chat.id)).toEqual(f.persistedDraft)
         expect(useAppStore.getState().markdownStoreAttachedBySessionId[f.chat.id]).toEqual([f.skill])
         await act(async () => { publishCompactionChat(supported); f.render() })
-        const send = f.host.querySelector<HTMLButtonElement>('button[aria-label="Send prompt"]')!
+        const send = f.host.querySelector<HTMLButtonElement>('button[aria-label="Compact context"]')!
         expect(send.disabled).toBe(false)
         await act(async () => send.click())
         expect(f.requests.filter(request => request.action === 'compactAcpSession')).toHaveLength(1) // Fresh matching support can recover.
@@ -13787,7 +13802,7 @@ describe('ChatView conditional manual compaction offer', () => {
       await act(async () => acknowledge())
       expect(f.textarea.value).toBe('/compact')
       expect(f.textarea.disabled).toBe(false)
-      expect(f.host.querySelector<HTMLButtonElement>('button[aria-label="Send prompt"]')!.disabled).toBe(false)
+      expect(f.host.querySelector<HTMLButtonElement>('button[aria-label="Compact context"]')!.disabled).toBe(false)
       expect(f.sendAcpPrompt).not.toHaveBeenCalled()
       act(() => window.dispatchEvent(new Event('pagehide')))
       expect(readChatComposerDraft(f.chat.id)).toEqual(f.persistedDraft)
