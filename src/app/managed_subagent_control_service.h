@@ -131,6 +131,11 @@ namespace uam
 	{
 	  public:
 		static std::shared_ptr<const ManagedWorktreeFamily> CaptureWorktreeFamily(const AppState&, const std::string&, std::string*);
+		/// Port back and Discard only, before CaptureWorktreeFamily. When the family is otherwise ready for cleanup, durably
+		/// and permanently ends native follow-up for each finished v2 child that still holds a run record, then drops its
+		/// live follow-up permission. Each record is retired before anything is removed, so a stop part-way leaves only
+		/// retired children and an intact worktree. Refuses, writing nothing, whenever cleanup itself would be refused.
+		static bool RetireWorktreeFamilyFollowups(AppState&, const std::string& root_id, std::string* error);
 		/// Worker-only validation, repeated immediately before cleanup publication/removal.
 		static bool BindWorktreeFamilyParentRevision(const ManagedWorktreeFamily&, const std::string&, const std::string&, std::string*);
 		static void BindWorktreeFamilyOperation(const ManagedWorktreeFamily&, const std::shared_ptr<AppState::GitPortRequest>&);
@@ -176,6 +181,7 @@ namespace uam
 		static bool ValidateCancellationOwnership(const AppState& app, const std::string& run_id, std::string* error_out = nullptr);
 		static nlohmann::json ToJson(const ManagedSubagentPage& page);
 	  private:
+		static std::shared_ptr<const ManagedWorktreeFamily> CaptureWorktreeFamilyImpl(const AppState&, const std::string&, bool admit_unretired_followups, std::string*);
 		static bool ValidateFollowupScopeImpl(const AppState&, const std::string&, const std::string&, const ManagedSubagentControlScope&, bool completion, std::string*);
 	};
 } // namespace uam

@@ -142,6 +142,7 @@ namespace
 		case PersistenceFailed: return "persistence_failed";
 		case DeliveryUnknown: return "delivery_unknown";
 		case IdempotencyConflict: return "idempotency_conflict";
+		case WorkspaceRetired: return "workspace_retired";
 		}
 		return "not_implemented";
 	}

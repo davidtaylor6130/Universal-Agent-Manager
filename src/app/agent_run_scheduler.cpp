@@ -2212,6 +2212,8 @@ namespace uam
 			if (scope != ManagedFollowupCode::None) return scope;
 			const auto* root = ChatDomainService().FindChatById(app, root_id);
 			const auto* run = FindRun(app, run_id);
+			// Port back or Discard ended this child's follow-up permanently; an existing receipt still replays.
+			if (!replay && run->managed_continuation->followup_retired) return ManagedFollowupCode::WorkspaceRetired;
 			if (!run->managed_continuation->execution || run->managed_continuation->execution->model_identity_source.empty()) return ManagedFollowupCode::ModelIdentityUnverified;
 			if (!FollowupShape(*run)) return ManagedFollowupCode::NativeResumeUnavailable;
 			if (app.managed_initial_shutdown || app.deletion_progress || app.managed_initial_mentions.contains(root_id) || app.managed_followups.contains(run_id)) return ManagedFollowupCode::Busy;

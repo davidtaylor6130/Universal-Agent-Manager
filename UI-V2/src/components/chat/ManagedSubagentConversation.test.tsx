@@ -681,6 +681,21 @@ describe('ManagedSubagentConversation UserRoot follow-up', () => {
     } finally { await f.cleanup() }
   })
 
+  it('tells the user a follow-up was refused because the parent worktree was ported back or discarded', async () => {
+    const f = await followupFixture()
+    try {
+      const { textarea, send } = await readyFollowup()
+      await act(async () => send.click())
+      await act(async () => f.submissions[0].query.onSuccess(JSON.stringify({ followup: {
+        accepted: false, replayed: false, code: 'workspace_retired', acceptance: null,
+      } })))
+      expect(textarea.value).toBe(rawText)
+      expect(host.querySelector('[role="alert"]')?.textContent).toContain('Follow-up ended when the parent’s worktree was ported back or discarded. This conversation stays readable.')
+      expect(f.submissions).toHaveLength(1)
+      f.assertParent()
+    } finally { await f.cleanup() }
+  })
+
   it('retains an unknown request across remount and retries only explicitly with the same UUID predecessor and raw text', async () => {
     const f = await followupFixture()
     try {

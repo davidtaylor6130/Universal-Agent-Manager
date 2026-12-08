@@ -1,5 +1,6 @@
 #include "test_harness.h"
 #include "app/managed_subagent_control_service.h"
+#include "app/managed_subagent_followup_service.h"
 
 using namespace uam_test;
 
@@ -967,4 +968,164 @@ UAM_TEST(GitWorktreeSvnUpdateDeclinesIsolatedChatThatIsNotSvnSnapshot)
 	UAM_ASSERT(!update.ok);
 	UAM_ASSERT_EQ(update.error, std::string("This chat's isolated workspace is not a copy of an SVN working copy."));
 	fixture.AssertRetained();
+}
+
+namespace
+{
+	/// A finished v2 child that still holds its run record (issue #1222). `live` keeps the record in this app lifetime's
+	/// ledger, with a placeholder live follow-up permission; otherwise it is only in the restart history, as after a restart.
+	std::string AddFinishedV2WorktreeChild(PortFixture& fixture, bool live)
+	{
+		ChatSession& root = fixture.app.chats.front();
+		if (root.managed_followup_incarnation.empty())
+		{
+			root.managed_followup_incarnation = PlatformServicesFactory::Instance().process_service.GenerateUuid();
+			UAM_ASSERT(ChatRepository::SaveChat(fixture.app.data_root, root));
+		}
+		AgentRun run;
+		run.id = uam::AgentRunLedger::NewRunId();
+		run.root_chat_id = root.id;
+		run.transcript_chat_id = "child-v2-" + run.id;
+		run.depth = 1;
+		run.agent_id = "worker";
+		run.definition_snapshot = "PRIVATE-DEFINITION";
+		run.task = "Bounded worktree fixture task.";
+		run.provider_id = root.provider_id;
+		run.model_id = root.model_id;
+		run.execution_capability = "uam-prompt-injected";
+		run.effective_workspace_access = "write";
+		run.status = "completed";
+		run.created_at = root.created_at;
+		run.updated_at = run.created_at;
+		run.finished_at = run.created_at;
+		run.result_delivery_id = run.id;
+		uam::ManagedRunContinuation continuation;
+		continuation.owner.root_birth_id = root.managed_followup_incarnation;
+		continuation.owner.transcript_birth_id = PlatformServicesFactory::Instance().process_service.GenerateUuid();
+		continuation.current_turn_id = run.id;
+		continuation.current_turn_number = 1;
+		continuation.state_revision = 1;
+		uam::ManagedRunTurnReceipt turn;
+		turn.turn_id = turn.delivery_id = run.id;
+		turn.turn_number = 1;
+		turn.principal = {uam::ManagedRunPrincipalKind::UserRoot, root.id, root.managed_followup_incarnation, {}, {}};
+		turn.status = uam::ManagedRunTurnStatus::Completed;
+		continuation.turns.push_back(turn);
+		run.managed_continuation = continuation;
+		ChatSession child = ChatDomainService().CreateNewChat("", run.provider_id);
+		child.id = run.transcript_chat_id;
+		child.agent_run_id = run.id;
+		child.model_id = run.model_id;
+		child.managed_followup_incarnation = continuation.owner.transcript_birth_id;
+		child.execution_host_id = root.execution_host_id;
+		child.workspace_directory = fixture.worktree.string();
+		child.workspace_source_directory = root.workspace_source_directory;
+		child.native_session_id = PlatformServicesFactory::Instance().process_service.GenerateUuid();
+		UAM_ASSERT(ChatRepository::SaveChat(fixture.app.data_root, child));
+		const auto saved_child = ChatRepository::LoadLocalChat(fixture.app.data_root, child.id, true);
+		UAM_ASSERT(saved_child);
+		fixture.app.hidden_agent_chat_ownership.data_root = fixture.app.data_root;
+		fixture.app.hidden_agent_chat_ownership.chats.push_back(*saved_child);
+		std::string error;
+		UAM_ASSERT(uam::AgentRunLedger::Save(fixture.app.data_root, run, &error));
+		if (live)
+		{
+			fixture.app.agent_runs.push_back(run);
+			fixture.app.managed_followup_completed_owners.emplace(run.id, nullptr);
+		}
+		return run.id;
+	}
+
+	bool SavedFollowupRetired(const PortFixture& fixture, const std::string& run_id)
+	{
+		const auto ledger = uam::AgentRunLedger::LoadAllReadOnly(fixture.app.data_root);
+		UAM_ASSERT(ledger.errors.empty());
+		const auto run = std::ranges::find(ledger.runs, run_id, &AgentRun::id);
+		UAM_ASSERT(run != ledger.runs.end() && run->managed_continuation);
+		return run->managed_continuation->followup_retired;
+	}
+}
+
+UAM_TEST(GitWorktreeRetiresFinishedV2FollowupsThenPortsAndDiscardsPreservingHistory)
+{
+	// Issue #1222: a finished family whose v2 children still hold run records is cleaned up after one guarded step ends
+	// their follow-up; their history stays readable.
+	if (!GitAvailableForTests()) return;
+	for (const bool discard : {false, true})
+		for (const bool live : {true, false})
+		{
+			PortFixture fixture("patch");
+			const auto run_id = AddFinishedV2WorktreeChild(fixture, live);
+			const auto child_id = fixture.app.hidden_agent_chat_ownership.chats.front().id;
+			if (!live) LoadRestartCatalogue(fixture); // After a restart the record is held only by the restart history.
+			std::string error;
+			UAM_ASSERT(!uam::ManagedSubagentControlService::CaptureWorktreeFamily(fixture.app, fixture.app.chats.front().id, &error));
+			if (!uam::ManagedSubagentControlService::RetireWorktreeFamilyFollowups(fixture.app, fixture.app.chats.front().id, &error))
+				uam_test::Fail(error.c_str(), __FILE__, __LINE__);
+			UAM_ASSERT(SavedFollowupRetired(fixture, run_id));
+			UAM_ASSERT(!fixture.app.managed_followup_completed_owners.contains(run_id));
+			if (live) UAM_ASSERT(fixture.app.agent_runs.front().managed_continuation->followup_retired);
+			// Retiring again is a no-op that still admits the family.
+			UAM_ASSERT(uam::ManagedSubagentControlService::RetireWorktreeFamilyFollowups(fixture.app, fixture.app.chats.front().id, &error));
+			AdmitWorktreeFamily(fixture);
+			const auto ids = fixture.app.worktree_cleanup_family->ChatIds();
+			UAM_ASSERT(std::ranges::find(ids, child_id) != ids.end());
+			const auto before = ChatRepository::ChatStorageRevision(fixture.app.data_root, child_id);
+			const auto result = discard ? uam::GitWorktreeService().DiscardChatChanges(fixture.app, fixture.app.chats.front()) : uam::GitWorktreeService().PortChatChanges(fixture.app, fixture.app.chats.front());
+			if (!result.ok) uam_test::Fail(result.message.c_str(), __FILE__, __LINE__);
+			UAM_ASSERT(!fs::exists(fixture.worktree));
+			UAM_ASSERT(before == ChatRepository::ChatStorageRevision(fixture.app.data_root, child_id));
+			const auto history = ChatRepository::LoadLocalChat(fixture.app.data_root, child_id, true);
+			UAM_ASSERT(history && history->agent_run_id == run_id);
+			UAM_ASSERT(SavedFollowupRetired(fixture, run_id));
+		}
+}
+
+UAM_TEST(GitWorktreeFollowupRetirementRefusesUnsettledFamilyWithoutWriting)
+{
+	// Active input, runtime, save or recovery state refuses cleanup before any child loses follow-up.
+	if (!GitAvailableForTests()) return;
+	for (int claim = 0; claim < 5; ++claim)
+	{
+		PortFixture fixture("patch");
+		const auto run_id = AddFinishedV2WorktreeChild(fixture, true);
+		auto& child = fixture.app.hidden_agent_chat_ownership.chats.front();
+		if (claim == 0) child.acp_queue_held = true;
+		if (claim == 1) fixture.app.pending_chat_save_at_by_chat_id[child.id] = 1;
+		if (claim == 2) fixture.app.managed_followups.emplace(run_id, nullptr);
+		if (claim == 3) fixture.app.agent_runs.front().status = "running";
+		if (claim == 4)
+		{
+			auto session = std::make_unique<uam::AcpSessionState>();
+			session->chat_id = child.id;
+			fixture.app.acp_sessions.push_back(std::move(session));
+		}
+		std::string error;
+		UAM_ASSERT(!uam::ManagedSubagentControlService::RetireWorktreeFamilyFollowups(fixture.app, fixture.app.chats.front().id, &error));
+		UAM_ASSERT(!error.empty());
+		UAM_ASSERT(!SavedFollowupRetired(fixture, run_id));
+		UAM_ASSERT(fixture.app.managed_followup_completed_owners.contains(run_id));
+		UAM_ASSERT(!fixture.app.agent_runs.front().managed_continuation->followup_retired);
+		fixture.AssertRetained();
+	}
+}
+
+UAM_TEST(ManagedFollowupRetiredChildRefusesWithReasonAndStaysRetired)
+{
+	if (!GitAvailableForTests()) return;
+	PortFixture fixture("patch");
+	const auto run_id = AddFinishedV2WorktreeChild(fixture, true);
+	const auto& root_id = fixture.app.chats.front().id;
+	UAM_ASSERT(uam::AgentRunScheduler::GetFollowupState(fixture.app, root_id, run_id).code != uam::ManagedFollowupCode::WorkspaceRetired);
+	std::string error;
+	UAM_ASSERT(uam::ManagedSubagentControlService::RetireWorktreeFamilyFollowups(fixture.app, root_id, &error));
+	const auto state = uam::AgentRunScheduler::GetFollowupState(fixture.app, root_id, run_id);
+	UAM_ASSERT(!state.can_send && state.code == uam::ManagedFollowupCode::WorkspaceRetired);
+	// The ledger never takes the retirement back or appends a turn after it.
+	const AgentRun retired = fixture.app.agent_runs.front();
+	AgentRun restored = retired;
+	restored.managed_continuation->followup_retired = false;
+	++restored.managed_continuation->state_revision;
+	UAM_ASSERT(!uam::AgentRunLedger::PrepareSave(fixture.app.data_root, retired, restored, &error));
+	UAM_ASSERT(SavedFollowupRetired(fixture, run_id));
 }
