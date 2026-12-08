@@ -609,3 +609,55 @@ UAM_TEST(ManualScanBackfillsRemoteSubchatsOfSavedParentsThroughTheRunner)
 	}
 #endif
 }
+
+// Child fixture processes must not create their own synthetic home: a test that stops its child by killing it would
+// leak that home into the temp directory. Once the child answers a frame it is past main()'s setup, so killing it
+// then leaves behind whatever that setup created.
+UAM_TEST(ChildFixtureProcessesCreateNoSyntheticHome)
+{
+	TempDir temp("uam-child-fixture-home");
+	const fs::path child_temp = temp.root / "child-temp";
+	const fs::path data = temp.root / "runner.json";
+	fs::create_directories(child_temp);
+	UAM_ASSERT(uam::io::WriteTextFile(data, "{}"));
+	auto& process_service = PlatformServicesFactory::Instance().process_service;
+	uam::platform::StdioProcessPlatformFields process;
+	std::string error;
+	const std::string child_temp_text = child_temp.string();
+	UAM_ASSERT(process_service.StartStdioProcess(process, temp.root,
+	    {process_service.ResolveCurrentExecutablePath().string(), "--uam-test-empty-import-runner", data.string()}, &error,
+	    {{"TMPDIR", child_temp_text}, {"TMP", child_temp_text}, {"TEMP", child_temp_text}}));
+	struct KillChild
+	{
+		uam::platform::StdioProcessPlatformFields& process;
+		~KillChild()
+		{
+			auto& service = PlatformServicesFactory::Instance().process_service;
+			service.StopStdioProcess(process, true);
+			service.CloseStdioProcessHandles(process);
+		}
+	} kill_child{process};
+	std::ostringstream frame;
+	UAM_ASSERT(uam::remote::WriteFrame(frame, nlohmann::json{{"id", 1}, {"type", "fixture.ping"}}));
+	const std::string request = frame.str();
+	UAM_ASSERT(process_service.WriteToStdioProcess(process, request.data(), request.size(), &error));
+	std::string output;
+	nlohmann::json reply;
+	char buffer[4096];
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+	while (std::chrono::steady_clock::now() < deadline)
+	{
+		const auto read = process_service.ReadStdioProcessStdout(process, buffer, sizeof(buffer), &error);
+		if (read > 0) output.append(buffer, static_cast<std::size_t>(read));
+		std::istringstream input(output);
+		if (uam::remote::ReadFrame(input, reply) == uam::remote::FrameReadResult::Ok) break;
+		if (read <= 0) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	}
+	UAM_ASSERT_EQ(reply.value("id", 0), 1);
+	process_service.StopStdioProcess(process, true);
+	const auto exit_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+	while (!process_service.PollStdioProcessExited(process) && std::chrono::steady_clock::now() < exit_deadline)
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	for (const fs::directory_entry& entry : fs::directory_iterator(child_temp))
+		UAM_ASSERT(!entry.path().filename().string().starts_with("uam-native-history-test-home"));
+}
