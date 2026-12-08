@@ -872,6 +872,36 @@ UAM_TEST(AcpStopAtItsDeadlineWithBufferedOutputIsStillFinalisedExactlyOnce)
 	}
 }
 
+UAM_TEST(AcpStopDrainWithAnInvalidLineInLeftoverOutputStillSettles)
+{
+	for (const std::size_t invalid_at : {std::size_t{10}, std::size_t{400}})
+	{
+		// An invalid line inside the leftover output, in the first batch and in a later one: it resets the session
+		// mid-drain, and the stop must still settle instead of staying "stopping" with no owner (#955).
+		UnobservedStopFixture fixture(uam::AcpStopPurpose::Timeout, 900);
+		const std::string valid = "{\"type\":\"uam-test-noise\"}\n";
+		fixture.session->stdout_buffer.replace(invalid_at * valid.size(), valid.size(), "{not json\n");
+		fixture.Backdate(60.0);
+		const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+		int polls = 0;
+		while (fixture.session->local_stop_pending && std::chrono::steady_clock::now() < deadline && polls < 200)
+		{
+			(void)uam::PollCompletedAcpProcessStops(fixture.app, nullptr);
+			++polls;
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		}
+		UAM_ASSERT(!fixture.session->local_stop_pending);
+		UAM_ASSERT_EQ(fixture.session->lifecycle_state, std::string("stopped"));
+		UAM_ASSERT(fixture.session->stdout_buffer.find('\n') == std::string::npos);
+		if (!fixture.app.acp_process_stop_tasks.empty())
+		{
+			UAM_ASSERT(fixture.Task().settled);
+			fixture.ReapProcess();
+		}
+		UAM_ASSERT(!uam::AcpStopInProgress(fixture.app, fixture.chat_id));
+	}
+}
+
 UAM_TEST(AcpWorkspaceChangeStopIsNeitherForcedNorGivenUpByTheDeadline)
 {
 	UnobservedStopFixture fixture(uam::AcpStopPurpose::WorkspaceChange);
