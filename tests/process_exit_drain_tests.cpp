@@ -237,7 +237,8 @@ UAM_TEST(StdioProcessOutputPipesHoldABurstWithoutAReader)
 UAM_TEST(StoppedFixtureChildNoLongerHoldsItsWorkingFolder)
 {
 	// A test removes its folder right after stopping its fake provider; a child still exiting keeps it (#1213).
-	for (int attempt = 0; attempt < 10; ++attempt)
+	// One stop rarely races the exit, so the case repeats it until a missing wait would show.
+	for (int attempt = 0; attempt < 30; ++attempt)
 	{
 		TempDir temp("uam-stopped-child-folder");
 		uam::platform::StdioProcessPlatformFields process;

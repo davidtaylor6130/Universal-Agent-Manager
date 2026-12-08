@@ -238,23 +238,34 @@ namespace uam_test
 	};
 
 	/// <summary>
-	/// Stops a fixture's stdio child and waits until its whole process tree has exited, so nothing still has the
-	/// test's temporary folder as its working directory or open (#1213). Windows ends a job's processes
-	/// asynchronously; elsewhere StopStdioProcess already reaps the child.
+	/// Stops a fixture's stdio child and waits until every process of its tree has exited, so nothing still has the
+	/// test's temporary folder as its working directory or a file in it open (#1213). Windows ends a job's processes
+	/// asynchronously, and a job's active-process count drops before a process has closed its handles, so this waits
+	/// on each member's own handle. Elsewhere StopStdioProcess already reaps the child.
 	/// </summary>
 	inline void StopStdioProcessAndWait(uam::platform::StdioProcessPlatformFields& process)
 	{
 		IPlatformProcessService& service = PlatformServicesFactory::Instance().process_service;
 #if defined(_WIN32)
+		std::vector<HANDLE> members;
+		if (process.job_object != nullptr)
+		{
+			constexpr DWORD kMaxMembers = 64;
+			std::vector<ULONG_PTR> buffer((sizeof(JOBOBJECT_BASIC_PROCESS_ID_LIST) / sizeof(ULONG_PTR)) + kMaxMembers);
+			auto* ids = reinterpret_cast<JOBOBJECT_BASIC_PROCESS_ID_LIST*>(buffer.data());
+			if (QueryInformationJobObject(process.job_object, JobObjectBasicProcessIdList, ids, static_cast<DWORD>(buffer.size() * sizeof(ULONG_PTR)), nullptr))
+				for (DWORD index = 0; index < ids->NumberOfProcessIdsInList; ++index)
+					if (HANDLE member = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(ids->ProcessIdList[index])); member != nullptr)
+						members.push_back(member);
+		}
 		service.TerminateStdioProcess(process, false);
-		const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
 		if (process.process_info.hProcess != INVALID_HANDLE_VALUE)
 			(void)WaitForSingleObject(process.process_info.hProcess, 10000);
-		JOBOBJECT_BASIC_ACCOUNTING_INFORMATION accounting{};
-		while (process.job_object != nullptr && std::chrono::steady_clock::now() < deadline &&
-		       QueryInformationJobObject(process.job_object, JobObjectBasicAccountingInformation, &accounting, sizeof(accounting), nullptr) &&
-		       accounting.ActiveProcesses > 0)
-			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		for (HANDLE member : members)
+		{
+			(void)WaitForSingleObject(member, 10000);
+			CloseHandle(member);
+		}
 #endif
 		service.StopStdioProcess(process, true);
 	}
