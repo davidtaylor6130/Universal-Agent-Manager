@@ -256,6 +256,12 @@ function contentIsExactlyTurnText(content: string, events: readonly AcpTurnEvent
   return hasAnswerText && (!rest || streamingRow)
 }
 
+/** True when a turn with no answer text (only views, tools or reasoning) has a row with no text either. Replacing that row
+ * loses nothing, and keeping it would show its saved view cards beside the timeline's copies (#746). */
+function rowMatchesTextFreeTurn(content: string, events: readonly AcpTurnEvent[]) {
+  return events.length > 0 && !events.some((event) => event.type === 'assistant_text' && event.text.trim()) && !content.trim()
+}
+
 function lastMessageIndexWithRole(messages: Message[], role: Message['role']) {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     if (messages[index].role === role) return index
@@ -1245,12 +1251,13 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
       : -1
   // Turn events are synced into the backend's turn assistant row, so bind them there even when a later row follows, such
   // as a steer published before its events reset (#278). Native imports can replace rows without resetting the index, so
-  // a non-tail row must follow the turn's user row and hold exactly the turn's text; anything else keeps the row and the
-  // separate card, and later turn output moves the index to a new row.
+  // a non-tail row must follow the turn's user row and hold exactly the turn's text (or, for a turn with no answer text, no
+  // text at all); anything else keeps the row and the separate card, and later turn output moves the index to a new row.
   const recordedTurnAssistantRowValid =
     turnUserMessageIndex >= 0 && turnUserMessageIndex < recordedTurnAssistantMessageIndex &&
     messages[turnUserMessageIndex]?.role === 'user' &&
-    contentIsExactlyTurnText(messages[recordedTurnAssistantMessageIndex]?.content ?? '', turnEvents)
+    (contentIsExactlyTurnText(messages[recordedTurnAssistantMessageIndex]?.content ?? '', turnEvents) ||
+      rowMatchesTextFreeTurn(messages[recordedTurnAssistantMessageIndex]?.content ?? '', turnEvents))
   const recordedTurnAssistantMatches =
     recordedTurnAssistantMessageIndex >= earliestRenderedMessageIndex &&
     (recordedTurnAssistantMessageIndex === messages.length - 1 || redundantStreamingMessageIndex >= 0 || recordedTurnAssistantRowValid) &&
