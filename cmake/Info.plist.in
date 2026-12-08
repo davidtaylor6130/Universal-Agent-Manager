@@ -23,7 +23,7 @@
   <key>CFBundleVersion</key>
   <string>${MACOSX_BUNDLE_BUNDLE_VERSION}</string>
   <key>LSMinimumSystemVersion</key>
-  <string>13.0</string>
+  <string>${UAM_MACOS_MINIMUM_VERSION}</string>
   <key>NSHighResolutionCapable</key>
   <true/>
   ${UAM_LOCAL_NETWORK_USAGE_PLIST}
