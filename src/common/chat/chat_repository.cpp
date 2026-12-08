@@ -1775,8 +1775,11 @@ namespace
 	{
 		JsonValue owner = uam::json::Object();
 		for (const std::string_view key : {kChatIdField, kChatCreatedAtField, kChatProviderIdField,
-		    kChatExecutionHostIdField, kChatNativeSessionIdField, kChatWorkspaceDirectoryField, kChatWorkspaceWorktreeDirectoryField})
+		    kChatNativeSessionIdField, kChatWorkspaceDirectoryField, kChatWorkspaceWorktreeDirectoryField})
 			uam::json::SetString(owner, key, JsonStringOrEmpty(root.Find(key)));
+		// A chat saved before the host was stored loads as the local host, as the chat-side owner below spells it;
+		// left empty, every queue or memory-progress save of that chat fell back to rewriting its whole transcript.
+		uam::json::SetString(owner, kChatExecutionHostIdField, uam::strings::NonEmptyOrFallback(JsonStringOrEmpty(root.Find(kChatExecutionHostIdField)), "local"));
 		const std::string birth = JsonStringOrEmpty(root.Find(kChatManagedFollowupBirthField));
 		if (!birth.empty()) uam::json::SetString(owner, kChatManagedFollowupBirthField, birth);
 		if (const auto* recovery = root.Find("acp_unsent_prompt_recoveries"))
