@@ -2357,11 +2357,7 @@ namespace
 		chat.svn_update_pending = JsonBoolOrDefault(root.Find(kChatSvnUpdatePendingField), false);
 		chat.imported_read_only = JsonBoolOrDefault(root.Find(kChatImportedReadOnlyField), false);
 		if (!chat.imported_read_only)
-		{
 			chat.acp_unsent_prompt_recoveries = UnsentRecoveriesFromJson(root.Find("acp_unsent_prompt_recoveries"));
-			// Chats saved before a provider switch cleared these keep the old provider's records; drop them so sends resume.
-			uam::prompt_recovery::DropForeignProviderRecords(chat);
-		}
 		if (chat.imported_read_only)
 		{
 			chat.passive_queued_prompt_archive = PassiveArchiveFromText(file_text, chat.id);

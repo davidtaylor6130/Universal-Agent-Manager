@@ -21681,6 +21681,50 @@ UAM_TEST(AcpCapturedRecoveryRejectsProviderRowAndPolicyCorruptionWithoutMutation
 	}
 }
 
+UAM_TEST(AcpRecoveryFromAnEarlierProviderDoesNotStopNewInputAfterSwitch)
+{
+	// #1186: the captured row stayed unsent on OpenCode, then the chat moved to Claude Code.
+	QueueCaptureR1Fixture fixture;
+	uam::AppState app;
+	fixture.Reload(app, fixture.document);
+	ChatSession& chat = app.chats.front();
+	UAM_ASSERT_EQ(chat.acp_unsent_prompt_recoveries.size(), std::size_t{1});
+	const uam::AcpUnsentPromptRecovery stale = chat.acp_unsent_prompt_recoveries.front();
+	chat.provider_id = "claude-cli";
+	UAM_ASSERT(!uam::prompt_recovery::BindingMatches(chat, stale));
+
+	// A new Send whose launch stopped is settled into its own unsent row instead of holding the chat.
+	uam::AcpQueuedUserPromptState next = fixture.captured;
+	next.id = "after-switch";
+	next.revision = 1;
+	next.text = "Prompt after the provider switch";
+	next.append_user_message = true;
+	next.existing_user_message_index = -1;
+	next.existing_user_message_created_at.clear();
+	next.uam_agent_execution_capability = uam::AgentDefinitionService::ExecutionCapabilityForProvider(chat.provider_id);
+	chat.acp_queued_prompts = {next};
+	chat.acp_queue_held = true;
+	auto& session = uam::acp_detail::EnsureAcpSessionForChat(app, chat);
+	session.lifecycle_state = "error";
+	UAM_ASSERT(uam::SettleStoppedDirectAcpAdmissions(app, chat));
+	UAM_ASSERT(chat.acp_queued_prompts.empty() && !chat.acp_queue_held);
+	UAM_ASSERT_EQ(chat.messages.back().content, next.text);
+	UAM_ASSERT(chat.messages.back().acp_prompt_not_sent);
+	UAM_ASSERT_EQ(chat.acp_unsent_prompt_recoveries.size(), std::size_t{2});
+	UAM_ASSERT(chat.acp_unsent_prompt_recoveries.front() == stale);
+	UAM_ASSERT(uam::prompt_recovery::BindingMatches(chat, chat.acp_unsent_prompt_recoveries.back()));
+
+	// The earlier provider's record still refuses Retry of its own row, with a reason and without mutation.
+	const auto messages = chat.messages;
+	const std::string before = ReadFile(AppPaths::UamChatFilePath(app.data_root, chat.id));
+	std::string error;
+	UAM_ASSERT(!uam::RetryFailedAcpMessage(app, chat.id, 2, &error));
+	UAM_ASSERT(error.find("previous provider") != std::string::npos);
+	UAM_ASSERT_EQ(app.chats.front().messages, messages);
+	UAM_ASSERT_EQ(ReadFile(AppPaths::UamChatFilePath(app.data_root, chat.id)), before);
+	UAM_ASSERT(app.chats.front().acp_unsent_prompt_recoveries.front() == stale);
+}
+
 UAM_TEST(AcpIdentifiedCapturedRecoveryKeepsPlanWhenCurrentSelectionChanges)
 {
 	QueueCaptureR1Fixture fixture;

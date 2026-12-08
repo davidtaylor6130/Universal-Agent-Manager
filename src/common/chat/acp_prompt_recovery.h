@@ -91,24 +91,28 @@ namespace uam::prompt_recovery
 		    !value.user_message_created_at.empty() && value.user_message_created_at == row.created_at &&
 		    value.row_witness == ReceiptWitness(row, value);
 	}
-	// Validate the pre-mutation carrier before an owned operation may rebind or retire it.
+	// A well-formed record captured while the chat used another provider (#1186). It still holds its own row's policy,
+	// so Retry of that row stays refused, but it no longer describes the chat and must not gate new input.
+	inline bool BoundToEarlierProvider(const ChatSession& chat, const AcpUnsentPromptRecovery& value)
+	{
+		return value.version == 1 && Bounded(value) && !value.chat_id.empty() && value.chat_id == chat.id &&
+		    !value.provider_id.empty() && value.provider_id != chat.provider_id && !value.admission_id.empty() &&
+		    value.admission_revision >= 1 && chat.messages_loaded && value.user_message_index >= 0 &&
+		    static_cast<std::size_t>(value.user_message_index) < chat.messages.size();
+	}
+	// Validate the pre-mutation carrier before an owned operation may rebind or retire it. Records bound to an earlier
+	// provider are inert here and are refused per row instead; malformed records still fail the whole carrier closed.
 	inline bool BindingsMatch(const ChatSession& chat)
 	{
 		if (!Bounded(chat.acp_unsent_prompt_recoveries)) return false;
 		std::vector<int> indices;
 		for (const auto& value : chat.acp_unsent_prompt_recoveries)
 		{
-			if (!BindingMatches(chat, value) || std::ranges::find(indices, value.user_message_index) != indices.end()) return false;
+			if ((!BindingMatches(chat, value) && !BoundToEarlierProvider(chat, value)) ||
+			    std::ranges::find(indices, value.user_message_index) != indices.end()) return false;
 			indices.push_back(value.user_message_index);
 		}
 		return true;
-	}
-	// A well-formed record bound to a provider the chat no longer uses can never match, so it would refuse every later
-	// send (#1186). Malformed records stay: they are the fail-closed marker for a recovery carrier that could not be read.
-	inline bool DropForeignProviderRecords(ChatSession& chat)
-	{
-		return std::erase_if(chat.acp_unsent_prompt_recoveries, [&chat](const AcpUnsentPromptRecovery& value)
-		{ return value.version == 1 && value.chat_id == chat.id && !value.provider_id.empty() && value.provider_id != chat.provider_id; }) > 0;
 	}
 	inline bool HasCapturedPolicy(const AcpQueuedUserPromptState& prompt)
 	{

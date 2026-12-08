@@ -23,7 +23,6 @@
 #include "cef/uam_query_handler_internal.h"
 #include "cef/uam_query_handler_async.h"
 #include "common/config/mcp_server_config.h"
-#include "common/chat/acp_prompt_recovery.h"
 #include "common/chat/chat_repository.h"
 #include "common/runtime/acp/acp_session_internal.h"
 #include "common/runtime/acp/acp_goal_loop.h"
@@ -1084,40 +1083,6 @@ namespace
 		chat.acp_queued_prompts.push_back(std::move(prompt));
 		return chat;
 	}
-}
-
-UAM_TEST(ChatRepositoryDropsUnsentRecoveryRecordsBoundToAnEarlierProvider)
-{
-	TempDir temp("uam-unsent-recovery-provider-switch");
-	ChatSession chat;
-	chat.id = "switched-provider";
-	chat.provider_id = "codex-cli";
-	chat.created_at = "2026-11-21T10:00:00Z";
-	chat.updated_at = chat.created_at;
-	chat.workspace_directory = temp.root.string();
-	chat.messages_loaded = true;
-	Message row;
-	row.role = MessageRole::User;
-	row.content = "First prompt that was never sent";
-	row.created_at = "2026-11-21T10:00:01Z";
-	row.interrupted = row.acp_prompt_not_sent = true;
-	chat.messages.push_back(row);
-	uam::AcpQueuedUserPromptState prompt;
-	prompt.id = "admission-1";
-	prompt.revision = 1;
-	prompt.text = row.content;
-	chat.acp_unsent_prompt_recoveries.push_back(uam::prompt_recovery::Capture(chat, 0, prompt));
-	UAM_ASSERT(uam::prompt_recovery::BindingsMatch(chat));
-	// A switch saved by an older build kept the Codex record while the chat moved to Claude Code.
-	chat.provider_id = "claude-cli";
-	UAM_ASSERT(!uam::prompt_recovery::BindingsMatch(chat));
-	UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat));
-	std::optional<ChatSession> loaded = ChatRepository::LoadLocalChat(temp.root, chat.id);
-	UAM_ASSERT(loaded.has_value());
-	std::string warning;
-	UAM_ASSERT(ChatRepository::HydrateChatMessages(temp.root, *loaded, &warning));
-	UAM_ASSERT(loaded->acp_unsent_prompt_recoveries.empty());
-	UAM_ASSERT(uam::prompt_recovery::BindingsMatch(*loaded));
 }
 
 UAM_TEST(QueueJournalSameEditSnapshotCannotResurrectConsumedInput)

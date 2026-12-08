@@ -11,7 +11,6 @@
 #include "app/provider_resolution_service.h"
 #include "app/runtime_orchestration_services.h"
 #include "app/startup_native_import_service.h"
-#include "common/chat/acp_prompt_recovery.h"
 #include "common/chat/chat_branching.h"
 #include "common/chat/conversation_handoff.h"
 #include "common/chat/chat_ids.h"
@@ -2027,8 +2026,6 @@ uam::ChatProviderSwitchResult uam::SwitchChatProvider(AppState& app, std::string
 	chat->provider_handoff_context = std::move(handoff_context);
 	chat->provider_handoff_session_id.clear();
 	chat->provider_id = provider->id;
-	// Unsent rows are refused above, but a disconnected, retiring or stranded switch can still carry records the new provider can never match.
-	uam::prompt_recovery::DropForeignProviderRecords(*chat);
 	uam::provider_chat_defaults::ApplyToChat(app.settings, *chat);
 	// The chat keeps its own permission level and memory; only model, reasoning and speed come from the new provider's defaults.
 	uam::provider_chat_defaults::KeepPermissionLevel(*chat, previous_chat);
