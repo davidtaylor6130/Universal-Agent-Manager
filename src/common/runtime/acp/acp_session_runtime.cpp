@@ -11319,6 +11319,17 @@ For desktop observation and input, use only the provider's built-in controller; 
 					// The preparation worker recorded its cause (refusal or storage error) before its future became ready.
 					const ChatSaveFailure cause = task->prepare_failure && !task->prepare_failure->reason.empty()
 					    ? *task->prepare_failure : ChatSaveFailure{"background_preparation_rejected", false};
+					// A held queue journal refuses every save until the user resolves the held input, which nothing in
+					// this run clears, so retrying cannot succeed and its pending save would block deletion for ever.
+					// The failure is recorded once and the retry stops; the chat's next change tries again.
+					if (cause.refused && cause.reason == "held_queue_journal" && chat->acp_queue_storage_error && !task->binding_receipt &&
+					    !task->queued_publication.valid() && !HasPendingControlAudit(task) && !HasPendingRemoteAck(task))
+					{
+						(void)acp_detail::NoteChatSaveFailed(app, chat_id, &cause);
+						app.pending_chat_save_at_by_chat_id.erase(chat_id);
+						app.pending_chat_save_retry_owners.erase(chat_id);
+						continue;
+					}
 					app.pending_chat_save_at_by_chat_id[chat_id] = now + (failed ? acp_detail::NoteChatSaveFailed(app, chat_id, &cause) : 1.0);
 					// A revoked snapshot owes a waiting receipt (control audit, remote acknowledgement) a new one at once.
 					if (!failed && (HasPendingControlAudit(task) || HasPendingRemoteAck(task))) app.pending_chat_save_at_by_chat_id[chat_id] = now;

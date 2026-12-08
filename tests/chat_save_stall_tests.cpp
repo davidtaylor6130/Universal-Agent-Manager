@@ -623,6 +623,41 @@ UAM_TEST(ChatSaveFailureSurfacesOnceAndBacksOff)
 	UAM_ASSERT_EQ(fixture.SavedTail(), fixture.Chat().messages.back().content);
 }
 
+UAM_TEST(HeldQueueJournalSaveStopsRetryingInsteadOfLoopingForEver)
+{
+	// #747: a held journal refuses every save until the user resolves it, so a pending save of that chat used to be
+	// retried for as long as UAM ran, and its pending entry kept chat and workspace deletion refused.
+	SaveStallFixture fixture(4, 64);
+	uam::AcpQueuedUserPromptState queued;
+	queued.id = "held-follow-up";
+	queued.text = "Held follow-up.";
+	fixture.Chat().acp_queued_prompts.push_back(queued);
+	UAM_ASSERT(ChatRepository::SaveQueuedPromptOutbox(fixture.app.data_root, fixture.Chat()));
+	UAM_ASSERT(fs::exists(fixture.app.data_root / "queue-outboxes" / "stall-chat.json"));
+	fixture.Chat().acp_queue_held = true;
+	fixture.Chat().acp_queue_storage_error = true;
+	ChatSaveFailure failure;
+	UAM_ASSERT(!ChatRepository::SaveChat(fixture.app.data_root, fixture.Chat(), false, &failure));
+	UAM_ASSERT(failure.refused && failure.reason == "held_queue_journal");
+
+	fixture.Stream(" unsaved output");
+	const auto attempts = [&] { const auto found = fixture.app.chat_save_failures_by_chat_id.find("stall-chat"); return found == fixture.app.chat_save_failures_by_chat_id.end() ? 0 : found->second.attempts; };
+	const Clock::time_point deadline = Clock::now() + std::chrono::seconds(10);
+	while ((attempts() == 0 || fixture.app.pending_chat_save_at_by_chat_id.contains("stall-chat")) && Clock::now() < deadline)
+	{
+		uam::FlushPendingChatSaves(fixture.app);
+		std::this_thread::sleep_for(std::chrono::milliseconds(2));
+	}
+	// Recorded once, then no retry is pending, so nothing loops and deletion is not held behind it.
+	UAM_ASSERT_EQ(attempts(), 1);
+	UAM_ASSERT(!fixture.app.pending_chat_save_at_by_chat_id.contains("stall-chat"));
+	// The held input states its own reason; the generic save failure is not shown over it.
+	UAM_ASSERT(fixture.app.status_line != std::string(uam::acp_detail::kChatSaveFailedStatus));
+	for (int poll = 0; poll < 50; ++poll) uam::FlushPendingChatSaves(fixture.app);
+	UAM_ASSERT_EQ(attempts(), 1);
+	UAM_ASSERT(!fixture.app.pending_chat_save_at_by_chat_id.contains("stall-chat"));
+}
+
 UAM_TEST(ChatSaveRecordsDoNotOutliveDeletedChat)
 {
 	SaveStallFixture fixture(4, 64);
