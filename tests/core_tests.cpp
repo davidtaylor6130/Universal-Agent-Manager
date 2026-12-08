@@ -1565,9 +1565,6 @@ int main(int argc, char** argv)
 		return 0;
 	}
 #endif
-	// Every ordinary test starts outside the developer's native Antigravity store.
-	// Individual fixtures may override these only with their own synthetic roots.
-	uam_test::ScopedNativeHistoryHome native_history_home;
 	if (const std::optional<int> result = RunRemoteEmptyArgumentsFixture(argc, argv)) return *result;
 	if (const std::optional<int> result = RunRemoteOldStartupEchoFixture(argc, argv)) return *result;
 	if (const std::optional<int> result = RunRemoteWorktreeReceiptFixture(argc, argv)) return *result;
@@ -1673,6 +1670,11 @@ int main(int argc, char** argv)
 		return *fixture_result;
 	}
 #endif
+	// Every ordinary test starts outside the developer's native Antigravity store.
+	// Individual fixtures may override these only with their own synthetic roots.
+	// Child fixture processes above inherit the parent's synthetic home; one created there would
+	// leak into the temp directory whenever a test stops its child by killing it.
+	uam_test::ScopedNativeHistoryHome native_history_home;
 	// Fixture repositories must check out the bytes they commit. Git for Windows ships a system
 	// core.autocrlf=true, which turns committed "x\n" into "x\r\n" and adds LF/CRLF warnings to
 	// captured output; product-owned repositories already pin this per command.
