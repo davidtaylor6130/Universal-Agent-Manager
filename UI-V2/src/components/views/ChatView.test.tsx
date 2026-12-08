@@ -9535,7 +9535,7 @@ describe('ChatView', () => {
   })
 
   // #278: a settled turn keeps its events while a later user row (failed-reconnect queue, prepared input) is appended.
-  const renderTurnAfterFollowUp = (overrides: { processing?: boolean; turnUserMessageIndex?: number; turnAssistantMessageIndex?: number; assistantContent?: string; assistantStreaming?: boolean; leadingAssistant?: boolean; followUp?: boolean; followUpSteer?: boolean; trailingRows?: Message[]; historyStart?: number; messageCount?: number; turnEvents?: AcpTurnEvent[]; toolCalls?: AcpToolCall[]; pendingPermission?: AcpBinding['pendingPermission'] }) => {
+  const renderTurnAfterFollowUp = (overrides: { processing?: boolean; turnUserMessageIndex?: number; turnAssistantMessageIndex?: number; assistantContent?: string; assistantBlocks?: Message['blocks']; assistantStreaming?: boolean; leadingAssistant?: boolean; followUp?: boolean; followUpSteer?: boolean; trailingRows?: Message[]; historyStart?: number; messageCount?: number; turnEvents?: AcpTurnEvent[]; toolCalls?: AcpToolCall[]; pendingPermission?: AcpBinding['pendingPermission'] }) => {
     useAppStore.setState((state) => ({
       historyStartIndexBySessionId: overrides.historyStart ? { 'chat-1': overrides.historyStart } : {},
       sessions: state.sessions.map((session) => session.id === 'chat-1' ? { ...session, messageCount: overrides.messageCount } : session),
@@ -9544,7 +9544,7 @@ describe('ChatView', () => {
         'chat-1': [
           ...(overrides.leadingAssistant ? [{ id: 'm-0', sessionId: 'chat-1', role: 'assistant' as const, content: 'Earlier answer', createdAt: new Date(0) }] : []),
           { id: 'm-1', sessionId: 'chat-1', role: 'user', content: 'Please inspect the workspace', createdAt: new Date(0) },
-          { id: 'm-2', sessionId: 'chat-1', role: 'assistant', content: overrides.assistantContent ?? 'Status update.\n\nSettled answer.', isStreaming: overrides.assistantStreaming, createdAt: new Date(1) },
+          { id: 'm-2', sessionId: 'chat-1', role: 'assistant', content: overrides.assistantContent ?? 'Status update.\n\nSettled answer.', blocks: overrides.assistantBlocks, isStreaming: overrides.assistantStreaming, createdAt: new Date(1) },
           ...(overrides.followUp === false ? [] : [{ id: 'm-3', sessionId: 'chat-1', role: 'user' as const, content: 'Follow-up row', prioritySteer: overrides.followUpSteer, createdAt: new Date(2) }]),
           ...(overrides.trailingRows ?? []),
         ],
@@ -9578,6 +9578,13 @@ describe('ChatView', () => {
     const text = renderTurnAfterFollowUp({})
     expect(text.match(/Settled answer\./g)).toHaveLength(1)
     expect(text.indexOf('Settled answer.')).toBeLessThan(text.indexOf('Follow-up row'))
+  })
+
+  it('shows a settled view-only turn once when a later user row follows it (#746)', () => {
+    const view = { type: 'html_view' as const, text: '<p>Quarterly chart</p>', title: 'Sales overview', requestId: 'html-view:sales' }
+    const text = renderTurnAfterFollowUp({ assistantContent: '', assistantBlocks: [view], turnEvents: [view] })
+    expect(text.match(/Sales overview/g)).toHaveLength(1)
+    expect(text.indexOf('Sales overview')).toBeLessThan(text.indexOf('Follow-up row'))
   })
 
   const liveAnswerWithTool = {
