@@ -103,6 +103,11 @@ namespace uam::prompt_recovery
 		}
 		return true;
 	}
+	// A record bound to a provider the chat no longer uses can never match, so it would refuse every later send (#1186).
+	inline bool DropForeignProviderRecords(ChatSession& chat)
+	{
+		return std::erase_if(chat.acp_unsent_prompt_recoveries, [&chat](const AcpUnsentPromptRecovery& value) { return value.provider_id != chat.provider_id; }) > 0;
+	}
 	inline bool HasCapturedPolicy(const AcpQueuedUserPromptState& prompt)
 	{
 		return !prompt.uam_agent_definition_hash.empty() || !prompt.uam_agent_definition_snapshot.empty() || !prompt.uam_agent_instructions.empty();
