@@ -224,7 +224,16 @@ namespace uam_test
 				std::cerr << "[temp] chat-save workers were still running when " << root.string() << " was removed\n";
 			std::error_code ec;
 			fs::remove_all(root, ec);
-			if (ec) std::cerr << "[temp] could not remove " << root.string() << ": " << ec.message() << '\n';
+			if (!ec) return;
+			std::cerr << "[temp] could not remove " << root.string() << ": " << ec.message() << '\n';
+			// Name what is still held, so the owner of the leftover can be found.
+			std::error_code walk;
+			for (fs::recursive_directory_iterator entry(root, walk), end; !walk && entry != end; entry.increment(walk))
+			{
+				std::error_code held;
+				if (!entry->is_directory(held) && !fs::remove(entry->path(), held) && held)
+					std::cerr << "[temp]   held: " << fs::relative(entry->path(), root, held).string() << '\n';
+			}
 		}
 	};
 
