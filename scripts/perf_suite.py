@@ -310,11 +310,11 @@ def memory_mb(pids):
     return sum(int(value) for value in re.findall(r'phys_footprint: (\d+) B', output)) / 2**20
 
 
-def launch(executable, environment, log, timeout):
+def launch(executable, environment, log, timeout, arguments=()):
     """Starts the app and returns (process, ms until the UI's first native bridge reply is logged)."""
     seen = log.read_text(errors='replace').count(BRIDGE_MARKER) if log.exists() else 0
     started = time.perf_counter()
-    process = subprocess.Popen([str(executable)], env=environment, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    process = subprocess.Popen([str(executable), *arguments], env=environment, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     while time.perf_counter() - started < timeout:
         if log.exists() and log.read_text(errors='replace').count(BRIDGE_MARKER) > seen:
             return process, (time.perf_counter() - started) * 1000
@@ -390,6 +390,18 @@ def desktop():
     return {'interactive': bool(os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY'))}
 
 
+# Windows session 0 only: the Chromium sandbox UAM ships puts the network service in an AppContainer (NetworkServiceSandbox),
+# which cannot start without an interactive desktop, so the page never loads. Turning off that one feature for the test
+# launch is enough; the GPU, renderer and other sandboxes stay on. Shipped builds keep it on.
+SESSION0_SWITCHES = ('--disable-features=NetworkServiceSandbox',)
+
+
+def session0_switches(info):
+    """Chromium switches a packaged-app launch needs on this desktop (see SESSION0_SWITCHES): none unless Windows session 0.
+    Runs that used them record them, because their figures are not comparable with interactive runs."""
+    return list(SESSION0_SWITCHES) if info.get('windows_session') == 0 else []
+
+
 def wait_for_desktop(limit_s=7200):
     """Pauses while a Windows session that was interactive is not Active (an RDP session disconnected), so no figure is
     taken without painting; returns the desktop as it is now."""
@@ -451,7 +463,10 @@ def run_app(app, out, settle, idle, relaunches, timeout, keep):
     try:
         # Cold: the first launch on this data root, which builds its summary caches.
         session = wait_for_desktop()
-        process, cold = launch(executable, environment, log, timeout)
+        switches = session0_switches(session)
+        if switches:
+            print(f'Windows session 0: launching with {" ".join(switches)}; figures are not comparable with interactive runs.', file=sys.stderr)
+        process, cold = launch(executable, environment, log, timeout, switches)
         try:
             time.sleep(settle)
             before = process_table()
@@ -467,11 +482,12 @@ def run_app(app, out, settle, idle, relaunches, timeout, keep):
         # Kept before relaunching, so a failed relaunch does not lose them.
         merge_out(out, {'windows_session': windows_session(), 'cold_start_ms': round(cold), 'ram_at_rest_mb': round(ram, 1), 'idle_cpu_percent': round(cpu / idle * 100, 2),
                         'app_processes': len(pids), **slow_poll_metrics(log.read_text(errors='replace'))},
-                  meta_extra={'app': {'settle_s': settle, 'idle_window_s': idle, 'desktop': session, 'desktop_at_end': ended, **gpu}})
+                  meta_extra={'app': {'settle_s': settle, 'idle_window_s': idle, 'desktop': session, 'desktop_at_end': ended,
+                                      'session0_switches': switches, **gpu}})
         relaunch = []
         for _ in range(relaunches):
             wait_for_desktop()
-            process, elapsed = launch(executable, environment, log, timeout)
+            process, elapsed = launch(executable, environment, log, timeout, switches)
             try:
                 relaunch.append(elapsed)
                 time.sleep(2)
@@ -526,6 +542,10 @@ def report(files, baseline_path):
                      f'{f" (packaged app {app_revision})" if app_revision else ""}. Δ across different machines is only indicative.')
     if meta.get('app', {}).get('desktop', {}).get('rdp') or meta.get('driven', {}).get('rdp'):
         notes.append('The packaged app ran in a Windows RDP session, whose render path can differ from a local console.')
+    for piece in ('app', 'driven'):
+        if meta.get(piece, {}).get('session0_switches'):
+            notes.append(f'The `{piece}` piece launched the app with {" ".join(meta[piece]["session0_switches"])} for Windows session 0; '
+                         'compare its figures only with other runs that used the same switches.')
     if metrics.get('windows_session') == 0:
         notes.append('The packaged app ran in Windows session 0 (no interactive desktop); its startup, memory and CPU figures '
                      'do not represent a user\'s machine.')

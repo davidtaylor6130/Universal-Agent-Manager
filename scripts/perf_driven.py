@@ -331,8 +331,10 @@ class App:
         (self.work / 'zen-models.json').write_text('{}')
         self.port = free_port()
         # Chromium's own switches: DevTools on a 127.0.0.1 port, and frames keep coming if another window covers the app,
-        # as they do for a visible one. The crash supervisor passes them to the GUI process unchanged.
-        arguments = [f'--remote-debugging-port={self.port}', '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding']
+        # as they do for a visible one; in Windows session 0 also suite.SESSION0_SWITCHES. The crash supervisor passes them to the
+        # GUI process unchanged.
+        arguments = [f'--remote-debugging-port={self.port}', '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding',
+                     *suite.session0_switches(suite.desktop())]
         self.process = subprocess.Popen([str(suite.app_executable(app)), *arguments], env=environment,
                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.cdp = Cdp(self.port, timeout, self.process)
@@ -587,6 +589,6 @@ def run_driven(app, out, options):
             earlier = json.loads(out.read_text()).get('raw', {}).get(f'driven_{name}', {})
             metrics = {key: None for key in earlier if key != 'runs'}
         suite.merge_out(out, metrics, raw={f'driven_{name}': {**per_run, 'runs': sessions}},
-                        meta_extra={'driven': {**info, 'viewport': viewport, 'runs': options.runs, 'samples': options.samples,
+                        meta_extra={'driven': {**info, 'session0_switches': suite.session0_switches(info), 'viewport': viewport, 'runs': options.runs, 'samples': options.samples,
                                                'load_window_s': options.load, 'rest_window_s': options.rest}})
     return 1 if failures else 0
