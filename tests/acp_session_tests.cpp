@@ -2164,8 +2164,7 @@ namespace
 		~RejectedPreparedPrefixFixture()
 		{
 			if (!session) return;
-			PlatformServicesFactory::Instance().process_service.StopStdioProcess(*session, true);
-			PlatformServicesFactory::Instance().process_service.CloseStdioProcessHandles(*session);
+			StopStdioProcessAndWait(*session);
 		}
 	};
 }
@@ -6693,6 +6692,7 @@ UAM_TEST(CodexRemoteSteerResponsesRestoreFromSavedChat)
 {
 	TempDir temp("uam-codex-durable-steering");
 	uam::AppState app;
+	StopAppProcessesOnExit stop_processes{app};
 	app.data_root = temp.root;
 	ChatSession chat;
 	chat.id = "chat-durable-steering";
@@ -15027,6 +15027,7 @@ UAM_TEST(AcpNewTurnClearsPreviousStopReason)
 {
 	TempDir temp("uam-acp-new-turn-stop-reason");
 	uam::AppState app;
+	StopAppProcessesOnExit stop_processes{app};
 	app.data_root = temp.root;
 	app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
 
@@ -21379,7 +21380,11 @@ namespace
 			UAM_ASSERT(ChatRepository::SaveChat(app.data_root, app.chats.front()));
 			UAM_ASSERT(uam::acp_detail::ValidateAcpRestartOwnership(app, *session, app.chats.front(), &error));
 		}
-		~HostCallerPrivateSink() { uam::FastStopAcpSessionsForExit(app); }
+		~HostCallerPrivateSink()
+		{
+			StopAppProcessesAndWait(app);
+			uam::FastStopAcpSessionsForExit(app);
+		}
 		void FlushWire()
 		{
 			UAM_ASSERT(observed_writer->Flush(std::chrono::seconds(1)));

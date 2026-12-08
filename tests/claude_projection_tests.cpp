@@ -1351,6 +1351,7 @@ namespace
 		}
 		~ClaudeQuotaFixture()
 		{
+			StopAppProcessesAndWait(app);
 			uam::FastStopAcpSessionsForExit(app);
 		}
 		nlohmann::json Event() const

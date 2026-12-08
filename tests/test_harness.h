@@ -219,9 +219,50 @@ namespace uam_test
 
 		~TempDir()
 		{
+			// A chat-save worker outlives a revoked save or its AppState and keeps writing here until it finishes (#1213).
+			if (!uam::WaitForChatSaveWorkersForTests(std::chrono::seconds(30)))
+				std::cerr << "[temp] chat-save workers were still running when " << root.string() << " was removed\n";
 			std::error_code ec;
 			fs::remove_all(root, ec);
+			if (ec) std::cerr << "[temp] could not remove " << root.string() << ": " << ec.message() << '\n';
 		}
+	};
+
+	/// <summary>
+	/// Stops a fixture's stdio child and waits until its whole process tree has exited, so nothing still has the
+	/// test's temporary folder as its working directory or open (#1213). Windows ends a job's processes
+	/// asynchronously; elsewhere StopStdioProcess already reaps the child.
+	/// </summary>
+	inline void StopStdioProcessAndWait(uam::platform::StdioProcessPlatformFields& process)
+	{
+		IPlatformProcessService& service = PlatformServicesFactory::Instance().process_service;
+#if defined(_WIN32)
+		service.TerminateStdioProcess(process, false);
+		const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+		if (process.process_info.hProcess != INVALID_HANDLE_VALUE)
+			(void)WaitForSingleObject(process.process_info.hProcess, 10000);
+		JOBOBJECT_BASIC_ACCOUNTING_INFORMATION accounting{};
+		while (process.job_object != nullptr && std::chrono::steady_clock::now() < deadline &&
+		       QueryInformationJobObject(process.job_object, JobObjectBasicAccountingInformation, &accounting, sizeof(accounting), nullptr) &&
+		       accounting.ActiveProcesses > 0)
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+#endif
+		service.StopStdioProcess(process, true);
+	}
+
+	/// <summary>Stops every provider child an AppState still runs and waits for each process tree (#1213).
+	/// Call it before FastStopAcpSessionsForExit, which closes the handles this waits on.</summary>
+	inline void StopAppProcessesAndWait(uam::AppState& app)
+	{
+		for (const std::unique_ptr<uam::AcpSessionState>& session : app.acp_sessions)
+			if (session != nullptr) StopStdioProcessAndWait(*session);
+	}
+
+	/// <summary>StopAppProcessesAndWait on scope exit; declare it after the AppState (and its TempDir) so it runs first.</summary>
+	struct StopAppProcessesOnExit
+	{
+		uam::AppState& app;
+		~StopAppProcessesOnExit() { StopAppProcessesAndWait(app); }
 	};
 
 	// std::filesystem uses plain Win32 paths; private stores can exceed MAX_PATH under the runner temp root.

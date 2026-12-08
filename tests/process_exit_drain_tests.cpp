@@ -233,3 +233,29 @@ UAM_TEST(StdioProcessOutputPipesHoldABurstWithoutAReader)
 	UAM_ASSERT_EQ(out.size(), burst.size());
 	UAM_ASSERT_EQ(err.size(), burst.size());
 }
+
+UAM_TEST(StoppedFixtureChildNoLongerHoldsItsWorkingFolder)
+{
+	// A test removes its folder right after stopping its fake provider; a child still exiting keeps it (#1213).
+	for (int attempt = 0; attempt < 10; ++attempt)
+	{
+		TempDir temp("uam-stopped-child-folder");
+		uam::platform::StdioProcessPlatformFields process;
+#if defined(_WIN32)
+		const std::vector<std::string> argv = {"cmd.exe", "/d", "/s", "/c", "more > held.txt"};
+#else
+		const std::vector<std::string> argv = {"/bin/sh", "-c", "cat > held.txt"};
+#endif
+		std::string error;
+		UAM_ASSERT(PlatformServicesFactory::Instance().process_service.StartStdioProcess(process, temp.root, argv, &error));
+		const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+		while (!fs::exists(temp.root / "held.txt") && std::chrono::steady_clock::now() < deadline)
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		UAM_ASSERT(fs::exists(temp.root / "held.txt"));
+		StopStdioProcessAndWait(process);
+		std::error_code removed;
+		fs::remove_all(temp.root, removed);
+		UAM_ASSERT(!removed);
+		UAM_ASSERT(!fs::exists(temp.root));
+	}
+}

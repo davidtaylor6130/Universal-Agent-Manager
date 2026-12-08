@@ -1826,7 +1826,11 @@ done
 	struct Cleanup
 	{
 		uam::AppState& app;
-		~Cleanup() { uam::FastStopAcpSessionsForExit(app); }
+		~Cleanup()
+		{
+			StopAppProcessesAndWait(app);
+			uam::FastStopAcpSessionsForExit(app);
+		}
 	} cleanup{app};
 	// From admission on, a durable write made on this (poll) thread costs 300 ms, beyond every per-poll
 	// budget; background save workers are unaffected.
