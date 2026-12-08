@@ -407,6 +407,39 @@ UAM_TEST(TimerScheduleRunCreatesAWaitingChatUnderItsOwnCredential)
 	UAM_ASSERT(!fs::exists(fixture.app.data_root / "automation_tokens.json"));
 }
 
+UAM_TEST(ScheduleStartedChatChecksItsScheduleNotTheTokenFileForChatCreate)
+{
+	TimerFixture fixture(false);
+	fixture.app.chats.clear();
+	const std::string id = fixture.Create({{"kind", "interval"}, {"minutes", 60}});
+	fixture.PollAt(kMonday8 + kHour);
+	UAM_ASSERT_EQ(fixture.app.chats.size(), std::size_t{1});
+	// The app shares its one timer service; the fixture keeps ownership.
+	fixture.app.timer_service = std::shared_ptr<uam::TimerService>(fixture.service.get(), [](uam::TimerService*) {});
+	const ChatSession caller = fixture.app.chats.front();
+	// A live schedule allows the start: no automation token file exists, and none is needed.
+	UAM_ASSERT_EQ(uam::AutomationApiService::StartedChatRefusal(fixture.app, caller), std::string{});
+	std::string error;
+	UAM_ASSERT(fixture.service->SetSchedulePaused(id, true, fixture.now, &error).has_value());
+	std::string refusal = uam::AutomationApiService::StartedChatRefusal(fixture.app, caller);
+	UAM_ASSERT(refusal.find("schedule") != std::string::npos && refusal.find("paused") != std::string::npos && refusal.find("token") == std::string::npos);
+	UAM_ASSERT(fixture.service->SetSchedulePaused(id, false, fixture.now, &error).has_value());
+	// The same 16-open-chat limit as a token.
+	for (int index = 1; index < 16; ++index)
+	{
+		ChatSession waiting;
+		waiting.id = "waiting-" + std::to_string(index);
+		waiting.automation_token_id = id;
+		waiting.automation_pending_prompt = "Queued work.";
+		fixture.app.chats.push_back(waiting);
+	}
+	UAM_ASSERT(uam::AutomationApiService::StartedChatRefusal(fixture.app, caller).find("16 open chats") != std::string::npos);
+	UAM_ASSERT(fixture.service->DeleteSchedule(id, &error));
+	refusal = uam::AutomationApiService::StartedChatRefusal(fixture.app, caller);
+	UAM_ASSERT(refusal.find("schedule was deleted") != std::string::npos && refusal.find("token") == std::string::npos);
+	fixture.app.timer_service.reset();
+}
+
 UAM_TEST(TimerScheduleUnreadableFileIsKeptAndNothingRuns)
 {
 	TimerFixture fixture;
