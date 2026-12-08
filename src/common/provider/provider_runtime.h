@@ -208,6 +208,13 @@ class IProviderRuntime
 	virtual const char* RuntimeId() const = 0;
 	/// <summary>Reads the provider's local model cache without starting a process or fetching models.</summary>
 	virtual nlohmann::json ReadLocalModelCatalog() const { return nlohmann::json::array(); }
+	/// <summary>Lists advertised models without establishing a chat protocol session.</summary>
+	virtual std::optional<nlohmann::json> ReadStandaloneModelCatalog(const ProviderProfile&,
+	    const std::filesystem::path&, std::stop_token, std::string& error) const
+	{
+		error = "This provider does not expose a standalone model list.";
+		return std::nullopt;
+	}
 	/// <summary>Returns CLI update and compatibility policy, or null for unsupported runtimes.</summary>
 	virtual const ProviderCliPolicy* CliVersionPolicy() const { return nullptr; }
 	/// <summary>Whether isolated text workers can run without native tools.</summary>
