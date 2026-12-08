@@ -899,7 +899,9 @@ bool OpenCodeCliProviderRuntime::PrepareStructuredLaunch(uam::AcpSessionState& s
 	}
 	if (session.saved_image_retry)
 	{ error = "OpenCode V2 cannot retry saved images yet; the saved message and images are kept."; return false; }
-	if (session.active_uam_agent_execution_capability == "opencode-native-agent-config")
+	// Built-in Build and Plan map to V2's native agents under the V2 guard; only custom agents need translated policies.
+	if (session.active_uam_agent_execution_capability == "opencode-native-agent-config" &&
+	    uam::AgentDefinitionService::IsCustomAgentId(session.active_uam_agent_id))
 	{ error = "Imported V1 OpenCode agent policies require separate V2 policy translation before input."; return false; }
 	const auto executable = PlatformServicesFactory::Instance().process_service.ResolveCurrentExecutablePath();
 	if (executable.empty()) { error = "UAM cannot resolve its private OpenCode V2 bridge executable."; return false; }

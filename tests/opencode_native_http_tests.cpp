@@ -373,6 +373,37 @@ UAM_TEST(OpenCodeCustomAcpWrapperKeepsBasicLaunchWithoutNativeCompanionGate)
 }
 #endif
 
+#if UAM_ENABLE_RUNTIME_OPENCODE_CLI
+#include "common/runtime/acp/acp_session_internal.h"
+
+UAM_TEST(OpenCodeV2LaunchesBuiltInAgentsWithoutCentralConfigurationAndRefusesCustomAgents)
+{
+	const auto profile = ProviderProfileStore::DefaultOpenCodeProfile();
+	const auto& runtime = ProviderRuntimeRegistry::Resolve(profile);
+	for (const std::string agent : {"build", "plan"})
+	{
+		uam::AcpSessionState session;
+		session.active_uam_agent_id = agent;
+		session.active_uam_agent_execution_capability = "opencode-native-agent-config";
+		std::vector<std::string> argv{"opencode", "acp"};
+		std::vector<std::pair<std::string, std::string>> environment;
+		std::string error;
+		UAM_ASSERT(runtime.PrepareStructuredLaunch(session, profile, "2.1.2", false, argv, environment, error));
+		UAM_ASSERT(session.opencode_v2_native);
+		UAM_ASSERT_EQ(argv[1], std::string("--uam-opencode-v2-bridge"));
+	}
+	uam::AcpSessionState custom;
+	custom.active_uam_agent_id = "reviewer";
+	custom.active_uam_agent_execution_capability = "opencode-native-agent-config";
+	std::vector<std::string> argv{"opencode", "acp"};
+	std::vector<std::pair<std::string, std::string>> environment;
+	std::string error;
+	UAM_ASSERT(!runtime.PrepareStructuredLaunch(custom, profile, "2.1.2", false, argv, environment, error));
+	UAM_ASSERT(error.find("V2 policy translation") != std::string::npos);
+	UAM_ASSERT(!custom.opencode_v2_native);
+}
+#endif
+
 UAM_TEST(OpenCodeTerminalOccupiedPortFallsBackWithoutChangingUserLaunchOptions)
 {
 #if defined(_WIN32)
