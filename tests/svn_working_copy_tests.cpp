@@ -64,22 +64,23 @@ namespace
 	{
 		TempDir temp{"uam-svn-working-copy"};
 		fs::path repository = temp.root / "repository";
-		fs::path checkout = temp.root / "checkout";
+		fs::path checkout;
 		fs::path other = temp.root / "other";
 		std::string url;
 		uam::AppState app;
 		ChatSession chat;
 		uam::VcsCommitService vcs;
 
-		SvnWorkingCopies()
+		/// `name` is the chat's checkout folder, given in UTF-8.
+		explicit SvnWorkingCopies(std::string_view name = "checkout") : checkout(temp.root / uam::paths::PathFromUtf8(name))
 		{
 			UAM_ASSERT(RunTestCommand("svnadmin create " + ShellQuoteForTest(uam::paths::Utf8PathString(repository))));
 			url = SvnFileUrlForTest(repository);
-			Svn(temp.root, {"checkout", url, checkout.string()});
+			Svn(temp.root, {"checkout", url, uam::paths::Utf8PathString(checkout)});
 			Svn(temp.root, {"checkout", url, other.string()});
 			app.settings.svn_enabled = true;
 			app.settings.git_enabled = false;
-			chat.workspace_directory = checkout.string();
+			chat.workspace_directory = uam::paths::Utf8PathString(checkout);
 		}
 
 		/// Writes the files, schedules the new ones and commits them from `copy`.
@@ -132,7 +133,7 @@ namespace
 			copies.app.data_root = copies.temp.root / "data";
 			copies.app.settings.svn_update_before_chat = true;
 			ChatSession chat = ChatDomainService().CreateNewChat("", "codex-cli", false);
-			chat.workspace_directory = copies.checkout.string();
+			chat.workspace_directory = uam::paths::Utf8PathString(copies.checkout);
 			chat.svn_update_pending = true;
 			UAM_ASSERT(ChatRepository::SaveChat(copies.app.data_root, chat));
 			chat_id = chat.id;
@@ -212,6 +213,25 @@ UAM_TEST(SvnRealUpdateBeforeNewChatBringsAMixedWorkingCopyToOneRevision)
 	UAM_ASSERT_EQ(ReadFile(copies.checkout / "b.txt"), std::string("b\nincoming\n"));
 	UAM_ASSERT_EQ(ReadFile(copies.checkout / "a.txt"), std::string("one\ntwo\n"));
 	UAM_ASSERT_EQ(copies.WorkingRevisions(), (std::set<std::string>{"3"}));
+}
+
+// Windows svn writes plain status and info in the ANSI code page, so a non-ASCII checkout and file name are read back (#1182).
+UAM_TEST(SvnRealUpdateBeforeNewChatAndStatusReadANonAsciiCheckout)
+{
+	if (!RealSvnAvailable()) return;
+	SvnWorkingCopies copies("wc\xC3\xA9");
+	copies.CommitFiles(copies.checkout, {{"a.txt", "one\n"}}, "baseline");
+	Svn(copies.other, {"update"});
+	copies.CommitFiles(copies.other, {{"a.txt", "one\ntwo\n"}}, "incoming edit");
+	UAM_ASSERT(uam::io::WriteTextFile(copies.checkout / uam::paths::PathFromUtf8("\xC3\xA9.txt"), "new\n"));
+	SvnLaunch launch(copies);
+	const auto task = launch.Run();
+	UAM_ASSERT_EQ(task->error, std::string());
+	launch.AwaitSave(task);
+	UAM_ASSERT_EQ(ReadFile(copies.checkout / "a.txt"), std::string("one\ntwo\n"));
+	const uam::VcsCommitStatus status = copies.vcs.Status(copies.app, copies.chat, uam::VcsType::Svn, false);
+	const uam::VcsChangedFile* added = Row(status, "\xC3\xA9.txt");
+	UAM_ASSERT(added != nullptr && added->status == "?");
 }
 
 UAM_TEST(SvnRealUpdateBeforeNewChatStopsAtATreeConflictAndKeepsTheEdit)

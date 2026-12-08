@@ -2592,6 +2592,14 @@ namespace uam
 	ProcessExecutionResult RunSvn(const std::filesystem::path& cwd, const std::vector<std::string>& args, const int timeout_ms, std::stop_token stop)
 	{
 		ProcessExecutionResult result = RunSvnTool("svn", cwd, args, timeout_ms, stop);
+		// Windows svn writes its own status rows and info items in the ANSI code page, so a non-ASCII path in them is not
+		// UTF-8 (#1182). A narrow filesystem path is read in that code page on Windows and unchanged elsewhere; XML is
+		// always UTF-8, and other commands can carry file content, so only plain status and info are converted.
+		if (!args.empty() && (args.front() == "status" || args.front() == "info") && std::ranges::find(args, "--xml") == args.end())
+		{
+			try { result.output = uam::paths::Utf8PathString(std::filesystem::path(result.output)); }
+			catch (const std::exception&) {} // Bytes the code page cannot map stay as svn wrote them.
+		}
 		// ponytail: a process that never started has no exit code or output; the directory check rules out a missing workspace.
 		if (!result.ok && !result.timed_out && !result.canceled && result.exit_code == -1 && result.output.empty() && uam::paths::IsDirectoryNoThrow(cwd))
 			result.error = std::string(kSvnClientMissing);
