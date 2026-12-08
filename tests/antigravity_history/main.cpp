@@ -1,5 +1,14 @@
 #include "../antigravity_native_import_test_support.h"
 
+#if defined(_WIN32)
+#include "common/platform/platform_services.h"
+#include <cstdlib>
+
+// MSVC reports unresolved externals even in code /OPT:REF later discards. Only the pure inline payload path of
+// platform_native_attachment_assets.cpp runs here, so the platform is never reached.
+PlatformServices& PlatformServicesFactory::Instance() { std::abort(); }
+#endif
+
 int main()
 {
 	std::size_t failures = 0;
