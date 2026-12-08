@@ -5,6 +5,8 @@ const source = (path: string) => readFileSync(new URL(path, import.meta.url), 'u
 const styles = source('./index.css')
 const mainPanel = source('./components/layout/MainPanel.tsx')
 const chatView = source('./components/views/ChatView.tsx')
+// The composer input moved out of ChatView so keystrokes re-render only it (#1025).
+const composerInput = source('./components/chat/ComposerDraftTextarea.tsx')
 const inlineQueue = source('./components/chat/InlinePromptQueue.tsx')
 
 describe('multi-pane density contract', () => {
@@ -24,7 +26,7 @@ describe('multi-pane density contract', () => {
   })
 
   it('lets the composer shrink to one line and grow natively to its cap', () => {
-    expect(chatView).toContain('rows={1}')
+    expect(composerInput).toContain('rows={1}')
     expect(styles).toMatch(/\.uam-composer-textarea\s*\{[^}]*field-sizing:\s*content/s)
     expect(styles).toMatch(/\.uam-composer-textarea\s*\{[^}]*min-height:\s*40px/s)
     expect(styles).toMatch(/\.uam-composer-textarea\s*\{[^}]*max-height:\s*160px/s)
@@ -47,7 +49,7 @@ describe('multi-pane density contract', () => {
     expect(chatView).toContain('uam-turn-starting')
     expect(chatView).toContain('<InlinePromptQueue')
     expect(inlineQueue).toContain('uam-queued-prompt')
-    expect(chatView).toContain('uam-composer-textarea')
+    expect(composerInput).toContain('uam-composer-textarea')
     expect(chatView).toContain('role="status"')
     expect(inlineQueue).toContain('aria-label="Queued prompt"')
     expect(inlineQueue).toContain('role="status"')

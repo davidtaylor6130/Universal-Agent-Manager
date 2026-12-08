@@ -8,6 +8,8 @@ Composer controls live in its bottom bar and its tabs (see [terminology](../../u
 
 A confirmed send clears only the submitted draft and resources, including when the chat was switched or remounted while acknowledgement was pending; newer text and resources remain. An unconfirmed send retains the draft so its saved state can be checked before retrying.
 
+Typing stays responsive while agents stream: a keystroke re-renders only the composer input, and streamed transcript updates do not re-render that input. The rest of the chat view re-renders for typing only when what it shows changes, such as Send becoming available, the Draft marker, a `/` command palette or an `@` reference list.
+
 - [Attachments](attachments.md)
 - [Voice input](voice-input.md)
 - [Workspace actions](workspace-actions.md)
