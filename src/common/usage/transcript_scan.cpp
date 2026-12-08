@@ -23,6 +23,7 @@ namespace uam::usage
 		}
 	}
 
+#if UAM_ENABLE_RUNTIME_GEMINI_CLI
 	namespace
 	{
 		class GeminiProjection : public nlohmann::json_sax<nlohmann::json>
@@ -86,6 +87,7 @@ namespace uam::usage
 			nlohmann::json m_value;
 		};
 	}
+#endif
 
 	TranscriptScan::TranscriptScan(std::string provider_id) : m_providerId(std::move(provider_id)) {}
 
@@ -113,6 +115,7 @@ namespace uam::usage
 		{
 			const nlohmann::json event = nlohmann::json::parse(m_pendingLine, nullptr, false);
 			if (event.is_discarded()) ++m_invalidLines;
+#if UAM_ENABLE_RUNTIME_COPILOT_CLI
 			else if (m_providerId == provider_ids::kCopilotCli)
 			{
 				CopilotScanState next = m_copilotState;
@@ -121,10 +124,13 @@ namespace uam::usage
 				m_copilotState = std::move(next);
 				for (Record& record : records) m_records.push_back(std::move(record));
 			}
+#endif
+#if UAM_ENABLE_RUNTIME_GEMINI_CLI
 			else if (m_providerId == provider_ids::kGeminiCli)
 			{
 				if (!CommitGeminiEvent(event, options)) return false;
 			}
+#endif
 			else
 			{
 				const CodexScanState previous_state = m_codexState;
@@ -146,6 +152,7 @@ namespace uam::usage
 		return true;
 	}
 
+#if UAM_ENABLE_RUNTIME_GEMINI_CLI
 	bool TranscriptScan::CommitGeminiEvent(const nlohmann::json& event, const ScanOptions& options)
 	{
 		const nlohmann::json* metadata = nlohmann_json::FindObjectField(event, "$set");
@@ -239,6 +246,7 @@ namespace uam::usage
 		result.complete = true;
 		return result;
 	}
+#endif
 
 	ScanResult TranscriptScan::Refresh(const std::filesystem::path& path, const ScanOptions& options, const std::function<bool()>& cancelled, const std::function<bool(const std::vector<Record>&, std::size_t, std::string&)>& snapshot_sink)
 	{
@@ -254,6 +262,7 @@ namespace uam::usage
 			result.error = "Invalid usage scan limits.";
 			return result;
 		}
+#if UAM_ENABLE_RUNTIME_GEMINI_CLI
 				if (m_providerId == provider_ids::kGeminiCli && path.extension() == ".json" && snapshot_sink)
 		{
 			std::error_code error;
@@ -291,6 +300,9 @@ namespace uam::usage
 			return result;
 		}
 		if (m_providerId == provider_ids::kGeminiCli && path.extension() == ".json") return RefreshGeminiSnapshot(path, options, cancelled);
+#else
+		(void)snapshot_sink;
+#endif
 		if (cancelled && cancelled()) { result.cancelled = true; return result; }
 		std::filesystem::path native_path;
 		std::string native_error;
