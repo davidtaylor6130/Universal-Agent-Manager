@@ -2164,7 +2164,7 @@ namespace
 		~RejectedPreparedPrefixFixture()
 		{
 			if (!session) return;
-			StopStdioProcessAndWait(*session);
+			SettleAppBackgroundWork(app);
 		}
 	};
 }
@@ -6692,7 +6692,7 @@ UAM_TEST(CodexRemoteSteerResponsesRestoreFromSavedChat)
 {
 	TempDir temp("uam-codex-durable-steering");
 	uam::AppState app;
-	StopAppProcessesOnExit stop_processes{app};
+	SettleAppBackgroundWorkOnExit stop_processes{app};
 	app.data_root = temp.root;
 	ChatSession chat;
 	chat.id = "chat-durable-steering";
@@ -15027,7 +15027,7 @@ UAM_TEST(AcpNewTurnClearsPreviousStopReason)
 {
 	TempDir temp("uam-acp-new-turn-stop-reason");
 	uam::AppState app;
-	StopAppProcessesOnExit stop_processes{app};
+	SettleAppBackgroundWorkOnExit stop_processes{app};
 	app.data_root = temp.root;
 	app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
 
@@ -21382,7 +21382,7 @@ namespace
 		}
 		~HostCallerPrivateSink()
 		{
-			StopAppProcessesAndWait(app);
+			SettleAppBackgroundWork(app);
 			uam::FastStopAcpSessionsForExit(app);
 		}
 		void FlushWire()

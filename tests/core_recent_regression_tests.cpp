@@ -721,7 +721,7 @@ namespace
 		}
 		~UnobservedStopFixture()
 		{
-			StopAppProcessesAndWait(app);
+			SettleAppBackgroundWork(app);
 		}
 		uam::AsyncAcpProcessStopTask& Task() { return app.acp_process_stop_tasks.front(); }
 		ChatSession& Chat() { return app.chats.front(); }

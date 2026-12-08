@@ -1828,7 +1828,7 @@ done
 		uam::AppState& app;
 		~Cleanup()
 		{
-			StopAppProcessesAndWait(app);
+			SettleAppBackgroundWork(app);
 			uam::FastStopAcpSessionsForExit(app);
 		}
 	} cleanup{app};

@@ -19,6 +19,7 @@
 #include "app/runtime_orchestration_services.h"
 #include "app/shell_action_service.h"
 #include "app/vcs_commit_service.h"
+#include "app/worktree_launch_preparation_service.h"
 #include "common/chat/chat_branching.h"
 #include "common/chat/chat_folder_store.h"
 #include "common/chat/chat_ids.h"
@@ -257,9 +258,11 @@ namespace uam_test
 		PlatformServicesFactory::Instance().process_service.StopStdioProcessTree(process, std::chrono::seconds(10));
 	}
 
-	/// <summary>Stops every provider child an AppState still owns (sessions, pending remote stops, queued stops) and waits for each process tree (#1213).
-	/// Call it before FastStopAcpSessionsForExit, which closes the handles this waits on.</summary>
-	inline void StopAppProcessesAndWait(uam::AppState& app)
+	/// <summary>Settles what an AppState still runs in its folders before they are removed (#1213): stops every provider child
+	/// it owns (sessions, pending remote stops, queued stops) and waits for each process tree, then waits for its detached
+	/// workspace preparations and memory activity refresh. Call it before FastStopAcpSessionsForExit, which closes the
+	/// handles it waits on.</summary>
+	inline void SettleAppBackgroundWork(uam::AppState& app)
 	{
 		for (const std::unique_ptr<uam::AcpSessionState>& session : app.acp_sessions)
 			if (session != nullptr) StopStdioProcessAndWait(*session);
@@ -272,13 +275,21 @@ namespace uam_test
 			task.worker.reset();
 			if (task.owned_process != nullptr) StopStdioProcessAndWait(*task.owned_process);
 		}
+		// A launch's workspace preparation writes its receipt under the data root on a detached worker.
+		for (const auto& [chat_id, task] : app.worktree_launch_preparations)
+			if (task != nullptr)
+			{
+				task->cancellation->request_stop();
+				if (task->worker.valid()) task->worker.wait();
+			}
+		MemoryService::WaitForActivityRefreshForTests(app);
 	}
 
-	/// <summary>StopAppProcessesAndWait on scope exit; declare it after the AppState (and its TempDir) so it runs first.</summary>
-	struct StopAppProcessesOnExit
+	/// <summary>SettleAppBackgroundWork on scope exit; declare it after the AppState (and its TempDir) so it runs first.</summary>
+	struct SettleAppBackgroundWorkOnExit
 	{
 		uam::AppState& app;
-		~StopAppProcessesOnExit() { StopAppProcessesAndWait(app); }
+		~SettleAppBackgroundWorkOnExit() { SettleAppBackgroundWork(app); }
 	};
 
 	// std::filesystem uses plain Win32 paths; private stores can exceed MAX_PATH under the runner temp root.
