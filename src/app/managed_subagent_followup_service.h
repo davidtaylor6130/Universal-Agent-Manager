@@ -17,7 +17,7 @@ namespace uam
 		ScopeChanged, Busy, CancelPending, PermissionDenied, QueueFull,
 		ReceiptLimit, TranscriptUnavailable, ModelIdentityUnverified,
 		NativeResumeUnavailable, PersistenceFailed, DeliveryUnknown,
-		IdempotencyConflict
+		IdempotencyConflict, WorkspaceRetired
 	};
 
 	struct ManagedFollowupRequest

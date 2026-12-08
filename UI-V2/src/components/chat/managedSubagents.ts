@@ -267,7 +267,7 @@ export type ManagedFollowupDraft = {
 
 const followupCodes = new Set(['none', 'not_implemented', 'invalid_request', 'legacy_identity_unverified', 'scope_changed', 'busy', 'cancel_pending',
   'permission_denied', 'queue_full', 'receipt_limit', 'transcript_unavailable', 'model_identity_unverified', 'native_resume_unavailable',
-  'persistence_failed', 'delivery_unknown', 'idempotency_conflict'])
+  'persistence_failed', 'delivery_unknown', 'idempotency_conflict', 'workspace_retired'])
 const followupUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 export const MANAGED_FOLLOWUP_TEXT_BYTES = 32768
 const MAX_FOLLOWUP_DRAFTS = 32
@@ -337,6 +337,7 @@ export function managedFollowupRefusal(code: string): string {
   if (code === 'busy' || code === 'cancel_pending' || code === 'queue_full') return 'This child is busy or stopping. Refresh before sending follow-up work.'
   if (code === 'permission_denied' || code === 'scope_changed') return 'This child or its permissions changed. Refresh before sending follow-up work.'
   if (code === 'receipt_limit') return 'This child has reached its follow-up limit.'
+  if (code === 'workspace_retired') return 'Follow-up ended when the parent’s worktree was ported back or discarded. This conversation stays readable.'
   if (code === 'idempotency_conflict') return 'The recorded request differs. Check this child before sending more work.'
   return 'Follow-up work is unavailable for this child. Refresh to check its status.'
 }

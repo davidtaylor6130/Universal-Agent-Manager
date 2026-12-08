@@ -254,6 +254,8 @@ namespace uam
 		std::uint64_t state_revision = 0;
 		// Initial entry plus at most 32 follow-ups, in turn-number order.
 		std::vector<ManagedRunTurnReceipt> turns;
+		// Set once, by Port back or Discard of the parent's worktree; it permanently ends follow-up for a finished run.
+		bool followup_retired = false;
 		bool operator==(const ManagedRunContinuation&) const = default;
 	};
 

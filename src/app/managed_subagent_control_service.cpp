@@ -200,6 +200,7 @@ namespace uam
 			copy.current_turn_id = original.current_turn_id;
 			copy.current_turn_number = original.current_turn_number;
 			copy.state_revision = original.state_revision;
+			copy.followup_retired = original.followup_retired;
 			copy.turns.reserve(original.turns.size());
 			for (const auto& turn : original.turns)
 			{
@@ -329,6 +330,13 @@ namespace uam
 			std::unordered_map<std::string, std::vector<const AgentRun*>> children;
 			std::unordered_map<std::string, std::size_t> transcript_uses;
 		};
+
+		/// Live run records naming this transcript; restart-history entries are not counted.
+		std::size_t TranscriptUses(const Index& index, const std::string& transcript_id)
+		{
+			const auto uses = index.transcript_uses.find(transcript_id);
+			return uses == index.transcript_uses.end() ? 0 : uses->second;
+		}
 
 		bool BuildIndex(const AppState& app, const std::string& root_id, Index& index, std::string* error_out)
 		{
@@ -988,6 +996,66 @@ namespace uam
 
 	std::shared_ptr<const ManagedWorktreeFamily> ManagedSubagentControlService::CaptureWorktreeFamily(const AppState& app, const std::string& root_id, std::string* error)
 	{
+		return CaptureWorktreeFamilyImpl(app, root_id, false, error);
+	}
+
+	bool ManagedSubagentControlService::RetireWorktreeFamilyFollowups(AppState& app, const std::string& root_id, std::string* error)
+	{
+		// The full cleanup check runs first, so active input, runtime, save or recovery state refuses before any write.
+		if (!CaptureWorktreeFamilyImpl(app, root_id, true, error)) return false;
+		Index index;
+		if (!BuildIndex(app, root_id, index, error)) return false;
+		struct Pending { std::string id; bool inspection = false; AgentRun expected; };
+		std::vector<Pending> pending;
+		for (const auto& [id, run] : index.runs)
+			if (run->root_chat_id == root_id && run->managed_continuation && !run->managed_continuation->followup_retired)
+				pending.push_back({id, index.inspection.contains(id), *run});
+		if (pending.empty()) return true;
+		std::shared_ptr<ManagedInitialHistoryCatalogue> catalogue;
+		bool changed = false;
+		const auto finish = [&](bool ok)
+		{
+			if (catalogue) app.managed_initial_history = catalogue;
+			if (const auto root = std::ranges::find(app.chats, root_id, &ChatSession::id); changed && root != app.chats.end())
+				++root->managed_subagent_revision; // Open child views refresh and read the ended follow-up.
+			return ok;
+		};
+		for (const auto& item : pending)
+		{
+			// A live record must equal its saved copy; a restart-history entry holds only the sanitized projection.
+			const auto matches = [&](const AgentRun& saved)
+			{
+				return SameLedgerRecord(item.expected, saved) && (item.inspection ? HistoryContinuation(saved) == item.expected.managed_continuation : saved.managed_continuation == item.expected.managed_continuation);
+			};
+			AgentRun committed;
+			const auto result = AgentRunLedger::RetireManagedFollowup(app.data_root, item.id, matches, &committed);
+			if (result.state != AgentRunPublishState::Rejected)
+				app.managed_followup_completed_owners.erase(item.id); // Even an uncertain write ends live permission.
+			if (result.state != AgentRunPublishState::Committed)
+				return finish(Fail(error, "Follow-up for a finished child could not be ended, so its worktree was kept. Refresh and try again."));
+			changed = true;
+			if (!item.inspection)
+			{
+				const auto live = std::ranges::find(app.agent_runs, item.id, &AgentRun::id);
+				if (live != app.agent_runs.end() && live->managed_continuation)
+				{
+					live->managed_continuation->followup_retired = true;
+					live->managed_continuation->state_revision = committed.managed_continuation->state_revision;
+				}
+			}
+			// The restart history keeps matching the saved record, whether or not this lifetime also holds it live.
+			const auto& history = catalogue ? std::const_pointer_cast<const ManagedInitialHistoryCatalogue>(catalogue) : app.managed_initial_history;
+			if (!history || std::ranges::none_of(history->entries, [&](const auto& entry) { return entry.metadata.id == item.id; })) continue;
+			if (!catalogue) catalogue = std::make_shared<ManagedInitialHistoryCatalogue>(*app.managed_initial_history);
+			for (auto& entry : catalogue->entries)
+				if (entry.metadata.id == item.id && entry.metadata.managed_continuation)
+					entry.metadata.managed_continuation = HistoryContinuation(committed);
+		}
+		return finish(true);
+	}
+
+	std::shared_ptr<const ManagedWorktreeFamily> ManagedSubagentControlService::CaptureWorktreeFamilyImpl(const AppState& app, const std::string& root_id, bool admit_unretired_followups, std::string* error)
+	{
 		auto family = std::make_shared<ManagedWorktreeFamily>();
 		Index index;
 		if (!BuildIndex(app, root_id, index, error) || !Capture(app, root_id, &family->ownership, error)) return {};
@@ -996,15 +1064,15 @@ namespace uam
 		for (const auto& [id, run] : index.runs)
 		{
 			if (run->root_chat_id != root_id) continue;
-			// V2 needs retirement of its same-live native follow-up authority as a separate transaction.
-			if (run->managed_continuation)
-			{ Fail(error, "Native follow-up capable subagents still retain this workspace; cleanup is not yet supported for this family."); return {}; }
+			// A v2 child joins only once RetireWorktreeFamilyFollowups has durably ended its native follow-up.
+			if (run->managed_continuation && !run->managed_continuation->followup_retired && !admit_unretired_followups)
+			{ Fail(error, "End this family's child follow-ups before cleanup; refresh and try again."); return {}; }
 			const auto live = index.chats.find(run->transcript_chat_id);
 			const auto archived = index.archived.find(run->transcript_chat_id);
 			const ChatSession* chat = live != index.chats.end() ? live->second : archived != index.archived.end() ? archived->second : nullptr;
 			if (app.pending_agent_run_cancellation_ids.contains(id) || app.agent_result_retry_steady_ms.contains(id) ||
 			    std::ranges::find(app.queued_agent_run_ids, id) != app.queued_agent_run_ids.end() ||
-			    !Terminal(*run) || !Owned(index, *run) || index.transcript_uses[run->transcript_chat_id] != 1 ||
+			    !Terminal(*run) || !Owned(index, *run) || TranscriptUses(index, run->transcript_chat_id) != (index.inspection.contains(id) ? 0 : 1) ||
 			    !chat || !TranscriptMatches(index, *chat, *run) || chat->execution_host_id != index.root->execution_host_id ||
 			    chat->workspace_directory != index.root->workspace_worktree_directory ||
 			    !chat->workspace_worktree_directory.empty() || chat->workspace_source_directory != index.root->workspace_source_directory)
