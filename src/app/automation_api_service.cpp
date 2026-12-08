@@ -3,6 +3,7 @@
 #include "app/chat_domain_service.h"
 #include "app/goal_service.h"
 #include "app/provider_resolution_service.h"
+#include "app/timer_service.h"
 #include "app/uam_control_service.h"
 #include "common/chat/chat_repository.h"
 #include "common/config/approval_modes.h"
@@ -475,6 +476,15 @@ namespace uam
 	std::string AutomationApiService::StartedChatRefusal(const AppState& app, const ChatSession& caller)
 	{
 		if (caller.automation_token_id.empty()) return {};
+		// A schedule-started chat carries its schedule's ID, which is never in the token file: the schedule is its credential.
+		if (caller.automation_token_id.starts_with("as_"))
+		{
+			const TimerService::Schedule* schedule = app.timer_service != nullptr ? app.timer_service->ScheduleById(caller.automation_token_id) : nullptr;
+			if (schedule == nullptr) return "This scheduled chat's schedule was deleted or could not be read, so it cannot start another chat.";
+			if (schedule->paused) return "This scheduled chat's schedule “" + schedule->name + "” is paused, so it cannot start another chat.";
+			if (OpenChatCount(app, schedule->id) >= kMaxOpenChatsPerToken) return "This scheduled chat's schedule already has 16 open chats. Chats started from automation chats count until they are deleted, so ask the user to delete one, or wait for another chat to finish.";
+			return {};
+		}
 		const std::optional<std::vector<TokenRecord>> tokens = ReadTokens(app);
 		if (!tokens) return "Automation tokens are unavailable, so this automation chat cannot start another chat.";
 		const auto token = std::ranges::find(*tokens, caller.automation_token_id, &TokenRecord::id);
