@@ -98,6 +98,8 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <cstddef>
 #include <exception>
 #include <filesystem>
@@ -7289,7 +7291,9 @@ For desktop observation and input, use only the provider's built-in controller; 
 					}
 					process_service.CloseStdioProcessHandles(*owned);
 				}
-				else service.StopStdioProcess(*owned, true);
+				// Off the poll thread, so wait until the whole tree is gone: a provider's child that outlives the stop
+				// still holds the workspace it ran in (#1213).
+				else service.StopStdioProcessTree(*owned, std::chrono::seconds(2));
 			    finished->store(true);
 		    });
 		handoff.Commit();
@@ -9670,13 +9674,48 @@ For desktop observation and input, use only the provider's built-in controller; 
 
 	// Chat-save workers run below the UI poll thread so their serialisation, hashing and writes cannot
 	// starve it (#526), and return to their starting priority as soon as a barrier blocks on them (#647).
+	namespace
+	{
+		std::mutex g_chat_save_workers_mutex;
+		std::condition_variable g_chat_save_workers_idle;
+		std::size_t g_chat_save_workers = 0;
+
+		/// <summary>Counts one worker from start until its work and captures are gone (#1213).</summary>
+		std::shared_ptr<void> CountChatSaveWorker()
+		{
+			{
+				std::scoped_lock lock(g_chat_save_workers_mutex);
+				++g_chat_save_workers;
+			}
+			return std::shared_ptr<void>(nullptr, [](void*)
+			{
+				std::scoped_lock lock(g_chat_save_workers_mutex);
+				if (--g_chat_save_workers == 0) g_chat_save_workers_idle.notify_all();
+			});
+		}
+
+		/// <summary>The count is declared first, so it is released only after the work and everything it captured.</summary>
+		template <typename Work> struct CountedChatSaveWork
+		{
+			std::shared_ptr<void> in_flight;
+			Work work;
+			void operator()() { work(); }
+		};
+	}
+
+	bool WaitForChatSaveWorkersForTests(std::chrono::milliseconds timeout)
+	{
+		std::unique_lock lock(g_chat_save_workers_mutex);
+		return g_chat_save_workers_idle.wait_for(lock, timeout, [] { return g_chat_save_workers == 0; });
+	}
+
 	template <typename Work> static void StartChatSaveWorker(PendingChatSaveTask& task, Work&& work)
 	{
 		std::erase_if(task.worker_priorities, [](const std::shared_ptr<platform::BarrierRaisableWorkerPriority>& priority) { return priority->Finished(); });
 		// Reserve first, so recording the priority cannot fail once the worker is running.
 		task.worker_priorities.reserve(task.worker_priorities.size() + 1);
 		auto priority = std::make_shared<platform::BarrierRaisableWorkerPriority>();
-		platform::StartBarrierRaisableBackgroundThread(priority, std::forward<Work>(work)).detach();
+		platform::StartBarrierRaisableBackgroundThread(priority, CountedChatSaveWork<std::decay_t<Work>>{CountChatSaveWorker(), std::forward<Work>(work)}).detach();
 		task.worker_priorities.push_back(std::move(priority));
 	}
 

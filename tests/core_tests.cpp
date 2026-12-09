@@ -1587,7 +1587,6 @@ int main(int argc, char** argv)
 		std::size_t chunked_offset = 0;
 		// Remote OpenCode history probes the CLI version first; that probe gets a version, not the canned export.
 		std::set<std::string> version_probes;
-		uam::remote::RunnerState state;
 		nlohmann::json request;
 		uam_test::UseBinaryFrameStdio();
 		while (uam::remote::ReadFrame(std::cin, request) == uam::remote::FrameReadResult::Ok)
@@ -1602,8 +1601,15 @@ int main(int argc, char** argv)
 					return 0;
 				}
 			}
+			// Process state answers only the hello. It owns a spool folder in TMPDIR, so it must not outlive the
+			// hello: tests kill this fixture mid-request, and a killed owner leaves its spool behind (#1213).
+			const auto hello = [&request]
+			{
+				uam::remote::RunnerState state;
+				return uam::remote::HandleRunnerRequest(request, "test", &state);
+			};
 			nlohmann::json response = request.value("type", "") == "hello"
-			    ? uam::remote::HandleRunnerRequest(request, "test", &state)
+			    ? hello()
 			    : nlohmann::json{{"id", request["id"]}, {"ok", true},
 			                     {"result", fixture_result}};
 			if (request.value("type", "") == "process.start" && request.contains("argv") && request["argv"].is_array() &&

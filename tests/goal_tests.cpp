@@ -201,8 +201,7 @@ namespace
 		}
 		~CodexGoalIncarnationFixtureTransport()
 		{
-			process.StopStdioProcess(session, true);
-			process.CloseStdioProcessHandles(session);
+			StopStdioProcessAndWait(session);
 		}
 	};
 }
