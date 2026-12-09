@@ -204,12 +204,22 @@ namespace uam::usage
 		AccountAllowanceCommand result;
 		result.error = "Independent account allowances are unavailable for this custom provider command; use the standard provider launcher without prompts, wrappers or account overrides.";
 		std::string_view expected;
+#if UAM_ENABLE_RUNTIME_CODEX_CLI
 		if (provider_id == uam::provider_ids::kCodexCli) expected = "codex";
-		else if (provider_id == uam::provider_ids::kClaudeCli) expected = "claude";
-		else if (provider_id == uam::provider_ids::kCopilotCli) expected = "copilot";
-		else if (provider_id == uam::provider_ids::kGeminiCli) expected = "gemini";
-		else if (provider_id == uam::provider_ids::kAntigravityCli) expected = "agy";
-		else return result;
+#endif
+#if UAM_ENABLE_RUNTIME_CLAUDE_CLI
+		if (provider_id == uam::provider_ids::kClaudeCli) expected = "claude";
+#endif
+#if UAM_ENABLE_RUNTIME_COPILOT_CLI
+		if (provider_id == uam::provider_ids::kCopilotCli) expected = "copilot";
+#endif
+#if UAM_ENABLE_RUNTIME_GEMINI_CLI
+		if (provider_id == uam::provider_ids::kGeminiCli) expected = "gemini";
+#endif
+#if UAM_ENABLE_RUNTIME_ANTIGRAVITY_CLI
+		if (provider_id == uam::provider_ids::kAntigravityCli) expected = "agy";
+#endif
+		if (expected.empty()) return result;
 		if (command.empty() || command.front().empty() || command.front().size() > 4096 || command.front().find('\0') != std::string::npos) return result;
 		if (command.size() != 1 && !(provider_id == uam::provider_ids::kCodexCli && command.size() == 2 && command[1] == "--no-alt-screen")) return result;
 		const std::string& executable = command.front();

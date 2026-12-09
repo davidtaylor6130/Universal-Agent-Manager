@@ -324,6 +324,7 @@ namespace uam::remote::native_history
 		const auto home = env::GetUserHomePath();
 		if (provider != uam::provider_ids::kGeminiCli && (!home || !home->is_absolute())) return false;
 		result.provider = provider; result.session_id = id; result.agent_id = agent_id;
+#if UAM_ENABLE_RUNTIME_COPILOT_CLI
 		if (provider == uam::provider_ids::kCopilotCli)
 		{
 			const auto root = env::GetTrimmedPath("COPILOT_HOME").value_or(*home / ".copilot") / "session-state";
@@ -332,7 +333,10 @@ namespace uam::remote::native_history
 			result.text = std::move(*text);
 			if (const auto yaml = Read(root, std::filesystem::path(id) / "workspace.yaml", 16 * 1024)) result.workspace_yaml = *yaml;
 		}
-		else if (provider == uam::provider_ids::kClaudeCli)
+		else
+#endif
+#if UAM_ENABLE_RUNTIME_CLAUDE_CLI
+		if (provider == uam::provider_ids::kClaudeCli)
 		{
 			const auto root = env::GetTrimmedPath("CLAUDE_CONFIG_DIR").value_or(*home / ".claude") / "projects";
 			std::error_code scan_error;
@@ -360,7 +364,10 @@ namespace uam::remote::native_history
 			}
 			if (scan_error || result.text.empty()) return false;
 		}
-		else if (provider == uam::provider_ids::kGeminiCli)
+		else
+#endif
+#if UAM_ENABLE_RUNTIME_GEMINI_CLI
+		if (provider == uam::provider_ids::kGeminiCli)
 		{
 			std::size_t total = 0;
 			const bool visited = VisitGeminiParentFiles(id, workspace, [&](const auto& root, const auto& parent_file)
@@ -388,7 +395,9 @@ namespace uam::remote::native_history
 			});
 			if (!visited || result.text.empty()) return false;
 		}
-		else { error = "This provider has no native file history reader."; return false; }
+		else
+#endif
+		{ error = "This provider has no native file history reader."; return false; }
 		if (result.text.size() + result.workspace_yaml.size() > kMaxSnapshotBytes) { error = kSnapshotTooLargeError; return false; }
 		result.fingerprint = Fingerprint(result);
 		result.ready = true;
