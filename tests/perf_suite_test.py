@@ -118,4 +118,13 @@ with tempfile.TemporaryDirectory() as folder:
     shims = perf_driven.write_shims(Path(folder) / 'bin')
     assert all(any(shims.glob(name + '*')) for name in ('claude', 'codex', 'opencode')) and str(perf_driven.FAKE) in next(shims.iterdir()).read_text()
     assert perf_driven.percentile([5, 1, 3, 2, 4], 0.95) == 5 and perf_driven.percentile([], 0.95) is None
+# Only Windows session 0 launches with the network-service sandbox off, and a report names those switches.
+assert perf_suite.session0_switches({'windows_session': 0, 'interactive': False}) == ['--disable-features=NetworkServiceSandbox']
+for info in ({'windows_session': 2, 'interactive': True}, {'windows_session': None, 'interactive': False},
+             {'macos_session': 'Background', 'interactive': False}, {'interactive': False}):
+    assert perf_suite.session0_switches(info) == [], info
+with tempfile.TemporaryDirectory() as folder:
+    run = Path(folder) / 'run.json'
+    run.write_text(json.dumps({'meta': {'app': {'session0_switches': ['--disable-features=NetworkServiceSandbox']}}, 'metrics': {'cold_start_ms': 900}}))
+    assert 'launched the app with --disable-features=NetworkServiceSandbox' in perf_suite.report([run], None)
 print('perf suite checks: ok')
