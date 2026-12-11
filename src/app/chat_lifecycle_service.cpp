@@ -692,50 +692,6 @@ namespace
 		}
 	}
 
-	bool CommitDeletionMetadata(uam::AppState& app,
-	                            const DeletionIntent& intent,
-	                            std::vector<ChatSession>& next_chats,
-	                            std::vector<ChatFolder>& next_folders,
-	                            const std::vector<ChatSession>& deleted_chats,
-	                            const std::unordered_set<std::string>& retained_native_keys)
-	{
-		const std::unordered_set<std::string> deleted_ids(intent.chat_ids.begin(), intent.chat_ids.end());
-		next_chats = app.chats;
-		ChatBranching::ReparentChildrenAfterDeletes(next_chats, deleted_ids);
-		std::erase_if(next_chats, [&](const ChatSession& chat) { return deleted_ids.contains(chat.id); });
-		ChatBranching::Normalize(next_chats);
-		next_folders = app.folders;
-		if (!intent.folder_ids.empty())
-		{
-			const std::unordered_set<std::string> folder_ids(intent.folder_ids.begin(), intent.folder_ids.end());
-			std::erase_if(next_folders, [&](const ChatFolder& folder) { return folder_ids.contains(uam::strings::Trim(folder.id)); });
-		}
-
-		std::vector<std::string> added_tombstones;
-		if (!ChatHistorySyncService().AddNativeImportTombstones(app.data_root, deleted_chats, added_tombstones, retained_native_keys)) return false;
-
-		// Only branch metadata can change on surviving chats. Avoid rewriting unrelated history.
-		std::unordered_map<std::string, const ChatSession*> original_by_id;
-		for (const ChatSession& chat : app.chats) original_by_id.emplace(chat.id, &chat);
-		for (const ChatSession& chat : next_chats)
-		{
-			const ChatSession& original = *original_by_id.at(chat.id);
-			if (chat.parent_chat_id == original.parent_chat_id &&
-			    chat.branch_root_chat_id == original.branch_root_chat_id &&
-			    chat.branch_from_message_index == original.branch_from_message_index) continue;
-			if (!ChatRepository::SaveChat(app.data_root, chat)) return false;
-		}
-
-		if (!intent.folder_ids.empty())
-		{
-			if (!ChatFolderStore::Save(app.data_root, next_folders)) return false;
-		}
-
-		for (const ChatSession& chat : deleted_chats)
-			if (!uam::StageCliProviderContextCleanup(app, chat, next_chats)) return false;
-		return true;
-	}
-
 	bool CommitDeletionMetadataInPlace(uam::AppState& app,
 	                                   const DeletionIntent& intent,
 	                                   std::vector<ChatFolder>& next_folders,
@@ -856,10 +812,9 @@ namespace
 		return RemoveDeletionTransactionFiles(app.data_root);
 	}
 
+	// Recovery commits in place: surviving chats stay summaries, so no transcript is loaded or copied.
 	bool CompleteDeletionTransaction(uam::AppState& app,
 	                                 const DeletionIntent& intent,
-	                                 std::vector<ChatSession>& next_chats,
-	                                 std::vector<ChatFolder>& next_folders,
 	                                 std::vector<ChatSession>& deleted_chats,
 	                                 bool& native_cleanup_failed)
 	{
@@ -890,8 +845,12 @@ namespace
 					retained_native_keys.insert(uam::chat_identity::NativeIdentityKeyForHistoryImport(chat));
 			}
 		}
-		return CommitDeletionMetadata(app, intent, next_chats, next_folders, deleted_chats, retained_native_keys) &&
-		       CleanupDeletionTransaction(app, intent, deleted_chats, native_cleanup_failed, retained_native_keys, retained_workspace_keys, retained_native_owners, "deletion_recovery");
+		// Native cleanup can still resolve a deleted chat's workspace through its deleted folder.
+		const std::vector<ChatFolder> original_folders = app.folders;
+		std::vector<ChatFolder> next_folders;
+		if (!CommitDeletionMetadataInPlace(app, intent, next_folders, deleted_chats, retained_native_keys)) return false;
+		app.folders = original_folders;
+		return CleanupDeletionTransaction(app, intent, deleted_chats, native_cleanup_failed, retained_native_keys, retained_workspace_keys, retained_native_owners, "deletion_recovery");
 	}
 
 	std::string StatusAfterFolderDelete(std::size_t deleted_chat_count, bool settings_saved, bool native_cleanup_failed)
@@ -2272,7 +2231,8 @@ bool uam::RecoverPendingDeletionTransaction(AppState& app)
 	recovery.data_root = app.data_root;
 	recovery.settings = app.settings;
 	recovery.provider_profiles = app.provider_profiles;
-	recovery.chats = ChatRepository::LoadLocalChats(app.data_root);
+	// Summaries only: loading every transcript here exhausted memory on large histories (#1232).
+	recovery.chats = ChatRepository::LoadLocalChatSummaries(app.data_root);
 	uam::io::StoreLoadResult folders_load;
 	recovery.folders = ChatFolderStore::Load(app.data_root, &folders_load, uam::io::StoreFenceMode::Arm);
 	if (folders_load.Unrecovered() && !intent.folder_ids.empty())
@@ -2280,11 +2240,9 @@ bool uam::RecoverPendingDeletionTransaction(AppState& app)
 		app.status_line = "A pending workspace deletion could not be completed. " + folders_load.warning;
 		return false;
 	}
-	std::vector<ChatSession> next_chats;
-	std::vector<ChatFolder> next_folders;
 	std::vector<ChatSession> deleted_chats;
 	bool native_cleanup_failed = false;
-	if (!CompleteDeletionTransaction(recovery, intent, next_chats, next_folders, deleted_chats, native_cleanup_failed))
+	if (!CompleteDeletionTransaction(recovery, intent, deleted_chats, native_cleanup_failed))
 	{
 		app.status_line = "A pending deletion could not finish, so UAM kept its recovery data and did not open the chats.";
 		return false;
