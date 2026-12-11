@@ -430,6 +430,18 @@ nlohmann::json ClaudeCliProviderRuntime::OnAcpBuildPrompt(uam::AcpSessionState& 
 	return uam::claude_input::Build(prompt, uam::paths::PathFromUtf8(chat.workspace_directory), images, session.last_error, false);
 }
 
+nlohmann::json ClaudeCliProviderRuntime::OnAcpBuildSteer(uam::AcpSessionState& session, int, const std::string& prompt, std::string& out_method) const
+{
+	out_method.clear();
+	nlohmann::json message = uam::claude_input::Build(prompt, {}, {}, session.last_error, false);
+	if (!message.is_object())
+		return nullptr;
+	// No response arrives for a stdin message; the running turn's result settles it.
+	message["priority"] = "next";
+	out_method = "claude/steer";
+	return message;
+}
+
 nlohmann::json ClaudeCliProviderRuntime::OnAcpBuildCancel(const uam::AcpSessionState&, int request_id, std::string& out_method) const
 {
 	out_method = "claude/interrupt";

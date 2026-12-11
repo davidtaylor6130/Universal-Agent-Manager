@@ -511,3 +511,7 @@ These questions remain open and await David's decision before the next slices:
 - Where should the backend appear to the user: the goal window's Last decision row, diagnostics only, or both? The goal window is unchanged in this slice.
 
 **Interim interpretation:** the goal window is unchanged and the backend appears in saved goal state and diagnostics only. The Settings backend picker waits until a second backend exists.
+
+## Claude steer with attachments
+
+**Open question for David (#1236).** Claude Code now steers natively by writing a stream-json user message with `priority: "next"` ([Claude Code](providers/claude-code/claude-code.md)). That message carries text only, so a steer with image or file attachments keeps the stop-then-send route, while the composer still labels Steer as Steer active turn for Claude Code. Interim interpretation: keep that split and label. Deciding whether attached images should ride in the native steer message, and whether the composer should say Interrupt and steer when attachments are present, needs David's confirmation. A live Claude CLI check of the mid-turn delivery is pending.

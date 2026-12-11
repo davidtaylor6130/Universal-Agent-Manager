@@ -44,6 +44,11 @@ class ClaudeCliProviderRuntime final : public IProviderRuntime
 		return true;
 	}
 	bool SupportsAcpCompactionInstructions() const override { return true; }
+	/// A stdin user message with priority "next" reaches the running turn at its next tool boundary.
+	bool SupportsAcpSteering() const override { return true; }
+	/// The steer frame carries text only, so a steer with attachments keeps stop-then-send.
+	bool SupportsAcpSteeringAttachments() const override { return false; }
+	nlohmann::json OnAcpBuildSteer(uam::AcpSessionState& session, int request_id, const std::string& prompt, std::string& out_method) const override;
 	bool SupportsSavedImageRetry(const uam::AcpSessionState& session) const override;
 	bool SupportsRemoteOwnedImageRetry(const uam::AcpSessionState& session) const override;
 	nlohmann::json OnAcpBuildCancel(const uam::AcpSessionState& session, int request_id, std::string& out_method) const override;
