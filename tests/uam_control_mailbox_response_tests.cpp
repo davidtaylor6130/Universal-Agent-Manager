@@ -316,12 +316,13 @@ namespace
 		std::string error;
 		std::string output;
 
-		explicit WaitProxyFixture(bool resumed = false)
+		explicit WaitProxyFixture(bool resumed = false, const std::string& hidden_tools = {})
 		{
 			fs::create_directories(capability / "requests");
 			fs::create_directories(capability / "responses");
 			std::vector<std::pair<std::string, std::string>> environment{{"UAM_CONTROL_CAPABILITY_DIR", capability.string()}};
 			if (resumed) environment.emplace_back("UAM_CONTROL_RESUMED", "1");
+			if (!hidden_tools.empty()) environment.emplace_back("UAM_CONTROL_HIDDEN_TOOLS", hidden_tools);
 			UAM_ASSERT(service.StartStdioProcess(process, temp.root,
 			    {service.ResolveCurrentExecutablePath().string(), "--uam-test-control-mcp"}, &error, environment));
 		}
@@ -434,6 +435,29 @@ namespace
 			throw std::runtime_error("Proxy did not exit while its input writer remained open.");
 		}
 	};
+}
+
+/// The initialize reply tells the agent to prefer UAM's delegate and question tools, naming only the ones this session can see.
+UAM_TEST(UamControlStdioInitializeInstructionsNameOnlyVisibleUamTools)
+{
+	const auto instructions = [](const std::string& hidden) -> nlohmann::json
+	{
+		WaitProxyFixture fixture(false, hidden);
+		fixture.Send({{"jsonrpc", "2.0"}, {"id", 1}, {"method", "initialize"}, {"params", nlohmann::json::object()}});
+		const nlohmann::json result = fixture.Native(1).at("result");
+		UAM_ASSERT_EQ(result.at("serverInfo").at("name"), nlohmann::json("uam-control"));
+		return result.value("instructions", nlohmann::json());
+	};
+	UAM_ASSERT_EQ(instructions(""), nlohmann::json("When you need to delegate work or ask the user a question, use the UAM tools "
+	                                               "agent_delegate and user_question before your own subagent or question tools."));
+	UAM_ASSERT_EQ(instructions("agent_list,agent_delegate,agent_status,agent_wait,agent_cancel"),
+	    nlohmann::json("When you need to ask the user a question, use the UAM tool user_question before your own question tools."));
+	UAM_ASSERT_EQ(instructions("user_question"),
+	    nlohmann::json("When you need to delegate work, use the UAM tool agent_delegate before your own subagent tools."));
+	std::string every;
+	for (const nlohmann::json& tool : uam::UamControlService::ToolDefinitionsForTests())
+		every += (every.empty() ? "" : ",") + tool.at("name").get<std::string>();
+	UAM_ASSERT(instructions(every).is_null());
 }
 
 UAM_TEST(UamControlStdioWaitCancellationPreservesNextCallAndEofExits)

@@ -2911,6 +2911,28 @@ namespace uam
 			return tools;
 		}
 
+		/// <summary>The initialize reply's one-line `instructions`, naming only the visible delegate and question tools; empty when both are hidden.
+		/// Fixed for the session, so it never disturbs prompt caching.</summary>
+		std::string ServerInstructions(std::string_view hidden)
+		{
+			const bool delegate = !ToolHidden(hidden, "agent_delegate");
+			const bool question = !ToolHidden(hidden, "user_question");
+			if (delegate && question)
+				return "When you need to delegate work or ask the user a question, use the UAM tools agent_delegate and user_question before your own subagent or question tools.";
+			if (delegate) return "When you need to delegate work, use the UAM tool agent_delegate before your own subagent tools.";
+			if (question) return "When you need to ask the user a question, use the UAM tool user_question before your own question tools.";
+			return {};
+		}
+
+		/// <summary>The MCP initialize result for a session with these hidden tools.</summary>
+		nlohmann::json InitializeResult(std::string_view hidden)
+		{
+			nlohmann::json result = {{"protocolVersion", "2025-03-26"}, {"capabilities", {{"tools", nlohmann::json::object()}}},
+			                         {"serverInfo", {{"name", "uam-control"}, {"version", "1"}}}};
+			if (std::string instructions = ServerInstructions(hidden); !instructions.empty()) result["instructions"] = std::move(instructions);
+			return result;
+		}
+
 		/// <summary>Adds names to the session's hidden-tool list; the server still refuses calls it cannot serve.</summary>
 		void HideTools(nlohmann::json& server, const std::vector<std::string>& names)
 		{
@@ -3184,8 +3206,7 @@ namespace uam
 			const std::string method = request["method"].get<std::string>();
 			if (method == "initialize")
 			{
-				response["result"] = {{"protocolVersion", "2025-03-26"}, {"capabilities", {{"tools", nlohmann::json::object()}}},
-				                      {"serverInfo", {{"name", "uam-control"}, {"version", "1"}}}};
+				response["result"] = InitializeResult(uam::env::GetNonEmptyString(kHiddenToolsEnvironment).value_or(""));
 			}
 			else if (method == "tools/list")
 			{
