@@ -592,6 +592,8 @@ class IProviderRuntime
 	{
 		return false;
 	}
+	/// False when OnAcpBuildSteer carries text only; a steer with attachments then stops the turn and sends first.
+	virtual bool SupportsAcpSteeringAttachments() const { return true; }
 	/// Explicit saved-row original-byte input, through the bounded inline-image worker only.
 	virtual bool SupportsSavedImageRetry(const uam::AcpSessionState&) const
 	{
