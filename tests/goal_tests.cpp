@@ -2409,6 +2409,56 @@ UAM_TEST(GoalServiceParseReviewDecisionRepairsMissingEvidenceArrayBracket)
 	UAM_ASSERT_EQ(parsed->evidence, (std::vector<std::string>{"first check", "second check"}));
 }
 
+UAM_TEST(GoalServiceParseReviewDecisionRejectsCompleteWithRemainingWork)
+{
+	Goal goal;
+	goal.remaining_items = {"Fix flaky PlayMode suite"};
+	// The reviewer's own ledger still lists work.
+	UAM_ASSERT(!uam::GoalService::ParseReviewDecision(
+	    R"({"decision":"complete","reason":"Mostly done","evidence":["Edit tests pass"],"progressUpdate":{"completed":["Edit tests"],"remaining":["PlayMode full suite has test isolation flakiness"]}})").has_value());
+	// No ledger at all while the goal still has remaining steps.
+	const std::string no_progress = R"({"decision":"complete","reason":"Done","evidence":["Tests passed"]})";
+	UAM_ASSERT(!uam::GoalService::ParseReviewDecision(no_progress, &goal).has_value());
+	UAM_ASSERT(uam::GoalService::ParseReviewDecision(no_progress).has_value());
+	goal.remaining_items.clear();
+	UAM_ASSERT(uam::GoalService::ParseReviewDecision(no_progress, &goal).has_value());
+	// An emptied ledger accepts completion even when the goal had remaining steps before this review.
+	goal.remaining_items = {"Fix flaky PlayMode suite"};
+	const auto finished = uam::GoalService::ParseReviewDecision(
+	    R"({"decision":"complete","reason":"Done","evidence":["Suite passed 3 times"],"progressUpdate":{"completed":["Fix flaky PlayMode suite"],"remaining":[]}})", &goal);
+	UAM_ASSERT(finished.has_value());
+	UAM_ASSERT_EQ(finished->decision, std::string("complete"));
+	// Blocker kinds compare case-insensitively.
+	const auto blocked = uam::GoalService::ParseReviewDecision(R"({"decision":"blocked","reason":"Read refused","blockerKind":" Transient "})");
+	UAM_ASSERT(blocked.has_value());
+	UAM_ASSERT(!uam::acp_detail::GoalBlockerStopsImmediately(blocked->blocker_kind));
+}
+
+UAM_TEST(GoalServiceReviewPromptKeepsTextTailsAndListsBlockerKinds)
+{
+	Goal goal;
+	goal.objective = "Ship the fix.";
+	const std::string assistant = std::string(20000, 'a') + "WORKER-END";
+	const std::string user = std::string(10000, 'u') + "USER-END";
+	const std::string prompt = uam::GoalService::BuildReviewPrompt(goal, user, assistant);
+	UAM_ASSERT(prompt.find("WORKER-END") != std::string::npos);
+	UAM_ASSERT(prompt.find("USER-END") != std::string::npos);
+	UAM_ASSERT(prompt.find("[... 12010 earlier characters omitted ...]") != std::string::npos);
+	UAM_ASSERT(prompt.find("[... 6008 earlier characters omitted ...]") != std::string::npos);
+	UAM_ASSERT(prompt.size() < uam::GoalService::kMaxReviewAssistantChars + uam::GoalService::kMaxReviewUserChars + 6000);
+	UAM_ASSERT(prompt.find("transient (tool or command refusals, network failures") != std::string::npos);
+	UAM_ASSERT(prompt.find("\"complete\" requires progressUpdate.remaining to be empty") != std::string::npos);
+	// A cut never starts inside a UTF-8 character.
+	std::string wide;
+	for (int i = 0; i < 5000; ++i) wide += "\xC3\xA9"; // e-acute, two bytes
+	const std::string wide_prompt = uam::GoalService::BuildReviewPrompt(goal, goal.objective, wide);
+	const std::size_t marker = wide_prompt.find("omitted ...]\n");
+	UAM_ASSERT(marker != std::string::npos);
+	UAM_ASSERT_EQ(static_cast<unsigned char>(wide_prompt[marker + 13]), 0xC3u);
+	// Short text is unchanged.
+	UAM_ASSERT(uam::GoalService::BuildReviewPrompt(goal, goal.objective, "Done.").find("omitted") == std::string::npos);
+}
+
 namespace
 {
 	struct GoalReviewBudgetFixture
@@ -2594,6 +2644,22 @@ UAM_TEST(AcpGoalReviewRepairUsageAddsOnceBeforeBudgetAdmission)
 	UAM_ASSERT_EQ(fixture.ReviewedGoal().last_blocker_kind, std::string("token_budget"));
 	UAM_ASSERT_EQ(fixture.ReviewedGoal().status, GoalStatus::Blocked);
 	UAM_ASSERT(fixture.Session().queued_prompt.empty());
+}
+
+UAM_TEST(AcpGoalReviewCompleteWithRemainingWorkGetsRepairTurn)
+{
+	TempDir temp("uam-review-complete-remaining");
+	GoalReviewBudgetFixture fixture(temp.root);
+	fixture.ReviewedGoal().token_budget = 0;
+	fixture.ReviewedGoal().remaining_items = {"Fix flaky suite"};
+	fixture.Output(R"({"decision":"complete","reason":"Done","evidence":["Edit tests pass"]})");
+	fixture.Reply(10, GoalReviewUsageResult(12, 8));
+	UAM_ASSERT_EQ(fixture.ReviewedGoal().status, GoalStatus::Active);
+	UAM_ASSERT_EQ(fixture.Session().goal_review_repair_attempts, 1);
+	const std::string& repair = fixture.Session().queued_prompt;
+	UAM_ASSERT(repair.find("only repair attempt") != std::string::npos);
+	UAM_ASSERT(repair.find(R"("remaining":[])") != std::string::npos);
+	UAM_ASSERT(repair.find("transient (tool or command refusals") != std::string::npos);
 }
 
 UAM_TEST(AcpGoalReviewRepairKeepsOneDecisionTimeAndCost)
