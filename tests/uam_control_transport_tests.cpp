@@ -2275,6 +2275,13 @@ UAM_TEST(UamControlAuditOnlyMutationReplyFollowsDurableAuditOffPoll)
 UAM_TEST(UamControlDeferredAuditSaveKeepsRootResultDeliveryExactlyOnce)
 {
 	StatusPollingFixture fixture(200, 256);
+	// Delivery waits until the saved parent equals memory. A Codex chat keeps only a valid thread id on load, so the
+	// fixture's placeholder id would never read back; give the root and its session a real one, saved.
+	const std::string thread_id = "019a2f6e-0986-7c3a-9b1e-4f2d8c6a0986";
+	fixture.Root().native_session_id = thread_id;
+	fixture.app.acp_sessions.front()->session_id = fixture.app.acp_sessions.front()->codex_thread_id = thread_id;
+	UAM_ASSERT(ChatRepository::SaveChat(fixture.app.data_root, fixture.Root()));
+	UAM_ASSERT_EQ(ChatRepository::LoadLocalChat(fixture.app.data_root, fixture.root_id, false, nullptr, false)->native_session_id, thread_id);
 	AgentRun& child = fixture.Run(fixture.child_id);
 	child.status = "completed";
 	child.result_excerpt = "Exact child result bytes.";
