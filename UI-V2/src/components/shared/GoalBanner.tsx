@@ -41,23 +41,24 @@ function statusLabel(status: Goal['status']): string {
 }
 
 function blockerKindLabel(goal: Goal): string {
+	// An explicit transient kind wins over words in the reason (a refused read mentions "access").
+	if (goal.lastBlockerKind?.trim().toLowerCase() === 'transient') return 'Temporary issue'
 	const normalized = `${goal.lastBlockerKind ?? ''} ${goal.lastBlocker ?? ''}`.toLowerCase()
 	if (normalized.includes('permission') || normalized.includes('access')) return 'Needs access'
 	if (normalized.includes('input') || normalized.includes('user')) return 'Needs input'
 	if (normalized.includes('token') || normalized.includes('budget')) return 'Budget reached'
 	if (normalized.includes('remote') || normalized.includes('connection') || normalized.includes('host')) return 'Needs connection'
 	if (normalized.includes('process exited during an active turn')) return 'Needs connection'
-	if (normalized === 'transient') return 'Temporary issue'
 	return 'Blocked'
 }
 
 function blockerNextAction(goal: Goal): string {
+	if (goal.lastBlockerKind?.trim().toLowerCase() === 'transient') return 'Retry when the dependency is available.'
 	const kind = `${goal.lastBlockerKind ?? ''} ${goal.lastBlocker ?? ''}`.toLowerCase()
 	if (kind.includes('permission') || kind.includes('access')) return 'Approve or deny the request, then resume.'
 	if (kind.includes('token') || kind.includes('budget')) return 'Increase the token budget, then resume.'
 	if (kind.includes('remote') || kind.includes('connection') || kind.includes('host')) return 'Reconnect the host, then resume.'
 	if (kind.includes('process exited during an active turn')) return 'Reconnect the host, then resume.'
-	if (kind === 'transient') return 'Retry when the dependency is available.'
 	if (goal.currentStep?.trim()) return readablePlanItem(goal.currentStep)
 	return 'Resolve the blocker, then resume.'
 }

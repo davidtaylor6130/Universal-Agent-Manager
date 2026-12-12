@@ -160,7 +160,18 @@ class GoalService
 	                                     std::optional<VcsType> workspace_vcs = VcsType::Git);
 	/// <summary>A capped `status path +added -deleted` list of changed files for the reviewer; empty when there are none.</summary>
 	static std::string SummarizeWorkspaceChanges(const std::vector<std::tuple<std::string, std::string, int, int>>& files);
-	static std::optional<ReviewDecision> ParseReviewDecision(const std::string& text);
+	/// <summary>`goal` (when given) rejects a complete decision that omits progress while the goal still lists
+	/// remaining steps; a complete decision whose own progressUpdate lists remaining steps is always rejected.</summary>
+	static std::optional<ReviewDecision> ParseReviewDecision(const std::string& text, const Goal* goal = nullptr);
+	/// <summary>Review prompts keep only the end of the worker and user text; the reviewer reads the workspace itself.</summary>
+	static constexpr std::size_t kMaxReviewAssistantChars = 8000;
+	static constexpr std::size_t kMaxReviewUserChars = 4000;
+	/// <summary>The blocked-review kinds the reviewer may name; only "transient" keeps the goal running.</summary>
+	static constexpr std::string_view kReviewBlockerKindsText =
+	    "blockerKind is one of: transient (tool or command refusals, network failures, timeouts, flaky dependencies or tests; "
+	    "the goal keeps going), user_input (needs a decision or information from the user), user_permission_approval "
+	    "(needs the user to grant access), external (an outside system or account must change first). "
+	    "Use transient whenever retrying or another approach could succeed.";
 
 	/// <summary>
 	/// Generate a unique goal ID.
