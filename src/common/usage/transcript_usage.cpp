@@ -161,6 +161,7 @@ namespace uam::usage
 		return record;
 	}
 
+#if UAM_ENABLE_RUNTIME_GEMINI_CLI
 	std::optional<Record> GeminiRecord(const nlohmann::json& message, std::string_view session_id)
 	{
 		if (detail::Text(message, "type") != "gemini" || session_id.empty() || session_id.size() > 512) return std::nullopt;
@@ -182,7 +183,9 @@ namespace uam::usage
 		if (!identity.empty()) record.dedupe_key = nlohmann::json::array({session_id, identity}).dump();
 		return record;
 	}
+#endif
 
+#if UAM_ENABLE_RUNTIME_COPILOT_CLI
 	std::vector<Record> CopilotRecords(const nlohmann::json& event, std::string_view session_id, CopilotScanState& state)
 	{
 		const std::string type = detail::Text(event, "type");
@@ -235,6 +238,7 @@ namespace uam::usage
 		state.model_totals = std::move(next_totals);
 		return records;
 	}
+#endif
 
 	/// <summary>Track model/tier changes in a Codex rollout and emit per-turn usage, never cumulative totals.</summary>
 	std::optional<Record> CodexRecord(const nlohmann::json& event, CodexScanState& state)

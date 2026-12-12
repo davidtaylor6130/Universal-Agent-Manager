@@ -1978,6 +1978,12 @@ bool MemoryService::BuildRecallResources(const fs::path& data_root, const AppSet
 	return true;
 }
 
+void MemoryService::WaitForActivityRefreshForTests(uam::AppState& app)
+{
+	if (app.memory_activity_refresh_task != nullptr && app.memory_activity_refresh_task->result.valid())
+		app.memory_activity_refresh_task->result.wait();
+}
+
 void MemoryService::SetWorkerBackoffForTests(uam::AppState& app, const ChatSession& chat, double retry_not_before)
 {
 	app.memory_worker_backoff_by_key[MemoryBackoffKey(app, chat)].retry_not_before = retry_not_before;

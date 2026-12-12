@@ -204,10 +204,14 @@ namespace uam::remote
 		                          {"leasedChannelTake", state != nullptr},
 		                          {"providerNativeContext", state != nullptr},
 		                          {"centralProviderConfiguration", state != nullptr},
+#if UAM_ENABLE_RUNTIME_GEMINI_CLI
 		                          {"geminiThinkingConfiguration", state != nullptr},
+#endif
 		                          {"hostInstructionsOnlyConfiguration", state != nullptr},
 		                          {"providerConfigurationLocation", state != nullptr},
+#if UAM_ENABLE_RUNTIME_CLAUDE_CLI
 		                          {"claudeTerminalFastConfiguration", state != nullptr},
+#endif
 		                          {"processExecution", state != nullptr}}}};
 	}
 }

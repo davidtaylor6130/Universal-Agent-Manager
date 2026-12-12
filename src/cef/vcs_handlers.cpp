@@ -223,6 +223,10 @@ namespace
 		if (operation == &uam::GitWorktreeService::DiscardChatChanges || operation == &uam::GitWorktreeService::PortChatChanges)
 		{
 			std::string error;
+			// Finished v2 children lose follow-up durably before capture; nothing is removed until the worker runs.
+			const bool retired = uam::ManagedSubagentControlService::RetireWorktreeFamilyFollowups(app, chat_id, &error);
+			uam::PushStateUpdateIfChanged(browser, app);
+			if (!retired) { callback->Failure(409, error); return; }
 			family = uam::ManagedSubagentControlService::CaptureWorktreeFamily(app, chat_id, &error);
 			if (!family) { callback->Failure(409, error); return; }
 			fenced_ids = family->ChatIds();

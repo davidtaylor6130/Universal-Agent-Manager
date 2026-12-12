@@ -813,6 +813,16 @@ void HandleClaudeResult(AppState& app, AcpSessionState& session, ChatSession& ch
 	const bool is_error = JsonBooleanValueOr(message, "is_error", false);
 	const std::string subtype = JsonDiagnosticStringValue(message, "subtype");
 	const bool cancelled = uam::AcpSessionHasPendingCancel(session);
+	// A stdin steer gets no response of its own; the parent turn's result settles it, folded in or not.
+	if (JsonDiagnosticStringValue(message, "parent_tool_use_id").empty())
+	{
+		std::erase_if(session.pending_request_methods, [&session](const auto& request)
+		{
+			if (request.second != "claude/steer") return false;
+			session.pending_steer_requests.erase(std::to_string(request.first));
+			return true;
+		});
+	}
 	if (cancelled && session.inactivity_timeout_pending)
 	{
 		FinalizeAcpTurnInactivityTimeout(app, session, chat);

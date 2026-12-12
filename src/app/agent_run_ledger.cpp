@@ -356,13 +356,18 @@ namespace uam
 			result["stateRevision"] = value.state_revision;
 			result["turns"] = nlohmann::json::array();
 			for (const auto& turn : value.turns) result["turns"].push_back(ManagedRunTurnReceiptToJson(turn));
+			// Written only once set, so records that never retire keep their earlier exact shape.
+			if (value.followup_retired) result["followupRetired"] = true;
 			return result;
 		}
 
 		ManagedRunContinuation ReadManagedRunContinuation(const nlohmann::json& value)
 		{
-			if (!ExactFields(value, {"owner", "execution", "currentTurnId", "currentTurnNumber", "stateRevision", "turns"}))
+			const bool retired = value.is_object() && value.contains("followupRetired");
+			if (!(retired ? ExactFields(value, {"owner", "execution", "currentTurnId", "currentTurnNumber", "stateRevision", "turns", "followupRetired"}) :
+			    ExactFields(value, {"owner", "execution", "currentTurnId", "currentTurnNumber", "stateRevision", "turns"})))
 				throw std::invalid_argument("managed object fields");
+			if (retired && !ReadManagedBool(value.at("followupRetired"))) throw std::invalid_argument("managed retirement flag");
 			ManagedRunContinuation result;
 			result.owner = ReadManagedRunOwnerBinding(value.at("owner"));
 			if (!value.at("execution").is_null()) result.execution = ReadManagedRunExecutionBinding(value.at("execution"));
@@ -371,6 +376,7 @@ namespace uam
 			result.state_revision = ReadManagedInteger<std::uint64_t>(value.at("stateRevision"), 1, std::numeric_limits<std::uint64_t>::max() - 1);
 			if (!value.at("turns").is_array() || value.at("turns").empty() || value.at("turns").size() > 33) throw std::invalid_argument("managed turn count");
 			for (const auto& turn : value.at("turns")) result.turns.push_back(ReadManagedRunTurnReceipt(turn));
+			result.followup_retired = retired;
 			return result;
 		}
 
@@ -401,6 +407,8 @@ namespace uam
 			    value.turns.empty() || value.turns.size() > 33 || value.current_turn_number != value.turns.size() ||
 			    value.current_turn_id != value.turns.back().turn_id || value.state_revision < value.current_turn_number ||
 			    value.state_revision == std::numeric_limits<std::uint64_t>::max()) return false;
+			if (value.followup_retired && (value.turns.back().status == ManagedRunTurnStatus::Queued ||
+			    value.turns.back().status == ManagedRunTurnStatus::Running)) return false;
 			if (value.owner.delegation_grant &&
 			    (value.owner.delegation_grant->kind == ManagedRunPrincipalKind::UserRoot ||
 			     !ValidManagedPrincipal(*value.owner.delegation_grant, run, value.owner))) return false;
@@ -796,6 +804,15 @@ namespace uam
 			const auto& before = *expected.managed_continuation;
 			const auto& after = *candidate.managed_continuation;
 			if (before.owner != after.owner || after.state_revision != before.state_revision + 1) return false;
+			if (before.followup_retired != after.followup_retired)
+			{
+				// Retirement is its own transition: only the flag and revision change, and it is never undone.
+				if (before.followup_retired) return false;
+				AgentRun restored = candidate;
+				restored.managed_continuation->followup_retired = false;
+				--restored.managed_continuation->state_revision;
+				return ToJson(restored) == ToJson(expected);
+			}
 			if (before.execution != after.execution)
 			{
 				// Structural initial capture only: the future owner must supply actual native attestation.
@@ -814,7 +831,7 @@ namespace uam
 				    StableCheckpoint(expected.deadline_at_epoch_ms, candidate.deadline_at_epoch_ms, int64_t{0}) &&
 				    candidate.diagnostic_code == after.turns.back().diagnostic_code;
 			}
-			if (after.turns.size() != before.turns.size() + 1 || before.execution != after.execution ||
+			if (after.turns.size() != before.turns.size() + 1 || before.followup_retired || before.execution != after.execution ||
 			    !before.execution || !CompleteExecutionShape(*before.execution) ||
 			    !TerminalTurn(before.turns.back().status) ||
 			    (before.turns.back().result_required && !before.turns.back().result_delivered) ||
@@ -1054,6 +1071,28 @@ namespace uam
 	{
 		AgentRunLoadResult result = LoadAllImpl(data_root, false, after_primary_size_for_tests);
 		uam::excluded_provider_data::RemoveRuns(result.runs);
+		return result;
+	}
+
+	AgentRunPublishResult AgentRunLedger::RetireManagedFollowup(const std::filesystem::path& data_root, const std::string& run_id,
+	    const std::function<bool(const AgentRun&)>& matches, AgentRun* committed_out)
+	{
+		std::string error;
+		const auto saved = ReadPath(RunPath(data_root, run_id), run_id, &error);
+		if (!saved || !saved->managed_continuation || !matches || !matches(*saved))
+			return {AgentRunPublishState::Rejected, "The saved managed run changed; refresh before cleanup."};
+		if (saved->managed_continuation->followup_retired)
+		{
+			if (committed_out) *committed_out = *saved;
+			return {AgentRunPublishState::Committed, {}};
+		}
+		AgentRun candidate = *saved;
+		candidate.managed_continuation->followup_retired = true;
+		++candidate.managed_continuation->state_revision;
+		const auto prepared = PrepareSave(data_root, *saved, candidate, &error);
+		if (!prepared) return {AgentRunPublishState::Rejected, error};
+		auto result = PublishPreparedSave(prepared, [] { return true; });
+		if (result.state == AgentRunPublishState::Committed && committed_out) *committed_out = std::move(candidate);
 		return result;
 	}
 

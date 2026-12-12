@@ -201,8 +201,7 @@ namespace
 		}
 		~CodexGoalIncarnationFixtureTransport()
 		{
-			process.StopStdioProcess(session, true);
-			process.CloseStdioProcessHandles(session);
+			StopStdioProcessAndWait(session);
 		}
 	};
 }
@@ -1020,6 +1019,36 @@ UAM_TEST(GoalServiceMaintainsOnlyOneActiveGoalPerChat)
 	UAM_ASSERT_EQ(app.chats.front().goals.front().worker_model_id, std::string("worker-v1"));
 	UAM_ASSERT_EQ(app.chats.front().goals.front().reviewer_model_id, std::string("reviewer-chat"));
 }
+
+#if UAM_ENABLE_RUNTIME_CLAUDE_CLI && UAM_ENABLE_RUNTIME_OPENCODE_CLI
+UAM_TEST(GoalReviewerDefaultsToTheProviderCheapModelUnlessTheUserChoseOne)
+{
+	uam::AppState app;
+	ChatSession chat = ChatDomainService().CreateNewChat("", uam::provider_ids::kClaudeCli);
+	chat.id = "chat-cheap-reviewer";
+	chat.model_id = "opus";
+	app.chats.push_back(chat);
+	std::string goal_id;
+
+	// No chat or provider reviewer choice: reviews run on the provider's cheap model, not the worker model (#1235).
+	UAM_ASSERT(uam::GoalService::CreateGoal(app, chat.id, "Cheap review.", 0, &goal_id));
+	UAM_ASSERT_EQ(app.chats.front().goals.back().reviewer_model_id, std::string("haiku"));
+	// An explicit provider default and an explicit chat choice still win, in that order.
+	app.settings.provider_chat_defaults[uam::provider_ids::kClaudeCli].reviewer_model_id = "sonnet";
+	UAM_ASSERT(uam::GoalService::CreateGoal(app, chat.id, "Default review.", 0, &goal_id));
+	UAM_ASSERT_EQ(app.chats.front().goals.back().reviewer_model_id, std::string("sonnet"));
+	app.chats.front().reviewer_model_id = "opus";
+	UAM_ASSERT(uam::GoalService::CreateGoal(app, chat.id, "Chosen review.", 0, &goal_id));
+	UAM_ASSERT_EQ(app.chats.front().goals.back().reviewer_model_id, std::string("opus"));
+	// Architect + worker chats (often local models) keep their worker model; a provider with no cheap model does too.
+	UAM_ASSERT_EQ(uam::GoalService::DefaultReviewerModelId(app.chats.front(), "opus"), std::string("haiku"));
+	app.chats.front().small_model_mode = true;
+	UAM_ASSERT_EQ(uam::GoalService::DefaultReviewerModelId(app.chats.front(), "opus"), std::string("opus"));
+	app.chats.front().small_model_mode = false;
+	app.chats.front().provider_id = uam::provider_ids::kOpenCodeCli;
+	UAM_ASSERT_EQ(uam::GoalService::DefaultReviewerModelId(app.chats.front(), "big-model"), std::string("big-model"));
+}
+#endif
 
 UAM_TEST(GoalMutationsRequireTheOwningChatEvenForDuplicateLegacyIds)
 {
@@ -1853,7 +1882,7 @@ UAM_TEST(AcpResumeGoalPersistsActiveStateBeforeQueueingWork)
 	UAM_ASSERT_EQ(raw_session->turn_serial, 5);
 	UAM_ASSERT_EQ(raw_session->goal_turn_kind, std::string("worker_continuation"));
 	UAM_ASSERT_EQ(raw_session->goal_turn_model_id, std::string("fast-worker"));
-	UAM_ASSERT(raw_session->goal_internal_session);
+	UAM_ASSERT(!raw_session->goal_internal_session);
 	UAM_ASSERT_EQ(app.chats.front().goals.front().worker_model_id, std::string("fast-worker"));
 	UAM_ASSERT_EQ(app.chats.front().goals.front().reviewer_model_id, std::string("smart-reviewer"));
 	UAM_ASSERT(!raw_session->goal_resume_suppressed);
@@ -2035,7 +2064,7 @@ UAM_TEST(AcpAutomaticResumeDoesNotInventNativeGoalAuthorization)
 	UAM_ASSERT(raw_session->processing);
 }
 
-UAM_TEST(AcpGoalIterationsUsePrivateContextsInOwnerChat)
+UAM_TEST(AcpGoalWorkersResumeOwnerConversationWhileReviewsStayPrivate)
 {
 	TempDir temp("uam-goal-private-contexts");
 	ScopedEnvVar scoped_path("PATH", InstallSilentGoalProviderShims(temp));
@@ -2059,7 +2088,8 @@ UAM_TEST(AcpGoalIterationsUsePrivateContextsInOwnerChat)
 	UAM_ASSERT_EQ(app.chats.front().native_session_id, std::string("root-native-session"));
 	uam::AcpSessionState* session = FindTestAcpSession(app, root.id);
 	UAM_ASSERT(session != nullptr);
-	UAM_ASSERT(session->goal_internal_session);
+	UAM_ASSERT(!session->goal_internal_session);
+	UAM_ASSERT_EQ(session->session_id, std::string("root-native-session"));
 	UAM_ASSERT_EQ(session->goal_turn_kind, std::string("worker_continuation"));
 	session->session_ready = true;
 	session->processing = true;
@@ -2094,7 +2124,9 @@ UAM_TEST(AcpGoalIterationsUsePrivateContextsInOwnerChat)
 	UAM_ASSERT_EQ(app.chats.front().messages.size(), static_cast<std::size_t>(2));
 	UAM_ASSERT_EQ(app.chats.front().messages.back().role, MessageRole::Assistant);
 	UAM_ASSERT_EQ(app.chats.front().goals.front().loop_count, 1);
-	UAM_ASSERT(session->goal_internal_session);
+	UAM_ASSERT(!session->goal_internal_session);
+	// The worker resumes the chat's own conversation instead of starting cold (#1235).
+	UAM_ASSERT_EQ(session->session_id, std::string("root-native-session"));
 	UAM_ASSERT_EQ(session->goal_turn_kind, std::string("worker_continuation"));
 	UAM_ASSERT_EQ(session->queued_prompt, std::string("Implement the final bounded step."));
 	(void)uam::StopAcpSession(app, root.id);
@@ -2410,6 +2442,56 @@ UAM_TEST(GoalServiceParseReviewDecisionRepairsMissingEvidenceArrayBracket)
 	UAM_ASSERT_EQ(parsed->evidence, (std::vector<std::string>{"first check", "second check"}));
 }
 
+UAM_TEST(GoalServiceParseReviewDecisionRejectsCompleteWithRemainingWork)
+{
+	Goal goal;
+	goal.remaining_items = {"Fix flaky PlayMode suite"};
+	// The reviewer's own ledger still lists work.
+	UAM_ASSERT(!uam::GoalService::ParseReviewDecision(
+	    R"({"decision":"complete","reason":"Mostly done","evidence":["Edit tests pass"],"progressUpdate":{"completed":["Edit tests"],"remaining":["PlayMode full suite has test isolation flakiness"]}})").has_value());
+	// No ledger at all while the goal still has remaining steps.
+	const std::string no_progress = R"({"decision":"complete","reason":"Done","evidence":["Tests passed"]})";
+	UAM_ASSERT(!uam::GoalService::ParseReviewDecision(no_progress, &goal).has_value());
+	UAM_ASSERT(uam::GoalService::ParseReviewDecision(no_progress).has_value());
+	goal.remaining_items.clear();
+	UAM_ASSERT(uam::GoalService::ParseReviewDecision(no_progress, &goal).has_value());
+	// An emptied ledger accepts completion even when the goal had remaining steps before this review.
+	goal.remaining_items = {"Fix flaky PlayMode suite"};
+	const auto finished = uam::GoalService::ParseReviewDecision(
+	    R"({"decision":"complete","reason":"Done","evidence":["Suite passed 3 times"],"progressUpdate":{"completed":["Fix flaky PlayMode suite"],"remaining":[]}})", &goal);
+	UAM_ASSERT(finished.has_value());
+	UAM_ASSERT_EQ(finished->decision, std::string("complete"));
+	// Blocker kinds compare case-insensitively.
+	const auto blocked = uam::GoalService::ParseReviewDecision(R"({"decision":"blocked","reason":"Read refused","blockerKind":" Transient "})");
+	UAM_ASSERT(blocked.has_value());
+	UAM_ASSERT(!uam::acp_detail::GoalBlockerStopsImmediately(blocked->blocker_kind));
+}
+
+UAM_TEST(GoalServiceReviewPromptKeepsTextTailsAndListsBlockerKinds)
+{
+	Goal goal;
+	goal.objective = "Ship the fix.";
+	const std::string assistant = std::string(20000, 'a') + "WORKER-END";
+	const std::string user = std::string(10000, 'u') + "USER-END";
+	const std::string prompt = uam::GoalService::BuildReviewPrompt(goal, user, assistant);
+	UAM_ASSERT(prompt.find("WORKER-END") != std::string::npos);
+	UAM_ASSERT(prompt.find("USER-END") != std::string::npos);
+	UAM_ASSERT(prompt.find("[... 12010 earlier characters omitted ...]") != std::string::npos);
+	UAM_ASSERT(prompt.find("[... 6008 earlier characters omitted ...]") != std::string::npos);
+	UAM_ASSERT(prompt.size() < uam::GoalService::kMaxReviewAssistantChars + uam::GoalService::kMaxReviewUserChars + 6000);
+	UAM_ASSERT(prompt.find("transient (tool or command refusals, network failures") != std::string::npos);
+	UAM_ASSERT(prompt.find("\"complete\" requires progressUpdate.remaining to be empty") != std::string::npos);
+	// A cut never starts inside a UTF-8 character.
+	std::string wide;
+	for (int i = 0; i < 5000; ++i) wide += "\xC3\xA9"; // e-acute, two bytes
+	const std::string wide_prompt = uam::GoalService::BuildReviewPrompt(goal, goal.objective, wide);
+	const std::size_t marker = wide_prompt.find("omitted ...]\n");
+	UAM_ASSERT(marker != std::string::npos);
+	UAM_ASSERT_EQ(static_cast<unsigned char>(wide_prompt[marker + 13]), 0xC3u);
+	// Short text is unchanged.
+	UAM_ASSERT(uam::GoalService::BuildReviewPrompt(goal, goal.objective, "Done.").find("omitted") == std::string::npos);
+}
+
 namespace
 {
 	struct GoalReviewBudgetFixture
@@ -2595,6 +2677,22 @@ UAM_TEST(AcpGoalReviewRepairUsageAddsOnceBeforeBudgetAdmission)
 	UAM_ASSERT_EQ(fixture.ReviewedGoal().last_blocker_kind, std::string("token_budget"));
 	UAM_ASSERT_EQ(fixture.ReviewedGoal().status, GoalStatus::Blocked);
 	UAM_ASSERT(fixture.Session().queued_prompt.empty());
+}
+
+UAM_TEST(AcpGoalReviewCompleteWithRemainingWorkGetsRepairTurn)
+{
+	TempDir temp("uam-review-complete-remaining");
+	GoalReviewBudgetFixture fixture(temp.root);
+	fixture.ReviewedGoal().token_budget = 0;
+	fixture.ReviewedGoal().remaining_items = {"Fix flaky suite"};
+	fixture.Output(R"({"decision":"complete","reason":"Done","evidence":["Edit tests pass"]})");
+	fixture.Reply(10, GoalReviewUsageResult(12, 8));
+	UAM_ASSERT_EQ(fixture.ReviewedGoal().status, GoalStatus::Active);
+	UAM_ASSERT_EQ(fixture.Session().goal_review_repair_attempts, 1);
+	const std::string& repair = fixture.Session().queued_prompt;
+	UAM_ASSERT(repair.find("only repair attempt") != std::string::npos);
+	UAM_ASSERT(repair.find(R"("remaining":[])") != std::string::npos);
+	UAM_ASSERT(repair.find("transient (tool or command refusals") != std::string::npos);
 }
 
 UAM_TEST(AcpGoalReviewRepairKeepsOneDecisionTimeAndCost)
@@ -3061,7 +3159,7 @@ UAM_TEST(AcpGoalReviewTurnQueuesWorkerContinuationWithoutReviewingReviewOutput)
 	UAM_ASSERT_EQ(raw_session->goal_turn_kind, std::string("worker_continuation"));
 	UAM_ASSERT(!raw_session->goal_review_turn);
 	UAM_ASSERT(!raw_session->goal_review_scheduled);
-	UAM_ASSERT(raw_session->goal_internal_session);
+	UAM_ASSERT(!raw_session->goal_internal_session);
 	UAM_ASSERT_EQ(raw_session->queued_prompt, std::string("Apply the runtime guard."));
 	UAM_ASSERT_EQ(app.chats.front().goals.front().last_next_prompt, std::string("Apply the runtime guard."));
 	UAM_ASSERT_EQ(app.chats.front().goals.front().same_next_prompt_count, 1);
@@ -3231,7 +3329,7 @@ UAM_TEST(AcpGoalReviewContinuationHonorsConfiguredLoopCap)
 		{
 			UAM_ASSERT_EQ(app.chats.front().goals.front().status, GoalStatus::Active);
 			UAM_ASSERT_EQ(raw_session->goal_turn_kind, std::string("worker_continuation"));
-			UAM_ASSERT(raw_session->goal_internal_session);
+			UAM_ASSERT(!raw_session->goal_internal_session);
 			if (blocker_kind.empty())
 			{
 				UAM_ASSERT_EQ(raw_session->queued_prompt, std::string("Continue the implementation."));
@@ -3516,7 +3614,7 @@ UAM_TEST(AcpGoalWatchdogResumesStalledLoopAndBlocksAfterRepeatedResumes)
 	UAM_ASSERT(uam::ResumeStalledGoalLoopForTests(app, *raw_session, app.chats.front(), 100.0));
 	UAM_ASSERT(!raw_session->queued_prompt.empty());
 	UAM_ASSERT_EQ(raw_session->goal_turn_kind, std::string("worker_continuation"));
-	UAM_ASSERT(raw_session->goal_internal_session);
+	UAM_ASSERT(!raw_session->goal_internal_session);
 	UAM_ASSERT_EQ(app.chats.front().goals.front().unreviewed_resume_count, 1);
 	UAM_ASSERT_EQ(app.chats.front().goals.front().status, GoalStatus::Active);
 	UAM_ASSERT_EQ(app.chats.size(), static_cast<std::size_t>(1));

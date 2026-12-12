@@ -7,7 +7,11 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
+
+# Folders a case removes on every exit path; one left after the run fails it (#751).
+LEAK_PREFIXES = ('uam-native-history-test-home-', 'uam-runner-spool-', 'uam-cold-local-admission-')
 
 
 def failure_lines(name, output, returncode):
@@ -41,6 +45,24 @@ def report_flaky(flaky, first_failures, quarantine, report_path):
         print(f'Could not write the flaky test report: {error}', file=sys.stderr)
 
 
+def leak_folders(binary):
+    """Where the cases' fs::temp_directory_path() resolves, and the binary's folder, where Windows runners spool."""
+    if sys.platform == 'darwin':
+        temp = '/tmp'
+    elif os.name == 'nt':
+        temp = os.environ.get('TMP') or os.environ.get('TEMP') or tempfile.gettempdir()
+    else:
+        temp = tempfile.gettempdir()
+    return [Path(temp), binary.parent]
+
+
+def temp_leftovers(folders):
+    try:
+        return {entry for folder in folders if folder.is_dir() for entry in folder.iterdir() if entry.name.startswith(LEAK_PREFIXES)}
+    except OSError:
+        return set()
+
+
 def run_tests(binary, jobs, requested=(), retry_failed_once=False, quarantine=None, serial=frozenset(), shard=(1, 1), flaky_report=None):
     environment = os.environ.copy()
     if sys.platform == 'darwin':
@@ -61,6 +83,9 @@ def run_tests(binary, jobs, requested=(), retry_failed_once=False, quarantine=No
         print(f'Shard {shard[0]}/{shard[1]}: {len(selected)} cases.')
     if serial - set(names):
         print(f'Serial cases not in this inventory: {" ".join(sorted(serial - set(names)))}')
+    # ponytail: a before/after diff, so a second suite running on the same machine at once can be blamed for its leftovers.
+    folders = leak_folders(binary)
+    existing = temp_leftovers(folders)
     started = time.perf_counter()
     passed = 0
     passed_names = set()
@@ -130,6 +155,10 @@ def run_tests(binary, jobs, requested=(), retry_failed_once=False, quarantine=No
             if name in quarantine:
                 print(f'QUARANTINED: {name} ({quarantine[name]})')
         failed = any(name not in quarantine for name in still_failing) or (failed and not still_failing)
+    leftovers = sorted(temp_leftovers(folders) - existing)
+    if leftovers:
+        print(f'Native cases left {len(leftovers)} temporary folder(s) behind (#751):', *(f'    {path}' for path in leftovers), sep='\n', file=sys.stderr)
+        failed = True
     if retried_passes:
         report_flaky([name for name in selected if name in retried_passes], first_failures, quarantine or {}, flaky_report)
     return 1 if failed else 0

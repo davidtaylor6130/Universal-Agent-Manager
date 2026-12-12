@@ -1587,7 +1587,6 @@ int main(int argc, char** argv)
 		std::size_t chunked_offset = 0;
 		// Remote OpenCode history probes the CLI version first; that probe gets a version, not the canned export.
 		std::set<std::string> version_probes;
-		uam::remote::RunnerState state;
 		nlohmann::json request;
 		uam_test::UseBinaryFrameStdio();
 		while (uam::remote::ReadFrame(std::cin, request) == uam::remote::FrameReadResult::Ok)
@@ -1602,8 +1601,15 @@ int main(int argc, char** argv)
 					return 0;
 				}
 			}
+			// Process state answers only the hello. It owns a spool folder in TMPDIR, so it must not outlive the
+			// hello: tests kill this fixture mid-request, and a killed owner leaves its spool behind (#1213).
+			const auto hello = [&request]
+			{
+				uam::remote::RunnerState state;
+				return uam::remote::HandleRunnerRequest(request, "test", &state);
+			};
 			nlohmann::json response = request.value("type", "") == "hello"
-			    ? uam::remote::HandleRunnerRequest(request, "test", &state)
+			    ? hello()
 			    : nlohmann::json{{"id", request["id"]}, {"ok", true},
 			                     {"result", fixture_result}};
 			if (request.value("type", "") == "process.start" && request.contains("argv") && request["argv"].is_array() &&
@@ -1685,6 +1691,13 @@ int main(int argc, char** argv)
 		for (const TestCase& test : Registry()) std::cout << test.name << '\n';
 		return 0;
 	}
+	// Fixture children that own a RunnerState (remote runner bridges) are killed mid-request by RunnerClient::Disconnect,
+	// so their spool folders outlive them (#751). A real runner reclaims ownerless spools when it starts; the test
+	// program does the same when it finishes. Live spools keep their owner lock and stay.
+	struct ReclaimKilledFixtureSpools
+	{
+		~ReclaimKilledFixtureSpools() { uam::remote::RunnerState().RemoveOrphanedSpools(); }
+	} reclaim_killed_fixture_spools;
 	int executed = 0;
 	const bool report_timing = uam::env::GetNonEmptyString("UAM_TEST_TIMINGS").has_value();
 	const std::string test_filter =

@@ -573,6 +573,23 @@ UAM_TEST(UsageStoreRefusesAWriteAheadLogIndex)
 	UAM_ASSERT(error.find("journal mode") != std::string::npos);
 }
 
+UAM_TEST(UsageStoreRefusingAWriteAheadLogIndexClosesIt)
+{
+	TempDir temp("uam-usage-wal-closed");
+	uam::usage::Store store(temp.root); std::string error;
+	uam::usage::Record record = StoreEvent("journal");
+	UAM_ASSERT(store.Import({{&record, "file", 0}}, error));
+	sqlite3* raw = nullptr;
+	UAM_ASSERT_EQ(sqlite3_open(store.Path().string().c_str(), &raw), SQLITE_OK);
+	UAM_ASSERT_EQ(sqlite3_exec(raw, "PRAGMA journal_mode=WAL", nullptr, nullptr, nullptr), SQLITE_OK);
+	sqlite3_close(raw);
+	UAM_ASSERT(!store.Import({{&record, "file", 0}}, error));
+	// A refused index must not stay open: Windows cannot delete or replace an open file (#1213).
+	std::error_code removed;
+	fs::remove_all(store.Path().parent_path(), removed);
+	UAM_ASSERT(!removed);
+}
+
 #if !defined(_WIN32)
 UAM_TEST(UsageReceiptSnapshotWriteFailureReportsTheSystemErrorInsteadOfAnInterruptedStream)
 {

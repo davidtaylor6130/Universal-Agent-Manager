@@ -63,6 +63,8 @@ import { setPreferredBranch } from '../../utils/branchPreferenceStorage'
 import { ContextChip } from '../chat/ContextChip'
 import { ComposerReferenceChips, useComposerReferences } from '../chat/ComposerContextReferences'
 import { draftFileMentions } from '../../utils/fileContextReferences'
+import { createComposerDraftStore, useComposerDraftSelector, type ComposerDraftSnapshot } from '../chat/composerDraftStore'
+import { ComposerDraftTextarea, type ComposerDraftTextareaHandlers } from '../chat/ComposerDraftTextarea'
 import { mentionActionToken, replaceSlashAction, slashActionToken } from '../../utils/slashActionToken'
 import { compactCommandInstructions } from '../../utils/compactCommand'
 import { acknowledgeChatComposerDraft, readChatComposerDraft, subscribeComposerDraftAcknowledgements, withoutAcknowledgedComposerDraft, writeChatComposerDraft } from '../../utils/composerDraftStorage'
@@ -120,6 +122,14 @@ const INITIAL_RENDERED_MESSAGES = 200
 const COMPANION_INITIAL_RENDERED_MESSAGES = 50
 const EMPTY_GOALS: Goal[] = []
 const RENDERED_MESSAGE_BATCH_SIZE = 100
+const IDLE_PALETTE_DRAFT: ComposerDraftSnapshot = { text: '', selection: { start: 0, end: 0 } }
+const draftHasTextSelector = (draft: ComposerDraftSnapshot) => draft.text.trim().length > 0
+/** The draft while a command, `/` token or `@` token can change what ChatView shows; otherwise null, so plain typing skips ChatView. */
+function paletteDraftSelector(draft: ComposerDraftSnapshot): ComposerDraftSnapshot | null {
+  const { text, selection } = draft
+  return text.trimStart().startsWith('/') || slashActionToken(text, selection.start, selection.end) || mentionActionToken(text, selection.start, selection.end)
+    ? draft : null
+}
 const SCROLL_NEAR_BOTTOM_THRESHOLD = 100
 
 export { buildVisibleWorkSections, reviewAssistantLabel }
@@ -463,8 +473,13 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const goalsPopupRef = useRef<HTMLDivElement>(null)
   const goalMutationGenerationRef = useRef(0)
   const goalMutationOwnerRef = useRef<string | null>(null)
-  const [draft, setDraft] = useState(() => readChatComposerDraft(session.id).text)
-  const [composerSelection, setComposerSelection] = useState({ start: 0, end: 0 })
+  // Draft text and caret live in a store, not ChatView state, so a keystroke re-renders only the composer input (#1025).
+  const [draftStore] = useState(() => createComposerDraftStore(readChatComposerDraft(session.id).text))
+  const setDraft = draftStore.setText
+  const setComposerSelection = draftStore.setSelection
+  const draftHasText = useComposerDraftSelector(draftStore, draftHasTextSelector)
+  // The palettes and command label read the draft only while it is a command or holds a `/` or `@` token.
+  const paletteDraft = useComposerDraftSelector(draftStore, paletteDraftSelector) ?? IDLE_PALETTE_DRAFT
   const [submitting, setSubmitting] = useState(false)
   const [referenceCaptureLoading, setReferenceCaptureLoading] = useState(false)
   // The @ word the list was closed for (position and text); editing the word reopens the list.
@@ -531,17 +546,32 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
 
   useEffect(() => setSteering(false), [session.id])
 
-  const composerDraftRef = useRef({ text: draft, attachments: [] as Attachment[] })
+  const composerDraftRef = useRef({ text: draftStore.get().text, attachments: [] as Attachment[] })
   composerDraftRef.current = {
-    text: draft,
+    text: draftStore.get().text,
     attachments: composerAttachments
       .filter((attachment) => attachment.status === 'ready')
       .map(({ status: _status, error: _error, ...attachment }) => attachment),
   }
+  const draftPersistTimerRef = useRef<number | undefined>(undefined)
   useEffect(() => {
-    const timer = window.setTimeout(() => writeChatComposerDraft(session.id, composerDraftRef.current), 250)
-    return () => window.clearTimeout(timer)
-  }, [composerAttachments, draft, session.id])
+    const schedule = () => {
+      window.clearTimeout(draftPersistTimerRef.current)
+      draftPersistTimerRef.current = window.setTimeout(() => writeChatComposerDraft(session.id, composerDraftRef.current), 250)
+    }
+    schedule()
+    let text = draftStore.get().text
+    const unsubscribe = draftStore.subscribe(() => {
+      if (draftStore.get().text === text) return
+      text = draftStore.get().text
+      composerDraftRef.current = { ...composerDraftRef.current, text }
+      schedule()
+    })
+    return () => {
+      unsubscribe()
+      window.clearTimeout(draftPersistTimerRef.current)
+    }
+  }, [composerAttachments, draftStore, session.id])
   useEffect(() => {
 	const flush = () => {
 	  if (useAppStore.getState().sessions.some((candidate) => candidate.id === session.id)) {
@@ -1103,7 +1133,15 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   // The composer submission a retry belongs to; see handleSubmit. Any draft or attachment edit retires it.
   const composerSubmissionRef = useRef<{ chatId: string; token: string } | null>(null)
   const composerAttachmentKey = composerAttachments.map((attachment) => attachment.id).join('\n')
-  useEffect(() => { composerSubmissionRef.current = null }, [draft, composerAttachmentKey, session.id])
+  useEffect(() => { composerSubmissionRef.current = null }, [composerAttachmentKey, session.id])
+  useEffect(() => {
+    let text = draftStore.get().text
+    return draftStore.subscribe(() => {
+      if (draftStore.get().text === text) return
+      text = draftStore.get().text
+      composerSubmissionRef.current = null
+    })
+  }, [draftStore])
   const previousComposerIdentityRef = useRef({ id: session.id, birth: sessionBirth })
   const abandonedBirthSubmission = previousComposerIdentityRef.current.id === session.id &&
     previousComposerIdentityRef.current.birth !== sessionBirth && submitInFlightRef.current
@@ -1707,6 +1745,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     objective: string; tokenBudget: number; executionOwner: 'uam' | 'provider'; prompt: string;
     attachments: Attachment[]; sendFailure: string; steerNow?: boolean; disarm?: boolean;
   }, planSubmission?: PendingClaudePlanPrompt) => {
+    const draft = draftStore.get().text
     const submittedSessionId = session.id
     const submittedDraft = planSubmission?.draft ?? draft
     const submittedContext = planSubmission?.context ?? captureComposerReferenceSubmission(submittedSessionId)
@@ -1766,7 +1805,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   }
 
   // `instructions` is the text after a typed `/compact`; only providers that accept it use it.
-  const runCompact = async (commandDraft = draft, closePalette = false, instructions = '') => {
+  const runCompact = async (commandDraft = draftStore.get().text, closePalette = false, instructions = '') => {
     if (!mountedRef.current || currentSessionIdRef.current !== session.id || submitInFlightRef.current || goalSubmitting) return
     if (!isCefContext()) {
       setSlashNotice(noticeFor('Manual compaction is unavailable without a connected native runtime.', 'warning'))
@@ -1834,7 +1873,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   }
 
   // Local commands neither queue nor steer, so Send names what the command does instead of Queue or Steer (#750).
-  const commandDraft = draft.trim()
+  const commandDraft = paletteDraft.text.trim()
   const sideCommandsAvailable = !isCompanionContext()
   const commandSendLabel = editingMessageIndex !== null ? undefined
     : compactCommandInstructions(commandDraft) !== null ? 'Compact context'
@@ -1844,6 +1883,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     : undefined
   const submit = async (event?: FormEvent, promptOverride?: string, steerOverride?: boolean) => {
     event?.preventDefault()
+    const draft = draftStore.get().text
     // While a turn runs, Send follows the saved active-turn preference unless the alternate action overrides it.
     const steerNow = steerOverride ?? (Boolean(providerAcp?.processing) && !providerAcp?.computePoolWait && useAppStore.getState().steerActiveTurnOnSend)
     if (editingMessageIndex !== null) {
@@ -2523,8 +2563,8 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   }, [])
   const dictationActive = dictationState !== 'idle'
   const canSend = useMemo(
-    () => editingMessageIndex === null && providerSupported && !session.importedReadOnly && (draft.trim().length > 0 || composerAttachments.length > 0) && !submitting && !goalSubmitting && !referenceCaptureLoading && !composerAttachments.some((attachment) => attachment.status !== 'ready'),
-    [editingMessageIndex, providerSupported, session.importedReadOnly, draft, submitting, goalSubmitting, referenceCaptureLoading, composerAttachments]
+    () => editingMessageIndex === null && providerSupported && !session.importedReadOnly && (draftHasText || composerAttachments.length > 0) && !submitting && !goalSubmitting && !referenceCaptureLoading && !composerAttachments.some((attachment) => attachment.status !== 'ready'),
+    [editingMessageIndex, providerSupported, session.importedReadOnly, draftHasText, submitting, goalSubmitting, referenceCaptureLoading, composerAttachments]
   )
   const dictationAvailable = isCompanionContext() ? browserDictationAvailable() : isCefContext()
   submitDictatedPromptRef.current = (prompt, steerOverride) => {
@@ -2537,7 +2577,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     const dictationId = createRequestId('dictation')
     dictationIdRef.current = dictationId
     dictationActiveRef.current = true
-    dictationBaseDraftRef.current = draft
+    dictationBaseDraftRef.current = draftStore.get().text
     dictationFinalTextRef.current = ''
     dictationInterimTextRef.current = ''
     dictationHadErrorRef.current = false
@@ -3077,6 +3117,9 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   )
   const composerReferences = useComposerReferences({ chatId: session.id, ownerKey: `${session.id}:${session.createdAt.getTime()}`,
     disabled: submitting || goalSubmitting || session.importedReadOnly === true, onBusyChange: setReferenceCaptureLoading })
+  // Empty while no palette applies; code that needs the live text reads draftStore instead.
+  const draft = paletteDraft.text
+  const composerSelection = paletteDraft.selection
   const activeSlashToken = slashActionToken(draft, composerSelection.start, composerSelection.end)
   // `@` offers context references (current branch, chat worktree or a file path); `/` stays for commands and skills.
   const typedMentionToken = activeSlashToken ? null : mentionActionToken(draft, composerSelection.start, composerSelection.end)
@@ -3311,14 +3354,14 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
         return
       }
     }
-    const permissionCommand = /^\/permission(?:\s+(\S+))?\s*$/i.exec(draft)
+    const permissionCommand = /^\/permission(?:\s+(\S+))?\s*$/i.exec(draftStore.get().text)
     if (event.key === 'Enter' && !event.shiftKey && permissionCommand) {
       event.preventDefault()
       setDraft('')
       void runPermissionCommand(permissionCommand[1])
       return
     }
-    const codexOptionCommand = /^\/(reasoning|speed)(?:\s+(\S+))?\s*$/i.exec(draft)
+    const codexOptionCommand = /^\/(reasoning|speed)(?:\s+(\S+))?\s*$/i.exec(draftStore.get().text)
     if (event.key === 'Enter' && !event.shiftKey && codexOptionCommand) {
       event.preventDefault()
       setDraft('')
@@ -3405,7 +3448,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     }
   }
 
-  // Draft keystrokes re-render ChatView; the transcript only depends on conversation state, so keep its rows.
+  // Stream patches and palette keystrokes re-render ChatView; the transcript only depends on conversation state, so keep its rows.
   // Unsent actions run at click time and read the latest render through this ref.
   const unsentActionsRef = useRef({ removeUnsent, retryUnsent, retryUnsentReceipt })
   useLayoutEffect(() => { unsentActionsRef.current = { removeUnsent, retryUnsent, retryUnsentReceipt } })
@@ -3691,6 +3734,29 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     list.querySelectorAll(':scope > [data-motion-anchor]').forEach((row) => { if (row !== target) row.removeAttribute('data-motion-anchor') })
     target?.setAttribute('data-motion-anchor', '')
   }, [messageMotionAnchor, transcriptRows])
+
+  // The memoized input calls these through a ref, so stream renders keep its props equal and skip it.
+  const composerTextareaHandlers: ComposerDraftTextareaHandlers = {
+    onChange: (event) => {
+      if (editingMessageIndex !== null) { setEditingMessageText(event.target.value); return }
+      setDraft(event.target.value, { start: event.target.selectionStart, end: event.target.selectionEnd })
+      // Plain typing only reaches ChatView when one of these is open.
+      if (slashGroup) setSlashGroup('')
+      if (permissionMenuOpen) setPermissionMenuOpen(false)
+    },
+    onSelect: (event) => {
+      const text = draftStore.get().text
+      if (text.includes('/') || text.includes('@')) {
+        setComposerSelection({ start: event.currentTarget.selectionStart, end: event.currentTarget.selectionEnd })
+      }
+    },
+    onKeyDown: onComposerKeyDown,
+    // Leaving the input closes the @ list for this word instead of leaving it drawn over the chips.
+    onBlur: () => { if (activeMentionToken) setDismissedMention(`${activeMentionToken.start}:${activeMentionToken.query}`) },
+    onPaste: (event) => { if (editingMessageIndex === null) onComposerPaste(event) },
+  }
+  const composerTextareaHandlersRef = useRef(composerTextareaHandlers)
+  composerTextareaHandlersRef.current = composerTextareaHandlers
 
   return (
     <FileInspectionProvider chatId={session.id}>
@@ -4470,36 +4536,18 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                 onSelectUamAgent={(agentId) => void setSessionUamAgent(session.id, agentId)}
               />}
 
-            <textarea
-              ref={composerTextareaRef}
-              value={editingMessageIndex !== null ? editingMessageText : draft}
-              aria-label={editingMessageIndex !== null ? "Edit message" : undefined}
-              onChange={(event) => {
-                if (editingMessageIndex !== null) { setEditingMessageText(event.target.value); return }
-                setDraft(event.target.value)
-                setComposerSelection({ start: event.target.selectionStart, end: event.target.selectionEnd })
-                setSlashGroup('')
-                setPermissionMenuOpen(false)
-              }}
-              onSelect={(event) => {
-                if (draft.includes('/') || draft.includes('@')) {
-                  setComposerSelection({ start: event.currentTarget.selectionStart, end: event.currentTarget.selectionEnd })
-                }
-              }}
-              onKeyDown={onComposerKeyDown}
-              // Leaving the input closes the @ list for this word instead of leaving it drawn over the chips.
-              onBlur={() => { if (activeMentionToken) setDismissedMention(`${activeMentionToken.start}:${activeMentionToken.query}`) }}
-              onPaste={editingMessageIndex === null ? onComposerPaste : undefined}
-              rows={1}
+            <ComposerDraftTextarea
+              draftStore={draftStore}
+              editingText={editingMessageIndex !== null ? editingMessageText : null}
+              textareaRef={composerTextareaRef}
+              handlersRef={composerTextareaHandlersRef}
+              ariaLabel={editingMessageIndex !== null ? "Edit message" : undefined}
               placeholder={`Message ${currentProviderName} · / for commands · @ for context${isCompanionContext() ? ' · keyboard mic for dictation' : ''}`}
-              disabled={dictationActive || session.importedReadOnly || branchingMessageIndex !== null}
-              aria-describedby={dictationActive || dictationError ? `dictation-status-${session.id}` : undefined}
-              aria-haspopup="listbox"
-              aria-expanded={slashOpen}
-              aria-controls={controlledSlashMenuIds}
-              aria-activedescendant={activeSlashOptionId}
-              aria-autocomplete="list"
-              className="uam-composer-textarea w-full resize-none text-sm"
+              disabled={dictationActive || session.importedReadOnly === true || branchingMessageIndex !== null}
+              ariaDescribedBy={dictationActive || dictationError ? `dictation-status-${session.id}` : undefined}
+              ariaExpanded={slashOpen}
+              ariaControls={controlledSlashMenuIds}
+              ariaActiveDescendant={activeSlashOptionId}
             />
             </div>
             {editingMessageIndex !== null && (
@@ -4527,7 +4575,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
               }}
             />
             <ComposerToolbar
-              draftPending={editingMessageIndex === null && draft.trim().length > 0}
+              draftPending={editingMessageIndex === null && draftHasText}
               acp={providerAcp}
               provider={currentProvider}
               providers={composerProviders}
