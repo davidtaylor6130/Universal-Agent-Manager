@@ -15780,6 +15780,73 @@ UAM_TEST(CodexNativeSteerKeepsTurnAndTranscriptOrder)
 	}
 }
 
+UAM_TEST(ClaudeNativeSteerDoesNotInterruptTurn)
+{
+	TempDir temp("uam-claude-native-steer");
+	uam::AppState app;
+	app.data_root = temp.root;
+	app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+	ChatSession chat;
+	chat.id = "chat-claude-native-steer";
+	chat.provider_id = "claude-cli";
+	chat.workspace_directory = temp.root.string();
+	chat.native_session_id = "0c5c1d2e-3f40-4a51-8b62-222222222222";
+	app.chats.push_back(std::move(chat));
+	std::unique_ptr<uam::AcpSessionState> owned = std::make_unique<uam::AcpSessionState>();
+	uam::AcpSessionState& session = *owned;
+	session.chat_id = app.chats.front().id;
+	session.provider_id = "claude-cli";
+	session.process_execution_host_id = "local";
+	session.protocol_kind = "claude-code-stream-json";
+	session.running = session.initialized = session.session_ready = session.processing = true;
+	session.lifecycle_state = "processing";
+	session.session_id = app.chats.front().native_session_id;
+	session.turn_serial = 3;
+	std::string error;
+	IPlatformProcessService& process = PlatformServicesFactory::Instance().process_service;
+	UAM_ASSERT(process.StartStdioProcess(session, temp.root, StdioCatArgv(), &error));
+	session.last_process_id = uam::acp_detail::AcpProcessHandleLabel(session);
+	app.acp_sessions.push_back(std::move(owned));
+
+	UAM_ASSERT(uam::SteerAcpPrompt(app, session.chat_id, "Fold this in.", {}, {}, false, &error));
+	AwaitChatSave(app, app.chats.front());
+	// The running turn keeps going: no cancel, same turn, steer recorded as continuing it.
+	UAM_ASSERT(!session.cancel_requested);
+	UAM_ASSERT_EQ(session.cancel_request_id, 0);
+	UAM_ASSERT(session.processing);
+	UAM_ASSERT_EQ(session.turn_serial, 3);
+	UAM_ASSERT(session.queued_user_prompts.empty());
+	UAM_ASSERT(app.chats.front().messages.back().continues_turn);
+	UAM_ASSERT_EQ(session.pending_steer_requests.size(), static_cast<std::size_t>(1));
+	UAM_ASSERT(std::ranges::any_of(session.pending_request_methods, [](const auto& entry) { return entry.second == "claude/steer"; }));
+
+	// No response comes for a stdin message; the parent result settles the pending steer.
+	UAM_ASSERT(uam::ProcessAcpLineForTests(app, session, app.chats.front(),
+	    R"({"type":"result","subtype":"success","is_error":false,"result":"Done.","session_id":")" + session.session_id + R"("})"));
+	UAM_ASSERT(session.pending_steer_requests.empty());
+	UAM_ASSERT(std::ranges::none_of(session.pending_request_methods, [](const auto& entry) { return entry.second == "claude/steer"; }));
+
+	process.CloseStdioProcessInput(session);
+	std::string wire_text;
+	char buffer[4096];
+	for (int attempt = 0; attempt < 200; ++attempt)
+	{
+		const std::ptrdiff_t read = process.ReadStdioProcessStdout(session, buffer, sizeof(buffer), &error);
+		if (read > 0) wire_text.append(buffer, static_cast<std::size_t>(read));
+		if (process.PollStdioProcessExited(session) && read <= 0) break;
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	}
+	UAM_ASSERT(wire_text.find("interrupt") == std::string::npos);
+	std::istringstream wire(wire_text);
+	std::string first_line;
+	UAM_ASSERT(static_cast<bool>(std::getline(wire, first_line)));
+	const nlohmann::json sent = nlohmann::json::parse(first_line);
+	UAM_ASSERT_EQ(sent.at("type").get<std::string>(), std::string("user"));
+	UAM_ASSERT_EQ(sent.at("priority").get<std::string>(), std::string("next"));
+	UAM_ASSERT(sent.at("message").dump().find("Fold this in.") != std::string::npos);
+	(void)uam::StopAcpSession(app, session.chat_id);
+}
+
 UAM_TEST(AcpImmediateSendAfterSteerPreservesQueuedSkillSnapshotsInOrder)
 {
 	TempDir temp("uam-acp-steer-immediate-send");

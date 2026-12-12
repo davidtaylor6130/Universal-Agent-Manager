@@ -524,9 +524,10 @@ bool HandleGoalReviewCompletion(AppState& app, AcpSessionState& session, ChatSes
 	// The review ran as a chat-provider turn, so that backend reads the answer; the goal's own rules (a next prompt
 	// and progress for continue, evidence for complete) can only reject it.
 	std::optional<GoalService::ReviewDecision> parsed;
+	const Goal* parse_goal = GoalService::FindGoalById(app, owner_chat_id, goal_id);
 	const std::optional<DecisionResult> verdict = DecisionService::FromReply(DecisionService::ChatProviderBackend(), review_request, review_text, review_run,
-	    [&parsed, &review_request](std::string_view reply, const DecisionAnswer& answer) {
-		    parsed = GoalService::ParseReviewDecision(std::string(reply));
+	    [&parsed, &review_request, parse_goal](std::string_view reply, const DecisionAnswer& answer) {
+		    parsed = GoalService::ParseReviewDecision(std::string(reply), parse_goal);
 		    if (!parsed.has_value()) return false;
 		    std::string choice = uam::strings::ToLowerAscii(uam::strings::Trim(answer.choice));
 		    for (const auto& [spelling, option] : review_request.option_aliases)
@@ -550,8 +551,9 @@ bool HandleGoalReviewCompletion(AppState& app, AcpSessionState& session, ChatSes
 			    "Your previous goal review was not usable: it needs one decision in the format below. This is the only repair attempt. "
 			    "Do not call tools. Output exactly one valid JSON object and nothing else. "
 			    "For continue use {\"decision\":\"continue\",\"reason\":\"...\",\"nextPrompt\":\"...\",\"progressUpdate\":{\"completed\":[],\"remaining\":[\"next step\"],\"currentStep\":\"next step\",\"lastVerification\":\"...\"}}. "
-			    "For blocked use {\"decision\":\"blocked\",\"reason\":\"...\",\"blockerKind\":\"...\"}. "
-			    "For complete use {\"decision\":\"complete\",\"reason\":\"...\",\"evidence\":[\"one concrete item\"]}.";
+			    "For blocked use {\"decision\":\"blocked\",\"reason\":\"...\",\"blockerKind\":\"transient\"}; " + std::string(GoalService::kReviewBlockerKindsText) + " "
+			    "For complete use {\"decision\":\"complete\",\"reason\":\"...\",\"evidence\":[\"one concrete item\"],\"progressUpdate\":{\"completed\":[\"every step\"],\"remaining\":[],\"currentStep\":\"\",\"lastVerification\":\"...\"}}; "
+			    "complete is only valid when nothing remains, otherwise use continue.";
 			// Model replies stay out of the diagnostic log; the reply itself remains in the private review transcript.
 			AppendGoalLoopDiagnostic(session, "review_json_invalid_retry", goal_id);
 			const ChatSession* model_chat = GoalOwnerChat(app, chat);

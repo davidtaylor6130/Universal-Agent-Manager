@@ -4490,7 +4490,8 @@ For desktop observation and input, use only the provider's built-in controller; 
 			if (error_out != nullptr) *error_out = "Wait for a compute pool slot before steering.";
 			return false;
 		}
-		if (ProviderRuntimeRegistry::ResolveById(session.provider_id).SupportsAcpSteering())
+		if (const IProviderRuntime& runtime = ProviderRuntimeRegistry::ResolveById(session.provider_id);
+		    runtime.SupportsAcpSteering() && (steering_prompt.attachments.empty() || runtime.SupportsAcpSteeringAttachments()))
 			return SendNativeAcpSteer(app, session, *chat, steering_prompt, error_out);
 
 		std::deque<AcpQueuedUserPromptState> existing_queue = session.queued_user_prompts;
@@ -4922,8 +4923,9 @@ For desktop observation and input, use only the provider's built-in controller; 
 		}
 		if (!ValidateQueuedPromptAction(session->queued_user_prompts[index], expected, error_out)) return false;
 		const bool deferred_queue = uam::AcpSessionHasDeferredUserQueueOnly(*session) || session->claude_self_started_turn;
-		if (!deferred_queue && AcpSessionHasActiveTurn(*session) &&
-		    ProviderRuntimeRegistry::ResolveById(session->provider_id).SupportsAcpSteering())
+		const IProviderRuntime& steer_runtime = ProviderRuntimeRegistry::ResolveById(session->provider_id);
+		if (!deferred_queue && AcpSessionHasActiveTurn(*session) && steer_runtime.SupportsAcpSteering() &&
+		    (session->queued_user_prompts[index].attachments.empty() || steer_runtime.SupportsAcpSteeringAttachments()))
 			return SendNativeAcpSteer(app, *session, *chat, session->queued_user_prompts[index], error_out, static_cast<int>(index));
 		const std::deque<AcpQueuedUserPromptState> previous_queue = session->queued_user_prompts;
 		AcpQueuedUserPromptState prompt = session->queued_user_prompts[index];
