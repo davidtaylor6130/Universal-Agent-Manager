@@ -5044,9 +5044,9 @@ bool QueueGoalInternalPrompt(AppState& app, AcpSessionState& session, ChatSessio
 	session.queued_prompt = prompt;
 	session.goal_turn_kind = review_turn ? std::string(kGoalTurnKindReview) : std::string(kGoalTurnKindWorkerContinuation);
 	session.goal_turn_model_id = uam::strings::Trim(model_id);
-	// Continuing the same private reviewer (including its one JSON repair) retains its identity.
-	if (fresh_session)
-		session.goal_internal_session = review_turn || !ProviderRuntimeRegistry::ResolveById(chat.provider_id).AcpGoalWorkersResumeConversation();
+	// Continuing the same private reviewer (including its one JSON repair) retains its identity. Workers resume the
+	// chat's native conversation, so every continuation keeps the objective and its earlier turns (#1235).
+	if (fresh_session) session.goal_internal_session = review_turn;
 	session.goal_review_turn = review_turn;
 	// A decision starts when its review is requested; HandleGoalReviewCompletion restores the first request for a repair.
 	session.goal_review_decision = {};

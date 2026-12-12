@@ -1020,6 +1020,36 @@ UAM_TEST(GoalServiceMaintainsOnlyOneActiveGoalPerChat)
 	UAM_ASSERT_EQ(app.chats.front().goals.front().reviewer_model_id, std::string("reviewer-chat"));
 }
 
+#if UAM_ENABLE_RUNTIME_CLAUDE_CLI && UAM_ENABLE_RUNTIME_OPENCODE_CLI
+UAM_TEST(GoalReviewerDefaultsToTheProviderCheapModelUnlessTheUserChoseOne)
+{
+	uam::AppState app;
+	ChatSession chat = ChatDomainService().CreateNewChat("", uam::provider_ids::kClaudeCli);
+	chat.id = "chat-cheap-reviewer";
+	chat.model_id = "opus";
+	app.chats.push_back(chat);
+	std::string goal_id;
+
+	// No chat or provider reviewer choice: reviews run on the provider's cheap model, not the worker model (#1235).
+	UAM_ASSERT(uam::GoalService::CreateGoal(app, chat.id, "Cheap review.", 0, &goal_id));
+	UAM_ASSERT_EQ(app.chats.front().goals.back().reviewer_model_id, std::string("haiku"));
+	// An explicit provider default and an explicit chat choice still win, in that order.
+	app.settings.provider_chat_defaults[uam::provider_ids::kClaudeCli].reviewer_model_id = "sonnet";
+	UAM_ASSERT(uam::GoalService::CreateGoal(app, chat.id, "Default review.", 0, &goal_id));
+	UAM_ASSERT_EQ(app.chats.front().goals.back().reviewer_model_id, std::string("sonnet"));
+	app.chats.front().reviewer_model_id = "opus";
+	UAM_ASSERT(uam::GoalService::CreateGoal(app, chat.id, "Chosen review.", 0, &goal_id));
+	UAM_ASSERT_EQ(app.chats.front().goals.back().reviewer_model_id, std::string("opus"));
+	// Architect + worker chats (often local models) keep their worker model; a provider with no cheap model does too.
+	UAM_ASSERT_EQ(uam::GoalService::DefaultReviewerModelId(app.chats.front(), "opus"), std::string("haiku"));
+	app.chats.front().small_model_mode = true;
+	UAM_ASSERT_EQ(uam::GoalService::DefaultReviewerModelId(app.chats.front(), "opus"), std::string("opus"));
+	app.chats.front().small_model_mode = false;
+	app.chats.front().provider_id = uam::provider_ids::kOpenCodeCli;
+	UAM_ASSERT_EQ(uam::GoalService::DefaultReviewerModelId(app.chats.front(), "big-model"), std::string("big-model"));
+}
+#endif
+
 UAM_TEST(GoalMutationsRequireTheOwningChatEvenForDuplicateLegacyIds)
 {
 	uam::AppState app;
@@ -1852,7 +1882,7 @@ UAM_TEST(AcpResumeGoalPersistsActiveStateBeforeQueueingWork)
 	UAM_ASSERT_EQ(raw_session->turn_serial, 5);
 	UAM_ASSERT_EQ(raw_session->goal_turn_kind, std::string("worker_continuation"));
 	UAM_ASSERT_EQ(raw_session->goal_turn_model_id, std::string("fast-worker"));
-	UAM_ASSERT(raw_session->goal_internal_session);
+	UAM_ASSERT(!raw_session->goal_internal_session);
 	UAM_ASSERT_EQ(app.chats.front().goals.front().worker_model_id, std::string("fast-worker"));
 	UAM_ASSERT_EQ(app.chats.front().goals.front().reviewer_model_id, std::string("smart-reviewer"));
 	UAM_ASSERT(!raw_session->goal_resume_suppressed);
@@ -2034,7 +2064,7 @@ UAM_TEST(AcpAutomaticResumeDoesNotInventNativeGoalAuthorization)
 	UAM_ASSERT(raw_session->processing);
 }
 
-UAM_TEST(AcpGoalIterationsUsePrivateContextsInOwnerChat)
+UAM_TEST(AcpGoalWorkersResumeOwnerConversationWhileReviewsStayPrivate)
 {
 	TempDir temp("uam-goal-private-contexts");
 	ScopedEnvVar scoped_path("PATH", InstallSilentGoalProviderShims(temp));
@@ -2058,7 +2088,8 @@ UAM_TEST(AcpGoalIterationsUsePrivateContextsInOwnerChat)
 	UAM_ASSERT_EQ(app.chats.front().native_session_id, std::string("root-native-session"));
 	uam::AcpSessionState* session = FindTestAcpSession(app, root.id);
 	UAM_ASSERT(session != nullptr);
-	UAM_ASSERT(session->goal_internal_session);
+	UAM_ASSERT(!session->goal_internal_session);
+	UAM_ASSERT_EQ(session->session_id, std::string("root-native-session"));
 	UAM_ASSERT_EQ(session->goal_turn_kind, std::string("worker_continuation"));
 	session->session_ready = true;
 	session->processing = true;
@@ -2093,7 +2124,9 @@ UAM_TEST(AcpGoalIterationsUsePrivateContextsInOwnerChat)
 	UAM_ASSERT_EQ(app.chats.front().messages.size(), static_cast<std::size_t>(2));
 	UAM_ASSERT_EQ(app.chats.front().messages.back().role, MessageRole::Assistant);
 	UAM_ASSERT_EQ(app.chats.front().goals.front().loop_count, 1);
-	UAM_ASSERT(session->goal_internal_session);
+	UAM_ASSERT(!session->goal_internal_session);
+	// The worker resumes the chat's own conversation instead of starting cold (#1235).
+	UAM_ASSERT_EQ(session->session_id, std::string("root-native-session"));
 	UAM_ASSERT_EQ(session->goal_turn_kind, std::string("worker_continuation"));
 	UAM_ASSERT_EQ(session->queued_prompt, std::string("Implement the final bounded step."));
 	(void)uam::StopAcpSession(app, root.id);
@@ -3060,7 +3093,7 @@ UAM_TEST(AcpGoalReviewTurnQueuesWorkerContinuationWithoutReviewingReviewOutput)
 	UAM_ASSERT_EQ(raw_session->goal_turn_kind, std::string("worker_continuation"));
 	UAM_ASSERT(!raw_session->goal_review_turn);
 	UAM_ASSERT(!raw_session->goal_review_scheduled);
-	UAM_ASSERT(raw_session->goal_internal_session);
+	UAM_ASSERT(!raw_session->goal_internal_session);
 	UAM_ASSERT_EQ(raw_session->queued_prompt, std::string("Apply the runtime guard."));
 	UAM_ASSERT_EQ(app.chats.front().goals.front().last_next_prompt, std::string("Apply the runtime guard."));
 	UAM_ASSERT_EQ(app.chats.front().goals.front().same_next_prompt_count, 1);
@@ -3230,7 +3263,7 @@ UAM_TEST(AcpGoalReviewContinuationHonorsConfiguredLoopCap)
 		{
 			UAM_ASSERT_EQ(app.chats.front().goals.front().status, GoalStatus::Active);
 			UAM_ASSERT_EQ(raw_session->goal_turn_kind, std::string("worker_continuation"));
-			UAM_ASSERT(raw_session->goal_internal_session);
+			UAM_ASSERT(!raw_session->goal_internal_session);
 			if (blocker_kind.empty())
 			{
 				UAM_ASSERT_EQ(raw_session->queued_prompt, std::string("Continue the implementation."));
@@ -3515,7 +3548,7 @@ UAM_TEST(AcpGoalWatchdogResumesStalledLoopAndBlocksAfterRepeatedResumes)
 	UAM_ASSERT(uam::ResumeStalledGoalLoopForTests(app, *raw_session, app.chats.front(), 100.0));
 	UAM_ASSERT(!raw_session->queued_prompt.empty());
 	UAM_ASSERT_EQ(raw_session->goal_turn_kind, std::string("worker_continuation"));
-	UAM_ASSERT(raw_session->goal_internal_session);
+	UAM_ASSERT(!raw_session->goal_internal_session);
 	UAM_ASSERT_EQ(app.chats.front().goals.front().unreviewed_resume_count, 1);
 	UAM_ASSERT_EQ(app.chats.front().goals.front().status, GoalStatus::Active);
 	UAM_ASSERT_EQ(app.chats.size(), static_cast<std::size_t>(1));
