@@ -1691,6 +1691,13 @@ int main(int argc, char** argv)
 		for (const TestCase& test : Registry()) std::cout << test.name << '\n';
 		return 0;
 	}
+	// Fixture children that own a RunnerState (remote runner bridges) are killed mid-request by RunnerClient::Disconnect,
+	// so their spool folders outlive them (#751). A real runner reclaims ownerless spools when it starts; the test
+	// program does the same when it finishes. Live spools keep their owner lock and stay.
+	struct ReclaimKilledFixtureSpools
+	{
+		~ReclaimKilledFixtureSpools() { uam::remote::RunnerState().RemoveOrphanedSpools(); }
+	} reclaim_killed_fixture_spools;
 	int executed = 0;
 	const bool report_timing = uam::env::GetNonEmptyString("UAM_TEST_TIMINGS").has_value();
 	const std::string test_filter =

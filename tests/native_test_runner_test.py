@@ -24,6 +24,12 @@ class NativeRunnerTests(unittest.TestCase):
         environment = patch.dict(os.environ, kept, clear=True)
         environment.start()
         self.addCleanup(environment.stop)
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.temp = Path(temp.name)
+        folders = patch.object(runner, 'leak_folders', return_value=[self.temp])
+        folders.start()
+        self.addCleanup(folders.stop)
 
     def exercise(self, mode='pass', requested=()):
         names = [f'Case{index}' for index in range(75)]
@@ -35,6 +41,8 @@ class NativeRunnerTests(unittest.TestCase):
             calls.extend(batch)
             if mode == 'crash':
                 return subprocess.CompletedProcess(command, 1, '')
+            if mode in runner.LEAK_PREFIXES:
+                (self.temp / f'{mode}{batch[0]}').mkdir()
             if mode == 'missing':
                 batch = batch[:-1]
             if mode == 'duplicate':
@@ -44,7 +52,7 @@ class NativeRunnerTests(unittest.TestCase):
         with patch.object(runner.subprocess, 'run', side_effect=execute), contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
             result = runner.run_tests(Path('/fixture'), 2, requested)
         if not requested:
-            expected = 75 if mode == 'pass' else 0 if mode == 'crash' else 72
+            expected = 75 if mode == 'pass' or mode in runner.LEAK_PREFIXES else 0 if mode == 'crash' else 72
             self.assertIn(f'Verified {expected}/75 native cases', output.getvalue())
         return result, calls, names
 
@@ -107,6 +115,13 @@ class NativeRunnerTests(unittest.TestCase):
         for names in [['Unknown'], ['Case3', 'Case3']]:
             with self.assertRaises(ValueError):
                 self.exercise(requested=names)
+
+    def test_new_temp_leftovers_fail_the_run(self):
+        (self.temp / 'uam-runner-spool-before').mkdir()
+        self.assertEqual(self.exercise()[0], 0)
+        for prefix in runner.LEAK_PREFIXES:
+            with self.subTest(prefix=prefix):
+                self.assertEqual(self.exercise(prefix)[0], 1)
 
     def test_retry_failed_once_reruns_only_failed_cases(self):
         attempts = {}
