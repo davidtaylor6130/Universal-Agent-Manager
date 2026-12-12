@@ -4,6 +4,7 @@
 #include "app/agent_run_scheduler.h"
 #include "common/chat/chat_repository.h"
 #include "common/config/provider_chat_defaults.h"
+#include "common/provider/provider_runtime.h"
 #include "common/runtime/acp/acp_model_json.h"
 #include "common/utils/range_utils.h"
 #include "common/platform/platform_services.h"
@@ -201,7 +202,7 @@ bool GoalService::CreateGoal(AppState& app, const std::string& chat_id, const st
 	goal.worker_model_id = uam::strings::Trim(chat->model_id);
 	const ProviderChatDefaults defaults = uam::provider_chat_defaults::ForProvider(app.settings, chat->provider_id, chat->execution_host_id);
 	goal.reviewer_model_id = goal.execution_owner == "uam"
-	                             ? uam::strings::NonEmptyOrFallback(chat->reviewer_model_id, uam::strings::NonEmptyOrFallback(defaults.reviewer_model_id, goal.worker_model_id))
+	                             ? uam::strings::NonEmptyOrFallback(chat->reviewer_model_id, uam::strings::NonEmptyOrFallback(defaults.reviewer_model_id, DefaultReviewerModelId(*chat, goal.worker_model_id)))
 	                             : "";
 	goal.creator = creator == "model" ? "model" : "user";
 	goal.creator_provider_id = goal.creator == "model" ? uam::strings::Trim(creator_provider_id) : "";
@@ -243,6 +244,12 @@ std::string GoalService::ReviewerModelId(const ChatSession& chat, const Goal& go
 			return chat.model_id;
 	}
 	return model;
+}
+
+std::string GoalService::DefaultReviewerModelId(const ChatSession& chat, const std::string& worker_model_id)
+{
+	if (chat.small_model_mode) return worker_model_id;
+	return uam::strings::NonEmptyOrFallback(std::string(ProviderRuntimeRegistry::ResolveById(chat.provider_id).DefaultTextWorkerModel()), worker_model_id);
 }
 
 std::size_t GoalService::PauseActiveGoalsAfterRestart(AppState& app, std::size_t* failed_out)

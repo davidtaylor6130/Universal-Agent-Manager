@@ -394,7 +394,7 @@ bool ResumeGoal(AppState& app, const std::string& chat_id, const std::string& go
 			    chat->reviewer_model_id,
 			    uam::strings::NonEmptyOrFallback(defaults.reviewer_model_id,
 			                                     uam::strings::NonEmptyOrFallback(goal->reviewer_model_id,
-			                                                                      goal->worker_model_id)));
+			                                                                      GoalService::DefaultReviewerModelId(*chat, goal->worker_model_id))));
 		}
 		if (!GoalService::SetActiveGoal(app, chat_id, goal_id, nullptr, nullptr, stage == GoalResumeStage::PrepareOnly))
 		{

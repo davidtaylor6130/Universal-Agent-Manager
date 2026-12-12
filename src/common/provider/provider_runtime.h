@@ -542,11 +542,6 @@ class IProviderRuntime
 	{
 		return true;
 	}
-	/// UAM workers may retain the chat's native conversation while reviewers stay isolated.
-	virtual bool AcpGoalWorkersResumeConversation() const
-	{
-		return false;
-	}
 	/// The adapter accounts observed goal usage instead of shared text estimates.
 	virtual bool AcpAccountsGoalUsage() const
 	{

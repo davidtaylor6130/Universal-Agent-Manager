@@ -31,10 +31,6 @@ class AntigravityCliProviderRuntime final : public IProviderRuntime
 	bool OnAcpHandleMessage(uam::AppState&, uam::AcpSessionState&, ChatSession&, const nlohmann::json&, const CefRefPtr<CefBrowser>&) const override;
 	std::string OnAcpValidateResumeId(const ChatSession&) const override;
 	bool OnAcpValidateGoalResume(const ChatSession&, const Goal&, const AppSettings&, bool, std::string&) const override;
-	bool AcpGoalWorkersResumeConversation() const override
-	{
-		return true;
-	}
 	bool AcpAccountsGoalUsage() const override
 	{
 		return true;

@@ -58,6 +58,9 @@ class GoalService
 	/// <summary>The goal's reviewer model (provider "Goal reviewer model"), else the chat model; a model the session
 	/// does not offer falls back to the chat model rather than failing the review.</summary>
 	static std::string ReviewerModelId(const ChatSession& chat, const Goal& goal, const AcpSessionState* session = nullptr);
+	/// <summary>The reviewer model a goal captures when neither the chat nor the provider default names one: the provider's
+	/// cheap side-worker model, else the worker model. Small-model chats keep the worker model.</summary>
+	static std::string DefaultReviewerModelId(const ChatSession& chat, const std::string& worker_model_id);
 	static std::size_t PauseActiveGoalsAfterRestart(AppState& app,
 	                                                std::size_t* failed_out = nullptr);
 	static bool CancelGoalWork(AppState& app, const std::string& chat_id,
