@@ -491,12 +491,12 @@ UAM_TEST(ManualCompactionRejectsUnavailableBusyRemoteAndUnsupportedSessions)
 #if UAM_ENABLE_RUNTIME_CODEX_CLI
 	app.chats.front().execution_host_id = "remote";
 	UAM_ASSERT(!uam::CompactAcpSession(app, chat.id, &error));
-	UAM_ASSERT(error.find("protocol 3") != std::string::npos);
+	UAM_ASSERT(error.find("up-to-date SSH helper") != std::string::npos);
 	app.chats.front().execution_host_id = "local";
 #endif
 	session.provider_id = "gemini-cli";
 	UAM_ASSERT(!uam::CompactAcpSession(app, chat.id, &error));
-	UAM_ASSERT(error.find("does not support") != std::string::npos);
+	UAM_ASSERT(error.find("can't compact") != std::string::npos);
 	UAM_ASSERT(!session.manual_compaction_pending);
 	UAM_ASSERT(app.chats.front().messages.empty());
 }
@@ -1183,12 +1183,12 @@ UAM_TEST(UamControlCapabilityBoundsGoalAuthorityReplayRateCancellationAndRestart
 	{
 		const std::string name = tool.value("name", "");
 		const bool read_only = name == "agent_list" || name == "agent_status" || name == "agent_wait" || name == "skill_list" ||
-		    name == "skill_read" || name == "goal_get" || name == "user_question" || name == "usage_report" ||
+		    name == "skill_read" || name == "goal_get" || name == "user_question" || name == "notify" || name == "usage_report" ||
 		    name == "worktree_status" || name == "memory_search" || name == "html_view_preview" || name == "html_view_publish";
 		UAM_ASSERT_EQ(tool.contains("annotations") && tool["annotations"].value("readOnlyHint", false), read_only);
 		hinted += read_only ? 1 : 0;
 	}
-	UAM_ASSERT_EQ(hinted, std::size_t{12});
+	UAM_ASSERT_EQ(hinted, std::size_t{13});
 	const nlohmann::json read_only_goal = call(capability, "policy-read", "goal_get");
 	UAM_ASSERT(read_only_goal.value("ok", false));
 	UAM_ASSERT(!read_only_goal["result"].value("mutationToolsEnabled", true));
@@ -1465,7 +1465,8 @@ UAM_TEST(UamControlComputerUseRequiresVisibleGuiApproval)
 	    {{"requestId", "remote-computer-use"}, {"method", "computer_use_request"},
      {"arguments", {{"reason", "Remote must be rejected."}}}}, now);
 	UAM_ASSERT(!remote_rejected.value("ok", true));
-	UAM_ASSERT(remote_rejected.value("error", "").find("unavailable") != std::string::npos);
+	// SSH chats are never offered Computer Use, so the manager refuses it before evaluating the request.
+	UAM_ASSERT_EQ(remote_rejected.value("error", ""), std::string("This UAM tool is not available in this session."));
 	UAM_ASSERT(!remote_app.chats.front().computer_use_enabled);
 
 	uam::UamControlService::Shutdown(remote_app);
@@ -1595,6 +1596,84 @@ UAM_TEST(UamControlGoalApprovalAndChildComputerUseScope)
 	uam::UamControlService::Shutdown(app);
 }
 
+UAM_TEST(UamControlRefusesGoalCreationFromManagedSubagents)
+{
+	TempDir temp("uam-control-subagent-goal");
+	uam::AppState app;
+	app.data_root = temp.root;
+	ChatSession root = ChatDomainService().CreateNewChat("", "opencode-cli");
+	root.id = "chat-subagent-goal-root";
+	root.uam_control_enabled = true;
+	root.execution_host_id = "local";
+	const std::string root_id = root.id;
+	app.chats.push_back(std::move(root));
+	ChatSession child = ChatDomainService().CreateNewChat("", "opencode-cli");
+	child.id = "chat-subagent-goal-child";
+	child.uam_control_enabled = true;
+	child.execution_host_id = "local";
+	child.agent_run_id = "subagent-goal-run";
+	app.chats.push_back(std::move(child));
+	AgentRun run;
+	run.id = "subagent-goal-run";
+	run.root_chat_id = root_id;
+	run.transcript_chat_id = "chat-subagent-goal-child";
+	run.status = "running";
+	app.agent_runs.push_back(std::move(run));
+	auto session = std::make_unique<uam::AcpSessionState>();
+	session->chat_id = "chat-subagent-goal-child";
+	session->provider_id = "opencode-cli";
+	session->running = session->processing = true;
+	session->turn_serial = 1;
+	// A write agent, so only the subagent rule can refuse it.
+	session->active_uam_agent_workspace_access = "write";
+	uam::AcpSessionState& raw = *session;
+	app.acp_sessions.push_back(std::move(session));
+	std::string error;
+	UAM_ASSERT(uam::UamControlService::Initialize(app, &error));
+	nlohmann::json setup{{"params", {{"mcpServers", nlohmann::json::array()}}}};
+	UAM_ASSERT(uam::UamControlService::AppendSessionMcpServer(app, raw, app.chats.back(), "session/new", setup, &error));
+	uam::UamControlCapability& capability = app.uam_control_capabilities.back();
+	// The capability acts on the root chat, which is why a subagent goal would land on the parent.
+	UAM_ASSERT_EQ(capability.chat_id, root_id);
+	UAM_ASSERT(uam::UamControlService::HiddenToolsForTests(setup["params"]["mcpServers"].back()).find("goal_create") != std::string::npos);
+	const std::string capability_id = capability.id;
+	const int64_t now = uam::time::SystemEpochMillisecondsNow();
+	const auto find_capability = [&]() -> uam::UamControlCapability&
+	{ return *std::ranges::find(app.uam_control_capabilities, capability_id, &uam::UamControlCapability::id); };
+	const auto call = [&](const std::string& id, const std::string& method, nlohmann::json arguments)
+	{ return uam::UamControlService::HandleRequestForTests(app, capability_id, {{"requestId", id}, {"method", method}, {"arguments", std::move(arguments)}}, now); };
+
+	// Refused before an approval card is shown, and refused in YOLO, where it would otherwise run at once. The session
+	// does not list goal_create, so the manager refuses it as a hidden tool before the subagent rule is reached.
+	for (const std::string tier : {"off", "yolo"})
+	{
+		app.chats.front().command_safety_tier = tier;
+		const nlohmann::json refused = call("subagent-goal-" + tier, "goal_create", {{"objective", "Drive the parent."}, {"idempotencyKey", "subagent-" + tier}});
+		UAM_ASSERT(!refused.value("ok", true) && !refused.value("pendingApproval", false));
+		UAM_ASSERT_EQ(refused.value("error", ""), std::string("This UAM tool is not available in this session."));
+		UAM_ASSERT(!uam::UamControlService::PendingApprovalForChat(app, root_id).has_value());
+		UAM_ASSERT(app.chats.front().goals.empty());
+		const nlohmann::json goal = call("subagent-goal-get-" + tier, "goal_get", nlohmann::json::object());
+		UAM_ASSERT(!goal["result"].value("agentGoalManagementEnabled", true));
+		UAM_ASSERT_EQ(goal["result"].value("goalCreationPolicy", ""), std::string("disabled"));
+	}
+
+	// An approval queued before this rule cannot create the goal either: Allow answers the agent with the refusal.
+	app.chats.front().command_safety_tier = "off";
+	find_capability().pending_approval =
+	    uam::UamControlCapability::PendingApproval{.request_id = "queued-subagent-goal", .method = "goal_create", .objective = "Drive the parent.", .idempotency_key = "queued-subagent-goal"};
+	const std::optional<uam::AcpPendingUserInputState> question = uam::UamControlService::PendingApprovalForChat(app, root_id);
+	UAM_ASSERT(question.has_value());
+	UAM_ASSERT(uam::UamControlService::ResolveApproval(app, root_id, question->request_id_json, {{"goalCreate", {"Allow"}}}, &error));
+	UAM_ASSERT(app.chats.front().goals.empty());
+	UAM_ASSERT(uam::GoalService::FindActiveGoal(app, root_id) == nullptr);
+	std::string response;
+	UAM_ASSERT(uam::io::TryReadTextFile(find_capability().directory / "responses" / "queued-subagent-goal.json", response));
+	UAM_ASSERT_EQ(nlohmann::json::parse(response).value("error", ""), std::string("Managed subagents cannot create goals."));
+
+	uam::UamControlService::Shutdown(app);
+}
+
 UAM_TEST(UamControlListsOnlyToolsTheSessionCanUse)
 {
 	TempDir temp("uam-control-tool-gating");
@@ -1632,7 +1711,7 @@ UAM_TEST(UamControlListsOnlyToolsTheSessionCanUse)
 
 	// A local root build chat keeps every tool.
 	UAM_ASSERT_EQ(hidden_for(raw), std::string(UAM_ENABLE_COMPUTER_USE ? "" : "computer_use_request"));
-	UAM_ASSERT_EQ(uam::UamControlService::ToolDefinitionsForTests("").size(), std::size_t{20});
+	UAM_ASSERT_EQ(uam::UamControlService::ToolDefinitionsForTests("").size(), std::size_t{22});
 
 	// A chat started by another chat cannot start chats, so chat_create is not offered.
 	app.chats.front().created_by_chat_id = "creator";
@@ -1707,12 +1786,13 @@ UAM_TEST(UamControlListsOnlyToolsTheSessionCanUse)
 	UAM_ASSERT_EQ(refused["error"]["message"].get<std::string>(), std::string("This UAM tool is not available in this session."));
 	UAM_ASSERT(fs::is_empty(app.uam_control_capabilities.back().directory / "requests"));
 	raw.goal_review_turn = false;
-	UAM_ASSERT_EQ(uam::UamControlService::ToolDefinitionsForTests(hidden_for(raw)).size(), std::size_t{UAM_ENABLE_COMPUTER_USE ? 20 : 19});
+	UAM_ASSERT_EQ(uam::UamControlService::ToolDefinitionsForTests(hidden_for(raw)).size(), std::size_t{UAM_ENABLE_COMPUTER_USE ? 22 : 21});
 
-	// A temporary side chat cannot watch pull requests, so it is not offered the watch tools.
+	// A temporary side chat cannot watch pull requests, schedule follow-ups or notify, so it is not offered those tools.
 	app.chats.front().temporary_parent_chat_id = "parent";
 	hidden = hidden_for(raw);
 	UAM_ASSERT(hidden.find("pr_watch") != std::string::npos && hidden.find("pr_unwatch") != std::string::npos);
+	UAM_ASSERT(hidden.find("schedule") != std::string::npos && hidden.find("notify") != std::string::npos);
 	UAM_ASSERT(hidden.find("secret_request") != std::string::npos);
 	app.chats.front().temporary_parent_chat_id.clear();
 
@@ -1733,6 +1813,147 @@ UAM_TEST(UamControlListsOnlyToolsTheSessionCanUse)
 		UAM_ASSERT(!uam::ranges::Contains(cli_tools, name));
 	UAM_ASSERT(uam::ranges::Contains(cli_tools, "user_question"));
 	uam::UamControlService::Shutdown(app);
+}
+
+UAM_TEST(UamControlManagerRefusesToolsTheSessionWasNotOffered)
+{
+	TempDir temp("uam-control-manager-hidden-tools");
+	uam::AppState app;
+	app.data_root = temp.root;
+	ChatSession root = ChatDomainService().CreateNewChat("", "opencode-cli");
+	root.id = "chat-manager-hidden-tools";
+	root.uam_control_enabled = true;
+	root.execution_host_id = "local";
+	root.approval_mode = "default";
+	app.chats.push_back(std::move(root));
+	auto session = std::make_unique<uam::AcpSessionState>();
+	session->chat_id = app.chats.front().id;
+	session->provider_id = "opencode-cli";
+	session->running = true;
+	session->active_uam_agent_workspace_access = "write";
+	uam::AcpSessionState& raw = *session;
+	app.acp_sessions.push_back(std::move(session));
+	std::string error;
+	UAM_ASSERT(uam::UamControlService::Initialize(app, &error));
+	const int64_t now = uam::time::SystemEpochMillisecondsNow();
+	const std::string refusal = "This UAM tool is not available in this session.";
+	const auto call = [&](const std::string& capability, const std::string& id, const std::string& method, nlohmann::json arguments)
+	{
+		return uam::UamControlService::HandleRequestForTests(app, capability, {{"requestId", id}, {"method", method}, {"arguments", std::move(arguments)}}, now);
+	};
+	const nlohmann::json html = {{"title", "Check"}, {"html", "<!doctype html><title>x</title><p>x</p>"}};
+	const auto issue = [&]()
+	{
+		nlohmann::json setup{{"params", {{"mcpServers", nlohmann::json::array()}}}};
+		UAM_ASSERT(uam::UamControlService::AppendSessionMcpServer(app, raw, app.chats.front(), "session/new", setup, &error));
+		return raw.uam_control_capability_id;
+	};
+
+	// A goal reviewer is offered no tools. Requests that bypass its tool server (for example signed with its key)
+	// are refused by the manager too, including tools the read-only ceiling alone would have let through.
+	raw.goal_review_turn = true;
+	const std::string reviewer = issue();
+	UAM_ASSERT_EQ(call(reviewer, "reviewer-delegate", "agent_delegate", {{"agentId", "plan"}, {"task", "Read the workspace."}}).value("error", ""), refusal);
+	UAM_ASSERT_EQ(call(reviewer, "reviewer-question", "user_question", {{"question", "Proceed?"}}).value("error", ""), refusal);
+	UAM_ASSERT_EQ(call(reviewer, "reviewer-preview", "html_view_preview", html).value("error", ""), refusal);
+	UAM_ASSERT_EQ(call(reviewer, "reviewer-publish", "html_view_publish", html).value("error", ""), refusal);
+	UAM_ASSERT_EQ(call(reviewer, "reviewer-list", "agent_list", nlohmann::json::object()).value("error", ""), refusal);
+	UAM_ASSERT(app.agent_runs.empty());
+	UAM_ASSERT(!uam::UamControlService::PendingApprovalForChat(app, app.chats.front().id).has_value());
+	// Transport receipts are not tools and still reach the manager.
+	UAM_ASSERT(call(reviewer, "reviewer-initialized", "_mcp_initialized", {{"connectionId", "reviewer-connection"}}).value("ok", false));
+	// The list is fixed at launch: the review turn settling does not restore tools to the same capability.
+	raw.goal_review_turn = false;
+	UAM_ASSERT_EQ(call(reviewer, "reviewer-after", "html_view_preview", html).value("error", ""), refusal);
+
+	// The worker's next session is offered its tools again and the manager serves them.
+	const std::string worker = issue();
+	UAM_ASSERT(worker != reviewer);
+	UAM_ASSERT(call(worker, "worker-preview", "html_view_preview", html).value("ok", false));
+	UAM_ASSERT(call(worker, "worker-question", "user_question", {{"question", "Proceed?"}}).value("pendingApproval", false));
+
+	// A read-only agent is not offered goal_create, so the manager refuses it as unavailable rather than evaluating it.
+	raw.active_uam_agent_workspace_access = "read";
+	const std::string read_only = issue();
+	UAM_ASSERT_EQ(call(read_only, "read-goal", "goal_create", {{"objective", "Change files"}, {"idempotencyKey", "read-goal"}}).value("error", ""), refusal);
+	raw.active_uam_agent_workspace_access = "write";
+
+	// CLI View hides the HTML view and wait tools; the manager refuses them for that terminal's capability.
+	app.cli_terminals.push_back(std::make_unique<uam::CliTerminalState>());
+	uam::CliTerminalState& terminal = *app.cli_terminals.back();
+	nlohmann::json server;
+	UAM_ASSERT(uam::UamControlService::PrepareTerminalMcpServer(app, terminal, app.chats.front(), server, error));
+	terminal.running = true;
+	const std::string cli = terminal.uam_control_session->uam_control_capability_id;
+	UAM_ASSERT_EQ(call(cli, "cli-preview", "html_view_preview", html).value("error", ""), refusal);
+	UAM_ASSERT_EQ(call(cli, "cli-wait", "agent_wait", {{"runId", "run-1"}}).value("error", ""), refusal);
+	UAM_ASSERT(call(cli, "cli-skills", "skill_list", nlohmann::json::object()).value("ok", false));
+	uam::UamControlService::Shutdown(app);
+}
+
+UAM_TEST(UamControlToolServerSignsWithTheProviderEnvironmentKeyWhenTheReferenceIsNotExpanded)
+{
+	TempDir temp("uam-control-launch-key");
+	uam::AppState app;
+	app.data_root = temp.root;
+	ChatSession root = ChatDomainService().CreateNewChat("", "opencode-cli");
+	root.id = "chat-launch-key";
+	root.uam_control_enabled = true;
+	root.execution_host_id = "local";
+	app.chats.push_back(std::move(root));
+	auto session = std::make_unique<uam::AcpSessionState>();
+	session->chat_id = app.chats.front().id;
+	session->provider_id = "opencode-cli";
+	session->running = true;
+	session->active_uam_agent_workspace_access = "write";
+	uam::AcpSessionState& raw = *session;
+	app.acp_sessions.push_back(std::move(session));
+	std::string error;
+	UAM_ASSERT(uam::UamControlService::Initialize(app, &error));
+	struct ShutdownManager
+	{
+		uam::AppState& app;
+		~ShutdownManager() { uam::UamControlService::Shutdown(app); }
+	} shutdown{app};
+	nlohmann::json setup{{"params", {{"mcpServers", nlohmann::json::array()}}}};
+	UAM_ASSERT(uam::UamControlService::AppendSessionMcpServer(app, raw, app.chats.front(), "session/new", setup, &error));
+	// What a provider that passes its environment through, but does not expand the configuration's reference, starts.
+	std::vector<std::pair<std::string, std::string>> environment;
+	for (const auto& entry : setup["params"]["mcpServers"].back()["env"])
+		environment.emplace_back(entry.value("name", ""), entry.value("name", "") == "UAM_CONTROL_REQUEST_KEY" ? std::string("${UAM_CONTROL_LAUNCH_KEY}") : entry.value("value", ""));
+	environment.emplace_back("UAM_CONTROL_LAUNCH_KEY", app.uam_control_capabilities.back().request_key);
+	auto& process_service = PlatformServicesFactory::Instance().process_service;
+	uam::platform::StdioProcessPlatformFields process;
+	UAM_ASSERT(process_service.StartStdioProcess(process, temp.root,
+	    {process_service.ResolveCurrentExecutablePath().string(), "--uam-test-control-mcp"}, &error, environment));
+	struct StopServer
+	{
+		uam::platform::StdioProcessPlatformFields& process;
+		~StopServer()
+		{
+			auto& service = PlatformServicesFactory::Instance().process_service;
+			service.StopStdioProcess(process, true);
+			service.CloseStdioProcessHandles(process);
+		}
+	} stop_server{process};
+	const std::string input = nlohmann::json{{"jsonrpc", "2.0"}, {"id", 1}, {"method", "tools/call"},
+	                                         {"params", {{"name", "goal_get"}, {"arguments", nlohmann::json::object()}}}}.dump() + "\n";
+	UAM_ASSERT(process_service.WriteToStdioProcess(process, input.data(), input.size(), &error));
+	std::string output;
+	char buffer[4096];
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+	while (output.find('\n') == std::string::npos && std::chrono::steady_clock::now() < deadline)
+	{
+		(void)uam::UamControlService::ProcessPendingRequests(app);
+		const auto read = process_service.ReadStdioProcessStdout(process, buffer, sizeof(buffer), &error);
+		if (read > 0) output.append(buffer, static_cast<std::size_t>(read));
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	}
+	UAM_ASSERT(output.find('\n') != std::string::npos);
+	const nlohmann::json reply = nlohmann::json::parse(output.substr(0, output.find('\n')));
+	// A literal reference used as the key would be refused as unsigned; the inherited key is accepted.
+	UAM_ASSERT_EQ(reply["result"]["isError"], nlohmann::json(false));
+	UAM_ASSERT(nlohmann::json::parse(reply["result"]["content"][0]["text"].get<std::string>()).contains("goal"));
 }
 
 UAM_TEST(UamControlUsageReportCoversOnlyTheCallingChatAndKeepsMoneyOut)
@@ -2575,6 +2796,7 @@ UAM_TEST(GlobalAgentEditorSavesValidDefinitionsAndRejectsInvalidOnes)
 UAM_TEST(ProviderMarkdownAgentImportIsProviderNeutralAndNeverSilentlyDropsSecurity)
 {
 	TempDir temp("uam-provider-agent-import");
+	ScopedEnvVar isolated_config("XDG_CONFIG_HOME", (temp.root / "xdg").string());
 	const fs::path sources = temp.root / "native";
 	fs::create_directories(sources);
 	const fs::path opencode = sources / "reviewer.md";
@@ -2607,30 +2829,47 @@ UAM_TEST(ProviderMarkdownAgentImportIsProviderNeutralAndNeverSilentlyDropsSecuri
 	UAM_ASSERT(imported.markdown_snapshot.find("opencode") == std::string::npos);
 	UAM_ASSERT_EQ(uam::io::ReadTextFile(opencode), opencode_text);
 
-	const std::vector<std::pair<std::string, std::string>> unsafe = {
-	    {uam::provider_ids::kOpenCodeCli,
-	     "---\ndescription: Restricted\nmode: subagent\npermission:\n  edit:\n    '*': deny\n---\nReview.\n"},
-	    {uam::provider_ids::kCopilotCli,
-	     "---\nname: copilot-reviewer\ndescription: Restricted\ntools: [read]\n---\nReview.\n"},
-	    {uam::provider_ids::kGeminiCli,
-	     "---\nname: gemini-reviewer\ndescription: Restricted\nkind: local\nmax_turns: 4\ntimeout_mins: 2\n---\nReview.\n"},
-	    {uam::provider_ids::kClaudeCli,
-	     "---\nname: claude-reviewer\ndescription: Restricted\ndisallowedTools: [Edit]\n---\nReview.\n"},
+	// Fields whose loss would change what the agent may do are blocked and named.
+	const std::vector<std::tuple<std::string, std::string, std::string>> blocked_sources = {
+	    {uam::provider_ids::kOpenCodeCli, "---\ndescription: Restricted\nmode: subagent\nhooks:\n  Stop: []\n---\nReview.\n", "hooks"},
+	    {uam::provider_ids::kCopilotCli, "---\nname: copilot-reviewer\ndescription: Restricted\nhooks:\n  PreToolUse: []\n---\nReview.\n", "hooks"},
+	    {uam::provider_ids::kGeminiCli, "---\nname: gemini-reviewer\ndescription: Restricted\nkind: remote\n---\nReview.\n", "kind"},
+	    {uam::provider_ids::kClaudeCli, "---\nname: claude-reviewer\ndescription: Restricted\nisolation: worktree\n---\nReview.\n", "isolation"},
 	};
-	for (std::size_t index = 0; index < unsafe.size(); ++index)
+	for (std::size_t index = 0; index < blocked_sources.size(); ++index)
 	{
-		const fs::path source = sources / ("unsafe-" + std::to_string(index) + ".md");
-		UAM_ASSERT(uam::io::WriteTextFile(source, unsafe[index].second));
-		const auto blocked = uam::AgentDefinitionService::PreviewProviderAgentImport(unsafe[index].first, source);
+		const auto& [provider, text, field] = blocked_sources[index];
+		const fs::path source = sources / ("blocked-" + std::to_string(index) + ".md");
+		UAM_ASSERT(uam::io::WriteTextFile(source, text));
+		const auto blocked = uam::AgentDefinitionService::PreviewProviderAgentImport(provider, source);
 		UAM_ASSERT(!blocked.supported);
-		UAM_ASSERT(!blocked.security_fields.empty());
-		UAM_ASSERT(blocked.error.find("security/tool fields") != std::string::npos);
-		if (unsafe[index].first == uam::provider_ids::kGeminiCli)
-		{
-			UAM_ASSERT(std::ranges::find(blocked.security_fields, "max_turns") != blocked.security_fields.end());
-			UAM_ASSERT(std::ranges::find(blocked.security_fields, "timeout_mins") != blocked.security_fields.end());
-		}
+		UAM_ASSERT_EQ(blocked.security_fields, std::vector<std::string>{field});
+		UAM_ASSERT(blocked.error.starts_with(field + ":"));
 	}
+	// Restrictions UAM can only approximate require acknowledgment, never silent omission.
+	const std::vector<std::tuple<std::string, std::string, std::string>> acknowledged = {
+	    {uam::provider_ids::kCopilotCli, "---\nname: copilot-reviewer\ndescription: Restricted\ntools: [read]\n---\nReview.\n", "tools"},
+	    {uam::provider_ids::kGeminiCli, "---\nname: gemini-reviewer\ndescription: Restricted\nkind: local\nmax_turns: 4\ntimeout_mins: 2\n---\nReview.\n", "max_turns"},
+	    {uam::provider_ids::kClaudeCli, "---\nname: claude-reviewer\ndescription: Restricted\ndisallowedTools: [Edit]\n---\nReview.\n", "disallowedTools"},
+	};
+	for (std::size_t index = 0; index < acknowledged.size(); ++index)
+	{
+		const auto& [provider, text, field] = acknowledged[index];
+		const fs::path source = sources / ("acknowledged-" + std::to_string(index) + ".md");
+		UAM_ASSERT(uam::io::WriteTextFile(source, text));
+		const auto preview = uam::AgentDefinitionService::PreviewProviderAgentImport(provider, source);
+		UAM_ASSERT(preview.supported);
+		UAM_ASSERT(std::ranges::find(preview.ignored_fields, field) != preview.ignored_fields.end());
+		UAM_ASSERT(!preview.notes.empty());
+		uam::ProviderAgentImportRequest acknowledged_request;
+		acknowledged_request.provider_id = provider;
+		acknowledged_request.source_path = source;
+		acknowledged_request.workspace_access = "read";
+		UAM_ASSERT(!uam::AgentDefinitionService::ImportProviderAgent(temp.root / "data", {}, acknowledged_request, nullptr, &error));
+		UAM_ASSERT(error.find("acknowledge") != std::string::npos);
+	}
+	const fs::path copilot_read_only = sources / "acknowledged-0.md";
+	UAM_ASSERT_EQ(uam::AgentDefinitionService::PreviewProviderAgentImport(uam::provider_ids::kCopilotCli, copilot_read_only).max_workspace_access, std::string("read"));
 }
 
 UAM_TEST(CopilotGeminiAndClaudeAgentImportsRemainSubagentsWithExplicitUamAccess)

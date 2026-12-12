@@ -7,6 +7,7 @@
 #include "common/runtime/acp/acp_session_state_helpers.h"
 #include "common/state/app_state.h"
 #include "common/platform/async_byte_writer.h"
+#include "common/platform/child_process_priority.h"
 #include "common/provider/provider_profile.h"
 
 #include <nlohmann/json.hpp>
@@ -23,6 +24,7 @@
 #include <vector>
 
 struct SavedChatPrimaryWitness;
+struct ChatSaveFailure;
 namespace uam { struct ManagedResultPromptInput; }
 class StoppedChatLaunchStorageReceipt;
 struct StoppedChatLaunchPublicationResult;
@@ -30,6 +32,13 @@ namespace uam::platform { class PublishedFileChangeWitness; }
 
 namespace uam::acp_detail
 {
+/// <summary>
+/// The scheduling class a provider process starts at. Model discovery is background work; a sub-agent, a goal
+/// iteration transcript and an automation chat are agent work; every other chat serves its user's own turns and
+/// keeps normal priority. Fixed at launch: the process keeps its class for its lifetime.
+/// </summary>
+platform::ChildProcessClass ProviderProcessClass(const AcpSessionState& session, const ChatSession& chat);
+
 bool BeginManagedResultPrompt(AppState&, AcpSessionState&, ChatSession&,
     std::shared_ptr<const ManagedResultPromptInput>, const SavedChatPrimaryWitness&);
 
@@ -74,6 +83,8 @@ void AppendQuotedAcpLogField(std::ostringstream& out, const char* name, const st
 std::string JsonRpcIdToDiagnosticString(const nlohmann::json& id);
 nlohmann::json JsonRpcIdOrNull(const nlohmann::json& message);
 std::string FormatAcpDiagnosticLogLine(const AcpSessionState& session, const AcpDiagnosticEntryState& entry);
+/// <summary>False for a model-discovery session's routine success traffic, which stays in memory only.</summary>
+bool ShouldWriteAcpDiagnosticLogLine(const AcpSessionState& session, const AcpDiagnosticEntryState& entry);
 // clang-format off
 void AppendAcpDiagnostic(
     AcpSessionState& session,
@@ -118,6 +129,7 @@ inline constexpr std::size_t kMinAssistantReplayPrefixBytes = 32;
 inline constexpr double kAcpStaleWaitSeconds = 120.0;
 inline constexpr double kAcpCancelTimeoutSeconds = 5.0;
 inline constexpr double kGoalLoopResumeIdleSeconds = 5.0;
+inline constexpr int kGoalMaxUnreviewedResumes = 3; // consecutive stalled-loop auto-resumes without an applied review
 
 // Goal turn kind labels
 inline constexpr std::string_view kGoalTurnKindNone = "";
@@ -169,6 +181,9 @@ struct PermissionReviewDecision
 std::optional<PermissionReviewDecision> ParsePermissionReviewOutput(std::string_view output);
 /// <summary>Return a complete bounded review request, or an empty prompt when safe review is unavailable.</summary>
 std::string BuildPermissionReviewPrompt(const AcpPendingPermissionState& pending);
+/// <summary>Key for this run's in-memory AI review verdict cache: reviewer, model, chat provider, ceiling, kind,
+/// workspace, working directory and the typed command. Empty for requests that must not be cached.</summary>
+std::string PermissionReviewCacheKey(const AppState& app, const AcpSessionState& session, const ChatSession& chat, std::string_view reviewer_provider_id);
 bool TryAutoApprovePendingPermission(AppState& app, AcpSessionState& session, const ChatSession& chat, std::string* error_out = nullptr);
 void QueueAcpPermission(AppState& app, AcpSessionState& session, ChatSession& chat, AcpPendingPermissionState pending);
 void AdvanceAcpPermissionQueue(AppState& app, AcpSessionState& session, const ChatSession& chat, std::string* error_out = nullptr);
@@ -197,6 +212,8 @@ bool ConfirmTurnInputReceived(const AcpSessionState& session, ChatSession& chat)
 bool AppendThoughtChunk(ChatSession& chat, AcpSessionState& session, const std::string& chunk);
 std::string AppendAssistantChunk(ChatSession& chat, AcpSessionState& session, const std::string& chunk, const std::string& identity = {});
 ToolCall PersistedToolCallFromAcpToolCall(const AcpToolCallState& tool_call);
+/// The reverse of PersistedToolCallFromAcpToolCall for every saved field; keep the two next to each other.
+void ApplyPersistedToolCall(AcpToolCallState& tool_call, const ToolCall& persisted);
 bool UpsertPersistedToolCall(std::vector<ToolCall>& tool_calls, const AcpToolCallState& tool_call);
 bool SyncAcpToolCallsToAssistantMessage(ChatSession& chat, AcpSessionState& session, bool create_if_missing);
 bool FinalizeActiveAcpToolCallsAsCancelled(ChatSession& chat, AcpSessionState& session);
@@ -333,7 +350,8 @@ std::string ProviderApprovalModeId(const AcpSessionState& session, const std::st
 
 // Launch argv + request id helpers
 std::vector<std::string> BuildAcpLaunchArgv(const ProviderProfile& provider, const ChatSession& chat);
-std::string JoinAcpArgvForDiagnostics(const std::vector<std::string>& argv);
+/// `private_arguments` keeps only the program and an argument count, for launches whose arguments the user typed.
+std::string JoinAcpArgvForDiagnostics(const std::vector<std::string>& argv, bool private_arguments = false);
 std::string AcpWorkingDirectoryString(const std::filesystem::path& workspace_root);
 std::string BuildAcpLaunchDetail(const ProviderProfile& provider, const AppState& app, const std::filesystem::path& workspace_root, const ChatSession& chat);
 std::string BuildAcpLaunchDetail(const AppState& app, const std::filesystem::path& workspace_root, const ChatSession& chat);
@@ -519,12 +537,16 @@ bool StampChatSaveState(AppState& app, ChatSession& chat);
 /// <summary>Saves a mid-turn display update in the background when no caller needs its durable receipt.</summary>
 void SaveChatSoon(AppState& app, const ChatSession& chat);
 /// <summary>Shown once per failing chat through the status line while its transcript cannot be saved.</summary>
-inline constexpr const char* kChatSaveFailedStatus = "Chat history could not be saved. UAM keeps the chat open and retries; if this continues, check disk space and folder access.";
+inline constexpr const char* kChatSaveFailedStatus = "Chat history could not be saved yet; UAM is retrying, so check disk space if this persists.";
 /// <summary>Shown instead when the chat's own content is refused before any write is attempted.</summary>
-inline constexpr const char* kChatSaveRefusedStatus = "Chat history could not be saved because this chat holds input or attachments UAM cannot store. UAM keeps the chat open and retries.";
+inline constexpr const char* kChatSaveRefusedStatus = "Chat history could not be saved because this chat holds input or attachments UAM cannot store.";
 /// <summary>Records a failed transcript save and returns the retry delay: 1 s doubling to 60 s.</summary>
-/// The first failure of a streak sets the status line and writes one diagnostic line; later ones stay quiet.
-double NoteChatSaveFailed(AppState& app, const std::string& chat_id);
+/// The first failure of a streak sets the status line and writes one diagnostic line with the cause,
+/// classified "refused" (a deliberate check before writing) or "failed"; later ones stay quiet.
+/// A durable barrier always writes its line, since it may be the last attempt before exit.
+double NoteChatSaveFailed(AppState& app, const std::string& chat_id, const ChatSaveFailure* cause = nullptr, bool at_durable_barrier = false);
+/// <summary>The single diagnostic line for a failed save; the reason is capped and the chat ID is the only identity.</summary>
+std::string ChatSaveFailureLogLine(const std::string& chat_id, const ChatSaveFailure& cause, bool at_durable_barrier);
 void NoteChatSaveSucceeded(AppState& app, const std::string& chat_id);
 /// <summary>Owner-thread due time for a scheduled save; call after NoteChatSaveScheduled.</summary>
 double ArmChatSave(AppState& app, const std::string& chat_id, double delay_seconds, bool append_only);

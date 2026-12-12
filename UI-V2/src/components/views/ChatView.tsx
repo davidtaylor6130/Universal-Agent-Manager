@@ -41,7 +41,7 @@ import { GoalBanner } from '../shared/GoalBanner'
 import { CODEX_CLI_PROVIDER_ID, DEFAULT_PROVIDER_ID, GEMINI_CLI_PROVIDER_ID, normalizeCliProviderIdAlias, fallbackProviderForId, isClaudeProvider, isCodexProvider, isCopilotProvider, isOpenCodeProvider, permissionTierForProvider, providerCapabilities, providerDisabledOn, providerMetadataForId, providerShortName } from '../../utils/providerMetadata'
 import { buildCodexReasoningOptions, buildCodexSpeedOptions, CODEX_SPEED_INHERIT_ID, buildModelOptions, modelOptionFor, providerRuntimeLabel, selectedRuntimeModel } from '../chat/modelOptions'
 import { CompactingScene, RefreshingScene, SleepingScene } from '../chat/StatusScenes'
-import { buildAcpErrorCopyText, ChatStatusStrip, CopyTextButton, statusColor, statusLabel } from '../chat/StatusHelpers'
+import { buildAcpErrorCopyText, ChatAnnouncer, ChatStatusStrip, CopyTextButton, ReplyAnnouncement, statusColor, statusLabel } from '../chat/StatusHelpers'
 import { restartWithRaisedTimeout, TIMEOUT_RESTART_STEP_SECONDS, TimeoutStopNotice, type TimeoutRestartOutcome } from '../chat/TimeoutStopNotice'
 import { SubAgentDisclosureProvider, WorkSectionContext, ConversationWork, type WorkTraceDisclosureState } from '../chat/ConversationWork'
 import { MessageFrame, ToolCallModal, UserInputInlineCard } from '../chat/ToolCallViews'
@@ -131,7 +131,8 @@ export function uamAgentDisplayName(id: string) {
 }
 
 export function buildUamAgentCycle(agents: UamAgentSummary[], favoriteIds: string[]) {
-  const selectable = new Set(agents.map((agent) => agent.id))
+  // Delegate-only agents are listed in the picker but are never a chat's own agent, so the cycle skips them.
+  const selectable = new Set(agents.filter((agent) => !agent.delegateOnly).map((agent) => agent.id))
   const cycle = ['build', 'plan']
   for (const rawId of favoriteIds) {
     const id = rawId.trim().toLowerCase()
@@ -973,8 +974,11 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     : repositoryChanges?.workspaceDirectory === workspaceDirectory ? repositoryChanges : null
   const composerBranch = composerRepository
     ? composerRepository.available ? composerRepository.branchOrRevision : ''
-    : session.workspaceBranchName
+    : session.workspaceBranchName ?? ''
   const composerVcsType = composerRepository?.activeVcsType ?? 'git'
+  // Before the first send, a chat's chosen Git base (not the checked-out branch) is what its worktree starts from.
+  const composerChosenBase = composerVcsType === 'git' && session.workspaceIsolationKind === 'pendingGitWorktree'
+    && session.gitBaseBranch && session.gitBaseBranch !== composerBranch ? session.gitBaseBranch : ''
   const branchSwitching = useAppStore((s) => s.branchSwitching === true)
   // The global bridge flag is not a per-workspace capability; native validation remains authoritative.
   const canSwitchComposerBranch = branchSwitching && (session.executionHostId || 'local') === 'local'
@@ -1533,9 +1537,59 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     }
   }, [modelOpen, workspaceMenuOpen])
 
+  // Both staging paths share this prefix: the browser companion stages no attachments here (no paths or bytes);
+  // see "Browser companion attachments" in docs/documentation-review.md.
+  const canStageAttachments = () => {
+    if (!showComposerRef.current) return false
+    if (isCompanionContext()) { setAttachmentError('Add attachments from the desktop app.'); return false }
+    return true
+  }
+
+  const beginStagingAttachments = (pending: LocalAttachment[]) => {
+    setAttachmentError('')
+    setComposerAttachments((current) => [...current, ...pending])
+  }
+
+  /** Swap staged chips for their copies, or write them into the draft of the chat they were added to. */
+  const applyStagedAttachments = (stagingSessionId: string, staged: Awaited<ReturnType<typeof stageChatAttachments>>) => {
+    if (!mountedRef.current || currentSessionIdRef.current !== stagingSessionId) {
+      if (!useAppStore.getState().sessions.some((candidate) => candidate.id === stagingSessionId)) return
+      const stored = readChatComposerDraft(stagingSessionId)
+      writeChatComposerDraft(stagingSessionId, {
+        ...stored,
+        attachments: [...stored.attachments, ...staged.filter((candidate) =>
+          !removedAttachmentIdsRef.current.has(candidate.id) &&
+          !stored.attachments.some((attachment) => attachment.id === candidate.id)
+        )],
+      })
+      return
+    }
+    setComposerAttachments((current) =>
+      current.map((attachment) => {
+        const replacement = staged.find((candidate) => candidate.id === attachment.id)
+        return replacement
+          ? { ...replacement, status: 'ready' as LocalAttachmentStatus }
+          : attachment
+      })
+    )
+  }
+
+  const failStagedAttachments = (stagingSessionId: string, pending: LocalAttachment[], err: unknown, fallback: string) => {
+    if (!mountedRef.current || currentSessionIdRef.current !== stagingSessionId) return
+    // Every chip of this request was removed while copying: the copy was canceled on purpose, so nothing to report.
+    if (pending.every((attachment) => removedAttachmentIdsRef.current.has(attachment.id))) return
+    const message = err instanceof Error ? err.message : fallback
+    setAttachmentError(message)
+    const failedIds = new Set(pending.map((attachment) => attachment.id))
+    setComposerAttachments((current) =>
+      current.map((attachment) =>
+        failedIds.has(attachment.id) ? { ...attachment, status: 'failed', error: message } : attachment
+      )
+    )
+  }
+
   const stageFiles = async (files: File[], nativeEntries: NativeFileEntry[] = []) => {
-    if (!showComposerRef.current) return
-    if (isCompanionContext()) { setAttachmentError('Add attachments from the desktop app.'); return }
+    if (!canStageAttachments()) return
     const stagingSessionId = session.id
     // A dropped File pairs with the native path of the same name and size; picked files arrive as paths only.
     const unpaired = [...nativeEntries]
@@ -1557,8 +1611,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
       path: source.path,
       status: 'staging',
     }))
-    setAttachmentError('')
-    setComposerAttachments((current) => [...current, ...pending])
+    beginStagingAttachments(pending)
 
     try {
       const items: ChatAttachmentInput[] = []
@@ -1575,45 +1628,14 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
           dataBase64: source.path || !source.file ? undefined : await readFileBase64(source.file),
         })
       }
-
-      const staged = await stageChatAttachments(stagingSessionId, items)
-      if (!mountedRef.current || currentSessionIdRef.current !== stagingSessionId) {
-        if (!useAppStore.getState().sessions.some((candidate) => candidate.id === stagingSessionId)) return
-        const stored = readChatComposerDraft(stagingSessionId)
-        writeChatComposerDraft(stagingSessionId, {
-          ...stored,
-          attachments: [...stored.attachments, ...staged.filter((candidate) =>
-            !removedAttachmentIdsRef.current.has(candidate.id) &&
-            !stored.attachments.some((attachment) => attachment.id === candidate.id)
-          )],
-        })
-        return
-      }
-      setComposerAttachments((current) =>
-        current.map((attachment) => {
-          const replacement = staged.find((candidate) => candidate.id === attachment.id)
-          return replacement
-            ? { ...replacement, status: 'ready' as LocalAttachmentStatus }
-            : attachment
-        })
-      )
+      applyStagedAttachments(stagingSessionId, await stageChatAttachments(stagingSessionId, items))
     } catch (err) {
-      if (!mountedRef.current || currentSessionIdRef.current !== stagingSessionId) return
-      // Every chip of this request was removed while copying: the copy was canceled on purpose, so nothing to report.
-      if (pending.every((attachment) => removedAttachmentIdsRef.current.has(attachment.id))) return
-      const message = err instanceof Error ? err.message : 'Failed to stage attachments.'
-      setAttachmentError(message)
-      const failedIds = new Set(pending.map((attachment) => attachment.id))
-      setComposerAttachments((current) =>
-        current.map((attachment) =>
-          failedIds.has(attachment.id) ? { ...attachment, status: 'failed', error: message } : attachment
-        )
-      )
+      failStagedAttachments(stagingSessionId, pending, err, 'Failed to stage attachments.')
     }
   }
 
   const stageDirectoryPaths = async (paths: string[]) => {
-    if (!showComposerRef.current) return
+    if (!canStageAttachments()) return
     const stagingSessionId = session.id
     const uniquePaths = Array.from(new Set(paths.map((path) => path.trim()).filter(Boolean)))
     if (uniquePaths.length === 0) return
@@ -1626,46 +1648,17 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
       path,
       status: 'staging',
     }))
-    setAttachmentError('')
-    setComposerAttachments((current) => [...current, ...pending])
+    beginStagingAttachments(pending)
 
     try {
-      const staged = await stageChatAttachments(stagingSessionId, pending.map((attachment) => ({
+      applyStagedAttachments(stagingSessionId, await stageChatAttachments(stagingSessionId, pending.map((attachment) => ({
         id: attachment.id,
         name: attachment.name,
         kind: 'directory',
         path: attachment.path,
-      })))
-      if (!mountedRef.current || currentSessionIdRef.current !== stagingSessionId) {
-        if (!useAppStore.getState().sessions.some((candidate) => candidate.id === stagingSessionId)) return
-        const stored = readChatComposerDraft(stagingSessionId)
-        writeChatComposerDraft(stagingSessionId, {
-          ...stored,
-          attachments: [...stored.attachments, ...staged.filter((candidate) =>
-            !removedAttachmentIdsRef.current.has(candidate.id) &&
-            !stored.attachments.some((attachment) => attachment.id === candidate.id)
-          )],
-        })
-        return
-      }
-      setComposerAttachments((current) =>
-        current.map((attachment) => {
-          const replacement = staged.find((candidate) => candidate.id === attachment.id)
-          return replacement
-            ? { ...replacement, status: 'ready' as LocalAttachmentStatus }
-            : attachment
-        })
-      )
+      }))))
     } catch (err) {
-      if (!mountedRef.current || currentSessionIdRef.current !== stagingSessionId) return
-      const message = err instanceof Error ? err.message : 'Failed to stage directory references.'
-      setAttachmentError(message)
-      const failedIds = new Set(pending.map((attachment) => attachment.id))
-      setComposerAttachments((current) =>
-        current.map((attachment) =>
-          failedIds.has(attachment.id) ? { ...attachment, status: 'failed', error: message } : attachment
-        )
-      )
+      failStagedAttachments(stagingSessionId, pending, err, 'Failed to stage directory references.')
     }
   }
 
@@ -2678,14 +2671,16 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     const byId = new Map(catalogUamAgents.map((agent) => [agent.id, agent]))
     if (!byId.has('build')) byId.set('build', { id: 'build', description: 'Implement changes while obeying the current UAM permission policy.', builtIn: true })
     if (!byId.has('plan')) byId.set('plan', { id: 'plan', description: 'Inspect and plan under a hard read-only workspace ceiling.', builtIn: true })
+    // Chat agents first, then delegate-only agents, each alphabetical.
     return [byId.get('build')!, byId.get('plan')!, ...Array.from(byId.values())
       .filter((agent) => agent.id !== 'build' && agent.id !== 'plan')
-      .sort((left, right) => left.id.localeCompare(right.id))]
+      .sort((left, right) => Number(Boolean(left.delegateOnly)) - Number(Boolean(right.delegateOnly)) || left.id.localeCompare(right.id))]
   }, [catalogUamAgents])
   const uamAgents = useMemo(() => selectableUamAgents.map((agent) => ({
     id: agent.id,
     name: uamAgentDisplayName(agent.id),
     description: agent.description,
+    ...(agent.delegateOnly ? { delegateOnly: true } : {}),
   })), [selectableUamAgents])
   const uamAgentCycle = useMemo(
     () => buildUamAgentCycle(selectableUamAgents, favoriteUamAgentIds),
@@ -3774,6 +3769,24 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                   openSubagentView(parent, { kind: 'managed', runId })
                 }
               }}>
+              {/* One polite region per open chat, outside the busy message list: state changes only, never ticking time. */}
+              <ChatAnnouncer key={session.id}>
+              <ReplyAnnouncement
+                working={Boolean(acp?.processing)}
+                turnSerial={turnSerial}
+                waitingFor={pendingPermission ? 'permission' : pendingUserInput ? 'answer' : undefined}
+                failed={Boolean(currentAcpError) || acp?.lifecycleState === 'error'}
+                stopReason={acp?.lastStopReason}
+                // A turn with no reply (Cancel turn before any text) did not finish. Reply evidence comes from the
+                // binding's own turn facts, which arrive with processing=false, before the reply row may be loaded.
+                interrupted={!(latestAssistantMessageIndex > latestUserMessageIndex ||
+                  (acp?.turnAssistantMessageIndex ?? -1) > (acp?.turnUserMessageIndex ?? -1) ||
+                  turnEvents.some((event) => event.type === 'tool_call' || (event.type === 'assistant_text' && Boolean(event.text.trim())))) ||
+                  (latestAssistantMessageIndex > latestUserMessageIndex && Boolean(latestAssistantMessage?.interrupted))}
+                // The composer error alert (when it actually shows) and the stopped divider announce themselves.
+                alertKey={currentAcpError && !timeoutStop && (currentAcpErrorKey !== dismissedAcpErrorKey || remoteStopForceAvailable) ? currentAcpErrorKey : ''}
+                stoppedNotice={Boolean(stoppedStatusLabel)}
+              />
               <SubAgentDisclosureProvider expandedTools={subagentDisclosures}>
               <div ref={messageListRef} className="uam-message-list space-y-1.5" aria-busy={historyLoading} data-message-motion={messageMotion}>
               {historyLoading && <div role="status" className="conversation-empty">
@@ -3821,14 +3834,16 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                 <div data-testid="compute-pool-wait" role="status" className="uam-turn-starting px-4 py-2 text-xs" style={{ color: 'var(--text-3)' }}>
                   <span className="conversation-work__heading">
                     <span className="conversation-work__live" aria-hidden />
-                    <span>Waiting for {acp.computePoolWait.poolName} slot ({acp.computePoolWait.inUse}/{acp.computePoolWait.limit})</span>
+                    <span>{acp.computePoolWait.message ?? `Waiting for ${acp.computePoolWait.poolName} slot (${acp.computePoolWait.inUse}/${acp.computePoolWait.limit} in use)`}</span>
                   </span>
+                  {acp.computePoolWait.runAnyway && (
+                    <Button size="sm" variant="ghost" className="ml-2" onClick={() => void useAppStore.getState().runHeldWorkAnyway(session.id)}>Run anyway</Button>
+                  )}
                 </div>
               )}
               {acp?.processing && !acp.computePoolWait && turnEvents.length === 0 && (activeWorkMessageIndex < 0 || unsentProjection.hiddenIndices.has(activeWorkMessageIndex)) && (
                 <div
                   data-testid="turn-starting"
-                  role="status"
                   className="uam-turn-starting px-4 py-2 text-xs"
                   style={{ color: 'var(--text-3)' }}
                 >
@@ -3946,6 +3961,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
               )}
               </div>
               </SubAgentDisclosureProvider>
+              </ChatAnnouncer>
               </InlineSubagentProvider>
             </div>
             {/* Follow the padded end so the latest output clears the floating composer. */}
@@ -4218,11 +4234,11 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                 </div>
                 <span className="inline-flex min-w-0 items-center gap-1 truncate text-xs" title={workspaceDirectory}>
                   <span className="max-w-[12rem] shrink-0 truncate">{workspaceName}</span>
-                  {composerBranch && (canSwitchComposerBranch
+                  {(composerBranch || composerChosenBase) && (canSwitchComposerBranch
                     ? <ChatBranchPicker key={`${composerBranchScope}:${composerVcsType}`} chatId={session.id} branch={composerBranch} vcsType={composerVcsType} disabled={workspaceActionsDisabled} pendingBranch={session.pendingGitBranch} disabledReason="Wait for the agent to finish before switching branches." onSwitched={handleBranchSwitched} />
-                    : <Tooltip label={composerVcsType === 'svn' ? 'SVN folder switching needs a local working copy outside imported, temporary or isolated chats.' : composerBranch}>
-                      <span tabIndex={0} className="inline-flex min-w-0 items-center gap-1 truncate rounded-sm" aria-label={composerVcsType === 'svn' ? `SVN revision ${composerBranch}` : `Branch ${composerBranch}`}>
-                        {composerVcsType !== 'svn' && <GitBranch size={12} aria-hidden />}<span className="truncate font-mono">{composerVcsType === 'svn' ? `SVN r${composerBranch}` : composerBranch}</span>
+                    : <Tooltip label={composerVcsType === 'svn' ? 'SVN folder switching needs a local working copy outside imported, temporary or isolated chats.' : composerChosenBase ? `Starts from ${composerChosenBase}.${composerBranch ? ` Local copy is on ${composerBranch}.` : ''}` : composerBranch}>
+                      <span tabIndex={0} className="inline-flex min-w-0 items-center gap-1 truncate rounded-sm" aria-label={composerVcsType === 'svn' ? `SVN revision ${composerBranch}` : composerChosenBase ? `Base branch ${composerChosenBase}${composerBranch ? `, local copy on ${composerBranch}` : ''}` : `Branch ${composerBranch}`}>
+                        {composerVcsType !== 'svn' && <GitBranch size={12} aria-hidden />}<span className="truncate font-mono">{composerVcsType === 'svn' ? `SVN r${composerBranch}` : composerChosenBase || composerBranch}</span>
                       </span>
                     </Tooltip>)}
                   {isGitWorktree && <span className="uam-composer-workspace-tab__badge">Worktree</span>}

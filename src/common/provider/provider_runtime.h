@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common/models/app_models.h"
+#include "common/provider/provider_account_refusal.h"
 #include "common/provider/provider_profile.h"
 
 #include "include/internal/cef_ptr.h"
@@ -186,6 +187,14 @@ class IProviderRuntime
 	/// Provider-owned generation selection after captured setup, before process creation.
 	virtual bool PrepareStructuredLaunch(uam::AcpSessionState&, const ProviderProfile&, std::string_view, bool,
 	    std::vector<std::string>&, std::vector<std::pair<std::string, std::string>>&, std::string&) const { return true; }
+	/// <summary>False when the provider has no UAM central launch configuration route (shared instructions, skills and MCP
+	/// files written for a named CLI), so a launch skips that preparation instead of being refused by it.</summary>
+	virtual bool UsesCentralLaunchConfiguration() const { return true; }
+	/// <summary>True when the launch arguments are user-typed values that may hold private data, so diagnostics keep only
+	/// the program and an argument count.</summary>
+	virtual bool LaunchArgumentsArePrivate() const { return false; }
+	/// <summary>False when the provider must never be offered the UAM tool connection (uam-control MCP server).</summary>
+	virtual bool SupportsUamControl() const { return true; }
 	/// <summary>Returns whether this runtime backend is enabled in the current build.</summary>
 	virtual bool IsEnabled() const { return true; }
 	/// <summary>Returns a concise reason when runtime is disabled in this build.</summary>
@@ -205,6 +214,19 @@ class IProviderRuntime
 	/// Capture optional per-terminal native observation before private launch arguments and environment are staged.
 	virtual bool PrepareInteractiveLaunch(uam::AppState&, uam::CliTerminalState&, const ChatSession&, const ExecutionHost&,
 	    std::vector<std::string>&, std::vector<std::pair<std::string, std::string>>&, std::string*) const { return true; }
+	/// <summary>Carries a custom UAM agent's captured instructions into CLI View on `host` when Central Setup does not.
+	/// A provider either returns the text in `staged_context`, which the shared handoff staging writes through
+	/// this provider's context file route, or adds native launch arguments before any positional `--`. False
+	/// refuses CLI View for that agent with a one-line `error`, so the instructions are never silently dropped.</summary>
+	virtual bool StageInteractiveAgentInstructions(const ExecutionHost&, std::string_view, std::vector<std::string>&, std::string& staged_context, std::string& error) const
+	{
+		staged_context.clear();
+		error = "This provider's CLI View cannot carry a custom agent's instructions. Use Chat for this agent.";
+		return false;
+	}
+	/// <summary>Launch arguments that remove the provider's own skill tool for a custom UAM agent, whose
+	/// approved skills reach it through UAM. Empty when the provider offers no such option.</summary>
+	virtual std::vector<std::string> CustomAgentNativeSkillArgv() const { return {}; }
 	/// Adds provider-native files or arguments that make a CLI View load the staged handoff. False refuses the launch with the error set.
 	virtual bool StageCliHandoffContext(const ProviderCliHandoffStaging&, std::vector<std::string>&, std::string&) const { return true; }
 	/// <summary>Recognizes the provider's idle prompt in recent native terminal output.</summary>
@@ -387,6 +409,12 @@ class IProviderRuntime
 	/// <summary>Display name for this provider in ACP mode.</summary>
 	virtual const char* GetAcpDisplayName() const { return RuntimeId(); }
 
+	/// <summary>One plain line shown on the provider while an account-level refusal is recorded for a computer.</summary>
+	virtual std::string AccountRefusalNotice(uam::account_refusal::Kind kind, std::string_view provider_title, std::string_view /*provider_message*/) const
+	{
+		return uam::account_refusal::GenericNotice(provider_title, kind);
+	}
+
 	/// <summary>
 	/// Build the initialize request. May set session fields if skipping wire (Claude).
 	/// Returns empty to skip wire initialize.
@@ -568,6 +596,11 @@ class IProviderRuntime
 	virtual std::vector<std::string> ModelReasoningEfforts(std::string_view, std::string_view) const { return {}; }
 	/// <summary>Launch-only model options require an idle process restart before taking effect.</summary>
 	virtual bool ModelOptionsRequireRestart() const { return false; }
+	/// <summary>
+	/// True when model discovery never gives the provider the workspace, so every workspace on one computer gets the same
+	/// list and startup can ask once and share it. False keeps one discovery per workspace (see docs/providers/models.md).
+	/// </summary>
+	virtual bool ModelListIsAccountWide() const { return false; }
 	/// <summary>Compare the actual launch request, never a provider-reported alias, for launch-only option changes.</summary>
 	bool AcpLaunchOptionsNeedModelRestart(const uam::AcpSessionState& session, std::string_view model) const;
 

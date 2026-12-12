@@ -1,5 +1,6 @@
 #pragma once
 
+#include "common/platform/host_load.h"
 #include "common/platform/platform_state_fields.h"
 #include "remote/runner_protocol.h"
 #include "common/memory/memory_library_store.h"
@@ -83,6 +84,15 @@ namespace uam::remote
 	  private:
 		std::chrono::steady_clock::time_point m_previous;
 	};
+
+	inline constexpr const char* kRunnerConnectUnavailableInBuild = "Remote execution is not included in this build.";
+	inline constexpr const char* kRunnerConnectNeedsSetup = "Set up the SSH helper again in Settings to use this host.";
+
+	/// <summary>Connect's own fixed refusals tell the user what to do; anything else is transport detail for the log.</summary>
+	inline std::string RunnerConnectErrorForUser(const std::string& error, const char* fallback)
+	{
+		return error == kRunnerConnectUnavailableInBuild || error == kRunnerConnectNeedsSetup ? error : std::string(fallback);
+	}
 
 	class RunnerClient
 	{
@@ -221,6 +231,11 @@ namespace uam::remote
 		/// <summary>Fetches one immutable accounting snapshot; pending collection returns a pending object.</summary>
 		bool ReadUsageAccountingFile(const std::filesystem::path& path, nlohmann::json& progress, std::string* error_out = nullptr, std::stop_token stop_token = {});
 		bool ReadUsageAccounting(nlohmann::json& snapshot, std::string* error_out = nullptr, std::stop_token stop_token = {});
+		/// <summary>Reads the host's processor count, load, memory and this helper's live process count.</summary>
+		/// <remarks>A helper without the `hostLoad` capability sets <paramref name="unsupported_out"/> and returns false
+		/// without a request: its load is unknown, never idle.</remarks>
+		bool ReadHostLoad(uam::platform::HostLoad& load, bool* unsupported_out = nullptr, std::string* error_out = nullptr, std::stop_token stop_token = {});
+		int HostLoadVersion() const { return m_hostLoadVersion; }
 		bool ReadTextFile(const std::filesystem::path& remote_path, std::string& text,
 		                  std::string* error_out = nullptr, std::stop_token stop_token = {}, bool allow_linked_ancestors = false);
 		/// Reads one exact immutable native transcript, releasing its bounded runner snapshot on success or cancellation.
@@ -296,6 +311,7 @@ namespace uam::remote
 		bool m_openCodeTerminalObservation = false;
 		bool m_usageAccounting = false;
 		bool m_usageAccountingStream = false;
+		int m_hostLoadVersion = 0;
 		bool m_projectMemory = false;
 		bool m_isolatedTextWorkers = false;
 		bool m_secretDrop = false;

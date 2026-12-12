@@ -59,6 +59,7 @@
 #include "common/runtime/terminal/terminal_identity.h"
 #include "common/runtime/terminal_common.h"
 #include "common/runtime/terminal_polling.h"
+#include "common/utils/diagnostic_log.h"
 #include "common/utils/io_utils.h"
 #include "common/utils/nlohmann_json_utils.h"
 #include "common/utils/string_utils.h"
@@ -350,13 +351,19 @@ namespace
 		target.append(text);
 	}
 
+	// The same record also notes native histories already reported as using a
+	// format the reader cannot read yet. Those entries carry this prefix, are kept
+	// apart from deletion keys and never hide or tombstone a history.
+	constexpr std::string_view kFormatRefusalTombstonePrefix = "format-refusal|";
+
 	struct NativeImportTombstones
 	{
 		bool available = false;
 		std::unordered_set<std::string> keys;
+		std::unordered_set<std::string> format_refusal_keys;
 	};
 
-	bool ParseNativeImportTombstones(const fs::path& path, std::unordered_set<std::string>& keys)
+	bool ParseNativeImportTombstones(const fs::path& path, std::unordered_set<std::string>& keys, std::unordered_set<std::string>& format_refusal_keys)
 	{
 		std::string text;
 		if (!uam::io::TryReadTextFile(path, text)) return false;
@@ -370,9 +377,11 @@ namespace
 			if (!value.is_string() || uam::strings::IsBlank(value.get_ref<const std::string&>()))
 			{
 				keys.clear();
+				format_refusal_keys.clear();
 				return false;
 			}
-			keys.insert(value.get<std::string>());
+			const std::string& key = value.get_ref<const std::string&>();
+			(key.starts_with(kFormatRefusalTombstonePrefix) ? format_refusal_keys : keys).insert(key);
 		}
 		return true;
 	}
@@ -387,18 +396,20 @@ namespace
 			result.available = true;
 			return result;
 		}
-		result.available = ParseNativeImportTombstones(path, result.keys);
+		result.available = ParseNativeImportTombstones(path, result.keys, result.format_refusal_keys);
 		if (!result.available)
 		{
 			result.keys.clear();
-			result.available = ParseNativeImportTombstones(backup_path, result.keys);
+			result.format_refusal_keys.clear();
+			result.available = ParseNativeImportTombstones(backup_path, result.keys, result.format_refusal_keys);
 		}
 		return result;
 	}
 
-	bool SaveNativeImportTombstones(const fs::path& data_root, const std::unordered_set<std::string>& keys)
+	bool SaveNativeImportTombstones(const fs::path& data_root, const NativeImportTombstones& tombstones)
 	{
-		std::vector<std::string> ordered(keys.begin(), keys.end());
+		std::vector<std::string> ordered(tombstones.keys.begin(), tombstones.keys.end());
+		ordered.insert(ordered.end(), tombstones.format_refusal_keys.begin(), tombstones.format_refusal_keys.end());
 		std::ranges::sort(ordered);
 		const fs::path path = data_root / kNativeImportTombstonesFile;
 		return uam::io::WriteTextFileWithBackup(path, nlohmann::json(ordered).dump(2));
@@ -2101,8 +2112,11 @@ namespace
 			if (!version)
 			{
 				if (!stop_token.stop_requested())
-					error = "Remote OpenCode version check failed: " + uam::strings::NonEmptyOrFallback(probed.error,
-					    probed.ok ? std::string("the CLI did not report one clear version, so no history command was sent.") : "exit " + std::to_string(probed.exit_code) + ".");
+				{
+					uam::diagnostics::Write("[history import] Remote OpenCode version check failed: " + uam::strings::NonEmptyOrFallback(probed.error,
+					    probed.ok ? std::string("the CLI did not report one clear version, so no history command was sent.") : "exit " + std::to_string(probed.exit_code) + "."));
+					error = "Could not check the remote OpenCode version, so no history was imported.";
+				}
 				return {};
 			}
 			std::lock_guard lock(RemoteOpenCodeVersionMutex());
@@ -2130,7 +2144,7 @@ namespace
 		if (chat.provider_id == uam::provider_ids::kOpenCodeCli)
 		{
 			auto history = ChatHistorySyncService().LoadRemoteOpenCodeTranscript(host, chat, profile, stop, scan);
-			if (!history.success) { error = uam::strings::NonEmptyOrFallback(std::move(history.error), "Remote OpenCode history could not be verified. Retry the import."); return false; }
+			if (!history.success) { error = uam::strings::NonEmptyOrFallback(std::move(history.error), "Remote OpenCode history could not be verified; retry the import."); return false; }
 			// A sub-chat is known only by the ID on its parent's task call; its own export must name that parent.
 			if (!chat.native_parent_session_id.empty() && history.parent_session_id != chat.native_parent_session_id)
 			{ error = "OpenCode session " + chat.native_session_id + " does not name the chat that spawned it as its parent."; return false; }
@@ -2140,7 +2154,7 @@ namespace
 		else if (chat.provider_id == uam::provider_ids::kCodexCli)
 		{
 			auto history = ChatHistorySyncService().LoadRemoteCodexTranscript(host, chat, stop, scan);
-			if (!history.success) { error = uam::strings::NonEmptyOrFallback(std::move(history.error), "Remote Codex history could not be verified. Retry the import."); return false; }
+			if (!history.success) { error = uam::strings::NonEmptyOrFallback(std::move(history.error), "Remote Codex history could not be verified; retry the import."); return false; }
 			verified_empty = !uam::HasImportedConversationContent(history.messages);
 			messages = std::move(history.messages);
 		}
@@ -2148,7 +2162,7 @@ namespace
 		if (stop.stop_requested()) { error = "Remote history import was canceled."; return false; }
 		if (!uam::HasImportedConversationContent(messages))
 		{
-			if (!verified_empty) error = "Provider history contains entries that could not be imported. Retry after updating the provider.";
+			if (!verified_empty) error = "Some provider history could not be imported; update the provider and retry.";
 			return false;
 		}
 		chat.messages = std::move(messages);
@@ -2631,8 +2645,10 @@ namespace
 	{
 		if (!error.empty())
 		{
+			if (app.native_chat_refresh_error_target_id != target || app.native_chat_refresh_error_status.empty())
+				uam::diagnostics::Write("[native-refresh] Native chat refresh failed: " + std::string(error));
 			app.native_chat_refresh_error_target_id = target;
-			app.native_chat_refresh_error_status = "Native chat refresh failed: " + std::string(error);
+			app.native_chat_refresh_error_status = "Could not refresh the native chat history.";
 			app.status_line = app.native_chat_refresh_error_status;
 		}
 		else if (app.native_chat_refresh_error_target_id == target)
@@ -3036,7 +3052,7 @@ bool ChatHistorySyncService::SaveChatWithStatus(uam::AppState& app, ChatSession&
 		// Model/pin/title handlers restore their attempted metadata on false.
 		// Keep the original cold primary intact until final import has its actual
 		// message witness; a later explicit retry saves against completed history.
-		app.status_line = "Final terminal history is being saved. Retry changing this chat after it finishes.";
+		app.status_line = "Wait for the terminal history to finish saving before changing this chat.";
 		if (refusal_out != nullptr) *refusal_out = app.status_line;
 		return false;
 	}
@@ -3052,7 +3068,7 @@ bool ChatHistorySyncService::SaveChatWithStatus(uam::AppState& app, ChatSession&
 	}
 
 	app.status_line = failure;
-	if (refusal_out != nullptr) *refusal_out = "The chat could not be saved. Try again.";
+	if (refusal_out != nullptr) *refusal_out = "The chat could not be saved.";
 	return false;
 }
 
@@ -3086,7 +3102,10 @@ bool ChatHistorySyncService::RenameChat(uam::AppState& app, ChatSession& chat, c
 	chat.title = previous_title;
 	chat.updated_at = previous_updated_at;
 	if (!final_save_deferred)
-		app.status_line = "Failed to save renamed chat file: " + uam::paths::Utf8PathString(AppPaths::UamChatFilePath(app.data_root, chat.id));
+	{
+		uam::diagnostics::Write("[chat] Failed to save renamed chat file: " + uam::paths::Utf8PathString(AppPaths::UamChatFilePath(app.data_root, chat.id)));
+		app.status_line = "The renamed chat could not be saved.";
+	}
 	return false;
 }
 
@@ -3186,7 +3205,7 @@ bool ChatHistorySyncService::AddNativeImportTombstones(
 			added_keys.push_back(key);
 		}
 	}
-	if (added_keys.empty() || SaveNativeImportTombstones(data_root, keys))
+	if (added_keys.empty() || SaveNativeImportTombstones(data_root, tombstones))
 	{
 		return true;
 	}
@@ -3237,7 +3256,35 @@ bool ChatHistorySyncService::RemoveNativeImportTombstones(
 	{
 		keys.erase(key);
 	}
-	return SaveNativeImportTombstones(data_root, keys);
+	return SaveNativeImportTombstones(data_root, tombstones);
+}
+
+std::unordered_set<std::string> ChatHistorySyncService::RecordNativeFormatRefusals(const fs::path& data_root, const std::vector<ImportResult::FormatRefusal>& refusals) const
+{
+	std::unordered_set<std::string> already_reported;
+	if (refusals.empty()) return already_reported;
+	NativeImportTombstones tombstones = LoadNativeImportTombstones(data_root);
+	// An unreadable record reports everything again rather than hiding a refusal.
+	if (!tombstones.available) return already_reported;
+	bool changed = false;
+	for (const ImportResult::FormatRefusal& refusal : refusals)
+	{
+		if (refusal.identity.empty() || refusal.report_key.empty()) continue;
+		const std::string key = std::string(kFormatRefusalTombstonePrefix) + refusal.report_key;
+		if (tombstones.format_refusal_keys.contains(key))
+		{
+			already_reported.insert(refusal.message);
+			continue;
+		}
+		// One entry per history: a new reader version or file revision replaces the old one.
+		const std::string identity = std::string(kFormatRefusalTombstonePrefix) + refusal.identity + "|";
+		std::erase_if(tombstones.format_refusal_keys, [&](const std::string& existing) { return existing.starts_with(identity); });
+		tombstones.format_refusal_keys.insert(key);
+		changed = true;
+	}
+	// A failed save only means the refusal is reported again on a later scan.
+	if (changed) (void)SaveNativeImportTombstones(data_root, tombstones);
+	return already_reported;
 }
 
 ChatHistorySyncService::ImportResult ChatHistorySyncService::ImportAllNativeChatsToLocal(uam::AppState& app, bool delete_native_after_import, const std::string& target_chat_id, const uam::CliTerminalState* final_terminal) const
@@ -3846,7 +3893,11 @@ ChatHistorySyncService::ImportResult ChatHistorySyncService::ImportCodexRolloutC
 				result.Fail("Failed to save imported Codex chat " + chat->native_session_id + ".");
 			}
 		}
-		if (error) result.Fail("Could not finish scanning Codex history: " + error.message());
+		if (error)
+		{
+			uam::diagnostics::Write("[history import] Could not finish scanning Codex history: " + error.message());
+			result.Fail("Could not finish scanning Codex history.");
+		}
 	}
 #else
 	(void)app;
@@ -3871,6 +3922,9 @@ ChatHistorySyncService::LocalHistoryDiscovery ChatHistorySyncService::DiscoverPr
 		    { return uam::ImportedWorkspaceMatchesFolder(uam::paths::PathFromUtf8(workspace), uam::paths::PathFromUtf8(folder.directory)); }});
 		for (auto& error : native.errors) discovery.result.Fail(std::move(error));
 		discovery.result.omitted_error_count += native.omitted_error_count;
+		for (auto& refusal : native.format_refusals)
+			discovery.result.format_refusals.push_back({std::string(uam::provider_ids::kAntigravityCli) + "|" + refusal.native_session_id,
+			    std::move(refusal.report_key), std::move(refusal.message), std::move(refusal.diagnostic)});
 		discovery.antigravity_refusals = std::move(native.refusals);
 		for (auto& chat : native.chats)
 		{
@@ -3890,7 +3944,8 @@ ChatHistorySyncService::LocalHistoryDiscovery ChatHistorySyncService::DiscoverPr
 		if (!fs::exists(root, error) && !error) continue;
 		if (error || !fs::is_directory(root, error))
 		{
-			discovery.result.Fail("Could not inspect Codex history: " + (error ? error.message() : "history path is not a directory."));
+			uam::diagnostics::Write("[history import] Could not inspect Codex history: " + (error ? error.message() : "history path is not a directory."));
+			discovery.result.Fail("Could not read Codex history.");
 			continue;
 		}
 		for (fs::recursive_directory_iterator it(root, error), end; !error && !stop_token.stop_requested() && it != end; it.increment(error))
@@ -3903,7 +3958,11 @@ ChatHistorySyncService::LocalHistoryDiscovery ChatHistorySyncService::DiscoverPr
 			if (malformed) discovery.result.Fail("Could not parse Codex history file " + uam::paths::Utf8PathString(it->path()) + " (unreadable or invalid).");
 			if (chat) discovery.codex_rollouts.emplace_back(std::move(*chat), it->path());
 		}
-		if (error) discovery.result.Fail("Could not finish scanning Codex history: " + error.message());
+		if (error)
+		{
+			uam::diagnostics::Write("[history import] Could not finish scanning Codex history: " + error.message());
+			discovery.result.Fail("Could not finish scanning Codex history.");
+		}
 	}
 	}
 #endif
@@ -3989,10 +4048,12 @@ ChatHistorySyncService::LocalHistoryDiscovery ChatHistorySyncService::DiscoverPr
 		if (!listed.ok || listed.exit_code != 0 || listed.output_truncated || !sessions.is_array())
 		{
 			// The exit code and UAM's own adapter refusal distinguish an unverified CLI from a malformed list.
-			const std::string reason = !listed.error.empty() ? listed.error : uam::opencode_v2::AdapterError(listed.diagnostic_tail);
-			discovery.result.Fail("OpenCode history discovery failed: " + (!reason.empty() ? reason
+			const std::string adapter_refusal = uam::opencode_v2::AdapterError(listed.diagnostic_tail);
+			const std::string reason = !listed.error.empty() ? listed.error : adapter_refusal;
+			uam::diagnostics::Write("[history import] OpenCode history discovery failed: " + (!reason.empty() ? reason
 			    : listed.output_truncated ? std::string("session list exceeded its output limit.")
 			    : listed.exit_code != 0 ? "exit " + std::to_string(listed.exit_code) + "." : std::string("invalid session list.")));
+			discovery.result.Fail(!adapter_refusal.empty() ? adapter_refusal : std::string("OpenCode history could not be listed."));
 		}
 		else
 		{
@@ -4129,7 +4190,8 @@ ChatHistorySyncService::LocalHistoryDiscovery ChatHistorySyncService::DiscoverPr
 	const bool project_path_available = uam::io::NativeFilePath(claude_root / "projects", project, project_path_error, true);
 	if (!project_path_available)
 	{
-		discovery.result.Fail("Could not resolve Claude history directory: " + project_path_error);
+		uam::diagnostics::Write("[history import] Could not resolve Claude history directory: " + project_path_error);
+		discovery.result.Fail("Could not find the Claude history folder.");
 	}
 	std::error_code claude_error;
 	if (project_path_available && (fs::exists(project, claude_error) || claude_error))
@@ -4162,7 +4224,11 @@ ChatHistorySyncService::LocalHistoryDiscovery ChatHistorySyncService::DiscoverPr
 			else if (!parse_error.empty())
 				discovery.result.Fail(parse_error);
 		}
-		if (claude_error) discovery.result.Fail("Could not finish scanning Claude history: " + claude_error.message());
+		if (claude_error)
+		{
+			uam::diagnostics::Write("[history import] Could not finish scanning Claude history: " + claude_error.message());
+			discovery.result.Fail("Could not finish scanning Claude history.");
+		}
 	}
 	}
 #endif
@@ -4281,7 +4347,8 @@ ChatHistorySyncService::ImportResult ChatHistorySyncService::ImportDiscoveredPro
 		{
 			if (!uam::paths::PathFromUtf8(chat.workspace_directory).is_absolute())
 			{
-				result.Fail("Provider history has no absolute workspace: " + chat.native_session_id);
+				uam::diagnostics::Write("[history import] Provider history has no absolute workspace: " + chat.native_session_id);
+				result.Fail("A provider chat has no usable workspace folder, so it was not imported.");
 				continue;
 			}
 			ProviderChatSource source;
@@ -4407,7 +4474,14 @@ ChatHistorySyncService::LocalHistoryDiscovery ChatHistorySyncService::DiscoverRe
 	RemoteHistoryScanContext& host_scan = scan != nullptr ? *scan : owned_scan.emplace(host);
 	const auto report_discovery_error = [&](const std::string& error)
 	{
-		if (!error.empty()) discovery.result.Fail(host_scan.connect_failed ? "Remote history on " + host.id + " was not scanned: " + error : error);
+		if (error.empty()) return;
+		if (!host_scan.connect_failed)
+		{
+			discovery.result.Fail(error);
+			return;
+		}
+		uam::diagnostics::Write("[history import] Remote history on " + host.id + " was not scanned: " + error);
+		discovery.result.Fail("Remote history on " + uam::strings::NonEmptyOrFallback(host.label, host.id) + " was not scanned because the computer could not be reached.");
 	};
 	const auto append = [&](const std::string& id, const std::string& title, const std::string& directory,
 	    const std::string& provider, const std::string& created, const std::string& updated)
@@ -4515,7 +4589,7 @@ bool ChatHistorySyncService::ClassifyStartupImportCandidates(const uam::AppState
 	const NativeImportIndex index = LoadNativeImportIndex(app, &app.chats, false, context != nullptr ? context->live_chat_ids : nullptr, &workspaces);
 	if (!index.tombstones_available)
 	{
-		if (error_out != nullptr) *error_out = "Deletion and decline records could not be read. History import is unavailable.";
+		if (error_out != nullptr) *error_out = "History import is unavailable because deletion and decline records could not be read.";
 		return false;
 	}
 	std::optional<uam::ImportedWorkspaceFolderIndex> owned_folders;
@@ -4608,7 +4682,7 @@ namespace
 		if (loaded->id != chat.id || !loaded->imported_read_only || !loaded->native_session_id.empty() || loaded->parent_chat_id != chat.native_parent_session_id)
 			return fail("its native transcript belongs to a different parent.");
 		// ponytail: a journal with inline images needs the passive media save; it stays openable from its parent's tool call until import shares that route.
-		if (HasLocalDiscoveredPendingOriginals(*loaded)) return fail("it contains inline images. Open it from its parent chat instead.");
+		if (HasLocalDiscoveredPendingOriginals(*loaded)) return fail("it contains inline images, so open it from its parent chat instead.");
 		loaded->folder_id = chat.folder_id;
 		loaded->subagent_parent_chat_id = chat.subagent_parent_chat_id;
 		loaded->subagent_parent_created_at = chat.subagent_parent_created_at;
@@ -4641,7 +4715,11 @@ ChatHistorySyncService::ImportResult ChatHistorySyncService::ImportDiscoveredPro
 	{
 		if (discovery.publication_sync.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return result;
 		try { if (!discovery.publication_sync.get()) result.Fail("Imported history could not be fully synced to disk."); }
-		catch (const std::exception& error) { result.Fail(std::string("History sync failed: ") + error.what()); }
+		catch (const std::exception& error)
+		{
+			uam::diagnostics::Write(std::string("[history import] History sync failed: ") + error.what());
+			result.Fail("Imported history could not be synced to disk.");
+		}
 		discovery.publication_sync = {};
 		return result;
 	}
@@ -4653,7 +4731,11 @@ ChatHistorySyncService::ImportResult ChatHistorySyncService::ImportDiscoveredPro
 		{
 			prepared_owner = discovery.preparation.get();
 		}
-		catch (const std::exception& error) { result.Fail(std::string("History file preparation failed: ") + error.what()); }
+		catch (const std::exception& error)
+		{
+			uam::diagnostics::Write(std::string("[history import] History file preparation failed: ") + error.what());
+			result.Fail("History files could not be prepared for import.");
+		}
 		discovery.preparation = {};
 		if (!prepared_owner)
 			return result;
@@ -5106,7 +5188,10 @@ ChatHistorySyncService::ImportResult ChatHistorySyncService::ImportDiscoveredPro
 					                                   {
 						                                   candidate.skipped = true;
 						                                   if (malformed)
-							                                   candidate.error = "Codex history is unreadable, invalid, or exceeds import limits: " + uam::paths::Utf8PathString(candidate.codex_rollout) + ".";
+						                                   {
+							                                   uam::diagnostics::Write("[history import] Codex history is unreadable, invalid, or exceeds import limits: " + uam::paths::Utf8PathString(candidate.codex_rollout));
+							                                   candidate.error = "Codex history file is unreadable, invalid or too large to import.";
+						                                   }
 						                                   continue;
 					                                   }
 					                                   loaded->id = candidate.chat.id;
@@ -5236,10 +5321,11 @@ ChatHistorySyncService::RemoteOpenCodeDiscovery ChatHistorySyncService::Discover
 				if (polled.exit_code != 0)
 				{
 					ForgetRemoteOpenCodeVersion(version_key);
-					result.error = "Remote OpenCode session discovery failed (exit " +
-					               std::to_string(polled.exit_code) + "): " +
-					               uam::strings::NonEmptyOrFallback(
-					                   uam::strings::Trim(diagnostic), uam::strings::Trim(output));
+					uam::diagnostics::Write("[history import] Remote OpenCode session discovery failed (exit " +
+					                        std::to_string(polled.exit_code) + "): " +
+					                        uam::strings::TrimAndElide(uam::strings::NonEmptyOrFallback(
+					                            uam::strings::Trim(diagnostic), "no stderr; " + std::to_string(output.size()) + " output bytes"), 512));
+					result.error = "Could not list remote OpenCode sessions.";
 					return result;
 				}
 				result = ParseRemoteOpenCodeSessionList(output, open_code_v2);
@@ -5291,86 +5377,113 @@ ChatHistorySyncService::RemoteOpenCodeDiscovery ChatHistorySyncService::ParseRem
 	return result;
 }
 
+#if UAM_ENABLE_RUNTIME_OPENCODE_CLI || UAM_ENABLE_RUNTIME_CODEX_CLI
+namespace
+{
+	/// <summary>Imports a remote folder's native sessions. `make_chat` gives a session's id, title, provider and
+	/// timestamps, or nothing to skip it; the folder, host and workspace come from the folder. Each chat's history is read,
+	/// then the workspace and deletion records are checked again before it is saved, in that order, so a workspace that
+	/// changed or a chat deleted meanwhile is never restored. `branch_root_follows_id` keeps a new chat's branch root on
+	/// its final id (Codex).</summary>
+	template <class Session, class MakeChat>
+	ChatHistorySyncService::ImportResult ImportRemoteSessions(uam::AppState& app, const std::string& folder_id, std::string_view provider_label,
+	    const char* provider_id, ProviderProfile (*default_profile)(), const std::vector<Session>& sessions, MakeChat make_chat, bool branch_root_follows_id)
+	{
+		ChatHistorySyncService::ImportResult result;
+		const ChatFolder* matched_folder = ChatDomainService().FindFolderById(
+		    app, uam::strings::Trim(folder_id));
+		if (matched_folder == nullptr || uam::strings::IsBlank(matched_folder->directory) ||
+		    uam::paths::IsControllerLocalWorkspace(*matched_folder))
+		{
+			result.Fail("Remote " + std::string(provider_label) + " history scan requires a remote workspace folder.");
+			return result;
+		}
+		const ExecutionHost* host = uam::execution_hosts::Find(
+		    app.settings.execution_hosts, matched_folder->execution_host_id);
+		if (host == nullptr)
+		{
+			result.Fail("The remote execution host no longer exists.");
+			return result;
+		}
+		const ExecutionHost captured_host = *host;
+		const ChatFolder captured_folder = *matched_folder;
+		const fs::path captured_root = app.data_root;
+		const ProviderProfile* configured = ProviderProfileStore::FindById(app.provider_profiles, provider_id);
+		const ProviderProfile profile = configured ? *configured : default_profile();
+		NativeImportIndex import_index = LoadNativeImportIndex(app);
+		if (!import_index.tombstones_available)
+		{
+			result.Fail("Native-history deletion records could not be read; remote import stopped to avoid restoring deleted chats.");
+			return result;
+		}
+		for (const Session& session : sessions)
+		{
+			if (!uam::execution_hosts::RemotePathsMatch(host->platform, session.directory, matched_folder->directory)) continue;
+			std::optional<ChatSession> made = make_chat(session);
+			if (!made) continue;
+			++result.total_count;
+			ChatSession chat = std::move(*made);
+			chat.folder_id = matched_folder->id;
+			chat.execution_host_id = matched_folder->execution_host_id;
+			chat.workspace_directory = matched_folder->directory;
+			if (branch_root_follows_id) chat.branch_root_chat_id = chat.id;
+			chat.messages_loaded = false;
+			if (!PrepareNativeChatForImport(app.data_root, import_index, chat, "")) continue;
+			std::string error;
+			if (!LoadRemoteImportHistory(captured_host, profile, chat, error))
+			{
+				if (!error.empty()) result.Fail(std::move(error));
+				continue;
+			}
+			const ExecutionHost* current_host = uam::execution_hosts::Find(app.settings.execution_hosts, captured_host.id);
+			const ChatFolder* current_folder = ChatDomainService().FindFolderById(app, captured_folder.id);
+			if (app.data_root != captured_root || current_host == nullptr || current_host->runner_status != "ready" ||
+			    !uam::execution_hosts::SameConnection(captured_host, *current_host) || current_folder == nullptr ||
+			    current_folder->directory != captured_folder.directory || current_folder->execution_host_id != captured_folder.execution_host_id)
+			{ result.Fail("The remote workspace changed while history was being imported."); break; }
+			import_index = LoadNativeImportIndex(app);
+			if (!import_index.tombstones_available)
+			{ result.Fail("Deletion records changed while history was being imported."); break; }
+			const std::optional<std::string> native_key = PrepareNativeChatForImport(app.data_root, import_index, chat, "");
+			if (native_key && branch_root_follows_id) chat.branch_root_chat_id = chat.id;
+			if (native_key && SaveImportedNativeChat(app, import_index, chat, *native_key, {}, false))
+				++result.imported_count;
+			else if (native_key)
+				result.Fail("Failed to save imported " + std::string(provider_label) + " chat " + chat.native_session_id + ".");
+		}
+		return result;
+	}
+}
+#endif
+
 ChatHistorySyncService::ImportResult ChatHistorySyncService::ImportRemoteOpenCodeChatsForFolder(
     uam::AppState& app, const std::string& folder_id,
     const std::vector<RemoteOpenCodeSession>& sessions) const
 {
-	ImportResult result;
 #if UAM_ENABLE_RUNTIME_OPENCODE_CLI
-	const ChatFolder* matched_folder = ChatDomainService().FindFolderById(
-	    app, uam::strings::Trim(folder_id));
-	if (matched_folder == nullptr || uam::strings::IsBlank(matched_folder->directory) ||
-	    uam::paths::IsControllerLocalWorkspace(*matched_folder))
-	{
-		result.Fail("Remote OpenCode history scan requires a remote workspace folder.");
-		return result;
-	}
-	const ExecutionHost* host = uam::execution_hosts::Find(
-	    app.settings.execution_hosts, matched_folder->execution_host_id);
-	if (host == nullptr)
-	{
-		result.Fail("The remote execution host no longer exists.");
-		return result;
-	}
-	const ExecutionHost captured_host = *host;
-	const ChatFolder captured_folder = *matched_folder;
-	const fs::path captured_root = app.data_root;
-	const ProviderProfile* configured = ProviderProfileStore::FindById(app.provider_profiles, uam::provider_ids::kOpenCodeCli);
-	const ProviderProfile profile = configured ? *configured : ProviderProfileStore::DefaultOpenCodeProfile();
-	NativeImportIndex import_index = LoadNativeImportIndex(app);
-	if (!import_index.tombstones_available)
-	{
-		result.Fail("Native-history deletion records could not be read; remote import stopped to avoid restoring deleted chats.");
-		return result;
-	}
-	for (const RemoteOpenCodeSession& session : sessions)
-	{
-		if (!uam::execution_hosts::IsPortableId(session.id) ||
-		    !uam::execution_hosts::RemotePathsMatch(host->platform, session.directory,
-		                                             matched_folder->directory))
-			continue;
-		++result.total_count;
-		ChatSession chat;
-		chat.id = session.id;
-		chat.title = uam::execution_hosts::Bounded(session.title, 256);
-		if (chat.title.empty()) chat.title = "OpenCode session " + session.id;
-		chat.provider_id = uam::provider_ids::kOpenCodeCli;
-		chat.native_session_id = session.id;
-		chat.folder_id = matched_folder->id;
-		chat.execution_host_id = matched_folder->execution_host_id;
-		chat.workspace_directory = matched_folder->directory;
-		chat.created_at = IsoTimestampFromEpochMilliseconds(session.created_epoch_ms);
-		chat.updated_at = IsoTimestampFromEpochMilliseconds(session.updated_epoch_ms);
-		chat.messages_loaded = false;
-		if (!PrepareNativeChatForImport(app.data_root, import_index, chat, "")) continue;
-		std::string error;
-		if (!LoadRemoteImportHistory(captured_host, profile, chat, error))
-		{
-			if (!error.empty()) result.Fail(std::move(error));
-			continue;
-		}
-		const ExecutionHost* current_host = uam::execution_hosts::Find(app.settings.execution_hosts, captured_host.id);
-		const ChatFolder* current_folder = ChatDomainService().FindFolderById(app, captured_folder.id);
-		if (app.data_root != captured_root || current_host == nullptr || current_host->runner_status != "ready" ||
-		    !uam::execution_hosts::SameConnection(captured_host, *current_host) || current_folder == nullptr ||
-		    current_folder->directory != captured_folder.directory || current_folder->execution_host_id != captured_folder.execution_host_id)
-		{ result.Fail("The remote workspace changed while history was being imported."); break; }
-		import_index = LoadNativeImportIndex(app);
-		if (!import_index.tombstones_available)
-		{ result.Fail("Deletion records changed while history was being imported."); break; }
-		const std::optional<std::string> native_key = PrepareNativeChatForImport(app.data_root, import_index, chat, "");
-		if (native_key && SaveImportedNativeChat(app, import_index, chat, *native_key, {}, false))
-			++result.imported_count;
-		else if (native_key)
-			result.Fail("Failed to save imported OpenCode chat " + chat.native_session_id + ".");
-	}
+	return ImportRemoteSessions(app, folder_id, "OpenCode", uam::provider_ids::kOpenCodeCli, &ProviderProfileStore::DefaultOpenCodeProfile, sessions,
+	    [](const RemoteOpenCodeSession& session) -> std::optional<ChatSession>
+	    {
+		    if (!uam::execution_hosts::IsPortableId(session.id)) return std::nullopt;
+		    ChatSession chat;
+		    chat.id = session.id;
+		    chat.title = uam::execution_hosts::Bounded(session.title, 256);
+		    if (chat.title.empty()) chat.title = "OpenCode session " + session.id;
+		    chat.provider_id = uam::provider_ids::kOpenCodeCli;
+		    chat.native_session_id = session.id;
+		    chat.created_at = IsoTimestampFromEpochMilliseconds(session.created_epoch_ms);
+		    chat.updated_at = IsoTimestampFromEpochMilliseconds(session.updated_epoch_ms);
+		    return chat;
+	    },
+	    false);
 #else
 	(void)app;
 	(void)folder_id;
 	(void)sessions;
+	ImportResult result;
 	result.Fail("This provider is not included in this build.");
-#endif
 	return result;
+#endif
 }
 
 ChatHistorySyncService::RemoteOpenCodeTranscript
@@ -5399,10 +5512,10 @@ try
 	}
 	for (const char* key : {"nextCursor", "next_cursor"})
 		if (root.contains(key) && !root[key].is_null() && (!root[key].is_string() || !root[key].get_ref<const std::string&>().empty()))
-		{ result.error = "OpenCode export returned incomplete paginated history. Retry the import."; return result; }
+		{ result.error = "OpenCode returned incomplete history; retry the import."; return result; }
 	for (const char* key : {"hasMore", "has_more"})
 		if (root.contains(key) && (!root[key].is_boolean() || root[key].get<bool>()))
-		{ result.error = "OpenCode export returned incomplete paginated history. Retry the import."; return result; }
+		{ result.error = "OpenCode returned incomplete history; retry the import."; return result; }
 	result.verified_empty = root["messages"].empty();
 	const nlohmann::json& session_info = root["info"];
 	result.session_id = session_info.value("id", "");
@@ -5722,7 +5835,7 @@ std::optional<ChatSession> ChatHistorySyncService::LoadLocalCodexChildChat(const
 	std::optional<ChatSession> loaded = LoadCodexRolloutChat(*rollout, folder, &malformed, CodexSubagentRollouts::All, {}, false, {}, &chat);
 	if (malformed)
 	{
-		if (error != nullptr) *error = "Codex history is incomplete or could not be read. Try again.";
+		if (error != nullptr) *error = "Codex history is incomplete or could not be read.";
 		return std::nullopt;
 	}
 	if (loaded && loaded->native_session_id != chat.native_session_id)
@@ -5841,10 +5954,11 @@ ChatHistorySyncService::LoadRemoteOpenCodeTranscript(
 			if (polled.exit_code != 0)
 			{
 				ForgetRemoteOpenCodeVersion(version_key);
-				result.error = "OpenCode could not export the remote session (exit " +
-				               std::to_string(polled.exit_code) + "): " +
-				               uam::strings::NonEmptyOrFallback(
-				                   uam::strings::Trim(diagnostic), uam::strings::Trim(output));
+				uam::diagnostics::Write("[history import] OpenCode could not export the remote session (exit " +
+				                        std::to_string(polled.exit_code) + "): " +
+				                        uam::strings::TrimAndElide(uam::strings::NonEmptyOrFallback(
+				                            uam::strings::Trim(diagnostic), "no stderr; " + std::to_string(output.size()) + " output bytes"), 512));
+				result.error = "OpenCode could not export the remote session.";
 				return result;
 			}
 #if UAM_ENABLE_RUNTIME_OPENCODE_CLI
@@ -5854,7 +5968,8 @@ ChatHistorySyncService::LoadRemoteOpenCodeTranscript(
 				catch (const std::exception& refusal)
 				{
 					ForgetRemoteOpenCodeVersion(version_key);
-					result.error = std::string("OpenCode returned an unreadable remote export: ") + refusal.what();
+					uam::diagnostics::Write(std::string("[history import] OpenCode returned an unreadable remote export: ") + refusal.what());
+					result.error = "OpenCode returned a remote export UAM could not read.";
 					return result;
 				}
 			}
@@ -6017,85 +6132,31 @@ ChatHistorySyncService::ImportResult ChatHistorySyncService::ImportRemoteCodexCh
     uam::AppState& app, const std::string& folder_id,
     const std::vector<RemoteCodexSession>& sessions) const
 {
-	ImportResult result;
 #if UAM_ENABLE_RUNTIME_CODEX_CLI
-	const ChatFolder* matched_folder = ChatDomainService().FindFolderById(
-	    app, uam::strings::Trim(folder_id));
-	if (matched_folder == nullptr || uam::strings::IsBlank(matched_folder->directory) ||
-	    uam::paths::IsControllerLocalWorkspace(*matched_folder))
-	{
-		result.Fail("Remote Codex history scan requires a remote workspace folder.");
-		return result;
-	}
-	const ExecutionHost* host = uam::execution_hosts::Find(
-	    app.settings.execution_hosts, matched_folder->execution_host_id);
-	if (host == nullptr)
-	{
-		result.Fail("The remote execution host no longer exists.");
-		return result;
-	}
-	const ExecutionHost captured_host = *host;
-	const ChatFolder captured_folder = *matched_folder;
-	const fs::path captured_root = app.data_root;
-	const ProviderProfile* configured = ProviderProfileStore::FindById(app.provider_profiles, uam::provider_ids::kCodexCli);
-	const ProviderProfile profile = configured ? *configured : ProviderProfileStore::DefaultCodexProfile();
-	NativeImportIndex import_index = LoadNativeImportIndex(app);
-	if (!import_index.tombstones_available)
-	{
-		result.Fail("Native-history deletion records could not be read; remote import stopped to avoid restoring deleted chats.");
-		return result;
-	}
-	for (const RemoteCodexSession& session : sessions)
-	{
-		const std::string valid_id = uam::codex::ValidThreadIdOrEmpty(session.id);
-		if (valid_id.empty() ||
-		    !uam::execution_hosts::RemotePathsMatch(host->platform, session.directory,
-		                                             matched_folder->directory))
-			continue;
-		++result.total_count;
-		ChatSession chat;
-		chat.id = valid_id;
-		chat.title = uam::execution_hosts::Bounded(session.title, 256);
-		if (chat.title.empty()) chat.title = "Codex session " + valid_id;
-		chat.provider_id = uam::provider_ids::kCodexCli;
-		chat.native_session_id = valid_id;
-		chat.folder_id = matched_folder->id;
-		chat.execution_host_id = matched_folder->execution_host_id;
-		chat.workspace_directory = matched_folder->directory;
-		chat.branch_root_chat_id = chat.id;
-		chat.created_at = IsoTimestampFromEpochSeconds(session.created_epoch_seconds);
-		chat.updated_at = IsoTimestampFromEpochSeconds(session.updated_epoch_seconds);
-		chat.messages_loaded = false;
-		if (!PrepareNativeChatForImport(app.data_root, import_index, chat, "")) continue;
-		std::string error;
-		if (!LoadRemoteImportHistory(captured_host, profile, chat, error))
-		{
-			if (!error.empty()) result.Fail(std::move(error));
-			continue;
-		}
-		const ExecutionHost* current_host = uam::execution_hosts::Find(app.settings.execution_hosts, captured_host.id);
-		const ChatFolder* current_folder = ChatDomainService().FindFolderById(app, captured_folder.id);
-		if (app.data_root != captured_root || current_host == nullptr || current_host->runner_status != "ready" ||
-		    !uam::execution_hosts::SameConnection(captured_host, *current_host) || current_folder == nullptr ||
-		    current_folder->directory != captured_folder.directory || current_folder->execution_host_id != captured_folder.execution_host_id)
-		{ result.Fail("The remote workspace changed while history was being imported."); break; }
-		import_index = LoadNativeImportIndex(app);
-		if (!import_index.tombstones_available)
-		{ result.Fail("Deletion records changed while history was being imported."); break; }
-		const std::optional<std::string> native_key = PrepareNativeChatForImport(app.data_root, import_index, chat, "");
-		if (native_key) chat.branch_root_chat_id = chat.id;
-		if (native_key && SaveImportedNativeChat(app, import_index, chat, *native_key, {}, false))
-			++result.imported_count;
-		else if (native_key)
-			result.Fail("Failed to save imported Codex chat " + chat.native_session_id + ".");
-	}
+	return ImportRemoteSessions(app, folder_id, "Codex", uam::provider_ids::kCodexCli, &ProviderProfileStore::DefaultCodexProfile, sessions,
+	    [](const RemoteCodexSession& session) -> std::optional<ChatSession>
+	    {
+		    const std::string valid_id = uam::codex::ValidThreadIdOrEmpty(session.id);
+		    if (valid_id.empty()) return std::nullopt;
+		    ChatSession chat;
+		    chat.id = valid_id;
+		    chat.title = uam::execution_hosts::Bounded(session.title, 256);
+		    if (chat.title.empty()) chat.title = "Codex session " + valid_id;
+		    chat.provider_id = uam::provider_ids::kCodexCli;
+		    chat.native_session_id = valid_id;
+		    chat.created_at = IsoTimestampFromEpochSeconds(session.created_epoch_seconds);
+		    chat.updated_at = IsoTimestampFromEpochSeconds(session.updated_epoch_seconds);
+		    return chat;
+	    },
+	    true);
 #else
 	(void)app;
 	(void)folder_id;
 	(void)sessions;
+	ImportResult result;
 	result.Fail("This provider is not included in this build.");
-#endif
 	return result;
+#endif
 }
 
 ChatHistorySyncService::RemoteCodexTranscript
@@ -6115,10 +6176,10 @@ try
 	{
 		for (const char* key : {"nextCursor", "next_cursor"})
 			if (scope->contains(key) && !(*scope)[key].is_null() && (!(*scope)[key].is_string() || !(*scope)[key].get_ref<const std::string&>().empty()))
-			{ transcript.error = "Codex returned incomplete paginated history. Retry the import."; return transcript; }
+			{ transcript.error = "Codex returned incomplete history; retry the import."; return transcript; }
 		for (const char* key : {"hasMore", "has_more"})
 			if (scope->contains(key) && (!(*scope)[key].is_boolean() || (*scope)[key].get<bool>()))
-			{ transcript.error = "Codex returned incomplete paginated history. Retry the import."; return transcript; }
+			{ transcript.error = "Codex returned incomplete history; retry the import."; return transcript; }
 	}
 	transcript.session_id = uam::codex::ValidThreadIdOrEmpty((*thread)["id"].get<std::string>());
 	transcript.directory = (*thread)["cwd"].get<std::string>();
@@ -6312,7 +6373,7 @@ try
 		}
 	}
 	if (unmapped && !uam::HasImportedConversationContent(transcript.messages))
-	{ transcript.error = "Codex history contains entries that could not be imported. Retry after updating the provider."; return transcript; }
+	{ transcript.error = "Some Codex history could not be imported; update Codex and retry."; return transcript; }
 	transcript.success = true;
 	return transcript;
 }
@@ -6538,7 +6599,8 @@ ChatHistorySyncService::ImportResult ChatHistorySyncService::ImportAllNativeChat
 	const ProviderDiscoveryResult discovery = ProviderRuntime::DiscoverChatSources(native_provider);
 	if (!discovery.error.empty())
 	{
-		result.Fail(native_provider.title + " history discovery failed: " + discovery.error);
+		uam::diagnostics::Write("[history import] " + native_provider.title + " history discovery failed: " + discovery.error);
+		result.Fail(native_provider.title + " history could not be found.");
 		return result;
 	}
 
@@ -7005,7 +7067,7 @@ bool ChatHistorySyncService::MoveChatToFolder(uam::AppState& app, ChatSession& c
 
 	if (!uam::StopAndEraseCliTerminalForChat(app, chat.id))
 	{
-		app.status_line = "The terminal is still stopping. Retry moving the chat after it exits.";
+		app.status_line = "Wait for the terminal to stop before moving the chat.";
 		return false;
 	}
 	// A workspace move changes the native ownership key. Let the captured final
@@ -7013,7 +7075,7 @@ bool ChatHistorySyncService::MoveChatToFolder(uam::AppState& app, ChatSession& c
 	if (app.terminal_native_media && std::ranges::any_of(app.terminal_native_media->jobs, [&](const auto& work)
 	    { return work->final && work->expected.id == chat.id; }))
 	{
-		app.status_line = "Final terminal history is being saved. Retry moving this chat after it finishes.";
+		app.status_line = "Wait for the terminal history to finish saving before moving this chat.";
 		return false;
 	}
 	const ChatSession original_chat = chat;
@@ -7633,7 +7695,7 @@ std::vector<ChatSession> ChatHistorySyncService::OverlayLocalHistory(const uam::
 	{
 		if (error_out != nullptr)
 		{
-			*error_out = "Saved chat history could not be read. Reopen the chat and try again.";
+			*error_out = "Saved chat history could not be read; reopen the chat and try again.";
 		}
 		native_chats.clear();
 		return {};

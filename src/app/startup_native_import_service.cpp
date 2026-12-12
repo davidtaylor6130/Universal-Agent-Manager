@@ -1,4 +1,6 @@
+#include "app/host_admission_integration.h"
 #include "common/platform/background_thread_priority.h"
+#include "common/platform/child_process_priority.h"
 #include "app/startup_native_import_service.h"
 
 #include "app/chat_domain_service.h"
@@ -185,8 +187,8 @@ namespace uam
 			{
 				std::string titles;
 				for (const std::string& title : waiting) titles += (titles.empty() ? "" : ", ") + title;
-				discovery.result.Fail("Remote history on " + host.id + " could not be reached (" + strings::SafeLine(reason, 240, true) +
-				    "). UAM will retry automatically for these workspaces: " + titles + ".");
+				diagnostics::Write("Startup native history: remote history on host " + strings::SafeLine(host.id, 128, true) + " could not be reached: " + strings::SafeLine(reason, 240, true));
+				discovery.result.Fail("Remote history on " + host.id + " could not be reached; UAM will retry for these workspaces: " + titles + ".");
 			}
 			return discovery;
 		}
@@ -194,7 +196,8 @@ namespace uam
 		{
 			// A jthread body must not throw; the failure stays on this host's report.
 			ChatHistorySyncService::LocalHistoryDiscovery failed;
-			failed.result.Fail(std::string("Remote history discovery failed: ") + error.what());
+			diagnostics::Write(std::string("Startup native history: Remote history discovery failed: ") + error.what());
+			failed.result.Fail("Remote history discovery failed.");
 			return failed;
 		}
 	}
@@ -235,7 +238,7 @@ namespace uam
 				// ponytail: fixed at four hosts at once; a slot count from settings waits until someone runs more dead hosts than that.
 				for (std::size_t worker = 1; worker < std::min<std::size_t>(hosts.size(), 4); ++worker)
 				{
-					try { workers.emplace_back([&drain]() { uam::platform::LowerCurrentThreadToBackgroundPriority(); drain(); }); }
+					try { workers.emplace_back([&drain]() { uam::platform::LowerCurrentThreadToBackgroundPriority(); const uam::platform::ScopedChildProcessClass background_children(uam::platform::ChildProcessClass::Background); drain(); }); }
 					catch (const std::system_error&) { break; } // This thread still drains every host.
 				}
 				drain();
@@ -446,6 +449,7 @@ namespace uam
 		return std::async(std::launch::async, [scanner = m_scanner, request = std::move(request), stop = m_stop.get_token(), snapshot = std::move(snapshot)]()
 		{
 			uam::platform::LowerCurrentThreadToBackgroundPriority();
+			const uam::platform::ScopedChildProcessClass background_children(uam::platform::ChildProcessClass::Background);
 			ScanOutcome outcome;
 			outcome.discovery = scanner(request, stop);
 			// Filtering, owner resolution, identity keys and workspace planning all probe the file system; keep them here.
@@ -565,17 +569,18 @@ namespace uam
 		}
 		catch (const std::exception& error)
 		{
-			AddError(std::string("History discovery could not start: ") + error.what());
+			diagnostics::Write(std::string("Startup native history: History discovery could not start: ") + error.what());
+			AddError("History discovery could not start.");
 			m_phase = "complete";
 		}
 	}
 
-	void StartupNativeImportService::AddError(const std::string& error)
+	void StartupNativeImportService::AddError(const std::string& error, bool log, bool capped)
 	{
 		if (error.empty()) return;
 		const std::string message = strings::SafeLine(error, 512, true);
-		diagnostics::Write("Startup native history: " + message);
-		if (m_errors.size() < 20) m_errors.push_back(message);
+		if (log) diagnostics::Write("Startup native history: " + message);
+		if (!capped || m_errors.size() < 20) m_errors.push_back(message);
 		else ++m_omitted_error_count;
 	}
 
@@ -673,7 +678,8 @@ namespace uam
 		catch (const std::exception& error)
 		{
 			for (const StartupNativeImportRemoteScope& scope : m_scan_request.remote_scopes) scope.complete->store(true);
-			AddError(std::string("Remote history discovery could not start: ") + error.what());
+			diagnostics::Write(std::string("Startup native history: Remote history discovery could not start: ") + error.what());
+			AddError("Remote history discovery could not start.");
 		}
 		return true;
 	}
@@ -711,7 +717,9 @@ namespace uam
 	{
 		const bool settled = m_phase == "ready" || m_phase == "complete";
 		// An unreachable host's workspaces are retried in the background while the review stays open.
-		if (settled && m_scoped_scanner && !m_scan.valid() && !m_stop.stop_requested() && RemoteRetryDue()) (void)StartPendingRemoteScans(app);
+		// A retry is background work: it waits while this computer is at its background budget or busy.
+		if (settled && m_scoped_scanner && !m_scan.valid() && !m_stop.stop_requested() && RemoteRetryDue() &&
+		    AdmitBackgroundStart(app, "history-import:start", std::string(execution_hosts::kLocalHostId), false).admitted) (void)StartPendingRemoteScans(app);
 		if (m_phase == "scanning" || (settled && m_scan.valid()))
 		{
 			if (!m_scan.valid())
@@ -733,7 +741,8 @@ namespace uam
 			try { outcome = m_scan.get(); }
 			catch (const std::exception& error)
 			{
-				AddError(std::string("History discovery failed: ") + error.what());
+				diagnostics::Write(std::string("Startup native history: History discovery failed: ") + error.what());
+				AddError("History discovery failed.");
 				// Nothing was found, so there is nothing to plan again: an empty plan for the current state merges as nothing.
 				outcome.plan.emplace();
 				outcome.plan->app_fingerprint = AppPlanningFingerprint(app);
@@ -767,10 +776,27 @@ namespace uam
 			if (!outcome.replanned)
 			{
 				m_omitted_error_count += discovery.result.omitted_error_count;
+				// An automatic startup scan reports a history in a format the reader cannot read yet
+				// once, then stays quiet until the reader version or that history file changes; the
+				// history is still retried. An explicit Chat Data scan always lists it.
+				const bool startup_scan = !m_include_unregistered_local;
+				const std::unordered_set<std::string> already_reported = startup_scan
+				    ? ChatHistorySyncService().RecordNativeFormatRefusals(app.data_root, discovery.result.format_refusals) : std::unordered_set<std::string>{};
+				std::unordered_set<std::string> detailed;
+				for (const auto& refusal : discovery.result.format_refusals)
+					if (!already_reported.contains(refusal.message))
+					{
+						// The detailed line replaces the plain one in the log.
+						diagnostics::Write("Startup native history: " + strings::SafeLine(refusal.diagnostic, 512, true));
+						detailed.insert(refusal.message);
+					}
 				for (const std::string& error : discovery.result.errors)
 				{
 					if (continue_scan && error == "OpenCode history scan stopped before all sessions were read; retry to continue.") continue;
-					AddError(error);
+					if (already_reported.contains(error)) continue;
+					// Each reported refusal is listed outside the detail cap; there is one per conversation.
+					const bool refusal = detailed.contains(error);
+					AddError(error, !refusal, !refusal);
 				}
 			}
 			// The worker planned against the app as it was at launch. Merge only while nothing planning read has changed
@@ -985,7 +1011,7 @@ namespace uam
 			return false;
 		};
 		if (!m_include_unregistered_local || m_phase != "ready" || generation != m_generation)
-			return reject("History candidates changed. Review the current list.");
+			return reject("The history list changed; review the current list.");
 		const std::string name = strings::Trim(title);
 		if (name.empty() || name.size() > 256 || std::ranges::any_of(name, [](unsigned char character) { return character < 0x20 || character == 0x7f; }))
 			return reject("Enter a workspace name of at most 256 bytes on one line.");
@@ -1010,7 +1036,7 @@ namespace uam
 				if (candidate.chat.workspace_directory == found->chat.workspace_directory) assignment = candidate.owner;
 			}
 			if (assignment.id.empty()) assignment.id = ChatFolderStore::AllocateId(reserved);
-			if (assignment.id.empty()) return reject("A workspace identity could not be allocated. Try again.");
+			if (assignment.id.empty()) return reject("Could not create a workspace for this history; try again.");
 			assignment.title = name;
 			assignment.directory = found->chat.workspace_directory;
 			assignment.execution_host_id = "local";
@@ -1023,7 +1049,7 @@ namespace uam
 			if (candidate.owner.id.empty()) continue;
 			const ChatFolder* resolved = ChatHistorySyncService().StartupImportWorkspaceOwner(plan, candidate.chat, &plan_folders);
 			if (resolved == nullptr || resolved->id != candidate.owner.id)
-				return reject("This workspace conflicts with another reviewed assignment. Import that selection first, then discover again.");
+				return reject("This workspace conflicts with another choice; import that selection first, then discover again.");
 		}
 		// Group only the exact source path; no caller-supplied path can relocate native history.
 		const std::string source = found->chat.workspace_directory;
@@ -1048,7 +1074,7 @@ namespace uam
 			if (error_out != nullptr) *error_out = error;
 			return false;
 		};
-		if (m_phase != "ready" || generation != m_generation) return reject("History candidates changed. Review the current list.");
+		if (m_phase != "ready" || generation != m_generation) return reject("The history list changed; review the current list.");
 		if (import_all && (!selected_ids.empty() || !declined_ids.empty())) return reject("Import all cannot be combined with selected decisions.");
 		std::vector<std::string> selected_candidates = selected_ids;
 		if (import_all)
@@ -1076,9 +1102,9 @@ namespace uam
 		{
 			const std::unordered_map<std::string, const Candidate*>::const_iterator candidate = candidates_by_id.find(id);
 			if (candidate == candidates_by_id.end())
-				return reject("A history candidate is no longer available or its workspace changed. Review the current list.");
+				return reject("A history is gone or its workspace changed; review the current list.");
 			if (!folder_id.empty() && candidate->second->owner.id != folder_id)
-				return reject("A history candidate belongs to another workspace. Review the current list.");
+				return reject("A history belongs to another workspace; review the current list.");
 			if (std::ranges::find(selected_candidates, id) != selected_candidates.end() && candidate->second->owner.id.empty())
 				return reject("Assign a workspace to every selected history before importing.");
 		}
@@ -1088,7 +1114,7 @@ namespace uam
 			if (declined.contains(candidate.summary.candidate_id)) declined_chats.push_back(OwnershipMetadata(candidate.chat));
 		std::vector<std::string> added_keys;
 		if (!ChatHistorySyncService().AddNativeImportTombstones(app.data_root, declined_chats, added_keys))
-			return reject("Declined history could not be saved. No decisions were applied.");
+			return reject("Declined history could not be saved, so no choices were applied.");
 		if (!declined_chats.empty()) ++m_decision_revision;
 		const std::unordered_set<std::string> selected(selected_candidates.begin(), selected_candidates.end());
 		m_import.preparation_stop = std::stop_source{};
@@ -1191,13 +1217,24 @@ namespace uam
 		std::unordered_map<std::string, std::string> folders;
 		std::unordered_map<std::string, std::size_t> saved_children;
 		std::unordered_map<std::string, const ChatFolder*> owners;
+		// SSH children come from this session's own scan of the parent's host; staging reads them again from that host.
+		std::map<std::string, ExecutionHost> hosts;
 		for (const Child& child : m_children)
 		{
 			if (saved.contains(child.key)) { ++saved_children[child.parent_key]; continue; }
 			const auto parent = saved.find(child.parent_key);
 			if (parent == saved.end() || folders.contains(child.parent_key)) continue;
 			const ChatSession& chat = *parent->second;
-			if (chat.imported_read_only || !paths::IsControllerLocalWorkspace(chat)) continue;
+			if (chat.imported_read_only) continue;
+			const bool local = paths::IsControllerLocalWorkspace(chat);
+			const auto captured = local ? m_remote_hosts.end() : m_remote_hosts.find(chat.execution_host_id);
+			if (!local)
+			{
+				// The host must still be the connection that scan used, and ready now.
+				const ExecutionHost* host = execution_hosts::Find(app.settings.execution_hosts, chat.execution_host_id);
+				if (captured == m_remote_hosts.end() || host == nullptr || host->transport != "ssh" || host->runner_status != "ready" ||
+				    !execution_hosts::SameConnection(captured->second, *host)) continue;
+			}
 			// The staged import files a history under the workspace that owns its directory; a parent the user moved elsewhere is left alone.
 			const std::size_t position = static_cast<std::size_t>(parent->second - app.chats.data());
 			if (const auto known = planned ? m_saved_owners.find(position) : m_saved_owners.end(); known != m_saved_owners.end())
@@ -1205,15 +1242,24 @@ namespace uam
 				if (!known->second.empty() && known->second == chat.folder_id) folders.emplace(child.parent_key, chat.folder_id);
 				continue;
 			}
-			const auto [owner, fresh] = owners.try_emplace(chat.workspace_worktree_directory + '\n' + chat.workspace_directory, nullptr);
+			const auto [owner, fresh] = owners.try_emplace(chat.execution_host_id + '\n' + chat.workspace_worktree_directory + '\n' + chat.workspace_directory, nullptr);
 			if (fresh) owner->second = ChatHistorySyncService().StartupImportWorkspaceOwner(app, chat);
-			if (owner->second != nullptr && owner->second->id == chat.folder_id) folders.emplace(child.parent_key, chat.folder_id);
+			if (owner->second == nullptr || owner->second->id != chat.folder_id) continue;
+			if (!local)
+			{
+				// A remote workspace counts only as the folder that scan read, unchanged since.
+				const auto scanned = m_remote_folders.find(owner->second->id);
+				if (scanned == m_remote_folders.end() || scanned->second.directory != owner->second->directory || scanned->second.execution_host_id != owner->second->execution_host_id) continue;
+				hosts.insert_or_assign(captured->first, captured->second);
+			}
+			folders.emplace(child.parent_key, chat.folder_id);
 		}
 		if (folders.empty()) return false;
 		std::vector<Child> riders = CollectRiders(folders, std::move(saved_children));
-		std::erase_if(riders, [&](const Child& rider) { return saved.contains(rider.key) || !paths::IsControllerLocalWorkspace(rider.chat); });
+		std::erase_if(riders, [&](const Child& rider) { return saved.contains(rider.key) || (!paths::IsControllerLocalWorkspace(rider.chat) && !hosts.contains(rider.chat.execution_host_id)); });
 		if (riders.empty()) return false;
 		m_import.preparation_stop = std::stop_source{};
+		for (const auto& [id, host] : hosts) m_import.expected_hosts[id] = host;
 		QueueRiders(std::move(riders));
 		m_phase = "importing";
 		return true;

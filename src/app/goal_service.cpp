@@ -742,17 +742,6 @@ Goal* GoalService::FindGoalById(AppState& app, const std::string& chat_id, const
 	return const_cast<Goal*>(FindGoalById(static_cast<const AppState&>(app), chat_id, goal_id));
 }
 
-std::vector<Goal> GoalService::GetGoalsForChat(const AppState& app, const std::string& chat_id)
-{
-	const ChatSession* chat = FindChatConst(app, chat_id);
-	if (chat == nullptr)
-	{
-		return {};
-	}
-
-	return chat->goals;
-}
-
 bool GoalService::RemoveGoal(AppState& app, const std::string& chat_id, const std::string& goal_id,
                              std::string* error_out, bool* work_changed_out, GoalRemovalStage stage,
                              GoalRemovalPreparation* preparation, std::function<bool()> admitted_owner)
@@ -1171,6 +1160,9 @@ std::optional<GoalService::ReviewDecision> GoalService::ParseReviewDecision(cons
 			decision.current_step = uam::strings::Trim(it->value("currentStep", ""));
 			decision.last_verification = uam::strings::Trim(it->value("lastVerification", ""));
 		}
+		// Only the goal review refuses "stop" (usually meant blocked) and "yes" (names no decision): they get the repair
+		// turn instead of marking the goal achieved. ReviewDecisionRequest keeps both as complete for its other users.
+		if (decision.decision == "stop" || decision.decision == "yes") return std::nullopt;
 		// The same spellings the decision interface accepts for the review (ReviewDecisionRequest).
 		for (const auto& [spelling, option] : ReviewDecisionRequest().option_aliases)
 		{

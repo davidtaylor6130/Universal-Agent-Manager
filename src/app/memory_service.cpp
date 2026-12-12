@@ -1,6 +1,9 @@
+#include "app/host_admission_integration.h"
 #include "app/agent_run_scheduler.h"
 #include "common/platform/background_thread_priority.h"
+#include "common/platform/child_process_priority.h"
 #include "common/memory/extraction_receipts.h"
+#include "common/memory/memory_entry_format.h"
 #include "common/memory/memory_storage_guard.h"
 #include "common/memory/memory_worker_failure_pause.h"
 #include "remote/runner_client.h"
@@ -132,7 +135,7 @@ namespace
 		return uam::memory_levels::IsEnabled(MemoryLevel(app, chat));
 	}
 
-	constexpr const char* kMemoryInputPreparationError = "Memory scan input could not be prepared safely. History and progress are unchanged.";
+	constexpr const char* kMemoryInputPreparationError = "Memory scan input could not be prepared safely, so history and progress are unchanged.";
 	std::size_t MemoryWorkerStartIndex(const ChatSession& chat, int start_override);
 
 	void AddMemoryInputBytes(std::size_t& used, std::size_t amount)
@@ -567,11 +570,6 @@ namespace
 		return uam::strings::SafeLine(uam::nlohmann_json::StringViewOrEmpty(entry, key), max_chars);
 	}
 
-	std::string MemoryEntryLineOr(const nlohmann::json& entry, const char* key, std::string_view fallback, std::size_t max_chars)
-	{
-		return uam::strings::SafeLine(uam::nlohmann_json::TrimmedStringValueOr(entry, key, fallback), max_chars);
-	}
-
 	bool ShouldSaveWorkerMemoryEntry(const nlohmann::json& entry, std::string_view memory_level)
 	{
 		static constexpr std::string_view kRequiredFields[] = {"scope", "category", "title", "memory", "evidence", "confidence"};
@@ -660,92 +658,21 @@ namespace
 		return "[truncated to last " + std::to_string(kMaxWorkerLogBytes) + " bytes]\n" + std::string(uam::strings::Utf8Suffix(value, kMaxWorkerLogBytes));
 	}
 
-	std::string ReadFirstTitle(const fs::path& path)
+	/// <summary>The shared store draft for a worker entry that passed ShouldSaveWorkerMemoryEntry, capped like every
+	/// other memory entry; empty when it looks sensitive, which the worker skips instead of failing the batch.</summary>
+	std::optional<MemoryLibraryStore::Draft> WorkerEntryDraft(const nlohmann::json& entry, const std::string& chat_id, std::string extraction_key)
 	{
-		std::ifstream in;
-		if (!uam::io::OpenReadFile(path, in)) return "";
-		std::string line;
-		while (std::getline(in, line))
-		{
-			if (uam::strings::StartsWith(line, "# "))
-			{
-				return uam::strings::NormalizeComparableKey(line.substr(2));
-			}
-		}
-		return "";
-	}
-
-	using MemoryFileIndex = std::map<fs::path, std::map<std::string, fs::path>>;
-
-	fs::path FindExistingMemoryFile(const fs::path& category_path, const std::string& title, MemoryFileIndex& indexes)
-	{
-		const std::string wanted = uam::strings::NormalizeComparableKey(title);
-		if (wanted.empty() || !uam::paths::IsDirectoryNoThrow(category_path))
-		{
-			return {};
-		}
-
-		const std::pair<MemoryFileIndex::iterator, bool> category = indexes.try_emplace(category_path);
-		if (category.second)
-		{
-			std::error_code ec;
-			for (fs::directory_iterator it(category_path, ec), end; !ec && it != end; it.increment(ec))
-			{
-				const fs::directory_entry& item = *it;
-				if (uam::paths::IsRegularFileWithExtensionNoThrow(item, ".md"))
-					category.first->second.try_emplace(ReadFirstTitle(item.path()), item.path());
-			}
-		}
-		const std::map<std::string, fs::path>::const_iterator found = category.first->second.find(wanted);
-		return found == category.first->second.end() ? fs::path{} : found->second;
-	}
-
-	int ExistingCount(const std::string& text)
-	{
-		const std::string marker = "Occurrence count: ";
-		const std::size_t at = text.find(marker);
-		if (at == std::string::npos)
-		{
-			return 0;
-		}
-
-		const std::size_t value_start = at + marker.size();
-		const std::size_t value_end = text.find_first_of("\r\n", value_start);
-		return uam::parse::IntOr(text.substr(value_start, value_end == std::string::npos ? std::string::npos : value_end - value_start), 0);
-	}
-
-
-	struct MemoryMarkdownFields
-	{
-		std::string title;
-		std::string scope;
-		std::string category;
-		std::string confidence;
-		std::string source_chat_id;
-		std::string body;
-		std::string evidence;
-		std::vector<std::string> extraction_keys;
-		int occurrence_count = 1;
-	};
-
-	std::string BuildMemoryMarkdown(const MemoryMarkdownFields& fields)
-	{
-		std::string markdown = "# " + fields.title + "\n\n";
-		markdown += "Scope: " + fields.scope + "\n";
-		markdown += "Category: " + fields.category + "\n";
-		markdown += "Confidence: " + fields.confidence + "\n";
-		markdown += "Source chat: " + fields.source_chat_id + "\n";
-		for (const std::string& key : fields.extraction_keys) markdown += "Extraction key: " + key + "\n";
-		markdown += "Last observed: " + uam::time::TimestampNow() + "\n";
-		markdown += "Occurrence count: " + std::to_string(std::max(1, fields.occurrence_count)) + "\n\n";
-		markdown += "## Memory\n";
-		markdown += fields.body + "\n\n";
-		if (!fields.evidence.empty())
-		{
-			markdown += "## Evidence\n";
-			markdown += fields.evidence + "\n";
-		}
-		return markdown;
+		MemoryLibraryStore::Draft input;
+		input.category = MemoryEntryCategory(entry);
+		input.title = uam::nlohmann_json::StringViewOrEmpty(entry, "title");
+		input.memory = uam::nlohmann_json::StringViewOrEmpty(entry, "memory");
+		input.evidence = uam::nlohmann_json::StringViewOrEmpty(entry, "evidence");
+		input.confidence = uam::nlohmann_json::TrimmedStringValueOr(entry, "confidence", "medium");
+		input.source_chat_id = chat_id;
+		input.extraction_key = std::move(extraction_key);
+		MemoryLibraryStore::Draft draft;
+		if (!uam::memory::SanitizeEntryDraft(std::move(input), draft, nullptr)) return std::nullopt;
+		return draft;
 	}
 
 	bool IsMemoryPayload(const nlohmann::json& value)
@@ -959,7 +886,7 @@ namespace
 		prepared->processed_message_count = processed_message_count;
 		prepared->message_count = MessageCount(chat);
 		prepared->stop_token = stop_token;
-		MemoryFileIndex indexes;
+		std::map<fs::path, uam::memory::EntryTitleIndex> indexes;
 		const std::string extraction_key = processed_message_count < 0 ? "" :
 		    chat.id + ":" + std::to_string(std::min(processed_message_count, MessageCount(chat)));
 		for (const nlohmann::json& entry : parsed["memories"])
@@ -970,21 +897,14 @@ namespace
 			if (scope != "global" && workspace_root.empty()) continue;
 			const fs::path root = scope == "global" ? MemoryService::GlobalMemoryRoot(data_root) : MemoryService::LocalMemoryRoot(workspace_root);
 			if (root.empty()) continue;
-			const std::string category = MemoryEntryCategory(entry);
-			const std::string title = MemoryEntryLine(entry, "title", 700);
-			const std::string body = MemoryEntryLine(entry, "memory", 1400);
-			const std::string evidence = MemoryEntryLine(entry, "evidence", 900);
-			if (!uam::memory::IsSupportedCategory(category) || title.empty() || body.empty())
-			{
-				SetError(error_out, "Memory worker returned an entry with missing title/body or unsupported category."); return nullptr;
-			}
-			if (uam::sensitive::LooksSensitiveText(title + "\n" + body + "\n" + evidence)) continue;
+			const std::optional<MemoryLibraryStore::Draft> draft = WorkerEntryDraft(entry, chat.id, extraction_key);
+			if (!draft) continue;
 			if (!prepared->bindings.contains(root))
 			{
 				prepared->bindings.emplace(root, uam::paths::NormalizeExistingPath(root));
 				if (!MemoryService::EnsureMemoryLayout(root)) { SetError(error_out, "Failed to create memory layout."); return nullptr; }
 			}
-			const fs::path category_path = MemoryService::CategoryPath(root, category);
+			const fs::path category_path = MemoryService::CategoryPath(root, draft->category);
 			if (!prepared->categories.contains(category_path))
 			{
 				prepared->bindings.emplace(category_path, uam::paths::NormalizeExistingPath(category_path));
@@ -992,7 +912,9 @@ namespace
 				if (!revisions) { SetError(error_out, "Could not inspect saved memory entries."); return nullptr; }
 				prepared->categories.emplace(category_path, *revisions);
 			}
-			fs::path target = FindExistingMemoryFile(category_path, title, indexes);
+			const auto [index, fresh_index] = indexes.try_emplace(category_path);
+			if (fresh_index) index->second = uam::memory::IndexEntryTitles(category_path);
+			fs::path target = uam::memory::FindEntryFile(index->second, draft->title);
 			int count = 1;
 			std::vector<std::string> keys;
 			if (!target.empty())
@@ -1002,27 +924,16 @@ namespace
 				if (staged != prepared->entries.end()) existing = staged->second.content;
 				else if (!uam::io::TryReadTextFile(target, existing)) { SetError(error_out, "Failed to read existing memory entry."); return nullptr; }
 				keys = uam::memory::ExistingExtractionKeys(existing);
-				if (!extraction_key.empty() && uam::ranges::Contains(keys, extraction_key)) continue;
-				const int previous_count = ExistingCount(existing);
-				if (previous_count == std::numeric_limits<int>::max()) { SetError(error_out, "Memory occurrence count is too large."); return nullptr; }
-				count = previous_count + 1;
+				if (!draft->extraction_key.empty() && uam::ranges::Contains(keys, draft->extraction_key)) continue;
+				const std::optional<int> next = uam::memory::NextOccurrenceCount(existing);
+				if (!next) { SetError(error_out, "Memory occurrence count is too large."); return nullptr; }
+				count = *next;
 			}
 			else
-			{
-				const std::string slug = uam::strings::AsciiSlug(title, 72, "memory");
-				target = category_path / (slug + ".md");
-				for (int suffix = 2; uam::paths::PathExistsNoThrow(target) || prepared->entries.contains(target); ++suffix)
-					target = category_path / (slug + "-" + std::to_string(suffix) + ".md");
-			}
-			MemoryMarkdownFields fields;
-			fields.title = title; fields.scope = scope == "global" ? "global" : "local"; fields.category = category;
-			fields.confidence = MemoryEntryLineOr(entry, "confidence", "medium", 80); fields.source_chat_id = chat.id;
-			fields.body = body; fields.evidence = evidence; fields.occurrence_count = count;
-			if (!extraction_key.empty()) keys.push_back(extraction_key);
-			if (keys.size() > 32) keys.erase(keys.begin(), keys.end() - 32);
-			fields.extraction_keys = std::move(keys);
-			prepared->entries[target].content = BuildMemoryMarkdown(fields);
-			indexes[category_path].try_emplace(uam::strings::NormalizeComparableKey(title), target);
+				target = uam::memory::NewEntryPath(category_path, draft->title, [&prepared](const fs::path& path) { return uam::paths::PathExistsNoThrow(path) || prepared->entries.contains(path); });
+			uam::memory::AppendExtractionKey(keys, draft->extraction_key);
+			prepared->entries[target].content = uam::memory::BuildEntryMarkdown(*draft, scope == "global" ? "global" : "local", count, keys);
+			index->second.try_emplace(uam::memory::EntryTitleKey(draft->title), target);
 			++prepared->wrote_count;
 		}
 		if (!MemoryPreparationStorageMatches(*prepared)) { SetError(error_out, "Saved memory changed during preparation."); return nullptr; }
@@ -1033,7 +944,8 @@ namespace
 			uam::io::AtomicWriteResult result;
 			if (!uam::io::WriteAndSyncAtomicTemp(entry.second.temporary, entry.second.content, {}, result))
 			{
-				SetError(error_out, "Failed to prepare memory entry: " + result.error); return nullptr;
+				uam::diagnostics::Write("[memory] Failed to prepare memory entry: " + result.error);
+				SetError(error_out, "Could not prepare a memory entry."); return nullptr;
 			}
 			std::string().swap(entry.second.content);
 		}
@@ -1369,7 +1281,7 @@ namespace
 		}
 		if (result.exit_code == 127)
 		{
-			return "Memory worker command was not found. Check the configured CLI install and PATH.";
+			return "Memory worker command was not found; check the CLI install and PATH.";
 		}
 		if (result.exit_code >= 0)
 		{
@@ -1537,6 +1449,8 @@ namespace
 	// with backoff. Completion is always published so the UI thread can join the worker.
 	template <typename Body> void RunGuardedMemoryWorker(AsyncProcessTaskState& state, uam::AsyncMemoryExtractionState& extraction, Body&& body) noexcept
 	{
+		// Memory workers are background work: the provider they start runs below the user's own turns.
+		const uam::platform::ScopedChildProcessClass background_children(uam::platform::ChildProcessClass::Background);
 		try
 		{
 			body();
@@ -1548,7 +1462,7 @@ namespace
 			state.result.ok = false;
 			try
 			{
-				state.result.error = "Memory scan stopped after an internal error. History and progress are unchanged.";
+				state.result.error = "Memory scan stopped after an internal error, so history and progress are unchanged.";
 			}
 			catch (...)
 			{
@@ -1569,7 +1483,7 @@ namespace
 		// An ordinary preparation exception must not escape the worker thread.
 		// Allocator hard traps are not catchable; the input ceiling prevents the
 		// known unbounded full-file read rather than claiming to rescue a trap.
-		error = "Memory scan input could not be prepared safely. History and progress are unchanged.";
+		error = "Memory scan input could not be prepared safely, so history and progress are unchanged.";
 		return false;
 	}
 
@@ -1619,7 +1533,8 @@ namespace
 				    if (!HydrateMemoryWorkerInput(data_root, worker_chat, error))
 				    {
 					    extraction_state->hydration_failed = true;
-					    state->result.error = "Memory scan could not load chat history: " + error;
+					    uam::diagnostics::Write("[memory] Memory scan could not load chat history: " + error);
+					    state->result.error = "Memory scan could not load chat history.";
 				    }
 				    else
 				    {
@@ -1670,14 +1585,10 @@ namespace
 		{
 			if (stop_token.stop_requested()) { result.ok = false; result.canceled = true; result.error = "Memory scan canceled."; return result; }
 			if (!ShouldSaveWorkerMemoryEntry(entry, MemoryLevel(chat)) || uam::nlohmann_json::TrimmedStringValueOr(entry, "scope", "local") != "local") continue;
-			MemoryLibraryStore::Draft draft;
-			draft.category = MemoryEntryCategory(entry); draft.title = MemoryEntryLine(entry, "title", 160);
-			draft.memory = MemoryEntryLine(entry, "memory", 1400); draft.evidence = MemoryEntryLine(entry, "evidence", 900);
-			draft.confidence = MemoryEntryLineOr(entry, "confidence", "medium", 80); draft.source_chat_id = chat.id;
-			draft.extraction_key = chat.id + ":" + std::to_string(MessageCount(chat));
-			if (uam::sensitive::LooksSensitiveText(draft.title + "\n" + draft.memory + "\n" + draft.evidence)) continue;
+			const std::optional<MemoryLibraryStore::Draft> draft = WorkerEntryDraft(entry, chat.id, chat.id + ":" + std::to_string(MessageCount(chat)));
+			if (!draft) continue;
 			MemoryLibraryStore::Entry created;
-			if (!client.CreateMemoryEntry(uam::paths::PathFromUtf8(workspace), draft, created, &result.error, stop_token)) { result.ok = false; result.canceled = stop_token.stop_requested(); return result; }
+			if (!client.CreateMemoryEntry(uam::paths::PathFromUtf8(workspace), *draft, created, &result.error, stop_token)) { result.ok = false; result.canceled = stop_token.stop_requested(); return result; }
 			++extraction.remote_entry_count;
 		}
 		extraction.remote_applied = true;
@@ -1763,7 +1674,8 @@ namespace
 					    if (!HydrateMemoryWorkerInput(data_root, worker_chat, error))
 					    {
 						    extraction_state->hydration_failed = true;
-						    state->result.error = "Memory scan could not load chat history: " + error;
+						    uam::diagnostics::Write("[memory] Memory scan could not load chat history: " + error);
+						    state->result.error = "Memory scan could not load chat history.";
 						    return;
 					    }
 				    }
@@ -2207,7 +2119,12 @@ bool MemoryService::PublishPreparedWorkerOutput(uam::AppState& app, ChatSession&
 	for (const std::pair<const fs::path, PreparedMemoryOutput::Entry>& entry : prepared->entries)
 	{
 		const uam::io::AtomicWriteResult result = uam::io::CommitSyncedAtomicTemp(entry.first, entry.second.temporary);
-		if (!result.success) { SetError(error_out, "Failed to publish memory entry: " + result.error); return false; }
+		if (!result.success)
+		{
+			uam::diagnostics::Write("[memory] Failed to publish memory entry: " + result.error);
+			SetError(error_out, "Could not save a memory entry.");
+			return false;
+		}
 	}
 	if (!SaveMemoryProgress(app, chat, prepared->processed_message_count))
 	{
@@ -2702,6 +2619,19 @@ bool MemoryService::ProcessDueMemoryWork(uam::AppState& app)
 				continue;
 			}
 
+			// Background work: the worker's computer must have background budget and no load over the soft limit.
+			// A held scan goes back in the queue and is asked again; scans for other computers continue meanwhile.
+			const std::string worker_host = uam::paths::IsControllerLocalWorkspace(chat) ? std::string(uam::execution_hosts::kLocalHostId) : chat.execution_host_id;
+			uam::BackgroundAdmission admission = uam::AdmitBackgroundStart(app, "memory:" + chat.id, worker_host);
+			if (!admission.admitted)
+			{
+				const bool status_changed = app.memory_last_status != admission.message;
+				app.memory_last_status = admission.message;
+				RequeueMemoryWork(app, std::move(queued));
+				changed = changed || status_changed;
+				continue;
+			}
+			const std::size_t tasks_before = app.memory_extraction_tasks.size();
 			bool started_task = StartWorkerTask(app, chat, uam::paths::ResolveControllerWorkspaceRootPath(app, chat), queued.scan_start_message_index);
 			if (!started_task && !chat.messages_loaded)
 			{
@@ -2709,6 +2639,8 @@ bool MemoryService::ProcessDueMemoryWork(uam::AppState& app)
 			}
 			if (started_task)
 			{
+				if (app.memory_extraction_tasks.size() > tasks_before && admission.lease.Holds())
+					app.memory_extraction_tasks.back().host_admission_lease = std::make_shared<uam::host_admission::HeldLease>(std::move(admission.lease));
 				started = true;
 				changed = true;
 			}

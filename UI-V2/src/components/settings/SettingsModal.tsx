@@ -5,6 +5,7 @@ import { DataFolderSettingsSection, type DataFolderSettingsHandle } from './Data
 import { TypographySettings } from './TypographySettings'
 import { AppearanceDisplaySettings } from './AppearanceDisplaySettings'
 import { PermissionsSettings } from './PermissionsSettings'
+import { PermissionRulesSettings } from './PermissionRulesSettings'
 import { SaveButton, SettingRow, SettingsField, SettingsSection, StatusMark } from './SettingsPrimitives'
 import { localBuildLabel } from '../../services/updateCatalog'
 import { SettingsScopeBar } from './SettingsScopeBar'
@@ -14,13 +15,15 @@ import { PhoneRestartButton } from './PhoneRestartButton'
 import { AutomationSettings } from './AutomationSettings'
 import { SETTINGS_ALL_ENVIRONMENTS } from '../../utils/settingsScope'
 import { ProviderConnections } from './ProviderConnections'
-import { CentralProviderSettings, type CentralProviderSettingsHandle } from './CentralProviderSettings'
+import { CustomAcpAgentSettings, type CustomAcpAgentSettingsHandle } from './CustomAcpAgentSettings'
+import { CentralProviderSettings, type CentralAgentHighlight, type CentralProviderSettingsHandle } from './CentralProviderSettings'
+import { AGENT_SCOPE_LABEL, agentKey, listAgentDefinitions, type AgentDefinition } from './agentDefinitions'
 import { McpServerSetup } from './McpServerSetup'
 import { ComputerUseSettingRow } from './ComputerUseSettingRow'
 import { ExecutionRoutingSettings, type ExecutionRoutingSettingsHandle } from './ExecutionRoutingSettings'
 import { UnsavedChangesDialog } from './UnsavedChangesDialog'
 import { NumberField } from './NumberField'
-import { ANTIGRAVITY_ENABLED, CLAUDE_ENABLED, CODEX_ENABLED, COMPUTER_USE_ENABLED, COPILOT_ENABLED, GEMINI_ENABLED, MOBILE_COMPANION_ENABLED, OPENCODE_ENABLED, SSH_ENABLED } from '../../config/buildFeatures'
+import { ANTIGRAVITY_ENABLED, CLAUDE_ENABLED, CODEX_ENABLED, COMPUTER_USE_ENABLED, COPILOT_ENABLED, CUSTOM_ACP_ENABLED, GEMINI_ENABLED, MOBILE_COMPANION_ENABLED, OPENCODE_ENABLED, SSH_ENABLED } from '../../config/buildFeatures'
 import { copyTextToClipboard } from '../../utils/copySelection'
 import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import {
@@ -35,6 +38,7 @@ import {
   type MemoryWorkerBinding,
   type ProviderChatDefaults,
   type ProviderAgentImportPreview,
+  type ProviderAgentDiscovery,
   type UamAgentCycleShortcut,
   type ComputerUseAllowedApplication,
   type WindowsPowerShellPreference,
@@ -60,7 +64,7 @@ import { formatTimeoutDuration, TIMEOUT_RESTART_STEP_SECONDS } from '../chat/Tim
 import type { VoiceInputSettingsRequest } from '../../store/cpp/types'
 import { ProviderLogo } from '../shared/ProviderLogo'
 import { useShallow } from 'zustand/react/shallow'
-import { Cpu, Search, ArrowDown, ArrowLeft, ArrowUp, BookOpen, Brain, Check, ChevronRight, ClipboardList, Copy, Download, GripVertical, Upload, FolderOpen, Info, MemoryStick, MessageSquare, Mic, Minus, MousePointerClick, Palette, Pencil, Plus, RefreshCw, Route, Save, Server, Smartphone, Target, TerminalSquare, Trash2, TriangleAlert, Workflow, X, type LucideIcon } from 'lucide-react'
+import { Cpu, Search, ShieldCheck, ArrowDown, ArrowLeft, ArrowUp, BookOpen, Brain, Check, ChevronRight, ClipboardList, Copy, Download, GripVertical, Upload, FolderOpen, Info, MemoryStick, MessageSquare, Mic, Minus, MousePointerClick, Palette, Pencil, Plus, RefreshCw, Route, Save, Server, Smartphone, Target, TerminalSquare, Trash2, TriangleAlert, Workflow, X, type LucideIcon } from 'lucide-react'
 import { Button, Card, ConfirmDialog, Disclosure, EXIT_MS, IconButton, MenuItem, MenuSelect, Notice, Overlay, Presence, ProgressFill, RowButton, SegmentedControl, StatusDot, Swap, Switch, ViewportMenu, cx, motionAllowed, scaledMs, Reveal } from '../ui'
 import { ShellActionsSettings, type ShellActionsHandle } from './ShellActionsSettings'
 import { ComputePoolsSettings } from './ComputePoolsSettings'
@@ -71,6 +75,7 @@ import {
   CLAUDE_CLI_PROVIDER_ID,
   CODEX_CLI_PROVIDER_ID,
   COPILOT_CLI_PROVIDER_ID,
+  CUSTOM_ACP_PROVIDER_ID,
   DEFAULT_PROVIDER_ID,
   GEMINI_CLI_PROVIDER_ID,
   OPENCODE_CLI_PROVIDER_ID,
@@ -422,7 +427,7 @@ function memoryModelOptions(provider?: Provider, providerId = '', selectedModelI
   ]
 }
 
-type SettingsSectionId = `provider:${string}` | 'provider-summary' | 'permissions' | 'central-configuration' | 'appearance' | 'typography' | 'defaults' | 'agents' | 'cli-version' | 'remote-hosts' | 'routing' | 'phone' | 'automation' | 'voice-input' | 'memory-settings' | 'memory-store' | 'markdown-store' | 'goal-loops' | 'mcp-servers' | 'vcs' | 'editors' | 'shell-actions' | 'compute-pools' | 'chat-data' | 'storage-cleanup' | 'computer-use' | 'about'
+type SettingsSectionId = `provider:${string}` | 'provider-summary' | 'permissions' | 'permission-rules' | 'central-configuration' | 'appearance' | 'typography' | 'defaults' | 'agents' | 'cli-version' | 'remote-hosts' | 'routing' | 'phone' | 'automation' | 'voice-input' | 'memory-settings' | 'memory-store' | 'markdown-store' | 'goal-loops' | 'mcp-servers' | 'vcs' | 'editors' | 'shell-actions' | 'compute-pools' | 'chat-data' | 'storage-cleanup' | 'computer-use' | 'about'
 
 interface LocalChatBundleResult {
   cancelled: boolean
@@ -448,6 +453,7 @@ const AUTOMATION_SETTINGS_ENABLED = MOBILE_COMPANION_ENABLED && !isCompanionCont
 
 const SETTINGS_SECTIONS: SettingsSection[] = [
   { id: 'permissions', label: 'Permissions', icon: Check },
+  { id: 'permission-rules', label: 'Permission rules', icon: ShieldCheck },
   { id: 'appearance', label: 'Appearance', icon: Palette },
   { id: 'defaults', label: 'Chat defaults', icon: MessageSquare },
   { id: 'agents', label: 'Agents', icon: ClipboardList },
@@ -481,12 +487,18 @@ const SETTINGS_GROUPS: { label: string; sections: SettingsSectionId[] }[] = [
   { label: 'Providers', sections: ['provider-summary', ...SUPPORTED_CLI_PROVIDER_IDS.map(id => `provider:${id}` as SettingsSectionId)] },
   { label: 'Connections', sections: [...(SSH_ENABLED ? ['remote-hosts' as const, 'routing' as const] : []), 'mcp-servers'] },
   { label: 'Agent preferences', sections: ['central-configuration', 'agents', 'markdown-store', 'memory-settings', 'memory-store', 'shell-actions', 'goal-loops', 'compute-pools'] },
-  { label: 'Security', sections: ['permissions', ...(COMPUTER_USE_ENABLED ? ['computer-use' as const] : [])] },
+  { label: 'Security', sections: ['permissions', 'permission-rules', ...(COMPUTER_USE_ENABLED ? ['computer-use' as const] : [])] },
   { label: 'Workspace', sections: ['vcs', 'editors'] },
   { label: 'App', sections: ['chat-data', 'storage-cleanup', 'about'] },
 ]
 const PROVIDER_SEARCH_TERMS = [CODEX_ENABLED && 'codex', GEMINI_ENABLED && 'gemini', CLAUDE_ENABLED && 'claude', COPILOT_ENABLED && 'copilot', OPENCODE_ENABLED && 'opencode'].filter(Boolean).join(' ')
 /** Native agent files UAM can import, in menu order; only providers in this build. */
+/** How a replace confirmation names an agent's role before and after. */
+const AGENT_MODE_PHRASE: Record<string, string> = {
+  primary: 'a chat agent only',
+  subagent: 'delegate-only',
+  both: 'a chat agent that other agents can also use',
+}
 const AGENT_IMPORT_PROVIDER_OPTIONS = [
   ...(OPENCODE_ENABLED ? [{ value: OPENCODE_CLI_PROVIDER_ID, label: 'OpenCode' }] : []),
   ...(COPILOT_ENABLED ? [{ value: COPILOT_CLI_PROVIDER_ID, label: 'GitHub Copilot CLI' }] : []),
@@ -502,6 +514,7 @@ const UAM_CONTROL_PROTOCOLS = [
 // Terms name controls inside each page so searches work beyond sidebar titles.
 const SETTINGS_SEARCH_TERMS: Partial<Record<SettingsSectionId, string>> = {
   permissions: 'privacy local network microphone speech recording accessibility authorization',
+  'permission-rules': 'command rules allow deny ask list allowlist denylist ai review reviewer approve automatic patterns force push rm credentials test',
   vcs: 'git svn source control version control worktrees checkpoints commits revisions base branch merge squash patch pull',
   'storage-cleanup': 'data folder directory storage migration restart cleanup retention worktrees backup logs cache days',
   appearance: 'themes colours colors palettes dark light import export sidebar icons worktree paths compact working activity typography font fonts size text code monospace terminal message input',
@@ -844,6 +857,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
   const refreshUamAgents = useAppStore((s) => s.refreshUamAgents)
   const browseProviderAgentImport = useAppStore((s) => s.browseProviderAgentImport)
   const previewProviderAgentImport = useAppStore((s) => s.previewProviderAgentImport)
+  const discoverProviderAgents = useAppStore((s) => s.discoverProviderAgents)
   const importProviderAgent = useAppStore((s) => s.importProviderAgent)
   const refreshCliProviderVersion = useAppStore((s) => s.refreshCliProviderVersion)
   const applyCliProviderVersion = useAppStore((s) => s.applyCliProviderVersion)
@@ -899,20 +913,40 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
   const [favoriteAgentCandidate, setFavoriteAgentCandidate] = useState('')
   const [agentImportProvider, setAgentImportProvider] = useState(AGENT_IMPORT_PROVIDER_OPTIONS[0]?.value ?? '')
   const [agentImportPath, setAgentImportPath] = useState('')
+  /** OpenCode JSON(C) agent key chosen from discovery; a typed path clears it. */
+  const [agentImportEntry, setAgentImportEntry] = useState('')
+  const [agentImportDiscovery, setAgentImportDiscovery] = useState<ProviderAgentDiscovery | null>(null)
+  const [agentImportDiscovering, setAgentImportDiscovering] = useState(false)
   const [agentImportId, setAgentImportId] = useState('')
   const [agentImportAccess, setAgentImportAccess] = useState<'read' | 'write'>('read')
-  const [agentImportWorkspaceScope, setAgentImportWorkspaceScope] = useState(true)
+  // All workspaces by default: the agent store and every chat list it, with or without a workspace chat open.
+  const [agentImportWorkspaceScope, setAgentImportWorkspaceScope] = useState(false)
   const [agentImportAcknowledged, setAgentImportAcknowledged] = useState(false)
   const [agentImportPreview, setAgentImportPreview] = useState<ProviderAgentImportPreview | null>(null)
   const [agentImportBusy, setAgentImportBusy] = useState(false)
+  // Saved agents by `scope:id` that the import could overwrite; null until listed, so Replace is offered only for a known match.
+  const [agentImportExisting, setAgentImportExisting] = useState<Map<string, AgentDefinition> | null>(null)
+  const [confirmAgentReplace, setConfirmAgentReplace] = useState(false)
+  const [agentHighlight, setAgentHighlight] = useState<CentralAgentHighlight | null>(null)
   const agentImportRequest = useRef(0)
+  const agentImportProviderRef = useRef(agentImportProvider)
+  const agentImportTargetsRequest = useRef(0)
   const invalidateAgentImport = () => {
     agentImportRequest.current += 1
     setAgentImportPreview(null)
     setAgentImportAcknowledged(false)
     setAgentImportBusy(false)
+    setConfirmAgentReplace(false)
   }
-  useEffect(() => () => { agentImportRequest.current += 1 }, [])
+  const refreshAgentImportTargets = async () => {
+    const request = ++agentImportTargetsRequest.current
+    const listed = await listAgentDefinitions(activeSessionId)
+    if (request !== agentImportTargetsRequest.current) return
+    setAgentImportExisting(listed.ok ? new Map(listed.agents.filter((agent) => !agent.builtIn).map((agent) => [agentKey(agent), agent])) : null)
+  }
+  // Read when an import finishes: a user who has left the Agents page is not moved to Central setup.
+  const selectedSectionRef = useRef<SettingsSectionId>('appearance')
+  useEffect(() => () => { agentImportRequest.current += 1; agentImportTargetsRequest.current += 1 }, [])
   const [chatDataBusy, setChatDataBusy] = useState<'export' | 'import' | null>(null)
   const [chatDataFolder, setChatDataFolder] = useState('')
   const steerActiveTurnOnSend = useAppStore((state) => state.steerActiveTurnOnSend)
@@ -942,6 +976,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
   const cleanupRef = useRef<SettingsDraftHandle>(null)
   const dataFolderRef = useRef<DataFolderSettingsHandle>(null)
   const providerAvailabilityRef = useRef<SettingsDraftHandle>(null)
+  const customAcpRef = useRef<CustomAcpAgentSettingsHandle>(null)
   const [rawEditorNames, setRawEditorNames] = useState<Record<string, string>>({})
   const [rawExtensions, setRawExtensions] = useState<Record<string, string>>({})
   const [editorExit, setEditorExit] = useState<(() => void) | null>(null)
@@ -1010,6 +1045,10 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
     }
     else if (selectedSection === 'routing' && routingRef.current) routingRef.current.requestLeave(next)
     else if (selectedSection === 'voice-input' && voiceRef.current) voiceRef.current.requestLeave(next)
+    else if (CUSTOM_ACP_ENABLED && selectedSection === `provider:${CUSTOM_ACP_PROVIDER_ID}` && customAcpRef.current) {
+      const leaveAvailability = () => providerAvailabilityRef.current ? providerAvailabilityRef.current.requestLeave(next) : next()
+      customAcpRef.current.requestLeave(leaveAvailability)
+    }
     else if ((selectedSection === 'provider-summary' || selectedSection.startsWith('provider:')) && providerAvailabilityRef.current) providerAvailabilityRef.current.requestLeave(next)
     else if (selectedSection === 'memory-store' && memoryRef.current) memoryRef.current.requestLeave(next)
     else if (selectedSection === 'markdown-store' && markdownStoreRef.current) markdownStoreRef.current.requestLeave(next)
@@ -1039,10 +1078,12 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
       else setSettingsOpen(false)
     }))
   }
-  const changeSection = (requested: SettingsSectionId) => {
+  /** `onEnter` runs only when the section actually changes, not when a pending save or an unsaved-changes prompt keeps the user here. */
+  const changeSection = (requested: SettingsSectionId, onEnter?: () => void) => {
     const section = SETTINGS_SECTION_ALIASES[requested] ?? requested
     if (!SETTINGS_SECTIONS.some((entry) => entry.id === section) || section === selectedSection || mcpSaving || editorSavePending.current || remoteBusy) return
     requestThemeExit(() => requestSectionExit(() => {
+      onEnter?.()
       setThemeDraft(null)
       setSelectedSection(section)
       setOpenRemoteHostId(null)
@@ -1051,6 +1092,10 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
       setOpenCliVersionMenu(null)
     }))
   }
+
+  const changeSectionRef = useRef(changeSection)
+  changeSectionRef.current = changeSection
+  selectedSectionRef.current = selectedSection
 
   useImperativeHandle(ref, () => ({ requestClose, showMemory: () => changeSection('memory-store') }))
 
@@ -1913,9 +1958,12 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
     if (selectedSection === 'provider-summary') return <div className="grid">{availability('Provider availability')}<ProviderConnections selectedHostId={effectiveProviderSettingsHostId} onProviderSelect={id => changeSection(`provider:${id}`)} onMcpSelect={() => changeSection('mcp-servers')} onPreferencesSelect={() => changeSection('central-configuration')} /></div>
     if (selectedSection.startsWith('provider:')) {
       const providerId = selectedSection.slice('provider:'.length)
+      // The Custom ACP agent has no CLI to version and no central launch setup; its page is its launch configuration.
+      if (CUSTOM_ACP_ENABLED && providerId === CUSTOM_ACP_PROVIDER_ID) return <div className="grid">{availability('Availability', [providerId])}<CustomAcpAgentSettings ref={customAcpRef} />{renderSectionContent('defaults', providerId)}</div>
       return <div className="grid">{availability('Availability', [providerId])}{renderSectionContent('cli-version', providerId)}{renderSectionContent('defaults', providerId)}<ProviderConnections providerId={providerId} selectedHostId={effectiveProviderSettingsHostId} onMcpSelect={() => changeSection('mcp-servers')} onPreferencesSelect={() => changeSection('central-configuration')} /></div>
     }
     if (selectedSection === 'permissions') return <PermissionsSettings />
+    if (selectedSection === 'permission-rules') return <PermissionRulesSettings />
     if (COMPUTER_USE_ENABLED && selectedSection === 'computer-use') return renderComputerUse()
     if (selectedSection === 'appearance') {
       const themeChoices: Array<{ value: StoredTheme; label: string; swatch: ThemeSwatch }> = [
@@ -2291,7 +2339,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
 
     if (selectedSection === 'agents') {
       const selectableCustomAgents = activeUamAgents
-        .filter((agent) => !agent.builtIn && !favoriteUamAgentIds.includes(agent.id))
+        .filter((agent) => !agent.builtIn && !agent.delegateOnly && !favoriteUamAgentIds.includes(agent.id))
         .sort((left, right) => left.id.localeCompare(right.id))
       const selectedCandidate = selectableCustomAgents.some((agent) => agent.id === favoriteAgentCandidate)
         ? favoriteAgentCandidate
@@ -2306,39 +2354,104 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
         ;[next[index], next[target]] = [next[target], next[index]]
         updatePreferences(next)
       }
-      const previewImport = async () => {
-        if (agentImportBusy || !agentImportPath.trim()) return
+      // A picked candidate supersedes any preview still loading, whose result is then ignored.
+      const previewImport = async (path = agentImportPath.trim(), entry = agentImportEntry, supersede = false) => {
+        if ((agentImportBusy && !supersede) || !path) return
         const requestId = ++agentImportRequest.current
         setAgentImportPreview(null)
         setAgentImportBusy(true)
-        const preview = await previewProviderAgentImport(agentImportProvider, agentImportPath.trim())
+        const preview = await previewProviderAgentImport(agentImportProvider, path, entry)
         if (requestId !== agentImportRequest.current) return
         setAgentImportPreview(preview)
         setAgentImportId(preview?.suggestedId ?? '')
+        setAgentImportAccess(preview?.suggestedWorkspaceAccess === 'write' && preview.maxWorkspaceAccess !== 'read' ? 'write' : 'read')
         setAgentImportAcknowledged(false)
-        if (!preview) reportAppFailure('Preview failed.', agentImportPath.trim())
+        if (!preview) reportAppFailure('Preview failed.', path)
+        // Stay busy until saved agents are listed, so Import never turns into Replace under the pointer.
+        if (preview?.supported) await refreshAgentImportTargets()
+        if (requestId !== agentImportRequest.current) return
         setAgentImportBusy(false)
       }
+      const findAgents = async () => {
+        if (agentImportDiscovering) return
+        const provider = agentImportProvider
+        setAgentImportDiscovering(true)
+        const discovery = await discoverProviderAgents(provider, activeSessionId ?? '')
+        setAgentImportDiscovering(false)
+        if (provider !== agentImportProviderRef.current) return
+        setAgentImportDiscovery(discovery)
+        if (!discovery) reportAppFailure('Finding agents failed.', 'Enter a file path instead.')
+      }
+      const candidateKey = (candidate: { sourcePath: string; sourceEntry: string }) => `${candidate.sourcePath}\u0000${candidate.sourceEntry}`
+      const selectedCandidateKey = agentImportDiscovery?.candidates.some((candidate) => candidate.sourcePath === agentImportPath && candidate.sourceEntry === agentImportEntry)
+        ? candidateKey({ sourcePath: agentImportPath, sourceEntry: agentImportEntry })
+        : ''
+      const chooseCandidate = (key: string) => {
+        const candidate = agentImportDiscovery?.candidates.find((item) => candidateKey(item) === key)
+        if (!candidate) return
+        invalidateAgentImport()
+        setAgentImportPath(candidate.sourcePath)
+        setAgentImportEntry(candidate.sourceEntry)
+        void previewImport(candidate.sourcePath, candidate.sourceEntry, true)
+      }
+      const readOnlySource = agentImportPreview?.maxWorkspaceAccess === 'read'
+      const importNotes = agentImportPreview?.notes ?? []
       // Only a workspace-scoped import needs a chat; a global import is admitted without one.
       const importNeedsChat = agentImportWorkspaceScope && !activeSessionId
-      const runImport = async () => {
+      const importTargetId = agentImportId.trim().toLowerCase()
+      const importTargetScope = agentImportWorkspaceScope ? 'workspace' : 'global'
+      const importTargetWhere = agentImportWorkspaceScope ? 'in this workspace' : 'for all workspaces'
+      const importTarget = importTargetId ? agentImportExisting?.get(agentKey({ id: importTargetId, scope: importTargetScope })) : undefined
+      const importTargetExists = Boolean(importTarget)
+      // What replacing would change on the saved agent; the import sends no skills or delegates.
+      const replaceChanges = importTarget && agentImportPreview ? [
+        importTarget.mode !== agentImportPreview.mode && (agentImportPreview.mode === 'subagent'
+          ? 'It becomes delegate-only, so chats can no longer select it.'
+          : `It changes from being ${AGENT_MODE_PHRASE[importTarget.mode] ?? importTarget.mode} to being ${AGENT_MODE_PHRASE[agentImportPreview.mode] ?? agentImportPreview.mode}.`),
+        importTarget.workspaceAccess === 'read' && agentImportAccess === 'write' && 'It gains write access to the workspace.',
+        importTarget.workspaceAccess === 'write' && agentImportAccess === 'read' && 'It loses write access to the workspace.',
+        importTarget.skills.length > 0 && `It loses its ${importTarget.skills.length === 1 ? 'skill' : `${importTarget.skills.length} skills`}.`,
+        importTarget.delegates.length > 0 && 'It loses the agents it may delegate to.',
+      ].filter((change): change is string => Boolean(change)) : []
+      const runImport = async (replaceExisting = false) => {
         if (agentImportBusy || importNeedsChat || !agentImportPreview?.supported) return
+        // Overwriting a saved agent is never implicit: an existing ID asks first, and only that answer sends replaceExisting.
+        if (importTargetExists && !replaceExisting) { setConfirmAgentReplace(true); return }
         const requestId = ++agentImportRequest.current
+        const shownId = importTargetId
         setAgentImportBusy(true)
-        const imported = await importProviderAgent({
+        const result = await importProviderAgent({
           chatId: activeSessionId ?? '',
           providerId: agentImportProvider,
           sourcePath: agentImportPath.trim(),
+          sourceEntry: agentImportEntry,
           canonicalId: agentImportId.trim(),
           workspaceAccess: agentImportAccess,
           workspaceScope: agentImportWorkspaceScope,
           acknowledgeIgnoredFields: agentImportAcknowledged,
+          ...(replaceExisting ? { replaceExisting: true } : {}),
         })
         if (requestId !== agentImportRequest.current) return
-        if (imported) reportAppNotice(`Imported ${agentImportId.trim()}.`, 'success')
-        else reportAppFailure('Import failed.', 'The source or target may have changed; preview it again.')
-        if (imported) setAgentImportPreview(null)
+        setConfirmAgentReplace(false)
         setAgentImportBusy(false)
+        if (!result.ok) {
+          // One plain line with the backend's own reason, such as an existing agent or a permission policy that needs read access.
+          reportAppFailure(`Agent ${shownId} was not imported. ${result.error || 'Try again.'}`, '')
+          void refreshAgentImportTargets()
+          return
+        }
+        const where = result.scope === 'workspace' ? 'this workspace' : 'all workspaces'
+        reportAppNotice(result.mode === 'subagent'
+          ? `Imported ${result.id} as a delegate-only agent for ${where}.`
+          : `Imported ${result.id} for ${where}.`, 'success')
+        setAgentImportPreview(null)
+        setAgentImportExisting(null)
+        // Show the agent where it now lives: the agent store in Central setup, scrolled to and highlighted.
+        // Only from the Agents page, and the highlight is set only if the section really changes.
+        if (selectedSectionRef.current === 'agents') {
+          const highlight = { id: result.id, scope: result.scope, nonce: Date.now() }
+          changeSectionRef.current('central-configuration', () => setAgentHighlight(highlight))
+        }
       }
       return (
         <div className="grid gap-0">
@@ -2390,12 +2503,13 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
             />
             <AnimatedRows items={favoriteUamAgentIds} keyOf={(agentId) => agentId} render={(agentId) => {
               const index = favoriteUamAgentIds.indexOf(agentId)
-              const available = activeUamAgents.some((agent) => agent.id === agentId)
+              const listed = activeUamAgents.find((agent) => agent.id === agentId)
+              const available = Boolean(listed && !listed.delegateOnly)
               return (
                 <SettingRow
                   icon={<GripVertical size={14} aria-hidden />}
                   title={<span className="font-mono">{agentId}</span>}
-                  status={available ? undefined : <><StatusDot tone="warning" /> Unavailable in this workspace</>}
+                  status={available ? undefined : <><StatusDot tone="warning" /> {listed?.delegateOnly ? "Delegate-only: chats can't select it" : 'Unavailable in this workspace'}</>}
                   control={
                     <div className="flex items-center gap-1">
                       <span className="mr-2 text-xs" style={{ color: 'var(--text-3)' }}>{index + 1}</span>
@@ -2421,13 +2535,51 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
                   options={AGENT_IMPORT_PROVIDER_OPTIONS}
                   onChange={(value) => {
                     setAgentImportProvider(value)
+                    agentImportProviderRef.current = value
+                    setAgentImportDiscovery(null)
+                    setAgentImportEntry('')
                     invalidateAgentImport()
                   }}
                 />
               }
             />
+            <SettingRow
+              title="Native agent"
+              description={!agentImportDiscovery
+                ? 'Lists agents in the provider’s global and workspace folders.'
+                : agentImportDiscovery.unsupported || (agentImportDiscovery.candidates.length === 0
+                  ? 'None found in the provider’s agent folders.'
+                  : `${agentImportDiscovery.candidates.length} found`)}
+              htmlFor="agent-import-candidate"
+              control={
+                <div className="flex gap-2" style={{ width: 440, maxWidth: '100%' }}>
+                  {agentImportDiscovery && agentImportDiscovery.candidates.length > 0 && <div className="min-w-0 flex-1">
+                    <MenuSelect
+                      id="agent-import-candidate"
+                      label="Native agent"
+                      value={selectedCandidateKey}
+                      placeholder="Choose an agent"
+                      options={agentImportDiscovery.candidates.map((candidate) => ({
+                        value: candidateKey(candidate),
+                        label: candidate.alreadyImported ? `${candidate.id || candidate.sourceEntry} (imported)` : candidate.id || candidate.sourceEntry,
+                        description: `${candidate.scope === 'workspace' ? 'This workspace' : 'All projects'}${candidate.description ? ` · ${candidate.description}` : ''}`,
+                      }))}
+                      onChange={chooseCandidate}
+                    />
+                  </div>}
+                  <Button size="sm" variant="secondary" aria-busy={agentImportDiscovering || undefined} disabled={agentImportDiscovering} onClick={() => void findAgents()}>
+                    {agentImportDiscovery ? 'Refresh' : 'Find agents'}
+                  </Button>
+                </div>
+              }
+            />
+            <Reveal open={(agentImportDiscovery?.errors.length ?? 0) > 0}>
+              <Notice tone="warning" dismissible={false} dismissLabel="Dismiss" title="Some agent files were skipped">
+                {agentImportDiscovery?.errors.join(' ')}
+              </Notice>
+            </Reveal>
             <div className="grid gap-0">
-              <SettingRow title="Native Markdown file" htmlFor="agent-import-path" control={
+              <SettingRow title="Or a file path" htmlFor="agent-import-path" control={
                 <div className="flex gap-2" style={{ width: 440, maxWidth: '100%' }}>
                   <input
                     id="agent-import-path"
@@ -2435,6 +2587,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
                     value={agentImportPath}
                     onChange={(event) => {
                       setAgentImportPath(event.target.value)
+                      setAgentImportEntry('')
                       invalidateAgentImport()
                     }}
                     className="uam-field min-w-0 flex-1 font-mono"
@@ -2445,6 +2598,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
                     void browseProviderAgentImport(agentImportPath).then((path) => {
                       if (!path || requestId !== agentImportRequest.current) return
                       setAgentImportPath(path)
+                      setAgentImportEntry('')
                     })
                   }}>Browse</Button>
                   <Button size="sm" variant={agentImportPath.trim() ? 'primary' : 'secondary'} aria-busy={agentImportBusy || undefined} disabled={agentImportBusy || !agentImportPath.trim()} onClick={() => void previewImport()}>Preview</Button>
@@ -2459,7 +2613,14 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
                     description={agentImportPreview.mode || 'Unknown mode'}
                   />
                   <Reveal open={agentImportPreview.securityFields.length > 0}>
-                    <Notice tone="error" dismissible={false} dismissLabel="Dismiss">Blocked security/tool fields: {agentImportPreview.securityFields.join(', ')}</Notice>
+                    <Notice tone="error" dismissible={false} dismissLabel="Dismiss">Blocked fields: {agentImportPreview.securityFields.join(', ')}</Notice>
+                  </Reveal>
+                  <Reveal open={importNotes.length > 0}>
+                    <Notice tone="info" dismissible={false} dismissLabel="Dismiss" title="How this agent maps">
+                      <ul className="grid gap-1">
+                        {importNotes.map((note) => <li key={note}>{note}</li>)}
+                      </ul>
+                    </Notice>
                   </Reveal>
                   <Reveal open={agentImportPreview.ignoredFields.length > 0}>
                     <Notice tone="warning" dismissible={false} dismissLabel="Dismiss">Provider-only fields that will be omitted: {agentImportPreview.ignoredFields.join(', ')}</Notice>
@@ -2467,7 +2628,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
                   <Reveal open={Boolean(agentImportPreview.error)}><Notice tone="error" dismissible={false} dismissLabel="Dismiss">{agentImportPreview.error}</Notice></Reveal>
                   <Reveal open={agentImportPreview.supported}>
                     <>
-                      <SettingsField label="UAM agent ID" htmlFor="agent-import-id">
+                      <SettingsField label="UAM agent ID" htmlFor="agent-import-id" hint={importTargetExists ? `An agent named ${importTargetId} already exists ${importTargetWhere}. Rename it or replace it.` : undefined}>
                         <input
                           id="agent-import-id"
                           aria-label="Imported UAM agent ID"
@@ -2484,7 +2645,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
                             value={agentImportAccess}
                             options={[
                               { value: 'read', label: 'Read only', description: 'The imported agent cannot approve writes.' },
-                              { value: 'write', label: 'Read and write', description: 'The imported agent may request workspace changes.' },
+                              { value: 'write', label: 'Read and write', description: readOnlySource ? 'The source agent is read-only.' : 'The imported agent may request workspace changes.', disabled: readOnlySource },
                             ]}
                             onChange={(value) => setAgentImportAccess(value === 'write' ? 'write' : 'read')}
                           />
@@ -2495,8 +2656,8 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
                             label="Install scope"
                             value={agentImportWorkspaceScope ? 'workspace' : 'global'}
                             options={[
-                              { value: 'workspace', label: 'This workspace' },
-                              { value: 'global', label: 'All workspaces' },
+                              { value: 'global', label: AGENT_SCOPE_LABEL.global, description: 'Every chat can use it.' },
+                              { value: 'workspace', label: AGENT_SCOPE_LABEL.workspace, description: 'Only chats in this workspace can use it.' },
                             ]}
                             onChange={(value) => setAgentImportWorkspaceScope(value === 'workspace')}
                           />
@@ -2516,7 +2677,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
                           aria-busy={agentImportBusy || undefined}
                           disabled={agentImportBusy || importNeedsChat || !agentImportId.trim() || (agentImportPreview.ignoredFields.length > 0 && !agentImportAcknowledged)}
                           onClick={() => void runImport()}
-                        >Import agent</Button>
+                        >{importTargetExists ? 'Replace agent…' : 'Import agent'}</Button>
                       </div>
                     </>
                   </Reveal>
@@ -2526,6 +2687,11 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
               <Reveal open={importNeedsChat}><Notice tone="info" dismissible={false} dismissLabel="Dismiss">Open a workspace chat to import into this workspace, or choose All workspaces.</Notice></Reveal>
             </div>
           </SettingsSection>}
+          <ConfirmDialog open={confirmAgentReplace} title={`Replace ${importTargetId}?`} label={`Replace agent ${importTargetId}`} confirmLabel="Replace" busy={agentImportBusy} settingsOwned
+            onCancel={() => setConfirmAgentReplace(false)} onConfirm={() => void runImport(true)}>
+            <p>{`This overwrites the saved ${importTargetId} agent ${importTargetWhere}. Running chats keep their current copy.`}</p>
+            {replaceChanges.map((change) => <p key={change} className="mt-1">{change}</p>)}
+          </ConfirmDialog>
         </div>
       )
     }
@@ -3037,7 +3203,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
       return <ShellActionsSettings ref={shellRef}/>
     }
 
-    if (selectedSection === 'central-configuration') return <CentralProviderSettings ref={centralRef} />
+    if (selectedSection === 'central-configuration') return <CentralProviderSettings ref={centralRef} highlightAgent={agentHighlight} onHighlightShown={() => setAgentHighlight(null)} />
 
     if (selectedSection === 'mcp-servers') return <McpServerSetup key={settingsScope} onBusyChange={setMcpSaving} onDirtyChange={setMcpDraftDirty} scopeExecutionHostId={settingsScope} />
 

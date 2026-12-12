@@ -72,6 +72,9 @@ import type {
   OpenWorkspaceEditorResponse,
   ProviderChatDefaults,
   ProviderAgentImportPreview,
+  ProviderAgentDiscovery,
+  ProviderAgentImportOptions,
+  ProviderAgentImportOutcome,
   ProviderModelCatalog,
   VcsCommitMessageSuggestion,
   VcsCommitResult,
@@ -81,6 +84,8 @@ import type {
   VcsOriginReply,
   VcsOriginView,
   VcsUpdateResult,
+  VcsResolveChoice,
+  VcsResolveResult,
   VcsType,
 } from '../cpp/types'
 import type { AppState, AcceptedHistoryPage, AcpPromptPresentationObserver, ZustandSet, ZustandGet } from '../storeTypes'
@@ -139,6 +144,12 @@ function reportRefusal(title: string, reason: string | undefined, onFailure?: (r
   const shown = reason && !isRawBridgeError(reason) ? reason : ''
   if (onFailure) onFailure(shown)
   else reportAppFailure(`${title}. ${shown || 'Try again.'}`, '')
+}
+
+/** A backend refusal as one plain line; raw bridge failures give ''. */
+function oneLineRefusalReason(reason: string | undefined) {
+  if (!reason || isRawBridgeError(reason)) return ''
+  return reason.replace(/\s+/g, ' ').trim()
 }
 
 type AcceptedModel = Pick<Session, 'modelId' | 'reasoningEffort' | 'serviceTier' | 'serviceTierExplicit' | 'updatedAt'>
@@ -1699,8 +1710,16 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       if (!response.ok) return { ok: false, conflicts: false, revision: '', output: '', error: response.error || 'Failed to update the working copy.' }
       const data = cefPayloadOrRawResponse(response)
       return isRecord(data)
-        ? { ok: true, conflicts: data.conflicts === true, revision: stringOr(data.revision), output: stringOr(data.output), error: '' }
-        : { ok: true, conflicts: false, revision: '', output: '', error: '' }
+        ? { ok: true, conflicts: data.conflicts === true, revision: stringOr(data.revision), output: stringOr(data.output), warnings: Array.isArray(data.warnings) ? data.warnings.filter((line): line is string => typeof line === 'string' && line.length > 0) : [], error: '' }
+        : { ok: true, conflicts: false, revision: '', output: '', warnings: [], error: '' }
+    },
+
+    resolveVcsConflict: async (id: string, vcsType: VcsType, path: string, accept: VcsResolveChoice): Promise<VcsResolveResult> => {
+      if (!isCefContext()) return { ok: true, output: `Resolved conflicted state of '${path}'`, error: '' }
+      const response = await sendToCEF({ action: 'resolveVcsConflict', payload: { chatId: id, vcsType, path, accept } }, false)
+      if (!response.ok) return { ok: false, output: '', error: response.error || 'Failed to resolve the conflict.' }
+      const data = cefPayloadOrRawResponse(response)
+      return { ok: true, output: isRecord(data) ? stringOr(data.output) : '', error: '' }
     },
 
     cancelVcsRequest: (requestId: string) => {
@@ -2343,7 +2362,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       rememberPendingRequest(requestKey, requestId)
       const response = await sendToCEF<{ agents?: unknown[] }>({
         action: 'listUamAgents',
-        payload: { chatId: id },
+        payload: { chatId: id, includeDelegateOnly: true },
         requestId,
       })
       if (!response.ok) {
@@ -2354,9 +2373,10 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
         ? response.data.agents.flatMap((entry): UamAgentSummary[] => {
             if (!isRecord(entry)) return []
             const agentId = stringOr(entry.id).trim().toLowerCase()
-            const mode = stringOr(entry.mode)
-            if (!agentId || mode === 'subagent') return []
-            return [{ id: agentId, description: stringOr(entry.description), builtIn: Boolean(entry.builtIn) }]
+            if (!agentId) return []
+            const agent: UamAgentSummary = { id: agentId, description: stringOr(entry.description), builtIn: Boolean(entry.builtIn) }
+            // Listed so an imported helper is visible; the picker shows it as unselectable and the backend refuses it as a chat agent.
+            return [stringOr(entry.mode) === 'subagent' ? { ...agent, delegateOnly: true } : agent]
           })
         : builtIns
       if (isLatestPendingRequest(requestKey, response.requestId)) {
@@ -2378,24 +2398,36 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       return selected || null
     },
 
-    previewProviderAgentImport: async (providerId: string, sourcePath: string) => {
+    discoverProviderAgents: async (providerId: string, chatId = '') => {
       if (!isCefContext()) return null
-      const response = await sendToCEF<ProviderAgentImportPreview>({
-        action: 'previewProviderAgentImport',
-        payload: { providerId, sourcePath },
+      const response = await sendToCEF<ProviderAgentDiscovery>({
+        action: 'discoverProviderAgents',
+        payload: { providerId, chatId },
       })
       return response.ok ? response.data ?? null : null
     },
 
-    importProviderAgent: async (options: { chatId: string; providerId: string; sourcePath: string; canonicalId: string; workspaceAccess: 'read' | 'write'; workspaceScope: boolean; acknowledgeIgnoredFields: boolean }) => {
-      if (!isCefContext()) return false
-      const response = await sendToCEF<{ id?: string }>({
-        action: 'importProviderAgent',
-        payload: options,
+    previewProviderAgentImport: async (providerId: string, sourcePath: string, sourceEntry = '') => {
+      if (!isCefContext()) return null
+      const response = await sendToCEF<ProviderAgentImportPreview>({
+        action: 'previewProviderAgentImport',
+        payload: { providerId, sourcePath, sourceEntry },
       })
-      if (!response.ok) return false
+      return response.ok ? response.data ?? null : null
+    },
+
+    importProviderAgent: async (options: ProviderAgentImportOptions): Promise<ProviderAgentImportOutcome> => {
+      if (!isCefContext()) return { ok: false, error: '' }
+      const response = await sendToCEF<{ id?: string; mode?: string; scope?: string }>({
+        action: 'importProviderAgent',
+        payload: { ...options, sourceEntry: options.sourceEntry ?? '' },
+      })
+      if (!response.ok) return { ok: false, error: oneLineRefusalReason(response.error) }
       if (options.chatId) await get().refreshUamAgents(options.chatId)
-      return true
+      const scope = response.data?.scope === 'workspace' || response.data?.scope === 'global'
+        ? response.data.scope
+        : options.workspaceScope ? 'workspace' : 'global'
+      return { ok: true, id: stringOr(response.data?.id).trim() || options.canonicalId.trim().toLowerCase(), mode: stringOr(response.data?.mode), scope }
     },
 
     setSessionCommandSafetyTier: async (id: string, tier: 'off' | 'acceptEdits' | 'aiReview' | 'yolo') => {
@@ -3507,8 +3539,8 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       return response.ok ? { ok: true } : { ok: false, error: response.error || 'The secret was not delivered.' }
     },
 
-    forgetSavedSecret: async (sessionId: string, requestId: string) => {
-      const response = await sendToCEF({ action: 'forgetSavedSecret', payload: { chatId: sessionId, requestId } }, false)
+    forgetSavedSecret: async (sessionId: string, requestId: string, legacy = false) => {
+      const response = await sendToCEF({ action: 'forgetSavedSecret', payload: { chatId: sessionId, requestId, ...(legacy ? { legacy: true } : {}) } }, false)
       return response.ok ? { ok: true } : { ok: false, error: response.error || 'The saved secret was not forgotten.' }
     },
 

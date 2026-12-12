@@ -1,6 +1,7 @@
 #include "common/runtime/acp/acp_goal_loop.h"
 #include "common/provider/provider_ids.h"
 #include "common/runtime/acp/acp_session_internal.h"
+#include "common/utils/diagnostic_log.h"
 #include "common/runtime/acp/acp_session_runtime.h"
 
 #include "app/chat_domain_service.h"
@@ -131,7 +132,8 @@ namespace uam::acp_detail
 		bool BlockGoalAtIterationCap(AppState& app, AcpSessionState& session, ChatSession& chat, const std::string& owner_chat_id,
 		                             const std::string& goal_id, Goal& goal, CefRefPtr<CefBrowser> browser)
 		{
-			if (goal.loop_count < GoalService::IterationLimit(ChatDomainService().FindChatById(app, owner_chat_id), goal, app.settings))
+			// Stalled-loop auto-resumes run worker turns too, so unreviewed ones count until a review applies.
+			if (goal.loop_count + goal.unreviewed_resume_count < GoalService::IterationLimit(ChatDomainService().FindChatById(app, owner_chat_id), goal, app.settings))
 			{
 				return false;
 			}
@@ -187,7 +189,8 @@ namespace uam::acp_detail
 				}
 				catch (const std::exception& exception)
 				{
-					state->message = std::string("Automatic checkpoint preflight failed: ") + exception.what();
+					uam::diagnostics::Write(std::string("[checkpoint] Automatic checkpoint preflight failed: ") + exception.what());
+					state->message = "The automatic checkpoint check failed.";
 				}
 				catch (...)
 				{
@@ -198,7 +201,8 @@ namespace uam::acp_detail
 		}
 		catch (const std::exception& exception)
 		{
-			app.status_line = std::string("Could not start automatic checkpoint preflight: ") + exception.what();
+			uam::diagnostics::Write(std::string("[checkpoint] Could not start automatic checkpoint preflight: ") + exception.what());
+			app.status_line = "Could not start the automatic checkpoint check.";
 			return false;
 		}
 		session.turn_checkpoint_preflight_pending = true;
@@ -250,7 +254,8 @@ namespace uam::acp_detail
 					}
 					catch (const std::exception& exception)
 					{
-						state->message = std::string("Automatic checkpoint failed: ") + exception.what();
+						uam::diagnostics::Write(std::string("[checkpoint] Automatic checkpoint failed: ") + exception.what());
+						state->message = "Automatic turn checkpoint failed.";
 					}
 					catch (...)
 					{
@@ -261,7 +266,8 @@ namespace uam::acp_detail
 			}
 			catch (const std::exception& exception)
 			{
-				app.status_line = std::string("Could not start automatic checkpoint: ") + exception.what();
+				uam::diagnostics::Write(std::string("[checkpoint] Could not start automatic checkpoint: ") + exception.what());
+				app.status_line = "Could not start the automatic checkpoint.";
 				return false;
 			}
 			app.pending_chat_save_at_by_chat_id.erase(chat.id);
@@ -278,7 +284,7 @@ bool ResumeGoal(AppState& app, const std::string& chat_id, const std::string& go
 {
 	if (stage == GoalResumeStage::AfterReceipt && (!admitted_owner || !admitted_owner()))
 	{
-		if (error_out != nullptr) *error_out = "Goal durability ownership expired.";
+		if (error_out != nullptr) *error_out = "The goal changed before it could be saved.";
 		return false;
 	}
 	ChatSession* chat = ChatDomainService().FindChatById(app, chat_id);
@@ -291,7 +297,7 @@ bool ResumeGoal(AppState& app, const std::string& chat_id, const std::string& go
 	}
 	if (chat->imported_read_only)
 	{
-		if (error_out != nullptr) *error_out = "Imported transcripts are read-only. Create a new chat in a workspace to continue.";
+		if (error_out != nullptr) *error_out = "Imported transcripts are read-only; create a new chat in a workspace to continue.";
 		return false;
 	}
 	if (goal->status == GoalStatus::Complete && !restart)
@@ -329,7 +335,7 @@ bool ResumeGoal(AppState& app, const std::string& chat_id, const std::string& go
 		if (workspace.state != WorktreeLaunchPreparationState::Ready)
 		{
 			if (error_out) *error_out = workspace.state == WorktreeLaunchPreparationState::Pending
-			    ? "Workspace preparation is still running. Retry Resume after it finishes." : workspace.error;
+			    ? "Workspace preparation is still running; resume after it finishes." : workspace.error;
 			return false;
 		}
 	}
@@ -361,6 +367,7 @@ bool ResumeGoal(AppState& app, const std::string& chat_id, const std::string& go
 			goal->status = GoalStatus::Paused;
 			goal->tokens_used = 0;
 			goal->loop_count = 0;
+			goal->unreviewed_resume_count = 0;
 			goal->blocked_turn_count = 0;
 			goal->last_blocker.clear();
 			goal->last_blocker_kind.clear();
@@ -448,7 +455,6 @@ bool ResumeGoal(AppState& app, const std::string& chat_id, const std::string& go
 	}
 
 	if (deferred_queue) return true;
-	session->goal_auto_resume_attempts = 0;
 	session->crash_restart_attempts = 0;
 	session->goal_resume_suppressed = false;
 	return true;
@@ -730,11 +736,7 @@ void ScheduleGoalReviewAfterSuccessfulTurn(AppState& app, AcpSessionState& sessi
 		AppendGoalLoopDiagnostic(session, "skip_schedule_empty_turn_text", session.goal_review_goal_id, recent_assistant_text);
 		return;
 	}
-	if (GoalService::ParseReviewDecision(recent_assistant_text).has_value())
-	{
-		AppendGoalLoopDiagnostic(session, "skip_schedule_review_decision_output", session.goal_review_goal_id, recent_assistant_text);
-		return;
-	}
+	// Review turns returned above; a worker reply shaped like a decision is still worker output and gets reviewed.
 
 	const std::string owner_chat_id = GoalOwnerChatId(chat);
 	Goal* active_goal = GoalService::FindActiveGoal(app, owner_chat_id);
@@ -861,10 +863,12 @@ bool ResumeStalledGoalLoopIfNeeded(AppState& app, AcpSessionState& session, Chat
 		return true;
 	}
 
-	if (session.goal_auto_resume_attempts >= 3)
+	// Counted per goal and reset only by an applied review, so turn starts and completions cannot reopen the allowance.
+	if (active_goal->unreviewed_resume_count >= kGoalMaxUnreviewedResumes)
 	{
 		const std::string goal_id = active_goal->id;
-		GoalService::RecordBlocker(app, chat.id, goal_id, "Goal loop stalled and could not be auto-resumed.", kDecisionSourceFallback);
+		active_goal->last_diagnostic = "goal_blocked_auto_resume_exhausted";
+		GoalService::RecordBlocker(app, chat.id, goal_id, "Goal stopped: " + std::to_string(kGoalMaxUnreviewedResumes) + " automatic resumes in a row produced no goal review.", kDecisionSourceFallback);
 		(void)GoalService::UpdateGoalStatus(app, chat.id, goal_id, GoalStatus::Blocked);
 		AppendGoalLoopDiagnostic(session, "goal_blocked_auto_resume_exhausted", goal_id);
 		SaveChatQuietly(app, chat);
@@ -875,7 +879,8 @@ bool ResumeStalledGoalLoopIfNeeded(AppState& app, AcpSessionState& session, Chat
 		return true;
 	}
 
-	session.goal_auto_resume_attempts += 1;
+	active_goal->unreviewed_resume_count += 1;
+	SaveChatQuietly(app, chat);
 	// The session is idle, so any remaining goal-turn flags are leftovers of a
 	// failed queue or write; clear them before resuming.
 	session.goal_turn_kind.clear();
@@ -1070,7 +1075,7 @@ bool PollTurnCheckpointTasks(AppState& app, CefRefPtr<CefBrowser> browser)
 			{
 				message.checkpoint_sha = previous_sha;
 				message.checkpoint_parent_sha = previous_parent;
-				if (retry_metadata("Checkpoint metadata could not be saved. Waiting to retry.")) continue;
+				if (retry_metadata("Checkpoint details could not be saved; UAM will retry.")) continue;
 				app.status_line = "Automatic turn checkpoint failed.";
 			}
 		}
@@ -1230,7 +1235,6 @@ void CompletePromptTurnAndHandleGoalLoop(AppState& app, AcpSessionState& session
 	session.crash_restart_attempts = 0;
 	session.reconnect_attempts = 0;
 	session.reconnect_not_before_time_s = 0.0;
-	session.goal_auto_resume_attempts = 0;
 	if (continue_goal_loop && checkpoint_eligible && ScheduleTurnCheckpointCommit(
 	        app, session, chat, assistant_index, completed_goal_turn_kind, completed_review_turn, goal_id))
 	{
