@@ -1109,6 +1109,39 @@ UAM_TEST(QueueJournalSameEditSnapshotCannotResurrectConsumedInput)
 	UAM_ASSERT(ChatRepository::LoadLocalChat(temp.root, chat.id)->acp_queued_prompts.empty());
 }
 
+// Issue #968: the automatic memory sweep records progress for every idle chat. A chat file saved before the host was
+// stored failed the queue journal's owner check, so each progress save rewrote the whole transcript on the UI thread
+// (about 26 ms for a 12-message chat on the Windows build box, about 620 ms for a 2,000-message one) instead of
+// writing the small journal.
+UAM_TEST(QueueJournalMemoryProgressForChatWithoutStoredHostKeepsTranscript)
+{
+	TempDir temp("uam-queue-journal-legacy-host");
+	const fs::path primary = AppPaths::UamChatFilePath(temp.root, "legacy-host");
+	fs::create_directories(primary.parent_path());
+	nlohmann::json messages = nlohmann::json::array();
+	for (int index = 0; index < 12; ++index)
+		messages.push_back({{"role", index % 2 == 0 ? "user" : "assistant"}, {"content", "Message " + std::to_string(index)}});
+	// The shape the performance suite's fixture writes: no execution_host_id, workspace or native session.
+	const nlohmann::json legacy = {{"id", "legacy-host"}, {"title", "Legacy chat"}, {"provider_id", "codex-cli"},
+	    {"created_at", "2026-10-01 10:00:00"}, {"updated_at", "2026-10-02 10:00:00"}, {"messages", messages}};
+	UAM_ASSERT(uam::io::WriteTextFile(primary, legacy.dump()));
+	// A sidebar (summary-only) load, as startup reads chats, which also writes the summary cache.
+	std::optional<ChatSession> chat = ChatRepository::LoadLocalChat(temp.root, "legacy-host", false);
+	UAM_ASSERT(chat.has_value() && !chat->messages_loaded);
+	UAM_ASSERT_EQ(chat->execution_host_id, std::string("local"));
+	const std::string original = ReadFile(primary);
+	chat->memory_last_processed_message_count = 12;
+	chat->memory_last_processed_at = "2026-12-08T12:00:00Z";
+	bool full_save_required = true;
+	UAM_ASSERT(ChatRepository::SaveQueuedPromptOutbox(temp.root, *chat, &full_save_required));
+	UAM_ASSERT(!full_save_required);
+	UAM_ASSERT_EQ(ReadFile(primary), original);
+	const std::optional<ChatSession> reloaded = ChatRepository::LoadLocalChat(temp.root, "legacy-host", false);
+	UAM_ASSERT(reloaded.has_value() && !reloaded->acp_queue_storage_error);
+	UAM_ASSERT_EQ(reloaded->memory_last_processed_message_count, 12);
+	UAM_ASSERT_EQ(reloaded->acp_queue_storage_revision, chat->acp_queue_storage_revision);
+}
+
 UAM_TEST(QueueJournalAcknowledgedEditsPreserveTranscriptAndColdReload)
 {
 	TempDir temp("uam-queue-journal-roundtrip");

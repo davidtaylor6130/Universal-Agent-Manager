@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """The native runner service must survive bridges that close first, keep its descriptors out of the processes it starts, and never hang on a socket nobody serves."""
 import argparse
+import base64
 import json
 import os
 import pathlib
+import shutil
 import socket
 import struct
 import subprocess
@@ -74,6 +76,69 @@ def check_started_processes_hold_only_standard_streams(service, runner, path, wo
             request("process.remove", session)
 
 
+# Makes setenv fatal in a forked child that has not reached exec yet. Such a child of the multithreaded service can
+# wait forever on the environment lock another thread held at fork, piling up as `uam-runner start` processes (#871).
+FORKED_SETENV_SHIM = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <pthread.h>
+#include <unistd.h>
+static int forked;
+static void mark(void) { forked = 1; }
+__attribute__((constructor)) static void install(void) { pthread_atfork(0, 0, mark); }
+int setenv(const char* name, const char* value, int overwrite)
+{
+    if (forked) _exit(99);
+    return ((int (*)(const char*, const char*, int))dlsym(RTLD_NEXT, "setenv"))(name, value, overwrite);
+}
+"""
+
+
+def check_children_reach_exec_safely(runner, directory):
+    """A started process gets its environment without the child calling setenv between fork and exec."""
+    compiler = shutil.which("cc")
+    if compiler is None:
+        print("SKIP: no C compiler for the fork-safety check")
+        return
+    source, shim, path = directory / "forked-setenv.c", directory / "forked-setenv.so", str(directory / "f.sock")
+    source.write_text(FORKED_SETENV_SHIM)
+    subprocess.run([compiler, "-shared", "-fPIC", "-o", str(shim), str(source), "-ldl", "-lpthread"], check=True)
+    service = subprocess.Popen([str(runner), "serve", "--socket", path], stdin=subprocess.DEVNULL,
+                               env={**os.environ, "LD_PRELOAD": str(shim)})
+    try:
+        deadline = time.monotonic() + 10
+        while not listening(path):
+            assert service.poll() is None and time.monotonic() < deadline, "Runner service did not start."
+            time.sleep(0.01)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as bridge, bridge.makefile("rb") as replies:
+            bridge.connect(path)
+
+            def request(kind, **fields):
+                body = json.dumps({"id": kind, "type": kind, "sessionId": "fork", "controlToken": "token", **fields}).encode()
+                bridge.sendall(struct.pack(">I", len(body)) + body)
+                reply = json.loads(replies.read(struct.unpack(">I", replies.read(4))[0]))
+                assert reply.get("ok"), f"{kind} failed: {reply}"
+                return reply.get("result")
+
+            # The override reaches the program, which proves the environment was applied, not skipped.
+            request("process.start", cwd=str(directory), argv=["/bin/sh", "-c", 'printf "%s" "$UAM_FORK_CHECK"'],
+                    environment={"UAM_FORK_CHECK": "ran"})
+            output = b""
+            while (poll := request("process.poll"))["running"]:
+                output += base64.b64decode(poll["stdoutBase64"])
+                assert time.monotonic() < deadline + 10, "The started process never finished."
+                time.sleep(0.02)
+            output += base64.b64decode(poll["stdoutBase64"])
+            assert output == b"ran", f"The started process did not run with its environment (exit {poll.get('exitCode')})."
+            request("process.remove")
+        assert subprocess.run([str(runner), "stop", "--socket", path], timeout=15).returncode == 0
+        service.wait(timeout=15)
+    finally:
+        if service.poll() is None:
+            service.kill()
+            service.wait()
+
+
 def check_unserved_socket_cannot_hang(runner, directory):
     """A listener nobody accepts on, as a dead service leaves in a process it started, must not hold stop, bridge or start, and start replaces it."""
     path = str(directory / "u.sock")
@@ -131,11 +196,12 @@ def verify(runner):
                         break
             time.sleep(0.5)
             assert service.poll() is None, f"Runner service died after closed bridges (exit {service.returncode})."
-            if sys.platform == "linux":  # The three checks below read /proc and rely on Linux backlog behaviour.
+            if sys.platform == "linux":  # The checks below read /proc and rely on Linux backlog behaviour.
                 check_sockets_close_on_exec(service.pid)
                 directory = pathlib.Path(temporary).resolve()
                 check_started_processes_hold_only_standard_streams(service, runner, path, str(directory))
                 check_unserved_socket_cannot_hang(runner, directory)
+                check_children_reach_exec_safely(runner, directory)
             assert subprocess.run([str(runner), "stop", "--socket", path], timeout=15).returncode == 0
             service.wait(timeout=15)
         finally:

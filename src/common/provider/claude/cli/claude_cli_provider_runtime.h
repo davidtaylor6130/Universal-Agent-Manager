@@ -12,7 +12,7 @@ class ClaudeCliProviderRuntime final : public IProviderRuntime
 	bool ModelListIsAccountWide() const override { return true; }
 	std::vector<std::string> BuildInteractiveArgv(const ProviderProfile& profile, const ChatSession& chat, const AppSettings& settings) const override;
 	bool StageInteractiveAgentInstructions(const ExecutionHost& host, std::string_view instructions, std::vector<std::string>& argv, std::string& staged_context, std::string& error) const override;
-	std::vector<std::string> CustomAgentNativeSkillArgv() const override;
+	CustomAgentNativeLimits CustomAgentNativeLimitsFor(const CustomAgentNativeLimitRoute& route) const override;
 	bool StageCliHandoffContext(const ProviderCliHandoffStaging& staging, std::vector<std::string>& argv, std::string& error) const override;
 	MessageRole RoleFromNativeType(const ProviderProfile& profile, std::string_view native_type) const override;
 	std::vector<ChatSession> LoadHistory(const ProviderProfile& profile, const std::filesystem::path& data_root, const std::filesystem::path& native_history_chats_dir, const ProviderRuntimeHistoryLoadOptions& options) const override;
@@ -44,6 +44,11 @@ class ClaudeCliProviderRuntime final : public IProviderRuntime
 		return true;
 	}
 	bool SupportsAcpCompactionInstructions() const override { return true; }
+	/// A stdin user message with priority "next" reaches the running turn at its next tool boundary.
+	bool SupportsAcpSteering() const override { return true; }
+	/// The steer frame carries text only, so a steer with attachments keeps stop-then-send.
+	bool SupportsAcpSteeringAttachments() const override { return false; }
+	nlohmann::json OnAcpBuildSteer(uam::AcpSessionState& session, int request_id, const std::string& prompt, std::string& out_method) const override;
 	bool SupportsSavedImageRetry(const uam::AcpSessionState& session) const override;
 	bool SupportsRemoteOwnedImageRetry(const uam::AcpSessionState& session) const override;
 	nlohmann::json OnAcpBuildCancel(const uam::AcpSessionState& session, int request_id, std::string& out_method) const override;

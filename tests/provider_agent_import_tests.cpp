@@ -325,7 +325,8 @@ UAM_TEST(ClaudeGeminiAndCopilotAgentsImportWithToolListsMappedToTheirCeiling)
 	UAM_ASSERT_EQ(preview.max_workspace_access, std::string("read"));
 	UAM_ASSERT_EQ(preview.read_only_reason, std::string("tools lists only read tools"));
 	UAM_ASSERT_EQ(preview.ignored_fields, (std::vector<std::string>{"color", "model", "permissionMode", "skills", "tools"}));
-	UAM_ASSERT(AnyNoteContains(preview, "tools: UAM keeps the workspace-access limit only"));
+	UAM_ASSERT(AnyNoteContains(preview, "tools: UAM keeps the workspace-access and shell limits"));
+	UAM_ASSERT(AnyNoteContains(preview, "tools: lists no shell tool"));
 	UAM_ASSERT(!uam::AgentDefinitionService::ImportProviderAgent(data, {}, Request(uam::provider_ids::kClaudeCli, claude, "write"), nullptr, &error));
 	UAM_ASSERT(error.starts_with("workspaceAccess: tools lists only read tools"));
 	auto unacknowledged = Request(uam::provider_ids::kClaudeCli, claude, "read");

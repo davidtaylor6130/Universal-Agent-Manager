@@ -19,6 +19,7 @@ class CopilotCliProviderRuntime final : public IProviderRuntime
 	bool PrepareInteractiveSession(uam::AppState& app, ChatSession& chat, const ProviderProfile& profile, const std::string& resume_id, const ExecutionHost& execution_host, std::string* error_out) const override;
 	std::vector<std::string> BuildInteractiveArgv(const ProviderProfile& profile, const ChatSession& chat, const AppSettings& settings) const override;
 	bool StageInteractiveAgentInstructions(const ExecutionHost& host, std::string_view instructions, std::vector<std::string>& argv, std::string& staged_context, std::string& error) const override;
+	CustomAgentNativeLimits CustomAgentNativeLimitsFor(const CustomAgentNativeLimitRoute& route) const override;
 	bool StageCliHandoffContext(const ProviderCliHandoffStaging& staging, std::vector<std::string>& argv, std::string& error) const override;
 	MessageRole RoleFromNativeType(const ProviderProfile& profile, std::string_view native_type) const override;
 	std::vector<ChatSession> LoadHistory(const ProviderProfile& profile, const std::filesystem::path& data_root, const std::filesystem::path& native_history_chats_dir, const ProviderRuntimeHistoryLoadOptions& options) const override;
@@ -26,6 +27,8 @@ class CopilotCliProviderRuntime final : public IProviderRuntime
 	std::vector<std::string> BuildWorkerArgv(const ProviderProfile& profile, const AppSettings& settings, std::string_view prompt, std::string_view model_id) const override;
 	std::vector<std::string> BuildStructuredLaunchArgv(const ProviderProfile& profile, const ChatSession& chat) const override;
 	std::vector<std::pair<std::string, std::string>> BuildStructuredLaunchEnvironment(const ProviderProfile& profile, const ChatSession& chat) const override;
+	void PreApproveUamControlTools(std::vector<std::string>& argv, std::vector<std::pair<std::string, std::string>>& environment,
+	    const std::filesystem::path& private_directory, bool remote) const override;
 
 	const char* AcpProtocolKind() const override { return "copilot-sdk"; }
 	bool SupportsSavedImageRetry(const uam::AcpSessionState& session) const override;

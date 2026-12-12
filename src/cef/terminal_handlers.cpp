@@ -228,6 +228,7 @@ void UamQueryHandler::HandleStartCli(CefRefPtr<CefBrowser> browser, const nlohma
 				uam::CancelWorktreeLaunchPreparation(m_app, chat_id, request);
 				if (target != nullptr && target->native_session_setup_cancel == request)
 				{
+					target->should_launch = false;
 					target->native_session_setup_cancel.reset();
 					target->worktree_launch_pending = false;
 					target->worktree_launch_cancellation.reset();
@@ -307,7 +308,11 @@ void UamQueryHandler::HandleStartCli(CefRefPtr<CefBrowser> browser, const nlohma
 			        current == nullptr || current->execution_host_id != host_id || uam::paths::ResolveWorkspaceRootPath(m_app, *current) != workspace ||
 			        target->ui_attachment_id != attachment_id || !target->ui_attached)
 			    {
-				    if (target != nullptr && target->native_session_setup_cancel == baseline_cancel) target->native_session_setup_cancel.reset();
+				    if (target != nullptr && target->native_session_setup_cancel == baseline_cancel)
+				    {
+					    target->should_launch = false;
+					    target->native_session_setup_cancel.reset();
+				    }
 				    result = AsyncFailure(409, "The chat changed while its repository baseline was being saved.");
 				    return;
 			    }
@@ -356,6 +361,7 @@ void UamQueryHandler::HandleStartCli(CefRefPtr<CefBrowser> browser, const nlohma
 				    }
 				    if (request->stop_requested() || !target->ui_attached)
 				    {
+					    target->should_launch = false;
 					    target->native_session_setup_cancel.reset();
 					    cb->Failure(409, "Terminal start was canceled.");
 					    return true;
@@ -493,6 +499,7 @@ void UamQueryHandler::HandleStartCli(CefRefPtr<CefBrowser> browser, const nlohma
 					    if (!uam::StartCliTerminalForChat(m_app, *target, *current, target->rows, target->cols))
 						    response = AsyncFailure(500, target->last_error);
 				    }
+				    else target->should_launch = false;
 			    }
 			    if (!response.ok)
 			    {

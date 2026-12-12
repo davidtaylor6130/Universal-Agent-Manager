@@ -236,6 +236,13 @@ UAM_TEST(ProviderReadCeilingStructuredLaunchNeutralisesProviderConfiguration)
 	UAM_ASSERT_EQ(codex_mcp, (Argv{"--disable", "computer_use"}));
 }
 
+UAM_TEST(AgentCommandLimitLaunchKeepsComputerUseDetached)
+{
+	ChatSession limited = LaunchChat(uam::provider_ids::kCopilotCli, "default");
+	limited.launch_command_ceiling = true;
+	UAM_ASSERT(!uam::computer_use::AttachableForLaunch(limited));
+}
+
 UAM_TEST(ClaudeReadCeilingLaunchCarriesOnlyLocalAuthSettings)
 {
 #if UAM_ENABLE_RUNTIME_CLAUDE_CLI

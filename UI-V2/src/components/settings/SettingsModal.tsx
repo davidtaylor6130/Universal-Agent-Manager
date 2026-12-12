@@ -279,7 +279,7 @@ const PERMISSION_DEFAULT_OPTIONS: MemoryModelOption[] = [
   { id: 'off', label: 'Ask every time', detail: 'Leave every permission request for you.' },
   { id: 'acceptEdits', label: 'Accept edits', detail: 'Approve workspace file edits; ask for everything else.' },
   { id: 'aiReview', label: 'AI review', detail: 'An AI reviewer decides. Failures and doubts return to you.' },
-  { id: 'yolo', label: 'YOLO', detail: 'Approve every permission request once.' },
+  { id: 'yolo', label: 'YOLO', detail: 'Automatically approve commands and file changes.' },
 ]
 
 function providerDisplayName(provider?: Provider, fallbackId = '') {
@@ -3394,7 +3394,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
       </ConfirmDialog>
       <Presence open={Boolean(pendingDefaultYolo)}>{pendingDefaultYolo && <ConfirmDialog open title="Use YOLO by default?" confirmLabel="Use YOLO"
         onCancel={() => setPendingDefaultYolo(null)} onConfirm={() => { const pending = pendingDefaultYolo; setPendingDefaultYolo(null); updateProviderDefaults(pending.providerId, pending.defaults) }}>
-        New {pendingDefaultYolo.providerName} chats will automatically approve {COMPUTER_USE_ENABLED ? 'computer use, commands' : 'commands'}, file changes, and every other permission request.
+        New {pendingDefaultYolo.providerName} chats will automatically approve permission requests, including commands and file changes.{COMPUTER_USE_ENABLED && ' Enabling Computer Use still asks for approval.'}
       </ConfirmDialog>}</Presence>
       {SSH_ENABLED && <ConfirmDialog open={pendingHostRemoval !== null} title={`Remove ${pendingHostRemoval?.label ?? 'host'}?`} confirmLabel="Remove host" busy={isRemoteHostBusy(pendingHostRemoval?.id ?? '')}
         onCancel={() => setPendingHostRemoval(null)} onConfirm={() => { const host = pendingHostRemoval; if (host) void removeRemoteHost(host).then(() => { setPendingHostRemoval(null); if (openRemoteHostId === host.id) setOpenRemoteHostId(null) }) }}>

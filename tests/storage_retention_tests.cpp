@@ -45,8 +45,17 @@ UAM_TEST(StorageRetentionMalformedStartupFailsClosed)
 	fs::last_write_time(temp.root / "uam.log.1", fs::file_time_type::clock::now() - std::chrono::hours(24 * 30));
 	std::string error;
 	UAM_ASSERT(uam::diagnostics::StartFileLog(temp.root / "uam.log", error, 0));
+	// A failed assertion must not leave the process log active for the next case.
+	struct StopLog { ~StopLog() { uam::diagnostics::StopFileLog(); } } stop_log;
 	uam::AppState app; app.data_root = temp.root;
 	uam::StorageRetentionService service;
+	// The load runs on a worker; wait for it rather than for a fixed number of polls.
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+	while (!service.Ready() && std::chrono::steady_clock::now() < deadline)
+	{
+		service.Poll(app, {}, 1000000000000);
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
 	PollStorage(service, app, 1000000000000);
 	UAM_ASSERT(service.Ready());
 	UAM_ASSERT(app.settings.backup_log_retention_days == 0);

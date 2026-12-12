@@ -457,7 +457,12 @@ UAM_TEST(ManagedAntigravityDelegationPreservesParentPlanAndPermissionCeilings)
 	    &run_id, &error, "antigravity-cli"));
 	UAM_ASSERT(error.find("own provider") != std::string::npos);
 	fixture.app.chats.front().provider_id = "antigravity-cli";
-	UAM_ASSERT(uam::AgentRunScheduler::Enqueue(fixture.app, "root", {}, "worker", "Inspect only.",
+	// Antigravity has no setting that keeps its own skills and subagents inside a custom agent's lists.
+	UAM_ASSERT(!uam::AgentRunScheduler::Enqueue(fixture.app, "root", {}, "worker", "Inspect only.",
+	    &run_id, &error, "antigravity-cli"));
+	UAM_ASSERT(error.find("skills and subagents within this agent's lists") != std::string::npos);
+	UAM_ASSERT(fixture.app.agent_runs.empty() && fixture.app.chats.size() == 1);
+	UAM_ASSERT(uam::AgentRunScheduler::Enqueue(fixture.app, "root", {}, "plan", "Inspect only.",
 	    &run_id, &error, "antigravity-cli"));
 	UAM_ASSERT_EQ(fixture.app.agent_runs.size(), std::size_t{1});
 	const auto& run = fixture.app.agent_runs.front();
@@ -1531,13 +1536,10 @@ except Exception as error:
 			app.settings.memory_level_default = "off"; app.settings.memory_recall_budget_bytes = 0;
 			app.provider_profiles = {ProviderProfileStore::DefaultAntigravityProfile()};
 			app.provider_profiles.front().interactive_command = ShellQuoteForTest(executable.string());
-			captured.id = "private-native-reader"; captured.description = "Private ordinary delegated peer";
-			captured.mode = "subagent"; captured.workspace_access = "read";
-			captured.instructions = "PRIVATE-CAPTURED-READ-CEILING: Read only; return the assigned answer without tools or delegates.";
+			// The built-in Plan agent: Antigravity refuses custom agents, whose skills and delegates lists it cannot keep.
 			std::string error;
-			UAM_ASSERT(uam::AgentDefinitionService::SaveGlobalAgent(app.data_root, captured, &error));
 			const auto catalog = uam::AgentDefinitionService::Load(app.data_root, workspace);
-			const auto loaded = std::ranges::find(catalog.definitions, captured.id, &uam::AgentDefinition::id);
+			const auto loaded = std::ranges::find(catalog.definitions, std::string("plan"), &uam::AgentDefinition::id);
 			UAM_ASSERT(loaded != catalog.definitions.end()); captured = *loaded;
 			ChatSession parent = ChatDomainService().CreateNewChat({}, "antigravity-cli");
 			root_id = parent.id; parent.execution_host_id = "local"; parent.routing_mode = "explicit";
@@ -1674,10 +1676,6 @@ UAM_TEST(AntigravityOrdinaryPublicDelegateRunsPrivateChildAndReturnsOwnedStatus)
 	UAM_ASSERT_EQ(before_launch->model_id, fixture.child_model);
 	UAM_ASSERT_EQ(before_launch->approval_mode, std::string("plan"));
 	UAM_ASSERT_EQ(before_launch->command_safety_tier, parent_before->command_safety_tier);
-	// A later edit must not widen the already captured read ceiling or replace its instructions.
-	uam::AgentDefinition edited = fixture.captured;
-	edited.workspace_access = "write"; edited.instructions = "PRIVATE-LATER-WRITE-DEFINITION: This is not the captured delegate.";
-	UAM_ASSERT(uam::AgentDefinitionService::SaveGlobalAgent(fixture.app.data_root, edited, &error));
 	fixture.Await([&] { return fs::exists(fixture.temp.root / "child-input.json"); });
 	const auto input = Json::parse(ReadFile(fixture.temp.root / "child-input.json"));
 	UAM_ASSERT_EQ(input.at("model"), Json(fixture.child_model));
@@ -1685,7 +1683,6 @@ UAM_TEST(AntigravityOrdinaryPublicDelegateRunsPrivateChildAndReturnsOwnedStatus)
 	UAM_ASSERT_EQ(input.at("count"), Json(1));
 	const std::string delivered = input.at("request").at("message").at("content").get<std::string>();
 	UAM_ASSERT(delivered.find(fixture.captured.instructions) != std::string::npos);
-	UAM_ASSERT(delivered.find(edited.instructions) == std::string::npos);
 	const auto* child_runtime = uam::FindAcpSessionForChat(fixture.app, queued.transcript_chat_id);
 	UAM_ASSERT(child_runtime && child_runtime->running && child_runtime->processing && child_runtime->managed_launch_attempted);
 	UAM_ASSERT_EQ(child_runtime->provider_id, std::string("antigravity-cli"));

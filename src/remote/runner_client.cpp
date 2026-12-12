@@ -435,10 +435,14 @@ namespace uam::remote
 		m_leasedChannelTake = response["capabilities"].value("leasedChannelTake", false);
 		m_providerNativeContext = response["capabilities"].value("providerNativeContext", false);
 		m_centralProviderConfiguration = response["capabilities"].value("centralProviderConfiguration", false);
+#if UAM_ENABLE_RUNTIME_GEMINI_CLI
 		m_geminiThinkingConfiguration = response["capabilities"].value("geminiThinkingConfiguration", false);
+#endif
 		m_hostInstructionsOnlyConfiguration = response["capabilities"].value("hostInstructionsOnlyConfiguration", false);
 		m_providerConfigurationLocation = response["capabilities"].value("providerConfigurationLocation", false);
+#if UAM_ENABLE_RUNTIME_CLAUDE_CLI
 		m_claudeTerminalFastConfiguration = response["capabilities"].value("claudeTerminalFastConfiguration", false);
+#endif
 		m_processOutputAcknowledgement = m_expectedProtocolVersion >= 3 &&
 		    response["capabilities"].value("processOutputAcknowledgement", false);
 		return true;
@@ -660,12 +664,20 @@ namespace uam::remote
 		if (!uam::provider_setup::ReadFile(source / "owner.json", bytes, error)) { if (error_out) *error_out = error; return false; }
 		const nlohmann::json manifest = nlohmann::json::parse(bytes, nullptr, false);
 		if (!uam::provider_setup::ValidateManifest(manifest, error)) { if (error_out) *error_out = error; return false; }
-		if ((manifest.contains("geminiThinking") && !m_geminiThinkingConfiguration) ||
-		    (manifest.contains("claudeTerminalFastMode") && !m_claudeTerminalFastConfiguration))
+#if UAM_ENABLE_RUNTIME_GEMINI_CLI
+		if (manifest.contains("geminiThinking") && !m_geminiThinkingConfiguration)
 		{
-			if (error_out) *error_out = "Update the SSH helper before using the required Gemini thinking or Claude terminal speed override.";
+			if (error_out) *error_out = "Update the SSH helper before using the required Gemini thinking override.";
 			return false;
 		}
+#endif
+#if UAM_ENABLE_RUNTIME_CLAUDE_CLI
+		if (manifest.contains("claudeTerminalFastMode") && !m_claudeTerminalFastConfiguration)
+		{
+			if (error_out) *error_out = "Update the SSH helper before using the required Claude terminal speed override.";
+			return false;
+		}
+#endif
 		if (manifest.contains("hostInstructionsOnly") && !m_hostInstructionsOnlyConfiguration)
 		{
 			if (error_out) *error_out = "Update the SSH helper before launching on a host with host instructions.";
@@ -2138,9 +2150,13 @@ namespace uam::remote
 		m_leasedChannelTake = false;
 		m_providerNativeContext = false;
 		m_centralProviderConfiguration = false;
+#if UAM_ENABLE_RUNTIME_GEMINI_CLI
 		m_geminiThinkingConfiguration = false;
+#endif
 		m_hostInstructionsOnlyConfiguration = false;
 		m_providerConfigurationLocation = false;
+#if UAM_ENABLE_RUNTIME_CLAUDE_CLI
 		m_claudeTerminalFastConfiguration = false;
+#endif
 	}
 }

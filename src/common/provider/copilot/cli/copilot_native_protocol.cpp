@@ -1352,6 +1352,12 @@ nlohmann::json CopilotCliProviderRuntime::OnAcpBuildPrompt(uam::AcpSessionState&
 {
 	if (session.manual_compaction_pending) { method.clear(); return nullptr; }
 	method = "session.send";
+	if ((!session.active_uam_agent_command_limits.empty() || session.launch_command_ceiling) &&
+	    !uam::copilot::managed_read::CommandPolicyReady(session))
+	{
+		session.last_error = "Copilot has not confirmed the managed shell permission for this session.";
+		return nullptr;
+	}
 	session.copilot_native_state["activeTurnSerial"] = session.turn_serial;
 	session.copilot_native_state["sendAccepted"] = false;
 	session.copilot_native_state["turnObserved"] = false;
@@ -1479,7 +1485,9 @@ catch (...)
 
 nlohmann::json CopilotCliProviderRuntime::OnAcpBuildSteer(uam::AcpSessionState& session, int request_id, const std::string& prompt, std::string& method) const
 {
-	if (session.manual_compaction_pending)
+	if (session.manual_compaction_pending ||
+	    ((session.launch_command_ceiling || !session.active_uam_agent_command_limits.empty()) &&
+	     !uam::copilot::managed_read::CommandPolicyReady(session)))
 	{
 		method.clear();
 		return nullptr;
@@ -2016,6 +2024,7 @@ bool CopilotCliProviderRuntime::OnAcpHandleMessage(uam::AppState& app, uam::AcpS
 	const nlohmann::json event = JsonObjectValue(params, "event");
 	const nlohmann::json data = JsonObjectValue(event, "data");
 	const std::string type = Text(event, "type");
+	if (uam::copilot::managed_read::ObserveCommandPolicyEvent(app, session, chat, event)) return true;
 	uam::copilot::managed_read::ObserveEvent(app, session, chat, event);
 	if (SavedImageState(session) != nullptr && Text(*SavedImageState(session), "phase") != "rejected" &&
 	    (type == "session.model_change" || type == "session.start" || type == "session.resume" || type == "session.auto_tier_switch_failed") &&

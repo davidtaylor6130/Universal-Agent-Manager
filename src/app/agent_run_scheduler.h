@@ -117,12 +117,16 @@ namespace uam
 		static bool InitialSessionOwned(const AppState& app, const AcpSessionState& session, const ChatSession& chat);
 
 		static bool ValidateRequestedReasoningEffort(const AppState&, const ChatSession&, const AcpSessionState* session, std::string* error_out = nullptr);
+		/// `caller_delegates` is the captured delegates list of a top-level custom agent that asks to delegate: the
+		/// requested agent must be on it. Null for a person's @agent mention and for Build and Plan, which have no list.
 		static bool Enqueue(AppState& app, const std::string& root_chat_id,
 		                    const std::string& parent_run_id, const std::string& agent_id,
 		                    const std::string& task, std::string* run_id_out = nullptr,
 		                    std::string* error_out = nullptr, const std::string& provider_id = {},
 		                    const std::string& model_id = {}, bool additional_read_only_ceiling = false,
-		                    const std::optional<std::string>& reasoning_effort = std::nullopt);
+		                    const std::optional<std::string>& reasoning_effort = std::nullopt,
+		                    const std::vector<std::string>* caller_delegates = nullptr,
+		                    bool user_authored_mention = false);
 		static bool TryEnqueueMention(AppState& app, const std::string& root_chat_id,
 		                              const std::string& text, bool* handled_out,
 		                              std::string* run_id_out = nullptr,

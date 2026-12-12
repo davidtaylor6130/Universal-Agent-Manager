@@ -64,7 +64,9 @@ namespace uam::computer_use
 
 	bool AttachableForLaunch(const ChatSession& chat)
 	{
-		return AvailableForChat(chat) && uam::approval_modes::AppApprovalModeOrEmpty(chat.approval_mode) != uam::approval_modes::kPlanApprovalMode;
+		// Computer Use could type commands into another app, so an agent with command limits never gets it.
+		return AvailableForChat(chat) && !chat.launch_command_ceiling &&
+		       uam::approval_modes::AppApprovalModeOrEmpty(chat.approval_mode) != uam::approval_modes::kPlanApprovalMode;
 	}
 
 	std::string EffectiveBackend(const ChatSession& chat)

@@ -9,12 +9,15 @@
 #include <csignal>
 #include <cstring>
 #include <fcntl.h>
+#include <map>
 #include <poll.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
+
+extern char** environ;
 
 namespace uam::platform_linux_impl
 {
@@ -177,6 +180,27 @@ namespace uam::platform_linux_impl
 					}
 					return false;
 				}
+				// Built before fork: the child of this multithreaded process may only make async-signal-safe calls, and a
+				// setenv or allocation there can wait forever on a lock another thread held at fork (#871).
+				std::map<std::string, std::string> environment_values;
+				for (char** entry = environ; entry != nullptr && *entry != nullptr; ++entry)
+				{
+					const std::string value(*entry);
+					const std::size_t separator = value.find('=');
+					if (separator != 0 && separator != std::string::npos) environment_values[value.substr(0, separator)] = value.substr(separator + 1);
+				}
+				for (const auto& [name, value] : environment) environment_values[name] = value; // A later override wins, as setenv did.
+				std::vector<std::string> environment_entries;
+				environment_entries.reserve(environment_values.size());
+				for (const auto& [name, value] : environment_values) environment_entries.push_back(name + "=" + value);
+				std::vector<char*> child_environment;
+				child_environment.reserve(environment_entries.size() + 1);
+				for (std::string& entry : environment_entries) child_environment.push_back(entry.data());
+				child_environment.push_back(nullptr);
+				std::vector<char*> arguments;
+				arguments.reserve(argv.size() + 1);
+				for (const std::string& argument : argv) arguments.push_back(const_cast<char*>(argument.c_str()));
+				arguments.push_back(nullptr);
 				// Read before fork: the child may only make async-signal-safe calls.
 				// Never raise: a helper already running at or below this niceness passes its own on unchanged.
 				int child_nice = uam::platform::SpawnPriorityFor(uam::platform::CurrentChildProcessClass()).unix_nice;
@@ -206,13 +230,8 @@ namespace uam::platform_linux_impl
 					    dup2(diagnostic[1], STDERR_FILENO) < 0)
 						_exit(126);
 					CloseInheritedDescriptors();
-					for (const auto& [name, value] : environment)
-						if (setenv(name.c_str(), value.c_str(), 1) != 0) _exit(126);
-					std::vector<char*> arguments;
-					arguments.reserve(argv.size() + 1);
-					for (const std::string& argument : argv)
-						arguments.push_back(const_cast<char*>(argument.c_str()));
-					arguments.push_back(nullptr);
+					// execvp searches the PATH of `environ`, so an overridden PATH still finds the program.
+					environ = child_environment.data();
 					execvp(arguments.front(), arguments.data());
 					_exit(127);
 				}

@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <map>
+#include <optional>
 #include <unordered_set>
 
 // Provider names in shared text exist only in builds that include the provider (see docs/build-flags.md).
@@ -716,7 +717,7 @@ namespace uam::provider_agent_import
 		{
 			if (provider_id == provider_ids::kClaudeCli)
 				return {{"read", "grep", "glob", "ls", "webfetch", "websearch", "todowrite", "todoread", "notebookread", "exitplanmode"},
-				        {"write", "edit", "multiedit", "notebookedit", "bash"}};
+				        {"write", "edit", "multiedit", "notebookedit", "bash", "powershell", "monitor"}};
 			if (provider_id == provider_ids::kGeminiCli)
 				return {{"read_file", "read_many_files", "glob", "search_file_content", "grep", "list_directory", "ls", "google_web_search", "web_fetch", "write_todos"},
 				        {"write_file", "replace", "edit", "run_shell_command"}};
@@ -757,6 +758,108 @@ namespace uam::provider_agent_import
 			}
 			error = field + ": expected a list of tool names.";
 			return false;
+		}
+
+		/// One tool-list entry as written: lowercased name and the text inside `Name(...)`, if any.
+		struct ToolEntry
+		{
+			std::string name;
+			std::string original;
+			std::optional<std::string> argument;
+		};
+
+		bool ToolEntries(const Node* node, const std::string& field, std::vector<ToolEntry>& entries, std::string& error)
+		{
+			if (node == nullptr || node->kind == Node::Kind::Null) return true;
+			const auto add = [&](std::string_view raw)
+			{
+				raw = TrimView(raw);
+				if (raw.empty()) return true;
+				ToolEntry entry;
+				entry.original = std::string(raw);
+				const std::size_t open = raw.find('(');
+				entry.name = Lower(TrimView(raw.substr(0, open)));
+				if (open != std::string_view::npos)
+				{
+					if (raw.back() != ')') { error = field + ": " + entry.original + " has no closing parenthesis."; return false; }
+					entry.argument = std::string(TrimView(raw.substr(open + 1, raw.size() - open - 2)));
+				}
+				entries.push_back(std::move(entry));
+				return true;
+			};
+			if (node->kind == Node::Kind::Scalar)
+			{
+				// Commas separate tools only outside a tool's parentheses.
+				const std::string_view text = node->text;
+				std::size_t start = 0;
+				int depth = 0;
+				for (std::size_t index = 0; index <= text.size(); ++index)
+				{
+					if (index < text.size() && text[index] == '(') ++depth;
+					else if (index < text.size() && text[index] == ')' && depth > 0) --depth;
+					else if (index == text.size() || (text[index] == ',' && depth == 0))
+					{
+						if (!add(text.substr(start, index - start))) return false;
+						start = index + 1;
+					}
+				}
+				return true;
+			}
+			if (node->kind == Node::Kind::Sequence)
+			{
+				for (const Node& item : node->items)
+				{
+					if (item.kind != Node::Kind::Scalar) { error = field + ": expected a list of tool names."; return false; }
+					if (!add(item.text)) return false;
+				}
+				return true;
+			}
+			error = field + ": expected a list of tool names.";
+			return false;
+		}
+
+		/// The provider's shell tool names, lowercased.
+		bool IsShellTool(const std::string& provider_id, const std::string& name)
+		{
+			if (provider_id == provider_ids::kClaudeCli) return name == "bash" || name == "powershell" || name == "monitor";
+			if (provider_id == provider_ids::kGeminiCli) return name == "run_shell_command";
+			return name == "shell" || name == "bash" || name == "execute" || name == "powershell";
+		}
+
+		/// Maps the text inside a shell tool's parentheses to a UAM command pattern, or explains why it cannot keep the
+		/// restriction exactly. Allow patterns may only narrow (a command prefix becomes `prefix **`); deny patterns
+		/// may only widen (an exact command is denied with any further arguments).
+		std::optional<std::string> ShellPattern(const std::string& provider_id, const std::string& field, const ToolEntry& entry, bool allow, std::string& error)
+		{
+			std::string prefix = *entry.argument;
+			bool prefix_form = false;
+			if (prefix.ends_with(":*")) { prefix.resize(prefix.size() - 2); prefix_form = true; }
+			else if (provider_id == provider_ids::kGeminiCli) prefix_form = true; // Gemini matches a command by its start.
+			else if (!allow && prefix.ends_with(" *")) { prefix.resize(prefix.size() - 2); prefix_form = true; }
+			prefix = std::string(TrimView(prefix));
+			const std::string cannot = field + ": " + entry.original + " ";
+			if (prefix.empty()) { error = cannot + "names no command."; return std::nullopt; }
+			if (prefix.find_first_of("*?[]{}") != std::string::npos)
+			{
+				error = cannot + "uses a wildcard UAM command limits cannot match the same way; remove it from the source to import.";
+				return std::nullopt;
+			}
+			if (allow && !prefix_form)
+			{
+				error = cannot + "allows one exact command, and UAM command limits would also allow it with more arguments; use " +
+				        entry.original.substr(0, entry.original.find('(')) + "(" + prefix + ":*) or remove it from the source to import.";
+				return std::nullopt;
+			}
+			std::string pattern = prefix;
+			// Gemini's prefix is a plain text start, so a denied `rm` also covers `rmdir`.
+			if (!allow && provider_id == provider_ids::kGeminiCli && !entry.argument->ends_with(":*")) pattern += "*";
+			if (allow) pattern += " **";
+			if (const std::string invalid = agent_command_limits::PatternError(pattern, allow); !invalid.empty())
+			{
+				error = cannot + "cannot become a UAM command pattern: " + invalid;
+				return std::nullopt;
+			}
+			return pattern;
 		}
 
 		std::string Join(const std::vector<std::string>& values, std::string_view separator)
@@ -1586,12 +1689,59 @@ namespace uam::provider_agent_import
 			const ToolVocabulary vocabulary = VocabularyFor(provider_id);
 			std::string error;
 			bool explicit_write = false;
+			// Shell commands: a tool list without the shell tool refuses every command; Shell(prefix:*) entries become allow
+			// patterns and disallowed Shell entries deny patterns. Anything UAM cannot keep exactly refuses the import.
+			bool shell_denied = false;
+			std::optional<std::vector<std::string>> shell_allow;
+			std::string shell_allow_field;
+			std::vector<std::string> shell_deny;
 			for (const std::string field : {"tools", "allowed-tools"})
 			{
 				const Node* node = source.Find(field);
 				if (node == nullptr || node->kind == Node::Kind::Null) continue; // An empty value means "not specified".
 				std::vector<std::string> names;
 				if (!ToolNames(node, field, names, error)) return fail(error);
+				std::vector<ToolEntry> entries;
+				if (!ToolEntries(node, field, entries, error)) return fail(error);
+				const bool every_tool = std::ranges::any_of(entries, [](const ToolEntry& entry) { return entry.name == "*" || entry.name == "all"; });
+				std::vector<const ToolEntry*> shell;
+				for (const ToolEntry& entry : entries)
+				{
+					if (!IsShellTool(provider_id, entry.name)) continue;
+					if (provider_id == provider_ids::kClaudeCli && entry.name != "bash")
+						return fail(field + ": " + entry.original + " uses a shell tool whose allow rules UAM cannot translate.");
+					shell.push_back(&entry);
+				}
+				if (!every_tool && shell.empty())
+				{
+					shell_denied = true;
+					AddNote(preview.notes, field + ": lists no shell tool, so the agent can run no commands (denyCommands: [\"**\"]).");
+				}
+				else if (!every_tool && std::ranges::none_of(shell, [](const ToolEntry* entry) { return !entry->argument.has_value(); }))
+				{
+					std::vector<std::string> patterns;
+					for (const ToolEntry* entry : shell)
+					{
+						const std::optional<std::string> pattern = ShellPattern(provider_id, field, *entry, true, error);
+						if (!pattern) return fail(error);
+						if (std::ranges::find(patterns, *pattern) == patterns.end()) patterns.push_back(*pattern);
+					}
+					std::vector<std::string> sorted = patterns;
+					std::ranges::sort(sorted);
+					if (shell_allow)
+					{
+						std::vector<std::string> previous = *shell_allow;
+						std::ranges::sort(previous);
+						if (previous != sorted)
+							return fail(field + ": " + shell_allow_field + " and " + field + " allow different commands, which one UAM allow list cannot keep; make them match in the source to import.");
+					}
+					else
+					{
+						shell_allow = patterns;
+						shell_allow_field = field;
+						AddNote(preview.notes, field + ": shell commands kept as allowCommands " + nlohmann::json(patterns).dump() + ".");
+					}
+				}
 				// Only a listed tool known to edit (or every tool) makes the source writable; unknown tools are assumed not to.
 				const bool read_only = std::ranges::none_of(names, [&](const std::string& name) { return vocabulary.write.contains(name) || name == "*" || name == "all"; });
 				explicit_write = explicit_write || std::ranges::any_of(names, [&](const std::string& name) { return vocabulary.write.contains(name) || name == "*" || name == "all"; });
@@ -1600,7 +1750,7 @@ namespace uam::provider_agent_import
 					preview.max_workspace_access = "read";
 					preview.read_only_reason = field + " lists only read tools";
 				}
-				AddNote(preview.notes, field + ": UAM keeps the workspace-access limit only; the individual tool list is not copied.");
+				AddNote(preview.notes, field + ": UAM keeps the workspace-access and shell limits; the other tools in the list are not copied.");
 			}
 			for (const std::string field : {"disallowedTools", "disallowed-tools"})
 			{
@@ -1608,15 +1758,52 @@ namespace uam::provider_agent_import
 				if (node == nullptr || node->kind == Node::Kind::Null) continue;
 				std::vector<std::string> names;
 				if (!ToolNames(node, field, names, error)) return fail(error);
-				const bool blocks_writes = std::ranges::all_of(vocabulary.write, [&](const std::string& name) { return std::ranges::find(names, name) != names.end(); });
+				std::vector<ToolEntry> entries;
+				if (!ToolEntries(node, field, entries, error)) return fail(error);
+				for (const ToolEntry& entry : entries)
+				{
+					if (!IsShellTool(provider_id, entry.name)) continue;
+					if (!entry.argument)
+					{
+						shell_denied = true;
+						AddNote(preview.notes, field + ": blocks the shell tool, so the agent can run no commands (denyCommands: [\"**\"]).");
+						continue;
+					}
+					if (provider_id == provider_ids::kClaudeCli && entry.name != "bash")
+						return fail(field + ": " + entry.original + " uses a shell tool whose command patterns UAM cannot translate.");
+					const std::optional<std::string> pattern = ShellPattern(provider_id, field, entry, false, error);
+					if (!pattern) return fail(error);
+					if (std::ranges::find(shell_deny, *pattern) == shell_deny.end())
+					{
+						shell_deny.push_back(*pattern);
+						AddNote(preview.notes, field + ": " + entry.original + " kept as the deny pattern " + nlohmann::json(*pattern).dump() + ", which also covers longer commands.");
+					}
+				}
+				const bool blocks_writes = std::ranges::all_of(vocabulary.write, [&](const std::string& name)
+				{
+					return (shell_denied && IsShellTool(provider_id, name)) || std::ranges::find(names, name) != names.end();
+				});
 				if (blocks_writes && preview.read_only_reason.empty())
 				{
 					preview.max_workspace_access = "read";
 					preview.read_only_reason = field + " blocks every edit tool";
 				}
-				AddNote(preview.notes, field + ": UAM keeps the workspace-access limit only; other blocked tools are not copied.");
+				AddNote(preview.notes, field + ": UAM keeps the workspace-access and shell limits; other blocked tools are not copied.");
 			}
 			preview.suggested_workspace_access = preview.max_workspace_access == "write" && explicit_write ? "write" : "read";
+			if (shell_denied) preview.command_limits = {{}, {"**"}};
+			else
+			{
+				if (shell_allow) preview.command_limits.allow = *shell_allow;
+				preview.command_limits.deny = shell_deny;
+			}
+			for (const bool allow : {true, false})
+			{
+				const std::vector<std::string>& list = allow ? preview.command_limits.allow : preview.command_limits.deny;
+				if (list.empty()) continue;
+				if (std::string invalid = agent_command_limits::ListError(list, allow); !invalid.empty())
+					return fail(std::move(invalid) + " The source's shell limits cannot all be kept, so this import is refused.");
+			}
 		}
 		// A plan permission mode is a read-only ceiling in any provider's file.
 		for (const std::string field : {"permissionMode", "permission-mode"})
@@ -1638,6 +1825,10 @@ namespace uam::provider_agent_import
 		}
 		if (preview.max_workspace_access == "read")
 			AddNote(preview.notes, "Workspace access: read only, because " + preview.read_only_reason + ".");
+		if (!preview.command_limits.Empty())
+			preview.notes.insert(preview.notes.begin(), preview.max_workspace_access == "read"
+			    ? "UAM preserves these command limits. No provider currently supports them together with this agent's read-only access."
+			    : "UAM preserves these command limits. Running this agent requires writable local Chat on Apple silicon with Copilot CLI 1.0.112 and Central Setup off.");
 		preview.supported = true;
 		return preview;
 	}

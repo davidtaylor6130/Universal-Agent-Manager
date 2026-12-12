@@ -206,6 +206,19 @@ describe('GoalBanner', () => {
 		act(() => root.unmount())
 	})
 
+	it('labels a transient blocker as a temporary issue even when the reason mentions access', () => {
+		const { host, root } = renderGoal({
+			status: 'blocked',
+			lastBlocker: 'The reviewer workspace read was refused (access denied).',
+			lastBlockerKind: 'transient',
+		})
+
+		expect(host.textContent).toContain('Temporary issue')
+		expect(host.textContent).toContain('Retry when the dependency is available.')
+		expect(host.textContent).not.toContain('Needs access')
+		act(() => root.unmount())
+	})
+
 	it('shows legacy remote process exits as connection recovery', () => {
 		const { host, root } = renderGoal({
 			status: 'blocked',

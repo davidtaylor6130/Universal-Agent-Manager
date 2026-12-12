@@ -389,6 +389,20 @@ bool CodexCliProviderRuntime::StageInteractiveAgentInstructions(const ExecutionH
 	return true;
 }
 
+CustomAgentNativeLimits CodexCliProviderRuntime::CustomAgentNativeLimitsFor(const CustomAgentNativeLimitRoute&) const
+{
+	// Checked against Codex 0.171.0 source. Codex cannot narrow skills to a list, so all of its own go: no skill list in
+	// the prompt, no bundled or cloud skills (and with them the skill tools), and no background skill matching.
+	// Subagents are switched on per model as well as by feature flag, so `agents.enabled=false` (honoured while
+	// multi_agent_v2 is off) is the switch that removes spawn_agent and its siblings. `-c features.*` rather than
+	// `--disable` keeps an older Codex that does not know a feature from refusing to start. The same arguments
+	// apply to app-server Chat and to CLI View, locally and over SSH.
+	return {.supported = true, .launch_arguments = {
+	    "-c", "skills.include_instructions=false", "-c", "skills.bundled.enabled=false", "-c", "cloud.skills.enabled=false",
+	    "-c", "features.skill_search=false", "-c", "features.multi_agent=false", "-c", "features.multi_agent_v2=false",
+	    "-c", "agents.enabled=false"}};
+}
+
 MessageRole CodexCliProviderRuntime::RoleFromNativeType(const ProviderProfile& profile, std::string_view native_type) const
 {
 	return uam::provider_runtime_internal::RoleFromNativeType(profile, native_type);

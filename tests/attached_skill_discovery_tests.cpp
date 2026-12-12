@@ -1,4 +1,5 @@
 #include "test_harness.h"
+#include "app/agent_definition_service.h"
 #include "app/markdown_store_service.h"
 #include "common/runtime/acp/acp_session_internal.h"
 #include "common/provider/provider_setup.h"
@@ -523,16 +524,21 @@ UAM_TEST(AttachedSkillRecallAgentAndComputerPrefixesPreserveExactSpans)
 	const fs::path category = MemoryService::CategoryPath(MemoryService::LocalMemoryRoot(fixture.temp.root), "Lessons/User_Lessons");
 	fs::create_directories(category);
 	UAM_ASSERT(uam::io::WriteTextFile(category / "private.md", "## Memory\nRemember PRIVATE_SKILL_RECALL_SENTINEL\n"));
+	uam::SelectedPrimaryAgentSnapshot agent;
+	std::string error;
+	UAM_ASSERT(uam::AgentDefinitionService::CaptureSelectedPrimary(fixture.app.data_root,
+	    fixture.temp.root, "build", agent, error));
 	uam::AcpQueuedUserPromptState queued;
 	queued.id = "private-prefix-input";
 	queued.revision = 1;
 	queued.text = "Preserve this authored quotation: " + fixture.block;
 	queued.markdown_store_files = {fixture.skill.file_path.string()};
 	queued.markdown_store_prompt_blocks = {fixture.block};
-	queued.uam_agent_id = "build";
-	queued.uam_agent_definition_hash = "private-prefix-hash";
-	queued.uam_agent_definition_snapshot = "PRIVATE_SKILL_AGENT_PREFIX";
-	queued.uam_agent_instructions = queued.uam_agent_definition_snapshot;
+	queued.uam_agent_id = agent.definition.id;
+	queued.uam_agent_definition_hash = agent.definition.definition_hash;
+	queued.uam_agent_definition_snapshot = agent.definition.markdown_snapshot;
+	queued.uam_agent_instructions = agent.definition.instructions;
+	queued.uam_agent_workspace_access = agent.definition.workspace_access;
 	queued.uam_agent_execution_capability = "uam-prompt-injected";
 #if UAM_ENABLE_COMPUTER_USE
 	fixture.app.settings.computer_use_globally_enabled = true;
@@ -546,7 +552,7 @@ UAM_TEST(AttachedSkillRecallAgentAndComputerPrefixesPreserveExactSpans)
 	UAM_ASSERT(ChatRepository::SaveChat(fixture.app.data_root, chat));
 	UAM_ASSERT(uam::DrainNextQueuedAcpUserPrompt(fixture.app, *fixture.session, chat));
 	const std::string wire = fixture.Deliver();
-	UAM_ASSERT(wire.find("PRIVATE_SKILL_AGENT_PREFIX") != std::string::npos);
+	UAM_ASSERT(wire.find(agent.definition.instructions) != std::string::npos);
 	UAM_ASSERT(wire.find("PRIVATE_SKILL_RECALL_SENTINEL") != std::string::npos);
 	UAM_ASSERT(wire.find(queued.text) != std::string::npos);
 	UAM_ASSERT_EQ(CountSubstring(wire, fixture.block), std::size_t{1});

@@ -529,6 +529,20 @@ bool CopilotCliProviderRuntime::StageInteractiveAgentInstructions(const Executio
 	return true;
 }
 
+CustomAgentNativeLimits CopilotCliProviderRuntime::CustomAgentNativeLimitsFor(const CustomAgentNativeLimitRoute& route) const
+{
+	// `skill` carries the skill list, `task` (with read_agent, write_agent and list_agents) delegates to subagents, and the
+	// two workflow tools start agents from a script. Copilot CLI 1.0.119 offered none of them with this argument in prompt
+	// mode. CLI View hides them with --excluded-tools; Chat excludes them in the SDK session setup (see
+	// OnAcpBuildSessionSetupRequest), locally and over SSH.
+	if (!route.cli_view) return {.supported = true, .structured_setup = true};
+	// How an interactive session combines a user's --available-tools with the exclusions is unconfirmed, so refuse the pair.
+	if (std::ranges::any_of(route.command_line, [](const std::string& argument)
+	    { return argument == "--available-tools" || argument.starts_with("--available-tools="); }))
+		return {.refusal = "Remove --available-tools from the Copilot command before using this agent in CLI View. UAM cannot confirm the agent's limits with it."};
+	return {.supported = true, .launch_arguments = {"--excluded-tools=skill,task,read_agent,write_agent,list_agents,run_dynamic_workflow,dynamic_workflows_manage"}};
+}
+
 MessageRole CopilotCliProviderRuntime::RoleFromNativeType(const ProviderProfile& profile, std::string_view native_type) const
 {
 	return uam::provider_runtime_internal::RoleFromNativeType(profile, native_type);
@@ -578,6 +592,13 @@ std::vector<std::string> CopilotCliProviderRuntime::BuildStructuredLaunchArgv(co
 	if (uam::provider_runtime_internal::LaunchHasReadCeiling(chat))
 		uam::provider_runtime_internal::AppendLiteralArgs(argv, {"--deny-tool=shell", "--deny-tool=write", "--deny-tool=memory"});
 	return argv;
+}
+
+void CopilotCliProviderRuntime::PreApproveUamControlTools(std::vector<std::string>& argv, std::vector<std::pair<std::string, std::string>>&,
+    const std::filesystem::path&, bool) const
+{
+	// A server name alone allows all of its tools. Read-ceiling --deny-tool rules name no UAM tool, so they still hold.
+	argv.push_back("--allow-tool=uam-control");
 }
 
 std::vector<std::pair<std::string, std::string>> CopilotCliProviderRuntime::BuildStructuredLaunchEnvironment(const ProviderProfile&, const ChatSession&) const

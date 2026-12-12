@@ -320,10 +320,14 @@ namespace uam::remote
 		bool m_leasedChannelTake = false;
 		bool m_providerNativeContext = false;
 		bool m_centralProviderConfiguration = false;
+#if UAM_ENABLE_RUNTIME_GEMINI_CLI
 		bool m_geminiThinkingConfiguration = false;
+#endif
 		bool m_hostInstructionsOnlyConfiguration = false;
 		bool m_providerConfigurationLocation = false;
+#if UAM_ENABLE_RUNTIME_CLAUDE_CLI
 		bool m_claudeTerminalFastConfiguration = false;
+#endif
 		bool m_processOutputAcknowledgement = false;
 		std::unordered_map<std::string, std::string> m_processControlTokens;
 		std::unordered_map<std::string, std::uint64_t> m_processInputSequences;

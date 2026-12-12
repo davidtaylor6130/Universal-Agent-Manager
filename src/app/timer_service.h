@@ -105,6 +105,9 @@ namespace uam
 		bool DeleteSchedule(std::string_view id, std::string* error_out = nullptr);
 		/// The launcher's outcome for a trusted run's chat. A stale chat (an earlier run) changes nothing.
 		void RecordLaunchResult(std::string_view schedule_id, std::string_view chat_id, bool started, std::string_view error);
+		/// The schedule a schedule-started chat runs under, for that chat's chat_create check. Null when it was deleted
+		/// or the saved list could not be read.
+		const Schedule* ScheduleById(std::string_view id) const;
 		const std::vector<Schedule>& SchedulesForTests() const { return m_schedules; }
 
 		/// {"notices": [{serial, title, message, tone, chatId?}]}: titled one-line messages for the notification system.

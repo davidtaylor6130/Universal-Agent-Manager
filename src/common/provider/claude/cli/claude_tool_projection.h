@@ -9,11 +9,16 @@
 
 namespace uam::claude
 {
+	inline bool IsShellTool(std::string_view name, const nlohmann::json& input)
+	{
+		return name == "Bash" || name == "PowerShell" || (name == "Monitor" && input.contains("command"));
+	}
+
 	/// <summary>Projects native Claude tool arguments identically for live and imported history.</summary>
 	inline std::string ToolTitle(std::string_view name, const nlohmann::json& input)
 	{
 		std::string detail;
-		if (name == "Bash") detail = nlohmann_json::TrimmedStringValue(input, {"command"});
+		if (IsShellTool(name, input)) detail = nlohmann_json::TrimmedStringValue(input, {"command"});
 		else if (name == "Read" || name == "Edit" || name == "Write" || name == "MultiEdit" || name == "NotebookEdit")
 			detail = nlohmann_json::TrimmedStringValue(input, {"file_path", "notebook_path", "path"});
 		else if (name == "Grep" || name == "Glob") detail = nlohmann_json::TrimmedStringValue(input, {"pattern"});
@@ -23,12 +28,12 @@ namespace uam::claude
 		return detail.empty() ? std::string(name) : detail;
 	}
 
-	inline std::string ToolKind(std::string_view name)
+	inline std::string ToolKind(std::string_view name, const nlohmann::json& input)
 	{
-		if (name == "Bash") return "execute";
+		if (IsShellTool(name, input)) return "execute";
 		if (name == "Read") return "read";
 		if (name == "Grep" || name == "Glob") return "search";
-		if (name == "WebSearch" || name == "WebFetch") return "fetch"; // Network access is never a read.
+		if (name == "WebSearch" || name == "WebFetch" || (name == "Monitor" && input.contains("ws"))) return "fetch";
 		if (name == "Edit" || name == "Write" || name == "MultiEdit" || name == "NotebookEdit") return "edit";
 		if (name == "Agent" || name == "Task") return "sub-agent";
 		return std::string(name);

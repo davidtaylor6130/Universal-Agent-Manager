@@ -10,8 +10,8 @@ import './provider-settings.css'
 
 const ACTION_OPTIONS: { value: PermissionRuleAction; label: string; description: string }[] = [
   { value: 'allow', label: 'Allow', description: 'Approve once without AI review, within AI Review’s limits.' },
-  { value: 'ask', label: 'Ask', description: 'Always leave it for you, even under YOLO.' },
-  { value: 'deny', label: 'Deny', description: 'Reject it once without asking.' },
+  { value: 'ask', label: 'Ask', description: 'Always leave it for you, except under YOLO.' },
+  { value: 'deny', label: 'Deny', description: 'Reject it once in modes below YOLO.' },
 ]
 
 const TOOL_LABELS: Record<PermissionRuleTool, string> = {
@@ -178,7 +178,7 @@ export function PermissionRulesSettings() {
 
     <SettingsSection title="Rules"
       actions={<Button size="sm" leadingIcon={<Plus size={14} />} disabled={busy} onClick={() => startEditing(newRule(), true)}>Add rule</Button>}>
-      <SettingRow icon={<Lock size={15} aria-hidden />} title="Pushes, merges and other remote commits" description="Ask · Built in, even under YOLO" />
+      <SettingRow icon={<Lock size={15} aria-hidden />} title="Pushes, merges and other remote commits" description="Ask · Built in, except under YOLO" />
       <Reveal open={rules.length === 0}><p className="uam-prov-sub">No rules of your own. Other requests follow the chat’s permission level.</p></Reveal>
       {rules.map((rule) => {
         const Icon = ACTION_ICONS[rule.action]
@@ -195,7 +195,7 @@ export function PermissionRulesSettings() {
     </SettingsSection>
 
     <SettingsSection title="Test a command">
-      <SettingsField label="Command" hint="Checked against the saved rules as the native matcher sees them.">
+      <SettingsField label="Command" hint="Test the saved rules in modes below YOLO.">
         <input className="uam-field w-full font-mono" aria-label="Command to test" placeholder="git push --force origin main" value={testCommand} spellCheck={false} onChange={(event) => setTestCommand(event.currentTarget.value)} />
       </SettingsField>
       <Reveal open={Boolean(testResult)}>

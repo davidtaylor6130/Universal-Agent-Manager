@@ -449,3 +449,36 @@ UAM_TEST(CommandRulesRemoteCommitRuleCoversReviewedForms)
 	UAM_ASSERT(unknown.outcome == rules::Outcome::AskUser && unknown.remote_commit);
 	UAM_ASSERT(unknown.reason.find("push") != std::string::npos);
 }
+
+UAM_TEST(CommandRulesNeverHoldOrDenyUnderYolo)
+{
+	// YOLO approves everything: no rule, built-in or user, ask or deny, definite or possible, holds or denies.
+	const auto yolo = [](std::string_view command)
+	{
+		rules::Context context = CommandContext(command, false);
+		context.yolo = true;
+		return context;
+	};
+	std::vector<rules::Rule> list = rules::DefaultRules();
+	list.push_back(MakeRule("ask-npm", rules::Action::Ask, rules::Tool::Command, "npm publish"));
+	list.push_back(MakeRule("deny-curl", rules::Action::Deny, rules::Tool::Command, "curl"));
+	list.push_back(MakeRule("ask-any", rules::Action::Ask, rules::Tool::Any));
+	for (const std::string_view command : {
+	         "rm foo", "cat $X", "echo $HOME", "cat .env", "cat *", "npm publish", "npm $X", "curl https://example.invalid", "git push --force",
+	         "cat ~/.ssh/id_rsa", "cat ~/.ss$E/id_rsa", "git push", "gh pr merge 1", "svn commit -m x", "$TOOL x"})
+	{
+		const rules::Decision decision = rules::Evaluate(list, yolo(command));
+		if (decision.outcome != rules::Outcome::NoMatch || decision.remote_commit)
+			throw TestFailure("YOLO did not approve: " + std::string(command) + " (" + decision.rule_id + ")");
+	}
+	rules::Context edit;
+	edit.category = rules::Category::Edit;
+	edit.yolo = true;
+	UAM_ASSERT(rules::Evaluate(list, edit).outcome == rules::Outcome::NoMatch);
+
+	// Other levels are unchanged.
+	UAM_ASSERT(rules::Evaluate(list, CommandContext("rm foo", false)).outcome == rules::Outcome::AskUser);
+	UAM_ASSERT(rules::Evaluate(list, CommandContext("curl https://example.invalid", false)).outcome == rules::Outcome::Deny);
+	UAM_ASSERT(rules::Evaluate({}, CommandContext("git push", false)).remote_commit);
+	UAM_ASSERT(rules::Evaluate({}, CommandContext("$TOOL x", false)).outcome == rules::Outcome::AskUser);
+}

@@ -64,6 +64,10 @@ namespace uam
 		/// The optional per-call observer is for deterministic concurrent-read regression fixtures.
 		static AgentRunLoadResult LoadAllReadOnly(const std::filesystem::path& data_root,
 		    const std::function<void(const std::filesystem::path&)>& after_primary_size_for_tests = {});
+		/// Port back and Discard only. Durably and permanently ends native follow-up for one saved managed record that
+		/// still satisfies `matches`; nothing else in the record changes. An already retired record is Committed unchanged.
+		static AgentRunPublishResult RetireManagedFollowup(const std::filesystem::path& data_root, const std::string& run_id,
+		    const std::function<bool(const AgentRun&)>& matches, AgentRun* committed_out = nullptr);
 		static bool MarkNonterminalInterrupted(const std::filesystem::path& data_root,
 		                                       std::vector<AgentRun>* runs,
 		                                       std::string_view diagnostic_code,

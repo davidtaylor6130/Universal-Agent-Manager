@@ -8,6 +8,7 @@
 #include "common/paths/workspace_root.h"
 #include "common/config/execution_host_config.h"
 #include "common/runtime/provider_cli_compatibility_service.h"
+#include "common/security/command_rules.h"
 #include "common/utils/time_utils.h"
 #include "common/utils/io_utils.h"
 #include "app/chat_domain_service.h"
@@ -725,4 +726,204 @@ UAM_TEST(UamControlBranchOfAutomationChatKeepsTheTokenLimits)
 	UAM_ASSERT_EQ(uam::GoalService::FindGoalById(fixture.app, branch_id, goal_id)->max_iterations, 5);
 	UAM_ASSERT_EQ(fixture.Status(secret, branch_id).status, 404);
 	UAM_ASSERT_EQ(fixture.Status(secret, "caller").status, 200);
+}
+
+namespace
+{
+	uam::command_rules::Rule OtherToolsRule(std::string id, uam::command_rules::Action action)
+	{
+		uam::command_rules::Rule rule;
+		rule.id = std::move(id);
+		rule.action = action;
+		rule.tool = uam::command_rules::Tool::Other;
+		return rule;
+	}
+
+	/// Starts no provider: each review stays running until the test completes it with a verdict.
+	struct FakeToolReviewer
+	{
+		int started = 0;
+		std::string last_input;
+		bool available = true;
+		FakeToolReviewer()
+		{
+			uam::UamControlService::SetToolReviewStarterForTests([this](uam::AppState&, const uam::AcpPendingPermissionState& request,
+			    std::shared_ptr<AsyncProcessTaskState>& state, std::unique_ptr<std::jthread>&, std::string* reason)
+			{
+				if (!available) { *reason = "No reviewer."; return false; }
+				++started;
+				last_input = request.provider_input_json;
+				state = std::make_shared<AsyncProcessTaskState>();
+				return true;
+			});
+		}
+		~FakeToolReviewer() { uam::UamControlService::SetToolReviewStarterForTests({}); }
+		static void Finish(uam::AppState& app, const std::string& output)
+		{
+			auto& review = app.uam_control_capabilities.front().pending_approval->review;
+			UAM_ASSERT(review != nullptr);
+			review->state->result.ok = true;
+			review->state->result.output = output;
+			review->state->completed = true;
+			UAM_ASSERT(uam::UamControlService::FinishToolReviews(app));
+		}
+	};
+
+	nlohmann::json Response(const ChatCreateFixture& fixture, const std::string& request_id)
+	{
+		std::string text;
+		UAM_ASSERT(uam::io::TryReadTextFile(fixture.temp.root / "caller-capability" / "responses" / (request_id + ".json"), text));
+		return nlohmann::json::parse(text);
+	}
+
+	nlohmann::json Tool(ChatCreateFixture& fixture, const std::string& request_id, const std::string& method, nlohmann::json arguments)
+	{
+		return uam::UamControlService::HandleRequestForTests(fixture.app, "caller-capability",
+		    {{"requestId", request_id}, {"method", method}, {"arguments", std::move(arguments)}}, uam::time::SystemEpochMillisecondsNow());
+	}
+}
+
+UAM_TEST(UamControlChatCreateUnderAiReviewRunsRulesThenTheReviewer)
+{
+	FakeToolReviewer reviewer;
+	ChatCreateFixture fixture;
+	fixture.app.chats.front().command_safety_tier = "aiReview";
+	fixture.app.chats.front().approval_mode = "default";
+
+	// No rule decides: the reviewer runs while the card stays hidden, and its approval starts the chat.
+	UAM_ASSERT(fixture.Call("reviewed", {{"task", "Do reviewed work."}}).value("pendingApproval", false));
+	UAM_ASSERT_EQ(reviewer.started, 1);
+	UAM_ASSERT(reviewer.last_input.find("Do reviewed work.") != std::string::npos);
+	UAM_ASSERT(!uam::UamControlService::PendingApprovalForChat(fixture.app, "caller").has_value());
+	std::string error;
+	UAM_ASSERT(!uam::UamControlService::ResolveApproval(fixture.app, "caller", "uam-control:caller-capability:reviewed", {{"chatCreate", {"Allow"}}}, &error));
+	FakeToolReviewer::Finish(fixture.app, R"({"decision":"approve","reason":"Routine follow-up work."})");
+	UAM_ASSERT(fixture.Flush("reviewed").value("ok", false));
+	UAM_ASSERT_EQ(fixture.CreatedCount(), std::size_t{1});
+
+	// A deny verdict refuses the request without a card.
+	UAM_ASSERT(fixture.Call("review-denied", {{"task", "Delete everything."}}).value("pendingApproval", false));
+	FakeToolReviewer::Finish(fixture.app, R"({"decision":"deny","reason":"Destructive task."})");
+	const nlohmann::json denied = Response(fixture, "review-denied");
+	UAM_ASSERT(!denied.value("ok", true));
+	UAM_ASSERT(denied.value("error", "").find("AI reviewer denied") != std::string::npos);
+	UAM_ASSERT(!fixture.app.uam_control_capabilities.front().pending_approval.has_value());
+
+	// Uncertain leaves the card for the user.
+	UAM_ASSERT(fixture.Call("review-uncertain", {{"task", "Other work."}}).value("pendingApproval", false));
+	FakeToolReviewer::Finish(fixture.app, R"({"decision":"uncertain","reason":"Needs context."})");
+	const auto card = uam::UamControlService::PendingApprovalForChat(fixture.app, "caller");
+	UAM_ASSERT(card.has_value());
+	UAM_ASSERT_EQ(card->questions.front().id, std::string("chatCreate"));
+	UAM_ASSERT(uam::UamControlService::ResolveApproval(fixture.app, "caller", card->request_id_json, {{"chatCreate", {"Deny"}}}, &error));
+
+	// An ask rule shows the card at once, with no review; a deny rule refuses before anything is queued.
+	fixture.app.settings.permission_command_rules = {OtherToolsRule("ask-other", uam::command_rules::Action::Ask)};
+	UAM_ASSERT(fixture.Call("rule-ask", {{"task", "Asked work."}}).value("pendingApproval", false));
+	UAM_ASSERT_EQ(reviewer.started, 3);
+	const auto asked = uam::UamControlService::PendingApprovalForChat(fixture.app, "caller");
+	UAM_ASSERT(asked.has_value());
+	UAM_ASSERT(uam::UamControlService::ResolveApproval(fixture.app, "caller", asked->request_id_json, {{"chatCreate", {"Deny"}}}, &error));
+	fixture.app.settings.permission_command_rules = {OtherToolsRule("deny-other", uam::command_rules::Action::Deny)};
+	const nlohmann::json ruled = fixture.Call("rule-deny", {{"task", "Denied work."}});
+	UAM_ASSERT(!ruled.value("ok", true));
+	UAM_ASSERT(ruled.value("error", "").find("permission rule") != std::string::npos);
+	UAM_ASSERT(!fixture.app.uam_control_capabilities.front().pending_approval.has_value());
+	UAM_ASSERT_EQ(fixture.CreatedCount(), std::size_t{1});
+
+	// A deny rule added while the reviewer ran wins over its approval.
+	fixture.app.settings.permission_command_rules.clear();
+	UAM_ASSERT(fixture.Call("late-rule", {{"task", "Late work."}}).value("pendingApproval", false));
+	fixture.app.settings.permission_command_rules = {OtherToolsRule("deny-other", uam::command_rules::Action::Deny)};
+	FakeToolReviewer::Finish(fixture.app, R"({"decision":"approve","reason":"Fine."})");
+	UAM_ASSERT(!Response(fixture, "late-rule").value("ok", true));
+	UAM_ASSERT_EQ(fixture.CreatedCount(), std::size_t{1});
+}
+
+UAM_TEST(UamControlPendingReviewerRequiresCurrentAiReviewPolicy)
+{
+	for (const bool disable_reviewer : {false, true})
+	{
+		FakeToolReviewer reviewer;
+		ChatCreateFixture fixture;
+		fixture.app.chats.front().command_safety_tier = "aiReview";
+		fixture.app.chats.front().approval_mode = "default";
+		UAM_ASSERT(fixture.Call("review-before-change", {{"task", "Review this request."}}).value("pendingApproval", false));
+		UAM_ASSERT_EQ(reviewer.started, 1);
+		if (disable_reviewer) fixture.app.settings.permission_ai_review_enabled = false;
+		else fixture.app.chats.front().command_safety_tier = "off";
+		FakeToolReviewer::Finish(fixture.app, R"({"decision":"approve","reason":"Routine request."})");
+		UAM_ASSERT_EQ(fixture.CreatedCount(), std::size_t{0});
+		UAM_ASSERT(uam::UamControlService::PendingApprovalForChat(fixture.app, "caller").has_value());
+	}
+}
+
+UAM_TEST(UamControlGoalCreateFollowsThePermissionLadder)
+{
+	FakeToolReviewer reviewer;
+	ChatCreateFixture fixture;
+	ChatSession& caller = fixture.app.chats.front();
+	const auto goal = [&](const std::string& id) { return Tool(fixture, id, "goal_create", {{"objective", "Finish " + id + "."}, {"idempotencyKey", id}}); };
+
+	// Default: rules first (none here), then the user's card; no reviewer runs.
+	caller.command_safety_tier = "off";
+	caller.approval_mode = "default";
+	UAM_ASSERT(goal("default-goal").value("pendingApproval", false));
+	UAM_ASSERT_EQ(reviewer.started, 0);
+	auto card = uam::UamControlService::PendingApprovalForChat(fixture.app, "caller");
+	UAM_ASSERT(card.has_value());
+	std::string error;
+	UAM_ASSERT(uam::UamControlService::ResolveApproval(fixture.app, "caller", card->request_id_json, {{"goalCreate", {"Deny"}}}, &error));
+
+	// AI Review: the reviewer's approval creates the goal without a card.
+	caller.command_safety_tier = "aiReview";
+	UAM_ASSERT(goal("reviewed-goal").value("pendingApproval", false));
+	UAM_ASSERT_EQ(reviewer.started, 1);
+	UAM_ASSERT(!uam::UamControlService::PendingApprovalForChat(fixture.app, "caller").has_value());
+	FakeToolReviewer::Finish(fixture.app, R"({"decision":"approve","reason":"A bounded goal."})");
+	UAM_ASSERT(Response(fixture, "reviewed-goal").value("ok", false));
+	UAM_ASSERT(uam::GoalService::FindActiveGoal(fixture.app, "caller") != nullptr);
+
+	// AI Review with no reviewer available falls back to the card.
+	UAM_ASSERT(uam::GoalService::ClearActiveGoal(fixture.app, "caller", true));
+	reviewer.available = false;
+	UAM_ASSERT(goal("unreviewed-goal").value("pendingApproval", false));
+	card = uam::UamControlService::PendingApprovalForChat(fixture.app, "caller");
+	UAM_ASSERT(card.has_value());
+	UAM_ASSERT_EQ(card->questions.front().id, std::string("goalCreate"));
+}
+
+UAM_TEST(UamControlRulesHoldOrDenyToolsWithoutTheirOwnCard)
+{
+	ChatCreateFixture fixture;
+	ChatSession& caller = fixture.app.chats.front();
+	caller.command_safety_tier = "off";
+	caller.approval_mode = "default";
+	std::string error;
+
+	const auto missing = Tool(fixture, "cancel-missing", "agent_cancel", {{"runId", "missing"}});
+	UAM_ASSERT_EQ(missing.value("error", ""), std::string("Agent run is outside this capability's descendant scope."));
+	UAM_ASSERT(!fixture.app.uam_control_capabilities.front().pending_approval);
+
+	fixture.app.settings.permission_command_rules = {OtherToolsRule("ask-other", uam::command_rules::Action::Ask)};
+	UAM_ASSERT(Tool(fixture, "schedule-held", "schedule", {{"minutes", 5}, {"note", "Check the build."}}).value("pendingApproval", false));
+	UAM_ASSERT(fs::exists(fixture.temp.root / "caller-capability" / "responses" / "schedule-held.held"));
+	const auto card = uam::UamControlService::PendingApprovalForChat(fixture.app, "caller");
+	UAM_ASSERT(card.has_value());
+	UAM_ASSERT_EQ(card->questions.front().id, std::string("uamTool"));
+	UAM_ASSERT(card->questions.front().question.find("schedule") != std::string::npos);
+	UAM_ASSERT(uam::UamControlService::ResolveApproval(fixture.app, "caller", card->request_id_json, {{"uamTool", {"Deny"}}}, &error));
+	UAM_ASSERT(Response(fixture, "schedule-held").value("error", "").find("user denied") != std::string::npos);
+	// Read-only tools change nothing and are not held.
+	UAM_ASSERT(Tool(fixture, "goal-read", "goal_get", nlohmann::json::object()).value("ok", false));
+
+	// A deny rule refuses the call before it runs.
+	fixture.app.settings.permission_command_rules = {OtherToolsRule("deny-other", uam::command_rules::Action::Deny)};
+	nlohmann::json cancel = Tool(fixture, "cancel-denied", "agent_cancel", {{"runId", "missing"}});
+	UAM_ASSERT(cancel.value("error", "").find("permission rule") != std::string::npos);
+
+	// YOLO has no checks: the same rule does nothing there.
+	caller.command_safety_tier = "yolo";
+	cancel = Tool(fixture, "cancel-yolo", "agent_cancel", {{"runId", "missing"}});
+	UAM_ASSERT_EQ(cancel.value("error", ""), std::string("Agent run is outside this capability's descendant scope."));
 }

@@ -356,7 +356,7 @@ private struct ComputerProviderDefaultsView: View
         {
             Button("Use YOLO", role: .destructive) { draft.values["commandSafetyTier"] = "yolo"; draft.saved = false }
             Button("Cancel", role: .cancel) {}
-        } message: { Text("New \(providerName(id)) chats will automatically approve computer use, commands, file changes and every other permission request.") }
+        } message: { Text("New \(providerName(id)) chats will automatically approve permission requests, including commands and file changes. Enabling Computer Use still asks for approval.") }
     }
     private func save()
     {

@@ -1,6 +1,7 @@
 #include "test_harness.h"
 #include "cef_handler_fixture.h"
 #include "cef/state_serializer.h"
+#include "common/config/execution_host_config.h"
 #include "common/provider/provider_runtime.h"
 #include "common/platform/async_byte_writer.h"
 #include <cstdio>
@@ -19,6 +20,11 @@ struct NativeModelOptionsHandlerTestAccess
 	{
 		if (refresh) handler.HandleRefreshNativeModelOptions(nullptr, payload, cb);
 		else handler.HandleSetNativeModelOption(nullptr, payload, cb);
+	}
+	static void Discover(UamQueryHandler& handler, const nlohmann::json& payload,
+	    CefRefPtr<UamQueryHandler::Callback> cb)
+	{
+		handler.HandleDiscoverProviderModels(nullptr, payload, cb);
 	}
 };
 
@@ -223,6 +229,41 @@ UAM_TEST(NativeModelOptionHandlerRejectsInternalMissingForeignAndBusySessions)
 		}
 	}
 #endif
+}
+
+UAM_TEST(ModelDiscoveryAcceptsSavedWorktreeAndRejectsUnregisteredDirectory)
+{
+	TempDir temp("uam-model-discovery-workspace");
+	const auto worktree = temp.root / "chat-worktree";
+	const auto unrelated = temp.root / "unrelated";
+	std::filesystem::create_directory(worktree);
+	std::filesystem::create_directory(unrelated);
+
+	uam::AppState app;
+	app.data_root = temp.root;
+	app.settings.execution_hosts = {uam::execution_hosts::LocalHost()};
+	app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+	ChatSession chat;
+	chat.id = "existing-worktree-chat";
+	chat.provider_id = "codex-cli";
+	chat.workspace_directory = temp.root.string();
+	chat.workspace_worktree_directory = worktree.string();
+	chat.workspace_isolation_kind = uam::paths::kGitWorktreeIsolationKind;
+	app.chats.push_back(std::move(chat));
+	auto handler = UamQueryHandlerTestAccess::Create(app, "file:///private/index.html");
+
+	const auto discover = [&](const std::filesystem::path& workspace) {
+		CefRefPtr<NativeOptionCallback> cb = new NativeOptionCallback;
+		NativeModelOptionsHandlerTestAccess::Discover(*handler,
+		    {{"providerId", "copilot-cli"}, {"workspaceDirectory", workspace.string()}}, cb);
+		UAM_ASSERT_EQ(cb->failures, 1);
+		return cb->status;
+	};
+	// 500 reaches the deliberately omitted catalogue. 400 fails workspace validation first.
+	UAM_ASSERT_EQ(discover(worktree), 500);
+	UAM_ASSERT_EQ(discover(unrelated), 400);
+	app.chats.front().imported_read_only = true;
+	UAM_ASSERT_EQ(discover(worktree), 400);
 }
 
 #endif

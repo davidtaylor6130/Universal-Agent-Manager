@@ -381,6 +381,13 @@ namespace uam
 		return found == m_schedules.end() ? nullptr : &*found;
 	}
 
+	const TimerService::Schedule* TimerService::ScheduleById(std::string_view id) const
+	{
+		if (m_schedules_unreadable) return nullptr;
+		const auto found = std::ranges::find(m_schedules, id, &Schedule::id);
+		return found == m_schedules.end() ? nullptr : &*found;
+	}
+
 	std::optional<nlohmann::json> TimerService::ListSchedules(std::string* error_out) const
 	{
 		if (m_schedules_unreadable)

@@ -113,7 +113,7 @@ UAM checks every target, fixed or resolved, before using it, and shows one line 
 
 ## Approval for writes
 
-Version 1 has no writing methods, so nothing an adapter does needs approval beyond its registration. The writes a later version adds follow David's rule of 2026-11-23 for [remote commits](../providers/permissions/permissions.md#remote-commits), actions that permanently commit somewhere other than the person's computer: a commit to a server, creating a remote branch or tag, or anything else that publishes. UAM sends such a request only after the person has explicitly approved that one action, even in YOLO or another full-auto mode, unless a hidden advanced setting turns the rule off. An adapter cannot raise its own trust: it only acts on requests, and a write it performs without one breaks the protocol, which a later conformance version should check the way it checks the read-only guarantee today.
+Version 1 has no writing methods, so nothing an adapter does needs approval beyond its registration. The writes a later version adds follow David's rule of 2026-11-23 for [remote commits](../providers/permissions/permissions.md#remote-commits), actions that permanently commit somewhere other than the person's computer: a commit to a server, creating a remote branch or tag, or anything else that publishes. UAM sends such a request only after the person has explicitly approved that one action, in every permission level below YOLO (which has no checks, as David decided on 2026-12-01), unless a hidden advanced setting turns the rule off. An adapter cannot raise its own trust: it only acts on requests, and a write it performs without one breaks the protocol, which a later conformance version should check the way it checks the read-only guarantee today.
 
 ## Errors
 
@@ -173,4 +173,4 @@ David answered this page's questions on 2026-11-23; each answer is applied above
 | What does approving an adapter cover? | Its executable and its own install folder; any change to either asks again |
 | Do adapters run on SSH workspaces? | Not in version 1; local only, SSH later |
 | The restart rule after a stop | As proposed: restart on the next request; off after three stops in ten minutes until turned back on |
-| Approval for writes | Every write that commits outside the person's computer needs explicit approval, even in YOLO, unless a hidden advanced setting turns that off |
+| Approval for writes | Every write that commits outside the person's computer needs explicit approval by default in modes below YOLO, following the [2026-12-01 decision](../documentation-review.md#yolo-has-no-checks) |

@@ -171,7 +171,7 @@ std::optional<ChatSession> ParseNativeTranscript(std::string_view text, const st
 				const std::string native_name = block.value("name", "");
 				const nlohmann::json input = block.value("input", nlohmann::json::object());
 				tool.name = uam::claude::ToolTitle(native_name, input);
-				tool.kind = uam::claude::ToolKind(native_name);
+				tool.kind = uam::claude::ToolKind(native_name, input);
 				tool.is_sub_agent = tool.kind == "sub-agent";
 				tool.args_json = block.contains("input") ? block["input"].dump() : "{}";
 				tool.status = "interrupted";

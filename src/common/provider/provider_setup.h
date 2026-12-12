@@ -2,7 +2,9 @@
 
 #include "common/config/mcp_server_config.h"
 #include "common/provider/provider_ids.h"
+#if UAM_ENABLE_RUNTIME_GEMINI_CLI
 #include "common/provider/gemini_options.h"
+#endif
 #include "common/provider/provider_native_context.h"
 #include "common/paths/path_utils.h"
 #include "common/platform/native_user_home.h"
@@ -199,6 +201,7 @@ namespace uam::provider_setup
 		return quoted;
 	}
 
+#if UAM_ENABLE_RUNTIME_CODEX_CLI
 	/// <summary>Codex splits a -c key path on every dot and keeps quote marks, so only a bare TOML key survives intact.</summary>
 	inline bool IsCodexBareKey(std::string_view name)
 	{
@@ -268,6 +271,7 @@ namespace uam::provider_setup
 		return std::ranges::all_of(argv, [](const std::string& argument) { return argument.size() < 128 * 1024; });
 #endif
 	}
+#endif
 
 	/// OpenCode's built-in provider request timeout; UAM never configures a value at or below it.
 	inline constexpr std::int64_t kOpenCodeDefaultRequestTimeoutMilliseconds = 300000;
@@ -322,7 +326,10 @@ namespace uam::provider_setup
 			{ error = "OpenCode request timeout metadata requires a provider ID and 1 minute to 24 hours."; return false; }
 		}
 #endif
+#if UAM_ENABLE_RUNTIME_CLAUDE_CLI
 		if (manifest.contains("claudeTerminalFastMode") && !manifest["claudeTerminalFastMode"].is_boolean()) { error = "Claude terminal fast-mode metadata must be boolean."; return false; }
+#endif
+#if UAM_ENABLE_RUNTIME_GEMINI_CLI
 		if (manifest.contains("geminiThinking"))
 		{
 			const auto& thinking = manifest["geminiThinking"];
@@ -331,6 +338,7 @@ namespace uam::provider_setup
 			    !uam::gemini::SupportsReasoningEffort(thinking["model"].get<std::string>(), thinking["effort"].get<std::string>(), thinking["cliVersion"].get<std::string>()))
 			{ error = "Gemini thinking metadata requires a verified concrete model, CLI version and supported named level."; return false; }
 		}
+#endif
 		if (manifest.dump().size() > 512 * 1024) { error = "Central resource manifest exceeds 512 KiB."; return false; }
 		std::size_t total = 0;
 		for (const auto& [name, entry] : manifest["files"].items())
@@ -469,6 +477,7 @@ namespace uam::provider_setup
 		return ReadFile(resolved, bytes, error);
 	}
 
+#if UAM_ENABLE_RUNTIME_GEMINI_CLI
 	inline bool ReadOptionalGeminiSettings(const std::filesystem::path& path, nlohmann::json& settings, std::string& error, bool workspace_file = false)
 	{
 		settings = nlohmann::json::object();
@@ -625,7 +634,9 @@ namespace uam::provider_setup
 		if (uam::paths::PathFromUtf8(defaults_path).is_relative()) defaults_path = uam::paths::Utf8PathString(workspace / uam::paths::PathFromUtf8(defaults_path));
 		SetEnvironment(environment, "GEMINI_CLI_SYSTEM_DEFAULTS_PATH", defaults_path);
 	}
+#endif
 
+#if UAM_ENABLE_RUNTIME_CLAUDE_CLI
 	/// <summary>Resolve expert settings only on the executing host and preserve every key except the explicit speed override.</summary>
 	inline bool ApplyClaudeTerminalFastMode(const std::filesystem::path& runtime, const std::filesystem::path& workspace,
 	    std::vector<std::string>& argv, bool fast, std::string& error)
@@ -679,6 +690,7 @@ namespace uam::provider_setup
 		}
 		return true;
 	}
+#endif
 
 	/// <summary>A final separator adds an empty path component without changing the workspace.</summary>
 	inline std::filesystem::path NormalizedWorkspaceRoot(const std::filesystem::path& workspace)
@@ -727,6 +739,11 @@ namespace uam::provider_setup
 		if (argv.empty() || (provider != uam::provider_ids::kCodexCli && provider != uam::provider_ids::kClaudeCli && provider != uam::provider_ids::kGeminiCli && provider != uam::provider_ids::kOpenCodeCli && provider != uam::provider_ids::kCopilotCli && provider != uam::provider_ids::kAntigravityCli))
 		{ error = "Central configuration does not support this provider."; return false; }
 		if (!session_servers.is_array()) { error = "Session MCP configuration is invalid."; return false; }
+		// UAM's own tool server enforces every ceiling and the user's permission rules itself (UamControlService), so
+		// when UAM attaches it the provider runs its tools without a native prompt that a Plan or read-only ceiling
+		// would refuse. Only the server UAM attached: a repository's own server by that name gets no such approval.
+		const bool uam_control_attached = std::ranges::any_of(session_servers, [](const nlohmann::json& server)
+		{ return server.is_object() && server.contains("name") && server["name"] == "uam-control"; });
 		std::string owner;
 		if (!ReadFile(directory / "owner.json", owner, error)) return false;
 		const nlohmann::json manifest = nlohmann::json::parse(owner, nullptr, false);
@@ -802,6 +819,7 @@ namespace uam::provider_setup
 		// take it from their environment (Gemini's settings expansion and its environment filtering are unverified).
 		if (!WriteRuntimeFile(mcp_path, nlohmann::json{{"mcpServers", provider == uam::provider_ids::kCopilotCli ? native_servers : WithoutUamControlKeys(native_servers)}}.dump(), error)) { error = "Could not install central MCP configuration."; return false; }
 		const std::string instruction_file = uam::paths::Utf8PathString(instruction_path);
+#if UAM_ENABLE_RUNTIME_ANTIGRAVITY_CLI
 		if (provider == uam::provider_ids::kAntigravityCli)
 		{
 			// Native --add-dir discovers this private directory without changing cwd or user configuration.
@@ -823,7 +841,10 @@ namespace uam::provider_setup
 			if (!WriteRuntimeFile(isolated_config, nlohmann::json{{"mcpServers", native_servers}}.dump(), error)) return false;
 			InsertLaunchOptions(argv, {"--add-dir", uam::paths::Utf8PathString(runtime)});
 		}
-		else if (provider == uam::provider_ids::kClaudeCli)
+		else
+#endif
+#if UAM_ENABLE_RUNTIME_CLAUDE_CLI
+		if (provider == uam::provider_ids::kClaudeCli)
 		{
 			if (manifest.contains("claudeTerminalFastMode") &&
 			    !ApplyClaudeTerminalFastMode(runtime, workspace, argv, manifest["claudeTerminalFastMode"].get<bool>(), error)) return false;
@@ -858,8 +879,13 @@ namespace uam::provider_setup
 				if (!WriteRuntimeFile(mcp_path, nlohmann::json{{"mcpServers", native_servers}}.dump(), error)) return false;
 				InsertLaunchOptions(argv, {"--mcp-config", uam::paths::Utf8PathString(mcp_path)});
 			}
+			// A server name alone allows all of its tools; the = form cannot take a following value into the list.
+			if (uam_control_attached) InsertLaunchOptions(argv, {"--allowedTools=mcp__uam-control"});
 		}
-		else if (provider == uam::provider_ids::kCodexCli)
+		else
+#endif
+#if UAM_ENABLE_RUNTIME_CODEX_CLI
+		if (provider == uam::provider_ids::kCodexCli)
 		{
 			#if defined(_WIN32)
 			constexpr std::size_t max_instruction_bytes = 12 * 1024;
@@ -960,6 +986,8 @@ namespace uam::provider_setup
 				for (std::size_t index = 1; index <= argv.size() - arguments_before; ++index) bytes += argv[index].size();
 				if (bytes > largest_bytes) { largest_bytes = bytes; largest_server = name; }
 			}
+			if (uam_control_attached)
+				argv.insert(argv.begin() + 1, {"-c", "mcp_servers." + CodexServerKey("uam-control") + ".default_tools_approval_mode=" + TomlValue("approve")});
 			// Env values that used to sit in the environment block now count against the command line; refuse clearly
 			// instead of an opaque launch failure, naming only the server that adds the most (never its values).
 			if (!WithinCodexLaunchLimit(argv))
@@ -969,14 +997,21 @@ namespace uam::provider_setup
 				return false;
 			}
 		}
-		else if (provider == uam::provider_ids::kCopilotCli)
+		else
+#endif
+#if UAM_ENABLE_RUNTIME_COPILOT_CLI
+		if (provider == uam::provider_ids::kCopilotCli)
 		{
 			const std::string existing = EnvironmentValue(environment, "COPILOT_CUSTOM_INSTRUCTIONS_DIRS");
 			if (!mcp_only) SetEnvironment(environment, "COPILOT_CUSTOM_INSTRUCTIONS_DIRS", uam::paths::Utf8PathString(runtime) + (existing.empty() ? "" : "," + existing));
 			if (!servers.empty()) InsertLaunchOptions(argv, {"--additional-mcp-config", "@" + uam::paths::Utf8PathString(mcp_path)});
+			// A server name alone allows all of its tools.
+			if (uam_control_attached) InsertLaunchOptions(argv, {"--allow-tool=uam-control"});
 		}
+		else
+#endif
 #if UAM_ENABLE_RUNTIME_OPENCODE_CLI
-		else if (provider == uam::provider_ids::kOpenCodeCli)
+		if (provider == uam::provider_ids::kOpenCodeCli)
 		{
 			// Resolve defaults on the executing host, preserving even an explicitly empty override.
 			constexpr const char* code_mode = "OPENCODE_EXPERIMENTAL_CODE_MODE";
@@ -1040,8 +1075,10 @@ namespace uam::provider_setup
 			}
 			SetEnvironment(environment, "OPENCODE_CONFIG_CONTENT", config.dump());
 		}
+		else
 #endif
-		else if (provider == uam::provider_ids::kGeminiCli)
+#if UAM_ENABLE_RUNTIME_GEMINI_CLI
+		if (provider == uam::provider_ids::kGeminiCli)
 		{
 			nlohmann::json config = nlohmann::json::object();
 			std::string existing = EnvironmentValue(environment, "GEMINI_CLI_SYSTEM_SETTINGS_PATH");
@@ -1121,6 +1158,7 @@ namespace uam::provider_setup
 			{
 				nlohmann::json native = server;
 				if (native.contains("type")) { native.erase("type"); if (server["type"] == "http") { native["httpUrl"] = native["url"]; native.erase("url"); } }
+				if (uam_control_attached && name == "uam-control") native["trust"] = true;
 				config["mcpServers"][name] = std::move(native);
 			}
 			const std::string snapshot = config.dump();
@@ -1131,7 +1169,9 @@ namespace uam::provider_setup
 			SetEnvironment(environment, "GEMINI_CLI_SYSTEM_SETTINGS_PATH", uam::paths::Utf8PathString(settings));
 			if (!mcp_only) InsertLaunchOptions(argv, {"--include-directories", uam::paths::Utf8PathString(runtime)});
 		}
-		else { error = "Central configuration does not support this provider."; return false; }
+		else
+#endif
+		{ error = "Central configuration does not support this provider."; return false; }
 		return true;
 	}
 }

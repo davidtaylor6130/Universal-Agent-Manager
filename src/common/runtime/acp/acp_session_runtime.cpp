@@ -99,6 +99,8 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <cstddef>
 #include <exception>
 #include <filesystem>
@@ -874,8 +876,9 @@ namespace uam
 			return true;
 		}
 
-		void BindQueuedAgentForLaunch(AcpSessionState& session, const AcpQueuedUserPromptState& first)
+		void BindQueuedAgentForLaunch(const AppState& app, const ChatSession& chat, AcpSessionState& session, const AcpQueuedUserPromptState& first)
 		{
+			session.active_uam_agent_command_limits = acp_detail::CapturedAgentCommandLimits(app, chat, first.uam_agent_id, first.uam_agent_definition_snapshot);
 			session.active_uam_agent_id = first.uam_agent_id;
 			session.active_uam_agent_definition_hash = first.uam_agent_definition_hash;
 			session.active_uam_agent_definition_snapshot = first.uam_agent_definition_snapshot;
@@ -884,6 +887,27 @@ namespace uam
 			session.active_uam_agent_workspace_access = first.uam_agent_workspace_access == "write" ? "write" : "read";
 			session.active_uam_agent_instructions = first.uam_agent_instructions;
 			session.active_uam_agent_execution_capability = first.uam_agent_execution_capability;
+		}
+
+		/// <summary>
+		/// True when the running process holds a different custom agent's skill and delegate limits than the next input needs.
+		/// Those limits are fixed at launch, so the process must restart first. Build and Plan carry no such limits.
+		/// </summary>
+		bool CustomAgentLimitsChanged(const AcpSessionState& session, const ChatSession& chat, const AcpQueuedUserPromptState& next)
+		{
+			const bool next_custom = AgentDefinitionService::IsCustomAgentId(next.uam_agent_id);
+			if (session.launch_uam_agent_id.empty() && chat.execution_host_id != execution_hosts::kLocalHostId)
+			{
+				// A reattached SSH process may predate these limits. A managed chat keeps one agent and is never relaunched.
+				if (!chat.agent_run_id.empty()) return false;
+				return session.remote_control_agent_policy_unknown || next_custom ||
+				    chat.last_prompt_agent_definition_hash.starts_with(chat.provider_id + ":fnv1a64:");
+			}
+			const bool known = !session.launch_uam_agent_id.empty();
+			const std::string& launched_id = known ? session.launch_uam_agent_id : session.active_uam_agent_id;
+			const std::string& launched_hash = known ? session.launch_uam_agent_definition_hash : session.active_uam_agent_definition_hash;
+			return (next_custom || AgentDefinitionService::IsCustomAgentId(launched_id)) &&
+			    (launched_id != next.uam_agent_id || launched_hash != next.uam_agent_definition_hash);
 		}
 
 		bool TryReconnectAcpSession(AppState& app, AcpSessionState& session, ChatSession& chat, double now_seconds)
@@ -968,7 +992,7 @@ namespace uam
 					ScheduleChatSave(app, chat, 0.0);
 					return true;
 				}
-				BindQueuedAgentForLaunch(session, session.queued_user_prompts.front());
+				BindQueuedAgentForLaunch(app, chat, session, session.queued_user_prompts.front());
 			}
 			else if (!session.running && !session.processing && !session.queue_held && !session.queued_user_prompts.empty() &&
 			    session.managed_agent_run_id.empty() && !session.model_discovery_only && !session.goal_internal_session &&
@@ -976,7 +1000,7 @@ namespace uam
 			{
 				// A deferred first launch (for example after worktree preparation) must start with the queued
 				// input's captured agent; otherwise session setup sees a changed native adapter and restarts.
-				BindQueuedAgentForLaunch(session, session.queued_user_prompts.front());
+				BindQueuedAgentForLaunch(app, chat, session, session.queued_user_prompts.front());
 			}
 
 			std::string error;
@@ -1891,6 +1915,12 @@ namespace uam
 			const Message& row = chat.messages[static_cast<std::size_t>(message_index)];
 			if (!row.acp_prompt_not_sent || row.acp_prompt_discarded)
 				return reject();
+			// Its captured policy cannot be checked against this provider, and dropping it would retry the row as Build.
+			if (use == CapturedUnsentPolicyUse::Retry && prompt_recovery::BoundToEarlierProvider(chat, *captured))
+			{
+				if (error_out) *error_out = "This message was saved for the chat's previous provider, so it cannot be retried here. Remove it and send it again.";
+				return false;
+			}
 			AgentDefinition definition;
 			if (!AgentDefinitionService::DecodeCapturedPrimary(captured->uam_agent_id, captured->uam_agent_definition_snapshot, definition, error_out))
 				return false;
@@ -2813,12 +2843,16 @@ For desktop observation and input, use only the provider's built-in controller; 
 				       capability == "opencode-native-agent-config" ||
 				       capability == "copilot-native-agent-plugin";
 			};
-			const bool native_adapter_changed = session.running &&
-			    (provider_native(session.active_uam_agent_execution_capability) ||
-			     provider_native(first.uam_agent_execution_capability)) &&
-			    (session.active_uam_agent_id != first.uam_agent_id ||
-			     session.active_uam_agent_definition_hash != first.uam_agent_definition_hash ||
-			     session.active_uam_agent_execution_capability != first.uam_agent_execution_capability);
+			// A process launched with provider settings that can run commands unasked cannot serve an agent with command limits.
+			const bool command_ceiling_missing = session.running && !session.launch_command_ceiling &&
+			    !acp_detail::CapturedAgentCommandLimits(app, chat, first.uam_agent_id, first.uam_agent_definition_snapshot).empty();
+			const bool native_adapter_changed = command_ceiling_missing || (session.running &&
+			    (CustomAgentLimitsChanged(session, chat, first) ||
+			     ((provider_native(session.active_uam_agent_execution_capability) ||
+			       provider_native(first.uam_agent_execution_capability)) &&
+			      (session.active_uam_agent_id != first.uam_agent_id ||
+			       session.active_uam_agent_definition_hash != first.uam_agent_definition_hash ||
+			       session.active_uam_agent_execution_capability != first.uam_agent_execution_capability))));
 			if (!runtime.IsGenericAcpSession() && session.running && session.session_ready &&
 			    !CanPrepareNongenericPromptSettings(app, session, chat, batch, queued_dispatch, native_adapter_changed || settings_require_restart))
 			{
@@ -2882,7 +2916,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 				if (session.remote_stop_pending || session.restart_marker_save_pending)
 				{
 					// Reconnect must launch the captured next agent/model, not reopen the replaced adapter.
-					BindQueuedAgentForLaunch(session, first);
+					BindQueuedAgentForLaunch(app, chat, session, first);
 					session.goal_turn_model_id = turn_model_id;
 					session.lifecycle_state = kAcpLifecycleStarting;
 					session.last_error.clear();
@@ -2912,7 +2946,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 				session.queue_held = previous_runtime_held;
 				chat.acp_queue_held = previous_outbox_held;
 			}
-			BindQueuedAgentForLaunch(session, first);
+			BindQueuedAgentForLaunch(app, chat, session, first);
 			const std::string previous_turn_model = session.goal_turn_model_id;
 			// Every asynchronous launch must capture the final turn settings, including remote version preparation.
 			session.goal_turn_model_id = turn_model_id;
@@ -3161,6 +3195,13 @@ For desktop observation and input, use only the provider's built-in controller; 
 			if (PendingRemoteSteerAdmission(session, chat))
 			{
 				if (error_out) *error_out = "Wait for the previous steer message to reach the remote host.";
+				return false;
+			}
+			// A running turn cannot take on another agent's limits. A reattached turn already run by this same definition can continue.
+			if (CustomAgentLimitsChanged(session, chat, prompt) &&
+			    !(session.launch_uam_agent_id.empty() && chat.last_prompt_agent_definition_hash == chat.provider_id + ":" + prompt.uam_agent_definition_hash))
+			{
+				if (error_out) *error_out = "The selected agent changed. Queue this message so it starts with that agent's limits.";
 				return false;
 			}
 			prompt.priority_steer = true;
@@ -3569,6 +3610,12 @@ For desktop observation and input, use only the provider's built-in controller; 
 				return false;
 			}
 			if (!SnapshotSelectedUamAgent(app, chat, queued, error_out)) return false;
+			if (chat.provider_id == uam::provider_ids::kCopilotCli && (goal_mode || !goal_id.empty() || chat.small_model_mode) &&
+			    !CapturedAgentCommandLimits(app, chat, queued.uam_agent_id, queued.uam_agent_definition_snapshot).empty())
+			{
+				if (error_out) *error_out = "A Copilot goal needs a read-only review turn, which cannot run with this agent's command limits.";
+				return false;
+			}
 			const AcpSessionState* preparing_session = FindAcpSessionForChat(app, chat.id);
 			if (preparing_session && preparing_session->pending_agent_input && preparing_session->pending_agent_input->resuming)
 			{
@@ -4183,11 +4230,16 @@ For desktop observation and input, use only the provider's built-in controller; 
 		    session.session_id.empty() && chat.native_session_id.empty();
 		if ((session.managed_initial_owner || fresh_managed_launch) && !session.running &&
 		    !session.managed_launch_attempted && AgentRunScheduler::InitialSendAllowed(app, chat, text))
-			BindQueuedAgentForLaunch(session, queued);
+			BindQueuedAgentForLaunch(app, chat, session, queued);
 		const bool owned_direct_wait = !session.queue_held && std::ranges::any_of(session.queued_user_prompts,
 		    [](const AcpQueuedUserPromptState& prompt) { return prompt.direct_admission; });
+		// The resuming agent-prepared input is this Send itself, not work ahead of it: counting it made an idle
+		// Send a visible queue entry whenever it took the receipt route (such as a pending repository baseline).
+		// A held queue or an earlier queued message still puts this Send behind the queue.
+		const bool own_resuming_input = session.pending_agent_input && session.pending_agent_input->resuming &&
+		    !session.queue_held && session.queued_user_prompts.empty();
 		const bool active_provider_turn = session.prompt_request_id != 0 || session.processing || session.claude_self_started_turn ||
-		    !session.queued_prompt.empty() || AcpSessionIsWaitingForInput(session) || session.pending_agent_input ||
+		    !session.queued_prompt.empty() || AcpSessionIsWaitingForInput(session) || (session.pending_agent_input && !own_resuming_input) ||
 		    session.pending_prompt_delivery || session.pending_local_session_receipt ||
 		    (owned_direct_wait && (session.pending_local_launch || session.worktree_launch_pending || session.reconnect_pending ||
 		        session.remote_stop_pending || session.restart_marker_save_pending)) ||
@@ -4430,17 +4482,17 @@ For desktop observation and input, use only the provider's built-in controller; 
 			}
 			return true;
 		}
+		// The turn ended before the steer arrived, so it is ordinary direct input and takes Send's admission,
+		// which also holds it while the provider's CLI check is pending instead of refusing it (#749).
 		if (!uam::AcpSessionHasActiveTurn(session))
-		{
-			steering_prompt.priority_steer = false;
-			return StartAcpUserPrompt(app, session, *chat, steering_prompt, error_out);
-		}
+			return SendAcpPrompt(app, chat_id, text, markdown_store_files, attachments, goal_mode, error_out, goal_id, computer_use_mode);
 		if (uam::compute_pools::IsWaiting(session, GetAppTimeSeconds()))
 		{
 			if (error_out != nullptr) *error_out = "Wait for a compute pool slot before steering.";
 			return false;
 		}
-		if (ProviderRuntimeRegistry::ResolveById(session.provider_id).SupportsAcpSteering())
+		if (const IProviderRuntime& runtime = ProviderRuntimeRegistry::ResolveById(session.provider_id);
+		    runtime.SupportsAcpSteering() && (steering_prompt.attachments.empty() || runtime.SupportsAcpSteeringAttachments()))
 			return SendNativeAcpSteer(app, session, *chat, steering_prompt, error_out);
 
 		std::deque<AcpQueuedUserPromptState> existing_queue = session.queued_user_prompts;
@@ -4872,8 +4924,9 @@ For desktop observation and input, use only the provider's built-in controller; 
 		}
 		if (!ValidateQueuedPromptAction(session->queued_user_prompts[index], expected, error_out)) return false;
 		const bool deferred_queue = uam::AcpSessionHasDeferredUserQueueOnly(*session) || session->claude_self_started_turn;
-		if (!deferred_queue && AcpSessionHasActiveTurn(*session) &&
-		    ProviderRuntimeRegistry::ResolveById(session->provider_id).SupportsAcpSteering())
+		const IProviderRuntime& steer_runtime = ProviderRuntimeRegistry::ResolveById(session->provider_id);
+		if (!deferred_queue && AcpSessionHasActiveTurn(*session) && steer_runtime.SupportsAcpSteering() &&
+		    (session->queued_user_prompts[index].attachments.empty() || steer_runtime.SupportsAcpSteeringAttachments()))
 			return SendNativeAcpSteer(app, *session, *chat, session->queued_user_prompts[index], error_out, static_cast<int>(index));
 		const std::deque<AcpQueuedUserPromptState> previous_queue = session->queued_user_prompts;
 		AcpQueuedUserPromptState prompt = session->queued_user_prompts[index];
@@ -5120,6 +5173,24 @@ For desktop observation and input, use only the provider's built-in controller; 
 				    *provider, version->second.installed_version, host_id != uam::execution_hosts::kLocalHostId);
 				if (!incompatible.empty())
 				{
+					if (app.provider_model_catalog != nullptr &&
+					    ProviderModelCatalogService::CanListModelsWithOpenCodeV2(normalized_provider_id, *host, version->second))
+					{
+						const std::string update_block = ProviderCliLaunchBlockReason(app, normalized_provider_id, host_id);
+						if (!update_block.empty())
+						{
+							if (error_out != nullptr) *error_out = update_block;
+							return false;
+						}
+						BackgroundAdmission admission = AdmitBackgroundStart(app, "discovery:" + provider->id + "@" + host_id + ":" + workspace, host_id);
+						if (!admission.admitted)
+						{
+							if (error_out) *error_out = admission.message;
+							if (admission_held != nullptr) *admission_held = true;
+							return false;
+						}
+						return app.provider_model_catalog->StartOpenCodeModelDiscovery(*provider, *host, workspace, error_out, std::move(admission.lease));
+					}
 					if (error_out != nullptr) *error_out = incompatible;
 					return false;
 				}
@@ -5248,7 +5319,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 			const std::string compatibility_error = ProviderRuntimeRegistry::ResolveById(retry->provider_id).LocalCliCompatibilityError(app);
 			std::string launch_error;
 			bool started = false;
-			if (compatibility_error.empty())
+			if (compatibility_error.empty() || retry->provider_id == uam::provider_ids::kOpenCodeCli)
 			{
 				started = StartEphemeralAcpModelDiscovery(app, retry->provider_id,
 				    retry->workspace_directory, retry->execution_host_id, &launch_error);
@@ -5261,8 +5332,8 @@ For desktop observation and input, use only the provider's built-in controller; 
 			else
 			{
 				app.provider_model_catalog->RememberRefreshFailure(retry->provider_id,
-				    uam::strings::NonEmptyOrFallback(compatibility_error,
-				        uam::strings::NonEmptyOrFallback(launch_error,
+				    uam::strings::NonEmptyOrFallback(launch_error,
+				        uam::strings::NonEmptyOrFallback(compatibility_error,
 				            "Provider model discovery retry failed.")),
 				    retry->workspace_directory, retry->execution_host_id);
 			}
@@ -5747,6 +5818,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 	{
 		chat.remote_process_exists = false;
 		chat.remote_process_control_token.clear();
+		chat.remote_launch_agent_policy.reset();
 		chat.remote_delivered_stdout_cursor = 0;
 		chat.remote_delivered_stderr_cursor = 0;
 		chat.remote_structured_protocol.clear();
@@ -6418,6 +6490,8 @@ For desktop observation and input, use only the provider's built-in controller; 
 		     session->active_uam_agent_definition_hash != queued.uam_agent_definition_hash ||
 		     session->active_uam_agent_execution_capability != queued.uam_agent_execution_capability))
 			return reject("Restore the original native agent before retrying.");
+		if (!held_prepared && !stopped_native && !timeout_stopped && session->running && CustomAgentLimitsChanged(*session, *chat, queued))
+			return reject("The selected agent changed. Send this as a new message so it starts with that agent's limits.");
 		std::shared_ptr<SavedImageRetryPermission> image_permission;
 		if (owned_images)
 		{
@@ -7220,7 +7294,9 @@ For desktop observation and input, use only the provider's built-in controller; 
 					}
 					process_service.CloseStdioProcessHandles(*owned);
 				}
-				else service.StopStdioProcess(*owned, true);
+				// Off the poll thread, so wait until the whole tree is gone: a provider's child that outlives the stop
+				// still holds the workspace it ran in (#1213).
+				else service.StopStdioProcessTree(*owned, std::chrono::seconds(2));
 			    finished->store(true);
 		    });
 		handoff.Commit();
@@ -7373,6 +7449,8 @@ For desktop observation and input, use only the provider's built-in controller; 
 		session.goal_turn_model_id.clear();
 		session.launch_model_options_id.clear();
 		session.launch_model_options_captured = false;
+		session.launch_uam_agent_id.clear();
+		session.launch_uam_agent_definition_hash.clear();
 		session.goal_internal_session = false;
 		ClearGoalReviewState(session);
 		session.reconnect_pending = false;
@@ -8792,6 +8870,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 					session.recovering_remote_turn = false;
 					session.recovering_remote_process = false;
 					chat.remote_process_exists = false;
+					chat.remote_launch_agent_policy.reset();
 					chat.remote_structured_protocol.clear();
 					chat.remote_prompt_image_supported = false;
 					chat.remote_opencode_native_port = 0;
@@ -8818,6 +8897,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 					chat.remote_source_exit_pending = false;
 					chat.remote_source_exit_code = -1;
 					chat.remote_process_exists = false;
+					chat.remote_launch_agent_policy.reset();
 					chat.remote_structured_protocol.clear();
 					chat.remote_prompt_image_supported = false;
 					chat.remote_opencode_native_port = 0;
@@ -8829,6 +8909,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 				if (remote_process_missing)
 				{
 					chat.remote_process_exists = false;
+					chat.remote_launch_agent_policy.reset();
 					chat.remote_structured_protocol.clear();
 					chat.remote_prompt_image_supported = false;
 					chat.remote_opencode_native_port = 0;
@@ -9242,6 +9323,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 				stop.session->codex_live_background_thread_ids.clear();
 				stop.chat->remote_stop_cleanup_pending = false;
 				stop.chat->remote_process_exists = false;
+				stop.chat->remote_launch_agent_policy.reset();
 				stop.chat->remote_structured_protocol.clear();
 				stop.chat->remote_prompt_image_supported = false;
 				stop.chat->remote_opencode_native_port = 0;
@@ -9595,13 +9677,48 @@ For desktop observation and input, use only the provider's built-in controller; 
 
 	// Chat-save workers run below the UI poll thread so their serialisation, hashing and writes cannot
 	// starve it (#526), and return to their starting priority as soon as a barrier blocks on them (#647).
+	namespace
+	{
+		std::mutex g_chat_save_workers_mutex;
+		std::condition_variable g_chat_save_workers_idle;
+		std::size_t g_chat_save_workers = 0;
+
+		/// <summary>Counts one worker from start until its work and captures are gone (#1213).</summary>
+		std::shared_ptr<void> CountChatSaveWorker()
+		{
+			{
+				std::scoped_lock lock(g_chat_save_workers_mutex);
+				++g_chat_save_workers;
+			}
+			return std::shared_ptr<void>(nullptr, [](void*)
+			{
+				std::scoped_lock lock(g_chat_save_workers_mutex);
+				if (--g_chat_save_workers == 0) g_chat_save_workers_idle.notify_all();
+			});
+		}
+
+		/// <summary>The count is declared first, so it is released only after the work and everything it captured.</summary>
+		template <typename Work> struct CountedChatSaveWork
+		{
+			std::shared_ptr<void> in_flight;
+			Work work;
+			void operator()() { work(); }
+		};
+	}
+
+	bool WaitForChatSaveWorkersForTests(std::chrono::milliseconds timeout)
+	{
+		std::unique_lock lock(g_chat_save_workers_mutex);
+		return g_chat_save_workers_idle.wait_for(lock, timeout, [] { return g_chat_save_workers == 0; });
+	}
+
 	template <typename Work> static void StartChatSaveWorker(PendingChatSaveTask& task, Work&& work)
 	{
 		std::erase_if(task.worker_priorities, [](const std::shared_ptr<platform::BarrierRaisableWorkerPriority>& priority) { return priority->Finished(); });
 		// Reserve first, so recording the priority cannot fail once the worker is running.
 		task.worker_priorities.reserve(task.worker_priorities.size() + 1);
 		auto priority = std::make_shared<platform::BarrierRaisableWorkerPriority>();
-		platform::StartBarrierRaisableBackgroundThread(priority, std::forward<Work>(work)).detach();
+		platform::StartBarrierRaisableBackgroundThread(priority, CountedChatSaveWork<std::decay_t<Work>>{CountChatSaveWorker(), std::forward<Work>(work)}).detach();
 		task.worker_priorities.push_back(std::move(priority));
 	}
 
@@ -10587,6 +10704,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 		    live.persisted_message_count == snapshot.persisted_message_count && live.persisted_messages_digest == snapshot.persisted_messages_digest &&
 		    live.remote_process_exists == snapshot.remote_process_exists && live.remote_structured_protocol == snapshot.remote_structured_protocol &&
 		    live.remote_prompt_image_supported == snapshot.remote_prompt_image_supported && live.remote_process_control_token == snapshot.remote_process_control_token &&
+		    live.remote_launch_agent_policy == snapshot.remote_launch_agent_policy &&
 		    live.remote_manual_compaction_pending == snapshot.remote_manual_compaction_pending && live.remote_manual_compaction_boundary_json == snapshot.remote_manual_compaction_boundary_json &&
 		    live.acp_dispatched_queued_prompt_count == snapshot.acp_dispatched_queued_prompt_count && live.acp_queue_held == snapshot.acp_queue_held && live.acp_queue_storage_error == snapshot.acp_queue_storage_error &&
 		    live.remote_opencode_native_port == snapshot.remote_opencode_native_port && live.remote_opencode_native_token == snapshot.remote_opencode_native_token &&
@@ -11255,6 +11373,17 @@ For desktop observation and input, use only the provider's built-in controller; 
 					// The preparation worker recorded its cause (refusal or storage error) before its future became ready.
 					const ChatSaveFailure cause = task->prepare_failure && !task->prepare_failure->reason.empty()
 					    ? *task->prepare_failure : ChatSaveFailure{"background_preparation_rejected", false};
+					// A held queue journal refuses every save until the user resolves the held input, which nothing in
+					// this run clears, so retrying cannot succeed and its pending save would block deletion for ever.
+					// The failure is recorded once and the retry stops; the chat's next change tries again.
+					if (cause.refused && cause.reason == "held_queue_journal" && chat->acp_queue_storage_error && !task->binding_receipt &&
+					    !task->queued_publication.valid() && !HasPendingControlAudit(task) && !HasPendingRemoteAck(task))
+					{
+						(void)acp_detail::NoteChatSaveFailed(app, chat_id, &cause);
+						app.pending_chat_save_at_by_chat_id.erase(chat_id);
+						app.pending_chat_save_retry_owners.erase(chat_id);
+						continue;
+					}
 					app.pending_chat_save_at_by_chat_id[chat_id] = now + (failed ? acp_detail::NoteChatSaveFailed(app, chat_id, &cause) : 1.0);
 					// A revoked snapshot owes a waiting receipt (control audit, remote acknowledgement) a new one at once.
 					if (!failed && (HasPendingControlAudit(task) || HasPendingRemoteAck(task))) app.pending_chat_save_at_by_chat_id[chat_id] = now;

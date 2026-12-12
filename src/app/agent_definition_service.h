@@ -1,5 +1,7 @@
 #pragma once
 
+#include "common/security/agent_command_limits.h"
+
 #include <filesystem>
 #include <string>
 #include <string_view>
@@ -25,6 +27,8 @@ namespace uam
 		std::string open_code_permission_json;
 		/// "read" when the agent was imported from a read-only source; edits cannot raise its access.
 		std::string max_workspace_access;
+		/// allowCommands / denyCommands: a ceiling on the shell commands the agent may run in every permission level.
+		agent_command_limits::Limits command_limits;
 	};
 
 	struct AgentDefinitionCatalog
@@ -67,6 +71,8 @@ namespace uam
 		std::string suggested_workspace_access = "read";
 		/// The source field that makes the agent read-only, named in the access error.
 		std::string read_only_reason;
+		/// Shell limits mapped from the source's tool lists; stored as allowCommands / denyCommands.
+		agent_command_limits::Limits command_limits;
 	};
 
 	struct ProviderAgentCandidate
@@ -144,9 +150,19 @@ namespace uam
 		    AgentDefinition& definition, std::string* error_out = nullptr);
 		static bool CapturedOpenCodePermission(const std::string& agent_id, const std::string& snapshot,
 		                                      std::string& permission_json, std::string* error_out = nullptr);
+		/// `inherited_command_limits` is true when the run also carries its callers' command limits.
 		static bool ValidateCapturedRuntimePolicy(const std::string& agent_id, const std::string& snapshot,
 		                                         const std::string& provider_id, const std::string& execution_capability,
-		                                         std::string* error_out = nullptr);
+		                                         std::string* error_out = nullptr, bool inherited_command_limits = false,
+		                                         bool local_writable_chat = false);
+		/// <summary>The command limits in a captured definition snapshot of any mode; none for Build, Plan or an empty
+		/// snapshot. False when the snapshot cannot be read, which callers treat as refusing every command.</summary>
+		static bool CapturedCommandLimits(const std::string& agent_id, const std::string& snapshot,
+		                                  agent_command_limits::Limits& limits, bool* writable_snapshot = nullptr);
+		/// <summary>Why this provider route cannot keep an agent's command limits (empty when it can): every shell command must
+		/// reach UAM as a permission request or be disabled at launch.</summary>
+		static std::string CommandLimitsRouteRefusal(const std::string& provider_id, const std::string& execution_capability,
+		                                             bool local_writable_chat = false);
 		/// <summary>True for a selected agent other than built-in Build (also the empty default) and Plan.</summary>
 		static bool IsCustomAgentId(std::string_view agent_id);
 		/// <summary>A custom agent's native OpenCode `skill` permission rule as JSON: every native skill is denied
@@ -161,6 +177,8 @@ namespace uam
 		                                  const std::string& instructions,
 		                                  ProviderAgentRuntimeAdapter* adapter_out,
 		                                  std::string* error_out = nullptr,
-		                                  const std::string* definition_snapshot = nullptr);
+		                                  const std::string* definition_snapshot = nullptr,
+		                                  bool inherited_command_limits = false,
+		                                  bool local_writable_chat = false);
 	};
 } // namespace uam

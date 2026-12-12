@@ -292,7 +292,9 @@ namespace uam
 			const std::string compatibility_error = host->transport == "local" ? ProviderRuntimeRegistry::ResolveById(group->provider_id).LocalCliCompatibilityError(app) : std::string{};
 			// A failed local check says nothing about the installation; launch applies the same rule.
 			const bool local_check_failed = host->transport == "local" && !version->second.check_error.empty();
-			if (!compatibility_error.empty() || (!version->second.supported && !local_check_failed))
+			const bool has_standalone_model_list = ProviderModelCatalogService::CanListModelsWithOpenCodeV2(
+			    group->provider_id, *host, version->second);
+			if (!has_standalone_model_list && (!compatibility_error.empty() || (!version->second.supported && !local_check_failed)))
 			{
 				diagnostics::Write("Startup model discovery skipped an incompatible provider: " + group->provider_id);
 				group = m_pending_groups.erase(group);

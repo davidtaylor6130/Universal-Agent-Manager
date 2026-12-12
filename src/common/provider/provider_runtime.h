@@ -150,6 +150,41 @@ struct ProviderCliHandoffStaging
 	std::function<bool(const std::string& path, const std::string& content)> stage_file;
 };
 
+/// <summary>The launch route a custom UAM agent starts on, for keeping the provider's own skills and subagents within
+/// the agent's lists.</summary>
+struct CustomAgentNativeLimitRoute
+{
+	/// Native terminal (CLI View) rather than structured Chat.
+	bool cli_view = false;
+	/// SSH execution host.
+	bool remote = false;
+	/// Chat only: how the agent definition reaches the provider (for example "opencode-native-agent-config").
+	std::string execution_capability;
+	/// CLI View only: the command line without the limits, so a provider can refuse flags that could work around them.
+	std::vector<std::string> command_line;
+};
+
+/// <summary>What a provider changes at launch so its own skill and subagent tools stay within a custom agent's lists.</summary>
+struct CustomAgentNativeLimits
+{
+	/// False: this route has no verified way to do so, and UAM refuses to start the agent.
+	bool supported = false;
+	/// Launch arguments inserted before any positional `--`.
+	std::vector<std::string> launch_arguments;
+	/// Copilot's structured setup excludes the skill and subagent tools from the session.
+	bool structured_setup = false;
+	/// Unsupported only: one plain sentence for a cause the user can fix. Empty uses CustomAgentNativeLimitRefusal.
+	std::string refusal;
+};
+
+/// <summary>One plain sentence refusing a custom agent whose limits the provider route cannot hold.</summary>
+inline std::string CustomAgentNativeLimitRefusal(std::string_view provider_title, bool cli_view)
+{
+	const bool named_cli = provider_title.ends_with(" CLI");
+	return std::string(provider_title) + (!cli_view ? "" : named_cli ? " View" : " CLI View") +
+	       " cannot keep its own skills and subagents within this agent's lists, so UAM will not start the agent there.";
+}
+
 /// <summary>
 /// Runtime-polymorphic provider backend contract.
 /// </summary>
@@ -173,6 +208,13 @@ class IProviderRuntime
 	virtual const char* RuntimeId() const = 0;
 	/// <summary>Reads the provider's local model cache without starting a process or fetching models.</summary>
 	virtual nlohmann::json ReadLocalModelCatalog() const { return nlohmann::json::array(); }
+	/// <summary>Lists advertised models without establishing a chat protocol session.</summary>
+	virtual std::optional<nlohmann::json> ReadStandaloneModelCatalog(const ProviderProfile&,
+	    const std::filesystem::path&, std::stop_token, std::string& error) const
+	{
+		error = "This provider does not expose a standalone model list.";
+		return std::nullopt;
+	}
 	/// <summary>Returns CLI update and compatibility policy, or null for unsupported runtimes.</summary>
 	virtual const ProviderCliPolicy* CliVersionPolicy() const { return nullptr; }
 	/// <summary>Whether isolated text workers can run without native tools.</summary>
@@ -224,9 +266,16 @@ class IProviderRuntime
 		error = "This provider's CLI View cannot carry a custom agent's instructions. Use Chat for this agent.";
 		return false;
 	}
-	/// <summary>Launch arguments that remove the provider's own skill tool for a custom UAM agent, whose
-	/// approved skills reach it through UAM. Empty when the provider offers no such option.</summary>
-	virtual std::vector<std::string> CustomAgentNativeSkillArgv() const { return {}; }
+	/// <summary>A custom UAM agent's skills and delegates lists are a ceiling in every permission mode, YOLO included,
+	/// so the provider's own skill and subagent tools are switched off for it (its approved skills and delegates reach
+	/// it through UAM). Unsupported routes are refused at launch rather than started wider.</summary>
+	virtual CustomAgentNativeLimits CustomAgentNativeLimitsFor(const CustomAgentNativeLimitRoute&) const { return {}; }
+	/// <summary>Structured launches with UAM's tool server attached through the session setup request: make the provider
+	/// run the uam-control tools without its own prompt, because that server enforces every ceiling and the user's
+	/// permission rules itself. Launches that receive the server through provider_setup::Apply are handled there.
+	/// private_directory is UAM's owner-only folder for a generated file.</summary>
+	virtual void PreApproveUamControlTools(std::vector<std::string>&, std::vector<std::pair<std::string, std::string>>&,
+	    const std::filesystem::path&, bool) const {}
 	/// Adds provider-native files or arguments that make a CLI View load the staged handoff. False refuses the launch with the error set.
 	virtual bool StageCliHandoffContext(const ProviderCliHandoffStaging&, std::vector<std::string>&, std::string&) const { return true; }
 	/// <summary>Recognizes the provider's idle prompt in recent native terminal output.</summary>
@@ -543,6 +592,8 @@ class IProviderRuntime
 	{
 		return false;
 	}
+	/// False when OnAcpBuildSteer carries text only; a steer with attachments then stops the turn and sends first.
+	virtual bool SupportsAcpSteeringAttachments() const { return true; }
 	/// Explicit saved-row original-byte input, through the bounded inline-image worker only.
 	virtual bool SupportsSavedImageRetry(const uam::AcpSessionState&) const
 	{
