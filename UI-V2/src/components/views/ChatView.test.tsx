@@ -1803,7 +1803,7 @@ describe('ChatView', () => {
       available: kind !== 'ssh-failure', vcsTypes: [kind === 'svn' ? 'svn' as const : 'git' as const], activeVcsType: kind === 'svn' ? 'svn' as const : 'git' as const,
       workspaceDirectory: '/tmp/project', branchOrRevision: 'main',
       changedFiles: [{ path: 'src/wc.ts', status: 'M', staged: false, additions: 1, deletions: 0, binary: false }],
-      lineStatsReady: true, warning: '', error: errors[kind],
+      lineStatsReady: true, warning: kind === 'svn' ? 'Changes inside build are not listed: too large to record when this chat began.' : '', error: errors[kind],
     }
     const getVcsCommitStatus = vi.fn(() => Promise.resolve(status))
     const getVcsFileDiff = vi.fn(() => Promise.resolve('@@ -0,0 +1 @@\n+wc'))
@@ -1822,6 +1822,8 @@ describe('ChatView', () => {
         // SVN chats record a baseline too (#310), so their summary is scoped to the chat like Git's.
         expect(summary.textContent).toContain('Changes from this chat')
         expect(summary.textContent).not.toContain('Working copy changes')
+        // A folder too large to record at chat start is named rather than silently left out.
+        expect(summary.querySelector('[role="status"]')?.textContent).toContain('Changes inside build are not listed')
         await act(async () => { (summary.querySelector('[aria-label="Review changes to src/wc.ts"]') as HTMLElement).click(); await Promise.resolve() })
         expect(getVcsFileDiff).toHaveBeenCalledWith('chat-1', 'src/wc.ts', 'svn', 'chat')
         const dialog = document.body.querySelector('[aria-label="Changes in src/wc.ts"]') as HTMLElement

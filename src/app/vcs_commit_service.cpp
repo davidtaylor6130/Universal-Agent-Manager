@@ -2108,10 +2108,24 @@ namespace uam
 			}
 		}
 
-		/// SVN chat baseline (#310): the working copy's revision range plus a copy of every file that already differed from
-		/// its pristine text when the chat began. Files that were clean then still compare against BASE.
-		constexpr std::size_t kMaxSvnBaselineFiles = 5000;
-		constexpr std::uintmax_t kMaxSvnBaselineBytes = 256ull * 1024 * 1024;
+		/// SVN chat baseline (#310): the working copy's revision ranges (its root and each external) and URL, plus a copy of
+		/// every file that already differed from its pristine text when the chat began. Files clean then compare against BASE.
+		struct SvnBaselineLimits
+		{
+			std::size_t files = 5000;
+			std::uintmax_t bytes = 64ull * 1024 * 1024;
+			/// An unversioned folder over these (often build output) is skipped on its own instead of the whole record.
+			std::size_t folder_files = 1000;
+			std::uintmax_t folder_bytes = 16ull * 1024 * 1024;
+			/// Capture runs before the provider launches, so past this it saves an incomplete record instead of delaying it.
+			std::chrono::milliseconds time_budget{10000};
+		};
+
+		SvnBaselineLimits& SvnBaselineLimitsStore()
+		{
+			static SvnBaselineLimits limits;
+			return limits;
+		}
 
 		struct SvnBaselineEntry
 		{
@@ -2121,10 +2135,21 @@ namespace uam
 			std::string copy;
 		};
 
+		/// What an update, commit or switch moves: a later read that differs here may mix incoming revisions into files
+		/// that were already edited.
+		struct SvnRevisionState
+		{
+			std::string root;
+			std::string url;
+			std::map<std::string, std::string> externals;
+		};
+
 		struct SvnChatBaseline
 		{
-			std::string revision;
+			SvnRevisionState revisions;
 			std::map<std::string, SvnBaselineEntry> entries;
+			/// Unversioned folders too large to record; changes inside them are not listed.
+			std::vector<std::string> skipped;
 		};
 
 		std::filesystem::path SvnBaselineCopies(const AppState& app, const ChatSession& chat)
@@ -2136,6 +2161,57 @@ namespace uam
 		{
 			const auto found = object.find(key);
 			return found != object.end() && found->is_string() ? found->get<std::string>() : std::string();
+		}
+
+		std::string XmlText(std::string text)
+		{
+			for (const auto& [entity, value] : {std::pair<std::string_view, std::string_view>{"&lt;", "<"}, {"&gt;", ">"}, {"&quot;", "\""}, {"&apos;", "'"}, {"&amp;", "&"}})
+				for (std::size_t at = text.find(entity); at != std::string::npos; at = text.find(entity, at + value.size())) text.replace(at, entity.size(), value);
+			return text;
+		}
+
+		/// `svnversion` ranges compared as numbers (`3:5` is low and high); anything else compares as text.
+		bool SameSvnRevisions(const std::string& left, const std::string& right)
+		{
+			const auto range = [](const std::string& text) -> std::optional<std::pair<unsigned long long, unsigned long long>>
+			{
+				const std::size_t colon = text.find(':');
+				const auto number = [](std::string_view digits) -> std::optional<unsigned long long>
+				{
+					if (digits.empty() || digits.size() > 18 || !std::ranges::all_of(digits, [](const char ch) { return ch >= '0' && ch <= '9'; })) return std::nullopt;
+					return std::stoull(std::string(digits));
+				};
+				const auto low = number(std::string_view(text).substr(0, colon));
+				const auto high = colon == std::string::npos ? low : number(std::string_view(text).substr(colon + 1));
+				if (!low || !high) return std::nullopt;
+				return std::pair{*low, *high};
+			};
+			const auto left_range = range(left);
+			const auto right_range = range(right);
+			return left_range && right_range ? *left_range == *right_range : left == right;
+		}
+
+		bool SameSvnRevisionState(const SvnRevisionState& left, const SvnRevisionState& right)
+		{
+			if (!SameSvnRevisions(left.root, right.root) || left.url != right.url || left.externals.size() != right.externals.size()) return false;
+			return std::ranges::all_of(left.externals, [&](const auto& external)
+			{
+				const auto found = right.externals.find(external.first);
+				return found != right.externals.end() && SameSvnRevisions(external.second, found->second);
+			});
+		}
+
+		/// `status` is a fresh `svn status` read: its root range and its externals ('X' rows), each read with svnversion.
+		SvnRevisionState ReadSvnRevisionState(const SvnRunner& svn, const SvnRunner& svnversion, const VcsCommitStatus& status)
+		{
+			SvnRevisionState state;
+			state.root = status.branch_or_revision;
+			std::string output;
+			std::string error;
+			if (SvnOutput(svn, {"info", "--non-interactive", "--show-item", "url", "--", "."}, &output, error, nullptr, SvnLog::Quiet)) state.url = uam::strings::Trim(output);
+			for (const std::filesystem::path& root : SvnExternalRoots(status))
+				state.externals[SlashKey(uam::paths::Utf8PathString(root))] = SvnOutput(svnversion, {"-n", uam::paths::Utf8PathString(root)}, &output, error, nullptr, SvnLog::Quiet) ? svn_history::ParseSvnVersion(output) : std::string();
+			return state;
 		}
 
 		/// Fails with a message for the person when the chat has no usable SVN baseline for this workspace and host.
@@ -2159,7 +2235,13 @@ namespace uam
 				error = "This chat began with more local changes than UAM records, so its own changes cannot be told apart.";
 				return false;
 			}
-			baseline.revision = JsonText(saved, "revision");
+			baseline.revisions.root = JsonText(saved, "revision");
+			baseline.revisions.url = JsonText(saved, "url");
+			if (const auto externals = saved.find("externals"); externals != saved.end() && externals->is_object())
+				for (const auto& [path, revision] : externals->items()) baseline.revisions.externals[path] = revision.is_string() ? revision.get<std::string>() : std::string();
+			if (const auto skipped = saved.find("skipped"); skipped != saved.end() && skipped->is_array())
+				for (const nlohmann::json& folder : *skipped)
+					if (folder.is_string() && !folder.get<std::string>().empty()) baseline.skipped.push_back(folder.get<std::string>());
 			for (const nlohmann::json& entry : saved["entries"])
 			{
 				const std::string path = entry.is_object() ? JsonText(entry, "path") : std::string();
@@ -2175,19 +2257,145 @@ namespace uam
 			return true;
 		}
 
-		/// Every file below an unversioned folder, which `svn status` lists as one row, in status spelling.
-		std::vector<std::string> UnversionedFolderFiles(const std::filesystem::path& workspace, const std::string& folder)
+		/// apr_fnmatch-style matching, as svn applies its ignore patterns to one name: `*`, `?`, `[...]` and `\` escapes.
+		bool SvnPatternMatches(std::string_view pattern, std::string_view name)
 		{
-			std::vector<std::string> files;
+			std::size_t p = 0;
+			std::size_t n = 0;
+			std::size_t star = std::string_view::npos;
+			std::size_t resume = 0;
+			while (n < name.size())
+			{
+				if (p < pattern.size() && pattern[p] == '*')
+				{
+					star = p++;
+					resume = n;
+					continue;
+				}
+				if (p < pattern.size())
+				{
+					bool matched = false;
+					std::size_t next = p + 1;
+					if (pattern[p] == '?') matched = true;
+					else if (pattern[p] == '\\' && p + 1 < pattern.size()) { matched = pattern[p + 1] == name[n]; next = p + 2; }
+					else if (pattern[p] == '[' && p + 1 < pattern.size() &&
+					         pattern.find(']', p + ((pattern[p + 1] == '!' || pattern[p + 1] == '^') ? 3 : 2)) != std::string_view::npos)
+					{
+						std::size_t at = p + 1;
+						const bool negate = pattern[at] == '!' || pattern[at] == '^';
+						if (negate) ++at;
+						// A `]` right after the opening (or its negation) is a member, not the end.
+						const std::size_t close = pattern.find(']', at + 1);
+						for (std::size_t item = at; item < close; ++item)
+						{
+							if (item + 2 < close && pattern[item + 1] == '-') { matched = matched || (name[n] >= pattern[item] && name[n] <= pattern[item + 2]); item += 2; }
+							else matched = matched || name[n] == pattern[item];
+						}
+						matched = matched != negate;
+						next = close + 1;
+					}
+					else matched = pattern[p] == name[n];
+					if (matched)
+					{
+						p = next;
+						++n;
+						continue;
+					}
+				}
+				if (star == std::string_view::npos) return false;
+				p = star + 1;
+				n = ++resume;
+			}
+			while (p < pattern.size() && pattern[p] == '*') ++p;
+			return p == pattern.size();
+		}
+
+		/// The `global-ignores` patterns svn applies inside unversioned folders: the runtime config's list (svn's own default
+		/// when no config sets one) plus `svn:global-ignores` inherited by the workspace.
+		std::vector<std::string> SvnGlobalIgnores(const SvnRunner& svn)
+		{
+			std::string patterns = "*.o *.lo *.la *.al .libs *.so *.so.[0-9]* *.a *.pyc *.pyo __pycache__ *.rej *~ #*# .#* .*.swp .DS_Store [Tt]humbs.db";
+			std::vector<std::filesystem::path> configs;
+#if defined(_WIN32)
+			if (const std::optional<std::string> data = uam::env::GetNonEmptyString("APPDATA")) configs.push_back(uam::paths::PathFromUtf8(*data) / "Subversion" / "config");
+#else
+			configs.emplace_back("/etc/subversion/config");
+			if (const std::optional<std::string> home = uam::env::GetNonEmptyString("HOME")) configs.push_back(uam::paths::PathFromUtf8(*home) / ".subversion" / "config");
+#endif
+			for (const std::filesystem::path& config : configs)
+			{
+				std::string text;
+				if (!uam::io::TryReadTextFile(config, text, 1024 * 1024)) continue;
+				std::istringstream lines(text);
+				std::string section;
+				std::optional<std::string> value;
+				for (std::string line; std::getline(lines, line);)
+				{
+					if (!line.empty() && line.back() == '\r') line.pop_back();
+					if (value && !line.empty() && (line.front() == ' ' || line.front() == '\t')) { *value += " " + uam::strings::Trim(line); continue; }
+					if (value) { patterns = *value; value.reset(); }
+					const std::string trimmed = uam::strings::Trim(line);
+					if (trimmed.starts_with('[')) section = trimmed;
+					else if (section == "[miscellany]" && trimmed.starts_with("global-ignores") && trimmed.find('=') != std::string::npos && uam::strings::Trim(trimmed.substr(14, trimmed.find('=') - 14)).empty())
+						value = uam::strings::Trim(trimmed.substr(trimmed.find('=') + 1));
+				}
+				if (value) patterns = *value;
+			}
+			std::string xml;
+			std::string error;
+			if (SvnOutput(svn, {"propget", "svn:global-ignores", "--xml", "--show-inherited-props", "--non-interactive", "--", "."}, &xml, error, nullptr, SvnLog::Quiet))
+			{
+				constexpr std::string_view open = "name=\"svn:global-ignores\">";
+				for (std::size_t at = xml.find(open); at != std::string::npos; at = xml.find(open, at))
+				{
+					at += open.size();
+					const std::size_t end = xml.find("</property>", at);
+					if (end == std::string::npos) break;
+					patterns += " " + XmlText(xml.substr(at, end - at));
+				}
+			}
+			std::vector<std::string> list = {".svn"};
+			std::istringstream words(patterns);
+			for (std::string word; words >> word;) list.push_back(word);
+			return list;
+		}
+
+		struct FolderListing
+		{
+			std::vector<std::pair<std::string, std::uintmax_t>> files;
+			bool over = false;
+		};
+
+		/// Files below an unversioned folder, which `svn status` lists as one row, in status spelling. Names the global
+		/// ignores exclude are skipped (with everything below them); passing a limit stops the walk and sets `over`.
+		FolderListing ListUnversionedFolder(const std::filesystem::path& workspace, const std::string& folder, const std::vector<std::string>& ignores, const std::size_t max_files, const std::uintmax_t max_bytes, const std::chrono::steady_clock::time_point deadline)
+		{
+			FolderListing listing;
+			std::uintmax_t total = 0;
 			const std::filesystem::path root = uam::paths::LexicallyNormalPath(workspace / uam::paths::PathFromUtf8(folder));
 			std::error_code error;
 			for (std::filesystem::recursive_directory_iterator it(root, std::filesystem::directory_options::skip_permission_denied, error), end; !error && it != end; it.increment(error))
 			{
 				std::error_code status_error;
-				if (std::filesystem::is_directory(it->symlink_status(status_error))) continue;
-				files.push_back(SlashKey(folder + "/" + uam::paths::Utf8PathString(it->path().lexically_relative(root))));
+				const std::filesystem::file_status status = it->symlink_status(status_error);
+				const std::string name = uam::paths::Utf8PathString(it->path().filename());
+				if (std::ranges::any_of(ignores, [&](const std::string& pattern) { return SvnPatternMatches(pattern, name); }))
+				{
+					if (std::filesystem::is_directory(status)) it.disable_recursion_pending();
+					continue;
+				}
+				if (std::filesystem::is_directory(status)) continue;
+				std::error_code size_error;
+				const std::uintmax_t size = std::filesystem::is_regular_file(status) ? it->file_size(size_error) : 0;
+				total += size_error ? 0 : size;
+				listing.files.emplace_back(SlashKey(folder + "/" + uam::paths::Utf8PathString(it->path().lexically_relative(root))), size_error ? 0 : size);
+				if (listing.files.size() > max_files || total > max_bytes || std::chrono::steady_clock::now() > deadline)
+				{
+					listing.over = true;
+					return listing;
+				}
 			}
-			return files;
+			return listing;
 		}
 
 		bool IsUnversionedFolder(const std::filesystem::path& workspace, const VcsChangedFile& file)
@@ -2196,8 +2404,9 @@ namespace uam
 			return IsSvnUnversioned(file) && std::filesystem::is_directory(std::filesystem::symlink_status(uam::paths::LexicallyNormalPath(workspace / uam::paths::PathFromUtf8(file.path)), error));
 		}
 
-		/// Records the baseline before the chat's provider starts. Too many or too large local changes save a record marked
-		/// incomplete, so the comparison says so instead of guessing.
+		/// Records the baseline before the chat's provider starts. An unversioned folder over its own limits is skipped;
+		/// more changes than the overall limits, or a capture slower than its time budget, saves a record marked incomplete,
+		/// so the comparison says so instead of guessing.
 		bool CaptureSvnChatBaseline(const AppState& app, const ChatSession& chat, const std::filesystem::path& workspace, std::stop_token cancellation, std::string* error_out)
 		{
 			const auto fail = [&](std::string message)
@@ -2205,41 +2414,66 @@ namespace uam
 				if (error_out) *error_out = std::move(message);
 				return false;
 			};
+			const SvnBaselineLimits limits = SvnBaselineLimitsStore();
+			const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + limits.time_budget;
 			const SvnRunner svn{[&](const std::vector<std::string>& args) { return RunSvn(workspace, args, kVcsCommandTimeoutMs, cancellation); }, uam::paths::Utf8PathString(workspace)};
 			const SvnRunner svnversion{[&](const std::vector<std::string>& args) { return RunSvnVersion(workspace, args, kVcsCommandTimeoutMs, cancellation); }, svn.workspace};
 			VcsCommitStatus status;
 			status.workspace_directory = svn.workspace;
 			if (!PopulateSvnStatusDetails(svn, svnversion, status, false)) return fail(uam::strings::NonEmptyOrFallback(status.error, "Failed to read SVN status."));
 			if (status.branch_or_revision.empty()) return fail("SVN did not report the working copy's revision.");
+			const SvnRevisionState revisions = ReadSvnRevisionState(svn, svnversion, status);
+			std::optional<std::vector<std::string>> ignores;
 			std::vector<std::pair<std::string, std::string>> paths;
+			nlohmann::json skipped = nlohmann::json::array();
+			std::uintmax_t total = 0;
 			for (const VcsChangedFile& file : status.changed_files)
 			{
 				if (IsUnversionedFolder(workspace, file))
-					for (std::string& inner : UnversionedFolderFiles(workspace, file.path)) paths.emplace_back(std::move(inner), "?");
-				else paths.emplace_back(SlashKey(file.path), file.status);
+				{
+					if (!ignores) ignores = SvnGlobalIgnores(svn);
+					const FolderListing listing = ListUnversionedFolder(workspace, file.path, *ignores, limits.folder_files, limits.folder_bytes, deadline);
+					if (listing.over)
+					{
+						skipped.push_back(SlashKey(file.path));
+						continue;
+					}
+					for (const auto& [path, size] : listing.files)
+					{
+						paths.emplace_back(path, "?");
+						total += size;
+					}
+					continue;
+				}
+				paths.emplace_back(SlashKey(file.path), file.status);
+				std::error_code size_error;
+				const std::filesystem::path absolute = uam::paths::LexicallyNormalPath(workspace / uam::paths::PathFromUtf8(file.path));
+				if (std::filesystem::is_regular_file(std::filesystem::symlink_status(absolute, size_error)))
+				{
+					const std::uintmax_t size = std::filesystem::file_size(absolute, size_error);
+					total += size_error ? 0 : size;
+				}
 			}
+			bool complete = paths.size() <= limits.files && total <= limits.bytes;
 			const std::filesystem::path copies = SvnBaselineCopies(app, chat);
 			std::error_code error;
 			std::filesystem::remove_all(copies, error);
 			std::filesystem::create_directories(copies, error);
 			if (error) return fail("Failed to save the chat repository baseline.");
-			bool complete = paths.size() <= kMaxSvnBaselineFiles;
-			std::uintmax_t total = 0;
 			nlohmann::json entries = nlohmann::json::array();
 			for (std::size_t index = 0; complete && index < paths.size() && !cancellation.stop_requested(); ++index)
 			{
+				if (std::chrono::steady_clock::now() > deadline)
+				{
+					complete = false;
+					break;
+				}
 				const auto& [path, code] = paths[index];
 				const std::filesystem::path absolute = uam::paths::LexicallyNormalPath(workspace / uam::paths::PathFromUtf8(path));
 				nlohmann::json entry = {{"path", path}, {"status", code}};
 				std::error_code file_error;
 				if (std::filesystem::is_regular_file(std::filesystem::symlink_status(absolute, file_error)))
 				{
-					total += std::filesystem::file_size(absolute, file_error);
-					if (file_error || total > kMaxSvnBaselineBytes)
-					{
-						complete = false;
-						break;
-					}
 					const std::string name = std::to_string(index);
 					if (!std::filesystem::copy_file(absolute, copies / name, std::filesystem::copy_options::overwrite_existing, file_error) || file_error)
 					{
@@ -2263,7 +2497,8 @@ namespace uam
 				std::filesystem::remove_all(copies, error);
 				entries = nlohmann::json::array();
 			}
-			const nlohmann::json saved = {{"kind", "svn"}, {"workspace", svn.workspace}, {"hostIdentity", ChatBaselineHostIdentity(app, chat)}, {"revision", status.branch_or_revision}, {"complete", complete}, {"entries", std::move(entries)}};
+			const nlohmann::json saved = {{"kind", "svn"}, {"workspace", svn.workspace}, {"hostIdentity", ChatBaselineHostIdentity(app, chat)}, {"revision", revisions.root}, {"url", revisions.url},
+			                              {"externals", revisions.externals}, {"skipped", std::move(skipped)}, {"complete", complete}, {"entries", std::move(entries)}};
 			if (!uam::io::AtomicWriteFileDetailed(ChatBaselinePath(app, chat), saved.dump()).success)
 			{
 				std::filesystem::remove_all(copies, error);
@@ -2272,69 +2507,163 @@ namespace uam
 			return true;
 		}
 
-		/// One file's change since the chat began: its saved copy (or nothing) against the file now, through svn's internal
-		/// diff on scratch copies so the name never reaches svn's path or peg parsing.
-		bool SvnBaselineFileDiff(const AppState& app, const ChatSession& chat, const std::filesystem::path& workspace, const std::string& path, const SvnBaselineEntry& entry, std::string& output, std::string& error)
+		bool FileHasNul(const std::filesystem::path& path)
 		{
-			const std::filesystem::path saved = SvnBaselineCopies(app, chat) / entry.copy;
-			const std::filesystem::path current = uam::paths::LexicallyNormalPath(workspace / uam::paths::PathFromUtf8(path));
-			std::error_code status_error;
-			const std::filesystem::file_status current_status = std::filesystem::symlink_status(current, status_error);
-			const bool current_missing = status_error || !std::filesystem::exists(current_status);
-			if ((entry.copy.empty() && entry.fingerprint != "missing") || (!current_missing && !std::filesystem::is_regular_file(current_status)))
+			bool nul = false;
+			(void)uam::io::ForEachBinaryFileByte(path, [&nul](const char ch) { nul = ch == '\0'; return !nul; });
+			return nul;
+		}
+
+		/// Versioned paths whose current `svn:mime-type` is not text, read in one svn run; svn shows those as binary.
+		std::set<std::string> SvnBinaryMimePaths(const std::filesystem::path& workspace, const std::vector<std::string>& paths)
+		{
+			std::set<std::string> binary;
+			if (paths.empty()) return binary;
+			std::vector<std::string> args = {"propget", "svn:mime-type", "--xml", "--non-interactive", "--"};
+			for (const std::string& path : paths) args.push_back(path + "@");
+			std::string xml;
+			std::string error;
+			if (!SvnOutput(LocalSvnRunner(workspace), args, &xml, error, nullptr, SvnLog::Quiet)) return binary;
+			constexpr std::string_view open = "<target";
+			for (std::size_t at = xml.find(open); at != std::string::npos; at = xml.find(open, at + 1))
 			{
-				error = "This file's change since the chat began cannot be shown.";
-				return false;
+				const std::size_t path_start = xml.find("path=\"", at);
+				const std::size_t target_end = xml.find("</target>", at);
+				if (path_start == std::string::npos || target_end == std::string::npos || path_start > target_end) break;
+				const std::size_t path_end = xml.find('"', path_start + 6);
+				const std::size_t value_start = xml.find('>', xml.find("<property", path_end));
+				const std::size_t value_end = xml.find("</property>", value_start);
+				if (value_start == std::string::npos || value_end == std::string::npos || value_end > target_end) continue;
+				std::string printed = SlashKey(XmlText(xml.substr(path_start + 6, path_end - path_start - 6)));
+				if (printed.ends_with('@')) printed.pop_back();
+				// svn prints each target as an absolute path (resolving links such as macOS /var), so the requested path
+				// it ends with names it; the longest one wins over a shorter name in another folder.
+				const std::string* requested = nullptr;
+				for (const std::string& path : paths)
+					if ((printed == path || printed.ends_with("/" + path)) && (requested == nullptr || path.size() > requested->size())) requested = &path;
+				if (requested != nullptr && !uam::strings::StartsWith(XmlText(xml.substr(value_start + 1, value_end - value_start - 1)), "text/")) binary.insert(*requested);
 			}
-			output = "Index: " + path + "\n===================================================================\n";
-			std::error_code size_error;
-			if ((!entry.copy.empty() && std::filesystem::file_size(saved, size_error) > kMaxUnversionedDiffBytes) ||
-			    (!current_missing && std::filesystem::file_size(current, size_error) > kMaxUnversionedDiffBytes))
-			{
-				output += "Cannot display: the file is larger than 4 MB.\n";
-				return true;
-			}
+			return binary;
+		}
+
+		/// Diffs of files against their state when the chat began, keyed by baseline path: saved copies (or nothing) against
+		/// the files now, in one svn run over scratch folders so names never reach svn's path or peg parsing. A path left
+		/// out could not be shown; `error` says why when svn itself failed.
+		std::map<std::string, std::string> SvnBaselineDiffs(const AppState& app, const ChatSession& chat, const std::filesystem::path& workspace, const SvnChatBaseline& baseline, const std::vector<VcsChangedFile*>& rows, std::string& error)
+		{
+			std::map<std::string, std::string> diffs;
 			const std::optional<std::filesystem::path> temp = uam::paths::TempDirectoryPathNoThrow();
 			if (!temp)
 			{
 				error = "The temporary directory is unavailable for repository review.";
-				return false;
+				return diffs;
 			}
 			struct Scratch
 			{
 				std::filesystem::path root;
 				~Scratch() { std::error_code ignored; std::filesystem::remove_all(root, ignored); }
 			} scratch{*temp / ("uam-svn-review-" + PlatformServicesFactory::Instance().process_service.GenerateUuid())};
-			std::error_code copy_error;
-			std::filesystem::create_directories(scratch.root, copy_error);
-			const auto place = [&](const bool missing, const std::filesystem::path& source, const char* name)
-			{
-				return missing ? uam::io::WriteTextFile(scratch.root / name, "") : std::filesystem::copy_file(source, scratch.root / name, copy_error) && !copy_error;
-			};
-			if (copy_error || !place(entry.copy.empty(), saved, "old") || !place(current_missing, current, "new"))
+			std::error_code scratch_error;
+			std::filesystem::create_directories(scratch.root / "old", scratch_error);
+			std::filesystem::create_directories(scratch.root / "new", scratch_error);
+			if (scratch_error)
 			{
 				error = "The file could not be read for review.";
-				return false;
+				return diffs;
 			}
+			std::vector<std::string> versioned;
+			for (const VcsChangedFile* row : rows)
+				if (!row->status.empty() && std::string_view("?D!").find(row->status.front()) == std::string_view::npos) versioned.push_back(row->path);
+			const std::set<std::string> binary_mime = SvnBinaryMimePaths(workspace, versioned);
+			std::vector<std::string> placed;
+			for (const VcsChangedFile* row : rows)
+			{
+				const auto entry = baseline.entries.find(row->path);
+				if (entry == baseline.entries.end()) continue;
+				const std::filesystem::path saved = SvnBaselineCopies(app, chat) / entry->second.copy;
+				const std::filesystem::path current = uam::paths::LexicallyNormalPath(workspace / uam::paths::PathFromUtf8(row->path));
+				std::error_code status_error;
+				const std::filesystem::file_status current_status = std::filesystem::symlink_status(current, status_error);
+				const bool current_missing = status_error || !std::filesystem::exists(current_status);
+				if ((entry->second.copy.empty() && entry->second.fingerprint != "missing") || (!current_missing && !std::filesystem::is_regular_file(current_status))) continue;
+				std::string& diff = diffs[row->path] = "Index: " + row->path + "\n===================================================================\n";
+				std::error_code size_error;
+				if ((!entry->second.copy.empty() && std::filesystem::file_size(saved, size_error) > kMaxUnversionedDiffBytes) ||
+				    (!current_missing && std::filesystem::file_size(current, size_error) > kMaxUnversionedDiffBytes))
+				{
+					diff += "Cannot display: the file is larger than 4 MB.\n";
+					continue;
+				}
+				// Scratch copies lose svn:mime-type, so binary is the file's current type or a NUL byte on either side.
+				if (binary_mime.contains(row->path) || (!entry->second.copy.empty() && FileHasNul(saved)) || (!current_missing && FileHasNul(current)))
+				{
+					diff += "Cannot display: file marked as a binary type.\n";
+					continue;
+				}
+				const std::string name = std::to_string(placed.size());
+				std::error_code copy_error;
+				const auto place = [&](const bool missing, const std::filesystem::path& source, const char* side)
+				{
+					return missing ? uam::io::WriteTextFile(scratch.root / side / name, "") : std::filesystem::copy_file(source, scratch.root / side / name, copy_error) && !copy_error;
+				};
+				if (!place(entry->second.copy.empty(), saved, "old") || !place(current_missing, current, "new"))
+				{
+					diffs.erase(row->path);
+					continue;
+				}
+				placed.push_back(row->path);
+			}
+			if (placed.empty()) return diffs;
 			const SvnRunner svn{[&](const std::vector<std::string>& args) { return RunSvn(scratch.root, args); }, uam::paths::Utf8PathString(scratch.root)};
 			std::string raw;
-			if (!SvnOutput(svn, {"diff", "--internal-diff", "--non-interactive", "--old=old", "--new=new"}, &raw, error)) return false;
-			if (raw.find("Cannot display: file marked as a binary type.") != std::string::npos)
+			if (!SvnOutput(svn, {"diff", "--internal-diff", "--non-interactive", "--old=old", "--new=new"}, &raw, error))
 			{
-				output += "Cannot display: file marked as a binary type.\n";
-				return true;
+				for (const std::string& path : placed) diffs.erase(path);
+				return diffs;
 			}
-			// svn names the scratch copies in its headers; the hunks below them are what belongs to this file.
-			const std::size_t hunks = raw.find("\n@@");
-			if (hunks != std::string::npos) output += "--- " + path + "\t(chat start)\n+++ " + path + "\t(working copy)\n" + raw.substr(hunks + 1);
-			return true;
+			const std::map<std::string, std::string> sections = SvnDiffSections(raw);
+			for (std::size_t index = 0; index < placed.size(); ++index)
+			{
+				const auto section = sections.find(std::to_string(index));
+				if (section == sections.end()) continue;
+				std::string& diff = diffs[placed[index]];
+				// svn names the scratch copies in its headers; the hunks below them are what belongs to this file.
+				if (section->second.find("Cannot display: file marked as a binary type.") != std::string::npos) diff += "Cannot display: file marked as a binary type.\n";
+				else if (const std::size_t hunks = section->second.find("\n@@"); hunks != std::string::npos)
+					diff += "--- " + placed[index] + "\t(chat start)\n+++ " + placed[index] + "\t(working copy)\n" + section->second.substr(hunks + 1);
+			}
+			return diffs;
+		}
+
+		/// The last chat comparison read per chat, so opening one file's diff does not read the whole working copy again.
+		struct CachedSvnChatStatus
+		{
+			std::string key;
+			std::chrono::steady_clock::time_point at;
+			VcsCommitStatus status;
+		};
+
+		std::mutex& SvnChatStatusCacheMutex()
+		{
+			static std::mutex mutex;
+			return mutex;
+		}
+
+		std::map<std::string, CachedSvnChatStatus>& SvnChatStatusCache()
+		{
+			static std::map<std::string, CachedSvnChatStatus> cache;
+			return cache;
+		}
+
+		std::string SvnChatStatusKey(const AppState& app, const ChatSession& chat, const std::filesystem::path& workspace)
+		{
+			return uam::paths::Utf8PathString(app.data_root) + '\n' + uam::paths::Utf8PathString(workspace) + '\n' + ChatBaselineHostIdentity(app, chat);
 		}
 
 		/// Narrows a full `svn status` read to what changed since the chat's baseline. Rows for files that already had local
-		/// changes when the chat began are compared with their saved copies and listed in `from_baseline`.
-		bool ApplySvnChatBaseline(const AppState& app, const ChatSession& chat, const std::filesystem::path& workspace, VcsCommitStatus& status, std::set<std::string>& from_baseline)
+		/// changes when the chat began are compared with their saved copies, carry their fingerprint and are listed in `from_baseline`.
+		bool ApplySvnChatBaseline(const AppState& app, const ChatSession& chat, const std::filesystem::path& workspace, VcsCommitStatus& status, std::set<std::string>& from_baseline, SvnChatBaseline& baseline)
 		{
-			SvnChatBaseline baseline;
 			const auto unavailable = [&](std::string message)
 			{
 				status.error = std::move(message);
@@ -2345,12 +2674,14 @@ namespace uam
 			std::string error;
 			if (!LoadSvnChatBaseline(app, chat, workspace, baseline, error)) return unavailable(std::move(error));
 			// After an update, files that were clean compare against the new BASE and stay exact. A file already edited
-			// before the chat would mix the incoming revisions into its comparison, so that is reported, never shown.
-			if (status.branch_or_revision != baseline.revision &&
+			// before the chat would mix the incoming revisions (or a commit's or switch's) into its comparison, so that is
+			// reported, never shown. Externals are separate working copies with their own revisions.
+			if (!SameSvnRevisionState(ReadSvnRevisionState(LocalSvnRunner(workspace), LocalSvnRunner(workspace, true), status), baseline.revisions) &&
 			    std::ranges::any_of(baseline.entries, [](const auto& entry) { return !entry.second.status.empty() && entry.second.status.front() != '?' && entry.second.status.front() != 'A'; }))
-				return unavailable("The working copy was updated after this chat began, so changes in files that were already edited cannot be told apart from the incoming revisions.");
+				return unavailable("The working copy was updated, switched or committed after this chat began, so changes in files that were already edited cannot be told apart from the incoming revisions.");
 			std::vector<VcsChangedFile> rows;
 			std::set<std::string> seen;
+			std::optional<std::vector<std::string>> ignores;
 			// True when `path` is in the baseline: a row is kept only if its content differs from the saved state.
 			const auto compare = [&](const std::string& path, std::string code)
 			{
@@ -2360,19 +2691,28 @@ namespace uam
 				const std::string now = ContentFingerprint(uam::paths::LexicallyNormalPath(workspace / uam::paths::PathFromUtf8(found->first)));
 				if (!now.empty() && now == found->second.fingerprint) return true;
 				if (code.empty()) code = now == "missing" ? "D" : "M";
-				rows.push_back({found->first, std::move(code), true});
+				VcsChangedFile row{found->first, std::move(code), true};
+				row.content_fingerprint = now;
+				rows.push_back(std::move(row));
 				from_baseline.insert(found->first);
 				return true;
 			};
+			const auto in_skipped = [&](const std::string& path)
+			{
+				const std::string key = SlashKey(path);
+				return std::ranges::any_of(baseline.skipped, [&](const std::string& folder) { return key == folder || key.starts_with(folder + "/"); });
+			};
 			for (VcsChangedFile& file : status.changed_files)
 			{
+				if (in_skipped(file.path)) continue;
 				if (compare(file.path, file.status)) continue;
 				const std::string prefix = SlashKey(file.path) + "/";
 				const auto inner = baseline.entries.lower_bound(prefix);
 				if (inner != baseline.entries.end() && inner->first.starts_with(prefix) && IsUnversionedFolder(workspace, file))
 				{
 					// A folder that was already new: list the files in it that the chat added or changed.
-					for (const std::string& path : UnversionedFolderFiles(workspace, file.path))
+					if (!ignores) ignores = SvnGlobalIgnores(LocalSvnRunner(workspace));
+					for (const auto& [path, size] : ListUnversionedFolder(workspace, file.path, *ignores, std::numeric_limits<std::size_t>::max(), std::numeric_limits<std::uintmax_t>::max(), std::chrono::steady_clock::time_point::max()).files)
 						if (!compare(path, "?")) rows.push_back({path, "?", true});
 					continue;
 				}
@@ -2380,7 +2720,13 @@ namespace uam
 			}
 			// Saved files svn no longer lists (reverted, deleted or removed) changed too, unless they match their saved state.
 			for (const auto& [path, entry] : baseline.entries)
-				if (!seen.contains(path)) compare(path, {});
+				if (!seen.contains(path) && !in_skipped(path)) compare(path, {});
+			if (!baseline.skipped.empty())
+			{
+				std::string folders;
+				for (const std::string& folder : baseline.skipped) folders += (folders.empty() ? "" : ", ") + folder;
+				status.warning = "Changes inside " + folders + " are not listed: too large to record when this chat began.";
+			}
 			status.changed_files = std::move(rows);
 			return true;
 		}
@@ -2467,38 +2813,55 @@ namespace uam
 			{
 				const bool since_chat = uam::strings::Trim(request.comparison_ref) == "chat";
 				std::set<std::string> from_baseline;
-				if (!PopulateSvnStatusDetails(LocalSvnRunner(workspace), LocalSvnRunner(workspace, true), status, request.include_line_stats && !since_chat, request.context_only)) return;
-				if (since_chat && !ApplySvnChatBaseline(request.app, request.chat, workspace, status, from_baseline)) return;
-				if (!request.include_line_stats) return;
 				SvnChatBaseline baseline;
-				std::string ignored;
-				if (since_chat) ApplySvnLineStats(LocalSvnRunner(workspace), status.changed_files);
-				if (!from_baseline.empty() && !LoadSvnChatBaseline(request.app, request.chat, workspace, baseline, ignored)) from_baseline.clear();
-				for (VcsChangedFile& file : status.changed_files)
+				if (!PopulateSvnStatusDetails(LocalSvnRunner(workspace), LocalSvnRunner(workspace, true), status, request.include_line_stats && !since_chat, request.context_only)) return;
+				const bool compared = !since_chat || ApplySvnChatBaseline(request.app, request.chat, workspace, status, from_baseline, baseline);
+				if (compared && request.include_line_stats)
 				{
-					if (from_baseline.contains(file.path))
+					std::vector<VcsChangedFile*> saved_rows;
+					std::vector<VcsChangedFile> plain;
+					for (VcsChangedFile& file : status.changed_files)
+						if (from_baseline.contains(file.path)) saved_rows.push_back(&file);
+						else if (since_chat) plain.push_back(file);
+					// svn's own counts compare with BASE, so only rows that were clean at chat start go through them.
+					if (since_chat && !plain.empty())
 					{
-						// svn's own line counts above compared these rows with BASE; their change is against the saved copy.
-						std::string diff;
-						file.additions = file.deletions = 0;
-						file.binary = false;
-						if (!SvnBaselineFileDiff(request.app, request.chat, workspace, file.path, baseline.entries.at(file.path), diff, ignored)) continue;
-						file.binary = diff.find("Cannot display: file marked as a binary type.") != std::string::npos;
-						const LineStats stats = ParseUnifiedDiffLineStats(diff);
-						file.additions = stats.additions;
-						file.deletions = stats.deletions;
-						continue;
+						ApplySvnLineStats(LocalSvnRunner(workspace), plain);
+						std::size_t next = 0;
+						for (VcsChangedFile& file : status.changed_files)
+							if (!from_baseline.contains(file.path)) file = std::move(plain[next++]);
 					}
-					if (!IsSvnUnversioned(file)) continue;
-					const std::filesystem::path path = uam::paths::LexicallyNormalPath(workspace / uam::paths::PathFromUtf8(file.path));
-					std::error_code error;
-					// Unversioned folders stay one row; only a new regular file within the diff size limit is counted.
-					if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(path, error)) || error ||
-					    std::filesystem::file_size(path, error) > kMaxUnversionedDiffBytes || error) continue;
-					if (const std::optional<int> lines = CountTextFileLines(path)) file.additions = *lines;
-					else file.binary = true;
+					std::string ignored;
+					const std::map<std::string, std::string> diffs = SvnBaselineDiffs(request.app, request.chat, workspace, baseline, saved_rows, ignored);
+					for (VcsChangedFile* file : saved_rows)
+					{
+						const auto diff = diffs.find(file->path);
+						if (diff == diffs.end()) continue;
+						file->binary = diff->second.find("Cannot display: file marked as a binary type.") != std::string::npos;
+						const LineStats stats = ParseUnifiedDiffLineStats(diff->second);
+						file->additions = stats.additions;
+						file->deletions = stats.deletions;
+					}
+					for (VcsChangedFile& file : status.changed_files)
+					{
+						if (!IsSvnUnversioned(file) || from_baseline.contains(file.path)) continue;
+						const std::filesystem::path path = uam::paths::LexicallyNormalPath(workspace / uam::paths::PathFromUtf8(file.path));
+						std::error_code error;
+						// Unversioned folders stay one row; only a new regular file within the diff size limit is counted.
+						if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(path, error)) || error ||
+						    std::filesystem::file_size(path, error) > kMaxUnversionedDiffBytes || error) continue;
+						if (const std::optional<int> lines = CountTextFileLines(path)) file.additions = *lines;
+						else file.binary = true;
+					}
+					// Rows compared with their saved copies already carry the fingerprint read for that comparison.
+					for (VcsChangedFile& file : status.changed_files)
+						if (!from_baseline.contains(file.path)) file.content_fingerprint = ContentFingerprint(uam::paths::LexicallyNormalPath(workspace / uam::paths::PathFromUtf8(file.path)));
 				}
-				ApplyContentFingerprints(workspace, status.changed_files);
+				if (since_chat)
+				{
+					std::scoped_lock lock(SvnChatStatusCacheMutex());
+					SvnChatStatusCache()[request.chat.id] = {SvnChatStatusKey(request.app, request.chat, workspace), std::chrono::steady_clock::now(), status};
+				}
 			}
 
 			void PopulateRemoteStatus(RemoteVcsContext& context, const VcsStatusRequest& request, const std::string&, VcsCommitStatus& status) const override
@@ -2521,7 +2884,18 @@ namespace uam
 				std::string output;
 				std::string error;
 				const bool since_chat = uam::strings::Trim(comparison_ref) == "chat";
-				const VcsCommitStatus status = VcsCommitService().Status(app, chat, VcsType::Svn, false, since_chat ? "chat" : "");
+				VcsCommitStatus status;
+				bool cached = false;
+				if (since_chat)
+				{
+					// The summary that offered this file read the whole working copy moments ago; reuse its row.
+					std::scoped_lock lock(SvnChatStatusCacheMutex());
+					const auto found = SvnChatStatusCache().find(chat.id);
+					cached = found != SvnChatStatusCache().end() && found->second.key == SvnChatStatusKey(app, chat, workspace) && std::chrono::steady_clock::now() - found->second.at < std::chrono::minutes(10) &&
+					         std::ranges::find(found->second.status.changed_files, trimmed_path, &VcsChangedFile::path) != found->second.status.changed_files.end();
+					if (cached) status = found->second.status;
+				}
+				if (!cached) status = VcsCommitService().Status(app, chat, VcsType::Svn, false, since_chat ? "chat" : "");
 				const auto selected = std::ranges::find(status.changed_files, trimmed_path, &VcsChangedFile::path);
 				if (since_chat && (!status.error.empty() || selected == status.changed_files.end()))
 				{
@@ -2531,8 +2905,11 @@ namespace uam
 				SvnChatBaseline baseline;
 				if (since_chat && LoadSvnChatBaseline(app, chat, workspace, baseline, error) && baseline.entries.contains(SlashKey(trimmed_path)))
 				{
-					if (SvnBaselineFileDiff(app, chat, workspace, SlashKey(trimmed_path), baseline.entries.at(SlashKey(trimmed_path)), output, error)) return uam::strings::Trim(output);
-					if (error_out != nullptr) *error_out = error;
+					VcsChangedFile row = *selected;
+					row.path = SlashKey(trimmed_path);
+					const std::map<std::string, std::string> diffs = SvnBaselineDiffs(app, chat, workspace, baseline, {&row}, error);
+					if (const auto diff = diffs.find(row.path); diff != diffs.end()) return uam::strings::Trim(diff->second);
+					if (error_out != nullptr) *error_out = uam::strings::NonEmptyOrFallback(error, "This file's change since the chat began cannot be shown.");
 					return {};
 				}
 				error.clear();
@@ -2943,6 +3320,33 @@ namespace uam
 		std::jthread worker;
 	};
 
+	namespace
+	{
+		/// The SVN record and its saved copies; a Git baseline's small record is left as before.
+		void RemoveSvnChatBaseline(const AppState& app, const std::string& chat_id)
+		{
+			if (app.data_root.empty() || chat_id.empty()) return;
+			ChatSession chat;
+			chat.id = chat_id;
+			std::string text;
+			std::error_code error;
+			if (uam::io::TryReadTextFile(ChatBaselinePath(app, chat), text, 16 * 1024 * 1024))
+			{
+				const nlohmann::json saved = nlohmann::json::parse(text, nullptr, false);
+				if (saved.is_object() && JsonText(saved, "kind") == "svn") std::filesystem::remove(ChatBaselinePath(app, chat), error);
+			}
+			std::filesystem::remove_all(SvnBaselineCopies(app, chat), error);
+			std::scoped_lock lock(SvnChatStatusCacheMutex());
+			SvnChatStatusCache().erase(chat_id);
+		}
+	} // namespace
+
+	void DeleteChatRepositoryBaseline(AppState& app, const std::string& chat_id)
+	{
+		CancelChatRepositoryBaseline(app, chat_id);
+		RemoveSvnChatBaseline(app, chat_id);
+	}
+
 	void CancelChatRepositoryBaseline(AppState& app, const std::string& chat_id)
 	{
 		const auto found = app.repository_baseline_preparations.find(chat_id);
@@ -3048,6 +3452,7 @@ namespace uam
 				snapshot.settings = settings;
 				std::string error;
 				ChatBaselineReadiness result = ChatBaselineReadiness::Unavailable;
+				bool svn_capture = false;
 				try
 				{
 					std::unique_ptr<RemoteVcsContext> remote;
@@ -3062,6 +3467,7 @@ namespace uam
 					}
 					else if (!remote && settings.svn_enabled && SvnAvailable(workspace))
 					{
+						svn_capture = true;
 						if (VcsCommitService().CaptureChatBaseline(snapshot, chat, &error, target->cancellation->get_token())) result = ChatBaselineReadiness::Ready;
 						// A broken or missing SVN client must not block the chat: its comparison says the baseline is missing.
 						else if (target->cancellation->stop_requested()) result = ChatBaselineReadiness::Failed;
@@ -3071,6 +3477,13 @@ namespace uam
 				catch (const std::exception& failure) { result = ChatBaselineReadiness::Failed; error = failure.what(); }
 				catch (...) { result = ChatBaselineReadiness::Failed; error = "Repository baseline capture failed."; }
 				std::scoped_lock lock(target->mutex);
+				// A chat deleted while this capture ran was cancelled while still pending (under this lock), so whatever
+				// the capture wrote after its last check is removed here rather than left behind.
+				if (svn_capture && target->cancellation->stop_requested())
+				{
+					RemoveSvnChatBaseline(snapshot, chat.id);
+					if (result == ChatBaselineReadiness::Ready) result = ChatBaselineReadiness::Failed;
+				}
 				target->result = result;
 				target->error = std::move(error);
 			});
@@ -3335,6 +3748,16 @@ namespace uam
 	{
 		ProcessExecutionResult committed;
 		return CommitSvnSelection(SvnRunner{svn, {}}, nullptr, message, files, {}, committed, error);
+	}
+
+	void VcsCommitService::SetSvnBaselineLimitsForTests(const std::size_t files, const std::uintmax_t bytes, const std::size_t folder_files, const std::uintmax_t folder_bytes, const std::chrono::milliseconds time_budget)
+	{
+		SvnBaselineLimitsStore() = {files, bytes, folder_files, folder_bytes, time_budget};
+	}
+
+	void VcsCommitService::ResetSvnBaselineLimitsForTests()
+	{
+		SvnBaselineLimitsStore() = {};
 	}
 
 	void VcsCommitService::ApplySvnLineStatsForTests(const std::function<ProcessExecutionResult(const std::vector<std::string>&)>& svn, std::vector<VcsChangedFile>& files)

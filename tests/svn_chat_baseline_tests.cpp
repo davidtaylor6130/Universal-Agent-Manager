@@ -1,6 +1,7 @@
 #include "test_harness.h"
 
 #include <algorithm>
+#include <chrono>
 #include <set>
 
 using namespace uam_test;
@@ -22,6 +23,16 @@ namespace
 		fs::create_directories(path.parent_path());
 		UAM_ASSERT(uam::io::WriteTextFile(path, text));
 	}
+
+	/// Restores the default limits however a case ends.
+	struct ScopedSvnBaselineLimits
+	{
+		ScopedSvnBaselineLimits(std::size_t files, std::uintmax_t bytes, std::size_t folder_files, std::uintmax_t folder_bytes, std::chrono::milliseconds time_budget = std::chrono::seconds(10))
+		{
+			uam::VcsCommitService::SetSvnBaselineLimitsForTests(files, bytes, folder_files, folder_bytes, time_budget);
+		}
+		~ScopedSvnBaselineLimits() { uam::VcsCommitService::ResetSvnBaselineLimitsForTests(); }
+	};
 
 	std::set<std::string> Paths(const uam::VcsCommitStatus& status)
 	{
@@ -226,13 +237,21 @@ UAM_TEST(SvnBaselineCancelledOnChatDelete)
 	// Deleting the chat cancels the capture; a capture that already finished keeps its complete record.
 	uam::CancelChatRepositoryBaseline(fixture.app, fixture.chat.id);
 	const uam::ChatBaselineReadiness readiness = uam::WaitForChatRepositoryBaseline(fixture.app.repository_baseline_preparations.at(fixture.chat.id), {}, &error);
-	if (readiness == uam::ChatBaselineReadiness::Ready) UAM_ASSERT(fs::exists(record));
+	if (readiness == uam::ChatBaselineReadiness::Ready) UAM_ASSERT(fs::exists(record) && fs::exists(copies));
 	else
 	{
 		UAM_ASSERT(readiness == uam::ChatBaselineReadiness::Failed);
 		UAM_ASSERT(!fs::exists(record));
 		UAM_ASSERT(!fs::exists(copies));
 	}
+
+	// Deleting the chat removes a finished SVN record and its saved copies, not only a running capture.
+	uam::DeleteChatRepositoryBaseline(fixture.app, fixture.chat.id);
+	fixture.Capture();
+	UAM_ASSERT(fs::exists(record) && fs::exists(copies / "0"));
+	uam::DeleteChatRepositoryBaseline(fixture.app, fixture.chat.id);
+	UAM_ASSERT(!fs::exists(record));
+	UAM_ASSERT(!fs::exists(copies));
 
 	// A capture stopped before it starts leaves nothing behind.
 	ChatSession stopped_chat = fixture.chat;
@@ -249,4 +268,141 @@ UAM_TEST(SvnBaselineCancelledOnChatDelete)
 	ChatSession disabled = fixture.chat;
 	disabled.id = "svn-baseline-disabled";
 	UAM_ASSERT(uam::PrepareChatRepositoryBaseline(fixture.app, disabled, &error) == uam::ChatBaselineReadiness::Unavailable);
+}
+
+UAM_TEST(SvnBaselineShowsBinaryChangesAsBinary)
+{
+	if (!RealSvnAvailable()) return;
+	SvnBaselineChat fixture;
+	// A versioned text file svn treats as binary through svn:mime-type, and an unversioned file with a NUL byte.
+	Write(fixture.checkout / "typed.txt", "typed\n");
+	Svn(fixture.checkout, {"add", "--", "typed.txt"});
+	Svn(fixture.checkout, {"propset", "svn:mime-type", "application/octet-stream", "typed.txt"});
+	Svn(fixture.checkout, {"commit", "-m", "typed"});
+	Svn(fixture.checkout, {"update"});
+	Write(fixture.checkout / "typed.txt", "typed\nlocal\n");
+	Write(fixture.checkout / "blob.dat", std::string("a\0b", 3));
+	fixture.Capture();
+	Write(fixture.checkout / "typed.txt", "typed\nchat\n");
+	Write(fixture.checkout / "blob.dat", std::string("a\0c", 3));
+	const uam::VcsCommitStatus status = fixture.SinceChat();
+	UAM_ASSERT_EQ(status.error, std::string());
+	UAM_ASSERT_EQ(Paths(status), (std::set<std::string>{"blob.dat", "typed.txt"}));
+	UAM_ASSERT(Row(status, "typed.txt").binary);
+	UAM_ASSERT(Row(status, "blob.dat").binary);
+	UAM_ASSERT(fixture.Diff("typed.txt").find("Cannot display: file marked as a binary type.") != std::string::npos);
+	UAM_ASSERT(fixture.Diff("blob.dat").find("Cannot display: file marked as a binary type.") != std::string::npos);
+}
+
+UAM_TEST(SvnBaselineSkipsLargeUnversionedFolderAndIgnoredFiles)
+{
+	if (!RealSvnAvailable()) return;
+	SvnBaselineChat fixture;
+	const ScopedSvnBaselineLimits limits(5000, 64ull * 1024 * 1024, 5, 16ull * 1024 * 1024);
+	for (int index = 0; index < 10; ++index) Write(fixture.checkout / "build" / ("out" + std::to_string(index) + ".txt"), "out\n");
+	Write(fixture.checkout / "notes" / "keep.txt", "keep\n");
+	Write(fixture.checkout / "notes" / "cache.o", "object\n");
+	Write(fixture.checkout / "a.txt", "one\ntwo\nlocal\n");
+	fixture.Capture();
+	const fs::path record = fixture.app.data_root / "repository-review" / (uam::hashing::Hex64(uam::hashing::Fnv1a64(fixture.chat.id)) + ".json");
+	const nlohmann::json saved = nlohmann::json::parse(ReadFile(record));
+	// The oversized folder is skipped on its own; the rest of the record is complete and ignored names are not copied.
+	UAM_ASSERT(saved["complete"].get<bool>());
+	UAM_ASSERT_EQ(saved["skipped"], nlohmann::json::array({"build"}));
+	UAM_ASSERT(saved.dump().find("cache.o") == std::string::npos);
+	Write(fixture.checkout / "build" / "out0.txt", "changed\n");
+	Write(fixture.checkout / "notes" / "cache.o", "rebuilt\n");
+	Write(fixture.checkout / "notes" / "new.txt", "new\n");
+	Write(fixture.checkout / "b.txt", "b2\n");
+	const uam::VcsCommitStatus status = fixture.SinceChat();
+	UAM_ASSERT_EQ(status.error, std::string());
+	UAM_ASSERT_EQ(Paths(status), (std::set<std::string>{"b.txt", "notes/new.txt"}));
+	UAM_ASSERT(status.warning.find("build") != std::string::npos);
+}
+
+UAM_TEST(SvnBaselineIncompleteAtCapsIsReported)
+{
+	if (!RealSvnAvailable()) return;
+	SvnBaselineChat fixture;
+	Write(fixture.checkout / "a.txt", "one\ntwo\nlocal\n");
+	Write(fixture.checkout / "b.txt", "b\nlocal\n");
+	Write(fixture.checkout / "c.txt", "c\nlocal\n");
+	{
+		const ScopedSvnBaselineLimits limits(2, 64ull * 1024 * 1024, 1000, 16ull * 1024 * 1024);
+		fixture.Capture();
+	}
+	const fs::path record = fixture.app.data_root / "repository-review" / (uam::hashing::Hex64(uam::hashing::Fnv1a64(fixture.chat.id)) + ".json");
+	UAM_ASSERT(!nlohmann::json::parse(ReadFile(record))["complete"].get<bool>());
+	UAM_ASSERT(!fs::exists(fs::path(record).replace_extension(".svn") / "0"));
+	uam::VcsCommitStatus status = fixture.SinceChat();
+	UAM_ASSERT(status.baseline_unavailable);
+	UAM_ASSERT(status.changed_files.empty());
+
+	// A capture past its time budget is incomplete too, rather than delaying the provider launch.
+	fs::remove(record);
+	{
+		const ScopedSvnBaselineLimits limits(5000, 64ull * 1024 * 1024, 1000, 16ull * 1024 * 1024, std::chrono::milliseconds(0));
+		fixture.Capture();
+	}
+	status = fixture.SinceChat();
+	UAM_ASSERT(status.baseline_unavailable);
+	UAM_ASSERT(status.changed_files.empty());
+}
+
+UAM_TEST(SvnBaselineReportsStaleAfterCommitFromChat)
+{
+	if (!RealSvnAvailable()) return;
+	SvnBaselineChat fixture;
+	Write(fixture.checkout / "c.txt", "c\nlocal\n");
+	fixture.Capture();
+	Write(fixture.checkout / "a.txt", "one\ntwo\nchat\n");
+	Svn(fixture.checkout, {"commit", "-m", "from the chat", "--", "a.txt"});
+	const uam::VcsCommitStatus status = fixture.SinceChat();
+	UAM_ASSERT(status.baseline_unavailable);
+	UAM_ASSERT(status.error.find("committed") != std::string::npos);
+}
+
+UAM_TEST(SvnBaselineMixedRevisionsAtStartStayExact)
+{
+	if (!RealSvnAvailable()) return;
+	SvnBaselineChat fixture;
+	Write(fixture.checkout / "a.txt", "one\ntwo\nthree\n");
+	Svn(fixture.checkout, {"commit", "-m", "edit a"});
+	// The root stays at the first revision and a.txt is at the second: a mixed working copy.
+	Write(fixture.checkout / "c.txt", "c\nlocal\n");
+	fixture.Capture();
+	const fs::path record = fixture.app.data_root / "repository-review" / (uam::hashing::Hex64(uam::hashing::Fnv1a64(fixture.chat.id)) + ".json");
+	UAM_ASSERT_EQ(nlohmann::json::parse(ReadFile(record))["revision"].get<std::string>(), std::string("1:2"));
+	Write(fixture.checkout / "b.txt", "b2\n");
+	const uam::VcsCommitStatus status = fixture.SinceChat();
+	UAM_ASSERT_EQ(status.error, std::string());
+	UAM_ASSERT_EQ(Paths(status), (std::set<std::string>{"b.txt"}));
+}
+
+UAM_TEST(SvnBaselineReportsStaleAfterExternalUpdate)
+{
+	if (!RealSvnAvailable()) return;
+	SvnBaselineChat fixture;
+	Svn(fixture.other, {"update"});
+	Write(fixture.other / "lib" / "x.txt", "x\n");
+	Write(fixture.other / "lib" / "y.txt", "y\n");
+	Svn(fixture.other, {"add", "--", "lib"});
+	Svn(fixture.other, {"commit", "-m", "library"});
+	Svn(fixture.checkout, {"update"});
+	Svn(fixture.checkout, {"propset", "svn:externals", "^/lib ext", "."});
+	Svn(fixture.checkout, {"commit", "-m", "external"});
+	Svn(fixture.checkout, {"update"});
+	UAM_ASSERT_EQ(ReadFile(fixture.checkout / "ext" / "x.txt"), std::string("x\n"));
+	Write(fixture.checkout / "ext" / "x.txt", "x\nlocal\n");
+	fixture.Capture();
+	const fs::path record = fixture.app.data_root / "repository-review" / (uam::hashing::Hex64(uam::hashing::Fnv1a64(fixture.chat.id)) + ".json");
+	UAM_ASSERT(nlohmann::json::parse(ReadFile(record))["externals"].contains("ext"));
+	UAM_ASSERT(!fixture.SinceChat().baseline_unavailable);
+	Write(fixture.other / "lib" / "y.txt", "y\nincoming\n");
+	Svn(fixture.other, {"commit", "-m", "library change"});
+	// Only the external moves; the root keeps its revision.
+	Svn(fixture.checkout / "ext", {"update"});
+	const uam::VcsCommitStatus status = fixture.SinceChat();
+	UAM_ASSERT(status.baseline_unavailable);
+	UAM_ASSERT(status.error.find("updated") != std::string::npos);
 }
