@@ -12,6 +12,8 @@ Task-1230’s initial read-only revision patch left this requirement open. David
 
 The first slice implements this in the composer picker for local working copies: the branch is placed from the repository's layout and the working copy is switched to it ([composer agreement](chat/composer/workspace-actions.md)). Merging, SVN parity in the new-chat selector, greyed-out reasons and branch methods for remote hosts remain later #520 slices. The picker form is new UI and awaits Claude review and David's approval. The stoppable SVN runner exempts every command `SvnCommandChangesRepository` names (the copy as well as the switch) from stopping once started, so a stop never interrupts the branch commit.
 
+**SVN merge design approved by David, 2026-12-13.** The [SVN merge design](reference/svn-merge-design.md#decisions) is approved with his answers: sync and reintegrate only, Preview required before Merge, Abort deletes only the files the merge added, Commit merge commits the whole working copy, Update first and no Merge until the working copy is at one revision, subfolder workspaces refused, and merging person-only (agents only request the commit, through the remote-commit card). Implementation, review and acceptance are pending.
+
 ## SVN through Git
 
 **Decided by David, 2026-11-23** ([#521](https://github.com/davidtaylor6130/Universal-Agent-Manager/issues/521)). UAM builds and owns the Git mirror of an SVN checkout, with no dependency on `git svn`. Pulling SVN changes into the mirror is always explicit and one-way. The [design note](reference/svn-git-mirror-design.md) and its spike came first; mirror creation, the ignore mapping and Pull are now built as a service the app does not call yet (POSIX real-SVN tests). Nothing in the mode is accepted, and Publish, chat worktrees, the Settings switch and the commit-panel actions are not built.
@@ -405,7 +407,7 @@ A chat whose memory extraction keeps failing the same way now [pauses its retrie
 
 **Decided by David, 2026-11-11.** Native import brings a provider's sub-agent sessions in as [sub-chats of the imported parent](chat/native-imports.md#sub-chats). For a chat that is already in UAM, imported earlier or started in UAM, missing sub-chats are imported only by a Chat Data scan the user starts, never at startup. Sub-chats stay exempt from the startup age limit and the import filters, which apply to their parent.
 
-Recorded limits that are not decisions: Claude Code, Gemini and Copilot children on SSH hosts, and Antigravity children, are not imported, for the reasons in the [child session reference](reference/native-child-sessions.md).
+Recorded limits that are not decisions: Antigravity children are not imported, and Claude Code, Gemini and Copilot histories on SSH hosts need an updated helper and are unverified against a live host, for the reasons in the [child session reference](reference/native-child-sessions.md).
 
 ## UAM read-only insight tools
 
