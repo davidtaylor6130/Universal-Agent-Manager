@@ -1305,6 +1305,26 @@ namespace uam::remote
 		}
 #endif
 
+		if (type == "provider.history.sessions")
+		{
+			const std::string provider = native_history::String(request, "providerId");
+			const std::string workspace = native_history::String(request, "workspace");
+			if (provider == uam::provider_ids::kExcludedCliProviderId || (provider != uam::provider_ids::kClaudeCli && provider != uam::provider_ids::kCopilotCli && provider != uam::provider_ids::kGeminiCli) ||
+			    !IsBoundedText(workspace, kMaxWorkingDirectoryBytes) || !execution_hosts::IsAbsoluteRemotePath(native_history::Platform(), workspace))
+				return ProcessError(request, "invalid_request", "The native session listing request is invalid.");
+			state_lock.unlock();
+			native_history::SessionListing listing;
+			std::string list_error;
+			bool ok = false;
+			// This connection answers one request at a time and has no cancel request, so the listing ends on its own
+			// deadline, inside the desktop's wait; past it the reply is the partial list, marked truncated.
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(native_history::kSessionListingSeconds);
+			try { ok = native_history::ListSessions(provider, workspace, listing, list_error, {}, deadline); }
+			catch (const std::exception&) { list_error = "The native sessions could not be listed safely."; }
+			if (!ok) return ProcessError(request, "history_unavailable", list_error);
+			return ProcessSuccess(request, {{"providerId", provider}, {"workspace", workspace}, {"sessions", listing.session_ids}, {"truncated", listing.truncated}});
+		}
+
 		if (type == "provider.history.read" || type == "provider.history.release")
 		{
 			const std::string provider = native_history::String(request, "providerId");

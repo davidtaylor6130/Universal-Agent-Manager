@@ -409,8 +409,8 @@ export function VcsCommitPanel() {
   const shownTone = notice ? noticeTone : status.error ? 'error' : 'warning'
 
   return (
-    <aside aria-label="Commit" className="uam-rv-dialog flex min-h-0 flex-1 flex-col overflow-hidden" style={{ borderRadius: 0, border: 0, borderLeft: '1px solid var(--border)', boxShadow: 'none' }}>
-      <div className="uam-rv-dialog__header" style={{ minHeight: 48 }}>
+    <aside aria-label="Commit" className="uam-rv-panel flex min-h-0 flex-1 flex-col overflow-hidden" style={{ borderLeft: '1px solid var(--border)' }}>
+      <div className="uam-rv-panel__header">
         <div className="min-w-0 flex-1">
           <div className="uam-rv-title">Commit</div>
           <div className="truncate text-xs" title={status.workspaceDirectory} style={{ color: 'var(--text-3)' }}>{status.workspaceDirectory.split(/[\\/]/).filter(Boolean).pop() || 'No workspace selected'}</div>

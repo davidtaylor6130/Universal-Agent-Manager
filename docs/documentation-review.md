@@ -12,6 +12,8 @@ Task-1230’s initial read-only revision patch left this requirement open. David
 
 The first slice implements this in the composer picker for local working copies: the branch is placed from the repository's layout and the working copy is switched to it ([composer agreement](chat/composer/workspace-actions.md)). Merging, SVN parity in the new-chat selector, greyed-out reasons and branch methods for remote hosts remain later #520 slices. The picker form is new UI and awaits Claude review and David's approval. The stoppable SVN runner exempts every command `SvnCommandChangesRepository` names (the copy as well as the switch) from stopping once started, so a stop never interrupts the branch commit.
 
+**SVN merge design approved by David, 2026-12-13.** The [SVN merge design](reference/svn-merge-design.md#decisions) is approved with his answers: sync and reintegrate only, Preview required before Merge, Abort deletes only the files the merge added, Commit merge commits the whole working copy, Update first and no Merge until the working copy is at one revision, subfolder workspaces refused, and merging person-only (agents only request the commit, through the remote-commit card). Implementation, review and acceptance are pending.
+
 ## SVN through Git
 
 **Decided by David, 2026-11-23** ([#521](https://github.com/davidtaylor6130/Universal-Agent-Manager/issues/521)). UAM builds and owns the Git mirror of an SVN checkout, with no dependency on `git svn`. Pulling SVN changes into the mirror is always explicit and one-way. The first slice is a design note and a throwaway spike, not product code: see the [design note](reference/svn-git-mirror-design.md). Nothing in the mode is implemented or accepted.
@@ -405,7 +407,7 @@ A chat whose memory extraction keeps failing the same way now [pauses its retrie
 
 **Decided by David, 2026-11-11.** Native import brings a provider's sub-agent sessions in as [sub-chats of the imported parent](chat/native-imports.md#sub-chats). For a chat that is already in UAM, imported earlier or started in UAM, missing sub-chats are imported only by a Chat Data scan the user starts, never at startup. Sub-chats stay exempt from the startup age limit and the import filters, which apply to their parent.
 
-Recorded limits that are not decisions: Claude Code, Gemini and Copilot children on SSH hosts, and Antigravity children, are not imported, for the reasons in the [child session reference](reference/native-child-sessions.md).
+Recorded limits that are not decisions: Antigravity children are not imported, and Claude Code, Gemini and Copilot histories on SSH hosts need an updated helper and are unverified against a live host, for the reasons in the [child session reference](reference/native-child-sessions.md).
 
 ## UAM read-only insight tools
 
@@ -519,3 +521,7 @@ These questions remain open and await David's decision before the next slices:
 ## Child approval mode
 
 **Resolved, 2026-12-12 (D19, #757).** David decided that a child keeps the approval mode it started with and tightens, never widens, to Plan when its root moves to Plan; see [child approval mode](chat/subagents.md#child-approval-mode). Queued delegated children tighten before launch; finished UAM-managed native children are narrowed in their saved run, binding and conversation before Follow up, including when the root was in Plan only during their last turn. Still open: whether a child's command safety tier should follow later root changes, which D19 does not cover; whether an @agent mention child whose first prompt is unsent should tighten instead of stopping when its root's mode changes; and remembering a pending narrowing across an app restart, which today matters only for runs whose native follow-up also ends with the session.
+
+## Shared dialog migration
+
+**Known gap ([#678](https://github.com/davidtaylor6130/Universal-Agent-Manager/issues/678)).** Modal popups now use the shared [Dialog](ui/primitives.md). The Automation token and schedule editors still use the legacy `.uam-mcp-dialog` panel while their own work is in progress, and the larger New chat, Memory library, Markdown store and remote directory windows keep their own panels on Overlay; they move to Dialog in follow-up work.
