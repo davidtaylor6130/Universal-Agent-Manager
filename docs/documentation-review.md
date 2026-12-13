@@ -520,6 +520,10 @@ These questions remain open and await David's decision before the next slices:
 
 **Resolved, 2026-12-12 (D19, #757).** David decided that a child keeps the approval mode it started with and tightens, never widens, to Plan when its root moves to Plan; see [child approval mode](chat/subagents.md#child-approval-mode). Queued delegated children tighten before launch; finished UAM-managed native children are narrowed in their saved run, binding and conversation before Follow up, including when the root was in Plan only during their last turn. Still open: whether a child's command safety tier should follow later root changes, which D19 does not cover; whether an @agent mention child whose first prompt is unsent should tighten instead of stopping when its root's mode changes; and remembering a pending narrowing across an app restart, which today matters only for runs whose native follow-up also ends with the session.
 
+## Shared dialog migration
+
+**Known gap ([#678](https://github.com/davidtaylor6130/Universal-Agent-Manager/issues/678)).** Modal popups now use the shared [Dialog](ui/primitives.md). The Automation token and schedule editors still use the legacy `.uam-mcp-dialog` panel while their own work is in progress, and the larger New chat, Memory library, Markdown store and remote directory windows keep their own panels on Overlay; they move to Dialog in follow-up work.
+
 ## Cross-chat messages
 
 Issue #966 adds the UAM [`chat_message` and `handoff`](providers/uam-tools.md#cross-chat-messages-and-handoff) tools. **Decided by David:** cross-chat actions always show a card, YOLO included (2026-11-11); of the earlier proposed UAM tools only these two survive, `chat_message` asks every time and `handoff` creates a new chat through `chat_create` with the summary and keeps the original chat (2026-12-12). Receiving chats keep their own permission ceilings and nothing escalates through a message.
