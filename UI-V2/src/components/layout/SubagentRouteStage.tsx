@@ -49,7 +49,7 @@ export function stageResponse(stage: HTMLElement, direction: 1 | -1) {
 // Content a DOM copy cannot reproduce faithfully (blank canvas, reloading frames/media): such moves change instantly.
 const UNSUPPORTED = 'canvas, iframe, video, audio, object, embed'
 // In-tree fixed/open layers would be repositioned by a transformed ancestor; while one is open the stage does not move.
-export const STAGE_OVERLAY = 'dialog[open], [role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], .uam-overlay, .tool-details-backdrop, .fixed, [style*="position: fixed"]'
+export const STAGE_OVERLAY = 'dialog[open], [role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], .uam-overlay, .fixed, [style*="position: fixed"]'
 const CONTROL = 'button, input, textarea, select, a[href], summary, [contenteditable], [role="button"], [role="link"], [role="slider"], [role="checkbox"], [role="switch"], [role="tab"], [role="menuitem"], [role="option"], [role="textbox"]'
 const STRIPPED = ['id', 'name', 'for', 'form', 'href', 'autofocus', 'tabindex', 'contenteditable', 'draggable', 'popover', 'data-testid', 'data-message-index', 'data-message-navigation']
 // ponytail: very large outgoing trees change instantly instead of paying a long clone; raise if long chats should glide.

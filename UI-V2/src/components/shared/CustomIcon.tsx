@@ -1,9 +1,8 @@
 import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react'
-import { createPortal } from 'react-dom'
 import { useAppStore } from '../../store/useAppStore'
 import { isSingleIconText, lucideIconName, lucideIconValue, resolveCustomIcon, type CustomIcon as Icon, type CustomIconInput, type CustomIconTarget } from '../../types/customIcon'
 import { rememberRecentLucideIcon } from '../../utils/lucideIconLibrary'
-import { Button, Tab, Tabs } from '../ui'
+import { Button, Dialog, Tab, Tabs } from '../ui'
 import { runForEach, type BulkTarget } from '../../utils/runForEach'
 
 // The Lucide grid and per-icon loaders are a separate chunk; they load on first use only.
@@ -48,18 +47,14 @@ export function useCustomIconPicker() {
   const [text, setText] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
-  const dialogRef = useRef<HTMLDialogElement>(null)
+  const dialogRef = useRef<HTMLDivElement>(null)
   const generation = useRef(0)
   const close = () => { generation.current++; setTarget(null) }
+  const targetOpen = target !== null
+  // Dialog owns Escape, Tab and returning focus; the picker starts on its selected tab.
   useEffect(() => {
-    if (!target) return
-    const focus = document.activeElement as HTMLElement | null
-    const dialog = dialogRef.current
-    if (dialog?.showModal) dialog.showModal()
-    else dialog?.setAttribute('open', '')
-    dialog?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus()
-    return () => { dialog?.close?.(); focus?.focus() }
-  }, [target])
+    if (targetOpen) dialogRef.current?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus()
+  }, [targetOpen])
   const save = async (icon: CustomIconInput) => {
     if (!target || busy) return
     const request = generation.current
@@ -87,23 +82,17 @@ export function useCustomIconPicker() {
   const previewIcon: Icon | undefined = tab === 'library' && libraryName ? { type: 'text', value: lucideIconValue(libraryName) }
     : tab === 'emoji' && isSingleIconText(text) ? { type: 'text', value: text } : undefined
   const canSave = tab === 'library' ? Boolean(libraryName) : tab === 'emoji' && isSingleIconText(text)
-  const dialog = target && createPortal(<dialog ref={dialogRef} role="dialog" aria-modal="true" aria-label={`Icon for ${target.label}`} onCancel={(event) => { event.preventDefault(); if (!busy) close() }} className="fixed inset-0 z-[90] m-auto w-80 rounded-xl p-4 backdrop:bg-black/50" style={{ boxShadow: 'var(--elev-3)', background: 'var(--surface)', color: 'var(--text)', border: '1px solid var(--border-bright)' }} onKeyDown={(event) => {
-    if (event.key === 'Escape' && !busy) close()
-    if (event.key === 'Tab') {
-      const nodes = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('button:not(:disabled),input:not(:disabled)'))
-      if (event.shiftKey && document.activeElement === nodes[0]) { event.preventDefault(); nodes[nodes.length - 1]?.focus() }
-      if (!event.shiftKey && document.activeElement === nodes[nodes.length - 1]) { event.preventDefault(); nodes[0]?.focus() }
-    }
-  }}>
-    <div className="mb-3 flex items-center gap-3">
-      <span aria-hidden className="grid h-10 w-10 shrink-0 place-items-center rounded-lg" style={{ background: 'var(--surface-up)', border: '1px solid var(--border)' }}>
-        {previewIcon ? <CustomIcon icon={previewIcon} fallback={null} /> : <span className="text-xs" style={{ color: 'var(--text-3)' }}>?</span>}
-      </span>
-      <div className="min-w-0">
-        <div className="truncate text-sm font-semibold">Icon for {target.label}</div>
-      </div>
-    </div>
-    <Tabs aria-label="Icon source" variant="pill" value={tab} onChange={selectTab} className="mb-3">
+  const dialog = target && <Dialog size="sm" zIndex={90} panelRef={dialogRef} busy={busy} label={`Icon for ${target.label}`} title={`Icon for ${target.label}`} closeLabel="Close icon picker" onClose={close}
+    icon={<span className="grid h-10 w-10 shrink-0 place-items-center rounded-lg" style={{ background: 'var(--surface-up)', border: '1px solid var(--border)' }}>
+      {previewIcon ? <CustomIcon icon={previewIcon} fallback={null} /> : <span className="text-xs" style={{ color: 'var(--text-3)' }}>?</span>}
+    </span>}
+    actions={<>
+      <Button size="sm" variant="ghost" disabled={busy} onClick={() => void save(null)}>Reset to default</Button>
+      <span className="flex-1" />
+      <Button size="sm" variant="secondary" disabled={busy} onClick={close}>Cancel</Button>
+      {tab !== 'upload' && <Button size="sm" variant="primary" disabled={busy || !canSave} onClick={saveSelection}>Save</Button>}
+    </>}>
+    <Tabs aria-label="Icon source" variant="pill" value={tab} onChange={selectTab}>
       {TABS.map((entry) => (
         <Tab key={entry.id} value={entry.id} id={`icon-tab-${entry.id}`} aria-controls={`icon-panel-${entry.id}`} disabled={busy}>{entry.label}</Tab>
       ))}
@@ -122,8 +111,7 @@ export function useCustomIconPicker() {
         reader.readAsDataURL(file)
       }} /></label>}
     </div>
-    {error && <p role="alert" className="mt-2 text-xs" style={{ color: 'var(--error)' }}>{error}</p>}
-    <div className="mt-4 flex items-center gap-2"><Button size="sm" variant="ghost" disabled={busy} onClick={() => void save(null)}>Reset to default</Button><span className="flex-1" /><Button size="sm" variant="secondary" disabled={busy} onClick={close}>Cancel</Button>{tab !== 'upload' && <Button size="sm" variant="primary" disabled={busy || !canSave} onClick={saveSelection}>Save</Button>}</div>
-  </dialog>, document.body)
+    {error && <p role="alert" className="text-xs" style={{ color: 'var(--error)' }}>{error}</p>}
+  </Dialog>
   return { dialog, open: (type: CustomIconTarget, id: string | BulkTarget[], label: string) => { generation.current++; setTab('library'); setLibraryName(null); setText(''); setError(''); setTarget({ type, ids: typeof id === 'string' ? [{ id, label }] : id, label }) } }
 }

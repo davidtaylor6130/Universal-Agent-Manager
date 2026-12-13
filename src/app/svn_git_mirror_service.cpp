@@ -1,6 +1,7 @@
 #include "app/svn_git_mirror_service.h"
 
 #include "common/paths/path_utils.h"
+#include "common/platform/svn_git_mirror_platform.h"
 #include "common/utils/hash_utils.h"
 
 #include <nlohmann/json.hpp>
@@ -14,6 +15,7 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <regex>
@@ -21,14 +23,6 @@
 #include <sstream>
 #include <system_error>
 
-#ifdef _WIN32
-#include <io.h>
-#include <windows.h>
-#else
-#include <fcntl.h>
-#include <sys/file.h>
-#include <unistd.h>
-#endif
 
 namespace uam
 {
@@ -303,28 +297,7 @@ namespace uam
 			return true;
 		}
 
-		FILE* OpenFile(const fs::path& path, bool append)
-		{
-#ifdef _WIN32
-			return _wfopen(path.c_str(), append ? L"ab" : L"wb");
-#else
-			return std::fopen(path.c_str(), append ? "ab" : "wb");
-#endif
-		}
-
-		/// Writes and syncs the bytes, so a rename or a ref move that depends on them never sees less.
-		bool WriteSynced(const fs::path& path, std::string_view content, bool append)
-		{
-			FILE* file = OpenFile(path, append);
-			if (file == nullptr) return false;
-			const bool written = std::fwrite(content.data(), 1, content.size(), file) == content.size() && std::fflush(file) == 0;
-#ifdef _WIN32
-			const bool synced = _commit(_fileno(file)) == 0;
-#else
-			const bool synced = fsync(fileno(file)) == 0;
-#endif
-			return std::fclose(file) == 0 && written && synced;
-		}
+		bool WriteSynced(const fs::path& path, std::string_view content, bool append) { return uam::platform::WriteFileSynced(path, content, append); }
 
 		bool WriteFileBytes(const fs::path& path, std::string_view content)
 		{
@@ -360,15 +333,7 @@ namespace uam
 			return words;
 		}
 
-		fs::path DefaultSvnConfigDirectory()
-		{
-#ifdef _WIN32
-			if (const wchar_t* appdata = _wgetenv(L"APPDATA"); appdata != nullptr && *appdata != L'\0') return fs::path(appdata) / "Subversion";
-#else
-			if (const char* home = std::getenv("HOME"); home != nullptr && *home != '\0') return fs::path(home) / ".subversion";
-#endif
-			return {};
-		}
+		fs::path DefaultSvnConfigDirectory() { return uam::platform::SubversionConfigDirectory(); }
 
 		/// `[miscellany] global-ignores` from the SVN configuration, read the way svn reads it (a line starting with
 		/// whitespace continues the value); SVN's default list when it is not set.
@@ -485,14 +450,8 @@ namespace uam
 				}
 				std::error_code error;
 				fs::create_directories(lock_file.parent_path(), error);
-#ifdef _WIN32
-				m_file = CreateFileW(lock_file.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-				OVERLAPPED overlapped{};
-				m_held = m_file != INVALID_HANDLE_VALUE && LockFileEx(m_file, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &overlapped);
-#else
-				m_file = open(lock_file.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-				m_held = m_file >= 0 && flock(m_file, LOCK_EX | LOCK_NB) == 0;
-#endif
+				m_file = std::make_unique<uam::platform::ExclusiveFileLock>(lock_file);
+				m_held = m_file->Held();
 				if (!m_held) Release();
 			}
 			~MirrorLock()
@@ -506,24 +465,14 @@ namespace uam
 		  private:
 			void Release()
 			{
-#ifdef _WIN32
-				if (m_file != INVALID_HANDLE_VALUE) CloseHandle(m_file);
-				m_file = INVALID_HANDLE_VALUE;
-#else
-				if (m_file >= 0) close(m_file);
-				m_file = -1;
-#endif
+				m_file.reset();
 				std::lock_guard lock(g_busy_mutex);
 				g_busy_mirrors.erase(m_key);
 			}
 
 			std::string m_key;
 			bool m_held = false;
-#ifdef _WIN32
-			HANDLE m_file = INVALID_HANDLE_VALUE;
-#else
-			int m_file = -1;
-#endif
+			std::unique_ptr<uam::platform::ExclusiveFileLock> m_file;
 		};
 
 		struct Checkout
@@ -630,6 +579,15 @@ namespace uam
 			void ThrowIfStopped() const
 			{
 				if (m_scope.stop.stop_requested()) throw MirrorError{"The SVN mirror action was stopped; the next one tidies up after it."};
+			}
+
+			/// `svn propget` fails with W200017 when no path has the property (svn 1.15 also with -R): that means no values.
+			std::string Propget(const fs::path& directory, std::vector<std::string> args)
+			{
+				std::string output;
+				if (Svn(directory, args, output)) return output;
+				if (output.find("W200017") != std::string::npos) return {};
+				return SvnOrThrow(directory, std::move(args));
 			}
 
 			/// In a bridge, a checkout an interrupted svn left locked or unfinished is cleaned up and the command retried once.
@@ -823,7 +781,10 @@ namespace uam
 				};
 				if (targets == nullptr)
 				{
-					read({"propget", "-R", "--xml", property, "--", "."});
+					const std::string xml = Propget(Bridge(svn_path), {"propget", "-R", "--xml", property, "--", "."});
+					for (const auto& target : XmlElements(xml, "target"))
+						for (const auto& found : XmlElements(target.body, "property"))
+							if (XmlAttribute(found.tag, "name") == property) values[BridgeRelative(svn_path, XmlAttribute(target.tag, "path"))] = XmlText(found.body);
 					return values;
 				}
 				for (std::size_t first = 0; first < targets->size(); first += kArgumentChunk)
@@ -956,7 +917,7 @@ namespace uam
 				for (const auto& pattern : ClientGlobalIgnores(m_scope.svn_config))
 					if (auto line = SvnIgnorePatternToGitExclude("", pattern, true); !line.empty()) lines.push_back(std::move(line));
 				// Values set on folders above the mirrored path apply to all of it.
-				const std::string inherited = SvnOrThrow(Bridge(svn_path), {"propget", "--show-inherited-props", "--xml", "svn:global-ignores", "--", "."});
+				const std::string inherited = Propget(Bridge(svn_path), {"propget", "--show-inherited-props", "--xml", "svn:global-ignores", "--", "."});
 				for (const auto& target : XmlElements(inherited, "target"))
 					for (const auto& value : XmlElements(target.body, "inherited_property"))
 						for (const auto& pattern : SplitWhitespace(XmlText(value.body)))

@@ -238,6 +238,7 @@ namespace
 					if (const auto handled = intercept(command)) return output = handled->second, handled->first;
 				const Run run = Execute(argv, command.directory, environment);
 				output = run.ok ? run.out : run.err;
+				if (!run.ok) std::cerr << "  (mirror command failed, which a case may expect: " << line << "\n   " << run.err << ")\n";
 				return run.ok;
 			};
 		}
