@@ -33,12 +33,30 @@ namespace uam
 		/// Starts a trusted run's chat, which was created waiting; the outcome comes back through RecordLaunchResult.
 		/// Registered by the desktop bridge; without one a trusted run's chat waits for the user like an untrusted one.
 		using Launcher = std::function<void(AppState& app, const std::string& schedule_id, const std::string& chat_id)>;
+		/// Webhook signing secrets, one per schedule ID. Defaults to the OS keychain (macOS Keychain, Windows Credential
+		/// Manager); a write that returns false means there is no keychain, and a signed webhook is then refused.
+		struct SecretStore
+		{
+			std::function<std::optional<std::string>(const std::string& schedule_id)> read;
+			std::function<bool(const std::string& schedule_id, const std::string& secret)> write;
+		};
+		/// One webhook request after transport: the raw body and the two headers it is checked with.
+		struct WebhookDelivery
+		{
+			std::string body;
+			/// X-UAM-Signature: "sha256=" and the hex HMAC-SHA256 of the raw body under the schedule's secret.
+			std::string signature;
+			/// X-UAM-Delivery: the sender's ID for this delivery; a repeated ID never runs again.
+			std::string delivery_id;
+		};
 
 		static constexpr int kMinWakeMinutes = 1;
 		static constexpr int kMaxWakeMinutes = 24 * 60;
 		static constexpr std::size_t kMaxWakesPerChat = 3;
 		static constexpr std::size_t kMaxWakeNoteBytes = 500;
 		static constexpr std::size_t kMaxSchedules = 32;
+		/// Delivery IDs a webhook schedule remembers, so a retried delivery does not run twice.
+		static constexpr std::size_t kMaxRememberedDeliveries = 64;
 		/// Refused deliveries, a minute apart, after which a wake is dropped instead of retried for ever.
 		static constexpr int kWakeRefusalLimit = 30;
 
@@ -66,22 +84,29 @@ namespace uam
 			bool trusted = false;
 			scheduling::Trigger trigger;
 			scheduling::MissedPolicy missed_policy = scheduling::MissedPolicy::Skip;
-			/// The same body as POST /automation/chats.
+			/// The same body as POST /automation/chats. A schedule that sends to an existing chat keeps only the prompt.
 			nlohmann::json request = nlohmann::json::object();
+			/// The chat each run sends its prompt to, chosen in Settings; empty when each run starts a new chat.
+			std::string target_chat_id;
 			std::string created_at;
 			/// Intervals count from here: creation, an edit or a resume.
 			std::int64_t anchor_ms = 0;
 			std::int64_t next_run_ms = 0;
 			std::int64_t last_run_ms = 0;
-			/// "started", "awaitingApproval", "starting" or "failed"; empty before the first run.
+			/// "started", "awaitingApproval", "starting", "sent" or "failed"; empty before the first run.
 			std::string last_result;
 			std::string last_error;
 			std::string last_chat_id;
 			/// Missed slots the last decision did not run.
 			int last_skipped = 0;
+			/// Webhook: the most recent delivery IDs, oldest first, and the outcome of the last request that named this schedule.
+			std::vector<std::string> recent_deliveries;
+			std::int64_t last_delivery_ms = 0;
+			int last_delivery_status = 0;
+			std::string last_delivery_error;
 		};
 
-		explicit TimerService(std::filesystem::path data_root, WakeSender sender = {}, ChatCreator creator = {}, scheduling::LocalClock clock = {});
+		explicit TimerService(std::filesystem::path data_root, WakeSender sender = {}, ChatCreator creator = {}, scheduling::LocalClock clock = {}, SecretStore secrets = {});
 
 		/// Fires what is due: delivers wakes and starts scheduled runs. True when UI state changed.
 		bool Poll(AppState& app, std::int64_t now_ms);
@@ -103,6 +128,10 @@ namespace uam
 		std::optional<nlohmann::json> UpdateSchedule(const AppState& app, std::string_view id, const nlohmann::json& spec, std::int64_t now_ms, std::string* error_out = nullptr);
 		std::optional<nlohmann::json> SetSchedulePaused(std::string_view id, bool paused, std::int64_t now_ms, std::string* error_out = nullptr);
 		bool DeleteSchedule(std::string_view id, std::string* error_out = nullptr);
+		/// Runs a webhook schedule for one request from the Phone-access listener. Checks the schedule, the body size, the
+		/// signature (unless the schedule allows unsigned requests) and the delivery ID before anything runs; the status
+		/// and one-line error follow the automation API's. A repeated delivery ID answers 200 with "duplicate".
+		AutomationApiResponse DeliverWebhook(AppState& app, std::string_view schedule_id, const WebhookDelivery& delivery, std::int64_t now_ms);
 		/// The launcher's outcome for a trusted run's chat. A stale chat (an earlier run) changes nothing.
 		void RecordLaunchResult(std::string_view schedule_id, std::string_view chat_id, bool started, std::string_view error);
 		/// The schedule a schedule-started chat runs under, for that chat's chat_create check. Null when it was deleted
@@ -120,7 +149,9 @@ namespace uam
 		bool SaveSchedules();
 		bool PollWakes(AppState& app, std::int64_t now_ms);
 		bool PollSchedules(AppState& app, std::int64_t now_ms);
-		void RunSchedule(AppState& app, Schedule& schedule);
+		void RunSchedule(AppState& app, Schedule& schedule, const nlohmann::json& request);
+		void SendToExistingChat(AppState& app, Schedule& schedule, const std::string& prompt);
+		void RecordRunFailure(Schedule& schedule, std::string error, const std::string& previous_error);
 		/// Adds one notice. The title names what happened in the notifications panel; the message is one line.
 		void Notify(std::string title, std::string message, std::string tone, std::string chat_id = {});
 		Schedule* FindSchedule(std::string_view id);
@@ -140,6 +171,7 @@ namespace uam
 		std::filesystem::path m_schedules_file;
 		WakeSender m_sender;
 		ChatCreator m_creator;
+		SecretStore m_secrets;
 		Launcher m_launcher;
 		scheduling::LocalClock m_clock;
 		std::vector<ChatWake> m_wakes;

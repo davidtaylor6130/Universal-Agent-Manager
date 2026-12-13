@@ -714,9 +714,10 @@ void UamCompanionServer::OnHttpRequest(CefRefPtr<CefServer> server, int connecti
 	const std::string path = CefString(&url.path);
 	if (path.empty() || path.front() != '/') { reply->Failure(400, "Invalid path."); return; }
 	// Agents and terminals UAM started must not drive phone or automation access, even holding a token.
-	if ((request->GetMethod() != "GET" || uam::AutomationApiService::IsApiPath(path)) && ClientLaunchedByUam(client_address))
+	if ((request->GetMethod() != "GET" || uam::AutomationApiService::IsApiPath(path) || uam::AutomationApiService::IsWebhookPath(path)) && ClientLaunchedByUam(client_address))
 	{ reply->Failure(403, "Phone and automation access refuse programs started by Universal Agent Manager, such as agents and terminals."); return; }
 	if (uam::AutomationApiService::IsApiPath(path)) { HandleAutomationRequest(request, path, reply); return; }
+	if (uam::AutomationApiService::IsWebhookPath(path)) { HandleAutomationWebhook(request, path, reply); return; }
 	if (request->GetMethod() == "GET")
 	{
 		const std::filesystem::path executable = PlatformServicesFactory::Instance().process_service.ResolveCurrentExecutablePath();
@@ -814,6 +815,37 @@ void UamCompanionServer::HandleAutomationRequest(CefRefPtr<CefRequest> request, 
 	if (!admission) { reply->Failure(503, "Too many phone requests are in progress; wait for current actions to finish."); return; }
 	reply = new AdmittedReply(reply, admission);
 	nlohmann::json envelope = {{"action", "automationHttpRequest"}, {"payload", {{"method", request->GetMethod().ToString()}, {"path", path}, {"tokenHash", *token_hash}, {"body", std::move(body)}}}};
+	CefRefPtr<UamCompanionServer> self = this;
+	std::function<void()> dispatch_request = [self, envelope = std::move(envelope), reply]() { self->m_dispatch(envelope, reply); };
+	if (!CefPostTask(TID_UI, new Task(std::move(dispatch_request)))) reply->Failure(503, "UAM is shutting down.");
+}
+
+void UamCompanionServer::HandleAutomationWebhook(CefRefPtr<CefRequest> request, const std::string& path, CefRefPtr<Callback> reply)
+{
+	// Webhook senders are servers too; the schedule's signature, checked on the UI thread, is the credential.
+	if (request->GetMethod() != "POST") { reply->Failure(405, "Webhooks accept POST only."); return; }
+	if (!request->GetHeaderByName("Origin").empty()) { reply->Failure(403, "Browser requests are not accepted."); return; }
+	CefRefPtr<CefPostData> post = request->GetPostData();
+	CefPostData::ElementVector elements;
+	if (post) post->GetElements(elements);
+	std::string body;
+	for (CefRefPtr<CefPostDataElement> element : elements)
+	{
+		if (element->GetType() != PDE_TYPE_BYTES || element->GetBytesCount() > uam::AutomationApiService::kMaxWebhookBodyBytes - body.size())
+		{
+			reply->Failure(413, "Request exceeds 64 KiB.");
+			return;
+		}
+		const std::size_t offset = body.size();
+		body.resize(offset + element->GetBytesCount());
+		element->GetBytes(element->GetBytesCount(), body.data() + offset);
+	}
+	const auto admission = m_request_admission.Acquire(std::max<std::size_t>(body.size(), 1));
+	if (!admission) { reply->Failure(503, "Too many phone requests are in progress; wait for current actions to finish."); return; }
+	reply = new AdmittedReply(reply, admission);
+	nlohmann::json envelope = {{"action", "automationWebhookRequest"},
+	    {"payload", {{"scheduleId", path.substr(uam::AutomationApiService::kWebhookPathPrefix.size())}, {"body", std::move(body)},
+	                    {"signature", request->GetHeaderByName("X-UAM-Signature").ToString()}, {"deliveryId", request->GetHeaderByName("X-UAM-Delivery").ToString()}}}};
 	CefRefPtr<UamCompanionServer> self = this;
 	std::function<void()> dispatch_request = [self, envelope = std::move(envelope), reply]() { self->m_dispatch(envelope, reply); };
 	if (!CefPostTask(TID_UI, new Task(std::move(dispatch_request)))) reply->Failure(503, "UAM is shutting down.");

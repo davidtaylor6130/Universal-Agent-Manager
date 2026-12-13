@@ -132,6 +132,14 @@ namespace uam::scheduling
 			trigger.interval_minutes = minutes->get<int>();
 			return trigger;
 		}
+		if (kind == "webhook")
+		{
+			const auto allow_unsigned = value.find("allowUnsigned");
+			if (allow_unsigned != value.end() && !allow_unsigned->is_boolean()) return fail("Choose whether the webhook needs a signature.");
+			trigger.kind = TriggerKind::Webhook;
+			trigger.allow_unsigned = allow_unsigned != value.end() && allow_unsigned->get<bool>();
+			return trigger;
+		}
 		if (kind != "weekly") return fail("Choose when the schedule runs.");
 		trigger.kind = TriggerKind::Weekly;
 		const auto days = value.find("days");
@@ -154,6 +162,7 @@ namespace uam::scheduling
 	nlohmann::json TriggerJson(const Trigger& trigger)
 	{
 		if (trigger.kind == TriggerKind::Interval) return {{"kind", "interval"}, {"minutes", trigger.interval_minutes}};
+		if (trigger.kind == TriggerKind::Webhook) return {{"kind", "webhook"}, {"allowUnsigned", trigger.allow_unsigned}};
 		nlohmann::json days = nlohmann::json::array();
 		for (int day = 0; day < 7; ++day)
 			if (trigger.days[static_cast<std::size_t>(day)]) days.push_back(day);
@@ -176,6 +185,7 @@ namespace uam::scheduling
 
 	std::int64_t NextRunAfter(const Trigger& trigger, std::int64_t anchor_ms, std::int64_t after_ms, const LocalClock& clock)
 	{
+		if (trigger.kind == TriggerKind::Webhook) return 0;
 		if (trigger.kind == TriggerKind::Interval)
 		{
 			const std::int64_t interval_ms = std::max<std::int64_t>(1, trigger.interval_minutes) * kMinuteMs;
@@ -211,7 +221,7 @@ namespace uam::scheduling
 	DueDecision Decide(const Trigger& trigger, MissedPolicy policy, std::int64_t anchor_ms, std::int64_t next_run_ms, std::int64_t now_ms, const LocalClock& clock)
 	{
 		DueDecision decision{.next_run_ms = next_run_ms};
-		if (now_ms < next_run_ms) return decision;
+		if (trigger.kind == TriggerKind::Webhook || now_ms < next_run_ms) return decision;
 		int due = 0;
 		std::int64_t latest = next_run_ms;
 		std::int64_t next = next_run_ms;

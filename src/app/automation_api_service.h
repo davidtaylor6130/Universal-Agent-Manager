@@ -50,8 +50,22 @@ namespace uam
 	{
 	  public:
 		static constexpr std::size_t kMaxBodyBytes = 256 * 1024;
+		/// Webhook requests: the raw body is capped here, and values a prompt takes from it at 4 KiB in total.
+		static constexpr std::size_t kMaxWebhookBodyBytes = 64 * 1024;
+		static constexpr std::size_t kMaxWebhookInsertBytes = 4 * 1024;
+		static constexpr std::string_view kWebhookPathPrefix = "/automation/hooks/";
 
 		static bool IsApiPath(std::string_view path);
+		/// <summary>POST /automation/hooks/<schedule id>: a schedule's webhook, served by the same listener.</summary>
+		static bool IsWebhookPath(std::string_view path);
+		/// <summary>Lower-case hex HMAC-SHA256 of message under key; empty when hashing is unavailable.</summary>
+		static std::string HmacSha256Hex(std::string_view key, std::string_view message);
+		/// <summary>A new webhook signing secret from the OS random source; the caller stores it in the keychain.</summary>
+		static std::string NewWebhookSecret();
+		/// <summary>Replaces each {{body.path}} in a schedule's prompt with that string value from the JSON body (array
+		/// items by index). Any other value, or a missing one, inserts nothing. Refuses a body that is not JSON when the
+		/// prompt needs one, and more than 4 KiB of inserted text. The body never reaches the chat any other way.</summary>
+		static std::optional<std::string> FillWebhookPrompt(std::string_view prompt, std::string_view body, std::string* error_out = nullptr);
 		/// <summary>Hashes a well-formed "Bearer uamat_..." header; malformed headers return nothing.</summary>
 		static std::optional<std::string> TokenHashFromAuthorization(std::string_view header);
 		static bool ConstantTimeEquals(std::string_view left, std::string_view right);

@@ -463,12 +463,12 @@ The [startup refresh](providers/models.md#startup-refresh) agreement treats Code
 
 ## Automation schedules and scheduled follow-ups
 
-[Automation schedules](automation-api.md#schedules) (#518, first slice: schedules only, no webhooks) and the UAM [`schedule`](chat/scheduled-follow-ups.md) and [`notify`](providers/uam-tools.md) tools (#965) share one timer service in the desktop app. **Decided by David, 2026-11-23:**
+[Automation schedules](automation-api.md#schedules) (#518: timed schedules, then [webhooks](automation-api.md#webhooks) and the existing-chat action) and the UAM [`schedule`](chat/scheduled-follow-ups.md) and [`notify`](providers/uam-tools.md) tools (#965) share one timer service in the desktop app. **Decided by David, 2026-11-23:**
 
 - Schedules run even while Phone access is off; they are local timers, and Phone access only gates the network API.
 - A schedule uses a non-expiring internal credential that never leaves the app; external automation tokens keep their expiry.
-- In the first release each scheduled run starts a new chat; messaging an existing chat is a later slice.
-- Webhooks (the second slice) keep their HMAC signing secrets in the operating system's keychain where one exists, and signed webhooks are refused where none does. Not built yet.
+- In the first release each scheduled run starts a new chat; messaging an existing chat is a later slice. Built in the second slice: the target is chosen only in Settings, never by a request.
+- Webhooks are served only on the Phone-access listener, require a signature by default (unsigned is an explicit per-schedule opt-in), and keep their HMAC signing secrets in the operating system's keychain where one exists; signed webhooks are refused where none does.
 - `notify` raises the chat's attention flag and follows the user's bell and notification rules; it never sends a separate push that bypasses them.
 
 **Open, pending David's decision.** These interim choices fill what the issues leave open:
@@ -481,6 +481,8 @@ The [startup refresh](providers/models.md#startup-refresh) agreement treats Code
 - `notify` takes a message of up to 300 bytes, shown only as the tool call in the chat; it is accepted once a minute per tool connection and carries the read-only hint. Since UAM has no desktop operating-system notification and the phone alerts only for questions and permission requests, the flag currently shows in Active Chats rather than as a push.
 - Schedule notices and follow-up notices are desktop-only: the phone state omits them, as it omits shell action notices.
 - `task_run` and `task_status` from #965 are not part of this slice.
+- Webhook details: the route is `POST /automation/hooks/<schedule-id>` with `X-UAM-Signature: sha256=<hex HMAC-SHA256 of the raw body>` and a required `X-UAM-Delivery` ID; bodies up to 64 KiB; the last 64 delivery IDs per schedule are remembered across restarts; a repeated ID answers 200 `duplicate`; `{{body.path}}` inserts string values only, up to 4 KiB in total. The signature does not cover the delivery ID, so a captured request replayed under a new ID runs again; covering it (or a timestamp) would break plain body-HMAC senders. A refused run still uses up its delivery ID. A signed webhook needs the keychain; an unsigned one does not. There is no Regenerate for a webhook secret yet, and a deleted schedule's secret stays in the keychain because the credential store has no delete.
+- Existing-chat action details: only the prompt is stored; trust, Git access and the iteration cap do not apply, and the chat's own permission mode does. The message is queued behind a running reply like a follow-up. Read-only imports, side chats, subagents and chats waiting for approval cannot be targets.
 
 ## Routing load admission
 

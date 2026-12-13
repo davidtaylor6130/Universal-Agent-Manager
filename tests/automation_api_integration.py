@@ -50,4 +50,35 @@ if companion:
     status, refused = call('POST', base.rstrip('/') + '/api', {'action': 'sendAcpPrompt', 'payload': {'chatId': created['chatId'], 'text': '@reviewer go anyway'}}, credential=companion)
     assert status == 409, (status, refused)
     assert call('POST', url, valid, credential=companion)[0] == 401
+hook_id, hook_secret = os.environ.get('UAM_WEBHOOK_TEST_SCHEDULE'), os.environ.get('UAM_WEBHOOK_TEST_SECRET')
+if hook_id and hook_secret:
+    # A signed webhook schedule made in Settings; each accepted delivery runs it once.
+    import hashlib, hmac, uuid
+    hook = base.rstrip('/') + '/automation/hooks/' + hook_id
+    payload = json.dumps({'issue': {'title': 'Integration check'}})
+
+    def deliver(body, signature, delivery, origin=None):
+        headers = {'Content-Type': 'application/json', 'X-UAM-Delivery': delivery}
+        if signature is not None:
+            headers['X-UAM-Signature'] = signature
+        if origin:
+            headers['Origin'] = origin
+        request = urllib.request.Request(hook, data=body.encode(), headers=headers, method='POST')
+        try:
+            with urllib.request.urlopen(request, timeout=20) as response:
+                return response.status, json.load(response)
+        except urllib.error.HTTPError as error:
+            return error.code, json.load(error)
+
+    sign = lambda body: 'sha256=' + hmac.new(hook_secret.encode(), body.encode(), hashlib.sha256).hexdigest()
+    delivery = str(uuid.uuid4())
+    assert deliver(payload, None, delivery)[0] == 401
+    assert deliver(payload, sign(payload + ' '), delivery)[0] == 401
+    assert deliver(payload, sign(payload), delivery, origin='https://example.invalid')[0] == 403
+    assert deliver('x' * (64 * 1024 + 1), sign('x'), delivery)[0] == 413
+    status, ran = deliver(payload, sign(payload), delivery)
+    assert status == 200 and ran['status'] != 'duplicate', (status, ran)
+    status, repeated = deliver(payload, sign(payload), delivery)
+    assert status == 200 and repeated['status'] == 'duplicate', (status, repeated)
+    print('automation webhook integration: ok', ran.get('chatId'))
 print('automation API integration: ok', created['chatId'])

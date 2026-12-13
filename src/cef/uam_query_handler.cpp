@@ -398,6 +398,7 @@ bool UamQueryHandler::DispatchAction(std::string_view action, CefRefPtr<CefBrows
 		{"regenerateCompanionToken", &UamQueryHandler::HandleRegenerateCompanionToken},
 		{"resolveCompanionConfirmation", &UamQueryHandler::HandleResolveCompanionConfirmation},
 		{"automationHttpRequest", &UamQueryHandler::HandleAutomationHttpRequest},
+		{"automationWebhookRequest", &UamQueryHandler::HandleAutomationWebhookRequest},
 		{"approveAutomationChat", &UamQueryHandler::HandleApproveAutomationChat},
 		{"getAutomationTokens", &UamQueryHandler::HandleGetAutomationTokens},
 		{"createAutomationToken", &UamQueryHandler::HandleCreateAutomationToken},

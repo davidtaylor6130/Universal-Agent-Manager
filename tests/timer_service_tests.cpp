@@ -9,6 +9,7 @@
 #include "common/utils/io_utils.h"
 #include "common/utils/time_utils.h"
 
+#include <map>
 #include <stdexcept>
 
 using namespace uam_test;
@@ -150,6 +151,11 @@ namespace
 		std::shared_ptr<std::vector<uam::AutomationScheduleCredential>> runs = std::make_shared<std::vector<uam::AutomationScheduleCredential>>();
 		std::shared_ptr<int> throw_on_run = std::make_shared<int>(0);
 		std::shared_ptr<std::vector<std::string>> launched = std::make_shared<std::vector<std::string>>();
+		/// Requests the fake creator received, so a webhook's filled prompt can be read.
+		std::shared_ptr<std::vector<nlohmann::json>> requests = std::make_shared<std::vector<nlohmann::json>>();
+		/// Stands in for the OS keychain; false is a computer without one.
+		std::shared_ptr<std::map<std::string, std::string>> keychain = std::make_shared<std::map<std::string, std::string>>();
+		std::shared_ptr<bool> keychain_available = std::make_shared<bool>(true);
 		bool fake_creator = true;
 		std::unique_ptr<uam::TimerService> service;
 		std::int64_t now = kMonday8;
@@ -191,8 +197,9 @@ namespace
 		{
 			uam::TimerService::ChatCreator creator;
 			if (fake_creator)
-				creator = [runs = runs, throw_on_run = throw_on_run](uam::AppState&, const uam::AutomationScheduleCredential& credential, const nlohmann::json&)
+				creator = [runs = runs, throw_on_run = throw_on_run, requests = requests](uam::AppState&, const uam::AutomationScheduleCredential& credential, const nlohmann::json& request)
 				{
+					requests->push_back(request);
 					// Stands in for the app stopping after the run was recorded and before its chat existed.
 					if (*throw_on_run > 0 && --*throw_on_run == 0) throw std::runtime_error("stopped");
 					runs->push_back(credential);
@@ -211,7 +218,18 @@ namespace
 				    wakes->emplace_back(chat_id, text);
 				    return true;
 			    },
-			    creator, kClock);
+			    creator, kClock,
+			    uam::TimerService::SecretStore{.read = [keychain = keychain](const std::string& id) -> std::optional<std::string>
+			                                   {
+				                                   const auto found = keychain->find(id);
+				                                   return found == keychain->end() ? std::nullopt : std::make_optional(found->second);
+			                                   },
+			        .write = [keychain = keychain, available = keychain_available](const std::string& id, const std::string& secret)
+			        {
+				        if (!*available) return false;
+				        (*keychain)[id] = secret;
+				        return true;
+			        }});
 			service->SetLauncher([launched = launched](uam::AppState&, const std::string&, const std::string& chat_id) { launched->push_back(chat_id); });
 		}
 		void PollAt(std::int64_t at)
@@ -229,6 +247,24 @@ namespace
 			const auto created = service->CreateSchedule(app, {{"name", "Nightly triage"}, {"trusted", trusted}, {"trigger", std::move(trigger)}, {"missedPolicy", policy}, {"request", Request()}}, now, &error);
 			UAM_ASSERT(created.has_value());
 			return created->at("id").get<std::string>();
+		}
+		/// Creates a webhook schedule; returns its ID and the secret shown once (empty for an unsigned one).
+		std::pair<std::string, std::string> CreateWebhook(bool allow_unsigned = false, const std::string& prompt = "Triage the new issue.")
+		{
+			std::string error;
+			nlohmann::json request = Request();
+			request["prompt"] = prompt;
+			const auto created = service->CreateSchedule(app, {{"name", "Issue hook"}, {"trigger", {{"kind", "webhook"}, {"allowUnsigned", allow_unsigned}}}, {"request", request}}, now, &error);
+			UAM_ASSERT(created.has_value());
+			return {created->at("id").get<std::string>(), created->value("webhookSecret", std::string{})};
+		}
+		uam::AutomationApiResponse Deliver(const std::string& id, const std::string& body, const std::string& signature, const std::string& delivery = "d-1")
+		{
+			return service->DeliverWebhook(app, id, {.body = body, .signature = signature, .delivery_id = delivery}, now);
+		}
+		static std::string Sign(const std::string& secret, const std::string& body)
+		{
+			return "sha256=" + uam::AutomationApiService::HmacSha256Hex(secret, body);
 		}
 		const uam::TimerService::Schedule& Only() const
 		{
@@ -788,4 +824,172 @@ UAM_TEST(UamControlNotifyToolRaisesTheChatAttentionFlagAtMostOnceAMinute)
 	response = fixture.Call("notify-3", "notify", {{"message", "Child."}}, "child-capability");
 	UAM_ASSERT(!response.value("ok", false) && response.value("error", "").find("Subagents") != std::string::npos);
 	UAM_ASSERT(!fixture.Call("notify-4", "notify", {{"message", std::string(301, 'a')}}).value("ok", false));
+}
+
+UAM_TEST(WebhookRejectsBadSignature)
+{
+	// RFC 4231 cases 2 and 6: a short key, and one longer than the hash block, as UAM's own secrets are.
+	UAM_ASSERT_EQ(uam::AutomationApiService::HmacSha256Hex("Jefe", "what do ya want for nothing?"), std::string("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"));
+	UAM_ASSERT_EQ(uam::AutomationApiService::HmacSha256Hex(std::string(131, '\xaa'), "Test Using Larger Than Block-Size Key - Hash Key First"),
+	    std::string("60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"));
+	TimerFixture fixture;
+	const auto [id, secret] = fixture.CreateWebhook();
+	// The secret is shown once and kept only in the keychain, never in the schedule file or its listing.
+	UAM_ASSERT(secret.starts_with("uamwh_") && fixture.keychain->at(id) == secret);
+	std::string text;
+	UAM_ASSERT(uam::io::TryReadTextFile(fixture.app.data_root / "automation_schedules.json", text) && text.find(secret) == std::string::npos);
+	UAM_ASSERT(fixture.service->ListSchedules()->dump().find(secret) == std::string::npos);
+	const std::string body = R"({"action":"opened"})";
+	for (const std::string& bad : {fixture.Sign("uamwh_wrong", body), fixture.Sign(secret, body + " "), std::string("sha256="), fixture.Sign(secret, body).substr(7)})
+	{
+		const uam::AutomationApiResponse refused = fixture.Deliver(id, body, bad);
+		UAM_ASSERT_EQ(refused.status, 401);
+	}
+	UAM_ASSERT(fixture.runs->empty() && fixture.Only().recent_deliveries.empty());
+	UAM_ASSERT_EQ(fixture.Only().last_delivery_status, 401);
+	const uam::AutomationApiResponse accepted = fixture.Deliver(id, body, fixture.Sign(secret, body));
+	UAM_ASSERT_EQ(accepted.status, 200);
+	UAM_ASSERT_EQ(fixture.runs->size(), std::size_t{1});
+	UAM_ASSERT(fixture.runs->front().id == id && fixture.Only().last_result == "awaitingApproval" && fixture.Only().last_delivery_status == 200);
+	// Another schedule's webhook path, or a timed schedule's ID, is unknown.
+	const std::string timed = fixture.Create({{"kind", "interval"}, {"minutes", 60}});
+	UAM_ASSERT_EQ(fixture.Deliver(timed, body, fixture.Sign(secret, body), "d-2").status, 404);
+	UAM_ASSERT_EQ(fixture.Deliver("as_missing", body, fixture.Sign(secret, body), "d-3").status, 404);
+}
+
+UAM_TEST(WebhookRejectsUnsignedUnlessOptedIn)
+{
+	TimerFixture fixture;
+	const auto [signed_id, secret] = fixture.CreateWebhook(false);
+	const auto [open_id, no_secret] = fixture.CreateWebhook(true);
+	UAM_ASSERT(!secret.empty() && no_secret.empty() && !fixture.keychain->contains(open_id));
+	UAM_ASSERT_EQ(fixture.Deliver(signed_id, "{}", "").status, 401);
+	UAM_ASSERT(fixture.runs->empty());
+	UAM_ASSERT_EQ(fixture.Deliver(open_id, "{}", "").status, 200);
+	UAM_ASSERT_EQ(fixture.runs->size(), std::size_t{1});
+	// A webhook never runs on the timer, and has no next run to show.
+	fixture.PollAt(kMonday8 + 8 * kDay);
+	UAM_ASSERT_EQ(fixture.runs->size(), std::size_t{1});
+	for (const auto& schedule : fixture.service->SchedulesForTests()) UAM_ASSERT_EQ(schedule.next_run_ms, std::int64_t{0});
+	// Turning the signature on later issues a secret, and from then on an unsigned request is refused.
+	std::string error;
+	const auto edited = fixture.service->UpdateSchedule(fixture.app, open_id, {{"name", "Issue hook"}, {"trigger", {{"kind", "webhook"}, {"allowUnsigned", false}}}, {"request", TimerFixture::Request()}}, fixture.now, &error);
+	UAM_ASSERT(edited.has_value() && edited->value("webhookSecret", std::string{}).starts_with("uamwh_"));
+	UAM_ASSERT_EQ(fixture.Deliver(open_id, "{}", "", "d-2").status, 401);
+	// A paused webhook refuses even a correctly signed request.
+	UAM_ASSERT(fixture.service->SetSchedulePaused(signed_id, true, fixture.now, &error).has_value());
+	UAM_ASSERT_EQ(fixture.Deliver(signed_id, "{}", fixture.Sign(secret, "{}"), "d-3").status, 409);
+	UAM_ASSERT_EQ(fixture.runs->size(), std::size_t{1});
+}
+
+UAM_TEST(WebhookSubstitutesStringBodyValuesOnly)
+{
+	TimerFixture fixture;
+	const auto [id, secret] = fixture.CreateWebhook(false, "Fix {{body.issue.title}} [{{body.count}}] {{body.labels.1}}{{body.missing}} {{body.issue}} {{ body.issue.title }}");
+	const std::string body = R"({"issue":{"title":"Parser crash"},"count":3,"labels":["bug","p1"]})";
+	UAM_ASSERT_EQ(fixture.Deliver(id, body, fixture.Sign(secret, body)).status, 200);
+	UAM_ASSERT_EQ(fixture.requests->size(), std::size_t{1});
+	// Strings are inserted; a number, an object or a missing value inserts nothing, and a non-path stays as written.
+	UAM_ASSERT_EQ(fixture.requests->front()["prompt"].get<std::string>(), std::string("Fix Parser crash [] p1  {{ body.issue.title }}"));
+	// The schedule's saved prompt and its other fields are unchanged; the body is not stored.
+	UAM_ASSERT(fixture.Only().request["prompt"].get<std::string>().starts_with("Fix {{body.issue.title}}") && fixture.requests->front()["workspaceId"] == "folder-a");
+	std::string text;
+	UAM_ASSERT(uam::io::TryReadTextFile(fixture.app.data_root / "automation_schedules.json", text) && text.find("Parser crash") == std::string::npos);
+	// More than 4 KiB of inserted text, or a body that is not JSON, is refused and runs nothing.
+	const std::string big = nlohmann::json{{"issue", {{"title", std::string(4097, 'x')}}}}.dump();
+	UAM_ASSERT_EQ(fixture.Deliver(id, big, fixture.Sign(secret, big), "d-2").status, 413);
+	UAM_ASSERT_EQ(fixture.Deliver(id, "not json", fixture.Sign(secret, "not json"), "d-3").status, 400);
+	UAM_ASSERT_EQ(fixture.requests->size(), std::size_t{1});
+	// The body cap applies before anything else.
+	const std::string oversized(uam::AutomationApiService::kMaxWebhookBodyBytes + 1, ' ');
+	UAM_ASSERT_EQ(fixture.Deliver(id, oversized, fixture.Sign(secret, oversized), "d-4").status, 413);
+}
+
+UAM_TEST(WebhookDeliveryRunsOnce)
+{
+	TimerFixture fixture;
+	const auto [id, secret] = fixture.CreateWebhook();
+	const std::string body = "{}";
+	UAM_ASSERT_EQ(fixture.Deliver(id, body, fixture.Sign(secret, body), "delivery-7").status, 200);
+	const uam::AutomationApiResponse again = fixture.Deliver(id, body, fixture.Sign(secret, body), "delivery-7");
+	UAM_ASSERT(again.status == 200 && again.body.value("status", std::string{}) == "duplicate");
+	// The delivery is saved before the run, so a restart still knows it.
+	fixture.Restart();
+	UAM_ASSERT_EQ(fixture.Deliver(id, body, fixture.Sign(secret, body), "delivery-7").body.value("status", std::string{}), std::string("duplicate"));
+	UAM_ASSERT_EQ(fixture.runs->size(), std::size_t{1});
+	// A delivery ID is required.
+	UAM_ASSERT_EQ(fixture.Deliver(id, body, fixture.Sign(secret, body), "").status, 400);
+	UAM_ASSERT_EQ(fixture.Deliver(id, body, fixture.Sign(secret, body), "delivery-8").status, 200);
+	UAM_ASSERT_EQ(fixture.runs->size(), std::size_t{2});
+}
+
+UAM_TEST(WebhookRefusedWithoutKeychain)
+{
+	TimerFixture fixture;
+	*fixture.keychain_available = false;
+	std::string error;
+	nlohmann::json spec = {{"name", "Issue hook"}, {"trigger", {{"kind", "webhook"}}}, {"request", TimerFixture::Request()}};
+	UAM_ASSERT(!fixture.service->CreateSchedule(fixture.app, spec, fixture.now, &error).has_value());
+	UAM_ASSERT(error.find("keychain") != std::string::npos);
+	UAM_ASSERT(fixture.service->SchedulesForTests().empty() && !fs::exists(fixture.app.data_root / "automation_schedules.json"));
+	// An edit to a signed webhook is refused the same way and leaves the schedule as it was.
+	const std::string id = fixture.Create({{"kind", "interval"}, {"minutes", 60}});
+	error.clear();
+	UAM_ASSERT(!fixture.service->UpdateSchedule(fixture.app, id, spec, fixture.now, &error).has_value() && error.find("keychain") != std::string::npos);
+	UAM_ASSERT(fixture.Only().trigger.kind == sched::TriggerKind::Interval);
+	// A secret that has gone from the keychain refuses requests instead of accepting them.
+	*fixture.keychain_available = true;
+	const auto [hook, secret] = fixture.CreateWebhook();
+	fixture.keychain->erase(hook);
+	UAM_ASSERT_EQ(fixture.Deliver(hook, "{}", fixture.Sign(secret, "{}")).status, 503);
+	UAM_ASSERT(fixture.runs->empty());
+}
+
+UAM_TEST(ScheduleSendsToExistingChatOnce)
+{
+	TimerFixture fixture;
+	std::string error;
+	nlohmann::json spec = {{"name", "Morning nudge"}, {"trigger", {{"kind", "interval"}, {"minutes", 60}}}, {"action", {{"kind", "existingChat"}, {"chatId", "chat-1"}}},
+	    {"request", {{"prompt", "Check the overnight build."}}}};
+	const auto created = fixture.service->CreateSchedule(fixture.app, spec, fixture.now, &error);
+	UAM_ASSERT(created.has_value());
+	UAM_ASSERT(created->at("action") == nlohmann::json({{"kind", "existingChat"}, {"chatId", "chat-1"}}));
+	// Only the prompt is kept: the chat's own provider and workspace apply.
+	UAM_ASSERT(fixture.Only().request == nlohmann::json({{"prompt", "Check the overnight build."}}));
+	fixture.PollAt(kMonday8 + kHour);
+	fixture.PollAt(kMonday8 + kHour + 2000);
+	fixture.Restart();
+	fixture.PollAt(kMonday8 + kHour + 4000);
+	UAM_ASSERT(*fixture.wakes == (std::vector<std::pair<std::string, std::string>>{{"chat-1", "Check the overnight build."}}));
+	UAM_ASSERT(fixture.runs->empty());
+	UAM_ASSERT(fixture.Only().last_result == "sent" && fixture.Only().last_chat_id == "chat-1");
+	// A target that cannot take messages is refused when it is chosen.
+	fixture.app.chats.front().imported_read_only = true;
+	error.clear();
+	UAM_ASSERT(!fixture.service->CreateSchedule(fixture.app, spec, fixture.now, &error).has_value() && error.find("read-only") != std::string::npos);
+	spec["action"]["chatId"] = "no-such-chat";
+	UAM_ASSERT(!fixture.service->CreateSchedule(fixture.app, spec, fixture.now, &error).has_value() && error.find("deleted") != std::string::npos);
+}
+
+UAM_TEST(ScheduleExistingChatDeletedReportsFailure)
+{
+	TimerFixture fixture;
+	std::string error;
+	const auto created = fixture.service->CreateSchedule(fixture.app, {{"name", "Morning nudge"}, {"trigger", {{"kind", "interval"}, {"minutes", 60}}},
+	    {"action", {{"kind", "existingChat"}, {"chatId", "chat-1"}}}, {"request", {{"prompt", "Check the overnight build."}}}}, fixture.now, &error);
+	UAM_ASSERT(created.has_value());
+	fixture.app.chats.clear();
+	fixture.AddChat("chat-2");
+	fixture.PollAt(kMonday8 + kHour);
+	UAM_ASSERT(fixture.wakes->empty() && fixture.runs->empty());
+	UAM_ASSERT(fixture.Only().last_result == "failed" && fixture.Only().last_error == "The chat this schedule sends to was deleted.");
+	const nlohmann::json notices = fixture.service->SerializeForFrontend()["notices"];
+	UAM_ASSERT_EQ(notices.size(), std::size_t{1});
+	UAM_ASSERT_EQ(notices[0]["title"].get<std::string>(), std::string("Scheduled message was not sent"));
+	// A refused send is reported too, with the chat's reason, and nothing is retried in the same slot.
+	fixture.AddChat("chat-1");
+	*fixture.accept = false;
+	fixture.PollAt(kMonday8 + 2 * kHour);
+	UAM_ASSERT(fixture.Only().last_result == "failed" && fixture.Only().last_error == "The provider is unavailable.");
+	UAM_ASSERT(fixture.wakes->empty());
 }

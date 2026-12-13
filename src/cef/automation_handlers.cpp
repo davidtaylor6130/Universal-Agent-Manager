@@ -144,6 +144,18 @@ void UamQueryHandler::HandleAutomationHttpRequest(CefRefPtr<CefBrowser> browser,
 	LaunchAutomationChat(browser, response.launch_chat_id, response.body.dump(), cb);
 }
 
+void UamQueryHandler::HandleAutomationWebhookRequest(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb)
+{
+	// Only the Phone-access listener builds this action; the companion protocol does not let the phone name it.
+	if (m_app.timer_service == nullptr) { cb->Failure(503, "Automation schedules are unavailable."); return; }
+	const uam::AutomationApiResponse response = m_app.timer_service->DeliverWebhook(m_app, payload.value("scheduleId", ""),
+	    {.body = payload.value("body", ""), .signature = payload.value("signature", ""), .delivery_id = payload.value("deliveryId", "")}, uam::time::SystemEpochMillisecondsNow());
+	// A run's chat or message is saved directly, which the state tracker does not see.
+	uam::PushStateUpdateIfChanged(browser, m_app);
+	if (response.status != 200) cb->Failure(response.status, response.body.value("error", "Webhook refused."));
+	else cb->Success(response.body.dump());
+}
+
 void UamQueryHandler::HandleApproveAutomationChat(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb)
 {
 	const std::string chat_id = payload.value("chatId", "");
