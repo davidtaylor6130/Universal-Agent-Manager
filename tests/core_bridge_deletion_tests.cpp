@@ -1317,6 +1317,75 @@ UAM_TEST(WorkspaceDeletionStagesUnloadedTranscriptsWithoutRetainingTheirBodies)
 	UAM_ASSERT(!fs::exists(temp.root / "deletion-transaction.json"));
 }
 
+UAM_TEST(DeletionRecoveryLeavesSurvivingTranscriptsUnloaded)
+{
+	// #1232: startup recovery loaded every full transcript and ran out of memory on large histories.
+	// A read limit below the surviving child's transcript makes any full load of it fail, so recovery
+	// can only reparent it from its summary.
+	struct ScopedReadLimit
+	{
+		explicit ScopedReadLimit(std::size_t bytes) { ChatRepository::SetMaxChatReadBytesForTests(bytes); }
+		~ScopedReadLimit() { ChatRepository::SetMaxChatReadBytesForTests(0); }
+		ScopedReadLimit(const ScopedReadLimit&) = delete;
+		ScopedReadLimit& operator=(const ScopedReadLimit&) = delete;
+	};
+	TempDir temp("uam-delete-recovery-summaries");
+	ScopedEnvVar codex_home("CODEX_HOME", (temp.root / "codex-home").string());
+	ScopedEnvVar gemini_home("GEMINI_CLI_HOME", (temp.root / "gemini").string());
+	const std::string workspace = (temp.root / "workspace").string();
+	UAM_ASSERT(uam::paths::CreateDirectoriesNoThrow(temp.root / "workspace"));
+	uam::AppState app;
+	app.data_root = temp.root / "data";
+	app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+	app.folders = {{"delete", "Delete", workspace, false}, {"keep", "Keep", workspace, false}};
+	UAM_ASSERT(ChatFolderStore::Save(app.data_root, app.folders));
+	ChatSession doomed;
+	doomed.id = "doomed";
+	doomed.folder_id = "delete";
+	doomed.provider_id = uam::provider_ids::kCodexCli;
+	doomed.native_session_id = "019c3c97-3c20-75d1-be43-2a6e4e67b02d";
+	doomed.workspace_directory = workspace;
+	doomed.messages.push_back({MessageRole::User, "doomed message"});
+	ChatSession child = doomed;
+	child.id = "child";
+	child.folder_id = "keep";
+	child.parent_chat_id = doomed.id;
+	child.native_session_id.clear();
+	child.messages = {{MessageRole::User, std::string(64U * 1024U, 'c')}};
+	app.chats = {doomed, child};
+	ChatBranching::Normalize(app.chats);
+	for (const ChatSession& chat : app.chats) UAM_ASSERT(ChatRepository::SaveChat(app.data_root, chat));
+	UAM_ASSERT(ChatRepository::LoadLocalChat(app.data_root, child.id, false).has_value()); // Publishes a current summary cache.
+
+	// Interrupt after staging: the committed intent is replayed at the next startup.
+	uam::WorkspaceDeletionTask task;
+	UAM_ASSERT(uam::PrepareWorkspaceDeletion(app, {"delete"}, task));
+	UAM_ASSERT(uam::StageWorkspaceDeletion(task));
+	UAM_ASSERT(fs::exists(app.data_root / "deletion-transaction.json"));
+	{
+		const ScopedReadLimit limit(16U * 1024U);
+		const auto is_child = [&](const ChatSession& chat) { return chat.id == child.id; };
+		UAM_ASSERT(std::ranges::none_of(ChatRepository::LoadLocalChats(app.data_root), is_child));
+		UAM_ASSERT(std::ranges::any_of(ChatRepository::LoadLocalChatSummaries(app.data_root), is_child));
+		uam::AppState restarted;
+		restarted.data_root = app.data_root;
+		restarted.provider_profiles = app.provider_profiles;
+		UAM_ASSERT(uam::RecoverPendingDeletionTransaction(restarted));
+	}
+
+	UAM_ASSERT(!fs::exists(app.data_root / "deletion-transaction.json"));
+	UAM_ASSERT(!fs::exists(app.data_root / ".deletion-transaction"));
+	UAM_ASSERT(!fs::exists(AppPaths::UamChatFilePath(app.data_root, doomed.id)));
+	const std::vector<ChatSession> reopened = ChatRepository::LoadLocalChats(app.data_root);
+	UAM_ASSERT_EQ(reopened.size(), std::size_t{1});
+	UAM_ASSERT_EQ(reopened.front().id, child.id);
+	UAM_ASSERT(reopened.front().parent_chat_id.empty());
+	UAM_ASSERT_EQ(reopened.front().messages.size(), std::size_t{1});
+	UAM_ASSERT_EQ(reopened.front().messages.front().content, child.messages.front().content);
+	const fs::path tombstones = app.data_root / "native-import-tombstones.json";
+	UAM_ASSERT_EQ(nlohmann::json::parse(uam::io::ReadTextFile(tombstones)).size(), std::size_t{1});
+}
+
 UAM_TEST(ChatDeletionStagesColdHistoryAsynchronouslyAndExpandsDependents)
 {
 	TempDir temp("uam-chat-delete-cold-staged");

@@ -1,4 +1,5 @@
 #pragma once
+#include <chrono>
 #include <cstddef>
 #include <functional>
 
@@ -174,6 +175,9 @@ std::size_t RetryPendingRemoteAcpSessionHydration(AppState& app);
 bool FlushPendingChatSaves(AppState& app, bool force = false);
 /// <summary>Returns every live chat-save worker to its starting priority; call before blocking or spinning on chat saves (#526, #647).</summary>
 void RaiseAllChatSaveWorkersForBarrier(AppState& app) noexcept;
+/// <summary>Test hook: waits until no chat-save worker thread is running, in any AppState, or until the timeout; true when none is (#1213).
+/// Workers outlive a revoked save or a destroyed AppState and keep writing under its data root until they finish.</summary>
+bool WaitForChatSaveWorkersForTests(std::chrono::milliseconds timeout);
 /// <summary>After normal hydration, settle only proven stopped direct receipts without replay.</summary>
 bool SettleStoppedDirectAcpAdmissions(AppState& app, ChatSession& chat);
 /// Full-primary publication facts are distinct from current caller eligibility.

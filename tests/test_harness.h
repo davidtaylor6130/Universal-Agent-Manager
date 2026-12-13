@@ -19,6 +19,7 @@
 #include "app/runtime_orchestration_services.h"
 #include "app/shell_action_service.h"
 #include "app/vcs_commit_service.h"
+#include "app/worktree_launch_preparation_service.h"
 #include "common/chat/chat_branching.h"
 #include "common/chat/chat_folder_store.h"
 #include "common/chat/chat_ids.h"
@@ -133,6 +134,8 @@ namespace fs = std::filesystem;
 #include <cstdio>
 #include <fcntl.h>
 #include <io.h>
+#include <windows.h>
+#include <tlhelp32.h>
 #endif
 
 namespace uam_test
@@ -219,9 +222,74 @@ namespace uam_test
 
 		~TempDir()
 		{
+			// A chat-save worker outlives a revoked save or its AppState and keeps writing here until it finishes (#1213).
+			if (!uam::WaitForChatSaveWorkersForTests(std::chrono::seconds(30)))
+				std::cerr << "[temp] chat-save workers were still running when " << root.string() << " was removed\n";
 			std::error_code ec;
 			fs::remove_all(root, ec);
+			if (!ec) return;
+			std::cerr << "[temp] could not remove " << root.string() << ": " << ec.message() << '\n';
+			// Name what is still held, so the owner of the leftover can be found.
+			std::error_code walk;
+			for (fs::recursive_directory_iterator entry(root, walk), end; !walk && entry != end; entry.increment(walk))
+			{
+				std::error_code held;
+				if (!entry->is_directory(held) && !fs::remove(entry->path(), held) && held)
+					std::cerr << "[temp]   held: " << fs::relative(entry->path(), root, held).string() << '\n';
+			}
+#if defined(_WIN32)
+			// A folder held with no file open is usually some child's working directory.
+			if (const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0); snapshot != INVALID_HANDLE_VALUE)
+			{
+				PROCESSENTRY32W process{.dwSize = sizeof(PROCESSENTRY32W)};
+				for (BOOL more = Process32FirstW(snapshot, &process); more; more = Process32NextW(snapshot, &process))
+					if (process.th32ParentProcessID == GetCurrentProcessId())
+						std::wcerr << L"[temp]   child: " << process.szExeFile << L" " << process.th32ProcessID << L'\n';
+				CloseHandle(snapshot);
+			}
+#endif
 		}
+	};
+
+	/// <summary>Stops a fixture's stdio child and waits until its whole process tree has exited, so nothing still has the
+	/// test's temporary folder as its working directory or a file in it open (#1213).</summary>
+	inline void StopStdioProcessAndWait(uam::platform::StdioProcessPlatformFields& process)
+	{
+		PlatformServicesFactory::Instance().process_service.StopStdioProcessTree(process, std::chrono::seconds(10));
+	}
+
+	/// <summary>Settles what an AppState still runs in its folders before they are removed (#1213): stops every provider child
+	/// it owns (sessions, pending remote stops, queued stops) and waits for each process tree, then waits for its detached
+	/// workspace preparations and memory activity refresh. Call it before FastStopAcpSessionsForExit, which closes the
+	/// handles it waits on.</summary>
+	inline void SettleAppBackgroundWork(uam::AppState& app)
+	{
+		for (const std::unique_ptr<uam::AcpSessionState>& session : app.acp_sessions)
+			if (session != nullptr) StopStdioProcessAndWait(*session);
+		// A remote stop awaiting its helper's acknowledgement still owns that process; the app finalizes it at exit.
+		for (const std::unique_ptr<uam::PendingAcpRemoteStop>& stop : app.pending_acp_remote_stops)
+			if (stop != nullptr) StopStdioProcessAndWait(*stop);
+		// A queued stop's worker owns its process until it returns; an observed stop keeps the process after that.
+		for (uam::AsyncAcpProcessStopTask& task : app.acp_process_stop_tasks)
+		{
+			task.worker.reset();
+			if (task.owned_process != nullptr) StopStdioProcessAndWait(*task.owned_process);
+		}
+		// A launch's workspace preparation writes its receipt under the data root on a detached worker.
+		for (const auto& [chat_id, task] : app.worktree_launch_preparations)
+			if (task != nullptr)
+			{
+				task->cancellation->request_stop();
+				if (task->worker.valid()) task->worker.wait();
+			}
+		MemoryService::WaitForActivityRefreshForTests(app);
+	}
+
+	/// <summary>SettleAppBackgroundWork on scope exit; declare it after the AppState (and its TempDir) so it runs first.</summary>
+	struct SettleAppBackgroundWorkOnExit
+	{
+		uam::AppState& app;
+		~SettleAppBackgroundWorkOnExit() { SettleAppBackgroundWork(app); }
 	};
 
 	// std::filesystem uses plain Win32 paths; private stores can exceed MAX_PATH under the runner temp root.

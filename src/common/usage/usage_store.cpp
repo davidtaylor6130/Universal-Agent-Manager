@@ -45,7 +45,7 @@ namespace uam::usage
 			sqlite3_stmt* probe_raw = nullptr;
 			if (sqlite3_prepare_v2(database.get(), "PRAGMA user_version", -1, &probe_raw, nullptr) != SQLITE_OK) { error = "Could not inspect usage storage version."; database.reset(); return database; }
 			Statement probe(probe_raw, sqlite3_finalize);
-			if (sqlite3_step(probe.get()) != SQLITE_ROW) { error = "Could not inspect usage storage version."; database.reset(); return database; }
+			if (sqlite3_step(probe.get()) != SQLITE_ROW) { error = "Could not inspect usage storage version."; probe.reset(); database.reset(); return database; }
 			const int version = sqlite3_column_int(probe.get(), 0);
 			probe.reset();
 			if (version != 0 && version != 1 && version != 2) { error = "Usage storage version is unsupported."; database.reset(); return database; }
@@ -58,7 +58,10 @@ namespace uam::usage
 			if (sqlite3_prepare_v2(database.get(), "PRAGMA journal_mode", -1, &journal_raw, nullptr) != SQLITE_OK) { error = "Could not inspect usage storage journal."; database.reset(); return database; }
 			Statement journal(journal_raw, sqlite3_finalize);
 			const unsigned char* mode = sqlite3_step(journal.get()) == SQLITE_ROW ? sqlite3_column_text(journal.get(), 0) : nullptr;
-			if (!mode || std::string_view(reinterpret_cast<const char*>(mode)) == "wal") { error = "Usage storage uses an unsupported journal mode."; database.reset(); return database; }
+			const bool unsupported = !mode || std::string_view(reinterpret_cast<const char*>(mode)) == "wal";
+			// sqlite3_close refuses, leaving the file open, while a statement is unfinalized (#1213).
+			journal.reset();
+			if (unsupported) { error = "Usage storage uses an unsupported journal mode."; database.reset(); return database; }
 			return database;
 		}
 

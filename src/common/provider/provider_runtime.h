@@ -542,11 +542,6 @@ class IProviderRuntime
 	{
 		return true;
 	}
-	/// UAM workers may retain the chat's native conversation while reviewers stay isolated.
-	virtual bool AcpGoalWorkersResumeConversation() const
-	{
-		return false;
-	}
 	/// The adapter accounts observed goal usage instead of shared text estimates.
 	virtual bool AcpAccountsGoalUsage() const
 	{
@@ -592,6 +587,8 @@ class IProviderRuntime
 	{
 		return false;
 	}
+	/// False when OnAcpBuildSteer carries text only; a steer with attachments then stops the turn and sends first.
+	virtual bool SupportsAcpSteeringAttachments() const { return true; }
 	/// Explicit saved-row original-byte input, through the bounded inline-image worker only.
 	virtual bool SupportsSavedImageRetry(const uam::AcpSessionState&) const
 	{

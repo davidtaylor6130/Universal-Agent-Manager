@@ -115,8 +115,12 @@ namespace uam::usage
 		std::map<std::string, ReferenceRate>::const_iterator rate = m_rates.find(key);
 		if (rate == m_rates.end() && alias == aliases.end())
 		{
+#if UAM_ENABLE_RUNTIME_GEMINI_CLI
 			if (provider == provider_ids::kGeminiCli) rate = m_rates.find("gemini/" + key);
-			else if (provider == provider_ids::kOpenCodeCli && (key.starts_with("openai/") || key.starts_with("anthropic/"))) rate = m_rates.find(bare);
+#endif
+#if UAM_ENABLE_RUNTIME_OPENCODE_CLI
+			if (provider == provider_ids::kOpenCodeCli && (key.starts_with("openai/") || key.starts_with("anthropic/"))) rate = m_rates.find(bare);
+#endif
 		}
 		if (rate == m_rates.end()) return std::nullopt;
 		const std::optional<ModelPrices>& tier = speed == "fast" ? rate->second.fast : rate->second.ultrafast;

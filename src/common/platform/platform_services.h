@@ -3,6 +3,7 @@
 #include "common/models/app_models.h"
 #include "common/platform/async_byte_writer.h"
 
+#include <chrono>
 #include <filesystem>
 #include <ctime>
 #include <optional>
@@ -139,6 +140,16 @@ class IPlatformProcessService
 	// Stops and reaps the process tree while leaving output handles open for a final drain.
 	virtual void TerminateStdioProcess(uam::platform::StdioProcessPlatformFields& process, bool fast_exit) const = 0;
 	virtual void StopStdioProcess(uam::platform::StdioProcessPlatformFields& process, bool fast_exit) const = 0;
+	/// <summary>
+	/// Stops the process and waits, up to the budget, until every process of its tree has exited before closing its
+	/// handles, so none still holds its working folder or files (#1213). Use it only off the UI poll thread. Windows
+	/// ends a job's processes asynchronously; elsewhere StopStdioProcess already reaps the child.
+	/// </summary>
+	virtual void StopStdioProcessTree(uam::platform::StdioProcessPlatformFields& process, std::chrono::milliseconds budget) const
+	{
+		(void)budget;
+		StopStdioProcess(process, true);
+	}
 	virtual std::ptrdiff_t ReadStdioProcessStdout(uam::platform::StdioProcessPlatformFields& process, char* buffer, std::size_t buffer_size, std::string* error_out = nullptr) const = 0;
 	virtual std::ptrdiff_t ReadStdioProcessStderr(uam::platform::StdioProcessPlatformFields& process, char* buffer, std::size_t buffer_size, std::string* error_out = nullptr) const = 0;
 	virtual bool PollStdioProcessExited(uam::platform::StdioProcessPlatformFields& process, int* exit_code_out = nullptr) const = 0;

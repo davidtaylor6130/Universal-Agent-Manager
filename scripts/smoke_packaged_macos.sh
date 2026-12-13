@@ -46,6 +46,8 @@ remote_root="$app_root/Contents/Resources/remote"
 [[ -f "$packaged_ui/index.html" ]]
 [[ -x "$cef_framework" ]]
 [[ -x "$cef_helper" ]]
+# Every shipped Mach-O must run on the bundle's LSMinimumSystemVersion, not the build machine's macOS (#921).
+python3 "$(dirname "$prune_clones")/check_macos_minos.py" "$app_root"
 # The sandboxed helpers load the framework at runtime; a linked framework would load before the sandbox.
 helper_links=$(otool -L "$cef_helper")
 if [[ "$helper_links" == *"Chromium Embedded Framework"* ]]; then

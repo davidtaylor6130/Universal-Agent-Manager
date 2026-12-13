@@ -40,6 +40,7 @@
 #include "app/transcript_retention_service.h"
 #include "app/provider_resolution_service.h"
 #include "common/chat/chat_repository.h"
+#include "common/chat/chat_transcript_snapshot.h"
 #include "common/chat/chat_ids.h"
 #include "common/chat/empty_held_queue_recovery.h"
 #include "common/platform/published_file_change_witness.h"
@@ -98,6 +99,8 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <cstddef>
 #include <exception>
 #include <filesystem>
@@ -1912,6 +1915,12 @@ namespace uam
 			const Message& row = chat.messages[static_cast<std::size_t>(message_index)];
 			if (!row.acp_prompt_not_sent || row.acp_prompt_discarded)
 				return reject();
+			// Its captured policy cannot be checked against this provider, and dropping it would retry the row as Build.
+			if (use == CapturedUnsentPolicyUse::Retry && prompt_recovery::BoundToEarlierProvider(chat, *captured))
+			{
+				if (error_out) *error_out = "This message was saved for the chat's previous provider, so it cannot be retried here. Remove it and send it again.";
+				return false;
+			}
 			AgentDefinition definition;
 			if (!AgentDefinitionService::DecodeCapturedPrimary(captured->uam_agent_id, captured->uam_agent_definition_snapshot, definition, error_out))
 				return false;
@@ -4482,7 +4491,8 @@ For desktop observation and input, use only the provider's built-in controller; 
 			if (error_out != nullptr) *error_out = "Wait for a compute pool slot before steering.";
 			return false;
 		}
-		if (ProviderRuntimeRegistry::ResolveById(session.provider_id).SupportsAcpSteering())
+		if (const IProviderRuntime& runtime = ProviderRuntimeRegistry::ResolveById(session.provider_id);
+		    runtime.SupportsAcpSteering() && (steering_prompt.attachments.empty() || runtime.SupportsAcpSteeringAttachments()))
 			return SendNativeAcpSteer(app, session, *chat, steering_prompt, error_out);
 
 		std::deque<AcpQueuedUserPromptState> existing_queue = session.queued_user_prompts;
@@ -4914,8 +4924,9 @@ For desktop observation and input, use only the provider's built-in controller; 
 		}
 		if (!ValidateQueuedPromptAction(session->queued_user_prompts[index], expected, error_out)) return false;
 		const bool deferred_queue = uam::AcpSessionHasDeferredUserQueueOnly(*session) || session->claude_self_started_turn;
-		if (!deferred_queue && AcpSessionHasActiveTurn(*session) &&
-		    ProviderRuntimeRegistry::ResolveById(session->provider_id).SupportsAcpSteering())
+		const IProviderRuntime& steer_runtime = ProviderRuntimeRegistry::ResolveById(session->provider_id);
+		if (!deferred_queue && AcpSessionHasActiveTurn(*session) && steer_runtime.SupportsAcpSteering() &&
+		    (session->queued_user_prompts[index].attachments.empty() || steer_runtime.SupportsAcpSteeringAttachments()))
 			return SendNativeAcpSteer(app, *session, *chat, session->queued_user_prompts[index], error_out, static_cast<int>(index));
 		const std::deque<AcpQueuedUserPromptState> previous_queue = session->queued_user_prompts;
 		AcpQueuedUserPromptState prompt = session->queued_user_prompts[index];
@@ -7283,7 +7294,9 @@ For desktop observation and input, use only the provider's built-in controller; 
 					}
 					process_service.CloseStdioProcessHandles(*owned);
 				}
-				else service.StopStdioProcess(*owned, true);
+				// Off the poll thread, so wait until the whole tree is gone: a provider's child that outlives the stop
+				// still holds the workspace it ran in (#1213).
+				else service.StopStdioProcessTree(*owned, std::chrono::seconds(2));
 			    finished->store(true);
 		    });
 		handoff.Commit();
@@ -9664,13 +9677,48 @@ For desktop observation and input, use only the provider's built-in controller; 
 
 	// Chat-save workers run below the UI poll thread so their serialisation, hashing and writes cannot
 	// starve it (#526), and return to their starting priority as soon as a barrier blocks on them (#647).
+	namespace
+	{
+		std::mutex g_chat_save_workers_mutex;
+		std::condition_variable g_chat_save_workers_idle;
+		std::size_t g_chat_save_workers = 0;
+
+		/// <summary>Counts one worker from start until its work and captures are gone (#1213).</summary>
+		std::shared_ptr<void> CountChatSaveWorker()
+		{
+			{
+				std::scoped_lock lock(g_chat_save_workers_mutex);
+				++g_chat_save_workers;
+			}
+			return std::shared_ptr<void>(nullptr, [](void*)
+			{
+				std::scoped_lock lock(g_chat_save_workers_mutex);
+				if (--g_chat_save_workers == 0) g_chat_save_workers_idle.notify_all();
+			});
+		}
+
+		/// <summary>The count is declared first, so it is released only after the work and everything it captured.</summary>
+		template <typename Work> struct CountedChatSaveWork
+		{
+			std::shared_ptr<void> in_flight;
+			Work work;
+			void operator()() { work(); }
+		};
+	}
+
+	bool WaitForChatSaveWorkersForTests(std::chrono::milliseconds timeout)
+	{
+		std::unique_lock lock(g_chat_save_workers_mutex);
+		return g_chat_save_workers_idle.wait_for(lock, timeout, [] { return g_chat_save_workers == 0; });
+	}
+
 	template <typename Work> static void StartChatSaveWorker(PendingChatSaveTask& task, Work&& work)
 	{
 		std::erase_if(task.worker_priorities, [](const std::shared_ptr<platform::BarrierRaisableWorkerPriority>& priority) { return priority->Finished(); });
 		// Reserve first, so recording the priority cannot fail once the worker is running.
 		task.worker_priorities.reserve(task.worker_priorities.size() + 1);
 		auto priority = std::make_shared<platform::BarrierRaisableWorkerPriority>();
-		platform::StartBarrierRaisableBackgroundThread(priority, std::forward<Work>(work)).detach();
+		platform::StartBarrierRaisableBackgroundThread(priority, CountedChatSaveWork<std::decay_t<Work>>{CountChatSaveWorker(), std::forward<Work>(work)}).detach();
 		task.worker_priorities.push_back(std::move(priority));
 	}
 
@@ -10309,20 +10357,8 @@ For desktop observation and input, use only the provider's built-in controller; 
 	/// <summary>Copies metadata without temporarily duplicating any transcript bodies.</summary>
 	static ChatSession PendingSaveMetadata(ChatSession& chat)
 	{
-		// Held as the revisioned type so moving it back keeps its stamp; a plain vector took a new one on every save,
-		// and the next state push rehashed the unchanged transcript.
-		uam::RevisionedVector<Message> messages = std::move(chat.messages);
-		try
-		{
-			ChatSession result = chat;
-			chat.messages = std::move(messages);
-			return result;
-		}
-		catch (...)
-		{
-			chat.messages = std::move(messages);
-			throw;
-		}
+		// The transcript keeps its stamp; a new one on every save made the next state push rehash an unchanged transcript.
+		return chat_snapshot::CopyWithoutMessages(chat);
 	}
 
 	static bool HasPendingEmptyHeldSend(const AppState& app, const std::string& chat_id)

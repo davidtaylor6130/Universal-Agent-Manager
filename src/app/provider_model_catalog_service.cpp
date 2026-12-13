@@ -539,6 +539,7 @@ bool ProviderModelCatalogService::CanListModelsWithOpenCodeV2(std::string_view p
 bool ProviderModelCatalogService::StartOpenCodeModelDiscovery(const ProviderProfile& profile,
 	const ExecutionHost& host, const std::string& workspace, std::string* error_out, uam::host_admission::HeldLease admission)
 {
+#if UAM_ENABLE_RUNTIME_OPENCODE_CLI
 	const auto fail = [&](const char* error) { if (error_out) *error_out = error; return false; };
 	if (host.transport != "local" || !uam::paths::IsDirectoryNoThrow(uam::paths::PathFromUtf8(workspace)))
 		return fail("OpenCode model discovery requires an accessible local workspace.");
@@ -568,11 +569,17 @@ bool ProviderModelCatalogService::StartOpenCodeModelDiscovery(const ProviderProf
 	});
 	m_native_model_discoveries.emplace(key, std::move(task));
 	return true;
+#else
+	(void)profile; (void)host; (void)workspace; (void)admission;
+	if (error_out) *error_out = "This provider is not part of this build.";
+	return false;
+#endif
 }
 
 bool ProviderModelCatalogService::StartAntigravityModelDiscovery(const ProviderProfile& profile,
 	const ExecutionHost& host, const std::string& workspace, std::string* error_out, uam::host_admission::HeldLease admission)
 {
+#if UAM_ENABLE_RUNTIME_ANTIGRAVITY_CLI
 	const auto fail = [&](const std::string& error) { if (error_out) *error_out = error; return false; };
 	if (!uam::provider_ids::IsCliProviderAliasOf(profile.id, uam::provider_ids::kAntigravityCli) || uam::strings::IsBlank(workspace))
 		return fail("Antigravity model discovery requires a provider and workspace.");
@@ -642,6 +649,11 @@ bool ProviderModelCatalogService::StartAntigravityModelDiscovery(const ProviderP
 	});
 	m_native_model_discoveries.emplace(key, std::move(task));
 	return true;
+#else
+	(void)profile; (void)host; (void)workspace; (void)admission;
+	if (error_out) *error_out = "This provider is not part of this build.";
+	return false;
+#endif
 }
 
 nlohmann::json ProviderModelCatalogService::GetOpenCodeZenFreeModels() const

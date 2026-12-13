@@ -294,7 +294,11 @@ namespace uam::provider_native_context
 			return false;
 		}
 		const nlohmann::json owner{{"owner", uam::paths::Utf8PathString(directory.filename())},
+#if UAM_ENABLE_RUNTIME_GEMINI_CLI
 		    {"files", {"conversation.md", "GEMINI.md", "AGENTS.md", ".github/instructions/handoff.instructions.md"}}};
+#else
+		    {"files", {"conversation.md", "AGENTS.md", ".github/instructions/handoff.instructions.md"}}};
+#endif
 		std::filesystem::path temporary;
 		if (!WritePrivateSettings(directory, owner.dump(), temporary))
 		{
@@ -304,6 +308,7 @@ namespace uam::provider_native_context
 		return !ec;
 	}
 
+#if UAM_ENABLE_RUNTIME_CODEX_CLI
 	/// <summary>Uses the native profile-aware prompt renderer to isolate custom instructions without model calls.</summary>
 	inline bool ReadCodexProfileInstructions(IPlatformProcessService& service, const std::vector<std::string>& arguments,
 	    const std::filesystem::path& workspace, const std::vector<std::pair<std::string, std::string>>& environment,
@@ -503,6 +508,7 @@ namespace uam::provider_native_context
 		argv.insert(argv.begin() + 1, {"resume", identity});
 		return true;
 	}
+#endif
 
 	/// <summary>Adds only provider-native context inputs, preserving the executing host's existing settings.</summary>
 	inline bool ConfigureEnvironment(std::string_view provider_id, const std::filesystem::path& directory,
@@ -527,11 +533,15 @@ namespace uam::provider_native_context
 			manifest["runnerPid"] = static_cast<int>(::getpid());
 #endif
 		}
+#if UAM_ENABLE_RUNTIME_CODEX_CLI
 		if (provider_id == uam::provider_ids::kCodexCli)
 		{
 			if (process_service == nullptr || argv == nullptr || !ImportCodexContext(*process_service, *argv, workspace, environment, directory / "conversation.md", error, stop_token)) return false;
 		}
-		else if (provider_id == uam::provider_ids::kOpenCodeCli)
+		else
+#endif
+#if UAM_ENABLE_RUNTIME_OPENCODE_CLI
+		if (provider_id == uam::provider_ids::kOpenCodeCli)
 		{
 			nlohmann::json config = nlohmann::json::object();
 			if (const std::optional<std::string> existing = uam::env::GetNonEmptyString("OPENCODE_CONFIG_CONTENT"))
@@ -559,7 +569,10 @@ namespace uam::provider_native_context
 			}
 			environment.emplace_back("OPENCODE_CONFIG_CONTENT", config.dump());
 		}
-		else if (provider_id == uam::provider_ids::kCopilotCli)
+		else
+#endif
+#if UAM_ENABLE_RUNTIME_COPILOT_CLI
+		if (provider_id == uam::provider_ids::kCopilotCli)
 		{
 			std::string directories = path;
 			if (const std::optional<std::string> existing = uam::env::GetNonEmptyString("COPILOT_CUSTOM_INSTRUCTIONS_DIRS"))
@@ -568,7 +581,10 @@ namespace uam::provider_native_context
 			}
 			environment.emplace_back("COPILOT_CUSTOM_INSTRUCTIONS_DIRS", directories);
 		}
-		else if (provider_id == uam::provider_ids::kGeminiCli)
+		else
+#endif
+#if UAM_ENABLE_RUNTIME_GEMINI_CLI
+		if (provider_id == uam::provider_ids::kGeminiCli)
 		{
 			std::filesystem::path original;
 			if (const std::optional<std::string> configured = uam::env::GetNonEmptyString("GEMINI_CLI_SYSTEM_SETTINGS_PATH"))
@@ -725,6 +741,11 @@ namespace uam::provider_native_context
 			target = settings_target;
 			manifest["files"].push_back("context-settings.json");
 			environment.emplace_back("GEMINI_CLI_SYSTEM_SETTINGS_PATH", uam::paths::Utf8PathString(target));
+		}
+		else
+#endif
+		{
+			// Other providers read the context folder without extra environment.
 		}
 		std::filesystem::path temporary;
 		if (!WritePrivateSettings(directory, manifest.dump(), temporary))

@@ -4,6 +4,7 @@
 #include "app/agent_run_scheduler.h"
 #include "common/chat/chat_repository.h"
 #include "common/config/provider_chat_defaults.h"
+#include "common/provider/provider_runtime.h"
 #include "common/runtime/acp/acp_model_json.h"
 #include "common/utils/range_utils.h"
 #include "common/platform/platform_services.h"
@@ -201,7 +202,7 @@ bool GoalService::CreateGoal(AppState& app, const std::string& chat_id, const st
 	goal.worker_model_id = uam::strings::Trim(chat->model_id);
 	const ProviderChatDefaults defaults = uam::provider_chat_defaults::ForProvider(app.settings, chat->provider_id, chat->execution_host_id);
 	goal.reviewer_model_id = goal.execution_owner == "uam"
-	                             ? uam::strings::NonEmptyOrFallback(chat->reviewer_model_id, uam::strings::NonEmptyOrFallback(defaults.reviewer_model_id, goal.worker_model_id))
+	                             ? uam::strings::NonEmptyOrFallback(chat->reviewer_model_id, uam::strings::NonEmptyOrFallback(defaults.reviewer_model_id, DefaultReviewerModelId(*chat, goal.worker_model_id)))
 	                             : "";
 	goal.creator = creator == "model" ? "model" : "user";
 	goal.creator_provider_id = goal.creator == "model" ? uam::strings::Trim(creator_provider_id) : "";
@@ -243,6 +244,12 @@ std::string GoalService::ReviewerModelId(const ChatSession& chat, const Goal& go
 			return chat.model_id;
 	}
 	return model;
+}
+
+std::string GoalService::DefaultReviewerModelId(const ChatSession& chat, const std::string& worker_model_id)
+{
+	if (chat.small_model_mode) return worker_model_id;
+	return uam::strings::NonEmptyOrFallback(std::string(ProviderRuntimeRegistry::ResolveById(chat.provider_id).DefaultTextWorkerModel()), worker_model_id);
 }
 
 std::size_t GoalService::PauseActiveGoalsAfterRestart(AppState& app, std::size_t* failed_out)
@@ -1040,6 +1047,18 @@ std::string GoalService::BuildReadOnlyTerminalPrompt(const Goal& goal)
 	       state.dump() + "\n</terminalGoalState>";
 }
 
+namespace
+{
+// The reviewer reads the workspace itself, so pasted turn text keeps only its end (the summary and final status).
+std::string ReviewTextTail(const std::string& text, std::size_t max_chars)
+{
+	if (text.size() <= max_chars) return text;
+	std::size_t start = text.size() - max_chars;
+	while (start < text.size() && (static_cast<unsigned char>(text[start]) & 0xC0) == 0x80) ++start; // whole UTF-8 characters
+	return "[... " + std::to_string(start) + " earlier characters omitted ...]\n" + text.substr(start);
+}
+} // namespace
+
 std::string GoalService::BuildReviewPrompt(const Goal& goal, const std::string& recent_user_prompt,
                                            const std::string& recent_assistant_text, int repeated_output_count,
                                            bool small_model_mode, const std::string& workspace_changes,
@@ -1066,7 +1085,8 @@ std::string GoalService::BuildReviewPrompt(const Goal& goal, const std::string& 
 	}
 	ss << "Decision rules:\n";
 	ss << "- \"complete\": objective fully satisfied AND evidence array names concrete workspace or test evidence you personally checked.\n";
-	ss << "- \"blocked\": concrete blocker prevents progress; classify blockerKind.\n";
+	ss << "- \"complete\" requires progressUpdate.remaining to be empty; if anything is still unverified or failing, return continue.\n";
+	ss << "- \"blocked\": concrete blocker prevents progress; classify blockerKind. " << kReviewBlockerKindsText << "\n";
 	ss << "- \"continue\": more work can be done; nextPrompt must be a non-empty concrete next step.\n";
 	ss << "- NEVER return continue with empty nextPrompt; use blocked when progress requires user input or external state.\n\n";
 	ss << "Progress ledger rules:\n";
@@ -1112,13 +1132,13 @@ std::string GoalService::BuildReviewPrompt(const Goal& goal, const std::string& 
 	if (!uam::strings::IsBlank(recent_user_prompt) &&
 	    uam::strings::Trim(recent_user_prompt) != uam::strings::Trim(goal.objective))
 	{
-		ss << "<recentUserPrompt>\n" << recent_user_prompt << "\n</recentUserPrompt>\n\n";
+		ss << "<recentUserPrompt>\n" << ReviewTextTail(recent_user_prompt, kMaxReviewUserChars) << "\n</recentUserPrompt>\n\n";
 	}
 	if (!workspace_changes.empty())
 	{
 		ss << "<workspaceChanges>\n" << workspace_changes << "</workspaceChanges>\n\n";
 	}
-	ss << "<recentAssistantText>\n" << recent_assistant_text << "\n</recentAssistantText>\n";
+	ss << "<recentAssistantText>\n" << ReviewTextTail(recent_assistant_text, kMaxReviewAssistantChars) << "\n</recentAssistantText>\n";
 	return ss.str();
 }
 
@@ -1139,7 +1159,7 @@ std::string GoalService::SummarizeWorkspaceChanges(const std::vector<std::tuple<
 	return out;
 }
 
-std::optional<GoalService::ReviewDecision> GoalService::ParseReviewDecision(const std::string& text)
+std::optional<GoalService::ReviewDecision> GoalService::ParseReviewDecision(const std::string& text, const Goal* goal)
 {
 	const std::optional<nlohmann::json> object = ParseDecisionJsonObject(text);
 	if (!object.has_value()) return std::nullopt;
@@ -1150,7 +1170,7 @@ std::optional<GoalService::ReviewDecision> GoalService::ParseReviewDecision(cons
 		decision.decision = uam::strings::ToLowerAscii(uam::strings::Trim(parsed.value("decision", "")));
 		decision.reason = uam::strings::Trim(parsed.value("reason", ""));
 		decision.next_prompt = uam::strings::Trim(parsed.value("nextPrompt", ""));
-		decision.blocker_kind = uam::strings::Trim(parsed.value("blockerKind", ""));
+		decision.blocker_kind = uam::strings::ToLowerAscii(uam::strings::Trim(parsed.value("blockerKind", "")));
 		decision.evidence = TrimmedStringArray(parsed.value("evidence", nlohmann::json::array()));
 		if (const auto it = parsed.find("progressUpdate"); it != parsed.end() && it->is_object())
 		{
@@ -1180,6 +1200,14 @@ std::optional<GoalService::ReviewDecision> GoalService::ParseReviewDecision(cons
 			return std::nullopt;
 		}
 		if (decision.decision == "complete" && decision.evidence.empty())
+		{
+			return std::nullopt;
+		}
+		// A complete verdict that still lists remaining work, or that leaves the goal's own remaining steps unanswered,
+		// is not accepted; it gets the repair turn.
+		if (decision.decision == "complete" &&
+		    (!decision.remaining_items.empty() ||
+		     (!decision.has_progress_update && goal != nullptr && !goal->remaining_items.empty())))
 		{
 			return std::nullopt;
 		}

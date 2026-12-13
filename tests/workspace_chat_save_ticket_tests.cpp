@@ -354,3 +354,15 @@ UAM_TEST(WorkspaceSaveSynchronousIconCallbackRecreatesChatWithoutStealingNewObse
 	UAM_ASSERT_EQ(workspace_callbacks, 1); UAM_ASSERT_EQ(old_callbacks, 1);
 	UAM_ASSERT_EQ(ChatRepository::LoadLocalChat(fixture.app.data_root, "workspace-ticket")->title, std::string("Replacement pending edit"));
 }
+
+UAM_TEST(RevokedInflightWorkspaceSaveFinishesBeforeItsFolderIsRemoved)
+{
+	fs::path root;
+	{
+		TicketFixture fixture; root = fixture.temporary.root; fixture.Begin(); fixture.Capture();
+		UAM_ASSERT_EQ(uam::RevokeWorkspaceChatSave(fixture.app, fixture.ticket), uam::WorkspaceChatSaveRevocation::OwnedRevoked);
+	}
+	// The revoked worker was still writing when its AppState went; the folder goes only after it finishes (#1213).
+	UAM_ASSERT(uam::WaitForChatSaveWorkersForTests(std::chrono::milliseconds(0)));
+	UAM_ASSERT(!fs::exists(root));
+}
