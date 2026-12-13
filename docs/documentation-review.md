@@ -515,3 +515,7 @@ These questions remain open and await David's decision before the next slices:
 ## Claude steer with attachments
 
 **Open question for David (#1236).** Claude Code now steers natively by writing a stream-json user message with `priority: "next"` ([Claude Code](providers/claude-code/claude-code.md)). That message carries text only, so a steer with image or file attachments keeps the stop-then-send route, while the composer still labels Steer as Steer active turn for Claude Code. Interim interpretation: keep that split and label. Deciding whether attached images should ride in the native steer message, and whether the composer should say Interrupt and steer when attachments are present, needs David's confirmation. A live Claude CLI check of the mid-turn delivery is pending.
+
+## Child approval mode
+
+**Resolved, 2026-12-12 (D19, #757).** David decided that a child keeps the approval mode it started with and tightens, never widens, to Plan when its root moves to Plan; see [child approval mode](chat/subagents.md#child-approval-mode). Queued delegated children now tighten before launch, and Follow up on a finished write child is refused while its root is in Plan. Still open: narrowing a finished native child's saved resume binding to Plan in place, and whether a child's command safety tier should follow later root changes, which D19 does not cover.
