@@ -4,6 +4,7 @@
 // (77), and fail under UAM_REQUIRE_SVN=1.
 #include "app/svn_git_mirror_service.h"
 #include "common/paths/path_utils.h"
+#include "common/vcs/svn_environment.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -14,6 +15,7 @@
 #include <iostream>
 #include <iterator>
 #include <map>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -22,6 +24,7 @@
 
 #ifndef _WIN32
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -135,6 +138,9 @@ namespace
 		return Execute({tool, "--version"}, fs::temp_directory_path()).ok;
 	}
 
+	/// The app's shared SVN environment (a UTF-8 locale), as the production adapter passes it.
+	std::vector<std::pair<std::string, std::string>> SvnEnv() { return uam::vcs::SvnEnvironment({}); }
+
 	/// Git without the person's configuration, so a global hook or identity never decides a result.
 	const std::vector<std::pair<std::string, std::string>> kGitEnvironment{
 	    {"GIT_CONFIG_NOSYSTEM", "1"}, {"GIT_CONFIG_GLOBAL", "/dev/null"}, {"GIT_TERMINAL_PROMPT", "0"}, {"LC_ALL", "C"},
@@ -147,6 +153,8 @@ namespace
 		std::string url;
 		std::vector<std::string> log; // every command the mirror ran
 		uam::SvnGitMirrorRunner runner;
+		/// A test's stand-in for a step: return a result to replace the real command, or nothing to run it.
+		std::function<std::optional<std::pair<bool, std::string>>(const uam::SvnGitMirrorCommand&)> intercept;
 
 		Fixture()
 		{
@@ -164,7 +172,9 @@ namespace
 			WriteAll(config / "config", "[miscellany]\nglobal-ignores = *.o *.swp\n  .DS_Store\n");
 			Check(Execute({"svnadmin", "create", repository.string()}, root).ok, "svnadmin create");
 			url = "file://" + repository.string();
-			Svn({"mkdir", "-m", "layout", url + "/trunk", url + "/branches"});
+			// The layout and an inherited svn:global-ignores on the repository root in one revision (r1).
+			const Run layout = Execute({"svnmucc", "--non-interactive", "--config-dir", config.string(), "-U", url, "-m", "layout", "mkdir", "trunk", "mkdir", "branches", "propset", "svn:global-ignores", "*.inh", ""}, root, SvnEnv());
+			Check(layout.ok, "svnmucc layout: " + layout.err);
 			Svn({"checkout", url + "/trunk", checkout.string()});
 			WriteAll(checkout / "README.txt", "hello\n");
 			WriteAll(checkout / "src" / "main.c", "int main() { return 0; }\n");
@@ -186,13 +196,14 @@ namespace
 				argv.insert(argv.end(), command.args.begin(), command.args.end());
 				auto environment = command.environment;
 				if (command.git) environment.insert(environment.begin(), kGitEnvironment.begin(), kGitEnvironment.end());
-				else environment.emplace_back("LC_ALL", "C");
+				else environment = SvnEnv();
 				std::string line;
 				for (const auto& arg : argv) line += arg + " ";
 				log.push_back(line);
+				if (intercept)
+					if (const auto handled = intercept(command)) return output = handled->second, handled->first;
 				const Run run = Execute(argv, command.directory, environment);
-				output = run.out;
-				if (!run.ok) std::cerr << "  (mirror command failed: " << line << "\n   " << run.err << ")\n";
+				output = run.ok ? run.out : run.err;
 				return run.ok;
 			};
 		}
@@ -209,7 +220,7 @@ namespace
 		{
 			std::vector<std::string> argv{"svn", "--non-interactive", "--config-dir", config.string(), "--username", user};
 			argv.insert(argv.end(), args.begin(), args.end());
-			const Run run = Execute(argv, directory.empty() ? root : directory, {{"LC_ALL", "C"}});
+			const Run run = Execute(argv, directory.empty() ? root : directory, SvnEnv());
 			Check(run.ok, "fixture svn " + args.front() + ": " + run.err);
 			return run.out;
 		}
@@ -301,12 +312,14 @@ namespace
 		Check(f.MirrorGit(mirror, {"show", mirror.start_commit + ":README.txt"}) == "hello\n", "the person's uncommitted edit stays in their checkout");
 		Check(f.MirrorGit(mirror, {"ls-tree", mirror.start_commit, "run.sh"}).starts_with("100755"), "svn:executable becomes the executable mode");
 		Check(Trimmed(f.MirrorGit(mirror, {"rev-parse", mirror.upstream_ref})) == mirror.start_commit, "the upstream ref holds the first commit");
+		const std::string exclude = ReadAll(mirror.git_dir / "info" / "exclude");
+		Check(exclude.find("\n*.inh\n") != std::string::npos && exclude.find("\n/build\n") != std::string::npos && exclude.find("\n/src/**/*.gen\n") != std::string::npos, "inherited, folder and client ignores are all mapped: " + exclude);
 		const std::string message = f.MirrorGit(mirror, {"log", "-1", "--format=%an <%ae>%n%B", mirror.start_commit});
 		Check(message.starts_with("david <david@") && message.find("Initial content") != std::string::npos && message.find("UAM-SVN-Revision: 2\nUAM-SVN-Path: trunk") != std::string::npos, "authored as the SVN user with the revision trailers: " + message);
 
 		// Git's copy of the rules agrees with SVN on the same probe paths, in a chat worktree and in the person's checkout.
 		const fs::path chat = f.ChatWorktree(mirror, "chat/one");
-		const std::vector<std::string> probes{"build/out.bin", "a.tmp", "src/a.tmp", "src/x.gen", "x.o", "src/y.o", "notes.txt", "lib[1]/z.tmp", "lib1/z.txt", "src/y.swp", "y.gen"};
+		const std::vector<std::string> probes{"build/out.bin", "a.tmp", "src/a.tmp", "src/x.gen", "x.o", "src/y.o", "notes.txt", "lib[1]/z.tmp", "lib1/z.txt", "src/y.swp", "y.gen", "x.inh", "src/deep.inh"};
 		for (const auto& probe : probes)
 		{
 			WriteAll(chat / probe, "probe\n");
@@ -461,6 +474,157 @@ namespace
 		Check(third.ok && third.start_commit == Trimmed(f.MirrorGit(third, {"rev-parse", third.upstream_ref})), "once pulled, the workspace starts from the mapped commit");
 		std::cout << "PASS: MirrorSecondWorkspaceStartsAtItsOwnRevision\n";
 	}
+	std::string Show(Fixture& f, const uam::SvnGitMirrorResult& mirror, const std::string& spec) { return f.MirrorGit(mirror, {"show", spec}); }
+
+	void MirrorPullRetriesAnInterruptedUpdate()
+	{
+		Fixture f;
+		const auto mirror = Open(f);
+		f.BobCommit([&]()
+		{
+			WriteAll(f.other / "README.txt", "hello\nr3\n");
+			WriteAll(f.other / "docs" / "guide.md", "guide\n");
+			f.Svn({"add", "--", "docs@"}, f.other, "bob");
+			f.Svn({"rm", "--", "lib[1]/x.txt@"}, f.other, "bob");
+		}, "r3");
+		// The bridge's update stops after bringing in one file: the next `svn update -r 3` would report only the rest.
+		bool stopped = false;
+		f.intercept = [&](const uam::SvnGitMirrorCommand& command) -> std::optional<std::pair<bool, std::string>>
+		{
+			if (stopped || command.git || command.args.front() != "update" || std::find(command.args.begin(), command.args.end(), "3") == command.args.end()) return std::nullopt;
+			stopped = true;
+			f.Svn({"update", "-q", "-r", "3", "--", "README.txt@"}, command.directory);
+			return std::pair<bool, std::string>{false, "svn: E200015: Caught signal"};
+		};
+		const auto failed = uam::PullSvnGitMirror(f.Scope(), f.runner);
+		Check(!failed.ok && stopped, "the interrupted pull fails");
+		f.intercept = nullptr;
+		const auto pulled = uam::PullSvnGitMirror(f.Scope(), f.runner);
+		Check(pulled.ok && pulled.imported == std::vector<long long>{3}, "the retried pull imports r3: " + pulled.error);
+		const std::string tip = Trimmed(f.MirrorGit(pulled, {"rev-parse", pulled.upstream_ref}));
+		Check(TreeFiles(f, pulled, tip) == SvnFiles(f, 3) && Show(f, pulled, tip + ":README.txt") == "hello\nr3\n", "the retried pull commits r3's own tree, the file the stopped update applied included");
+		// A working copy svn left unfinished is cleaned up and the step retried once.
+		f.BobCommit([&]() { WriteAll(f.other / "README.txt", "hello\nr4\n"); }, "r4");
+		bool locked = false;
+		f.intercept = [&](const uam::SvnGitMirrorCommand& command) -> std::optional<std::pair<bool, std::string>>
+		{
+			if (locked || command.git || command.args.front() != "update") return std::nullopt;
+			locked = true;
+			return std::pair<bool, std::string>{false, "svn: E155037: Previous operation has not finished; run 'cleanup' if it was interrupted"};
+		};
+		const std::size_t before = f.log.size();
+		const auto cleaned = uam::PullSvnGitMirror(f.Scope(), f.runner);
+		Check(cleaned.ok && cleaned.imported == std::vector<long long>{4} && locked, "a locked bridge is cleaned and the pull goes on: " + cleaned.error);
+		Check(std::any_of(f.log.begin() + static_cast<std::ptrdiff_t>(before), f.log.end(), [](const std::string& line) { return line.starts_with("svn cleanup "); }), "svn cleanup ran");
+		Check(Show(f, cleaned, cleaned.upstream_ref + ":README.txt") == "hello\nr4\n", "r4 arrives");
+		std::cout << "PASS: MirrorPullRetriesAnInterruptedUpdate\n";
+	}
+
+	void MirrorPullKeepsNonAsciiNames()
+	{
+		Fixture f;
+		const auto mirror = Open(f);
+		f.BobCommit([&]()
+		{
+			WriteAll(f.other / "\xC3\xA9t\xC3\xA9.txt", "summer\n");
+			WriteAll(f.other / "dossier \xC3\xA9" / "f.txt", "inside\n");
+			f.Svn({"add", "--", "\xC3\xA9t\xC3\xA9.txt@", "dossier \xC3\xA9@"}, f.other, "bob");
+		}, "Accented names");
+		auto pulled = uam::PullSvnGitMirror(f.Scope(), f.runner);
+		Check(pulled.ok, "pull accented names: " + pulled.error);
+		Check(TreeFiles(f, pulled, pulled.upstream_ref) == SvnFiles(f, 3), "non-ASCII names arrive as SVN lists them");
+		Check(Show(f, pulled, pulled.upstream_ref + ":\xC3\xA9t\xC3\xA9.txt") == "summer\n", "with their content");
+		f.BobCommit([&]()
+		{
+			WriteAll(f.other / "\xC3\xA9t\xC3\xA9.txt", "autumn\n");
+			f.Svn({"rm", "--", "dossier \xC3\xA9@"}, f.other, "bob");
+		}, "Change and remove accented names");
+		pulled = uam::PullSvnGitMirror(f.Scope(), f.runner);
+		Check(pulled.ok && TreeFiles(f, pulled, pulled.upstream_ref) == SvnFiles(f, 4), "changed and removed non-ASCII names follow SVN: " + pulled.error);
+		Check(Show(f, pulled, pulled.upstream_ref + ":\xC3\xA9t\xC3\xA9.txt") == "autumn\n", "a changed non-ASCII file is not taken for deleted");
+		std::cout << "PASS: MirrorPullKeepsNonAsciiNames\n";
+	}
+
+	void MirrorStagesBytesAsSvnHoldsThem()
+	{
+		Fixture f;
+		const auto mirror = Open(f);
+		Check(!mirror.externals_skipped, "no externals yet");
+		f.BobCommit([&]()
+		{
+			// A committed .gitattributes that would make `git add` convert line endings and run a filter.
+			WriteAll(f.other / ".gitattributes", "*.txt text eol=crlf\n*.dat filter=missing\n");
+			WriteAll(f.other / "lf.txt", "a\nb\n");
+			WriteAll(f.other / "crlf.txt", "a\r\nb\r\n");
+			WriteAll(f.other / "data.dat", "raw\n");
+			fs::create_symlink("README.txt", f.other / "link");
+			f.Svn({"add", "--", ".gitattributes@", "lf.txt@", "crlf.txt@", "data.dat@", "link@"}, f.other, "bob");
+			f.Svn({"propset", "svn:externals", "ext " + f.url + "/branches", "--", ".@"}, f.other, "bob");
+		}, "Bytes");
+		const auto pulled = uam::PullSvnGitMirror(f.Scope(), f.runner);
+		Check(pulled.ok, "pull: " + pulled.error);
+		Check(Show(f, pulled, pulled.upstream_ref + ":lf.txt") == "a\nb\n" && Show(f, pulled, pulled.upstream_ref + ":crlf.txt") == "a\r\nb\r\n" && Show(f, pulled, pulled.upstream_ref + ":data.dat") == "raw\n", "bytes are staged as SVN holds them");
+		Check(f.MirrorGit(pulled, {"ls-tree", pulled.upstream_ref, "link"}).starts_with("120000") && Show(f, pulled, pulled.upstream_ref + ":link") == "README.txt", "a link is staged as a link");
+		Check(pulled.externals_skipped, "the externals the mirror does not follow are reported");
+		std::cout << "PASS: MirrorStagesBytesAsSvnHoldsThem\n";
+	}
+
+	void MirrorRecordsSurviveATornLineAndALostState()
+	{
+		Fixture f;
+		const auto mirror = Open(f);
+		const fs::path home = mirror.git_dir.parent_path();
+		{
+			std::ofstream(home / "revmap.jsonl", std::ios::binary | std::ios::app) << "{\"rev\":3,\"pa";
+		}
+		WriteAll(home / "state.json", "not json");
+		f.BobCommit([&]() { WriteAll(f.other / "README.txt", "r3\n"); }, "r3");
+		const auto pulled = uam::PullSvnGitMirror(f.Scope(), f.runner);
+		Check(pulled.ok && pulled.imported == std::vector<long long>{3} && pulled.revision == 3, "the state is rebuilt from the revision map and the pull goes on: " + pulled.error);
+		const std::string map = ReadAll(home / "revmap.jsonl");
+		Check(map.find("\"pa\n{") != std::string::npos, "the next line starts after the torn one");
+		const auto again = uam::PullSvnGitMirror(f.Scope(), f.runner);
+		Check(again.ok && again.imported.empty() && Show(f, again, again.upstream_ref + ":README.txt") == "r3\n", "the new line is read back");
+		std::cout << "PASS: MirrorRecordsSurviveATornLineAndALostState\n";
+	}
+
+	void MirrorWaitsForAnotherInstance()
+	{
+		Fixture f;
+		const auto mirror = Open(f);
+		// Another UAM instance holds the mirror's lock file.
+		const int held = open((mirror.git_dir.parent_path() / "lock").c_str(), O_RDWR | O_CREAT, 0600);
+		Check(held >= 0 && flock(held, LOCK_EX | LOCK_NB) == 0, "the other instance takes the lock");
+		f.BobCommit([&]() { WriteAll(f.other / "README.txt", "r3\n"); }, "r3");
+		const auto refused = uam::PullSvnGitMirror(f.Scope(), f.runner);
+		Check(!refused.ok && refused.error == "Another SVN mirror action is running for this repository; try again when it has finished.", "refused while held: " + refused.error);
+		close(held);
+		const auto pulled = uam::PullSvnGitMirror(f.Scope(), f.runner);
+		Check(pulled.ok && pulled.imported == std::vector<long long>{3}, "proceeds once released");
+		std::cout << "PASS: MirrorWaitsForAnotherInstance\n";
+	}
+
+	void MirrorAttachResumesAnInterruptedCheckout()
+	{
+		Fixture f;
+		bool stopped = false;
+		f.intercept = [&](const uam::SvnGitMirrorCommand& command) -> std::optional<std::pair<bool, std::string>>
+		{
+			if (stopped || command.git || command.args.front() != "checkout") return std::nullopt;
+			stopped = true;
+			std::vector<std::string> argv{"svn"};
+			argv.insert(argv.end(), command.args.begin(), command.args.end());
+			Check(Execute(argv, command.directory, SvnEnv()).ok, "the real checkout");
+			return std::pair<bool, std::string>{false, "svn: E200015: Caught signal"};
+		};
+		Check(!uam::OpenSvnGitMirror(f.Scope(), f.runner).ok && stopped, "the stopped attach fails");
+		f.intercept = nullptr;
+		const std::size_t before = f.log.size();
+		const auto mirror = Open(f);
+		Check(std::none_of(f.log.begin() + static_cast<std::ptrdiff_t>(before), f.log.end(), [](const std::string& line) { return line.starts_with("svn checkout "); }), "the partial checkout is completed, not fetched again");
+		Check(TreeFiles(f, mirror, mirror.start_commit) == SvnFiles(f, 2), "and the first commit is exact");
+		std::cout << "PASS: MirrorAttachResumesAnInterruptedCheckout\n";
+	}
 #endif
 }
 
@@ -474,16 +638,16 @@ int main(int argc, char** argv)
 		std::cout << "SKIP: the real-SVN mirror cases are POSIX only; Windows is a later slice\n";
 		return 0;
 #else
-		const bool tools = Available("svn") && Available("svnadmin") && Available("svnlook") && Available("git");
+		const bool tools = Available("svn") && Available("svnadmin") && Available("svnlook") && Available("svnmucc") && Available("git");
 		if (!tools)
 		{
 			const char* require = std::getenv("UAM_REQUIRE_SVN");
 			if (require != nullptr && std::string(require) == "1")
 			{
-				std::cerr << "FAIL: UAM_REQUIRE_SVN=1 but svn, svnadmin, svnlook or git is not installed\n";
+				std::cerr << "FAIL: UAM_REQUIRE_SVN=1 but svn, svnadmin, svnlook, svnmucc or git is not installed\n";
 				return 1;
 			}
-			std::cout << "SKIP: svn, svnadmin, svnlook or git is not installed\n";
+			std::cout << "SKIP: svn, svnadmin, svnlook, svnmucc or git is not installed\n";
 			return 77;
 		}
 		const std::vector<std::pair<std::string, void (*)()>> cases{
@@ -492,6 +656,12 @@ int main(int argc, char** argv)
 		    {"MirrorPullWhileChatRuns", MirrorPullWhileChatRuns},
 		    {"MirrorRepairsAStopAndRefusesARefMovedOutsideUam", MirrorRepairsAStopAndRefusesARefMovedOutsideUam},
 		    {"MirrorSecondWorkspaceStartsAtItsOwnRevision", MirrorSecondWorkspaceStartsAtItsOwnRevision},
+		    {"MirrorPullRetriesAnInterruptedUpdate", MirrorPullRetriesAnInterruptedUpdate},
+		    {"MirrorPullKeepsNonAsciiNames", MirrorPullKeepsNonAsciiNames},
+		    {"MirrorStagesBytesAsSvnHoldsThem", MirrorStagesBytesAsSvnHoldsThem},
+		    {"MirrorRecordsSurviveATornLineAndALostState", MirrorRecordsSurviveATornLineAndALostState},
+		    {"MirrorWaitsForAnotherInstance", MirrorWaitsForAnotherInstance},
+		    {"MirrorAttachResumesAnInterruptedCheckout", MirrorAttachResumesAnInterruptedCheckout},
 		};
 		for (const auto& [name, run] : cases)
 			if (only.empty() || only == name) run();

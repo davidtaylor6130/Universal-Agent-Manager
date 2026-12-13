@@ -20,10 +20,13 @@ namespace uam
 		std::filesystem::path directory;
 		std::vector<std::string> args;
 		std::vector<std::pair<std::string, std::string>> environment;
+		/// A checkout or update whose time grows with the tree: no time limit.
+		bool long_running = false;
 	};
 
-	/// Fills `output` with the command's standard output and returns true when it exited with 0. A failure's own lines
-	/// go only to the diagnostic log; the mirror words every message the person sees.
+	/// Returns true when the command exited with 0, with its standard output, unbounded, in `output`. On failure `output`
+	/// holds the tool's error text, which the mirror only matches against svn's error codes; the adapter logs it, and
+	/// the mirror words every message the person sees.
 	using SvnGitMirrorRunner = std::function<bool(const SvnGitMirrorCommand&, std::string& output)>;
 	/// Process-service adapter (RunSvn's environment, HardenedGitArgv), argv only.
 	SvnGitMirrorRunner CreateSvnGitMirrorRunner();
@@ -53,13 +56,15 @@ namespace uam
 		long long revision = 0;
 		/// Revisions this call imported, oldest first.
 		std::vector<long long> imported;
+		/// The path has `svn:externals`, which the mirror does not follow.
+		bool externals_skipped = false;
 	};
 
 	/// Creates the mirror for the checkout's repository (keyed by root URL and UUID) or attaches the checkout's path to an
 	/// existing one at the checkout's own revision, then rewrites the ignore rules. Calling it again refreshes and repairs.
 	SvnGitMirrorResult OpenSvnGitMirror(const SvnGitMirrorScope&, const SvnGitMirrorRunner&);
 	/// Explicit, one-way: imports the SVN revisions that changed the checkout's path since the last one checked, oldest
-	/// first, staging only the paths `svn update` reports. Writes nothing to SVN; only the bridge, the upstream ref, the
+	/// first, staging only the paths SVN's summary of each revision names. Writes nothing to SVN; only the bridge, the upstream ref, the
 	/// revision map, the state file and the ignore rules change.
 	SvnGitMirrorResult PullSvnGitMirror(const SvnGitMirrorScope&, const SvnGitMirrorRunner&);
 
