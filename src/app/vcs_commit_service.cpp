@@ -77,6 +77,7 @@ namespace uam
 		using vcs_command::CommandSucceeded;
 		using vcs_command::IsGitObjectId;
 		using vcs_command::kVcsCommandTimeoutMs;
+		using vcs_command::kVcsMergeTimeoutMs;
 		using vcs_command::RunCommand;
 		constexpr std::size_t kGitPorcelainStatusCodeWidth = 2;
 		constexpr std::size_t kGitPorcelainPathOffset = 3;
@@ -1341,6 +1342,7 @@ namespace uam
 			if (OutputCommandRaw(BuildGitCommandInDirectory(workspace, "status --porcelain=v1 -z --untracked-files=all"), &output, &error))
 			{
 				status.changed_files = ParseGitStatus(output);
+				status.merge_in_progress = OutputCommand(BuildGitCommandInDirectory(workspace, "rev-parse --quiet --verify MERGE_HEAD"), &output);
 				if (include_line_stats)
 				{
 					ApplyGitLineStats(git_root, status.changed_files);
@@ -1887,6 +1889,8 @@ namespace uam
 					                   "--untracked-files=all"}, &output, &status.error, true))
 						return;
 					status.changed_files = ParseGitStatus(output);
+					std::string merge_head;
+					status.merge_in_progress = RemoteOutput(context, git_root, {"git", "rev-parse", "--quiet", "--verify", "MERGE_HEAD"}, &merge_head);
 					if (include_line_stats)
 						ApplyRemoteGitLineStats(context, git_root, status.changed_files);
 					return;
@@ -2085,7 +2089,41 @@ namespace uam
 				return true;
 			}
 
-			VcsMergeResult Merge(const VcsCommandRunner& run, const std::string& branch) const override
+			VcsMergeResult Merge(const VcsCommandRunner& run, const VcsMergeRequest& request) const override
+			{
+				switch (request.kind)
+				{
+				case VcsMergeRequest::Kind::Merge: return MergeBranch(run, request.branch);
+				case VcsMergeRequest::Kind::Abort: return AbortMerge(run);
+				case VcsMergeRequest::Kind::Commit: return CommitMerge(run, request.message);
+				}
+				VcsMergeResult unknown;
+				unknown.error = "Git does not support this merge step.";
+				return unknown;
+			}
+
+		  private:
+			/// A stopped or timed-out merge step may leave Git mid-operation; say what to check rather than guess.
+			static constexpr std::string_view kMergeInterrupted = "The merge step was stopped before Git finished. The workspace may be half-merged or hold a stale .git/index.lock: check it, remove a stale lock, then use Abort merge (git merge --abort) before trying again.";
+
+			static std::vector<std::string> UnmergedFiles(const VcsCommandRunner& run)
+			{
+				std::vector<std::string> files;
+				// The same conflict listing the worktree port-back reports: unmerged paths, NUL-separated.
+				const ProcessExecutionResult unmerged = run({"diff", "--name-only", "--diff-filter=U", "-z"}, kVcsCommandTimeoutMs);
+				if (!CommandSucceeded(unmerged)) return files;
+				std::string_view rest = unmerged.output;
+				while (!rest.empty())
+				{
+					const std::size_t end = rest.find('\0');
+					if (end != 0) files.emplace_back(rest.substr(0, end));
+					if (end == std::string_view::npos) break;
+					rest.remove_prefix(end + 1);
+				}
+				return files;
+			}
+
+			static VcsMergeResult MergeBranch(const VcsCommandRunner& run, const std::string& branch)
 			{
 				VcsMergeResult merge;
 				const std::string name = uam::strings::Trim(branch);
@@ -2097,10 +2135,10 @@ namespace uam
 				const std::string current = uam::strings::Trim(head.output);
 				if (current == name) { merge.error = "Choose a branch other than the current one."; return merge; }
 				if (MergeInProgress(run)) { merge.error = "A merge is already in progress. Resolve and commit it, or abort it, first."; return merge; }
-				// Untracked files do not block: Git itself refuses a merge that would overwrite one.
-				const ProcessExecutionResult status = run({"status", "--porcelain=v1", "--untracked-files=no", "--ignore-submodules=all"}, kVcsCommandTimeoutMs);
+				// Untracked files do not block: Git itself refuses a merge that would overwrite one. Modified submodules do.
+				const ProcessExecutionResult status = run({"status", "--porcelain=v1", "--untracked-files=no", "--ignore-submodules=none"}, kVcsCommandTimeoutMs);
 				if (!CommandSucceeded(status)) { merge.error = CommandOutputAndErrorOr(status, "Could not read the workspace status."); return merge; }
-				if (!uam::strings::Trim(status.output).empty()) { merge.error = "Commit or discard the uncommitted changes before merging."; return merge; }
+				if (!uam::strings::Trim(status.output).empty()) { merge.error = "Commit or discard the uncommitted changes (including changed submodules) before merging."; return merge; }
 				const std::string ref = "refs/heads/" + name;
 				if (!CommandSucceeded(run({"rev-parse", "--verify", "--quiet", ref + "^{commit}"}, kVcsCommandTimeoutMs)))
 				{
@@ -2108,28 +2146,16 @@ namespace uam
 					return merge;
 				}
 				// The full ref cannot resolve to a same-named tag; the message names the branch as Git's own would.
-				const ProcessExecutionResult merged = run({"merge", "--no-ff", "--no-edit", "-m", "Merge branch '" + name + "' into " + current, ref}, kVcsCommandTimeoutMs);
+				const ProcessExecutionResult merged = run({"merge", "--no-ff", "--no-edit", "-m", "Merge branch '" + name + "' into " + current, ref}, kVcsMergeTimeoutMs);
 				merge.output = CommandOutputAndError(merged);
-				if (merged.canceled) { merge.error = "Canceled."; return merge; }
+				if (merged.canceled || merged.timed_out) { merge.error = std::string(kMergeInterrupted); return merge; }
 				if (CommandSucceeded(merged))
 				{
 					merge.ok = true;
 					merge.revision = uam::strings::Trim(run({"rev-parse", "--short", "HEAD"}, kVcsCommandTimeoutMs).output);
 					return merge;
 				}
-				// The same conflict listing the worktree port-back reports: unmerged paths, NUL-separated.
-				const ProcessExecutionResult unmerged = run({"diff", "--name-only", "--diff-filter=U", "-z"}, kVcsCommandTimeoutMs);
-				if (CommandSucceeded(unmerged))
-				{
-					std::string_view rest = unmerged.output;
-					while (!rest.empty())
-					{
-						const std::size_t end = rest.find('\0');
-						if (end != 0) merge.conflicted_files.emplace_back(rest.substr(0, end));
-						if (end == std::string_view::npos) break;
-						rest.remove_prefix(end + 1);
-					}
-				}
+				merge.conflicted_files = UnmergedFiles(run);
 				if (!merge.conflicted_files.empty() && MergeInProgress(run))
 				{
 					merge.ok = true;
@@ -2141,18 +2167,37 @@ namespace uam
 				return merge;
 			}
 
-			VcsMergeResult AbortMerge(const VcsCommandRunner& run) const override
+			static VcsMergeResult AbortMerge(const VcsCommandRunner& run)
 			{
 				VcsMergeResult aborted;
 				if (!MergeInProgress(run)) { aborted.error = "There is no merge in progress to abort."; return aborted; }
-				const ProcessExecutionResult result = run({"merge", "--abort"}, kVcsCommandTimeoutMs);
+				const ProcessExecutionResult result = run({"merge", "--abort"}, kVcsMergeTimeoutMs);
 				aborted.output = CommandOutputAndError(result);
+				if (result.canceled || result.timed_out) { aborted.error = std::string(kMergeInterrupted); return aborted; }
 				if (!CommandSucceeded(result)) { aborted.error = aborted.output.empty() ? "The merge could not be aborted." : aborted.output; return aborted; }
 				aborted.ok = true;
 				return aborted;
 			}
 
-		  private:
+			/// Git refuses a commit of selected paths mid-merge, so a merge is committed whole: every tracked change, staged or not.
+			static VcsMergeResult CommitMerge(const VcsCommandRunner& run, const std::string& message)
+			{
+				VcsMergeResult committed;
+				if (!MergeInProgress(run)) { committed.error = "There is no merge in progress to commit."; return committed; }
+				if (!UnmergedFiles(run).empty()) { committed.error = "Resolve every conflicted file and stage it (git add) before committing the merge."; return committed; }
+				const std::string text = uam::strings::Trim(message);
+				std::vector<std::string> args = {"commit", "--all"};
+				if (text.empty()) args.push_back("--no-edit");
+				else args.insert(args.end(), {"-m", text});
+				const ProcessExecutionResult result = run(args, kVcsMergeTimeoutMs);
+				committed.output = CommandOutputAndError(result);
+				if (result.canceled || result.timed_out) { committed.error = std::string(kMergeInterrupted); return committed; }
+				if (!CommandSucceeded(result)) { committed.error = committed.output.empty() ? "The merge could not be committed." : committed.output; return committed; }
+				committed.ok = true;
+				committed.revision = uam::strings::Trim(run({"rev-parse", "--short", "HEAD"}, kVcsCommandTimeoutMs).output);
+				return committed;
+			}
+
 			static bool MergeInProgress(const VcsCommandRunner& run)
 			{
 				return CommandSucceeded(run({"rev-parse", "--quiet", "--verify", "MERGE_HEAD"}, kVcsCommandTimeoutMs));
@@ -2510,18 +2555,11 @@ namespace uam
 		return reply;
 	}
 
-	VcsMergeResult VcsProvider::Merge(const VcsCommandRunner&, const std::string&) const
+	VcsMergeResult VcsProvider::Merge(const VcsCommandRunner&, const VcsMergeRequest&) const
 	{
 		VcsMergeResult merge;
 		merge.error = std::string(Declaration().display_name) + " merge is not available here yet.";
 		return merge;
-	}
-
-	VcsMergeResult VcsProvider::AbortMerge(const VcsCommandRunner&) const
-	{
-		VcsMergeResult aborted;
-		aborted.error = std::string(Declaration().display_name) + " merge is not available here yet.";
-		return aborted;
 	}
 
 	namespace
@@ -2619,6 +2657,41 @@ namespace uam
 		return false;
 	}
 
+	bool VcsWorkspacesOverlap(const AppState& app, const ChatSession& chat, const std::filesystem::path& left, const std::filesystem::path& right)
+	{
+		bool case_insensitive = false;
+		if (uam::paths::IsControllerLocalWorkspace(chat))
+		{
+#if defined(_WIN32) || defined(__APPLE__)
+			case_insensitive = true;
+#endif
+		}
+		else if (const ExecutionHost* host = uam::execution_hosts::Find(app.settings.execution_hosts, chat.execution_host_id))
+			case_insensitive = uam::strings::TrimmedEqualsIgnoreCase(host->platform, "windows");
+		return uam::paths::DirectoriesOverlap(uam::paths::Utf8PathString(left), uam::paths::Utf8PathString(right), case_insensitive);
+	}
+
+	std::string VcsFenceWorkingCopySharers(const AppState& app, const ChatSession& chat, const std::filesystem::path& workspace, const std::string_view action, std::vector<std::string>& fenced)
+	{
+		const bool local = uam::paths::IsControllerLocalWorkspace(chat);
+		fenced = {chat.id};
+		for (const ChatSession& other : app.chats)
+		{
+			if (other.id == chat.id || uam::paths::IsControllerLocalWorkspace(other) != local || (!local && other.execution_host_id != chat.execution_host_id)) continue;
+			if (!VcsWorkspacesOverlap(app, chat, workspace, uam::paths::ResolveWorkspaceRootPath(app, other)))
+			{
+				const std::filesystem::path other_source = uam::paths::LocalIsolationSourcePath(other);
+				if (!other_source.empty() && VcsWorkspacesOverlap(app, chat, workspace, other_source) && app.git_port_requests.contains(other.id))
+					return "Another chat is porting changes into this working copy. Try again shortly.";
+				continue;
+			}
+			if (VcsChatRuntimeBusy(app, other.id)) return "Another chat is working in this working copy; stop it before " + std::string(action) + ".";
+			if (app.worktree_operation_chat_ids.contains(other.id)) return "Another chat sharing this working copy is busy; try again shortly.";
+			fenced.push_back(other.id);
+		}
+		return {};
+	}
+
 	std::string VcsMergeRefusal(const AppState& app, const ChatSession& chat, const VcsType type)
 	{
 		if (chat.imported_read_only) return "This chat's workspace is read-only.";
@@ -2626,22 +2699,27 @@ namespace uam
 		return MergeGateError(VcsProviderFor(type), app, chat);
 	}
 
-	VcsMergeResult VcsCommitService::Merge(const AppState& app, const ChatSession& chat, const VcsType type, const std::string& branch, const std::stop_token stop) const
+	VcsMergeResult VcsCommitService::RunMerge(const AppState& app, const ChatSession& chat, const VcsType type, const VcsMergeRequest& request, const std::stop_token stop) const
 	{
 		const VcsProvider& provider = VcsProviderFor(type);
 		VcsMergeResult gated;
 		gated.error = MergeGateError(provider, app, chat);
 		if (!gated.error.empty()) return gated;
-		return WithGitWorkspaceRunner(app, chat, stop, [&](const VcsCommandRunner& run) { return provider.Merge(run, branch); });
+		return WithGitWorkspaceRunner(app, chat, stop, [&](const VcsCommandRunner& run) { return provider.Merge(run, request); });
+	}
+
+	VcsMergeResult VcsCommitService::Merge(const AppState& app, const ChatSession& chat, const VcsType type, const std::string& branch, const std::stop_token stop) const
+	{
+		VcsMergeRequest request;
+		request.branch = branch;
+		return RunMerge(app, chat, type, request, stop);
 	}
 
 	VcsMergeResult VcsCommitService::AbortMerge(const AppState& app, const ChatSession& chat, const VcsType type, const std::stop_token stop) const
 	{
-		const VcsProvider& provider = VcsProviderFor(type);
-		VcsMergeResult gated;
-		gated.error = MergeGateError(provider, app, chat);
-		if (!gated.error.empty()) return gated;
-		return WithGitWorkspaceRunner(app, chat, stop, [&](const VcsCommandRunner& run) { return provider.AbortMerge(run); });
+		VcsMergeRequest request;
+		request.kind = VcsMergeRequest::Kind::Abort;
+		return RunMerge(app, chat, type, request, stop);
 	}
 
 	VcsHistoryPage VcsCommitService::History(const AppState& app, const ChatSession& chat, const VcsType type, const VcsHistoryRequest& request, const std::stop_token stop) const

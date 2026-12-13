@@ -85,6 +85,7 @@ import type {
   VcsOriginView,
   VcsUpdateResult,
   VcsMergeResult,
+  VcsMergeBridgeRequest,
   VcsResolveChoice,
   VcsResolveResult,
   VcsType,
@@ -1715,11 +1716,11 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
         : { ok: true, conflicts: false, revision: '', output: '', warnings: [], error: '' }
     },
 
-    mergeVcsBranch: async (id: string, vcsType: VcsType, request: { branch: string } | { abort: true }): Promise<VcsMergeResult> => {
+    mergeVcsBranch: async (id: string, vcsType: VcsType, request: VcsMergeBridgeRequest): Promise<VcsMergeResult> => {
       const abort = 'abort' in request
       if (!isCefContext()) return { ok: true, conflicts: false, conflictedFiles: [], revision: abort ? '' : 'abc1234', output: '', error: '' }
       const response = await sendToCEF({ action: 'mergeVcsBranch', payload: { chatId: id, vcsType, ...request } }, false)
-      if (!response.ok) return { ok: false, conflicts: false, conflictedFiles: [], revision: '', output: '', error: response.error || (abort ? 'Failed to abort the merge.' : 'Failed to merge the branch.') }
+      if (!response.ok) return { ok: false, conflicts: false, conflictedFiles: [], revision: '', output: '', error: response.error || (abort ? 'Failed to abort the merge.' : 'commit' in request ? 'Failed to commit the merge.' : 'Failed to merge the branch.') }
       const data = cefPayloadOrRawResponse(response)
       if (!isRecord(data)) return { ok: true, conflicts: false, conflictedFiles: [], revision: '', output: '', error: '' }
       return {

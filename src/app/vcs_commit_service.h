@@ -53,6 +53,8 @@ namespace uam
 		std::string error;
 		/// The chat comparison has no usable baseline: Retry cannot help, unlike any other read failure in `error`.
 		bool baseline_unavailable = false;
+		/// Git: a merge is in progress (MERGE_HEAD exists), even once every conflict is staged, until it is committed or aborted.
+		bool merge_in_progress = false;
 		/// SVN: unversioned files svn left beside a conflict (`.mine`, `.rN`, `.prej`), in status spelling. They are left
 		/// out of `changed_files` and a commit refuses them.
 		std::vector<std::string> conflict_leftovers;
@@ -176,6 +178,23 @@ namespace uam
 		std::string error;
 	};
 
+	/// <summary>One branch merge operation in the chat's workspace.</summary>
+	struct VcsMergeRequest
+	{
+		enum class Kind
+		{
+			/// Merge `branch` into the current branch.
+			Merge,
+			/// Abandon the merge in progress.
+			Abort,
+			/// Commit the merge in progress as a whole, with `message` or the system's own merge message when empty.
+			Commit,
+		};
+		Kind kind = Kind::Merge;
+		std::string branch;
+		std::string message;
+	};
+
 	struct VcsMergeResult
 	{
 		bool ok = false;
@@ -183,7 +202,7 @@ namespace uam
 		bool conflicts = false;
 		/// Workspace-relative paths left conflicted, when `conflicts` is set.
 		std::vector<std::string> conflicted_files;
-		/// The merge commit after a clean merge.
+		/// The merge commit after a clean merge or a committed one.
 		std::string revision;
 		std::string output;
 		std::string error;
@@ -205,6 +224,12 @@ namespace uam
 	/// <summary>Why a merge, or aborting one, may not start for the live chat now; empty when it may. Checked against live state
 	/// before the work is queued, because the worker only sees a snapshot.</summary>
 	std::string VcsMergeRefusal(const AppState& app, const ChatSession& chat, VcsType type);
+	/// <summary>Whether two workspace folders are or contain one another, with the chat's host's case rule.</summary>
+	bool VcsWorkspacesOverlap(const AppState& app, const ChatSession& chat, const std::filesystem::path& left, const std::filesystem::path& right);
+	/// <summary>The chat and every other chat whose workspace is or overlaps `workspace`, the working copy an operation
+	/// rewrites files in, go into `fenced`; returns a refusal when one of them is working or already inside another
+	/// operation, or a chat isolated in a snapshot of it is porting back. `action` completes "stop it before …".</summary>
+	std::string VcsFenceWorkingCopySharers(const AppState& app, const ChatSession& chat, const std::filesystem::path& workspace, std::string_view action, std::vector<std::string>& fenced);
 
 	class VcsCommitService
 	{
@@ -227,6 +252,8 @@ namespace uam
 		VcsMergeResult Merge(const AppState& app, const ChatSession& chat, VcsType type, const std::string& branch, std::stop_token stop = {}) const;
 		/// <summary>Abandons the merge in progress, restoring the workspace to its state before the merge.</summary>
 		VcsMergeResult AbortMerge(const AppState& app, const ChatSession& chat, VcsType type, std::stop_token stop = {}) const;
+		/// <summary>Runs one merge operation; Merge and AbortMerge are its two common forms.</summary>
+		VcsMergeResult RunMerge(const AppState& app, const ChatSession& chat, VcsType type, const VcsMergeRequest& request, std::stop_token stop = {}) const;
 		/// <summary>Compares the workspace's branch or tag with the path it was copied from; see VcsOriginRequest.</summary>
 		VcsOriginReply Origin(const AppState& app, const ChatSession& chat, VcsType type, const VcsOriginRequest& request, std::stop_token stop = {}) const;
 		VcsCommitMessageSuggestion GenerateMessage(const AppState& app, const ChatSession& chat, VcsType type, const std::vector<std::string>& files) const;

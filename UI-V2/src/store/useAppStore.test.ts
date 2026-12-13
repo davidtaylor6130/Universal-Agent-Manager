@@ -7793,6 +7793,9 @@ describe('useAppStore Gemini CLI slice', () => {
     const aborted = await useAppStore.getState().mergeVcsBranch('chat-1', 'git', { abort: true })
     expect(requests.at(-1)).toEqual({ action: 'mergeVcsBranch', payload: { chatId: 'chat-1', vcsType: 'git', abort: true } })
     expect(aborted).toMatchObject({ ok: false, error: 'There is no merge in progress to abort.' })
+
+    await useAppStore.getState().mergeVcsBranch('chat-1', 'git', { commit: true, message: 'Merge feature' })
+    expect(requests.at(-1)).toEqual({ action: 'mergeVcsBranch', payload: { chatId: 'chat-1', vcsType: 'git', commit: true, message: 'Merge feature' } })
   })
 
   it('rejects failed VCS file diff responses instead of rendering the error as a diff', async () => {

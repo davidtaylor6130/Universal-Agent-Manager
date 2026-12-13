@@ -1549,6 +1549,7 @@ export function sanitizeVcsCommitStatus(value: unknown): VcsCommitStatus | null 
       : [],
     lineStatsReady: typeof value.lineStatsReady === 'boolean' ? value.lineStatsReady : true,
     baselineUnavailable: value.baselineUnavailable === true,
+    mergeInProgress: value.mergeInProgress === true,
     capabilities: Array.isArray(value.capabilities) ? value.capabilities.filter((capability): capability is string => typeof capability === 'string') : [],
     localSnapshot: sanitizeVcsLocalSnapshot(value.localSnapshot),
     warning: stringOr(value.warning),

@@ -14,6 +14,11 @@ namespace
 		return uam::strings::Trim(PlatformServicesFactory::Instance().process_service.ExecuteCommand("git -C " + ShellQuoteForTest(uam::paths::Utf8PathString(repo)) + " " + args, 120000).output);
 	}
 
+	bool FileWrite(const fs::path& path, const std::string& text)
+	{
+		return uam::io::WriteTextFile(path, text);
+	}
+
 	std::string FileText(const fs::path& path)
 	{
 		std::string text;
@@ -124,8 +129,16 @@ UAM_TEST(GitMergeConflictListsFilesAndAborts)
 	// A second merge is refused while this one is in progress.
 	UAM_ASSERT(!uam::VcsCommitService().Merge(fixture.app, fixture.chat, uam::VcsType::Git, "feature").ok);
 
+	// Staging the conflicted file does not end the merge: status still reports it, so the panel keeps Abort and Commit merge.
+	UAM_ASSERT(RunGitForTest(fixture.repo, "add -- shared.txt"));
+	const uam::VcsCommitStatus staged = uam::VcsCommitService().Status(fixture.app, fixture.chat, uam::VcsType::Git);
+	UAM_ASSERT(staged.error.empty());
+	UAM_ASSERT(staged.merge_in_progress);
+	UAM_ASSERT(RunGitForTest(fixture.repo, "reset -q -- shared.txt"));
+
 	const uam::VcsMergeResult aborted = uam::VcsCommitService().AbortMerge(fixture.app, fixture.chat, uam::VcsType::Git);
 	UAM_ASSERT(aborted.ok);
+	UAM_ASSERT(!uam::VcsCommitService().Status(fixture.app, fixture.chat, uam::VcsType::Git).merge_in_progress);
 	UAM_ASSERT(!RunGitForTest(fixture.repo, "rev-parse --quiet --verify MERGE_HEAD"));
 	UAM_ASSERT_EQ(GitOutput(fixture.repo, "rev-parse HEAD"), main_before);
 	UAM_ASSERT_EQ(FileText(fixture.repo / "shared.txt"), std::string("main\n"));
@@ -154,4 +167,103 @@ UAM_TEST(GitMergeRefusedWhileAgentRuns)
 	fixture.chat.imported_read_only = false;
 	fixture.app.settings.git_enabled = false;
 	UAM_ASSERT(!uam::VcsMergeRefusal(fixture.app, fixture.chat, uam::VcsType::Git).empty());
+}
+
+UAM_TEST(GitMergeCommitCommitsTheResolvedMergeWhole)
+{
+	if (!GitAvailableForTests()) return;
+	MergeRepo fixture;
+	UAM_ASSERT(FileWrite(fixture.repo / "shared.txt", "main\n"));
+	UAM_ASSERT(RunGitForTest(fixture.repo, "commit -am main"));
+	const std::string main_before = GitOutput(fixture.repo, "rev-parse HEAD");
+	const std::string feature = GitOutput(fixture.repo, "rev-parse feature");
+	UAM_ASSERT(uam::VcsCommitService().Merge(fixture.app, fixture.chat, uam::VcsType::Git, "feature").conflicts);
+
+	uam::VcsMergeRequest commit;
+	commit.kind = uam::VcsMergeRequest::Kind::Commit;
+	// Unresolved conflicts are refused before git commit runs.
+	UAM_ASSERT(!uam::VcsCommitService().RunMerge(fixture.app, fixture.chat, uam::VcsType::Git, commit).ok);
+	UAM_ASSERT_EQ(GitOutput(fixture.repo, "rev-parse HEAD"), main_before);
+
+	// The resolution is edited and staged; the commit takes every tracked change, staged or not, as Git requires mid-merge.
+	UAM_ASSERT(FileWrite(fixture.repo / "shared.txt", "resolved\n"));
+	UAM_ASSERT(RunGitForTest(fixture.repo, "add -- shared.txt"));
+	const uam::VcsMergeResult committed = uam::VcsCommitService().RunMerge(fixture.app, fixture.chat, uam::VcsType::Git, commit);
+	UAM_ASSERT(committed.ok);
+	UAM_ASSERT(!committed.revision.empty());
+	UAM_ASSERT_EQ(GitOutput(fixture.repo, "rev-parse HEAD^1"), main_before);
+	UAM_ASSERT_EQ(GitOutput(fixture.repo, "rev-parse HEAD^2"), feature);
+	UAM_ASSERT_EQ(GitOutput(fixture.repo, "log -1 --format=%s"), std::string("Merge branch 'feature' into main"));
+	UAM_ASSERT(!RunGitForTest(fixture.repo, "rev-parse --quiet --verify MERGE_HEAD"));
+	// Nothing left to commit.
+	UAM_ASSERT(!uam::VcsCommitService().RunMerge(fixture.app, fixture.chat, uam::VcsType::Git, commit).ok);
+}
+
+UAM_TEST(GitMergeRefusedWithAModifiedSubmodule)
+{
+	if (!GitAvailableForTests()) return;
+	MergeRepo fixture;
+	const fs::path module = fixture.temp.root / "module";
+	fs::create_directories(module);
+	UAM_ASSERT(RunTestCommand("git init " + ShellQuoteForTest(uam::paths::Utf8PathString(module))));
+	UAM_ASSERT(RunGitForTest(module, "config user.email uam@example.test"));
+	UAM_ASSERT(RunGitForTest(module, "config user.name UAM"));
+	UAM_ASSERT(FileWrite(module / "lib.txt", "v1\n"));
+	UAM_ASSERT(RunGitForTest(module, "add -- lib.txt"));
+	UAM_ASSERT(RunGitForTest(module, "commit -m lib"));
+	UAM_ASSERT(RunGitForTest(fixture.repo, "-c protocol.file.allow=always submodule add -q " + ShellQuoteForTest(uam::paths::Utf8PathString(module)) + " module"));
+	UAM_ASSERT(RunGitForTest(fixture.repo, "commit -qm submodule"));
+	const std::string main_before = GitOutput(fixture.repo, "rev-parse HEAD");
+	// A change inside the submodule's checkout is an uncommitted change of the workspace.
+	UAM_ASSERT(FileWrite(fixture.repo / "module" / "lib.txt", "edited\n"));
+
+	const uam::VcsMergeResult refused = uam::VcsCommitService().Merge(fixture.app, fixture.chat, uam::VcsType::Git, "feature");
+	UAM_ASSERT(!refused.ok);
+	UAM_ASSERT(refused.error.find("submodule") != std::string::npos);
+	UAM_ASSERT_EQ(GitOutput(fixture.repo, "rev-parse HEAD"), main_before);
+}
+
+UAM_TEST(GitMergeRefusedWhileTheChatsTerminalRuns)
+{
+	if (!GitAvailableForTests()) return;
+	MergeRepo fixture;
+	std::unique_ptr<uam::CliTerminalState> terminal = std::make_unique<uam::CliTerminalState>();
+	terminal->frontend_chat_id = fixture.chat.id;
+	terminal->running = true;
+	fixture.app.cli_terminals.push_back(std::move(terminal));
+	UAM_ASSERT(uam::VcsMergeRefusal(fixture.app, fixture.chat, uam::VcsType::Git).find("Stop the chat's agent") != std::string::npos);
+	fixture.app.cli_terminals.back()->running = false;
+	UAM_ASSERT(uam::VcsMergeRefusal(fixture.app, fixture.chat, uam::VcsType::Git).empty());
+}
+
+UAM_TEST(GitMergeFencesChatsSharingTheWorkingCopy)
+{
+	if (!GitAvailableForTests()) return;
+	MergeRepo fixture;
+	ChatSession sharer;
+	sharer.id = "sharer-chat";
+	sharer.workspace_directory = fixture.chat.workspace_directory;
+	ChatSession elsewhere;
+	elsewhere.id = "elsewhere-chat";
+	elsewhere.workspace_directory = uam::paths::Utf8PathString(fixture.temp.root / "other");
+	fixture.app.chats = {fixture.chat, sharer, elsewhere};
+	const fs::path workspace = fixture.repo;
+
+	// An idle chat in the same working copy is fenced with the merging chat for the whole merge; an unrelated one is not.
+	std::vector<std::string> fenced;
+	UAM_ASSERT(uam::VcsFenceWorkingCopySharers(fixture.app, fixture.chat, workspace, "merging", fenced).empty());
+	UAM_ASSERT((fenced == std::vector<std::string>{fixture.chat.id, sharer.id}));
+
+	// A sharer that is working refuses the merge, naming the step.
+	std::unique_ptr<uam::AcpSessionState> session = std::make_unique<uam::AcpSessionState>();
+	session->chat_id = sharer.id;
+	session->running = true;
+	session->processing = true;
+	fixture.app.acp_sessions.push_back(std::move(session));
+	UAM_ASSERT_EQ(uam::VcsFenceWorkingCopySharers(fixture.app, fixture.chat, workspace, "merging", fenced), std::string("Another chat is working in this working copy; stop it before merging."));
+
+	// A sharer already inside another operation refuses it too.
+	fixture.app.acp_sessions.clear();
+	fixture.app.worktree_operation_chat_ids.insert(sharer.id);
+	UAM_ASSERT(!uam::VcsFenceWorkingCopySharers(fixture.app, fixture.chat, workspace, "merging", fenced).empty());
 }

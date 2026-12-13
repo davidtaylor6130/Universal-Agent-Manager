@@ -53,6 +53,13 @@ const GIT_UNMERGED = new Set(['DD', 'AU', 'UD', 'UA', 'DU', 'AA', 'UU'])
 /** The branch merge dialog: choosing a branch to merge into the current one, or confirming an abort of the merge in progress. */
 type MergeDialog = { chatId: string; mode: 'merge' | 'abort'; branches: string[]; loading: boolean; branch: string; busy: boolean; error: string }
 
+/** A row that must be resolved before it can be committed: an SVN conflict, or a path a Git merge left unmerged. */
+function rowConflict(vcsType: VcsType, status: string): { content: boolean; tree: boolean } | null {
+  return vcsType === 'git' ? (GIT_UNMERGED.has(status.trim()) ? { content: true, tree: false } : null) : svnConflict(vcsType, status)
+}
+
+const GIT_CONFLICT_TOOLTIP = 'Git could not merge this file. Resolve the conflict and stage it (git add), then commit the merge, or abort the merge.'
+
 const CONFLICT_TOOLTIP = 'SVN could not merge the update into your changes here. Resolve the conflict before committing; the copies SVN left beside it (.mine, .rN, .prej) are hidden and cannot be committed.'
 
 type ConflictKind = 'text' | 'property' | 'tree'
@@ -238,7 +245,7 @@ export function VcsCommitPanel() {
     const effective = next ?? emptyStatus(session?.workspaceDirectory ?? '')
     setStatus(effective)
     setSelectedVcsType(effective.activeVcsType)
-    setSelectedFiles((current) => current.filter((file) => effective.changedFiles.some((changed) => changed.path === file && !svnConflict(effective.activeVcsType, changed.status))))
+    setSelectedFiles((current) => current.filter((file) => effective.changedFiles.some((changed) => changed.path === file && !rowConflict(effective.activeVcsType, changed.status))))
     if (!includeLineStats && effective.available && effective.changedFiles.length > 0 && !effective.lineStatsReady) {
       const detailed = await getVcsCommitStatus(activeSessionId, effective.activeVcsType, {
         includeLineStats: true,
@@ -262,7 +269,7 @@ export function VcsCommitPanel() {
   const generateDisabled = !systemEnabled || generating || !status.available || selectedFiles.length === 0
   const selectedFileSet = useMemo(() => new Set(selectedFiles), [selectedFiles])
   // A conflicted path cannot be committed until it is resolved, so it is never selected.
-  const selectableFiles = useMemo(() => status.changedFiles.filter((file) => !svnConflict(status.activeVcsType, file.status)), [status.changedFiles, status.activeVcsType])
+  const selectableFiles = useMemo(() => status.changedFiles.filter((file) => !rowConflict(status.activeVcsType, file.status)), [status.changedFiles, status.activeVcsType])
   const allSelected = selectableFiles.length > 0 && selectableFiles.every((file) => selectedFileSet.has(file.path))
   const lineStatsReady = status.lineStatsReady !== false
   const maxChange = Math.max(1, ...status.changedFiles.map((file) => file.additions + file.deletions))
@@ -348,8 +355,9 @@ export function VcsCommitPanel() {
   const resolveAvailable = systemEnabled && capabilities.includes('resolve')
   // A local snapshot's hidden copy has no branches of its source to merge; native refuses it too.
   const mergeAvailable = systemEnabled && !snapshot && capabilities.includes('merge')
-  // A merge that stopped on conflicts leaves unmerged rows until they are resolved and committed, or the merge is aborted.
-  const mergeConflicted = mergeAvailable && status.activeVcsType === 'git' && status.changedFiles.some((file) => GIT_UNMERGED.has(file.status.trim()))
+  // A merge stays in progress after its conflicts are staged, until it is committed whole or aborted.
+  const mergeInProgress = mergeAvailable && status.activeVcsType === 'git' && status.mergeInProgress === true
+  const unmergedCount = status.changedFiles.filter((file) => rowConflict(status.activeVcsType, file.status)).length
   const currentBranch = status.activeVcsType === 'git' ? status.branchOrRevision : ''
 
   /** Shows an update's progress and outcome while its chat stays selected; switching away and back picks it up again. */
@@ -461,6 +469,35 @@ export function VcsCommitPanel() {
     await refresh(selectedVcsType, true)
   }
 
+  /** Commits the merge in progress whole, with the summary and description when given, else Git's own merge message. */
+  const commitMerge = async () => {
+    if (!activeSessionId || committing || unmergedCount > 0) return
+    const sourceSessionId = activeSessionId
+    const request = ++latestCommitRequestRef.current
+    const draftRevision = draftRevisionRef.current
+    setCommitting(true)
+    setNotice('')
+    setNoticeLines([])
+    const result = await mergeVcsBranch(sourceSessionId, 'git', { commit: true, message: title.trim() ? commitMessage : '' })
+    if (latestCommitRequestRef.current !== request || useAppStore.getState().activeSessionId !== sourceSessionId) return
+    setCommitting(false)
+    setCommitOutput(result.output)
+    if (!result.ok) {
+      setNoticeTone('error')
+      setNotice(result.error || 'Failed to commit the merge.')
+      return
+    }
+    if (draftRevisionRef.current === draftRevision) {
+      draftRevisionRef.current += 1
+      setTitle('')
+      setDescription('')
+    }
+    setNoticeTone('success')
+    setNotice(`Merge committed${result.revision ? ` as ${result.revision}` : ''}. Nothing was pushed.`)
+    setHistoryEpoch((epoch) => epoch + 1)
+    await refresh(selectedVcsType, true)
+  }
+
   const shownTone = notice ? noticeTone : status.error ? 'error' : 'warning'
 
   return (
@@ -546,9 +583,9 @@ export function VcsCommitPanel() {
               {updating ? 'Updating…' : snapshotSvn ? 'Update SVN' : 'Update'}
             </Button>}
             {updateAvailable && updating && <Button size="sm" variant="ghost" onClick={() => cancelVcsRequest(updateRequestIdRef.current)}>Stop</Button>}
-            {mergeAvailable && (mergeConflicted
-              ? <Button size="sm" variant="secondary" disabled={committing || Boolean(merge)} leadingIcon={<Undo2 size={14} />} onClick={() => openMerge('abort')}>Abort merge</Button>
-              : <Button size="sm" variant="secondary" disabled={committing || loading || Boolean(merge) || !currentBranch} leadingIcon={<GitMerge size={14} />} onClick={() => openMerge('merge')}>Merge</Button>)}
+            {mergeAvailable && (mergeInProgress
+              ? <Button size="sm" variant="secondary" disabled={committing || updating || Boolean(merge)} leadingIcon={<Undo2 size={14} />} onClick={() => openMerge('abort')}>Abort merge</Button>
+              : <Button size="sm" variant="secondary" disabled={committing || updating || loading || Boolean(merge) || !currentBranch} leadingIcon={<GitMerge size={14} />} onClick={() => openMerge('merge')}>Merge</Button>)}
           </div>
           {snapshot && <p className="mb-2 text-xs" style={{ color: 'var(--text-3)' }}>
             {snapshotSvn
@@ -580,7 +617,7 @@ export function VcsCommitPanel() {
             <div className="px-3 py-6 text-center text-xs" style={{ color: 'var(--text-3)' }}>No changed files.</div>
           ) : status.changedFiles.map((file) => {
             const selected = selectedFileSet.has(file.path)
-            const conflict = svnConflict(status.activeVcsType, file.status)
+            const conflict = rowConflict(status.activeVcsType, file.status)
             const row = (
                 <RowButton
                   type="button"
@@ -627,7 +664,7 @@ export function VcsCommitPanel() {
                 >
                   {selected ? <CheckCircle2 size={15} aria-hidden style={{ color: 'var(--accent)' }} /> : <Circle size={15} aria-hidden style={{ color: 'var(--text-3)' }} />}
                 </button>
-                {conflict ? <Tooltip label={CONFLICT_TOOLTIP}>{row}</Tooltip> : row}
+                {conflict ? <Tooltip label={status.activeVcsType === 'git' ? GIT_CONFLICT_TOOLTIP : CONFLICT_TOOLTIP}>{row}</Tooltip> : row}
                 {conflict && resolveAvailable && activeSessionId && (
                   <ConflictActions
                     file={file}
@@ -666,9 +703,15 @@ export function VcsCommitPanel() {
             value={description}
             onChange={(event) => { draftRevisionRef.current += 1; setDescription(event.target.value) }}
           />
-          <Button variant="primary" block disabled={commitDisabled} leadingIcon={committing ? <LoaderCircle size={15} className="animate-spin motion-reduce:animate-none" /> : <GitCommitHorizontal size={15} />} onClick={() => { void commit() }}>
+          {mergeInProgress ? <>
+            {/* Git refuses a commit of selected files mid-merge, so the merge is committed whole. */}
+            {unmergedCount > 0 && <p className="mb-2 text-xs" style={{ color: 'var(--text-3)' }}>Resolve and stage {unmergedCount} conflicted file{unmergedCount === 1 ? '' : 's'} before committing the merge.</p>}
+            <Button variant="primary" block disabled={committing || updating || unmergedCount > 0 || Boolean(merge)} leadingIcon={committing ? <LoaderCircle size={15} className="animate-spin motion-reduce:animate-none" /> : <GitMerge size={15} />} onClick={() => { void commitMerge() }}>
+              {committing ? 'Committing…' : 'Commit merge'}
+            </Button>
+          </> : <Button variant="primary" block disabled={commitDisabled} leadingIcon={committing ? <LoaderCircle size={15} className="animate-spin motion-reduce:animate-none" /> : <GitCommitHorizontal size={15} />} onClick={() => { void commit() }}>
             {committing ? 'Committing…' : `Commit ${selectedFiles.length} file${selectedFiles.length === 1 ? '' : 's'}`}
-          </Button>
+          </Button>}
         </div>
       </div>}
       {(() => { const diffOpen = Boolean(scope === 'workspace' && diffSelection && diffSelection.chatId === activeSessionId && diffSelection.workspaceDirectory === session?.workspaceDirectory && diffSelection.workspaceWorktreeDirectory === session?.workspaceWorktreeDirectory && diffSelection.executionHostId === session?.executionHostId); return <Presence open={diffOpen}>{diffOpen && diffSelection && (
