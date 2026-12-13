@@ -550,7 +550,12 @@ UAM_TEST(ProviderIsolationRoutesGitAndSvn)
 		ChatSession chat = ChatDomainService().CreateNewChat("", "codex-cli", false);
 		chat.workspace_directory = source.string();
 		const uam::VcsProvider* const expected = kind == "svn" ? &svn : &git;
-		const uam::VcsProvider& isolating = uam::IsolationProviderFor(app, chat);
+		// A chat with no isolated or pending copy gets the default system without looking at the disk.
+		UAM_ASSERT_EQ(&uam::IsolationProviderFor(app, chat), &git);
+		// A pending copy is routed by the workspace it will be made from.
+		ChatSession pending = chat;
+		pending.workspace_isolation_kind = uam::paths::kPendingGitWorktreeIsolationKind;
+		const uam::VcsProvider& isolating = uam::IsolationProviderFor(app, pending);
 		UAM_ASSERT_EQ(&isolating, expected);
 		const uam::GitWorktreeOperationResult created = isolating.CreateIsolation(app, chat);
 		if (!created.ok) throw TestFailure(created.message);

@@ -2432,13 +2432,16 @@ namespace uam
 
 	const VcsProvider& IsolationProviderFor(const AppState& app, const ChatSession& chat)
 	{
-		if (DescribeLocalSnapshotSource(app, chat) == LocalSnapshotSourceKind::Svn) return VcsProviderFor(VcsType::Svn);
-		if (uam::paths::IsControllerLocalWorkspace(chat) && !uam::paths::IsGitWorktreeIsolated(chat))
-		{
-			const uam::paths::NearestVcsRoot nearest = uam::paths::FindNearestVcsRoot(uam::paths::ResolveWorkspaceRootPath(app, chat));
-			if (!nearest.root.empty() && !nearest.git) return VcsProviderFor(VcsType::Svn);
-		}
-		return VcsProviderFor(VcsType::Git);
+		// Every registered system's isolation is the same GitWorktreeService path, so the choice never changes the result.
+		// Look at the disk only for a local chat that has an isolated copy or a pending one: a chat with neither gets the
+		// default system without file-system access, which keeps UI-thread launches and deletions free of new I/O.
+		const VcsProvider& fallback = *VcsProviders().front();
+		if (!uam::paths::IsControllerLocalWorkspace(chat)) return fallback;
+		if (uam::paths::IsGitWorktreeIsolated(chat))
+			return DescribeLocalSnapshotSource(app, chat) == LocalSnapshotSourceKind::Svn ? VcsProviderFor(VcsType::Svn) : fallback;
+		if (!uam::strings::TrimmedEquals(chat.workspace_isolation_kind, uam::paths::kPendingGitWorktreeIsolationKind)) return fallback;
+		const uam::paths::NearestVcsRoot nearest = uam::paths::FindNearestVcsRoot(uam::paths::ResolveWorkspaceRootPath(app, chat));
+		return !nearest.root.empty() && !nearest.git ? VcsProviderFor(VcsType::Svn) : fallback;
 	}
 
 	VcsChatReference CaptureVcsChatReference(const AppState& snapshot, const ChatSession& chat, const std::string_view kind)

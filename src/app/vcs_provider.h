@@ -164,7 +164,9 @@ namespace uam
 	};
 
 	/// <summary>The system that isolates this chat's workspace: SVN for an SVN working copy (or a snapshot of one), Git
-	/// otherwise, including plain folders, whose snapshot is a managed local Git repository. A few file-system checks, no subprocess.</summary>
+	/// otherwise, including plain folders, whose snapshot is a managed local Git repository. Only a local chat with an isolated
+	/// or pending copy is checked on disk (a few file-system checks, no subprocess); any other chat gets the default system
+	/// without file-system access, so UI-thread launches and deletions add no I/O.</summary>
 	const VcsProvider& IsolationProviderFor(const AppState& app, const ChatSession& chat);
 
 	/// <summary>A chat's branch or worktree reference read through the workspace's active system. On failure `error` is
