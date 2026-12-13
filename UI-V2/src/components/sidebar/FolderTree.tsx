@@ -18,7 +18,7 @@ import { chatRowStatusText } from './chatRowStatus'
 import { sidebarIconPaint } from './sidebarIconPaint'
 import { DeleteConfirmDialog, chatDeleteFailure, countLabel, relatedBranchContents } from './DeleteConfirmDialog'
 import './sidebar.css'
-import { Button, ConfirmDialog, IconButton, MenuItem, MenuSelect, Notice, ProgressFill, RowButton, Tooltip, ViewportMenu } from '../ui'
+import { Button, ConfirmDialog, Dialog, IconButton, MenuItem, MenuSelect, Notice, ProgressFill, RowButton, Tooltip, ViewportMenu } from '../ui'
 import {
   type ChatSearchFilters,
   type ChatSearchFilterContext,
@@ -39,7 +39,7 @@ import { canNestCollection, collectionPath, collectionSubtreeIds } from '../../u
 import { fromViewportMenu } from '../../utils/modalFocus'
 import { isAbsoluteRemoteWorkspace, isRemoteDirectoryBrowseAvailable, isSshHost } from '../../utils/remoteWorkspace'
 import { RemoteDirectoryBrowser } from './RemoteDirectoryBrowser'
-import { Overlay, usePresence } from '../ui/Overlay'
+import { usePresence } from '../ui/Overlay'
 import { SSH_ENABLED } from '../../config/buildFeatures'
 
 interface FolderTreeProps {
@@ -301,19 +301,6 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
       document.removeEventListener('keydown', closeOnEscape)
     }
   }, [unsortedMenuPoint])
-
-  useEffect(() => {
-    if (!recoveryDialogOpen) return
-    recoveryDialogRef.current?.focus()
-    const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || recoveryApplying) return
-      recoveryRequestRef.current++
-      setRecoveryDialogOpen(false)
-      unsortedMenuTriggerRef.current?.focus()
-    }
-    window.addEventListener('keydown', closeOnEscape)
-    return () => window.removeEventListener('keydown', closeOnEscape)
-  }, [recoveryApplying, recoveryDialogOpen])
 
   useEffect(() => {
     if (addingFolder || addingCollection) {
@@ -1998,25 +1985,21 @@ function WorkspaceFolderRecoveryModal({
   const hasResults = (preview?.groups.length ?? 0) > 0 || attentionSections.length > 0
 
   return (
-    <Overlay open zIndex={80} onBackdropMouseDown={() => { if (!applying) onCancel() }}>
-      <div
-        ref={dialogRef}
-        role="dialog"
-        aria-modal="true"
-        aria-label="Rebuild workspace folders"
-        tabIndex={-1}
-        className="flex max-h-[calc(100vh-2rem)] w-full max-w-2xl flex-col overflow-hidden rounded-xl"
-        style={{ background: 'var(--surface)', border: '1px solid var(--border-bright)', boxShadow: 'var(--elev-3)' }}
-      >
-        <div className="flex items-start justify-between gap-4 px-5 py-4" style={{ borderBottom: '1px solid var(--border)' }}>
-          <div>
-            <div className="text-sm font-semibold" style={{ color: 'var(--text)' }}>Rebuild workspace folders</div>
-            <div className="mt-1 text-xs" style={{ color: 'var(--text-3)' }}>Review what will change before organising Unsorted chats.</div>
-          </div>
-          <IconButton icon={<X size={16} />} label="Close workspace recovery" disabled={applying} onClick={onCancel} />
-        </div>
-
-        <div className="min-h-0 flex-1 overflow-y-auto p-5">
+    <Dialog size="lg" zIndex={80} panelRef={dialogRef} busy={applying} label="Rebuild workspace folders" title="Rebuild workspace folders" closeLabel="Close workspace recovery"
+      description="Review what will change before organising Unsorted chats." onClose={onCancel}
+      actions={<>
+        {unavailableIds.length > 0 && (
+          <Button variant="danger" size="sm" disabled={applying} onClick={() => onDeleteUnavailable(unavailableIds)}>
+            Delete {unavailableIds.length} unavailable…
+          </Button>
+        )}
+        <Button variant="ghost" size="sm" disabled={applying} onClick={onCancel}>Keep unchanged</Button>
+        <Button variant="primary" size="sm" loading={applying} disabled={loading || readyChatCount === 0} onClick={onApply}>
+          {newFolderCount > 0
+            ? `Create ${newFolderCount} folder${newFolderCount === 1 ? '' : 's'} and organise ${readyChatCount} chat${readyChatCount === 1 ? '' : 's'}`
+            : `Organise ${readyChatCount} chat${readyChatCount === 1 ? '' : 's'}`}
+        </Button>
+      </>}>
           {loading && (
             <div role="status" className="flex items-center gap-2 rounded-md p-3 text-sm" style={{ color: 'var(--text-2)', background: 'var(--surface-up)', border: '1px solid var(--border)' }}>
               <FolderSync size={16} aria-hidden />
@@ -2075,23 +2058,7 @@ function WorkspaceFolderRecoveryModal({
               {!hasResults && <div className="rounded-md p-4 text-center text-sm" style={{ color: 'var(--text-3)', background: 'var(--surface-up)', border: '1px solid var(--border)' }}>No Unsorted chats need workspace recovery.</div>}
             </div>
           )}
-        </div>
-
-        <div className="flex flex-wrap items-center justify-end gap-2 px-5 py-4" style={{ borderTop: '1px solid var(--border)' }}>
-          {unavailableIds.length > 0 && (
-            <Button variant="danger" size="sm" disabled={applying} onClick={() => onDeleteUnavailable(unavailableIds)}>
-              Delete {unavailableIds.length} unavailable…
-            </Button>
-          )}
-          <Button variant="ghost" size="sm" disabled={applying} onClick={onCancel}>Keep unchanged</Button>
-          <Button variant="primary" size="sm" loading={applying} disabled={loading || readyChatCount === 0} onClick={onApply}>
-            {newFolderCount > 0
-              ? `Create ${newFolderCount} folder${newFolderCount === 1 ? '' : 's'} and organise ${readyChatCount} chat${readyChatCount === 1 ? '' : 's'}`
-              : `Organise ${readyChatCount} chat${readyChatCount === 1 ? '' : 's'}`}
-          </Button>
-        </div>
-      </div>
-    </Overlay>
+    </Dialog>
   )
 }
 
