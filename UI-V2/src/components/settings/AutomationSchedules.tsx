@@ -158,7 +158,9 @@ const draftFrom = (schedule: AutomationSchedule): Draft => ({
   providerId: schedule.request.providerId,
   modelId: schedule.request.modelId ?? '',
   repeat: schedule.trigger.kind === 'interval' ? String(schedule.trigger.minutes) : schedule.trigger.kind === 'weekly' ? 'weekly'
-    : WEBHOOKS_ENABLED && schedule.trigger.kind === 'webhook' ? 'webhook' : '1440',
+    // A trigger this build cannot run (such as a webhook without the flag) has no choice selected, so an edit can never
+    // turn it into a timer by accident; Save stays disabled until the user picks one.
+    : WEBHOOKS_ENABLED && schedule.trigger.kind === 'webhook' ? 'webhook' : '',
   days: schedule.trigger.kind === 'weekly' ? schedule.trigger.days : [1, 2, 3, 4, 5],
   time: schedule.trigger.kind === 'weekly' ? schedule.trigger.time : '09:00',
   missedPolicy: schedule.missedPolicy,
@@ -286,7 +288,7 @@ export function AutomationSchedules({ endpointOrigin = '' }: { endpointOrigin?: 
   const existingChat = draft.target === 'existingChat'
   // The same rule UAM applies when saving: an unsigned webhook could put any prompt into the chosen chat.
   const unsignedToChat = webhook && draft.allowUnsigned && existingChat
-  const valid = !unsignedToChat && draft.name.trim() !== '' && draft.prompt.trim() !== '' &&
+  const valid = !unsignedToChat && draft.repeat !== '' && draft.name.trim() !== '' && draft.prompt.trim() !== '' &&
     (existingChat ? draft.chatId !== '' : draft.workspaceId !== '' && draft.providerId !== '' && iterationsValid(draft.maxIterations)) &&
     (!weekly || (draft.days.length > 0 && /^([01]\d|2[0-3]):[0-5]\d$/.test(draft.time)))
   // An edit that changes nothing keeps Save disabled, as every settings save does.
@@ -304,8 +306,8 @@ export function AutomationSchedules({ endpointOrigin = '' }: { endpointOrigin?: 
       {schedules !== null && loadError !== '' && schedules.length === 0 && <SettingRow title="Schedules unavailable" status={loadError} />}
       {schedules !== null && loadError === '' && schedules.length === 0 && <SettingRow title={<span style={{ color: 'var(--text-3)' }}>No schedules; they run while UAM is open, even with Phone access off.</span>} />}
       {schedules?.map(schedule => <SettingRow key={schedule.id} title={schedule.name}
-        description={schedule.unavailableReason || `${describeTrigger(schedule.trigger)} · ${describeTarget(schedule)}`}
-        status={describeStatus(schedule) || undefined}
+        description={schedule.unavailableReason ? `Not available in this build · ${describeTarget(schedule)}` : `${describeTrigger(schedule.trigger)} · ${describeTarget(schedule)}`}
+        status={schedule.unavailableReason || describeStatus(schedule) || undefined}
         control={<div className="flex items-center gap-1">
           <Switch hideLabel label={`Run ${schedule.name} on schedule`} checked={!schedule.paused} disabled={pausing.includes(schedule.id)} onChange={event => void setPaused(schedule, !event.currentTarget.checked)} />
           <IconButton size="sm" icon={<Pencil size={14} />} label={`Edit ${schedule.name}`} onClick={() => open(schedule)} />
@@ -359,16 +361,18 @@ export function AutomationSchedules({ endpointOrigin = '' }: { endpointOrigin?: 
               </SettingsField>
             </>}
             <SettingsField label="Repeat">
-              <MenuSelect label="Repeat" value={draft.repeat} options={REPEAT_OPTIONS} onChange={value => update({ repeat: value })} />
+              <MenuSelect label="Repeat" value={draft.repeat} options={REPEAT_OPTIONS} placeholder="Choose when it runs" onChange={value => update({ repeat: value })} />
             </SettingsField>
+            {editing !== null && editing !== 'new' && editing.unavailableReason && draft.repeat === '' &&
+              <Notice tone="warning" dismissible={false} dismissLabel="Dismiss">{editing.unavailableReason}</Notice>}
             {webhook && <>
               {editingUrl && <SettingsField label="Webhook address">
                 <div className="flex items-center gap-2">
-                  <input readOnly aria-label="Webhook address" className="uam-field" value={editingUrl} onFocus={event => event.currentTarget.select()} style={{ fontFamily: 'var(--font-mono)' }} />
+                  <input readOnly aria-label="Webhook address" className="uam-field min-w-0 flex-1" value={editingUrl} onFocus={event => event.currentTarget.select()} style={{ fontFamily: 'var(--font-mono)' }} />
                   <Button size="sm" variant="secondary" onClick={() => void copy('address', editingUrl)}>{copied === 'address' ? 'Copied' : 'Copy address'}</Button>
                 </div>
               </SettingsField>}
-              <SettingRow title="Accept unsigned requests" description="Off: each request must be signed with this schedule's secret, which is kept in the keychain."
+              <SettingRow title="Accept unsigned requests" description="Off: requests must be signed with its secret."
                 control={<Switch hideLabel label="Accept unsigned requests" checked={draft.allowUnsigned} onChange={event => update({ allowUnsigned: event.currentTarget.checked })} />} />
               {draft.allowUnsigned && <Notice tone="warning" dismissible={false} dismissLabel="Dismiss">Anyone who learns this address can start runs with any body. Keep it signed unless the sender cannot sign.</Notice>}
               {unsignedToChat && <Notice tone="error" dismissible={false} dismissLabel="Dismiss">An unsigned webhook cannot send to an existing chat; require a signature or start a new chat.</Notice>}

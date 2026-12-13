@@ -145,6 +145,28 @@ describe('Automation schedules', () => {
     expect(host.textContent).not.toMatch(/webhook/i)
   })
 
+  it('never turns a saved trigger this build cannot run into a timer by accident', async () => {
+    const reason = 'This schedule\'s trigger is not available in this build of UAM, so it does not run. Edit it to choose another trigger.'
+    send.mockImplementation(async ({ action, payload }: { action: string; payload?: Record<string, unknown> }) => {
+      if (action === 'getAutomationSchedules') return { ok: true, data: { schedules: [{ ...schedule, trigger: { kind: 'webhook', allowUnsigned: false }, nextRunMs: 0, unavailableReason: reason }] } }
+      if (action === 'saveAutomationSchedule') return { ok: true, data: { schedule: { ...schedule, ...(payload?.schedule as object) } } }
+      return { ok: true, data: {} }
+    })
+    await render('')
+    act(() => button('Edit Nightly triage').click())
+    // No trigger is preselected, the reason is shown, and an unrelated edit cannot be saved.
+    expect(document.querySelector('button[role="combobox"][aria-label="Repeat"]')?.textContent).toContain('Choose when it runs')
+    expect(document.body.textContent).toContain(reason)
+    setValue(document.querySelector<HTMLTextAreaElement>('[aria-label="Schedule prompt"]')!, 'Summarise every failure.')
+    expect((button('Save schedule') as HTMLButtonElement).disabled).toBe(true)
+    // Only a deliberate choice replaces the trigger.
+    choose('Repeat', 'Every hour')
+    expect((button('Save schedule') as HTMLButtonElement).disabled).toBe(false)
+    await act(async () => { button('Save schedule').click(); await Promise.resolve() })
+    await flush()
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ action: 'saveAutomationSchedule', payload: expect.objectContaining({ schedule: expect.objectContaining({ trigger: { kind: 'interval', minutes: 60 } }) }) }))
+  })
+
   it('sends to an existing chat picked in Settings and offers only chats that take messages', async () => {
     useAppStore.setState({ sessions: [
       { id: 'chat-1', name: 'Parser fix' }, { id: 'chat-ro', name: 'Imported history', importedReadOnly: true }, { id: 'chat-wait', name: 'Waiting', automationPendingPrompt: 'Go.' },
