@@ -1,11 +1,11 @@
 import { SSH_ENABLED } from '../../config/buildFeatures'
-import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Cpu, Pencil, Plus, Server, X } from 'lucide-react'
 import { useAppStore } from '../../store/useAppStore'
 import type { ComputePool, ComputePoolMember, HostAdmissionSettings } from '../../store/cpp/types'
 import { buildModelOptions } from '../chat/modelOptions'
 import { DEFAULT_PROVIDER_ID, providerShortName } from '../../utils/providerMetadata'
-import { Button, ConfirmDialog, EXIT_MS, IconButton, MenuSelect, Overlay, Presence, Reveal, motionAllowed, scaledMs } from '../ui'
+import { Button, ConfirmDialog, Dialog, EXIT_MS, IconButton, MenuSelect, Presence, Reveal, motionAllowed, scaledMs } from '../ui'
 import { SaveButton, SettingRow, SettingsField, SettingsSection } from './SettingsPrimitives'
 
 const MIN_LIMIT = 1
@@ -110,14 +110,6 @@ export function ComputePoolsSettings() {
     dialogRef.current?.querySelector<HTMLElement>('input')?.focus()
     return () => opener?.focus()
   }, [editorOpen])
-  const keepFocusInDialog = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.key !== 'Tab') return
-    const focusable = Array.from(dialogRef.current?.querySelectorAll<HTMLElement>('button:not([disabled]), input:not([disabled])') ?? [])
-    const edge = focusable[event.shiftKey ? 0 : focusable.length - 1]
-    if (document.activeElement !== edge && !(event.shiftKey && document.activeElement === dialogRef.current)) return
-    event.preventDefault()
-    focusable[event.shiftKey ? focusable.length - 1 : 0]?.focus()
-  }
 
   const providerName = (id: string) => providerShortName(providers.find((provider) => provider.id === id), id)
   const hostName = (id: string) => id === 'local' ? 'This computer' : executionHosts.find((host) => host.id === id)?.label || 'Removed computer'
@@ -174,14 +166,18 @@ export function ComputePoolsSettings() {
     </SettingsSection>
 
     <Presence open={editing !== null}>
-      <Overlay open zIndex={60} onBackdropMouseDown={closeEditor}>
-        {editing && draft && <div role="dialog" aria-modal="true" aria-label={editing.isNew ? 'New compute pool' : `Edit ${draft.name}`} tabIndex={-1} className="uam-mcp-dialog uam-central-dialog" ref={dialogRef}
-          onKeyDown={(event) => { if ((event.target as HTMLElement).closest('[data-viewport-menu]')) return; keepFocusInDialog(event); if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closeEditor() } }}>
-          <header className="uam-central-dialog__head">
-            <span className="text-sm font-semibold">{editing.isNew ? 'New compute pool' : `Edit ${draft.name}`}</span>
-            <IconButton size="sm" icon={<X size={14} />} label="Close compute pool editor" disabled={busy} onClick={closeEditor} />
-          </header>
-          <div className="uam-central-dialog__body">
+      {editing && draft && <Dialog size="lg" zIndex={60} panelRef={dialogRef} busy={busy} title={editing.isNew ? 'New compute pool' : `Edit ${draft.name}`} closeLabel="Close compute pool editor" onClose={closeEditor}
+          actions={<>
+            <Reveal open={exitPrompt} className="flex min-w-0 flex-1 items-center justify-end gap-2">
+              <p className="mr-auto text-sm" role="status">Your changes have not been saved.</p>
+              <Button size="sm" onClick={() => { setExitPrompt(false); dialogRef.current?.focus() }}>Keep editing</Button>
+              <Button size="sm" variant="secondary" onClick={() => setEditing(null)}>Discard</Button>
+            </Reveal>
+            <Reveal open={!exitPrompt} className="flex items-center justify-end gap-2">
+              <Button size="sm" disabled={busy} onClick={closeEditor}>Cancel</Button>
+              <SaveButton saving={busy} loading={busy} disabled={busy || !dirty || !canSave} onClick={() => void saveDraft()}>Save pool</SaveButton>
+            </Reveal>
+          </>}>
             <SettingsField label="Name">
               <input className="uam-field w-full" aria-label="Pool name" value={draft.name} maxLength={80} placeholder="InferDeck" disabled={busy} onChange={(event) => setDraft({ name: event.currentTarget.value })} />
             </SettingsField>
@@ -205,20 +201,7 @@ export function ComputePoolsSettings() {
                 <div><Button size="sm" leadingIcon={<Plus size={14} />} disabled={busy} onClick={() => setDraft({ members: [...draft.members, { providerId: defaultProviderId, modelId: ALL_MODELS }] })}>Add provider</Button></div>
               </div>
             </SettingsField>
-          </div>
-          <footer className="uam-central-dialog__foot">
-            <Reveal open={exitPrompt} className="flex min-w-0 flex-1 items-center justify-end gap-2">
-              <p className="mr-auto text-sm" role="status">Your changes have not been saved.</p>
-              <Button size="sm" onClick={() => { setExitPrompt(false); dialogRef.current?.focus() }}>Keep editing</Button>
-              <Button size="sm" variant="secondary" onClick={() => setEditing(null)}>Discard</Button>
-            </Reveal>
-            <Reveal open={!exitPrompt} className="flex items-center justify-end gap-2">
-              <Button size="sm" disabled={busy} onClick={closeEditor}>Cancel</Button>
-              <SaveButton saving={busy} loading={busy} disabled={busy || !dirty || !canSave} onClick={() => void saveDraft()}>Save pool</SaveButton>
-            </Reveal>
-          </footer>
-        </div>}
-      </Overlay>
+        </Dialog>}
     </Presence>
   </div>
 }
