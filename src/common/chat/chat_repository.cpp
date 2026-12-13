@@ -2,6 +2,7 @@
 #include "common/chat/acp_prompt_recovery.h"
 #include "common/chat/chat_message_page_index.h"
 #include "common/chat/chat_repository.h"
+#include "common/config/build_features.h"
 #include "common/chat/empty_held_queue_recovery.h"
 #include "common/runtime/native_refresh_lifetime.h"
 
@@ -193,6 +194,9 @@ namespace
 	constexpr std::string_view kChatWorkspaceWorktreeDirectoryField = "workspace_worktree_directory";
 	constexpr std::string_view kChatSvnUpdatePendingField = "svn_update_pending";
 	constexpr std::string_view kChatPendingGitBranchNameField = "pending_git_branch_name";
+#if UAM_ENABLE_RUNTIME_CUSTOM_ACP
+	constexpr std::string_view kChatCustomAcpAgentIdField = "custom_acp_agent_id";
+#endif
 	constexpr std::string_view kChatImportedReadOnlyField = "imported_read_only";
 	constexpr std::string_view kChatApprovalModeField = "approval_mode";
 	constexpr std::string_view kChatUamAgentIdField = "uam_agent_id";
@@ -2357,6 +2361,10 @@ namespace
 		chat.workspace_branch_name = JsonStringOrEmpty(root.Find(kChatWorkspaceBranchNameField));
 		chat.workspace_worktree_directory = JsonStringOrEmpty(root.Find(kChatWorkspaceWorktreeDirectoryField));
 		chat.pending_git_branch_name = JsonStringOrEmpty(root.Find(kChatPendingGitBranchNameField));
+#if UAM_ENABLE_RUNTIME_CUSTOM_ACP
+		chat.custom_acp_agent_id = JsonStringOrEmpty(root.Find(kChatCustomAcpAgentIdField));
+		if (chat.custom_acp_agent_id.size() > 64) return {std::nullopt, "contains an invalid custom ACP agent id"};
+#endif
 		chat.svn_update_pending = JsonBoolOrDefault(root.Find(kChatSvnUpdatePendingField), false);
 		chat.imported_read_only = JsonBoolOrDefault(root.Find(kChatImportedReadOnlyField), false);
 		if (!chat.imported_read_only)
@@ -3605,7 +3613,7 @@ namespace
 		    lhs.folder_id == rhs.folder_id && lhs.workspace_directory == rhs.workspace_directory &&
 		    lhs.workspace_isolation_kind == rhs.workspace_isolation_kind && lhs.workspace_source_directory == rhs.workspace_source_directory &&
 		    lhs.workspace_base_ref == rhs.workspace_base_ref && lhs.git_base_branch_override == rhs.git_base_branch_override && lhs.workspace_branch_name == rhs.workspace_branch_name &&
-		    lhs.pending_git_branch_name == rhs.pending_git_branch_name &&
+		    lhs.pending_git_branch_name == rhs.pending_git_branch_name && lhs.custom_acp_agent_id == rhs.custom_acp_agent_id &&
 		    lhs.workspace_worktree_directory == rhs.workspace_worktree_directory && lhs.svn_update_pending == rhs.svn_update_pending && lhs.imported_read_only == rhs.imported_read_only &&
 		    lhs.managed_followup_incarnation == rhs.managed_followup_incarnation &&
 		    lhs.managed_followup_input_unavailable == rhs.managed_followup_input_unavailable &&
@@ -4393,6 +4401,9 @@ try
 	uam::json::SetString(root, kChatWorkspaceBranchNameField, chat.workspace_branch_name);
 	uam::json::SetString(root, kChatWorkspaceWorktreeDirectoryField, chat.workspace_worktree_directory);
 	if (!chat.pending_git_branch_name.empty()) uam::json::SetString(root, kChatPendingGitBranchNameField, chat.pending_git_branch_name);
+#if UAM_ENABLE_RUNTIME_CUSTOM_ACP
+	if (!chat.custom_acp_agent_id.empty()) uam::json::SetString(root, kChatCustomAcpAgentIdField, chat.custom_acp_agent_id);
+#endif
 	uam::json::SetBool(root, kChatSvnUpdatePendingField, chat.svn_update_pending);
 	uam::json::SetBool(root, kChatImportedReadOnlyField, chat.imported_read_only);
 	if (!chat.imported_read_only && !chat.acp_unsent_prompt_recoveries.empty())
@@ -5755,6 +5766,7 @@ namespace
 		hydrated.workspace_branch_name = summary.workspace_branch_name;
 		hydrated.workspace_worktree_directory = summary.workspace_worktree_directory;
 		hydrated.pending_git_branch_name = summary.pending_git_branch_name;
+		hydrated.custom_acp_agent_id = summary.custom_acp_agent_id;
 		hydrated.svn_update_pending = summary.svn_update_pending;
 		hydrated.imported_read_only = summary.imported_read_only;
 		hydrated.approval_mode = summary.approval_mode;

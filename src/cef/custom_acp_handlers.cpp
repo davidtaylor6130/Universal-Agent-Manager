@@ -1,23 +1,27 @@
 #include "cef/uam_query_handler.h"
 
+#include "app/runtime_orchestration_services.h"
 #include "cef/cef_push.h"
 #include "cef/uam_query_handler_internal.h"
 #include "common/provider/custom_acp_config.h"
 #include "common/provider/custom_acp/custom_acp_provider_runtime.h"
+#include "common/provider/provider_ids.h"
 #include "common/paths/path_utils.h"
+#include "common/runtime/acp/acp_session_runtime.h"
+#include "common/utils/string_utils.h"
+#include "common/utils/time_utils.h"
 
 #include <nlohmann/json.hpp>
 
 #include <string>
 
-// Settings form for the opt-in Custom ACP agent (#523). These desktop bridge actions are the only writers of its
+// Settings form for the opt-in Custom ACP agents (#523). These desktop bridge actions are the only writers of their
 // configuration; nothing a repository, chat or phone sends reaches them.
 namespace
 {
 	nlohmann::json CustomAcpAgentView(const uam::custom_acp::AgentConfig& config)
 	{
-		nlohmann::json view = uam::custom_acp::ToJson(config);
-		view.erase("version");
+		nlohmann::json view = uam::custom_acp::AgentToJson(config);
 		view.erase("approvedFingerprint");
 		view.erase("approvedExecutable");
 		view["configured"] = uam::custom_acp::IsConfigured(config);
@@ -31,19 +35,32 @@ namespace
 		view["program"] = uam::paths::Utf8PathString(program);
 		view["programError"] = resolve_error;
 		view["allowed"] = uam::custom_acp::IsApproved(config) && !program.empty() && uam::paths::Utf8PathString(program) == config.approved_executable;
-		view["loadError"] = uam::custom_acp::ActiveLoadError();
 		return view;
 	}
 
-	void ReplyWithView(CefRefPtr<CefMessageRouterBrowserSide::Callback> cb, const uam::custom_acp::AgentConfig& config)
+	nlohmann::json CustomAcpAgentsView(const std::vector<uam::custom_acp::AgentConfig>& agents)
 	{
-		cb->Success(CustomAcpAgentView(config).dump());
+		nlohmann::json list = nlohmann::json::array();
+		for (const uam::custom_acp::AgentConfig& agent : agents) list.push_back(CustomAcpAgentView(agent));
+		nlohmann::json icons = nlohmann::json::array();
+		for (const std::string_view icon : uam::custom_acp::kBuiltInIcons) icons.push_back(std::string(icon));
+		return {{"agents", std::move(list)}, {"icons", std::move(icons)}, {"loadError", uam::custom_acp::ActiveLoadError()}};
+	}
+
+	/// Saves the whole list and makes it the one launches use. Returns one plain line on failure.
+	std::string SaveAgents(uam::AppState& app, const std::vector<uam::custom_acp::AgentConfig>& agents)
+	{
+		std::string error;
+		if (!uam::custom_acp::Save(app.data_root, agents, &error)) return error;
+		ApplyCustomAcpConfiguration(app.provider_profiles, agents);
+		uam::custom_acp::SetActiveLoadError({});
+		return "";
 	}
 } // namespace
 
-void UamQueryHandler::HandleGetCustomAcpAgent(CefRefPtr<CefBrowser>, const nlohmann::json&, CefRefPtr<Callback> cb)
+void UamQueryHandler::HandleGetCustomAcpAgents(CefRefPtr<CefBrowser>, const nlohmann::json&, CefRefPtr<Callback> cb)
 {
-	ReplyWithView(cb, uam::custom_acp::ActiveConfig());
+	cb->Success(CustomAcpAgentsView(uam::custom_acp::ActiveAgents()).dump());
 }
 
 void UamQueryHandler::HandleSetCustomAcpAgent(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb)
@@ -53,67 +70,147 @@ void UamQueryHandler::HandleSetCustomAcpAgent(CefRefPtr<CefBrowser> browser, con
 		cb->Failure(400, "The custom ACP agent settings are not valid.");
 		return;
 	}
-	nlohmann::json saved = nlohmann::json::object();
-	saved["version"] = 1;
-	for (const char* field : {"displayName", "command", "arguments", "environment"})
-		if (payload.contains(field)) saved[field] = payload[field];
-	uam::custom_acp::AgentConfig next;
+	const std::vector<uam::custom_acp::AgentConfig> previous = uam::custom_acp::ActiveAgents();
+	// An empty id adds an agent; any other id must name one that still exists.
+	std::string id = payload.contains("id") && payload["id"].is_string() ? uam::strings::Trim(payload["id"].get<std::string>()) : std::string{};
+	if (!id.empty() && uam::custom_acp::FindAgent(previous, id) == nullptr)
+	{
+		cb->Failure(404, "That custom ACP agent was removed. Reopen Settings to see the current agents.");
+		return;
+	}
+	if (id.empty()) id = uam::custom_acp::NewAgentId(previous);
+	nlohmann::json entry = nlohmann::json::object();
+	entry["id"] = id;
+	for (const char* field : {"displayName", "icon", "command", "arguments", "environment"})
+		if (payload.contains(field)) entry[field] = payload[field];
+	std::vector<uam::custom_acp::AgentConfig> next = previous;
+	nlohmann::json saved = uam::custom_acp::ToJson(next);
+	bool replaced = false;
+	for (nlohmann::json& existing : saved["agents"])
+		if (existing["id"] == id)
+		{
+			existing = entry;
+			replaced = true;
+		}
+	if (!replaced) saved["agents"].push_back(entry);
 	std::string error;
 	if (!uam::custom_acp::FromJson(saved, next, &error))
 	{
 		cb->Failure(400, error);
 		return;
 	}
-	const uam::custom_acp::AgentConfig previous = uam::custom_acp::ActiveConfig();
-	// Any change to what would be launched needs the user to see and allow the exact command again.
-	next = uam::custom_acp::WithApprovalCarriedOver(std::move(next), previous);
-	if (!uam::custom_acp::Save(m_app.data_root, next, &error))
+	// Any change to what would be launched needs the user to see and allow that agent's exact command again; the
+	// other agents keep their approvals.
+	next = uam::custom_acp::WithApprovalsCarriedOver(std::move(next), previous);
+	if (error = SaveAgents(m_app, next); !error.empty())
 	{
 		cb->Failure(500, error);
 		return;
 	}
-	ApplyCustomAcpConfiguration(m_app.provider_profiles, next);
-	uam::custom_acp::SetActiveLoadError({});
 	uam::PushStateUpdateIfChanged(browser, m_app);
-	ReplyWithView(cb, next);
+	nlohmann::json view = CustomAcpAgentsView(next);
+	view["savedId"] = id;
+	cb->Success(view.dump());
+}
+
+void UamQueryHandler::HandleRemoveCustomAcpAgent(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb)
+{
+	const std::string id = payload.is_object() && payload.contains("id") && payload["id"].is_string() ? payload["id"].get<std::string>() : std::string{};
+	std::vector<uam::custom_acp::AgentConfig> agents = uam::custom_acp::ActiveAgents();
+	// Chats that named this agent keep its id and fail with a plain error at their next launch.
+	if (std::erase_if(agents, [&id](const uam::custom_acp::AgentConfig& agent) { return agent.id == id; }) == 0)
+	{
+		cb->Success(CustomAcpAgentsView(agents).dump());
+		return;
+	}
+	if (const std::string error = SaveAgents(m_app, agents); !error.empty())
+	{
+		cb->Failure(500, error);
+		return;
+	}
+	uam::PushStateUpdateIfChanged(browser, m_app);
+	cb->Success(CustomAcpAgentsView(agents).dump());
 }
 
 void UamQueryHandler::HandleAllowCustomAcpAgent(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb)
 {
-	uam::custom_acp::AgentConfig config = uam::custom_acp::ActiveConfig();
-	if (!uam::custom_acp::IsConfigured(config))
+	const auto text = [&payload](const char* field)
 	{
-		cb->Failure(400, "Set a command for the custom ACP agent before allowing it.");
-		return;
-	}
-	// The fingerprint names the command the user was shown, so a launch changed elsewhere is never allowed unseen.
-	const std::string shown = payload.is_object() && payload.contains("fingerprint") && payload["fingerprint"].is_string() ? payload["fingerprint"].get<std::string>() : std::string{};
-	if (shown != uam::custom_acp::LaunchFingerprint(config))
+		return payload.is_object() && payload.contains(field) && payload[field].is_string() ? payload[field].get<std::string>() : std::string{};
+	};
+	std::vector<uam::custom_acp::AgentConfig> agents = uam::custom_acp::ActiveAgents();
+	const uam::custom_acp::AgentConfig* agent = uam::custom_acp::FindAgent(agents, text("id"));
+	if (agent == nullptr)
 	{
-		cb->Failure(409, "The custom ACP agent command changed. Review it again before allowing it.");
+		cb->Failure(404, "That custom ACP agent was removed. Reopen Settings to see the current agents.");
 		return;
 	}
 	std::string error;
-	const std::filesystem::path program = uam::custom_acp::ResolveExecutable(config.command, CustomAcpExecutableSearch(), error);
-	if (program.empty())
+	const std::filesystem::path program = uam::custom_acp::IsConfigured(*agent)
+	    ? uam::custom_acp::ResolveExecutable(agent->command, CustomAcpExecutableSearch(), error) : std::filesystem::path{};
+	if (uam::custom_acp::IsConfigured(*agent) && program.empty())
 	{
 		cb->Failure(400, error);
 		return;
 	}
-	const std::string shown_program = payload.contains("program") && payload["program"].is_string() ? payload["program"].get<std::string>() : std::string{};
-	if (shown_program != uam::paths::Utf8PathString(program))
+	if (!program.empty() && text("program") != uam::paths::Utf8PathString(program))
 	{
-		cb->Failure(409, "The custom ACP agent command now finds a different program. Review it again before allowing it.");
+		cb->Failure(409, "The command for " + uam::custom_acp::DisplayName(*agent) + " now finds a different program. Review it again before allowing it.");
 		return;
 	}
-	config.approved_fingerprint = shown;
-	config.approved_executable = uam::paths::Utf8PathString(program);
-	if (!uam::custom_acp::Save(m_app.data_root, config, &error))
+	if (error = uam::custom_acp::Allow(agents, text("id"), text("fingerprint"), uam::paths::Utf8PathString(program)); !error.empty())
+	{
+		cb->Failure(409, error);
+		return;
+	}
+	if (error = SaveAgents(m_app, agents); !error.empty())
 	{
 		cb->Failure(500, error);
 		return;
 	}
-	ApplyCustomAcpConfiguration(m_app.provider_profiles, config);
 	uam::PushStateUpdateIfChanged(browser, m_app);
-	ReplyWithView(cb, config);
+	cb->Success(CustomAcpAgentsView(agents).dump());
+}
+
+void UamQueryHandler::HandleSetChatCustomAcpAgent(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb)
+{
+	const std::string chat_id = payload.is_object() ? payload.value("chatId", "") : std::string{};
+	const std::string agent_id = payload.is_object() ? uam::strings::Trim(payload.value("agentId", "")) : std::string{};
+	ChatSession* chat = uam::query_handler_internal::FindChatOrFail(m_app, chat_id, cb, "Chat not found.");
+	if (chat == nullptr) return;
+	if (chat->provider_id != uam::provider_ids::kCustomAcp)
+	{
+		cb->Failure(400, "Only custom ACP agent chats choose a custom ACP agent.");
+		return;
+	}
+	if (uam::custom_acp::FindAgent(uam::custom_acp::ActiveAgents(), agent_id) == nullptr)
+	{
+		cb->Failure(404, "That custom ACP agent was removed. Reopen Settings to see the current agents.");
+		return;
+	}
+	if (chat->custom_acp_agent_id == agent_id)
+	{
+		cb->Success(nlohmann::json{{"customAcpAgentId", agent_id}}.dump());
+		return;
+	}
+	// The agent is chosen before the chat starts: another agent cannot continue this one's session.
+	if (!chat->native_session_id.empty() || !chat->messages.empty() || uam::FindAcpSessionForChat(m_app, chat_id) != nullptr)
+	{
+		cb->Failure(409, "This chat has already started with its agent. Start a new chat to use another custom ACP agent.");
+		return;
+	}
+	const std::string previous_agent_id = chat->custom_acp_agent_id;
+	const std::string previous_updated_at = chat->updated_at;
+	chat->custom_acp_agent_id = agent_id;
+	chat->updated_at = uam::time::TimestampNow();
+	std::string save_refusal;
+	if (!ChatHistorySyncService().SaveChatWithStatus(m_app, *chat, "Custom ACP agent chosen.", "The custom ACP agent was chosen but could not be saved.", &save_refusal))
+	{
+		chat->custom_acp_agent_id = previous_agent_id;
+		chat->updated_at = previous_updated_at;
+		cb->Failure(500, save_refusal);
+		return;
+	}
+	uam::PushStateUpdateIfChanged(browser, m_app);
+	cb->Success(nlohmann::json{{"customAcpAgentId", chat->custom_acp_agent_id}}.dump());
 }

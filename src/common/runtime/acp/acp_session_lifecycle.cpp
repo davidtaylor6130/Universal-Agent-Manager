@@ -2841,6 +2841,7 @@ bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession
 	const std::string structured_provider_version = structured_version != app.runtime_cli_versions_by_provider_id.end() &&
 	    structured_version->second.checked && structured_version->second.check_error.empty() && execution_hosts::SameConnection(structured_version->second.execution_host, *execution_host)
 	    ? structured_version->second.installed_version : std::string{};
+	session.custom_acp_agent_id = chat.custom_acp_agent_id;
 	if (!session.recovering_remote_turn && !session.recovering_remote_process &&
 	    !ProviderRuntimeRegistry::Resolve(provider).PrepareStructuredLaunch(session, provider, structured_provider_version, remote, launch_argv, launch_environment, startup_error))
 	{

@@ -851,6 +851,9 @@ struct ChatSession
 	bool imported_read_only = false;
 	std::string approval_mode;
 	std::string uam_agent_id = "build";
+	/// <summary>Which configured Custom ACP agent this chat uses (#523); empty uses the first agent in Settings. Only
+	/// set and saved in builds with the Custom ACP agent.</summary>
+	std::string custom_acp_agent_id;
 	// Provider and definition identity last dispatched as prompt context.
 	std::string last_prompt_agent_definition_hash;
 	/// <summary>Transcript snapshot carried to a new provider, bound after prompt delivery.</summary>

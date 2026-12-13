@@ -6,7 +6,8 @@
 
 #include <vector>
 
-/// The best-effort Custom ACP agent (#523): structured Chat over standard ACP with a user-configured local agent.
+/// The best-effort Custom ACP agents (#523): structured Chat over standard ACP with the user-configured local agent
+/// each chat names.
 /// Features follow only what the agent reports in `initialize` and `session/new`; UAM adds no provider-specific
 /// fallbacks. CLI View, text workers, native history import, usage and compaction are unavailable.
 class CustomAcpProviderRuntime final : public IProviderRuntime
@@ -39,5 +40,5 @@ const IProviderRuntime& GetCustomAcpProviderRuntime();
 /// <summary>Where the agent's command is looked up: the same folders the platform's own process launcher searches.</summary>
 uam::custom_acp::ExecutableSearch CustomAcpExecutableSearch();
 
-/// <summary>Makes `config` the one launches use and shows its name in the provider lists.</summary>
-void ApplyCustomAcpConfiguration(std::vector<ProviderProfile>& profiles, uam::custom_acp::AgentConfig config);
+/// <summary>Makes `agents` the ones launches use and names the provider after the agent when there is only one.</summary>
+void ApplyCustomAcpConfiguration(std::vector<ProviderProfile>& profiles, std::vector<uam::custom_acp::AgentConfig> agents);

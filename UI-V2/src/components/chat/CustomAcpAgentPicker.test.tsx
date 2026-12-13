@@ -1,0 +1,59 @@
+import { act } from 'react'
+import { createRoot, type Root } from 'react-dom/client'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { useAppStore } from '../../store/useAppStore'
+import type { Session } from '../../types/session'
+import { CustomAcpAgentPicker, customAcpHostRefusal } from './CustomAcpAgentPicker'
+
+;(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+
+const send = vi.hoisted(() => vi.fn())
+vi.mock('../../ipc/cefBridge', async importOriginal => ({ ...await importOriginal<typeof import('../../ipc/cefBridge')>(), sendToCEF: send }))
+
+const agent = (id: string, name: string) => ({ id, icon: 'bot', configured: true, name, displayName: name, command: 'agent', arguments: [], environment: [],
+  displayCommand: 'agent', fingerprint: '0123456789abcdef', program: '/usr/bin/agent', programError: '', allowed: true })
+
+let host: HTMLDivElement, root: Root | null = null
+const flush = () => act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve() })
+const render = async (session: Partial<Session>, executionHostId = 'local') => {
+  act(() => useAppStore.setState({ sessions: [{ id: 'chat-1', name: 'Chat', providerId: 'custom-acp', ...session } as Session], activeSessionId: 'chat-1' }))
+  root = createRoot(host)
+  act(() => root!.render(<CustomAcpAgentPicker executionHostId={executionHostId} />))
+  await flush()
+}
+const trigger = () => host.querySelector<HTMLButtonElement>('button[aria-haspopup], button')!
+
+beforeEach(() => {
+  send.mockReset()
+  send.mockImplementation(async ({ action }: { action: string }) => action === 'getCustomAcpAgents'
+    ? { ok: true, data: { agents: [agent('agent-1', 'First'), agent('agent-2', 'Second')], icons: ['bot'], loadError: '' } }
+    : { ok: true, data: {} })
+  host = document.createElement('div'); document.body.append(host)
+})
+afterEach(() => { if (root) act(() => root!.unmount()); root = null; host.remove() })
+
+describe('Custom ACP agent picker', () => {
+  it('names the agent when a chat on an SSH host cannot use it', () => {
+    expect(customAcpHostRefusal('Goose', 'build-box')).toBe('Goose runs only on this computer for now.')
+    expect(customAcpHostRefusal('Goose', 'local')).toBe('')
+  })
+
+  it('shows the chat\'s chosen agent, or the first agent for a chat that has not chosen', async () => {
+    await render({ customAcpAgentId: 'agent-2' })
+    expect(trigger().textContent).toContain('Second')
+    act(() => root!.unmount())
+    await render({})
+    expect(trigger().textContent).toContain('First')
+    expect(trigger().disabled).toBe(false)
+  })
+
+  it('is read-only once the chat has started', async () => {
+    await render({ customAcpAgentId: 'agent-2', messageCount: 2 })
+    expect(trigger().disabled).toBe(true)
+  })
+
+  it('shows a removed agent instead of silently switching', async () => {
+    await render({ customAcpAgentId: 'agent-gone' })
+    expect(trigger().textContent).toContain('Removed agent')
+  })
+})

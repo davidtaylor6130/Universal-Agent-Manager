@@ -1,4 +1,5 @@
-// Focused tests for the opt-in Custom ACP agent (#523): its Settings configuration, launch checks and a real
+// Focused tests for the opt-in Custom ACP agents (#523): their Settings configuration (a list of agents, each with
+// its own approval), the chat-to-agent choice, launch checks and a real
 // stdio session with the scripted ACP agent in tests/fixtures/custom_acp_agent.py. Built without CEF or any
 // provider, so it also runs where the desktop app cannot be built.
 //
@@ -78,6 +79,7 @@ namespace
 	AgentConfig SampleConfig()
 	{
 		AgentConfig config;
+		config.id = "agent-sample";
 		config.display_name = "  My agent  ";
 		config.command = "  my-agent  ";
 		config.arguments = {"--acp", "two words", "semi;colon $HOME `id`"};
@@ -115,22 +117,36 @@ namespace
 		invalid([](AgentConfig& c) { c.approved_fingerprint = "0123456789abcdef"; }, "an approval names the program it allowed");
 		invalid([](AgentConfig& c) { c.command = "agent\n--flag"; }, "commands are one line");
 		invalid([](AgentConfig& c) { c.arguments.assign(65, "x"); }, "argument count is bounded");
+		invalid([](AgentConfig& c) { c.id.clear(); }, "every agent has an id");
+		invalid([](AgentConfig& c) { c.id = "../other"; }, "ids are plain");
+		invalid([](AgentConfig& c) { c.icon = "https://example.invalid/icon.png"; }, "icons come only from the built-in set");
+		invalid([](AgentConfig& c) { c.icon = "/tmp/icon.png"; }, "icons are never files");
+		for (const std::string_view icon : uam::custom_acp::kBuiltInIcons)
+		{
+			AgentConfig with_icon = config;
+			with_icon.icon = std::string(icon);
+			Check(uam::custom_acp::ValidationError(with_icon).empty(), "every built-in icon is accepted: " + std::string(icon));
+		}
 
-		AgentConfig parsed;
+		const std::vector<AgentConfig> list{config};
+		std::vector<AgentConfig> parsed;
 		std::string error;
-		Check(uam::custom_acp::FromJson(uam::custom_acp::ToJson(config), parsed, &error) && parsed == config, "the saved form round-trips");
-		nlohmann::json wrong_version = uam::custom_acp::ToJson(config);
-		wrong_version["version"] = 2;
+		Check(uam::custom_acp::FromJson(uam::custom_acp::ToJson(list), parsed, &error) && parsed == list, "the saved form round-trips");
+		nlohmann::json wrong_version = uam::custom_acp::ToJson(list);
+		wrong_version["version"] = 3;
 		Check(!uam::custom_acp::FromJson(wrong_version, parsed, &error), "an unknown saved version is refused");
 		CheckOneLine(error, "unknown version");
-		nlohmann::json wrong_type = uam::custom_acp::ToJson(config);
-		wrong_type["arguments"] = "--acp";
+		nlohmann::json wrong_type = uam::custom_acp::ToJson(list);
+		wrong_type["agents"][0]["arguments"] = "--acp";
 		Check(!uam::custom_acp::FromJson(wrong_type, parsed, &error), "arguments must be a list");
 		CheckOneLine(error, "argument list type");
-		nlohmann::json half_approval = uam::custom_acp::ToJson(config);
-		half_approval["approvedFingerprint"] = uam::custom_acp::LaunchFingerprint(config);
-		half_approval.erase("approvedExecutable");
-		Check(uam::custom_acp::FromJson(half_approval, parsed, &error) && parsed.command == config.command && parsed.approved_fingerprint.empty(),
+		nlohmann::json duplicate = uam::custom_acp::ToJson(std::vector<AgentConfig>{config, config});
+		Check(!uam::custom_acp::FromJson(duplicate, parsed, &error), "two agents cannot share an id");
+		CheckOneLine(error, "duplicate id");
+		nlohmann::json half_approval = uam::custom_acp::ToJson(list);
+		half_approval["agents"][0]["approvedFingerprint"] = uam::custom_acp::LaunchFingerprint(config);
+		half_approval["agents"][0].erase("approvedExecutable");
+		Check(uam::custom_acp::FromJson(half_approval, parsed, &error) && parsed.size() == 1 && parsed[0].command == config.command && parsed[0].approved_fingerprint.empty(),
 		    "a half-saved approval is dropped without losing the agent");
 	}
 
@@ -174,20 +190,21 @@ namespace
 	void StorageCases()
 	{
 		TempDirectory root;
-		AgentConfig loaded = SampleConfig();
+		std::vector<AgentConfig> loaded{SampleConfig()};
 		std::string error;
-		Check(uam::custom_acp::Load(root.path, loaded, &error) && loaded == AgentConfig{}, "a missing file is an unconfigured agent");
+		Check(uam::custom_acp::Load(root.path, loaded, &error) && loaded.empty(), "a missing file is an empty list");
 		AgentConfig config = uam::custom_acp::Normalized(SampleConfig());
 		config.approved_fingerprint = uam::custom_acp::LaunchFingerprint(config);
 		config.approved_executable = "/usr/local/bin/my-agent";
-		Check(uam::custom_acp::Save(root.path, config, &error), "the configuration saves: " + error);
-		Check(uam::custom_acp::Load(root.path, loaded, &error) && loaded == config && uam::custom_acp::IsApproved(loaded), "the saved configuration and approval load back");
+		Check(uam::custom_acp::Save(root.path, {config}, &error), "the configuration saves: " + error);
+		Check(uam::custom_acp::Load(root.path, loaded, &error) && loaded == std::vector<AgentConfig>{config} && uam::custom_acp::IsApproved(loaded[0]),
+		    "the saved configuration and approval load back");
 		WriteFile(uam::custom_acp::ConfigPath(root.path), "{not json", false);
 		Check(!uam::custom_acp::Load(root.path, loaded, &error), "a damaged file is reported");
 		CheckOneLine(error, "damaged file");
 		AgentConfig invalid = config;
 		invalid.environment.push_back({"BAD NAME", "x"});
-		Check(!uam::custom_acp::Save(root.path, invalid, &error), "an invalid configuration is not saved");
+		Check(!uam::custom_acp::Save(root.path, {invalid}, &error), "an invalid configuration is not saved");
 		CheckOneLine(error, "invalid save");
 	}
 
@@ -242,6 +259,7 @@ namespace
 	{
 		uam::custom_acp::ExecutableSearch search{{python.parent_path()}, false};
 		AgentConfig config;
+		config.id = "agent-launch";
 		std::vector<std::string> argv;
 		std::vector<std::pair<std::string, std::string>> environment;
 		CheckOneLine(uam::custom_acp::PrepareLaunch(config, search, false, argv, environment), "unconfigured launch");
@@ -284,6 +302,138 @@ namespace
 		CheckOneLine(missing, "bad command");
 		Check(missing.rfind("Custom ACP agent command not found: ", 0) == 0 && missing.find("uam-custom-acp-agent") != std::string::npos && argv.empty(),
 		    "a bad command gives one clear launch error: " + missing);
+	}
+
+	AgentConfig Approved(AgentConfig agent, std::string program)
+	{
+		agent = uam::custom_acp::Normalized(std::move(agent));
+		agent.approved_fingerprint = uam::custom_acp::LaunchFingerprint(agent);
+		agent.approved_executable = std::move(program);
+		return agent;
+	}
+
+	void TwoCustomAgentsKeepSeparateApprovals()
+	{
+		// Two agents with the same launch: allowing one must not allow the other.
+		AgentConfig first = uam::custom_acp::Normalized(SampleConfig());
+		first.id = "agent-first";
+		AgentConfig second = first;
+		second.id = "agent-second";
+		second.display_name = "Second";
+		std::vector<AgentConfig> agents{first, second};
+		Check(uam::custom_acp::ListValidationError(agents).empty(), "two agents with their own ids are a valid list");
+		const std::string fingerprint = uam::custom_acp::LaunchFingerprint(first);
+		Check(uam::custom_acp::Allow(agents, "agent-first", fingerprint, "/usr/bin/my-agent").empty(), "the first agent is allowed");
+		Check(uam::custom_acp::IsApproved(agents[0]) && !uam::custom_acp::IsApproved(agents[1]), "allowing one agent never allows another with the same command");
+		Check(agents[1].approved_executable.empty(), "the other agent records no program");
+		const std::string unknown = uam::custom_acp::Allow(agents, "agent-gone", fingerprint, "/usr/bin/my-agent");
+		CheckOneLine(unknown, "allow removed agent");
+		const std::string stale = uam::custom_acp::Allow(agents, "agent-second", "0000000000000000", "/usr/bin/my-agent");
+		CheckOneLine(stale, "allow stale command");
+		Check(stale.find("Second") != std::string::npos && !uam::custom_acp::IsApproved(agents[1]), "a command the user was not shown is not allowed, and the error names the agent: " + stale);
+
+		// The approvals survive a save and load each on their own agent.
+		TempDirectory root;
+		std::string error;
+		Check(uam::custom_acp::Save(root.path, agents, &error), "two agents save: " + error);
+		std::vector<AgentConfig> loaded;
+		Check(uam::custom_acp::Load(root.path, loaded, &error) && loaded.size() == 2 && uam::custom_acp::IsApproved(loaded[0]) && !uam::custom_acp::IsApproved(loaded[1]),
+		    "each agent keeps its own approval across a restart");
+		const std::string fresh = uam::custom_acp::NewAgentId(loaded);
+		Check(uam::custom_acp::FindAgent(loaded, fresh) == nullptr && fresh != uam::custom_acp::kMigratedAgentId, "a new id is not in use: " + fresh);
+	}
+
+	void ChangingOneAgentInvalidatesOnlyItsApproval()
+	{
+		AgentConfig first = SampleConfig();
+		first.id = "agent-first";
+		AgentConfig second = SampleConfig();
+		second.id = "agent-second";
+		second.command = "other-agent";
+		const std::vector<AgentConfig> previous{Approved(first, "/usr/bin/my-agent"), Approved(second, "/usr/bin/other-agent")};
+		std::vector<AgentConfig> next = previous;
+		next[0].arguments.push_back("--yolo");
+		next[1].display_name = "Renamed";
+		for (AgentConfig& agent : next)
+		{
+			agent.approved_fingerprint.clear();
+			agent.approved_executable.clear();
+		}
+		next = uam::custom_acp::WithApprovalsCarriedOver(std::move(next), previous);
+		Check(!uam::custom_acp::IsApproved(next[0]) && next[0].approved_executable.empty(), "the changed agent needs a new approval");
+		Check(uam::custom_acp::IsApproved(next[1]) && next[1].approved_executable == "/usr/bin/other-agent", "the other agent keeps its approval");
+
+		// An approval belongs to an id: a new agent copying an approved launch starts unapproved.
+		AgentConfig copy = previous[1];
+		copy.id = "agent-copy";
+		const std::vector<AgentConfig> added = uam::custom_acp::WithApprovalsCarriedOver({previous[1], copy}, previous);
+		Check(uam::custom_acp::IsApproved(added[0]) && !uam::custom_acp::IsApproved(added[1]), "a new agent never inherits another agent's approval");
+	}
+
+	void SingleAgentMigratesIntoList()
+	{
+		// The form an earlier build saved: one agent at the top level, version 1.
+		AgentConfig legacy = uam::custom_acp::Normalized(SampleConfig());
+		const nlohmann::json approved = {
+		    {"version", 1}, {"displayName", legacy.display_name}, {"command", legacy.command}, {"arguments", legacy.arguments},
+		    {"environment", nlohmann::json::array({{{"name", "AGENT_TOKEN"}, {"value", "secret value"}}, {{"name", "_DEBUG"}, {"value", "1"}}})},
+		    {"approvedFingerprint", uam::custom_acp::LaunchFingerprint(legacy)}, {"approvedExecutable", "/usr/bin/my-agent"}};
+		TempDirectory root;
+		WriteFile(uam::custom_acp::ConfigPath(root.path), approved.dump(2), false);
+		std::vector<AgentConfig> loaded;
+		std::string error;
+		Check(uam::custom_acp::Load(root.path, loaded, &error), "an earlier single-agent file loads: " + error);
+		Check(loaded.size() == 1 && loaded[0].id == uam::custom_acp::kMigratedAgentId && loaded[0].icon == uam::custom_acp::kDefaultIcon,
+		    "the single agent becomes the only agent of the list with a stable id");
+		Check(loaded[0].display_name == "My agent" && loaded[0].command == "my-agent" && loaded[0].arguments == legacy.arguments, "its launch is kept");
+		Check(uam::custom_acp::IsApproved(loaded[0]) && loaded[0].approved_executable == "/usr/bin/my-agent", "an unchanged launch keeps its approval");
+		AgentConfig chat_agent;
+		Check(uam::custom_acp::ResolveChatAgent(loaded, "", chat_agent).empty() && chat_agent.id == uam::custom_acp::kMigratedAgentId,
+		    "existing chats, which name no agent, keep using it");
+
+		nlohmann::json stale = approved;
+		stale["approvedFingerprint"] = "0123456789abcdef";
+		Check(uam::custom_acp::FromJson(stale, loaded, &error) && loaded.size() == 1 && !uam::custom_acp::IsApproved(loaded[0]) &&
+		    loaded[0].approved_fingerprint.empty(), "an approval whose launch hash no longer matches is not carried into the list");
+		Check(uam::custom_acp::FromJson(nlohmann::json{{"version", 1}}, loaded, &error) && loaded.empty(), "an empty earlier agent is not kept");
+		// Saved again, it is in the list form.
+		Check(uam::custom_acp::Load(root.path, loaded, &error) && uam::custom_acp::Save(root.path, loaded, &error), "the migrated list saves");
+		const nlohmann::json saved = nlohmann::json::parse(std::ifstream(uam::custom_acp::ConfigPath(root.path)));
+		Check(saved.value("version", 0) == 2 && saved["agents"].size() == 1 && saved["agents"][0].value("id", "") == "agent-1", "the saved form is the list");
+	}
+
+	void ChatWithDeletedAgentFailsClearly()
+	{
+		AgentConfig first = SampleConfig();
+		first.id = "agent-first";
+		AgentConfig second = SampleConfig();
+		second.id = "agent-second";
+		second.display_name = "Second";
+		std::vector<AgentConfig> agents{uam::custom_acp::Normalized(first), uam::custom_acp::Normalized(second)};
+		AgentConfig chosen;
+		Check(uam::custom_acp::ResolveChatAgent(agents, "agent-second", chosen).empty() && chosen.id == "agent-second", "a chat uses the agent it chose");
+		Check(uam::custom_acp::ResolveChatAgent(agents, "", chosen).empty() && chosen.id == "agent-first", "a chat that has not chosen uses the first agent");
+		std::erase_if(agents, [](const AgentConfig& agent) { return agent.id == "agent-second"; });
+		chosen = {};
+		const std::string removed = uam::custom_acp::ResolveChatAgent(agents, "agent-second", chosen);
+		CheckOneLine(removed, "removed agent");
+		Check(removed.find("removed") != std::string::npos && chosen.id.empty(), "a chat whose agent was removed fails clearly and never falls back to another agent: " + removed);
+		const std::string none = uam::custom_acp::ResolveChatAgent({}, "", chosen);
+		CheckOneLine(none, "no agents");
+	}
+
+	void RemoteLaunchRefusedNamesAgent()
+	{
+		AgentConfig agent = Approved(SampleConfig(), "/usr/bin/my-agent");
+		agent.display_name = "Goose helper";
+		agent = Approved(agent, "/usr/bin/my-agent");
+		std::vector<std::string> argv;
+		std::vector<std::pair<std::string, std::string>> environment;
+		const std::string remote = uam::custom_acp::PrepareLaunch(agent, {{}, false}, true, argv, environment);
+		CheckOneLine(remote, "remote launch");
+		Check(remote.find("Goose helper") != std::string::npos && remote.find("only on this computer") != std::string::npos,
+		    "the SSH refusal names the agent and says it runs only on this computer: " + remote);
+		Check(argv.empty() && environment.empty(), "nothing is prepared for an SSH launch");
 	}
 
 #if !defined(_WIN32)
@@ -441,6 +591,7 @@ namespace
 	{
 		TempDirectory workspace;
 		AgentConfig config;
+		config.id = "agent-fixture";
 		config.display_name = "Scripted fixture";
 		config.command = python.filename().string(); // Found on the search path, then launched by full path.
 		const std::string tricky_name = "Fixture; echo pwned $HOME `id` \"quoted\"";
@@ -525,6 +676,11 @@ int main(int argc, char** argv)
 		StorageCases();
 		ResolutionCases();
 		LaunchCheckCases(python);
+		TwoCustomAgentsKeepSeparateApprovals();
+		ChangingOneAgentInvalidatesOnlyItsApproval();
+		SingleAgentMigratesIntoList();
+		ChatWithDeletedAgentFailsClearly();
+		RemoteLaunchRefusedNamesAgent();
 #if !defined(_WIN32)
 		StdioSessionCase(python, fixture);
 		EarlyExitCase(python, fixture);

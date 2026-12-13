@@ -48,19 +48,25 @@ std::vector<std::string> CustomAcpProviderRuntime::BuildWorkerArgv(const Provide
 	return {};
 }
 
-std::vector<std::string> CustomAcpProviderRuntime::BuildStructuredLaunchArgv(const ProviderProfile&, const ChatSession&) const
+std::vector<std::string> CustomAcpProviderRuntime::BuildStructuredLaunchArgv(const ProviderProfile&, const ChatSession& chat) const
 {
-	// Diagnostics and launch details show the configured argument array; PrepareStructuredLaunch replaces it with the
-	// resolved executable after the launch checks pass.
-	return uam::custom_acp::LaunchArgv(uam::custom_acp::ActiveConfig());
+	// Diagnostics and launch details show the configured argument array of the chat's agent; PrepareStructuredLaunch
+	// replaces it with the resolved executable after the launch checks pass.
+	uam::custom_acp::AgentConfig agent;
+	if (!uam::custom_acp::ResolveChatAgent(uam::custom_acp::ActiveAgents(), chat.custom_acp_agent_id, agent).empty()) return {};
+	return uam::custom_acp::LaunchArgv(agent);
 }
 
-bool CustomAcpProviderRuntime::PrepareStructuredLaunch(uam::AcpSessionState&, const ProviderProfile&, std::string_view, bool remote,
+bool CustomAcpProviderRuntime::PrepareStructuredLaunch(uam::AcpSessionState& session, const ProviderProfile&, std::string_view, bool remote,
     std::vector<std::string>& argv, std::vector<std::pair<std::string, std::string>>& environment, std::string& error) const
 {
-	// Only the Settings configuration decides what starts: anything shared launch preparation appended is replaced.
+	// Only the Settings configuration of the chat's own agent decides what starts: anything shared launch preparation
+	// appended is replaced.
+	uam::custom_acp::AgentConfig agent;
+	error = uam::custom_acp::ResolveChatAgent(uam::custom_acp::ActiveAgents(), session.custom_acp_agent_id, agent);
+	if (!error.empty()) return false;
 	std::vector<std::string> launch_argv;
-	error = uam::custom_acp::PrepareLaunch(uam::custom_acp::ActiveConfig(), CustomAcpExecutableSearch(), remote, launch_argv, environment);
+	error = uam::custom_acp::PrepareLaunch(agent, CustomAcpExecutableSearch(), remote, launch_argv, environment);
 	if (!error.empty()) return false;
 	argv = std::move(launch_argv);
 	return true;
@@ -86,9 +92,11 @@ const IProviderRuntime& GetCustomAcpProviderRuntime()
 	return runtime;
 }
 
-void ApplyCustomAcpConfiguration(std::vector<ProviderProfile>& profiles, uam::custom_acp::AgentConfig config)
+void ApplyCustomAcpConfiguration(std::vector<ProviderProfile>& profiles, std::vector<uam::custom_acp::AgentConfig> agents)
 {
+	// With one agent its name labels the provider; with several, each chat shows its own agent and the provider keeps
+	// the generic name.
 	if (ProviderProfile* profile = ProviderProfileStore::FindById(profiles, uam::provider_ids::kCustomAcp); profile != nullptr)
-		profile->title = uam::custom_acp::DisplayName(config);
-	uam::custom_acp::SetActiveConfig(std::move(config));
+		profile->title = agents.size() == 1 ? uam::custom_acp::DisplayName(agents.front()) : std::string(uam::custom_acp::kDefaultDisplayName);
+	uam::custom_acp::SetActiveAgents(std::move(agents));
 }
