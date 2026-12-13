@@ -4660,13 +4660,20 @@ describe('ChatView', () => {
       toolButton?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
     })
     expect(document.body.textContent).toContain('Searching workspace symbols')
-    expect(document.body.querySelector('[role="dialog"]')?.parentElement?.className).toContain('tool-details-backdrop')
-    expect(document.body.querySelector('[role="dialog"]')?.parentElement?.parentElement).toBe(document.body)
-
-    const closeToolButton = document.body.querySelector('button[aria-label="Close tool details"]')
-    expect(closeToolButton).toBeTruthy()
+    // The tool details window is the shared modal Dialog: portalled, named by its title, focused, and it keeps Tab inside.
+    const toolDialog = document.body.querySelector<HTMLElement>('[role="dialog"]')!
+    expect(toolDialog.parentElement?.parentElement).toBe(document.body)
+    expect(toolDialog.getAttribute('aria-modal')).toBe('true')
+    expect(document.getElementById(toolDialog.getAttribute('aria-labelledby')!)?.textContent).toContain('Search symbols')
+    expect(toolDialog.contains(document.activeElement)).toBe(true)
+    const closeToolButton = toolDialog.querySelector<HTMLButtonElement>('button[aria-label="Close tool details"]')!
+    closeToolButton.focus()
+    const toolControls = Array.from(toolDialog.querySelectorAll<HTMLElement>('button:not([disabled]), [tabindex]:not([tabindex="-1"])'))
+    toolControls[toolControls.length - 1].focus()
+    act(() => { document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true })) })
+    expect(toolDialog.contains(document.activeElement)).toBe(true)
     act(() => {
-      closeToolButton?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+      closeToolButton.dispatchEvent(new MouseEvent('click', { bubbles: true }))
     })
     expect(document.body.textContent).not.toContain('Searching workspace symbols')
 
