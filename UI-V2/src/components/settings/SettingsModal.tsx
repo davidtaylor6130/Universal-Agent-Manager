@@ -1,4 +1,5 @@
 import { VcsSettingsSection } from './VcsSettingsSection'
+import { VcsAdapterSettings } from './VcsAdapterSettings'
 import { StorageCleanupSettingsSection } from './StorageCleanupSettingsSection'
 import { NativeHistorySettings } from './NativeHistorySettings'
 import { DataFolderSettingsSection, type DataFolderSettingsHandle } from './DataFolderSettingsSection'
@@ -2091,7 +2092,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
       )
     }
 
-    if (selectedSection === 'vcs') return <VcsSettingsSection ref={vcsRef} />
+    if (selectedSection === 'vcs') return <div className="grid gap-0"><VcsSettingsSection ref={vcsRef} /><VcsAdapterSettings /></div>
     if (selectedSection === 'storage-cleanup') return <div className="grid gap-0"><DataFolderSettingsSection ref={dataFolderRef} /><StorageCleanupSettingsSection ref={cleanupRef} /></div>
 
     if (selectedSection === 'defaults') {

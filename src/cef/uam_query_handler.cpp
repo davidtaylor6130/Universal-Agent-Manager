@@ -430,6 +430,10 @@ bool UamQueryHandler::DispatchAction(std::string_view action, CefRefPtr<CefBrows
 		{"setCustomAcpAgent", &UamQueryHandler::HandleSetCustomAcpAgent},
 		{"allowCustomAcpAgent", &UamQueryHandler::HandleAllowCustomAcpAgent},
 #endif
+		{"getVcsAdapters", &UamQueryHandler::HandleGetVcsAdapters},
+		{"addVcsAdapter", &UamQueryHandler::HandleAddVcsAdapter},
+		{"approveVcsAdapter", &UamQueryHandler::HandleApproveVcsAdapter},
+		{"removeVcsAdapter", &UamQueryHandler::HandleRemoveVcsAdapter},
 		{"setUamAgentPreferences", &UamQueryHandler::HandleSetUamAgentPreferences},
 		{"setSidebarSettings", &UamQueryHandler::HandleSetSidebarSettings},
 		{"setSidebarChatOrder", &UamQueryHandler::HandleSetSidebarChatOrder},

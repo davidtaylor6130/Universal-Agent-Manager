@@ -723,6 +723,7 @@ add_library(uam_core_objects OBJECT
   src/app/shell_action_service.cpp
   src/app/theme_service.cpp
   src/app/vcs_commit_service.cpp
+  src/app/vcs_adapter_registry.cpp
   src/app/workspace_vcs_context_service.cpp
   src/app/svn_branch_service.cpp
   src/app/svn_history.cpp
@@ -838,6 +839,7 @@ add_library(uam_app_objects OBJECT
   src/cef/html_view_render_check.cpp
   src/cef/workspace_handlers.cpp
   src/cef/vcs_handlers.cpp
+  src/cef/vcs_adapter_handlers.cpp
   src/cef/terminal_handlers.cpp
   src/cef/dictation_handlers.cpp
   src/cef/attachment_preview_handlers.cpp
@@ -1923,6 +1925,7 @@ if(UAM_BUILD_TESTS)
     tests/chat_title_tests.cpp
     tests/vcs_provider_tests.cpp
     tests/vcs_settings_tests.cpp
+    tests/vcs_adapter_registry_tests.cpp
     tests/chat_snooze_tests.cpp
     tests/workspace_file_preview_tests.cpp
     tests/workspace_lease_tests.cpp
