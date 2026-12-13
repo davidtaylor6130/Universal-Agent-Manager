@@ -61,7 +61,8 @@ export function svnBranchMessage(name: string, source: SvnBranchSource, workingC
   return `Create branch ${name} from ${source === 'mainLine' ? `${mainLine} at HEAD` : `${readableSvnPath(workingCopy) || 'the working copy'} r${revision}`}`
 }
 
-/** Composer branch tab that opens a branch picker. Only rendered when the backend advertises branchSwitching. */
+/** Composer branch tab that opens a branch picker. While `disabled` it stays visible and focusable (aria-disabled) and its
+ * tooltip and accessible description give `disabledReason`, so a chat that cannot switch shows why instead of hiding the tab. */
 export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disabledReason, onSwitched, vcsType: initialVcsType = 'git' }: {
   chatId: string
   branch: string
@@ -333,17 +334,19 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
     <button
       ref={triggerRef}
       type="button"
-      disabled={disabled || busy}
+      disabled={busy && !disabled}
+      aria-disabled={disabled || undefined}
+      aria-describedby={disabled ? `${dialogId}-disabled-reason` : undefined}
       aria-label={vcsType === 'svn' ? `Switch SVN folder, current ${svnPath ? `${svnPath} ` : ''}revision ${displayedRevision}${svnContextError ? `. ${svnContextError}` : ''}` : pendingBranch ? `Switch branch, ${pendingBranch} pending, created from ${branch} on first message` : `Switch branch, current ${branch}`}
       aria-haspopup="dialog"
       aria-expanded={open}
       aria-controls={open ? dialogId : undefined}
-      onClick={() => (open ? setOpen(false) : void openPicker())}
+      onClick={() => { if (disabled) return; if (open) setOpen(false); else void openPicker() }}
       onBlur={(event) => {
         const next = event.relatedTarget as Node | null
         if (open && next && !document.getElementById(dialogId)?.contains(next) && !event.currentTarget.contains(next)) setOpen(false)
       }}
-      className="inline-flex min-w-0 items-center gap-1 truncate rounded-sm px-1 text-xs hover:bg-[var(--surface-up)] disabled:opacity-50"
+      className="inline-flex min-w-0 items-center gap-1 truncate rounded-sm px-1 text-xs hover:bg-[var(--surface-up)] disabled:opacity-50 aria-disabled:opacity-50 aria-disabled:hover:bg-transparent"
       style={{ color: 'inherit', cursor: disabled ? 'default' : 'pointer' }}
     >
       {pendingBranch && vcsType !== 'svn' ? <GitBranchPlus size={12} aria-hidden /> : <GitBranch size={12} aria-hidden />}
@@ -356,6 +359,7 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
       <Tooltip label={disabled ? disabledReason : triggerTitle}>
         <span className="inline-flex min-w-0">{trigger}</span>
       </Tooltip>
+      {disabled && <span id={`${dialogId}-disabled-reason`} hidden>{disabledReason}</span>}
       {!open && switchError && <Tooltip label={switchError}>
         <span role="alert" aria-label="Branch switch needs attention" tabIndex={0} className="ml-1 inline-flex shrink-0 rounded-sm" style={{ color: 'var(--error)', cursor: 'help' }}>
           <AlertTriangle size={14} aria-hidden />

@@ -299,12 +299,21 @@ it('keeps a Git snapshot label when its SVN source has no Git selection route', 
   } finally { cleanup() }
 })
 
-it('does not open while the agent is working', async () => {
-  const { host, cleanup } = render({ disabled: true })
-  expect(trigger(host).disabled).toBe(true)
-  await act(async () => { trigger(host).click() })
-  expect(send).not.toHaveBeenCalled()
-  cleanup()
+it('stays focusable and explains why while it cannot open', async () => {
+  const reason = 'Branch switching is available only for chats on this computer, not on an SSH host.'
+  const { host, cleanup } = render({ disabled: true, disabledReason: reason })
+  try {
+    const button = trigger(host)
+    expect(button.disabled).toBe(false)
+    expect(button.getAttribute('aria-disabled')).toBe('true')
+    expect(document.getElementById(button.getAttribute('aria-describedby')!)?.textContent).toBe(reason)
+    act(() => button.focus())
+    expect(document.activeElement).toBe(button)
+    await act(async () => { button.click() })
+    expect(send).not.toHaveBeenCalled()
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull()
+    expect(button.textContent).toBe('main')
+  } finally { cleanup() }
 })
 
 it('focuses SVN confirmation after combobox keyboard selection', async () => {
