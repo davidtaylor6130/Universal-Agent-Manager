@@ -83,6 +83,7 @@ import type {
   VcsHistoryPage,
   VcsOriginReply,
   VcsOriginView,
+  VcsOpenInAction,
   VcsUpdateResult,
   VcsResolveChoice,
   VcsResolveResult,
@@ -1702,6 +1703,22 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       const reply = sanitizeVcsOriginReply(cefPayloadOrRawResponse(response))
       if (!reply) throw new Error('The branch origin reply was not understood.')
       return reply
+    },
+
+    getVcsOpenIn: async (id: string, vcsType: VcsType): Promise<VcsOpenInAction[]> => {
+      // Browser preview only: a folder with no remote to open.
+      if (!isCefContext()) return [{ id: 'reveal', label: 'Reveal folder', url: '', disabledReason: '' }]
+      const response = await sendToCEF({ action: 'getVcsOpenIn', payload: { chatId: id, vcsType } }, false)
+      if (!response.ok) throw new Error(response.error || 'Failed to read where this repository can be opened.')
+      const data = cefPayloadOrRawResponse(response)
+      const actions = isRecord(data) && Array.isArray(data.actions) ? data.actions : []
+      return actions.flatMap((action): VcsOpenInAction[] => {
+        if (!isRecord(action) || (action.id !== 'browser' && action.id !== 'reveal')) return []
+        const url = stringOr(action.url)
+        // Only a web address may reach window.open; the native side already refuses anything else.
+        if (action.id === 'browser' && !/^https?:\/\//i.test(url)) return []
+        return [{ id: action.id, label: stringOr(action.label) || (action.id === 'browser' ? 'Open remote in browser' : 'Reveal folder'), url, disabledReason: stringOr(action.disabledReason) }]
+      })
     },
 
     updateVcsWorkspace: async (id: string, vcsType: VcsType, requestId?: string): Promise<VcsUpdateResult> => {

@@ -157,6 +157,22 @@ namespace uam
 		VcsHistoryPage page;
 	};
 
+	/// <summary>One "open in" action for the commit panel: `browser` opens `url`, the repository's web page; `reveal` shows the
+	/// workspace folder in the file manager. A non-empty `disabled_reason` keeps the action visible but unavailable.</summary>
+	struct VcsOpenInAction
+	{
+		std::string id;
+		std::string label;
+		std::string url;
+		std::string disabled_reason;
+	};
+
+	struct VcsOpenInReply
+	{
+		std::string error;
+		std::vector<VcsOpenInAction> actions;
+	};
+
 	struct VcsUpdateResult
 	{
 		bool ok = false;
@@ -205,6 +221,8 @@ namespace uam
 		VcsResolveResult Resolve(const AppState& app, const ChatSession& chat, VcsType type, const std::string& path, const std::string& accept, std::stop_token stop = {}) const;
 		/// <summary>Compares the workspace's branch or tag with the path it was copied from; see VcsOriginRequest.</summary>
 		VcsOriginReply Origin(const AppState& app, const ChatSession& chat, VcsType type, const VcsOriginRequest& request, std::stop_token stop = {}) const;
+		/// <summary>The system's "open in" actions for the chat's workspace; reads the repository address, so call it on a worker.</summary>
+		VcsOpenInReply OpenIn(const AppState& app, const ChatSession& chat, VcsType type, std::stop_token stop = {}) const;
 		VcsCommitMessageSuggestion GenerateMessage(const AppState& app, const ChatSession& chat, VcsType type, const std::vector<std::string>& files) const;
 		static std::string BuildCommitMessagePromptForTests(const VcsCommitStatus& status, const std::vector<std::string>& selected_files);
 		static VcsCommitMessageSuggestion ParseWorkerOutputForTests(const std::string& output, std::string_view worker_provider_id = {});

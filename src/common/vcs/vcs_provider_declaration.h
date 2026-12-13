@@ -75,6 +75,8 @@ namespace uam::vcs
 		OriginComparison,
 		/// Mark a conflicted path resolved, keeping the working file, the repository's version or the local version.
 		Resolve,
+		/// Open the repository's web page in the browser and reveal the workspace folder in the file manager.
+		OpenIn,
 	};
 
 	/// <summary>Stable bridge name for a capability.</summary>
@@ -95,19 +97,20 @@ namespace uam::vcs
 		case VcsCapability::Update: return "update";
 		case VcsCapability::OriginComparison: return "originComparison";
 		case VcsCapability::Resolve: return "resolve";
+		case VcsCapability::OpenIn: return "openIn";
 		}
 		return "";
 	}
 
-	inline constexpr std::array<VcsCapability, 9> kGitCapabilities = {
+	inline constexpr std::array<VcsCapability, 10> kGitCapabilities = {
 	    VcsCapability::Status, VcsCapability::Diff, VcsCapability::Commit, VcsCapability::ChatComparison, VcsCapability::RevisionComparison,
-	    VcsCapability::BranchList, VcsCapability::BranchCreate, VcsCapability::BranchSwitch, VcsCapability::WorkspaceIsolation};
+	    VcsCapability::BranchList, VcsCapability::BranchCreate, VcsCapability::BranchSwitch, VcsCapability::WorkspaceIsolation, VcsCapability::OpenIn};
 	// SVN has no chat or revision comparison in the panel. Its branch listing, creation (a server-side copy, then a switch) and switching
 	// are local-only, and its isolation is a managed local Git snapshot. Git has no History, Update, origin comparison or Resolve in the panel yet.
-	inline constexpr std::array<VcsCapability, 11> kSvnCapabilities = {
+	inline constexpr std::array<VcsCapability, 12> kSvnCapabilities = {
 	    VcsCapability::Status, VcsCapability::Diff, VcsCapability::Commit,
 	    VcsCapability::BranchList, VcsCapability::BranchCreate, VcsCapability::BranchSwitch, VcsCapability::WorkspaceIsolation,
-	    VcsCapability::History, VcsCapability::Update, VcsCapability::OriginComparison, VcsCapability::Resolve};
+	    VcsCapability::History, VcsCapability::Update, VcsCapability::OriginComparison, VcsCapability::Resolve, VcsCapability::OpenIn};
 
 	/// <summary>Static facts about one version-control system. Lives below the application layer so the
 	/// command filter can read each system's allow-list.</summary>

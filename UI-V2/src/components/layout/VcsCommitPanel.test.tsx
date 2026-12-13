@@ -177,3 +177,69 @@ describe('commit panel layout', () => {
     } finally { act(() => useAppStore.setState({ commitVcsChanges: original })) }
   })
 })
+
+describe('open in actions', () => {
+  function withStatus(capabilities: string[] | undefined) {
+    useAppStore.setState({
+      getVcsCommitStatus: vi.fn(async () => ({
+        available: true, vcsTypes: ['git'], activeVcsType: 'git', workspaceDirectory: '/tmp/a', branchOrRevision: 'main',
+        changedFiles: [], lineStatsReady: true, warning: '', error: '', capabilities,
+      })),
+    } as Partial<ReturnType<typeof useAppStore.getState>>)
+  }
+  const trigger = () => host.querySelector<HTMLButtonElement>('[aria-label="Open in"]')
+  const items = () => Array.from(document.querySelectorAll<HTMLButtonElement>('[role="menu"][aria-label="Open in"] [role="menuitem"]'))
+
+  it('shows the actions the system declares and opens each through its existing route', async () => {
+    withStatus(['status', 'diff', 'commit', 'openIn'])
+    const getVcsOpenIn = vi.fn(async () => [
+      { id: 'browser' as const, label: 'Open remote in browser', url: 'https://github.com/owner/repo', disabledReason: '' },
+      { id: 'reveal' as const, label: 'Reveal folder', url: '', disabledReason: '' },
+    ])
+    const openSessionWorkspace = vi.fn(async () => true)
+    const open = vi.spyOn(window, 'open').mockImplementation(() => null)
+    useAppStore.setState({ getVcsOpenIn, openSessionWorkspace })
+    try {
+      await act(async () => root.render(<VcsCommitPanel />))
+      await act(async () => trigger()!.click())
+      expect(getVcsOpenIn).toHaveBeenCalledWith('chat-a', 'git')
+      expect(items().map((item) => item.getAttribute('aria-label'))).toEqual(['Open remote in browser', 'Reveal folder'])
+      await act(async () => items()[0].click())
+      expect(open).toHaveBeenCalledWith('https://github.com/owner/repo', '_blank', 'noopener')
+      await act(async () => trigger()!.click())
+      await act(async () => items()[1].click())
+      expect(openSessionWorkspace).toHaveBeenCalledWith('chat-a')
+    } finally {
+      open.mockRestore()
+    }
+  })
+
+  it('offers no Open in menu when the system does not declare it', async () => {
+    withStatus(['status', 'diff', 'commit'])
+    const getVcsOpenIn = vi.fn(async () => [])
+    useAppStore.setState({ getVcsOpenIn })
+    await act(async () => root.render(<VcsCommitPanel />))
+    expect(host.querySelector('[aria-label="Refresh VCS status"]')).not.toBeNull()
+    expect(trigger()).toBeNull()
+    expect(getVcsOpenIn).not.toHaveBeenCalled()
+  })
+
+  it('keeps Reveal folder visible but unavailable with its reason for an SSH chat', async () => {
+    withStatus(['status', 'openIn'])
+    const reason = 'Only a workspace on this computer can be revealed.'
+    const openSessionWorkspace = vi.fn(async () => false)
+    useAppStore.setState((state) => ({
+      sessions: state.sessions.map((session) => session.id === 'chat-a' ? { ...session, executionHostId: 'remote' } : session),
+      getVcsOpenIn: vi.fn(async () => [{ id: 'reveal' as const, label: 'Reveal folder', url: '', disabledReason: reason }]),
+      openSessionWorkspace,
+    }))
+    await act(async () => root.render(<VcsCommitPanel />))
+    await act(async () => trigger()!.click())
+    const [reveal] = items()
+    expect(items()).toHaveLength(1)
+    expect(reveal.getAttribute('aria-disabled')).toBe('true')
+    expect(reveal.title).toBe(reason)
+    await act(async () => reveal.click())
+    expect(openSessionWorkspace).not.toHaveBeenCalled()
+  })
+})

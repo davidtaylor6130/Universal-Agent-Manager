@@ -194,6 +194,113 @@ UAM_TEST(VcsProviderReadOnlyListsApplyOnlyToTheirOwnExecutable)
 	UAM_ASSERT(!IsReadOnlyCommand("hg status"));
 }
 
+namespace
+{
+	/// The provider's "open in" actions for a repository whose address read prints `address`, recording what it ran.
+	std::vector<uam::VcsOpenInAction> OpenInFor(const uam::VcsType type, const std::string& address, const bool local = true, std::vector<std::string>* ran = nullptr, const bool read_ok = true)
+	{
+		const uam::VcsCommandRunner run = [&](const std::vector<std::string>& args, int)
+		{
+			if (ran != nullptr) *ran = args;
+			ProcessExecutionResult result;
+			result.ok = read_ok;
+			result.exit_code = read_ok ? 0 : 1;
+			result.output = address + "\n";
+			return result;
+		};
+		return uam::VcsProviderFor(type).OpenIn(run, local);
+	}
+
+	std::string BrowserUrlOf(const std::vector<uam::VcsOpenInAction>& actions)
+	{
+		const auto found = std::ranges::find_if(actions, [](const uam::VcsOpenInAction& action) { return action.id == "browser"; });
+		return found == actions.end() ? std::string("<none>") : found->url;
+	}
+}
+
+UAM_TEST(OpenInActionsRejectNonHttpUrls)
+{
+	for (const uam::VcsType type : {uam::VcsType::Git, uam::VcsType::Svn})
+		UAM_ASSERT(uam::ranges::Contains(uam::VcsProviderFor(type).Declaration().capabilities, uam::vcs::VcsCapability::OpenIn));
+	UAM_ASSERT_EQ(std::string(uam::vcs::VcsCapabilityId(uam::vcs::VcsCapability::OpenIn)), std::string("openIn"));
+
+	std::vector<std::string> ran;
+	const std::vector<uam::VcsOpenInAction> svn = OpenInFor(uam::VcsType::Svn, "https://svn.example.org/repos/project/trunk", true, &ran);
+	UAM_ASSERT_EQ(ran, (std::vector<std::string>{"info", "--non-interactive", "--show-item", "url", "--", "."}));
+	UAM_ASSERT_EQ(svn.size(), std::size_t{2});
+	UAM_ASSERT_EQ(svn[0].id, std::string("browser"));
+	UAM_ASSERT_EQ(svn[0].url, std::string("https://svn.example.org/repos/project/trunk"));
+	UAM_ASSERT_EQ(svn[1].id, std::string("reveal"));
+	UAM_ASSERT_EQ(OpenInFor(uam::VcsType::Git, "http://git.example.org/team/app.git", true, &ran)[0].url, std::string("http://git.example.org/team/app"));
+	UAM_ASSERT_EQ(ran, (std::vector<std::string>{"remote", "get-url", "origin"}));
+
+	// Only http(s) reaches the browser: SVN's own protocols, local repositories and Git's daemon protocol give no web page.
+	for (const char* address : {"svn://svn.example.org/repos/project/trunk", "svn+ssh://alice@svn.example.org/repos/project/trunk", "file:///srv/svn/project/trunk", "javascript:alert(1)"})
+	{
+		const std::vector<uam::VcsOpenInAction> actions = OpenInFor(uam::VcsType::Svn, address);
+		UAM_ASSERT_EQ(BrowserUrlOf(actions), std::string("<none>"));
+		UAM_ASSERT_EQ(actions.size(), std::size_t{1});
+		UAM_ASSERT_EQ(actions[0].id, std::string("reveal"));
+	}
+	for (const char* address : {"git://github.com/owner/repo.git", "file:///srv/git/repo.git", "/srv/git/repo.git", "C:/repos/app", "../shared/repo.git", "ftp://example.org/repo", "https://exa mple.org/repo", ""})
+		UAM_ASSERT_EQ(BrowserUrlOf(OpenInFor(uam::VcsType::Git, address)), std::string("<none>"));
+	// A repository without an origin offers only the folder.
+	UAM_ASSERT_EQ(BrowserUrlOf(OpenInFor(uam::VcsType::Git, "https://github.com/owner/repo", true, nullptr, false)), std::string("<none>"));
+}
+
+UAM_TEST(OpenInStripsCredentialsFromRemote)
+{
+	UAM_ASSERT_EQ(BrowserUrlOf(OpenInFor(uam::VcsType::Git, "https://user:ghp_secret@github.com/owner/repo.git")), std::string("https://github.com/owner/repo"));
+	UAM_ASSERT_EQ(BrowserUrlOf(OpenInFor(uam::VcsType::Git, "https://oauth2:p@ss@gitlab.example.com:8443/group/repo/")), std::string("https://gitlab.example.com:8443/group/repo"));
+	UAM_ASSERT_EQ(BrowserUrlOf(OpenInFor(uam::VcsType::Svn, "https://alice:hunter2@svn.example.org/repos/project/branches/feature")), std::string("https://svn.example.org/repos/project/branches/feature"));
+	UAM_ASSERT_EQ(BrowserUrlOf(OpenInFor(uam::VcsType::Svn, "HTTP://bob@svn.example.org:8080/repos/p")), std::string("http://svn.example.org:8080/repos/p"));
+	for (const uam::VcsOpenInAction& action : OpenInFor(uam::VcsType::Git, "git@github.com:owner/repo.git"))
+		UAM_ASSERT(action.url.find('@') == std::string::npos);
+}
+
+UAM_TEST(OpenInGitSshRemoteMapsToHttps)
+{
+	UAM_ASSERT_EQ(BrowserUrlOf(OpenInFor(uam::VcsType::Git, "git@github.com:owner/repo.git")), std::string("https://github.com/owner/repo"));
+	UAM_ASSERT_EQ(BrowserUrlOf(OpenInFor(uam::VcsType::Git, "github.com:owner/repo")), std::string("https://github.com/owner/repo"));
+	UAM_ASSERT_EQ(BrowserUrlOf(OpenInFor(uam::VcsType::Git, "ssh://git@gitlab.example.com/group/sub/repo.git")), std::string("https://gitlab.example.com/group/sub/repo"));
+	UAM_ASSERT_EQ(BrowserUrlOf(OpenInFor(uam::VcsType::Git, "ssh://git@github.com:22/owner/repo.git")), std::string("https://github.com/owner/repo"));
+	// Ambiguous: another SSH port, a host alias from ssh config, an absolute or home path, or a single path segment.
+	for (const char* address : {"ssh://git@git.example.com:2222/owner/repo.git", "gh:owner/repo", "git@github.com:/srv/repo.git", "git@github.com:~alice/repo.git",
+	         "ssh://git@github.com/~alice/repo", "git@github.com:repo.git", "ssh://git@github.com/repo", "git@github.com:owner/../repo", "git@github.com:owner/repo?x=1"})
+		UAM_ASSERT_EQ(BrowserUrlOf(OpenInFor(uam::VcsType::Git, address)), std::string("<none>"));
+	// SVN addresses are never rewritten: an scp-style string is not an SVN URL.
+	UAM_ASSERT_EQ(BrowserUrlOf(OpenInFor(uam::VcsType::Svn, "git@github.com:owner/repo.git")), std::string("<none>"));
+}
+
+UAM_TEST(OpenInRevealRefusedForSshChat)
+{
+	for (const uam::VcsType type : {uam::VcsType::Git, uam::VcsType::Svn})
+	{
+		const std::vector<uam::VcsOpenInAction> local = OpenInFor(type, "https://example.org/owner/repo", true);
+		const std::vector<uam::VcsOpenInAction> remote = OpenInFor(type, "https://example.org/owner/repo", false);
+		UAM_ASSERT_EQ(remote.size(), std::size_t{2});
+		UAM_ASSERT_EQ(remote.back().id, std::string("reveal"));
+		UAM_ASSERT(local.back().disabled_reason.empty());
+		UAM_ASSERT(!remote.back().disabled_reason.empty());
+		// The web page stays available for an SSH chat: it is the repository's, not the host's.
+		UAM_ASSERT(remote.front().disabled_reason.empty());
+	}
+
+	// Through the service: an SSH chat whose host cannot be reached still offers the folder action, unavailable with its reason.
+	uam::AppState app;
+	ChatSession chat;
+	chat.execution_host_id = "missing-remote-host";
+	chat.workspace_directory = "/home/alice/project";
+	app.settings.git_enabled = true;
+	const uam::VcsOpenInReply reply = uam::VcsCommitService().OpenIn(app, chat, uam::VcsType::Git);
+	UAM_ASSERT(reply.error.empty());
+	UAM_ASSERT_EQ(reply.actions.size(), std::size_t{1});
+	UAM_ASSERT_EQ(reply.actions[0].id, std::string("reveal"));
+	UAM_ASSERT(!reply.actions[0].disabled_reason.empty());
+	app.settings.git_enabled = false;
+	UAM_ASSERT(uam::VcsCommitService().OpenIn(app, chat, uam::VcsType::Git).error.find("disabled") != std::string::npos);
+}
+
 UAM_TEST(VcsBranchPickerRoutesThroughEachSystemsProvider)
 {
 	const uam::VcsProvider& git = uam::VcsProviderFor(uam::VcsType::Git);

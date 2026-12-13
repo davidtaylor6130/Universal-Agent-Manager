@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
-import { ArrowDownToLine, CheckCircle2, ChevronRight, Circle, FileCheck2, FolderGit2, GitBranch, GitCommitHorizontal, GitMerge, History, LoaderCircle, MessageSquareDiff, PanelRightClose, RotateCw, Sparkles, TriangleAlert, Undo2, Download } from 'lucide-react'
+import { ArrowDownToLine, CheckCircle2, ChevronRight, Circle, ExternalLink, FileCheck2, FolderGit2, FolderOpen, GitBranch, GitCommitHorizontal, GitMerge, Globe, History, LoaderCircle, MessageSquareDiff, PanelRightClose, RotateCw, Sparkles, TriangleAlert, Undo2, Download } from 'lucide-react'
 import { useAppStore, type VcsChangedFile, type VcsCommitStatus, type VcsType } from '../../store/useAppStore'
-import type { VcsResolveChoice, VcsUpdateResult } from '../../store/cpp/types'
+import type { VcsOpenInAction, VcsResolveChoice, VcsUpdateResult } from '../../store/cpp/types'
 import { Button, ConfirmDialog, IconButton, MenuItem, MenuSelect, Presence, RowButton, SectionHeader, Tab, Tabs, Tooltip, ViewportMenu, usePresence } from '../ui'
 import { RepositoryDiffDialog } from '../shared/RepositoryDiffDialog'
 import { RecordedChatEdits } from './RecordedChatEdits'
@@ -132,6 +132,79 @@ function ConflictActions({ file, kind, disabledReason, onChoose }: { file: VcsCh
             onSelect={() => { setOpen(false); triggerRef.current?.focus(); onChoose(choice.accept) }}
           />
         ))}
+      </ViewportMenu>
+    )}
+  </>
+}
+
+/** "Open in" menu: the system's actions are read when it opens. The web page goes through the page's external-link route
+ * (http and https only) and the folder through the existing open-workspace route, which refuses SSH workspaces itself. */
+function OpenInActions({ chatId, vcsType, onError }: { chatId: string; vcsType: VcsType; onError: (message: string) => void }) {
+  const getVcsOpenIn = useAppStore((s) => s.getVcsOpenIn)
+  const openSessionWorkspace = useAppStore((s) => s.openSessionWorkspace)
+  const [open, setOpen] = useState(false)
+  const [actions, setActions] = useState<VcsOpenInAction[] | null>(null)
+  const latestRequestRef = useRef(0)
+  const triggerRef = useRef<HTMLButtonElement>(null)
+  const presence = usePresence(open)
+  const menuId = useId()
+  const toggle = () => {
+    if (open) { setOpen(false); return }
+    const request = ++latestRequestRef.current
+    setActions(null)
+    setOpen(true)
+    getVcsOpenIn(chatId, vcsType).then(
+      (read) => { if (latestRequestRef.current === request) setActions(read) },
+      (error: unknown) => {
+        if (latestRequestRef.current !== request) return
+        setOpen(false)
+        onError(error instanceof Error && error.message ? error.message : 'Failed to read where this repository can be opened.')
+      })
+  }
+  const choose = (action: VcsOpenInAction) => {
+    setOpen(false)
+    triggerRef.current?.focus()
+    if (action.id === 'browser') window.open(action.url, '_blank', 'noopener')
+    else void openSessionWorkspace(chatId).then((ok) => { if (!ok) onError('Failed to open the workspace folder.') })
+  }
+  return <>
+    <IconButton
+      ref={triggerRef}
+      icon={<ExternalLink size={16} aria-hidden />}
+      label="Open in"
+      tooltipSide="bottom"
+      aria-haspopup="menu"
+      aria-expanded={open}
+      aria-controls={open ? menuId : undefined}
+      onClick={toggle}
+    />
+    {presence.mounted && (
+      <ViewportMenu
+        anchorRef={triggerRef}
+        align="end"
+        id={menuId}
+        role="menu"
+        aria-label="Open in"
+        aria-busy={actions === null || undefined}
+        data-state={presence.closing ? 'closed' : 'open'}
+        onRequestClose={() => setOpen(false)}
+        className="rounded-md p-1"
+        style={{ minWidth: 220, background: 'var(--surface)', border: '1px solid var(--border-bright)', boxShadow: 'var(--elev-3)' }}
+      >
+        {actions === null
+          ? <MenuItem icon={<LoaderCircle size={14} aria-hidden className="animate-spin motion-reduce:animate-none" />} label="Reading the repository…" disabled />
+          : actions.map((action) => (
+            <MenuItem
+              key={action.id}
+              icon={action.id === 'browser' ? <Globe size={14} aria-hidden /> : <FolderOpen size={14} aria-hidden />}
+              label={action.label}
+              detail={action.id === 'browser' ? action.url : action.disabledReason || undefined}
+              detailLayout="stacked"
+              disabled={Boolean(action.disabledReason)}
+              disabledReason={action.disabledReason || undefined}
+              onSelect={() => choose(action)}
+            />
+          ))}
       </ViewportMenu>
     )}
   </>
@@ -334,6 +407,7 @@ export function VcsCommitPanel() {
   const mixedRevision = status.activeVcsType === 'svn' && /^\d+:\d+$/.test(status.branchOrRevision)
   const shownRevision = status.activeVcsType === 'svn' && /^\d/.test(status.branchOrRevision) ? `r${status.branchOrRevision}` : status.branchOrRevision
   const resolveAvailable = systemEnabled && capabilities.includes('resolve')
+  const openInAvailable = sourceEnabled && sourceCapabilities.includes('openIn')
 
   /** Shows an update's progress and outcome while its chat stays selected; switching away and back picks it up again. */
   const followUpdate = useCallback(async (sourceSessionId: string, vcsType: VcsType, running: { requestId: string; vcsType: VcsType; result: Promise<VcsUpdateResult> }) => {
@@ -415,6 +489,12 @@ export function VcsCommitPanel() {
           <div className="uam-rv-title">Commit</div>
           <div className="truncate text-xs" title={status.workspaceDirectory} style={{ color: 'var(--text-3)' }}>{status.workspaceDirectory.split(/[\\/]/).filter(Boolean).pop() || 'No workspace selected'}</div>
         </div>
+        {openInAvailable && activeSessionId && <OpenInActions
+          key={JSON.stringify([activeSessionId, session?.workspaceDirectory, session?.workspaceWorktreeDirectory, session?.executionHostId, sourceVcsType])}
+          chatId={activeSessionId}
+          vcsType={sourceVcsType}
+          onError={(message) => { setNoticeTone('error'); setNotice(message); setNoticeLines([]) }}
+        />}
         <IconButton
           icon={<RotateCw size={16} />}
           label="Refresh VCS status"

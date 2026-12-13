@@ -26,6 +26,7 @@
 #include "common/utils/string_utils.h"
 #include "common/vcs/git_command.h"
 #include "common/vcs/svn_environment.h"
+#include "common/vcs/vcs_open_in.h"
 #include "remote/runner_client.h"
 
 #include <nlohmann/json.hpp>
@@ -80,6 +81,18 @@ namespace uam
 		constexpr std::size_t kGitPorcelainPathOffset = 3;
 		constexpr std::string_view kRemoteVcsUnavailable =
 		    "The remote VCS helper is unavailable.";
+
+		/// The "open in" actions every system offers: the web page when its repository address gave one, then Reveal folder,
+		/// which the file manager can show only for a workspace on this computer.
+		std::vector<VcsOpenInAction> OpenInActions(const ProcessExecutionResult& address, const bool git, const bool local_workspace)
+		{
+			std::vector<VcsOpenInAction> actions;
+			if (CommandSucceeded(address))
+				if (std::optional<std::string> url = vcs::BrowserUrlForRemote(address.output, git))
+					actions.push_back({"browser", "Open remote in browser", std::move(*url), {}});
+			actions.push_back({"reveal", "Reveal folder", {}, local_workspace ? std::string{} : std::string("Only a workspace on this computer can be revealed.")});
+			return actions;
+		}
 
 
 	}
@@ -1787,6 +1800,10 @@ namespace uam
 			VcsType Type() const override { return VcsType::Git; }
 			const vcs::VcsProviderDeclaration& Declaration() const override { return vcs::kGitProviderDeclaration; }
 			bool Enabled(const AppSettings& settings) const override { return settings.git_enabled; }
+			std::vector<VcsOpenInAction> OpenIn(const VcsCommandRunner& run, const bool local_workspace) const override
+			{
+				return OpenInActions(run({"remote", "get-url", "origin"}, kVcsCommandTimeoutMs), true, local_workspace);
+			}
 
 			bool BranchesAreLocated() const override { return false; }
 			bool DefersBranchCreation() const override { return true; }
@@ -2245,6 +2262,10 @@ namespace uam
 			VcsUpdateResult Update(const VcsCommandRunner& run) const override { return svn_history::Update(run); }
 			std::string Resolve(const VcsCommandRunner& run, const std::string& path, const std::string& accept, std::string& output) const override { return svn_history::Resolve(run, path, accept, output); }
 			VcsOriginReply Origin(const VcsCommandRunner& run, const VcsOriginRequest& request) const override { return svn_history::Origin(run, request); }
+			std::vector<VcsOpenInAction> OpenIn(const VcsCommandRunner& run, const bool local_workspace) const override
+			{
+				return OpenInActions(run({"info", "--non-interactive", "--show-item", "url", "--", "."}, kVcsCommandTimeoutMs), false, local_workspace);
+			}
 
 			bool RemoteCommit(RemoteVcsContext& context, std::string cwd, const std::string& message, std::vector<std::string> selected_files, const VcsCommitStatus& status, ProcessExecutionResult& committed, std::string& error) const override
 			{
@@ -2435,6 +2456,11 @@ namespace uam
 		return reply;
 	}
 
+	std::vector<VcsOpenInAction> VcsProvider::OpenIn(const VcsCommandRunner&, bool) const
+	{
+		return {};
+	}
+
 	namespace
 	{
 		/// A local chat isolated in a UAM-owned snapshot: the folder it was copied from, and whether it is an SVN working copy.
@@ -2458,28 +2484,37 @@ namespace uam
 		{
 			if (!provider.Enabled(settings)) return "This version control system is disabled in Settings.";
 			if (!DeclaresCapability(provider, capability))
-				return std::string(provider.Declaration().display_name) + (capability == vcs::VcsCapability::Update ? " update" : capability == vcs::VcsCapability::OriginComparison ? " origin comparison" : capability == vcs::VcsCapability::Resolve ? " conflict resolution" : " history") + " is not available here yet.";
+				return std::string(provider.Declaration().display_name) + (capability == vcs::VcsCapability::Update ? " update" : capability == vcs::VcsCapability::OriginComparison ? " origin comparison" : capability == vcs::VcsCapability::Resolve ? " conflict resolution" : capability == vcs::VcsCapability::OpenIn ? " open in" : " history") + " is not available here yet.";
 			return {};
 		}
 
 		/// Runs `operation` with a runner bound to the chat's workspace: the local client, or the SSH host's through its runner.
-		// ponytail: only SVN declares History and Update, so the runner is SVN's; a second system adds its own client here.
+		// ponytail: SVN's client by default; Git's only for OpenIn, which reads one address, so Git keeps the workspace itself.
 		template <typename Operation>
-		auto WithWorkspaceRunner(const AppState& app, const ChatSession& chat, const std::stop_token stop, const Operation& operation)
+		auto WithWorkspaceRunner(const AppState& app, const ChatSession& chat, const std::stop_token stop, const Operation& operation, const VcsType type = VcsType::Svn)
 		{
+			const bool git = type == VcsType::Git;
 			if (uam::paths::IsControllerLocalWorkspace(chat))
 			{
 				// A local snapshot's copy has no SVN metadata: history and update read and update the source working copy.
 				const std::optional<LocalSnapshotSource> snapshot = FindLocalSnapshotSource(app, chat);
-				const std::filesystem::path workspace = snapshot && snapshot->svn ? snapshot->directory : uam::paths::ResolveWorkspaceRootPath(app, chat);
-				return operation([&](const std::vector<std::string>& args, const int timeout_ms) { return RunSvn(workspace, args, timeout_ms, stop); });
+				const std::filesystem::path workspace = !git && snapshot && snapshot->svn ? snapshot->directory : uam::paths::ResolveWorkspaceRootPath(app, chat);
+				return operation([&](const std::vector<std::string>& args, const int timeout_ms)
+				{
+					if (!git) return RunSvn(workspace, args, timeout_ms, stop);
+					ProviderWorkerInvocation invocation;
+					invocation.direct_process = true;
+					invocation.argv = uam::vcs::HardenedGitArgv(args, uam::vcs::kLocalHostIsWindows);
+					return ExecuteProviderWorkerInvocation(invocation, workspace, timeout_ms, stop);
+				});
 			}
 			RemoteVcsContext context(app, chat);
 			return operation([&](const std::vector<std::string>& args, const int timeout_ms)
 			{
-				std::vector<std::string> argv = {"svn"};
+				// RemoteVcsContext::Run adds Git's safety options for the host's platform.
+				std::vector<std::string> argv = {git ? "git" : "svn"};
 				argv.insert(argv.end(), args.begin(), args.end());
-				ProcessExecutionResult result = context.Run(context.WorkspaceDirectory(), argv, uam::vcs::SvnEnvironment(context.Platform()), {}, timeout_ms, stop);
+				ProcessExecutionResult result = context.Run(context.WorkspaceDirectory(), argv, git ? std::vector<std::pair<std::string, std::string>>{} : uam::vcs::SvnEnvironment(context.Platform()), {}, timeout_ms, stop);
 				result.canceled = result.canceled || stop.stop_requested();
 				return result;
 			});
@@ -2512,6 +2547,17 @@ namespace uam
 		gated.error = HistoryGateError(provider, app.settings, vcs::VcsCapability::OriginComparison);
 		if (!gated.error.empty()) return gated;
 		return WithWorkspaceRunner(app, chat, stop, [&](const VcsCommandRunner& run) { return provider.Origin(run, request); });
+	}
+
+	VcsOpenInReply VcsCommitService::OpenIn(const AppState& app, const ChatSession& chat, const VcsType type, const std::stop_token stop) const
+	{
+		const VcsProvider& provider = VcsProviderFor(type);
+		VcsOpenInReply reply;
+		reply.error = HistoryGateError(provider, app.settings, vcs::VcsCapability::OpenIn);
+		if (!reply.error.empty()) return reply;
+		const bool local = uam::paths::IsControllerLocalWorkspace(chat);
+		reply.actions = WithWorkspaceRunner(app, chat, stop, [&](const VcsCommandRunner& run) { return provider.OpenIn(run, local); }, type);
+		return reply;
 	}
 
 	VcsUpdateResult VcsCommitService::Update(const AppState& app, const ChatSession& chat, const VcsType type, const std::stop_token stop) const
@@ -2833,7 +2879,7 @@ namespace uam
 			const VcsProvider& svn = VcsProviderFor(VcsType::Svn);
 			if (snapshot->svn && svn.Enabled(app.settings))
 				for (const vcs::VcsCapability capability : svn.Declaration().capabilities)
-					if (capability == vcs::VcsCapability::History || capability == vcs::VcsCapability::Update || capability == vcs::VcsCapability::OriginComparison)
+					if (capability == vcs::VcsCapability::History || capability == vcs::VcsCapability::Update || capability == vcs::VcsCapability::OriginComparison || capability == vcs::VcsCapability::OpenIn)
 						status.snapshot_source_capabilities.emplace_back(vcs::VcsCapabilityId(capability));
 		}
 		std::map<VcsType, std::filesystem::path> roots;

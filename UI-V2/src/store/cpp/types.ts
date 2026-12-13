@@ -1130,6 +1130,15 @@ export interface VcsOriginReply extends VcsOriginSummary {
   page: VcsHistoryPage
 }
 
+/** One commit panel "open in" action: `browser` opens `url` (the repository's web page), `reveal` shows the workspace folder. */
+export interface VcsOpenInAction {
+  id: 'browser' | 'reveal'
+  label: string
+  url: string
+  /** Non-empty: shown but unavailable, for this reason. */
+  disabledReason: string
+}
+
 export interface VcsUpdateResult {
   ok: boolean
   conflicts: boolean
