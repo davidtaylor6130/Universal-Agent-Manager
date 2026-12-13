@@ -291,3 +291,27 @@ UAM_TEST(AgentRunLedgerNarrowsManagedRunToPlanButNeverWidens)
 	++model_change.managed_continuation->state_revision;
 	UAM_ASSERT(!uam::AgentRunLedger::PrepareSave(fixture.app.data_root, build, model_change, &error));
 }
+
+UAM_TEST(ManagedChildNarrowingFailureWithdrawsFollowupWithoutFailingTheRun)
+{
+	// The conversation cannot be rewritten: the saved run stays narrowed, the run is not marked failed, Follow up stays
+	// refused once the root leaves Plan, and the failure is not retried on every poll.
+	ChildModeFixture fixture;
+	const std::string run_id = AddFinishedClaudeChild(fixture);
+	const std::string transcript_id = fixture.Run(run_id).transcript_chat_id;
+	std::error_code error;
+	fs::remove(AppPaths::UamChatFilePath(fixture.app.data_root, transcript_id), error);
+	fs::remove(uam::io::MakeBackupPath(AppPaths::UamChatFilePath(fixture.app.data_root, transcript_id)), error);
+	fixture.Root().approval_mode = "plan";
+	(void)uam::AgentRunScheduler::PollAtForTests(fixture.app, 1000);
+	const AgentRun& run = fixture.Run(run_id);
+	UAM_ASSERT_EQ(run.status, std::string("completed"));
+	UAM_ASSERT(run.diagnostic_code.empty());
+	UAM_ASSERT_EQ(run.effective_workspace_access, std::string("read"));
+	UAM_ASSERT_EQ(run.managed_continuation->execution->approval_mode, std::string("plan"));
+	UAM_ASSERT(fixture.app.managed_plan_tightening_failed_run_ids.contains(run_id));
+	UAM_ASSERT(!fixture.app.managed_followup_completed_owners.contains(run_id));
+	fixture.Root().approval_mode = "default";
+	(void)uam::AgentRunScheduler::PollAtForTests(fixture.app, 1001);
+	UAM_ASSERT(uam::AgentRunScheduler::GetFollowupState(fixture.app, fixture.Root().id, run_id).code == uam::ManagedFollowupCode::NativeResumeUnavailable);
+}
