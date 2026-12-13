@@ -577,8 +577,7 @@ UAM_TEST(ProviderIsolationRoutesGitAndSvn)
 	}
 }
 
-// Needs only the svn client tools, not SSH.
-#if !defined(_WIN32)
+// Needs only the svn client tools, not SSH; RealSvnAvailable skips it where they are missing.
 UAM_TEST(ReferenceContextCapturesSvnBranch)
 {
 	if (!RealSvnAvailable()) return;
@@ -629,4 +628,3 @@ UAM_TEST(ReferenceContextCapturesSvnBranch)
 	if (!git_worktree.ok) throw TestFailure(git_worktree.error);
 	UAM_ASSERT_EQ(git_worktree.worktree_directory, git_worktree.workspace_directory);
 }
-#endif
