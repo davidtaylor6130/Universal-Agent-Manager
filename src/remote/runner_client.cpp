@@ -414,7 +414,11 @@ namespace uam::remote
 		m_safePathInspection = m_expectedProtocolVersion >= 3 && response["capabilities"].value("safePathInspection", false);
 		m_contextRead = response["capabilities"].value("contextRead", false);
 		m_providerHistoryRead = response["capabilities"].value("providerHistoryRead", false);
-		m_providerHistorySessions = response["capabilities"].value("providerHistorySessions", false);
+		m_providerHistorySessions.clear();
+		// The providers this helper lists sessions for; an older helper names none.
+		if (const auto listed = response["capabilities"].find("providerHistorySessions"); listed != response["capabilities"].end() && listed->is_array())
+			for (const nlohmann::json& provider : *listed)
+				if (provider.is_string() && provider.get_ref<const std::string&>() != provider_ids::kExcludedCliProviderId) m_providerHistorySessions.push_back(provider.get<std::string>());
 #if UAM_ENABLE_RUNTIME_GEMINI_CLI
 		m_providerHistoryChildren = response["capabilities"].value("providerHistoryChildren", false);
 #endif
@@ -1789,7 +1793,7 @@ namespace uam::remote
 		listing = nullptr;
 		if (unsupported_out) *unsupported_out = false;
 		if (!Connect(error_out, stop_token)) return false;
-		if (!m_providerHistorySessions || !m_providerHistoryRead)
+		if (std::ranges::find(m_providerHistorySessions, provider) == m_providerHistorySessions.end() || !m_providerHistoryRead)
 		{
 			if (unsupported_out) *unsupported_out = true;
 			if (error_out) error_out->clear();
@@ -2162,7 +2166,7 @@ namespace uam::remote
 		m_safePathInspection = false;
 		m_contextRead = false;
 		m_providerHistoryRead = false;
-		m_providerHistorySessions = false;
+		m_providerHistorySessions.clear();
 #if UAM_ENABLE_RUNTIME_GEMINI_CLI
 		m_providerHistoryChildren = false;
 #endif

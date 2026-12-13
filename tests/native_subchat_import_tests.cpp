@@ -708,11 +708,11 @@ namespace
 		{
 #if defined(_WIN32)
 			const fs::path executable = base.temp.root / "fixture.cmd";
-			const std::string script = "@echo off\r\nfor %%a in (%*) do if exist \"export-%%~a.json\" (type \"export-%%~a.json\" & exit /b 0)\r\n"
+			const std::string script = "@echo off\r\nfor %%a in (%*) do if exist \"export-%%~a.json\" (>>exports.log echo %%~a& type \"export-%%~a.json\" & exit /b 0)\r\n"
 			    "for %%a in (%*) do if \"%%~a\"==\"list\" (type list.json & exit /b 0)\r\nexit /b 1\r\n";
 #else
 			const fs::path executable = base.temp.root / "fixture";
-			const std::string script = "#!/bin/sh\nfor a in \"$@\"; do [ -f \"export-$a.json\" ] && exec /bin/cat \"export-$a.json\"; done\n"
+			const std::string script = "#!/bin/sh\nfor a in \"$@\"; do [ -f \"export-$a.json\" ] && { echo \"$a\" >> exports.log; exec /bin/cat \"export-$a.json\"; }; done\n"
 			    "for a in \"$@\"; do [ \"$a\" = list ] && exec /bin/cat list.json; done\nexit 1\n";
 #endif
 			UAM_ASSERT(uam::io::WriteTextFile(executable, script));
@@ -747,12 +747,23 @@ namespace
 
 		uam::StartupNativeImportService::Scanner Scanner() const
 		{
-			return [profile = profile, workspace = uam::paths::Utf8PathString(base.workspace)](const uam::StartupNativeImportScanRequest&, std::stop_token stop)
+			return [profile = profile, workspace = uam::paths::Utf8PathString(base.workspace)](const uam::StartupNativeImportScanRequest& request, std::stop_token stop)
 			{
 				ChatFolder folder;
 				folder.directory = workspace;
-				return ChatHistorySyncService().DiscoverProviderChatsForFolder(folder, &profile, stop, 0, false, {}, {}, "opencode-cli");
+				// As the startup scan does: histories UAM already holds are not read again.
+				const auto known = ChatHistorySyncService().KnownNativeImportKeys(request.saved_native_keys ? *request.saved_native_keys : std::unordered_set<std::string>{}, request.data_root);
+				return ChatHistorySyncService().DiscoverProviderChatsForFolder(folder, &profile, stop, 0, false, {}, {}, "opencode-cli", {}, {}, &known);
 			};
+		}
+
+		/// How often the fixture CLI exported each session since the log was last cleared.
+		std::size_t Exports(const std::string& id) const
+		{
+			std::istringstream lines(ReadFile(base.workspace / "exports.log"));
+			std::size_t count = 0;
+			for (std::string line; std::getline(lines, line);) count += uam::strings::Trim(line) == id;
+			return count;
 		}
 	};
 }
@@ -810,6 +821,14 @@ UAM_TEST(NestedOpenCodeChildImported)
 	fixture.base.AssertLinked("ses_grandchild", "ses_child");
 	const auto grandchild = ChatRepository::LoadLocalChat(fixture.base.app.data_root, fixture.base.Chat("ses_grandchild")->id, true);
 	UAM_ASSERT_EQ(grandchild->messages.back().content, std::string("Grandchild answer"));
+
+	// A later scan imports nothing new and does not export the children UAM already holds.
+	fs::remove(fixture.base.workspace / "exports.log");
+	uam::StartupNativeImportService again(fixture.Scanner());
+	UAM_ASSERT_EQ(fixture.base.Scan(again).total_count, std::size_t{0});
+	UAM_ASSERT_EQ(fixture.base.app.chats.size(), std::size_t{3});
+	UAM_ASSERT_EQ(fixture.Exports("ses_child"), std::size_t{0});
+	UAM_ASSERT_EQ(fixture.Exports("ses_grandchild"), std::size_t{0});
 }
 
 UAM_TEST(NestedOpenCodeDepthCapStops)
@@ -835,6 +854,11 @@ UAM_TEST(NestedOpenCodeDepthCapStops)
 	fixture.base.AssertLinked("ses_level3", "ses_level2");
 	UAM_ASSERT(fixture.base.Chat("ses_level4") == nullptr);
 	UAM_ASSERT(fixture.base.Chat("ses_parent")->subagent_parent_chat_id.empty());
+	// The root is exported once, by its own listing: the task calls naming it again are a cycle and are not read.
+	UAM_ASSERT_EQ(fixture.Exports("ses_parent"), std::size_t{1});
+	// The third level is read only when it is staged, and the fourth never.
+	UAM_ASSERT_EQ(fixture.Exports("ses_level3"), std::size_t{1});
+	UAM_ASSERT_EQ(fixture.Exports("ses_level4"), std::size_t{0});
 }
 
 UAM_TEST(NativeSubchatImportTreatsOnlyOpenCodeV2SubagentToolsAsSubAgents)

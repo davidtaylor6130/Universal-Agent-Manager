@@ -649,9 +649,15 @@ namespace
 			return text;
 		}
 
-		ChatHistorySyncService::LocalHistoryDiscovery Discover(const ProviderProfile* open_code = nullptr) const
+		ChatHistorySyncService::LocalHistoryDiscovery Discover(const ProviderProfile* open_code = nullptr, const std::unordered_set<std::string>* known = nullptr) const
 		{
-			return ChatHistorySyncService().DiscoverRemoteProviderChatsForFolder(app.folders.front(), Host(), open_code);
+			return ChatHistorySyncService().DiscoverRemoteProviderChatsForFolder(app.folders.front(), Host(), open_code, {}, nullptr, known);
+		}
+
+		/// What a startup scan knows when it launches: saved chats plus deletion and decline records.
+		std::unordered_set<std::string> Known() const
+		{
+			return ChatHistorySyncService().KnownNativeImportKeys(ChatHistorySyncService::SavedNativeImportKeys(app), app.data_root);
 		}
 
 		/// Imports a discovery as the startup queue orders it: children first in the list, so roots are admitted first.
@@ -733,6 +739,25 @@ UAM_TEST(RemoteClaudeChildrenImportedUnderParent)
 	UAM_ASSERT_EQ(result.imported_count, 2);
 	UAM_ASSERT_EQ(result.imported_subchat_count, 1);
 	fixture.AssertImportedUnder(child_id, "Child answer");
+
+	// A rescan does not read the saved session again and imports nothing new. A new session the helper lists but
+	// cannot read (its rows name another session) is reported, and a startup scan reports it only once.
+	std::string encoded = fixture.workspace;
+	for (char& value : encoded) if (!uam::strings::IsAsciiAlnum(static_cast<unsigned char>(value))) value = '-';
+	const std::string broken = "77777777-7777-4777-8777-777777777777";
+	UAM_ASSERT(uam::io::WriteTextFile(fixture.temp.root / "claude" / "projects" / encoded / (broken + ".jsonl"), RemoteJournalFixture::Lines({
+	    {{"type", "user"}, {"uuid", "b1"}, {"sessionId", broken}, {"cwd", fixture.workspace}, {"message", {{"role", "user"}, {"content", "Broken request"}}}},
+	    {{"type", "assistant"}, {"uuid", "b2"}, {"sessionId", kRemoteJournalParent}, {"cwd", fixture.workspace}, {"message", {{"role", "assistant"}, {"content", "Other answer"}}}}})));
+	const auto known = fixture.Known();
+	auto again = fixture.Discover(nullptr, &known);
+	UAM_ASSERT(again.chats.empty());
+	UAM_ASSERT_EQ(again.result.errors.size(), std::size_t{1});
+	UAM_ASSERT(again.result.errors.front().find(broken) != std::string::npos);
+	UAM_ASSERT_EQ(again.result.format_refusals.size(), std::size_t{1});
+	UAM_ASSERT(ChatHistorySyncService().RecordNativeFormatRefusals(fixture.app.data_root, again.result.format_refusals).empty());
+	UAM_ASSERT(ChatHistorySyncService().RecordNativeFormatRefusals(fixture.app.data_root, fixture.Discover(nullptr, &known).result.format_refusals).contains(again.result.errors.front()));
+	UAM_ASSERT_EQ(fixture.Import(again).imported_count, 0);
+	UAM_ASSERT_EQ(ChatRepository::LoadLocalChats(fixture.app.data_root).size(), std::size_t{2});
 #endif
 }
 
@@ -792,6 +817,107 @@ UAM_TEST(RemoteGeminiRootsScanned)
 	UAM_ASSERT(result.success);
 	UAM_ASSERT_EQ(result.imported_count, 2);
 	fixture.AssertImportedUnder(child_id, "Child answer");
+#endif
+}
+
+#if UAM_ENABLE_RUNTIME_GEMINI_CLI && (defined(__APPLE__) || defined(_WIN32))
+UAM_TEST(RemoteGeminiChildWithInlineImageImported)
+{
+	RemoteJournalFixture fixture;
+	const fs::path chats = fixture.temp.root / "gemini" / ".gemini" / "tmp" / "project" / "chats";
+	const std::string png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+	UAM_ASSERT(uam::io::WriteTextFile(chats.parent_path() / ".project_root", fixture.workspace));
+	UAM_ASSERT(uam::io::WriteTextFile(chats / (kRemoteJournalParent + ".json"), nlohmann::json{{"sessionId", kRemoteJournalParent}, {"startTime", "2026-11-01T10:00:00Z"}, {"lastUpdated", "2026-11-01T10:05:00Z"},
+	    {"messages", nlohmann::json::array({{{"id", "m1"}, {"timestamp", "2026-11-01T10:00:00Z"}, {"type", "user"}, {"content", "Parent request"}},
+	        {{"id", "m2"}, {"timestamp", "2026-11-01T10:05:00Z"}, {"type", "gemini"}, {"content", "Parent answer"},
+	            {"toolCalls", nlohmann::json::array({{{"id", "call_spawn"}, {"name", "codebase_investigator"}, {"status", "success"}, {"args", {{"objective", "Inspect the screenshot"}}},
+	                {"result", "Child finished"}, {"agentId", kRemoteGeminiChild}, {"resultDisplay", {{"agentName", "Codebase Investigator"}, {"state", "completed"}}}}})}}})}}.dump()));
+	// The child's request carries an inline image; the passive media save keeps it, read from the parent's helper.
+	UAM_ASSERT(uam::io::WriteTextFile(chats / kRemoteJournalParent / (kRemoteGeminiChild + ".json"), nlohmann::json{{"sessionId", kRemoteGeminiChild}, {"kind", "subagent"}, {"startTime", "2026-11-01T10:01:00Z"},
+	    {"lastUpdated", "2026-11-01T10:04:00Z"}, {"directories", nlohmann::json::array({fixture.workspace})},
+	    {"messages", nlohmann::json::array({{{"id", "c1"}, {"timestamp", "2026-11-01T10:01:00Z"}, {"type", "user"},
+	            {"content", nlohmann::json::array({{{"text", "Inspect the screenshot"}}, {{"inlineData", {{"mimeType", "image/png"}, {"data", png}}}}})}},
+	        {{"id", "c2"}, {"timestamp", "2026-11-01T10:04:00Z"}, {"type", "gemini"}, {"content", "Child answer"}}})}}.dump()));
+	auto discovery = fixture.Discover();
+	UAM_ASSERT(discovery.result.success);
+	UAM_ASSERT_EQ(discovery.chats.size(), std::size_t{2});
+	const auto result = fixture.Import(discovery);
+	UAM_ASSERT(result.success);
+	UAM_ASSERT_EQ(result.imported_count, 2);
+	const std::string child_id = uam::native_agents::BuildHistoryId("gemini-cli", kRemoteJournalParent, kRemoteGeminiChild, fixture.Host().id);
+	fixture.AssertImportedUnder(child_id, "Child answer");
+	const auto child = ChatRepository::LoadLocalChat(fixture.app.data_root, child_id, true);
+	const auto& attachments = child->messages.front().attachments;
+	UAM_ASSERT_EQ(attachments.size(), std::size_t{1});
+	UAM_ASSERT_EQ(attachments.front().source, AttachmentSource::OwnedNativeAsset);
+	UAM_ASSERT(attachments.front().native_inline_payload == nullptr && !attachments.front().native_asset_key.empty());
+}
+#endif
+
+UAM_TEST(RemoteNestedOpenCodeChildImported)
+{
+#if UAM_ENABLE_RUNTIME_OPENCODE_CLI
+	RemoteEmptyImportFixture fixture;
+	const std::string directory = fixture.app.folders.front().directory;
+	const auto text = [](const char* role, const std::string& value)
+	{
+		return nlohmann::json{{"info", {{"role", role}, {"time", {{"created", 1793527200000}}}}}, {"parts", nlohmann::json::array({{{"type", "text"}, {"text", value}}})}};
+	};
+	const auto task = [](const std::string& child)
+	{
+		return nlohmann::json{{"info", {{"role", "assistant"}, {"time", {{"created", 1793527201000}}}}}, {"parts", nlohmann::json::array({{{"type", "tool"}, {"callID", "call_" + child}, {"tool", "task"},
+		    {"state", {{"status", "completed"}, {"title", "Delegate"}, {"output", "Done"}, {"metadata", {{"sessionId", child}}}}}}})}};
+	};
+	const auto exported = [&](const std::string& id, const std::string& parent, nlohmann::json messages)
+	{
+		nlohmann::json info{{"id", id}, {"directory", directory}};
+		if (!parent.empty()) info["parentID"] = parent;
+		return nlohmann::json{{"info", info}, {"messages", std::move(messages)}};
+	};
+	// Only the root is listed; the child's own task call names the grandchild.
+	fixture.data["openCodeList"] = nlohmann::json::array({{{"id", "ses_parent"}, {"title", "Parent"}, {"directory", directory}, {"created", 1793527200000}, {"updated", 1793527260000}}});
+	fixture.data["openCodeExports"] = {
+	    {"ses_parent", exported("ses_parent", "", nlohmann::json::array({text("user", "Parent request"), task("ses_child")}))},
+	    {"ses_child", exported("ses_child", "ses_parent", nlohmann::json::array({text("user", "Child request"), task("ses_grandchild")}))},
+	    {"ses_grandchild", exported("ses_grandchild", "ses_child", nlohmann::json::array({text("user", "Grandchild request")}))}};
+	fixture.data["codexList"] = nlohmann::json::array();
+	fixture.Write();
+	const auto profile = ProviderProfileStore::DefaultOpenCodeProfile();
+	auto discovery = ChatHistorySyncService().DiscoverRemoteProviderChatsForFolder(fixture.app.folders.front(), fixture.app.settings.execution_hosts.front(), &profile);
+	UAM_ASSERT(discovery.result.success);
+	UAM_ASSERT_EQ(discovery.chats.size(), std::size_t{3});
+	const auto grandchild = std::ranges::find(discovery.chats, "ses_grandchild", &ChatSession::native_session_id);
+	UAM_ASSERT(grandchild != discovery.chats.end() && grandchild->native_parent_session_id == "ses_child");
+	std::ranges::stable_partition(discovery.chats, [](const ChatSession& chat) { return !chat.native_parent_session_id.empty(); });
+	discovery.expected_hosts.emplace(fixture.app.settings.execution_hosts.front().id, fixture.app.settings.execution_hosts.front());
+	ChatHistorySyncService::ImportResult result;
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+	while (discovery.Pending())
+	{
+		UAM_ASSERT(std::chrono::steady_clock::now() < deadline);
+		result.Merge(ChatHistorySyncService().ImportDiscoveredProviderChatsBatch(fixture.app, {}, discovery, 8, ChatHistorySyncService::ImportPolicy::SelectedNewChatsOnly));
+		std::this_thread::yield();
+	}
+	UAM_ASSERT(result.success);
+	UAM_ASSERT_EQ(result.imported_count, 3);
+	const auto saved = ChatRepository::LoadLocalChats(fixture.app.data_root);
+	const auto by_native = [&](const std::string& id) -> const ChatSession&
+	{
+		const auto found = std::ranges::find(saved, id, &ChatSession::native_session_id);
+		UAM_ASSERT(found != saved.end());
+		return *found;
+	};
+	UAM_ASSERT_EQ(by_native("ses_child").subagent_parent_chat_id, by_native("ses_parent").id);
+	UAM_ASSERT_EQ(by_native("ses_grandchild").subagent_parent_chat_id, by_native("ses_child").id);
+	UAM_ASSERT_EQ(by_native("ses_grandchild").subagent_parent_created_at, by_native("ses_child").created_at);
+	// A rescan that knows the saved sessions does not read the saved child again, so the grandchild its export names
+	// is not even discovered; the root and its direct child are still listed from the root's own export.
+	fixture.app.chats = saved;
+	const auto known = ChatHistorySyncService().KnownNativeImportKeys(ChatHistorySyncService::SavedNativeImportKeys(fixture.app), fixture.app.data_root);
+	const auto again = ChatHistorySyncService().DiscoverRemoteProviderChatsForFolder(fixture.app.folders.front(), fixture.app.settings.execution_hosts.front(), &profile, {}, nullptr, &known);
+	UAM_ASSERT(again.result.success);
+	UAM_ASSERT_EQ(again.chats.size(), std::size_t{2});
+	UAM_ASSERT(std::ranges::none_of(again.chats, [](const ChatSession& chat) { return chat.native_session_id == "ses_grandchild"; }));
 #endif
 }
 

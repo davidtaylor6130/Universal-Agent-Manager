@@ -210,14 +210,19 @@ namespace uam
 		const Scanner local = m_scanner ? std::move(m_scanner) : Scanner([](const StartupNativeImportScanRequest& request, std::stop_token stop)
 		{
 			return ChatHistorySyncService().DiscoverProviderChatsForFolder({}, request.open_code_profile && request.open_code_local_enabled ? &*request.open_code_profile : nullptr,
-			    stop, request.open_code_offset, request.open_code_only, request.open_code_remaining, request.open_code_list_fingerprint);
+			    stop, request.open_code_offset, request.open_code_only, request.open_code_remaining, request.open_code_list_fingerprint, {}, {}, {}, request.known_native_keys.get());
 		});
 		if (!remote_scanner) remote_scanner = [](const StartupNativeImportRemoteScope& scope, const ProviderProfile* profile, ChatHistorySyncService::RemoteHistoryScanContext& host_scan, std::stop_token stop)
 		{
-			return ChatHistorySyncService().DiscoverRemoteProviderChatsForFolder(scope.folder, scope.host, profile, stop, &host_scan);
+			return ChatHistorySyncService().DiscoverRemoteProviderChatsForFolder(scope.folder, scope.host, profile, stop, &host_scan, scope.known_native_keys.get());
 		};
-		m_scanner = [local, remote = std::move(remote_scanner), retry](const StartupNativeImportScanRequest& request, std::stop_token stop)
+		m_scanner = [local, remote = std::move(remote_scanner), retry](const StartupNativeImportScanRequest& launched, std::stop_token stop)
 		{
+			// Deletion and decline records are read here, off the app thread, once per scan.
+			StartupNativeImportScanRequest request = launched;
+			if (request.saved_native_keys)
+				request.known_native_keys = std::make_shared<const std::unordered_set<std::string>>(ChatHistorySyncService().KnownNativeImportKeys(*request.saved_native_keys, request.data_root));
+			for (StartupNativeImportRemoteScope& scope : request.remote_scopes) scope.known_native_keys = request.known_native_keys;
 			ChatHistorySyncService::LocalHistoryDiscovery discovery = request.remote_only ? ChatHistorySyncService::LocalHistoryDiscovery{} : local(request, stop);
 			std::vector<std::vector<const StartupNativeImportRemoteScope*>> hosts;
 			for (const StartupNativeImportRemoteScope& scope : request.remote_scopes)
@@ -445,6 +450,8 @@ namespace uam
 
 	std::future<StartupNativeImportService::ScanOutcome> StartupNativeImportService::LaunchScan(const AppState& app, StartupNativeImportScanRequest request)
 	{
+		request.saved_native_keys = std::make_shared<const std::unordered_set<std::string>>(ChatHistorySyncService::SavedNativeImportKeys(app));
+		request.data_root = app.data_root;
 		auto snapshot = std::make_shared<const StartupNativeImportPlanningSnapshot>(CapturePlanningSnapshot(app));
 		return std::async(std::launch::async, [scanner = m_scanner, request = std::move(request), stop = m_stop.get_token(), snapshot = std::move(snapshot)]()
 		{
@@ -559,7 +566,7 @@ namespace uam
 			const auto existing = std::ranges::find_if(request.remote_scopes, [&](const StartupNativeImportRemoteScope& scope) { return scope.host.id == host->id; });
 			const std::shared_ptr<StartupNativeImportRemoteScanGate> gate = existing == request.remote_scopes.end()
 			    ? std::make_shared<StartupNativeImportRemoteScanGate>() : existing->gate;
-			request.remote_scopes.push_back({folder, *host, gate, std::make_shared<std::atomic<bool>>(false), 0, provider_availability::IsEnabled(app.settings, provider_ids::kOpenCodeCli, host->id)});
+			request.remote_scopes.push_back({folder, *host, gate, std::make_shared<std::atomic<bool>>(false), 0, provider_availability::IsEnabled(app.settings, provider_ids::kOpenCodeCli, host->id), {}});
 		}
 		if (include_remote) m_remote_scopes = request.remote_scopes;
 		m_scan_request = request;

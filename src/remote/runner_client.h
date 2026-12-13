@@ -305,7 +305,7 @@ namespace uam::remote
 		bool m_safePathInspection = false;
 		bool m_contextRead = false;
 		bool m_providerHistoryRead = false;
-		bool m_providerHistorySessions = false;
+		std::vector<std::string> m_providerHistorySessions;
 #if UAM_ENABLE_RUNTIME_GEMINI_CLI
 		bool m_providerHistoryChildren = false;
 #endif

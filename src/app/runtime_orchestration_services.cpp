@@ -688,9 +688,10 @@ namespace
 	/// OpenCode lists root sessions only and names a child only on its parent's task call, so a child's own sub-agent
 	/// sessions are found by reading that child. `read` loads one child and appends the children it names. A child three
 	/// levels below the root is not read further, a session already seen in this tree is never added again (a cycle
-	/// ends there), and one tree reads at most 64 children and keeps at most 256.
+	/// ends there), and one tree reads at most 64 children and keeps at most 256. A child UAM already holds (or was told to
+	/// leave out) is not read, so a tree whose children are all imported costs no export.
 	template <typename Read>
-	void ExpandNestedOpenCodeChildren(const std::string& root_id, std::vector<ChatSession>& children, Read&& read, std::stop_token stop)
+	void ExpandNestedOpenCodeChildren(const std::string& root_id, std::vector<ChatSession>& children, Read&& read, std::stop_token stop, const std::unordered_set<std::string>* known_native_keys)
 	{
 		std::unordered_set<std::string> seen{root_id};
 		for (const ChatSession& child : children) seen.insert(child.native_session_id);
@@ -699,6 +700,8 @@ namespace
 		for (std::size_t index = 0; index < children.size() && !stop.stop_requested(); ++index)
 		{
 			if (depth[index] >= kMaxOpenCodeChildDepth || reads >= kMaxDiscoveredNativeChildrenPerParent) continue;
+			// A child already in UAM, deleted or declined is not read again on every scan.
+			if (known_native_keys != nullptr && known_native_keys->contains(chat_identity::NativeIdentityKeyForHistoryImport(children[index]))) continue;
 			++reads;
 			std::vector<ChatSession> found;
 			if (!read(children[index], found)) continue;
@@ -773,11 +776,11 @@ namespace
 		return HasGeminiPendingOriginals(chat) || HasLocalDiscoveredPendingOriginals(chat);
 	}
 
-	/// A history first read while it is staged (an SSH root or any sub-chat) shows its inline images only then, so a
-	/// Gemini one stages in the worker-owned batch that may hold them.
+	/// A journal sub-chat is first read while it is staged, so its inline images show only then: a Gemini one stages in a
+	/// worker-owned media batch of its own, as a local history with images does.
 	bool MayStageDiscoveredNativeMedia(const ChatSession& chat)
 	{
-		return HasLocalDiscoveredPendingOriginals(chat) || (chat.provider_id == uam::provider_ids::kGeminiCli && !chat.messages_loaded);
+		return HasLocalDiscoveredPendingOriginals(chat) || (chat.provider_id == uam::provider_ids::kGeminiCli && !chat.messages_loaded && chat.imported_read_only);
 	}
 
 	/// Claude Code, Gemini and Copilot keep file journals the SSH helper reads and lists for a workspace.
@@ -3291,6 +3294,23 @@ std::optional<std::unordered_set<std::string>> ChatHistorySyncService::NativeImp
 	return std::move(tombstones.keys);
 }
 
+std::unordered_set<std::string> ChatHistorySyncService::SavedNativeImportKeys(const uam::AppState& app)
+{
+	std::unordered_set<std::string> keys;
+	for (const std::vector<ChatSession>* group : {&app.chats, &app.excluded_provider_chats, &app.hidden_agent_chat_ownership.chats})
+		for (const ChatSession& chat : *group)
+			if (!uam::strings::IsBlank(chat.native_session_id) || chat.imported_read_only) keys.insert(chat_identity::NativeChildIdentityKeyForHistoryImport(chat));
+	return keys;
+}
+
+std::unordered_set<std::string> ChatHistorySyncService::KnownNativeImportKeys(const std::unordered_set<std::string>& saved, const fs::path& data_root) const
+{
+	std::unordered_set<std::string> keys = saved;
+	// Unreadable records only mean these histories are read again; staging still checks every deletion record.
+	if (const auto tombstones = data_root.empty() ? std::nullopt : NativeImportTombstoneKeys(data_root)) keys.insert(tombstones->begin(), tombstones->end());
+	return keys;
+}
+
 bool ChatHistorySyncService::FilterDeletedNativeHistory(const fs::path& data_root, std::vector<ChatSession>& chats, std::string* error_out) const
 {
 	const NativeImportTombstones tombstones = LoadNativeImportTombstones(data_root);
@@ -3977,7 +3997,7 @@ ChatHistorySyncService::ImportResult ChatHistorySyncService::ImportCodexRolloutC
 	return result;
 }
 
-ChatHistorySyncService::LocalHistoryDiscovery ChatHistorySyncService::DiscoverProviderChatsForFolder(const ChatFolder& folder, const ProviderProfile* open_code_profile, std::stop_token stop_token, std::size_t open_code_scan_offset, bool open_code_only, std::optional<std::size_t> open_code_remaining, const std::string& open_code_list_fingerprint, const std::string& provider_filter, const std::string& native_session_filter, const fs::path& native_history_root) const
+ChatHistorySyncService::LocalHistoryDiscovery ChatHistorySyncService::DiscoverProviderChatsForFolder(const ChatFolder& folder, const ProviderProfile* open_code_profile, std::stop_token stop_token, std::size_t open_code_scan_offset, bool open_code_only, std::optional<std::size_t> open_code_remaining, const std::string& open_code_list_fingerprint, const std::string& provider_filter, const std::string& native_session_filter, const fs::path& native_history_root, const std::unordered_set<std::string>* known_native_keys) const
 {
 	LocalHistoryDiscovery discovery;
 	if (!uam::paths::IsControllerLocalWorkspace(folder) || (!folder.id.empty() && uam::strings::IsBlank(folder.directory)))
@@ -4232,7 +4252,7 @@ ChatHistorySyncService::LocalHistoryDiscovery ChatHistorySyncService::DiscoverPr
 				child.created_at = first;
 				child.updated_at = uam::strings::NonEmptyOrFallback(last, first);
 				return true;
-			}, stop_token);
+			}, stop_token, known_native_keys);
 			discovery.chats.push_back(std::move(chat));
 			for (ChatSession& child : children) discovery.chats.push_back(std::move(child));
 		}
@@ -4562,7 +4582,7 @@ ChatHistorySyncService::RemoteHistoryScanContext::RemoteHistoryScanContext(const
 }
 
 ChatHistorySyncService::LocalHistoryDiscovery ChatHistorySyncService::DiscoverRemoteProviderChatsForFolder(
-    const ChatFolder& folder, const ExecutionHost& host, const ProviderProfile* open_code_profile, std::stop_token stop_token, RemoteHistoryScanContext* scan) const
+    const ChatFolder& folder, const ExecutionHost& host, const ProviderProfile* open_code_profile, std::stop_token stop_token, RemoteHistoryScanContext* scan, const std::unordered_set<std::string>* known_native_keys) const
 {
 	LocalHistoryDiscovery discovery;
 	if (host.transport != "ssh" || host.runner_status != "ready" || folder.execution_host_id != host.id ||
@@ -4642,10 +4662,12 @@ ChatHistorySyncService::LocalHistoryDiscovery ChatHistorySyncService::DiscoverRe
 		if (!history_client.Get().ListNativeHistorySessions(provider, folder.directory, listing, &unsupported, &error, stop_token))
 		{
 			// An older helper cannot list them; its other histories still import, and these wait for a helper update.
-			if (unsupported) { uam::diagnostics::Write("[history import] The helper on " + host.id + " cannot list native journal sessions; update it to import them."); break; }
+			if (unsupported) { uam::diagnostics::Write("[history import] The helper on " + host.id + " cannot list " + provider + " sessions; update it to import them."); continue; }
 			if (!error.empty()) report_discovery_error(std::string(provider) + " sessions on " + host.id + ": " + error);
 			continue;
 		}
+		if (listing.value("truncated", false))
+			uam::diagnostics::Write("[history import] The helper on " + host.id + " listed only the newest " + std::to_string(listing["sessions"].size()) + " " + provider + " sessions of a workspace.");
 		for (const nlohmann::json& id : listing["sessions"])
 		{
 			ChatSession chat;
@@ -4655,6 +4677,8 @@ ChatHistorySyncService::LocalHistoryDiscovery ChatHistorySyncService::DiscoverRe
 			chat.execution_host_id = host.id;
 			chat.workspace_directory = folder.directory;
 			chat.messages_loaded = false;
+			// A history UAM already holds, deleted or declined is not read again; only new sessions cost a read.
+			if (known_native_keys != nullptr && known_native_keys->contains(chat_identity::NativeIdentityKeyForHistoryImport(chat))) continue;
 			discovery.chats.push_back(std::move(chat));
 		}
 	}
@@ -4681,14 +4705,25 @@ ChatHistorySyncService::LocalHistoryDiscovery ChatHistorySyncService::DiscoverRe
 					AppendNativeChildCandidates(child, found);
 					UnloadPersistedTranscript(child);
 					return true;
-				}, stop_token);
+				}, stop_token, known_native_keys);
 			if (uam::strings::IsBlank(chat.title)) chat.title = "Session " + chat.native_session_id;
 			UnloadPersistedTranscript(chat);
 			verified.push_back(std::move(chat));
 			for (ChatSession& child : children) verified.push_back(std::move(child));
 		}
 		// Native session and host identity make a repeating startup cohort verifiable from the log alone.
-		else if (!error.empty()) discovery.result.Fail(chat.provider_id + " session " + chat.native_session_id + " on " + host.id + ": " + error);
+		else if (!error.empty())
+		{
+			const std::string message = chat.provider_id + " session " + chat.native_session_id + " on " + host.id + ": " + error;
+			discovery.result.Fail(message);
+			// A journal the helper lists but cannot read is reported once by startup scans until its error changes, as a
+			// history the reader cannot read yet is; it is still read again, and a scan the user starts lists it.
+			if (IsRemoteJournalProvider(chat.provider_id))
+			{
+				const std::string identity = chat.provider_id + "|" + host.id + "|" + chat.native_session_id;
+				discovery.result.format_refusals.push_back({identity, identity + "|" + uam::hashing::Hex64Padded(uam::hashing::Fnv1a64(error)), message, "[history import] " + message});
+			}
+		}
 	}
 	discovery.chats = std::move(verified);
 	discovery.remote_host_unreachable = host_scan.connect_failed;
@@ -4848,7 +4883,7 @@ namespace
 #else
 			(void)root;
 			(void)media_owned;
-			return fail("its inline images need the Gemini reader, which this build does not include.");
+			return fail("its inline images need a reader this build does not include.");
 #endif
 		}
 		loaded->folder_id = chat.folder_id;
@@ -5075,19 +5110,31 @@ ChatHistorySyncService::ImportResult ChatHistorySyncService::ImportDiscoveredPro
 	}
 	NativeImportIndex index = LoadNativeImportIndex(app, &app.chats);
 	if (!index.tombstones_available) { discovery.CancelPending(); result.Fail("Deletion records could not be read; import stopped."); return result; }
-	const bool media_batch = std::ranges::any_of(discovery.chats, MayStageDiscoveredNativeMedia);
+	// Histories that may hold inline originals stage in worker-owned batches of their own, so the others never wait for
+	// those bounded workers. The next history picks the kind of batch; while the media workers are busy the others go
+	// ahead. Order is kept within each kind, so no sub-chat overtakes its parent: a media history's children are media too.
+	bool media_batch = !discovery.chats.empty() && MayStageDiscoveredNativeMedia(discovery.chats.back());
 	std::shared_ptr<PreparedHistoryBatch> candidates;
 	if (media_batch)
 	{
 		// Arm disposal before moving even a subsequently rejected input. A busy
-		// bounded owner leaves discovery inputs untouched for the next app poll.
+		// bounded owner leaves the media inputs untouched for the next app poll.
 		candidates = uam::native_history::TryCreateWorkerOwnedNativeRefresh<WorkerOwnedNativeMediaHistoryBatch>();
-		if (!candidates)
+		if (candidates)
+			candidates->native_media_worker_owned = true;
+		else if (discovery.codex_rollouts.empty() && std::ranges::all_of(discovery.chats, MayStageDiscoveredNativeMedia))
 			return result;
-		candidates->native_media_worker_owned = true;
+		else
+			media_batch = false;
 	}
-	else
+	if (!candidates)
 		candidates = std::make_shared<PreparedHistoryBatch>();
+	const auto next_chat = [&]() -> std::optional<std::size_t>
+	{
+		for (std::size_t index = discovery.chats.size(); index-- > 0;)
+			if (MayStageDiscoveredNativeMedia(discovery.chats[index]) == media_batch) return index;
+		return std::nullopt;
+	};
 	candidates->expected_data_root = app.data_root;
 	std::size_t admitted_count = 0;
 	uam::AppState folder_plan;
@@ -5128,18 +5175,20 @@ ChatHistorySyncService::ImportResult ChatHistorySyncService::ImportDiscoveredPro
 
 	// Parents admitted by this call, for the children that follow them before either is published.
 	std::unordered_map<std::string, ChatSession> admitted_parents;
-	for (std::size_t count = 0; (!discovery.chats.empty() || !discovery.codex_rollouts.empty()) && count < max_chats; ++count)
+	for (std::size_t count = 0; count < max_chats; ++count)
 	{
+		const std::optional<std::size_t> picked = next_chat();
+		if (!picked && (media_batch || discovery.codex_rollouts.empty())) break;
 		PreparedHistoryChat ordinary_candidate;
 		ChatSession ordinary_chat;
 		PreparedHistoryChat& candidate = media_batch ? candidates->chats.emplace_back() : ordinary_candidate;
 		ChatSession& chat = media_batch ? candidates->retired_inputs.emplace_back() : ordinary_chat;
 		if (media_batch)
 			candidate.skipped = true;
-		if (!discovery.chats.empty())
+		if (picked)
 		{
-			chat = std::move(discovery.chats.back());
-			discovery.chats.pop_back();
+			chat = std::move(discovery.chats[*picked]);
+			discovery.chats.erase(discovery.chats.begin() + static_cast<std::ptrdiff_t>(*picked));
 			const auto source = discovery.open_code_exports.find(chat_identity::NativeIdentityKeyForHistoryImport(chat));
 			if (source != discovery.open_code_exports.end())
 			{
@@ -5395,7 +5444,13 @@ ChatHistorySyncService::ImportResult ChatHistorySyncService::ImportDiscoveredPro
 				                                   {
 					                                   // A sub-chat with inline images was already prepared through the passive media save.
 				                                   }
-				                                   else if (candidates->native_media_worker_owned && HasDiscoveredPendingOriginals(candidate.chat))
+				                                   else if (!uam::paths::IsControllerLocalWorkspace(candidate.chat) && HasGeminiPendingOriginals(candidate.chat))
+				                                   {
+					                                   // ponytail: an SSH root's inline images would need the media save proved for helper payloads; it is not imported until then.
+					                                   candidate.error = candidate.chat.provider_id + " session " + candidate.chat.native_session_id + " on " + candidate.chat.execution_host_id + " contains inline images, which an SSH import does not save yet; it was not imported.";
+					                                   continue;
+				                                   }
+				                                   else if (candidates->native_media_worker_owned && HasLocalDiscoveredPendingOriginals(candidate.chat))
 				                                   {
 					                                   if (candidate.chat.imported_read_only || candidate.chat.native_session_reset_pending || !root.is_absolute() || !uam::paths::CreateDirectoriesNoThrow(root))
 					                                   {

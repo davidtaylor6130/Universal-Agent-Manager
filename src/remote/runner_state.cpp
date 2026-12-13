@@ -1316,7 +1316,10 @@ namespace uam::remote
 			native_history::SessionListing listing;
 			std::string list_error;
 			bool ok = false;
-			try { ok = native_history::ListSessions(provider, workspace, listing, list_error); }
+			// This connection answers one request at a time and has no cancel request, so the listing ends on its own
+			// deadline, inside the desktop's wait; past it the reply is the partial list, marked truncated.
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(native_history::kSessionListingSeconds);
+			try { ok = native_history::ListSessions(provider, workspace, listing, list_error, {}, deadline); }
 			catch (const std::exception&) { list_error = "The native sessions could not be listed safely."; }
 			if (!ok) return ProcessError(request, "history_unavailable", list_error);
 			return ProcessSuccess(request, {{"providerId", provider}, {"workspace", workspace}, {"sessions", listing.session_ids}, {"truncated", listing.truncated}});

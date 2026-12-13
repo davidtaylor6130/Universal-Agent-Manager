@@ -1,5 +1,6 @@
 #include "remote/runner_protocol.h"
 
+#include "common/provider/provider_ids.h"
 #include "remote/host_load_protocol.h"
 #include "remote/runner_state.h"
 
@@ -138,6 +139,22 @@ namespace uam::remote
 		return true;
 	}
 
+	/// The providers whose root sessions `provider.history.sessions` lists in this build.
+	static nlohmann::json HistorySessionProviders()
+	{
+		nlohmann::json providers = nlohmann::json::array();
+#if UAM_ENABLE_RUNTIME_CLAUDE_CLI
+		providers.push_back(provider_ids::kClaudeCli);
+#endif
+#if UAM_ENABLE_RUNTIME_GEMINI_CLI
+		providers.push_back(provider_ids::kGeminiCli);
+#endif
+#if UAM_ENABLE_RUNTIME_COPILOT_CLI
+		providers.push_back(provider_ids::kCopilotCli);
+#endif
+		return providers;
+	}
+
 	nlohmann::json HandleRunnerRequest(const nlohmann::json& request,
 	                                   std::string_view runner_version,
 	                                   RunnerState* state)
@@ -179,7 +196,7 @@ namespace uam::remote
 			                          {"safePathInspection", state != nullptr},
 			                          {"contextRead", state != nullptr},
 			                          {"providerHistoryRead", state != nullptr},
-			                          {"providerHistorySessions", state != nullptr},
+			                          {"providerHistorySessions", state != nullptr ? HistorySessionProviders() : nlohmann::json::array()},
 #if UAM_ENABLE_RUNTIME_GEMINI_CLI
 			                          {"providerHistoryChildren", state != nullptr},
 #endif

@@ -12,6 +12,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -320,14 +321,38 @@ namespace uam::remote::native_history
 	}
 	inline constexpr std::size_t kMaxListedSessions = 200;
 	inline constexpr std::size_t kMaxSessionScan = 4096;
+	// A listing reads at most this much in all, each row it parses is at most kMaxListedRowBytes, and it ends
+	// by kSessionListingSeconds, well inside the 60 seconds the desktop waits; what it skipped makes it truncated.
+	inline constexpr std::uintmax_t kMaxSessionListingBytes = 4 * kMaxSnapshotBytes;
+	inline constexpr std::size_t kMaxListedRowBytes = 1024 * 1024;
+	inline constexpr int kSessionListingSeconds = 40;
 	struct SessionListing
 	{
 		std::vector<std::string> session_ids;
 		bool truncated = false;
 	};
+	// Reads one line of at most `limit` bytes; a longer line is consumed to its end and reported as too long.
+	inline bool ReadBoundedLine(std::istream& input, std::string& line, std::size_t limit, bool& too_long, std::uintmax_t& consumed)
+	{
+		line.clear();
+		too_long = false;
+		std::streambuf* buffer = input.rdbuf();
+		bool any = false;
+		for (int value = buffer->sbumpc(); value != std::char_traits<char>::eof(); value = buffer->sbumpc())
+		{
+			any = true;
+			++consumed;
+			if (value == '\n') return true;
+			if (line.size() < limit) line.push_back(static_cast<char>(value));
+			else too_long = true;
+		}
+		return any;
+	}
 	// Names the root sessions one provider stored for this workspace, newest first. Only file names and the
 	// provider's own workspace record select a row; the controller reads each through Load, which attests it.
-	inline bool ListSessions(const std::string& provider, const std::string& workspace, SessionListing& result, std::string& error, std::stop_token stop_token = {})
+	// Cancellation returns false; the time or byte bound returns what was found, marked truncated.
+	inline bool ListSessions(const std::string& provider, const std::string& workspace, SessionListing& result, std::string& error, std::stop_token stop_token = {},
+	    std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max())
 	{
 		result = {};
 		error = "This provider's native sessions cannot be listed.";
@@ -335,11 +360,34 @@ namespace uam::remote::native_history
 		struct Found { std::string id; std::filesystem::file_time_type changed; };
 		std::vector<Found> found;
 		std::unordered_set<std::string> seen;
+		std::uintmax_t budget = kMaxSessionListingBytes;
 		const auto add = [&](std::string id, const std::filesystem::path& file)
 		{
 			std::error_code time_error;
 			const auto changed = std::filesystem::last_write_time(file, time_error);
 			if (SafeId(id) && seen.insert(id).second) found.push_back({std::move(id), time_error ? std::filesystem::file_time_type{} : changed});
+		};
+		// Spends `bytes` of the listing's read budget; false once the budget or time is used up.
+		const auto spend = [&](std::uintmax_t bytes)
+		{
+			if (bytes > budget || std::chrono::steady_clock::now() >= deadline) { result.truncated = true; return false; }
+			budget -= bytes;
+			return true;
+		};
+		// The first conversation row of a journal, read a bounded line at a time.
+		const auto first_row = [&](const std::filesystem::path& file, std::size_t max_lines, const auto& accept)
+		{
+			std::ifstream input(file, std::ios::binary);
+			std::string line;
+			bool too_long = false;
+			for (std::size_t lines = 0; lines < max_lines && !stop_token.stop_requested(); ++lines)
+			{
+				std::uintmax_t consumed = 0;
+				if (!ReadBoundedLine(input, line, kMaxListedRowBytes, too_long, consumed) || !spend(consumed)) return;
+				if (too_long) continue;
+				const auto row = nlohmann::json::parse(line, nullptr, false);
+				if (row.is_object() && accept(row)) return;
+			}
 		};
 		const auto home = env::GetUserHomePath();
 		std::size_t scanned = 0;
@@ -353,7 +401,7 @@ namespace uam::remote::native_history
 				if (!strings::IsAsciiAlnum(static_cast<unsigned char>(character))) character = '-';
 			const auto directory = env::GetTrimmedPath("CLAUDE_CONFIG_DIR").value_or(*home / ".claude") / "projects" / encoded;
 			std::error_code scan_error;
-			for (std::filesystem::directory_iterator file(directory, scan_error), end; !scan_error && file != end; file.increment(scan_error))
+			for (std::filesystem::directory_iterator file(directory, scan_error), end; !scan_error && file != end && !result.truncated; file.increment(scan_error))
 			{
 				if (stop_token.stop_requested()) return false;
 				if (++scanned > kMaxSessionScan) { result.truncated = true; break; }
@@ -363,17 +411,12 @@ namespace uam::remote::native_history
 				// Older Claude Code kept sub-agent sidechains beside the session as agent-<id>.jsonl; they are no roots.
 				if (stem.starts_with("agent-") || !SafeId(stem)) continue;
 				// A file without a conversation row in this workspace (a summary-only file, say) is not offered.
-				std::ifstream input(file->path(), std::ios::binary);
-				std::string line;
-				for (std::uintmax_t read = 0; read < kMaxSnapshotBytes && std::getline(input, line);)
+				first_row(file->path(), std::numeric_limits<std::size_t>::max(), [&](const nlohmann::json& row)
 				{
-					if (stop_token.stop_requested()) return false;
-					read += line.size() + 1;
-					const auto row = nlohmann::json::parse(line, nullptr, false);
-					if (!row.is_object() || (String(row, "type") != "user" && String(row, "type") != "assistant")) continue;
+					if (String(row, "type") != "user" && String(row, "type") != "assistant") return false;
 					if (String(row, "sessionId") == stem && !String(row, "cwd").empty() && SameWorkspace(String(row, "cwd"), workspace)) add(stem, file->path());
-					break;
-				}
+					return true;
+				});
 			}
 		}
 		else
@@ -387,9 +430,10 @@ namespace uam::remote::native_history
 			for (const auto& project : discovery.projects)
 			{
 				if (stop_token.stop_requested()) return false;
+				if (result.truncated) break;
 				if (!SameWorkspace(project.workspace, workspace) || !discovery.CanReadWorkspace(project.workspace)) continue;
 				std::error_code files_error;
-				for (std::filesystem::directory_iterator file(project.root / project.relative / "chats", files_error), files_end; !files_error && file != files_end; file.increment(files_error))
+				for (std::filesystem::directory_iterator file(project.root / project.relative / "chats", files_error), files_end; !files_error && file != files_end && !result.truncated; file.increment(files_error))
 				{
 					if (stop_token.stop_requested()) return false;
 					if (++scanned > kMaxSessionScan) { result.truncated = true; break; }
@@ -398,6 +442,8 @@ namespace uam::remote::native_history
 					if ((extension != ".json" && extension != ".jsonl") || !file->is_regular_file(entry_error) || file->is_symlink(entry_error)) continue;
 					auto current_sibling = file->path(); current_sibling += "l";
 					if (extension == ".json" && std::filesystem::exists(current_sibling, entry_error)) continue;
+					const auto bytes = file->file_size(entry_error);
+					if (entry_error || bytes > kMaxSnapshotBytes || !spend(bytes)) continue;
 					const auto path = GeminiFileInsideRoot(project.root, project.relative / "chats" / file->path().filename());
 					const auto document = path ? gemini::ReadHistoryDocumentFile(*path, kMaxSnapshotBytes, true, stop_token) : std::nullopt;
 					// A subagent journal sits in its parent's folder; one found at this level is still never a root.
@@ -415,7 +461,7 @@ namespace uam::remote::native_history
 			if (!home || !home->is_absolute()) return false;
 			const auto root = env::GetTrimmedPath("COPILOT_HOME").value_or(*home / ".copilot") / "session-state";
 			std::error_code scan_error;
-			for (std::filesystem::directory_iterator entry(root, scan_error), end; !scan_error && entry != end; entry.increment(scan_error))
+			for (std::filesystem::directory_iterator entry(root, scan_error), end; !scan_error && entry != end && !result.truncated; entry.increment(scan_error))
 			{
 				if (stop_token.stop_requested()) return false;
 				if (++scanned > kMaxSessionScan) { result.truncated = true; break; }
@@ -425,26 +471,22 @@ namespace uam::remote::native_history
 				if (!SafeId(id) || !entry->is_directory(entry_error) || entry->is_symlink(entry_error) ||
 				    !std::filesystem::is_regular_file(events, entry_error) || std::filesystem::is_symlink(events, entry_error)) continue;
 				// The session.start event leads the journal and names its working directory.
-				std::ifstream input(events, std::ios::binary);
-				std::string line;
-				for (std::size_t read = 0, lines = 0; lines < 16 && read < 64 * 1024 && std::getline(input, line); ++lines)
+				first_row(events, 16, [&](const nlohmann::json& row)
 				{
-					read += line.size() + 1;
-					const auto row = nlohmann::json::parse(line, nullptr, false);
-					if (!row.is_object() || String(row, "type") != "session.start") continue;
+					if (String(row, "type") != "session.start") return false;
 					const auto data = row.find("data");
 					if (data != row.end() && data->is_object() && String(*data, "sessionId") == id)
 					{
 						const auto context = data->find("context");
 						if (context != data->end() && context->is_object() && SameWorkspace(String(*context, "cwd"), workspace)) add(id, events);
 					}
-					break;
-				}
+					return true;
+				});
 			}
 		}
 		else
 #endif
-		{ (void)home; (void)scanned; (void)add; return false; }
+		{ (void)home; (void)scanned; (void)add; (void)spend; (void)first_row; return false; }
 		if (stop_token.stop_requested()) return false;
 		std::ranges::sort(found, [](const Found& left, const Found& right) { return left.changed != right.changed ? left.changed > right.changed : left.id < right.id; });
 		if (found.size() > kMaxListedSessions) { found.resize(kMaxListedSessions); result.truncated = true; }
