@@ -797,8 +797,27 @@ namespace uam
 			return !value.native_session_id.empty() && !value.effective_model_id.empty() && !value.model_identity_source.empty();
 		}
 
+		bool NarrowedToPlan(const AgentRun& expected, const AgentRun& candidate)
+		{
+			if (!expected.managed_continuation || !candidate.managed_continuation) return false;
+			const auto& before = *expected.managed_continuation;
+			const auto& after = *candidate.managed_continuation;
+			if (!before.execution || !after.execution || before.followup_retired || before.turns.empty() ||
+			    !TerminalTurn(before.turns.back().status) || candidate.effective_workspace_access != "read" ||
+			    after.execution->approval_mode != approval_modes::kPlanApprovalMode ||
+			    (expected.effective_workspace_access != "write" && before.execution->approval_mode == approval_modes::kPlanApprovalMode)) return false;
+			AgentRun restored = candidate;
+			restored.effective_workspace_access = expected.effective_workspace_access;
+			restored.managed_continuation->execution->approval_mode = before.execution->approval_mode;
+			--restored.managed_continuation->state_revision;
+			return after.state_revision == before.state_revision + 1 && ToJson(restored) == ToJson(expected);
+		}
+
 		bool ValidManagedTransition(const AgentRun& expected, const AgentRun& candidate)
 		{
+			// D19: narrowing a finished child to Plan is its own transition. Only read access, the binding's Plan
+			// mode and the revision change; the reverse is rejected below because both fields are otherwise immutable.
+			if (NarrowedToPlan(expected, candidate)) return true;
 			if (!expected.managed_continuation || !candidate.managed_continuation ||
 			    !SameRunImmutableFields(expected, candidate)) return false;
 			const auto& before = *expected.managed_continuation;
@@ -1088,6 +1107,29 @@ namespace uam
 		}
 		AgentRun candidate = *saved;
 		candidate.managed_continuation->followup_retired = true;
+		++candidate.managed_continuation->state_revision;
+		const auto prepared = PrepareSave(data_root, *saved, candidate, &error);
+		if (!prepared) return {AgentRunPublishState::Rejected, error};
+		auto result = PublishPreparedSave(prepared, [] { return true; });
+		if (result.state == AgentRunPublishState::Committed && committed_out) *committed_out = std::move(candidate);
+		return result;
+	}
+
+	AgentRunPublishResult AgentRunLedger::NarrowManagedRunToPlan(const std::filesystem::path& data_root, const std::string& run_id,
+	    const std::function<bool(const AgentRun&)>& matches, AgentRun* committed_out)
+	{
+		std::string error;
+		const auto saved = ReadPath(RunPath(data_root, run_id), run_id, &error);
+		if (!saved || !saved->managed_continuation || !saved->managed_continuation->execution || !matches || !matches(*saved))
+			return {AgentRunPublishState::Rejected, "The saved managed run changed; refresh and try again."};
+		if (saved->effective_workspace_access != "write" && saved->managed_continuation->execution->approval_mode == approval_modes::kPlanApprovalMode)
+		{
+			if (committed_out) *committed_out = *saved;
+			return {AgentRunPublishState::Committed, {}};
+		}
+		AgentRun candidate = *saved;
+		candidate.effective_workspace_access = "read";
+		candidate.managed_continuation->execution->approval_mode = approval_modes::kPlanApprovalMode;
 		++candidate.managed_continuation->state_revision;
 		const auto prepared = PrepareSave(data_root, *saved, candidate, &error);
 		if (!prepared) return {AgentRunPublishState::Rejected, error};
