@@ -1824,6 +1824,7 @@ if(UAM_BUILD_TESTS)
     tests/svn_commit_scheduling_tests.cpp
     tests/svn_history_tests.cpp
     tests/svn_working_copy_tests.cpp
+    tests/svn_chat_baseline_tests.cpp
     tests/svn_failure_tests.cpp
     tests/native_import_failure_tests.cpp
     tests/empty_native_import_tests.cpp

@@ -1791,7 +1791,7 @@ describe('ChatView', () => {
     }
   })
 
-  it.each(['svn', 'git-error', 'git-error-naming-baseline', 'ssh-failure'] as const)('labels SVN review honestly and offers Retry for other read failures (%s)', async (kind) => {
+  it.each(['svn', 'git-error', 'git-error-naming-baseline', 'ssh-failure'] as const)('labels SVN review as this chat\'s changes and offers Retry for other read failures (%s)', async (kind) => {
     const errors = {
       svn: '',
       'git-error': 'fatal: Unable to create index.lock: File exists.',
@@ -1819,12 +1819,14 @@ describe('ChatView', () => {
       await act(async () => { root.render(<ChatView session={useAppStore.getState().sessions[0]} />); await Promise.resolve() })
       const summary = host.querySelector('[aria-label="Review changes"]') as HTMLElement
       if (kind === 'svn') {
-        expect(summary.textContent).toContain('Working copy changes')
-        expect(summary.textContent).not.toContain('Changes from this chat')
+        // SVN chats record a baseline too (#310), so their summary is scoped to the chat like Git's.
+        expect(summary.textContent).toContain('Changes from this chat')
+        expect(summary.textContent).not.toContain('Working copy changes')
         await act(async () => { (summary.querySelector('[aria-label="Review changes to src/wc.ts"]') as HTMLElement).click(); await Promise.resolve() })
+        expect(getVcsFileDiff).toHaveBeenCalledWith('chat-1', 'src/wc.ts', 'svn', 'chat')
         const dialog = document.body.querySelector('[aria-label="Changes in src/wc.ts"]') as HTMLElement
-        expect(dialog.textContent).toContain('Working copy')
-        expect(dialog.textContent).not.toContain('Since this chat began')
+        expect(dialog.textContent).toContain('Since this chat began')
+        expect(dialog.textContent).not.toContain('Working copy')
       } else {
         expect(summary.textContent).not.toContain('Unavailable for this chat')
         expect(summary.querySelector('[role="alert"]')?.textContent).toContain(errors[kind])

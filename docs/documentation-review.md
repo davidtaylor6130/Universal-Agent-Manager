@@ -519,3 +519,12 @@ These questions remain open and await David's decision before the next slices:
 ## Child approval mode
 
 **Resolved, 2026-12-12 (D19, #757).** David decided that a child keeps the approval mode it started with and tightens, never widens, to Plan when its root moves to Plan; see [child approval mode](chat/subagents.md#child-approval-mode). Queued delegated children tighten before launch; finished UAM-managed native children are narrowed in their saved run, binding and conversation before Follow up, including when the root was in Plan only during their last turn. Still open: whether a child's command safety tier should follow later root changes, which D19 does not cover; whether an @agent mention child whose first prompt is unsent should tighten instead of stopping when its root's mode changes; and remembering a pending narrowing across an app restart, which today matters only for runs whose native follow-up also ends with the session.
+
+## SVN chat baseline
+
+Issue #310's SVN part: a plain local SVN working copy now records a chat baseline ([change review](changes/changes.md)). These limits are interim interpretations, pinned by `tests/svn_chat_baseline_tests.cpp`, and await David's confirmation:
+
+- **Limits.** The Git baseline has no size limit; the SVN one copies files, so more than 5,000 changed files or 256 MB at chat start saves an incomplete record that reports the chat's changes as unavailable.
+- **Update during a chat.** Files clean at chat start stay exact after `svn update`. A versioned file already edited at chat start cannot be told apart from incoming revisions, so any revision change then reports the baseline as stale, including after a commit from the chat.
+- **Failed capture.** A capture failure other than cancellation leaves the chat runnable with its baseline unavailable, where a failed Git capture blocks the launch until Retry.
+- **SSH.** SVN working copies on SSH hosts record no baseline yet and report it as unavailable, where they previously listed the whole working copy.
