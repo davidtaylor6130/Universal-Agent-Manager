@@ -179,6 +179,7 @@ namespace uam::remote
 			                          {"safePathInspection", state != nullptr},
 			                          {"contextRead", state != nullptr},
 			                          {"providerHistoryRead", state != nullptr},
+			                          {"providerHistorySessions", state != nullptr},
 #if UAM_ENABLE_RUNTIME_GEMINI_CLI
 			                          {"providerHistoryChildren", state != nullptr},
 #endif

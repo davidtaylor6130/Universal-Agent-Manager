@@ -1,6 +1,9 @@
 #include "test_harness.h"
 #include "app/startup_native_import_service.h"
 #include "common/runtime/cli_version_parser.h"
+#include "common/provider/copilot_native_history.h"
+#include "common/provider/native_agent_history.h"
+#include "remote/native_history_snapshot.h"
 
 using namespace uam_test;
 
@@ -62,8 +65,11 @@ std::optional<int> RunEmptyNativeImportFixture(int argc, char** argv)
 			result = {{"running", rpc_process}, {"exitCode", 0}, {"stdoutBase64", uam::base64::Encode(output)}, {"stderrBase64", ""}, {"stdoutCursor", cursor}, {"stderrCursor", 0}};
 			output.clear();
 		}
-		const auto response = type == "hello" ? uam::remote::HandleRunnerRequest(request, "test", &state)
+		// Native journal requests run the real helper code against the fixture's provider folders.
+		auto response = type == "hello" || type.starts_with("provider.history.") ? uam::remote::HandleRunnerRequest(request, "test", &state)
 		    : nlohmann::json{{"id", request["id"]}, {"ok", true}, {"result", result}};
+		// An older helper that cannot list journal sessions.
+		if (type == "hello" && data.value("legacyHelper", false) && response.contains("capabilities")) response["capabilities"].erase("providerHistorySessions");
 		if (!uam::remote::WriteFrame(std::cout, response)) return 3;
 		std::cout.flush();
 	}
@@ -607,6 +613,218 @@ UAM_TEST(ManualScanBackfillsRemoteSubchatsOfSavedParentsThroughTheRunner)
 		UAM_ASSERT_EQ(ChatRepository::LoadLocalChat(fixture.app.data_root, by_native("ses_child").id)->messages.front().content, std::string("Child request"));
 		UAM_ASSERT_EQ(ChatRepository::LoadLocalChat(fixture.app.data_root, by_native(child_thread).id)->messages.front().content, std::string("Child question"));
 	}
+#endif
+}
+
+namespace
+{
+	const std::string kRemoteJournalParent = "44444444-4444-4444-8444-444444444444";
+	const std::string kRemoteGeminiChild = "55555555-5555-4555-8555-555555555555";
+
+	/// Claude Code, Gemini and Copilot journals the fixture helper reads with the real helper code. The helper runs on
+	/// this machine, so the SSH workspace is a real folder here and the host reports this machine's platform.
+	struct RemoteJournalFixture : RemoteEmptyImportFixture
+	{
+		std::string workspace = uam::paths::Utf8PathString(temp.root / "remote-workspace");
+		ScopedEnvVar claude{"CLAUDE_CONFIG_DIR", (temp.root / "claude").string()};
+		ScopedEnvVar gemini{"GEMINI_CLI_HOME", (temp.root / "gemini").string()};
+		ScopedEnvVar copilot{"COPILOT_HOME", (temp.root / "copilot").string()};
+
+		RemoteJournalFixture()
+		{
+			fs::create_directories(workspace);
+			app.settings.execution_hosts.front().platform = uam::remote::native_history::Platform();
+			app.folders.front().directory = workspace;
+			data["openCodeList"] = nlohmann::json::array();
+			data["codexList"] = nlohmann::json::array();
+			Write();
+		}
+
+		const ExecutionHost& Host() const { return app.settings.execution_hosts.front(); }
+
+		static std::string Lines(const std::vector<nlohmann::json>& rows)
+		{
+			std::string text;
+			for (const nlohmann::json& row : rows) text += row.dump() + "\n";
+			return text;
+		}
+
+		ChatHistorySyncService::LocalHistoryDiscovery Discover(const ProviderProfile* open_code = nullptr) const
+		{
+			return ChatHistorySyncService().DiscoverRemoteProviderChatsForFolder(app.folders.front(), Host(), open_code);
+		}
+
+		/// Imports a discovery as the startup queue orders it: children first in the list, so roots are admitted first.
+		ChatHistorySyncService::ImportResult Import(ChatHistorySyncService::LocalHistoryDiscovery& discovery)
+		{
+			std::ranges::stable_partition(discovery.chats, [](const ChatSession& chat) { return !chat.native_parent_session_id.empty(); });
+			discovery.expected_hosts.emplace(Host().id, Host());
+			ChatHistorySyncService::ImportResult result;
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+			while (discovery.Pending())
+			{
+				UAM_ASSERT(std::chrono::steady_clock::now() < deadline);
+				result.Merge(ChatHistorySyncService().ImportDiscoveredProviderChatsBatch(app, {}, discovery, 8, ChatHistorySyncService::ImportPolicy::SelectedNewChatsOnly));
+				std::this_thread::yield();
+			}
+			return result;
+		}
+
+		/// The imported parent and its read-only journal child, linked and saved on the SSH host.
+		void AssertImportedUnder(const std::string& child_id, const std::string& answer) const
+		{
+			const auto saved = ChatRepository::LoadLocalChats(app.data_root);
+			UAM_ASSERT_EQ(saved.size(), std::size_t{2});
+			const auto parent = std::ranges::find(saved, kRemoteJournalParent, &ChatSession::native_session_id);
+			UAM_ASSERT(parent != saved.end());
+			UAM_ASSERT_EQ(parent->execution_host_id, Host().id);
+			const auto child = ChatRepository::LoadLocalChat(app.data_root, child_id, true);
+			UAM_ASSERT(child && child->imported_read_only && child->native_session_id.empty());
+			UAM_ASSERT_EQ(child->subagent_parent_chat_id, parent->id);
+			UAM_ASSERT_EQ(child->subagent_parent_created_at, parent->created_at);
+			UAM_ASSERT_EQ(child->execution_host_id, Host().id);
+			UAM_ASSERT_EQ(child->messages.back().content, answer);
+			const auto loaded = ChatRepository::LoadLocalChat(app.data_root, parent->id, true);
+			UAM_ASSERT(std::ranges::any_of(loaded->messages, [&](const Message& message)
+			{
+				return std::ranges::any_of(message.tool_calls, [&](const ToolCall& tool) { return tool.sub_agent_id == child_id; });
+			}));
+		}
+
+		void WriteClaude(const std::string& agent) const
+		{
+			std::string encoded = workspace;
+			for (char& value : encoded) if (!uam::strings::IsAsciiAlnum(static_cast<unsigned char>(value))) value = '-';
+			const fs::path project = temp.root / "claude" / "projects" / encoded;
+			const auto row = [&](const char* type, const char* uuid, const char* previous, nlohmann::json content, const std::string& sidechain_agent = {})
+			{
+				nlohmann::json record{{"type", type}, {"uuid", uuid}, {"parentUuid", previous == nullptr ? nlohmann::json(nullptr) : nlohmann::json(previous)},
+				    {"sessionId", kRemoteJournalParent}, {"isSidechain", !sidechain_agent.empty()}, {"cwd", workspace}, {"timestamp", "2026-11-01T10:00:00Z"},
+				    {"message", {{"role", type}, {"content", std::move(content)}}}};
+				if (!sidechain_agent.empty()) record["agentId"] = sidechain_agent;
+				return record;
+			};
+			const nlohmann::json spawn{{"type", "tool_use"}, {"id", "toolu_spawn"}, {"name", "Task"}, {"input", {{"description", "Inspect the tests"}, {"prompt", "Do the work"}, {"subagent_type", "general-purpose"}}}};
+			auto result = row("user", "p3", "p2", nlohmann::json::array({{{"type", "tool_result"}, {"tool_use_id", "toolu_spawn"}, {"content", "Child finished"}}}));
+			result["toolUseResult"] = {{"status", "completed"}, {"agentId", agent}};
+			UAM_ASSERT(uam::io::WriteTextFile(project / (kRemoteJournalParent + ".jsonl"), Lines({row("user", "p1", nullptr, "Parent request"),
+			    row("assistant", "p2", "p1", nlohmann::json::array({spawn})), result, row("assistant", "p4", "p3", "Parent answer")})));
+			UAM_ASSERT(uam::io::WriteTextFile(project / kRemoteJournalParent / "subagents" / ("agent-" + agent + ".jsonl"), Lines({
+			    row("user", "c1", nullptr, "Inspect the tests", agent), row("assistant", "c2", "c1", "Child answer", agent)})));
+		}
+	};
+}
+
+UAM_TEST(RemoteClaudeChildrenImportedUnderParent)
+{
+#if UAM_ENABLE_RUNTIME_CLAUDE_CLI
+	RemoteJournalFixture fixture;
+	const std::string agent = "a1b2c3d4e5f60718";
+	fixture.WriteClaude(agent);
+	// The helper lists the Claude Code session; its Task result names the child journal on this host.
+	auto discovery = fixture.Discover();
+	UAM_ASSERT(discovery.result.success);
+	UAM_ASSERT_EQ(discovery.chats.size(), std::size_t{2});
+	const std::string child_id = uam::native_agents::BuildHistoryId("claude-cli", kRemoteJournalParent, agent, fixture.Host().id);
+	const auto child = std::ranges::find(discovery.chats, child_id, &ChatSession::id);
+	UAM_ASSERT(child != discovery.chats.end() && child->native_parent_session_id == kRemoteJournalParent && !child->messages_loaded);
+	const auto result = fixture.Import(discovery);
+	UAM_ASSERT(result.success);
+	UAM_ASSERT_EQ(result.imported_count, 2);
+	UAM_ASSERT_EQ(result.imported_subchat_count, 1);
+	fixture.AssertImportedUnder(child_id, "Child answer");
+#endif
+}
+
+UAM_TEST(RemoteCopilotChildrenImportedUnderParent)
+{
+#if UAM_ENABLE_RUNTIME_COPILOT_CLI
+	RemoteJournalFixture fixture;
+	const std::string agent = "native-agent-1";
+	// Copilot keeps a subagent's events in the parent's own journal, tagged with its agent ID and spawning tool call.
+	UAM_ASSERT(uam::io::WriteTextFile(fixture.temp.root / "copilot" / "session-state" / kRemoteJournalParent / "events.jsonl", RemoteJournalFixture::Lines({
+	    {{"id", "start"}, {"type", "session.start"}, {"timestamp", "2026-11-01T10:00:00Z"}, {"data", {{"sessionId", kRemoteJournalParent}, {"startTime", "2026-11-01T10:00:00Z"}, {"context", {{"cwd", fixture.workspace}}}}}},
+	    {{"id", "root-user"}, {"type", "user.message"}, {"timestamp", "2026-11-01T10:00:01Z"}, {"data", {{"content", "Parent request"}}}},
+	    {{"id", "root-tool"}, {"type", "tool.execution_start"}, {"timestamp", "2026-11-01T10:00:02Z"}, {"data", {{"toolCallId", "spawn"}, {"toolName", "task"}}}},
+	    {{"id", "agent-start"}, {"type", "subagent.started"}, {"timestamp", "2026-11-01T10:00:03Z"}, {"agentId", agent}, {"data", {{"toolCallId", "spawn"}, {"agentName", "reviewer"}, {"agentDisplayName", "Reviewer"}}}},
+	    {{"id", "agent-text"}, {"type", "assistant.message"}, {"timestamp", "2026-11-01T10:00:06Z"}, {"agentId", agent}, {"data", {{"messageId", "answer"}, {"parentToolCallId", "spawn"}, {"content", "Child answer"}}}},
+	    {{"id", "agent-done"}, {"type", "subagent.completed"}, {"timestamp", "2026-11-01T10:00:07Z"}, {"agentId", agent}, {"data", {{"toolCallId", "spawn"}, {"agentName", "reviewer"}}}},
+	    {{"id", "root-text"}, {"type", "assistant.message"}, {"timestamp", "2026-11-01T10:00:08Z"}, {"data", {{"messageId", "root-answer"}, {"content", "Parent answer"}}}}})));
+	// A session of another workspace on the same host is not listed for this one.
+	UAM_ASSERT(uam::io::WriteTextFile(fixture.temp.root / "copilot" / "session-state" / kRemoteGeminiChild / "events.jsonl", RemoteJournalFixture::Lines({
+	    {{"id", "start"}, {"type", "session.start"}, {"timestamp", "2026-11-01T10:00:00Z"}, {"data", {{"sessionId", kRemoteGeminiChild}, {"context", {{"cwd", uam::paths::Utf8PathString(fixture.temp.root)}}}}}},
+	    {{"id", "other-user"}, {"type", "user.message"}, {"timestamp", "2026-11-01T10:00:01Z"}, {"data", {{"content", "Other request"}}}}})));
+	auto discovery = fixture.Discover();
+	UAM_ASSERT(discovery.result.success);
+	UAM_ASSERT_EQ(discovery.chats.size(), std::size_t{2});
+	const std::string child_id = BuildCopilotAgentHistoryId(kRemoteJournalParent, agent, fixture.Host().id);
+	UAM_ASSERT(std::ranges::find(discovery.chats, child_id, &ChatSession::id) != discovery.chats.end());
+	const auto result = fixture.Import(discovery);
+	UAM_ASSERT(result.success);
+	UAM_ASSERT_EQ(result.imported_count, 2);
+	fixture.AssertImportedUnder(child_id, "Child answer");
+#endif
+}
+
+UAM_TEST(RemoteGeminiRootsScanned)
+{
+#if UAM_ENABLE_RUNTIME_GEMINI_CLI
+	RemoteJournalFixture fixture;
+	const fs::path chats = fixture.temp.root / "gemini" / ".gemini" / "tmp" / "project" / "chats";
+	UAM_ASSERT(uam::io::WriteTextFile(chats.parent_path() / ".project_root", fixture.workspace));
+	UAM_ASSERT(uam::io::WriteTextFile(chats / (kRemoteJournalParent + ".json"), nlohmann::json{{"sessionId", kRemoteJournalParent}, {"startTime", "2026-11-01T10:00:00Z"}, {"lastUpdated", "2026-11-01T10:05:00Z"},
+	    {"messages", nlohmann::json::array({{{"id", "m1"}, {"timestamp", "2026-11-01T10:00:00Z"}, {"type", "user"}, {"content", "Parent request"}},
+	        {{"id", "m2"}, {"timestamp", "2026-11-01T10:05:00Z"}, {"type", "gemini"}, {"content", "Parent answer"},
+	            {"toolCalls", nlohmann::json::array({{{"id", "call_spawn"}, {"name", "codebase_investigator"}, {"status", "success"}, {"args", {{"objective", "Inspect the tests"}}},
+	                {"result", "Child finished"}, {"agentId", kRemoteGeminiChild}, {"resultDisplay", {{"agentName", "Codebase Investigator"}, {"state", "completed"}}}}})}}})}}.dump()));
+	UAM_ASSERT(uam::io::WriteTextFile(chats / kRemoteJournalParent / (kRemoteGeminiChild + ".json"), nlohmann::json{{"sessionId", kRemoteGeminiChild}, {"kind", "subagent"}, {"startTime", "2026-11-01T10:01:00Z"},
+	    {"lastUpdated", "2026-11-01T10:04:00Z"}, {"directories", nlohmann::json::array({fixture.workspace})},
+	    {"messages", nlohmann::json::array({{{"id", "c1"}, {"timestamp", "2026-11-01T10:01:00Z"}, {"type", "user"}, {"content", "Inspect the tests"}},
+	        {{"id", "c2"}, {"timestamp", "2026-11-01T10:04:00Z"}, {"type", "gemini"}, {"content", "Child answer"}}})}}.dump()));
+	// A session that never got a message is not offered.
+	UAM_ASSERT(uam::io::WriteTextFile(chats / "session-empty.json", nlohmann::json{{"sessionId", "66666666-6666-4666-8666-666666666666"}, {"messages", nlohmann::json::array()}}.dump()));
+	auto discovery = fixture.Discover();
+	UAM_ASSERT(discovery.result.success);
+	UAM_ASSERT_EQ(discovery.chats.size(), std::size_t{2});
+	const std::string child_id = uam::native_agents::BuildHistoryId("gemini-cli", kRemoteJournalParent, kRemoteGeminiChild, fixture.Host().id);
+	UAM_ASSERT(std::ranges::find(discovery.chats, child_id, &ChatSession::id) != discovery.chats.end());
+	const auto result = fixture.Import(discovery);
+	UAM_ASSERT(result.success);
+	UAM_ASSERT_EQ(result.imported_count, 2);
+	fixture.AssertImportedUnder(child_id, "Child answer");
+#endif
+}
+
+UAM_TEST(OlderHelperWithoutChildListingStillImportsRoots)
+{
+#if UAM_ENABLE_RUNTIME_CLAUDE_CLI && UAM_ENABLE_RUNTIME_OPENCODE_CLI
+	RemoteJournalFixture fixture;
+	fixture.WriteClaude("a1b2c3d4e5f60718");
+	const auto text = [](const char* role, const std::string& value)
+	{
+		return nlohmann::json{{"info", {{"role", role}}}, {"parts", nlohmann::json::array({{{"type", "text"}, {"text", value}}})}};
+	};
+	fixture.data["openCodeList"] = nlohmann::json::array({{{"id", "ses_parent"}, {"title", "Parent"}, {"directory", fixture.workspace}, {"created", 1}, {"updated", 2}}});
+	fixture.data["openCodeExports"] = {{"ses_parent", {{"info", {{"id", "ses_parent"}, {"directory", fixture.workspace}}}, {"messages", nlohmann::json::array({text("user", "Parent request")})}}}};
+	// A helper from before the session listing: Claude Code, Gemini and Copilot are simply not listed, and that is no error.
+	fixture.data["legacyHelper"] = true;
+	fixture.Write();
+	const ProviderProfile profile = ProviderProfileStore::DefaultOpenCodeProfile();
+	auto old_helper = fixture.Discover(&profile);
+	UAM_ASSERT(old_helper.result.success);
+	UAM_ASSERT(old_helper.result.errors.empty());
+	UAM_ASSERT_EQ(old_helper.chats.size(), std::size_t{1});
+	UAM_ASSERT_EQ(old_helper.chats.front().native_session_id, std::string("ses_parent"));
+	const auto result = fixture.Import(old_helper);
+	UAM_ASSERT(result.success);
+	UAM_ASSERT_EQ(result.imported_count, 1);
+	// The same host with an updated helper also lists the Claude Code session and its child.
+	fixture.data["legacyHelper"] = false;
+	fixture.Write();
+	const auto updated = fixture.Discover(&profile);
+	UAM_ASSERT(updated.result.success);
+	UAM_ASSERT_EQ(updated.chats.size(), std::size_t{3});
+	UAM_ASSERT(std::ranges::find(updated.chats, kRemoteJournalParent, &ChatSession::native_session_id) != updated.chats.end());
 #endif
 }
 

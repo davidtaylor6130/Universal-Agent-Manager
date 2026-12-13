@@ -11,10 +11,12 @@
 
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <optional>
 #include <sstream>
 #include <string>
 #include <unordered_set>
+#include <vector>
 
 namespace uam::remote::native_history
 {
@@ -313,6 +315,140 @@ namespace uam::remote::native_history
 			return true;
 		}, stop_token);
 		if (!visited || !claimed) return false;
+		error.clear();
+		return true;
+	}
+	inline constexpr std::size_t kMaxListedSessions = 200;
+	inline constexpr std::size_t kMaxSessionScan = 4096;
+	struct SessionListing
+	{
+		std::vector<std::string> session_ids;
+		bool truncated = false;
+	};
+	// Names the root sessions one provider stored for this workspace, newest first. Only file names and the
+	// provider's own workspace record select a row; the controller reads each through Load, which attests it.
+	inline bool ListSessions(const std::string& provider, const std::string& workspace, SessionListing& result, std::string& error, std::stop_token stop_token = {})
+	{
+		result = {};
+		error = "This provider's native sessions cannot be listed.";
+		if (!execution_hosts::IsAbsoluteRemotePath(Platform(), workspace)) return false;
+		struct Found { std::string id; std::filesystem::file_time_type changed; };
+		std::vector<Found> found;
+		std::unordered_set<std::string> seen;
+		const auto add = [&](std::string id, const std::filesystem::path& file)
+		{
+			std::error_code time_error;
+			const auto changed = std::filesystem::last_write_time(file, time_error);
+			if (SafeId(id) && seen.insert(id).second) found.push_back({std::move(id), time_error ? std::filesystem::file_time_type{} : changed});
+		};
+		const auto home = env::GetUserHomePath();
+		std::size_t scanned = 0;
+#if UAM_ENABLE_RUNTIME_CLAUDE_CLI
+		if (provider == uam::provider_ids::kClaudeCli)
+		{
+			if (!home || !home->is_absolute()) return false;
+			// Claude Code files a session under its workspace path with every non-alphanumeric character replaced.
+			std::string encoded = workspace;
+			for (char& character : encoded)
+				if (!strings::IsAsciiAlnum(static_cast<unsigned char>(character))) character = '-';
+			const auto directory = env::GetTrimmedPath("CLAUDE_CONFIG_DIR").value_or(*home / ".claude") / "projects" / encoded;
+			std::error_code scan_error;
+			for (std::filesystem::directory_iterator file(directory, scan_error), end; !scan_error && file != end; file.increment(scan_error))
+			{
+				if (stop_token.stop_requested()) return false;
+				if (++scanned > kMaxSessionScan) { result.truncated = true; break; }
+				std::error_code entry_error;
+				if (file->path().extension() != ".jsonl" || !file->is_regular_file(entry_error) || file->is_symlink(entry_error)) continue;
+				const std::string stem = paths::Utf8PathString(file->path().stem());
+				// Older Claude Code kept sub-agent sidechains beside the session as agent-<id>.jsonl; they are no roots.
+				if (stem.starts_with("agent-") || !SafeId(stem)) continue;
+				// A file without a conversation row in this workspace (a summary-only file, say) is not offered.
+				std::ifstream input(file->path(), std::ios::binary);
+				std::string line;
+				for (std::uintmax_t read = 0; read < kMaxSnapshotBytes && std::getline(input, line);)
+				{
+					if (stop_token.stop_requested()) return false;
+					read += line.size() + 1;
+					const auto row = nlohmann::json::parse(line, nullptr, false);
+					if (!row.is_object() || (String(row, "type") != "user" && String(row, "type") != "assistant")) continue;
+					if (String(row, "sessionId") == stem && !String(row, "cwd").empty() && SameWorkspace(String(row, "cwd"), workspace)) add(stem, file->path());
+					break;
+				}
+			}
+		}
+		else
+#endif
+#if UAM_ENABLE_RUNTIME_GEMINI_CLI
+		if (provider == uam::provider_ids::kGeminiCli)
+		{
+			const auto discovery = gemini::DiscoverHistoryProjectsWithDiagnostics(stop_token, kMaxSessionScan);
+			// A workspace no Gemini project claims has no sessions; one claimed twice is not read, as Load refuses it.
+			if (discovery.Fatal()) return false;
+			for (const auto& project : discovery.projects)
+			{
+				if (stop_token.stop_requested()) return false;
+				if (!SameWorkspace(project.workspace, workspace) || !discovery.CanReadWorkspace(project.workspace)) continue;
+				std::error_code files_error;
+				for (std::filesystem::directory_iterator file(project.root / project.relative / "chats", files_error), files_end; !files_error && file != files_end; file.increment(files_error))
+				{
+					if (stop_token.stop_requested()) return false;
+					if (++scanned > kMaxSessionScan) { result.truncated = true; break; }
+					std::error_code entry_error;
+					const auto extension = file->path().extension();
+					if ((extension != ".json" && extension != ".jsonl") || !file->is_regular_file(entry_error) || file->is_symlink(entry_error)) continue;
+					auto current_sibling = file->path(); current_sibling += "l";
+					if (extension == ".json" && std::filesystem::exists(current_sibling, entry_error)) continue;
+					const auto path = GeminiFileInsideRoot(project.root, project.relative / "chats" / file->path().filename());
+					const auto document = path ? gemini::ReadHistoryDocumentFile(*path, kMaxSnapshotBytes, true, stop_token) : std::nullopt;
+					// A subagent journal sits in its parent's folder; one found at this level is still never a root.
+					// A session with no conversation yet is not offered.
+					GeminiChild summary;
+					if (document && document->is_object() && String(*document, "kind") != "subagent" && SummarizeGeminiChild(*document, summary)) add(String(*document, "sessionId"), file->path());
+				}
+			}
+		}
+		else
+#endif
+#if UAM_ENABLE_RUNTIME_COPILOT_CLI
+		if (provider == uam::provider_ids::kCopilotCli)
+		{
+			if (!home || !home->is_absolute()) return false;
+			const auto root = env::GetTrimmedPath("COPILOT_HOME").value_or(*home / ".copilot") / "session-state";
+			std::error_code scan_error;
+			for (std::filesystem::directory_iterator entry(root, scan_error), end; !scan_error && entry != end; entry.increment(scan_error))
+			{
+				if (stop_token.stop_requested()) return false;
+				if (++scanned > kMaxSessionScan) { result.truncated = true; break; }
+				std::error_code entry_error;
+				const std::string id = paths::Utf8PathString(entry->path().filename());
+				const auto events = entry->path() / "events.jsonl";
+				if (!SafeId(id) || !entry->is_directory(entry_error) || entry->is_symlink(entry_error) ||
+				    !std::filesystem::is_regular_file(events, entry_error) || std::filesystem::is_symlink(events, entry_error)) continue;
+				// The session.start event leads the journal and names its working directory.
+				std::ifstream input(events, std::ios::binary);
+				std::string line;
+				for (std::size_t read = 0, lines = 0; lines < 16 && read < 64 * 1024 && std::getline(input, line); ++lines)
+				{
+					read += line.size() + 1;
+					const auto row = nlohmann::json::parse(line, nullptr, false);
+					if (!row.is_object() || String(row, "type") != "session.start") continue;
+					const auto data = row.find("data");
+					if (data != row.end() && data->is_object() && String(*data, "sessionId") == id)
+					{
+						const auto context = data->find("context");
+						if (context != data->end() && context->is_object() && SameWorkspace(String(*context, "cwd"), workspace)) add(id, events);
+					}
+					break;
+				}
+			}
+		}
+		else
+#endif
+		{ (void)home; (void)scanned; (void)add; return false; }
+		if (stop_token.stop_requested()) return false;
+		std::ranges::sort(found, [](const Found& left, const Found& right) { return left.changed != right.changed ? left.changed > right.changed : left.id < right.id; });
+		if (found.size() > kMaxListedSessions) { found.resize(kMaxListedSessions); result.truncated = true; }
+		for (Found& row : found) result.session_ids.push_back(std::move(row.id));
 		error.clear();
 		return true;
 	}

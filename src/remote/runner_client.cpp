@@ -414,6 +414,7 @@ namespace uam::remote
 		m_safePathInspection = m_expectedProtocolVersion >= 3 && response["capabilities"].value("safePathInspection", false);
 		m_contextRead = response["capabilities"].value("contextRead", false);
 		m_providerHistoryRead = response["capabilities"].value("providerHistoryRead", false);
+		m_providerHistorySessions = response["capabilities"].value("providerHistorySessions", false);
 #if UAM_ENABLE_RUNTIME_GEMINI_CLI
 		m_providerHistoryChildren = response["capabilities"].value("providerHistoryChildren", false);
 #endif
@@ -1783,6 +1784,34 @@ namespace uam::remote
 		return true;
 	}
 
+	bool RunnerClient::ListNativeHistorySessions(const std::string& provider, const std::string& workspace, nlohmann::json& listing, bool* unsupported_out, std::string* error_out, std::stop_token stop_token)
+	{
+		listing = nullptr;
+		if (unsupported_out) *unsupported_out = false;
+		if (!Connect(error_out, stop_token)) return false;
+		if (!m_providerHistorySessions || !m_providerHistoryRead)
+		{
+			if (unsupported_out) *unsupported_out = true;
+			if (error_out) error_out->clear();
+			return false;
+		}
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+		nlohmann::json response;
+		if (!Request({{"type", "provider.history.sessions"}, {"providerId", provider}, {"workspace", workspace}}, response, error_out,
+		    [&]() { return stop_token.stop_requested() || std::chrono::steady_clock::now() >= deadline; })) return false;
+		const auto result = response.find("result");
+		const nlohmann::json* sessions = result != response.end() && result->is_object() && result->contains("sessions") ? &(*result)["sessions"] : nullptr;
+		if (sessions == nullptr || !sessions->is_array() || sessions->size() > native_history::kMaxListedSessions ||
+		    native_history::String(*result, "providerId") != provider || native_history::String(*result, "workspace") != workspace ||
+		    !std::ranges::all_of(*sessions, [](const nlohmann::json& id) { return id.is_string() && native_history::SafeId(id.get_ref<const std::string&>()); }))
+		{
+			if (error_out) *error_out = "The runner returned an invalid native session list.";
+			return false;
+		}
+		listing = *result;
+		return true;
+	}
+
 #if UAM_ENABLE_RUNTIME_GEMINI_CLI
 	bool RunnerClient::ListGeminiChildren(const std::string& session, const std::string& workspace, nlohmann::json& listing, std::string* error_out, std::stop_token stop_token)
 	{
@@ -2133,6 +2162,7 @@ namespace uam::remote
 		m_safePathInspection = false;
 		m_contextRead = false;
 		m_providerHistoryRead = false;
+		m_providerHistorySessions = false;
 #if UAM_ENABLE_RUNTIME_GEMINI_CLI
 		m_providerHistoryChildren = false;
 #endif
