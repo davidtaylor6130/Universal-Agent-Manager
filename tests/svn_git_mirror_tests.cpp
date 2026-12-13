@@ -7,6 +7,8 @@
 #include "common/vcs/svn_environment.h"
 
 #include <algorithm>
+#include <chrono>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -86,6 +88,38 @@ namespace
 		Check(uam::SvnGitMirrorDirectory("/d", "https://svn.example/Repo", "u") != uam::SvnGitMirrorDirectory("/d", "https://svn.example/repo", "u"), "the path keeps its case");
 		Check(uam::SvnGitMirrorDirectory("/d", "https://a/r", "u") != uam::SvnGitMirrorDirectory("/d", "https://b/r", "u"), "svnsync copies share a UUID but not a URL");
 		std::cout << "PASS: ignore-rule translation, ref encoding and mirror keys\n";
+	}
+
+	/// The adapter's guard for long checkouts and updates.
+	void ActivityWatchStopsAnIdleOrCanceledCommand()
+	{
+		using namespace std::chrono_literals;
+		const auto waited = [](const uam::SvnGitMirrorActivityWatch& watch, std::chrono::milliseconds limit)
+		{
+			const auto deadline = std::chrono::steady_clock::now() + limit;
+			while (!watch.Token().stop_requested() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(5ms);
+			return watch.Token().stop_requested();
+		};
+		{
+			uam::SvnGitMirrorActivityWatch idle({}, 100ms);
+			Check(waited(idle, 5000ms) && idle.TimedOut(), "no output for the limit stops the command");
+		}
+		{
+			uam::SvnGitMirrorActivityWatch busy({}, 400ms);
+			for (int tick = 0; tick < 40; ++tick)
+			{
+				busy.Touch();
+				std::this_thread::sleep_for(20ms);
+			}
+			Check(!busy.Token().stop_requested() && !busy.TimedOut(), "steady output keeps it running past the limit");
+		}
+		{
+			std::stop_source caller;
+			uam::SvnGitMirrorActivityWatch canceled(caller.get_token(), 0ms);
+			caller.request_stop();
+			Check(waited(canceled, 5000ms) && !canceled.TimedOut(), "the caller's stop stops it, with no inactivity limit");
+		}
+		std::cout << "PASS: ActivityWatchStopsAnIdleOrCanceledCommand\n";
 	}
 
 #ifndef _WIN32
@@ -625,6 +659,61 @@ namespace
 		Check(TreeFiles(f, mirror, mirror.start_commit) == SvnFiles(f, 2), "and the first commit is exact");
 		std::cout << "PASS: MirrorAttachResumesAnInterruptedCheckout\n";
 	}
+	void MirrorStopsWhenTheCallerCancels()
+	{
+		Fixture f;
+		std::stop_source stop;
+		uam::SvnGitMirrorScope scope = f.Scope();
+		scope.stop = stop.get_token();
+		scope.inactivity_timeout_ms = 1234;
+		std::vector<uam::SvnGitMirrorCommand> seen;
+		f.intercept = [&](const uam::SvnGitMirrorCommand& command) -> std::optional<std::pair<bool, std::string>>
+		{
+			seen.push_back(command);
+			return std::nullopt;
+		};
+		Check(uam::OpenSvnGitMirror(scope, f.runner).ok, "open");
+		const auto checkout = std::find_if(seen.begin(), seen.end(), [](const auto& command) { return !command.git && command.args.front() == "checkout"; });
+		Check(checkout != seen.end() && checkout->long_running && checkout->inactivity_timeout_ms == 1234 && checkout->stop.stop_possible(), "a checkout carries the inactivity limit and the caller's stop");
+		Check(std::all_of(seen.begin(), seen.end(), [](const auto& command) { return command.stop.stop_possible() && (command.long_running || command.inactivity_timeout_ms == 0); }), "every command can be stopped; only long ones have the inactivity limit");
+		f.BobCommit([&]() { WriteAll(f.other / "README.txt", "r3\n"); }, "r3");
+		// The person cancels while the bridge is updating; the process sees the stop and ends.
+		f.intercept = [&](const uam::SvnGitMirrorCommand& command) -> std::optional<std::pair<bool, std::string>>
+		{
+			if (command.git || command.args.front() != "update") return std::nullopt;
+			Check(command.inactivity_timeout_ms == 1234, "the update has the inactivity limit");
+			stop.request_stop();
+			return std::pair<bool, std::string>{false, "svn: E200015: Caught signal"};
+		};
+		const std::size_t before = f.log.size();
+		const auto stopped = uam::PullSvnGitMirror(scope, f.runner);
+		Check(!stopped.ok && stopped.error == "The SVN mirror action was stopped; the next one tidies up after it.", "a stopped pull says so: " + stopped.error);
+		Check(std::none_of(f.log.begin() + static_cast<std::ptrdiff_t>(before), f.log.end(), [](const std::string& line) { return line.starts_with("svn cleanup") || (line.starts_with("git ") && line.find("commit-tree") != std::string::npos); }), "nothing runs after the stop");
+		f.intercept = nullptr;
+		const auto pulled = uam::PullSvnGitMirror(f.Scope(), f.runner);
+		Check(pulled.ok && pulled.imported == std::vector<long long>{3} && Show(f, pulled, pulled.upstream_ref + ":README.txt") == "r3\n", "the next pull tidies up and imports r3: " + pulled.error);
+		std::cout << "PASS: MirrorStopsWhenTheCallerCancels\n";
+	}
+
+	void MirrorKeepsLiteralKeywordText()
+	{
+		Fixture f;
+		const auto mirror = Open(f);
+		// Committed with text that looks like an expanded keyword, before svn:keywords was set on it.
+		f.BobCommit([&]()
+		{
+			WriteAll(f.other / "literal.txt", "$Id: literal value $\nand $Id$\n");
+			f.Svn({"add", "--", "literal.txt@"}, f.other, "bob");
+		}, "Literal");
+		// Set on the server: a commit from a working copy would contract the text as it sends it.
+		const Run keywords = Execute({"svnmucc", "--non-interactive", "--config-dir", f.config.string(), "-m", "Keywords on", "propset", "svn:keywords", "Id", f.url + "/trunk/literal.txt"}, f.root, SvnEnv());
+		Check(keywords.ok && f.Svn({"cat", "--ignore-keywords", "--", f.url + "/trunk/literal.txt@4"}) == "$Id: literal value $\nand $Id$\n", "the repository keeps the literal text: " + keywords.err);
+		const auto pulled = uam::PullSvnGitMirror(f.Scope(), f.runner);
+		Check(pulled.ok, "pull: " + pulled.error);
+		Check(Show(f, pulled, pulled.upstream_ref + ":literal.txt") == "$Id: literal value $\nand $Id$\n", "the stored text, not a contraction of it: " + Show(f, pulled, pulled.upstream_ref + ":literal.txt"));
+		Check(Show(f, pulled, pulled.upstream_ref + ":id.txt") == "$Id$\n", "an ordinary keyword file is still contracted");
+		std::cout << "PASS: MirrorKeepsLiteralKeywordText\n";
+	}
 #endif
 }
 
@@ -634,6 +723,7 @@ int main(int argc, char** argv)
 	try
 	{
 		IgnorePatternTranslation();
+		ActivityWatchStopsAnIdleOrCanceledCommand();
 #ifdef _WIN32
 		std::cout << "SKIP: the real-SVN mirror cases are POSIX only; Windows is a later slice\n";
 		return 0;
@@ -662,6 +752,8 @@ int main(int argc, char** argv)
 		    {"MirrorRecordsSurviveATornLineAndALostState", MirrorRecordsSurviveATornLineAndALostState},
 		    {"MirrorWaitsForAnotherInstance", MirrorWaitsForAnotherInstance},
 		    {"MirrorAttachResumesAnInterruptedCheckout", MirrorAttachResumesAnInterruptedCheckout},
+		    {"MirrorStopsWhenTheCallerCancels", MirrorStopsWhenTheCallerCancels},
+		    {"MirrorKeepsLiteralKeywordText", MirrorKeepsLiteralKeywordText},
 		};
 		for (const auto& [name, run] : cases)
 			if (only.empty() || only == name) run();

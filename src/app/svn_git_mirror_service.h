@@ -1,8 +1,12 @@
 #pragma once
 
+#include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <functional>
+#include <stop_token>
 #include <string>
+#include <thread>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -20,8 +24,12 @@ namespace uam
 		std::filesystem::path directory;
 		std::vector<std::string> args;
 		std::vector<std::pair<std::string, std::string>> environment;
-		/// A checkout or update whose time grows with the tree: no time limit.
+		/// A checkout or update whose time grows with the tree: no overall time limit, but stopped after
+		/// `inactivity_timeout_ms` without output.
 		bool long_running = false;
+		int inactivity_timeout_ms = 0;
+		/// The caller's stop; never set for a command that commits to SVN, which must finish once started.
+		std::stop_token stop;
 	};
 
 	/// Returns true when the command exited with 0, with its standard output, unbounded, in `output`. On failure `output`
@@ -39,6 +47,10 @@ namespace uam
 		std::filesystem::path checkout;
 		/// SVN configuration folder whose `global-ignores` applies; empty means the person's own.
 		std::filesystem::path svn_config;
+		/// Stops the action between and during reads, checkouts and updates; the next action cleans the bridge up.
+		std::stop_token stop;
+		/// A checkout or update that writes nothing for this long is stopped (a server that stopped answering).
+		int inactivity_timeout_ms = 10 * 60 * 1000;
 	};
 
 	struct SvnGitMirrorResult
@@ -58,6 +70,44 @@ namespace uam
 		std::vector<long long> imported;
 		/// The path has `svn:externals`, which the mirror does not follow.
 		bool externals_skipped = false;
+	};
+
+	/// Stops a long checkout or update that the caller cancels, or that writes nothing for `limit` (a hung server), so
+	/// it never holds the mirror's lock until UAM quits. `Touch` on every output; `Token` goes to the process.
+	class SvnGitMirrorActivityWatch
+	{
+	  public:
+		SvnGitMirrorActivityWatch(std::stop_token caller, std::chrono::milliseconds limit)
+		    : m_last(std::chrono::steady_clock::now().time_since_epoch().count()), m_thread([this, caller, limit](std::stop_token own)
+		    {
+			    while (!own.stop_requested())
+			    {
+				    if (caller.stop_requested())
+				    {
+					    m_stop.request_stop();
+					    return;
+				    }
+				    const auto idle = std::chrono::steady_clock::now().time_since_epoch() - std::chrono::steady_clock::duration(m_last.load());
+				    if (limit.count() > 0 && idle >= limit)
+				    {
+					    m_timed_out = true;
+					    m_stop.request_stop();
+					    return;
+				    }
+				    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+			    }
+		    })
+		{
+		}
+		void Touch() { m_last = std::chrono::steady_clock::now().time_since_epoch().count(); }
+		std::stop_token Token() const { return m_stop.get_token(); }
+		bool TimedOut() const { return m_timed_out; }
+
+	  private:
+		std::stop_source m_stop;
+		std::atomic<std::chrono::steady_clock::rep> m_last;
+		std::atomic<bool> m_timed_out{false};
+		std::jthread m_thread;
 	};
 
 	/// Creates the mirror for the checkout's repository (keyed by root URL and UUID) or attaches the checkout's path to an

@@ -5,6 +5,7 @@
 #include "common/vcs/git_command.h"
 #include "common/vcs/svn_environment.h"
 
+#include <memory>
 #include <string>
 #include <string_view>
 
@@ -24,10 +25,15 @@ namespace uam
 			invocation.direct_process = true;
 			// Standard output alone: svn's warnings and Git's notes on standard error never reach a parsed reply.
 			invocation.structured_stdout = true;
+			// A checkout or update has no overall limit, but stops when the caller cancels or it writes nothing for the
+			// inactivity limit; other commands stop on the caller's cancel within their time limit.
+			std::unique_ptr<SvnGitMirrorActivityWatch> watch;
+			if (command.long_running) watch = std::make_unique<SvnGitMirrorActivityWatch>(command.stop, std::chrono::milliseconds(command.inactivity_timeout_ms));
 			// Streamed rather than captured, so a large tree's `svn info -R --xml` is not cut at the capture limit.
 			output.clear();
-			invocation.output_sink = [&output](std::string_view bytes)
+			invocation.output_sink = [&output, &watch](std::string_view bytes)
 			{
+				if (watch) watch->Touch();
 				output.append(bytes);
 				return true;
 			};
@@ -39,7 +45,9 @@ namespace uam
 				invocation.environment_overrides = uam::vcs::SvnEnvironment({});
 			}
 			invocation.environment_overrides.insert(invocation.environment_overrides.end(), command.environment.begin(), command.environment.end());
-			const ProcessExecutionResult result = ExecuteProviderWorkerInvocation(invocation, command.directory, command.long_running ? -1 : kMirrorCommandTimeoutMs);
+			const ProcessExecutionResult result = ExecuteProviderWorkerInvocation(invocation, command.directory, command.long_running ? -1 : kMirrorCommandTimeoutMs, watch ? watch->Token() : command.stop);
+			if (watch && watch->TimedOut())
+				uam::diagnostics::Write("SVN mirror: svn " + (command.args.empty() ? std::string("command") : command.args.front()) + " wrote nothing for " + std::to_string(command.inactivity_timeout_ms / 60000) + " minutes and was stopped.");
 			const bool succeeded = result.ok && result.exit_code == 0 && !result.timed_out && !result.canceled && result.error.empty();
 			if (succeeded) return true;
 			// The mirror matches only svn's error codes in this text and words what the person sees; the tool's reason
