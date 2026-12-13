@@ -1455,7 +1455,12 @@ namespace uam
 			// An old or partial client without svnversion still shows the folder's own revision.
 			if (status.branch_or_revision.empty() && SvnOutput(svn, {"info", "--non-interactive", "--show-item", "revision", "--", "."}, &output, error, nullptr, SvnLog::Quiet))
 				status.branch_or_revision = uam::strings::Trim(output);
-			if (context_only) return false;
+			if (context_only)
+			{
+				if (SvnOutput(svn, {"info", "--non-interactive", "--show-item", "relative-url", "--", "."}, &output, error, nullptr, SvnLog::Quiet))
+					status.svn_location = uam::strings::Trim(output);
+				return false;
+			}
 			if (!SvnOutput(svn, {"status", "--non-interactive", "--", "."}, &output, error))
 			{
 				status.error = uam::strings::NonEmptyOrFallback(error, "Failed to read SVN status.");
@@ -2090,6 +2095,33 @@ namespace uam
 			return BuildSvnBranchScope(snapshot.settings.svn_enabled, chat, snapshot.folders, snapshot.chats);
 		}
 
+		/// Branch selection's svn adapter: this computer's RunSvn, or for an SSH workspace the host's own svn through its runner,
+		/// with the same environment Status, History and Update use there. As locally, `stop` ends only reads; a copy commit or
+		/// a switch that has started is let finish (SvnCommandChangesRepository).
+		SvnBranchRunner BranchRunner(const AppState& snapshot, const ChatSession& chat, const std::stop_token stop)
+		{
+			if (uam::paths::IsControllerLocalWorkspace(chat)) return CreateSvnBranchRunner(stop);
+			auto context = std::make_shared<RemoteVcsContext>(snapshot, chat);
+			return [context, stop](const std::vector<std::string>& args, const int timeout_ms, std::string& output, std::string& failure)
+			{
+				const bool changes_repository = SvnCommandChangesRepository(args);
+				output.clear();
+				if (changes_repository && stop.stop_requested()) { failure = "Canceled."; return false; }
+				std::vector<std::string> argv = {"svn"};
+				argv.insert(argv.end(), args.begin(), args.end());
+				const ProcessExecutionResult result = context->Run(context->WorkspaceDirectory(), argv, uam::vcs::SvnEnvironment(context->Platform()), {}, timeout_ms, changes_repository ? std::stop_token{} : stop);
+				output = result.output;
+				const bool succeeded = CommandSucceeded(result) && !result.output_truncated;
+				if (succeeded) failure.clear();
+				else
+				{
+					failure = SvnFailureMessage(result, {});
+					LogSvnFailure(result, args.empty() ? "command" : args.front());
+				}
+				return succeeded;
+			};
+		}
+
 		SvnBranchCreateRequest CreateRequest(const VcsBranchSelection& selection)
 		{
 			return {selection.branch, selection.create_source, selection.create_message};
@@ -2120,13 +2152,14 @@ namespace uam
 
 			VcsBranchListing ListBranches(const AppState& snapshot, const ChatSession& chat, const std::string& parent, const std::stop_token stop) const override
 			{
-				const SvnBranchResult result = DiscoverSvnBranches(BranchScope(snapshot, chat), parent, CreateSvnBranchRunner(stop));
+				const SvnBranchResult result = DiscoverSvnBranches(BranchScope(snapshot, chat), parent, BranchRunner(snapshot, chat, stop), &snapshot.settings.svn_repository_layouts);
 				VcsBranchListing listing;
 				listing.ok = result.ok;
 				listing.error = result.error;
 				listing.type = VcsType::Svn;
-				for (const SvnBranchChoice& choice : result.branches) listing.branches.push_back({choice.name, choice.path, choice.current});
+				for (const SvnBranchChoice& choice : result.branches) listing.branches.push_back({choice.name, choice.path, choice.current, choice.revision});
 				listing.context = result.context;
+				listing.switch_refusal = result.switch_refusal;
 				if (result.ok) listing.create_locations = SvnBranchLocationsFor(result.context, snapshot.settings.svn_repository_layouts);
 				return listing;
 			}
@@ -2137,10 +2170,10 @@ namespace uam
 			{
 				VcsBranchOutcome outcome;
 				if (selection.create && !ValidSvnBranchCreate(CreateRequest(selection), outcome.error)) return outcome;
-				const SvnBranchResult result = DiscoverSvnBranches(BranchScope(snapshot, chat), selection.create ? std::string{} : selection.context.parent, CreateSvnBranchRunner(stop));
-				outcome.ok = result.ok && (selection.create ? SameSvnWorkingCopy(result.context, selection.context) : result.context == selection.context);
+				const SvnBranchResult result = DiscoverSvnBranches(BranchScope(snapshot, chat), selection.create ? std::string{} : selection.context.parent, BranchRunner(snapshot, chat, stop), &snapshot.settings.svn_repository_layouts);
+				outcome.ok = result.ok && result.switch_refusal.empty() && (selection.create ? SameSvnWorkingCopy(result.context, selection.context) : result.context == selection.context);
 				outcome.conflict = !outcome.ok;
-				if (!outcome.ok) outcome.error = !result.ok ? result.error : selection.create ? "The SVN working copy changed. Open the branch picker again." : "The SVN context changed; discover the folders again.";
+				if (!outcome.ok) outcome.error = !result.ok ? result.error : !result.switch_refusal.empty() ? result.switch_refusal : selection.create ? "The SVN working copy changed. Open the branch picker again." : "The SVN context changed; discover the folders again.";
 				return outcome;
 			}
 
@@ -2156,11 +2189,11 @@ namespace uam
 				SvnBranchResult result;
 				if (selection.create)
 				{
-					const SvnBranchCreateResult created = CreateSvnBranch(BranchScope(snapshot, chat), selection.context, CreateRequest(selection), snapshot.settings.svn_repository_layouts, CreateSvnBranchRunner(stop));
+					const SvnBranchCreateResult created = CreateSvnBranch(BranchScope(snapshot, chat), selection.context, CreateRequest(selection), snapshot.settings.svn_repository_layouts, BranchRunner(snapshot, chat, stop));
 					LogSvnBranchCreation(created.outcome);
 					result = created;
 				}
-				else result = SwitchSvnBranch(BranchScope(snapshot, chat), selection.context, selection.branch, CreateSvnBranchRunner(stop));
+				else result = SwitchSvnBranch(BranchScope(snapshot, chat), selection.context, selection.branch, BranchRunner(snapshot, chat, stop), &snapshot.settings.svn_repository_layouts);
 				VcsBranchOutcome outcome;
 				outcome.ok = result.ok;
 				outcome.conflict = !result.ok;

@@ -47,6 +47,9 @@ namespace uam
 		VcsType active_vcs_type = VcsType::Git;
 		std::string workspace_directory;
 		std::string branch_or_revision;
+		/// SVN, context-only reads: the working copy's repository-relative URL (`^/branches/x`), which the sidebar shows as
+		/// the chat's branch. Empty when svn could not say.
+		std::string svn_location;
 		std::vector<VcsChangedFile> changed_files;
 		bool line_stats_ready = true;
 		std::string warning;

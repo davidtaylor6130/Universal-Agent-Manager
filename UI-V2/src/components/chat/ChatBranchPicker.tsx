@@ -11,6 +11,8 @@ export interface ChatBranch {
   current: boolean
   remote?: boolean
   path?: string
+  /** SVN: the folder's last-changed revision; native lists newest first. */
+  revision?: string
 }
 
 interface SvnBranchContext {
@@ -42,6 +44,8 @@ interface ListChatBranchesResponse {
   svnContext?: SvnBranchContext
   /** Present only when native can create an SVN branch here. */
   svnBranchLocations?: SvnBranchLocations
+  /** Listed, but this working copy cannot switch or create (another chat uses it). */
+  svnSwitchRefusal?: string
 }
 
 /** A repository path as people read it: svn's URL escapes (`%20`) decoded; left as is when it is not valid escaping. */
@@ -85,6 +89,7 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
   const [svnContext, setSvnContext] = useState<SvnBranchContext | null>(null)
   const [svnSelection, setSvnSelection] = useState<ChatBranch | null>(null)
   const [svnContextError, setSvnContextError] = useState('')
+  const [svnRefusal, setSvnRefusal] = useState('')
   const [svnLocations, setSvnLocations] = useState<SvnBranchLocations | null>(null)
   const [svnSource, setSvnSource] = useState<SvnBranchSource>('workingCopy')
   const [svnMessage, setSvnMessage] = useState('')
@@ -128,6 +133,9 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
       if (response.ok) {
         setSvnPath(svnDisplayPath(response.data?.svnContext))
         setSvnRevision(response.data?.svnContext?.revision || '')
+        // The layout's branches folder (trunk is listed with it) is the folder to discover unless the person chose another.
+        const layoutBranches = response.data?.svnBranchLocations?.branches
+        if (layoutBranches) setSvnParent((previous) => previous || layoutBranches)
       }
     })
     return () => { cancelled = true }
@@ -196,7 +204,15 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
         : 'The repository type changed. Refresh this chat before selecting a repository folder.')
       return
     }
-    // Git: native newest-commit order with other chats' checked-out worktree branches last. SVN keeps discovery order.
+    // Opened before a folder was known: discover the layout's branches folder (trunk is listed with it) straight away.
+    const layoutBranches = response.data.svnBranchLocations?.branches
+    if (vcsType === 'svn' && !parent.trim() && layoutBranches) {
+      setSvnParent(layoutBranches)
+      void openPicker(layoutBranches)
+      return
+    }
+    // Git: native newest-commit order with other chats' checked-out worktree branches last. SVN keeps native discovery
+    // order, newest last-changed revision first.
     const { sessions } = useAppStore.getState()
     const folderId = sessions.find((item) => item.id === chatId)?.folderId
     setBranches(response.data.vcsType === 'git'
@@ -205,6 +221,7 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
     setVcsType(response.data.vcsType)
     setSvnContext(response.data.svnContext ?? null)
     setSvnLocations(response.data.svnBranchLocations ?? null)
+    setSvnRefusal(response.data.svnSwitchRefusal ?? '')
     if (response.data.vcsType === 'svn') {
       setSvnPath(svnDisplayPath(response.data.svnContext))
       setSvnRevision(response.data.svnContext?.revision || '')
@@ -300,7 +317,7 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
   }
 
   const chooseBranch = (choice: ChatBranch) => {
-    if (busyRef.current || disabled) return
+    if (busyRef.current || disabled || (vcsType === 'svn' && svnRefusal && !choice.current)) return
     if (vcsType === 'svn' && !choice.current) setSvnSelection(choice)
     else void switchTo(choice.path || choice.name)
   }
@@ -322,7 +339,7 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
     }
   }
 
-  const canCreate = !loading && (vcsType === 'git' ? !loadError : Boolean(svnContext && svnLocations))
+  const canCreate = !loading && (vcsType === 'git' ? !loadError : Boolean(svnContext && svnLocations) && !svnRefusal)
 
   const displayedRevision = svnRevision || branch
   const pendingHint = pendingBranch ? `Created from ${branch} on first send. Select ${branch} to cancel.` : ''
@@ -403,6 +420,7 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
                 <Button size="sm" variant="secondary" disabled={!svnParent.trim() || busy} onClick={() => void openPicker()}>Discover folders</Button>
                 {loadError && <div role="alert" style={{ color: 'var(--error)' }}>{loadError}</div>}
                 {svnPath && <div className="break-all font-mono">Current: {svnPath}</div>}
+                {svnRefusal && <p id={`${dialogId}-svn-refusal`} style={{ color: 'var(--text-3)' }}>{svnRefusal}</p>}
               </div>}
               {(vcsType !== 'svn' || Boolean(svnContext?.parent)) && <>
               <div className="flex items-center gap-2 px-2 py-1" style={{ borderBottom: '1px solid var(--border)' }}>
@@ -440,7 +458,8 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
                       tabIndex={-1}
                       aria-selected={active}
                       aria-checked={item.current}
-                      disabled={busy}
+                      aria-describedby={vcsType === 'svn' && svnRefusal && !item.current ? `${dialogId}-svn-refusal` : undefined}
+                      disabled={busy || (vcsType === 'svn' && Boolean(svnRefusal) && !item.current)}
                       onMouseEnter={() => setHighlight(index)}
                       onClick={() => chooseBranch(item)}
                       className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[13px] transition-colors"
@@ -451,6 +470,7 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
                       </span>
                       <span className="min-w-0 flex-1 truncate font-mono text-xs">{item.name}</span>
                       {item.remote && <span className="shrink-0 text-[11px]" style={{ color: 'var(--text-3)' }}>remote</span>}
+                      {item.revision && <span className="shrink-0 text-[11px]" style={{ color: 'var(--text-3)' }}>r{item.revision}</span>}
                     </RowButton>
                   )
                 })}

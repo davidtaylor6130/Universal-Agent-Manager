@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <sstream>
 #include <thread>
 
 using namespace uam_test;
@@ -343,6 +344,56 @@ UAM_TEST(RemoteSvnStatusDiffAndCommitGoThroughTheSvnProvider)
 	UAM_ASSERT(ChangedPathStatus(committed.status, "new.txt", "?"));
 	UAM_ASSERT(!ChangedPathStatus(committed.status, "tracked.txt", "M"));
 	UAM_ASSERT(uam::RunSvn(checkout, {"log", "--non-interactive", "-l", "1", url}).output.find("remote svn publish") != std::string::npos);
+}
+
+UAM_TEST(SvnBranchListOverSshUsesRemoteRunner)
+{
+	if (!RealSvnAvailable()) return;
+	// The repository and working copy exist before the runner starts, so only branch selection runs through the wrapper below.
+	TempDir fixture("uam-vcs-svn-ssh-branches");
+	const fs::path root = fs::canonical(fixture.root);
+	const fs::path repository = root / "repository";
+	const fs::path checkout = root / "checkout";
+	UAM_ASSERT(RunTestCommand("svnadmin create " + ShellQuoteForTest(repository.string())));
+	const std::string url = "file://" + uam::paths::Utf8PathString(repository);
+	UAM_ASSERT(uam::RunSvn(root, {"mkdir", "--non-interactive", "-m", "layout", url + "/trunk", url + "/branches"}).exit_code == 0);
+	UAM_ASSERT(uam::RunSvn(root, {"copy", "--non-interactive", "-m", "branch", url + "/trunk", url + "/branches/feature"}).exit_code == 0);
+	UAM_ASSERT(uam::RunSvn(root, {"checkout", "--non-interactive", url + "/trunk", checkout.string()}).exit_code == 0);
+	// The runner runs each command in the remote workspace; this computer's branch runner runs in the temporary folder.
+	TempDir tools("uam-vcs-svn-ssh-tools");
+	const fs::path record = tools.root / "svn-directories";
+	UAM_ASSERT(uam::io::WriteTextFile(tools.root / "svn", "#!/bin/sh\npwd -P >> '" + record.string() + "'\nexec \"" + ResolvedTool("svn") + "\" \"$@\"\n"));
+	fs::permissions(tools.root / "svn", fs::perms::owner_all);
+	RemoteVcsHost host(tools.root);
+	host.app.settings.svn_enabled = true;
+	ChatFolder folder;
+	folder.id = "ssh-svn-folder";
+	folder.directory = uam::paths::Utf8PathString(checkout);
+	folder.execution_host_id = host.chat.execution_host_id;
+	host.app.folders.push_back(folder);
+	host.chat.folder_id = folder.id;
+	host.chat.workspace_directory = folder.directory;
+	const uam::VcsProvider& svn = uam::VcsProviderForId("svn");
+
+	const uam::VcsBranchListing listing = svn.ListBranches(host.app, host.chat, "^/branches");
+	if (!listing.ok) throw TestFailure(listing.error);
+	UAM_ASSERT(listing.switch_refusal.empty());
+	UAM_ASSERT_EQ(listing.branches.size(), std::size_t{2});
+	UAM_ASSERT_EQ(listing.branches[0].name, std::string("feature"));
+	UAM_ASSERT_EQ(listing.branches[1].path, std::string("^/trunk"));
+	UAM_ASSERT(listing.branches[1].current);
+	const std::string directories = ReadFile(record);
+	UAM_ASSERT(!directories.empty());
+	std::istringstream lines(directories);
+	for (std::string line; std::getline(lines, line);) UAM_ASSERT_EQ(line, checkout.string());
+
+	const uam::VcsBranchSelection selection{listing.branches[0].path, false, listing.context};
+	const uam::VcsBranchOutcome checked = svn.CheckBranchSelection(host.app, host.chat, selection);
+	if (!checked.ok) throw TestFailure(checked.error);
+	const uam::VcsBranchOutcome switched = svn.SwitchBranch(host.app, host.chat, selection);
+	if (!switched.ok) throw TestFailure(switched.error);
+	UAM_ASSERT(switched.context.url.ends_with("/branches/feature"));
+	UAM_ASSERT(uam::RunSvn(root, {"info", "--non-interactive", "--show-item", "url", "--", checkout.string()}).output.find("/branches/feature") != std::string::npos);
 }
 
 UAM_TEST(RemoteGitStatusDiffAndCommitGoThroughTheGitProvider)

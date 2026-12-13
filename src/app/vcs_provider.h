@@ -42,6 +42,8 @@ namespace uam
 		/// Repository path of the choice in a located listing; empty for a named branch.
 		std::string path;
 		bool current = false;
+		/// Located listing: the choice's last-changed revision, newest listed first. Empty for a named branch.
+		std::string revision;
 	};
 
 	struct VcsBranchListing
@@ -55,6 +57,8 @@ namespace uam
 		/// A located listing that can create branches: where a new branch goes and the main line it can start from, both
 		/// repository-relative. Empty when the system cannot place one here.
 		SvnBranchLocations create_locations;
+		/// Listed, but this workspace cannot switch or create here (another chat uses it); the reason for the greyed choices.
+		std::string switch_refusal;
 	};
 
 	/// <summary>One branch choice: a branch name, or a repository path from a located listing with the context it was listed in.</summary>

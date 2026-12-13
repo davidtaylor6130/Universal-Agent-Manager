@@ -1017,7 +1017,8 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     && session.gitBaseBranch && session.gitBaseBranch !== composerBranch ? session.gitBaseBranch : ''
   const branchSwitching = useAppStore((s) => s.branchSwitching === true)
   // The global bridge flag is not a per-workspace capability; native validation remains authoritative.
-  const canSwitchComposerBranch = branchSwitching && (session.executionHostId || 'local') === 'local'
+  // SVN selection runs on the workspace's own computer (locally or through the SSH runner); Git switching is local only.
+  const canSwitchComposerBranch = branchSwitching && ((session.executionHostId || 'local') === 'local' || composerVcsType === 'svn')
     && !session.importedReadOnly && !session.temporaryParentChatId
     && (composerVcsType === 'git' ? session.workspaceIsolationKind === 'gitWorktree' : !session.workspaceIsolationKind && !session.workspaceWorktreeDirectory)
   const setCommitPanelOpen = useAppStore((s) => s.setCommitPanelOpen)

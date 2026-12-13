@@ -16,21 +16,24 @@ namespace uam
 	SvnBranchScope BuildSvnBranchScope(bool enabled, const ChatSession& chat, const std::vector<ChatFolder>& folders, const std::vector<ChatSession>& references)
 	{
 		SvnBranchScope scope;
-		scope.editable = enabled && (chat.execution_host_id.empty() || chat.execution_host_id == "local") &&
+		const auto host_of = [](const std::string& id) { return id.empty() || id == "local" ? std::string{} : id; };
+		scope.host = host_of(chat.execution_host_id);
+		scope.editable = enabled &&
 		    !chat.imported_read_only && chat.agent_run_id.empty() && chat.goal_owner_chat_id.empty() && chat.temporary_parent_chat_id.empty() &&
 		    chat.workspace_worktree_directory.empty() && chat.workspace_source_directory.empty() && chat.workspace_base_ref.empty() && chat.workspace_isolation_kind.empty();
 		for (const auto& folder : folders)
-			if (folder.id == chat.folder_id && (folder.execution_host_id.empty() || folder.execution_host_id == "local")) scope.folder = paths::PathFromUtf8(folder.directory);
+			if (folder.id == chat.folder_id && host_of(folder.execution_host_id) == scope.host) scope.folder = paths::PathFromUtf8(folder.directory);
 		scope.directory = chat.workspace_directory.empty() ? scope.folder : paths::PathFromUtf8(chat.workspace_directory);
 		for (const auto& other : references)
 		{
-			if (other.id == chat.id || (!other.execution_host_id.empty() && other.execution_host_id != "local")) continue;
+			// Only chats on the same computer can share a working copy; the same path on another host is another one.
+			if (other.id == chat.id || host_of(other.execution_host_id) != scope.host) continue;
 			// A snapshot still owns its source even when its active worktree is elsewhere.
 			for (const auto* directory : {&other.workspace_directory, &other.workspace_worktree_directory, &other.workspace_source_directory})
 				if (!directory->empty()) scope.other_workspaces.push_back(paths::PathFromUtf8(*directory));
 			if (other.workspace_directory.empty() && other.workspace_worktree_directory.empty())
 				for (const auto& folder : folders)
-					if (folder.id == other.folder_id && !folder.directory.empty()) scope.other_workspaces.push_back(paths::PathFromUtf8(folder.directory));
+					if (folder.id == other.folder_id && !folder.directory.empty() && host_of(folder.execution_host_id) == scope.host) scope.other_workspaces.push_back(paths::PathFromUtf8(folder.directory));
 		}
 		return scope;
 	}
@@ -76,9 +79,60 @@ namespace uam
 			};
 			return prefix(a, b) || prefix(b, a);
 		}
-		bool VerifyScope(const SvnBranchScope& scope, std::string& error)
+		/// A remote path as the host spells it, with `/` separators and no trailing one; empty when it is not absolute there.
+		std::string RemoteKey(const std::filesystem::path& path)
 		{
-			error = "Choose an editable, exclusively used local SVN working-copy root.";
+			std::string key = paths::Utf8PathString(path);
+			std::replace(key.begin(), key.end(), '\\', '/');
+			while (key.size() > 1 && key.back() == '/' && !(key.size() == 3 && key[1] == ':')) key.pop_back();
+			const bool absolute = key.starts_with('/') || (key.size() >= 3 && std::isalpha(static_cast<unsigned char>(key[0])) && key[1] == ':' && key[2] == '/');
+			std::istringstream parts(key);
+			for (std::string part; std::getline(parts, part, '/');) if (part == "." || part == "..") return {};
+			return absolute ? key : std::string{};
+		}
+		bool RemoteOverlaps(const std::string& a, const std::string& b)
+		{
+			const auto within = [](const std::string& inner, const std::string& outer) { return inner == outer || inner.starts_with(outer.back() == '/' ? outer : outer + "/"); };
+			return within(a, b) || within(b, a);
+		}
+		constexpr std::string_view kSharedWorkingCopy = "Another chat uses this SVN working copy; use a separate working copy before switching.";
+		/// Why another chat's workspace keeps this working copy from switching; empty when it is used only by this chat.
+		std::string SharedRefusal(const SvnBranchScope& scope)
+		{
+			if (!scope.host.empty())
+			{
+				const std::string directory = RemoteKey(scope.directory);
+				for (const auto& other : scope.other_workspaces)
+				{
+					const std::string key = RemoteKey(other);
+					if (key.empty() || RemoteOverlaps(directory, key)) return std::string(kSharedWorkingCopy);
+				}
+				return {};
+			}
+			std::error_code ec;
+			const auto directory = std::filesystem::canonical(scope.directory, ec);
+			if (ec) return std::string(kSharedWorkingCopy);
+			for (const auto& other : scope.other_workspaces)
+			{
+				if (!other.is_absolute()) return std::string(kSharedWorkingCopy);
+				const auto resolved = std::filesystem::weakly_canonical(other, ec);
+				if (ec || Overlaps(directory, resolved)) return std::string(kSharedWorkingCopy);
+			}
+			return {};
+		}
+		/// `exclusive` (switching and creating) also refuses a working copy another chat uses; read-only discovery does not.
+		bool VerifyScope(const SvnBranchScope& scope, std::string& error, const bool exclusive = true)
+		{
+			error = "Choose an editable SVN working-copy root.";
+			if (!scope.host.empty())
+			{
+				// The host's own svn checks the root below (wcroot-abspath); nothing on this computer can be inspected.
+				const std::string directory = RemoteKey(scope.directory);
+				if (!scope.editable || directory.empty() || directory != RemoteKey(scope.folder)) return false;
+				if (exclusive && !(error = SharedRefusal(scope)).empty()) return false;
+				error.clear();
+				return true;
+			}
 			std::error_code ec;
 			if (!scope.editable || !scope.directory.is_absolute() || !scope.folder.is_absolute()) return false;
 			const auto directory = std::filesystem::canonical(scope.directory, ec);
@@ -90,12 +144,7 @@ namespace uam
 			}
 			const auto admin = std::filesystem::symlink_status(directory / ".svn", ec);
 			if (ec || !std::filesystem::is_directory(admin) || paths::IsLinkOrReparsePointNoThrow(directory / ".svn")) return false;
-			for (const auto& other : scope.other_workspaces)
-			{
-				if (!other.is_absolute()) return false;
-				const auto resolved = std::filesystem::weakly_canonical(other, ec);
-				if (ec || Overlaps(directory, resolved)) { error = "Another chat uses this SVN working copy; use a separate working copy before switching."; return false; }
-			}
+			if (exclusive && !(error = SharedRefusal(scope)).empty()) return false;
 			error.clear();
 			return true;
 		}
@@ -125,7 +174,8 @@ namespace uam
 			const auto start = xml.find("<wcroot-abspath>"), end = xml.find("</wcroot-abspath>");
 			return start != std::string_view::npos && end != std::string_view::npos && start + 16 < end && DecodeText(xml.substr(start + 16, end - start - 16), root);
 		}
-		bool ParseDirectories(const std::string& xml, std::vector<std::string>& names)
+		/// Each directory's name and last-changed revision (`<commit revision>`, empty when svn printed none).
+		bool ParseDirectories(const std::string& xml, std::vector<std::pair<std::string, std::string>>& names)
 		{
 			if (xml.size() > kOutputLimit || xml.find("<!") != std::string::npos || xml.find("<lists>") == std::string::npos || xml.find("</lists>") == std::string::npos) return false;
 			std::size_t position = 0, count = 0;
@@ -144,7 +194,12 @@ namespace uam
 				if (start_name == std::string::npos || end_name == std::string::npos || start_name + 6 >= end_name || end_name >= end) return false;
 				std::string name;
 				if (!DecodeName(xml.substr(start_name + 6, end_name - start_name - 6), name)) return false;
-				if (std::regex_match(tag, directory_tag)) names.push_back(name);
+				std::string revision;
+				static const std::regex commit_revision(R"re(<commit\s+revision="(\d{1,20})")re");
+				std::smatch match;
+				const std::string body = xml.substr(tag_end, end - tag_end);
+				if (std::regex_search(body, match, commit_revision)) revision = match[1].str();
+				if (std::regex_match(tag, directory_tag)) names.emplace_back(name, revision);
 				position = end + 8;
 			}
 			return true;
@@ -224,7 +279,8 @@ namespace uam
 				std::string inventory;
 				if (!Run({"info", "--non-interactive", "--xml", "--depth", "infinity", "--", context.directory + "@"}, inventory) || !FullDepthInventory(inventory)) return false;
 				std::error_code ec;
-				if (!WorkingCopyRoot(inventory, root) || !std::filesystem::equivalent(paths::PathFromUtf8(root), scope.directory, ec) || ec) return false;
+				if (!WorkingCopyRoot(inventory, root)) return false;
+				if (!scope.host.empty() ? RemoteKey(paths::PathFromUtf8(root)) != RemoteKey(scope.directory) : !std::filesystem::equivalent(paths::PathFromUtf8(root), scope.directory, ec) || ec) return false;
 				return Info("url", context.directory, context.url) && Info("repos-root-url", context.directory, context.repository) &&
 				    Info("repos-uuid", context.directory, context.uuid) && Info("revision", context.directory, context.revision) && Numeric(context.revision) &&
 				    (context.repository.starts_with("https://") || context.repository.starts_with("http://") || context.repository.starts_with("svn://") || context.repository.starts_with("svn+ssh://") || context.repository.starts_with("file://"));
@@ -252,10 +308,11 @@ namespace uam
 			std::string m_failure;
 			std::chrono::steady_clock::time_point m_deadline;
 		};
-		SvnBranchResult Discover(const SvnBranchScope& scope, const std::string& parent, Probe& probe)
+		SvnBranchResult Discover(const SvnBranchScope& scope, const std::string& parent, Probe& probe, const std::vector<SvnRepositoryLayout>* layouts = nullptr)
 		{
 			SvnBranchResult result;
-			if (!VerifyScope(scope, result.error)) return result;
+			if (!VerifyScope(scope, result.error, false)) return result;
+			result.switch_refusal = SharedRefusal(scope);
 			if (!probe.Read(scope, result.context)) { result.error = probe.Explain("Could not verify the full SVN working-copy root."); return result; }
 			if (parent.empty()) { result.ok = true; return result; }
 			if (!RelativePath(parent)) { result.error = "Enter an explicit repository folder such as ^/project/lines, without dot segments."; return result; }
@@ -266,27 +323,50 @@ namespace uam
 			    !probe.Info("revision", url, result.context.repository_revision, "HEAD") || !Probe::Numeric(result.context.repository_revision) ||
 			    !probe.Run({"list", "--non-interactive", "--xml", "--depth", "immediates", "-r", result.context.repository_revision, "--", url + "@" + result.context.repository_revision}, xml))
 			{ result.error = probe.Explain("Could not discover directories in that SVN repository folder."); return result; }
-			std::vector<std::string> names;
+			std::vector<std::pair<std::string, std::string>> names;
 			if (!ParseDirectories(xml, names)) { result.error = "SVN directory discovery exceeded its supported format or 256-entry limit."; return result; }
-			for (const auto& name : names)
+			for (const auto& [name, revision] : names)
 			{
 				const auto path = parent + (parent.back() == '/' ? "" : "/") + name;
 				if (!RelativePath(path)) { result.error = "An SVN directory has an unsupported path."; return result; }
-				result.branches.push_back({name, path, result.context.url == result.context.repository + UrlPath(path.substr(1))});
+				result.branches.push_back({name, path, result.context.url == result.context.repository + UrlPath(path.substr(1)), revision});
 			}
+			// The layout's branches folder also offers its main line, so a branch can be left for trunk from the same list.
+			// A main line the repository does not have at the pinned revision is simply not offered.
+			if (layouts != nullptr)
+			{
+				const SvnBranchLocations locations = SvnBranchLocationsFor(result.context, *layouts);
+				const bool listed = std::any_of(result.branches.begin(), result.branches.end(), [&](const auto& item) { return item.path == locations.main_line; });
+				if (locations.ok && parent == locations.branches && !listed)
+				{
+					const std::string main_url = result.context.repository + UrlPath(locations.main_line.substr(1));
+					std::string kind, changed;
+					if (probe.Info("kind", main_url, kind, result.context.repository_revision) && kind == "dir" &&
+					    probe.Info("last-changed-revision", main_url, changed, result.context.repository_revision) && Probe::Numeric(changed))
+						result.branches.push_back({locations.main_line.substr(locations.main_line.rfind('/') + 1), locations.main_line, result.context.url == main_url, changed});
+				}
+			}
+			// Newest last-changed revision first (most recently worked on); svn's name order breaks ties.
+			std::stable_sort(result.branches.begin(), result.branches.end(), [](const SvnBranchChoice& a, const SvnBranchChoice& b)
+			{
+				if (a.revision.empty() != b.revision.empty()) return b.revision.empty();
+				return a.revision.size() != b.revision.size() ? a.revision.size() > b.revision.size() : a.revision > b.revision;
+			});
 			result.ok = true;
 			return result;
 		}
 	}
-	SvnBranchResult DiscoverSvnBranches(const SvnBranchScope& scope, const std::string& parent, const SvnBranchRunner& runner)
+	SvnBranchResult DiscoverSvnBranches(const SvnBranchScope& scope, const std::string& parent, const SvnBranchRunner& runner, const std::vector<SvnRepositoryLayout>* layouts)
 	{
 		Probe probe(runner);
-		return Discover(scope, parent, probe);
+		return Discover(scope, parent, probe, layouts);
 	}
-	SvnBranchResult SwitchSvnBranch(const SvnBranchScope& scope, const SvnBranchContext& expected, const std::string& path, const SvnBranchRunner& runner)
+	SvnBranchResult SwitchSvnBranch(const SvnBranchScope& scope, const SvnBranchContext& expected, const std::string& path, const SvnBranchRunner& runner, const std::vector<SvnRepositoryLayout>* layouts)
 	{
+		SvnBranchResult refused;
+		if (!VerifyScope(scope, refused.error)) return refused;
 		Probe probe(runner);
-		auto result = Discover(scope, expected.parent, probe);
+		auto result = Discover(scope, expected.parent, probe, layouts);
 		if (!result.ok) return result;
 		result.ok = false;
 		if (expected.parent.empty() || result.context != expected) { result.error = "The SVN working copy or repository changed; discover the folders again."; return result; }
@@ -559,6 +639,8 @@ namespace uam
 		SvnBranchCreateResult result;
 		const auto refuse = [&](std::string error) { result.error = std::move(error); return result; };
 		if (!ValidSvnBranchCreate(request, result.error)) return result;
+		// Nothing is committed for a working copy another chat uses, since the new branch would be switched to straight away.
+		if (!VerifyScope(scope, result.error)) return result;
 		// Each phase has its own time budget, so slow checks never leave the commit or its confirmation without time.
 		Probe checks(runner);
 		SvnBranchResult found = Discover(scope, {}, checks);
@@ -618,6 +700,9 @@ namespace uam
 				if (!checks.Run({"log", "--non-interactive", "--xml", "--verbose", "--quiet", "-r", std::to_string(std::stoull(working.revision) + 1) + ":" + head, "--", working.url + "@" + head}, log) ||
 				    !RemovedPaths(log, source.substr(1), removed))
 					return refuse("This working copy is far behind " + source + ". Update it first, or copy from the main line.");
+				// A remote working copy cannot be inspected from here, so any later deletion asks for an update first.
+				if (!scope.host.empty() && !removed.empty())
+					return refuse("A later commit deleted files under " + source + ". Update this working copy first, or copy from the main line.");
 				for (const std::string& path : removed)
 				{
 					std::error_code ec;

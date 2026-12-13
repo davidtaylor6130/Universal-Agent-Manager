@@ -367,6 +367,7 @@ namespace
 		json["activeVcsType"] = uam::VcsTypeToString(status.active_vcs_type);
 		json["workspaceDirectory"] = status.workspace_directory;
 		json["branchOrRevision"] = status.branch_or_revision;
+		if (!status.svn_location.empty()) json["svnLocation"] = status.svn_location;
 		json["changedFiles"] = std::move(files);
 		json["lineStatsReady"] = status.line_stats_ready;
 		json["warning"] = status.warning;

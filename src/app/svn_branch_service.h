@@ -18,6 +18,9 @@ namespace uam
 		std::filesystem::path folder;
 		std::vector<std::filesystem::path> other_workspaces;
 		bool editable = false;
+		/// Empty for this computer; otherwise the SSH execution host whose working copy this is. A remote scope compares its
+		/// paths as the host spells them (no local file-system checks) and runs svn through that host's runner.
+		std::string host;
 	};
 
 	struct SvnBranchContext
@@ -30,6 +33,8 @@ namespace uam
 	{
 		std::string name, path;
 		bool current = false;
+		/// The folder's last-changed revision when listed; discovery lists newest first.
+		std::string revision;
 	};
 
 	struct SvnBranchResult
@@ -38,6 +43,9 @@ namespace uam
 		SvnBranchContext context;
 		std::vector<SvnBranchChoice> branches;
 		std::string error;
+		/// Discovery is read-only, so it lists a working copy other chats also use; switching and creating there are refused
+		/// with this reason, which the pickers show beside the greyed choices.
+		std::string switch_refusal;
 	};
 
 	/// The adapter runs `svn args...` (argv only) within `timeout_ms`, fills `output` and returns true on success. On failure
@@ -51,11 +59,15 @@ namespace uam
 	SvnBranchScope BuildSvnBranchScope(bool enabled, const ChatSession&, const std::vector<ChatFolder>&,
 	    const std::vector<ChatSession>& references);
 
-	/// Explicit repository-relative parent; no trunk/branches convention or checkout is inferred.
-	SvnBranchResult DiscoverSvnBranches(const SvnBranchScope&, const std::string& parent, const SvnBranchRunner&);
-	/// Rechecks working-copy identity, clean status, foreign users and pinned discovery before switch.
+	/// Explicit repository-relative parent; no trunk/branches convention or checkout is inferred. Folders are listed by
+	/// last-changed revision, newest first. With `layouts`, listing the layout's branches folder also offers the main line
+	/// (trunk), so it can be switched back to from the same list.
+	SvnBranchResult DiscoverSvnBranches(const SvnBranchScope&, const std::string& parent, const SvnBranchRunner&,
+	    const std::vector<SvnRepositoryLayout>* layouts = nullptr);
+	/// Rechecks working-copy identity, clean status, foreign users and pinned discovery before switch. Foreign users refuse
+	/// before any svn command runs.
 	SvnBranchResult SwitchSvnBranch(const SvnBranchScope&, const SvnBranchContext& expected,
-	    const std::string& path, const SvnBranchRunner&);
+	    const std::string& path, const SvnBranchRunner&, const std::vector<SvnRepositoryLayout>* layouts = nullptr);
 
 	/// Where a new branch starts: the working copy's own URL at its revision, or the main line (trunk) at the repository's newest revision.
 	enum class SvnBranchSource

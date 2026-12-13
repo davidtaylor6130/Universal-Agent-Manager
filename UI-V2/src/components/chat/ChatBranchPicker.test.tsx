@@ -171,6 +171,28 @@ it('requires an explicit SVN repository folder without guessing a layout', async
   } finally { cleanup() }
 })
 
+it('starts at the layout\'s branches folder, shows each folder\'s last change and greys switching in a shared working copy', async () => {
+  const refusal = 'Another chat uses this SVN working copy; use a separate working copy before switching.'
+  send.mockImplementation(async (request) => {
+    const payload = request.payload as { svnParent?: string }
+    if (request.action !== 'listChatBranches') return { ok: true, data: {} }
+    return payload.svnParent
+      ? { ok: true, data: { vcsType: 'svn', svnSwitchRefusal: refusal, svnContext: { ...svnContext, parent: payload.svnParent }, branches: [{ name: 'feature a', path: '^/branches/feature a', current: false, revision: '44' }, { name: 'trunk', path: '^/trunk', current: true, revision: '40' }] } }
+      : { ok: true, data: { vcsType: 'svn', branches: [], svnContext: { ...svnContext, parent: '' }, svnBranchLocations: { branches: '^/branches', mainLine: '^/trunk' } } }
+  })
+  const { host, cleanup } = render({ vcsType: 'svn', branch: '42' })
+  try {
+    await open(host)
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ action: 'listChatBranches', payload: { chatId: 'chat-1', vcsType: 'svn', svnParent: '^/branches' } }))
+    expect(options().map((option) => option.textContent)).toEqual(['feature ar44', 'trunkr40'])
+    expect(document.body.textContent).toContain(refusal)
+    expect(options()[0].disabled).toBe(true)
+    await act(async () => options()[0].click())
+    expect(send).not.toHaveBeenCalledWith(expect.objectContaining({ action: 'switchChatBranch' }))
+    expect(document.body.textContent).not.toContain('Create SVN branch')
+  } finally { cleanup() }
+})
+
 it('does not steal focus when a picker in a background chat finishes loading', async () => {
   useAppStore.setState({ activeSessionId: 'other-chat' })
   svnResponses()

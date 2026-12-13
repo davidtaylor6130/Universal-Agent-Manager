@@ -123,7 +123,7 @@ describe('NewChatBranchPicker', () => {
 
   it.each([
     [{ vcs: '', localBranches: [] }, 'no enabled Git repository'],
-    [{ vcs: 'svn' }, 'SVN workspaces'],
+    [{ vcs: 'svn' }, 'Enable SVN'],
     [{ ...context, detached: true, currentBranch: '' }, 'starts from the default or current branch'],
     [{ ...context, localBranches: [] }, 'starts from the default or current branch'],
     [{ ...context, localBranches: [{ name: 'main', commit: 'invalid' }] }, 'starts from the default or current branch'],
@@ -292,5 +292,48 @@ describe('NewChatBranchPicker', () => {
     choose(branch)
     expect(onChange).toHaveBeenLastCalledWith(branch)
     expect(send).toHaveBeenCalledOnce()
+  })
+
+  describe('SVN working copies', () => {
+    const svnContext = { directory: '/wc', url: 'file:///repo/trunk', repository: 'file:///repo', uuid: 'u', revision: '5', parent: '', repositoryRevision: '' }
+    const listed = { ...svnContext, parent: '^/branches', repositoryRevision: '9' }
+    const reply = (refusal?: string) => (request: { action: string; payload: { svnParent?: string } }) => Promise.resolve(
+      request.action === 'getWorkspaceVcsContext' ? { ok: true, data: { vcs: 'svn' } }
+      : request.payload.svnParent === '' ? { ok: true, data: { vcsType: 'svn', branches: [], svnContext, svnBranchLocations: { branches: '^/branches', mainLine: '^/trunk' } } }
+      : { ok: true, data: { vcsType: 'svn', svnContext: listed, ...(refusal ? { svnSwitchRefusal: refusal } : {}), branches: [
+        { name: 'newest', path: '^/branches/newest', current: false, revision: '9' },
+        { name: 'trunk', path: '^/trunk', current: true, revision: '4' },
+        { name: 'older', path: '^/branches/older', current: false, revision: '2' },
+      ] } })
+    const labels = () => { act(() => trigger().click()); const found = Array.from(document.body.querySelectorAll('[role="option"]')).map((entry) => ({ text: entry.textContent ?? '', disabled: entry.getAttribute('aria-disabled') === 'true' || (entry as HTMLButtonElement).disabled })); act(() => trigger().click()); return found }
+
+    it('lists the layout\'s branches newest first, keeps the current one by default and offers the others to switch to', async () => {
+      const onSvnChange = vi.fn()
+      send.mockImplementation(reply() as never)
+      await act(async () => render({ svnAvailable: true, onSvnChange }))
+      expect(send).toHaveBeenCalledWith({ action: 'listChatBranches', payload: { folderId: 'project', vcsType: 'svn', svnParent: '^/branches' } }, false)
+      expect(labels().map((entry) => entry.text.split('^/')[0])).toEqual(['Keep current (', 'newest', 'older'])
+      expect(trigger().textContent).toContain('Keep current (^/trunk)')
+      expect(onSvnChange).not.toHaveBeenCalled()
+      expect(onChange).not.toHaveBeenCalled()
+      choose('newest')
+      expect(onSvnChange).toHaveBeenLastCalledWith({ path: '^/branches/newest', context: listed })
+    })
+
+    it('lists a remote workspace\'s SVN branches even though Git offers no base there', async () => {
+      send.mockImplementation(reply() as never)
+      await act(async () => render({ svnAvailable: true, unavailableReason: 'Starting branch selection is available for local workspaces.' }))
+      expect(send).not.toHaveBeenCalledWith({ action: 'getWorkspaceVcsContext', payload: { folderId: 'project' } }, false)
+      expect(trigger().disabled).toBe(false)
+      expect(labels()).toHaveLength(3)
+    })
+
+    it('greys the other branches with the reason when another chat uses the working copy', async () => {
+      const refusal = 'Another chat uses this SVN working copy; use a separate working copy before switching.'
+      send.mockImplementation(reply(refusal) as never)
+      await act(async () => render({ svnAvailable: true }))
+      expect(host.textContent).toContain(refusal)
+      expect(labels().filter((entry) => entry.disabled).map((entry) => entry.text.slice(0, 5))).toEqual(['newes', 'older'])
+    })
   })
 })

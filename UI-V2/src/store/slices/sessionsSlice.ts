@@ -1025,7 +1025,11 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
         console.error('[UAM] createSession requires a workspace folder')
         return false
       }
-      if (!isRecord(options) || Object.keys(options).some((key) => !['gitBaseBranch', 'sourceChatId', 'expectedWorkspaceDirectory', 'expectedExecutionHostId'].includes(key))) return false
+      if (!isRecord(options) || Object.keys(options).some((key) => !['gitBaseBranch', 'svnBranch', 'sourceChatId', 'expectedWorkspaceDirectory', 'expectedExecutionHostId'].includes(key))) return false
+      const svnBranch = options.svnBranch
+      // An SVN starting branch is a guarded switch of an explicitly chosen workspace's working copy, never a Git override.
+      if (svnBranch !== undefined && (!isRecord(svnBranch) || typeof svnBranch.path !== 'string' || !svnBranch.path.startsWith('^/') || !isRecord(svnBranch.context) ||
+        !isCefContext() || routingMode !== 'explicit' || !selectedFolder || !current.svnEnabled || options.gitBaseBranch !== undefined || options.sourceChatId !== undefined)) return false
       const hasWorktreeContext = ['sourceChatId', 'expectedWorkspaceDirectory', 'expectedExecutionHostId'].some((key) => options[key as keyof CreateSessionOptions] !== undefined)
       if (hasWorktreeContext) {
         const source = current.sessions.find((session) => session.id === options.sourceChatId)
@@ -1080,6 +1084,11 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
 
         const chatId = resp.data?.chatId ?? ''
 		if (chatId) writeChatViewMode(chatId, viewMode)
+        if (chatId && svnBranch) {
+          // Branch choice never blocks creation: the chat exists either way, and a refused switch is reported.
+          const switched = await sendToCEF({ action: 'switchChatBranch', payload: { chatId, vcsType: 'svn', branch: svnBranch.path, svnContext: svnBranch.context }, requestId: createRequestId('new-chat-svn-branch') })
+          if (!switched.ok) reportAppFailure(`The new chat stayed on the working copy's current branch. ${switched.error || `It could not switch to ${svnBranch.path}.`}`, '')
+        }
         let appliedViewMode = viewMode === 'chat'
         set((state) => ({
           ...(isCompanionContext() && chatId ? { activeSessionId: chatId } : {}),

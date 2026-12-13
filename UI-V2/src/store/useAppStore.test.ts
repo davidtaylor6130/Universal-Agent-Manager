@@ -4075,6 +4075,28 @@ describe('useAppStore Gemini CLI slice', () => {
       })
   })
 
+  it('switches a new SVN chat\'s working copy to its chosen starting branch once the chat exists, locally and over SSH', async () => {
+    const requests: Array<{ action: string; payload?: Record<string, unknown> }> = []
+    window.cefQuery = ({ request, onSuccess }) => {
+      const parsed = JSON.parse(request)
+      requests.push(parsed)
+      onSuccess(JSON.stringify(parsed.action === 'createSession' ? { chatId: `created-${requests.length}` } : { branch: '9' }))
+    }
+    const context = { directory: '/srv/wc', url: 'file:///repo/trunk', repository: 'file:///repo', uuid: 'u', revision: '5', parent: '^/branches', repositoryRevision: '9' }
+    useAppStore.setState({
+      svnEnabled: true,
+      folders: [{ id: 'lab-workspace', name: 'Lab', parentId: null, directory: '/srv/wc', executionHostId: 'lab', isExpanded: true, createdAt: new Date() }],
+      providers: [{ id: 'opencode-cli', name: 'OpenCode', shortName: 'OpenCode', color: '#f97316', description: '' }],
+    })
+    await expect(useAppStore.getState().addSession('SVN', 'lab-workspace', 'opencode-cli', '', '', 'chat', 'lab', '/srv/wc', 'explicit', { svnBranch: { path: '^/branches/newest', context } })).resolves.toBe(true)
+    expect(requests.map((request) => request.action)).toEqual(['createSession', 'switchChatBranch'])
+    expect(requests[1].payload).toEqual({ chatId: 'created-1', vcsType: 'svn', branch: '^/branches/newest', svnContext: context })
+    // Turned off, or as a Git base, it is refused before anything is created.
+    useAppStore.setState({ svnEnabled: false })
+    await expect(useAppStore.getState().addSession('SVN', 'lab-workspace', 'opencode-cli', '', '', 'chat', 'lab', '/srv/wc', 'explicit', { svnBranch: { path: '^/branches/newest', context } })).resolves.toBe(false)
+    expect(requests).toHaveLength(2)
+  })
+
   it('rejects a chat whose selected workspace belongs to another computer', async () => {
     const requests: Array<{ action: string }> = []
     window.cefQuery = ({ request, onSuccess }) => {
