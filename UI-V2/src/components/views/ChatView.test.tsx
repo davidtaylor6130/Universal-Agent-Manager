@@ -4656,7 +4656,7 @@ describe('ChatView', () => {
       toolButton?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
     })
     expect(document.body.textContent).toContain('Searching workspace symbols')
-    expect(document.body.querySelector('[role="dialog"]')?.parentElement?.className).toContain('tool-details-backdrop')
+    expect(document.body.querySelector('[role="dialog"]')?.parentElement?.className).toContain('uam-overlay')
     expect(document.body.querySelector('[role="dialog"]')?.parentElement?.parentElement).toBe(document.body)
 
     const closeToolButton = document.body.querySelector('button[aria-label="Close tool details"]')

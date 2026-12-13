@@ -1,0 +1,83 @@
+/* Dialog: the one modal panel shell (see docs/ui/primitives.md). Tokens only. */
+.uam-dialog {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-height: calc(100dvh - 32px);
+  min-height: 0;
+  overflow: hidden;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border-bright);
+  border-radius: var(--r-lg);
+  box-shadow: var(--elev-3);
+}
+.uam-dialog:focus,
+.uam-dialog:focus-visible { outline: none; }
+.uam-dialog--sm { max-width: 384px; }
+.uam-dialog--md { max-width: 560px; }
+.uam-dialog--lg { max-width: 680px; }
+.uam-dialog--xl { max-width: 1024px; }
+
+.uam-dialog__header {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  flex-shrink: 0;
+  min-height: 48px;
+  padding: var(--sp-3) var(--sp-4);
+  border-bottom: 1px solid var(--border);
+}
+.uam-dialog__icon { display: inline-flex; flex-shrink: 0; color: var(--accent); }
+.uam-dialog__heading { min-width: 0; flex: 1; }
+.uam-dialog__title { margin: 0; font-size: var(--fs-md); font-weight: var(--fw-semibold); color: var(--text); overflow-wrap: anywhere; }
+.uam-dialog__description { margin-top: 2px; font-size: var(--fs-sm); line-height: 1.45; color: var(--text-3); overflow-wrap: anywhere; }
+
+.uam-dialog__body {
+  display: grid;
+  align-content: start;
+  gap: var(--sp-3);
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--sp-4);
+}
+.uam-dialog__body--flush {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  overflow: visible;
+  padding: 0;
+}
+
+.uam-dialog__footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--sp-2);
+  flex-shrink: 0;
+  padding: var(--sp-3) var(--sp-4);
+  border-top: 1px solid var(--border);
+}
+
+/* Small confirmations read as one block: no dividers, the danger icon in a tinted circle beside the title. */
+.uam-dialog--sm .uam-dialog__header { align-items: flex-start; padding: var(--sp-5) var(--sp-5) var(--sp-2); border-bottom: 0; }
+.uam-dialog--sm .uam-dialog__title { font-size: var(--fs-base); }
+.uam-dialog--sm .uam-dialog__description { margin-top: 6px; font-size: var(--fs-base); line-height: 1.43; color: var(--text-2); }
+.uam-dialog--sm .uam-dialog__body { padding: 0 var(--sp-5) var(--sp-2); }
+.uam-dialog--sm .uam-dialog__footer { padding: var(--sp-3) var(--sp-5) var(--sp-5); border-top: 0; }
+.uam-dialog__icon--danger {
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 32px;
+  width: 32px;
+  height: 32px;
+  border-radius: 999px;
+  background: var(--error-dim);
+  color: var(--error);
+}
+
+@media (max-width: 600px) {
+  .uam-dialog--xl { height: calc(100dvh - 16px); max-height: none; }
+}

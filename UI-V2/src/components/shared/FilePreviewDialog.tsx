@@ -1,12 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowLeft, FileText, RefreshCw, X } from 'lucide-react'
+import { ArrowLeft, FileText, RefreshCw } from 'lucide-react'
 import { useShallow } from 'zustand/react/shallow'
 import { useAppStore } from '../../store/useAppStore'
 import type { WorkspaceFilePreview } from '../../types/filePreview'
 import type { FileReference } from '../../utils/fileReferences'
-import { getTopmostModal } from '../../utils/modalFocus'
 import { CopyTextButton } from '../chat/StatusHelpers'
-import { Button, IconButton, Notice, Overlay, Tooltip } from '../ui'
+import { Button, Dialog, IconButton, Notice, Tooltip } from '../ui'
 import './review.css'
 
 const ROW_HEIGHT = 20
@@ -19,7 +18,6 @@ export function FilePreviewDialog({ chatId, reference, onClose, onBack, onShowCh
     const session = state.sessions.find((candidate) => candidate.id === chatId)
     return [session?.workspaceDirectory, session?.workspaceWorktreeDirectory, state.folders.find((folder) => folder.id === session?.folderId)?.directory, session?.executionHostId, session?.importedReadOnly]
   }))
-  const dialogRef = useRef<HTMLElement>(null)
   const viewportRef = useRef<HTMLDivElement>(null)
   const requestKey = JSON.stringify([chatId, reference.path, context])
   const [loaded, setLoaded] = useState<{ key: string; file: WorkspaceFilePreview } | null>(null)
@@ -30,20 +28,6 @@ export function FilePreviewDialog({ chatId, reference, onClose, onBack, onShowCh
   const [changesError, setChangesError] = useState('')
   const [viewport, setViewport] = useState({ top: 0, height: 600 })
   const lines = useMemo(() => file ? file.text.replace(/\r\n/g, '\n').split('\n') : [], [file])
-  useEffect(() => {
-    const previous = document.activeElement as HTMLElement | null
-    const dialog = dialogRef.current
-    dialog?.focus()
-    const escape = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || event.defaultPrevented || getTopmostModal() !== dialog) return
-      event.preventDefault(); onClose()
-    }
-    window.addEventListener('keydown', escape)
-    return () => {
-      window.removeEventListener('keydown', escape)
-      if (previous?.isConnected && (!document.activeElement || document.activeElement === document.body || dialog?.contains(document.activeElement))) previous.focus()
-    }
-  }, [onClose])
   useEffect(() => {
     let cancelled = false
     setLoaded(null); setError(''); setChangesError('')
@@ -65,21 +49,19 @@ export function FilePreviewDialog({ chatId, reference, onClose, onBack, onShowCh
   const start = Math.max(0, Math.floor(viewport.top / ROW_HEIGHT) - 12)
   const end = Math.min(lines.length, Math.ceil((viewport.top + viewport.height) / ROW_HEIGHT) + 12)
   const width = useMemo(() => lines.reduce((longest, line) => Math.max(longest, line.length), 40), [lines])
-  return <Overlay open zIndex={zIndex} onBackdropMouseDown={onClose}>
-    <section ref={dialogRef} role="dialog" aria-modal="true" aria-label={`Inspect ${reference.path}`} tabIndex={-1}
-      className="uam-rv-dialog flex h-[85vh] w-full max-w-5xl" onMouseDown={(event) => event.stopPropagation()}>
-      <header className="uam-rv-dialog__header">
-        <FileText size={16} aria-hidden style={{ color: 'var(--accent)' }} />
-        <div className="min-w-0 flex-1"><Tooltip label={file ? `${file.executionHostId} · ${file.workspace}` : reference.path}><div className="truncate text-sm font-semibold" style={{ color: 'var(--text)' }}>{file?.path ?? reference.path}</div></Tooltip></div>
-        {onShowChanges && <Button type="button" size="sm" variant="ghost" disabled={changesLoading} onClick={() => {
-          setChangesLoading(true); setChangesError('')
-          void onShowChanges(file).catch((reason) => setChangesError(reason instanceof Error ? reason.message : 'Could not load changes.')).finally(() => setChangesLoading(false))
-        }}>{changesLoading ? 'Loading changes…' : 'Changes'}</Button>}
-        {file && <CopyTextButton text={file.text} label="Copy file" title="Copy file contents" />}
-        <IconButton icon={<RefreshCw size={15} />} label="Reload file" onClick={() => setRefresh((value) => value + 1)} />
-        {onBack && <IconButton icon={<ArrowLeft size={16} />} label="Back to changes" onClick={onBack} />}
-        <IconButton icon={<X size={16} />} label="Close file inspection" onClick={onClose} />
-      </header>
+  return <Dialog size="xl" zIndex={zIndex} flush label={`Inspect ${reference.path}`} closeLabel="Close file inspection" onClose={onClose}
+    className="h-[85vh]" onMouseDown={(event) => event.stopPropagation()}
+    icon={<FileText size={16} />}
+    title={<Tooltip label={file ? `${file.executionHostId} · ${file.workspace}` : reference.path}><span className="block truncate">{file?.path ?? reference.path}</span></Tooltip>}
+    headerActions={<>
+      {onShowChanges && <Button type="button" size="sm" variant="ghost" disabled={changesLoading} onClick={() => {
+        setChangesLoading(true); setChangesError('')
+        void onShowChanges(file).catch((reason) => setChangesError(reason instanceof Error ? reason.message : 'Could not load changes.')).finally(() => setChangesLoading(false))
+      }}>{changesLoading ? 'Loading changes…' : 'Changes'}</Button>}
+      {file && <CopyTextButton text={file.text} label="Copy file" title="Copy file contents" />}
+      <IconButton icon={<RefreshCw size={15} />} label="Reload file" onClick={() => setRefresh((value) => value + 1)} />
+      {onBack && <IconButton icon={<ArrowLeft size={16} />} label="Back to changes" onClick={onBack} />}
+    </>}>
       {file && reference.line !== undefined && reference.line > lines.length && <p role="status" className="px-3 py-1 text-xs" style={{ color: 'var(--text-2)' }}>Line {reference.line} is past the end of this file.</p>}
       {changesError && <div className="mx-3 my-2"><Notice tone="error" dismissLabel="Dismiss">{changesError}</Notice></div>}
       {error ? <div className="m-4"><Notice tone="error" dismissLabel="Dismiss">{error}</Notice></div> : !file ? <div role="status" className="p-4 text-sm" style={{ color: 'var(--text-2)' }}>Loading file…</div> :
@@ -97,6 +79,5 @@ export function FilePreviewDialog({ chatId, reference, onClose, onBack, onShowCh
             </div>
           </div>
         </div>}
-    </section>
-  </Overlay>
+  </Dialog>
 }

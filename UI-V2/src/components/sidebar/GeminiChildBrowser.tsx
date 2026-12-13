@@ -1,9 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Bot, CircleDashed, X } from 'lucide-react'
-import { Button, IconButton, Notice, Overlay, RowButton, Tooltip } from '../ui'
+import { Bot, CircleDashed } from 'lucide-react'
+import { Button, Dialog, Notice, RowButton, Tooltip } from '../ui'
 import { sendToCEF } from '../../ipc/cefBridge'
 import { useAppStore } from '../../store/useAppStore'
-import { fromViewportMenu, getTopmostModal } from '../../utils/modalFocus'
 
 export type GeminiChildConversation = { reference: string; preview: string; startedAt: string; updatedAt: string; messages: number }
 type Listing = { chatId: string; children: GeminiChildConversation[]; unreadable: number; truncated: boolean }
@@ -34,10 +33,6 @@ export function GeminiChildBrowser({ chatId, onClose, returnFocusTo }: { chatId:
   const read = useRef(0)
   // Dismissing keeps the app usable through a slow SSH read; the read still saves but no longer navigates.
   const dismiss = () => { dismissedRef.current = true; onClose() }
-  const dismissRef = useRef(dismiss)
-  dismissRef.current = dismiss
-  const returnFocusRef = useRef(returnFocusTo)
-  returnFocusRef.current = returnFocusTo
   const openSubAgentSession = useAppStore(state => state.openSubAgentSession)
 
   const load = useCallback(async () => {
@@ -56,22 +51,6 @@ export function GeminiChildBrowser({ chatId, onClose, returnFocusTo }: { chatId:
 
   useEffect(() => { void load(); return () => { ++read.current } }, [load])
 
-  useEffect(() => {
-    const dialog = dialogRef.current
-    const returnFocus = returnFocusRef.current
-    dialog?.focus()
-    const onKey = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || fromViewportMenu(event) || getTopmostModal() !== dialog) return
-      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); dismissRef.current() }
-    }
-    window.addEventListener('keydown', onKey, true)
-    return () => {
-      window.removeEventListener('keydown', onKey, true)
-      const row = returnFocus?.()
-      if (row?.isConnected && (!document.activeElement || document.activeElement === document.body || dialog?.contains(document.activeElement))) row.focus()
-    }
-  }, [])
-
   const open = async (child: GeminiChildConversation) => {
     if (openingRef.current) return
     openingRef.current = true
@@ -88,18 +67,9 @@ export function GeminiChildBrowser({ chatId, onClose, returnFocusTo }: { chatId:
   }
 
   const children = listing?.children ?? []
-  return <Overlay open zIndex={80} onBackdropMouseDown={dismiss}>
-    <div ref={dialogRef} role="dialog" aria-modal="true" aria-label="Subagent conversations" tabIndex={-1}
-      className="flex max-h-[calc(100vh-2rem)] w-full max-w-xl flex-col overflow-hidden rounded-xl"
-      style={{ background: 'var(--surface)', border: '1px solid var(--border-bright)', boxShadow: 'var(--elev-3)' }}>
-      <div className="flex items-start justify-between gap-4 px-5 py-4" style={{ borderBottom: '1px solid var(--border)' }}>
-        <div>
-          <div className="text-sm font-semibold" style={{ color: 'var(--text)' }}>Subagent conversations</div>
-          <div className="mt-1 text-xs" style={{ color: 'var(--text-3)' }}>Read-only history Gemini saved under this chat.</div>
-        </div>
-        <IconButton icon={<X size={14} />} label="Close" size="sm" variant="ghost" onClick={dismiss} />
-      </div>
-      <div className="min-h-0 flex-1 space-y-2 overflow-y-auto px-3 py-3" aria-busy={loading || undefined}>
+  return <Dialog size="md" zIndex={80} panelRef={dialogRef} label="Subagent conversations" title="Subagent conversations" closeLabel="Close"
+    description="Read-only history Gemini saved under this chat." onClose={dismiss} returnFocusTo={returnFocusTo} bodyClassName="px-3 py-3">
+    <div className="space-y-2" aria-busy={loading || undefined}>
         {loading && !listing && <p role="status" className="flex items-center gap-2 px-2 py-2 text-xs" style={{ color: 'var(--text-2)' }}><CircleDashed size={13} className="uam-working-ring" aria-hidden />Reading subagent conversations</p>}
         {error && <Notice tone="error" dismissible={false} dismissLabel="Dismiss" actions={<Button size="sm" variant="secondary" disabled={loading} onClick={() => { void load() }}>Retry</Button>}>{error}</Notice>}
         {openError && <Notice tone="error" dismissLabel="Dismiss" onDismiss={() => setOpenError('')}>{openError}</Notice>}
@@ -121,7 +91,6 @@ export function GeminiChildBrowser({ chatId, onClose, returnFocusTo }: { chatId:
             </li>
           })}
         </ul>}
-      </div>
     </div>
-  </Overlay>
+  </Dialog>
 }

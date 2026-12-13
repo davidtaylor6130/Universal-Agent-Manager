@@ -515,3 +515,7 @@ These questions remain open and await David's decision before the next slices:
 ## Claude steer with attachments
 
 **Open question for David (#1236).** Claude Code now steers natively by writing a stream-json user message with `priority: "next"` ([Claude Code](providers/claude-code/claude-code.md)). That message carries text only, so a steer with image or file attachments keeps the stop-then-send route, while the composer still labels Steer as Steer active turn for Claude Code. Interim interpretation: keep that split and label. Deciding whether attached images should ride in the native steer message, and whether the composer should say Interrupt and steer when attachments are present, needs David's confirmation. A live Claude CLI check of the mid-turn delivery is pending.
+
+## Shared dialog migration
+
+**Known gap ([#678](https://github.com/davidtaylor6130/Universal-Agent-Manager/issues/678)).** Modal popups now use the shared [Dialog](ui/primitives.md). The Automation token and schedule editors still use the legacy `.uam-mcp-dialog` panel while their own work is in progress, and the larger New chat, Memory library, Markdown store and remote directory windows keep their own panels on Overlay; they move to Dialog in follow-up work.

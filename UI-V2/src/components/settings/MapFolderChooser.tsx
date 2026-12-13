@@ -1,9 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
-import { Search, X } from 'lucide-react'
+import { Search } from 'lucide-react'
 import type { RoutingFolderGroup } from '../../types/executionRouting'
 import type { ExecutionHost, Folder } from '../../types/session'
-import { fromViewportMenu, getTopmostModal, trapModalTab } from '../../utils/modalFocus'
-import { Button, IconButton, MenuSelect, Overlay, SegmentedControl } from '../ui'
+import { Button, Dialog, MenuSelect, SegmentedControl } from '../ui'
 import '../shared/review.css'
 
 export interface FolderMappingChoice { hostId: string; folderId: string; destinationFolderId: string }
@@ -36,18 +35,8 @@ export function MapFolderChooser({ hosts, workspaces, folders, preselect, inline
     return preselect && registered ? { [keyOf(preselect.hostId, preselect.folderId)]: current } : {}
   })
   const panel = useRef<HTMLDivElement>(null)
-  const closeRef = useRef(onClose); closeRef.current = onClose
-  useEffect(() => {
-    panel.current?.focus()
-    if (inline) return
-    const key = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || fromViewportMenu(event) || getTopmostModal() !== panel.current) return
-      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closeRef.current() }
-      else trapModalTab(event)
-    }
-    window.addEventListener('keydown', key, true)
-    return () => window.removeEventListener('keydown', key, true)
-  }, [inline])
+  // The modal form's focus, Escape and Tab belong to Dialog; the inline step takes focus itself.
+  useEffect(() => { if (inline) panel.current?.focus() }, [inline])
 
   const host = hosts.find((item) => item.id === hostId)
   const remote = folders.filter((folder) => folder.executionHostId === hostId && folder.directory)
@@ -80,15 +69,9 @@ export function MapFolderChooser({ hosts, workspaces, folders, preselect, inline
     ? `${names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}` : names[0]} already ${names.length === 1 ? 'has' : 'have'} a folder on ${host?.label}.`
     : `${names.length} workspaces already have a folder on ${host?.label}.`
 
-  const body = <>
-    <header className="uam-rv-dialog__header">
-      <div className="min-w-0 flex-1">
-        <h2 className="uam-rv-title">Map folders to a computer</h2>
-        <p className="uam-rv-muted">Chats in these workspaces can then run on the computer you pick.</p>
-      </div>
-      {!inline && <IconButton icon={<X size={16} />} label="Close map folders" onClick={onClose} />}
-    </header>
-    <div className="uam-rv-dialog__body">
+  const title = 'Map folders to a computer'
+  const description = 'Chats in these workspaces can then run on the computer you pick.'
+  const content = <>
       <div className="uam-rv-selectbar uam-rt-chooser__bar">
         {hosts.length <= 4
           ? <SegmentedControl aria-label="Computer" value={hostId} onChange={switchHost} options={hosts.map((item) => ({ value: item.id, label: item.label }))} />
@@ -135,11 +118,14 @@ export function MapFolderChooser({ hosts, workspaces, folders, preselect, inline
         <Button size="sm" variant="ghost" onClick={onClose}>Cancel</Button>
         <Button size="sm" variant="primary" disabled={selected.length === 0 || missing > 0} onClick={apply}>{selected.length ? `Map ${selected.length}` : 'Map'}</Button>
       </div>
-    </div>
   </>
   return inline
-    ? <div ref={panel} tabIndex={-1} role="group" aria-label="Map folders to a computer" className="uam-rt-chooser uam-rt-chooser--inline">{body}</div>
-    : <Overlay open zIndex={80} onBackdropMouseDown={onClose}>
-      <div ref={panel} tabIndex={-1} role="dialog" aria-modal="true" aria-label="Map folders to a computer" className="uam-rv-dialog uam-rt-chooser w-full max-w-2xl max-h-[85vh]">{body}</div>
-    </Overlay>
+    ? <div ref={panel} tabIndex={-1} role="group" aria-label={title} className="uam-rt-chooser uam-rt-chooser--inline">
+      <header className="uam-rt-chooser__head">
+        <h2 className="uam-rv-title">{title}</h2>
+        <p className="uam-rv-muted">{description}</p>
+      </header>
+      {content}
+    </div>
+    : <Dialog size="lg" zIndex={80} flush title={title} label={title} description={description} closeLabel="Close map folders" className="max-h-[85vh]" onClose={onClose}>{content}</Dialog>
 }
