@@ -1,5 +1,7 @@
 #include "common/scheduling/schedule_rules.h"
 
+#include "common/config/build_features.h"
+
 #include <algorithm>
 #include <ctime>
 #include <limits>
@@ -132,6 +134,7 @@ namespace uam::scheduling
 			trigger.interval_minutes = minutes->get<int>();
 			return trigger;
 		}
+#if UAM_ENABLE_WEBHOOKS
 		if (kind == "webhook")
 		{
 			const auto allow_unsigned = value.find("allowUnsigned");
@@ -140,6 +143,7 @@ namespace uam::scheduling
 			trigger.allow_unsigned = allow_unsigned != value.end() && allow_unsigned->get<bool>();
 			return trigger;
 		}
+#endif
 		if (kind != "weekly") return fail("Choose when the schedule runs.");
 		trigger.kind = TriggerKind::Weekly;
 		const auto days = value.find("days");
@@ -162,13 +166,23 @@ namespace uam::scheduling
 	nlohmann::json TriggerJson(const Trigger& trigger)
 	{
 		if (trigger.kind == TriggerKind::Interval) return {{"kind", "interval"}, {"minutes", trigger.interval_minutes}};
+#if UAM_ENABLE_WEBHOOKS
 		if (trigger.kind == TriggerKind::Webhook) return {{"kind", "webhook"}, {"allowUnsigned", trigger.allow_unsigned}};
+#endif
 		nlohmann::json days = nlohmann::json::array();
 		for (int day = 0; day < 7; ++day)
 			if (trigger.days[static_cast<std::size_t>(day)]) days.push_back(day);
 		const std::string time = std::string(1, static_cast<char>('0' + trigger.hour / 10)) + static_cast<char>('0' + trigger.hour % 10) + ":" +
 		    static_cast<char>('0' + trigger.minute / 10) + static_cast<char>('0' + trigger.minute % 10);
 		return {{"kind", "weekly"}, {"days", std::move(days)}, {"time", time}};
+	}
+
+	bool TriggerKindUnavailable(const nlohmann::json& value)
+	{
+		if (!value.is_object() || !value.contains("kind") || !value["kind"].is_string()) return false;
+		const std::string& kind = value["kind"].get_ref<const std::string&>();
+		// Kinds this build parses; anything else is a trigger from another build (such as one with webhooks).
+		return kind != "interval" && kind != "weekly" && !ParseTrigger(value).has_value();
 	}
 
 	std::optional<MissedPolicy> ParseMissedPolicy(std::string_view value)

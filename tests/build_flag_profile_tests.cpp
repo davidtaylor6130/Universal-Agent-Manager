@@ -6,6 +6,7 @@
 #include "common/config/settings_store.h"
 #include "common/provider/excluded_provider_data.h"
 #include "common/provider/provider_ids.h"
+#include "common/scheduling/schedule_rules.h"
 #include "common/usage/usage_ledger.h"
 
 #include <cstdio>
@@ -16,7 +17,7 @@
 #include <string>
 #include <vector>
 
-#if UAM_ENABLE_RUNTIME_GEMINI_CLI || UAM_ENABLE_RUNTIME_CODEX_CLI || !UAM_ENABLE_RUNTIME_CLAUDE_CLI || UAM_ENABLE_SSH
+#if UAM_ENABLE_RUNTIME_GEMINI_CLI || UAM_ENABLE_RUNTIME_CODEX_CLI || !UAM_ENABLE_RUNTIME_CLAUDE_CLI || UAM_ENABLE_SSH || UAM_ENABLE_WEBHOOKS
 #error "build_flag_profile_tests expects the Claude-only, features-off profile."
 #endif
 
@@ -170,5 +171,16 @@ int main()
 	Check(runs.size() == 2, "an included provider's runs under a hidden chat, and runs under them, are absent");
 
 	if (failures == 0) std::puts("build flag profile checks passed");
+	// Without UAM_ENABLE_WEBHOOKS a webhook trigger is not a trigger this build can run: it is refused when saved and a
+	// saved one is recognised as unavailable (kept, never run) rather than as a damaged schedule file.
+	{
+		namespace sched = uam::scheduling;
+		const nlohmann::json hook = {{"kind", "webhook"}, {"allowUnsigned", false}};
+		std::string error;
+		Check(!sched::ParseTrigger(hook, &error).has_value() && !error.empty(), "a build without webhooks refuses a webhook trigger");
+		Check(sched::TriggerKindUnavailable(hook), "a saved webhook trigger is recognised as unavailable in this build");
+		Check(sched::ParseTrigger({{"kind", "interval"}, {"minutes", 60}}).has_value() && !sched::TriggerKindUnavailable({{"kind", "interval"}, {"minutes", 60}}), "timed triggers still work");
+		Check(!sched::TriggerKindUnavailable({{"kind", "interval"}, {"minutes", 5}}), "an invalid known trigger is damaged data, not unavailable");
+	}
 	return failures == 0 ? 0 : 1;
 }

@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -33,6 +34,7 @@ namespace uam
 		/// Starts a trusted run's chat, which was created waiting; the outcome comes back through RecordLaunchResult.
 		/// Registered by the desktop bridge; without one a trusted run's chat waits for the user like an untrusted one.
 		using Launcher = std::function<void(AppState& app, const std::string& schedule_id, const std::string& chat_id)>;
+#if UAM_ENABLE_WEBHOOKS
 		/// Webhook signing secrets, one per schedule ID. Defaults to the OS keychain (macOS Keychain, Windows Credential
 		/// Manager); a write that returns false means there is no keychain, and a signed webhook is then refused.
 		struct SecretStore
@@ -44,11 +46,15 @@ namespace uam
 		struct WebhookDelivery
 		{
 			std::string body;
-			/// X-UAM-Signature: "sha256=" and the hex HMAC-SHA256 of the raw body under the schedule's secret.
+			/// X-UAM-Signature: "sha256=" and the hex HMAC-SHA256 of delivery_id + "." + timestamp + "." + raw body under
+			/// the schedule's secret (either hex case).
 			std::string signature;
+			/// X-UAM-Timestamp: Unix seconds when the sender signed; a signed request more than 5 minutes off is refused.
+			std::string timestamp;
 			/// X-UAM-Delivery: the sender's ID for this delivery; a repeated ID never runs again.
 			std::string delivery_id;
 		};
+#endif
 
 		static constexpr int kMinWakeMinutes = 1;
 		static constexpr int kMaxWakeMinutes = 24 * 60;
@@ -57,6 +63,12 @@ namespace uam
 		static constexpr std::size_t kMaxSchedules = 32;
 		/// Delivery IDs a webhook schedule remembers, so a retried delivery does not run twice.
 		static constexpr std::size_t kMaxRememberedDeliveries = 64;
+#if UAM_ENABLE_WEBHOOKS
+		/// Per webhook schedule and rolling minute: accepted runs, and refused signatures before any secret is checked.
+		static constexpr std::size_t kMaxWebhookRunsPerMinute = 10;
+		static constexpr std::size_t kMaxWebhookSignatureFailuresPerMinute = 10;
+		static constexpr std::int64_t kWebhookTimestampToleranceMs = 5 * 60 * 1000;
+#endif
 		/// Refused deliveries, a minute apart, after which a wake is dropped instead of retried for ever.
 		static constexpr int kWakeRefusalLimit = 30;
 
@@ -104,9 +116,16 @@ namespace uam
 			std::int64_t last_delivery_ms = 0;
 			int last_delivery_status = 0;
 			std::string last_delivery_error;
+			/// A trigger this build does not include, kept exactly as saved so a build that has it can run it again;
+			/// null for every runnable schedule. Such a schedule never runs here and cannot be resumed until edited.
+			nlohmann::json unavailable_trigger;
 		};
 
+#if UAM_ENABLE_WEBHOOKS
 		explicit TimerService(std::filesystem::path data_root, WakeSender sender = {}, ChatCreator creator = {}, scheduling::LocalClock clock = {}, SecretStore secrets = {});
+#else
+		explicit TimerService(std::filesystem::path data_root, WakeSender sender = {}, ChatCreator creator = {}, scheduling::LocalClock clock = {});
+#endif
 
 		/// Fires what is due: delivers wakes and starts scheduled runs. True when UI state changed.
 		bool Poll(AppState& app, std::int64_t now_ms);
@@ -128,10 +147,12 @@ namespace uam
 		std::optional<nlohmann::json> UpdateSchedule(const AppState& app, std::string_view id, const nlohmann::json& spec, std::int64_t now_ms, std::string* error_out = nullptr);
 		std::optional<nlohmann::json> SetSchedulePaused(std::string_view id, bool paused, std::int64_t now_ms, std::string* error_out = nullptr);
 		bool DeleteSchedule(std::string_view id, std::string* error_out = nullptr);
+#if UAM_ENABLE_WEBHOOKS
 		/// Runs a webhook schedule for one request from the Phone-access listener. Checks the schedule, the body size, the
 		/// signature (unless the schedule allows unsigned requests) and the delivery ID before anything runs; the status
 		/// and one-line error follow the automation API's. A repeated delivery ID answers 200 with "duplicate".
 		AutomationApiResponse DeliverWebhook(AppState& app, std::string_view schedule_id, const WebhookDelivery& delivery, std::int64_t now_ms);
+#endif
 		/// The launcher's outcome for a trusted run's chat. A stale chat (an earlier run) changes nothing.
 		void RecordLaunchResult(std::string_view schedule_id, std::string_view chat_id, bool started, std::string_view error);
 		/// The schedule a schedule-started chat runs under, for that chat's chat_create check. Null when it was deleted
@@ -152,6 +173,10 @@ namespace uam
 		void RunSchedule(AppState& app, Schedule& schedule, const nlohmann::json& request);
 		void SendToExistingChat(AppState& app, Schedule& schedule, const std::string& prompt);
 		void RecordRunFailure(Schedule& schedule, std::string error, const std::string& previous_error);
+#if UAM_ENABLE_WEBHOOKS
+		/// The schedule's webhook secret: from this run's cache, else one keychain read.
+		std::optional<std::string> WebhookSecret(const std::string& schedule_id);
+#endif
 		/// Adds one notice. The title names what happened in the notifications panel; the message is one line.
 		void Notify(std::string title, std::string message, std::string tone, std::string chat_id = {});
 		Schedule* FindSchedule(std::string_view id);
@@ -171,7 +196,9 @@ namespace uam
 		std::filesystem::path m_schedules_file;
 		WakeSender m_sender;
 		ChatCreator m_creator;
+#if UAM_ENABLE_WEBHOOKS
 		SecretStore m_secrets;
+#endif
 		Launcher m_launcher;
 		scheduling::LocalClock m_clock;
 		std::vector<ChatWake> m_wakes;
@@ -184,6 +211,13 @@ namespace uam
 		bool m_wakes_save_failed = false;
 		bool m_schedules_save_failed = false;
 		std::vector<Notice> m_notices;
+#if UAM_ENABLE_WEBHOOKS
+		/// Webhook secrets read from the keychain once, or just written; dropped when a schedule is deleted. This app run only.
+		std::map<std::string, std::string, std::less<>> m_secret_cache;
+		/// This app run only: times of accepted webhook runs and of refused signatures per schedule, for the rate limits.
+		std::map<std::string, std::vector<std::int64_t>, std::less<>> m_webhook_runs;
+		std::map<std::string, std::vector<std::int64_t>, std::less<>> m_webhook_signature_failures;
+#endif
 		int m_notice_serial = 0;
 		std::int64_t m_next_housekeeping_ms = 0;
 	};

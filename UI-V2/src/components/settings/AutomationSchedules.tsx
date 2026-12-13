@@ -5,6 +5,7 @@ import { sendToCEF } from '../../ipc/cefBridge'
 import { useAppStore } from '../../store/useAppStore'
 import { reportAppFailure } from '../../utils/appFailure'
 import { copyTextToClipboard } from '../../utils/copySelection'
+import { WEBHOOKS_ENABLED } from '../../config/buildFeatures'
 import { Button, Chip, ConfirmDialog, IconButton, MenuSelect, Notice, Overlay, Presence, Switch } from '../ui'
 import { SettingRow, SettingsField, SettingsLoading, SettingsSection } from './SettingsPrimitives'
 
@@ -42,6 +43,8 @@ export interface AutomationSchedule {
   lastDeliveryMs?: number
   lastDeliveryStatus?: number
   lastDeliveryError?: string
+  /** Set when this build cannot run the saved trigger (for example a webhook in a build without webhooks). */
+  unavailableReason?: string
 }
 
 const DAY_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
@@ -60,7 +63,8 @@ const REPEAT_OPTIONS = [
   { value: '1440', label: 'Every day' },
   { value: '10080', label: 'Every 7 days' },
   { value: 'weekly', label: 'On chosen days at a time' },
-  { value: 'webhook', label: 'When its webhook is called' },
+  // Webhook triggers exist only in builds with UAM_ENABLE_WEBHOOKS; the literal folds away otherwise.
+  ...(WEBHOOKS_ENABLED ? [{ value: 'webhook', label: 'When its webhook is called' }] : []),
 ]
 
 const ACTION_OPTIONS = [
@@ -79,7 +83,8 @@ const GIT_OPTIONS = [
 ]
 
 export function describeTrigger(trigger: ScheduleTrigger): string {
-  if (trigger.kind === 'webhook') return trigger.allowUnsigned ? 'When its webhook is called, unsigned allowed' : 'When its webhook is called'
+  if (WEBHOOKS_ENABLED && trigger.kind === 'webhook') return trigger.allowUnsigned ? 'When its webhook is called, unsigned allowed' : 'When its webhook is called'
+  if (trigger.kind !== 'interval' && trigger.kind !== 'weekly') return 'Not available in this build'
   if (trigger.kind === 'interval') {
     const preset = REPEAT_OPTIONS.find(option => option.value === String(trigger.minutes))
     if (preset) return preset.label
@@ -105,9 +110,15 @@ function describeLastRun(schedule: AutomationSchedule): string {
 }
 
 /** A refused webhook request never runs, so it is shown apart from the last run. */
+const DELIVERY_REFUSALS: Record<number, string> = {
+  400: 'the request was incomplete', 401: 'its signature or time was not accepted', 409: 'the run could not start', 413: 'it was too large',
+  429: 'too many requests', 503: 'the signing secret was unavailable',
+}
 function describeLastDelivery(schedule: AutomationSchedule): string {
-  if (schedule.trigger.kind !== 'webhook' || !schedule.lastDeliveryMs || !schedule.lastDeliveryStatus || schedule.lastDeliveryStatus === 200) return ''
-  return `Last request ${formatWhen(schedule.lastDeliveryMs)} refused: ${schedule.lastDeliveryError || `status ${schedule.lastDeliveryStatus}`}`
+  if (!WEBHOOKS_ENABLED || schedule.trigger.kind !== 'webhook' || !schedule.lastDeliveryMs || !schedule.lastDeliveryStatus || schedule.lastDeliveryStatus === 200) return ''
+  // An unauthenticated request leaves only its status, so the reason here is UAM's own wording.
+  const reason = schedule.lastDeliveryError || DELIVERY_REFUSALS[schedule.lastDeliveryStatus] || `status ${schedule.lastDeliveryStatus}`
+  return `Last request ${formatWhen(schedule.lastDeliveryMs)} refused: ${reason}`
 }
 
 function describeStatus(schedule: AutomationSchedule): string {
@@ -146,14 +157,15 @@ const draftFrom = (schedule: AutomationSchedule): Draft => ({
   workspaceId: schedule.request.workspaceId,
   providerId: schedule.request.providerId,
   modelId: schedule.request.modelId ?? '',
-  repeat: schedule.trigger.kind === 'interval' ? String(schedule.trigger.minutes) : schedule.trigger.kind,
+  repeat: schedule.trigger.kind === 'interval' ? String(schedule.trigger.minutes) : schedule.trigger.kind === 'weekly' ? 'weekly'
+    : WEBHOOKS_ENABLED && schedule.trigger.kind === 'webhook' ? 'webhook' : '1440',
   days: schedule.trigger.kind === 'weekly' ? schedule.trigger.days : [1, 2, 3, 4, 5],
   time: schedule.trigger.kind === 'weekly' ? schedule.trigger.time : '09:00',
   missedPolicy: schedule.missedPolicy,
   trusted: schedule.trusted,
   gitPermission: schedule.request.gitPermission ?? 'commit',
   maxIterations: String(schedule.request.maxIterations ?? 5),
-  allowUnsigned: schedule.trigger.kind === 'webhook' && schedule.trigger.allowUnsigned,
+  allowUnsigned: WEBHOOKS_ENABLED && schedule.trigger.kind === 'webhook' && schedule.trigger.allowUnsigned,
   target: schedule.action?.kind === 'existingChat' ? 'existingChat' : 'newChat',
   chatId: schedule.action?.kind === 'existingChat' ? schedule.action.chatId : '',
 })
@@ -161,7 +173,7 @@ const draftFrom = (schedule: AutomationSchedule): Draft => ({
 function specFrom(draft: Draft) {
   const trigger: ScheduleTrigger = draft.repeat === 'weekly'
     ? { kind: 'weekly', days: [...draft.days].sort(), time: draft.time }
-    : draft.repeat === 'webhook' ? { kind: 'webhook', allowUnsigned: draft.allowUnsigned } : { kind: 'interval', minutes: Number(draft.repeat) }
+    : WEBHOOKS_ENABLED && draft.repeat === 'webhook' ? { kind: 'webhook', allowUnsigned: draft.allowUnsigned } : { kind: 'interval', minutes: Number(draft.repeat) }
   // An existing chat keeps its own provider, workspace and permissions, so only the prompt is sent.
   if (draft.target === 'existingChat') {
     return { name: draft.name.trim(), trusted: draft.trusted, trigger, missedPolicy: draft.missedPolicy, action: { kind: 'existingChat', chatId: draft.chatId }, request: { prompt: draft.prompt.trim() } }
@@ -185,7 +197,8 @@ export function AutomationSchedules({ endpointOrigin = '' }: { endpointOrigin?: 
   const folders = useAppStore(useShallow(state => state.folders))
   // A target must take messages: no read-only imports, side chats, subagents or chats still waiting for approval.
   const chatOptions = useAppStore(useShallow(state => state.sessions
-    .filter(session => !session.importedReadOnly && !session.temporaryParentChatId && !session.subagentParentChatId && !session.automationPendingPrompt)
+    // Chats an automation token or schedule started keep that credential's caps, which a plain message would step around.
+    .filter(session => !session.importedReadOnly && !session.temporaryParentChatId && !session.subagentParentChatId && !session.automationPendingPrompt && !session.automationTokenName)
     .map(session => ({ value: session.id, label: session.name }))))
   const providers = useAppStore(useShallow(state => state.providers))
   // A provider that answers its own permission prompts cannot be held to a Git permission, so it is not offered.
@@ -244,9 +257,11 @@ export function AutomationSchedules({ endpointOrigin = '' }: { endpointOrigin?: 
       reportAppFailure(`The schedule was not saved. ${response.error || 'Try again.'}`, '')
       return
     }
-    const { webhookSecret, ...saved } = response.data.schedule
+    const saved: AutomationSchedule & { webhookSecret?: string } = { ...response.data.schedule }
+    const secret = WEBHOOKS_ENABLED ? saved.webhookSecret : undefined
+    if (WEBHOOKS_ENABLED) delete saved.webhookSecret
     replace(saved)
-    if (webhookSecret) { setCopied(''); setRevealed({ secret: webhookSecret, url: endpointOrigin ? webhookUrl(endpointOrigin, saved.id) : '' }); return }
+    if (WEBHOOKS_ENABLED && secret) { setCopied(''); setRevealed({ secret, url: endpointOrigin ? webhookUrl(endpointOrigin, saved.id) : '' }); return }
     setEditing(null)
   }
   const setPaused = async (schedule: AutomationSchedule, paused: boolean) => {
@@ -267,9 +282,11 @@ export function AutomationSchedules({ endpointOrigin = '' }: { endpointOrigin?: 
   }
 
   const weekly = draft.repeat === 'weekly'
-  const webhook = draft.repeat === 'webhook'
+  const webhook = WEBHOOKS_ENABLED && draft.repeat === 'webhook'
   const existingChat = draft.target === 'existingChat'
-  const valid = draft.name.trim() !== '' && draft.prompt.trim() !== '' &&
+  // The same rule UAM applies when saving: an unsigned webhook could put any prompt into the chosen chat.
+  const unsignedToChat = webhook && draft.allowUnsigned && existingChat
+  const valid = !unsignedToChat && draft.name.trim() !== '' && draft.prompt.trim() !== '' &&
     (existingChat ? draft.chatId !== '' : draft.workspaceId !== '' && draft.providerId !== '' && iterationsValid(draft.maxIterations)) &&
     (!weekly || (draft.days.length > 0 && /^([01]\d|2[0-3]):[0-5]\d$/.test(draft.time)))
   // An edit that changes nothing keeps Save disabled, as every settings save does.
@@ -279,7 +296,7 @@ export function AutomationSchedules({ endpointOrigin = '' }: { endpointOrigin?: 
   const describeTarget = (schedule: AutomationSchedule) => schedule.action?.kind === 'existingChat'
     ? `Sends to ${chatName(schedule.action.chatId)}`
     : `${workspaceName(schedule.request.workspaceId)} · ${schedule.trusted ? 'Starts straight away' : 'Waits for approval'}`
-  const editingUrl = editing !== null && editing !== 'new' && editing.trigger.kind === 'webhook' && endpointOrigin ? webhookUrl(endpointOrigin, editing.id) : ''
+  const editingUrl = WEBHOOKS_ENABLED && editing !== null && editing !== 'new' && editing.trigger.kind === 'webhook' && endpointOrigin ? webhookUrl(endpointOrigin, editing.id) : ''
 
   return <>
     <SettingsSection title="Schedules" actions={<Button size="sm" variant="secondary" leadingIcon={<Plus size={14} aria-hidden />} disabled={loadError !== ''} onClick={() => open('new')}>New schedule</Button>}>
@@ -287,7 +304,7 @@ export function AutomationSchedules({ endpointOrigin = '' }: { endpointOrigin?: 
       {schedules !== null && loadError !== '' && schedules.length === 0 && <SettingRow title="Schedules unavailable" status={loadError} />}
       {schedules !== null && loadError === '' && schedules.length === 0 && <SettingRow title={<span style={{ color: 'var(--text-3)' }}>No schedules; they run while UAM is open, even with Phone access off.</span>} />}
       {schedules?.map(schedule => <SettingRow key={schedule.id} title={schedule.name}
-        description={`${describeTrigger(schedule.trigger)} · ${describeTarget(schedule)}`}
+        description={schedule.unavailableReason || `${describeTrigger(schedule.trigger)} · ${describeTarget(schedule)}`}
         status={describeStatus(schedule) || undefined}
         control={<div className="flex items-center gap-1">
           <Switch hideLabel label={`Run ${schedule.name} on schedule`} checked={!schedule.paused} disabled={pausing.includes(schedule.id)} onChange={event => void setPaused(schedule, !event.currentTarget.checked)} />
@@ -298,13 +315,13 @@ export function AutomationSchedules({ endpointOrigin = '' }: { endpointOrigin?: 
 
     <Presence open={editing !== null}>
       <Overlay open zIndex={60} onBackdropMouseDown={close}>
-        <div role="dialog" aria-modal="true" data-settings-owned-overlay aria-label={revealed ? 'Copy your webhook secret' : editing === 'new' ? 'New schedule' : 'Edit schedule'} tabIndex={-1} className="uam-mcp-dialog uam-central-dialog"
+        <div role="dialog" aria-modal="true" data-settings-owned-overlay aria-label={WEBHOOKS_ENABLED && revealed ? 'Copy your webhook secret' : editing === 'new' ? 'New schedule' : 'Edit schedule'} tabIndex={-1} className="uam-mcp-dialog uam-central-dialog"
           onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close() } }}>
           <header className="uam-central-dialog__head">
-            <span className="text-sm font-semibold">{revealed ? 'Copy your webhook secret' : editing === 'new' ? 'New schedule' : 'Edit schedule'}</span>
+            <span className="text-sm font-semibold">{WEBHOOKS_ENABLED && revealed ? 'Copy your webhook secret' : editing === 'new' ? 'New schedule' : 'Edit schedule'}</span>
             <IconButton size="sm" icon={<X size={14} />} label="Close schedule dialog" disabled={busy} onClick={close} />
           </header>
-          {revealed ? <div className="uam-central-dialog__body">
+          {WEBHOOKS_ENABLED && revealed ? <div className="uam-central-dialog__body">
             <Notice tone="warning" dismissible={false} dismissLabel="Dismiss">This secret is shown once. UAM keeps it in this computer's keychain.</Notice>
             <SettingsField label="Webhook address">
               <input readOnly aria-label="Webhook address" className="uam-field" value={revealed.url || 'Turn on Phone access to get this address.'} onFocus={event => event.currentTarget.select()} style={{ fontFamily: 'var(--font-mono)' }} />
@@ -353,6 +370,8 @@ export function AutomationSchedules({ endpointOrigin = '' }: { endpointOrigin?: 
               </SettingsField>}
               <SettingRow title="Accept unsigned requests" description="Off: each request must be signed with this schedule's secret, which is kept in the keychain."
                 control={<Switch hideLabel label="Accept unsigned requests" checked={draft.allowUnsigned} onChange={event => update({ allowUnsigned: event.currentTarget.checked })} />} />
+              {draft.allowUnsigned && <Notice tone="warning" dismissible={false} dismissLabel="Dismiss">Anyone who learns this address can start runs with any body. Keep it signed unless the sender cannot sign.</Notice>}
+              {unsignedToChat && <Notice tone="error" dismissible={false} dismissLabel="Dismiss">An unsigned webhook cannot send to an existing chat; require a signature or start a new chat.</Notice>}
             </>}
             {weekly && <SettingsField label="Days and time">
               <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Days">

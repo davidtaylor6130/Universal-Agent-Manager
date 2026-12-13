@@ -50,7 +50,7 @@ namespace uam::scheduling
 	{
 		Interval,
 		Weekly,
-		/// Runs when a signed request arrives at POST /automation/hooks/<schedule id>; never on a timer.
+		/// Runs when a request arrives on the schedule's webhook; never on a timer. Parsed only with UAM_ENABLE_WEBHOOKS.
 		Webhook,
 	};
 
@@ -77,6 +77,9 @@ namespace uam::scheduling
 	/// one-line reason for the user when the value is not a valid trigger.
 	std::optional<Trigger> ParseTrigger(const nlohmann::json& value, std::string* error_out = nullptr);
 	nlohmann::json TriggerJson(const Trigger& trigger);
+	/// True for a trigger whose kind this build does not include (for example a webhook in a build without
+	/// webhooks, or a kind from a newer UAM). Such a schedule is kept but cannot run here.
+	bool TriggerKindUnavailable(const nlohmann::json& value);
 	std::optional<MissedPolicy> ParseMissedPolicy(std::string_view value);
 	std::string MissedPolicyName(MissedPolicy policy);
 

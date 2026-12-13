@@ -126,47 +126,29 @@ describe('Automation schedules', () => {
     await flush()
   }
 
-  it('creates a signed webhook and shows its secret once', async () => {
-    send.mockImplementation(async ({ action, payload }: { action: string; payload?: Record<string, unknown> }) => {
-      if (action === 'getAutomationSchedules') return { ok: true, data: { schedules: [schedule] } }
-      if (action === 'saveAutomationSchedule') return { ok: true, data: { schedule: { ...schedule, id: 'as_2', ...(payload?.schedule as object), nextRunMs: 0, lastRunMs: 0, lastResult: '', webhookSecret: 'uamwh_once' } } }
-      return { ok: true, data: {} }
-    })
-    await render('https://mac.local:8443')
+  it('offers no webhook controls in a build without webhooks', async () => {
     act(() => button('New schedule').click())
-    setValue(document.querySelector<HTMLInputElement>('[aria-label="Schedule name"]')!, 'Issue hook')
-    setValue(document.querySelector<HTMLTextAreaElement>('[aria-label="Schedule prompt"]')!, 'Triage {{body.issue.title}}.')
-    choose('Repeat', 'When its webhook is called')
-    // A webhook has no missed runs, and is signed unless the user opts out.
-    expect(document.querySelector('[aria-label="Runs missed while UAM was closed"]')).toBeNull()
-    expect(document.querySelector<HTMLInputElement>('[aria-label="Accept unsigned requests"]')?.checked).toBe(false)
-    await act(async () => { button('Save schedule').click(); await Promise.resolve() })
-    await flush()
-    expect(send).toHaveBeenCalledWith(expect.objectContaining({ action: 'saveAutomationSchedule', payload: expect.objectContaining({ schedule: expect.objectContaining({ trigger: { kind: 'webhook', allowUnsigned: false } }) }) }))
-    expect(document.querySelector<HTMLInputElement>('[aria-label="Webhook secret"]')?.value).toBe('uamwh_once')
-    expect(document.querySelector<HTMLInputElement>('[aria-label="Webhook address"]')?.value).toBe('https://mac.local:8443/automation/hooks/as_2')
-    act(() => button('Done').click())
-    expect(document.querySelector('[aria-label="Webhook secret"]')).toBeNull()
-    // The listed schedule never keeps the secret: editing it shows the address, not the secret.
-    act(() => button('Edit Issue hook').click())
-    expect(document.querySelector<HTMLInputElement>('[aria-label="Webhook address"]')?.value).toBe('https://mac.local:8443/automation/hooks/as_2')
-    expect([...document.querySelectorAll('input')].some(input => input.value === 'uamwh_once')).toBe(false)
-    expect(document.body.textContent).not.toContain('uamwh_once')
-    expect(host.textContent).toContain('When its webhook is called · Parser · Waits for approval')
+    act(() => document.querySelector<HTMLButtonElement>('button[role="combobox"][aria-label="Repeat"]')!.click())
+    const options = [...document.querySelectorAll('button[role="option"]')].map(item => item.textContent?.trim())
+    expect(options).toContain('Every hour')
+    expect(options.some(option => /webhook/i.test(option ?? ''))).toBe(false)
+    expect(document.querySelector('[aria-label="Accept unsigned requests"]')).toBeNull()
+    expect(document.body.textContent).not.toMatch(/webhook/i)
   })
 
-  it('shows a refused webhook request on its row', async () => {
+  it('shows a saved trigger this build cannot run without running it', async () => {
     send.mockImplementation(async ({ action }: { action: string }) => action === 'getAutomationSchedules'
-      ? { ok: true, data: { schedules: [{ ...schedule, trigger: { kind: 'webhook', allowUnsigned: false }, nextRunMs: 0, lastRunMs: 0, lastResult: '', lastDeliveryMs: Date.UTC(2026, 10, 23, 9, 0), lastDeliveryStatus: 401, lastDeliveryError: 'Invalid webhook signature.' }] } }
+      ? { ok: true, data: { schedules: [{ ...schedule, trigger: { kind: 'webhook', allowUnsigned: false }, nextRunMs: 0, unavailableReason: 'This schedule\'s trigger is not available in this build of UAM, so it does not run. Edit it to choose another trigger.' }] } }
       : { ok: true, data: {} })
     await render('')
-    expect(host.textContent).toContain('refused: Invalid webhook signature.')
-    expect(host.textContent).not.toContain('Next ')
+    expect(host.textContent).toContain('not available in this build of UAM')
+    expect(host.textContent).not.toMatch(/webhook/i)
   })
 
   it('sends to an existing chat picked in Settings and offers only chats that take messages', async () => {
     useAppStore.setState({ sessions: [
       { id: 'chat-1', name: 'Parser fix' }, { id: 'chat-ro', name: 'Imported history', importedReadOnly: true }, { id: 'chat-wait', name: 'Waiting', automationPendingPrompt: 'Go.' },
+      { id: 'chat-token', name: 'Token chat', automationTokenName: 'n8n', automationMaxIterations: 3 },
     ] as unknown as ReturnType<typeof useAppStore.getState>['sessions'] })
     act(() => button('New schedule').click())
     setValue(document.querySelector<HTMLInputElement>('[aria-label="Schedule name"]')!, 'Morning nudge')

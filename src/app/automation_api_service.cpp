@@ -322,9 +322,20 @@ namespace uam
 		return path == kChatsPath || (path.starts_with(kChatsPath) && path.size() > kChatsPath.size() && path[kChatsPath.size()] == '/');
 	}
 
+#if UAM_ENABLE_WEBHOOKS
 	bool AutomationApiService::IsWebhookPath(std::string_view path)
 	{
 		return path.starts_with(kWebhookPathPrefix) && path.size() > kWebhookPathPrefix.size() && path.find('/', kWebhookPathPrefix.size()) == std::string_view::npos;
+	}
+
+	std::optional<AutomationApiResponse> AutomationApiService::WebhookTransportRefusal(std::string_view method, bool has_origin, std::optional<bool> client_launched_by_uam, std::size_t body_bytes)
+	{
+		// Unknown ownership fails closed here: a webhook can run a prompt, so "could not tell" is not "not UAM's".
+		if (client_launched_by_uam.value_or(true)) return Refuse(403, "Automation access refuses programs started by Universal Agent Manager, such as agents and terminals.");
+		if (method != "POST") return Refuse(405, "Webhooks accept POST only.");
+		if (has_origin) return Refuse(403, "Browser requests are not accepted.");
+		if (body_bytes > kMaxWebhookBodyBytes) return Refuse(413, "Request exceeds 64 KiB.");
+		return std::nullopt;
 	}
 
 	std::string AutomationApiService::HmacSha256Hex(std::string_view key, std::string_view message)
@@ -416,6 +427,8 @@ namespace uam
 		filled.append(prompt.substr(std::min(position, prompt.size())));
 		return filled;
 	}
+
+#endif
 
 	bool AutomationApiService::ConstantTimeEquals(std::string_view left, std::string_view right)
 	{
