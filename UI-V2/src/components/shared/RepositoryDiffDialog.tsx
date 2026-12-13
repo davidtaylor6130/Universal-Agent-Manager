@@ -82,7 +82,7 @@ export function RepositoryDiffDialog({
 
   return (
     <Dialog size="xl" zIndex={zIndex} flush label={`Changes in ${file.path}`} closeLabel="Close file changes" onClose={onClose}
-      className="h-[calc(100dvh-1rem)] sm:h-auto sm:max-h-[88vh]" onMouseDown={(event) => event.stopPropagation()}
+      maxHeight="88vh" onMouseDown={(event) => event.stopPropagation()}
       icon={<FileText size={16} />}
       title={<Tooltip label={file.path}><span className="block truncate">{file.path}</span></Tooltip>}
       description={(comparisonLabel || comparisonRef || showFileStats) ? <div className="flex min-w-0 items-center gap-2 text-xs" style={{ color: 'var(--text-3)' }}>

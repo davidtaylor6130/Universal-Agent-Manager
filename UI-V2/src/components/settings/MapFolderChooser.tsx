@@ -127,5 +127,5 @@ export function MapFolderChooser({ hosts, workspaces, folders, preselect, inline
       </header>
       {content}
     </div>
-    : <Dialog size="lg" zIndex={80} flush title={title} label={title} description={description} closeLabel="Close map folders" className="max-h-[85vh]" onClose={onClose}>{content}</Dialog>
+    : <Dialog size="lg" zIndex={80} flush title={title} label={title} description={description} closeLabel="Close map folders" maxHeight="85vh" onClose={onClose}>{content}</Dialog>
 }

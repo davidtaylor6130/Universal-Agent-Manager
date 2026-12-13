@@ -18,7 +18,7 @@ function capturedTime(value: string) {
 const mentionSpelling = (path: string) => path.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '')
 
 function SnapshotDialog({ snapshot, label, onClose }: { snapshot: ContextReference; label: string; onClose: () => void }) {
-  return <Dialog size="xl" zIndex={1100} flush label={`Captured ${label}`} closeLabel="Close captured context" onClose={onClose} className="max-h-[85vh]"
+  return <Dialog size="xl" zIndex={1100} flush label={`Captured ${label}`} closeLabel="Close captured context" onClose={onClose} maxHeight="85vh"
     title={<span className="break-all">{snapshot.sourcePath ?? snapshot.worktreeDirectory ?? snapshot.branchName ?? snapshot.label}</span>}
     description={<details className="text-xs" style={{ color: 'var(--text-2)' }}>
       <summary>Details</summary>

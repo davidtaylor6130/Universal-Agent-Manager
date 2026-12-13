@@ -50,7 +50,7 @@ export function FilePreviewDialog({ chatId, reference, onClose, onBack, onShowCh
   const end = Math.min(lines.length, Math.ceil((viewport.top + viewport.height) / ROW_HEIGHT) + 12)
   const width = useMemo(() => lines.reduce((longest, line) => Math.max(longest, line.length), 40), [lines])
   return <Dialog size="xl" zIndex={zIndex} flush label={`Inspect ${reference.path}`} closeLabel="Close file inspection" onClose={onClose}
-    className="h-[85vh]" onMouseDown={(event) => event.stopPropagation()}
+    height="85vh" onMouseDown={(event) => event.stopPropagation()}
     icon={<FileText size={16} />}
     title={<Tooltip label={file ? `${file.executionHostId} · ${file.workspace}` : reference.path}><span className="block truncate">{file?.path ?? reference.path}</span></Tooltip>}
     headerActions={<>

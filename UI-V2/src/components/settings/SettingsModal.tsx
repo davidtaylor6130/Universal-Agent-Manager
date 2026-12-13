@@ -3335,7 +3335,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
       </ConfirmDialog>
       {SSH_ENABLED && <Presence open={Boolean(remotePreview)}>
         {remotePreview && <Dialog size="md" zIndex={70} settingsOwned label="Remote helper setup" title={`Install helper on ${remotePreview.host.label}?`} closeLabel="Close remote helper setup"
-          description={<>SSH alias: <code>{remotePreview.host.sshAlias}</code></>} onClose={() => setRemotePreview(null)} bodyClassName="gap-4 text-sm text-[color:var(--text-2)]"
+          description={<>SSH alias: <code>{remotePreview.host.sshAlias}</code></>} onClose={() => setRemotePreview(null)} bodyGap="lg" bodyClassName="text-sm text-[color:var(--text-2)]"
           actions={<>
             <Button size="sm" onClick={() => setRemotePreview(null)}>Cancel</Button>
             <Button size="sm" variant="primary" aria-busy={isRemoteHostBusy(remotePreview.host.id) || undefined} disabled={isRemoteHostBusy(remotePreview.host.id) || Boolean(remoteDirectoryValidation)} onClick={() => void installRemoteHost()}>Connect and install</Button>
