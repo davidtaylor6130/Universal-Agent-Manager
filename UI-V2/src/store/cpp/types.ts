@@ -1143,7 +1143,23 @@ export interface VcsUpdateResult {
 }
 
 /** One merge step the commit panel asks native for. */
-export type VcsMergeBridgeRequest = { branch: string } | { abort: true } | { commit: true; message: string }
+export type VcsMergeBridgeRequest =
+  | { branch: string }
+  | { branch: string; preview: true }
+  | { branch: string; revision: string }
+  | { sources: true }
+  | { abort: true; added?: string[] }
+  | { commit: true; message: string }
+
+/** SVN: a path the working copy can merge from: its origin (sync), or a branch copied from this main line (reintegrate). */
+export interface VcsMergeSource {
+  path: string
+  reintegrate: boolean
+  /** Revisions merge tracking still has to merge from it. */
+  eligible: number
+  /** Why it cannot be merged now; empty when it can. */
+  blocked: string
+}
 
 /** A branch merge into the chat's current branch, or aborting the merge in progress. */
 export interface VcsMergeResult {
@@ -1151,10 +1167,17 @@ export interface VcsMergeResult {
   /** The merge stopped with conflicts; the workspace stays mid-merge until they are resolved and committed, or the merge is aborted. */
   conflicts: boolean
   conflictedFiles: string[]
-  /** The merge commit after a clean merge. */
+  /** The merge commit after a clean merge or a committed one; for an SVN preview, the repository revision it pinned. */
   revision: string
   output: string
   error: string
+  /** SVN sources: the working copy's repository path and what it can merge from. */
+  target?: string
+  sources?: VcsMergeSource[]
+  /** SVN preview: what the merge would do, one row per path with svn's action letter. */
+  previewed?: { action: string; path: string }[]
+  /** SVN merge: paths the merge added, which Abort merge may delete. */
+  added?: string[]
 }
 
 /** How `svn resolve` settles a conflicted path: keep the file as it is now, take the repository's version or keep the local one. */

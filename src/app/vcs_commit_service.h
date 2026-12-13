@@ -53,7 +53,8 @@ namespace uam
 		std::string error;
 		/// The chat comparison has no usable baseline: Retry cannot help, unlike any other read failure in `error`.
 		bool baseline_unavailable = false;
-		/// Git: a merge is in progress (MERGE_HEAD exists), even once every conflict is staged, until it is committed or aborted.
+		/// A merge is waiting to be committed or aborted. Git: MERGE_HEAD exists, even once every conflict is staged.
+		/// SVN: the working copy's root has an uncommitted `svn:mergeinfo` change.
 		bool merge_in_progress = false;
 		/// SVN: unversioned files svn left beside a conflict (`.mine`, `.rN`, `.prej`), in status spelling. They are left
 		/// out of `changed_files` and a commit refuses them.
@@ -178,21 +179,42 @@ namespace uam
 		std::string error;
 	};
 
+	/// <summary>A path the working copy can merge from (SVN): its origin (a sync merge), or a branch copied from this main
+	/// line (a reintegrate merge).</summary>
+	struct VcsMergeSource
+	{
+		/// Repository path, such as `/trunk` or `/branches/feature-x`.
+		std::string path;
+		bool reintegrate = false;
+		/// Revisions merge tracking still has to merge from it.
+		std::size_t eligible = 0;
+		/// Why it cannot be merged now; empty when it can.
+		std::string blocked;
+	};
+
 	/// <summary>One branch merge operation in the chat's workspace.</summary>
 	struct VcsMergeRequest
 	{
 		enum class Kind
 		{
-			/// Merge `branch` into the current branch.
+			/// Merge `branch` into the current branch. SVN also needs `revision` from a Preview of the same source.
 			Merge,
-			/// Abandon the merge in progress.
+			/// Abandon the merge in progress. SVN deletes only `added` (paths the merge reported adding) and reverts the rest.
 			Abort,
 			/// Commit the merge in progress as a whole, with `message` or the system's own merge message when empty.
 			Commit,
+			/// SVN: list what the working copy can merge from.
+			Sources,
+			/// SVN: dry run of merging `branch`, pinning the repository revision a following Merge uses.
+			Preview,
 		};
 		Kind kind = Kind::Merge;
 		std::string branch;
 		std::string message;
+		std::string revision;
+		std::vector<std::string> added;
+		/// SVN: the saved repository layouts, to recognise main lines, branches and tags.
+		std::vector<SvnRepositoryLayout> layouts;
 	};
 
 	struct VcsMergeResult
@@ -202,8 +224,15 @@ namespace uam
 		bool conflicts = false;
 		/// Workspace-relative paths left conflicted, when `conflicts` is set.
 		std::vector<std::string> conflicted_files;
-		/// The merge commit after a clean merge or a committed one.
+		/// The merge commit after a clean merge or a committed one; for an SVN Preview, the pinned repository revision.
 		std::string revision;
+		/// SVN Sources: the working copy's repository path and what it can merge from.
+		std::string target;
+		std::vector<VcsMergeSource> sources;
+		/// SVN Preview: what the merge would do, one row per path with svn's action letter.
+		std::vector<VcsHistoryPath> previewed;
+		/// SVN Merge: paths the merge added, which Abort may delete.
+		std::vector<std::string> added;
 		std::string output;
 		std::string error;
 	};

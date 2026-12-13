@@ -1730,6 +1730,16 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
         revision: stringOr(data.revision),
         output: stringOr(data.output),
         error: '',
+        target: stringOr(data.target),
+        sources: Array.isArray(data.sources)
+          ? data.sources.flatMap((source) => isRecord(source) && typeof source.path === 'string' && source.path
+            ? [{ path: source.path, reintegrate: source.reintegrate === true, eligible: typeof source.eligible === 'number' ? source.eligible : 0, blocked: stringOr(source.blocked) }]
+            : [])
+          : [],
+        previewed: Array.isArray(data.previewed)
+          ? data.previewed.flatMap((row) => isRecord(row) && typeof row.path === 'string' ? [{ action: stringOr(row.action), path: row.path }] : [])
+          : [],
+        added: Array.isArray(data.added) ? data.added.filter((path): path is string => typeof path === 'string' && path.length > 0) : [],
       }
     },
 

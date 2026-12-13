@@ -7788,7 +7788,7 @@ describe('useAppStore Gemini CLI slice', () => {
 
     const merged = await useAppStore.getState().mergeVcsBranch('chat-1', 'git', { branch: 'feature' })
     expect(requests.at(-1)).toEqual({ action: 'mergeVcsBranch', payload: { chatId: 'chat-1', vcsType: 'git', branch: 'feature' } })
-    expect(merged).toEqual({ ok: true, conflicts: true, conflictedFiles: ['a.txt'], revision: '', output: 'CONFLICT (content)', error: '' })
+    expect(merged).toMatchObject({ ok: true, conflicts: true, conflictedFiles: ['a.txt'], revision: '', output: 'CONFLICT (content)', error: '' })
 
     const aborted = await useAppStore.getState().mergeVcsBranch('chat-1', 'git', { abort: true })
     expect(requests.at(-1)).toEqual({ action: 'mergeVcsBranch', payload: { chatId: 'chat-1', vcsType: 'git', abort: true } })
@@ -7796,6 +7796,25 @@ describe('useAppStore Gemini CLI slice', () => {
 
     await useAppStore.getState().mergeVcsBranch('chat-1', 'git', { commit: true, message: 'Merge feature' })
     expect(requests.at(-1)).toEqual({ action: 'mergeVcsBranch', payload: { chatId: 'chat-1', vcsType: 'git', commit: true, message: 'Merge feature' } })
+  })
+
+  it('reads SVN merge sources, preview rows and added paths, dropping malformed entries', async () => {
+    const testWindow = ensureTestWindow()
+    testWindow.cefQuery = vi.fn(({ onSuccess }) => {
+      onSuccess?.(JSON.stringify({
+        ok: true, conflicts: false, conflictedFiles: [], revision: '42', output: '', target: '/branches/x',
+        sources: [{ path: '/trunk', reintegrate: false, eligible: 3, blocked: '' }, { path: '', eligible: 1 }, 'bad'],
+        previewed: [{ action: 'A', path: 'n.txt' }, { action: 'U' }],
+        added: ['n.txt', 4, ''],
+      }))
+    }) as TestWindow['cefQuery']
+    const preview = await useAppStore.getState().mergeVcsBranch('chat-1', 'svn', { branch: '/trunk', preview: true })
+    expect(preview).toMatchObject({
+      ok: true, revision: '42', target: '/branches/x',
+      sources: [{ path: '/trunk', reintegrate: false, eligible: 3, blocked: '' }],
+      previewed: [{ action: 'A', path: 'n.txt' }],
+      added: ['n.txt'],
+    })
   })
 
   it('rejects failed VCS file diff responses instead of rendering the error as a diff', async () => {

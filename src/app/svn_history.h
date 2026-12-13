@@ -59,6 +59,10 @@ namespace uam::svn_history
 
 	inline constexpr std::size_t kMaxBehindRevisions = 5000;
 
+	/// <summary>One step of merging into the working copy (sync from its origin, or reintegrate a branch into a main line),
+	/// as approved in docs/reference/svn-merge-design.md: Sources, Preview (a pinned dry run), Merge, Abort and Commit.</summary>
+	VcsMergeResult Merge(const VcsCommandRunner& svn, const VcsMergeRequest& request);
+
 	/// <summary>Relates the working copy's branch or tag to the path it was copied from, for the history graph. Reads committed state at HEAD only.</summary>
 	VcsOriginReply Origin(const VcsCommandRunner& svn, const VcsOriginRequest& request);
 } // namespace uam::svn_history

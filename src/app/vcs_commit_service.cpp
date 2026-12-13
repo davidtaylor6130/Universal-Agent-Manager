@@ -1476,6 +1476,10 @@ namespace uam
 				status.warning = "SVN could not read its conflict details (" + leftover_error + "), so new files cannot be committed until the conflicts are resolved.";
 			}
 			std::erase_if(status.changed_files, [&](const VcsChangedFile& file) { return std::ranges::find(status.conflict_leftovers, file.path) != status.conflict_leftovers.end(); });
+			// An uncommitted merge always changes the root's svn:mergeinfo; only then is the property diff read.
+			if (std::ranges::any_of(status.changed_files, [](const VcsChangedFile& file) { return file.path == "." && file.status.size() > 1 && file.status[1] == 'M'; }) &&
+			    SvnOutput(svn, {"diff", "--internal-diff", "--properties-only", "--depth", "empty", "--non-interactive", "--", "."}, &output, error, nullptr, SvnLog::Quiet))
+				status.merge_in_progress = output.find("svn:mergeinfo") != std::string::npos;
 			if (include_line_stats) ApplySvnLineStats(svn, status.changed_files);
 			return true;
 		}
@@ -2364,6 +2368,7 @@ namespace uam
 			std::string RevisionDiff(const VcsCommandRunner& run, const std::string& revision, const std::string& path, std::string& error) const override { return svn_history::RevisionDiff(run, revision, path, error); }
 			VcsUpdateResult Update(const VcsCommandRunner& run) const override { return svn_history::Update(run); }
 			std::string Resolve(const VcsCommandRunner& run, const std::string& path, const std::string& accept, std::string& output) const override { return svn_history::Resolve(run, path, accept, output); }
+			VcsMergeResult Merge(const VcsCommandRunner& run, const VcsMergeRequest& request) const override { return svn_history::Merge(run, request); }
 			VcsOriginReply Origin(const VcsCommandRunner& run, const VcsOriginRequest& request) const override { return svn_history::Origin(run, request); }
 
 			bool RemoteCommit(RemoteVcsContext& context, std::string cwd, const std::string& message, std::vector<std::string> selected_files, const VcsCommitStatus& status, ProcessExecutionResult& committed, std::string& error) const override
@@ -2599,13 +2604,20 @@ namespace uam
 				// A local snapshot's copy has no SVN metadata: history and update read and update the source working copy.
 				const std::optional<LocalSnapshotSource> snapshot = FindLocalSnapshotSource(app, chat);
 				const std::filesystem::path workspace = snapshot && snapshot->svn ? snapshot->directory : uam::paths::ResolveWorkspaceRootPath(app, chat);
-				return operation([&](const std::vector<std::string>& args, const int timeout_ms) { return RunSvn(workspace, args, timeout_ms, stop); });
+				// A first argument of `svnversion` runs that tool instead, for the working copy's revision range and flags.
+				return operation([&](const std::vector<std::string>& args, const int timeout_ms)
+				{
+					if (!args.empty() && args.front() == "svnversion") return RunSvnVersion(workspace, {args.begin() + 1, args.end()}, timeout_ms, stop);
+					return RunSvn(workspace, args, timeout_ms, stop);
+				});
 			}
 			RemoteVcsContext context(app, chat);
 			return operation([&](const std::vector<std::string>& args, const int timeout_ms)
 			{
+				const bool version = !args.empty() && args.front() == "svnversion";
 				std::vector<std::string> argv = {"svn"};
-				argv.insert(argv.end(), args.begin(), args.end());
+				if (version) argv.front() = "svnversion";
+				argv.insert(argv.end(), args.begin() + (version ? 1 : 0), args.end());
 				ProcessExecutionResult result = context.Run(context.WorkspaceDirectory(), argv, uam::vcs::SvnEnvironment(context.Platform()), {}, timeout_ms, stop);
 				result.canceled = result.canceled || stop.stop_requested();
 				return result;
@@ -2705,6 +2717,12 @@ namespace uam
 		VcsMergeResult gated;
 		gated.error = MergeGateError(provider, app, chat);
 		if (!gated.error.empty()) return gated;
+		if (type == VcsType::Svn)
+		{
+			VcsMergeRequest located = request;
+			located.layouts = app.settings.svn_repository_layouts;
+			return WithWorkspaceRunner(app, chat, stop, [&](const VcsCommandRunner& run) { return provider.Merge(run, located); });
+		}
 		return WithGitWorkspaceRunner(app, chat, stop, [&](const VcsCommandRunner& run) { return provider.Merge(run, request); });
 	}
 

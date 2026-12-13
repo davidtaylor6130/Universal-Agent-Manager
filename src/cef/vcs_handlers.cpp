@@ -1346,10 +1346,13 @@ void UamQueryHandler::HandleMergeVcsBranch(CefRefPtr<CefBrowser> browser, const 
 	const uam::VcsType type = uam::VcsTypeFromString(payload.value("vcsType", "git"));
 	if (const std::string refusal = uam::VcsMergeRefusal(m_app, *chat, type); !refusal.empty()) { cb->Failure(409, refusal); return; }
 	uam::VcsMergeRequest request;
-	request.kind = payload.value("abort", false) ? uam::VcsMergeRequest::Kind::Abort : payload.value("commit", false) ? uam::VcsMergeRequest::Kind::Commit : uam::VcsMergeRequest::Kind::Merge;
+	using Kind = uam::VcsMergeRequest::Kind;
+	request.kind = payload.value("abort", false) ? Kind::Abort : payload.value("commit", false) ? Kind::Commit : payload.value("sources", false) ? Kind::Sources : payload.value("preview", false) ? Kind::Preview : Kind::Merge;
 	request.branch = payload.value("branch", "");
 	request.message = payload.value("message", "");
-	const std::string_view step = request.kind == uam::VcsMergeRequest::Kind::Abort ? "aborting a merge" : request.kind == uam::VcsMergeRequest::Kind::Commit ? "committing a merge" : "merging";
+	request.revision = payload.value("revision", "");
+	request.added = uam::nlohmann_json::TrimmedStringArrayField(payload, "added");
+	const std::string_view step = request.kind == Kind::Abort ? "aborting a merge" : request.kind == Kind::Commit ? "committing a merge" : request.kind == Kind::Merge ? "merging" : "previewing a merge";
 	// The stop is always registered so quitting ends git; a merge without a request id gets its own key.
 	std::string request_id = payload.value("requestId", "");
 	if (request_id.empty()) request_id = "merge:" + chat->id;
@@ -1378,10 +1381,20 @@ void UamQueryHandler::HandleMergeVcsBranch(CefRefPtr<CefBrowser> browser, const 
 		                 uam::AppState snapshot = BuildReadOnlyAppSnapshot(std::move(snapshot_inputs));
 		                 const uam::VcsMergeResult result = uam::VcsCommitService().RunMerge(snapshot, chat, type, request, stop->get_token());
 		                 // Outcome only: branch names, messages and conflicted paths stay out of the log.
-		                 const char* name = request.kind == uam::VcsMergeRequest::Kind::Abort ? "Merge abort" : request.kind == uam::VcsMergeRequest::Kind::Commit ? "Merge commit" : "Merge";
-		                 uam::diagnostics::Write(std::string("[vcs] ") + name + (!result.ok ? " failed." : result.conflicts ? " stopped with " + std::to_string(result.conflicted_files.size()) + " conflicted file(s)." : " finished."));
+		                 using Kind = uam::VcsMergeRequest::Kind;
+		                 const char* name = request.kind == Kind::Abort ? "Merge abort" : request.kind == Kind::Commit ? "Merge commit" : request.kind == Kind::Preview ? "Merge preview" : request.kind == Kind::Sources ? "Merge sources" : "Merge";
+		                 // Listing sources is a read the dialog repeats; only the steps that change or preview the working copy are logged.
+		                 if (request.kind != Kind::Sources)
+			                 uam::diagnostics::Write(std::string("[vcs] ") + name + (!result.ok ? " failed." : result.conflicts ? " found conflicts in " + std::to_string(result.conflicted_files.size()) + " file(s)."
+			                     : request.kind == Kind::Preview ? " finished (" + std::to_string(result.previewed.size()) + " paths)." : " finished."));
 		                 if (!result.ok) return AsyncFailure(400, FailureDetailOrFallback(result.error, "The merge step failed."));
-		                 return AsyncSuccess(WithOptionalRequestId(nlohmann::json{{"ok", true}, {"conflicts", result.conflicts}, {"conflictedFiles", result.conflicted_files}, {"revision", result.revision}, {"output", result.output}}, request_id));
+		                 nlohmann::json sources = nlohmann::json::array();
+		                 for (const uam::VcsMergeSource& source : result.sources)
+			                 sources.push_back({{"path", source.path}, {"reintegrate", source.reintegrate}, {"eligible", source.eligible}, {"blocked", source.blocked}});
+		                 nlohmann::json previewed = nlohmann::json::array();
+		                 for (const uam::VcsHistoryPath& row : result.previewed) previewed.push_back({{"action", row.action}, {"path", row.path}});
+		                 return AsyncSuccess(WithOptionalRequestId(nlohmann::json{{"ok", true}, {"conflicts", result.conflicts}, {"conflictedFiles", result.conflicted_files}, {"revision", result.revision}, {"output", result.output},
+		                     {"target", result.target}, {"sources", std::move(sources)}, {"previewed", std::move(previewed)}, {"added", result.added}}, request_id));
 	                 },
 	                 [this, browser, fenced, request_id, stop](AsyncCefResult& result)
 	                 {
