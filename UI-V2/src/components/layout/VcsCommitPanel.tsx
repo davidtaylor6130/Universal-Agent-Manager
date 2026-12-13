@@ -346,7 +346,8 @@ export function VcsCommitPanel() {
   const mixedRevision = status.activeVcsType === 'svn' && /^\d+:\d+$/.test(status.branchOrRevision)
   const shownRevision = status.activeVcsType === 'svn' && /^\d/.test(status.branchOrRevision) ? `r${status.branchOrRevision}` : status.branchOrRevision
   const resolveAvailable = systemEnabled && capabilities.includes('resolve')
-  const mergeAvailable = systemEnabled && capabilities.includes('merge')
+  // A local snapshot's hidden copy has no branches of its source to merge; native refuses it too.
+  const mergeAvailable = systemEnabled && !snapshot && capabilities.includes('merge')
   // A merge that stopped on conflicts leaves unmerged rows until they are resolved and committed, or the merge is aborted.
   const mergeConflicted = mergeAvailable && status.activeVcsType === 'git' && status.changedFiles.some((file) => GIT_UNMERGED.has(file.status.trim()))
   const currentBranch = status.activeVcsType === 'git' ? status.branchOrRevision : ''
