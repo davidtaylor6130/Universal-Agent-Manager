@@ -144,7 +144,10 @@ namespace
 			data = {{"openCodeList", nlohmann::json::array({{{"id", "ses_empty"}, {"title", "Empty"}, {"directory", app.folders.front().directory}, {"created", 1}, {"updated", 2}}})},
 			    {"openCodeExport", {{"info", {{"id", "ses_empty"}, {"directory", app.folders.front().directory}}}, {"messages", nlohmann::json::array()}}},
 			    {"codexList", nlohmann::json::array({{{"id", codex_id}, {"preview", "Empty"}, {"cwd", app.folders.front().directory}, {"createdAt", 1}, {"updatedAt", 2}}})},
-			    {"codexRead", {{"thread", {{"id", codex_id}, {"cwd", app.folders.front().directory}, {"turns", nlohmann::json::array()}}}}}};
+			    {"codexRead", {{"thread", {{"id", codex_id}, {"cwd", app.folders.front().directory}, {"turns", nlohmann::json::array()}}}}},
+			    // The fixture's /srv workspace is not a path the real helper code accepts on every test platform, so
+			    // these fixtures stand for a helper without the journal session listing; RemoteJournalFixture turns it on.
+			    {"legacyHelper", true}};
 			Write();
 		}
 		void Write() { UAM_ASSERT(uam::io::WriteTextFile(response, data.dump())); }
@@ -637,6 +640,7 @@ namespace
 			app.folders.front().directory = workspace;
 			data["openCodeList"] = nlohmann::json::array();
 			data["codexList"] = nlohmann::json::array();
+			data["legacyHelper"] = false;
 			Write();
 		}
 
@@ -888,7 +892,10 @@ UAM_TEST(RemoteNestedOpenCodeChildImported)
 	UAM_ASSERT_EQ(discovery.chats.size(), std::size_t{3});
 	const auto grandchild = std::ranges::find(discovery.chats, "ses_grandchild", &ChatSession::native_session_id);
 	UAM_ASSERT(grandchild != discovery.chats.end() && grandchild->native_parent_session_id == "ses_child");
-	std::ranges::stable_partition(discovery.chats, [](const ChatSession& chat) { return !chat.native_parent_session_id.empty(); });
+	// The import takes histories from the back: root, then child, then grandchild, as the startup queue orders them.
+	std::ranges::reverse(discovery.chats);
+	UAM_ASSERT_EQ(discovery.chats.back().native_session_id, std::string("ses_parent"));
+	UAM_ASSERT_EQ(discovery.chats.front().native_session_id, std::string("ses_grandchild"));
 	discovery.expected_hosts.emplace(fixture.app.settings.execution_hosts.front().id, fixture.app.settings.execution_hosts.front());
 	ChatHistorySyncService::ImportResult result;
 	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);

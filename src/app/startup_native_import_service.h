@@ -92,7 +92,7 @@ namespace uam
 		std::optional<std::size_t> open_code_remaining;
 		std::string open_code_list_fingerprint;
 		std::vector<StartupNativeImportRemoteScope> remote_scopes;
-		/// Saved chats' import keys and the data root, copied on the app thread when the scan launches. The worker adds
+		/// Saved chats' import keys and the data root, made on the scan worker from the planning snapshot. The worker adds
 		/// the deletion and decline records and sets known_native_keys, so a scan skips reading histories UAM holds.
 		std::shared_ptr<const std::unordered_set<std::string>> saved_native_keys;
 		std::filesystem::path data_root;

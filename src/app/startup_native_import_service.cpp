@@ -450,13 +450,14 @@ namespace uam
 
 	std::future<StartupNativeImportService::ScanOutcome> StartupNativeImportService::LaunchScan(const AppState& app, StartupNativeImportScanRequest request)
 	{
-		request.saved_native_keys = std::make_shared<const std::unordered_set<std::string>>(ChatHistorySyncService::SavedNativeImportKeys(app));
-		request.data_root = app.data_root;
 		auto snapshot = std::make_shared<const StartupNativeImportPlanningSnapshot>(CapturePlanningSnapshot(app));
-		return std::async(std::launch::async, [scanner = m_scanner, request = std::move(request), stop = m_stop.get_token(), snapshot = std::move(snapshot)]()
+		return std::async(std::launch::async, [scanner = m_scanner, request = std::move(request), stop = m_stop.get_token(), snapshot = std::move(snapshot)]() mutable
 		{
 			uam::platform::LowerCurrentThreadToBackgroundPriority();
 			const uam::platform::ScopedChildProcessClass background_children(uam::platform::ChildProcessClass::Background);
+			// Import keys resolve workspace paths, so they are made here from the planning snapshot, never on the app thread.
+			request.saved_native_keys = std::make_shared<const std::unordered_set<std::string>>(ChatHistorySyncService::SavedNativeImportKeys(snapshot->app));
+			request.data_root = snapshot->app.data_root;
 			ScanOutcome outcome;
 			outcome.discovery = scanner(request, stop);
 			// Filtering, owner resolution, identity keys and workspace planning all probe the file system; keep them here.
