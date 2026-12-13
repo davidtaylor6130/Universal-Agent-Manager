@@ -1681,7 +1681,8 @@ namespace uam
 		std::shared_ptr<html_view::RenderChecker> html_view_render_checker;
 		/// The desktop's account allowance cache, read by the usage_report tool without starting a read. Empty outside the desktop app.
 		std::weak_ptr<usage::AccountAllowanceService> account_allowances;
-		/// A chat_create whose first prompt is sent after control requests finish; its reply and audit wait for that send.
+		/// A chat_create (or handoff) whose first prompt, or an approved chat_message whose note, is sent after control
+		/// requests finish; its reply and audit wait for that send.
 		struct UamChatCreateLaunch
 		{
 			std::string chat_id, task, request_id, capability_id;
@@ -1689,6 +1690,8 @@ namespace uam
 			// Audit owner captured at creation; the capability may be gone when the send settles.
 			std::string root_chat_id, provider_id, agent_id, agent_run_id;
 			nlohmann::json result;
+			/// chat_create, handoff or chat_message; chat_message targets an existing chat that a failed send never removes.
+			std::string method = "chat_create";
 		};
 		std::vector<UamChatCreateLaunch> uam_chat_create_launches;
 		std::deque<std::shared_ptr<UamAgentWait>> uam_wait_retirements;

@@ -5,6 +5,7 @@
 #include <condition_variable>
 #include <mutex>
 #include "app/uam_control_service.h"
+#include "app/uam_control_chat_messages.h"
 
 #include "app/pr_watch_service.h"
 #include "app/timer_service.h"
@@ -424,7 +425,8 @@ namespace uam
 		/// Requests that show a card and wait for the user: they are answered, declined or cancelled, never timed out.
 		bool IsCardMethod(std::string_view method)
 		{
-			return method == "user_question" || method == "goal_create" || method == "chat_create" || method == "computer_use_request" || method == "secret_request";
+			return method == "user_question" || method == "goal_create" || method == "chat_create" || method == "computer_use_request" || method == "secret_request" ||
+			    uam_control_chat_messages::IsCrossChatMethod(method);
 		}
 
 		/// Read-only tools whose work (a git or svn command, memory files) runs off the app thread.
@@ -483,6 +485,7 @@ namespace uam
 				return HasOnlyStringArguments(arguments, {"objective", "idempotencyKey"});
 			if (method == "chat_create")
 				return HasOnlyStringArguments(arguments, {"task"}, {"providerId", "modelId", "title"});
+			if (uam_control_chat_messages::IsCrossChatMethod(method)) return uam_control_chat_messages::ValidArguments(method, arguments);
 			if (method == "pr_watch" || method == "pr_unwatch")
 			{
 				// Either {url} or {repository, number}; the reference itself is parsed by the tool.
@@ -540,7 +543,8 @@ namespace uam
 
 		bool IsMutation(std::string_view method)
 		{
-			return method == "agent_delegate" || method == "agent_cancel" || method == "goal_create" || method == "chat_create";
+			return method == "agent_delegate" || method == "agent_cancel" || method == "goal_create" || method == "chat_create" ||
+			    uam_control_chat_messages::IsCrossChatMethod(method);
 		}
 
 		/// <summary>Whether the capability's session runs an agent with command limits (an unknown session counts as limited).</summary>
@@ -866,7 +870,7 @@ namespace uam
 
 		bool HasGenericToolApproval(const UamControlCapability::PendingApproval& pending)
 		{
-			return pending.rule_hold || pending.method == "agent_cancel";
+			return pending.rule_hold || pending.method == "agent_cancel" || uam_control_chat_messages::IsCrossChatMethod(pending.method);
 		}
 
 		std::string_view ApprovalChatId(const UamControlCapability& capability)
@@ -1575,10 +1579,11 @@ namespace uam
 
 		bool ChatCreateLaunchPending(const AppState& app, std::string_view chat_id)
 		{
-			return std::ranges::any_of(app.uam_chat_create_launches, [&](const auto& launch) { return launch.chat_id == chat_id; });
+			return std::ranges::any_of(app.uam_chat_create_launches, [&](const auto& launch) { return launch.chat_id == chat_id && launch.method != "chat_message"; });
 		}
 
-		ToolResult ChatCreate(AppState& app, UamControlCapability& capability, std::string_view request_id, const nlohmann::json& arguments)
+		ToolResult ChatCreate(AppState& app, UamControlCapability& capability, std::string_view request_id, const nlohmann::json& arguments,
+		                      std::string_view method = "chat_create")
 		{
 			const ChatSession* caller = ChatDomainService().FindChatById(app, capability.chat_id);
 			if (std::string refusal = ChatCreateRefusal(app, capability, caller); !refusal.empty()) return {.error = std::move(refusal)};
@@ -1673,7 +1678,7 @@ namespace uam
 			app.uam_chat_create_launches.push_back({.chat_id = chat.id, .task = first_prompt, .request_id = std::string(request_id),
 			    .capability_id = capability.id, .directory = capability.directory, .root_chat_id = capability.chat_id,
 			    .provider_id = capability.provider_id, .agent_id = capability.agent_id, .agent_run_id = capability.agent_run_id,
-			    .result = std::move(result)});
+			    .result = std::move(result), .method = std::string(method)});
 			app.chats.push_back(std::move(chat)); // Invalidates caller.
 			++capability.chat_create_turn_count;
 			// The reply and audit wait until the first prompt has been sent or refused.
@@ -1689,7 +1694,15 @@ namespace uam
 				std::string error;
 				const bool sent = ChatDomainService().FindChatById(app, launch.chat_id) != nullptr && send(app, launch.chat_id, launch.task, &error);
 				ToolResult result;
-				if (sent)
+				if (launch.method == "chat_message")
+				{
+					// An existing chat: a refused send leaves it exactly as it was.
+					if (sent) result = {.ok = true, .result = launch.result, .reason = "Queued one approved message in another chat."};
+					else result.error = "The message was not delivered to chat " + launch.chat_id + ": " +
+					    uam::strings::SafeLine(uam::strings::NonEmptyOrFallback(error, std::string("The chat is no longer available.")), 240, true);
+					uam::diagnostics::Write("UAM chat_message: from chat " + launch.root_chat_id + " to " + launch.chat_id + (sent ? " queued." : " not delivered."));
+				}
+				else if (sent)
 				{
 					result = {.ok = true, .result = launch.result, .reason = "Started one top-level chat."};
 					uam::diagnostics::Write("UAM chat_create: started chat " + launch.chat_id + " for " + launch.root_chat_id +
@@ -1723,8 +1736,8 @@ namespace uam
 				owner.provider_id = launch.provider_id;
 				owner.agent_id = launch.agent_id;
 				owner.agent_run_id = launch.agent_run_id;
-				if (!AppendAuditAndSave(app, owner, launch.request_id, "chat_create", result))
-					uam::diagnostics::Write("UAM chat_create: audit for chat " + launch.chat_id + " could not be saved.");
+				if (!AppendAuditAndSave(app, owner, launch.request_id, launch.method, result))
+					uam::diagnostics::Write("UAM " + launch.method + ": audit for chat " + launch.chat_id + " could not be saved.");
 				(void)WriteResponse(launch.directory, launch.request_id, result.ok
 				    ? nlohmann::json{{"ok", true}, {"result", result.result}} : nlohmann::json{{"ok", false}, {"error", result.error}});
 			}
@@ -1839,6 +1852,43 @@ namespace uam
 				if (std::string refusal = AutomationApiService::StartedChatRefusal(app, *caller); !refusal.empty()) return {.error = std::move(refusal)};
 			return QueueApprovalAfterRules(app, capability, {.request_id = std::string(request_id), .method = "chat_create",
 			                                     .chat_create_arguments = arguments}, review);
+		}
+
+		/// <summary>Why chat_message or handoff cannot be asked for or run; checked before the card and again after Allow.</summary>
+		std::string CrossChatRefusal(const AppState& app, const UamControlCapability& capability, std::string_view method, const nlohmann::json& arguments)
+		{
+			const ChatSession* caller = ChatDomainService().FindChatById(app, capability.chat_id);
+			if (method == "handoff")
+			{
+				// The ordinary chat_create path: its ceilings, limits and automation token checks.
+				if (std::string refusal = ChatCreateRefusal(app, capability, caller); !refusal.empty()) return refusal;
+				const nlohmann::json create = uam_control_chat_messages::HandoffChatCreateArguments(arguments);
+				if (std::string invalid = ChatCreateArgumentError(create); !invalid.empty()) return invalid;
+				if (ExistingChatCreate(app, *caller, ChatCreateKey(*caller, create)) == nullptr)
+					return AutomationApiService::StartedChatRefusal(app, *caller);
+				return {};
+			}
+			if (!ControlEnabled(caller, capability, true)) return "UAM Control is disabled or the owning chat is unavailable.";
+			if (!capability.agent_run_id.empty()) return "Managed subagents cannot message other chats.";
+			if (GoalReviewer(app, capability) || ReadOnlyAgent(app, capability)) return "This UAM agent has read-only access. Mutation tools are unavailable.";
+			if (uam::approval_modes::AppApprovalModeOrEmpty(caller->approval_mode) == uam::approval_modes::kPlanApprovalMode)
+				return "Chats cannot message other chats in Plan mode.";
+			if (std::string refusal = uam_control_chat_messages::CallerRefusal(*caller); !refusal.empty()) return refusal;
+			return uam_control_chat_messages::TargetRefusal(app, *caller, arguments.value("chatId", ""));
+		}
+
+		/// <summary>chat_message after the user's Allow: queues the note in the target like a user message. Only text
+		/// travels; the target keeps its own approval mode, permissions and agent.</summary>
+		ToolResult ChatMessage(AppState& app, UamControlCapability& capability, std::string_view request_id, const nlohmann::json& arguments)
+		{
+			if (std::string refusal = CrossChatRefusal(app, capability, "chat_message", arguments); !refusal.empty()) return {.error = std::move(refusal)};
+			const ChatSession* caller = ChatDomainService().FindChatById(app, capability.chat_id);
+			const std::string target = uam::strings::Trim(arguments.value("chatId", ""));
+			app.uam_chat_create_launches.push_back({.chat_id = target, .task = uam_control_chat_messages::NoteText(*caller, arguments.value("text", "")),
+			    .request_id = std::string(request_id), .capability_id = capability.id, .directory = capability.directory, .root_chat_id = capability.chat_id,
+			    .provider_id = capability.provider_id, .agent_id = capability.agent_id, .agent_run_id = capability.agent_run_id,
+			    .result = {{"chatId", target}, {"status", "queued"}}, .method = "chat_message"});
+			return {.ok = true, .deferred = true};
 		}
 
 		/// Capture only the original user message owned by this active structured turn.
@@ -2655,10 +2705,17 @@ namespace uam
 			const ChatSession* caller = method == "agent_cancel" ? ChatDomainService().FindChatById(app, capability->session_chat_id) : nullptr;
 			const bool cancel_requires_approval = method == "agent_cancel" && (caller == nullptr ||
 			    uam::command_safety::ParseTier(caller->command_safety_tier) != uam::command_safety::Tier::Yolo);
-			if (cancel_requires_approval || (rule_hold && RuleHoldableMethod(method)))
+			// Cross-chat tools always ask the user, YOLO included; the card never widens the receiving chat's permissions.
+			const bool cross_chat = uam_control_chat_messages::IsCrossChatMethod(method);
+			if (cancel_requires_approval || cross_chat || (rule_hold && RuleHoldableMethod(method)))
 			{
 				std::string cancellation_question;
-				if (method == "agent_cancel")
+				if (cross_chat)
+				{
+					if (std::string refusal = CrossChatRefusal(app, *capability, method, arguments); !refusal.empty()) return reject(std::move(refusal));
+					cancellation_question = uam_control_chat_messages::CardQuestion(app, *ChatDomainService().FindChatById(app, capability->chat_id), method, arguments);
+				}
+				else if (method == "agent_cancel")
 				{
 					const AgentRun* run = FindRun(app, arguments.at("runId").get_ref<const std::string&>());
 					if (!run || !IsOwnedDescendant(app, *capability, *run))
@@ -2736,6 +2793,11 @@ namespace uam
 			                            ? UserQuestionRequest(app, *capability, request_id, arguments, now_epoch_ms)
 			                        : method == "secret_request"
 			                            ? SecretRequest(app, *capability, request_id, arguments)
+			                        // Reached only after the user's Allow on the cross-chat card.
+			                        : method == "chat_message"
+			                            ? ChatMessage(app, *capability, request_id, arguments)
+			                        : method == "handoff"
+			                            ? ChatCreate(app, *capability, request_id, uam_control_chat_messages::HandoffChatCreateArguments(arguments), method)
 			                        : needs_approval
 			                            ? (method == "goal_create" ? GoalCreateRequest(app, *capability, request_id, arguments, review)
 			                                                       : ChatCreateRequest(app, *capability, request_id, arguments, review))
@@ -2744,7 +2806,8 @@ namespace uam
 			                            : ExecuteTool(app, *capability, request_id, method, arguments);
 			if (result.deferred) return method == "agent_wait" ? nlohmann::json{{"pendingAgentWait", true}} :
 			    IsBackgroundReadMethod(method) ? nlohmann::json{{"pendingBackgroundRead", true}} :
-			    method == "chat_create" && result.ok ? nlohmann::json{{"pendingChatCreate", true}} : nlohmann::json{{"pendingApproval", true}};
+			    (method == "chat_create" || uam_control_chat_messages::IsCrossChatMethod(method)) && result.ok ? nlohmann::json{{"pendingChatCreate", true}}
+			                                                                                                  : nlohmann::json{{"pendingApproval", true}};
 			if (ReadOnlyTool(method)) return AuditOnlyToolReply(app, capability_id, request_id, method, std::move(result), defer_audit);
 			if (!saved_fields_before.empty() && AuditOnlyMutation(app, *capability, method, result, *rollback, transcript_before, saved_fields_before))
 				return AuditOnlyToolReply(app, capability_id, request_id, method, std::move(result), true);
@@ -2889,6 +2952,12 @@ namespace uam
 			nlohmann::json chat_create = MutationToolSchema("chat_create", {{"task", {{"type", "string"}, {"description", "First prompt for the new chat."}}},
 			    {"providerId", {{"type", "string"}}}, {"modelId", {{"type", "string"}}}, {"title", {{"type", "string"}}}}, {"task"});
 			chat_create["description"] = "Start one separate top-level UAM chat in this chat's workspace and execution host and send task as its first prompt. Optional providerId and modelId come from agent_list providerTargets; omitted values inherit this chat's provider and model. The new chat copies this chat's permission modes, so it is never more permissive, and always gets its own Git worktree; UAM refuses when Git automatic worktrees are off or the workspace cannot be isolated. In YOLO it starts immediately; in AI Review UAM's reviewer may approve or deny it first; otherwise it waits for the user's approval in UAM. Unavailable in Plan mode, to read-only agents and to subagents. At most 2 per turn and 8 per chat; a chat started this way cannot start others. Retrying identical arguments returns the same chat. The reply arrives after the first prompt is sent; if it cannot be sent the empty chat is removed and an error is returned.";
+			nlohmann::json chat_message = MutationToolSchema("chat_message", {{"chatId", {{"type", "string"}, {"description", "Id of an existing top-level UAM chat other than this one."}}},
+			    {"text", {{"type", "string"}, {"description", "The note to send (at most 16 KiB)."}}}}, {"chatId", "text"});
+			chat_message["description"] = "Send a note to another existing UAM chat. The user must Allow it in UAM every time, in every permission mode including YOLO. The note is queued in that chat like a user message, behind any running turn, labelled with this chat's title and id; it carries no permissions, mode or tool grants, and the other chat runs it under its own. Refused for an unknown chat, this chat itself, read-only imports, side chats, subagents and goal iterations; unavailable in Plan mode, to read-only agents, subagents and side chats. Replies after the note is queued.";
+			nlohmann::json handoff = MutationToolSchema("handoff", {{"summary", {{"type", "string"}, {"description", "Task summary sent as the new chat's first prompt."}}},
+			    {"providerId", {{"type", "string"}}}, {"modelId", {{"type", "string"}}}}, {"summary"});
+			handoff["description"] = "Hand this task to a new top-level UAM chat, optionally on another providerId and modelId from agent_list providerTargets, with summary as its first prompt. It is chat_create with the same rules (same workspace and host, own Git worktree, this chat's permission modes or narrower, limits), except that the user must Allow it in UAM every time, YOLO included. This chat stays as it is; continue or end your turn after the reply.";
 			const nlohmann::json pull_request_properties = {
 			    {"url", {{"type", "string"}, {"description", "github.com pull request link. Use this, or repository with number."}}},
 			    {"repository", {{"type", "string"}, {"description", "owner/name on github.com."}}},
@@ -2927,6 +2996,8 @@ namespace uam
 			    std::move(agent_cancel),
 			    std::move(goal_create),
 			    std::move(chat_create),
+			    std::move(chat_message),
+			    std::move(handoff),
 			    std::move(pr_watch),
 			    std::move(pr_unwatch),
 			    std::move(schedule),
@@ -3025,7 +3096,9 @@ namespace uam
 			if (subagent || !chat.temporary_parent_chat_id.empty()) hidden.insert(hidden.end(), {"pr_watch", "pr_unwatch", "schedule", "notify"});
 			if (read_only || subagent || chat.imported_read_only || !chat.temporary_parent_chat_id.empty() ||
 			    !chat.goal_owner_chat_id.empty() || !chat.created_by_chat_id.empty())
-				hidden.push_back("chat_create");
+				hidden.insert(hidden.end(), {"chat_create", "handoff"});
+			if (read_only || subagent || chat.imported_read_only || !chat.temporary_parent_chat_id.empty() || !chat.goal_owner_chat_id.empty())
+				hidden.push_back("chat_message");
 			if (read_only || !session.active_uam_agent_command_limits.empty() || !UAM_ENABLE_COMPUTER_USE || !(chat.execution_host_id.empty() || chat.execution_host_id == uam::execution_hosts::kLocalHostId))
 				hidden.push_back("computer_use_request");
 			// Recall reads nothing for a chat not on this computer (MemoryService::RecallRoots), so memory_search could never answer there.
@@ -3490,7 +3563,7 @@ namespace uam
 			capability.central_skills_enabled = false;
 			capability.hidden_tools.insert(capability.hidden_tools.end(),
 			    {"agent_list", "agent_delegate", "agent_cancel", "skill_list", "skill_read",
-			        "chat_create", "goal_create", "computer_use_request", "secret_request"});
+			        "chat_create", "goal_create", "computer_use_request", "secret_request", "chat_message", "handoff"});
 		}
 		// HandleRequest binary-searches the list, so it must stay sorted and unique whatever UnusableTools returns.
 		std::ranges::sort(capability.hidden_tools);
@@ -3611,6 +3684,11 @@ namespace uam
 				if (capability.pending_approval->method == "agent_cancel")
 				{
 					question.header = "Cancel agent run";
+					question.question = capability.pending_approval->question;
+				}
+				else if (uam_control_chat_messages::IsCrossChatMethod(capability.pending_approval->method))
+				{
+					question.header = uam_control_chat_messages::CardHeader(capability.pending_approval->method);
 					question.question = capability.pending_approval->question;
 				}
 				question.options = {{"Allow", "Run this tool call once."}, {"Deny", "Do not run it."}};

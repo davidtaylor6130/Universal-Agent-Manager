@@ -515,3 +515,9 @@ These questions remain open and await David's decision before the next slices:
 ## Claude steer with attachments
 
 **Open question for David (#1236).** Claude Code now steers natively by writing a stream-json user message with `priority: "next"` ([Claude Code](providers/claude-code/claude-code.md)). That message carries text only, so a steer with image or file attachments keeps the stop-then-send route, while the composer still labels Steer as Steer active turn for Claude Code. Interim interpretation: keep that split and label. Deciding whether attached images should ride in the native steer message, and whether the composer should say Interrupt and steer when attachments are present, needs David's confirmation. A live Claude CLI check of the mid-turn delivery is pending.
+
+## Cross-chat messages
+
+Issue #966 adds the UAM [`chat_message` and `handoff`](providers/uam-tools.md#cross-chat-messages-and-handoff) tools. **Decided by David:** cross-chat actions always show a card, YOLO included (2026-11-11); of the earlier proposed UAM tools only these two survive, `chat_message` asks every time and `handoff` creates a new chat through `chat_create` with the summary and keeps the original chat (2026-12-12). Receiving chats keep their own permission ceilings and nothing escalates through a message.
+
+These interim choices fill gaps the issue leaves open and await David's review: `handoff` takes `providerId` and `modelId`, matching `chat_create` and `agent_delegate`, rather than `provider` and `model`; besides the refusals the issue names, `chat_message` is also refused in Plan mode, for read-only agents and managed subagents as callers, and for managed subagent chats and goal iterations as targets; a note is labelled with the sending chat's title and id; `chat_message` has no count limit beyond its per-call card; and a `handoff` counts toward the caller's `chat_create` limits. Live invocation from each provider and acceptance remain unverified.
