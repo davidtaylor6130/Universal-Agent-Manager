@@ -52,6 +52,26 @@ describe('Custom ACP agent picker', () => {
     expect(trigger().disabled).toBe(true)
   })
 
+  it('keeps a started chat that recorded no agent on the migrated agent only', async () => {
+    send.mockImplementation(async ({ action }: { action: string }) => action === 'getCustomAcpAgents'
+      ? { ok: true, data: { agents: [agent('agent-2', 'Second'), agent('agent-1', 'Migrated')], icons: ['bot'], loadError: '' } }
+      : { ok: true, data: {} })
+    await render({ messageCount: 3 })
+    expect(trigger().textContent).toContain('Migrated')
+    act(() => root!.unmount())
+    send.mockImplementation(async () => ({ ok: true, data: { agents: [agent('agent-2', 'Second')], icons: ['bot'], loadError: '' } }))
+    await render({ messageCount: 3 })
+    expect(trigger().textContent).toContain('Removed agent')
+  })
+
+  it('reads the agent list again when Settings changes it', async () => {
+    await render({})
+    const calls = send.mock.calls.length
+    await act(async () => { window.dispatchEvent(new Event('uam:custom-acp-agents-changed')) })
+    await flush()
+    expect(send.mock.calls.length).toBe(calls + 1)
+  })
+
   it('shows a removed agent instead of silently switching', async () => {
     await render({ customAcpAgentId: 'agent-gone' })
     expect(trigger().textContent).toContain('Removed agent')

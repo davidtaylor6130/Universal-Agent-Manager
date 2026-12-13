@@ -65,44 +65,14 @@ void UamQueryHandler::HandleGetCustomAcpAgents(CefRefPtr<CefBrowser>, const nloh
 
 void UamQueryHandler::HandleSetCustomAcpAgent(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb)
 {
-	if (!payload.is_object())
-	{
-		cb->Failure(400, "The custom ACP agent settings are not valid.");
-		return;
-	}
-	const std::vector<uam::custom_acp::AgentConfig> previous = uam::custom_acp::ActiveAgents();
-	// An empty id adds an agent; any other id must name one that still exists.
-	std::string id = payload.contains("id") && payload["id"].is_string() ? uam::strings::Trim(payload["id"].get<std::string>()) : std::string{};
-	if (!id.empty() && uam::custom_acp::FindAgent(previous, id) == nullptr)
-	{
-		cb->Failure(404, "That custom ACP agent was removed. Reopen Settings to see the current agents.");
-		return;
-	}
-	if (id.empty()) id = uam::custom_acp::NewAgentId(previous);
-	nlohmann::json entry = nlohmann::json::object();
-	entry["id"] = id;
-	for (const char* field : {"displayName", "icon", "command", "arguments", "environment"})
-		if (payload.contains(field)) entry[field] = payload[field];
-	std::vector<uam::custom_acp::AgentConfig> next = previous;
-	nlohmann::json saved = uam::custom_acp::ToJson(next);
-	bool replaced = false;
-	for (nlohmann::json& existing : saved["agents"])
-		if (existing["id"] == id)
-		{
-			existing = entry;
-			replaced = true;
-		}
-	if (!replaced) saved["agents"].push_back(entry);
-	std::string error;
-	if (!uam::custom_acp::FromJson(saved, next, &error))
+	std::vector<uam::custom_acp::AgentConfig> next;
+	std::string id;
+	if (std::string error = uam::custom_acp::ApplyAgentEdit(uam::custom_acp::ActiveAgents(), payload, next, id); !error.empty())
 	{
 		cb->Failure(400, error);
 		return;
 	}
-	// Any change to what would be launched needs the user to see and allow that agent's exact command again; the
-	// other agents keep their approvals.
-	next = uam::custom_acp::WithApprovalsCarriedOver(std::move(next), previous);
-	if (error = SaveAgents(m_app, next); !error.empty())
+	if (const std::string error = SaveAgents(m_app, next); !error.empty())
 	{
 		cb->Failure(500, error);
 		return;
@@ -118,7 +88,7 @@ void UamQueryHandler::HandleRemoveCustomAcpAgent(CefRefPtr<CefBrowser> browser, 
 	const std::string id = payload.is_object() && payload.contains("id") && payload["id"].is_string() ? payload["id"].get<std::string>() : std::string{};
 	std::vector<uam::custom_acp::AgentConfig> agents = uam::custom_acp::ActiveAgents();
 	// Chats that named this agent keep its id and fail with a plain error at their next launch.
-	if (std::erase_if(agents, [&id](const uam::custom_acp::AgentConfig& agent) { return agent.id == id; }) == 0)
+	if (!uam::custom_acp::RemoveAgent(agents, id))
 	{
 		cb->Success(CustomAcpAgentsView(agents).dump());
 		return;
@@ -183,20 +153,18 @@ void UamQueryHandler::HandleSetChatCustomAcpAgent(CefRefPtr<CefBrowser> browser,
 		cb->Failure(400, "Only custom ACP agent chats choose a custom ACP agent.");
 		return;
 	}
-	if (uam::custom_acp::FindAgent(uam::custom_acp::ActiveAgents(), agent_id) == nullptr)
-	{
-		cb->Failure(404, "That custom ACP agent was removed. Reopen Settings to see the current agents.");
-		return;
-	}
-	if (chat->custom_acp_agent_id == agent_id)
+	if (chat->custom_acp_agent_id == agent_id && !agent_id.empty())
 	{
 		cb->Success(nlohmann::json{{"customAcpAgentId", agent_id}}.dump());
 		return;
 	}
-	// The agent is chosen before the chat starts: another agent cannot continue this one's session.
-	if (!chat->native_session_id.empty() || !chat->messages.empty() || uam::FindAcpSessionForChat(m_app, chat_id) != nullptr)
+	// The agent is chosen before the chat starts: another agent cannot continue this one's session. Saved history that
+	// is not loaded, a queued first message or a starting process all count as started.
+	const bool started = CustomAcpChatStarted(*chat) || !chat->messages.empty() || chat->persisted_message_count > 0 ||
+	    uam::FindAcpSessionForChat(m_app, chat_id) != nullptr;
+	if (const std::string refusal = uam::custom_acp::ChatAgentChangeRefusal(uam::custom_acp::ActiveAgents(), agent_id, started); !refusal.empty())
 	{
-		cb->Failure(409, "This chat has already started with its agent. Start a new chat to use another custom ACP agent.");
+		cb->Failure(409, refusal);
 		return;
 	}
 	const std::string previous_agent_id = chat->custom_acp_agent_id;

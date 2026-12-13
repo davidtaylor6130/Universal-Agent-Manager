@@ -42,6 +42,9 @@ interface Draft { displayName: string; icon: string; command: string; argumentsT
 const NEW_AGENT = ''
 const EMPTY_DRAFT: Draft = { displayName: '', icon: 'bot', command: '', argumentsText: '', environmentText: '' }
 
+/** Dispatched on window after the agent list changes, so open agent pickers read it again. */
+export const CUSTOM_ACP_AGENTS_CHANGED_EVENT = 'uam:custom-acp-agents-changed'
+
 let loadErrorReported = false
 /** Test hook: lets each case see the startup load error again. */
 export function resetCustomAcpLoadErrorReport() { loadErrorReported = false }
@@ -105,6 +108,7 @@ export const CustomAcpAgentSettings = /* @__PURE__ */ forwardRef<CustomAcpAgentS
   const [removing, setRemoving] = useState(false)
   const [confirmRemove, setConfirmRemove] = useState(false)
   const [exit, setExit] = useState<(() => void) | null>(null)
+  const [showValues, setShowValues] = useState(false)
   const current = saved?.agents.find((agent) => agent.id === selectedId)
   const dirty = Boolean(saved && draft && selectedId !== null && JSON.stringify(draft) !== JSON.stringify(draftFrom(current)))
   const environment = draft ? parseEnvironment(draft.environmentText) : []
@@ -113,6 +117,7 @@ export const CustomAcpAgentSettings = /* @__PURE__ */ forwardRef<CustomAcpAgentS
 
   const select = (id: string | null, view: CustomAcpAgentsView | null = saved) => {
     setSelectedId(id)
+    setShowValues(false)
     setDraft(id === null ? null : draftFrom(view?.agents.find((agent) => agent.id === id)))
   }
 
@@ -146,6 +151,7 @@ export const CustomAcpAgentSettings = /* @__PURE__ */ forwardRef<CustomAcpAgentS
       return false
     }
     setSaved(view)
+    window.dispatchEvent(new Event(CUSTOM_ACP_AGENTS_CHANGED_EVENT))
     select(nextId !== null && view.agents.some((agent) => agent.id === nextId) ? nextId : null, view)
     reportAppNotice(message, 'success')
     return true
@@ -200,7 +206,6 @@ export const CustomAcpAgentSettings = /* @__PURE__ */ forwardRef<CustomAcpAgentS
   }
 
   const set = (patch: Partial<Draft>) => draft && setDraft({ ...draft, ...patch })
-  const environmentNames = current?.environment.map(({ name }) => name) ?? []
 
   return (
     <div className="grid gap-0">
@@ -217,7 +222,7 @@ export const CustomAcpAgentSettings = /* @__PURE__ */ forwardRef<CustomAcpAgentS
                 className="uam-set-row flex w-full items-center gap-2" onClick={() => guarded(() => select(agent.id))}>
                 <CustomAcpIcon id={agent.icon} />
                 <span className="flex-1 truncate text-left">{agent.name}</span>
-                <StatusMark tone={agent.allowed ? 'success' : 'warning'} label={agent.allowed ? 'Allowed' : 'Needs approval'} />
+                <StatusMark tone={agent.allowed ? 'success' : 'error'} label={agent.allowed ? 'Allowed' : 'Needs approval'} />
               </RowButton>
             </div>
           ))}
@@ -273,7 +278,17 @@ export const CustomAcpAgentSettings = /* @__PURE__ */ forwardRef<CustomAcpAgentS
             >
               <pre role="group" aria-label="Exact command" dir="ltr" className="uam-set-field__hint" style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-all', fontFamily: 'var(--font-mono)', unicodeBidi: 'isolate' }}>{current.displayCommand}</pre>
               {current.program && <p className="uam-set-field__hint">Runs <code dir="ltr" style={{ unicodeBidi: 'isolate' }}>{current.program}</code>.</p>}
-              {environmentNames.length > 0 && <p className="uam-set-field__hint">Also sets {environmentNames.join(', ')}.</p>}
+              {current.environment.length > 0 && (
+                <div className="grid gap-1">
+                  <div className="flex items-center gap-2">
+                    <p className="uam-set-field__hint">Also sets these environment variables:</p>
+                    <Button size="sm" variant="ghost" aria-pressed={showValues} onClick={() => setShowValues(!showValues)}>{showValues ? 'Hide values' : 'Show values'}</Button>
+                  </div>
+                  <pre role="group" aria-label="Environment to set" dir="ltr" className="uam-set-field__hint" style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-all', fontFamily: 'var(--font-mono)', unicodeBidi: 'isolate' }}>
+                    {current.environment.map(({ name, value }) => `${name}=${showValues ? value : '••••••'}`).join('\n')}
+                  </pre>
+                </div>
+              )}
             </SettingRow>
           </SettingsSection>
         )}

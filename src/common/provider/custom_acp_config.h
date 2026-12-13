@@ -91,15 +91,27 @@ namespace uam::custom_acp
 	/// program `program`. Only that agent changes. Returns one plain line when it cannot be allowed.</summary>
 	std::string Allow(std::vector<AgentConfig>& agents, std::string_view id, std::string_view shown_fingerprint, std::string_view program);
 
+	/// <summary>Adds (empty or missing `id`) or replaces the agent a Settings form payload describes, carrying over only
+	/// that agent's approval when its launch is unchanged; the other agents are untouched. Returns one plain line when the
+	/// edit cannot be applied.</summary>
+	std::string ApplyAgentEdit(const std::vector<AgentConfig>& previous, const nlohmann::json& payload, std::vector<AgentConfig>& next, std::string& saved_id);
+	/// <summary>Removes agent `id`; returns false when there is none. Chats naming it keep the id and fail plainly.</summary>
+	bool RemoveAgent(std::vector<AgentConfig>& agents, std::string_view id);
+	/// <summary>Why a chat cannot switch to agent `agent_id`, or empty. A chat that has started (or whose saved history is
+	/// not loaded) keeps its agent, since another agent cannot continue its session.</summary>
+	std::string ChatAgentChangeRefusal(const std::vector<AgentConfig>& agents, std::string_view agent_id, bool chat_started);
+
 	/// <summary>The agent with `id`, or null.</summary>
 	const AgentConfig* FindAgent(const std::vector<AgentConfig>& agents, std::string_view id);
 	/// <summary>A new random id not used by any of `agents`.</summary>
 	std::string NewAgentId(const std::vector<AgentConfig>& agents);
 	/// <summary>One plain line describing why the list cannot be saved, or empty when it can.</summary>
 	std::string ListValidationError(const std::vector<AgentConfig>& agents);
-	/// <summary>The agent a chat uses: the one it names, or the first agent for a chat that has not chosen one.
-	/// Returns one plain line, naming the problem, when there is none (for example the agent was removed).</summary>
-	std::string ResolveChatAgent(const std::vector<AgentConfig>& agents, std::string_view chat_agent_id, AgentConfig& out);
+	/// <summary>The agent a chat uses: the one it names. A chat that names none and has not started yet takes the first
+	/// agent (the caller records that id on the chat before launching). A chat that names none but has already run is
+	/// one from before several agents existed and uses only kMigratedAgentId, never another agent. Returns one plain
+	/// line, naming the problem, when there is no such agent (for example it was removed).</summary>
+	std::string ResolveChatAgent(const std::vector<AgentConfig>& agents, std::string_view chat_agent_id, bool chat_started, AgentConfig& out);
 
 	nlohmann::json AgentToJson(const AgentConfig& config);
 	nlohmann::json ToJson(const std::vector<AgentConfig>& agents);

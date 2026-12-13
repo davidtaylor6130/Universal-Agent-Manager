@@ -388,7 +388,7 @@ namespace
 		Check(loaded[0].display_name == "My agent" && loaded[0].command == "my-agent" && loaded[0].arguments == legacy.arguments, "its launch is kept");
 		Check(uam::custom_acp::IsApproved(loaded[0]) && loaded[0].approved_executable == "/usr/bin/my-agent", "an unchanged launch keeps its approval");
 		AgentConfig chat_agent;
-		Check(uam::custom_acp::ResolveChatAgent(loaded, "", chat_agent).empty() && chat_agent.id == uam::custom_acp::kMigratedAgentId,
+		Check(uam::custom_acp::ResolveChatAgent(loaded, "", true, chat_agent).empty() && chat_agent.id == uam::custom_acp::kMigratedAgentId,
 		    "existing chats, which name no agent, keep using it");
 
 		nlohmann::json stale = approved;
@@ -411,15 +411,72 @@ namespace
 		second.display_name = "Second";
 		std::vector<AgentConfig> agents{uam::custom_acp::Normalized(first), uam::custom_acp::Normalized(second)};
 		AgentConfig chosen;
-		Check(uam::custom_acp::ResolveChatAgent(agents, "agent-second", chosen).empty() && chosen.id == "agent-second", "a chat uses the agent it chose");
-		Check(uam::custom_acp::ResolveChatAgent(agents, "", chosen).empty() && chosen.id == "agent-first", "a chat that has not chosen uses the first agent");
+		Check(uam::custom_acp::ResolveChatAgent(agents, "agent-second", true, chosen).empty() && chosen.id == "agent-second", "a chat uses the agent it chose");
+		Check(uam::custom_acp::ResolveChatAgent(agents, "", false, chosen).empty() && chosen.id == "agent-first", "a new chat that has not chosen takes the first agent");
 		std::erase_if(agents, [](const AgentConfig& agent) { return agent.id == "agent-second"; });
 		chosen = {};
-		const std::string removed = uam::custom_acp::ResolveChatAgent(agents, "agent-second", chosen);
+		const std::string removed = uam::custom_acp::ResolveChatAgent(agents, "agent-second", true, chosen);
 		CheckOneLine(removed, "removed agent");
 		Check(removed.find("removed") != std::string::npos && chosen.id.empty(), "a chat whose agent was removed fails clearly and never falls back to another agent: " + removed);
-		const std::string none = uam::custom_acp::ResolveChatAgent({}, "", chosen);
+		const std::string none = uam::custom_acp::ResolveChatAgent({}, "", false, chosen);
 		CheckOneLine(none, "no agents");
+	}
+
+	void StartedChatWithoutAgentUsesOnlyMigratedAgent()
+	{
+		// A chat with no recorded agent that already ran (a chat from the single-agent build) continues only with the
+		// migrated agent; it never floats to whichever agent is first now, which would resume agent-1's session with it.
+		AgentConfig migrated = uam::custom_acp::Normalized(SampleConfig());
+		migrated.id = std::string(uam::custom_acp::kMigratedAgentId);
+		AgentConfig other = uam::custom_acp::Normalized(SampleConfig());
+		other.id = "agent-other";
+		AgentConfig chosen;
+		Check(uam::custom_acp::ResolveChatAgent({other, migrated}, "", true, chosen).empty() && chosen.id == uam::custom_acp::kMigratedAgentId,
+		    "a started chat without an id uses the migrated agent even when it is not first");
+		chosen = {};
+		const std::string gone = uam::custom_acp::ResolveChatAgent({other}, "", true, chosen);
+		CheckOneLine(gone, "migrated agent removed");
+		Check(gone.find("removed") != std::string::npos && chosen.id.empty(), "with the migrated agent removed it fails plainly instead of using another agent: " + gone);
+		// A new chat takes the first agent; the launch then records that id, so later list changes cannot move it.
+		Check(uam::custom_acp::ResolveChatAgent({other, migrated}, "", false, chosen).empty() && chosen.id == "agent-other", "a new chat takes the first agent");
+		Check(!uam::custom_acp::ResolveChatAgent({migrated}, chosen.id, true, chosen).empty(), "once recorded, removing that agent fails the chat rather than moving it");
+	}
+
+	void SettingsEditsAndChatChoice()
+	{
+		// The logic behind setCustomAcpAgent, removeCustomAcpAgent and setChatCustomAcpAgent.
+		AgentConfig first = Approved(SampleConfig(), "/usr/bin/my-agent");
+		first.id = "agent-first";
+		first = Approved(first, "/usr/bin/my-agent");
+		AgentConfig second = first;
+		second.id = "agent-second";
+		const std::vector<AgentConfig> previous{first, second};
+		std::vector<AgentConfig> next;
+		std::string id;
+		Check(uam::custom_acp::ApplyAgentEdit(previous, {{"id", ""}, {"displayName", "New"}, {"icon", "zap"}, {"command", "new-agent"}}, next, id).empty(), "an agent is added");
+		Check(next.size() == 3 && next[2].id == id && id.rfind("agent-", 0) == 0 && next[2].icon == "zap" && !uam::custom_acp::IsApproved(next[2]),
+		    "the new agent has a new id, its icon and no approval");
+		Check(uam::custom_acp::IsApproved(next[0]) && uam::custom_acp::IsApproved(next[1]), "adding an agent keeps the others' approvals");
+		nlohmann::json edit = uam::custom_acp::AgentToJson(second);
+		edit["arguments"].push_back("--yolo");
+		Check(uam::custom_acp::ApplyAgentEdit(previous, edit, next, id).empty() && id == "agent-second" && next.size() == 2, "an agent is edited in place by id");
+		Check(uam::custom_acp::IsApproved(next[0]) && !uam::custom_acp::IsApproved(next[1]), "editing one agent's launch drops only its approval");
+		nlohmann::json renamed = uam::custom_acp::AgentToJson(second);
+		renamed["displayName"] = "Renamed";
+		renamed["icon"] = "globe";
+		Check(uam::custom_acp::ApplyAgentEdit(previous, renamed, next, id).empty() && uam::custom_acp::IsApproved(next[1]), "renaming or a new icon keeps the approval");
+		CheckOneLine(uam::custom_acp::ApplyAgentEdit(previous, {{"id", "agent-gone"}, {"command", "x"}}, next, id), "edit removed agent");
+		CheckOneLine(uam::custom_acp::ApplyAgentEdit(previous, {{"id", ""}, {"command", "x"}, {"icon", "https://example.invalid/a.png"}}, next, id), "edit with outside icon");
+
+		std::vector<AgentConfig> agents = previous;
+		Check(uam::custom_acp::RemoveAgent(agents, "agent-first") && agents.size() == 1 && agents[0].id == "agent-second", "an agent is removed by id");
+		Check(uam::custom_acp::IsApproved(agents[0]), "removing one agent leaves the other's approval");
+		Check(!uam::custom_acp::RemoveAgent(agents, "agent-first"), "removing it again changes nothing");
+
+		Check(uam::custom_acp::ChatAgentChangeRefusal(previous, "agent-second", false).empty(), "a chat that has not started may choose an agent");
+		const std::string started = uam::custom_acp::ChatAgentChangeRefusal(previous, "agent-second", true);
+		CheckOneLine(started, "started chat");
+		CheckOneLine(uam::custom_acp::ChatAgentChangeRefusal(previous, "agent-gone", false), "choose removed agent");
 	}
 
 	void RemoteLaunchRefusedNamesAgent()
@@ -681,6 +738,8 @@ int main(int argc, char** argv)
 		SingleAgentMigratesIntoList();
 		ChatWithDeletedAgentFailsClearly();
 		RemoteLaunchRefusedNamesAgent();
+		StartedChatWithoutAgentUsesOnlyMigratedAgent();
+		SettingsEditsAndChatChoice();
 #if !defined(_WIN32)
 		StdioSessionCase(python, fixture);
 		EarlyExitCase(python, fixture);

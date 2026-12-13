@@ -354,6 +354,47 @@ namespace uam::custom_acp
 		return "";
 	}
 
+	std::string ApplyAgentEdit(const std::vector<AgentConfig>& previous, const nlohmann::json& payload, std::vector<AgentConfig>& next, std::string& saved_id)
+	{
+		if (!payload.is_object()) return "The custom ACP agent settings are not valid.";
+		std::string id = payload.contains("id") && payload["id"].is_string() ? uam::strings::Trim(payload["id"].get<std::string>()) : std::string{};
+		if (!id.empty() && FindAgent(previous, id) == nullptr) return "That custom ACP agent was removed. Reopen Settings to see the current agents.";
+		if (id.empty()) id = NewAgentId(previous);
+		nlohmann::json entry = nlohmann::json::object();
+		entry["id"] = id;
+		for (const char* field : {"displayName", "icon", "command", "arguments", "environment"})
+			if (payload.contains(field)) entry[field] = payload[field];
+		nlohmann::json saved = ToJson(previous);
+		bool replaced = false;
+		for (nlohmann::json& existing : saved["agents"])
+			if (existing["id"] == id)
+			{
+				existing = entry;
+				replaced = true;
+			}
+		if (!replaced) saved["agents"].push_back(entry);
+		std::vector<AgentConfig> parsed;
+		std::string error;
+		if (!FromJson(saved, parsed, &error)) return error;
+		// Any change to what would be launched needs the user to see and allow that agent's exact command again; the
+		// other agents keep their approvals.
+		next = WithApprovalsCarriedOver(std::move(parsed), previous);
+		saved_id = id;
+		return "";
+	}
+
+	bool RemoveAgent(std::vector<AgentConfig>& agents, std::string_view id)
+	{
+		return std::erase_if(agents, [id](const AgentConfig& agent) { return agent.id == id; }) > 0;
+	}
+
+	std::string ChatAgentChangeRefusal(const std::vector<AgentConfig>& agents, std::string_view agent_id, bool chat_started)
+	{
+		if (FindAgent(agents, agent_id) == nullptr) return "That custom ACP agent was removed. Reopen Settings to see the current agents.";
+		if (chat_started) return "This chat has already started with its agent. Start a new chat to use another custom ACP agent.";
+		return "";
+	}
+
 	const AgentConfig* FindAgent(const std::vector<AgentConfig>& agents, std::string_view id)
 	{
 		const auto found = std::ranges::find(agents, id, &AgentConfig::id);
@@ -384,14 +425,16 @@ namespace uam::custom_acp
 		return "";
 	}
 
-	std::string ResolveChatAgent(const std::vector<AgentConfig>& agents, std::string_view chat_agent_id, AgentConfig& out)
+	std::string ResolveChatAgent(const std::vector<AgentConfig>& agents, std::string_view chat_agent_id, bool chat_started, AgentConfig& out)
 	{
-		if (chat_agent_id.empty())
+		if (chat_agent_id.empty() && !chat_started)
 		{
 			if (agents.empty()) return "Set up a custom ACP agent in Settings before starting a chat with it.";
 			out = agents.front();
 			return "";
 		}
+		// A started chat without an id ran with the single agent of an earlier build, so only that agent may continue it.
+		if (chat_agent_id.empty()) chat_agent_id = kMigratedAgentId;
 		const AgentConfig* agent = FindAgent(agents, chat_agent_id);
 		if (agent == nullptr) return "The custom ACP agent this chat uses was removed in Settings. Start a new chat with another agent.";
 		out = *agent;

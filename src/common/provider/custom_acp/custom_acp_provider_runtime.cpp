@@ -53,7 +53,7 @@ std::vector<std::string> CustomAcpProviderRuntime::BuildStructuredLaunchArgv(con
 	// Diagnostics and launch details show the configured argument array of the chat's agent; PrepareStructuredLaunch
 	// replaces it with the resolved executable after the launch checks pass.
 	uam::custom_acp::AgentConfig agent;
-	if (!uam::custom_acp::ResolveChatAgent(uam::custom_acp::ActiveAgents(), chat.custom_acp_agent_id, agent).empty()) return {};
+	if (!uam::custom_acp::ResolveChatAgent(uam::custom_acp::ActiveAgents(), chat.custom_acp_agent_id, true, agent).empty()) return {};
 	return uam::custom_acp::LaunchArgv(agent);
 }
 
@@ -61,14 +61,29 @@ bool CustomAcpProviderRuntime::PrepareStructuredLaunch(uam::AcpSessionState& ses
     std::vector<std::string>& argv, std::vector<std::pair<std::string, std::string>>& environment, std::string& error) const
 {
 	// Only the Settings configuration of the chat's own agent decides what starts: anything shared launch preparation
-	// appended is replaced.
+	// appended is replaced. Launch records the agent on a new chat first, so an empty id here is an earlier build's chat.
 	uam::custom_acp::AgentConfig agent;
-	error = uam::custom_acp::ResolveChatAgent(uam::custom_acp::ActiveAgents(), session.custom_acp_agent_id, agent);
+	error = uam::custom_acp::ResolveChatAgent(uam::custom_acp::ActiveAgents(), session.custom_acp_agent_id, true, agent);
 	if (!error.empty()) return false;
 	std::vector<std::string> launch_argv;
 	error = uam::custom_acp::PrepareLaunch(agent, CustomAcpExecutableSearch(), remote, launch_argv, environment);
 	if (!error.empty()) return false;
 	argv = std::move(launch_argv);
+	return true;
+}
+
+bool CustomAcpChatStarted(const ChatSession& chat)
+{
+	return !chat.native_session_id.empty() || (!chat.messages_loaded && chat.persisted_message_count > 0) ||
+	    std::ranges::any_of(chat.messages, [](const Message& message) { return message.role != MessageRole::User; });
+}
+
+bool BindCustomAcpChatAgent(ChatSession& chat)
+{
+	if (!chat.custom_acp_agent_id.empty()) return false;
+	uam::custom_acp::AgentConfig agent;
+	if (!uam::custom_acp::ResolveChatAgent(uam::custom_acp::ActiveAgents(), {}, CustomAcpChatStarted(chat), agent).empty()) return false;
+	chat.custom_acp_agent_id = agent.id;
 	return true;
 }
 

@@ -3613,7 +3613,10 @@ namespace
 		    lhs.folder_id == rhs.folder_id && lhs.workspace_directory == rhs.workspace_directory &&
 		    lhs.workspace_isolation_kind == rhs.workspace_isolation_kind && lhs.workspace_source_directory == rhs.workspace_source_directory &&
 		    lhs.workspace_base_ref == rhs.workspace_base_ref && lhs.git_base_branch_override == rhs.git_base_branch_override && lhs.workspace_branch_name == rhs.workspace_branch_name &&
-		    lhs.pending_git_branch_name == rhs.pending_git_branch_name && lhs.custom_acp_agent_id == rhs.custom_acp_agent_id &&
+		    lhs.pending_git_branch_name == rhs.pending_git_branch_name &&
+#if UAM_ENABLE_RUNTIME_CUSTOM_ACP
+		    lhs.custom_acp_agent_id == rhs.custom_acp_agent_id &&
+#endif
 		    lhs.workspace_worktree_directory == rhs.workspace_worktree_directory && lhs.svn_update_pending == rhs.svn_update_pending && lhs.imported_read_only == rhs.imported_read_only &&
 		    lhs.managed_followup_incarnation == rhs.managed_followup_incarnation &&
 		    lhs.managed_followup_input_unavailable == rhs.managed_followup_input_unavailable &&
@@ -5766,7 +5769,9 @@ namespace
 		hydrated.workspace_branch_name = summary.workspace_branch_name;
 		hydrated.workspace_worktree_directory = summary.workspace_worktree_directory;
 		hydrated.pending_git_branch_name = summary.pending_git_branch_name;
+#if UAM_ENABLE_RUNTIME_CUSTOM_ACP
 		hydrated.custom_acp_agent_id = summary.custom_acp_agent_id;
+#endif
 		hydrated.svn_update_pending = summary.svn_update_pending;
 		hydrated.imported_read_only = summary.imported_read_only;
 		hydrated.approval_mode = summary.approval_mode;

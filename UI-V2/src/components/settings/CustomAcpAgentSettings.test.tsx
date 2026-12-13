@@ -71,7 +71,7 @@ describe('Custom ACP agent settings', () => {
   it('labels the agents best effort and shows the exact command before it is allowed', () => {
     expect(host.textContent).toContain('Best effort')
     expect(host.querySelector('[aria-label="Exact command"]')?.textContent).toBe('python3 -I agent.py "two words"')
-    expect(host.textContent).toContain('Also sets AGENT_TOKEN.')
+    expect(host.querySelector('[aria-label="Environment to set"]')?.textContent).toBe('AGENT_TOKEN=••••••')
     expect(host.textContent).toContain('Runs /usr/bin/python3.')
     expect(button('Allow this command').disabled).toBe(false)
   })
@@ -86,7 +86,24 @@ describe('Custom ACP agent settings', () => {
     expect(send).toHaveBeenCalledWith({ action: 'allowCustomAcpAgent', payload: { id: 'agent-2', fingerprint: '1111111111111111', program: '/usr/bin/python3' } })
     expect(notice).toHaveBeenCalledWith('Second command allowed.', 'success')
     expect(row('Second').querySelector('[aria-label="Allowed"]')).not.toBeNull()
-    expect(row('Fixture').textContent).toContain('Needs approval')
+    expect(row('Fixture').querySelector('[aria-label="Needs approval"]')).not.toBeNull()
+    expect(row('Fixture').textContent).not.toContain('Needs approval')
+  })
+
+  it('shows environment values masked until revealed, before approval', async () => {
+    expect(host.querySelector('[aria-label="Environment to set"]')?.textContent).not.toContain('a=b')
+    await act(async () => { button('Show values').click() })
+    expect(host.querySelector('[aria-label="Environment to set"]')?.textContent).toBe('AGENT_TOKEN=a=b')
+    expect(button('Hide values').getAttribute('aria-pressed')).toBe('true')
+  })
+
+  it('tells open agent pickers when the list changes', async () => {
+    const changed = vi.fn()
+    window.addEventListener('uam:custom-acp-agents-changed', changed)
+    await act(async () => { button('Allow this command').click() })
+    await flush()
+    window.removeEventListener('uam:custom-acp-agents-changed', changed)
+    expect(changed).toHaveBeenCalledTimes(1)
   })
 
   it('adds a new agent with its own icon and keeps the existing one', async () => {

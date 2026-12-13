@@ -1,4 +1,8 @@
 #include "app/host_admission_integration.h"
+#include "common/config/build_features.h"
+#if UAM_ENABLE_RUNTIME_CUSTOM_ACP
+#include "common/provider/custom_acp/custom_acp_provider_runtime.h"
+#endif
 #include "app/managed_parent_continuation_service.h"
 #include "common/platform/background_thread_priority.h"
 #include "common/chat/chat_process_class.h"
@@ -2586,6 +2590,19 @@ bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession
 
 	std::string startup_error;
 	const std::filesystem::path workspace_root = uam::paths::ResolveWorkspaceRootPath(app, chat);
+#if UAM_ENABLE_RUNTIME_CUSTOM_ACP
+	// A Custom ACP chat records the agent it starts with before its first launch (#523), so a later removal or reorder
+	// of agents fails it plainly rather than resuming its session with another agent.
+	if (!recovering_remote_turn && !recovering_remote_process && provider.id == uam::provider_ids::kCustomAcp && BindCustomAcpChatAgent(chat) &&
+	    !SaveChatQuietly(app, chat))
+	{
+		chat.custom_acp_agent_id.clear();
+		session.lifecycle_state = kAcpLifecycleError;
+		session.last_error = "Could not save which custom ACP agent this chat uses.";
+		if (error_out) *error_out = session.last_error;
+		return false;
+	}
+#endif
 	ChatSession launch_chat = remote ? chat : LocalLaunchMetadata(chat);
 	if (session.goal_internal_session)
 		launch_chat.native_session_id.clear();
@@ -2841,7 +2858,9 @@ bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession
 	const std::string structured_provider_version = structured_version != app.runtime_cli_versions_by_provider_id.end() &&
 	    structured_version->second.checked && structured_version->second.check_error.empty() && execution_hosts::SameConnection(structured_version->second.execution_host, *execution_host)
 	    ? structured_version->second.installed_version : std::string{};
+#if UAM_ENABLE_RUNTIME_CUSTOM_ACP
 	session.custom_acp_agent_id = chat.custom_acp_agent_id;
+#endif
 	if (!session.recovering_remote_turn && !session.recovering_remote_process &&
 	    !ProviderRuntimeRegistry::Resolve(provider).PrepareStructuredLaunch(session, provider, structured_provider_version, remote, launch_argv, launch_environment, startup_error))
 	{

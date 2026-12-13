@@ -4,7 +4,10 @@ import { useAppStore, type AcpBinding } from '../../store/useAppStore'
 import { reportAppFailure } from '../../utils/appFailure'
 import { MenuSelect, type MenuSelectOption } from '../ui'
 import { CustomAcpIcon } from '../settings/customAcpIcons'
-import { isCustomAcpAgentsView, type CustomAcpAgentView, type CustomAcpAgentsView } from '../settings/CustomAcpAgentSettings'
+import { CUSTOM_ACP_AGENTS_CHANGED_EVENT, isCustomAcpAgentsView, type CustomAcpAgentView, type CustomAcpAgentsView } from '../settings/CustomAcpAgentSettings'
+
+/** The id of the agent an earlier build's single agent became; started chats that recorded no agent use only it. */
+export const MIGRATED_CUSTOM_ACP_AGENT_ID = 'agent-1'
 
 /** Why an agent cannot be used on `executionHostId`, or empty. Custom ACP agents run only on this computer for now. */
 export function customAcpHostRefusal(agentName: string, executionHostId: string): string {
@@ -28,16 +31,20 @@ export const CustomAcpAgentPicker = /* @__PURE__ */ function CustomAcpAgentPicke
 
   useEffect(() => {
     let active = true
-    void sendToCEF<CustomAcpAgentsView>({ action: 'getCustomAcpAgents' }).then((response) => {
+    const load = () => void sendToCEF<CustomAcpAgentsView>({ action: 'getCustomAcpAgents' }).then((response) => {
       if (active && response.ok && isCustomAcpAgentsView(response.data)) setAgents(response.data.agents)
     })
-    return () => { active = false }
+    load()
+    window.addEventListener(CUSTOM_ACP_AGENTS_CHANGED_EVENT, load)
+    return () => { active = false; window.removeEventListener(CUSTOM_ACP_AGENTS_CHANGED_EVENT, load) }
   }, [])
 
   if (!session || !agents) return null
-  const chosen = session.customAcpAgentId || agents[0]?.id || ''
-  const chosenAgent = agents.find((agent) => agent.id === chosen)
   const started = (session.messageCount ?? 0) > 0 || Boolean(acp?.running)
+  // A new chat takes the first agent and records it at launch; a started chat that recorded none is an earlier
+  // build's chat and continues only with the migrated agent, matching the desktop app.
+  const chosen = session.customAcpAgentId || (started ? MIGRATED_CUSTOM_ACP_AGENT_ID : agents[0]?.id) || ''
+  const chosenAgent = agents.find((agent) => agent.id === chosen)
   const choose = async (agentId: string) => {
     if (agentId === chosen || sending) return
     setSending(true)
@@ -50,7 +57,7 @@ export const CustomAcpAgentPicker = /* @__PURE__ */ function CustomAcpAgentPicke
     const refusal = customAcpHostRefusal(agent.name, executionHostId)
     return { value: agent.id, label: agent.name, icon: <CustomAcpIcon id={agent.icon} />, description: refusal || (agent.allowed ? undefined : 'Allow its command in Settings first.'), disabled: Boolean(refusal) }
   })
-  if (session.customAcpAgentId && !chosenAgent) options.push({ value: chosen, label: 'Removed agent', description: 'Start a new chat with another agent.', disabled: true })
+  if (chosen && !chosenAgent) options.push({ value: chosen, label: 'Removed agent', description: 'Start a new chat with another agent.', disabled: true })
   if (options.length === 0) return null
 
   return (
