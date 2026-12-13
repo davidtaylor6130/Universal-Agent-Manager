@@ -1007,10 +1007,6 @@ code, pre, kbd, samp, .mono, .cli, .terminal, .xterm {
   color: var(--text-3);
 }
 
-.uam-tool-modal-backdrop {
-  backdrop-filter: blur(3px);
-}
-
 .uam-tool-modal__header {
   display: flex;
   min-height: 42px;
@@ -2026,23 +2022,6 @@ summary,
 .uam-iconbtn[aria-label^="Close"]:hover,
 .uam-iconbtn[aria-label^="Dismiss"]:hover { color:var(--red); background:color-mix(in srgb,var(--red) 12%,transparent); }
 
-/* ── ConfirmDialog ──────────────────────────────────────────── */
-.uam-confirm-dialog {
-  background: var(--surface);
-  border: 1px solid var(--border-bright);
-  box-shadow: var(--elev-3);
-}
-.uam-confirm-dialog__icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex: 0 0 32px;
-  width: 32px;
-  height: 32px;
-  border-radius: 999px;
-  background: var(--error-dim);
-  color: var(--error);
-}
 .uam-menu-kbd {
   margin-left: auto;
   padding-left: 16px;
@@ -2293,8 +2272,6 @@ button.uam-commit-check { cursor: pointer; }
 .uam-field--select { height: 34px; padding-right: 6px; cursor: pointer; }
 
 .uam-field--area { height: auto; padding: 8px 9px; line-height: 1.5; resize: vertical; }
-.uam-form-dialog { background: var(--surface); border: 1px solid var(--border-bright); box-shadow: var(--elev-3); }
-.uam-form-dialog label { color: var(--text-2); font-weight: var(--fw-medium); }
 
 /* ── Composer "+" menu ──────────────────────────────────────── */
 .uam-composer-plus svg { transition: transform var(--dur-base) var(--ease-out-soft); }

@@ -1,23 +1,16 @@
 /* Review surfaces: diffs, commit panel, file viewer, import chooser. Tokens only. */
 
-.uam-rv-dialog {
+/* The commit side panel (not a dialog: modal review surfaces use the shared Dialog). */
+.uam-rv-panel {
   display: flex;
   flex-direction: column;
   min-height: 0;
   overflow: hidden;
   background: var(--surface);
   color: var(--text);
-  border: 1px solid var(--border-bright);
-  border-radius: var(--r-lg);
-  box-shadow: var(--elev-3);
 }
 
-.uam-rv-dialog:focus,
-.uam-rv-dialog:focus-visible {
-  outline: none;
-}
-
-.uam-rv-dialog__header {
+.uam-rv-panel__header {
   display: flex;
   align-items: center;
   gap: var(--sp-3);
@@ -26,13 +19,6 @@
   padding: 6px var(--sp-4);
   border-bottom: 1px solid var(--border);
   background: var(--surface);
-}
-
-.uam-rv-dialog__body {
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-  flex: 1;
 }
 
 .uam-rv-title {

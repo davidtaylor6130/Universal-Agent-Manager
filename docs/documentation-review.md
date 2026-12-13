@@ -520,6 +520,10 @@ These questions remain open and await David's decision before the next slices:
 
 **Resolved, 2026-12-12 (D19, #757).** David decided that a child keeps the approval mode it started with and tightens, never widens, to Plan when its root moves to Plan; see [child approval mode](chat/subagents.md#child-approval-mode). Queued delegated children tighten before launch; finished UAM-managed native children are narrowed in their saved run, binding and conversation before Follow up, including when the root was in Plan only during their last turn. Still open: whether a child's command safety tier should follow later root changes, which D19 does not cover; whether an @agent mention child whose first prompt is unsent should tighten instead of stopping when its root's mode changes; and remembering a pending narrowing across an app restart, which today matters only for runs whose native follow-up also ends with the session.
 
+## Shared dialog migration
+
+**Known gap ([#678](https://github.com/davidtaylor6130/Universal-Agent-Manager/issues/678)).** Modal popups now use the shared [Dialog](ui/primitives.md). The Automation token and schedule editors still use the legacy `.uam-mcp-dialog` panel while their own work is in progress, and the larger New chat, Memory library, Markdown store and remote directory windows keep their own panels on Overlay; they move to Dialog in follow-up work.
+
 ## VCS isolation behind the interface
 
 **Implementation gap (#519).** Workspace isolation now goes through `VcsProvider` ([VCS boundaries](architecture/vcs-boundaries.md)), and `@branch` reads the chat's active system, so an SVN working copy is referenced by its revision and described to the model as an SVN working copy instead of being refused as "not Git". The composer branch tab is greyed with a reason; see VCS branch tab greyed below. Interim interpretation: Git and SVN isolation behaviour is unchanged.
