@@ -58,6 +58,8 @@ namespace uam
 		bool ok = false;
 		/// One plain line for the person when `ok` is false.
 		std::string error;
+		/// When `ok` is false, the step that refused and the tool's first line, for the diagnostic log only.
+		std::string diagnostic;
 		std::filesystem::path git_dir;
 		/// Repository-relative SVN path of the checkout, decoded (`trunk`, `branches/a b`); empty for the repository root.
 		std::string svn_path;

@@ -308,7 +308,7 @@ namespace
 	uam::SvnGitMirrorResult Open(Fixture& f)
 	{
 		const auto mirror = uam::OpenSvnGitMirror(f.Scope(), f.runner);
-		Check(mirror.ok, "open the mirror: " + mirror.error);
+		Check(mirror.ok, "open the mirror: " + mirror.error + " [" + mirror.diagnostic + "]");
 		return mirror;
 	}
 
@@ -412,7 +412,7 @@ namespace
 		Check(youngest == 5, "fixture revisions");
 
 		const auto pulled = uam::PullSvnGitMirror(f.Scope(), f.runner);
-		Check(pulled.ok, "pull: " + pulled.error);
+		Check(pulled.ok, "pull: " + pulled.error + " [" + pulled.diagnostic + "]");
 		Check(pulled.imported == std::vector<long long>{3, 5} && pulled.revision == 5, "only the revisions that changed trunk are imported, oldest first");
 		Check(f.Youngest() == youngest, "Pull writes nothing to SVN");
 		for (const std::string& command : f.log)
@@ -597,7 +597,7 @@ namespace
 			f.Svn({"propset", "svn:externals", "ext " + f.url + "/branches", "--", ".@"}, f.other, "bob");
 		}, "Bytes");
 		const auto pulled = uam::PullSvnGitMirror(f.Scope(), f.runner);
-		Check(pulled.ok, "pull: " + pulled.error);
+		Check(pulled.ok, "pull: " + pulled.error + " [" + pulled.diagnostic + "]");
 		Check(Show(f, pulled, pulled.upstream_ref + ":lf.txt") == "a\nb\n" && Show(f, pulled, pulled.upstream_ref + ":crlf.txt") == "a\r\nb\r\n" && Show(f, pulled, pulled.upstream_ref + ":data.dat") == "raw\n", "bytes are staged as SVN holds them");
 		Check(f.MirrorGit(pulled, {"ls-tree", pulled.upstream_ref, "link"}).starts_with("120000") && Show(f, pulled, pulled.upstream_ref + ":link") == "README.txt", "a link is staged as a link");
 		Check(pulled.externals_skipped, "the externals the mirror does not follow are reported");
@@ -710,7 +710,7 @@ namespace
 		const Run keywords = Execute({"svnmucc", "--non-interactive", "--config-dir", f.config.string(), "-m", "Keywords on", "propset", "svn:keywords", "Id", f.url + "/trunk/literal.txt"}, f.root, SvnEnv());
 		Check(keywords.ok && f.Svn({"cat", "--ignore-keywords", "--", f.url + "/trunk/literal.txt@4"}) == "$Id: literal value $\nand $Id$\n", "the repository keeps the literal text: " + keywords.err);
 		const auto pulled = uam::PullSvnGitMirror(f.Scope(), f.runner);
-		Check(pulled.ok, "pull: " + pulled.error);
+		Check(pulled.ok, "pull: " + pulled.error + " [" + pulled.diagnostic + "]");
 		Check(Show(f, pulled, pulled.upstream_ref + ":literal.txt") == "$Id: literal value $\nand $Id$\n", "the stored text, not a contraction of it: " + Show(f, pulled, pulled.upstream_ref + ":literal.txt"));
 		Check(Show(f, pulled, pulled.upstream_ref + ":id.txt") == "$Id$\n", "an ordinary keyword file is still contracted");
 		std::cout << "PASS: MirrorKeepsLiteralKeywordText\n";

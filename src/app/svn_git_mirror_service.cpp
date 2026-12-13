@@ -40,7 +40,17 @@ namespace uam
 		struct MirrorError
 		{
 			std::string message;
+			/// For the diagnostic log only: which step refused and svn's or Git's first line, never shown to the person.
+			std::string detail = {};
 		};
+
+		std::string FirstLine(std::string_view text)
+		{
+			std::string line(text.substr(0, std::min(text.find('\n'), text.size())));
+			if (line.size() > 300) line.resize(300);
+			while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+			return line;
+		}
 
 		std::string Trim(std::string_view text)
 		{
@@ -588,7 +598,7 @@ namespace uam
 				ThrowIfStopped();
 				if (directory.parent_path() == m_home / "bridges" && NeedsCleanup(output) && Svn(directory, {"cleanup", "--", "."}, ignored, true) && Svn(directory, args, output, long_running)) return output;
 				ThrowIfStopped();
-				throw MirrorError{"SVN refused a step the mirror needs; the diagnostic log has the reason."};
+				throw MirrorError{"SVN refused a step the mirror needs; the diagnostic log has the reason.", "svn " + args.front() + ": " + FirstLine(output)};
 			}
 
 			bool Git(const fs::path& directory, std::vector<std::string> args, std::string& output, std::vector<std::pair<std::string, std::string>> environment = {})
@@ -604,7 +614,8 @@ namespace uam
 			{
 				std::string output;
 				args.insert(args.begin(), "--git-dir=" + PathArgument(m_git_dir));
-				if (!Git(m_home, std::move(args), output, std::move(environment))) throw MirrorError{"Git refused a step of the SVN mirror; the diagnostic log has the reason."};
+				const std::string step = args.size() > 1 ? args[1] : std::string{};
+				if (!Git(m_home, std::move(args), output, std::move(environment))) throw MirrorError{"Git refused a step of the SVN mirror; the diagnostic log has the reason.", "git " + step + ": " + FirstLine(output)};
 				return output;
 			}
 
@@ -612,9 +623,10 @@ namespace uam
 			std::string BridgeGit(const std::string& svn_path, std::vector<std::string> args)
 			{
 				std::string output;
+				const std::string step = args.empty() ? std::string{} : args.front();
 				args.insert(args.begin(), {"--git-dir=" + PathArgument(m_git_dir), "--work-tree=" + PathArgument(Bridge(svn_path))});
 				if (!Git(Bridge(svn_path), std::move(args), output, {{"GIT_INDEX_FILE", PathArgument(Index(svn_path))}}))
-					throw MirrorError{"Git refused a step of the SVN mirror; the diagnostic log has the reason."};
+					throw MirrorError{"Git refused a step of the SVN mirror; the diagnostic log has the reason.", "git " + step + ": " + FirstLine(output)};
 				return output;
 			}
 
@@ -745,7 +757,8 @@ namespace uam
 			/// file matching an ignore pattern is included and unversioned or ignored files are not.
 			std::vector<std::string> VersionedFiles(const std::string& svn_path, const std::string& folder = ".")
 			{
-				const std::string xml = SvnOrThrow(Bridge(svn_path), {"info", "-R", "--xml", "--", Peg(folder)});
+				// "." needs no peg; a folder name might contain '@'.
+				const std::string xml = SvnOrThrow(Bridge(svn_path), {"info", "-R", "--xml", "--", folder == "." ? folder : Peg(folder)});
 				std::vector<std::string> files;
 				for (const auto& entry : XmlElements(xml, "entry"))
 				{
@@ -815,16 +828,23 @@ namespace uam
 					for (std::size_t index = first; index < last; ++index) args.push_back(Peg(paths[index]));
 					std::map<std::string, std::pair<std::string, std::string>> recorded;
 					for (const auto& entry : XmlElements(SvnOrThrow(Bridge(svn_path), std::move(args)), "entry"))
-						recorded[BridgeRelative(svn_path, XmlAttribute(entry.tag, "path"))] = {XmlChildText(entry.body, "checksum"), XmlAttribute(entry.tag, "revision")};
+					{
+						// The name as asked, whether svn echoes the trailing peg '@' or not.
+						std::string key = BridgeRelative(svn_path, XmlAttribute(entry.tag, "path"));
+						if (key.ends_with('@') && !recorded.contains(key)) key.pop_back();
+						recorded[key] = {XmlChildText(entry.body, "checksum"), XmlAttribute(entry.tag, "revision")};
+					}
 					for (std::size_t index = first; index < last; ++index)
 					{
 						const std::string& path = paths[index];
 						const fs::path file = Bridge(svn_path) / uam::paths::PathFromUtf8(path);
+						// Without SVN's record of the file (no entry, revision or checksum), the stored text is read instead.
 						const auto found = recorded.find(path);
-						if (found == recorded.end()) throw MirrorError{"SVN refused a step the mirror needs; the diagnostic log has the reason."};
+						const bool known = found != recorded.end() && !found->second.second.empty();
 						std::string text;
-						if (!unknown.contains(path) && ReadFileBytes(file, text) && Sha1Hex(text) == found->second.first) continue;
-						const std::string stored = SvnOrThrow(m_home, {"cat", "--ignore-keywords", "--", Peg(Url(svn_path.empty() ? path : svn_path + "/" + path)) + found->second.second});
+						if (known && !unknown.contains(path) && ReadFileBytes(file, text) && Sha1Hex(text) == found->second.first) continue;
+						const std::string revision = known ? found->second.second : std::to_string(BridgeRevision(svn_path));
+						const std::string stored = SvnOrThrow(m_home, {"cat", "--ignore-keywords", "--", Peg(Url(svn_path.empty() ? path : svn_path + "/" + path)) + revision});
 						if (!WriteFileBytes(file, stored)) throw MirrorError{"UAM could not stage an SVN file in the mirror."};
 					}
 				}
@@ -937,7 +957,7 @@ namespace uam
 			{
 				const std::string xml = SvnOrThrow(m_home, {"log", "--xml", "--with-all-revprops", "-r", std::to_string(revision), "--", Url("")});
 				const auto entries = XmlElements(xml, "logentry");
-				if (entries.empty()) throw MirrorError{"SVN refused a step the mirror needs; the diagnostic log has the reason."};
+				if (entries.empty()) throw MirrorError{"SVN refused a step the mirror needs; the diagnostic log has the reason.", "svn log r" + std::to_string(revision) + ": no log entry: " + FirstLine(xml)};
 				RevisionInfo info;
 				info.author = XmlChildText(entries.front().body, "author");
 				info.date = XmlChildText(entries.front().body, "date");
@@ -976,7 +996,7 @@ namespace uam
 			long long HeadRevision()
 			{
 				long long head = 0;
-				if (!ParseRevision(SvnOrThrow(m_home, {"info", "--show-item", "revision", "--", Url("")}), head)) throw MirrorError{"SVN refused a step the mirror needs; the diagnostic log has the reason."};
+				if (!ParseRevision(SvnOrThrow(m_home, {"info", "--show-item", "revision", "--", Url("")}), head)) throw MirrorError{"SVN refused a step the mirror needs; the diagnostic log has the reason.", "svn info: no head revision"};
 				return head;
 			}
 
@@ -1211,12 +1231,14 @@ namespace uam
 			{
 				SvnGitMirrorResult result;
 				result.error = error.message;
+				result.diagnostic = error.detail;
 				return result;
 			}
-			catch (const std::exception&)
+			catch (const std::exception& error)
 			{
 				SvnGitMirrorResult result;
 				result.error = "The SVN mirror action failed; the diagnostic log has the reason.";
+				result.diagnostic = FirstLine(error.what());
 				return result;
 			}
 		}
