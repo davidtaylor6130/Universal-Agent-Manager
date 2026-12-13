@@ -439,13 +439,20 @@ if(UAM_ENABLE_SSH)
     src/remote/runner_bootstrap.cpp
   )
 endif()
+set(UAM_WEBHOOK_CORE_SOURCES)
 if(UAM_ENABLE_MOBILE_COMPANION)
   list(APPEND UAM_FEATURE_APP_SOURCES
     src/cef/companion_server.cpp
     src/cef/automation_handlers.cpp
     src/common/platform/companion_network_platform.cpp
-    src/common/platform/app_secret_store.cpp
   )
+  # Webhook signing secrets are kept by timer_service.cpp, a core source, so with webhooks the app secret store moves
+  # to the core objects (linked by both the app and uam_core_tests) instead of the app-only feature sources.
+  if(UAM_ENABLE_WEBHOOKS)
+    list(APPEND UAM_WEBHOOK_CORE_SOURCES src/common/platform/app_secret_store.cpp)
+  else()
+    list(APPEND UAM_FEATURE_APP_SOURCES src/common/platform/app_secret_store.cpp)
+  endif()
 endif()
 if(UAM_ENABLE_COMPUTER_USE)
   list(APPEND UAM_FEATURE_APP_SOURCES src/computer_use/computer_use_mcp_server.cpp)
@@ -661,6 +668,7 @@ endif()
 # Shared objects compile once for the app, core tests and connected handler fixtures.
 add_library(uam_core_objects OBJECT
   src/app/attachment_preview_service.cpp
+  ${UAM_WEBHOOK_CORE_SOURCES}
   ${UAM_ATTACHMENT_PREVIEW_PLATFORM}
   ${UAM_PLATFORM_IMPL_SOURCES}
   ${UAM_COMPUTER_USE_PLATFORM_SOURCES}
