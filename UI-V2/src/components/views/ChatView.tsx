@@ -421,9 +421,9 @@ function ProviderHandoffDialog({
         </div>
         {loweredPermissionNotice && <Notice tone="warning" title="Permission level lowered" dismissible={false}>{loweredPermissionNotice}</Notice>}
         <p className="text-xs" style={{ color: 'var(--text-3)' }}>Anything the current provider did not record in UAM will not transfer.</p>
-        {blockedReason && <div role="alert" className="rounded-md p-2 text-xs" style={{ border: '1px solid var(--yellow)', color: 'var(--yellow)' }}>{blockedReason}</div>}
+        {blockedReason && <Notice tone="warning" role="alert" title="Cannot switch yet" dismissible={false}>{blockedReason}</Notice>}
         {versionNote && <p className="text-xs" style={{ color: 'var(--text-2)' }}>{versionNote}</p>}
-        {uncertainDelivery && <div role="alert" className="rounded-md p-2 text-xs" style={{ border: '1px solid var(--yellow)', color: 'var(--yellow)' }}>UAM cannot confirm whether the provider received this chat's latest message. If it did, switching may run that prompt twice.{override.startsWith('stranded') && ' A held message has not been sent and will not be sent; its text stays in this chat.'}{override.endsWith('disconnected') && ' The previous provider keeps running until the host can be reached. UAM then stops it, and new messages wait for that.'}{activeGoal && ' The active goal will be blocked.'} Cancel to leave this chat unchanged.</div>}
+        {uncertainDelivery && <Notice tone="warning" role="alert" title="Delivery unconfirmed" dismissible={false}>UAM cannot confirm whether the provider received this chat's latest message. If it did, switching may run that prompt twice.{override.startsWith('stranded') && ' A held message has not been sent and will not be sent; its text stays in this chat.'}{override.endsWith('disconnected') && ' The previous provider keeps running until the host can be reached. UAM then stops it, and new messages wait for that.'}{activeGoal && ' The active goal will be blocked.'} Cancel to leave this chat unchanged.</Notice>}
       </div>
     </ConfirmDialog>
   )
@@ -3990,10 +3990,8 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                   {repositoryChanges?.error && (repositoryBaselineMissing ? (
                     <p role="status" className="px-3 py-2" style={{ color: 'var(--text-2)' }}>Unavailable for this chat. {repositoryChanges.error}</p>
                   ) : (
-                    <div role="alert" className="flex flex-wrap items-center justify-between gap-2 px-3 py-2" style={{ color: 'var(--error)' }}>
-                      <span>Could not read changes. {repositoryChanges.error}</span>
-                      <Button type="button" size="sm" variant="secondary" onClick={() => setRepositoryReviewRetry((count) => count + 1)}>Retry</Button>
-                    </div>
+                    <div className="px-3 pt-2"><Notice tone="error" title="Could not read changes." dismissible={false}
+                      actions={<Button type="button" size="sm" variant="secondary" onClick={() => setRepositoryReviewRetry((count) => count + 1)}>Retry</Button>}>{repositoryChanges.error}</Notice></div>
                   ))}
                   {repositoryChanges && (
                     <ChangedFilesTree

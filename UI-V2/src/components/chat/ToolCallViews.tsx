@@ -13,7 +13,7 @@ import type {
   AcpToolCall,
 } from '../../store/useAppStore'
 import type { Message } from '../../types/message'
-import { Button, Chip, Dialog, EXIT_MS, IconButton, RowButton, Tab, Tabs, Tooltip, motionAllowed, usePresence } from '../ui'
+import { Button, Chip, Dialog, EXIT_MS, IconButton, RowButton, Tab, Tabs, Tooltip, motionAllowed, usePresence, FieldError, Notice } from '../ui'
 import { isCefContext, sendToCEF } from '../../ipc/cefBridge'
 import { formatReadableToolOutput, redactSecretRequestTool } from './toolOutputFormat'
 import {
@@ -242,13 +242,9 @@ export function PermissionInlineCard({
         <p className="mb-2 text-[11px]" data-testid="permission-rule-notice" style={{ color: 'var(--text-2)' }}>{permission.ruleNotice}</p>
       )}
       {permission.safetyRequiresApproval && (
-        <div
-          role="alert"
-          className="mb-2 rounded-md px-2 py-1.5 text-[11px]"
-          style={{ border: '1px solid color-mix(in srgb, var(--yellow) 55%, var(--border))', background: 'color-mix(in srgb, var(--yellow) 10%, var(--surface))', color: 'var(--text-2)' }}
-        >
-          {permission.safetyRisk === 'warn_high' ? 'High-risk' : 'Command safety'} warning ({permission.safetyTier ?? 'medium'} tier). Approve or deny this action.
-        </div>
+        <Notice tone="warning" role="alert" title={`${permission.safetyRisk === 'warn_high' ? 'High-risk' : 'Command safety'} warning`} dismissible={false}>
+          ({permission.safetyTier ?? 'medium'} tier). Approve or deny this action.
+        </Notice>
       )}
       {waitIsStale && (
         <div
@@ -315,7 +311,7 @@ export function PermissionInlineCard({
           </Chip>
         ))}
       </div>
-      {submitError && <div role="alert" className="mt-2 text-[11px]" style={{ color: 'var(--error)' }}>{submitError}</div>}
+      <FieldError className="mt-2">{submitError}</FieldError>
     </div>
   )
 }
@@ -612,12 +608,8 @@ function ToolCallDetails({
               </span>
             </div>
           )}
-          {contentError && (
-            <div role="alert" className="mb-2 flex items-center gap-2 text-[11px]" style={{ color: 'var(--error)' }}>
-              <span>{contentError}</span>
-              <Chip className="h-7 px-2" disabled={contentLoading} onClick={() => void loadContent(retryOffset)}>Retry</Chip>
-            </div>
-          )}
+          {contentError && <Notice tone="error" title="Output not loaded" dismissible={false}
+            actions={<Chip className="h-7 px-2" disabled={contentLoading} onClick={() => void loadContent(retryOffset)}>Retry</Chip>}>{contentError}</Notice>}
           <pre
             ref={outputRef}
             onScroll={event => {
@@ -653,7 +645,7 @@ function ToolCallDetails({
               {managedTranscriptLoading ? 'Loading transcript…' : 'View managed agent transcript'}
             </button>
           )}
-          {managedTranscriptError && <div role="alert" className="mt-2 text-xs" style={{ color: 'var(--error)' }}>{managedTranscriptError}</div>}
+          <FieldError className="mt-2">{managedTranscriptError}</FieldError>
           {managedTranscript && (
             <section className="mt-3 grid gap-2" aria-label="Managed agent transcript">
               <div className="flex items-center justify-between gap-2 text-xs">

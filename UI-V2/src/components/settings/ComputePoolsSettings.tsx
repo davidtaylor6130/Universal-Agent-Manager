@@ -5,7 +5,7 @@ import { useAppStore } from '../../store/useAppStore'
 import type { ComputePool, ComputePoolMember, HostAdmissionSettings } from '../../store/cpp/types'
 import { buildModelOptions } from '../chat/modelOptions'
 import { DEFAULT_PROVIDER_ID, providerShortName } from '../../utils/providerMetadata'
-import { Button, ConfirmDialog, Dialog, EXIT_MS, IconButton, MenuSelect, Presence, Reveal, motionAllowed, scaledMs } from '../ui'
+import { Button, ConfirmDialog, Dialog, EXIT_MS, IconButton, MenuSelect, Presence, Reveal, motionAllowed, scaledMs, FieldError } from '../ui'
 import { SaveButton, SettingRow, SettingsField, SettingsSection } from './SettingsPrimitives'
 
 const MIN_LIMIT = 1
@@ -76,7 +76,7 @@ function HostLimitsSettings() {
       <div className="uam-set-fields">{LOAD_FIELDS.map(field)}</div>
       <p className="uam-prov-sub">Load limits apply once live load readings are available; until then only the slot counts apply.</p>
       <div className="uam-set-actions flex items-center justify-end gap-2">
-        {(error || saveError) && <p className="mr-auto text-sm" role="alert">{error || saveError}</p>}
+        <FieldError className="mr-auto">{error || saveError}</FieldError>
         <Button size="sm" disabled={busy || !dirty} onClick={() => setDraft(saved)}>Discard</Button>
         <SaveButton saving={busy} loading={busy} disabled={busy || !dirty || Boolean(error)} onClick={() => void persist()}>Save limits</SaveButton>
       </div>

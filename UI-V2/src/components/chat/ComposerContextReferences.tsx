@@ -1,12 +1,12 @@
 import { useCallback, useId, useLayoutEffect, useRef, useState } from 'react'
-import { CircleAlert, LoaderCircle, X } from 'lucide-react'
+import { LoaderCircle } from 'lucide-react'
 import type { ContextReference } from '../../types/contextReference'
 import { readChatComposerDraft, subscribeChatComposerDraft, writeChatComposerDraft } from '../../utils/composerDraftStorage'
 import { CONTEXT_REFERENCE_MAX_COUNT } from '../../utils/contextReferences'
 import { captureWorkspaceFileReference } from '../../utils/fileContextReferences'
 import { captureRepositoryContextReference, type RepositoryReferenceKind } from '../../utils/repositoryContextReferences'
 import { useAppStore } from '../../store/useAppStore'
-import { Dialog, IconButton } from '../ui'
+import { Dialog, Notice } from '../ui'
 import { ContextChip } from './ContextChip'
 
 function capturedTime(value: string) {
@@ -163,11 +163,7 @@ export function ComposerReferenceChips({ references }: { references: ComposerRef
         <LoaderCircle size={12} className="uam-reference-pending__spinner" /><span className="truncate">{PENDING_COPY(pending)}</span>
       </span>}
     </div>}
-    {error && <div role="alert" className="flex items-center gap-2 pt-2 text-xs" style={{ color: 'var(--error)' }}>
-      <CircleAlert size={12} aria-hidden style={{ color: 'var(--error)' }} />
-      <span className="min-w-0 flex-1">{error}</span>
-      <IconButton icon={<X size={12} />} label="Dismiss reference error" size="sm" onClick={references.dismissError} />
-    </div>}
+    {error && <div className="pt-2"><Notice key={error} tone="error" title="Reference not added" dismissLabel="Dismiss reference error" onDismiss={references.dismissError}>{error}</Notice></div>}
     {selected && <SnapshotDialog snapshot={selected.snapshot} label={selected.label} onClose={closeSnapshot} />}
   </div></>
 }

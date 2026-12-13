@@ -2006,7 +2006,7 @@ function WorkspaceFolderRecoveryModal({
               Checking saved workspace locations…
             </div>
           )}
-          {error && <div role="alert" className="rounded-md p-3 text-sm" style={{ color: 'var(--error)', background: 'var(--surface-up)', border: '1px solid var(--border)' }}>{error}</div>}
+          {error && <Notice tone="error" title="Recovery check failed" dismissible={false}>{error}</Notice>}
           {!loading && preview && (
             <div className="grid gap-4">
               {preview.groups.length > 0 && (
