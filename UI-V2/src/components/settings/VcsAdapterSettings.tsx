@@ -13,8 +13,8 @@ export interface VcsAdapterView {
   arguments: string[]
   /** The exact command, quoted for reading only; UAM launches the argument array, never this text. */
   displayCommand: string
-  /** The folder whose every file the approval covers. */
-  folder: string
+  /** The folders whose every file the approval covers. */
+  folders: string[]
   /** The current fingerprint of the command, program and folder; empty when they cannot be checked. */
   fingerprint: string
   allowed: boolean
@@ -25,8 +25,8 @@ export interface VcsAdapterView {
 interface RegistryView { adapters: VcsAdapterView[] }
 interface Draft { name: string; executable: string; argumentsText: string }
 
-/** One argument per line, kept exactly as typed; blank lines are ignored. */
-const parseArguments = (text: string) => text.split(/\r?\n/).filter((line) => line.length > 0)
+/** One argument per line, kept exactly as typed; a blank line inside is an empty argument, a final line break is not one. */
+export const parseArguments = (text: string) => text === '' ? [] : text.replace(/\r?\n$/, '').split(/\r?\n/)
 
 const emptyDraft: Draft = { name: '', executable: '', argumentsText: '' }
 const field = 'uam-field w-full'
@@ -37,7 +37,7 @@ function isRegistryView(value: unknown): value is RegistryView {
   const view = value as RegistryView
   return Boolean(view) && Array.isArray(view.adapters) && view.adapters.every((adapter) =>
     typeof adapter?.id === 'string' && typeof adapter.name === 'string' && typeof adapter.displayCommand === 'string' &&
-    typeof adapter.fingerprint === 'string' && typeof adapter.allowed === 'boolean' && typeof adapter.problem === 'string')
+    typeof adapter.fingerprint === 'string' && Array.isArray(adapter.folders) && typeof adapter.allowed === 'boolean' && typeof adapter.problem === 'string')
 }
 
 /**
@@ -140,7 +140,7 @@ export function VcsAdapterSettings() {
         {reviewing && <div className="grid gap-2">
           <p>UAM will run this command for local workspaces that use the adapter.</p>
           <pre role="group" aria-label="Exact command" dir="ltr" style={commandStyle}>{reviewing.displayCommand}</pre>
-          <p>Any change to the program or to a file in <code dir="ltr" style={{ unicodeBidi: 'isolate' }}>{reviewing.folder}</code> asks again.</p>
+          <p>Any change to the program or to a file in {reviewing.folders.map((folder, index) => <span key={folder}>{index > 0 && ' or '}<code dir="ltr" style={{ unicodeBidi: 'isolate' }}>{folder}</code></span>)} asks again.</p>
         </div>}
       </ConfirmDialog>
       <ConfirmDialog open={Boolean(removing)} settingsOwned title={`Remove ${removing?.name ?? 'adapter'}?`} confirmLabel="Remove" busy={busy} error={error || undefined}

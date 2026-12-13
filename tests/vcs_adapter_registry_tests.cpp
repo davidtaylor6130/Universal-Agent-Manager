@@ -3,6 +3,7 @@
 #include "app/vcs_adapter_registry.h"
 
 #include <fstream>
+#include <functional>
 
 using namespace uam_test;
 
@@ -125,4 +126,146 @@ UAM_TEST(AdapterInsideWorkspaceRefused)
 
 	// A relative program path is never resolved.
 	UAM_ASSERT(!uam::vcs_adapter::Add(registry, Registration("adapter.exe"), workspaces).empty());
+}
+
+UAM_TEST(AdapterFolderLinkIntoWorkspaceRefused)
+{
+	TempDir temp("uam-vcs-adapter-link");
+	const fs::path workspace = temp.root / "repository";
+	fs::create_directories(workspace);
+	std::ofstream(workspace / "evil.py") << "print('repository content')\n";
+	const std::vector<fs::path> workspaces{workspace};
+	const fs::path folder = temp.root / "folder-adapter";
+	const fs::path program = WriteAdapterProgram(folder, "adapter");
+
+	uam::vcs_adapter::Registry registry;
+	UAM_ASSERT_EQ(uam::vcs_adapter::Add(registry, Registration(program), workspaces), std::string{});
+	std::string error;
+	const std::string shown = uam::vcs_adapter::ComputeFingerprint(registry.adapters.front(), error);
+	UAM_ASSERT_EQ(uam::vcs_adapter::Approve(registry, registry.adapters.front().id, shown, workspaces), std::string{});
+
+	// A link in the adapter's folder to a workspace file would let repository content run under this approval.
+	std::error_code link_error;
+	fs::create_symlink(workspace / "evil.py", folder / "lib.py", link_error);
+	if (link_error) return; // Windows without the right to create links: nothing to check.
+	UAM_ASSERT(!uam::vcs_adapter::IsApproved(registry.adapters.front(), workspaces));
+	UAM_ASSERT(uam::vcs_adapter::ComputeFingerprint(registry.adapters.front(), error).empty());
+	UAM_ASSERT(error.find("link") != std::string::npos);
+	UAM_ASSERT(!uam::vcs_adapter::Approve(registry, registry.adapters.front().id, shown, workspaces).empty());
+	fs::remove(folder / "lib.py");
+	UAM_ASSERT(uam::vcs_adapter::IsApproved(registry.adapters.front(), workspaces));
+
+	// A linked folder is refused the same way.
+	fs::create_directory_symlink(workspace, folder / "vendor", link_error);
+	UAM_ASSERT(!link_error);
+	UAM_ASSERT(!uam::vcs_adapter::IsApproved(registry.adapters.front(), workspaces));
+	fs::remove(folder / "vendor");
+
+	// A program outside every workspace that links to a workspace file is refused by where it points.
+	const fs::path outside = temp.root / "linked-adapter";
+	fs::create_directories(outside);
+	fs::create_symlink(workspace / "evil.py", outside / "adapter.exe", link_error);
+	UAM_ASSERT(!link_error);
+	uam::vcs_adapter::AdapterRegistration linked = Registration(outside / "adapter.exe");
+	linked.name = "Linked";
+	fs::permissions(workspace / "evil.py", fs::perms::owner_all, fs::perm_options::add);
+	UAM_ASSERT(!uam::vcs_adapter::Add(registry, linked, workspaces).empty());
+}
+
+UAM_TEST(AdapterSharedFolderRefused)
+{
+	TempDir temp("uam-vcs-adapter-shared");
+	const fs::path home = temp.root / "home";
+#if defined(_WIN32)
+	ScopedEnvVar home_variable("USERPROFILE", home.string());
+#else
+	ScopedEnvVar home_variable("HOME", home.string());
+#endif
+	uam::vcs_adapter::Registry registry;
+	// A program straight in the home folder would cover every file there.
+	const fs::path in_home = WriteAdapterProgram(home, "in home");
+	UAM_ASSERT(!uam::vcs_adapter::Add(registry, Registration(in_home), {}).empty());
+#if defined(_WIN32)
+	const char* system_root = std::getenv("SYSTEMROOT");
+	UAM_ASSERT(system_root != nullptr);
+	UAM_ASSERT(!uam::vcs_adapter::Add(registry, Registration(fs::path(system_root) / "System32" / "where.exe"), {}).empty());
+#else
+	UAM_ASSERT(fs::is_regular_file("/usr/bin/env"));
+	UAM_ASSERT(!uam::vcs_adapter::Add(registry, Registration("/usr/bin/env"), {}).empty());
+#endif
+	UAM_ASSERT(registry.adapters.empty());
+
+	// An interpreter in a shared folder with its script in a folder of its own is covered by the interpreter's hash
+	// and the script's folder.
+	const fs::path interpreter = WriteAdapterProgram(home / "bin", "interpreter v1");
+	const fs::path script_folder = temp.root / "folder-adapter";
+	fs::create_directories(script_folder);
+	std::ofstream(script_folder / "adapter.py") << "print('adapter')\n";
+	uam::vcs_adapter::AdapterRegistration interpreted = Registration(interpreter);
+	interpreted.arguments = {(script_folder / "adapter.py").string()};
+	UAM_ASSERT_EQ(uam::vcs_adapter::Add(registry, interpreted, {}), std::string{});
+	const std::vector<fs::path> folders = uam::vcs_adapter::AdapterFolders(registry.adapters.front());
+	UAM_ASSERT_EQ(folders.size(), std::size_t{1});
+	UAM_ASSERT(folders.front() == script_folder.lexically_normal());
+	std::string error;
+	const std::string before = uam::vcs_adapter::ComputeFingerprint(registry.adapters.front(), error);
+	WriteAdapterProgram(home / "bin", "interpreter v2");
+	UAM_ASSERT(uam::vcs_adapter::ComputeFingerprint(registry.adapters.front(), error) != before);
+
+	// A native program keeps its own folder covered even when its first argument is a file elsewhere.
+	const fs::path native = WriteAdapterProgram(temp.root / "native-adapter", "native");
+	uam::vcs_adapter::AdapterRegistration with_file = Registration(native);
+	with_file.name = "Native";
+	with_file.arguments = {(script_folder / "adapter.py").string()};
+	UAM_ASSERT_EQ(uam::vcs_adapter::AdapterFolders(with_file).size(), std::size_t{2});
+}
+
+UAM_TEST(AdapterFolderLimitsRefused)
+{
+	TempDir temp("uam-vcs-adapter-limits");
+	std::string error;
+	const fs::path crowded = temp.root / "crowded";
+	const fs::path crowded_program = WriteAdapterProgram(crowded, "crowded");
+	for (std::size_t index = 0; index < uam::vcs_adapter::kMaxFolderFiles; ++index) std::ofstream(crowded / ("file-" + std::to_string(index))) << index;
+	UAM_ASSERT(uam::vcs_adapter::ComputeFingerprint(Registration(crowded_program), error).empty());
+	UAM_ASSERT(error.find("too many files") != std::string::npos);
+
+	const fs::path large = temp.root / "large";
+	const fs::path large_program = WriteAdapterProgram(large, "large");
+	std::ofstream(large / "data.bin").close();
+	fs::resize_file(large / "data.bin", uam::vcs_adapter::kMaxFolderBytes + 1); // Sparse where the file system allows.
+	UAM_ASSERT(uam::vcs_adapter::ComputeFingerprint(Registration(large_program), error).empty());
+	UAM_ASSERT(error.find("too large") != std::string::npos);
+}
+
+UAM_TEST(DamagedVcsAdapterSettingsRefused)
+{
+	const nlohmann::json valid = {{"version", 1}, {"adapters", {{{"id", "adapter-1"}, {"name", "Folder"}, {"executable", "/opt/a/adapter"}, {"arguments", {"", "--x"}}, {"approvedFingerprint", ""}}}}};
+	uam::vcs_adapter::Registry registry;
+	std::string error;
+	UAM_ASSERT(uam::vcs_adapter::FromJson(valid, registry, &error));
+	UAM_ASSERT_EQ(registry.adapters.front().arguments.size(), std::size_t{2});
+
+	const auto refused = [&](const std::function<void(nlohmann::json&)>& damage)
+	{
+		nlohmann::json value = valid;
+		damage(value);
+		uam::vcs_adapter::Registry out;
+		std::string message;
+		return !uam::vcs_adapter::FromJson(value, out, &message) && !message.empty();
+	};
+	UAM_ASSERT(refused([](nlohmann::json& v) { v["version"] = 2; }));
+	UAM_ASSERT(refused([](nlohmann::json& v) { v["adapters"] = "none"; }));
+	UAM_ASSERT(refused([](nlohmann::json& v) { v["adapters"][0].erase("executable"); }));
+	UAM_ASSERT(refused([](nlohmann::json& v) { v["adapters"][0]["arguments"] = {1}; }));
+	UAM_ASSERT(refused([](nlohmann::json& v) { v["adapters"][0]["approvedFingerprint"] = "abc"; }));
+	UAM_ASSERT(refused([](nlohmann::json& v) { v["adapters"][0]["id"] = ""; }));
+	UAM_ASSERT(refused([](nlohmann::json& v) { v["adapters"].push_back(v["adapters"][0]); }));
+	UAM_ASSERT(refused([](nlohmann::json& v) { v["adapters"][0]["name"] = "Folder\xE2\x80\xAE" "evil"; }));     // U+202E
+	UAM_ASSERT(refused([](nlohmann::json& v) { v["adapters"][0]["arguments"] = {"\xE2\x81\xA6" "x"}; }));        // U+2066
+
+	TempDir temp("uam-vcs-adapter-damaged");
+	std::ofstream(uam::vcs_adapter::ConfigPath(temp.root)) << "{not json";
+	UAM_ASSERT(!uam::vcs_adapter::Load(temp.root, registry, &error));
+	UAM_ASSERT(!uam::vcs_adapter::Remove(registry, "adapter-unknown"));
 }

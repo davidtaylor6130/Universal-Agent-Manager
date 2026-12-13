@@ -43,24 +43,28 @@ namespace uam::vcs_adapter
 		bool operator==(const Registry&) const = default;
 	};
 
-	/// <summary>The folder an approval covers: the folder of the first argument that names an existing absolute file
-	/// (the script of an interpreter command such as `python3 /opt/folder-adapter/adapter.py`), otherwise the
-	/// executable's own folder.</summary>
-	std::filesystem::path AdapterFolder(const AdapterRegistration& adapter);
+	/// <summary>The folders an approval covers, every file in each: the program's own folder, and for an interpreter
+	/// command such as `python3 /opt/folder-adapter/adapter.py` (an absolute existing file as the first argument) that
+	/// script's folder too. An interpreter in a shared system folder is covered by its own hash, not its folder.</summary>
+	std::vector<std::filesystem::path> AdapterFolders(const AdapterRegistration& adapter);
 	/// <summary>The command for people to read before allowing it. Quoting is for display only.</summary>
 	std::string DisplayCommand(const AdapterRegistration& adapter);
 	/// <summary>One plain line why the adapter cannot be registered or launched, or empty. Refuses an executable,
 	/// script or adapter folder inside any of `workspaces`, and a shared system or home folder.</summary>
 	std::string ValidationError(const AdapterRegistration& adapter, const std::vector<std::filesystem::path>& workspaces);
 	/// <summary>SHA-256 over the command line, the executable's content and every file in the adapter folder (path
-	/// and content). Empty with one plain line in `error` when a file cannot be read or the folder is too large.</summary>
+	/// and content). Empty with one plain line in `error` when a file cannot be read, a covered folder holds a link or
+	/// anything but files and folders, or the folders are too large. Reads every byte; call it off the UI thread.</summary>
 	std::string ComputeFingerprint(const AdapterRegistration& adapter, std::string& error);
+	/// <summary>For showing state only: the last full fingerprint while no covered file's path, size or modification time
+	/// changed, otherwise a full ComputeFingerprint. Approval and launch use ComputeFingerprint.</summary>
+	std::string DisplayFingerprint(const AdapterRegistration& adapter, std::string& error);
 	/// <summary>True when the adapter is valid and its current fingerprint is the one the person allowed.</summary>
 	bool IsApproved(const AdapterRegistration& adapter, const std::vector<std::filesystem::path>& workspaces);
 
 	/// <summary>Adds a new adapter with a fresh id and no approval. Returns one plain line on refusal.</summary>
 	std::string Add(Registry& registry, AdapterRegistration adapter, const std::vector<std::filesystem::path>& workspaces);
-	/// <summary>Records the approval when `shown_fingerprint` is still the adapter's current fingerprint.</summary>
+	/// <summary>Records the approval when `shown_fingerprint` is still the adapter's current fingerprint. Hashes once.</summary>
 	std::string Approve(Registry& registry, std::string_view id, std::string_view shown_fingerprint, const std::vector<std::filesystem::path>& workspaces);
 	bool Remove(Registry& registry, std::string_view id);
 	const AdapterRegistration* Find(const Registry& registry, std::string_view id);

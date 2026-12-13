@@ -1,7 +1,7 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { VcsAdapterSettings, type VcsAdapterView } from './VcsAdapterSettings'
+import { VcsAdapterSettings, parseArguments, type VcsAdapterView } from './VcsAdapterSettings'
 
 ;(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
@@ -13,7 +13,7 @@ vi.mock('../../utils/appFailure', () => ({ reportAppFailure: failure, reportAppN
 
 const adapter = (patch: Partial<VcsAdapterView> = {}): VcsAdapterView => ({
   id: 'adapter-1', name: 'Folder', executable: '/usr/bin/python3', arguments: ['/opt/folder-adapter/adapter.py'],
-  displayCommand: '/usr/bin/python3 /opt/folder-adapter/adapter.py', folder: '/opt/folder-adapter',
+  displayCommand: '/usr/bin/python3 /opt/folder-adapter/adapter.py', folders: ['/opt/folder-adapter'],
   fingerprint: 'a'.repeat(64), allowed: false, problem: '', ...patch,
 })
 
@@ -57,15 +57,20 @@ afterEach(() => { act(() => root.unmount()); host.remove() })
 const render = async () => { act(() => root.render(<VcsAdapterSettings />)); await flush() }
 
 describe('VCS adapter settings', () => {
+  it('keeps arguments exactly, including empty ones, without a trailing one', () => {
+    expect(parseArguments('')).toEqual([])
+    expect(parseArguments('a\r\n\n b \n')).toEqual(['a', '', ' b '])
+  })
+
   it('registers an adapter with one argument per line, then allows it after showing the exact command', async () => {
     await render()
     expect(document.body.textContent).toContain('No adapters yet.')
     await click(button('Add adapter'))
     setValue(document.getElementById('vcs-adapter-name') as HTMLInputElement, 'Folder')
     setValue(document.getElementById('vcs-adapter-program') as HTMLInputElement, ' /usr/bin/python3 ')
-    setValue(document.getElementById('vcs-adapter-arguments') as HTMLTextAreaElement, '/opt/folder-adapter/adapter.py\n\n--two words')
+    setValue(document.getElementById('vcs-adapter-arguments') as HTMLTextAreaElement, '/opt/folder-adapter/adapter.py\n\n--two words\n')
     await click(button('Add'))
-    expect(send).toHaveBeenCalledWith({ action: 'addVcsAdapter', payload: { name: 'Folder', executable: '/usr/bin/python3', arguments: ['/opt/folder-adapter/adapter.py', '--two words'] } })
+    expect(send).toHaveBeenCalledWith({ action: 'addVcsAdapter', payload: { name: 'Folder', executable: '/usr/bin/python3', arguments: ['/opt/folder-adapter/adapter.py', '', '--two words'] } })
     expect(document.querySelector('[role="alertdialog"]')).toBeNull()
     expect(notice).toHaveBeenCalledWith('VCS adapter added.', 'success')
 

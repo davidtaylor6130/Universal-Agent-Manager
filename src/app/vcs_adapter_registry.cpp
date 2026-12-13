@@ -10,6 +10,8 @@
 #include <array>
 #include <cctype>
 #include <fstream>
+#include <map>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <system_error>
@@ -28,6 +30,25 @@ namespace uam::vcs_adapter
 		bool HasControlCharacter(std::string_view value)
 		{
 			return std::ranges::any_of(value, [](char c) { return static_cast<unsigned char>(c) < 0x20 || c == 0x7f; });
+		}
+
+		/// Invisible or reordering characters (zero-width, bidirectional overrides and isolates, no-break space) would make
+		/// the shown command differ from what runs, so they are refused rather than displayed.
+		bool HasMisleadingCharacter(std::string_view value)
+		{
+			for (std::size_t index = 0; index + 1 < value.size(); ++index)
+			{
+				const unsigned char first = static_cast<unsigned char>(value[index]);
+				const unsigned char second = static_cast<unsigned char>(value[index + 1]);
+				if (first == 0xC2 && (second == 0xA0 || second == 0xAD || (second >= 0x80 && second <= 0x9F))) return true; // U+00A0, U+00AD, C1 controls
+				if (first == 0xD8 && second == 0x9C) return true; // U+061C
+				if (index + 2 >= value.size()) continue;
+				const unsigned char third = static_cast<unsigned char>(value[index + 2]);
+				if (first == 0xE2 && second == 0x80 && ((third >= 0x8B && third <= 0x8F) || (third >= 0xA8 && third <= 0xAF))) return true; // U+200B-200F, U+2028-202F
+				if (first == 0xE2 && second == 0x81 && third >= 0xA0 && third <= 0xAF) return true; // U+2060-206F
+				if (first == 0xEF && second == 0xBB && third == 0xBF) return true; // U+FEFF
+			}
+			return false;
 		}
 
 		std::string Lower(std::string value)
@@ -134,25 +155,35 @@ namespace uam::vcs_adapter
 			if (name.empty()) return "Give the adapter a name.";
 			if (name.size() > kMaxNameBytes) return "The adapter name is too long.";
 			if (HasControlCharacter(name)) return "The adapter name must be one line.";
+			if (HasMisleadingCharacter(name)) return "The adapter name cannot contain invisible or direction-changing characters.";
 			if (adapter.executable.empty()) return "Set the full path of the adapter's program.";
-			if (adapter.executable.size() > kMaxPathBytes || HasControlCharacter(adapter.executable)) return "The adapter's program path is not valid.";
+			if (adapter.executable.size() > kMaxPathBytes || HasControlCharacter(adapter.executable) || HasMisleadingCharacter(adapter.executable))
+				return "The adapter's program path is not valid.";
 			if (adapter.arguments.size() > kMaxArgumentCount) return "An adapter can have at most 32 arguments.";
 			for (const std::string& argument : adapter.arguments)
+			{
 				if (argument.size() > kMaxArgumentBytes || HasControlCharacter(argument)) return "Each adapter argument must be one line without control characters.";
+				if (HasMisleadingCharacter(argument)) return "Adapter arguments cannot contain invisible or direction-changing characters.";
+			}
 			if (!adapter.approved_fingerprint.empty() && (adapter.approved_fingerprint.size() != 64 || adapter.approved_fingerprint.find_first_not_of("0123456789abcdef") != std::string::npos))
 				return "The saved adapter approval is not valid.";
 			return "";
 		}
 	} // namespace
 
-	fs::path AdapterFolder(const AdapterRegistration& adapter)
+	std::vector<fs::path> AdapterFolders(const AdapterRegistration& adapter)
 	{
-		for (const std::string& argument : adapter.arguments)
+		const fs::path program_folder = uam::paths::LexicallyNormalPath(uam::paths::PathFromUtf8(adapter.executable)).parent_path();
+		fs::path script_folder;
+		if (!adapter.arguments.empty())
 		{
-			const fs::path candidate = uam::paths::PathFromUtf8(argument);
-			if (candidate.is_absolute() && IsRegularFile(candidate)) return uam::paths::LexicallyNormalPath(candidate).parent_path();
+			const fs::path script = uam::paths::PathFromUtf8(adapter.arguments.front());
+			if (script.is_absolute() && IsRegularFile(script)) script_folder = uam::paths::LexicallyNormalPath(script).parent_path();
 		}
-		return uam::paths::LexicallyNormalPath(uam::paths::PathFromUtf8(adapter.executable)).parent_path();
+		if (script_folder.empty()) return {program_folder};
+		// An interpreter in a system folder is covered by its own hash; any other program folder is covered in full.
+		if (IsSharedFolder(program_folder) || SamePath(program_folder, script_folder)) return {script_folder};
+		return {program_folder, script_folder};
 	}
 
 	std::string DisplayCommand(const AdapterRegistration& adapter)
@@ -195,55 +226,135 @@ namespace uam::vcs_adapter
 #else
 		if (::access(executable.c_str(), X_OK) != 0) return "The adapter's program is not executable.";
 #endif
-		const fs::path folder = AdapterFolder(adapter);
-		std::vector<fs::path> checked{executable, folder};
+		const std::vector<fs::path> folders = AdapterFolders(adapter);
+		std::vector<fs::path> files{executable};
 		for (const std::string& argument : adapter.arguments)
-			if (const fs::path path = uam::paths::PathFromUtf8(argument); path.is_absolute()) checked.push_back(path);
-		// A repository's content is not trusted, so nothing the adapter runs may come from a workspace.
+			if (const fs::path path = uam::paths::PathFromUtf8(argument); path.is_absolute()) files.push_back(path);
+		// A repository's content is not trusted, so nothing the adapter runs may come from a workspace. IsInside also
+		// compares the targets links resolve to, so a link outside a workspace to a file inside one is refused.
 		for (const fs::path& workspace : workspaces)
-			for (const fs::path& path : checked)
-				if (IsInside(workspace, path) || IsInside(path, workspace)) return "The adapter lies inside a workspace. Install it in a folder of its own.";
-		if (IsSharedFolder(folder)) return "The adapter's folder is shared with other programs. Install it in a folder of its own.";
+		{
+			for (const fs::path& path : files)
+				if (IsInside(workspace, path)) return "The adapter lies inside a workspace. Install it in a folder of its own.";
+			for (const fs::path& folder : folders)
+				if (IsInside(workspace, folder) || IsInside(folder, workspace)) return "The adapter lies inside a workspace. Install it in a folder of its own.";
+		}
+		for (const fs::path& folder : folders)
+			if (IsSharedFolder(folder)) return "The adapter's folder is shared with other programs. Install it in a folder of its own.";
 		return "";
 	}
+
+	namespace
+	{
+		struct CoveredFile
+		{
+			std::string key;
+			fs::path path;
+			std::uintmax_t size = 0;
+			std::int64_t modified = 0;
+		};
+
+		/// Lists every file in the covered folders without reading them. Links, and anything but files and folders, are
+		/// refused: a link could let a workspace file run under an approval that never saw it change.
+		bool ListCoveredFiles(const std::vector<fs::path>& folders, std::vector<CoveredFile>& files, std::string& error)
+		{
+			std::uintmax_t total = 0;
+			for (const fs::path& folder : folders)
+			{
+				std::error_code iterate_error;
+				for (fs::recursive_directory_iterator it(folder, fs::directory_options::none, iterate_error), end; !iterate_error && it != end; it.increment(iterate_error))
+				{
+					std::error_code status_error;
+					const fs::file_status status = it->symlink_status(status_error);
+					if (status_error)
+					{
+						error = "The adapter's folder could not be read.";
+						return false;
+					}
+					if (fs::is_symlink(status))
+					{
+						error = "The adapter's folder contains a link. Install the adapter as plain files in a folder of its own.";
+						return false;
+					}
+					if (fs::is_directory(status)) continue;
+					if (!fs::is_regular_file(status))
+					{
+						error = "The adapter's folder contains something other than files and folders.";
+						return false;
+					}
+					if (files.size() >= kMaxFolderFiles)
+					{
+						error = "The adapter's folder holds too many files. Install it in a folder of its own.";
+						return false;
+					}
+					CoveredFile file;
+					file.path = it->path();
+					file.key = uam::paths::Utf8PathString(folder) + "\n" + uam::paths::PortablePathString(it->path().lexically_relative(folder));
+					file.size = it->file_size(status_error);
+					const auto modified = it->last_write_time(status_error);
+					if (status_error)
+					{
+						error = "The adapter's folder could not be read.";
+						return false;
+					}
+					file.modified = static_cast<std::int64_t>(modified.time_since_epoch().count());
+					total += file.size;
+					if (total > kMaxFolderBytes)
+					{
+						error = "The adapter's folder is too large to check. Install it in a folder of its own.";
+						return false;
+					}
+					files.push_back(std::move(file));
+				}
+				if (iterate_error)
+				{
+					error = "The adapter's folder could not be read.";
+					return false;
+				}
+			}
+			std::ranges::sort(files, {}, &CoveredFile::key);
+			return true;
+		}
+
+		/// What the display cache compares: the command, the program and each covered file's path, size and time.
+		std::string StatSignature(const AdapterRegistration& adapter, const std::vector<CoveredFile>& files)
+		{
+			std::string signature = DisplayCommand(adapter);
+			std::error_code error;
+			const fs::path executable = uam::paths::PathFromUtf8(adapter.executable);
+			signature += "\n" + uam::paths::Utf8PathString(fs::canonical(executable, error)) + "\n" + std::to_string(fs::file_size(executable, error)) + "\n" +
+			    std::to_string(fs::last_write_time(executable, error).time_since_epoch().count());
+			for (const CoveredFile& file : files) signature += "\n" + file.key + "\n" + std::to_string(file.size) + "\n" + std::to_string(file.modified);
+			return signature;
+		}
+
+		std::mutex& CacheMutex()
+		{
+			static std::mutex mutex;
+			return mutex;
+		}
+
+		std::map<std::string, std::pair<std::string, std::string>>& Cache()
+		{
+			static std::map<std::string, std::pair<std::string, std::string>> cache;
+			return cache;
+		}
+	} // namespace
 
 	std::string ComputeFingerprint(const AdapterRegistration& adapter, std::string& error)
 	{
 		error.clear();
 		const fs::path executable = uam::paths::PathFromUtf8(adapter.executable);
-		const fs::path folder = AdapterFolder(adapter);
-		std::vector<std::pair<std::string, fs::path>> files;
-		std::uintmax_t total = 0;
-		std::error_code iterate_error;
-		for (fs::recursive_directory_iterator it(folder, fs::directory_options::none, iterate_error), end; !iterate_error && it != end; it.increment(iterate_error))
-		{
-			std::error_code status_error;
-			const fs::file_status status = it->symlink_status(status_error);
-			if (status_error) break;
-			if (fs::is_directory(status)) continue;
-			if (files.size() >= kMaxFolderFiles)
-			{
-				error = "The adapter's folder holds too many files. Install it in a folder of its own.";
-				return {};
-			}
-			files.emplace_back(uam::paths::PortablePathString(it->path().lexically_relative(folder)), it->path());
-			if (fs::is_regular_file(status)) total += it->file_size(status_error);
-			if (total > kMaxFolderBytes)
-			{
-				error = "The adapter's folder is too large to check. Install it in a folder of its own.";
-				return {};
-			}
-		}
-		if (iterate_error)
-		{
-			error = "The adapter's folder could not be read.";
-			return {};
-		}
-		std::ranges::sort(files);
+		const std::vector<fs::path> folders = AdapterFolders(adapter);
+		std::vector<CoveredFile> files;
+		if (!ListCoveredFiles(folders, files, error)) return {};
 		uam::platform::IncrementalSha256 hash;
 		bool ok = true;
-		AddField(hash, "uam-vcs-adapter-approval-v1", ok);
+		AddField(hash, "uam-vcs-adapter-approval-v2", ok);
 		AddField(hash, adapter.executable, ok);
+		// A program reached through a link is covered by where the link points and by that file's content.
+		std::error_code resolve_error;
+		AddField(hash, uam::paths::Utf8PathString(fs::canonical(executable, resolve_error)), ok);
 		AddField(hash, std::to_string(adapter.arguments.size()), ok);
 		for (const std::string& argument : adapter.arguments) AddField(hash, argument, ok);
 		const std::string executable_hash = FileSha256(executable);
@@ -253,19 +364,11 @@ namespace uam::vcs_adapter
 			return {};
 		}
 		AddField(hash, executable_hash, ok);
-		AddField(hash, uam::paths::Utf8PathString(folder), ok);
 		AddField(hash, std::to_string(files.size()), ok);
-		for (const auto& [relative, path] : files)
+		for (const CoveredFile& file : files)
 		{
-			AddField(hash, relative, ok);
-			std::error_code link_error;
-			if (fs::is_symlink(path, link_error))
-			{
-				// A link is covered by where it points, not followed out of the folder.
-				AddField(hash, "link:" + uam::paths::Utf8PathString(fs::read_symlink(path, link_error)), ok);
-				continue;
-			}
-			const std::string content = FileSha256(path);
+			AddField(hash, file.key, ok);
+			const std::string content = FileSha256(file.path);
 			if (content.empty())
 			{
 				error = "A file in the adapter's folder could not be read.";
@@ -274,8 +377,27 @@ namespace uam::vcs_adapter
 			AddField(hash, content, ok);
 		}
 		std::string result = ok ? hash.Finish() : std::string{};
-		if (result.empty()) error = "The adapter's files could not be checked.";
+		if (result.empty())
+		{
+			error = "The adapter's files could not be checked.";
+			return {};
+		}
+		const std::lock_guard lock(CacheMutex());
+		Cache()[adapter.id] = {StatSignature(adapter, files), result};
 		return result;
+	}
+
+	std::string DisplayFingerprint(const AdapterRegistration& adapter, std::string& error)
+	{
+		error.clear();
+		std::vector<CoveredFile> files;
+		if (!ListCoveredFiles(AdapterFolders(adapter), files, error)) return {};
+		{
+			const std::lock_guard lock(CacheMutex());
+			const auto found = Cache().find(adapter.id);
+			if (found != Cache().end() && found->second.first == StatSignature(adapter, files)) return found->second.second;
+		}
+		return ComputeFingerprint(adapter, error);
 	}
 
 	bool IsApproved(const AdapterRegistration& adapter, const std::vector<fs::path>& workspaces)
