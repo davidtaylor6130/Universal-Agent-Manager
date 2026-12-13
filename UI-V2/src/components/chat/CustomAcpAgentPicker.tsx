@@ -62,7 +62,7 @@ export const CustomAcpAgentPicker = /* @__PURE__ */ function CustomAcpAgentPicke
 
   return (
     <div className="uam-cmenu__setting">
-      <span className="flex items-center gap-1"><CustomAcpIcon id={chosenAgent?.icon ?? 'bot'} />Agent</span>
+      <span className="flex items-center gap-1"><CustomAcpIcon id={chosenAgent?.icon ?? 'bot'} />ACP agent</span>
       <MenuSelect
         label="Custom ACP agent"
         value={chosen}

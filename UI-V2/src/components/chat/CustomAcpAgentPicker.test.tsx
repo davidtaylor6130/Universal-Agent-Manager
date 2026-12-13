@@ -41,6 +41,8 @@ describe('Custom ACP agent picker', () => {
   it('shows the chat\'s chosen agent, or the first agent for a chat that has not chosen', async () => {
     await render({ customAcpAgentId: 'agent-2' })
     expect(trigger().textContent).toContain('Second')
+    // Labelled apart from the composer's UAM Agent row.
+    expect(host.querySelector('.uam-cmenu__setting > span')?.textContent).toBe('ACP agent')
     act(() => root!.unmount())
     await render({})
     expect(trigger().textContent).toContain('First')
