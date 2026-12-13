@@ -1,4 +1,6 @@
 /* SSH routing dialog body (the shell is Dialog): hierarchy is automatic routing → computer → remote folders. */
+/* In the dialog the settings list fills the panel's remaining height and scrolls, so the Save routing footer stays visible. */
+.uam-rt-main { display: grid; grid-template-rows: minmax(0, 1fr) auto; flex: 1 1 auto; min-width: 0; min-height: 0; }
 .uam-rt-body { display: grid; gap: var(--sp-4); min-width: 0; min-height: 0; margin: 0; padding: var(--sp-3) var(--sp-4) var(--sp-4); border: 0; overflow-y: auto; }
 .uam-rt-body:disabled { opacity: .7; }
 .uam-rt-foot { display: flex; align-items: center; justify-content: flex-end; gap: var(--sp-2); padding: var(--sp-3) var(--sp-4); border-top: 1px solid var(--border); }

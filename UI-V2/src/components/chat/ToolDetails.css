@@ -1,5 +1,6 @@
 /* Tool details: the shell is Dialog; these rules size it and lay out its tabs and panels. */
-.uam-tool-details { max-width: 820px; height: min(680px, calc(100dvh - 40px)); font-size: var(--fs-base); }
+/* Up to 820 by 680px; short output keeps the window short. Small screens use Dialog's full-height xl rule. */
+.uam-dialog.uam-tool-details { max-width: 820px; --dialog-max-h: min(680px, calc(100dvh - 40px)); font-size: var(--fs-base); }
 .tool-details-title { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-family: var(--font-mono); }
 .tool-details-icon { display: inline-flex; align-items: center; justify-content: center; width: 32px; height: 32px; border-radius: 8px; background: var(--surface-up); border: 1px solid var(--border); color: var(--text); }
 .tool-details-tabs { display: flex; flex-shrink: 0; gap: 4px; padding: 0 12px; border-bottom: 1px solid var(--border); }
@@ -22,7 +23,6 @@
 .tool-details-meta button { padding: 7px 12px; border: 1px solid var(--border-bright); border-radius: var(--r-md); background: var(--surface-up); color: var(--text); }
 .tool-details-transcript { overflow-wrap: anywhere; }
 .uam-tool-details :focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-offset); }
-@media (max-width: 600px) { .uam-tool-details { height: calc(100dvh - 16px); } }
 .uam-tool-details svg { animation: none; }
 
 .uam-tool-details button:hover:not(:disabled):not([role="tab"]) { background: var(--surface-high); }

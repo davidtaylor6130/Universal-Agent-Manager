@@ -58,6 +58,14 @@ export interface DialogProps {
   /** Panel style, such as a per-provider `--accent` its content inherits. */
   style?: CSSProperties
   bodyClassName?: string
+  /** Panel height cap (any CSS length), such as `85vh`; defaults to the viewport less the backdrop padding. */
+  maxHeight?: string
+  /** Fixed panel height (any CSS length), for viewers that should not resize with their content. */
+  height?: string
+  /** compact: 12px body padding with 8px gaps, for lists of rows. */
+  bodyPadding?: 'default' | 'compact'
+  /** lg: 16px between body blocks, for forms with grouped fields. */
+  bodyGap?: 'default' | 'lg'
   /** Body without padding or scrolling, for content that lays out its own lists, panes or scroll regions. */
   flush?: boolean
   /** Class on the full-screen layer, such as `uam-settings-scope` for a dialog opened from a Settings page. */
@@ -85,7 +93,7 @@ function assignRef<T>(ref: Ref<T> | undefined, value: T | null) {
 export function Dialog({
   open = true, title, description, icon, iconClassName, headerActions, actions, children, onClose, onEscape, closeLabel, closeButton = true,
   label, role = 'dialog', size = 'md', busy = false, dismissible = true, settingsOwned = false, zIndex = 70,
-  initialFocusRef, returnFocusTo, finalFocus, id, panelRef, className, style, bodyClassName, flush = false, overlayClassName, onMouseDown,
+  initialFocusRef, returnFocusTo, finalFocus, id, panelRef, className, style, maxHeight, height, bodyPadding = 'default', bodyGap = 'default', bodyClassName, flush = false, overlayClassName, onMouseDown,
 }: DialogProps) {
   const titleId = useId()
   const descriptionId = useId()
@@ -113,6 +121,8 @@ export function Dialog({
     const onKey = (event: KeyboardEvent) => {
       if (event.defaultPrevented || fromViewportMenu(event) || !dialog || getTopmostModal() !== dialog) return
       if (event.key === 'Escape') {
+        // An IME uses Escape to cancel its composition; that keypress belongs to the field.
+        if (event.isComposing) return
         event.preventDefault()
         event.stopPropagation()
         if (latest.current.onEscape?.()) return
@@ -156,7 +166,7 @@ export function Dialog({
 
   const accessibleTitle = label ?? (typeof title === 'string' ? title : undefined)
   return (
-    <Overlay open={open} zIndex={zIndex} className={overlayClassName} onBackdropMouseDown={() => { if (!busy && dismissible) onClose() }}>
+    <Overlay open={open} zIndex={zIndex} className={cx('uam-dialog-layer', overlayClassName)} onBackdropMouseDown={() => { if (!busy && dismissible) onClose() }}>
       <div
         ref={(element) => { dialogRef.current = element; assignRef(panelRef, element) }}
         id={id}
@@ -169,7 +179,7 @@ export function Dialog({
         aria-busy={busy}
         data-settings-owned-overlay={settingsOwned || undefined}
         className={cx('uam-dialog', `uam-dialog--${size}`, className)}
-        style={style}
+        style={maxHeight || height ? { ...style, ...(maxHeight ? { '--dialog-max-h': maxHeight } : {}), ...(height ? { '--dialog-h': height } : {}) } as CSSProperties : style}
         onMouseDown={onMouseDown}
       >
         <header className="uam-dialog__header">
@@ -181,7 +191,7 @@ export function Dialog({
           {headerActions}
           {closeButton && <IconButton icon={<X size={16} />} label={closeLabel ?? `Close ${accessibleTitle ?? 'dialog'}`} disabled={busy} onClick={onClose} />}
         </header>
-        {children != null && children !== false && <div className={cx('uam-dialog__body', flush && 'uam-dialog__body--flush', bodyClassName)}>{children}</div>}
+        {children != null && children !== false && children !== '' && <div className={cx('uam-dialog__body', flush && 'uam-dialog__body--flush', bodyPadding === 'compact' && 'uam-dialog__body--compact', bodyGap === 'lg' && 'uam-dialog__body--gap-lg', bodyClassName)}>{children}</div>}
         {actions && <footer className="uam-dialog__footer">{actions}</footer>}
       </div>
     </Overlay>

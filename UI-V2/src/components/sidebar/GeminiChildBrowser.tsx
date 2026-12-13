@@ -68,7 +68,7 @@ export function GeminiChildBrowser({ chatId, onClose, returnFocusTo }: { chatId:
 
   const children = listing?.children ?? []
   return <Dialog size="md" zIndex={80} panelRef={dialogRef} label="Subagent conversations" title="Subagent conversations" closeLabel="Close"
-    description="Read-only history Gemini saved under this chat." onClose={dismiss} returnFocusTo={returnFocusTo} bodyClassName="px-3 py-3">
+    description="Read-only history Gemini saved under this chat." onClose={dismiss} returnFocusTo={returnFocusTo} bodyPadding="compact">
     <div className="space-y-2" aria-busy={loading || undefined}>
         {loading && !listing && <p role="status" className="flex items-center gap-2 px-2 py-2 text-xs" style={{ color: 'var(--text-2)' }}><CircleDashed size={13} className="uam-working-ring" aria-hidden />Reading subagent conversations</p>}
         {error && <Notice tone="error" dismissible={false} dismissLabel="Dismiss" actions={<Button size="sm" variant="secondary" disabled={loading} onClick={() => { void load() }}>Retry</Button>}>{error}</Notice>}

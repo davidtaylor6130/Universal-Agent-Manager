@@ -58,7 +58,7 @@ export function ConfirmDialog({ open, title, children, confirmLabel, onConfirm, 
         <Button size="sm" variant={tone === 'danger' ? 'danger' : 'primary'} loading={busy} disabled={confirmDisabled} onClick={onConfirm}>{confirmLabel}</Button>
       </>}
     >
-      {error && <p role="alert" className="flex items-start gap-1.5 text-sm" style={{ color: 'var(--error)' }}><X size={13} className="mt-0.5 shrink-0" aria-hidden />{error}</p>}
+      {error ? <p role="alert" className="flex items-start gap-1.5 text-sm" style={{ color: 'var(--error)' }}><X size={13} className="mt-0.5 shrink-0" aria-hidden />{error}</p> : null}
     </Dialog>
   )
 }

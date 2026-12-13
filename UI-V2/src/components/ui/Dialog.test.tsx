@@ -142,4 +142,27 @@ describe('Dialog', () => {
       expect(view.dialog().querySelector('header button')).toBeNull()
     } finally { view.close() }
   })
+
+  it('leaves Escape to an input method that is composing', () => {
+    const view = mount()
+    try {
+      const event = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true, isComposing: true })
+      act(() => view.dialog().dispatchEvent(event))
+      expect(event.defaultPrevented).toBe(false)
+      expect(view.onClose).not.toHaveBeenCalled()
+    } finally { view.close() }
+  })
+
+  it('sizes the panel and body through props, not caller classes', () => {
+    const view = mount({ maxHeight: '85vh', height: '60vh', bodyPadding: 'compact', bodyGap: 'lg' })
+    try {
+      const dialog = view.dialog()
+      expect(dialog.style.getPropertyValue('--dialog-max-h')).toBe('85vh')
+      expect(dialog.style.getPropertyValue('--dialog-h')).toBe('60vh')
+      expect(dialog.querySelector('.uam-dialog__body')!.className).toContain('uam-dialog__body--compact')
+      expect(dialog.querySelector('.uam-dialog__body')!.className).toContain('uam-dialog__body--gap-lg')
+      // The layer class carries the 8px small-screen backdrop margin the full-height xl panel fits inside.
+      expect(dialog.parentElement!.classList).toContain('uam-dialog-layer')
+    } finally { view.close() }
+  })
 })

@@ -232,7 +232,7 @@ function ImportReview({ generation, folderId, onClose }: { generation: string; f
   const batchDone = Math.max(0, Math.min(batch.expectedCount, status.importedCount - batch.importedCount))
   const partial = outcome !== null && outcome.failed < outcome.total
   return <Dialog size="lg" flush busy={busy} panelRef={panel} label="Import chats" title="Import chats from other tools" closeLabel="Close import chats"
-    description="UAM found chats it hasn't imported yet. Select the ones you want." className="max-h-[85vh] text-xs"
+    description="UAM found chats it hasn't imported yet. Select the ones you want." maxHeight="85vh" className="text-xs"
     onEscape={escape} onClose={() => { if (!busyRef.current) onClose() }}
     returnFocusTo={() => document.querySelector<HTMLButtonElement>('button[data-native-history-discovery]:not([disabled])')}>
         {candidates.length > 0 && <div className="uam-rv-selectbar">
