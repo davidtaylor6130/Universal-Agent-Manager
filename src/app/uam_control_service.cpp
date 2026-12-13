@@ -1870,7 +1870,9 @@ namespace uam
 			}
 			if (!ControlEnabled(caller, capability, true)) return "UAM Control is disabled or the owning chat is unavailable.";
 			if (!capability.agent_run_id.empty()) return "Managed subagents cannot message other chats.";
-			if (GoalReviewer(app, capability) || ReadOnlyAgent(app, capability)) return "This UAM agent has read-only access. Mutation tools are unavailable.";
+			// A review turn can start while the card waits; its reviewer must never act on the Allow.
+			if (GoalReviewer(app, capability)) return "A goal reviewer cannot message other chats.";
+			if (ReadOnlyAgent(app, capability)) return "This UAM agent has read-only access. Mutation tools are unavailable.";
 			if (uam::approval_modes::AppApprovalModeOrEmpty(caller->approval_mode) == uam::approval_modes::kPlanApprovalMode)
 				return "Chats cannot message other chats in Plan mode.";
 			if (std::string refusal = uam_control_chat_messages::CallerRefusal(*caller); !refusal.empty()) return refusal;

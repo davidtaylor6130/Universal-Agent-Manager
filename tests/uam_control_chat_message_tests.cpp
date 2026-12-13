@@ -5,6 +5,8 @@
 #include "common/utils/io_utils.h"
 #include "common/utils/time_utils.h"
 
+#include <functional>
+
 using namespace uam_test;
 
 namespace
@@ -167,7 +169,8 @@ UAM_TEST(ChatMessageReceiverKeepsOwnCeiling)
 	CrossChatFixture fixture;
 	// No argument can carry a mode, permission or agent to the receiver.
 	for (const char* key : {"approvalMode", "commandSafetyTier", "agentId", "tools"})
-		fixture.AssertRefused(std::string("escalate-") + key, "chat_message", {{"chatId", "receiver"}, {"text", "Work."}, {key, "yolo"}}, "");
+		fixture.AssertRefused(std::string("escalate-") + key, "chat_message", {{"chatId", "receiver"}, {"text", "Work."}, {key, "yolo"}},
+		                      "unknown method or invalid arguments");
 	UAM_ASSERT(fixture.Call("message-ceiling", "chat_message", {{"chatId", "receiver"}, {"text", "Ship it."}}).value("pendingApproval", false));
 	fixture.Answer("Allow");
 	UAM_ASSERT_EQ(fixture.sent.size(), std::size_t{1});
@@ -194,6 +197,15 @@ UAM_TEST(ChatMessageRefusedForReaderOrSideChat)
 		fixture.Chat("receiver").temporary_parent_chat_id.clear();
 		fixture.Chat("receiver").agent_run_id = "run-1";
 		fixture.AssertRefused("subagent-target", "chat_message", {{"chatId", "receiver"}, {"text", "Hi."}}, "subagent");
+		fixture.Chat("receiver").agent_run_id.clear();
+		fixture.Chat("receiver").goal_owner_chat_id = "goal-owner";
+		fixture.AssertRefused("goal-target", "chat_message", {{"chatId", "receiver"}, {"text", "Hi."}}, "That chat is a goal iteration");
+	}
+	{
+		// A goal iteration cannot send.
+		CrossChatFixture fixture;
+		fixture.Chat("caller").goal_owner_chat_id = "goal-owner";
+		fixture.AssertRefused("goal-caller", "chat_message", {{"chatId", "receiver"}, {"text", "Hi."}}, "A goal iteration cannot");
 	}
 	{
 		// A side chat cannot send.
@@ -208,9 +220,24 @@ UAM_TEST(ChatMessageRefusedForReaderOrSideChat)
 		fixture.AssertRefused("reader", "chat_message", {{"chatId", "receiver"}, {"text", "Hi."}}, "read-only");
 	}
 	{
+		// A reviewer capability captured at launch.
 		CrossChatFixture fixture;
 		fixture.app.uam_control_capabilities.front().read_only_at_launch = true;
-		fixture.AssertRefused("reviewer", "chat_message", {{"chatId", "receiver"}, {"text", "Hi."}}, "read-only");
+		fixture.AssertRefused("reviewer-launch", "chat_message", {{"chatId", "receiver"}, {"text", "Hi."}}, "read-only access");
+	}
+	{
+		// A live goal review turn on the caller's session is refused before the card ...
+		CrossChatFixture fixture;
+		fixture.app.acp_sessions.front()->goal_review_turn = true;
+		fixture.AssertRefused("reviewer-turn", "chat_message", {{"chatId", "receiver"}, {"text", "Hi."}}, "read-only access");
+		// ... and a review turn that starts while the card waits cannot use the Allow (GoalReviewer's own refusal).
+		fixture.app.acp_sessions.front()->goal_review_turn = false;
+		UAM_ASSERT(fixture.Call("reviewer-late", "chat_message", {{"chatId", "receiver"}, {"text", "Hi."}}).value("pendingApproval", false));
+		fixture.app.acp_sessions.front()->goal_review_turn = true;
+		fixture.Answer("Allow");
+		UAM_ASSERT(fixture.sent.empty());
+		const auto reply = fixture.Response("reviewer-late");
+		UAM_ASSERT(reply.has_value() && reply->value("error", "").find("A goal reviewer cannot message other chats.") != std::string::npos);
 	}
 	{
 		CrossChatFixture fixture;
@@ -262,7 +289,7 @@ UAM_TEST(HandoffInheritsCallerCeiling)
 	CrossChatFixture fixture;
 	fixture.Chat("caller").approval_mode = "default";
 	fixture.Chat("caller").command_safety_tier = "off";
-	fixture.AssertRefused("escalate", "handoff", {{"summary", "Work."}, {"approvalMode", "yolo"}}, "");
+	fixture.AssertRefused("escalate", "handoff", {{"summary", "Work."}, {"approvalMode", "yolo"}}, "unknown method or invalid arguments");
 	UAM_ASSERT(fixture.Call("handoff-claude", "handoff", {{"summary", "Review the parser."}, {"providerId", "claude-cli"}}).value("pendingApproval", false));
 	fixture.Answer("Allow");
 	const ChatSession& created = fixture.app.chats.back();
@@ -274,4 +301,56 @@ UAM_TEST(HandoffInheritsCallerCeiling)
 	CrossChatFixture plan;
 	plan.Chat("caller").approval_mode = "plan";
 	plan.AssertRefused("handoff-plan", "handoff", {{"summary", "Work."}}, "Plan");
+}
+
+UAM_TEST(ChatMessageRechecksRefusalsAfterAllow)
+{
+	// Each change lands between the card and the user's Allow; the Allow then refuses and queues nothing.
+	const auto refused_after_allow = [](const std::function<void(CrossChatFixture&)>& change, const std::string& fragment)
+	{
+		CrossChatFixture fixture;
+		UAM_ASSERT(fixture.Call("recheck", "chat_message", {{"chatId", "receiver"}, {"text", "Merge it."}}).value("pendingApproval", false));
+		change(fixture);
+		fixture.Answer("Allow");
+		UAM_ASSERT(fixture.sent.empty());
+		UAM_ASSERT(fixture.app.uam_chat_create_launches.empty());
+		const auto reply = fixture.Response("recheck");
+		UAM_ASSERT(reply.has_value() && !reply->value("ok", true));
+		UAM_ASSERT(reply->value("error", "").find(fragment) != std::string::npos);
+	};
+	refused_after_allow([](CrossChatFixture& fixture) { fixture.Chat("caller").approval_mode = "plan"; }, "Chats cannot message other chats in Plan mode.");
+	refused_after_allow([](CrossChatFixture& fixture) { fixture.Chat("receiver").imported_read_only = true; }, "That chat is a read-only import");
+	refused_after_allow([](CrossChatFixture& fixture) { std::erase_if(fixture.app.chats, [](const ChatSession& chat) { return chat.id == "receiver"; }); },
+	                    "No chat with that id exists");
+}
+
+UAM_TEST(CrossChatCardsShowTheFullTextAndAWiderReceiver)
+{
+	CrossChatFixture fixture;
+	// The receiver runs in YOLO while the caller does not: the card says so.
+	fixture.Chat("caller").command_safety_tier = "off";
+	fixture.Chat("caller").approval_mode = "default";
+	fixture.Chat("receiver").command_safety_tier = "yolo";
+	const std::string long_note = std::string(1500, 'a') + " middle " + std::string(400, 'b') + " end-of-note";
+	UAM_ASSERT(fixture.Call("long-note", "chat_message", {{"chatId", "receiver"}, {"text", long_note}}).value("pendingApproval", false));
+	auto card = uam::UamControlService::PendingApprovalForChat(fixture.app, "caller");
+	UAM_ASSERT(card.has_value());
+	const std::string question = card->questions.front().question;
+	UAM_ASSERT(question.find("Receiver runs in YOLO") != std::string::npos);
+	// Up to 2048 bytes are shown in full, so the user sees the whole note.
+	UAM_ASSERT(question.find(" end-of-note") != std::string::npos);
+	UAM_ASSERT(question.find("truncated") == std::string::npos);
+	fixture.Answer("Deny");
+	// Beyond the card limit the text is cut with a visible marker.
+	const std::string huge = std::string(3000, 'c');
+	UAM_ASSERT(fixture.Call("huge-summary", "handoff", {{"summary", huge}, {"providerId", "  claude-cli  "}}).value("pendingApproval", false));
+	card = uam::UamControlService::PendingApprovalForChat(fixture.app, "caller");
+	UAM_ASSERT(card.has_value());
+	const std::string summary_question = card->questions.front().question;
+	UAM_ASSERT(summary_question.find(std::string(2048, 'c')) != std::string::npos);
+	UAM_ASSERT(summary_question.find(std::string(2049, 'c')) == std::string::npos);
+	UAM_ASSERT(summary_question.find("[truncated: 952 more bytes not shown]") != std::string::npos);
+	// The provider is trimmed as chat_create trims it.
+	UAM_ASSERT(summary_question.find("a new claude-cli chat") != std::string::npos);
+	fixture.Answer("Deny");
 }

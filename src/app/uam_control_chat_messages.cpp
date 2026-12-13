@@ -1,6 +1,8 @@
 #include "app/uam_control_chat_messages.h"
 
 #include "app/chat_domain_service.h"
+#include "common/config/approval_modes.h"
+#include "common/security/command_safety.h"
 #include "common/utils/string_utils.h"
 
 namespace uam::uam_control_chat_messages
@@ -15,6 +17,48 @@ namespace uam::uam_control_chat_messages
 		{
 			const auto value = arguments.find(key);
 			return value == arguments.end() || (value->is_string() && value->get_ref<const std::string&>().size() <= limit);
+		}
+
+		constexpr std::size_t kMaxCardTextBytes = 2048;
+
+		/// The text the user approves, in full up to the card limit (as chat_create's card shows its task), marked when cut.
+		std::string CardText(std::string_view value)
+		{
+			const std::string full = uam::strings::SafeLine(value, std::string::npos, true);
+			const std::string shown = uam::strings::SafeLine(full, kMaxCardTextBytes, true);
+			if (shown.size() == full.size()) return shown;
+			return shown + " [truncated: " + std::to_string(full.size() - shown.size()) + " more bytes not shown]";
+		}
+
+		int ApprovalRank(std::string_view mode)
+		{
+			const std::string app_mode = uam::approval_modes::AppApprovalModeOrEmpty(mode);
+			if (app_mode == uam::approval_modes::kPlanApprovalMode) return 0;
+			if (app_mode == uam::approval_modes::kAcceptEditsApprovalMode) return 2;
+			return 1;
+		}
+
+		std::string ReceiverTierName(uam::command_safety::Tier tier)
+		{
+			switch (tier)
+			{
+				case uam::command_safety::Tier::Yolo: return "YOLO";
+				case uam::command_safety::Tier::AiReview: return "AI Review";
+				case uam::command_safety::Tier::AcceptEdits: return "Accept Edits";
+				default: return "Default";
+			}
+		}
+
+		/// Says so when the receiver may do more than the caller: the note runs under the receiver's own, wider permissions.
+		std::string WiderReceiverNotice(const ChatSession& caller, const ChatSession& receiver)
+		{
+			const auto receiver_tier = uam::command_safety::ParseTier(receiver.command_safety_tier);
+			std::string notice;
+			if (static_cast<int>(receiver_tier) > static_cast<int>(uam::command_safety::ParseTier(caller.command_safety_tier)))
+				notice += " Receiver runs in " + ReceiverTierName(receiver_tier) + ", wider than this chat.";
+			if (ApprovalRank(receiver.approval_mode) > ApprovalRank(caller.approval_mode))
+				notice += " Receiver's approval mode (" + uam::strings::SafeLine(receiver.approval_mode, 32, true) + ") is wider than this chat's.";
+			return notice;
 		}
 
 		bool RequiredText(const nlohmann::json& arguments, const char* key, std::size_t limit)
@@ -92,13 +136,13 @@ namespace uam::uam_control_chat_messages
 		const std::string from = "\"" + uam::strings::SafeLine(caller.title, 120, true) + "\"";
 		if (method == "handoff")
 		{
-			const std::string provider = uam::strings::SafeLine(uam::strings::NonEmptyOrFallback(arguments.value("providerId", std::string{}), caller.provider_id), 64, true);
+			const std::string provider = uam::strings::SafeLine(uam::strings::NonEmptyOrFallback(uam::strings::Trim(arguments.value("providerId", "")), caller.provider_id), 64, true);
 			return "Allow " + from + " to start a new " + provider + " chat with this summary? The original chat stays as it is. " +
-			       uam::strings::SafeLine(arguments.value("summary", ""), 240, true);
+			       CardText(arguments.value("summary", ""));
 		}
 		const ChatSession* target = ChatDomainService().FindChatById(app, uam::strings::Trim(arguments.value("chatId", "")));
 		const std::string to = target == nullptr ? std::string("another chat") : "\"" + uam::strings::SafeLine(target->title, 120, true) + "\"";
-		return "Allow " + from + " to send this message to " + to + "? It is queued like your own message and runs with that chat's own permissions. " +
-		       uam::strings::SafeLine(arguments.value("text", ""), 240, true);
+		return "Allow " + from + " to send this message to " + to + "? It is queued like your own message and runs with that chat's own permissions." +
+		       (target == nullptr ? std::string{} : WiderReceiverNotice(caller, *target)) + " " + CardText(arguments.value("text", ""));
 	}
 } // namespace uam::uam_control_chat_messages
