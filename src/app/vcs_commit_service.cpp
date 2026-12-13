@@ -7,6 +7,7 @@
 #include "app/svn_history.h"
 #include "app/provider_resolution_service.h"
 #include "app/chat_domain_service.h"
+#include "app/chat_reference_context.h"
 #include "app/provider_worker_command.h"
 #include "common/paths/path_utils.h"
 #include "common/paths/workspace_root.h"
@@ -1781,7 +1782,29 @@ namespace uam
 			return {};
 		}
 
-		class GitVcsProvider final : public VcsProvider
+		/// <summary>Isolation for the systems whose isolated copy GitWorktreeService makes: it picks a linked worktree for a
+		/// Git repository and a managed local Git snapshot for an SVN working copy or plain folder, so both delegate unchanged.</summary>
+		class GitBackedIsolationProvider : public VcsProvider
+		{
+		  public:
+			GitWorktreeStatus IsolationStatus(const AppState& app, const ChatSession& chat) const override { return GitWorktreeService().Status(app, chat); }
+			bool PrepareIsolationForFirstLaunch(AppState& app, ChatSession& chat, std::string* error_out) const override { return GitWorktreeService().PrepareForFirstLaunch(app, chat, error_out); }
+			GitWorktreeOperationResult CreateIsolation(AppState& app, ChatSession& chat) const override { return GitWorktreeService().CreateForChat(app, chat); }
+			GitWorktreeOperationResult PrepareIsolation(AppState& snapshot, ChatSession& metadata, const GitWorktreeIntentRecorder& record, const std::stop_token stop, const bool explicit_create) const override
+			{
+				return GitWorktreeService().PrepareForChat(snapshot, metadata, record, stop, explicit_create);
+			}
+			GitWorktreeOperationResult CreateBranchIsolation(const AppState& app, const ChatSession& source, ChatSession& branch, const std::string& checkpoint_sha) const override
+			{
+				return GitWorktreeService().CreateBranchForChat(app, source, branch, checkpoint_sha);
+			}
+			bool RemoveUnusedBranchIsolation(const AppState& app, const ChatSession& branch, std::string* error_out) const override { return GitWorktreeService().RemoveUnusedBranchWorktree(app, branch, error_out); }
+			GitWorktreeOperationResult DiscardIsolatedChanges(AppState& app, ChatSession& chat) const override { return GitWorktreeService().DiscardChatChanges(app, chat); }
+			GitWorktreeOperationResult PortIsolatedChanges(AppState& app, ChatSession& chat) const override { return GitWorktreeService().PortChatChanges(app, chat); }
+			GitWorktreeOperationResult PortCommittedChanges(AppState& app, const ChatSession& chat, const std::stop_token stop) const override { return GitWorktreeService().PortCommittedChanges(app, chat, stop); }
+		};
+
+		class GitVcsProvider final : public GitBackedIsolationProvider
 		{
 		  public:
 			VcsType Type() const override { return VcsType::Git; }
@@ -1790,6 +1813,7 @@ namespace uam
 
 			bool BranchesAreLocated() const override { return false; }
 			bool DefersBranchCreation() const override { return true; }
+			std::string_view WorktreeReferenceRefusal() const override { return {}; }
 
 			VcsBranchListing ListBranches(const AppState& snapshot, const ChatSession& chat, const std::string&, std::stop_token) const override
 			{
@@ -2108,7 +2132,9 @@ namespace uam
 			}
 		}
 
-		class SvnVcsProvider final : public VcsProvider
+		/// SVN isolation is a managed local Git snapshot of the working copy (the inherited GitWorktreeService path); it is
+		/// made whether or not SVN itself is switched on, as before, and only by the snapshot's own setting.
+		class SvnVcsProvider final : public GitBackedIsolationProvider
 		{
 		  public:
 			VcsType Type() const override { return VcsType::Svn; }
@@ -2117,6 +2143,7 @@ namespace uam
 
 			bool BranchesAreLocated() const override { return true; }
 			bool DefersBranchCreation() const override { return false; }
+			std::string_view WorktreeReferenceRefusal() const override { return "An SVN working copy has no worktree to reference; use a branch reference instead."; }
 
 			VcsBranchListing ListBranches(const AppState& snapshot, const ChatSession& chat, const std::string& parent, const std::stop_token stop) const override
 			{
@@ -2401,6 +2428,62 @@ namespace uam
 	bool DeclaresCapability(const VcsProvider& provider, const vcs::VcsCapability capability)
 	{
 		return uam::ranges::Contains(provider.Declaration().capabilities, capability);
+	}
+
+	const VcsProvider& IsolationProviderFor(const AppState& app, const ChatSession& chat)
+	{
+		if (DescribeLocalSnapshotSource(app, chat) == LocalSnapshotSourceKind::Svn) return VcsProviderFor(VcsType::Svn);
+		if (uam::paths::IsControllerLocalWorkspace(chat) && !uam::paths::IsGitWorktreeIsolated(chat))
+		{
+			const uam::paths::NearestVcsRoot nearest = uam::paths::FindNearestVcsRoot(uam::paths::ResolveWorkspaceRootPath(app, chat));
+			if (!nearest.root.empty() && !nearest.git) return VcsProviderFor(VcsType::Svn);
+		}
+		return VcsProviderFor(VcsType::Git);
+	}
+
+	VcsChatReference CaptureVcsChatReference(const AppState& snapshot, const ChatSession& chat, const std::string_view kind)
+	{
+		VcsChatReference reference;
+		if (kind != "branch" && kind != "worktree")
+		{
+			reference.conflict = false;
+			reference.error = "Choose a branch or worktree reference.";
+			return reference;
+		}
+		// Git is preferred where both are present; Status falls back to whichever enabled system the workspace has.
+		const VcsCommitStatus status = VcsCommitService().Status(snapshot, chat, VcsType::Git, false, {}, true);
+		if (!status.available || !status.error.empty() || status.workspace_directory.empty())
+		{
+			reference.error = "Version control context is unavailable for this chat workspace.";
+			return reference;
+		}
+		const VcsProvider& provider = VcsProviderFor(status.active_vcs_type);
+		reference.type = provider.Type();
+		if (kind == "worktree")
+		{
+			if (const std::string_view refusal = provider.WorktreeReferenceRefusal(); !refusal.empty())
+			{
+				reference.conflict = false;
+				reference.error = std::string(refusal);
+				return reference;
+			}
+		}
+		if (kind == "branch" && status.branch_or_revision.empty())
+		{
+			reference.error = provider.Type() == VcsType::Git ? "This workspace has no named current branch (it may have a detached HEAD)."
+			                                                   : "This working copy's revision could not be read.";
+			return reference;
+		}
+		if (!BoundedChatReferenceValue(status.branch_or_revision, 1024) || !BoundedChatReferenceValue(status.workspace_directory, 4096))
+		{
+			reference.error = "This repository context exceeds the reference limits.";
+			return reference;
+		}
+		reference.ok = true;
+		reference.workspace_directory = status.workspace_directory;
+		reference.branch_name = status.branch_or_revision;
+		if (kind == "worktree") reference.worktree_directory = status.workspace_directory;
+		return reference;
 	}
 
 	VcsHistoryPage VcsProvider::History(const VcsCommandRunner&, const VcsHistoryRequest&) const

@@ -515,3 +515,7 @@ These questions remain open and await David's decision before the next slices:
 ## Claude steer with attachments
 
 **Open question for David (#1236).** Claude Code now steers natively by writing a stream-json user message with `priority: "next"` ([Claude Code](providers/claude-code/claude-code.md)). That message carries text only, so a steer with image or file attachments keeps the stop-then-send route, while the composer still labels Steer as Steer active turn for Claude Code. Interim interpretation: keep that split and label. Deciding whether attached images should ride in the native steer message, and whether the composer should say Interrupt and steer when attachments are present, needs David's confirmation. A live Claude CLI check of the mid-turn delivery is pending.
+
+## VCS isolation behind the interface
+
+**Implementation gap (#519).** Workspace isolation now goes through `VcsProvider` ([VCS boundaries](architecture/vcs-boundaries.md)), and `@branch` reads the chat's active system, so an SVN working copy is referenced by its revision instead of being refused as "not Git". Two parts remain. The reference's text sent to the model still calls an SVN revision the "current named Git branch" (`UI-V2/src/utils/repositoryContextReferences.ts`); the native reply now carries `vcsType` so the label can follow it. The composer branch tab is still hidden rather than greyed with a reason when the chat's system or host cannot switch branches. Interim interpretation: both follow in the #519 branch-picker change; Git and SVN isolation behaviour is unchanged.
