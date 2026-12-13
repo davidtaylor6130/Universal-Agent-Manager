@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Check, Download, EyeOff, FolderPlus, Loader2, RefreshCw, X, XCircle } from 'lucide-react'
+import { Check, Download, EyeOff, FolderPlus, Loader2, RefreshCw, XCircle } from 'lucide-react'
 import { useAppStore } from '../../store/useAppStore'
 import { isCompanionContext, sendToCEF } from '../../ipc/cefBridge'
 import { parseStartupNativeImportPage, type StartupNativeImportPage, type StartupNativeImportStatus } from '../../types/startupNativeImports'
