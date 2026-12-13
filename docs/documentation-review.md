@@ -405,7 +405,7 @@ A chat whose memory extraction keeps failing the same way now [pauses its retrie
 
 **Decided by David, 2026-11-11.** Native import brings a provider's sub-agent sessions in as [sub-chats of the imported parent](chat/native-imports.md#sub-chats). For a chat that is already in UAM, imported earlier or started in UAM, missing sub-chats are imported only by a Chat Data scan the user starts, never at startup. Sub-chats stay exempt from the startup age limit and the import filters, which apply to their parent.
 
-Recorded limits that are not decisions: Claude Code, Gemini and Copilot children on SSH hosts, and Antigravity children, are not imported, for the reasons in the [child session reference](reference/native-child-sessions.md).
+Recorded limits that are not decisions: Antigravity children are not imported, and Claude Code, Gemini and Copilot histories on SSH hosts need an updated helper and are unverified against a live host, for the reasons in the [child session reference](reference/native-child-sessions.md).
 
 ## UAM read-only insight tools
 
