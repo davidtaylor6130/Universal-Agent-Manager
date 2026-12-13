@@ -50,9 +50,16 @@ An open current managed conversation offers its own Stop child action in the exi
 
 ## Child approval mode
 
-A child starts with the stricter of its agent's access and its callers': it takes Plan and read access when its agent, the root chat's agent, the root chat's mode or its parent run is read-only, and otherwise the root chat's approval mode. David decided on 2026-12-12 (D19) that this is tighten-only. When the root chat, or a nested child's parent, is in Plan before the child's next turn, the child moves to Plan and read access for that turn and keeps them; a turn already running is not stopped. Leaving Plan, or choosing YOLO or a wider mode on the root, never widens a child beyond the mode it started with, and its command safety tier stays the one captured at launch. A finished native child that started with write access cannot be narrowed in place, so Follow up is refused while its root is in Plan and allowed again when the root leaves Plan. A child started by an @agent mention whose first prompt has not yet been sent stops instead of starting if its root's mode changes.
+A child starts with the stricter of its agent's access and its callers': it takes Plan and read access when its agent, the root chat's agent, the root chat's mode or its parent run is read-only, and otherwise the root chat's approval mode. David decided on 2026-12-12 (D19) that later changes are tighten-only. A child keeps its start mode and moves to Plan and read access, for good, once its root chat (or, for a nested child, its parent run's chat or access) is in Plan before its next turn; a turn already running is never stopped for this. Leaving Plan, or choosing YOLO or a wider mode on the root, never widens a child, and its command safety tier stays the one captured at launch.
 
-**Implementation: Implemented** for queued delegated children and the Follow up refusal; the switch has not yet been checked against a live provider.
+- **Queued delegated children** are narrowed just before launch, so their first turn runs in Plan.
+- **Running children** finish their current turn as started. If the root was in Plan at any point during that turn, a UAM-managed native child is narrowed when the turn ends, even if the root has since left Plan; a delegated child has no further turn.
+- **Finished UAM-managed children** started in Build (Claude Code) are narrowed in their saved run, native binding and conversation while the root is in Plan, and Follow up then resumes them with Plan. If that narrowing cannot be saved, Follow up is refused rather than resumed wider. Codex and Copilot children can only be continued when they are already bound to read-only Plan, so they need no narrowing; other providers have no native Follow up.
+- **A child started by an @agent mention** whose first prompt has not yet been sent stops instead of starting if its root's mode changes in either direction.
+
+The memory that a running child must be narrowed after its turn lasts for the current app session only, like the native follow-up it protects.
+
+**Implementation: Implemented** for queued delegated children and running or finished UAM-managed native children; the switch has not yet been checked against a live provider.
 
 ## Running limits
 

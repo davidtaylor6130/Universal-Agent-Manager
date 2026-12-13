@@ -2212,6 +2212,80 @@ namespace uam
 				return !entry.second || !run || !FollowupWitnessMatches(app, *entry.second, *run);
 			});
 		}
+		/// D19 for a finished native child bound to write mode: the ledger is narrowed first, then the transcript, so a
+		/// partial write only withdraws follow-up and the child never resumes wider. A witness that still matched the
+		/// untouched transcript is taken again over the narrowed files, so Follow up continues in Plan.
+		bool NarrowFinishedManagedChild(AppState& app, AgentRun& run)
+		{
+			const AgentRun expected = run;
+			const auto found = app.managed_followup_completed_owners.find(run.id);
+			const auto previous = found == app.managed_followup_completed_owners.end() ? nullptr : found->second;
+			const auto revision_before = ChatRepository::ChatStorageRevision(app.data_root, run.transcript_chat_id);
+			const bool witnessed = previous && FollowupWitnessMatches(app, *previous, expected) && revision_before == std::optional<std::string>(previous->primary_revision) && InitialPrimaryDigest(app.data_root, run.transcript_chat_id) == previous->primary_digest;
+			app.managed_followup_completed_owners.erase(run.id);
+			const auto fail = [&](const char* reason)
+			{
+				app.managed_plan_tightening_failed_run_ids.insert(run.id);
+				diagnostics::Write(std::string("[agent-runs] A finished child could not be narrowed to its root's Plan mode; follow-up stays unavailable: ") + reason);
+				return true; // The withdrawn witness is itself a change.
+			};
+			AgentRun committed;
+			const auto result = AgentRunLedger::NarrowManagedRunToPlan(app.data_root, run.id, [&](const AgentRun& saved)
+			{
+				return saved.status == expected.status && saved.effective_workspace_access == expected.effective_workspace_access && saved.managed_continuation == expected.managed_continuation;
+			}, &committed);
+			if (result.state != AgentRunPublishState::Committed) return fail("run record");
+			run.effective_workspace_access = committed.effective_workspace_access;
+			run.managed_continuation = committed.managed_continuation;
+			if (ChatSession* root = ChatDomainService().FindChatById(app, run.root_chat_id)) ++root->managed_subagent_revision;
+			auto transcript = ChatRepository::LoadLocalChat(app.data_root, run.transcript_chat_id, true);
+			if (!transcript || !transcript->messages_loaded) return fail("transcript");
+			transcript->approval_mode = approval_modes::kPlanApprovalMode;
+			if (!ChatRepository::SaveChat(app.data_root, *transcript)) return fail("transcript save");
+			for (auto* chats : {&app.chats, &app.hidden_agent_chat_ownership.chats})
+				for (ChatSession& chat : *chats)
+					if (chat.id == run.transcript_chat_id) chat.approval_mode = approval_modes::kPlanApprovalMode;
+			if (!witnessed) return true;
+			auto proof = std::make_shared<ManagedFollowupCompletedOwnerWitness>(*previous);
+			proof->workspace_access = run.effective_workspace_access;
+			proof->execution = *run.managed_continuation->execution;
+			proof->state_revision = run.managed_continuation->state_revision;
+			proof->metadata.approval_mode = approval_modes::kPlanApprovalMode;
+			proof->child_policy = InitialChildPolicy(proof->metadata);
+			proof->dispatch_settings = InitialConfiguration(app, proof->metadata);
+			proof->primary_revision = ChatRepository::ChatStorageRevision(app.data_root, run.transcript_chat_id).value_or(std::string{});
+			proof->primary_digest = InitialPrimaryDigest(app.data_root, run.transcript_chat_id);
+			proof->retained_bytes = FollowupWitnessBytes(*proof);
+			if (!FollowupWitnessMatches(app, *proof, run)) return fail("witness");
+			app.managed_followup_completed_owners[run.id] = std::move(proof);
+			BoundFollowupWitnesses(app);
+			return true;
+		}
+
+		/// D19, tighten-only, for UAM-managed native children. Plan on the root (or the parent run) narrows a finished child
+		/// at once; during a running turn it is remembered and applied when the turn ends, even if the root has left Plan.
+		/// Codex and Copilot children are already bound to Plan, and other providers have no native follow-up.
+		bool TightenManagedChildren(AppState& app)
+		{
+			bool changed = false;
+			auto& pending = app.managed_plan_tightening_run_ids;
+			std::erase_if(pending, [&](const std::string& id) { return FindRun(app, id) == nullptr; });
+			std::erase_if(app.managed_plan_tightening_failed_run_ids, [&](const std::string& id) { return FindRun(app, id) == nullptr; });
+			for (AgentRun& run : app.agent_runs)
+			{
+				if (!run.managed_continuation) continue;
+				const auto& value = *run.managed_continuation;
+				const bool narrowed = run.effective_workspace_access != "write" && value.execution && value.execution->approval_mode == approval_modes::kPlanApprovalMode;
+				if (value.followup_retired || narrowed) { pending.erase(run.id); continue; }
+				if (app.managed_plan_tightening_failed_run_ids.contains(run.id) || (!pending.contains(run.id) && !CallerRequiresPlan(app, run))) continue;
+				const bool busy = !IsTerminal(run.status) || value.turns.empty() || value.turns.back().status == ManagedRunTurnStatus::Queued || value.turns.back().status == ManagedRunTurnStatus::Running || app.managed_followups.contains(run.id) || app.managed_initial_runtime_owners.contains(run.id) || app.managed_initial_shutdown;
+				if (busy) { pending.insert(run.id); continue; }
+				pending.erase(run.id);
+				if (FollowupShape(run)) changed = NarrowFinishedManagedChild(app, run) || changed;
+			}
+			return changed;
+		}
+
 		bool FollowupTranscriptIdle(const AppState& app, std::string_view id)
 		{
 			if (app.worktree_operation_chat_ids.contains(std::string(id)) || app.worktree_launch_preparations.contains(std::string(id)) || app.execution_routing_restored_unresolved_chat_ids.contains(std::string(id)) || app.pending_chat_save_tasks.contains(std::string(id)) || app.pending_chat_save_at_by_chat_id.contains(std::string(id))) return false;
@@ -2265,10 +2339,10 @@ namespace uam
 			if (!FollowupShape(*run)) return ManagedFollowupCode::NativeResumeUnavailable;
 			if (app.managed_initial_shutdown || app.deletion_progress || app.managed_initial_mentions.contains(root_id) || app.managed_followups.contains(run_id)) return ManagedFollowupCode::Busy;
 			if (replay) return ManagedFollowupCode::None; // Canonical immutable receipt replay is not a new execution admission.
-			// D19: the native resume is bound to the child's start mode and cannot be narrowed in place, so a write
-			// child is not resumed while its root is in Plan. It may be followed up again once the root leaves Plan.
+			// D19 safety net: admission narrows a write child to Plan first (TightenManagedChildren), so this refuses only
+			// when that narrowing could not be written; a child is never resumed wider than its root's Plan.
 			if (ChatInPlan(root) && (run->effective_workspace_access == "write" || run->managed_continuation->execution->approval_mode != approval_modes::kPlanApprovalMode)) return ManagedFollowupCode::PermissionDenied;
-			const auto proof =app.managed_followup_completed_owners.find(run_id);
+			const auto proof = app.managed_followup_completed_owners.find(run_id);
 			if (proof == app.managed_followup_completed_owners.end() || !proof->second || !FollowupWitnessMatches(app, *proof->second, *run)) return ManagedFollowupCode::NativeResumeUnavailable;
 			if (!replay && (app.pending_agent_run_cancellation_ids.contains(run_id) || app.managed_subagent_cancellation_receipts.contains(run_id))) return ManagedFollowupCode::CancelPending;
 			if (!replay && (app.managed_initial_runtime_owners.contains(run_id) || !FollowupRetiredMetadata(app, *run) || AgentRunScheduler::HasPendingInitialMention(app, root_id) || !InitialRootIdle(app, *root, false) || !FollowupTranscriptIdle(app, run->transcript_chat_id))) return ManagedFollowupCode::Busy;
@@ -3238,6 +3312,7 @@ namespace uam
 		const auto reject = [&](ManagedFollowupCode code) { if (rejection) *rejection = code; return ManagedFollowupAdmission::Rejected; };
 		const auto scope = FollowupScopeCode(app, root_id, run_id);
 		if (scope != ManagedFollowupCode::None) return reject(scope);
+		(void)TightenManagedChildren(app); // A root in Plan, now or during the last turn, narrows the child before this turn.
 		if (!completion || !uuid::IsCanonicalUuid(request.client_request_id) || !uuid::IsCanonicalUuid(request.after_turn_id) || request.text.empty() || request.text.size() > 32U * 1024U || request.text.find('\0') != std::string::npos || strings::IsBlank(request.text) || request.continuity != ManagedRunContinuity::Native || request.recovery_decision != ManagedRunRecoveryDecision::None || !request.retry_of_turn_id.empty()) return reject(ManagedFollowupCode::InvalidRequest);
 		const auto* run = FindRun(app, run_id);
 		if (!run || run->root_chat_id != root_id || std::ranges::count(app.agent_runs, run_id, &AgentRun::id) != 1) return reject(ManagedFollowupCode::ScopeChanged);
@@ -4090,7 +4165,8 @@ namespace uam
 		g_poll_steady_ms = now_steady_ms;
 		app.agent_routing_held_this_poll.clear();
 		PruneFollowupWitnesses(app);
-		bool changed = PollFollowupCreations(app);
+		bool changed = TightenManagedChildren(app);
+		changed = PollFollowupCreations(app) || changed;
 		changed = PollInitialCreations(app) || changed;
 		changed = PollInitialRuntimes(app, now_epoch_ms, now_steady_ms) || changed;
 		changed = RecoverSavedInitialResult(app, now_steady_ms) || changed;

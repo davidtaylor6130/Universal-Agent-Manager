@@ -68,6 +68,10 @@ namespace uam
 		/// still satisfies `matches`; nothing else in the record changes. An already retired record is Committed unchanged.
 		static AgentRunPublishResult RetireManagedFollowup(const std::filesystem::path& data_root, const std::string& run_id,
 		    const std::function<bool(const AgentRun&)>& matches, AgentRun* committed_out = nullptr);
+		/// D19 tighten-only: durably narrows one finished managed record that still satisfies `matches` to read access
+		/// and a Plan execution binding; nothing else changes. An already narrowed record is Committed unchanged.
+		static AgentRunPublishResult NarrowManagedRunToPlan(const std::filesystem::path& data_root, const std::string& run_id,
+		    const std::function<bool(const AgentRun&)>& matches, AgentRun* committed_out = nullptr);
 		static bool MarkNonterminalInterrupted(const std::filesystem::path& data_root,
 		                                       std::vector<AgentRun>* runs,
 		                                       std::string_view diagnostic_code,
