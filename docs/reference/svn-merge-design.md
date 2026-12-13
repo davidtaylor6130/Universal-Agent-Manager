@@ -1,6 +1,6 @@
 # Design note: merging SVN branches in the commit panel
 
-**Status:** design for [issue #520](https://github.com/davidtaylor6130/Universal-Agent-Manager/issues/520), awaiting David's approval. Nothing here is built or accepted. David decided on 2026-12-12 (D13) that in-app branch merge is in V5.3.0 and that SVN merge is built only after he approves this note. Git merge comes first: a confirmed `git merge --no-ff` of a local branch from the commit panel that stops on conflicts with **Abort merge** and never pushes. This note keeps the same entry point and shape for SVN, and changes only what SVN needs to work differently. [Open questions](#open-questions-for-david) are listed at the end.
+**Status:** design for [issue #520](https://github.com/davidtaylor6130/Universal-Agent-Manager/issues/520), **approved by David on 2026-12-13** with the [decisions below](#decisions). Approval of the design is not acceptance of an implementation. David decided on 2026-12-12 (D13) that in-app branch merge is in V5.3.0 and that SVN merge is built only after he approves this note. Git merge comes first: a confirmed `git merge --no-ff` of a local branch from the commit panel that stops on conflicts with **Abort merge** and never pushes. This note keeps the same entry point and shape for SVN, and changes only what SVN needs to work differently.
 
 ## What the person sees
 
@@ -73,12 +73,14 @@ Windows coverage follows the existing real-svn cases. David's live check on his 
 2. Reintegrate merge into a main line, with the branch list.
 3. Later, if wanted: cherry-picking single eligible revisions from the graph, and drawing recorded merges in the graph. Neither is part of this note.
 
-## Open questions for David
+## Decisions
 
-1. **Sources.** Is merging from the origin (sync) and back into it (reintegrate) enough for V5.3.0, or should the person be able to merge any branch or path under the repository?
-2. **Preview.** Should Preview be required before Merge (as above), or optional?
-3. **Abort.** Abort reverts the working copy and deletes the files the merge added. Is deleting those files acceptable, or should they be left behind as unversioned files for the person to remove?
-4. **Committing.** Should **Commit merge** commit the whole working copy as proposed, or keep file selection with a warning about partial merge commits?
-5. **Mixed revisions.** Is offering Update before a merge (and refusing until then) right, or should UAM run the update itself as part of Merge?
-6. **Subfolders.** Is refusing a merge in a workspace that is a subfolder of the checkout acceptable, given that the person can open a chat at the branch root instead?
-7. **Agent use.** Should agents be able to ask UAM to run a merge (not only its commit), with the same approval card, or should merging stay a person-only action in the panel?
+**Approved by David, 2026-12-13**, answering this note's open questions:
+
+1. **Sources:** sync from the origin and reintegrate back into it only; merging an arbitrary branch or path is not offered.
+2. **Preview:** required before Merge; Merge stays disabled until a Preview of the same source and pinned revision has run.
+3. **Abort:** reverts the working copy and deletes only the files the merge added, as listed in its own output; nothing else unversioned is touched.
+4. **Committing:** **Commit merge** commits the whole working copy.
+5. **Mixed revisions:** the panel offers Update first and refuses Merge until the working copy is at one revision; Merge never updates by itself.
+6. **Subfolders:** a workspace that is a subfolder of the checkout is refused.
+7. **Agent use:** merging is a person-only action in the panel. Agents only request the commit of a merge, which waits on the remote-commit approval card.
