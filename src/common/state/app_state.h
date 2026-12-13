@@ -1674,6 +1674,11 @@ namespace uam
 		// Private volatile origin proof retained only from genuinely completed/reaped owners, never startup-loaded.
 		std::unordered_map<std::string, std::shared_ptr<const ManagedFollowupCompletedOwnerWitness>> managed_followup_completed_owners;
 		std::unordered_map<std::string, std::shared_ptr<ManagedInitialRuntimeOwner>> managed_initial_runtime_owners;
+		// Managed runs whose root was in Plan during a turn: narrowed to Plan once that turn ends (D19, tighten-only).
+		// Volatile like the follow-up witnesses above, since native follow-up never outlives this controller lifetime.
+		std::unordered_set<std::string> managed_plan_tightening_run_ids;
+		// Runs whose narrowing could not be saved: their follow-up witness is withdrawn, so they are not retried each poll.
+		std::unordered_set<std::string> managed_plan_tightening_failed_run_ids;
 		bool managed_initial_shutdown = false;
 		std::vector<UamControlCapability> uam_control_capabilities;
 		std::uint64_t compute_pool_next_ticket = 0;
