@@ -63,13 +63,15 @@ export function svnBranchMessage(name: string, source: SvnBranchSource, workingC
 
 /** Composer branch tab that opens a branch picker. While `disabled` it stays visible and focusable (aria-disabled) and its
  * tooltip and accessible description give `disabledReason`, so a chat that cannot switch shows why instead of hiding the tab. */
-export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disabledReason, onSwitched, vcsType: initialVcsType = 'git' }: {
+export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disabledReason, displayOnly = false, onSwitched, vcsType: initialVcsType = 'git' }: {
   chatId: string
   branch: string
   /** New branch chosen before the first message; native creates it when that message is sent. */
   pendingBranch?: string
   disabled: boolean
   disabledReason: string
+  /** The chat cannot switch here at all (not merely busy): keep the display-only branch label's box and icon so the composer row does not change width. */
+  displayOnly?: boolean
   onSwitched: (branch: string, vcsType?: 'git' | 'svn') => void
   vcsType?: 'git' | 'svn'
 }) {
@@ -346,17 +348,19 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
         const next = event.relatedTarget as Node | null
         if (open && next && !document.getElementById(dialogId)?.contains(next) && !event.currentTarget.contains(next)) setOpen(false)
       }}
-      className="inline-flex min-w-0 items-center gap-1 truncate rounded-sm px-1 text-xs hover:bg-[var(--surface-up)] disabled:opacity-50 aria-disabled:opacity-50 aria-disabled:hover:bg-transparent"
+      className={displayOnly
+        ? 'inline-flex min-w-0 items-center gap-1 truncate rounded-sm text-xs opacity-50'
+        : 'inline-flex min-w-0 items-center gap-1 truncate rounded-sm px-1 text-xs hover:bg-[var(--surface-up)] disabled:opacity-50'}
       style={{ color: 'inherit', cursor: disabled ? 'default' : 'pointer' }}
     >
-      {pendingBranch && vcsType !== 'svn' ? <GitBranchPlus size={12} aria-hidden /> : <GitBranch size={12} aria-hidden />}
+      {pendingBranch && vcsType !== 'svn' ? <GitBranchPlus size={12} aria-hidden /> : !(displayOnly && vcsType === 'svn') && <GitBranch size={12} aria-hidden />}
       <span className="truncate font-mono">{vcsType === 'svn' ? `${svnPath || 'SVN'} r${displayedRevision}` : pendingBranch || branch}</span>
     </button>
   )
 
   return (
     <>
-      <Tooltip label={disabled ? disabledReason : triggerTitle}>
+      <Tooltip label={disabled ? [triggerTitle, disabledReason].filter(Boolean).join(' — ') : triggerTitle}>
         <span className="inline-flex min-w-0">{trigger}</span>
       </Tooltip>
       {disabled && <span id={`${dialogId}-disabled-reason`} hidden>{disabledReason}</span>}

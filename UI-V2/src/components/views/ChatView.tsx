@@ -1024,7 +1024,9 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     : (session.executionHostId || 'local') !== 'local' ? 'Branch switching is available only for chats on this computer, not on an SSH host.'
     : session.importedReadOnly ? 'Imported chats are read-only, so their branch cannot be switched.'
     : session.temporaryParentChatId ? 'Side chats keep the branch of the chat they belong to.'
-    : composerVcsType === 'git' ? session.workspaceIsolationKind === 'gitWorktree' ? '' : 'Branch switching needs this chat\'s own worktree; create one from the workspace menu.'
+    : composerVcsType === 'git' ? session.workspaceIsolationKind === 'gitWorktree' ? ''
+      : session.workspaceIsolationKind === 'pendingGitWorktree' ? 'Branch switching is available once the first message creates this chat\'s worktree.'
+      : 'Branch switching needs this chat\'s own worktree; create one from the workspace menu.'
     : !session.workspaceIsolationKind && !session.workspaceWorktreeDirectory ? '' : 'SVN folder switching needs the working copy itself, not an isolated copy.'
   const canSwitchComposerBranch = !composerBranchSwitchReason
   const setCommitPanelOpen = useAppStore((s) => s.setCommitPanelOpen)
@@ -4324,7 +4326,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                 <span className="inline-flex min-w-0 items-center gap-1 truncate text-xs" title={workspaceDirectory}>
                   <span className="max-w-[12rem] shrink-0 truncate">{workspaceName}</span>
                   {(composerBranch || composerChosenBase) && (!composerChosenBase
-                    ? <ChatBranchPicker key={`${composerBranchScope}:${composerVcsType}`} chatId={session.id} branch={composerBranch} vcsType={composerVcsType} disabled={!canSwitchComposerBranch || workspaceActionsDisabled} pendingBranch={session.pendingGitBranch} disabledReason={composerBranchSwitchReason || 'Wait for the agent to finish before switching branches.'} onSwitched={handleBranchSwitched} />
+                    ? <ChatBranchPicker key={`${composerBranchScope}:${composerVcsType}`} chatId={session.id} branch={composerBranch} vcsType={composerVcsType} disabled={!canSwitchComposerBranch || workspaceActionsDisabled} displayOnly={!canSwitchComposerBranch} pendingBranch={session.pendingGitBranch} disabledReason={composerBranchSwitchReason || 'Wait for the agent to finish before switching branches.'} onSwitched={handleBranchSwitched} />
                     : <Tooltip label={`Starts from ${composerChosenBase}.${composerBranch ? ` Local copy is on ${composerBranch}.` : ''}`}>
                       <span tabIndex={0} className="inline-flex min-w-0 items-center gap-1 truncate rounded-sm" aria-label={`Base branch ${composerChosenBase}${composerBranch ? `, local copy on ${composerBranch}` : ''}`}>
                         <GitBranch size={12} aria-hidden /><span className="truncate font-mono">{composerChosenBase}</span>

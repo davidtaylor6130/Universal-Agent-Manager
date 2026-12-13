@@ -316,6 +316,28 @@ it('stays focusable and explains why while it cannot open', async () => {
   } finally { cleanup() }
 })
 
+it('keeps the branch name in the greyed tooltip with the reason and the display-only box', async () => {
+  const reason = 'Imported chats are read-only, so their branch cannot be switched.'
+  const { host, cleanup } = render({ branch: 'feature/a-very-long-branch-name', disabled: true, displayOnly: true, disabledReason: reason })
+  try {
+    const button = trigger(host)
+    expect(button.className).not.toContain('px-1')
+    await act(async () => { button.focus(); button.dispatchEvent(new FocusEvent('focus', { bubbles: true })) })
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 400)) })
+    const tooltip = Array.from(document.body.querySelectorAll('[role="tooltip"]')).map((node) => node.textContent).join(' ')
+    expect(tooltip).toContain(`feature/a-very-long-branch-name — ${reason}`)
+  } finally { cleanup() }
+})
+
+it('shows a greyed SVN revision without the Git branch icon', () => {
+  const { host, cleanup } = render({ vcsType: 'svn', branch: '42', disabled: true, displayOnly: true, disabledReason: 'SVN cannot switch branches here.' })
+  try {
+    expect(trigger(host).textContent).toBe('SVN r42')
+    expect(trigger(host).querySelector('svg')).toBeNull()
+    expect(send).not.toHaveBeenCalled()
+  } finally { cleanup() }
+})
+
 it('focuses SVN confirmation after combobox keyboard selection', async () => {
   svnResponses()
   const { host, onSwitched, cleanup } = render({ vcsType: 'svn', branch: '42' })

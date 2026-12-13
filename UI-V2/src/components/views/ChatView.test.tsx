@@ -8138,9 +8138,10 @@ describe('ChatView', () => {
     await act(async () => { useAppStore.setState({ branchSwitching: true }) })
     const enabled = host.querySelector('.uam-composer-workspace-tab button[aria-haspopup="dialog"]')
     expect(enabled?.textContent).toContain('feature/composer')
-    // Only a busy agent can still hold it now, and it says so instead of the missing capability.
-    const describedBy = enabled?.getAttribute('aria-describedby')
-    expect(describedBy ? document.getElementById(describedBy)?.textContent : '').not.toBe('This version of UAM cannot switch branches.')
+    // This fixture's agent is busy, so only that holds it now, with the busy reason and the switchable tab's own box.
+    expect(enabled?.getAttribute('aria-disabled')).toBe('true')
+    expect(document.getElementById(enabled!.getAttribute('aria-describedby')!)?.textContent).toBe('Wait for the agent to finish before switching branches.')
+    expect(enabled?.className).toContain('px-1')
     act(() => root.unmount())
     host.remove()
     useAppStore.setState({ branchSwitching: undefined })
@@ -8219,6 +8220,8 @@ describe('ChatView', () => {
     { label: 'plain workspace', workspaceIsolationKind: '', executionHostId: 'local', temporaryParentChatId: undefined, reason: "Branch switching needs this chat's own worktree; create one from the workspace menu." },
     { label: 'remote worktree', workspaceIsolationKind: 'gitWorktree', executionHostId: 'remote', temporaryParentChatId: undefined, reason: 'Branch switching is available only for chats on this computer, not on an SSH host.' },
     { label: 'side chat', workspaceIsolationKind: 'gitWorktree', executionHostId: 'local', temporaryParentChatId: 'parent', reason: 'Side chats keep the branch of the chat they belong to.' },
+    { label: 'imported chat', workspaceIsolationKind: 'gitWorktree', executionHostId: 'local', temporaryParentChatId: undefined, importedReadOnly: true, reason: 'Imported chats are read-only, so their branch cannot be switched.' },
+    { label: 'new chat whose worktree is pending', workspaceIsolationKind: 'pendingGitWorktree', executionHostId: 'local', temporaryParentChatId: undefined, reason: "Branch switching is available once the first message creates this chat's worktree." },
   ])('greys the branch with its reason for a $label despite the global capability', async ({ reason, ...context }) => {
     useAppStore.setState((state) => ({
       sessions: state.sessions.map((session) => session.id === 'chat-1' ? { ...session, ...context, workspaceBranchName: 'feature/composer' } : session),
@@ -8234,6 +8237,8 @@ describe('ChatView', () => {
       expect(trigger.disabled).toBe(false)
       expect(trigger.getAttribute('aria-disabled')).toBe('true')
       expect(document.getElementById(trigger.getAttribute('aria-describedby')!)?.textContent).toBe(reason)
+      // Same box as the old display-only label: no padding, so the composer row keeps its width.
+      expect(trigger.className).not.toContain('px-1')
       act(() => trigger.focus())
       expect(document.activeElement).toBe(trigger)
     } finally { act(() => root.unmount()); host.remove() }
@@ -8256,6 +8261,7 @@ describe('ChatView', () => {
       expect(trigger.getAttribute('aria-label')).toBe('Switch SVN folder, current revision 42')
       expect(trigger.textContent).toBe('SVN r42')
       expect(document.getElementById(trigger.getAttribute('aria-describedby')!)?.textContent).toBe('SVN folder switching needs the working copy itself, not an isolated copy.')
+      expect(trigger.querySelector('svg')).toBeNull()
       expect(tab.textContent).not.toContain('old-git-branch')
     } finally { act(() => root.unmount()); host.remove() }
   })
