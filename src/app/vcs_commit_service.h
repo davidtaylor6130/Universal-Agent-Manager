@@ -176,6 +176,19 @@ namespace uam
 		std::string error;
 	};
 
+	struct VcsMergeResult
+	{
+		bool ok = false;
+		/// The merge stopped with conflicts: the workspace is mid-merge until the person resolves and commits, or aborts.
+		bool conflicts = false;
+		/// Workspace-relative paths left conflicted, when `conflicts` is set.
+		std::vector<std::string> conflicted_files;
+		/// The merge commit after a clean merge.
+		std::string revision;
+		std::string output;
+		std::string error;
+	};
+
 	/// <summary>Runs one system's client with `args` in the captured workspace, locally or on its SSH host, honouring the caller's cancellation.</summary>
 	using VcsCommandRunner = std::function<ProcessExecutionResult(const std::vector<std::string>& args, int timeout_ms)>;
 
@@ -187,6 +200,12 @@ namespace uam
 	ProcessExecutionResult RunSvn(const std::filesystem::path& cwd, const std::vector<std::string>& args, int timeout_ms = 120000, std::stop_token stop = {});
 	/// <summary>Runs `svnversion args...` the same way; it reports the working copy's revision range (`3:5` when mixed).</summary>
 	ProcessExecutionResult RunSvnVersion(const std::filesystem::path& cwd, const std::vector<std::string>& args, int timeout_ms = 120000, std::stop_token stop = {});
+	/// <summary>True while the chat's agent or CLI terminal has work running in its workspace.</summary>
+	bool VcsChatRuntimeBusy(const AppState& app, const std::string& chat_id);
+	/// <summary>Why a merge, or aborting one, may not start for the live chat now; empty when it may. Checked against live state
+	/// before the work is queued, because the worker only sees a snapshot.</summary>
+	std::string VcsMergeRefusal(const AppState& app, const ChatSession& chat, VcsType type);
+
 	class VcsCommitService
 	{
 	  public:
@@ -203,6 +222,11 @@ namespace uam
 		/// <summary>Marks one conflicted workspace-relative path resolved: `working` keeps the file as it is now, `theirs-full`
 		/// takes the repository's version and `mine-full` keeps the local version, each for the whole file.</summary>
 		VcsResolveResult Resolve(const AppState& app, const ChatSession& chat, VcsType type, const std::string& path, const std::string& accept, std::stop_token stop = {}) const;
+		/// <summary>Merges the local branch `branch` into the workspace's current branch with a merge commit. Refuses a detached
+		/// HEAD, uncommitted changes or a merge already in progress; on conflicts stops and lists them. Never pushes.</summary>
+		VcsMergeResult Merge(const AppState& app, const ChatSession& chat, VcsType type, const std::string& branch, std::stop_token stop = {}) const;
+		/// <summary>Abandons the merge in progress, restoring the workspace to its state before the merge.</summary>
+		VcsMergeResult AbortMerge(const AppState& app, const ChatSession& chat, VcsType type, std::stop_token stop = {}) const;
 		/// <summary>Compares the workspace's branch or tag with the path it was copied from; see VcsOriginRequest.</summary>
 		VcsOriginReply Origin(const AppState& app, const ChatSession& chat, VcsType type, const VcsOriginRequest& request, std::stop_token stop = {}) const;
 		VcsCommitMessageSuggestion GenerateMessage(const AppState& app, const ChatSession& chat, VcsType type, const std::vector<std::string>& files) const;

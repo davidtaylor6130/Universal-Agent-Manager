@@ -68,6 +68,7 @@ import type {
   VcsOriginReply,
   VcsOriginView,
   VcsUpdateResult,
+  VcsMergeResult,
   VcsResolveChoice,
   VcsResolveResult,
   VcsType,
@@ -376,6 +377,8 @@ export interface AppState extends VoiceInputSettings, VcsStorageSettings {
   getVcsOrigin: (id: string, vcsType: VcsType, view: VcsOriginView, options?: { before?: string; limit?: number; revisions?: string[]; requestId?: string }) => Promise<VcsOriginReply>
   /** `requestId` lets cancelVcsRequest stop it; a stopped update may leave the working copy needing cleanup. */
   updateVcsWorkspace: (id: string, vcsType: VcsType, requestId?: string) => Promise<VcsUpdateResult>
+  /** Merges `branch` into the chat's current branch, or with `abort` abandons the merge in progress. */
+  mergeVcsBranch: (id: string, vcsType: VcsType, request: { branch: string } | { abort: true }) => Promise<VcsMergeResult>
   /** Marks one conflicted path resolved; the commit panel refreshes afterwards. */
   resolveVcsConflict: (id: string, vcsType: VcsType, path: string, accept: VcsResolveChoice) => Promise<VcsResolveResult>
   /** Stops a history or revision-diff request that is still running. */

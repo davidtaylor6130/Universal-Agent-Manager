@@ -25,6 +25,8 @@
 #include "common/utils/shell_escape.h"
 #include "common/utils/string_utils.h"
 #include "common/vcs/git_command.h"
+#include "common/runtime/acp/acp_session_state_helpers.h"
+#include "common/runtime/terminal/terminal_identity.h"
 #include "common/vcs/svn_environment.h"
 #include "remote/runner_client.h"
 
@@ -2082,6 +2084,79 @@ namespace uam
 				if (had_index) (void)context.RemoveFile(backup_path);
 				return true;
 			}
+
+			VcsMergeResult Merge(const VcsCommandRunner& run, const std::string& branch) const override
+			{
+				VcsMergeResult merge;
+				const std::string name = uam::strings::Trim(branch);
+				// A leading dash would read as an option; Git refuses such branch names anyway.
+				if (name.empty() || name.starts_with('-')) { merge.error = "Choose a branch to merge."; return merge; }
+				const ProcessExecutionResult head = run({"symbolic-ref", "--quiet", "--short", "HEAD"}, kVcsCommandTimeoutMs);
+				if (head.canceled) { merge.error = "Canceled."; return merge; }
+				if (!CommandSucceeded(head)) { merge.error = "This checkout is not on a branch (detached HEAD). Switch to a branch before merging."; return merge; }
+				const std::string current = uam::strings::Trim(head.output);
+				if (current == name) { merge.error = "Choose a branch other than the current one."; return merge; }
+				if (MergeInProgress(run)) { merge.error = "A merge is already in progress. Resolve and commit it, or abort it, first."; return merge; }
+				// Untracked files do not block: Git itself refuses a merge that would overwrite one.
+				const ProcessExecutionResult status = run({"status", "--porcelain=v1", "--untracked-files=no", "--ignore-submodules=all"}, kVcsCommandTimeoutMs);
+				if (!CommandSucceeded(status)) { merge.error = CommandOutputAndErrorOr(status, "Could not read the workspace status."); return merge; }
+				if (!uam::strings::Trim(status.output).empty()) { merge.error = "Commit or discard the uncommitted changes before merging."; return merge; }
+				const std::string ref = "refs/heads/" + name;
+				if (!CommandSucceeded(run({"rev-parse", "--verify", "--quiet", ref + "^{commit}"}, kVcsCommandTimeoutMs)))
+				{
+					merge.error = "The branch '" + name + "' was not found.";
+					return merge;
+				}
+				// The full ref cannot resolve to a same-named tag; the message names the branch as Git's own would.
+				const ProcessExecutionResult merged = run({"merge", "--no-ff", "--no-edit", "-m", "Merge branch '" + name + "' into " + current, ref}, kVcsCommandTimeoutMs);
+				merge.output = CommandOutputAndError(merged);
+				if (merged.canceled) { merge.error = "Canceled."; return merge; }
+				if (CommandSucceeded(merged))
+				{
+					merge.ok = true;
+					merge.revision = uam::strings::Trim(run({"rev-parse", "--short", "HEAD"}, kVcsCommandTimeoutMs).output);
+					return merge;
+				}
+				// The same conflict listing the worktree port-back reports: unmerged paths, NUL-separated.
+				const ProcessExecutionResult unmerged = run({"diff", "--name-only", "--diff-filter=U", "-z"}, kVcsCommandTimeoutMs);
+				if (CommandSucceeded(unmerged))
+				{
+					std::string_view rest = unmerged.output;
+					while (!rest.empty())
+					{
+						const std::size_t end = rest.find('\0');
+						if (end != 0) merge.conflicted_files.emplace_back(rest.substr(0, end));
+						if (end == std::string_view::npos) break;
+						rest.remove_prefix(end + 1);
+					}
+				}
+				if (!merge.conflicted_files.empty() && MergeInProgress(run))
+				{
+					merge.ok = true;
+					merge.conflicts = true;
+					return merge;
+				}
+				merge.conflicted_files.clear();
+				merge.error = merge.output.empty() ? "The merge failed." : merge.output;
+				return merge;
+			}
+
+			VcsMergeResult AbortMerge(const VcsCommandRunner& run) const override
+			{
+				VcsMergeResult aborted;
+				if (!MergeInProgress(run)) { aborted.error = "There is no merge in progress to abort."; return aborted; }
+				const ProcessExecutionResult result = run({"merge", "--abort"}, kVcsCommandTimeoutMs);
+				aborted.output = CommandOutputAndError(result);
+				if (!CommandSucceeded(result)) { aborted.error = aborted.output.empty() ? "The merge could not be aborted." : aborted.output; return aborted; }
+				aborted.ok = true;
+				return aborted;
+			}
+
+		  private:
+			static bool MergeInProgress(const VcsCommandRunner& run)
+			{
+				return CommandSucceeded(run({"rev-parse", "--quiet", "--verify", "MERGE_HEAD"}, kVcsCommandTimeoutMs));
+			}
 		};
 
 		/// The same ownership projection the composer bridge always used: the chat's paths plus every other local chat's.
@@ -2435,6 +2510,20 @@ namespace uam
 		return reply;
 	}
 
+	VcsMergeResult VcsProvider::Merge(const VcsCommandRunner&, const std::string&) const
+	{
+		VcsMergeResult merge;
+		merge.error = std::string(Declaration().display_name) + " merge is not available here yet.";
+		return merge;
+	}
+
+	VcsMergeResult VcsProvider::AbortMerge(const VcsCommandRunner&) const
+	{
+		VcsMergeResult aborted;
+		aborted.error = std::string(Declaration().display_name) + " merge is not available here yet.";
+		return aborted;
+	}
+
 	namespace
 	{
 		/// A local chat isolated in a UAM-owned snapshot: the folder it was copied from, and whether it is an SVN working copy.
@@ -2458,7 +2547,7 @@ namespace uam
 		{
 			if (!provider.Enabled(settings)) return "This version control system is disabled in Settings.";
 			if (!DeclaresCapability(provider, capability))
-				return std::string(provider.Declaration().display_name) + (capability == vcs::VcsCapability::Update ? " update" : capability == vcs::VcsCapability::OriginComparison ? " origin comparison" : capability == vcs::VcsCapability::Resolve ? " conflict resolution" : " history") + " is not available here yet.";
+				return std::string(provider.Declaration().display_name) + (capability == vcs::VcsCapability::Update ? " update" : capability == vcs::VcsCapability::OriginComparison ? " origin comparison" : capability == vcs::VcsCapability::Resolve ? " conflict resolution" : capability == vcs::VcsCapability::Merge ? " merge" : " history") + " is not available here yet.";
 			return {};
 		}
 
@@ -2484,7 +2573,76 @@ namespace uam
 				return result;
 			});
 		}
+
+		/// WithWorkspaceRunner for Git: the chat's workspace (its worktree when isolated), locally or on its SSH host.
+		template <typename Operation>
+		auto WithGitWorkspaceRunner(const AppState& app, const ChatSession& chat, const std::stop_token stop, const Operation& operation)
+		{
+			if (uam::paths::IsControllerLocalWorkspace(chat))
+			{
+				const std::filesystem::path workspace = uam::paths::ResolveWorkspaceRootPath(app, chat);
+				return operation([&](const std::vector<std::string>& args, const int timeout_ms)
+				{
+					ProviderWorkerInvocation invocation;
+					invocation.direct_process = true;
+					invocation.argv = uam::vcs::HardenedGitArgv(args, uam::vcs::kLocalHostIsWindows);
+					return ExecuteProviderWorkerInvocation(invocation, workspace, timeout_ms, stop);
+				});
+			}
+			RemoteVcsContext context(app, chat);
+			return operation([&](const std::vector<std::string>& args, const int timeout_ms)
+			{
+				std::vector<std::string> argv = {"git"}; // RemoteVcsContext::Run adds the safety options for the host's platform.
+				argv.insert(argv.end(), args.begin(), args.end());
+				ProcessExecutionResult result = context.Run(context.WorkspaceDirectory(), argv, {}, {}, timeout_ms, stop);
+				result.canceled = result.canceled || stop.stop_requested();
+				return result;
+			});
+		}
+
+		/// Gate shared by Merge and AbortMerge; empty when the system may merge in this workspace.
+		std::string MergeGateError(const VcsProvider& provider, const AppState& app, const ChatSession& chat)
+		{
+			if (std::string error = HistoryGateError(provider, app.settings, vcs::VcsCapability::Merge); !error.empty()) return error;
+			// A local snapshot's hidden copy has no branches of the folder it came from to merge.
+			if (uam::paths::IsControllerLocalWorkspace(chat) && FindLocalSnapshotSource(app, chat)) return "Merging is not available in a local snapshot.";
+			return {};
+		}
 	} // namespace
+
+	bool VcsChatRuntimeBusy(const AppState& app, const std::string& chat_id)
+	{
+		for (const auto& session : app.acp_sessions)
+			if (session != nullptr && session->chat_id == chat_id && session->running && AcpSessionHasBlockingRuntimeWork(*session)) return true;
+		for (const auto& terminal : app.cli_terminals)
+			if (terminal != nullptr && terminal->running && CliTerminalMatchesChatId(*terminal, chat_id)) return true;
+		return false;
+	}
+
+	std::string VcsMergeRefusal(const AppState& app, const ChatSession& chat, const VcsType type)
+	{
+		if (chat.imported_read_only) return "This chat's workspace is read-only.";
+		if (VcsChatRuntimeBusy(app, chat.id)) return "Stop the chat's agent before merging.";
+		return MergeGateError(VcsProviderFor(type), app, chat);
+	}
+
+	VcsMergeResult VcsCommitService::Merge(const AppState& app, const ChatSession& chat, const VcsType type, const std::string& branch, const std::stop_token stop) const
+	{
+		const VcsProvider& provider = VcsProviderFor(type);
+		VcsMergeResult gated;
+		gated.error = MergeGateError(provider, app, chat);
+		if (!gated.error.empty()) return gated;
+		return WithGitWorkspaceRunner(app, chat, stop, [&](const VcsCommandRunner& run) { return provider.Merge(run, branch); });
+	}
+
+	VcsMergeResult VcsCommitService::AbortMerge(const AppState& app, const ChatSession& chat, const VcsType type, const std::stop_token stop) const
+	{
+		const VcsProvider& provider = VcsProviderFor(type);
+		VcsMergeResult gated;
+		gated.error = MergeGateError(provider, app, chat);
+		if (!gated.error.empty()) return gated;
+		return WithGitWorkspaceRunner(app, chat, stop, [&](const VcsCommandRunner& run) { return provider.AbortMerge(run); });
+	}
 
 	VcsHistoryPage VcsCommitService::History(const AppState& app, const ChatSession& chat, const VcsType type, const VcsHistoryRequest& request, const std::stop_token stop) const
 	{

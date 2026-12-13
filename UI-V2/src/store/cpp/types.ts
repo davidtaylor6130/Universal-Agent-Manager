@@ -1140,6 +1140,18 @@ export interface VcsUpdateResult {
   error: string
 }
 
+/** A branch merge into the chat's current branch, or aborting the merge in progress. */
+export interface VcsMergeResult {
+  ok: boolean
+  /** The merge stopped with conflicts; the workspace stays mid-merge until they are resolved and committed, or the merge is aborted. */
+  conflicts: boolean
+  conflictedFiles: string[]
+  /** The merge commit after a clean merge. */
+  revision: string
+  output: string
+  error: string
+}
+
 /** How `svn resolve` settles a conflicted path: keep the file as it is now, take the repository's version or keep the local one. */
 export type VcsResolveChoice = 'working' | 'theirs-full' | 'mine-full'
 

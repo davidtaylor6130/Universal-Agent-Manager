@@ -21,6 +21,7 @@
 #include "remote/runner_client.h"
 #include "common/runtime/acp/acp_session_state_helpers.h"
 #include "common/runtime/terminal/terminal_identity.h"
+#include "common/utils/diagnostic_log.h"
 #include "common/utils/nlohmann_json_utils.h"
 #include "common/utils/time_utils.h"
 
@@ -435,26 +436,7 @@ namespace
 
 	bool ChatRuntimeBusy(const uam::AppState& app, const std::string& chat_id)
 	{
-		for (const auto& session : app.acp_sessions)
-		{
-			if (session == nullptr || session->chat_id != chat_id || !session->running)
-			{
-				continue;
-			}
-
-			if (uam::AcpSessionHasBlockingRuntimeWork(*session))
-			{
-				return true;
-			}
-		}
-		for (const auto& terminal : app.cli_terminals)
-		{
-			if (terminal != nullptr && terminal->running && uam::CliTerminalMatchesChatId(*terminal, chat_id))
-			{
-				return true;
-			}
-		}
-		return false;
+		return uam::VcsChatRuntimeBusy(app, chat_id);
 	}
 	/// The working copy an SVN update or conflict resolve rewrites: for a local snapshot chat, the SVN working copy it was
 	/// copied from rather than its hidden Git copy; otherwise the chat's workspace.
@@ -1372,6 +1354,45 @@ void UamQueryHandler::HandleResolveVcsConflict(CefRefPtr<CefBrowser> browser, co
 		                 const uam::VcsResolveResult result = uam::VcsCommitService().Resolve(snapshot, chat, type, path, accept);
 		                 if (!result.ok) return AsyncFailure(400, FailureDetailOrFallback(result.error, "Failed to resolve the conflict."));
 		                 return AsyncSuccess(nlohmann::json{{"ok", true}, {"output", result.output}});
+	                 },
+	                 [live_app, browser, fenced](AsyncCefResult& result)
+	                 {
+		                 for (const std::string& id : fenced) live_app->worktree_operation_chat_ids.erase(id);
+		                 if (result.ok) uam::PushStateUpdateIfChanged(browser, *live_app);
+	                 }))
+		for (const std::string& id : fenced) m_app.worktree_operation_chat_ids.erase(id);
+}
+
+void UamQueryHandler::HandleMergeVcsBranch(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb)
+{
+	const ChatSession* chat = FindPayloadChatOrFail(m_app, payload, cb);
+	if (chat == nullptr) return;
+	const uam::VcsType type = uam::VcsTypeFromString(payload.value("vcsType", "git"));
+	if (const std::string refusal = uam::VcsMergeRefusal(m_app, *chat, type); !refusal.empty()) { cb->Failure(409, refusal); return; }
+	const bool abort_merge = payload.value("abort", false);
+	const std::string branch = payload.value("branch", "");
+	// A merge or its abort rewrites the working copy's files, so chats sharing it are refused or fenced as for an update.
+	std::vector<std::string> fenced;
+	if (const std::string refusal = FenceWorkingCopySharers(m_app, *chat, uam::paths::ResolveWorkspaceRootPath(m_app, *chat), abort_merge ? "aborting a merge" : "merging", fenced); !refusal.empty()) { cb->Failure(409, refusal); return; }
+	std::shared_ptr<uam::WorkspaceLeaseGate::Lease> lease = m_app.worktree_retention_gate.TryAcquireMutation();
+	if (!lease) { cb->Failure(409, "Workspace cleanup is finishing. Try again shortly."); return; }
+	ChatSession chat_snapshot = uam::CaptureVcsChatContext(*chat);
+	ReadOnlyAppSnapshotInputs snapshot_inputs = CaptureReadOnlyAppSnapshotInputs(m_app);
+	const RemoteVcsQueuedWork remote_vcs = QueueRemoteVcsWork(m_app, chat->execution_host_id);
+	std::shared_ptr<void> remote_vcs_lease;
+	if (!remote_vcs.Hold(remote_vcs_lease)) { cb->Failure(409, kRemoteHelperSetupRunning); return; }
+	uam::AppState* live_app = &m_app;
+	for (const std::string& id : fenced) m_app.worktree_operation_chat_ids.insert(id);
+	if (!RunAsyncCefQuery(SlowQueryRunner(*chat), m_asyncLifetime, cb,
+	                 [snapshot_inputs = std::move(snapshot_inputs), chat = std::move(chat_snapshot), type, abort_merge, branch, remote_vcs, lease, remote_vcs_lease]() mutable
+	                 {
+		                 const uam::remote::ScopedRunnerQueuedWork queued(remote_vcs.queued_at);
+		                 uam::AppState snapshot = BuildReadOnlyAppSnapshot(std::move(snapshot_inputs));
+		                 const uam::VcsMergeResult result = abort_merge ? uam::VcsCommitService().AbortMerge(snapshot, chat, type) : uam::VcsCommitService().Merge(snapshot, chat, type, branch);
+		                 // Outcome only: branch names and conflicted paths stay out of the log.
+		                 uam::diagnostics::Write(std::string("[vcs] ") + (abort_merge ? "Merge abort " : "Merge ") + (!result.ok ? "failed." : result.conflicts ? "stopped with conflicts." : "finished."));
+		                 if (!result.ok) return AsyncFailure(400, FailureDetailOrFallback(result.error, abort_merge ? "Failed to abort the merge." : "Failed to merge the branch."));
+		                 return AsyncSuccess(nlohmann::json{{"ok", true}, {"conflicts", result.conflicts}, {"conflictedFiles", result.conflicted_files}, {"revision", result.revision}, {"output", result.output}});
 	                 },
 	                 [live_app, browser, fenced](AsyncCefResult& result)
 	                 {
