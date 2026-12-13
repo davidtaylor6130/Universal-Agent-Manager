@@ -453,6 +453,11 @@ endif()
 if(UAM_ENABLE_RUNTIME_CUSTOM_ACP)
   list(APPEND UAM_FEATURE_APP_SOURCES src/cef/custom_acp_handlers.cpp)
 endif()
+if(UAM_ENABLE_VCS_ADAPTERS)
+  # Opt-in external VCS adapters (#522); core tests compile the registry themselves when this is off.
+  list(APPEND UAM_PROVIDER_SOURCES src/app/vcs_adapter_registry.cpp)
+  list(APPEND UAM_FEATURE_APP_SOURCES src/cef/vcs_adapter_handlers.cpp)
+endif()
 
 # ---------------------------------------------------------------------------
 # Platform sources
@@ -723,7 +728,6 @@ add_library(uam_core_objects OBJECT
   src/app/shell_action_service.cpp
   src/app/theme_service.cpp
   src/app/vcs_commit_service.cpp
-  src/app/vcs_adapter_registry.cpp
   src/app/workspace_vcs_context_service.cpp
   src/app/svn_branch_service.cpp
   src/app/svn_history.cpp
@@ -839,7 +843,6 @@ add_library(uam_app_objects OBJECT
   src/cef/html_view_render_check.cpp
   src/cef/workspace_handlers.cpp
   src/cef/vcs_handlers.cpp
-  src/cef/vcs_adapter_handlers.cpp
   src/cef/terminal_handlers.cpp
   src/cef/dictation_handlers.cpp
   src/cef/attachment_preview_handlers.cpp
@@ -1926,6 +1929,7 @@ if(UAM_BUILD_TESTS)
     tests/vcs_provider_tests.cpp
     tests/vcs_settings_tests.cpp
     tests/vcs_adapter_registry_tests.cpp
+    src/app/vcs_adapter_registry.cpp
     tests/chat_snooze_tests.cpp
     tests/workspace_file_preview_tests.cpp
     tests/workspace_lease_tests.cpp

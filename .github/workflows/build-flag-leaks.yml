@@ -79,6 +79,7 @@ jobs:
           - { name: 'no SSH', off: 'SSH' }
           - { name: 'no computer use', off: 'COMPUTER_USE' }
           - { name: 'no phone access', off: 'MOBILE_COMPANION' }
+          - { name: 'no VCS adapters', off: 'VCS_ADAPTERS' }
           - { name: 'only Gemini', off: 'CODEX CLAUDE OPENCODE COPILOT ANTIGRAVITY' }
           - { name: 'only Codex', off: 'GEMINI CLAUDE OPENCODE COPILOT ANTIGRAVITY' }
           - { name: 'only Claude', off: 'GEMINI CODEX OPENCODE COPILOT ANTIGRAVITY' }
