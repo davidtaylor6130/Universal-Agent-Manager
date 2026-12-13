@@ -2003,6 +2003,7 @@ if(UAM_BUILD_TESTS)
     tests/provider_child_activity_tests.cpp
     tests/theme_tests.cpp
     tests/resource_collection_tests.cpp
+    tests/agent_child_approval_mode_tests.cpp
 	    src/computer_use/computer_use_mcp_server.cpp
     src/remote/runner_protocol.cpp
     src/remote/runner_bootstrap.cpp
