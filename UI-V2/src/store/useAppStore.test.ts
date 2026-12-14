@@ -7776,6 +7776,28 @@ describe('useAppStore Gemini CLI slice', () => {
     expect(refused).toEqual({ ok: false, output: '', error: 'This path is no longer conflicted. Refresh the changed files.' })
   })
 
+  it('sends a branch merge or its abort and reads the conflicted files', async () => {
+    const requests: Array<{ action: string; payload?: Record<string, unknown> }> = []
+    const testWindow = ensureTestWindow()
+    testWindow.cefQuery = vi.fn(({ request, onSuccess, onFailure }) => {
+      const parsed = JSON.parse(request as string)
+      requests.push({ action: parsed.action, payload: parsed.payload })
+      if (parsed.payload.abort) { onFailure?.(400, 'There is no merge in progress to abort.'); return }
+      onSuccess?.(JSON.stringify({ ok: true, conflicts: true, conflictedFiles: ['a.txt', 3, ''], revision: '', output: 'CONFLICT (content)' }))
+    }) as TestWindow['cefQuery']
+
+    const merged = await useAppStore.getState().mergeVcsBranch('chat-1', 'git', { branch: 'feature' })
+    expect(requests.at(-1)).toEqual({ action: 'mergeVcsBranch', payload: { chatId: 'chat-1', vcsType: 'git', branch: 'feature' } })
+    expect(merged).toMatchObject({ ok: true, conflicts: true, conflictedFiles: ['a.txt'], revision: '', output: 'CONFLICT (content)', error: '' })
+
+    const aborted = await useAppStore.getState().mergeVcsBranch('chat-1', 'git', { abort: true })
+    expect(requests.at(-1)).toEqual({ action: 'mergeVcsBranch', payload: { chatId: 'chat-1', vcsType: 'git', abort: true } })
+    expect(aborted).toMatchObject({ ok: false, error: 'There is no merge in progress to abort.' })
+
+    await useAppStore.getState().mergeVcsBranch('chat-1', 'git', { commit: true, message: 'Merge feature' })
+    expect(requests.at(-1)).toEqual({ action: 'mergeVcsBranch', payload: { chatId: 'chat-1', vcsType: 'git', commit: true, message: 'Merge feature' } })
+  })
+
   it('rejects failed VCS file diff responses instead of rendering the error as a diff', async () => {
     const testWindow = ensureTestWindow()
     testWindow.cefQuery = vi.fn(({ request, onSuccess }) => {
