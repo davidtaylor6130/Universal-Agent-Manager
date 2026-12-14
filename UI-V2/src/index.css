@@ -1760,7 +1760,7 @@ summary,
 .uam-menu-item[aria-disabled="true"] .uam-menu-item__label,
 .uam-menu-item[aria-disabled="true"] .uam-menu-item__trailing,
 .uam-menu-item[aria-disabled="true"] .uam-menu-kbd { opacity: .5; }
-.uam-menu-item.has-reason .uam-menu-item__detail { color: var(--text-2); }
+.uam-menu-item.has-reason .uam-menu-item__detail { color: var(--text-2); white-space: normal; overflow-wrap: anywhere; text-overflow: clip; }
 .uam-menu-item--danger { color: var(--error); }
 .uam-menu-item--danger:hover:not([aria-disabled="true"]) { background: var(--error-dim); color: var(--error); }
 .uam-menu-item.is-selected { color: var(--text); }

@@ -137,28 +137,31 @@ function ConflictActions({ file, kind, disabledReason, onChoose }: { file: VcsCh
   </>
 }
 
-/** Shortens a web address in the middle so its host and last path segments (the branch or repository) stay visible. */
-export function middleTruncateUrl(url: string, max = 44): string {
-  let host = ''
+/** Splits a web address for display without its scheme: `head` (host and leading path) gives way first with an ellipsis at
+ * the measured width, so `tail` (the last path segment, or the last two when short, such as `branches/feature`) stays visible. */
+export function splitUrlForDisplay(url: string): { head: string; tail: string } {
+  let host = url
   let segments: string[] = []
   try {
     const parsed = new URL(url)
     host = parsed.host
     segments = parsed.pathname.split('/').filter(Boolean)
   } catch {
-    return url.length <= max ? url : `${url.slice(0, Math.ceil(max / 2) - 1)}…${url.slice(-Math.floor(max / 2))}`
+    return { head: url, tail: '' }
   }
-  const full = [host, ...segments].join('/')
-  if (full.length <= max) return full
-  // Keep as many trailing segments as fit after `host/…/`; a single over-long segment keeps its end.
-  let tail = ''
-  for (let index = segments.length - 1; index >= 0; index -= 1) {
-    const next = tail ? `${segments[index]}/${tail}` : segments[index]
-    if (`${host}/…/${next}`.length > max && tail) break
-    tail = next
-  }
-  const shown = `${host}/…/${tail}`
-  return shown.length <= max ? shown : `${host}/…${tail.slice(-(Math.max(8, max - host.length - 2)))}`
+  if (segments.length === 0) return { head: host, tail: '' }
+  const take = segments.length >= 2 && segments.slice(-2).join('/').length <= 32 ? 2 : 1
+  const kept = segments.slice(0, -take)
+  return { head: `${[host, ...kept].join('/')}/`, tail: segments.slice(-take).join('/') }
+}
+
+/** The address line of the browser action: only the head shrinks to an ellipsis; the tail keeps its width unless it alone overflows. */
+function OpenInAddress({ url }: { url: string }) {
+  const { head, tail } = splitUrlForDisplay(url)
+  return <span className="flex min-w-0 font-mono" title={url}>
+    <span className="min-w-0 truncate" style={{ flex: '0 1 auto' }}>{head}</span>
+    {tail && <span className="truncate" style={{ flex: '0 0 auto', maxWidth: '100%' }}>{tail}</span>}
+  </span>
 }
 
 /** "Open in" menu: the system's actions are read when it opens. The web page goes through the page's external-link route
@@ -227,7 +230,7 @@ function OpenInActions({ chatId, vcsType, onError }: { chatId: string; vcsType: 
               key={action.id}
               icon={action.id === 'browser' ? <Globe size={14} aria-hidden /> : <FolderOpen size={14} aria-hidden />}
               label={action.label}
-              detail={action.id === 'browser' ? <span className="font-mono" title={action.url}>{middleTruncateUrl(action.url)}</span> : action.disabledReason || undefined}
+              detail={action.id === 'browser' ? <OpenInAddress url={action.url} /> : action.disabledReason || undefined}
               detailLayout="stacked"
               disabled={Boolean(action.disabledReason)}
               disabledReason={action.disabledReason || undefined}

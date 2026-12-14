@@ -2,7 +2,7 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useAppStore } from '../../store/useAppStore'
-import { VcsCommitPanel, middleTruncateUrl } from './VcsCommitPanel'
+import { VcsCommitPanel, splitUrlForDisplay } from './VcsCommitPanel'
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
@@ -243,16 +243,12 @@ describe('open in actions', () => {
     expect(openSessionWorkspace).not.toHaveBeenCalled()
   })
 
-  it('shortens a long address in the middle, keeping the host and the branch', () => {
-    expect(middleTruncateUrl('https://github.com/owner/repo')).toBe('github.com/owner/repo')
-    const svn = middleTruncateUrl('https://svn.example.org:8443/repos/very-long-project-name/branches/feature-login-rework')
-    expect(svn.startsWith('svn.example.org:8443/…/')).toBe(true)
-    expect(svn.endsWith('feature-login-rework')).toBe(true)
-    expect(svn.length).toBeLessThanOrEqual(44)
-    const single = middleTruncateUrl(`https://host.example.org/${'x'.repeat(80)}-tail`)
-    expect(single.startsWith('host.example.org/…')).toBe(true)
-    expect(single.endsWith('-tail')).toBe(true)
-    expect(single.length).toBeLessThanOrEqual(44)
+  it('keeps the branch or trunk as the tail that stays visible when the address is cut', () => {
+    expect(splitUrlForDisplay('https://github.com/owner/repo')).toEqual({ head: 'github.com/', tail: 'owner/repo' })
+    expect(splitUrlForDisplay('https://svn.example.org/repos/legacy-portal/trunk')).toEqual({ head: 'svn.example.org/repos/', tail: 'legacy-portal/trunk' })
+    expect(splitUrlForDisplay('https://svn.example.org:8443/repos/very-long-project-name/branches/feature-login-rework')).toEqual({ head: 'svn.example.org:8443/repos/very-long-project-name/', tail: 'branches/feature-login-rework' })
+    expect(splitUrlForDisplay(`https://host.example.org/a/${'x'.repeat(40)}`)).toEqual({ head: 'host.example.org/a/', tail: 'x'.repeat(40) })
+    expect(splitUrlForDisplay('https://host.example.org/')).toEqual({ head: 'host.example.org', tail: '' })
   })
 
   it('holds the trigger open, bounds the menu to the panel and shows the full address on hover', async () => {
@@ -272,7 +268,13 @@ describe('open in actions', () => {
     expect(menu.style.maxWidth).toBe('182px')
     const shown = items()[0].querySelector<HTMLElement>('[title]')!
     expect(shown.title).toBe(url)
-    expect(shown.textContent).toBe(middleTruncateUrl(url))
+    // Only the head may give way; the branch tail never shrinks unless it alone is wider than the line.
+    const [head, tail] = Array.from(shown.children) as HTMLElement[]
+    expect(head.textContent).toBe('svn.example.org/repos/very-long-project-name/')
+    expect(tail.textContent).toBe('branches/feature-login-rework')
+    expect(head.style.flex).toBe('0 1 auto')
+    expect(tail.style.flex).toBe('0 0 auto')
+    expect(tail.style.maxWidth).toBe('100%')
   })
 
   it('marks an unavailable action with its reason so the reason reads as secondary text', async () => {
