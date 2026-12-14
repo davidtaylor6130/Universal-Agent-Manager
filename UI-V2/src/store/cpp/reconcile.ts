@@ -9,7 +9,7 @@ import type { Session, Folder } from '../../types/session'
 import type { Attachment, Message, MessageBlock } from '../../types/message'
 import type { Provider } from '../../types/provider'
 import { readChatViewMode } from '../../utils/chatGridStorage'
-import { COPILOT_ENABLED } from '../../config/buildFeatures'
+import { COPILOT_ENABLED, CUSTOM_ACP_ENABLED } from '../../config/buildFeatures'
 import {
   DEFAULT_PROVIDER_ID,
   COPILOT_CLI_PROVIDER_ID,
@@ -186,6 +186,7 @@ export function sessionsEquivalent(previous: Session, next: Session): boolean {
     (previous.serviceTierExplicit ?? (previous.serviceTier ?? '') !== '') === (next.serviceTierExplicit ?? false) &&
     (previous.approvalMode ?? 'default') === next.approvalMode &&
     (previous.uamAgentId ?? 'build') === (next.uamAgentId ?? 'build') &&
+    (!CUSTOM_ACP_ENABLED || (previous.customAcpAgentId ?? '') === (next.customAcpAgentId ?? '')) &&
     (previous.commandSafetyTier ?? 'off') === (next.commandSafetyTier ?? 'off') &&
     (previous.computerUseEnabled ?? false) === (next.computerUseEnabled ?? false) &&
     (previous.computerUseBackend ?? 'auto') === (next.computerUseBackend ?? 'auto') &&
@@ -269,6 +270,7 @@ export function sessionFromCppChat(
     serviceTierExplicit: chat.serviceTierExplicit ?? normalizeCodexServiceTier(chat.serviceTier) !== '',
     approvalMode: normalizeAcpApprovalMode(chat.approvalMode),
     uamAgentId: chat.uamAgentId?.trim() || 'build',
+    ...(CUSTOM_ACP_ENABLED && chat.customAcpAgentId ? { customAcpAgentId: chat.customAcpAgentId } : {}),
     commandSafetyTier: normalizeCommandSafetyTier(chat.commandSafetyTier),
     computerUseEnabled: chat.computerUseEnabled ?? chat.computerUse?.enabled ?? false,
     computerUseBackend: chat.computerUseBackend ?? 'auto',

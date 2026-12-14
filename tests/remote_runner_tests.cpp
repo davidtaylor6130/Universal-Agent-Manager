@@ -2936,6 +2936,19 @@ UAM_TEST(RemoteMcpShimAnswersForADesktopThatIsNotConnected)
 		UAM_ASSERT_EQ(lines(replies)[0]["id"], nlohmann::json(5));
 		UAM_ASSERT(lines(replies)[0]["result"]["content"][0].value("text", "").find("connection was lost") != std::string::npos);
 	}
+	{
+		// Every UAM card tool waits through a silent desktop, as the desktop tool server's card methods do.
+		int id = 20;
+		for (const char* tool : {"user_question", "goal_create", "chat_create", "computer_use_request", "secret_request", "chat_message", "handoff"})
+		{
+			uam::remote::RemoteMcpShimFilter filter;
+			replies.clear();
+			(void)filter.FromProvider(call(++id, tool), true, replies);
+			filter.Sent("server-1");
+			UAM_ASSERT(!filter.Observe(true, "server-1", replies));
+			UAM_ASSERT(!filter.Observe(false, "server-1", replies) && replies.empty());
+		}
+	}
 }
 
 UAM_TEST(RemoteRunnerChannelsRelayBoundedBytesInBothDirections)
