@@ -530,6 +530,16 @@ These questions remain open and await David's decision before the next slices:
 
 **Implementation gap (#519).** Workspace isolation now goes through `VcsProvider` ([VCS boundaries](architecture/vcs-boundaries.md)), and `@branch` reads the chat's active system, so an SVN working copy is referenced by its revision and described to the model as an SVN working copy instead of being refused as "not Git". The composer branch tab is still hidden rather than greyed with a reason when the chat's system or host cannot switch branches. Interim interpretation: that follows in the #519 branch-picker change; Git and SVN isolation behaviour is unchanged.
 
+## SVN chat baseline
+
+Issue #310's SVN part: a plain local SVN working copy now records a chat baseline ([change review](changes/changes.md)). These limits are interim interpretations, pinned by `tests/svn_chat_baseline_tests.cpp`, and await David's confirmation:
+
+- **Limits.** The Git baseline has no size limit; the SVN one copies files. An unversioned folder over 1,000 files or 16 MB at chat start is skipped on its own and named in the summary. More than 5,000 files or 64 MB in total, or a capture over 10 seconds, saves an incomplete record that reports the chat's changes as unavailable, so the launch is never held longer.
+- **Ignores inside unversioned folders.** svn does not list inside an unversioned folder, so UAM applies the svn config's `global-ignores` (svn's default list when none is set) and the workspace's inherited `svn:global-ignores` itself. A system-wide config on Windows and `--config-dir` are not read.
+- **Update during a chat.** Files clean at chat start stay exact after `svn update`. A versioned file already edited at chat start cannot be told apart from incoming revisions, so a change to the revisions of the working copy or any external, or to its URL (an update, a commit from the chat or a switch), then reports the baseline as stale.
+- **Failed capture.** A capture failure other than cancellation leaves the chat runnable with its baseline unavailable, where a failed Git capture blocks the launch until Retry.
+- **Chats without a baseline.** Chats started before this change, and SVN working copies on SSH hosts, report the baseline as unavailable, where they previously listed the whole working copy. Pending David's confirmation at the live pass.
+
 ## Cross-chat messages
 
 Issue #966 adds the UAM [`chat_message` and `handoff`](providers/uam-tools.md#cross-chat-messages-and-handoff) tools. **Decided by David:** cross-chat actions always show a card, YOLO included (2026-11-11); of the earlier proposed UAM tools only these two survive, `chat_message` asks every time and `handoff` creates a new chat through `chat_create` with the summary and keeps the original chat (2026-12-12). Receiving chats keep their own permission ceilings and nothing escalates through a message.
