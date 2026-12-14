@@ -167,6 +167,13 @@ export function VcsCommitPanel() {
   const updateVcsWorkspace = useAppStore((s) => s.updateVcsWorkspace)
   const resolveVcsConflict = useAppStore((s) => s.resolveVcsConflict)
   const mergeVcsBranch = useAppStore((s) => s.mergeVcsBranch)
+  // The same runtime work native refuses a merge for: a structured turn in flight or waiting on the person, or a running CLI terminal.
+  const chatWorking = useAppStore((s) => {
+    if (!s.activeSessionId) return false
+    const acp = s.acpBindingBySessionId[s.activeSessionId]
+    const cli = s.cliBindingBySessionId[s.activeSessionId]
+    return Boolean(acp && (acp.processing || (acp.backgroundTaskCount ?? 0) > 0 || ['starting', 'processing', 'waitingPermission', 'waitingUserInput'].includes(acp.lifecycleState ?? ''))) || Boolean(cli?.running)
+  })
   const cancelVcsRequest = useAppStore((s) => s.cancelVcsRequest)
   const [diffSelection, setDiffSelection] = useState<{ file: VcsChangedFile; chatId: string; workspaceDirectory: string | undefined; workspaceWorktreeDirectory: string | undefined; executionHostId: string | undefined } | null>(null)
   const [reviewScope, setReviewScope] = useState<'workspace' | 'recorded' | 'history'>('workspace')
@@ -187,6 +194,7 @@ export function VcsCommitPanel() {
   const [updating, setUpdating] = useState(false)
   const [merge, setMerge] = useState<MergeDialog | null>(null)
   const latestMergeRequestRef = useRef(0)
+  const mergePickerId = useId()
   // Bumped after an update so History reloads against the new working-copy revision.
   const [historyEpoch, setHistoryEpoch] = useState(0)
   const latestUpdateRequestRef = useRef(0)
@@ -358,7 +366,15 @@ export function VcsCommitPanel() {
   // A merge stays in progress after its conflicts are staged, until it is committed whole or aborted.
   const mergeInProgress = mergeAvailable && status.activeVcsType === 'git' && status.mergeInProgress === true
   const unmergedCount = status.changedFiles.filter((file) => rowConflict(status.activeVcsType, file.status)).length
-  const currentBranch = status.activeVcsType === 'git' ? status.branchOrRevision : ''
+  const currentBranch = status.activeVcsType === 'git' && !status.detachedHead ? status.branchOrRevision : ''
+  // Untracked files never block a merge; every other change does, as native checks again before merging.
+  const uncommittedChanges = status.changedFiles.some((file) => file.status.trim() !== '??' && file.status.trim() !== '?')
+  const mergeBlockedReason = chatWorking ? "Stop the chat's agent before merging."
+    : updating ? 'Wait for the update to finish.'
+    : committing ? 'Wait for the commit to finish.'
+    : status.activeVcsType === 'git' && status.detachedHead ? 'This checkout is not on a branch (detached HEAD). Switch to a branch before merging.'
+    : uncommittedChanges ? 'Commit or discard the uncommitted changes before merging.'
+    : ''
 
   /** Shows an update's progress and outcome while its chat stays selected; switching away and back picks it up again. */
   const followUpdate = useCallback(async (sourceSessionId: string, vcsType: VcsType, running: { requestId: string; vcsType: VcsType; result: Promise<VcsUpdateResult> }) => {
@@ -551,7 +567,8 @@ export function VcsCommitPanel() {
       ) : <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
         <div className="shrink-0 px-3 pt-3">
           {(status.warning || status.error || notice) && (
-            <div role="status" className="uam-rv-alert mb-3 flex items-start gap-2" style={{ background: `var(--${shownTone}-dim)`, border: '1px solid var(--border)', color: 'var(--text)' }}>
+            /* .uam-rv-alert resets margins, so the gap to the branch row is set here. */
+            <div role="status" className="uam-rv-alert flex items-start gap-2" style={{ marginBottom: 'var(--sp-3)', background: `var(--${shownTone}-dim)`, border: '1px solid var(--border)', color: 'var(--text)' }}>
               {shownTone === 'success'
                 ? <CheckCircle2 size={14} aria-hidden className="mt-0.5 shrink-0" style={{ color: 'var(--success)' }} />
                 : <TriangleAlert size={14} aria-hidden className="mt-0.5 shrink-0" style={{ color: `var(--${shownTone})` }} />}
@@ -577,15 +594,15 @@ export function VcsCommitPanel() {
             )}
             <GitBranch size={13} aria-hidden style={{ color: 'var(--text-3)' }} />
             <Tooltip label={mixedRevision ? `This working copy holds items from ${shownRevision.split(':').join(' to r')}. Update brings them all to the newest revision.` : undefined}>
-              <span className="min-w-0 flex-1 truncate font-mono" style={{ color: 'var(--text)' }} tabIndex={mixedRevision ? 0 : undefined}>{shownRevision || '-'}</span>
+              <span className="min-w-0 flex-1 truncate font-mono" style={{ color: 'var(--text)' }} tabIndex={mixedRevision ? 0 : undefined}>{shownRevision || '-'}{status.activeVcsType === 'git' && status.detachedHead ? ' (detached HEAD)' : ''}</span>
             </Tooltip>
             {updateAvailable && <Button size="sm" variant="secondary" loading={updating} disabled={committing} leadingIcon={<ArrowDownToLine size={14} />} onClick={() => { void update() }}>
               {updating ? 'Updating…' : snapshotSvn ? 'Update SVN' : 'Update'}
             </Button>}
             {updateAvailable && updating && <Button size="sm" variant="ghost" onClick={() => cancelVcsRequest(updateRequestIdRef.current)}>Stop</Button>}
             {mergeAvailable && (mergeInProgress
-              ? <Button size="sm" variant="secondary" disabled={committing || updating || Boolean(merge)} leadingIcon={<Undo2 size={14} />} onClick={() => openMerge('abort')}>Abort merge</Button>
-              : <Button size="sm" variant="secondary" disabled={committing || updating || loading || Boolean(merge) || !currentBranch} leadingIcon={<GitMerge size={14} />} onClick={() => openMerge('merge')}>Merge</Button>)}
+              ? <Button size="sm" variant="secondary" disabled={chatWorking || committing || updating || Boolean(merge)} disabledReason={chatWorking ? "Stop the chat's agent before aborting the merge." : undefined} leadingIcon={<Undo2 size={14} />} onClick={() => openMerge('abort')}>Abort merge</Button>
+              : <Button size="sm" variant="secondary" disabled={Boolean(mergeBlockedReason) || loading || Boolean(merge) || !currentBranch} disabledReason={mergeBlockedReason || undefined} leadingIcon={<GitMerge size={14} />} onClick={() => openMerge('merge')}>Merge</Button>)}
           </div>
           {snapshot && <p className="mb-2 text-xs" style={{ color: 'var(--text-3)' }}>
             {snapshotSvn
@@ -595,7 +612,8 @@ export function VcsCommitPanel() {
         </div>
 
         <div className="mx-3 flex items-center gap-2 py-2 text-xs" style={{ borderBottom: '1px solid var(--border)', color: 'var(--text-2)' }}>
-          {/* ui: raw button kept — role=checkbox icon toggle; IconButton adds uam-iconbtn chrome over uam-rv-check-btn */}
+          {/* A merge commit takes every tracked change, so there is nothing to select while a merge is in progress. */}
+          {!mergeInProgress && /* ui: raw button kept — role=checkbox icon toggle; IconButton adds uam-iconbtn chrome over uam-rv-check-btn */
           <button
             type="button"
             role="checkbox"
@@ -606,10 +624,10 @@ export function VcsCommitPanel() {
             className="uam-rv-check-btn"
           >
             {allSelected ? <CheckCircle2 size={16} aria-hidden style={{ color: 'var(--accent)' }} /> : <Circle size={16} aria-hidden />}
-          </button>
+          </button>}
           <span className="min-w-0 flex-1 font-medium">{loading ? 'Refreshing changes' : `${status.changedFiles.length} changed file${status.changedFiles.length === 1 ? '' : 's'}`}</span>
           {(loading || (!lineStatsReady && status.changedFiles.length > 0)) && <LoaderCircle size={13} role="img" aria-label="Loading VCS status" className="animate-spin motion-reduce:animate-none" />}
-          <span style={{ color: 'var(--text-3)' }}>{selectedFiles.length} selected</span>
+          {!mergeInProgress && <span style={{ color: 'var(--text-3)' }}>{selectedFiles.length} selected</span>}
         </div>
         {/* Sized to its rows (scrolling once full) so the form stays attached directly below; the bottom padding keeps the last row's focus ring inside this clip. */}
         <div className="mx-3 min-h-16 flex-initial overflow-y-auto pb-1">
@@ -651,7 +669,7 @@ export function VcsCommitPanel() {
             )
             return (
               <div key={file.path} className="uam-rv-file group" data-selected={selected} style={{ color: selected ? 'var(--text)' : 'var(--text-2)' }}>
-                {/* ui: raw button kept — role=checkbox icon toggle; IconButton adds uam-iconbtn chrome over uam-rv-check-btn */}
+                {!mergeInProgress && /* ui: raw button kept — role=checkbox icon toggle; IconButton adds uam-iconbtn chrome over uam-rv-check-btn */
                 <button
                   type="button"
                   role="checkbox"
@@ -663,7 +681,7 @@ export function VcsCommitPanel() {
                   className="uam-rv-check-btn"
                 >
                   {selected ? <CheckCircle2 size={15} aria-hidden style={{ color: 'var(--accent)' }} /> : <Circle size={15} aria-hidden style={{ color: 'var(--text-3)' }} />}
-                </button>
+                </button>}
                 {conflict ? <Tooltip label={status.activeVcsType === 'git' ? GIT_CONFLICT_TOOLTIP : CONFLICT_TOOLTIP}>{row}</Tooltip> : row}
                 {conflict && resolveAvailable && activeSessionId && (
                   <ConflictActions
@@ -679,7 +697,7 @@ export function VcsCommitPanel() {
         </div>
 
         {/* The one heading in the panel: it is what separates the form from the list of files above it. */}
-        <SectionHeader className="uam-rv-section" icon={<GitCommitHorizontal size={14} aria-hidden />} title="Commit" description={snapshot ? 'Commits only the selected files to the snapshot copy' : 'Publishes only the selected files'} />
+        <SectionHeader className="uam-rv-section" icon={<GitCommitHorizontal size={14} aria-hidden />} title={mergeInProgress ? 'Commit merge' : 'Commit'} description={mergeInProgress ? 'The merge commit includes every tracked change in the workspace' : snapshot ? 'Commits only the selected files to the snapshot copy' : 'Publishes only the selected files'} />
         <div className="flex flex-1 flex-col p-3">
           <div className="mb-2 flex items-center gap-2">
             <input
@@ -756,12 +774,14 @@ export function VcsCommitPanel() {
           <>
             <span className="block">Creates a merge commit on {currentBranch} in this chat's workspace. Nothing is pushed. If files conflict, the merge stops so you or the agent can resolve them, or you can abort it.</span>
             <span className="mt-3 block">
+              <label htmlFor={mergePickerId} className="mb-1 block text-xs font-medium" style={{ color: 'var(--text-2)' }}>Merge from</label>
               {merge?.loading
                 ? <span style={{ color: 'var(--text-3)' }}>Loading branches…</span>
                 : merge && merge.branches.length === 0 && !merge.error
                   ? <span style={{ color: 'var(--text-3)' }}>There is no other branch to merge.</span>
                   : <MenuSelect
-                      label="Branch to merge"
+                      id={mergePickerId}
+                      label="Merge from"
                       value={merge?.branch ?? ''}
                       placeholder="Choose a branch"
                       matchTriggerWidth

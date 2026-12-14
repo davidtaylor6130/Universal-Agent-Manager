@@ -59,6 +59,8 @@ namespace uam
 		bool baseline_unavailable = false;
 		/// Git: a merge is in progress (MERGE_HEAD exists), even once every conflict is staged, until it is committed or aborted.
 		bool merge_in_progress = false;
+		/// Git: the checkout is not on a branch, so `branch_or_revision` is a commit and a merge has nothing to merge into.
+		bool detached_head = false;
 		/// SVN: unversioned files svn left beside a conflict (`.mine`, `.rN`, `.prej`), in status spelling. They are left
 		/// out of `changed_files` and a commit refuses them.
 		std::vector<std::string> conflict_leftovers;
