@@ -283,6 +283,8 @@ describe('branch merge', () => {
     expect(host.querySelector('[data-vcs-row="shared.txt"]')?.textContent).toContain('Conflict')
     // A merge commit takes every tracked change, so per-file selection is gone and the header says so.
     expect(host.querySelectorAll('[role="checkbox"]').length).toBe(0)
+    // A list holding a conflict gives every row the same status column width, so file names align.
+    expect(host.querySelector('[data-vcs-row="shared.txt"]')!.closest('[data-has-conflicts]')).not.toBeNull()
     expect(host.textContent).not.toContain('selected')
     expect(host.textContent).toContain('The merge commit includes every tracked change in the workspace')
     expect([...host.querySelectorAll<HTMLButtonElement>('button')].filter((candidate) => candidate.textContent === 'Commit merge').at(-1)!.disabled).toBe(true)
