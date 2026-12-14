@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from 'react'
 import { RotateCcw } from 'lucide-react'
 import type { AcpTimeoutStop } from '../../store/cpp/types'
-import { Button, Notice } from '../ui'
+import { Button, Notice, FieldError } from '../ui'
 
 /** One click raises the adjustable turn timeout by this much and restarts the turn. */
 export const TIMEOUT_RESTART_STEP_SECONDS = 15 * 60
@@ -113,7 +113,7 @@ export function TimeoutStopNotice({ timeoutStop, onRestart, onDismiss, copyActio
         {outcome?.tone === 'info' && <p className="mt-1">{outcome.message}</p>}
       </Notice>
       {outcome?.tone === 'error' && (
-        <p role="alert" className="mb-2 px-2 text-xs" style={{ color: 'var(--red)' }}>{outcome.message}</p>
+        <FieldError className="mb-2 px-2">{outcome.message}</FieldError>
       )}
     </>
   )

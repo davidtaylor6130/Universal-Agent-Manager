@@ -69,6 +69,8 @@ import type {
   VcsOriginView,
   VcsOpenInAction,
   VcsUpdateResult,
+  VcsMergeResult,
+  VcsMergeBridgeRequest,
   VcsResolveChoice,
   VcsResolveResult,
   VcsType,
@@ -210,6 +212,8 @@ export interface AppState extends VoiceInputSettings, VcsStorageSettings {
   computerUseAllowlistEnabled: boolean
   computerUseAllowedApplications: ComputerUseAllowedApplication[]
   branchSwitching?: boolean
+  /** Version-control systems whose declaration includes branch switching (`git`, `svn`). Absent from an older backend. */
+  branchSwitchSystems?: string[]
   /** Backend accepts scopeExecutionHostId on settings saves. Scope selector is disabled when absent. */
   hostScopedSettings?: boolean
   hostScopedSettingsValues: NonNullable<CppSettings['hostScopedSettingsValues']>
@@ -379,6 +383,8 @@ export interface AppState extends VoiceInputSettings, VcsStorageSettings {
   getVcsOpenIn: (id: string, vcsType: VcsType) => Promise<VcsOpenInAction[]>
   /** `requestId` lets cancelVcsRequest stop it; a stopped update may leave the working copy needing cleanup. */
   updateVcsWorkspace: (id: string, vcsType: VcsType, requestId?: string) => Promise<VcsUpdateResult>
+  /** Merges `branch` into the chat's current branch, abandons the merge in progress (`abort`) or commits it whole (`commit`). */
+  mergeVcsBranch: (id: string, vcsType: VcsType, request: VcsMergeBridgeRequest) => Promise<VcsMergeResult>
   /** Marks one conflicted path resolved; the commit panel refreshes afterwards. */
   resolveVcsConflict: (id: string, vcsType: VcsType, path: string, accept: VcsResolveChoice) => Promise<VcsResolveResult>
   /** Stops a history or revision-diff request that is still running. */

@@ -1550,6 +1550,8 @@ export function sanitizeVcsCommitStatus(value: unknown): VcsCommitStatus | null 
       : [],
     lineStatsReady: typeof value.lineStatsReady === 'boolean' ? value.lineStatsReady : true,
     baselineUnavailable: value.baselineUnavailable === true,
+    mergeInProgress: value.mergeInProgress === true,
+    detachedHead: value.detachedHead === true,
     capabilities: Array.isArray(value.capabilities) ? value.capabilities.filter((capability): capability is string => typeof capability === 'string') : [],
     localSnapshot: sanitizeVcsLocalSnapshot(value.localSnapshot),
     warning: stringOr(value.warning),
@@ -2271,6 +2273,7 @@ export function sanitizeCppSettings(value: unknown): CppSettings {
     computerUseRevocationPending: typeof value.computerUseRevocationPending === 'boolean' ? value.computerUseRevocationPending : undefined,
     computerUseAllowlistEnabled: booleanOr(value.computerUseAllowlistEnabled, false),
     branchSwitching: typeof value.branchSwitching === 'boolean' ? value.branchSwitching : undefined,
+    branchSwitchSystems: Array.isArray(value.branchSwitchSystems) ? value.branchSwitchSystems.filter((id): id is string => typeof id === 'string') : undefined,
     hostScopedSettings: typeof value.hostScopedSettings === 'boolean' ? value.hostScopedSettings : undefined,
     hostScopedSettingsValues: isRecord(value.hostScopedSettingsValues)
       ? Object.fromEntries(Object.entries(value.hostScopedSettingsValues).flatMap(([hostId, entry]) => {

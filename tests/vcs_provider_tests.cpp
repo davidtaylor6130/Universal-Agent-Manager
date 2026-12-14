@@ -495,6 +495,43 @@ UAM_TEST(RemoteGitStatusDiffAndCommitGoThroughTheGitProvider)
 	UAM_ASSERT(!ChangedPathStatus(committed.status, "tracked.txt", " M"));
 }
 
+UAM_TEST(RemoteGitMergeRunsThroughTheRunnerAndReportsAMergeInProgress)
+{
+	if (!GitAvailableForTests()) return;
+	RemoteVcsHost host;
+	const fs::path repository = host.temp.root / "repository";
+	fs::create_directories(repository);
+	UAM_ASSERT(RunTestCommand("git init " + ShellQuoteForTest(repository.string())));
+	UAM_ASSERT(RunGitForTest(repository, "symbolic-ref HEAD refs/heads/main"));
+	UAM_ASSERT(RunGitForTest(repository, "config user.email uam@example.test"));
+	UAM_ASSERT(RunGitForTest(repository, "config user.name UAM"));
+	UAM_ASSERT(uam::io::WriteTextFile(repository / "shared.txt", "base\n"));
+	UAM_ASSERT(RunGitForTest(repository, "add shared.txt"));
+	UAM_ASSERT(RunGitForTest(repository, "commit -m base"));
+	UAM_ASSERT(RunGitForTest(repository, "checkout -b feature"));
+	UAM_ASSERT(uam::io::WriteTextFile(repository / "shared.txt", "feature\n"));
+	UAM_ASSERT(RunGitForTest(repository, "commit -am feature"));
+	UAM_ASSERT(RunGitForTest(repository, "checkout main"));
+	UAM_ASSERT(uam::io::WriteTextFile(repository / "shared.txt", "main\n"));
+	UAM_ASSERT(RunGitForTest(repository, "commit -am main"));
+	host.app.settings.git_enabled = true;
+	host.chat.workspace_directory = repository.string();
+
+	const uam::VcsCommitService vcs;
+	const uam::VcsMergeResult merged = vcs.Merge(host.app, host.chat, uam::VcsType::Git, "feature");
+	if (!merged.ok) throw TestFailure(merged.error);
+	UAM_ASSERT(merged.conflicts);
+	UAM_ASSERT(merged.conflicted_files == std::vector<std::string>{"shared.txt"});
+	const uam::VcsCommitStatus status = vcs.Status(host.app, host.chat, uam::VcsType::Git);
+	if (!status.error.empty()) throw TestFailure(status.error);
+	UAM_ASSERT(status.merge_in_progress);
+	UAM_ASSERT(ChangedPathStatus(status, "shared.txt", "UU"));
+
+	const uam::VcsMergeResult aborted = vcs.AbortMerge(host.app, host.chat, uam::VcsType::Git);
+	if (!aborted.ok) throw TestFailure(aborted.error);
+	UAM_ASSERT(!vcs.Status(host.app, host.chat, uam::VcsType::Git).merge_in_progress);
+}
+
 UAM_TEST(RemoteGitStatusUsesTheWorkspaceWhenTheRootIsReportedEmpty)
 {
 	if (!GitAvailableForTests()) return;

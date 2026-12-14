@@ -4,7 +4,7 @@ import { useAppStore } from '../../store/useAppStore'
 import { permissionRuleError, type PermissionCommandRule, type PermissionRuleAction, type PermissionRuleTestResult, type PermissionRuleTool } from '../../types/permissionRules'
 import { providerShortName } from '../../utils/providerMetadata'
 import { ProviderLogo } from '../shared/ProviderLogo'
-import { Button, ConfirmDialog, Dialog, EXIT_MS, IconButton, MenuSelect, Presence, Reveal, Switch, motionAllowed, scaledMs } from '../ui'
+import { Button, ConfirmDialog, Dialog, EXIT_MS, IconButton, MenuSelect, Presence, Reveal, Switch, motionAllowed, scaledMs, FieldError } from '../ui'
 import { SaveButton, SettingRow, SettingsField, SettingsSection } from './SettingsPrimitives'
 import './provider-settings.css'
 
@@ -163,7 +163,7 @@ export function PermissionRulesSettings() {
 
     <SettingsSection title="AI review">
       <SettingRow title="Ask the AI reviewer" description="Only for requests no rule decides, under AI Review."
-        status={switchError ? <span role="alert" style={{ color: 'var(--error)' }}>{switchError}</span> : undefined}
+        status={switchError ? <FieldError>{switchError}</FieldError> : undefined}
         control={<Switch hideLabel label="Ask the AI reviewer" checked={aiReviewEnabled} disabled={busy} onChange={(event) => void toggleAiReview(event.target.checked)} />} />
     </SettingsSection>
 
@@ -182,7 +182,7 @@ export function PermissionRulesSettings() {
             <IconButton size="sm" icon={<X size={14} />} label={`Delete rule ${title}`} disabled={busy} onClick={() => setPendingDelete(rule)} />
           </>} /></Reveal>
       })}
-      <Reveal open={Boolean(listError)}><p role="alert" className="text-xs" style={{ color: 'var(--error)' }}>{listError}</p></Reveal>
+      <Reveal open={Boolean(listError)}><FieldError>{listError}</FieldError></Reveal>
     </SettingsSection>
 
     <SettingsSection title="Test a command">
@@ -228,7 +228,7 @@ export function PermissionRulesSettings() {
             <SettingsField label="Workspace" hint="Leave empty for every workspace; a folder also covers everything inside it.">
               <input className="uam-field w-full" aria-label="Rule workspace" value={draft.workspace} maxLength={1024} spellCheck={false} placeholder="All workspaces" disabled={busy} onChange={(event) => setDraft({ workspace: event.currentTarget.value })} />
             </SettingsField>
-            <Reveal open={Boolean(draftError && dirty) || Boolean(saveError)}><p role="alert" className="text-xs" style={{ color: 'var(--error)' }}>{saveError || draftError}</p></Reveal>
+            <Reveal open={Boolean(draftError && dirty) || Boolean(saveError)}><FieldError>{saveError || draftError}</FieldError></Reveal>
       </Dialog>}
     </Presence>
   </div>

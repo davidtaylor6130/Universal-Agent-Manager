@@ -125,6 +125,8 @@ namespace uam
 		/// an http(s) one (see vcs::BrowserUrlForRemote), and revealing the workspace folder, unavailable with a reason when
 		/// `local_workspace` is false. A system without OpenIn returns none.</summary>
 		virtual std::vector<VcsOpenInAction> OpenIn(const VcsCommandRunner& run, bool local_workspace) const;
+		/// <summary>Runs one merge operation through `run`. Called only for a system that declares Merge.</summary>
+		virtual VcsMergeResult Merge(const VcsCommandRunner& run, const VcsMergeRequest& request) const;
 
 		// Chat branch picker operations. `snapshot` is a worker-owned copy of the settings, folders and chat references;
 		// `chat` is the captured chat. Each runs on a worker thread and never touches live app state. `stop` ends the system's

@@ -2027,6 +2027,9 @@ summary,
 .uam-selection-status { position:absolute; top:2px; right:2px; }
 .uam-search-field:focus-within { outline: var(--focus-ring); outline-offset: var(--focus-inset); }
 .uam-search-field input:focus-visible { outline:none; }
+/* ── FieldError: inline error text under or beside its control ── */
+.uam-field-error { display: flex; align-items: flex-start; gap: 6px; margin: 0; font-size: var(--fs-xs); line-height: 1.45; color: var(--error); overflow-wrap: anywhere; }
+.uam-field-error__icon { flex-shrink: 0; margin-top: 2px; }
 .uam-iconbtn[aria-label^="Close"]:hover,
 .uam-iconbtn[aria-label^="Dismiss"]:hover { color:var(--red); background:color-mix(in srgb,var(--red) 12%,transparent); }
 
