@@ -923,6 +923,8 @@ export interface CppSettings extends VoiceInputSettings, Partial<VcsStorageSetti
 
   /** Backend supports listing and switching a chat workspace's git branch. Tab stays display-only when absent or false. */
   branchSwitching?: boolean
+  /** Version-control systems whose declaration includes branch switching; the composer greys the tab for any other system. */
+  branchSwitchSystems?: string[]
   /** Backend accepts scopeExecutionHostId on settings saves. Hidden/disabled when absent or false. */
   hostScopedSettings?: boolean
   hostScopedSettingsValues?: Record<string, HostScopedSettingsValues>

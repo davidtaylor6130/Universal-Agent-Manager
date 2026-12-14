@@ -1016,10 +1016,19 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const composerChosenBase = composerVcsType === 'git' && session.workspaceIsolationKind === 'pendingGitWorktree'
     && session.gitBaseBranch && session.gitBaseBranch !== composerBranch ? session.gitBaseBranch : ''
   const branchSwitching = useAppStore((s) => s.branchSwitching === true)
-  // The global bridge flag is not a per-workspace capability; native validation remains authoritative.
-  const canSwitchComposerBranch = branchSwitching && (session.executionHostId || 'local') === 'local'
-    && !session.importedReadOnly && !session.temporaryParentChatId
-    && (composerVcsType === 'git' ? session.workspaceIsolationKind === 'gitWorktree' : !session.workspaceIsolationKind && !session.workspaceWorktreeDirectory)
+  const branchSwitchSystems = useAppStore((s) => s.branchSwitchSystems)
+  // Why this chat's branch tab is greyed, or '' when it can switch. Native validation remains authoritative; the system's
+  // own declaration (sent per system) and the chat's host and isolation decide what the tab offers.
+  const composerBranchSwitchReason = !branchSwitching ? 'This version of UAM cannot switch branches.'
+    : branchSwitchSystems && !branchSwitchSystems.includes(composerVcsType) ? `${composerVcsType === 'svn' ? 'SVN' : 'Git'} cannot switch branches here.`
+    : (session.executionHostId || 'local') !== 'local' ? (__UAM_FEATURE_SSH__ ? 'Branch switching is available only for chats on this computer, not on an SSH host.' : 'Branch switching is available only for chats on this computer.')
+    : session.importedReadOnly ? 'Imported chats are read-only, so their branch cannot be switched.'
+    : session.temporaryParentChatId ? 'Side chats keep the branch of the chat they belong to.'
+    : composerVcsType === 'git' ? session.workspaceIsolationKind === 'gitWorktree' ? ''
+      : session.workspaceIsolationKind === 'pendingGitWorktree' ? 'Branch switching is available once the first message creates this chat\'s worktree.'
+      : 'Branch switching needs this chat\'s own worktree; create one from the workspace menu.'
+    : !session.workspaceIsolationKind && !session.workspaceWorktreeDirectory ? '' : 'SVN folder switching needs the working copy itself, not an isolated copy.'
+  const canSwitchComposerBranch = !composerBranchSwitchReason
   const setCommitPanelOpen = useAppStore((s) => s.setCommitPanelOpen)
   const removeQueuedAcpPrompt = useAppStore((s) => s.removeQueuedAcpPrompt)
   const retryUnsentAcpPrompt = useAppStore((s) => s.retryUnsentAcpPrompt)
@@ -4295,11 +4304,11 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                 </div>
                 <span className="inline-flex min-w-0 items-center gap-1 truncate text-xs" title={workspaceDirectory}>
                   <span className="max-w-[12rem] shrink-0 truncate">{workspaceName}</span>
-                  {(composerBranch || composerChosenBase) && (canSwitchComposerBranch
-                    ? <ChatBranchPicker key={`${composerBranchScope}:${composerVcsType}`} chatId={session.id} branch={composerBranch} vcsType={composerVcsType} disabled={workspaceActionsDisabled} pendingBranch={session.pendingGitBranch} disabledReason="Wait for the agent to finish before switching branches." onSwitched={handleBranchSwitched} />
-                    : <Tooltip label={composerVcsType === 'svn' ? 'SVN folder switching needs a local working copy outside imported, temporary or isolated chats.' : composerChosenBase ? `Starts from ${composerChosenBase}.${composerBranch ? ` Local copy is on ${composerBranch}.` : ''}` : composerBranch}>
-                      <span tabIndex={0} className="inline-flex min-w-0 items-center gap-1 truncate rounded-sm" aria-label={composerVcsType === 'svn' ? `SVN revision ${composerBranch}` : composerChosenBase ? `Base branch ${composerChosenBase}${composerBranch ? `, local copy on ${composerBranch}` : ''}` : `Branch ${composerBranch}`}>
-                        {composerVcsType !== 'svn' && <GitBranch size={12} aria-hidden />}<span className="truncate font-mono">{composerVcsType === 'svn' ? `SVN r${composerBranch}` : composerChosenBase || composerBranch}</span>
+                  {(composerBranch || composerChosenBase) && (!composerChosenBase
+                    ? <ChatBranchPicker key={`${composerBranchScope}:${composerVcsType}`} chatId={session.id} branch={composerBranch} vcsType={composerVcsType} disabled={!canSwitchComposerBranch || workspaceActionsDisabled} displayOnly={!canSwitchComposerBranch} pendingBranch={session.pendingGitBranch} disabledReason={composerBranchSwitchReason || 'Wait for the agent to finish before switching branches.'} onSwitched={handleBranchSwitched} />
+                    : <Tooltip label={`Starts from ${composerChosenBase}.${composerBranch ? ` Local copy is on ${composerBranch}.` : ''}`}>
+                      <span tabIndex={0} className="inline-flex min-w-0 items-center gap-1 truncate rounded-sm" aria-label={`Base branch ${composerChosenBase}${composerBranch ? `, local copy on ${composerBranch}` : ''}`}>
+                        <GitBranch size={12} aria-hidden /><span className="truncate font-mono">{composerChosenBase}</span>
                       </span>
                     </Tooltip>)}
                   {isGitWorktree && <span className="uam-composer-workspace-tab__badge">Worktree</span>}
