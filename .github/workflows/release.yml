@@ -239,7 +239,12 @@ jobs:
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
           HOMEBREW_NO_INSTALL_CLEANUP: '1'
-        run: brew install subversion && svn --version --quiet && svnadmin --version --quiet
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
+          HOMEBREW_NO_INSTALL_UPGRADE: '1'
+        # A link clash with a preinstalled runner formula must not fail the step; the version checks still do.
+        run: |
+          brew install subversion || brew link --overwrite subversion || true
+          svn --version --quiet && svnadmin --version --quiet
 
       # SlikSVN's installer changes the machine PATH, which this job's later steps do not see, so add its folder here.
       - name: Install the SVN client (Windows)

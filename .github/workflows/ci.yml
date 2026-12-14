@@ -275,7 +275,12 @@ jobs:
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
           HOMEBREW_NO_INSTALL_CLEANUP: '1'
-        run: brew install subversion && svn --version --quiet && svnadmin --version --quiet
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
+          HOMEBREW_NO_INSTALL_UPGRADE: '1'
+        # A link clash with a preinstalled runner formula must not fail the step; the version checks still do.
+        run: |
+          brew install subversion || brew link --overwrite subversion || true
+          svn --version --quiet && svnadmin --version --quiet
       - uses: actions/download-artifact@v4
         with:
           name: uam-core-tests-macos-arm64
@@ -313,7 +318,12 @@ jobs:
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
           HOMEBREW_NO_INSTALL_CLEANUP: '1'
-        run: brew install subversion && svn --version --quiet && svnadmin --version --quiet
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
+          HOMEBREW_NO_INSTALL_UPGRADE: '1'
+        # A link clash with a preinstalled runner formula must not fail the step; the version checks still do.
+        run: |
+          brew install subversion || brew link --overwrite subversion || true
+          svn --version --quiet && svnadmin --version --quiet
       - uses: actions/setup-node@v4
         with:
           node-version: 20
