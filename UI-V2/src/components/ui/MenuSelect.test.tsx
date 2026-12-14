@@ -164,3 +164,28 @@ describe('MenuSelect inside a dialog', () => {
     } finally { act(() => root.unmount()); dialog.remove(); vi.restoreAllMocks() }
   })
 })
+
+describe('MenuSelect inside an Overlay that is itself the dialog', () => {
+  it('fits the list to the visible panel, not the full-screen layer', () => {
+    const rect = (top: number, bottom: number) => ({ top, bottom, left: 0, right: 400, width: 400, height: bottom - top, x: 0, y: top, toJSON: () => ({}) }) as DOMRect
+    const layer = document.createElement('div')
+    layer.className = 'uam-overlay'
+    layer.setAttribute('role', 'dialog')
+    const panel = document.createElement('div')
+    layer.appendChild(panel)
+    document.body.appendChild(layer)
+    vi.spyOn(layer, 'getBoundingClientRect').mockReturnValue(rect(0, 820))
+    vi.spyOn(panel, 'getBoundingClientRect').mockReturnValue(rect(118, 702))
+    const root = createRoot(panel)
+    try {
+      act(() => root.render(createElement(MenuSelect, { label: 'Starting branch', value: 'a', options: [{ value: 'a', label: 'A' }], onChange: vi.fn(), listMaxHeight: 176, fitWithinDialog: true })))
+      const trigger = panel.querySelector<HTMLButtonElement>('[role="combobox"]')!
+      // 212 px below it in the layer, but only 94 px left in the panel: the list opens above.
+      vi.spyOn(trigger, 'getBoundingClientRect').mockReturnValue(rect(560, 596))
+      act(() => trigger.click())
+      const list = document.body.querySelector<HTMLElement>('[role="listbox"]')!
+      expect(list.dataset.menuSide).toBe('top')
+      expect(list.style.maxHeight).toBe('176px')
+    } finally { act(() => root.unmount()); layer.remove(); vi.restoreAllMocks() }
+  })
+})

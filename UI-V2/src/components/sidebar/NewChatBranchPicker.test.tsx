@@ -346,7 +346,13 @@ describe('NewChatBranchPicker', () => {
       // While the list is open it may cover that line, so the list repeats the reason once as its header.
       act(() => trigger().click())
       expect(document.body.querySelector('[role="listbox"] [role="note"]')?.textContent).toBe(refusal)
+      // Heard once: the line under the field is hidden from assistive technology while the list repeats it.
+      const line = Array.from(host.querySelectorAll<HTMLElement>('[role="status"]')).find((entry) => entry.textContent === refusal)!
+      expect(line.closest('[aria-hidden="true"]')).not.toBeNull()
+      expect(trigger().hasAttribute('aria-describedby')).toBe(false)
       act(() => trigger().click())
+      expect(line.closest('[aria-hidden="true"]')).toBeNull()
+      expect(trigger().getAttribute('aria-describedby')).toBeTruthy()
     })
   })
 })

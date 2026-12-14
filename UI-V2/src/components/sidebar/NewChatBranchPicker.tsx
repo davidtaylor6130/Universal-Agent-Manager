@@ -96,6 +96,8 @@ export function NewChatBranchPicker({ folderId, defaultBranch, value, onChange, 
   const [svn, setSvn] = useState<SvnListing>()
   // Which preference picked the branch shown as preselected, for its helper line.
   const [autoReason, setAutoReason] = useState<'recent' | 'ahead'>('ahead')
+  // While the SVN list is open its header carries the refusal, so the line under the field is hidden from screen readers.
+  const [svnListOpen, setSvnListOpen] = useState(false)
   const [loading, setLoading] = useState(false)
   const [settled, setSettled] = useState(false)
   const [attempt, setAttempt] = useState(0)
@@ -229,9 +231,10 @@ export function NewChatBranchPicker({ folderId, defaultBranch, value, onChange, 
         <label htmlFor={`${id}-select`} className="block text-xs font-medium" style={{ color: 'var(--text-2)' }}>Starting branch</label>
         <MenuSelect
           id={`${id}-select`}
-          describedBy={`${id}-message`}
+          describedBy={svnListOpen && svn.refusal ? undefined : `${id}-message`}
           label="Starting branch"
           matchTriggerWidth
+          onOpenChange={setSvnListOpen}
           listMaxHeight={176}
           fitWithinDialog
           listHeader={svn.refusal || undefined}
@@ -243,7 +246,7 @@ export function NewChatBranchPicker({ folderId, defaultBranch, value, onChange, 
             onSvnChange?.(branch ? { path: branch.path, context: svn.context } : undefined)
           }}
         />
-        <div id={`${id}-message`} className="text-xs">
+        <div id={`${id}-message`} className="text-xs" aria-hidden={svnListOpen && svn.refusal ? true : undefined}>
           <p role="status" className="flex items-center gap-1.5" style={{ color: 'var(--text-3)' }}>
             {loading && <LoaderCircle size={12} aria-hidden className="animate-spin motion-reduce:animate-none" />}
             {svnMessage}

@@ -691,3 +691,19 @@ it('copies only the main line from a repository-root working copy, saying why', 
     expect(send).toHaveBeenCalledWith(expect.objectContaining({ action: 'switchChatBranch', payload: expect.objectContaining({ svnSource: 'mainLine' }) }))
   } finally { cleanup() }
 })
+
+it('keeps the popover clear of the whole workspace tab, not just the branch text', async () => {
+  const rect = (top: number, bottom: number) => ({ top, bottom, left: 300, right: 400, width: 100, height: bottom - top, x: 300, y: top, toJSON: () => ({}) }) as DOMRect
+  const { host, cleanup } = render()
+  try {
+    // The tab's border sits 3 px above the trigger's text.
+    host.classList.add('uam-composer-workspace-tab')
+    vi.spyOn(host, 'getBoundingClientRect').mockReturnValue(rect(696, 718))
+    vi.spyOn(trigger(host), 'getBoundingClientRect').mockReturnValue(rect(699, 714))
+    await open(host)
+    const menu = document.body.querySelector<HTMLElement>('[data-viewport-menu]')!
+    const height = menu.getBoundingClientRect().height
+    // Placed 6 px above the tab's edge: 699 - (6 + 3) - height.
+    expect(menu.style.top).toBe(`${699 - 9 - height}px`)
+  } finally { cleanup(); vi.restoreAllMocks() }
+})

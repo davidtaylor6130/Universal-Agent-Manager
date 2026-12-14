@@ -27,6 +27,7 @@ export function MenuSelect({
   listMaxHeight = 240,
   fitWithinDialog = false,
   listHeader,
+  onOpenChange,
 }: {
   /** Applied to the trigger button so a `<label htmlFor>` can reference it. */
   id?: string
@@ -47,6 +48,8 @@ export function MenuSelect({
   fitWithinDialog?: boolean
   /** A note at the top of the open list, such as one reason shared by its disabled options, so it stays visible. */
   listHeader?: ReactNode
+  /** Told when the list opens or closes, for example to hide text the open list repeats from assistive technology. */
+  onOpenChange?: (open: boolean) => void
 }) {
   const [open, setOpen] = useState(false)
   const [placement, setPlacement] = useState<{ side: 'top' | 'bottom'; maxHeight: number }>({ side: 'bottom', maxHeight: listMaxHeight })
@@ -59,6 +62,15 @@ export function MenuSelect({
   const matchIndex = options.findIndex((option) => option.value === value)
   const selectedIndex = Math.max(0, matchIndex)
   const selected = matchIndex < 0 && placeholder !== undefined ? undefined : options[selectedIndex]
+
+  const onOpenChangeRef = useRef(onOpenChange)
+  onOpenChangeRef.current = onOpenChange
+  const reportedOpen = useRef(false)
+  useEffect(() => {
+    if (reportedOpen.current === open) return
+    reportedOpen.current = open
+    onOpenChangeRef.current?.(open)
+  }, [open])
 
   useEffect(() => {
     if (!open) return
@@ -89,10 +101,16 @@ export function MenuSelect({
 
   /** Below the trigger unless the dialog it sits in has more room above; never taller than that room. */
   const listPlacement = (): { side: 'top' | 'bottom'; maxHeight: number } => {
-    const dialog = fitWithinDialog ? triggerRef.current?.closest('[role="dialog"]') : null
+    const dialog = fitWithinDialog ? triggerRef.current?.closest('[role="dialog"], [role="alertdialog"]') : null
     const trigger = triggerRef.current?.getBoundingClientRect()
     if (!dialog || !trigger) return { side: 'bottom', maxHeight: listMaxHeight }
-    const bounds = dialog.getBoundingClientRect()
+    // An Overlay layer that is itself the dialog fills the screen; the visible panel is its child holding the picker.
+    let panel: Element = dialog
+    if (dialog.classList.contains('uam-overlay')) {
+      for (let element: Element | null = triggerRef.current!; element && element !== dialog; element = element.parentElement)
+        if (element.parentElement === dialog) panel = element
+    }
+    const bounds = panel.getBoundingClientRect()
     const margin = 12 // the menu's 4 px gap plus breathing room from the dialog edge
     const below = bounds.bottom - trigger.bottom - margin
     const above = trigger.top - bounds.top - margin

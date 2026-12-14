@@ -92,6 +92,8 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
   const [svnRefusal, setSvnRefusal] = useState('')
   // The popover's height cap: the larger space above or below the trigger, so placement never covers the trigger.
   const [menuMaxHeight, setMenuMaxHeight] = useState<number>()
+  // Gap from the trigger to the popover, measured to the workspace tab's edge so the popover never sits on the tab.
+  const [menuGap, setMenuGap] = useState(6)
   const [svnLocations, setSvnLocations] = useState<SvnBranchLocations | null>(null)
   const [svnSource, setSvnSource] = useState<SvnBranchSource>('workingCopy')
   const [svnMessage, setSvnMessage] = useState('')
@@ -187,7 +189,10 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
   const openPicker = async (parent = svnParent) => {
     const epoch = ++requestEpoch.current
     const anchor = triggerRef.current?.getBoundingClientRect()
-    if (anchor) setMenuMaxHeight(Math.max(120, Math.max(anchor.top, window.innerHeight - anchor.bottom) - 20))
+    const tab = triggerRef.current?.closest('.uam-composer-workspace-tab')?.getBoundingClientRect()
+    const gap = 6 + Math.max(0, tab && anchor ? anchor.top - tab.top : 0)
+    setMenuGap(gap)
+    if (anchor) setMenuMaxHeight(Math.max(120, Math.max(anchor.top - gap, window.innerHeight - anchor.bottom) - 14))
     setOpen(true)
     setLoading(true)
     setLoadError('')
@@ -403,7 +408,7 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
           ref={menuRef}
           anchorRef={triggerRef}
           side="top"
-          gap={6}
+          gap={menuGap}
           role="dialog"
           aria-label={vcsType === 'svn' ? 'Switch SVN folder' : 'Switch branch'}
           aria-describedby={pendingBranch ? `${dialogId}-pending-hint` : undefined}
