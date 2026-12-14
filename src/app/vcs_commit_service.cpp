@@ -32,6 +32,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <regex>
 #include <array>
 #include <mutex>
 #include <thread>
@@ -1445,23 +1446,38 @@ namespace uam
 			if (!remote) ApplyContentFingerprints(root, status.changed_files);
 		}
 
+		/// The working copy's revision and repository-relative URL (`^/branches/x`) from `svn info --xml`; each is left
+		/// empty when svn did not print it in the expected form.
+		void ParseSvnInfoContext(const std::string& xml, std::string& revision, std::string& location)
+		{
+			static const std::regex entry_revision(R"re(<entry\b[^>]*\brevision="(\d{1,20})")re");
+			static const std::regex relative_url(R"re(<relative-url>([^<]{1,4096})</relative-url>)re");
+			std::smatch match;
+			if (std::regex_search(xml, match, entry_revision)) revision = match[1].str();
+			if (!std::regex_search(xml, match, relative_url)) return;
+			std::string decoded = match[1].str();
+			for (const auto& [entity, text] : {std::pair<std::string_view, std::string_view>{"&lt;", "<"}, {"&gt;", ">"}, {"&quot;", "\""}, {"&apos;", "'"}, {"&amp;", "&"}})
+				for (std::size_t at = decoded.find(entity); at != std::string::npos; at = decoded.find(entity, at + text.size()))
+					decoded.replace(at, entity.size(), text);
+			if (decoded.starts_with("^/") && decoded.find_first_of("\r\n") == std::string::npos) location = decoded;
+		}
+
 		/// Shared local/remote SVN status; returns true when changed files were read. `svnversion` reads the revision range,
 		/// so a working copy whose items are at different revisions shows `3:5` rather than only its root's revision.
 		bool PopulateSvnStatusDetails(const SvnRunner& svn, const SvnRunner& svnversion, VcsCommitStatus& status, bool include_line_stats, bool context_only = false)
 		{
 			std::string output;
 			std::string error;
+			// A context read (sidebar, composer) takes the revision and the repository path from one `svn info --xml`,
+			// which is UTF-8 on every platform, so showing the branch costs no extra svn command.
+			if (context_only && SvnOutput(svn, {"info", "--non-interactive", "--xml", "--depth", "empty", "--", "."}, &output, error, nullptr, SvnLog::Quiet))
+				ParseSvnInfoContext(output, status.branch_or_revision, status.svn_location);
 			if (!context_only && SvnOutput(svnversion, {"-n", "."}, &output, error, nullptr, SvnLog::Quiet))
 				status.branch_or_revision = svn_history::ParseSvnVersion(output);
 			// An old or partial client without svnversion still shows the folder's own revision.
 			if (status.branch_or_revision.empty() && SvnOutput(svn, {"info", "--non-interactive", "--show-item", "revision", "--", "."}, &output, error, nullptr, SvnLog::Quiet))
 				status.branch_or_revision = uam::strings::Trim(output);
-			if (context_only)
-			{
-				if (SvnOutput(svn, {"info", "--non-interactive", "--show-item", "relative-url", "--", "."}, &output, error, nullptr, SvnLog::Quiet))
-					status.svn_location = uam::strings::Trim(output);
-				return false;
-			}
+			if (context_only) return false;
 			if (!SvnOutput(svn, {"status", "--non-interactive", "--", "."}, &output, error))
 			{
 				status.error = uam::strings::NonEmptyOrFallback(error, "Failed to read SVN status.");

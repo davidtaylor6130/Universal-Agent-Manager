@@ -394,6 +394,10 @@ UAM_TEST(SvnBranchListOverSshUsesRemoteRunner)
 	if (!switched.ok) throw TestFailure(switched.error);
 	UAM_ASSERT(switched.context.url.ends_with("/branches/feature"));
 	UAM_ASSERT(uam::RunSvn(root, {"info", "--non-interactive", "--show-item", "url", "--", checkout.string()}).output.find("/branches/feature") != std::string::npos);
+	// The sidebar's context read names where the working copy now is, with its revision, from the same svn info.
+	const uam::VcsCommitStatus context = uam::VcsCommitService().Status(host.app, host.chat, uam::VcsType::Svn, false, {}, true);
+	UAM_ASSERT_EQ(context.svn_location, std::string("^/branches/feature"));
+	UAM_ASSERT_EQ(context.branch_or_revision, std::string("2"));
 }
 
 UAM_TEST(RemoteGitStatusDiffAndCommitGoThroughTheGitProvider)

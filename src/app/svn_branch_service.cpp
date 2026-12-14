@@ -90,6 +90,15 @@ namespace uam
 			for (std::string part; std::getline(parts, part, '/');) if (part == "." || part == "..") return {};
 			return absolute ? key : std::string{};
 		}
+		/// RemoteKey for comparisons: a Windows host's drive-letter path compares regardless of letter case, as its file
+		/// system does; POSIX paths compare exactly.
+		std::string RemoteCompareKey(const std::filesystem::path& path)
+		{
+			std::string key = RemoteKey(path);
+			if (key.size() >= 3 && key[1] == ':')
+				for (char& c : key) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+			return key;
+		}
 		bool RemoteOverlaps(const std::string& a, const std::string& b)
 		{
 			const auto within = [](const std::string& inner, const std::string& outer) { return inner == outer || inner.starts_with(outer.back() == '/' ? outer : outer + "/"); };
@@ -101,10 +110,10 @@ namespace uam
 		{
 			if (!scope.host.empty())
 			{
-				const std::string directory = RemoteKey(scope.directory);
+				const std::string directory = RemoteCompareKey(scope.directory);
 				for (const auto& other : scope.other_workspaces)
 				{
-					const std::string key = RemoteKey(other);
+					const std::string key = RemoteCompareKey(other);
 					if (key.empty() || RemoteOverlaps(directory, key)) return std::string(kSharedWorkingCopy);
 				}
 				return {};
@@ -128,7 +137,7 @@ namespace uam
 			{
 				// The host's own svn checks the root below (wcroot-abspath); nothing on this computer can be inspected.
 				const std::string directory = RemoteKey(scope.directory);
-				if (!scope.editable || directory.empty() || directory != RemoteKey(scope.folder)) return false;
+				if (!scope.editable || directory.empty() || RemoteCompareKey(scope.directory) != RemoteCompareKey(scope.folder)) return false;
 				if (exclusive && !(error = SharedRefusal(scope)).empty()) return false;
 				error.clear();
 				return true;
@@ -272,7 +281,8 @@ namespace uam
 			}
 			bool Read(const SvnBranchScope& scope, SvnBranchContext& context)
 			{
-				context.directory = paths::Utf8PathString(scope.directory.lexically_normal());
+				// A remote path keeps the host's spelling: normalising it here would turn `/srv/x` into `\srv\x` on Windows.
+				context.directory = scope.host.empty() ? paths::Utf8PathString(scope.directory.lexically_normal()) : RemoteKey(scope.directory);
 				std::string root, depth;
 				if (!Info("depth", context.directory, depth) || depth != "infinity") return false;
 				// Recursive info includes excluded nodes; root depth/status alone miss sticky sparse children.
@@ -280,7 +290,7 @@ namespace uam
 				if (!Run({"info", "--non-interactive", "--xml", "--depth", "infinity", "--", context.directory + "@"}, inventory) || !FullDepthInventory(inventory)) return false;
 				std::error_code ec;
 				if (!WorkingCopyRoot(inventory, root)) return false;
-				if (!scope.host.empty() ? RemoteKey(paths::PathFromUtf8(root)) != RemoteKey(scope.directory) : !std::filesystem::equivalent(paths::PathFromUtf8(root), scope.directory, ec) || ec) return false;
+				if (!scope.host.empty() ? RemoteCompareKey(paths::PathFromUtf8(root)) != RemoteCompareKey(scope.directory) : !std::filesystem::equivalent(paths::PathFromUtf8(root), scope.directory, ec) || ec) return false;
 				return Info("url", context.directory, context.url) && Info("repos-root-url", context.directory, context.repository) &&
 				    Info("repos-uuid", context.directory, context.uuid) && Info("revision", context.directory, context.revision) && Numeric(context.revision) &&
 				    (context.repository.starts_with("https://") || context.repository.starts_with("http://") || context.repository.starts_with("svn://") || context.repository.starts_with("svn+ssh://") || context.repository.starts_with("file://"));

@@ -354,6 +354,17 @@ namespace
 			Check(!uam::SwitchSvnBranch(f.scope, found.context, found.branches[1].path, f.Runner()).ok && f.reads == reads && f.switches == 0, "shared remote working copy refuses before any svn command");
 		}
 		{
+			// A Windows host: svn reports its root with `\` and another letter case; a chat in a differently cased child shares it.
+			const std::string windows_root = "C:/Work/Copy";
+			Fixture f;
+			f.wcroot = "c:\\work\\copy";
+			f.scope = {windows_root, windows_root, {}, true, "windows-host"};
+			const auto found = uam::DiscoverSvnBranches(f.scope, "^/lines", f.Runner());
+			Check(found.ok && found.switch_refusal.empty() && found.context.directory == windows_root, "Windows host root matches regardless of case and keeps its spelling: " + found.error);
+			f.scope.other_workspaces = {"c:\\WORK\\copy\\child"};
+			Check(!uam::DiscoverSvnBranches(f.scope, "^/lines", f.Runner()).switch_refusal.empty(), "a Windows host's paths overlap regardless of case");
+		}
+		{
 			Fixture f;
 			f.scope = {"relative/copy", "relative/copy", {}, true, "build-host"};
 			Check(!uam::DiscoverSvnBranches(f.scope, "^/lines", f.Runner()).ok && f.reads == 0, "a relative remote path never probes");

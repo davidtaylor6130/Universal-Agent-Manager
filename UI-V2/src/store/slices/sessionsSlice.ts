@@ -1083,12 +1083,14 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
         }
 
         const chatId = resp.data?.chatId ?? ''
-		if (chatId) writeChatViewMode(chatId, viewMode)
         if (chatId && svnBranch) {
-          // Branch choice never blocks creation: the chat exists either way, and a refused switch is reported.
+          // Switch before the view mode applies: CLI View starts its terminal on mount, and a running terminal would both
+          // refuse the switch and work in the working copy before it moved. Branch choice never blocks creation: the chat
+          // exists either way, and a refused switch is reported.
           const switched = await sendToCEF({ action: 'switchChatBranch', payload: { chatId, vcsType: 'svn', branch: svnBranch.path, svnContext: svnBranch.context }, requestId: createRequestId('new-chat-svn-branch') })
           if (!switched.ok) reportAppFailure(`The new chat stayed on the working copy's current branch. ${switched.error || `It could not switch to ${svnBranch.path}.`}`, '')
         }
+		if (chatId) writeChatViewMode(chatId, viewMode)
         let appliedViewMode = viewMode === 'chat'
         set((state) => ({
           ...(isCompanionContext() && chatId ? { activeSessionId: chatId } : {}),
