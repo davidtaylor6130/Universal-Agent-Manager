@@ -10,6 +10,7 @@
 #include <cctype>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <set>
 #include <system_error>
 
@@ -21,7 +22,8 @@ namespace uam::custom_acp
 {
 	namespace
 	{
-		constexpr int kSavedVersion = 1;
+		constexpr int kLegacySingleAgentVersion = 1;
+		constexpr int kSavedVersion = 2;
 
 		bool HasLineBreakOrNul(std::string_view value)
 		{
@@ -136,10 +138,66 @@ namespace uam::custom_acp
 			return mutex;
 		}
 
-		AgentConfig& ActiveStorage()
+		std::vector<AgentConfig>& ActiveStorage()
 		{
-			static AgentConfig config;
-			return config;
+			static std::vector<AgentConfig> agents;
+			return agents;
+		}
+
+		bool ValidAgentId(std::string_view id)
+		{
+			return !id.empty() && id.size() <= kMaxAgentIdBytes && std::ranges::all_of(id, [](char c)
+			{
+				const unsigned char byte = static_cast<unsigned char>(c);
+				return std::isalnum(byte) || c == '-' || c == '_';
+			});
+		}
+
+		/// Reads one agent's fields (shared by the list form and the earlier single-agent form).
+		bool AgentFromJson(const nlohmann::json& value, AgentConfig& parsed)
+		{
+			const auto string_field = [&value](const char* name, std::string& target)
+			{
+				const auto found = value.find(name);
+				if (found == value.end()) return true;
+				if (!found->is_string()) return false;
+				target = found->get<std::string>();
+				return true;
+			};
+			if (!value.is_object()) return false;
+			if (!string_field("id", parsed.id) || !string_field("displayName", parsed.display_name) || !string_field("icon", parsed.icon) ||
+			    !string_field("command", parsed.command) || !string_field("approvedFingerprint", parsed.approved_fingerprint) ||
+			    !string_field("approvedExecutable", parsed.approved_executable))
+				return false;
+			if (const auto arguments = value.find("arguments"); arguments != value.end())
+			{
+				if (!arguments->is_array()) return false;
+				for (const nlohmann::json& argument : *arguments)
+				{
+					if (!argument.is_string()) return false;
+					parsed.arguments.push_back(argument.get<std::string>());
+				}
+			}
+			if (const auto environment = value.find("environment"); environment != value.end())
+			{
+				if (!environment->is_array()) return false;
+				for (const nlohmann::json& entry : *environment)
+				{
+					if (!entry.is_object() || !entry.contains("name") || !entry["name"].is_string() || !entry.contains("value") || !entry["value"].is_string())
+						return false;
+					parsed.environment.push_back({entry["name"].get<std::string>(), entry["value"].get<std::string>()});
+				}
+			}
+			parsed = Normalized(std::move(parsed));
+			// An approval missing either half (as an earlier build saved it), or one that no longer matches the launch,
+			// is dropped, keeping the agent itself.
+			if (parsed.approved_fingerprint.empty() != parsed.approved_executable.empty() ||
+			    (!parsed.approved_fingerprint.empty() && parsed.approved_fingerprint != LaunchFingerprint(parsed)))
+			{
+				parsed.approved_fingerprint.clear();
+				parsed.approved_executable.clear();
+			}
+			return true;
 		}
 
 		std::string& ActiveLoadErrorStorage()
@@ -148,6 +206,11 @@ namespace uam::custom_acp
 			return error;
 		}
 	} // namespace
+
+	bool IsBuiltInIcon(std::string_view icon)
+	{
+		return std::ranges::find(kBuiltInIcons, icon) != kBuiltInIcons.end();
+	}
 
 	std::string DisplayName(const AgentConfig& config)
 	{
@@ -164,12 +227,17 @@ namespace uam::custom_acp
 	{
 		config.display_name = uam::strings::Trim(config.display_name);
 		config.command = uam::strings::Trim(config.command);
+		config.id = uam::strings::Trim(config.id);
+		config.icon = uam::strings::Trim(config.icon);
+		if (config.icon.empty()) config.icon = std::string(kDefaultIcon);
 		for (EnvironmentVariable& variable : config.environment) variable.name = uam::strings::Trim(variable.name);
 		return config;
 	}
 
 	std::string ValidationError(const AgentConfig& config)
 	{
+		if (!ValidAgentId(config.id)) return "A custom ACP agent has a missing or invalid id.";
+		if (!IsBuiltInIcon(config.icon)) return "Choose the custom ACP agent's icon from the built-in set.";
 		if (config.display_name.size() > kMaxDisplayNameBytes) return "The custom ACP agent name is too long.";
 		if (HasControlCharacter(config.display_name)) return "The custom ACP agent name cannot contain line breaks or control characters.";
 		if (config.command.size() > kMaxCommandBytes) return "The custom ACP agent command is too long.";
@@ -263,12 +331,123 @@ namespace uam::custom_acp
 		return next;
 	}
 
-	nlohmann::json ToJson(const AgentConfig& config)
+	std::vector<AgentConfig> WithApprovalsCarriedOver(std::vector<AgentConfig> next, const std::vector<AgentConfig>& previous)
+	{
+		for (AgentConfig& agent : next)
+		{
+			const AgentConfig* earlier = FindAgent(previous, agent.id);
+			agent = earlier != nullptr ? WithApprovalCarriedOver(std::move(agent), *earlier) : WithApprovalCarriedOver(std::move(agent), AgentConfig{});
+		}
+		return next;
+	}
+
+	std::string Allow(std::vector<AgentConfig>& agents, std::string_view id, std::string_view shown_fingerprint, std::string_view program)
+	{
+		const auto found = std::ranges::find(agents, id, &AgentConfig::id);
+		if (found == agents.end()) return "That custom ACP agent was removed. Reopen Settings to see the current agents.";
+		if (!IsConfigured(*found)) return "Set a command for " + DisplayName(*found) + " before allowing it.";
+		// The fingerprint names the command the user was shown, so a launch changed elsewhere is never allowed unseen.
+		if (shown_fingerprint != LaunchFingerprint(*found)) return "The command for " + DisplayName(*found) + " changed. Review it again before allowing it.";
+		if (program.empty() || HasControlCharacter(program)) return "The program for " + DisplayName(*found) + " was not found.";
+		found->approved_fingerprint = std::string(shown_fingerprint);
+		found->approved_executable = std::string(program);
+		return "";
+	}
+
+	std::string ApplyAgentEdit(const std::vector<AgentConfig>& previous, const nlohmann::json& payload, std::vector<AgentConfig>& next, std::string& saved_id)
+	{
+		if (!payload.is_object()) return "The custom ACP agent settings are not valid.";
+		std::string id = payload.contains("id") && payload["id"].is_string() ? uam::strings::Trim(payload["id"].get<std::string>()) : std::string{};
+		if (!id.empty() && FindAgent(previous, id) == nullptr) return "That custom ACP agent was removed. Reopen Settings to see the current agents.";
+		if (id.empty()) id = NewAgentId(previous);
+		nlohmann::json entry = nlohmann::json::object();
+		entry["id"] = id;
+		for (const char* field : {"displayName", "icon", "command", "arguments", "environment"})
+			if (payload.contains(field)) entry[field] = payload[field];
+		nlohmann::json saved = ToJson(previous);
+		bool replaced = false;
+		for (nlohmann::json& existing : saved["agents"])
+			if (existing["id"] == id)
+			{
+				existing = entry;
+				replaced = true;
+			}
+		if (!replaced) saved["agents"].push_back(entry);
+		std::vector<AgentConfig> parsed;
+		std::string error;
+		if (!FromJson(saved, parsed, &error)) return error;
+		// Any change to what would be launched needs the user to see and allow that agent's exact command again; the
+		// other agents keep their approvals.
+		next = WithApprovalsCarriedOver(std::move(parsed), previous);
+		saved_id = id;
+		return "";
+	}
+
+	bool RemoveAgent(std::vector<AgentConfig>& agents, std::string_view id)
+	{
+		return std::erase_if(agents, [id](const AgentConfig& agent) { return agent.id == id; }) > 0;
+	}
+
+	std::string ChatAgentChangeRefusal(const std::vector<AgentConfig>& agents, std::string_view agent_id, bool chat_started)
+	{
+		if (FindAgent(agents, agent_id) == nullptr) return "That custom ACP agent was removed. Reopen Settings to see the current agents.";
+		if (chat_started) return "This chat has already started with its agent. Start a new chat to use another custom ACP agent.";
+		return "";
+	}
+
+	const AgentConfig* FindAgent(const std::vector<AgentConfig>& agents, std::string_view id)
+	{
+		const auto found = std::ranges::find(agents, id, &AgentConfig::id);
+		return found == agents.end() ? nullptr : &*found;
+	}
+
+	std::string NewAgentId(const std::vector<AgentConfig>& agents)
+	{
+		// Random rather than counted, so the id of a removed agent is never given to a new one.
+		static std::mutex mutex;
+		static std::mt19937_64 generator{std::random_device{}()};
+		const std::lock_guard lock(mutex);
+		for (;;)
+		{
+			std::string id = "agent-" + uam::hashing::Hex64Padded(generator());
+			if (id != kMigratedAgentId && FindAgent(agents, id) == nullptr) return id;
+		}
+	}
+
+	std::string ListValidationError(const std::vector<AgentConfig>& agents)
+	{
+		std::set<std::string> ids;
+		for (const AgentConfig& agent : agents)
+		{
+			if (const std::string invalid = ValidationError(agent); !invalid.empty()) return invalid;
+			if (!ids.insert(agent.id).second) return "Two custom ACP agents have the same id.";
+		}
+		return "";
+	}
+
+	std::string ResolveChatAgent(const std::vector<AgentConfig>& agents, std::string_view chat_agent_id, bool chat_started, AgentConfig& out)
+	{
+		if (chat_agent_id.empty() && !chat_started)
+		{
+			if (agents.empty()) return "Set up a custom ACP agent in Settings before starting a chat with it.";
+			out = agents.front();
+			return "";
+		}
+		// A started chat without an id ran with the single agent of an earlier build, so only that agent may continue it.
+		if (chat_agent_id.empty()) chat_agent_id = kMigratedAgentId;
+		const AgentConfig* agent = FindAgent(agents, chat_agent_id);
+		if (agent == nullptr) return "The custom ACP agent this chat uses was removed in Settings. Start a new chat with another agent.";
+		out = *agent;
+		return "";
+	}
+
+	nlohmann::json AgentToJson(const AgentConfig& config)
 	{
 		nlohmann::json environment = nlohmann::json::array();
 		for (const EnvironmentVariable& variable : config.environment) environment.push_back({{"name", variable.name}, {"value", variable.value}});
 		return {
-		    {"version", kSavedVersion},
+		    {"id", config.id},
+		    {"icon", config.icon},
 		    {"displayName", config.display_name},
 		    {"command", config.command},
 		    {"arguments", config.arguments},
@@ -278,54 +457,44 @@ namespace uam::custom_acp
 		};
 	}
 
-	bool FromJson(const nlohmann::json& value, AgentConfig& out, std::string* error)
+	nlohmann::json ToJson(const std::vector<AgentConfig>& agents)
+	{
+		nlohmann::json list = nlohmann::json::array();
+		for (const AgentConfig& agent : agents) list.push_back(AgentToJson(agent));
+		return {{"version", kSavedVersion}, {"agents", std::move(list)}};
+	}
+
+	bool FromJson(const nlohmann::json& value, std::vector<AgentConfig>& out, std::string* error)
 	{
 		const auto fail = [error](std::string message)
 		{
 			if (error != nullptr) *error = std::move(message);
 			return false;
 		};
-		const auto string_field = [&value](const char* name, std::string& target)
+		const int version = value.is_object() && value.contains("version") && value["version"].is_number_integer() ? value["version"].get<int>() : 0;
+		std::vector<AgentConfig> parsed;
+		if (version == kLegacySingleAgentVersion)
 		{
-			const auto found = value.find(name);
-			if (found == value.end()) return true;
-			if (!found->is_string()) return false;
-			target = found->get<std::string>();
-			return true;
-		};
-		if (!value.is_object() || !value.contains("version") || !value["version"].is_number_integer() || value["version"].get<int>() != kSavedVersion)
-			return fail("The custom ACP agent settings file is not in a format this version of UAM can read.");
-		AgentConfig parsed;
-		if (!string_field("displayName", parsed.display_name) || !string_field("command", parsed.command) ||
-		    !string_field("approvedFingerprint", parsed.approved_fingerprint) || !string_field("approvedExecutable", parsed.approved_executable))
-			return fail("The custom ACP agent settings file is damaged.");
-		if (const auto arguments = value.find("arguments"); arguments != value.end())
+			// The single agent of an earlier build moves into the list. An empty one (never set up) is not kept.
+			AgentConfig agent;
+			if (!AgentFromJson(value, agent)) return fail("The custom ACP agent settings file is damaged.");
+			agent.id = std::string(kMigratedAgentId);
+			agent.icon = std::string(kDefaultIcon);
+			if (IsConfigured(agent) || !agent.display_name.empty()) parsed.push_back(std::move(agent));
+		}
+		else if (version == kSavedVersion)
 		{
-			if (!arguments->is_array()) return fail("The custom ACP agent settings file is damaged.");
-			for (const nlohmann::json& argument : *arguments)
+			const auto agents = value.find("agents");
+			if (agents == value.end() || !agents->is_array()) return fail("The custom ACP agent settings file is damaged.");
+			for (const nlohmann::json& entry : *agents)
 			{
-				if (!argument.is_string()) return fail("The custom ACP agent settings file is damaged.");
-				parsed.arguments.push_back(argument.get<std::string>());
+				AgentConfig agent;
+				if (!AgentFromJson(entry, agent)) return fail("The custom ACP agent settings file is damaged.");
+				parsed.push_back(std::move(agent));
 			}
 		}
-		if (const auto environment = value.find("environment"); environment != value.end())
-		{
-			if (!environment->is_array()) return fail("The custom ACP agent settings file is damaged.");
-			for (const nlohmann::json& entry : *environment)
-			{
-				if (!entry.is_object() || !entry.contains("name") || !entry["name"].is_string() || !entry.contains("value") || !entry["value"].is_string())
-					return fail("The custom ACP agent settings file is damaged.");
-				parsed.environment.push_back({entry["name"].get<std::string>(), entry["value"].get<std::string>()});
-			}
-		}
-		parsed = Normalized(std::move(parsed));
-		// An approval missing either half (as an earlier build saved it) is dropped, keeping the agent itself.
-		if (parsed.approved_fingerprint.empty() != parsed.approved_executable.empty())
-		{
-			parsed.approved_fingerprint.clear();
-			parsed.approved_executable.clear();
-		}
-		if (const std::string invalid = ValidationError(parsed); !invalid.empty()) return fail(invalid);
+		else return fail("The custom ACP agent settings file is not in a format this version of UAM can read.");
+		if (const std::string invalid = ListValidationError(parsed); !invalid.empty()) return fail(invalid);
 		out = std::move(parsed);
 		return true;
 	}
@@ -335,7 +504,7 @@ namespace uam::custom_acp
 		return data_root / std::filesystem::path(std::string(kConfigFileName));
 	}
 
-	bool Load(const std::filesystem::path& data_root, AgentConfig& out, std::string* error)
+	bool Load(const std::filesystem::path& data_root, std::vector<AgentConfig>& out, std::string* error)
 	{
 		const std::filesystem::path path = ConfigPath(data_root);
 		std::error_code exists_error;
@@ -364,16 +533,16 @@ namespace uam::custom_acp
 		return FromJson(parsed, out, error);
 	}
 
-	bool Save(const std::filesystem::path& data_root, const AgentConfig& config, std::string* error)
+	bool Save(const std::filesystem::path& data_root, const std::vector<AgentConfig>& agents, std::string* error)
 	{
-		if (const std::string invalid = ValidationError(config); !invalid.empty())
+		if (const std::string invalid = ListValidationError(agents); !invalid.empty())
 		{
 			if (error != nullptr) *error = invalid;
 			return false;
 		}
 		std::error_code create_error;
 		std::filesystem::create_directories(data_root, create_error);
-		if (create_error || !uam::io::AtomicWriteFile(ConfigPath(data_root), ToJson(config).dump(2) + "\n"))
+		if (create_error || !uam::io::AtomicWriteFile(ConfigPath(data_root), ToJson(agents).dump(2) + "\n"))
 		{
 			if (error != nullptr) *error = "The custom ACP agent settings could not be saved.";
 			return false;
@@ -479,15 +648,16 @@ namespace uam::custom_acp
 	std::string PrepareLaunch(const AgentConfig& config, const ExecutableSearch& search, bool remote, std::vector<std::string>& argv,
 	    std::vector<std::pair<std::string, std::string>>& environment)
 	{
-		if (remote) return "Custom ACP agents run only on this computer for now. Choose this computer for this chat.";
-		if (!IsConfigured(config)) return "Set up the custom ACP agent in Settings before starting a chat with it.";
+		const std::string name = DisplayName(config);
+		if (remote) return name + " is a custom ACP agent, which runs only on this computer for now. Choose this computer for this chat.";
+		if (!IsConfigured(config)) return "Set a command for " + name + " in Settings before starting a chat with it.";
 		if (const std::string invalid = ValidationError(config); !invalid.empty()) return invalid;
-		if (!IsApproved(config)) return "Review and allow the custom ACP agent's command in Settings before its first launch.";
+		if (!IsApproved(config)) return "Review and allow the command for " + name + " in Settings before its first launch.";
 		std::string error;
 		const std::filesystem::path executable = ResolveExecutable(config.command, search, error);
 		if (executable.empty()) return error;
 		if (uam::paths::Utf8PathString(executable) != config.approved_executable)
-			return "The custom ACP agent command now starts a different program (" + uam::paths::Utf8PathString(executable) + "). Review and allow it again in Settings.";
+			return "The command for " + name + " now starts a different program (" + uam::paths::Utf8PathString(executable) + "). Review and allow it again in Settings.";
 		argv = LaunchArgv(config);
 		argv.front() = uam::paths::Utf8PathString(executable);
 		const std::vector<std::pair<std::string, std::string>> configured = LaunchEnvironment(config);
@@ -495,16 +665,16 @@ namespace uam::custom_acp
 		return "";
 	}
 
-	AgentConfig ActiveConfig()
+	std::vector<AgentConfig> ActiveAgents()
 	{
 		const std::lock_guard lock(ActiveMutex());
 		return ActiveStorage();
 	}
 
-	void SetActiveConfig(AgentConfig config)
+	void SetActiveAgents(std::vector<AgentConfig> agents)
 	{
 		const std::lock_guard lock(ActiveMutex());
-		ActiveStorage() = std::move(config);
+		ActiveStorage() = std::move(agents);
 	}
 	std::string ActiveLoadError()
 	{

@@ -178,7 +178,7 @@ namespace
 		return uam::paths::Utf8PathString(uam::paths::ResolveWorkspaceRootPath(app, chat));
 	}
 
-	using WorktreeOperation = uam::GitWorktreeOperationResult (uam::GitWorktreeService::*)(uam::AppState&, ChatSession&) const;
+	using WorktreeOperation = uam::GitWorktreeOperationResult (uam::VcsProvider::*)(uam::AppState&, ChatSession&) const;
 
 	struct WorktreeAsyncState
 	{
@@ -220,7 +220,7 @@ namespace
 	{
 		std::shared_ptr<const uam::ManagedWorktreeFamily> family;
 		std::vector<std::string> fenced_ids{chat_id};
-		if (operation == &uam::GitWorktreeService::DiscardChatChanges || operation == &uam::GitWorktreeService::PortChatChanges)
+		if (operation == &uam::VcsProvider::DiscardIsolatedChanges || operation == &uam::VcsProvider::PortIsolatedChanges)
 		{
 			std::string error;
 			// Finished v2 children lose follow-up durably before capture; nothing is removed until the worker runs.
@@ -289,8 +289,8 @@ namespace
 				    return AsyncFailure(409, "The parent chat changed during cleanup, so its worktree was kept.");
 			    snapshot.chats.push_back(std::move(*chat));
 			    snapshot.worktree_cleanup_family = family;
-			    const uam::GitWorktreeService service;
-			    state->result = (service.*operation)(snapshot, snapshot.chats.front());
+			    const uam::VcsProvider& provider = uam::IsolationProviderFor(snapshot, snapshot.chats.front());
+			    state->result = (provider.*operation)(snapshot, snapshot.chats.front());
 			    CaptureWorktreeFields(*state, snapshot.chats.front());
 			    if (!state->result.ok)
 			    {
@@ -516,7 +516,7 @@ void UamQueryHandler::HandleGetChatWorktreeStatus(CefRefPtr<CefBrowser> /*browse
 			            load_warning, "Failed to load chat worktree status."));
 		    }
 		    return AsyncSuccess(SerializeGitWorktreeStatus(
-		        uam::GitWorktreeService().Status(snapshot, *chat)));
+		        uam::IsolationProviderFor(snapshot, *chat).IsolationStatus(snapshot, *chat)));
 	    }, std::function<void(AsyncCefResult&)>{}, kVcsStatusThread);
 }
 
@@ -607,7 +607,7 @@ void UamQueryHandler::HandleCreateChatWorktree(CefRefPtr<CefBrowser> browser, co
 	                          browser,
 	                          cb,
 	                          chat->id,
-	                          &uam::GitWorktreeService::CreateForChat,
+	                          &uam::VcsProvider::CreateIsolation,
 	                          "Failed to create isolated Git worktree.");
 }
 
@@ -633,7 +633,7 @@ void UamQueryHandler::HandleDiscardChatWorktreeChanges(CefRefPtr<CefBrowser> bro
 	                          browser,
 	                          cb,
 	                          chat->id,
-	                          &uam::GitWorktreeService::DiscardChatChanges,
+	                          &uam::VcsProvider::DiscardIsolatedChanges,
 	                          "Failed to discard worktree changes.");
 }
 
@@ -697,7 +697,7 @@ void UamQueryHandler::HandlePortChatWorktreeChanges(CefRefPtr<CefBrowser> browse
 			    snapshot.data_root = root;
 			    snapshot.settings = settings;
 			    ChatSession context = *expected;
-			    const uam::GitWorktreeOperationResult port = uam::GitWorktreeService().PortCommittedChanges(snapshot, context, request->cancellation->get_token());
+			    const uam::GitWorktreeOperationResult port = uam::IsolationProviderFor(snapshot, context).PortCommittedChanges(snapshot, context, request->cancellation->get_token());
 			    if (port.requires_patch_port)
 			    {
 				    patch_fallback->store(true);
@@ -736,7 +736,7 @@ void UamQueryHandler::HandlePortChatWorktreeChanges(CefRefPtr<CefBrowser> browse
 			    if (std::string refusal = SnapshotSourceUpdateRefusal(*current); !refusal.empty()) { result = AsyncFailure(409, std::move(refusal)); return; }
 			    if (m_app.worktree_operation_chat_ids.contains(chat_id) || m_app.git_port_requests.contains(chat_id)) { result = AsyncFailure(409, "Wait for the current workspace operation to finish."); return; }
 			    result.callback_deferred = true;
-			    RunWorktreeOperationAsync(m_asyncLifetime, m_app, browser, cb, chat_id, &uam::GitWorktreeService::PortChatChanges, "Failed to port worktree changes.");
+			    RunWorktreeOperationAsync(m_asyncLifetime, m_app, browser, cb, chat_id, &uam::VcsProvider::PortIsolatedChanges, "Failed to port worktree changes.");
 			    // Keep the query's cancellation bound to the patch operation that now answers it.
 			    if (const auto patch = m_app.git_port_requests.find(chat_id); patch != m_app.git_port_requests.end())
 			    {
@@ -756,7 +756,7 @@ void UamQueryHandler::HandlePortChatWorktreeChanges(CefRefPtr<CefBrowser> browse
 	                          browser,
 	                          cb,
 	                          chat->id,
-	                          &uam::GitWorktreeService::PortChatChanges,
+	                          &uam::VcsProvider::PortIsolatedChanges,
 	                          "Failed to port worktree changes.");
 }
 
@@ -969,19 +969,13 @@ void UamQueryHandler::HandleCaptureChatReferenceContext(CefRefPtr<CefBrowser> /*
 		    const uam::remote::ScopedRunnerQueuedWork queued(remote_vcs.queued_at);
 		    const std::shared_ptr<void> active_slot = std::move(slot);
 		    uam::AppState snapshot = BuildReadOnlyAppSnapshot(std::move(inputs));
-		    const uam::VcsCommitStatus status = uam::VcsCommitService().Status(snapshot, captured, uam::VcsType::Git, false, {}, true);
-		    if (!status.available || status.active_vcs_type != uam::VcsType::Git || !status.error.empty() || status.workspace_directory.empty())
-		    { return AsyncFailure(409, "Git context is unavailable for this chat workspace."); }
-		    if (kind == "branch" && status.branch_or_revision.empty())
-		    { return AsyncFailure(409, "This workspace has no named current branch (it may have a detached HEAD)."); }
-		    if (!uam::BoundedChatReferenceValue(status.branch_or_revision, 1024) ||
-		        !uam::BoundedChatReferenceValue(status.workspace_directory, 4096))
-		    { return AsyncFailure(409, "This repository context exceeds the reference limits."); }
+		    const uam::VcsChatReference reference = uam::CaptureVcsChatReference(snapshot, captured, kind);
+		    if (!reference.ok) return AsyncFailure(reference.conflict ? 409 : 400, reference.error);
 		    // This is a historical observation of the configured association, never a checkout/control token.
-		    return AsyncSuccess({{"kind", kind}, {"chatId", captured.id}, {"chatCreatedAt", captured.created_at},
+		    return AsyncSuccess({{"kind", kind}, {"vcsType", uam::VcsTypeToString(reference.type)}, {"chatId", captured.id}, {"chatCreatedAt", captured.created_at},
 		        {"executionHostId", uam::strings::NonEmptyOrFallback(captured.execution_host_id, "local")},
-		        {"workspaceDirectory", status.workspace_directory}, {"branchName", status.branch_or_revision},
-		        {"worktreeDirectory", kind == "worktree" ? status.workspace_directory : std::string{}},
+		        {"workspaceDirectory", reference.workspace_directory}, {"branchName", reference.branch_name},
+		        {"worktreeDirectory", reference.worktree_directory},
 		        {"sourceDirectory", captured.workspace_source_directory}, {"baseRef", captured.workspace_base_ref},
 		        {"capturedAt", uam::time::IsoUtcTimestampNow()}});
 	    },

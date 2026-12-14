@@ -2,7 +2,7 @@ import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useSta
 import { Bot, FileText, Pencil, Plus, X } from 'lucide-react'
 import { useAppStore } from '../../store/useAppStore'
 import { sendToCEF } from '../../ipc/cefBridge'
-import { Badge, Button, ConfirmDialog, EXIT_MS, IconButton, MenuSelect, Notice, Overlay, Presence, motionAllowed, scaledMs, usePresence, Reveal } from '../ui'
+import { Badge, Button, ConfirmDialog, Dialog, EXIT_MS, IconButton, MenuSelect, Notice, Presence, motionAllowed, scaledMs, usePresence, Reveal } from '../ui'
 import { SaveButton, SettingRow, SettingsField, SettingsLoading, SettingsSection } from './SettingsPrimitives'
 import './provider-settings.css'
 import { UnsavedChangesDialog } from './UnsavedChangesDialog'
@@ -343,23 +343,32 @@ export const CentralProviderSettings = forwardRef<CentralProviderSettingsHandle,
     </SettingsSection>
 
     <Presence open={editing !== null}>
-      <Overlay open zIndex={60} onBackdropMouseDown={closeEditor}>
-        {editing && (() => {
+      {editing && (() => {
           const { draft, isNew } = editing
           // Built-in and workspace agents open read-only: saving here would write an agent for all workspaces instead.
           const builtIn = draft.builtIn || draft.scope === 'workspace'
           const set = (change: Partial<Agent>) => setEditing(current => current && { ...current, draft: { ...current.draft, ...change } })
-          return <div role="dialog" aria-modal="true" aria-label={isNew ? 'New agent' : `${builtIn ? 'View' : 'Edit'} ${agentAccessibleName(draft)}`} tabIndex={-1} className="uam-mcp-dialog uam-central-dialog"
-            onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closeEditor() } }}>
-            <header className="uam-central-dialog__head">
-              <div className="min-w-0">
-                <span className="text-sm font-semibold">{isNew ? 'New agent' : builtIn ? draft.id : `Edit ${draft.id}`}</span>
-                {!builtIn && <p className="uam-prov-sub">Changes apply to new chats.</p>}
-                {draft.scope === 'workspace' && <p className="uam-prov-sub">Saved in this workspace. Edit its file in the workspace's .uam/agents folder.</p>}
-              </div>
-              <IconButton size="sm" icon={<X size={14} />} label="Close agent editor" disabled={busy} onClick={closeEditor} />
-            </header>
-            <div className="uam-central-dialog__body">
+          return <Dialog size="lg" zIndex={60} busy={busy} label={isNew ? 'New agent' : `${builtIn ? 'View' : 'Edit'} ${agentAccessibleName(draft)}`}
+            title={isNew ? 'New agent' : builtIn ? draft.id : `Edit ${draft.id}`} closeLabel="Close agent editor" onClose={closeEditor}
+            description={!builtIn || draft.scope === 'workspace' ? <>
+              {!builtIn && <p className="uam-prov-sub">Changes apply to new chats.</p>}
+              {draft.scope === 'workspace' && <p className="uam-prov-sub">Saved in this workspace. Edit its file in the workspace's .uam/agents folder.</p>}
+            </> : undefined}
+            actions={<>
+              <Reveal open={builtIn} className="flex items-center justify-end gap-2">
+                <Button size="sm" onClick={closeEditor}>Close</Button>
+              </Reveal>
+              <Reveal open={!builtIn && agentExitPrompt} className="flex min-w-0 flex-1 items-center justify-end gap-2">
+                <p className="mr-auto text-sm" role="status">Save agent changes? Your changes have not been saved.</p>
+                <Button size="sm" onClick={() => setAgentExitPrompt(false)}>Keep editing</Button>
+                <Button size="sm" variant="secondary" onClick={() => startEditing(null)}>Discard</Button>
+                <SaveButton saving={saving === 'agent'} loading={busy} disabled={busy || Boolean(nameError)} onClick={() => void saveAgent()}>Save agent</SaveButton>
+              </Reveal>
+              <Reveal open={!builtIn && !agentExitPrompt} className="flex items-center justify-end gap-2">
+                <Button size="sm" disabled={busy} onClick={closeEditor}>Cancel</Button>
+                <SaveButton saving={saving === 'agent'} loading={busy} disabled={busy || !agentDirty || Boolean(nameError)} onClick={() => void saveAgent()}>Save agent</SaveButton>
+              </Reveal>
+            </>}>
               <SettingsField label="Name" hint="Lowercase letters, numbers, - or _. Cannot be changed after saving.">
                 <input className={field} aria-label="Agent name" value={draft.id} placeholder="reviewer" disabled={busy || builtIn || !isNew} onChange={event => set({ id: event.currentTarget.value })} />
               </SettingsField>
@@ -383,25 +392,8 @@ export const CentralProviderSettings = forwardRef<CentralProviderSettingsHandle,
               <SettingsField label="Instructions">
                 <textarea className={field} rows={10} style={{ minHeight: 160, height: "auto", resize: "vertical", fontFamily: "var(--font-mono)", fontSize: "var(--fs-sm)" }} value={draft.instructions} disabled={busy || builtIn} onChange={event => set({ instructions: event.currentTarget.value })} />
               </SettingsField>
-            </div>
-            <footer className="uam-central-dialog__foot">
-              <Reveal open={builtIn} className="flex items-center justify-end gap-2">
-                <Button size="sm" onClick={closeEditor}>Close</Button>
-              </Reveal>
-              <Reveal open={!builtIn && agentExitPrompt} className="flex min-w-0 flex-1 items-center justify-end gap-2">
-                <p className="mr-auto text-sm" role="status">Save agent changes? Your changes have not been saved.</p>
-                <Button size="sm" onClick={() => setAgentExitPrompt(false)}>Keep editing</Button>
-                <Button size="sm" variant="secondary" onClick={() => startEditing(null)}>Discard</Button>
-                <SaveButton saving={saving === 'agent'} loading={busy} disabled={busy || Boolean(nameError)} onClick={() => void saveAgent()}>Save agent</SaveButton>
-              </Reveal>
-              <Reveal open={!builtIn && !agentExitPrompt} className="flex items-center justify-end gap-2">
-                <Button size="sm" disabled={busy} onClick={closeEditor}>Cancel</Button>
-                <SaveButton saving={saving === 'agent'} loading={busy} disabled={busy || !agentDirty || Boolean(nameError)} onClick={() => void saveAgent()}>Save agent</SaveButton>
-              </Reveal>
-            </footer>
-          </div>
+          </Dialog>
         })()}
-      </Overlay>
     </Presence>
   </div>
 })

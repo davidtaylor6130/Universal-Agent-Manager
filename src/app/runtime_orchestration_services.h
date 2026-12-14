@@ -212,9 +212,11 @@ class ChatHistorySyncService
 		bool Pending() const { return !chats.empty() || !codex_rollouts.empty() || preparation.valid() || publication_sync.valid(); }
 		void CancelPending();
 	};
-	LocalHistoryDiscovery DiscoverRemoteProviderChatsForFolder(const ChatFolder& folder, const ExecutionHost& host, const ProviderProfile* open_code_profile, std::stop_token stop_token = {}, RemoteHistoryScanContext* scan = nullptr) const;
+	/// `known_native_keys` (KnownNativeImportKeys) names histories UAM already holds or was told to leave out; a scan does not
+	/// read those journal roots or nested OpenCode children again.
+	LocalHistoryDiscovery DiscoverRemoteProviderChatsForFolder(const ChatFolder& folder, const ExecutionHost& host, const ProviderProfile* open_code_profile, std::stop_token stop_token = {}, RemoteHistoryScanContext* scan = nullptr, const std::unordered_set<std::string>* known_native_keys = nullptr) const;
 	/// Read provider transcripts without accessing live app state or writing local history.
-	LocalHistoryDiscovery DiscoverProviderChatsForFolder(const ChatFolder& folder, const ProviderProfile* open_code_profile = nullptr, std::stop_token stop_token = {}, std::size_t open_code_scan_offset = 0, bool open_code_only = false, std::optional<std::size_t> open_code_remaining = {}, const std::string& open_code_list_fingerprint = {}, const std::string& provider_filter = {}, const std::string& native_session_filter = {}, const std::filesystem::path& native_history_root = {}) const;
+	LocalHistoryDiscovery DiscoverProviderChatsForFolder(const ChatFolder& folder, const ProviderProfile* open_code_profile = nullptr, std::stop_token stop_token = {}, std::size_t open_code_scan_offset = 0, bool open_code_only = false, std::optional<std::size_t> open_code_remaining = {}, const std::string& open_code_list_fingerprint = {}, const std::string& provider_filter = {}, const std::string& native_session_filter = {}, const std::filesystem::path& native_history_root = {}, const std::unordered_set<std::string>* known_native_keys = nullptr) const;
 	/// <summary>Resolves existing workspace ownership without creating folders. A local_folders index of app.folders resolves
 	/// each registered folder once for a whole pass; an index of another folder list is ignored.</summary>
 	const ChatFolder* StartupImportWorkspaceOwner(const uam::AppState& app, const ChatSession& chat, const uam::ImportedWorkspaceFolderIndex* local_folders = nullptr) const;
@@ -277,6 +279,10 @@ class ChatHistorySyncService
 	bool FilterDeletedNativeHistory(const std::filesystem::path& data_root, std::vector<ChatSession>& chats, std::string* error_out = nullptr) const;
 	// Exact deletion keys (NativeIdentityKeyForHistoryImport); nullopt when the records cannot be read.
 	std::optional<std::unordered_set<std::string>> NativeImportTombstoneKeys(const std::filesystem::path& data_root) const;
+	/// Import keys of every saved chat with a native identity (journal sub-chats by reference). Pure; reads no files.
+	static std::unordered_set<std::string> SavedNativeImportKeys(const uam::AppState& app);
+	/// SavedNativeImportKeys plus deletion and decline records read from `data_root`, for a scan worker.
+	std::unordered_set<std::string> KnownNativeImportKeys(const std::unordered_set<std::string>& saved, const std::filesystem::path& data_root) const;
 	bool RemoveNativeImportTombstones(const std::filesystem::path& data_root, const std::vector<std::string>& keys) const;
 	/// Notes unknown-format refusals in the import tombstone record, apart from deletion keys.
 	/// Returns the messages of refusals already reported for the same reader version and file revision.
