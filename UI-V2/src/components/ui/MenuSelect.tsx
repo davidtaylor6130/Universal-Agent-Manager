@@ -24,6 +24,7 @@ export function MenuSelect({
   disabled = false,
   placeholder,
   matchTriggerWidth = false,
+  listMaxHeight = 240,
 }: {
   /** Applied to the trigger button so a `<label htmlFor>` can reference it. */
   id?: string
@@ -38,6 +39,8 @@ export function MenuSelect({
   placeholder?: string
   /** Keep long labels wrapped within the trigger's width instead of widening the menu. */
   matchTriggerWidth?: boolean
+  /** Height cap of the option list, which scrolls beyond it; lower it for a picker near the bottom of a dialog. */
+  listMaxHeight?: number
 }) {
   const [open, setOpen] = useState(false)
   const [focusIndex, setFocusIndex] = useState(0)
@@ -144,7 +147,7 @@ export function MenuSelect({
           aria-label={label}
           onKeyDown={onListKeyDown}
           className="rounded-md p-1"
-          style={{ minWidth: triggerRef.current?.getBoundingClientRect().width, width: matchTriggerWidth ? triggerRef.current?.getBoundingClientRect().width : undefined, maxHeight: 240, background: 'var(--surface)', border: '1px solid var(--border-bright)', boxShadow: 'var(--elev-3)' }}
+          style={{ minWidth: triggerRef.current?.getBoundingClientRect().width, width: matchTriggerWidth ? triggerRef.current?.getBoundingClientRect().width : undefined, maxHeight: listMaxHeight, background: 'var(--surface)', border: '1px solid var(--border-bright)', boxShadow: 'var(--elev-3)' }}
         >
           {options.map((option, index) => [
             option.group && option.group !== options[index - 1]?.group && <div key={`group:${option.group}`} role="presentation" className="px-2 pb-1 pt-2 text-[10px] font-semibold uppercase tracking-wider" style={{ color: 'var(--text-3)' }}>{option.group}</div>,

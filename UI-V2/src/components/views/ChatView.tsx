@@ -2028,14 +2028,15 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const repositoryBaselineMissing = repositoryChanges?.baselineUnavailable === true
   useEffect(() => {
     let cancelled = false
-    if (isCompanionContext() || remoteComputerUseDisabled || !workspaceDirectory) return
-    // One light read per chat/workspace open (no polling): feeds the composer's repository branch.
+    if (isCompanionContext() || !workspaceDirectory) return
+    // One light read per chat/workspace open (no polling): feeds the composer's repository branch. An SSH chat's read
+    // runs natively through its host's runner, off the UI thread, so a fresh SSH chat shows its branch too.
     void getVcsCommitStatus(session.id, 'git', { includeLineStats: false, contextOnly: true, requestId: `composer-branch:${composerBranchScope}` }).then((status) => {
       if (cancelled) return
       setComposerVcsBranch({ scope: composerBranchScope, status })
     })
     return () => { cancelled = true }
-  }, [composerBranchScope, getVcsCommitStatus, remoteComputerUseDisabled, session.id, workspaceDirectory])
+  }, [composerBranchScope, getVcsCommitStatus, session.id, workspaceDirectory])
   const handleBranchSwitched = (branch: string, vcsType: 'git' | 'svn' = 'git') => {
     setComposerVcsBranch({ scope: composerBranchScope, status: { available: true, activeVcsType: vcsType, branchOrRevision: branch } })
     void getVcsCommitStatus(session.id, vcsType, { includeLineStats: false, contextOnly: true, requestId: `composer-branch:${composerBranchScope}` }).then((status) => {
@@ -2108,7 +2109,8 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     if (questionWasInComposer.current && (!document.activeElement || document.activeElement === document.body)) composerTextareaRef.current?.focus({ preventScroll: true })
   }, [questionInComposer])
   const isGitWorktree = session.workspaceIsolationKind === 'gitWorktree'
-  const workspaceActionsDisabled = remoteComputerUseDisabled || workspaceActionBusy || Boolean(
+  // Agent or workspace work in progress; branch switching waits for it, independent of remote computer use.
+  const agentWorkInProgress = Boolean(
     acp?.processing ||
     acp?.pendingPermission ||
     acp?.pendingUserInput ||
@@ -2117,6 +2119,11 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     (acp?.unsentDirectPrompts?.length ?? 0) > 0 ||
     cli?.running
   )
+  const workspaceActionsDisabled = remoteComputerUseDisabled || workspaceActionBusy || agentWorkInProgress
+  const branchSwitchDisabled = workspaceActionBusy || agentWorkInProgress
+  const branchSwitchDisabledReason = workspaceActionBusy
+    ? 'Wait for the workspace operation to finish before switching branches.'
+    : 'Wait for the agent to finish before switching branches.'
   const remoteMoveDisabled = workspaceActionBusy || !recoveryHost || recoveryHost.runnerStatus !== 'ready' ||
     session.importedReadOnly || Boolean(acp?.running || cli?.running || acp?.processing || acp?.pendingPermission ||
       acp?.pendingUserInput || (acp?.queuedPrompts?.length ?? 0) > 0 ||
@@ -4299,8 +4306,8 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                 <span className="inline-flex min-w-0 items-center gap-1 truncate text-xs" title={workspaceDirectory}>
                   <span className="max-w-[12rem] shrink-0 truncate">{workspaceName}</span>
                   {(composerBranch || composerChosenBase) && (canSwitchComposerBranch
-                    ? <ChatBranchPicker key={`${composerBranchScope}:${composerVcsType}`} chatId={session.id} branch={composerBranch} vcsType={composerVcsType} disabled={workspaceActionsDisabled} pendingBranch={session.pendingGitBranch} disabledReason="Wait for the agent to finish before switching branches." onSwitched={handleBranchSwitched} />
-                    : <Tooltip label={composerVcsType === 'svn' ? 'SVN folder switching needs a local working copy outside imported, temporary or isolated chats.' : composerChosenBase ? `Starts from ${composerChosenBase}.${composerBranch ? ` Local copy is on ${composerBranch}.` : ''}` : composerBranch}>
+                    ? <ChatBranchPicker key={`${composerBranchScope}:${composerVcsType}`} chatId={session.id} branch={composerBranch} vcsType={composerVcsType} disabled={branchSwitchDisabled} pendingBranch={session.pendingGitBranch} disabledReason={branchSwitchDisabledReason} onSwitched={handleBranchSwitched} />
+                    : <Tooltip label={composerVcsType === 'svn' ? 'SVN folder switching needs a working copy outside imported, temporary or isolated chats.' : composerChosenBase ? `Starts from ${composerChosenBase}.${composerBranch ? ` Local copy is on ${composerBranch}.` : ''}` : composerBranch}>
                       <span tabIndex={0} className="inline-flex min-w-0 items-center gap-1 truncate rounded-sm" aria-label={composerVcsType === 'svn' ? `SVN revision ${composerBranch}` : composerChosenBase ? `Base branch ${composerChosenBase}${composerBranch ? `, local copy on ${composerBranch}` : ''}` : `Branch ${composerBranch}`}>
                         {composerVcsType !== 'svn' && <GitBranch size={12} aria-hidden />}<span className="truncate font-mono">{composerVcsType === 'svn' ? `SVN r${composerBranch}` : composerChosenBase || composerBranch}</span>
                       </span>

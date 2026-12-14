@@ -211,11 +211,12 @@ export function NewChatBranchPicker({ folderId, defaultBranch, value, onChange, 
   if (svn && svnAvailable) {
     const currentPath = svnReadablePath(svn.context)
     const svnOptions = [
-      { value: 'default', label: `Keep current (${currentPath})`, description: 'Most recently used: the working copy stays on the branch it is on.' },
+      { value: 'default', label: `Keep current (${currentPath})`, description: 'Most recently used', badge: svn.branches.find((branch) => branch.current)?.revision ? `r${svn.branches.find((branch) => branch.current)!.revision}` : undefined },
+      // The refusal is shown once, in the line under the picker that also describes it; rows carry only their revision.
       ...svn.branches.filter((branch) => !branch.current).map((branch) => ({
         value: `svn:${branch.path}`,
         label: branch.name,
-        description: svn.refusal || [branch.path, branch.revision && `last changed r${branch.revision}`].filter(Boolean).join(' · '),
+        badge: branch.revision ? `r${branch.revision}` : undefined,
         disabled: Boolean(svn.refusal),
       })),
     ]
@@ -231,6 +232,7 @@ export function NewChatBranchPicker({ folderId, defaultBranch, value, onChange, 
           describedBy={`${id}-message`}
           label="Starting branch"
           matchTriggerWidth
+          listMaxHeight={176}
           disabled={disabled || loading || svn.branches.length === 0}
           value={svnSelected}
           options={svnOptions}

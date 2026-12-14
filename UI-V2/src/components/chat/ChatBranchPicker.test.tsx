@@ -187,6 +187,14 @@ it('starts at the layout\'s branches folder, shows each folder\'s last change an
     expect(options().map((option) => option.textContent)).toEqual(['feature ar44', 'trunkr40'])
     expect(document.body.textContent).toContain(refusal)
     expect(options()[0].disabled).toBe(true)
+    // Greyed rows use the standard disabled look and never take the highlight, which starts on the usable row.
+    expect(options()[0].className).toContain('disabled:opacity-50')
+    expect(options()[0].getAttribute('aria-selected')).toBe('false')
+    expect(options()[0].querySelector('.uam-badge')?.textContent).toBe('r44')
+    expect(options()[1].getAttribute('aria-selected')).toBe('true')
+    const search = document.body.querySelector<HTMLInputElement>('input[aria-label="Search SVN folders"]')!
+    await act(async () => { search.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true })) })
+    expect(options()[1].getAttribute('aria-selected')).toBe('true')
     await act(async () => options()[0].click())
     expect(send).not.toHaveBeenCalledWith(expect.objectContaining({ action: 'switchChatBranch' }))
     expect(document.body.textContent).not.toContain('Create SVN branch')
