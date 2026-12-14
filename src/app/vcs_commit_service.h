@@ -3,6 +3,8 @@
 #include "app/svn_failure.h"
 #include "common/state/app_state.h"
 
+#include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <stop_token>
@@ -20,6 +22,8 @@ namespace uam
 	/// <summary>Start one snapshot worker per chat; provider launches wait for its durable result.</summary>
 	ChatBaselineReadiness PrepareChatRepositoryBaseline(AppState& app, const ChatSession& chat, std::string* error_out = nullptr, std::shared_ptr<std::stop_source>* cancellation_out = nullptr, bool retry_failed = false);
 	void CancelChatRepositoryBaseline(AppState& app, const std::string& chat_id);
+	/// <summary>For a deleted chat: cancels a running capture and removes an SVN baseline's record and saved file copies.</summary>
+	void DeleteChatRepositoryBaseline(AppState& app, const std::string& chat_id);
 	ChatBaselineReadiness WaitForChatRepositoryBaseline(const std::shared_ptr<ChatBaselinePreparation>& task, std::stop_token cancellation, std::string* error_out);
 
 	enum class VcsType
@@ -53,6 +57,10 @@ namespace uam
 		std::string error;
 		/// The chat comparison has no usable baseline: Retry cannot help, unlike any other read failure in `error`.
 		bool baseline_unavailable = false;
+		/// Git: a merge is in progress (MERGE_HEAD exists), even once every conflict is staged, until it is committed or aborted.
+		bool merge_in_progress = false;
+		/// Git: the checkout is not on a branch, so `branch_or_revision` is a commit and a merge has nothing to merge into.
+		bool detached_head = false;
 		/// SVN: unversioned files svn left beside a conflict (`.mine`, `.rN`, `.prej`), in status spelling. They are left
 		/// out of `changed_files` and a commit refuses them.
 		std::vector<std::string> conflict_leftovers;
@@ -176,6 +184,39 @@ namespace uam
 		std::string error;
 	};
 
+	/// <summary>One branch merge operation in the chat's workspace.</summary>
+	struct VcsMergeRequest
+	{
+		enum class Kind
+		{
+			/// Merge `branch` into the current branch.
+			Merge,
+			/// Abandon the merge in progress.
+			Abort,
+			/// Commit the merge in progress as a whole, with `message` or the system's own merge message when empty.
+			Commit,
+		};
+		Kind kind = Kind::Merge;
+		std::string branch;
+		std::string message;
+	};
+
+	struct VcsMergeResult
+	{
+		bool ok = false;
+		/// The merge stopped with conflicts: the workspace is mid-merge until the person resolves and commits, or aborts.
+		bool conflicts = false;
+		/// Workspace-relative paths left conflicted, when `conflicts` is set.
+		std::vector<std::string> conflicted_files;
+		/// The merge commit after a clean merge or a committed one.
+		std::string revision;
+		/// After an abort: tracked files that still differ from the commit before the merge. Git's abort keeps edits that
+		/// were never staged, such as a resolution in progress, so the person is told rather than told all is restored.
+		std::vector<std::string> remaining_files;
+		std::string output;
+		std::string error;
+	};
+
 	/// <summary>Runs one system's client with `args` in the captured workspace, locally or on its SSH host, honouring the caller's cancellation.</summary>
 	using VcsCommandRunner = std::function<ProcessExecutionResult(const std::vector<std::string>& args, int timeout_ms)>;
 
@@ -187,6 +228,18 @@ namespace uam
 	ProcessExecutionResult RunSvn(const std::filesystem::path& cwd, const std::vector<std::string>& args, int timeout_ms = 120000, std::stop_token stop = {});
 	/// <summary>Runs `svnversion args...` the same way; it reports the working copy's revision range (`3:5` when mixed).</summary>
 	ProcessExecutionResult RunSvnVersion(const std::filesystem::path& cwd, const std::vector<std::string>& args, int timeout_ms = 120000, std::stop_token stop = {});
+	/// <summary>True while the chat's agent or CLI terminal has work running in its workspace.</summary>
+	bool VcsChatRuntimeBusy(const AppState& app, const std::string& chat_id);
+	/// <summary>Why a merge, or aborting one, may not start for the live chat now; empty when it may. Checked against live state
+	/// before the work is queued, because the worker only sees a snapshot.</summary>
+	std::string VcsMergeRefusal(const AppState& app, const ChatSession& chat, VcsType type);
+	/// <summary>Whether two workspace folders are or contain one another, with the chat's host's case rule.</summary>
+	bool VcsWorkspacesOverlap(const AppState& app, const ChatSession& chat, const std::filesystem::path& left, const std::filesystem::path& right);
+	/// <summary>The chat and every other chat whose workspace is or overlaps `workspace`, the working copy an operation
+	/// rewrites files in, go into `fenced`; returns a refusal when one of them is working or already inside another
+	/// operation, or a chat isolated in a snapshot of it is porting back. `action` completes "stop it before …".</summary>
+	std::string VcsFenceWorkingCopySharers(const AppState& app, const ChatSession& chat, const std::filesystem::path& workspace, std::string_view action, std::vector<std::string>& fenced);
+
 	class VcsCommitService
 	{
 	  public:
@@ -203,6 +256,13 @@ namespace uam
 		/// <summary>Marks one conflicted workspace-relative path resolved: `working` keeps the file as it is now, `theirs-full`
 		/// takes the repository's version and `mine-full` keeps the local version, each for the whole file.</summary>
 		VcsResolveResult Resolve(const AppState& app, const ChatSession& chat, VcsType type, const std::string& path, const std::string& accept, std::stop_token stop = {}) const;
+		/// <summary>Merges the local branch `branch` into the workspace's current branch with a merge commit. Refuses a detached
+		/// HEAD, uncommitted changes or a merge already in progress; on conflicts stops and lists them. Never pushes.</summary>
+		VcsMergeResult Merge(const AppState& app, const ChatSession& chat, VcsType type, const std::string& branch, std::stop_token stop = {}) const;
+		/// <summary>Abandons the merge in progress, restoring the workspace to its state before the merge.</summary>
+		VcsMergeResult AbortMerge(const AppState& app, const ChatSession& chat, VcsType type, std::stop_token stop = {}) const;
+		/// <summary>Runs one merge operation; Merge and AbortMerge are its two common forms.</summary>
+		VcsMergeResult RunMerge(const AppState& app, const ChatSession& chat, VcsType type, const VcsMergeRequest& request, std::stop_token stop = {}) const;
 		/// <summary>Compares the workspace's branch or tag with the path it was copied from; see VcsOriginRequest.</summary>
 		VcsOriginReply Origin(const AppState& app, const ChatSession& chat, VcsType type, const VcsOriginRequest& request, std::stop_token stop = {}) const;
 		VcsCommitMessageSuggestion GenerateMessage(const AppState& app, const ChatSession& chat, VcsType type, const std::vector<std::string>& files) const;
@@ -211,6 +271,9 @@ namespace uam
 		/// <summary>Runs the remote (no local filesystem) SVN selection scheduler against an injected `svn args...` runner.</summary>
 		static bool CommitSvnSelectionForTests(const std::function<ProcessExecutionResult(const std::vector<std::string>&)>& svn, const std::string& message, const std::vector<std::string>& files, std::string& error);
 		/// <summary>Applies SVN line counts to status rows through an injected `svn args...` runner.</summary>
+		/// <summary>Overrides the SVN chat baseline's limits (all files and bytes, one unversioned folder's, capture time).</summary>
+		static void SetSvnBaselineLimitsForTests(std::size_t files, std::uintmax_t bytes, std::size_t folder_files, std::uintmax_t folder_bytes, std::chrono::milliseconds time_budget);
+		static void ResetSvnBaselineLimitsForTests();
 		static void ApplySvnLineStatsForTests(const std::function<ProcessExecutionResult(const std::vector<std::string>&)>& svn, std::vector<VcsChangedFile>& files);
 	};
 } // namespace uam

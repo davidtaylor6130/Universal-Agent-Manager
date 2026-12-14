@@ -2,7 +2,7 @@ import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'rea
 import { useAppStore } from '../../store/useAppStore'
 import { isSingleIconText, lucideIconName, lucideIconValue, resolveCustomIcon, type CustomIcon as Icon, type CustomIconInput, type CustomIconTarget } from '../../types/customIcon'
 import { rememberRecentLucideIcon } from '../../utils/lucideIconLibrary'
-import { Button, Dialog, Tab, Tabs } from '../ui'
+import { Button, Dialog, Tab, Tabs, FieldError } from '../ui'
 import { runForEach, type BulkTarget } from '../../utils/runForEach'
 
 // The Lucide grid and per-icon loaders are a separate chunk; they load on first use only.
@@ -111,7 +111,7 @@ export function useCustomIconPicker() {
         reader.readAsDataURL(file)
       }} /></label>}
     </div>
-    {error && <p role="alert" className="text-xs" style={{ color: 'var(--error)' }}>{error}</p>}
+    <FieldError>{error}</FieldError>
   </Dialog>
   return { dialog, open: (type: CustomIconTarget, id: string | BulkTarget[], label: string) => { generation.current++; setTab('library'); setLibraryName(null); setText(''); setError(''); setTarget({ type, ids: typeof id === 'string' ? [{ id, label }] : id, label }) } }
 }

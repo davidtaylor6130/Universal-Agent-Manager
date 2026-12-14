@@ -1,3 +1,4 @@
+#include "app/vcs_provider.h"
 #include "app/host_admission_integration.h"
 #include "common/utils/uuid.h"
 #include "common/runtime/acp/compute_pool_gate.h"
@@ -78,6 +79,16 @@ namespace uam
 
 	namespace
 	{
+		/// <summary>Ids of the version-control systems whose declaration includes branch switching; the composer greys its
+		/// branch tab for any other system instead of hiding it.</summary>
+		nlohmann::json BranchSwitchSystems()
+		{
+			nlohmann::json ids = nlohmann::json::array();
+			for (const VcsProvider* provider : VcsProviders())
+				if (DeclaresCapability(*provider, vcs::VcsCapability::BranchSwitch)) ids.push_back(std::string(provider->Declaration().id));
+			return ids;
+		}
+
 		namespace attachment_fields = uam::message_attachment_json;
 		namespace attachment_frontend_fields = uam::message_attachment_json::frontend;
 
@@ -2680,6 +2691,7 @@ namespace uam
 			j["settings"] = uam::settings_frontend_json::SerializeLiveSettingsFields(app.settings, app.memory_last_status);
 			j["settings"]["computerUseRevocationPending"] = !app.computer_use_revocation_pending_chat_ids.empty();
 			j["settings"]["branchSwitching"] = true;
+			j["settings"]["branchSwitchSystems"] = BranchSwitchSystems();
 			for (nlohmann::json& host : j["settings"]["executionHosts"])
 			{
 				const ExecutionHost* configured = uam::execution_hosts::Find(app.settings.execution_hosts, host.value("id", ""));
@@ -2808,6 +2820,7 @@ namespace uam
 			j["settings"] = uam::settings_frontend_json::SerializeFingerprintSettingsFields(app.settings);
 			j["settings"]["computerUseRevocationPending"] = !app.computer_use_revocation_pending_chat_ids.empty();
 			j["settings"]["branchSwitching"] = true;
+			j["settings"]["branchSwitchSystems"] = BranchSwitchSystems();
 			for (nlohmann::json& host : j["settings"]["executionHosts"])
 			{
 				const ExecutionHost* configured = uam::execution_hosts::Find(app.settings.execution_hosts, host.value("id", ""));

@@ -1713,19 +1713,21 @@ UAM_TEST(UamControlListsOnlyToolsTheSessionCanUse)
 
 	// A local root build chat keeps every tool.
 	UAM_ASSERT_EQ(hidden_for(raw), std::string(UAM_ENABLE_COMPUTER_USE ? "" : "computer_use_request"));
-	UAM_ASSERT_EQ(uam::UamControlService::ToolDefinitionsForTests("").size(), std::size_t{22});
+	UAM_ASSERT_EQ(uam::UamControlService::ToolDefinitionsForTests("").size(), std::size_t{24});
 
 	// A chat started by another chat cannot start chats, so chat_create is not offered.
 	app.chats.front().created_by_chat_id = "creator";
 	std::string hidden = hidden_for(raw);
 	UAM_ASSERT(hidden.find("chat_create") != std::string::npos && hidden.find("agent_") == std::string::npos);
 	UAM_ASSERT(!uam::ranges::Contains(names(uam::UamControlService::ToolDefinitionsForTests(hidden)), "chat_create"));
+	// handoff is chat_create, so it is hidden with it; such a chat may still send an approved chat_message.
+	UAM_ASSERT(hidden.find("handoff") != std::string::npos && hidden.find("chat_message") == std::string::npos);
 	app.chats.front().created_by_chat_id.clear();
 
 	// A read-only agent loses mutations and Computer Use; Plan-mode switching stays a server-side check.
 	raw.active_uam_agent_workspace_access = "read";
 	hidden = hidden_for(raw);
-	for (const std::string name : {"agent_cancel", "goal_create", "chat_create", "computer_use_request", "secret_request"})
+	for (const std::string name : {"agent_cancel", "goal_create", "chat_create", "computer_use_request", "secret_request", "chat_message", "handoff"})
 		UAM_ASSERT(hidden.find(name) != std::string::npos);
 	UAM_ASSERT(hidden.find("agent_delegate") == std::string::npos);
 	// Read-only insight stays available to a read-only agent.
@@ -1788,7 +1790,7 @@ UAM_TEST(UamControlListsOnlyToolsTheSessionCanUse)
 	UAM_ASSERT_EQ(refused["error"]["message"].get<std::string>(), std::string("This UAM tool is not available in this session."));
 	UAM_ASSERT(fs::is_empty(app.uam_control_capabilities.back().directory / "requests"));
 	raw.goal_review_turn = false;
-	UAM_ASSERT_EQ(uam::UamControlService::ToolDefinitionsForTests(hidden_for(raw)).size(), std::size_t{UAM_ENABLE_COMPUTER_USE ? 22 : 21});
+	UAM_ASSERT_EQ(uam::UamControlService::ToolDefinitionsForTests(hidden_for(raw)).size(), std::size_t{UAM_ENABLE_COMPUTER_USE ? 24 : 23});
 
 	// A temporary side chat cannot watch pull requests, schedule follow-ups or notify, so it is not offered those tools.
 	app.chats.front().temporary_parent_chat_id = "parent";
@@ -1796,6 +1798,7 @@ UAM_TEST(UamControlListsOnlyToolsTheSessionCanUse)
 	UAM_ASSERT(hidden.find("pr_watch") != std::string::npos && hidden.find("pr_unwatch") != std::string::npos);
 	UAM_ASSERT(hidden.find("schedule") != std::string::npos && hidden.find("notify") != std::string::npos);
 	UAM_ASSERT(hidden.find("secret_request") != std::string::npos);
+	UAM_ASSERT(hidden.find("chat_message") != std::string::npos && hidden.find("handoff") != std::string::npos);
 	app.chats.front().temporary_parent_chat_id.clear();
 
 	// Automation chats have no one to type a secret; Plan mode keeps it behind its one-time Allow.

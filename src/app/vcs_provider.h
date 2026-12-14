@@ -121,6 +121,8 @@ namespace uam
 		/// <summary>Marks one conflicted path resolved with `accept`; empty on success, otherwise the reason.</summary>
 		virtual std::string Resolve(const VcsCommandRunner& run, const std::string& path, const std::string& accept, std::string& output) const;
 		virtual VcsOriginReply Origin(const VcsCommandRunner& run, const VcsOriginRequest& request) const;
+		/// <summary>Runs one merge operation through `run`. Called only for a system that declares Merge.</summary>
+		virtual VcsMergeResult Merge(const VcsCommandRunner& run, const VcsMergeRequest& request) const;
 
 		// Chat branch picker operations. `snapshot` is a worker-owned copy of the settings, folders and chat references;
 		// `chat` is the captured chat. Each runs on a worker thread and never touches live app state. `stop` ends the system's

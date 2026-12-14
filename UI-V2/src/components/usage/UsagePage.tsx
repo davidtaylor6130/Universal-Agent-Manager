@@ -6,7 +6,7 @@ import { useAppStore } from '../../store/useAppStore'
 import { ANTIGRAVITY_ENABLED, CLAUDE_ENABLED, CODEX_ENABLED, COPILOT_ENABLED, GEMINI_ENABLED, OPENCODE_ENABLED } from '../../config/buildFeatures'
 import { ANTIGRAVITY_CLI_PROVIDER_ID, CLAUDE_CLI_PROVIDER_ID, CODEX_CLI_PROVIDER_ID, COPILOT_CLI_PROVIDER_ID, GEMINI_CLI_PROVIDER_ID, OPENCODE_CLI_PROVIDER_ID, providerShortName } from '../../utils/providerMetadata'
 import { ProviderLogo } from '../shared/ProviderLogo'
-import { Button, Card, Disclosure, IconButton, MenuSelect, Notice, RowButton, SegmentedControl, StatusDot, Tooltip, ViewportMenu, cx, usePresence, Reveal } from '../ui'
+import { Button, Card, Chip, Disclosure, IconButton, MenuSelect, Notice, RowButton, SegmentedControl, Tooltip, ViewportMenu, cx, usePresence, Reveal, FieldError } from '../ui'
 import { reportAppFailure, reportAppNotice } from '../../utils/appFailure'
 import { PERIOD_PHRASE, UsageLimits } from './UsageLimits'
 import './usage.css'
@@ -156,7 +156,7 @@ function PriceEditor({ model, prices, onSave, onClose }: { model: UsageModel; pr
     <div className="grid gap-3 sm:grid-cols-4">{priceFields.map(([key, label], index) => <label className="grid gap-1 text-xs" key={key}>{label}
       <input type="number" min="0" step="any" className="uam-field w-full" value={fields[index]} onChange={event => setFields(previous => previous.map((value, i) => i === index ? event.target.value : value))} />
     </label>)}</div>
-    <Reveal open={errorNote.mounted}><p role="alert" className="flex items-start gap-1.5 text-xs" style={{ color: 'var(--error)' }}><StatusDot tone="error" />{shownError.current}</p></Reveal>
+    <Reveal open={errorNote.mounted}><FieldError>{shownError.current}</FieldError></Reveal>
     <div className="flex gap-2"><Button size="sm" variant="primary" type="submit">Save prices</Button><Button size="sm" type="button" onClick={onClose}>Cancel</Button><Reveal as="span" open={!!existing}><Button size="sm" type="button" onClick={() => save(true)}>Remove override</Button></Reveal></div>
   </form>
 }
@@ -513,14 +513,14 @@ export function UsagePage({ onClose }: { onClose: () => void }) {
   </Card>
   const chips = <div role="group" aria-label="Providers" className="uam-usage-chips">{(data?.providers ?? []).map(provider => {
     const off = hiddenProviders.has(provider.providerId)
-    // ui: raw button kept — usage provider chip with colour dot, logo and value tooltip; Chip would apply the choice-button look.
-    return <button key={provider.providerId} type="button" aria-label={`Include ${providerLabel(provider.providerId)} usage`} aria-pressed={!off} className={cx('uam-usage-chip', off && 'is-off')} style={{ '--c': providerColor[provider.providerId] } as CSSProperties} onClick={() => { setHiddenProviders(previous => { const next = new Set(previous); if (next.has(provider.providerId)) next.delete(provider.providerId); else next.add(provider.providerId); return next }); setSelectedModel(null); setEditingPrice(false) }}>
+    // Chip carries the toggle semantics (aria-pressed); usage.css keeps the provider colour dot, logo and value layout.
+    return <Chip key={provider.providerId} selected={!off} aria-label={`Include ${providerLabel(provider.providerId)} usage`} className={cx('uam-usage-chip', off && 'is-off')} style={{ '--c': providerColor[provider.providerId] } as CSSProperties} onClick={() => { setHiddenProviders(previous => { const next = new Set(previous); if (next.has(provider.providerId)) next.delete(provider.providerId); else next.add(provider.providerId); return next }); setSelectedModel(null); setEditingPrice(false) }}>
       <span className="uam-usage-chip-dot" aria-hidden />
       <ProviderLogo providerId={provider.providerId} size={14} />
       <span className="uam-usage-chip-name">{providerLabel(provider.providerId)}</span>
       {off ? <X size={12} aria-hidden /> : <Check size={12} aria-hidden />}
       <Tooltip label={provider.available ? `${provider.files} history files` : 'Usage history unavailable'}><span className="uam-usage-chip-value tabular-nums">{providerValue(provider)}</span></Tooltip>
-    </button>
+    </Chip>
   })}</div>
   return <main aria-label="Usage workspace" className="uam-usage flex h-full min-h-0 min-w-0 flex-1 flex-col" style={{ background: 'var(--bg)', color: 'var(--text)' }} onKeyDown={event => {
     if (event.key === 'Escape' && !event.defaultPrevented && !document.querySelector('[aria-modal="true"]') && !editingPrice) { event.preventDefault(); onClose() }
@@ -528,9 +528,9 @@ export function UsagePage({ onClose }: { onClose: () => void }) {
     <header className="flex shrink-0 items-center gap-3 overflow-x-auto border-b px-4" style={{ height: 'var(--pane-header-h)', borderColor: 'var(--border)' }}>
       <IconButton icon={<ArrowLeft size={16} />} label="Back from usage" onClick={onClose} />
       <h1 ref={headingRef} tabIndex={-1} className="text-sm font-semibold">Usage</h1>
-      {/* ui: raw button kept — opens the About these figures panel with the bespoke status icon and attention look; IconButton would restyle it. */}
-      <Reveal as="span" open={infoLines.length > 0}><button ref={infoRef} type="button" aria-label="Usage status" aria-haspopup="dialog" aria-expanded={infoOpen} aria-controls={infoOpen ? infoId : undefined}
-        className={cx('uam-usage-status', attention && 'is-attention', infoOpen && 'is-open')} onClick={() => setInfoOpen(open => !open)} onKeyDown={closeInfo}><Info size={14} aria-hidden /></button></Reveal>
+      {/* The status icon opens About these figures; usage.css adds its attention colour. */}
+      <Reveal as="span" open={infoLines.length > 0}><IconButton ref={infoRef} size="sm" icon={<Info size={14} />} label="Usage status" tooltip="About these figures" aria-haspopup="dialog" aria-expanded={infoOpen} aria-controls={infoOpen ? infoId : undefined}
+        active={infoOpen} className={cx('uam-usage-status', attention && 'is-attention', infoOpen && 'is-open')} onClick={() => setInfoOpen(open => !open)} onKeyDown={closeInfo} /></Reveal>
       <ViewportMenu ref={infoPanelRef} open={infoOpen && infoLines.length > 0} anchorRef={infoRef} id={infoId} role="dialog" aria-label="About these figures" className="uam-usage-info" onKeyDown={closeInfo}>
         <h2 className="uam-usage-label">About these figures</h2>
         <ul>{infoLines.map((line, index) => <li key={index} className="uam-usage-reason">{line}</li>)}</ul>

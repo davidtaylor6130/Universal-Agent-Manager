@@ -1791,7 +1791,7 @@ describe('ChatView', () => {
     }
   })
 
-  it.each(['svn', 'git-error', 'git-error-naming-baseline', 'ssh-failure'] as const)('labels SVN review honestly and offers Retry for other read failures (%s)', async (kind) => {
+  it.each(['svn', 'git-error', 'git-error-naming-baseline', 'ssh-failure'] as const)('labels SVN review as this chat\'s changes and offers Retry for other read failures (%s)', async (kind) => {
     const errors = {
       svn: '',
       'git-error': 'fatal: Unable to create index.lock: File exists.',
@@ -1803,7 +1803,7 @@ describe('ChatView', () => {
       available: kind !== 'ssh-failure', vcsTypes: [kind === 'svn' ? 'svn' as const : 'git' as const], activeVcsType: kind === 'svn' ? 'svn' as const : 'git' as const,
       workspaceDirectory: '/tmp/project', branchOrRevision: 'main',
       changedFiles: [{ path: 'src/wc.ts', status: 'M', staged: false, additions: 1, deletions: 0, binary: false }],
-      lineStatsReady: true, warning: '', error: errors[kind],
+      lineStatsReady: true, warning: kind === 'svn' ? 'Changes inside build are not listed: too large to record when this chat began.' : '', error: errors[kind],
     }
     const getVcsCommitStatus = vi.fn(() => Promise.resolve(status))
     const getVcsFileDiff = vi.fn(() => Promise.resolve('@@ -0,0 +1 @@\n+wc'))
@@ -1819,12 +1819,16 @@ describe('ChatView', () => {
       await act(async () => { root.render(<ChatView session={useAppStore.getState().sessions[0]} />); await Promise.resolve() })
       const summary = host.querySelector('[aria-label="Review changes"]') as HTMLElement
       if (kind === 'svn') {
-        expect(summary.textContent).toContain('Working copy changes')
-        expect(summary.textContent).not.toContain('Changes from this chat')
+        // SVN chats record a baseline too (#310), so their summary is scoped to the chat like Git's.
+        expect(summary.textContent).toContain('Changes from this chat')
+        expect(summary.textContent).not.toContain('Working copy changes')
+        // A folder too large to record at chat start is named rather than silently left out.
+        expect(summary.querySelector('[role="status"]')?.textContent).toContain('Changes inside build are not listed')
         await act(async () => { (summary.querySelector('[aria-label="Review changes to src/wc.ts"]') as HTMLElement).click(); await Promise.resolve() })
+        expect(getVcsFileDiff).toHaveBeenCalledWith('chat-1', 'src/wc.ts', 'svn', 'chat')
         const dialog = document.body.querySelector('[aria-label="Changes in src/wc.ts"]') as HTMLElement
-        expect(dialog.textContent).toContain('Working copy')
-        expect(dialog.textContent).not.toContain('Since this chat began')
+        expect(dialog.textContent).toContain('Since this chat began')
+        expect(dialog.textContent).not.toContain('Working copy')
       } else {
         expect(summary.textContent).not.toContain('Unavailable for this chat')
         expect(summary.querySelector('[role="alert"]')?.textContent).toContain(errors[kind])
@@ -1862,7 +1866,8 @@ describe('ChatView', () => {
       expect(getVcsCommitStatus).toHaveBeenCalledWith('chat-1', 'git', expect.objectContaining({ comparisonRef: 'chat', reportFailure: true }))
       const summary = host.querySelector('[aria-label="Review changes"]') as HTMLElement
       expect(summary).not.toBeNull()
-      expect(summary.querySelector('[role="alert"]')?.textContent).toContain('Could not read changes. The remote runner request failed.')
+      expect(summary.querySelector('[role="alert"] .font-semibold')?.textContent).toBe('Could not read changes')
+      expect(summary.querySelector('[role="alert"]')?.textContent).toContain('The remote runner request failed.')
       const retry = [...summary.querySelectorAll('button')].find((button) => button.textContent === 'Retry') as HTMLButtonElement
       await act(async () => { retry.click(); await Promise.resolve() })
       expect(summaryReads).toBe(2)
@@ -4677,7 +4682,8 @@ describe('ChatView', () => {
       button.textContent?.includes('Allow once')
     )
     expect(allowButton).toBeTruthy()
-    expect(host.querySelector('[role="alert"]')?.textContent).toContain('Command safety warning (low tier)')
+    expect(host.querySelector('[role="alert"] .font-semibold')?.textContent).toBe('Command safety warning')
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain('Safety tier: low. Approve or deny this action.')
 
     act(() => {
       allowButton?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
@@ -8124,7 +8130,7 @@ describe('ChatView', () => {
     host.remove()
   })
 
-  it('keeps the composer branch display-only unless the backend advertises branch switching', async () => {
+  it('greys the composer branch unless the backend advertises branch switching', async () => {
     const getVcsCommitStatus = vi.fn(() => Promise.resolve({
       available: true, vcsTypes: ['git'], activeVcsType: 'git', workspaceDirectory: '/tmp/project',
       branchOrRevision: 'feature/composer', changedFiles: [], lineStatsReady: true, warning: '', error: '',
@@ -8138,10 +8144,18 @@ describe('ChatView', () => {
     document.body.appendChild(host)
     const root = createRoot(host)
     await act(async () => { root.render(<ChatView session={useAppStore.getState().sessions[0]} />) })
-    expect(host.querySelector('.uam-composer-workspace-tab button[aria-haspopup="dialog"]')).toBeNull()
-    expect(host.querySelector('.uam-composer-workspace-tab')?.textContent).toContain('feature/composer')
+    const greyed = host.querySelector('.uam-composer-workspace-tab button[aria-haspopup="dialog"]')
+    expect(greyed?.getAttribute('aria-disabled')).toBe('true')
+    expect(greyed?.textContent).toContain('feature/composer')
+    expect(document.getElementById(greyed!.getAttribute('aria-describedby')!)?.textContent).toBe('This version of UAM cannot switch branches.')
     await act(async () => { useAppStore.setState({ branchSwitching: true }) })
-    expect(host.querySelector('.uam-composer-workspace-tab button[aria-haspopup="dialog"]')?.textContent).toContain('feature/composer')
+    const enabled = host.querySelector('.uam-composer-workspace-tab button[aria-haspopup="dialog"]')
+    expect(enabled?.textContent).toContain('feature/composer')
+    // This fixture's agent is busy, so only that holds it now, with the busy reason and the switchable tab's own box.
+    expect(enabled?.getAttribute('aria-disabled')).toBe('true')
+    expect(document.getElementById(enabled!.getAttribute('aria-describedby')!)?.textContent).toBe('Wait for the agent to finish before switching branches.')
+    expect(enabled?.className).toContain('px-1')
+    expect(enabled?.className.split(' ')).toContain('opacity-50')
     act(() => root.unmount())
     host.remove()
     useAppStore.setState({ branchSwitching: undefined })
@@ -8149,9 +8163,9 @@ describe('ChatView', () => {
 
   it.each([
     { label: 'shows the chosen base that differs from the checked-out branch', gitBaseBranch: 'build/x', shown: 'build/x', aria: 'Base branch build/x, local copy on main' },
-    { label: 'keeps the checked-out branch without a base override', gitBaseBranch: null, shown: 'main', aria: 'Branch main' },
-    { label: 'keeps the checked-out branch when the base matches it', gitBaseBranch: 'main', shown: 'main', aria: 'Branch main' },
-    { label: 'keeps the checked-out branch for an explicit HEAD base', gitBaseBranch: '', shown: 'main', aria: 'Branch main' },
+    { label: 'keeps the checked-out branch without a base override', gitBaseBranch: null, shown: 'main', aria: 'Switch branch, current main' },
+    { label: 'keeps the checked-out branch when the base matches it', gitBaseBranch: 'main', shown: 'main', aria: 'Switch branch, current main' },
+    { label: 'keeps the checked-out branch for an explicit HEAD base', gitBaseBranch: '', shown: 'main', aria: 'Switch branch, current main' },
     { label: 'shows the chosen base while the branch read has failed', gitBaseBranch: 'build/x', shown: 'build/x', aria: 'Base branch build/x', readFails: true },
     { label: 'shows no branch while the read has failed without a base override', gitBaseBranch: null, shown: undefined, aria: undefined, readFails: true },
   ])('$label before the first message (#1029)', async ({ gitBaseBranch, shown, aria, readFails }) => {
@@ -8167,7 +8181,7 @@ describe('ChatView', () => {
     const root = createRoot(host)
     try {
       await act(async () => { root.render(<ChatView session={useAppStore.getState().sessions[0]} />) })
-      const branch = host.querySelector('.uam-composer-workspace-tab [aria-label^="B"]')
+      const branch = host.querySelector('.uam-composer-workspace-tab [aria-label^="B"], .uam-composer-workspace-tab [aria-label^="Switch branch"]')
       expect(branch?.getAttribute('aria-label') ?? undefined).toBe(aria)
       expect(branch?.textContent ?? undefined).toBe(shown)
     } finally { act(() => root.unmount()); host.remove(); useAppStore.setState({ branchSwitching: undefined }) }
@@ -8217,10 +8231,12 @@ describe('ChatView', () => {
   })
 
   it.each([
-    { label: 'plain workspace', workspaceIsolationKind: '', executionHostId: 'local', temporaryParentChatId: undefined },
-    { label: 'remote worktree', workspaceIsolationKind: 'gitWorktree', executionHostId: 'remote', temporaryParentChatId: undefined },
-    { label: 'side chat', workspaceIsolationKind: 'gitWorktree', executionHostId: 'local', temporaryParentChatId: 'parent' },
-  ])('keeps the branch read-only for a $label despite the global capability', async (context) => {
+    { label: 'plain workspace', workspaceIsolationKind: '', executionHostId: 'local', temporaryParentChatId: undefined, reason: "Branch switching needs this chat's own worktree; create one from the workspace menu." },
+    { label: 'remote worktree', workspaceIsolationKind: 'gitWorktree', executionHostId: 'remote', temporaryParentChatId: undefined, reason: 'Branch switching is available only for chats on this computer, not on an SSH host.' },
+    { label: 'side chat', workspaceIsolationKind: 'gitWorktree', executionHostId: 'local', temporaryParentChatId: 'parent', reason: 'Side chats keep the branch of the chat they belong to.' },
+    { label: 'imported chat', workspaceIsolationKind: 'gitWorktree', executionHostId: 'local', temporaryParentChatId: undefined, importedReadOnly: true, reason: 'Imported chats are read-only, so their branch cannot be switched.' },
+    { label: 'new chat whose worktree is pending', workspaceIsolationKind: 'pendingGitWorktree', executionHostId: 'local', temporaryParentChatId: undefined, reason: "Branch switching is available once the first message creates this chat's worktree." },
+  ])('greys the branch with its reason for a $label despite the global capability', async ({ reason, ...context }) => {
     useAppStore.setState((state) => ({
       sessions: state.sessions.map((session) => session.id === 'chat-1' ? { ...session, ...context, workspaceBranchName: 'feature/composer' } : session),
       branchSwitching: true,
@@ -8230,8 +8246,15 @@ describe('ChatView', () => {
     const root = createRoot(host)
     try {
       await act(async () => { root.render(<ChatView session={useAppStore.getState().sessions[0]} />) })
-      expect(host.querySelector('.uam-composer-workspace-tab button[aria-haspopup="dialog"]')).toBeNull()
-      expect(host.querySelector('.uam-composer-workspace-tab')?.textContent).toContain('feature/composer')
+      const trigger = host.querySelector<HTMLButtonElement>('.uam-composer-workspace-tab button[aria-haspopup="dialog"]')!
+      expect(trigger.textContent).toContain('feature/composer')
+      expect(trigger.disabled).toBe(false)
+      expect(trigger.getAttribute('aria-disabled')).toBe('true')
+      expect(document.getElementById(trigger.getAttribute('aria-describedby')!)?.textContent).toBe(reason)
+      // Same box as the old display-only label: no padding, so the composer row keeps its width.
+      expect(trigger.className).not.toContain('px-1')
+      act(() => trigger.focus())
+      expect(document.activeElement).toBe(trigger)
     } finally { act(() => root.unmount()); host.remove() }
   })
 
@@ -8247,8 +8270,12 @@ describe('ChatView', () => {
     try {
       await act(async () => { root.render(<ChatView session={useAppStore.getState().sessions[0]} />) })
       const tab = host.querySelector('.uam-composer-workspace-tab')!
-      expect(tab.querySelector('button[aria-haspopup="dialog"]')).toBeNull()
-      expect(tab.querySelector('[aria-label="SVN revision 42"]')?.textContent).toBe('SVN r42')
+      const trigger = tab.querySelector('button[aria-haspopup="dialog"]')!
+      expect(trigger.getAttribute('aria-disabled')).toBe('true')
+      expect(trigger.getAttribute('aria-label')).toBe('Switch SVN folder, current revision 42')
+      expect(trigger.textContent).toBe('SVN r42')
+      expect(document.getElementById(trigger.getAttribute('aria-describedby')!)?.textContent).toBe('SVN folder switching needs the working copy itself, not an isolated copy.')
+      expect(trigger.querySelector('svg')).toBeNull()
       expect(tab.textContent).not.toContain('old-git-branch')
     } finally { act(() => root.unmount()); host.remove() }
   })
@@ -8267,6 +8294,25 @@ describe('ChatView', () => {
       expect(trigger?.getAttribute('aria-label')).toBe('Switch SVN folder, current revision 42')
       expect(trigger?.textContent).toBe('SVN r42')
     } finally { act(() => root.unmount()); host.remove() }
+  })
+
+  it('greys SVN folder selection when the SVN declaration has no branch switching', async () => {
+    useAppStore.setState({
+      branchSwitching: true,
+      branchSwitchSystems: ['git'],
+      getVcsCommitStatus: vi.fn(async (): Promise<VcsCommitStatus> => ({ available: true, vcsTypes: ['svn'], activeVcsType: 'svn', workspaceDirectory: '/tmp/project', branchOrRevision: '42', changedFiles: [], lineStatsReady: true, warning: '', error: '' })),
+    })
+    const host = document.createElement('div')
+    document.body.append(host)
+    const root = createRoot(host)
+    try {
+      await act(async () => { root.render(<ChatView session={useAppStore.getState().sessions[0]} />) })
+      const trigger = host.querySelector<HTMLButtonElement>('.uam-composer-workspace-tab button[aria-haspopup="dialog"]')!
+      expect(trigger.getAttribute('aria-disabled')).toBe('true')
+      expect(document.getElementById(trigger.getAttribute('aria-describedby')!)?.textContent).toBe('SVN cannot switch branches here.')
+      await act(async () => { trigger.click() })
+      expect(document.body.querySelector('[role="dialog"][aria-label="Switch SVN folder"]')).toBeNull()
+    } finally { act(() => root.unmount()); host.remove(); useAppStore.setState({ branchSwitchSystems: undefined }) }
   })
 
   it('clears a stale saved branch when the current workspace has no repository', async () => {

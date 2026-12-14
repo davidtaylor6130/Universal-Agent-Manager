@@ -153,7 +153,7 @@ export function SecretRequestCard({ input, sessionId, onResolve }: Props)
     </span>
     const reasonLine = reason.trim() && <p className="secret-card__reason" id={`${id}-reason`}><span>{provider}:</span> {reason}</p>
     const errorNotice = <Reveal open={Boolean(error)}>
-        <Notice tone="error" title="Not delivered." dismissible={false}>{error}{busy === '' && hasValue ? ' Your entry is kept in the field until you retry or cancel.' : ''}</Notice>
+        <Notice tone="error" title="Not delivered" dismissible={false}>{error}{busy === '' && hasValue ? ' Your entry is kept in the field until you retry or cancel.' : ''}</Notice>
     </Reveal>
 
     if (request.planOptIn) return <section className="qr-panel secret-card" data-variant="float" aria-labelledby={headingId} data-testid="secret-request-card">
@@ -166,7 +166,7 @@ export function SecretRequestCard({ input, sessionId, onResolve }: Props)
         <div className="secret-card__body">
             <p className="secret-card__label">{label}</p>
             {reasonLine}
-            <Notice tone="warning" title="Plan mode doesn't allow secrets." dismissible={false}>Allow this one request to show the field; the mode stays Plan.</Notice>
+            <Notice tone="warning" title="Plan mode doesn't allow secrets" dismissible={false}>Allow this one request to show the field; the mode stays Plan.</Notice>
             {errorNotice}
         </div>
         <footer className="secret-card__foot">
@@ -216,7 +216,7 @@ export function SecretRequestCard({ input, sessionId, onResolve }: Props)
             </div>}
             {hasSaved && <p className="secret-card__saved" id={`${id}-saved`}>{savedFor(provider, keychain.agent, keychain.savedAt)}</p>}
             {legacySaved && <div className="secret-card__legacy">
-                <Notice tone="info" title="An older saved value isn't offered." dismissible={false}
+                <Notice tone="info" title="An older saved value isn't offered" dismissible={false}
                     actions={<Button size="sm" variant="ghost" disabled={Boolean(busy) && busy !== 'forgetLegacy'} loading={busy === 'forgetLegacy'} onClick={() => void forget(true)}>Forget it</Button>}>
                     It was saved before UAM recorded which agent saved a secret. Type the secret instead; Save keeps it for {provider}{keychain.agent ? ` (${keychain.agent} agent)` : ''} only.
                 </Notice>

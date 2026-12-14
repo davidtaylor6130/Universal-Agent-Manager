@@ -692,6 +692,7 @@ add_library(uam_core_objects OBJECT
   src/app/managed_subagent_control_service.cpp
   src/app/managed_subagent_followup_service.cpp
   src/app/uam_control_service.cpp
+  src/app/uam_control_chat_messages.cpp
   src/app/secret_request_service.cpp
   src/app/automation_api_service.cpp
   src/common/utils/diagnostic_log.cpp
@@ -1845,6 +1846,7 @@ if(UAM_BUILD_TESTS)
     tests/svn_commit_scheduling_tests.cpp
     tests/svn_history_tests.cpp
     tests/svn_working_copy_tests.cpp
+    tests/svn_chat_baseline_tests.cpp
     tests/svn_failure_tests.cpp
     tests/native_import_failure_tests.cpp
     tests/empty_native_import_tests.cpp
@@ -1889,6 +1891,7 @@ if(UAM_BUILD_TESTS)
     tests/agent_target_metadata_tests.cpp
     tests/provider_agent_import_tests.cpp
     tests/uam_control_chat_create_tests.cpp
+    tests/uam_control_chat_message_tests.cpp
     tests/pr_watch_tests.cpp
     tests/automation_api_tests.cpp
     tests/timer_service_tests.cpp
@@ -2025,6 +2028,7 @@ if(UAM_BUILD_TESTS)
     tests/theme_tests.cpp
     tests/resource_collection_tests.cpp
     tests/agent_child_approval_mode_tests.cpp
+    tests/vcs_merge_tests.cpp
 	    src/computer_use/computer_use_mcp_server.cpp
     src/remote/runner_protocol.cpp
     src/remote/runner_bootstrap.cpp
