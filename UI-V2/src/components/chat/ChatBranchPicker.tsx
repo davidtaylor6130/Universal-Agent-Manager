@@ -4,7 +4,7 @@ import { createRequestId, sendToCEF } from '../../ipc/cefBridge'
 import { useAppStore } from '../../store/useAppStore'
 import { chatWorktreeBranches, rankBranches } from '../../utils/branchRecency'
 import { reportAppFailure, reportAppNotice } from '../../utils/appFailure'
-import { Button, RowButton, SegmentedControl, Tooltip, ViewportMenu } from '../ui'
+import { Button, RowButton, SegmentedControl, Tooltip, ViewportMenu, FieldError } from '../ui'
 
 export interface ChatBranch {
   name: string
@@ -61,14 +61,17 @@ export function svnBranchMessage(name: string, source: SvnBranchSource, workingC
   return `Create branch ${name} from ${source === 'mainLine' ? `${mainLine} at HEAD` : `${readableSvnPath(workingCopy) || 'the working copy'} r${revision}`}`
 }
 
-/** Composer branch tab that opens a branch picker. Only rendered when the backend advertises branchSwitching. */
-export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disabledReason, onSwitched, vcsType: initialVcsType = 'git' }: {
+/** Composer branch tab that opens a branch picker. While `disabled` it stays visible and focusable (aria-disabled) and its
+ * tooltip and accessible description give `disabledReason`, so a chat that cannot switch shows why instead of hiding the tab. */
+export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disabledReason, displayOnly = false, onSwitched, vcsType: initialVcsType = 'git' }: {
   chatId: string
   branch: string
   /** New branch chosen before the first message; native creates it when that message is sent. */
   pendingBranch?: string
   disabled: boolean
   disabledReason: string
+  /** The chat cannot switch here at all (not merely busy): keep the display-only branch label's box and icon so the composer row does not change width. */
+  displayOnly?: boolean
   onSwitched: (branch: string, vcsType?: 'git' | 'svn') => void
   vcsType?: 'git' | 'svn'
 }) {
@@ -333,29 +336,36 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
     <button
       ref={triggerRef}
       type="button"
-      disabled={disabled || busy}
+      disabled={busy && !disabled}
+      aria-disabled={disabled || undefined}
+      aria-describedby={disabled ? `${dialogId}-disabled-reason` : undefined}
       aria-label={vcsType === 'svn' ? `Switch SVN folder, current ${svnPath ? `${svnPath} ` : ''}revision ${displayedRevision}${svnContextError ? `. ${svnContextError}` : ''}` : pendingBranch ? `Switch branch, ${pendingBranch} pending, created from ${branch} on first message` : `Switch branch, current ${branch}`}
       aria-haspopup="dialog"
       aria-expanded={open}
       aria-controls={open ? dialogId : undefined}
-      onClick={() => (open ? setOpen(false) : void openPicker())}
+      onClick={() => { if (disabled) return; if (open) setOpen(false); else void openPicker() }}
       onBlur={(event) => {
         const next = event.relatedTarget as Node | null
         if (open && next && !document.getElementById(dialogId)?.contains(next) && !event.currentTarget.contains(next)) setOpen(false)
       }}
-      className="inline-flex min-w-0 items-center gap-1 truncate rounded-sm px-1 text-xs hover:bg-[var(--surface-up)] disabled:opacity-50"
+      className={displayOnly
+        ? 'inline-flex min-w-0 items-center gap-1 truncate rounded-sm text-xs opacity-50'
+        // Busy (disabled but switchable) keeps its padding so the row width holds, and greys like every other blocked state.
+        : disabled ? 'inline-flex min-w-0 items-center gap-1 truncate rounded-sm px-1 text-xs opacity-50'
+        : 'inline-flex min-w-0 items-center gap-1 truncate rounded-sm px-1 text-xs hover:bg-[var(--surface-up)] disabled:opacity-50'}
       style={{ color: 'inherit', cursor: disabled ? 'default' : 'pointer' }}
     >
-      {pendingBranch && vcsType !== 'svn' ? <GitBranchPlus size={12} aria-hidden /> : <GitBranch size={12} aria-hidden />}
+      {pendingBranch && vcsType !== 'svn' ? <GitBranchPlus size={12} aria-hidden /> : !(displayOnly && vcsType === 'svn') && <GitBranch size={12} aria-hidden />}
       <span className="truncate font-mono">{vcsType === 'svn' ? `${svnPath || 'SVN'} r${displayedRevision}` : pendingBranch || branch}</span>
     </button>
   )
 
   return (
     <>
-      <Tooltip label={disabled ? disabledReason : triggerTitle}>
+      <Tooltip label={disabled ? [triggerTitle, disabledReason].filter(Boolean).join(' — ') : triggerTitle}>
         <span className="inline-flex min-w-0">{trigger}</span>
       </Tooltip>
+      {disabled && <span id={`${dialogId}-disabled-reason`} hidden>{disabledReason}</span>}
       {!open && switchError && <Tooltip label={switchError}>
         <span role="alert" aria-label="Branch switch needs attention" tabIndex={0} className="ml-1 inline-flex shrink-0 rounded-sm" style={{ color: 'var(--error)', cursor: 'help' }}>
           <AlertTriangle size={14} aria-hidden />
@@ -390,7 +400,7 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
               {vcsType === 'svn' ? 'Loading SVN folders' : 'Loading branches'}
             </div>
           ) : loadError && vcsType !== 'svn' ? (
-            <div role="alert" className="max-h-24 overflow-y-auto break-words px-2 py-2 text-xs" style={{ color: 'var(--error)' }}>{loadError}</div>
+            <div className="max-h-24 overflow-y-auto px-2 py-2"><FieldError>{loadError}</FieldError></div>
           ) : (
             <>
               {vcsType === 'svn' && <div className="space-y-2 px-2 py-2 text-xs" style={{ color: 'var(--text-2)' }}>
@@ -401,7 +411,7 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
                     className="mt-1 w-full rounded-sm bg-transparent px-2 py-1 font-mono outline-none" style={{ border: '1px solid var(--border-bright)', color: 'var(--text)' }} />
                 </label>
                 <Button size="sm" variant="secondary" disabled={!svnParent.trim() || busy} onClick={() => void openPicker()}>Discover folders</Button>
-                {loadError && <div role="alert" style={{ color: 'var(--error)' }}>{loadError}</div>}
+                <FieldError>{loadError}</FieldError>
                 {svnPath && <div className="break-all font-mono">Current: {svnPath}</div>}
               </div>}
               {(vcsType !== 'svn' || Boolean(svnContext?.parent)) && <>
@@ -541,7 +551,7 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
             </>
           )}
           {switchError && (
-            <div role="alert" className="animate-fade-in mt-1 max-h-24 overflow-y-auto break-words px-2 py-1 text-xs" style={{ color: 'var(--error)' }}>{switchError}</div>
+            <div className="animate-fade-in mt-1 max-h-24 overflow-y-auto px-2 py-1"><FieldError>{switchError}</FieldError></div>
           )}
         </ViewportMenu>
       )}

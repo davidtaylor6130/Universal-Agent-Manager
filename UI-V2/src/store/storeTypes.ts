@@ -211,6 +211,8 @@ export interface AppState extends VoiceInputSettings, VcsStorageSettings {
   computerUseAllowlistEnabled: boolean
   computerUseAllowedApplications: ComputerUseAllowedApplication[]
   branchSwitching?: boolean
+  /** Version-control systems whose declaration includes branch switching (`git`, `svn`). Absent from an older backend. */
+  branchSwitchSystems?: string[]
   /** Backend accepts scopeExecutionHostId on settings saves. Scope selector is disabled when absent. */
   hostScopedSettings?: boolean
   hostScopedSettingsValues: NonNullable<CppSettings['hostScopedSettingsValues']>

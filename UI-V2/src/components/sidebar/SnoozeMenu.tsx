@@ -1,8 +1,8 @@
 import { useState } from 'react'
 import type { FormEvent } from 'react'
-import { AlarmClockOff, CircleX } from 'lucide-react'
+import { AlarmClockOff } from 'lucide-react'
 import { useAppStore } from '../../store/useAppStore'
-import { Button, MenuItem, usePresence } from '../ui'
+import { Button, MenuItem, usePresence, FieldError } from '../ui'
 import { useShallow } from 'zustand/react/shallow'
 import { runForEach, type BulkTarget } from '../../utils/runForEach'
 import { failureDetail, reportAppFailure, reportAppNotice } from '../../utils/appFailure'
@@ -118,8 +118,6 @@ export function SnoozeMenu({ chatId, familyIds, untilMs = 0, onSnoozed, targets 
       </fieldset>
     </form>}
     {/* Only input validation stays here, beside the custom field; save outcomes go to the shared notifications. */}
-    {feedback && <p role="alert" className="flex items-center gap-1.5 px-3 py-1 text-xs" style={{ color: 'var(--error)' }}>
-      <CircleX size={12} aria-hidden />{feedback}
-    </p>}
+    <FieldError className="px-3 py-1">{feedback}</FieldError>
   </>
 }
