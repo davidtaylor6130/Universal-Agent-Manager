@@ -2024,7 +2024,6 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     })
     return () => { cancelled = true }
   }, [completedTurnKey, getVcsCommitStatus, repositoryComparisonRef, repositoryReviewRetry, session.id, workspaceDirectory])
-  const svnRepositoryReview = repositoryChanges?.activeVcsType === 'svn'
   const repositoryBaselineMissing = repositoryChanges?.baselineUnavailable === true
   useEffect(() => {
     let cancelled = false
@@ -3800,7 +3799,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
           file={selectedRepositoryFile}
           vcsType={repositoryChanges.activeVcsType}
           comparisonRef={repositoryComparisonRef}
-          comparisonLabel={svnRepositoryReview ? 'Working copy' : repositoryComparisonRef === 'chat' ? 'Since this chat began' : undefined}
+          comparisonLabel={repositoryComparisonRef === 'chat' ? 'Since this chat began' : undefined}
           getDiff={getVcsFileDiff}
           onClose={() => setSelectedRepositoryFile(null)}
         />
@@ -3967,7 +3966,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 font-medium" style={{ borderBottom: '1px solid var(--border)', color: 'var(--text)' }}>
                     <div className="flex min-w-0 items-baseline gap-2">
-                      <span>{svnRepositoryReview ? 'Working copy changes' : 'Changes from this chat'}</span>
+                      <span>Changes from this chat</span>
                       {repositoryChanges && !repositoryChanges.error && (
                         <span className="font-normal" style={{ color: 'var(--text-3)' }}>
                           {repositoryChanges.changedFiles.length} changed file{repositoryChanges.changedFiles.length === 1 ? '' : 's'} · +{repositoryChanges.changedFiles.reduce((total, file) => total + file.additions, 0)} / -{repositoryChanges.changedFiles.reduce((total, file) => total + file.deletions, 0)}
@@ -3995,6 +3994,9 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                       <Button type="button" size="sm" variant="secondary" onClick={() => setRepositoryReviewRetry((count) => count + 1)}>Retry</Button>
                     </div>
                   ))}
+                  {repositoryChanges?.warning && !repositoryChanges.error && (
+                    <p role="status" className="px-3 py-2" style={{ color: 'var(--text-2)' }}>{repositoryChanges.warning}</p>
+                  )}
                   {repositoryChanges && (
                     <ChangedFilesTree
                       files={repositoryChanges.changedFiles}

@@ -503,6 +503,13 @@ UAM_TEST(SvnRealChatChangesCountAndOpenTrackedAndNewFiles)
 	UAM_ASSERT(uam::io::WriteTextFile(svn.workspace / "image.bin", std::string("a\0b", 3)));
 	UAM_ASSERT(svn.Svn({"add", "--", "tracked.txt", "at@name.txt@", "image.bin"}));
 	UAM_ASSERT(svn.Svn({"commit", "-m", "baseline"}));
+	// "Changes from this chat" needs the chat's baseline (#310); without one it reports the baseline unavailable rather
+	// than listing the working copy. Record it here, so the edits below are the chat's.
+	svn.app.data_root = svn.temporary.root / "data";
+	svn.chat.id = "svn-real-chat-changes";
+	std::string baseline_error;
+	if (!uam::VcsCommitService().CaptureChatBaseline(svn.app, svn.chat, &baseline_error)) std::fprintf(stderr, "baseline: %s\n", baseline_error.c_str());
+	UAM_ASSERT(baseline_error.empty());
 	UAM_ASSERT(uam::io::WriteTextFile(svn.workspace / "image.bin", std::string("c\0d", 3)));
 	fs::create_directories(svn.workspace / "added");
 	UAM_ASSERT(uam::io::WriteTextFile(svn.workspace / "added" / "f.txt", "x\ny\n"));
@@ -515,6 +522,7 @@ UAM_TEST(SvnRealChatChangesCountAndOpenTrackedAndNewFiles)
 	UAM_ASSERT(uam::io::WriteTextFile(svn.workspace / "newdir" / "inner.txt", "inner\n"));
 
 	const uam::VcsCommitStatus status = uam::VcsCommitService().Status(svn.app, svn.chat, uam::VcsType::Svn, true, "chat");
+	if (!status.error.empty()) std::fprintf(stderr, "status: %s\n", status.error.c_str());
 	UAM_ASSERT(status.error.empty());
 	std::map<std::string, uam::VcsChangedFile> files;
 	for (const uam::VcsChangedFile& file : status.changed_files) files[file.path] = file;
