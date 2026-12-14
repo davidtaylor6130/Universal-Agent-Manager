@@ -118,6 +118,8 @@ export interface Session {
   serviceTierExplicit?: boolean
   approvalMode?: string
   uamAgentId?: string
+  /** Custom ACP agent the chat chose; absent uses the first agent in Settings. */
+  customAcpAgentId?: string
   uamControlEnabled?: boolean
   commandSafetyTier?: 'off' | 'acceptEdits' | 'aiReview' | 'yolo'
   computerUseEnabled?: boolean

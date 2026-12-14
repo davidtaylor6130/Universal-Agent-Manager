@@ -1,4 +1,4 @@
-import { COMPUTER_USE_ENABLED, COPILOT_ENABLED } from '../../config/buildFeatures'
+import { COMPUTER_USE_ENABLED, COPILOT_ENABLED, CUSTOM_ACP_ENABLED } from '../../config/buildFeatures'
 import { isCompanionContext } from '../../ipc/cefBridge'
 // ComposerToolbar: message input toolbar with model/mode pickers and
 // ComposerIcon SVG sprite. Extracted from ChatView.tsx (MO-3).
@@ -8,6 +8,7 @@ import { useAppStore, type AcpBinding, type AcpConfigOption } from '../../store/
 import type { Provider } from '../../types/provider'
 import {
   COPILOT_CLI_PROVIDER_ID,
+  CUSTOM_ACP_PROVIDER_ID,
   GEMINI_CLI_PROVIDER_ID,
   normalizeCliProviderIdAlias,
   CODEX_CLI_PROVIDER_ID,
@@ -29,6 +30,7 @@ import { MEMORY_LEVEL_OPTIONS, type MemoryLevel } from '../../types/memory'
 import { ProviderLogo } from '../shared/ProviderLogo'
 import { ModelPickerContent } from './ModelPickerContent'
 import { CopilotAutoRoutingControl } from './CopilotAutoRoutingControl'
+import { CustomAcpAgentPicker } from './CustomAcpAgentPicker'
 import './composer.css'
 
 export type ComposerIconName = 'editor' | 'folder' | 'git-tree' | 'markdown' | 'plus' | 'send' | 'terminal'
@@ -559,6 +561,7 @@ export function ComposerToolbar({
               </div>
             )}
             {COPILOT_ENABLED && canonicalProviderId === COPILOT_CLI_PROVIDER_ID && acp && <CopilotAutoRoutingControl acp={acp} disabled={modelDisabled} />}
+            {CUSTOM_ACP_ENABLED && canonicalProviderId === CUSTOM_ACP_PROVIDER_ID && <CustomAcpAgentPicker acp={acp} executionHostId={executionHostId} />}
             {variantOptions.map((option) => (
               <div key={option.id} className="uam-cmenu__setting">
                 <span className="truncate">{option.name || option.id}</span>
