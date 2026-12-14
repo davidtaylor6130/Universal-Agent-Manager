@@ -1057,6 +1057,8 @@ export interface VcsCommitStatus {
   baselineUnavailable?: boolean
   /** Git: a merge is in progress until it is committed whole or aborted, even once its conflicts are staged. */
   mergeInProgress?: boolean
+  /** Git: the checkout is not on a branch; `branchOrRevision` is then a commit. */
+  detachedHead?: boolean
   /** Renderer-only: the read was refused because the chat's workspace or host changed while it ran, so the result is stale rather than a failure. */
   contextChanged?: boolean
   /** What the active system offers beyond status, diff and commit, such as `history` and `update`. */

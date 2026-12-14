@@ -374,6 +374,7 @@ namespace
 		json["error"] = status.error;
 		json["baselineUnavailable"] = status.baseline_unavailable;
 		json["mergeInProgress"] = status.merge_in_progress;
+		json["detachedHead"] = status.detached_head;
 		// What the active system offers beyond status, diff and commit, so the panel shows only actions that can run.
 		nlohmann::json capabilities = nlohmann::json::array();
 		if (status.available)

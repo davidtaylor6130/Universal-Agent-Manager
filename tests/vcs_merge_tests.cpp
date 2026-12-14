@@ -83,8 +83,10 @@ UAM_TEST(GitMergeFastForwardAndNoFf)
 	UAM_ASSERT(!uam::VcsCommitService().Merge(fixture.app, fixture.chat, uam::VcsType::Git, "missing").ok);
 	UAM_ASSERT(!uam::VcsCommitService().Merge(fixture.app, fixture.chat, uam::VcsType::Git, "--abort").ok);
 
-	// A detached HEAD has no branch to merge into.
+	UAM_ASSERT(!uam::VcsCommitService().Status(fixture.app, fixture.chat, uam::VcsType::Git).detached_head);
+	// A detached HEAD has no branch to merge into; status says so, so the panel can explain a disabled Merge.
 	UAM_ASSERT(RunGitForTest(fixture.repo, "checkout --detach"));
+	UAM_ASSERT(uam::VcsCommitService().Status(fixture.app, fixture.chat, uam::VcsType::Git).detached_head);
 	const uam::VcsMergeResult detached = uam::VcsCommitService().Merge(fixture.app, fixture.chat, uam::VcsType::Git, "feature");
 	UAM_ASSERT(!detached.ok);
 	UAM_ASSERT(detached.error.find("detached") != std::string::npos);

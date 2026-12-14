@@ -1338,6 +1338,7 @@ namespace uam
 			if (status.branch_or_revision.empty() && OutputCommand(BuildGitCommandInDirectory(workspace, "rev-parse --short HEAD"), &output))
 			{
 				status.branch_or_revision = output;
+				status.detached_head = true;
 			}
 			if (context_only) return;
 			if (OutputCommandRaw(BuildGitCommandInDirectory(workspace, "status --porcelain=v1 -z --untracked-files=all"), &output, &error))
@@ -1905,7 +1906,7 @@ namespace uam
 				                  &status.branch_or_revision) && context_only) status.error = "Could not read the Git branch.";
 				if (context_only) return;
 				if (status.branch_or_revision.empty())
-					RemoteOutput(context, git_root, {"git", "rev-parse", "--short", "HEAD"},
+					status.detached_head = RemoteOutput(context, git_root, {"git", "rev-parse", "--short", "HEAD"},
 					             &status.branch_or_revision);
 
 				if (context_only) return;
