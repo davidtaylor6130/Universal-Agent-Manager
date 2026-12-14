@@ -323,7 +323,7 @@ namespace uam::vcs_adapter
 			std::error_code error;
 			const fs::path executable = uam::paths::PathFromUtf8(adapter.executable);
 			signature += "\n" + uam::paths::Utf8PathString(fs::canonical(executable, error)) + "\n" + std::to_string(fs::file_size(executable, error)) + "\n" +
-			    std::to_string(fs::last_write_time(executable, error).time_since_epoch().count());
+			    std::to_string(static_cast<long long>(fs::last_write_time(executable, error).time_since_epoch().count()));
 			for (const CoveredFile& file : files) signature += "\n" + file.key + "\n" + std::to_string(file.size) + "\n" + std::to_string(file.modified);
 			return signature;
 		}

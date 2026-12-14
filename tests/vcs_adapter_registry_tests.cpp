@@ -197,7 +197,7 @@ UAM_TEST(AdapterSharedFolderRefused)
 
 	// An interpreter in a shared folder with its script in a folder of its own is covered by the interpreter's hash
 	// and the script's folder.
-	const fs::path interpreter = WriteAdapterProgram(home / "bin", "interpreter v1");
+	const fs::path interpreter = WriteAdapterProgram(home, "interpreter v1");
 	const fs::path script_folder = temp.root / "folder-adapter";
 	fs::create_directories(script_folder);
 	std::ofstream(script_folder / "adapter.py") << "print('adapter')\n";
@@ -209,7 +209,7 @@ UAM_TEST(AdapterSharedFolderRefused)
 	UAM_ASSERT(folders.front() == script_folder.lexically_normal());
 	std::string error;
 	const std::string before = uam::vcs_adapter::ComputeFingerprint(registry.adapters.front(), error);
-	WriteAdapterProgram(home / "bin", "interpreter v2");
+	WriteAdapterProgram(home, "interpreter v2");
 	UAM_ASSERT(uam::vcs_adapter::ComputeFingerprint(registry.adapters.front(), error) != before);
 
 	// A native program keeps its own folder covered even when its first argument is a file elsewhere.
