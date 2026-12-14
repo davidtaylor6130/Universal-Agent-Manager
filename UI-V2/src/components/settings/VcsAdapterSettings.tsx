@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react'
-import { Plus, Puzzle, X } from 'lucide-react'
-import { Button, ConfirmDialog, IconButton, Reveal } from '../ui'
+import { Fragment, useEffect, useState, type ReactNode } from 'react'
+import { Plus, Puzzle, TriangleAlert, X } from 'lucide-react'
+import { Button, ConfirmDialog, IconButton, Reveal, Tooltip } from '../ui'
 import { sendToCEF } from '../../ipc/cefBridge'
 import { reportAppFailure, reportAppNotice } from '../../utils/appFailure'
 import { SettingRow, SettingsField, SettingsLoading, SettingsSection, StatusMark } from './SettingsPrimitives'
@@ -30,8 +30,13 @@ export const parseArguments = (text: string) => text === '' ? [] : text.replace(
 
 const emptyDraft: Draft = { name: '', executable: '', argumentsText: '' }
 const field = 'uam-field w-full'
-const mono = { fontFamily: 'var(--font-mono)', fontSize: 'var(--fs-sm)' }
-const commandStyle = { whiteSpace: 'pre-wrap', wordBreak: 'break-all', fontFamily: 'var(--font-mono)', unicodeBidi: 'isolate' } as const
+/** Monospace, wrapping between words and after path separators; only a single over-long token breaks inside itself. */
+const commandStyle = { whiteSpace: 'pre-wrap', overflowWrap: 'break-word', fontFamily: 'var(--font-mono)', fontSize: 'var(--fs-sm)', unicodeBidi: 'isolate', margin: 0 } as const
+
+/** Text with a line-break opportunity after each `/` or `\\`, so a path wraps at its separators rather than mid-name. */
+function pathText(text: string): ReactNode {
+  return text.split(/(?<=[/\\])/).map((part, index) => <Fragment key={index}>{index > 0 && <wbr />}{part}</Fragment>)
+}
 
 function isRegistryView(value: unknown): value is RegistryView {
   const view = value as RegistryView
@@ -109,11 +114,14 @@ export function VcsAdapterSettings() {
         {adapters.map((adapter) => (
           <SettingRow key={adapter.id} icon={<Puzzle size={15} aria-hidden />} title={adapter.name}
             description="Local workspaces only. Read-only."
-            status={adapter.problem || undefined}
+            status={adapter.problem ? <span className="inline-flex items-center gap-1.5"><TriangleAlert size={13} aria-hidden style={{ color: 'var(--warning)', flexShrink: 0 }} />{adapter.problem}</span> : undefined}
             control={<div className="flex items-center gap-2">
               {adapter.allowed
                 ? <StatusMark tone="success" label="Allowed" />
-                : <Button size="sm" variant="secondary" disabled={!adapter.fingerprint} onClick={() => { setError(''); setReviewing(adapter) }}>Review and allow</Button>}
+                : adapter.fingerprint
+                  ? <Button size="sm" variant="secondary" onClick={() => { setError(''); setReviewing(adapter) }}>Review and allow</Button>
+                  // The reason it cannot be allowed is the row's warning line, which the row also links to the button.
+                  : <Tooltip label={adapter.problem || 'This adapter cannot be checked yet.'}><span className="inline-flex"><Button size="sm" variant="secondary" disabled>Review and allow</Button></span></Tooltip>}
               <IconButton size="sm" icon={<X size={14} />} label={`Remove ${adapter.name}`} onClick={() => { setError(''); setRemoving(adapter) }} />
             </div>} />
         ))}
@@ -130,7 +138,7 @@ export function VcsAdapterSettings() {
               onChange={(event) => setDraft({ ...draft, executable: event.currentTarget.value })} />
           </SettingsField>
           <SettingsField label="Arguments" htmlFor="vcs-adapter-arguments" hint="One per line, passed exactly as written.">
-            <textarea id="vcs-adapter-arguments" className={field} rows={3} style={mono} value={draft.argumentsText} spellCheck={false} disabled={busy}
+            <textarea id="vcs-adapter-arguments" className="uam-field uam-field--area w-full font-mono" rows={3} value={draft.argumentsText} spellCheck={false} disabled={busy}
               onChange={(event) => setDraft({ ...draft, argumentsText: event.currentTarget.value })} />
           </SettingsField>
         </div>}
@@ -139,8 +147,11 @@ export function VcsAdapterSettings() {
         confirmDisabled={!reviewing?.fingerprint} onConfirm={() => void allow()} onCancel={() => { if (!busy) setReviewing(null) }}>
         {reviewing && <div className="grid gap-2">
           <p>UAM will run this command for local workspaces that use the adapter.</p>
-          <pre role="group" aria-label="Exact command" dir="ltr" style={commandStyle}>{reviewing.displayCommand}</pre>
-          <p>Any change to the program or to a file in {reviewing.folders.map((folder, index) => <span key={folder}>{index > 0 && ' or '}<code dir="ltr" style={{ unicodeBidi: 'isolate' }}>{folder}</code></span>)} asks again.</p>
+          {/* The program, then one argument per line, exactly as UAM passes them. */}
+          <div role="group" aria-label="Exact command" dir="ltr" style={commandStyle}>
+            {[reviewing.executable, ...reviewing.arguments].map((part, index) => <div key={index} style={index > 0 ? { paddingInlineStart: '1.5em' } : undefined}>{part === '' ? '""' : pathText(part)}</div>)}
+          </div>
+          <p>Any change to the program or to a file in {reviewing.folders.map((folder, index) => <span key={folder}>{index > 0 && ' or '}<code dir="ltr" style={{ ...commandStyle, display: 'inline' }}>{pathText(folder)}</code></span>)} asks again.</p>
         </div>}
       </ConfirmDialog>
       <ConfirmDialog open={Boolean(removing)} settingsOwned title={`Remove ${removing?.name ?? 'adapter'}?`} confirmLabel="Remove" busy={busy} error={error || undefined}

@@ -66,6 +66,9 @@ describe('VCS adapter settings', () => {
     await render()
     expect(document.body.textContent).toContain('No adapters yet.')
     await click(button('Add adapter'))
+    expect(document.getElementById('vcs-adapter-arguments')!.classList.contains('uam-field--area')).toBe(true)
+    await click(button('Cancel'))
+    await click(button('Add adapter'))
     setValue(document.getElementById('vcs-adapter-name') as HTMLInputElement, 'Folder')
     setValue(document.getElementById('vcs-adapter-program') as HTMLInputElement, ' /usr/bin/python3 ')
     setValue(document.getElementById('vcs-adapter-arguments') as HTMLTextAreaElement, '/opt/folder-adapter/adapter.py\n\n--two words\n')
@@ -76,7 +79,10 @@ describe('VCS adapter settings', () => {
 
     await click(button('Review and allow'))
     const dialog = document.querySelector('[role="alertdialog"]')!
-    expect(dialog.querySelector('[aria-label="Exact command"]')!.textContent).toBe('/usr/bin/python3 /opt/folder-adapter/adapter.py')
+    const command = dialog.querySelector('[aria-label="Exact command"]')!
+    // One line per argv element, wrapping only after path separators.
+    expect([...command.children].map((line) => line.textContent)).toEqual(['/usr/bin/python3', '/opt/folder-adapter/adapter.py', '""', '--two words'])
+    expect(command.children[1].querySelectorAll('wbr')).toHaveLength(3)
     expect(dialog.textContent).toContain('/opt/folder-adapter')
     await click(button('Allow'))
     expect(send).toHaveBeenCalledWith({ action: 'approveVcsAdapter', payload: { id: 'adapter-1', fingerprint: 'a'.repeat(64) } })
@@ -105,6 +111,17 @@ describe('VCS adapter settings', () => {
     await click(button('Allow'))
     expect(document.querySelector('[role="alertdialog"]')!.textContent).toContain('Review it again before allowing it.')
     expect(registry[0].allowed).toBe(false)
+  })
+
+  it('shows why an adapter cannot be allowed beside its disabled button', async () => {
+    registry = [adapter({ fingerprint: '', problem: "The adapter's program was not found." })]
+    await render()
+    const allow = button('Review and allow')!
+    expect(allow.disabled).toBe(true)
+    const status = document.body.querySelector('.uam-set-row__status')!
+    expect(status.textContent).toBe("The adapter's program was not found.")
+    expect(status.querySelector('svg')).not.toBeNull()
+    expect(allow.getAttribute('aria-describedby')).toContain(status.id)
   })
 
   it('removes an adapter after confirmation', async () => {
