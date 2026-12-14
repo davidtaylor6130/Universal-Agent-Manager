@@ -1388,7 +1388,7 @@ void UamQueryHandler::HandleMergeVcsBranch(CefRefPtr<CefBrowser> browser, const 
 			                 sources.push_back({{"path", source.path}, {"reintegrate", source.reintegrate}, {"eligible", source.eligible}, {"blocked", source.blocked}});
 		                 nlohmann::json previewed = nlohmann::json::array();
 		                 for (const uam::VcsHistoryPath& row : result.previewed) previewed.push_back({{"action", row.action}, {"path", row.path}});
-		                 return AsyncSuccess(WithOptionalRequestId(nlohmann::json{{"ok", true}, {"conflicts", result.conflicts}, {"conflictedFiles", result.conflicted_files}, {"revision", result.revision}, {"output", result.output},
+		                 return AsyncSuccess(WithOptionalRequestId(nlohmann::json{{"ok", true}, {"conflicts", result.conflicts}, {"conflictedFiles", result.conflicted_files}, {"remainingFiles", result.remaining_files}, {"revision", result.revision}, {"output", result.output},
 		                     {"target", result.target}, {"sources", std::move(sources)}, {"previewed", std::move(previewed)}, {"added", result.added}}, request_id));
 	                 },
 	                 [this, browser, fenced, request_id, stop](AsyncCefResult& result)

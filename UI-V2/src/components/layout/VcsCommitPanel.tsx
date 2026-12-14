@@ -554,14 +554,18 @@ export function VcsCommitPanel() {
     }
     if (target.mode !== 'merge') svnMergesInProgress.delete(target.chatId)
     if (target.mode === 'commit') { draftRevisionRef.current += 1; setTitle(''); setDescription('') }
-    setNoticeTone(result.conflicts || (target.mode === 'abort' && svn && !known) ? 'warning' : 'success')
+    // Git's abort keeps edits that were never staged, so those files are named rather than claiming a full restore.
+    const remaining = target.mode === 'abort' ? result.remainingFiles ?? [] : []
+    setNoticeTone(result.conflicts || remaining.length > 0 || (target.mode === 'abort' && svn && !known) ? 'warning' : 'success')
     setNotice(target.mode === 'abort'
-      ? `Merge aborted. The workspace is back as it was before the merge.${svn && !known ? ' Files the merge added were left as unversioned files, because UAM no longer has the merge\'s list of them.' : ''}`
+      ? remaining.length > 0
+        ? `Merge aborted. Git kept the unstaged edits made during the merge in ${remaining.length} file${remaining.length === 1 ? '' : 's'}; discard them to return to the commit before the merge.`
+        : `Merge aborted. The workspace is back as it was before the merge.${svn && !known ? ' Files the merge added were left as unversioned files, because UAM no longer has the merge\'s list of them.' : ''}`
       : target.mode === 'commit' ? `Merge committed to SVN${result.revision ? ` as r${result.revision}` : ''}.${known?.reintegrate ? ` ${known.source} can now be deleted, or kept for reference; UAM does not delete it.` : ''}`
       : result.conflicts ? `Merging ${target.branch} stopped with conflicts. Resolve them and commit, or abort the merge.`
       : svn ? `Merged ${target.branch} into ${into}. Commit the merge to record it in SVN; nothing has reached the server yet.`
       : `Merged ${target.branch} into ${into}. Nothing was pushed.`)
-    setNoticeLines(result.conflicts ? result.conflictedFiles : [])
+    setNoticeLines(result.conflicts ? result.conflictedFiles : remaining)
     setHistoryEpoch((epoch) => epoch + 1)
     await refresh(selectedVcsType, true)
   }
@@ -852,7 +856,9 @@ export function VcsCommitPanel() {
         onCancel={() => { if (!merge?.busy) { latestMergeRequestRef.current += 1; setMerge(null) } }}
       >
         {merge?.mode === 'abort' ? (
-          <span className="block">Puts the workspace back as it was before the merge. Conflict resolutions made so far are lost.{merge.vcsType === 'svn' ? ' Files the merge added are deleted; nothing else unversioned is touched.' : ''}</span>
+          <span className="block">{merge.vcsType === 'svn'
+            ? 'Puts the working copy back as it was before the merge. Conflict resolutions made so far are lost. Files the merge added are deleted; nothing else unversioned is touched.'
+            : 'Puts the workspace back as it was before the merge. Staged conflict resolutions are lost; Git keeps edits that were never staged, and UAM lists them afterwards.'}</span>
         ) : merge?.mode === 'commit' ? (
           <>
             <span className="block">Commits the whole working copy to the SVN server as one revision, recording the merge. This changes the repository for everyone.</span>

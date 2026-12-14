@@ -923,6 +923,8 @@ export interface CppSettings extends VoiceInputSettings, Partial<VcsStorageSetti
 
   /** Backend supports listing and switching a chat workspace's git branch. Tab stays display-only when absent or false. */
   branchSwitching?: boolean
+  /** Version-control systems whose declaration includes branch switching; the composer greys the tab for any other system. */
+  branchSwitchSystems?: string[]
   /** Backend accepts scopeExecutionHostId on settings saves. Hidden/disabled when absent or false. */
   hostScopedSettings?: boolean
   hostScopedSettingsValues?: Record<string, HostScopedSettingsValues>
@@ -1173,6 +1175,8 @@ export interface VcsMergeResult {
   conflictedFiles: string[]
   /** The merge commit after a clean merge or a committed one; for an SVN preview, the repository revision it pinned. */
   revision: string
+  /** After an abort: tracked files Git kept changed (edits that were never staged), so the workspace is not fully restored. */
+  remainingFiles?: string[]
   output: string
   error: string
   /** SVN sources: the working copy's repository path and what it can merge from. */

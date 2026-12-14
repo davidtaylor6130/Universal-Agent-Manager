@@ -1,6 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type MutableRefObject, type ReactNode } from 'react'
 import { Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, MessageSquare } from 'lucide-react'
-import { Button, IconButton, usePresence } from '../ui'
+import { Button, IconButton, usePresence, FieldError } from '../ui'
 import type { AcpPendingUserInput, AcpUserInputAnswers } from '../../store/useAppStore'
 import { SecretRequestCard } from './SecretRequestCard'
 import './QuestionInput.css'
@@ -269,6 +269,6 @@ function QuestionPanel({ input, drafts, step, onDraft, busy, error, waitIsStale,
             </div>}
             {question.options.length === 0 && <div className="qr-text-answer qr-text-answer--solo">{textInput}</div>}
         </fieldset> : <p>No questions are available.</p>}
-        {error && <p role="alert" className="qr-error">{error}</p>}
+        <FieldError className="qr-error">{error}</FieldError>
     </div>
 }

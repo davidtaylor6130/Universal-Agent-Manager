@@ -524,11 +524,15 @@ These questions remain open and await David's decision before the next slices:
 
 ## Shared dialog migration
 
-**Known gap ([#678](https://github.com/davidtaylor6130/Universal-Agent-Manager/issues/678)).** Modal popups now use the shared [Dialog](ui/primitives.md). The Automation token and schedule editors still use the legacy `.uam-mcp-dialog` panel while their own work is in progress, and the larger New chat, Memory library, Markdown store and remote directory windows keep their own panels on Overlay; they move to Dialog in follow-up work.
+**Known gap ([#678](https://github.com/davidtaylor6130/Universal-Agent-Manager/issues/678)).** Modal popups now use the shared [Dialog](ui/primitives.md). The Automation token and schedule editors still use the legacy `.uam-mcp-dialog` panel while their own work is in progress, and the larger New chat, Memory library, Markdown store and remote directory windows keep their own panels on Overlay; they move to Dialog in follow-up work. Alert boxes and inline error text use Notice and [FieldError](ui/primitives.md) ([#680](https://github.com/davidtaylor6130/Universal-Agent-Manager/issues/680)); the remaining hand-styled alerts are the interface recovery screen (it must render without the themed components), the composer dictation line, chat transcript delivery rows, lines that switch between status and alert, the phone companion's own styles and the excluded Automation and Custom ACP agent settings.
 
 ## VCS isolation behind the interface
 
-**Implementation gap (#519).** Workspace isolation now goes through `VcsProvider` ([VCS boundaries](architecture/vcs-boundaries.md)), and `@branch` reads the chat's active system, so an SVN working copy is referenced by its revision and described to the model as an SVN working copy instead of being refused as "not Git". The composer branch tab is still hidden rather than greyed with a reason when the chat's system or host cannot switch branches. Interim interpretation: that follows in the #519 branch-picker change; Git and SVN isolation behaviour is unchanged.
+**Implementation gap (#519).** Workspace isolation now goes through `VcsProvider` ([VCS boundaries](architecture/vcs-boundaries.md)), and `@branch` reads the chat's active system, so an SVN working copy is referenced by its revision and described to the model as an SVN working copy instead of being refused as "not Git". The composer branch tab is greyed with a reason; see VCS branch tab greyed below. Interim interpretation: Git and SVN isolation behaviour is unchanged.
+
+## VCS branch tab greyed
+
+**Implementation note (#519).** The composer branch tab is greyed with its reason rather than hidden ([workspace actions](chat/composer/workspace-actions.md)). Native sends `branchSwitchSystems`, a per version-control system list (the systems whose declaration includes branch switching), not a per-chat capability; host, isolation and chat-kind reasons are decided per chat in the composer from data it already has, and native validation remains authoritative. Pending: Claude review, David's approval and before/after screenshots.
 
 ## SVN chat baseline
 
