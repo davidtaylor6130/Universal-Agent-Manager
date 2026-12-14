@@ -2,7 +2,7 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useAppStore } from '../../store/useAppStore'
-import { VcsCommitPanel } from './VcsCommitPanel'
+import { VcsCommitPanel, svnMergedRange } from './VcsCommitPanel'
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
@@ -314,7 +314,7 @@ describe('SVN merge', () => {
       if (request.preview) return { ...ok, revision: '42', previewed: [{ action: 'U', path: 'a.txt' }, { action: 'A', path: 'n.txt' }] }
       if (request.commit) { merged = false; return { ...ok, revision: '43' } }
       merged = true
-      return { ...ok, revision: '42', added: ['n.txt'] }
+      return { ...ok, revision: '42', added: ['n.txt'], output: "--- Merging r3 through r5 into '.':\nU    a.txt\n--- Merging r7 into '.':\nA    n.txt" }
     })
     useAppStore.setState({ getVcsCommitStatus: vi.fn(async () => svnStatus(merged ? [{ path: '.', status: ' M' }, { path: 'a.txt', status: 'M' }] : [], merged)) as never, mergeVcsBranch: merge as never })
     await act(async () => root.render(<VcsCommitPanel />))
@@ -335,12 +335,12 @@ describe('SVN merge', () => {
     expect(merge).toHaveBeenCalledWith('chat-a', 'svn', { branch: '/trunk', revision: '42' })
     expect(host.querySelector('[role="status"]')?.textContent).toContain('nothing has reached the server yet')
     // The merge commit's message is offered, and committing it is confirmed as a commit to the server.
-    expect(host.querySelector<HTMLInputElement>('[aria-label="Commit summary"]')!.value).toBe('Merge ^/trunk into ^/branches/feature')
+    expect(host.querySelector<HTMLInputElement>('[aria-label="Commit summary"]')!.value).toBe('Merge ^/trunk r3:r7 into ^/branches/feature')
     await act(async () => button('Commit merge')!.click())
     expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain('Commit the merge to SVN?')
     expect(merge).not.toHaveBeenCalledWith('chat-a', 'svn', expect.objectContaining({ commit: true }))
     await act(async () => dialogButton('Commit to SVN')!.click())
-    expect(merge).toHaveBeenCalledWith('chat-a', 'svn', { commit: true, message: 'Merge ^/trunk into ^/branches/feature' })
+    expect(merge).toHaveBeenCalledWith('chat-a', 'svn', { commit: true, message: 'Merge ^/trunk r3:r7 into ^/branches/feature' })
     expect(host.querySelector('[role="status"]')?.textContent).toContain('Merge committed to SVN as r43.')
   })
 
@@ -363,5 +363,13 @@ describe('SVN merge', () => {
     await act(async () => dialogButton('Abort merge')!.click())
     expect(merge).toHaveBeenLastCalledWith('chat-a', 'svn', { abort: true, added: ['n.txt', 'd'] })
     expect(host.querySelector('[role="status"]')?.textContent).toContain('Merge aborted.')
+  })
+})
+
+describe('svnMergedRange', () => {
+  it('reads the revisions svn merge reports', () => {
+    expect(svnMergedRange("--- Merging r3 through r5 into '.':\nU    a.txt")).toBe('r3:r5')
+    expect(svnMergedRange("--- Merging r9 into '.':")).toBe('r9')
+    expect(svnMergedRange("--- Merging differences between repository URLs into '.':")).toBe('')
   })
 })

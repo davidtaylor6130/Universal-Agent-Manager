@@ -456,6 +456,38 @@ UAM_TEST(SvnMergeRefusesMixedRevisionsAndLocalChanges)
 	UAM_ASSERT(fixture.Status(fixture.branch).empty());
 }
 
+UAM_TEST(SvnMergeAbortAndCommitNeedAMergeAndStatusCatchesMissingItems)
+{
+	if (!RealSvnAvailable()) return;
+	SvnMergeRepo fixture;
+	using Kind = uam::VcsMergeRequest::Kind;
+	// Abort reverts every local change, so without a merge waiting it is refused and the person's edit stays.
+	UAM_ASSERT(FileWrite(fixture.branch / "a.txt", "my edit\n"));
+	const uam::VcsMergeResult no_merge = fixture.Run(Kind::Abort);
+	UAM_ASSERT(!no_merge.ok);
+	UAM_ASSERT_EQ(FileText(fixture.branch / "a.txt"), std::string("my edit\n"));
+	SvnOk(fixture.branch, {"revert", "--non-interactive", "--", "a.txt"});
+
+	// Another property change on the root is not a merge: neither Commit merge nor Abort merge takes it.
+	SvnOk(fixture.branch, {"propset", "--non-interactive", "custom", "value", "."});
+	UAM_ASSERT(!fixture.Run(Kind::Commit, {}, {}, {}, "not a merge").ok);
+	UAM_ASSERT(!fixture.Run(Kind::Abort).ok);
+	UAM_ASSERT(!uam::VcsCommitService().Status(fixture.app, fixture.chat, uam::VcsType::Svn).merge_in_progress);
+	SvnOk(fixture.branch, {"revert", "--non-interactive", "--", "."});
+
+	// A missing versioned file leaves svnversion clean; status catches it before anything merges.
+	fs::remove(fixture.branch / "a.txt");
+	const uam::VcsMergeResult missing = fixture.Run(Kind::Preview, "/trunk");
+	UAM_ASSERT(!missing.ok);
+	UAM_ASSERT(missing.error.find("missing") != std::string::npos);
+	SvnOk(fixture.branch, {"revert", "--non-interactive", "--", "a.txt"});
+
+	// Only the requested path is checked: one that is neither the origin nor a branch of this line is refused.
+	UAM_ASSERT(!fixture.Run(Kind::Preview, "/branches/feature").ok);
+	UAM_ASSERT(!fixture.Run(Kind::Preview, "/trunk/d").ok);
+	UAM_ASSERT(fixture.Run(Kind::Preview, "/trunk").ok);
+}
+
 UAM_TEST(SvnMergeAbortRestoresWorkingCopy)
 {
 	if (!RealSvnAvailable()) return;

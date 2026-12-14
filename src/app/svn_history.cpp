@@ -8,6 +8,7 @@
 #include <charconv>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <system_error>
 
 namespace uam::svn_history
@@ -918,21 +919,53 @@ namespace uam::svn_history
 			return true;
 		}
 
-		/// The sync source (the origin) and, for a main line, the reintegrate sources: branches copied from it.
-		std::vector<VcsMergeSource> ListSources(const VcsCommandRunner& svn, const MergeTarget& target, std::string& error)
+		/// A branch copied from this main line, with whether it can be brought back now; nothing when it was not copied from it.
+		std::optional<VcsMergeSource> ReintegrateSource(const VcsCommandRunner& svn, const MergeTarget& target, const std::string& branch)
+		{
+			OriginPoint copied;
+			bool moved = false;
+			std::string copy_error;
+			if (!FindCopy(svn, HeadTarget(branch), {"0:HEAD"}, branch, copied, moved, copy_error) || copied.origin_path != target.copy.path) return std::nullopt;
+			VcsMergeSource reintegrate;
+			reintegrate.path = branch;
+			reintegrate.reintegrate = true;
+			std::size_t behind = 0;
+			if (!EligibleCount(svn, HeadTarget(target.copy.path), HeadTarget(branch), behind) || !EligibleCount(svn, HeadTarget(branch), ".", reintegrate.eligible))
+				reintegrate.blocked = std::string(kNoMergeTracking);
+			else if (behind > 0)
+				reintegrate.blocked = "Catch " + branch + " up from " + target.copy.path + " first: it has " + std::to_string(behind) + " revision" + (behind == 1 ? "" : "s") + " left to merge.";
+			else if (reintegrate.eligible == 0) reintegrate.blocked = "Nothing left to merge from " + branch + ".";
+			return reintegrate;
+		}
+
+		/// The sync source (the origin) and, for a main line, the reintegrate sources: branches copied from it. With `only`,
+		/// just that path is read, so a Preview or Merge does not rebuild the whole list.
+		std::vector<VcsMergeSource> ListSources(const VcsCommandRunner& svn, const MergeTarget& target, std::string& error, const std::string& only = {})
 		{
 			std::vector<VcsMergeSource> sources;
-			OriginPoint point;
-			if (!FindOrigin(svn, target.copy, point, error)) return sources;
-			if (!point.origin_path.empty())
+			const std::string branches_prefix = target.branches_path + "/";
+			const bool only_branch = !only.empty() && target.main_line && !target.branches_path.empty() && only.starts_with(branches_prefix) &&
+			    only.size() > branches_prefix.size() && only.find('/', branches_prefix.size()) == std::string::npos;
+			if (!only_branch)
 			{
-				VcsMergeSource sync;
-				sync.path = point.origin_path;
-				if (!EligibleCount(svn, HeadTarget(point.origin_path), ".", sync.eligible)) sync.blocked = std::string(kNoMergeTracking);
-				else if (sync.eligible == 0) sync.blocked = "Nothing left to merge from " + point.origin_path + ".";
-				sources.push_back(std::move(sync));
+				OriginPoint point;
+				if (!FindOrigin(svn, target.copy, point, error)) return sources;
+				if (!point.origin_path.empty() && (only.empty() || only == point.origin_path))
+				{
+					VcsMergeSource sync;
+					sync.path = point.origin_path;
+					if (!EligibleCount(svn, HeadTarget(point.origin_path), ".", sync.eligible)) sync.blocked = std::string(kNoMergeTracking);
+					else if (sync.eligible == 0) sync.blocked = "Nothing left to merge from " + point.origin_path + ".";
+					sources.push_back(std::move(sync));
+				}
+				if (!only.empty()) return sources;
 			}
 			if (!target.main_line || target.branches_path.empty()) return sources;
+			if (only_branch)
+			{
+				if (std::optional<VcsMergeSource> source = ReintegrateSource(svn, target, only)) sources.push_back(std::move(*source));
+				return sources;
+			}
 			const ProcessExecutionResult listed = svn({"list", "--xml", "--non-interactive", "--", HeadTarget(target.branches_path)}, kReadTimeoutMs);
 			if (!Succeeded(listed)) return sources; // No branches folder yet: nothing to reintegrate.
 			std::size_t seen = 0;
@@ -946,21 +979,7 @@ namespace uam::svn_history
 				const std::string name = ElementText(entry, "name");
 				if (name.empty() || name.find('/') != std::string::npos) continue;
 				++seen;
-				const std::string branch = target.branches_path + "/" + name;
-				OriginPoint copied;
-				bool moved = false;
-				std::string copy_error;
-				if (!FindCopy(svn, HeadTarget(branch), {"0:HEAD"}, branch, copied, moved, copy_error) || copied.origin_path != target.copy.path) continue;
-				VcsMergeSource reintegrate;
-				reintegrate.path = branch;
-				reintegrate.reintegrate = true;
-				std::size_t behind = 0;
-				if (!EligibleCount(svn, HeadTarget(target.copy.path), HeadTarget(branch), behind) || !EligibleCount(svn, HeadTarget(branch), ".", reintegrate.eligible))
-					reintegrate.blocked = std::string(kNoMergeTracking);
-				else if (behind > 0)
-					reintegrate.blocked = "Catch " + branch + " up from " + target.copy.path + " first: it has " + std::to_string(behind) + " revision" + (behind == 1 ? "" : "s") + " left to merge.";
-				else if (reintegrate.eligible == 0) reintegrate.blocked = "Nothing left to merge from " + branch + ".";
-				sources.push_back(std::move(reintegrate));
+				if (std::optional<VcsMergeSource> source = ReintegrateSource(svn, target, branches_prefix + name)) sources.push_back(std::move(*source));
 			}
 			return sources;
 		}
@@ -982,6 +1001,19 @@ namespace uam::svn_history
 			if (!Succeeded(version)) { error = "svnversion, which comes with svn, is needed to check the working copy before merging."; return false; }
 			const std::string text = uam::strings::Trim(version.output);
 			if (text.find(':') != std::string::npos) { error = "This working copy has items at different revisions (r" + text.substr(0, text.find_first_not_of("0123456789:")) + "). Update it, then merge."; return false; }
+			// svnversion misses missing items, working-copy locks and tree conflicts; status shows them. Only unversioned files may remain.
+			const ProcessExecutionResult status = svn({"status", "--non-interactive", "--ignore-externals", "--", "."}, kReadTimeoutMs);
+			if (!Succeeded(status)) { error = Failure(status, "SVN could not read this working copy.", "status"); return false; }
+			for (const VcsChangedFile& file : ParseSvnStatusOutput(status.output))
+			{
+				// Unversioned files may stay; an external's own folder (`X`) is not a change of this working copy.
+				if (file.status == "?" || file.status == "X") continue;
+				if (IsConflicted(file)) { error = "Resolve the conflicts in this working copy before merging."; return false; }
+				if (file.status.starts_with('!')) { error = "'" + file.path + "' is missing from this working copy. Restore or delete it with svn before merging."; return false; }
+				if (file.status.size() > 2 && file.status[2] == 'L') { error = "This working copy is locked by an interrupted svn command. Run svn cleanup, then merge."; return false; }
+				error = "Commit or revert the local changes before merging.";
+				return false;
+			}
 			if (text.find('M') != std::string::npos) { error = "Commit or revert the local changes before merging."; return false; }
 			if (text.find('S') != std::string::npos) { error = "Part of this working copy is switched to another path. Switch it back before merging."; return false; }
 			if (text.find('P') != std::string::npos) { error = "This working copy is sparse (not fully checked out). Merge in a full checkout."; return false; }
@@ -1014,7 +1046,8 @@ namespace uam::svn_history
 		{
 			MergeTarget target;
 			if (!ReadMergeTarget(svn, request, target, result.error)) return false;
-			const std::vector<VcsMergeSource> sources = ListSources(svn, target, result.error);
+			if (request.branch.empty()) { result.error = "Choose what to merge."; return false; }
+			const std::vector<VcsMergeSource> sources = ListSources(svn, target, result.error, request.branch);
 			if (!result.error.empty()) return false;
 			const auto found = std::ranges::find_if(sources, [&](const VcsMergeSource& source) { return source.path == request.branch; });
 			if (found == sources.end()) { result.error = "Choose this working copy's origin, or a branch copied from this main line, to merge."; return false; }
@@ -1022,6 +1055,22 @@ namespace uam::svn_history
 			result.target = target.copy.path;
 			return CheckMergeable(svn, result.error);
 		}
+
+		/// An uncommitted merge always changes `svn:mergeinfo` on the working copy's root; any other root property does not count.
+		bool MergePending(const VcsCommandRunner& svn, const std::vector<VcsChangedFile>& files)
+		{
+			if (std::ranges::none_of(files, [](const VcsChangedFile& file) { return file.path == "." && file.status.size() > 1 && file.status[1] == 'M'; })) return false;
+			const ProcessExecutionResult diff = svn({"diff", "--internal-diff", "--properties-only", "--depth", "empty", "--non-interactive", "--", "."}, kReadTimeoutMs);
+			return Succeeded(diff) && diff.output.find("svn:mergeinfo") != std::string::npos;
+		}
+
+		/// The process never reported an exit (an SSH host whose connection dropped): svn may or may not have finished.
+		bool OutcomeUnknown(const ProcessExecutionResult& result)
+		{
+			return !result.ok && !result.canceled && !result.timed_out && result.exit_code == -1;
+		}
+
+		constexpr std::string_view kMergeOutcomeUnknown = "The connection was lost while svn was working, so whether this step finished is unknown. Refresh to see the working copy's state; a locked working copy needs svn cleanup.";
 
 		bool ParseRevisionText(std::string_view text, std::string& out)
 		{
@@ -1071,6 +1120,7 @@ namespace uam::svn_history
 			if (std::stoll(latest) > std::stoll(pinned)) { result.error = request.branch + " changed since the preview. Preview again to see what would merge now."; return result; }
 			const ProcessExecutionResult merged = svn({"merge", "--non-interactive", "--accept", "postpone", "--", RepositoryTarget(request.branch, pinned), "."}, kUpdateTimeoutMs);
 			result.output = uam::strings::Trim(merged.output);
+			if (OutcomeUnknown(merged)) { result.error = std::string(kMergeOutcomeUnknown); return result; }
 			if (merged.canceled || merged.timed_out) { result.error = std::string(kMergeInterrupted); return result; }
 			if (!Succeeded(merged)) { result.error = Failure(merged, "SVN could not merge.", "merge"); return result; }
 			for (const VcsHistoryPath& row : MergeRows(merged.output))
@@ -1089,7 +1139,8 @@ namespace uam::svn_history
 			const ProcessExecutionResult status = svn({"status", "--non-interactive", "--", "."}, kReadTimeoutMs);
 			if (!Succeeded(status)) { result.error = Failure(status, "SVN could not read this working copy.", "status"); return result; }
 			const std::vector<VcsChangedFile> files = ParseSvnStatusOutput(status.output);
-			if (std::ranges::none_of(files, [](const VcsChangedFile& file) { return file.status != "?"; })) { result.error = "There is no merge to abort."; return result; }
+			// Abort reverts every local change, so it runs only where a merge is waiting; never as a general revert.
+			if (!MergePending(svn, files)) { result.error = "There is no merge to abort in this working copy."; return result; }
 			// Only paths the merge itself reported adding, still scheduled for addition, are deleted; parents before children.
 			std::vector<std::string> added;
 			for (const std::string& path : request.added)
@@ -1107,6 +1158,7 @@ namespace uam::svn_history
 			}
 			const ProcessExecutionResult reverted = svn({"revert", "--depth", "infinity", "--non-interactive", "--", "."}, kUpdateTimeoutMs);
 			result.output = uam::strings::Trim(reverted.output);
+			if (OutcomeUnknown(reverted)) { result.error = std::string(kMergeOutcomeUnknown); return result; }
 			if (reverted.canceled || reverted.timed_out) { result.error = std::string(kMergeInterrupted); return result; }
 			if (!Succeeded(reverted)) { result.error = Failure(reverted, "SVN could not revert the merge.", "revert"); return result; }
 			result.added = std::move(added);
@@ -1121,11 +1173,10 @@ namespace uam::svn_history
 			if (!Succeeded(status)) { result.error = Failure(status, "SVN could not read this working copy.", "status"); return result; }
 			const std::vector<VcsChangedFile> files = ParseSvnStatusOutput(status.output);
 			if (std::ranges::any_of(files, [](const VcsChangedFile& file) { return IsConflicted(file); })) { result.error = "Resolve every conflict before committing the merge."; return result; }
-			const bool root_property = std::ranges::any_of(files, [](const VcsChangedFile& file) { return file.path == "." && file.status.size() > 1 && file.status[1] == 'M'; });
-			if (!root_property) { result.error = "No merge is waiting to be committed in this working copy."; return result; }
+			if (!MergePending(svn, files)) { result.error = "No merge is waiting to be committed in this working copy."; return result; }
 			const ProcessExecutionResult committed = svn({"commit", "--non-interactive", "--force-log", "-m", message, "--", "."}, kUpdateTimeoutMs);
 			result.output = uam::strings::Trim(committed.output);
-			if (committed.canceled || committed.timed_out) { result.error = "The commit was stopped before svn confirmed it. Refresh, and check the repository's log before committing again."; return result; }
+			if (OutcomeUnknown(committed) || committed.canceled || committed.timed_out) { result.error = "The commit was stopped before svn confirmed it. Refresh, and check the repository's log before committing again."; return result; }
 			if (!Succeeded(committed)) { result.error = Failure(committed, "SVN did not commit the merge.", "commit"); return result; }
 			const std::size_t at = result.output.rfind("Committed revision ");
 			if (at != std::string::npos) (void)ParseRevisionText(std::string_view(result.output).substr(at + 19, result.output.find('.', at + 19) - at - 19), result.revision);

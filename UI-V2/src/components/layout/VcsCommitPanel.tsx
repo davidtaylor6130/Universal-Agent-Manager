@@ -68,7 +68,15 @@ type MergeDialog = {
 
 /** SVN: the paths each chat's last merge added (Abort merge deletes only these) and its default commit message. Kept per chat
  * for this app run; after a restart Abort merge still reverts but leaves the added files as unversioned files. */
-const svnMergesInProgress = new Map<string, { added: string[]; message: string }>()
+const svnMergesInProgress = new Map<string, { added: string[]; message: string; reintegrate: boolean; source: string }>()
+
+/** The revision range an `svn merge` reports (`--- Merging r3 through r5 into '.':`), as `r3:r5`; empty when it names none. */
+export function svnMergedRange(output: string): string {
+  const numbers = [...output.matchAll(/^--- Merging r(\d+)(?: through r(\d+))? into/gm)].flatMap((match) => [Number(match[1]), Number(match[2] ?? match[1])])
+  if (numbers.length === 0) return ''
+  const low = Math.min(...numbers), high = Math.max(...numbers)
+  return low === high ? `r${low}` : `r${low}:r${high}`
+}
 
 function svnSourceLabel(source: VcsMergeSource): string {
   const count = `${source.eligible} revision${source.eligible === 1 ? '' : 's'}`
@@ -522,8 +530,9 @@ export function VcsCommitPanel() {
     const into = svn ? target.target || 'this working copy' : currentBranch || 'the current branch'
     if (target.mode === 'merge' && svn) {
       const source = target.sources?.find((candidate) => candidate.path === target.branch)
-      const message = `${source?.reintegrate ? 'Reintegrate' : 'Merge'} ^${target.branch} into ^${target.target ?? ''}`.trim()
-      svnMergesInProgress.set(target.chatId, { added: result.added ?? [], message })
+      const range = svnMergedRange(result.output)
+      const message = `${source?.reintegrate ? 'Reintegrate' : 'Merge'} ^${target.branch}${range ? ` ${range}` : ''} into ^${target.target ?? ''}`.trim()
+      svnMergesInProgress.set(target.chatId, { added: result.added ?? [], message, reintegrate: Boolean(source?.reintegrate), source: target.branch })
       // The merge commit needs a message; offer the usual one, which the person can edit.
       if (!title.trim()) { draftRevisionRef.current += 1; setTitle(message) }
     }
@@ -532,7 +541,7 @@ export function VcsCommitPanel() {
     setNoticeTone(result.conflicts || (target.mode === 'abort' && svn && !known) ? 'warning' : 'success')
     setNotice(target.mode === 'abort'
       ? `Merge aborted. The workspace is back as it was before the merge.${svn && !known ? ' Files the merge added were left as unversioned files, because UAM no longer has the merge\'s list of them.' : ''}`
-      : target.mode === 'commit' ? `Merge committed to SVN${result.revision ? ` as r${result.revision}` : ''}.`
+      : target.mode === 'commit' ? `Merge committed to SVN${result.revision ? ` as r${result.revision}` : ''}.${known?.reintegrate ? ` ${known.source} can now be deleted, or kept for reference; UAM does not delete it.` : ''}`
       : result.conflicts ? `Merging ${target.branch} stopped with conflicts. Resolve them and commit, or abort the merge.`
       : svn ? `Merged ${target.branch} into ${into}. Commit the merge to record it in SVN; nothing has reached the server yet.`
       : `Merged ${target.branch} into ${into}. Nothing was pushed.`)
