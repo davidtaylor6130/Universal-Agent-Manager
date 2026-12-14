@@ -326,7 +326,7 @@ namespace
 
 		for (const std::string& deleted_chat_id : deleted_chat_ids)
 		{
-			uam::CancelChatRepositoryBaseline(app, deleted_chat_id);
+			uam::DeleteChatRepositoryBaseline(app, deleted_chat_id);
 			app.resolved_native_sessions_by_chat_id.erase(deleted_chat_id);
 			app.chats_with_unseen_updates.erase(deleted_chat_id);
 			app.collapsed_branch_chat_ids.erase(deleted_chat_id);

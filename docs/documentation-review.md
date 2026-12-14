@@ -533,3 +533,13 @@ These questions remain open and await David's decision before the next slices:
 ## VCS branch tab greyed
 
 **Implementation note (#519).** The composer branch tab is greyed with its reason rather than hidden ([workspace actions](chat/composer/workspace-actions.md)). Native sends `branchSwitchSystems`, a per version-control system list (the systems whose declaration includes branch switching), not a per-chat capability; host, isolation and chat-kind reasons are decided per chat in the composer from data it already has, and native validation remains authoritative. Pending: Claude review, David's approval and before/after screenshots.
+
+## SVN chat baseline
+
+Issue #310's SVN part: a plain local SVN working copy now records a chat baseline ([change review](changes/changes.md)). These limits are interim interpretations, pinned by `tests/svn_chat_baseline_tests.cpp`, and await David's confirmation:
+
+- **Limits.** The Git baseline has no size limit; the SVN one copies files. An unversioned folder over 1,000 files or 16 MB at chat start is skipped on its own and named in the summary. More than 5,000 files or 64 MB in total, or a capture over 10 seconds, saves an incomplete record that reports the chat's changes as unavailable, so the launch is never held longer.
+- **Ignores inside unversioned folders.** svn does not list inside an unversioned folder, so UAM applies the svn config's `global-ignores` (svn's default list when none is set) and the workspace's inherited `svn:global-ignores` itself. A system-wide config on Windows and `--config-dir` are not read.
+- **Update during a chat.** Files clean at chat start stay exact after `svn update`. A versioned file already edited at chat start cannot be told apart from incoming revisions, so a change to the revisions of the working copy or any external, or to its URL (an update, a commit from the chat or a switch), then reports the baseline as stale.
+- **Failed capture.** A capture failure other than cancellation leaves the chat runnable with its baseline unavailable, where a failed Git capture blocks the launch until Retry.
+- **Chats without a baseline.** Chats started before this change, and SVN working copies on SSH hosts, report the baseline as unavailable, where they previously listed the whole working copy. Pending David's confirmation at the live pass.

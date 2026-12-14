@@ -87,7 +87,8 @@ namespace uam::cef
 	{
 		if (request.action != "getVcsCommitStatus" && request.action != "getVcsFileDiff") return false;
 		const nlohmann::json& payload = request.payload;
-		if (!payload.is_object() || !payload.contains("chatId") || !payload["chatId"].is_string() || payload["chatId"].get_ref<const std::string&>().empty() || !payload.contains("comparisonRef") || payload["comparisonRef"] != "chat" || payload.value("vcsType", nlohmann::json("git")) != "git") return false;
+		if (!payload.is_object() || !payload.contains("chatId") || !payload["chatId"].is_string() || payload["chatId"].get_ref<const std::string&>().empty() || !payload.contains("comparisonRef") || payload["comparisonRef"] != "chat") return false;
+		if (const nlohmann::json vcs_type = payload.value("vcsType", nlohmann::json("git")); vcs_type != "git" && vcs_type != "svn") return false;
 		if (request.action == "getVcsCommitStatus") return true;
 		if (!payload.contains("path") || !payload["path"].is_string()) return false;
 		const std::string& path = payload["path"].get_ref<const std::string&>();
