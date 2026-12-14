@@ -35,3 +35,13 @@ if(Python3_Interpreter_FOUND)
 elseif("$ENV{UAM_REQUIRE_SVN}" STREQUAL "1")
   message(FATAL_ERROR "UAM_REQUIRE_SVN=1 needs Python 3 to run the SVN branch integration test.")
 endif()
+# SVN through a Git mirror that UAM owns (#521): real svn and git against disposable file:// repositories. The real-SVN
+# cases are POSIX only for now (Windows is a later slice) and report Skipped (77) without svn, svnadmin, svnlook or git,
+# or fail under UAM_REQUIRE_SVN=1.
+add_executable(uam_svn_git_mirror_tests ../svn_git_mirror_tests.cpp ../../src/app/svn_git_mirror_service.cpp)
+target_include_directories(uam_svn_git_mirror_tests PRIVATE ../../src)
+target_compile_features(uam_svn_git_mirror_tests PRIVATE cxx_std_20)
+target_compile_definitions(uam_svn_git_mirror_tests PRIVATE ${_uam_svn_branch_definitions})
+target_link_libraries(uam_svn_git_mirror_tests PRIVATE nlohmann_json::nlohmann_json)
+add_test(NAME uam_svn_git_mirror COMMAND uam_svn_git_mirror_tests)
+set_tests_properties(uam_svn_git_mirror PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)

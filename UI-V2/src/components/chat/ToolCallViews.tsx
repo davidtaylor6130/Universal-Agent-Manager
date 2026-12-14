@@ -1,21 +1,19 @@
-import { createPortal } from 'react-dom'
 // Tool call inline rows, permission cards, user-input cards, tool modal, and
 // the MessageFrame wrapper. Extracted from ChatView.tsx (MO-3).
 
 import { ReactNode, useCallback, useEffect, useId, useRef, useState } from 'react'
 import { ConversationTurn, type ConversationDelivery } from './ConversationTurn'
 import { useSubAgentDisclosure } from './ConversationWork'
-import { useToolQuestionDialog } from './useToolQuestionDialog'
 import './ToolDetails.css'
 import './SubagentDisclosure.css'
-import { ChevronLeft, ChevronRight, User, Pencil, RotateCcw, Wrench, X } from 'lucide-react'
+import { ChevronLeft, ChevronRight, User, Pencil, RotateCcw, Wrench } from 'lucide-react'
 import type {
   AcpPendingPermission,
   AcpPermissionOption,
   AcpToolCall,
 } from '../../store/useAppStore'
 import type { Message } from '../../types/message'
-import { Button, Chip, EXIT_MS, IconButton, Overlay, RowButton, Tab, Tabs, Tooltip, motionAllowed, usePresence } from '../ui'
+import { Button, Chip, Dialog, EXIT_MS, IconButton, RowButton, Tab, Tabs, Tooltip, motionAllowed, usePresence } from '../ui'
 import { isCefContext, sendToCEF } from '../../ipc/cefBridge'
 import { formatReadableToolOutput, redactSecretRequestTool } from './toolOutputFormat'
 import {
@@ -455,7 +453,6 @@ function ToolCallDetails({
     setClosing(true)
     closeTimerRef.current = window.setTimeout(close, EXIT_MS)
   }, [close])
-  const dialogRef = useToolQuestionDialog(requestClose)
   const outputRef = useRef<HTMLPreElement>(null)
   const id = useId()
   const tabs = transcriptChatId ? ['Output', 'Details', 'Transcript'] : ['Output', 'Details']
@@ -586,19 +583,14 @@ function ToolCallDetails({
       : response.error || 'Failed to resume the interrupted run.')
   }
 
-  // ui: own portal kept — the tool details window sizes itself (820px wide, fixed height); the shared Overlay's flex wrapper shrinks it.
-  return createPortal(
-    <div className="tool-details-backdrop" data-state={closing ? 'closed' : 'open'} style={accentColor ? { '--accent': accentColor } as React.CSSProperties : undefined}
-      onMouseDown={event => { if (event.target === event.currentTarget) requestClose() }}>
-      <section ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby={`${id}-title`} tabIndex={-1} className="uam-tool-modal tool-details-dialog">
-        <header className="tool-details-header">
-          <span className="tool-details-icon"><ToolStatusIcon status={tool.status} /></span>
-          <Tooltip label={[toolDisplayTitle(tool), tool.isSubAgent && tool.subAgentTitle ? `Sub-agent: ${tool.subAgentTitle}` : ''].filter(Boolean).join(' · ')}>
-            <h2 id={`${id}-title`}>{toolDisplayTitle(tool)}</h2>
-          </Tooltip>
-          <CopyTextButton text={toolCopyText} label="Copy loaded output" title="Copy loaded output" />
-          <IconButton size="sm" icon={<X size={17} aria-hidden />} label="Close tool details" onClick={requestClose} />
-        </header>
+  return (
+    <Dialog open={!closing} size="xl" zIndex={1000} flush className="uam-tool-modal uam-tool-details" style={accentColor ? { '--accent': accentColor } as React.CSSProperties : undefined}
+      onClose={requestClose} closeLabel="Close tool details"
+      icon={<span className="tool-details-icon"><ToolStatusIcon status={tool.status} /></span>}
+      title={<Tooltip label={[toolDisplayTitle(tool), tool.isSubAgent && tool.subAgentTitle ? `Sub-agent: ${tool.subAgentTitle}` : ''].filter(Boolean).join(' · ')}>
+        <span className="tool-details-title">{toolDisplayTitle(tool)}</span>
+      </Tooltip>}
+      headerActions={<CopyTextButton text={toolCopyText} label="Copy loaded output" title="Copy loaded output" />}>
         <Tabs value={activeTab} onChange={setTab} aria-label="Tool information" className="tool-details-tabs">
           {tabs.map(name => <Tab key={name} value={name} id={`${id}-${name}-tab`} aria-controls={`${id}-panel`}>{name}</Tab>)}
         </Tabs>
@@ -695,10 +687,7 @@ function ToolCallDetails({
           )}
           </div>}
         </div>
-      </section>
-    </div>,
-    document.body,
-  
+    </Dialog>
   )
 }
 

@@ -87,7 +87,7 @@ import {
   SUPPORTED_CLI_PROVIDER_IDS,
   providerCapabilities,
 } from '../../utils/providerMetadata'
-import { SSH_ENABLED } from '../../config/buildFeatures'
+import { CUSTOM_ACP_ENABLED, SSH_ENABLED } from '../../config/buildFeatures'
 
 // ---------------------------------------------------------------------------
 // Memory settings constants (re-exported so useAppStore.ts and slices can use them)
@@ -1323,6 +1323,7 @@ export function sanitizeCppChat(value: unknown): CppChat | null {
     serviceTierExplicit: booleanOr(value.serviceTierExplicit, normalizeCodexServiceTier(value.serviceTier) !== ''),
     approvalMode: normalizeAgentMode(value.approvalMode),
     uamAgentId: stringOr(value.uamAgentId).trim() || 'build',
+    ...(CUSTOM_ACP_ENABLED && isString(value.customAcpAgentId) && value.customAcpAgentId.trim() ? { customAcpAgentId: value.customAcpAgentId.trim() } : {}),
     uamControlEnabled: booleanOr(value.uamControlEnabled),
     commandSafetyTier: normalizeCommandSafetyTier(
       isString(value.commandSafetyTier)

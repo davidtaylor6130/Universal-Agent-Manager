@@ -78,6 +78,8 @@ namespace uam
 		std::uint64_t admission_generation = 0;
 		// OpenCode history is listed by running its CLI, so a host where OpenCode is turned off is not asked.
 		bool open_code_enabled = true;
+		/// Histories UAM holds or was told to leave out; the scan worker sets it and does not read them again.
+		std::shared_ptr<const std::unordered_set<std::string>> known_native_keys;
 	};
 
 	struct StartupNativeImportScanRequest
@@ -90,6 +92,11 @@ namespace uam
 		std::optional<std::size_t> open_code_remaining;
 		std::string open_code_list_fingerprint;
 		std::vector<StartupNativeImportRemoteScope> remote_scopes;
+		/// Saved chats' import keys and the data root, made on the scan worker from the planning snapshot. The worker adds
+		/// the deletion and decline records and sets known_native_keys, so a scan skips reading histories UAM holds.
+		std::shared_ptr<const std::unordered_set<std::string>> saved_native_keys;
+		std::filesystem::path data_root;
+		std::shared_ptr<const std::unordered_set<std::string>> known_native_keys;
 	};
 
 	/// <summary>Ownership inputs copied on the app thread when a scan or replan starts. The scan worker plans from these
