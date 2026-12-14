@@ -1531,6 +1531,7 @@ export function sanitizeVcsCommitStatus(value: unknown): VcsCommitStatus | null 
     activeVcsType: sanitizeVcsType(value.activeVcsType),
     workspaceDirectory: stringOr(value.workspaceDirectory),
     branchOrRevision: stringOr(value.branchOrRevision),
+    ...(typeof value.svnLocation === 'string' && value.svnLocation.startsWith('^/') ? { svnLocation: value.svnLocation } : {}),
     changedFiles: Array.isArray(value.changedFiles)
       ? value.changedFiles.flatMap((file) => {
           if (!isRecord(file)) return []

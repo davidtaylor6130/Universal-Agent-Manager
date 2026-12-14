@@ -13,6 +13,7 @@
 #include "common/runtime/acp/acp_session_runtime.h"
 #include "common/runtime/acp/acp_session_internal.h"
 #include "common/runtime/acp/acp_session_state_helpers.h"
+#include <algorithm>
 #include <chrono>
 #include <optional>
 #include "common/runtime/terminal/terminal_identity.h"
@@ -207,11 +208,33 @@ namespace
 		    folder->directory == original_folder->directory && folder->execution_host_id == original_folder->execution_host_id &&
 		    app.settings.git_enabled == request.settings.git_enabled && app.settings.svn_enabled == request.settings.svn_enabled;
 	}
+
+	/// A new-chat listing is current while its workspace keeps the same folder and computer and version control stays on.
+	bool WorkspaceBranchRequestCurrent(const uam::AppState& app, const BranchRequest& request)
+	{
+		const ChatFolder* folder = ChatDomainService().FindFolderById(app, request.chat.folder_id);
+		const auto original = std::find_if(request.folders.begin(), request.folders.end(), [&](const ChatFolder& candidate) { return candidate.id == request.chat.folder_id; });
+		return folder && original != request.folders.end() && folder->directory == original->directory && folder->execution_host_id == original->execution_host_id &&
+		    app.data_root == request.root && app.settings.git_enabled == request.settings.git_enabled && app.settings.svn_enabled == request.settings.svn_enabled;
+	}
 }
 
 void UamQueryHandler::HandleListChatBranches(CefRefPtr<CefBrowser>, const nlohmann::json& payload, CefRefPtr<Callback> cb)
 {
-	ChatSession* chat = uam::query_handler_internal::FindPayloadChatOrFail(m_app, payload, cb);
+	// The new-chat dialog lists a workspace's branches before its chat exists: `folderId` instead of `chatId` stands for a
+	// new chat in that workspace (on the workspace's computer). Listing only reads; switching always needs a real chat.
+	ChatSession workspace_chat;
+	const bool for_workspace = !payload.contains("chatId") && payload.contains("folderId");
+	ChatSession* chat = nullptr;
+	if (for_workspace)
+	{
+		const ChatFolder* folder = payload["folderId"].is_string() ? ChatDomainService().FindFolderById(m_app, payload["folderId"].get<std::string>()) : nullptr;
+		if (!folder) { cb->Failure(404, "Workspace not found."); return; }
+		workspace_chat.folder_id = folder->id;
+		workspace_chat.execution_host_id = folder->execution_host_id;
+		chat = &workspace_chat;
+	}
+	else chat = uam::query_handler_internal::FindPayloadChatOrFail(m_app, payload, cb);
 	if (!chat) return;
 	const std::shared_ptr<BranchRequest> request = CaptureBranchRequest(m_app, *chat);
 	const uam::VcsProvider* provider = &BranchProvider(payload);
@@ -227,17 +250,20 @@ void UamQueryHandler::HandleListChatBranches(CefRefPtr<CefBrowser>, const nlohma
 		{
 			nlohmann::json value = {{"name", branch.name}, {"current", branch.current}};
 			if (located) value["path"] = branch.path;
+			if (located && !branch.revision.empty()) value["revision"] = branch.revision;
 			values.push_back(std::move(value));
 		}
 		nlohmann::json reply = {{"branches", values}, {"vcsType", uam::VcsTypeToString(listing.type)}};
 		if (located) reply["svnContext"] = BranchContextJson(listing.context);
+		if (!listing.switch_refusal.empty()) reply["svnSwitchRefusal"] = listing.switch_refusal;
 		// Offered only when this system creates branches and can place one for this working copy.
 		if (located && listing.create_locations.ok && uam::DeclaresCapability(*provider, uam::vcs::VcsCapability::BranchCreate))
 			reply["svnBranchLocations"] = {{"branches", listing.create_locations.branches}, {"mainLine", listing.create_locations.main_line}};
 		return uam::query_handler_async::AsyncSuccess(std::move(reply));
-	}, [this, request](uam::query_handler_async::AsyncCefResult& result)
+	}, [this, request, for_workspace](uam::query_handler_async::AsyncCefResult& result)
 	{
-		if (!BranchRequestCurrent(m_app, *request)) result = uam::query_handler_async::AsyncFailure(409, "The chat workspace changed; open the branch picker again.");
+		if (!(for_workspace ? WorkspaceBranchRequestCurrent(m_app, *request) : BranchRequestCurrent(m_app, *request)))
+			result = uam::query_handler_async::AsyncFailure(409, "The chat workspace changed; open the branch picker again.");
 	});
 }
 
