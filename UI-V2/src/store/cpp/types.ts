@@ -1157,6 +1157,8 @@ export interface VcsMergeResult {
   conflictedFiles: string[]
   /** The merge commit after a clean merge. */
   revision: string
+  /** After an abort: tracked files Git kept changed (edits that were never staged), so the workspace is not fully restored. */
+  remainingFiles?: string[]
   output: string
   error: string
 }

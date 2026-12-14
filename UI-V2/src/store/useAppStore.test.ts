@@ -7788,7 +7788,7 @@ describe('useAppStore Gemini CLI slice', () => {
 
     const merged = await useAppStore.getState().mergeVcsBranch('chat-1', 'git', { branch: 'feature' })
     expect(requests.at(-1)).toEqual({ action: 'mergeVcsBranch', payload: { chatId: 'chat-1', vcsType: 'git', branch: 'feature' } })
-    expect(merged).toEqual({ ok: true, conflicts: true, conflictedFiles: ['a.txt'], revision: '', output: 'CONFLICT (content)', error: '' })
+    expect(merged).toMatchObject({ ok: true, conflicts: true, conflictedFiles: ['a.txt'], revision: '', output: 'CONFLICT (content)', error: '' })
 
     const aborted = await useAppStore.getState().mergeVcsBranch('chat-1', 'git', { abort: true })
     expect(requests.at(-1)).toEqual({ action: 'mergeVcsBranch', payload: { chatId: 'chat-1', vcsType: 'git', abort: true } })

@@ -2201,6 +2201,19 @@ namespace uam
 				if (result.canceled || result.timed_out) { aborted.error = std::string(kMergeInterrupted); return aborted; }
 				if (!CommandSucceeded(result)) { aborted.error = aborted.output.empty() ? "The merge could not be aborted." : aborted.output; return aborted; }
 				aborted.ok = true;
+				// The tree was clean when the merge started, so any tracked change left now was made during the merge.
+				const ProcessExecutionResult left = run({"diff", "--name-only", "-z", "HEAD"}, kVcsCommandTimeoutMs);
+				if (CommandSucceeded(left))
+				{
+					std::string_view rest = left.output;
+					while (!rest.empty())
+					{
+						const std::size_t end = rest.find('\0');
+						if (end != 0) aborted.remaining_files.emplace_back(rest.substr(0, end));
+						if (end == std::string_view::npos) break;
+						rest.remove_prefix(end + 1);
+					}
+				}
 				return aborted;
 			}
 

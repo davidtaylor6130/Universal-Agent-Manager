@@ -210,6 +210,9 @@ namespace uam
 		std::vector<std::string> conflicted_files;
 		/// The merge commit after a clean merge or a committed one.
 		std::string revision;
+		/// After an abort: tracked files that still differ from the commit before the merge. Git's abort keeps edits that
+		/// were never staged, such as a resolution in progress, so the person is told rather than told all is restored.
+		std::vector<std::string> remaining_files;
 		std::string output;
 		std::string error;
 	};

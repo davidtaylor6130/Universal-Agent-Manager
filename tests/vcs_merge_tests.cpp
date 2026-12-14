@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <sstream>
 
 using namespace uam_test;
 
@@ -12,6 +13,16 @@ namespace
 	std::string GitOutput(const fs::path& repo, const std::string& args)
 	{
 		return uam::strings::Trim(PlatformServicesFactory::Instance().process_service.ExecuteCommand("git -C " + ShellQuoteForTest(uam::paths::Utf8PathString(repo)) + " " + args, 120000).output);
+	}
+
+	/// HEAD's parents, read without `^`, which cmd.exe treats as its escape character in a test's shell command.
+	std::vector<std::string> HeadParents(const fs::path& repo)
+	{
+		std::vector<std::string> ids;
+		std::istringstream line(GitOutput(repo, "rev-list --parents -n 1 HEAD"));
+		for (std::string id; line >> id;) ids.push_back(id);
+		if (!ids.empty()) ids.erase(ids.begin());
+		return ids;
 	}
 
 	bool FileWrite(const fs::path& path, const std::string& text)
@@ -73,8 +84,7 @@ UAM_TEST(GitMergeFastForwardAndNoFf)
 	UAM_ASSERT(merged.ok);
 	UAM_ASSERT(!merged.conflicts);
 	UAM_ASSERT(!merged.revision.empty());
-	UAM_ASSERT_EQ(GitOutput(fixture.repo, "rev-parse HEAD^1"), main_before);
-	UAM_ASSERT_EQ(GitOutput(fixture.repo, "rev-parse HEAD^2"), feature);
+	UAM_ASSERT((HeadParents(fixture.repo) == std::vector<std::string>{main_before, feature}));
 	UAM_ASSERT_EQ(GitOutput(fixture.repo, "symbolic-ref --short HEAD"), std::string("main"));
 	UAM_ASSERT_EQ(FileText(fixture.repo / "shared.txt"), std::string("feature\n"));
 
@@ -136,15 +146,35 @@ UAM_TEST(GitMergeConflictListsFilesAndAborts)
 	const uam::VcsCommitStatus staged = uam::VcsCommitService().Status(fixture.app, fixture.chat, uam::VcsType::Git);
 	UAM_ASSERT(staged.error.empty());
 	UAM_ASSERT(staged.merge_in_progress);
-	UAM_ASSERT(RunGitForTest(fixture.repo, "reset -q -- shared.txt"));
 
+	// A staged resolution is undone by the abort, so the workspace is back at the commit before the merge.
 	const uam::VcsMergeResult aborted = uam::VcsCommitService().AbortMerge(fixture.app, fixture.chat, uam::VcsType::Git);
 	UAM_ASSERT(aborted.ok);
+	UAM_ASSERT(aborted.remaining_files.empty());
 	UAM_ASSERT(!uam::VcsCommitService().Status(fixture.app, fixture.chat, uam::VcsType::Git).merge_in_progress);
 	UAM_ASSERT(!RunGitForTest(fixture.repo, "rev-parse --quiet --verify MERGE_HEAD"));
 	UAM_ASSERT_EQ(GitOutput(fixture.repo, "rev-parse HEAD"), main_before);
 	UAM_ASSERT_EQ(FileText(fixture.repo / "shared.txt"), std::string("main\n"));
 	UAM_ASSERT(GitOutput(fixture.repo, "status --porcelain=v1 --untracked-files=no").empty());
+}
+
+UAM_TEST(GitMergeAbortNamesUnstagedEditsGitKeeps)
+{
+	if (!GitAvailableForTests()) return;
+	MergeRepo fixture;
+	UAM_ASSERT(FileWrite(fixture.repo / "shared.txt", "main\n"));
+	UAM_ASSERT(RunGitForTest(fixture.repo, "commit -am main"));
+	UAM_ASSERT(uam::VcsCommitService().Merge(fixture.app, fixture.chat, uam::VcsType::Git, "feature").conflicts);
+	// A resolution staged then unstaged is an unstaged edit: git merge --abort (reset --merge) keeps it.
+	UAM_ASSERT(RunGitForTest(fixture.repo, "add -- shared.txt"));
+	UAM_ASSERT(RunGitForTest(fixture.repo, "reset -q -- shared.txt"));
+	const uam::VcsMergeResult aborted = uam::VcsCommitService().AbortMerge(fixture.app, fixture.chat, uam::VcsType::Git);
+	UAM_ASSERT(aborted.ok);
+	UAM_ASSERT(!RunGitForTest(fixture.repo, "rev-parse --quiet --verify MERGE_HEAD"));
+	// Whatever this Git version kept, the result names exactly the files that still differ from the commit before the merge.
+	const bool kept = FileText(fixture.repo / "shared.txt") != "main\n";
+	UAM_ASSERT_EQ(GitOutput(fixture.repo, "diff --name-only HEAD"), std::string(kept ? "shared.txt" : ""));
+	UAM_ASSERT((aborted.remaining_files == (kept ? std::vector<std::string>{"shared.txt"} : std::vector<std::string>{})));
 }
 
 UAM_TEST(GitMergeRefusedWhileAgentRuns)
@@ -193,8 +223,7 @@ UAM_TEST(GitMergeCommitCommitsTheResolvedMergeWhole)
 	const uam::VcsMergeResult committed = uam::VcsCommitService().RunMerge(fixture.app, fixture.chat, uam::VcsType::Git, commit);
 	UAM_ASSERT(committed.ok);
 	UAM_ASSERT(!committed.revision.empty());
-	UAM_ASSERT_EQ(GitOutput(fixture.repo, "rev-parse HEAD^1"), main_before);
-	UAM_ASSERT_EQ(GitOutput(fixture.repo, "rev-parse HEAD^2"), feature);
+	UAM_ASSERT((HeadParents(fixture.repo) == std::vector<std::string>{main_before, feature}));
 	UAM_ASSERT_EQ(GitOutput(fixture.repo, "log -1 --format=%s"), std::string("Merge branch 'feature' into main"));
 	UAM_ASSERT(!RunGitForTest(fixture.repo, "rev-parse --quiet --verify MERGE_HEAD"));
 	// Nothing left to commit.

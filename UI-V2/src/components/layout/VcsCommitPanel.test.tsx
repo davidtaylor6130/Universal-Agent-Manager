@@ -228,6 +228,18 @@ describe('branch merge', () => {
     expect(host.querySelector<HTMLElement>('[role="status"]')!.style.marginBottom).toBe('var(--sp-3)')
   })
 
+  it('names the files Git kept changed after an abort instead of claiming a full restore', async () => {
+    const merge = vi.fn(async () => ({ ok: true, conflicts: false, conflictedFiles: [], remainingFiles: ['shared.txt'], revision: '', output: '', error: '' }))
+    useAppStore.setState({ getVcsCommitStatus: vi.fn(async () => gitStatus([{ path: 'shared.txt', status: ' M' }], undefined, true)) as never, mergeVcsBranch: merge })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await act(async () => button('Abort merge')!.click())
+    await act(async () => [...document.querySelectorAll<HTMLButtonElement>('[role="alertdialog"] button')].find((candidate) => candidate.textContent === 'Abort merge')!.click())
+    const notice = host.querySelector('[role="status"]')!.textContent
+    expect(notice).toContain('Git kept the unstaged edits made during the merge in 1 file')
+    expect(notice).toContain('shared.txt')
+    expect(notice).not.toContain('back as it was')
+  })
+
   it('labels the branch picker visibly', async () => {
     useAppStore.setState({ getVcsCommitStatus: vi.fn(async () => gitStatus([])) as never })
     await act(async () => root.render(<VcsCommitPanel />))

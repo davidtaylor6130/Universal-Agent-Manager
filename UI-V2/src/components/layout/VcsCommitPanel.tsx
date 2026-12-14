@@ -476,11 +476,16 @@ export function VcsCommitPanel() {
     }
     setMerge(null)
     setCommitOutput(result.output)
-    setNoticeTone(result.conflicts ? 'warning' : 'success')
-    setNotice(target.mode === 'abort' ? 'Merge aborted. The workspace is back as it was before the merge.'
+    // Git's abort keeps edits that were never staged, so those files are named rather than claiming a full restore.
+    const remaining = target.mode === 'abort' ? result.remainingFiles ?? [] : []
+    setNoticeTone(result.conflicts || remaining.length > 0 ? 'warning' : 'success')
+    setNotice(target.mode === 'abort'
+      ? remaining.length > 0
+        ? `Merge aborted. Git kept the unstaged edits made during the merge in ${remaining.length} file${remaining.length === 1 ? '' : 's'}; discard them to return to the commit before the merge.`
+        : 'Merge aborted. The workspace is back as it was before the merge.'
       : result.conflicts ? `Merging ${target.branch} stopped with conflicts. Resolve them and commit, or abort the merge.`
       : `Merged ${target.branch} into ${currentBranch || 'the current branch'}. Nothing was pushed.`)
-    setNoticeLines(result.conflicts ? result.conflictedFiles : [])
+    setNoticeLines(result.conflicts ? result.conflictedFiles : remaining)
     setHistoryEpoch((epoch) => epoch + 1)
     await refresh(selectedVcsType, true)
   }
@@ -769,7 +774,7 @@ export function VcsCommitPanel() {
         onCancel={() => { if (!merge?.busy) { latestMergeRequestRef.current += 1; setMerge(null) } }}
       >
         {merge?.mode === 'abort' ? (
-          <span className="block">Puts the workspace back as it was before the merge. Conflict resolutions made so far are lost.</span>
+          <span className="block">Puts the workspace back as it was before the merge. Staged conflict resolutions are lost; Git keeps edits that were never staged, and UAM lists them afterwards.</span>
         ) : (
           <>
             <span className="block">Creates a merge commit on {currentBranch} in this chat's workspace. Nothing is pushed. If files conflict, the merge stops so you or the agent can resolve them, or you can abort it.</span>
