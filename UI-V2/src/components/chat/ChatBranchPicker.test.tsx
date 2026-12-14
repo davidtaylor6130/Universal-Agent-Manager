@@ -316,6 +316,19 @@ it('stays focusable and explains why while it cannot open', async () => {
   } finally { cleanup() }
 })
 
+it('greys a switchable tab while the agent is busy, keeping its padding and focus', () => {
+  const { host, cleanup } = render({ disabled: true, disabledReason: 'Wait for the agent to finish before switching branches.' })
+  try {
+    const button = trigger(host)
+    expect(button.getAttribute('aria-disabled')).toBe('true')
+    expect(button.disabled).toBe(false)
+    expect(button.className.split(' ')).toEqual(expect.arrayContaining(['opacity-50', 'px-1']))
+    expect(button.className).not.toContain('hover:')
+  } finally { cleanup() }
+  const enabled = render()
+  try { expect(trigger(enabled.host).className.split(' ')).not.toContain('opacity-50') } finally { enabled.cleanup() }
+})
+
 it('keeps the branch name in the greyed tooltip with the reason and the display-only box', async () => {
   const reason = 'Imported chats are read-only, so their branch cannot be switched.'
   const { host, cleanup } = render({ branch: 'feature/a-very-long-branch-name', disabled: true, displayOnly: true, disabledReason: reason })

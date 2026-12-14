@@ -8149,6 +8149,7 @@ describe('ChatView', () => {
     expect(enabled?.getAttribute('aria-disabled')).toBe('true')
     expect(document.getElementById(enabled!.getAttribute('aria-describedby')!)?.textContent).toBe('Wait for the agent to finish before switching branches.')
     expect(enabled?.className).toContain('px-1')
+    expect(enabled?.className.split(' ')).toContain('opacity-50')
     act(() => root.unmount())
     host.remove()
     useAppStore.setState({ branchSwitching: undefined })

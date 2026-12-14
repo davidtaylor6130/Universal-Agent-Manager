@@ -350,6 +350,8 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
       }}
       className={displayOnly
         ? 'inline-flex min-w-0 items-center gap-1 truncate rounded-sm text-xs opacity-50'
+        // Busy (disabled but switchable) keeps its padding so the row width holds, and greys like every other blocked state.
+        : disabled ? 'inline-flex min-w-0 items-center gap-1 truncate rounded-sm px-1 text-xs opacity-50'
         : 'inline-flex min-w-0 items-center gap-1 truncate rounded-sm px-1 text-xs hover:bg-[var(--surface-up)] disabled:opacity-50'}
       style={{ color: 'inherit', cursor: disabled ? 'default' : 'pointer' }}
     >
