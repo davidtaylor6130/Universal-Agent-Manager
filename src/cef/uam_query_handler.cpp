@@ -429,9 +429,11 @@ bool UamQueryHandler::DispatchAction(std::string_view action, CefRefPtr<CefBrows
 		{"previewOpenCodeMcpImport", &UamQueryHandler::HandlePreviewOpenCodeMcpImport},
 #endif
 #if UAM_ENABLE_RUNTIME_CUSTOM_ACP
-		{"getCustomAcpAgent", &UamQueryHandler::HandleGetCustomAcpAgent},
+		{"getCustomAcpAgents", &UamQueryHandler::HandleGetCustomAcpAgents},
 		{"setCustomAcpAgent", &UamQueryHandler::HandleSetCustomAcpAgent},
+		{"removeCustomAcpAgent", &UamQueryHandler::HandleRemoveCustomAcpAgent},
 		{"allowCustomAcpAgent", &UamQueryHandler::HandleAllowCustomAcpAgent},
+		{"setChatCustomAcpAgent", &UamQueryHandler::HandleSetChatCustomAcpAgent},
 #endif
 		{"setUamAgentPreferences", &UamQueryHandler::HandleSetUamAgentPreferences},
 		{"setSidebarSettings", &UamQueryHandler::HandleSetSidebarSettings},

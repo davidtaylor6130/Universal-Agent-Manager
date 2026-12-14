@@ -12,6 +12,7 @@
 
 #include "app/chat_domain_service.h"
 #include "app/git_worktree_service.h"
+#include "app/vcs_provider.h"
 #include "app/worktree_launch_preparation_service.h"
 #include "app/persistence_coordinator.h"
 #include "app/provider_resolution_service.h"
@@ -281,7 +282,7 @@ namespace uam
 		{
 			return FailCliTerminalStart(terminal, CliTerminalLifecycleState::Stopped, runtime_handoff_error);
 		}
-		if (!GitWorktreeService().PrepareForFirstLaunch(app, chat, &runtime_handoff_error))
+		if (!IsolationProviderFor(app, chat).PrepareIsolationForFirstLaunch(app, chat, &runtime_handoff_error))
 		{
 			return FailCliTerminalStart(terminal, CliTerminalLifecycleState::Stopped, runtime_handoff_error);
 		}

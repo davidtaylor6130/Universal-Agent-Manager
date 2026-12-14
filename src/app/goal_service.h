@@ -156,11 +156,12 @@ class GoalService
 	                                           bool small_model_mode = false, const std::string& next_step = "", bool include_objective = true);
 	static std::string BuildReadOnlyTerminalPrompt(const Goal& goal);
 	/// <summary>`workspace_vcs` is the system the reviewer's workspace uses and selects the read commands it is given;
-	/// empty (an SSH workspace, or none detected) lists the Git and SVN reads both.</summary>
+	/// empty (an SSH workspace, or none detected) lists the Git and SVN reads both. There is no default: every caller
+	/// passes the system it detected, so an SVN working copy is never handed Git's reads.</summary>
 	static std::string BuildReviewPrompt(const Goal& goal, const std::string& recent_user_prompt,
-	                                     const std::string& recent_assistant_text, int repeated_output_count = 0,
-	                                     bool small_model_mode = false, const std::string& workspace_changes = {},
-	                                     std::optional<VcsType> workspace_vcs = VcsType::Git);
+	                                     const std::string& recent_assistant_text, int repeated_output_count,
+	                                     bool small_model_mode, const std::string& workspace_changes,
+	                                     std::optional<VcsType> workspace_vcs);
 	/// <summary>A capped `status path +added -deleted` list of changed files for the reviewer; empty when there are none.</summary>
 	static std::string SummarizeWorkspaceChanges(const std::vector<std::tuple<std::string, std::string, int, int>>& files);
 	/// <summary>`goal` (when given) rejects a complete decision that omits progress while the goal still lists
