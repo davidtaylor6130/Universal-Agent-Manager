@@ -55,7 +55,7 @@ import { ChatBranchPicker } from '../chat/ChatBranchPicker'
 import { composerWorkspaceName } from '../../utils/workspacePresentation'
 import { AlertTriangle, ArrowDown, AtSign, CircleAlert, FolderGit2, CornerUpLeft, GitBranch, Brain, BookOpen, ChevronRight, CornerUpRight, Cpu, Eye, FileText, LoaderCircle, MessageSquare, MessageSquareDashed, MousePointer2, Paperclip, Pencil, Shield, Square, Target, X } from 'lucide-react'
 import { MEMORY_LEVEL_OPTIONS, type MemoryLevel } from '../../types/memory'
-import { Button, ConfirmDialog, IconButton, Overlay, Reveal, Tooltip, motionAllowed, scaledMs, usePresence } from '../ui'
+import { Button, ConfirmDialog, Dialog, IconButton, Reveal, Tooltip, motionAllowed, scaledMs, usePresence } from '../ui'
 import { messageMotionPhase, type MessageMotionPhase } from '../chat/messageMotion'
 import '../chat/SubagentDisclosure.css'
 import { isCompanionContext, isCefContext, sendToCEF, createRequestId } from '../../ipc/cefBridge'
@@ -68,7 +68,7 @@ import { ComposerDraftTextarea, type ComposerDraftTextareaHandlers } from '../ch
 import { mentionActionToken, replaceSlashAction, slashActionToken } from '../../utils/slashActionToken'
 import { compactCommandInstructions } from '../../utils/compactCommand'
 import { acknowledgeChatComposerDraft, readChatComposerDraft, subscribeComposerDraftAcknowledgements, withoutAcknowledgedComposerDraft, writeChatComposerDraft } from '../../utils/composerDraftStorage'
-import { fromViewportMenu, getTopmostModal, trapModalTab } from '../../utils/modalFocus'
+import { getTopmostModal } from '../../utils/modalFocus'
 
 // Confirmed pre-send refusals only; a replaced chat's in-flight outcome is unknown and keeps its own notice.
 const UNSENT_PROMPT_NOTICE = /this prompt wasn't sent/i
@@ -2025,7 +2025,6 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     })
     return () => { cancelled = true }
   }, [completedTurnKey, getVcsCommitStatus, repositoryComparisonRef, repositoryReviewRetry, session.id, workspaceDirectory])
-  const svnRepositoryReview = repositoryChanges?.activeVcsType === 'svn'
   const repositoryBaselineMissing = repositoryChanges?.baselineUnavailable === true
   useEffect(() => {
     let cancelled = false
@@ -2908,27 +2907,12 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
       setGoalError('')
     }
   }, [goalOwner])
-  useEffect(() => {
-    if (!goalsPopupOpen) return
-    const dialog = goalsPopupRef.current
-    // Edit mode has already focused the objective field.
-    if (!dialog?.contains(document.activeElement)) dialog?.focus()
-    const onKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (event.defaultPrevented || fromViewportMenu(event) || getTopmostModal() !== dialog) return
-      if (event.key === 'Escape') {
-        event.preventDefault(); event.stopPropagation()
-        // Escape cancels an in-place edit first (never while it saves, so a failed save keeps its draft), then closes the window.
-        if (goalEditingRef.current) { if (!goalMutationInFlightRef.current) setGoalEditing(false) }
-        else setGoalsPopupOwner(null)
-      }
-      else trapModalTab(event)
-    }
-    window.addEventListener('keydown', onKeyDown, true)
-    return () => {
-      window.removeEventListener('keydown', onKeyDown, true)
-      if (!document.activeElement || document.activeElement === document.body || dialog?.contains(document.activeElement)) goalsTriggerRef.current?.focus()
-    }
-  }, [goalsPopupOpen])
+  // Escape cancels an in-place edit first (never while it saves, so a failed save keeps its draft); Dialog then closes the window.
+  const escapeGoalEdit = useCallback(() => {
+    if (!goalEditingRef.current) return false
+    if (!goalMutationInFlightRef.current) setGoalEditing(false)
+    return true
+  }, [])
   const displayedGoalWorkerLabel = session.smallModelMode && displayedGoal?.workerModelId
     ? modelOptionFor(buildModelOptions(providerAcp, displayedGoal.workerModelId, currentProvider, currentProviderId), displayedGoal.workerModelId).label
     : ''
@@ -3816,7 +3800,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
           file={selectedRepositoryFile}
           vcsType={repositoryChanges.activeVcsType}
           comparisonRef={repositoryComparisonRef}
-          comparisonLabel={svnRepositoryReview ? 'Working copy' : repositoryComparisonRef === 'chat' ? 'Since this chat began' : undefined}
+          comparisonLabel={repositoryComparisonRef === 'chat' ? 'Since this chat began' : undefined}
           getDiff={getVcsFileDiff}
           onClose={() => setSelectedRepositoryFile(null)}
         />
@@ -3983,7 +3967,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 font-medium" style={{ borderBottom: '1px solid var(--border)', color: 'var(--text)' }}>
                     <div className="flex min-w-0 items-baseline gap-2">
-                      <span>{svnRepositoryReview ? 'Working copy changes' : 'Changes from this chat'}</span>
+                      <span>Changes from this chat</span>
                       {repositoryChanges && !repositoryChanges.error && (
                         <span className="font-normal" style={{ color: 'var(--text-3)' }}>
                           {repositoryChanges.changedFiles.length} changed file{repositoryChanges.changedFiles.length === 1 ? '' : 's'} · +{repositoryChanges.changedFiles.reduce((total, file) => total + file.additions, 0)} / -{repositoryChanges.changedFiles.reduce((total, file) => total + file.deletions, 0)}
@@ -4011,6 +3995,9 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                       <Button type="button" size="sm" variant="secondary" onClick={() => setRepositoryReviewRetry((count) => count + 1)}>Retry</Button>
                     </div>
                   ))}
+                  {repositoryChanges?.warning && !repositoryChanges.error && (
+                    <p role="status" className="px-3 py-2" style={{ color: 'var(--text-2)' }}>{repositoryChanges.warning}</p>
+                  )}
                   {repositoryChanges && (
                     <ChangedFilesTree
                       files={repositoryChanges.changedFiles}
@@ -4070,15 +4057,9 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
         </div>
 
         <div ref={showComposer ? composerDockRef : undefined} className={showComposer ? `uam-composer-dock${composerCentred ? ' uam-composer-dock--centred' : ''}` : 'contents'}>
-        <Overlay open={Boolean(displayedGoal && goalsPopupOpen)} zIndex={1000} onBackdropMouseDown={() => setGoalsPopupOwner(null)}>
-          {displayedGoal && <div ref={goalsPopupRef} id={goalsPopupId} role="dialog" aria-modal="true" aria-label="Chat goals" tabIndex={-1}
-            className="w-full max-w-xl rounded-xl p-4"
-            style={{ maxHeight: 'min(640px, calc(100dvh - 32px))', overflowY: 'auto', background: 'var(--surface)', border: '1px solid var(--border-bright)', boxShadow: 'var(--elev-3)', color: 'var(--text)' }}
-            onMouseDown={(event) => event.stopPropagation()}>
-            <div className="mb-3 flex items-center gap-3">
-              <h2 className="flex-1 text-base font-semibold" style={{ color: 'var(--text)' }}>Goal</h2>
-              <IconButton icon={<X size={17} aria-hidden />} label="Close goal" onClick={() => setGoalsPopupOwner(null)} />
-            </div>
+        <Dialog open={Boolean(displayedGoal && goalsPopupOpen)} zIndex={1000} id={goalsPopupId} panelRef={goalsPopupRef} label="Chat goals" title="Goal" closeLabel="Close goal"
+          onEscape={escapeGoalEdit} onClose={() => setGoalsPopupOwner(null)} finalFocus={() => goalsTriggerRef.current} onMouseDown={(event) => event.stopPropagation()}>
+          {displayedGoal && <>
             <GoalBanner key={goalOwner}
               goal={displayedGoal}
               onComplete={handleCompleteGoal}
@@ -4097,8 +4078,8 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
               editing={goalEditing}
               onEditingChange={setGoalEditing}
             />
-          </div>}
-        </Overlay>
+          </>}
+        </Dialog>
 
         {composerCentred && <div className="uam-composer-region uam-composer-centre-heading">What would you like to work on?</div>}
         <form

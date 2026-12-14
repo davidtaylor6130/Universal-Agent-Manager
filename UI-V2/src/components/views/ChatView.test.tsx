@@ -1791,7 +1791,7 @@ describe('ChatView', () => {
     }
   })
 
-  it.each(['svn', 'git-error', 'git-error-naming-baseline', 'ssh-failure'] as const)('labels SVN review honestly and offers Retry for other read failures (%s)', async (kind) => {
+  it.each(['svn', 'git-error', 'git-error-naming-baseline', 'ssh-failure'] as const)('labels SVN review as this chat\'s changes and offers Retry for other read failures (%s)', async (kind) => {
     const errors = {
       svn: '',
       'git-error': 'fatal: Unable to create index.lock: File exists.',
@@ -1803,7 +1803,7 @@ describe('ChatView', () => {
       available: kind !== 'ssh-failure', vcsTypes: [kind === 'svn' ? 'svn' as const : 'git' as const], activeVcsType: kind === 'svn' ? 'svn' as const : 'git' as const,
       workspaceDirectory: '/tmp/project', branchOrRevision: 'main',
       changedFiles: [{ path: 'src/wc.ts', status: 'M', staged: false, additions: 1, deletions: 0, binary: false }],
-      lineStatsReady: true, warning: '', error: errors[kind],
+      lineStatsReady: true, warning: kind === 'svn' ? 'Changes inside build are not listed: too large to record when this chat began.' : '', error: errors[kind],
     }
     const getVcsCommitStatus = vi.fn(() => Promise.resolve(status))
     const getVcsFileDiff = vi.fn(() => Promise.resolve('@@ -0,0 +1 @@\n+wc'))
@@ -1819,12 +1819,16 @@ describe('ChatView', () => {
       await act(async () => { root.render(<ChatView session={useAppStore.getState().sessions[0]} />); await Promise.resolve() })
       const summary = host.querySelector('[aria-label="Review changes"]') as HTMLElement
       if (kind === 'svn') {
-        expect(summary.textContent).toContain('Working copy changes')
-        expect(summary.textContent).not.toContain('Changes from this chat')
+        // SVN chats record a baseline too (#310), so their summary is scoped to the chat like Git's.
+        expect(summary.textContent).toContain('Changes from this chat')
+        expect(summary.textContent).not.toContain('Working copy changes')
+        // A folder too large to record at chat start is named rather than silently left out.
+        expect(summary.querySelector('[role="status"]')?.textContent).toContain('Changes inside build are not listed')
         await act(async () => { (summary.querySelector('[aria-label="Review changes to src/wc.ts"]') as HTMLElement).click(); await Promise.resolve() })
+        expect(getVcsFileDiff).toHaveBeenCalledWith('chat-1', 'src/wc.ts', 'svn', 'chat')
         const dialog = document.body.querySelector('[aria-label="Changes in src/wc.ts"]') as HTMLElement
-        expect(dialog.textContent).toContain('Working copy')
-        expect(dialog.textContent).not.toContain('Since this chat began')
+        expect(dialog.textContent).toContain('Since this chat began')
+        expect(dialog.textContent).not.toContain('Working copy')
       } else {
         expect(summary.textContent).not.toContain('Unavailable for this chat')
         expect(summary.querySelector('[role="alert"]')?.textContent).toContain(errors[kind])
@@ -4656,13 +4660,20 @@ describe('ChatView', () => {
       toolButton?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
     })
     expect(document.body.textContent).toContain('Searching workspace symbols')
-    expect(document.body.querySelector('[role="dialog"]')?.parentElement?.className).toContain('tool-details-backdrop')
-    expect(document.body.querySelector('[role="dialog"]')?.parentElement?.parentElement).toBe(document.body)
-
-    const closeToolButton = document.body.querySelector('button[aria-label="Close tool details"]')
-    expect(closeToolButton).toBeTruthy()
+    // The tool details window is the shared modal Dialog: portalled, named by its title, focused, and it keeps Tab inside.
+    const toolDialog = document.body.querySelector<HTMLElement>('[role="dialog"]')!
+    expect(toolDialog.parentElement?.parentElement).toBe(document.body)
+    expect(toolDialog.getAttribute('aria-modal')).toBe('true')
+    expect(document.getElementById(toolDialog.getAttribute('aria-labelledby')!)?.textContent).toContain('Search symbols')
+    expect(toolDialog.contains(document.activeElement)).toBe(true)
+    const closeToolButton = toolDialog.querySelector<HTMLButtonElement>('button[aria-label="Close tool details"]')!
+    closeToolButton.focus()
+    const toolControls = Array.from(toolDialog.querySelectorAll<HTMLElement>('button:not([disabled]), [tabindex]:not([tabindex="-1"])'))
+    toolControls[toolControls.length - 1].focus()
+    act(() => { document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true })) })
+    expect(toolDialog.contains(document.activeElement)).toBe(true)
     act(() => {
-      closeToolButton?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+      closeToolButton.dispatchEvent(new MouseEvent('click', { bubbles: true }))
     })
     expect(document.body.textContent).not.toContain('Searching workspace symbols')
 

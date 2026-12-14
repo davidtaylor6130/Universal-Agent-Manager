@@ -1,7 +1,7 @@
-import { forwardRef, useEffect, useImperativeHandle, useRef, useState, type KeyboardEvent } from 'react'
+import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import { FolderTree, Pencil, Plus, X } from 'lucide-react'
-import { Button, ConfirmDialog, IconButton, Notice, Overlay, Presence, SegmentedControl, Switch, usePresence } from '../ui'
+import { Button, ConfirmDialog, Dialog, IconButton, Notice, Presence, SegmentedControl, Switch, usePresence } from '../ui'
 import { useAppStore } from '../../store/useAppStore'
 import { reportAppFailure, reportAppNotice } from '../../utils/appFailure'
 import { isSvnLayoutFolder, sanitizeGitBaseBranch } from '../../store/cpp/sanitizers'
@@ -73,15 +73,6 @@ export const VcsSettingsSection = forwardRef<VcsSettingsSectionHandle>(function 
       ;(edits?.[Math.min(index, (edits?.length ?? 1) - 1)] ?? layoutListRef.current?.closest('section')?.querySelector<HTMLButtonElement>('button[data-add-layout]'))?.focus()
     })
   }
-  const trapLayoutFocus = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); setLayoutEditor(null); return }
-    if (event.key !== 'Tab') return
-    const focusable = Array.from(layoutDialogRef.current?.querySelectorAll<HTMLElement>('input, button:not([disabled])') ?? [])
-    if (!focusable.length) return
-    const first = focusable[0], last = focusable[focusable.length - 1]
-    if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus() }
-    else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus() }
-  }
   const layoutInvalid = layouts.some((layout, index) => Boolean(layoutProblem(layout, index)))
   const validationNotice = usePresence(Boolean(validation))
   const shownValidation = useRef(validation)
@@ -136,13 +127,12 @@ export const VcsSettingsSection = forwardRef<VcsSettingsSectionHandle>(function 
       </div>
     </SettingsSection>
     <Presence open={layoutEditor !== null}>
-      <Overlay open zIndex={60} onBackdropMouseDown={() => setLayoutEditor(null)}>
-        {layoutEditor && <div role="dialog" aria-modal="true" aria-label={layoutEditor.index === null ? 'New SVN repository layout' : 'Edit SVN repository layout'} tabIndex={-1} className="uam-mcp-dialog uam-central-dialog" ref={layoutDialogRef} onKeyDown={trapLayoutFocus}>
-          <header className="uam-central-dialog__head">
-            <span className="text-sm font-semibold">{layoutEditor.index === null ? 'New repository layout' : 'Edit repository layout'}</span>
-            <IconButton size="sm" icon={<X size={14} />} label="Close repository layout editor" onClick={() => setLayoutEditor(null)} />
-          </header>
-          <div className="uam-central-dialog__body">
+      {layoutEditor && <Dialog size="lg" zIndex={60} panelRef={layoutDialogRef} label={layoutEditor.index === null ? 'New SVN repository layout' : 'Edit SVN repository layout'}
+        title={layoutEditor.index === null ? 'New repository layout' : 'Edit repository layout'} closeLabel="Close repository layout editor" onClose={() => setLayoutEditor(null)}
+        actions={<>
+          <Button size="sm" onClick={() => setLayoutEditor(null)}>Cancel</Button>
+          <Button size="sm" variant="primary" disabled={Boolean(layoutEditorProblem)} onClick={applyLayout}>{layoutEditor.index === null ? 'Add layout' : 'Apply'}</Button>
+        </>}>
             {([
               ['repository', 'Repository root URL or UUID', 'https://svn.example.com/repo'],
               ['trunk', 'Main line folder', 'trunk'],
@@ -156,15 +146,7 @@ export const VcsSettingsSection = forwardRef<VcsSettingsSectionHandle>(function 
               </SettingsField>
             ))}
             {layoutEditorProblem && <p id="svn-layout-problem" className="text-xs" style={{ color: 'var(--error)' }}>{layoutEditorProblem}</p>}
-          </div>
-          <footer className="uam-central-dialog__foot">
-            <div className="flex items-center justify-end gap-2">
-              <Button size="sm" onClick={() => setLayoutEditor(null)}>Cancel</Button>
-              <Button size="sm" variant="primary" disabled={Boolean(layoutEditorProblem)} onClick={applyLayout}>{layoutEditor.index === null ? 'Add layout' : 'Apply'}</Button>
-            </div>
-          </footer>
-        </div>}
-      </Overlay>
+      </Dialog>}
     </Presence>
     <ConfirmDialog open={Boolean(exit)} busy={saving} title="Discard unsaved VCS changes?" confirmLabel="Discard and leave" cancelLabel="Keep editing"
       onCancel={() => setExit(null)}

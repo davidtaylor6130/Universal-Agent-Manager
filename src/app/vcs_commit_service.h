@@ -3,6 +3,8 @@
 #include "app/svn_failure.h"
 #include "common/state/app_state.h"
 
+#include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <stop_token>
@@ -20,6 +22,8 @@ namespace uam
 	/// <summary>Start one snapshot worker per chat; provider launches wait for its durable result.</summary>
 	ChatBaselineReadiness PrepareChatRepositoryBaseline(AppState& app, const ChatSession& chat, std::string* error_out = nullptr, std::shared_ptr<std::stop_source>* cancellation_out = nullptr, bool retry_failed = false);
 	void CancelChatRepositoryBaseline(AppState& app, const std::string& chat_id);
+	/// <summary>For a deleted chat: cancels a running capture and removes an SVN baseline's record and saved file copies.</summary>
+	void DeleteChatRepositoryBaseline(AppState& app, const std::string& chat_id);
 	ChatBaselineReadiness WaitForChatRepositoryBaseline(const std::shared_ptr<ChatBaselinePreparation>& task, std::stop_token cancellation, std::string* error_out);
 
 	enum class VcsType
@@ -214,6 +218,9 @@ namespace uam
 		/// <summary>Runs the remote (no local filesystem) SVN selection scheduler against an injected `svn args...` runner.</summary>
 		static bool CommitSvnSelectionForTests(const std::function<ProcessExecutionResult(const std::vector<std::string>&)>& svn, const std::string& message, const std::vector<std::string>& files, std::string& error);
 		/// <summary>Applies SVN line counts to status rows through an injected `svn args...` runner.</summary>
+		/// <summary>Overrides the SVN chat baseline's limits (all files and bytes, one unversioned folder's, capture time).</summary>
+		static void SetSvnBaselineLimitsForTests(std::size_t files, std::uintmax_t bytes, std::size_t folder_files, std::uintmax_t folder_bytes, std::chrono::milliseconds time_budget);
+		static void ResetSvnBaselineLimitsForTests();
 		static void ApplySvnLineStatsForTests(const std::function<ProcessExecutionResult(const std::vector<std::string>&)>& svn, std::vector<VcsChangedFile>& files);
 	};
 } // namespace uam
