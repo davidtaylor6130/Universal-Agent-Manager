@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react'
-import { Target, MoreHorizontal, Check, Pause, Play, Trash2, Pencil } from 'lucide-react'
+import { CircleAlert, Target, MoreHorizontal, Check, Pause, Play, Trash2, Pencil } from 'lucide-react'
 import type { Goal } from '../../types/goal'
 import { Button, IconButton, MenuItem, StatusDot, Swap, Tooltip, ViewportMenu, usePresence, type StatusTone, FieldError, Notice } from '../ui'
 import './GoalBanner.css'
@@ -164,7 +164,10 @@ export function GoalBanner({ goal, onComplete, onPause, onResume, onRestart, tur
         <Target size={16} style={{ color: 'var(--accent)', flexShrink: 0 }} aria-hidden />
         <Tooltip label={goal.executionOwner === 'provider' ? 'Provider managed' : 'UAM managed'}>
           <span className="uam-goal-pill" data-tone={tone}>
-            <StatusDot tone={tone} pulse={goal.status === 'active'} size={7} />
+            {/* Blocked needs attention rather than reporting a failure: a circle alert, never the cross (X stays dismiss-only). */}
+            {goal.status === 'blocked'
+              ? <CircleAlert size={12} className="shrink-0" style={{ color: 'var(--error)' }} aria-hidden />
+              : <StatusDot tone={tone} pulse={goal.status === 'active'} size={7} />}
             {statusLabel(goal.status)}
           </span>
         </Tooltip>

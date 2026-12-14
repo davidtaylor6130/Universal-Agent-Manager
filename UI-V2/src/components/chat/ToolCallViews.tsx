@@ -242,8 +242,8 @@ export function PermissionInlineCard({
         <p className="mb-2 text-[11px]" data-testid="permission-rule-notice" style={{ color: 'var(--text-2)' }}>{permission.ruleNotice}</p>
       )}
       {permission.safetyRequiresApproval && (
-        <Notice tone="warning" role="alert" title={`${permission.safetyRisk === 'warn_high' ? 'High-risk' : 'Command safety'} warning`} dismissible={false}>
-          ({permission.safetyTier ?? 'medium'} tier). Approve or deny this action.
+        <Notice tone="warning" role="alert" title={permission.safetyRisk === 'warn_high' ? 'High-risk command' : 'Command safety warning'} dismissible={false}>
+          Safety tier: {permission.safetyTier ?? 'medium'}. Approve or deny this action.
         </Notice>
       )}
       {waitIsStale && (

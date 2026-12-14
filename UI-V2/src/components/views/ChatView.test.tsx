@@ -1866,7 +1866,8 @@ describe('ChatView', () => {
       expect(getVcsCommitStatus).toHaveBeenCalledWith('chat-1', 'git', expect.objectContaining({ comparisonRef: 'chat', reportFailure: true }))
       const summary = host.querySelector('[aria-label="Review changes"]') as HTMLElement
       expect(summary).not.toBeNull()
-      expect(summary.querySelector('[role="alert"]')?.textContent).toContain('Could not read changes. The remote runner request failed.')
+      expect(summary.querySelector('[role="alert"] .font-semibold')?.textContent).toBe('Could not read changes')
+      expect(summary.querySelector('[role="alert"]')?.textContent).toContain('The remote runner request failed.')
       const retry = [...summary.querySelectorAll('button')].find((button) => button.textContent === 'Retry') as HTMLButtonElement
       await act(async () => { retry.click(); await Promise.resolve() })
       expect(summaryReads).toBe(2)
@@ -4681,7 +4682,8 @@ describe('ChatView', () => {
       button.textContent?.includes('Allow once')
     )
     expect(allowButton).toBeTruthy()
-    expect(host.querySelector('[role="alert"]')?.textContent).toContain('Command safety warning (low tier)')
+    expect(host.querySelector('[role="alert"] .font-semibold')?.textContent).toBe('Command safety warning')
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain('Safety tier: low. Approve or deny this action.')
 
     act(() => {
       allowButton?.dispatchEvent(new MouseEvent('click', { bubbles: true }))

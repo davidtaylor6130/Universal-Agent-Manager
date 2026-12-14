@@ -94,12 +94,14 @@
   flex-wrap: wrap;
   gap: var(--sp-2);
 }
-.uam-usage-chip {
+/* A compact Chip: doubled class so it wins over .uam-chip in any stylesheet order; six providers fit one row at 1280px. */
+.uam-chip.uam-usage-chip {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   height: 32px;
-  padding: 0 12px 0 10px;
+  padding: 0 10px 0 8px;
+  font-weight: var(--fw-normal);
   border: 1px solid var(--border);
   border-radius: var(--r-full);
   background: transparent;

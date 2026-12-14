@@ -3989,7 +3989,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                   {repositoryChanges?.error && (repositoryBaselineMissing ? (
                     <p role="status" className="px-3 py-2" style={{ color: 'var(--text-2)' }}>Unavailable for this chat. {repositoryChanges.error}</p>
                   ) : (
-                    <div className="px-3 pt-2"><Notice tone="error" title="Could not read changes." dismissible={false}
+                    <div className="px-3 pt-2"><Notice tone="error" title="Could not read changes" dismissible={false}
                       actions={<Button type="button" size="sm" variant="secondary" onClick={() => setRepositoryReviewRetry((count) => count + 1)}>Retry</Button>}>{repositoryChanges.error}</Notice></div>
                   ))}
                   {repositoryChanges?.warning && !repositoryChanges.error && (
