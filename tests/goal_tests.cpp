@@ -942,9 +942,9 @@ UAM_TEST(GoalReviewPromptCarriesCappedWorkspaceChangesAndAcceptedGitReads)
 	UAM_ASSERT(uam::GoalService::SummarizeWorkspaceChanges({}).empty());
 	Goal goal;
 	goal.objective = "Add the parser.";
-	const std::string review = uam::GoalService::BuildReviewPrompt(goal, goal.objective, "Done.", 0, false, summary);
+	const std::string review = uam::GoalService::BuildReviewPrompt(goal, goal.objective, "Done.", 0, false, summary, uam::VcsType::Git);
 	UAM_ASSERT(review.find("<workspaceChanges>\nM src/file_0.cpp") != std::string::npos);
-	UAM_ASSERT(uam::GoalService::BuildReviewPrompt(goal, goal.objective, "Done.").find("<workspaceChanges>") == std::string::npos);
+	UAM_ASSERT(uam::GoalService::BuildReviewPrompt(goal, goal.objective, "Done.", 0, false, {}, uam::VcsType::Git).find("<workspaceChanges>") == std::string::npos);
 	// The commands the prompt names pass the reviewer's read-only ceiling; compound forms do not.
 	// Every command the prompt names passes the reviewer's read-only ceiling exactly as written; compound or
 	// unsafe forms do not.
@@ -989,7 +989,6 @@ UAM_TEST(GoalReviewPromptNamesReadsForTheWorkspaceVcs)
 	// Git keeps its reads; an undetected system (an SSH workspace) is given both.
 	const std::string git_review = uam::GoalService::BuildReviewPrompt(goal, goal.objective, "Done.", 0, false, {}, uam::VcsType::Git);
 	UAM_ASSERT(names(git_review, git) && git_review.find("`svn ") == std::string::npos);
-	UAM_ASSERT_EQ(git_review, uam::GoalService::BuildReviewPrompt(goal, goal.objective, "Done."));
 	const std::string unknown_review = uam::GoalService::BuildReviewPrompt(goal, goal.objective, "Done.", 0, false, {}, std::nullopt);
 	UAM_ASSERT(names(unknown_review, git) && names(unknown_review, svn));
 	UAM_ASSERT(unknown_review.find("in an SVN working copy") != std::string::npos);
@@ -1094,7 +1093,7 @@ UAM_TEST(GoalServiceSmallModelPromptPlansThenExecutesOneDurableStep)
 	UAM_ASSERT(worker_prompt.find("Parser test reproduces the failure") != std::string::npos);
 
 	goal.loop_count = 0;
-	const std::string review_prompt = uam::GoalService::BuildReviewPrompt(goal, goal.objective, "1. Inspect parser\n2. Add guard", 0, true);
+	const std::string review_prompt = uam::GoalService::BuildReviewPrompt(goal, goal.objective, "1. Inspect parser\n2. Add guard", 0, true, {}, uam::VcsType::Git);
 	UAM_ASSERT(review_prompt.find("mandatory planning turn") != std::string::npos);
 	UAM_ASSERT(review_prompt.find("ONLY output must be a single JSON object") != std::string::npos);
 	UAM_ASSERT(review_prompt.find("never add, remove, rename, split, merge, duplicate, or reorder steps") != std::string::npos);
@@ -2261,6 +2260,58 @@ UAM_TEST(AcpLegacyGoalIterationSwapsReviewerAndWorkerModelsFromOwner)
 	(void)uam::StopAcpSession(app, stored_iteration.id);
 }
 
+UAM_TEST(GoalReviewPromptUsesSvnReadsInSvnWorkspace)
+{
+	// The reviewer of a goal in an SVN working copy is given SVN's reads, detected from the workspace rather than assumed.
+	TempDir temp("uam-goal-review-svn");
+	ScopedEnvVar scoped_path("PATH", InstallSilentGoalProviderShims(temp));
+	const ScopedCleanSvnStatus clean_svn;
+	const fs::path working_copy = temp.root / "working-copy";
+	fs::create_directories(working_copy / ".svn");
+	uam::AppState app;
+	app.data_root = temp.root;
+	// Launching the reviewer must not isolate the working copy first; only the review prompt is under test.
+	app.settings.git_auto_worktree = false;
+	app.settings.git_snapshot_svn = false;
+
+	ChatSession owner;
+	owner.id = "goal-owner";
+	owner.provider_id = "gemini-cli";
+	owner.workspace_directory = working_copy.string();
+	Goal goal;
+	goal.id = "goal-svn-review";
+	goal.objective = "Fix the SVN parser.";
+	goal.status = GoalStatus::Active;
+	owner.active_goal_id = goal.id;
+	owner.goals.push_back(goal);
+	app.chats.push_back(std::move(owner));
+
+	ChatSession iteration;
+	iteration.id = "svn-iteration";
+	iteration.provider_id = "gemini-cli";
+	iteration.workspace_directory = working_copy.string();
+	iteration.goal_owner_chat_id = "goal-owner";
+	iteration.goal_iteration_goal_id = goal.id;
+	iteration.goal_iteration_turn_kind = "worker_continuation";
+	iteration.messages.push_back({MessageRole::User, "Fix the parser."});
+	iteration.messages.push_back({MessageRole::Assistant, "Fixed the parser."});
+	app.chats.push_back(std::move(iteration));
+
+	auto session = std::make_unique<uam::AcpSessionState>();
+	session->chat_id = "svn-iteration";
+	session->provider_id = "gemini-cli";
+	session->turn_user_message_index = 0;
+	session->turn_assistant_message_index = 1;
+	uam::AcpSessionState* raw_session = session.get();
+	app.acp_sessions.push_back(std::move(session));
+
+	uam::acp_detail::ScheduleGoalReviewAfterSuccessfulTurn(app, *raw_session, app.chats.back(), nullptr);
+	UAM_ASSERT_EQ(raw_session->goal_turn_kind, std::string("review"));
+	UAM_ASSERT(raw_session->queued_prompt.find("Accepted SVN reads: `svn status`") != std::string::npos);
+	UAM_ASSERT(raw_session->queued_prompt.find("`git ") == std::string::npos);
+	(void)uam::StopAcpSession(app, "svn-iteration");
+}
+
 UAM_TEST(ChatRepositoryPersistsPausedGoalProgressState)
 {
 	TempDir temp("uam-goal-progress-state");
@@ -2473,7 +2524,7 @@ UAM_TEST(GoalServiceReviewPromptKeepsTextTailsAndListsBlockerKinds)
 	goal.objective = "Ship the fix.";
 	const std::string assistant = std::string(20000, 'a') + "WORKER-END";
 	const std::string user = std::string(10000, 'u') + "USER-END";
-	const std::string prompt = uam::GoalService::BuildReviewPrompt(goal, user, assistant);
+	const std::string prompt = uam::GoalService::BuildReviewPrompt(goal, user, assistant, 0, false, {}, uam::VcsType::Git);
 	UAM_ASSERT(prompt.find("WORKER-END") != std::string::npos);
 	UAM_ASSERT(prompt.find("USER-END") != std::string::npos);
 	UAM_ASSERT(prompt.find("[... 12010 earlier characters omitted ...]") != std::string::npos);
@@ -2484,12 +2535,12 @@ UAM_TEST(GoalServiceReviewPromptKeepsTextTailsAndListsBlockerKinds)
 	// A cut never starts inside a UTF-8 character.
 	std::string wide;
 	for (int i = 0; i < 5000; ++i) wide += "\xC3\xA9"; // e-acute, two bytes
-	const std::string wide_prompt = uam::GoalService::BuildReviewPrompt(goal, goal.objective, wide);
+	const std::string wide_prompt = uam::GoalService::BuildReviewPrompt(goal, goal.objective, wide, 0, false, {}, uam::VcsType::Git);
 	const std::size_t marker = wide_prompt.find("omitted ...]\n");
 	UAM_ASSERT(marker != std::string::npos);
 	UAM_ASSERT_EQ(static_cast<unsigned char>(wide_prompt[marker + 13]), 0xC3u);
 	// Short text is unchanged.
-	UAM_ASSERT(uam::GoalService::BuildReviewPrompt(goal, goal.objective, "Done.").find("omitted") == std::string::npos);
+	UAM_ASSERT(uam::GoalService::BuildReviewPrompt(goal, goal.objective, "Done.", 0, false, {}, uam::VcsType::Git).find("omitted") == std::string::npos);
 }
 
 namespace
@@ -4732,13 +4783,13 @@ UAM_TEST(GoalPromptCompactionPreservesDistinctTasksAndVerificationRules)
 	UAM_ASSERT(no_duplicate.find("verifying every requirement against current state") != std::string::npos);
 	UAM_ASSERT(continuation.find("verifying every requirement against current state") != std::string::npos);
 	UAM_ASSERT(continuation.find("used=12 budget=100 remaining=88") != std::string::npos);
-	const std::string review = uam::GoalService::BuildReviewPrompt(goal, "  " + goal.objective + "\n", "Tests passed.", 0);
+	const std::string review = uam::GoalService::BuildReviewPrompt(goal, "  " + goal.objective + "\n", "Tests passed.", 0, false, {}, uam::VcsType::Git);
 	UAM_ASSERT(review.find("recentUserPrompt") == std::string::npos);
 	UAM_ASSERT(review.find(goal.objective) != std::string::npos);
 	UAM_ASSERT(review.find("Tests passed.") != std::string::npos);
 	UAM_ASSERT(review.find("Do not output") == std::string::npos);
 	UAM_ASSERT(review.find("do not edit files or run mutating commands") != std::string::npos);
-	const std::string distinct = uam::GoalService::BuildReviewPrompt(goal, "Check rollback safety too.", "Tests passed.", 3);
+	const std::string distinct = uam::GoalService::BuildReviewPrompt(goal, "Check rollback safety too.", "Tests passed.", 3, false, {}, uam::VcsType::Git);
 	UAM_ASSERT(distinct.find("<recentUserPrompt>\nCheck rollback safety too.") != std::string::npos);
 	UAM_ASSERT(distinct.find("<loopDetection>") != std::string::npos);
 	for (int index = 0; index < 15; ++index)
@@ -4746,7 +4797,7 @@ UAM_TEST(GoalPromptCompactionPreservesDistinctTasksAndVerificationRules)
 		goal.completed_items.push_back("Verified step " + std::to_string(index));
 		goal.remaining_items.push_back("Pending step " + std::to_string(index));
 	}
-	const std::string full_ledger = uam::GoalService::BuildReviewPrompt(goal, goal.objective, "Checked one step.", 0, true);
+	const std::string full_ledger = uam::GoalService::BuildReviewPrompt(goal, goal.objective, "Checked one step.", 0, true, {}, uam::VcsType::Git);
 	UAM_ASSERT(full_ledger.find("Verified step 0\n") != std::string::npos);
 	UAM_ASSERT(full_ledger.find("Pending step 14\n") != std::string::npos);
 	goal.completed_items.clear();

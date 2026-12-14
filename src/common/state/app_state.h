@@ -799,6 +799,10 @@ namespace uam
 		std::string chat_id;
 		std::string provider_id;
 		std::string process_execution_host_id;
+#if defined(UAM_ENABLE_RUNTIME_CUSTOM_ACP) && UAM_ENABLE_RUNTIME_CUSTOM_ACP
+		/// The Custom ACP agent the chat named when this process was prepared (#523); never persisted.
+		std::string custom_acp_agent_id;
+#endif
 		/// Volatile shutdown projection fence captured at runtime creation, never native/input authority.
 		std::shared_ptr<const std::uint8_t> shutdown_chat_incarnation;
 		std::filesystem::path shutdown_data_root;
