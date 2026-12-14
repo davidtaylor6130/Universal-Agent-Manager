@@ -757,6 +757,9 @@ namespace uam
 			w.Set("serviceTierExplicit", session.service_tier_explicit);
 			w.Set("approvalMode", session.approval_mode);
 			w.Set("uamAgentId", uam::strings::NonEmptyOrFallback(session.uam_agent_id, "build"));
+#if UAM_ENABLE_RUNTIME_CUSTOM_ACP
+			if (!session.custom_acp_agent_id.empty()) w.Set("customAcpAgentId", session.custom_acp_agent_id);
+#endif
 			w.Set("uamControlEnabled", session.uam_control_enabled);
 			w.Set("commandSafetyTier", session.command_safety_tier);
 			w.Set("computerUseEnabled", session.computer_use_enabled);
