@@ -6,6 +6,7 @@
 #include "app/chat_domain_service.h"
 #include "app/computer_use_service.h"
 #include "app/git_worktree_service.h"
+#include "app/vcs_provider.h"
 #include "app/worktree_launch_preparation_service.h"
 #include "app/persistence_coordinator.h"
 #include "app/provider_resolution_service.h"
@@ -325,7 +326,7 @@ namespace
 
 		for (const std::string& deleted_chat_id : deleted_chat_ids)
 		{
-			uam::CancelChatRepositoryBaseline(app, deleted_chat_id);
+			uam::DeleteChatRepositoryBaseline(app, deleted_chat_id);
 			app.resolved_native_sessions_by_chat_id.erase(deleted_chat_id);
 			app.chats_with_unseen_updates.erase(deleted_chat_id);
 			app.collapsed_branch_chat_ids.erase(deleted_chat_id);
@@ -2163,7 +2164,7 @@ bool uam::BranchFromMessageAndRetry(AppState& app, const std::string& source_cha
 		return false;
 	}
 	std::string worktree_cleanup_error;
-	if (!uam::GitWorktreeService().RemoveUnusedBranchWorktree(app, branch_snapshot, &worktree_cleanup_error))
+	if (!uam::IsolationProviderFor(app, branch_snapshot).RemoveUnusedBranchIsolation(app, branch_snapshot, &worktree_cleanup_error))
 	{
 		const bool history_restored = SaveChatHistories(app, {branch_snapshot});
 		if (select_chat) ChatDomainService().SelectChatById(app, branch_id);

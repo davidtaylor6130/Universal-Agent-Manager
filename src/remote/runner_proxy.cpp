@@ -700,7 +700,8 @@ namespace uam::remote
 				const std::string name = tool_call && message.contains("params") && message["params"].is_object() && message["params"].contains("name") && message["params"]["name"].is_string()
 				    ? message["params"]["name"].get<std::string>() : std::string{};
 				// Same list as the desktop tool server's card methods: these wait for the user.
-				const bool card = name == "user_question" || name == "goal_create" || name == "chat_create" || name == "computer_use_request";
+				const bool card = name == "user_question" || name == "goal_create" || name == "chat_create" || name == "computer_use_request" ||
+				    name == "secret_request" || name == "chat_message" || name == "handoff";
 				m_pending[message["id"].dump()] = {message["id"], {}, tool_call, card, false};
 			}
 			// The tool server sends no reply for a call its provider cancelled, so stop waiting for one.

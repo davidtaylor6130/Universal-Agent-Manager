@@ -145,6 +145,17 @@ if(UAM_SVN_BRANCH_TESTS_ONLY)
     message(FATAL_ERROR "UAM_SVN_BRANCH_TESTS_ONLY requires UAM_BUILD_TESTS=ON.")
   endif()
   enable_testing()
+  # The SVN Git mirror service (#521) keeps its records as JSON.
+  include(FetchContent)
+  FetchContent_Declare(
+    nlohmann_json
+    URL https://github.com/nlohmann/json/releases/download/v3.11.3/json.tar.xz
+    URL_HASH SHA256=d6c65aca6b1ed68e7a182f4757257b107ae403032760ed6ef121c9d55e81757d
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+  )
+  set(JSON_BuildTests OFF CACHE INTERNAL "")
+  set(JSON_Install OFF CACHE INTERNAL "")
+  FetchContent_MakeAvailable(nlohmann_json)
   add_subdirectory(tests/svn-branch)
   return()
 endif()
@@ -678,6 +689,7 @@ add_library(uam_core_objects OBJECT
   src/app/managed_subagent_control_service.cpp
   src/app/managed_subagent_followup_service.cpp
   src/app/uam_control_service.cpp
+  src/app/uam_control_chat_messages.cpp
   src/app/secret_request_service.cpp
   src/app/automation_api_service.cpp
   src/common/utils/diagnostic_log.cpp
@@ -732,6 +744,8 @@ add_library(uam_core_objects OBJECT
   src/app/svn_branch_service.cpp
   src/app/svn_history.cpp
   src/app/svn_branch_process.cpp
+  src/app/svn_git_mirror_service.cpp
+  src/app/svn_git_mirror_process.cpp
   src/app/svn_failure.cpp
   src/cef/uam_cef_command_line_config.cpp
   src/cef/uam_bridge_request.cpp
@@ -1829,6 +1843,7 @@ if(UAM_BUILD_TESTS)
     tests/svn_commit_scheduling_tests.cpp
     tests/svn_history_tests.cpp
     tests/svn_working_copy_tests.cpp
+    tests/svn_chat_baseline_tests.cpp
     tests/svn_failure_tests.cpp
     tests/native_import_failure_tests.cpp
     tests/empty_native_import_tests.cpp
@@ -1873,6 +1888,7 @@ if(UAM_BUILD_TESTS)
     tests/agent_target_metadata_tests.cpp
     tests/provider_agent_import_tests.cpp
     tests/uam_control_chat_create_tests.cpp
+    tests/uam_control_chat_message_tests.cpp
     tests/pr_watch_tests.cpp
     tests/automation_api_tests.cpp
     tests/timer_service_tests.cpp

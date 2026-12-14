@@ -2516,6 +2516,8 @@ UAM_TEST(VcsChatBaselineLookupPassesThroughSvnCheckoutToGit)
 	svn_only.id = "baseline-svn-only";
 	svn_only.workspace_directory = (temp.root / "svn-only").string();
 	fs::create_directories(temp.root / "svn-only" / ".svn");
+	// A plain SVN working copy gets an SVN baseline only while SVN is enabled (#310).
+	app.settings.svn_enabled = false;
 	UAM_ASSERT(uam::PrepareChatRepositoryBaseline(app, svn_only, &error) == uam::ChatBaselineReadiness::Unavailable);
 }
 
