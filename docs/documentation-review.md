@@ -524,7 +524,7 @@ These questions remain open and await David's decision before the next slices:
 
 ## Shared dialog migration
 
-**Known gap ([#678](https://github.com/davidtaylor6130/Universal-Agent-Manager/issues/678)).** Modal popups now use the shared [Dialog](ui/primitives.md). The Automation token and schedule editors still use the legacy `.uam-mcp-dialog` panel while their own work is in progress, and the larger New chat, Memory library, Markdown store and remote directory windows keep their own panels on Overlay; they move to Dialog in follow-up work.
+**Known gap ([#678](https://github.com/davidtaylor6130/Universal-Agent-Manager/issues/678)).** Modal popups now use the shared [Dialog](ui/primitives.md). The Automation token and schedule editors still use the legacy `.uam-mcp-dialog` panel while their own work is in progress, and the larger New chat, Memory library, Markdown store and remote directory windows keep their own panels on Overlay; they move to Dialog in follow-up work. Alert boxes and inline error text use Notice and [FieldError](ui/primitives.md) ([#680](https://github.com/davidtaylor6130/Universal-Agent-Manager/issues/680)); the remaining hand-styled alerts are the interface recovery screen (it must render without the themed components), the composer dictation line, chat transcript delivery rows, lines that switch between status and alert, the phone companion's own styles and the excluded Automation and Custom ACP agent settings.
 
 ## VCS isolation behind the interface
 

@@ -54,22 +54,8 @@
 }
 
 /* Header status: one muted icon; details live in its tooltip and a screen-reader list. */
-.uam-usage-status {
-  display: inline-grid;
-  place-items: center;
-  width: 24px;
-  height: 24px;
-  border: 0;
-  border-radius: var(--r-sm);
-  background: transparent;
-  color: var(--text-3);
-  cursor: pointer;
-  transition: background var(--dur-fast) var(--ease-out-soft), color var(--dur-fast) var(--ease-out-soft);
-}
-.uam-usage-status:hover { background: var(--surface-high); color: var(--text-2); }
+/* The status IconButton keeps its own look; only the attention colour is the page's. */
 .uam-usage-status.is-attention { color: var(--warning); }
-.uam-usage-status:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-offset); }
-.uam-usage-status.is-open { background: var(--surface-high); }
 
 /* About these figures: the info control's panel. It grows from the control (ViewportMenu) and lists every note. */
 .uam-usage-info { display: grid; gap: var(--sp-2); width: min(26rem, calc(100vw - 16px)); padding: var(--sp-3) var(--sp-4); border: 1px solid var(--border-bright); border-radius: var(--r-md); background: var(--surface); box-shadow: var(--elev-2); }
@@ -108,12 +94,14 @@
   flex-wrap: wrap;
   gap: var(--sp-2);
 }
-.uam-usage-chip {
+/* A compact Chip: doubled class so it wins over .uam-chip in any stylesheet order; six providers fit one row at 1280px. */
+.uam-chip.uam-usage-chip {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   height: 32px;
-  padding: 0 12px 0 10px;
+  padding: 0 10px 0 8px;
+  font-weight: var(--fw-normal);
   border: 1px solid var(--border);
   border-radius: var(--r-full);
   background: transparent;

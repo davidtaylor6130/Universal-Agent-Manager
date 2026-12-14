@@ -410,7 +410,7 @@ export const MemoryLibraryModal = forwardRef<MemoryLibraryHandle, { embedded?: b
   if (!memoryLibraryScope) {
     if (!embedded) return null
     return memoryLibraryError
-      ? <Notice tone="error" dismissible={false} dismissLabel="Dismiss" title="The memory library did not open."
+      ? <Notice tone="error" dismissible={false} dismissLabel="Dismiss" title="The memory library did not open"
           actions={<Button size="sm" onClick={() => void openAllMemoryLibrary()}>Try again</Button>}>{memoryLibraryError}</Notice>
       : <SettingsLoading label="Loading memory library" rows={3} />
   }

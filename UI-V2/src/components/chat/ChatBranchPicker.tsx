@@ -4,7 +4,7 @@ import { createRequestId, sendToCEF } from '../../ipc/cefBridge'
 import { useAppStore } from '../../store/useAppStore'
 import { chatWorktreeBranches, rankBranches } from '../../utils/branchRecency'
 import { reportAppFailure, reportAppNotice } from '../../utils/appFailure'
-import { Button, RowButton, SegmentedControl, Tooltip, ViewportMenu } from '../ui'
+import { Button, RowButton, SegmentedControl, Tooltip, ViewportMenu, FieldError } from '../ui'
 
 export interface ChatBranch {
   name: string
@@ -390,7 +390,7 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
               {vcsType === 'svn' ? 'Loading SVN folders' : 'Loading branches'}
             </div>
           ) : loadError && vcsType !== 'svn' ? (
-            <div role="alert" className="max-h-24 overflow-y-auto break-words px-2 py-2 text-xs" style={{ color: 'var(--error)' }}>{loadError}</div>
+            <div className="max-h-24 overflow-y-auto px-2 py-2"><FieldError>{loadError}</FieldError></div>
           ) : (
             <>
               {vcsType === 'svn' && <div className="space-y-2 px-2 py-2 text-xs" style={{ color: 'var(--text-2)' }}>
@@ -401,7 +401,7 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
                     className="mt-1 w-full rounded-sm bg-transparent px-2 py-1 font-mono outline-none" style={{ border: '1px solid var(--border-bright)', color: 'var(--text)' }} />
                 </label>
                 <Button size="sm" variant="secondary" disabled={!svnParent.trim() || busy} onClick={() => void openPicker()}>Discover folders</Button>
-                {loadError && <div role="alert" style={{ color: 'var(--error)' }}>{loadError}</div>}
+                <FieldError>{loadError}</FieldError>
                 {svnPath && <div className="break-all font-mono">Current: {svnPath}</div>}
               </div>}
               {(vcsType !== 'svn' || Boolean(svnContext?.parent)) && <>
@@ -541,7 +541,7 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
             </>
           )}
           {switchError && (
-            <div role="alert" className="animate-fade-in mt-1 max-h-24 overflow-y-auto break-words px-2 py-1 text-xs" style={{ color: 'var(--error)' }}>{switchError}</div>
+            <div className="animate-fade-in mt-1 max-h-24 overflow-y-auto px-2 py-1"><FieldError>{switchError}</FieldError></div>
           )}
         </ViewportMenu>
       )}

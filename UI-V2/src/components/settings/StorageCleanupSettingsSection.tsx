@@ -1,6 +1,6 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react'
 import { useShallow } from 'zustand/react/shallow'
-import { Button, ConfirmDialog, Reveal, Switch, usePresence } from '../ui'
+import { Button, ConfirmDialog, Reveal, Switch, usePresence, FieldError } from '../ui'
 import { NumberField } from './NumberField'
 import { useAppStore } from '../../store/useAppStore'
 import { reportAppFailure, reportAppNotice } from '../../utils/appFailure'
@@ -70,7 +70,7 @@ export const StorageCleanupSettingsSection = forwardRef<StorageCleanupSettingsSe
       </>}>
       <SettingRow title="Worktree cleanup" description="Removes old worktrees only after safety checks." control={<Switch hideLabel label="Worktree cleanup" checked={draft.enabled} disabled={Boolean(saving)} onChange={(event) => edit({ enabled: event.currentTarget.checked })} />} />
       <SettingRow title="Worktree age" description="Branches and commits are kept." control={number('Worktree retention age', draft.worktree, 1, (value) => edit({ worktree: value }), !draft.enabled)}>
-        {worktreeAlert.mounted && <p role="alert" className="text-xs uam-presence" data-state={worktreeAlert.closing ? 'closed' : 'open'} style={{ color: 'var(--error)' }}>Worktree age must be a whole number from 1 to 3650.</p>}
+        {worktreeAlert.mounted && <FieldError className="uam-presence" data-state={worktreeAlert.closing ? 'closed' : 'open'}>Worktree age must be a whole number from 1 to 3650.</FieldError>}
       </SettingRow>
     </SettingsSection>
     <SettingsSection title="Logs and cache" actions={<>
@@ -80,7 +80,7 @@ export const StorageCleanupSettingsSection = forwardRef<StorageCleanupSettingsSe
       <SettingRow title="Backup log retention" description="Current logs are kept. 0 keeps all backups." control={number('Backup log retention', draft.logs, 0, (value) => edit({ logs: value }))} />
       <SettingRow title="HTTP cache clearing" description="Profiles and sign-in data are kept." control={modes('HTTP cache clearing', draft.periodic, (value) => edit({ periodic: value, cache: value ? (Number(draft.cache) > 0 ? draft.cache : '30') : '0' }))} />
       <Reveal open={draft.periodic}><SettingRow title="Cache interval" description="Starts counting without clearing at once." control={number('HTTP cache interval', draft.cache, 1, (value) => edit({ cache: value }))}>
-        {storageAlert.mounted && <p role="alert" className="text-xs uam-presence" data-state={storageAlert.closing ? 'closed' : 'open'} style={{ color: 'var(--error)' }}>Backup days must be a whole number from 0 to 3650; periodic cache days from 1 to 3650.</p>}
+        {storageAlert.mounted && <FieldError className="uam-presence" data-state={storageAlert.closing ? 'closed' : 'open'}>Backup days must be a whole number from 0 to 3650; periodic cache days from 1 to 3650.</FieldError>}
       </SettingRow></Reveal>
     </SettingsSection>
     <ConfirmDialog open={Boolean(exit)} title="Discard unsaved cleanup changes?" confirmLabel="Discard and leave" cancelLabel="Keep editing"

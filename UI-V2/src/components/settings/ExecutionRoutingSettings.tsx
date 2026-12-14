@@ -4,7 +4,7 @@ import { useAppStore } from '../../store/useAppStore'
 import { boundedRead, sendToCEF, type CEFResponse } from '../../ipc/cefBridge'
 import { NO_EXECUTION_ROUTING, routingConfigurationError, routingFolderRows, sanitizeRepositoryMatches, shortRepositoryIdentity, type ExecutionRoutingSettings as RoutingSettings, type RoutingFolderGroup, type RoutingHostPolicy, type RoutingWorkspaceMapping, type WorkspaceRepositoryMatches } from '../../types/executionRouting'
 import type { ExecutionHost, Folder } from '../../types/session'
-import { Button, Disclosure, IconButton, Presence, Switch, type StatusTone, Reveal } from '../ui'
+import { Button, Disclosure, IconButton, Presence, Switch, type StatusTone, Reveal, FieldError } from '../ui'
 import { NumberField } from './NumberField'
 import { SaveButton, SettingRow, SettingsSection, StatusMark } from './SettingsPrimitives'
 import { MapFolderChooser, type FolderMappingChoice } from './MapFolderChooser'
@@ -190,7 +190,7 @@ export const ExecutionRoutingSettings = /* @__PURE__ */ forwardRef<ExecutionRout
     // A group's default open state is fixed once the repository check settles, so late matches cannot leave it open or closed for the wrong reason; the user's toggle wins.
     const settledOpen = useRef(new Map<string, boolean>())
     const [toggledOpen, setToggledOpen] = useState<Record<string, boolean>>({})
-    const errorText = <Reveal open={!!validationError}><p role="alert" className="uam-rt-error">{validationError}</p></Reveal>
+    const errorText = <Reveal open={!!validationError} className="mr-auto"><FieldError>{validationError}</FieldError></Reveal>
     const footer = variant === 'dialog'
       ? <div className="uam-rt-foot">
           {errorText}
@@ -327,7 +327,7 @@ export const ExecutionRoutingSettings = /* @__PURE__ */ forwardRef<ExecutionRout
         {exit && <div role="group" aria-label="Unsaved routing settings">
             <p className="m-0 text-sm font-semibold">Unsaved routing settings</p>
             <p className="m-0 text-sm" style={{ color: 'var(--text-2)' }}>Your changes have not been saved.</p>
-            <Reveal open={!!(validationError)}><p role="alert" className="uam-rt-error">{validationError}</p></Reveal>
+            <Reveal open={!!(validationError)} className="mr-auto"><FieldError>{validationError}</FieldError></Reveal>
             <div className="uam-rt-foot">
               <Button variant="ghost" size="md" disabled={busy} onClick={() => setExit(null)}>Keep editing</Button>
               <Button variant="secondary" size="md" disabled={busy} onClick={() => { const next = exit; setDraft(structuredClone(saved)); setBaseline(saved); setExit(null); next() }}>Discard</Button>

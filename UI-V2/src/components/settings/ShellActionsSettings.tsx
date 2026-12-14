@@ -6,7 +6,7 @@ import { UnsavedChangesDialog } from './UnsavedChangesDialog'
 import { DEFAULT_PROVIDER_ID, providerRuntimeDescription } from '../../utils/providerMetadata'
 import { buildModelOptions } from '../chat/modelOptions'
 import { ProviderLogo } from '../shared/ProviderLogo'
-import { Button, ConfirmDialog, EXIT_MS, IconButton, MenuSelect, Presence, RowButton, StatusDot, Switch, motionAllowed, scaledMs, usePresence, Reveal } from '../ui'
+import { Button, ConfirmDialog, EXIT_MS, IconButton, MenuSelect, Presence, RowButton, StatusDot, Switch, motionAllowed, scaledMs, usePresence, Reveal, FieldError } from '../ui'
 import { StatusIndicator } from '../shared/StatusIndicator'
 import { SaveButton, SettingRow, SettingsField, SettingsSection } from './SettingsPrimitives'
 
@@ -357,7 +357,7 @@ export const ShellActionsSettings = forwardRef<ShellActionsHandle>(function Shel
         </fieldset>
       </SettingsSection>
 
-      <Reveal open={!!(validationError)}><p role="alert" className="text-xs" style={{ color: 'var(--error)' }}>{validationError}</p></Reveal>
+      <Reveal open={!!(validationError)}><FieldError>{validationError}</FieldError></Reveal>
     </div>
   )
 })
