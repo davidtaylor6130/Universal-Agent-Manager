@@ -1,5 +1,6 @@
 #pragma once
 
+#include "app/git_worktree_service.h"
 #include "app/svn_branch_service.h"
 #include "app/vcs_commit_service.h"
 #include "common/vcs/vcs_provider_declaration.h"
@@ -139,7 +140,50 @@ namespace uam
 		virtual VcsBranchOutcome CheckBranchSwitch(const AppState& snapshot, const ChatSession& chat, const VcsBranchSelection& selection, std::stop_token stop = {}) const = 0;
 		/// <summary>Switches, or creates and switches. `chat` is updated in place when the system records the branch on the chat.</summary>
 		virtual VcsBranchOutcome SwitchBranch(AppState& snapshot, ChatSession& chat, const VcsBranchSelection& selection, std::stop_token stop = {}) const = 0;
+
+		// Workspace isolation (WorkspaceIsolation): the chat's own copy of its workspace. Git isolates in a linked worktree
+		// and SVN in a UAM-managed local Git snapshot of the working copy; both are carried out by GitWorktreeService, which
+		// also keeps the ownership journals, retention and turn checkpoints those copies share. Callers choose the system
+		// with IsolationProviderFor. Each operation has the GitWorktreeService contract of the same name.
+
+		virtual GitWorktreeStatus IsolationStatus(const AppState& app, const ChatSession& chat) const = 0;
+		/// <summary>Creates the saved default isolation before a new local chat launches a provider.</summary>
+		virtual bool PrepareIsolationForFirstLaunch(AppState& app, ChatSession& chat, std::string* error_out = nullptr) const = 0;
+		virtual GitWorktreeOperationResult CreateIsolation(AppState& app, ChatSession& chat) const = 0;
+		/// <summary>Creates the isolation on an owned worker snapshot; records intent before mutation and never saves chat history.</summary>
+		virtual GitWorktreeOperationResult PrepareIsolation(AppState& snapshot, ChatSession& metadata, const GitWorktreeIntentRecorder& record, std::stop_token stop, bool explicit_create = false) const = 0;
+		virtual GitWorktreeOperationResult CreateBranchIsolation(const AppState& app, const ChatSession& source, ChatSession& branch, const std::string& checkpoint_sha) const = 0;
+		virtual bool RemoveUnusedBranchIsolation(const AppState& app, const ChatSession& branch, std::string* error_out = nullptr) const = 0;
+		virtual GitWorktreeOperationResult DiscardIsolatedChanges(AppState& app, ChatSession& chat) const = 0;
+		/// <summary>Ports the isolated changes back to the source workspace with the configured port method.</summary>
+		virtual GitWorktreeOperationResult PortIsolatedChanges(AppState& app, ChatSession& chat) const = 0;
+		/// <summary>Merge or squash port of committed work; `requires_patch_port` when only a patch can carry it back.</summary>
+		virtual GitWorktreeOperationResult PortCommittedChanges(AppState& app, const ChatSession& chat, std::stop_token stop) const = 0;
+		/// <summary>Empty when a chat reference may name this system's isolated copy as a worktree; otherwise the reason it cannot.</summary>
+		virtual std::string_view WorktreeReferenceRefusal() const = 0;
 	};
+
+	/// <summary>The system that isolates this chat's workspace: SVN for an SVN working copy (or a snapshot of one), Git
+	/// otherwise, including plain folders, whose snapshot is a managed local Git repository. Only a local chat with an isolated
+	/// or pending copy is checked on disk (a few file-system checks, no subprocess); any other chat gets the default system
+	/// without file-system access, so UI-thread launches and deletions add no I/O.</summary>
+	const VcsProvider& IsolationProviderFor(const AppState& app, const ChatSession& chat);
+
+	/// <summary>A chat's branch or worktree reference read through the workspace's active system. On failure `error` is
+	/// the user-facing refusal and `conflict` says whether the workspace state (409) rather than the request (400) refused it.</summary>
+	struct VcsChatReference
+	{
+		bool ok = false;
+		bool conflict = true;
+		std::string error;
+		VcsType type = VcsType::Git;
+		std::string workspace_directory;
+		/// Git: the current branch. SVN: the working copy's revision, as its status reports it.
+		std::string branch_name;
+		std::string worktree_directory;
+	};
+	/// <summary>`kind` is "branch" or "worktree". Runs version-control reads; call it on a worker with a snapshot.</summary>
+	VcsChatReference CaptureVcsChatReference(const AppState& snapshot, const ChatSession& chat, std::string_view kind);
 
 	/// <summary>Registered providers in detection order; the first is the default selection.</summary>
 	std::span<const VcsProvider* const> VcsProviders();

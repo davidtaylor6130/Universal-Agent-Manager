@@ -525,3 +525,7 @@ These questions remain open and await David's decision before the next slices:
 ## Shared dialog migration
 
 **Known gap ([#678](https://github.com/davidtaylor6130/Universal-Agent-Manager/issues/678)).** Modal popups now use the shared [Dialog](ui/primitives.md). The Automation token and schedule editors still use the legacy `.uam-mcp-dialog` panel while their own work is in progress, and the larger New chat, Memory library, Markdown store and remote directory windows keep their own panels on Overlay; they move to Dialog in follow-up work.
+
+## VCS isolation behind the interface
+
+**Implementation gap (#519).** Workspace isolation now goes through `VcsProvider` ([VCS boundaries](architecture/vcs-boundaries.md)), and `@branch` reads the chat's active system, so an SVN working copy is referenced by its revision and described to the model as an SVN working copy instead of being refused as "not Git". The composer branch tab is still hidden rather than greyed with a reason when the chat's system or host cannot switch branches. Interim interpretation: that follows in the #519 branch-picker change; Git and SVN isolation behaviour is unchanged.
