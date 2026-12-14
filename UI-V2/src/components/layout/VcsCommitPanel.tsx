@@ -137,6 +137,30 @@ function ConflictActions({ file, kind, disabledReason, onChoose }: { file: VcsCh
   </>
 }
 
+/** Shortens a web address in the middle so its host and last path segments (the branch or repository) stay visible. */
+export function middleTruncateUrl(url: string, max = 44): string {
+  let host = ''
+  let segments: string[] = []
+  try {
+    const parsed = new URL(url)
+    host = parsed.host
+    segments = parsed.pathname.split('/').filter(Boolean)
+  } catch {
+    return url.length <= max ? url : `${url.slice(0, Math.ceil(max / 2) - 1)}…${url.slice(-Math.floor(max / 2))}`
+  }
+  const full = [host, ...segments].join('/')
+  if (full.length <= max) return full
+  // Keep as many trailing segments as fit after `host/…/`; a single over-long segment keeps its end.
+  let tail = ''
+  for (let index = segments.length - 1; index >= 0; index -= 1) {
+    const next = tail ? `${segments[index]}/${tail}` : segments[index]
+    if (`${host}/…/${next}`.length > max && tail) break
+    tail = next
+  }
+  const shown = `${host}/…/${tail}`
+  return shown.length <= max ? shown : `${host}/…${tail.slice(-(Math.max(8, max - host.length - 2)))}`
+}
+
 /** "Open in" menu: the system's actions are read when it opens. The web page goes through the page's external-link route
  * (http and https only) and the folder through the existing open-workspace route, which refuses SSH workspaces itself. */
 function OpenInActions({ chatId, vcsType, onError }: { chatId: string; vcsType: VcsType; onError: (message: string) => void }) {
@@ -144,6 +168,8 @@ function OpenInActions({ chatId, vcsType, onError }: { chatId: string; vcsType: 
   const openSessionWorkspace = useAppStore((s) => s.openSessionWorkspace)
   const [open, setOpen] = useState(false)
   const [actions, setActions] = useState<VcsOpenInAction[] | null>(null)
+  // The menu opens leftwards from the button, so it may use only the panel's width to the button's left.
+  const [maxWidth, setMaxWidth] = useState(320)
   const latestRequestRef = useRef(0)
   const triggerRef = useRef<HTMLButtonElement>(null)
   const presence = usePresence(open)
@@ -151,6 +177,9 @@ function OpenInActions({ chatId, vcsType, onError }: { chatId: string; vcsType: 
   const toggle = () => {
     if (open) { setOpen(false); return }
     const request = ++latestRequestRef.current
+    const button = triggerRef.current?.getBoundingClientRect()
+    const panel = triggerRef.current?.closest('aside')?.getBoundingClientRect()
+    setMaxWidth(button && panel && panel.width > 0 ? Math.max(160, Math.min(320, button.right - panel.left - 8)) : 320)
     setActions(null)
     setOpen(true)
     getVcsOpenIn(chatId, vcsType).then(
@@ -189,7 +218,7 @@ function OpenInActions({ chatId, vcsType, onError }: { chatId: string; vcsType: 
         data-state={presence.closing ? 'closed' : 'open'}
         onRequestClose={() => setOpen(false)}
         className="rounded-md p-1"
-        style={{ minWidth: 220, background: 'var(--surface)', border: '1px solid var(--border-bright)', boxShadow: 'var(--elev-3)' }}
+        style={{ minWidth: Math.min(220, maxWidth), maxWidth, background: 'var(--surface)', border: '1px solid var(--border-bright)', boxShadow: 'var(--elev-3)' }}
       >
         {actions === null
           ? <MenuItem icon={<LoaderCircle size={14} aria-hidden className="animate-spin motion-reduce:animate-none" />} label="Reading the repository…" disabled />
@@ -198,7 +227,7 @@ function OpenInActions({ chatId, vcsType, onError }: { chatId: string; vcsType: 
               key={action.id}
               icon={action.id === 'browser' ? <Globe size={14} aria-hidden /> : <FolderOpen size={14} aria-hidden />}
               label={action.label}
-              detail={action.id === 'browser' ? action.url : action.disabledReason || undefined}
+              detail={action.id === 'browser' ? <span className="font-mono" title={action.url}>{middleTruncateUrl(action.url)}</span> : action.disabledReason || undefined}
               detailLayout="stacked"
               disabled={Boolean(action.disabledReason)}
               disabledReason={action.disabledReason || undefined}

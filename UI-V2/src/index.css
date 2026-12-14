@@ -1648,6 +1648,8 @@ summary,
 }
 .uam-iconbtn:disabled, .uam-iconbtn[aria-disabled="true"] { opacity: 0.45; cursor: not-allowed; }
 .uam-iconbtn.is-active { background: var(--accent-dim); color: var(--accent); }
+/* A menu trigger stays held while its menu is open. */
+.uam-iconbtn[aria-haspopup="menu"][aria-expanded="true"] { background: var(--sidebar-item-hover); color: var(--text); }
 .uam-iconbtn--solid { background: var(--surface); border-color: var(--border-bright); }
 .uam-iconbtn--danger:hover:not(:disabled) { background: var(--error-dim); color: color-mix(in srgb, var(--error) 72%, var(--text)); }
 
@@ -1752,7 +1754,13 @@ summary,
 }
 .uam-menu-item:hover:not([aria-disabled="true"]) { background: var(--sidebar-item-hover); color: var(--text); }
 .uam-menu-item:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-inset); }
-.uam-menu-item[aria-disabled="true"] { opacity: .5; cursor: default; }
+/* A disabled item dims its icon and label only; its detail keeps its token, and a reason reads as secondary text. */
+.uam-menu-item[aria-disabled="true"] { cursor: default; }
+.uam-menu-item[aria-disabled="true"] .uam-menu-item__icon,
+.uam-menu-item[aria-disabled="true"] .uam-menu-item__label,
+.uam-menu-item[aria-disabled="true"] .uam-menu-item__trailing,
+.uam-menu-item[aria-disabled="true"] .uam-menu-kbd { opacity: .5; }
+.uam-menu-item.has-reason .uam-menu-item__detail { color: var(--text-2); }
 .uam-menu-item--danger { color: var(--error); }
 .uam-menu-item--danger:hover:not([aria-disabled="true"]) { background: var(--error-dim); color: var(--error); }
 .uam-menu-item.is-selected { color: var(--text); }

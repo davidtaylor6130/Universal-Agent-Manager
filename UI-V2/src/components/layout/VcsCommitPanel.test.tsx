@@ -2,7 +2,7 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useAppStore } from '../../store/useAppStore'
-import { VcsCommitPanel } from './VcsCommitPanel'
+import { VcsCommitPanel, middleTruncateUrl } from './VcsCommitPanel'
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
@@ -241,5 +241,45 @@ describe('open in actions', () => {
     expect(reveal.title).toBe(reason)
     await act(async () => reveal.click())
     expect(openSessionWorkspace).not.toHaveBeenCalled()
+  })
+
+  it('shortens a long address in the middle, keeping the host and the branch', () => {
+    expect(middleTruncateUrl('https://github.com/owner/repo')).toBe('github.com/owner/repo')
+    const svn = middleTruncateUrl('https://svn.example.org:8443/repos/very-long-project-name/branches/feature-login-rework')
+    expect(svn.startsWith('svn.example.org:8443/…/')).toBe(true)
+    expect(svn.endsWith('feature-login-rework')).toBe(true)
+    expect(svn.length).toBeLessThanOrEqual(44)
+    const single = middleTruncateUrl(`https://host.example.org/${'x'.repeat(80)}-tail`)
+    expect(single.startsWith('host.example.org/…')).toBe(true)
+    expect(single.endsWith('-tail')).toBe(true)
+    expect(single.length).toBeLessThanOrEqual(44)
+  })
+
+  it('holds the trigger open, bounds the menu to the panel and shows the full address on hover', async () => {
+    withStatus(['openIn'])
+    const url = 'https://svn.example.org/repos/very-long-project-name/branches/feature-login-rework'
+    useAppStore.setState({ getVcsOpenIn: vi.fn(async () => [{ id: 'browser' as const, label: 'Open remote in browser', url, disabledReason: '' }]) })
+    await act(async () => root.render(<VcsCommitPanel />))
+    const rect = (left: number, right: number) => ({ left, right, width: right - left, top: 0, bottom: 20, height: 20, x: left, y: 0, toJSON: () => ({}) }) as DOMRect
+    vi.spyOn(host.querySelector('aside')!, 'getBoundingClientRect').mockReturnValue(rect(400, 640))
+    vi.spyOn(trigger()!, 'getBoundingClientRect').mockReturnValue(rect(560, 590))
+    expect(trigger()!.getAttribute('aria-expanded')).toBe('false')
+    await act(async () => trigger()!.click())
+    expect(trigger()!.getAttribute('aria-expanded')).toBe('true')
+    expect(trigger()!.getAttribute('aria-haspopup')).toBe('menu')
+    const menu = document.querySelector<HTMLElement>('[role="menu"][aria-label="Open in"]')!
+    // 590 - 400 - 8: only the panel's width to the button's left.
+    expect(menu.style.maxWidth).toBe('182px')
+    const shown = items()[0].querySelector<HTMLElement>('[title]')!
+    expect(shown.title).toBe(url)
+    expect(shown.textContent).toBe(middleTruncateUrl(url))
+  })
+
+  it('marks an unavailable action with its reason so the reason reads as secondary text', async () => {
+    withStatus(['openIn'])
+    useAppStore.setState({ getVcsOpenIn: vi.fn(async () => [{ id: 'reveal' as const, label: 'Reveal folder', url: '', disabledReason: 'Only a workspace on this computer can be revealed.' }]) })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await act(async () => trigger()!.click())
+    expect(items()[0].classList.contains('has-reason')).toBe(true)
   })
 })
