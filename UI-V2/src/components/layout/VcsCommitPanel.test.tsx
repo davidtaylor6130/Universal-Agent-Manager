@@ -257,7 +257,7 @@ describe('open in actions', () => {
     useAppStore.setState({ getVcsOpenIn: vi.fn(async () => [{ id: 'browser' as const, label: 'Open remote in browser', url, disabledReason: '' }]) })
     await act(async () => root.render(<VcsCommitPanel />))
     const rect = (left: number, right: number) => ({ left, right, width: right - left, top: 0, bottom: 20, height: 20, x: left, y: 0, toJSON: () => ({}) }) as DOMRect
-    vi.spyOn(host.querySelector('aside')!, 'getBoundingClientRect').mockReturnValue(rect(400, 640))
+    const panelRect = vi.spyOn(host.querySelector('aside')!, 'getBoundingClientRect').mockReturnValue(rect(400, 640))
     vi.spyOn(trigger()!, 'getBoundingClientRect').mockReturnValue(rect(560, 590))
     expect(trigger()!.getAttribute('aria-expanded')).toBe('false')
     await act(async () => trigger()!.click())
@@ -268,13 +268,24 @@ describe('open in actions', () => {
     expect(menu.style.maxWidth).toBe('182px')
     const shown = items()[0].querySelector<HTMLElement>('[title]')!
     expect(shown.title).toBe(url)
-    // Only the head may give way; the branch tail never shrinks unless it alone is wider than the line.
+    // Only the head may give way; the branch tail never shrinks and wraps (to a second line, then within itself) instead of being cut.
     const [head, tail] = Array.from(shown.children) as HTMLElement[]
     expect(head.textContent).toBe('svn.example.org/repos/very-long-project-name/')
     expect(tail.textContent).toBe('branches/feature-login-rework')
-    expect(head.style.flex).toBe('0 1 auto')
+    expect(shown.className).toContain('flex-wrap')
+    expect(head.style.flex).toBe('1 1 8ch')
+    expect(head.style.maxWidth).toBe('max-content')
     expect(tail.style.flex).toBe('0 0 auto')
     expect(tail.style.maxWidth).toBe('100%')
+    expect(tail.style.whiteSpace).toBe('normal')
+    expect(tail.style.overflowWrap).toBe('anywhere')
+    expect(tail.className).not.toContain('truncate')
+
+    // A wide panel lets the menu grow to 420px, never further.
+    await act(async () => trigger()!.click())
+    panelRect.mockReturnValue(rect(0, 640))
+    await act(async () => trigger()!.click())
+    expect(document.querySelector<HTMLElement>('[role="menu"][aria-label="Open in"]')!.style.maxWidth).toBe('420px')
   })
 
   it('marks an unavailable action with its reason so the reason reads as secondary text', async () => {

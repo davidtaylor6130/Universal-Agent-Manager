@@ -155,12 +155,13 @@ export function splitUrlForDisplay(url: string): { head: string; tail: string } 
   return { head: `${[host, ...kept].join('/')}/`, tail: segments.slice(-take).join('/') }
 }
 
-/** The address line of the browser action: only the head shrinks to an ellipsis; the tail keeps its width unless it alone overflows. */
+/** The browser action's address: on one line the head shrinks to an ellipsis and the tail keeps its width; when the tail cannot
+ * fit beside a short head it moves to a second line, and it wraps within itself only when it alone is wider than the menu. */
 function OpenInAddress({ url }: { url: string }) {
   const { head, tail } = splitUrlForDisplay(url)
-  return <span className="flex min-w-0 font-mono" title={url}>
-    <span className="min-w-0 truncate" style={{ flex: '0 1 auto' }}>{head}</span>
-    {tail && <span className="truncate" style={{ flex: '0 0 auto', maxWidth: '100%' }}>{tail}</span>}
+  return <span className="flex min-w-0 flex-wrap font-mono" title={url}>
+    <span className="truncate" style={{ flex: '1 1 8ch', maxWidth: 'max-content' }}>{head}</span>
+    {tail && <span style={{ flex: '0 0 auto', maxWidth: '100%', whiteSpace: 'normal', overflowWrap: 'anywhere' }}>{tail}</span>}
   </span>
 }
 
@@ -172,7 +173,7 @@ function OpenInActions({ chatId, vcsType, onError }: { chatId: string; vcsType: 
   const [open, setOpen] = useState(false)
   const [actions, setActions] = useState<VcsOpenInAction[] | null>(null)
   // The menu opens leftwards from the button, so it may use only the panel's width to the button's left.
-  const [maxWidth, setMaxWidth] = useState(320)
+  const [maxWidth, setMaxWidth] = useState(420)
   const latestRequestRef = useRef(0)
   const triggerRef = useRef<HTMLButtonElement>(null)
   const presence = usePresence(open)
@@ -182,7 +183,7 @@ function OpenInActions({ chatId, vcsType, onError }: { chatId: string; vcsType: 
     const request = ++latestRequestRef.current
     const button = triggerRef.current?.getBoundingClientRect()
     const panel = triggerRef.current?.closest('aside')?.getBoundingClientRect()
-    setMaxWidth(button && panel && panel.width > 0 ? Math.max(160, Math.min(320, button.right - panel.left - 8)) : 320)
+    setMaxWidth(button && panel && panel.width > 0 ? Math.max(160, Math.min(420, button.right - panel.left - 8)) : 420)
     setActions(null)
     setOpen(true)
     getVcsOpenIn(chatId, vcsType).then(
