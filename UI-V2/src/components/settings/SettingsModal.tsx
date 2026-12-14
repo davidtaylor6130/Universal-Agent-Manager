@@ -66,7 +66,7 @@ import type { VoiceInputSettingsRequest } from '../../store/cpp/types'
 import { ProviderLogo } from '../shared/ProviderLogo'
 import { useShallow } from 'zustand/react/shallow'
 import { Cpu, Search, ShieldCheck, ArrowDown, ArrowLeft, ArrowUp, BookOpen, Brain, Check, ChevronRight, ClipboardList, Copy, Download, GripVertical, Upload, FolderOpen, Info, MemoryStick, MessageSquare, Mic, Minus, MousePointerClick, Palette, Pencil, Plus, RefreshCw, Route, Save, Server, Smartphone, Target, TerminalSquare, Trash2, TriangleAlert, Workflow, X, type LucideIcon } from 'lucide-react'
-import { Button, Card, ConfirmDialog, Dialog, Disclosure, EXIT_MS, IconButton, MenuItem, MenuSelect, Notice, Presence, ProgressFill, RowButton, SegmentedControl, StatusDot, Swap, Switch, ViewportMenu, cx, motionAllowed, scaledMs, Reveal } from '../ui'
+import { Button, Card, ConfirmDialog, Dialog, Disclosure, EXIT_MS, IconButton, MenuItem, MenuSelect, Notice, Presence, ProgressFill, RowButton, SegmentedControl, StatusDot, Swap, Switch, ViewportMenu, cx, motionAllowed, scaledMs, Reveal, FieldError } from '../ui'
 import { ShellActionsSettings, type ShellActionsHandle } from './ShellActionsSettings'
 import { ComputePoolsSettings } from './ComputePoolsSettings'
 import { MemoryLibraryModal, type MemoryLibraryHandle } from './MemoryLibraryModal'
@@ -367,12 +367,12 @@ function RemoteHostOptionsForm({ host, busy, onDirtyChange, onSave, onCheck }: {
       </Reveal>
       <SettingsField label="Host instructions" htmlFor={`remote-host-instructions-${host.id}`} hint={textHint}>
         <textarea id={`remote-host-instructions-${host.id}`} name="instructionText" aria-label={`Host instructions on ${host.label}`} aria-invalid={Boolean(textError) || undefined} value={inlineText ?? ''} onChange={(event) => changeText(event.currentTarget.value)} disabled={busy} rows={5} spellCheck={false} placeholder="Describe how agents should work on this host." className="uam-field w-full" style={{ minHeight: 96, height: 'auto', resize: 'vertical' }} />
-        <Reveal open={Boolean(textError)}><span role="alert" className="uam-set-field__hint" style={{ color: 'var(--error)' }}>{textError}</span></Reveal>
+        <Reveal open={Boolean(textError)}><FieldError className="uam-set-field__hint">{textError}</FieldError></Reveal>
         <Reveal open={inlineText !== null}><div><Button size="sm" variant="ghost" type="button" disabled={busy} onClick={() => setInlineText(null)}>Use instruction file instead</Button></div></Reveal>
       </SettingsField>
       <SettingsField label="Instruction file (fallback)" htmlFor={`remote-host-instruction-${host.id}`} hint="Used only while the host instructions above are not set. Empty skips it.">
         <input id={`remote-host-instruction-${host.id}`} name="instructionFile" aria-label={`Instruction file on ${host.label}`} aria-invalid={Boolean(instructionError) || undefined} value={instructionFile} onChange={(event) => setInstructionFile(event.currentTarget.value)} disabled={busy} placeholder={host.platform === 'windows' ? 'C:\\Users\\you\\AGENTS.md' : '/home/you/AGENTS.md'} maxLength={4096} spellCheck={false} className="uam-field w-full font-mono" />
-        <Reveal open={Boolean(instructionError)}><span role="alert" className="uam-set-field__hint" style={{ color: 'var(--error)' }}>{instructionError}</span></Reveal>
+        <Reveal open={Boolean(instructionError)}><FieldError className="uam-set-field__hint">{instructionError}</FieldError></Reveal>
       </SettingsField>
       <div className="uam-set-actions pt-3">
         <Reveal as="span" open={Boolean(textError || instructionError)} className="mr-auto"><span id={`remote-host-save-reason-${host.id}`} className="text-xs" style={{ color: 'var(--text-3)' }}>{saveReason}</span></Reveal>
@@ -3355,7 +3355,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
   				<Reveal open={remoteCustomDirectory} className="grid gap-1">
   				  <input aria-label="Remote helper folder" aria-invalid={Boolean(remoteDirectoryValidation)} aria-describedby={remoteDirectoryValidation ? 'remote-helper-folder-help remote-helper-folder-error' : 'remote-helper-folder-help'} value={remoteDirectory} onChange={(event) => setRemoteDirectory(event.currentTarget.value)} placeholder="uam-helper" spellCheck={false} className="uam-field w-full font-mono" style={remoteDirectoryValidation ? { borderColor: 'var(--error)' } : undefined} />
   				  <span id="remote-helper-folder-help" className="block text-[length:var(--fs-xs)]" style={{ color: 'var(--text-3)' }}>Relative path only. Use letters, numbers, dots, dashes, underscores, and /.</span>
-  				  <Reveal open={Boolean(remoteDirectoryValidation)}><span id="remote-helper-folder-error" role="alert" className="block text-[length:var(--fs-xs)]" style={{ color: 'var(--error)' }}>{remoteDirectoryValidation}</span></Reveal>
+  				  <Reveal open={Boolean(remoteDirectoryValidation)}><FieldError id="remote-helper-folder-error">{remoteDirectoryValidation}</FieldError></Reveal>
   				  <Reveal open={!remoteDirectoryValidation}><span className="block break-all font-mono text-[length:var(--fs-xs)]" style={{ color: 'var(--accent)' }}>Linux: ~/{remoteDirectory.trim()}/{appVersion.replace(/^v/i, '')}<br />Windows: %USERPROFILE%\{remoteDirectory.trim().replace(/\//g, '\\')}\{appVersion.replace(/^v/i, '')}</span></Reveal>
   				</Reveal>
   			  </fieldset>
