@@ -16,9 +16,12 @@ export function Notice({
   onDismiss,
   actions,
   details,
+  role,
   children,
 }: {
   tone?: NoticeTone
+  /** Defaults to alert for errors and status otherwise; alert for a warning that blocks the action beside it. */
+  role?: 'alert' | 'status'
   title?: string
   /** Required when dismissible. */
   dismissLabel?: string
@@ -38,7 +41,7 @@ export function Notice({
   const StatusIcon = tone === 'success' ? Check : tone === 'warning' ? TriangleAlert : tone === 'error' ? CircleAlert : null
   return (
     <div
-      role={tone === 'error' ? 'alert' : 'status'}
+      role={role ?? (tone === 'error' ? 'alert' : 'status')}
       data-state={closing ? 'closed' : 'open'}
       className="uam-notice mb-2 overflow-hidden rounded-md px-2.5 py-1.5 text-xs"
       style={{

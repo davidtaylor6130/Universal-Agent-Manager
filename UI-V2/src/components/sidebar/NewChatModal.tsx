@@ -13,7 +13,7 @@ import { SelectionGrid } from '../shared/SelectionGrid'
 import { WorkspacePicker } from './WorkspacePicker'
 import { StatusIndicator } from '../shared/StatusIndicator'
 import { COPILOT_CLI_PROVIDER_ID, DEFAULT_PROVIDER_ID, OPENCODE_CLI_PROVIDER_ID, providerCapabilities, providerDisabledOn } from '../../utils/providerMetadata'
-import { Button, Card, IconButton, MenuSelect, Notice, Overlay } from '../ui'
+import { Button, Card, IconButton, MenuSelect, Notice, Overlay, FieldError } from '../ui'
 import { buildCodexReasoningOptions, buildModelOptions, modelCatalogForDefaults, modelOptionFor, reasoningEffortForModel, selectedRuntimeModel } from '../chat/modelOptions'
 import { ModelPickerContent } from '../chat/ModelPickerContent'
 import { isAbsoluteRemoteWorkspace, isSshHost } from '../../utils/remoteWorkspace'
@@ -567,7 +567,7 @@ export function NewChatModal({ companion = false, onCreated }: { companion?: boo
               {creatingWorkspace ? 'Choosing…' : 'Choose workspace'}
             </Button>
           </div>}
-          {workspaceError && <p id="new-chat-workspace-error" role="alert" className="flex items-center gap-1.5 text-xs" style={{ color: 'var(--error)' }}><CircleAlert size={12} aria-hidden />{workspaceError}</p>}
+          <FieldError id="new-chat-workspace-error">{workspaceError}</FieldError>
           {SSH_ENABLED && (
             <details className="-mt-1">
               <summary ref={moreOptionsRef} className="cursor-pointer select-none text-xs" style={{ color: 'var(--text-3)' }}>More options</summary>
@@ -650,7 +650,7 @@ export function NewChatModal({ companion = false, onCreated }: { companion?: boo
         </div>
 
         {/* Footer */}
-        {chatError && <div role="alert" className="px-5 pt-3 text-xs" style={{ color: 'var(--error)' }}>{chatError}</div>}
+        <FieldError className="px-5 pt-3">{chatError}</FieldError>
         <div
           className="flex shrink-0 items-center justify-end gap-2 px-5 py-3"
           style={{ borderTop: '1px solid var(--border)' }}

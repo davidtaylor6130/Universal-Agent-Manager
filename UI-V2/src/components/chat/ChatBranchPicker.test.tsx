@@ -329,12 +329,56 @@ it('keeps a Git snapshot label when its SVN source has no Git selection route', 
   } finally { cleanup() }
 })
 
-it('does not open while the agent is working', async () => {
-  const { host, cleanup } = render({ disabled: true })
-  expect(trigger(host).disabled).toBe(true)
-  await act(async () => { trigger(host).click() })
-  expect(send).not.toHaveBeenCalled()
-  cleanup()
+it('stays focusable and explains why while it cannot open', async () => {
+  const reason = 'Branch switching is available only for chats on this computer, not on an SSH host.'
+  const { host, cleanup } = render({ disabled: true, disabledReason: reason })
+  try {
+    const button = trigger(host)
+    expect(button.disabled).toBe(false)
+    expect(button.getAttribute('aria-disabled')).toBe('true')
+    expect(document.getElementById(button.getAttribute('aria-describedby')!)?.textContent).toBe(reason)
+    act(() => button.focus())
+    expect(document.activeElement).toBe(button)
+    await act(async () => { button.click() })
+    expect(send).not.toHaveBeenCalled()
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull()
+    expect(button.textContent).toBe('main')
+  } finally { cleanup() }
+})
+
+it('greys a switchable tab while the agent is busy, keeping its padding and focus', () => {
+  const { host, cleanup } = render({ disabled: true, disabledReason: 'Wait for the agent to finish before switching branches.' })
+  try {
+    const button = trigger(host)
+    expect(button.getAttribute('aria-disabled')).toBe('true')
+    expect(button.disabled).toBe(false)
+    expect(button.className.split(' ')).toEqual(expect.arrayContaining(['opacity-50', 'px-1']))
+    expect(button.className).not.toContain('hover:')
+  } finally { cleanup() }
+  const enabled = render()
+  try { expect(trigger(enabled.host).className.split(' ')).not.toContain('opacity-50') } finally { enabled.cleanup() }
+})
+
+it('keeps the branch name in the greyed tooltip with the reason and the display-only box', async () => {
+  const reason = 'Imported chats are read-only, so their branch cannot be switched.'
+  const { host, cleanup } = render({ branch: 'feature/a-very-long-branch-name', disabled: true, displayOnly: true, disabledReason: reason })
+  try {
+    const button = trigger(host)
+    expect(button.className).not.toContain('px-1')
+    await act(async () => { button.focus(); button.dispatchEvent(new FocusEvent('focus', { bubbles: true })) })
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 400)) })
+    const tooltip = Array.from(document.body.querySelectorAll('[role="tooltip"]')).map((node) => node.textContent).join(' ')
+    expect(tooltip).toContain(`feature/a-very-long-branch-name — ${reason}`)
+  } finally { cleanup() }
+})
+
+it('shows a greyed SVN revision without the Git branch icon', () => {
+  const { host, cleanup } = render({ vcsType: 'svn', branch: '42', disabled: true, displayOnly: true, disabledReason: 'SVN cannot switch branches here.' })
+  try {
+    expect(trigger(host).textContent).toBe('SVN r42')
+    expect(trigger(host).querySelector('svg')).toBeNull()
+    expect(send).not.toHaveBeenCalled()
+  } finally { cleanup() }
 })
 
 it('focuses SVN confirmation after combobox keyboard selection', async () => {

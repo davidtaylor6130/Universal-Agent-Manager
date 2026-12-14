@@ -175,7 +175,7 @@ describe('SecretRequestCard', () => {
         await render({ ...pending({ keychain: { available: true, saved: false, legacySaved: true } }), requestId: 'uam-control:cap:req-4' })
         expect(host.querySelector('.secret-card__saved')).toBeNull()
         expect(() => button('Use saved secret')).toThrow()
-        expect(host.textContent).toContain("An older saved value isn't offered.")
+        expect(host.textContent).toContain("An older saved value isn't offered")
         await click('Forget it')
         expect(sent).toMatchObject([{ action: 'forgetSavedSecret', payload: { chatId: 'chat-1', requestId: 'uam-control:cap:req-4', legacy: true } }])
 
@@ -218,7 +218,7 @@ describe('SecretRequestCard', () => {
         await render(pending({ planOptIn: true }))
         expect(host.querySelector('h2')?.textContent).toBe('Codex asks for a secret in Plan mode')
         expect(field()).toBeNull()
-        expect(host.textContent).toContain("Plan mode doesn't allow secrets.")
+        expect(host.textContent).toContain("Plan mode doesn't allow secrets")
         await click('Allow once')
         expect(onResolve).toHaveBeenLastCalledWith('uam-control:cap:req-1', { secretRequest: ['Allow'] })
         await render({ ...pending({ planOptIn: true }), requestId: 'uam-control:cap:req-4' })

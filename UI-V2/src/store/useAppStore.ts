@@ -191,6 +191,7 @@ function deserializeState(
     computerUseAllowlistEnabled: boolean
     computerUseAllowedApplications: AppState['computerUseAllowedApplications']
     branchSwitching?: boolean
+    branchSwitchSystems?: string[]
     hostScopedSettings?: boolean
     hostScopedSettingsValues: AppState['hostScopedSettingsValues']
     uamAgentsBySessionId: AppState['uamAgentsBySessionId']
@@ -416,6 +417,7 @@ function deserializeState(
     computerUseAllowlistEnabled: cpp.settings.computerUseAllowlistEnabled ?? false,
     computerUseAllowedApplications: cpp.settings.computerUseAllowedApplications ?? [],
     branchSwitching: cpp.settings.branchSwitching === true,
+    branchSwitchSystems: cpp.settings.branchSwitchSystems,
     hostScopedSettings: cpp.settings.hostScopedSettings,
     hostScopedSettingsValues: cpp.settings.hostScopedSettingsValues ?? {},
     uamAgentsBySessionId: existing.uamAgentsBySessionId,
@@ -681,6 +683,7 @@ function applyStatePatch(patch: CppStatePatch, current: AppState): Partial<AppSt
     computerUseAllowlistEnabled: patch.settings?.computerUseAllowlistEnabled ?? current.computerUseAllowlistEnabled,
     computerUseAllowedApplications: patch.settings?.computerUseAllowedApplications ?? current.computerUseAllowedApplications,
     branchSwitching: patch.settings?.branchSwitching ?? current.branchSwitching,
+    branchSwitchSystems: patch.settings?.branchSwitchSystems ?? current.branchSwitchSystems,
     hostScopedSettings: patch.settings?.hostScopedSettings ?? current.hostScopedSettings,
     hostScopedSettingsValues: patch.settings?.hostScopedSettingsValues ?? current.hostScopedSettingsValues,
     uamAgentsBySessionId: sameRecordEntries(current.uamAgentsBySessionId, uamAgentsBySessionId) ? current.uamAgentsBySessionId : uamAgentsBySessionId,
@@ -971,6 +974,7 @@ export const useAppStore = create<AppState>((set, get) => {
           computerUseAllowlistEnabled: current.computerUseAllowlistEnabled,
           computerUseAllowedApplications: current.computerUseAllowedApplications,
           branchSwitching: current.branchSwitching,
+          branchSwitchSystems: current.branchSwitchSystems,
           hostScopedSettings: current.hostScopedSettings,
           hostScopedSettingsValues: current.hostScopedSettingsValues,
           uamAgentsBySessionId: current.uamAgentsBySessionId,
@@ -1572,6 +1576,7 @@ export const useAppStore = create<AppState>((set, get) => {
       computerUseAllowlistEnabled: current.computerUseAllowlistEnabled,
       computerUseAllowedApplications: current.computerUseAllowedApplications,
       branchSwitching: current.branchSwitching,
+      branchSwitchSystems: current.branchSwitchSystems,
       hostScopedSettings: current.hostScopedSettings,
       hostScopedSettingsValues: current.hostScopedSettingsValues,
       uamAgentsBySessionId: current.uamAgentsBySessionId,

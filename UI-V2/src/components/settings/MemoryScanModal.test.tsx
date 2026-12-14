@@ -48,7 +48,7 @@ describe('MemoryScanModal', () => {
       await act(async () => { vi.advanceTimersByTime(30_000); await Promise.resolve() })
       expect(useAppStore.getState().memoryScanLoading).toBe(false)
       expect(useAppStore.getState().memoryScanError).toBe('')
-      expect(document.body.textContent).toContain('Eligible chats could not be loaded.')
+      expect(document.body.textContent).toContain('Eligible chats could not be loaded')
 
       const candidate = { chatId: 'a', title: 'Chat A', folderTitle: '', providerId: 'codex-cli', messageCount: 2, memoryLastProcessedAt: '', alreadyFullyProcessed: false }
       vi.mocked(sendToCEF).mockResolvedValueOnce({ ok: true, data: { candidates: [candidate] }, requestId: 'r' })

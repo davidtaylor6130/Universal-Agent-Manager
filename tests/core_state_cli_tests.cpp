@@ -26,6 +26,7 @@
 #include "common/runtime/acp/acp_session_internal.h"
 #include "common/runtime/acp/acp_goal_loop.h"
 #include "common/utils/diagnostic_log.h"
+#include "app/vcs_provider.h"
 #include "common/utils/time_utils.h"
 #include "common/utils/uuid.h"
 
@@ -162,6 +163,17 @@ UAM_TEST(StateSerializerIncludesChatModelId)
 	UAM_ASSERT_EQ(fingerprint["chats"][0].value("modelId", ""), std::string("auto-gemini-3"));
 	UAM_ASSERT_EQ(fingerprint["chats"][0].value("reviewerModelId", ""), std::string("gemini-3-pro"));
 	UAM_ASSERT_EQ(fingerprint["chats"][0].value("approvalMode", ""), std::string("plan"));
+}
+
+UAM_TEST(StateSerializerSendsBranchSwitchSystemsFromVcsDeclarations)
+{
+	// The composer greys its branch tab for a system whose declaration lacks branch switching, so the list follows the declarations.
+	uam::AppState app;
+	nlohmann::json expected = nlohmann::json::array();
+	for (const uam::VcsProvider* provider : uam::VcsProviders())
+		if (uam::DeclaresCapability(*provider, uam::vcs::VcsCapability::BranchSwitch)) expected.push_back(std::string(provider->Declaration().id));
+	UAM_ASSERT_EQ(expected, nlohmann::json::array({"git", "svn"}));
+	UAM_ASSERT_EQ(uam_test::SerializeStateInline(app)["settings"]["branchSwitchSystems"], expected);
 }
 
 UAM_TEST(StateSerializerSummaryOnlyOmitsSelectedMessagesPreservingRuntimeMetadata)

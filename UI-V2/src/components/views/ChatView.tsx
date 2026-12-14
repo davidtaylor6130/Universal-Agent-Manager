@@ -421,9 +421,9 @@ function ProviderHandoffDialog({
         </div>
         {loweredPermissionNotice && <Notice tone="warning" title="Permission level lowered" dismissible={false}>{loweredPermissionNotice}</Notice>}
         <p className="text-xs" style={{ color: 'var(--text-3)' }}>Anything the current provider did not record in UAM will not transfer.</p>
-        {blockedReason && <div role="alert" className="rounded-md p-2 text-xs" style={{ border: '1px solid var(--yellow)', color: 'var(--yellow)' }}>{blockedReason}</div>}
+        {blockedReason && <Notice tone="warning" role="alert" title="Cannot switch yet" dismissible={false}>{blockedReason}</Notice>}
         {versionNote && <p className="text-xs" style={{ color: 'var(--text-2)' }}>{versionNote}</p>}
-        {uncertainDelivery && <div role="alert" className="rounded-md p-2 text-xs" style={{ border: '1px solid var(--yellow)', color: 'var(--yellow)' }}>UAM cannot confirm whether the provider received this chat's latest message. If it did, switching may run that prompt twice.{override.startsWith('stranded') && ' A held message has not been sent and will not be sent; its text stays in this chat.'}{override.endsWith('disconnected') && ' The previous provider keeps running until the host can be reached. UAM then stops it, and new messages wait for that.'}{activeGoal && ' The active goal will be blocked.'} Cancel to leave this chat unchanged.</div>}
+        {uncertainDelivery && <Notice tone="warning" role="alert" title="Delivery unconfirmed" dismissible={false}>UAM cannot confirm whether the provider received this chat's latest message. If it did, switching may run that prompt twice.{override.startsWith('stranded') && ' A held message has not been sent and will not be sent; its text stays in this chat.'}{override.endsWith('disconnected') && ' The previous provider keeps running until the host can be reached. UAM then stops it, and new messages wait for that.'}{activeGoal && ' The active goal will be blocked.'} Cancel to leave this chat unchanged.</Notice>}
       </div>
     </ConfirmDialog>
   )
@@ -1016,11 +1016,20 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const composerChosenBase = composerVcsType === 'git' && session.workspaceIsolationKind === 'pendingGitWorktree'
     && session.gitBaseBranch && session.gitBaseBranch !== composerBranch ? session.gitBaseBranch : ''
   const branchSwitching = useAppStore((s) => s.branchSwitching === true)
-  // The global bridge flag is not a per-workspace capability; native validation remains authoritative.
-  // SVN selection runs on the workspace's own computer (locally or through the SSH runner); Git switching is local only.
-  const canSwitchComposerBranch = branchSwitching && ((session.executionHostId || 'local') === 'local' || composerVcsType === 'svn')
-    && !session.importedReadOnly && !session.temporaryParentChatId
-    && (composerVcsType === 'git' ? session.workspaceIsolationKind === 'gitWorktree' : !session.workspaceIsolationKind && !session.workspaceWorktreeDirectory)
+  const branchSwitchSystems = useAppStore((s) => s.branchSwitchSystems)
+  // Why this chat's branch tab is greyed, or '' when it can switch. Native validation remains authoritative; the system's
+  // own declaration (sent per system) and the chat's host and isolation decide what the tab offers. SVN selection runs on
+  // the workspace's own computer (locally or through the SSH runner); Git switching is local only.
+  const composerBranchSwitchReason = !branchSwitching ? 'This version of UAM cannot switch branches.'
+    : branchSwitchSystems && !branchSwitchSystems.includes(composerVcsType) ? `${composerVcsType === 'svn' ? 'SVN' : 'Git'} cannot switch branches here.`
+    : (session.executionHostId || 'local') !== 'local' && composerVcsType !== 'svn' ? (__UAM_FEATURE_SSH__ ? 'Branch switching is available only for chats on this computer, not on an SSH host.' : 'Branch switching is available only for chats on this computer.')
+    : session.importedReadOnly ? 'Imported chats are read-only, so their branch cannot be switched.'
+    : session.temporaryParentChatId ? 'Side chats keep the branch of the chat they belong to.'
+    : composerVcsType === 'git' ? session.workspaceIsolationKind === 'gitWorktree' ? ''
+      : session.workspaceIsolationKind === 'pendingGitWorktree' ? 'Branch switching is available once the first message creates this chat\'s worktree.'
+      : 'Branch switching needs this chat\'s own worktree; create one from the workspace menu.'
+    : !session.workspaceIsolationKind && !session.workspaceWorktreeDirectory ? '' : 'SVN folder switching needs the working copy itself, not an isolated copy.'
+  const canSwitchComposerBranch = !composerBranchSwitchReason
   const setCommitPanelOpen = useAppStore((s) => s.setCommitPanelOpen)
   const removeQueuedAcpPrompt = useAppStore((s) => s.removeQueuedAcpPrompt)
   const retryUnsentAcpPrompt = useAppStore((s) => s.retryUnsentAcpPrompt)
@@ -3997,10 +4006,8 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                   {repositoryChanges?.error && (repositoryBaselineMissing ? (
                     <p role="status" className="px-3 py-2" style={{ color: 'var(--text-2)' }}>Unavailable for this chat. {repositoryChanges.error}</p>
                   ) : (
-                    <div role="alert" className="flex flex-wrap items-center justify-between gap-2 px-3 py-2" style={{ color: 'var(--error)' }}>
-                      <span>Could not read changes. {repositoryChanges.error}</span>
-                      <Button type="button" size="sm" variant="secondary" onClick={() => setRepositoryReviewRetry((count) => count + 1)}>Retry</Button>
-                    </div>
+                    <div className="px-3 pt-2"><Notice tone="error" title="Could not read changes" dismissible={false}
+                      actions={<Button type="button" size="sm" variant="secondary" onClick={() => setRepositoryReviewRetry((count) => count + 1)}>Retry</Button>}>{repositoryChanges.error}</Notice></div>
                   ))}
                   {repositoryChanges?.warning && !repositoryChanges.error && (
                     <p role="status" className="px-3 py-2" style={{ color: 'var(--text-2)' }}>{repositoryChanges.warning}</p>
@@ -4305,11 +4312,11 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                 </div>
                 <span className="inline-flex min-w-0 items-center gap-1 truncate text-xs" title={workspaceDirectory}>
                   <span className="max-w-[12rem] shrink-0 truncate">{workspaceName}</span>
-                  {(composerBranch || composerChosenBase) && (canSwitchComposerBranch
-                    ? <ChatBranchPicker key={`${composerBranchScope}:${composerVcsType}`} chatId={session.id} branch={composerBranch} vcsType={composerVcsType} disabled={branchSwitchDisabled} pendingBranch={session.pendingGitBranch} disabledReason={branchSwitchDisabledReason} onSwitched={handleBranchSwitched} />
-                    : <Tooltip label={composerVcsType === 'svn' ? 'SVN folder switching needs a working copy outside imported, temporary or isolated chats.' : composerChosenBase ? `Starts from ${composerChosenBase}.${composerBranch ? ` Local copy is on ${composerBranch}.` : ''}` : composerBranch}>
-                      <span tabIndex={0} className="inline-flex min-w-0 items-center gap-1 truncate rounded-sm" aria-label={composerVcsType === 'svn' ? `SVN revision ${composerBranch}` : composerChosenBase ? `Base branch ${composerChosenBase}${composerBranch ? `, local copy on ${composerBranch}` : ''}` : `Branch ${composerBranch}`}>
-                        {composerVcsType !== 'svn' && <GitBranch size={12} aria-hidden />}<span className="truncate font-mono">{composerVcsType === 'svn' ? `SVN r${composerBranch}` : composerChosenBase || composerBranch}</span>
+                  {(composerBranch || composerChosenBase) && (!composerChosenBase
+                    ? <ChatBranchPicker key={`${composerBranchScope}:${composerVcsType}`} chatId={session.id} branch={composerBranch} vcsType={composerVcsType} disabled={!canSwitchComposerBranch || branchSwitchDisabled} displayOnly={!canSwitchComposerBranch} pendingBranch={session.pendingGitBranch} disabledReason={composerBranchSwitchReason || branchSwitchDisabledReason} onSwitched={handleBranchSwitched} />
+                    : <Tooltip label={`Starts from ${composerChosenBase}.${composerBranch ? ` Local copy is on ${composerBranch}.` : ''}`}>
+                      <span tabIndex={0} className="inline-flex min-w-0 items-center gap-1 truncate rounded-sm" aria-label={`Base branch ${composerChosenBase}${composerBranch ? `, local copy on ${composerBranch}` : ''}`}>
+                        <GitBranch size={12} aria-hidden /><span className="truncate font-mono">{composerChosenBase}</span>
                       </span>
                     </Tooltip>)}
                   {isGitWorktree && <span className="uam-composer-workspace-tab__badge">Worktree</span>}
