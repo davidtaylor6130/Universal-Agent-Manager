@@ -82,6 +82,9 @@ namespace uam::vcs
 		}
 		if (!HostCharactersOnly(host)) return std::nullopt;
 		const std::string_view after = rest.substr(authority_end);
+		// An `@` after the authority means user info that was not percent-encoded (a `/`, `?` or `#` in a password), so the
+		// authority above was cut short and the rest of the password would reach the browser.
+		if (after.find('@') != std::string_view::npos) return std::nullopt;
 
 		if (scheme == "http" || scheme == "https")
 		{

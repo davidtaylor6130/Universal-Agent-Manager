@@ -254,6 +254,12 @@ UAM_TEST(OpenInStripsCredentialsFromRemote)
 	UAM_ASSERT_EQ(BrowserUrlOf(OpenInFor(uam::VcsType::Git, "https://oauth2:p@ss@gitlab.example.com:8443/group/repo/")), std::string("https://gitlab.example.com:8443/group/repo"));
 	UAM_ASSERT_EQ(BrowserUrlOf(OpenInFor(uam::VcsType::Svn, "https://alice:hunter2@svn.example.org/repos/project/branches/feature")), std::string("https://svn.example.org/repos/project/branches/feature"));
 	UAM_ASSERT_EQ(BrowserUrlOf(OpenInFor(uam::VcsType::Svn, "HTTP://bob@svn.example.org:8080/repos/p")), std::string("http://svn.example.org:8080/repos/p"));
+	// A password with an unencoded `/`, `?` or `#` cuts the authority short; the rest of it must never reach the browser.
+	for (const char* address : {"https://u:12/x@github.com/owner/repo", "https://u:12#x@github.com/owner/repo", "https://u:12?x@github.com/owner/repo"})
+	{
+		UAM_ASSERT_EQ(BrowserUrlOf(OpenInFor(uam::VcsType::Git, address)), std::string("<none>"));
+		UAM_ASSERT_EQ(BrowserUrlOf(OpenInFor(uam::VcsType::Svn, address)), std::string("<none>"));
+	}
 	for (const uam::VcsOpenInAction& action : OpenInFor(uam::VcsType::Git, "git@github.com:owner/repo.git"))
 		UAM_ASSERT(action.url.find('@') == std::string::npos);
 }

@@ -2483,8 +2483,9 @@ namespace uam
 		std::string HistoryGateError(const VcsProvider& provider, const AppSettings& settings, const vcs::VcsCapability capability)
 		{
 			if (!provider.Enabled(settings)) return "This version control system is disabled in Settings.";
+			if (!DeclaresCapability(provider, capability) && capability == vcs::VcsCapability::OpenIn) return "Open in is not available here yet.";
 			if (!DeclaresCapability(provider, capability))
-				return std::string(provider.Declaration().display_name) + (capability == vcs::VcsCapability::Update ? " update" : capability == vcs::VcsCapability::OriginComparison ? " origin comparison" : capability == vcs::VcsCapability::Resolve ? " conflict resolution" : capability == vcs::VcsCapability::OpenIn ? " open in" : " history") + " is not available here yet.";
+				return std::string(provider.Declaration().display_name) + (capability == vcs::VcsCapability::Update ? " update" : capability == vcs::VcsCapability::OriginComparison ? " origin comparison" : capability == vcs::VcsCapability::Resolve ? " conflict resolution" : " history") + " is not available here yet.";
 			return {};
 		}
 
