@@ -52,6 +52,13 @@ function WorkingDuration({ startedAtMs }: { startedAtMs: number }) {
 
 const branchCache = new Map<string, string>()
 
+/** An SVN working copy's sidebar label: its repository path without `^/`, decoded (`branches/feature a`); '' when unknown. */
+export function svnSidebarBranch(location: string | undefined): string {
+  if (!location?.startsWith('^/')) return ''
+  const path = location.slice(2)
+  try { return decodeURIComponent(path) } catch { return path }
+}
+
 /** Cache branches by workspace scope; discard replies from a prior scope or refresh. */
 function useActivityBranch(session: Session | null | undefined, row: RefObject<HTMLDivElement>): string {
   const sessionId = session?.id
@@ -75,7 +82,8 @@ function useActivityBranch(session: Session | null | undefined, row: RefObject<H
     let cancelled = false
     void useAppStore.getState().getVcsCommitStatus(sessionId, 'git', { includeLineStats: false, contextOnly: true, requestId: `sidebar-branch:${scope}:${refresh}` }).then((status) => {
       if (cancelled) return
-      const next = status?.available && status.activeVcsType !== 'svn' ? status.branchOrRevision || '' : ''
+      // SVN shows where its working copy is switched to (`branches/x`, `trunk`), Git its checked-out branch.
+      const next = !status?.available ? '' : status.activeVcsType === 'svn' ? svnSidebarBranch(status.svnLocation) : status.branchOrRevision || ''
       branchCache.set(scope, next)
       setBranch({ scope, name: next })
     })

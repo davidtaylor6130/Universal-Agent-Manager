@@ -153,6 +153,25 @@ describe('SessionItem status icons', () => {
     }
   })
 
+  it('shows an SVN working copy\'s branch path, not its revision', async () => {
+    const original = useAppStore.getState().getVcsCommitStatus
+    type Status = Awaited<ReturnType<typeof original>>
+    const getVcsCommitStatus = vi.fn(async (): Promise<Status> => ({ available: true, vcsTypes: ['svn'], activeVcsType: 'svn', workspaceDirectory: '/tmp/wc', branchOrRevision: '42', svnLocation: '^/branches/feature%20a', changedFiles: [], lineStatsReady: false, warning: '', error: '' }))
+    const session = { ...makeSession(), id: 'svn-branch-test', workspaceDirectory: '/tmp/wc', executionHostId: 'build-host' }
+    useAppStore.setState({ sessions: [session], getVcsCommitStatus })
+    const host = document.createElement('div'), root = createRoot(host)
+    document.body.appendChild(host)
+    try {
+      await act(async () => root.render(<SessionItem sessionId={session.id} session={session} activityLayout />))
+      expect(host.textContent).toContain('branches/feature a')
+      expect(host.textContent).not.toContain('42')
+    } finally {
+      act(() => root.unmount())
+      host.remove()
+      useAppStore.setState({ getVcsCommitStatus: original })
+    }
+  })
+
   it('requests activity branches only while their row intersects the viewport', async () => {
     const original = useAppStore.getState().getVcsCommitStatus
     type Status = Awaited<ReturnType<typeof original>>

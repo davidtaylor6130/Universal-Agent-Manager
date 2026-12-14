@@ -123,7 +123,7 @@ describe('NewChatBranchPicker', () => {
 
   it.each([
     [{ vcs: '', localBranches: [] }, 'no enabled Git repository'],
-    [{ vcs: 'svn' }, 'SVN workspaces'],
+    [{ vcs: 'svn' }, 'Enable SVN'],
     [{ ...context, detached: true, currentBranch: '' }, 'starts from the default or current branch'],
     [{ ...context, localBranches: [] }, 'starts from the default or current branch'],
     [{ ...context, localBranches: [{ name: 'main', commit: 'invalid' }] }, 'starts from the default or current branch'],
@@ -292,5 +292,67 @@ describe('NewChatBranchPicker', () => {
     choose(branch)
     expect(onChange).toHaveBeenLastCalledWith(branch)
     expect(send).toHaveBeenCalledOnce()
+  })
+
+  describe('SVN working copies', () => {
+    const svnContext = { directory: '/wc', url: 'file:///repo/trunk', repository: 'file:///repo', uuid: 'u', revision: '5', parent: '', repositoryRevision: '' }
+    const listed = { ...svnContext, parent: '^/branches', repositoryRevision: '9' }
+    const reply = (refusal?: string) => (request: { action: string; payload: { svnParent?: string } }) => Promise.resolve(
+      request.action === 'getWorkspaceVcsContext' ? { ok: true, data: { vcs: 'svn' } }
+      : request.payload.svnParent === '' ? { ok: true, data: { vcsType: 'svn', branches: [], svnContext, svnBranchLocations: { branches: '^/branches', mainLine: '^/trunk' } } }
+      : { ok: true, data: { vcsType: 'svn', svnContext: listed, ...(refusal ? { svnSwitchRefusal: refusal } : {}), branches: [
+        { name: 'newest', path: '^/branches/newest', current: false, revision: '9' },
+        { name: 'trunk', path: '^/trunk', current: true, revision: '4' },
+        { name: 'older', path: '^/branches/older', current: false, revision: '2' },
+      ] } })
+    const labels = () => { act(() => trigger().click()); const found = Array.from(document.body.querySelectorAll('[role="option"]')).map((entry) => ({ text: entry.textContent ?? '', disabled: entry.getAttribute('aria-disabled') === 'true' || (entry as HTMLButtonElement).disabled })); act(() => trigger().click()); return found }
+
+    it('lists the layout\'s branches newest first, keeps the current one by default and offers the others to switch to', async () => {
+      const onSvnChange = vi.fn()
+      send.mockImplementation(reply() as never)
+      await act(async () => render({ svnAvailable: true, onSvnChange }))
+      expect(send).toHaveBeenCalledWith({ action: 'listChatBranches', payload: { folderId: 'project', vcsType: 'svn', svnParent: '^/branches' } }, false)
+      expect(labels().map((entry) => entry.text)).toEqual(['Keep current (^/trunk)r4Most recently used', 'newestr9', 'olderr2'])
+      // Each revision is the shared Badge, as in the composer's folder list.
+      act(() => trigger().click())
+      expect(Array.from(document.body.querySelectorAll('[role="option"] .uam-badge')).map((badge) => badge.textContent)).toEqual(['r4', 'r9', 'r2'])
+      act(() => trigger().click())
+      expect(trigger().textContent).toContain('Keep current (^/trunk)')
+      expect(onSvnChange).not.toHaveBeenCalled()
+      expect(onChange).not.toHaveBeenCalled()
+      choose('newest')
+      expect(onSvnChange).toHaveBeenLastCalledWith({ path: '^/branches/newest', context: listed })
+    })
+
+    it('lists a remote workspace\'s SVN branches even though Git offers no base there', async () => {
+      send.mockImplementation(reply() as never)
+      await act(async () => render({ svnAvailable: true, unavailableReason: 'Starting branch selection is available for local workspaces.' }))
+      expect(send).not.toHaveBeenCalledWith({ action: 'getWorkspaceVcsContext', payload: { folderId: 'project' } }, false)
+      expect(trigger().disabled).toBe(false)
+      expect(labels()).toHaveLength(3)
+    })
+
+    it('greys the other branches with the reason when another chat uses the working copy', async () => {
+      const refusal = 'Another chat uses this SVN working copy; use a separate working copy before switching.'
+      send.mockImplementation(reply(refusal) as never)
+      await act(async () => render({ svnAvailable: true }))
+      expect(host.textContent).toContain(refusal)
+      // The reason is stated once, under the picker and announced with it, not repeated on every greyed option.
+      expect(host.textContent!.split(refusal)).toHaveLength(2)
+      expect(document.getElementById(trigger().getAttribute('aria-describedby')!)?.textContent).toContain(refusal)
+      const options = labels()
+      expect(options.filter((entry) => entry.disabled).map((entry) => entry.text)).toEqual(['newestr9', 'olderr2'])
+      expect(options.some((entry) => entry.text.includes(refusal))).toBe(false)
+      // While the list is open it may cover that line, so the list repeats the reason once as its header.
+      act(() => trigger().click())
+      expect(document.body.querySelector('[role="listbox"] [role="note"]')?.textContent).toBe(refusal)
+      // Heard once: the line under the field is hidden from assistive technology while the list repeats it.
+      const line = Array.from(host.querySelectorAll<HTMLElement>('[role="status"]')).find((entry) => entry.textContent === refusal)!
+      expect(line.closest('[aria-hidden="true"]')).not.toBeNull()
+      expect(trigger().hasAttribute('aria-describedby')).toBe(false)
+      act(() => trigger().click())
+      expect(line.closest('[aria-hidden="true"]')).toBeNull()
+      expect(trigger().getAttribute('aria-describedby')).toBeTruthy()
+    })
   })
 })
