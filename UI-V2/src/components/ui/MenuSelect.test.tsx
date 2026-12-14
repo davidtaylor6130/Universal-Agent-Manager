@@ -136,3 +136,31 @@ describe('MenuSelect disabled options', () => {
   })
 
 })
+
+describe('MenuSelect inside a dialog', () => {
+  const rect = (top: number, bottom: number) => ({ top, bottom, left: 0, right: 400, width: 400, height: bottom - top, x: 0, y: top, toJSON: () => ({}) }) as DOMRect
+
+  it.each([
+    ['opens above, capped to the room left in the dialog, when the trigger sits near its bottom', 600, 'top', '176px'],
+    ['opens below when the dialog has room for the whole list there', 300, 'bottom', '176px'],
+    ['caps the list to the larger room when neither side holds it', 250, 'top', '138px'],
+  ] as const)('%s', (_name, triggerTop, side, maxHeight) => {
+    const dialog = document.createElement('div')
+    dialog.setAttribute('role', 'dialog')
+    document.body.appendChild(dialog)
+    const root = createRoot(dialog)
+    const dialogBounds = triggerTop === 250 ? rect(100, 410) : rect(100, 702)
+    vi.spyOn(dialog, 'getBoundingClientRect').mockReturnValue(dialogBounds)
+    try {
+      act(() => root.render(createElement(MenuSelect, { label: 'Starting branch', value: 'a', options: [{ value: 'a', label: 'A' }, { value: 'b', label: 'B', disabled: true }], onChange: vi.fn(), listMaxHeight: 176, fitWithinDialog: true, listHeader: 'Another chat uses this working copy.' })))
+      const trigger = dialog.querySelector<HTMLButtonElement>('[role="combobox"]')!
+      vi.spyOn(trigger, 'getBoundingClientRect').mockReturnValue(rect(triggerTop, triggerTop + 36))
+      act(() => trigger.click())
+      const list = document.body.querySelector<HTMLElement>('[role="listbox"]')!
+      expect(list.dataset.menuSide).toBe(side)
+      expect(list.style.maxHeight).toBe(maxHeight)
+      // The shared reason stays visible at the top of the open list.
+      expect(list.querySelector('[role="note"]')?.textContent).toBe('Another chat uses this working copy.')
+    } finally { act(() => root.unmount()); dialog.remove(); vi.restoreAllMocks() }
+  })
+})

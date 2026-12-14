@@ -403,6 +403,7 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
           ref={menuRef}
           anchorRef={triggerRef}
           side="top"
+          gap={6}
           role="dialog"
           aria-label={vcsType === 'svn' ? 'Switch SVN folder' : 'Switch branch'}
           aria-describedby={pendingBranch ? `${dialogId}-pending-hint` : undefined}

@@ -25,6 +25,8 @@ export function MenuSelect({
   placeholder,
   matchTriggerWidth = false,
   listMaxHeight = 240,
+  fitWithinDialog = false,
+  listHeader,
 }: {
   /** Applied to the trigger button so a `<label htmlFor>` can reference it. */
   id?: string
@@ -41,8 +43,13 @@ export function MenuSelect({
   matchTriggerWidth?: boolean
   /** Height cap of the option list, which scrolls beyond it; lower it for a picker near the bottom of a dialog. */
   listMaxHeight?: number
+  /** Keep the list inside the dialog holding the picker: it opens on the side with room there and caps its height to it. */
+  fitWithinDialog?: boolean
+  /** A note at the top of the open list, such as one reason shared by its disabled options, so it stays visible. */
+  listHeader?: ReactNode
 }) {
   const [open, setOpen] = useState(false)
+  const [placement, setPlacement] = useState<{ side: 'top' | 'bottom'; maxHeight: number }>({ side: 'bottom', maxHeight: listMaxHeight })
   const [focusIndex, setFocusIndex] = useState(0)
   const rootRef = useRef<HTMLDivElement>(null)
   const triggerRef = useRef<HTMLButtonElement>(null)
@@ -79,6 +86,19 @@ export function MenuSelect({
     const frame = requestAnimationFrame(focusOption)
     return () => cancelAnimationFrame(frame)
   }, [focusIndex, open, options])
+
+  /** Below the trigger unless the dialog it sits in has more room above; never taller than that room. */
+  const listPlacement = (): { side: 'top' | 'bottom'; maxHeight: number } => {
+    const dialog = fitWithinDialog ? triggerRef.current?.closest('[role="dialog"]') : null
+    const trigger = triggerRef.current?.getBoundingClientRect()
+    if (!dialog || !trigger) return { side: 'bottom', maxHeight: listMaxHeight }
+    const bounds = dialog.getBoundingClientRect()
+    const margin = 12 // the menu's 4 px gap plus breathing room from the dialog edge
+    const below = bounds.bottom - trigger.bottom - margin
+    const above = trigger.top - bounds.top - margin
+    if (below >= listMaxHeight || below >= above) return { side: 'bottom', maxHeight: Math.max(96, Math.min(listMaxHeight, below)) }
+    return { side: 'top', maxHeight: Math.max(96, Math.min(listMaxHeight, above)) }
+  }
 
   const close = () => {
     setOpen(false)
@@ -123,10 +143,14 @@ export function MenuSelect({
         aria-expanded={open}
         aria-haspopup="listbox"
         disabled={disabled}
-        onClick={() => setOpen((current) => !current)}
+        onClick={() => {
+          if (!open) setPlacement(listPlacement())
+          setOpen((current) => !current)
+        }}
         onKeyDown={(event) => {
           if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
             event.preventDefault()
+            if (!open) setPlacement(listPlacement())
             setOpen(true)
           }
         }}
@@ -142,13 +166,15 @@ export function MenuSelect({
           open={open}
           ref={listRef}
           anchorRef={triggerRef}
+          side={placement.side}
           id={listId}
           role="listbox"
           aria-label={label}
           onKeyDown={onListKeyDown}
           className="rounded-md p-1"
-          style={{ minWidth: triggerRef.current?.getBoundingClientRect().width, width: matchTriggerWidth ? triggerRef.current?.getBoundingClientRect().width : undefined, maxHeight: listMaxHeight, background: 'var(--surface)', border: '1px solid var(--border-bright)', boxShadow: 'var(--elev-3)' }}
+          style={{ minWidth: triggerRef.current?.getBoundingClientRect().width, width: matchTriggerWidth ? triggerRef.current?.getBoundingClientRect().width : undefined, maxHeight: placement.maxHeight, background: 'var(--surface)', border: '1px solid var(--border-bright)', boxShadow: 'var(--elev-3)' }}
         >
+          {listHeader && <div role="note" className="sticky -top-1 z-[1] px-2 pb-1.5 pt-1 text-xs" style={{ color: 'var(--text-2)', background: 'var(--surface)', borderBottom: '1px solid var(--border)' }}>{listHeader}</div>}
           {options.map((option, index) => [
             option.group && option.group !== options[index - 1]?.group && <div key={`group:${option.group}`} role="presentation" className="px-2 pb-1 pt-2 text-[10px] font-semibold uppercase tracking-wider" style={{ color: 'var(--text-3)' }}>{option.group}</div>,
             <button

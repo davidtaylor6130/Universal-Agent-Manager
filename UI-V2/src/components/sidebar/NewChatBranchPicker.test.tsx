@@ -343,6 +343,10 @@ describe('NewChatBranchPicker', () => {
       const options = labels()
       expect(options.filter((entry) => entry.disabled).map((entry) => entry.text)).toEqual(['newestr9', 'olderr2'])
       expect(options.some((entry) => entry.text.includes(refusal))).toBe(false)
+      // While the list is open it may cover that line, so the list repeats the reason once as its header.
+      act(() => trigger().click())
+      expect(document.body.querySelector('[role="listbox"] [role="note"]')?.textContent).toBe(refusal)
+      act(() => trigger().click())
     })
   })
 })

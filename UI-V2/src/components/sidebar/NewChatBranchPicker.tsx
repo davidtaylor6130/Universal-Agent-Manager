@@ -233,6 +233,8 @@ export function NewChatBranchPicker({ folderId, defaultBranch, value, onChange, 
           label="Starting branch"
           matchTriggerWidth
           listMaxHeight={176}
+          fitWithinDialog
+          listHeader={svn.refusal || undefined}
           disabled={disabled || loading || svn.branches.length === 0}
           value={svnSelected}
           options={svnOptions}
