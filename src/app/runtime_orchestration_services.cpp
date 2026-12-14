@@ -5447,12 +5447,14 @@ ChatHistorySyncService::ImportResult ChatHistorySyncService::ImportDiscoveredPro
 				                                   {
 					                                   // A sub-chat with inline images was already prepared through the passive media save.
 				                                   }
+#if UAM_ENABLE_SSH
 				                                   else if (!uam::paths::IsControllerLocalWorkspace(candidate.chat) && HasGeminiPendingOriginals(candidate.chat))
 				                                   {
 					                                   // ponytail: an SSH root's inline images would need the media save proved for helper payloads; it is not imported until then.
 					                                   candidate.error = candidate.chat.provider_id + " session " + candidate.chat.native_session_id + " on " + candidate.chat.execution_host_id + " contains inline images, which an SSH import does not save yet; it was not imported.";
 					                                   continue;
 				                                   }
+#endif
 				                                   else if (candidates->native_media_worker_owned && HasLocalDiscoveredPendingOriginals(candidate.chat))
 				                                   {
 					                                   if (candidate.chat.imported_read_only || candidate.chat.native_session_reset_pending || !root.is_absolute() || !uam::paths::CreateDirectoriesNoThrow(root))
