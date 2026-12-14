@@ -227,6 +227,14 @@ UAM_TEST(CompanionRepositoryReviewRequiresSavedChatAndLiteralRelativeFile)
 		UAM_ASSERT(!IsCompanionChatReviewRequest(request));
 	}
 	request.payload["comparisonRef"] = "chat";
+	// An SVN chat's own changes are reviewable from the phone too (#310); any other system is not.
+	request.payload["vcsType"] = "svn";
+	UAM_ASSERT(IsCompanionChatReviewRequest(request));
+	UAM_ASSERT(uam::companion::PrepareRequest(request.action, request.payload).Ok());
+	request.payload["vcsType"] = "perforce";
+	UAM_ASSERT(!IsCompanionChatReviewRequest(request));
+	UAM_ASSERT(!uam::companion::PrepareRequest(request.action, request.payload).Ok());
+	request.payload["vcsType"] = "git";
 	request.payload["chatId"] = "";
 	UAM_ASSERT(!IsCompanionChatReviewRequest(request));
 }

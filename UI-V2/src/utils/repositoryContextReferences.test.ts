@@ -27,6 +27,20 @@ it.each(['branch', 'worktree'] as const)('captures a native %s snapshot without 
   expect(sanitizeContextReferences([{ ...snapshot, inputWriteCompleted: true, checkoutToken: 'invented' }])).toEqual([snapshot])
 })
 
+it('tells the model an SVN branch reference is a working-copy revision, not a Git branch', async () => {
+  vi.mocked(sendToCEF).mockResolvedValue({ ok: true, data: { ...native, vcsType: 'svn', branchName: '1', sourceDirectory: '', baseRef: '' } })
+  const snapshot = await captureRepositoryContextReference(native.chatId, 'branch')
+  expect(snapshot).toMatchObject({ kind: 'branch', branchName: '1', label: 'SVN r1' })
+  const text = JSON.parse(snapshot.text)
+  expect(text.observation).toBe('Current SVN working copy at capture (revision 1)')
+  expect(snapshot.text).not.toContain('Git')
+  // A Git reply keeps its named-branch wording and bare branch label.
+  vi.mocked(sendToCEF).mockResolvedValue({ ok: true, data: { ...native, vcsType: 'git' } })
+  const git = await captureRepositoryContextReference(native.chatId, 'branch')
+  expect(git.label).toBe(native.branchName)
+  expect(JSON.parse(git.text).observation).toBe('Current named Git branch at capture')
+})
+
 it.each(['birth', 'host', 'workspace', 'association', 'removed', 'returned-birth', 'returned-host', 'returned-chat'])('refuses changed %s before retaining repository context', async (change) => {
   let finish!: (response: { ok: true; data: typeof native }) => void
   vi.mocked(sendToCEF).mockImplementation(() => new Promise((resolve) => { finish = resolve }))
