@@ -444,6 +444,121 @@ namespace uam
 			return true;
 		}
 
+		/// SVN's pattern match for auto-props (apr_fnmatch on a name): `*`, `?` and `[...]` with ranges and `!`/`^`.
+		bool GlobMatch(std::string_view pattern, std::string_view name)
+		{
+			std::size_t p = 0, n = 0, star = std::string_view::npos, resume = 0;
+			while (n < name.size())
+			{
+				if (p < pattern.size() && pattern[p] == '*')
+				{
+					star = p++;
+					resume = n;
+					continue;
+				}
+				bool matched = false;
+				std::size_t next = p + 1;
+				if (p < pattern.size() && pattern[p] == '?') matched = true;
+				else if (p < pattern.size() && pattern[p] == '[')
+				{
+					std::size_t at = p + 1;
+					const bool negate = at < pattern.size() && (pattern[at] == '!' || pattern[at] == '^');
+					if (negate) ++at;
+					bool in = false;
+					const std::size_t start = at;
+					while (at < pattern.size() && (pattern[at] != ']' || at == start))
+					{
+						if (at + 2 < pattern.size() && pattern[at + 1] == '-' && pattern[at + 2] != ']')
+						{
+							in = in || (name[n] >= pattern[at] && name[n] <= pattern[at + 2]);
+							at += 3;
+						}
+						else
+						{
+							if (name[n] == pattern[at]) in = true;
+							++at;
+						}
+					}
+					if (at < pattern.size())
+					{
+						matched = in != negate;
+						next = at + 1;
+					}
+					else matched = name[n] == '[';
+				}
+				else if (p < pattern.size()) matched = pattern[p] == name[n];
+				if (matched)
+				{
+					p = next;
+					++n;
+				}
+				else if (star != std::string_view::npos)
+				{
+					p = star + 1;
+					n = ++resume;
+				}
+				else return false;
+			}
+			while (p < pattern.size() && pattern[p] == '*') ++p;
+			return p == pattern.size();
+		}
+
+		/// Adds the properties the auto-props `rules` (lines of `pattern = name=value;name2`, `;;` for a literal `;`) give a
+		/// new file called `name`; later rules win.
+		void ApplyAutoProps(std::string_view rules, std::string_view name, std::map<std::string, std::string>& properties)
+		{
+			std::istringstream lines{std::string(rules)};
+			for (std::string line; std::getline(lines, line);)
+			{
+				const std::size_t equals = line.find('=');
+				const std::string trimmed = Trim(line);
+				if (equals == std::string::npos || trimmed.empty() || trimmed.front() == '#') continue;
+				if (!GlobMatch(Trim(line.substr(0, equals)), name)) continue;
+				std::vector<std::string> items{""};
+				const std::string values = line.substr(equals + 1);
+				for (std::size_t index = 0; index < values.size(); ++index)
+				{
+					if (values[index] == ';' && index + 1 < values.size() && values[index + 1] == ';') { items.back().push_back(';'); ++index; }
+					else if (values[index] == ';') items.emplace_back();
+					else items.back().push_back(values[index]);
+				}
+				for (const auto& item : items)
+				{
+					const std::size_t at = item.find('=');
+					const std::string property = Trim(item.substr(0, at));
+					if (!property.empty()) properties[property] = at == std::string::npos ? std::string("*") : Trim(item.substr(at + 1));
+				}
+			}
+		}
+
+		/// The client's own `[auto-props]`, applied only when `[miscellany] enable-auto-props` is yes.
+		std::string ClientAutoProps(const fs::path& config_directory)
+		{
+			std::string config;
+			const fs::path directory = config_directory.empty() ? uam::platform::SubversionConfigDirectory() : config_directory;
+			if (directory.empty() || !ReadFileBytes(directory / "config", config)) return {};
+			std::istringstream lines(config);
+			std::string section, rules;
+			bool enabled = false;
+			for (std::string line; std::getline(lines, line);)
+			{
+				if (!line.empty() && line.back() == '\r') line.pop_back();
+				const std::string trimmed = Trim(line);
+				if (trimmed.empty() || trimmed.front() == '#' || trimmed.front() == ';') continue;
+				if (trimmed.front() == '[') { section = trimmed; continue; }
+				if (section == "[auto-props]") rules += trimmed + "\n";
+				else if (section == "[miscellany]" && trimmed.find('=') != std::string::npos)
+				{
+					std::string key = Trim(trimmed.substr(0, trimmed.find('=')));
+					std::string value = Trim(trimmed.substr(trimmed.find('=') + 1));
+					std::transform(key.begin(), key.end(), key.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+					std::transform(value.begin(), value.end(), value.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+					if (key == "enable-auto-props") enabled = value == "yes" || value == "true" || value == "on" || value == "1";
+				}
+			}
+			return enabled ? rules : std::string{};
+		}
+
 		std::mutex g_busy_mutex;
 		std::set<std::string> g_busy_mirrors;
 
@@ -582,7 +697,9 @@ namespace uam
 				}
 				argv.insert(argv.end(), args.begin() + 1, args.end());
 				ThrowIfStopped();
-				return m_run(SvnGitMirrorCommand{false, directory, std::move(argv), {}, long_running, long_running ? m_scope.inactivity_timeout_ms : 0, changes_repository ? std::stop_token{} : m_scope.stop}, output);
+				// A commit or copy runs to its end: no time limit, no inactivity stop and no caller stop.
+				if (changes_repository) return m_run(SvnGitMirrorCommand{false, directory, std::move(argv), {}, true, 0, {}}, output);
+				return m_run(SvnGitMirrorCommand{false, directory, std::move(argv), {}, long_running, long_running ? m_scope.inactivity_timeout_ms : 0, m_scope.stop}, output);
 			}
 
 			/// A stopped action ends with one line; whatever it left in the bridge is cleaned up by the next one.
@@ -1392,8 +1509,38 @@ namespace uam
 			std::string NormalFormProblem(const std::string& rules_path, const std::string& commit, const std::string& path)
 			{
 				std::error_code error;
-				if (!fs::is_regular_file(Bridge(rules_path) / uam::paths::PathFromUtf8(path), error)) return {};
-				const auto properties = AllProperties(rules_path, path);
+				if (!fs::is_regular_file(Bridge(rules_path) / uam::paths::PathFromUtf8(path), error)) return NormalFormProblem(AutoProperties(rules_path, path), commit, path);
+				return NormalFormProblem(AllProperties(rules_path, path), commit, path);
+			}
+
+			/// The properties SVN gives a new file as it is added: the client's auto-props (when enabled), then the
+			/// svn:auto-props inherited by and set on its nearest versioned folder. Read once per folder.
+			std::map<std::string, std::string> AutoProperties(const std::string& rules_path, const std::string& path)
+			{
+				std::string folder = path.find('/') == std::string::npos ? std::string{} : path.substr(0, path.rfind('/'));
+				std::error_code error;
+				// A folder the branch adds is not in the bridge yet; its nearest versioned ancestor decides.
+				while (!folder.empty() && !fs::is_directory(Bridge(rules_path) / uam::paths::PathFromUtf8(folder), error))
+					folder = folder.find('/') == std::string::npos ? std::string{} : folder.substr(0, folder.rfind('/'));
+				auto cached = m_auto_props.find(rules_path + "\n" + folder);
+				if (cached == m_auto_props.end())
+				{
+					std::string rules = ClientAutoProps(m_scope.svn_config);
+					const std::string xml = Propget(Bridge(rules_path), {"propget", "--show-inherited-props", "--xml", "svn:auto-props", "--", folder.empty() ? std::string(".") : Peg(folder)});
+					for (const auto& target : XmlElements(xml, "target"))
+					{
+						for (const auto& value : XmlElements(target.body, "inherited_property")) rules += XmlText(value.body) + "\n";
+						for (const auto& value : XmlElements(target.body, "property")) rules += XmlText(value.body) + "\n";
+					}
+					cached = m_auto_props.emplace(rules_path + "\n" + folder, rules).first;
+				}
+				std::map<std::string, std::string> properties;
+				ApplyAutoProps(cached->second, path.substr(path.rfind('/') == std::string::npos ? 0 : path.rfind('/') + 1), properties);
+				return properties;
+			}
+
+			std::string NormalFormProblem(const std::map<std::string, std::string>& properties, const std::string& commit, const std::string& path)
+			{
 				const auto keywords = properties.find("svn:keywords");
 				const auto eol = properties.find("svn:eol-style");
 				if (keywords == properties.end() && eol == properties.end()) return {};
@@ -1441,9 +1588,15 @@ namespace uam
 					const std::string subject = Subject(commit);
 					if (already.contains(commit)) throw MirrorError{subject + " is already in SVN; rebase " + branch_name + " onto the pulled revisions first."};
 					const auto parents = SplitWhitespace(GitOrThrow({"rev-list", "--parents", "-n", "1", commit}));
-					if (parents.size() != 2) throw MirrorError{subject + " is a merge; publish a linear branch."};
+					if (parents.size() < 2) throw MirrorError{subject + " has no parent commit; make it on the pulled revisions."};
+					if (parents.size() > 2) throw MirrorError{subject + " is a merge; publish a linear branch."};
 					const auto changes = ChangedPaths(parents[1], commit);
 					if (changes.empty()) throw MirrorError{subject + " changes no files, and SVN cannot record an empty commit."};
+					// A file replaced by a folder of the same name (or back) in one commit.
+					for (const auto& removed : changes)
+						for (const auto& added : changes)
+							if (removed.status == 'D' && added.status == 'A' && (added.path.starts_with(removed.path + "/") || removed.path.starts_with(added.path + "/")))
+								throw MirrorError{subject + " replaces " + (added.path.starts_with(removed.path + "/") ? removed.path : added.path) + " with a folder of the same name or back, which UAM does not publish yet; split it into two commits."};
 					for (const auto& change : changes)
 					{
 						if (change.old_mode == "160000" || change.new_mode == "160000") throw MirrorError{subject + " adds a Git submodule, which SVN cannot hold."};
@@ -1740,11 +1893,38 @@ namespace uam
 						throw MirrorError{"Publishing " + subject + " failed; the diagnostic log has the reason."};
 					}
 					const CommitOutcome outcome = CommitToSvn(target, commit);
-					if (!outcome.revision)
+					if (!outcome.revision && outcome.out_of_date)
 					{
+						// SVN refused the whole commit, which is atomic: nothing was written.
 						ResetBridge(target, parent);
 						WriteJournal(std::nullopt);
-						if (outcome.out_of_date) throw MirrorError{"SVN has a newer change to a file in " + subject + "; pull, rebase and publish again."};
+						throw MirrorError{"SVN has a newer change to a file in " + subject + "; pull, rebase and publish again."};
+					}
+					if (!outcome.revision)
+					{
+						// Any other failure (a dropped connection, a lost reply) may still have committed: the journal stays and
+						// SVN's own record decides, as after a stop.
+						try
+						{
+							Recover();
+						}
+						catch (const MirrorError& error)
+						{
+							throw MirrorError{"UAM could not confirm whether SVN recorded " + subject + "; it checks again before the next pull or publish.", error.detail};
+						}
+						const auto entries = RevisionMap();
+						const auto landed = std::find_if(entries.begin(), entries.end(), [&](const RevisionMapEntry& entry) { return entry.published_from == commit; });
+						if (landed != entries.end())
+						{
+							result.published.emplace_back(commit, landed->revision);
+							if (Tip(Ref(target)) != commit) throw MirrorError{"SVN stored " + subject + " differently; rebase onto the pulled revisions and check it."};
+							continue;
+						}
+						if (const auto waiting = ReadJournal(); waiting && waiting->value("commit", std::string{}) == commit)
+						{
+							result.published.emplace_back(commit, waiting->value("rev", 0LL));
+							throw MirrorError{subject + " is in SVN, but SVN also has newer revisions from someone else; pull them, rebase and publish the rest."};
+						}
 						throw MirrorError{"SVN refused " + subject + "; the diagnostic log has SVN's reason."};
 					}
 					const long long revision = *outcome.revision;
@@ -1786,6 +1966,7 @@ namespace uam
 			const SvnGitMirrorRunner& m_run;
 			Checkout m_checkout;
 			fs::path m_home, m_git_dir;
+			std::map<std::string, std::string> m_auto_props;
 		};
 
 		template <typename Result = SvnGitMirrorResult, typename Operation> Result Guarded(const SvnGitMirrorScope& scope, const SvnGitMirrorRunner& run, Operation operation)

@@ -708,13 +708,10 @@ namespace
 		fs::permissions(chat / "src" / "main.c", fs::perms::owner_exec, fs::perm_options::add);
 		ChatCommit(f, chat, {}, "Add docs and make main executable");
 		ChatCommit(f, chat, {{"README.txt", "hello\nedited\n"}}, "Empty lib[1]", {"lib[1]/x.txt"});
-		const auto commits = Lines(f.Git({"rev-list", "--reverse", mirror.start_commit + "..HEAD"}, chat));
 		std::vector<std::string> order;
-		for (const auto& line : Lines(f.Git({"rev-list", "--reverse", mirror.start_commit + "..HEAD"}, chat))) order.push_back(line);
-		order.clear();
 		std::istringstream stream(f.Git({"rev-list", "--reverse", mirror.start_commit + "..HEAD"}, chat));
 		for (std::string line; std::getline(stream, line);) order.push_back(line);
-		Check(order.size() == 3 && commits.size() == 3, "three chat commits");
+		Check(order.size() == 3, "three chat commits");
 
 		const auto published = Publish(f, "chat/publish");
 		Check(published.ok, "publish: " + published.error);
@@ -871,7 +868,7 @@ namespace
 			if (!command.git && (command.args.front() == "commit" || command.args.front() == "copy"))
 			{
 				commit_seen = true;
-				Check(!command.stop.stop_possible(), "svn commit carries no stop token");
+				Check(!command.stop.stop_possible() && command.long_running && command.inactivity_timeout_ms == 0, "svn commit has no stop token, time limit or inactivity stop");
 			}
 			return std::nullopt;
 		};
@@ -1006,6 +1003,82 @@ namespace
 		Check(Show(f, pulled, pulled.upstream_ref + ":id.txt") == "$Id$\n", "an ordinary keyword file is still contracted");
 		std::cout << "PASS: MirrorKeepsLiteralKeywordText\n";
 	}
+	void PublishConfirmsACommitWhoseReplyWasLost()
+	{
+		Fixture f;
+		const auto mirror = Open(f);
+		const fs::path chat = f.ChatWorktree(mirror, "chat/lost");
+		ChatCommit(f, chat, {{"one.txt", "1\n"}}, "One");
+		ChatCommit(f, chat, {{"two.txt", "2\n"}}, "Two");
+		const std::string tip = Trimmed(f.Git({"rev-parse", "HEAD"}, chat));
+		// The first commit lands, but its reply is lost (a dropped connection).
+		bool lost = false;
+		f.intercept = [&](const uam::SvnGitMirrorCommand& command) -> std::optional<std::pair<bool, std::string>>
+		{
+			if (lost || command.git || command.args.front() != "commit") return std::nullopt;
+			lost = true;
+			std::vector<std::string> argv{"svn"};
+			argv.insert(argv.end(), command.args.begin(), command.args.end());
+			Check(Execute(argv, command.directory, SvnEnv()).ok, "the real commit");
+			return std::pair<bool, std::string>{false, "svn: E175002: Connection reset by peer"};
+		};
+		const auto published = Publish(f, "chat/lost");
+		f.intercept = nullptr;
+		Check(published.ok && lost && published.published.size() == 2 && published.published[0].second == 3 && published.published[1].second == 4, "the landed commit is confirmed from SVN's record and the rest publish: " + published.error + " [" + published.diagnostic + "]");
+		Check(f.Youngest() == 4 && Trimmed(f.MirrorGit(published, {"rev-parse", published.upstream_ref})) == tip, "nothing is published twice");
+		// A failure that did not land is reported as SVN's refusal, with nothing kept in the journal.
+		ChatCommit(f, chat, {{"three.txt", "3\n"}}, "Three");
+		f.intercept = [&](const uam::SvnGitMirrorCommand& command) -> std::optional<std::pair<bool, std::string>>
+		{
+			if (command.git || command.args.front() != "commit") return std::nullopt;
+			return std::pair<bool, std::string>{false, "svn: E175002: Connection reset by peer"};
+		};
+		const auto refused = Publish(f, "chat/lost");
+		f.intercept = nullptr;
+		Check(!refused.ok && refused.error == "SVN refused \"Three\"; the diagnostic log has SVN's reason." && f.Youngest() == 4 && !fs::exists(mirror.git_dir.parent_path() / "publish-journal.json"), "a commit that did not land: " + refused.error);
+		Check(Trimmed(f.Svn({"status", "--", ".@"}, BridgeOf(mirror))).empty(), "the bridge is clean");
+		std::cout << "PASS: PublishConfirmsACommitWhoseReplyWasLost\n";
+	}
+
+	void PublishRefusesWhatAutoPropsWouldRewrite()
+	{
+		Fixture f;
+		// Inherited from the repository root, set on the server.
+		const Run rules = Execute({"svnmucc", "--non-interactive", "--config-dir", f.config.string(), "-m", "Auto-props", "propset", "svn:auto-props", "*.txt = svn:eol-style=native\n*.k[wx] = svn:keywords=Id;svn:eol-style=LF\n", f.url}, f.root, SvnEnv());
+		Check(rules.ok, "svnmucc auto-props: " + rules.err);
+		f.Svn({"update", "--", ".@"}, f.checkout);
+		const auto mirror = Open(f);
+		const auto refuse = [&](const std::string& branch, const std::vector<std::pair<std::string, std::string>>& files, const std::string& expected)
+		{
+			const fs::path chat = f.ChatWorktree(mirror, branch);
+			ChatCommit(f, chat, files, "Add " + files.front().first);
+			const auto refused = Publish(f, branch);
+			Check(!refused.ok && refused.error == expected && f.Youngest() == 3, "refused before anything is written: " + refused.error + " [" + refused.diagnostic + "]");
+		};
+		refuse("chat/crlf", {{"docs/new.txt", "a\r\nb\r\n"}}, "docs/new.txt has Windows line endings, but SVN stores it with Unix ones; convert it before publishing.");
+		refuse("chat/keyword", {{"src/new.kw", "$Id: new.kw 9 x $\n"}}, "src/new.kw contains an expanded $Id$ keyword; change it back to $Id$ before publishing.");
+		// A file no rule matches publishes as it is.
+		const fs::path chat = f.ChatWorktree(mirror, "chat/plain");
+		ChatCommit(f, chat, {{"plain.md", "a\r\nb\r\n"}}, "Plain");
+		const auto published = Publish(f, "chat/plain");
+		Check(published.ok && published.published.size() == 1, "an unmatched file publishes: " + published.error);
+		Check(uam::PullSvnGitMirror(f.Scope(), f.runner).ok, "pull");
+		// The root commit and file-to-folder messages.
+		const fs::path folder = f.ChatWorktree(mirror, "chat/folder", mirror.upstream_ref);
+		f.Git({"rm", "-q", "--", "keep.o"}, folder);
+		WriteAll(folder / "keep.o" / "inside.md", "now a folder\n");
+		f.Git({"add", "-f", "--", "keep.o/inside.md"}, folder);
+		f.Git({"commit", "-q", "-m", "File to folder"}, folder);
+		const auto replaced = Publish(f, "chat/folder");
+		Check(!replaced.ok && replaced.error == "\"File to folder\" replaces keep.o with a folder of the same name or back, which UAM does not publish yet; split it into two commits.", "file to folder: " + replaced.error);
+		const fs::path orphan = f.ChatWorktree(mirror, "chat/orphan", mirror.upstream_ref);
+		f.Git({"checkout", "-q", "--orphan", "chat/root"}, orphan);
+		ChatCommit(f, orphan, {{"root.md", "root\n"}}, "Root");
+		f.Git({"merge", "-q", "--allow-unrelated-histories", "-s", "ours", "-m", "Join", mirror.upstream_ref}, orphan);
+		const auto rooted = Publish(f, "chat/root");
+		Check(!rooted.ok && (rooted.error == "\"Root\" has no parent commit; make it on the pulled revisions." || rooted.error == "\"Join\" is a merge; publish a linear branch."), "a root commit or merge is refused: " + rooted.error);
+		std::cout << "PASS: PublishRefusesWhatAutoPropsWouldRewrite\n";
+	}
 #endif
 }
 
@@ -1052,6 +1125,8 @@ int main(int argc, char** argv)
 		    {"PublishRecoversAfterAStop", PublishRecoversAfterAStop},
 		    {"PublishFallsBackWhenAHookRefusesRevisionProperties", PublishFallsBackWhenAHookRefusesRevisionProperties},
 		    {"PublishRefusesWhatSvnWouldRewrite", PublishRefusesWhatSvnWouldRewrite},
+		    {"PublishConfirmsACommitWhoseReplyWasLost", PublishConfirmsACommitWhoseReplyWasLost},
+		    {"PublishRefusesWhatAutoPropsWouldRewrite", PublishRefusesWhatAutoPropsWouldRewrite},
 		    {"MirrorStopsWhenTheCallerCancels", MirrorStopsWhenTheCallerCancels},
 		    {"MirrorKeepsLiteralKeywordText", MirrorKeepsLiteralKeywordText},
 		};
