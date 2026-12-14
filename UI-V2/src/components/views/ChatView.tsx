@@ -1021,7 +1021,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   // own declaration (sent per system) and the chat's host and isolation decide what the tab offers.
   const composerBranchSwitchReason = !branchSwitching ? 'This version of UAM cannot switch branches.'
     : branchSwitchSystems && !branchSwitchSystems.includes(composerVcsType) ? `${composerVcsType === 'svn' ? 'SVN' : 'Git'} cannot switch branches here.`
-    : (session.executionHostId || 'local') !== 'local' ? 'Branch switching is available only for chats on this computer, not on an SSH host.'
+    : (session.executionHostId || 'local') !== 'local' ? (__UAM_FEATURE_SSH__ ? 'Branch switching is available only for chats on this computer, not on an SSH host.' : 'Branch switching is available only for chats on this computer.')
     : session.importedReadOnly ? 'Imported chats are read-only, so their branch cannot be switched.'
     : session.temporaryParentChatId ? 'Side chats keep the branch of the chat they belong to.'
     : composerVcsType === 'git' ? session.workspaceIsolationKind === 'gitWorktree' ? ''
