@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react'
-import { Target, MoreHorizontal, Check, Pause, Play, Trash2, Pencil } from 'lucide-react'
+import { CircleAlert, Target, MoreHorizontal, Check, Pause, Play, Trash2, Pencil } from 'lucide-react'
 import type { Goal } from '../../types/goal'
-import { Button, IconButton, MenuItem, StatusDot, Swap, Tooltip, ViewportMenu, usePresence, type StatusTone } from '../ui'
+import { Button, IconButton, MenuItem, StatusDot, Swap, Tooltip, ViewportMenu, usePresence, type StatusTone, FieldError, Notice } from '../ui'
 import './GoalBanner.css'
 
 interface GoalBannerProps {
@@ -164,7 +164,10 @@ export function GoalBanner({ goal, onComplete, onPause, onResume, onRestart, tur
         <Target size={16} style={{ color: 'var(--accent)', flexShrink: 0 }} aria-hidden />
         <Tooltip label={goal.executionOwner === 'provider' ? 'Provider managed' : 'UAM managed'}>
           <span className="uam-goal-pill" data-tone={tone}>
-            <StatusDot tone={tone} pulse={goal.status === 'active'} size={7} />
+            {/* Blocked needs attention rather than reporting a failure: a circle alert, never the cross (X stays dismiss-only). */}
+            {goal.status === 'blocked'
+              ? <CircleAlert size={12} className="shrink-0" style={{ color: 'var(--error)' }} aria-hidden />
+              : <StatusDot tone={tone} pulse={goal.status === 'active'} size={7} />}
             {statusLabel(goal.status)}
           </span>
         </Tooltip>
@@ -187,13 +190,11 @@ export function GoalBanner({ goal, onComplete, onPause, onResume, onRestart, tur
             className="w-full resize-y rounded-md p-3 text-sm outline-none"
             style={{ minHeight: 96, maxHeight: '40vh', background: 'var(--bg)', border: '1px solid var(--border-bright)', color: 'var(--text)' }}
           />
-          {editError && <div role="alert" className="mt-1 text-xs" style={{ color: 'var(--error)' }}>{editError}</div>}
+          <FieldError className="mt-1">{editError}</FieldError>
         </div> : <p className="uam-goal-banner__objective">{goal.objective}</p>}
       </Swap>
       {blockerDisplay && (
-        <p role="alert" className="text-xs" style={{ color: 'var(--error)' }}>
-          <strong>{blockerLabel}:</strong> {blockerDisplay} {blockerAction}
-        </p>
+        <Notice tone="error" title={blockerLabel} dismissible={false}>{blockerDisplay} {blockerAction}</Notice>
       )}
 
       <div className="uam-goal-banner__progress text-xs" style={{ color: 'var(--text-3)' }}>

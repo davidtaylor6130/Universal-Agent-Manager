@@ -51,7 +51,7 @@ export function MemoryScanModal() {
           {memoryScanLoading ? (
             <SettingsLoading label="Loading eligible chats" rows={3} />
           ) : memoryScanLoadError ? (
-            <Notice tone="error" dismissible={false} title="Eligible chats could not be loaded."
+            <Notice tone="error" dismissible={false} title="Eligible chats could not be loaded"
               actions={<Button size="sm" onClick={() => { dialogRef.current?.focus(); void openMemoryScanModal() }}>Try again</Button>}>{memoryScanLoadError}</Notice>
           ) : (
             <SettingsSection
