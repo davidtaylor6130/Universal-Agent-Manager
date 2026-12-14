@@ -1,13 +1,12 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useId, useLayoutEffect, useRef, useState } from 'react'
 import { CircleAlert, LoaderCircle, X } from 'lucide-react'
 import type { ContextReference } from '../../types/contextReference'
 import { readChatComposerDraft, subscribeChatComposerDraft, writeChatComposerDraft } from '../../utils/composerDraftStorage'
 import { CONTEXT_REFERENCE_MAX_COUNT } from '../../utils/contextReferences'
 import { captureWorkspaceFileReference } from '../../utils/fileContextReferences'
 import { captureRepositoryContextReference, type RepositoryReferenceKind } from '../../utils/repositoryContextReferences'
-import { getTopmostModal } from '../../utils/modalFocus'
 import { useAppStore } from '../../store/useAppStore'
-import { IconButton, Overlay } from '../ui'
+import { Dialog, IconButton } from '../ui'
 import { ContextChip } from './ContextChip'
 
 function capturedTime(value: string) {
@@ -19,48 +18,20 @@ function capturedTime(value: string) {
 const mentionSpelling = (path: string) => path.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '')
 
 function SnapshotDialog({ snapshot, label, onClose }: { snapshot: ContextReference; label: string; onClose: () => void }) {
-  const dialogRef = useRef<HTMLElement>(null)
-  useEffect(() => {
-    const previous = document.activeElement as HTMLElement | null
-    const dialog = dialogRef.current
-    const backdrop = dialog?.closest('.uam-overlay')
-    const preventBackdropFocus = (event: Event) => { if (event.target === backdrop) event.preventDefault() }
-    backdrop?.addEventListener('mousedown', preventBackdropFocus)
-    dialog?.focus()
-    const escape = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !event.defaultPrevented && getTopmostModal() === dialog) {
-        event.preventDefault(); onClose()
-      }
-    }
-    window.addEventListener('keydown', escape)
-    return () => {
-      window.removeEventListener('keydown', escape)
-      backdrop?.removeEventListener('mousedown', preventBackdropFocus)
-      if (previous?.isConnected && (document.activeElement === document.body || dialog?.contains(document.activeElement))) previous.focus()
-    }
-  }, [onClose])
-  return <Overlay open zIndex={1100} onBackdropMouseDown={onClose}>
-    <section ref={dialogRef} role="dialog" aria-modal="true" aria-label={`Captured ${label}`} tabIndex={-1}
-      className="uam-rv-dialog flex max-h-[85vh] w-full max-w-5xl flex-col">
-      <header className="uam-rv-dialog__header">
-        <div className="min-w-0 flex-1">
-          <div className="break-all text-sm font-semibold">{snapshot.sourcePath ?? snapshot.worktreeDirectory ?? snapshot.branchName ?? snapshot.label}</div>
-          <details className="text-xs" style={{ color: 'var(--text-2)' }}>
-            <summary>Details</summary>
-            <div className="break-all">Host: {snapshot.executionHostId} · Workspace: {snapshot.workspaceDirectory}</div>
-            <div className="break-all">Captured: <time dateTime={snapshot.capturedAt}>{capturedTime(snapshot.capturedAt)}</time></div>
-            <div className="break-all">Source chat: {snapshot.sourceChatId}{snapshot.sourceChatCreatedAt && <> · Created: <time dateTime={snapshot.sourceChatCreatedAt}>{capturedTime(snapshot.sourceChatCreatedAt)}</time></>}</div>
-          </details>
-        </div>
-        <IconButton icon={<X size={16} />} label="Close captured context" onClick={onClose} />
-      </header>
-      <p className="px-3 py-2 text-xs" style={{ color: 'var(--text-2)' }}>
-        Captured for your message.{snapshot.truncated ? ' Limited to the first 16 KiB; this snapshot is incomplete.' : ' The source may have changed since capture.'}
-        {snapshot.kind === 'branch' || snapshot.kind === 'worktree' ? ' This records context only; it does not switch branches or workspaces.' : ''}
-      </p>
-      <pre role="region" aria-label="Captured snapshot text" className="min-h-0 overflow-auto p-3 text-xs" tabIndex={0} style={{ fontFamily: 'var(--font-mono)', whiteSpace: 'pre-wrap', outlineOffset: 'var(--focus-inset)' }}>{snapshot.text || '(Empty file)'}</pre>
-    </section>
-  </Overlay>
+  return <Dialog size="xl" zIndex={1100} flush label={`Captured ${label}`} closeLabel="Close captured context" onClose={onClose} maxHeight="85vh"
+    title={<span className="break-all">{snapshot.sourcePath ?? snapshot.worktreeDirectory ?? snapshot.branchName ?? snapshot.label}</span>}
+    description={<details className="text-xs" style={{ color: 'var(--text-2)' }}>
+      <summary>Details</summary>
+      <div className="break-all">Host: {snapshot.executionHostId} · Workspace: {snapshot.workspaceDirectory}</div>
+      <div className="break-all">Captured: <time dateTime={snapshot.capturedAt}>{capturedTime(snapshot.capturedAt)}</time></div>
+      <div className="break-all">Source chat: {snapshot.sourceChatId}{snapshot.sourceChatCreatedAt && <> · Created: <time dateTime={snapshot.sourceChatCreatedAt}>{capturedTime(snapshot.sourceChatCreatedAt)}</time></>}</div>
+    </details>}>
+    <p className="px-3 py-2 text-xs" style={{ color: 'var(--text-2)' }}>
+      Captured for your message.{snapshot.truncated ? ' Limited to the first 16 KiB; this snapshot is incomplete.' : ' The source may have changed since capture.'}
+      {snapshot.kind === 'branch' || snapshot.kind === 'worktree' ? ' This records context only; it does not switch branches or workspaces.' : ''}
+    </p>
+    <pre role="region" aria-label="Captured snapshot text" className="min-h-0 overflow-auto p-3 text-xs" tabIndex={0} style={{ fontFamily: 'var(--font-mono)', whiteSpace: 'pre-wrap', outlineOffset: 'var(--focus-inset)' }}>{snapshot.text || '(Empty file)'}</pre>
+  </Dialog>
 }
 
 type CaptureKey = string | `repository:${RepositoryReferenceKind}`

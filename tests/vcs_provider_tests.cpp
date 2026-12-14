@@ -556,3 +556,117 @@ UAM_TEST(RemoteVcsStatusStillReportsAPlainFolderAsHavingNoRepository)
 	UAM_ASSERT_EQ(status.warning, std::string("No Git or SVN repository detected for this remote workspace."));
 }
 #endif
+
+UAM_TEST(ProviderIsolationRoutesGitAndSvn)
+{
+	const ScopedCleanSvnStatus clean_svn;
+	if (!GitAvailableForTests()) return;
+	const uam::VcsProvider& git = uam::VcsProviderFor(uam::VcsType::Git);
+	const uam::VcsProvider& svn = uam::VcsProviderFor(uam::VcsType::Svn);
+	UAM_ASSERT(uam::DeclaresCapability(git, uam::vcs::VcsCapability::WorkspaceIsolation));
+	UAM_ASSERT(uam::DeclaresCapability(svn, uam::vcs::VcsCapability::WorkspaceIsolation));
+	TempDir temp("uam-vcs-isolation");
+	// A Git repository isolates in a linked worktree through Git; an SVN working copy in a managed snapshot through SVN;
+	// a plain folder's snapshot is a managed Git repository, so Git isolates it.
+	for (const std::string_view kind : {"git", "svn", "plain"})
+	{
+		const fs::path source = temp.root / std::string(kind);
+		fs::create_directories(kind == "svn" ? source / ".svn" : source);
+		UAM_ASSERT(uam::io::WriteTextFile(source / "keep.txt", "original"));
+		if (kind == "git")
+		{
+			UAM_ASSERT(RunGitForTest(source, "init --template="));
+			UAM_ASSERT(RunGitForTest(source, "config user.email uam@example.test"));
+			UAM_ASSERT(RunGitForTest(source, "config user.name UAM"));
+			UAM_ASSERT(RunGitForTest(source, "add keep.txt"));
+			UAM_ASSERT(RunGitForTest(source, "commit -m baseline"));
+		}
+		uam::AppState app;
+		app.data_root = temp.root / ("data-" + std::string(kind));
+		app.settings.git_auto_worktree = false;
+		ChatSession chat = ChatDomainService().CreateNewChat("", "codex-cli", false);
+		chat.workspace_directory = source.string();
+		const uam::VcsProvider* const expected = kind == "svn" ? &svn : &git;
+		// A chat with no isolated or pending copy gets the default system without looking at the disk.
+		UAM_ASSERT_EQ(&uam::IsolationProviderFor(app, chat), &git);
+		// A pending copy is routed by the workspace it will be made from.
+		ChatSession pending = chat;
+		pending.workspace_isolation_kind = uam::paths::kPendingGitWorktreeIsolationKind;
+		const uam::VcsProvider& isolating = uam::IsolationProviderFor(app, pending);
+		UAM_ASSERT_EQ(&isolating, expected);
+		const uam::GitWorktreeOperationResult created = isolating.CreateIsolation(app, chat);
+		if (!created.ok) throw TestFailure(created.message);
+		UAM_ASSERT_EQ(created.status.managed_repository, kind != "git");
+		UAM_ASSERT_EQ(ReadFile(fs::path(chat.workspace_worktree_directory) / "keep.txt"), std::string("original"));
+		// The isolated chat keeps routing to the system it was isolated from.
+		UAM_ASSERT_EQ(&uam::IsolationProviderFor(app, chat), expected);
+		const uam::GitWorktreeStatus status = isolating.IsolationStatus(app, chat);
+		UAM_ASSERT(status.isolated);
+		UAM_ASSERT_EQ(status.worktree_directory, chat.workspace_worktree_directory);
+	}
+
+	// Callers reach isolation through the provider, not GitWorktreeService by name.
+	const fs::path src = fs::path(__FILE__).parent_path().parent_path() / "src";
+	for (const char* file : {"cef/vcs_handlers.cpp", "app/chat_domain_service.cpp", "app/chat_lifecycle_service.cpp",
+	         "app/worktree_launch_preparation_service.cpp", "common/runtime/terminal/terminal_launch.h"})
+	{
+		const std::string text = ReadFile(src / file);
+		for (const char* direct : {"GitWorktreeService::CreateForChat", "GitWorktreeService::DiscardChatChanges", "GitWorktreeService::PortChatChanges",
+		         "GitWorktreeService().Status(", "GitWorktreeService().PortCommittedChanges(", "GitWorktreeService().PrepareForChat(",
+		         "GitWorktreeService().PrepareForFirstLaunch(", "GitWorktreeService().CreateBranchForChat(", "GitWorktreeService().RemoveUnusedBranchWorktree(",
+		         "const uam::GitWorktreeService service;"})
+			if (text.find(direct) != std::string::npos) throw TestFailure(std::string(file) + " calls " + direct);
+	}
+}
+
+// Needs only the svn client tools, not SSH; RealSvnAvailable skips it where they are missing.
+UAM_TEST(ReferenceContextCapturesSvnBranch)
+{
+	if (!RealSvnAvailable()) return;
+	TempDir temp("uam-vcs-svn-reference");
+	const fs::path root = fs::canonical(temp.root);
+	const fs::path repository = root / "repository";
+	const fs::path checkout = root / "checkout";
+	UAM_ASSERT(RunTestCommand("svnadmin create " + ShellQuoteForTest(repository.string())));
+	const std::string url = SvnFileUrlForTest(repository);
+	UAM_ASSERT(uam::RunSvn(root, {"mkdir", "--non-interactive", "-m", "layout", url + "/trunk"}).exit_code == 0);
+	UAM_ASSERT(uam::RunSvn(root, {"checkout", "--non-interactive", url + "/trunk", checkout.string()}).exit_code == 0);
+	uam::AppState snapshot;
+	snapshot.settings.svn_enabled = true;
+	ChatSession chat;
+	chat.id = "chat-1";
+	chat.workspace_directory = uam::paths::Utf8PathString(checkout);
+
+	// An SVN working copy is referenced by its revision, read through the SVN provider rather than refused as "not Git".
+	const uam::VcsChatReference branch = uam::CaptureVcsChatReference(snapshot, chat, "branch");
+	if (!branch.ok) throw TestFailure(branch.error);
+	UAM_ASSERT_EQ(branch.type, uam::VcsType::Svn);
+	UAM_ASSERT_EQ(branch.branch_name, std::string("1"));
+	UAM_ASSERT(fs::equivalent(uam::paths::PathFromUtf8(branch.workspace_directory), checkout));
+	UAM_ASSERT(branch.worktree_directory.empty());
+	// SVN declares no worktree a reference can name, so that kind is refused with its reason.
+	const uam::VcsChatReference worktree = uam::CaptureVcsChatReference(snapshot, chat, "worktree");
+	UAM_ASSERT(!worktree.ok);
+	UAM_ASSERT(!worktree.conflict);
+	UAM_ASSERT_EQ(worktree.error, std::string(uam::VcsProviderFor(uam::VcsType::Svn).WorktreeReferenceRefusal()));
+
+	// Git keeps its named-branch and worktree references.
+	if (!GitAvailableForTests()) return;
+	const fs::path git_root = root / "git";
+	fs::create_directories(git_root);
+	UAM_ASSERT(uam::io::WriteTextFile(git_root / "keep.txt", "original"));
+	UAM_ASSERT(RunGitForTest(git_root, "init --template="));
+	UAM_ASSERT(RunGitForTest(git_root, "checkout -b reference-line"));
+	UAM_ASSERT(RunGitForTest(git_root, "config user.email uam@example.test"));
+	UAM_ASSERT(RunGitForTest(git_root, "config user.name UAM"));
+	UAM_ASSERT(RunGitForTest(git_root, "add keep.txt"));
+	UAM_ASSERT(RunGitForTest(git_root, "commit -m baseline"));
+	chat.workspace_directory = uam::paths::Utf8PathString(git_root);
+	const uam::VcsChatReference git_branch = uam::CaptureVcsChatReference(snapshot, chat, "branch");
+	if (!git_branch.ok) throw TestFailure(git_branch.error);
+	UAM_ASSERT_EQ(git_branch.type, uam::VcsType::Git);
+	UAM_ASSERT_EQ(git_branch.branch_name, std::string("reference-line"));
+	const uam::VcsChatReference git_worktree = uam::CaptureVcsChatReference(snapshot, chat, "worktree");
+	if (!git_worktree.ok) throw TestFailure(git_worktree.error);
+	UAM_ASSERT_EQ(git_worktree.worktree_directory, git_worktree.workspace_directory);
+}

@@ -948,8 +948,8 @@ bool Application::InitializeState()
 	m_app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
 #if UAM_ENABLE_RUNTIME_CUSTOM_ACP
 	{
-		// The custom agent's launch comes only from the file its Settings form writes in this data folder.
-		uam::custom_acp::AgentConfig custom_acp;
+		// The custom agents' launches come only from the file their Settings form writes in this data folder.
+		std::vector<uam::custom_acp::AgentConfig> custom_acp;
 		std::string custom_acp_error;
 		if (!uam::custom_acp::Load(m_app.data_root, custom_acp, &custom_acp_error))
 		{

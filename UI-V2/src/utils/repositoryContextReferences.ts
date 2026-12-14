@@ -24,13 +24,16 @@ export async function captureRepositoryContextReference(chatId: string, kind: Re
     (kind === 'worktree' && data.worktreeDirectory !== data.workspaceDirectory)) {
     throw new Error('The native repository context is incomplete or exceeds the snapshot limits.')
   }
+  // An SVN working copy is observed by its revision; anything else (including an older reply without vcsType) is Git.
+  const svn = data.vcsType === 'svn'
+  const branchObservation = svn ? `Current SVN working copy at capture (revision ${data.branchName})` : 'Current named Git branch at capture'
   const snapshot = captureContextReference({
     kind, sourceChatId: chatId, sourceChatCreatedAt: data.chatCreatedAt, executionHostId: owner.host,
     workspaceDirectory: data.workspaceDirectory, capturedAt: data.capturedAt,
     branchName: data.branchName, ...(kind === 'worktree' ? { worktreeDirectory: data.worktreeDirectory } : {}),
     sourceDirectory: data.sourceDirectory, baseRef: data.baseRef,
-    label: (kind === 'branch' ? data.branchName : data.worktreeDirectory.split(/[\\/]/).filter(Boolean).pop() || 'worktree').slice(0, 160),
-    text: JSON.stringify({ observation: kind === 'branch' ? 'Current named Git branch at capture' : 'Chat-configured Git worktree at capture',
+    label: (kind === 'branch' ? (svn ? `SVN r${data.branchName}` : data.branchName) : data.worktreeDirectory.split(/[\\/]/).filter(Boolean).pop() || 'worktree').slice(0, 160),
+    text: JSON.stringify({ observation: kind === 'branch' ? branchObservation : 'Chat-configured Git worktree at capture',
       branchName: data.branchName, ...(kind === 'worktree' ? { worktreeDirectory: data.worktreeDirectory } : {}), sourceDirectory: data.sourceDirectory, baseRef: data.baseRef }, null, 2),
   })
   if (!snapshot) throw new Error('This repository context cannot be retained as a snapshot.')

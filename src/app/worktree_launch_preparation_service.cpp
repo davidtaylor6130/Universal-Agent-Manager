@@ -6,6 +6,7 @@
 #include "app/svn_history.h"
 #include "app/managed_subagent_control_service.h"
 #include "app/vcs_commit_service.h"
+#include "app/vcs_provider.h"
 #include "common/chat/chat_repository.h"
 #include "common/paths/path_utils.h"
 #include "common/paths/workspace_root.h"
@@ -549,7 +550,7 @@ namespace uam
 			{ result.message = "The SSH worktree has no UAM record, so its files were kept."; return result; }
 			const GitWorktreeIntentRecorder record = [task, policy, metadata](const GitWorktreeCreationIntent& intent, std::string& error)
 			{ return RemoteRecordIntent(task->data_root, task->receipt_file, metadata, *task->remote_host, policy, intent, error); };
-			return GitWorktreeService().PrepareForChat(snapshot, metadata, record, task->cancellation->get_token(), task->explicit_create);
+			return IsolationProviderFor(snapshot, metadata).PrepareIsolation(snapshot, metadata, record, task->cancellation->get_token(), task->explicit_create);
 		}
 
 		void BeginSave(AppState& app, ChatSession& chat, const std::shared_ptr<WorktreeLaunchPreparationTask>& task)
@@ -1018,7 +1019,7 @@ namespace uam
 				if (!witness) { error = "Workspace ownership journal could not be retained after preparation."; return false; }
 				return true;
 			};
-			GitWorktreeOperationResult operation = GitWorktreeService().PrepareForChat(snapshot, metadata, record, cancellation->get_token());
+			GitWorktreeOperationResult operation = IsolationProviderFor(snapshot, metadata).PrepareIsolation(snapshot, metadata, record, cancellation->get_token());
 			// Tell the user where a kept leftover went, alongside any warning of the new creation.
 			if (operation.ok && !recovery_notice.empty())
 				operation.status.warning = operation.status.warning.empty() ? recovery_notice : operation.status.warning + " " + recovery_notice;

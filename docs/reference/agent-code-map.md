@@ -37,6 +37,7 @@ src/                                 C++ backend (CMake target: universal_agent_
     svn_history.*                    SVN log paging, per-revision patch, update, conflict leftovers and resolve, status parsing and branch origin behind the SVN provider
     svn_failure.*                    One-line SVN failure messages (credentials, out of date, most specific E line); sanitised svn error lines to the log
     svn_branch_service.* / svn_branch_process.cpp  Composer SVN folder discovery and switch; RunSvn-backed runner
+    svn_git_mirror_service.* / svn_git_mirror_process.cpp  SVN through a Git mirror (#521): create, ignore rules, Pull; argv-only runner
   cef/
     uam_cef_app.*                    Browser-process CefApp, command line switches
     uam_cef_renderer_app.*           Subprocess CefApp, renderer router (window.cefQuery)
