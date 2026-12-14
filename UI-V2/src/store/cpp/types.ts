@@ -1072,6 +1072,10 @@ export interface VcsCommitStatus {
   lineStatsReady: boolean
   /** The chat comparison has no usable baseline, so Retry cannot help. */
   baselineUnavailable?: boolean
+  /** Git: a merge is in progress until it is committed whole or aborted, even once its conflicts are staged. */
+  mergeInProgress?: boolean
+  /** Git: the checkout is not on a branch; `branchOrRevision` is then a commit. */
+  detachedHead?: boolean
   /** Renderer-only: the read was refused because the chat's workspace or host changed while it ran, so the result is stale rather than a failure. */
   contextChanged?: boolean
   /** What the active system offers beyond status, diff and commit, such as `history` and `update`. */
@@ -1156,6 +1160,23 @@ export interface VcsUpdateResult {
   output: string
   /** The update finished, but something it covers did not, one line each (an external that could not be updated). */
   warnings?: string[]
+  error: string
+}
+
+/** One merge step the commit panel asks native for. */
+export type VcsMergeBridgeRequest = { branch: string } | { abort: true } | { commit: true; message: string }
+
+/** A branch merge into the chat's current branch, or aborting the merge in progress. */
+export interface VcsMergeResult {
+  ok: boolean
+  /** The merge stopped with conflicts; the workspace stays mid-merge until they are resolved and committed, or the merge is aborted. */
+  conflicts: boolean
+  conflictedFiles: string[]
+  /** The merge commit after a clean merge. */
+  revision: string
+  /** After an abort: tracked files Git kept changed (edits that were never staged), so the workspace is not fully restored. */
+  remainingFiles?: string[]
+  output: string
   error: string
 }
 

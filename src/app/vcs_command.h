@@ -15,6 +15,8 @@
 namespace uam::vcs_command
 {
 	inline constexpr int kVcsCommandTimeoutMs = 120000;
+	/// <summary>A merge, its abort or its commit rewrites the working tree and can run long on a large repository; a stop still ends it.</summary>
+	inline constexpr int kVcsMergeTimeoutMs = 15 * 60 * 1000;
 
 	inline ProcessExecutionResult RunCommand(const std::string& command, int timeout_ms = kVcsCommandTimeoutMs, std::stop_token stop_token = {})
 	{
