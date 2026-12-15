@@ -1170,6 +1170,32 @@ void UamQueryHandler::HandleGetVcsOrigin(CefRefPtr<CefBrowser> /*browser*/, cons
 		m_vcsRequestStops.erase(request_id);
 }
 
+/// The commit panel's "open in" actions. Opening them reuses the existing routes: the page's external-link handling for the
+/// web address and openWorkspaceDirectory for the folder, so this only reads what to offer.
+void UamQueryHandler::HandleGetVcsOpenIn(CefRefPtr<CefBrowser> /*browser*/, const nlohmann::json& payload, CefRefPtr<Callback> cb)
+{
+	const ChatSession* chat = FindPayloadChatOrFail(m_app, payload, cb);
+	if (chat == nullptr) return;
+	const uam::VcsType type = uam::VcsTypeFromString(payload.value("vcsType", "git"));
+	ChatSession chat_snapshot = uam::CaptureVcsChatContext(*chat);
+	ReadOnlyAppSnapshotInputs snapshot_inputs = CaptureReadOnlyAppSnapshotInputs(m_app);
+	const RemoteVcsQueuedWork remote_vcs = QueueRemoteVcsWork(m_app, chat->execution_host_id);
+	RunAsyncCefQuery(SlowQueryRunner(*chat), m_asyncLifetime, cb,
+	    [snapshot_inputs = std::move(snapshot_inputs), chat = std::move(chat_snapshot), type, remote_vcs]() mutable
+	    {
+		    std::shared_ptr<void> remote_vcs_lease;
+		    if (!remote_vcs.Hold(remote_vcs_lease)) return AsyncFailure(409, kRemoteHelperSetupRunning);
+		    const uam::remote::ScopedRunnerQueuedWork queued(remote_vcs.queued_at);
+		    uam::AppState snapshot = BuildReadOnlyAppSnapshot(std::move(snapshot_inputs));
+		    const uam::VcsOpenInReply reply = uam::VcsCommitService().OpenIn(snapshot, chat, type);
+		    if (!reply.error.empty()) return AsyncFailure(400, reply.error);
+		    nlohmann::json actions = nlohmann::json::array();
+		    for (const uam::VcsOpenInAction& action : reply.actions)
+			    actions.push_back({{"id", action.id}, {"label", action.label}, {"url", action.url}, {"disabledReason", action.disabled_reason}});
+		    return AsyncSuccess({{"actions", std::move(actions)}});
+	    });
+}
+
 void UamQueryHandler::HandleUpdateVcsWorkspace(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb)
 {
 	const ChatSession* chat = FindPayloadChatOrFail(m_app, payload, cb);
