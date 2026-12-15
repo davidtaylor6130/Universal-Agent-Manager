@@ -1,5 +1,5 @@
 import { subagentParentFor, subagentRouteFor, clearSubagentView } from '../utils/subagentNavigation'
-import { defaultChatGridLayout, readChatGridLayout, writeChatGridLayout } from '../utils/chatGridStorage'
+import { defaultChatGridLayout, readChatGridLayout, readChatViewMode, writeChatGridLayout } from '../utils/chatGridStorage'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AcpBinding } from './cpp/types'
 import type { Attachment, Message } from '../types/message'
@@ -4073,6 +4073,33 @@ describe('useAppStore Gemini CLI slice', () => {
       action: 'createSession',
       payload: { title: 'Remote', folderId: '', providerId: 'opencode-cli', executionHostId: 'lab', workspaceDirectory: '/srv/project' },
       })
+  })
+
+  it('switches a new SVN chat\'s working copy to its chosen starting branch once the chat exists, locally and over SSH', async () => {
+    const requests: Array<{ action: string; payload?: Record<string, unknown> }> = []
+    const viewModeAtSwitch: Array<string | null> = []
+    window.cefQuery = ({ request, onSuccess }) => {
+      const parsed = JSON.parse(request)
+      requests.push(parsed)
+      if (parsed.action === 'switchChatBranch') viewModeAtSwitch.push(readChatViewMode(parsed.payload.chatId))
+      onSuccess(JSON.stringify(parsed.action === 'createSession' ? { chatId: `created-${requests.length}` } : { branch: '9' }))
+    }
+    const context = { directory: '/srv/wc', url: 'file:///repo/trunk', repository: 'file:///repo', uuid: 'u', revision: '5', parent: '^/branches', repositoryRevision: '9' }
+    useAppStore.setState({
+      svnEnabled: true,
+      folders: [{ id: 'lab-workspace', name: 'Lab', parentId: null, directory: '/srv/wc', executionHostId: 'lab', isExpanded: true, createdAt: new Date() }],
+      providers: [{ id: 'opencode-cli', name: 'OpenCode', shortName: 'OpenCode', color: '#f97316', description: '' }],
+    })
+    await expect(useAppStore.getState().addSession('SVN', 'lab-workspace', 'opencode-cli', '', '', 'cli', 'lab', '/srv/wc', 'explicit', { svnBranch: { path: '^/branches/newest', context } })).resolves.toBe(true)
+    expect(requests.map((request) => request.action)).toEqual(['createSession', 'switchChatBranch'])
+    expect(requests[1].payload).toEqual({ chatId: 'created-1', vcsType: 'svn', branch: '^/branches/newest', svnContext: context })
+    // CLI View starts its terminal on mount, so the chat becomes a CLI chat only after the working copy has switched.
+    expect(viewModeAtSwitch).toEqual([null])
+    expect(readChatViewMode('created-1')).toBe('cli')
+    // Turned off, or as a Git base, it is refused before anything is created.
+    useAppStore.setState({ svnEnabled: false })
+    await expect(useAppStore.getState().addSession('SVN', 'lab-workspace', 'opencode-cli', '', '', 'chat', 'lab', '/srv/wc', 'explicit', { svnBranch: { path: '^/branches/newest', context } })).resolves.toBe(false)
+    expect(requests).toHaveLength(2)
   })
 
   it('rejects a chat whose selected workspace belongs to another computer', async () => {

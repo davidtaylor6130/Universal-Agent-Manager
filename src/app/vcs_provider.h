@@ -43,6 +43,8 @@ namespace uam
 		/// Repository path of the choice in a located listing; empty for a named branch.
 		std::string path;
 		bool current = false;
+		/// Located listing: the choice's last-changed revision, newest listed first. Empty for a named branch.
+		std::string revision;
 	};
 
 	struct VcsBranchListing
@@ -56,6 +58,8 @@ namespace uam
 		/// A located listing that can create branches: where a new branch goes and the main line it can start from, both
 		/// repository-relative. Empty when the system cannot place one here.
 		SvnBranchLocations create_locations;
+		/// Listed, but this workspace cannot switch or create here (another chat uses it); the reason for the greyed choices.
+		std::string switch_refusal;
 	};
 
 	/// <summary>One branch choice: a branch name, or a repository path from a located listing with the context it was listed in.</summary>
@@ -121,6 +125,10 @@ namespace uam
 		/// <summary>Marks one conflicted path resolved with `accept`; empty on success, otherwise the reason.</summary>
 		virtual std::string Resolve(const VcsCommandRunner& run, const std::string& path, const std::string& accept, std::string& output) const;
 		virtual VcsOriginReply Origin(const VcsCommandRunner& run, const VcsOriginRequest& request) const;
+		/// <summary>At most two "open in" actions (OpenIn): the repository's web page when its address is, or unambiguously maps to,
+		/// an http(s) one (see vcs::BrowserUrlForRemote), and revealing the workspace folder, unavailable with a reason when
+		/// `local_workspace` is false. A system without OpenIn returns none.</summary>
+		virtual std::vector<VcsOpenInAction> OpenIn(const VcsCommandRunner& run, bool local_workspace) const;
 		/// <summary>Runs one merge operation through `run`. Called only for a system that declares Merge.</summary>
 		virtual VcsMergeResult Merge(const VcsCommandRunner& run, const VcsMergeRequest& request) const;
 

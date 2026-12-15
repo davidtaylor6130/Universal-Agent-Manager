@@ -19,7 +19,7 @@ import { ModelPickerContent } from '../chat/ModelPickerContent'
 import { isAbsoluteRemoteWorkspace, isSshHost } from '../../utils/remoteWorkspace'
 import { RemoteDirectoryBrowser } from './RemoteDirectoryBrowser'
 import { focusableRowWith } from '../../utils/modalFocus'
-import { NewChatBranchPicker } from './NewChatBranchPicker'
+import { NewChatBranchPicker, type SvnStartingBranch } from './NewChatBranchPicker'
 
 const AUTOMATIC_HOST_OPTION = 'uam:auto-routing'
 
@@ -69,6 +69,7 @@ export function NewChatModal({ companion = false, onCreated }: { companion?: boo
   const newChatWorktreeContext = useAppStore((s) => s.newChatWorktreeContext)
   const gitEnabled = useAppStore((s) => s.gitEnabled)
   const gitAutoWorktree = useAppStore((s) => s.gitAutoWorktree)
+  const svnEnabled = useAppStore((s) => s.svnEnabled)
   const gitDefaultBaseBranch = useAppStore((s) => s.gitDefaultBaseBranch)
   const activeFolderId = sessions.find((session) => session.id === activeSessionId)?.folderId ?? null
   const initialFolderId = [newChatFolderId, activeFolderId, folders[0]?.id]
@@ -83,6 +84,7 @@ export function NewChatModal({ companion = false, onCreated }: { companion?: boo
   const [name, setName] = useState('')
   const [sourceContextInvalid, setSourceContextInvalid] = useState(false)
   const [branchChoice, setBranchChoice] = useState<{ scope: string; branch: string | undefined } | null>(null)
+  const [svnBranchChoice, setSvnBranchChoice] = useState<{ scope: string; branch: SvnStartingBranch | undefined } | null>(null)
   const [folderId, setFolderId] = useState<string | null>(initialFolderId)
   const defaultState = { defaultNewChatProviderId: globalDefaultNewChatProviderId, providerChatDefaults: globalProviderChatDefaults, hostScopedSettingsValues, executionHosts }
   const initialDefaults = defaultsForExecutionHost(defaultState, initialFolder?.executionHostId || 'local')
@@ -273,12 +275,16 @@ export function NewChatModal({ companion = false, onCreated }: { companion?: boo
     try {
       const created = routingMode === 'automatic'
         ? await addSession(n, selectedFolder?.id ?? null, providerId, undefined, undefined, terminalFallback ? 'cli' : 'chat', executionHostId, selectedWorkspace, 'automatic')
+        : isRemote && selectedSvnBranch
+        ? await addSession(n, selectedFolder?.id ?? null, providerId, selectedModelId, effort, terminalFallback ? 'cli' : 'chat', executionHostId, selectedWorkspace, 'explicit', { svnBranch: selectedSvnBranch })
         : isRemote
         ? await addSession(n, selectedFolder?.id ?? null, providerId, selectedModelId, effort, terminalFallback ? 'cli' : 'chat', executionHostId, selectedWorkspace)
         : newChatWorktreeContext
         ? await addSession(n, selectedFolder!.id, providerId, selectedModelId, effort, terminalFallback ? 'cli' : 'chat', 'local', '', 'explicit', newChatWorktreeContext)
         : selectedGitBaseBranch !== undefined
         ? await addSession(n, selectedFolder!.id, providerId, selectedModelId, effort, terminalFallback ? 'cli' : 'chat', 'local', '', 'explicit', { gitBaseBranch: selectedGitBaseBranch })
+        : selectedSvnBranch
+        ? await addSession(n, selectedFolder!.id, providerId, selectedModelId, effort, terminalFallback ? 'cli' : 'chat', 'local', '', 'explicit', { svnBranch: selectedSvnBranch })
         : await addSession(n, selectedFolder!.id, providerId, selectedModelId, effort, terminalFallback ? 'cli' : 'chat')
       if (created) {
         onCreated?.()
@@ -309,6 +315,9 @@ export function NewChatModal({ companion = false, onCreated }: { companion?: boo
   const branchScope = JSON.stringify([folderId, selectedWorkspace, executionHostId, routingMode, branchUnavailableReason])
   // Fence both rendered choices and Create immediately; effects alone allow one stale render.
   const selectedGitBaseBranch = !branchUnavailableReason && branchChoice?.scope === branchScope ? branchChoice.branch : undefined
+  // SVN working copies list their branches locally and over SSH alike; switching applies once the chat exists.
+  const svnBranchesAvailable = !companion && isCefContext() && routingMode === 'explicit' && svnEnabled && Boolean(selectedFolder?.id) && !newChatWorktreeContext && !sourceContextInvalid
+  const selectedSvnBranch = svnBranchesAvailable && svnBranchChoice?.scope === branchScope ? svnBranchChoice.branch : undefined
   useEffect(() => { setBranchChoice(null) }, [branchScope])
 	const discoverySession = providerSessions.find((session) => (session.executionHostId ?? 'local') === executionHostId && workspaceKey(session.workspaceDirectory) === workspaceKey(selectedWorkspace))
 	const scopedCatalog = providerModelCatalogs.find((catalog) => catalog.providerId === providerId && catalog.executionHostId === executionHostId && workspaceKey(catalog.workspaceDirectory) === workspaceKey(selectedWorkspace))
@@ -508,6 +517,9 @@ export function NewChatModal({ companion = false, onCreated }: { companion?: boo
             unavailableReason={branchUnavailableReason}
             disabled={creatingChat}
             onChange={(branch) => { setBranchChoice({ scope: branchScope, branch }); setChatError('') }}
+            svnAvailable={svnBranchesAvailable}
+            svnValue={selectedSvnBranch?.path}
+            onSvnChange={(branch) => { setSvnBranchChoice({ scope: branchScope, branch }); setChatError('') }}
           />}
 
           {isRemote && (

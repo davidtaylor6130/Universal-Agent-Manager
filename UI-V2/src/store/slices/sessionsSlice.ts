@@ -83,6 +83,7 @@ import type {
   VcsHistoryPage,
   VcsOriginReply,
   VcsOriginView,
+  VcsOpenInAction,
   VcsUpdateResult,
   VcsMergeResult,
   VcsMergeBridgeRequest,
@@ -1027,7 +1028,11 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
         console.error('[UAM] createSession requires a workspace folder')
         return false
       }
-      if (!isRecord(options) || Object.keys(options).some((key) => !['gitBaseBranch', 'sourceChatId', 'expectedWorkspaceDirectory', 'expectedExecutionHostId'].includes(key))) return false
+      if (!isRecord(options) || Object.keys(options).some((key) => !['gitBaseBranch', 'svnBranch', 'sourceChatId', 'expectedWorkspaceDirectory', 'expectedExecutionHostId'].includes(key))) return false
+      const svnBranch = options.svnBranch
+      // An SVN starting branch is a guarded switch of an explicitly chosen workspace's working copy, never a Git override.
+      if (svnBranch !== undefined && (!isRecord(svnBranch) || typeof svnBranch.path !== 'string' || !svnBranch.path.startsWith('^/') || !isRecord(svnBranch.context) ||
+        !isCefContext() || routingMode !== 'explicit' || !selectedFolder || !current.svnEnabled || options.gitBaseBranch !== undefined || options.sourceChatId !== undefined)) return false
       const hasWorktreeContext = ['sourceChatId', 'expectedWorkspaceDirectory', 'expectedExecutionHostId'].some((key) => options[key as keyof CreateSessionOptions] !== undefined)
       if (hasWorktreeContext) {
         const source = current.sessions.find((session) => session.id === options.sourceChatId)
@@ -1081,6 +1086,13 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
         }
 
         const chatId = resp.data?.chatId ?? ''
+        if (chatId && svnBranch) {
+          // Switch before the view mode applies: CLI View starts its terminal on mount, and a running terminal would both
+          // refuse the switch and work in the working copy before it moved. Branch choice never blocks creation: the chat
+          // exists either way, and a refused switch is reported.
+          const switched = await sendToCEF({ action: 'switchChatBranch', payload: { chatId, vcsType: 'svn', branch: svnBranch.path, svnContext: svnBranch.context }, requestId: createRequestId('new-chat-svn-branch') })
+          if (!switched.ok) reportAppFailure(`The new chat stayed on the working copy's current branch. ${switched.error || `It could not switch to ${svnBranch.path}.`}`, '')
+        }
 		if (chatId) writeChatViewMode(chatId, viewMode)
         let appliedViewMode = viewMode === 'chat'
         set((state) => ({
@@ -1704,6 +1716,22 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       const reply = sanitizeVcsOriginReply(cefPayloadOrRawResponse(response))
       if (!reply) throw new Error('The branch origin reply was not understood.')
       return reply
+    },
+
+    getVcsOpenIn: async (id: string, vcsType: VcsType): Promise<VcsOpenInAction[]> => {
+      // Browser preview only: a folder with no remote to open.
+      if (!isCefContext()) return [{ id: 'reveal', label: 'Reveal folder', url: '', disabledReason: '' }]
+      const response = await sendToCEF({ action: 'getVcsOpenIn', payload: { chatId: id, vcsType } }, false)
+      if (!response.ok) throw new Error(response.error || 'Failed to read where this repository can be opened.')
+      const data = cefPayloadOrRawResponse(response)
+      const actions = isRecord(data) && Array.isArray(data.actions) ? data.actions : []
+      return actions.flatMap((action): VcsOpenInAction[] => {
+        if (!isRecord(action) || (action.id !== 'browser' && action.id !== 'reveal')) return []
+        const url = stringOr(action.url)
+        // Only a web address may reach window.open; the native side already refuses anything else.
+        if (action.id === 'browser' && !/^https?:\/\//i.test(url)) return []
+        return [{ id: action.id, label: stringOr(action.label) || (action.id === 'browser' ? 'Open remote in browser' : 'Reveal folder'), url, disabledReason: stringOr(action.disabledReason) }]
+      })
     },
 
     updateVcsWorkspace: async (id: string, vcsType: VcsType, requestId?: string): Promise<VcsUpdateResult> => {

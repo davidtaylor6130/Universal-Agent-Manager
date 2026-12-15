@@ -539,6 +539,7 @@ bool UamQueryHandler::DispatchAction(std::string_view action, CefRefPtr<CefBrows
 		{"getVcsRevisionDiff", &UamQueryHandler::HandleGetVcsRevisionDiff},
 		{"updateVcsWorkspace", &UamQueryHandler::HandleUpdateVcsWorkspace},
 		{"getVcsOrigin", &UamQueryHandler::HandleGetVcsOrigin},
+		{"getVcsOpenIn", &UamQueryHandler::HandleGetVcsOpenIn},
 		{"cancelVcsRequest", &UamQueryHandler::HandleCancelVcsRequest},
 		{"getWorkspaceFilePreview", &UamQueryHandler::HandleGetWorkspaceFilePreview},
 		{"commitVcsChanges", &UamQueryHandler::HandleCommitVcsChanges},

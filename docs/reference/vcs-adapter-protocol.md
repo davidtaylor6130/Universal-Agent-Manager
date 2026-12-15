@@ -70,7 +70,7 @@ The first request is always `initialize`:
 | `history` | Allowed | `vcs/history` and `vcs/revisionDiff`, matching UAM's History, which includes one revision's patch for a path |
 | `branchList` | Allowed | `vcs/branchList` |
 | `commit`, `update`, `branchCreate`, `branchSwitch`, `merge` | Not allowed; their methods must be refused | Defined in a later version |
-| `chatComparison`, `revisionComparison`, `workspaceIsolation`, `originComparison` | Not allowed | UAM-side features with no adapter method yet |
+| `chatComparison`, `revisionComparison`, `workspaceIsolation`, `originComparison`, `openIn` | Not allowed | UAM-side features with no adapter method yet; an adapter offers its own open actions above |
 
 ## Methods
 
