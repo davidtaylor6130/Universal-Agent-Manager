@@ -196,7 +196,7 @@ describe('external VCS adapters', () => {
     await act(async () => root.render(<VcsCommitPanel />))
     expect(host.querySelector('[role="combobox"][aria-label="VCS"]')).toBeNull()
     expect(host.textContent).not.toContain('Folder')
-    expect(getVcsCommitStatus).not.toHaveBeenCalledWith('chat-a', 'git', expect.objectContaining({ adapterId: expect.anything() }))
+    expect(getVcsCommitStatus).not.toHaveBeenCalledWith('chat-a', 'git', expect.objectContaining({ systemId: expect.anything() }))
   })
 })
 

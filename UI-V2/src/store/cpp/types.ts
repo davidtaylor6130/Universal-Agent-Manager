@@ -1177,7 +1177,7 @@ export interface VcsAdapterChoice {
 export interface VcsOpenInAction {
   id: 'browser' | 'reveal'
   /** One of an external system's own actions, opened through openVcsSystemAction. */
-  adapterActionId?: string
+  systemActionId?: string
   label: string
   url: string
   /** Non-empty: shown but unavailable, for this reason. */

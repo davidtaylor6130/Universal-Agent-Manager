@@ -93,7 +93,7 @@ import {
   SUPPORTED_CLI_PROVIDER_IDS,
   providerCapabilities,
 } from '../../utils/providerMetadata'
-import { CUSTOM_ACP_ENABLED, SSH_ENABLED } from '../../config/buildFeatures'
+import { CUSTOM_ACP_ENABLED, SSH_ENABLED, VCS_ADAPTERS_ENABLED } from '../../config/buildFeatures'
 
 // ---------------------------------------------------------------------------
 // Memory settings constants (re-exported so useAppStore.ts and slices can use them)
@@ -1574,7 +1574,7 @@ export function sanitizeVcsCommitStatus(value: unknown): VcsCommitStatus | null 
     detachedHead: value.detachedHead === true,
     capabilities: Array.isArray(value.capabilities) ? value.capabilities.filter((capability): capability is string => typeof capability === 'string') : [],
     localSnapshot: sanitizeVcsLocalSnapshot(value.localSnapshot),
-    ...sanitizeVcsAdapterFields(value),
+    ...(VCS_ADAPTERS_ENABLED ? sanitizeVcsAdapterFields(value) : {}),
     warning: stringOr(value.warning),
     error: stringOr(value.error),
   }

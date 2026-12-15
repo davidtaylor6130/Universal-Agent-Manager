@@ -372,20 +372,20 @@ export interface AppState extends VoiceInputSettings, VcsStorageSettings {
   rollbackChatTurn: (id: string, messageIndex: number) => Promise<GitTurnCheckpointResult | null>
   getChatFileChangeReceipts: (id: string) => Promise<ChatFileChangeReceiptsResponse>
   /** With `reportFailure`, a failed or malformed bridge reply comes back as a status whose `error` is set instead of null. */
-  getVcsCommitStatus: (id: string, vcsType?: VcsType, options?: { includeLineStats?: boolean; contextOnly?: boolean; requestId?: string; comparisonRef?: string; reportFailure?: boolean; adapterId?: string }) => Promise<VcsCommitStatus | null>
+  getVcsCommitStatus: (id: string, vcsType?: VcsType, options?: { includeLineStats?: boolean; contextOnly?: boolean; requestId?: string; comparisonRef?: string; reportFailure?: boolean; systemId?: string }) => Promise<VcsCommitStatus | null>
   getWorkspaceFilePreview: (id: string, path: string) => Promise<WorkspaceFilePreview>
-  getVcsFileDiff: (id: string, path: string, vcsType: VcsType, comparisonRef?: string, adapterId?: string) => Promise<string>
+  getVcsFileDiff: (id: string, path: string, vcsType: VcsType, comparisonRef?: string, systemId?: string) => Promise<string>
   commitVcsChanges: (id: string, vcsType: VcsType, message: string, files: string[]) => Promise<VcsCommitResult>
   /** One page of the workspace's revision history, newest first. Throws with the system's own error. */
-  getVcsHistory: (id: string, vcsType: VcsType, options?: { before?: string; limit?: number; search?: string; requestId?: string; adapterId?: string }) => Promise<VcsHistoryPage>
+  getVcsHistory: (id: string, vcsType: VcsType, options?: { before?: string; limit?: number; search?: string; requestId?: string; systemId?: string }) => Promise<VcsHistoryPage>
   /** The patch one listed revision applied to one of its changed paths. */
-  getVcsRevisionDiff: (id: string, vcsType: VcsType, revision: string, path: string, requestId?: string, adapterId?: string) => Promise<string>
+  getVcsRevisionDiff: (id: string, vcsType: VcsType, revision: string, path: string, requestId?: string, systemId?: string) => Promise<string>
   /** One part of how the workspace's branch or tag relates to the path it was copied from. Throws with the system's own error. */
   getVcsOrigin: (id: string, vcsType: VcsType, view: VcsOriginView, options?: { before?: string; limit?: number; revisions?: string[]; requestId?: string }) => Promise<VcsOriginReply>
   /** The system's "open in" actions for the chat's workspace. Throws with the system's own error. */
-  getVcsOpenIn: (id: string, vcsType: VcsType, adapterId?: string) => Promise<VcsOpenInAction[]>
+  getVcsOpenIn: (id: string, vcsType: VcsType, systemId?: string) => Promise<VcsOpenInAction[]>
   /** Runs one of a registered adapter's own actions: reveals its workspace item natively, or returns the checked web address to open. */
-  openVcsSystemAction: (id: string, adapterId: string, actionId: string) => Promise<{ ok: boolean; url: string; error: string }>
+  openVcsSystemAction: (id: string, systemId: string, actionId: string) => Promise<{ ok: boolean; url: string; error: string }>
   /** `requestId` lets cancelVcsRequest stop it; a stopped update may leave the working copy needing cleanup. */
   updateVcsWorkspace: (id: string, vcsType: VcsType, requestId?: string) => Promise<VcsUpdateResult>
   /** The chat's SVN-through-Git state; `mirror` false (also outside the app) means the chat is not in this mode. */

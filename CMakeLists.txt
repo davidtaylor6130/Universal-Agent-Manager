@@ -2124,7 +2124,9 @@ if(UAM_BUILD_TESTS)
   # The adapter tests start the sample and faulty adapters with the Python that runs the conformance self-test.
   file(TO_CMAKE_PATH "${Python3_EXECUTABLE}" _uam_test_python)
   set_source_files_properties(tests/vcs_adapter_provider_tests.cpp PROPERTIES
-    COMPILE_DEFINITIONS "UAM_TEST_PYTHON=\"${_uam_test_python}\";UAM_TEST_ADAPTER_DIR=\"${CMAKE_SOURCE_DIR}/tools/vcs-adapter\"")
+    COMPILE_DEFINITIONS "UAM_TEST_PYTHON=\"${_uam_test_python}\";UAM_TEST_ADAPTER_DIR=\"${CMAKE_SOURCE_DIR}/tools/vcs-adapter\";UAM_VCS_ADAPTER_TEST_HOOKS=1")
+  # The adapter's test hooks (a fixed launch, a shorter request limit) exist only in builds that build tests.
+  set_source_files_properties(src/app/vcs_adapter_provider.cpp PROPERTIES COMPILE_DEFINITIONS UAM_VCS_ADAPTER_TEST_HOOKS=1)
   target_compile_definitions(uam_core_tests PRIVATE
   ${UAM_FEATURE_DEFINITIONS}
     NOMINMAX

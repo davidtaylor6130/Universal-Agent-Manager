@@ -4,9 +4,13 @@
 #include "common/paths/path_utils.h"
 #include "common/platform/platform_services.h"
 #include "common/platform/platform_state_fields.h"
+#include "common/utils/diagnostic_log.h"
 #include "common/utils/env_utils.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <fstream>
+#include <sstream>
 #include <array>
 #include <map>
 #include <optional>
@@ -16,6 +20,14 @@
 #include <system_error>
 #include <thread>
 #include <utility>
+
+#if !defined(_WIN32)
+#include <signal.h>
+#include <sys/types.h>
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
+#endif
 
 namespace uam::vcs_adapter
 {
@@ -93,6 +105,57 @@ namespace uam::vcs_adapter
 		bool IsNetworkPath(std::string_view target)
 		{
 			return target.starts_with("//") || target.starts_with("\\\\") || target.starts_with("/\\") || target.starts_with("\\/");
+		}
+
+#if !defined(_WIN32)
+		/// Every process below `root` by parent link. Read before a stop, so a child that called setsid (leaving the
+		/// adapter's process group, which is all the platform stop kills) is still found while its parent lives.
+		std::vector<pid_t> DescendantPids(pid_t root)
+		{
+			std::vector<std::pair<pid_t, pid_t>> links; // process, parent
+#if defined(__APPLE__)
+			int mib[3] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL};
+			std::size_t size = 0;
+			if (sysctl(mib, 3, nullptr, &size, nullptr, 0) != 0) return {};
+			std::vector<kinfo_proc> processes(size / sizeof(kinfo_proc) + 32);
+			size = processes.size() * sizeof(kinfo_proc);
+			if (sysctl(mib, 3, processes.data(), &size, nullptr, 0) != 0) return {};
+			processes.resize(size / sizeof(kinfo_proc));
+			for (const kinfo_proc& process : processes) links.emplace_back(process.kp_proc.p_pid, process.kp_eproc.e_ppid);
+#else
+			std::error_code error;
+			for (fs::directory_iterator it("/proc", error), end; !error && it != end; it.increment(error))
+			{
+				const std::string name = it->path().filename().string();
+				if (name.empty() || !std::ranges::all_of(name, [](unsigned char c) { return std::isdigit(c) != 0; })) continue;
+				std::ifstream stat(it->path() / "stat");
+				std::string text;
+				std::getline(stat, text);
+				// The command name may hold spaces or brackets, so fields are read after its closing bracket.
+				const std::size_t close = text.rfind(')');
+				if (close == std::string::npos || close + 2 > text.size()) continue;
+				std::istringstream rest(text.substr(close + 2));
+				char state = 0;
+				long parent = 0;
+				if (rest >> state >> parent) links.emplace_back(static_cast<pid_t>(std::stol(name)), static_cast<pid_t>(parent));
+			}
+#endif
+			std::vector<pid_t> found{root};
+			for (std::size_t index = 0; index < found.size(); ++index)
+				for (const auto& [process, parent] : links)
+					if (parent == found[index] && process > 1 && std::ranges::find(found, process) == found.end()) found.push_back(process);
+			found.erase(found.begin());
+			return found;
+		}
+#endif
+
+		/// The last line or so of an adapter's standard error for the diagnostic log, never shown to the person.
+		std::string StderrSummary(const std::string& tail)
+		{
+			std::string text = tail.size() > 1024 ? tail.substr(tail.size() - 1024) : tail;
+			while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.pop_back();
+			std::ranges::replace_if(text, [](char c) { return static_cast<unsigned char>(c) < 0x20; }, ' ');
+			return text;
 		}
 
 		std::string NewSessionName(std::string_view adapter_id)
@@ -227,6 +290,14 @@ namespace uam::vcs_adapter
 		return "";
 	}
 
+	std::string RevealResolvedFile(const ResolvedAction& action, const IPlatformFileDialogService& files)
+	{
+		if (action.kind != "openFile" || action.file.empty()) return "This action does not show a file.";
+		std::string error;
+		if (files.RevealPathInFileManager(action.file, &error)) return "";
+		return error.empty() ? "The item could not be shown in the file manager." : OneLine(error);
+	}
+
 	std::vector<std::pair<std::string, std::string>> MinimalEnvironment()
 	{
 		std::vector<std::pair<std::string, std::string>> environment;
@@ -274,15 +345,14 @@ namespace uam::vcs_adapter
 
 	bool AdapterVcsProvider::TurnedOff() const
 	{
-		const std::lock_guard lock(m_mutex);
 		return m_turned_off;
 	}
 
 	void AdapterVcsProvider::TurnOn()
 	{
-		const std::lock_guard lock(m_mutex);
+		// The stop history belongs to the request lock, so it is cleared by the next request rather than waited for here.
+		m_turn_on_requested = true;
 		m_turned_off = false;
-		m_stops.clear();
 	}
 
 	std::vector<std::string> AdapterVcsProvider::TakeNotices()
@@ -297,6 +367,7 @@ namespace uam::vcs_adapter
 		return m_stderr_tail;
 	}
 
+#if defined(UAM_VCS_ADAPTER_TEST_HOOKS)
 	void AdapterVcsProvider::SetLaunchForTests(AdapterLaunch launch)
 	{
 		const std::lock_guard lock(m_mutex);
@@ -304,17 +375,39 @@ namespace uam::vcs_adapter
 		m_launch_overridden = true;
 	}
 
-	void AdapterVcsProvider::Shutdown()
+	void AdapterVcsProvider::SetRequestTimeoutForTests(int milliseconds)
 	{
+		const std::lock_guard lock(m_mutex);
+		m_request_timeout_ms = milliseconds;
+	}
+#endif
+
+	void AdapterVcsProvider::Shutdown(bool retire)
+	{
+		if (retire) m_retired = true;
 		const std::lock_guard lock(m_mutex);
 		StopProcessLocked(true);
 	}
 
-	void AdapterVcsProvider::StopProcessLocked(bool graceful)
+	void AdapterVcsProvider::Abort()
+	{
+		m_aborted = true;
+	}
+
+	void AdapterVcsProvider::StopNowIfIdle()
+	{
+		const std::unique_lock lock(m_mutex, std::try_to_lock);
+		if (lock.owns_lock()) StopProcessLocked(false);
+	}
+
+	void AdapterVcsProvider::StopProcessLocked(bool graceful, std::string_view reason)
 	{
 		if (!m_process) return;
 		IPlatformProcessService& service = PlatformServicesFactory::Instance().process_service;
-		if (graceful && m_process->running)
+#if !defined(_WIN32)
+		const std::vector<pid_t> descendants = m_process->fields.child_pid > 0 ? DescendantPids(m_process->fields.child_pid) : std::vector<pid_t>{};
+#endif
+		if (graceful && m_process->running && !m_aborted)
 		{
 			// shutdown answers null; then closing input lets the adapter exit by itself within 2 s.
 			const std::string line = nlohmann::json{{"jsonrpc", "2.0"}, {"id", m_next_id++}, {"method", "shutdown"}}.dump() + "\n";
@@ -323,16 +416,25 @@ namespace uam::vcs_adapter
 			while (std::chrono::steady_clock::now() < deadline && !service.PollStdioProcessExited(m_process->fields))
 				std::this_thread::sleep_for(std::chrono::milliseconds(10));
 		}
-		// Stopping the tree also stops anything the adapter started.
+		// The platform stops the adapter's Job Object (Windows) or process group (macOS, Linux); a descendant that left
+		// the group with setsid is stopped by the walk taken above.
 		service.StopStdioProcessTree(m_process->fields, std::chrono::seconds(2));
+#if !defined(_WIN32)
+		for (const pid_t descendant : descendants) (void)::kill(descendant, SIGKILL);
+#endif
+		if (!reason.empty())
+		{
+			const std::string tail = StderrSummary(m_stderr_tail);
+			uam::diagnostics::Write("[vcs-adapter] " + m_adapter.id + " stopped (" + std::string(reason) + ")" + (tail.empty() ? std::string{} : "; last standard error: " + tail));
+		}
 		std::error_code remove_error;
 		fs::remove_all(m_process->start_folder, remove_error);
 		m_process.reset();
 	}
 
-	void AdapterVcsProvider::RecordStopLocked(std::string_view)
+	void AdapterVcsProvider::RecordStopLocked(std::string_view reason)
 	{
-		StopProcessLocked(false);
+		StopProcessLocked(false, reason);
 		const auto now = std::chrono::steady_clock::now();
 		m_stops.push_back(now);
 		while (!m_stops.empty() && now - m_stops.front() > kStopWindow) m_stops.pop_front();
@@ -347,9 +449,13 @@ namespace uam::vcs_adapter
 
 	std::string AdapterVcsProvider::EnsureStartedLocked()
 	{
+		if (m_aborted) return "UAM is closing.";
+		if (m_retired) return "This version-control adapter changed in Settings. Refresh to use it again.";
 		if (m_remote) return "VCS adapters run only on this computer for now.";
+		if (m_turn_on_requested.exchange(false)) m_stops.clear();
 		if (m_turned_off) return "The " + m_adapter.name + " adapter is turned off for this workspace. Turn it back on in Settings.";
 		if (m_process && m_process->running) return "";
+		if (!m_refusal.empty()) return m_refusal;
 		AdapterLaunch launch;
 		if (m_launch_overridden) launch = m_launch_override;
 		else
@@ -392,11 +498,12 @@ namespace uam::vcs_adapter
 		if (const std::string problem = ParseHandshake(reply.result, handshake); !problem.empty())
 		{
 			StopProcessLocked(false);
-			// A refused adapter is not a stop: it would answer the same way again.
-			return OneLine("UAM refused the " + m_adapter.name + " adapter: it " + problem);
+			// A refused adapter is not a stop: it would answer the same way again, so the refusal stands until the
+			// registration changes.
+			m_refusal = OneLine("UAM refused the " + m_adapter.name + " adapter: it " + problem);
+			return m_refusal;
 		}
 		m_handshake = std::move(handshake);
-		m_started_once = true;
 		return "";
 	}
 
@@ -409,6 +516,13 @@ namespace uam::vcs_adapter
 			reply.error = "The " + m_adapter.name + " adapter stopped responding.";
 			return reply;
 		};
+		const auto closing = [&]
+		{
+			// Quitting is not a stop: nothing is counted or shown, and the process is left to the exit path.
+			reply.error = "UAM is closing.";
+			return reply;
+		};
+		if (m_aborted) return closing();
 		if (!m_process || !m_process->running) return stopped(kStoppedMessage);
 		IPlatformProcessService& service = PlatformServicesFactory::Instance().process_service;
 		const long long id = m_next_id++;
@@ -421,10 +535,16 @@ namespace uam::vcs_adapter
 		for (;;)
 		{
 			// Standard error is drained so a chatty adapter never blocks; only the last 64 KiB is kept.
-			for (std::ptrdiff_t count; (count = service.ReadStdioProcessStderr(m_process->fields, buffer.data(), buffer.size())) > 0;)
+			if (m_aborted) return closing();
+			// Each pass drains a bounded amount, so an adapter that writes standard error without pause cannot keep UAM
+			// from reading its answer or from the request limit; the limit is also checked between reads.
+			std::size_t drained = 0;
+			for (std::ptrdiff_t count; drained < 4 * kMaxStderrBytes && (count = service.ReadStdioProcessStderr(m_process->fields, buffer.data(), buffer.size())) > 0;)
 			{
+				drained += static_cast<std::size_t>(count);
 				m_stderr_tail.append(buffer.data(), static_cast<std::size_t>(count));
 				if (m_stderr_tail.size() > kMaxStderrBytes) m_stderr_tail.erase(0, m_stderr_tail.size() - kMaxStderrBytes);
+				if (std::chrono::steady_clock::now() >= deadline) return stopped("timeout");
 			}
 			const std::size_t newline = m_process->stdout_buffer.find('\n');
 			if (newline != std::string::npos)
@@ -432,7 +552,17 @@ namespace uam::vcs_adapter
 				const std::string message = m_process->stdout_buffer.substr(0, newline);
 				m_process->stdout_buffer.erase(0, newline + 1);
 				if (message.size() > kMaxMessageBytes) return stopped("oversize");
-				const nlohmann::json parsed = nlohmann::json::parse(message, nullptr, false);
+				// The parser itself does not recurse, but copying or comparing a deep value does, so anything nested
+				// deeper than any reply needs is refused while it is read.
+				bool too_deep = false;
+				const nlohmann::json::parser_callback_t depth_limit = [&too_deep](int depth, nlohmann::json::parse_event_t, nlohmann::json&)
+				{
+					if (depth <= kMaxJsonDepth) return true;
+					too_deep = true;
+					return false;
+				};
+				const nlohmann::json parsed = nlohmann::json::parse(message, depth_limit, false);
+				if (too_deep) return stopped("nesting");
 				// Anything but the answer to this request on standard output breaks the protocol.
 				if (parsed.is_discarded() || !parsed.is_object() || !parsed.contains("id") || parsed["id"] != id) return stopped("protocol");
 				if (const auto error = parsed.find("error"); error != parsed.end())
@@ -475,7 +605,7 @@ namespace uam::vcs_adapter
 			status.error = "The " + m_adapter.name + " adapter does not report status.";
 			return;
 		}
-		const Reply reply = CallLocked("vcs/status", {{"includeLineStats", include_line_stats}}, kRequestTimeoutMs);
+		const Reply reply = CallLocked("vcs/status", {{"includeLineStats", include_line_stats}}, m_request_timeout_ms);
 		if (!reply.ok)
 		{
 			status.available = false;
@@ -521,7 +651,7 @@ namespace uam::vcs_adapter
 		if (std::string error = EnsureStartedLocked(); !error.empty()) return fail(std::move(error));
 		if (std::ranges::find(m_handshake.capabilities, vcs::VcsCapability::Diff) == m_handshake.capabilities.end()) return fail("The " + m_adapter.name + " adapter does not show diffs.");
 		if (!ValidRelativePath(path)) return fail("The file path is not valid.");
-		const Reply reply = CallLocked("vcs/diff", {{"path", path}}, kRequestTimeoutMs);
+		const Reply reply = CallLocked("vcs/diff", {{"path", path}}, m_request_timeout_ms);
 		if (!reply.ok) return fail(reply.error);
 		if (!reply.result.is_object() || !reply.result.contains("patch") || !reply.result["patch"].is_string()) return fail("The " + m_adapter.name + " adapter sent a diff UAM cannot read.");
 		if (IsTrue(reply.result, "tooLarge")) return fail("This diff is too large to show.");
@@ -546,7 +676,7 @@ namespace uam::vcs_adapter
 		nlohmann::json params{{"limit", std::clamp(request.limit, 1, 200)}};
 		if (!request.before.empty()) params["before"] = request.before;
 		if (!request.search.empty()) params["search"] = request.search;
-		const Reply reply = CallLocked("vcs/history", std::move(params), kRequestTimeoutMs);
+		const Reply reply = CallLocked("vcs/history", std::move(params), m_request_timeout_ms);
 		if (!reply.ok)
 		{
 			page.error = reply.error;
@@ -587,7 +717,7 @@ namespace uam::vcs_adapter
 		if (std::string error = EnsureStartedLocked(); !error.empty()) return fail(std::move(error));
 		if (std::ranges::find(m_handshake.capabilities, vcs::VcsCapability::History) == m_handshake.capabilities.end()) return fail("The " + m_adapter.name + " adapter has no history.");
 		if (!ValidRelativePath(path) || revision.empty()) return fail("The revision or path is not valid.");
-		const Reply reply = CallLocked("vcs/revisionDiff", {{"revision", revision}, {"path", path}}, kRequestTimeoutMs);
+		const Reply reply = CallLocked("vcs/revisionDiff", {{"revision", revision}, {"path", path}}, m_request_timeout_ms);
 		if (!reply.ok) return fail(reply.error);
 		if (!reply.result.is_object() || !reply.result.contains("patch") || !reply.result["patch"].is_string()) return fail("The " + m_adapter.name + " adapter sent a diff UAM cannot read.");
 		if (IsTrue(reply.result, "tooLarge")) return fail("This diff is too large to show.");
@@ -604,7 +734,7 @@ namespace uam::vcs_adapter
 			error = "The " + m_adapter.name + " adapter does not list branches.";
 			return {};
 		}
-		const Reply reply = CallLocked("vcs/branchList", nlohmann::json::object(), kRequestTimeoutMs);
+		const Reply reply = CallLocked("vcs/branchList", nlohmann::json::object(), m_request_timeout_ms);
 		if (!reply.ok)
 		{
 			error = reply.error;
@@ -652,7 +782,7 @@ namespace uam::vcs_adapter
 				if (revision.empty()) return "Select a revision first.";
 				context["revision"] = revision;
 			}
-			const Reply reply = CallLocked("actions/resolve", {{"actionId", action_id}, {"context", std::move(context)}}, kRequestTimeoutMs);
+			const Reply reply = CallLocked("actions/resolve", {{"actionId", action_id}, {"context", std::move(context)}}, m_request_timeout_ms);
 			if (!reply.ok) return reply.error;
 			if (!reply.result.is_object() || !reply.result.contains("kind") || !reply.result["kind"].is_string() || !reply.result.contains("target") || !reply.result["target"].is_string())
 				return "The " + m_adapter.name + " adapter sent an action UAM cannot use.";
@@ -677,19 +807,61 @@ namespace uam::vcs_adapter
 		{
 			std::mutex mutex;
 			std::map<std::string, std::shared_ptr<AdapterVcsProvider>> providers;
+			std::set<std::string> cleaned_session_roots;
+			bool exiting = false;
 		};
 
-		/// Never destroyed: adapters exit by themselves when UAM's end of their input closes at exit (protocol, 2 s), and a
-		/// static destructor must not run them down after the platform services are gone.
+		Host& TheHost();
+
+		/// At exit every request in flight returns, and each idle adapter is stopped with its tree and its session
+		/// folder removed. One still holding a request is left to close by itself when UAM's end of its input closes;
+		/// its folder is removed the next time UAM starts an adapter.
+		void StopAllAtExit()
+		{
+			std::vector<std::shared_ptr<AdapterVcsProvider>> providers;
+			{
+				Host& host = TheHost();
+				const std::unique_lock lock(host.mutex, std::try_to_lock);
+				if (!lock.owns_lock()) return;
+				host.exiting = true;
+				for (const auto& entry : host.providers) providers.push_back(entry.second);
+			}
+			for (const auto& provider : providers) provider->Abort();
+			for (const auto& provider : providers) provider->StopNowIfIdle();
+		}
+
+		/// Never destroyed, so no static destructor runs after the platform services are gone; StopAllAtExit is
+		/// registered once it exists and so runs before them.
 		Host& TheHost()
 		{
-			static Host* host = new Host();
+			static Host* host = []
+			{
+				Host* created = new Host();
+				std::atexit(&StopAllAtExit);
+				return created;
+			}();
 			return *host;
 		}
 
 		std::string HostKey(std::string_view adapter_id, const fs::path& workspace)
 		{
 			return std::string(adapter_id) + '\n' + uam::paths::Utf8PathString(uam::paths::LexicallyNormalPath(workspace));
+		}
+
+		/// The providers for one adapter, copied under the host lock so no caller waits on a provider while holding it.
+		std::vector<std::shared_ptr<AdapterVcsProvider>> ProvidersFor(std::string_view adapter_id, bool remove)
+		{
+			Host& host = TheHost();
+			const std::string prefix = std::string(adapter_id) + '\n';
+			std::vector<std::shared_ptr<AdapterVcsProvider>> found;
+			const std::lock_guard lock(host.mutex);
+			for (auto it = host.providers.begin(); it != host.providers.end();)
+			{
+				if (!it->first.starts_with(prefix)) { ++it; continue; }
+				found.push_back(it->second);
+				it = remove ? host.providers.erase(it) : std::next(it);
+			}
+			return found;
 		}
 	} // namespace
 
@@ -706,43 +878,68 @@ namespace uam::vcs_adapter
 
 	std::shared_ptr<AdapterVcsProvider> AdapterFor(const fs::path& data_root, std::string_view adapter_id, const fs::path& workspace, bool remote, std::string& error)
 	{
+		if (remote)
+		{
+			error = "VCS adapters run only on this computer for now.";
+			return {};
+		}
+		if (workspace.empty())
+		{
+			error = "This chat has no workspace folder.";
+			return {};
+		}
 		Registry registry;
 		if (!Load(data_root, registry, &error)) return {};
 		const AdapterRegistration* adapter = Find(registry, adapter_id);
 		if (adapter == nullptr)
 		{
+			// Removed in Settings while a panel still named it: stop whatever still runs for it.
+			ForgetAdapter(adapter_id);
 			error = "This version-control adapter is no longer registered.";
 			return {};
 		}
+		const fs::path sessions_root = data_root / "vcs-adapter-sessions";
 		Host& host = TheHost();
 		std::shared_ptr<AdapterVcsProvider> stale;
 		std::shared_ptr<AdapterVcsProvider> provider;
+		bool clean_sessions = false;
 		{
 			const std::lock_guard lock(host.mutex);
+			if (host.exiting)
+			{
+				error = "UAM is closing.";
+				return {};
+			}
+			// Folders an earlier run left behind (an adapter still busy at exit, or a crash) belong to no process now.
+			clean_sessions = host.cleaned_session_roots.insert(uam::paths::Utf8PathString(sessions_root)).second;
 			std::shared_ptr<AdapterVcsProvider>& slot = host.providers[HostKey(adapter_id, workspace)];
 			// A registration changed in Settings (command or approval) starts a fresh process on its next use.
 			if (slot && !(slot->Registration() == *adapter)) stale = std::exchange(slot, {});
-			if (!slot) slot = std::make_shared<AdapterVcsProvider>(*adapter, workspace, data_root / "vcs-adapter-sessions", remote);
+			if (!slot) slot = std::make_shared<AdapterVcsProvider>(*adapter, workspace, sessions_root, false);
 			provider = slot;
 		}
-		if (stale) stale->Shutdown();
+		if (clean_sessions)
+		{
+			std::error_code clean_error;
+			fs::remove_all(sessions_root, clean_error);
+		}
+		if (stale) stale->Shutdown(true);
 		return provider;
 	}
 
 	std::size_t TurnedOffWorkspaceCount(std::string_view adapter_id)
 	{
-		Host& host = TheHost();
-		const std::lock_guard lock(host.mutex);
-		const std::string prefix = std::string(adapter_id) + '\n';
-		return static_cast<std::size_t>(std::ranges::count_if(host.providers, [&](const auto& entry) { return entry.first.starts_with(prefix) && entry.second->TurnedOff(); }));
+		const std::vector<std::shared_ptr<AdapterVcsProvider>> providers = ProvidersFor(adapter_id, false);
+		return static_cast<std::size_t>(std::ranges::count_if(providers, [](const auto& provider) { return provider->TurnedOff(); }));
 	}
 
 	void TurnOnAdapter(std::string_view adapter_id)
 	{
-		Host& host = TheHost();
-		const std::lock_guard lock(host.mutex);
-		const std::string prefix = std::string(adapter_id) + '\n';
-		for (const auto& [key, provider] : host.providers)
-			if (key.starts_with(prefix)) provider->TurnOn();
+		for (const auto& provider : ProvidersFor(adapter_id, false)) provider->TurnOn();
+	}
+
+	void ForgetAdapter(std::string_view adapter_id)
+	{
+		for (const auto& provider : ProvidersFor(adapter_id, true)) provider->Shutdown(true);
 	}
 } // namespace uam::vcs_adapter
