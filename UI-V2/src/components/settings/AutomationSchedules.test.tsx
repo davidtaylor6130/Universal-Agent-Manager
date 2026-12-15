@@ -115,6 +115,84 @@ describe('Automation schedules', () => {
     expect(host.textContent).not.toContain('Nightly triage')
   })
 
+  const choose = (menu: string, option: string) => {
+    act(() => document.querySelector<HTMLButtonElement>(`button[role="combobox"][aria-label="${menu}"]`)!.click())
+    act(() => [...document.querySelectorAll<HTMLButtonElement>('button[role="option"]')].find(item => item.textContent?.trim() === option)!.click())
+  }
+  const render = async (origin: string) => {
+    act(() => root.unmount())
+    root = createRoot(host)
+    act(() => root.render(<AutomationSchedules endpointOrigin={origin} />))
+    await flush()
+  }
+
+  it('offers no webhook controls in a build without webhooks', async () => {
+    act(() => button('New schedule').click())
+    act(() => document.querySelector<HTMLButtonElement>('button[role="combobox"][aria-label="Repeat"]')!.click())
+    const options = [...document.querySelectorAll('button[role="option"]')].map(item => item.textContent?.trim())
+    expect(options).toContain('Every hour')
+    expect(options.some(option => /webhook/i.test(option ?? ''))).toBe(false)
+    expect(document.querySelector('[aria-label="Accept unsigned requests"]')).toBeNull()
+    expect(document.body.textContent).not.toMatch(/webhook/i)
+  })
+
+  it('shows a saved trigger this build cannot run without running it', async () => {
+    send.mockImplementation(async ({ action }: { action: string }) => action === 'getAutomationSchedules'
+      ? { ok: true, data: { schedules: [{ ...schedule, trigger: { kind: 'webhook', allowUnsigned: false }, nextRunMs: 0, unavailableReason: 'This schedule\'s trigger is not available in this build of UAM, so it does not run. Edit it to choose another trigger.' }] } }
+      : { ok: true, data: {} })
+    await render('')
+    expect(host.textContent).toContain('not available in this build of UAM')
+    expect(host.textContent).not.toMatch(/webhook/i)
+  })
+
+  it('never turns a saved trigger this build cannot run into a timer by accident', async () => {
+    const reason = 'This schedule\'s trigger is not available in this build of UAM, so it does not run. Edit it to choose another trigger.'
+    send.mockImplementation(async ({ action, payload }: { action: string; payload?: Record<string, unknown> }) => {
+      if (action === 'getAutomationSchedules') return { ok: true, data: { schedules: [{ ...schedule, trigger: { kind: 'webhook', allowUnsigned: false }, nextRunMs: 0, unavailableReason: reason }] } }
+      if (action === 'saveAutomationSchedule') return { ok: true, data: { schedule: { ...schedule, ...(payload?.schedule as object) } } }
+      return { ok: true, data: {} }
+    })
+    await render('')
+    act(() => button('Edit Nightly triage').click())
+    // No trigger is preselected, the reason is shown, and an unrelated edit cannot be saved.
+    expect(document.querySelector('button[role="combobox"][aria-label="Repeat"]')?.textContent).toContain('Choose when it runs')
+    expect(document.body.textContent).toContain(reason)
+    setValue(document.querySelector<HTMLTextAreaElement>('[aria-label="Schedule prompt"]')!, 'Summarise every failure.')
+    expect((button('Save schedule') as HTMLButtonElement).disabled).toBe(true)
+    // Only a deliberate choice replaces the trigger.
+    choose('Repeat', 'Every hour')
+    expect((button('Save schedule') as HTMLButtonElement).disabled).toBe(false)
+    await act(async () => { button('Save schedule').click(); await Promise.resolve() })
+    await flush()
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ action: 'saveAutomationSchedule', payload: expect.objectContaining({ schedule: expect.objectContaining({ trigger: { kind: 'interval', minutes: 60 } }) }) }))
+  })
+
+  it('sends to an existing chat picked in Settings and offers only chats that take messages', async () => {
+    useAppStore.setState({ sessions: [
+      { id: 'chat-1', name: 'Parser fix' }, { id: 'chat-ro', name: 'Imported history', importedReadOnly: true }, { id: 'chat-wait', name: 'Waiting', automationPendingPrompt: 'Go.' },
+      { id: 'chat-token', name: 'Token chat', automationTokenName: 'n8n', automationMaxIterations: 3 },
+    ] as unknown as ReturnType<typeof useAppStore.getState>['sessions'] })
+    act(() => button('New schedule').click())
+    setValue(document.querySelector<HTMLInputElement>('[aria-label="Schedule name"]')!, 'Morning nudge')
+    setValue(document.querySelector<HTMLTextAreaElement>('[aria-label="Schedule prompt"]')!, 'Check the overnight build.')
+    choose('Each run', 'Send to an existing chat')
+    // The chat's own workspace, provider and permissions apply, so those fields go.
+    expect(document.querySelector('[aria-label="Workspace"]')).toBeNull()
+    expect(document.querySelector('[aria-label="Git access"]')).toBeNull()
+    expect((button('Save schedule') as HTMLButtonElement).disabled).toBe(true)
+    act(() => document.querySelector<HTMLButtonElement>('button[role="combobox"][aria-label="Chat"]')!.click())
+    const offered = [...document.querySelectorAll('button[role="option"]')].map(item => item.textContent?.trim())
+    expect(offered).toEqual(['Parser fix'])
+    act(() => [...document.querySelectorAll<HTMLButtonElement>('button[role="option"]')].find(item => item.textContent?.trim() === 'Parser fix')!.click())
+    await act(async () => { button('Save schedule').click(); await Promise.resolve() })
+    await flush()
+    expect(send).toHaveBeenCalledWith({ action: 'saveAutomationSchedule', payload: { id: '', schedule: {
+      name: 'Morning nudge', trusted: false, trigger: { kind: 'interval', minutes: 1440 }, missedPolicy: 'skip',
+      action: { kind: 'existingChat', chatId: 'chat-1' }, request: { prompt: 'Check the overnight build.' },
+    } } })
+    expect(host.textContent).toContain('Every day · Sends to Parser fix')
+  })
+
   it('shows why schedules are unavailable instead of an empty list', async () => {
     act(() => root.unmount())
     send.mockImplementation(async () => ({ ok: false, error: 'The automation schedule file could not be read.' }))

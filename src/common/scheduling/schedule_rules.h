@@ -50,6 +50,8 @@ namespace uam::scheduling
 	{
 		Interval,
 		Weekly,
+		/// Runs when a request arrives on the schedule's webhook; never on a timer. Parsed only with UAM_ENABLE_WEBHOOKS.
+		Webhook,
 	};
 
 	struct Trigger
@@ -60,6 +62,8 @@ namespace uam::scheduling
 		std::array<bool, 7> days{};
 		int hour = 9;
 		int minute = 0;
+		/// Webhook: accept requests without a signature. Off unless the user turns it on for this schedule.
+		bool allow_unsigned = false;
 	};
 
 	enum class MissedPolicy
@@ -68,15 +72,19 @@ namespace uam::scheduling
 		RunOnce,
 	};
 
-	/// Parses {"kind":"interval","minutes":N} or {"kind":"weekly","days":[0..6],"time":"HH:MM"}. Returns a
+	/// Parses {"kind":"interval","minutes":N}, {"kind":"weekly","days":[0..6],"time":"HH:MM"} or
+	/// {"kind":"webhook","allowUnsigned":false}. Returns a
 	/// one-line reason for the user when the value is not a valid trigger.
 	std::optional<Trigger> ParseTrigger(const nlohmann::json& value, std::string* error_out = nullptr);
 	nlohmann::json TriggerJson(const Trigger& trigger);
+	/// True for a trigger whose kind this build does not include (for example a webhook in a build without
+	/// webhooks, or a kind from a newer UAM). Such a schedule is kept but cannot run here.
+	bool TriggerKindUnavailable(const nlohmann::json& value);
 	std::optional<MissedPolicy> ParseMissedPolicy(std::string_view value);
 	std::string MissedPolicyName(MissedPolicy policy);
 
 	/// The first run strictly after `after_ms`. An interval counts from `anchor_ms`; a weekly time runs at most once
-	/// per local day, so the repeated hour when clocks go back does not run it twice.
+	/// per local day, so the repeated hour when clocks go back does not run it twice. A webhook has no timed run: 0.
 	std::int64_t NextRunAfter(const Trigger& trigger, std::int64_t anchor_ms, std::int64_t after_ms, const LocalClock& clock);
 
 	struct DueDecision

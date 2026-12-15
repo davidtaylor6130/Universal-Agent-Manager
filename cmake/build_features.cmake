@@ -66,6 +66,20 @@ endif()
 list(APPEND UAM_PROVIDER_DEFINITIONS "UAM_ENABLE_RUNTIME_CUSTOM_ACP=${UAM_FEATURE_CUSTOM_ACP}")
 list(APPEND UAM_UI_FEATURE_ENV "UAM_FEATURE_CUSTOM_ACP=${UAM_FEATURE_CUSTOM_ACP}")
 
+# Opt-in signed webhook triggers for automation schedules (#518). Off by default, so leaving it off does not make a
+# build restricted. They are served by the phone access listener, so they need UAM_ENABLE_MOBILE_COMPANION.
+option(UAM_ENABLE_WEBHOOKS "Enable signed webhook triggers for automation schedules (needs UAM_ENABLE_MOBILE_COMPANION)." OFF)
+if(UAM_ENABLE_WEBHOOKS AND NOT UAM_ENABLE_MOBILE_COMPANION)
+  message(FATAL_ERROR "UAM_ENABLE_WEBHOOKS requires UAM_ENABLE_MOBILE_COMPANION=ON.")
+endif()
+if(UAM_ENABLE_WEBHOOKS)
+  set(UAM_FEATURE_WEBHOOKS 1)
+else()
+  set(UAM_FEATURE_WEBHOOKS 0)
+endif()
+list(APPEND UAM_FEATURE_DEFINITIONS "UAM_ENABLE_WEBHOOKS=${UAM_FEATURE_WEBHOOKS}")
+list(APPEND UAM_UI_FEATURE_ENV "UAM_FEATURE_WEBHOOKS=${UAM_FEATURE_WEBHOOKS}")
+
 # Opt-in external VCS adapters (#522, decided by David on 2026-12-13): registration and approval in Settings. Off by
 # default, so leaving it off does not make a build restricted; a target without the definition compiles it as off.
 option(UAM_ENABLE_VCS_ADAPTERS "Enable external VCS adapter registration." OFF)

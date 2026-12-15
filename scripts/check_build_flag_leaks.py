@@ -37,6 +37,8 @@ FLAGS = {
     'SSH': ('UAM_ENABLE_SSH', [r'\bssh\b', r'remote[ _-]?host', r'uam-runner', r'execution[ _-]?routing']),
     'COMPUTER_USE': ('UAM_ENABLE_COMPUTER_USE', [r'computer[ _-]?use', r'softwarecursor']),
     'MOBILE_COMPANION': ('UAM_ENABLE_MOBILE_COMPANION', [r'companion', r'phone access']),
+    # Opt-in (off by default): signed webhook triggers for automation schedules.
+    'WEBHOOKS': ('UAM_ENABLE_WEBHOOKS', [r'webhook', r'automation/hooks', r'x-uam-(?:signature|delivery|timestamp)', r'uamwh_']),
     # Opt-in (off by default), so every default build is checked for it.
     'VCS_ADAPTERS': ('UAM_ENABLE_VCS_ADAPTERS', [r'vcs[ _-]?adapters?']),
 }
