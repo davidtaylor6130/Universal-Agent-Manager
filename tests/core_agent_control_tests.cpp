@@ -1184,11 +1184,12 @@ UAM_TEST(UamControlCapabilityBoundsGoalAuthorityReplayRateCancellationAndRestart
 		const std::string name = tool.value("name", "");
 		const bool read_only = name == "agent_list" || name == "agent_status" || name == "agent_wait" || name == "skill_list" ||
 		    name == "skill_read" || name == "goal_get" || name == "user_question" || name == "notify" || name == "usage_report" ||
-		    name == "worktree_status" || name == "memory_search" || name == "html_view_preview" || name == "html_view_publish";
+		    name == "worktree_status" || name == "memory_search" || name == "html_view_preview" || name == "html_view_publish" ||
+		    name == "svn_publish_preview";
 		UAM_ASSERT_EQ(tool.contains("annotations") && tool["annotations"].value("readOnlyHint", false), read_only);
 		hinted += read_only ? 1 : 0;
 	}
-	UAM_ASSERT_EQ(hinted, std::size_t{13});
+	UAM_ASSERT_EQ(hinted, std::size_t{14});
 	const nlohmann::json read_only_goal = call(capability, "policy-read", "goal_get");
 	UAM_ASSERT(read_only_goal.value("ok", false));
 	UAM_ASSERT(!read_only_goal["result"].value("mutationToolsEnabled", true));
@@ -1713,7 +1714,10 @@ UAM_TEST(UamControlListsOnlyToolsTheSessionCanUse)
 
 	// A local root build chat keeps every tool.
 	UAM_ASSERT_EQ(hidden_for(raw), std::string(UAM_ENABLE_COMPUTER_USE ? "" : "computer_use_request"));
-	UAM_ASSERT_EQ(uam::UamControlService::ToolDefinitionsForTests("").size(), std::size_t{24});
+	UAM_ASSERT_EQ(uam::UamControlService::ToolDefinitionsForTests("").size(), std::size_t{27});
+	// SVN through Git (#521): the preview is read-only; pull and publish change SVN and ask below YOLO.
+	for (const std::string name : {"svn_publish_preview", "svn_pull", "svn_publish"})
+		UAM_ASSERT(uam::ranges::Contains(names(uam::UamControlService::ToolDefinitionsForTests("")), name));
 
 	// A chat started by another chat cannot start chats, so chat_create is not offered.
 	app.chats.front().created_by_chat_id = "creator";
@@ -1730,6 +1734,12 @@ UAM_TEST(UamControlListsOnlyToolsTheSessionCanUse)
 	for (const std::string name : {"agent_cancel", "goal_create", "chat_create", "computer_use_request", "secret_request", "chat_message", "handoff"})
 		UAM_ASSERT(hidden.find(name) != std::string::npos);
 	UAM_ASSERT(hidden.find("agent_delegate") == std::string::npos);
+	// A read-only agent cannot ask to change SVN, but may still list what a publish would write.
+	{
+		const std::vector<std::string> offered = names(uam::UamControlService::ToolDefinitionsForTests(hidden));
+		UAM_ASSERT(!uam::ranges::Contains(offered, "svn_pull") && !uam::ranges::Contains(offered, "svn_publish"));
+		UAM_ASSERT(uam::ranges::Contains(offered, "svn_publish_preview"));
+	}
 	// Read-only insight stays available to a read-only agent.
 	UAM_ASSERT(hidden.find("usage_report") == std::string::npos && hidden.find("worktree_status") == std::string::npos &&
 	           hidden.find("memory_search") == std::string::npos);
@@ -1790,7 +1800,8 @@ UAM_TEST(UamControlListsOnlyToolsTheSessionCanUse)
 	UAM_ASSERT_EQ(refused["error"]["message"].get<std::string>(), std::string("This UAM tool is not available in this session."));
 	UAM_ASSERT(fs::is_empty(app.uam_control_capabilities.back().directory / "requests"));
 	raw.goal_review_turn = false;
-	UAM_ASSERT_EQ(uam::UamControlService::ToolDefinitionsForTests(hidden_for(raw)).size(), std::size_t{UAM_ENABLE_COMPUTER_USE ? 24 : 23});
+	// A local root chat also gets the three SVN through Git tools (#521).
+	UAM_ASSERT_EQ(uam::UamControlService::ToolDefinitionsForTests(hidden_for(raw)).size(), std::size_t{UAM_ENABLE_COMPUTER_USE ? 27 : 26});
 
 	// A temporary side chat cannot watch pull requests, schedule follow-ups or notify, so it is not offered those tools.
 	app.chats.front().temporary_parent_chat_id = "parent";

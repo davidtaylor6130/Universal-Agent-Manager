@@ -5,6 +5,7 @@
 #include "common/vcs/git_command.h"
 #include "common/vcs/svn_environment.h"
 
+#include <algorithm>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -55,10 +56,12 @@ namespace uam
 			output = result.diagnostic_tail.empty() ? result.error : result.diagnostic_tail;
 			if (command.git)
 			{
-				std::string reason = output;
-				if (const auto end = reason.find('\n'); end != std::string::npos) reason.resize(end);
-				if (reason.size() > 300) reason.resize(300);
-				uam::diagnostics::Write("SVN mirror: a Git step failed (exit " + std::to_string(result.exit_code) + (result.timed_out ? ", timed out" : "") + "): " + reason);
+				// Git's own text carries paths, URLs and branch names (from chat titles): only the step and exit code are logged.
+				std::string step;
+				for (const std::string& arg : command.args)
+					if (!arg.starts_with('-')) { step = arg; break; }
+				if (step.size() > 32 || !std::ranges::all_of(step, [](char ch) { return (ch >= 'a' && ch <= 'z') || ch == '-'; })) step = "command";
+				uam::diagnostics::Write("SVN mirror: git " + step + " failed (exit " + std::to_string(result.exit_code) + (result.timed_out ? ", timed out" : "") + ").");
 			}
 			else
 			{

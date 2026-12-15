@@ -17,7 +17,7 @@ import { defaultsForExecutionHost, withSettingsScope } from '../../utils/setting
 import type { Attachment, Message, MessageBranchWitness } from '../../types/message'
 import type { Provider } from '../../types/provider'
 import type { MemoryLevel } from '../../types/memory'
-import type { WindowsPowerShellPreference, CreateSessionOptions, VoiceInputMode, VcsStorageSettings, ChatFileChangeReceiptsResponse, McpServerConfiguration } from '../cpp/types'
+import type { WindowsPowerShellPreference, CreateSessionOptions, VoiceInputMode, VcsStorageSettings, SvnMirrorPublishResult, SvnMirrorPullResult, SvnMirrorState, ChatFileChangeReceiptsResponse, McpServerConfiguration } from '../cpp/types'
 import type { CEFResponse } from '../../ipc/cefBridge'
 import { sendWhenRemoteStopSettles, sendToCEF, isCefContext, isCompanionContext, createRequestId } from '../../ipc/cefBridge'
 import { COMPUTER_USE_ENABLED, MOBILE_COMPANION_ENABLED, SSH_ENABLED } from '../../config/buildFeatures'
@@ -35,7 +35,7 @@ import {
   providerCapabilities,
   providerMetadataForId,
 } from '../../utils/providerMetadata'
-import { AGENT_MODE_IDS, cefPayloadOrRawResponse, clampedFiniteNumberOr, DEFAULT_GOAL_MAX_LOOP_ITERATIONS, DEFAULT_ACP_SETUP_INACTIVITY_TIMEOUT_SECONDS, DEFAULT_ACTIVE_TURN_INACTIVITY_TIMEOUT_SECONDS, DEFAULT_TOOL_CALL_TIMEOUT_SECONDS, DEFAULT_STREAM_LOOP_REPEAT_LIMIT, DEFAULT_ACP_TURN_OUTPUT_LIMIT_MIB, DEFAULT_MEMORY_IDLE_DELAY_SECONDS, DEFAULT_MEMORY_RECALL_BUDGET_BYTES, defaultEditorFileAssociations, emptyCliVersionManager, emptyMemoryActivity, failedGitWorktreeResult, isAllowedAcpModelId, isRecord, messageAttachments, MAX_MEMORY_IDLE_DELAY_SECONDS, MAX_MEMORY_RECALL_BUDGET_BYTES, MIN_MEMORY_IDLE_DELAY_SECONDS, MIN_MEMORY_RECALL_BUDGET_BYTES, normalizeAcpApprovalMode, normalizeCodexReasoningEffort, normalizeCodexServiceTier, normalizeMemoryLevel, normalizeGoalMaxLoopIterations, normalizeAcpSetupInactivityTimeoutSeconds, normalizeAcpTurnOutputLimitMiB, providerChatDefaultsForNewChat, sanitizeAttachment, sanitizeCppMessage, sanitizeManagedOriginRunId, sanitizeEditorFileAssociations, sanitizeEditorPresetId, sanitizeWindowsPowerShell, sanitizeGitBaseBranch, sanitizeGitWorktreeResult, sanitizeGitWorktreeStatus, sanitizeProviderChatDefaults, sanitizeProviderChatDefaultsMap, sanitizeVcsCommitResult, sanitizeVcsCommitStatus, sanitizeVcsHistoryPage, sanitizeVcsOriginReply, stringOr } from '../cpp/sanitizers'
+import { AGENT_MODE_IDS, cefPayloadOrRawResponse, clampedFiniteNumberOr, DEFAULT_GOAL_MAX_LOOP_ITERATIONS, DEFAULT_ACP_SETUP_INACTIVITY_TIMEOUT_SECONDS, DEFAULT_ACTIVE_TURN_INACTIVITY_TIMEOUT_SECONDS, DEFAULT_TOOL_CALL_TIMEOUT_SECONDS, DEFAULT_STREAM_LOOP_REPEAT_LIMIT, DEFAULT_ACP_TURN_OUTPUT_LIMIT_MIB, DEFAULT_MEMORY_IDLE_DELAY_SECONDS, DEFAULT_MEMORY_RECALL_BUDGET_BYTES, defaultEditorFileAssociations, emptyCliVersionManager, emptyMemoryActivity, failedGitWorktreeResult, isAllowedAcpModelId, isRecord, messageAttachments, MAX_MEMORY_IDLE_DELAY_SECONDS, MAX_MEMORY_RECALL_BUDGET_BYTES, MIN_MEMORY_IDLE_DELAY_SECONDS, MIN_MEMORY_RECALL_BUDGET_BYTES, normalizeAcpApprovalMode, normalizeCodexReasoningEffort, normalizeCodexServiceTier, normalizeMemoryLevel, normalizeGoalMaxLoopIterations, normalizeAcpSetupInactivityTimeoutSeconds, normalizeAcpTurnOutputLimitMiB, providerChatDefaultsForNewChat, sanitizeAttachment, sanitizeCppMessage, sanitizeManagedOriginRunId, sanitizeEditorFileAssociations, sanitizeEditorPresetId, sanitizeWindowsPowerShell, sanitizeGitBaseBranch, sanitizeGitWorktreeResult, sanitizeGitWorktreeStatus, sanitizeProviderChatDefaults, sanitizeProviderChatDefaultsMap, sanitizeVcsCommitResult, sanitizeVcsCommitStatus, sanitizeVcsHistoryPage, sanitizeVcsOriginReply, sanitizeSvnMirrorPublishResult, sanitizeSvnMirrorPullResult, sanitizeSvnMirrorState, stringOr } from '../cpp/sanitizers'
 import {
   acpBindingsEquivalent,
   attachmentsEquivalent,
@@ -676,6 +676,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
     gitPullBeforeChat: false,
     svnUpdateBeforeChat: false,
     svnRepositoryLayouts: [],
+    svnGitMirrorWorkspaces: [],
     gitPortMethod: 'patch' as VcsStorageSettings['gitPortMethod'],
     worktreeCleanupEnabled: true,
     worktreeRetentionDays: 14,
@@ -1742,6 +1743,38 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       return isRecord(data)
         ? { ok: true, conflicts: data.conflicts === true, revision: stringOr(data.revision), output: stringOr(data.output), warnings: Array.isArray(data.warnings) ? data.warnings.filter((line): line is string => typeof line === 'string' && line.length > 0) : [], error: '' }
         : { ok: true, conflicts: false, revision: '', output: '', warnings: [], error: '' }
+    },
+
+    getSvnMirrorState: async (chatId: string): Promise<SvnMirrorState> => {
+      if (!isCefContext()) return sanitizeSvnMirrorState({ ok: true, mirror: false })
+      const fallback = 'Failed to read the SVN mirror.'
+      try {
+        const response = await sendToCEF({ action: 'getSvnMirrorState', payload: { chatId } }, false)
+        if (!response.ok) return sanitizeSvnMirrorState({ ok: false, error: response.error }, fallback)
+        return sanitizeSvnMirrorState(cefPayloadOrRawResponse(response), fallback)
+      } catch { return sanitizeSvnMirrorState({ ok: false }, fallback) }
+    },
+
+    pullSvnMirror: async (chatId: string, requestId = createRequestId('svn-mirror-pull')): Promise<SvnMirrorPullResult> => {
+      const fallback = 'Failed to pull from SVN.'
+      if (!isCefContext()) return sanitizeSvnMirrorPullResult({ ok: false }, fallback)
+      try {
+        const response = await sendToCEF({ action: 'pullSvnMirror', payload: { chatId, requestId } }, false)
+        if (!response.ok) return sanitizeSvnMirrorPullResult({ ok: false, error: response.error }, fallback)
+        return sanitizeSvnMirrorPullResult(cefPayloadOrRawResponse(response), fallback)
+      } catch { return sanitizeSvnMirrorPullResult({ ok: false }, fallback) }
+    },
+
+    publishSvnMirror: async (chatId: string, commits: string[], svnPath: string): Promise<SvnMirrorPublishResult> => {
+      const fallback = 'Failed to publish to SVN.'
+      if (!isCefContext() || commits.length === 0 || !svnPath) return sanitizeSvnMirrorPublishResult({ ok: false }, fallback)
+      try {
+        const response = await sendToCEF({ action: 'publishSvnMirror', payload: { chatId, commits: [...commits], svnPath } }, false)
+        // Native's refusals arrive as a body with ok:false that the bridge passes up whole (changed, published, error at the top
+        // level); a transport failure has only error. Either way the fields are read from where they are.
+        const body = cefPayloadOrRawResponse(response)
+        return sanitizeSvnMirrorPublishResult(isRecord(body) ? { ...body, ok: response.ok && body.ok !== false, error: response.ok ? body.error : body.error ?? response.error } : { ok: response.ok }, fallback)
+      } catch { return sanitizeSvnMirrorPublishResult({ ok: false }, fallback) }
     },
 
     mergeVcsBranch: async (id: string, vcsType: VcsType, request: VcsMergeBridgeRequest): Promise<VcsMergeResult> => {

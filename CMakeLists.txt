@@ -754,6 +754,7 @@ add_library(uam_core_objects OBJECT
   src/app/svn_branch_process.cpp
   src/app/svn_git_mirror_service.cpp
   src/app/svn_git_mirror_process.cpp
+  src/app/uam_control_svn_mirror.cpp
   src/app/svn_failure.cpp
   src/cef/uam_cef_command_line_config.cpp
   src/cef/uam_bridge_request.cpp
@@ -1899,6 +1900,7 @@ if(UAM_BUILD_TESTS)
     tests/provider_agent_import_tests.cpp
     tests/uam_control_chat_create_tests.cpp
     tests/uam_control_chat_message_tests.cpp
+    tests/uam_control_svn_mirror_tests.cpp
     tests/pr_watch_tests.cpp
     tests/automation_api_tests.cpp
     tests/timer_service_tests.cpp

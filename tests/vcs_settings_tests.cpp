@@ -1,5 +1,6 @@
 #include "test_harness.h"
 #include "common/config/svn_repository_layout.h"
+#include "common/config/svn_git_mirror_workspaces.h"
 #include "app/git_worktree_service.h"
 #include "app/vcs_commit_service.h"
 #include "common/config/settings_frontend_json.h"
@@ -137,6 +138,38 @@ UAM_TEST(SvnRepositoryLayoutsDefaultToStandardAndPersistPerRepository)
 	AppSettings damaged;
 	UAM_ASSERT(SettingsStore::Load(temp.root / "damaged.txt", damaged).loaded);
 	UAM_ASSERT(damaged.svn_repository_layouts.empty());
+}
+
+UAM_TEST(VcsSettingsSvnGitMirrorWorkspacesRoundTripAndMatchFolders)
+{
+	TempDir temp("uam-svn-git-mirror-settings");
+	AppSettings settings;
+	UAM_ASSERT(uam::settings_frontend_json::SerializeCommonSettingsFields(settings).at("svnGitMirrorWorkspaces").empty());
+	const std::string checkout = uam::paths::Utf8PathString(temp.root / "checkout");
+	std::vector<std::string> parsed;
+	UAM_ASSERT(uam::svn_git_mirror::ParseWorkspaces(nlohmann::json::array({checkout, checkout}), parsed));
+	UAM_ASSERT(parsed == std::vector<std::string>{checkout});
+	settings.svn_git_mirror_workspaces = parsed;
+	UAM_ASSERT(SettingsStore::Save(temp.root / "settings.txt", settings));
+	AppSettings restored;
+	UAM_ASSERT(SettingsStore::Load(temp.root / "settings.txt", restored).loaded);
+	UAM_ASSERT(restored.svn_git_mirror_workspaces == parsed);
+	UAM_ASSERT_EQ(uam::settings_frontend_json::SerializeCommonSettingsFields(restored).at("svnGitMirrorWorkspaces").at(0).get<std::string>(), checkout);
+	// The folder itself and folders inside it use the mirror; a neighbour with a shared prefix does not.
+	UAM_ASSERT(uam::svn_git_mirror::UsesMirror(parsed, temp.root / "checkout"));
+	UAM_ASSERT(uam::svn_git_mirror::UsesMirror(parsed, temp.root / "checkout" / "src"));
+	UAM_ASSERT(!uam::svn_git_mirror::UsesMirror(parsed, temp.root / "checkout-other"));
+	UAM_ASSERT(!uam::svn_git_mirror::UsesMirror(parsed, temp.root));
+	// One bad entry rejects the whole list and leaves the previous one alone.
+	for (const nlohmann::json& bad : {nlohmann::json("x"), nlohmann::json::array({"relative/folder"}), nlohmann::json::array({""}), nlohmann::json::array({1})})
+	{
+		UAM_ASSERT(!uam::svn_git_mirror::ParseWorkspaces(bad, parsed));
+		UAM_ASSERT(parsed == std::vector<std::string>{checkout});
+	}
+	UAM_ASSERT(uam::io::WriteTextFile(temp.root / "damaged.txt", "svn_enabled=true\nsvn_git_mirror_workspaces=not json\n"));
+	AppSettings damaged;
+	UAM_ASSERT(SettingsStore::Load(temp.root / "damaged.txt", damaged).loaded);
+	UAM_ASSERT(damaged.svn_git_mirror_workspaces.empty());
 }
 
 UAM_TEST(VcsSettingsDisabledTypedOperationsStopBeforeLocalOrRemoteAccess)

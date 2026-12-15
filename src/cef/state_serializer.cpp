@@ -1787,6 +1787,7 @@ namespace uam
 			}
 			input_json["questions"] = std::move(questions);
 			if (!input.secret_request.is_null()) input_json["secretRequest"] = input.secret_request;
+			if (!input.svn_publish.is_null()) input_json["svnPublish"] = input.svn_publish;
 			return input_json;
 		}
 

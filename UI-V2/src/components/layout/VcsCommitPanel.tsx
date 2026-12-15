@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
-import { ArrowDownToLine, CheckCircle2, ChevronRight, Circle, ExternalLink, FileCheck2, FolderGit2, FolderOpen, GitBranch, GitCommitHorizontal, GitMerge, Globe, History, LoaderCircle, MessageSquareDiff, PanelRightClose, RotateCw, Sparkles, TriangleAlert, Undo2, Download } from 'lucide-react'
+import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
+import { ArrowDownToLine, ArrowUpFromLine, CheckCircle2, Info, ChevronRight, Circle, ExternalLink, FileCheck2, FolderGit2, FolderOpen, GitBranch, GitCommitHorizontal, GitMerge, Globe, History, LoaderCircle, MessageSquareDiff, PanelRightClose, RotateCw, Sparkles, TriangleAlert, Undo2, Download } from 'lucide-react'
 import { useAppStore, type VcsChangedFile, type VcsCommitStatus, type VcsType } from '../../store/useAppStore'
-import type { VcsMergeSource, VcsOpenInAction, VcsResolveChoice, VcsUpdateResult } from '../../store/cpp/types'
+import type { SvnMirrorCommit, SvnMirrorState, VcsMergeSource, VcsOpenInAction, VcsResolveChoice, VcsUpdateResult } from '../../store/cpp/types'
 import { createRequestId, sendToCEF } from '../../ipc/cefBridge'
 import { Button, ConfirmDialog, Dialog, IconButton, MenuItem, MenuSelect, Notice, Presence, RowButton, SectionHeader, Tab, Tabs, Tooltip, ViewportMenu, usePresence } from '../ui'
 import { RepositoryDiffDialog } from '../shared/RepositoryDiffDialog'
@@ -297,10 +297,26 @@ function OpenInActions({ chatId, vcsType, onError }: { chatId: string; vcsType: 
   </>
 }
 
+/** Files listed under each commit in the Publish dialog before the rest are summarised. */
+
+function commitCount(count: number): string {
+  return `${count} commit${count === 1 ? '' : 's'}`
+}
+
+/** `r5`, or `r5 to r7` / `r12-r14` for a range, from revision numbers in any order. */
+function revisionSpan(revisions: number[], joiner: string): string {
+  const low = Math.min(...revisions), high = Math.max(...revisions)
+  return low === high ? `r${low}` : `r${low}${joiner}r${high}`
+}
+
+/** The person's Publish confirmation: the commits it lists are exactly the ones sent, and confirming it is the approval. */
+type PublishDialog = { chatId: string; svnPath: string; commits: SvnMirrorCommit[]; changed: boolean; busy: boolean }
+
 /** Updates still running, by chat: the panel is per selected chat, but an update outlives a switch to another chat. */
 const updatesInFlight = new Map<string, { requestId: string; vcsType: VcsType; result: Promise<VcsUpdateResult> }>()
 
 export function VcsCommitPanel() {
+  const mirrorRebaseLineId = useId()
   const gitEnabled = useAppStore((s) => s.gitEnabled)
   const svnEnabled = useAppStore((s) => s.svnEnabled)
   const activeSessionId = useAppStore((s) => s.activeSessionId)
@@ -321,6 +337,18 @@ export function VcsCommitPanel() {
     return Boolean(acp && (acp.processing || (acp.backgroundTaskCount ?? 0) > 0 || ['starting', 'processing', 'waitingPermission', 'waitingUserInput'].includes(acp.lifecycleState ?? ''))) || Boolean(cli?.running)
   })
   const cancelVcsRequest = useAppStore((s) => s.cancelVcsRequest)
+  const getSvnMirrorState = useAppStore((s) => s.getSvnMirrorState)
+  const pullSvnMirror = useAppStore((s) => s.pullSvnMirror)
+  const publishSvnMirror = useAppStore((s) => s.publishSvnMirror)
+  // Set only for a chat in SVN-through-Git mode; every other chat shows no SVN row.
+  const [mirror, setMirror] = useState<SvnMirrorState | null>(null)
+  const [mirrorAction, setMirrorAction] = useState<'pull' | 'publish' | null>(null)
+  const [publish, setPublish] = useState<PublishDialog | null>(null)
+  const latestMirrorStateRef = useRef(0)
+  const appliedMirrorStateRef = useRef(0)
+  const latestMirrorActionRef = useRef(0)
+  // Cancel takes focus first, as in the other confirmations, so Enter never publishes by accident.
+  const publishCancelRef = useRef<HTMLButtonElement>(null)
   const [diffSelection, setDiffSelection] = useState<{ file: VcsChangedFile; chatId: string; workspaceDirectory: string | undefined; workspaceWorktreeDirectory: string | undefined; executionHostId: string | undefined } | null>(null)
   const [reviewScope, setReviewScope] = useState<'workspace' | 'recorded' | 'history'>('workspace')
   const [status, setStatus] = useState<VcsCommitStatus>(() => emptyStatus(session?.workspaceDirectory ?? ''))
@@ -332,7 +360,7 @@ export function VcsCommitPanel() {
   const [committing, setCommitting] = useState(false)
   const [generating, setGenerating] = useState(false)
   const [notice, setNotice] = useState('')
-  const [noticeTone, setNoticeTone] = useState<'success' | 'warning' | 'error'>('error')
+  const [noticeTone, setNoticeTone] = useState<'success' | 'info' | 'warning' | 'error'>('error')
   // Extra lines under the notice, one each, such as externals an update could not reach.
   const [noticeLines, setNoticeLines] = useState<string[]>([])
   const [resolving, setResolving] = useState<{ chatId: string; path: string; kind: ConflictKind; accept: VcsResolveChoice; busy: boolean; error: string } | null>(null)
@@ -374,6 +402,12 @@ export function VcsCommitPanel() {
     setLoading(false)
     setGenerating(false)
     setCommitting(false)
+    latestMirrorStateRef.current += 1
+    appliedMirrorStateRef.current = latestMirrorStateRef.current
+    latestMirrorActionRef.current += 1
+    setMirror(null)
+    setMirrorAction(null)
+    setPublish(null)
   }, [activeSessionId, session?.workspaceDirectory, session?.workspaceWorktreeDirectory, session?.executionHostId])
 
   useEffect(() => {
@@ -385,11 +419,29 @@ export function VcsCommitPanel() {
     setGenerating(false)
   }, [gitEnabled, svnEnabled])
 
+  /** Reads the chat's SVN-through-Git state; the newest read wins. */
+  /** Reads the chat's SVN-through-Git state. A failed read (native refuses a second read in flight, or SVN is unreachable)
+   * keeps the row as it was; only a reply that says the chat is not in this mode hides it. A newer reply wins over an older one. */
+  const loadMirror = useCallback(async (): Promise<SvnMirrorState | null> => {
+    const request = ++latestMirrorStateRef.current
+    if (!activeSessionId) { setMirror(null); return null }
+    const chatId = activeSessionId
+    const next = await getSvnMirrorState(chatId)
+    if (useAppStore.getState().activeSessionId !== chatId) return null
+    if (!next.ok) return next
+    if (request < appliedMirrorStateRef.current) return null
+    appliedMirrorStateRef.current = request
+    setMirror(next.mirror ? next : null)
+    return next
+  }, [activeSessionId, getSvnMirrorState])
+
   const refresh = useCallback(async (vcsType = selectedVcsType, includeLineStats = false) => {
     if (!activeSessionId) {
       setStatus(emptyStatus())
+      setMirror(null)
       return
     }
+    void loadMirror()
     const requestKey = `${activeSessionId}:${vcsType}:${Date.now()}`
     latestStatusRequestRef.current = requestKey
     setLoading(true)
@@ -411,7 +463,7 @@ export function VcsCommitPanel() {
         setSelectedFiles((current) => current.filter((file) => detailed.changedFiles.some((changed) => changed.path === file)))
       }
     }
-  }, [activeSessionId, getVcsCommitStatus, selectedVcsType, session?.workspaceDirectory, session?.workspaceWorktreeDirectory, session?.executionHostId, gitEnabled, svnEnabled])
+  }, [activeSessionId, getVcsCommitStatus, loadMirror, selectedVcsType, session?.workspaceDirectory, session?.workspaceWorktreeDirectory, session?.executionHostId, gitEnabled, svnEnabled])
 
   useEffect(() => {
     void refresh()
@@ -717,6 +769,74 @@ export function VcsCommitPanel() {
     await refresh(selectedVcsType, true)
   }
 
+  /** The person's own Pull: no confirmation, since it never writes to SVN or touches the chat's branch. */
+  const pullMirror = async () => {
+    if (!activeSessionId || !mirror || mirrorAction) return
+    const chatId = activeSessionId
+    const request = ++latestMirrorActionRef.current
+    setMirrorAction('pull')
+    setNotice('')
+    setNoticeLines([])
+    const result = await pullSvnMirror(chatId, createRequestId('svn-mirror-pull'))
+    if (latestMirrorActionRef.current !== request || useAppStore.getState().activeSessionId !== chatId) return
+    setMirrorAction(null)
+    setNoticeTone(!result.ok ? 'error' : result.imported.length === 0 ? 'info' : 'success')
+    setNotice(!result.ok ? result.error || 'Failed to pull from SVN.'
+      : result.imported.length === 0 ? 'SVN has no newer revisions.'
+      : `Pulled ${revisionSpan(result.imported, ' to ')}.`)
+    setHistoryEpoch((epoch) => epoch + 1)
+    await refresh(selectedVcsType, true)
+  }
+
+  const openPublish = () => {
+    if (!activeSessionId || !mirror || mirrorAction || mirror.rebaseRequired || mirror.commits.length === 0) return
+    setPublish({ chatId: activeSessionId, svnPath: mirror.svnPath, commits: mirror.commits, changed: false, busy: false })
+  }
+
+  /** Sends exactly the commits the dialog lists; when the branch moved, nothing was published and the dialog asks again. */
+  const confirmPublish = async () => {
+    if (!publish || publish.busy || publish.chatId !== activeSessionId || mirrorAction) return
+    const target = publish
+    const request = ++latestMirrorActionRef.current
+    setPublish({ ...target, busy: true })
+    setMirrorAction('publish')
+    setNotice('')
+    setNoticeLines([])
+    const result = await publishSvnMirror(target.chatId, target.commits.map((commit) => commit.commit), target.svnPath)
+    if (latestMirrorActionRef.current !== request || useAppStore.getState().activeSessionId !== target.chatId) return
+    if (result.changed) {
+      const next = await loadMirror()
+      if (latestMirrorActionRef.current !== request || useAppStore.getState().activeSessionId !== target.chatId) return
+      setMirrorAction(null)
+      if (next && next.ok && next.mirror && !next.rebaseRequired && next.commits.length > 0) {
+        setPublish({ chatId: target.chatId, svnPath: next.svnPath, commits: next.commits, changed: true, busy: false })
+        return
+      }
+      setPublish(null)
+      setNoticeTone('warning')
+      setNotice(next && !next.ok ? `The branch changed, and its commits could not be read again: ${next.error}`
+        : next?.rebaseRequired ? `The branch changed. Rebase onto svn/${next.svnPath} first.`
+        : 'The branch changed and has no commits left to publish.')
+      setNoticeLines([])
+      await refresh(selectedVcsType, true)
+      return
+    }
+    setMirrorAction(null)
+    setPublish(null)
+    const revisions = result.published.map((entry) => entry.revision).filter((revision) => revision > 0)
+    // A non-breaking hyphen, and word joiners around the en dash, keep a revision range on one line.
+    if (!result.ok) {
+      setNoticeTone('error')
+      setNotice(result.error || 'Failed to publish to SVN.')
+      if (result.published.length > 0) setNoticeLines([`Already in SVN: ${result.published.length} of the commits${revisions.length > 0 ? ` (${revisionSpan(revisions, '\u2060\u2013\u2060')})` : ''}.`])
+    } else {
+      setNoticeTone('success')
+      setNotice(`Published ${commitCount(result.published.length)} to ${target.svnPath}${revisions.length > 0 ? ` (${revisionSpan(revisions, '\u2011')})` : ''}.`)
+    }
+    setHistoryEpoch((epoch) => epoch + 1)
+    await refresh(selectedVcsType, true)
+  }
+
   const shownTone = notice ? noticeTone : status.error ? 'error' : 'warning'
 
   return (
@@ -780,6 +900,7 @@ export function VcsCommitPanel() {
             <div role="status" className="uam-rv-alert flex items-start gap-2" style={{ marginBottom: 'var(--sp-3)', background: `var(--${shownTone}-dim)`, border: '1px solid var(--border)', color: 'var(--text)' }}>
               {shownTone === 'success'
                 ? <CheckCircle2 size={14} aria-hidden className="mt-0.5 shrink-0" style={{ color: 'var(--success)' }} />
+                : shownTone === 'info' ? <Info size={14} aria-hidden className="mt-0.5 shrink-0" style={{ color: 'var(--info)' }} />
                 : <TriangleAlert size={14} aria-hidden className="mt-0.5 shrink-0" style={{ color: `var(--${shownTone})` }} />}
               <span>
                 {notice || status.error || status.warning}
@@ -813,6 +934,29 @@ export function VcsCommitPanel() {
               ? <Button size="sm" variant="secondary" disabled={chatWorking || committing || updating || Boolean(merge)} disabledReason={chatWorking ? "Stop the chat's agent before aborting the merge." : undefined} leadingIcon={<Undo2 size={14} />} onClick={() => openMerge('abort')}>Abort merge</Button>
               : <Button size="sm" variant="secondary" disabled={Boolean(mergeBlockedReason) || loading || Boolean(merge) || (status.activeVcsType === 'git' && !currentBranch)} disabledReason={mergeBlockedReason || undefined} leadingIcon={<GitMerge size={14} />} onClick={() => openMerge('merge')}>Merge</Button>)}
           </div>
+          {mirror && <div className="mb-2 flex flex-wrap items-center gap-2 text-xs" data-svn-mirror style={{ color: 'var(--text-2)' }}>
+            {/* The path keeps the row's width: the buttons move below it when both do not fit, and a long path breaks only
+                after a slash (a single overlong folder name breaks where it must). */}
+            <span className="flex min-w-0 flex-[1_1_auto] items-center gap-2" data-svn-mirror-path>
+              <span className="shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold" style={{ background: 'var(--surface-up)', color: 'var(--text-2)' }}>SVN</span>
+              <span className="min-w-0 break-words font-mono" title={mirror.svnPath} style={{ color: 'var(--text)' }}>
+                {(mirror.svnPath || '-').split('/').map((segment, index, segments) => <Fragment key={index}>{segment}{index < segments.length - 1 && <>/<wbr /></>}</Fragment>)}
+                {mirror.revision > 0 && <span className="whitespace-nowrap">{` · r${mirror.revision}`}</span>}
+              </span>
+            </span>
+            <span className="ml-auto flex shrink-0 items-center gap-2" data-svn-mirror-actions>
+            <Button size="sm" variant="secondary" loading={mirrorAction === 'pull'} disabled={Boolean(mirrorAction) || updating || committing} leadingIcon={<ArrowDownToLine size={14} />} onClick={() => { void pullMirror() }}>
+              {mirrorAction === 'pull' ? 'Pulling…' : 'Pull from SVN'}
+            </Button>
+            <Button size="sm" variant="secondary" loading={mirrorAction === 'publish'} disabled={Boolean(mirrorAction) || updating || committing || mirror.rebaseRequired || mirror.commits.length === 0 || Boolean(publish)}
+              // The rebase reason is the visible line below the row, so no tooltip covers the branch row above.
+              disabledReason={!mirror.rebaseRequired && mirror.commits.length === 0 ? 'No new commits to publish.' : undefined}
+              aria-describedby={mirror.rebaseRequired ? mirrorRebaseLineId : undefined} leadingIcon={<ArrowUpFromLine size={14} />} onClick={openPublish}>
+              {mirrorAction === 'publish' ? 'Publishing…' : 'Publish to SVN'}
+            </Button>
+            </span>
+          </div>}
+          {mirror?.rebaseRequired && <p id={mirrorRebaseLineId} className="mb-2 text-xs" data-svn-mirror-rebase style={{ color: 'var(--text-3)' }}>Rebase onto svn/{mirror.svnPath} first.</p>}
           {snapshot && <p className="mb-2 text-xs" style={{ color: 'var(--text-3)' }}>
             {snapshotSvn
               ? `Commits stay in this hidden copy. Publishing to SVN happens after you port the chat's changes back to ${snapshotSourceName}${historyAvailable || updateAvailable ? '; SVN history and Update use that working copy' : ''}.`
@@ -1058,6 +1202,30 @@ export function VcsCommitPanel() {
           </>
         )}
       </ConfirmDialog>
+      {/* The person's own Publish: this list is the approval (David, 2026-12-15), so no further card follows. */}
+      <Dialog
+        open={Boolean(publish && publish.chatId === activeSessionId)}
+        title="Publish to SVN"
+        busy={publish?.busy}
+        initialFocusRef={publishCancelRef}
+        onClose={() => { if (!publish?.busy) setPublish(null) }}
+        actions={<>
+          <Button ref={publishCancelRef} size="sm" disabled={publish?.busy} onClick={() => setPublish(null)}>Cancel</Button>
+          <Button size="sm" variant="primary" loading={publish?.busy} onClick={() => { void confirmPublish() }}>Publish {commitCount(publish?.commits.length ?? 0)}</Button>
+        </>}
+      >
+        {publish?.changed && <Notice tone="warning" role="status" dismissible={false}>The branch changed; review the commits again.</Notice>}
+        <p className="text-sm">Each commit becomes one SVN revision on <span className="font-mono" style={{ color: 'var(--text)' }}>{publish?.svnPath}</span>, in this order:</p>
+        <ol aria-label="Commits to publish" className="grid list-decimal gap-2 pl-5 text-sm">
+          {(publish?.commits ?? []).map((commit) => <li key={commit.commit}>
+            <span className="block font-medium" style={{ color: 'var(--text)' }}>{commit.subject || commit.commit.slice(0, 12)}</span>
+            {commit.files.length > 0 && <ul aria-label={`Files in ${commit.subject || commit.commit.slice(0, 12)}`} className="mt-1 font-mono text-xs" style={{ color: 'var(--text-2)' }}>
+              {/* Every file of every commit, in full (David, 2026-12-15): the dialog body scrolls when the list is long. */}
+              {commit.files.map((file) => <li key={file} className="break-words">{file}</li>)}
+            </ul>}
+          </li>)}
+        </ol>
+      </Dialog>
       {/* Native refused this working copy before anything could be chosen: say why, with nothing to pick or confirm. */}
       <Dialog
         open={Boolean(merge && merge.chatId === activeSessionId && merge.refused)}

@@ -501,6 +501,9 @@ namespace uam
 		std::vector<AcpUserInputQuestionState> questions;
 		/// Present only for a UAM `secret_request` card: its display details, never the value.
 		nlohmann::json secret_request;
+		/// Present only for an agent's `svn_publish` card (#521): {svnPath, commits: [{commit, subject, files}]}, exactly what
+		/// Allow approves; the question text stays as the fallback and the accessible description.
+		nlohmann::json svn_publish;
 	};
 
 	struct PendingModelDiscoveryRetry
@@ -550,6 +553,8 @@ namespace uam
 			/// validated arguments only after the user's Allow.
 			bool rule_hold = false;
 			nlohmann::json tool_arguments;
+			/// An svn_publish card's commits and SVN path, from the preview it was asked from.
+			nlohmann::json svn_publish;
 			/// Present while UAM's AI reviewer judges this request; the card shows only if it returns no verdict.
 			std::shared_ptr<UamControlToolReview> review;
 		};
@@ -615,6 +620,8 @@ namespace uam
 		std::shared_ptr<UamAgentWait> pending_agent_wait;
 		/// The one worktree_status or memory_search read this capability has running off the app thread; empty when none.
 		std::string background_read_request_id;
+		/// The commits the last svn_publish_preview listed (#521): svn_publish must name exactly these, and its card shows them.
+		nlohmann::json svn_publish_preview;
 		// Captured by real setup; wait admission cannot adopt a changed host/workspace selection.
 		std::optional<ExecutionHost> wait_host_at_launch;
 		std::shared_ptr<const std::uint8_t> wait_root_incarnation_at_launch, wait_chat_incarnation_at_launch;

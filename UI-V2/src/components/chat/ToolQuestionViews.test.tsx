@@ -528,3 +528,191 @@ it('shows the latest subagent activity while its transcript is deferred', async 
     expect(host.querySelector('summary')?.textContent).toContain('Reading package.json')
     expect(host.querySelector('details')?.open).toBe(false)
 })
+
+describe('multi-line question text', () => {
+    it('keeps the lines and indents of a multi-line question, such as an agent Publish card', async () => {
+        const question = 'Publish 2 commits to trunk?\n1. Add the parser\n    src/parser.c\n    src/parser.h\n2. Wire it in\n    src/main.c'
+        await render(<UserInputInlineCard input={{ ...request, questions: [{ ...request.questions[0], question }] }} onResolve={vi.fn()} />)
+        const legend = host.querySelector('legend')!
+        expect(legend.textContent).toBe(question)
+        expect(legend.classList.contains('qr-question-lines')).toBe(true)
+        const css = (await import('node:fs')).readFileSync(`${process.cwd()}/src/components/chat/QuestionInput.css`, 'utf8')
+        expect(css).toMatch(/legend\.qr-question-lines\s*\{[^}]*white-space:\s*pre-wrap/)
+    })
+
+    it('focuses the first answer without scrolling when the card replaces the composer, so a long card opens at its question', async () => {
+        const question = 'Publish 2 commits to trunk?\n1. Add the parser\n    src/parser.c\n2. Wire it in\n    src/main.c'
+        ;(document.activeElement as HTMLElement | null)?.blur()
+        const focus = vi.spyOn(HTMLElement.prototype, 'focus')
+        try {
+            await render(<UserInputInlineCard variant="composer" input={{ ...request, questions: [{ ...request.questions[0], question }] }} onResolve={vi.fn()} />)
+            const first = host.querySelector<HTMLInputElement>('fieldset input')!
+            expect(document.activeElement).toBe(first)
+            const call = focus.mock.contexts.findIndex((context) => context === first)
+            expect(call).toBeGreaterThanOrEqual(0)
+            expect(focus.mock.calls[call][0]).toEqual({ preventScroll: true })
+        } finally { focus.mockRestore() }
+    })
+
+    it('leaves a single-line question as it was', async () => {
+        await render(<UserInputInlineCard input={request} onResolve={vi.fn()} />)
+        const legend = host.querySelector('legend')!
+        expect(legend.textContent).toBe('Which scope?')
+        expect(legend.className).toBe('')
+    })
+})
+
+describe('SVN Publish approval card', () => {
+    const svnQuestion = { id: 'uamTool', header: 'Publish to SVN', question: 'Allow Codex to publish 3 commits to branches/feature-login?\n1. Add login\n    src/login.c', isOther: false, isSecret: false,
+        options: [{ label: 'Allow', description: 'Run this tool call once.' }, { label: 'Deny', description: 'Do not run it.' }] }
+    const commits = [
+        { commit: 'a'.repeat(40), subject: 'Add the login form', files: ['src/login.c', 'src/login.h'] },
+        { commit: 'b'.repeat(40), subject: 'Wire the login form into the main window with a long subject that ellipsises', files: Array.from({ length: 40 }, (_, index) => `src/deep/path/file-${index}.c`) },
+        { commit: 'c'.repeat(40), subject: 'Tests', files: ['tests/login.c'] },
+    ]
+    const svnRequest = (count = 3): AcpPendingUserInput => ({ requestId: 'svn-1', itemId: 'svn-item', status: 'pending', questions: [svnQuestion],
+        svnPublish: { svnPath: 'branches/feature-login', commits: commits.slice(0, count) } })
+    const toggles = () => Array.from(host.querySelectorAll<HTMLButtonElement>('[data-svn-commit-toggle]'))
+    const allow = () => host.querySelectorAll<HTMLInputElement>('.qr-option input')[0]
+    const deny = () => host.querySelectorAll<HTMLInputElement>('.qr-option input')[1]
+    const progress = () => host.querySelector('.qr-svn-progress')!.textContent
+    const key = async (target: Element, value: string) => { await act(async () => { target.dispatchEvent(new KeyboardEvent('keydown', { key: value, bubbles: true })) }) }
+
+    it('renders the path chip, the summary line and a disclosure row per commit from the structured data', async () => {
+        await render(<UserInputInlineCard variant="composer" input={svnRequest()} onResolve={vi.fn()} />)
+        expect(host.querySelector('.qr-kicker')!.textContent).toBe('Publish to SVN')
+        expect(host.querySelector('.qr-svn-path')!.textContent).toBe('branches/feature-login')
+        expect(host.querySelector('legend')!.textContent).toBe('3 commits, one SVN revision each, in this order.')
+        // The native text stays as the fieldset's accessible description.
+        const fieldset = host.querySelector('fieldset')!
+        expect(document.getElementById(fieldset.getAttribute('aria-describedby')!)!.textContent).toBe(svnQuestion.question)
+        expect(toggles()).toHaveLength(3)
+        const second = toggles()[1]
+        expect(second.getAttribute('title')).toBe(commits[1].subject)
+        expect(second.querySelector('.qr-svn-commit__number')!.textContent).toBe('2.')
+        expect(second.querySelector('.qr-svn-commit__count')!.textContent).toBe('40 files')
+        expect(toggles().every(item => item.getAttribute('aria-expanded') === 'false')).toBe(true)
+        expect(host.querySelector('.qr-svn-commits')!.closest('fieldset')).toBe(fieldset)
+    })
+
+    it('expands a commit to list every file, uncapped, and collapses it again', async () => {
+        await render(<UserInputInlineCard variant="composer" input={svnRequest()} onResolve={vi.fn()} />)
+        const second = toggles()[1]
+        const files = document.getElementById(second.getAttribute('aria-controls')!)!
+        expect(files.hidden).toBe(true)
+        await act(async () => { second.click() })
+        expect(second.getAttribute('aria-expanded')).toBe('true')
+        expect(files.hidden).toBe(false)
+        expect(Array.from(files.querySelectorAll('li')).map(item => item.textContent)).toEqual(commits[1].files)
+        await act(async () => { second.click() })
+        expect(second.getAttribute('aria-expanded')).toBe('false')
+        expect(files.hidden).toBe(true)
+        // Native buttons: Enter and Space activate them, so the keyboard reaches the same toggle.
+        expect(second.tagName).toBe('BUTTON')
+        expect(second.type).toBe('button')
+    })
+
+    it('keeps Allow disabled with a live counter until every commit has been opened once; collapsing does not reset it', async () => {
+        const onResolve = vi.fn().mockResolvedValue(true)
+        const submitRef: { current: (() => void) | null } = { current: null }
+        await render(<UserInputInlineCard variant="composer" input={svnRequest()} onResolve={onResolve} submitRef={submitRef} />)
+        expect(allow().disabled).toBe(true)
+        expect(deny().disabled).toBe(false)
+        expect(progress()).toBe('Open every commit to enable Allow (0 of 3).')
+        await act(async () => { toggles()[0].click() })
+        expect(progress()).toBe('Open every commit to enable Allow (1 of 3).')
+        await act(async () => { toggles()[0].click() })
+        expect(progress()).toBe('Open every commit to enable Allow (1 of 3).')
+        await act(async () => { toggles()[2].click() })
+        expect(progress()).toBe('Open every commit to enable Allow (2 of 3).')
+        expect(allow().disabled).toBe(true)
+        await act(async () => { toggles()[1].click() })
+        expect(progress()).toBe('')
+        expect(allow().disabled).toBe(false)
+        await act(async () => { allow().click() })
+        await act(async () => { submitRef.current?.() })
+        expect(onResolve).toHaveBeenCalledWith('svn-1', { uamTool: ['Allow'] })
+    })
+
+    it('shows a single commit expanded with Allow enabled straight away', async () => {
+        await render(<UserInputInlineCard variant="composer" input={svnRequest(1)} onResolve={vi.fn()} />)
+        expect(host.querySelector('legend')!.textContent).toBe('1 commit, one SVN revision.')
+        expect(toggles()[0].getAttribute('aria-expanded')).toBe('true')
+        expect(document.getElementById(toggles()[0].getAttribute('aria-controls')!)!.hidden).toBe(false)
+        expect(allow().disabled).toBe(false)
+        expect(progress()).toBe('')
+    })
+
+    it('ignores key 1 while Allow is disabled and selects Allow once it is enabled', async () => {
+        await render(<UserInputInlineCard variant="composer" input={svnRequest(2)} onResolve={vi.fn()} />)
+        await key(toggles()[0], '1')
+        expect(allow().checked).toBe(false)
+        await act(async () => { toggles()[0].click() })
+        await act(async () => { toggles()[1].click() })
+        await key(toggles()[1], '1')
+        expect(allow().checked).toBe(true)
+    })
+
+    it('lets Deny be chosen and submitted at any time, by click or key 2', async () => {
+        const onResolve = vi.fn().mockResolvedValue(true)
+        const submitRef: { current: (() => void) | null } = { current: null }
+        await render(<UserInputInlineCard variant="composer" input={svnRequest()} onResolve={onResolve} submitRef={submitRef} />)
+        await key(toggles()[0], '2')
+        expect(deny().checked).toBe(true)
+        await act(async () => { submitRef.current?.() })
+        expect(onResolve).toHaveBeenCalledWith('svn-1', { uamTool: ['Deny'] })
+    })
+
+    it('opens at its header: focus lands on the first unopened commit without scrolling, and the list scrolls in a bounded area', async () => {
+        ;(document.activeElement as HTMLElement | null)?.blur()
+        const focus = vi.spyOn(HTMLElement.prototype, 'focus')
+        try {
+            await render(<UserInputInlineCard variant="composer" input={svnRequest()} onResolve={vi.fn()} />)
+            expect(document.activeElement).toBe(toggles()[0])
+            const call = focus.mock.contexts.findIndex((context) => context === toggles()[0])
+            expect(focus.mock.calls[call][0]).toEqual({ preventScroll: true })
+        } finally { focus.mockRestore() }
+        const css = (await import('node:fs')).readFileSync(`${process.cwd()}/src/components/chat/QuestionInput.css`, 'utf8')
+        expect(css).toMatch(/\.qr-svn-commits\s*\{[^}]*max-height:[^}]*overflow-y:\s*auto/)
+    })
+
+    it('keeps the structured data through the store sanitizer, whole or not at all', () => {
+        const raw = { requestId: 'svn-1', questions: [svnQuestion], svnPublish: { svnPath: 'trunk', commits: [{ commit: 'a1', subject: 'One', files: ['a.txt'] }] } }
+        expect(sanitizePendingUserInput(raw)?.svnPublish).toEqual(raw.svnPublish)
+        expect(sanitizePendingUserInput({ ...raw, svnPublish: { svnPath: 'trunk', commits: [{ commit: 'a1', subject: 'One', files: [7] }] } })?.svnPublish).toBeUndefined()
+        expect(sanitizePendingUserInput({ ...raw, svnPublish: { svnPath: 'trunk', commits: [] } })?.svnPublish).toBeUndefined()
+    })
+
+    it('keeps Allow and Deny outside the scrolling region: only the commit list scrolls, the body itself never does', async () => {
+        await render(<UserInputInlineCard variant="composer" input={svnRequest()} onResolve={vi.fn()} />)
+        await act(async () => { toggles()[1].click() })
+        const list = host.querySelector('.qr-svn-commits')!
+        const options = host.querySelector('.qr-options')!
+        const body = host.querySelector('.qr-body')!
+        expect(list.contains(options)).toBe(false)
+        expect(options.compareDocumentPosition(list) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy()
+        expect(list.contains(host.querySelector('.qr-svn-progress'))).toBe(false)
+        expect(body.hasAttribute('data-svn')).toBe(true)
+        const css = (await import('node:fs')).readFileSync(`${process.cwd()}/src/components/chat/QuestionInput.css`, 'utf8')
+        expect(css).toMatch(/\.qr-body\[data-svn\]\s*\{[^}]*overflow:\s*hidden/)
+        expect(css).toMatch(/\.qr-body\[data-svn\] > \.qr-question\s*\{[^}]*display:\s*contents/)
+        expect(css).toMatch(/\.qr-body\[data-svn\] > \.qr-question > \.qr-svn-commits\s*\{[^}]*flex:\s*0 1 auto/)
+        expect(css).toMatch(/\.qr-body\[data-svn\] > \*, \.qr-body\[data-svn\] > \.qr-question > \*\s*\{[^}]*flex-shrink:\s*0/)
+    })
+
+    it('gives the disabled Allow its reason on hover and to screen readers', async () => {
+        await render(<UserInputInlineCard variant="composer" input={svnRequest()} onResolve={vi.fn()} />)
+        expect(allow().closest('label')!.getAttribute('title')).toBe('Open every commit to enable Allow.')
+        expect(document.getElementById(allow().getAttribute('aria-describedby')!)!.textContent).toBe('Open every commit to enable Allow (0 of 3).')
+        for (const item of toggles()) await act(async () => { item.click() })
+        expect(allow().closest('label')!.hasAttribute('title')).toBe(false)
+        expect(allow().hasAttribute('aria-describedby')).toBe(false)
+    })
+
+    it('falls back to the text card when the structured data is missing', async () => {
+        await render(<UserInputInlineCard variant="composer" input={{ ...svnRequest(), svnPublish: undefined }} onResolve={vi.fn()} />)
+        expect(host.querySelector('legend')!.textContent).toBe(svnQuestion.question)
+        expect(toggles()).toHaveLength(0)
+        expect(allow().disabled).toBe(false)
+    })
+})

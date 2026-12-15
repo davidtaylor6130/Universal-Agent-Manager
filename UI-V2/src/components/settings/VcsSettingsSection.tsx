@@ -15,8 +15,9 @@ export const VcsSettingsSection = forwardRef<VcsSettingsSectionHandle>(function 
     gitSnapshotSvn: state.gitSnapshotSvn, gitSnapshotPlainFolders: state.gitSnapshotPlainFolders,
     gitAutoWorktree: state.gitAutoWorktree, gitDefaultBaseBranch: state.gitDefaultBaseBranch,
     gitPortMethod: state.gitPortMethod, gitPullBeforeChat: state.gitPullBeforeChat, svnUpdateBeforeChat: state.svnUpdateBeforeChat,
-    svnRepositoryLayouts: state.svnRepositoryLayouts,
+    svnRepositoryLayouts: state.svnRepositoryLayouts, svnGitMirrorWorkspaces: state.svnGitMirrorWorkspaces,
   })))
+  const folders = useAppStore((state) => state.folders)
   const saveSettings = useAppStore((state) => state.setVcsSettings)
   const [draft, setDraft] = useState(saved)
   const [baseline, setBaseline] = useState(saved)
@@ -73,6 +74,25 @@ export const VcsSettingsSection = forwardRef<VcsSettingsSectionHandle>(function 
       ;(edits?.[Math.min(index, (edits?.length ?? 1) - 1)] ?? layoutListRef.current?.closest('section')?.querySelector<HTMLButtonElement>('button[data-add-layout]'))?.focus()
     })
   }
+  // One row per local workspace directory; a saved directory with no folder left keeps a row so it can still be turned off.
+  const mirrorKey = (directory: string) => directory.replace(/(.)[\\/]+$/, '$1')
+  const mirrored = draft.svnGitMirrorWorkspaces
+  const mirrorRows = (() => {
+    const rows: { directory: string; title: string }[] = []
+    for (const folder of folders) {
+      const directory = folder.directory.trim()
+      if (!directory || (folder.executionHostId && folder.executionHostId !== 'local')) continue
+      if (!rows.some((row) => mirrorKey(row.directory) === mirrorKey(directory))) rows.push({ directory, title: folder.name || directory })
+    }
+    for (const directory of mirrored) {
+      if (!rows.some((row) => mirrorKey(row.directory) === mirrorKey(directory))) rows.push({ directory, title: directory.split(/[\\/]/).filter(Boolean).pop() || directory })
+    }
+    return rows
+  })()
+  const setMirror = (directory: string, on: boolean) => {
+    const others = mirrored.filter((candidate) => mirrorKey(candidate) !== mirrorKey(directory))
+    edit({ svnGitMirrorWorkspaces: on ? [...others, directory] : others })
+  }
   const layoutInvalid = layouts.some((layout, index) => Boolean(layoutProblem(layout, index)))
   const validationNotice = usePresence(Boolean(validation))
   const shownValidation = useRef(validation)
@@ -85,7 +105,7 @@ export const VcsSettingsSection = forwardRef<VcsSettingsSectionHandle>(function 
       const current = useAppStore.getState()
       const accepted = { gitEnabled: current.gitEnabled, svnEnabled: current.svnEnabled,
         gitSnapshotSvn: current.gitSnapshotSvn, gitSnapshotPlainFolders: current.gitSnapshotPlainFolders, gitAutoWorktree: current.gitAutoWorktree,
-        gitDefaultBaseBranch: current.gitDefaultBaseBranch, gitPortMethod: current.gitPortMethod, gitPullBeforeChat: current.gitPullBeforeChat, svnUpdateBeforeChat: current.svnUpdateBeforeChat, svnRepositoryLayouts: current.svnRepositoryLayouts }
+        gitDefaultBaseBranch: current.gitDefaultBaseBranch, gitPortMethod: current.gitPortMethod, gitPullBeforeChat: current.gitPullBeforeChat, svnUpdateBeforeChat: current.svnUpdateBeforeChat, svnRepositoryLayouts: current.svnRepositoryLayouts, svnGitMirrorWorkspaces: current.svnGitMirrorWorkspaces }
       setDraft(accepted); setBaseline(accepted); setExit(null)
       reportAppNotice('VCS settings saved.', 'success')
     } catch { reportAppFailure('Could not save VCS settings.', 'Your changes are retained.') }
@@ -114,6 +134,11 @@ export const VcsSettingsSection = forwardRef<VcsSettingsSectionHandle>(function 
       <SettingRow title="Enable SVN" control={toggle('Enable SVN', draft.svnEnabled, (value) => edit({ svnEnabled: value }))} />
       <SettingRow title="Update before new chat" description="Run svn update before a new chat." control={toggle('Update before new chat', draft.svnUpdateBeforeChat, (value) => edit({ svnUpdateBeforeChat: value }), !draft.svnEnabled)} />
       <SettingRow title="Local snapshot Git" description="Off means new chats edit the original working copy." control={toggle('Local snapshot Git for SVN', draft.gitSnapshotSvn, (value) => edit({ gitSnapshotSvn: value }))} />
+    </SettingsSection>
+    <SettingsSection title="SVN through Git" description="Chats work in Git; Pull and Publish cross to SVN.">
+      {mirrorRows.length === 0 && <SettingRow title="No local workspace folders" description="Add a workspace folder to use SVN through Git." />}
+      {mirrorRows.map((row) => <SettingRow key={row.directory} title={row.title} description={<span title={row.directory}>{row.directory}</span>}
+        control={toggle(`SVN through Git for ${row.title}`, mirrored.some((candidate) => mirrorKey(candidate) === mirrorKey(row.directory)), (value) => setMirror(row.directory, value), !draft.svnEnabled)} />)}
     </SettingsSection>
     <SettingsSection title="SVN repository layouts" actions={
       <Button size="sm" data-add-layout leadingIcon={<Plus size={14} aria-hidden />} disabled={saving || layouts.length >= 64} onClick={() => setLayoutEditor({ index: null, draft: { repository: '', trunk: 'trunk', branches: 'branches', tags: 'tags' } })}>Add repository</Button>}>

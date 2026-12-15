@@ -26,6 +26,7 @@ import type {
   AcpPendingPermission,
   AcpPendingUserInput,
   AcpSecretRequest,
+  AcpSvnPublishCard,
   AcpPermissionOption,
   AcpPlanEntry,
   AcpProviderUsage,
@@ -61,6 +62,10 @@ import type {
   VoiceInputCapabilities,
   VoiceInputSettings,
   VcsStorageSettings,
+  SvnMirrorCommit,
+  SvnMirrorPublishResult,
+  SvnMirrorPullResult,
+  SvnMirrorState,
   ProviderModelCatalog,
   ShellAction,
   ComputePool,
@@ -712,14 +717,27 @@ export function sanitizeSecretRequest(value: unknown): AcpSecretRequest | undefi
   }
 }
 
+/** An svn_publish card's data, whole or not at all: a card that cannot show every commit falls back to its text. */
+export function sanitizeSvnPublishCard(value: unknown): AcpSvnPublishCard | undefined {
+  if (!isRecord(value) || !isString(value.svnPath) || !Array.isArray(value.commits) || value.commits.length === 0 || value.commits.length > 1000) return undefined
+  const commits: AcpSvnPublishCard['commits'] = []
+  for (const item of value.commits) {
+    if (!isRecord(item) || !isString(item.commit) || !item.commit || !isString(item.subject) || !Array.isArray(item.files) || !item.files.every(isString)) return undefined
+    commits.push({ commit: item.commit, subject: item.subject, files: [...item.files] as string[] })
+  }
+  return { svnPath: value.svnPath, commits }
+}
+
 export function sanitizePendingUserInput(value: unknown): AcpPendingUserInput | null {
   if (value == null) return null
   if (!isRecord(value)) return null
   const requestId = stringOr(value.requestId)
   if (!requestId) return null
   const secretRequest = sanitizeSecretRequest(value.secretRequest)
+  const svnPublish = sanitizeSvnPublishCard(value.svnPublish)
   return {
     ...(secretRequest ? { secretRequest } : {}),
+    ...(svnPublish ? { svnPublish } : {}),
     requestId,
     itemId: stringOr(value.itemId),
     status: stringOr(value.status),
@@ -1634,6 +1652,65 @@ export function sanitizeSvnRepositoryLayouts(value: unknown): SvnRepositoryLayou
   return layouts
 }
 
+/** Absolute local directories in SVN-through-Git mode; an invalid list is rejected whole, as native would. */
+export function sanitizeSvnGitMirrorWorkspaces(value: unknown): string[] | undefined {
+  if (!Array.isArray(value) || value.length > 64) return undefined
+  const directories: string[] = []
+  for (const item of value) {
+    if (typeof item !== 'string' || !item.trim() || item.length > 4096 || /[\u0000-\u001f\u007f]/.test(item)) return undefined
+    if (!directories.includes(item)) directories.push(item)
+  }
+  return directories
+}
+
+function svnRevisionNumber(value: unknown): number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : 0
+}
+
+function stringList(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string' && item.length > 0) : []
+}
+
+export function sanitizeSvnMirrorState(value: unknown, fallbackError = ''): SvnMirrorState {
+  const record = isRecord(value) ? value : {}
+  const ok = record.ok !== false
+  return {
+    ok,
+    error: ok ? '' : stringOr(record.error) || fallbackError,
+    mirror: ok && record.mirror === true,
+    svnPath: stringOr(record.svnPath),
+    branch: stringOr(record.branch),
+    revision: svnRevisionNumber(record.revision),
+    rebaseRequired: ok && record.rebaseRequired === true,
+    commits: record.rebaseRequired === true ? [] : Array.isArray(record.commits) ? record.commits.flatMap((commit): SvnMirrorCommit[] => {
+      if (!isRecord(commit) || typeof commit.commit !== 'string' || !commit.commit) return []
+      return [{ commit: commit.commit, subject: stringOr(commit.subject), files: stringList(commit.files) }]
+    }) : [],
+  }
+}
+
+export function sanitizeSvnMirrorPullResult(value: unknown, fallbackError = ''): SvnMirrorPullResult {
+  const record = isRecord(value) ? value : {}
+  const ok = record.ok !== false
+  return {
+    ok,
+    error: ok ? '' : stringOr(record.error) || fallbackError,
+    imported: Array.isArray(record.imported) ? record.imported.filter((revision): revision is number => typeof revision === 'number' && Number.isSafeInteger(revision) && revision > 0) : [],
+    revision: svnRevisionNumber(record.revision),
+  }
+}
+
+export function sanitizeSvnMirrorPublishResult(value: unknown, fallbackError = ''): SvnMirrorPublishResult {
+  const record = isRecord(value) ? value : {}
+  const ok = record.ok !== false
+  return {
+    ok,
+    error: ok ? '' : stringOr(record.error) || fallbackError,
+    published: Array.isArray(record.published) ? record.published.flatMap((entry) => isRecord(entry) && typeof entry.commit === 'string' && entry.commit ? [{ commit: entry.commit, revision: svnRevisionNumber(entry.revision) }] : []) : [],
+    changed: record.changed === true,
+  }
+}
+
 export function sanitizeVcsCommitResult(value: unknown): VcsCommitResult {
   if (!isRecord(value)) {
     return { ok: false, message: '', error: 'Invalid VCS commit response.' }
@@ -2024,6 +2101,8 @@ export function sanitizeVcsStorageSettings(value: unknown): Partial<VcsStorageSe
   if (branch !== undefined) settings.gitDefaultBaseBranch = branch
   const layouts = sanitizeSvnRepositoryLayouts(value.svnRepositoryLayouts)
   if (layouts !== undefined) settings.svnRepositoryLayouts = layouts
+  const mirrorWorkspaces = sanitizeSvnGitMirrorWorkspaces(value.svnGitMirrorWorkspaces)
+  if (mirrorWorkspaces !== undefined) settings.svnGitMirrorWorkspaces = mirrorWorkspaces
   if (value.gitPortMethod === 'patch' || value.gitPortMethod === 'merge' || value.gitPortMethod === 'squash') settings.gitPortMethod = value.gitPortMethod
   for (const key of ['worktreeRetentionDays', 'backupLogRetentionDays', 'httpCacheClearIntervalDays'] as const) {
     const days = value[key]

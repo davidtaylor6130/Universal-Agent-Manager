@@ -1212,6 +1212,8 @@ struct AppSettings
 	bool svn_update_before_chat = false;
 	/// Repositories that do not use `trunk`/`branches`/`tags`; display only, never used to choose an action's target.
 	std::vector<SvnRepositoryLayout> svn_repository_layouts;
+	/// Absolute local workspace directories that use SVN through Git (#521); a chat in one works in a mirror worktree.
+	std::vector<std::string> svn_git_mirror_workspaces;
 	bool confirm_delete_chat = true;
 	bool confirm_delete_folder = true;
 	bool remember_last_chat = true;
