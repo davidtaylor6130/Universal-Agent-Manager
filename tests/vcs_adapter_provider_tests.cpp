@@ -120,7 +120,8 @@ for line in sys.stdin:
 		bool BrowsePath(PlatformPathBrowseTarget, const std::filesystem::path&, std::string*, std::string*) const override { calls.push_back("browse"); return false; }
 		bool OpenFolderInFileManager(const std::filesystem::path&, std::string*, const std::filesystem::path&) const override { calls.push_back("open-folder"); return true; }
 		bool OpenFolderInEditorPreset(const std::filesystem::path&, const std::string&, std::string*) const override { calls.push_back("open-editor"); return true; }
-		bool RevealPathInFileManager(const std::filesystem::path& path, std::string*) const override { calls.push_back("reveal:" + path.filename().string()); return true; }
+		bool RevealPathInFileManager(const std::filesystem::path& path, std::string*) const override { calls.push_back("reveal-or-open-parent:" + path.filename().string()); return true; }
+		bool SelectPathInFileManager(const std::filesystem::path& path, std::string*) const override { calls.push_back("select:" + path.filename().string()); return true; }
 		bool OpenFileInTextEditor(const std::filesystem::path&, std::string*) const override { calls.push_back("open-text"); return true; }
 		bool OpenFileWithDefaultApplication(const std::filesystem::path&, std::string*) const override { calls.push_back("open-default"); return true; }
 	};
@@ -419,9 +420,21 @@ UAM_TEST(AdapterFileActionsAreOnlyRevealed)
 		UAM_ASSERT_EQ(uam::vcs_adapter::CheckFileTarget(workspace, target, action.file), std::string{});
 		UAM_ASSERT_EQ(uam::vcs_adapter::RevealResolvedFile(action, files), std::string{});
 	}
+	// Only the select-only reveal: the ordinary one opens the parent folder when the item has gone.
 	UAM_ASSERT_EQ(files.calls.size(), std::size_t{3});
-	for (const std::string& call : files.calls) UAM_ASSERT(call.starts_with("reveal:"));
-	UAM_ASSERT_EQ(files.calls.front(), std::string("reveal:Tool.app"));
+	for (const std::string& call : files.calls) UAM_ASSERT(call.starts_with("select:"));
+	UAM_ASSERT_EQ(files.calls.front(), std::string("select:Tool.app"));
+
+	// An item that disappears after its check is refused without asking the file manager for anything, so a missing
+	// Tool.app/README can never become a request to open Tool.app.
+	fs::create_directories(workspace / "Tool.app" / "Contents");
+	std::ofstream(workspace / "Tool.app" / "README") << "x";
+	uam::vcs_adapter::ResolvedAction vanished;
+	vanished.kind = "openFile";
+	UAM_ASSERT_EQ(uam::vcs_adapter::CheckFileTarget(workspace, "Tool.app/README", vanished.file), std::string{});
+	fs::remove(workspace / "Tool.app" / "README");
+	UAM_ASSERT(!uam::vcs_adapter::RevealResolvedFile(vanished, files).empty());
+	UAM_ASSERT_EQ(files.calls.size(), std::size_t{3});
 
 	// A web address is never handed to the file manager.
 	uam::vcs_adapter::ResolvedAction web;
@@ -572,5 +585,42 @@ UAM_TEST(AdapterStopAlsoStopsDescendantsThatLeftItsGroup)
 	UAM_ASSERT(!status.available);
 	std::this_thread::sleep_for(std::chrono::milliseconds(3500));
 	UAM_ASSERT(!fs::exists(marker));
+}
+#endif
+
+#if !defined(_WIN32)
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+UAM_TEST(AdapterStopNeverKillsAReusedProcessNumber)
+{
+	// A process standing in for a descendant whose number the system has since given to a new process.
+	const pid_t child = fork();
+	if (child == 0)
+	{
+		execl("/bin/sleep", "sleep", "30", static_cast<char*>(nullptr));
+		_exit(127);
+	}
+	UAM_ASSERT(child > 0);
+	std::optional<uam::vcs_adapter::ProcessIdentity> identity;
+	for (int attempt = 0; attempt < 100 && !identity; ++attempt)
+	{
+		identity = uam::vcs_adapter::ReadProcessIdentity(child);
+		if (!identity) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	}
+	UAM_ASSERT(identity.has_value());
+
+	// A different start time: the recorded process is gone, so the number is left alone.
+	uam::vcs_adapter::ProcessIdentity reused = *identity;
+	reused.start += 1;
+	UAM_ASSERT_EQ(uam::vcs_adapter::KillUnchangedProcesses({reused}), std::size_t{0});
+	UAM_ASSERT_EQ(::kill(child, 0), 0);
+
+	// The same start time: still the recorded process, so it is stopped.
+	UAM_ASSERT_EQ(uam::vcs_adapter::KillUnchangedProcesses({*identity}), std::size_t{1});
+	int status = 0;
+	UAM_ASSERT_EQ(waitpid(child, &status, 0), child);
+	UAM_ASSERT(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
 }
 #endif

@@ -107,48 +107,6 @@ namespace uam::vcs_adapter
 			return target.starts_with("//") || target.starts_with("\\\\") || target.starts_with("/\\") || target.starts_with("\\/");
 		}
 
-#if !defined(_WIN32)
-		/// Every process below `root` by parent link. Read before a stop, so a child that called setsid (leaving the
-		/// adapter's process group, which is all the platform stop kills) is still found while its parent lives.
-		std::vector<pid_t> DescendantPids(pid_t root)
-		{
-			std::vector<std::pair<pid_t, pid_t>> links; // process, parent
-#if defined(__APPLE__)
-			int mib[3] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL};
-			std::size_t size = 0;
-			if (sysctl(mib, 3, nullptr, &size, nullptr, 0) != 0) return {};
-			std::vector<kinfo_proc> processes(size / sizeof(kinfo_proc) + 32);
-			size = processes.size() * sizeof(kinfo_proc);
-			if (sysctl(mib, 3, processes.data(), &size, nullptr, 0) != 0) return {};
-			processes.resize(size / sizeof(kinfo_proc));
-			for (const kinfo_proc& process : processes) links.emplace_back(process.kp_proc.p_pid, process.kp_eproc.e_ppid);
-#else
-			std::error_code error;
-			for (fs::directory_iterator it("/proc", error), end; !error && it != end; it.increment(error))
-			{
-				const std::string name = it->path().filename().string();
-				if (name.empty() || !std::ranges::all_of(name, [](unsigned char c) { return std::isdigit(c) != 0; })) continue;
-				std::ifstream stat(it->path() / "stat");
-				std::string text;
-				std::getline(stat, text);
-				// The command name may hold spaces or brackets, so fields are read after its closing bracket.
-				const std::size_t close = text.rfind(')');
-				if (close == std::string::npos || close + 2 > text.size()) continue;
-				std::istringstream rest(text.substr(close + 2));
-				char state = 0;
-				long parent = 0;
-				if (rest >> state >> parent) links.emplace_back(static_cast<pid_t>(std::stol(name)), static_cast<pid_t>(parent));
-			}
-#endif
-			std::vector<pid_t> found{root};
-			for (std::size_t index = 0; index < found.size(); ++index)
-				for (const auto& [process, parent] : links)
-					if (parent == found[index] && process > 1 && std::ranges::find(found, process) == found.end()) found.push_back(process);
-			found.erase(found.begin());
-			return found;
-		}
-#endif
-
 		/// The last line or so of an adapter's standard error for the diagnostic log, never shown to the person.
 		std::string StderrSummary(const std::string& tail)
 		{
@@ -290,11 +248,123 @@ namespace uam::vcs_adapter
 		return "";
 	}
 
+#if !defined(_WIN32)
+	namespace
+	{
+		struct ProcessRow
+		{
+			ProcessIdentity identity;
+			pid_t parent = 0;
+			pid_t group = 0;
+		};
+
+#if defined(__APPLE__)
+		ProcessRow RowFrom(const kinfo_proc& process)
+		{
+			const timeval& start = process.kp_proc.p_starttime;
+			return {{process.kp_proc.p_pid, static_cast<std::uint64_t>(start.tv_sec) * 1000000ULL + static_cast<std::uint64_t>(start.tv_usec)},
+			    process.kp_eproc.e_ppid, process.kp_eproc.e_pgid};
+		}
+#else
+		/// Fields of /proc/<pid>/stat after the command name, which may itself hold spaces or brackets.
+		std::optional<ProcessRow> ReadProcStat(pid_t pid)
+		{
+			std::ifstream stat("/proc/" + std::to_string(pid) + "/stat");
+			std::string text;
+			if (!std::getline(stat, text)) return std::nullopt;
+			const std::size_t close = text.rfind(')');
+			if (close == std::string::npos || close + 2 > text.size()) return std::nullopt;
+			std::istringstream rest(text.substr(close + 2));
+			std::vector<std::string> fields;
+			for (std::string field; rest >> field;) fields.push_back(field);
+			// From field 3 (state): parent is field 4, group field 5, start time field 22.
+			if (fields.size() < 20) return std::nullopt;
+			ProcessRow row;
+			row.identity.pid = pid;
+			row.parent = static_cast<pid_t>(std::stol(fields[1]));
+			row.group = static_cast<pid_t>(std::stol(fields[2]));
+			row.identity.start = std::stoull(fields[19]);
+			return row;
+		}
+#endif
+
+		std::vector<ProcessRow> ProcessTable()
+		{
+			std::vector<ProcessRow> rows;
+#if defined(__APPLE__)
+			int mib[3] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL};
+			std::size_t size = 0;
+			if (sysctl(mib, 3, nullptr, &size, nullptr, 0) != 0) return rows;
+			std::vector<kinfo_proc> processes(size / sizeof(kinfo_proc) + 32);
+			size = processes.size() * sizeof(kinfo_proc);
+			if (sysctl(mib, 3, processes.data(), &size, nullptr, 0) != 0) return rows;
+			processes.resize(size / sizeof(kinfo_proc));
+			for (const kinfo_proc& process : processes) rows.push_back(RowFrom(process));
+#else
+			std::error_code error;
+			for (fs::directory_iterator it("/proc", error), end; !error && it != end; it.increment(error))
+			{
+				const std::string name = it->path().filename().string();
+				if (name.empty() || !std::ranges::all_of(name, [](unsigned char c) { return std::isdigit(c) != 0; })) continue;
+				if (const std::optional<ProcessRow> row = ReadProcStat(static_cast<pid_t>(std::stol(name)))) rows.push_back(*row);
+			}
+#endif
+			return rows;
+		}
+	} // namespace
+
+	std::optional<ProcessIdentity> ReadProcessIdentity(int pid)
+	{
+#if defined(__APPLE__)
+		int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
+		kinfo_proc process{};
+		std::size_t size = sizeof(process);
+		if (sysctl(mib, 4, &process, &size, nullptr, 0) != 0 || size == 0) return std::nullopt;
+		return RowFrom(process).identity;
+#else
+		const std::optional<ProcessRow> row = ReadProcStat(static_cast<pid_t>(pid));
+		return row ? std::optional<ProcessIdentity>(row->identity) : std::nullopt;
+#endif
+	}
+
+	std::vector<ProcessIdentity> EscapedDescendants(int root)
+	{
+		const std::vector<ProcessRow> rows = ProcessTable();
+		std::vector<pid_t> tree{static_cast<pid_t>(root)};
+		std::vector<ProcessIdentity> escaped;
+		for (std::size_t index = 0; index < tree.size(); ++index)
+			for (const ProcessRow& row : rows)
+				if (row.parent == tree[index] && row.identity.pid > 1 && std::ranges::find(tree, row.identity.pid) == tree.end())
+				{
+					tree.push_back(row.identity.pid);
+					// The group stop already reaches every member of the adapter's group (its id is the adapter's pid).
+					if (row.group != static_cast<pid_t>(root)) escaped.push_back(row.identity);
+				}
+		return escaped;
+	}
+
+	std::size_t KillUnchangedProcesses(const std::vector<ProcessIdentity>& processes)
+	{
+		std::size_t killed = 0;
+		for (const ProcessIdentity& process : processes)
+		{
+			// A number the system has given to a new process since it was read is not the descendant any more.
+			const std::optional<ProcessIdentity> now = ReadProcessIdentity(process.pid);
+			if (!now || now->start != process.start) continue;
+			if (::kill(static_cast<pid_t>(process.pid), SIGKILL) == 0) ++killed;
+		}
+		return killed;
+	}
+#endif
+
 	std::string RevealResolvedFile(const ResolvedAction& action, const IPlatformFileDialogService& files)
 	{
 		if (action.kind != "openFile" || action.file.empty()) return "This action does not show a file.";
+		// Gone since it was checked: refused, because the platform's ordinary reveal would open the parent instead.
+		std::error_code exists_error;
+		if (!fs::exists(fs::symlink_status(action.file, exists_error)) || exists_error) return "The item is no longer there.";
 		std::string error;
-		if (files.RevealPathInFileManager(action.file, &error)) return "";
+		if (files.SelectPathInFileManager(action.file, &error)) return "";
 		return error.empty() ? "The item could not be shown in the file manager." : OneLine(error);
 	}
 
@@ -367,20 +437,6 @@ namespace uam::vcs_adapter
 		return m_stderr_tail;
 	}
 
-#if defined(UAM_VCS_ADAPTER_TEST_HOOKS)
-	void AdapterVcsProvider::SetLaunchForTests(AdapterLaunch launch)
-	{
-		const std::lock_guard lock(m_mutex);
-		m_launch_override = std::move(launch);
-		m_launch_overridden = true;
-	}
-
-	void AdapterVcsProvider::SetRequestTimeoutForTests(int milliseconds)
-	{
-		const std::lock_guard lock(m_mutex);
-		m_request_timeout_ms = milliseconds;
-	}
-#endif
 
 	void AdapterVcsProvider::Shutdown(bool retire)
 	{
@@ -405,7 +461,8 @@ namespace uam::vcs_adapter
 		if (!m_process) return;
 		IPlatformProcessService& service = PlatformServicesFactory::Instance().process_service;
 #if !defined(_WIN32)
-		const std::vector<pid_t> descendants = m_process->fields.child_pid > 0 ? DescendantPids(m_process->fields.child_pid) : std::vector<pid_t>{};
+		// Read while the adapter still lives, before its children could be handed to another parent.
+		const std::vector<ProcessIdentity> escaped = m_process->fields.child_pid > 0 ? EscapedDescendants(m_process->fields.child_pid) : std::vector<ProcessIdentity>{};
 #endif
 		if (graceful && m_process->running && !m_aborted)
 		{
@@ -420,7 +477,7 @@ namespace uam::vcs_adapter
 		// the group with setsid is stopped by the walk taken above.
 		service.StopStdioProcessTree(m_process->fields, std::chrono::seconds(2));
 #if !defined(_WIN32)
-		for (const pid_t descendant : descendants) (void)::kill(descendant, SIGKILL);
+		(void)KillUnchangedProcesses(escaped);
 #endif
 		if (!reason.empty())
 		{
@@ -843,10 +900,6 @@ namespace uam::vcs_adapter
 			return *host;
 		}
 
-		std::string HostKey(std::string_view adapter_id, const fs::path& workspace)
-		{
-			return std::string(adapter_id) + '\n' + uam::paths::Utf8PathString(uam::paths::LexicallyNormalPath(workspace));
-		}
 
 		/// The providers for one adapter, copied under the host lock so no caller waits on a provider while holding it.
 		std::vector<std::shared_ptr<AdapterVcsProvider>> ProvidersFor(std::string_view adapter_id, bool remove)
@@ -864,6 +917,23 @@ namespace uam::vcs_adapter
 			return found;
 		}
 	} // namespace
+
+	std::string AdapterKey(std::string_view adapter_id, const fs::path& workspace)
+	{
+		return std::string(adapter_id) + '\n' + uam::paths::Utf8PathString(uam::paths::LexicallyNormalPath(workspace));
+	}
+
+	void AbortAll()
+	{
+		std::vector<std::shared_ptr<AdapterVcsProvider>> providers;
+		{
+			Host& host = TheHost();
+			const std::lock_guard lock(host.mutex);
+			host.exiting = true;
+			for (const auto& entry : host.providers) providers.push_back(entry.second);
+		}
+		for (const auto& provider : providers) provider->Abort();
+	}
 
 	std::vector<AdapterChoice> AdapterChoices(const fs::path& data_root)
 	{
@@ -902,7 +972,6 @@ namespace uam::vcs_adapter
 		Host& host = TheHost();
 		std::shared_ptr<AdapterVcsProvider> stale;
 		std::shared_ptr<AdapterVcsProvider> provider;
-		bool clean_sessions = false;
 		{
 			const std::lock_guard lock(host.mutex);
 			if (host.exiting)
@@ -911,17 +980,17 @@ namespace uam::vcs_adapter
 				return {};
 			}
 			// Folders an earlier run left behind (an adapter still busy at exit, or a crash) belong to no process now.
-			clean_sessions = host.cleaned_session_roots.insert(uam::paths::Utf8PathString(sessions_root)).second;
-			std::shared_ptr<AdapterVcsProvider>& slot = host.providers[HostKey(adapter_id, workspace)];
+			if (host.cleaned_session_roots.insert(uam::paths::Utf8PathString(sessions_root)).second)
+			{
+				// Under the lock, so no adapter starting at the same moment has its new folder removed.
+				std::error_code clean_error;
+				fs::remove_all(sessions_root, clean_error);
+			}
+			std::shared_ptr<AdapterVcsProvider>& slot = host.providers[AdapterKey(adapter_id, workspace)];
 			// A registration changed in Settings (command or approval) starts a fresh process on its next use.
 			if (slot && !(slot->Registration() == *adapter)) stale = std::exchange(slot, {});
 			if (!slot) slot = std::make_shared<AdapterVcsProvider>(*adapter, workspace, sessions_root, false);
 			provider = slot;
-		}
-		if (clean_sessions)
-		{
-			std::error_code clean_error;
-			fs::remove_all(sessions_root, clean_error);
 		}
 		if (stale) stale->Shutdown(true);
 		return provider;

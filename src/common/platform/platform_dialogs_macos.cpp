@@ -164,6 +164,21 @@ class MacFileDialogService final : public IPlatformFileDialogService
 		return true;
 	}
 
+	bool SelectPathInFileManager(const std::filesystem::path& path, std::string* error_out = nullptr) const override
+	{
+		// No fallback: a missing item is refused, never answered by opening its parent.
+		std::error_code exists_error;
+		if (path.empty() || !std::filesystem::exists(std::filesystem::symlink_status(path, exists_error)) || exists_error)
+		{
+			if (error_out != nullptr) *error_out = "The item is no longer there.";
+			return false;
+		}
+		std::string launch_error;
+		if (uam::platform::RevealPath(path, &launch_error)) return true;
+		if (error_out != nullptr) *error_out = FailureWithLoggedDetail("Failed to reveal file in file manager.", launch_error);
+		return false;
+	}
+
 	bool RevealPathInFileManager(const std::filesystem::path& file_path, std::string* error_out = nullptr) const override
 	{
 		if (file_path.empty())

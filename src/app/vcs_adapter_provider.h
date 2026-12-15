@@ -14,6 +14,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -76,9 +77,23 @@ namespace uam::vcs_adapter
 	/// names an existing item inside `workspace`, by text and again after resolving links; `resolved` is that item.</summary>
 	std::string CheckFileTarget(const std::filesystem::path& workspace, std::string_view target, std::filesystem::path& resolved);
 	/// <summary>Shows a resolved file action's item in the file manager, selected in its parent folder, whether it is a
-	/// file or a folder. It is never opened: opening a folder such as `Tool.app` or a Windows shell folder would run it.
+	/// file or a folder, with the select-only reveal. It is never opened: opening a folder such as `Tool.app` or a Windows
+	/// shell folder would run it, so an item that has gone is refused rather than answered by opening its parent.
 	/// Empty on success, otherwise one plain line.</summary>
 	std::string RevealResolvedFile(const ResolvedAction& action, const IPlatformFileDialogService& files);
+#if !defined(_WIN32)
+	/// <summary>A process number and when that process started, so a number reused by a new process is told apart.</summary>
+	struct ProcessIdentity
+	{
+		int pid = 0;
+		std::uint64_t start = 0;
+	};
+	std::optional<ProcessIdentity> ReadProcessIdentity(int pid);
+	/// <summary>Descendants of `root` that left its process group (with setsid), which the platform's group stop misses.</summary>
+	std::vector<ProcessIdentity> EscapedDescendants(int root);
+	/// <summary>Kills each process that still has the same start time; returns how many it killed.</summary>
+	std::size_t KillUnchangedProcesses(const std::vector<ProcessIdentity>& processes);
+#endif
 	/// <summary>One plain line of at most 200 characters.</summary>
 	std::string OneLine(std::string_view text);
 
@@ -139,10 +154,21 @@ namespace uam::vcs_adapter
 		const AdapterRegistration& Registration() const { return m_adapter; }
 
 #if defined(UAM_VCS_ADAPTER_TEST_HOOKS)
+		// Defined here and compiled only into test sources (CMake defines the macro for them alone), so no application
+		// build, whatever it is configured with, contains a way to skip the approval check.
 		/// <summary>Test hook: replaces the launch UAM builds from the registration and skips its approval check.</summary>
-		void SetLaunchForTests(AdapterLaunch launch);
+		void SetLaunchForTests(AdapterLaunch launch)
+		{
+			const std::lock_guard lock(m_mutex);
+			m_launch_override = std::move(launch);
+			m_launch_overridden = true;
+		}
 		/// <summary>Test hook: a shorter per-request limit, so a hang test need not wait the full 10 s.</summary>
-		void SetRequestTimeoutForTests(int milliseconds);
+		void SetRequestTimeoutForTests(int milliseconds)
+		{
+			const std::lock_guard lock(m_mutex);
+			m_request_timeout_ms = milliseconds;
+		}
 #endif
 
 	  private:
@@ -198,6 +224,11 @@ namespace uam::vcs_adapter
 	    bool remote, std::string& error);
 	/// <summary>How many workspaces have this adapter turned off after repeated stops.</summary>
 	std::size_t TurnedOffWorkspaceCount(std::string_view adapter_id);
+	/// <summary>The key of one adapter process: the adapter and its workspace, normalised.</summary>
+	std::string AdapterKey(std::string_view adapter_id, const std::filesystem::path& workspace);
+	/// <summary>UAM is quitting: every request in flight returns at once and nothing starts again. Never waits; call it
+	/// before CEF shuts down.</summary>
+	void AbortAll();
 	/// <summary>Settings removed the adapter: every process for it stops, and nothing starts it again.</summary>
 	void ForgetAdapter(std::string_view adapter_id);
 	/// <summary>Settings turns the adapter back on in every workspace where it was turned off.</summary>
