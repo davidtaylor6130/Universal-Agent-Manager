@@ -1091,6 +1091,12 @@ export interface VcsCommitStatus {
   capabilities?: string[]
   /** Set when the workspace is UAM's hidden Git copy of a plain folder or SVN working copy: commits stay in the copy. */
   localSnapshot?: VcsLocalSnapshot
+  /** Registered external systems the panel may offer for this local chat (opt-in build). */
+  adapters?: VcsAdapterChoice[]
+  /** Set when this status came from one of those systems rather than Git or SVN. */
+  adapter?: VcsAdapterChoice
+  /** Plain lines to show once through the notification system, such as an external system that stopped responding. */
+  notices?: string[]
   warning: string
   error: string
 }
@@ -1163,8 +1169,15 @@ export interface VcsOriginReply extends VcsOriginSummary {
 }
 
 /** One commit panel "open in" action: `browser` opens `url` (the repository's web page), `reveal` shows the workspace folder. */
+export interface VcsAdapterChoice {
+  id: string
+  name: string
+}
+
 export interface VcsOpenInAction {
   id: 'browser' | 'reveal'
+  /** One of an external system's own actions, opened through openVcsSystemAction. */
+  adapterActionId?: string
   label: string
   url: string
   /** Non-empty: shown but unavailable, for this reason. */

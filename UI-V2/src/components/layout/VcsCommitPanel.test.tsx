@@ -186,6 +186,20 @@ describe('commit panel layout', () => {
   })
 })
 
+describe('external VCS adapters', () => {
+  it('ignores registered adapters in a build without them', async () => {
+    const getVcsCommitStatus = vi.fn(async () => ({
+      available: true, vcsTypes: ['git'], activeVcsType: 'git', workspaceDirectory: '/tmp/a', branchOrRevision: 'main',
+      changedFiles: [], lineStatsReady: true, warning: '', error: '', capabilities: ['status', 'commit'], adapters: [{ id: 'adapter-1', name: 'Folder' }],
+    }))
+    useAppStore.setState({ getVcsCommitStatus: getVcsCommitStatus as never })
+    await act(async () => root.render(<VcsCommitPanel />))
+    expect(host.querySelector('[role="combobox"][aria-label="VCS"]')).toBeNull()
+    expect(host.textContent).not.toContain('Folder')
+    expect(getVcsCommitStatus).not.toHaveBeenCalledWith('chat-a', 'git', expect.objectContaining({ adapterId: expect.anything() }))
+  })
+})
+
 describe('open in actions', () => {
   function withStatus(capabilities: string[] | undefined) {
     useAppStore.setState({
