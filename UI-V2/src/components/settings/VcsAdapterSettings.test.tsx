@@ -136,6 +136,8 @@ describe('VCS adapter settings', () => {
     await click(button('Turn back on'))
     expect(send).toHaveBeenCalledWith({ action: 'turnOnVcsAdapter', payload: { id: 'adapter-1' } })
     expect(button('Turn back on')).toBeUndefined()
+    // The pressed button is gone, so focus moves to the same row's Remove button rather than the page.
+    expect(document.activeElement?.getAttribute('aria-label')).toBe('Remove Folder')
     expect(notice).toHaveBeenCalledWith('Folder is on again.', 'success')
   })
 

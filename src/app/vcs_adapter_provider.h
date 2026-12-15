@@ -6,6 +6,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <deque>
@@ -22,6 +23,8 @@
 /// with the protocol's limits. A stopped adapter starts again only on the next request; after three stops within ten
 /// minutes it stays off for that workspace until turned back on. Actions only open an http(s) URL or reveal a workspace
 /// item, after UAM checks the target.
+class IPlatformFileDialogService;
+
 namespace uam::vcs_adapter
 {
 	inline constexpr std::size_t kMaxMessageBytes = 4U * 1024U * 1024U;
@@ -33,6 +36,8 @@ namespace uam::vcs_adapter
 	inline constexpr int kRequestTimeoutMs = 10000;
 	inline constexpr int kStopsBeforeTurnedOff = 3;
 	inline constexpr std::chrono::minutes kStopWindow{10};
+	/// Deeper JSON in a reply is a protocol violation: copying or comparing very deep values recurses in UAM.
+	inline constexpr int kMaxJsonDepth = 64;
 
 	struct AdapterAction
 	{
@@ -70,6 +75,10 @@ namespace uam::vcs_adapter
 	/// <summary>Empty when `target` (`.`, a normalized workspace-relative path or an absolute path inside the workspace)
 	/// names an existing item inside `workspace`, by text and again after resolving links; `resolved` is that item.</summary>
 	std::string CheckFileTarget(const std::filesystem::path& workspace, std::string_view target, std::filesystem::path& resolved);
+	/// <summary>Shows a resolved file action's item in the file manager, selected in its parent folder, whether it is a
+	/// file or a folder. It is never opened: opening a folder such as `Tool.app` or a Windows shell folder would run it.
+	/// Empty on success, otherwise one plain line.</summary>
+	std::string RevealResolvedFile(const ResolvedAction& action, const IPlatformFileDialogService& files);
 	/// <summary>One plain line of at most 200 characters.</summary>
 	std::string OneLine(std::string_view text);
 
@@ -111,19 +120,30 @@ namespace uam::vcs_adapter
 		/// <summary>Resolves and checks the action; empty on success with `out` ready to use.</summary>
 		std::string ResolveAction(const std::string& action_id, const std::string& path, const std::string& revision, ResolvedAction& out);
 
+		/// <summary>Never waits for a request in flight.</summary>
 		bool TurnedOff() const;
-		/// <summary>Settings turns the adapter back on for this workspace; the stop history is forgotten.</summary>
+		/// <summary>Settings turns the adapter back on for this workspace; the stop history is forgotten at its next
+		/// request. Never waits for a request in flight.</summary>
 		void TurnOn();
-		/// <summary>Sends `shutdown` and stops the process tree. Not counted as a stop.</summary>
-		void Shutdown();
+		/// <summary>Sends `shutdown` and stops the process tree. Not counted as a stop. `retire` (registration changed or
+		/// removed) also keeps this object from ever starting the adapter again.</summary>
+		void Shutdown(bool retire = false);
+		/// <summary>UAM is quitting: a request in flight returns at once, and nothing starts again. Never waits.</summary>
+		void Abort();
+		/// <summary>At exit: stops the process at once unless a request holds it (that request returns on Abort).</summary>
+		void StopNowIfIdle();
 		/// <summary>The last standard-error text kept for the diagnostic log.</summary>
 		std::string StderrTail() const;
 		/// <summary>The plain lines to show through the notification system since the last call, oldest first.</summary>
 		std::vector<std::string> TakeNotices();
 		const AdapterRegistration& Registration() const { return m_adapter; }
 
+#if defined(UAM_VCS_ADAPTER_TEST_HOOKS)
 		/// <summary>Test hook: replaces the launch UAM builds from the registration and skips its approval check.</summary>
 		void SetLaunchForTests(AdapterLaunch launch);
+		/// <summary>Test hook: a shorter per-request limit, so a hang test need not wait the full 10 s.</summary>
+		void SetRequestTimeoutForTests(int milliseconds);
+#endif
 
 	  private:
 		struct Process;
@@ -138,7 +158,7 @@ namespace uam::vcs_adapter
 		std::string EnsureStartedLocked();
 		Reply CallLocked(std::string_view method, nlohmann::json params, int timeout_ms);
 		void RecordStopLocked(std::string_view reason);
-		void StopProcessLocked(bool graceful);
+		void StopProcessLocked(bool graceful, std::string_view reason = {});
 
 		mutable std::mutex m_mutex;
 		AdapterRegistration m_adapter;
@@ -149,12 +169,18 @@ namespace uam::vcs_adapter
 		std::vector<std::string> m_notices;
 		std::unique_ptr<Process> m_process;
 		AdapterHandshake m_handshake;
-		bool m_started_once = false;
 		std::deque<std::chrono::steady_clock::time_point> m_stops;
-		bool m_turned_off = false;
+		std::atomic<bool> m_turned_off{false};
+		std::atomic<bool> m_turn_on_requested{false};
+		std::atomic<bool> m_retired{false};
+		std::atomic<bool> m_aborted{false};
+		/// A handshake refusal, kept until the registration changes (which replaces this object), so a refresh does
+		/// not hash and start a refused adapter again.
+		std::string m_refusal;
 		std::string m_stderr_tail;
 		bool m_launch_overridden = false;
 		AdapterLaunch m_launch_override;
+		int m_request_timeout_ms = kRequestTimeoutMs;
 		long long m_next_id = 1;
 	};
 	/// <summary>An adapter the commit panel may offer: registered with an approval on record. The approval is checked
@@ -172,6 +198,8 @@ namespace uam::vcs_adapter
 	    bool remote, std::string& error);
 	/// <summary>How many workspaces have this adapter turned off after repeated stops.</summary>
 	std::size_t TurnedOffWorkspaceCount(std::string_view adapter_id);
+	/// <summary>Settings removed the adapter: every process for it stops, and nothing starts it again.</summary>
+	void ForgetAdapter(std::string_view adapter_id);
 	/// <summary>Settings turns the adapter back on in every workspace where it was turned off.</summary>
 	void TurnOnAdapter(std::string_view adapter_id);
 } // namespace uam::vcs_adapter

@@ -451,6 +451,25 @@ namespace
 	}
 } // namespace
 
+#if UAM_ENABLE_VCS_ADAPTERS
+namespace
+{
+	/// A request naming an adapter is answered by the adapter's read-only handlers. Writing requests never reach an
+	/// adapter in version 1, so one that names an adapter is refused rather than run against Git or SVN.
+	bool IsAdapterRequest(const nlohmann::json& payload)
+	{
+		return payload.is_object() && payload.contains("adapterId");
+	}
+
+	bool RefuseAdapterWrite(const nlohmann::json& payload, CefRefPtr<CefMessageRouterBrowserSide::Callback> cb)
+	{
+		if (!IsAdapterRequest(payload)) return false;
+		cb->Failure(400, "This version-control system is read-only in UAM.");
+		return true;
+	}
+} // namespace
+#endif
+
 void UamQueryHandler::HandleGetChatWorktreeStatus(CefRefPtr<CefBrowser> /*browser*/, const nlohmann::json& payload, CefRefPtr<Callback> cb)
 {
 	const ChatSession* chat = FindPayloadChatOrFail(m_app, payload, cb);
@@ -574,6 +593,9 @@ void UamQueryHandler::HandleCreateChatWorktree(CefRefPtr<CefBrowser> browser, co
 
 void UamQueryHandler::HandleDiscardChatWorktreeChanges(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb)
 {
+#if UAM_ENABLE_VCS_ADAPTERS
+	if (RefuseAdapterWrite(payload, cb)) return;
+#endif
 	ChatSession* chat = FindPayloadChatOrFail(m_app, payload, cb);
 	if (chat == nullptr)
 	{
@@ -745,6 +767,9 @@ void UamQueryHandler::HandlePreviewChatTurnRollback(CefRefPtr<CefBrowser> /*brow
 
 void UamQueryHandler::HandleRollbackChatTurn(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb)
 {
+#if UAM_ENABLE_VCS_ADAPTERS
+	if (RefuseAdapterWrite(payload, cb)) return;
+#endif
 	ChatSession* chat = FindPayloadChatOrFail(m_app, payload, cb);
 	const std::optional<int> message_index = uam::nlohmann_json::IntFieldStrict(payload, "messageIndex");
 	if (chat == nullptr) return;
@@ -851,22 +876,6 @@ void UamQueryHandler::HandleCaptureChatRepositoryBaseline(CefRefPtr<CefBrowser> 
 nlohmann::json VcsAdapterChoicesForStatus(const std::filesystem::path& data_root, bool remote);
 #endif
 
-namespace
-{
-	/// A request naming an adapter is answered by the adapter's read-only handlers. Writing requests never reach an
-	/// adapter in version 1, so one that names an adapter is refused rather than run against Git or SVN.
-	bool IsAdapterRequest(const nlohmann::json& payload)
-	{
-		return payload.is_object() && payload.contains("adapterId");
-	}
-
-	bool RefuseAdapterWrite(const nlohmann::json& payload, CefRefPtr<CefMessageRouterBrowserSide::Callback> cb)
-	{
-		if (!IsAdapterRequest(payload)) return false;
-		cb->Failure(400, "This version-control system is read-only in UAM.");
-		return true;
-	}
-} // namespace
 
 void UamQueryHandler::HandleGetVcsCommitStatus(CefRefPtr<CefBrowser> /*browser*/, const nlohmann::json& payload, CefRefPtr<Callback> cb)
 {
@@ -1176,7 +1185,9 @@ void UamQueryHandler::HandleGetVcsRevisionDiff(CefRefPtr<CefBrowser> /*browser*/
 
 void UamQueryHandler::HandleGetVcsOrigin(CefRefPtr<CefBrowser> /*browser*/, const nlohmann::json& payload, CefRefPtr<Callback> cb)
 {
+#if UAM_ENABLE_VCS_ADAPTERS
 	if (RefuseAdapterWrite(payload, cb)) return;
+#endif
 	const ChatSession* chat = FindPayloadChatOrFail(m_app, payload, cb);
 	if (chat == nullptr) return;
 	const std::string request_id = payload.value("requestId", "");
@@ -1250,7 +1261,9 @@ void UamQueryHandler::HandleGetVcsOpenIn(CefRefPtr<CefBrowser> /*browser*/, cons
 
 void UamQueryHandler::HandleUpdateVcsWorkspace(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb)
 {
+#if UAM_ENABLE_VCS_ADAPTERS
 	if (RefuseAdapterWrite(payload, cb)) return;
+#endif
 	const ChatSession* chat = FindPayloadChatOrFail(m_app, payload, cb);
 	if (chat == nullptr) return;
 	if (chat->imported_read_only) { cb->Failure(409, "This chat's workspace is read-only."); return; }
@@ -1402,6 +1415,9 @@ void UamQueryHandler::HandleGetSvnMirrorState(CefRefPtr<CefBrowser> /*browser*/,
 
 void UamQueryHandler::HandlePullSvnMirror(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb)
 {
+#if UAM_ENABLE_VCS_ADAPTERS
+	if (RefuseAdapterWrite(payload, cb)) return;
+#endif
 	const ChatSession* chat = FindPayloadChatOrFail(m_app, payload, cb);
 	if (chat == nullptr) return;
 	if (!uam::paths::IsControllerLocalWorkspace(*chat) || !uam::paths::IsGitWorktreeIsolated(*chat)) { cb->Failure(409, "This chat does not work through the SVN mirror."); return; }
@@ -1435,6 +1451,9 @@ void UamQueryHandler::HandlePullSvnMirror(CefRefPtr<CefBrowser> browser, const n
 
 void UamQueryHandler::HandlePublishSvnMirror(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb)
 {
+#if UAM_ENABLE_VCS_ADAPTERS
+	if (RefuseAdapterWrite(payload, cb)) return;
+#endif
 	const ChatSession* chat = FindPayloadChatOrFail(m_app, payload, cb);
 	if (chat == nullptr) return;
 	if (chat->imported_read_only) { cb->Failure(409, "This chat's workspace is read-only."); return; }
@@ -1499,7 +1518,9 @@ void UamQueryHandler::HandleCancelVcsRequest(CefRefPtr<CefBrowser> /*browser*/, 
 
 void UamQueryHandler::HandleCommitVcsChanges(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb)
 {
+#if UAM_ENABLE_VCS_ADAPTERS
 	if (RefuseAdapterWrite(payload, cb)) return;
+#endif
 	const ChatSession* chat = FindPayloadChatOrFail(m_app, payload, cb);
 	if (chat == nullptr)
 	{
@@ -1546,7 +1567,9 @@ void UamQueryHandler::HandleCommitVcsChanges(CefRefPtr<CefBrowser> browser, cons
 
 void UamQueryHandler::HandleResolveVcsConflict(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb)
 {
+#if UAM_ENABLE_VCS_ADAPTERS
 	if (RefuseAdapterWrite(payload, cb)) return;
+#endif
 	const ChatSession* chat = FindPayloadChatOrFail(m_app, payload, cb);
 	if (chat == nullptr) return;
 	if (chat->imported_read_only) { cb->Failure(409, "This chat's workspace is read-only."); return; }
@@ -1586,7 +1609,9 @@ void UamQueryHandler::HandleResolveVcsConflict(CefRefPtr<CefBrowser> browser, co
 
 void UamQueryHandler::HandleMergeVcsBranch(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb)
 {
+#if UAM_ENABLE_VCS_ADAPTERS
 	if (RefuseAdapterWrite(payload, cb)) return;
+#endif
 	const ChatSession* chat = FindPayloadChatOrFail(m_app, payload, cb);
 	if (chat == nullptr) return;
 	const uam::VcsType type = uam::VcsTypeFromString(payload.value("vcsType", "git"));
@@ -1657,7 +1682,9 @@ void UamQueryHandler::HandleMergeVcsBranch(CefRefPtr<CefBrowser> browser, const 
 
 void UamQueryHandler::HandleGenerateVcsCommitMessage(CefRefPtr<CefBrowser> /*browser*/, const nlohmann::json& payload, CefRefPtr<Callback> cb)
 {
+#if UAM_ENABLE_VCS_ADAPTERS
 	if (RefuseAdapterWrite(payload, cb)) return;
+#endif
 	const ChatSession* chat = FindPayloadChatOrFail(m_app, payload, cb);
 	if (chat == nullptr)
 	{

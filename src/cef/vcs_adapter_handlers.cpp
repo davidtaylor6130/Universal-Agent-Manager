@@ -12,6 +12,9 @@
 #include <nlohmann/json.hpp>
 
 #include <filesystem>
+#include <map>
+#include <thread>
+#include <utility>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -145,18 +148,21 @@ void UamQueryHandler::HandleRemoveVcsAdapter(CefRefPtr<CefBrowser>, const nlohma
 {
 	uam::query_handler_async::RunAsyncCefQuery(m_asyncLifetime, cb, [data_root = m_app.data_root, workspaces = WorkspaceFolders(m_app), id = StringField(payload, "id")]()
 	{
-		return UpdateRegistry(data_root, workspaces, [&](uam::vcs_adapter::Registry& registry)
+		AsyncCefResult result = UpdateRegistry(data_root, workspaces, [&](uam::vcs_adapter::Registry& registry)
 		{
 			return uam::vcs_adapter::Remove(registry, id) ? std::pair<int, std::string>{200, {}} : std::pair<int, std::string>{404, "This adapter is no longer registered."};
 		});
+		// A removed adapter stops everywhere it runs; this may wait for a request in flight, so it runs here on the worker.
+		if (result.ok) uam::vcs_adapter::ForgetAdapter(id);
+		return result;
 	});
 }
 
 void UamQueryHandler::HandleTurnOnVcsAdapter(CefRefPtr<CefBrowser>, const nlohmann::json& payload, CefRefPtr<Callback> cb)
 {
-	uam::vcs_adapter::TurnOnAdapter(StringField(payload, "id"));
-	uam::query_handler_async::RunAsyncCefQuery(m_asyncLifetime, cb, [data_root = m_app.data_root, workspaces = WorkspaceFolders(m_app)]()
+	uam::query_handler_async::RunAsyncCefQuery(m_asyncLifetime, cb, [data_root = m_app.data_root, workspaces = WorkspaceFolders(m_app), id = StringField(payload, "id")]()
 	{
+		uam::vcs_adapter::TurnOnAdapter(id);
 		return UpdateRegistry(data_root, workspaces, [](uam::vcs_adapter::Registry&) { return std::pair<int, std::string>{0, {}}; });
 	});
 }
@@ -174,7 +180,8 @@ namespace
 		bool remote = false;
 	};
 
-	/// Fails the callback and returns false when the chat or adapter id is missing.
+	/// Fails the callback and returns false when the chat, its local workspace or the adapter id is missing. A remote
+	/// chat is refused here, before any adapter is looked up, so it can never share a local workspace's adapter.
 	bool CaptureAdapterRequest(uam::AppState& app, const nlohmann::json& payload, CefRefPtr<CefMessageRouterBrowserSide::Callback> cb, AdapterRequest& out)
 	{
 		const ChatSession* chat = FindPayloadChatOrFail(app, payload, cb);
@@ -185,9 +192,19 @@ namespace
 			cb->Failure(400, "Choose a version-control system first.");
 			return false;
 		}
+		if (!uam::paths::IsControllerLocalWorkspace(*chat))
+		{
+			cb->Failure(400, "VCS adapters run only on this computer for now.");
+			return false;
+		}
 		out.data_root = app.data_root;
 		out.workspace = uam::paths::ResolveWorkspaceRootPath(app, *chat);
-		out.remote = !uam::paths::IsControllerLocalWorkspace(*chat);
+		if (out.workspace.empty())
+		{
+			cb->Failure(400, "This chat has no workspace folder.");
+			return false;
+		}
+		out.remote = false;
 		return true;
 	}
 
@@ -212,6 +229,78 @@ namespace
 		return result;
 	}
 
+	/// One lane per adapter and workspace, on its own thread rather than the slow-query runners Git and SVN reads use,
+	/// so a hung adapter delays only its own requests, and nothing waits for it when UAM quits (each request returns
+	/// at once once the provider is aborted at exit). One request runs at a time; a newer request of the same kind
+	/// replaces one still waiting, which is answered as replaced.
+	struct LaneJob
+	{
+		CefRefPtr<CefTask> run;
+		CefRefPtr<CefTask> replaced;
+	};
+
+	struct Lane
+	{
+		bool running = false;
+		std::map<std::string, LaneJob> waiting;
+	};
+
+	std::mutex& LanesMutex()
+	{
+		static std::mutex mutex;
+		return mutex;
+	}
+
+	std::map<std::string, Lane>& Lanes()
+	{
+		static auto* lanes = new std::map<std::string, Lane>();
+		return *lanes;
+	}
+
+	std::string LaneKey(const AdapterRequest& request)
+	{
+		return request.adapter_id + '\n' + uam::paths::Utf8PathString(request.workspace);
+	}
+
+	template <typename Worker>
+	void RunOnAdapterLane(std::weak_ptr<void> lifetime, CefRefPtr<CefMessageRouterBrowserSide::Callback> cb, const AdapterRequest& request, std::string kind, Worker worker)
+	{
+		LaneJob job;
+		job.run = new uam::query_handler_async::CefQueryWorkerTask(lifetime, cb, std::move(worker));
+		job.replaced = new uam::query_handler_async::CefQueryWorkerTask(lifetime, cb, [] { return AsyncFailure(409, "A newer request replaced this one."); });
+		const std::string key = LaneKey(request);
+		CefRefPtr<CefTask> replaced;
+		bool start = false;
+		{
+			const std::lock_guard lock(LanesMutex());
+			Lane& lane = Lanes()[key];
+			if (const auto found = lane.waiting.find(kind); found != lane.waiting.end()) replaced = found->second.replaced;
+			lane.waiting[kind] = job;
+			start = !std::exchange(lane.running, true);
+		}
+		if (replaced) replaced->Execute(); // Posts its answer to the UI thread.
+		if (!start) return;
+		std::thread([key]
+		{
+			for (;;)
+			{
+				CefRefPtr<CefTask> next;
+				{
+					const std::lock_guard lock(LanesMutex());
+					Lane& lane = Lanes()[key];
+					if (lane.waiting.empty())
+					{
+						lane.running = false;
+						return;
+					}
+					next = lane.waiting.begin()->second.run;
+					lane.waiting.erase(lane.waiting.begin());
+				}
+				next->Execute();
+			}
+		}).detach();
+	}
+
 	nlohmann::json ChoicesJson(const std::filesystem::path& data_root, bool remote)
 	{
 		nlohmann::json choices = nlohmann::json::array();
@@ -231,7 +320,7 @@ void UamQueryHandler::HandleAdapterVcsStatus(const nlohmann::json& payload, CefR
 	AdapterRequest request;
 	if (!CaptureAdapterRequest(m_app, payload, cb, request)) return;
 	const bool include_line_stats = payload.value("includeLineStats", false) == true;
-	RunAsyncCefQuery(SlowQueryRunner(request.workspace.string()), m_asyncLifetime, cb,
+	RunOnAdapterLane(m_asyncLifetime, cb, request, "status",
 	    [request, include_line_stats, request_id = StringField(payload, "requestId")]()
 	    {
 		    return WithAdapter(request, request_id, [&](uam::vcs_adapter::AdapterVcsProvider& provider)
@@ -259,7 +348,7 @@ void UamQueryHandler::HandleAdapterVcsDiff(const nlohmann::json& payload, CefRef
 {
 	AdapterRequest request;
 	if (!CaptureAdapterRequest(m_app, payload, cb, request)) return;
-	RunAsyncCefQuery(SlowQueryRunner(request.workspace.string()), m_asyncLifetime, cb,
+	RunOnAdapterLane(m_asyncLifetime, cb, request, "diff",
 	    [request, path = StringField(payload, "path"), request_id = StringField(payload, "requestId")]()
 	    {
 		    return WithAdapter(request, request_id, [&](uam::vcs_adapter::AdapterVcsProvider& provider)
@@ -279,7 +368,7 @@ void UamQueryHandler::HandleAdapterVcsHistory(const nlohmann::json& payload, Cef
 	history.before = StringField(payload, "before");
 	history.search = StringField(payload, "search");
 	if (payload.contains("limit") && payload["limit"].is_number_integer()) history.limit = payload["limit"].get<int>();
-	RunAsyncCefQuery(SlowQueryRunner(request.workspace.string()), m_asyncLifetime, cb,
+	RunOnAdapterLane(m_asyncLifetime, cb, request, "history",
 	    [request, history, request_id = StringField(payload, "requestId")]()
 	    {
 		    return WithAdapter(request, request_id, [&](uam::vcs_adapter::AdapterVcsProvider& provider)
@@ -302,7 +391,7 @@ void UamQueryHandler::HandleAdapterVcsRevisionDiff(const nlohmann::json& payload
 {
 	AdapterRequest request;
 	if (!CaptureAdapterRequest(m_app, payload, cb, request)) return;
-	RunAsyncCefQuery(SlowQueryRunner(request.workspace.string()), m_asyncLifetime, cb,
+	RunOnAdapterLane(m_asyncLifetime, cb, request, "revisionDiff",
 	    [request, revision = StringField(payload, "revision"), path = StringField(payload, "path"), request_id = StringField(payload, "requestId")]()
 	    {
 		    return WithAdapter(request, request_id, [&](uam::vcs_adapter::AdapterVcsProvider& provider)
@@ -318,7 +407,7 @@ void UamQueryHandler::HandleAdapterVcsOpenIn(const nlohmann::json& payload, CefR
 {
 	AdapterRequest request;
 	if (!CaptureAdapterRequest(m_app, payload, cb, request)) return;
-	RunAsyncCefQuery(SlowQueryRunner(request.workspace.string()), m_asyncLifetime, cb, [request]()
+	RunOnAdapterLane(m_asyncLifetime, cb, request, "openIn", [request]()
 	{
 		return WithAdapter(request, {}, [&](uam::vcs_adapter::AdapterVcsProvider& provider)
 		{
@@ -341,21 +430,17 @@ void UamQueryHandler::HandleRunVcsAdapterAction(CefRefPtr<CefBrowser>, const nlo
 {
 	AdapterRequest request;
 	if (!CaptureAdapterRequest(m_app, payload, cb, request)) return;
-	RunAsyncCefQuery(SlowQueryRunner(request.workspace.string()), m_asyncLifetime, cb, [request, action_id = StringField(payload, "actionId")]()
+	RunOnAdapterLane(m_asyncLifetime, cb, request, "action", [request, action_id = StringField(payload, "actionId")]()
 	{
 		return WithAdapter(request, {}, [&](uam::vcs_adapter::AdapterVcsProvider& provider)
 		{
 			uam::vcs_adapter::ResolvedAction resolved;
 			if (std::string problem = provider.ResolveAction(action_id, {}, {}, resolved); !problem.empty()) return AsyncFailure(400, problem);
-			// A web address is opened by the page's own external-link route; only a workspace item is revealed here, and
-			// it is only ever shown in the file manager, never opened.
+			// A web address is opened by the page's own external-link route; a workspace item, file or folder, is only
+			// ever selected in the file manager, never opened.
 			if (resolved.kind != "openFile") return AsyncSuccess({{"url", resolved.url}});
-			std::string error;
-			std::error_code directory_error;
-			const bool shown = std::filesystem::is_directory(resolved.file, directory_error)
-			    ? PlatformServicesFactory::Instance().file_dialog_service.OpenFolderInFileManager(resolved.file, &error)
-			    : PlatformServicesFactory::Instance().file_dialog_service.RevealPathInFileManager(resolved.file, &error);
-			return shown ? AsyncSuccess(nlohmann::json::object()) : AsyncFailure(500, error.empty() ? "The item could not be shown in the file manager." : error);
+			const std::string error = uam::vcs_adapter::RevealResolvedFile(resolved, PlatformServicesFactory::Instance().file_dialog_service);
+			return error.empty() ? AsyncSuccess(nlohmann::json::object()) : AsyncFailure(500, error);
 		});
 	});
 }

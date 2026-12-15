@@ -1607,7 +1607,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       return response.data
     },
 
-    getVcsCommitStatus: async (id: string, vcsType: VcsType = 'git', options: { includeLineStats?: boolean; contextOnly?: boolean; requestId?: string; comparisonRef?: string; reportFailure?: boolean; adapterId?: string } = {}): Promise<VcsCommitStatus | null> => {
+    getVcsCommitStatus: async (id: string, vcsType: VcsType = 'git', options: { includeLineStats?: boolean; contextOnly?: boolean; requestId?: string; comparisonRef?: string; reportFailure?: boolean; systemId?: string } = {}): Promise<VcsCommitStatus | null> => {
       if (isCefContext()) {
         const response = await sendToCEF<VcsCommitStatus>({
           action: 'getVcsCommitStatus',
@@ -1618,7 +1618,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
             contextOnly: options.contextOnly ?? false,
             requestId: options.requestId,
             comparisonRef: options.comparisonRef,
-            ...(options.adapterId ? { adapterId: options.adapterId } : {}),
+            ...(VCS_ADAPTERS_ENABLED && options.systemId ? { adapterId: options.systemId } : {}),
           },
         })
         if (!response.ok) {
@@ -1669,11 +1669,11 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       return file
     },
 
-    getVcsFileDiff: async (id: string, path: string, vcsType: VcsType, comparisonRef?: string, adapterId?: string): Promise<string> => {
+    getVcsFileDiff: async (id: string, path: string, vcsType: VcsType, comparisonRef?: string, systemId?: string): Promise<string> => {
       if (isCefContext()) {
         const response = await sendToCEF<VcsFileDiffResponse>({
           action: 'getVcsFileDiff',
-          payload: { chatId: id, path, vcsType, comparisonRef, ...(adapterId ? { adapterId } : {}) },
+          payload: { chatId: id, path, vcsType, comparisonRef, ...(VCS_ADAPTERS_ENABLED && systemId ? { adapterId: systemId } : {}) },
         })
         if (!response.ok) {
           console.error('[CEF] getVcsFileDiff failed:', response.error)
@@ -1685,7 +1685,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       return `diff -- ${path}\n`
     },
 
-    getVcsHistory: async (id: string, vcsType: VcsType, options?: { before?: string; limit?: number; search?: string; requestId?: string; adapterId?: string }): Promise<VcsHistoryPage> => {
+    getVcsHistory: async (id: string, vcsType: VcsType, options?: { before?: string; limit?: number; search?: string; requestId?: string; systemId?: string }): Promise<VcsHistoryPage> => {
       if (!isCefContext()) {
         // Browser preview only: a short sample so the view can be developed without the desktop app.
         const newest = options?.before ? Number(options.before) : 42
@@ -1696,17 +1696,17 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
         return { entries, next: newest - entries.length > 0 ? String(newest - entries.length) : '', workingRevision: options?.before ? '' : '41', location: options?.before ? '' : '^/trunk', repositoryRoot: '', repositoryUuid: '' }
       }
       // A stopped request fails by design, so failures are reported by the caller instead of the console.
-      const { adapterId, ...historyOptions } = options ?? {}
-      const response = await sendToCEF({ action: 'getVcsHistory', payload: { chatId: id, vcsType, ...historyOptions, ...(adapterId ? { adapterId } : {}) } }, false)
+      const { systemId, ...historyOptions } = options ?? {}
+      const response = await sendToCEF({ action: 'getVcsHistory', payload: { chatId: id, vcsType, ...historyOptions, ...(VCS_ADAPTERS_ENABLED && systemId ? { adapterId: systemId } : {}) } }, false)
       if (!response.ok) throw new Error(response.error || 'Failed to load history.')
       const page = sanitizeVcsHistoryPage(cefPayloadOrRawResponse(response))
       if (!page) throw new Error('The history reply was not understood.')
       return page
     },
 
-    getVcsRevisionDiff: async (id: string, vcsType: VcsType, revision: string, path: string, requestId?: string, adapterId?: string): Promise<string> => {
+    getVcsRevisionDiff: async (id: string, vcsType: VcsType, revision: string, path: string, requestId?: string, systemId?: string): Promise<string> => {
       if (!isCefContext()) return `Index: ${path}\n--- ${path}\t(revision ${Number(revision) - 1})\n+++ ${path}\t(revision ${revision})\n@@ -1 +1,2 @@\n sample\n+changed in r${revision}\n`
-      const response = await sendToCEF<VcsFileDiffResponse>({ action: 'getVcsRevisionDiff', payload: { chatId: id, vcsType, revision, path, requestId, ...(adapterId ? { adapterId } : {}) } }, false)
+      const response = await sendToCEF<VcsFileDiffResponse>({ action: 'getVcsRevisionDiff', payload: { chatId: id, vcsType, revision, path, requestId, ...(VCS_ADAPTERS_ENABLED && systemId ? { adapterId: systemId } : {}) } }, false)
       if (!response.ok) throw new Error(response.error || 'Failed to load this change.')
       return typeof response.data?.diff === 'string' ? response.data.diff : ''
     },
@@ -1721,10 +1721,10 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       return reply
     },
 
-    getVcsOpenIn: async (id: string, vcsType: VcsType, adapterId?: string): Promise<VcsOpenInAction[]> => {
+    getVcsOpenIn: async (id: string, vcsType: VcsType, systemId?: string): Promise<VcsOpenInAction[]> => {
       // Browser preview only: a folder with no remote to open.
       if (!isCefContext()) return [{ id: 'reveal', label: 'Reveal folder', url: '', disabledReason: '' }]
-      const response = await sendToCEF({ action: 'getVcsOpenIn', payload: { chatId: id, vcsType, ...(adapterId ? { adapterId } : {}) } }, false)
+      const response = await sendToCEF({ action: 'getVcsOpenIn', payload: { chatId: id, vcsType, ...(VCS_ADAPTERS_ENABLED && systemId ? { adapterId: systemId } : {}) } }, false)
       if (!response.ok) throw new Error(response.error || 'Failed to read where this repository can be opened.')
       const data = cefPayloadOrRawResponse(response)
       const actions = isRecord(data) && Array.isArray(data.actions) ? data.actions : []
@@ -1733,16 +1733,16 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
         const url = stringOr(action.url)
         // Only a web address may reach window.open; the native side already refuses anything else.
         if (action.id === 'browser' && !/^https?:\/\//i.test(url)) return []
-        const adapterActionId = adapterId ? stringOr(action.adapterActionId) : ''
-        return [{ id: action.id, label: stringOr(action.label) || (action.id === 'browser' ? 'Open remote in browser' : 'Reveal folder'), url, disabledReason: stringOr(action.disabledReason), ...(adapterActionId ? { adapterActionId } : {}) }]
+        const systemActionId = VCS_ADAPTERS_ENABLED && systemId ? stringOr(action.adapterActionId) : ''
+        return [{ id: action.id, label: stringOr(action.label) || (action.id === 'browser' ? 'Open remote in browser' : 'Reveal folder'), url, disabledReason: stringOr(action.disabledReason), ...(systemActionId ? { systemActionId } : {}) }]
       })
     },
 
     // Compiled out of builds without external VCS adapters, together with its action name.
-    openVcsSystemAction: async (id: string, adapterId: string, actionId: string) => {
+    openVcsSystemAction: async (id: string, systemId: string, actionId: string) => {
       if (!VCS_ADAPTERS_ENABLED) return { ok: false, url: '', error: 'This build cannot open that.' }
       if (!isCefContext()) return { ok: false, url: '', error: 'Only the desktop app can open this.' }
-      const response = await sendToCEF({ action: 'runVcsAdapterAction', payload: { chatId: id, adapterId, actionId } }, false)
+      const response = await sendToCEF({ action: 'runVcsAdapterAction', payload: { chatId: id, adapterId: systemId, actionId } }, false)
       if (!response.ok) return { ok: false, url: '', error: response.error || 'The action could not be opened.' }
       const data = cefPayloadOrRawResponse(response)
       const url = isRecord(data) ? stringOr(data.url) : ''
