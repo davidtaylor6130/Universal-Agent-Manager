@@ -636,6 +636,28 @@ describe('SVN through Git', () => {
     expect(buttonByText('Pull from SVN')).toBeUndefined()
   })
 
+  it('keeps the path and the buttons apart so the buttons wrap below a long path, which breaks only after a slash', async () => {
+    useAppStore.setState({ getSvnMirrorState: vi.fn(async () => state({ svnPath: 'branches/feature-login/sub' })) })
+    await act(async () => root.render(<VcsCommitPanel />))
+    const row = host.querySelector<HTMLElement>('[data-svn-mirror]')!
+    expect(row.className).toContain('flex-wrap')
+    const path = row.querySelector<HTMLElement>('[data-svn-mirror-path]')!
+    const actions = row.querySelector<HTMLElement>('[data-svn-mirror-actions]')!
+    // The path group takes the row's width and may shrink; the buttons stay together and move to the next line.
+    expect(path.className).toContain('min-w-0')
+    expect(path.className).toContain('flex-[1_1_auto]')
+    expect(actions.className).toContain('shrink-0')
+    expect(actions.contains(buttonByText('Pull from SVN')!) && actions.contains(buttonByText('Publish to SVN')!)).toBe(true)
+    expect(path.contains(buttonByText('Pull from SVN')!)).toBe(false)
+    // Break opportunities only after each slash, never inside a folder name.
+    const wbrs = [...path.querySelectorAll('wbr')]
+    expect(wbrs).toHaveLength(2)
+    for (const wbr of wbrs) expect(wbr.previousSibling?.textContent?.endsWith('/')).toBe(true)
+    expect(path.textContent).toContain('branches/feature-login/sub · r42')
+    // The revision never splits from its marker.
+    expect(path.querySelector('.whitespace-nowrap')!.textContent).toBe(' · r42')
+  })
+
   it('shows the SVN path and revision, and disables Publish with a reason when there is nothing to publish', async () => {
     useAppStore.setState({ getSvnMirrorState: vi.fn(async () => state({ commits: [] })) })
     await act(async () => root.render(<VcsCommitPanel />))
@@ -745,9 +767,12 @@ describe('SVN through Git', () => {
     useAppStore.setState({ getSvnMirrorState: vi.fn(async () => state({ svnPath: 'branches/feat', rebaseRequired: true, commits: [] })) })
     await act(async () => root.render(<VcsCommitPanel />))
     const publishButton = buttonByText('Publish to SVN')!
-    expect(publishButton.getAttribute('aria-disabled')).toBe('true')
-    expect(publishButton.textContent).toContain('Rebase onto svn/branches/feat first.')
-    expect(host.querySelector('[data-svn-mirror-rebase]')!.textContent).toBe('Rebase onto svn/branches/feat first.')
+    expect(publishButton.disabled).toBe(true)
+    // The visible line is the reason, linked for screen readers; no tooltip covers the branch row above it.
+    const line = host.querySelector<HTMLElement>('[data-svn-mirror-rebase]')!
+    expect(line.textContent).toBe('Rebase onto svn/branches/feat first.')
+    expect(publishButton.getAttribute('aria-describedby')).toBe(line.id)
+    expect(publishButton.textContent).not.toContain('Rebase onto')
     await act(async () => publishButton.click())
     expect(dialog()).toBeNull()
   })

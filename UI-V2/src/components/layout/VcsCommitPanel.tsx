@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
+import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
 import { ArrowDownToLine, ArrowUpFromLine, CheckCircle2, Info, ChevronRight, Circle, ExternalLink, FileCheck2, FolderGit2, FolderOpen, GitBranch, GitCommitHorizontal, GitMerge, Globe, History, LoaderCircle, MessageSquareDiff, PanelRightClose, RotateCw, Sparkles, TriangleAlert, Undo2, Download } from 'lucide-react'
 import { useAppStore, type VcsChangedFile, type VcsCommitStatus, type VcsType } from '../../store/useAppStore'
 import type { SvnMirrorCommit, SvnMirrorState, VcsMergeSource, VcsOpenInAction, VcsResolveChoice, VcsUpdateResult } from '../../store/cpp/types'
@@ -317,6 +317,7 @@ type PublishDialog = { chatId: string; svnPath: string; commits: SvnMirrorCommit
 const updatesInFlight = new Map<string, { requestId: string; vcsType: VcsType; result: Promise<VcsUpdateResult> }>()
 
 export function VcsCommitPanel() {
+  const mirrorRebaseLineId = useId()
   const gitEnabled = useAppStore((s) => s.gitEnabled)
   const svnEnabled = useAppStore((s) => s.svnEnabled)
   const activeSessionId = useAppStore((s) => s.activeSessionId)
@@ -935,18 +936,28 @@ export function VcsCommitPanel() {
               : <Button size="sm" variant="secondary" disabled={Boolean(mergeBlockedReason) || loading || Boolean(merge) || (status.activeVcsType === 'git' && !currentBranch)} disabledReason={mergeBlockedReason || undefined} leadingIcon={<GitMerge size={14} />} onClick={() => openMerge('merge')}>Merge</Button>)}
           </div>
           {mirror && <div className="mb-2 flex flex-wrap items-center gap-2 text-xs" data-svn-mirror style={{ color: 'var(--text-2)' }}>
-            <span className="rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold" style={{ background: 'var(--surface-up)', color: 'var(--text-2)' }}>SVN</span>
-            {/* A long branch path wraps rather than being cut, so the whole path stays readable. */}
-            <span className="min-w-0 flex-1 break-words font-mono" title={mirror.svnPath} style={{ color: 'var(--text)' }}>{mirror.svnPath || '-'}{mirror.revision > 0 ? ` · r${mirror.revision}` : ''}</span>
+            {/* The path keeps the row's width: the buttons move below it when both do not fit, and a long path breaks only
+                after a slash (a single overlong folder name breaks where it must). */}
+            <span className="flex min-w-0 flex-[1_1_auto] items-center gap-2" data-svn-mirror-path>
+              <span className="shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold" style={{ background: 'var(--surface-up)', color: 'var(--text-2)' }}>SVN</span>
+              <span className="min-w-0 break-words font-mono" title={mirror.svnPath} style={{ color: 'var(--text)' }}>
+                {(mirror.svnPath || '-').split('/').map((segment, index, segments) => <Fragment key={index}>{segment}{index < segments.length - 1 && <>/<wbr /></>}</Fragment>)}
+                {mirror.revision > 0 && <span className="whitespace-nowrap">{` · r${mirror.revision}`}</span>}
+              </span>
+            </span>
+            <span className="ml-auto flex shrink-0 items-center gap-2" data-svn-mirror-actions>
             <Button size="sm" variant="secondary" loading={mirrorAction === 'pull'} disabled={Boolean(mirrorAction) || updating || committing} leadingIcon={<ArrowDownToLine size={14} />} onClick={() => { void pullMirror() }}>
               {mirrorAction === 'pull' ? 'Pulling…' : 'Pull from SVN'}
             </Button>
             <Button size="sm" variant="secondary" loading={mirrorAction === 'publish'} disabled={Boolean(mirrorAction) || updating || committing || mirror.rebaseRequired || mirror.commits.length === 0 || Boolean(publish)}
-              disabledReason={mirror.rebaseRequired ? `Rebase onto svn/${mirror.svnPath} first.` : mirror.commits.length === 0 ? 'No new commits to publish.' : undefined} leadingIcon={<ArrowUpFromLine size={14} />} onClick={openPublish}>
+              // The rebase reason is the visible line below the row, so no tooltip covers the branch row above.
+              disabledReason={!mirror.rebaseRequired && mirror.commits.length === 0 ? 'No new commits to publish.' : undefined}
+              aria-describedby={mirror.rebaseRequired ? mirrorRebaseLineId : undefined} leadingIcon={<ArrowUpFromLine size={14} />} onClick={openPublish}>
               {mirrorAction === 'publish' ? 'Publishing…' : 'Publish to SVN'}
             </Button>
+            </span>
           </div>}
-          {mirror?.rebaseRequired && <p className="mb-2 text-xs" data-svn-mirror-rebase style={{ color: 'var(--text-3)' }}>Rebase onto svn/{mirror.svnPath} first.</p>}
+          {mirror?.rebaseRequired && <p id={mirrorRebaseLineId} className="mb-2 text-xs" data-svn-mirror-rebase style={{ color: 'var(--text-3)' }}>Rebase onto svn/{mirror.svnPath} first.</p>}
           {snapshot && <p className="mb-2 text-xs" style={{ color: 'var(--text-3)' }}>
             {snapshotSvn
               ? `Commits stay in this hidden copy. Publishing to SVN happens after you port the chat's changes back to ${snapshotSourceName}${historyAvailable || updateAvailable ? '; SVN history and Update use that working copy' : ''}.`

@@ -540,6 +540,20 @@ describe('multi-line question text', () => {
         expect(css).toMatch(/legend\.qr-question-lines\s*\{[^}]*white-space:\s*pre-wrap/)
     })
 
+    it('focuses the first answer without scrolling when the card replaces the composer, so a long card opens at its question', async () => {
+        const question = 'Publish 2 commits to trunk?\n1. Add the parser\n    src/parser.c\n2. Wire it in\n    src/main.c'
+        ;(document.activeElement as HTMLElement | null)?.blur()
+        const focus = vi.spyOn(HTMLElement.prototype, 'focus')
+        try {
+            await render(<UserInputInlineCard variant="composer" input={{ ...request, questions: [{ ...request.questions[0], question }] }} onResolve={vi.fn()} />)
+            const first = host.querySelector<HTMLInputElement>('fieldset input')!
+            expect(document.activeElement).toBe(first)
+            const call = focus.mock.contexts.findIndex((context) => context === first)
+            expect(call).toBeGreaterThanOrEqual(0)
+            expect(focus.mock.calls[call][0]).toEqual({ preventScroll: true })
+        } finally { focus.mockRestore() }
+    })
+
     it('leaves a single-line question as it was', async () => {
         await render(<UserInputInlineCard input={request} onResolve={vi.fn()} />)
         const legend = host.querySelector('legend')!

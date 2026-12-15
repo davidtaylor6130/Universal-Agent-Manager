@@ -87,10 +87,11 @@ function QuestionRequest({ input, onResolve, sessionId: _sessionId, autoOpen = t
     useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false } }, [])
     // The collapse and expand controls are different buttons, so focus moves after the swap renders.
     useLayoutEffect(() => { if (restoreFocus) { triggerRef.current?.focus(); setRestoreFocus(false) } }, [restoreFocus])
-    // Replacing the composer drops focus from its textarea; hand it to the first answer instead of the page body.
+    // Replacing the composer drops focus from its textarea; hand it to the first answer instead of the page body, without
+    // scrolling: a card that lists everything it asks about (an SVN publish's commits) opens at its question, not its options.
     useEffect(() => {
         if (variant !== 'composer' || (document.activeElement && document.activeElement !== document.body)) return
-        panelRef.current?.querySelector<HTMLInputElement>('fieldset input')?.focus()
+        panelRef.current?.querySelector<HTMLInputElement>('fieldset input')?.focus({ preventScroll: true })
     }, [variant])
     const pending = !input.status || input.status === 'pending'
     const busy = submitting || !pending
