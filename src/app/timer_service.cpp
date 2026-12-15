@@ -1,6 +1,9 @@
 #include "app/timer_service.h"
 
 #include "app/chat_domain_service.h"
+#if UAM_ENABLE_WEBHOOKS
+#include "common/platform/credential_store.h"
+#endif
 #include "common/runtime/acp/acp_session_runtime.h"
 #include "common/state/app_state.h"
 #include "common/utils/diagnostic_log.h"
@@ -9,6 +12,7 @@
 #include "common/utils/time_utils.h"
 
 #include <algorithm>
+#include <cctype>
 #include <iomanip>
 #include <random>
 #include <set>
@@ -23,7 +27,26 @@ namespace uam
 		constexpr std::size_t kMaxScheduleNameChars = 80;
 		constexpr std::size_t kMaxFileBytes = 4 * 1024 * 1024;
 		constexpr std::int64_t kWakeRetryMs = 60 * 1000;
+		constexpr const char* kUnavailableTriggerReason = "This schedule's trigger is not available in this build of UAM, so it does not run. Edit it to choose another trigger.";
+		constexpr std::size_t kMaxPromptBytes = 128 * 1024;
+#if UAM_ENABLE_WEBHOOKS
+		constexpr std::size_t kMaxDeliveryIdChars = 128;
+		constexpr std::string_view kWebhookSecretService = "Universal Agent Manager Automation Webhooks";
+		constexpr std::string_view kSignaturePrefix = "sha256=";
+		constexpr const char* kNoKeychainError = "This computer has no keychain UAM can use, so a signed webhook cannot be saved.";
 
+		TimerService::SecretStore KeychainSecrets()
+		{
+			return {.read = [](const std::string& id) { return uam::platform::ReadAppSecret(kWebhookSecretService, id); },
+			    .write = [](const std::string& id, const std::string& secret) { return uam::platform::WriteAppSecret(kWebhookSecretService, id, secret); }};
+		}
+
+		bool SignedWebhook(const scheduling::Trigger& trigger)
+		{
+			return trigger.kind == scheduling::TriggerKind::Webhook && !trigger.allow_unsigned;
+		}
+
+#endif
 		bool SendWake(AppState& app, const std::string& chat_id, const std::string& text, std::string* error)
 		{
 			return uam::SendAcpPrompt(app, chat_id, text, error);
@@ -89,6 +112,25 @@ namespace uam
 			return !chat.agent_run_id.empty() || !chat.subagent_parent_chat_id.empty() || !chat.temporary_parent_chat_id.empty();
 		}
 
+		/// Why a schedule cannot send to this chat: it was deleted, cannot take messages, or still waits for approval.
+		std::string ExistingChatRefusal(const ChatSession* chat)
+		{
+			if (chat == nullptr) return "The chat this schedule sends to was deleted.";
+			if (chat->imported_read_only || ChatCannotBeWoken(*chat)) return "The chat this schedule sends to is read-only, so it cannot receive messages.";
+			if (chat->AwaitsAutomationApproval()) return "The chat this schedule sends to is waiting for approval, so it cannot receive messages yet.";
+			// Its token's iteration cap and Git limit hold only for goals, so a plain message could step around them.
+			if (!chat->automation_token_id.empty()) return "The chat this schedule sends to was started by an automation token or schedule, so a schedule cannot send to it.";
+			return {};
+		}
+
+#if UAM_ENABLE_WEBHOOKS
+		/// A delivery ID is the sender's own; only short printable ASCII is kept, so it is safe to store and compare.
+		bool ValidDeliveryId(std::string_view id)
+		{
+			return !id.empty() && id.size() <= kMaxDeliveryIdChars && std::ranges::all_of(id, [](unsigned char ch) { return ch > 0x20 && ch < 0x7f; });
+		}
+
+#endif
 		/// Only the fields of POST /automation/chats are kept, so a stored request never carries anything else.
 		nlohmann::json RequestFields(const nlohmann::json& request)
 		{
@@ -104,10 +146,18 @@ namespace uam
 		}
 	} // namespace
 
+#if UAM_ENABLE_WEBHOOKS
+	TimerService::TimerService(std::filesystem::path data_root, WakeSender sender, ChatCreator creator, scheduling::LocalClock clock, SecretStore secrets)
+	    : m_wakes_file(data_root / "chat_wakes.json"), m_schedules_file(data_root / "automation_schedules.json"),
+	      m_sender(sender ? std::move(sender) : WakeSender(SendWake)),
+	      m_creator(creator ? std::move(creator) : ChatCreator(AutomationApiService::CreateScheduledChat)),
+	      m_secrets(secrets.read && secrets.write ? std::move(secrets) : KeychainSecrets()),
+#else
 	TimerService::TimerService(std::filesystem::path data_root, WakeSender sender, ChatCreator creator, scheduling::LocalClock clock)
 	    : m_wakes_file(data_root / "chat_wakes.json"), m_schedules_file(data_root / "automation_schedules.json"),
 	      m_sender(sender ? std::move(sender) : WakeSender(SendWake)),
 	      m_creator(creator ? std::move(creator) : ChatCreator(AutomationApiService::CreateScheduledChat)),
+#endif
 	      m_clock(clock.to_local && clock.from_local ? std::move(clock) : scheduling::SystemLocalClock())
 	{
 		LoadWakes();
@@ -163,7 +213,21 @@ namespace uam
 			    .created_at = Field<std::string>(item, "createdAt", {}), .anchor_ms = Field<std::int64_t>(item, "anchorMs", 0),
 			    .next_run_ms = Field<std::int64_t>(item, "nextRunMs", 0), .last_run_ms = Field<std::int64_t>(item, "lastRunMs", 0),
 			    .last_result = Field<std::string>(item, "lastResult", {}), .last_error = Field<std::string>(item, "lastError", {}),
-			    .last_chat_id = Field<std::string>(item, "lastChatId", {}), .last_skipped = Field(item, "lastSkipped", 0)};
+			    .last_chat_id = Field<std::string>(item, "lastChatId", {}), .last_skipped = Field(item, "lastSkipped", 0),
+			    .recent_deliveries = Field<std::vector<std::string>>(item, "recentDeliveries", {}), .last_delivery_ms = Field<std::int64_t>(item, "lastDeliveryMs", 0),
+			    .last_delivery_status = Field(item, "lastDeliveryStatus", 0), .last_delivery_error = Field<std::string>(item, "lastDeliveryError", {})};
+			schedule.target_chat_id = Field<std::string>(item.value("action", nlohmann::json::object()), "chatId", {});
+			// A trigger from a build with more trigger kinds (such as webhooks) is kept as it is and never runs here.
+			if (!trigger && scheduling::TriggerKindUnavailable(item.value("trigger", nlohmann::json())))
+			{
+				schedule.unavailable_trigger = item["trigger"];
+				schedule.next_run_ms = 0;
+				if (!schedule.id.empty() && policy && m_schedules.size() < kMaxSchedules)
+				{
+					m_schedules.push_back(std::move(schedule));
+					continue;
+				}
+			}
 			if (schedule.id.empty() || !trigger || !policy || m_schedules.size() >= kMaxSchedules)
 			{
 				m_schedules_unreadable = true;
@@ -195,11 +259,20 @@ namespace uam
 
 	nlohmann::json TimerService::ScheduleJson(const Schedule& schedule)
 	{
-		return {{"id", schedule.id}, {"name", schedule.name}, {"paused", schedule.paused}, {"trusted", schedule.trusted},
+		nlohmann::json json = {{"id", schedule.id}, {"name", schedule.name}, {"paused", schedule.paused}, {"trusted", schedule.trusted},
 		    {"trigger", scheduling::TriggerJson(schedule.trigger)}, {"missedPolicy", scheduling::MissedPolicyName(schedule.missed_policy)},
 		    {"request", schedule.request}, {"createdAt", schedule.created_at}, {"anchorMs", schedule.anchor_ms}, {"nextRunMs", schedule.next_run_ms},
 		    {"lastRunMs", schedule.last_run_ms}, {"lastResult", schedule.last_result}, {"lastError", schedule.last_error},
-		    {"lastChatId", schedule.last_chat_id}, {"lastSkipped", schedule.last_skipped}};
+		    {"lastChatId", schedule.last_chat_id}, {"lastSkipped", schedule.last_skipped},
+		    {"action", schedule.target_chat_id.empty() ? nlohmann::json{{"kind", "newChat"}} : nlohmann::json{{"kind", "existingChat"}, {"chatId", schedule.target_chat_id}}},
+		    {"recentDeliveries", schedule.recent_deliveries}, {"lastDeliveryMs", schedule.last_delivery_ms}, {"lastDeliveryStatus", schedule.last_delivery_status},
+		    {"lastDeliveryError", schedule.last_delivery_error}};
+		if (!schedule.unavailable_trigger.is_null())
+		{
+			json["trigger"] = schedule.unavailable_trigger;
+			json["unavailableReason"] = kUnavailableTriggerReason;
+		}
+		return json;
 	}
 
 	bool TimerService::SaveSchedules()
@@ -419,6 +492,26 @@ namespace uam
 		const std::optional<scheduling::MissedPolicy> policy = scheduling::ParseMissedPolicy(Field<std::string>(spec, "missedPolicy", "skip"));
 		if (!policy) return fail("Choose what happens to runs missed while UAM was closed.");
 		schedule.missed_policy = *policy;
+		const nlohmann::json action = spec.value("action", nlohmann::json{{"kind", "newChat"}});
+		const std::string action_kind = Field<std::string>(action, "kind", {});
+		if (action_kind == "existingChat")
+		{
+			// The target is chosen here, in Settings, and never taken from a request. Only the prompt is kept: the chat's
+			// own provider, workspace and permissions apply to what the schedule sends.
+#if UAM_ENABLE_WEBHOOKS
+			// Anyone who learns an unsigned webhook's address could otherwise put any prompt into a chosen, possibly
+			// full-auto, chat.
+			if (schedule.trigger.kind == scheduling::TriggerKind::Webhook && schedule.trigger.allow_unsigned)
+				return fail("An unsigned webhook cannot send to an existing chat; require a signature or start a new chat.");
+#endif
+			schedule.target_chat_id = Field<std::string>(action, "chatId", {});
+			if (std::string refusal = ExistingChatRefusal(ChatDomainService().FindChatById(app, schedule.target_chat_id)); !refusal.empty()) return fail(std::move(refusal));
+			const std::string prompt = uam::strings::Trim(Field<std::string>(spec.value("request", nlohmann::json::object()), "prompt", {}));
+			if (prompt.empty() || prompt.size() > kMaxPromptBytes || prompt.find('\0') != std::string::npos) return fail("Enter a prompt of up to 128 KiB.");
+			schedule.request = {{"prompt", prompt}};
+			return schedule;
+		}
+		if (action_kind != "newChat") return fail("Choose what each run does.");
 		schedule.request = RequestFields(spec.value("request", nlohmann::json::object()));
 		if (std::string refusal = AutomationApiService::ScheduledRequestRefusal(app, schedule.request); !refusal.empty()) return fail(std::move(refusal));
 		return schedule;
@@ -436,6 +529,16 @@ namespace uam
 		std::optional<Schedule> schedule = ScheduleFromSpec(app, spec, error_out);
 		if (!schedule) return std::nullopt;
 		schedule->id = RandomId("as_");
+		std::string secret;
+#if UAM_ENABLE_WEBHOOKS
+		// A signed webhook's secret goes to the keychain before the schedule exists, so a saved one can always be checked.
+		if (SignedWebhook(schedule->trigger))
+		{
+			secret = AutomationApiService::NewWebhookSecret();
+			if (!m_secrets.write(schedule->id, secret)) return fail(kNoKeychainError);
+			m_secret_cache[schedule->id] = secret;
+		}
+#endif
 		schedule->created_at = uam::time::TimestampNow();
 		schedule->paused = Field(spec, "paused", false);
 		schedule->anchor_ms = now_ms;
@@ -447,7 +550,12 @@ namespace uam
 			return fail("The schedule could not be saved. Try again.");
 		}
 		uam::diagnostics::Write("Timers: created automation schedule " + schedule->id + ".");
-		return ScheduleJson(*schedule);
+		nlohmann::json created = ScheduleJson(*schedule);
+		// The only time the secret leaves the keychain: Settings shows it once.
+#if UAM_ENABLE_WEBHOOKS
+		if (!secret.empty()) created["webhookSecret"] = secret;
+#endif
+		return created;
 	}
 
 	std::optional<nlohmann::json> TimerService::UpdateSchedule(const AppState& app, std::string_view id, const nlohmann::json& spec, std::int64_t now_ms, std::string* error_out)
@@ -462,15 +570,27 @@ namespace uam
 		if (existing == nullptr) return fail("That schedule no longer exists.");
 		std::optional<Schedule> edited = ScheduleFromSpec(app, spec, error_out);
 		if (!edited) return std::nullopt;
+		std::string secret;
+#if UAM_ENABLE_WEBHOOKS
+		// Becoming a signed webhook issues a secret; one that already was keeps its secret.
+		if (SignedWebhook(edited->trigger) && (!SignedWebhook(existing->trigger) || !existing->unavailable_trigger.is_null()))
+		{
+			secret = AutomationApiService::NewWebhookSecret();
+			if (!m_secrets.write(existing->id, secret)) return fail(kNoKeychainError);
+			m_secret_cache[existing->id] = secret;
+		}
+#endif
 		const Schedule before = *existing;
 		existing->name = edited->name;
 		existing->trusted = edited->trusted;
 		existing->trigger = edited->trigger;
 		existing->missed_policy = edited->missed_policy;
 		existing->request = edited->request;
+		existing->target_chat_id = edited->target_chat_id;
 		// A changed trigger starts its timing again from now, so an edit never runs it at once for times it missed. An edit
 		// that keeps the trigger keeps the schedule's timing, so saving a renamed or reworded schedule does not move it.
-		if (scheduling::TriggerJson(before.trigger) != scheduling::TriggerJson(existing->trigger))
+		existing->unavailable_trigger = nullptr;
+		if (!before.unavailable_trigger.is_null() || scheduling::TriggerJson(before.trigger) != scheduling::TriggerJson(existing->trigger))
 		{
 			existing->anchor_ms = now_ms;
 			existing->next_run_ms = scheduling::NextRunAfter(existing->trigger, now_ms, now_ms, m_clock);
@@ -480,7 +600,11 @@ namespace uam
 			*existing = before;
 			return fail("The schedule could not be saved. Try again.");
 		}
-		return ScheduleJson(*existing);
+		nlohmann::json updated = ScheduleJson(*existing);
+#if UAM_ENABLE_WEBHOOKS
+		if (!secret.empty()) updated["webhookSecret"] = secret;
+#endif
+		return updated;
 	}
 
 	std::optional<nlohmann::json> TimerService::SetSchedulePaused(std::string_view id, bool paused, std::int64_t now_ms, std::string* error_out)
@@ -493,6 +617,7 @@ namespace uam
 		if (m_schedules_unreadable) return fail("The automation schedule file could not be read, so the schedule was not changed.");
 		Schedule* schedule = FindSchedule(id);
 		if (schedule == nullptr) return fail("That schedule no longer exists.");
+		if (!paused && !schedule->unavailable_trigger.is_null()) return fail(kUnavailableTriggerReason);
 		const Schedule before = *schedule;
 		schedule->paused = paused;
 		// Resuming does not run the slots that passed while paused.
@@ -527,6 +652,11 @@ namespace uam
 			m_schedules.insert(m_schedules.begin() + position, removed);
 			return fail("The schedule could not be deleted and may still run. Try again.");
 		}
+#if UAM_ENABLE_WEBHOOKS
+		m_secret_cache.erase(removed.id);
+		m_webhook_runs.erase(removed.id);
+		m_webhook_signature_failures.erase(removed.id);
+#endif
 		uam::diagnostics::Write("Timers: deleted automation schedule " + std::string(id) + ".");
 		return true;
 	}
@@ -541,16 +671,51 @@ namespace uam
 		SaveSchedules();
 	}
 
-	void TimerService::RunSchedule(AppState& app, Schedule& schedule)
+	void TimerService::RecordRunFailure(Schedule& schedule, std::string error, const std::string& previous_error)
+	{
+		schedule.last_result = "failed";
+		schedule.last_error = uam::strings::SafeLine(error, 300, true);
+		// One notice per new reason, so a schedule that keeps failing the same way does not repeat it every run.
+		if (schedule.last_error == previous_error) return;
+		if (schedule.target_chat_id.empty()) Notify("Scheduled run did not start", "Schedule “" + schedule.name + "” did not start a chat: " + schedule.last_error, "warning");
+		else Notify("Scheduled message was not sent", "Schedule “" + schedule.name + "” did not send its message: " + schedule.last_error, "warning", schedule.target_chat_id);
+	}
+
+	void TimerService::SendToExistingChat(AppState& app, Schedule& schedule, const std::string& prompt)
 	{
 		const std::string previous_error = schedule.last_error;
-		const AutomationApiResponse response = m_creator(app, {.id = schedule.id, .name = schedule.name, .trusted = schedule.trusted}, schedule.request);
+		if (std::string refusal = ExistingChatRefusal(ChatDomainService().FindChatById(app, schedule.target_chat_id)); !refusal.empty())
+		{
+			uam::diagnostics::Write("Automation schedule: " + schedule.id + " could not send to chat " + schedule.target_chat_id + ".");
+			RecordRunFailure(schedule, std::move(refusal), previous_error);
+			return;
+		}
+		std::string error;
+		// The sender queues the message behind a turn that is still running, as a follow-up is.
+		if (!m_sender(app, schedule.target_chat_id, prompt, &error))
+		{
+			uam::diagnostics::Write("Automation schedule: " + schedule.id + " chat " + schedule.target_chat_id + " did not accept its message.");
+			RecordRunFailure(schedule, error.empty() ? "The chat did not accept the message." : error, previous_error);
+			return;
+		}
+		uam::diagnostics::Write("Automation schedule: " + schedule.id + " sent to chat " + schedule.target_chat_id + ".");
+		schedule.last_error.clear();
+		schedule.last_chat_id = schedule.target_chat_id;
+		schedule.last_result = "sent";
+	}
+
+	void TimerService::RunSchedule(AppState& app, Schedule& schedule, const nlohmann::json& request)
+	{
+		if (!schedule.target_chat_id.empty())
+		{
+			SendToExistingChat(app, schedule, request.value("prompt", std::string{}));
+			return;
+		}
+		const std::string previous_error = schedule.last_error;
+		const AutomationApiResponse response = m_creator(app, {.id = schedule.id, .name = schedule.name, .trusted = schedule.trusted}, request);
 		if (response.status != 200)
 		{
-			schedule.last_result = "failed";
-			schedule.last_error = uam::strings::SafeLine(response.body.value("error", std::string("The chat could not be created.")), 300, true);
-			// One notice per new reason, so a schedule that keeps failing the same way does not repeat it every run.
-			if (schedule.last_error != previous_error) Notify("Scheduled run did not start", "Schedule “" + schedule.name + "” did not start a chat: " + schedule.last_error, "warning");
+			RecordRunFailure(schedule, response.body.value("error", std::string("The chat could not be created.")), previous_error);
 			return;
 		}
 		schedule.last_error.clear();
@@ -570,6 +735,114 @@ namespace uam
 		schedule.last_result = "starting";
 		m_launcher(app, schedule.id, response.launch_chat_id);
 	}
+
+#if UAM_ENABLE_WEBHOOKS
+	std::optional<std::string> TimerService::WebhookSecret(const std::string& schedule_id)
+	{
+		if (const auto cached = m_secret_cache.find(schedule_id); cached != m_secret_cache.end()) return cached->second;
+		std::optional<std::string> secret = m_secrets.read(schedule_id);
+		if (secret && !secret->empty()) m_secret_cache[schedule_id] = *secret;
+		return secret;
+	}
+
+	AutomationApiResponse TimerService::DeliverWebhook(AppState& app, std::string_view schedule_id, const WebhookDelivery& delivery, std::int64_t now_ms)
+	{
+		const auto refuse = [](int status, std::string message) { return AutomationApiResponse{.status = status, .body = {{"error", std::move(message)}}}; };
+		if (m_schedules_unreadable) return refuse(503, "Automation schedules are unavailable.");
+		Schedule* schedule = FindSchedule(schedule_id);
+		// A timed schedule has no webhook, and is indistinguishable from a missing one.
+		if (schedule == nullptr || schedule->trigger.kind != scheduling::TriggerKind::Webhook) return refuse(404, "Unknown webhook.");
+		const std::string id = schedule->id;
+		const bool signed_webhook = !schedule->trigger.allow_unsigned;
+		const auto within_minute = [&](std::vector<std::int64_t>& times)
+		{
+			std::erase_if(times, [&](std::int64_t at) { return at <= now_ms - scheduling::kMinuteMs || at > now_ms; });
+			return times.size();
+		};
+		// The row keeps only the status and time of a request that was not authenticated, never its own detail.
+		bool authenticated = false;
+		const auto record = [&](AutomationApiResponse response)
+		{
+			Schedule* current = FindSchedule(id);
+			if (current == nullptr) return response;
+			// Logged when the outcome changes, so a sender retrying with a bad signature does not fill the log.
+			if (current->last_delivery_status != response.status)
+				uam::diagnostics::Write("Automation webhook: schedule " + id + " delivery status=" + std::to_string(response.status) + ".");
+			current->last_delivery_ms = now_ms;
+			current->last_delivery_status = response.status;
+			current->last_delivery_error = response.status == 200 || !authenticated ? std::string{} : uam::strings::SafeLine(response.body.value("error", std::string{}), 200, true);
+			return response;
+		};
+		// Cheap checks first: nothing below reads the keychain or computes a signature for a request that fails these.
+		if (delivery.body.size() > AutomationApiService::kMaxWebhookBodyBytes) return record(refuse(413, "Request exceeds 64 KiB."));
+		if (!ValidDeliveryId(delivery.delivery_id)) return record(refuse(400, "X-UAM-Delivery must be an ID of 1 to 128 printable characters."));
+		if (signed_webhook)
+		{
+			const std::string& stamp = delivery.timestamp;
+			if (stamp.empty() || stamp.size() > 12 || !std::ranges::all_of(stamp, [](unsigned char ch) { return ch >= '0' && ch <= '9'; }))
+				return record(refuse(400, "X-UAM-Timestamp must be the signing time in Unix seconds."));
+			const std::int64_t signed_ms = std::stoll(stamp) * 1000;
+			if (signed_ms < now_ms - kWebhookTimestampToleranceMs || signed_ms > now_ms + kWebhookTimestampToleranceMs)
+				return record(refuse(401, "X-UAM-Timestamp is more than 5 minutes from this computer's clock."));
+			std::string signature = delivery.signature;
+			std::ranges::transform(signature, signature.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+			if (signature.size() != kSignaturePrefix.size() + 64 || !signature.starts_with(kSignaturePrefix)) return record(refuse(401, "Invalid webhook signature."));
+			std::vector<std::int64_t>& failures = m_webhook_signature_failures[id];
+			if (within_minute(failures) >= kMaxWebhookSignatureFailuresPerMinute) return record(refuse(429, "Too many requests with an invalid signature; try again in a minute."));
+			const std::optional<std::string> secret = WebhookSecret(id);
+			if (!secret || secret->empty()) return record(refuse(503, "This webhook's signing secret is unavailable on this computer."));
+			const std::string mac = AutomationApiService::HmacSha256Hex(*secret, delivery.delivery_id + "." + stamp + "." + delivery.body);
+			if (mac.empty() || !AutomationApiService::ConstantTimeEquals(std::string(kSignaturePrefix) + mac, signature))
+			{
+				failures.push_back(now_ms);
+				return record(refuse(401, "Invalid webhook signature."));
+			}
+			authenticated = true;
+		}
+		if (schedule->paused) return record(refuse(409, "This webhook's schedule is paused."));
+		if (std::ranges::find(schedule->recent_deliveries, delivery.delivery_id) != schedule->recent_deliveries.end())
+			return record({.body = {{"status", "duplicate"}}});
+		std::vector<std::int64_t>& runs = m_webhook_runs[id];
+		if (within_minute(runs) >= kMaxWebhookRunsPerMinute) return record(refuse(429, "This webhook already ran 10 times in the last minute; try again shortly."));
+		std::string error;
+		const std::optional<std::string> prompt = AutomationApiService::FillWebhookPrompt(schedule->request.value("prompt", std::string{}), delivery.body, &error);
+		if (!prompt) return record(refuse(error.find("4 KiB") != std::string::npos ? 413 : 400, error));
+		// Only the prompt takes body values; the workspace, provider and target stay as saved in Settings.
+		nlohmann::json request = schedule->request;
+		request["prompt"] = *prompt;
+
+		const Schedule before = *schedule;
+		schedule->recent_deliveries.push_back(delivery.delivery_id);
+		if (schedule->recent_deliveries.size() > kMaxRememberedDeliveries)
+			schedule->recent_deliveries.erase(schedule->recent_deliveries.begin(), schedule->recent_deliveries.end() - static_cast<std::ptrdiff_t>(kMaxRememberedDeliveries));
+		schedule->last_run_ms = now_ms;
+		schedule->last_result = "starting";
+		schedule->last_chat_id.clear();
+		// The delivery is recorded before it runs, so a crash or a retried request can never run it twice.
+		if (!SaveSchedules())
+		{
+			*schedule = before;
+			return record(refuse(503, "The delivery could not be recorded, so it did not run."));
+		}
+		runs.push_back(now_ms);
+		RunSchedule(app, *schedule, request);
+		Schedule* ran = FindSchedule(id);
+		if (ran == nullptr) return refuse(500, "The schedule was removed during the run.");
+		AutomationApiResponse response;
+		if (ran->last_result == "failed")
+		{
+			// A refused run created or sent nothing, so the sender may retry it under the same delivery ID.
+			std::erase(ran->recent_deliveries, delivery.delivery_id);
+			response = refuse(409, ran->last_error);
+		}
+		else response = AutomationApiResponse{.body = {{"status", ran->last_result}, {"chatId", ran->last_chat_id}}};
+		authenticated = authenticated || !signed_webhook;
+		response = record(std::move(response));
+		SaveSchedules();
+		return response;
+	}
+
+#endif
 
 	bool TimerService::PollSchedules(AppState& app, std::int64_t now_ms)
 	{
@@ -598,6 +871,11 @@ namespace uam
 				}
 				if (waiting) schedule->last_result = "awaitingApproval";
 				else if (exists) schedule->last_result = "started";
+				else if (!schedule->target_chat_id.empty())
+				{
+					schedule->last_result = "failed";
+					schedule->last_error = "UAM stopped during this run, so its message may not have been sent.";
+				}
 				else
 				{
 					schedule->last_result = "failed";
@@ -612,7 +890,8 @@ namespace uam
 		for (std::size_t index = 0; index < m_schedules.size(); ++index)
 		{
 			Schedule& schedule = m_schedules[index];
-			if (schedule.paused) continue;
+			// A webhook runs only when its request arrives.
+			if (schedule.paused || schedule.trigger.kind == scheduling::TriggerKind::Webhook || !schedule.unavailable_trigger.is_null()) continue;
 			// The clock was set back (or a run happened while it was wrong): a next run more than one period away starts
 			// its timing again from now rather than leaving the schedule silent until the clock catches up.
 			const std::int64_t period_ms = schedule.trigger.kind == scheduling::TriggerKind::Interval
@@ -648,7 +927,7 @@ namespace uam
 			if (decision.skipped > 0 && !decision.run)
 				uam::diagnostics::Write("Timers: schedule " + schedule.id + " skipped " + std::to_string(decision.skipped) + " missed run(s).");
 			if (!decision.run) continue;
-			RunSchedule(app, m_schedules[index]);
+			RunSchedule(app, m_schedules[index], m_schedules[index].request);
 			SaveSchedules();
 		}
 		return changed;

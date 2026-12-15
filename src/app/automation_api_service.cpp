@@ -322,6 +322,114 @@ namespace uam
 		return path == kChatsPath || (path.starts_with(kChatsPath) && path.size() > kChatsPath.size() && path[kChatsPath.size()] == '/');
 	}
 
+#if UAM_ENABLE_WEBHOOKS
+	bool AutomationApiService::IsWebhookPath(std::string_view path)
+	{
+		return path.starts_with(kWebhookPathPrefix) && path.size() > kWebhookPathPrefix.size() && path.find('/', kWebhookPathPrefix.size()) == std::string_view::npos;
+	}
+
+	std::optional<AutomationApiResponse> AutomationApiService::WebhookTransportRefusal(std::string_view method, bool has_origin, std::optional<bool> client_launched_by_uam, std::size_t body_bytes)
+	{
+		// Unknown ownership fails closed here: a webhook can run a prompt, so "could not tell" is not "not UAM's".
+		if (client_launched_by_uam.value_or(true)) return Refuse(403, "Automation access refuses programs started by Universal Agent Manager, such as agents and terminals.");
+		if (method != "POST") return Refuse(405, "Webhooks accept POST only.");
+		if (has_origin) return Refuse(403, "Browser requests are not accepted.");
+		if (body_bytes > kMaxWebhookBodyBytes) return Refuse(413, "Request exceeds 64 KiB.");
+		return std::nullopt;
+	}
+
+	std::string AutomationApiService::HmacSha256Hex(std::string_view key, std::string_view message)
+	{
+		constexpr std::size_t kBlockBytes = 64;
+		const auto digest_bytes = [](std::string_view first, std::string_view second) -> std::optional<std::string>
+		{
+			platform::IncrementalSha256 hash;
+			if (!hash.Add(first) || !hash.Add(second)) return std::nullopt;
+			const std::string hex = hash.Finish();
+			if (hex.size() != 64) return std::nullopt;
+			std::string bytes;
+			for (std::size_t index = 0; index < hex.size(); index += 2) bytes.push_back(static_cast<char>(std::stoi(hex.substr(index, 2), nullptr, 16)));
+			return bytes;
+		};
+		// RFC 2104: a key longer than the block is replaced by its digest.
+		std::string block_key(key);
+		if (block_key.size() > kBlockBytes)
+		{
+			const std::optional<std::string> hashed = digest_bytes(key, {});
+			if (!hashed) return {};
+			block_key = *hashed;
+		}
+		block_key.resize(kBlockBytes, '\0');
+		std::string inner_pad(kBlockBytes, '\x36'), outer_pad(kBlockBytes, '\x5c');
+		for (std::size_t index = 0; index < kBlockBytes; ++index)
+		{
+			inner_pad[index] = static_cast<char>(inner_pad[index] ^ block_key[index]);
+			outer_pad[index] = static_cast<char>(outer_pad[index] ^ block_key[index]);
+		}
+		const std::optional<std::string> inner = digest_bytes(inner_pad, message);
+		if (!inner) return {};
+		platform::IncrementalSha256 outer;
+		if (!outer.Add(outer_pad) || !outer.Add(*inner)) return {};
+		return outer.Finish();
+	}
+
+	std::string AutomationApiService::NewWebhookSecret()
+	{
+		return "uamwh_" + RandomHex(8);
+	}
+
+	std::optional<std::string> AutomationApiService::FillWebhookPrompt(std::string_view prompt, std::string_view body, std::string* error_out)
+	{
+		const auto fail = [&](std::string message) -> std::optional<std::string>
+		{
+			if (error_out != nullptr) *error_out = std::move(message);
+			return std::nullopt;
+		};
+		constexpr std::string_view kOpen = "{{body.";
+		if (prompt.find(kOpen) == std::string_view::npos) return std::string(prompt);
+		const nlohmann::json root = nlohmann::json::parse(body, nullptr, false);
+		if (root.is_discarded() || !root.is_structured()) return fail("The webhook body must be JSON to fill this schedule's prompt.");
+		std::string filled;
+		std::size_t inserted = 0, position = 0;
+		while (true)
+		{
+			const std::size_t start = prompt.find(kOpen, position);
+			const std::size_t end = start == std::string_view::npos ? start : prompt.find("}}", start + kOpen.size());
+			if (start == std::string_view::npos || end == std::string_view::npos) break;
+			const std::string_view path = prompt.substr(start + kOpen.size(), end - start - kOpen.size());
+			// Only a plain dotted path is a placeholder; anything else stays as written.
+			const bool plain = !path.empty() && std::ranges::all_of(path, [](unsigned char ch) { return std::isalnum(ch) != 0 || ch == '_' || ch == '-' || ch == '.'; });
+			filled.append(prompt.substr(position, start - position));
+			position = end + 2;
+			if (!plain)
+			{
+				filled.append(prompt.substr(start, position - start));
+				continue;
+			}
+			const nlohmann::json* value = &root;
+			for (std::size_t from = 0; value != nullptr && from <= path.size();)
+			{
+				const std::size_t dot = std::min(path.find('.', from), path.size());
+				const std::string segment(path.substr(from, dot - from));
+				from = dot + 1;
+				if (value->is_object() && value->contains(segment)) value = &(*value)[segment];
+				else if (value->is_array() && !segment.empty() && std::ranges::all_of(segment, [](unsigned char ch) { return std::isdigit(ch) != 0; }) && segment.size() < 9 && std::stoul(segment) < value->size())
+					value = &(*value)[std::stoul(segment)];
+				else value = nullptr;
+			}
+			// Only string values are inserted: numbers, objects and arrays could carry structure the prompt did not ask for.
+			if (value == nullptr || !value->is_string()) continue;
+			const std::string& text = value->get_ref<const std::string&>();
+			inserted += text.size();
+			if (inserted > kMaxWebhookInsertBytes) return fail("Values inserted from the webhook body exceed 4 KiB.");
+			filled.append(text);
+		}
+		filled.append(prompt.substr(std::min(position, prompt.size())));
+		return filled;
+	}
+
+#endif
+
 	bool AutomationApiService::ConstantTimeEquals(std::string_view left, std::string_view right)
 	{
 		if (left.size() != right.size()) return false;

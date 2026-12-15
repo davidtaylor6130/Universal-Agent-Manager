@@ -114,7 +114,7 @@ export function AutomationSettings() {
         </div>} />)}
     </SettingsSection>
 
-    <AutomationSchedules />
+    <AutomationSchedules endpointOrigin={endpoint ? new URL(endpoint).origin : ''} />
 
     <Presence open={editing}>
       <Overlay open zIndex={60} onBackdropMouseDown={secret ? undefined : close}>

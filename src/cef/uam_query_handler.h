@@ -345,6 +345,9 @@ class UamQueryHandler : public CefMessageRouterBrowserSide::Handler
 	/// Lets the timer service start a trusted schedule run's chat; registered when the window opens, whatever Phone access is.
 	void RegisterAutomationScheduleLauncher(CefRefPtr<CefBrowser> browser);
 	void HandleAutomationHttpRequest(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb);
+#if UAM_ENABLE_WEBHOOKS
+	void HandleAutomationWebhookRequest(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb);
+#endif
 	void HandleApproveAutomationChat(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb);
 	void HandleGetAutomationTokens(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb);
 	void HandleCreateAutomationToken(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb);
