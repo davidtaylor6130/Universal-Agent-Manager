@@ -4,12 +4,15 @@ import { ChevronRight, Folder, FolderOpen } from 'lucide-react'
 import { Tooltip } from '../ui'
 import type { VcsChangedFile } from '../../store/useAppStore'
 import { buildChangedFilesTree, defaultExpandedFolderKeys, type ChangedTreeNode } from './changedFilesTreeModel'
+import { MERGE_TRACKING_DESCRIPTION, MERGE_TRACKING_LABEL, MERGE_TRACKING_NAME, MERGE_TRACKING_PROPERTY, MergeTrackingMark } from '../shared/svnMergeTracking'
 import './ChangedFilesTree.css'
 
 interface ChangedFilesTreeProps {
   files: VcsChangedFile[]
   selectedPath?: string | null
   onOpenFile: (file: VcsChangedFile) => void
+  /** Path of the row that is an uncommitted SVN merge's svn:mergeinfo change (the root, `.`), shown as merge tracking. */
+  mergeTrackingPath?: string
 }
 
 interface VisibleRow {
@@ -46,7 +49,7 @@ function flatten(nodes: ChangedTreeNode<VcsChangedFile>[], isExpanded: (node: Ch
 }
 
 /** Collapsible directory browser for the turn's changed files. Arrow keys move, Left/Right fold, Enter opens. */
-export function ChangedFilesTree({ files, selectedPath, onOpenFile }: ChangedFilesTreeProps) {
+export function ChangedFilesTree({ files, selectedPath, onOpenFile, mergeTrackingPath }: ChangedFilesTreeProps) {
   const tree = useMemo(() => buildChangedFilesTree(files), [files])
   const defaultOpen = useMemo(() => defaultExpandedFolderKeys(tree, files.length), [tree, files.length])
   // Only user toggles are stored; everything else follows the default for the current file count.
@@ -111,8 +114,11 @@ export function ChangedFilesTree({ files, selectedPath, onOpenFile }: ChangedFil
         const selected = node.kind === 'file' && node.path === selectedPath
         const status = node.kind === 'file' ? (node.file.status.trim().charAt(0) || 'M').toUpperCase() : ''
         const descriptionId = `${idPrefix}-${rowIndex}`
+        const mergeTracking = node.kind === 'file' && mergeTrackingPath !== undefined && node.path === mergeTrackingPath
         // The letter and counts are visual; the row's description carries them in words.
-        const counts = node.kind === 'folder' ? (
+        const counts = mergeTracking ? (
+          <span className="uam-tree-counts" aria-hidden style={{ color: 'var(--text-3)' }}>{MERGE_TRACKING_PROPERTY}</span>
+        ) : node.kind === 'folder' ? (
           <span className="uam-tree-counts" aria-hidden><span style={{ color: 'var(--success)' }}>+{node.additions}</span><span style={{ color: 'var(--error)' }}>-{node.deletions}</span></span>
         ) : node.file.binary ? (
           <span className="uam-tree-counts" aria-hidden style={{ color: 'var(--text-3)' }}>BIN</span>
@@ -131,7 +137,7 @@ export function ChangedFilesTree({ files, selectedPath, onOpenFile }: ChangedFil
             aria-level={node.depth + 1}
             aria-expanded={node.kind === 'folder' ? row.expanded : undefined}
             aria-selected={node.kind === 'file' ? selected : undefined}
-            aria-label={node.kind === 'file' ? `Review changes to ${node.path}` : node.name}
+            aria-label={mergeTracking ? MERGE_TRACKING_LABEL : node.kind === 'file' ? `Review changes to ${node.path}` : node.name}
             aria-describedby={descriptionId}
             className="uam-tree-row uam-choice-button"
             style={{ paddingLeft: node.depth * 12 + 8 }}
@@ -146,12 +152,12 @@ export function ChangedFilesTree({ files, selectedPath, onOpenFile }: ChangedFil
               </>
             ) : (
               <>
-                <span className="uam-tree-status" aria-hidden style={{ color: STATUS_TONE[status] ?? 'var(--text-3)' }}>{status}</span>
-                <span className="uam-tree-name">{node.name}</span>
+                <span className="uam-tree-status" aria-hidden style={{ color: STATUS_TONE[status] ?? 'var(--text-3)' }}>{mergeTracking ? <MergeTrackingMark /> : status}</span>
+                <span className="uam-tree-name">{mergeTracking ? MERGE_TRACKING_NAME : node.name}</span>
               </>
             )}
             {counts}
-            <span id={descriptionId} hidden>{changedRowDescription(node)}</span>
+            <span id={descriptionId} hidden>{mergeTracking ? MERGE_TRACKING_DESCRIPTION : changedRowDescription(node)}</span>
           </div>
           </Tooltip>
         )

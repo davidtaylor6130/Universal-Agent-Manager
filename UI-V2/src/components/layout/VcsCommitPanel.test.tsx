@@ -570,6 +570,14 @@ describe('SVN merge review fixes', () => {
     const dialog = document.querySelector('[role="alertdialog"]')!
     expect(dialog.textContent).toContain('Nothing can be merged now')
     expect(dialog.textContent).toContain('Catch /branches/a-very-long-feature-name up from /trunk first')
+    // The reason already names the branch, so it is not repeated as a prefix; title and reason share the Notice's one line.
+    expect(dialog.textContent?.split('/branches/a-very-long-feature-name').length).toBe(2)
+    const notice = [...dialog.querySelectorAll<HTMLElement>('.whitespace-nowrap')].find((span) => span.textContent === '/branches/a-very-long-feature-name')
+    expect(notice).toBeDefined()
+    // The reason follows the title inline, as in the refusal Notice, rather than starting a new block line.
+    expect([...dialog.querySelectorAll<HTMLElement>('.block')].some((block) => block.textContent?.startsWith('Catch /branches'))).toBe(false)
+    const title = [...dialog.querySelectorAll<HTMLElement>('.font-semibold')].find((element) => element.textContent === 'Nothing can be merged now')!
+    expect(title.parentElement?.textContent).toContain('Nothing can be merged now Catch /branches/a-very-long-feature-name up')
     await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Merge from"]')!.click())
     expect(document.querySelector('[role="option"]')!.textContent).toContain('(2\u00a0revisions)')
   })
@@ -580,7 +588,9 @@ describe('SVN merge review fixes', () => {
     await act(async () => root.render(<VcsCommitPanel />))
     await act(async () => button('Merge')!.click())
     const dialog = document.querySelector('[role="alertdialog"]')!
-    expect(dialog.textContent).toContain("Can't merge into ^/branches/feature")
+    // Every merge dialog title uses the repository-path form (/branches/feature), not svn's ^/ form.
+    expect(dialog.textContent).toContain("Can't merge into /branches/feature")
+    expect(dialog.textContent).not.toContain('^/branches/feature')
     expect(dialog.textContent).toContain('Part of this working copy is switched to another path.')
     expect(dialog.querySelector('[aria-label="Merge from"]')).toBeNull()
     const buttons = [...dialog.querySelectorAll<HTMLButtonElement>('button')].map((candidate) => visibleText(candidate))
@@ -605,7 +615,12 @@ describe('SVN merge review fixes', () => {
     await act(async () => root.render(<VcsCommitPanel />))
     const row = host.querySelector<HTMLElement>('[data-vcs-row="."]')!
     expect(row.getAttribute('aria-label')).toBe('Review the merge-tracking property change (svn:mergeinfo) on the working copy root')
-    expect(row.textContent).toContain('svn:mergeinfo, the merge tracking')
+    // A short name that fits narrow panels, the property in place of a path, and a merge mark instead of the content letter M.
+    expect(row.querySelector('.uam-rv-file__name')?.textContent).toBe('Merge tracking')
+    expect(row.querySelector('.uam-rv-file__dir')?.textContent).toBe('svn:mergeinfo')
+    expect(row.hasAttribute('data-merge-tracking')).toBe(true)
+    expect(row.querySelector('.uam-rv-file__status [data-merge-tracking-mark]')).not.toBeNull()
+    expect(row.querySelector('.uam-rv-file__status')?.textContent).toBe('')
     expect(row.textContent).toContain('property')
     expect(row.textContent).not.toContain('+0')
     const update = button('Update')!
@@ -824,4 +839,21 @@ describe('SVN through Git', () => {
     expect(dialog()).toBeNull()
     expect(host.querySelector('[role="status"]')!.textContent).toContain('SVN has newer revisions. Pull first.')
   })
+})
+
+it('names a source without the path in its reason once, as a prefix', async () => {
+  const host2 = document.createElement('div')
+  document.body.appendChild(host2)
+  const root2 = createRoot(host2)
+  useAppStore.setState({
+    sessions: [{ id: 'chat-a', name: 'A', viewMode: 'chat', folderId: null, workspaceDirectory: '/tmp/a', createdAt: new Date(), updatedAt: new Date() }],
+    activeSessionId: 'chat-a', svnEnabled: true,
+    getVcsCommitStatus: vi.fn(async () => ({ available: true, vcsTypes: ['svn'], activeVcsType: 'svn', workspaceDirectory: '/tmp/a', branchOrRevision: '5', capabilities: ['merge'], changedFiles: [], lineStatsReady: true, warning: '', error: '' })) as never,
+    mergeVcsBranch: vi.fn(async () => ({ ok: true, conflicts: false, conflictedFiles: [], revision: '', output: '', error: '', target: '/trunk', sources: [{ path: '/branches/x', reintegrate: true, eligible: 1, blocked: "SVN's merge tracking could not be read here." }] })) as never,
+  })
+  await act(async () => root2.render(<VcsCommitPanel />))
+  await act(async () => [...host2.querySelectorAll<HTMLButtonElement>('button')].find((candidate) => visibleText(candidate) === 'Merge')!.click())
+  expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain("/branches/x: SVN's merge tracking could not be read here.")
+  act(() => root2.unmount())
+  host2.remove()
 })

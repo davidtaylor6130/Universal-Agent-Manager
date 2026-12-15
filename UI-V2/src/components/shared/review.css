@@ -282,6 +282,9 @@
 .uam-rv-file__open[data-conflict] { grid-template-columns: auto minmax(0, 1fr) 140px 14px; }
 [data-has-conflicts] .uam-rv-file__open { grid-template-columns: 64px minmax(0, 1fr) 140px 14px; }
 [data-has-conflicts] .uam-rv-file__status { justify-self: start; }
+/* The merge-tracking row shows a short word, not line counts, so its path cell takes the stat column's spare width. */
+.uam-rv-file__open[data-merge-tracking] { grid-template-columns: 24px minmax(0, 1fr) auto 14px; }
+[data-has-conflicts] .uam-rv-file__open[data-merge-tracking] { grid-template-columns: 64px minmax(0, 1fr) auto 14px; }
 .uam-rv-file__status[data-conflict] {
   width: auto;
   padding: 0 var(--sp-1);

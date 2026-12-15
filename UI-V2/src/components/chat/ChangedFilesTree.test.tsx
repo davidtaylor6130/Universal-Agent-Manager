@@ -64,3 +64,23 @@ it('tells screen readers each change type and its line counts instead of hiding 
   act(() => root.unmount())
   host.remove()
 })
+
+it('shows an uncommitted SVN merge root row as merge tracking, as the commit panel does', async () => {
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  const files = [file('.', ' M'), file('a.txt')]
+  files[0] = { ...files[0], additions: 0, deletions: 0 }
+  await act(async () => root.render(<ChangedFilesTree files={files} onOpenFile={vi.fn()} mergeTrackingPath="." />))
+  const row = host.querySelector<HTMLElement>('[aria-label="Review the merge-tracking property change (svn:mergeinfo) on the working copy root"]')!
+  expect(row).not.toBeNull()
+  expect(row.querySelector('.uam-tree-name')?.textContent).toBe('Merge tracking')
+  expect(row.querySelector('.uam-tree-status [data-merge-tracking-mark]')).not.toBeNull()
+  expect(row.querySelector('.uam-tree-counts')?.textContent).toBe('svn:mergeinfo')
+  expect(document.getElementById(row.getAttribute('aria-describedby')!)?.textContent).toContain('Merge-tracking property change')
+  // Without a pending merge the same row stays an ordinary change.
+  await act(async () => root.render(<ChangedFilesTree files={files} onOpenFile={vi.fn()} />))
+  expect(host.querySelector('[aria-label="Review changes to ."] .uam-tree-status')?.textContent).toBe('M')
+  act(() => root.unmount())
+  host.remove()
+})
