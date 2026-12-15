@@ -484,7 +484,7 @@ describe('SVN merge', () => {
     let merged = false
     const merge = vi.fn(async (_id: string, _type: string, request: Record<string, unknown>) => {
       if (request.sources) return { ...ok, target: '/branches/feature', sources: [{ path: '/trunk', reintegrate: false, eligible: 3, blocked: '' }, { path: '/branches/other', reintegrate: true, eligible: 1, blocked: 'Catch /branches/other up from /trunk first.' }] }
-      if (request.preview) return { ...ok, revision: '42', previewed: [{ action: 'U', path: 'a.txt' }, { action: 'A', path: 'n.txt' }] }
+      if (request.preview) return { ...ok, revision: '42', previewed: [{ action: 'U', path: 'a.txt' }, { action: 'A', path: 'n.txt' }, { action: ' U', path: '.' }] }
       if (request.commit) { merged = false; return { ...ok, revision: '43' } }
       merged = true
       return { ...ok, revision: '42', added: ['n.txt'], output: "--- Merging r3 through r5 into '.':\nU    a.txt\n--- Merging r7 into '.':\nA    n.txt" }
@@ -505,7 +505,10 @@ describe('SVN merge', () => {
     await act(async () => [...document.querySelectorAll<HTMLElement>('[role="option"]')].find((option) => option.textContent?.includes('Catch up from /trunk'))!.click())
     await act(async () => dialogButton('Preview')!.click())
     expect(merge).toHaveBeenCalledWith('chat-a', 'svn', { branch: '/trunk', preview: true })
-    expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain('Preview at r42: 2 paths')
+    expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain('Preview at r42: 3 paths')
+    // svn's property column survives (` U`), and the root row says it is the merge tracking.
+    const rootRow = [...document.querySelectorAll<HTMLElement>('[role="alertdialog"] .whitespace-pre')].map((cell) => cell.parentElement!.textContent)
+    expect(rootRow).toContain(' U . (svn:mergeinfo)')
     await act(async () => dialogButton('Merge')!.click())
     expect(merge).toHaveBeenCalledWith('chat-a', 'svn', { branch: '/trunk', revision: '42' })
     expect(host.querySelector('[role="status"]')?.textContent).toContain('nothing has reached the server yet')
@@ -546,5 +549,67 @@ describe('svnMergedRange', () => {
     expect(svnMergedRange("--- Merging r3 through r5 into '.':\nU    a.txt")).toBe('r3:r5')
     expect(svnMergedRange("--- Merging r9 into '.':")).toBe('r9')
     expect(svnMergedRange("--- Merging differences between repository URLs into '.':")).toBe('')
+  })
+})
+
+describe('SVN merge review fixes', () => {
+  const svnStatus = (changedFiles: { path: string; status: string }[], mergeInProgress = false, branchOrRevision = '5') => ({
+    available: true, vcsTypes: ['svn'], activeVcsType: 'svn', workspaceDirectory: '/tmp/a', branchOrRevision, svnLocation: '^/branches/feature', capabilities: ['status', 'commit', 'update', 'resolve', 'merge'], mergeInProgress,
+    changedFiles: changedFiles.map((file) => ({ ...file, staged: false, additions: 0, deletions: 0, binary: false })),
+    lineStatsReady: true, warning: '', error: '',
+  })
+  const button = (name: string) => [...host.querySelectorAll<HTMLButtonElement>('button')].find((candidate) => visibleText(candidate) === name)
+  const reason = (element: HTMLElement) => document.getElementById(element.getAttribute('aria-describedby') ?? '')?.textContent
+  const ok = { ok: true, conflicts: false, conflictedFiles: [], revision: '', output: '', error: '' }
+
+  it('shows every blocking reason without opening the picker, and keeps each count together', async () => {
+    const merge = vi.fn(async () => ({ ...ok, target: '/trunk', sources: [{ path: '/branches/a-very-long-feature-name', reintegrate: true, eligible: 2, blocked: 'Catch /branches/a-very-long-feature-name up from /trunk first: it has 1 revision left to merge.' }] }))
+    useAppStore.setState({ getVcsCommitStatus: vi.fn(async () => svnStatus([])) as never, mergeVcsBranch: merge as never })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await act(async () => button('Merge')!.click())
+    const dialog = document.querySelector('[role="alertdialog"]')!
+    expect(dialog.textContent).toContain('Nothing can be merged now')
+    expect(dialog.textContent).toContain('Catch /branches/a-very-long-feature-name up from /trunk first')
+    await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Merge from"]')!.click())
+    expect(document.querySelector('[role="option"]')!.textContent).toContain('(2\u00a0revisions)')
+  })
+
+  it('shows only the refusal, with the path in the title and a Close button, when native refuses on open', async () => {
+    const merge = vi.fn(async () => ({ ...ok, ok: false, error: 'Part of this working copy is switched to another path. Switch it back before merging.' }))
+    useAppStore.setState({ getVcsCommitStatus: vi.fn(async () => svnStatus([])) as never, mergeVcsBranch: merge as never })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await act(async () => button('Merge')!.click())
+    const dialog = document.querySelector('[role="alertdialog"]')!
+    expect(dialog.textContent).toContain("Can't merge into ^/branches/feature")
+    expect(dialog.textContent).toContain('Part of this working copy is switched to another path.')
+    expect(dialog.querySelector('[aria-label="Merge from"]')).toBeNull()
+    const buttons = [...dialog.querySelectorAll<HTMLButtonElement>('button')].map((candidate) => visibleText(candidate))
+    expect(buttons).toEqual(['Close'])
+    await act(async () => [...dialog.querySelectorAll<HTMLButtonElement>('button')][0].click())
+    expect(document.querySelector('[role="alertdialog"]')).toBeNull()
+  })
+
+  it.each([
+    ['mixed revisions', svnStatus([], false, '4818:4821'), 'This working copy has items at different revisions (r4818:4821). Update it, then merge.'],
+    ['local changes', svnStatus([{ path: 'a.txt', status: 'M' }]), 'Commit or revert the local changes before merging.'],
+  ])('disables Merge up front for %s with the SVN reason', async (_case, status, expected) => {
+    useAppStore.setState({ getVcsCommitStatus: vi.fn(async () => status) as never })
+    await act(async () => root.render(<VcsCommitPanel />))
+    const merge = button('Merge')!
+    expect(merge.getAttribute('aria-disabled')).toBe('true')
+    expect(reason(merge)).toBe(expected)
+  })
+
+  it('labels the root merge-tracking row and disables Update while the merge is uncommitted', async () => {
+    useAppStore.setState({ getVcsCommitStatus: vi.fn(async () => svnStatus([{ path: '.', status: ' M' }, { path: 'a.txt', status: 'M' }], true)) as never })
+    await act(async () => root.render(<VcsCommitPanel />))
+    const row = host.querySelector<HTMLElement>('[data-vcs-row="."]')!
+    expect(row.getAttribute('aria-label')).toBe('Review the merge-tracking property change (svn:mergeinfo) on the working copy root')
+    expect(row.textContent).toContain('svn:mergeinfo, the merge tracking')
+    expect(row.textContent).toContain('property')
+    expect(row.textContent).not.toContain('+0')
+    const update = button('Update')!
+    expect(update.getAttribute('aria-disabled')).toBe('true')
+    expect(reason(update)).toBe('Commit or abort the merge before updating.')
   })
 })

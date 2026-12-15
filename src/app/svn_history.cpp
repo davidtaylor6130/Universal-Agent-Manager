@@ -427,6 +427,20 @@ namespace uam::svn_history
 		return warnings;
 	}
 
+	namespace
+	{
+		/// An uncommitted merge on the working copy's root: its svn:mergeinfo changed and is not committed yet. Reads only the root.
+		bool RootMergeUncommitted(const VcsCommandRunner& svn)
+		{
+			const ProcessExecutionResult root = svn({"status", "--depth", "empty", "--non-interactive", "--", "."}, kReadTimeoutMs);
+			if (!Succeeded(root)) return false;
+			const std::vector<VcsChangedFile> rows = ParseSvnStatusOutput(root.output);
+			if (std::ranges::none_of(rows, [](const VcsChangedFile& file) { return file.path == "." && file.status.size() > 1 && file.status[1] == 'M'; })) return false;
+			const ProcessExecutionResult diff = svn({"diff", "--internal-diff", "--properties-only", "--depth", "empty", "--non-interactive", "--", "."}, kReadTimeoutMs);
+			return Succeeded(diff) && diff.output.find("svn:mergeinfo") != std::string::npos;
+		}
+	} // namespace
+
 	VcsUpdateResult Update(const VcsCommandRunner& svn)
 	{
 		VcsUpdateResult update;
@@ -437,6 +451,8 @@ namespace uam::svn_history
 			update.error = kind.canceled ? "Canceled." : NotVersioned(kind) ? std::string(kNotVersionedFolder) : Failure(kind, "SVN could not read this working copy.", "info");
 			return update;
 		}
+		// Updating mid-merge would mix new revisions into the merge's uncommitted merge tracking.
+		if (RootMergeUncommitted(svn)) { update.error = std::string(kUpdateDuringMerge); return update; }
 		const ProcessExecutionResult result = svn({"update", "--non-interactive", "--accept", "postpone", "--", "."}, kUpdateTimeoutMs);
 		update.output = uam::strings::Trim(result.output);
 		if (!UpdateFinished(result))

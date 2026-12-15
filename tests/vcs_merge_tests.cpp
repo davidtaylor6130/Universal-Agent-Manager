@@ -392,6 +392,10 @@ UAM_TEST(SvnMergeFromTrunkRecordsMergeinfo)
 	UAM_ASSERT_EQ(FileText(fixture.branch / "a.txt"), std::string("trunk\n"));
 	const uam::VcsCommitStatus status = uam::VcsCommitService().Status(fixture.app, fixture.chat, uam::VcsType::Svn);
 	UAM_ASSERT(status.merge_in_progress);
+	// Updating mid-merge would mix revisions into the uncommitted merge tracking, so Update is refused until it is committed or aborted.
+	const uam::VcsUpdateResult update = uam::VcsCommitService().Update(fixture.app, fixture.chat, uam::VcsType::Svn);
+	UAM_ASSERT(!update.ok);
+	UAM_ASSERT_EQ(update.error, std::string("Commit or abort the merge before updating."));
 
 	// Nothing reached the repository until Commit merge, which commits the whole working copy.
 	UAM_ASSERT(!fixture.Run(Kind::Commit, {}, {}, {}, "  ").ok);
