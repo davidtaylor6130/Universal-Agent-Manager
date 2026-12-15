@@ -464,6 +464,11 @@ endif()
 if(UAM_ENABLE_RUNTIME_CUSTOM_ACP)
   list(APPEND UAM_FEATURE_APP_SOURCES src/cef/custom_acp_handlers.cpp)
 endif()
+if(UAM_ENABLE_VCS_ADAPTERS)
+  # Opt-in external VCS adapters (#522); core tests compile the registry themselves when this is off.
+  list(APPEND UAM_PROVIDER_SOURCES src/app/vcs_adapter_registry.cpp)
+  list(APPEND UAM_FEATURE_APP_SOURCES src/cef/vcs_adapter_handlers.cpp)
+endif()
 
 # ---------------------------------------------------------------------------
 # Platform sources
@@ -1939,6 +1944,8 @@ if(UAM_BUILD_TESTS)
     tests/chat_title_tests.cpp
     tests/vcs_provider_tests.cpp
     tests/vcs_settings_tests.cpp
+    tests/vcs_adapter_registry_tests.cpp
+    src/app/vcs_adapter_registry.cpp
     tests/chat_snooze_tests.cpp
     tests/workspace_file_preview_tests.cpp
     tests/workspace_lease_tests.cpp

@@ -37,6 +37,8 @@ FLAGS = {
     'SSH': ('UAM_ENABLE_SSH', [r'\bssh\b', r'remote[ _-]?host', r'uam-runner', r'execution[ _-]?routing']),
     'COMPUTER_USE': ('UAM_ENABLE_COMPUTER_USE', [r'computer[ _-]?use', r'softwarecursor']),
     'MOBILE_COMPANION': ('UAM_ENABLE_MOBILE_COMPANION', [r'companion', r'phone access']),
+    # Opt-in (off by default), so every default build is checked for it.
+    'VCS_ADAPTERS': ('UAM_ENABLE_VCS_ADAPTERS', [r'vcs[ _-]?adapters?']),
 }
 OPTION_TO_FLAG = {option: name for name, (option, _) in FLAGS.items()}
 FALSE_VALUES = {'0', 'OFF', 'NO', 'FALSE', 'N', 'IGNORE', 'NOTFOUND', ''}
