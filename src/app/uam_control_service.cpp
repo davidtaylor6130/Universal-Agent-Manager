@@ -6,6 +6,7 @@
 #include <mutex>
 #include "app/uam_control_service.h"
 #include "app/uam_control_chat_messages.h"
+#include "app/uam_control_svn_mirror.h"
 
 #include "app/pr_watch_service.h"
 #include "app/timer_service.h"
@@ -426,13 +427,13 @@ namespace uam
 		bool IsCardMethod(std::string_view method)
 		{
 			return method == "user_question" || method == "goal_create" || method == "chat_create" || method == "computer_use_request" || method == "secret_request" ||
-			    uam_control_chat_messages::IsCrossChatMethod(method);
+			    uam_control_chat_messages::IsCrossChatMethod(method) || uam_control_svn_mirror::NeedsCard(method);
 		}
 
 		/// Read-only tools whose work (a git or svn command, memory files) runs off the app thread.
 		bool IsBackgroundReadMethod(std::string_view method)
 		{
-			return method == "worktree_status" || method == "memory_search";
+			return method == "worktree_status" || method == "memory_search" || method == "svn_publish_preview";
 		}
 
 		/// <summary>Tools marked with the standard MCP readOnlyHint: they change no workspace, chat, run or goal state
@@ -486,6 +487,7 @@ namespace uam
 			if (method == "chat_create")
 				return HasOnlyStringArguments(arguments, {"task"}, {"providerId", "modelId", "title"});
 			if (uam_control_chat_messages::IsCrossChatMethod(method)) return uam_control_chat_messages::ValidArguments(method, arguments);
+			if (uam_control_svn_mirror::IsSvnMirrorMethod(method)) return uam_control_svn_mirror::ValidArguments(method, arguments);
 			if (method == "pr_watch" || method == "pr_unwatch")
 			{
 				// Either {url} or {repository, number}; the reference itself is parsed by the tool.
@@ -870,7 +872,8 @@ namespace uam
 
 		bool HasGenericToolApproval(const UamControlCapability::PendingApproval& pending)
 		{
-			return pending.rule_hold || pending.method == "agent_cancel" || uam_control_chat_messages::IsCrossChatMethod(pending.method);
+			return pending.rule_hold || pending.method == "agent_cancel" || uam_control_chat_messages::IsCrossChatMethod(pending.method) ||
+			    uam_control_svn_mirror::NeedsCard(pending.method);
 		}
 
 		std::string_view ApprovalChatId(const UamControlCapability& capability)
@@ -1400,6 +1403,32 @@ namespace uam
 			return {.ok = true};
 		}
 
+		/// <summary>Whether an agent's svn_pull or svn_publish waits for the person's card: below YOLO, unless the hidden
+		/// remote-commit setting is on (David, 2026-11-23 and 2026-12-01).</summary>
+		bool SvnMirrorCardRequired(const AppState& app, const ChatSession& chat)
+		{
+			return !app.settings.permission_remote_commits_without_approval &&
+			    uam::command_safety::ParseTier(chat.command_safety_tier) != uam::command_safety::Tier::Yolo;
+		}
+
+		/// <summary>svn_publish_preview, svn_pull and svn_publish (#521): SVN and Git work for the calling chat's mirror on
+		/// the worker. A pull or publish reaches this only after the person's Allow, or directly in YOLO.</summary>
+		ToolResult SvnMirrorWork(const AppState& app, const ChatSession& chat, std::string_view method, const nlohmann::json& arguments, BackgroundReadWork& work)
+		{
+			if (!uam::paths::IsControllerLocalWorkspace(chat)) return {.error = "SVN through Git works for local workspaces only."};
+			uam_control_svn_mirror::Work job = uam_control_svn_mirror::MakeWork(method, app.data_root, chat, arguments,
+			    uam_control_svn_mirror::NeedsCard(method) && SvnMirrorCardRequired(app, chat));
+			work = [job = std::move(job)](UamControlBackgroundRead& read)
+			{
+				uam_control_svn_mirror::WorkResult done = job(read.stop.get_token());
+				read.ok = done.ok;
+				read.result = ValidUtf8Json(std::move(done.result));
+				read.error = std::move(done.error);
+				read.reason = std::move(done.reason);
+			};
+			return {.ok = true};
+		}
+
 		/// <summary>Starts a read-only tool's work on a detached worker. FinishBackgroundReads writes the reply once the
 		/// work is done, through the same audited path as the other read-only tools.</summary>
 		ToolResult StartBackgroundRead(AppState& app, UamControlCapability& capability, const std::string& request_id,
@@ -1414,6 +1443,7 @@ namespace uam
 			BackgroundReadWork work;
 			ToolResult prepared = method == "worktree_status" ? WorktreeStatusWork(app, *chat, work)
 			                    : method == "memory_search"   ? MemorySearchWork(app, *chat, arguments, work)
+			                    : uam_control_svn_mirror::IsSvnMirrorMethod(method) ? SvnMirrorWork(app, *chat, method, arguments, work)
 			                                                  : ToolResult{.error = "Unknown UAM control method."};
 			if (!prepared.ok || !work) return prepared;
 			auto read = std::make_shared<UamControlBackgroundRead>();
@@ -1467,6 +1497,9 @@ namespace uam
 				if (capability == nullptr || capability->directory != read->directory || capability->background_read_request_id != read->request_id) continue;
 				capability->background_read_request_id.clear();
 				if (read->stop.stop_requested()) continue; // Cancelled: its caller is gone, so no reply is written.
+				// The commits svn_publish may name next, and the card lists; any other svn call forgets them.
+				if (read->method == "svn_publish_preview") capability->svn_publish_preview = read->ok ? read->result : nlohmann::json();
+				else if (read->method == "svn_publish") capability->svn_publish_preview = nlohmann::json();
 				ToolResult result = read->ok ? ToolResult{.ok = true, .result = std::move(read->result), .reason = read->reason}
 				                             : ToolResult{.error = read->error};
 				// Same revalidation as the commit panel: the resolved root and the host's connection, not just the saved fields.
@@ -2144,6 +2177,9 @@ namespace uam
 			// Delegation and cancellation are admitted before dispatch. Goal creation reaches here only when it may run at once.
 			if (method != "agent_delegate" && method != "agent_cancel" && IsMutation(method) && !MutationsAllowed(*chat))
 				return {.error = "UAM Control mutations require the owning chat's YOLO permission mode and are forbidden in Plan mode; this request was rejected without changing state."};
+			// SVN changes are never made from Plan mode; below YOLO they reach here only after the person's Allow.
+			if (uam_control_svn_mirror::NeedsCard(method) && uam::approval_modes::AppApprovalModeOrEmpty(chat->approval_mode) == uam::approval_modes::kPlanApprovalMode)
+				return {.error = "SVN pull and publish are not available in Plan mode; this request was rejected without changing anything."};
 			if (method == "skill_list") return SkillList(app, capability, *chat);
 			if (method == "skill_read") return SkillRead(app, capability, *chat, arguments);
 			if (method == "agent_list") return AgentList(app, capability, *chat);
@@ -2157,7 +2193,7 @@ namespace uam
 			}
 			if (method == "goal_get") return GoalGet(app, capability);
 			if (method == "usage_report") return UsageReport(app, capability);
-			if (IsBackgroundReadMethod(method)) return StartBackgroundRead(app, capability, request_id, method, arguments);
+			if (IsBackgroundReadMethod(method) || uam_control_svn_mirror::NeedsCard(method)) return StartBackgroundRead(app, capability, request_id, method, arguments);
 			if (method == "goal_create") return GoalCreate(app, capability, arguments);
 			if (method == "pr_watch" || method == "pr_unwatch") return PullRequestWatch(app, capability, *chat, method == "pr_watch", arguments);
 			if (method == "schedule") return ScheduleFollowUp(app, capability, *chat, arguments);
@@ -2619,7 +2655,8 @@ namespace uam
 			}
 			if (method == "agent_cancel" && AgentCancellationRestricted(app, *capability))
 				return reject(std::string(kAgentCancellationRestricted));
-			if (method != "agent_delegate" && ReadOnlyAgent(app, *capability) && (IsMutation(method) || method == "computer_use_request" || method == "secret_request"))
+			if (method != "agent_delegate" && ReadOnlyAgent(app, *capability) && (IsMutation(method) || method == "computer_use_request" || method == "secret_request" ||
+			    uam_control_svn_mirror::NeedsCard(method)))
 				return reject("This UAM agent has read-only access. Mutation tools are unavailable.");
 			// Computer Use could type commands into another app, outside the agent file's command limits.
 			if (method == "computer_use_request" && CommandLimitedAgent(app, *capability))
@@ -2709,10 +2746,26 @@ namespace uam
 			    uam::command_safety::ParseTier(caller->command_safety_tier) != uam::command_safety::Tier::Yolo);
 			// Cross-chat tools always ask the user, YOLO included; the card never widens the receiving chat's permissions.
 			const bool cross_chat = uam_control_chat_messages::IsCrossChatMethod(method);
-			if (cancel_requires_approval || cross_chat || (rule_hold && RuleHoldableMethod(method)))
+			// An agent's SVN pull or publish asks the person below YOLO; a publish's card lists every commit (#521).
+			const ChatSession* svn_caller = uam_control_svn_mirror::NeedsCard(method) ? ChatDomainService().FindChatById(app, capability->session_chat_id) : nullptr;
+			if (uam_control_svn_mirror::NeedsCard(method) && svn_caller == nullptr) return reject("This chat is no longer available.");
+			const bool svn_card = svn_caller != nullptr && SvnMirrorCardRequired(app, *svn_caller);
+			if (method == "svn_publish" && !svn_card)
+			{
+				std::string refusal;
+				(void)uam_control_svn_mirror::CardQuestion(method, arguments, capability->svn_publish_preview, refusal);
+				if (!refusal.empty()) return reject(std::move(refusal));
+			}
+			if (cancel_requires_approval || cross_chat || svn_card || (rule_hold && RuleHoldableMethod(method)))
 			{
 				std::string cancellation_question;
-				if (cross_chat)
+				if (svn_card)
+				{
+					std::string refusal;
+					cancellation_question = uam_control_svn_mirror::CardQuestion(method, arguments, capability->svn_publish_preview, refusal);
+					if (!refusal.empty()) return reject(std::move(refusal));
+				}
+				else if (cross_chat)
 				{
 					if (std::string refusal = CrossChatRefusal(app, *capability, method, arguments); !refusal.empty()) return reject(std::move(refusal));
 					cancellation_question = uam_control_chat_messages::CardQuestion(app, *ChatDomainService().FindChatById(app, capability->chat_id), method, arguments);
@@ -2807,7 +2860,7 @@ namespace uam
 			                            ? ChatCreate(app, *capability, request_id, arguments)
 			                            : ExecuteTool(app, *capability, request_id, method, arguments);
 			if (result.deferred) return method == "agent_wait" ? nlohmann::json{{"pendingAgentWait", true}} :
-			    IsBackgroundReadMethod(method) ? nlohmann::json{{"pendingBackgroundRead", true}} :
+			    IsBackgroundReadMethod(method) || uam_control_svn_mirror::NeedsCard(method) ? nlohmann::json{{"pendingBackgroundRead", true}} :
 			    (method == "chat_create" || uam_control_chat_messages::IsCrossChatMethod(method)) && result.ok ? nlohmann::json{{"pendingChatCreate", true}}
 			                                                                                                  : nlohmann::json{{"pendingApproval", true}};
 			if (ReadOnlyTool(method)) return AuditOnlyToolReply(app, capability_id, request_id, method, std::move(result), defer_audit);
@@ -2957,6 +3010,14 @@ namespace uam
 			nlohmann::json chat_message = MutationToolSchema("chat_message", {{"chatId", {{"type", "string"}, {"description", "Id of an existing top-level UAM chat other than this one."}}},
 			    {"text", {{"type", "string"}, {"description", "The note to send (at most 16 KiB)."}}}}, {"chatId", "text"});
 			chat_message["description"] = "Send a note to another existing UAM chat. The user must Allow it in UAM every time, in every permission mode including YOLO. The note is queued in that chat like a user message, behind any running turn, labelled with this chat's title and id; it carries no permissions, mode or tool grants, and the other chat runs it under its own. Refused for an unknown chat, this chat itself, read-only imports, side chats, subagents and goal iterations; unavailable in Plan mode, to read-only agents, subagents and side chats. Replies after the note is queued.";
+			nlohmann::json svn_publish_preview = {{"name", "svn_publish_preview"}, {"inputSchema", {{"type", "object"}, {"properties", nlohmann::json::object()}, {"additionalProperties", false}}},
+			    {"annotations", {{"readOnlyHint", true}}},
+			    {"description", "SVN through Git: list this chat's commits that svn_publish would write to SVN (subject and files, oldest first) with the SVN path. Changes nothing. Only for a chat that works on a UAM SVN mirror."}};
+			nlohmann::json svn_pull = MutationToolSchema("svn_pull", nlohmann::json::object(), nlohmann::json::array());
+			svn_pull["description"] = "SVN through Git: pull new SVN revisions into this chat's mirror. Writes nothing to SVN and never changes your branch or files; afterwards rebase onto the upstream (svn/<path>) yourself. Below YOLO the user must Allow it in UAM first.";
+			nlohmann::json svn_publish = MutationToolSchema("svn_publish", {{"commits", {{"type", "array"}, {"items", {{"type", "string"}}},
+			    {"description", "The commit ids exactly as the last svn_publish_preview listed them, in that order."}}}}, {"commits"});
+			svn_publish["description"] = "SVN through Git: publish this chat's commits as SVN revisions, one per commit, in order, with their messages. Call svn_publish_preview first and pass its list unchanged. Below YOLO the user approves the whole list on one card; a changed list (new commits, a rebase) needs a new preview and approval. Stops and asks for svn_pull when SVN has newer revisions; failures keep every Git commit.";
 			nlohmann::json handoff = MutationToolSchema("handoff", {{"summary", {{"type", "string"}, {"description", "Task summary sent as the new chat's first prompt."}}},
 			    {"providerId", {{"type", "string"}}}, {"modelId", {{"type", "string"}}}}, {"summary"});
 			handoff["description"] = "Hand this task to a new top-level UAM chat, optionally on another providerId and modelId from agent_list providerTargets, with summary as its first prompt. It is chat_create with the same rules (same workspace and host, own Git worktree, this chat's permission modes or narrower, limits), except that the user must Allow it in UAM every time, YOLO included. This chat stays as it is; continue or end your turn after the reply.";
@@ -3000,6 +3061,9 @@ namespace uam
 			    std::move(chat_create),
 			    std::move(chat_message),
 			    std::move(handoff),
+			    std::move(svn_publish_preview),
+			    std::move(svn_pull),
+			    std::move(svn_publish),
 			    std::move(pr_watch),
 			    std::move(pr_unwatch),
 			    std::move(schedule),
@@ -3101,10 +3165,13 @@ namespace uam
 				hidden.insert(hidden.end(), {"chat_create", "handoff"});
 			if (read_only || subagent || chat.imported_read_only || !chat.temporary_parent_chat_id.empty() || !chat.goal_owner_chat_id.empty())
 				hidden.push_back("chat_message");
+			// Changes to SVN are the chat's own work: never a read-only agent's, a side chat's or a read-only import's.
+			if (read_only || chat.imported_read_only || !chat.temporary_parent_chat_id.empty())
+				hidden.insert(hidden.end(), {"svn_pull", "svn_publish"});
 			if (read_only || !session.active_uam_agent_command_limits.empty() || !UAM_ENABLE_COMPUTER_USE || !(chat.execution_host_id.empty() || chat.execution_host_id == uam::execution_hosts::kLocalHostId))
 				hidden.push_back("computer_use_request");
 			// Recall reads nothing for a chat not on this computer (MemoryService::RecallRoots), so memory_search could never answer there.
-			if (chat.execution_host_id != uam::execution_hosts::kLocalHostId) hidden.push_back("memory_search");
+			if (chat.execution_host_id != uam::execution_hosts::kLocalHostId) hidden.insert(hidden.end(), {"memory_search", "svn_publish_preview", "svn_pull", "svn_publish"});
 			// Mirrors SecretRequestService::Refusal and the read-only check: Plan mode keeps it (one-time Allow).
 			if (read_only || !chat.temporary_parent_chat_id.empty() || !root_chat.temporary_parent_chat_id.empty() || !root_chat.automation_token_id.empty())
 				hidden.push_back("secret_request");
@@ -3691,6 +3758,11 @@ namespace uam
 				else if (uam_control_chat_messages::IsCrossChatMethod(capability.pending_approval->method))
 				{
 					question.header = uam_control_chat_messages::CardHeader(capability.pending_approval->method);
+					question.question = capability.pending_approval->question;
+				}
+				else if (uam_control_svn_mirror::NeedsCard(capability.pending_approval->method) && !capability.pending_approval->question.empty())
+				{
+					question.header = uam_control_svn_mirror::CardHeader(capability.pending_approval->method);
 					question.question = capability.pending_approval->question;
 				}
 				question.options = {{"Allow", "Run this tool call once."}, {"Deny", "Do not run it."}};

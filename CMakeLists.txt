@@ -754,6 +754,7 @@ add_library(uam_core_objects OBJECT
   src/app/svn_branch_process.cpp
   src/app/svn_git_mirror_service.cpp
   src/app/svn_git_mirror_process.cpp
+  src/app/uam_control_svn_mirror.cpp
   src/app/svn_failure.cpp
   src/cef/uam_cef_command_line_config.cpp
   src/cef/uam_bridge_request.cpp

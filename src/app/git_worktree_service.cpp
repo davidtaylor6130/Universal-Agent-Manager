@@ -23,6 +23,8 @@
 #include "common/utils/string_utils.h"
 #include "common/utils/time_utils.h"
 #include "common/vcs/git_command.h"
+#include "common/config/svn_git_mirror_workspaces.h"
+#include "app/svn_git_mirror_service.h"
 #include "remote/runner_client.h"
 
 #include <atomic>
@@ -1855,7 +1857,9 @@ namespace uam
 		if ((app.settings.git_snapshot_svn && app.settings.git_snapshot_plain_folders) ||
 		    !paths::IsControllerLocalWorkspace(chat) || paths::IsGitWorktreeIsolated(chat)) return {};
 		const LocalSnapshotSource source = ClassifyLocalSnapshotSource(EffectiveSourceWorkspace(app, chat));
-		if (source == LocalSnapshotSource::Svn && !app.settings.git_snapshot_svn)
+		// SVN through Git replaces the snapshot for its workspaces, so its own switch decides (#521).
+		if (source == LocalSnapshotSource::Svn && !app.settings.git_snapshot_svn &&
+		    !uam::svn_git_mirror::UsesMirror(app.settings.svn_git_mirror_workspaces, EffectiveSourceWorkspace(app, chat)))
 			return "Managed Git snapshots for SVN workspaces are disabled in VCS settings.";
 		if (source == LocalSnapshotSource::Plain && !app.settings.git_snapshot_plain_folders)
 			return "Managed Git snapshots for plain folders are disabled in VCS settings.";
@@ -2299,7 +2303,36 @@ namespace uam
 		// Once owned mutation begins, finish bookkeeping; cancellation only revokes publication.
 		if (record) stop = {};
 		std::string head;
-		if (managed_repository)
+		// SVN through Git (#521): the chat's managed repository is a shared clone of the UAM-owned mirror of the working
+		// copy, starting at the checkout's committed revision; nothing is copied from the checkout.
+		const bool svn_mirror = managed_repository && source_kind == LocalSnapshotSource::Svn && !unborn_source &&
+		    uam::svn_git_mirror::UsesMirror(app.settings.svn_git_mirror_workspaces, source_root);
+		std::string svn_mirror_upstream;
+		if (svn_mirror)
+		{
+			if (uam::paths::PathExistsNoThrow(repository))
+			{
+				result.message = "A managed snapshot folder for this chat already exists.";
+				return result;
+			}
+			std::error_code ec;
+			if (!uam::paths::CreateDirectoriesNoThrow(repository.parent_path(), &ec))
+			{
+				result.message = "Could not create the snapshot folder for this chat.";
+				return result;
+			}
+			const SvnGitMirrorChatRepository created = CreateSvnGitMirrorChatRepository({app.data_root, source_root, {}, stop}, repository, CreateSvnGitMirrorRunner());
+			if (!created.ok)
+			{
+				if (!created.diagnostic.empty()) diagnostics::Write("[Worktree] SVN mirror: " + created.diagnostic);
+				(void)uam::paths::RemoveAllNoThrow(repository);
+				result.message = created.error;
+				return result;
+			}
+			override_head = created.start_commit;
+			svn_mirror_upstream = created.upstream_remote_ref;
+		}
+		else if (managed_repository)
 		{
 			std::vector<SnapshotFile> files;
 			std::set<std::filesystem::path> svn_ignored;
@@ -2437,6 +2470,8 @@ namespace uam
 			return result;
 		}
 
+		// A plain `git rebase` (or `git pull --rebase`) in the chat brings pulled SVN revisions in.
+		if (svn_mirror) (void)GitCommand(repository, "branch --set-upstream-to=" + uam::shell::EscapeArg(svn_mirror_upstream.substr(std::string_view("refs/remotes/").size())) + " " + uam::shell::EscapeArg(branch_name));
 		const std::string previous_isolation_kind = chat.workspace_isolation_kind;
 		chat.workspace_isolation_kind = uam::paths::kGitWorktreeIsolationKind;
 		chat.workspace_source_directory = uam::paths::Utf8PathString(source_root);
@@ -2464,7 +2499,8 @@ namespace uam
 			return result;
 		}
 
-		const std::string message = managed_repository ? "Created an isolated Git worktree from a local UAM-managed baseline." : result.status.source_dirty ? "Created an isolated Git worktree from HEAD; uncommitted source changes were not copied." : "Created isolated Git worktree.";
+		const std::string message = svn_mirror ? "Created a Git worktree on the SVN mirror at the working copy's revision; Pull and Publish cross to SVN."
+		    : managed_repository ? "Created an isolated Git worktree from a local UAM-managed baseline." : result.status.source_dirty ? "Created an isolated Git worktree from HEAD; uncommitted source changes were not copied." : "Created isolated Git worktree.";
 		CompleteSuccessfulResult(result, Status(app, chat), message);
 		if (!pull_warning.empty()) result.status.warning = std::move(pull_warning);
 		else if (!snapshot_warning.empty()) result.status.warning = std::move(snapshot_warning);

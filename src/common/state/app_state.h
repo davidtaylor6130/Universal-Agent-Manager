@@ -615,6 +615,8 @@ namespace uam
 		std::shared_ptr<UamAgentWait> pending_agent_wait;
 		/// The one worktree_status or memory_search read this capability has running off the app thread; empty when none.
 		std::string background_read_request_id;
+		/// The commits the last svn_publish_preview listed (#521): svn_publish must name exactly these, and its card shows them.
+		nlohmann::json svn_publish_preview;
 		// Captured by real setup; wait admission cannot adopt a changed host/workspace selection.
 		std::optional<ExecutionHost> wait_host_at_launch;
 		std::shared_ptr<const std::uint8_t> wait_root_incarnation_at_launch, wait_chat_incarnation_at_launch;

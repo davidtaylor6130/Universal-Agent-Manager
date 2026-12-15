@@ -175,12 +175,63 @@ namespace uam
 		std::vector<std::pair<std::string, long long>> published;
 		/// The revision of the copy that created the branch, when this call made one.
 		long long copy_revision = 0;
+		/// A chat publish found the branch's commits differ from the list that was shown; nothing was published.
+		bool changed = false;
 	};
 
 	/// Publishes the branch's new commits as SVN revisions, one per commit, in order, with the original messages, after
 	/// checking the whole branch first. Stops, and asks for a Pull, when SVN has newer revisions; a failure keeps every Git
 	/// commit and resets the bridge. The person's checkout and the chat's branch are never changed.
 	SvnGitPublishResult PublishSvnGitBranch(const SvnGitMirrorScope&, const SvnGitPublishRequest&, const SvnGitMirrorRunner&);
+
+	// ----- Chats on the mirror (SVN through Git): each chat's own repository is a shared clone of the mirror, with the
+	// mirror as its remote `svn` (`refs/remotes/svn/<path>` follows the upstream ref). Its worktree branch is the chat's.
+
+	struct AppPathsForMirror
+	{
+		std::filesystem::path data_root;
+	};
+
+	struct SvnGitMirrorChatRepository : SvnGitMirrorResult
+	{
+		/// `refs/remotes/svn/<encoded path>`: where the chat sees pulled revisions and what its branch rebases onto.
+		std::string upstream_remote_ref;
+	};
+
+	/// Opens the mirror of `scope.checkout` and creates `repository` (an empty or missing folder) as a shared clone of it:
+	/// objects are borrowed, nothing is copied from the person's checkout, and the mirror's ignore rules apply. The chat's
+	/// worktree then starts from `start_commit`, the checkout's own revision.
+	SvnGitMirrorChatRepository CreateSvnGitMirrorChatRepository(const SvnGitMirrorScope&, const std::filesystem::path& repository, const SvnGitMirrorRunner&);
+	/// The mirror a chat repository was cloned from, when it is one UAM owns under the data root; empty otherwise.
+	std::filesystem::path SvnGitMirrorOfChatRepository(const AppPathsForMirror&, const std::filesystem::path& repository, const SvnGitMirrorRunner&);
+	/// Fetches the mirror's upstream and start refs into the chat repository: remote-tracking refs and ignore rules only.
+	bool RefreshSvnGitMirrorChatRepository(const std::filesystem::path& repository, const SvnGitMirrorRunner&, std::string& error);
+	std::string SvnGitMirrorRemoteRef(std::string_view svn_path);
+	/// The repository a chat's worktree belongs to (the folder holding its common `.git`); empty when Git cannot say.
+	std::filesystem::path SvnGitMirrorChatRepositoryOf(const std::filesystem::path& worktree, const SvnGitMirrorRunner&);
+
+	struct SvnGitMirrorChatCommit
+	{
+		std::string commit, subject;
+		std::vector<std::string> files;
+	};
+
+	struct SvnGitMirrorChatState : SvnGitMirrorResult
+	{
+		/// False (with `ok`) when the chat does not work through a mirror.
+		bool mirror = false;
+		std::string branch;
+		/// The branch's commits not yet in SVN, oldest first: what Publish would write.
+		std::vector<SvnGitMirrorChatCommit> commits;
+	};
+
+	SvnGitMirrorChatState ReadSvnGitMirrorChatState(const SvnGitMirrorScope&, const std::filesystem::path& repository, const std::string& branch, const SvnGitMirrorRunner&);
+	/// Pull, then the chat's remote-tracking refs follow; the chat's branch, worktree and files never change.
+	SvnGitMirrorResult PullSvnGitMirrorChat(const SvnGitMirrorScope&, const std::filesystem::path& repository, const SvnGitMirrorRunner&);
+	/// Publishes the chat branch's commits only when they are exactly `expected` (the list the person or the approval card
+	/// saw, in order); otherwise `changed` is set and nothing is written.
+	SvnGitPublishResult PublishSvnGitMirrorChat(const SvnGitMirrorScope&, const std::filesystem::path& repository, const std::string& branch,
+	    const std::vector<std::string>& expected, SvnGitPublishRequest request, const SvnGitMirrorRunner&);
 
 	/// One SVN ignore pattern as a Git exclude line (design note "Ignore rules"); empty when SVN could never match it.
 	/// `recursive` is for svn:global-ignores and the client list; `folder` is relative to the mirrored path.

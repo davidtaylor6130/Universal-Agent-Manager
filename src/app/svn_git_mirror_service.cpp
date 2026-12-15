@@ -659,6 +659,8 @@ namespace uam
 				}
 				GitOrThrow({"config", "core.autocrlf", "false"});
 				GitOrThrow({"config", "core.symlinks", "true"});
+				// Chat repositories borrow the mirror's objects (a shared clone), so Git must never prune them here.
+				GitOrThrow({"config", "gc.auto", "0"});
 				if (!fs::exists(StatePath(), error)) ReplaceFile(StatePath(), Json{{"paths", Json::object()}}.dump(1));
 			}
 
@@ -2087,6 +2089,216 @@ namespace uam
 			result.git_dir = progress.git_dir;
 			result.upstream_ref = progress.upstream_ref;
 		}
+		return result;
+	}
+
+	// ----- Chats on the mirror: each chat's own repository is a shared clone of the mirror.
+
+	namespace
+	{
+		/// Git in `directory` (argv only, no repository configuration hooks), throwing one worded line on failure.
+		std::string ChatGit(const SvnGitMirrorRunner& run, const fs::path& directory, std::vector<std::string> args, const std::stop_token& stop = {})
+		{
+			std::string output;
+			const std::string step = args.empty() ? std::string{} : args.front();
+			args.insert(args.begin(), "--literal-pathspecs");
+			if (!run(SvnGitMirrorCommand{true, directory, std::move(args), {}, false, 0, stop}, output))
+				throw MirrorError{"Git refused a step of the SVN mirror; the diagnostic log has the reason.", "git " + step + ": " + FirstLine(output)};
+			return output;
+		}
+
+		std::string Utf8(const fs::path& path) { return uam::paths::Utf8PathString(path); }
+
+		/// The mirror's ignore rules become the chat repository's, shared by its worktree.
+		void CopyExcludes(const fs::path& mirror_git_dir, const fs::path& repository)
+		{
+			std::string text;
+			if (!ReadFileBytes(mirror_git_dir / "info" / "exclude", text)) return;
+			std::error_code error;
+			fs::create_directories(repository / ".git" / "info", error);
+			ReplaceFile(repository / ".git" / "info" / "exclude", text);
+		}
+
+		template <typename Result, typename Operation> Result ChatGuarded(Operation operation)
+		{
+			try
+			{
+				return operation();
+			}
+			catch (const MirrorError& error)
+			{
+				Result result;
+				result.error = error.message;
+				result.diagnostic = error.detail;
+				return result;
+			}
+			catch (const std::exception& error)
+			{
+				Result result;
+				result.error = "The SVN mirror action failed; the diagnostic log has the reason.";
+				result.diagnostic = FirstLine(error.what());
+				return result;
+			}
+		}
+	}
+
+	std::string SvnGitMirrorRemoteRef(std::string_view svn_path) { return SvnPathToGitRef("refs/remotes/svn", svn_path); }
+
+	fs::path SvnGitMirrorChatRepositoryOf(const fs::path& worktree, const SvnGitMirrorRunner& run)
+	{
+		std::string output;
+		if (worktree.empty() || !run(SvnGitMirrorCommand{true, worktree, {"rev-parse", "--path-format=absolute", "--git-common-dir"}}, output)) return {};
+		const fs::path common = uam::paths::PathFromUtf8(Trim(output)).lexically_normal();
+		return common.filename() == ".git" ? common.parent_path() : fs::path{};
+	}
+
+	SvnGitMirrorChatRepository CreateSvnGitMirrorChatRepository(const SvnGitMirrorScope& scope, const fs::path& repository, const SvnGitMirrorRunner& run)
+	{
+		const SvnGitMirrorResult mirror = OpenSvnGitMirror(scope, run);
+		SvnGitMirrorChatRepository created;
+		static_cast<SvnGitMirrorResult&>(created) = mirror;
+		if (!mirror.ok) return created;
+		created.ok = false;
+		return ChatGuarded<SvnGitMirrorChatRepository>([&]()
+		{
+			// The clone keeps the mirror as its remote `svn`; its fetch brings the upstream and start refs, never branches.
+			ChatGit(run, repository.parent_path(), {"clone", "--shared", "--no-checkout", "-q", "-o", "svn", "--", Utf8(mirror.git_dir), Utf8(repository)});
+			ChatGit(run, repository, {"config", "remote.svn.fetch", "+refs/uam-svn/upstream/*:refs/remotes/svn/*"});
+			ChatGit(run, repository, {"config", "--add", "remote.svn.fetch", "+refs/uam-svn/start/*:refs/remotes/svn-start/*"});
+			ChatGit(run, repository, {"config", "core.autocrlf", "false"});
+			ChatGit(run, repository, {"config", "core.symlinks", "true"});
+			ChatGit(run, repository, {"config", "user.email", "uam@local.invalid"});
+			ChatGit(run, repository, {"config", "user.name", "UAM"});
+			ChatGit(run, repository, {"fetch", "-q", "svn"});
+			CopyExcludes(mirror.git_dir, repository);
+			created.ok = true;
+			created.upstream_remote_ref = SvnGitMirrorRemoteRef(mirror.svn_path);
+			return created;
+		});
+	}
+
+	fs::path SvnGitMirrorOfChatRepository(const AppPathsForMirror& paths, const fs::path& repository, const SvnGitMirrorRunner& run)
+	{
+		std::string output;
+		if (!run(SvnGitMirrorCommand{true, repository, {"config", "--get", "remote.svn.url"}}, output)) return {};
+		const fs::path mirror = uam::paths::PathFromUtf8(Trim(output)).lexically_normal();
+		const fs::path mirrors = (paths.data_root / "svn-mirrors").lexically_normal();
+		const fs::path relative = mirror.lexically_relative(mirrors);
+		// Only a mirror UAM owns: <data-root>/svn-mirrors/<hash>/mirror.git.
+		if (relative.empty() || relative.begin() == relative.end() || *relative.begin() == ".." || mirror.filename() != "mirror.git") return {};
+		return mirror;
+	}
+
+	bool RefreshSvnGitMirrorChatRepository(const fs::path& repository, const SvnGitMirrorRunner& run, std::string& error)
+	{
+		const auto refreshed = ChatGuarded<SvnGitMirrorResult>([&]()
+		{
+			ChatGit(run, repository, {"fetch", "-q", "--prune", "svn"});
+			std::string url;
+			if (run(SvnGitMirrorCommand{true, repository, {"config", "--get", "remote.svn.url"}}, url)) CopyExcludes(uam::paths::PathFromUtf8(Trim(url)), repository);
+			SvnGitMirrorResult result;
+			result.ok = true;
+			return result;
+		});
+		error = refreshed.error;
+		return refreshed.ok;
+	}
+
+	SvnGitMirrorChatState ReadSvnGitMirrorChatState(const SvnGitMirrorScope& scope, const fs::path& repository, const std::string& branch, const SvnGitMirrorRunner& run)
+	{
+		return ChatGuarded<SvnGitMirrorChatState>([&]()
+		{
+			SvnGitMirrorChatState state;
+			const AppPathsForMirror paths{scope.data_root};
+			if (SvnGitMirrorOfChatRepository(paths, repository, run).empty()) { state.ok = true; return state; }
+			// The person's checkout names the path; reading it changes nothing.
+			const SvnGitMirrorResult mirror = OpenSvnGitMirror(scope, run);
+			if (!mirror.ok)
+			{
+				static_cast<SvnGitMirrorResult&>(state) = mirror;
+				state.mirror = true;
+				return state;
+			}
+			static_cast<SvnGitMirrorResult&>(state) = mirror;
+			state.mirror = true;
+			state.branch = branch;
+			std::string ignored;
+			RefreshSvnGitMirrorChatRepository(repository, run, ignored);
+			const std::string upstream = SvnGitMirrorRemoteRef(mirror.svn_path);
+			std::istringstream commits(ChatGit(run, repository, {"rev-list", "--reverse", "--topo-order", upstream + "..refs/heads/" + branch}));
+			for (std::string commit; std::getline(commits, commit);)
+			{
+				commit = Trim(commit);
+				if (commit.empty()) continue;
+				SvnGitMirrorChatCommit entry;
+				entry.commit = commit;
+				entry.subject = Trim(ChatGit(run, repository, {"log", "-1", "--format=%s", commit}));
+				std::istringstream files(ChatGit(run, repository, {"-c", "core.quotePath=false", "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", commit}));
+				for (std::string file; std::getline(files, file);)
+					if (!Trim(file).empty()) entry.files.push_back(Trim(file));
+				state.commits.push_back(std::move(entry));
+			}
+			return state;
+		});
+	}
+
+	SvnGitMirrorResult PullSvnGitMirrorChat(const SvnGitMirrorScope& scope, const fs::path& repository, const SvnGitMirrorRunner& run)
+	{
+		SvnGitMirrorResult pulled = PullSvnGitMirror(scope, run);
+		if (!pulled.ok) return pulled;
+		// The chat sees the new revisions as remote-tracking refs only; its branch and files stay as they are.
+		std::string error;
+		if (!repository.empty() && !RefreshSvnGitMirrorChatRepository(repository, run, error))
+		{
+			pulled.ok = false;
+			pulled.error = "Pulled from SVN, but the chat could not see the new revisions yet; pull again.";
+			pulled.diagnostic = error;
+		}
+		return pulled;
+	}
+
+	SvnGitPublishResult PublishSvnGitMirrorChat(const SvnGitMirrorScope& scope, const fs::path& repository, const std::string& branch, const std::vector<std::string>& expected, SvnGitPublishRequest request, const SvnGitMirrorRunner& run)
+	{
+		// The list the person (or the approval card) saw must still be exactly what would be published.
+		const SvnGitMirrorChatState state = ReadSvnGitMirrorChatState(scope, repository, branch, run);
+		SvnGitPublishResult result;
+		if (!state.ok || !state.mirror)
+		{
+			result.error = state.ok ? std::string("This chat does not work through the SVN mirror.") : state.error;
+			result.diagnostic = state.diagnostic;
+			return result;
+		}
+		std::vector<std::string> current;
+		for (const auto& commit : state.commits) current.push_back(commit.commit);
+		if (current != expected)
+		{
+			result.changed = true;
+			result.error = "The branch changed since its commits were shown; review them again.";
+			return result;
+		}
+		if (current.empty())
+		{
+			result.ok = true;
+			return result;
+		}
+		const auto fetched = ChatGuarded<SvnGitMirrorResult>([&]()
+		{
+			// The chat's commits go into the mirror under the chat's branch name; nothing in SVN changes yet.
+			ChatGit(run, state.git_dir, {"--git-dir=" + Utf8(state.git_dir), "fetch", "-q", "--", Utf8(repository), "+refs/heads/" + branch + ":refs/heads/" + branch});
+			SvnGitMirrorResult ok;
+			ok.ok = true;
+			return ok;
+		});
+		if (!fetched.ok)
+		{
+			result.error = fetched.error;
+			result.diagnostic = fetched.diagnostic;
+			return result;
+		}
+		request.branch = branch;
+		result = PublishSvnGitBranch(scope, request, run);
+		std::string error;
+		RefreshSvnGitMirrorChatRepository(repository, run, error);
 		return result;
 	}
 }

@@ -867,6 +867,8 @@ export interface VcsStorageSettings {
   svnUpdateBeforeChat: boolean
   /** Repositories that do not use trunk/branches/tags; display only. */
   svnRepositoryLayouts: SvnRepositoryLayout[]
+  /** Local workspace directories whose chats work in Git and cross to SVN only through Pull and Publish. */
+  svnGitMirrorWorkspaces: string[]
   gitPortMethod: 'patch' | 'merge' | 'squash'
   worktreeCleanupEnabled: boolean
   worktreeRetentionDays: number
@@ -1170,6 +1172,39 @@ export interface VcsUpdateResult {
   /** The update finished, but something it covers did not, one line each (an external that could not be updated). */
   warnings?: string[]
   error: string
+}
+
+/** One Git commit a Publish would turn into an SVN revision, in the order shown. */
+export interface SvnMirrorCommit {
+  commit: string
+  subject: string
+  files: string[]
+}
+
+/** A chat's SVN-through-Git state; `mirror` false means the chat is not in this mode and nothing is shown. */
+export interface SvnMirrorState {
+  ok: boolean
+  error: string
+  mirror: boolean
+  svnPath: string
+  branch: string
+  revision: number
+  commits: SvnMirrorCommit[]
+}
+
+export interface SvnMirrorPullResult {
+  ok: boolean
+  error: string
+  imported: number[]
+  revision: number
+}
+
+export interface SvnMirrorPublishResult {
+  ok: boolean
+  error: string
+  published: { commit: string; revision: number }[]
+  /** The branch's commits differ from the ones shown: nothing was published. */
+  changed: boolean
 }
 
 /** One merge step the commit panel asks native for. */

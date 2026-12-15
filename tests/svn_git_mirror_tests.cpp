@@ -3,6 +3,8 @@
 // POSIX; Windows is a later slice (D14), so they report Skipped there. Without svn, svnadmin or git they report Skipped
 // (77), and fail under UAM_REQUIRE_SVN=1.
 #include "app/svn_git_mirror_service.h"
+#include "app/uam_control_svn_mirror.h"
+#include "common/paths/workspace_root.h"
 #include "common/paths/path_utils.h"
 #include "common/vcs/svn_environment.h"
 
@@ -32,6 +34,18 @@
 #endif
 
 namespace fs = std::filesystem;
+
+// This program does not link the app's process service or diagnostic writer: the agent tools' work runs through the
+// fixture's runner instead of CreateSvnGitMirrorRunner, and diagnostics are dropped.
+namespace
+{
+	uam::SvnGitMirrorRunner g_tool_runner;
+}
+uam::SvnGitMirrorRunner uam::CreateSvnGitMirrorRunner() { return g_tool_runner; }
+namespace uam::diagnostics
+{
+	void Write(std::string_view) {}
+}
 
 namespace
 {
@@ -1079,6 +1093,105 @@ namespace
 		Check(!rooted.ok && (rooted.error == "\"Root\" has no parent commit; make it on the pulled revisions." || rooted.error == "\"Join\" is a merge; publish a linear branch."), "a root commit or merge is refused: " + rooted.error);
 		std::cout << "PASS: PublishRefusesWhatAutoPropsWouldRewrite\n";
 	}
+	void MirrorChatWorksInItsOwnCloneAndPublishesWhatWasShown()
+	{
+		Fixture f;
+		const fs::path repository = f.root / "chat repository";
+		const auto created = uam::CreateSvnGitMirrorChatRepository(f.Scope(), repository, f.runner);
+		Check(created.ok && created.upstream_remote_ref == "refs/remotes/svn/trunk", "chat repository: " + created.error + " [" + created.diagnostic + "]");
+		Check(uam::SvnGitMirrorOfChatRepository({f.data}, repository, f.runner) == created.git_dir.lexically_normal(), "the chat repository names its mirror");
+		Check(uam::SvnGitMirrorOfChatRepository({f.root / "elsewhere"}, repository, f.runner).empty(), "a mirror outside the data root is not one UAM owns");
+		Check(ReadAll(repository / ".git" / "info" / "exclude").find("\n/build\n") != std::string::npos, "the mirror's ignore rules apply in the chat");
+		Check(Trimmed(f.Git({"rev-parse", "refs/remotes/svn/trunk"}, repository)) == created.start_commit, "the chat sees the upstream as svn/trunk");
+		const fs::path worktree = f.root / "chat worktree";
+		f.Git({"worktree", "add", "-q", "-b", "uam/chat-1", worktree.string(), created.start_commit}, repository);
+		Check(ReadAll(worktree / "id.txt") == "$Id$\n" && !fs::exists(worktree / "notes.txt"), "the worktree holds the committed revision only");
+		ChatCommit(f, worktree, {{"chat.txt", "chat\n"}, {"src/more.c", "more\n"}}, "Chat work");
+		auto state = uam::ReadSvnGitMirrorChatState(f.Scope(), repository, "uam/chat-1", f.runner);
+		Check(state.ok && state.mirror && state.svn_path == "trunk" && state.commits.size() == 1 && state.commits[0].subject == "Chat work" &&
+		        state.commits[0].files == std::vector<std::string>{"chat.txt", "src/more.c"}, "the state lists the commit and its files: " + state.error);
+		const std::string shown = state.commits[0].commit;
+		// Pull while the chat works: only the remote-tracking ref moves.
+		WriteAll(worktree / "README.txt", "hello\nuncommitted\n");
+		f.BobCommit([&]() { WriteAll(f.other / "README.txt", "hello\nbob\n"); }, "Bob");
+		const auto pulled = uam::PullSvnGitMirrorChat(f.Scope(), repository, f.runner);
+		Check(pulled.ok && pulled.imported == std::vector<long long>{3}, "pull: " + pulled.error);
+		Check(Trimmed(f.Git({"rev-parse", "HEAD"}, worktree)) == shown && ReadAll(worktree / "README.txt") == "hello\nuncommitted\n", "the chat's branch and files are unchanged");
+		Check(f.Git({"show", "refs/remotes/svn/trunk:README.txt"}, repository) == "hello\nbob\n", "the chat sees r3 as svn/trunk");
+		WriteAll(worktree / "README.txt", "hello\n");
+		f.Git({"rebase", "-q", "svn/trunk"}, worktree);
+		// The list the person saw changed with the rebase: nothing is published.
+		uam::SvnGitPublishRequest request;
+		request.approval = {uam::SvnGitMirrorRequester::Person};
+		auto refused = uam::PublishSvnGitMirrorChat(f.Scope(), repository, "uam/chat-1", {shown}, request, f.runner);
+		Check(!refused.ok && refused.changed && f.Youngest() == 3, "a changed list is not published: " + refused.error);
+		state = uam::ReadSvnGitMirrorChatState(f.Scope(), repository, "uam/chat-1", f.runner);
+		Check(state.ok && state.commits.size() == 1, "the rebased commit is listed");
+		const auto published = uam::PublishSvnGitMirrorChat(f.Scope(), repository, "uam/chat-1", {state.commits[0].commit}, request, f.runner);
+		Check(published.ok && published.published.size() == 1 && published.published[0].second == 4, "publish: " + published.error + " [" + published.diagnostic + "]");
+		Check(f.Svn({"cat", "--", f.url + "/trunk/chat.txt@4"}) == "chat\n" && Trimmed(SvnMessage(f, 4)) == "Chat work", "the chat's commit is r4 with its message");
+		Check(Trimmed(f.Git({"rev-parse", "refs/remotes/svn/trunk"}, repository)) == Trimmed(f.Git({"rev-parse", "HEAD"}, worktree)), "the chat sees its own commit upstream");
+		state = uam::ReadSvnGitMirrorChatState(f.Scope(), repository, "uam/chat-1", f.runner);
+		Check(state.ok && state.commits.empty(), "nothing is left to publish");
+		const auto plain = uam::ReadSvnGitMirrorChatState(f.Scope(), f.root, "main", f.runner);
+		Check(plain.ok && !plain.mirror, "a folder that is no chat repository is not in the mode");
+		std::cout << "PASS: MirrorChatWorksInItsOwnCloneAndPublishesWhatWasShown\n";
+	}
+	void AgentPublishCardListsEveryCommitAndPublishesOnlyThatList()
+	{
+		namespace tools = uam::uam_control_svn_mirror;
+		Check(tools::NeedsCard("svn_pull") && tools::NeedsCard("svn_publish") && !tools::NeedsCard("svn_publish_preview"), "pull and publish ask, the preview does not");
+		Check(tools::ValidArguments("svn_pull", nlohmann::json::object()) && !tools::ValidArguments("svn_pull", {{"x", 1}}), "pull takes no arguments");
+		Check(!tools::ValidArguments("svn_publish", {{"commits", nlohmann::json::array()}}) && !tools::ValidArguments("svn_publish", {{"commits", {"HEAD"}}}), "publish takes commit ids");
+		Fixture f;
+		g_tool_runner = f.runner;
+		const fs::path repository = f.root / "chat repository";
+		const auto created = uam::CreateSvnGitMirrorChatRepository(f.Scope(), repository, f.runner);
+		Check(created.ok, "chat repository: " + created.error);
+		const fs::path worktree = f.root / "chat worktree";
+		f.Git({"worktree", "add", "-q", "-b", "uam/chat-2", worktree.string(), created.start_commit}, repository);
+		ChatCommit(f, worktree, {{"a.txt", "a\n"}}, "First change");
+		ChatCommit(f, worktree, {{"b.txt", "b\n"}, {"src/c.c", "c\n"}}, "Second change");
+		ChatSession chat;
+		chat.id = "chat-2";
+		chat.workspace_isolation_kind = uam::paths::kGitWorktreeIsolationKind;
+		chat.workspace_worktree_directory = worktree.string();
+		chat.workspace_source_directory = f.checkout.string();
+		chat.workspace_directory = f.checkout.string();
+		chat.workspace_branch_name = "uam/chat-2";
+		// The tools read the mirror with SVN's default client configuration; nothing here depends on its ignore list.
+		const auto preview = tools::MakeWork("svn_publish_preview", f.data, chat, nlohmann::json::object(), false)({});
+		Check(preview.ok && preview.result["svnPath"] == "trunk" && preview.result["commits"].size() == 2, "the preview lists both commits: " + preview.error);
+		const nlohmann::json ids = {preview.result["commits"][0]["commit"], preview.result["commits"][1]["commit"]};
+		std::string refusal;
+		const std::string question = tools::CardQuestion("svn_publish", {{"commits", ids}}, preview.result, refusal);
+		Check(refusal.empty() && question.starts_with("Publish 2 commits to SVN path trunk, one revision each, in this order?") &&
+		        question.find("1. First change — a.txt") != std::string::npos && question.find("2. Second change — b.txt, src/c.c") != std::string::npos,
+		    "one card lists every commit with its files and the path: " + question);
+		(void)tools::CardQuestion("svn_publish", {{"commits", {ids[1], ids[0]}}}, preview.result, refusal);
+		Check(!refusal.empty(), "a list other than the preview's is refused");
+		(void)tools::CardQuestion("svn_publish", {{"commits", ids}}, nlohmann::json(), refusal);
+		Check(!refusal.empty(), "without a preview there is nothing to approve");
+		// A new commit after the approval: the approved list no longer matches, so nothing is published.
+		ChatCommit(f, worktree, {{"d.txt", "d\n"}}, "Third change");
+		auto stale = tools::MakeWork("svn_publish", f.data, chat, {{"commits", ids}}, true)({});
+		Check(!stale.ok && stale.error.find("changed since the preview") != std::string::npos && f.Youngest() == 2, "a changed list asks again: " + stale.error);
+		const auto again = tools::MakeWork("svn_publish_preview", f.data, chat, nlohmann::json::object(), false)({});
+		nlohmann::json all = nlohmann::json::array();
+		for (const auto& commit : again.result["commits"]) all.push_back(commit["commit"]);
+		const auto published = tools::MakeWork("svn_publish", f.data, chat, {{"commits", all}}, true)({});
+		Check(published.ok && published.result["published"].size() == 3 && f.Youngest() == 5, "the approved list publishes in order: " + published.error);
+		Check(Trimmed(SvnMessage(f, 3)) == "First change" && Trimmed(SvnMessage(f, 5)) == "Third change", "with the original messages");
+		const auto pulled = tools::MakeWork("svn_pull", f.data, chat, nlohmann::json::object(), true)({});
+		Check(pulled.ok && pulled.result["upstream"] == "svn/trunk", "an agent's pull: " + pulled.error);
+		ChatSession plain;
+		plain.id = "plain";
+		plain.workspace_directory = f.checkout.string();
+		const auto refused = tools::MakeWork("svn_pull", f.data, plain, nlohmann::json::object(), true)({});
+		Check(!refused.ok && refused.error.find("does not work through SVN through Git") != std::string::npos, "a chat outside the mode is refused");
+		g_tool_runner = nullptr;
+		std::cout << "PASS: AgentPublishCardListsEveryCommitAndPublishesOnlyThatList\n";
+	}
 #endif
 }
 
@@ -1127,6 +1240,8 @@ int main(int argc, char** argv)
 		    {"PublishRefusesWhatSvnWouldRewrite", PublishRefusesWhatSvnWouldRewrite},
 		    {"PublishConfirmsACommitWhoseReplyWasLost", PublishConfirmsACommitWhoseReplyWasLost},
 		    {"PublishRefusesWhatAutoPropsWouldRewrite", PublishRefusesWhatAutoPropsWouldRewrite},
+		    {"MirrorChatWorksInItsOwnCloneAndPublishesWhatWasShown", MirrorChatWorksInItsOwnCloneAndPublishesWhatWasShown},
+		    {"AgentPublishCardListsEveryCommitAndPublishesOnlyThatList", AgentPublishCardListsEveryCommitAndPublishesOnlyThatList},
 		    {"MirrorStopsWhenTheCallerCancels", MirrorStopsWhenTheCallerCancels},
 		    {"MirrorKeepsLiteralKeywordText", MirrorKeepsLiteralKeywordText},
 		};

@@ -38,7 +38,7 @@ endif()
 # SVN through a Git mirror that UAM owns (#521): real svn and git against disposable file:// repositories. The real-SVN
 # cases are POSIX only for now (Windows is a later slice) and report Skipped (77) without svn, svnadmin, svnlook or git,
 # or fail under UAM_REQUIRE_SVN=1.
-add_executable(uam_svn_git_mirror_tests ../svn_git_mirror_tests.cpp ../../src/app/svn_git_mirror_service.cpp)
+add_executable(uam_svn_git_mirror_tests ../svn_git_mirror_tests.cpp ../../src/app/svn_git_mirror_service.cpp ../../src/app/uam_control_svn_mirror.cpp)
 target_include_directories(uam_svn_git_mirror_tests PRIVATE ../../src)
 target_compile_features(uam_svn_git_mirror_tests PRIVATE cxx_std_20)
 target_compile_definitions(uam_svn_git_mirror_tests PRIVATE ${_uam_svn_branch_definitions})
