@@ -93,6 +93,8 @@ class UamQueryHandler : public CefMessageRouterBrowserSide::Handler
 	std::shared_ptr<uam::usage::HistoryTransport> m_usageTransport;
 	CefRefPtr<CefThread> m_titleQueries;
 	CefRefPtr<CefThread> m_vcsUpdates;
+	/// SVN through Git state reads (#521), apart from updates, pulls and publishes so a panel refresh never queues behind them.
+	CefRefPtr<CefThread> m_svnMirrorStateReads;
 	CefRefPtr<CefThread> m_vcsMerges;
 	CefRefPtr<CefThread> m_snoozeQueries;
 	CefRefPtr<CefThread> m_instructionQueries;

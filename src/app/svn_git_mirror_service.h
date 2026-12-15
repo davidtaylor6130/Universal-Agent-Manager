@@ -4,6 +4,7 @@
 #include <chrono>
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <stop_token>
 #include <string>
 #include <thread>
@@ -167,6 +168,14 @@ namespace uam
 		SvnGitPublishApproval approval;
 		/// Asked before each step when SvnGitPublishNeedsApproval holds; false stops with nothing more written.
 		std::function<bool(const SvnGitPublishStep&)> approve;
+		/// The commit to publish up to (a commit id or a ref in the mirror); empty: `refs/heads/<branch>`.
+		std::string source;
+		/// The approved identity: when set, the commits Publish would write must be exactly these, in order, onto exactly this
+		/// SVN path, checked in the mirror under its lock before anything is written; otherwise `changed` is set.
+		std::optional<std::vector<std::string>> expected_commits;
+		std::optional<std::string> expected_svn_path;
+		/// Publish only the first this many of `expected_commits` (an agent publishing in batches); 0 publishes them all.
+		std::size_t publish_first = 0;
 	};
 
 	struct SvnGitPublishResult : SvnGitMirrorResult
@@ -223,6 +232,9 @@ namespace uam
 		std::string branch;
 		/// The branch's commits not yet in SVN, oldest first: what Publish would write.
 		std::vector<SvnGitMirrorChatCommit> commits;
+		/// The branch does not contain the pulled upstream (it started from a newer checkout, or was rewritten): it must be
+		/// rebased onto `svn/<path>` before anything can be published, so no list is offered.
+		bool rebase_required = false;
 	};
 
 	SvnGitMirrorChatState ReadSvnGitMirrorChatState(const SvnGitMirrorScope&, const std::filesystem::path& repository, const std::string& branch, const SvnGitMirrorRunner&);
@@ -230,8 +242,9 @@ namespace uam
 	SvnGitMirrorResult PullSvnGitMirrorChat(const SvnGitMirrorScope&, const std::filesystem::path& repository, const SvnGitMirrorRunner&);
 	/// Publishes the chat branch's commits only when they are exactly `expected` (the list the person or the approval card
 	/// saw, in order); otherwise `changed` is set and nothing is written.
-	SvnGitPublishResult PublishSvnGitMirrorChat(const SvnGitMirrorScope&, const std::filesystem::path& repository, const std::string& branch,
-	    const std::vector<std::string>& expected, SvnGitPublishRequest request, const SvnGitMirrorRunner&);
+	/// `expected` is the whole list that was shown; `request.publish_first` may limit the write to its first few.
+	SvnGitPublishResult PublishSvnGitMirrorChat(const SvnGitMirrorScope&, const std::filesystem::path& repository, const std::string& chat_id,
+	    const std::string& branch, const std::vector<std::string>& expected, const std::string& expected_svn_path, SvnGitPublishRequest request, const SvnGitMirrorRunner&);
 
 	/// One SVN ignore pattern as a Git exclude line (design note "Ignore rules"); empty when SVN could never match it.
 	/// `recursive` is for svn:global-ignores and the client list; `folder` is relative to the mirrored path.

@@ -1898,6 +1898,7 @@ if(UAM_BUILD_TESTS)
     tests/provider_agent_import_tests.cpp
     tests/uam_control_chat_create_tests.cpp
     tests/uam_control_chat_message_tests.cpp
+    tests/uam_control_svn_mirror_tests.cpp
     tests/pr_watch_tests.cpp
     tests/automation_api_tests.cpp
     tests/timer_service_tests.cpp

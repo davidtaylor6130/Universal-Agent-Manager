@@ -1,5 +1,6 @@
 #pragma once
 
+#include "app/svn_git_mirror_service.h"
 #include "common/models/app_models.h"
 
 #include <nlohmann/json.hpp>
@@ -20,8 +21,9 @@ namespace uam::uam_control_svn_mirror
 	bool ValidArguments(std::string_view method, const nlohmann::json& arguments);
 	std::string CardHeader(std::string_view method);
 	/// The card's question. For svn_publish it lists every commit (subject and files) of the preview this connection
-	/// last received, with the SVN path; `refusal` is set, and the question empty, when the arguments are not exactly
-	/// that list (David, 2026-12-15: one card per list; a changed list asks again).
+	/// last received, with every file and the SVN path; `refusal` is set, and the question empty, when the arguments are
+	/// not the preview's list (or its first few, in order) or the whole list does not fit on the card (David, 2026-12-15:
+	/// one card per list; a changed list asks again).
 	std::string CardQuestion(std::string_view method, const nlohmann::json& arguments, const nlohmann::json& preview, std::string& refusal);
 
 	struct WorkResult
@@ -31,7 +33,10 @@ namespace uam::uam_control_svn_mirror
 		std::string error, reason;
 	};
 	using Work = std::function<WorkResult(std::stop_token)>;
-	/// The worker's job, from values captured on the app thread. `card_shown`: the person approved exactly the listed
-	/// commits on the card, so only those may be committed; false in YOLO or with the hidden setting on.
-	Work MakeWork(std::string_view method, const std::filesystem::path& data_root, const ChatSession& chat, const nlohmann::json& arguments, bool card_shown);
+	/// The worker's job, from values captured on the app thread.
+	/// `approval` says whether the card was shown (requester Agent below YOLO) or skipped (YOLO, or the hidden setting as
+	/// `remote_commit_override`); `preview` is the connection's last svn_publish_preview result: its whole list and path are
+	/// the identity the publish is checked against.
+	Work MakeWork(std::string_view method, const std::filesystem::path& data_root, const ChatSession& chat, const nlohmann::json& arguments,
+	    SvnGitPublishApproval approval, const nlohmann::json& preview);
 }

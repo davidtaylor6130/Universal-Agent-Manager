@@ -53,12 +53,16 @@ namespace uam
 			std::string detail = {};
 		};
 
-		std::string FirstLine(std::string_view text)
+		/// What the diagnostic log may hold about a failed step: the tool, the step and svn's error code, never the tool's
+		/// text, which carries repository URLs, paths and branch names.
+		std::string Detail(std::string_view tool, std::string_view step, std::string_view output)
 		{
-			std::string line(text.substr(0, std::min(text.find('\n'), text.size())));
-			if (line.size() > 300) line.resize(300);
-			while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
-			return line;
+			std::string detail = std::string(tool) + " " + std::string(step) + " failed";
+			for (std::size_t at = 0; at + 7 <= output.size(); ++at)
+				if ((output[at] == 'E' || output[at] == 'W') && (at == 0 || !std::isalnum(static_cast<unsigned char>(output[at - 1]))) &&
+				    std::all_of(output.begin() + static_cast<std::ptrdiff_t>(at) + 1, output.begin() + static_cast<std::ptrdiff_t>(at) + 7, [](char ch) { return ch >= '0' && ch <= '9'; }))
+					return detail + " (" + std::string(output.substr(at, 7)) + ")";
+			return detail;
 		}
 
 		std::string Trim(std::string_view text)
@@ -728,7 +732,7 @@ namespace uam
 				ThrowIfStopped();
 				if (directory.parent_path() == m_home / "bridges" && NeedsCleanup(output) && Svn(directory, {"cleanup", "--", "."}, ignored, true) && Svn(directory, args, output, long_running)) return output;
 				ThrowIfStopped();
-				throw MirrorError{"SVN refused a step the mirror needs; the diagnostic log has the reason.", "svn " + args.front() + ": " + FirstLine(output)};
+				throw MirrorError{"SVN refused a step the mirror needs; the diagnostic log has the reason.", Detail("svn", args.front(), output)};
 			}
 
 			bool Git(const fs::path& directory, std::vector<std::string> args, std::string& output, std::vector<std::pair<std::string, std::string>> environment = {})
@@ -745,7 +749,7 @@ namespace uam
 				std::string output;
 				args.insert(args.begin(), "--git-dir=" + PathArgument(m_git_dir));
 				const std::string step = args.size() > 1 ? args[1] : std::string{};
-				if (!Git(m_home, std::move(args), output, std::move(environment))) throw MirrorError{"Git refused a step of the SVN mirror; the diagnostic log has the reason.", "git " + step + ": " + FirstLine(output)};
+				if (!Git(m_home, std::move(args), output, std::move(environment))) throw MirrorError{"Git refused a step of the SVN mirror; the diagnostic log has the reason.", Detail("git", step, output)};
 				return output;
 			}
 
@@ -756,7 +760,7 @@ namespace uam
 				const std::string step = args.empty() ? std::string{} : args.front();
 				args.insert(args.begin(), {"--git-dir=" + PathArgument(m_git_dir), "--work-tree=" + PathArgument(Bridge(svn_path))});
 				if (!Git(Bridge(svn_path), std::move(args), output, {{"GIT_INDEX_FILE", PathArgument(Index(svn_path))}}))
-					throw MirrorError{"Git refused a step of the SVN mirror; the diagnostic log has the reason.", "git " + step + ": " + FirstLine(output)};
+					throw MirrorError{"Git refused a step of the SVN mirror; the diagnostic log has the reason.", Detail("git", step, output)};
 				return output;
 			}
 
@@ -1087,7 +1091,7 @@ namespace uam
 			{
 				const std::string xml = SvnOrThrow(m_home, {"log", "--xml", "--with-all-revprops", "-r", std::to_string(revision), "--", Url("")});
 				const auto entries = XmlElements(xml, "logentry");
-				if (entries.empty()) throw MirrorError{"SVN refused a step the mirror needs; the diagnostic log has the reason.", "svn log r" + std::to_string(revision) + ": no log entry: " + FirstLine(xml)};
+				if (entries.empty()) throw MirrorError{"SVN refused a step the mirror needs; the diagnostic log has the reason.", "svn log: no log entry"};
 				RevisionInfo info;
 				info.author = XmlChildText(entries.front().body, "author");
 				info.date = XmlChildText(entries.front().body, "date");
@@ -1798,7 +1802,9 @@ namespace uam
 				Reconcile(source);
 				SettleBridge(source);
 				const std::string& branch = request.branch;
-				const std::optional<std::string> tip = branch.empty() || branch.front() == '-' ? std::nullopt : Tip("refs/heads/" + branch);
+				// A chat publishes from the commit the person or the card approved, fetched under a ref of that chat's own.
+				const std::string source_ref = request.source.empty() ? "refs/heads/" + branch : request.source;
+				const std::optional<std::string> tip = source_ref.empty() || source_ref.front() == '-' || branch.empty() || branch.front() == '-' ? std::nullopt : Tip(source_ref);
 				if (!tip) throw MirrorError{"The branch " + branch + " is not in the mirror."};
 				const std::string target = request.new_svn_path.empty() ? source : request.new_svn_path;
 				if (target != source) ValidateSvnPath(target);
@@ -1831,6 +1837,27 @@ namespace uam
 					if (from_revision == 0) throw MirrorError{branch + " does not start from a pulled SVN revision of " + DisplayPath(source) + "; rebase it onto the pulled revisions first."};
 				}
 				const std::vector<std::string> commits = Preflight(attached ? target : source, branch, *tip, base);
+				// The approved identity is the exact commit list and the SVN path, decided here in the mirror under its lock and
+				// before anything is written to SVN: refs and settings in a chat's own repository never decide it.
+				std::vector<std::string> approved = commits;
+				if (request.expected_commits)
+				{
+					// The whole list shown (the dialog, or the preview behind the card) must still be the branch's whole list; an
+					// agent's card may then approve publishing only its first few.
+					const bool matches = *request.expected_commits == commits && request.publish_first <= commits.size();
+					if (matches && request.publish_first > 0) approved.resize(request.publish_first);
+					else if (!matches)
+					{
+						result.changed = true;
+						throw MirrorError{"The commits or the SVN path changed since they were shown, so nothing was published; review them again.",
+						    "publish: " + std::to_string(request.expected_commits->size()) + " commits shown, " + std::to_string(commits.size()) + " on the branch"};
+					}
+				}
+				if (request.expected_svn_path && *request.expected_svn_path != target)
+				{
+					result.changed = true;
+					throw MirrorError{"The commits or the SVN path changed since they were shown, so nothing was published; review them again."};
+				}
 				if (attached)
 				{
 					long long changed = 0;
@@ -1869,7 +1896,7 @@ namespace uam
 					Attach(target, copy_revision, base);
 				}
 
-				for (const auto& commit : commits)
+				for (const auto& commit : approved)
 				{
 					const std::string parent = Tip(Ref(target)).value_or("");
 					const std::string subject = Subject(commit);
@@ -1994,7 +2021,7 @@ namespace uam
 			{
 				Result result;
 				result.error = "The SVN mirror action failed; the diagnostic log has the reason.";
-				result.diagnostic = FirstLine(error.what());
+				result.diagnostic = "unexpected error";
 				return result;
 			}
 		}
@@ -2085,6 +2112,7 @@ namespace uam
 		{
 			result.published = progress.published;
 			result.copy_revision = progress.copy_revision;
+			result.changed = progress.changed;
 			result.svn_path = progress.svn_path;
 			result.git_dir = progress.git_dir;
 			result.upstream_ref = progress.upstream_ref;
@@ -2103,7 +2131,7 @@ namespace uam
 			const std::string step = args.empty() ? std::string{} : args.front();
 			args.insert(args.begin(), "--literal-pathspecs");
 			if (!run(SvnGitMirrorCommand{true, directory, std::move(args), {}, false, 0, stop}, output))
-				throw MirrorError{"Git refused a step of the SVN mirror; the diagnostic log has the reason.", "git " + step + ": " + FirstLine(output)};
+				throw MirrorError{"Git refused a step of the SVN mirror; the diagnostic log has the reason.", Detail("git", step, output)};
 			return output;
 		}
 
@@ -2136,7 +2164,7 @@ namespace uam
 			{
 				Result result;
 				result.error = "The SVN mirror action failed; the diagnostic log has the reason.";
-				result.diagnostic = FirstLine(error.what());
+				result.diagnostic = "unexpected error";
 				return result;
 			}
 		}
@@ -2206,38 +2234,54 @@ namespace uam
 
 	SvnGitMirrorChatState ReadSvnGitMirrorChatState(const SvnGitMirrorScope& scope, const fs::path& repository, const std::string& branch, const SvnGitMirrorRunner& run)
 	{
+		// Read-only and without the mirror's lock, so a panel refresh never blocks or fails a Pull or Publish: the person's
+		// checkout through `svn info`, the mirror's state file and refs, and the chat repository's branch.
 		return ChatGuarded<SvnGitMirrorChatState>([&]()
 		{
 			SvnGitMirrorChatState state;
-			const AppPathsForMirror paths{scope.data_root};
-			if (SvnGitMirrorOfChatRepository(paths, repository, run).empty()) { state.ok = true; return state; }
-			// The person's checkout names the path; reading it changes nothing.
-			const SvnGitMirrorResult mirror = OpenSvnGitMirror(scope, run);
-			if (!mirror.ok)
+			const fs::path mirror_git = SvnGitMirrorOfChatRepository({scope.data_root}, repository, run);
+			if (mirror_git.empty()) { state.ok = true; return state; }
+			Mirror reader(scope, run);
+			const Checkout checkout = reader.Identify();
+			const fs::path home = SvnGitMirrorDirectory(scope.data_root, checkout.root_url, checkout.uuid);
+			if ((home / "mirror.git").lexically_normal() != mirror_git) throw MirrorError{"This chat's SVN mirror is not the one for its workspace's repository."};
+			state.mirror = true;
+			state.git_dir = mirror_git;
+			state.svn_path = checkout.svn_path;
+			state.branch = branch;
+			state.upstream_ref = SvnPathToGitRef(kUpstreamPrefix, checkout.svn_path);
+			std::string text;
+			const Json records = ReadFileBytes(home / "state.json", text) ? Json::parse(text, nullptr, false) : Json();
+			if (records.is_object() && records.contains("paths") && records["paths"].is_object() && records["paths"].contains(checkout.svn_path) && records["paths"][checkout.svn_path].is_object())
+				state.revision = records["paths"][checkout.svn_path].value("last_rev", 0LL);
+			// The list is taken against the mirror's own upstream commit, never the chat repository's remote ref.
+			std::string output;
+			if (!run(SvnGitMirrorCommand{true, home, {"--git-dir=" + Utf8(mirror_git), "rev-parse", "--verify", "-q", state.upstream_ref + "^{commit}"}, {}, false, 0, scope.stop}, output))
+				throw MirrorError{"The mirror has no revisions of this path yet; pull from SVN first."};
+			const std::string upstream = Trim(output);
+			const std::string tip = Trim(ChatGit(run, repository, {"rev-parse", "--verify", "refs/heads/" + branch + "^{commit}"}, scope.stop));
+			if (!run(SvnGitMirrorCommand{true, repository, {"merge-base", "--is-ancestor", upstream, tip}, {}, false, 0, scope.stop}, output))
 			{
-				static_cast<SvnGitMirrorResult&>(state) = mirror;
-				state.mirror = true;
+				if (!Trim(output).empty()) throw MirrorError{"Git refused a step of the SVN mirror; the diagnostic log has the reason.", Detail("git", "merge-base", output)};
+				// A chat started from its own start commit (its checkout was newer than the mirror), or behind a rewrite.
+				state.rebase_required = true;
+				state.ok = true;
 				return state;
 			}
-			static_cast<SvnGitMirrorResult&>(state) = mirror;
-			state.mirror = true;
-			state.branch = branch;
-			std::string ignored;
-			RefreshSvnGitMirrorChatRepository(repository, run, ignored);
-			const std::string upstream = SvnGitMirrorRemoteRef(mirror.svn_path);
-			std::istringstream commits(ChatGit(run, repository, {"rev-list", "--reverse", "--topo-order", upstream + "..refs/heads/" + branch}));
+			std::istringstream commits(ChatGit(run, repository, {"rev-list", "--reverse", "--topo-order", upstream + ".." + tip}, scope.stop));
 			for (std::string commit; std::getline(commits, commit);)
 			{
 				commit = Trim(commit);
 				if (commit.empty()) continue;
 				SvnGitMirrorChatCommit entry;
 				entry.commit = commit;
-				entry.subject = Trim(ChatGit(run, repository, {"log", "-1", "--format=%s", commit}));
-				std::istringstream files(ChatGit(run, repository, {"-c", "core.quotePath=false", "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", commit}));
+				entry.subject = Trim(ChatGit(run, repository, {"log", "-1", "--format=%s", commit}, scope.stop));
+				std::istringstream files(ChatGit(run, repository, {"-c", "core.quotePath=false", "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", commit}, scope.stop));
 				for (std::string file; std::getline(files, file);)
 					if (!Trim(file).empty()) entry.files.push_back(Trim(file));
 				state.commits.push_back(std::move(entry));
 			}
+			state.ok = true;
 			return state;
 		});
 	}
@@ -2257,34 +2301,27 @@ namespace uam
 		return pulled;
 	}
 
-	SvnGitPublishResult PublishSvnGitMirrorChat(const SvnGitMirrorScope& scope, const fs::path& repository, const std::string& branch, const std::vector<std::string>& expected, SvnGitPublishRequest request, const SvnGitMirrorRunner& run)
+	SvnGitPublishResult PublishSvnGitMirrorChat(const SvnGitMirrorScope& scope, const fs::path& repository, const std::string& chat_id, const std::string& branch,
+	    const std::vector<std::string>& expected, const std::string& expected_svn_path, SvnGitPublishRequest request, const SvnGitMirrorRunner& run)
 	{
-		// The list the person (or the approval card) saw must still be exactly what would be published.
-		const SvnGitMirrorChatState state = ReadSvnGitMirrorChatState(scope, repository, branch, run);
 		SvnGitPublishResult result;
-		if (!state.ok || !state.mirror)
+		const fs::path mirror_git = SvnGitMirrorOfChatRepository({scope.data_root}, repository, run);
+		if (mirror_git.empty())
 		{
-			result.error = state.ok ? std::string("This chat does not work through the SVN mirror.") : state.error;
-			result.diagnostic = state.diagnostic;
+			result.error = "This chat does not work through the SVN mirror.";
 			return result;
 		}
-		std::vector<std::string> current;
-		for (const auto& commit : state.commits) current.push_back(commit.commit);
-		if (current != expected)
+		if (expected.empty() || chat_id.empty())
 		{
-			result.changed = true;
-			result.error = "The branch changed since its commits were shown; review them again.";
-			return result;
-		}
-		if (current.empty())
-		{
-			result.ok = true;
+			result.error = "Choose the commits to publish.";
 			return result;
 		}
 		const auto fetched = ChatGuarded<SvnGitMirrorResult>([&]()
 		{
-			// The chat's commits go into the mirror under the chat's branch name; nothing in SVN changes yet.
-			ChatGit(run, state.git_dir, {"--git-dir=" + Utf8(state.git_dir), "fetch", "-q", "--", Utf8(repository), "+refs/heads/" + branch + ":refs/heads/" + branch});
+			// The chat's branch goes into the mirror under a ref of this chat's own, so two chats with the same branch name
+			// never see each other's commits; the mirror then decides what would be published (PublishSvnGitBranch).
+			ChatGit(run, mirror_git, {"--git-dir=" + Utf8(mirror_git), "fetch", "-q", "--no-tags", "--", Utf8(repository),
+			    "+refs/heads/" + branch + ":" + SvnPathToGitRef("refs/uam-svn/chats", chat_id)}, scope.stop);
 			SvnGitMirrorResult ok;
 			ok.ok = true;
 			return ok;
@@ -2296,6 +2333,10 @@ namespace uam
 			return result;
 		}
 		request.branch = branch;
+		// The mirror lists the chat's branch from that chat's own ref and compares it with what was approved.
+		request.source = SvnPathToGitRef("refs/uam-svn/chats", chat_id);
+		request.expected_commits = expected;
+		request.expected_svn_path = expected_svn_path;
 		result = PublishSvnGitBranch(scope, request, run);
 		std::string error;
 		RefreshSvnGitMirrorChatRepository(repository, run, error);

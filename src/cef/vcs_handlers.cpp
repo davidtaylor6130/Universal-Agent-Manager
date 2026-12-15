@@ -1313,26 +1313,39 @@ void UamQueryHandler::HandleGetSvnMirrorState(CefRefPtr<CefBrowser> /*browser*/,
 		cb->Success(nlohmann::json{{"ok", true}, {"mirror", false}}.dump());
 		return;
 	}
+	// One read per chat at a time; cancellable through cancelVcsRequest. It is read-only and takes no mirror lock, and it
+	// runs on its own thread so a Pull, Publish or update never waits behind panel refreshes.
+	const std::string request_id = "svn-mirror-state:" + chat->id;
+	if (m_vcsRequestStops.contains(request_id)) { cb->Failure(409, "The SVN mirror state is already being read."); return; }
+	if (m_vcsRequestStops.size() >= kMaxVcsRequestsInFlight) { cb->Failure(429, "Wait for another repository request to finish."); return; }
 	ChatSession chat_snapshot = uam::CaptureVcsChatContext(*chat);
-	if (!m_vcsUpdates) m_vcsUpdates = CefThread::CreateThread("uam-vcs-updates");
-	RunAsyncCefQuery(m_vcsUpdates ? m_vcsUpdates->GetTaskRunner() : nullptr, m_asyncLifetime, cb,
-	    [data_root = m_app.data_root, chat = std::move(chat_snapshot)]()
-	    {
-		    const uam::SvnGitMirrorRunner run = uam::CreateSvnGitMirrorRunner();
-		    const SvnMirrorChat target = FindSvnMirrorChat(data_root, chat, run);
-		    if (target.repository.empty()) return AsyncSuccess(nlohmann::json{{"ok", true}, {"mirror", false}});
-		    const uam::SvnGitMirrorChatState state = uam::ReadSvnGitMirrorChatState({data_root, target.checkout}, target.repository, target.branch, run);
-		    if (!state.ok)
-		    {
-			    nlohmann::json failed = SvnMirrorFailure(state, "Could not read the SVN mirror.");
-			    failed["mirror"] = true;
-			    return AsyncSuccess(std::move(failed));
-		    }
-		    nlohmann::json commits = nlohmann::json::array();
-		    for (const auto& commit : state.commits) commits.push_back({{"commit", commit.commit}, {"subject", commit.subject}, {"files", commit.files}});
-		    return AsyncSuccess(nlohmann::json{{"ok", true}, {"mirror", state.mirror}, {"svnPath", state.svn_path}, {"branch", state.branch}, {"revision", state.revision}, {"commits", std::move(commits)}});
-	    },
-	    [](AsyncCefResult&) {});
+	const std::shared_ptr<std::stop_source> stop = std::make_shared<std::stop_source>();
+	m_vcsRequestStops[request_id] = stop;
+	if (!m_svnMirrorStateReads) m_svnMirrorStateReads = CefThread::CreateThread("uam-svn-mirror-state");
+	if (!RunAsyncCefQuery(m_svnMirrorStateReads ? m_svnMirrorStateReads->GetTaskRunner() : nullptr, m_asyncLifetime, cb,
+	        [data_root = m_app.data_root, chat = std::move(chat_snapshot), stop]()
+	        {
+		        const uam::SvnGitMirrorRunner run = uam::CreateSvnGitMirrorRunner();
+		        const SvnMirrorChat target = FindSvnMirrorChat(data_root, chat, run);
+		        if (target.repository.empty()) return AsyncSuccess(nlohmann::json{{"ok", true}, {"mirror", false}});
+		        const uam::SvnGitMirrorChatState state = uam::ReadSvnGitMirrorChatState({data_root, target.checkout, {}, stop->get_token()}, target.repository, target.branch, run);
+		        if (!state.ok)
+		        {
+			        nlohmann::json failed = SvnMirrorFailure(state, "Could not read the SVN mirror.");
+			        failed["mirror"] = true;
+			        return AsyncSuccess(std::move(failed));
+		        }
+		        nlohmann::json commits = nlohmann::json::array();
+		        for (const auto& commit : state.commits) commits.push_back({{"commit", commit.commit}, {"subject", commit.subject}, {"files", commit.files}});
+		        return AsyncSuccess(nlohmann::json{{"ok", true}, {"mirror", state.mirror}, {"svnPath", state.svn_path}, {"branch", state.branch}, {"revision", state.revision},
+		            {"rebaseRequired", state.rebase_required}, {"commits", std::move(commits)}});
+	        },
+	        [this, request_id, stop](AsyncCefResult&)
+	        {
+		        const auto found = m_vcsRequestStops.find(request_id);
+		        if (found != m_vcsRequestStops.end() && found->second == stop) m_vcsRequestStops.erase(found);
+	        }))
+		m_vcsRequestStops.erase(request_id);
 }
 
 void UamQueryHandler::HandlePullSvnMirror(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb)
@@ -1375,7 +1388,11 @@ void UamQueryHandler::HandlePublishSvnMirror(CefRefPtr<CefBrowser> browser, cons
 	if (chat->imported_read_only) { cb->Failure(409, "This chat's workspace is read-only."); return; }
 	if (!uam::paths::IsControllerLocalWorkspace(*chat) || !uam::paths::IsGitWorktreeIsolated(*chat)) { cb->Failure(409, "This chat does not work through the SVN mirror."); return; }
 	std::vector<std::string> commits;
-	if (!payload.contains("commits") || !ValidSvnMirrorCommitList(payload["commits"], commits)) { cb->Failure(400, "Publishing needs the list of commits that was shown."); return; }
+	if (!payload.contains("commits") || !ValidSvnMirrorCommitList(payload["commits"], commits) || commits.empty()) { cb->Failure(400, "Publishing needs the list of commits that was shown."); return; }
+	// The approved identity is the list and the SVN path the dialog showed; the mirror checks both before writing.
+	const nlohmann::json* svn_path_value = uam::nlohmann_json::FindStringField(payload, "svnPath");
+	if (svn_path_value == nullptr || svn_path_value->get_ref<const std::string&>().size() > 4096) { cb->Failure(400, "Publishing needs the SVN path that was shown."); return; }
+	const std::string svn_path = svn_path_value->get<std::string>();
 	const std::string request_id = "svn-mirror-publish:" + chat->id;
 	if (m_vcsRequestStops.contains(request_id)) { cb->Failure(409, "This chat is already publishing to SVN."); return; }
 	if (m_vcsRequestStops.size() >= kMaxVcsRequestsInFlight) { cb->Failure(429, "Wait for another repository request to finish."); return; }
@@ -1385,7 +1402,7 @@ void UamQueryHandler::HandlePublishSvnMirror(CefRefPtr<CefBrowser> browser, cons
 	m_vcsRequestStops[request_id] = stop;
 	if (!m_vcsUpdates) m_vcsUpdates = CefThread::CreateThread("uam-vcs-updates");
 	if (!RunAsyncCefQuery(m_vcsUpdates ? m_vcsUpdates->GetTaskRunner() : nullptr, m_asyncLifetime, cb,
-	        [data_root = m_app.data_root, chat = std::move(chat_snapshot), commits = std::move(commits), stop]()
+	        [data_root = m_app.data_root, chat = std::move(chat_snapshot), commits = std::move(commits), svn_path, stop]()
 	        {
 		        const uam::SvnGitMirrorRunner run = uam::CreateSvnGitMirrorRunner();
 		        const SvnMirrorChat target = FindSvnMirrorChat(data_root, chat, run);
@@ -1394,7 +1411,8 @@ void UamQueryHandler::HandlePublishSvnMirror(CefRefPtr<CefBrowser> browser, cons
 		        // (David, 2026-12-15).
 		        uam::SvnGitPublishRequest request;
 		        request.approval = {uam::SvnGitMirrorRequester::Person};
-		        const uam::SvnGitPublishResult published = uam::PublishSvnGitMirrorChat({data_root, target.checkout, {}, stop->get_token()}, target.repository, target.branch, commits, request, run);
+		        const uam::SvnGitPublishResult published = uam::PublishSvnGitMirrorChat({data_root, target.checkout, {}, stop->get_token()}, target.repository, chat.id, target.branch,
+		            commits, svn_path, request, run);
 		        nlohmann::json revisions = nlohmann::json::array();
 		        for (const auto& [commit, revision] : published.published) revisions.push_back({{"commit", commit}, {"revision", revision}});
 		        nlohmann::json reply = published.ok ? nlohmann::json{{"ok", true}} : SvnMirrorFailure(published, "Publishing to SVN failed; the diagnostic log has the reason.");

@@ -1413,11 +1413,16 @@ namespace uam
 
 		/// <summary>svn_publish_preview, svn_pull and svn_publish (#521): SVN and Git work for the calling chat's mirror on
 		/// the worker. A pull or publish reaches this only after the person's Allow, or directly in YOLO.</summary>
-		ToolResult SvnMirrorWork(const AppState& app, const ChatSession& chat, std::string_view method, const nlohmann::json& arguments, BackgroundReadWork& work)
+		ToolResult SvnMirrorWork(const AppState& app, const UamControlCapability& capability, const ChatSession& chat, std::string_view method,
+		                         const nlohmann::json& arguments, BackgroundReadWork& work)
 		{
 			if (!uam::paths::IsControllerLocalWorkspace(chat)) return {.error = "SVN through Git works for local workspaces only."};
-			uam_control_svn_mirror::Work job = uam_control_svn_mirror::MakeWork(method, app.data_root, chat, arguments,
-			    uam_control_svn_mirror::NeedsCard(method) && SvnMirrorCardRequired(app, chat));
+			// Below YOLO the card was shown and approved this list onto the preview's path; otherwise YOLO or the hidden
+			// setting skipped it, which the service records as such.
+			const SvnGitPublishApproval approval{SvnGitMirrorRequester::Agent,
+			    uam::command_safety::ParseTier(chat.command_safety_tier) == uam::command_safety::Tier::Yolo,
+			    app.settings.permission_remote_commits_without_approval};
+			uam_control_svn_mirror::Work job = uam_control_svn_mirror::MakeWork(method, app.data_root, chat, arguments, approval, capability.svn_publish_preview);
 			work = [job = std::move(job)](UamControlBackgroundRead& read)
 			{
 				uam_control_svn_mirror::WorkResult done = job(read.stop.get_token());
@@ -1443,7 +1448,7 @@ namespace uam
 			BackgroundReadWork work;
 			ToolResult prepared = method == "worktree_status" ? WorktreeStatusWork(app, *chat, work)
 			                    : method == "memory_search"   ? MemorySearchWork(app, *chat, arguments, work)
-			                    : uam_control_svn_mirror::IsSvnMirrorMethod(method) ? SvnMirrorWork(app, *chat, method, arguments, work)
+			                    : uam_control_svn_mirror::IsSvnMirrorMethod(method) ? SvnMirrorWork(app, capability, *chat, method, arguments, work)
 			                                                  : ToolResult{.error = "Unknown UAM control method."};
 			if (!prepared.ok || !work) return prepared;
 			auto read = std::make_shared<UamControlBackgroundRead>();
@@ -1506,9 +1511,11 @@ namespace uam
 				const ChatSession* chat = ChatDomainService().FindChatById(app, read->chat_id);
 				const ExecutionHost* host = chat == nullptr ? nullptr : execution_hosts::Find(app.settings.execution_hosts, chat->execution_host_id);
 				const bool same_host = host == nullptr ? !read->host.has_value() : read->host.has_value() && execution_hosts::SameConnection(*host, *read->host);
-				if (chat == nullptr || chat->metadata_incarnation != read->chat_incarnation || chat->workspace_directory != read->workspace ||
+				// A pull or publish has already changed SVN or the mirror: its real outcome is the reply, whatever the chat did meanwhile.
+				if (!uam_control_svn_mirror::NeedsCard(read->method) &&
+				    (chat == nullptr || chat->metadata_incarnation != read->chat_incarnation || chat->workspace_directory != read->workspace ||
 				    chat->workspace_worktree_directory != read->worktree || chat->execution_host_id != read->host_id || !same_host ||
-				    BackgroundReadScope(app, *chat, read->method) != read->scope)
+				    BackgroundReadScope(app, *chat, read->method) != read->scope))
 					result = {.error = read->method == "memory_search"
 					                       ? "This chat's memory scope changed while it was being searched, or memory was turned off. Ask again."
 					                       : "This chat's workspace changed while it was being read. Ask again."};
@@ -2749,6 +2756,8 @@ namespace uam
 			// An agent's SVN pull or publish asks the person below YOLO; a publish's card lists every commit (#521).
 			const ChatSession* svn_caller = uam_control_svn_mirror::NeedsCard(method) ? ChatDomainService().FindChatById(app, capability->session_chat_id) : nullptr;
 			if (uam_control_svn_mirror::NeedsCard(method) && svn_caller == nullptr) return reject("This chat is no longer available.");
+			if (svn_caller != nullptr && uam::approval_modes::AppApprovalModeOrEmpty(svn_caller->approval_mode) == uam::approval_modes::kPlanApprovalMode)
+				return reject("SVN pull and publish are not available in Plan mode; this request was rejected without changing anything.");
 			const bool svn_card = svn_caller != nullptr && SvnMirrorCardRequired(app, *svn_caller);
 			if (method == "svn_publish" && !svn_card)
 			{
