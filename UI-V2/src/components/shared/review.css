@@ -50,6 +50,8 @@
 .uam-rv-file:focus-within {
   outline: var(--focus-ring); outline-offset: var(--focus-offset);
 }
+/* Changed-file rows sit flush in a scrolling list, so their ring is drawn inside the row and no edge is clipped. */
+.uam-rv-file:focus-within { outline-offset: var(--focus-inset); }
 
 /* Segmented control: split/unified and scope toggles. */
 .uam-rv-segmented {
@@ -234,7 +236,7 @@
 
 .uam-rv-check-btn:disabled,
 .uam-rv-check-btn[aria-disabled="true"] { cursor: default; opacity: 0.5; }
-.uam-rv-check-btn:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-offset); }
+.uam-rv-check-btn:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-inset); }
 
 /* Changed files list: fixed 28px rows. Columns: checkbox | status | name + muted dir | stats | chevron. */
 .uam-rv-file {
@@ -267,7 +269,7 @@
   cursor: pointer;
 }
 
-.uam-rv-file__open:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-offset); }
+.uam-rv-file__open:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-inset); }
 
 .uam-rv-file__status {
   width: 24px;

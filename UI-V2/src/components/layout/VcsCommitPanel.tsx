@@ -5,7 +5,7 @@ import type { SvnMirrorCommit, SvnMirrorState, VcsMergeSource, VcsOpenInAction, 
 import { createRequestId, sendToCEF } from '../../ipc/cefBridge'
 import { Button, ConfirmDialog, Dialog, IconButton, MenuItem, MenuSelect, Notice, Presence, RowButton, SectionHeader, Tab, Tabs, Tooltip, ViewportMenu, usePresence } from '../ui'
 import { RepositoryDiffDialog } from '../shared/RepositoryDiffDialog'
-import { MERGE_TRACKING_LABEL, MERGE_TRACKING_NAME, MERGE_TRACKING_PROPERTY, MergeTrackingMark, isSvnMergeTrackingRow } from '../shared/svnMergeTracking'
+import { MERGE_TRACKING_LABEL, MERGE_TRACKING_NAME, MERGE_TRACKING_PROPERTY, MERGE_TRACKING_STAT, MERGE_TRACKING_TOOLTIP, MergeTrackingMark, isSvnMergeTrackingRow } from '../shared/svnMergeTracking'
 import { RecordedChatEdits } from './RecordedChatEdits'
 import { VcsHistory } from './VcsHistory'
 import { CODEX_ENABLED } from '../../config/buildFeatures'
@@ -74,11 +74,23 @@ function repositoryPath(location: string): string {
   return location.startsWith('^/') ? location.slice(1) : location
 }
 
+/** Where `text` names `path` as a whole path, or -1: `/branches/feature` inside `/branches/feature-2` does not count. A
+ * mention ends at the text's end, a space, a colon or comma, or a sentence-ending full stop. */
+export function pathMention(text: string, path: string): number {
+  if (!path) return -1
+  for (let at = text.indexOf(path); at >= 0; at = text.indexOf(path, at + 1)) {
+    const before = at === 0 ? ' ' : text[at - 1]
+    const after = text.slice(at + path.length)
+    if (/[\s(]/.test(before) && (after === '' || /^[\s:,]/.test(after) || /^\.(\s|$)/.test(after))) return at
+  }
+  return -1
+}
+
 /** A blocked source's reason, naming its path once: native's reasons mostly name it already. The path never breaks at its
  * hyphens, so it reads as one name. */
 function BlockedSourceReason({ source }: { source: VcsMergeSource }) {
   const path = <span className="whitespace-nowrap">{source.path}</span>
-  const at = source.blocked.indexOf(source.path)
+  const at = pathMention(source.blocked, source.path)
   if (at < 0) return <>{path}: {source.blocked}</>
   return <>{source.blocked.slice(0, at)}{path}{source.blocked.slice(at + source.path.length)}</>
 }
@@ -1018,7 +1030,7 @@ export function VcsCommitPanel() {
                   style={{ color: 'inherit' }}
                 >
                   <span className="uam-rv-file__status" data-conflict={conflict ? '' : undefined} style={{ color: conflict ? 'var(--warning)' : statusColor(file.status) }}>{conflict ? 'Conflict' : mergeTracking ? <MergeTrackingMark /> : file.status.trim() || 'M'}</span>
-                  <span className="uam-rv-file__path" title={conflict ? undefined : file.path}>
+                  <span className="uam-rv-file__path" title={conflict ? undefined : mergeTracking ? MERGE_TRACKING_TOOLTIP : file.path}>
                     <span className="uam-rv-file__name">{mergeTracking ? MERGE_TRACKING_NAME : file.path.split('/').pop()}</span>
                     {mergeTracking
                       ? <span className="uam-rv-file__dir">{MERGE_TRACKING_PROPERTY}</span>
@@ -1026,7 +1038,7 @@ export function VcsCommitPanel() {
                   </span>
                   <span className="uam-rv-file__stat">
                     {mergeTracking ? (
-                      <span className="text-[11px]" style={{ color: 'var(--text-3)' }}>property</span>
+                      <span className="text-[11px]" style={{ color: 'var(--text-3)' }}>{MERGE_TRACKING_STAT}</span>
                     ) : !lineStatsReady ? (
                       <span className="font-mono text-[11px]" style={{ color: 'var(--text-3)' }}>...</span>
                     ) : file.binary ? (
@@ -1178,7 +1190,8 @@ export function VcsCommitPanel() {
             {!merge.loading && (merge.sources ?? []).length > 0 && (merge.sources ?? []).every((source) => source.blocked) && (
               <span className="mt-3 block">
                 <Notice tone="warning" role="status" dismissible={false} title="Nothing can be merged now">
-                  {(merge.sources ?? []).map((source, index) => <span key={source.path}>{index > 0 ? ' ' : ''}<BlockedSourceReason source={source} /></span>)}
+                  {/* The first reason follows the title, as in the refusal box; each later one starts its own line. */}
+                  {(merge.sources ?? []).map((source, index) => <span key={source.path} className={index > 0 ? 'block' : undefined}><BlockedSourceReason source={source} /></span>)}
                 </Notice>
               </span>
             )}

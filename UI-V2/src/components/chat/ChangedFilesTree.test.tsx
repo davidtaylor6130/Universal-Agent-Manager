@@ -74,10 +74,18 @@ it('shows an uncommitted SVN merge root row as merge tracking, as the commit pan
   await act(async () => root.render(<ChangedFilesTree files={files} onOpenFile={vi.fn()} mergeTrackingPath="." />))
   const row = host.querySelector<HTMLElement>('[aria-label="Review the merge-tracking property change (svn:mergeinfo) on the working copy root"]')!
   expect(row).not.toBeNull()
-  expect(row.querySelector('.uam-tree-name')?.textContent).toBe('Merge tracking')
+  // As in the commit panel: the name with svn:mergeinfo beside it, in the UI font, and "property" in place of counts.
+  const name = row.querySelector<HTMLElement>('.uam-tree-name')!
+  expect(name.textContent).toBe('Merge tracking svn:mergeinfo')
+  expect(name.style.fontFamily).toBe('inherit')
   expect(row.querySelector('.uam-tree-status [data-merge-tracking-mark]')).not.toBeNull()
-  expect(row.querySelector('.uam-tree-counts')?.textContent).toBe('svn:mergeinfo')
-  expect(document.getElementById(row.getAttribute('aria-describedby')!)?.textContent).toContain('Merge-tracking property change')
+  expect(row.querySelector('.uam-tree-counts')?.textContent).toBe('property')
+  // The description adds what the label does not say, rather than repeating it.
+  const description = document.getElementById(row.getAttribute('aria-describedby')!)?.textContent ?? ''
+  expect(description).toContain('Records which revisions this merge brings in')
+  expect(description).not.toContain('merge-tracking property change')
+  // The tooltip names the row instead of showing its path, `.`.
+  await act(async () => { row.dispatchEvent(new MouseEvent('mouseover', { bubbles: true })); row.focus() })
   // Without a pending merge the same row stays an ordinary change.
   await act(async () => root.render(<ChangedFilesTree files={files} onOpenFile={vi.fn()} />))
   expect(host.querySelector('[aria-label="Review changes to ."] .uam-tree-status')?.textContent).toBe('M')

@@ -4,7 +4,7 @@ import { ChevronRight, Folder, FolderOpen } from 'lucide-react'
 import { Tooltip } from '../ui'
 import type { VcsChangedFile } from '../../store/useAppStore'
 import { buildChangedFilesTree, defaultExpandedFolderKeys, type ChangedTreeNode } from './changedFilesTreeModel'
-import { MERGE_TRACKING_DESCRIPTION, MERGE_TRACKING_LABEL, MERGE_TRACKING_NAME, MERGE_TRACKING_PROPERTY, MergeTrackingMark } from '../shared/svnMergeTracking'
+import { MERGE_TRACKING_DESCRIPTION, MERGE_TRACKING_LABEL, MERGE_TRACKING_NAME, MERGE_TRACKING_PROPERTY, MERGE_TRACKING_STAT, MERGE_TRACKING_TOOLTIP, MergeTrackingMark } from '../shared/svnMergeTracking'
 import './ChangedFilesTree.css'
 
 interface ChangedFilesTreeProps {
@@ -117,7 +117,7 @@ export function ChangedFilesTree({ files, selectedPath, onOpenFile, mergeTrackin
         const mergeTracking = node.kind === 'file' && mergeTrackingPath !== undefined && node.path === mergeTrackingPath
         // The letter and counts are visual; the row's description carries them in words.
         const counts = mergeTracking ? (
-          <span className="uam-tree-counts" aria-hidden style={{ color: 'var(--text-3)' }}>{MERGE_TRACKING_PROPERTY}</span>
+          <span className="uam-tree-counts" aria-hidden style={{ color: 'var(--text-3)', fontFamily: 'inherit' }}>{MERGE_TRACKING_STAT}</span>
         ) : node.kind === 'folder' ? (
           <span className="uam-tree-counts" aria-hidden><span style={{ color: 'var(--success)' }}>+{node.additions}</span><span style={{ color: 'var(--error)' }}>-{node.deletions}</span></span>
         ) : node.file.binary ? (
@@ -126,7 +126,7 @@ export function ChangedFilesTree({ files, selectedPath, onOpenFile, mergeTrackin
           <span className="uam-tree-counts" aria-hidden><span style={{ color: 'var(--success)' }}>+{node.file.additions}</span><span style={{ color: 'var(--error)' }}>-{node.file.deletions}</span></span>
         )
         return (
-          <Tooltip key={row.rowKey} label={node.path}>
+          <Tooltip key={row.rowKey} label={mergeTracking ? MERGE_TRACKING_TOOLTIP : node.path}>
           <div
             role="treeitem"
             ref={(element) => {
@@ -153,7 +153,12 @@ export function ChangedFilesTree({ files, selectedPath, onOpenFile, mergeTrackin
             ) : (
               <>
                 <span className="uam-tree-status" aria-hidden style={{ color: STATUS_TONE[status] ?? 'var(--text-3)' }}>{mergeTracking ? <MergeTrackingMark /> : status}</span>
-                <span className="uam-tree-name">{mergeTracking ? MERGE_TRACKING_NAME : node.name}</span>
+                {mergeTracking ? (
+                  /* The same name and property as the commit panel's row, in the UI font rather than the path font. */
+                  <span className="uam-tree-name" style={{ fontFamily: 'inherit' }}>
+                    {MERGE_TRACKING_NAME}<span style={{ color: 'var(--text-3)', fontFamily: 'var(--font-mono)' }}> {MERGE_TRACKING_PROPERTY}</span>
+                  </span>
+                ) : <span className="uam-tree-name">{node.name}</span>}
               </>
             )}
             {counts}
