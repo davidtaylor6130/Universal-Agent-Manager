@@ -158,8 +158,8 @@ namespace
 		UAM_ASSERT(created.status.managed_repository);
 		snapshot.worktree = uam::paths::PathFromUtf8(snapshot.chat.workspace_worktree_directory);
 		snapshot.repository = app.data_root / "worktrees" /
-		    uam::hashing::Hex64(uam::hashing::Fnv1a64(uam::paths::NormalizedPortablePathString(snapshot.folder))) /
-		    ("managed-repository-" + uam::hashing::Hex64(uam::hashing::Fnv1a64(id)));
+		    uam::hashing::Hex64Padded(uam::hashing::Fnv1a64(uam::paths::NormalizedPortablePathString(snapshot.folder))) /
+		    ("managed-repository-" + uam::hashing::Hex64Padded(uam::hashing::Fnv1a64(id)));
 		UAM_ASSERT(fs::is_directory(snapshot.repository / ".git"));
 		UAM_ASSERT(fs::is_regular_file(snapshot.worktree / ".git"));
 		return snapshot;
@@ -271,4 +271,90 @@ UAM_TEST(WorktreeRetentionRefusesSnapshotsOutsideTheirOwnedLayout)
 	UAM_ASSERT(git.RemoveManagedSnapshotRetentionCandidate(app.data_root, candidate, {}, *cleanup, {}, 1));
 	UAM_ASSERT(!fs::exists(snapshot.repository));
 	UAM_ASSERT(fs::exists(foreign / ".git"));
+}
+
+namespace
+{
+	/// An id whose snapshot folder and chat both hash to a key with a leading zero, so the unpadded form is shorter than 16.
+	std::string LeadingZeroSnapshotId(const fs::path& base, const std::string& prefix)
+	{
+		for (int index = 0; index < (1 << 20); ++index)
+		{
+			const std::string id = prefix + std::to_string(index);
+			const std::uint64_t folder = uam::hashing::Fnv1a64(uam::paths::NormalizedPortablePathString(base / (id + "-folder")));
+			if (uam::hashing::Hex64(folder).size() < 16 && uam::hashing::Hex64(uam::hashing::Fnv1a64(id)).size() < 16) return id;
+		}
+		throw TestFailure("No id with leading-zero keys was found.");
+	}
+
+	/// Renames a snapshot made with padded keys to the unpadded names written before keys were padded, then lets Git
+	/// repair the links between the repository and its worktree, which record absolute paths.
+	void MoveToUnpaddedKeys(PlainFolderSnapshot& snapshot)
+	{
+		const fs::path bucket = snapshot.repository.parent_path();
+		const std::string bucket_key = uam::paths::Utf8PathString(bucket.filename());
+		const std::string repository_key = uam::paths::Utf8PathString(snapshot.repository.filename()).substr(std::string_view("managed-repository-").size());
+		const fs::path legacy_bucket = bucket.parent_path() / bucket_key.substr(bucket_key.find_first_not_of('0'));
+		const fs::path relative_worktree = snapshot.worktree.lexically_relative(bucket);
+		fs::rename(bucket, legacy_bucket);
+		const fs::path legacy_repository = legacy_bucket / ("managed-repository-" + repository_key.substr(repository_key.find_first_not_of('0')));
+		fs::rename(legacy_bucket / snapshot.repository.filename(), legacy_repository);
+		snapshot.repository = legacy_repository;
+		snapshot.worktree = legacy_bucket / relative_worktree;
+		UAM_ASSERT(RunGitForTest(snapshot.repository, "worktree repair " + ShellQuoteForTest(snapshot.worktree.string())));
+		UAM_ASSERT(RunGitForTest(snapshot.worktree, "status --short"));
+	}
+}
+
+UAM_TEST(WorktreeRetentionPadsLeadingZeroKeysAndStillCleansUnpaddedOnes)
+{
+	// Keys are written as 16 hex digits; the unpadded form older versions wrote is still recognised.
+	UAM_ASSERT_EQ(uam::WorktreeStorageKey(0x0123456789abcdefULL), std::string("0123456789abcdef"));
+	for (const std::string_view key : {"0", "123456789abcdef", "0123456789abcdef"}) UAM_ASSERT(uam::IsWorktreeStorageKey(key));
+	for (const std::string_view key : {"", "00123456789abcdef", "0123456789ABCDEF", "012345678g"}) UAM_ASSERT(!uam::IsWorktreeStorageKey(key));
+	UAM_ASSERT(uam::MatchesWorktreeStorageKey("0123456789abcdef", 0x0123456789abcdefULL));
+	UAM_ASSERT(uam::MatchesWorktreeStorageKey("123456789abcdef", 0x0123456789abcdefULL));
+	UAM_ASSERT(!uam::MatchesWorktreeStorageKey("23456789abcdef", 0x0123456789abcdefULL));
+	if (!GitAvailableForTests()) return;
+	TempDir temp("uam-retention-leading-zero");
+	uam::AppState app;
+	app.data_root = temp.root / "data";
+	app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+
+	// A new snapshot whose keys start with zero is stored under padded names.
+	PlainFolderSnapshot padded = CreatePlainFolderSnapshot(app, temp.root, LeadingZeroSnapshotId(temp.root, "padded-"));
+	const std::string padded_bucket = uam::paths::Utf8PathString(padded.repository.parent_path().filename());
+	UAM_ASSERT(padded_bucket.size() == 16 && padded_bucket.front() == '0');
+	UAM_ASSERT_EQ(uam::paths::Utf8PathString(padded.repository.filename()).size(), std::string_view("managed-repository-").size() + 16);
+
+	// Snapshots written before keys were padded: one still used by a live chat, one orphaned.
+	PlainFolderSnapshot live = CreatePlainFolderSnapshot(app, temp.root, LeadingZeroSnapshotId(temp.root, "live-"));
+	PlainFolderSnapshot orphan = CreatePlainFolderSnapshot(app, temp.root, LeadingZeroSnapshotId(temp.root, "orphan-"));
+	MoveToUnpaddedKeys(live);
+	MoveToUnpaddedKeys(orphan);
+	UAM_ASSERT(uam::paths::Utf8PathString(orphan.repository.parent_path().filename()).size() < 16);
+	// The live chat still finds its snapshot under the older names.
+	UAM_ASSERT(uam::DescribeLocalSnapshotSource(app, live.chat) == uam::LocalSnapshotSourceKind::Folder);
+	UAM_ASSERT(uam::GitWorktreeService().Status(app, live.chat).managed_repository);
+	app.chats.push_back(live.chat);
+	for (const PlainFolderSnapshot* snapshot : {&padded, &orphan})
+		UAM_ASSERT(!ChatRepository::DeleteChatStorageFiles(app.data_root, snapshot->chat.id).Failed());
+	for (const PlainFolderSnapshot* snapshot : {&padded, &live, &orphan})
+	{
+		AgeTree(snapshot->repository);
+		AgeTree(snapshot->worktree);
+	}
+
+	uam::WorktreeRetentionService service;
+	std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+	RunRetentionPasses(service, app, now);
+	// Removing a worktree touches its repository, which then ages again before it can go.
+	for (const PlainFolderSnapshot* snapshot : {&padded, &live, &orphan}) AgeTree(snapshot->repository);
+	RunRetentionPasses(service, app, now);
+	service.Stop();
+
+	// Orphans go under either key form; the live chat keeps its older-named snapshot and worktree.
+	UAM_ASSERT(!fs::exists(padded.worktree) && !fs::exists(padded.repository));
+	UAM_ASSERT(!fs::exists(orphan.worktree) && !fs::exists(orphan.repository));
+	UAM_ASSERT(fs::exists(live.worktree / ".git") && fs::exists(live.repository / ".git"));
 }

@@ -2,6 +2,7 @@
 
 #include "common/state/app_state.h"
 
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <stop_token>
@@ -76,6 +77,15 @@ namespace uam
 		std::string diff;
 		std::string message;
 	};
+
+	/// <summary>Worktree storage names a source folder's bucket (`worktrees/<key>`) and a chat's snapshot
+	/// (`managed-repository-<key>`) by a 64-bit hash written as 16 lowercase hex digits. Folders written before #1264 used the
+	/// unpadded form, which drops leading zeros; those are still recognised, and reused while they exist.</summary>
+	std::string WorktreeStorageKey(std::uint64_t value);
+	/// <summary>1 to 16 lowercase hex digits: the padded key or an older unpadded one.</summary>
+	bool IsWorktreeStorageKey(std::string_view value);
+	/// <summary>True when `folder_key` names `value` in either the padded or the older unpadded form.</summary>
+	bool MatchesWorktreeStorageKey(std::string_view folder_key, std::uint64_t value);
 
 	/// A plain-folder snapshot being deleted is first renamed to `<bucket>/<prefix><id hash>`; retention finishes any it finds.
 	inline constexpr std::string_view kManagedSnapshotTombstonePrefix = "removing-managed-repository-";

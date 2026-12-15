@@ -348,11 +348,25 @@ namespace uam
 			return nearest.svn ? LocalSnapshotSource::Svn : LocalSnapshotSource::Plain;
 		}
 
+		/// `parent/<prefix><padded key>`, or the older unpadded name when only that folder exists, so storage written before
+		/// keys were padded keeps resolving. Only a key with a leading zero has two spellings, so the check rarely touches the disk.
+		std::filesystem::path KeyedStorageFolder(const std::filesystem::path& parent, std::string_view prefix, const std::uint64_t value)
+		{
+			const std::filesystem::path padded = parent / uam::paths::PathFromUtf8(std::string(prefix) + WorktreeStorageKey(value));
+			const std::string legacy_key = uam::hashing::Hex64(value);
+			if (legacy_key.size() == 16) return padded;
+			const std::filesystem::path legacy = parent / uam::paths::PathFromUtf8(std::string(prefix) + legacy_key);
+			return !uam::paths::PathExistsNoThrow(padded) && uam::paths::PathExistsNoThrow(legacy) ? legacy : padded;
+		}
+
+		std::filesystem::path WorktreeBucket(const std::filesystem::path& data_root, const std::filesystem::path& source_root)
+		{
+			return KeyedStorageFolder(data_root / "worktrees", {}, uam::hashing::Fnv1a64(uam::paths::NormalizedPortablePathString(source_root)));
+		}
+
 		std::filesystem::path WorktreeRootForChat(const AppState& app, const std::filesystem::path& source_root, const std::string& relative_name)
 		{
-			const std::string normalized_source_root = uam::paths::NormalizedPortablePathString(source_root);
-			const std::string repo_key = uam::hashing::Hex64(uam::hashing::Fnv1a64(normalized_source_root));
-			const std::filesystem::path root = app.data_root / "worktrees" / repo_key;
+			const std::filesystem::path root = WorktreeBucket(app.data_root, source_root);
 			return relative_name.empty() ? root : root / uam::paths::PathFromUtf8(relative_name);
 		}
 
@@ -395,9 +409,7 @@ namespace uam
 
 		std::filesystem::path ManagedRepositoryRoot(const AppState& app, const std::filesystem::path& source_root, const std::string& chat_id)
 		{
-			const std::string normalized_source_root = uam::paths::NormalizedPortablePathString(source_root);
-			const std::string repo_key = uam::hashing::Hex64(uam::hashing::Fnv1a64(normalized_source_root));
-			return app.data_root / "worktrees" / repo_key / ("managed-repository-" + uam::hashing::Hex64(uam::hashing::Fnv1a64(chat_id)));
+			return KeyedStorageFolder(WorktreeBucket(app.data_root, source_root), "managed-repository-", uam::hashing::Fnv1a64(chat_id));
 		}
 
 		bool PathIsWithin(const std::filesystem::path& candidate, const std::filesystem::path& parent)
@@ -415,10 +427,10 @@ namespace uam
 			return true;
 		}
 
-		/// `<data root>/worktrees/<16 hex>/managed-repository-<16 hex>`: a plain-folder snapshot that UAM owns.
+		/// `<data root>/worktrees/<key>/managed-repository-<key>`: a plain-folder snapshot that UAM owns. Keys may be the older unpadded form.
 		bool IsManagedSnapshotRepository(const std::filesystem::path& data_root, const std::filesystem::path& repository)
 		{
-			const auto is_key = [](const std::string& value) { return value.size() == 16 && value.find_first_not_of("0123456789abcdef") == std::string::npos; };
+			const auto is_key = [](const std::string& value) { return IsWorktreeStorageKey(value); };
 			const std::string name = uam::paths::Utf8PathString(repository.filename());
 			constexpr std::string_view prefix = "managed-repository-";
 			std::error_code error;
@@ -1272,6 +1284,21 @@ namespace uam
 			return message + " " + std::string(kSnapshotPatchPortNotice);
 		}
 	} // namespace
+
+	std::string WorktreeStorageKey(const std::uint64_t value)
+	{
+		return uam::hashing::Hex64Padded(value);
+	}
+
+	bool IsWorktreeStorageKey(const std::string_view value)
+	{
+		return !value.empty() && value.size() <= 16 && value.find_first_not_of("0123456789abcdef") == std::string_view::npos;
+	}
+
+	bool MatchesWorktreeStorageKey(const std::string_view folder_key, const std::uint64_t value)
+	{
+		return folder_key == WorktreeStorageKey(value) || folder_key == uam::hashing::Hex64(value);
+	}
 
 	LocalSnapshotSourceKind DescribeLocalSnapshotSource(const AppState& app, const ChatSession& chat, std::filesystem::path* source_out)
 	{
@@ -2619,8 +2646,8 @@ namespace uam
 		if (!query(source_root, "rev-parse --show-toplevel", repository_root)) return false;
 		// A plain-folder snapshot's worktrees share the bucket of the folder it copied, which holds the snapshot repository itself.
 		const std::filesystem::path repository_path = uam::paths::PathFromUtf8(repository_root);
-		const std::filesystem::path bucket = IsManagedSnapshotRepository(data_root, repository_path) ? data_root / "worktrees" / repository_path.parent_path().filename() : data_root / "worktrees" /
-		    uam::hashing::Hex64(uam::hashing::Fnv1a64(uam::paths::NormalizedPortablePathString(repository_path)));
+		const std::filesystem::path bucket = IsManagedSnapshotRepository(data_root, repository_path) ? data_root / "worktrees" / repository_path.parent_path().filename()
+		    : WorktreeBucket(data_root, repository_path);
 		const std::filesystem::path absolute = uam::paths::AbsolutePathNoThrow(worktree).lexically_normal();
 		const std::filesystem::path owned_root = uam::paths::AbsolutePathNoThrow(bucket).lexically_normal();
 		if (absolute == owned_root || !PathIsWithin(absolute, owned_root)) return false;

@@ -3277,7 +3277,7 @@ UAM_TEST(MessageBranchFromManagedWorkspaceCreatesIndependentManagedRepository)
 	UAM_ASSERT_EQ(ReadFile(branch_worktree / "app.txt"), std::string("source\n"));
 	UAM_ASSERT_EQ(ReadFile(source_worktree / "app.txt"), std::string("source branch baseline\n"));
 	const fs::path branch_repository = branch_worktree.parent_path().parent_path() /
-	    ("managed-repository-" + uam::hashing::Hex64(uam::hashing::Fnv1a64(branch->id)));
+	    ("managed-repository-" + uam::hashing::Hex64Padded(uam::hashing::Fnv1a64(branch->id)));
 	UAM_ASSERT(fs::is_directory(branch_repository));
 	UAM_ASSERT_EQ(ReadFile(source_root / "app.txt"), std::string("source\n"));
 }
@@ -3357,7 +3357,7 @@ UAM_TEST(MessageBranchRetryFailureCleansUpNewIsolatedWorktree)
 	UAM_ASSERT(fs::exists(source_worktree));
 	const fs::path worktree_parent = source_worktree.parent_path().parent_path();
 	UAM_ASSERT(!fs::exists(worktree_parent / branch_id));
-	UAM_ASSERT(!fs::exists(worktree_parent / ("managed-repository-" + uam::hashing::Hex64(uam::hashing::Fnv1a64(branch_id)))));
+	UAM_ASSERT(!fs::exists(worktree_parent / ("managed-repository-" + uam::hashing::Hex64Padded(uam::hashing::Fnv1a64(branch_id)))));
 	std::size_t remaining_worktrees = 0;
 	for (const fs::directory_entry& entry : fs::recursive_directory_iterator(worktree_parent))
 	{

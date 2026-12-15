@@ -2568,7 +2568,7 @@ UAM_TEST(ImportedChatsLinkRemovedManagedWorktreesAndBundlesToWorkspaceFolders)
 	const std::vector<ChatFolder> folders = {broad, folder};
 	// The managed worktree was removed: only its <data-root>/worktrees/<source key>/<branch> path remains.
 	const fs::path worktrees = temp.root / "other-data-root" / "worktrees";
-	const fs::path removed = worktrees / uam::hashing::Hex64(uam::hashing::Fnv1a64(uam::paths::NormalizedPortablePathString(repo))) / "codex" / "fix-676";
+	const fs::path removed = worktrees / uam::hashing::Hex64Padded(uam::hashing::Fnv1a64(uam::paths::NormalizedPortablePathString(repo))) / "codex" / "fix-676";
 	UAM_ASSERT(!fs::exists(removed));
 	// The registered source wins over a broad folder that merely contains the data root.
 	UAM_ASSERT_EQ(uam::FindImportedWorkspaceFolder(folders, removed / "src")->id, folder.id);
