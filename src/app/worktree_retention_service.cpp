@@ -25,13 +25,13 @@ namespace uam
 		void ProtectSnapshotNames(std::unordered_set<std::string>& names, const std::string& chat_id)
 		{
 			const std::uint64_t hash = hashing::Fnv1a64(chat_id);
-			names.insert(std::string(kManagedSnapshotPrefix) + WorktreeStorageKey(hash));
+			names.insert(std::string(kManagedSnapshotPrefix) + hashing::WorktreeStorageKey(hash));
 			names.insert(std::string(kManagedSnapshotPrefix) + hashing::Hex64(hash));
 		}
 
 		bool IsManagedSnapshotName(const std::string& name)
 		{
-			return name.starts_with(kManagedSnapshotPrefix) && IsWorktreeStorageKey(std::string_view(name).substr(kManagedSnapshotPrefix.size()));
+			return name.starts_with(kManagedSnapshotPrefix) && hashing::IsWorktreeStorageKey(std::string_view(name).substr(kManagedSnapshotPrefix.size()));
 		}
 	}
 
@@ -182,7 +182,7 @@ namespace uam
 			if (++visited >= 4096 || stop.stop_requested() || std::chrono::steady_clock::now() >= deadline || result.candidates.size() >= 32) break;
 			const std::filesystem::path bucket = bucket_iterator->path();
 			const std::string key = paths::Utf8PathString(bucket.filename());
-			if (!IsWorktreeStorageKey(key) ||
+			if (!hashing::IsWorktreeStorageKey(key) ||
 			    paths::IsLinkOrReparsePointNoThrow(bucket) || !paths::IsDirectoryNoThrow(bucket)) continue;
 			std::deque<std::pair<std::filesystem::path, int>> directories{{bucket, 0}};
 			while (!directories.empty() && visited < 4096 && result.candidates.size() < 32 && !stop.stop_requested() && std::chrono::steady_clock::now() < deadline)
@@ -236,7 +236,7 @@ namespace uam
 						// A plain-folder snapshot's repository lives in this bucket; its worktrees follow the same rules.
 						const std::string source_name = paths::Utf8PathString(source.filename());
 						const bool managed_source = IsManagedSnapshotName(source_name) && paths::Utf8PathString(source.parent_path().filename()) == key;
-						if ((managed_source ? protected_snapshot_names.contains(source_name) : !MatchesWorktreeStorageKey(key, hashing::Fnv1a64(paths::NormalizedPortablePathString(source)))) ||
+						if ((managed_source ? protected_snapshot_names.contains(source_name) : !hashing::MatchesWorktreeStorageKey(key, hashing::Fnv1a64(paths::NormalizedPortablePathString(source)))) ||
 						    paths::IsSameOrInsideRoot(path, source)) continue;
 						GitWorktreeRetentionCandidate candidate;
 						if (worktrees.InspectRetentionCandidate(snapshot.data_root, source, path, protected_paths, candidate, stop, snapshot.retention_days))

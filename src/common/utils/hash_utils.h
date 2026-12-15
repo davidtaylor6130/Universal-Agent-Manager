@@ -69,4 +69,25 @@ namespace uam::hashing
 		}
 		return hex;
 	}
+
+	/// <summary>Worktree storage names a source folder's bucket (`worktrees/<key>`) and a chat's snapshot
+	/// (`managed-repository-<key>`) by a 64-bit hash written as 16 lowercase hex digits. Folders written before #1264 used
+	/// Hex64's unpadded form, which drops leading zeros; those are still recognised and reused.</summary>
+	inline std::string WorktreeStorageKey(std::uint64_t value)
+	{
+		return Hex64Padded(value);
+	}
+
+	/// <summary>A key in either spelling: exactly 16 lowercase hex digits, or the unpadded form (no leading zero, or `0`).</summary>
+	inline bool IsWorktreeStorageKey(std::string_view value)
+	{
+		if (value.empty() || value.size() > 16 || value.find_first_not_of("0123456789abcdef") != std::string_view::npos) return false;
+		return value.size() == 16 || value.front() != '0' || value == "0";
+	}
+
+	/// <summary>True when `folder_key` names `value` in either the padded or the older unpadded form.</summary>
+	inline bool MatchesWorktreeStorageKey(std::string_view folder_key, std::uint64_t value)
+	{
+		return folder_key == Hex64Padded(value) || folder_key == Hex64(value);
+	}
 } // namespace uam::hashing
