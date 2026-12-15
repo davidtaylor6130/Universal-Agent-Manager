@@ -26,6 +26,10 @@ namespace uam::uam_control_svn_mirror
 	/// one card per list; a changed list asks again).
 	std::string CardQuestion(std::string_view method, const nlohmann::json& arguments, const nlohmann::json& preview, std::string& refusal);
 
+	/// The svn_publish card's structured content: {svnPath, commits: [{commit, subject, files}]} for exactly the requested
+	/// commits of the preview (each line bounded as in the question text); null when CardQuestion would refuse.
+	nlohmann::json CardData(std::string_view method, const nlohmann::json& arguments, const nlohmann::json& preview);
+
 	struct WorkResult
 	{
 		bool ok = false;

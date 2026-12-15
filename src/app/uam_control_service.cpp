@@ -2788,7 +2788,8 @@ namespace uam
 					    " run and its descendants? " + uam::strings::SafeLine(run->task, 160, true);
 				}
 				ToolResult held = QueueApproval(app, *capability, {.request_id = request_id, .method = method, .question = std::move(cancellation_question),
-				    .rule_hold = rule_hold, .tool_arguments = arguments});
+				    .rule_hold = rule_hold, .tool_arguments = arguments,
+				    .svn_publish = svn_card ? uam_control_svn_mirror::CardData(method, arguments, capability->svn_publish_preview) : nlohmann::json()});
 				if (!held.deferred) return reject(std::move(held.error));
 				// The tool server can keep waiting only after it sees the held marker.
 				if (!uam::io::WriteTextFile(HeldMarkerPath(capability->directory, request_id), "held"))
@@ -3773,6 +3774,8 @@ namespace uam
 				{
 					question.header = uam_control_svn_mirror::CardHeader(capability.pending_approval->method);
 					question.question = capability.pending_approval->question;
+					// The card's commits and path as data, so the composer can lay them out; the text stays as the fallback.
+					input.svn_publish = capability.pending_approval->svn_publish;
 				}
 				question.options = {{"Allow", "Run this tool call once."}, {"Deny", "Do not run it."}};
 				input.questions.push_back(std::move(question));

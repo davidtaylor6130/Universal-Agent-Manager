@@ -26,6 +26,7 @@ import type {
   AcpPendingPermission,
   AcpPendingUserInput,
   AcpSecretRequest,
+  AcpSvnPublishCard,
   AcpPermissionOption,
   AcpPlanEntry,
   AcpProviderUsage,
@@ -716,14 +717,27 @@ export function sanitizeSecretRequest(value: unknown): AcpSecretRequest | undefi
   }
 }
 
+/** An svn_publish card's data, whole or not at all: a card that cannot show every commit falls back to its text. */
+export function sanitizeSvnPublishCard(value: unknown): AcpSvnPublishCard | undefined {
+  if (!isRecord(value) || !isString(value.svnPath) || !Array.isArray(value.commits) || value.commits.length === 0 || value.commits.length > 1000) return undefined
+  const commits: AcpSvnPublishCard['commits'] = []
+  for (const item of value.commits) {
+    if (!isRecord(item) || !isString(item.commit) || !item.commit || !isString(item.subject) || !Array.isArray(item.files) || !item.files.every(isString)) return undefined
+    commits.push({ commit: item.commit, subject: item.subject, files: [...item.files] as string[] })
+  }
+  return { svnPath: value.svnPath, commits }
+}
+
 export function sanitizePendingUserInput(value: unknown): AcpPendingUserInput | null {
   if (value == null) return null
   if (!isRecord(value)) return null
   const requestId = stringOr(value.requestId)
   if (!requestId) return null
   const secretRequest = sanitizeSecretRequest(value.secretRequest)
+  const svnPublish = sanitizeSvnPublishCard(value.svnPublish)
   return {
     ...(secretRequest ? { secretRequest } : {}),
+    ...(svnPublish ? { svnPublish } : {}),
     requestId,
     itemId: stringOr(value.itemId),
     status: stringOr(value.status),

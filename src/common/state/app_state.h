@@ -501,6 +501,9 @@ namespace uam
 		std::vector<AcpUserInputQuestionState> questions;
 		/// Present only for a UAM `secret_request` card: its display details, never the value.
 		nlohmann::json secret_request;
+		/// Present only for an agent's `svn_publish` card (#521): {svnPath, commits: [{commit, subject, files}]}, exactly what
+		/// Allow approves; the question text stays as the fallback and the accessible description.
+		nlohmann::json svn_publish;
 	};
 
 	struct PendingModelDiscoveryRetry
@@ -550,6 +553,8 @@ namespace uam
 			/// validated arguments only after the user's Allow.
 			bool rule_hold = false;
 			nlohmann::json tool_arguments;
+			/// An svn_publish card's commits and SVN path, from the preview it was asked from.
+			nlohmann::json svn_publish;
 			/// Present while UAM's AI reviewer judges this request; the card shows only if it returns no verdict.
 			std::shared_ptr<UamControlToolReview> review;
 		};

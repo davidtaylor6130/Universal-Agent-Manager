@@ -1294,6 +1294,12 @@ namespace
 		nlohmann::json one{{"svnPath", "trunk"}, {"commits", {{{"commit", ids[0]}, {"subject", std::string(5000, 'x')}, {"files", {"a.txt"}}}, {{"commit", ids[1]}, {"subject", "Second"}, {"files", {"b.txt"}}}}}};
 		const std::string capped = tools::CardQuestion("svn_publish", {{"commits", {ids[0], ids[1]}}}, one, refusal);
 		Check(refusal.empty() && capped.find("2. Second\n    b.txt") != std::string::npos && capped.size() < 600, "a long subject is capped and cannot hide the rest: " + std::to_string(capped.size()));
+		// The card's structured data: exactly the requested commits, bounded like the text, with the path.
+		const nlohmann::json data = tools::CardData("svn_publish", {{"commits", {ids[0], ids[1]}}}, one);
+		Check(data["svnPath"] == "trunk" && data["commits"].size() == 2 && data["commits"][0]["subject"].get<std::string>().size() <= 125 &&
+		        data["commits"][1]["subject"] == "Second" && data["commits"][1]["files"] == nlohmann::json::array({"b.txt"}), "the card data matches the approved list");
+		Check(tools::CardData("svn_publish", {{"commits", ids}}, preview).is_null() && tools::CardData("svn_pull", nlohmann::json::object(), one).is_null(),
+		    "no card data where no card would be shown, or for a pull");
 		std::cout << "PASS: AgentCardRefusesWhatItCannotShowAndCapsLongNames\n";
 	}
 

@@ -175,6 +175,13 @@ UAM_TEST(UamSvnPublishAsksOnceForTheWholeListAndPublishesExactlyIt)
 	const std::string question = card->questions.front().question;
 	UAM_ASSERT(question.find("Publish 2 commits to SVN path trunk") != std::string::npos);
 	UAM_ASSERT(question.find("1. Add one\n    one.txt") != std::string::npos && question.find("2. Add two\n    two.txt") != std::string::npos);
+	// The same list as data for the composer's card: the path and exactly the commits Allow approves, with every file.
+	const nlohmann::json& data = card->svn_publish;
+	UAM_ASSERT_EQ(data.value("svnPath", ""), std::string("trunk"));
+	UAM_ASSERT_EQ(data["commits"].size(), std::size_t{2});
+	UAM_ASSERT(data["commits"][0]["commit"] == ids[0] && data["commits"][1]["commit"] == ids[1]);
+	UAM_ASSERT_EQ(data["commits"][0].value("subject", ""), std::string("Add one"));
+	UAM_ASSERT(data["commits"][1]["files"] == nlohmann::json::array({"two.txt"}));
 	// Deny writes nothing.
 	f.Answer("Deny");
 	nlohmann::json reply = f.AwaitReply("publish-1");
@@ -248,6 +255,8 @@ UAM_TEST(UamSvnToolsSkipTheCardOnlyInYoloOrWithTheHiddenSettingAndNeverInPlan)
 	UAM_ASSERT(f.Call("pull-1", "svn_pull").value("pendingApproval", false));
 	auto card = uam::UamControlService::PendingApprovalForChat(f.app, f.Chat().id);
 	UAM_ASSERT(card.has_value() && card->questions.front().header == "Pull from SVN");
+	// The pull card stays a plain question.
+	UAM_ASSERT(card->svn_publish.is_null());
 	f.Answer("Allow");
 	UAM_ASSERT(f.AwaitReply("pull-1").value("ok", false));
 	// Plan mode and a read-only agent cannot ask at all.

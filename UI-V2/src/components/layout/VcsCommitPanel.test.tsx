@@ -695,6 +695,19 @@ describe('SVN through Git', () => {
     expect(host.querySelector('[role="status"]')!.textContent).toContain('SVN could not be reached.')
   })
 
+  it('lists every file of a long commit in full inside the scrolling dialog body', async () => {
+    const files = Array.from({ length: 60 }, (_, index) => `branches/feature-login/src/deeply/nested/module${index}/implementation-file-${index}.c`)
+    useAppStore.setState({ getSvnMirrorState: vi.fn(async () => state({ commits: [{ commit: 'c9', subject: 'Large change', files }] })) })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await act(async () => buttonByText('Publish to SVN')!.click())
+    const open = dialog()!
+    const shown = [...open.querySelectorAll('ol[aria-label="Commits to publish"] ul li')]
+    expect(shown.map((file) => file.textContent)).toEqual(files)
+    // Names are never cut: they wrap, and the list sits in the dialog's scrolling body.
+    for (const file of shown) expect(file.className).not.toContain('truncate')
+    expect(open.querySelector('ol[aria-label="Commits to publish"]')!.closest('.uam-dialog__body')).not.toBeNull()
+  })
+
   it('lists every commit and its files in the Publish dialog and sends exactly the shown ids', async () => {
     const publish = vi.fn(async (): Promise<PublishResult> => ({ ok: true, error: '', published: [{ commit: 'c1', revision: 12 }, { commit: 'c2', revision: 13 }], changed: false }))
     useAppStore.setState({ getSvnMirrorState: vi.fn(async () => state()), publishSvnMirror: publish })
@@ -706,8 +719,9 @@ describe('SVN through Git', () => {
     const items = [...open.querySelectorAll('ol[aria-label="Commits to publish"] > li')]
     expect(items.map((item) => item.querySelector('.font-medium')!.textContent)).toEqual(['Add the parser', 'Wire the parser in'])
     expect([...items[0].querySelectorAll('ul li')].map((file) => file.textContent)).toEqual(['src/parser.c', 'src/parser.h'])
-    expect(items[1].querySelectorAll('ul li')).toHaveLength(9)
-    expect(items[1].textContent).toContain('and 3 more')
+    // Every file of every commit, with nothing summarised (David, 2026-12-15).
+    expect([...items[1].querySelectorAll('ul li')].map((file) => file.textContent)).toEqual(Array.from({ length: 11 }, (_, index) => `src/file${index}.c`))
+    expect(items[1].textContent).not.toContain('more')
     expect(document.activeElement).toBe(buttonByText('Cancel', open))
     expect(publish).not.toHaveBeenCalled()
     await act(async () => buttonByText('Publish 2 commits', open)!.click())

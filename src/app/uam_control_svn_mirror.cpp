@@ -110,6 +110,23 @@ namespace uam::uam_control_svn_mirror
 		return question;
 	}
 
+	nlohmann::json CardData(std::string_view method, const nlohmann::json& arguments, const nlohmann::json& preview)
+	{
+		std::string refusal;
+		if (method != "svn_publish" || CardQuestion(method, arguments, preview, refusal).empty() || !refusal.empty()) return nullptr;
+		const std::size_t count = arguments["commits"].size();
+		nlohmann::json commits = nlohmann::json::array();
+		for (std::size_t index = 0; index < count; ++index)
+		{
+			const nlohmann::json& commit = preview["commits"][index];
+			nlohmann::json files = nlohmann::json::array();
+			for (const auto& file : commit.value("files", nlohmann::json::array()))
+				if (file.is_string()) files.push_back(uam::strings::SafeLine(file.get<std::string>(), kMaxFileBytes, true));
+			commits.push_back({{"commit", commit.value("commit", std::string{})}, {"subject", uam::strings::SafeLine(commit.value("subject", std::string{}), kMaxSubjectBytes, true)}, {"files", std::move(files)}});
+		}
+		return {{"svnPath", uam::strings::SafeLine(preview.value("svnPath", std::string{}), kMaxFileBytes, true)}, {"commits", std::move(commits)}};
+	}
+
 	Work MakeWork(std::string_view method, const std::filesystem::path& data_root, const ChatSession& chat, const nlohmann::json& arguments,
 	    const SvnGitPublishApproval approval, const nlohmann::json& preview)
 	{

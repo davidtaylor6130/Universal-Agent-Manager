@@ -390,6 +390,13 @@ export interface AcpPendingUserInput {
   questions: AcpUserInputQuestion[]
   /** UAM-control `secret_request`: the value is typed into the card and goes straight to native, never into this state. */
   secretRequest?: AcpSecretRequest
+  /** UAM-control `svn_publish` card (#521): exactly the commits and SVN path Allow approves; the question text is the fallback. */
+  svnPublish?: AcpSvnPublishCard
+}
+
+export interface AcpSvnPublishCard {
+  svnPath: string
+  commits: Array<{ commit: string; subject: string; files: string[] }>
 }
 
 export interface AcpSecretRequest {

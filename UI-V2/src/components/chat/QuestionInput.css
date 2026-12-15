@@ -83,3 +83,25 @@
 .qr-collapse { display: grid; grid-template-rows: 1fr; transition: grid-template-rows var(--dur-base) var(--ease-out-soft); }
 .qr-collapse[data-state="closed"] { grid-template-rows: 0fr; transition-duration: var(--dur-exit); transition-timing-function: var(--ease); }
 .qr-collapse__inner { min-height: 0; overflow: clip; overflow-clip-margin: 4px; }
+
+/* SVN Publish approval: the path chip beside the header, then one disclosure row per commit in a bounded, scrolling
+   list, so Allow and Deny always stay visible below it. Files are never capped. */
+.qr-sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+.qr-svn-dot { flex-shrink: 0; color: var(--text-3); font-size: var(--fs-xs); }
+.qr-svn-path { min-width: 0; max-width: 50%; overflow: hidden; padding: 1px 6px; border-radius: var(--r-sm); background: var(--surface-up); color: var(--text-2); font-family: var(--font-mono); font-size: var(--fs-xs); text-overflow: ellipsis; white-space: nowrap; }
+.qr-header .qr-svn-path { max-width: 40%; }
+.qr-svn-commits { max-height: 220px; margin: 0 0 var(--sp-1); padding: 0; overflow-y: auto; overscroll-behavior: contain; list-style: none; }
+.qr-svn-commit__toggle { display: flex; align-items: center; gap: var(--sp-2); width: 100%; min-height: 28px; padding: 4px 8px; border: 0; border-radius: var(--r-md); background: transparent; color: var(--text); font: inherit; text-align: left; cursor: pointer; transition: background-color var(--dur-fast) var(--ease); }
+.qr-svn-commit__toggle:hover { background: var(--surface-up); }
+.qr-svn-commit__toggle:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-inset); }
+.qr-svn-commit__toggle:disabled { cursor: default; opacity: .55; }
+.qr-svn-commit__chevron { flex-shrink: 0; color: var(--text-3); transition: transform var(--dur-fast) var(--ease); }
+.qr-svn-commit__toggle[aria-expanded="true"] .qr-svn-commit__chevron { transform: rotate(90deg); }
+.qr-svn-commit__number { flex-shrink: 0; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.qr-svn-commit__subject { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.qr-svn-commit__count { flex-shrink: 0; margin-left: auto; color: var(--text-3); font-size: var(--fs-xs); white-space: nowrap; }
+.qr-svn-commit__files { margin: 0 0 var(--sp-1); padding: 0 8px 0 44px; color: var(--text-2); font-family: var(--font-mono); font-size: var(--fs-xs); line-height: 1.5; list-style: none; overflow-wrap: anywhere; }
+.qr-svn-progress { margin: 0 0 var(--sp-1); color: var(--text-3); font-size: var(--fs-xs); }
+.qr-svn-progress:empty { margin: 0; }
+@media (prefers-reduced-motion: reduce) { .qr-svn-commit__chevron { transition: none; } }
+[data-motion="off"] .qr-svn-commit__chevron { transition: none; }

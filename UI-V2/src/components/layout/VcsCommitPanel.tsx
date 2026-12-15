@@ -298,7 +298,6 @@ function OpenInActions({ chatId, vcsType, onError }: { chatId: string; vcsType: 
 }
 
 /** Files listed under each commit in the Publish dialog before the rest are summarised. */
-const PUBLISH_FILES_SHOWN = 8
 
 function commitCount(count: number): string {
   return `${count} commit${count === 1 ? '' : 's'}`
@@ -1221,8 +1220,8 @@ export function VcsCommitPanel() {
           {(publish?.commits ?? []).map((commit) => <li key={commit.commit}>
             <span className="block font-medium" style={{ color: 'var(--text)' }}>{commit.subject || commit.commit.slice(0, 12)}</span>
             {commit.files.length > 0 && <ul aria-label={`Files in ${commit.subject || commit.commit.slice(0, 12)}`} className="mt-1 font-mono text-xs" style={{ color: 'var(--text-2)' }}>
-              {commit.files.slice(0, PUBLISH_FILES_SHOWN).map((file) => <li key={file} className="truncate" title={file}>{file}</li>)}
-              {commit.files.length > PUBLISH_FILES_SHOWN && <li style={{ color: 'var(--text-3)' }}>and {commit.files.length - PUBLISH_FILES_SHOWN} more</li>}
+              {/* Every file of every commit, in full (David, 2026-12-15): the dialog body scrolls when the list is long. */}
+              {commit.files.map((file) => <li key={file} className="break-words">{file}</li>)}
             </ul>}
           </li>)}
         </ol>
