@@ -440,6 +440,8 @@ bool UamQueryHandler::DispatchAction(std::string_view action, CefRefPtr<CefBrows
 		{"addVcsAdapter", &UamQueryHandler::HandleAddVcsAdapter},
 		{"approveVcsAdapter", &UamQueryHandler::HandleApproveVcsAdapter},
 		{"removeVcsAdapter", &UamQueryHandler::HandleRemoveVcsAdapter},
+		{"turnOnVcsAdapter", &UamQueryHandler::HandleTurnOnVcsAdapter},
+		{"runVcsAdapterAction", &UamQueryHandler::HandleRunVcsAdapterAction},
 #endif
 		{"setUamAgentPreferences", &UamQueryHandler::HandleSetUamAgentPreferences},
 		{"setSidebarSettings", &UamQueryHandler::HandleSetSidebarSettings},

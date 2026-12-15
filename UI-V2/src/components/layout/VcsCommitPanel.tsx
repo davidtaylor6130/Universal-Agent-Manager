@@ -7,7 +7,8 @@ import { Button, ConfirmDialog, Dialog, IconButton, MenuItem, MenuSelect, Notice
 import { RepositoryDiffDialog } from '../shared/RepositoryDiffDialog'
 import { RecordedChatEdits } from './RecordedChatEdits'
 import { VcsHistory } from './VcsHistory'
-import { CODEX_ENABLED } from '../../config/buildFeatures'
+import { CODEX_ENABLED, VCS_ADAPTERS_ENABLED } from '../../config/buildFeatures'
+import { reportAppNotice } from '../../utils/appFailure'
 import '../shared/review.css'
 
 /** Stacked add/remove bar; width is relative to the largest change in the list. */
@@ -221,8 +222,9 @@ function OpenInAddress({ url }: { url: string }) {
 
 /** "Open in" menu: the system's actions are read when it opens. The web page goes through the page's external-link route
  * (http and https only) and the folder through the existing open-workspace route, which refuses SSH workspaces itself. */
-function OpenInActions({ chatId, vcsType, onError }: { chatId: string; vcsType: VcsType; onError: (message: string) => void }) {
+function OpenInActions({ chatId, vcsType, adapterId = '', onError }: { chatId: string; vcsType: VcsType; adapterId?: string; onError: (message: string) => void }) {
   const getVcsOpenIn = useAppStore((s) => s.getVcsOpenIn)
+  const openVcsSystemAction = useAppStore((s) => s.openVcsSystemAction)
   const openSessionWorkspace = useAppStore((s) => s.openSessionWorkspace)
   const [open, setOpen] = useState(false)
   const [actions, setActions] = useState<VcsOpenInAction[] | null>(null)
@@ -240,7 +242,8 @@ function OpenInActions({ chatId, vcsType, onError }: { chatId: string; vcsType: 
     setMaxWidth(button && panel && panel.width > 0 ? Math.max(160, Math.min(420, button.right - panel.left - 8)) : 420)
     setActions(null)
     setOpen(true)
-    getVcsOpenIn(chatId, vcsType).then(
+    const reading = adapterId ? getVcsOpenIn(chatId, vcsType, adapterId) : getVcsOpenIn(chatId, vcsType)
+    reading.then(
       (read) => { if (latestRequestRef.current === request) setActions(read) },
       (error: unknown) => {
         if (latestRequestRef.current !== request) return
@@ -251,7 +254,9 @@ function OpenInActions({ chatId, vcsType, onError }: { chatId: string; vcsType: 
   const choose = (action: VcsOpenInAction) => {
     setOpen(false)
     triggerRef.current?.focus()
-    if (action.id === 'browser') window.open(action.url, '_blank', 'noopener')
+    // An external system's own file action is checked and revealed natively, never opened.
+    if (VCS_ADAPTERS_ENABLED && adapterId && action.adapterActionId && action.id === 'reveal') void openVcsSystemAction(chatId, adapterId, action.adapterActionId).then((result) => { if (!result.ok) onError(result.error) })
+    else if (action.id === 'browser') window.open(action.url, '_blank', 'noopener')
     else void openSessionWorkspace(chatId).then((ok) => { if (!ok) onError('Failed to open the workspace folder.') })
   }
   return <>
@@ -353,6 +358,11 @@ export function VcsCommitPanel() {
   const [reviewScope, setReviewScope] = useState<'workspace' | 'recorded' | 'history'>('workspace')
   const [status, setStatus] = useState<VcsCommitStatus>(() => emptyStatus(session?.workspaceDirectory ?? ''))
   const [selectedVcsType, setSelectedVcsType] = useState<VcsType>('git')
+  // An external system the person chose for this chat; any other chat starts on Git or SVN again.
+  const [adapterChoice, setAdapterChoice] = useState<{ chatId: string; id: string }>({ chatId: '', id: '' })
+  const adapterId = VCS_ADAPTERS_ENABLED && adapterChoice.chatId === activeSessionId ? adapterChoice.id : ''
+  // Git and SVN as last detected, so the selector can switch back from an external system.
+  const [systemTypes, setSystemTypes] = useState<VcsType[]>([])
   const [selectedFiles, setSelectedFiles] = useState<string[]>([])
   const [title, setTitle] = useState('')
   const [description, setDescription] = useState('')
@@ -435,7 +445,7 @@ export function VcsCommitPanel() {
     return next
   }, [activeSessionId, getSvnMirrorState])
 
-  const refresh = useCallback(async (vcsType = selectedVcsType, includeLineStats = false) => {
+  const refresh = useCallback(async (vcsType = selectedVcsType, includeLineStats = false, adapter = adapterId) => {
     if (!activeSessionId) {
       setStatus(emptyStatus())
       setMirror(null)
@@ -445,11 +455,15 @@ export function VcsCommitPanel() {
     const requestKey = `${activeSessionId}:${vcsType}:${Date.now()}`
     latestStatusRequestRef.current = requestKey
     setLoading(true)
-    const next = await getVcsCommitStatus(activeSessionId, vcsType, { includeLineStats, requestId: requestKey })
+    const next = await getVcsCommitStatus(activeSessionId, vcsType, { includeLineStats, requestId: requestKey, ...(adapter ? { adapterId: adapter } : {}) })
     if (latestStatusRequestRef.current !== requestKey) return
     setLoading(false)
     const effective = next ?? emptyStatus(session?.workspaceDirectory ?? '')
     setStatus(effective)
+    if (VCS_ADAPTERS_ENABLED) {
+      for (const line of effective.notices ?? []) reportAppNotice(line, 'warning')
+      if (!effective.adapter) setSystemTypes(effective.vcsTypes)
+    }
     setSelectedVcsType(effective.activeVcsType)
     setSelectedFiles((current) => current.filter((file) => effective.changedFiles.some((changed) => changed.path === file && !rowConflict(effective.activeVcsType, changed.status))))
     if (!includeLineStats && effective.available && effective.changedFiles.length > 0 && !effective.lineStatsReady) {
@@ -463,16 +477,20 @@ export function VcsCommitPanel() {
         setSelectedFiles((current) => current.filter((file) => detailed.changedFiles.some((changed) => changed.path === file)))
       }
     }
-  }, [activeSessionId, getVcsCommitStatus, loadMirror, selectedVcsType, session?.workspaceDirectory, session?.workspaceWorktreeDirectory, session?.executionHostId, gitEnabled, svnEnabled])
+  }, [activeSessionId, adapterId, getVcsCommitStatus, loadMirror, selectedVcsType, session?.workspaceDirectory, session?.workspaceWorktreeDirectory, session?.executionHostId, gitEnabled, svnEnabled])
 
   useEffect(() => {
     void refresh()
   }, [refresh])
 
   const commitMessage = [title.trim(), description.trim()].filter(Boolean).join('\n\n')
-  const systemEnabled = selectedVcsType === 'git' ? gitEnabled : svnEnabled
-  const commitDisabled = !systemEnabled || committing || updating || !status.available || selectedFiles.length === 0 || title.trim().length === 0
-  const generateDisabled = !systemEnabled || generating || !status.available || selectedFiles.length === 0
+  const activeAdapter = VCS_ADAPTERS_ENABLED ? status.adapter : undefined
+  // External systems are read-only in UAM: every write stays visible but greyed, with the reason.
+  const readOnlySystem = Boolean(activeAdapter) && !(status.capabilities ?? []).includes('commit')
+  const readOnlyReason = readOnlySystem ? 'This version-control system is read-only in UAM.' : undefined
+  const systemEnabled = activeAdapter ? true : selectedVcsType === 'git' ? gitEnabled : svnEnabled
+  const commitDisabled = readOnlySystem || !systemEnabled || committing || updating || !status.available || selectedFiles.length === 0 || title.trim().length === 0
+  const generateDisabled = readOnlySystem || !systemEnabled || generating || !status.available || selectedFiles.length === 0
   const selectedFileSet = useMemo(() => new Set(selectedFiles), [selectedFiles])
   // A conflicted path cannot be committed until it is resolved, so it is never selected.
   const selectableFiles = useMemo(() => status.changedFiles.filter((file) => !rowConflict(status.activeVcsType, file.status)), [status.changedFiles, status.activeVcsType])
@@ -838,6 +856,15 @@ export function VcsCommitPanel() {
   }
 
   const shownTone = notice ? noticeTone : status.error ? 'error' : 'warning'
+  // Git and SVN as detected, then any registered external systems (local chats, opt-in build only).
+  const adapterOptions = VCS_ADAPTERS_ENABLED ? (status.adapters ?? []).map((choice) => ({ value: `adapter:${choice.id}`, label: choice.name })) : []
+  const shownSystemTypes = activeAdapter ? systemTypes : status.vcsTypes
+  const systemOptions = [
+    ...(adapterOptions.length && !activeAdapter && !status.available ? [{ value: '', label: 'None' }] : []),
+    ...shownSystemTypes.map((type) => ({ value: type, label: type.toUpperCase() })),
+    ...adapterOptions,
+  ]
+  const selectedSystem = activeAdapter ? `adapter:${activeAdapter.id}` : status.available ? selectedVcsType : ''
 
   return (
     <aside aria-label="Commit" className="uam-rv-panel flex min-h-0 flex-1 flex-col overflow-hidden" style={{ borderLeft: '1px solid var(--border)' }}>
@@ -847,9 +874,10 @@ export function VcsCommitPanel() {
           <div className="truncate text-xs" title={status.workspaceDirectory} style={{ color: 'var(--text-3)' }}>{status.workspaceDirectory.split(/[\\/]/).filter(Boolean).pop() || 'No workspace selected'}</div>
         </div>
         {openInAvailable && activeSessionId && <OpenInActions
-          key={JSON.stringify([activeSessionId, session?.workspaceDirectory, session?.workspaceWorktreeDirectory, session?.executionHostId, sourceVcsType])}
+          key={JSON.stringify([activeSessionId, session?.workspaceDirectory, session?.workspaceWorktreeDirectory, session?.executionHostId, sourceVcsType, adapterId])}
           chatId={activeSessionId}
           vcsType={sourceVcsType}
+          adapterId={adapterId}
           onError={(message) => { setNoticeTone('error'); setNotice(message); setNoticeLines([]) }}
         />}
         <IconButton
@@ -877,9 +905,10 @@ export function VcsCommitPanel() {
       </div>}
       {scope === 'history' && activeSessionId ? (
         <VcsHistory
-          key={JSON.stringify([activeSessionId, session?.workspaceDirectory, session?.workspaceWorktreeDirectory, session?.executionHostId, sourceVcsType, historyEpoch])}
+          key={JSON.stringify([activeSessionId, session?.workspaceDirectory, session?.workspaceWorktreeDirectory, session?.executionHostId, sourceVcsType, adapterId, historyEpoch])}
           chatId={activeSessionId}
           vcsType={sourceVcsType}
+          adapterId={adapterId}
           compareOrigin={sourceCapabilities.includes('originComparison')}
         />
       ) : CODEX_ENABLED && scope === 'recorded' ? (
@@ -912,15 +941,21 @@ export function VcsCommitPanel() {
           <div className="mb-2 flex items-center gap-2 text-xs" style={{ color: 'var(--text-2)' }}>
             {snapshot ? (
               <span className="rounded px-1.5 py-0.5 text-[10px] font-semibold" title={snapshot.sourceDirectory} style={{ background: 'var(--surface-up)', color: 'var(--text-2)' }}>Local snapshot (Git)</span>
-            ) : status.vcsTypes.length > 1 ? (
+            ) : systemOptions.length > 1 ? (
               <MenuSelect
                 label="VCS"
-                value={selectedVcsType}
-                options={status.vcsTypes.map((type) => ({ value: type, label: type.toUpperCase() }))}
-                onChange={(type) => { void refresh(type as VcsType) }}
+                value={selectedSystem}
+                options={systemOptions}
+                onChange={(value) => {
+                  // Changing the choice re-reads status once through the refresh effect; a second read would start a
+                  // stopped adapter twice.
+                  if (value.startsWith('adapter:')) setAdapterChoice({ chatId: activeSessionId ?? '', id: value.slice('adapter:'.length) })
+                  else if (value && adapterId) { setAdapterChoice({ chatId: '', id: '' }); setSelectedVcsType(value as VcsType) }
+                  else if (value) void refresh(value as VcsType)
+                }}
               />
             ) : (
-              <span className="rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold" style={{ background: 'var(--surface-up)', color: 'var(--text-2)' }}>{status.available ? status.activeVcsType.toUpperCase() : 'NONE'}</span>
+              <span className="rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold" style={{ background: 'var(--surface-up)', color: 'var(--text-2)' }}>{activeAdapter ? activeAdapter.name : status.available ? status.activeVcsType.toUpperCase() : 'NONE'}</span>
             )}
             <GitBranch size={13} aria-hidden style={{ color: 'var(--text-3)' }} />
             <Tooltip label={mixedRevision ? `This working copy holds items from ${shownRevision.split(':').join(' to r')}. Update brings them all to the newest revision.` : undefined}>
@@ -1070,6 +1105,7 @@ export function VcsCommitPanel() {
               icon={generating ? <LoaderCircle size={16} className="animate-spin motion-reduce:animate-none" /> : <Sparkles size={16} />}
               label="Generate commit message"
               disabled={generateDisabled}
+              tooltip={readOnlyReason}
               onClick={() => { void generateMessage() }}
             />
           </div>
@@ -1087,7 +1123,7 @@ export function VcsCommitPanel() {
             <Button variant="primary" block disabled={committing || updating || unmergedCount > 0 || Boolean(merge) || (status.activeVcsType === 'svn' && !title.trim())} leadingIcon={committing ? <LoaderCircle size={15} className="animate-spin motion-reduce:animate-none" /> : <GitMerge size={15} />} onClick={() => { if (status.activeVcsType === 'svn') openMerge('commit'); else void commitMerge() }}>
               {committing ? 'Committing…' : 'Commit merge'}
             </Button>
-          </> : <Button variant="primary" block disabled={commitDisabled} leadingIcon={committing ? <LoaderCircle size={15} className="animate-spin motion-reduce:animate-none" /> : <GitCommitHorizontal size={15} />} onClick={() => { void commit() }}>
+          </> : <Button variant="primary" block disabled={commitDisabled} disabledReason={readOnlyReason} leadingIcon={committing ? <LoaderCircle size={15} className="animate-spin motion-reduce:animate-none" /> : <GitCommitHorizontal size={15} />} onClick={() => { void commit() }}>
             {committing ? 'Committing…' : `Commit ${selectedFiles.length} file${selectedFiles.length === 1 ? '' : 's'}`}
           </Button>}
         </div>
@@ -1098,7 +1134,7 @@ export function VcsCommitPanel() {
           file={diffSelection.file}
           vcsType={selectedVcsType}
           comparisonRef={session?.workspaceIsolationKind === 'gitWorktree' ? session.workspaceBaseRef?.trim() || undefined : undefined}
-          getDiff={getVcsFileDiff}
+          getDiff={adapterId ? (chatId, path, type, ref) => getVcsFileDiff(chatId, path, type, ref, adapterId) : getVcsFileDiff}
           onClose={() => setDiffSelection(null)}
         />
       )}</Presence> })()}

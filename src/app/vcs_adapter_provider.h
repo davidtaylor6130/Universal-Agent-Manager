@@ -1,0 +1,177 @@
+#pragma once
+
+#include "app/vcs_adapter_registry.h"
+#include "app/vcs_commit_service.h"
+#include "common/vcs/vcs_provider_declaration.h"
+
+#include <nlohmann/json.hpp>
+
+#include <chrono>
+#include <cstddef>
+#include <deque>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <vector>
+
+/// The read-only side of an external VCS adapter (#522, protocol v1 in docs/reference/vcs-adapter-protocol.md): one
+/// adapter process per local workspace, started on first use in an empty folder UAM owns, spoken to over JSON-RPC lines
+/// with the protocol's limits. A stopped adapter starts again only on the next request; after three stops within ten
+/// minutes it stays off for that workspace until turned back on. Actions only open an http(s) URL or reveal a workspace
+/// item, after UAM checks the target.
+namespace uam::vcs_adapter
+{
+	inline constexpr std::size_t kMaxMessageBytes = 4U * 1024U * 1024U;
+	inline constexpr std::size_t kMaxStatusFiles = 10000;
+	inline constexpr std::size_t kMaxStderrBytes = 64U * 1024U;
+	inline constexpr std::size_t kMaxActions = 8;
+	inline constexpr std::size_t kMaxErrorMessageChars = 200;
+	inline constexpr int kInitializeTimeoutMs = 5000;
+	inline constexpr int kRequestTimeoutMs = 10000;
+	inline constexpr int kStopsBeforeTurnedOff = 3;
+	inline constexpr std::chrono::minutes kStopWindow{10};
+
+	struct AdapterAction
+	{
+		std::string id;
+		std::string label;
+		/// `openUrl` or `openFile`.
+		std::string kind;
+		/// A fixed action's URL or file; empty for one resolved from `context`.
+		std::string target;
+		/// `path` and/or `revision` for an action resolved when pressed.
+		std::vector<std::string> context;
+	};
+
+	struct AdapterHandshake
+	{
+		std::string id;
+		std::string name;
+		std::string version;
+		std::vector<vcs::VcsCapability> capabilities;
+		std::vector<AdapterAction> actions;
+	};
+
+	/// <summary>What pressing an action does once UAM has checked it: open `url`, or reveal `file` in the file manager.</summary>
+	struct ResolvedAction
+	{
+		std::string kind;
+		std::string url;
+		std::filesystem::path file;
+	};
+
+	/// <summary>Validates an `initialize` result. Returns one plain line naming the problem, or empty.</summary>
+	std::string ParseHandshake(const nlohmann::json& result, AdapterHandshake& out);
+	/// <summary>Empty when `url` is an absolute http or https URL with a host and no user name or password.</summary>
+	std::string CheckUrlTarget(std::string_view url);
+	/// <summary>Empty when `target` (`.`, a normalized workspace-relative path or an absolute path inside the workspace)
+	/// names an existing item inside `workspace`, by text and again after resolving links; `resolved` is that item.</summary>
+	std::string CheckFileTarget(const std::filesystem::path& workspace, std::string_view target, std::filesystem::path& resolved);
+	/// <summary>One plain line of at most 200 characters.</summary>
+	std::string OneLine(std::string_view text);
+
+	/// <summary>How to start an adapter; the session replaces `start_folder` contents never, and removes it when it stops.</summary>
+	struct AdapterLaunch
+	{
+		std::vector<std::string> argv;
+		std::filesystem::path start_folder;
+		std::vector<std::pair<std::string, std::string>> environment;
+	};
+
+	/// <summary>The minimal environment the protocol allows, taken from this process.</summary>
+	std::vector<std::pair<std::string, std::string>> MinimalEnvironment();
+
+	/// <summary>One adapter for one local workspace. Every call is serialised; each may start the adapter, and each
+	/// failure that stops it counts toward turning it off. Thread-safe.</summary>
+	class AdapterVcsProvider
+	{
+	  public:
+		/// <summary>`notice` receives the one plain line shown through the notification system when the adapter stops or is
+		/// turned off. `remote` marks an SSH workspace, which version 1 refuses.</summary>
+		AdapterVcsProvider(AdapterRegistration adapter, std::filesystem::path workspace, std::filesystem::path sessions_root, bool remote,
+		    std::function<void(const std::string&)> notice = {});
+		~AdapterVcsProvider();
+		AdapterVcsProvider(const AdapterVcsProvider&) = delete;
+		AdapterVcsProvider& operator=(const AdapterVcsProvider&) = delete;
+
+		/// <summary>The handshake once the adapter has started; empty before.</summary>
+		AdapterHandshake Declaration() const;
+		bool Declares(vcs::VcsCapability capability) const;
+
+		/// <summary>Fills the status for the workspace; on failure `status.error` holds one plain line.</summary>
+		void Status(bool include_line_stats, VcsCommitStatus& status);
+		std::string Diff(const std::string& path, std::string* error_out);
+		VcsHistoryPage History(const VcsHistoryRequest& request);
+		std::string RevisionDiff(const std::string& revision, const std::string& path, std::string* error_out);
+		/// <summary>Branch names, at most one current; empty with `error` on failure.</summary>
+		std::vector<std::string> Branches(std::string& current, std::string& error);
+		/// <summary>Resolves and checks the action; empty on success with `out` ready to use.</summary>
+		std::string ResolveAction(const std::string& action_id, const std::string& path, const std::string& revision, ResolvedAction& out);
+
+		bool TurnedOff() const;
+		/// <summary>Settings turns the adapter back on for this workspace; the stop history is forgotten.</summary>
+		void TurnOn();
+		/// <summary>Sends `shutdown` and stops the process tree. Not counted as a stop.</summary>
+		void Shutdown();
+		/// <summary>The last standard-error text kept for the diagnostic log.</summary>
+		std::string StderrTail() const;
+		/// <summary>The plain lines to show through the notification system since the last call, oldest first.</summary>
+		std::vector<std::string> TakeNotices();
+		const AdapterRegistration& Registration() const { return m_adapter; }
+
+		/// <summary>Test hook: replaces the launch UAM builds from the registration and skips its approval check.</summary>
+		void SetLaunchForTests(AdapterLaunch launch);
+
+	  private:
+		struct Process;
+		struct Reply
+		{
+			bool ok = false;
+			nlohmann::json result;
+			int code = 0;
+			std::string error;
+		};
+
+		std::string EnsureStartedLocked();
+		Reply CallLocked(std::string_view method, nlohmann::json params, int timeout_ms);
+		void RecordStopLocked(std::string_view reason);
+		void StopProcessLocked(bool graceful);
+
+		mutable std::mutex m_mutex;
+		AdapterRegistration m_adapter;
+		std::filesystem::path m_workspace;
+		std::filesystem::path m_sessions_root;
+		bool m_remote = false;
+		std::function<void(const std::string&)> m_notice;
+		std::vector<std::string> m_notices;
+		std::unique_ptr<Process> m_process;
+		AdapterHandshake m_handshake;
+		bool m_started_once = false;
+		std::deque<std::chrono::steady_clock::time_point> m_stops;
+		bool m_turned_off = false;
+		std::string m_stderr_tail;
+		bool m_launch_overridden = false;
+		AdapterLaunch m_launch_override;
+		long long m_next_id = 1;
+	};
+	/// <summary>An adapter the commit panel may offer: registered with an approval on record. The approval is checked
+	/// in full (every covered file hashed) only when the adapter starts.</summary>
+	struct AdapterChoice
+	{
+		std::string id;
+		std::string name;
+	};
+	std::vector<AdapterChoice> AdapterChoices(const std::filesystem::path& data_root);
+
+	/// <summary>The one adapter process for this adapter and workspace, kept for the app's lifetime and started on first
+	/// use. A registration changed or removed in Settings replaces or refuses it. Empty with `error` when not registered.</summary>
+	std::shared_ptr<AdapterVcsProvider> AdapterFor(const std::filesystem::path& data_root, std::string_view adapter_id, const std::filesystem::path& workspace,
+	    bool remote, std::string& error);
+	/// <summary>How many workspaces have this adapter turned off after repeated stops.</summary>
+	std::size_t TurnedOffWorkspaceCount(std::string_view adapter_id);
+	/// <summary>Settings turns the adapter back on in every workspace where it was turned off.</summary>
+	void TurnOnAdapter(std::string_view adapter_id);
+} // namespace uam::vcs_adapter
