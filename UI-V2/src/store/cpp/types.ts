@@ -1190,6 +1190,8 @@ export interface SvnMirrorState {
   branch: string
   revision: number
   commits: SvnMirrorCommit[]
+  /** The branch must be rebased onto svn/<svnPath> before it can be published; `commits` is then empty. */
+  rebaseRequired: boolean
 }
 
 export interface SvnMirrorPullResult {

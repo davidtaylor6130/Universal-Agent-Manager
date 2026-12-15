@@ -1667,7 +1667,8 @@ export function sanitizeSvnMirrorState(value: unknown, fallbackError = ''): SvnM
     svnPath: stringOr(record.svnPath),
     branch: stringOr(record.branch),
     revision: svnRevisionNumber(record.revision),
-    commits: Array.isArray(record.commits) ? record.commits.flatMap((commit): SvnMirrorCommit[] => {
+    rebaseRequired: ok && record.rebaseRequired === true,
+    commits: record.rebaseRequired === true ? [] : Array.isArray(record.commits) ? record.commits.flatMap((commit): SvnMirrorCommit[] => {
       if (!isRecord(commit) || typeof commit.commit !== 'string' || !commit.commit) return []
       return [{ commit: commit.commit, subject: stringOr(commit.subject), files: stringList(commit.files) }]
     }) : [],

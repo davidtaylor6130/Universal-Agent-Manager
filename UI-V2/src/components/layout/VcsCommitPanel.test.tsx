@@ -621,7 +621,7 @@ describe('SVN through Git', () => {
     { commit: 'c1', subject: 'Add the parser', files: ['src/parser.c', 'src/parser.h'] },
     { commit: 'c2', subject: 'Wire the parser in', files: Array.from({ length: 11 }, (_, index) => `src/file${index}.c`) },
   ]
-  const state = (patch: Partial<MirrorState> = {}): MirrorState => ({ ok: true, error: '', mirror: true, svnPath: 'trunk', branch: 'uam/a', revision: 42, commits, ...patch })
+  const state = (patch: Partial<MirrorState> = {}): MirrorState => ({ ok: true, error: '', mirror: true, svnPath: 'trunk', branch: 'uam/a', revision: 42, commits, rebaseRequired: false, ...patch })
   const original = useAppStore.getState()
   afterEach(() => { useAppStore.setState({ getSvnMirrorState: original.getSvnMirrorState, pullSvnMirror: original.pullSvnMirror, publishSvnMirror: original.publishSvnMirror }) })
   const buttonByText = (text: string, scope: ParentNode = host) => [...scope.querySelectorAll<HTMLButtonElement>('button')].find((button) => visibleText(button).trim() === text)
@@ -666,6 +666,8 @@ describe('SVN through Git', () => {
     pull.mockResolvedValueOnce({ ok: true, error: '', imported: [], revision: 7 })
     await act(async () => buttonByText('Pull from SVN')!.click())
     expect(host.querySelector('[role="status"]')!.textContent).toContain('SVN has no newer revisions.')
+    // Nothing happened, so the outcome is information rather than a success.
+    expect((host.querySelector('[role="status"]') as HTMLElement).style.background).toBe('var(--info-dim)')
     pull.mockResolvedValueOnce({ ok: false, error: 'SVN could not be reached.', imported: [], revision: 0 })
     await act(async () => buttonByText('Pull from SVN')!.click())
     expect(host.querySelector('[role="status"]')!.textContent).toContain('SVN could not be reached.')
@@ -687,9 +689,9 @@ describe('SVN through Git', () => {
     expect(document.activeElement).toBe(buttonByText('Cancel', open))
     expect(publish).not.toHaveBeenCalled()
     await act(async () => buttonByText('Publish 2 commits', open)!.click())
-    expect(publish).toHaveBeenCalledWith('chat-a', ['c1', 'c2'])
+    expect(publish).toHaveBeenCalledWith('chat-a', ['c1', 'c2'], 'trunk')
     expect(dialog()).toBeNull()
-    expect(host.querySelector('[role="status"]')!.textContent).toContain('Published 2 commits to trunk (r12-r13).')
+    expect(host.querySelector('[role="status"]')!.textContent).toContain('Published 2 commits to trunk (r12\u2011r13).')
   })
 
   it('asks again with the new list when the branch changed, and Escape cancels', async () => {
@@ -708,12 +710,71 @@ describe('SVN through Git', () => {
     expect(host.querySelector('[role="status"]')?.textContent ?? '').not.toContain('Published')
     publish.mockResolvedValueOnce({ ok: true, error: '', published: [{ commit: 'c1', revision: 12 }, { commit: 'c2', revision: 13 }, { commit: 'c3', revision: 14 }], changed: false })
     await act(async () => buttonByText('Publish 3 commits', open)!.click())
-    expect(publish).toHaveBeenLastCalledWith('chat-a', ['c1', 'c2', 'c3'])
-    expect(host.querySelector('[role="status"]')!.textContent).toContain('Published 3 commits to trunk (r12-r14).')
+    expect(publish).toHaveBeenLastCalledWith('chat-a', ['c1', 'c2', 'c3'], 'trunk')
+    expect(host.querySelector('[role="status"]')!.textContent).toContain('Published 3 commits to trunk (r12\u2011r14).')
     await act(async () => buttonByText('Publish to SVN')!.click())
     await act(async () => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })) })
     expect(dialog()).toBeNull()
     expect(publish).toHaveBeenCalledTimes(2)
+  })
+
+  it('re-asks from the real refused changed reply instead of closing with an error', async () => {
+    const getState = vi.fn(async () => state())
+    const publish = vi.fn(async (): Promise<PublishResult> => ({ ok: false, error: 'The branch changed; review the commits again.', published: [], changed: true }))
+    useAppStore.setState({ getSvnMirrorState: getState, publishSvnMirror: publish })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await act(async () => buttonByText('Publish to SVN')!.click())
+    getState.mockImplementation(async () => state({ commits: [commits[1]] }))
+    await act(async () => buttonByText('Publish 2 commits', dialog()!)!.click())
+    expect(dialog()!.textContent).toContain('The branch changed; review the commits again.')
+    expect(buttonByText('Publish 1 commit', dialog()!)).toBeDefined()
+    expect(host.querySelector('.uam-rv-alert')).toBeNull()
+  })
+
+  it('names the commits already in SVN when a Publish fails part-way', async () => {
+    useAppStore.setState({ getSvnMirrorState: vi.fn(async () => state()), publishSvnMirror: vi.fn(async (): Promise<PublishResult> => ({ ok: false, error: 'SVN refused the commit.', published: [{ commit: 'c1', revision: 12 }, { commit: 'c2', revision: 14 }], changed: false })) })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await act(async () => buttonByText('Publish to SVN')!.click())
+    await act(async () => buttonByText('Publish 2 commits', dialog()!)!.click())
+    const notice = host.querySelector('[role="status"]')!.textContent
+    expect(notice).toContain('SVN refused the commit.')
+    expect(notice).toContain('Already in SVN: 2 of the commits (r12\u2060\u2013\u2060r14).')
+  })
+
+  it('says to rebase instead of offering a Publish list when the branch needs it', async () => {
+    useAppStore.setState({ getSvnMirrorState: vi.fn(async () => state({ svnPath: 'branches/feat', rebaseRequired: true, commits: [] })) })
+    await act(async () => root.render(<VcsCommitPanel />))
+    const publishButton = buttonByText('Publish to SVN')!
+    expect(publishButton.getAttribute('aria-disabled')).toBe('true')
+    expect(publishButton.textContent).toContain('Rebase onto svn/branches/feat first.')
+    expect(host.querySelector('[data-svn-mirror-rebase]')!.textContent).toBe('Rebase onto svn/branches/feat first.')
+    await act(async () => publishButton.click())
+    expect(dialog()).toBeNull()
+  })
+
+  it('keeps the shown row when a later state read fails, and hides it only when native says the chat left the mode', async () => {
+    const getState = vi.fn(async () => state())
+    useAppStore.setState({ getSvnMirrorState: getState })
+    await act(async () => root.render(<VcsCommitPanel />))
+    expect(host.querySelector('[data-svn-mirror]')).not.toBeNull()
+    getState.mockImplementation(async () => ({ ...state({ mirror: false }), ok: false, error: 'The SVN mirror state is already being read.' }))
+    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Refresh VCS status"]')!.click())
+    expect(host.querySelector('[data-svn-mirror]')!.textContent).toContain('trunk · r42')
+    getState.mockImplementation(async () => state({ mirror: false }))
+    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Refresh VCS status"]')!.click())
+    expect(host.querySelector('[data-svn-mirror]')).toBeNull()
+  })
+
+  it('keeps an older successful read when the newer concurrent one is refused', async () => {
+    let finishFirst!: (value: MirrorState) => void
+    const getState = vi.fn(() => new Promise<MirrorState>((resolve) => { finishFirst = resolve }))
+    useAppStore.setState({ getSvnMirrorState: getState })
+    await act(async () => root.render(<VcsCommitPanel />))
+    const first = finishFirst
+    getState.mockImplementationOnce(async () => ({ ...state({ mirror: false }), ok: false, error: 'The SVN mirror state is already being read.' }))
+    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Refresh VCS status"]')!.click())
+    await act(async () => first(state()))
+    expect(host.querySelector('[data-svn-mirror]')).not.toBeNull()
   })
 
   it('shows a refused Publish in the panel notice', async () => {

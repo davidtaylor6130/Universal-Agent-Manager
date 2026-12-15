@@ -1765,13 +1765,15 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       } catch { return sanitizeSvnMirrorPullResult({ ok: false }, fallback) }
     },
 
-    publishSvnMirror: async (chatId: string, commits: string[]): Promise<SvnMirrorPublishResult> => {
+    publishSvnMirror: async (chatId: string, commits: string[], svnPath: string): Promise<SvnMirrorPublishResult> => {
       const fallback = 'Failed to publish to SVN.'
-      if (!isCefContext() || commits.length === 0) return sanitizeSvnMirrorPublishResult({ ok: false }, fallback)
+      if (!isCefContext() || commits.length === 0 || !svnPath) return sanitizeSvnMirrorPublishResult({ ok: false }, fallback)
       try {
-        const response = await sendToCEF({ action: 'publishSvnMirror', payload: { chatId, commits: [...commits] } }, false)
-        if (!response.ok) return sanitizeSvnMirrorPublishResult({ ok: false, error: response.error, changed: isRecord(response.data) && response.data.changed === true }, fallback)
-        return sanitizeSvnMirrorPublishResult(cefPayloadOrRawResponse(response), fallback)
+        const response = await sendToCEF({ action: 'publishSvnMirror', payload: { chatId, commits: [...commits], svnPath } }, false)
+        // Native's refusals arrive as a body with ok:false that the bridge passes up whole (changed, published, error at the top
+        // level); a transport failure has only error. Either way the fields are read from where they are.
+        const body = cefPayloadOrRawResponse(response)
+        return sanitizeSvnMirrorPublishResult(isRecord(body) ? { ...body, ok: response.ok && body.ok !== false, error: response.ok ? body.error : body.error ?? response.error } : { ok: response.ok }, fallback)
       } catch { return sanitizeSvnMirrorPublishResult({ ok: false }, fallback) }
     },
 

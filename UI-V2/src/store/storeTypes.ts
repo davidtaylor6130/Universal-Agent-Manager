@@ -390,8 +390,9 @@ export interface AppState extends VoiceInputSettings, VcsStorageSettings {
   getSvnMirrorState: (chatId: string) => Promise<SvnMirrorState>
   /** The person's own Pull from SVN into the mirror; it never writes to SVN or touches the chat's branch. */
   pullSvnMirror: (chatId: string, requestId?: string) => Promise<SvnMirrorPullResult>
-  /** Publishes exactly `commits`, the ids the person was shown, in order; `changed` means the branch moved and nothing was published. */
-  publishSvnMirror: (chatId: string, commits: string[]) => Promise<SvnMirrorPublishResult>
+  /** Publishes exactly `commits`, the ids the person was shown, in order, to the `svnPath` shown with them; `changed` means the
+   * branch moved and nothing was published. A refusal keeps `published`, the commits that already reached SVN. */
+  publishSvnMirror: (chatId: string, commits: string[], svnPath: string) => Promise<SvnMirrorPublishResult>
   /** Merges `branch` into the chat's current branch, abandons the merge in progress (`abort`) or commits it whole (`commit`). */
   mergeVcsBranch: (id: string, vcsType: VcsType, request: VcsMergeBridgeRequest) => Promise<VcsMergeResult>
   /** Marks one conflicted path resolved; the commit panel refreshes afterwards. */

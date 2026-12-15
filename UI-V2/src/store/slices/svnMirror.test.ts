@@ -12,9 +12,14 @@ describe('SVN through Git bridge actions', () => {
   it('reads the mirror state and drops malformed commits', async () => {
     vi.mocked(sendToCEF).mockResolvedValueOnce({ ok: true, mirror: true, svnPath: 'trunk', branch: 'uam/chat-1', revision: 42,
       commits: [{ commit: 'a1', subject: 'Fix the parser', files: ['src/a.c', 3, ''] }, { subject: 'no id' }, 'junk'] } as never)
-    await expect(actions().getSvnMirrorState('chat-1')).resolves.toEqual({ ok: true, error: '', mirror: true, svnPath: 'trunk', branch: 'uam/chat-1', revision: 42,
+    await expect(actions().getSvnMirrorState('chat-1')).resolves.toEqual({ ok: true, error: '', mirror: true, svnPath: 'trunk', branch: 'uam/chat-1', revision: 42, rebaseRequired: false,
       commits: [{ commit: 'a1', subject: 'Fix the parser', files: ['src/a.c'] }] })
     expect(sendToCEF).toHaveBeenLastCalledWith({ action: 'getSvnMirrorState', payload: { chatId: 'chat-1' } }, false)
+  })
+
+  it('reads rebaseRequired and then lists no commits', async () => {
+    vi.mocked(sendToCEF).mockResolvedValueOnce({ ok: true, mirror: true, svnPath: 'branches/feat', revision: 9, rebaseRequired: true, commits: [{ commit: 'a1', subject: 's', files: [] }] } as never)
+    await expect(actions().getSvnMirrorState('chat-1')).resolves.toMatchObject({ ok: true, mirror: true, rebaseRequired: true, commits: [] })
   })
 
   it('reports a refused state read as not in this mode, with native wording', async () => {
@@ -32,14 +37,39 @@ describe('SVN through Git bridge actions', () => {
 
   it('publishes exactly the listed commits in order and reads changed', async () => {
     vi.mocked(sendToCEF).mockResolvedValueOnce({ ok: true, published: [{ commit: 'a1', revision: 12 }, { commit: 'b2', revision: 13 }] } as never)
-    await expect(actions().publishSvnMirror('chat-1', ['a1', 'b2'])).resolves.toEqual({ ok: true, error: '', published: [{ commit: 'a1', revision: 12 }, { commit: 'b2', revision: 13 }], changed: false })
-    expect(sendToCEF).toHaveBeenLastCalledWith({ action: 'publishSvnMirror', payload: { chatId: 'chat-1', commits: ['a1', 'b2'] } }, false)
-    vi.mocked(sendToCEF).mockResolvedValueOnce({ ok: true, published: [], changed: true } as never)
-    await expect(actions().publishSvnMirror('chat-1', ['a1'])).resolves.toMatchObject({ ok: true, published: [], changed: true })
+    await expect(actions().publishSvnMirror('chat-1', ['a1', 'b2'], 'trunk')).resolves.toEqual({ ok: true, error: '', published: [{ commit: 'a1', revision: 12 }, { commit: 'b2', revision: 13 }], changed: false })
+    expect(sendToCEF).toHaveBeenLastCalledWith({ action: 'publishSvnMirror', payload: { chatId: 'chat-1', commits: ['a1', 'b2'], svnPath: 'trunk' } }, false)
   })
 
-  it('never sends an empty Publish', async () => {
-    await expect(actions().publishSvnMirror('chat-1', [])).resolves.toMatchObject({ ok: false })
+  // Native answers a refused Publish with a successful bridge reply whose body says ok:false; the real bridge passes the body up whole.
+  const throughBridge = async (body: unknown) => {
+    const bridge = await vi.importActual<typeof import('../../ipc/cefBridge')>('../../ipc/cefBridge')
+    window.cefQuery = ({ onSuccess }) => onSuccess(JSON.stringify(body))
+    vi.mocked(sendToCEF).mockImplementationOnce(bridge.sendToCEF)
+  }
+
+  it('reads changed from the real refused shape, so the dialog can ask again', async () => {
+    try {
+      await throughBridge({ ok: false, changed: true, error: 'The branch changed; review the commits again.', published: [] })
+      await expect(actions().publishSvnMirror('chat-1', ['a1'], 'trunk')).resolves.toEqual({ ok: false, changed: true, error: 'The branch changed; review the commits again.', published: [] })
+    } finally { delete window.cefQuery }
+  })
+
+  it('keeps the commits already published when a Publish is refused part-way', async () => {
+    try {
+      await throughBridge({ ok: false, error: 'SVN refused r14.', published: [{ commit: 'a1', revision: 12 }, { commit: 'b2', revision: 13 }] })
+      await expect(actions().publishSvnMirror('chat-1', ['a1', 'b2', 'c3'], 'trunk')).resolves.toEqual({ ok: false, changed: false, error: 'SVN refused r14.', published: [{ commit: 'a1', revision: 12 }, { commit: 'b2', revision: 13 }] })
+    } finally { delete window.cefQuery }
+  })
+
+  it('reports a bridge failure with its own reason', async () => {
+    vi.mocked(sendToCEF).mockResolvedValueOnce({ ok: false, error: 'Publish needs the SVN path.', code: 400 })
+    await expect(actions().publishSvnMirror('chat-1', ['a1'], 'trunk')).resolves.toEqual({ ok: false, changed: false, error: 'Publish needs the SVN path.', published: [] })
+  })
+
+  it('never sends an empty Publish or one without its SVN path', async () => {
+    await expect(actions().publishSvnMirror('chat-1', [], 'trunk')).resolves.toMatchObject({ ok: false })
+    await expect(actions().publishSvnMirror('chat-1', ['a1'], '')).resolves.toMatchObject({ ok: false })
     expect(sendToCEF).not.toHaveBeenCalled()
   })
 })

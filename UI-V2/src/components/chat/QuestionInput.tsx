@@ -251,7 +251,8 @@ function QuestionPanel({ input, drafts, step, onDraft, busy, error, waitIsStale,
             const option = choices[Number(event.key) - 1]
             if (option) { event.preventDefault(); option.focus(); option.click() }
         }}>
-            <legend ref={headingRef} tabIndex={-1}>{question.question || question.header || 'Your answer'}</legend>
+            {/* A multi-line question (such as an SVN Publish card listing commits and their indented files) keeps its lines and indents. */}
+            {(() => { const text = question.question || question.header || 'Your answer'; return <legend ref={headingRef} tabIndex={-1} className={text.includes('\n') ? 'qr-question-lines' : undefined}>{text}</legend> })()}
             {question.isMultiple && question.options.length > 0 && <p className="qr-multiple-hint">Select one or more.</p>}
             {question.options.length > 0 && <div className="qr-options">
                 {question.options.map((option, index) => <label className="qr-option" key={`${index}-${option.label}`}>

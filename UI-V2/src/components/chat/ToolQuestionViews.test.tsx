@@ -528,3 +528,22 @@ it('shows the latest subagent activity while its transcript is deferred', async 
     expect(host.querySelector('summary')?.textContent).toContain('Reading package.json')
     expect(host.querySelector('details')?.open).toBe(false)
 })
+
+describe('multi-line question text', () => {
+    it('keeps the lines and indents of a multi-line question, such as an agent Publish card', async () => {
+        const question = 'Publish 2 commits to trunk?\n1. Add the parser\n    src/parser.c\n    src/parser.h\n2. Wire it in\n    src/main.c'
+        await render(<UserInputInlineCard input={{ ...request, questions: [{ ...request.questions[0], question }] }} onResolve={vi.fn()} />)
+        const legend = host.querySelector('legend')!
+        expect(legend.textContent).toBe(question)
+        expect(legend.classList.contains('qr-question-lines')).toBe(true)
+        const css = (await import('node:fs')).readFileSync(`${process.cwd()}/src/components/chat/QuestionInput.css`, 'utf8')
+        expect(css).toMatch(/legend\.qr-question-lines\s*\{[^}]*white-space:\s*pre-wrap/)
+    })
+
+    it('leaves a single-line question as it was', async () => {
+        await render(<UserInputInlineCard input={request} onResolve={vi.fn()} />)
+        const legend = host.querySelector('legend')!
+        expect(legend.textContent).toBe('Which scope?')
+        expect(legend.className).toBe('')
+    })
+})

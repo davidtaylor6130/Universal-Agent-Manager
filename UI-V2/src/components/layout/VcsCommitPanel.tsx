@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
-import { ArrowDownToLine, ArrowUpFromLine, CheckCircle2, ChevronRight, Circle, ExternalLink, FileCheck2, FolderGit2, FolderOpen, GitBranch, GitCommitHorizontal, GitMerge, Globe, History, LoaderCircle, MessageSquareDiff, PanelRightClose, RotateCw, Sparkles, TriangleAlert, Undo2, Download } from 'lucide-react'
+import { ArrowDownToLine, ArrowUpFromLine, CheckCircle2, Info, ChevronRight, Circle, ExternalLink, FileCheck2, FolderGit2, FolderOpen, GitBranch, GitCommitHorizontal, GitMerge, Globe, History, LoaderCircle, MessageSquareDiff, PanelRightClose, RotateCw, Sparkles, TriangleAlert, Undo2, Download } from 'lucide-react'
 import { useAppStore, type VcsChangedFile, type VcsCommitStatus, type VcsType } from '../../store/useAppStore'
 import type { SvnMirrorCommit, SvnMirrorState, VcsMergeSource, VcsOpenInAction, VcsResolveChoice, VcsUpdateResult } from '../../store/cpp/types'
 import { createRequestId, sendToCEF } from '../../ipc/cefBridge'
@@ -345,6 +345,7 @@ export function VcsCommitPanel() {
   const [mirrorAction, setMirrorAction] = useState<'pull' | 'publish' | null>(null)
   const [publish, setPublish] = useState<PublishDialog | null>(null)
   const latestMirrorStateRef = useRef(0)
+  const appliedMirrorStateRef = useRef(0)
   const latestMirrorActionRef = useRef(0)
   // Cancel takes focus first, as in the other confirmations, so Enter never publishes by accident.
   const publishCancelRef = useRef<HTMLButtonElement>(null)
@@ -359,7 +360,7 @@ export function VcsCommitPanel() {
   const [committing, setCommitting] = useState(false)
   const [generating, setGenerating] = useState(false)
   const [notice, setNotice] = useState('')
-  const [noticeTone, setNoticeTone] = useState<'success' | 'warning' | 'error'>('error')
+  const [noticeTone, setNoticeTone] = useState<'success' | 'info' | 'warning' | 'error'>('error')
   // Extra lines under the notice, one each, such as externals an update could not reach.
   const [noticeLines, setNoticeLines] = useState<string[]>([])
   const [resolving, setResolving] = useState<{ chatId: string; path: string; kind: ConflictKind; accept: VcsResolveChoice; busy: boolean; error: string } | null>(null)
@@ -402,6 +403,7 @@ export function VcsCommitPanel() {
     setGenerating(false)
     setCommitting(false)
     latestMirrorStateRef.current += 1
+    appliedMirrorStateRef.current = latestMirrorStateRef.current
     latestMirrorActionRef.current += 1
     setMirror(null)
     setMirrorAction(null)
@@ -418,15 +420,19 @@ export function VcsCommitPanel() {
   }, [gitEnabled, svnEnabled])
 
   /** Reads the chat's SVN-through-Git state; the newest read wins. */
+  /** Reads the chat's SVN-through-Git state. A failed read (native refuses a second read in flight, or SVN is unreachable)
+   * keeps the row as it was; only a reply that says the chat is not in this mode hides it. A newer reply wins over an older one. */
   const loadMirror = useCallback(async (): Promise<SvnMirrorState | null> => {
     const request = ++latestMirrorStateRef.current
     if (!activeSessionId) { setMirror(null); return null }
     const chatId = activeSessionId
     const next = await getSvnMirrorState(chatId)
-    if (latestMirrorStateRef.current !== request || useAppStore.getState().activeSessionId !== chatId) return null
-    const shown = next.ok && next.mirror ? next : null
-    setMirror(shown)
-    return shown
+    if (useAppStore.getState().activeSessionId !== chatId) return null
+    if (!next.ok) return next
+    if (request < appliedMirrorStateRef.current) return null
+    appliedMirrorStateRef.current = request
+    setMirror(next.mirror ? next : null)
+    return next
   }, [activeSessionId, getSvnMirrorState])
 
   const refresh = useCallback(async (vcsType = selectedVcsType, includeLineStats = false) => {
@@ -774,7 +780,7 @@ export function VcsCommitPanel() {
     const result = await pullSvnMirror(chatId, createRequestId('svn-mirror-pull'))
     if (latestMirrorActionRef.current !== request || useAppStore.getState().activeSessionId !== chatId) return
     setMirrorAction(null)
-    setNoticeTone(result.ok ? 'success' : 'error')
+    setNoticeTone(!result.ok ? 'error' : result.imported.length === 0 ? 'info' : 'success')
     setNotice(!result.ok ? result.error || 'Failed to pull from SVN.'
       : result.imported.length === 0 ? 'SVN has no newer revisions.'
       : `Pulled ${revisionSpan(result.imported, ' to ')}.`)
@@ -783,7 +789,7 @@ export function VcsCommitPanel() {
   }
 
   const openPublish = () => {
-    if (!activeSessionId || !mirror || mirrorAction || mirror.commits.length === 0) return
+    if (!activeSessionId || !mirror || mirrorAction || mirror.rebaseRequired || mirror.commits.length === 0) return
     setPublish({ chatId: activeSessionId, svnPath: mirror.svnPath, commits: mirror.commits, changed: false, busy: false })
   }
 
@@ -796,31 +802,36 @@ export function VcsCommitPanel() {
     setMirrorAction('publish')
     setNotice('')
     setNoticeLines([])
-    const result = await publishSvnMirror(target.chatId, target.commits.map((commit) => commit.commit))
+    const result = await publishSvnMirror(target.chatId, target.commits.map((commit) => commit.commit), target.svnPath)
     if (latestMirrorActionRef.current !== request || useAppStore.getState().activeSessionId !== target.chatId) return
     if (result.changed) {
       const next = await loadMirror()
       if (latestMirrorActionRef.current !== request || useAppStore.getState().activeSessionId !== target.chatId) return
       setMirrorAction(null)
-      if (next && next.commits.length > 0) {
+      if (next && next.ok && next.mirror && !next.rebaseRequired && next.commits.length > 0) {
         setPublish({ chatId: target.chatId, svnPath: next.svnPath, commits: next.commits, changed: true, busy: false })
         return
       }
       setPublish(null)
       setNoticeTone('warning')
-      setNotice('The branch changed and has no commits left to publish.')
+      setNotice(next && !next.ok ? `The branch changed, and its commits could not be read again: ${next.error}`
+        : next?.rebaseRequired ? `The branch changed. Rebase onto svn/${next.svnPath} first.`
+        : 'The branch changed and has no commits left to publish.')
+      setNoticeLines([])
       await refresh(selectedVcsType, true)
       return
     }
     setMirrorAction(null)
     setPublish(null)
+    const revisions = result.published.map((entry) => entry.revision).filter((revision) => revision > 0)
+    // A non-breaking hyphen, and word joiners around the en dash, keep a revision range on one line.
     if (!result.ok) {
       setNoticeTone('error')
       setNotice(result.error || 'Failed to publish to SVN.')
+      if (result.published.length > 0) setNoticeLines([`Already in SVN: ${result.published.length} of the commits${revisions.length > 0 ? ` (${revisionSpan(revisions, '\u2060\u2013\u2060')})` : ''}.`])
     } else {
-      const revisions = result.published.map((entry) => entry.revision).filter((revision) => revision > 0)
       setNoticeTone('success')
-      setNotice(`Published ${commitCount(result.published.length)} to ${target.svnPath}${revisions.length > 0 ? ` (${revisionSpan(revisions, '-')})` : ''}.`)
+      setNotice(`Published ${commitCount(result.published.length)} to ${target.svnPath}${revisions.length > 0 ? ` (${revisionSpan(revisions, '\u2011')})` : ''}.`)
     }
     setHistoryEpoch((epoch) => epoch + 1)
     await refresh(selectedVcsType, true)
@@ -889,6 +900,7 @@ export function VcsCommitPanel() {
             <div role="status" className="uam-rv-alert flex items-start gap-2" style={{ marginBottom: 'var(--sp-3)', background: `var(--${shownTone}-dim)`, border: '1px solid var(--border)', color: 'var(--text)' }}>
               {shownTone === 'success'
                 ? <CheckCircle2 size={14} aria-hidden className="mt-0.5 shrink-0" style={{ color: 'var(--success)' }} />
+                : shownTone === 'info' ? <Info size={14} aria-hidden className="mt-0.5 shrink-0" style={{ color: 'var(--info)' }} />
                 : <TriangleAlert size={14} aria-hidden className="mt-0.5 shrink-0" style={{ color: `var(--${shownTone})` }} />}
               <span>
                 {notice || status.error || status.warning}
@@ -924,15 +936,17 @@ export function VcsCommitPanel() {
           </div>
           {mirror && <div className="mb-2 flex flex-wrap items-center gap-2 text-xs" data-svn-mirror style={{ color: 'var(--text-2)' }}>
             <span className="rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold" style={{ background: 'var(--surface-up)', color: 'var(--text-2)' }}>SVN</span>
-            <span className="min-w-0 flex-1 truncate font-mono" title={mirror.svnPath} style={{ color: 'var(--text)' }}>{mirror.svnPath || '-'}{mirror.revision > 0 ? ` · r${mirror.revision}` : ''}</span>
+            {/* A long branch path wraps rather than being cut, so the whole path stays readable. */}
+            <span className="min-w-0 flex-1 break-words font-mono" title={mirror.svnPath} style={{ color: 'var(--text)' }}>{mirror.svnPath || '-'}{mirror.revision > 0 ? ` · r${mirror.revision}` : ''}</span>
             <Button size="sm" variant="secondary" loading={mirrorAction === 'pull'} disabled={Boolean(mirrorAction) || updating || committing} leadingIcon={<ArrowDownToLine size={14} />} onClick={() => { void pullMirror() }}>
               {mirrorAction === 'pull' ? 'Pulling…' : 'Pull from SVN'}
             </Button>
-            <Button size="sm" variant="secondary" loading={mirrorAction === 'publish'} disabled={Boolean(mirrorAction) || updating || committing || mirror.commits.length === 0 || Boolean(publish)}
-              disabledReason={mirror.commits.length === 0 ? 'No new commits to publish.' : undefined} leadingIcon={<ArrowUpFromLine size={14} />} onClick={openPublish}>
+            <Button size="sm" variant="secondary" loading={mirrorAction === 'publish'} disabled={Boolean(mirrorAction) || updating || committing || mirror.rebaseRequired || mirror.commits.length === 0 || Boolean(publish)}
+              disabledReason={mirror.rebaseRequired ? `Rebase onto svn/${mirror.svnPath} first.` : mirror.commits.length === 0 ? 'No new commits to publish.' : undefined} leadingIcon={<ArrowUpFromLine size={14} />} onClick={openPublish}>
               {mirrorAction === 'publish' ? 'Publishing…' : 'Publish to SVN'}
             </Button>
           </div>}
+          {mirror?.rebaseRequired && <p className="mb-2 text-xs" data-svn-mirror-rebase style={{ color: 'var(--text-3)' }}>Rebase onto svn/{mirror.svnPath} first.</p>}
           {snapshot && <p className="mb-2 text-xs" style={{ color: 'var(--text-3)' }}>
             {snapshotSvn
               ? `Commits stay in this hidden copy. Publishing to SVN happens after you port the chat's changes back to ${snapshotSourceName}${historyAvailable || updateAvailable ? '; SVN history and Update use that working copy' : ''}.`

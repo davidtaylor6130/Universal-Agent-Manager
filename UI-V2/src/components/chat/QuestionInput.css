@@ -47,6 +47,7 @@
 .qr-question { min-width: 0; margin: 0; padding: 0; border: 0; }
 .qr-question legend { width: 100%; margin: 0 0 var(--sp-2); padding: 0; color: var(--text); font-family: var(--font-prompt, var(--font-sans)); font-size: var(--fs-prompt, var(--fs-md)); font-weight: 500; line-height: 1.5; }
 .qr-question legend:focus { outline: none; }
+.qr-question legend.qr-question-lines { white-space: pre-wrap; overflow-wrap: anywhere; }
 .qr-multiple-hint { margin: calc(var(--sp-1) * -1) 0 var(--sp-2); color: var(--text-3); font-size: var(--fs-xs); }
 
 /* Options are rows; the native radio/checkbox stays focusable but the key badge and row tint show the choice. */
