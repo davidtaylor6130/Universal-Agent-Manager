@@ -125,6 +125,10 @@ namespace uam
 		/// <summary>Marks one conflicted path resolved with `accept`; empty on success, otherwise the reason.</summary>
 		virtual std::string Resolve(const VcsCommandRunner& run, const std::string& path, const std::string& accept, std::string& output) const;
 		virtual VcsOriginReply Origin(const VcsCommandRunner& run, const VcsOriginRequest& request) const;
+		/// <summary>At most two "open in" actions (OpenIn): the repository's web page when its address is, or unambiguously maps to,
+		/// an http(s) one (see vcs::BrowserUrlForRemote), and revealing the workspace folder, unavailable with a reason when
+		/// `local_workspace` is false. A system without OpenIn returns none.</summary>
+		virtual std::vector<VcsOpenInAction> OpenIn(const VcsCommandRunner& run, bool local_workspace) const;
 		/// <summary>Runs one merge operation through `run`. Called only for a system that declares Merge.</summary>
 		virtual VcsMergeResult Merge(const VcsCommandRunner& run, const VcsMergeRequest& request) const;
 

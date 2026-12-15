@@ -931,7 +931,7 @@ UAM_TEST(GitWorktreePortSnapshotFallsBackToPatchForMergeAndSquash)
 		const uam::VcsCommitStatus panel = uam::VcsCommitService().Status(app, chat, uam::VcsType::Git, false);
 		UAM_ASSERT_EQ(panel.snapshot_source_kind, std::string(svn ? "svn" : "folder"));
 		UAM_ASSERT_EQ(uam::paths::NormalizeExistingOrAbsolutePath(uam::paths::PathFromUtf8(panel.snapshot_source_directory)), uam::paths::NormalizeExistingOrAbsolutePath(source));
-		UAM_ASSERT_EQ(panel.snapshot_source_capabilities, (svn ? std::vector<std::string>{"history", "update", "originComparison"} : std::vector<std::string>{}));
+		UAM_ASSERT_EQ(panel.snapshot_source_capabilities, (svn ? std::vector<std::string>{"history", "update", "originComparison", "openIn"} : std::vector<std::string>{}));
 
 		UAM_ASSERT(uam::io::WriteTextFile(worktree / "app.txt", "committed chat change\n"));
 		UAM_ASSERT(RunGitForTest(worktree, "-c user.email=fixture@example.test -c user.name=Fixture commit -am chat"));

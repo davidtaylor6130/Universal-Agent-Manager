@@ -67,6 +67,7 @@ import type {
   VcsHistoryPage,
   VcsOriginReply,
   VcsOriginView,
+  VcsOpenInAction,
   VcsUpdateResult,
   VcsMergeResult,
   VcsMergeBridgeRequest,
@@ -378,6 +379,8 @@ export interface AppState extends VoiceInputSettings, VcsStorageSettings {
   getVcsRevisionDiff: (id: string, vcsType: VcsType, revision: string, path: string, requestId?: string) => Promise<string>
   /** One part of how the workspace's branch or tag relates to the path it was copied from. Throws with the system's own error. */
   getVcsOrigin: (id: string, vcsType: VcsType, view: VcsOriginView, options?: { before?: string; limit?: number; revisions?: string[]; requestId?: string }) => Promise<VcsOriginReply>
+  /** The system's "open in" actions for the chat's workspace. Throws with the system's own error. */
+  getVcsOpenIn: (id: string, vcsType: VcsType) => Promise<VcsOpenInAction[]>
   /** `requestId` lets cancelVcsRequest stop it; a stopped update may leave the working copy needing cleanup. */
   updateVcsWorkspace: (id: string, vcsType: VcsType, requestId?: string) => Promise<VcsUpdateResult>
   /** Merges `branch` into the chat's current branch, abandons the merge in progress (`abort`) or commits it whole (`commit`). */
