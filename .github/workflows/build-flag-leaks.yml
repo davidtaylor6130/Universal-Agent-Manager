@@ -81,6 +81,7 @@ jobs:
           - { name: 'no phone access', off: 'MOBILE_COMPANION' }
           # Webhook triggers are opt-in, so this is also the default bundle.
           - { name: 'no webhooks', off: 'WEBHOOKS' }
+          - { name: 'no VCS adapters', off: 'VCS_ADAPTERS' }
           - { name: 'only Gemini', off: 'CODEX CLAUDE OPENCODE COPILOT ANTIGRAVITY' }
           - { name: 'only Codex', off: 'GEMINI CLAUDE OPENCODE COPILOT ANTIGRAVITY' }
           - { name: 'only Claude', off: 'GEMINI CODEX OPENCODE COPILOT ANTIGRAVITY' }

@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
-import { ArrowDownToLine, CheckCircle2, ChevronRight, Circle, FileCheck2, FolderGit2, GitBranch, GitCommitHorizontal, GitMerge, History, LoaderCircle, MessageSquareDiff, PanelRightClose, RotateCw, Sparkles, TriangleAlert, Undo2, Download } from 'lucide-react'
+import { ArrowDownToLine, CheckCircle2, ChevronRight, Circle, ExternalLink, FileCheck2, FolderGit2, FolderOpen, GitBranch, GitCommitHorizontal, GitMerge, Globe, History, LoaderCircle, MessageSquareDiff, PanelRightClose, RotateCw, Sparkles, TriangleAlert, Undo2, Download } from 'lucide-react'
 import { useAppStore, type VcsChangedFile, type VcsCommitStatus, type VcsType } from '../../store/useAppStore'
-import type { VcsResolveChoice, VcsUpdateResult } from '../../store/cpp/types'
+import type { VcsMergeSource, VcsOpenInAction, VcsResolveChoice, VcsUpdateResult } from '../../store/cpp/types'
 import { createRequestId, sendToCEF } from '../../ipc/cefBridge'
-import { Button, ConfirmDialog, IconButton, MenuItem, MenuSelect, Presence, RowButton, SectionHeader, Tab, Tabs, Tooltip, ViewportMenu, usePresence } from '../ui'
+import { Button, ConfirmDialog, Dialog, IconButton, MenuItem, MenuSelect, Notice, Presence, RowButton, SectionHeader, Tab, Tabs, Tooltip, ViewportMenu, usePresence } from '../ui'
 import { RepositoryDiffDialog } from '../shared/RepositoryDiffDialog'
 import { RecordedChatEdits } from './RecordedChatEdits'
 import { VcsHistory } from './VcsHistory'
@@ -50,8 +50,48 @@ export function svnConflict(vcsType: VcsType, status: string): { content: boolea
 /** Git's porcelain codes for a path the merge left unmerged. */
 const GIT_UNMERGED = new Set(['DD', 'AU', 'UD', 'UA', 'DU', 'AA', 'UU'])
 
-/** The branch merge dialog: choosing a branch to merge into the current one, or confirming an abort of the merge in progress. */
-type MergeDialog = { chatId: string; mode: 'merge' | 'abort'; branches: string[]; loading: boolean; branch: string; busy: boolean; error: string }
+/** The branch merge dialog: choosing what to merge into the current branch, confirming an abort of the merge in progress, or
+ * (SVN) confirming the merge's commit to the server. SVN offers sources with their state and requires a Preview first. */
+type MergeDialog = {
+  chatId: string
+  vcsType: VcsType
+  mode: 'merge' | 'abort' | 'commit'
+  branches: string[]
+  loading: boolean
+  branch: string
+  busy: boolean
+  error: string
+  target?: string
+  sources?: VcsMergeSource[]
+  preview?: { branch: string; revision: string; rows: { action: string; path: string }[]; conflicts: boolean }
+  /** SVN: native refused this working copy before listing sources (a tag, a subfolder, unreadable merge tracking, …). */
+  refused?: string
+}
+
+/** How a merge preview names a path: the working copy's root only ever changes its merge tracking. */
+function previewPathLabel(path: string): string {
+  return path === '.' ? '. (svn:mergeinfo)' : path
+}
+
+/** SVN: the paths each chat's last merge added (Abort merge deletes only these) and its default commit message. Kept per chat
+ * for this app run; after a restart Abort merge still reverts but leaves the added files as unversioned files. */
+const svnMergesInProgress = new Map<string, { added: string[]; message: string; reintegrate: boolean; source: string }>()
+
+/** The revision range an `svn merge` reports (`--- Merging r3 through r5 into '.':`), as `r3:r5`; empty when it names none. */
+export function svnMergedRange(output: string): string {
+  const numbers = [...output.matchAll(/^--- Merging r(\d+)(?: through r(\d+))? into/gm)].flatMap((match) => [Number(match[1]), Number(match[2] ?? match[1])])
+  if (numbers.length === 0) return ''
+  const low = Math.min(...numbers), high = Math.max(...numbers)
+  return low === high ? `r${low}` : `r${low}:r${high}`
+}
+
+function svnSourceLabel(source: VcsMergeSource): string {
+  // Non-breaking spaces keep the count together when a long path wraps the label.
+  const count = `${source.eligible}\u00a0revision${source.eligible === 1 ? '' : 's'}`
+  return source.reintegrate ? `Reintegrate ${source.path} (${count})` : `Catch up from ${source.path} (${count})`
+}
+
+const PREVIEW_ROWS_SHOWN = 50
 
 /** A row that must be resolved before it can be committed: an SVN conflict, or a path a Git merge left unmerged. */
 function rowConflict(vcsType: VcsType, status: string): { content: boolean; tree: boolean } | null {
@@ -146,6 +186,112 @@ function ConflictActions({ file, kind, disabledReason, onChoose }: { file: VcsCh
             onSelect={() => { setOpen(false); triggerRef.current?.focus(); onChoose(choice.accept) }}
           />
         ))}
+      </ViewportMenu>
+    )}
+  </>
+}
+
+/** Splits a web address for display without its scheme: `head` (host and leading path) gives way first with an ellipsis at
+ * the measured width, so `tail` (the last path segment, or the last two when short, such as `branches/feature`) stays visible. */
+export function splitUrlForDisplay(url: string): { head: string; tail: string } {
+  let host = url
+  let segments: string[] = []
+  try {
+    const parsed = new URL(url)
+    host = parsed.host
+    segments = parsed.pathname.split('/').filter(Boolean)
+  } catch {
+    return { head: url, tail: '' }
+  }
+  if (segments.length === 0) return { head: host, tail: '' }
+  const take = segments.length >= 2 && segments.slice(-2).join('/').length <= 32 ? 2 : 1
+  const kept = segments.slice(0, -take)
+  return { head: `${[host, ...kept].join('/')}/`, tail: segments.slice(-take).join('/') }
+}
+
+/** The browser action's address: on one line the head shrinks to an ellipsis and the tail keeps its width; when the tail cannot
+ * fit beside a short head it moves to a second line, and it wraps within itself only when it alone is wider than the menu. */
+function OpenInAddress({ url }: { url: string }) {
+  const { head, tail } = splitUrlForDisplay(url)
+  return <span className="flex min-w-0 flex-wrap font-mono" title={url}>
+    <span className="truncate" style={{ flex: '1 1 8ch', maxWidth: 'max-content' }}>{head}</span>
+    {tail && <span style={{ flex: '0 0 auto', maxWidth: '100%', whiteSpace: 'normal', overflowWrap: 'anywhere' }}>{tail}</span>}
+  </span>
+}
+
+/** "Open in" menu: the system's actions are read when it opens. The web page goes through the page's external-link route
+ * (http and https only) and the folder through the existing open-workspace route, which refuses SSH workspaces itself. */
+function OpenInActions({ chatId, vcsType, onError }: { chatId: string; vcsType: VcsType; onError: (message: string) => void }) {
+  const getVcsOpenIn = useAppStore((s) => s.getVcsOpenIn)
+  const openSessionWorkspace = useAppStore((s) => s.openSessionWorkspace)
+  const [open, setOpen] = useState(false)
+  const [actions, setActions] = useState<VcsOpenInAction[] | null>(null)
+  // The menu opens leftwards from the button, so it may use only the panel's width to the button's left.
+  const [maxWidth, setMaxWidth] = useState(420)
+  const latestRequestRef = useRef(0)
+  const triggerRef = useRef<HTMLButtonElement>(null)
+  const presence = usePresence(open)
+  const menuId = useId()
+  const toggle = () => {
+    if (open) { setOpen(false); return }
+    const request = ++latestRequestRef.current
+    const button = triggerRef.current?.getBoundingClientRect()
+    const panel = triggerRef.current?.closest('aside')?.getBoundingClientRect()
+    setMaxWidth(button && panel && panel.width > 0 ? Math.max(160, Math.min(420, button.right - panel.left - 8)) : 420)
+    setActions(null)
+    setOpen(true)
+    getVcsOpenIn(chatId, vcsType).then(
+      (read) => { if (latestRequestRef.current === request) setActions(read) },
+      (error: unknown) => {
+        if (latestRequestRef.current !== request) return
+        setOpen(false)
+        onError(error instanceof Error && error.message ? error.message : 'Failed to read where this repository can be opened.')
+      })
+  }
+  const choose = (action: VcsOpenInAction) => {
+    setOpen(false)
+    triggerRef.current?.focus()
+    if (action.id === 'browser') window.open(action.url, '_blank', 'noopener')
+    else void openSessionWorkspace(chatId).then((ok) => { if (!ok) onError('Failed to open the workspace folder.') })
+  }
+  return <>
+    <IconButton
+      ref={triggerRef}
+      icon={<ExternalLink size={16} aria-hidden />}
+      label="Open in"
+      tooltipSide="bottom"
+      aria-haspopup="menu"
+      aria-expanded={open}
+      aria-controls={open ? menuId : undefined}
+      onClick={toggle}
+    />
+    {presence.mounted && (
+      <ViewportMenu
+        anchorRef={triggerRef}
+        align="end"
+        id={menuId}
+        role="menu"
+        aria-label="Open in"
+        aria-busy={actions === null || undefined}
+        data-state={presence.closing ? 'closed' : 'open'}
+        onRequestClose={() => setOpen(false)}
+        className="rounded-md p-1"
+        style={{ minWidth: Math.min(220, maxWidth), maxWidth, background: 'var(--surface)', border: '1px solid var(--border-bright)', boxShadow: 'var(--elev-3)' }}
+      >
+        {actions === null
+          ? <MenuItem icon={<LoaderCircle size={14} aria-hidden className="animate-spin motion-reduce:animate-none" />} label="Reading the repository…" disabled />
+          : actions.map((action) => (
+            <MenuItem
+              key={action.id}
+              icon={action.id === 'browser' ? <Globe size={14} aria-hidden /> : <FolderOpen size={14} aria-hidden />}
+              label={action.label}
+              detail={action.id === 'browser' ? <OpenInAddress url={action.url} /> : action.disabledReason || undefined}
+              detailLayout="stacked"
+              disabled={Boolean(action.disabledReason)}
+              disabledReason={action.disabledReason || undefined}
+              onSelect={() => choose(action)}
+            />
+          ))}
       </ViewportMenu>
     )}
   </>
@@ -361,10 +507,11 @@ export function VcsCommitPanel() {
   const mixedRevision = status.activeVcsType === 'svn' && /^\d+:\d+$/.test(status.branchOrRevision)
   const shownRevision = status.activeVcsType === 'svn' && /^\d/.test(status.branchOrRevision) ? `r${status.branchOrRevision}` : status.branchOrRevision
   const resolveAvailable = systemEnabled && capabilities.includes('resolve')
+  const openInAvailable = sourceEnabled && sourceCapabilities.includes('openIn')
   // A local snapshot's hidden copy has no branches of its source to merge; native refuses it too.
   const mergeAvailable = systemEnabled && !snapshot && capabilities.includes('merge')
   // A merge stays in progress after its conflicts are staged, until it is committed whole or aborted.
-  const mergeInProgress = mergeAvailable && status.activeVcsType === 'git' && status.mergeInProgress === true
+  const mergeInProgress = mergeAvailable && status.mergeInProgress === true
   const unmergedCount = status.changedFiles.filter((file) => rowConflict(status.activeVcsType, file.status)).length
   const currentBranch = status.activeVcsType === 'git' && !status.detachedHead ? status.branchOrRevision : ''
   // Untracked files never block a merge; every other change does, as native checks again before merging.
@@ -373,8 +520,11 @@ export function VcsCommitPanel() {
     : updating ? 'Wait for the update to finish.'
     : committing ? 'Wait for the commit to finish.'
     : status.activeVcsType === 'git' && status.detachedHead ? 'This checkout is not on a branch (detached HEAD). Switch to a branch before merging.'
-    : uncommittedChanges ? 'Commit or discard the uncommitted changes before merging.'
+    : mixedRevision ? `This working copy has items at different revisions (r${status.branchOrRevision}). Update it, then merge.`
+    : uncommittedChanges ? (status.activeVcsType === 'svn' ? 'Commit or revert the local changes before merging.' : 'Commit or discard the uncommitted changes before merging.')
     : ''
+  // Updating mid-merge would mix new revisions into the merge's uncommitted merge tracking; native refuses it too.
+  const updateBlockedReason = status.activeVcsType === 'svn' && status.mergeInProgress ? 'Commit or abort the merge before updating.' : ''
 
   /** Shows an update's progress and outcome while its chat stays selected; switching away and back picks it up again. */
   const followUpdate = useCallback(async (sourceSessionId: string, vcsType: VcsType, running: { requestId: string; vcsType: VcsType; result: Promise<VcsUpdateResult> }) => {
@@ -450,9 +600,20 @@ export function VcsCommitPanel() {
   const openMerge = (mode: MergeDialog['mode']) => {
     if (!activeSessionId || merge) return
     const chatId = activeSessionId
+    const vcsType = status.activeVcsType
     const request = ++latestMergeRequestRef.current
-    setMerge({ chatId, mode, branches: [], loading: mode === 'merge', branch: '', busy: false, error: '' })
+    setMerge({ chatId, vcsType, mode, branches: [], loading: mode === 'merge', branch: '', busy: false, error: '' })
     if (mode !== 'merge') return
+    if (vcsType === 'svn') {
+      void mergeVcsBranch(chatId, 'svn', { sources: true }).then((result) => {
+        if (latestMergeRequestRef.current !== request) return
+        const sources = result.sources ?? []
+        // A single source that can merge is chosen for the person; Preview is still required.
+        const ready = sources.filter((source) => !source.blocked)
+        setMerge((open) => open && open.chatId === chatId ? { ...open, loading: false, target: result.target, sources, branches: sources.map((source) => source.path), branch: ready.length === 1 ? ready[0].path : '', refused: result.ok ? undefined : result.error || 'What this working copy can merge from could not be read.' } : open)
+      })
+      return
+    }
     void sendToCEF<{ branches?: { name: string; current?: boolean; remote?: boolean }[] }>({ action: 'listChatBranches', payload: { chatId }, requestId: createRequestId('merge-branches') }).then((response) => {
       if (latestMergeRequestRef.current !== request) return
       const branches = response.ok ? (response.data?.branches ?? []).filter((branch) => !branch.current && !branch.remote && branch.name !== currentBranch).map((branch) => branch.name) : []
@@ -460,31 +621,68 @@ export function VcsCommitPanel() {
     })
   }
 
-  const confirmMerge = async () => {
-    if (!merge || merge.busy || merge.loading || merge.chatId !== activeSessionId || (merge.mode === 'merge' && !merge.branch)) return
+  /** SVN: a dry run of the chosen source, pinning the revision Merge then uses. */
+  const previewMerge = async () => {
+    if (!merge || merge.busy || merge.loading || merge.vcsType !== 'svn' || !merge.branch || merge.chatId !== activeSessionId) return
     const target = merge
     const request = ++latestMergeRequestRef.current
+    setMerge({ ...target, busy: true, error: '', preview: undefined })
+    const result = await mergeVcsBranch(target.chatId, 'svn', { branch: target.branch, preview: true })
+    if (latestMergeRequestRef.current !== request) return
+    setMerge((open) => open && open.chatId === target.chatId ? {
+      ...open,
+      busy: false,
+      error: result.ok ? '' : result.error || 'SVN could not preview this merge.',
+      preview: result.ok ? { branch: target.branch, revision: result.revision, rows: result.previewed ?? [], conflicts: result.conflicts } : undefined,
+    } : open)
+  }
+
+  const svnPreviewReady = (open: MergeDialog | null) => Boolean(open && open.vcsType === 'svn' && open.preview && open.preview.branch === open.branch)
+
+  const confirmMerge = async () => {
+    if (!merge || merge.busy || merge.loading || merge.chatId !== activeSessionId || (merge.mode === 'merge' && !merge.branch)) return
+    if (merge.mode === 'merge' && merge.vcsType === 'svn' && !svnPreviewReady(merge)) return
+    const target = merge
+    const svn = target.vcsType === 'svn'
+    const request = ++latestMergeRequestRef.current
     setMerge({ ...target, busy: true, error: '' })
-    const result = await mergeVcsBranch(target.chatId, 'git', target.mode === 'abort' ? { abort: true } : { branch: target.branch })
+    const known = svnMergesInProgress.get(target.chatId)
+    const result = await mergeVcsBranch(target.chatId, target.vcsType,
+      target.mode === 'abort' ? (svn ? { abort: true, added: known?.added ?? [] } : { abort: true })
+        : target.mode === 'commit' ? { commit: true, message: commitMessage }
+        : svn ? { branch: target.branch, revision: target.preview!.revision } : { branch: target.branch })
     if (latestMergeRequestRef.current !== request || useAppStore.getState().activeSessionId !== target.chatId) {
       if (result.ok) await refresh(selectedVcsType, true)
       return
     }
     if (!result.ok) {
-      setMerge({ ...target, busy: false, error: result.error || (target.mode === 'abort' ? 'Failed to abort the merge.' : 'Failed to merge the branch.') })
+      setMerge({ ...target, busy: false, error: result.error || (target.mode === 'abort' ? 'Failed to abort the merge.' : target.mode === 'commit' ? 'Failed to commit the merge.' : 'Failed to merge the branch.') })
       return
     }
     setMerge(null)
     setCommitOutput(result.output)
+    const into = svn ? target.target || 'this working copy' : currentBranch || 'the current branch'
+    if (target.mode === 'merge' && svn) {
+      const source = target.sources?.find((candidate) => candidate.path === target.branch)
+      const range = svnMergedRange(result.output)
+      const message = `${source?.reintegrate ? 'Reintegrate' : 'Merge'} ^${target.branch}${range ? ` ${range}` : ''} into ^${target.target ?? ''}`.trim()
+      svnMergesInProgress.set(target.chatId, { added: result.added ?? [], message, reintegrate: Boolean(source?.reintegrate), source: target.branch })
+      // The merge commit needs a message; offer the usual one, which the person can edit.
+      if (!title.trim()) { draftRevisionRef.current += 1; setTitle(message) }
+    }
+    if (target.mode !== 'merge') svnMergesInProgress.delete(target.chatId)
+    if (target.mode === 'commit') { draftRevisionRef.current += 1; setTitle(''); setDescription('') }
     // Git's abort keeps edits that were never staged, so those files are named rather than claiming a full restore.
     const remaining = target.mode === 'abort' ? result.remainingFiles ?? [] : []
-    setNoticeTone(result.conflicts || remaining.length > 0 ? 'warning' : 'success')
+    setNoticeTone(result.conflicts || remaining.length > 0 || (target.mode === 'abort' && svn && !known) ? 'warning' : 'success')
     setNotice(target.mode === 'abort'
       ? remaining.length > 0
         ? `Merge aborted. Git kept the unstaged edits made during the merge in ${remaining.length} file${remaining.length === 1 ? '' : 's'}; discard them to return to the commit before the merge.`
-        : 'Merge aborted. The workspace is back as it was before the merge.'
+        : `Merge aborted. The workspace is back as it was before the merge.${svn && !known ? ' Files the merge added were left as unversioned files, because UAM no longer has the merge\'s list of them.' : ''}`
+      : target.mode === 'commit' ? `Merge committed to SVN${result.revision ? ` as r${result.revision}` : ''}.${known?.reintegrate ? ` ${known.source} can now be deleted, or kept for reference; UAM does not delete it.` : ''}`
       : result.conflicts ? `Merging ${target.branch} stopped with conflicts. Resolve them and commit, or abort the merge.`
-      : `Merged ${target.branch} into ${currentBranch || 'the current branch'}. Nothing was pushed.`)
+      : svn ? `Merged ${target.branch} into ${into}. Commit the merge to record it in SVN; nothing has reached the server yet.`
+      : `Merged ${target.branch} into ${into}. Nothing was pushed.`)
     setNoticeLines(result.conflicts ? result.conflictedFiles : remaining)
     setHistoryEpoch((epoch) => epoch + 1)
     await refresh(selectedVcsType, true)
@@ -528,6 +726,12 @@ export function VcsCommitPanel() {
           <div className="uam-rv-title">Commit</div>
           <div className="truncate text-xs" title={status.workspaceDirectory} style={{ color: 'var(--text-3)' }}>{status.workspaceDirectory.split(/[\\/]/).filter(Boolean).pop() || 'No workspace selected'}</div>
         </div>
+        {openInAvailable && activeSessionId && <OpenInActions
+          key={JSON.stringify([activeSessionId, session?.workspaceDirectory, session?.workspaceWorktreeDirectory, session?.executionHostId, sourceVcsType])}
+          chatId={activeSessionId}
+          vcsType={sourceVcsType}
+          onError={(message) => { setNoticeTone('error'); setNotice(message); setNoticeLines([]) }}
+        />}
         <IconButton
           icon={<RotateCw size={16} />}
           label="Refresh VCS status"
@@ -601,13 +805,13 @@ export function VcsCommitPanel() {
             <Tooltip label={mixedRevision ? `This working copy holds items from ${shownRevision.split(':').join(' to r')}. Update brings them all to the newest revision.` : undefined}>
               <span className="min-w-0 flex-1 truncate font-mono" style={{ color: 'var(--text)' }} tabIndex={mixedRevision ? 0 : undefined}>{shownRevision || '-'}{status.activeVcsType === 'git' && status.detachedHead ? ' (detached HEAD)' : ''}</span>
             </Tooltip>
-            {updateAvailable && <Button size="sm" variant="secondary" loading={updating} disabled={committing} leadingIcon={<ArrowDownToLine size={14} />} onClick={() => { void update() }}>
+            {updateAvailable && <Button size="sm" variant="secondary" loading={updating} disabled={committing || Boolean(updateBlockedReason)} disabledReason={updateBlockedReason || undefined} leadingIcon={<ArrowDownToLine size={14} />} onClick={() => { void update() }}>
               {updating ? 'Updating…' : snapshotSvn ? 'Update SVN' : 'Update'}
             </Button>}
             {updateAvailable && updating && <Button size="sm" variant="ghost" onClick={() => cancelVcsRequest(updateRequestIdRef.current)}>Stop</Button>}
             {mergeAvailable && (mergeInProgress
               ? <Button size="sm" variant="secondary" disabled={chatWorking || committing || updating || Boolean(merge)} disabledReason={chatWorking ? "Stop the chat's agent before aborting the merge." : undefined} leadingIcon={<Undo2 size={14} />} onClick={() => openMerge('abort')}>Abort merge</Button>
-              : <Button size="sm" variant="secondary" disabled={Boolean(mergeBlockedReason) || loading || Boolean(merge) || !currentBranch} disabledReason={mergeBlockedReason || undefined} leadingIcon={<GitMerge size={14} />} onClick={() => openMerge('merge')}>Merge</Button>)}
+              : <Button size="sm" variant="secondary" disabled={Boolean(mergeBlockedReason) || loading || Boolean(merge) || (status.activeVcsType === 'git' && !currentBranch)} disabledReason={mergeBlockedReason || undefined} leadingIcon={<GitMerge size={14} />} onClick={() => openMerge('merge')}>Merge</Button>)}
           </div>
           {snapshot && <p className="mb-2 text-xs" style={{ color: 'var(--text-3)' }}>
             {snapshotSvn
@@ -641,10 +845,12 @@ export function VcsCommitPanel() {
           ) : status.changedFiles.map((file) => {
             const selected = selectedFileSet.has(file.path)
             const conflict = rowConflict(status.activeVcsType, file.status)
+            // An uncommitted SVN merge records itself as a property change on the root; it has no lines to count.
+            const mergeTracking = status.activeVcsType === 'svn' && status.mergeInProgress === true && file.path === '.'
             const row = (
                 <RowButton
                   type="button"
-                  aria-label={conflict ? `Review conflict in ${file.path}` : `Review changes to ${file.path}`}
+                  aria-label={conflict ? `Review conflict in ${file.path}` : mergeTracking ? 'Review the merge-tracking property change (svn:mergeinfo) on the working copy root' : `Review changes to ${file.path}`}
                   onClick={() => { if (activeSessionId) setDiffSelection({ file, chatId: activeSessionId, workspaceDirectory: session?.workspaceDirectory, workspaceWorktreeDirectory: session?.workspaceWorktreeDirectory, executionHostId: session?.executionHostId }) }}
                   className="uam-rv-file__open"
                   data-vcs-row={file.path}
@@ -654,10 +860,14 @@ export function VcsCommitPanel() {
                   <span className="uam-rv-file__status" data-conflict={conflict ? '' : undefined} style={{ color: conflict ? 'var(--warning)' : statusColor(file.status) }}>{conflict ? 'Conflict' : file.status.trim() || 'M'}</span>
                   <span className="uam-rv-file__path" title={conflict ? undefined : file.path}>
                     <span className="uam-rv-file__name">{file.path.split('/').pop()}</span>
-                    {file.path.includes('/') && <span className="uam-rv-file__dir">{file.path.slice(0, file.path.lastIndexOf('/'))}</span>}
+                    {mergeTracking
+                      ? <span className="uam-rv-file__dir">svn:mergeinfo, the merge tracking</span>
+                      : file.path.includes('/') && <span className="uam-rv-file__dir">{file.path.slice(0, file.path.lastIndexOf('/'))}</span>}
                   </span>
                   <span className="uam-rv-file__stat">
-                    {!lineStatsReady ? (
+                    {mergeTracking ? (
+                      <span className="text-[11px]" style={{ color: 'var(--text-3)' }}>property</span>
+                    ) : !lineStatsReady ? (
                       <span className="font-mono text-[11px]" style={{ color: 'var(--text-3)' }}>...</span>
                     ) : file.binary ? (
                       <span className="font-mono text-[11px]" style={{ color: 'var(--text-3)' }}>BIN</span>
@@ -702,7 +912,7 @@ export function VcsCommitPanel() {
         </div>
 
         {/* The one heading in the panel: it is what separates the form from the list of files above it. */}
-        <SectionHeader className="uam-rv-section" icon={<GitCommitHorizontal size={14} aria-hidden />} title={mergeInProgress ? 'Commit merge' : 'Commit'} description={mergeInProgress ? 'The merge commit includes every tracked change in the workspace' : snapshot ? 'Commits only the selected files to the snapshot copy' : 'Publishes only the selected files'} />
+        <SectionHeader className="uam-rv-section" icon={<GitCommitHorizontal size={14} aria-hidden />} title={mergeInProgress ? 'Commit merge' : 'Commit'} description={mergeInProgress ? (status.activeVcsType === 'svn' ? 'The merge commit sends the whole working copy to the SVN server' : 'The merge commit includes every tracked change in the workspace') : snapshot ? 'Commits only the selected files to the snapshot copy' : 'Publishes only the selected files'} />
         <div className="flex flex-1 flex-col p-3">
           <div className="mb-2 flex items-center gap-2">
             <input
@@ -728,8 +938,9 @@ export function VcsCommitPanel() {
           />
           {mergeInProgress ? <>
             {/* Git refuses a commit of selected files mid-merge, so the merge is committed whole. */}
-            {unmergedCount > 0 && <p className="mb-2 text-xs" style={{ color: 'var(--text-3)' }}>Resolve and stage {unmergedCount} conflicted file{unmergedCount === 1 ? '' : 's'} before committing the merge.</p>}
-            <Button variant="primary" block disabled={committing || updating || unmergedCount > 0 || Boolean(merge)} leadingIcon={committing ? <LoaderCircle size={15} className="animate-spin motion-reduce:animate-none" /> : <GitMerge size={15} />} onClick={() => { void commitMerge() }}>
+            {unmergedCount > 0 && <p className="mb-2 text-xs" style={{ color: 'var(--text-3)' }}>{status.activeVcsType === 'svn' ? 'Resolve' : 'Resolve and stage'} {unmergedCount} conflicted file{unmergedCount === 1 ? '' : 's'} before committing the merge.</p>}
+            {/* An SVN merge commit goes to the server, so it is confirmed and needs a message. */}
+            <Button variant="primary" block disabled={committing || updating || unmergedCount > 0 || Boolean(merge) || (status.activeVcsType === 'svn' && !title.trim())} leadingIcon={committing ? <LoaderCircle size={15} className="animate-spin motion-reduce:animate-none" /> : <GitMerge size={15} />} onClick={() => { if (status.activeVcsType === 'svn') openMerge('commit'); else void commitMerge() }}>
               {committing ? 'Committing…' : 'Commit merge'}
             </Button>
           </> : <Button variant="primary" block disabled={commitDisabled} leadingIcon={committing ? <LoaderCircle size={15} className="animate-spin motion-reduce:animate-none" /> : <GitCommitHorizontal size={15} />} onClick={() => { void commit() }}>
@@ -763,18 +974,67 @@ export function VcsCommitPanel() {
         <span className="mt-2 block">{resolving && resolveChoice ? resolveChoice.confirm[resolving.kind] : ''}</span>
       </ConfirmDialog>
       <ConfirmDialog
-        open={Boolean(merge && merge.chatId === activeSessionId)}
-        title={merge?.mode === 'abort' ? 'Abort the merge?' : `Merge a branch into ${currentBranch}?`}
-        confirmLabel={merge?.mode === 'abort' ? 'Abort merge' : 'Merge'}
+        open={Boolean(merge && merge.chatId === activeSessionId && !merge.refused)}
+        title={merge?.mode === 'abort' ? 'Abort the merge?' : merge?.mode === 'commit' ? 'Commit the merge to SVN?' : merge?.vcsType === 'svn' ? `Merge into ${merge.target || 'this working copy'}?` : `Merge a branch into ${currentBranch}?`}
+        confirmLabel={merge?.mode === 'abort' ? 'Abort merge' : merge?.mode === 'commit' ? 'Commit to SVN' : 'Merge'}
         tone={merge?.mode === 'abort' ? 'danger' : 'primary'}
         busy={merge?.busy}
         error={merge?.error || undefined}
-        confirmDisabled={merge?.mode === 'merge' && (merge.loading || !merge.branch)}
+        confirmDisabled={merge?.mode === 'merge' && (merge.loading || !merge.branch || (merge.vcsType === 'svn' && !svnPreviewReady(merge)))}
+        secondaryAction={merge?.mode === 'merge' && merge.vcsType === 'svn' && merge.branch && !merge.loading ? { label: svnPreviewReady(merge) ? 'Preview again' : 'Preview', onClick: () => { void previewMerge() } } : undefined}
         onConfirm={() => { void confirmMerge() }}
         onCancel={() => { if (!merge?.busy) { latestMergeRequestRef.current += 1; setMerge(null) } }}
       >
         {merge?.mode === 'abort' ? (
-          <span className="block">Puts the workspace back as it was before the merge. Staged conflict resolutions are lost; Git keeps edits that were never staged, and UAM lists them afterwards.</span>
+          <span className="block">{merge.vcsType === 'svn'
+            ? 'Puts the working copy back as it was before the merge. Conflict resolutions made so far are lost. Files the merge added are deleted; nothing else unversioned is touched.'
+            : 'Puts the workspace back as it was before the merge. Staged conflict resolutions are lost; Git keeps edits that were never staged, and UAM lists them afterwards.'}</span>
+        ) : merge?.mode === 'commit' ? (
+          <>
+            <span className="block">Commits the whole working copy to the SVN server as one revision, recording the merge. This changes the repository for everyone.</span>
+            <span className="mt-2 block font-mono text-xs" style={{ color: 'var(--text)' }}>{commitMessage}</span>
+          </>
+        ) : merge?.vcsType === 'svn' ? (
+          <>
+            <span className="block">Merges into this working copy only. Nothing reaches the server until you commit the merge. Preview shows what would change before you merge.</span>
+            <span className="mt-3 block">
+              <label htmlFor={mergePickerId} className="mb-1 block text-xs font-medium" style={{ color: 'var(--text-2)' }}>Merge from</label>
+              {merge.loading
+                ? <span style={{ color: 'var(--text-3)' }}>Reading what can be merged…</span>
+                : (merge.sources ?? []).length === 0 && !merge.error
+                  ? <span style={{ color: 'var(--text-3)' }}>This working copy has no origin to catch up from and no branch to bring back.</span>
+                  : <MenuSelect
+                      id={mergePickerId}
+                      label="Merge from"
+                      value={merge.branch}
+                      placeholder="Choose what to merge"
+                      matchTriggerWidth
+                      disabled={merge.busy || (merge.sources ?? []).length === 0}
+                      options={(merge.sources ?? []).map((source) => ({ value: source.path, label: svnSourceLabel(source), disabled: Boolean(source.blocked), description: source.blocked || undefined }))}
+                      onChange={(branch) => setMerge((open) => open ? { ...open, branch, error: '' } : open)}
+                    />}
+            </span>
+            {/* With nothing mergeable the closed picker would only say "Choose what to merge"; the reasons are shown here instead. */}
+            {!merge.loading && (merge.sources ?? []).length > 0 && (merge.sources ?? []).every((source) => source.blocked) && (
+              <span className="mt-3 block">
+                <Notice tone="warning" role="status" dismissible={false} title="Nothing can be merged now">
+                  {(merge.sources ?? []).map((source) => <span key={source.path} className="block">{source.path}: {source.blocked}</span>)}
+                </Notice>
+              </span>
+            )}
+            {merge.preview && merge.preview.branch === merge.branch && (
+              <span className="mt-3 block text-xs" role="status">
+                <span className="block" style={{ color: merge.preview.conflicts ? 'var(--warning)' : 'var(--text-2)' }}>
+                  Preview at r{merge.preview.revision}: {merge.preview.rows.length} path{merge.preview.rows.length === 1 ? '' : 's'}{merge.preview.conflicts ? ', with conflicts to resolve after merging' : ''}.
+                </span>
+                <span className="mt-1 block max-h-32 overflow-auto font-mono" style={{ color: 'var(--text)' }}>
+                  {/* svn's first column is the file, the second its properties; whitespace-pre keeps both, so ` U .` stays a property change. */}
+                  {merge.preview.rows.slice(0, PREVIEW_ROWS_SHOWN).map((row) => <span key={row.path} className="block"><span className="whitespace-pre">{row.action.padEnd(2)}</span> {previewPathLabel(row.path)}</span>)}
+                  {merge.preview.rows.length > PREVIEW_ROWS_SHOWN && <span className="block" style={{ color: 'var(--text-3)' }}>and {merge.preview.rows.length - PREVIEW_ROWS_SHOWN} more</span>}
+                </span>
+              </span>
+            )}
+          </>
         ) : (
           <>
             <span className="block">Creates a merge commit on {currentBranch} in this chat's workspace. Nothing is pushed. If files conflict, the merge stops so you or the agent can resolve them, or you can abort it.</span>
@@ -798,6 +1058,18 @@ export function VcsCommitPanel() {
           </>
         )}
       </ConfirmDialog>
+      {/* Native refused this working copy before anything could be chosen: say why, with nothing to pick or confirm. */}
+      <Dialog
+        open={Boolean(merge && merge.chatId === activeSessionId && merge.refused)}
+        size="sm"
+        role="alertdialog"
+        title={`Can't merge into ${status.svnLocation || status.workspaceDirectory.split(/[\\/]/).filter(Boolean).pop() || 'this working copy'}`}
+        closeButton={false}
+        onClose={() => { latestMergeRequestRef.current += 1; setMerge(null) }}
+        actions={<Button size="sm" onClick={() => { latestMergeRequestRef.current += 1; setMerge(null) }}>Close</Button>}
+      >
+        <Notice tone="error" dismissible={false} title="Merge is not available here">{merge?.refused}</Notice>
+      </Dialog>
     </aside>
   )
 }

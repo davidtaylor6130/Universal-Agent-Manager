@@ -127,9 +127,14 @@ const ViewportMenuPanel = forwardRef<HTMLDivElement, ViewportMenuProps & { closi
       const anchor = point
         ? { left: point.x, right: point.x, top: point.y, bottom: point.y }
         : { left: rect!.left, right: rect!.right, top: rect!.top, bottom: rect!.bottom }
+      // Layout size, not getBoundingClientRect: the open animation scales the menu to 0.96, and measuring that smaller
+      // box would place a tall menu on its own trigger once it reaches full size. (Without layout, as in jsdom, the
+      // client rect stands in.)
+      const measured = menu.getBoundingClientRect()
+      const size = menu.offsetWidth || menu.offsetHeight ? { width: menu.offsetWidth, height: menu.offsetHeight } : measured
       const next = placeViewportMenu(
         anchor,
-        menu.getBoundingClientRect(),
+        size,
         { width: window.innerWidth, height: window.innerHeight },
         side,
         align,

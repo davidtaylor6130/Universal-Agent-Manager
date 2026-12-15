@@ -29,11 +29,13 @@
 #include "common/runtime/acp/acp_session_state_helpers.h"
 #include "common/runtime/terminal/terminal_identity.h"
 #include "common/vcs/svn_environment.h"
+#include "common/vcs/vcs_open_in.h"
 #include "remote/runner_client.h"
 
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <regex>
 #include <array>
 #include <mutex>
 #include <thread>
@@ -84,6 +86,18 @@ namespace uam
 		constexpr std::size_t kGitPorcelainPathOffset = 3;
 		constexpr std::string_view kRemoteVcsUnavailable =
 		    "The remote VCS helper is unavailable.";
+
+		/// The "open in" actions every system offers: the web page when its repository address gave one, then Reveal folder,
+		/// which the file manager can show only for a workspace on this computer.
+		std::vector<VcsOpenInAction> OpenInActions(const ProcessExecutionResult& address, const bool git, const bool local_workspace)
+		{
+			std::vector<VcsOpenInAction> actions;
+			if (CommandSucceeded(address))
+				if (std::optional<std::string> url = vcs::BrowserUrlForRemote(address.output, git))
+					actions.push_back({"browser", "Open remote in browser", std::move(*url), {}});
+			actions.push_back({"reveal", "Reveal folder", {}, local_workspace ? std::string{} : std::string("Only a workspace on this computer can be revealed.")});
+			return actions;
+		}
 
 
 	}
@@ -1450,12 +1464,32 @@ namespace uam
 			if (!remote) ApplyContentFingerprints(root, status.changed_files);
 		}
 
+		/// The working copy's revision and repository-relative URL (`^/branches/x`) from `svn info --xml`; each is left
+		/// empty when svn did not print it in the expected form.
+		void ParseSvnInfoContext(const std::string& xml, std::string& revision, std::string& location)
+		{
+			static const std::regex entry_revision(R"re(<entry\b[^>]*\brevision="(\d{1,20})")re");
+			static const std::regex relative_url(R"re(<relative-url>([^<]{1,4096})</relative-url>)re");
+			std::smatch match;
+			if (std::regex_search(xml, match, entry_revision)) revision = match[1].str();
+			if (!std::regex_search(xml, match, relative_url)) return;
+			std::string decoded = match[1].str();
+			for (const auto& [entity, text] : {std::pair<std::string_view, std::string_view>{"&lt;", "<"}, {"&gt;", ">"}, {"&quot;", "\""}, {"&apos;", "'"}, {"&amp;", "&"}})
+				for (std::size_t at = decoded.find(entity); at != std::string::npos; at = decoded.find(entity, at + text.size()))
+					decoded.replace(at, entity.size(), text);
+			if (decoded.starts_with("^/") && decoded.find_first_of("\r\n") == std::string::npos) location = decoded;
+		}
+
 		/// Shared local/remote SVN status; returns true when changed files were read. `svnversion` reads the revision range,
 		/// so a working copy whose items are at different revisions shows `3:5` rather than only its root's revision.
 		bool PopulateSvnStatusDetails(const SvnRunner& svn, const SvnRunner& svnversion, VcsCommitStatus& status, bool include_line_stats, bool context_only = false)
 		{
 			std::string output;
 			std::string error;
+			// A context read (sidebar, composer) takes the revision and the repository path from one `svn info --xml`,
+			// which is UTF-8 on every platform, so showing the branch costs no extra svn command.
+			if (context_only && SvnOutput(svn, {"info", "--non-interactive", "--xml", "--depth", "empty", "--", "."}, &output, error, nullptr, SvnLog::Quiet))
+				ParseSvnInfoContext(output, status.branch_or_revision, status.svn_location);
 			if (!context_only && SvnOutput(svnversion, {"-n", "."}, &output, error, nullptr, SvnLog::Quiet))
 				status.branch_or_revision = svn_history::ParseSvnVersion(output);
 			// An old or partial client without svnversion still shows the folder's own revision.
@@ -1478,6 +1512,10 @@ namespace uam
 				status.warning = "SVN could not read its conflict details (" + leftover_error + "), so new files cannot be committed until the conflicts are resolved.";
 			}
 			std::erase_if(status.changed_files, [&](const VcsChangedFile& file) { return std::ranges::find(status.conflict_leftovers, file.path) != status.conflict_leftovers.end(); });
+			// An uncommitted merge always changes the root's svn:mergeinfo; only then is the property diff read.
+			if (std::ranges::any_of(status.changed_files, [](const VcsChangedFile& file) { return file.path == "." && file.status.size() > 1 && file.status[1] == 'M'; }) &&
+			    SvnOutput(svn, {"diff", "--internal-diff", "--properties-only", "--depth", "empty", "--non-interactive", "--", "."}, &output, error, nullptr, SvnLog::Quiet))
+				status.merge_in_progress = output.find("svn:mergeinfo") != std::string::npos;
 			if (include_line_stats) ApplySvnLineStats(svn, status.changed_files);
 			return true;
 		}
@@ -1815,6 +1853,10 @@ namespace uam
 			VcsType Type() const override { return VcsType::Git; }
 			const vcs::VcsProviderDeclaration& Declaration() const override { return vcs::kGitProviderDeclaration; }
 			bool Enabled(const AppSettings& settings) const override { return settings.git_enabled; }
+			std::vector<VcsOpenInAction> OpenIn(const VcsCommandRunner& run, const bool local_workspace) const override
+			{
+				return OpenInActions(run({"remote", "get-url", "origin"}, kVcsCommandTimeoutMs), true, local_workspace);
+			}
 
 			bool BranchesAreLocated() const override { return false; }
 			bool DefersBranchCreation() const override { return true; }
@@ -2246,6 +2288,33 @@ namespace uam
 		SvnBranchScope BranchScope(const AppState& snapshot, const ChatSession& chat)
 		{
 			return BuildSvnBranchScope(snapshot.settings.svn_enabled, chat, snapshot.folders, snapshot.chats);
+		}
+
+		/// Branch selection's svn adapter: this computer's RunSvn, or for an SSH workspace the host's own svn through its runner,
+		/// with the same environment Status, History and Update use there. As locally, `stop` ends only reads; a copy commit or
+		/// a switch that has started is let finish (SvnCommandChangesRepository).
+		SvnBranchRunner BranchRunner(const AppState& snapshot, const ChatSession& chat, const std::stop_token stop)
+		{
+			if (uam::paths::IsControllerLocalWorkspace(chat)) return CreateSvnBranchRunner(stop);
+			auto context = std::make_shared<RemoteVcsContext>(snapshot, chat);
+			return [context, stop](const std::vector<std::string>& args, const int timeout_ms, std::string& output, std::string& failure)
+			{
+				const bool changes_repository = SvnCommandChangesRepository(args);
+				output.clear();
+				if (changes_repository && stop.stop_requested()) { failure = "Canceled."; return false; }
+				std::vector<std::string> argv = {"svn"};
+				argv.insert(argv.end(), args.begin(), args.end());
+				const ProcessExecutionResult result = context->Run(context->WorkspaceDirectory(), argv, uam::vcs::SvnEnvironment(context->Platform()), {}, timeout_ms, changes_repository ? std::stop_token{} : stop);
+				output = result.output;
+				const bool succeeded = CommandSucceeded(result) && !result.output_truncated;
+				if (succeeded) failure.clear();
+				else
+				{
+					failure = SvnFailureMessage(result, {});
+					LogSvnFailure(result, args.empty() ? "command" : args.front());
+				}
+				return succeeded;
+			};
 		}
 
 		SvnBranchCreateRequest CreateRequest(const VcsBranchSelection& selection)
@@ -2904,13 +2973,14 @@ namespace uam
 
 			VcsBranchListing ListBranches(const AppState& snapshot, const ChatSession& chat, const std::string& parent, const std::stop_token stop) const override
 			{
-				const SvnBranchResult result = DiscoverSvnBranches(BranchScope(snapshot, chat), parent, CreateSvnBranchRunner(stop));
+				const SvnBranchResult result = DiscoverSvnBranches(BranchScope(snapshot, chat), parent, BranchRunner(snapshot, chat, stop), &snapshot.settings.svn_repository_layouts);
 				VcsBranchListing listing;
 				listing.ok = result.ok;
 				listing.error = result.error;
 				listing.type = VcsType::Svn;
-				for (const SvnBranchChoice& choice : result.branches) listing.branches.push_back({choice.name, choice.path, choice.current});
+				for (const SvnBranchChoice& choice : result.branches) listing.branches.push_back({choice.name, choice.path, choice.current, choice.revision});
 				listing.context = result.context;
+				listing.switch_refusal = result.switch_refusal;
 				if (result.ok) listing.create_locations = SvnBranchLocationsFor(result.context, snapshot.settings.svn_repository_layouts);
 				return listing;
 			}
@@ -2921,10 +2991,10 @@ namespace uam
 			{
 				VcsBranchOutcome outcome;
 				if (selection.create && !ValidSvnBranchCreate(CreateRequest(selection), outcome.error)) return outcome;
-				const SvnBranchResult result = DiscoverSvnBranches(BranchScope(snapshot, chat), selection.create ? std::string{} : selection.context.parent, CreateSvnBranchRunner(stop));
-				outcome.ok = result.ok && (selection.create ? SameSvnWorkingCopy(result.context, selection.context) : result.context == selection.context);
+				const SvnBranchResult result = DiscoverSvnBranches(BranchScope(snapshot, chat), selection.create ? std::string{} : selection.context.parent, BranchRunner(snapshot, chat, stop), &snapshot.settings.svn_repository_layouts);
+				outcome.ok = result.ok && result.switch_refusal.empty() && (selection.create ? SameSvnWorkingCopy(result.context, selection.context) : result.context == selection.context);
 				outcome.conflict = !outcome.ok;
-				if (!outcome.ok) outcome.error = !result.ok ? result.error : selection.create ? "The SVN working copy changed. Open the branch picker again." : "The SVN context changed; discover the folders again.";
+				if (!outcome.ok) outcome.error = !result.ok ? result.error : !result.switch_refusal.empty() ? result.switch_refusal : selection.create ? "The SVN working copy changed. Open the branch picker again." : "The SVN context changed; discover the folders again.";
 				return outcome;
 			}
 
@@ -2940,11 +3010,11 @@ namespace uam
 				SvnBranchResult result;
 				if (selection.create)
 				{
-					const SvnBranchCreateResult created = CreateSvnBranch(BranchScope(snapshot, chat), selection.context, CreateRequest(selection), snapshot.settings.svn_repository_layouts, CreateSvnBranchRunner(stop));
+					const SvnBranchCreateResult created = CreateSvnBranch(BranchScope(snapshot, chat), selection.context, CreateRequest(selection), snapshot.settings.svn_repository_layouts, BranchRunner(snapshot, chat, stop));
 					LogSvnBranchCreation(created.outcome);
 					result = created;
 				}
-				else result = SwitchSvnBranch(BranchScope(snapshot, chat), selection.context, selection.branch, CreateSvnBranchRunner(stop));
+				else result = SwitchSvnBranch(BranchScope(snapshot, chat), selection.context, selection.branch, BranchRunner(snapshot, chat, stop), &snapshot.settings.svn_repository_layouts);
 				VcsBranchOutcome outcome;
 				outcome.ok = result.ok;
 				outcome.conflict = !result.ok;
@@ -3102,7 +3172,12 @@ namespace uam
 			std::string RevisionDiff(const VcsCommandRunner& run, const std::string& revision, const std::string& path, std::string& error) const override { return svn_history::RevisionDiff(run, revision, path, error); }
 			VcsUpdateResult Update(const VcsCommandRunner& run) const override { return svn_history::Update(run); }
 			std::string Resolve(const VcsCommandRunner& run, const std::string& path, const std::string& accept, std::string& output) const override { return svn_history::Resolve(run, path, accept, output); }
+			VcsMergeResult Merge(const VcsCommandRunner& run, const VcsMergeRequest& request) const override { return svn_history::Merge(run, request); }
 			VcsOriginReply Origin(const VcsCommandRunner& run, const VcsOriginRequest& request) const override { return svn_history::Origin(run, request); }
+			std::vector<VcsOpenInAction> OpenIn(const VcsCommandRunner& run, const bool local_workspace) const override
+			{
+				return OpenInActions(run({"info", "--non-interactive", "--show-item", "url", "--", "."}, kVcsCommandTimeoutMs), false, local_workspace);
+			}
 
 			bool RemoteCommit(RemoteVcsContext& context, std::string cwd, const std::string& message, std::vector<std::string> selected_files, const VcsCommitStatus& status, ProcessExecutionResult& committed, std::string& error) const override
 			{
@@ -3352,6 +3427,11 @@ namespace uam
 		return reply;
 	}
 
+	std::vector<VcsOpenInAction> VcsProvider::OpenIn(const VcsCommandRunner&, bool) const
+	{
+		return {};
+	}
+
 	VcsMergeResult VcsProvider::Merge(const VcsCommandRunner&, const VcsMergeRequest&) const
 	{
 		VcsMergeResult merge;
@@ -3381,6 +3461,7 @@ namespace uam
 		std::string HistoryGateError(const VcsProvider& provider, const AppSettings& settings, const vcs::VcsCapability capability)
 		{
 			if (!provider.Enabled(settings)) return "This version control system is disabled in Settings.";
+			if (!DeclaresCapability(provider, capability) && capability == vcs::VcsCapability::OpenIn) return "Open in is not available here yet.";
 			if (!DeclaresCapability(provider, capability))
 				return std::string(provider.Declaration().display_name) + (capability == vcs::VcsCapability::Update ? " update" : capability == vcs::VcsCapability::OriginComparison ? " origin comparison" : capability == vcs::VcsCapability::Resolve ? " conflict resolution" : capability == vcs::VcsCapability::Merge ? " merge" : " history") + " is not available here yet.";
 			return {};
@@ -3396,13 +3477,20 @@ namespace uam
 				// A local snapshot's copy has no SVN metadata: history and update read and update the source working copy.
 				const std::optional<LocalSnapshotSource> snapshot = FindLocalSnapshotSource(app, chat);
 				const std::filesystem::path workspace = snapshot && snapshot->svn ? snapshot->directory : uam::paths::ResolveWorkspaceRootPath(app, chat);
-				return operation([&](const std::vector<std::string>& args, const int timeout_ms) { return RunSvn(workspace, args, timeout_ms, stop); });
+				// A first argument of `svnversion` runs that tool instead, for the working copy's revision range and flags.
+				return operation([&](const std::vector<std::string>& args, const int timeout_ms)
+				{
+					if (!args.empty() && args.front() == "svnversion") return RunSvnVersion(workspace, {args.begin() + 1, args.end()}, timeout_ms, stop);
+					return RunSvn(workspace, args, timeout_ms, stop);
+				});
 			}
 			RemoteVcsContext context(app, chat);
 			return operation([&](const std::vector<std::string>& args, const int timeout_ms)
 			{
+				const bool version = !args.empty() && args.front() == "svnversion";
 				std::vector<std::string> argv = {"svn"};
-				argv.insert(argv.end(), args.begin(), args.end());
+				if (version) argv.front() = "svnversion";
+				argv.insert(argv.end(), args.begin() + (version ? 1 : 0), args.end());
 				ProcessExecutionResult result = context.Run(context.WorkspaceDirectory(), argv, uam::vcs::SvnEnvironment(context.Platform()), {}, timeout_ms, stop);
 				result.canceled = result.canceled || stop.stop_requested();
 				return result;
@@ -3502,6 +3590,12 @@ namespace uam
 		VcsMergeResult gated;
 		gated.error = MergeGateError(provider, app, chat);
 		if (!gated.error.empty()) return gated;
+		if (type == VcsType::Svn)
+		{
+			VcsMergeRequest located = request;
+			located.layouts = app.settings.svn_repository_layouts;
+			return WithWorkspaceRunner(app, chat, stop, [&](const VcsCommandRunner& run) { return provider.Merge(run, located); });
+		}
 		return WithGitWorkspaceRunner(app, chat, stop, [&](const VcsCommandRunner& run) { return provider.Merge(run, request); });
 	}
 
@@ -3545,6 +3639,18 @@ namespace uam
 		gated.error = HistoryGateError(provider, app.settings, vcs::VcsCapability::OriginComparison);
 		if (!gated.error.empty()) return gated;
 		return WithWorkspaceRunner(app, chat, stop, [&](const VcsCommandRunner& run) { return provider.Origin(run, request); });
+	}
+
+	VcsOpenInReply VcsCommitService::OpenIn(const AppState& app, const ChatSession& chat, const VcsType type, const std::stop_token stop) const
+	{
+		const VcsProvider& provider = VcsProviderFor(type);
+		VcsOpenInReply reply;
+		reply.error = HistoryGateError(provider, app.settings, vcs::VcsCapability::OpenIn);
+		if (!reply.error.empty()) return reply;
+		const bool local = uam::paths::IsControllerLocalWorkspace(chat);
+		const auto read = [&](const VcsCommandRunner& run) { return provider.OpenIn(run, local); };
+		reply.actions = type == VcsType::Git ? WithGitWorkspaceRunner(app, chat, stop, read) : WithWorkspaceRunner(app, chat, stop, read);
+		return reply;
 	}
 
 	VcsUpdateResult VcsCommitService::Update(const AppState& app, const ChatSession& chat, const VcsType type, const std::stop_token stop) const
@@ -3928,7 +4034,7 @@ namespace uam
 			const VcsProvider& svn = VcsProviderFor(VcsType::Svn);
 			if (snapshot->svn && svn.Enabled(app.settings))
 				for (const vcs::VcsCapability capability : svn.Declaration().capabilities)
-					if (capability == vcs::VcsCapability::History || capability == vcs::VcsCapability::Update || capability == vcs::VcsCapability::OriginComparison)
+					if (capability == vcs::VcsCapability::History || capability == vcs::VcsCapability::Update || capability == vcs::VcsCapability::OriginComparison || capability == vcs::VcsCapability::OpenIn)
 						status.snapshot_source_capabilities.emplace_back(vcs::VcsCapabilityId(capability));
 		}
 		std::map<VcsType, std::filesystem::path> roots;

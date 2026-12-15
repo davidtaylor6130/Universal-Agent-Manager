@@ -1,4 +1,5 @@
 import { VcsSettingsSection } from './VcsSettingsSection'
+import { VcsAdapterSettings } from './VcsAdapterSettings'
 import { StorageCleanupSettingsSection } from './StorageCleanupSettingsSection'
 import { NativeHistorySettings } from './NativeHistorySettings'
 import { DataFolderSettingsSection, type DataFolderSettingsHandle } from './DataFolderSettingsSection'
@@ -23,7 +24,7 @@ import { ComputerUseSettingRow } from './ComputerUseSettingRow'
 import { ExecutionRoutingSettings, type ExecutionRoutingSettingsHandle } from './ExecutionRoutingSettings'
 import { UnsavedChangesDialog } from './UnsavedChangesDialog'
 import { NumberField } from './NumberField'
-import { ANTIGRAVITY_ENABLED, CLAUDE_ENABLED, CODEX_ENABLED, COMPUTER_USE_ENABLED, COPILOT_ENABLED, CUSTOM_ACP_ENABLED, GEMINI_ENABLED, MOBILE_COMPANION_ENABLED, OPENCODE_ENABLED, SSH_ENABLED } from '../../config/buildFeatures'
+import { ANTIGRAVITY_ENABLED, CLAUDE_ENABLED, CODEX_ENABLED, COMPUTER_USE_ENABLED, COPILOT_ENABLED, CUSTOM_ACP_ENABLED, GEMINI_ENABLED, MOBILE_COMPANION_ENABLED, OPENCODE_ENABLED, SSH_ENABLED, VCS_ADAPTERS_ENABLED } from '../../config/buildFeatures'
 import { copyTextToClipboard } from '../../utils/copySelection'
 import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import {
@@ -2089,7 +2090,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
       )
     }
 
-    if (selectedSection === 'vcs') return <VcsSettingsSection ref={vcsRef} />
+    if (selectedSection === 'vcs') return <div className="grid gap-0"><VcsSettingsSection ref={vcsRef} />{VCS_ADAPTERS_ENABLED && <VcsAdapterSettings />}</div>
     if (selectedSection === 'storage-cleanup') return <div className="grid gap-0"><DataFolderSettingsSection ref={dataFolderRef} /><StorageCleanupSettingsSection ref={cleanupRef} /></div>
 
     if (selectedSection === 'defaults') {

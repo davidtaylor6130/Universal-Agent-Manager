@@ -80,6 +80,17 @@ endif()
 list(APPEND UAM_FEATURE_DEFINITIONS "UAM_ENABLE_WEBHOOKS=${UAM_FEATURE_WEBHOOKS}")
 list(APPEND UAM_UI_FEATURE_ENV "UAM_FEATURE_WEBHOOKS=${UAM_FEATURE_WEBHOOKS}")
 
+# Opt-in external VCS adapters (#522, decided by David on 2026-12-13): registration and approval in Settings. Off by
+# default, so leaving it off does not make a build restricted; a target without the definition compiles it as off.
+option(UAM_ENABLE_VCS_ADAPTERS "Enable external VCS adapter registration." OFF)
+if(UAM_ENABLE_VCS_ADAPTERS)
+  set(UAM_FEATURE_VCS_ADAPTERS 1)
+else()
+  set(UAM_FEATURE_VCS_ADAPTERS 0)
+endif()
+list(APPEND UAM_FEATURE_DEFINITIONS "UAM_ENABLE_VCS_ADAPTERS=${UAM_FEATURE_VCS_ADAPTERS}")
+list(APPEND UAM_UI_FEATURE_ENV "UAM_FEATURE_VCS_ADAPTERS=${UAM_FEATURE_VCS_ADAPTERS}")
+
 if(UAM_ENABLED_PROVIDER_COUNT EQUAL 0)
   message(FATAL_ERROR "At least one provider runtime must be enabled.")
 endif()

@@ -4,13 +4,15 @@ import { createRequestId, sendToCEF } from '../../ipc/cefBridge'
 import { useAppStore } from '../../store/useAppStore'
 import { chatWorktreeBranches, rankBranches } from '../../utils/branchRecency'
 import { reportAppFailure, reportAppNotice } from '../../utils/appFailure'
-import { Button, RowButton, SegmentedControl, Tooltip, ViewportMenu, FieldError } from '../ui'
+import { Badge, Button, RowButton, SegmentedControl, Tooltip, ViewportMenu, FieldError } from '../ui'
 
 export interface ChatBranch {
   name: string
   current: boolean
   remote?: boolean
   path?: string
+  /** SVN: the folder's last-changed revision; native lists newest first. */
+  revision?: string
 }
 
 interface SvnBranchContext {
@@ -42,6 +44,8 @@ interface ListChatBranchesResponse {
   svnContext?: SvnBranchContext
   /** Present only when native can create an SVN branch here. */
   svnBranchLocations?: SvnBranchLocations
+  /** Listed, but this working copy cannot switch or create (another chat uses it). */
+  svnSwitchRefusal?: string
 }
 
 /** A repository path as people read it: svn's URL escapes (`%20`) decoded; left as is when it is not valid escaping. */
@@ -88,6 +92,11 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
   const [svnContext, setSvnContext] = useState<SvnBranchContext | null>(null)
   const [svnSelection, setSvnSelection] = useState<ChatBranch | null>(null)
   const [svnContextError, setSvnContextError] = useState('')
+  const [svnRefusal, setSvnRefusal] = useState('')
+  // The popover's height cap: the larger space above or below the trigger, so placement never covers the trigger.
+  const [menuMaxHeight, setMenuMaxHeight] = useState<number>()
+  // Gap from the trigger to the popover, measured to the workspace tab's edge so the popover never sits on the tab.
+  const [menuGap, setMenuGap] = useState(6)
   const [svnLocations, setSvnLocations] = useState<SvnBranchLocations | null>(null)
   const [svnSource, setSvnSource] = useState<SvnBranchSource>('workingCopy')
   const [svnMessage, setSvnMessage] = useState('')
@@ -131,6 +140,9 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
       if (response.ok) {
         setSvnPath(svnDisplayPath(response.data?.svnContext))
         setSvnRevision(response.data?.svnContext?.revision || '')
+        // The layout's branches folder (trunk is listed with it) is the folder to discover unless the person chose another.
+        const layoutBranches = response.data?.svnBranchLocations?.branches
+        if (layoutBranches) setSvnParent((previous) => previous || layoutBranches)
       }
     })
     return () => { cancelled = true }
@@ -159,6 +171,14 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
     listRef.current?.querySelector<HTMLElement>('[aria-selected="true"]')?.scrollIntoView?.({ block: 'nearest' })
   }, [highlight])
 
+  // The highlight starts on, and stays on, a folder that can be chosen.
+  useEffect(() => {
+    const current = filtered[highlight]
+    if (!current || !(vcsType === 'svn' && svnRefusal && !current.current)) return
+    const next = filtered.findIndex((item) => item.current || !(vcsType === 'svn' && svnRefusal))
+    if (next >= 0 && next !== highlight) setHighlight(next)
+  }, [filtered, highlight, vcsType, svnRefusal])
+
   useEffect(() => {
     if (!open) return
     const onPointerDown = (event: MouseEvent) => {
@@ -171,6 +191,11 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
 
   const openPicker = async (parent = svnParent) => {
     const epoch = ++requestEpoch.current
+    const anchor = triggerRef.current?.getBoundingClientRect()
+    const tab = triggerRef.current?.closest('.uam-composer-workspace-tab')?.getBoundingClientRect()
+    const gap = 6 + Math.max(0, tab && anchor ? anchor.top - tab.top : 0)
+    setMenuGap(gap)
+    if (anchor) setMenuMaxHeight(Math.max(120, Math.max(anchor.top - gap, window.innerHeight - anchor.bottom) - 14))
     setOpen(true)
     setLoading(true)
     setLoadError('')
@@ -199,7 +224,15 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
         : 'The repository type changed. Refresh this chat before selecting a repository folder.')
       return
     }
-    // Git: native newest-commit order with other chats' checked-out worktree branches last. SVN keeps discovery order.
+    // Opened before a folder was known: discover the layout's branches folder (trunk is listed with it) straight away.
+    const layoutBranches = response.data.svnBranchLocations?.branches
+    if (vcsType === 'svn' && !parent.trim() && layoutBranches) {
+      setSvnParent(layoutBranches)
+      void openPicker(layoutBranches)
+      return
+    }
+    // Git: native newest-commit order with other chats' checked-out worktree branches last. SVN keeps native discovery
+    // order, newest last-changed revision first.
     const { sessions } = useAppStore.getState()
     const folderId = sessions.find((item) => item.id === chatId)?.folderId
     setBranches(response.data.vcsType === 'git'
@@ -208,6 +241,7 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
     setVcsType(response.data.vcsType)
     setSvnContext(response.data.svnContext ?? null)
     setSvnLocations(response.data.svnBranchLocations ?? null)
+    setSvnRefusal(response.data.svnSwitchRefusal ?? '')
     if (response.data.vcsType === 'svn') {
       setSvnPath(svnDisplayPath(response.data.svnContext))
       setSvnRevision(response.data.svnContext?.revision || '')
@@ -303,7 +337,7 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
   }
 
   const chooseBranch = (choice: ChatBranch) => {
-    if (busyRef.current || disabled) return
+    if (busyRef.current || disabled || (vcsType === 'svn' && svnRefusal && !choice.current)) return
     if (vcsType === 'svn' && !choice.current) setSvnSelection(choice)
     else void switchTo(choice.path || choice.name)
   }
@@ -313,11 +347,17 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
     setOpen(false)
   }
 
+  /** A folder a shared SVN working copy cannot switch to: dimmed, never highlighted, skipped by the arrow keys. */
+  const isRowDisabled = (item: ChatBranch) => vcsType === 'svn' && Boolean(svnRefusal) && !item.current
+
   const onSearchKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault()
-      const last = Math.max(0, filtered.length - 1)
-      setHighlight((current) => event.key === 'ArrowDown' ? Math.min(current + 1, last) : Math.max(current - 1, 0))
+      const step = event.key === 'ArrowDown' ? 1 : -1
+      setHighlight((current) => {
+        for (let next = current + step; next >= 0 && next < filtered.length; next += step) if (!isRowDisabled(filtered[next])) return next
+        return current
+      })
     } else if (event.key === 'Enter') {
       event.preventDefault()
       const choice = filtered[highlight]
@@ -325,7 +365,7 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
     }
   }
 
-  const canCreate = !loading && (vcsType === 'git' ? !loadError : Boolean(svnContext && svnLocations))
+  const canCreate = !loading && (vcsType === 'git' ? !loadError : Boolean(svnContext && svnLocations) && !svnRefusal)
 
   const displayedRevision = svnRevision || branch
   const pendingHint = pendingBranch ? `Created from ${branch} on first send. Select ${branch} to cancel.` : ''
@@ -378,6 +418,7 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
           ref={menuRef}
           anchorRef={triggerRef}
           side="top"
+          gap={menuGap}
           role="dialog"
           aria-label={vcsType === 'svn' ? 'Switch SVN folder' : 'Switch branch'}
           aria-describedby={pendingBranch ? `${dialogId}-pending-hint` : undefined}
@@ -392,7 +433,7 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
             if (next && !event.currentTarget.contains(next) && !triggerRef.current?.contains(next)) setOpen(false)
           }}
           className="animate-fade-in"
-          style={{ width: 280, border: '1px solid var(--border-bright)', borderRadius: 8, background: 'var(--surface)', boxShadow: 'var(--elev-3)', padding: 6 }}
+          style={{ width: 280, maxHeight: menuMaxHeight, border: '1px solid var(--border-bright)', borderRadius: 8, background: 'var(--surface)', boxShadow: 'var(--elev-3)', padding: 6 }}
         >
           {loading ? (
             <div className="flex items-center gap-2 px-2 py-2 text-xs" style={{ color: 'var(--text-3)' }} role="status">
@@ -413,6 +454,7 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
                 <Button size="sm" variant="secondary" disabled={!svnParent.trim() || busy} onClick={() => void openPicker()}>Discover folders</Button>
                 <FieldError>{loadError}</FieldError>
                 {svnPath && <div className="break-all font-mono">Current: {svnPath}</div>}
+                {svnRefusal && <p id={`${dialogId}-svn-refusal`} style={{ color: 'var(--text-3)' }}>{svnRefusal}</p>}
               </div>}
               {(vcsType !== 'svn' || Boolean(svnContext?.parent)) && <>
               <div className="flex items-center gap-2 px-2 py-1" style={{ borderBottom: '1px solid var(--border)' }}>
@@ -440,7 +482,8 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
                   </div>
                 )}
                 {filtered.map((item, index) => {
-                  const active = index === highlight
+                  const rowDisabled = isRowDisabled(item)
+                  const active = index === highlight && !rowDisabled
                   return (
                     <RowButton
                       key={`${item.remote ? 'remote' : 'local'}:${item.name}`}
@@ -449,11 +492,13 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
                       role="option"
                       tabIndex={-1}
                       aria-selected={active}
+                      aria-disabled={rowDisabled || undefined}
                       aria-checked={item.current}
-                      disabled={busy}
-                      onMouseEnter={() => setHighlight(index)}
+                      aria-describedby={vcsType === 'svn' && svnRefusal && !item.current ? `${dialogId}-svn-refusal` : undefined}
+                      disabled={busy || rowDisabled}
+                      onMouseEnter={() => { if (!rowDisabled) setHighlight(index) }}
                       onClick={() => chooseBranch(item)}
-                      className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[13px] transition-colors"
+                      className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[13px] transition-colors disabled:cursor-default disabled:opacity-50"
                       style={{ background: active ? 'var(--surface-up)' : 'transparent', color: 'var(--text)' }}
                     >
                       <span className="flex w-3.5 shrink-0 justify-center" aria-hidden>
@@ -461,6 +506,7 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
                       </span>
                       <span className="min-w-0 flex-1 truncate font-mono text-xs">{item.name}</span>
                       {item.remote && <span className="shrink-0 text-[11px]" style={{ color: 'var(--text-3)' }}>remote</span>}
+                      {item.revision && <Badge className="shrink-0">r{item.revision}</Badge>}
                     </RowButton>
                   )
                 })}

@@ -2,7 +2,7 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useAppStore } from '../../store/useAppStore'
-import { VcsCommitPanel } from './VcsCommitPanel'
+import { VcsCommitPanel, splitUrlForDisplay, svnMergedRange } from './VcsCommitPanel'
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
@@ -186,6 +186,125 @@ describe('commit panel layout', () => {
   })
 })
 
+describe('open in actions', () => {
+  function withStatus(capabilities: string[] | undefined) {
+    useAppStore.setState({
+      getVcsCommitStatus: vi.fn(async () => ({
+        available: true, vcsTypes: ['git'], activeVcsType: 'git', workspaceDirectory: '/tmp/a', branchOrRevision: 'main',
+        changedFiles: [], lineStatsReady: true, warning: '', error: '', capabilities,
+      })),
+    } as Partial<ReturnType<typeof useAppStore.getState>>)
+  }
+  const trigger = () => host.querySelector<HTMLButtonElement>('[aria-label="Open in"]')
+  const items = () => Array.from(document.querySelectorAll<HTMLButtonElement>('[role="menu"][aria-label="Open in"] [role="menuitem"]'))
+
+  it('shows the actions the system declares and opens each through its existing route', async () => {
+    withStatus(['status', 'diff', 'commit', 'openIn'])
+    const getVcsOpenIn = vi.fn(async () => [
+      { id: 'browser' as const, label: 'Open remote in browser', url: 'https://github.com/owner/repo', disabledReason: '' },
+      { id: 'reveal' as const, label: 'Reveal folder', url: '', disabledReason: '' },
+    ])
+    const openSessionWorkspace = vi.fn(async () => true)
+    const open = vi.spyOn(window, 'open').mockImplementation(() => null)
+    useAppStore.setState({ getVcsOpenIn, openSessionWorkspace })
+    try {
+      await act(async () => root.render(<VcsCommitPanel />))
+      await act(async () => trigger()!.click())
+      expect(getVcsOpenIn).toHaveBeenCalledWith('chat-a', 'git')
+      expect(items().map((item) => item.getAttribute('aria-label'))).toEqual(['Open remote in browser', 'Reveal folder'])
+      await act(async () => items()[0].click())
+      expect(open).toHaveBeenCalledWith('https://github.com/owner/repo', '_blank', 'noopener')
+      await act(async () => trigger()!.click())
+      await act(async () => items()[1].click())
+      expect(openSessionWorkspace).toHaveBeenCalledWith('chat-a')
+    } finally {
+      open.mockRestore()
+    }
+  })
+
+  it('offers no Open in menu when the system does not declare it', async () => {
+    withStatus(['status', 'diff', 'commit'])
+    const getVcsOpenIn = vi.fn(async () => [])
+    useAppStore.setState({ getVcsOpenIn })
+    await act(async () => root.render(<VcsCommitPanel />))
+    expect(host.querySelector('[aria-label="Refresh VCS status"]')).not.toBeNull()
+    expect(trigger()).toBeNull()
+    expect(getVcsOpenIn).not.toHaveBeenCalled()
+  })
+
+  it('keeps Reveal folder visible but unavailable with its reason for an SSH chat', async () => {
+    withStatus(['status', 'openIn'])
+    const reason = 'Only a workspace on this computer can be revealed.'
+    const openSessionWorkspace = vi.fn(async () => false)
+    useAppStore.setState((state) => ({
+      sessions: state.sessions.map((session) => session.id === 'chat-a' ? { ...session, executionHostId: 'remote' } : session),
+      getVcsOpenIn: vi.fn(async () => [{ id: 'reveal' as const, label: 'Reveal folder', url: '', disabledReason: reason }]),
+      openSessionWorkspace,
+    }))
+    await act(async () => root.render(<VcsCommitPanel />))
+    await act(async () => trigger()!.click())
+    const [reveal] = items()
+    expect(items()).toHaveLength(1)
+    expect(reveal.getAttribute('aria-disabled')).toBe('true')
+    expect(reveal.title).toBe(reason)
+    await act(async () => reveal.click())
+    expect(openSessionWorkspace).not.toHaveBeenCalled()
+  })
+
+  it('keeps the branch or trunk as the tail that stays visible when the address is cut', () => {
+    expect(splitUrlForDisplay('https://github.com/owner/repo')).toEqual({ head: 'github.com/', tail: 'owner/repo' })
+    expect(splitUrlForDisplay('https://svn.example.org/repos/legacy-portal/trunk')).toEqual({ head: 'svn.example.org/repos/', tail: 'legacy-portal/trunk' })
+    expect(splitUrlForDisplay('https://svn.example.org:8443/repos/very-long-project-name/branches/feature-login-rework')).toEqual({ head: 'svn.example.org:8443/repos/very-long-project-name/', tail: 'branches/feature-login-rework' })
+    expect(splitUrlForDisplay(`https://host.example.org/a/${'x'.repeat(40)}`)).toEqual({ head: 'host.example.org/a/', tail: 'x'.repeat(40) })
+    expect(splitUrlForDisplay('https://host.example.org/')).toEqual({ head: 'host.example.org', tail: '' })
+  })
+
+  it('holds the trigger open, bounds the menu to the panel and shows the full address on hover', async () => {
+    withStatus(['openIn'])
+    const url = 'https://svn.example.org/repos/very-long-project-name/branches/feature-login-rework'
+    useAppStore.setState({ getVcsOpenIn: vi.fn(async () => [{ id: 'browser' as const, label: 'Open remote in browser', url, disabledReason: '' }]) })
+    await act(async () => root.render(<VcsCommitPanel />))
+    const rect = (left: number, right: number) => ({ left, right, width: right - left, top: 0, bottom: 20, height: 20, x: left, y: 0, toJSON: () => ({}) }) as DOMRect
+    const panelRect = vi.spyOn(host.querySelector('aside')!, 'getBoundingClientRect').mockReturnValue(rect(400, 640))
+    vi.spyOn(trigger()!, 'getBoundingClientRect').mockReturnValue(rect(560, 590))
+    expect(trigger()!.getAttribute('aria-expanded')).toBe('false')
+    await act(async () => trigger()!.click())
+    expect(trigger()!.getAttribute('aria-expanded')).toBe('true')
+    expect(trigger()!.getAttribute('aria-haspopup')).toBe('menu')
+    const menu = document.querySelector<HTMLElement>('[role="menu"][aria-label="Open in"]')!
+    // 590 - 400 - 8: only the panel's width to the button's left.
+    expect(menu.style.maxWidth).toBe('182px')
+    const shown = items()[0].querySelector<HTMLElement>('[title]')!
+    expect(shown.title).toBe(url)
+    // Only the head may give way; the branch tail never shrinks and wraps (to a second line, then within itself) instead of being cut.
+    const [head, tail] = Array.from(shown.children) as HTMLElement[]
+    expect(head.textContent).toBe('svn.example.org/repos/very-long-project-name/')
+    expect(tail.textContent).toBe('branches/feature-login-rework')
+    expect(shown.className).toContain('flex-wrap')
+    expect(head.style.flex).toBe('1 1 8ch')
+    expect(head.style.maxWidth).toBe('max-content')
+    expect(tail.style.flex).toBe('0 0 auto')
+    expect(tail.style.maxWidth).toBe('100%')
+    expect(tail.style.whiteSpace).toBe('normal')
+    expect(tail.style.overflowWrap).toBe('anywhere')
+    expect(tail.className).not.toContain('truncate')
+
+    // A wide panel lets the menu grow to 420px, never further.
+    await act(async () => trigger()!.click())
+    panelRect.mockReturnValue(rect(0, 640))
+    await act(async () => trigger()!.click())
+    expect(document.querySelector<HTMLElement>('[role="menu"][aria-label="Open in"]')!.style.maxWidth).toBe('420px')
+  })
+
+  it('marks an unavailable action with its reason so the reason reads as secondary text', async () => {
+    withStatus(['openIn'])
+    useAppStore.setState({ getVcsOpenIn: vi.fn(async () => [{ id: 'reveal' as const, label: 'Reveal folder', url: '', disabledReason: 'Only a workspace on this computer can be revealed.' }]) })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await act(async () => trigger()!.click())
+    expect(items()[0].classList.contains('has-reason')).toBe(true)
+  })
+})
+
 describe('branch merge', () => {
   const gitStatus = (changedFiles: { path: string; status: string }[], capabilities = ['status', 'commit', 'merge'], mergeInProgress = false) => ({
     available: true, vcsTypes: ['git'], activeVcsType: 'git', workspaceDirectory: '/tmp/a', branchOrRevision: 'main', capabilities, mergeInProgress,
@@ -348,5 +467,149 @@ describe('merge in progress', () => {
     expect(button('Merge')!.getAttribute('aria-disabled')).toBe('true')
     await act(async () => finish({ ok: true, conflicts: false, revision: '2', output: '', error: '' }))
     expect(button('Merge')!.disabled).toBe(false)
+  })
+})
+
+describe('SVN merge', () => {
+  const svnStatus = (changedFiles: { path: string; status: string }[], mergeInProgress: boolean) => ({
+    available: true, vcsTypes: ['svn'], activeVcsType: 'svn', workspaceDirectory: '/tmp/a', branchOrRevision: '5', capabilities: ['status', 'commit', 'resolve', 'merge'], mergeInProgress,
+    changedFiles: changedFiles.map((file) => ({ ...file, staged: false, additions: 1, deletions: 0, binary: false })),
+    lineStatsReady: true, warning: '', error: '',
+  })
+  const button = (name: string) => [...host.querySelectorAll<HTMLButtonElement>('button')].find((candidate) => candidate.textContent === name)
+  const dialogButton = (name: string) => [...document.querySelectorAll<HTMLButtonElement>('[role="alertdialog"] button')].find((candidate) => candidate.textContent === name)
+  const ok = { ok: true, conflicts: false, conflictedFiles: [], revision: '', output: '', error: '' }
+
+  it('requires a Preview of the chosen source, merges at its revision, then commits the merge to SVN after confirmation', async () => {
+    let merged = false
+    const merge = vi.fn(async (_id: string, _type: string, request: Record<string, unknown>) => {
+      if (request.sources) return { ...ok, target: '/branches/feature', sources: [{ path: '/trunk', reintegrate: false, eligible: 3, blocked: '' }, { path: '/branches/other', reintegrate: true, eligible: 1, blocked: 'Catch /branches/other up from /trunk first.' }] }
+      if (request.preview) return { ...ok, revision: '42', previewed: [{ action: 'U', path: 'a.txt' }, { action: 'A', path: 'n.txt' }, { action: ' U', path: '.' }] }
+      if (request.commit) { merged = false; return { ...ok, revision: '43' } }
+      merged = true
+      return { ...ok, revision: '42', added: ['n.txt'], output: "--- Merging r3 through r5 into '.':\nU    a.txt\n--- Merging r7 into '.':\nA    n.txt" }
+    })
+    useAppStore.setState({ getVcsCommitStatus: vi.fn(async () => svnStatus(merged ? [{ path: '.', status: ' M' }, { path: 'a.txt', status: 'M' }] : [], merged)) as never, mergeVcsBranch: merge as never })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await act(async () => button('Merge')!.click())
+    expect(merge).toHaveBeenCalledWith('chat-a', 'svn', { sources: true })
+    expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain('Merge into /branches/feature?')
+    const picker = document.querySelector<HTMLButtonElement>('[aria-label="Merge from"]')!
+    expect(document.querySelector(`label[for="${picker.id}"]`)?.textContent).toBe('Merge from')
+    // The one source that can merge is chosen, but Merge waits for its Preview.
+    expect(dialogButton('Merge')!.disabled).toBe(true)
+    await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Merge from"]')!.click())
+    const blocked = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find((option) => option.textContent?.includes('/branches/other'))!
+    expect((blocked as HTMLButtonElement).disabled).toBe(true)
+    expect(blocked.textContent).toContain('Catch /branches/other up from /trunk first.')
+    await act(async () => [...document.querySelectorAll<HTMLElement>('[role="option"]')].find((option) => option.textContent?.includes('Catch up from /trunk'))!.click())
+    await act(async () => dialogButton('Preview')!.click())
+    expect(merge).toHaveBeenCalledWith('chat-a', 'svn', { branch: '/trunk', preview: true })
+    expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain('Preview at r42: 3 paths')
+    // svn's property column survives (` U`), and the root row says it is the merge tracking.
+    const rootRow = [...document.querySelectorAll<HTMLElement>('[role="alertdialog"] .whitespace-pre')].map((cell) => cell.parentElement!.textContent)
+    expect(rootRow).toContain(' U . (svn:mergeinfo)')
+    await act(async () => dialogButton('Merge')!.click())
+    expect(merge).toHaveBeenCalledWith('chat-a', 'svn', { branch: '/trunk', revision: '42' })
+    expect(host.querySelector('[role="status"]')?.textContent).toContain('nothing has reached the server yet')
+    // The merge commit's message is offered, and committing it is confirmed as a commit to the server.
+    expect(host.querySelector<HTMLInputElement>('[aria-label="Commit summary"]')!.value).toBe('Merge ^/trunk r3:r7 into ^/branches/feature')
+    await act(async () => button('Commit merge')!.click())
+    expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain('Commit the merge to SVN?')
+    expect(merge).not.toHaveBeenCalledWith('chat-a', 'svn', expect.objectContaining({ commit: true }))
+    await act(async () => dialogButton('Commit to SVN')!.click())
+    expect(merge).toHaveBeenCalledWith('chat-a', 'svn', { commit: true, message: 'Merge ^/trunk r3:r7 into ^/branches/feature' })
+    expect(host.querySelector('[role="status"]')?.textContent).toContain('Merge committed to SVN as r43.')
+  })
+
+  it('aborts with the paths the merge added', async () => {
+    let merged = false
+    const merge = vi.fn(async (_id: string, _type: string, request: Record<string, unknown>) => {
+      if (request.sources) return { ...ok, target: '/branches/feature', sources: [{ path: '/trunk', reintegrate: false, eligible: 1, blocked: '' }] }
+      if (request.preview) return { ...ok, revision: '7', previewed: [{ action: 'A', path: 'n.txt' }] }
+      if (request.abort) { merged = false; return ok }
+      merged = true
+      return { ...ok, revision: '7', added: ['n.txt', 'd'] }
+    })
+    useAppStore.setState({ getVcsCommitStatus: vi.fn(async () => svnStatus(merged ? [{ path: '.', status: ' M' }] : [], merged)) as never, mergeVcsBranch: merge as never })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await act(async () => button('Merge')!.click())
+    await act(async () => dialogButton('Preview')!.click())
+    await act(async () => dialogButton('Merge')!.click())
+    await act(async () => button('Abort merge')!.click())
+    expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain('Files the merge added are deleted')
+    await act(async () => dialogButton('Abort merge')!.click())
+    expect(merge).toHaveBeenLastCalledWith('chat-a', 'svn', { abort: true, added: ['n.txt', 'd'] })
+    expect(host.querySelector('[role="status"]')?.textContent).toContain('Merge aborted.')
+  })
+})
+
+describe('svnMergedRange', () => {
+  it('reads the revisions svn merge reports', () => {
+    expect(svnMergedRange("--- Merging r3 through r5 into '.':\nU    a.txt")).toBe('r3:r5')
+    expect(svnMergedRange("--- Merging r9 into '.':")).toBe('r9')
+    expect(svnMergedRange("--- Merging differences between repository URLs into '.':")).toBe('')
+  })
+})
+
+describe('SVN merge review fixes', () => {
+  const svnStatus = (changedFiles: { path: string; status: string }[], mergeInProgress = false, branchOrRevision = '5') => ({
+    available: true, vcsTypes: ['svn'], activeVcsType: 'svn', workspaceDirectory: '/tmp/a', branchOrRevision, svnLocation: '^/branches/feature', capabilities: ['status', 'commit', 'update', 'resolve', 'merge'], mergeInProgress,
+    changedFiles: changedFiles.map((file) => ({ ...file, staged: false, additions: 0, deletions: 0, binary: false })),
+    lineStatsReady: true, warning: '', error: '',
+  })
+  const button = (name: string) => [...host.querySelectorAll<HTMLButtonElement>('button')].find((candidate) => visibleText(candidate) === name)
+  const reason = (element: HTMLElement) => document.getElementById(element.getAttribute('aria-describedby') ?? '')?.textContent
+  const ok = { ok: true, conflicts: false, conflictedFiles: [], revision: '', output: '', error: '' }
+
+  it('shows every blocking reason without opening the picker, and keeps each count together', async () => {
+    const merge = vi.fn(async () => ({ ...ok, target: '/trunk', sources: [{ path: '/branches/a-very-long-feature-name', reintegrate: true, eligible: 2, blocked: 'Catch /branches/a-very-long-feature-name up from /trunk first: it has 1 revision left to merge.' }] }))
+    useAppStore.setState({ getVcsCommitStatus: vi.fn(async () => svnStatus([])) as never, mergeVcsBranch: merge as never })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await act(async () => button('Merge')!.click())
+    const dialog = document.querySelector('[role="alertdialog"]')!
+    expect(dialog.textContent).toContain('Nothing can be merged now')
+    expect(dialog.textContent).toContain('Catch /branches/a-very-long-feature-name up from /trunk first')
+    await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Merge from"]')!.click())
+    expect(document.querySelector('[role="option"]')!.textContent).toContain('(2\u00a0revisions)')
+  })
+
+  it('shows only the refusal, with the path in the title and a Close button, when native refuses on open', async () => {
+    const merge = vi.fn(async () => ({ ...ok, ok: false, error: 'Part of this working copy is switched to another path. Switch it back before merging.' }))
+    useAppStore.setState({ getVcsCommitStatus: vi.fn(async () => svnStatus([])) as never, mergeVcsBranch: merge as never })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await act(async () => button('Merge')!.click())
+    const dialog = document.querySelector('[role="alertdialog"]')!
+    expect(dialog.textContent).toContain("Can't merge into ^/branches/feature")
+    expect(dialog.textContent).toContain('Part of this working copy is switched to another path.')
+    expect(dialog.querySelector('[aria-label="Merge from"]')).toBeNull()
+    const buttons = [...dialog.querySelectorAll<HTMLButtonElement>('button')].map((candidate) => visibleText(candidate))
+    expect(buttons).toEqual(['Close'])
+    await act(async () => [...dialog.querySelectorAll<HTMLButtonElement>('button')][0].click())
+    expect(document.querySelector('[role="alertdialog"]')).toBeNull()
+  })
+
+  it.each([
+    ['mixed revisions', svnStatus([], false, '4818:4821'), 'This working copy has items at different revisions (r4818:4821). Update it, then merge.'],
+    ['local changes', svnStatus([{ path: 'a.txt', status: 'M' }]), 'Commit or revert the local changes before merging.'],
+  ])('disables Merge up front for %s with the SVN reason', async (_case, status, expected) => {
+    useAppStore.setState({ getVcsCommitStatus: vi.fn(async () => status) as never })
+    await act(async () => root.render(<VcsCommitPanel />))
+    const merge = button('Merge')!
+    expect(merge.getAttribute('aria-disabled')).toBe('true')
+    expect(reason(merge)).toBe(expected)
+  })
+
+  it('labels the root merge-tracking row and disables Update while the merge is uncommitted', async () => {
+    useAppStore.setState({ getVcsCommitStatus: vi.fn(async () => svnStatus([{ path: '.', status: ' M' }, { path: 'a.txt', status: 'M' }], true)) as never })
+    await act(async () => root.render(<VcsCommitPanel />))
+    const row = host.querySelector<HTMLElement>('[data-vcs-row="."]')!
+    expect(row.getAttribute('aria-label')).toBe('Review the merge-tracking property change (svn:mergeinfo) on the working copy root')
+    expect(row.textContent).toContain('svn:mergeinfo, the merge tracking')
+    expect(row.textContent).toContain('property')
+    expect(row.textContent).not.toContain('+0')
+    const update = button('Update')!
+    expect(update.getAttribute('aria-disabled')).toBe('true')
+    expect(reason(update)).toBe('Commit or abort the merge before updating.')
   })
 })

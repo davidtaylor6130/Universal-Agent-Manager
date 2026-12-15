@@ -85,8 +85,21 @@ export interface NewChatWorktreeContext {
   expectedExecutionHostId: string
 }
 
+/** The SVN working copy as a branch listing read it; native switching refuses it once anything has changed. */
+export interface SvnBranchContext {
+  directory: string
+  url: string
+  repository: string
+  uuid: string
+  revision: string
+  parent: string
+  repositoryRevision: string
+}
+
 export interface CreateSessionOptions extends Partial<NewChatWorktreeContext> {
   gitBaseBranch?: string
+  /** SVN starting branch: the new chat's working copy is switched to `path` (from that listing) right after creation. */
+  svnBranch?: { path: string; context: SvnBranchContext }
 }
 
 export interface CppChat {
@@ -1053,6 +1066,8 @@ export interface VcsCommitStatus {
   activeVcsType: VcsType
   workspaceDirectory: string
   branchOrRevision: string
+  /** SVN context reads: the working copy's repository-relative URL (`^/branches/x`). */
+  svnLocation?: string
   changedFiles: VcsChangedFile[]
   lineStatsReady: boolean
   /** The chat comparison has no usable baseline, so Retry cannot help. */
@@ -1138,6 +1153,15 @@ export interface VcsOriginReply extends VcsOriginSummary {
   page: VcsHistoryPage
 }
 
+/** One commit panel "open in" action: `browser` opens `url` (the repository's web page), `reveal` shows the workspace folder. */
+export interface VcsOpenInAction {
+  id: 'browser' | 'reveal'
+  label: string
+  url: string
+  /** Non-empty: shown but unavailable, for this reason. */
+  disabledReason: string
+}
+
 export interface VcsUpdateResult {
   ok: boolean
   conflicts: boolean
@@ -1149,7 +1173,23 @@ export interface VcsUpdateResult {
 }
 
 /** One merge step the commit panel asks native for. */
-export type VcsMergeBridgeRequest = { branch: string } | { abort: true } | { commit: true; message: string }
+export type VcsMergeBridgeRequest =
+  | { branch: string }
+  | { branch: string; preview: true }
+  | { branch: string; revision: string }
+  | { sources: true }
+  | { abort: true; added?: string[] }
+  | { commit: true; message: string }
+
+/** SVN: a path the working copy can merge from: its origin (sync), or a branch copied from this main line (reintegrate). */
+export interface VcsMergeSource {
+  path: string
+  reintegrate: boolean
+  /** Revisions merge tracking still has to merge from it. */
+  eligible: number
+  /** Why it cannot be merged now; empty when it can. */
+  blocked: string
+}
 
 /** A branch merge into the chat's current branch, or aborting the merge in progress. */
 export interface VcsMergeResult {
@@ -1157,12 +1197,19 @@ export interface VcsMergeResult {
   /** The merge stopped with conflicts; the workspace stays mid-merge until they are resolved and committed, or the merge is aborted. */
   conflicts: boolean
   conflictedFiles: string[]
-  /** The merge commit after a clean merge. */
+  /** The merge commit after a clean merge or a committed one; for an SVN preview, the repository revision it pinned. */
   revision: string
   /** After an abort: tracked files Git kept changed (edits that were never staged), so the workspace is not fully restored. */
   remainingFiles?: string[]
   output: string
   error: string
+  /** SVN sources: the working copy's repository path and what it can merge from. */
+  target?: string
+  sources?: VcsMergeSource[]
+  /** SVN preview: what the merge would do, one row per path with svn's action letter. */
+  previewed?: { action: string; path: string }[]
+  /** SVN merge: paths the merge added, which Abort merge may delete. */
+  added?: string[]
 }
 
 /** How `svn resolve` settles a conflicted path: keep the file as it is now, take the repository's version or keep the local one. */

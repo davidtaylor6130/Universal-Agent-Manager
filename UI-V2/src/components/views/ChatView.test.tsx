@@ -8296,6 +8296,29 @@ describe('ChatView', () => {
     } finally { act(() => root.unmount()); host.remove() }
   })
 
+  it('offers SVN folder selection on an idle SSH chat, reading its branch without waiting for a turn', async () => {
+    const getVcsCommitStatus = vi.fn(async (): Promise<VcsCommitStatus> => ({ available: true, vcsTypes: ['svn'], activeVcsType: 'svn', workspaceDirectory: '/srv/project', branchOrRevision: '42', changedFiles: [], lineStatsReady: true, warning: '', error: '' }))
+    useAppStore.setState((state) => ({
+      sessions: state.sessions.map((session) => session.id === 'chat-1' ? { ...session, executionHostId: 'build-host', workspaceDirectory: '/srv/project' } : session),
+      // Idle: no turn, permission or queued input.
+      acpBindingBySessionId: {},
+      cliBindingBySessionId: {},
+      branchSwitching: true,
+      getVcsCommitStatus,
+    }))
+    const host = document.createElement('div')
+    document.body.append(host)
+    const root = createRoot(host)
+    try {
+      await act(async () => { root.render(<ChatView session={useAppStore.getState().sessions[0]} />) })
+      expect(getVcsCommitStatus).toHaveBeenCalledWith('chat-1', 'git', expect.objectContaining({ contextOnly: true }))
+      const trigger = host.querySelector<HTMLButtonElement>('.uam-composer-workspace-tab button[aria-haspopup="dialog"]')
+      expect(trigger?.getAttribute('aria-label')).toBe('Switch SVN folder, current revision 42')
+      // Remote computer use does not apply to branch switching: an idle SSH chat's picker is enabled.
+      expect(trigger?.disabled).toBe(false)
+    } finally { act(() => root.unmount()); host.remove() }
+  })
+
   it('greys SVN folder selection when the SVN declaration has no branch switching', async () => {
     useAppStore.setState({
       branchSwitching: true,

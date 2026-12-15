@@ -51,13 +51,17 @@ namespace uam
 		VcsType active_vcs_type = VcsType::Git;
 		std::string workspace_directory;
 		std::string branch_or_revision;
+		/// SVN, context-only reads: the working copy's repository-relative URL (`^/branches/x`), which the sidebar shows as
+		/// the chat's branch. Empty when svn could not say.
+		std::string svn_location;
 		std::vector<VcsChangedFile> changed_files;
 		bool line_stats_ready = true;
 		std::string warning;
 		std::string error;
 		/// The chat comparison has no usable baseline: Retry cannot help, unlike any other read failure in `error`.
 		bool baseline_unavailable = false;
-		/// Git: a merge is in progress (MERGE_HEAD exists), even once every conflict is staged, until it is committed or aborted.
+		/// A merge is waiting to be committed or aborted. Git: MERGE_HEAD exists, even once every conflict is staged.
+		/// SVN: the working copy's root has an uncommitted `svn:mergeinfo` change.
 		bool merge_in_progress = false;
 		/// Git: the checkout is not on a branch, so `branch_or_revision` is a commit and a merge has nothing to merge into.
 		bool detached_head = false;
@@ -165,6 +169,22 @@ namespace uam
 		VcsHistoryPage page;
 	};
 
+	/// <summary>One "open in" action for the commit panel: `browser` opens `url`, the repository's web page; `reveal` shows the
+	/// workspace folder in the file manager. A non-empty `disabled_reason` keeps the action visible but unavailable.</summary>
+	struct VcsOpenInAction
+	{
+		std::string id;
+		std::string label;
+		std::string url;
+		std::string disabled_reason;
+	};
+
+	struct VcsOpenInReply
+	{
+		std::string error;
+		std::vector<VcsOpenInAction> actions;
+	};
+
 	struct VcsUpdateResult
 	{
 		bool ok = false;
@@ -184,21 +204,42 @@ namespace uam
 		std::string error;
 	};
 
+	/// <summary>A path the working copy can merge from (SVN): its origin (a sync merge), or a branch copied from this main
+	/// line (a reintegrate merge).</summary>
+	struct VcsMergeSource
+	{
+		/// Repository path, such as `/trunk` or `/branches/feature-x`.
+		std::string path;
+		bool reintegrate = false;
+		/// Revisions merge tracking still has to merge from it.
+		std::size_t eligible = 0;
+		/// Why it cannot be merged now; empty when it can.
+		std::string blocked;
+	};
+
 	/// <summary>One branch merge operation in the chat's workspace.</summary>
 	struct VcsMergeRequest
 	{
 		enum class Kind
 		{
-			/// Merge `branch` into the current branch.
+			/// Merge `branch` into the current branch. SVN also needs `revision` from a Preview of the same source.
 			Merge,
-			/// Abandon the merge in progress.
+			/// Abandon the merge in progress. SVN deletes only `added` (paths the merge reported adding) and reverts the rest.
 			Abort,
 			/// Commit the merge in progress as a whole, with `message` or the system's own merge message when empty.
 			Commit,
+			/// SVN: list what the working copy can merge from.
+			Sources,
+			/// SVN: dry run of merging `branch`, pinning the repository revision a following Merge uses.
+			Preview,
 		};
 		Kind kind = Kind::Merge;
 		std::string branch;
 		std::string message;
+		std::string revision;
+		std::vector<std::string> added;
+		/// SVN: the saved repository layouts, to recognise main lines, branches and tags.
+		std::vector<SvnRepositoryLayout> layouts;
 	};
 
 	struct VcsMergeResult
@@ -208,11 +249,18 @@ namespace uam
 		bool conflicts = false;
 		/// Workspace-relative paths left conflicted, when `conflicts` is set.
 		std::vector<std::string> conflicted_files;
-		/// The merge commit after a clean merge or a committed one.
+		/// The merge commit after a clean merge or a committed one; for an SVN Preview, the pinned repository revision.
 		std::string revision;
 		/// After an abort: tracked files that still differ from the commit before the merge. Git's abort keeps edits that
 		/// were never staged, such as a resolution in progress, so the person is told rather than told all is restored.
 		std::vector<std::string> remaining_files;
+		/// SVN Sources: the working copy's repository path and what it can merge from.
+		std::string target;
+		std::vector<VcsMergeSource> sources;
+		/// SVN Preview: what the merge would do, one row per path with svn's action letter.
+		std::vector<VcsHistoryPath> previewed;
+		/// SVN Merge: paths the merge added, which Abort may delete.
+		std::vector<std::string> added;
 		std::string output;
 		std::string error;
 	};
@@ -265,6 +313,8 @@ namespace uam
 		VcsMergeResult RunMerge(const AppState& app, const ChatSession& chat, VcsType type, const VcsMergeRequest& request, std::stop_token stop = {}) const;
 		/// <summary>Compares the workspace's branch or tag with the path it was copied from; see VcsOriginRequest.</summary>
 		VcsOriginReply Origin(const AppState& app, const ChatSession& chat, VcsType type, const VcsOriginRequest& request, std::stop_token stop = {}) const;
+		/// <summary>The system's "open in" actions for the chat's workspace; reads the repository address, so call it on a worker.</summary>
+		VcsOpenInReply OpenIn(const AppState& app, const ChatSession& chat, VcsType type, std::stop_token stop = {}) const;
 		VcsCommitMessageSuggestion GenerateMessage(const AppState& app, const ChatSession& chat, VcsType type, const std::vector<std::string>& files) const;
 		static std::string BuildCommitMessagePromptForTests(const VcsCommitStatus& status, const std::vector<std::string>& selected_files);
 		static VcsCommitMessageSuggestion ParseWorkerOutputForTests(const std::string& output, std::string_view worker_provider_id = {});

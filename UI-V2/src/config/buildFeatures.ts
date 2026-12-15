@@ -10,3 +10,4 @@ export const COPILOT_ENABLED: boolean = __UAM_FEATURE_COPILOT__
 export const ANTIGRAVITY_ENABLED: boolean = __UAM_FEATURE_ANTIGRAVITY__
 export const CUSTOM_ACP_ENABLED: boolean = __UAM_FEATURE_CUSTOM_ACP__
 export const WEBHOOKS_ENABLED: boolean = __UAM_FEATURE_WEBHOOKS__
+export const VCS_ADAPTERS_ENABLED: boolean = __UAM_FEATURE_VCS_ADAPTERS__
