@@ -459,6 +459,46 @@ UAM_TEST(RemoteSvnStatusDiffAndCommitGoThroughTheSvnProvider)
 	UAM_ASSERT(uam::RunSvn(checkout, {"log", "--non-interactive", "-l", "1", url}).output.find("remote svn publish") != std::string::npos);
 }
 
+UAM_TEST(RemoteSvnMergePreviewsMergesAndCommitsThroughTheRunner)
+{
+	if (!RealSvnAvailable()) return;
+	RemoteVcsHost host;
+	const fs::path repository = host.temp.root / "repository";
+	const fs::path trunk = host.temp.root / "trunk";
+	const fs::path branch = host.temp.root / "branch";
+	UAM_ASSERT(RunTestCommand("svnadmin create " + ShellQuoteForTest(repository.string())));
+	const std::string url = SvnFileUrlForTest(repository);
+	UAM_ASSERT(uam::RunSvn(host.temp.root, {"mkdir", "--non-interactive", "-m", "layout", url + "/trunk", url + "/branches"}).exit_code == 0);
+	UAM_ASSERT(uam::RunSvn(host.temp.root, {"checkout", "--non-interactive", url + "/trunk", trunk.string()}).exit_code == 0);
+	UAM_ASSERT(uam::io::WriteTextFile(trunk / "a.txt", "base\n"));
+	UAM_ASSERT(uam::RunSvn(trunk, {"add", "--non-interactive", "--", "a.txt"}).exit_code == 0);
+	UAM_ASSERT(uam::RunSvn(trunk, {"commit", "--non-interactive", "-m", "base"}).exit_code == 0);
+	UAM_ASSERT(uam::RunSvn(host.temp.root, {"copy", "--non-interactive", "-m", "branch", url + "/trunk", url + "/branches/feature"}).exit_code == 0);
+	UAM_ASSERT(uam::io::WriteTextFile(trunk / "a.txt", "trunk\n"));
+	UAM_ASSERT(uam::RunSvn(trunk, {"commit", "--non-interactive", "-m", "trunk change"}).exit_code == 0);
+	UAM_ASSERT(uam::RunSvn(host.temp.root, {"checkout", "--non-interactive", url + "/branches/feature", branch.string()}).exit_code == 0);
+	host.app.settings.svn_enabled = true;
+	host.chat.workspace_directory = branch.string();
+
+	// Every step, including the svnversion check, runs on the host through the runner.
+	const uam::VcsCommitService vcs;
+	uam::VcsMergeRequest request;
+	request.kind = uam::VcsMergeRequest::Kind::Preview;
+	request.branch = "/trunk";
+	const uam::VcsMergeResult preview = vcs.RunMerge(host.app, host.chat, uam::VcsType::Svn, request);
+	if (!preview.ok) throw TestFailure(preview.error);
+	request.kind = uam::VcsMergeRequest::Kind::Merge;
+	request.revision = preview.revision;
+	const uam::VcsMergeResult merged = vcs.RunMerge(host.app, host.chat, uam::VcsType::Svn, request);
+	if (!merged.ok) throw TestFailure(merged.error);
+	UAM_ASSERT(vcs.Status(host.app, host.chat, uam::VcsType::Svn).merge_in_progress);
+	request.kind = uam::VcsMergeRequest::Kind::Commit;
+	request.message = "remote merge";
+	const uam::VcsMergeResult committed = vcs.RunMerge(host.app, host.chat, uam::VcsType::Svn, request);
+	if (!committed.ok) throw TestFailure(committed.error);
+	UAM_ASSERT(uam::RunSvn(branch, {"log", "--non-interactive", "-l", "1", url + "/branches/feature"}).output.find("remote merge") != std::string::npos);
+}
+
 UAM_TEST(SvnBranchListOverSshUsesRemoteRunner)
 {
 	if (!RealSvnAvailable()) return;
