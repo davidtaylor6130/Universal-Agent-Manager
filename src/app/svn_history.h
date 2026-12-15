@@ -28,7 +28,8 @@ namespace uam::svn_history
 	/// <summary>The patch `revision` applied to the repository path `path` (as listed in that revision's entry).</summary>
 	std::string RevisionDiff(const VcsCommandRunner& svn, std::string_view revision, std::string_view path, std::string& error);
 
-	/// <summary>`svn update` with conflicts postponed for the user. A broken `svn:externals` definition is a warning, not a failure.</summary>
+	inline constexpr std::string_view kUpdateDuringMerge = "Commit or abort the merge before updating.";
+	/// <summary>`svn update` with conflicts postponed for the user. Refused while a merge on the working copy's root is uncommitted. A broken `svn:externals` definition is a warning, not a failure.</summary>
 	VcsUpdateResult Update(const VcsCommandRunner& svn);
 
 	/// <summary>Whether an `svn update` run finished updating the working copy. svn exits 1 with only E205011 when an
@@ -58,6 +59,10 @@ namespace uam::svn_history
 	std::string ParseSvnVersion(std::string_view output);
 
 	inline constexpr std::size_t kMaxBehindRevisions = 5000;
+
+	/// <summary>One step of merging into the working copy (sync from its origin, or reintegrate a branch into a main line),
+	/// as approved in docs/reference/svn-merge-design.md: Sources, Preview (a pinned dry run), Merge, Abort and Commit.</summary>
+	VcsMergeResult Merge(const VcsCommandRunner& svn, const VcsMergeRequest& request);
 
 	/// <summary>Relates the working copy's branch or tag to the path it was copied from, for the history graph. Reads committed state at HEAD only.</summary>
 	VcsOriginReply Origin(const VcsCommandRunner& svn, const VcsOriginRequest& request);

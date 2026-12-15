@@ -281,6 +281,28 @@ UAM_TEST(SvnUpdatePostponesConflictsAndReportsThem)
 	UAM_ASSERT(failed.error.find("E155004") != std::string::npos);
 }
 
+UAM_TEST(SvnUpdateIsRefusedWhileAMergeIsUncommitted)
+{
+	bool updated = false;
+	bool merge_pending = true;
+	const uam::VcsCommandRunner svn = [&](const std::vector<std::string>& args, int)
+	{
+		if (args.front() == "info") return Exit(0, InfoXml("14", "^/branches/x"));
+		if (args.front() == "status") return Exit(0, " M      .\n");
+		if (args.front() == "diff") return Exit(0, merge_pending ? "Property changes on: .\nModified: svn:mergeinfo\n   Merged /trunk:r3-5\n" : "Property changes on: .\nAdded: custom\n");
+		updated = true;
+		return Exit(0, "Updating '.':\nAt revision 14.\n");
+	};
+	const uam::VcsUpdateResult refused = uam::svn_history::Update(svn);
+	UAM_ASSERT(!refused.ok);
+	UAM_ASSERT_EQ(refused.error, std::string(uam::svn_history::kUpdateDuringMerge));
+	UAM_ASSERT(!updated);
+	// Another root property change is not a merge, so the update runs.
+	merge_pending = false;
+	UAM_ASSERT(uam::svn_history::Update(svn).ok);
+	UAM_ASSERT(updated);
+}
+
 UAM_TEST(SvnUpdateTreatsABrokenExternalAsAWarningAndStillReportsConflicts)
 {
 	// What svn 1.14 and 1.15 print when an svn:externals definition cannot be reached: the working copy itself was updated.
