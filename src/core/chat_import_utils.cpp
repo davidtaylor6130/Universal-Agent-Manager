@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <optional>
 #include <string_view>
 
 namespace
@@ -220,18 +221,20 @@ namespace uam
 	/// ponytail: bucket-name match only; a 64-bit FNV collision between registered folders is the ceiling.
 	static std::size_t ManagedWorktreeBucketDepth(const std::filesystem::path& location, const std::filesystem::path& folder)
 	{
-		std::array<std::string, 2> keys;
+		std::optional<std::array<std::uint64_t, 2>> keys;
 		for (std::filesystem::path current = location; current.has_parent_path() && current != current.parent_path(); current = current.parent_path())
 		{
 			if (current.parent_path().filename() != "worktrees") continue;
 			// Hash only once a candidate bucket exists, so ordinary workspaces pay no extra path resolution.
-			if (keys[0].empty())
+			if (!keys)
 			{
-				keys[0] = uam::hashing::Hex64(uam::hashing::Fnv1a64(uam::paths::NormalizedPortablePathString(folder)));
-				keys[1] = uam::hashing::Hex64(uam::hashing::Fnv1a64(uam::paths::NormalizedPortablePathString(uam::paths::NormalizeExistingOrAbsolutePath(folder))));
+				keys = std::array<std::uint64_t, 2>{uam::hashing::Fnv1a64(uam::paths::NormalizedPortablePathString(folder)),
+				    uam::hashing::Fnv1a64(uam::paths::NormalizedPortablePathString(uam::paths::NormalizeExistingOrAbsolutePath(folder)))};
 			}
+			// Buckets are named with the padded key; ones written before #1264 use the unpadded form.
 			const std::string bucket = uam::paths::Utf8PathString(current.filename());
-			if (bucket == keys[0] || bucket == keys[1]) return static_cast<std::size_t>(std::distance(current.begin(), current.end()));
+			if (uam::hashing::MatchesWorktreeStorageKey(bucket, (*keys)[0]) || uam::hashing::MatchesWorktreeStorageKey(bucket, (*keys)[1]))
+				return static_cast<std::size_t>(std::distance(current.begin(), current.end()));
 		}
 		return 0;
 	}
