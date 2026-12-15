@@ -14,6 +14,7 @@ import { chatHasUnfinishedWork, providerSwitchLockReason, providerSwitchOverride
 import { MessageNavigationRail } from '../chat/MessageNavigationRail'
 import { motionScrollBehavior } from '../../utils/motionStorage'
 import { ChangedFilesTree } from '../chat/ChangedFilesTree'
+import { isSvnMergeTrackingRow } from '../shared/svnMergeTracking'
 import { changedLineTotals } from '../chat/changedFilesTreeModel'
 import { SubagentWaitStatus, isWaitingOnSubagents } from '../chat/SubagentWaitStatus'
 import { isManagedSubagentTool } from '../chat/managedSubagents'
@@ -4017,6 +4018,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                       files={repositoryChanges.changedFiles}
                       selectedPath={selectedRepositoryFile?.path}
                       onOpenFile={setSelectedRepositoryFile}
+                      mergeTrackingPath={isSvnMergeTrackingRow(repositoryChanges, '.') ? '.' : undefined}
                     />
                   )}
                   {isGitWorktree && latestAssistantMessage?.checkpointSha && (

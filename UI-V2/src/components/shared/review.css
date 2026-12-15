@@ -50,6 +50,8 @@
 .uam-rv-file:focus-within {
   outline: var(--focus-ring); outline-offset: var(--focus-offset);
 }
+/* Changed-file rows sit flush in a scrolling list, so their ring is drawn inside the row and no edge is clipped. */
+.uam-rv-file:focus-within { outline-offset: var(--focus-inset); }
 
 /* Segmented control: split/unified and scope toggles. */
 .uam-rv-segmented {
@@ -234,7 +236,7 @@
 
 .uam-rv-check-btn:disabled,
 .uam-rv-check-btn[aria-disabled="true"] { cursor: default; opacity: 0.5; }
-.uam-rv-check-btn:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-offset); }
+.uam-rv-check-btn:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-inset); }
 
 /* Changed files list: fixed 28px rows. Columns: checkbox | status | name + muted dir | stats | chevron. */
 .uam-rv-file {
@@ -267,7 +269,7 @@
   cursor: pointer;
 }
 
-.uam-rv-file__open:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-offset); }
+.uam-rv-file__open:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-inset); }
 
 .uam-rv-file__status {
   width: 24px;
@@ -282,6 +284,9 @@
 .uam-rv-file__open[data-conflict] { grid-template-columns: auto minmax(0, 1fr) 140px 14px; }
 [data-has-conflicts] .uam-rv-file__open { grid-template-columns: 64px minmax(0, 1fr) 140px 14px; }
 [data-has-conflicts] .uam-rv-file__status { justify-self: start; }
+/* The merge-tracking row shows a short word, not line counts, so its path cell takes the stat column's spare width. */
+.uam-rv-file__open[data-merge-tracking] { grid-template-columns: 24px minmax(0, 1fr) auto 14px; }
+[data-has-conflicts] .uam-rv-file__open[data-merge-tracking] { grid-template-columns: 64px minmax(0, 1fr) auto 14px; }
 .uam-rv-file__status[data-conflict] {
   width: auto;
   padding: 0 var(--sp-1);
