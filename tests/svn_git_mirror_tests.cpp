@@ -1171,7 +1171,7 @@ namespace
 		        question.find("\n1. First change\n    a.txt\n2. Second change\n    b.txt\n    src/c.c") != std::string::npos,
 		    "one card lists every commit with every file and the path: " + question);
 		// The first few, in order, may go as a smaller batch; any other selection is refused.
-		Check(tools::CardQuestion("svn_publish", {{"commits", {ids[0]}}}, preview.result, refusal).starts_with("Publish 1 commit to SVN path trunk") && refusal.empty(), "a leading batch is asked for");
+		Check(tools::CardQuestion("svn_publish", {{"commits", {ids[0]}}}, preview.result, refusal).starts_with("Publish 1 commit to SVN path trunk, as one revision?") && refusal.empty(), "a leading batch is asked for");
 		(void)tools::CardQuestion("svn_publish", {{"commits", {ids[1]}}}, preview.result, refusal);
 		Check(!refusal.empty(), "a selection that skips a commit is refused");
 		(void)tools::CardQuestion("svn_publish", {{"commits", {ids[1], ids[0]}}}, preview.result, refusal);

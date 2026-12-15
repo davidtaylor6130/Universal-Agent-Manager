@@ -247,7 +247,8 @@ function QuestionPanel({ input, drafts, step, onDraft, busy, error, svnCard, svn
         type={question.isSecret ? 'password' : 'text'} autoComplete="off" spellCheck={!question.isSecret} value={draft.text}
         onFocus={() => { if (question.options.length && !otherSelected) choose('other') }}
         onChange={event => onDraft(question.id, { ...draft, choice: 'other', selections: question.isMultiple ? [...(draft.selections ?? []).filter(item => item !== 'other'), 'other'] : draft.selections, text: event.target.value })} />
-    return <div className="qr-body" aria-busy={busy}>
+    // An SVN Publish card does not scroll as a whole: only its commit list does, so Allow and Deny always stay in view.
+    return <div className="qr-body" aria-busy={busy} data-svn={svnCard ? '' : undefined}>
         {waitIsStale && <div data-testid="stale-wait-warning" className="qr-warning">
             <p>No response for {Math.max(120, waitSeconds ?? 0)}s.{waitStaleReason && <> {waitStaleReason}</>}</p>
             {onCancelTurn && <Button size="sm" disabled={busy} onClick={onCancelTurn}>Cancel turn</Button>}
@@ -277,11 +278,11 @@ function QuestionPanel({ input, drafts, step, onDraft, busy, error, svnCard, svn
             if (option) { event.preventDefault(); if (!option.disabled) { option.focus(); option.click() } }
         }} aria-describedby={svnCard ? `${id}-svn-text` : undefined}>
             {svnCard ? <>
-                <legend ref={headingRef} tabIndex={-1}>{`${svnCard.commits.length} ${svnCard.commits.length === 1 ? 'commit' : 'commits'}, one SVN revision each, in this order.`}</legend>
+                <legend ref={headingRef} tabIndex={-1}>{svnCard.commits.length === 1 ? '1 commit, one SVN revision.' : `${svnCard.commits.length} commits, one SVN revision each, in this order.`}</legend>
                 {/* The native text lists the same commits and path; it stays the accessible description and the fallback. */}
                 <span id={`${id}-svn-text`} className="qr-sr-only">{question.question}</span>
                 <SvnCommitList id={id} card={svnCard} opened={svnOpened} onOpen={onSvnOpen} />
-                <p className="qr-svn-progress" role="status">{svnLocked ? `Open every commit to enable Allow (${svnOpened.length} of ${svnCard.commits.length}).` : ''}</p>
+                <p id={`${id}-svn-progress`} className="qr-svn-progress" role="status">{svnLocked ? `Open every commit to enable Allow (${svnOpened.length} of ${svnCard.commits.length}).` : ''}</p>
             </> : (() => {
                 // A multi-line question (such as an SVN Publish card without its commit data) keeps its lines and indents.
                 const text = question.question || question.header || 'Your answer'
@@ -289,12 +290,14 @@ function QuestionPanel({ input, drafts, step, onDraft, busy, error, svnCard, svn
             })()}
             {question.isMultiple && question.options.length > 0 && <p className="qr-multiple-hint">Select one or more.</p>}
             {question.options.length > 0 && <div className="qr-options">
-                {question.options.map((option, index) => <label className="qr-option" key={`${index}-${option.label}`}>
-                    <input type={question.isMultiple ? 'checkbox' : 'radio'} name={`${id}-${question.id}`} disabled={svnLocked && option.label === ALLOW || undefined} checked={question.isMultiple ? draft.selections?.includes(index) ?? false : draft.choice === index} onChange={() => choose(index)} />
+                {question.options.map((option, index) => { const locked = svnLocked && option.label === ALLOW; return <label className="qr-option" key={`${index}-${option.label}`}
+                    title={locked ? 'Open every commit to enable Allow.' : undefined}>
+                    <input type={question.isMultiple ? 'checkbox' : 'radio'} name={`${id}-${question.id}`} disabled={locked || undefined}
+                        aria-describedby={locked ? `${id}-svn-progress` : undefined} checked={question.isMultiple ? draft.selections?.includes(index) ?? false : draft.choice === index} onChange={() => choose(index)} />
                     <span className="qr-number" aria-hidden>{index + 1}</span>
                     <span className="qr-option-copy"><span className="qr-option-label">{option.label}</span>{option.description && <small className="qr-option-description">{option.description}</small>}</span>
                     <Check className="qr-selected" size={14} aria-hidden />
-                </label>)}
+                </label> })}
                 {question.isOther && <label className="qr-option qr-other">
                     <input type={question.isMultiple ? 'checkbox' : 'radio'} aria-label="Other" data-other="" name={`${id}-${question.id}`} checked={otherSelected} onChange={() => choose('other')} />
                     <span className="qr-number" aria-hidden>{question.options.length + 1}</span>

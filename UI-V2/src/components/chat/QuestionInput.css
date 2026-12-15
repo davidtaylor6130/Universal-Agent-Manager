@@ -105,3 +105,11 @@
 .qr-svn-progress:empty { margin: 0; }
 @media (prefers-reduced-motion: reduce) { .qr-svn-commit__chevron { transition: none; } }
 [data-motion="off"] .qr-svn-commit__chevron { transition: none; }
+/* The SVN Publish card's body is a column that never scrolls itself: the header line, counter and Allow/Deny keep their
+   height and only the commit list shrinks and scrolls, so the options are always visible within the body's bound. The
+   fieldset's own content box will not shrink in a flex column, so it lays out its children directly (it stays the
+   named group for assistive technology and still disables its controls while busy). */
+.qr-body[data-svn] { display: flex; flex-direction: column; overflow: hidden; }
+.qr-body[data-svn] > *, .qr-body[data-svn] > .qr-question > * { flex-shrink: 0; }
+.qr-body[data-svn] > .qr-question { display: contents; }
+.qr-body[data-svn] > .qr-question > .qr-svn-commits { flex: 0 1 auto; min-height: 56px; }

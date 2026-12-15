@@ -94,7 +94,7 @@ namespace uam::uam_control_svn_mirror
 		}
 		const std::string path = preview.value("svnPath", std::string{});
 		std::string question = "Publish " + std::to_string(requested.size()) + (requested.size() == 1 ? " commit" : " commits") + " to SVN path " +
-		    (path.empty() ? std::string("the repository root") : uam::strings::SafeLine(path, kMaxFileBytes, true)) + ", one revision each, in this order?";
+		    (path.empty() ? std::string("the repository root") : uam::strings::SafeLine(path, kMaxFileBytes, true)) + (requested.size() == 1 ? ", as one revision?" : ", one revision each, in this order?");
 		for (std::size_t index = 0; index < requested.size(); ++index)
 		{
 			const nlohmann::json& commit = preview["commits"][index];

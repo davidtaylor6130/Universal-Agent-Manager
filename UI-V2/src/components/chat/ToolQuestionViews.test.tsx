@@ -636,7 +636,7 @@ describe('SVN Publish approval card', () => {
 
     it('shows a single commit expanded with Allow enabled straight away', async () => {
         await render(<UserInputInlineCard variant="composer" input={svnRequest(1)} onResolve={vi.fn()} />)
-        expect(host.querySelector('legend')!.textContent).toBe('1 commit, one SVN revision each, in this order.')
+        expect(host.querySelector('legend')!.textContent).toBe('1 commit, one SVN revision.')
         expect(toggles()[0].getAttribute('aria-expanded')).toBe('true')
         expect(document.getElementById(toggles()[0].getAttribute('aria-controls')!)!.hidden).toBe(false)
         expect(allow().disabled).toBe(false)
@@ -681,6 +681,32 @@ describe('SVN Publish approval card', () => {
         expect(sanitizePendingUserInput(raw)?.svnPublish).toEqual(raw.svnPublish)
         expect(sanitizePendingUserInput({ ...raw, svnPublish: { svnPath: 'trunk', commits: [{ commit: 'a1', subject: 'One', files: [7] }] } })?.svnPublish).toBeUndefined()
         expect(sanitizePendingUserInput({ ...raw, svnPublish: { svnPath: 'trunk', commits: [] } })?.svnPublish).toBeUndefined()
+    })
+
+    it('keeps Allow and Deny outside the scrolling region: only the commit list scrolls, the body itself never does', async () => {
+        await render(<UserInputInlineCard variant="composer" input={svnRequest()} onResolve={vi.fn()} />)
+        await act(async () => { toggles()[1].click() })
+        const list = host.querySelector('.qr-svn-commits')!
+        const options = host.querySelector('.qr-options')!
+        const body = host.querySelector('.qr-body')!
+        expect(list.contains(options)).toBe(false)
+        expect(options.compareDocumentPosition(list) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy()
+        expect(list.contains(host.querySelector('.qr-svn-progress'))).toBe(false)
+        expect(body.hasAttribute('data-svn')).toBe(true)
+        const css = (await import('node:fs')).readFileSync(`${process.cwd()}/src/components/chat/QuestionInput.css`, 'utf8')
+        expect(css).toMatch(/\.qr-body\[data-svn\]\s*\{[^}]*overflow:\s*hidden/)
+        expect(css).toMatch(/\.qr-body\[data-svn\] > \.qr-question\s*\{[^}]*display:\s*contents/)
+        expect(css).toMatch(/\.qr-body\[data-svn\] > \.qr-question > \.qr-svn-commits\s*\{[^}]*flex:\s*0 1 auto/)
+        expect(css).toMatch(/\.qr-body\[data-svn\] > \*, \.qr-body\[data-svn\] > \.qr-question > \*\s*\{[^}]*flex-shrink:\s*0/)
+    })
+
+    it('gives the disabled Allow its reason on hover and to screen readers', async () => {
+        await render(<UserInputInlineCard variant="composer" input={svnRequest()} onResolve={vi.fn()} />)
+        expect(allow().closest('label')!.getAttribute('title')).toBe('Open every commit to enable Allow.')
+        expect(document.getElementById(allow().getAttribute('aria-describedby')!)!.textContent).toBe('Open every commit to enable Allow (0 of 3).')
+        for (const item of toggles()) await act(async () => { item.click() })
+        expect(allow().closest('label')!.hasAttribute('title')).toBe(false)
+        expect(allow().hasAttribute('aria-describedby')).toBe(false)
     })
 
     it('falls back to the text card when the structured data is missing', async () => {
