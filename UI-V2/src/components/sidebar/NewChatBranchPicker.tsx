@@ -3,8 +3,50 @@ import { LoaderCircle } from 'lucide-react'
 import { boundedRead, sendToCEF } from '../../ipc/cefBridge'
 import { sanitizeGitBaseBranch } from '../../store/cpp/sanitizers'
 import { useAppStore } from '../../store/useAppStore'
-import { chatWorktreeBranches, preferredStartingBranch, rankBranches } from '../../utils/branchRecency'
+import type { SvnBranchContext } from '../../store/cpp/types'
+import { chatWorktreeBranches, mostRecentlyUsedBranch, preferredStartingBranch, rankBranches } from '../../utils/branchRecency'
 import { Button, MenuSelect } from '../ui'
+
+/** SVN listing for a workspace: its layout's branches folder plus the main line, newest last-changed revision first. */
+interface SvnListing {
+  context: SvnBranchContext
+  branches: Array<{ name: string; path: string; current: boolean; revision: string }>
+  /** Why the working copy cannot switch (another chat uses it); its other branches are greyed with this reason. */
+  refusal: string
+  /** Set when no branches could be listed, in place of the list. */
+  note: string
+}
+
+export interface SvnStartingBranch { path: string; context: SvnBranchContext }
+
+function svnReadablePath(context: SvnBranchContext): string {
+  const relative = context.url === context.repository ? '' : context.url.startsWith(`${context.repository}/`) ? context.url.slice(context.repository.length + 1) : ''
+  try { return `^/${decodeURIComponent(relative)}` } catch { return `^/${relative}` }
+}
+
+function isSvnContext(value: unknown): value is SvnBranchContext {
+  if (!value || typeof value !== 'object') return false
+  const record = value as Record<string, unknown>
+  return ['directory', 'url', 'repository', 'uuid', 'revision', 'parent', 'repositoryRevision'].every((key) => typeof record[key] === 'string')
+}
+
+/** Lists the layout's branches for a new chat in the workspace; resolves to undefined when it is not an SVN working copy. */
+async function readSvnBranches(folderId: string): Promise<SvnListing | undefined> {
+  type Reply = { vcsType?: string; svnContext?: unknown; svnBranchLocations?: { branches?: unknown }; branches?: unknown; svnSwitchRefusal?: unknown }
+  const located = await boundedRead(sendToCEF<Reply>({ action: 'listChatBranches', payload: { folderId, vcsType: 'svn', svnParent: '' } }, false), 'Branches did not load in time.')
+  if (!located.ok || located.data?.vcsType !== 'svn' || !isSvnContext(located.data.svnContext)) return undefined
+  const parent = located.data.svnBranchLocations?.branches
+  const base: SvnListing = { context: located.data.svnContext, branches: [], refusal: typeof located.data.svnSwitchRefusal === 'string' ? located.data.svnSwitchRefusal : '', note: '' }
+  if (typeof parent !== 'string' || !parent) return { ...base, note: "Set this repository's branches folder in Settings, under SVN repository layouts, to list its branches." }
+  const listed = await boundedRead(sendToCEF<Reply>({ action: 'listChatBranches', payload: { folderId, vcsType: 'svn', svnParent: parent } }, false), 'Branches did not load in time.')
+  if (!listed.ok || !isSvnContext(listed.data?.svnContext) || !Array.isArray(listed.data?.branches)) return { ...base, note: listed.error || `The branches in ${parent} could not be listed.` }
+  const branches = listed.data.branches.flatMap((entry) => {
+    if (!entry || typeof entry !== 'object') return []
+    const { name, path, current, revision } = entry as Record<string, unknown>
+    return typeof name === 'string' && typeof path === 'string' && path.startsWith('^/') ? [{ name, path, current: current === true, revision: typeof revision === 'string' ? revision : '' }] : []
+  })
+  return { context: listed.data.svnContext, branches, refusal: typeof listed.data.svnSwitchRefusal === 'string' ? listed.data.svnSwitchRefusal : '', note: '' }
+}
 
 interface BranchContext {
   vcs: string
@@ -36,15 +78,26 @@ function branchContext(value: unknown): BranchContext | undefined {
 }
 
 /** Read-only choices; the native launch/send path owns validation and isolation. Mount per workspace. */
-export function NewChatBranchPicker({ folderId, defaultBranch, value, onChange, unavailableReason = '', disabled = false }: {
+export function NewChatBranchPicker({ folderId, defaultBranch, value, onChange, unavailableReason = '', disabled = false, svnAvailable = false, svnValue, onSvnChange }: {
   folderId: string
   defaultBranch: string
   value: string | undefined
   onChange: (branch: string | undefined) => void
+  /** Why a Git starting branch cannot be chosen here; an SVN working copy is still listed when `svnAvailable`. */
   unavailableReason?: string
   disabled?: boolean
+  /** SVN is on and the workspace was chosen explicitly, so an SVN working copy's branches can be offered. */
+  svnAvailable?: boolean
+  /** Chosen SVN branch path; undefined keeps the working copy where it is. */
+  svnValue?: string
+  onSvnChange?: (choice: SvnStartingBranch | undefined) => void
 }) {
   const [context, setContext] = useState<BranchContext>()
+  const [svn, setSvn] = useState<SvnListing>()
+  // Which preference picked the branch shown as preselected, for its helper line.
+  const [autoReason, setAutoReason] = useState<'recent' | 'ahead'>('ahead')
+  // While the SVN list is open its header carries the refusal, so the line under the field is hidden from screen readers.
+  const [svnListOpen, setSvnListOpen] = useState(false)
   const [loading, setLoading] = useState(false)
   const [settled, setSettled] = useState(false)
   const [attempt, setAttempt] = useState(0)
@@ -56,11 +109,24 @@ export function NewChatBranchPicker({ folderId, defaultBranch, value, onChange, 
   const busyRetried = useRef(false)
 
   useEffect(() => {
-    if (unavailableReason) { setLoading(false); return }
+    if (unavailableReason && !svnAvailable) { setLoading(false); return }
     let cancelled = false
     let busyRetry: ReturnType<typeof setTimeout> | undefined
     setLoading(true)
     setSettled(false)
+    const finishSvn = (listing: SvnListing | undefined) => {
+      if (cancelled) return
+      // A refresh that cannot list keeps the list already shown.
+      setSvn((previous) => listing ?? previous)
+      if (listing && listing.branches.length > 0) setListed(true)
+      setSettled(true)
+      setLoading(false)
+    }
+    if (unavailableReason) {
+      // Git cannot offer a base here (remote, or Git or worktrees off), but an SVN working copy can still be listed.
+      void readSvnBranches(folderId).then(finishSvn, () => finishSvn(undefined))
+      return () => { cancelled = true }
+    }
     // An unreadable branch list is an expected state, so it is not logged as an error.
     // A silent bridge must not hold the picker busy; a timeout keeps any list already shown.
     void boundedRead(sendToCEF({ action: 'getWorkspaceVcsContext', payload: { folderId } }, false), 'Branches did not load in time.').then((response) => {
@@ -73,11 +139,20 @@ export function NewChatBranchPicker({ folderId, defaultBranch, value, onChange, 
       }
       busyRetried.current = false
       const next = response.ok ? branchContext(response.data) : undefined
+      if (next?.vcs === 'svn' && svnAvailable) {
+        setContext(next)
+        void readSvnBranches(folderId).then(finishSvn, () => finishSvn(undefined))
+        return
+      }
       if (next?.vcs === 'git' && !next.detached) {
         // Native lists newest commit first; other chats' worktree branches trail and are never preferred.
-        const worktrees = chatWorktreeBranches(useAppStore.getState().sessions, folderId)
+        const { sessions } = useAppStore.getState()
+        const worktrees = chatWorktreeBranches(sessions, folderId)
         next.localBranches = rankBranches(next.localBranches, worktrees)
-        next.preferred = preferredStartingBranch(next.localBranches, worktrees, defaultBranch, next.currentBranch)
+        // The branch this workspace's newest chat started from wins over the furthest-ahead one while it still exists.
+        const recent = mostRecentlyUsedBranch(sessions, folderId, next.localBranches, worktrees)
+        next.preferred = preferredStartingBranch(next.localBranches, worktrees, defaultBranch, next.currentBranch, recent)
+        setAutoReason(recent && next.preferred === recent ? 'recent' : 'ahead')
       }
       // Branch choice is optional: an unreadable result keeps any list already shown and otherwise stays quiet.
       setContext((previous) => next ?? previous)
@@ -90,7 +165,7 @@ export function NewChatBranchPicker({ folderId, defaultBranch, value, onChange, 
       setLoading(false)
     })
     return () => { cancelled = true; clearTimeout(busyRetry) }
-  }, [folderId, unavailableReason, attempt, defaultBranch])
+  }, [folderId, unavailableReason, attempt, defaultBranch, svnAvailable])
 
   const ready = !unavailableReason && !loading && context?.vcs === 'git' && !context.detached
   const attachedContext = context?.vcs === 'git' && !context.detached ? context : undefined
@@ -129,8 +204,72 @@ export function NewChatBranchPicker({ folderId, defaultBranch, value, onChange, 
     if (disabled || loading || unavailableReason || value === undefined || (!context && !settled)) return
     if (!ready || (value !== '' && !attachedContext?.localBranches.some((branch) => branch.name === value))) onChange(undefined)
   }, [disabled, loading, unavailableReason, value, context, settled, ready, attachedContext, onChange])
-  const message = unavailableReason || (loading ? 'Loading branches…' : context?.vcs === 'svn'
-    ? 'SVN workspaces do not support Git branch selection.'
+  // While creation is in progress the submitted SVN choice stands; a refreshed list that lost it clears it.
+  useEffect(() => {
+    if (disabled || loading || !svn || svnValue === undefined) return
+    if (!svn.branches.some((branch) => branch.path === svnValue && !branch.current) || svn.refusal) onSvnChange?.(undefined)
+  }, [disabled, loading, svn, svnValue, onSvnChange])
+
+  if (svn && svnAvailable) {
+    const currentPath = svnReadablePath(svn.context)
+    const svnOptions = [
+      { value: 'default', label: `Keep current (${currentPath})`, description: 'Most recently used', badge: svn.branches.find((branch) => branch.current)?.revision ? `r${svn.branches.find((branch) => branch.current)!.revision}` : undefined },
+      // The refusal is shown once, in the line under the picker that also describes it; rows carry only their revision.
+      ...svn.branches.filter((branch) => !branch.current).map((branch) => ({
+        value: `svn:${branch.path}`,
+        label: branch.name,
+        badge: branch.revision ? `r${branch.revision}` : undefined,
+        disabled: Boolean(svn.refusal),
+      })),
+    ]
+    const svnSelected = svnValue === undefined ? 'default' : `svn:${svnValue}`
+    const svnMessage = loading ? 'Loading branches…' : svn.note || svn.refusal || (svn.branches.length
+      ? 'Newest changes first. Choosing another branch switches this working copy (svn switch) when the chat is created.'
+      : 'No branches are listed for this working copy.')
+    return (
+      <div className="space-y-1.5" aria-busy={loading || undefined}>
+        <label htmlFor={`${id}-select`} className="block text-xs font-medium" style={{ color: 'var(--text-2)' }}>Starting branch</label>
+        <MenuSelect
+          id={`${id}-select`}
+          describedBy={svnListOpen && svn.refusal ? undefined : `${id}-message`}
+          label="Starting branch"
+          matchTriggerWidth
+          onOpenChange={setSvnListOpen}
+          listMaxHeight={176}
+          fitWithinDialog
+          listHeader={svn.refusal || undefined}
+          disabled={disabled || loading || svn.branches.length === 0}
+          value={svnSelected}
+          options={svnOptions}
+          onChange={(next) => {
+            const branch = svn.branches.find((entry) => `svn:${entry.path}` === next)
+            onSvnChange?.(branch ? { path: branch.path, context: svn.context } : undefined)
+          }}
+        />
+        <div id={`${id}-message`} className="text-xs" aria-hidden={svnListOpen && svn.refusal ? true : undefined}>
+          <p role="status" className="flex items-center gap-1.5" style={{ color: 'var(--text-3)' }}>
+            {loading && <LoaderCircle size={12} aria-hidden className="animate-spin motion-reduce:animate-none" />}
+            {svnMessage}
+          </p>
+        </div>
+        {listed && (
+          <Button
+            variant="secondary"
+            size="sm"
+            disabled={disabled}
+            aria-disabled={loading || undefined}
+            aria-busy={loading || undefined}
+            onClick={() => { if (!disabled && !loading) setAttempt((previous) => previous + 1) }}
+          >
+            {loading && attempt > 0 ? 'Refreshing branches…' : 'Refresh branches'}
+          </Button>
+        )}
+      </div>
+    )
+  }
+
+  const message = (loading ? 'Loading branches…' : unavailableReason) || (context?.vcs === 'svn'
+    ? svnAvailable ? "SVN branches could not be listed; the chat starts on the working copy's current branch." : 'Enable SVN in Version Control settings to choose an SVN branch.'
     : context?.vcs === '' ? 'This workspace has no enabled Git repository.'
     : attachedContext ? "The chat's isolated worktree starts from the chosen branch."
     : 'This chat starts from the default or current branch.')
@@ -157,10 +296,10 @@ export function NewChatBranchPicker({ folderId, defaultBranch, value, onChange, 
           {message}
         </p>
         {!loading && ready && value !== undefined && value === autoPicked && (
-          <p style={{ color: 'var(--text-3)' }}>Preselected: furthest ahead (newest commit).</p>
+          <p style={{ color: 'var(--text-3)' }}>{autoReason === 'recent' ? 'Preselected: most recently used in this workspace.' : 'Preselected: furthest ahead (newest commit).'}</p>
         )}
       </div>
-      {!unavailableReason && listed && (
+      {!unavailableReason && listed && context?.vcs === 'git' && (
         <Button
           variant="secondary"
           size="sm"

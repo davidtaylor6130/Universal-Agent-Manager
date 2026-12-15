@@ -51,6 +51,9 @@ namespace uam
 		VcsType active_vcs_type = VcsType::Git;
 		std::string workspace_directory;
 		std::string branch_or_revision;
+		/// SVN, context-only reads: the working copy's repository-relative URL (`^/branches/x`), which the sidebar shows as
+		/// the chat's branch. Empty when svn could not say.
+		std::string svn_location;
 		std::vector<VcsChangedFile> changed_files;
 		bool line_stats_ready = true;
 		std::string warning;
@@ -164,6 +167,22 @@ namespace uam
 		/// Merge tracking could not be read; `behind_revisions` is every origin revision since the copy.
 		bool behind_from_log = false;
 		VcsHistoryPage page;
+	};
+
+	/// <summary>One "open in" action for the commit panel: `browser` opens `url`, the repository's web page; `reveal` shows the
+	/// workspace folder in the file manager. A non-empty `disabled_reason` keeps the action visible but unavailable.</summary>
+	struct VcsOpenInAction
+	{
+		std::string id;
+		std::string label;
+		std::string url;
+		std::string disabled_reason;
+	};
+
+	struct VcsOpenInReply
+	{
+		std::string error;
+		std::vector<VcsOpenInAction> actions;
 	};
 
 	struct VcsUpdateResult
@@ -294,6 +313,8 @@ namespace uam
 		VcsMergeResult RunMerge(const AppState& app, const ChatSession& chat, VcsType type, const VcsMergeRequest& request, std::stop_token stop = {}) const;
 		/// <summary>Compares the workspace's branch or tag with the path it was copied from; see VcsOriginRequest.</summary>
 		VcsOriginReply Origin(const AppState& app, const ChatSession& chat, VcsType type, const VcsOriginRequest& request, std::stop_token stop = {}) const;
+		/// <summary>The system's "open in" actions for the chat's workspace; reads the repository address, so call it on a worker.</summary>
+		VcsOpenInReply OpenIn(const AppState& app, const ChatSession& chat, VcsType type, std::stop_token stop = {}) const;
 		VcsCommitMessageSuggestion GenerateMessage(const AppState& app, const ChatSession& chat, VcsType type, const std::vector<std::string>& files) const;
 		static std::string BuildCommitMessagePromptForTests(const VcsCommitStatus& status, const std::vector<std::string>& selected_files);
 		static VcsCommitMessageSuggestion ParseWorkerOutputForTests(const std::string& output, std::string_view worker_provider_id = {});

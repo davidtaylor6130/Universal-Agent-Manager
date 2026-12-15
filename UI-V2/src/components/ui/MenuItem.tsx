@@ -55,7 +55,7 @@ export const MenuItem = forwardRef<HTMLButtonElement, MenuItemProps>(function Me
       disabled={nativeDisabled ? disabled : undefined}
       aria-describedby={disabled && disabledReason ? reasonId : describedBy}
       title={disabled && disabledReason ? disabledReason : title}
-      className={cx('uam-menu-item', danger && 'uam-menu-item--danger', isChecked && 'is-selected', className)}
+      className={cx('uam-menu-item', danger && 'uam-menu-item--danger', isChecked && 'is-selected', disabled && disabledReason && 'has-reason', className)}
       onClick={(event) => {
         if (disabled) return
         onClick?.(event)

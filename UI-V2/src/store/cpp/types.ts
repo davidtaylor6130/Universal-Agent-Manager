@@ -85,8 +85,21 @@ export interface NewChatWorktreeContext {
   expectedExecutionHostId: string
 }
 
+/** The SVN working copy as a branch listing read it; native switching refuses it once anything has changed. */
+export interface SvnBranchContext {
+  directory: string
+  url: string
+  repository: string
+  uuid: string
+  revision: string
+  parent: string
+  repositoryRevision: string
+}
+
 export interface CreateSessionOptions extends Partial<NewChatWorktreeContext> {
   gitBaseBranch?: string
+  /** SVN starting branch: the new chat's working copy is switched to `path` (from that listing) right after creation. */
+  svnBranch?: { path: string; context: SvnBranchContext }
 }
 
 export interface CppChat {
@@ -1053,6 +1066,8 @@ export interface VcsCommitStatus {
   activeVcsType: VcsType
   workspaceDirectory: string
   branchOrRevision: string
+  /** SVN context reads: the working copy's repository-relative URL (`^/branches/x`). */
+  svnLocation?: string
   changedFiles: VcsChangedFile[]
   lineStatsReady: boolean
   /** The chat comparison has no usable baseline, so Retry cannot help. */
@@ -1136,6 +1151,15 @@ export type VcsOriginView = 'summary' | 'ahead' | 'behind'
 
 export interface VcsOriginReply extends VcsOriginSummary {
   page: VcsHistoryPage
+}
+
+/** One commit panel "open in" action: `browser` opens `url` (the repository's web page), `reveal` shows the workspace folder. */
+export interface VcsOpenInAction {
+  id: 'browser' | 'reveal'
+  label: string
+  url: string
+  /** Non-empty: shown but unavailable, for this reason. */
+  disabledReason: string
 }
 
 export interface VcsUpdateResult {

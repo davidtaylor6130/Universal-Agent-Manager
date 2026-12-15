@@ -2,7 +2,7 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useAppStore } from '../../store/useAppStore'
-import { VcsCommitPanel, svnMergedRange } from './VcsCommitPanel'
+import { VcsCommitPanel, splitUrlForDisplay, svnMergedRange } from './VcsCommitPanel'
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
@@ -183,6 +183,125 @@ describe('commit panel layout', () => {
       expect(output.open).toBe(false)
       expect(output.querySelector('pre')!.textContent).toBe('[main abc123] Summary')
     } finally { act(() => useAppStore.setState({ commitVcsChanges: original })) }
+  })
+})
+
+describe('open in actions', () => {
+  function withStatus(capabilities: string[] | undefined) {
+    useAppStore.setState({
+      getVcsCommitStatus: vi.fn(async () => ({
+        available: true, vcsTypes: ['git'], activeVcsType: 'git', workspaceDirectory: '/tmp/a', branchOrRevision: 'main',
+        changedFiles: [], lineStatsReady: true, warning: '', error: '', capabilities,
+      })),
+    } as Partial<ReturnType<typeof useAppStore.getState>>)
+  }
+  const trigger = () => host.querySelector<HTMLButtonElement>('[aria-label="Open in"]')
+  const items = () => Array.from(document.querySelectorAll<HTMLButtonElement>('[role="menu"][aria-label="Open in"] [role="menuitem"]'))
+
+  it('shows the actions the system declares and opens each through its existing route', async () => {
+    withStatus(['status', 'diff', 'commit', 'openIn'])
+    const getVcsOpenIn = vi.fn(async () => [
+      { id: 'browser' as const, label: 'Open remote in browser', url: 'https://github.com/owner/repo', disabledReason: '' },
+      { id: 'reveal' as const, label: 'Reveal folder', url: '', disabledReason: '' },
+    ])
+    const openSessionWorkspace = vi.fn(async () => true)
+    const open = vi.spyOn(window, 'open').mockImplementation(() => null)
+    useAppStore.setState({ getVcsOpenIn, openSessionWorkspace })
+    try {
+      await act(async () => root.render(<VcsCommitPanel />))
+      await act(async () => trigger()!.click())
+      expect(getVcsOpenIn).toHaveBeenCalledWith('chat-a', 'git')
+      expect(items().map((item) => item.getAttribute('aria-label'))).toEqual(['Open remote in browser', 'Reveal folder'])
+      await act(async () => items()[0].click())
+      expect(open).toHaveBeenCalledWith('https://github.com/owner/repo', '_blank', 'noopener')
+      await act(async () => trigger()!.click())
+      await act(async () => items()[1].click())
+      expect(openSessionWorkspace).toHaveBeenCalledWith('chat-a')
+    } finally {
+      open.mockRestore()
+    }
+  })
+
+  it('offers no Open in menu when the system does not declare it', async () => {
+    withStatus(['status', 'diff', 'commit'])
+    const getVcsOpenIn = vi.fn(async () => [])
+    useAppStore.setState({ getVcsOpenIn })
+    await act(async () => root.render(<VcsCommitPanel />))
+    expect(host.querySelector('[aria-label="Refresh VCS status"]')).not.toBeNull()
+    expect(trigger()).toBeNull()
+    expect(getVcsOpenIn).not.toHaveBeenCalled()
+  })
+
+  it('keeps Reveal folder visible but unavailable with its reason for an SSH chat', async () => {
+    withStatus(['status', 'openIn'])
+    const reason = 'Only a workspace on this computer can be revealed.'
+    const openSessionWorkspace = vi.fn(async () => false)
+    useAppStore.setState((state) => ({
+      sessions: state.sessions.map((session) => session.id === 'chat-a' ? { ...session, executionHostId: 'remote' } : session),
+      getVcsOpenIn: vi.fn(async () => [{ id: 'reveal' as const, label: 'Reveal folder', url: '', disabledReason: reason }]),
+      openSessionWorkspace,
+    }))
+    await act(async () => root.render(<VcsCommitPanel />))
+    await act(async () => trigger()!.click())
+    const [reveal] = items()
+    expect(items()).toHaveLength(1)
+    expect(reveal.getAttribute('aria-disabled')).toBe('true')
+    expect(reveal.title).toBe(reason)
+    await act(async () => reveal.click())
+    expect(openSessionWorkspace).not.toHaveBeenCalled()
+  })
+
+  it('keeps the branch or trunk as the tail that stays visible when the address is cut', () => {
+    expect(splitUrlForDisplay('https://github.com/owner/repo')).toEqual({ head: 'github.com/', tail: 'owner/repo' })
+    expect(splitUrlForDisplay('https://svn.example.org/repos/legacy-portal/trunk')).toEqual({ head: 'svn.example.org/repos/', tail: 'legacy-portal/trunk' })
+    expect(splitUrlForDisplay('https://svn.example.org:8443/repos/very-long-project-name/branches/feature-login-rework')).toEqual({ head: 'svn.example.org:8443/repos/very-long-project-name/', tail: 'branches/feature-login-rework' })
+    expect(splitUrlForDisplay(`https://host.example.org/a/${'x'.repeat(40)}`)).toEqual({ head: 'host.example.org/a/', tail: 'x'.repeat(40) })
+    expect(splitUrlForDisplay('https://host.example.org/')).toEqual({ head: 'host.example.org', tail: '' })
+  })
+
+  it('holds the trigger open, bounds the menu to the panel and shows the full address on hover', async () => {
+    withStatus(['openIn'])
+    const url = 'https://svn.example.org/repos/very-long-project-name/branches/feature-login-rework'
+    useAppStore.setState({ getVcsOpenIn: vi.fn(async () => [{ id: 'browser' as const, label: 'Open remote in browser', url, disabledReason: '' }]) })
+    await act(async () => root.render(<VcsCommitPanel />))
+    const rect = (left: number, right: number) => ({ left, right, width: right - left, top: 0, bottom: 20, height: 20, x: left, y: 0, toJSON: () => ({}) }) as DOMRect
+    const panelRect = vi.spyOn(host.querySelector('aside')!, 'getBoundingClientRect').mockReturnValue(rect(400, 640))
+    vi.spyOn(trigger()!, 'getBoundingClientRect').mockReturnValue(rect(560, 590))
+    expect(trigger()!.getAttribute('aria-expanded')).toBe('false')
+    await act(async () => trigger()!.click())
+    expect(trigger()!.getAttribute('aria-expanded')).toBe('true')
+    expect(trigger()!.getAttribute('aria-haspopup')).toBe('menu')
+    const menu = document.querySelector<HTMLElement>('[role="menu"][aria-label="Open in"]')!
+    // 590 - 400 - 8: only the panel's width to the button's left.
+    expect(menu.style.maxWidth).toBe('182px')
+    const shown = items()[0].querySelector<HTMLElement>('[title]')!
+    expect(shown.title).toBe(url)
+    // Only the head may give way; the branch tail never shrinks and wraps (to a second line, then within itself) instead of being cut.
+    const [head, tail] = Array.from(shown.children) as HTMLElement[]
+    expect(head.textContent).toBe('svn.example.org/repos/very-long-project-name/')
+    expect(tail.textContent).toBe('branches/feature-login-rework')
+    expect(shown.className).toContain('flex-wrap')
+    expect(head.style.flex).toBe('1 1 8ch')
+    expect(head.style.maxWidth).toBe('max-content')
+    expect(tail.style.flex).toBe('0 0 auto')
+    expect(tail.style.maxWidth).toBe('100%')
+    expect(tail.style.whiteSpace).toBe('normal')
+    expect(tail.style.overflowWrap).toBe('anywhere')
+    expect(tail.className).not.toContain('truncate')
+
+    // A wide panel lets the menu grow to 420px, never further.
+    await act(async () => trigger()!.click())
+    panelRect.mockReturnValue(rect(0, 640))
+    await act(async () => trigger()!.click())
+    expect(document.querySelector<HTMLElement>('[role="menu"][aria-label="Open in"]')!.style.maxWidth).toBe('420px')
+  })
+
+  it('marks an unavailable action with its reason so the reason reads as secondary text', async () => {
+    withStatus(['openIn'])
+    useAppStore.setState({ getVcsOpenIn: vi.fn(async () => [{ id: 'reveal' as const, label: 'Reveal folder', url: '', disabledReason: 'Only a workspace on this computer can be revealed.' }]) })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await act(async () => trigger()!.click())
+    expect(items()[0].classList.contains('has-reason')).toBe(true)
   })
 })
 
