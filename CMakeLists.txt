@@ -1799,6 +1799,8 @@ if(UAM_BUILD_TESTS)
 
   # Provider files whose build flag is OFF are not in the shared objects, so core tests compile them.
   set(UAM_CORE_TEST_UNSHARED_PROVIDER_SOURCES
+    # In the shared objects only when UAM_ENABLE_VCS_ADAPTERS is ON; the REMOVE_ITEM below then drops it here.
+    src/app/vcs_adapter_registry.cpp
     src/app/copilot_agent_history_service.cpp
     src/app/opencode_native_activity_service.cpp
     src/common/provider/opencode/cli/opencode_terminal_activity.cpp
@@ -1953,7 +1955,6 @@ if(UAM_BUILD_TESTS)
     tests/vcs_provider_tests.cpp
     tests/vcs_settings_tests.cpp
     tests/vcs_adapter_registry_tests.cpp
-    src/app/vcs_adapter_registry.cpp
     tests/chat_snooze_tests.cpp
     tests/workspace_file_preview_tests.cpp
     tests/workspace_lease_tests.cpp
