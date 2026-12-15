@@ -12,7 +12,9 @@
 #include <nlohmann/json.hpp>
 
 #include <filesystem>
+#include <functional>
 #include <map>
+#include <optional>
 #include <thread>
 #include <utility>
 #include <mutex>
@@ -233,10 +235,12 @@ namespace
 	/// so a hung adapter delays only its own requests, and nothing waits for it when UAM quits (each request returns
 	/// at once once the provider is aborted at exit). One request runs at a time; a newer request of the same kind
 	/// replaces one still waiting, which is answered as replaced.
+	/// One request on a lane: run on the lane's thread, answered on the UI thread only while the handler still lives.
 	struct LaneJob
 	{
-		CefRefPtr<CefTask> run;
-		CefRefPtr<CefTask> replaced;
+		std::weak_ptr<void> lifetime;
+		CefRefPtr<CefMessageRouterBrowserSide::Callback> callback;
+		std::function<AsyncCefResult()> run;
 	};
 
 	struct Lane
@@ -245,10 +249,11 @@ namespace
 		std::map<std::string, LaneJob> waiting;
 	};
 
+	/// Both never destroyed: a lane thread may still be finishing its adapter's request while the process exits.
 	std::mutex& LanesMutex()
 	{
-		static std::mutex mutex;
-		return mutex;
+		static auto* mutex = new std::mutex();
+		return *mutex;
 	}
 
 	std::map<std::string, Lane>& Lanes()
@@ -257,34 +262,53 @@ namespace
 		return *lanes;
 	}
 
-	std::string LaneKey(const AdapterRequest& request)
+	/// Answers on the UI thread, unless the handler has gone (UAM is quitting and CEF may already be shut down).
+	void Answer(const LaneJob& job, AsyncCefResult result)
 	{
-		return request.adapter_id + '\n' + uam::paths::Utf8PathString(request.workspace);
+		if (job.lifetime.expired()) return;
+		(void)CefPostTask(TID_UI, new uam::query_handler_async::CefQueryCallbackTask(job.lifetime, job.callback, std::move(result)));
+	}
+
+	void RunJob(const LaneJob& job)
+	{
+		if (job.lifetime.expired()) return;
+		AsyncCefResult result;
+		try
+		{
+			result = job.run();
+		}
+		catch (const std::exception& ex)
+		{
+			result = AsyncFailure(500, ex.what());
+		}
+		catch (...)
+		{
+			result = AsyncFailure(500, "The request failed.");
+		}
+		Answer(job, std::move(result));
 	}
 
 	template <typename Worker>
 	void RunOnAdapterLane(std::weak_ptr<void> lifetime, CefRefPtr<CefMessageRouterBrowserSide::Callback> cb, const AdapterRequest& request, std::string kind, Worker worker)
 	{
-		LaneJob job;
-		job.run = new uam::query_handler_async::CefQueryWorkerTask(lifetime, cb, std::move(worker));
-		job.replaced = new uam::query_handler_async::CefQueryWorkerTask(lifetime, cb, [] { return AsyncFailure(409, "A newer request replaced this one."); });
-		const std::string key = LaneKey(request);
-		CefRefPtr<CefTask> replaced;
+		LaneJob job{lifetime, cb, std::move(worker)};
+		const std::string key = uam::vcs_adapter::AdapterKey(request.adapter_id, request.workspace);
+		std::optional<LaneJob> replaced;
 		bool start = false;
 		{
 			const std::lock_guard lock(LanesMutex());
 			Lane& lane = Lanes()[key];
-			if (const auto found = lane.waiting.find(kind); found != lane.waiting.end()) replaced = found->second.replaced;
-			lane.waiting[kind] = job;
+			if (const auto found = lane.waiting.find(kind); found != lane.waiting.end()) replaced = found->second;
+			lane.waiting[kind] = std::move(job);
 			start = !std::exchange(lane.running, true);
 		}
-		if (replaced) replaced->Execute(); // Posts its answer to the UI thread.
+		if (replaced) Answer(*replaced, AsyncFailure(409, "A newer request replaced this one."));
 		if (!start) return;
 		std::thread([key]
 		{
 			for (;;)
 			{
-				CefRefPtr<CefTask> next;
+				LaneJob next;
 				{
 					const std::lock_guard lock(LanesMutex());
 					Lane& lane = Lanes()[key];
@@ -293,10 +317,10 @@ namespace
 						lane.running = false;
 						return;
 					}
-					next = lane.waiting.begin()->second.run;
+					next = std::move(lane.waiting.begin()->second);
 					lane.waiting.erase(lane.waiting.begin());
 				}
-				next->Execute();
+				RunJob(next);
 			}
 		}).detach();
 	}
