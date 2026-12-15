@@ -124,6 +124,23 @@ describe('VCS adapter settings', () => {
     expect(allow.getAttribute('aria-describedby')).toContain(status.id)
   })
 
+  it('offers to turn an adapter back on where it was turned off after repeated stops', async () => {
+    registry = [adapter({ allowed: true, turnedOffWorkspaces: 1 })]
+    send.mockImplementation(async ({ action, payload }: { action: string; payload?: Record<string, unknown> }) => {
+      if (action === 'getVcsAdapters') return { ok: true, data: { adapters: registry } }
+      if (action === 'turnOnVcsAdapter') { registry = registry.map(item => item.id === payload?.id ? { ...item, turnedOffWorkspaces: 0 } : item); return { ok: true, data: { adapters: registry } } }
+      return { ok: false, error: 'unexpected' }
+    })
+    await render()
+    expect(document.body.querySelector('.uam-set-row__status')!.textContent).toBe('Turned off in one workspace after it stopped three times.')
+    await click(button('Turn back on'))
+    expect(send).toHaveBeenCalledWith({ action: 'turnOnVcsAdapter', payload: { id: 'adapter-1' } })
+    expect(button('Turn back on')).toBeUndefined()
+    // The pressed button is gone, so focus moves to the same row's Remove button rather than the page.
+    expect(document.activeElement?.getAttribute('aria-label')).toBe('Remove Folder')
+    expect(notice).toHaveBeenCalledWith('Folder is on again.', 'success')
+  })
+
   it('removes an adapter after confirmation', async () => {
     registry = [adapter({ allowed: true })]
     await render()

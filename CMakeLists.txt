@@ -473,7 +473,7 @@ if(UAM_ENABLE_RUNTIME_CUSTOM_ACP)
 endif()
 if(UAM_ENABLE_VCS_ADAPTERS)
   # Opt-in external VCS adapters (#522); core tests compile the registry themselves when this is off.
-  list(APPEND UAM_PROVIDER_SOURCES src/app/vcs_adapter_registry.cpp)
+  list(APPEND UAM_PROVIDER_SOURCES src/app/vcs_adapter_registry.cpp src/app/vcs_adapter_provider.cpp)
   list(APPEND UAM_FEATURE_APP_SOURCES src/cef/vcs_adapter_handlers.cpp)
 endif()
 
@@ -1800,8 +1800,9 @@ if(UAM_BUILD_TESTS)
 
   # Provider files whose build flag is OFF are not in the shared objects, so core tests compile them.
   set(UAM_CORE_TEST_UNSHARED_PROVIDER_SOURCES
-    # In the shared objects only when UAM_ENABLE_VCS_ADAPTERS is ON; the REMOVE_ITEM below then drops it here.
+    # In the shared objects only when UAM_ENABLE_VCS_ADAPTERS is ON; the REMOVE_ITEM below then drops them here.
     src/app/vcs_adapter_registry.cpp
+    src/app/vcs_adapter_provider.cpp
     src/app/copilot_agent_history_service.cpp
     src/app/opencode_native_activity_service.cpp
     src/common/provider/opencode/cli/opencode_terminal_activity.cpp
@@ -1957,6 +1958,7 @@ if(UAM_BUILD_TESTS)
     tests/vcs_provider_tests.cpp
     tests/vcs_settings_tests.cpp
     tests/vcs_adapter_registry_tests.cpp
+    tests/vcs_adapter_provider_tests.cpp
     tests/chat_snooze_tests.cpp
     tests/workspace_file_preview_tests.cpp
     tests/workspace_lease_tests.cpp
@@ -2119,6 +2121,10 @@ if(UAM_BUILD_TESTS)
   # Source scans in this file must not depend on the test working directory.
   set_source_files_properties(tests/background_thread_priority_tests.cpp PROPERTIES
     COMPILE_DEFINITIONS "UAM_TEST_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
+  # The adapter tests start the sample and faulty adapters with the Python that runs the conformance self-test.
+  file(TO_CMAKE_PATH "${Python3_EXECUTABLE}" _uam_test_python)
+  set_source_files_properties(tests/vcs_adapter_provider_tests.cpp PROPERTIES
+    COMPILE_DEFINITIONS "UAM_TEST_PYTHON=\"${_uam_test_python}\";UAM_TEST_ADAPTER_DIR=\"${CMAKE_SOURCE_DIR}/tools/vcs-adapter\";UAM_VCS_ADAPTER_TEST_HOOKS=1")
   target_compile_definitions(uam_core_tests PRIVATE
   ${UAM_FEATURE_DEFINITIONS}
     NOMINMAX

@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useState, type ReactNode } from 'react'
+import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react'
 import { Plus, Puzzle, TriangleAlert, X } from 'lucide-react'
 import { Button, ConfirmDialog, IconButton, Reveal, Tooltip } from '../ui'
 import { sendToCEF } from '../../ipc/cefBridge'
@@ -20,6 +20,8 @@ export interface VcsAdapterView {
   allowed: boolean
   /** One plain line why the adapter cannot run, or empty. */
   problem: string
+  /** Workspaces where it stopped three times within ten minutes and stays off until turned back on here. */
+  turnedOffWorkspaces?: number
 }
 
 interface RegistryView { adapters: VcsAdapterView[] }
@@ -55,6 +57,14 @@ export function VcsAdapterSettings() {
   const [reviewing, setReviewing] = useState<VcsAdapterView | null>(null)
   const [removing, setRemoving] = useState<VcsAdapterView | null>(null)
   const [busy, setBusy] = useState(false)
+  // Each row's Remove button, so focus has somewhere to go when a row's own button (Turn back on) disappears.
+  const removeButtons = useRef(new Map<string, HTMLButtonElement>())
+  const [focusRemoveOf, setFocusRemoveOf] = useState('')
+  useEffect(() => {
+    if (!focusRemoveOf) return
+    removeButtons.current.get(focusRemoveOf)?.focus()
+    setFocusRemoveOf('')
+  }, [focusRemoveOf, adapters])
   const [error, setError] = useState('')
 
   useEffect(() => {
@@ -103,6 +113,12 @@ export function VcsAdapterSettings() {
       }
     }
   }
+  const turnOn = async (adapter: VcsAdapterView) => {
+    if (busy) return
+    const done = await run('turnOnVcsAdapter', { id: adapter.id }, `${adapter.name} is on again.`)
+    if (done) setFocusRemoveOf(adapter.id)
+    if (!done) reportAppFailure(`${adapter.name} could not be turned back on.`, 'Try again from Settings.')
+  }
   const remove = async () => {
     if (removing && await run('removeVcsAdapter', { id: removing.id }, `${removing.name} removed.`)) setRemoving(null)
   }
@@ -114,7 +130,9 @@ export function VcsAdapterSettings() {
         {adapters.map((adapter) => (
           <SettingRow key={adapter.id} icon={<Puzzle size={15} aria-hidden />} title={adapter.name}
             description="Local workspaces only. Read-only."
-            status={adapter.problem ? <span className="inline-flex items-center gap-1.5"><TriangleAlert size={13} aria-hidden style={{ color: 'var(--warning)', flexShrink: 0 }} />{adapter.problem}</span> : undefined}
+            status={adapter.problem || adapter.turnedOffWorkspaces
+              ? <span className="inline-flex items-center gap-1.5"><TriangleAlert size={13} aria-hidden style={{ color: 'var(--warning)', flexShrink: 0 }} />{adapter.problem || `Turned off in ${adapter.turnedOffWorkspaces === 1 ? 'one workspace' : `${adapter.turnedOffWorkspaces} workspaces`} after it stopped three times.`}</span>
+              : undefined}
             control={<div className="flex items-center gap-2">
               {adapter.allowed
                 ? <StatusMark tone="success" label="Allowed" />
@@ -122,7 +140,9 @@ export function VcsAdapterSettings() {
                   ? <Button size="sm" variant="secondary" onClick={() => { setError(''); setReviewing(adapter) }}>Review and allow</Button>
                   // The reason it cannot be allowed is the row's warning line, which the row also links to the button.
                   : <Tooltip label={adapter.problem || 'This adapter cannot be checked yet.'}><span className="inline-flex"><Button size="sm" variant="secondary" disabled>Review and allow</Button></span></Tooltip>}
-              <IconButton size="sm" icon={<X size={14} />} label={`Remove ${adapter.name}`} onClick={() => { setError(''); setRemoving(adapter) }} />
+              {adapter.turnedOffWorkspaces ? <Button size="sm" variant="secondary" disabled={busy} onClick={() => { void turnOn(adapter) }}>Turn back on</Button> : null}
+              <IconButton ref={(element) => { if (element) removeButtons.current.set(adapter.id, element); else removeButtons.current.delete(adapter.id) }}
+                size="sm" icon={<X size={14} />} label={`Remove ${adapter.name}`} onClick={() => { setError(''); setRemoving(adapter) }} />
             </div>} />
         ))}
       </SettingsSection>

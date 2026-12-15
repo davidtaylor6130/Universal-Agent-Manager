@@ -1,5 +1,8 @@
 #include "common/config/build_features.h"
 #include "cef/uam_query_handler.h"
+#if UAM_ENABLE_VCS_ADAPTERS
+#include "app/vcs_adapter_provider.h"
+#endif
 #include "app/timer_service.h"
 #include "cef/uam_bridge_request.h"
 #include "cef/pending_operation_gate.h"
@@ -188,6 +191,10 @@ CefRefPtr<CefTaskRunner> UamQueryHandler::SlowQueryRunner(const ChatSession& cha
 UamQueryHandler::~UamQueryHandler()
 {
 	m_asyncLifetime.reset();
+#if UAM_ENABLE_VCS_ADAPTERS
+	// Before CEF shuts down: every adapter request in flight returns at once, and its lane posts no answer.
+	uam::vcs_adapter::AbortAll();
+#endif
 	// Before the slow-query threads are joined: a large attachment copy stops instead of holding up exit.
 	uam::attachment_payload::ShuttingDown().store(true);
 	for (const std::pair<const std::string, std::shared_ptr<std::stop_source>>& request : m_titleRequests) request.second->request_stop();
@@ -440,6 +447,8 @@ bool UamQueryHandler::DispatchAction(std::string_view action, CefRefPtr<CefBrows
 		{"addVcsAdapter", &UamQueryHandler::HandleAddVcsAdapter},
 		{"approveVcsAdapter", &UamQueryHandler::HandleApproveVcsAdapter},
 		{"removeVcsAdapter", &UamQueryHandler::HandleRemoveVcsAdapter},
+		{"turnOnVcsAdapter", &UamQueryHandler::HandleTurnOnVcsAdapter},
+		{"runVcsAdapterAction", &UamQueryHandler::HandleRunVcsAdapterAction},
 #endif
 		{"setUamAgentPreferences", &UamQueryHandler::HandleSetUamAgentPreferences},
 		{"setSidebarSettings", &UamQueryHandler::HandleSetSidebarSettings},

@@ -75,6 +75,7 @@ import type {
   HostAdmissionUsage,
   PullRequestWatch,
   VcsCommitResult,
+  VcsAdapterChoice,
   VcsCommitStatus,
   VcsHistoryPage,
   VcsOriginReply,
@@ -92,7 +93,7 @@ import {
   SUPPORTED_CLI_PROVIDER_IDS,
   providerCapabilities,
 } from '../../utils/providerMetadata'
-import { CUSTOM_ACP_ENABLED, SSH_ENABLED } from '../../config/buildFeatures'
+import { CUSTOM_ACP_ENABLED, SSH_ENABLED, VCS_ADAPTERS_ENABLED } from '../../config/buildFeatures'
 
 // ---------------------------------------------------------------------------
 // Memory settings constants (re-exported so useAppStore.ts and slices can use them)
@@ -1573,9 +1574,22 @@ export function sanitizeVcsCommitStatus(value: unknown): VcsCommitStatus | null 
     detachedHead: value.detachedHead === true,
     capabilities: Array.isArray(value.capabilities) ? value.capabilities.filter((capability): capability is string => typeof capability === 'string') : [],
     localSnapshot: sanitizeVcsLocalSnapshot(value.localSnapshot),
+    ...(VCS_ADAPTERS_ENABLED ? sanitizeVcsAdapterFields(value) : {}),
     warning: stringOr(value.warning),
     error: stringOr(value.error),
   }
+}
+
+function sanitizeVcsAdapterChoice(value: unknown): VcsAdapterChoice | null {
+  return isRecord(value) && typeof value.id === 'string' && value.id && typeof value.name === 'string' && value.name ? { id: value.id, name: value.name } : null
+}
+
+/** The opt-in external systems: only present when the reply carries them, so Git and SVN statuses keep their shape. */
+function sanitizeVcsAdapterFields(value: Record<string, unknown>): Pick<VcsCommitStatus, 'adapters' | 'adapter' | 'notices'> {
+  const adapters = Array.isArray(value.adapters) ? value.adapters.map(sanitizeVcsAdapterChoice).filter((choice): choice is VcsAdapterChoice => choice !== null) : []
+  const adapter = sanitizeVcsAdapterChoice(value.adapter)
+  const notices = Array.isArray(value.notices) ? value.notices.filter((line): line is string => typeof line === 'string' && line.length > 0) : []
+  return { ...(adapters.length ? { adapters } : {}), ...(adapter ? { adapter } : {}), ...(notices.length ? { notices } : {}) }
 }
 
 function sanitizeVcsLocalSnapshot(value: unknown): VcsCommitStatus['localSnapshot'] {
