@@ -345,8 +345,8 @@ private struct MarkdownTable: View
                 tableRow(headers, header: true)
                 ForEach(Array(rows.enumerated()), id: \.offset) { _, cells in tableRow(cells, header: false) }
             }.fixedSize(horizontal: true, vertical: false)
-        }.background(UAMTheme.surface).clipShape(.rect(cornerRadius: 10))
-            .overlay { RoundedRectangle(cornerRadius: 10).stroke(.quaternary) }
+        }.background(UAMTheme.surface).clipShape(.rect(cornerRadius: UAMTheme.Radius.md))
+            .overlay { RoundedRectangle(cornerRadius: UAMTheme.Radius.md).strokeBorder(UAMTheme.line) }
             .frame(maxWidth: .infinity, alignment: .leading)
     }
 
@@ -378,7 +378,6 @@ private struct MarkdownCodeBlock: View
     let language: String
     let source: String
     @State private var copied = false
-    @ScaledMetric(relativeTo: .subheadline) private var codeSize: CGFloat = 14
 
     var body: some View
     {
@@ -386,8 +385,8 @@ private struct MarkdownCodeBlock: View
         {
             HStack
             {
-                Text(language.isEmpty ? "code" : language)
-                    .font(.caption.monospaced())
+                Text((language.isEmpty ? "code" : language).uppercased())
+                    .font(.uamMono(11.5, weight: .semibold, relativeTo: .caption2)).tracking(1.4)
                     .foregroundStyle(Color.secondary)
                     .textSelection(.enabled)
                 Spacer()
@@ -402,24 +401,24 @@ private struct MarkdownCodeBlock: View
                     }
                 } label:
                 {
-                    Label(copied ? "Copied" : "Copy",
-                          systemImage: copied ? "checkmark" : "doc.on.doc")
-                        .font(.caption.weight(copied ? .semibold : .medium))
-                        .foregroundStyle(copied ? Color.green : UAMTheme.accent)
+                    // Icon only; the tick confirms the copy.
+                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 15, weight: copied ? .semibold : .regular))
+                        .foregroundStyle(copied ? UAMTheme.green : Color.secondary)
+                        .frame(width: 44, height: 44).contentShape(.rect(cornerRadius: UAMTheme.Radius.xs))
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(copied ? "Code copied" : "Copy code")
             }
-            .padding(.horizontal, 12)
-            .padding(.top, 7)
-            .padding(.bottom, 5)
+            .padding(.leading, 12)
+            .padding(.trailing, 2)
 
-            Divider()
+            Rectangle().fill(UAMTheme.line).frame(height: 0.5)
             MarkdownHorizontalScroll(identifier: "markdownCodeScroll", label: "Code block")
             {
                 Text(source)
                     .accessibilityIdentifier("markdownCodeContent")
-                    .font(.system(size: codeSize, design: .monospaced))
+                    .font(.uamMono(13.5, relativeTo: .subheadline))
                     .lineSpacing(3)
                     .textSelection(.enabled)
                     .foregroundStyle(Color.primary)
@@ -428,6 +427,7 @@ private struct MarkdownCodeBlock: View
             }
         }
         .background(UAMTheme.surface)
-        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .clipShape(RoundedRectangle(cornerRadius: UAMTheme.Radius.md))
+        .overlay { RoundedRectangle(cornerRadius: UAMTheme.Radius.md).strokeBorder(UAMTheme.line) }
     }
 }

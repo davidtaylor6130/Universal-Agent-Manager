@@ -23,6 +23,14 @@ struct ComposerView: View
     var onModels: () -> Void
     var onDraftChanged: () -> Void
     var onError: (String) -> Void
+    /// Provider shown by the default model button and named by the placeholder ("Message Codex").
+    var providerID = ""
+    /// Mono context tab above the box, normally the chat's branch.
+    var contextLabel = ""
+    /// The mode word before the field (the chat's UAM agent), when available.
+    var modeWord: AnyView? = nil
+    /// Icon-only toolbar controls after attach; the default is a model button that calls onModels.
+    var controls: AnyView? = nil
     @State private var focused = false
     @State private var filesOpen = false
     @State private var photosOpen = false
@@ -40,62 +48,68 @@ struct ComposerView: View
 
     private var expanded: Bool { speech.isActive || forceExpanded || focused || !draft.text.isEmpty || !draft.attachments.isEmpty }
     private var canSend: Bool { !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !draft.attachments.isEmpty }
+    private var radius: CGFloat { UAMTheme.Radius.xl }
 
+    // The UAM composer: one rounded box with a mono context tab, a field row (mode word + message)
+    // and a toolbar of icon-only square buttons whose details live in menus.
     var body: some View
     {
-        VStack(alignment: .leading, spacing: expanded ? 12 : 0)
+        VStack(alignment: .leading, spacing: 0)
         {
-            if !draft.attachments.isEmpty
+            if !contextLabel.isEmpty
             {
-                attachmentStrip
-                if let attachmentNotice
-                { Text(attachmentNotice).font(.caption).foregroundStyle(.secondary).padding(.horizontal, 8) }
-            }
-            if expanded
-            {
-                editor.padding(.horizontal, 4).padding(.top, 3)
-                if let activeTurn, canSend { activeTurnRow(activeTurn) }
-                HStack(spacing: 10)
+                HStack(spacing: 6)
                 {
-                    attachmentButton
-                    Spacer(minLength: 0)
-                    Button(action: onModels)
+                    BranchGlyph(size: 13)
+                    Text(contextLabel).font(.uamMono(12.5, relativeTo: .caption)).lineLimit(1).truncationMode(.middle)
+                }.foregroundStyle(.secondary).padding(.horizontal, 10).frame(height: 28)
+                    .glassEffect(.regular, in: UnevenRoundedRectangle(topLeadingRadius: UAMTheme.Radius.sm, topTrailingRadius: UAMTheme.Radius.sm))
+                    .padding(.leading, 12).padding(.trailing, 60)
+                    .accessibilityElement(children: .combine).accessibilityLabel("Branch \(contextLabel)")
+            }
+            VStack(alignment: .leading, spacing: 0)
+            {
+                if !draft.attachments.isEmpty
+                {
+                    attachmentStrip.padding(.horizontal, 10).padding(.top, 10)
+                    if let attachmentNotice
+                    { Text(attachmentNotice).font(.caption).foregroundStyle(.secondary).padding(.horizontal, 14).padding(.top, 6) }
+                }
+                HStack(alignment: .top, spacing: 10)
+                {
+                    if let modeWord { modeWord.frame(height: 44) }
+                    editor.padding(.vertical, 9)
+                }.padding(.horizontal, 14).padding(.vertical, 3)
+                if let activeTurn, canSend { activeTurnRow(activeTurn).padding(.horizontal, 6) }
+                if importing { ProgressView("Adding attachment…").font(.caption).padding(.horizontal, 14).padding(.bottom, 6) }
+                if speech.isActive
+                {
+                    HStack(spacing: 8)
                     {
-                        HStack(spacing: 5)
-                        {
-                            Text(modelName.isEmpty ? "Choose model" : shortModelName(modelName)).lineLimit(1)
-                            Image(systemName: "chevron.down").font(.caption2)
-                        }.font(.subheadline).foregroundStyle(.primary).frame(minHeight: 44)
-                    }.buttonStyle(.plain).accessibilityLabel("Model and agent settings")
-                    microphone
-                    sendButton
+                        if speech.isStarting || speech.isFinishing { ProgressView().controlSize(.mini) }
+                        else { Image(systemName: "waveform").foregroundStyle(UAMTheme.accent) }
+                        Text(speech.isStarting ? "Allow microphone and speech access" : speech.isFinishing ? "Finishing dictation…" : "Listening on this iPhone · Tap mic to stop")
+                    }.font(.caption).foregroundStyle(.secondary).padding(.horizontal, 14).padding(.bottom, 6).accessibilityElement(children: .combine)
                 }
-            }
-            else
-            {
-                HStack(spacing: 11)
+                Rectangle().fill(UAMTheme.line).frame(height: 0.5)
+                HStack(spacing: 0)
                 {
                     attachmentButton
-                    editor
+                    if let controls { controls }
+                    else
+                    {
+                        Button(action: onModels) { ComposerIcon { ProviderMark(id: providerID, size: 21) } }.buttonStyle(.plain)
+                            .accessibilityLabel("Model").accessibilityValue(modelName.isEmpty ? "Choose model" : shortModelName(modelName))
+                    }
+                    Spacer(minLength: 0)
                     microphone
                     sendButton
-                }
+                }.padding(.horizontal, 4).padding(.vertical, 4)
             }
-            if importing { ProgressView("Adding attachment…").font(.caption).padding(.horizontal, 8) }
-            if speech.isActive
-            {
-                HStack(spacing: 8)
-                {
-                    if speech.isStarting || speech.isFinishing { ProgressView().controlSize(.mini) }
-                    else { Image(systemName: "waveform").foregroundStyle(UAMTheme.accent) }
-                    Text(speech.isStarting ? "Allow microphone and speech access" : speech.isFinishing ? "Finishing dictation…" : "Listening on this iPhone · Tap mic to stop")
-                }.font(.caption).foregroundStyle(.secondary).padding(.horizontal, 8).accessibilityElement(children: .combine)
-            }
+            .glassEffect(.regular, in: .rect(cornerRadius: radius))
         }
-        .padding(.horizontal, 12).padding(.vertical, expanded ? 12 : 5)
-        .glassEffect(.regular, in: .rect(cornerRadius: expanded ? 28 : 34))
         .frame(maxWidth: 720)
-        .padding(.horizontal, 13).padding(.bottom, 6)
+        .padding(.horizontal, 10).padding(.bottom, 6)
         .frame(maxWidth: .infinity)
         .disabled(readOnly)
         .photosPicker(isPresented: $photosOpen, selection: $photoItems, maxSelectionCount: 8, matching: .images, preferredItemEncoding: .current)
@@ -129,11 +143,11 @@ struct ComposerView: View
         {
             if draft.text.isEmpty
             {
-                Text(readOnly ? "Read-only chat" : "Ask anything…").foregroundStyle(.secondary)
-                    .font(.body).padding(.top, 3).allowsHitTesting(false)
+                Text(readOnly ? "Read-only chat" : providerID.isEmpty ? "Ask anything…" : "Message \(providerName(providerID))").foregroundStyle(.secondary)
+                    .font(.body).padding(.top, 2).allowsHitTesting(false)
             }
             GrowingComposerText(text: $draft.text, focused: $focused)
-                .frame(minHeight: expanded ? 56 : 27, maxHeight: 120)
+                .frame(minHeight: forceExpanded ? 56 : 26, maxHeight: 120)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("composerInput")
         }
@@ -147,7 +161,11 @@ struct ComposerView: View
             Button("Photo library", systemImage: "photo") { photosOpen = true }
             if UIImagePickerController.isSourceTypeAvailable(.camera)
             { Button("Take photo", systemImage: "camera") { cameraOpen = true } }
-        } label: { Image(systemName: "plus").font(.system(size: 24, weight: .light)).frame(width: 44, height: 44).contentShape(Rectangle()) }
+        } label: {
+            Image(systemName: "plus").font(.system(size: 20, weight: .semibold)).foregroundStyle(.white)
+                .frame(width: 40, height: 40).background(UAMTheme.accent, in: .rect(cornerRadius: UAMTheme.Radius.md))
+                .frame(width: 44, height: 44).contentShape(.rect(cornerRadius: UAMTheme.Radius.md))
+        }
         .accessibilityLabel("Add attachment").accessibilityIdentifier("addAttachment").disabled(sending || importing || speech.isActive)
     }
 
@@ -174,8 +192,8 @@ struct ComposerView: View
             }
         } label: {
             Image(systemName: speech.isRecording ? "mic.fill" : "mic")
-                .font(.system(size: 21)).foregroundStyle(speech.isRecording ? UAMTheme.accent : .primary)
-                .frame(width: 44, height: 44).contentShape(Rectangle())
+                .font(.system(size: 20)).foregroundStyle(speech.isRecording ? UAMTheme.accent : .secondary)
+                .frame(width: 44, height: 44).contentShape(.rect(cornerRadius: UAMTheme.Radius.md))
         }.buttonStyle(.plain)
             .accessibilityLabel(speech.isActive ? "Stop dictation" : "Dictate a message on this iPhone")
             .accessibilityIdentifier("dictateMessage")
@@ -221,12 +239,14 @@ struct ComposerView: View
             if processing && !canSend { onStop() }
             else { focused = false; onSend() }
         } label: {
+            let stop = processing && !canSend
             ZStack
             {
-                Circle().fill(processing && !canSend ? Color.red.opacity(0.17) : UAMTheme.accent.opacity(canSend ? 1 : 0.16))
+                RoundedRectangle(cornerRadius: UAMTheme.Radius.md).fill(stop ? Color.red.opacity(0.17) : canSend ? UAMTheme.accent : UAMTheme.accentSoft)
                 if sending { ProgressView().tint(.white) }
-                else { Image(systemName: processing && !canSend ? "stop.fill" : "arrow.up").font(.system(size: 21, weight: .semibold)).foregroundStyle(processing && !canSend ? .red : canSend ? .white : .secondary) }
-            }.frame(width: 36, height: 36).padding(4)
+                else if stop { RoundedRectangle(cornerRadius: 3).fill(.red).frame(width: 14, height: 14) }
+                else { Image(systemName: "arrow.up").font(.system(size: 19, weight: .semibold)).foregroundStyle(canSend ? .white : UAMTheme.accent) }
+            }.frame(width: 40, height: 40).padding(2).contentShape(.rect(cornerRadius: UAMTheme.Radius.md))
         }.buttonStyle(.plain).disabled(sending || importing || speech.isActive || (!canSend && !processing))
             .accessibilityLabel(processing && !canSend ? "Stop response" : activeTurn?.label ?? (processing ? "Queue message" : "Send message"))
             .accessibilityIdentifier("sendMessage")
@@ -256,7 +276,7 @@ struct ComposerView: View
                             }.foregroundStyle(.secondary)
                         }.frame(maxWidth: 135, alignment: .leading)
                         Button { draft.attachments.removeAll { $0.id == attachment.id }; attachmentNotice = nil } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary).frame(width: 44, height: 44).contentShape(Rectangle()) }.accessibilityLabel("Remove \(attachment.name)")
-                    }.padding(8).background(UAMTheme.surface, in: .rect(cornerRadius: 14))
+                    }.padding(8).background(UAMTheme.surface, in: .rect(cornerRadius: UAMTheme.Radius.lg))
                 }
             }
         }.scrollIndicatorsFlash(trigger: draft.attachments.count)

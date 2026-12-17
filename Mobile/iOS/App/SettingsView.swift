@@ -58,7 +58,7 @@ struct SettingsView: View
             Image(systemName: symbol).frame(width: 28).accessibilityHidden(true)
             Text(title)
             Spacer()
-            if !value.isEmpty { Text(value).foregroundStyle(.secondary) }
+            if !value.isEmpty { Text(value).font(.uamMono(15, relativeTo: .body)).foregroundStyle(.secondary) }
         }.padding(.vertical, 6)
     }
 }
@@ -82,7 +82,7 @@ struct EnvironmentsView: View
                         VStack(alignment: .leading, spacing: 5)
                         {
                             Text(connection.name).font(.headline)
-                            Text(connection.address).font(.caption).foregroundStyle(.secondary).lineLimit(2).textSelection(.enabled)
+                            Text(connection.address).font(.uamMono(12, relativeTo: .caption)).foregroundStyle(.secondary).lineLimit(2).textSelection(.enabled)
                             Text(model.activeConnectionID == connection.id ? model.connected ? "Connected" : "Reconnecting" : "Saved")
                                 .font(.caption).foregroundStyle(model.activeConnectionID == connection.id && model.connected ? .green : .secondary)
                         }
