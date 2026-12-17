@@ -35,7 +35,8 @@ struct ConversationView: View
             if let error = model.error { ErrorStrip(message: error) { model.error = nil } }
             transcript
         }
-        .safeAreaInset(edge: .bottom, spacing: 6)
+        // The composer keeps 6pt of its own padding, so it ends 16pt above the screen edge.
+        .bottomChrome(spacing: 6, gap: 10)
         {
             VStack(spacing: 8)
             {

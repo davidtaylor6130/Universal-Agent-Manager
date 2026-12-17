@@ -60,9 +60,9 @@ struct ComposerView: View
             {
                 HStack(spacing: 6)
                 {
-                    BranchGlyph(size: 13)
-                    Text(contextLabel).font(.uamMono(12.5, relativeTo: .caption)).lineLimit(1).truncationMode(.middle)
-                }.foregroundStyle(.secondary).padding(.horizontal, 10).frame(height: 28)
+                    BranchGlyph(size: 11)
+                    Text(contextLabel).font(.uamMono(11, relativeTo: .caption2)).lineLimit(1).truncationMode(.middle)
+                }.foregroundStyle(.secondary).padding(.horizontal, 9).frame(minHeight: 22)
                     .glassEffect(.regular, in: UnevenRoundedRectangle(topLeadingRadius: UAMTheme.Radius.sm, topTrailingRadius: UAMTheme.Radius.sm))
                     .padding(.leading, 12).padding(.trailing, 60)
                     .accessibilityElement(children: .combine).accessibilityLabel("Branch \(contextLabel)")
@@ -77,9 +77,9 @@ struct ComposerView: View
                 }
                 HStack(alignment: .top, spacing: 10)
                 {
-                    if let modeWord { modeWord.frame(height: 44) }
-                    editor.padding(.vertical, 9)
-                }.padding(.horizontal, 14).padding(.vertical, 3)
+                    if let modeWord { modeWord.frame(height: 32) }
+                    editor.padding(.vertical, 6)
+                }.padding(.horizontal, 12)
                 if let activeTurn, canSend { activeTurnRow(activeTurn).padding(.horizontal, 6) }
                 if importing { ProgressView("Adding attachment…").font(.caption).padding(.horizontal, 14).padding(.bottom, 6) }
                 if speech.isActive
@@ -98,13 +98,13 @@ struct ComposerView: View
                     if let controls { controls }
                     else
                     {
-                        Button(action: onModels) { ComposerIcon { ProviderMark(id: providerID, size: 21) } }.buttonStyle(.plain)
+                        Button(action: onModels) { ComposerIcon { ProviderMark(id: providerID, size: 18) } }.buttonStyle(.plain)
                             .accessibilityLabel("Model").accessibilityValue(modelName.isEmpty ? "Choose model" : shortModelName(modelName))
                     }
                     Spacer(minLength: 0)
                     microphone
                     sendButton
-                }.padding(.horizontal, 4).padding(.vertical, 4)
+                }.padding(.horizontal, 2).padding(.vertical, -4)
             }
             .glassEffect(.regular, in: .rect(cornerRadius: radius))
         }
@@ -162,8 +162,8 @@ struct ComposerView: View
             if UIImagePickerController.isSourceTypeAvailable(.camera)
             { Button("Take photo", systemImage: "camera") { cameraOpen = true } }
         } label: {
-            Image(systemName: "plus").font(.system(size: 20, weight: .semibold)).foregroundStyle(.white)
-                .frame(width: 40, height: 40).background(UAMTheme.accent, in: .rect(cornerRadius: UAMTheme.Radius.md))
+            Image(systemName: "plus").font(.system(size: 16, weight: .semibold)).foregroundStyle(.white)
+                .frame(width: 30, height: 30).background(UAMTheme.accent, in: .rect(cornerRadius: UAMTheme.Radius.md))
                 .frame(width: 44, height: 44).contentShape(.rect(cornerRadius: UAMTheme.Radius.md))
         }
         .accessibilityLabel("Add attachment").accessibilityIdentifier("addAttachment").disabled(sending || importing || speech.isActive)
@@ -192,7 +192,7 @@ struct ComposerView: View
             }
         } label: {
             Image(systemName: speech.isRecording ? "mic.fill" : "mic")
-                .font(.system(size: 20)).foregroundStyle(speech.isRecording ? UAMTheme.accent : .secondary)
+                .font(.system(size: 17)).foregroundStyle(speech.isRecording ? UAMTheme.accent : .secondary)
                 .frame(width: 44, height: 44).contentShape(.rect(cornerRadius: UAMTheme.Radius.md))
         }.buttonStyle(.plain)
             .accessibilityLabel(speech.isActive ? "Stop dictation" : "Dictate a message on this iPhone")
@@ -244,9 +244,9 @@ struct ComposerView: View
             {
                 RoundedRectangle(cornerRadius: UAMTheme.Radius.md).fill(stop ? Color.red.opacity(0.17) : canSend ? UAMTheme.accent : UAMTheme.accentSoft)
                 if sending { ProgressView().tint(.white) }
-                else if stop { RoundedRectangle(cornerRadius: 3).fill(.red).frame(width: 14, height: 14) }
-                else { Image(systemName: "arrow.up").font(.system(size: 19, weight: .semibold)).foregroundStyle(canSend ? .white : UAMTheme.accent) }
-            }.frame(width: 40, height: 40).padding(2).contentShape(.rect(cornerRadius: UAMTheme.Radius.md))
+                else if stop { RoundedRectangle(cornerRadius: 2.5).fill(.red).frame(width: 11, height: 11) }
+                else { Image(systemName: "arrow.up").font(.system(size: 16, weight: .semibold)).foregroundStyle(canSend ? .white : UAMTheme.accent) }
+            }.frame(width: 32, height: 32).padding(6).contentShape(.rect(cornerRadius: UAMTheme.Radius.md))
         }.buttonStyle(.plain).disabled(sending || importing || speech.isActive || (!canSend && !processing))
             .accessibilityLabel(processing && !canSend ? "Stop response" : activeTurn?.label ?? (processing ? "Queue message" : "Send message"))
             .accessibilityIdentifier("sendMessage")

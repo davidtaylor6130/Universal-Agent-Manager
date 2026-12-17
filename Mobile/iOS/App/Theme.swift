@@ -156,3 +156,46 @@ func providerName(_ id: String) -> String
     if id.contains("codex") { return "Codex" }
     return id.isEmpty ? "Provider" : id
 }
+
+/// Bottom bars (tab bar, composer) sit close to the screen edge like other dense iPhone apps.
+/// The bar is a bottom safe-area inset that keeps `gap` above the screen edge, moving into the
+/// home-indicator area; with a software keyboard shown it rests on the keyboard instead.
+/// Both insets are measured from geometry, so rotation, launch and keyboard animation follow.
+struct BottomChrome<Bar: View>: ViewModifier
+{
+    var spacing: CGFloat
+    var gap: CGFloat
+    var bar: Bar
+    @State private var totalInset: CGFloat = 0
+    @State private var containerInset: CGFloat = 0
+
+    private var keyboardShown: Bool { totalInset > containerInset + 1 }
+    private var offset: CGFloat { keyboardShown ? 0 : gap - containerInset }
+
+    func body(content: Content) -> some View
+    {
+        content
+            .safeAreaInset(edge: .bottom, spacing: spacing) { bar.padding(.bottom, offset) }
+            .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { value in
+                // The window's inset excludes the keyboard, so comparing the two tells them apart.
+                let container = Self.windowBottomInset ?? containerInset
+                withAnimation(.easeOut(duration: 0.2)) { totalInset = value; containerInset = container }
+            }
+            .task { if let inset = Self.windowBottomInset { containerInset = inset } }
+    }
+
+    @MainActor private static var windowBottomInset: CGFloat?
+    {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let scene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+        return scene?.keyWindow?.safeAreaInsets.bottom
+    }
+}
+
+extension View
+{
+    func bottomChrome<Bar: View>(spacing: CGFloat = 0, gap: CGFloat, @ViewBuilder bar: () -> Bar) -> some View
+    {
+        modifier(BottomChrome(spacing: spacing, gap: gap, bar: bar()))
+    }
+}

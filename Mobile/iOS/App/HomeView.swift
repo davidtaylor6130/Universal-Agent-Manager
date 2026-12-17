@@ -195,7 +195,7 @@ struct HomeView: View
             .scrollDismissesKeyboard(.interactively)
             .refreshable { await model.refresh(force: true) }
         }
-        .safeAreaInset(edge: .bottom, spacing: 0)
+        .bottomChrome(gap: 16)
         {
             HStack
             {
@@ -203,15 +203,15 @@ struct HomeView: View
                 {
                     tabButton("Active", symbol: "bubble.left.and.bubble.right.fill", value: "active")
                     tabButton("Chats", symbol: "tray.full", value: "chats")
-                }.padding(4).glassEffect(.regular, in: .rect(cornerRadius: UAMTheme.Radius.xl))
+                }.padding(3).glassEffect(.regular, in: .rect(cornerRadius: UAMTheme.Radius.lg))
                 Spacer(minLength: 18)
                 Button { if model.connections.isEmpty { presentRootSheet(.pairing) } else { presentRootSheet(.newChat) } } label: {
-                    Image(systemName: "square.and.pencil").font(.system(size: 25, weight: .medium)).foregroundStyle(.white)
-                        .frame(width: 62, height: 62).background(UAMTheme.accent, in: .rect(cornerRadius: UAMTheme.Radius.xl))
-                        .contentShape(.rect(cornerRadius: UAMTheme.Radius.xl))
+                    Image(systemName: "square.and.pencil").font(.system(size: 20, weight: .medium)).foregroundStyle(.white)
+                        .frame(width: 50, height: 50).background(UAMTheme.accent, in: .rect(cornerRadius: UAMTheme.Radius.lg))
+                        .contentShape(.rect(cornerRadius: UAMTheme.Radius.lg))
                 }.buttonStyle(.plain)
                     .accessibilityLabel("New chat").accessibilityIdentifier("newChat")
-            }.padding(.horizontal, 22).padding(.top, 10).padding(.bottom, 9)
+            }.padding(.horizontal, 18).padding(.top, 8)
         }
     }
 
@@ -315,12 +315,12 @@ struct HomeView: View
     private func tabButton(_ title: String, symbol: String, value: String) -> some View
     {
         Button { tab = value } label: {
-            VStack(spacing: 4)
+            VStack(spacing: 2)
             {
-                Image(systemName: symbol).font(.system(size: 21)).frame(height: 26)
-                Text(title).font(.caption.weight(.medium)).dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                Image(systemName: symbol).font(.system(size: 16)).frame(height: 19)
+                Text(title).font(.caption2.weight(.medium)).dynamicTypeSize(...DynamicTypeSize.xxxLarge)
             }.foregroundStyle(tab == value ? UAMTheme.accent : .primary)
-                .frame(width: 94, height: 54)
+                .frame(width: 72, height: 44)
                 .background { if tab == value { RoundedRectangle(cornerRadius: UAMTheme.Radius.md).fill(UAMTheme.accentSoft) } }
                 .contentShape(.rect(cornerRadius: UAMTheme.Radius.md))
         }.buttonStyle(.plain).accessibilityAddTraits(tab == value ? .isSelected : [])
