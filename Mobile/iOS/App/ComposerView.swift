@@ -130,7 +130,7 @@ struct ComposerView: View
             if draft.text.isEmpty
             {
                 Text(readOnly ? "Read-only chat" : "Ask anything…").foregroundStyle(.secondary)
-                    .font(.system(size: 17)).padding(.top, 3).allowsHitTesting(false)
+                    .font(.body).padding(.top, 3).allowsHitTesting(false)
             }
             GrowingComposerText(text: $draft.text, focused: $focused)
                 .frame(minHeight: expanded ? 56 : 27, maxHeight: 120)
@@ -147,7 +147,7 @@ struct ComposerView: View
             Button("Photo library", systemImage: "photo") { photosOpen = true }
             if UIImagePickerController.isSourceTypeAvailable(.camera)
             { Button("Take photo", systemImage: "camera") { cameraOpen = true } }
-        } label: { Image(systemName: "plus").font(.system(size: 24, weight: .light)).frame(width: 36, height: 44) }
+        } label: { Image(systemName: "plus").font(.system(size: 24, weight: .light)).frame(width: 44, height: 44).contentShape(Rectangle()) }
         .accessibilityLabel("Add attachment").accessibilityIdentifier("addAttachment").disabled(sending || importing || speech.isActive)
     }
 
@@ -175,7 +175,7 @@ struct ComposerView: View
         } label: {
             Image(systemName: speech.isRecording ? "mic.fill" : "mic")
                 .font(.system(size: 21)).foregroundStyle(speech.isRecording ? UAMTheme.accent : .primary)
-                .frame(width: 34, height: 44)
+                .frame(width: 44, height: 44).contentShape(Rectangle())
         }.buttonStyle(.plain)
             .accessibilityLabel(speech.isActive ? "Stop dictation" : "Dictate a message on this iPhone")
             .accessibilityIdentifier("dictateMessage")
@@ -255,7 +255,7 @@ struct ComposerView: View
                                 Text(attachment.sizeLabel).font(.caption2)
                             }.foregroundStyle(.secondary)
                         }.frame(maxWidth: 135, alignment: .leading)
-                        Button { draft.attachments.removeAll { $0.id == attachment.id }; attachmentNotice = nil } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary).frame(width: 30, height: 40) }.accessibilityLabel("Remove \(attachment.name)")
+                        Button { draft.attachments.removeAll { $0.id == attachment.id }; attachmentNotice = nil } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary).frame(width: 44, height: 44).contentShape(Rectangle()) }.accessibilityLabel("Remove \(attachment.name)")
                     }.padding(8).background(UAMTheme.surface, in: .rect(cornerRadius: 14))
                 }
             }

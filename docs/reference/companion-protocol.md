@@ -184,7 +184,7 @@ The following mutate only the requested chat or create a chat. Their responses r
 | `compactAcpSession` | `{chatId,instructions?}`; replies `{accepted,instructionsUsed}` |
 | `manageQueuedAcpPrompt` | `{chatId,operation,...existing revision-bound queue fields}`; `remove`/`steer` require `{index,expected:{id,revision}}`; other operations `edit`, `reorder`, `discardUnsent` retain their existing schemas |
 | `stageChatAttachments` | Byte staging schema below |
-| `sendAcpPrompt` | `{chatId,text,attachments?,goalMode?,goalId?,computerUseMode?,steerNow?}`; attachments must be unchanged staging results; host `markdownStoreFiles` are unavailable |
+| `sendAcpPrompt` | `{chatId,text,attachments?,goalMode?,goalId?,computerUseMode?,steerNow?,sendIdempotencyId?}`; attachments must be unchanged staging results; host `markdownStoreFiles` are unavailable. `sendIdempotencyId` (printable ASCII, at most 128 bytes) names one submission: a retry with the same chat and ID after the first attempt was admitted replies `{duplicateSend:true,originRequestId?}` instead of running again, where `originRequestId` identifies the admitted row; a retry while the first attempt is still being admitted fails 409 "This message is still being sent; check the chat before sending it again." A refused send forgets its ID. The window is in memory for the current desktop run (256 recent sends), so a retry after a desktop restart is not deduplicated |
 | `resolveAcpPermission` | `{chatId,requestId,optionId,cancelled?}` |
 | `resolveAcpUserInput` | `{chatId,requestId,answers:{questionId:[answer,...]}}` |
 | `cancelAcpTurn` | `{chatId}` |

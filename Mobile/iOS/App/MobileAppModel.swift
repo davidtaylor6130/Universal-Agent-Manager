@@ -22,6 +22,10 @@ final class MobileAppModel
     var refreshing = false
     var loadingHistory = false
     var busyActions: Set<String> = []
+    /// UAM Control answers the computer holds for confirmation on its own screen (HTTP 428), keyed by
+    /// confirmationKey, with the desktop's 5-minute deadline. Dropped at the deadline, when the pending
+    /// input disappears, or on connection change.
+    private(set) var awaitingDesktopConfirmation: [String: Date] = [:]
     var error: String?
     private(set) var managedChildReaderError: String?
     private(set) var connectionProblem: String?
@@ -299,7 +303,7 @@ final class MobileAppModel
         historyStartIndex = 0; historyTotal = 0; messagesDigest = ""; connected = false; error = nil; connectionProblem = nil; connectionRequiresPairing = false
         appVersion = ""; lastUpdated = nil; turnElapsedMilliseconds = nil; runtimeMetricsReceivedAt = nil
         refreshing = false; loadingHistory = false; loadingOlder = false; fullRefreshCountdown = 0
-        busyActions = []
+        busyActions = []; awaitingDesktopConfirmation = [:]
         // Existing requests still own their cleanup; never release refreshInFlight
         // until that request exits. Force a new snapshot when its cancellation settles.
         forcedRefreshPending = refreshInFlight && foregroundActive
@@ -600,7 +604,10 @@ final class MobileAppModel
                 guard generation == stamp else { return }
             }
             guard canWriteDraft(origin) else { return }
-            _ = try await request("sendAcpPrompt", ["chatId": id, "text": sentDraft.text, "attachments": staged, "markdownStoreFiles": [], "steerNow": steerNow], using: sendingClient)
+            // The draft revision changes on every edit, so retrying an unedited draft after a lost reply
+            // reuses this ID and the computer answers {duplicateSend:true} instead of running it twice.
+            _ = try await request("sendAcpPrompt", ["chatId": id, "text": sentDraft.text, "attachments": staged, "markdownStoreFiles": [], "steerNow": steerNow,
+                                                    "sendIdempotencyId": sentDraft.revision.uuidString], using: sendingClient)
             // A failed reload while sending must not replace the preserved disk draft.
             guard canWriteDraft(origin) else { return }
             // Acknowledgement belongs to the captured origin, even after chat navigation.
@@ -672,7 +679,7 @@ final class MobileAppModel
     @discardableResult
     func perform(_ action: String, _ payload: WireObject = [:]) async -> Bool
     {
-        guard !busyActions.contains(action) else { return false }
+        guard !busyActions.contains(action), !isAwaitingDesktopConfirmation(Self.confirmationKey(action, payload)) else { return false }
         let stamp = generation
         busyActions.insert(action)
         defer { if generation == stamp { busyActions.remove(action) } }
@@ -683,8 +690,37 @@ final class MobileAppModel
             await refresh(force: true)
             return generation == stamp
         }
-        catch { if generation == stamp { self.error = error.localizedDescription }; return false }
+        catch
+        {
+            guard generation == stamp else { return false }
+            // A held change (HTTP 428) shows the computer's confirmation notice, never a silent snap-back.
+            self.error = error.localizedDescription
+            // Only a UAM Control answer stays pending here; a resend would queue a second desktop confirmation.
+            if case CompanionError.http(428) = error, action == "resolveAcpUserInput", payload.text("requestId").hasPrefix("uam-control:")
+            { holdForDesktopConfirmation(Self.confirmationKey(action, payload)) }
+            return false
+        }
     }
+
+    static func confirmationKey(_ action: String, _ payload: WireObject) -> String
+    { action + ":" + payload.text("chatId") + ":" + payload.text("requestId") }
+
+    func isAwaitingDesktopConfirmation(_ key: String, now: Date = .now) -> Bool
+    { (awaitingDesktopConfirmation[key] ?? .distantPast) > now }
+
+    private func holdForDesktopConfirmation(_ key: String)
+    {
+        let deadline = Date.now.addingTimeInterval(Self.desktopConfirmationSeconds)
+        awaitingDesktopConfirmation[key] = deadline
+        let stamp = generation
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(Self.desktopConfirmationSeconds))
+            guard let self, self.generation == stamp, self.awaitingDesktopConfirmation[key] == deadline else { return }
+            self.awaitingDesktopConfirmation[key] = nil
+        }
+    }
+
+    static let desktopConfirmationSeconds: TimeInterval = 5 * 60
 
     func cancelPendingChatCreation() { creationEpoch = UUID() }
 
@@ -924,6 +960,9 @@ final class MobileAppModel
         appVersion = state.text("appVersion")
         bootID = state.text("bootId"); stateRevision = state["stateRevision"] == nil ? nil : state.number("stateRevision")
         if let id = activeChatID, !chats.contains(where: { $0.id == id }) { closeChat() }
+        // A held answer ends with its pending input (answered, declined or replaced on the computer).
+        let pending = Set(chats.map { Self.confirmationKey("resolveAcpUserInput", ["chatId": $0.id, "requestId": $0.runtime.object("pendingUserInput").text("requestId")]) })
+        awaitingDesktopConfirmation = awaitingDesktopConfirmation.filter { pending.contains($0.key) && $0.value > .now }
     }
 }
 

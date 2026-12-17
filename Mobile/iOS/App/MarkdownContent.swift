@@ -285,6 +285,8 @@ private struct MarkdownHorizontalScroll<Content: View>: View
 {
     let identifier: String
     let label: String
+    /// Narrow content (a fitting table) sizes the frame to itself instead of leaving an empty band.
+    var hugsContent = false
     @ViewBuilder let content: Content
     @State private var position = HorizontalPosition()
 
@@ -292,6 +294,7 @@ private struct MarkdownHorizontalScroll<Content: View>: View
     {
         var overflows = false
         var percent = 0
+        var contentWidth: CGFloat = 0
     }
 
     var body: some View
@@ -302,12 +305,14 @@ private struct MarkdownHorizontalScroll<Content: View>: View
                 .scrollIndicators(.visible, axes: .horizontal)
                 .scrollIndicatorsFlash(trigger: position.overflows)
                 .onScrollGeometryChange(for: HorizontalPosition.self) { geometry in
-                    let extent = geometry.contentSize.width - geometry.containerSize.width
-                    guard extent > 1 else { return HorizontalPosition() }
+                    let width = geometry.contentSize.width
+                    let extent = width - geometry.containerSize.width
+                    guard extent > 1 else { return HorizontalPosition(contentWidth: width) }
                     let offset = geometry.contentOffset.x + geometry.contentInsets.leading
                     let percent = Int((min(1, max(0, offset / extent)) * 100).rounded())
-                    return HorizontalPosition(overflows: true, percent: percent)
+                    return HorizontalPosition(overflows: true, percent: percent, contentWidth: width)
                 } action: { _, current in position = current }
+                .frame(maxWidth: hugsContent && position.contentWidth > 0 ? position.contentWidth : nil, alignment: .leading)
                 .accessibilityIdentifier(identifier)
                 .accessibilityLabel(label)
                 .accessibilityHint(position.overflows ? "Scroll horizontally to read all content." : "")
@@ -333,7 +338,7 @@ private struct MarkdownTable: View
 
     var body: some View
     {
-        MarkdownHorizontalScroll(identifier: "markdownTableScroll", label: "Table")
+        MarkdownHorizontalScroll(identifier: "markdownTableScroll", label: "Table", hugsContent: true)
         {
             Grid(horizontalSpacing: 0, verticalSpacing: 0)
             {
@@ -342,6 +347,7 @@ private struct MarkdownTable: View
             }.fixedSize(horizontal: true, vertical: false)
         }.background(UAMTheme.surface).clipShape(.rect(cornerRadius: 10))
             .overlay { RoundedRectangle(cornerRadius: 10).stroke(.quaternary) }
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func tableRow(_ cells: [String], header: Bool) -> some View
@@ -372,6 +378,7 @@ private struct MarkdownCodeBlock: View
     let language: String
     let source: String
     @State private var copied = false
+    @ScaledMetric(relativeTo: .subheadline) private var codeSize: CGFloat = 14
 
     var body: some View
     {
@@ -412,7 +419,7 @@ private struct MarkdownCodeBlock: View
             {
                 Text(source)
                     .accessibilityIdentifier("markdownCodeContent")
-                    .font(.system(size: 14, design: .monospaced))
+                    .font(.system(size: codeSize, design: .monospaced))
                     .lineSpacing(3)
                     .textSelection(.enabled)
                     .foregroundStyle(Color.primary)
