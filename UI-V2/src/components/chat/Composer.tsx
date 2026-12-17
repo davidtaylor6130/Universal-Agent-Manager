@@ -1,5 +1,4 @@
 import { COMPUTER_USE_ENABLED, COPILOT_ENABLED } from '../../config/buildFeatures'
-import { isCompanionContext } from '../../ipc/cefBridge'
 // ComposerToolbar: message input toolbar with model/mode pickers and
 // ComposerIcon SVG sprite. Extracted from ChatView.tsx (MO-3).
 import { KeyboardEvent as ReactKeyboardEvent, RefObject, type ReactNode, type CSSProperties, useEffect, useLayoutEffect, useId, useRef, useState } from 'react'
@@ -442,7 +441,7 @@ export function ComposerToolbar({
         color: 'var(--text-2)',
       }}
     >
-      <div ref={optionsRef} className="relative shrink-0" style={isCompanionContext() ? { display: 'none' } : undefined}>
+      <div ref={optionsRef} className="relative shrink-0">
         <IconButton
           ref={optionsTriggerRef}
           icon={<Plus size={16} aria-hidden />}
@@ -471,20 +470,18 @@ export function ComposerToolbar({
             onRequestClose={() => setOptionsOpen(false)}
             className="uam-cmenu"
           >
-            {!isCompanionContext() && <>
-              {/* ui: raw button kept — uam-cmenu__item row look and classes; MenuItem would swap them for uam-menu-item */}
-              <button type="button" role="menuitem" className="uam-cmenu__item" onClick={() => { setOptionsOpen(false); onAttachFile() }}>
-                <Paperclip size={15} aria-hidden className="uam-cmenu__icon" />
-                <span className="uam-cmenu__text"><span>Attach files</span></span>
-              </button>
-              {/* ui: raw button kept — uam-cmenu__item row look and classes; MenuItem would swap them for uam-menu-item */}
-              <button type="button" role="menuitem" className="uam-cmenu__item" onClick={() => { setOptionsOpen(false); onOpenMarkdownStore() }}>
-                <span className="uam-cmenu__icon"><ComposerIcon name="markdown" /></span>
-                <span className="uam-cmenu__text"><span>Skills</span></span>
-                <ChevronRight size={14} aria-hidden className="uam-cmenu__trail" />
-              </button>
-              <div className="uam-cmenu__divider" />
-            </>}
+            {/* ui: raw button kept — uam-cmenu__item row look and classes; MenuItem would swap them for uam-menu-item */}
+            <button type="button" role="menuitem" className="uam-cmenu__item" onClick={() => { setOptionsOpen(false); onAttachFile() }}>
+              <Paperclip size={15} aria-hidden className="uam-cmenu__icon" />
+              <span className="uam-cmenu__text"><span>Attach files</span></span>
+            </button>
+            {/* ui: raw button kept — uam-cmenu__item row look and classes; MenuItem would swap them for uam-menu-item */}
+            <button type="button" role="menuitem" className="uam-cmenu__item" onClick={() => { setOptionsOpen(false); onOpenMarkdownStore() }}>
+              <span className="uam-cmenu__icon"><ComposerIcon name="markdown" /></span>
+              <span className="uam-cmenu__text"><span>Skills</span></span>
+              <ChevronRight size={14} aria-hidden className="uam-cmenu__trail" />
+            </button>
+            <div className="uam-cmenu__divider" />
             <div className="uam-cmenu__section">Modes</div>
             <ComposerToggleRow
               id={goalToggleId}
@@ -494,7 +491,7 @@ export function ComposerToolbar({
               disabled={modelDisabled}
               onChange={() => { setOptionsOpen(false); onToggleGoal() }}
             />
-            {COMPUTER_USE_ENABLED && !isCompanionContext() && <ComposerToggleRow
+            {COMPUTER_USE_ENABLED && <ComposerToggleRow
               id={computerUseToggleId}
               icon={<MousePointer2 size={15} aria-hidden className="uam-cmenu__icon" style={{ color: computerUseMode ? 'var(--accent)' : undefined }} />}
               label="Computer use…"
@@ -759,7 +756,6 @@ export function ComposerToolbar({
         <IconButton
           icon={<Mic size={15} aria-hidden />}
           label={dictationLabel}
-          tooltip={isCompanionContext() ? `${dictationLabel} · or use your keyboard microphone` : undefined}
           size="sm"
           aria-pressed="false"
           data-dictation-state="idle"

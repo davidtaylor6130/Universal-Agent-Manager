@@ -19,8 +19,8 @@ import type { Provider } from '../../types/provider'
 import type { MemoryLevel } from '../../types/memory'
 import type { WindowsPowerShellPreference, CreateSessionOptions, VoiceInputMode, VcsStorageSettings, ChatFileChangeReceiptsResponse, McpServerConfiguration } from '../cpp/types'
 import type { CEFResponse } from '../../ipc/cefBridge'
-import { sendWhenRemoteStopSettles, sendToCEF, isCefContext, isCompanionContext, createRequestId } from '../../ipc/cefBridge'
-import { COMPUTER_USE_ENABLED, MOBILE_COMPANION_ENABLED, SSH_ENABLED } from '../../config/buildFeatures'
+import { sendWhenRemoteStopSettles, sendToCEF, isCefContext, createRequestId } from '../../ipc/cefBridge'
+import { COMPUTER_USE_ENABLED, SSH_ENABLED } from '../../config/buildFeatures'
 import {
   CLAUDE_CLI_PROVIDER_ID,
   CODEX_CLI_PROVIDER_ID,
@@ -914,7 +914,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       const binding = state.acpBindingBySessionId[id]
       // Remote reads can start a provider history read, and a chat with queued, held or running input can have its
       // admissions settled by the read, so only idle local chats are warmed.
-      if (!session || isCompanionContext() || (session.executionHostId || 'local') !== 'local' || id === state.activeSessionId ||
+      if (!session || (session.executionHostId || 'local') !== 'local' || id === state.activeSessionId ||
           state.messages[id] !== undefined || state.chatHistoryReadBySessionId[id] || state.chatHistoryErrorBySessionId[id] ||
           binding?.processing || binding?.queueHeld || binding?.queuedPrompts?.length || binding?.pendingDirectPrompts?.length ||
           binding?.unsentDirectPrompts?.length || state.cliBindingBySessionId[id]?.processing ||
@@ -1007,7 +1007,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       delete chatHistoryReadBySessionId[id]
       delete chatHistoryPageBySessionId[id]
       set({ messages, historyStartIndexBySessionId, cliTranscriptBySessionId, ...clearHistoryReadFailure(current, id), chatHistoryReadBySessionId, chatHistoryPageBySessionId })
-      if (isCefContext() && !isCompanionContext()) void sendToCEF({ action: 'releaseChatMessages', payload: { chatId: id } })
+      if (isCefContext()) void sendToCEF({ action: 'releaseChatMessages', payload: { chatId: id } })
     },
 
     addSession: async (name: string, folderId: string | null, providerId = '', modelId?: string, reasoningEffort?: string, viewMode: ViewMode = 'chat', executionHostId = 'local', workspaceDirectory = '', routingMode: 'explicit' | 'automatic' = 'explicit', options: CreateSessionOptions = {}) => {
@@ -1082,7 +1082,6 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
 		if (chatId) writeChatViewMode(chatId, viewMode)
         let appliedViewMode = viewMode === 'chat'
         set((state) => ({
-          ...(isCompanionContext() && chatId ? { activeSessionId: chatId } : {}),
           isNewChatModalOpen: false,
           newChatFolderId: null,
           sessions: viewMode === 'chat' ? state.sessions : state.sessions.map((session) => {
@@ -1137,7 +1136,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       const chat = state.sessions.find((session) => session.id === id)
       const binding = state.acpBindingBySessionId[id]
       const message = state.messages[id]?.[messageIndex - (state.historyStartIndexBySessionId[id] ?? 0)]
-      if (!isCefContext() || isCompanionContext() || !chat || chat.importedReadOnly || !expectedMessageId || message?.id !== expectedMessageId ||
+      if (!isCefContext() || !chat || chat.importedReadOnly || !expectedMessageId || message?.id !== expectedMessageId ||
           !Number.isSafeInteger(messageIndex) || messageIndex < 0 || !binding?.unsentMessageIndices?.includes(messageIndex) ||
           message.role !== 'user' || !message.acpPromptNotSent || message.acpPromptDiscarded) return false
       // Probe the clicked row without replacing a paged or search-anchored transcript with its tail.
@@ -1169,10 +1168,10 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
 
     editUnsentMessage: async (id: string, messageIndex: number, expectedMessage: Message, text: string, retainedAttachments: Attachment[]) => {
       const changed = () => ({ ok: false, error: 'The unsent message changed. Your edit is kept; reopen it before saving.' })
-      if (!isCefContext() || isCompanionContext()) return { ok: false, error: 'Editing unsent messages requires the desktop runtime.' }
+      if (!isCefContext()) return { ok: false, error: 'Editing unsent messages requires the desktop runtime.' }
       const initialChat = get().sessions.find((session) => session.id === id)
       const ownsRow = (state: AppState, message = expectedMessage) => {
-        if (!isCefContext() || isCompanionContext()) return false
+        if (!isCefContext()) return false
         const chat = state.sessions.find((session) => session.id === id)
         const binding = state.acpBindingBySessionId[id]
         const cli = state.cliBindingBySessionId[id]
@@ -1645,7 +1644,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
     },
 
     getWorkspaceFilePreview: async (id: string, path: string) => {
-      if (!isCefContext()) throw new Error(MOBILE_COMPANION_ENABLED ? 'File inspection requires the desktop app or its connected companion.' : 'File inspection requires the desktop app.')
+      if (!isCefContext()) throw new Error('File inspection requires the desktop app.')
       const response = await sendToCEF({ action: 'getWorkspaceFilePreview', payload: { chatId: id, path } }, false)
       if (!response.ok) throw new Error(response.error || 'Could not load this file.')
       const file = filePreviewResponse(response.data)
@@ -3263,7 +3262,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
     },
 
     retryUnsentAcpPrompt: async (sessionId: string, expected: { id: string; revision: number }): Promise<boolean> => {
-      if (!isCefContext() || isCompanionContext() || !expected.id || !Number.isSafeInteger(expected.revision) || expected.revision < 1) return false
+      if (!isCefContext() || !expected.id || !Number.isSafeInteger(expected.revision) || expected.revision < 1) return false
       const state = get()
       const session = state.sessions.find(entry => entry.id === sessionId)
       const binding = state.acpBindingBySessionId[sessionId]

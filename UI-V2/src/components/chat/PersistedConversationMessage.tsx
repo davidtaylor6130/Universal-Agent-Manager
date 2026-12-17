@@ -3,7 +3,6 @@ import { memo, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { Message } from '../../types/message'
 import type { Session } from '../../types/session'
 import type { AcpToolCall } from '../../store/cpp/types'
-import { isCompanionContext } from '../../ipc/cefBridge'
 import { useAppStore } from '../../store/useAppStore'
 import { providerShortName } from '../../utils/providerMetadata'
 import { isInlineSubagentLaunch } from './inlineSubagents'
@@ -129,8 +128,8 @@ export const PersistedConversationMessage = memo(function PersistedConversationM
       actionsDisabled={(actionsDisabled ?? false) || nativeInputUnconfirmed}
       delivery={isUserMessage ? effectiveDelivery : undefined}
       deliveryActions={nativeInputUnconfirmed ? undefined : deliveryActions}
-      onEdit={isUserMessage && !nativeInputUnconfirmed && !passive && onBeginEdit && !isCompanionContext() ? () => onBeginEdit(index, message.content) : undefined}
-      onRevert={isUserMessage && !nativeInputUnconfirmed && !passive && onCreateBranch && !isCompanionContext() ? () => void onCreateBranch(index) : undefined}
+      onEdit={isUserMessage && !nativeInputUnconfirmed && !passive && onBeginEdit ? () => onBeginEdit(index, message.content) : undefined}
+      onRevert={isUserMessage && !nativeInputUnconfirmed && !passive && onCreateBranch ? () => void onCreateBranch(index) : undefined}
       revertLabel={retryInPlace ? 'Retry message' : undefined}
     >
         <PersistedMessageContent

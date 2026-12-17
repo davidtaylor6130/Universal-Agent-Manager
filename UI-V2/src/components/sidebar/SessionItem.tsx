@@ -1,7 +1,7 @@
 import { returnToSubagentParent, subagentRouteFor, subscribeSubagentNavigation, subagentNavigationRevision, hasNativeSubagentLineage, subagentParentFor } from '../../utils/subagentNavigation'
 import { SnoozeMenu } from './SnoozeMenu'
 import { RowSubmenu } from './RowSubmenu'
-import { isCompanionContext, isCefContext, sendToCEF } from '../../ipc/cefBridge'
+import { isCefContext, sendToCEF } from '../../ipc/cefBridge'
 import { useState, useRef, useEffect, useLayoutEffect, useSyncExternalStore, memo, useContext } from 'react'
 import type { FocusEvent as ReactFocusEvent, KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent, RefObject } from 'react'
 import { ChatSortContext, type ChatSortList } from './sortableDrag'
@@ -62,7 +62,7 @@ function useActivityBranch(session: Session | null | undefined, row: RefObject<H
   const [branch, setBranch] = useState(() => ({ scope, name: branchCache.get(scope) || '' }))
   const [visible, setVisible] = useState(() => typeof IntersectionObserver === 'undefined')
   useEffect(() => {
-    if (!sessionId || isolatedBranch || importedReadOnly || isCompanionContext() || typeof IntersectionObserver === 'undefined' || !row.current) return
+    if (!sessionId || isolatedBranch || importedReadOnly || typeof IntersectionObserver === 'undefined' || !row.current) return
     // Offscreen activity cards must not fill the serial VCS queue at startup.
     const observer = new IntersectionObserver((entries) => {
       setVisible(entries.some((entry) => entry.isIntersecting))
@@ -71,7 +71,7 @@ function useActivityBranch(session: Session | null | undefined, row: RefObject<H
     return () => observer.disconnect()
   }, [sessionId, isolatedBranch, importedReadOnly, row])
   useEffect(() => {
-    if (!visible || !sessionId || isolatedBranch || importedReadOnly || isCompanionContext()) return
+    if (!visible || !sessionId || isolatedBranch || importedReadOnly) return
     let cancelled = false
     void useAppStore.getState().getVcsCommitStatus(sessionId, 'git', { includeLineStats: false, contextOnly: true, requestId: `sidebar-branch:${scope}:${refresh}` }).then((status) => {
       if (cancelled) return
@@ -431,7 +431,7 @@ export const SessionItem = memo(function SessionItem({ sessionId, session, famil
   const isSnoozed = snoozedUntilMs > Date.now()
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [childBrowserOpen, setChildBrowserOpen] = useState(false)
-  const canBrowseGeminiChildren = GEMINI_ENABLED && sessionSummary.providerId === GEMINI_CLI_PROVIDER_ID && !sessionSummary.importedReadOnly && !isSubagentRow && !isCompanionContext() && isCefContext()
+  const canBrowseGeminiChildren = GEMINI_ENABLED && sessionSummary.providerId === GEMINI_CLI_PROVIDER_ID && !sessionSummary.importedReadOnly && !isSubagentRow && isCefContext()
   const [deleting, setDeleting] = useState(false)
   const [deleteError, setDeleteError] = useState('')
   const iconPicker = useCustomIconPicker()
@@ -632,18 +632,18 @@ export const SessionItem = memo(function SessionItem({ sessionId, session, famil
       } else if (event.key === 'Enter' || event.key === ' ') {
         event.preventDefault()
         selectChat()
-      } else if (!isCompanionContext() && (event.key === 'Delete' || (event.key === 'Backspace' && (event.metaKey || event.ctrlKey)))) {
+      } else if (event.key === 'Delete' || (event.key === 'Backspace' && (event.metaKey || event.ctrlKey))) {
         event.preventDefault()
         if (selectionIds().length > 0) { chatSelection?.deleteSelected(); return }
         setDeleteError('')
         setConfirmDelete(true)
-      } else if (!isCompanionContext() && event.key === 'F2') {
+      } else if (event.key === 'F2') {
         event.preventDefault()
         // Rename is single-chat only; it never silently renames one row of a multi-selection.
         if (selectionIds().length > 0) return
         setEditing(true)
         setEditValue(sessionName)
-      } else if (!isCompanionContext() && (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10'))) {
+      } else if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
         event.preventDefault()
         const rect = (frameRef.current ?? event.currentTarget).getBoundingClientRect()
         menuReturnFocusRef.current = event.currentTarget
@@ -683,7 +683,7 @@ export const SessionItem = memo(function SessionItem({ sessionId, session, famil
           selectChat()
         }}
         onDoubleClick={() => {
-          if (isCompanionContext() || editing) return
+          if (editing) return
           setEditing(true)
           setEditValue(sessionName)
         }}
@@ -691,7 +691,6 @@ export const SessionItem = memo(function SessionItem({ sessionId, session, famil
           // The rename field keeps its own text menu.
           if (editing) return
           e.preventDefault()
-          if (isCompanionContext()) return
           menuReturnFocusRef.current = rowRef.current
           openMenu({ x: e.clientX, y: e.clientY })
         }}
@@ -734,7 +733,7 @@ export const SessionItem = memo(function SessionItem({ sessionId, session, famil
               )}
             </div>
           </div>
-          {lifecycleStatus?.type !== 'processing' && !isCompanionContext() && !sessionSummary.automationHeld && (
+          {lifecycleStatus?.type !== 'processing' && !sessionSummary.automationHeld && (
             // Lines up with the title line's status cell, which it covers while the row is hovered or focused.
             <span data-testid={`session-actions-${sessionId}`} className="absolute right-2.5 top-1.5 inline-flex h-5 shrink-0 items-center gap-0.5 opacity-0 pointer-events-none transition-opacity duration-100 group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto">
               {/* ui: raw button kept — inline-styled text action with its own colours; Button would restyle it. uam-sb-target gives it a 24px hit area. */}
@@ -774,8 +773,8 @@ export const SessionItem = memo(function SessionItem({ sessionId, session, famil
             </span>
           )}
         </>) : (<>
-        {(selected || (isCompanionContext() && isSelectedChat)) && (
-          <span role="img" aria-label={selected ? 'Selected for bulk actions' : 'Selected chat'} className="inline-flex shrink-0" style={{ color: 'var(--accent)' }}>
+        {selected && (
+          <span role="img" aria-label="Selected for bulk actions" className="inline-flex shrink-0" style={{ color: 'var(--accent)' }}>
             <Check size={12} aria-hidden />
           </span>
         )}
@@ -801,11 +800,10 @@ export const SessionItem = memo(function SessionItem({ sessionId, session, famil
           </span>
         )}
         {!editing && isPinned && (
-          // Keeps the 12px pin's place in the row; the 24px hit area overlaps only the gaps either side. On the desktop
-          // it is a pointer shortcut out of the Tab order, since the row's pin chip and menu cover it by keyboard; the
-          // phone companion has neither, so there it stays a Tab stop.
+          // Keeps the 12px pin's place in the row; the 24px hit area overlaps only the gaps either side. It is a
+          // pointer shortcut out of the Tab order, since the row's pin chip and menu cover it by keyboard.
           <IconButton
-            tabIndex={isCompanionContext() ? undefined : -1}
+            tabIndex={-1}
             size="sm"
             label={multiSelected ? 'Unpin selected chats' : `Unpin ${sessionName}`}
             tooltip={multiSelected ? 'Unpin selected chats' : 'Unpin chat'}
@@ -901,7 +899,6 @@ export const SessionItem = memo(function SessionItem({ sessionId, session, famil
 
         {!editing && !activityLayout && <div
           data-testid={`session-actions-${sessionId}`}
-          style={isCompanionContext() ? { display: 'none' } : undefined}
           // The 24px hit areas reach 2px past the chips' painted tiles, so the group sits 2px further right and the
           // more-actions tile keeps its place; the tiles themselves are now 4px apart (2px before).
           className={`absolute ${lifecycleStatus ? 'right-[28px]' : 'right-2'} flex items-center transition-opacity duration-100 ${
