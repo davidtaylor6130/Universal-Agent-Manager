@@ -673,33 +673,6 @@ describe('SessionItem status icons', () => {
     host.remove()
   })
 
-  it('marks only the exact active chat in the companion branch list', () => {
-    const previousPath = window.location.pathname
-    window.history.pushState({}, '', '/companion')
-    const rootSession = { ...makeSession(), id: 'chat-root', branchRootChatId: 'chat-root' }
-    const branchSession = { ...makeSession(), id: 'chat-branch', parentChatId: 'chat-root', branchRootChatId: 'chat-root' }
-    useAppStore.setState({ sessions: [rootSession, branchSession], activeSessionId: 'chat-root' })
-    const host = document.createElement('div')
-    document.body.appendChild(host)
-    const root = createRoot(host)
-    act(() => root.render(<>
-      <SessionItem sessionId="chat-root" session={rootSession} familySessionIds={['chat-root', 'chat-branch']} />
-      <SessionItem sessionId="chat-branch" session={branchSession} familySessionIds={['chat-root', 'chat-branch']} />
-    </>))
-
-    const frame = (id: string) => host.querySelector('[data-testid="session-row-' + id + '"]')!.closest('.uam-sb-row')!
-    expect(frame('chat-root').querySelector('[aria-label="Selected chat"]')).toBeTruthy()
-    expect(frame('chat-branch').querySelector('[aria-label="Selected chat"]')).toBeNull()
-
-    act(() => useAppStore.setState({ activeSessionId: 'chat-branch' }))
-    expect(frame('chat-root').querySelector('[aria-label="Selected chat"]')).toBeNull()
-    expect(frame('chat-branch').querySelector('[aria-label="Selected chat"]')).toBeTruthy()
-
-    act(() => root.unmount())
-    host.remove()
-    window.history.pushState({}, '', previousPath)
-  })
-
   it('keeps a failed delete confirmation visible with its error', async () => {
     useAppStore.setState({ deleteSessions: vi.fn(async () => false) })
     const { host, root } = renderSessionItem()

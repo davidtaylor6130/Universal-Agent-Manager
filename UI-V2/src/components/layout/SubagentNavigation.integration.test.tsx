@@ -382,29 +382,6 @@ describe('David subagent catalogue and pane navigation', () => {
     expect(sanitizeCppChat({ id: 'old', subagentParentChatId: 12, subagentParentCreatedAt: {} })!.subagentParentChatId).toBeUndefined()
   })
 
-  it('separates retained desktop and companion windows for the same actual pane and chat', async () => {
-    const previousPath = window.location.pathname
-    const source = { ...parent, id: 'viewport-client-isolation', name: 'Viewport isolation', importedReadOnly: true }
-    const messages = Array.from({ length: 60 }, (_, index) => ({ id: `viewport-message-${index}`, sessionId: source.id,
-      role: index % 2 === 0 ? 'user' as const : 'assistant' as const, content: `viewport authored message ${index}`, createdAt: new Date(index) }))
-    useAppStore.setState({ sessions: [source], activeSessionId: source.id, messages: { [source.id]: messages } })
-    writeChatGridLayout(setChatInLeaf(defaultChatGridLayout, source.id, defaultChatGridLayout.activeLeafId))
-    try {
-      window.history.pushState({}, '', '/')
-      await act(async () => root.render(<MainPanel />))
-      expect(host.textContent).toContain('viewport authored message 0')
-      await act(async () => root.render(<div />))
-      window.history.pushState({}, '', '/companion')
-      await act(async () => root.render(<MainPanel />))
-      expect(host.textContent).not.toContain('viewport authored message 0')
-      expect(host.textContent).toContain('viewport authored message 59')
-      expect(host.textContent).toContain('Show earlier messages')
-    } finally {
-      await act(async () => root.render(<div />))
-      window.history.pushState({}, '', previousPath)
-    }
-  })
-
   it('accepts only safe nonnegative count metadata and reconciles a count-only update', () => {
     for (const count of [undefined, -1, 0.5, '2', Number.MAX_SAFE_INTEGER + 1]) {
       const raw = sanitizeCppChat({ id: parent.id, managedSubagentCount: count })!

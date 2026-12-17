@@ -22,7 +22,7 @@ These pages preserve useful source-level details from the trial base, outside th
 | [Persistence](architecture/app-state-persistence.md) | Storage/cache relationships |
 | [Data-folder transition](data-folder-transition.md) | Preference and stopped handoff/rollback implemented in source; live activation gated |
 | [React/CEF](architecture/react-cef-transport.md) | Bridge and history transport |
-| [Companion protocol](companion-protocol.md) | Restricted shared HTTP API for browser and native phone clients |
+| [Companion protocol](companion-protocol.md) | Restricted HTTP API for the native iPhone client |
 | [Execution hosts](architecture/execution-hosts.md) | Helper and routing details |
 | [Memory](architecture/durable-memory.md) | Recall/extraction policy and file delivery |
 | [Permissions](architecture/permissions-notifications.md) | Native/UAM approval mapping and imports |

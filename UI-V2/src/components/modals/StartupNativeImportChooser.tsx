@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Check, Download, EyeOff, FolderPlus, Loader2, RefreshCw, X, XCircle } from 'lucide-react'
 import { useAppStore } from '../../store/useAppStore'
-import { isCompanionContext, sendToCEF } from '../../ipc/cefBridge'
+import { sendToCEF } from '../../ipc/cefBridge'
 import { parseStartupNativeImportPage, type StartupNativeImportPage, type StartupNativeImportStatus } from '../../types/startupNativeImports'
 import { fromViewportMenu, getTopmostModal, trapModalTab } from '../../utils/modalFocus'
 import { providerMetadataForId } from '../../utils/providerMetadata'
@@ -22,7 +22,7 @@ export function StartupNativeImportChooser() {
   const reviewedSequence = useRef(sequence)
   const [review, setReview] = useState<{ generation: string; sequence: number; folderId: string | null } | null>(null)
   useEffect(() => {
-    if (isCompanionContext() || !status.generation) return
+    if (!status.generation) return
     const explicit = reviewedSequence.current !== sequence
     reviewedSequence.current = sequence
     if (explicit || (status.phase === 'ready' && status.totalCount > 0 && !seen.current.has(status.generation))) {

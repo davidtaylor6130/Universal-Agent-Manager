@@ -44,7 +44,7 @@ import {
   type WindowsPowerShellPreference,
 } from '../../store/useAppStore'
 import { useTheme } from '../../hooks/useTheme'
-import { isCompanionContext, sendToCEF } from '../../ipc/cefBridge'
+import { sendToCEF } from '../../ipc/cefBridge'
 import {
   applyDocumentTheme,
   BUILT_IN_THEMES,
@@ -448,9 +448,6 @@ interface SettingsSection {
   icon: LucideIcon
 }
 
-/** Token management is desktop-only; the phone shares this page but has no route to it. */
-const AUTOMATION_SETTINGS_ENABLED = MOBILE_COMPANION_ENABLED && !isCompanionContext()
-
 const SETTINGS_SECTIONS: SettingsSection[] = [
   { id: 'permissions', label: 'Permissions', icon: Check },
   { id: 'permission-rules', label: 'Permission rules', icon: ShieldCheck },
@@ -461,7 +458,7 @@ const SETTINGS_SECTIONS: SettingsSection[] = [
   ...SUPPORTED_CLI_PROVIDER_IDS.map(id => ({ id: `provider:${id}` as SettingsSectionId, label: providerMetadataForId(id).shortName, icon: TerminalSquare })),
   ...(SSH_ENABLED ? [{ id: 'remote-hosts', label: 'Remote hosts', icon: Server }, { id: 'routing', label: 'SSH routing', icon: Route }] as SettingsSection[] : []),
   ...(MOBILE_COMPANION_ENABLED ? [{ id: 'phone', label: 'Phone', icon: Smartphone }] as SettingsSection[] : []),
-  ...(AUTOMATION_SETTINGS_ENABLED ? [{ id: 'automation', label: 'Automation', icon: Workflow }] as SettingsSection[] : []),
+  ...(MOBILE_COMPANION_ENABLED ? [{ id: 'automation', label: 'Automation', icon: Workflow }] as SettingsSection[] : []),
   { id: 'voice-input', label: 'Voice input', icon: Mic },
   { id: 'memory-settings', label: 'Memory settings', icon: Brain },
   { id: 'memory-store', label: 'Memory store', icon: MemoryStick },
@@ -483,7 +480,7 @@ const SETTINGS_SECTIONS: SettingsSection[] = [
 const SETTINGS_SECTION_ALIASES: Partial<Record<string, SettingsSectionId>> = { typography: 'appearance' }
 
 const SETTINGS_GROUPS: { label: string; sections: SettingsSectionId[] }[] = [
-  { label: 'General', sections: ['appearance', 'defaults', ...(MOBILE_COMPANION_ENABLED ? ['phone' as const] : []), ...(AUTOMATION_SETTINGS_ENABLED ? ['automation' as const] : []), 'voice-input'] },
+  { label: 'General', sections: ['appearance', 'defaults', ...(MOBILE_COMPANION_ENABLED ? ['phone' as const] : []), ...(MOBILE_COMPANION_ENABLED ? ['automation' as const] : []), 'voice-input'] },
   { label: 'Providers', sections: ['provider-summary', ...SUPPORTED_CLI_PROVIDER_IDS.map(id => `provider:${id}` as SettingsSectionId)] },
   { label: 'Connections', sections: [...(SSH_ENABLED ? ['remote-hosts' as const, 'routing' as const] : []), 'mcp-servers'] },
   { label: 'Agent preferences', sections: ['central-configuration', 'agents', 'markdown-store', 'memory-settings', 'memory-store', 'shell-actions', 'goal-loops', 'compute-pools'] },
@@ -1802,7 +1799,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
           control={<Switch hideLabel label="Allow Keychain prompts from phone" checked={companionSettings?.allowKeychainPrompts === true}
             disabled={!companionSettings?.configured || companionBusy} onChange={(event) => void changeCompanion('setCompanionKeychainPrompts', { allowed: event.target.checked })} />}
         /></Reveal>
-        <SettingRow title="Access token" description="For manual entry in the iPhone app or browser. Copying keeps the current token, so paired devices stay connected. QR pairing also sets up certificate trust."
+        <SettingRow title="Access token" description="For manual entry in the iPhone app. Copying keeps the current token, so paired devices stay connected. QR pairing also sets up certificate trust."
           control={<Button size="sm" variant="secondary" leadingIcon={copyIcon('token')} aria-label="Copy token" disabled={!companionSettings?.configured || companionBusy} onClick={() => void copyCompanion('token')}>{copyLabel('token', 'Copy token')}</Button>} />
         <PhoneTokenRegenerateRow configured={Boolean(companionSettings?.configured)} disabled={companionBusy} />
         <Reveal open={Boolean(address)}><PhonePairingPanel url={companionSettings?.effectiveUrl || address} enabled={Boolean(ready)} /></Reveal>
@@ -2335,7 +2332,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
     }
 
     if (MOBILE_COMPANION_ENABLED && selectedSection === 'phone') return <div className="grid gap-0">{renderPhoneAccess()}</div>
-    if (MOBILE_COMPANION_ENABLED && selectedSection === 'automation' && AUTOMATION_SETTINGS_ENABLED) return <AutomationSettings />
+    if (MOBILE_COMPANION_ENABLED && selectedSection === 'automation') return <AutomationSettings />
 
     if (selectedSection === 'agents') {
       const selectableCustomAgents = activeUamAgents

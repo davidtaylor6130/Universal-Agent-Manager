@@ -1,5 +1,4 @@
 import { MessageSquare } from 'lucide-react'
-import { isCompanionContext } from '../../ipc/cefBridge'
 import type { Session } from '../../types/session'
 import { Button } from '../ui'
 import { QuestionCollapse } from './QuestionInput'
@@ -21,8 +20,8 @@ export function AutomationStartQuestion({ session, open, error, onStart }: { ses
         {error && <p role="alert" className="qr-error">{error}</p>}
       </div>
       <footer className="qr-footer">
-        <span className="qr-status" role="status">{isCompanionContext() ? 'Start it on the computer.' : ''}</span>
-        {!isCompanionContext() && <div className="qr-actions"><Button type="button" variant="primary" size="sm" onClick={onStart}>Start chat</Button></div>}
+        <span className="qr-status" role="status"></span>
+        <div className="qr-actions"><Button type="button" variant="primary" size="sm" onClick={onStart}>Start chat</Button></div>
       </footer>
     </section>
   </QuestionCollapse>

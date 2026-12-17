@@ -2,7 +2,6 @@ import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent } f
 import { ExternalLink, Eye, EyeOff, KeyRound, Laptop, Lock, Server, ShieldCheck, TriangleAlert } from 'lucide-react'
 import { Button, IconButton, Notice, Reveal, Switch } from '../ui'
 import { useAppStore, type AcpPendingUserInput, type AcpSecretRequest, type AcpUserInputAnswers } from '../../store/useAppStore'
-import { isCompanionContext } from '../../ipc/cefBridge'
 import './SecretRequestCard.css'
 
 type Props = {
@@ -128,13 +127,12 @@ export function SecretRequestCard({ input, sessionId, onResolve }: Props)
     }
     const live = <span className="sr-only" aria-live="polite">{announcement}</span>
 
-    // The phone never takes a secret; a malformed request is not answerable here either.
-    if (!request || isCompanionContext())
+    // A malformed request is not answerable here.
+    if (!request)
     {
-        const text = request ? `${request.provider} asks for a secret: ${request.label}.` : 'UAM could not show this secret request.'
         return <div className="secret-card secret-card--readonly" data-testid="secret-request-card">
-            <Notice tone="info" title={text} dismissible={false}>{request ? 'Answer it on the computer.' : null}</Notice>
-            {!request && !isCompanionContext() && <Button size="sm" variant="ghost" loading={busy === 'deny'} onClick={() => void resolve('Deny', 'deny')}>Cancel request</Button>}
+            <Notice tone="info" title="UAM could not show this secret request." dismissible={false} />
+            <Button size="sm" variant="ghost" loading={busy === 'deny'} onClick={() => void resolve('Deny', 'deny')}>Cancel request</Button>
         </div>
     }
 

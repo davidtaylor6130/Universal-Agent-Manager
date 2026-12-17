@@ -550,44 +550,6 @@ describe('ChatView', () => {
       expect(create).toHaveBeenCalledTimes(2)
     } finally { act(() => root.unmount()); host.remove(); useAppStore.setState({ setGoal: originalCreate, sendAcpPrompt: originalSend }) }
   })
-  it('renders a smaller companion window on initial load and after switching chats', () => {
-    const previousPath = window.location.pathname
-    window.history.pushState({}, '', '/companion')
-    const firstSession = { ...useAppStore.getState().sessions[0], importedReadOnly: true }
-    const secondSession = { ...firstSession, id: 'chat-2', name: 'Second chat' }
-    const buildMessages = (chatId: string) => Array.from({ length: 60 }, (_, index) => ({
-      id: `${chatId}-message-${index}`,
-      sessionId: chatId,
-      role: index % 2 === 0 ? 'user' as const : 'assistant' as const,
-      content: `${chatId} message ${index}`,
-      createdAt: new Date(index),
-    }))
-    useAppStore.setState({
-      sessions: [firstSession, secondSession],
-      messages: { 'chat-1': buildMessages('chat-1'), 'chat-2': buildMessages('chat-2') },
-      acpBindingBySessionId: {
-        'chat-1': useAppStore.getState().acpBindingBySessionId['chat-1'],
-        'chat-2': { ...useAppStore.getState().acpBindingBySessionId['chat-1'], sessionId: 'native-2' },
-      },
-    })
-    const host = document.createElement('div')
-    document.body.appendChild(host)
-    const root = createRoot(host)
-
-    act(() => root.render(<ChatView session={firstSession} />))
-    expect(host.textContent).not.toContain('chat-1 message 0')
-    expect(host.textContent).toContain('chat-1 message 59')
-    expect(host.textContent).toContain('Show earlier messages')
-
-    act(() => root.render(<ChatView session={secondSession} />))
-    expect(host.textContent).not.toContain('chat-2 message 0')
-    expect(host.textContent).toContain('chat-2 message 59')
-
-    act(() => root.unmount())
-    host.remove()
-    window.history.pushState({}, '', previousPath)
-  })
-
   it('builds work metadata from the visible turn boundary and preserves its full summary', () => {
     const messages: Message[] = Array.from({ length: 400 }, (_, index) => ({
       id: `message-${index}`,
@@ -1750,9 +1712,7 @@ describe('ChatView', () => {
     host.remove()
   })
 
-  it.each(['local', 'ssh', 'companion'])('loads ordinary chat baseline review through the existing dialog on %s', async (surface) => {
-    const previousPath = window.location.pathname + window.location.search + window.location.hash
-    window.history.replaceState(null, '', surface === 'companion' ? '/companion' : '/')
+  it.each(['local', 'ssh'])('loads ordinary chat baseline review through the existing dialog on %s', async (surface) => {
     const status = {
       available: true, vcsTypes: ['git' as const], activeVcsType: 'git' as const,
       workspaceDirectory: '/tmp/project', branchOrRevision: 'main',
@@ -1783,11 +1743,9 @@ describe('ChatView', () => {
     await act(async () => { (host.querySelector('[aria-label="Review changes to src/chat.ts"]') as HTMLButtonElement).click(); await Promise.resolve() })
     expect(getVcsFileDiff).toHaveBeenCalledWith('chat-1', 'src/chat.ts', 'git', 'chat')
     expect(document.body.querySelector('[aria-label="Changes in src/chat.ts"]')?.textContent).toContain('Since this chat began')
-    if (surface === 'companion') expect((host.querySelector('[aria-label="Open commit panel"]') as HTMLElement).style.display).toBe('none')
     } finally {
       act(() => root.unmount())
       host.remove()
-      window.history.replaceState(null, '', previousPath)
     }
   })
 
@@ -3435,28 +3393,6 @@ describe('ChatView', () => {
       expect(useAppStore.getState().messages['chat-1'][0].attachments).toEqual([image, skill])
       expect(readChatComposerDraft('chat-1').text).toBe('Independent draft')
     } finally { act(() => root.unmount()); host.remove(); useAppStore.setState({ retryFailedMessage: previous.retryFailedMessage }) }
-  })
-
-  it('preserves companion branch and retry restrictions for readable legacy unsent inputs', () => {
-    const previousPath = window.location.pathname
-    const previous = useAppStore.getState()
-    window.history.pushState({}, '', '/companion')
-    useAppStore.setState((state) => ({ discoverProviderModels: vi.fn(async () => true),
-      messages: { 'chat-1': [{ ...state.messages['chat-1'][0], content: 'Companion unsent input', acpPromptNotSent: true, interrupted: true }] },
-      acpBindingBySessionId: { 'chat-1': { ...state.acpBindingBySessionId['chat-1'], processing: false, running: false,
-        turnEvents: [], toolCalls: [], pendingPermission: null, pendingUserInput: null,
-        unsentMessageIndices: [0], recoverableUnsentMessageIndices: [0] } } }))
-    const host = document.createElement('div'); document.body.append(host); const root = createRoot(host)
-    try {
-      act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
-      const recovery = host.querySelector('[data-unsent-message-index="0"]')!
-      expect(recovery.textContent).toContain('Companion unsent input')
-      expect(recovery.querySelector('[aria-label="Edit unsent message"]')).toBeNull()
-      expect(recovery.querySelector('[aria-label="Retry message"]')).toBeNull()
-      expect(recovery.querySelector('[aria-label="Remove unsent prompt"]')).toBeNull()
-      expect(recovery.querySelector('[aria-label="Edit message in new branch"]')).toBeNull()
-      expect(recovery.querySelector('article[aria-label="You"][data-delivery="unsent"]')).not.toBeNull()
-    } finally { act(() => root.unmount()); host.remove(); window.history.pushState({}, '', previousPath); useAppStore.setState({ discoverProviderModels: previous.discoverProviderModels }) }
   })
 
   it('keeps portable read-only unsent history readable when native recovery metadata is absent', () => {
@@ -5876,27 +5812,6 @@ describe('ChatView', () => {
       act(() => root.unmount())
       host.remove()
       window.cefQuery = previousCefQuery
-    }
-  })
-
-  it('tells companion users about the keyboard microphone in the placeholder and the mic tooltip', () => {
-    const previousPath = window.location.pathname
-    const previousDiscovery = useAppStore.getState().discoverProviderModels
-    useAppStore.setState({ discoverProviderModels: vi.fn(async () => true) })
-    window.history.replaceState(null, '', '/companion')
-    const host = document.createElement('div')
-    document.body.appendChild(host)
-    const root = createRoot(host)
-    try {
-      act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
-      expect((host.querySelector('textarea') as HTMLTextAreaElement).placeholder.endsWith('· keyboard mic for dictation')).toBe(true)
-      // Companion dictation is disabled here, so its Tooltip is unreachable; the placeholder carries the keyboard-mic hint.
-      expect((host.querySelector('button[data-dictation-state="idle"]') as HTMLButtonElement).getAttribute('aria-disabled')).toBe('true')
-    } finally {
-      act(() => root.unmount())
-      host.remove()
-      window.history.replaceState(null, '', previousPath)
-      useAppStore.setState({ discoverProviderModels: previousDiscovery })
     }
   })
 
@@ -10815,26 +10730,6 @@ describe('ChatView', () => {
     } finally { act(() => root.unmount()); host.remove() }
   })
 
-  it('does not send folder paths dropped on the browser companion to the desktop app', async () => {
-    const previousPath = window.location.pathname
-    window.history.pushState({}, '', '/companion')
-    const stageChatAttachments = vi.fn(async () => [])
-    useAppStore.setState({ stageChatAttachments })
-    const host = document.createElement('div')
-    document.body.appendChild(host)
-    const root = createRoot(host)
-    try {
-      await act(async () => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
-      await dropUriList(host, 'file:///Users/me/secrets\n')
-      expect(stageChatAttachments).not.toHaveBeenCalled()
-      expect(reportedText()).toContain('Add attachments from the desktop app.')
-      expect(host.querySelector('button[aria-label="Remove secrets attachment"]')).toBeNull()
-    } finally {
-      act(() => root.unmount()); host.remove()
-      window.history.pushState({}, '', previousPath)
-    }
-  })
-
   it('does not block normal text paste in the composer', async () => {
     const stageChatAttachments = vi.fn((_sessionId, items) => Promise.resolve([
       {
@@ -10987,11 +10882,10 @@ describe('ChatView', () => {
     host.remove()
   })
 
-  it.each(['/', '/companion'])('allows model selection with one provider at %s', (path) => {
+  it('allows model selection with one provider', () => {
     const originalDiscovery = useAppStore.getState().discoverProviderModels
     const discover = vi.fn().mockResolvedValue(true)
     useAppStore.setState({ discoverProviderModels: discover })
-    window.history.replaceState(null, '', path)
     useAppStore.setState((state) => ({ acpBindingBySessionId: { 'chat-1': { ...state.acpBindingBySessionId['chat-1'], processing: false, lifecycleState: 'ready', pendingPermission: null } } }))
     useAppStore.setState({
       providers: [
@@ -11007,8 +10901,7 @@ describe('ChatView', () => {
       root.render(<ChatView session={useAppStore.getState().sessions[0]} />)
     })
 
-    if (path === '/companion') expect(discover).toHaveBeenCalledWith('chat-1', '', '', '', true)
-    else expect(discover).not.toHaveBeenCalled()
+    expect(discover).not.toHaveBeenCalled()
 
     const selector = host.querySelector('button[aria-label="Select provider and model"]') as HTMLButtonElement
     expect(selector).toBeTruthy()
@@ -11021,7 +10914,6 @@ describe('ChatView', () => {
     })
     useAppStore.setState({ discoverProviderModels: originalDiscovery })
     host.remove()
-    window.history.replaceState(null, '', '/')
   })
 
   it.each([
