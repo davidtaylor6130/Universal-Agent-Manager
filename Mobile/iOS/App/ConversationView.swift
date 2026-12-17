@@ -318,7 +318,7 @@ struct MessageContent: View
                 HStack
                 {
                     Spacer(minLength: 35)
-                    Text(message.content).font(.system(size: 16)).lineSpacing(4).textSelection(.enabled)
+                    Text(message.content).font(.callout).lineSpacing(4).textSelection(.enabled)
                         .padding(15).background(UAMTheme.surface, in: .rect(cornerRadius: 22))
                 }
             }
@@ -381,7 +381,7 @@ struct MessageContent: View
             {
                 HStack(spacing: 14)
                 {
-                    Button { UIPasteboard.general.string = message.content } label: { Image(systemName: "document.on.document").frame(width: 44, height: 36) }.accessibilityLabel("Copy message")
+                    Button { UIPasteboard.general.string = message.content } label: { Image(systemName: "document.on.document").frame(width: 44, height: 44).contentShape(Rectangle()) }.accessibilityLabel("Copy message")
                     if let date = parseWireDate(message.raw.text("createdAt")) { Text(date, style: .time).font(.caption2) }
                 }.font(.caption).foregroundStyle(.tertiary)
             }
@@ -549,7 +549,7 @@ struct MessageContent: View
                     Spacer(minLength: 0)
                     if openingSubagentID == tool.text("id") { ProgressView().controlSize(.mini).accessibilityLabel("Loading subagent conversation") }
                     else { Image(systemName: "chevron.forward").font(.caption2).padding(.top, 4) }
-                }.font(.system(size: 13)).foregroundStyle(.secondary).padding(.vertical, 7).frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
+                }.font(.footnote).foregroundStyle(.secondary).padding(.vertical, 7).frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
                     .padding(.horizontal, tool.flag("isSubAgent") ? 13 : 0)
                     .overlay { if tool.flag("isSubAgent") { RoundedRectangle(cornerRadius: 14).stroke(.quaternary) } }
             }.buttonStyle(.plain)

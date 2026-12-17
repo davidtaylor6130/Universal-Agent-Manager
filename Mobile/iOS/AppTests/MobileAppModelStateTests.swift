@@ -114,6 +114,150 @@ import UAMKit
         XCTAssertTrue(gate.seenActions.isEmpty, "Rejected targets must never reach the companion")
     }
 
+    func testRetryingAnUneditedDraftReusesItsSendIdempotencyID() async throws
+    {
+        var ids: [String] = []
+        let model = try model(handler: { action, payload in
+            if action == "sendAcpPrompt"
+            {
+                ids.append(payload["sendIdempotencyId"] as? String ?? "")
+                // The first two attempts lose their reply; the edited draft's send is acknowledged.
+                if ids.count <= 2 { throw CompanionError.network(code: -1001) }
+            }
+            if action == "getInitialState" { return ["chats": [["id": "a", "providerId": "codex-cli"]], "folders": [], "bootId": "test", "settings": [:], "providers": []] }
+            if action == "getChatMessages" { return ["chatId": "a", "startIndex": 0, "totalCount": 0, "messages": []] }
+            return [:]
+        })
+        model.connected = true
+        await model.refresh(force: true); model.activeChatID = "a"
+        _ = await model.openChat("a")
+        model.draft = ComposerDraft(text: "once")
+        await model.sendDraft()
+        XCTAssertEqual(model.draft.text, "once", "A lost reply keeps the draft")
+        await model.sendDraft()
+        XCTAssertEqual(ids.count, 2)
+        XCTAssertFalse(ids[0].isEmpty)
+        XCTAssertEqual(ids[0], ids[1], "Retrying the same unedited draft must let the computer recognise the duplicate")
+        model.draft.text = "edited"
+        await model.sendDraft()
+        XCTAssertNotEqual(ids[2], ids[0], "An edited draft is a new message")
+    }
+
+    func testHeldUamControlAnswerShowsNoticeAndBlocksResendUntilItsInputEnds() async throws
+    {
+        var pending: WireObject = ["requestId": "uam-control:1", "questions": [["id": "computerUse"]]]
+        var answers = 0
+        let model = try model(handler: { action, _ in
+            if action == "resolveAcpUserInput" { answers += 1; throw CompanionError.http(status: 428) }
+            if action == "getInitialState" { return ["chats": [["id": "a", "acpSession": ["pendingUserInput": pending]]], "folders": [], "bootId": "test", "settings": [:], "providers": []] }
+            return [:]
+        })
+        model.connected = true
+        await model.refresh(force: true)
+        let payload: WireObject = ["chatId": "a", "requestId": "uam-control:1", "answers": ["computerUse": ["Allow"]]]
+        let key = MobileAppModel.confirmationKey("resolveAcpUserInput", payload)
+        let ok = await model.perform("resolveAcpUserInput", payload)
+        XCTAssertFalse(ok)
+        XCTAssertEqual(model.error, CompanionError.http(status: 428).localizedDescription, "A held answer shows the computer's confirmation notice")
+        XCTAssertTrue(model.isAwaitingDesktopConfirmation(key))
+        XCTAssertFalse(model.isAwaitingDesktopConfirmation(key, now: .now.addingTimeInterval(MobileAppModel.desktopConfirmationSeconds + 1)), "The hold ends at the desktop's deadline")
+        let resent = await model.perform("resolveAcpUserInput", payload)
+        XCTAssertFalse(resent)
+        XCTAssertEqual(answers, 1, "A held answer cannot queue a second confirmation")
+        await model.refresh(force: true)
+        XCTAssertTrue(model.isAwaitingDesktopConfirmation(key), "The hold survives while its input is still pending")
+        pending = [:]
+        await model.refresh(force: true)
+        XCTAssertFalse(model.isAwaitingDesktopConfirmation(key), "The hold ends with its pending input")
+    }
+
+    func testOtherHeldChangesShowNoticeWithoutHolding() async throws
+    {
+        let model = try model(handler: { action, _ in
+            if action == "setChatUamAgent" || action == "resolveAcpUserInput" { throw CompanionError.http(status: 428) }
+            return [:]
+        })
+        model.connected = true
+        _ = await model.perform("setChatUamAgent", ["chatId": "a", "agentId": "x"])
+        XCTAssertEqual(model.error, CompanionError.http(status: 428).localizedDescription)
+        model.error = nil
+        _ = await model.perform("resolveAcpUserInput", ["chatId": "a", "requestId": "provider-1"])
+        XCTAssertNotNil(model.error)
+        XCTAssertTrue(model.awaitingDesktopConfirmation.isEmpty, "Only UAM Control answers are held per request")
+    }
+
+    private func sendModel(_ reply: @escaping () throws -> WireObject) throws -> MobileAppModel
+    {
+        try model(handler: { action, _ in
+            if action == "sendAcpPrompt" { return try reply() }
+            if action == "getInitialState" { return ["chats": [["id": "a", "providerId": "codex-cli"]], "folders": [], "bootId": "test", "settings": [:], "providers": []] }
+            if action == "getChatMessages" { return ["chatId": "a", "startIndex": 0, "totalCount": 0, "messages": []] }
+            return [:]
+        })
+    }
+
+    func testDuplicateSendReplySettlesTheDraftLikeAnAcknowledgement() async throws
+    {
+        let model = try sendModel { ["duplicateSend": true, "originRequestId": "earlier"] }
+        model.connected = true
+        await model.refresh(force: true); model.activeChatID = "a"
+        _ = await model.openChat("a")
+        model.draft = ComposerDraft(text: "once")
+        await model.sendDraft()
+        XCTAssertEqual(model.draft.text, "", "The computer already admitted this message")
+        XCTAssertNil(model.error)
+    }
+
+    func testSendStillInProgressKeepsTheDraftAndShowsTheComputersMessage() async throws
+    {
+        let message = "This message is still being sent; check the chat before sending it again."
+        let model = try sendModel { throw CompanionError.conflict(message) }
+        model.connected = true
+        await model.refresh(force: true); model.activeChatID = "a"
+        _ = await model.openChat("a")
+        model.draft = ComposerDraft(text: "once")
+        await model.sendDraft()
+        XCTAssertEqual(model.draft.text, "once")
+        XCTAssertEqual(model.error, message)
+    }
+
+    func testHeldSettingsFormWaitsThenSavesOrRestoresItsDifference() async throws
+    {
+        var saves = 0
+        let model = try model(handler: { action, _ in
+            if action == "setProviderChatDefaults" { saves += 1; throw CompanionError.http(status: 428) }
+            return [:]
+        })
+        model.connected = true
+        model.capabilities = ["actions": ["setProviderChatDefaults"]]
+        let before = ["commandSafetyTier": "off"], submitted = ["commandSafetyTier": "yolo"]
+        func heldDraft() async -> ComputerSettingsDraft
+        {
+            let draft = ComputerSettingsDraft()
+            draft.load(before, connectionID: model.activeConnectionID)
+            draft.values = submitted
+            await draft.save(model: model, action: "setProviderChatDefaults", payload: [:])
+            return draft
+        }
+        let confirmed = await heldDraft()
+        XCTAssertTrue(confirmed.awaitingConfirmation)
+        XCTAssertNil(confirmed.error)
+        XCTAssertFalse(confirmed.changed, "Save stays off while the computer holds the change")
+        await confirmed.save(model: model, action: "setProviderChatDefaults", payload: [:])
+        XCTAssertEqual(saves, 1)
+        confirmed.reconcile(before)
+        XCTAssertTrue(confirmed.awaitingConfirmation, "Unchanged settings keep waiting before the deadline")
+        confirmed.reconcile(submitted)
+        XCTAssertFalse(confirmed.awaitingConfirmation)
+        XCTAssertTrue(confirmed.saved, "Settings matching the submission show as saved")
+
+        let expired = await heldDraft()
+        expired.reconcile(before, now: .now.addingTimeInterval(MobileAppModel.desktopConfirmationSeconds + 1))
+        XCTAssertFalse(expired.awaitingConfirmation)
+        XCTAssertEqual(expired.original, before)
+        XCTAssertTrue(expired.changed, "After the deadline the unsaved difference and Save come back")
+    }
+
     func testRunningTurnSendFollowsTheDesktopPreferenceAndOffersTheOtherAction() async throws
     {
         var chat: WireObject = ["id": "a", "providerId": "codex-cli", "acpSession": ["processing": true]]

@@ -579,9 +579,10 @@ struct ErrorStrip: View
     {
         HStack(alignment: .top, spacing: 9)
         {
-            Image(systemName: "exclamationmark.circle")
-            Text(message).font(.caption).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-            Button(action: dismiss) { Image(systemName: "xmark").frame(width: 24, height: 24) }.accessibilityLabel("Dismiss error")
-        }.foregroundStyle(.orange).padding(12).background(.orange.opacity(0.07))
+            // Orange marks the strip; the message itself stays primary so it keeps contrast in light mode.
+            Image(systemName: "exclamationmark.circle").foregroundStyle(.orange).padding(.top, 12)
+            Text(message).font(.caption).foregroundStyle(.primary).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(.top, 12)
+            Button(action: dismiss) { Image(systemName: "xmark").foregroundStyle(.secondary).frame(width: 44, height: 44).contentShape(Rectangle()) }.accessibilityLabel("Dismiss error")
+        }.padding(.leading, 12).padding(.bottom, 4).background(.orange.opacity(0.07))
     }
 }
