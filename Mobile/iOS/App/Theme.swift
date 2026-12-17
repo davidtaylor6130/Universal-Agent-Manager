@@ -19,6 +19,11 @@ enum UAMTheme
     /// Filter boxes and other solid square controls.
     static let control = adaptive(dark: 0x14161b, light: 0xffffff)
     static let line = Color(uiColor: .separator)
+    /// Dense reading size for messages, tables and the composer: 14 points at the default
+    /// text size, scaling with Dynamic Type like the subheadline style. SwiftUI text uses
+    /// `readingFont()`; UIKit text uses this font.
+    static let readingSize: CGFloat = 14
+    static var readingUIFont: UIFont { UIFontMetrics(forTextStyle: .subheadline).scaledFont(for: .systemFont(ofSize: readingSize)) }
 
     /// Desktop radius scale. Controls are rounded squares; only status and unread dots stay round.
     enum Radius
@@ -77,7 +82,7 @@ struct SectionLabel: View
     let text: String
     var body: some View
     {
-        Text(text.uppercased()).font(.uamMono(12, weight: .medium, relativeTo: .caption)).tracking(1.2)
+        Text(text.uppercased()).font(.uamMono(10.5, weight: .medium, relativeTo: .caption2)).tracking(1.1)
             .foregroundStyle(.secondary)
     }
 }
@@ -189,6 +194,26 @@ struct BottomChrome<Bar: View>: ViewModifier
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         let scene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
         return scene?.keyWindow?.safeAreaInsets.bottom
+    }
+}
+
+/// The dense reading size, rescaled whenever Dynamic Type changes.
+private struct ReadingFont: ViewModifier
+{
+    @ScaledMetric(relativeTo: .subheadline) private var size = UAMTheme.readingSize
+    var weight: Font.Weight
+    func body(content: Content) -> some View { content.font(.system(size: size, weight: weight)) }
+}
+
+extension View
+{
+    func readingFont(weight: Font.Weight = .regular) -> some View { modifier(ReadingFont(weight: weight)) }
+
+    /// Keeps a 44-point touch target around a denser row without growing its layout.
+    func denseHitArea(height: CGFloat = 30) -> some View
+    {
+        let extra = max(0, (44 - height) / 2)
+        return padding(.vertical, extra).contentShape(Rectangle()).padding(.vertical, -extra)
     }
 }
 

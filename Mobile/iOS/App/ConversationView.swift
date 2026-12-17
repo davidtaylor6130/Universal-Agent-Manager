@@ -65,9 +65,9 @@ struct ConversationView: View
                         {
                             ProgressView().controlSize(.mini).tint(UAMTheme.gold)
                             TimelineView(.periodic(from: .now, by: 1)) { timeline in
-                                Text(workingLabel(at: timeline.date)).font(.uamMono(14, relativeTo: .subheadline)).foregroundStyle(UAMTheme.gold)
+                                Text(workingLabel(at: timeline.date)).font(.uamMono(12, relativeTo: .footnote)).foregroundStyle(UAMTheme.gold)
                             }
-                        }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 20).padding(.vertical, 4)
+                        }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 20).padding(.vertical, 2)
                             .accessibilityElement(children: .combine)
                     }
                     if let context = model.draftContext, model.isDraftUnavailable(context)
@@ -169,10 +169,10 @@ struct ConversationView: View
                 {
                     HStack(spacing: 7)
                     {
-                        if let chat = model.chat { ProviderMark(id: chat.providerID, size: 19) }
-                        Text(model.chat?.title ?? "Chat").font(.headline).lineLimit(1)
+                        if let chat = model.chat { ProviderMark(id: chat.providerID, size: 16) }
+                        Text(model.chat?.title ?? "Chat").font(.subheadline.weight(.semibold)).lineLimit(1)
                     }
-                    Text(model.folderName(model.chat?.folderID ?? "")).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                    Text(model.folderName(model.chat?.folderID ?? "")).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }.buttonStyle(.plain).accessibilityLabel("Chat settings")
             HStack(spacing: 0)
@@ -218,7 +218,7 @@ struct ConversationView: View
         ScrollViewReader { scroll in
             ScrollView
             {
-                LazyVStack(alignment: .leading, spacing: 18)
+                LazyVStack(alignment: .leading, spacing: 12)
                 {
                     if model.historyStartIndex > 0
                     {
@@ -283,7 +283,7 @@ struct ConversationView: View
                     }
                     Color.clear.frame(height: 2).id("latest")
                         .onAppear { atBottom = true }.onDisappear { atBottom = false }
-                }.padding(.horizontal, 20).padding(.vertical, 20)
+                }.padding(.horizontal, 20).padding(.vertical, 10)
                     .frame(maxWidth: 720).frame(maxWidth: .infinity)
             }
             .scrollDismissesKeyboard(.interactively)
@@ -380,15 +380,15 @@ struct MessageContent: View
 
     var body: some View
     {
-        VStack(alignment: message.role == "user" ? .trailing : .leading, spacing: 13)
+        VStack(alignment: message.role == "user" ? .trailing : .leading, spacing: 8)
         {
             if message.role == "user"
             {
                 HStack
                 {
                     Spacer(minLength: 35)
-                    Text(message.content).font(.body).lineSpacing(2).textSelection(.enabled)
-                        .padding(.horizontal, 14).padding(.vertical, 11)
+                    Text(message.content).readingFont().lineSpacing(2).textSelection(.enabled)
+                        .padding(.horizontal, 12).padding(.vertical, 8)
                         .background(UAMTheme.accentSoft, in: .rect(cornerRadius: UAMTheme.Radius.lg))
                 }
             }
@@ -445,15 +445,15 @@ struct MessageContent: View
             if message.raw.number("processingTimeMs") > 0
             {
                 Text("Worked for \(Duration.milliseconds(Int64(message.raw.number("processingTimeMs"))).formatted(.units(allowed: [.hours, .minutes, .seconds], width: .abbreviated)))")
-                    .font(.uamMono(12.5, relativeTo: .caption)).foregroundStyle(UAMTheme.gold)
+                    .font(.uamMono(11.5, relativeTo: .caption)).foregroundStyle(UAMTheme.gold)
             }
             if !message.content.isEmpty
             {
-                HStack(spacing: 14)
+                HStack(spacing: 0)
                 {
-                    Button { UIPasteboard.general.string = message.content } label: { Image(systemName: "document.on.document").frame(width: 44, height: 44).contentShape(Rectangle()) }.accessibilityLabel("Copy message")
-                    if let date = parseWireDate(message.raw.text("createdAt")) { Text(date, style: .time).font(.uamMono(12.5, relativeTo: .caption2)) }
-                }.font(.caption).foregroundStyle(.tertiary)
+                    Button { UIPasteboard.general.string = message.content } label: { Image(systemName: "document.on.document").frame(width: 44, height: 44).contentShape(Rectangle()).padding(.vertical, -8) }.accessibilityLabel("Copy message")
+                    if let date = parseWireDate(message.raw.text("createdAt")) { Text(date, style: .time).font(.uamMono(11, relativeTo: .caption2)) }
+                }.font(.caption2).foregroundStyle(.tertiary).padding(.leading, -12)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -527,8 +527,8 @@ struct MessageContent: View
                 {
                     Text("\(tools.count) tool calls")
                     Spacer()
-                    Image(systemName: expandedToolGroups.contains(key) ? "chevron.down" : "chevron.right").font(.system(size: 14))
-                }.font(.callout).foregroundStyle(.secondary).frame(minHeight: 44).contentShape(Rectangle())
+                    Image(systemName: expandedToolGroups.contains(key) ? "chevron.down" : "chevron.right").font(.system(size: 11, weight: .semibold))
+                }.font(.footnote).foregroundStyle(.secondary).frame(minHeight: 36).contentShape(Rectangle())
             }.buttonStyle(.plain).accessibilityValue(expandedToolGroups.contains(key) ? "Expanded" : "Collapsed")
             if expandedToolGroups.contains(key) { ForEach(tools, id: \.selfID) { tool in toolRow(tool) } }
         }
@@ -543,13 +543,13 @@ struct MessageContent: View
                 if expandedToolGroups.contains(key) { expandedToolGroups.remove(key) }
                 else { expandedToolGroups.insert(key) }
             } label: {
-                HStack(spacing: 12)
+                HStack(spacing: 8)
                 {
-                    Image(systemName: "person.2").font(.system(size: 17)).frame(width: 22)
-                    Text("\(tools.count) subagents").font(.callout).foregroundStyle(.primary)
+                    Image(systemName: "person.2").font(.system(size: 12)).frame(width: 18)
+                    Text("\(tools.count) subagents").font(.footnote).foregroundStyle(.primary)
                     Spacer()
-                    Image(systemName: expandedToolGroups.contains(key) ? "chevron.down" : "chevron.right").font(.system(size: 14)).foregroundStyle(.secondary)
-                }.padding(.vertical, 11).frame(minHeight: 44).contentShape(Rectangle())
+                    Image(systemName: expandedToolGroups.contains(key) ? "chevron.down" : "chevron.right").font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
+                }.padding(.vertical, 4).frame(minHeight: 36).contentShape(Rectangle())
             }.buttonStyle(.plain).accessibilityValue(expandedToolGroups.contains(key) ? "Expanded" : "Collapsed")
             if expandedToolGroups.contains(key) { ForEach(tools, id: \.selfID) { item in toolRow(item, nested: true) } }
         }
@@ -622,7 +622,7 @@ struct MessageContent: View
 
     private func toolRow(_ tool: WireObject, nested: Bool = false) -> some View
     {
-        VStack(alignment: .leading, spacing: 8)
+        VStack(alignment: .leading, spacing: 4)
         {
             if storedChild
             {
@@ -640,24 +640,24 @@ struct MessageContent: View
                 else { openTool(tool) }
             } label: {
                 let subagent = tool.flag("isSubAgent")
-                HStack(alignment: .firstTextBaseline, spacing: 12)
+                HStack(alignment: .firstTextBaseline, spacing: 8)
                 {
                     Image(systemName: subagent ? "person.2" : tool.text("kind") == "execute" ? "terminal" : "hammer")
-                        .font(.system(size: 16)).frame(width: 22)
-                    VStack(alignment: .leading, spacing: 4)
+                        .font(.system(size: 12)).frame(width: 18)
+                    VStack(alignment: .leading, spacing: 2)
                     {
                         Text(ToolSummary(tool).displayTitle).foregroundStyle(subagent ? .primary : .secondary).lineLimit(2).multilineTextAlignment(.leading)
-                        if subagent { Text(tool.text("currentActivity", tool.text("status"))).font(.caption).lineLimit(1) }
+                        if subagent { Text(tool.text("currentActivity", tool.text("status"))).font(.caption2).lineLimit(1) }
                     }
                     Spacer(minLength: 0)
                     if openingSubagentID == tool.text("id") { ProgressView().controlSize(.mini).accessibilityLabel("Loading subagent conversation") }
                     else if !subagent, tool.text("status") == "completed"
-                    { Image(systemName: "checkmark").font(.system(size: 16, weight: .semibold)).foregroundStyle(UAMTheme.green).accessibilityLabel("Completed") }
+                    { Image(systemName: "checkmark").font(.system(size: 12, weight: .semibold)).foregroundStyle(UAMTheme.green).accessibilityLabel("Completed") }
                     else if !subagent, tool.text("status") == "failed"
-                    { Image(systemName: "xmark").font(.system(size: 15, weight: .semibold)).foregroundStyle(.red).accessibilityLabel("Failed") }
-                    else { Image(systemName: "chevron.forward").font(.system(size: 14)) }
-                }.font(.callout).foregroundStyle(.secondary).padding(.vertical, subagent ? 11 : 4).padding(.leading, nested ? 34 : 0)
-                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
+                    { Image(systemName: "xmark").font(.system(size: 12, weight: .semibold)).foregroundStyle(.red).accessibilityLabel("Failed") }
+                    else { Image(systemName: "chevron.forward").font(.system(size: 11, weight: .semibold)) }
+                }.font(.footnote).foregroundStyle(.secondary).padding(.vertical, subagent ? 6 : 2).padding(.leading, nested ? 26 : 0)
+                    .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading).contentShape(Rectangle())
                     // A lone subagent is a full-width row between hairlines, as on the desktop.
                     .overlay(alignment: .top) { if subagent, !nested { Rectangle().fill(UAMTheme.line).frame(height: 0.5) } }
                     .overlay(alignment: .bottom) { if subagent, !nested { Rectangle().fill(UAMTheme.line).frame(height: 0.5) } }

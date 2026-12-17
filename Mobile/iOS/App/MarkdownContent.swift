@@ -9,7 +9,7 @@ struct MarkdownContent: View
 
     var body: some View
     {
-        VStack(alignment: .leading, spacing: 10)
+        VStack(alignment: .leading, spacing: 8)
         {
             ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in content(for: block) }
         }
@@ -29,7 +29,7 @@ struct MarkdownContent: View
         case .table(let headers, let alignments, let rows):
             MarkdownTable(headers: headers, alignments: alignments, rows: rows)
         case .separator:
-            Divider().padding(.vertical, 4)
+            Divider().padding(.vertical, 2)
         }
     }
 }
@@ -237,10 +237,10 @@ private struct MarkdownParagraph: View
     var body: some View
     {
         Text(attributed)
-            .font(font)
+            .font(font ?? .system(size: readingSize))
             .foregroundStyle(isQuote ? Color.secondary : Color.primary)
             .italic(isQuote)
-            .lineSpacing(4)
+            .lineSpacing(2)
             .textSelection(.enabled)
             .padding(.leading, listPadding)
             .environment(\.openURL, OpenURLAction { url in
@@ -262,18 +262,21 @@ private struct MarkdownParagraph: View
         return false
     }
 
-    private var font: Font
+    @ScaledMetric(relativeTo: .subheadline) private var readingSize = UAMTheme.readingSize
+
+    /// Headings use text styles; body text uses the dense reading size.
+    private var font: Font?
     {
         if case .heading(let level) = kind
         {
             switch level
             {
-            case 1: return .system(.title2, weight: .semibold)
-            case 2: return .system(.title3, weight: .semibold)
-            default: return .headline
+            case 1: return .system(.title3, weight: .semibold)
+            case 2: return .headline
+            default: return .subheadline.weight(.semibold)
             }
         }
-        return .body
+        return nil
     }
 }
 
@@ -359,8 +362,8 @@ private struct MarkdownTable: View
                 MarkdownParagraph(bodyText: cells[column], kind: .normal)
                     .fontWeight(header ? .semibold : nil)
                     .multilineTextAlignment(alignment == .center ? .center : alignment == .trailing ? .trailing : .leading)
-                    .frame(minWidth: 100, maxWidth: 240, alignment: alignment == .center ? .center : alignment == .trailing ? .trailing : .leading)
-                    .padding(10)
+                    .frame(minWidth: 72, maxWidth: 220, alignment: alignment == .center ? .center : alignment == .trailing ? .trailing : .leading)
+                    .padding(.horizontal, 9).padding(.vertical, 6)
                     .background(header ? UAMTheme.raised : UAMTheme.surface)
                     .overlay(alignment: .bottom) { Divider() }
                     .accessibilityAddTraits(header ? .isHeader : [])
@@ -386,7 +389,7 @@ private struct MarkdownCodeBlock: View
             HStack
             {
                 Text((language.isEmpty ? "code" : language).uppercased())
-                    .font(.uamMono(11.5, weight: .semibold, relativeTo: .caption2)).tracking(1.4)
+                    .font(.uamMono(10.5, weight: .semibold, relativeTo: .caption2)).tracking(1.2)
                     .foregroundStyle(Color.secondary)
                     .textSelection(.enabled)
                 Spacer()
@@ -403,9 +406,9 @@ private struct MarkdownCodeBlock: View
                 {
                     // Icon only; the tick confirms the copy.
                     Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                        .font(.system(size: 15, weight: copied ? .semibold : .regular))
+                        .font(.system(size: 13, weight: copied ? .semibold : .regular))
                         .foregroundStyle(copied ? UAMTheme.green : Color.secondary)
-                        .frame(width: 44, height: 44).contentShape(.rect(cornerRadius: UAMTheme.Radius.xs))
+                        .frame(width: 44, height: 36).contentShape(.rect(cornerRadius: UAMTheme.Radius.xs))
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(copied ? "Code copied" : "Copy code")
@@ -418,11 +421,11 @@ private struct MarkdownCodeBlock: View
             {
                 Text(source)
                     .accessibilityIdentifier("markdownCodeContent")
-                    .font(.uamMono(13.5, relativeTo: .subheadline))
-                    .lineSpacing(3)
+                    .font(.uamMono(12.5, relativeTo: .footnote))
+                    .lineSpacing(2)
                     .textSelection(.enabled)
                     .foregroundStyle(Color.primary)
-                    .padding(12)
+                    .padding(.horizontal, 10).padding(.vertical, 8)
                     .fixedSize(horizontal: true, vertical: false)
             }
         }

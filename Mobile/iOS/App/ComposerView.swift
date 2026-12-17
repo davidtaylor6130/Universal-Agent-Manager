@@ -75,10 +75,13 @@ struct ComposerView: View
                     if let attachmentNotice
                     { Text(attachmentNotice).font(.caption).foregroundStyle(.secondary).padding(.horizontal, 14).padding(.top, 6) }
                 }
-                HStack(alignment: .top, spacing: 10)
+                // The mode word and the message share the reading size and the first line's centre,
+                // so "Build" sits on the same baseline as the placeholder.
+                HStack(alignment: .composerFirstLine, spacing: 8)
                 {
                     if let modeWord { modeWord.frame(height: 32) }
-                    editor.padding(.vertical, 6)
+                    editor.padding(.vertical, 8)
+                        .alignmentGuide(.composerFirstLine) { _ in 8 + 2 + UAMTheme.readingUIFont.lineHeight / 2 }
                 }.padding(.horizontal, 12)
                 if let activeTurn, canSend { activeTurnRow(activeTurn).padding(.horizontal, 6) }
                 if importing { ProgressView("Adding attachment…").font(.caption).padding(.horizontal, 14).padding(.bottom, 6) }
@@ -98,13 +101,13 @@ struct ComposerView: View
                     if let controls { controls }
                     else
                     {
-                        Button(action: onModels) { ComposerIcon { ProviderMark(id: providerID, size: 18) } }.buttonStyle(.plain)
+                        Button(action: onModels) { ComposerIcon { ProviderMark(id: providerID, size: 16) } }.buttonStyle(.plain)
                             .accessibilityLabel("Model").accessibilityValue(modelName.isEmpty ? "Choose model" : shortModelName(modelName))
                     }
                     Spacer(minLength: 0)
                     microphone
                     sendButton
-                }.padding(.horizontal, 2).padding(.vertical, -4)
+                }.padding(.horizontal, 2).padding(.vertical, -3)
             }
             .glassEffect(.regular, in: .rect(cornerRadius: radius))
         }
@@ -144,10 +147,10 @@ struct ComposerView: View
             if draft.text.isEmpty
             {
                 Text(readOnly ? "Read-only chat" : providerID.isEmpty ? "Ask anything…" : "Message \(providerName(providerID))").foregroundStyle(.secondary)
-                    .font(.body).padding(.top, 2).allowsHitTesting(false)
+                    .readingFont().padding(.top, 2).allowsHitTesting(false)
             }
             GrowingComposerText(text: $draft.text, focused: $focused)
-                .frame(minHeight: forceExpanded ? 56 : 26, maxHeight: 120)
+                .frame(minHeight: forceExpanded ? 52 : 20, maxHeight: 120)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("composerInput")
         }
@@ -162,8 +165,8 @@ struct ComposerView: View
             if UIImagePickerController.isSourceTypeAvailable(.camera)
             { Button("Take photo", systemImage: "camera") { cameraOpen = true } }
         } label: {
-            Image(systemName: "plus").font(.system(size: 16, weight: .semibold)).foregroundStyle(.white)
-                .frame(width: 30, height: 30).background(UAMTheme.accent, in: .rect(cornerRadius: UAMTheme.Radius.md))
+            Image(systemName: "plus").font(.system(size: 14, weight: .semibold)).foregroundStyle(.white)
+                .frame(width: 28, height: 28).background(UAMTheme.accent, in: .rect(cornerRadius: UAMTheme.Radius.md))
                 .frame(width: 44, height: 44).contentShape(.rect(cornerRadius: UAMTheme.Radius.md))
         }
         .accessibilityLabel("Add attachment").accessibilityIdentifier("addAttachment").disabled(sending || importing || speech.isActive)
@@ -192,7 +195,7 @@ struct ComposerView: View
             }
         } label: {
             Image(systemName: speech.isRecording ? "mic.fill" : "mic")
-                .font(.system(size: 17)).foregroundStyle(speech.isRecording ? UAMTheme.accent : .secondary)
+                .font(.system(size: 15)).foregroundStyle(speech.isRecording ? UAMTheme.accent : .secondary)
                 .frame(width: 44, height: 44).contentShape(.rect(cornerRadius: UAMTheme.Radius.md))
         }.buttonStyle(.plain)
             .accessibilityLabel(speech.isActive ? "Stop dictation" : "Dictate a message on this iPhone")
@@ -244,9 +247,9 @@ struct ComposerView: View
             {
                 RoundedRectangle(cornerRadius: UAMTheme.Radius.md).fill(stop ? Color.red.opacity(0.17) : canSend ? UAMTheme.accent : UAMTheme.accentSoft)
                 if sending { ProgressView().tint(.white) }
-                else if stop { RoundedRectangle(cornerRadius: 2.5).fill(.red).frame(width: 11, height: 11) }
-                else { Image(systemName: "arrow.up").font(.system(size: 16, weight: .semibold)).foregroundStyle(canSend ? .white : UAMTheme.accent) }
-            }.frame(width: 32, height: 32).padding(6).contentShape(.rect(cornerRadius: UAMTheme.Radius.md))
+                else if stop { RoundedRectangle(cornerRadius: 2).fill(.red).frame(width: 10, height: 10) }
+                else { Image(systemName: "arrow.up").font(.system(size: 14, weight: .semibold)).foregroundStyle(canSend ? .white : UAMTheme.accent) }
+            }.frame(width: 28, height: 28).padding(8).contentShape(.rect(cornerRadius: UAMTheme.Radius.md))
         }.buttonStyle(.plain).disabled(sending || importing || speech.isActive || (!canSend && !processing))
             .accessibilityLabel(processing && !canSend ? "Stop response" : activeTurn?.label ?? (processing ? "Queue message" : "Send message"))
             .accessibilityIdentifier("sendMessage")
@@ -352,7 +355,7 @@ struct GrowingComposerText: UIViewRepresentable
     func makeUIView(context: Context) -> UITextView
     {
         let view = UITextView()
-        view.font = .preferredFont(forTextStyle: .body)
+        view.font = UAMTheme.readingUIFont
         view.adjustsFontForContentSizeCategory = true
         view.backgroundColor = .clear
         view.textColor = .label
@@ -386,7 +389,8 @@ struct GrowingComposerText: UIViewRepresentable
         guard let width = proposal.width, width > 0 else { return nil }
         let size = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
         uiView.isScrollEnabled = size.height > 120
-        return CGSize(width: width, height: min(120, max(27, size.height)))
+        let line = ceil((uiView.font ?? UAMTheme.readingUIFont).lineHeight) + 4
+        return CGSize(width: width, height: min(120, max(line, size.height)))
     }
     @MainActor final class Coordinator: NSObject, UITextViewDelegate
     {
@@ -416,4 +420,12 @@ private struct CameraPhotoPicker: UIViewControllerRepresentable
         func imagePickerController(_ picker: UIImagePickerController, didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any])
         { if let image = info[.originalImage] as? UIImage { parent.onPhoto(image) }; parent.dismiss() }
     }
+}
+
+extension VerticalAlignment
+{
+    private enum ComposerFirstLine: AlignmentID
+    { static func defaultValue(in context: ViewDimensions) -> CGFloat { context[VerticalAlignment.center] } }
+    /// The centre of the composer's first text line.
+    static let composerFirstLine = VerticalAlignment(ComposerFirstLine.self)
 }

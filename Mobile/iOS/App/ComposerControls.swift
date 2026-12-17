@@ -50,7 +50,7 @@ struct ComposerModeWord: View
                 }
             }
         } label: {
-            Text(current.capitalized).font(.subheadline.weight(.semibold)).foregroundStyle(UAMTheme.accent)
+            Text(current.capitalized).readingFont(weight: .semibold).foregroundStyle(UAMTheme.accent)
                 .frame(minHeight: 44).contentShape(.rect)
         }
         .disabled(chat.readOnly || model.busyActions.contains("setChatUamAgent"))
@@ -176,7 +176,7 @@ struct ComposerIcon<Icon: View>: View
     var body: some View
     {
         icon.foregroundStyle(.secondary)
-            .frame(width: 32, height: 32)
+            .frame(width: 28, height: 28)
             .overlay(alignment: .topTrailing)
             { if on { Circle().fill(UAMTheme.accent).frame(width: 5, height: 5).padding(4).accessibilityHidden(true) } }
             .frame(width: 44, height: 44).contentShape(.rect(cornerRadius: UAMTheme.Radius.md))
@@ -188,6 +188,6 @@ extension ComposerIcon where Icon == AnyView
     init(symbol: String, on: Bool = false)
     {
         self.on = on
-        self.icon = AnyView(Image(systemName: symbol).font(.system(size: 17)))
+        self.icon = AnyView(Image(systemName: symbol).font(.system(size: 15)))
     }
 }
