@@ -375,7 +375,7 @@ export function UpdatesPanel({ monitor, onClose, closing = false }: { monitor: U
                       const reason = result.status === 'fulfilled' ? result.value.error?.trim() : ''
                       const targets = providers.length && index === 0 ? providers : helpers.slice(providers.length ? index - 1 : index, providers.length ? index : index + 1)
                       // A helper held back by work on its host offers Stop and update instead of failing.
-                      if (result.status === 'fulfilled' && targets.length === 1 && targets[0].remoteHostId && offerBusyHelper(targets[0], result.value)) return
+                      if (__UAM_FEATURE_SSH__ && result.status === 'fulfilled' && targets.length === 1 && targets[0].remoteHostId && offerBusyHelper(targets[0], result.value)) return
                       targets.forEach((update) => failRow(update, reason || 'Check its update status and retry.', reason))
                     })
                   } catch {
