@@ -43,6 +43,8 @@ namespace
 	std::unordered_map<std::string, uam::remote_install::ReattachProbes> g_remote_install_reattach_probes;
 	// What each host's forced install (the user's Stop and update) stopped, restarted once that install request settles.
 	std::unordered_map<std::string, uam::remote_install::ForcedStops> g_remote_install_forced_stops;
+	// Forced install requests per host whose callback is still held; the restart waits for the last one.
+	std::unordered_map<std::string, int> g_remote_install_forced_requests;
 	// Remote reconnects wait while this process holds a host's install or startup-save token, until commit or rollback (#771).
 	// A reservation for the busy-work wait holds only plain relaunches, so a reattach or stop retry there can still confirm.
 	[[maybe_unused]] const bool g_remote_install_probe_registered = []
@@ -70,13 +72,15 @@ namespace
 	// Outlasts the confirmed remote stop timeout, so an idle process stopped for the update is reported as stopping rather than as work.
 	constexpr std::chrono::seconds kRemoteInstallWaitLimit{45};
 	static_assert(kRemoteInstallWaitLimit.count() > static_cast<long long>(uam::acp_detail::kRemoteStopConfirmationTimeoutSeconds));
+	// How long a forced update's restart waits for another install on the host before restarting anyway.
+	constexpr std::chrono::minutes kRemoteInstallRestartLimit{30};
 
 	/// <summary>Observe existing cleanup on the UI poller before retrying the original installation.</summary>
 	class PendingRemoteInstallTask final : public CefTask
 	{
 	  public:
-		PendingRemoteInstallTask(std::weak_ptr<void> lifetime, std::function<bool(bool)> resume)
-		    : m_lifetime(std::move(lifetime)), m_resume(std::move(resume)), m_deadline(std::chrono::steady_clock::now() + kRemoteInstallWaitLimit) {}
+		PendingRemoteInstallTask(std::weak_ptr<void> lifetime, std::function<bool(bool)> resume, std::chrono::steady_clock::duration limit = kRemoteInstallWaitLimit)
+		    : m_lifetime(std::move(lifetime)), m_resume(std::move(resume)), m_deadline(std::chrono::steady_clock::now() + limit) {}
 		void Execute() override
 		{
 			if (m_lifetime.expired() || !m_resume) return;
@@ -208,6 +212,16 @@ void UamQueryHandler::HandleInstallRemoteHost(CefRefPtr<CefBrowser> browser,
 	// Fence before counting: a queued Git read that starts from here on is refused instead of launching the helper
 	// this request replaces. The fence lasts as long as the request's callback, so it ends with the install.
 	cb = new RemoteInstallScanPauseCallback(cb, m_app.remote_vcs_operation_leases_by_host_id[host.id].Fence());
+	// Git operations and input still being saved are never interrupted, so they refuse before anything is stopped and
+	// without the busy status: Stop and update could not clear them.
+	std::string refusal_code;
+	if (const std::string refusal = uam::remote_install::ForceRefusal(m_app, host.id, &refusal_code); !refusal.empty())
+	{
+		g_remote_install_reattach_probes.erase(host.id);
+		uam::diagnostics::Write("[remote-install] refused host_id=" + host.id + " reason=" + refusal_code);
+		cb->Failure(409, refusal);
+		return;
+	}
 	// Only the user's explicit Stop and update sets force; without it busy work refuses the install and nothing is stopped.
 	const bool force = payload.value("force", false);
 	if (force)
@@ -216,30 +230,42 @@ void UamQueryHandler::HandleInstallRemoteHost(CefRefPtr<CefBrowser> browser,
 		uam::remote_install::ForcedStops& forced = g_remote_install_forced_stops[host.id];
 		uam::remote_install::ForceStopHostWork(m_app, host.id, forced);
 		if (first)
-		{
 			uam::diagnostics::Write("[remote-install] forced host_id=" + host.id + " chats=" + std::to_string(forced.chats.size()) +
 			    " cli=" + std::to_string(forced.recheck_provider_ids.size()));
-			// Released with the last copy of this request's callback, after every wait, re-entry and stage has settled.
-			const std::weak_ptr<void> lifetime = m_asyncLifetime;
-			cb = new RemoteInstallScanPauseCallback(cb, std::shared_ptr<void>(nullptr, [this, lifetime, browser, host_id = host.id](void*)
+		// Each forced request (re-entries included) holds the restart until its callback, after every wait and stage, is released.
+		++g_remote_install_forced_requests[host.id];
+		const std::weak_ptr<void> lifetime = m_asyncLifetime;
+		cb = new RemoteInstallScanPauseCallback(cb, std::shared_ptr<void>(nullptr, [this, lifetime, browser, host_id = host.id](void*)
+		{
+			if (lifetime.expired()) return;
+			if (const auto live = g_remote_install_forced_requests.find(host_id); live != g_remote_install_forced_requests.end() && --live->second > 0) return;
+			g_remote_install_forced_requests.erase(host_id);
+			CefRefPtr<PendingRemoteInstallTask> restart = new PendingRemoteInstallTask(lifetime, [this, browser, host_id, stops = std::optional<uam::remote_install::ForcedStops>(),
+			    settle = std::optional<std::chrono::steady_clock::time_point>()](bool expired) mutable
 			{
-				if (lifetime.expired()) return;
-				CefRefPtr<PendingRemoteInstallTask> restart = new PendingRemoteInstallTask(lifetime, [this, browser, host_id, stops = std::optional<uam::remote_install::ForcedStops>()](bool expired) mutable
+				// A newer Stop and update on this host owns the restart; hand it what this one stopped.
+				if (g_remote_install_forced_requests.contains(host_id))
 				{
-					if (!stops)
-					{
-						auto node = g_remote_install_forced_stops.extract(host_id);
-						if (node.empty()) return true;
-						stops = std::move(node.mapped());
-					}
-					if (!uam::remote_install::RestartForcedStops(m_app, host_id, *stops, expired)) return false;
-					RefreshUsageTargets();
-					uam::PushStateUpdateIfChanged(browser, m_app);
+					if (stops) uam::remote_install::MergeForcedStops(g_remote_install_forced_stops[host_id], *stops);
 					return true;
-				});
-				(void)CefPostTask(TID_UI, restart);
-			}));
-		}
+				}
+				// Another install holds the host; nothing relaunches against a helper being replaced.
+				if (g_remote_install_tokens.contains(host_id) && !expired) return false;
+				if (!stops)
+				{
+					auto node = g_remote_install_forced_stops.extract(host_id);
+					if (node.empty()) return true;
+					stops = std::move(node.mapped());
+				}
+				const auto now = std::chrono::steady_clock::now();
+				if (!settle) settle = now + kRemoteInstallWaitLimit;
+				if (!uam::remote_install::RestartForcedStops(m_app, host_id, *stops, expired || now >= *settle)) return false;
+				RefreshUsageTargets();
+				uam::PushStateUpdateIfChanged(browser, m_app);
+				return true;
+			}, kRemoteInstallRestartLimit);
+			(void)CefPostTask(TID_UI, restart);
+		}));
 	}
 	uam::remote_install::HostRuntimeBlockReason block_reason = uam::remote_install::HostRuntimeBlockReason::None;
 	std::string block_chat_id;
@@ -358,6 +384,8 @@ void UamQueryHandler::HandleInstallRemoteHost(CefRefPtr<CefBrowser> browser,
 					    named.empty() ? std::string("Work on this host has not finished stopping; try the update again in a moment.") : named);
 					return true;
 				}
+				// A turn that reconnected during a forced wait is stopped (and continued afterwards) like the rest.
+				if (force) uam::remote_install::ForceStopHostWork(m_app, reserved.id, g_remote_install_forced_stops[reserved.id]);
 				// A reattach that became idle during the wait is stopped too.
 				(void)uam::remote_install::QuiesceRetainedProcessesOnHost(m_app, reserved.id, &g_remote_install_reattach_probes[reserved.id]);
 				if (uam::remote_install::HostHasRuntimeWork(m_app, reserved.id, uam::remote_install::HostWorkScope::InstallWait, nullptr, nullptr,

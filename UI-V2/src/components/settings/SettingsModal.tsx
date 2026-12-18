@@ -2829,7 +2829,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
               status={remoteHostStatus(openRemoteHost)}
               control={<div className="flex items-center gap-1">{remoteHostActions(openRemoteHost)}</div>}
             />
-            <div ref={installFocusRef(openRemoteHost.id)} tabIndex={-1} role="group" aria-label={`${openRemoteHost.label} helper`}>
+            <div ref={installFocusRef(openRemoteHost.id)} data-host-helper={openRemoteHost.id} tabIndex={-1} role="group" aria-label={`${openRemoteHost.label} helper`}>
               <ProgressFill label={`Remote host task running on ${openRemoteHost.label}`} indeterminate active={isRemoteHostBusy(openRemoteHost.id)}>
                 <SettingRow title="Helper location" description={<span className="font-mono">home / {openRemoteHost.runnerDirectory || (openRemoteHost.platform === 'windows' ? '.uam/runner' : '.local/share/uam/runner')}</span>} />
               </ProgressFill>
@@ -3384,6 +3384,9 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
       {SSH_ENABLED && <RemoteHelperBusyDialog
         choice={busyRemoteInstall}
         settingsOwned
+        // The host's Open button (list) or helper status (host page); the Install button is disabled while the request ran.
+        returnFocusTo={() => [...(dialogRef.current?.querySelectorAll<HTMLElement>('.uam-settings-page:not(.uam-settings-page--leaving) [data-host-open], .uam-settings-page:not(.uam-settings-page--leaving) [data-host-helper]') ?? [])]
+          .find((element) => (element.dataset.hostOpen ?? element.dataset.hostHelper) === busyRemoteInstall?.host.id) ?? dialogRef.current}
         onLater={() => setBusyRemoteInstall(null)}
         onStopAndUpdate={() => {
           if (!busyRemoteInstall) return

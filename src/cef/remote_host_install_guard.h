@@ -576,17 +576,66 @@ namespace uam::remote_install
 		std::vector<std::string> recheck_provider_ids; // provider CLI work set aside on the host, checked again afterwards
 	};
 
-	/// <summary>The user's Stop and update: stops this host's chat processes, CLI View terminals and provider CLI checks or
-	/// updates through their usual stop paths, and records them in stops (merging repeated calls). An update awaiting
-	/// verification is set aside so it no longer blocks the helper or new launches. Git operations, selected imports and input
-	/// still being saved are left to finish; the install wait holds for them.</summary>
+	/// <summary>Adds what from stopped to into, so one restart covers both.</summary>
+	inline void MergeForcedStops(ForcedStops& into, const ForcedStops& from)
+	{
+		for (const ForcedStop& stopped : from.chats)
+		{
+			const auto found = std::ranges::find(into.chats, stopped.chat_id, &ForcedStop::chat_id);
+			ForcedStop& merged = found != into.chats.end() ? *found : into.chats.emplace_back(ForcedStop{stopped.chat_id});
+			merged.relaunch = merged.relaunch || stopped.relaunch;
+			merged.continue_turn = merged.continue_turn || stopped.continue_turn;
+			merged.terminal = merged.terminal || stopped.terminal;
+		}
+		for (const std::string& provider_id : from.recheck_provider_ids)
+			if (std::ranges::find(into.recheck_provider_ids, provider_id) == into.recheck_provider_ids.end()) into.recheck_provider_ids.push_back(provider_id);
+	}
+
+	inline std::string ForcedStopChatName(const ChatSession& chat)
+	{
+		return chat.title.empty() ? std::string("An untitled chat") : "\xE2\x80\x9C" + chat.title + "\xE2\x80\x9D";
+	}
+
+	/// <summary>Work Stop and update must not interrupt: a running Git operation, or input still being saved or prepared for a
+	/// chat whose process on the host it would stop. Returns the refusal (empty when force can clear the host); code_out gets the fixed code for the log.</summary>
+	inline std::string ForceRefusal(const AppState& app, const std::string& host_id, std::string* code_out = nullptr)
+	{
+		const auto lease = app.remote_vcs_operation_leases_by_host_id.find(host_id);
+		if (lease != app.remote_vcs_operation_leases_by_host_id.end() && !lease->second.expired())
+		{
+			if (code_out) *code_out = HostRuntimeBlockReasonCode(HostRuntimeBlockReason::VcsLease);
+			return HostRuntimeBlockMessage(app, HostRuntimeBlockReason::VcsLease, {});
+		}
+		for (const ChatSession& chat : app.chats)
+		{
+			if (chat.execution_host_id != host_id || !ChatAdmittingInput(app, chat.id)) continue;
+			// Only a chat whose process Stop and update would stop can race its input; a saved chat with no process cannot.
+			const auto session = std::ranges::find_if(app.acp_sessions, [&](const auto& value) { return value && value->chat_id == chat.id; });
+			if (chat.remote_process_exists || (session != app.acp_sessions.end() && (*session)->running))
+			{
+				if (code_out) *code_out = "chat-input";
+				return ForcedStopChatName(chat) + " is saving or preparing input on this host; try the update again in a moment.";
+			}
+		}
+		return {};
+	}
+
+	/// <summary>The user's Stop and update: stops this host's chat processes, CLI View terminals, provider CLI checks or updates
+	/// and the selected chat history import through their usual stop paths, and records what it stopped in stops. Called again on
+	/// every poll of the install wait, so a turn that reconnects meanwhile is stopped too; repeated calls merge. An update awaiting
+	/// verification is set aside so it no longer blocks the helper or new launches. Callers refuse ForceRefusal work first.</summary>
 	inline void ForceStopHostWork(AppState& app, const std::string& host_id, ForcedStops& stops)
 	{
 		if (host_id.empty() || host_id == execution_hosts::kLocalHostId) return;
-		const auto record = [&stops](const std::string& chat_id) -> ForcedStop&
+		const auto find = [&stops](const std::string& chat_id)
 		{
 			const auto found = std::ranges::find(stops.chats, chat_id, &ForcedStop::chat_id);
-			return found != stops.chats.end() ? *found : stops.chats.emplace_back(ForcedStop{chat_id});
+			return found == stops.chats.end() ? nullptr : &*found;
+		};
+		const auto record = [&](const std::string& chat_id) -> ForcedStop&
+		{
+			ForcedStop* found = find(chat_id);
+			return found != nullptr ? *found : stops.chats.emplace_back(ForcedStop{chat_id});
 		};
 		const auto recheck = [&stops](const std::string& provider_id)
 		{
@@ -603,18 +652,28 @@ namespace uam::remote_install
 			if (CliTerminalState* terminal = FindCliTerminalForChat(app, *chat);
 			    terminal != nullptr && (terminal->running || terminal->should_launch))
 			{
-				terminal->should_launch = false;
-				StopCliTerminal(*terminal, false, CliTerminalStopMode::Graceful);
-				record(chat_id).terminal = true;
+				// A terminal this update already closed is still confirming its exit; stop it again only if it was reopened.
+				const ForcedStop* known = find(chat_id);
+				if (known == nullptr || !known->terminal || terminal->should_launch)
+				{
+					terminal->should_launch = false;
+					StopCliTerminal(*terminal, false, CliTerminalStopMode::Graceful);
+					record(chat_id).terminal = true;
+				}
 			}
 			AcpSessionState* session = FindAcpSessionForChat(app, chat_id);
-			if (session == nullptr || !session->running) continue;
-			const bool turn = AcpSessionHasActiveTurn(*session) || chat->remote_turn_reconnect_pending || !chat->remote_active_turn_id.empty();
-			(void)StopAcpSession(app, chat_id, AcpStopPurpose::ProviderUpdate);
+			if (session == nullptr || !session->running || AcpStopInProgress(app, chat_id)) continue;
+			const bool turn = AcpSessionHasActiveTurn(*session) || session->recovering_remote_turn || chat->remote_turn_reconnect_pending ||
+			    !chat->remote_active_turn_id.empty();
+			// A remote stop reports false while the host confirms it; only a stop that ran or is under way is restarted later.
+			if (!StopAcpSession(app, chat_id, AcpStopPurpose::ProviderUpdate) && !AcpStopInProgress(app, chat_id)) continue;
 			ForcedStop& stopped = record(chat_id);
 			stopped.relaunch = true;
 			stopped.continue_turn = stopped.continue_turn || turn;
 		}
+		// The selection is one batch; histories it has not imported yet go back to the review.
+		if (app.startup_native_import_service && app.startup_native_import_service->SelectedImportPendingOnHost(host_id))
+			(void)app.startup_native_import_service->StopSelectedImport(app);
 		// Provider CLI work: a running check or update is cancelled through its own stop token and settles on the next poll.
 		if (app.runtime_cli_version_check_task.running && app.runtime_cli_version_check_task.execution_host.id == host_id &&
 		    app.runtime_cli_version_check_task.worker != nullptr)
@@ -653,29 +712,55 @@ namespace uam::remote_install
 		});
 	}
 
+	enum class ForcedRestart
+	{
+		None,
+		Continue,
+		Relaunch,
+	};
+
+	/// <summary>How one stopped chat is put back: nothing when it was deleted, moved off the host or is running again.</summary>
+	inline ForcedRestart PlanForcedRestart(const AppState& app, const std::string& host_id, const ForcedStop& stopped)
+	{
+		const auto chat = std::ranges::find(app.chats, stopped.chat_id, &ChatSession::id);
+		if (chat == app.chats.end() || chat->execution_host_id != host_id) return ForcedRestart::None;
+		const auto session = std::ranges::find_if(app.acp_sessions, [&](const auto& value) { return value && value->chat_id == stopped.chat_id; });
+		if (session != app.acp_sessions.end() && (*session)->running) return ForcedRestart::None;
+		if (stopped.continue_turn) return ForcedRestart::Continue;
+		return stopped.relaunch ? ForcedRestart::Relaunch : ForcedRestart::None;
+	}
+
 	/// <summary>After a forced helper update ends, installed or not: restarts each stopped chat's process on the host's current
 	/// helper, sends the continue prompt where a turn was cut off, reopens closed CLI View terminals and queues the CLI checks
-	/// that were set aside. Waits (returns false) while a stop it made is still settling, unless the wait has run out.</summary>
+	/// that were set aside. Waits (returns false) while a stop it made, chat or terminal, is still settling, unless the wait has
+	/// run out.</summary>
 	inline bool RestartForcedStops(AppState& app, const std::string& host_id, const ForcedStops& stops, bool wait_expired)
 	{
-		if (!wait_expired && std::ranges::any_of(stops.chats, [&](const ForcedStop& stopped) { return AcpStopInProgress(app, stopped.chat_id); })) return false;
-		std::size_t failed = 0;
+		const auto terminal_running = [&](const ForcedStop& stopped)
+		{
+			const CliTerminalState* terminal = stopped.terminal ? FindCliTerminalForChat(app, stopped.chat_id) : nullptr;
+			return terminal != nullptr && terminal->running;
+		};
+		if (!wait_expired && std::ranges::any_of(stops.chats, [&](const ForcedStop& stopped)
+		    { return AcpStopInProgress(app, stopped.chat_id) || terminal_running(stopped); })) return false;
+		std::vector<std::string> failed;
 		for (const ForcedStop& stopped : stops.chats)
 		{
 			const auto chat = std::ranges::find(app.chats, stopped.chat_id, &ChatSession::id);
 			if (chat == app.chats.end() || chat->execution_host_id != host_id) continue;
 			if (stopped.terminal)
 				if (CliTerminalState* terminal = FindCliTerminalForChat(app, *chat); terminal != nullptr && !terminal->running) terminal->should_launch = true;
-			const AcpSessionState* session = FindAcpSessionForChat(app, stopped.chat_id);
+			const ForcedRestart plan = PlanForcedRestart(app, host_id, stopped);
 			std::string error;
-			bool restarted = true;
-			if (stopped.continue_turn) restarted = SendAcpPrompt(app, stopped.chat_id, kForcedUpdateContinuePrompt, &error);
-			else if (stopped.relaunch && (session == nullptr || !session->running)) restarted = StartAcpModelDiscovery(app, stopped.chat_id, &error, false);
+			const bool restarted = plan == ForcedRestart::Continue ? SendAcpPrompt(app, stopped.chat_id, kForcedUpdateContinuePrompt, &error)
+			    : plan == ForcedRestart::Relaunch ? StartAcpModelDiscovery(app, stopped.chat_id, &error, false) : true;
 			if (restarted) continue;
-			++failed;
+			// Restarting can change app.chats, so the name is read again.
+			const auto named = std::ranges::find(app.chats, stopped.chat_id, &ChatSession::id);
+			failed.push_back(named == app.chats.end() ? std::string("A chat") : ForcedStopChatName(*named));
 			// The error can carry provider text, so only fixed fields are logged.
 			uam::diagnostics::Write("[remote-install] forced update restart failed host_id=" + host_id + " chat_id=" + stopped.chat_id +
-			    " continue=" + std::to_string(stopped.continue_turn));
+			    " continue=" + std::to_string(plan == ForcedRestart::Continue));
 		}
 		for (const std::string& provider_id : stops.recheck_provider_ids)
 		{
@@ -683,7 +768,8 @@ namespace uam::remote_install
 			if (std::ranges::find(app.runtime_cli_version_check_queue, target) == app.runtime_cli_version_check_queue.end())
 				app.runtime_cli_version_check_queue.push_back(target);
 		}
-		if (failed != 0) app.status_line = "A chat stopped for the helper update could not restart; send to it again.";
+		if (failed.size() == 1) app.status_line = failed.front() + " stopped for the helper update and could not restart; send to it again.";
+		else if (!failed.empty()) app.status_line = std::to_string(failed.size()) + " chats stopped for the helper update could not restart; send to them again.";
 		return true;
 	}
 

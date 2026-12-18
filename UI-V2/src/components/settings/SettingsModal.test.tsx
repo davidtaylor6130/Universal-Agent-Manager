@@ -1078,6 +1078,43 @@ describe('SettingsModal memory settings', () => {
     host.remove()
   })
 
+  it('returns focus to the host row when a busy helper reinstall is left for later', async () => {
+    useAppStore.setState({
+      executionHosts: [
+        { id: 'local', label: 'This computer', transport: 'local', sshAlias: '', runnerStatus: 'ready', runnerVersion: '', platform: '', architecture: '', lastSeenAt: '' },
+        { id: 'ssh-homelab', label: 'Homelab', transport: 'ssh', sshAlias: 'homelab', runnerStatus: 'ready', runnerVersion: '5.0.0', platform: 'linux', architecture: 'x64', lastSeenAt: '' },
+      ],
+    })
+    let refuse: (() => void) | undefined
+    window.cefQuery = ({ request, onSuccess, onFailure }) => {
+      const parsed = JSON.parse(request) as { action: string; payload: Record<string, unknown> }
+      if (parsed.action === 'previewRemoteHost') {
+        onSuccess(JSON.stringify({ host: { ...parsed.payload, transport: 'ssh', runnerStatus: 'ready', runnerVersion: '5.0.0', platform: 'linux', architecture: 'x64', lastSeenAt: '' }, preview: '1. Check remote platform' }))
+        return
+      }
+      if (parsed.action === 'installRemoteHost') {
+        refuse = () => onFailure(423, 'A terminal for \u201cNotes\u201d is open on this host; close it before updating the helper.')
+        return
+      }
+      onSuccess('{}')
+    }
+    const { host, root } = renderModal()
+    openRemoteHostsSection(host)
+    await act(async () => { (host.querySelector('button[aria-label="Reinstall helper on Homelab"]') as HTMLButtonElement).click() })
+    await act(async () => {
+      Array.from(document.body.querySelectorAll('button')).find((button) => button.textContent?.includes('Connect and install'))?.click()
+    })
+    // The control that started the install was disabled while it ran, so nothing held focus when the choice opened.
+    ;(document.activeElement as HTMLElement | null)?.blur()
+    await act(async () => refuse?.())
+    const dialog = Array.from(document.body.querySelectorAll('[role="alertdialog"]')).find((node) => node.textContent?.includes('Stop and update'))!
+    await act(async () => { Array.from(dialog.querySelectorAll('button')).find((button) => button.textContent === 'Later')?.click() })
+    expect(document.activeElement).toBe(host.querySelector('[data-host-open="ssh-homelab"]'))
+
+    act(() => root.unmount())
+    host.remove()
+  })
+
   it('returns focus to the SSH alias when a new host fails after its installing row appeared', async () => {
     const local = { id: 'local', label: 'This computer', transport: 'local' as const, sshAlias: '', runnerStatus: 'ready', runnerVersion: '', platform: '', architecture: '', lastSeenAt: '' }
     useAppStore.setState({ executionHosts: [local] })

@@ -32,7 +32,9 @@ export function UpdatesPanel({ monitor, onClose, closing = false }: { monitor: U
   const [orphans, setOrphans] = useState<{ key: string; result: UpdateResult }[]>([])
   const [blockedUpdate, setBlockedUpdate] = useState<UpdateItem | null>(null)
   // A helper update refused by work on its host waits here for Stop and update or Later.
-  const [busyHelper, setBusyHelper] = useState<(RemoteHelperBusyChoice & { update: UpdateItem }) | null>(null)
+  // Busy-host choices wait in turn, so Update everything asks about each held-back helper.
+  const [busyHelpers, setBusyHelpers] = useState<(RemoteHelperBusyChoice & { update: UpdateItem })[]>([])
+  const busyHelper = busyHelpers[0] ?? null
   const batchRef = useRef<AbortController | null>(null)
   const pendingInstalls = useRef(new Set<string>())
   const [pendingInstallIds, setPendingInstallIds] = useState<Set<string>>(() => new Set())
@@ -139,7 +141,8 @@ export function UpdatesPanel({ monitor, onClose, closing = false }: { monitor: U
   // A busy-host refusal offers the choice instead of failing the row; true when it did.
   const offerBusyHelper = (update: UpdateItem, result: { ok: boolean; code?: number; error?: string }) => {
     if (result.ok || result.code !== REMOTE_HELPER_BUSY_CODE) return false
-    setBusyHelper({ update, name: update.name, reason: result.error?.trim() ?? '' })
+    const choice = { update, name: update.name, reason: result.error?.trim() ?? '' }
+    setBusyHelpers((queued) => [...queued.filter((entry) => entry.update.id !== update.id), choice])
     return true
   }
 
@@ -194,10 +197,10 @@ export function UpdatesPanel({ monitor, onClose, closing = false }: { monitor: U
         {__UAM_FEATURE_SSH__ && (
           <RemoteHelperBusyDialog
             choice={busyHelper}
-            onLater={() => setBusyHelper(null)}
+            onLater={() => setBusyHelpers((queued) => queued.slice(1))}
             onStopAndUpdate={() => {
               if (!busyHelper) return
-              setBusyHelper(null)
+              setBusyHelpers((queued) => queued.slice(1))
               void installHelper(busyHelper.update, true)
             }}
           />

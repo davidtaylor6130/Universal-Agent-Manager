@@ -337,6 +337,35 @@ describe('UpdatesPanel', () => {
     }
   })
 
+  it('asks about each busy helper in turn after Update everything', async () => {
+    const host = document.createElement('div')
+    const root = createRoot(host)
+    const apply = vi.fn(async (hostId: string, force?: boolean) => force ? { ok: true } : { ok: false, code: 423, error: `Work is running on ${hostId}.` })
+    const state = monitor({
+      updates: [
+        { id: 'remote-helper-lab', remoteHostId: 'lab', name: 'Homelab SSH helper', currentVersion: '5.2.2', latestVersion: '5.2.3', url: '', installable: true },
+        { id: 'remote-helper-pi', remoteHostId: 'pi', name: 'Pi SSH helper', currentVersion: '5.2.2', latestVersion: '5.2.3', url: '', installable: true },
+      ],
+      applyRemoteHelperUpdate: apply,
+    })
+    const dialogButton = (label: string) => [...document.body.querySelectorAll<HTMLButtonElement>('[role="alertdialog"] button')].find((candidate) => candidate.textContent === label)!
+    try {
+      await act(async () => root.render(<UpdatesPanel monitor={state} onClose={vi.fn()} />))
+      await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Update everything"]')!.click())
+      expect(apply).toHaveBeenCalledTimes(2)
+      expect(document.body.querySelector('[role="alertdialog"]')!.textContent).toContain('Work is running on lab.')
+      await act(async () => dialogButton('Later').click())
+      // The second refusal was queued, not dropped.
+      expect(document.body.querySelector('[role="alertdialog"]')!.textContent).toContain('Work is running on pi.')
+      await act(async () => dialogButton('Stop and update').click())
+      expect(apply).toHaveBeenLastCalledWith('pi', true)
+      expect(apply).not.toHaveBeenCalledWith('lab', true)
+      expect(host.querySelector('.uam-update-row--error')).toBeNull()
+    } finally {
+      act(() => root.unmount())
+    }
+  })
+
   it('reports a forced helper update that still fails instead of asking again', async () => {
     const host = document.createElement('div')
     const root = createRoot(host)

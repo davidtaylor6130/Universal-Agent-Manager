@@ -12,11 +12,13 @@ export interface RemoteHelperBusyChoice {
 }
 
 /** The choice a busy host's helper update offers: Stop and update, or Later, which leaves the update offered. */
-export function RemoteHelperBusyDialog({ choice, onStopAndUpdate, onLater, settingsOwned = false }: {
+export function RemoteHelperBusyDialog({ choice, onStopAndUpdate, onLater, settingsOwned = false, returnFocusTo }: {
   choice: RemoteHelperBusyChoice | null
   onStopAndUpdate: () => void
   onLater: () => void
   settingsOwned?: boolean
+  /** Where focus goes when the control that asked for the update is gone or disabled. */
+  returnFocusTo?: () => HTMLElement | null | undefined
 }) {
   // Keeps the text on screen while the dialog leaves.
   const [shown, setShown] = useState(choice)
@@ -31,9 +33,10 @@ export function RemoteHelperBusyDialog({ choice, onStopAndUpdate, onLater, setti
       onConfirm={onStopAndUpdate}
       onCancel={onLater}
       settingsOwned={settingsOwned}
+      returnFocusTo={returnFocusTo}
     >
       <span className="block">{current?.reason}</span>
-      <span className="mt-2 block">Stop and update stops all work on this host, updates the helper, then restarts the chats it stopped and continues their interrupted turns.</span>
+      <span className="mt-2 block">Stop and update stops this host's chats, terminals, provider CLI checks and updates, and any chat history import in progress. It then updates the helper, restarts the chats it stopped and continues their interrupted turns.</span>
     </ConfirmDialog>
   )
 }

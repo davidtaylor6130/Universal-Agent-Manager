@@ -713,6 +713,14 @@ namespace uam
 		    [&](const Candidate& candidate) { return candidate.summary.execution_host_id == host_id; });
 	}
 
+	bool StartupNativeImportService::StopSelectedImport(AppState& app)
+	{
+		if (m_phase != "importing") return false;
+		m_import.CancelPending();
+		FinishImport(app);
+		return true;
+	}
+
 	bool StartupNativeImportService::Poll(AppState& app)
 	{
 		const bool settled = m_phase == "ready" || m_phase == "complete";
