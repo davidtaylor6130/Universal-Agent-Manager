@@ -6,7 +6,10 @@
 #include "common/runtime/acp/acp_session_internal.h"
 #include "common/runtime/acp/acp_session_runtime.h"
 #include "common/runtime/acp/acp_session_state_helpers.h"
+#include "common/runtime/terminal/terminal_identity.h"
+#include "common/runtime/terminal/terminal_lifecycle.h"
 #include "common/state/app_state.h"
+#include "common/utils/diagnostic_log.h"
 #include "remote/runner_proxy.h"
 
 #include <algorithm>
@@ -14,6 +17,7 @@
 #include <optional>
 #include <unordered_map>
 #include <string>
+#include <vector>
 
 namespace uam::remote_install
 {
@@ -549,6 +553,138 @@ namespace uam::remote_install
 			if (AcpStopInProgress(app, chat_id)) ++stopping;
 		}
 		return stopping;
+	}
+
+	/// <summary>Failure status of an install refused only because work runs on the host, so the user can choose to stop it.</summary>
+	inline constexpr int kHostBusyStatus = 423;
+
+	/// <summary>Sent to each chat whose turn a forced helper update cut off, once the update has ended.</summary>
+	inline constexpr const char* kForcedUpdateContinuePrompt = "Continue the interrupted turn. Preserve completed work, do not repeat completed tool calls, and check the outcome of any incomplete tool before deciding what is left.";
+
+	/// <summary>What a forced helper update stopped in one chat, so it can be put back afterwards.</summary>
+	struct ForcedStop
+	{
+		std::string chat_id;
+		bool relaunch = false;      // its provider process was stopped
+		bool continue_turn = false; // a turn was cut off
+		bool terminal = false;      // its CLI View terminal was closed
+	};
+
+	struct ForcedStops
+	{
+		std::vector<ForcedStop> chats;
+		std::vector<std::string> recheck_provider_ids; // provider CLI work set aside on the host, checked again afterwards
+	};
+
+	/// <summary>The user's Stop and update: stops this host's chat processes, CLI View terminals and provider CLI checks or
+	/// updates through their usual stop paths, and records them in stops (merging repeated calls). An update awaiting
+	/// verification is set aside so it no longer blocks the helper or new launches. Git operations, selected imports and input
+	/// still being saved are left to finish; the install wait holds for them.</summary>
+	inline void ForceStopHostWork(AppState& app, const std::string& host_id, ForcedStops& stops)
+	{
+		if (host_id.empty() || host_id == execution_hosts::kLocalHostId) return;
+		const auto record = [&stops](const std::string& chat_id) -> ForcedStop&
+		{
+			const auto found = std::ranges::find(stops.chats, chat_id, &ForcedStop::chat_id);
+			return found != stops.chats.end() ? *found : stops.chats.emplace_back(ForcedStop{chat_id});
+		};
+		const auto recheck = [&stops](const std::string& provider_id)
+		{
+			if (!provider_id.empty() && std::ranges::find(stops.recheck_provider_ids, provider_id) == stops.recheck_provider_ids.end())
+				stops.recheck_provider_ids.push_back(provider_id);
+		};
+		std::vector<std::string> chat_ids;
+		for (const ChatSession& chat : app.chats)
+			if (chat.execution_host_id == host_id) chat_ids.push_back(chat.id);
+		for (const std::string& chat_id : chat_ids)
+		{
+			const auto chat = std::ranges::find(app.chats, chat_id, &ChatSession::id);
+			if (chat == app.chats.end()) continue;
+			if (CliTerminalState* terminal = FindCliTerminalForChat(app, *chat);
+			    terminal != nullptr && (terminal->running || terminal->should_launch))
+			{
+				terminal->should_launch = false;
+				StopCliTerminal(*terminal, false, CliTerminalStopMode::Graceful);
+				record(chat_id).terminal = true;
+			}
+			AcpSessionState* session = FindAcpSessionForChat(app, chat_id);
+			if (session == nullptr || !session->running) continue;
+			const bool turn = AcpSessionHasActiveTurn(*session) || chat->remote_turn_reconnect_pending || !chat->remote_active_turn_id.empty();
+			(void)StopAcpSession(app, chat_id, AcpStopPurpose::ProviderUpdate);
+			ForcedStop& stopped = record(chat_id);
+			stopped.relaunch = true;
+			stopped.continue_turn = stopped.continue_turn || turn;
+		}
+		// Provider CLI work: a running check or update is cancelled through its own stop token and settles on the next poll.
+		if (app.runtime_cli_version_check_task.running && app.runtime_cli_version_check_task.execution_host.id == host_id &&
+		    app.runtime_cli_version_check_task.worker != nullptr)
+		{
+			app.runtime_cli_version_check_task.worker->request_stop();
+			recheck(app.runtime_cli_version_provider_id);
+		}
+		for (auto& [key, task] : app.runtime_cli_install_tasks)
+		{
+			if (!task.running || task.execution_host.id != host_id) continue;
+			if (task.worker != nullptr) task.worker->request_stop();
+			if (const auto state = app.runtime_cli_versions_by_provider_id.find(key); state != app.runtime_cli_versions_by_provider_id.end()) recheck(state->second.provider_id);
+		}
+		for (auto pending = app.pending_cli_updates.begin(); pending != app.pending_cli_updates.end();)
+		{
+			if (pending->second.execution_host.id != host_id) { ++pending; continue; }
+			CliProviderVersionState& state = app.runtime_cli_versions_by_provider_id[pending->first];
+			state.last_install_status = "failed";
+			state.message = "The helper update stopped this CLI update; start it again.";
+			recheck(pending->second.provider_id);
+			pending = app.pending_cli_updates.erase(pending);
+		}
+		for (auto& [key, state] : app.runtime_cli_versions_by_provider_id)
+		{
+			if (state.execution_host.id != host_id || state.last_install_status != "awaiting-verification") continue;
+			// The terminal update may have finished; the check queued after the helper update settles it.
+			state.last_install_status = "none";
+			state.message = "Check this host's CLI version to confirm the update.";
+			recheck(state.provider_id);
+		}
+		std::erase_if(app.runtime_cli_version_check_queue, [&](const auto& target)
+		{
+			if (target.second != host_id) return false;
+			recheck(target.first);
+			return true;
+		});
+	}
+
+	/// <summary>After a forced helper update ends, installed or not: restarts each stopped chat's process on the host's current
+	/// helper, sends the continue prompt where a turn was cut off, reopens closed CLI View terminals and queues the CLI checks
+	/// that were set aside. Waits (returns false) while a stop it made is still settling, unless the wait has run out.</summary>
+	inline bool RestartForcedStops(AppState& app, const std::string& host_id, const ForcedStops& stops, bool wait_expired)
+	{
+		if (!wait_expired && std::ranges::any_of(stops.chats, [&](const ForcedStop& stopped) { return AcpStopInProgress(app, stopped.chat_id); })) return false;
+		std::size_t failed = 0;
+		for (const ForcedStop& stopped : stops.chats)
+		{
+			const auto chat = std::ranges::find(app.chats, stopped.chat_id, &ChatSession::id);
+			if (chat == app.chats.end() || chat->execution_host_id != host_id) continue;
+			if (stopped.terminal)
+				if (CliTerminalState* terminal = FindCliTerminalForChat(app, *chat); terminal != nullptr && !terminal->running) terminal->should_launch = true;
+			const AcpSessionState* session = FindAcpSessionForChat(app, stopped.chat_id);
+			std::string error;
+			bool restarted = true;
+			if (stopped.continue_turn) restarted = SendAcpPrompt(app, stopped.chat_id, kForcedUpdateContinuePrompt, &error);
+			else if (stopped.relaunch && (session == nullptr || !session->running)) restarted = StartAcpModelDiscovery(app, stopped.chat_id, &error, false);
+			if (restarted) continue;
+			++failed;
+			// The error can carry provider text, so only fixed fields are logged.
+			uam::diagnostics::Write("[remote-install] forced update restart failed host_id=" + host_id + " chat_id=" + stopped.chat_id +
+			    " continue=" + std::to_string(stopped.continue_turn));
+		}
+		for (const std::string& provider_id : stops.recheck_provider_ids)
+		{
+			const std::pair<std::string, std::string> target{provider_id, host_id};
+			if (std::ranges::find(app.runtime_cli_version_check_queue, target) == app.runtime_cli_version_check_queue.end())
+				app.runtime_cli_version_check_queue.push_back(target);
+		}
+		if (failed != 0) app.status_line = "A chat stopped for the helper update could not restart; send to it again.";
+		return true;
 	}
 
 	/// <summary>Release only an unchanged host reservation, preserving every other settings edit.</summary>

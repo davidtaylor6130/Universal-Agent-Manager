@@ -304,6 +304,60 @@ describe('UpdatesPanel', () => {
     }
   })
 
+  it.each([
+    ['single', 'stop'], ['single', 'later'], ['all', 'stop'], ['all', 'later'],
+  ] as const)('offers Stop and update or Later when a %s helper update is held back by host work (%s)', async (mode, choice) => {
+    const host = document.createElement('div')
+    const root = createRoot(host)
+    const reason = '\u201cFix login\u201d has a turn in progress on this host; stop it or let it finish before updating the helper.'
+    const apply = vi.fn(async (_hostId: string, force?: boolean) => force ? { ok: true } : { ok: false, code: 423, error: reason })
+    const state = monitor({
+      updates: [{ id: 'remote-helper-lab', remoteHostId: 'lab', name: 'Homelab SSH helper', currentVersion: '5.2.2', latestVersion: '5.2.3', url: '', installable: true }],
+      applyRemoteHelperUpdate: apply,
+    })
+    try {
+      await act(async () => root.render(<UpdatesPanel monitor={state} onClose={vi.fn()} />))
+      const label = mode === 'all' ? 'Update everything' : 'Update Homelab SSH helper to 5.2.3'
+      await act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!.click())
+      // A busy host is a choice, not a failed row or an alert.
+      const dialog = document.body.querySelector('[role="alertdialog"]')!
+      expect(dialog.textContent).toContain(reason)
+      expect(dialog.textContent).toContain('restarts the chats it stopped')
+      expect(host.querySelector('.uam-update-row--error')).toBeNull()
+      expect(appFailures).toEqual([])
+      expect(apply).toHaveBeenCalledTimes(1)
+      const button = [...dialog.querySelectorAll('button')].find((candidate) => candidate.textContent === (choice === 'stop' ? 'Stop and update' : 'Later'))!
+      await act(async () => button.click())
+      if (choice === 'stop') expect(apply).toHaveBeenLastCalledWith('lab', true)
+      else expect(apply).toHaveBeenCalledTimes(1)
+      // Later leaves the update offered.
+      expect(host.querySelector('button[aria-label="Update Homelab SSH helper to 5.2.3"]')).not.toBeNull()
+    } finally {
+      act(() => root.unmount())
+    }
+  })
+
+  it('reports a forced helper update that still fails instead of asking again', async () => {
+    const host = document.createElement('div')
+    const root = createRoot(host)
+    const apply = vi.fn(async (_hostId: string, force?: boolean) => ({ ok: false, code: force ? 409 : 423, error: 'A Git operation is running on this host; update the helper after it finishes.' }))
+    const state = monitor({
+      updates: [{ id: 'remote-helper-lab', remoteHostId: 'lab', name: 'Homelab SSH helper', currentVersion: '5.2.2', latestVersion: '5.2.3', url: '', installable: true }],
+      applyRemoteHelperUpdate: apply,
+    })
+    try {
+      await act(async () => root.render(<UpdatesPanel monitor={state} onClose={vi.fn()} />))
+      await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Update Homelab SSH helper to 5.2.3"]')!.click())
+      const stop = [...document.body.querySelectorAll('[role="alertdialog"] button')].find((candidate) => candidate.textContent === 'Stop and update') as HTMLButtonElement
+      await act(async () => stop.click())
+      expect(apply).toHaveBeenLastCalledWith('lab', true)
+      expect(host.querySelector('.uam-update-row--error')?.textContent).toContain('Homelab SSH helper update failed')
+      expect(reportedText()).toContain('A Git operation is running on this host')
+    } finally {
+      act(() => root.unmount())
+    }
+  })
+
   it('updates every installable item from one button', async () => {
     const host = document.createElement('div')
     const root = createRoot(host)

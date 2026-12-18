@@ -88,6 +88,37 @@ describe('useUpdateMonitor', () => {
     }
   })
 
+  it('sends force only for Stop and update and passes the busy-host code back', async () => {
+    const previous = useAppStore.getState()
+    const remoteHost = { id: 'homelab', label: 'Homelab', transport: 'ssh' as const, sshAlias: 'homelab', runnerStatus: 'ready' as const, runnerVersion: '5.2.2', platform: 'linux', architecture: 'x86_64', lastSeenAt: '', runnerProtocolVersion: 3 }
+    useAppStore.setState({ appVersion: '5.2.3', runnerProtocolVersion: 3, updateChecksEnabled: false, executionHosts: [remoteHost] })
+    const payloads: Record<string, unknown>[] = []
+    window.cefQuery = ({ request, onSuccess, onFailure }) => {
+      const parsed = JSON.parse(request) as { action: string; payload: Record<string, unknown> }
+      if (parsed.action !== 'installRemoteHost') { onSuccess('{}'); return }
+      payloads.push(parsed.payload)
+      if (parsed.payload.force) onSuccess('{"ok":true}')
+      else onFailure(423, 'A provider CLI check or update is running on this host; update the helper after it finishes.')
+    }
+    let result: ReturnType<typeof useUpdateMonitor> | undefined
+    function Results() { result = useUpdateMonitor(); return null }
+    const root = createRoot(document.createElement('div'))
+    try {
+      act(() => root.render(<Results />))
+      let refused: Awaited<ReturnType<typeof result.applyRemoteHelperUpdate>> | undefined
+      await act(async () => { refused = await result!.applyRemoteHelperUpdate('homelab') })
+      expect(refused).toMatchObject({ ok: false, code: 423 })
+      expect(payloads[0]).not.toHaveProperty('force')
+      expect(result!.updates).toHaveLength(1)
+      await act(async () => { await result!.applyRemoteHelperUpdate('homelab', true) })
+      expect(payloads[1]).toMatchObject({ id: 'homelab', force: true })
+      expect(result!.updates).toHaveLength(0)
+    } finally {
+      act(() => root.unmount())
+      useAppStore.setState(previous, true)
+    }
+  })
+
   it('reports a helper update that succeeded with a warning without marking the helper ready', async () => {
     const previous = useAppStore.getState()
     const remoteHost = { id: 'homelab', label: 'Homelab', transport: 'ssh' as const, sshAlias: 'homelab', runnerStatus: 'ready' as const, runnerVersion: '4.9.0-beta-32', platform: 'linux', architecture: 'x86_64', lastSeenAt: '', runnerProtocolVersion: 3 }

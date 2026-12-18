@@ -6,6 +6,7 @@ import { CopyTextButton } from '../chat/StatusHelpers'
 import { Button, ConfirmDialog, IconButton, ProgressFill, cx } from '../ui'
 import { reportAppFailure } from '../../utils/appFailure'
 import { Notice } from '../ui/Notice'
+import { REMOTE_HELPER_BUSY_CODE, RemoteHelperBusyDialog, type RemoteHelperBusyChoice } from '../shared/RemoteHelperBusyDialog'
 import { useRowLeave } from './useRowLeave'
 import './panels.css'
 
@@ -30,6 +31,8 @@ export function UpdatesPanel({ monitor, onClose, closing = false }: { monitor: U
   // Failed results with no matching update row: they stay until dismissed.
   const [orphans, setOrphans] = useState<{ key: string; result: UpdateResult }[]>([])
   const [blockedUpdate, setBlockedUpdate] = useState<UpdateItem | null>(null)
+  // A helper update refused by work on its host waits here for Stop and update or Later.
+  const [busyHelper, setBusyHelper] = useState<(RemoteHelperBusyChoice & { update: UpdateItem }) | null>(null)
   const batchRef = useRef<AbortController | null>(null)
   const pendingInstalls = useRef(new Set<string>())
   const [pendingInstallIds, setPendingInstallIds] = useState<Set<string>>(() => new Set())
@@ -133,12 +136,19 @@ export function UpdatesPanel({ monitor, onClose, closing = false }: { monitor: U
     }
   }
 
-  async function installHelper(update: UpdateItem) {
+  // A busy-host refusal offers the choice instead of failing the row; true when it did.
+  const offerBusyHelper = (update: UpdateItem, result: { ok: boolean; code?: number; error?: string }) => {
+    if (result.ok || result.code !== REMOTE_HELPER_BUSY_CODE) return false
+    setBusyHelper({ update, name: update.name, reason: result.error?.trim() ?? '' })
+    return true
+  }
+
+  async function installHelper(update: UpdateItem, force = false) {
     if (!__UAM_FEATURE_SSH__) return
     setInstallError('')
     clearOutcome(update.id)
-    const result = await monitor.applyRemoteHelperUpdate(update.remoteHostId!)
-    if (!result.ok) failRow(update, result.error?.trim() || 'Check its SSH connection and bundled helper in Remote Hosts.', result.error)
+    const result = await (force ? monitor.applyRemoteHelperUpdate(update.remoteHostId!, true) : monitor.applyRemoteHelperUpdate(update.remoteHostId!))
+    if (!result.ok && (force || !offerBusyHelper(update, result))) failRow(update, result.error?.trim() || 'Check its SSH connection and bundled helper in Remote Hosts.', result.error)
   }
 
   return (
@@ -181,6 +191,17 @@ export function UpdatesPanel({ monitor, onClose, closing = false }: { monitor: U
         >
           Only this provider's sessions on this machine will stop. Current work will end.
         </ConfirmDialog>
+        {__UAM_FEATURE_SSH__ && (
+          <RemoteHelperBusyDialog
+            choice={busyHelper}
+            onLater={() => setBusyHelper(null)}
+            onStopAndUpdate={() => {
+              if (!busyHelper) return
+              setBusyHelper(null)
+              void installHelper(busyHelper.update, true)
+            }}
+          />
+        )}
 
         {monitor.providerCheckErrors.map((result) => (
           <Notice
@@ -350,6 +371,8 @@ export function UpdatesPanel({ monitor, onClose, closing = false }: { monitor: U
                       if (result.status === 'fulfilled' && result.value.ok) return
                       const reason = result.status === 'fulfilled' ? result.value.error?.trim() : ''
                       const targets = providers.length && index === 0 ? providers : helpers.slice(providers.length ? index - 1 : index, providers.length ? index : index + 1)
+                      // A helper held back by work on its host offers Stop and update instead of failing.
+                      if (result.status === 'fulfilled' && targets.length === 1 && targets[0].remoteHostId && offerBusyHelper(targets[0], result.value)) return
                       targets.forEach((update) => failRow(update, reason || 'Check its update status and retry.', reason))
                     })
                   } catch {

@@ -3,6 +3,7 @@
 #include "cef/remote_host_install_guard.h"
 #include "common/chat/acp_prompt_recovery.h"
 #include "common/chat/chat_repository.h"
+#include "common/runtime/provider_cli_compatibility_service.h"
 
 #include <future>
 #include <thread>
@@ -1279,4 +1280,117 @@ UAM_TEST(InstallerUnsentRecoveryBlocksOnlyWhileItsRowCanBeSentOrRemoved)
 	AssertInstallerBlockReason(app, host, Reason::None, true);
 	// The record itself is kept for the chat; only the install stops counting it.
 	UAM_ASSERT_EQ(chat.acp_unsent_prompt_recoveries.size(), std::size_t{1});
+}
+
+UAM_TEST(InstallerForceSetsAsideHostCliWorkWhileNonForceStillRefuses)
+{
+	using Reason = uam::remote_install::HostRuntimeBlockReason;
+	uam::AppState app;
+	const ExecutionHost host = InstallerHost();
+	ExecutionHost other = InstallerHost();
+	other.id = "another-host";
+	app.settings.execution_hosts = {uam::execution_hosts::LocalHost(), host, other};
+	const std::string verifying = CliProviderVersionStateKey("codex-cli", host.id);
+	uam::CliProviderVersionState& state = app.runtime_cli_versions_by_provider_id[verifying];
+	state.provider_id = "codex-cli";
+	state.execution_host = host;
+	state.last_install_status = "awaiting-verification";
+	uam::CliProviderVersionState& elsewhere = app.runtime_cli_versions_by_provider_id[CliProviderVersionStateKey("codex-cli", other.id)];
+	elsewhere.provider_id = "codex-cli";
+	elsewhere.execution_host = other;
+	elsewhere.last_install_status = "awaiting-verification";
+	const std::string pending = CliProviderVersionStateKey("gemini-cli", host.id);
+	app.pending_cli_updates[pending] = {"gemini-cli", "1.0.0", host, 0.0};
+	app.runtime_cli_version_check_queue.emplace_back("opencode-cli", host.id);
+	app.runtime_cli_version_check_queue.emplace_back("opencode-cli", other.id);
+	// Without force a CLI update waiting for its terminal check refuses the helper update and keeps the provider launch-blocked.
+	AssertInstallerBlockReason(app, host.id, Reason::CliUpdate, true);
+	app.pending_cli_updates.erase(pending);
+	AssertInstallerBlockReason(app, host.id, Reason::CliVerification, true);
+	UAM_ASSERT(!ProviderCliLaunchBlockReason(app, "codex-cli", host.id).empty());
+	app.pending_cli_updates[pending] = {"gemini-cli", "1.0.0", host, 0.0};
+
+	uam::remote_install::ForcedStops stops;
+	uam::remote_install::ForceStopHostWork(app, host.id, stops);
+	// Set aside on this host only: the helper update and new launches are no longer held, and each provider is checked again later.
+	AssertInstallerBlockReason(app, host.id, Reason::None, true);
+	UAM_ASSERT(ProviderCliLaunchBlockReason(app, "codex-cli", host.id).empty());
+	UAM_ASSERT(ProviderCliLaunchBlockReason(app, "gemini-cli", host.id).empty());
+	UAM_ASSERT_EQ(state.last_install_status, std::string("none"));
+	UAM_ASSERT_EQ(app.runtime_cli_versions_by_provider_id.at(pending).last_install_status, std::string("failed"));
+	UAM_ASSERT_EQ(elsewhere.last_install_status, std::string("awaiting-verification"));
+	UAM_ASSERT(!ProviderCliLaunchBlockReason(app, "codex-cli", other.id).empty());
+	UAM_ASSERT_EQ(app.runtime_cli_version_check_queue.size(), std::size_t{1});
+	UAM_ASSERT(app.runtime_cli_version_check_queue.front().second == other.id);
+	for (const char* provider : {"codex-cli", "gemini-cli", "opencode-cli"})
+		UAM_ASSERT(std::ranges::find(stops.recheck_provider_ids, std::string(provider)) != stops.recheck_provider_ids.end());
+	UAM_ASSERT(stops.chats.empty());
+
+	// Afterwards each set-aside provider is queued for one fresh check on that host, however often the restart runs.
+	UAM_ASSERT(uam::remote_install::RestartForcedStops(app, host.id, stops, false));
+	UAM_ASSERT(uam::remote_install::RestartForcedStops(app, host.id, stops, false));
+	UAM_ASSERT_EQ(std::ranges::count_if(app.runtime_cli_version_check_queue, [&](const auto& target) { return target.second == host.id; }), std::ptrdiff_t{3});
+}
+
+UAM_TEST(InstallerForceStopsHostChatsAndRecordsWhatToRestart)
+{
+	TempDir temp("uam-installer-force-stop");
+	uam::AppState app;
+	app.data_root = temp.root;
+	app.settings.execution_hosts = {uam::execution_hosts::LocalHost(), InstallerHost()};
+	const std::string host = InstallerHost().id;
+	ChatSession busy = InstallerIdleRetainedChat();
+	busy.messages_loaded = true;
+	ChatSession idle = busy;
+	idle.id = "installer-force-idle";
+	idle.title = "Idle notes";
+	idle.remote_process_control_token = "fixture-idle-control-token";
+	ChatSession elsewhere = busy;
+	elsewhere.id = "installer-force-elsewhere";
+	elsewhere.execution_host_id = "another-host";
+	for (const ChatSession& chat : {busy, idle, elsewhere})
+	{
+		app.chats.push_back(chat);
+		UAM_ASSERT(ChatRepository::SaveChat(app.data_root, chat));
+	}
+	for (const ChatSession& chat : app.chats)
+	{
+		uam::AcpSessionState& session = InstallerRetainedSession(app, chat);
+		session.running = true;
+		session.session_ready = true;
+		session.lifecycle_state = "ready";
+	}
+	uam::AcpSessionState& turn = *app.acp_sessions.front();
+	turn.processing = true;
+	turn.prompt_request_id = 7;
+	// Without force the turn refuses the update and nothing is stopped.
+	AssertInstallerBlockReason(app, host, uam::remote_install::HostRuntimeBlockReason::ChatProcess, true);
+	UAM_ASSERT(!uam::AcpStopInProgress(app, busy.id));
+
+	uam::remote_install::ForcedStops stops;
+	uam::remote_install::ForceStopHostWork(app, host, stops);
+	UAM_ASSERT_EQ(stops.chats.size(), std::size_t{2});
+	const auto stopped = [&](const std::string& id) { return *std::ranges::find(stops.chats, id, &uam::remote_install::ForcedStop::chat_id); };
+	// The cut-off turn is continued afterwards; the idle process is only started again.
+	UAM_ASSERT(stopped(busy.id).relaunch && stopped(busy.id).continue_turn);
+	UAM_ASSERT(stopped(idle.id).relaunch && !stopped(idle.id).continue_turn);
+	UAM_ASSERT(uam::AcpStopInProgress(app, busy.id));
+	UAM_ASSERT(uam::AcpStopInProgress(app, idle.id));
+	UAM_ASSERT(!uam::AcpStopInProgress(app, elsewhere.id));
+	UAM_ASSERT(uam::FindAcpSessionForChat(app, elsewhere.id)->running);
+	// A repeat from the install wait's re-entry adds nothing and keeps the turn to continue.
+	uam::remote_install::ForceStopHostWork(app, host, stops);
+	UAM_ASSERT_EQ(stops.chats.size(), std::size_t{2});
+	UAM_ASSERT(stopped(busy.id).continue_turn);
+	// Nothing restarts while a stop it made is still settling, until that wait runs out.
+	UAM_ASSERT(!uam::remote_install::RestartForcedStops(app, host, stops, false));
+
+	// A chat deleted or moved off the host before the restart is left alone.
+	uam::remote_install::ForcedStops gone;
+	gone.chats.push_back({"installer-force-deleted", true, true, true});
+	gone.chats.push_back({elsewhere.id, true, true, false});
+	const std::size_t sessions = app.acp_sessions.size();
+	UAM_ASSERT(uam::remote_install::RestartForcedStops(app, host, gone, false));
+	UAM_ASSERT_EQ(app.acp_sessions.size(), sessions);
+	UAM_ASSERT(app.status_line.find("could not restart") == std::string::npos);
 }

@@ -1035,6 +1035,49 @@ describe('SettingsModal memory settings', () => {
     host.remove()
   })
 
+  it('offers Stop and update when a helper reinstall is held back by work on the host', async () => {
+    useAppStore.setState({
+      executionHosts: [
+        { id: 'local', label: 'This computer', transport: 'local', sshAlias: '', runnerStatus: 'ready', runnerVersion: '', platform: '', architecture: '', lastSeenAt: '' },
+        { id: 'ssh-homelab', label: 'Homelab', transport: 'ssh', sshAlias: 'homelab', runnerStatus: 'ready', runnerVersion: '5.0.0', platform: 'linux', architecture: 'x64', lastSeenAt: '' },
+      ],
+    })
+    const reason = 'A terminal for \u201cNotes\u201d is open on this host; close it before updating the helper.'
+    const installs: Record<string, unknown>[] = []
+    window.cefQuery = ({ request, onSuccess, onFailure }) => {
+      const parsed = JSON.parse(request) as { action: string; payload: Record<string, unknown> }
+      if (parsed.action === 'previewRemoteHost') {
+        onSuccess(JSON.stringify({ host: { ...parsed.payload, transport: 'ssh', runnerStatus: 'ready', runnerVersion: '5.0.0', platform: 'linux', architecture: 'x64', lastSeenAt: '' }, preview: '1. Check remote platform' }))
+        return
+      }
+      if (parsed.action === 'installRemoteHost') {
+        installs.push(parsed.payload)
+        if (parsed.payload.force) onSuccess('{"ok":true}')
+        else onFailure(423, reason)
+        return
+      }
+      onSuccess('{}')
+    }
+    const { host, root } = renderModal()
+    openRemoteHostsSection(host)
+    await act(async () => { (host.querySelector('button[aria-label="Reinstall helper on Homelab"]') as HTMLButtonElement).click() })
+    await act(async () => {
+      Array.from(document.body.querySelectorAll('button')).find((button) => button.textContent?.includes('Connect and install'))?.click()
+    })
+    const dialog = Array.from(document.body.querySelectorAll('[role="alertdialog"]')).find((node) => node.textContent?.includes('Stop and update'))!
+    expect(dialog.textContent).toContain(reason)
+    expect(failures.some((failure) => failure.message === 'Remote helper setup failed.')).toBe(false)
+    expect(installs).toHaveLength(1)
+    expect(installs[0]).not.toHaveProperty('force')
+    await act(async () => { Array.from(dialog.querySelectorAll('button')).find((button) => button.textContent === 'Stop and update')?.click() })
+    expect(installs).toHaveLength(2)
+    expect(installs[1]).toMatchObject({ id: 'ssh-homelab', force: true })
+    expect(failures.at(-1)?.message).toBe('Remote helper is ready.')
+
+    act(() => root.unmount())
+    host.remove()
+  })
+
   it('returns focus to the SSH alias when a new host fails after its installing row appeared', async () => {
     const local = { id: 'local', label: 'This computer', transport: 'local' as const, sshAlias: '', runnerStatus: 'ready', runnerVersion: '', platform: '', architecture: '', lastSeenAt: '' }
     useAppStore.setState({ executionHosts: [local] })
