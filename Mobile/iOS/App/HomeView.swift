@@ -162,7 +162,14 @@ struct HomeView: View
                             if query.isEmpty
                             { Button("Browse chats") { tab = "chats" }.buttonStyle(.bordered).padding(.bottom, 20) }
                         }
-                        ForEach(activityGroups) { group in chatRow(group.root, activity: group.destination, familyCount: group.members.count) }
+                        if !activityGroups.isEmpty
+                        {
+                            groupHeader("Active Chats", count: activityGroups.count, key: "active", showsCount: false)
+                            if isExpanded("active")
+                            {
+                                ForEach(activityGroups) { group in chatRow(group.root, activity: group.destination, familyCount: group.members.count) }
+                            }
+                        }
                         if !catalogue.snoozed.isEmpty
                         {
                             groupHeader("Snoozed Chats", count: catalogue.snoozed.count, key: "snoozed", defaultExpanded: false)
@@ -188,7 +195,7 @@ struct HomeView: View
             .scrollDismissesKeyboard(.interactively)
             .refreshable { await model.refresh(force: true) }
         }
-        .safeAreaInset(edge: .bottom, spacing: 0)
+        .bottomChrome(gap: 16)
         {
             HStack
             {
@@ -196,13 +203,15 @@ struct HomeView: View
                 {
                     tabButton("Active", symbol: "bubble.left.and.bubble.right.fill", value: "active")
                     tabButton("Chats", symbol: "tray.full", value: "chats")
-                }.padding(4).glassEffect(.regular, in: .capsule)
+                }.padding(2).glassEffect(.regular, in: .rect(cornerRadius: UAMTheme.Radius.md + 2))
                 Spacer(minLength: 18)
                 Button { if model.connections.isEmpty { presentRootSheet(.pairing) } else { presentRootSheet(.newChat) } } label: {
-                    Image(systemName: "square.and.pencil").font(.system(size: 25)).frame(width: 64, height: 64)
-                }.buttonStyle(.plain).glassEffect(.regular.interactive(), in: .circle)
+                    Image(systemName: "square.and.pencil").font(.system(size: 17, weight: .medium)).foregroundStyle(.white)
+                        .frame(width: 44, height: 44).background(UAMTheme.accent, in: .rect(cornerRadius: UAMTheme.Radius.md))
+                        .contentShape(.rect(cornerRadius: UAMTheme.Radius.md))
+                }.buttonStyle(.plain)
                     .accessibilityLabel("New chat").accessibilityIdentifier("newChat")
-            }.padding(.horizontal, 22).padding(.top, 10).padding(.bottom, 9)
+            }.padding(.horizontal, 18).padding(.top, 8)
         }
     }
 
@@ -218,24 +227,24 @@ struct HomeView: View
                     TextField("Search chats", text: $search).font(.body).autocorrectionDisabled()
                         .focused($searchFocused).accessibilityIdentifier("chatSearch")
                     if !search.isEmpty { Button { search = "" } label: { Image(systemName: "xmark.circle.fill") }.accessibilityLabel("Clear search") }
-                }.padding(.horizontal, 15).frame(height: 48).glassEffect(.regular, in: .capsule)
-                RoundButton(title: "Close search", symbol: "xmark") { withAnimation { searching = false; search = "" } }
+                }.padding(.horizontal, 15).frame(height: 48).glassEffect(.regular, in: .rect(cornerRadius: UAMTheme.Radius.lg))
+                GlassIconButton(title: "Close search", symbol: "xmark") { withAnimation { searching = false; search = "" } }
             }
             else
             {
                 HStack(spacing: 7)
                 {
-                    Image("UAMMark").resizable().scaledToFit().frame(width: 31, height: 31).clipShape(.rect(cornerRadius: 8))
-                    Text("UAM").font(.system(size: 23, weight: .semibold))
+                    Image("UAMMark").resizable().scaledToFit().frame(width: 22, height: 22).clipShape(.rect(cornerRadius: 6))
+                    Text("UAM").font(.headline)
                 }.accessibilityElement(children: .combine).accessibilityLabel("Universal Agent Manager")
                 Spacer()
                 HStack(spacing: 0)
                 {
-                    Button { presentRootSheet(.settings) } label: { Image(systemName: "gearshape").font(.system(size: 22)).frame(width: 52, height: 48) }
+                    Button { presentRootSheet(.settings) } label: { Image(systemName: "gearshape").font(.system(size: 17)).frame(width: 44, height: 36).denseHitArea(height: 36) }
                         .accessibilityLabel("Settings").accessibilityIdentifier("settings")
-                    Button { withAnimation { searching = true } } label: { Image(systemName: "magnifyingglass").font(.system(size: 22)).frame(width: 52, height: 48) }
+                    Button { withAnimation { searching = true } } label: { Image(systemName: "magnifyingglass").font(.system(size: 17)).frame(width: 44, height: 36).denseHitArea(height: 36) }
                         .accessibilityLabel("Search chats")
-                }.buttonStyle(.plain).glassEffect(.regular.interactive(), in: .capsule)
+                }.padding(.horizontal, 3).buttonStyle(.plain).glassEffect(.regular.interactive(), in: .rect(cornerRadius: UAMTheme.Radius.lg))
             }
         }.frame(minHeight: 48)
     }
@@ -258,12 +267,11 @@ struct HomeView: View
                 } label: {
                     HStack(spacing: 8)
                     {
-                        Image(systemName: "laptopcomputer").font(.system(size: 18))
-                        if !dynamicTypeSize.isAccessibilitySize { Text(model.connection == nil ? "Connect" : "Computer") }
-                        Image(systemName: "chevron.down").font(.system(size: 11))
-                    }.font(.subheadline).foregroundStyle(.secondary)
-                        .padding(.horizontal, 13).frame(minHeight: 44)
-                        .glassEffect(.regular.interactive(), in: .capsule)
+                        Image(systemName: "desktopcomputer").font(.system(size: 13))
+                        if !dynamicTypeSize.isAccessibilitySize { Text(model.connection?.name ?? "Connect").lineLimit(1).frame(maxWidth: 150, alignment: .leading).fixedSize(horizontal: false, vertical: true) }
+                        Image(systemName: "chevron.down").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                    }.font(.footnote).foregroundStyle(model.connection == nil ? .secondary : .primary)
+                        .filterBox()
                 }
                 .accessibilityLabel("Choose computer")
                 .accessibilityValue(model.connection?.name ?? "No computer connected")
@@ -280,23 +288,23 @@ struct HomeView: View
                         HStack(spacing: 8)
                         {
                             Image(systemName: "folder").font(.system(size: 18))
-                            Image(systemName: "chevron.down").font(.system(size: 11))
-                        }.foregroundStyle(.secondary).padding(.horizontal, 13).frame(minHeight: 44)
-                            .glassEffect(.regular.interactive(), in: .capsule)
+                            Image(systemName: "chevron.down").font(.system(size: 11, weight: .medium))
+                        }.foregroundStyle(.secondary).filterBox()
                     }
                     else { filterLabel(projectID.isEmpty ? "All projects" : model.folderName(projectID)) }
                 }.accessibilityLabel("Choose project")
                     .accessibilityValue(projectID.isEmpty ? "All projects" : model.folderName(projectID))
                     .accessibilityIdentifier("projectFilter")
             }.tint(.primary).padding(.horizontal, 18)
-        }
+                // Room inside the scroll view for the boxes' 44-point hit areas.
+                .padding(.vertical, 7)
+        }.padding(.vertical, -7)
     }
 
     private func filterLabel(_ text: String) -> some View
     {
-        HStack(spacing: 8) { Text(text).lineLimit(1); Image(systemName: "chevron.down").font(.caption) }
-            .font(.subheadline).foregroundStyle(.secondary).padding(.horizontal, 13).padding(.vertical, 4).frame(minHeight: 44)
-            .glassEffect(.regular.interactive(), in: .capsule)
+        HStack(spacing: 8) { Text(text).lineLimit(1); Image(systemName: "chevron.down").font(.system(size: 11, weight: .medium)) }
+            .font(.footnote).foregroundStyle(projectID.isEmpty ? .secondary : .primary).filterBox()
     }
 
     private var filteredChats: [MobileChat]
@@ -309,14 +317,15 @@ struct HomeView: View
     private func tabButton(_ title: String, symbol: String, value: String) -> some View
     {
         Button { tab = value } label: {
-            VStack(spacing: 4)
+            VStack(spacing: 2)
             {
-                Image(systemName: symbol).font(.system(size: 22)).frame(height: 27)
-                Text(title).font(.caption.weight(.medium)).dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                Image(systemName: symbol).font(.system(size: 14)).frame(height: 16)
+                Text(title).font(.caption2.weight(.medium)).dynamicTypeSize(...DynamicTypeSize.xxxLarge)
             }.foregroundStyle(tab == value ? UAMTheme.accent : .primary)
-                .frame(width: 94, height: 54)
-                .background { if tab == value { Capsule().fill(UAMTheme.background) } }
-        }.buttonStyle(.plain).contentShape(.capsule).accessibilityAddTraits(tab == value ? .isSelected : [])
+                .frame(width: 60, height: 40)
+                .background { if tab == value { RoundedRectangle(cornerRadius: UAMTheme.Radius.md).fill(UAMTheme.accentSoft) } }
+                .denseHitArea(height: 40)
+        }.buttonStyle(.plain).accessibilityAddTraits(tab == value ? .isSelected : [])
     }
 
     private func isExpanded(_ key: String, default defaultValue: Bool = true) -> Bool
@@ -328,7 +337,7 @@ struct HomeView: View
     }
 
     private func groupHeader(_ title: String, count: Int, key: String, symbol: String? = nil, countNoun: String = "chats",
-                             defaultExpanded: Bool = true, level: Int = 0) -> some View
+                             defaultExpanded: Bool = true, level: Int = 0, showsCount: Bool = true) -> some View
     {
         let expanded = isExpanded(key, default: defaultExpanded)
         let noun = count == 1 ? (countNoun == "workspaces" ? "workspace" : "chat") : countNoun
@@ -342,17 +351,19 @@ struct HomeView: View
         } label: {
             HStack(alignment: .top, spacing: 8)
             {
-                Image(systemName: expanded ? "chevron.down" : "chevron.right").font(.system(size: 12, weight: .semibold)).frame(width: 12, height: groupFirstLineHeight)
+                Image(systemName: expanded ? "chevron.down" : "chevron.right").font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(symbol == nil ? .secondary : .primary).frame(width: 12, height: groupFirstLineHeight)
                 if let symbol { Image(systemName: symbol).font(.system(size: 18)).frame(width: 18, height: groupFirstLineHeight) }
                 VStack(alignment: .leading, spacing: 4)
                 {
-                    Text(title).font(symbol == nil ? .subheadline.weight(.semibold) : .subheadline.weight(.medium))
-                        .multilineTextAlignment(.leading)
-                    if dynamicTypeSize.isAccessibilitySize
+                    // Section labels (no symbol) use the desktop's uppercase mono label; workspace rows stay SF.
+                    if symbol == nil { SectionLabel(text: title).frame(minHeight: groupFirstLineHeight) }
+                    else { Text(title).font(.subheadline.weight(.medium)).multilineTextAlignment(.leading) }
+                    if dynamicTypeSize.isAccessibilitySize, showsCount
                     { Text("\(count) \(noun)").font(.caption).foregroundStyle(.secondary) }
                 }.frame(maxWidth: .infinity, alignment: .leading)
-                if !dynamicTypeSize.isAccessibilitySize
-                { Text(countNoun == "chats" ? "\(count)" : "\(count) \(noun)").font(.caption).monospacedDigit().foregroundStyle(.secondary) }
+                if !dynamicTypeSize.isAccessibilitySize, showsCount
+                { Text(countNoun == "chats" ? "\(count)" : "\(count) \(noun)").font(.uamMono(13, relativeTo: .caption)).foregroundStyle(.secondary) }
             }.foregroundStyle(Color.primary)
                 .padding(.leading, CGFloat(level) * 16).padding(.vertical, 8).frame(minHeight: 44).contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityIdentifier(key)
@@ -488,7 +499,7 @@ struct HomeView: View
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading)
                 if !dynamicTypeSize.isAccessibilitySize
-                { Text(compactAge(chat.updatedAt)).font(.caption2).foregroundStyle(.secondary).monospacedDigit() }
+                { Text(compactAge(chat.updatedAt)).font(.uamMono(12, relativeTo: .caption2)).foregroundStyle(.secondary) }
                 if chat.unseen { Circle().fill(UAMTheme.accent).frame(width: 6, height: 6).accessibilityLabel("Unread") }
             }.padding(.leading, CGFloat(level) * 16 + (level > 0 ? 4 : 0)).padding(.trailing, snoozed ? 44 : 0).padding(.vertical, 10)
                 .frame(minHeight: 48).contentShape(Rectangle())
@@ -523,35 +534,64 @@ struct HomeView: View
     {
         let statusChat = activity ?? chat
         let connectionID = model.activeConnectionID
+        let branch = chat.raw.text("workspaceBranchName", chat.raw.text("workspaceDirectory").split(separator: "/").last.map(String.init) ?? "")
+        // Dense three-line row: title + age; project + status word; branch + subagents + provider.
         Button { Task { if model.activeConnectionID == connectionID { await model.openChat(statusChat.id) } } } label: {
-            VStack(alignment: .leading, spacing: 7)
+            VStack(alignment: .leading, spacing: 3)
             {
-                HStack(spacing: 6)
+                HStack(alignment: .firstTextBaseline, spacing: 6)
                 {
-                    Image(systemName: "folder.fill").font(.caption)
+                    if statusChat.unseen
+                    { Circle().fill(UAMTheme.accent).frame(width: 7, height: 7).alignmentGuide(.firstTextBaseline) { $0[.bottom] - 1 }.accessibilityLabel("Unread") }
+                    Text(chat.title).font(.subheadline.weight(statusChat.unseen ? .semibold : .medium)).foregroundStyle(.primary).lineLimit(2).multilineTextAlignment(.leading)
+                    Spacer(minLength: 4)
+                    Text(compactAge(chat.updatedAt)).font(.uamMono(11, relativeTo: .caption)).foregroundStyle(.secondary).lineLimit(1)
+                        .accessibilityLabel("Updated \(chat.updatedAt.formatted())")
+                }
+                HStack(spacing: 5)
+                {
+                    Image(systemName: "folder").font(.system(size: 11))
                     Text(model.folderName(chat.folderID)).lineLimit(1)
                     Spacer(minLength: 4)
-                    if chat.pinned { Image(systemName: "pin").font(.caption2) }
-                    if statusChat.active
-                    { Text(statusChat.status).foregroundStyle(statusChat.needsInput ? .orange : statusChat.processing || statusChat.unseen ? UAMTheme.accent : .secondary) }
-                    else { Text(compactAge(chat.updatedAt)).monospacedDigit().lineLimit(1).accessibilityLabel("Updated \(chat.updatedAt.formatted())") }
-                }.font(.caption).foregroundStyle(.secondary)
-                Text(chat.title).font(.body.weight(statusChat.unseen ? .semibold : .regular)).foregroundStyle(.primary)
-                    .lineLimit(2).multilineTextAlignment(.leading)
-                HStack(spacing: 6)
+                    statusWord(statusChat, pinned: chat.pinned)
+                }.font(.footnote).foregroundStyle(.secondary)
+                HStack(spacing: 5)
                 {
-                    if !chat.parentID.isEmpty { Image(systemName: "arrow.triangle.branch").font(.caption2) }
-                    Text(chat.raw.text("workspaceBranchName", chat.raw.text("workspaceDirectory").split(separator: "/").last.map(String.init) ?? ""))
-                        .font(.system(size: 12, design: .monospaced)).lineLimit(1)
-                    Spacer()
-                    if familyCount > 1 { Label("\(familyCount)", systemImage: "person.2").font(.caption2) }
-                    ProviderMark(id: chat.providerID, size: 16)
+                    if !branch.isEmpty
+                    {
+                        BranchGlyph(size: 11)
+                        Text(branch).font(.uamMono(11.5, relativeTo: .caption)).lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    if familyCount > 1
+                    {
+                        HStack(spacing: 4) { Image(systemName: "person.2").font(.system(size: 11)); Text("\(familyCount)").font(.uamMono(11.5, relativeTo: .caption)) }
+                            .accessibilityElement(children: .ignore).accessibilityLabel("\(familyCount) chats in this family")
+                    }
+                    ProviderMark(id: chat.providerID, size: 14)
                 }.foregroundStyle(.secondary)
-            }.padding(.vertical, 13).contentShape(.rect)
+            }.padding(.vertical, 8).padding(.horizontal, statusChat.needsInput ? 10 : 0)
+                .background { if statusChat.needsInput { RoundedRectangle(cornerRadius: UAMTheme.Radius.lg).fill(UAMTheme.accentSoft) } }
+                .padding(.horizontal, statusChat.needsInput ? -10 : 0).padding(.vertical, statusChat.needsInput ? 4 : 0)
+                .contentShape(.rect)
         }
         .buttonStyle(.plain).accessibilityIdentifier("chat-\(chat.id)")
         .contextMenu { chatActions(chat, connectionID: connectionID) }
-        Divider().overlay(.primary.opacity(0.02))
+        if !statusChat.needsInput { Rectangle().fill(UAMTheme.line).frame(height: 0.5) }
+    }
+
+    /// Quiet status word with its icon: spinner for Working, dot for Needs input, tick for Ready to review.
+    private func statusWord(_ chat: MobileChat, pinned: Bool) -> some View
+    {
+        HStack(spacing: 6)
+        {
+            if chat.needsInput { Circle().fill(UAMTheme.orange).frame(width: 7, height: 7) }
+            else if chat.processing { ProgressView().controlSize(.mini).tint(UAMTheme.accent) }
+            else if chat.unseen { Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold)) }
+            else if pinned { Image(systemName: "pin").font(.system(size: 11)) }
+            Text(chat.status).lineLimit(1)
+        }.foregroundStyle(chat.needsInput ? UAMTheme.orange : chat.processing || chat.unseen ? UAMTheme.accent : .secondary)
+            .accessibilityElement(children: .combine)
     }
 
     private func compactAge(_ date: Date) -> String
@@ -569,6 +609,18 @@ struct HomeView: View
 extension Dictionary where Key == String, Value == Any
 {
     var selfID: String { text("id") }
+}
+
+private extension View
+{
+    /// Square filter box: 30-point visible height inside a 44-point hit area.
+    func filterBox() -> some View
+    {
+        padding(.horizontal, 10).frame(minHeight: 30)
+            .background(UAMTheme.control, in: .rect(cornerRadius: UAMTheme.Radius.md))
+            .overlay { RoundedRectangle(cornerRadius: UAMTheme.Radius.md).strokeBorder(UAMTheme.line) }
+            .denseHitArea(height: 30)
+    }
 }
 
 struct ErrorStrip: View

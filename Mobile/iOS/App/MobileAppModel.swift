@@ -242,6 +242,58 @@ final class MobileAppModel
         catch { await candidate.disconnect(); throw error }
     }
 
+    /// Edits a saved environment in place. A name-only change is saved directly; a new address or
+    /// token is checked against the computer first, keeping the environment's id, drafts and certificate.
+    func updateConnection(_ id: String, name: String, address: String, token: String) async throws
+    {
+        try Task.checkCancellation()
+        guard let index = connections.firstIndex(where: { $0.id == id }) else { throw MobileError.message("This environment is no longer saved on this phone.") }
+        var item = connections[index]
+        let newName = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))
+        let newAddress = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        let newToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !newName.isEmpty { item.name = newName }
+        if newAddress == item.address && newToken.isEmpty
+        {
+            connections[index] = item
+            persistConnections()
+            return
+        }
+        guard let url = URL(string: newAddress), url.scheme != nil, url.host != nil,
+              let newOrigin = MobileConnection.origin(of: newAddress) else { throw MobileError.message("Enter a valid UAM address.") }
+        let sameOrigin = MobileConnection.origin(of: item.address) == newOrigin
+        if !sameOrigin
+        {
+            // Trust and credentials belong to one origin: a new origin never inherits the scanned
+            // certificate or the saved token, and two environments never share one origin.
+            if connections.contains(where: { $0.id != id && MobileConnection.origin(of: $0.address) == newOrigin })
+            { throw MobileError.message("Another saved environment already uses this address.") }
+            guard !newToken.isEmpty else { throw MobileError.message("Enter the access token shown in Settings → Phone on the computer at this address.") }
+            item.pairingCertificate = nil
+        }
+        guard let credential = newToken.isEmpty ? credentialReader(id) : newToken, !credential.isEmpty
+        else { throw MobileError.message("Enter this computer’s access token.") }
+        let originGeneration = generation
+        let candidate = try CompanionClient(baseURL: url, token: credential, pairingCertificate: item.pairingCertificate)
+        do
+        {
+            let snapshot: WireObject
+            if let pairingRequestHandler { snapshot = try await pairingRequestHandler(candidate) }
+            else { snapshot = try wire(await candidate.request(action: "getInitialState", payload: [:])) }
+            try Task.checkCancellation()
+            guard generation == originGeneration else { throw CancellationError() }
+            guard snapshot["chats"] is [WireObject], snapshot["folders"] is [WireObject] else { throw MobileError.message("This address did not return a UAM companion response.") }
+            guard let current = connections.firstIndex(where: { $0.id == id }) else { throw MobileError.message("This environment is no longer saved on this phone.") }
+            if !newToken.isEmpty { try credentialWriter(credential, id) }
+            item.address = url.absoluteString
+            connections[current] = item
+            persistConnections()
+            if activeConnectionID == id { activateValidatedConnection(id, client: candidate, snapshot: snapshot) }
+            else { await candidate.disconnect() }
+        }
+        catch { await candidate.disconnect(); throw error }
+    }
+
     private func activateValidatedConnection(_ id: String, client candidate: CompanionClient, snapshot: WireObject)
     {
         saveDraftImmediately()

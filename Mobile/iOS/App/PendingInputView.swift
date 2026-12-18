@@ -28,7 +28,7 @@ struct PendingInputView: View
                         {
                             Text(permission.text("title", "Permission requested")).font(.subheadline.weight(.medium))
                             if !permission.text("content").isEmpty
-                            { Text(permission.text("content")).font(.system(size: 12, design: .monospaced)).textSelection(.enabled) }
+                            { Text(permission.text("content")).font(.uamMono(12, relativeTo: .caption)).textSelection(.enabled) }
                             ForEach(permission.objects("options"), id: \.selfID) { option in
                                 Button(option.text("name", option.text("id")))
                                 {
@@ -79,7 +79,7 @@ struct PendingInputView: View
             } label: {
                 Label("Your input is needed", systemImage: "hand.raised").font(.subheadline.weight(.medium))
             }
-        }.padding(15).background(UAMTheme.surface, in: .rect(cornerRadius: 20))
+        }.padding(15).background(UAMTheme.surface, in: .rect(cornerRadius: UAMTheme.Radius.xl))
             .id(permission.text("requestId", input.text("requestId")))
     }
 

@@ -32,7 +32,7 @@ struct TerminalView: View
             {
                 Text("Live CLI session on your computer").font(.caption).foregroundStyle(.secondary).padding(10)
                 ScrollView([.horizontal, .vertical])
-                { Text(output).font(.system(size: 11, design: .monospaced)).textSelection(.enabled).padding(15).frame(maxWidth: .infinity, alignment: .topLeading) }
+                { Text(output).font(.uamMono(11, relativeTo: .caption2)).textSelection(.enabled).padding(15).frame(maxWidth: .infinity, alignment: .topLeading) }
                 if let error { Text(error).font(.caption).foregroundStyle(.orange).padding(10) }
                 HStack
                 {
