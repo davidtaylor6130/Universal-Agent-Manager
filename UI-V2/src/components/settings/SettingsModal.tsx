@@ -66,6 +66,7 @@ import { ProviderLogo } from '../shared/ProviderLogo'
 import { useShallow } from 'zustand/react/shallow'
 import { Cpu, Search, ShieldCheck, ArrowDown, ArrowLeft, ArrowUp, BookOpen, Brain, Check, ChevronRight, ClipboardList, Copy, Download, GripVertical, Upload, FolderOpen, Info, MemoryStick, MessageSquare, Mic, Minus, MousePointerClick, Palette, Pencil, Plus, RefreshCw, Route, Save, Server, Smartphone, Target, TerminalSquare, Trash2, TriangleAlert, Workflow, X, type LucideIcon } from 'lucide-react'
 import { Button, Card, ConfirmDialog, Disclosure, EXIT_MS, IconButton, MenuItem, MenuSelect, Notice, Overlay, Presence, ProgressFill, RowButton, SegmentedControl, StatusDot, Swap, Switch, ViewportMenu, cx, motionAllowed, scaledMs, Reveal } from '../ui'
+import { REMOTE_HELPER_BUSY_CODE, RemoteHelperBusyDialog, type RemoteHelperBusyChoice } from '../shared/RemoteHelperBusyDialog'
 import { ShellActionsSettings, type ShellActionsHandle } from './ShellActionsSettings'
 import { ComputePoolsSettings } from './ComputePoolsSettings'
 import { MemoryLibraryModal, type MemoryLibraryHandle } from './MemoryLibraryModal'
@@ -904,6 +905,8 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
   const setRemoteHostBusy = (hostId: string, busy: boolean) => setRemoteBusyHostIds(current => busy ? [...current.filter(id => id !== hostId), hostId] : current.filter(id => id !== hostId))
   const [remoteMessage, setRemoteMessage] = useState<StatusMessage | null>(null)
   const [remotePreview, setRemotePreview] = useState<{ host: ExecutionHost; preview: string } | null>(null)
+  // A helper install held back by work on its host waits here for Stop and update or Later.
+  const [busyRemoteInstall, setBusyRemoteInstall] = useState<(RemoteHelperBusyChoice & { host: ExecutionHost; runnerDirectory: string }) | null>(null)
   const [remoteCustomDirectory, setRemoteCustomDirectory] = useState(false)
   const [remoteDirectory, setRemoteDirectory] = useState('uam-helper')
   const remoteDirectoryValidation = remoteCustomDirectory ? runnerDirectoryError(remoteDirectory) : ''
@@ -1164,12 +1167,22 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
     const { host } = remotePreview
     // The dialog closes on confirm; the host row carries the progress and focus moves to it once it renders.
     setRemotePreview(null)
+    await runRemoteHostInstall(host, runnerDirectory)
+  }
+
+  // force is the user's Stop and update after a busy-host refusal; without it nothing on the host is stopped.
+  const runRemoteHostInstall = async (host: ExecutionHost, runnerDirectory: string, force = false) => {
+    if (isRemoteHostBusy(host.id)) return
     installFocusHostId.current = host.id
     setRemoteHostBusy(host.id, true)
-    const response = await sendToCEF({ action: 'installRemoteHost', payload: { ...host, runnerDirectory } })
+    const response = await sendToCEF({ action: 'installRemoteHost', payload: { ...host, runnerDirectory, ...(force ? { force: true } : {}) } })
     setRemoteHostBusy(host.id, false)
     setRemoteMessage(null)
     if (installFocusHostId.current === host.id) installFocusHostId.current = null
+    if (!response.ok && !force && response.code === REMOTE_HELPER_BUSY_CODE) {
+      setBusyRemoteInstall({ host, runnerDirectory, name: `${host.label} SSH helper`, reason: response.error?.trim() ?? '' })
+      return
+    }
     if (!response.ok) {
       failedInstallHostId.current = host.id
       settleFailedInstallFocus()
@@ -2816,7 +2829,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
               status={remoteHostStatus(openRemoteHost)}
               control={<div className="flex items-center gap-1">{remoteHostActions(openRemoteHost)}</div>}
             />
-            <div ref={installFocusRef(openRemoteHost.id)} tabIndex={-1} role="group" aria-label={`${openRemoteHost.label} helper`}>
+            <div ref={installFocusRef(openRemoteHost.id)} data-host-helper={openRemoteHost.id} tabIndex={-1} role="group" aria-label={`${openRemoteHost.label} helper`}>
               <ProgressFill label={`Remote host task running on ${openRemoteHost.label}`} indeterminate active={isRemoteHostBusy(openRemoteHost.id)}>
                 <SettingRow title="Helper location" description={<span className="font-mono">home / {openRemoteHost.runnerDirectory || (openRemoteHost.platform === 'windows' ? '.uam/runner' : '.local/share/uam/runner')}</span>} />
               </ProgressFill>
@@ -3368,6 +3381,19 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
           </div>
         </Overlay>}
       </Presence>}
+      {SSH_ENABLED && <RemoteHelperBusyDialog
+        choice={busyRemoteInstall}
+        settingsOwned
+        // The host's Open button (list) or helper status (host page); the Install button is disabled while the request ran.
+        returnFocusTo={() => [...(dialogRef.current?.querySelectorAll<HTMLElement>('.uam-settings-page:not(.uam-settings-page--leaving) [data-host-open], .uam-settings-page:not(.uam-settings-page--leaving) [data-host-helper]') ?? [])]
+          .find((element) => (element.dataset.hostOpen ?? element.dataset.hostHelper) === busyRemoteInstall?.host.id) ?? dialogRef.current}
+        onLater={() => setBusyRemoteInstall(null)}
+        onStopAndUpdate={() => {
+          if (!busyRemoteInstall) return
+          setBusyRemoteInstall(null)
+          void runRemoteHostInstall(busyRemoteInstall.host, busyRemoteInstall.runnerDirectory, true)
+        }}
+      />}
       <ConfirmDialog open={confirmDiscard} tone="danger" title={selectedSection === 'chat-data' ? 'Discard import filter changes?' : SSH_ENABLED && selectedSection === 'remote-hosts' ? 'Discard host option changes?' : 'Discard MCP changes?'} label={selectedSection === 'chat-data' ? 'Discard unsaved import filters' : SSH_ENABLED && selectedSection === 'remote-hosts' ? 'Discard unsaved host options' : 'Discard unsaved MCP changes'}
         cancelLabel="Keep editing" confirmLabel="Discard changes"
         onCancel={() => { setConfirmDiscard(false); dialogRef.current?.focus() }}
