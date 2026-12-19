@@ -7,7 +7,7 @@ import { reportAppFailure } from '../../utils/appFailure'
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, useMemo, useSyncExternalStore } from 'react'
 import type { MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent, ReactNode, RefObject } from 'react'
 import { automationStartPending, subscribeOutgoingAttempts } from '../../utils/outgoingMessagePresentation'
-import { Check, Plus, Folder as FolderIcon, FolderOpen as FolderOpenIcon, FolderSync, X, MoreHorizontal, MessageSquarePlus, Pencil, Trash2, TriangleAlert, ChevronRight, Library, SearchX, RefreshCw, Monitor, Server } from 'lucide-react'
+import { Check, Plus, Folder as FolderIcon, FolderOpen as FolderOpenIcon, FolderSync, X, MoreHorizontal, MessageSquarePlus, Pencil, Trash2, TriangleAlert, ChevronRight, Library, SearchX, RefreshCw, Monitor, Server, SlidersHorizontal } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import { useAppStore, type AcpAttentionKind } from '../../store/useAppStore'
 import type { AppState } from '../../store/storeTypes'
@@ -31,6 +31,7 @@ import type { Folder, Session, WorkspaceFolderRecoveryPreview } from '../../type
 import { chatGridLeaves, chatPaneColors, readChatGridLayout, setChatInLeaf, subscribeChatGridLayout, writeChatGridLayout } from '../../utils/chatGridStorage'
 import { CollectionMenuItems, moveFolderToCollection } from './CollectionMenuItems'
 import { RowSubmenu } from './RowSubmenu'
+import { startNewChatInFolder } from './startNewChatInFolder'
 import { applyManualOrder, ChatSortContext, glideAfter, isSorting, MAX_SORTED_CHATS, startSortableDrag, type ChatSortList } from './sortableDrag'
 import { ChatSelectionContext, MenuDivider, SingleOnlyMenuItem, type ChatSelection } from './bulkActions'
 import { runForEach, type BulkTarget } from '../../utils/runForEach'
@@ -200,7 +201,6 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
   const deleteFolder        = useAppStore((s) => s.deleteFolder)
   const rescanFolderChats    = useAppStore((s) => s.rescanFolderChats)
   const browseFolderDirectory = useAppStore((s) => s.browseFolderDirectory)
-  const setNewChatModalOpen = useAppStore((s) => s.setNewChatModalOpen)
   const reorderFolders = useAppStore((s) => s.reorderFolders)
   const reorderResourceReferences = useAppStore((s) => s.reorderResourceReferences)
   const createResourceCollection = useAppStore((s) => s.createResourceCollection)
@@ -1059,7 +1059,7 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
       onCommitRename={() => commitRenameFolder(folder.id)}
       onCancelEdit={() => setEditingFolderId(null)}
       onChooseDirectory={() => void chooseEditFolderDirectory()}
-      onCreateChat={() => setNewChatModalOpen(true, folder.id)}
+      onCreateChat={() => void startNewChatInFolder(folder.id)}
       sessionsById={sessionsById}
       familySessionIdsByRootId={familySessionIdsByRootId}
       selectedSessionIds={companionContext ? EMPTY_SELECTION_IDS : selectedSessionIds}
@@ -2295,6 +2295,7 @@ const FolderRow = memo(function FolderRow({
           className="fixed z-50 rounded-md py-1 animate-fade-in"
           style={{
             minWidth: 168,
+            maxWidth: 280,
             background: 'var(--surface-up)',
             border: '1px solid var(--border-bright)',
             boxShadow: 'var(--elev-2)',
@@ -2310,7 +2311,10 @@ const FolderRow = memo(function FolderRow({
             <SingleOnlyMenuItem noun="workspace" icon={<Pencil size={14} aria-hidden />} label="Rename folder" />
             <FolderMenuItem icon={<Trash2 size={14} aria-hidden />} label={`Delete ${selectionTargets.length} workspaces…`} danger onClick={() => { setMenuPos(null); onDelete() }} />
           </> : <>
-          <FolderMenuItem icon={<MessageSquarePlus size={14} aria-hidden />} label="New chat" onClick={() => { setMenuPos(null); onCreateChat() }} />
+          {isCompanionContext() ? <FolderMenuItem icon={<MessageSquarePlus size={14} aria-hidden />} label="New chat" onClick={() => { setMenuPos(null); useAppStore.getState().setNewChatModalOpen(true, folder.id) }} /> : <>
+            <FolderMenuItem icon={<MessageSquarePlus size={14} aria-hidden />} label={`New chat in ${folder.name}`} onClick={() => { setMenuPos(null); onCreateChat() }} />
+            {(folder.executionHostId || 'local') === 'local' && <FolderMenuItem icon={<SlidersHorizontal size={14} aria-hidden />} label="New chat with options…" onClick={() => { setMenuPos(null); useAppStore.getState().setNewChatModalOpen(true, folder.id) }} />}
+          </>}
           <CollectionMenuItems target={folder.id} label={folder.name} onAdded={() => setMenuPos(null)} />
           {!isCompanionContext() && <FolderMenuItem icon={<RefreshCw size={14} aria-hidden />} label="Review chats" onClick={() => { setMenuPos(null); onRescan() }} />}
           <FolderMenuItem icon={<Pencil size={14} aria-hidden />} label="Change workspace icon" onClick={() => { setMenuPos(null); iconPicker.open('workspace', folder.id, folder.name) }} />
