@@ -11,6 +11,11 @@ const stubRect = (element: HTMLElement, top: number, height: number) =>
   vi.spyOn(element, 'getBoundingClientRect').mockReturnValue({ top, bottom: top + height, height, left: 0, right: 100, width: 100, x: 0, y: top, toJSON: () => ({}) })
 const pointer = (target: EventTarget, type: string, clientX: number, clientY: number) =>
   target.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, clientX, clientY, button: 0, buttons: type === 'pointerup' ? 0 : 1 }))
+/** Answers the drag's hit-test with `under(x, y)` for the rest of the test; jsdom has no layout to hit. */
+const pointAt = (under: (x: number, y: number) => Element | null) => {
+  Object.defineProperty(document, 'elementFromPoint', { configurable: true, value: under })
+  onTestFinished(() => { delete (document as { elementFromPoint?: unknown }).elementFromPoint })
+}
 /** A drag swallows the click that follows its release until the next task; let that pass before later clicks. */
 const releaseClickGuard = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)) })
 import { chatGridLeaves, defaultChatGridLayout, readChatGridLayout, setChatInLeaf, splitChatLeaf, subscribeChatGridLayout, writeChatGridLayout, type ChatGridLayout } from '../../utils/chatGridStorage'
@@ -1119,6 +1124,7 @@ describe('FolderTree', () => {
     expect(pinned().map((row) => row.dataset.sortId)).toEqual(['chat-1', 'chat-2', 'chat-3'])
     pinned().forEach((row, index) => stubRect(row, index * 30, 30))
     const [first, second, third] = pinned()
+    pointAt(() => second)
     // Pinned rows drag by pointer, not by the native split-pane drag.
     expect(first.draggable).toBe(false)
 
@@ -1237,6 +1243,7 @@ describe('FolderTree', () => {
     const pinned = () => [...host.querySelectorAll<HTMLElement>('#pinned-chat-list [data-sort-id]')]
     pinned().forEach((row, index) => stubRect(row, index * 30, 30))
     const [first, second, third] = pinned()
+    pointAt(() => second)
     act(() => pointer(first.querySelector('[data-session-id]')!, 'pointerdown', 10, 10))
     act(() => pointer(document, 'pointermove', 10, 85))
     await act(async () => { pointer(document, 'pointerup', 10, 85); await Promise.resolve() })
@@ -1263,16 +1270,19 @@ describe('FolderTree', () => {
     const pane = document.createElement('div')
     pane.dataset.leafId = leafId
     document.body.appendChild(pane)
-    Object.defineProperty(document, 'elementFromPoint', { configurable: true, value: () => pane })
+    const list = host.querySelector<HTMLElement>('#pinned-chat-list')!
+    pointAt((x) => x > 200 ? pane : list)
     try {
       const row = host.querySelector<HTMLElement>('#pinned-chat-list [data-sort-id="chat-2"]')!
       act(() => pointer(row.querySelector('[data-session-id]')!, 'pointerdown', 10, 10))
       act(() => pointer(document, 'pointermove', 400, 10))
       expect(pane.hasAttribute('data-pointer-drop')).toBe(true)
+      // The sidebar clips the lifted row, so the chat's title follows the pointer over the pane.
+      expect(document.querySelector('.uam-sb-drag-chip')?.textContent).toBe('Chat 2')
       await act(async () => { pointer(document, 'pointerup', 400, 10); await Promise.resolve() })
       expect(pane.hasAttribute('data-pointer-drop')).toBe(false)
+      expect(document.querySelector('.uam-sb-drag-chip')).toBeNull()
     } finally {
-      delete (document as { elementFromPoint?: unknown }).elementFromPoint
       pane.remove()
     }
     unsubscribe()
@@ -1282,6 +1292,91 @@ describe('FolderTree', () => {
     await releaseClickGuard()
     useAppStore.setState({ setActiveSession: originalSetActiveSession })
 
+    act(() => root.unmount())
+    host.remove()
+  })
+
+  it('holds the Pinned order off the list and saves nothing when a chat is dropped off its list and off a pane', async () => {
+    const settled = new Date(now).toISOString()
+    const setSidebarChatOrder = vi.fn(async () => true)
+    useAppStore.setState({ sessions: [1, 2, 3].map((index) => ({ ...makeSession(index), isPinned: true, settledAt: settled })), setSidebarChatOrder })
+    onTestFinished(() => useAppStore.setState({ setSidebarChatOrder: originalSetSidebarChatOrder }))
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    act(() => root.render(<FolderTree searchQuery="" />))
+    const pinned = () => [...host.querySelectorAll<HTMLElement>('#pinned-chat-list [data-sort-id]')]
+    pinned().forEach((row, index) => stubRect(row, index * 30, 30))
+    const [first, second, third] = pinned()
+    // A pane's title strip or resize handle, or the gap beside the sidebar: neither the list nor a pane.
+    const elsewhere = document.createElement('div')
+    document.body.appendChild(elsewhere)
+    pointAt((x) => x > 200 ? elsewhere : second)
+
+    act(() => pointer(first.querySelector('[data-session-id]')!, 'pointerdown', 10, 10))
+    act(() => pointer(document, 'pointermove', 10, 85))
+    expect(second.style.transform).toBe('translate3d(0, -30px, 0)')
+    // Leaving the list puts the siblings back rather than sorting by the pointer's height.
+    act(() => pointer(document, 'pointermove', 400, 85))
+    expect([second, third].map((row) => row.style.transform)).toEqual(['', ''])
+    expect(document.querySelector('.uam-sb-drag-chip')?.textContent).toBe('Chat 1')
+    await act(async () => { pointer(document, 'pointerup', 400, 85); await Promise.resolve() })
+
+    expect(setSidebarChatOrder).not.toHaveBeenCalled()
+    expect(pinned().map((row) => row.dataset.sortId)).toEqual(['chat-1', 'chat-2', 'chat-3'])
+    expect(first.hasAttribute('data-sort-dragging')).toBe(false)
+    expect(document.querySelector('.uam-sb-drag-chip')).toBeNull()
+    expect(host.querySelector('[data-testid="sidebar-move-status"]')?.textContent).toBe('Move of Chat 1 cancelled')
+    await releaseClickGuard()
+    elsewhere.remove()
+    act(() => root.unmount())
+    host.remove()
+  })
+
+  it('still sorts a Pinned chat to first place when the pointer overshoots onto the section header', async () => {
+    const settled = new Date(now).toISOString()
+    useAppStore.setState({ sessions: [1, 2, 3].map((index) => ({ ...makeSession(index), isPinned: true, settledAt: settled })) })
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    act(() => root.render(<FolderTree searchQuery="" />))
+    const pinned = () => [...host.querySelectorAll<HTMLElement>('#pinned-chat-list [data-sort-id]')]
+    pinned().forEach((row, index) => stubRect(row, index * 30, 30))
+    const header = host.querySelector('[data-testid="pinned-chats"]')!.firstElementChild!
+    expect(header.closest('#pinned-chat-list')).toBeNull()
+    pointAt(() => header)
+
+    act(() => pointer(pinned()[2].querySelector('[data-session-id]')!, 'pointerdown', 10, 70))
+    act(() => pointer(document, 'pointermove', 10, -10))
+    await act(async () => { pointer(document, 'pointerup', 10, -10); await Promise.resolve() })
+
+    expect(useAppStore.getState().sidebarPinnedChatOrder).toEqual(['chat-3', 'chat-1', 'chat-2'])
+    expect(host.querySelector('[data-testid="sidebar-move-status"]')?.textContent).toBe('Chat 3 moved to position 1 of 3')
+    await releaseClickGuard()
+    act(() => root.unmount())
+    host.remove()
+  })
+
+  it('reorders Active chats by drag', async () => {
+    const recent = (index: number) => { const at = new Date(Date.now() - index * 60_000); return { ...makeSession(index), createdAt: at, updatedAt: at, lastOpenedAt: at } }
+    useAppStore.setState({ sessions: [recent(1), recent(2)], sidebarActiveChatOrder: [] })
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    act(() => root.render(<FolderTree searchQuery="" />))
+    const active = () => [...host.querySelectorAll<HTMLElement>('#active-chat-list [data-sort-id]')]
+    active().forEach((row, index) => stubRect(row, index * 30, 30))
+    const [first, second] = active()
+    pointAt(() => second)
+
+    act(() => pointer(first.querySelector('[data-session-id]')!, 'pointerdown', 10, 10))
+    act(() => pointer(document, 'pointermove', 10, 55))
+    expect(second.style.transform).toBe('translate3d(0, -30px, 0)')
+    await act(async () => { pointer(document, 'pointerup', 10, 55); await Promise.resolve() })
+
+    expect(useAppStore.getState().sidebarActiveChatOrder).toEqual(['chat-2', 'chat-1'])
+    expect(active().map((row) => row.dataset.sortId)).toEqual(['chat-2', 'chat-1'])
+    await releaseClickGuard()
     act(() => root.unmount())
     host.remove()
   })
