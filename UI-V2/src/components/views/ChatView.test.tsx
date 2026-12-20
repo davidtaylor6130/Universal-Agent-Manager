@@ -5910,7 +5910,7 @@ describe('ChatView', () => {
     const root = createRoot(host)
     try {
       act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
-      expect((host.querySelector('textarea') as HTMLTextAreaElement).placeholder.endsWith('· keyboard mic for dictation')).toBe(true)
+      expect(host.querySelector('.uam-composer-input')!.getAttribute('aria-placeholder')!.endsWith('· keyboard mic for dictation')).toBe(true)
       // Companion dictation is disabled here, so its Tooltip is unreachable; the placeholder carries the keyboard-mic hint.
       expect((host.querySelector('button[data-dictation-state="idle"]') as HTMLButtonElement).getAttribute('aria-disabled')).toBe('true')
     } finally {
