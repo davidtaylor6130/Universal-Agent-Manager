@@ -1,5 +1,6 @@
 import { act, Profiler } from 'react'
 import { createRoot } from 'react-dom/client'
+import { cancelNewChatComposerFocus } from './startNewChatInFolder'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useAppStore, type AcpAttentionKind, type AcpBinding } from '../../store/useAppStore'
 import type { Session } from '../../types/session'
@@ -18,7 +19,7 @@ import { chatGridLeaves, defaultChatGridLayout, readChatGridLayout, setChatInLea
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
-const originalActions = { setActiveSession: useAppStore.getState().setActiveSession, setSessionPinned: useAppStore.getState().setSessionPinned, moveResourceToCollection: useAppStore.getState().moveResourceToCollection }
+const originalActions = { setActiveSession: useAppStore.getState().setActiveSession, setSessionPinned: useAppStore.getState().setSessionPinned, moveResourceToCollection: useAppStore.getState().moveResourceToCollection, addSession: useAppStore.getState().addSession }
 
 const now = new Date('2026-01-01T12:00:00.000Z')
 
@@ -1219,6 +1220,23 @@ describe('SessionItem status icons', () => {
       expect(useAppStore.getState()).toMatchObject({ isNewChatModalOpen: true, newChatFolderId: 'project', newChatWorktreeContext: null })
       expect(document.body.querySelector('[role="menu"][aria-label="Actions for Chat 1"]')).toBeNull()
     } finally { act(() => useAppStore.getState().setNewChatModalOpen(false)); act(() => root.unmount()); host.remove() }
+  })
+
+  it('starts a blank chat straight in a local chat workspace without the dialog', async () => {
+    const addSession = vi.fn(() => Promise.resolve(true))
+    useAppStore.setState({
+      addSession, folders: [{ id: 'project', name: 'Project', directory: '/tmp/project', parentId: null, isExpanded: true, createdAt: now }],
+      providers: [{ id: 'codex-cli', name: 'Codex', shortName: 'Codex', color: '', description: '', supportsCli: true, supportsStructured: true, structuredProtocol: 'acp' }],
+      providerAvailability: [], defaultNewChatProviderId: 'codex-cli', cliVersionManager: { providers: [] },
+    })
+    const { host, root } = renderSessionItem()
+    try {
+      act(() => host.querySelector('[data-testid="session-row-chat-1"]')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })))
+      const create = Array.from(document.body.querySelectorAll('button')).find((button) => button.textContent === 'New chat in this workspace')!
+      await act(async () => { create.click(); await Promise.resolve() })
+      expect(addSession).toHaveBeenCalledWith('New chat', 'project', 'codex-cli', '', '')
+      expect(useAppStore.getState().isNewChatModalOpen).toBe(false)
+    } finally { cancelNewChatComposerFocus(); act(() => root.unmount()); host.remove() }
   })
 
   it('omits New chat in this workspace for a chat without a workspace', () => {

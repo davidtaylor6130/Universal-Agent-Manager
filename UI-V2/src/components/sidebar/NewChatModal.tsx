@@ -11,10 +11,11 @@ import { useShallow } from 'zustand/react/shallow'
 import type { Provider } from '../../types/provider'
 import { SelectionGrid } from '../shared/SelectionGrid'
 import { WorkspacePicker } from './WorkspacePicker'
+import { newChatInitialProviderId, newChatModelCatalog, newChatModelChoice, newChatStructuredBlocked, newChatWorkspaceKey } from './newChatDefaults'
 import { StatusIndicator } from '../shared/StatusIndicator'
-import { COPILOT_CLI_PROVIDER_ID, DEFAULT_PROVIDER_ID, OPENCODE_CLI_PROVIDER_ID, providerCapabilities, providerDisabledOn } from '../../utils/providerMetadata'
+import { COPILOT_CLI_PROVIDER_ID, OPENCODE_CLI_PROVIDER_ID, providerDisabledOn } from '../../utils/providerMetadata'
 import { Button, Card, IconButton, MenuSelect, Notice, Overlay, FieldError } from '../ui'
-import { buildCodexReasoningOptions, buildModelOptions, modelCatalogForDefaults, modelOptionFor, reasoningEffortForModel, selectedRuntimeModel } from '../chat/modelOptions'
+import { reasoningEffortForModel } from '../chat/modelOptions'
 import { ModelPickerContent } from '../chat/ModelPickerContent'
 import { isAbsoluteRemoteWorkspace, isSshHost } from '../../utils/remoteWorkspace'
 import { RemoteDirectoryBrowser } from './RemoteDirectoryBrowser'
@@ -89,10 +90,7 @@ export function NewChatModal({ companion = false, onCreated }: { companion?: boo
   const defaultState = { defaultNewChatProviderId: globalDefaultNewChatProviderId, providerChatDefaults: globalProviderChatDefaults, hostScopedSettingsValues, executionHosts }
   const initialDefaults = defaultsForExecutionHost(defaultState, initialFolder?.executionHostId || 'local')
   const initialProviders = providersFor(initialFolder?.executionHostId || 'local')
-  const initialProviderId =
-    initialProviders.some((provider) => provider.id === initialDefaults.defaultNewChatProviderId)
-      ? initialDefaults.defaultNewChatProviderId
-      : initialProviders[0]?.id ?? DEFAULT_PROVIDER_ID
+  const initialProviderId = newChatInitialProviderId(initialProviders, initialDefaults.defaultNewChatProviderId)
   const [chosenProviderId, setProviderId] = useState(initialProviderId)
 	const [executionHostId, setExecutionHostId] = useState(initialFolder?.executionHostId || 'local')
   // Automatic routing chooses the computer later and natively skips disabled host/provider pairs.
@@ -229,11 +227,9 @@ export function NewChatModal({ companion = false, onCreated }: { companion?: boo
   const providerAvailability = (provider: Provider | undefined) => {
     const readiness = routingMode !== 'automatic' && !isRemote ? cliVersionManager.providers.find((item) => item.providerId === provider?.id) : undefined
     const status = readiness?.status ?? 'unknown'
-    // A check that failed, timed out or is still running says nothing about whether the CLI runs; launch keeps its own version gate.
     const checkFailed = status === 'unavailable' && Boolean(readiness?.checkError)
     const confirmedUnavailable = status === 'unavailable' && !checkFailed
-    const structuredBlocked = !provider || provider.supportsStructured === false ||
-      (routingMode !== 'automatic' && !isRemote && (confirmedUnavailable || ['installing', 'known-incompatible'].includes(status)))
+    const structuredBlocked = newChatStructuredBlocked(provider, readiness)
     const terminalBlocked = !provider || provider.supportsCli === false ||
       (routingMode !== 'automatic' && !isRemote && (confirmedUnavailable || (provider.id === COPILOT_CLI_PROVIDER_ID && status === 'known-incompatible')))
     const issues: string[] = []
@@ -271,7 +267,7 @@ export function NewChatModal({ companion = false, onCreated }: { companion?: boo
     setCreatingChat(true)
     setChatError('')
     const n = name.trim() || 'New chat'
-    const effort = reasoningOptions.length === 0 ? '' : reasoningEffortForModel(cachedAcp, selectedModelId, reasoningEffort, providerId === COPILOT_CLI_PROVIDER_ID)
+    const effort = createEffort
     try {
       const created = routingMode === 'automatic'
         ? await addSession(n, selectedFolder?.id ?? null, providerId, undefined, undefined, terminalFallback ? 'cli' : 'chat', executionHostId, selectedWorkspace, 'automatic')
@@ -298,13 +294,7 @@ export function NewChatModal({ companion = false, onCreated }: { companion?: boo
     setCreatingChat(false)
   }
 
-	const providerSessions = sessions.filter((session) => !session.temporaryParentChatId && session.providerId === providerId)
-	const workspaceKey = (value: string | undefined) => {
-	  const normalized = (value ?? '').trim().replace(/\\/g, '/').replace(/\/+$/, '')
-	  return selectedExecutionHost?.platform.toLowerCase() === 'windows'
-		? normalized.toLowerCase()
-		: normalized
-	}
+	const workspaceKey = (value: string | undefined) => newChatWorkspaceKey(selectedExecutionHost?.platform, value)
 	const selectedWorkspace = newChatWorktreeContext?.expectedWorkspaceDirectory ?? (isRemote ? selectedFolder?.directory ?? remoteWorkspace.trim() : selectedFolder?.directory ?? '')
   const branchUnavailableReason = companion || !isCefContext() ? 'Branch selection is available in the desktop app.'
     : routingMode === 'automatic' ? 'Choose a computer explicitly to select a starting branch.'
@@ -319,32 +309,11 @@ export function NewChatModal({ companion = false, onCreated }: { companion?: boo
   const svnBranchesAvailable = !companion && isCefContext() && routingMode === 'explicit' && svnEnabled && Boolean(selectedFolder?.id) && !newChatWorktreeContext && !sourceContextInvalid
   const selectedSvnBranch = svnBranchesAvailable && svnBranchChoice?.scope === branchScope ? svnBranchChoice.branch : undefined
   useEffect(() => { setBranchChoice(null) }, [branchScope])
-	const discoverySession = providerSessions.find((session) => (session.executionHostId ?? 'local') === executionHostId && workspaceKey(session.workspaceDirectory) === workspaceKey(selectedWorkspace))
-	const scopedCatalog = providerModelCatalogs.find((catalog) => catalog.providerId === providerId && catalog.executionHostId === executionHostId && workspaceKey(catalog.workspaceDirectory) === workspaceKey(selectedWorkspace))
-	const liveBinding = discoverySession ? acpBindingBySessionId[discoverySession.id] : undefined
-	const cachedAcp = modelCatalogForDefaults(scopedCatalog
-	  ? { ...(liveBinding ?? scopedCatalog),
-	      availableModels: scopedCatalog.availableModels.length ? scopedCatalog.availableModels : liveBinding?.availableModels ?? [],
-	      configOptions: liveBinding?.configOptions?.length ? liveBinding.configOptions : scopedCatalog.configOptions,
-	      modelsLoading: scopedCatalog.modelsLoading,
-	      modelRefreshError: scopedCatalog.modelRefreshError,
-	    }
-	  : liveBinding)
-	const modelOptions = buildModelOptions(cachedAcp, modelId, selectedProvider ?? undefined, providerId, true, providerChatDefaults[providerId]).filter((option) => !option.disabled)
-	const selectedModelId = modelOptionFor(modelOptions, modelId).id
+	const cachedAcp = newChatModelCatalog({ sessions, providerModelCatalogs, acpBindingBySessionId }, providerId, executionHostId, selectedWorkspace, selectedExecutionHost?.platform)
+	const { modelOptions, selectedModelId, reasoningOptions, effort: createEffort } = newChatModelChoice(cachedAcp, selectedProvider ?? undefined, providerId, modelId, reasoningEffort, providerChatDefaults[providerId])
   useEffect(() => {
     if (providerId === OPENCODE_CLI_PROVIDER_ID && selectedModelId !== modelId) setModelId(selectedModelId)
   }, [providerId, selectedModelId, modelId])
-	const runtimeSupportsReasoning = (selectedRuntimeModel(cachedAcp, selectedModelId)?.supportedReasoningEfforts?.length ?? 0) > 0
-	const capabilities = providerCapabilities(providerId, selectedProvider ?? undefined)
-	const reasoningOptions = (capabilities.hasReasoningEffort || runtimeSupportsReasoning) && !(selectedRuntimeModel(cachedAcp, selectedModelId)?.supportedReasoningEfforts?.length === 0)
-	  ? buildCodexReasoningOptions(
-	      cachedAcp,
-	      selectedModelId,
-	      reasoningEffort,
-	      providerId === COPILOT_CLI_PROVIDER_ID ? capabilities.reasoningOptions.map((option) => option.id) : undefined
-	    )
-	  : []
   const requestModelDiscovery = () => {
 	if (structuredCreationBlocked || !selectedWorkspace || (isRemote && !isAbsoluteRemoteWorkspace(selectedExecutionHost?.platform, selectedWorkspace))) return
 	void discoverProviderModels('', providerId, selectedWorkspace, executionHostId)

@@ -1,6 +1,7 @@
 import { returnToSubagentParent, subagentRouteFor, subscribeSubagentNavigation, subagentNavigationRevision, hasNativeSubagentLineage, subagentParentFor } from '../../utils/subagentNavigation'
 import { SnoozeMenu } from './SnoozeMenu'
 import { RowSubmenu } from './RowSubmenu'
+import { startNewChatInFolder } from './startNewChatInFolder'
 import { isCompanionContext, isCefContext, sendToCEF } from '../../ipc/cefBridge'
 import { useState, useRef, useEffect, useLayoutEffect, useSyncExternalStore, memo, useContext } from 'react'
 import type { FocusEvent as ReactFocusEvent, KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent, RefObject } from 'react'
@@ -1006,7 +1007,7 @@ export const SessionItem = memo(function SessionItem({ sessionId, session, famil
             />
           ) : <>
           {workspaceFolderId && <MenuItem className="uam-sb-menu-item" icon={<MessageSquarePlus size={13} aria-hidden />} label="New chat in this workspace"
-            onSelect={() => { setMenuPos(null); useAppStore.getState().setNewChatModalOpen(true, workspaceFolderId) }} />}
+            onSelect={() => { setMenuPos(null); void startNewChatInFolder(workspaceFolderId) }} />}
           <MenuItem className="uam-sb-menu-item" nativeDisabled disabled={!canReuseWorktree} icon={<MessageSquarePlus size={13} aria-hidden />} label="New chat in this worktree"
             onSelect={() => {
               const current = useAppStore.getState()
