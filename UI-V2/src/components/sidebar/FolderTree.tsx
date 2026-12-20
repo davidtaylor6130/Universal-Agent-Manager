@@ -955,27 +955,36 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
   const saveChatOrder = (list: ChatSortList, ids: string[]) => useAppStore.getState().setSidebarChatOrder(list,
     list === 'pinned' ? [...ids, ...pinnedChatOrder.filter((id) => !ids.includes(id))] : ids)
   chatSortRef.current = {
-    start: (list, sessionId, event) => startSortableDrag(event, {
-      // Dragging a Pinned or Active chat onto a chat pane still opens it there, as dragging any chat row does.
-      targetAt: (x, y) => {
-        const leafId = document.elementFromPoint?.(x, y)?.closest<HTMLElement>('[data-leaf-id]')?.dataset.leafId
-        return leafId ? `pane:${leafId}` : null
-      },
-      onTargetChange: (target) => showPaneDropTarget(target?.slice('pane:'.length) ?? null),
-      onStart: () => setMoveAnnouncement(`Moving ${chatName(sessionId)}. Press Escape to cancel.`),
-      onCancel: () => setMoveAnnouncement(`Move of ${chatName(sessionId)} cancelled`),
-      onDrop: async ({ order, target }) => {
-        if (target !== null) {
-          writeChatGridLayout(setChatInLeaf(readChatGridLayout(), sessionId, target.slice('pane:'.length)))
-          useAppStore.getState().setActiveSession(sessionId)
-          setMoveAnnouncement(`${chatName(sessionId)} opened in the pane`)
-          return true
-        }
-        const saved = await saveChatOrder(list, order)
-        if (saved) announceChatPosition(sessionId, order)
-        return saved
-      },
-    }),
+    start: (list, sessionId, event) => {
+      const announceCancel = () => setMoveAnnouncement(`Move of ${chatName(sessionId)} cancelled`)
+      startSortableDrag(event, {
+        // Dragging a Pinned or Active chat onto a chat pane still opens it there, as dragging any chat row does.
+        // Only its own section (header and list) sorts, along with the gaps between sections; anywhere else
+        // ('outside') holds the order, and dropping there changes nothing.
+        targetAt: (x, y) => {
+          const under = document.elementFromPoint?.(x, y)
+          const leafId = under?.closest<HTMLElement>('[data-leaf-id]')?.dataset.leafId
+          if (leafId) return `pane:${leafId}`
+          return under && (under === treeRef.current || chatListElement(list)?.parentElement?.contains(under)) ? null : 'outside'
+        },
+        label: chatName(sessionId),
+        onTargetChange: (target) => showPaneDropTarget(target?.startsWith('pane:') ? target.slice('pane:'.length) : null),
+        onStart: () => setMoveAnnouncement(`Moving ${chatName(sessionId)}. Press Escape to cancel.`),
+        onCancel: announceCancel,
+        onDrop: async ({ order, target }) => {
+          if (target === 'outside') { announceCancel(); return false }
+          if (target !== null) {
+            writeChatGridLayout(setChatInLeaf(readChatGridLayout(), sessionId, target.slice('pane:'.length)))
+            useAppStore.getState().setActiveSession(sessionId)
+            setMoveAnnouncement(`${chatName(sessionId)} opened in the pane`)
+            return true
+          }
+          const saved = await saveChatOrder(list, order)
+          if (saved) announceChatPosition(sessionId, order)
+          return saved
+        },
+      })
+    },
     move: (list, sessionId, direction) => {
       if (isSorting()) return
       const ids = [...chatSortIds[list]]
