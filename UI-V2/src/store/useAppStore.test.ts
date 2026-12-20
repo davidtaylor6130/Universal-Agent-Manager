@@ -9,6 +9,7 @@ import { parseUamPushPayload } from './push/uamPush'
 import { resetModelCatalogsForTests, resetRetainedChatFieldsForTests, sanitizeCppAppState, sanitizeCppStatePatch } from './cpp/sanitizers'
 import { preferredFamilyChat, setPreferredFamilyChat } from '../utils/branchPreferenceStorage'
 import { APP_FAILURE_EVENT, type AppFailure } from '../utils/appFailure'
+import { captureContextReference, formatContextReferences } from '../utils/contextReferences'
 
 type TestWindow = Window & typeof globalThis & {
   cefQuery?: Window['cefQuery']
@@ -1599,6 +1600,113 @@ describe('useAppStore Gemini CLI slice', () => {
     expect(cefStore.getState().markdownStoreAttachedBySessionId['chat-1'].map((entry) => entry.filePath)).toEqual(
       scenario === 'reattached' ? [sent.filePath] : scenario === 'failed' ? [sent.filePath, added.filePath] : [added.filePath]
     )
+  })
+
+  describe('skills named in the sent text', () => {
+    const skill = (command: string, filePath: string) => ({ id: command, title: command, commandName: command, maker: '', review: '', dateCreated: '', dateUpdated: '', preview: '', filePath })
+    const review = skill('code-review', '/skills/review.md')
+    const quotedFile = (text: string) => formatContextReferences([captureContextReference({ kind: 'file', sourceChatId: 'chat-1', sourcePath: 'README.md',
+      executionHostId: 'local', workspaceDirectory: '/repo', capturedAt: '2026-01-01T00:00:00.000Z', label: 'README.md', text })!])
+
+    /** A desktop store whose every request is recorded; `library` is what native lists as the skill library. */
+    async function sendingStore(library: ReturnType<typeof skill>[] = []) {
+      const testWindow = ensureTestWindow()
+      vi.resetModules()
+      const initial = makeCppState(1)
+      initial.chats[0].messages = []
+      initial.chats[0].messageCount = 0
+      initial.chats[0].acpSession = { sessionId: 'native', running: true, processing: false, lastError: '' }
+      const requests: Array<{ action: string; payload: { text: string; markdownStoreFiles: string[] } }> = []
+      testWindow.cefQuery = ({ request, onSuccess }) => {
+        const parsed = JSON.parse(request)
+        requests.push(parsed)
+        onSuccess(parsed.action === 'listMarkdownStoreEntries' ? JSON.stringify({ ok: true, data: { directory: '/skills', entries: library } })
+          : parsed.action === 'sendAcpPrompt' ? '{}' : JSON.stringify(initial))
+      }
+      const { useAppStore: cefStore } = await import('./useAppStore')
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      requests.length = 0
+      /** Sends the text and returns the skill files of that one request, with every action the send made. */
+      const send = async (text: string) => {
+        requests.length = 0
+        await expect(cefStore.getState().sendAcpPrompt('chat-1', text)).resolves.toBe(true)
+        const sent = requests.filter((request) => request.action === 'sendAcpPrompt')
+        expect(sent).toHaveLength(1)
+        return { files: sent[0].payload.markdownStoreFiles, actions: requests.map((request) => request.action) }
+      }
+      return { cefStore, send }
+    }
+
+    it('resolves a typed /command to its skill file, once, and an unknown command to nothing', async () => {
+      const { cefStore, send } = await sendingStore()
+      cefStore.setState({ markdownStoreEntries: [review, skill('write-tests', '/skills/tests.md')] })
+
+      expect((await send('run /code-review now')).files).toEqual(['/skills/review.md'])
+      expect((await send('/unknown now')).files).toEqual([])
+      expect((await send('/code-review first, then /code-review again')).files).toEqual(['/skills/review.md'])
+      expect((await send('(/write-tests) then /Code-Review.')).files).toEqual(['/skills/tests.md', '/skills/review.md'])
+    })
+
+    it('sends a written token together with a different skill still waiting as a chip, and clears the chip', async () => {
+      const { cefStore, send } = await sendingStore()
+      const waiting = skill('not-listed-yet', '/skills/waiting.md')
+      cefStore.setState({ markdownStoreEntries: [review] })
+      cefStore.getState().attachMarkdownStoreEntry('chat-1', waiting)
+
+      expect((await send('run /code-review now')).files).toEqual(['/skills/review.md', '/skills/waiting.md'])
+      expect(cefStore.getState().markdownStoreAttachedBySessionId['chat-1']).toEqual([])
+    })
+
+    it('never resolves a skill from quoted context appended after the authored text', async () => {
+      const { cefStore, send } = await sendingStore()
+      cefStore.setState({ markdownStoreEntries: [review] })
+      const context = quotedFile('Intro\nUse /code-review, then commit.')
+
+      const quotedOnly = await send(`Summarise this file\n\n${context}`)
+      expect(quotedOnly.files).toEqual([])
+      expect((await send(context)).files).toEqual([])
+      expect((await send(`Now /code-review it\n\n${context}`)).files).toEqual(['/skills/review.md'])
+    })
+
+    it('loads a skill library that is still empty before resolving a text that holds a /', async () => {
+      const { cefStore, send } = await sendingStore([review])
+      expect(cefStore.getState().markdownStoreEntries).toEqual([])
+
+      // No slash in what the user wrote: nothing to resolve, so the send makes its one request (the quoted path has slashes).
+      expect(await send('Summarise this file')).toEqual({ files: [], actions: ['sendAcpPrompt'] })
+      expect(await send(`Summarise this file\n\n${quotedFile('see src/auth')}`)).toEqual({ files: [], actions: ['sendAcpPrompt'] })
+      // A restored or pasted draft: the library was never opened, so the send loads it first.
+      expect(await send('Now run /code-review on src/auth')).toEqual({ files: ['/skills/review.md'], actions: ['listMarkdownStoreEntries', 'sendAcpPrompt'] })
+      expect(cefStore.getState().markdownStoreEntries).toEqual([review])
+      // Loaded now, so later sends do not ask again.
+      expect(await send('and /code-review again')).toEqual({ files: ['/skills/review.md'], actions: ['sendAcpPrompt'] })
+    })
+
+    it('waits for the newer library listing when its own is superseded before the reply, so the skill is still resolved', async () => {
+      const { cefStore } = await sendingStore()
+      const listings: Array<() => void> = []
+      const sent: string[][] = []
+      ensureTestWindow().cefQuery = ({ request, onSuccess }) => {
+        const parsed = JSON.parse(request)
+        if (parsed.action === 'listMarkdownStoreEntries') { listings.push(() => onSuccess(JSON.stringify({ ok: true, data: { directory: '/skills', entries: [review] } }))); return }
+        if (parsed.action === 'sendAcpPrompt') sent.push(parsed.payload.markdownStoreFiles)
+        onSuccess('{}')
+      }
+      const sending = cefStore.getState().sendAcpPrompt('chat-1', 'Now run /code-review on src/auth')
+      await vi.waitFor(() => expect(listings).toHaveLength(1))
+      // The Skills window opens (or the / list in another pane) before the send's listing is answered.
+      const opened = cefStore.getState().refreshMarkdownStore()
+      expect(listings).toHaveLength(2)
+      listings[0]()
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      // The send's own listing was superseded and applied nothing; the request has not gone out without the skill.
+      expect(cefStore.getState().markdownStoreEntries).toEqual([])
+      expect(sent).toEqual([])
+      listings[1]()
+      await expect(opened).resolves.toBe(true)
+      await expect(sending).resolves.toBe(true)
+      expect(sent).toEqual([['/skills/review.md']])
+    })
   })
 
   it.each(['held-before-ack', 'ack-before-held'] as const)('keeps a recovered prompt outside history across %s without fabricated admission rows', async (order) => {

@@ -65,3 +65,10 @@ button.uam-context-chip__body:hover .uam-context-chip__name { color: var(--accen
 }
 /* Chips inside assistant prose sit on the text line without growing it. */
 .prose-msg .uam-context-chip { vertical-align: middle; margin-block: -3px; }
+
+/* A skill written inline as /command in a sent message; the composer's atomic chip (composer.css) matches it. */
+.uam-context-chip.is-command { height: 20px; }
+.uam-context-chip.is-command .uam-context-chip__icon { color: var(--accent); }
+.uam-context-chip.is-command .uam-context-chip__name { font-family: var(--font-mono); }
+.prose-msg .uam-context-chip.is-command { margin-block: -1px; }
+

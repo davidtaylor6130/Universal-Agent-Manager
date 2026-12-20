@@ -2,6 +2,7 @@ import { act, Profiler } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { CppAppState } from '../../store/cpp/types'
+import { composerInput } from '../../test/composerInput'
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
@@ -58,7 +59,7 @@ describe('concurrent streaming keeps another chat composer idle', () => {
     let shellCommits = 0
     let shellMs = 0
     await act(async () => root.render(<><Profiler id="shell" onRender={(_id, _phase, duration) => { shellCommits += 1; shellMs += duration }}><AppShell /></Profiler><Pane /></>))
-    expect(host.querySelector('.uam-composer-textarea')).not.toBeNull()
+    expect(composerInput(host)).not.toBeNull()
 
     vi.useFakeTimers()
     const push = (window as { uamPush?: (payload: unknown) => void }).uamPush!

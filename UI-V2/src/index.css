@@ -614,8 +614,7 @@ code, pre, kbd, samp, .mono, .cli, .terminal, .xterm {
   container-type: inline-size;
 }
 
-.uam-composer-textarea {
-  field-sizing: content;
+.uam-composer-input {
   min-height: 40px;
   max-height: 160px;
   overflow-y: auto;
@@ -724,7 +723,7 @@ code, pre, kbd, samp, .mono, .cli, .terminal, .xterm {
     box-shadow: none !important;
   }
 
-  .uam-chat-pane[data-multi-pane="true"] .uam-composer-textarea {
+  .uam-chat-pane[data-multi-pane="true"] .uam-composer-input {
     min-height: 38px !important;
     max-height: 112px !important;
     padding: 8px 10px !important;
@@ -797,7 +796,7 @@ code, pre, kbd, samp, .mono, .cli, .terminal, .xterm {
     scrollbar-width: thin;
   }
 
-  .uam-chat-pane[data-multi-pane="true"] .uam-composer-textarea {
+  .uam-chat-pane[data-multi-pane="true"] .uam-composer-input {
     min-height: 36px !important;
   }
 }
