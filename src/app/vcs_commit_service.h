@@ -45,6 +45,16 @@ namespace uam
 		/// SVN: an unchanged item of `svn:externals`, or anything inside an external folder. It belongs to another working copy, so it
 		/// is no local change of this one. A changed file external is not marked: svn keeps it in this working copy.
 		bool external = false;
+		/// SVN: the other side of a move, as svn printed it (`../a` when it is outside the workspace). A replaced item can have both.
+		std::string moved_from;
+		std::string moved_to;
+		/// SVN: paths that must be committed with this one, such as the other side of its move or the copied folder it is in.
+		/// One that is not in the list of changed files means this row cannot be committed from this workspace.
+		std::vector<std::string> commit_with;
+		/// SVN: why this row cannot be committed as it stands, for the person; empty when it can. Conflicts and externals show in `status`.
+		std::string commit_blocked;
+		/// SVN: a deleted, copied, moved or replaced folder. SVN commits it whole, with contents the list does not show.
+		bool whole_folder = false;
 	};
 
 	struct VcsCommitStatus
