@@ -851,11 +851,10 @@ struct ChatSession
 	bool imported_read_only = false;
 	std::string approval_mode;
 	std::string uam_agent_id = "build";
-#if defined(UAM_ENABLE_RUNTIME_CUSTOM_ACP) && UAM_ENABLE_RUNTIME_CUSTOM_ACP // Defined by CMake; build_features.h treats a missing flag as off.
 	/// <summary>Which configured Custom ACP agent this chat uses (#523), recorded before its first launch. Empty only on a
-	/// chat from before several agents existed, which uses the migrated agent alone.</summary>
+	/// chat that has not launched yet, or one from before several agents existed, which uses the migrated agent alone.
+	/// Kept in every build, so saving the chat in one without the Custom ACP agent does not lose the choice.</summary>
 	std::string custom_acp_agent_id;
-#endif
 	// Provider and definition identity last dispatched as prompt context.
 	std::string last_prompt_agent_definition_hash;
 	/// <summary>Transcript snapshot carried to a new provider, bound after prompt delivery.</summary>

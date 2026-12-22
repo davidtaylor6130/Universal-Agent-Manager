@@ -603,9 +603,7 @@ namespace
 		c.goal_owner_chat_id = "goal-owner"; c.goal_iteration_goal_id = "goal-1"; c.goal_iteration_turn_kind = "review"; c.goal_iteration_repair_attempts = 2; c.goal_command_revision = "command-1"; c.goal_pending_continuation_id = "continuation-1";
 		c.goals = {Goal{.id = "goal-1", .objective = "Finish"}}; c.active_goal_id = "goal-1";
 		c.workspace_isolation_kind = "gitWorktree"; c.workspace_source_directory = "/source"; c.workspace_base_ref = "abc123"; c.workspace_branch_name = "uam/x"; c.pending_git_branch_name = "pending/x"; c.git_base_branch_override = "release/2"; c.svn_update_pending = true;
-#if UAM_ENABLE_RUNTIME_CUSTOM_ACP
 		c.custom_acp_agent_id = "agent-1";
-#endif
 		c.provider_handoff_context = "User: carried"; c.provider_handoff_session_id = "handoff-session"; c.host_instructions_delivery = "native:digest";
 		c.provider_handoff_cli_contexts.emplace_back(); c.provider_handoff_cli_contexts.back().directory = "/handoff";
 		c.approval_mode = "plan"; c.uam_agent_id = "plan"; c.last_prompt_agent_definition_hash = "definition-hash"; c.command_safety_tier = "aiReview"; c.computer_use_backend = "uam";
@@ -2299,6 +2297,31 @@ UAM_TEST(ChatDomainServiceRefusesMessageBranchBeforeFirstUserMessage)
 	UAM_ASSERT(!ChatDomainService().CreateBranchFromMessage(app, source.id, 0, std::string("Edited")));
 	UAM_ASSERT_EQ(app.chats.size(), static_cast<std::size_t>(1));
 	UAM_ASSERT(ChatRepository::LoadLocalChats(temp.root).empty());
+}
+
+UAM_TEST(CustomAcpAgentOfAChatSurvivesLoadAndSaveInEveryBuild)
+{
+	TempDir temp("uam-custom-acp-agent-kept");
+	ChatSession chat;
+	chat.id = "chat-custom-agent";
+	chat.provider_id = "custom-acp";
+	chat.custom_acp_agent_id = "agent-2";
+	chat.messages.push_back(Message{MessageRole::User, "Question"});
+	UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat));
+	UAM_ASSERT_EQ(nlohmann::json::parse(uam_test::ReadFile(temp.root / "chats" / "chat-custom-agent.json")).value("custom_acp_agent_id", ""), std::string("agent-2"));
+
+	// The sidebar loads a summary first; opening the chat hydrates it and later saves it again.
+	std::vector<ChatSession> chats = ChatRepository::LoadLocalChats(temp.root);
+	UAM_ASSERT_EQ(chats.size(), static_cast<std::size_t>(1));
+	UAM_ASSERT_EQ(chats.front().custom_acp_agent_id, std::string("agent-2"));
+	UAM_ASSERT(ChatRepository::HydrateChatMessages(temp.root, chats.front()));
+	UAM_ASSERT_EQ(chats.front().custom_acp_agent_id, std::string("agent-2"));
+	chats.front().title = "Renamed";
+	UAM_ASSERT(ChatRepository::SaveChat(temp.root, chats.front()));
+	const std::optional<ChatSession> reopened = ChatRepository::LoadLocalChat(temp.root, chat.id);
+	UAM_ASSERT(reopened.has_value());
+	UAM_ASSERT_EQ(reopened->title, std::string("Renamed"));
+	UAM_ASSERT_EQ(reopened->custom_acp_agent_id, std::string("agent-2"));
 }
 
 UAM_TEST(ChatDomainServiceBranchesPastUserMessagesWithoutOverwritingHistory)
