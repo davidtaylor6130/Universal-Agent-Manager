@@ -22,7 +22,7 @@ After a clean merge the panel lists the merged changes, including the property c
 | Preview | `svn merge --dry-run --non-interactive --accept postpone -- ^/<source>@<rev> .` |
 | Merge | `svn merge --non-interactive --accept postpone -- ^/<source>@<rev> .` |
 | Conflicts | `svn status --xml` for conflicted items; resolving is the existing `svn resolve --accept …` action |
-| Abort | `svn revert --depth infinity .`, then delete only the files the merge added, as listed in its own output |
+| Abort | `svn revert --depth infinity .`, which also removes the files the merge added. Files the person copied with svn since the merge are first taken out of version control with `svn delete --keep-local`, because a revert would delete them |
 
 Both cases use the automatic merge of SVN 1.8 and newer: `svn merge ^/<source>` with no revision range. SVN works out whether it is a sync or a reintegrate merge from merge tracking, so UAM never passes the deprecated `--reintegrate` or a hand-made range. `<rev>` is the repository revision read just before Preview, pinned so Preview and Merge merge the same revisions; when the source has moved since, Merge says so and asks for a new Preview instead of merging something the person did not see. Sources are repository paths with SVN's own `^/` prefix, never URLs to another repository; a path the layout does not place under this repository is refused, as the composer's selector refuses it today. `--accept postpone` keeps svn from prompting; `--non-interactive` makes a prompt for credentials fail with the existing plain line about `svn info <url>`.
 
@@ -62,7 +62,8 @@ Real-svn cases against disposable `file://` repositories, skipped without `svn` 
 - `SvnMergeFromTrunkRecordsMergeinfo`: a branch behind trunk merges it, the branch's root gains an `svn:mergeinfo` entry for the merged revisions, and eligible revisions are then empty.
 - `SvnMergeConflictPostponed`: the same line changed on both sides leaves a conflict that Resolve can settle; nothing was committed.
 - `SvnReintegrateMergeIntoTrunk`: a fully synced branch merges back into a trunk working copy; a branch that is still behind is refused.
-- `SvnMergeRefusesMixedRevisionsAndLocalChanges`, `SvnMergeAbortRestoresWorkingCopy` (including removing only the files the merge added) and `SvnMergeRefusesTagsAndSubfolders`.
+- `SvnMergeRefusesMixedRevisionsAndLocalChanges`, `SvnMergeAbortRestoresWorkingCopy` and `SvnMergeRefusesTagsAndSubfolders`.
+- `SvnMergeAbortKeepsFilesThePersonMade` and `SvnMergeAbortRefusesToReplaceFilesThePersonMade`: an abort never costs the person a file.
 - A remote case through the fake-SSH runner fixture already used for SVN commits, plus Vitest cases for the source choice, Preview, the merge-commit form and the remote-commit card.
 
 Windows coverage follows the existing real-svn cases. David's live check on his work server covers a real sync merge, a conflict and a merge commit.
@@ -79,7 +80,7 @@ Windows coverage follows the existing real-svn cases. David's live check on his 
 
 1. **Sources:** sync from the origin and reintegrate back into it only; merging an arbitrary branch or path is not offered.
 2. **Preview:** required before Merge; Merge stays disabled until a Preview of the same source and pinned revision has run.
-3. **Abort:** reverts the working copy and deletes only the files the merge added, as listed in its own output; nothing else unversioned is touched.
+3. **Abort:** reverts the working copy and deletes only the files the merge added; nothing else unversioned is touched. SVN's own revert removes exactly those files, so UAM deletes nothing itself.
 4. **Committing:** **Commit merge** commits the whole working copy.
 5. **Mixed revisions:** the panel offers Update first and refuses Merge until the working copy is at one revision; Merge never updates by itself.
 6. **Subfolders:** a workspace that is a subfolder of the checkout is refused.

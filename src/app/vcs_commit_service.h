@@ -224,7 +224,7 @@ namespace uam
 		{
 			/// Merge `branch` into the current branch. SVN also needs `revision` from a Preview of the same source.
 			Merge,
-			/// Abandon the merge in progress. SVN deletes only `added` (paths the merge reported adding) and reverts the rest.
+			/// Abandon the merge in progress. Files the person created are kept.
 			Abort,
 			/// Commit the merge in progress as a whole, with `message` or the system's own merge message when empty.
 			Commit,
@@ -237,7 +237,6 @@ namespace uam
 		std::string branch;
 		std::string message;
 		std::string revision;
-		std::vector<std::string> added;
 		/// SVN: the saved repository layouts, to recognise main lines, branches and tags.
 		std::vector<SvnRepositoryLayout> layouts;
 	};
@@ -253,14 +252,13 @@ namespace uam
 		std::string revision;
 		/// After an abort: tracked files that still differ from the commit before the merge. Git's abort keeps edits that
 		/// were never staged, such as a resolution in progress, so the person is told rather than told all is restored.
+		/// SVN: the person's own files that the abort kept and that are unversioned now.
 		std::vector<std::string> remaining_files;
 		/// SVN Sources: the working copy's repository path and what it can merge from.
 		std::string target;
 		std::vector<VcsMergeSource> sources;
 		/// SVN Preview: what the merge would do, one row per path with svn's action letter.
 		std::vector<VcsHistoryPath> previewed;
-		/// SVN Merge: paths the merge added, which Abort may delete.
-		std::vector<std::string> added;
 		std::string output;
 		std::string error;
 	};

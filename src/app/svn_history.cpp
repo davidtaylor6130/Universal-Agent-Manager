@@ -8,7 +8,9 @@
 #include <charconv>
 #include <cstdint>
 #include <functional>
+#include <iterator>
 #include <optional>
+#include <set>
 #include <system_error>
 
 namespace uam::svn_history
@@ -429,17 +431,20 @@ namespace uam::svn_history
 
 	namespace
 	{
-		/// An uncommitted merge on the working copy's root: its svn:mergeinfo changed and is not committed yet. Reads only the root.
-		bool RootMergeUncommitted(const VcsCommandRunner& svn)
+		/// The root's property diff while a merge waits to be committed, naming the merged paths and revisions; empty when none
+		/// waits.
+		std::string PendingMergeRecord(const VcsCommandRunner& svn, const std::vector<VcsChangedFile>& files)
 		{
-			const ProcessExecutionResult root = svn({"status", "--depth", "empty", "--non-interactive", "--", "."}, kReadTimeoutMs);
-			if (!Succeeded(root)) return false;
-			const std::vector<VcsChangedFile> rows = ParseSvnStatusOutput(root.output);
-			if (std::ranges::none_of(rows, [](const VcsChangedFile& file) { return file.path == "." && file.status.size() > 1 && file.status[1] == 'M'; })) return false;
+			if (std::ranges::none_of(files, [](const VcsChangedFile& file) { return file.path == "." && file.status.size() > 1 && file.status[1] == 'M'; })) return {};
 			const ProcessExecutionResult diff = svn({"diff", "--internal-diff", "--properties-only", "--depth", "empty", "--non-interactive", "--", "."}, kReadTimeoutMs);
-			return Succeeded(diff) && diff.output.find("svn:mergeinfo") != std::string::npos;
+			return Succeeded(diff) && diff.output.find("svn:mergeinfo") != std::string::npos ? diff.output : std::string();
 		}
 	} // namespace
+
+	bool MergePending(const VcsCommandRunner& svn, const std::vector<VcsChangedFile>& files)
+	{
+		return !PendingMergeRecord(svn, files).empty();
+	}
 
 	VcsUpdateResult Update(const VcsCommandRunner& svn)
 	{
@@ -452,7 +457,8 @@ namespace uam::svn_history
 			return update;
 		}
 		// Updating mid-merge would mix new revisions into the merge's uncommitted merge tracking.
-		if (RootMergeUncommitted(svn)) { update.error = std::string(kUpdateDuringMerge); return update; }
+		const ProcessExecutionResult root = svn({"status", "--depth", "empty", "--non-interactive", "--", "."}, kReadTimeoutMs);
+		if (Succeeded(root) && MergePending(svn, ParseSvnStatusOutput(root.output))) { update.error = std::string(kUpdateDuringMerge); return update; }
 		const ProcessExecutionResult result = svn({"update", "--non-interactive", "--accept", "postpone", "--", "."}, kUpdateTimeoutMs);
 		update.output = uam::strings::Trim(result.output);
 		if (!UpdateFinished(result))
@@ -1036,6 +1042,15 @@ namespace uam::svn_history
 			return true;
 		}
 
+		/// Every row of the working copy, unversioned and ignored items included; what is inside external folders is left out.
+		bool ReadStatus(const VcsCommandRunner& svn, std::vector<VcsChangedFile>& files, std::string& error)
+		{
+			const ProcessExecutionResult status = svn({"status", "--no-ignore", "--ignore-externals", "--non-interactive", "--", "."}, kReadTimeoutMs);
+			if (!Succeeded(status)) { error = Failure(status, "SVN could not read this working copy.", "status"); return false; }
+			files = ParseSvnStatusOutput(status.output);
+			return true;
+		}
+
 		/// Notification rows of `svn merge`: four status columns, a space and the path, relative to the working copy.
 		std::vector<VcsHistoryPath> MergeRows(std::string_view output)
 		{
@@ -1057,6 +1072,31 @@ namespace uam::svn_history
 			return rows;
 		}
 
+		/// The entry of `folders` that `path` lies inside; empty when none does.
+		std::string FolderHolding(const std::set<std::string>& folders, const std::string& path)
+		{
+			for (std::string parent = ParentRelative(path); !parent.empty(); parent = ParentRelative(parent))
+				if (folders.contains(parent)) return parent;
+			return {};
+		}
+
+		/// Items svn does not track here: unversioned and ignored ones.
+		std::set<std::string> UntrackedItems(const std::vector<VcsChangedFile>& files)
+		{
+			std::set<std::string> items;
+			for (const VcsChangedFile& file : files)
+				if (file.status == "?" || file.status == "I") items.insert(ForwardSlashes(file.path));
+			return items;
+		}
+
+		std::string NameSome(const std::vector<std::string>& paths)
+		{
+			constexpr std::size_t kNamed = 5;
+			std::string text;
+			for (std::size_t index = 0; index < std::min(paths.size(), kNamed); ++index) text += (index == 0 ? "'" : ", '") + paths[index] + "'";
+			return paths.size() > kNamed ? text + " and " + std::to_string(paths.size() - kNamed) + " more" : text;
+		}
+
 		/// The chosen source, re-read now so only an offered, unblocked sync or reintegrate source can be merged.
 		bool CheckSource(const VcsCommandRunner& svn, const VcsMergeRequest& request, VcsMergeResult& result)
 		{
@@ -1072,12 +1112,107 @@ namespace uam::svn_history
 			return CheckMergeable(svn, result.error);
 		}
 
-		/// An uncommitted merge always changes `svn:mergeinfo` on the working copy's root; any other root property does not count.
-		bool MergePending(const VcsCommandRunner& svn, const std::vector<VcsChangedFile>& files)
+		/// Whether something the revert would replace is on disk where an item was deleted, which `svn status` does not show; `absent` when
+		/// nothing is. A dry-run patch only checks that the file it is given exists.
+		bool OwnItemAtDeletedPath(const VcsCommandRunner& svn, const std::string& path, bool& absent, std::string& error)
 		{
-			if (std::ranges::none_of(files, [](const VcsChangedFile& file) { return file.path == "." && file.status.size() > 1 && file.status[1] == 'M'; })) return false;
-			const ProcessExecutionResult diff = svn({"diff", "--internal-diff", "--properties-only", "--depth", "empty", "--non-interactive", "--", "."}, kReadTimeoutMs);
-			return Succeeded(diff) && diff.output.find("svn:mergeinfo") != std::string::npos;
+			const ProcessExecutionResult probe = svn({"patch", "--dry-run", "--non-interactive", "--", path + "@", "."}, kReadTimeoutMs);
+			absent = false;
+			if (Succeeded(probe)) return true;
+			const std::string text = UpdateText(probe);
+			// E200009 is svn's answer for a path that does not exist or is a folder; anything else leaves it unknown.
+			if (text.find("E200009") == std::string::npos) { error = Failure(probe, "SVN could not check the files the merge deleted.", "patch"); return false; }
+			absent = text.find("is not a file") == std::string::npos;
+			if (absent) return false;
+			// A folder again at a deleted folder's path is only a parent; one at a deleted file's path would be replaced whole.
+			const ProcessExecutionResult kind = svn({"info", "--show-item", "kind", "--non-interactive", "--", path + "@"}, kReadTimeoutMs);
+			return !Succeeded(kind) || uam::strings::Trim(kind.output) != "dir";
+		}
+
+		/// Makes the revert of an abort safe for what the person created since the merge, collected in `own`. svn deletes every copied
+		/// file it reverts, so files the person copied or moved themselves are taken out of version control first and stay on disk. Where
+		/// a revert must put a versioned item back over something of theirs, the abort is refused by name instead.
+		bool ProtectOwnFiles(const VcsCommandRunner& svn, const std::vector<VcsChangedFile>& files, const std::string& record, std::set<std::string>& own, std::string& error)
+		{
+			std::vector<std::string> copied, in_the_way;
+			for (const VcsChangedFile& file : files)
+			{
+				const bool copy = file.status.size() > 3 && file.status[3] == '+';
+				if (file.status == "?" || file.status == "I" || (file.status.front() == 'A' && !copy)) own.insert(ForwardSlashes(file.path));
+				else if ((file.status.front() == 'A' || file.status.front() == 'R') && copy) copied.push_back(file.path);
+			}
+			// The merge's own copies came from the same path in a source its record names; any other copy is the person's.
+			const std::string root = ReadWorkingCopy(svn).root;
+			std::set<std::string> merged_folders, own_copies;
+			for (std::size_t first = 0; first < copied.size(); first += kConflictTargetsPerInfo)
+			{
+				std::vector<std::string> args = {"info", "--xml", "--non-interactive", "--"};
+				for (std::size_t index = first; index < std::min(copied.size(), first + kConflictTargetsPerInfo); ++index) args.push_back(copied[index] + "@");
+				const ProcessExecutionResult info = svn(args, kReadTimeoutMs);
+				if (!Succeeded(info) || root.empty()) { error = Failure(info, "SVN could not read what the merge added.", "info"); return false; }
+				constexpr std::string_view kEntryEnd = "</entry>";
+				for (std::size_t at = info.output.find("<entry"), end = 0; at != std::string::npos && (end = info.output.find(kEntryEnd, at)) != std::string::npos; at = info.output.find("<entry", end))
+				{
+					const std::string_view entry = std::string_view(info.output).substr(at, end - at);
+					const std::string path = ForwardSlashes(Attribute(entry.substr(0, entry.find('>')), "path"));
+					const std::string url = ElementText(entry, "copy-from-url");
+					const std::string from = url.starts_with(root) ? PercentDecode(std::string_view(url).substr(root.size())) : std::string();
+					const std::string source = from.ends_with("/" + path) ? from.substr(0, from.size() - path.size() - 1) : std::string();
+					if (from.ends_with("/" + path) && record.find(" " + (source.empty() ? "/" : source) + ":r") != std::string::npos) merged_folders.insert(path);
+					else if (!path.empty()) { own.insert(path); own_copies.insert(path); }
+				}
+			}
+			std::string gone;
+			for (const VcsChangedFile& file : files)
+			{
+				const std::string path = ForwardSlashes(file.path);
+				const char code = file.status.front();
+				// Inside a folder the merge added or the person made nothing versioned is put back, so what is there stays.
+				if ((code != 'D' && code != 'R' && code != '~') || !FolderHolding(merged_folders, path).empty() || !FolderHolding(own, path).empty()) continue;
+				bool absent = false;
+				if (code == '~' || (code == 'R' && !merged_folders.contains(path))) in_the_way.push_back(path);
+				else if (code == 'D' && (gone.empty() || !path.starts_with(gone + "/")))
+				{
+					if (OwnItemAtDeletedPath(svn, file.path, absent, error)) in_the_way.push_back(path);
+					else if (!error.empty()) return false;
+					else if (absent) gone = path;
+				}
+			}
+			if (!in_the_way.empty())
+			{
+				error = "Aborting would replace what you put at " + NameSome(in_the_way) + " since the merge. Move it out of this working copy, then abort the merge.";
+				return false;
+			}
+			std::vector<std::string> kept_paths;
+			for (const std::string& path : own_copies)
+				if (FolderHolding(own_copies, path).empty()) kept_paths.push_back(path + "@");
+			for (std::size_t first = 0; first < kept_paths.size(); first += kConflictTargetsPerInfo)
+			{
+				std::vector<std::string> args = {"delete", "--keep-local", "--non-interactive", "--"};
+				for (std::size_t index = first; index < std::min(kept_paths.size(), first + kConflictTargetsPerInfo); ++index) args.push_back(kept_paths[index]);
+				const ProcessExecutionResult kept = svn(args, kUpdateTimeoutMs);
+				if (!Succeeded(kept)) { error = Failure(kept, "SVN could not set aside the files you copied since the merge.", "delete"); return false; }
+			}
+			return true;
+		}
+
+		/// After an abort: what the person made that a revert left unversioned, such as a file in a folder the merge had added. Items that
+		/// were already listed as unversioned are not repeated.
+		std::vector<std::string> NewlyUnversioned(const VcsCommandRunner& svn, const std::vector<VcsChangedFile>& before, const std::set<std::string>& own)
+		{
+			const std::set<std::string> listed = UntrackedItems(before);
+			std::vector<VcsChangedFile> after;
+			std::string unread;
+			std::vector<std::string> kept;
+			(void)ReadStatus(svn, after, unread);
+			for (const std::string& item : UntrackedItems(after))
+			{
+				if (listed.contains(item)) continue;
+				const std::size_t count = kept.size();
+				if (!own.contains(item)) std::ranges::copy_if(own, std::back_inserter(kept), [&](const std::string& path) { return path.starts_with(item + "/"); });
+				if (kept.size() == count) kept.push_back(item);
+			}
+			return kept;
 		}
 
 		/// The process never reported an exit (an SSH host whose connection dropped): svn may or may not have finished.
@@ -1139,12 +1274,11 @@ namespace uam::svn_history
 			if (OutcomeUnknown(merged)) { result.error = std::string(kMergeOutcomeUnknown); return result; }
 			if (merged.canceled || merged.timed_out) { result.error = std::string(kMergeInterrupted); return result; }
 			if (!Succeeded(merged)) { result.error = Failure(merged, "SVN could not merge.", "merge"); return result; }
-			for (const VcsHistoryPath& row : MergeRows(merged.output))
-				if (row.action.starts_with('A')) result.added.push_back(row.path);
-			const ProcessExecutionResult status = svn({"status", "--non-interactive", "--", "."}, kReadTimeoutMs);
-			if (Succeeded(status))
-				for (const VcsChangedFile& file : ParseSvnStatusOutput(status.output))
-					if (IsConflicted(file)) result.conflicted_files.push_back(file.path);
+			std::vector<VcsChangedFile> files;
+			std::string unread;
+			(void)ReadStatus(svn, files, unread);
+			for (const VcsChangedFile& file : files)
+				if (IsConflicted(file)) result.conflicted_files.push_back(file.path);
 			result.conflicts = !result.conflicted_files.empty() || ReportsConflict(merged.output);
 			result.revision = pinned;
 			result.ok = true;
@@ -1152,32 +1286,20 @@ namespace uam::svn_history
 		}
 		case VcsMergeRequest::Kind::Abort:
 		{
-			const ProcessExecutionResult status = svn({"status", "--non-interactive", "--", "."}, kReadTimeoutMs);
-			if (!Succeeded(status)) { result.error = Failure(status, "SVN could not read this working copy.", "status"); return result; }
-			const std::vector<VcsChangedFile> files = ParseSvnStatusOutput(status.output);
+			std::vector<VcsChangedFile> files;
+			if (!ReadStatus(svn, files, result.error)) return result;
 			// Abort reverts every local change, so it runs only where a merge is waiting; never as a general revert.
-			if (!MergePending(svn, files)) { result.error = "There is no merge to abort in this working copy."; return result; }
-			// Only paths the merge itself reported adding, still scheduled for addition, are deleted; parents before children.
-			std::vector<std::string> added;
-			for (const std::string& path : request.added)
-				if (SafeRelativePath(path) && std::ranges::any_of(files, [&](const VcsChangedFile& file) { return file.path == path && file.status.starts_with('A'); })) added.push_back(ForwardSlashes(path));
-			std::ranges::sort(added);
-			std::vector<std::string> targets;
-			for (const std::string& path : added)
-				if (std::ranges::none_of(targets, [&](const std::string& parent) { return path.starts_with(parent.substr(0, parent.size() - 1) + "/"); })) targets.push_back(path + "@");
-			if (!targets.empty())
-			{
-				std::vector<std::string> args = {"delete", "--force", "--non-interactive", "--"};
-				args.insert(args.end(), targets.begin(), targets.end());
-				const ProcessExecutionResult deleted = svn(args, kUpdateTimeoutMs);
-				if (!Succeeded(deleted)) { result.error = Failure(deleted, "SVN could not remove the files the merge added.", "delete"); return result; }
-			}
+			const std::string record = PendingMergeRecord(svn, files);
+			if (record.empty()) { result.error = "There is no merge to abort in this working copy."; return result; }
+			std::set<std::string> own;
+			if (!ProtectOwnFiles(svn, files, record, own, result.error)) return result;
+			// Reverting also removes what the merge added: svn deletes the files it copied in, then the folders that leaves empty.
 			const ProcessExecutionResult reverted = svn({"revert", "--depth", "infinity", "--non-interactive", "--", "."}, kUpdateTimeoutMs);
 			result.output = uam::strings::Trim(reverted.output);
 			if (OutcomeUnknown(reverted)) { result.error = std::string(kMergeOutcomeUnknown); return result; }
 			if (reverted.canceled || reverted.timed_out) { result.error = std::string(kMergeInterrupted); return result; }
 			if (!Succeeded(reverted)) { result.error = Failure(reverted, "SVN could not revert the merge.", "revert"); return result; }
-			result.added = std::move(added);
+			result.remaining_files = NewlyUnversioned(svn, files, own);
 			result.ok = true;
 			return result;
 		}
@@ -1185,9 +1307,8 @@ namespace uam::svn_history
 		{
 			const std::string message = uam::strings::Trim(request.message);
 			if (message.empty()) { result.error = "Write a commit message for the merge."; return result; }
-			const ProcessExecutionResult status = svn({"status", "--non-interactive", "--", "."}, kReadTimeoutMs);
-			if (!Succeeded(status)) { result.error = Failure(status, "SVN could not read this working copy.", "status"); return result; }
-			const std::vector<VcsChangedFile> files = ParseSvnStatusOutput(status.output);
+			std::vector<VcsChangedFile> files;
+			if (!ReadStatus(svn, files, result.error)) return result;
 			if (std::ranges::any_of(files, [](const VcsChangedFile& file) { return IsConflicted(file); })) { result.error = "Resolve every conflict before committing the merge."; return result; }
 			if (!MergePending(svn, files)) { result.error = "No merge is waiting to be committed in this working copy."; return result; }
 			const ProcessExecutionResult committed = svn({"commit", "--non-interactive", "--force-log", "-m", message, "--", "."}, kUpdateTimeoutMs);

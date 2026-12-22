@@ -1512,10 +1512,7 @@ namespace uam
 				status.warning = "SVN could not read its conflict details (" + leftover_error + "), so new files cannot be committed until the conflicts are resolved.";
 			}
 			std::erase_if(status.changed_files, [&](const VcsChangedFile& file) { return std::ranges::find(status.conflict_leftovers, file.path) != status.conflict_leftovers.end(); });
-			// An uncommitted merge always changes the root's svn:mergeinfo; only then is the property diff read.
-			if (std::ranges::any_of(status.changed_files, [](const VcsChangedFile& file) { return file.path == "." && file.status.size() > 1 && file.status[1] == 'M'; }) &&
-			    SvnOutput(svn, {"diff", "--internal-diff", "--properties-only", "--depth", "empty", "--non-interactive", "--", "."}, &output, error, nullptr, SvnLog::Quiet))
-				status.merge_in_progress = output.find("svn:mergeinfo") != std::string::npos;
+			status.merge_in_progress = svn_history::MergePending(timed, status.changed_files);
 			if (include_line_stats) ApplySvnLineStats(svn, status.changed_files);
 			return true;
 		}

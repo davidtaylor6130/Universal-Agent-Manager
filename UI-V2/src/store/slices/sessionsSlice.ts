@@ -1801,7 +1801,6 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
         previewed: Array.isArray(data.previewed)
           ? data.previewed.flatMap((row) => isRecord(row) && typeof row.path === 'string' ? [{ action: stringOr(row.action), path: row.path }] : [])
           : [],
-        added: Array.isArray(data.added) ? data.added.filter((path): path is string => typeof path === 'string' && path.length > 0) : [],
       }
     },
 

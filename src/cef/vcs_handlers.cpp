@@ -1542,7 +1542,6 @@ void UamQueryHandler::HandleMergeVcsBranch(CefRefPtr<CefBrowser> browser, const 
 	request.branch = payload.value("branch", "");
 	request.message = payload.value("message", "");
 	request.revision = payload.value("revision", "");
-	request.added = uam::nlohmann_json::TrimmedStringArrayField(payload, "added");
 	const std::string_view step = request.kind == Kind::Abort ? "aborting a merge" : request.kind == Kind::Commit ? "committing a merge" : request.kind == Kind::Merge ? "merging" : "previewing a merge";
 	// The stop is always registered so quitting ends git; a merge without a request id gets its own key.
 	std::string request_id = payload.value("requestId", "");
@@ -1585,7 +1584,7 @@ void UamQueryHandler::HandleMergeVcsBranch(CefRefPtr<CefBrowser> browser, const 
 		                 nlohmann::json previewed = nlohmann::json::array();
 		                 for (const uam::VcsHistoryPath& row : result.previewed) previewed.push_back({{"action", row.action}, {"path", row.path}});
 		                 return AsyncSuccess(WithOptionalRequestId(nlohmann::json{{"ok", true}, {"conflicts", result.conflicts}, {"conflictedFiles", result.conflicted_files}, {"remainingFiles", result.remaining_files}, {"revision", result.revision}, {"output", result.output},
-		                     {"target", result.target}, {"sources", std::move(sources)}, {"previewed", std::move(previewed)}, {"added", result.added}}, request_id));
+		                     {"target", result.target}, {"sources", std::move(sources)}, {"previewed", std::move(previewed)}}, request_id));
 	                 },
 	                 [this, browser, fenced, request_id, stop](AsyncCefResult& result)
 	                 {

@@ -29,6 +29,8 @@ namespace uam::svn_history
 	std::string RevisionDiff(const VcsCommandRunner& svn, std::string_view revision, std::string_view path, std::string& error);
 
 	inline constexpr std::string_view kUpdateDuringMerge = "Commit or abort the merge before updating.";
+	/// <summary>True while a merge waits to be committed or aborted: the working copy's root has an uncommitted `svn:mergeinfo` change. `files` are the working copy's `svn status` rows.</summary>
+	bool MergePending(const VcsCommandRunner& svn, const std::vector<VcsChangedFile>& files);
 	/// <summary>`svn update` with conflicts postponed for the user. Refused while a merge on the working copy's root is uncommitted. A broken `svn:externals` definition is a warning, not a failure.</summary>
 	VcsUpdateResult Update(const VcsCommandRunner& svn);
 

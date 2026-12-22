@@ -73,9 +73,8 @@ function previewPathLabel(path: string): string {
   return path === '.' ? '. (svn:mergeinfo)' : path
 }
 
-/** SVN: the paths each chat's last merge added (Abort merge deletes only these) and its default commit message. Kept per chat
- * for this app run; after a restart Abort merge still reverts but leaves the added files as unversioned files. */
-const svnMergesInProgress = new Map<string, { added: string[]; message: string; reintegrate: boolean; source: string }>()
+/** SVN: what each chat's merge in progress came from, for the notice once it is committed. Kept per chat for this app run. */
+const svnMergesInProgress = new Map<string, { reintegrate: boolean; source: string }>()
 
 /** The revision range an `svn merge` reports (`--- Merging r3 through r5 into '.':`), as `r3:r5`; empty when it names none. */
 export function svnMergedRange(output: string): string {
@@ -700,7 +699,7 @@ export function VcsCommitPanel() {
     setMerge({ ...target, busy: true, error: '' })
     const known = svnMergesInProgress.get(target.chatId)
     const result = await mergeVcsBranch(target.chatId, target.vcsType,
-      target.mode === 'abort' ? (svn ? { abort: true, added: known?.added ?? [] } : { abort: true })
+      target.mode === 'abort' ? { abort: true }
         : target.mode === 'commit' ? { commit: true, message: commitMessage }
         : svn ? { branch: target.branch, revision: target.preview!.revision } : { branch: target.branch })
     if (latestMergeRequestRef.current !== request || useAppStore.getState().activeSessionId !== target.chatId) {
@@ -718,19 +717,20 @@ export function VcsCommitPanel() {
       const source = target.sources?.find((candidate) => candidate.path === target.branch)
       const range = svnMergedRange(result.output)
       const message = `${source?.reintegrate ? 'Reintegrate' : 'Merge'} ^${target.branch}${range ? ` ${range}` : ''} into ^${target.target ?? ''}`.trim()
-      svnMergesInProgress.set(target.chatId, { added: result.added ?? [], message, reintegrate: Boolean(source?.reintegrate), source: target.branch })
+      svnMergesInProgress.set(target.chatId, { reintegrate: Boolean(source?.reintegrate), source: target.branch })
       // The merge commit needs a message; offer the usual one, which the person can edit.
       if (!title.trim()) { draftRevisionRef.current += 1; setTitle(message) }
     }
     if (target.mode !== 'merge') svnMergesInProgress.delete(target.chatId)
     if (target.mode === 'commit') { draftRevisionRef.current += 1; setTitle(''); setDescription('') }
-    // Git's abort keeps edits that were never staged, so those files are named rather than claiming a full restore.
+    // Git's abort keeps edits that were never staged, so those files are named rather than claiming a full restore. SVN's names
+    // the person's own files that are unversioned now, such as one in a folder the merge had added.
     const remaining = target.mode === 'abort' ? result.remainingFiles ?? [] : []
-    setNoticeTone(result.conflicts || remaining.length > 0 || (target.mode === 'abort' && svn && !known) ? 'warning' : 'success')
+    setNoticeTone(result.conflicts || (remaining.length > 0 && !svn) ? 'warning' : 'success')
     setNotice(target.mode === 'abort'
-      ? remaining.length > 0
+      ? remaining.length > 0 && !svn
         ? `Merge aborted. Git kept the unstaged edits made during the merge in ${remaining.length} file${remaining.length === 1 ? '' : 's'}; discard them to return to the commit before the merge.`
-        : `Merge aborted. The workspace is back as it was before the merge.${svn && !known ? ' Files the merge added were left as unversioned files, because UAM no longer has the merge\'s list of them.' : ''}`
+        : `Merge aborted. The workspace is back as it was before the merge.${remaining.length > 0 ? ' Your own files were kept and are unversioned now:' : ''}`
       : target.mode === 'commit' ? `Merge committed to SVN${result.revision ? ` as r${result.revision}` : ''}.${known?.reintegrate ? ` ${known.source} can now be deleted, or kept for reference; UAM does not delete it.` : ''}`
       : result.conflicts ? `Merging ${target.branch} stopped with conflicts. Resolve them and commit, or abort the merge.`
       : svn ? `Merged ${target.branch} into ${into}. Commit the merge to record it in SVN; nothing has reached the server yet.`
@@ -1131,7 +1131,7 @@ export function VcsCommitPanel() {
       >
         {merge?.mode === 'abort' ? (
           <span className="block">{merge.vcsType === 'svn'
-            ? 'Puts the working copy back as it was before the merge. Conflict resolutions made so far are lost. Files the merge added are deleted; nothing else unversioned is touched.'
+            ? 'Puts every tracked file back as it was before the merge: conflict resolutions and other edits made to them since are lost, and files the merge added are removed. Files you made yourself are kept.'
             : 'Puts the workspace back as it was before the merge. Staged conflict resolutions are lost; Git keeps edits that were never staged, and UAM lists them afterwards.'}</span>
         ) : merge?.mode === 'commit' ? (
           <>

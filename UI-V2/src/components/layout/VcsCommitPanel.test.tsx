@@ -487,7 +487,7 @@ describe('SVN merge', () => {
       if (request.preview) return { ...ok, revision: '42', previewed: [{ action: 'U', path: 'a.txt' }, { action: 'A', path: 'n.txt' }, { action: ' U', path: '.' }] }
       if (request.commit) { merged = false; return { ...ok, revision: '43' } }
       merged = true
-      return { ...ok, revision: '42', added: ['n.txt'], output: "--- Merging r3 through r5 into '.':\nU    a.txt\n--- Merging r7 into '.':\nA    n.txt" }
+      return { ...ok, revision: '42', output: "--- Merging r3 through r5 into '.':\nU    a.txt\n--- Merging r7 into '.':\nA    n.txt" }
     })
     useAppStore.setState({ getVcsCommitStatus: vi.fn(async () => svnStatus(merged ? [{ path: '.', status: ' M' }, { path: 'a.txt', status: 'M' }] : [], merged)) as never, mergeVcsBranch: merge as never })
     await act(async () => root.render(<VcsCommitPanel />))
@@ -522,25 +522,53 @@ describe('SVN merge', () => {
     expect(host.querySelector('[role="status"]')?.textContent).toContain('Merge committed to SVN as r43.')
   })
 
-  it('aborts with the paths the merge added', async () => {
-    let merged = false
+  /** A chat on `/branches/feature` whose Merge answers with `merged`, and whose status says a merge waits until it is aborted. */
+  function svnMerge(merged: Record<string, unknown>, steps: { abort?: Record<string, unknown> } = {}) {
+    let waiting = false
     const merge = vi.fn(async (_id: string, _type: string, request: Record<string, unknown>) => {
       if (request.sources) return { ...ok, target: '/branches/feature', sources: [{ path: '/trunk', reintegrate: false, eligible: 1, blocked: '' }] }
       if (request.preview) return { ...ok, revision: '7', previewed: [{ action: 'A', path: 'n.txt' }] }
-      if (request.abort) { merged = false; return ok }
-      merged = true
-      return { ...ok, revision: '7', added: ['n.txt', 'd'] }
+      if (request.abort) { waiting = false; return { ...ok, ...steps.abort } }
+      waiting = true
+      return { ...ok, revision: '7', ...merged }
     })
-    useAppStore.setState({ getVcsCommitStatus: vi.fn(async () => svnStatus(merged ? [{ path: '.', status: ' M' }] : [], merged)) as never, mergeVcsBranch: merge as never })
+    const status = vi.fn(async () => svnStatus(waiting ? [{ path: '.', status: ' M' }] : [], waiting))
+    useAppStore.setState({ getVcsCommitStatus: status as never, mergeVcsBranch: merge as never })
+    return merge
+  }
+  const startMerge = async () => {
     await act(async () => root.render(<VcsCommitPanel />))
     await act(async () => button('Merge')!.click())
     await act(async () => dialogButton('Preview')!.click())
     await act(async () => dialogButton('Merge')!.click())
+  }
+
+  it('says what an abort loses and keeps, and names the kept files that are unversioned afterwards', async () => {
+    const merge = svnMerge({}, { abort: { remainingFiles: ['d/notes.txt', 'copy.txt'] } })
+    await startMerge()
     await act(async () => button('Abort merge')!.click())
-    expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain('Files the merge added are deleted')
+    const dialog = document.querySelector('[role="alertdialog"]')!.textContent
+    expect(dialog).toContain('files the merge added are removed')
+    expect(dialog).toContain('Files you made yourself are kept.')
     await act(async () => dialogButton('Abort merge')!.click())
-    expect(merge).toHaveBeenLastCalledWith('chat-a', 'svn', { abort: true, added: ['n.txt', 'd'] })
-    expect(host.querySelector('[role="status"]')?.textContent).toContain('Merge aborted.')
+    expect(merge).toHaveBeenLastCalledWith('chat-a', 'svn', { abort: true })
+    const notice = host.querySelector('[role="status"]')!.textContent
+    expect(notice).toContain('Merge aborted. The workspace is back as it was before the merge. Your own files were kept and are unversioned now:')
+    expect(notice).toContain('d/notes.txt')
+    expect(notice).toContain('copy.txt')
+  })
+
+  it('aborts a merge it did not start itself, as after a restart, without a warning about leftovers', async () => {
+    let waiting = true
+    const merge = vi.fn(async () => { waiting = false; return ok })
+    useAppStore.setState({ getVcsCommitStatus: vi.fn(async () => svnStatus(waiting ? [{ path: '.', status: ' M' }] : [], waiting)) as never, mergeVcsBranch: merge as never })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await act(async () => button('Abort merge')!.click())
+    await act(async () => dialogButton('Abort merge')!.click())
+    expect(merge).toHaveBeenLastCalledWith('chat-a', 'svn', { abort: true })
+    const notice = host.querySelector('[role="status"]')!.textContent
+    expect(notice).toContain('Merge aborted. The workspace is back as it was before the merge.')
+    expect(notice).not.toContain('unversioned')
   })
 })
 
