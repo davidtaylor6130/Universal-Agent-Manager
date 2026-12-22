@@ -1586,27 +1586,38 @@ namespace uam
 				Git(Bridge(svn_path), {"--git-dir=" + PathArgument(m_git_dir), "--work-tree=" + PathArgument(Bridge(svn_path)), "update-index", "-q", "--refresh"}, output, {{"GIT_INDEX_FILE", PathArgument(Index(svn_path))}});
 			}
 
-			/// Undoes what a stopped or refused publish left in the bridge. cleanup comes first: a checkout an interrupted svn
-			/// left behind refuses revert. svn's revert and its removal of unversioned files both reach through a link that
-			/// covers a versioned folder, so such a link is removed (the link itself, never what it points to) before either.
+			/// Removes every link in the bridge, the link itself and never what it points to, without entering one. svn's
+			/// commands reach through a link that covers a versioned folder, however `svn status` reports that folder; the
+			/// links SVN has come back with `svn revert`.
+			void RemoveBridgeLinks(const fs::path& bridge)
+			{
+				std::vector<fs::path> folders{bridge};
+				while (!folders.empty())
+				{
+					const fs::path folder = std::move(folders.back());
+					folders.pop_back();
+					std::error_code error;
+					for (fs::directory_iterator items(folder, error), end; !error && items != end; items.increment(error))
+					{
+						const fs::path item = items->path();
+						std::error_code status_error;
+						if (uam::paths::IsLinkOrReparsePointNoThrow(item))
+						{
+							if (!uam::paths::RemoveFileNoThrow(item)) throw MirrorError{"UAM could not remove a link from the SVN mirror's private checkout."};
+						}
+						else if (fs::is_directory(fs::symlink_status(item, status_error)) && item != bridge / ".svn") folders.push_back(item);
+					}
+					if (error) throw MirrorError{"UAM could not read the SVN mirror's private checkout."};
+				}
+			}
+
+			/// Undoes what a stopped or refused publish left in the bridge. Links go before any svn command runs; cleanup
+			/// comes next, because a checkout an interrupted svn left behind refuses revert.
 			void CleanBridge(const std::string& svn_path)
 			{
 				const fs::path bridge = Bridge(svn_path);
+				RemoveBridgeLinks(bridge);
 				SvnOrThrow(bridge, {"cleanup", "--", "."});
-				std::istringstream rows(SvnOrThrow(bridge, {"status", "--no-ignore", "--", "."}));
-				for (std::string row; std::getline(rows, row);)
-				{
-					if (!row.empty() && row.back() == '\r') row.pop_back();
-					if (row.size() <= 8 || row.front() != '~') continue;
-					fs::path item = bridge;
-					for (const auto& part : uam::paths::PathFromUtf8(row.substr(8)))
-					{
-						item /= part;
-						if (!uam::paths::IsLinkOrReparsePointNoThrow(item)) continue;
-						if (!uam::paths::RemoveFileNoThrow(item)) throw MirrorError{"UAM could not remove a link from the SVN mirror's private checkout."};
-						break;
-					}
-				}
 				SvnOrThrow(bridge, {"revert", "-q", "-R", "--", "."});
 				SvnOrThrow(bridge, {"cleanup", "--remove-unversioned", "--remove-ignored", "--", "."});
 			}

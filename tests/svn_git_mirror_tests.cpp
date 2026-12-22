@@ -1147,6 +1147,41 @@ namespace
 		std::cout << "PASS: MirrorRecoversABridgeLeftWithALinkOverAFolder\n";
 	}
 
+	void MirrorNeverReachesThroughALinkOverADeletedFolder()
+	{
+		Fixture f;
+		const fs::path outside = f.root / "outside";
+		const auto fill = [&]() { WriteAll(outside / "keep.txt", "keep\n"); WriteAll(outside / "sub" / "deep.txt", "deep\n"); };
+		fill();
+		f.BobCommit([&]()
+		{
+			fs::create_directories(f.other / "data" / "sub");
+			fs::create_symlink("README.txt", f.other / "own link");
+			f.Svn({"add", "--", "data@", "own link@"}, f.other, "bob");
+		}, "Folders without files, and a link"); // r3
+		f.Svn({"update", "--", ".@"}, f.checkout);
+		const auto mirror = Open(f);
+		const fs::path home = mirror.git_dir.parent_path(), bridge = BridgeOf(mirror), journal = home / "publish-journal.json";
+		const fs::path chat = f.ChatWorktree(mirror, "chat/link");
+		ChatCommit(f, chat, {{"new.txt", "new\n"}}, "New file");
+		const std::string tip = Trimmed(f.Git({"rev-parse", "HEAD"}, chat));
+		// What an earlier UAM left behind: a link over a folder it had not finished publishing, and an update of the
+		// checkout to the revision that deletes the folder and back. svn then calls the folder deleted, not covered.
+		WriteAll(journal, nlohmann::json{{"path", "trunk"}, {"branch", "chat/link"}, {"commit", tip}, {"parent", mirror.start_commit}, {"base_rev", 3}, {"state", "publishing"}}.dump());
+		f.BobCommit([&]() { f.Svn({"rm", "--", "data@"}, f.other, "bob"); }, "The folder goes"); // r4
+		fs::remove_all(bridge / "data");
+		fs::create_directory_symlink(outside, bridge / "data");
+		for (const char* revision : {"4", "3"}) (void)Execute({"svn", "--non-interactive", "update", "-q", "--accept", "postpone", "-r", revision, "--", ".@"}, bridge, SvnEnv());
+		fill();
+		const std::string status = f.Svn({"status", "--", ".@"}, bridge);
+		Check(status.starts_with("D     C data") && status.find('~') == std::string::npos, "svn does not report the link as covering a folder: " + status);
+		const auto pulled = uam::PullSvnGitMirror(f.Scope(), f.runner);
+		Check(ReadAll(outside / "keep.txt") == "keep\n" && ReadAll(outside / "sub" / "deep.txt") == "deep\n", "the linked folder keeps everything");
+		Check(pulled.ok && pulled.imported == std::vector<long long>{4} && !fs::exists(journal), "the pull recovers: " + pulled.error + " [" + pulled.diagnostic + "]");
+		Check(TreeFiles(f, pulled, pulled.upstream_ref) == SvnFiles(f, 4) && fs::is_symlink(bridge / "own link") && Trimmed(f.Svn({"status", "--", ".@"}, bridge)).empty(), "the bridge holds SVN's files again, its own link too");
+		std::cout << "PASS: MirrorNeverReachesThroughALinkOverADeletedFolder\n";
+	}
+
 	void MirrorReplacesABridgeSvnCannotRead()
 	{
 		Fixture f;
@@ -1846,6 +1881,7 @@ int main(int argc, char** argv)
 		    {"MirrorChatWorksInItsOwnCloneAndPublishesWhatWasShown", MirrorChatWorksInItsOwnCloneAndPublishesWhatWasShown},
 		    {"AgentPublishCardListsEveryCommitAndPublishesOnlyThatList", AgentPublishCardListsEveryCommitAndPublishesOnlyThatList},
 		    {"ChatStaysOnItsSvnPathAfterTheCheckoutIsSwitched", ChatStaysOnItsSvnPathAfterTheCheckoutIsSwitched},
+		    {"MirrorNeverReachesThroughALinkOverADeletedFolder", MirrorNeverReachesThroughALinkOverADeletedFolder},
 		    {"BranchedChatPullsAndPublishesLikeItsParent", BranchedChatPullsAndPublishesLikeItsParent},
 		    {"PublishShowsEachCommitExactlyAsItWillBePublished", PublishShowsEachCommitExactlyAsItWillBePublished},
 		    {"PublishPublishesOnlyTheShownListOntoTheShownPath", PublishPublishesOnlyTheShownListOntoTheShownPath},

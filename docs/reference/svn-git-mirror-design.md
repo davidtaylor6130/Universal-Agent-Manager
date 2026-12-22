@@ -104,7 +104,7 @@ Renames publish as a delete and an add; using `svn move` for an exact Git rename
 
 Git never shows an SVN folder that holds no files, so a commit can add a file or a link under such a folder's name. UAM looks for the folder just before it writes that commit into the bridge and refuses with the folder's name, because the link would otherwise cover the folder, and SVN's own clean-up would then reach through the link into whatever it points to. The check runs per commit rather than for the whole list beforehand, so replacing a folder in two commits (remove it, then add the link) still publishes. A file name that is not valid UTF-8 is refused before anything is written, because SVN cannot store it.
 
-Cleaning the bridge never follows a link. UAM first removes any link that covers a versioned folder, the link itself and nothing behind it, and only then reverts and removes unversioned files. A bridge SVN still cannot clean is replaced by a fresh checkout at the same revision, once the SVN server has answered, so a mirror that such a publish left stuck recovers on the next Pull or Publish.
+Cleaning the bridge never follows a link. UAM first removes every link in it, the link itself and nothing behind it, whatever `svn status` says about the folder it covers, and only then runs `svn`, which restores the links SVN has and removes unversioned files. A bridge SVN still cannot clean is replaced by a fresh checkout at the same revision, once the SVN server has answered, so a mirror that such a publish left stuck recovers on the next Pull or Publish.
 
 ### When it goes wrong
 
