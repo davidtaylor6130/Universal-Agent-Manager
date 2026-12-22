@@ -3053,6 +3053,7 @@ bool RenameFolderById(uam::AppState& app, const std::string& folder_id, const st
 	};
 	std::size_t chats_left_elsewhere = 0;
 	std::vector<std::string> reset_chat_ids;
+	std::vector<std::string> worktree_chat_titles;
 	if (directory_changed)
 	{
 		const bool roots_nested = RepointedFolderDirectory(app, original.execution_host_id, input.directory, original.directory, input.directory).has_value() || RepointedFolderDirectory(app, original.execution_host_id, original.directory, input.directory, input.directory).has_value();
@@ -3092,6 +3093,14 @@ bool RenameFolderById(uam::AppState& app, const std::string& folder_id, const st
 			{
 				continue;
 			}
+			// A worktree on the host stays linked to the folder it was made from, and its saved record names that folder.
+			if (original.execution_host_id != uam::execution_hosts::kLocalHostId &&
+			    (uam::paths::IsGitWorktreeIsolated(chat) || uam::IsWorktreeLaunchPreparationPending(app, chat.id) ||
+			     uam::HasRemoteWorktreeRecord(app.data_root, chat)))
+			{
+				worktree_chat_titles.push_back("\"" + uam::strings::NonEmptyOrFallback(uam::strings::Trim(chat.title), "Untitled chat") + "\"");
+				continue;
+			}
 			repointed_chats.push_back({index, chat});
 			if (repointed_directory.has_value())
 			{
@@ -3127,6 +3136,15 @@ bool RenameFolderById(uam::AppState& app, const std::string& folder_id, const st
 			{
 				chat.workspace_source_directory = *repointed_source_directory;
 			}
+		}
+		if (!worktree_chat_titles.empty())
+		{
+			restore_repointed_chats();
+			std::string named = worktree_chat_titles.front();
+			for (std::size_t index = 1; index < worktree_chat_titles.size() && index < 3; ++index) named += ", " + worktree_chat_titles[index];
+			if (worktree_chat_titles.size() > 3) named += " and " + std::to_string(worktree_chat_titles.size() - 3) + " more";
+			app.status_line = "The workspace was kept because these chats have a worktree made from the current folder on the host: " + named + ". Add the new folder as another workspace for new chats, or delete these chats first.";
+			return false;
 		}
 		// An idle terminal still belongs to the old directory's session; one that survives could relink it after the reset.
 		// A refusal or failed save below keeps the folder and chats, but terminals already stopped stay closed.
