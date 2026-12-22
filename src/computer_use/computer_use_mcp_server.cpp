@@ -1,5 +1,6 @@
 #include "computer_use/computer_use_mcp_server.h"
 
+#include "computer_use/computer_use_cursor_timer.h"
 #include "computer_use/computer_use_mcp_config.h"
 #include "app/data_folder_transition.h"
 #include "common/platform/data_folder_writer_lease.h"
@@ -47,6 +48,8 @@ namespace uam::computer_use
 		constexpr std::chrono::seconds kApplicationAnswerWait{45};
 		/// How long the card stays after a call returned unanswered, so the agent's next call can take over the same card.
 		constexpr std::chrono::seconds kApplicationCardGrace{120};
+		/// How long the agent's cursor stays on the screen after its last action.
+		constexpr std::chrono::seconds kCursorIdleTime{5};
 		constexpr std::size_t kMaxJsonRpcLineBytes = 1024 * 1024;
 		constexpr std::string_view kProtocolVersion = "2025-06-18";
 		// Opening an application is implemented on macOS only, so the agent is told what applies here.
@@ -387,6 +390,7 @@ namespace uam::computer_use
 			std::string m_listedQuery;
 			std::string m_lastElementText;
 			std::uint64_t m_frameSerial = 0;
+			CursorTimer m_cursor{kCursorIdleTime, [this]() { return ControlState() == "running"; }, HideVirtualCursor};
 
 			std::string FrameId() const
 			{
@@ -868,6 +872,7 @@ namespace uam::computer_use
 				const bool persisted = uam::io::WriteTextFile(
 				    m_controlFile, nlohmann::json{{"state", "stopped"}, {kStopReasonField, reason}}.dump() + "\n");
 				Record("grant", "revoked", reason);
+				m_cursor.HideNow();
 				m_targetKind = "window";
 				m_targetId = 0;
 				m_targetProcessId = 0;
@@ -1176,7 +1181,9 @@ namespace uam::computer_use
 
 					std::string error;
 					bool platform_input_applied = false;
+					m_cursor.ActionStarted();
 					const bool executed = ExecuteAction(action, m_lastCapture, [this]() { return ControlState() != "running"; }, &error, &platform_input_applied);
+					m_cursor.ActionFinished();
 					ReleaseControllerLock();
 					if (!executed)
 					{

@@ -94,6 +94,7 @@ namespace uam::computer_use
     bool RequestActionPermission(std::string*) { return true; }
     ApplicationIdentity ApplicationIdentityForTarget(const std::string&, std::uint64_t, std::uint64_t) { return {"com.example.notes", "Notes"}; }
     void ConfigureVirtualCursorIdentity(const std::string&, const std::string&) {}
+    void HideVirtualCursor() { Log("hide"); }
     bool OpenPermissionSettings(const std::string&, std::string*) { return false; }
     bool ExecuteAction(const Action& action, const Capture&, const std::function<bool()>&, std::string*, bool*)
     {
@@ -164,7 +165,15 @@ class Companion:
         result = self.answer()
         return not result["isError"], result["content"][0]["text"], result["structuredContent"].get("frameId", "")
 
+    def wait_for_hide(self, message: str) -> None:
+        deadline = time.monotonic() + 10
+        while self.log()[-1] != "hide":
+            check(time.monotonic() < deadline, message)
+            time.sleep(0.05)
+
     def close(self) -> None:
+        if self.process.returncode is not None:
+            return
         self.process.stdin.close()
         self.process.wait(timeout=10)
         self.process.stdout.close()
@@ -212,7 +221,30 @@ def ended_control_names_its_real_reason(companion: Companion) -> None:
     companion.set_desktop("disabled", False)
 
 
-CHECKS = (ended_control_names_its_real_reason,)
+def cursor_leaves_the_screen(companion: Companion) -> None:
+    def act() -> None:
+        _, _, frame = companion.call("computer_observe", target="Notes")
+        ok, text, _ = companion.call("computer_action", action="click", x=5, y=5, frameId=frame)
+        check(ok and companion.log()[-1] == "execute click", "the action must run and leave its cursor shown: " + text)
+
+    act()
+    companion.write_control({**companion.control(), "state": "paused"})
+    companion.wait_for_hide("pausing must hide the cursor without another tool call")
+    companion.write_control({**companion.control(), "state": "running"})
+    act()
+    companion.set_desktop("window", False)
+    companion.call("computer_observe")
+    check(companion.log()[-1] == "hide", "a closed window must hide the cursor")
+    companion.set_desktop("window", True)
+    companion.arm()
+    act()
+    companion.wait_for_hide("the cursor must leave shortly after the last action")
+    act()
+    companion.close()
+    check(companion.log()[-1] == "hide", "the end of the task must hide the cursor")
+
+
+CHECKS = (ended_control_names_its_real_reason, cursor_leaves_the_screen)
 
 
 def build(directory: pathlib.Path, compiler: str) -> pathlib.Path:

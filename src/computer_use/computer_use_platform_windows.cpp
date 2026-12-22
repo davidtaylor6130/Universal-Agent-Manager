@@ -10,15 +10,18 @@
 #include <wincodec.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cwchar>
 #include <filesystem>
+#include <future>
 #include <iterator>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -173,9 +176,10 @@ namespace uam::computer_use
 			};
 		}
 
-		std::wstring virtual_cursor_label;
+		std::wstring virtual_cursor_label = L"Chat";
 		COLORREF virtual_cursor_accent = RGB(20, 184, 166);
-		bool virtual_cursor_clicked = false;
+		std::atomic<bool> virtual_cursor_clicked = false;
+		std::atomic<HWND> virtual_cursor_window = nullptr;
 
 		void ConfigureVirtualCursorIdentityImpl(const std::string& label, const std::string& chat_id)
 		{
@@ -230,26 +234,42 @@ namespace uam::computer_use
 			return 0;
 		}
 
-		void ShowVirtualCursor(const Action& action, const Capture& reference)
+		/// <summary>The cursor window on its own thread, which answers its messages while the companion waits for the next call.
+		/// Without that Windows treats the window as hung.</summary>
+		HWND EnsureVirtualCursorWindow()
 		{
-			if (action.kind != "move" && action.kind != "click" && action.kind != "drag" && action.kind != "scroll")
-				return;
-			static HWND window = nullptr;
-			if (window == nullptr)
-			{
+			if (virtual_cursor_window != nullptr)
+				return virtual_cursor_window;
+			std::promise<HWND> created;
+			std::future<HWND> result = created.get_future();
+			std::thread([created = std::move(created)]() mutable {
 				const wchar_t* class_name = L"UAMComputerUseVirtualCursor";
 				WNDCLASSW window_class{};
 				window_class.lpfnWndProc = VirtualCursorWindowProcedure;
 				window_class.hInstance = GetModuleHandleW(nullptr);
 				window_class.lpszClassName = class_name;
 				RegisterClassW(&window_class);
-				window = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class_name, L"", WS_POPUP, 0, 0, 260, 56, nullptr, nullptr, window_class.hInstance, nullptr);
+				const HWND window = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class_name, L"", WS_POPUP, 0, 0, 260, 56, nullptr, nullptr, window_class.hInstance, nullptr);
+				if (window != nullptr)
+					SetLayeredWindowAttributes(window, RGB(255, 0, 255), 0, LWA_COLORKEY);
+				created.set_value(window);
 				if (window == nullptr)
 					return;
-				SetLayeredWindowAttributes(window, RGB(255, 0, 255), 0, LWA_COLORKEY);
-			}
-			if (virtual_cursor_label.empty())
-				virtual_cursor_label = L"Chat";
+				MSG message{};
+				while (GetMessageW(&message, nullptr, 0, 0) > 0)
+					DispatchMessageW(&message);
+			}).detach();
+			virtual_cursor_window = result.get();
+			return virtual_cursor_window;
+		}
+
+		void ShowVirtualCursor(const Action& action, const Capture& reference)
+		{
+			if (action.kind != "move" && action.kind != "click" && action.kind != "drag" && action.kind != "scroll")
+				return;
+			const HWND window = EnsureVirtualCursorWindow();
+			if (window == nullptr)
+				return;
 			virtual_cursor_clicked = action.kind == "click";
 			const POINT point = DesktopPoint(action, reference);
 			SetWindowPos(window, HWND_TOPMOST, point.x - 8, point.y - 8, 260, 56, SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -501,6 +521,12 @@ namespace uam::computer_use
 	void ConfigureVirtualCursorIdentity(const std::string& label, const std::string& chat_id)
 	{
 		ConfigureVirtualCursorIdentityImpl(label, chat_id);
+	}
+
+	void HideVirtualCursor()
+	{
+		if (virtual_cursor_window != nullptr)
+			ShowWindow(virtual_cursor_window, SW_HIDE);
 	}
 
 	std::optional<ApplicationIdentity> ResolveApplication(std::string_view, std::string* error_out)

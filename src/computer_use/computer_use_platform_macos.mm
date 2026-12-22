@@ -991,6 +991,14 @@ namespace uam::computer_use
 		ConfigureVirtualCursorIdentityImpl(label, chat_id);
 	}
 
+	void HideVirtualCursor()
+	{
+		// Not waited for: the caller may be ending while the main thread is busy.
+		dispatch_async(dispatch_get_main_queue(), ^{
+		  [cursor_panel orderOut:nil];
+		});
+	}
+
 	std::optional<ApplicationIdentity> ResolveApplication(std::string_view query, std::string* error_out)
 	{
 		const std::string normalized = uam::strings::Trim(query);

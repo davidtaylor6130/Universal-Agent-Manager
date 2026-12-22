@@ -1,9 +1,11 @@
 #include "test_harness.h"
 #include "app/uam_control_service.h"
 #include "common/runtime/acp/acp_session_internal.h"
+#include "computer_use/computer_use_cursor_timer.h"
 #include "computer_use/computer_use_input.h"
 #include "computer_use/computer_use_install_staging.h"
 
+#include <atomic>
 #include <stdexcept>
 
 #if defined(_WIN32)
@@ -663,6 +665,37 @@ UAM_TEST(ComputerUseWindowsChordsPressTheRealKeys)
 	// AltGr characters need Ctrl and Alt; other modifiers cannot be sent.
 	UAM_ASSERT_EQ(pressed({std::uint16_t{0x651}}), std::string("17 18 81 "));
 	UAM_ASSERT(!WindowsChord({std::uint16_t{0x841}}));
+}
+
+UAM_TEST(ComputerUseCursorHidesWhenIdleOrStopped)
+{
+	using namespace std::chrono_literals;
+	std::atomic<bool> running = true;
+	std::atomic<int> hidden = 0;
+	const auto hidden_reaches = [&hidden](int count) {
+		for (int attempt = 0; attempt < 500 && hidden < count; ++attempt) std::this_thread::sleep_for(10ms);
+		return hidden == count;
+	};
+	{
+		uam::computer_use::CursorTimer cursor(50ms, [&running]() { return running.load(); }, [&hidden]() { ++hidden; }, 10ms);
+		cursor.HideNow();
+		UAM_ASSERT_EQ(hidden.load(), 0);
+		// An action may take longer than the idle time without losing its cursor.
+		cursor.ActionStarted();
+		std::this_thread::sleep_for(150ms);
+		UAM_ASSERT_EQ(hidden.load(), 0);
+		cursor.ActionFinished();
+		UAM_ASSERT(hidden_reaches(1));
+		cursor.ActionStarted();
+		running = false;
+		UAM_ASSERT(hidden_reaches(2));
+		running = true;
+		cursor.ActionStarted();
+		cursor.HideNow();
+		UAM_ASSERT_EQ(hidden.load(), 3);
+		cursor.ActionStarted();
+	}
+	UAM_ASSERT_EQ(hidden.load(), 4);
 }
 
 UAM_TEST(ComputerUseActionResultsPreventDuplicateInput)

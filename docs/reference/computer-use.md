@@ -154,6 +154,11 @@ checkpoints. Pause or Stop prevents subsequent work, but it cannot retract input
 already delivered to the operating system. UAM does not claim a global Escape
 key or global emergency hotkey.
 
+While the companion's on-screen cursor is shown, `CursorTimer` watches the same
+state and hides the cursor as soon as control is not `running`, or five seconds
+after the last action. On Windows the cursor window has its own thread, so it
+keeps answering messages between tool calls.
+
 The provider child inherits UAM's data-root location and can access the
 per-chat control directory, so the JSON state, the user's answers included, is
 cooperative and not an isolation boundary around the provider process.

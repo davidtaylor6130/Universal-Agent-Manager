@@ -8,6 +8,8 @@ The agent names the application it needs. UAM matches that name against applicat
 
 The agent gives the same instructions on macOS and Windows. A positive vertical scroll moves down the content and a positive horizontal scroll moves right, in pixels; Windows turns them into whole wheel steps of about 100 pixels, at least one. The agent is given the list of keys it can press on that computer. On Windows, Shift is added for a symbol that needs it, and the arrow, Home, End, Page Up, Page Down and Delete keys are the real ones, not the number pad's.
 
+The agent's own cursor shows where it points and clicks. It leaves the screen about five seconds after its last action, and at once when control is paused, stopped or ended or the task's provider exits.
+
 When a window has more controls than UAM lists for the agent, the agent is told that the list is incomplete on both systems.
 
 ## Allowing each application
