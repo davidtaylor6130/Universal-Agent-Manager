@@ -3489,6 +3489,20 @@ describe('SettingsModal memory settings', () => {
     act(() => root.unmount())
     host.remove()
   })
+  it('shows the warning of a finished chat export beside its folder', async () => {
+    const warning = '1 chat has queued messages that could not be matched to the saved chat, so the export may leave some out.'
+    window.cefQuery = ({ request, onSuccess }) => {
+      if (JSON.parse(request).action === 'exportLocalChats')
+        onSuccess(JSON.stringify({ cancelled: false, status: 'complete', folder: '/tmp/uam-export', totalCount: 2, exportedCount: 2, warnings: [warning], errors: [] }))
+    }
+    const { host, root } = renderModal()
+    openChatDataSection(host)
+    await act(async () => Array.from(host.querySelectorAll('button')).find((button) => button.textContent === 'Export all chats')!.click())
+    expect(failures.at(-1)).toMatchObject({ message: 'Exported 2 chats with a warning.', detail: `${warning} Saved in /tmp/uam-export`, tone: 'warning' })
+    act(() => root.unmount())
+    host.remove()
+  })
+
   it('retains a blank editor name, commits on blur, and keeps failed edits guarded', async () => {
     const save = vi.fn(async () => false)
     useAppStore.setState({setEditorSettings:save})

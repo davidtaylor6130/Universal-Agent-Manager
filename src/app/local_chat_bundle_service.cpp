@@ -576,6 +576,7 @@ namespace uam
 					{
 						AppendLoggedError(errors, "Could not remove private session details from an exported chat.", chat_id);
 						return {};
+			std::size_t uncertain_queues = 0;
 					}
 					const bool has_authority =
 					    portable.contains("remote_launch_agent_policy") ||
@@ -601,6 +602,24 @@ namespace uam
 				if (!CollectOriginals(data_root, candidate.chat, candidate.canonical_text, candidate.document,
 				        budget, metadata_bytes, candidate.originals, errors)) return {};
 				candidates.push_back(std::move(candidate));
+				// Queue edits are saved beside the chat file until its next full save.
+				const ChatRepository::SavedQueueChange queue = ChatRepository::ReadSavedQueueChange(data_root, chat_id, canonical_text);
+				if (queue.uncertain)
+				{
+					++uncertain_queues;
+					uam::diagnostics::Write("[chat-bundle] Queued messages saved separately could not be matched for export (" + chat_id + ")");
+				}
+				if (!queue.fields_json.empty())
+				{
+					nlohmann::json merged = nlohmann::json::parse(canonical_text, nullptr, false);
+					if (!merged.is_object())
+					{
+						AppendLoggedError(errors, "Could not read a chat file for export.", chat_id);
+						return {};
+					}
+					merged.update(nlohmann::json::parse(queue.fields_json));
+					canonical_text = merged.dump(2);
+				}
 			}
 			return candidates;
 		}
@@ -648,6 +667,9 @@ namespace uam
 			std::string schema;
 			if (!ReadRequiredString(manifest, "schema", schema) || schema != LocalChatBundleService::kSchema)
 			{
+			if (uncertain_queues > 0)
+				warnings.push_back(std::to_string(uncertain_queues) + (uncertain_queues == 1 ? " chat has" : " chats have") +
+				    " queued messages that could not be matched to the saved chat, so the export may leave some out. They are still in Universal Agent Manager.");
 				AppendError(errors, "The selected folder is not a supported Universal Agent Manager local chat bundle.");
 				return false;
 			}

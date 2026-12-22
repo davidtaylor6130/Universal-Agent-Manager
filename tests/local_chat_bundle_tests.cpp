@@ -1587,3 +1587,38 @@ UAM_TEST(LegacyDataRootDiscoveryFindsDefaultAppDataAndExecutableRoots)
 	UAM_ASSERT_EQ(remaining.size(), std::size_t{1});
 	UAM_ASSERT(remaining[0] == beside_exe);
 }
+
+UAM_TEST(LocalChatBundleExportIncludesQueuedMessagesSavedOnlyBesideTheChat)
+{
+	TempDir temp("uam-bundle-queue-journal");
+	const fs::path source = temp.root / "source", bundle = temp.root / "bundle", target = temp.root / "target";
+	ChatSession chat;
+	chat.id = "queued-beside-chat";
+	chat.provider_id = "codex-cli";
+	chat.title = "Queued";
+	chat.created_at = chat.updated_at = "2026-10-10T12:00:00Z";
+	chat.messages.push_back(Message{MessageRole::User, "Started"});
+	UAM_ASSERT(ChatRepository::SaveChat(source, chat));
+	chat = *ChatRepository::LoadLocalChat(source, chat.id);
+	uam::AcpQueuedUserPromptState prompt;
+	prompt.id = "follow-up";
+	prompt.text = "Queued after the last full save";
+	chat.acp_queued_prompts.push_back(prompt);
+	UAM_ASSERT(ChatRepository::SaveQueuedPromptOutbox(source, chat));
+	const std::string primary = ReadFile(AppPaths::UamChatFilePath(source, chat.id));
+	UAM_ASSERT(primary.find(prompt.text) == std::string::npos);
+
+	const uam::LocalChatBundleExportResult exported = uam::LocalChatBundleService::Export(source, bundle);
+	UAM_ASSERT(exported.ok && exported.warnings.empty());
+	UAM_ASSERT_EQ(ReadFile(AppPaths::UamChatFilePath(source, chat.id)), primary);
+	UAM_ASSERT(uam::LocalChatBundleService::Import(target, bundle).ok);
+	const auto archive = ChatRepository::ParseArchivalQueuedPrompts(ReadFile(AppPaths::UamChatFilePath(target, chat.id)), chat.id);
+	UAM_ASSERT(archive && archive->size() == 1);
+	UAM_ASSERT_EQ(archive->front().text, prompt.text);
+
+	// An unreadable queue file cannot be exported, so the export says so instead of dropping it silently.
+	UAM_ASSERT(uam::io::WriteTextFile(source / "queue-outboxes" / (chat.id + ".json"), "{damaged"));
+	const uam::LocalChatBundleExportResult uncertain = uam::LocalChatBundleService::Export(source, temp.root / "bundle-2");
+	UAM_ASSERT(uncertain.ok);
+	UAM_ASSERT_EQ(uncertain.warnings.size(), std::size_t{1});
+}

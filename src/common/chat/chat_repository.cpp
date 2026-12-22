@@ -5520,6 +5520,35 @@ catch (...)
 	return std::nullopt;
 }
 
+ChatRepository::SavedQueueChange ChatRepository::ReadSavedQueueChange(
+    const fs::path& data_root, std::string_view chat_id, std::string_view chat_text)
+{
+	SavedQueueChange change;
+	bool exists = false;
+	const std::optional<QueueJournal> journal = ReadQueueJournal(QueueJournalPath(data_root, chat_id), exists);
+	if (!exists) return change;
+	const std::optional<JsonValue> root = ParseJson(chat_text);
+	if (!root || root->type != JsonValue::Type::Object || JsonBoolOrDefault(root->Find(kChatImportedReadOnlyField), false)) return change;
+	const std::string saved_revision = JsonStringOrEmpty(root->Find(kQueueRevisionField));
+	if (journal && journal->revision == saved_revision) return change;
+	const bool owned = journal && journal->owner == QueueOwner(*root);
+	const JsonValue* saved_prompts = uam::json::ArrayOrNull(root->Find(kChatAcpQueuedPromptsField));
+	const bool saved_input = saved_prompts != nullptr && !saved_prompts->array_value.empty();
+	// The same rule as ApplyQueueJournal: this owner's queue is what the chat shows, whether or not it extends the file.
+	change.uncertain = !journal || (owned ? journal->base_queue_revision != saved_revision && saved_input : !journal->prompts.empty());
+	if (!owned) return change;
+	JsonValue fields;
+	fields.type = JsonValue::Type::Object;
+	JsonValue prompts;
+	prompts.type = JsonValue::Type::Array;
+	for (const uam::AcpQueuedUserPromptState& prompt : journal->prompts) prompts.array_value.push_back(AcpQueuedPromptToJson(prompt));
+	fields.object_value[std::string(kChatAcpQueuedPromptsField)] = std::move(prompts);
+	uam::json::SetBool(fields, kChatAcpQueueHeldField, journal->held);
+	uam::json::SetNumber(fields, kChatAcpDispatchedQueuedPromptCountField, static_cast<double>(journal->dispatched));
+	change.fields_json = SerializeJson(fields);
+	return change;
+}
+
 std::shared_ptr<const uam::PassiveQueuedPromptArchive> ChatRepository::ParsePassiveQueuedPromptArchive(
     std::string_view canonical_json, std::string_view expected_owner)
 try
