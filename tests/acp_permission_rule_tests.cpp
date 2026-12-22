@@ -210,6 +210,19 @@ UAM_TEST(AiReviewReadsOpenCodeRequestsAsOpenCodeSendsThem)
 		UAM_ASSERT(fixture.Waiting(1));
 		if ((fixture.session->pending_permission.safety_risk == "warn_high") != high) throw TestFailure("Wrong rating: " + title + " " + input.dump());
 	}
+	// V1 titles both searches with their pattern; only the call that began tells them apart.
+	for (const auto& [tool, high] : std::vector<std::pair<std::string, bool>>{{"grep", false}, {"glob", true}})
+	{
+		PermissionRuleFixture fixture("aiReview", {});
+		fixture.app.settings.permission_ai_review_enabled = false;
+		fixture.app.chats.front().provider_id = fixture.session->provider_id = "opencode-cli";
+		UAM_ASSERT(uam::ProcessAcpLineForTests(fixture.app, *fixture.session, fixture.app.chats.front(), nlohmann::json{{"jsonrpc", "2.0"}, {"method", "session/update"},
+		    {"params", {{"sessionId", fixture.session->session_id}, {"update", {{"sessionUpdate", "tool_call"}, {"toolCallId", "tool-1"}, {"kind", "search"},
+		        {"status", "pending"}, {"title", tool}, {"rawInput", nlohmann::json::object()}}}}}}.dump()));
+		fixture.Request(1, "search", "/api/users", {{"pattern", "/api/users"}, {"path", "src"}});
+		UAM_ASSERT(fixture.Waiting(1));
+		UAM_ASSERT_EQ(fixture.session->pending_permission.safety_risk == "warn_high", high);
+	}
 }
 #endif
 

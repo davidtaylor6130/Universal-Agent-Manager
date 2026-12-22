@@ -139,13 +139,13 @@ namespace
 	bool ReachesOutsideReadScope(const ChatSession& chat, const AcpPendingPermissionState& pending, std::string_view kind)
 	{
 		if (ProviderRuntimeRegistry::ResolveById(chat.provider_id).AcpPermissionIsNonActionQuestion(pending)) return false;
-		bool content_search = false;
+		bool content_search = pending.content_search;
 		if (chat.provider_id == uam::provider_ids::kOpenCodeCli)
 		{
 			// OpenCode asks this separately from the tool itself and does not always send the directories it means.
 			const std::string title = uam::strings::ToLowerAscii(uam::strings::Trim(pending.title));
 			if (title == "external_directory" || title == "external directory access") return true;
-			content_search = title == "grep" || title == "child agent: grep";
+			content_search = content_search || title == "grep" || title == "child agent: grep";
 		}
 		std::vector<std::string> paths, directories;
 		for (const std::string* text : {&pending.provider_input_json, &pending.provider_request_params_json, &pending.codex_approval_payload_json})
@@ -1370,12 +1370,12 @@ void HandlePermissionRequest(AppState& app, AcpSessionState& session, ChatSessio
 	pending.provider_request_method = JsonDiagnosticStringValue(message, "method");
 	const nlohmann::json* raw_input = uam::nlohmann_json::FindField(tool_call, "rawInput");
 	pending.provider_input_json = (raw_input != nullptr ? *raw_input : tool_call).dump();
-	if (raw_input != nullptr && raw_input->is_object() && raw_input->empty())
+	const auto& calls = std::as_const(session.tool_calls);
+	if (const auto call = std::ranges::find(calls, pending.tool_call_id, &AcpToolCallState::id); call != calls.end())
 	{
-		// OpenCode asks about a read without its file, which the update for the same call already named.
-		const auto& calls = std::as_const(session.tool_calls);
-		const auto call = std::ranges::find(calls, pending.tool_call_id, &AcpToolCallState::id);
-		if (call != calls.end() && !call->input_json.empty()) pending.provider_input_json = call->input_json;
+		// OpenCode asks about a read without its file, and titles a search with its pattern; the call itself named both.
+		if (raw_input != nullptr && raw_input->is_object() && raw_input->empty() && !call->input_json.empty()) pending.provider_input_json = call->input_json;
+		pending.content_search = session.provider_id == uam::provider_ids::kOpenCodeCli && call->title == "grep";
 	}
 	pending.provider_request_params_json = params.dump();
 	pending.title = JsonDiagnosticStringValueOr(tool_call, "title", "Permission required");
