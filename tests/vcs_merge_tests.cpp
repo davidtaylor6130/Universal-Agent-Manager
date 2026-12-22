@@ -694,13 +694,15 @@ UAM_TEST(SvnMergeAbortKeepsFilesInAFolderTheMergeReplaced)
 	if (!RealSvnAvailable()) return;
 	SvnMergeRepo fixture;
 	using Kind = uam::VcsMergeRequest::Kind;
-	// Trunk replaces a file with a folder, a folder with another of the same name that no longer has d/x.txt and has a folder where
-	// d/part was a file, and a folder with one that has the same names in it.
+	// Trunk replaces a file with a folder, a folder with another of the same name that no longer has d/x.txt or the folder d/was and
+	// has a folder where d/part was a file, and a folder with one that has the same names in it.
 	SvnOk(fixture.trunk, {"update", "--non-interactive"});
 	fs::create_directories(fixture.trunk / "same");
 	UAM_ASSERT(FileWrite(fixture.trunk / "same" / "s.txt", "before\n"));
+	fs::create_directories(fixture.trunk / "d" / "was");
+	UAM_ASSERT(FileWrite(fixture.trunk / "d" / "was" / "w.txt", "w\n"));
 	UAM_ASSERT(FileWrite(fixture.trunk / "d" / "part", "a file\n"));
-	SvnOk(fixture.trunk, {"add", "--non-interactive", "--", "same", "d/part"});
+	SvnOk(fixture.trunk, {"add", "--non-interactive", "--", "same", "d/part", "d/was"});
 	SvnOk(fixture.trunk, {"commit", "--non-interactive", "-m", "before the branch"});
 	SvnOk(fixture.trunk, {"update", "--non-interactive"});
 	fixture.Branch("second");
@@ -731,8 +733,9 @@ UAM_TEST(SvnMergeAbortKeepsFilesInAFolderTheMergeReplaced)
 		if (added) SvnOk(fixture.branch, {"revert", "--non-interactive", "--", path});
 		fs::remove(fixture.branch / path);
 	};
-	// The file comes back in the folder's place, also for a folder inside the replaced one, and d/x.txt in the folder that comes back.
-	for (const char* path : {"n.txt/mine.txt", "d/part/mine.txt", "d/x.txt"})
+	// The file comes back in the folder's place, also for a folder inside the replaced one, and d/x.txt and d/was in the folder that
+	// comes back.
+	for (const char* path : {"n.txt/mine.txt", "d/part/mine.txt", "d/x.txt", "d/was"})
 		for (const bool added : {false, true}) refused_for(path, added);
 
 	// Nothing comes back where these are, so they are no reason to refuse.

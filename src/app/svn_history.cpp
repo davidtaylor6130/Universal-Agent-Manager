@@ -1428,9 +1428,9 @@ namespace uam::svn_history
 					if (item.item == "deleted") deleted.emplace(item.path, item.folder);
 					if (item.item == "deleted" && !item.folder) files_back.insert(item.path);
 					// Theirs, but with the name of something that comes back.
-					if (item.item == "modified" && own.contains(item.path)) in_the_way.push_back(item.path);
+					if ((item.item == "modified" || item.item == "deleted") && own.contains(item.path)) in_the_way.push_back(item.path);
 				}
-				// Where the merge put a folder in place of a file or the reverse, what is on disk is the merge's.
+				// Where a file was replaced with a folder or the reverse, what is on disk is tracked: the merge's, or theirs and named above.
 				for (const SummaryItem& item : changes)
 					if (item.item == "added") deleted.erase(item.path);
 				// A file that comes back takes the place of a folder with everything in it.
