@@ -1,3 +1,4 @@
+#include "computer_use/computer_use_input.h"
 #include "computer_use/computer_use_platform.h"
 
 #include "common/utils/string_utils.h"
@@ -294,6 +295,7 @@ namespace uam::computer_use
 			return value;
 		}
 
+		/// <summary>The virtual key, with the modifiers a character needs in the high byte as VkKeyScanW reports them.</summary>
 		std::optional<WORD> VirtualKey(const std::string& raw_key)
 		{
 			const std::string key = Lower(raw_key);
@@ -307,7 +309,7 @@ namespace uam::computer_use
 			{
 				const SHORT mapped = VkKeyScanW(character.front());
 				if (mapped != -1)
-					return static_cast<WORD>(mapped & 0xFF);
+					return static_cast<WORD>(mapped);
 			}
 			return std::nullopt;
 		}
@@ -419,10 +421,16 @@ namespace uam::computer_use
 			return result;
 		}
 
-		void AppendAutomationElements(IUIAutomationTreeWalker* walker, IUIAutomationElement* element, const RECT& window_bounds, std::vector<Element>& result, int depth)
+		/// <summary>Sets truncated whenever part of the window was left out, so the agent is not told the list is complete.</summary>
+		void AppendAutomationElements(IUIAutomationTreeWalker* walker, IUIAutomationElement* element, const RECT& window_bounds, std::vector<Element>& result, int depth, bool& truncated)
 		{
-			if (walker == nullptr || element == nullptr || depth > 12 || result.size() >= 200)
+			if (walker == nullptr || element == nullptr)
 				return;
+			if (depth > 12)
+			{
+				truncated = true;
+				return;
+			}
 			BOOL offscreen = TRUE;
 			BOOL enabled = TRUE;
 			RECT bounds{};
@@ -443,18 +451,28 @@ namespace uam::computer_use
 
 			IUIAutomationElement* child = nullptr;
 			if (FAILED(walker->GetFirstChildElement(element, &child)))
-				return;
-			while (child != nullptr && result.size() < 200)
 			{
-				AppendAutomationElements(walker, child, window_bounds, result, depth + 1);
+				truncated = true;
+				return;
+			}
+			while (child != nullptr)
+			{
+				if (result.size() >= 200)
+				{
+					truncated = true;
+					child->Release();
+					break;
+				}
+				AppendAutomationElements(walker, child, window_bounds, result, depth + 1, truncated);
 				IUIAutomationElement* next = nullptr;
-				(void)walker->GetNextSiblingElement(child, &next);
+				if (FAILED(walker->GetNextSiblingElement(child, &next)))
+					truncated = true;
 				child->Release();
 				child = next;
 			}
 		}
 
-		std::vector<Element> AccessibilityElements(HWND window, const RECT& window_bounds)
+		std::vector<Element> AccessibilityElements(HWND window, const RECT& window_bounds, bool& truncated)
 		{
 			std::vector<Element> result;
 			const HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -464,8 +482,10 @@ namespace uam::computer_use
 			IUIAutomationTreeWalker* walker = nullptr;
 			if (SUCCEEDED(CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&automation))) && SUCCEEDED(automation->ElementFromHandle(window, &root)) && SUCCEEDED(automation->get_ControlViewWalker(&walker)))
 			{
-				AppendAutomationElements(walker, root, window_bounds, result, 0);
+				AppendAutomationElements(walker, root, window_bounds, result, 0, truncated);
 			}
+			else
+				truncated = true;
 			if (walker != nullptr)
 				walker->Release();
 			if (root != nullptr)
@@ -644,7 +664,7 @@ namespace uam::computer_use
 		result.desktop_height = source_height;
 		if (kind == "window")
 		{
-			result.elements = AccessibilityElements(reinterpret_cast<HWND>(static_cast<std::uintptr_t>(result.target_id)), bounds);
+			result.elements = AccessibilityElements(reinterpret_cast<HWND>(static_cast<std::uintptr_t>(result.target_id)), bounds, result.elements_truncated);
 			for (Element& element : result.elements)
 			{
 				element.x = (element.x - bounds.left) * result.width / source_width;
@@ -882,14 +902,14 @@ namespace uam::computer_use
 			}
 			if (interrupted())
 				return false;
-			if (action.delta_y != 0 && !send_one(MouseInput(MOUSEEVENTF_WHEEL, static_cast<LONG>(std::llround(action.delta_y))), false, true))
+			if (action.delta_y != 0 && !send_one(MouseInput(MOUSEEVENTF_WHEEL, WindowsVerticalWheel(action.delta_y)), false, true))
 			{
 				set_action_error("Windows rejected the vertical scroll action.");
 				return false;
 			}
 			if (interrupted())
 				return false;
-			if (action.delta_x != 0 && !send_one(MouseInput(MOUSEEVENTF_HWHEEL, static_cast<LONG>(std::llround(action.delta_x))), false, true))
+			if (action.delta_x != 0 && !send_one(MouseInput(MOUSEEVENTF_HWHEEL, WindowsHorizontalWheel(action.delta_x)), false, true))
 			{
 				set_action_error("Windows rejected the horizontal scroll action.");
 				return false;
@@ -944,11 +964,11 @@ namespace uam::computer_use
 		}
 		if (action.kind == "hotkey")
 		{
-			std::vector<WORD> keys;
+			std::vector<std::uint16_t> keys;
 			for (const std::string& key : action.keys)
 			{
 				const auto resolved = VirtualKey(key);
-				if (!resolved)
+				if (!resolved || !WindowsChord({*resolved}))
 				{
 					if (error_out != nullptr)
 						*error_out = "Unsupported hotkey key: " + key;
@@ -956,15 +976,17 @@ namespace uam::computer_use
 				}
 				keys.push_back(*resolved);
 			}
-			std::vector<WORD> pressed;
+			const std::vector<WindowsChordKey> chord = WindowsChord(keys).value_or(std::vector<WindowsChordKey>{});
+			std::vector<WindowsChordKey> pressed;
 			bool post_failed = false;
-			for (WORD key : keys)
+			for (const WindowsChordKey& key : chord)
 			{
 				if (interrupted())
 					break;
 				INPUT input{};
 				input.type = INPUT_KEYBOARD;
-				input.ki.wVk = key;
+				input.ki.wVk = key.virtual_key;
+				input.ki.dwFlags = key.extended ? KEYEVENTF_EXTENDEDKEY : 0;
 				if (!send_one(input, false, true))
 				{
 					post_failed = true;
@@ -982,8 +1004,8 @@ namespace uam::computer_use
 				(void)interrupted();
 				INPUT input{};
 				input.type = INPUT_KEYBOARD;
-				input.ki.wVk = *it;
-				input.ki.dwFlags = KEYEVENTF_KEYUP;
+				input.ki.wVk = it->virtual_key;
+				input.ki.dwFlags = KEYEVENTF_KEYUP | (it->extended ? KEYEVENTF_EXTENDEDKEY : 0);
 				bool released = false;
 				for (int attempt = 0; attempt < 3 && !released; ++attempt)
 					released = send_one(input, true, false);
@@ -999,7 +1021,7 @@ namespace uam::computer_use
 				return false;
 			if (foreground_lost)
 				return false;
-			if (post_failed || release_failed || pressed.size() != keys.size())
+			if (post_failed || release_failed || pressed.size() != chord.size())
 			{
 				set_action_error("Windows rejected the hotkey; all pressed keys were released.");
 				return false;

@@ -318,6 +318,12 @@ packaged app.
 
 ### Windows
 
+`computer_use_input.h` converts the shared scroll convention (pixels, positive
+down and right) to each system's wheel and builds Windows key chords, including
+the modifiers `VkKeyScanW` reports and `KEYEVENTF_EXTENDEDKEY` for navigation
+keys. The element walk stops at 200 named elements or 12 levels and then sets
+`elementsTruncated`, as it does when the application does not answer.
+
 Windows does not use the macOS Screen Recording and Accessibility permission
 pair. Capture and input run in the signed-in interactive desktop session. The
 selected window must be available on the foreground desktop; UAC secure desktop,

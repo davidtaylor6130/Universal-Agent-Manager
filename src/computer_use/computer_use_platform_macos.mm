@@ -1,3 +1,4 @@
+#include "computer_use/computer_use_input.h"
 #include "computer_use/computer_use_platform.h"
 
 #include "common/utils/string_utils.h"
@@ -1595,7 +1596,7 @@ namespace uam::computer_use
 
 		if (action.kind == "scroll")
 		{
-			CGEventRef event = CGEventCreateScrollWheelEvent(nullptr, kCGScrollEventUnitPixel, 2, static_cast<std::int32_t>(std::llround(action.delta_y)), static_cast<std::int32_t>(std::llround(action.delta_x)));
+			CGEventRef event = CGEventCreateScrollWheelEvent(nullptr, kCGScrollEventUnitPixel, 2, MacScrollDelta(action.delta_y), MacScrollDelta(action.delta_x));
 			if (event == nullptr)
 			{
 				if (error_out != nullptr)

@@ -52,8 +52,10 @@ namespace uam::computer_use
 		// Opening an application is implemented on macOS only, so the agent is told what applies here.
 #if defined(__APPLE__)
 		const std::string kClosedApplicationGuidance = "An app without a window is opened automatically.";
+		const std::string kSupportedKeys = "Supported keys: letters a-z, digits 0-9, enter, return, tab, space, escape, esc, backspace, delete, left, right, up, down, home, end, pageup, pagedown, and the modifiers cmd (command, meta), ctrl (control), alt (option), shift and fn.";
 #else
 		const std::string kClosedApplicationGuidance = "UAM cannot open apps on this computer: if the app has no open window, ask the user to open it.";
+		const std::string kSupportedKeys = "Supported keys: any single character on the user's keyboard layout, enter, return, tab, space, escape, esc, backspace, delete, left, right, up, down, home, end, pageup, pagedown, and the modifiers ctrl (control), alt (option), shift and win (cmd, command, meta). Letters are sent unshifted; the Shift a symbol such as + needs is added for you.";
 #endif
 		const std::string kTurnOnAgainGuidance = "Computer Use is off for this chat. Do not retry: the user must turn it on again in UAM before you can observe or act. Use computer_use_request to ask them if that tool is available; otherwise finish and tell them.";
 
@@ -125,10 +127,10 @@ namespace uam::computer_use
 			         {"endY", {{"type", "number"}, {"description", "Drag destination Y coordinate in the declared coordinateSpace."}}},
 			         {"button", {{"type", "string"}, {"enum", {"left", "right", "middle"}}, {"default", "left"}}},
 			         {"clickCount", {{"type", "integer"}, {"minimum", 1}, {"maximum", 3}, {"default", 1}}},
-			         {"deltaX", {{"type", "number"}, {"minimum", -2000}, {"maximum", 2000}, {"default", 0}}},
-			         {"deltaY", {{"type", "number"}, {"minimum", -2000}, {"maximum", 2000}, {"default", 0}}},
+			         {"deltaX", {{"type", "number"}, {"minimum", -2000}, {"maximum", 2000}, {"default", 0}, {"description", "Horizontal scroll in pixels: positive moves right, negative left."}}},
+			         {"deltaY", {{"type", "number"}, {"minimum", -2000}, {"maximum", 2000}, {"default", 0}, {"description", "Vertical scroll in pixels: positive moves down the content, negative up. Windows scrolls in whole wheel steps of about 100 pixels."}}},
 			         {"text", {{"type", "string"}, {"maxLength", kMaxTextBytes}, {"description", "Inserts text at the current caret or selection; does not clear a field. To replace contents, focus it and send the platform select-all hotkey first. Requires an exact window target."}}},
-			         {"keys", {{"type", "array"}, {"items", {{"type", "string"}, {"maxLength", 32}}}, {"minItems", 1}, {"maxItems", 8}, {"description", "One simultaneous keyboard chord for an exact window target; unavailable for display targets. Include modifiers explicitly, before the primary key: select all is [\"cmd\",\"a\"] on macOS or [\"ctrl\",\"a\"] on Windows. Send sequential shortcuts as separate actions; [\"a\",\"delete\"] does not select all then delete."}}},
+			         {"keys", {{"type", "array"}, {"items", {{"type", "string"}, {"maxLength", 32}}}, {"minItems", 1}, {"maxItems", 8}, {"description", "One simultaneous keyboard chord for an exact window target; unavailable for display targets. Include modifiers explicitly, before the primary key: select all is [\"cmd\",\"a\"] on macOS or [\"ctrl\",\"a\"] on Windows. Send sequential shortcuts as separate actions; [\"a\",\"delete\"] does not select all then delete. " + kSupportedKeys}}},
 			         {"durationMs", {{"type", "integer"}, {"minimum", 0}, {"maximum", kMaxWaitMilliseconds}, {"default", 250}}},
 			         {"frameId", {{"type", "string"}, {"maxLength", 32}, {"description", "Frame id returned by the latest observation or action."}}},
 			     }},
@@ -216,7 +218,7 @@ namespace uam::computer_use
 			};
 			message += "\nCaptured " + std::string(capture.target_kind == "screen" ? "full display " : "window ") + std::to_string(capture.target_id) + ". Screenshot: " + std::to_string(capture.width) + "x" + std::to_string(capture.height) + " pixels. For visual points set coordinateSpace=normalized_1000: x/y are relative positions in [0,1000) across the whole image, starting at top-left. UAM converts them; do not convert yourself. For literal pixel coordinates use image_pixels (default): x < " + std::to_string(capture.width) + ", y < " + std::to_string(capture.height) + ". Accessibility positions remain image pixels.";
 			if (capture.elements_truncated)
-				message += " Accessibility element list is incomplete because the native traversal limit was reached; use the screenshot and call computer_observe again after state changes.";
+				message += " Accessibility element list is incomplete because a native traversal limit was reached or the application did not answer; use the screenshot and call computer_observe again after state changes.";
 			nlohmann::json content = nlohmann::json::array({TextContent(WithFrameMetadata(std::move(message), frame_id, action_applied))});
 			if (elements_changed && !elements.empty())
 				content.push_back(TextContent(elements));

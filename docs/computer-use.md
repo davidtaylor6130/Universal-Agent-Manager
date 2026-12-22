@@ -4,6 +4,12 @@ Computer use lets the selected provider observe and act on an explicitly granted
 
 The agent names the application it needs. UAM matches that name against applications first, by their own name or identity, and controls only windows that application owns; when no application matches, windows whose title mentions the name are only offered as choices with their application's name, so another application never stands in for the one the user asked for. When the application has several open windows, the agent is given the same kind of exact choices. On macOS UAM opens an installed application that has no window. On Windows it cannot open applications yet, so the agent is told to ask the user to open it.
 
+## Scrolling and keys
+
+The agent gives the same instructions on macOS and Windows. A positive vertical scroll moves down the content and a positive horizontal scroll moves right, in pixels; Windows turns them into whole wheel steps of about 100 pixels, at least one. The agent is given the list of keys it can press on that computer. On Windows, Shift is added for a symbol that needs it, and the arrow, Home, End, Page Up, Page Down and Delete keys are the real ones, not the number pad's.
+
+When a window has more controls than UAM lists for the agent, the agent is told that the list is incomplete on both systems.
+
 ## Allowing each application
 
 Naming an application in a message says what the task is about; it does not allow the application. The first time the agent wants to use one, the chat shows the same approval card as other UAM requests, with the application's name and identity and the choices Allow and Deny. It appears in every permission mode, YOLO included, in Chat and CLI View, and before UAM opens an application that is not running. No screenshot or on-screen text is returned until the user allows it.

@@ -1,6 +1,7 @@
 #include "test_harness.h"
 #include "app/uam_control_service.h"
 #include "common/runtime/acp/acp_session_internal.h"
+#include "computer_use/computer_use_input.h"
 #include "computer_use/computer_use_install_staging.h"
 
 #include <stdexcept>
@@ -619,6 +620,49 @@ UAM_TEST(ComputerUseControlStateIsIsolatedPerChat)
 	UAM_ASSERT(!app.chats[0].computer_use_enabled);
 	UAM_ASSERT(app.chats[1].computer_use_enabled);
 	UAM_ASSERT_EQ(app.chats[1].computer_use_target_id, std::string("22"));
+}
+
+UAM_TEST(ComputerUseScrollsTheSameWayOnEveryComputer)
+{
+	using namespace uam::computer_use;
+	// Down and right are positive for the agent; the macOS wheels count up and left, the Windows ones up and right.
+	UAM_ASSERT_EQ(MacScrollDelta(300), -300);
+	UAM_ASSERT_EQ(MacScrollDelta(-12.6), 13);
+	UAM_ASSERT_EQ(WindowsVerticalWheel(300), -360);
+	UAM_ASSERT_EQ(WindowsVerticalWheel(-300), 360);
+	UAM_ASSERT_EQ(WindowsHorizontalWheel(300), 360);
+	UAM_ASSERT_EQ(WindowsHorizontalWheel(-2000), -2400);
+	// A small scroll still moves, because many Windows applications ignore less than one wheel step.
+	UAM_ASSERT_EQ(WindowsVerticalWheel(5), -120);
+	UAM_ASSERT_EQ(WindowsVerticalWheel(0), 0);
+	for (const nlohmann::json& tool : ToolDefinitionsForTests())
+	{
+		if (tool["name"] != "computer_action") continue;
+		const nlohmann::json& properties = tool["inputSchema"]["properties"];
+		UAM_ASSERT(properties["deltaY"]["description"].get<std::string>().find("positive moves down") != std::string::npos);
+		UAM_ASSERT(properties["deltaX"]["description"].get<std::string>().find("positive moves right") != std::string::npos);
+		UAM_ASSERT(properties["keys"]["description"].get<std::string>().find("Supported keys:") != std::string::npos);
+	}
+}
+
+UAM_TEST(ComputerUseWindowsChordsPressTheRealKeys)
+{
+	using namespace uam::computer_use;
+	const auto pressed = [](const std::vector<std::uint16_t>& keys) {
+		std::string result;
+		for (const WindowsChordKey& key : WindowsChord(keys).value_or(std::vector<WindowsChordKey>{}))
+			result += std::to_string(key.virtual_key) + (key.extended ? "e " : " ");
+		return result;
+	};
+	constexpr std::uint16_t shift = 0x10, control = 0x11, plus = 0x1BB, letter_a = 0x41, left = 0x25, delete_key = 0x2E;
+	UAM_ASSERT_EQ(pressed({control, letter_a}), std::string("17 65 "));
+	UAM_ASSERT_EQ(pressed({control, plus}), std::string("17 16 187 "));
+	UAM_ASSERT_EQ(pressed({control, shift, plus}), std::string("17 16 187 "));
+	UAM_ASSERT_EQ(pressed({shift, left}), std::string("16 37e "));
+	UAM_ASSERT_EQ(pressed({delete_key}), std::string("46e "));
+	// AltGr characters need Ctrl and Alt; other modifiers cannot be sent.
+	UAM_ASSERT_EQ(pressed({std::uint16_t{0x651}}), std::string("17 18 81 "));
+	UAM_ASSERT(!WindowsChord({std::uint16_t{0x841}}));
 }
 
 UAM_TEST(ComputerUseActionResultsPreventDuplicateInput)
