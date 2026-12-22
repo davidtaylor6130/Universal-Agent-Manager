@@ -2163,6 +2163,8 @@ namespace uam
 				case VcsMergeRequest::Kind::Merge: return MergeBranch(run, request.branch);
 				case VcsMergeRequest::Kind::Abort: return AbortMerge(run);
 				case VcsMergeRequest::Kind::Commit: return CommitMerge(run, request.message);
+				case VcsMergeRequest::Kind::Sources: return ListMergeBranches(run);
+				case VcsMergeRequest::Kind::Preview: break;
 				}
 				VcsMergeResult unknown;
 				unknown.error = "Git does not support this merge step.";
@@ -2190,16 +2192,45 @@ namespace uam
 				return files;
 			}
 
+			/// The checked-out branch, or empty with `error` set.
+			static std::string CurrentBranch(const VcsCommandRunner& run, std::string& error)
+			{
+				const ProcessExecutionResult head = run({"symbolic-ref", "--quiet", "--short", "HEAD"}, kVcsCommandTimeoutMs);
+				if (CommandSucceeded(head)) return uam::strings::Trim(head.output);
+				error = head.canceled ? "Canceled." : "This checkout is not on a branch (detached HEAD). Switch to a branch before merging.";
+				return {};
+			}
+
+			/// Any workspace a merge runs in can list its branches; switching a chat's branch has stricter checks of its own.
+			static VcsMergeResult ListMergeBranches(const VcsCommandRunner& run)
+			{
+				VcsMergeResult listed;
+				listed.target = CurrentBranch(run, listed.error);
+				if (!listed.error.empty()) return listed;
+				const ProcessExecutionResult refs = run({"for-each-ref", "--sort=-committerdate", "--format=%(refname)", "refs/heads"}, kVcsCommandTimeoutMs);
+				if (!CommandSucceeded(refs)) { listed.error = CommandOutputAndErrorOr(refs, "Could not read the local Git branches."); return listed; }
+				std::istringstream lines(refs.output);
+				for (std::string ref; std::getline(lines, ref);)
+				{
+					ref = uam::strings::Trim(ref);
+					constexpr std::string_view prefix = "refs/heads/";
+					if (!ref.starts_with(prefix) || ref.substr(prefix.size()) == listed.target) continue;
+					VcsMergeSource source;
+					source.path = ref.substr(prefix.size());
+					listed.sources.push_back(std::move(source));
+				}
+				listed.ok = true;
+				return listed;
+			}
+
 			static VcsMergeResult MergeBranch(const VcsCommandRunner& run, const std::string& branch)
 			{
 				VcsMergeResult merge;
 				const std::string name = uam::strings::Trim(branch);
 				// A leading dash would read as an option; Git refuses such branch names anyway.
 				if (name.empty() || name.starts_with('-')) { merge.error = "Choose a branch to merge."; return merge; }
-				const ProcessExecutionResult head = run({"symbolic-ref", "--quiet", "--short", "HEAD"}, kVcsCommandTimeoutMs);
-				if (head.canceled) { merge.error = "Canceled."; return merge; }
-				if (!CommandSucceeded(head)) { merge.error = "This checkout is not on a branch (detached HEAD). Switch to a branch before merging."; return merge; }
-				const std::string current = uam::strings::Trim(head.output);
+				const std::string current = CurrentBranch(run, merge.error);
+				if (!merge.error.empty()) return merge;
 				if (current == name) { merge.error = "Choose a branch other than the current one."; return merge; }
 				if (MergeInProgress(run)) { merge.error = "A merge is already in progress. Resolve and commit it, or abort it, first."; return merge; }
 				// Untracked files do not block: Git itself refuses a merge that would overwrite one. Modified submodules do.

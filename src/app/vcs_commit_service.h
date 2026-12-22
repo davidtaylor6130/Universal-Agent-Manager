@@ -204,11 +204,11 @@ namespace uam
 		std::string error;
 	};
 
-	/// <summary>A path the working copy can merge from (SVN): its origin (a sync merge), or a branch copied from this main
-	/// line (a reintegrate merge).</summary>
+	/// <summary>What the workspace can merge from. SVN: its origin (a sync merge), or a branch copied from this main line
+	/// (a reintegrate merge). Git: another local branch, with only `path` set.</summary>
 	struct VcsMergeSource
 	{
-		/// Repository path, such as `/trunk` or `/branches/feature-x`.
+		/// SVN: repository path, such as `/trunk` or `/branches/feature-x`. Git: the branch name.
 		std::string path;
 		bool reintegrate = false;
 		/// Revisions merge tracking still has to merge from it.
@@ -228,7 +228,7 @@ namespace uam
 			Abort,
 			/// Commit the merge in progress as a whole, with `message` or the system's own merge message when empty.
 			Commit,
-			/// SVN: list what the working copy can merge from.
+			/// List what the workspace can merge from.
 			Sources,
 			/// SVN: dry run of merging `branch`, pinning the repository revision a following Merge uses.
 			Preview,
@@ -254,7 +254,7 @@ namespace uam
 		/// After an abort: tracked files that still differ from the commit before the merge. Git's abort keeps edits that
 		/// were never staged, such as a resolution in progress, so the person is told rather than told all is restored.
 		std::vector<std::string> remaining_files;
-		/// SVN Sources: the working copy's repository path and what it can merge from.
+		/// Sources: where a merge goes (SVN: the working copy's repository path, Git: the current branch) and what it can merge from.
 		std::string target;
 		std::vector<VcsMergeSource> sources;
 		/// SVN Preview: what the merge would do, one row per path with svn's action letter.

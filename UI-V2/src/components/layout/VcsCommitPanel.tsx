@@ -2,7 +2,7 @@ import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState, typ
 import { ArrowDownToLine, ArrowUpFromLine, CheckCircle2, Info, ChevronRight, Circle, ExternalLink, FileCheck2, FolderGit2, FolderOpen, GitBranch, GitCommitHorizontal, GitMerge, Globe, History, LoaderCircle, MessageSquareDiff, PanelRightClose, RotateCw, Sparkles, TriangleAlert, Undo2, Download } from 'lucide-react'
 import { useAppStore, type VcsChangedFile, type VcsCommitStatus, type VcsType } from '../../store/useAppStore'
 import type { SvnMirrorCommit, SvnMirrorState, VcsMergeSource, VcsOpenInAction, VcsResolveChoice, VcsUpdateResult } from '../../store/cpp/types'
-import { createRequestId, sendToCEF } from '../../ipc/cefBridge'
+import { createRequestId } from '../../ipc/cefBridge'
 import { Button, ConfirmDialog, Dialog, IconButton, MenuItem, MenuSelect, Notice, Presence, RowButton, SectionHeader, Tab, Tabs, Tooltip, ViewportMenu, usePresence } from '../ui'
 import { RepositoryDiffDialog } from '../shared/RepositoryDiffDialog'
 import { RecordedChatEdits } from './RecordedChatEdits'
@@ -666,10 +666,10 @@ export function VcsCommitPanel() {
       })
       return
     }
-    void sendToCEF<{ branches?: { name: string; current?: boolean; remote?: boolean }[] }>({ action: 'listChatBranches', payload: { chatId }, requestId: createRequestId('merge-branches') }).then((response) => {
+    void mergeVcsBranch(chatId, vcsType, { sources: true }).then((result) => {
       if (latestMergeRequestRef.current !== request) return
-      const branches = response.ok ? (response.data?.branches ?? []).filter((branch) => !branch.current && !branch.remote && branch.name !== currentBranch).map((branch) => branch.name) : []
-      setMerge((open) => open && open.chatId === chatId ? { ...open, loading: false, branches, error: response.ok ? '' : response.error || 'Branches could not be listed.' } : open)
+      const branches = (result.sources ?? []).map((source) => source.path).filter((branch) => branch !== currentBranch)
+      setMerge((open) => open && open.chatId === chatId ? { ...open, loading: false, branches, error: result.ok ? '' : result.error || 'Branches could not be listed.' } : open)
     })
   }
 

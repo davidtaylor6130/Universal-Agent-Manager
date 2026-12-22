@@ -177,6 +177,23 @@ UAM_TEST(GitMergeAbortNamesUnstagedEditsGitKeeps)
 	UAM_ASSERT((aborted.remaining_files == (kept ? std::vector<std::string>{"shared.txt"} : std::vector<std::string>{})));
 }
 
+UAM_TEST(GitMergeListsLocalBranchesWithoutAChatWorktree)
+{
+	if (!GitAvailableForTests()) return;
+	MergeRepo fixture;
+	// A remote-tracking branch of the same repository is not offered.
+	UAM_ASSERT(RunGitForTest(fixture.repo, "update-ref refs/remotes/origin/feature feature"));
+	uam::VcsMergeRequest request;
+	request.kind = uam::VcsMergeRequest::Kind::Sources;
+	const uam::VcsMergeResult listed = uam::VcsCommitService().RunMerge(fixture.app, fixture.chat, uam::VcsType::Git, request);
+	if (!listed.ok) throw TestFailure(listed.error);
+	UAM_ASSERT_EQ(listed.target, std::string("main"));
+	UAM_ASSERT_EQ(listed.sources.size(), std::size_t{1});
+	UAM_ASSERT_EQ(listed.sources.front().path, std::string("feature"));
+	UAM_ASSERT(listed.sources.front().blocked.empty());
+	UAM_ASSERT(uam::VcsCommitService().Merge(fixture.app, fixture.chat, uam::VcsType::Git, listed.sources.front().path).ok);
+}
+
 UAM_TEST(GitMergeRefusedWhileAgentRuns)
 {
 	if (!GitAvailableForTests()) return;
