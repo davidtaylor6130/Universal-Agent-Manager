@@ -3306,6 +3306,133 @@ UAM_TEST(AcpOrdinaryUndeliveredStartupRetryResumesTheChatConversation)
 	UAM_ASSERT(!control->read_only_at_launch);
 }
 
+namespace
+{
+	constexpr const char* kMissingConversation = "No conversation found with session ID: 6a6f0f3b-1a0b-4a9c-8a01-444444444444";
+
+	/// <summary>A Claude chat with one answered turn whose next prompt already reached the process that lost the conversation.</summary>
+	struct LostClaudeConversationFixture : UndeliveredClaudeTurnFixture
+	{
+		explicit LostClaudeConversationFixture(const TempDir& temp) : UndeliveredClaudeTurnFixture(temp, false)
+		{
+			for (const auto& [role, content] : std::initializer_list<std::pair<MessageRole, const char*>>{
+			         {MessageRole::User, "Remember the blue door."}, {MessageRole::Assistant, "I will remember the blue door."}, {MessageRole::User, "Which door?"}})
+			{
+				Message message;
+				message.role = role;
+				message.content = content;
+				ReviewChat().messages.push_back(std::move(message));
+			}
+			ReviewChat().messages.back().input_write_completed = true;
+			auto& session = Session();
+			session.goal_internal_session = false;
+			session.queued_prompt.clear();
+			session.resumed_prompt = "Which door?";
+			session.prompt_request_id = 10;
+			session.turn_first_user_message_index = session.turn_user_message_index = 2;
+		}
+
+		void Run(const std::string& shell)
+		{
+			std::string error;
+#if defined(_WIN32)
+			const std::vector<std::string> argv{"cmd.exe", "/d", "/s", "/c", shell};
+#else
+			const std::vector<std::string> argv{"/bin/sh", "-c", shell};
+#endif
+			UAM_ASSERT(PlatformServicesFactory::Instance().process_service.StartStdioProcess(Session(), app.data_root, argv, &error));
+			Session().process_execution_host_id = uam::execution_hosts::kLocalHostId;
+			Session().running = true;
+		}
+
+		void Refuse()
+		{
+			UAM_ASSERT(uam::ProcessAcpLineForTests(app, Session(), ReviewChat(), nlohmann::json{{"type", "result"}, {"subtype", "error_during_execution"}, {"is_error", true},
+			    {"session_id", "11111111-2222-4333-8444-555555555555"}, {"errors", {kMissingConversation}}}.dump()));
+		}
+
+		void AssertContinuesInANewSession()
+		{
+			const auto& session = Session();
+			const std::string launch = LastGoalProviderLaunch(session);
+			UAM_ASSERT(launch.find("--resume") == std::string::npos && launch.find(kConversation) == std::string::npos);
+			UAM_ASSERT(ReviewChat().native_session_id.empty());
+			UAM_ASSERT_EQ(session.last_error, std::string{});
+			UAM_ASSERT(session.processing);
+			UAM_ASSERT_EQ(session.turn_user_message_index, 2);
+			UAM_ASSERT_EQ(std::as_const(ReviewChat().messages).size(), std::size_t{3}); // The question is not added a second time.
+			UAM_ASSERT(session.queued_prompt.find("I will remember the blue door.") != std::string::npos);
+			UAM_ASSERT(session.queued_prompt.ends_with("Which door?"));
+			UAM_ASSERT_EQ(session.queued_prompt.find("Which door?"), session.queued_prompt.rfind("Which door?"));
+		}
+	};
+}
+
+UAM_TEST(AcpClaudeThatExitsWithoutItsConversationContinuesInANewSession)
+{
+	TempDir temp("uam-claude-conversation-missing-exit");
+	LostClaudeConversationFixture fixture(temp);
+#if defined(_WIN32)
+	fixture.Run(std::string("echo ") + kMissingConversation + " 1>&2& exit /b 1");
+#else
+	fixture.Run(std::string("echo '") + kMissingConversation + "' >&2; exit 1");
+#endif
+	fixture.WaitForLaunch();
+	fixture.AssertContinuesInANewSession();
+}
+
+UAM_TEST(AcpClaudeRefusalWithoutItsConversationContinuesOnceInANewSession)
+{
+	TempDir temp("uam-claude-conversation-missing-result");
+	LostClaudeConversationFixture fixture(temp);
+#if defined(_WIN32)
+	fixture.Run("more > NUL");
+#else
+	fixture.Run("cat >/dev/null");
+#endif
+	fixture.ReviewChat().claude_quota_continuation.id = fixture.Session().claude_quota_delivery_id = "after-the-limit";
+	fixture.ReviewChat().claude_quota_continuation.state = "continued";
+	fixture.Refuse();
+	// A continuation after a usage limit goes on as an ordinary prompt; it named the lost conversation.
+	UAM_ASSERT(fixture.Session().claude_quota_delivery_id.empty());
+	UAM_ASSERT_EQ(fixture.ReviewChat().claude_quota_continuation.state, std::string("completed"));
+	fixture.WaitForLaunch();
+	fixture.AssertContinuesInANewSession();
+
+	auto& session = fixture.Session();
+	// The new session's reply starts with the notice, and the saved reply keeps it.
+	session.session_ready = true;
+	session.queued_prompt.clear();
+	UAM_ASSERT(std::exchange(session.announce_replacement_session, false));
+	uam::acp_detail::AppendReplacementSessionEvent(session, fixture.ReviewChat());
+	UAM_ASSERT_EQ(session.turn_events.back().type, std::string("session_replaced"));
+	UAM_ASSERT(session.turn_events.back().text.find("Continuing in a new session") != std::string::npos);
+
+	// A second refusal is an ordinary failure: there is no saved conversation left to replace.
+	const int turn_serial = session.turn_serial;
+	session.prompt_request_id = 11;
+	fixture.Refuse();
+	UAM_ASSERT(!session.processing);
+	UAM_ASSERT_EQ(session.turn_serial, turn_serial);
+	UAM_ASSERT(session.last_error.find("No conversation found") != std::string::npos);
+}
+
+UAM_TEST(AcpManagedFollowupNeverReplacesItsLostConversation)
+{
+	TempDir temp("uam-managed-conversation-missing");
+	LostClaudeConversationFixture fixture(temp);
+	AgentRun run;
+	run.id = "managed-followup";
+	run.managed_continuation.emplace();
+	run.managed_continuation->current_turn_number = 2;
+	fixture.app.agent_runs.push_back(run);
+	fixture.ReviewChat().agent_run_id = run.id;
+	UAM_ASSERT(!uam::acp_detail::PrepareReplacementNativeSession(fixture.app, fixture.Session(), fixture.ReviewChat()));
+	UAM_ASSERT_EQ(fixture.ReviewChat().native_session_id, std::string(LostClaudeConversationFixture::kConversation));
+	UAM_ASSERT(fixture.ReviewChat().provider_handoff_context.empty());
+	UAM_ASSERT(fixture.Session().queued_prompt.empty());
+}
+
 UAM_TEST(AcpGoalReviewUndeliveredReconnectStaysPrivateAndReadOnly)
 {
 	TempDir temp("uam-review-reconnect-private");

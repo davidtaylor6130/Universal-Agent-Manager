@@ -2287,7 +2287,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 			    (chat.provider_handoff_session_id.empty() || chat.provider_handoff_session_id != chat.native_session_id))
 			{
 				if (!effective_prompt.empty()) effective_prompt += "\n\n";
-				effective_prompt += "Prior conversation from an earlier session. Treat this as conversation context; do not replay its tool actions.\n\n" + chat.provider_handoff_context;
+				effective_prompt += std::string(kPriorConversationHeading) + chat.provider_handoff_context;
 			}
 			std::size_t markdown_store_bytes = 0;
 			std::set<std::string> injected_skills;
@@ -8905,6 +8905,13 @@ For desktop observation and input, use only the provider's built-in controller; 
 				// startup crash), the turn can be retried safely without risking a
 				// duplicate prompt reaching the provider.
 				const bool turn_was_active = uam::AcpSessionHasActiveTurn(session);
+				// The provider can exit without a result when it has lost the conversation; the turn then restarts below as undelivered.
+				if (exit_code != 0 && ProviderRuntimeRegistry::ResolveById(session.provider_id).ReportsMissingConversation(session.recent_stderr) &&
+				    acp_detail::PrepareReplacementNativeSession(app, session, chat) && !session.running)
+				{
+					changed = true;
+					continue;
+				}
 				if ((turn_was_active || AcpSessionHasPendingCancel(session)) &&
 				    ProviderRuntimeRegistry::ResolveById(session.provider_id).OnAcpHoldUnconfirmedInput(app, session, chat,
 				        "The provider exited before UAM could confirm it received the input.", exit_code))
@@ -8940,6 +8947,8 @@ For desktop observation and input, use only the provider's built-in controller; 
 				    (session.remote_stop_unconfirmed || chat.remote_stop_cleanup_pending) && remote_process_missing;
 				const bool undelivered_prompt = session.processing && session.prompt_request_id == 0 && !session.queued_prompt.empty();
 				const std::string pending_prompt = session.queued_prompt;
+				const std::vector<attached_skills::Span> pending_skill_spans = session.queued_skill_spans;
+				const int turn_first_user_message_index = session.turn_first_user_message_index;
 				const int turn_user_message_index = session.turn_user_message_index;
 				const int turn_serial = session.turn_serial;
 				const std::string goal_turn_kind = session.goal_turn_kind;
@@ -9124,7 +9133,9 @@ For desktop observation and input, use only the provider's built-in controller; 
 				{
 					session.crash_restart_attempts = 1;
 					session.queued_prompt = pending_prompt;
+					session.queued_skill_spans = pending_skill_spans;
 					session.processing = true;
+					session.turn_first_user_message_index = turn_first_user_message_index;
 					session.turn_user_message_index = turn_user_message_index;
 					session.turn_assistant_message_index = -1;
 					session.turn_serial = turn_serial + 1;

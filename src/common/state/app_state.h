@@ -1036,6 +1036,12 @@ namespace uam
 		// The turn_serial of the last goal review: its read-only limit also covers requests arriving after it ended, until a new turn starts.
 		int goal_review_ceiling_turn_serial = -1;
 		bool goal_review_scheduled = false;
+		// The last prompt written to a resumed conversation, kept so it can go to a new session when the provider
+		// answers that the conversation no longer exists.
+		std::string resumed_prompt;
+		std::vector<attached_skills::Span> resumed_skill_spans;
+		// The next delivered prompt opens a replacement session, and its reply says so.
+		bool announce_replacement_session = false;
 		std::string goal_review_goal_id;
 		std::string goal_review_user_prompt;
 		std::string goal_review_assistant_text;
