@@ -263,7 +263,7 @@ namespace uam
 		return workspaces;
 	}
 
-	bool RefreshRepositoryRoutes(AppState& app)
+	bool RefreshRepositoryRoutes(AppState& app, bool run_anyway, std::string* held)
 	{
 		const double now = GetAppTimeSeconds();
 		const std::vector<RepositoryRouteWorkspace> current = CaptureRepositoryRouteWorkspaces(app.folders, app.settings.execution_hosts);
@@ -304,7 +304,12 @@ namespace uam
 		    now >= app.repository_route_observed_at_s && now - app.repository_route_observed_at_s <= 30.0 && RepositoryRouteSnapshotMatches(app.repository_route_workspaces, current);
 		if (fresh || app.repository_route_refresh || app.folders.size() > 512) return fresh;
 		// The inventory read is background work run from this computer; the launch check below belongs to its turn.
-		if (!AdmitBackgroundStart(app, "repository-check:start", "local", false).admitted) return fresh;
+		if (!run_anyway)
+			if (const BackgroundAdmission admission = AdmitBackgroundStart(app, "repository-check:start", "local", false); !admission.admitted)
+			{
+				if (held != nullptr) *held = "The repository check before this start is held. " + admission.message + ".";
+				return fresh;
+			}
 		const std::shared_ptr<RepositoryRouteTask> task = std::make_shared<RepositoryRouteTask>();
 		task->data_root = app.data_root;
 		task->captured = current;
@@ -333,7 +338,7 @@ namespace uam
 			app.repository_route_assignments[chat.id] = std::move(expected);
 	}
 
-	RepositoryRouteLaunchState PrepareRepositoryRouteLaunch(AppState& app, const ChatSession& chat, std::string& error)
+	RepositoryRouteLaunchState PrepareRepositoryRouteLaunch(AppState& app, const ChatSession& chat, std::string& message)
 	{
 		if (chat.routing_mode != "automatic" || chat.execution_host_id == "local") return RepositoryRouteLaunchState::Ready;
 		for (const ExecutionRoutingHostPolicy& policy : app.settings.execution_routing.hosts)
@@ -343,19 +348,26 @@ namespace uam
 					    std::ranges::any_of(app.folders, [&](const ChatFolder& folder) { return folder.id == mapping.source_folder_id && folder.directory == mapping.source_directory; }) &&
 					    std::ranges::any_of(app.folders, [&](const ChatFolder& folder) { return folder.id == mapping.destination_folder_id && folder.directory == chat.workspace_directory && folder.execution_host_id == chat.execution_host_id; }))
 						return RepositoryRouteLaunchState::Ready;
-		if (!RefreshRepositoryRoutes(app)) return RepositoryRouteLaunchState::Pending;
+		std::string held;
+		message = "Checking that the assigned checkout is still the same repository.";
+		if (!RefreshRepositoryRoutes(app, false, &held))
+		{
+			if (held.empty()) return RepositoryRouteLaunchState::Pending;
+			message = std::move(held);
+			return RepositoryRouteLaunchState::Held;
+		}
 		const double now = GetAppTimeSeconds();
 		if (!app.repository_route_assignments.contains(chat.id)) RememberRepositoryRouteAssignment(app, chat);
 		const std::unordered_map<std::string, std::vector<RepositoryRouteWorkspace>>::const_iterator assignment = app.repository_route_assignments.find(chat.id);
 		const std::vector<RepositoryRouteWorkspace> expected = assignment == app.repository_route_assignments.end()
 		    ? std::vector<RepositoryRouteWorkspace>{} : assignment->second;
 		if (expected.size() != 2 || !expected[0].repository || expected[0].repository != expected[1].repository)
-		{ error = "The assigned checkout no longer matches the source repository; review its routing mapping."; return RepositoryRouteLaunchState::Failed; }
+		{ message = "The assigned checkout no longer matches the source repository; review its routing mapping."; return RepositoryRouteLaunchState::Failed; }
 		const std::vector<RepositoryRouteWorkspace> current = CaptureRepositoryRouteWorkspaces(app.folders, app.settings.execution_hosts);
 		for (const RepositoryRouteWorkspace& workspace : expected)
 			if (std::ranges::none_of(current, [&](const RepositoryRouteWorkspace& item)
 			    { return RepositoryRouteSnapshotMatches({workspace}, {item}); }))
-			{ error = "The assigned workspace or SSH connection changed before launch."; return RepositoryRouteLaunchState::Failed; }
+			{ message = "The assigned workspace or SSH connection changed before launch."; return RepositoryRouteLaunchState::Failed; }
 		const std::string identity = nlohmann::json::array({chat.id, chat.routing_source_folder_id, chat.routing_source_directory,
 		    chat.folder_id, chat.workspace_directory, chat.execution_host_id, chat.routing_assigned_connection_identity}).dump();
 		for (const std::shared_ptr<RepositoryRouteTask>& task : app.repository_route_tasks)
@@ -368,11 +380,11 @@ namespace uam
 			{
 				// Sending again after this starts a new read instead of repeating the old answer.
 				if (now - task->completed_at_s > 2.0) continue;
-				error = "The assigned checkout could not be read; check the computer's connection and send again.";
+				message = "The assigned checkout could not be read; check the computer's connection and send again.";
 				return RepositoryRouteLaunchState::Failed;
 			}
-			if (!task->matches) { error = "The assigned repository changed before launch; review its routing mapping."; return RepositoryRouteLaunchState::Failed; }
-			if (now - task->completed_at_s <= 2.0) return RepositoryRouteLaunchState::Ready;
+			if (!task->matches) { message = "The assigned repository changed before launch; review its routing mapping."; return RepositoryRouteLaunchState::Failed; }
+			if (now - task->completed_at_s <= 2.0) { message.clear(); return RepositoryRouteLaunchState::Ready; }
 		}
 		if (std::ranges::count_if(app.repository_route_tasks, [](const std::shared_ptr<RepositoryRouteTask>& active)
 		    { return !active->finished.load(std::memory_order_acquire); }) >= 4) return RepositoryRouteLaunchState::Pending;

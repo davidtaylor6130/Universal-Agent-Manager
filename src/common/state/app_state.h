@@ -169,6 +169,8 @@ namespace uam
 		/// Host admission hold on this CLI View's launch: one plain line, and whether Run anyway is offered.
 		std::string host_admission_wait;
 		bool host_admission_run_anyway_offered = false;
+		/// That hold is for the repository check before a routed start; Run anyway starts the check, not the CLI.
+		bool repository_check_held = false;
 		bool host_admission_run_anyway = false;
 		double host_admission_retry_at_s = 0.0;
 		bool worktree_launch_pending = false;
@@ -1023,6 +1025,8 @@ namespace uam
 		// whether the user may choose Run anyway. See host_admission_integration.h.
 		std::string compute_pool_wait_message;
 		bool compute_pool_wait_run_anyway = false;
+		// That hold is for the repository check before a routed start; Run anyway starts the check, not the turn.
+		bool repository_check_held = false;
 		// The user chose Run anyway for the held turn; consumed when a turn is admitted, cleared by Stop.
 		bool host_admission_run_anyway = false;
 		std::string goal_queue_admission_revision;
@@ -1590,6 +1594,8 @@ namespace uam
 	{
 		std::string text;
 		std::vector<ExecutionRoutingSkippedHost> hosts;
+		/// The wait is for a repository check that background limits hold, which Run anyway may start.
+		bool repository_check_held = false;
 	};
 	/// How busy one computer is with UAM work, recounted on the app thread about once a second.
 	struct ExecutionHostUsage

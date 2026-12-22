@@ -2,6 +2,7 @@
 #include "common/config/compute_pools.h"
 #include "common/config/host_admission_config.h"
 #include "common/runtime/acp/acp_session_runtime.h"
+#include "common/runtime/acp/compute_pool_gate.h"
 #include "common/utils/diagnostic_log.h"
 #include "app/data_folder_settings_service.h"
 #include "app/central_instruction_file_service.h"
@@ -573,26 +574,12 @@ void UamQueryHandler::HandleSetHostAdmission(CefRefPtr<CefBrowser> browser, cons
 	uam::PushStateUpdateIfChanged(browser, m_app);
 }
 
-/// Run anyway for a chat turn or CLI View that host admission holds because its computer is full or overloaded.
+/// Run anyway for a chat turn or CLI View that waits for its computer or for the repository check before a routed start.
 /// It applies to the start held now only, and only where the hold offered it.
 void UamQueryHandler::HandleRunHeldWorkAnyway(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb)
 {
 	const std::string chat_id = payload.value("chatId", std::string());
-	bool applied = false;
-	if (uam::AcpSessionState* session = uam::FindAcpSessionForChat(m_app, chat_id); session != nullptr && session->compute_pool_wait_run_anyway)
-	{
-		session->host_admission_run_anyway = true;
-		session->reconnect_not_before_time_s = 0.0;
-		applied = true;
-	}
-	for (const std::unique_ptr<uam::CliTerminalState>& terminal : m_app.cli_terminals)
-		if (terminal && (terminal->attached_chat_id == chat_id || terminal->frontend_chat_id == chat_id) && terminal->host_admission_run_anyway_offered)
-		{
-			terminal->host_admission_run_anyway = true;
-			terminal->host_admission_retry_at_s = 0.0; // The next poll tries once more, now.
-			applied = true;
-		}
-	if (!applied)
+	if (!uam::compute_pools::RunHeldWorkAnyway(m_app, chat_id))
 	{
 		cb->Failure(409, "This chat is no longer waiting for its computer.");
 		return;

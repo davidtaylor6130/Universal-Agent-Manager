@@ -5459,6 +5459,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 			if (routing.status == ExecutionRoutingStatus::Waiting || routing.status == ExecutionRoutingStatus::Invalid)
 			{
 				session.last_error.clear();
+				if (!session.running) HoldAcpStartForRepositoryCheck(app, session, chat, RepositoryCheckHeldForRouting(app, chat.id));
 				session.lifecycle_state = "waiting_routing";
 				session.reconnect_pending = !session.running;
 				session.reconnect_not_before_time_s = GetAppTimeSeconds() + 1.0;

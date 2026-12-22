@@ -2154,6 +2154,7 @@ bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession
 		const ExecutionRoutingDecision routing = AdmitExecutionRouting(app, chat);
 		if (routing.status == ExecutionRoutingStatus::Waiting || routing.status == ExecutionRoutingStatus::Invalid)
 		{
+			if (!session.running) HoldAcpStartForRepositoryCheck(app, session, chat, RepositoryCheckHeldForRouting(app, chat.id));
 			session.lifecycle_state = "waiting_routing";
 			return false;
 		}
@@ -2175,37 +2176,32 @@ bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession
 		const host_admission::Decision decision = app.host_admission->Admit(request);
 		if (!decision.admitted)
 		{
-			// Time spent held is not time spent running, as at the turn gate: a sub-agent's run limit waits too.
-			const bool continuing = !session.compute_pool_wait_message.empty() && now - session.compute_pool_ticket_seen_s < 5.0;
-			if (const auto deadline = app.agent_run_deadline_steady_ms.find(session.managed_agent_run_id); continuing && deadline != app.agent_run_deadline_steady_ms.end())
-				deadline->second += static_cast<std::int64_t>((now - session.compute_pool_ticket_seen_s) * 1000.0);
-			session.compute_pool_wait_name = HostAdmissionLabel(app, request.host_id);
-			session.compute_pool_wait_in_use = static_cast<int>(decision.in_use);
-			session.compute_pool_wait_limit = static_cast<int>(decision.limit);
-			session.compute_pool_wait_message = decision.message;
-			session.compute_pool_wait_run_anyway = decision.run_anyway_offered;
-			session.compute_pool_ticket_seen_s = now;
+			HoldAcpStart(app, session, HostAdmissionLabel(app, request.host_id), decision.in_use, decision.limit, decision.message, decision.run_anyway_offered);
 			session.lifecycle_state = "waiting_routing";
 			session.reconnect_pending = true;
 			session.reconnect_not_before_time_s = now + 1.0;
 			return true;
 		}
-		session.compute_pool_wait_name.clear();
-		session.compute_pool_wait_message.clear();
-		session.compute_pool_wait_run_anyway = false;
 	}
 
 	if (!session.model_discovery_only && !session.running && !session.recovering_remote_turn && !session.recovering_remote_process)
 	{
 		std::string repository_error;
 		const RepositoryRouteLaunchState repository = PrepareRepositoryRouteLaunch(app, chat, repository_error);
+		const bool repository_held = repository == RepositoryRouteLaunchState::Held;
+		if (repository_held)
+			HoldAcpStartForRepositoryCheck(app, session, chat, repository_error);
+		else if (repository == RepositoryRouteLaunchState::Pending)
+			HoldAcpStart(app, session, "repository check", 0, 0, repository_error, false);
+		else
+			ClearAcpStartHold(session);
 		if (repository != RepositoryRouteLaunchState::Ready)
 		{
-			if (repository == RepositoryRouteLaunchState::Pending)
+			if (repository_held || repository == RepositoryRouteLaunchState::Pending)
 			{
 				session.lifecycle_state = "waiting_routing";
 				session.reconnect_pending = true;
-				session.reconnect_not_before_time_s = GetAppTimeSeconds() + 0.1;
+				session.reconnect_not_before_time_s = GetAppTimeSeconds() + (repository_held ? 1.0 : 0.1);
 				return true;
 			}
 			session.last_error = repository_error;
