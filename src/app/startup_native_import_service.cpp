@@ -921,7 +921,8 @@ namespace uam
 			return std::ranges::find(result.confirmed_empty_native_keys, chat_identity::NativeIdentityKeyForHistoryImport(candidate.chat)) != result.confirmed_empty_native_keys.end();
 		});
 		m_omitted_error_count += result.omitted_error_count;
-		for (const std::string& error : result.errors) AddError(error);
+		// A sub-chat's title can be its first prompt, so that failure is already logged by its session id instead.
+		for (const std::string& error : result.errors) AddError(error, !error.starts_with("Sub-chat \""));
 		if (!m_import.Pending()) FinishImport(app);
 		return result.imported_count > 0 || !result.errors.empty() || result.omitted_error_count > 0 || m_phase != "importing";
 	}

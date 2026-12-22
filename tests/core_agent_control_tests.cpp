@@ -4464,6 +4464,14 @@ UAM_TEST(HtmlViewOpenedCopyFolderRefusesLinksAndExpiresOldCopies)
 	UAM_ASSERT(!uam::html_view::PrepareOpenedCopyFolder(temp.root / "plain-file"));
 }
 
+UAM_TEST(ConsoleMessagesAreQuotedOnlyForUamsOwnInterface)
+{
+	for (const std::string own : {"uam://app/assets/index-1a2b.js", "uam://app/index.html", "file:///Applications/UAM/UI-V2/dist/assets/index.js"})
+		UAM_ASSERT(uam::cef::IsUamInterfaceScript(own));
+	for (const std::string page : {"uam://app/html-view-frame.html", "uam://app/html-view-frame.html?1#x", "about:srcdoc", "data:text/html,x", "https://example.com/a.js", ""})
+		UAM_ASSERT(!uam::cef::IsUamInterfaceScript(page));
+}
+
 UAM_TEST(UiNavigationAllowsTheFrameHostOnlyInSubframesAndNeverOpensSubframeUrls)
 {
 	using uam::cef::NavigationDecision;

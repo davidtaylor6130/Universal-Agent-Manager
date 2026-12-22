@@ -61,6 +61,7 @@
 #include "common/runtime/terminal_polling.h"
 #include "common/utils/diagnostic_log.h"
 #include "common/utils/io_utils.h"
+#include "common/utils/log_redaction.h"
 #include "common/utils/nlohmann_json_utils.h"
 #include "common/utils/string_utils.h"
 #include "common/utils/time_utils.h"
@@ -4834,6 +4835,7 @@ namespace
 		const auto fail = [&](const std::string& reason)
 		{
 			candidate.error = "Sub-chat \"" + uam::strings::SafeLine(chat.title, 120, true) + "\" was not imported: " + reason;
+			uam::diagnostics::Write("[history import] Sub-chat " + uam::strings::NonEmptyOrFallback(chat.native_session_id, chat.id) + " (" + chat.provider_id + ") was not imported: " + reason);
 			return false;
 		};
 		if (!chat.imported_read_only)
@@ -5559,7 +5561,7 @@ ChatHistorySyncService::RemoteOpenCodeDiscovery ChatHistorySyncService::Discover
 					uam::diagnostics::Write("[history import] Remote OpenCode session discovery failed (exit " +
 					                        std::to_string(polled.exit_code) + "): " +
 					                        uam::strings::TrimAndElide(uam::strings::NonEmptyOrFallback(
-					                            uam::strings::Trim(diagnostic), "no stderr; " + std::to_string(output.size()) + " output bytes"), 512));
+					                            uam::log_redaction::FailureLines(diagnostic), "no stderr; " + std::to_string(output.size()) + " output bytes"), 512));
 					result.error = "Could not list remote OpenCode sessions.";
 					return result;
 				}
@@ -6192,7 +6194,7 @@ ChatHistorySyncService::LoadRemoteOpenCodeTranscript(
 				uam::diagnostics::Write("[history import] OpenCode could not export the remote session (exit " +
 				                        std::to_string(polled.exit_code) + "): " +
 				                        uam::strings::TrimAndElide(uam::strings::NonEmptyOrFallback(
-				                            uam::strings::Trim(diagnostic), "no stderr; " + std::to_string(output.size()) + " output bytes"), 512));
+				                            uam::log_redaction::FailureLines(diagnostic), "no stderr; " + std::to_string(output.size()) + " output bytes"), 512));
 				result.error = "OpenCode could not export the remote session.";
 				return result;
 			}

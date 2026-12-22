@@ -6,6 +6,7 @@
 #include "common/provider/copilot_native_history.h"
 #include "common/provider/native_agent_history.h"
 #include "common/provider/opencode_v2_session.h"
+#include "common/utils/diagnostic_log.h"
 
 #include <thread>
 
@@ -489,6 +490,10 @@ UAM_TEST(NativeSubchatImportClaudeSubagentJournalsFollowTheirSession)
 	UAM_ASSERT(uam::io::WriteTextFile(project / kParentId / "subagents" / ("agent-" + agent + ".jsonl"), JsonLines({
 	    row("user", "c1", nullptr, "Inspect the tests", agent), row("assistant", "c2", "c1", "Child answer", agent)})));
 	const std::string child_id = uam::native_agents::BuildHistoryId("claude-cli", kParentId, agent, "local");
+	const fs::path log = fixture.temp.root / "uam.log";
+	std::string error;
+	UAM_ASSERT(uam::diagnostics::StartFileLog(log, error, 0));
+	struct StopLog { ~StopLog() { uam::diagnostics::StopFileLog(); } } stop_log;
 
 	uam::StartupNativeImportService service([](const uam::StartupNativeImportScanRequest&, std::stop_token stop)
 	{
@@ -496,13 +501,17 @@ UAM_TEST(NativeSubchatImportClaudeSubagentJournalsFollowTheirSession)
 	});
 	const auto ready = fixture.Scan(service);
 	UAM_ASSERT_EQ(ready.total_count, std::size_t{1});
-	std::string error;
 	UAM_ASSERT(service.Decide(fixture.app, ready.generation, {}, {}, &error, {}, true));
 	fixture.Wait(service);
 	// The journal that no longer exists is reported by name; the parent and the readable child still import.
 	const auto errors = service.Snapshot().errors;
 	UAM_ASSERT_EQ(errors.size(), std::size_t{1});
 	UAM_ASSERT(errors.front().find("Cleaned up journal") != std::string::npos);
+	// A title can be the first prompt, so the log names the sub-chat by its id.
+	uam::diagnostics::FlushFileLog();
+	const std::string logged = uam::io::ReadTextFile(log);
+	UAM_ASSERT(logged.find("Sub-chat " + uam::native_agents::BuildHistoryId("claude-cli", kParentId, missing_agent, "local") + " (claude-cli) was not imported") != std::string::npos);
+	UAM_ASSERT(logged.find("Cleaned up journal") == std::string::npos);
 	UAM_ASSERT_EQ(fixture.app.chats.size(), std::size_t{2});
 	fixture.AssertLinked(child_id, kParentId);
 	const auto child = ChatRepository::LoadLocalChat(fixture.app.data_root, child_id, true);
