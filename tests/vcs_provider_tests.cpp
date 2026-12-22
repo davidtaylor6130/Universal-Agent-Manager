@@ -303,6 +303,22 @@ UAM_TEST(OpenInRevealRefusedForSshChat)
 	UAM_ASSERT(reply.error.empty());
 	UAM_ASSERT_EQ(reply.actions.size(), std::size_t{1});
 	UAM_ASSERT_EQ(reply.actions[0].id, std::string("reveal"));
+UAM_TEST(OpenInAzureSshRemoteMapsToItsWebPage)
+{
+	for (const char* address : {"git@ssh.dev.azure.com:v3/org/My%20Project/repo", "ssh://git@ssh.dev.azure.com/v3/org/My%20Project/repo", "ssh://git@SSH.dev.azure.com:22/v3/org/My%20Project/repo/", "org@vs-ssh.visualstudio.com:v3/org/My%20Project/repo"})
+		UAM_ASSERT_EQ(BrowserUrlOf(OpenInFor(uam::VcsType::Git, address)), std::string("https://dev.azure.com/org/My%20Project/_git/repo"));
+	for (const char* address : {"git@ssh.dev.azure.com:org/project/repo", "git@ssh.dev.azure.com:v3/org/repo", "git@ssh.dev.azure.com:v3/org/project/repo/extra"})
+		UAM_ASSERT_EQ(BrowserUrlOf(OpenInFor(uam::VcsType::Git, address)), std::string("<none>"));
+}
+
+UAM_TEST(OpenInOffersNoWebPageForAnSshAlias)
+{
+	for (const char* address : {"git@github.com-work:owner/repo.git", "ssh://git@github.com-work/owner/repo.git", "git@10.0.0.5:team/repo.git", "git@example.com.:team/repo.git"})
+		UAM_ASSERT_EQ(BrowserUrlOf(OpenInFor(uam::VcsType::Git, address)), std::string("<none>"));
+	// An http address names the web host itself, so it is kept.
+	UAM_ASSERT_EQ(BrowserUrlOf(OpenInFor(uam::VcsType::Git, "http://10.0.0.5/team/repo.git")), std::string("http://10.0.0.5/team/repo"));
+}
+
 	UAM_ASSERT(!reply.actions[0].disabled_reason.empty());
 	app.settings.git_enabled = false;
 	UAM_ASSERT(uam::VcsCommitService().OpenIn(app, chat, uam::VcsType::Git).error.find("disabled") != std::string::npos);
