@@ -436,8 +436,9 @@ void RecordRemoteBuiltInTurnAgentPolicy(const AcpSessionState& session, ChatSess
 bool SavedImageRetrySourceMatches(const AppState& app, const AcpSessionState& session, const ChatSession& chat, const SavedImageRetryPermission& permission);
 void RevokeSavedImageRetry(AcpSessionState& session);
 // Only send admission opts into defer_until_saved; other callers launch and report errors synchronously.
+// relaunching_review keeps the session's goal review private and read-only when an exit already settled its turn.
 bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession& chat, std::string* error_out = nullptr, const SavedImageRetryPermission* starting_saved_retry = nullptr,
-    bool defer_until_saved = false);
+    bool defer_until_saved = false, bool relaunching_review = false);
 /// <summary>Apply the same captured instructions and current MCP authority to initial and replacement setup.</summary>
 bool DecorateAcpSessionSetupRequest(AppState& app, AcpSessionState& session, std::string_view method,
     const std::string& cwd, nlohmann::json& request);
