@@ -3,13 +3,16 @@
 #include "common/provider/provider_ids.h"
 #include "common/provider/provider_profile_constants.h"
 #include "common/provider/runtime/provider_build_config.h"
+#include "common/utils/log_redaction.h"
 #include "common/utils/nlohmann_json_utils.h"
 #include "common/utils/string_utils.h"
 #include "common/utils/time_utils.h"
 #include "common/utils/diagnostic_log.h"
 
+#include <algorithm>
 #include <sstream>
 #include <string>
+#include <string_view>
 
 namespace uam::acp_detail
 {
@@ -132,6 +135,21 @@ nlohmann::json JsonRpcIdOrNull(const nlohmann::json& message)
 	return uam::nlohmann_json::ValueOrNull(uam::nlohmann_json::FindField(message, "id"));
 }
 
+namespace
+{
+	// An entry's text as the log file keeps it; the entry itself stays complete in memory for the chat's own error details.
+	std::string AcpDiagnosticLogText(std::string_view text)
+	{
+		constexpr std::string_view output_label = "stderr_tail=";
+		std::size_t output = text.find(output_label);
+		if (output == std::string_view::npos) return uam::log_redaction::Text(text);
+		output += output_label.size();
+		const std::size_t end = std::min(text.find("\npending_requests=", output), text.size());
+		return uam::log_redaction::Text(text.substr(0, output)) + uam::log_redaction::FailureLines(text.substr(output, end - output)) +
+		       uam::log_redaction::Text(text.substr(end));
+	}
+}
+
 std::string FormatAcpDiagnosticLogLine(const AcpSessionState& session, const AcpDiagnosticEntryState& entry)
 {
 	std::ostringstream out;
@@ -148,8 +166,10 @@ std::string FormatAcpDiagnosticLogLine(const AcpSessionState& session, const Acp
 	{
 		out << " code=" << entry.code;
 	}
-	AppendQuotedAcpLogField(out, "message", entry.message);
-	AppendQuotedAcpLogField(out, "detail", entry.detail);
+	// Redacted before each field is quoted and cut to its limit, which would split a payload the log writer looks for.
+	// A permission reviewer writes its reason about the request itself, so only its size is kept.
+	AppendQuotedAcpLogField(out, "message", entry.event == "permission_review" && !entry.message.empty() ? std::to_string(entry.message.size()) + " bytes" : AcpDiagnosticLogText(entry.message));
+	AppendQuotedAcpLogField(out, "detail", AcpDiagnosticLogText(entry.detail));
 	AppendAcpLogField(out, "t", entry.time);
 	return out.str();
 }

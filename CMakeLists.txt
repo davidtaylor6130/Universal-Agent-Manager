@@ -701,6 +701,7 @@ add_library(uam_core_objects OBJECT
   src/app/secret_request_service.cpp
   src/app/automation_api_service.cpp
   src/common/utils/diagnostic_log.cpp
+  src/common/utils/log_redaction.cpp
   src/common/secrets/secret_redactor.cpp
   src/app/chat_domain_service.cpp
   src/app/chat_lifecycle_service.cpp
