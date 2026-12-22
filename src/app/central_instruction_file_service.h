@@ -83,21 +83,25 @@ namespace uam::central_instruction_files
 		TextFile result;
 		result.path = path;
 		if (!Authorized(configuration, path)) { result.status = 403; result.error = "Save this instruction path in Shared setup before editing it."; return result; }
-		result.error = "The instruction file is missing, unreadable or contains a symbolic link.";
 		const std::filesystem::path requested = paths::PathFromUtf8(path);
-		if (!provider_setup::NoSymlinks(requested)) return result;
+		const auto refuse = [&](const std::error_code& read_error = {})
+		{
+			result.error = provider_setup::PathProblem(requested, provider_setup::kSharedInstructionFile, {}, false, read_error);
+			result.content.clear();
+			return result;
+		};
+		if (!provider_setup::NoSymlinks(requested)) return refuse();
 		std::error_code ec;
 		result.resolved = std::filesystem::canonical(requested, ec);
-		if (ec || !provider_setup::NoSymlinks(result.resolved)) return result;
+		if (ec || !provider_setup::NoSymlinks(result.resolved)) return refuse(ec);
 #if defined(_WIN32)
 		std::filesystem::path native;
 		if (!io::NativeFilePath(result.resolved, native, result.error)) return result;
 		HANDLE handle = CreateFileW(native.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-		if (handle == INVALID_HANDLE_VALUE) return result;
+		if (handle == INVALID_HANDLE_VALUE) return refuse(std::error_code(static_cast<int>(GetLastError()), std::system_category()));
 		BY_HANDLE_FILE_INFORMATION before{};
 		bool ok = GetFileType(handle) == FILE_TYPE_DISK && GetFileInformationByHandle(handle, &before) &&
 		    (before.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) == 0 && before.nFileSizeHigh == 0 && before.nFileSizeLow <= provider_setup::kMaxFileBytes;
-		if (before.nFileSizeHigh != 0 || before.nFileSizeLow > provider_setup::kMaxFileBytes) result.error = "Instruction files are limited to 2 MiB.";
 		if (ok)
 		{
 			result.content.resize(before.nFileSizeLow);
@@ -110,10 +114,9 @@ namespace uam::central_instruction_files
 		CloseHandle(handle);
 #else
 		const int descriptor = detail::Open(result.resolved);
-		if (descriptor < 0) return result;
+		if (descriptor < 0) return refuse(std::error_code(errno, std::generic_category()));
 		struct stat before{};
 		bool ok = fstat(descriptor, &before) == 0 && S_ISREG(before.st_mode) && before.st_size >= 0 && static_cast<std::uintmax_t>(before.st_size) <= provider_setup::kMaxFileBytes;
-		if (before.st_size > 0 && static_cast<std::uintmax_t>(before.st_size) > provider_setup::kMaxFileBytes) result.error = "Instruction files are limited to 2 MiB.";
 		if (ok)
 		{
 			result.content.resize(static_cast<std::size_t>(before.st_size));
@@ -131,7 +134,7 @@ namespace uam::central_instruction_files
 		}
 		close(descriptor);
 #endif
-		if (!ok || !provider_setup::NoSymlinks(requested)) { result.content.clear(); return result; }
+		if (!ok || !provider_setup::NoSymlinks(requested)) return refuse();
 		if (!ValidateText(result.content, result.error)) { result.content.clear(); return result; }
 		result.ok = true;
 		result.error.clear();
