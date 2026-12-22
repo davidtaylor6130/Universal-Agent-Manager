@@ -492,7 +492,7 @@ namespace uam
 				if (made_progress != nullptr && consumed) *made_progress = true;
 				// A pass that consumed nothing (ownership latch, unfinished native frame) never will: reporting its
 				// buffered lines as more output made every drain-until-done loop spin forever.
-				more = more || (consumed && session->stdout_buffer.find('\n') != std::string::npos);
+				more = more || (consumed && FindBufferedAcpNewline(*session) != std::string::npos);
 			}
 			return more;
 		}
@@ -8358,7 +8358,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 				{
 					(void)acp_detail::ProcessBufferedAcpStdoutAfterStop(app, *stopped, *chat, browser, 256);
 					// More buffered lines: this stop is not settled yet, so the next poll continues here.
-					if (stopped->stdout_buffer.find('\n') != std::string::npos) return false;
+					if (FindBufferedAcpNewline(*stopped) != std::string::npos) return false;
 				}
 				if (task.observe_exit && task.result != nullptr && (task.result->exit_confirmed || task.exit_abandoned))
 					(void)acp_detail::SettleClaudeBackgroundTasks(*stopped, chat, uam::acp_statuses::kCancelled);

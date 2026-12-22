@@ -3426,3 +3426,43 @@ UAM_TEST(ClaudeQuotaAbsentRuntimeClaimRetainsExactSmallModelGoal)
 	}
 #endif
 }
+
+UAM_TEST(ClaudeStdoutLineArrivingInPiecesIsSearchedOnceAndReadOnce)
+{
+#if UAM_ENABLE_RUNTIME_CLAUDE_CLI
+	ClaudeAllowanceFixture fixture;
+	fixture.session.running = true;
+	const auto event = [](double used)
+	{
+		return nlohmann::json{{"type", "rate_limit_event"}, {"session_id", "allowance-native"}, {"padding", std::string(64U * 1024U, 'x')},
+		    {"rate_limit_info", {{"status", "allowed"}, {"rateLimitType", "five_hour"}, {"utilization", used}}}}.dump() + "\n";
+	};
+	const uam::AcpRateLimitsState& limits = fixture.session.provider_usage.rate_limits;
+	const auto read = [&] { return uam::acp_detail::ProcessBufferedAcpStdoutForTests(fixture.app, fixture.session, fixture.chat, nullptr, 256); };
+	const std::string first = event(0.29);
+	for (std::size_t at = 0; at < first.size(); at += 8192)
+	{
+		uam::acp_detail::AppendAcpStdoutChunk(fixture.session, first.substr(at, 8192));
+		(void)read();
+		// Bytes without a newline are never searched again.
+		if (at + 8192 < first.size()) UAM_ASSERT_EQ(fixture.session.stdout_searched_bytes, fixture.session.stdout_buffer.size());
+	}
+	UAM_ASSERT_EQ(limits.primary.used_percent, 29);
+	UAM_ASSERT(fixture.session.stdout_buffer.empty() && fixture.session.stdout_searched_bytes == 0);
+	// Two lines in one piece, the second unfinished: the search starts again at the front of what is left.
+	const std::string second = event(0.42), third = event(0.57);
+	uam::acp_detail::AppendAcpStdoutChunk(fixture.session, second + third.substr(0, 20));
+	(void)read();
+	UAM_ASSERT_EQ(limits.primary.used_percent, 42);
+	uam::acp_detail::AppendAcpStdoutChunk(fixture.session, third.substr(20));
+	(void)read();
+	UAM_ASSERT_EQ(limits.primary.used_percent, 57);
+	// A stop that discards the buffer also discards how far it was searched.
+	uam::acp_detail::AppendAcpStdoutChunk(fixture.session, third.substr(0, 9000));
+	(void)read();
+	fixture.session.stdout_buffer.clear();
+	uam::acp_detail::AppendAcpStdoutChunk(fixture.session, event(0.6));
+	(void)read();
+	UAM_ASSERT_EQ(limits.primary.used_percent, 60);
+#endif
+}

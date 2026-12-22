@@ -1075,6 +1075,8 @@ namespace uam
 		// Background save that must make this acknowledgement's delivered cursors durable before it is sent.
 		std::shared_ptr<RemoteOutputAckSaveTicket> remote_output_ack_save;
 		std::string remote_output_ack_save_line;
+		/// Leading bytes of stdout_buffer already known to hold no newline, so a very long line is not searched again on every read.
+		std::size_t stdout_searched_bytes = 0;
 		std::uintmax_t pending_remote_stdout_cursor = 0;
 		std::uintmax_t pending_remote_stderr_cursor = 0;
 		std::uintmax_t remote_consumed_stderr_cursor = 0;
