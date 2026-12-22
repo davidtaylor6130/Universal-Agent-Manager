@@ -357,6 +357,16 @@ bool WordMatchesAnyCaseInsensitive(std::string_view text, std::initializer_list<
 bool AcpSessionCanSendQueuedPrompt(const AcpSessionState& session);
 std::string AppApprovalModeId(std::string_view mode_id);
 std::string ProviderApprovalModeId(const AcpSessionState& session, const std::string& mode_id);
+/// <summary>Records the mode the agent says it is in.</summary>
+void SetReportedAcpMode(AcpSessionState& session, const std::string& provider_mode_id);
+/// <summary>The mode id to send for `mode_id`. Both fields empty means the agent keeps its current mode; `error` is one
+/// plain sentence when the turn or change must not go ahead.</summary>
+struct AcpModeTarget
+{
+	std::string provider_mode_id;
+	std::string error;
+};
+AcpModeTarget ResolveAcpModeTarget(const AcpSessionState& session, const std::string& mode_id);
 
 // Launch argv + request id helpers
 std::vector<std::string> BuildAcpLaunchArgv(const ProviderProfile& provider, const ChatSession& chat);
@@ -447,7 +457,7 @@ bool SendSessionSetupIfReady(AppState& app, AcpSessionState& session, ChatSessio
 bool RestoreRemoteUamControlAfterReattach(AppState& app, AcpSessionState& session, ChatSession& chat,
     const ExecutionHost& execution_host);
 bool RetrySessionNewAfterInvalidLoad(AppState& app, AcpSessionState& session, ChatSession& chat, const AcpResponseFailureDetails& details);
-bool SendStartupModeIfNeeded(AcpSessionState& session, const ChatSession& chat);
+bool SendStartupModeIfNeeded(AcpSessionState& session, ChatSession& chat);
 bool SendStartupModelIfNeeded(AcpSessionState& session, ChatSession& chat);
 /// <summary>Only a definite pre-delivery transport failure may retain transport reconnect/FIFO policy.</summary>
 enum class AcpPromptFailurePurpose

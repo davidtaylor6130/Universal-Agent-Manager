@@ -15567,6 +15567,219 @@ UAM_TEST(AcpModeChangeFailuresRestorePersistedAndRuntimeMode)
 	UAM_ASSERT_EQ(app.chats.front().approval_mode, std::string("default"));
 }
 
+#if UAM_ENABLE_RUNTIME_CUSTOM_ACP
+namespace
+{
+	/// A ready Custom ACP session whose requests are echoed back, so a test can read exactly what UAM sent.
+	struct CustomAcpModeFixture
+	{
+		TempDir temp{"uam-custom-acp-modes"};
+		uam::AppState app;
+		IPlatformProcessService& process = PlatformServicesFactory::Instance().process_service;
+		uam::AcpSessionState* session = nullptr;
+
+		CustomAcpModeFixture(const nlohmann::json& modes, const std::string& approval_mode, const std::string& tier)
+		{
+			app.data_root = temp.root;
+			app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+			app.settings.central_provider_configuration.enabled = false;
+			ChatSession chat;
+			chat.id = "custom-acp-modes";
+			chat.provider_id = "custom-acp";
+			chat.custom_acp_agent_id = "agent-1";
+			chat.workspace_directory = temp.root.string();
+			chat.approval_mode = approval_mode;
+			chat.command_safety_tier = tier;
+			app.chats.push_back(std::move(chat));
+			auto owned = std::make_unique<uam::AcpSessionState>();
+			owned->chat_id = Chat().id;
+			owned->provider_id = "custom-acp";
+			owned->protocol_kind = "custom-acp";
+			owned->session_id = "session-1";
+			owned->running = owned->initialized = owned->session_ready = true;
+			session = owned.get();
+			uam::acp_detail::UpdateAcpModesFromJson(*session, modes);
+			std::string error;
+			UAM_ASSERT(process.StartStdioProcess(*session, temp.root, uam_test::StdioCatArgv(), &error));
+			session->process_execution_host_id = Chat().execution_host_id;
+			session->last_process_id = uam::acp_detail::AcpProcessHandleLabel(*session);
+			app.acp_sessions.push_back(std::move(owned));
+		}
+		~CustomAcpModeFixture()
+		{
+			process.StopStdioProcess(*session, true);
+			process.CloseStdioProcessHandles(*session);
+		}
+		ChatSession& Chat() { return app.chats.front(); }
+		void Acknowledge(const nlohmann::json& request)
+		{
+			UAM_ASSERT(uam::ProcessAcpLineForTests(app, *session, Chat(), nlohmann::json({{"jsonrpc", "2.0"}, {"id", request["id"]}, {"result", nlohmann::json::object()}}).dump()));
+		}
+		/// Sends one prompt; returns the mode UAM asked for first, or empty when it asked for none.
+		std::string SendAndReadMode()
+		{
+			std::string error;
+			UAM_ASSERT(uam::SendAcpPrompt(app, Chat().id, "Work on it.", {}, {}, false, &error));
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+			while (session->processing && session->mode_change_request_id == 0 && session->prompt_request_id == 0 && std::chrono::steady_clock::now() < deadline)
+			{
+				uam::FlushPendingChatSaves(app);
+				(void)uam::acp_detail::SendQueuedPromptIfReady(app, *session, Chat());
+				std::this_thread::yield();
+			}
+			if (session->mode_change_request_id == 0) return {};
+			const std::optional<nlohmann::json> request = ReadWiredAcpRequest(process, *session, "session/set_mode");
+			UAM_ASSERT(request.has_value());
+			if (!request) return {};
+			Acknowledge(*request);
+			AwaitPromptAdmission(app, *session, Chat());
+			return (*request)["params"].value("modeId", "");
+		}
+		/// Changes the mode while the agent is idle; returns the mode UAM asked for, or empty when it asked for none.
+		std::string ChangeLive(const std::string& mode)
+		{
+			std::string error;
+			UAM_ASSERT(uam::SetAcpSessionMode(app, Chat().id, mode, &error));
+			if (session->mode_change_request_id == 0) return {};
+			const std::optional<nlohmann::json> request = ReadWiredAcpRequest(process, *session, "session/set_mode");
+			UAM_ASSERT(request.has_value());
+			if (!request) return {};
+			Acknowledge(*request);
+			return (*request)["params"].value("modeId", "");
+		}
+	};
+
+	nlohmann::json AgentModes(const std::string& current, const std::vector<std::string>& ids)
+	{
+		nlohmann::json available = nlohmann::json::array();
+		for (const std::string& id : ids) available.push_back({{"id", id}, {"name", id}});
+		return {{"currentModeId", current}, {"availableModes", available}};
+	}
+}
+
+UAM_TEST(CustomAcpAgentWithoutModesIsNeverAskedForOne)
+{
+	for (const std::string& tier : {"medium", "acceptEdits"})
+	{
+		CustomAcpModeFixture fixture(nlohmann::json::object(), "default", tier);
+		UAM_ASSERT_EQ(fixture.SendAndReadMode(), std::string());
+		UAM_ASSERT(fixture.session->prompt_request_id != 0);
+		UAM_ASSERT_EQ(fixture.session->last_error, std::string());
+		UAM_ASSERT(ReadWiredAcpRequest(fixture.process, *fixture.session, "session/prompt").has_value());
+	}
+}
+
+UAM_TEST(CustomAcpAgentWithoutPlanModeRefusesAPlanTurnPlainly)
+{
+	for (const nlohmann::json& modes : {nlohmann::json::object(), AgentModes("ask", {"ask", "code"})})
+	{
+		CustomAcpModeFixture fixture(modes, "plan", "medium");
+		UAM_ASSERT_EQ(fixture.SendAndReadMode(), std::string());
+		UAM_ASSERT_EQ(fixture.session->prompt_request_id, 0);
+		UAM_ASSERT(!fixture.session->processing);
+		UAM_ASSERT_EQ(fixture.session->last_error, std::string(uam::kAgentHasNoPlanMode));
+		// The typed message stays in the chat, marked as not sent.
+		UAM_ASSERT_EQ(fixture.Chat().messages.front().content, std::string("Work on it."));
+		UAM_ASSERT(fixture.Chat().messages.front().acp_prompt_not_sent);
+		AwaitChatSave(fixture.app, fixture.Chat());
+		// Leaving Plan makes the same session usable.
+		fixture.Chat().approval_mode = "default";
+		UAM_ASSERT_EQ(fixture.SendAndReadMode(), std::string());
+		UAM_ASSERT(fixture.session->prompt_request_id != 0);
+	}
+}
+
+UAM_TEST(CustomAcpModeRequestsUseTheAgentsOwnModeIds)
+{
+	const std::string plan_id = uam::approval_modes::kAcpPlanMode;
+	CustomAcpModeFixture fixture(AgentModes("code", {"ask", "code", plan_id}), "plan", "medium");
+	UAM_ASSERT_EQ(fixture.SendAndReadMode(), plan_id);
+	UAM_ASSERT(fixture.session->prompt_request_id != 0);
+	UAM_ASSERT_EQ(fixture.session->current_mode_id, std::string("plan"));
+
+	CustomAcpModeFixture edits(AgentModes("default", {"default", "auto_edit"}), "default", "acceptEdits");
+	UAM_ASSERT_EQ(edits.SendAndReadMode(), std::string("auto_edit"));
+}
+
+UAM_TEST(CustomAcpLiveModeChangeUsesOnlyListedModesAndReturnsToTheAgentsOwn)
+{
+	CustomAcpModeFixture fixture(AgentModes("code", {"ask", "code", "plan"}), "default", "medium");
+	UAM_ASSERT_EQ(fixture.ChangeLive("default"), std::string()); // It keeps working in its own mode.
+	UAM_ASSERT_EQ(fixture.ChangeLive("acceptEdits"), std::string());
+	UAM_ASSERT_EQ(fixture.session->current_mode_id, std::string("code"));
+	for (int repeat = 0; repeat < 2; ++repeat)
+	{
+		UAM_ASSERT_EQ(fixture.ChangeLive("plan"), std::string("plan"));
+		UAM_ASSERT_EQ(fixture.ChangeLive("default"), std::string("code"));
+	}
+
+	// "auto" is this agent's normal mode: it is left alone, and leaving Plan returns to it, not to the wider mode.
+	CustomAcpModeFixture automatic(AgentModes("auto", {"auto", "plan", "full-access"}), "default", "medium");
+	UAM_ASSERT_EQ(automatic.ChangeLive("default"), std::string());
+	UAM_ASSERT_EQ(automatic.ChangeLive("plan"), std::string("plan"));
+	UAM_ASSERT_EQ(automatic.ChangeLive("default"), std::string("auto"));
+
+	// Reopened while in Plan: another listed mode could allow more than the chat does, so none is guessed.
+	CustomAcpModeFixture reopened(AgentModes("plan", {"plan", "bypassPermissions"}), "default", "medium");
+	UAM_ASSERT_EQ(reopened.SendAndReadMode(), std::string());
+	UAM_ASSERT(reopened.session->prompt_request_id != 0);
+
+	CustomAcpModeFixture no_plan(AgentModes("ask", {"ask", "code"}), "default", "medium");
+	std::string error;
+	UAM_ASSERT(!uam::SetAcpSessionMode(no_plan.app, no_plan.Chat().id, "plan", &error));
+	UAM_ASSERT_EQ(error, std::string(uam::kAgentHasNoPlanMode));
+	UAM_ASSERT_EQ(no_plan.session->mode_change_request_id, 0);
+	UAM_ASSERT_EQ(no_plan.session->current_mode_id, std::string("ask"));
+}
+
+UAM_TEST(CustomAcpAgentInAWiderModeThanTheChatIsMovedOrRefused)
+{
+	for (const std::string& wide : {"yolo", uam::approval_modes::kAcpAutopilotMode, "acceptEdits"})
+	{
+		CustomAcpModeFixture listed(AgentModes(wide, {"default", wide}), "default", "medium");
+		UAM_ASSERT_EQ(listed.SendAndReadMode(), std::string("default"));
+
+		CustomAcpModeFixture stuck(AgentModes(wide, {"ask", "code", wide}), "default", "medium");
+		UAM_ASSERT_EQ(stuck.SendAndReadMode(), std::string());
+		UAM_ASSERT_EQ(stuck.session->prompt_request_id, 0);
+		UAM_ASSERT_EQ(stuck.session->last_error, std::string(wide == "acceptEdits" ? uam::kAgentStaysInAcceptEdits : uam::kAgentStaysInAutopilot));
+		UAM_ASSERT(stuck.Chat().messages.front().acp_prompt_not_sent);
+	}
+}
+
+UAM_TEST(CustomAcpGoalStopsBeforeAReviewTheAgentCannotRunInPlan)
+{
+	CustomAcpModeFixture fixture(AgentModes("ask", {"ask", "code"}), "default", "medium");
+	std::string goal_id;
+	UAM_ASSERT(uam::GoalService::CreateGoal(fixture.app, fixture.Chat().id, "Finish the work.", 0, &goal_id));
+	UAM_ASSERT(uam::GoalService::SetActiveGoal(fixture.app, fixture.Chat().id, goal_id));
+	fixture.Chat().messages.push_back(Message{MessageRole::User, "Start."});
+	fixture.Chat().messages.push_back(Message{MessageRole::Assistant, "Did one step."});
+	fixture.session->turn_user_message_index = 0;
+	fixture.session->turn_assistant_message_index = 1;
+	uam::acp_detail::ScheduleGoalReviewAfterSuccessfulTurn(fixture.app, *fixture.session, fixture.Chat(), nullptr);
+	const Goal* goal = uam::GoalService::FindGoalById(fixture.app, fixture.Chat().id, goal_id);
+	UAM_ASSERT(goal != nullptr);
+	UAM_ASSERT_EQ(goal->status, GoalStatus::Blocked);
+	UAM_ASSERT(goal->last_blocker.find("no Plan mode") != std::string::npos);
+	UAM_ASSERT(!fixture.session->goal_review_scheduled);
+	UAM_ASSERT(!fixture.session->processing);
+}
+
+UAM_TEST(CustomAcpRejectedReturnToTheAgentsModeRestoresTheChat)
+{
+	CustomAcpModeFixture fixture(AgentModes("code", {"code", "plan"}), "plan", "medium");
+	UAM_ASSERT_EQ(fixture.ChangeLive("plan"), std::string("plan"));
+	fixture.Chat().approval_mode = "default";
+	std::string error;
+	UAM_ASSERT(uam::SetAcpSessionMode(fixture.app, fixture.Chat().id, "default", &error, std::string("plan")));
+	UAM_ASSERT(uam::ProcessAcpLineForTests(fixture.app, *fixture.session, fixture.Chat(),
+	    "{\"jsonrpc\":\"2.0\",\"id\":" + std::to_string(fixture.session->mode_change_request_id) + ",\"error\":{\"code\":-32602,\"message\":\"No\"}}"));
+	UAM_ASSERT_EQ(fixture.session->current_mode_id, std::string("plan"));
+	UAM_ASSERT_EQ(fixture.Chat().approval_mode, std::string("plan"));
+}
+#endif
+
 UAM_TEST(AcpQueuedPromptWaitsForModeChangeAcknowledgement)
 {
 	TempDir temp("uam-acp-mode-change-queued-prompt");

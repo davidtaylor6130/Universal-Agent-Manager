@@ -22,6 +22,7 @@ class CustomAcpProviderRuntime final : public IProviderRuntime
 	const char* AcpProtocolKind() const override;
 	const char* GetAcpDisplayName() const override { return "Custom ACP agent"; }
 	bool IsGenericAcpSession() const override { return true; }
+	bool AcpUsesOnlyAdvertisedModes() const override { return true; }
 	bool SupportsInteractivePromptTracking() const override { return false; }
 	bool RecentOutputIndicatesInputPrompt(std::string_view) const override { return false; }
 	std::string InteractiveConfigurationError(const ProviderProfile& profile, const AppSettings& settings) const override;

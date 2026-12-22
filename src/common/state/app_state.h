@@ -1175,6 +1175,8 @@ namespace uam
 		std::vector<AcpCommandState> available_commands;
 		std::vector<AcpModeState> available_modes;
 		std::string current_mode_id;
+		/// The agent's own id for the last mode it reported other than Plan, Accept Edits and autopilot, so leaving those returns to it.
+		std::string agent_own_mode_id;
 		std::string mode_change_previous_id;
 		std::optional<std::string> mode_change_previous_chat_id;
 		std::optional<std::string> mode_change_previous_command_safety_tier;
