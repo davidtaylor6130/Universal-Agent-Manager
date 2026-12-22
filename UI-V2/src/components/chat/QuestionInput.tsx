@@ -1,5 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type MutableRefObject, type ReactNode } from 'react'
 import { Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, MessageSquare } from 'lucide-react'
+import { isCompanionContext } from '../../ipc/cefBridge'
 import { Button, IconButton, usePresence, FieldError } from '../ui'
 import type { AcpPendingUserInput, AcpUserInputAnswers } from '../../store/useAppStore'
 import type { AcpSvnPublishCard } from '../../store/cpp/types'
@@ -75,6 +76,8 @@ const choiceInputs = (root: Element) => Array.from(root.querySelectorAll<HTMLInp
 const svnCardFor = (input: AcpPendingUserInput, question?: Question) =>
     question?.id === 'uamTool' && input.svnPublish && input.svnPublish.commits.length > 0 ? input.svnPublish : undefined
 const ALLOW = 'Allow'
+/** The phone can deny an agent's Computer Use request but not allow it; UAM refuses that answer, so the card says so up front. */
+const COMPUTER_USE_ON_COMPUTER = 'Computer Use can only be allowed on the computer. Open this chat there to allow it.'
 
 function QuestionRequest({ input, onResolve, sessionId: _sessionId, autoOpen = true, variant = 'float', submitRef, onSubmitStateChange, onAnswered, memory, ...wait }: Props)
 {
@@ -221,6 +224,7 @@ function QuestionPanel({ input, drafts, step, onDraft, busy, error, svnCard, svn
     const id = useId()
     const question = input.questions[step]
     const draft = drafts[question?.id] ?? { choice: null, text: '' }
+    const computerUseOnPhone = question?.id === 'computerUse' && input.requestId.startsWith('uam-control:') && isCompanionContext()
     const choose = (choice: Draft['choice']) => {
         if (question.isMultiple && choice !== null)
         {
@@ -289,11 +293,12 @@ function QuestionPanel({ input, drafts, step, onDraft, busy, error, svnCard, svn
                 return <legend ref={headingRef} tabIndex={-1} className={text.includes('\n') ? 'qr-question-lines' : undefined}>{text}</legend>
             })()}
             {question.isMultiple && question.options.length > 0 && <p className="qr-multiple-hint">Select one or more.</p>}
+            {computerUseOnPhone && <p id={`${id}-on-computer`} className="qr-multiple-hint">{COMPUTER_USE_ON_COMPUTER}</p>}
             {question.options.length > 0 && <div className="qr-options">
-                {question.options.map((option, index) => { const locked = svnLocked && option.label === ALLOW; return <label className="qr-option" key={`${index}-${option.label}`}
+                {question.options.map((option, index) => { const locked = svnLocked && option.label === ALLOW, onComputer = computerUseOnPhone && option.label === ALLOW; return <label className="qr-option" key={`${index}-${option.label}`}
                     title={locked ? 'Open every commit to enable Allow.' : undefined}>
-                    <input type={question.isMultiple ? 'checkbox' : 'radio'} name={`${id}-${question.id}`} disabled={locked || undefined}
-                        aria-describedby={locked ? `${id}-svn-progress` : undefined} checked={question.isMultiple ? draft.selections?.includes(index) ?? false : draft.choice === index} onChange={() => choose(index)} />
+                    <input type={question.isMultiple ? 'checkbox' : 'radio'} name={`${id}-${question.id}`} disabled={locked || onComputer || undefined}
+                        aria-describedby={locked ? `${id}-svn-progress` : onComputer ? `${id}-on-computer` : undefined} checked={question.isMultiple ? draft.selections?.includes(index) ?? false : draft.choice === index} onChange={() => choose(index)} />
                     <span className="qr-number" aria-hidden>{index + 1}</span>
                     <span className="qr-option-copy"><span className="qr-option-label">{option.label}</span>{option.description && <small className="qr-option-description">{option.description}</small>}</span>
                     <Check className="qr-selected" size={14} aria-hidden />

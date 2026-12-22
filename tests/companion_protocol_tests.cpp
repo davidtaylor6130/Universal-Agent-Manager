@@ -783,27 +783,43 @@ namespace
 			Require(!gated(action, {{"commandSafetyTier", "yolo"}, {"enabled", true}}), "Other actions are not gated");
 	}
 
-	void DesktopConfirmationHoldsUamApprovalAllow()
+	void PhoneApprovalsApplyExceptComputerUse()
 	{
 		const ConfirmationChatState chat{"off", "default", "build", true};
 		const auto answer = [](const char* request, const char* question, const Json& value)
 		{ return Json{{"chatId", "c"}, {"requestId", request}, {"answers", {{question, value}}}}; };
-		const auto held = [&](const Json& payload) { return LooseningRequest("resolveAcpUserInput", payload, &chat); };
-		// An Allow on a UAM request card grants the agent more, so the phone must wait for the desktop.
-		Require(held(answer("uam-control:cap:req", "computerUse", "Allow")) == "Allow Computer Use for this chat", "Phone Allow for Computer Use waits for the desktop");
-		Require(held(answer("uam-control:cap:req", "chatCreate", "Allow")) == "Allow the agent to start a new chat", "Phone Allow for a new chat waits for the desktop");
-		Require(held(answer("uam-control:cap:req", "goalCreate", "Allow")) == "Allow the agent to create a goal", "Phone Allow for a goal waits for the desktop");
-		Require(!held(answer("uam-control:cap:req", "goalCreate", Json::array({"Allow"}))).empty(), "The handler's list form is held too");
-		Require(!LooseningRequest("resolveAcpUserInput", answer("uam-control:cap:req", "computerUse", "Allow"), nullptr).empty(), "An unknown chat cannot skip the hold");
-		Require(!held({{"chatId", "c"}, {"requestId", "uam-control:cap:req"}, {"answers", {{"goalCreate", "Allow"}, {"userQuestion", "yes"}}}}).empty(),
-		    "Mixing an Allow with another answer is still held");
-		// Deny, question answers and provider-owned requests apply from the phone.
-		for (const char* question : {"computerUse", "chatCreate", "goalCreate"})
-			Require(held(answer("uam-control:cap:req", question, "Deny")).empty(), "A phone Deny applies directly");
-		Require(held(answer("uam-control:cap:req", "userQuestion", "Allow")).empty(), "A question answer applies directly, whatever its text");
-		Require(held(answer("acp-request-7", "computerUse", "Allow")).empty() && held(answer("UAM-CONTROL:cap:req", "computerUse", "Allow")).empty(),
-		    "Only ids the handler routes to UAM Control are held");
-		Require(held({{"chatId", "c"}, {"requestId", "uam-control:cap:req"}, {"answers", "Allow"}}).empty(), "Malformed answers fail in the handler instead");
+		const auto applies = [&](Json payload)
+		{
+			return PrepareRequest("resolveAcpUserInput", payload).Ok() && LooseningRequest("resolveAcpUserInput", payload, &chat).empty() &&
+			    LooseningRequest("resolveAcpUserInput", payload, nullptr).empty();
+		};
+		// New chats, goals, and the shared card for handoffs, cross-chat messages, SVN requests, cancellation and rule holds.
+		for (const char* question : {"chatCreate", "goalCreate", "uamTool", "secretRequest", "userQuestion"})
+			for (const Json& value : {Json("Allow"), Json("Deny"), Json::array({"Allow"}), Json::array({"Deny"})})
+				Require(applies(answer("uam-control:cap:req", question, value)), "A phone answer to a UAM request applies directly");
+		// Computer Use is allowed on the desktop only; nothing waits there and the request stays pending.
+		const auto refused = [](Json payload)
+		{
+			const PolicyResult result = PrepareRequest("resolveAcpUserInput", payload);
+			return result.status == 403 && result.error == "Computer Use can only be allowed on the computer. Open this chat on the desktop to allow it.";
+		};
+		Require(refused(answer("uam-control:cap:req", "computerUse", "Allow")), "Phone Allow for Computer Use is refused with its reason");
+		Require(refused(answer("uam-control:cap:req", "computerUse", Json::array({"Allow"}))) &&
+		    refused(answer("uam-control:cap:req", "computerUse", Json::array({1, "Allow"}))), "The handler's list form is refused too");
+		Require(refused({{"chatId", "unknown"}, {"requestId", "uam-control:"}, {"answers", {{"computerUse", "Allow"}}}}), "An unknown chat or request is refused before it is looked up");
+		Require(refused({{"chatId", "c"}, {"requestId", "uam-control:cap:req"}, {"answers", {{"computerUse", "Allow"}, {"userQuestion", "yes"}}}}),
+		    "Mixing a Computer Use Allow with another answer is still refused");
+		// Deny, provider-owned requests and malformed answers reach the handler.
+		Require(applies(answer("uam-control:cap:req", "computerUse", "Deny")) && applies(answer("uam-control:cap:req", "computerUse", Json::array({"Deny"}))), "A phone Deny applies directly");
+		Require(applies(answer("acp-request-7", "computerUse", "Allow")) && applies(answer("UAM-CONTROL:cap:req", "computerUse", "Allow")),
+		    "Only ids the handler routes to UAM Control are refused");
+		Require(applies({{"chatId", "c"}, {"requestId", "uam-control:cap:req"}, {"answers", "Allow"}}), "Malformed answers fail in the handler instead");
+		// No other companion action turns on Computer Use or its global setting.
+		for (const char* action : {"setChatComputerUseEnabled", "setChatComputerUseBackend", "setComputerUseControl", "setComputerUseSettings", "requestComputerUsePermission"})
+		{
+			Json payload{{"chatId", "c"}, {"enabled", true}, {"computerUseGloballyEnabled", true}, {"state", "armed"}};
+			Require(PrepareRequest(action, payload).status == 403, "Computer Use controls are unavailable to the companion");
+		}
 	}
 
 	void DesktopConfirmationQueueBoundsAndExpiry()
@@ -859,7 +875,7 @@ int main(int argc, char** argv)
 	    {"PolicyProviderTransferredActionsUseFinalPolicy", PolicyProviderTransferredActionsUseFinalPolicy},
 	    {"TransferredEnvelopeFinalAllowlist", TransferredEnvelopeFinalAllowlist},
 	    {"DesktopConfirmationGatesOnlyLoosening", DesktopConfirmationGatesOnlyLoosening},
-	    {"DesktopConfirmationHoldsUamApprovalAllow", DesktopConfirmationHoldsUamApprovalAllow},
+	    {"PhoneApprovalsApplyExceptComputerUse", PhoneApprovalsApplyExceptComputerUse},
 	    {"DesktopConfirmationQueueBoundsAndExpiry", DesktopConfirmationQueueBoundsAndExpiry},
 	};
 	// clang-format on

@@ -1,4 +1,5 @@
 import SwiftUI
+import UAMKit
 
 struct PendingInputView: View
 {
@@ -46,14 +47,7 @@ struct PendingInputView: View
                         }
                         if !input.isEmpty
                         {
-                            ForEach(input.objects("questions"), id: \.selfID) { question in questionView(question) }
-                            // Only a UAM Control Allow answer is held for confirmation on the computer.
-                            let held = model.isAwaitingDesktopConfirmation(MobileAppModel.confirmationKey("resolveAcpUserInput", ["chatId": originChatID, "requestId": inputRequestID]))
-                            if held
-                            {
-                                Label("Confirm this answer on your computer. It waits there for 5 minutes.", systemImage: "desktopcomputer")
-                                    .font(.footnote).foregroundStyle(.secondary)
-                            }
+                            ForEach(input.objects("questions"), id: \.selfID) { question in questionView(question, requestID: inputRequestID) }
                             Button("Send answer")
                             {
                                 var answers: [String: [String]] = [:]
@@ -91,12 +85,13 @@ struct PendingInputView: View
         }
     }
 
-    @ViewBuilder private func questionView(_ question: WireObject) -> some View
+    @ViewBuilder private func questionView(_ question: WireObject, requestID: String) -> some View
     {
         let id = question.text("id")
         Text(question.text("question")).font(.subheadline)
         ForEach(question.objects("options"), id: \.optionLabel) { option in
             let label = option.text("label")
+            let desktopOnly = CompanionProtocol.desktopOnlyReason(requestID: requestID, questionID: id, answer: label)
             Button
             {
                 var choices = selected[id] ?? []
@@ -114,7 +109,8 @@ struct PendingInputView: View
                         if !option.text("description").isEmpty { Text(option.text("description")).font(.caption).foregroundStyle(.secondary) }
                     }
                 }.font(.subheadline).frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 5)
-            }.buttonStyle(.plain)
+            }.buttonStyle(.plain).disabled(desktopOnly != nil)
+            if let desktopOnly { Text(desktopOnly).font(.caption).foregroundStyle(.secondary) }
         }
         if question.objects("options").isEmpty || question.flag("isOther")
         {
