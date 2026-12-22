@@ -142,7 +142,9 @@ namespace uam
 		std::optional<ExecutionHost> host;
 		std::shared_ptr<const std::uint8_t> chat_incarnation;
 		std::stop_source stop;
-		/// The provider cancelled the call itself, so nobody waits for its reply.
+		/// The turn that asked; 0 when it asked outside one.
+		int turn_serial = 0;
+		/// The provider cancelled the call or dropped its tool connection, so nobody waits for its reply.
 		bool caller_gone = false;
 		std::atomic<bool> done{false};
 		bool ok = false;
@@ -1438,6 +1440,14 @@ namespace uam
 			return {.ok = true};
 		}
 
+		/// <summary>The structured session a capability belongs to, or null for a terminal's.</summary>
+		const AcpSessionState* CapabilitySession(const AppState& app, const UamControlCapability& capability)
+		{
+			const auto session = std::ranges::find_if(app.acp_sessions, [&](const auto& value)
+			{ return value != nullptr && value->chat_id == capability.session_chat_id && value->uam_control_capability_id == capability.id; });
+			return session == app.acp_sessions.end() ? nullptr : session->get();
+		}
+
 		/// <summary>Starts a read-only tool's work on a detached worker. FinishBackgroundReads writes the reply once the
 		/// work is done, through the same audited path as the other read-only tools.</summary>
 		ToolResult StartBackgroundRead(AppState& app, UamControlCapability& capability, const std::string& request_id,
@@ -1471,6 +1481,7 @@ namespace uam
 			read->scope = BackgroundReadScope(app, *chat, method);
 			if (const ExecutionHost* host = execution_hosts::Find(app.settings.execution_hosts, chat->execution_host_id)) read->host = *host;
 			read->chat_incarnation = chat->metadata_incarnation;
+			if (const AcpSessionState* session = CapabilitySession(app, capability); session != nullptr && session->processing) read->turn_serial = session->turn_serial;
 			try
 			{
 				uam::platform::StartBackgroundThread([read, work = std::move(work)]() mutable
@@ -1494,6 +1505,18 @@ namespace uam
 			capability.background_read_request_id = request_id;
 			app.uam_control_background_reads.push_back(std::move(read));
 			return {.ok = true, .deferred = true};
+		}
+
+		/// <summary>Whether the turn that made a tool call is over. A remote turn being reattached is still the same turn, and
+		/// background agents that outlive the turn (Claude tasks, Codex child threads) share its tool connection and may
+		/// still be waiting.</summary>
+		bool CallerTurnEnded(const AppState& app, const UamControlCapability& capability, int turn_serial)
+		{
+			const AcpSessionState* session = CapabilitySession(app, capability);
+			return session != nullptr && !session->reconnect_pending && !session->recovering_remote_turn && !session->recovering_remote_process &&
+			       session->claude_live_background_task_ids.empty() && session->codex_live_background_thread_ids.empty() &&
+			       ProviderRuntimeRegistry::ResolveById(session->provider_id).AcpBackgroundTaskCount(*session) == 0 &&
+			       (!session->processing || session->turn_serial != turn_serial);
 		}
 
 		/// <summary>Asks a capability's running svn_pull or svn_publish to stop: it ends before its next step, never inside an
@@ -2765,6 +2788,9 @@ namespace uam
 				{
 					RetireAgentWait(app, *capability);
 					(void)DeclineAbandonedApproval(app, *capability);
+					for (const auto& read : app.uam_control_background_reads)
+						if (read->capability_id == capability->id && uam_control_svn_mirror::NeedsCard(read->method)) read->caller_gone = true;
+					StopSvnMirrorWork(app, *capability);
 					capability->cancelled_wait_ids.clear();
 					capability->wait_cancellation_overflow = false;
 				}
@@ -4238,17 +4264,7 @@ namespace uam
 			// card is removed so an answer can never create a goal or chat for a caller that is gone.
 			if (capability.pending_approval.has_value() && capability.pending_approval->turn_serial > 0)
 			{
-				const auto session = std::ranges::find_if(app.acp_sessions, [&](const auto& value) {
-					return value != nullptr && value->chat_id == capability.session_chat_id &&
-					       value->uam_control_capability_id == capability.id;
-				});
-				// A remote turn being reattached is still the same turn, and background agents that outlive the turn
-				// (Claude tasks, Codex child threads) share its tool connection and may still be waiting.
-				if (session != app.acp_sessions.end() && !(*session)->reconnect_pending && !(*session)->recovering_remote_turn &&
-				    !(*session)->recovering_remote_process && (*session)->claude_live_background_task_ids.empty() &&
-				    (*session)->codex_live_background_thread_ids.empty() &&
-				    ProviderRuntimeRegistry::ResolveById((*session)->provider_id).AcpBackgroundTaskCount(**session) == 0 &&
-				    (!(*session)->processing || (*session)->turn_serial != capability.pending_approval->turn_serial))
+				if (CallerTurnEnded(app, capability, capability.pending_approval->turn_serial))
 				{
 					const ToolResult ended{.error = "The turn that made this request ended before it was answered."};
 					(void)AppendAuditAndSave(app, capability, capability.pending_approval->request_id,
@@ -4259,6 +4275,10 @@ namespace uam
 					changed = true;
 				}
 			}
+			// The same holds for an svn_pull or svn_publish it had already been allowed.
+			for (const auto& read : app.uam_control_background_reads)
+				if (read->capability_id == capability.id && uam_control_svn_mirror::NeedsCard(read->method) && read->turn_serial > 0 &&
+				    CallerTurnEnded(app, capability, read->turn_serial)) read->stop.request_stop();
 			std::vector<std::filesystem::path> files;
 			std::error_code list_error;
 			bool queue_overflow = false;
