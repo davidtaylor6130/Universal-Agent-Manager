@@ -227,7 +227,7 @@ UAM_TEST(RemoteWorktreeFailedMessageRetryRetainsRawIntentThroughPendingCancellat
 	chat.messages.front().interrupted = true;
 	chat.messages.front().acp_prompt_not_sent = true;
 	chat.approval_mode.clear();
-	chat.memory_enabled = false;
+	chat.memory_enabled = false; chat.memory_level = "off";
 	fixture.app.settings.central_provider_configuration.enabled = false;
 	UAM_ASSERT(ChatRepository::SaveChat(fixture.app.data_root, chat));
 	std::string error;
@@ -948,7 +948,7 @@ UAM_TEST(RemotePlainWorkspacePreparationKeepsAcceptedInputUnheldUntilRealFailure
 		ChatSession& chat = fixture.app.chats.front();
 		chat.workspace_directory = plain.string();
 		chat.approval_mode.clear();
-		chat.memory_enabled = false;
+		chat.memory_enabled = false; chat.memory_level = "off";
 		UAM_ASSERT(ChatRepository::SaveChat(fixture.app.data_root, chat));
 		const std::vector<Message> messages = chat.messages;
 		std::string error;

@@ -8345,6 +8345,46 @@ describe('ChatView', () => {
     host.remove()
   })
 
+  it('shows the memory level in force for a chat left on Default', async () => {
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    const show = (level: 'off' | 'readOnly' | 'strict') => {
+      useAppStore.setState((state) => ({
+        // The app default is deliberately different: a parent chat or a provider policy can decide instead.
+        memoryLevelDefault: 'open',
+        sessions: state.sessions.map((session) => session.id === 'chat-1'
+          ? { ...session, memoryLevel: 'default' as const, memoryEnabled: level !== 'off', memoryLevelInForce: level } : session),
+      }))
+      act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
+    }
+
+    show('off')
+    const chip = () => host.querySelector<HTMLButtonElement>('.uam-composer-status-chips button[data-mode-chip^="Memory"]')!
+    expect(chip().textContent).toBe('Memory Off')
+    expect(chip().getAttribute('aria-pressed')).toBe('false')
+    openComposerOptions(host)
+    const menu = () => document.body.querySelector<HTMLButtonElement>('button[aria-label="Memory"]')!
+    expect(menu().textContent).toContain('Default (Off)')
+
+    show('readOnly')
+    expect(chip().textContent).toBe('Memory On · Read only')
+    expect(menu().textContent).toContain('Default (Read only)')
+
+    show('strict')
+    expect(chip().textContent).toBe('Memory On · Strict')
+    const textarea = host.querySelector('textarea') as HTMLTextAreaElement
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(textarea, '/memory de')
+      textarea.dispatchEvent(new Event('input', { bubbles: true }))
+      await Promise.resolve()
+    })
+    expect(document.body.textContent).toContain('Current: Strict · Follow the parent chat, or the default setting.')
+
+    act(() => root.unmount())
+    host.remove()
+  })
+
   // Markdown rendering (tables, code fences, inline links) is covered directly in
   // components/markdown/Markdown.test.tsx and markdownParsing.test.ts (FE-3 extraction).
 

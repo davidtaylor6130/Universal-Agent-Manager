@@ -2043,6 +2043,7 @@ UAM_TEST(LocalChatBundleImportStripsLocalExecutionAuthority)
 	exported.extra_flags = "--dangerous-provider-flag";
 	exported.active_goal_id = "goal";
 	exported.linked_files = {"/private/tmp/secret.txt"};
+	exported.memory_level = "balanced";
 	exported.created_at = "2026-01-01T00:00:00.000Z";
 	exported.updated_at = "2026-01-01T00:00:01.000Z";
 	exported.messages.push_back(Message{MessageRole::User, "portable transcript"});
@@ -2080,8 +2081,8 @@ UAM_TEST(LocalChatBundleImportStripsLocalExecutionAuthority)
 	UAM_ASSERT(imported->extra_flags.empty());
 	UAM_ASSERT(imported->active_goal_id.empty());
 	UAM_ASSERT(imported->linked_files.empty());
-	UAM_ASSERT(!imported->memory_enabled);
-	UAM_ASSERT_EQ(imported->memory_level, std::string("off"));
+	UAM_ASSERT(imported->memory_enabled);
+	UAM_ASSERT_EQ(imported->memory_level, std::string("balanced"));
 	UAM_ASSERT_EQ(imported->memory_last_processed_message_count, 0);
 	UAM_ASSERT(imported->memory_last_processed_at.empty());
 	UAM_ASSERT(!imported->small_model_mode);

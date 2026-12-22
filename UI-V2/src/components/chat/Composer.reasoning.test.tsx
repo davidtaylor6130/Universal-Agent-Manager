@@ -20,7 +20,7 @@ describe('Composer unavailable Gemini thinking', () => {
       runtimeStatusLabel: 'Stopped', runtimeStatusColor: '', modelId: 'auto-gemini-3', reasoningEffort: 'high',
       featurePreference: 'provider', uamAgentId: 'build', uamAgentNextTurn: false, permissionModeId: 'default', permissionsManagedByUam: true,
       permissionControlsDisabled: false, providerModes: [], uamAgents: [], computerUseMode: false, computerUseAwaitingTarget: false,
-      memoryLevel: 'default', defaultMemoryLevel: 'off', smallModelMode: false, modelOpen: false, modelMenuRef: createRef<HTMLDivElement>(),
+      memoryLevel: 'default', memoryLevelInForce: 'off', defaultMemoryLevel: 'off', smallModelMode: false, modelOpen: false, modelMenuRef: createRef<HTMLDivElement>(),
       workspaceDirectory: '/private/fixture', executionHostId: 'local', onToggleModel: noop, onSelectProviderModel: noop, onSelectModel: noop,
       onSelectReviewerModel: noop, onSelectReasoning, onSelectSpeed: noop, onSelectConfigOption: noop, onSelectProviderMode: noop,
       onSelectUamAgent: noop, onSelectPermissionMode: noop, onToggleComputerUseMode: noop, onSelectMemoryLevel: noop, onToggleSmallModelMode: noop,

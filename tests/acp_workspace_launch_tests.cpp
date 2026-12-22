@@ -29,7 +29,7 @@ namespace
 			chat.provider_id = "gemini-cli";
 			chat.workspace_directory = temp.root.string();
 			chat.approval_mode.clear();
-			chat.memory_enabled = false;
+			chat.memory_enabled = false; chat.memory_level = "off";
 			chat.messages.push_back({.role = MessageRole::User, .content = "Saved private history"});
 			app.chats.push_back(std::move(chat));
 			UAM_ASSERT(ChatRepository::SaveChat(app.data_root, app.chats.front()));
@@ -182,7 +182,7 @@ UAM_TEST(AcpPreparedSendToIdleWorktreeChatWaitsForItsOwnSave)
 	initial.native_session_id = "0b6a0d63-6a8e-4d4c-9d43-2f0c8f2a51e7";
 	initial.uam_agent_id = "build";
 	initial.approval_mode.clear();
-	initial.memory_enabled = false;
+	initial.memory_enabled = false; initial.memory_level = "off";
 	initial.workspace_directory = initial.workspace_source_directory = (temp.root / "source").string();
 	initial.workspace_worktree_directory = (temp.root / "worktree").string();
 	initial.workspace_isolation_kind = uam::paths::kGitWorktreeIsolationKind;
@@ -257,7 +257,7 @@ UAM_TEST(AcpRetryInIdleWorktreeChatWaitsForPendingSave)
 	initial.provider_id = "claude-cli";
 	initial.uam_agent_id = "build";
 	initial.approval_mode.clear();
-	initial.memory_enabled = false;
+	initial.memory_enabled = false; initial.memory_level = "off";
 	initial.created_at = initial.updated_at = "2026-11-17 12:32:00";
 	initial.workspace_directory = initial.workspace_source_directory = (temp.root / "source").string();
 	initial.workspace_worktree_directory = (temp.root / "worktree").string();

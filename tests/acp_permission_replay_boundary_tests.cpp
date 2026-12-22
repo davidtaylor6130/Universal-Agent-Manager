@@ -129,7 +129,7 @@ namespace
 			chat.execution_host_id = "private-ssh-replay-host";
 			chat.approval_mode = "default";
 			chat.command_safety_tier = "off";
-			chat.memory_enabled = false;
+			chat.memory_enabled = false; chat.memory_level = "off";
 			chat.messages.push_back({MessageRole::User, "Inspect private fixture"});
 			chat.messages.push_back({MessageRole::Assistant, ""});
 			app.chats.push_back(std::move(chat));

@@ -1771,6 +1771,24 @@ namespace
 	}
 }
 
+UAM_TEST(InitialMentionChatStartsWithTheMemoryLevelOfItsRootChat)
+{
+	InitialMentionFixture fixture;
+	fixture.app.settings.memory_level_default = "strict";
+	fixture.Root().memory_level = "off";
+	fixture.Root().memory_enabled = false;
+	UAM_ASSERT(ChatRepository::SaveChat(fixture.app.data_root, fixture.Root()));
+	const std::string run_id = fixture.Begin("inspect the fixture");
+	const AgentRun* run = fixture.LiveRun(run_id);
+	const auto saved = ChatRepository::LoadLocalChat(fixture.app.data_root, run->transcript_chat_id);
+	UAM_ASSERT(saved.has_value());
+	UAM_ASSERT_EQ(saved->memory_level, std::string("off"));
+	UAM_ASSERT(!saved->memory_enabled);
+	const ChatSession* child = ChatDomainService().FindChatById(fixture.app, run->transcript_chat_id);
+	if (child != nullptr) UAM_ASSERT_EQ(child->memory_level, std::string("off"));
+	fixture.Cancel(run_id);
+}
+
 UAM_TEST(ManagedInitialOwnerThatLosesOwnershipEndsItsRunAndFreesItsSlot)
 {
 	InitialMentionFixture fixture;

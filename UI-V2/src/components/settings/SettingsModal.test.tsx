@@ -2305,6 +2305,14 @@ describe('SettingsModal memory settings', () => {
     const chatPolicy = host.querySelector<HTMLButtonElement>('button[aria-label="Current chat memory policy"]')!
     act(() => chatPolicy.click())
     expect(Array.from(document.body.querySelectorAll('[role="option"]')).map((option) => option.querySelector('span.block')?.textContent)).toEqual(['Default', 'Off', 'Read only', 'Strict creation', 'Balanced creation', 'Remember everything'])
+    expect(host.textContent).not.toContain('In force now')
+    act(() => useAppStore.setState((state) => ({ sessions: state.sessions.map((session) => session.id === state.activeSessionId
+      ? { ...session, memoryLevel: 'default' as const, memoryEnabled: false, memoryLevelInForce: 'off' as const } : session) })))
+    expect(host.textContent).toContain('In force now: Off')
+    // Read-only history keeps its saved level, but memory is off for it.
+    act(() => useAppStore.setState((state) => ({ sessions: state.sessions.map((session) => session.id === state.activeSessionId
+      ? { ...session, memoryLevel: 'strict' as const, memoryEnabled: true, memoryLevelInForce: 'off' as const } : session) })))
+    expect(host.textContent).toContain('In force now: Off')
     act(() => root.unmount())
     host.remove()
   })

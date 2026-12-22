@@ -127,7 +127,7 @@ namespace
 
 	std::string MemoryLevel(const uam::AppState& app, const ChatSession& chat)
 	{
-		return uam::memory_policy::Resolve(app.settings, chat);
+		return uam::memory_policy::Resolve(app, chat);
 	}
 
 	bool MemoryEnabled(const uam::AppState& app, const ChatSession& chat)
@@ -413,10 +413,14 @@ namespace
 		return uam::paths::IsControllerLocalWorkspace(chat) || uam::execution_hosts::Find(app.settings.execution_hosts, chat.execution_host_id) != nullptr;
 	}
 
+	bool MemoryScanEligible(const ChatSession& chat, std::string_view level)
+	{
+		return !chat.imported_read_only && uam::memory_levels::AllowsCreation(level) && MessageCount(chat) > 0;
+	}
+
 	bool MemoryScanEligible(const uam::AppState& app, const ChatSession& chat)
 	{
-		return !chat.imported_read_only &&
-		       uam::memory_levels::AllowsCreation(MemoryLevel(app, chat)) && MessageCount(chat) > 0;
+		return MemoryScanEligible(chat, MemoryLevel(app, chat));
 	}
 
 	bool HasUnprocessedMessages(const ChatSession& chat)
@@ -1008,9 +1012,9 @@ namespace
 		return true;
 	}
 
-	bool QueuedMemoryWorkNoLongerEligible(const uam::AppState& app, const uam::QueuedMemoryExtractionTask& queued, const ChatSession& chat)
+	bool QueuedMemoryWorkNoLongerEligible(const uam::QueuedMemoryExtractionTask& queued, const ChatSession& chat, std::string_view level)
 	{
-		return !MemoryScanEligible(app, chat) || (!queued.manual && !HasUnprocessedMessages(chat));
+		return !MemoryScanEligible(chat, level) || (!queued.manual && !HasUnprocessedMessages(chat));
 	}
 
 	void RequeueMemoryWork(uam::AppState& app, uam::QueuedMemoryExtractionTask queued)
@@ -1038,12 +1042,14 @@ namespace
 
 	// Pure checks, cheapest first: a chat waiting out a failed scan's retry must not pay for the busy check.
 	// Every poll asks this for each chat, so queued ids come from a set built once per sweep, not a queue scan, and a
-	// queued or running chat is skipped before policy resolution, which allocates (a backlog queues every chat).
-	bool AutomaticMemoryScanBlocked(const uam::AppState& app, const ChatSession& chat, double now, const std::unordered_set<std::string_view>& queued_ids)
+	// queued or running chat is skipped before policy resolution, which allocates (a backlog queues every chat). A
+	// sub-agent chat's parent is found through the sweep's own lookup for the same reason.
+	bool AutomaticMemoryScanBlocked(const uam::AppState& app, const ChatSession& chat, double now, const std::unordered_set<std::string_view>& queued_ids,
+	    const uam::memory_policy::ChatLookup& find_chat)
 	{
 		return !HasUnprocessedMessages(chat) || queued_ids.contains(chat.id) || HasRunningTaskForChat(app, chat.id) ||
 		       app.pending_chat_save_at_by_chat_id.contains(chat.id) || !MemoryRetryDue(app, chat.id, now) ||
-		       !MemoryScanEligible(app, chat) || !MemoryHostAvailable(app, chat) || ChatIsBusy(app, chat);
+		       !MemoryScanEligible(chat, uam::memory_policy::Resolve(app.settings, chat, find_chat)) || !MemoryHostAvailable(app, chat) || ChatIsBusy(app, chat);
 	}
 
 	bool QueuedMemoryWorkTemporarilyBlocked(const uam::AppState& app, const ChatSession& chat)
@@ -1686,6 +1692,12 @@ namespace
 					    extraction_state->low_signal_skip = true;
 					    return;
 				    }
+				    // Memory may have been turned off while the history was read: then no text reaches the worker.
+				    if (stop_token.stop_requested())
+				    {
+					    state->result.canceled = true;
+					    return;
+				    }
 				    invocation.standard_input = BuildWorkerPrompt(worker_chat, start_message_index);
 				    if (remote_host)
 				    {
@@ -2307,10 +2319,12 @@ std::vector<MemoryService::ManualScanCandidate> MemoryService::ListManualScanCan
 	std::vector<ManualScanCandidate> candidates;
 	candidates.reserve(app.chats.size());
 	const ChatDomainService chat_domain;
+	const uam::memory_policy::ChatLookup find_chat(app.chats);
 
 	for (const ChatSession& chat : app.chats)
 	{
-		if (!MemoryScanEligible(app, chat) || !MemoryHostAvailable(app, chat) || ChatIsBusy(app, chat) || HasRunningTaskForChat(app, chat.id) ||
+		const std::string level = uam::memory_policy::Resolve(app.settings, chat, find_chat);
+		if (!MemoryScanEligible(chat, level) || !MemoryHostAvailable(app, chat) || ChatIsBusy(app, chat) || HasRunningTaskForChat(app, chat.id) ||
 		    HasQueuedTaskForChat(app, chat.id))
 		{
 			continue;
@@ -2322,8 +2336,8 @@ std::vector<MemoryService::ManualScanCandidate> MemoryService::ListManualScanCan
 		candidate.folder_id = chat.folder_id;
 		candidate.provider_id = chat.provider_id;
 		candidate.message_count = MessageCount(chat);
-		candidate.memory_level = MemoryLevel(app, chat);
-		candidate.memory_enabled = MemoryEnabled(app, chat);
+		candidate.memory_level = level;
+		candidate.memory_enabled = uam::memory_levels::IsEnabled(level);
 		candidate.memory_last_processed_at = chat.memory_last_processed_at;
 		candidate.already_fully_processed = !HasUnprocessedMessages(chat);
 		if (const ChatFolder* folder = chat_domain.FindFolderById(app, chat.folder_id); folder != nullptr)
@@ -2405,9 +2419,9 @@ bool MemoryService::ProcessDueMemoryWork(uam::AppState& app)
 		uam::AsyncMemoryExtractionTask& task = *it;
 		if (!task.state || !task.state->completed.load(std::memory_order_acquire))
 		{
+			const ChatSession* owner = task.worker ? ChatDomainService().FindChatById(app, task.chat_id) : nullptr;
 			if (task.remote_host && task.worker)
 			{
-				const ChatSession* owner = ChatDomainService().FindChatById(app, task.chat_id);
 				if (task.worker->get_stop_token().stop_requested() || task.data_root != app.data_root || !owner || !MemoryScanEligible(app, *owner) ||
 				    !MemoryTaskStillOwnsWorkspace(app, *owner, task) || owner->provider_id != task.owner_provider_id ||
 				    MemoryLevel(app, *owner) != task.memory_level)
@@ -2421,6 +2435,8 @@ bool MemoryService::ProcessDueMemoryWork(uam::AppState& app)
 					task.extraction_state->remote_publication_condition.notify_all();
 				}
 			}
+			// A worker on this computer is stopped as soon as its chat may no longer create memories.
+			else if (owner != nullptr && !MemoryScanEligible(app, *owner)) task.worker->request_stop();
 			++it;
 			continue;
 		}
@@ -2439,6 +2455,8 @@ bool MemoryService::ProcessDueMemoryWork(uam::AppState& app)
 			}
 		}
 
+		// Off and on again before the worker ended: the scan starts over instead of counting as failed.
+		const bool stopped_while_off = !task.remote_host && task.worker && task.worker->get_stop_token().stop_requested();
 		if (task.worker)
 		{
 			if (task.worker->joinable()) task.worker->join();
@@ -2465,7 +2483,7 @@ bool MemoryService::ProcessDueMemoryWork(uam::AppState& app)
 		if (chat_ptr != nullptr)
 		{
 			ChatSession& chat = *chat_ptr;
-			const bool memory_policy_stale = MemoryLevel(app, chat) != task.memory_level ||
+			const bool memory_policy_stale = stopped_while_off || MemoryLevel(app, chat) != task.memory_level ||
 			                                 (task.remote_host && chat.provider_id != task.owner_provider_id);
 			const bool workspace_stale = memory_policy_stale || ((task.prepared_from_cold || task.state->result.ok) && !MemoryTaskStillOwnsWorkspace(app, chat, task));
 			const bool preparation_stale = task.prepared_from_cold &&
@@ -2532,6 +2550,7 @@ bool MemoryService::ProcessDueMemoryWork(uam::AppState& app)
 	}
 
 	// A blocked queue is revisited on every poll; one lookup table keeps that linear in chats rather than queue x chats.
+	const uam::memory_policy::ChatLookup find_chat(app.chats);
 	std::unordered_map<std::string_view, ChatSession*> chats_by_id;
 	const auto find_queued_chat = [&app, &chats_by_id](const std::string& chat_id) -> ChatSession*
 	{
@@ -2559,7 +2578,8 @@ bool MemoryService::ProcessDueMemoryWork(uam::AppState& app)
 			}
 
 			ChatSession& chat = *chat_ptr;
-			if (QueuedMemoryWorkNoLongerEligible(app, queued, chat) || !MemoryHostAvailable(app, chat))
+			const std::string level = uam::memory_policy::Resolve(app.settings, chat, find_chat);
+			if (QueuedMemoryWorkNoLongerEligible(queued, chat, level) || !MemoryHostAvailable(app, chat))
 			{
 				RecordMemorySuccess(app, chat.id);
 				app.memory_last_status = kMemoryScanStoppedStatus;
@@ -2589,7 +2609,7 @@ bool MemoryService::ProcessDueMemoryWork(uam::AppState& app)
 				continue;
 			}
 
-			if (QueuedMemoryWorkNoLongerEligible(app, queued, chat))
+			if (QueuedMemoryWorkNoLongerEligible(queued, chat, level))
 			{
 				RecordMemorySuccess(app, chat.id);
 				app.memory_last_status = "No messages need memory extraction.";
@@ -2685,7 +2705,7 @@ bool MemoryService::ProcessDueMemoryWork(uam::AppState& app)
 				changed = true;
 			}
 		}
-		if (AutomaticMemoryScanBlocked(app, chat, now, queued_ids))
+		if (AutomaticMemoryScanBlocked(app, chat, now, queued_ids, find_chat))
 		{
 			app.memory_idle_started_at_by_chat_id.erase(chat.id);
 			continue;

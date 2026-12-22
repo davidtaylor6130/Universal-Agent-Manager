@@ -43,12 +43,41 @@ UAM_TEST(ReadOnlyMemoryPolicyRetainsRecallAndRejectsExtractionAdmission)
 	UAM_ASSERT(app.memory_extraction_queue.empty() && app.memory_extraction_tasks.empty());
 }
 
+UAM_TEST(IdleScansSkipSubagentsOfAChatWithMemoryOff)
+{
+	TempDir temp("uam-memory-off-subagent");
+	uam::AppState app;
+	app.data_root = temp.root / "data";
+	app.settings.memory_level_default = "strict";
+	ChatSession root = ChatDomainService().CreateNewChat("", "gemini-cli");
+	root.workspace_directory = temp.root.string();
+	root.messages.push_back({MessageRole::User, "Remember this durable preference.", "now"});
+	ChatSession child = root;
+	child.id = "child";
+	child.agent_run_id = "run";
+	child.managed_root_chat_id = root.id;
+	child.managed_root_created_at = root.created_at;
+	child.memory_level = "strict";
+	root.memory_level = "off";
+	root.memory_enabled = false;
+	app.chats = {root, child};
+	(void)MemoryService::ProcessDueMemoryWork(app);
+	UAM_ASSERT(app.memory_idle_started_at_by_chat_id.empty());
+	UAM_ASSERT(app.memory_extraction_queue.empty() && app.memory_extraction_tasks.empty());
+	// The same sub-agent waits for its idle scan once the parent creates memories again.
+	app.chats.front().memory_level = "strict";
+	app.chats.front().memory_enabled = true;
+	(void)MemoryService::ProcessDueMemoryWork(app);
+	UAM_ASSERT(app.memory_idle_started_at_by_chat_id.contains("child"));
+}
+
 UAM_TEST(ReadOnlyMemoryPolicyBlocksPreparedAndNewWorkerOutput)
 {
 	TempDir temp("uam-read-only-memory-publication");
 	uam::AppState app;
 	app.data_root = temp.root / "data";
 	ChatSession chat = ChatDomainService().CreateNewChat("", "gemini-cli");
+	chat.memory_level = "strict";
 	chat.workspace_directory = (temp.root / "workspace").string();
 	fs::create_directories(chat.workspace_directory);
 	chat.messages.push_back({MessageRole::User, "Remember this durable preference.", "now"});
@@ -1471,7 +1500,7 @@ UAM_TEST(MemoryServiceListsAndQueuesManualScanCandidates)
 	disabled_chat.id = "chat-disabled";
 	disabled_chat.title = "Disabled";
 	disabled_chat.workspace_directory = folder.directory;
-	disabled_chat.memory_enabled = false;
+	disabled_chat.memory_enabled = false; disabled_chat.memory_level = "off";
 	disabled_chat.messages.push_back({MessageRole::User, "Ignore me.", "now"});
 	app.chats.push_back(disabled_chat);
 
@@ -2598,7 +2627,7 @@ printf '%s' '{"memories":[{"scope":"local","category":"Lessons/User_Lessons","ti
 	while (!canceled->remote_publication_ready.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < cancel_deadline)
 		std::this_thread::sleep_for(std::chrono::milliseconds(1));
 	UAM_ASSERT(canceled->remote_publication_ready.load());
-	app.chats.front().memory_enabled = false;
+	app.chats.front().memory_enabled = false; app.chats.front().memory_level = "off";
 	DrainMemoryWork(app);
 	UAM_ASSERT(!canceled->remote_publication_permitted);
 	UAM_ASSERT_EQ(uam::io::ReadTextFile(entry), before_cancel);
@@ -3893,7 +3922,7 @@ UAM_TEST(MemoryRecallHonorsWholePrefaceBudgetAndSkipsOversizedEntries)
 	app.settings.memory_recall_budget_bytes = 0;
 	UAM_ASSERT(MemoryService::BuildRecallPreface(app, chat, "database").empty());
 	app.settings.memory_recall_budget_bytes = 2048;
-	chat.memory_enabled = false;
+	chat.memory_enabled = false; chat.memory_level = "off";
 	UAM_ASSERT(MemoryService::BuildRecallPreface(app, chat, "database").empty());
 }
 
@@ -4017,6 +4046,74 @@ printf '%s' '{"memories":[{"scope":"local","category":"Lessons/User_Lessons","ti
 		for (const bool non_std : {false, true})
 			run(stage, non_std);
 	run(nullptr, false);
+}
+
+UAM_TEST(TurningMemoryOffStopsTheRunningWorkerOfTheChatAndItsSubagents)
+{
+	for (const bool subagent : {false, true})
+	{
+		TempDir temp("uam-memory-worker-turned-off");
+		const fs::path worker = temp.root / "fixture-memory-worker";
+		UAM_ASSERT(uam::io::WriteTextFile(worker, "#!/bin/sh\ncat > /dev/null\n: > \"$0.ran\"\nexec sleep 30\n"));
+		fs::permissions(worker, fs::perms::owner_all);
+		uam::AppState app;
+		app.data_root = temp.root / "data";
+		ProviderProfile profile = ProviderProfileStore::DefaultOpenCodeProfile();
+		profile.interactive_command = uam::shell::EscapeArg(worker.string());
+		app.provider_profiles = {profile};
+		app.settings.memory_worker_bindings.clear();
+		app.settings.provider_availability.clear();
+		const fs::path workspace = temp.root / "workspace";
+		fs::create_directories(workspace);
+		ChatSession root;
+		root.id = "memory-root";
+		root.provider_id = profile.id;
+		root.created_at = "2026-01-01T00:00:00.000Z";
+		root.workspace_directory = workspace.string();
+		root.memory_level = "open";
+		root.messages.push_back({MessageRole::User, "Please remember to use Allman braces in this project.", "now"});
+		ChatSession child = root;
+		child.id = "memory-child";
+		child.agent_run_id = "run";
+		child.managed_root_chat_id = root.id;
+		child.managed_root_created_at = root.created_at;
+		app.chats = {root, child};
+		int queued = 0;
+		std::string error;
+		UAM_ASSERT(MemoryService::QueueManualScan(app, {subagent ? child.id : root.id}, &queued, &error));
+		UAM_ASSERT(MemoryService::ProcessDueMemoryWork(app));
+		UAM_ASSERT_EQ(app.memory_extraction_tasks.size(), std::size_t{1});
+		const auto wait = [&app](const auto& done)
+		{
+			for (int attempt = 0; attempt < 1000 && !done(); ++attempt)
+			{
+				(void)MemoryService::ProcessDueMemoryWork(app);
+				std::this_thread::sleep_for(std::chrono::milliseconds(10));
+			}
+			return done();
+		};
+		UAM_ASSERT(wait([&] { return fs::exists(worker.string() + ".ran"); }));
+		UAM_ASSERT_EQ(app.memory_extraction_tasks.size(), std::size_t{1});
+		app.chats.front().memory_level = "off";
+		app.chats.front().memory_enabled = false;
+		(void)MemoryService::ProcessDueMemoryWork(app);
+		if (!subagent && app.memory_extraction_tasks.size() == 1)
+		{
+			// On again before the stopped worker ended: the requested scan is started over, not dropped as failed.
+			app.chats.front().memory_level = "open";
+			app.chats.front().memory_enabled = true;
+			const auto stopped = app.memory_extraction_tasks.front().state;
+			UAM_ASSERT(wait([&] { return app.memory_extraction_tasks.empty() || app.memory_extraction_tasks.front().state != stopped; }));
+			UAM_ASSERT(app.memory_failure_count_by_chat_id.empty());
+			UAM_ASSERT_EQ(app.memory_extraction_tasks.size() + app.memory_extraction_queue.size(), std::size_t{1});
+			app.chats.front().memory_level = "off";
+			app.chats.front().memory_enabled = false;
+		}
+		UAM_ASSERT(wait([&] { return app.memory_extraction_tasks.empty(); }));
+		UAM_ASSERT(app.memory_extraction_queue.empty());
+		UAM_ASSERT(!fs::exists(workspace / ".UAM"));
+		UAM_ASSERT_EQ(app.chats[subagent ? 1 : 0].memory_last_processed_message_count, 0);
+	}
 }
 #endif
 

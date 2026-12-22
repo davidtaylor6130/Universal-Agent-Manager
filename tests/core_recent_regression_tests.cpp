@@ -2307,7 +2307,7 @@ UAM_TEST(ClaudeSettingsRestartRejectsInvalidHostBeforeTransportMutation)
 		chat.workspace_directory = temp.root.string();
 		chat.model_id = "opus";
 		chat.approval_mode = "default";
-		chat.memory_enabled = false;
+		chat.memory_enabled = false; chat.memory_level = "off";
 		if (!missing_host)
 		{
 			// A configured destination still cannot acquire the captured local transport.

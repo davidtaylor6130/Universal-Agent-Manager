@@ -199,6 +199,38 @@ UAM_TEST(UamControlChatCreateInheritsCallerDefaultsAndRecordsProvenance)
 	UAM_ASSERT_EQ(claude->approval_mode, std::string("acceptEdits"));
 }
 
+UAM_TEST(UamControlChatCreateKeepsTheMemoryLevelOfTheCallingChat)
+{
+	for (const std::string& level : {"off", "readOnly", "default"})
+	{
+		ChatCreateFixture fixture;
+		fixture.app.settings.memory_level_default = "strict";
+		fixture.app.chats.front().memory_level = level;
+		fixture.app.chats.front().memory_enabled = level != "off";
+		const nlohmann::json created = fixture.Call("create", {{"task", "Implement the parser."}});
+		UAM_ASSERT(created.value("ok", false));
+		const ChatSession* chat = fixture.Find(created["result"].value("chatId", ""));
+		UAM_ASSERT(chat != nullptr);
+		UAM_ASSERT_EQ(chat->memory_level, level);
+		UAM_ASSERT_EQ(chat->memory_enabled, level != "off");
+	}
+}
+
+UAM_TEST(UamControlChatCreateOnAnotherProviderKeepsTheLevelThatAppliedToTheCaller)
+{
+	ChatCreateFixture fixture;
+	fixture.Ready("claude-cli");
+	fixture.app.settings.memory_level_default = "strict";
+	fixture.app.settings.provider_chat_defaults["codex-cli"].memory_level = "off";
+	fixture.app.chats.front().memory_level = "default";
+	const nlohmann::json created = fixture.Call("create", {{"task", "Review it."}, {"providerId", "claude-cli"}});
+	UAM_ASSERT(created.value("ok", false));
+	const ChatSession* chat = fixture.Find(created["result"].value("chatId", ""));
+	UAM_ASSERT(chat != nullptr);
+	UAM_ASSERT_EQ(chat->memory_level, std::string("off"));
+	UAM_ASSERT(!chat->memory_enabled);
+}
+
 UAM_TEST(UamControlChatCreateRefusesPlanReadOnlyAndEscalation)
 {
 	{

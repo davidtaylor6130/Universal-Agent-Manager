@@ -53,7 +53,7 @@ import { CustomIcon } from '../shared/CustomIcon'
 import { ChatBranchPicker } from '../chat/ChatBranchPicker'
 import { composerWorkspaceName } from '../../utils/workspacePresentation'
 import { AlertTriangle, ArrowDown, AtSign, CircleAlert, FolderGit2, CornerUpLeft, GitBranch, Brain, BookOpen, ChevronRight, CornerUpRight, Cpu, Eye, FileText, LoaderCircle, MessageSquare, MessageSquareDashed, MousePointer2, Paperclip, Pencil, Shield, Square, Target, X } from 'lucide-react'
-import { MEMORY_LEVEL_OPTIONS, type MemoryLevel } from '../../types/memory'
+import { MEMORY_LEVEL_OPTIONS, memoryLevelInForce, memoryLevelLabel, type MemoryLevel } from '../../types/memory'
 import { Button, ConfirmDialog, Dialog, IconButton, Reveal, Tooltip, motionAllowed, scaledMs, usePresence } from '../ui'
 import { messageMotionPhase, type MessageMotionPhase } from '../chat/messageMotion'
 import '../chat/SubagentDisclosure.css'
@@ -3064,6 +3064,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   // Slash command palette: typing "/" at the start of an empty-ish draft opens
   // a traversable menu of UAM actions (Codex-style), filtered by what follows.
   const currentMemoryLevel: MemoryLevel = session.memoryLevel ?? ((session.memoryEnabled ?? true) ? 'strict' : 'off')
+  const currentMemoryLevelInForce = memoryLevelInForce(session, defaultMemoryLevel)
   const runMemoryCommand = (level: MemoryLevel) => {
     setSlashIndex(0)
     void setSessionMemoryLevel(session.id, level)
@@ -3127,7 +3128,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
         {
           id: 'memory',
           label: '/memory',
-          hint: `Choose memory level · current: ${currentMemoryLevel}`,
+          hint: `Choose memory level · current: ${memoryLevelLabel(currentMemoryLevelInForce)}`,
           icon: <Brain size={15} />,
           run: () => setDraft('/memory '),
         },
@@ -3153,7 +3154,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
       return commands
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [session.id, session.providerId, session.modelId, manualCompactionAvailable, providerAcp?.sessionId, providerAcp?.manualCompaction, session.temporaryParentChatId, liveSideChatId, currentMemoryLevel, session.commandSafetyTier, session.reasoningEffort, session.serviceTier, session.serviceTierExplicit, session.computerUseEnabled, session.computerUseTargetId, markdownStoreEntries, providerAcp?.availableCommands, currentModeId, permissionModes, providerSupported, currentProviderName, reasoningOptions, speedOptions, providerVariants, activeGoal?.id, displayedGoal?.id, displayedGoal?.status]
+    [session.id, session.providerId, session.modelId, manualCompactionAvailable, providerAcp?.sessionId, providerAcp?.manualCompaction, session.temporaryParentChatId, liveSideChatId, currentMemoryLevelInForce, session.commandSafetyTier, session.reasoningEffort, session.serviceTier, session.serviceTierExplicit, session.computerUseEnabled, session.computerUseTargetId, markdownStoreEntries, providerAcp?.availableCommands, currentModeId, permissionModes, providerSupported, currentProviderName, reasoningOptions, speedOptions, providerVariants, activeGoal?.id, displayedGoal?.id, displayedGoal?.status]
   )
   const composerReferences = useComposerReferences({ chatId: session.id, ownerKey: `${session.id}:${session.createdAt.getTime()}`,
     disabled: submitting || goalSubmitting || session.importedReadOnly === true, onBusyChange: setReferenceCaptureLoading })
@@ -3218,11 +3219,11 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
         }))
     : memoryLevelQuery !== undefined
       ? MEMORY_LEVEL_OPTIONS
-          .filter((option) => option.id.startsWith(memoryLevelQuery) || option.label.toLowerCase().startsWith(memoryLevelQuery))
+          .filter((option) => option.id.toLowerCase().startsWith(memoryLevelQuery) || option.label.toLowerCase().startsWith(memoryLevelQuery))
           .map((option) => ({
             id: `memory:${option.id}`,
             label: option.label,
-            hint: `${option.id === currentMemoryLevel ? 'Current · ' : ''}${option.detail}`,
+            hint: `${option.id !== currentMemoryLevel ? '' : option.id === 'default' ? `Current: ${memoryLevelLabel(currentMemoryLevelInForce)} · ` : 'Current · '}${option.detail}`,
             icon: <Brain size={15} />,
             run: () => runMemoryCommand(option.id),
           }))
@@ -4650,6 +4651,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
               computerUseMode={computerUseMode}
               computerUseAwaitingTarget={computerUseMode && !session.computerUseTargetId}
               memoryLevel={currentMemoryLevel}
+              memoryLevelInForce={currentMemoryLevelInForce}
               defaultMemoryLevel={defaultMemoryLevel}
               smallModelMode={session.smallModelMode ?? false}
               modelOpen={modelOpen}

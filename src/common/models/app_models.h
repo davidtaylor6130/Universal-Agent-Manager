@@ -905,7 +905,7 @@ struct ChatSession
 	std::vector<Goal> goals;
 	std::string active_goal_id;
 	std::vector<UamControlAuditRecord> uam_control_audit;
-	std::string memory_level = "strict";
+	std::string memory_level = "default";
 	bool small_model_mode = false;
 };
 

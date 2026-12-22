@@ -1,4 +1,5 @@
 #include "test_harness.h"
+#include "common/memory/memory_policy.h"
 #include "app/chat_lifecycle_service.h"
 #include "app/opencode_import_stream.h"
 #include "app/startup_native_import_service.h"
@@ -147,6 +148,13 @@ UAM_TEST(NativeSubchatImportFollowsParentLinksNestedChildrenAndIsIdempotent)
 	UAM_ASSERT(fixture.Chat("ses_parent")->subagent_parent_chat_id.empty());
 	fixture.AssertLinked("ses_child", "ses_parent");
 	fixture.AssertLinked("ses_grandchild", "ses_child");
+	// Both sub-chats follow the memory level of the chat they came with.
+	fixture.app.settings.memory_level_default = "strict";
+	UAM_ASSERT_EQ(uam::memory_policy::Resolve(fixture.app, *fixture.Chat("ses_grandchild")), std::string("strict"));
+	for (ChatSession& chat : fixture.app.chats)
+		if (chat.native_session_id == "ses_parent") chat.memory_level = "off";
+	UAM_ASSERT_EQ(uam::memory_policy::Resolve(fixture.app, *fixture.Chat("ses_child")), std::string("off"));
+	UAM_ASSERT_EQ(uam::memory_policy::Resolve(fixture.app, *fixture.Chat("ses_grandchild")), std::string("off"));
 	// The parent hint is discovery data only; the saved link is the UAM parent, never a native ID.
 	UAM_ASSERT(ReadFile(AppPaths::UamChatFilePath(fixture.app.data_root, fixture.Chat("ses_child")->id)).find("native_parent_session_id") == std::string::npos);
 

@@ -1623,7 +1623,7 @@ UAM_TEST(RemoteEphemeralDiscoveryLeasePreservesOwnedAuthorityAndDurableChats)
 		chat.provider_id = "opencode-cli";
 		chat.execution_host_id = host.id;
 		chat.workspace_directory = temp.root.string();
-		chat.memory_enabled = false;
+		chat.memory_enabled = false; chat.memory_level = "off";
 		chat.remote_process_control_token = "private-owned-discovery-token";
 		const bool ephemeral = kind >= 3;
 		if (ephemeral) app.model_discovery_chats.push_back(chat);
@@ -7359,7 +7359,7 @@ namespace
 			chat.execution_host_id = "private-host";
 			chat.workspace_directory = temp.root.string();
 			chat.native_session_id = "private-native-session";
-			chat.memory_enabled = false;
+			chat.memory_enabled = false; chat.memory_level = "off";
 			chat.messages.push_back({.role = MessageRole::User, .content = "Previously saved remote history"});
 			ExecutionHost host;
 			host.id = chat.execution_host_id;
@@ -7501,7 +7501,7 @@ namespace
 			chat.native_session_id = "private-native-session";
 			chat.remote_process_exists = true;
 			chat.remote_process_control_token = token;
-			chat.memory_enabled = false;
+			chat.memory_enabled = false; chat.memory_level = "off";
 			chat.messages.push_back({.role = MessageRole::User, .content = "Previously saved remote history"});
 			ExecutionHost host;
 			host.id = chat.execution_host_id;
@@ -10168,7 +10168,7 @@ UAM_TEST(AcpRemoteDiscoveryCleanupGivesUpAfterBoundedAttempts)
 	chat.provider_id = "gemini-cli";
 	chat.execution_host_id = host.id;
 	chat.workspace_directory = temp.root.string();
-	chat.memory_enabled = false;
+	chat.memory_enabled = false; chat.memory_level = "off";
 	chat.remote_process_exists = true;
 	chat.remote_process_control_token = "private-discovery-authority";
 	app.model_discovery_chats.push_back(std::move(chat));

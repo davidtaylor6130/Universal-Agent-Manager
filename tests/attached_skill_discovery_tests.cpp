@@ -48,7 +48,7 @@ namespace
 			chat.provider_id = "gemini-cli";
 			chat.workspace_directory = fs::canonical(temp.root).string();
 			chat.approval_mode.clear();
-			chat.memory_enabled = false;
+			chat.memory_enabled = false; chat.memory_level = "off";
 			chat.messages.push_back({MessageRole::User, "Previously saved input"});
 			app.chats.push_back(chat);
 			UAM_ASSERT(ChatRepository::SaveChat(app.data_root, app.chats.front()));

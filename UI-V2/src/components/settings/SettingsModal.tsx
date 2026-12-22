@@ -59,7 +59,7 @@ import {
 } from '../../utils/themeStorage'
 import type { Provider } from '../../types/provider'
 import type { ComputerUseBackend, ExecutionHost, Session } from '../../types/session'
-import type { MemoryLevel } from '../../types/memory'
+import { memoryLevelInForce, type MemoryLevel } from '../../types/memory'
 import { MAX_ACTIVE_TURN_INACTIVITY_TIMEOUT_SECONDS, STREAM_LOOP_REPEAT_LIMIT_OPTIONS, sanitizeVoiceInputSettings } from '../../store/cpp/sanitizers'
 import { formatTimeoutDuration, TIMEOUT_RESTART_STEP_SECONDS } from '../chat/TimeoutStopNotice'
 import type { VoiceInputSettingsRequest } from '../../store/cpp/types'
@@ -2912,6 +2912,8 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
     }
 
     if (selectedSection === 'memory-settings') {
+      const activeSession = sessions.find((session) => session.id === activeSessionId)
+      const activeLevelInForce = activeSession && memoryLevelInForce(activeSession, memoryLevelDefault)
       return (
         <div className="grid gap-0">
           <SettingsSection title="Memory defaults">
@@ -2929,9 +2931,10 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
               }
             />
             
-            <Reveal open={Boolean(sessions.find((session) => session.id === activeSessionId))}><SettingRow title="Current chat memory" description="Default follows the provider policy."
-              status={memoryPolicySaving.chat ? 'Saving…' : undefined}
-              control={<MenuSelect label="Current chat memory policy" value={sessions.find((session) => session.id === activeSessionId)?.memoryLevel ?? 'default'} disabled={memoryPolicySaving.chat}
+            <Reveal open={activeSession !== undefined}><SettingRow title="Current chat memory" description="Default follows the parent chat or the provider policy."
+              status={memoryPolicySaving.chat ? 'Saving…' : activeSession?.memoryLevel && activeSession.memoryLevel !== activeLevelInForce
+                ? `In force now: ${MEMORY_POLICY_CHOICES.find((option) => option.id === activeLevelInForce)?.label}` : undefined}
+              control={<MenuSelect label="Current chat memory policy" value={activeSession?.memoryLevel ?? 'default'} disabled={memoryPolicySaving.chat}
                 options={MEMORY_POLICY_CHOICES.map((option) => ({ value: option.id, label: option.label, description: option.detail }))}
                 onChange={(level) => { if (activeSessionId) void saveMemoryPolicy('chat', () => setSessionMemoryLevel(activeSessionId, level as MemoryLevel)) }} />}>
 

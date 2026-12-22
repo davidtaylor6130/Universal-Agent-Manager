@@ -133,6 +133,8 @@ export interface Session {
   computerUse?: ComputerUseState
   memoryEnabled?: boolean
   memoryLevel?: MemoryLevel
+  /** The level that applies now, after a parent chat and the settings are followed. */
+  memoryLevelInForce?: MemoryLevel
   smallModelMode?: boolean
   memoryLastProcessedMessageCount?: number
   memoryLastProcessedAt?: string

@@ -111,7 +111,7 @@ UAM_TEST(ChatIconAsyncPublicationDoesNotReuseAnEarlierPromptMetadataReceipt)
 	std::optional<bool> prompt_result, icon_result;
 	bool matching_disk_icon = false;
 	uam::AppState app; app.data_root = temp.root / "data"; app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
-	ChatSession chat = AsyncIconChat(); chat.custom_icon = {"text", "A"}; chat.workspace_directory = temp.root.string(); chat.memory_enabled = false;
+	ChatSession chat = AsyncIconChat(); chat.custom_icon = {"text", "A"}; chat.workspace_directory = temp.root.string(); chat.memory_enabled = false; chat.memory_level = "off";
 	chat.native_session_id = "6a6f0f3b-1a0b-4a9c-8a01-444444444444";
 	chat.messages.push_back({.role = MessageRole::Assistant, .content = std::string(8 * 1024 * 1024, 'x')});
 	app.chats.push_back(std::move(chat)); UAM_ASSERT(ChatRepository::SaveChat(app.data_root, app.chats.front()));
