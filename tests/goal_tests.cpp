@@ -1146,6 +1146,41 @@ UAM_TEST(GoalProgressUsesOneStablePlanAndAcceptsExplicitEmptyRemainingWork)
 	UAM_ASSERT(goal.current_step.empty());
 }
 
+UAM_TEST(GoalProgressKeepsAStepVerifiedAheadOfAnEarlierOne)
+{
+	using Steps = std::vector<std::string>;
+	Goal goal;
+	goal.remaining_items = {"Step 1", "Step 2", "Step 3", "Step 4"};
+	goal.current_step = "Step 1";
+	uam::GoalService::ReviewDecision review;
+	review.decision = "continue";
+	review.has_progress_update = true;
+	const auto apply = [&](Steps completed, Steps remaining, const std::string& current)
+	{
+		review.completed_items = std::move(completed);
+		review.remaining_items = std::move(remaining);
+		review.current_step = current;
+		uam::acp_detail::ApplyGoalProgressUpdate(goal, review);
+	};
+	apply({"Step 1", "Step 3"}, {"Step 2", "Step 4"}, "Step 2");
+	UAM_ASSERT_EQ(goal.completed_items, (Steps{"Step 1", "Step 3"}));
+	UAM_ASSERT_EQ(goal.remaining_items, (Steps{"Step 2", "Step 4"}));
+	UAM_ASSERT_EQ(goal.current_step, std::string("Step 2"));
+	// The earlier step may then join in plan order or at the end; either way it is recorded.
+	apply({"Step 1", "Step 2", "Step 3"}, {"Step 4"}, "Step 4");
+	UAM_ASSERT_EQ(goal.completed_items, (Steps{"Step 1", "Step 2", "Step 3"}));
+	UAM_ASSERT_EQ(goal.remaining_items, (Steps{"Step 4"}));
+	// A finished step cannot return to the work left, and no step may be dropped, renamed or repeated.
+	for (const auto& [completed, remaining] : std::vector<std::pair<Steps, Steps>>{
+	         {{"Step 1", "Step 2"}, {"Step 3", "Step 4"}}, {{"Step 1", "Step 2", "Step 3"}, {}},
+	         {{"Step 1", "Step 2", "Step 3"}, {"Step four"}}, {{"Step 1", "Step 2", "Step 3", "Step 3"}, {"Step 4"}}})
+	{
+		apply(completed, remaining, "Step 4");
+		UAM_ASSERT_EQ(goal.completed_items, (Steps{"Step 1", "Step 2", "Step 3"}));
+		UAM_ASSERT_EQ(goal.remaining_items, (Steps{"Step 4"}));
+	}
+}
+
 UAM_TEST(GoalServiceStatusBlockerAndTokenUpdatesMarkParentAndClearActive)
 {
 	uam::AppState app;
