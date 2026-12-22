@@ -3419,8 +3419,8 @@ UAM_TEST(GitCommandBuildersNeutraliseRepositoryConfiguredPrograms)
 		return argv;
 	};
 	UAM_ASSERT(uam::vcs::HardenedGitArgv({"--literal-pathspecs", "-C", "/w s", "diff", "--numstat", "--", "show"}, false) ==
-	           with({"--literal-pathspecs", "-C", "/w s", "diff", "--no-ext-diff", "--no-textconv", "--numstat", "--", "show"}));
-	UAM_ASSERT(uam::vcs::HardenedGitArgv({"show", "HEAD"}, false) == with({"show", "--no-ext-diff", "--no-textconv", "HEAD"}));
+	           with({"--literal-pathspecs", "-C", "/w s", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--submodule=short", "--numstat", "--", "show"}));
+	UAM_ASSERT(uam::vcs::HardenedGitArgv({"show", "HEAD"}, false) == with({"show", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--submodule=short", "HEAD"}));
 	UAM_ASSERT(uam::vcs::HardenedGitArgv({"-c", "user.name=UAM", "show-ref", "diff"}, false) == with({"-c", "user.name=UAM", "show-ref", "diff"}));
 	UAM_ASSERT(uam::vcs::HardenedGitArgv({"status"}, true)[4] == std::string("core.hooksPath=NUL"));
 	UAM_ASSERT(uam::vcs::IsWindowsHostPlatform("Windows") && !uam::vcs::IsWindowsHostPlatform("linux"));
@@ -3430,15 +3430,15 @@ UAM_TEST(GitCommandBuildersNeutraliseRepositoryConfiguredPrograms)
 	const fs::path workspace = uam::paths::PathFromUtf8("/repo dir");
 	const std::string cwd = " -C " + uam::shell::EscapeArg(uam::paths::Utf8PathString(workspace)) + " ";
 	UAM_ASSERT_EQ(uam::vcs::HardenedGitShellCommandInDirectory(workspace, "--literal-pathspecs diff HEAD -- 'a b'"),
-	              prefix + cwd + "--literal-pathspecs diff --no-ext-diff --no-textconv HEAD -- 'a b'");
+	              prefix + cwd + "--literal-pathspecs diff --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ --submodule=short HEAD -- 'a b'");
 	UAM_ASSERT_EQ(uam::vcs::HardenedGitShellCommandInDirectory(workspace, "-c core.autocrlf=false apply --check p"),
 	              prefix + cwd + "-c core.autocrlf=false apply --check p");
 	UAM_ASSERT_EQ(uam::vcs::HardenedGitShellCommand("clone --quiet a b"), prefix + " clone --quiet a b");
 	// A quoted option value before the subcommand is one word, even when it contains spaces or the word diff.
 	UAM_ASSERT_EQ(uam::vcs::HardenedGitShellCommand("--work-tree='/a diff b' diff --name-status"),
-	              prefix + " --work-tree='/a diff b' diff --no-ext-diff --no-textconv --name-status");
+	              prefix + " --work-tree='/a diff b' diff --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ --submodule=short --name-status");
 	UAM_ASSERT_EQ(uam::vcs::HardenedGitShellCommand("--work-tree=\"C:\\a diff\\\\\" diff -z"),
-	              prefix + " --work-tree=\"C:\\a diff\\\\\" diff --no-ext-diff --no-textconv -z");
+	              prefix + " --work-tree=\"C:\\a diff\\\\\" diff --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ --submodule=short -z");
 	UAM_ASSERT_EQ(uam::vcs::HardenedGitShellCommandInDirectory(workspace, "status --porcelain=v1 -z"), prefix + cwd + "status --porcelain=v1 -z");
 }
 

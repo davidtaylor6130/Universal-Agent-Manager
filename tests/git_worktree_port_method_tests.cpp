@@ -1447,3 +1447,67 @@ UAM_TEST(GitWorktreeSnapshotPortKeepsAWorktreeWithIgnoredFiles)
 	if (!again.ok) throw TestFailure(again.message);
 	UAM_ASSERT_EQ(uam::io::ReadTextFile(worktree / "local.env"), "only here\n");
 }
+
+UAM_TEST(GitWorktreePatchPortIgnoresTheUsersOwnGitSettings)
+{
+	if (!GitAvailableForTests()) return;
+	for (const std::string setting : {"diff.noprefix=true", "diff.mnemonicPrefix=true", "diff.srcPrefix=old/", "color.ui=always", "color.diff=always", "diff.submodule=log", "diff.context=0",
+	         "diff.interHunkContext=9", "apply.whitespace=fix", "apply.whitespace=error", "apply.ignoreWhitespace=change", "status.showUntrackedFiles=no"})
+		for (const bool snapshot : {false, true})
+		{
+			TempDir temporary("uam-port-settings");
+			const fs::path source = temporary.root / "source";
+			UAM_ASSERT(uam::io::WriteTextFile(source / "lines.txt", "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\n"));
+			if (!snapshot)
+			{
+				UAM_ASSERT(RunGitForTest(source, "init"));
+				UAM_ASSERT(RunGitForTest(source, "add ."));
+				UAM_ASSERT(RunGitForTest(source, "-c user.email=fixture@example.test -c user.name=Fixture commit -m baseline"));
+			}
+			uam::AppState app;
+			app.data_root = temporary.root / "data";
+			app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+			app.settings.git_snapshot_plain_folders = true;
+			app.chats.push_back(ChatDomainService().CreateNewChat("", "codex-cli"));
+			ChatSession& chat = app.chats.front();
+			chat.workspace_directory = source.string();
+			const ScopedEnvVar user_setting("GIT_CONFIG_PARAMETERS", "'" + setting + "'");
+			const uam::GitWorktreeOperationResult created = uam::GitWorktreeService().CreateForChat(app, chat);
+			if (!created.ok) throw TestFailure(setting + ": " + created.message);
+			const fs::path worktree = uam::paths::PathFromUtf8(chat.workspace_worktree_directory);
+			const std::string edited = "one\nchanged \ttwo  \nthree\nfour\nfive\nsix\nseven\neight\nadded  \nnine\nten\n";
+			UAM_ASSERT(uam::io::WriteTextFile(worktree / "lines.txt", edited));
+			UAM_ASSERT(uam::io::WriteTextFile(worktree / "new.txt", "untracked  \n"));
+			const uam::GitWorktreeOperationResult ported = uam::GitWorktreeService().PortChatChanges(app, chat);
+			if (!ported.ok) throw TestFailure(setting + (snapshot ? " (snapshot): " : ": ") + ported.message);
+			UAM_ASSERT_EQ(uam::io::ReadTextFile(source / "lines.txt"), edited);
+			UAM_ASSERT_EQ(uam::io::ReadTextFile(source / "new.txt"), "untracked  \n");
+			UAM_ASSERT(!fs::exists(worktree));
+		}
+}
+
+UAM_TEST(GitWorktreePatchPortCarriesMoreThanUamCanCapture)
+{
+	if (!GitAvailableForTests()) return;
+	PortFixture fixture("patch");
+	fs::remove(fixture.worktree / "private.txt");
+	std::string large;
+	while (large.size() < 6U * 1024U * 1024U) large += "line " + std::to_string(large.size()) + " of a generated file\n";
+	UAM_ASSERT(uam::io::WriteTextFile(fixture.worktree / "large.txt", large));
+	const uam::GitWorktreeOperationResult ported = Port(fixture);
+	if (!ported.ok) throw TestFailure(ported.message.substr(0, 400));
+	UAM_ASSERT(uam::io::ReadTextFile(fixture.source / "large.txt") == large);
+	UAM_ASSERT(fs::exists(ported.patch_path));
+}
+
+UAM_TEST(GitWorktreePatchPortFailureLeavesTheWorktreeUnstaged)
+{
+	if (!GitAvailableForTests()) return;
+	PortFixture fixture("patch");
+	UAM_ASSERT(uam::io::WriteTextFile(fixture.worktree / "new.txt", "new\n"));
+	UAM_ASSERT(uam::io::WriteTextFile(fixture.app.data_root / "worktrees" / "patches", "in the way of the patch folder"));
+	const uam::GitWorktreeOperationResult failed = Port(fixture);
+	UAM_ASSERT(!failed.ok && failed.message == "Failed to write patch file.");
+	UAM_ASSERT_EQ(PortGitOutput(fixture.worktree, "status --porcelain"), "?? new.txt");
+	fixture.AssertRetained();
+}

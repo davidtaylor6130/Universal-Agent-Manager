@@ -911,7 +911,8 @@ namespace uam
 			}
 
 			std::string status;
-			if (!GitOutput(repo, "status --porcelain" + pathspec, &status, error_out, stop_token))
+			// Named, so `status.showUntrackedFiles=no` in the user's own Git settings never hides new files.
+			if (!GitOutput(repo, "status --porcelain --untracked-files=normal" + pathspec, &status, error_out, stop_token))
 			{
 				return false;
 			}
@@ -2786,7 +2787,7 @@ namespace uam
 		}
 		else if (managed_repository)
 		{
-			const ProcessExecutionResult clone = RunCommand(uam::vcs::HardenedGitShellCommand("clone --no-hardlinks --quiet " +
+			const ProcessExecutionResult clone = RunCommand(uam::vcs::HardenedGitShellCommand("clone --no-hardlinks --quiet --origin origin " +
 			    uam::shell::EscapeArg(uam::paths::Utf8PathString(parent_repository)) + " " +
 			    uam::shell::EscapeArg(uam::paths::Utf8PathString(repository))));
 			if (!CommandSucceeded(clone) ||
@@ -3342,11 +3343,18 @@ namespace uam
 				    GitOutput(worktree, "merge-base HEAD " + uam::shell::EscapeArg(upstream), &pulled) && IsGitObjectId(pulled)) base_ref = pulled;
 			}
 
+			// Whatever the outcome, the worktree's index goes back to the chat's own commit.
+			std::string reset_error;
+			const auto reset_index = [&] { return GitCommand(worktree, "reset --mixed HEAD", &reset_error); };
 			if (!StageOutsideAttachmentCopies(worktree, &result.message))
 			{
+				(void)reset_index();
 				return result;
 			}
-			ProcessExecutionResult diff_result;
+			// Git writes the patch itself, so its size is not limited to what UAM can capture.
+			const std::filesystem::path patch_path = uam::paths::AbsolutePathNoThrow(PatchPathForChat(app, chat.id));
+			const std::string patch_argument = uam::shell::EscapeArg(uam::paths::Utf8PathString(patch_path));
+			const auto remove_patch = [&] { std::error_code ec; std::filesystem::remove(patch_path, ec); };
 			std::vector<ContractedSourceFile> contracted;
 			const bool complete = [&]
 			{
@@ -3360,16 +3368,20 @@ namespace uam
 					return false;
 				}
 				if (result.status.managed_repository && ManagedSourceHasConflicts(repository, source, staged, mirror, contracted, result.message)) return false;
-				// Personal Git settings such as diff.noprefix must not change what git apply reads back.
-				diff_result = RunCommand(BuildGitCommandInDirectory(worktree, "diff --binary --no-color --no-ext-diff --no-textconv --src-prefix=a/ --dst-prefix=b/ --cached " + uam::shell::EscapeArg(base_ref)));
-				if (diff_result.output_truncated) result.message = "The chat's changes are too large to port as one patch.";
-				else if (!CommandSucceeded(diff_result)) result.message = CommandOutputAndErrorOr(diff_result, "Git could not write the chat's changes as a patch.");
-				return result.message.empty();
+				if (!uam::paths::CreateDirectoriesNoThrow(patch_path.parent_path()))
+				{
+					result.message = "Failed to write patch file.";
+					return false;
+				}
+				const ProcessExecutionResult written = RunCommand(BuildGitCommandInDirectory(worktree, "diff --binary --unified=3 --inter-hunk-context=0 --cached --output=" + patch_argument + " " + uam::shell::EscapeArg(base_ref)));
+				if (CommandSucceeded(written)) return true;
+				remove_patch();
+				result.message = CommandOutputAndErrorOr(written, "Git could not write the chat's changes as a patch.");
+				return false;
 			}();
-			// Whatever the outcome, the worktree's index goes back to the chat's own commit.
-			std::string reset_error;
-			if (!GitCommand(worktree, "reset --mixed HEAD", &reset_error) && complete)
+			if (!reset_index() && complete)
 			{
+				remove_patch();
 				result.message = reset_error;
 				return result;
 			}
@@ -3395,17 +3407,17 @@ namespace uam
 				    ". Delete " + uam::paths::PortablePathString(worktree) + " when you no longer need it."));
 			};
 
-			const std::string patch = diff_result.output;
-			if (uam::strings::IsBlank(patch))
-			{
-				return_to_source("There were no chat changes to port, so UAM returned to the source folder.");
-				return result;
-			}
-
-			const std::filesystem::path patch_path = PatchPathForChat(app, chat.id);
-			if (!uam::io::WriteTextFile(patch_path, patch))
+			std::error_code patch_error;
+			const std::uintmax_t patch_size = std::filesystem::file_size(patch_path, patch_error);
+			if (patch_error)
 			{
 				result.message = "Failed to write patch file.";
+				return result;
+			}
+			if (patch_size == 0)
+			{
+				remove_patch();
+				return_to_source("There were no chat changes to port, so UAM returned to the source folder.");
 				return result;
 			}
 
@@ -3423,9 +3435,11 @@ namespace uam
 				restore_keywords();
 				return result;
 			}
+			// The user's own whitespace settings would change what is written, or refuse it.
+			const std::string apply = "-c apply.whitespace=nowarn -c apply.ignoreWhitespace=no apply -p1 ";
 			if (result.status.managed_repository)
 			{
-				const ProcessExecutionResult check_result = RunCommand(BuildGitCommandInDirectory(source, "-c core.autocrlf=false apply --check " + uam::shell::EscapeArg(uam::paths::Utf8PathString(patch_path))));
+				const ProcessExecutionResult check_result = RunCommand(BuildGitCommandInDirectory(source, "-c core.autocrlf=false " + apply + "--check " + patch_argument));
 				if (!CommandSucceeded(check_result))
 				{
 					restore_keywords();
@@ -3435,7 +3449,7 @@ namespace uam
 				}
 			}
 			if (app.worktree_cleanup_family && !ManagedSubagentControlService::ValidateWorktreeFamily(*app.worktree_cleanup_family, &result.message)) { restore_keywords(); return result; }
-			ProcessExecutionResult apply_result = RunCommand(BuildGitCommandInDirectory(source, std::string(result.status.managed_repository ? "-c core.autocrlf=false apply " : "apply --3way ") + uam::shell::EscapeArg(uam::paths::Utf8PathString(patch_path))));
+			ProcessExecutionResult apply_result = RunCommand(BuildGitCommandInDirectory(source, (result.status.managed_repository ? "-c core.autocrlf=false " + apply : apply + "--3way ") + patch_argument));
 			if (!CommandSucceeded(apply_result))
 			{
 				restore_keywords();
