@@ -714,7 +714,7 @@ void PortMirrorChatBack(const bool own_branch)
 	fs::remove(worktree / "old@2.txt");
 	UAM_ASSERT(RunGitForTest(worktree, "-c user.email=fixture@example.test -c user.name=Fixture commit -am chat"));
 	const fs::path repository = uam::SvnGitMirrorChatRepositoryOf(worktree, uam::CreateSvnGitMirrorRunner());
-	const uam::SvnGitMirrorResult pulled = uam::PullSvnGitMirrorChat({svn.app.data_root, svn.workspace, {}, {}}, repository, uam::CreateSvnGitMirrorRunner());
+	const uam::SvnGitMirrorResult pulled = uam::PullSvnGitMirrorChat({svn.app.data_root, svn.workspace, {}, {}}, repository, isolated.workspace_branch_name, uam::CreateSvnGitMirrorRunner());
 	if (!pulled.ok) throw TestFailure(pulled.error);
 	UAM_ASSERT(RunGitForTest(worktree, "-c user.email=fixture@example.test -c user.name=Fixture rebase"));
 	UAM_ASSERT_EQ(ReadFile(worktree / "plain.txt"), std::string("theirs\n"));
