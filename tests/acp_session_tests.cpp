@@ -3355,6 +3355,32 @@ UAM_TEST(RemoteRecoveryHydrationFailureRetriesAfterChatRepair)
 	UAM_ASSERT_EQ(app.acp_sessions.size(), static_cast<std::size_t>(1));
 	UAM_ASSERT(app.remote_recovery_hydration_retry_not_before_by_chat_id.empty());
 
+	// UAM closed after saving a prompt for delivery and before its turn was confirmed.
+	uam::AppState prepared_app;
+	prepared_app.data_root = temp.root;
+	ChatSession prepared = chat;
+	prepared.id = "prepared-remote-hydration-retry";
+	prepared.remote_turn_reconnect_pending = false;
+	uam::AcpQueuedUserPromptState outgoing;
+	outgoing.text = "Continue remotely.";
+	outgoing.prepared_for_delivery = true;
+	outgoing.prepared_user_message_count = 1;
+	prepared.acp_queued_prompts.push_back(outgoing);
+	prepared.acp_dispatched_queued_prompt_count = 1;
+	prepared_app.chats.push_back(prepared);
+	UAM_ASSERT_EQ(uam::RestoreRemoteAcpSessionsAfterRestart(prepared_app), static_cast<std::size_t>(0));
+	UAM_ASSERT_EQ(uam::RetryPendingRemoteAcpSessionHydration(prepared_app), static_cast<std::size_t>(0));
+	UAM_ASSERT(prepared_app.remote_recovery_hydration_retry_not_before_by_chat_id.contains(prepared.id));
+	ChatSession repaired = prepared;
+	repaired.messages.push_back({.role = MessageRole::User, .content = outgoing.text, .acp_prompt_not_sent = true});
+	UAM_ASSERT(ChatRepository::SaveChat(temp.root, repaired));
+	prepared_app.remote_recovery_hydration_retry_not_before_by_chat_id[prepared.id] = 0.0;
+	(void)uam::RetryPendingRemoteAcpSessionHydration(prepared_app);
+	UAM_ASSERT_EQ(prepared_app.acp_sessions.size(), static_cast<std::size_t>(1));
+	UAM_ASSERT_EQ(prepared_app.acp_sessions.front()->queued_prompt, outgoing.text);
+	UAM_ASSERT(prepared_app.acp_sessions.front()->processing);
+	UAM_ASSERT(prepared_app.remote_recovery_hydration_retry_not_before_by_chat_id.empty());
+
 	uam::AppState deleted_app;
 	ChatSession deleted_chat = chat;
 	deleted_chat.id = "deleted-remote-hydration-retry";

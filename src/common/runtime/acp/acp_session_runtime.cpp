@@ -1626,7 +1626,10 @@ namespace uam
 		     iterator != app.remote_recovery_hydration_retry_not_before_by_chat_id.end();)
 		{
 			const ChatSession* chat = ChatDomainService().FindChatById(app, iterator->first);
-			if (chat == nullptr || !chat->remote_turn_reconnect_pending || chat->imported_read_only ||
+			// A prompt saved for delivery is recovered like a running turn; restore leaves it here until the chat can be read.
+			const bool recovery_pending = chat != nullptr && (chat->remote_turn_reconnect_pending ||
+			    (chat->acp_dispatched_queued_prompt_count == 1 && !chat->acp_queued_prompts.empty() && chat->acp_queued_prompts.front().prepared_for_delivery));
+			if (!recovery_pending || chat->imported_read_only ||
 			    chat->execution_host_id == uam::execution_hosts::kLocalHostId ||
 			    FindAcpSessionForChat(app, iterator->first) != nullptr)
 				iterator = app.remote_recovery_hydration_retry_not_before_by_chat_id.erase(iterator);
