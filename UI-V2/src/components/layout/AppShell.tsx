@@ -638,7 +638,7 @@ function NotificationsPanel({
         <div ref={headingRef} tabIndex={-1} data-notifications-heading className="flex min-w-0 flex-1 items-center gap-2 text-sm font-semibold outline-none" style={{ color: 'var(--text)' }}>
           <Bell size={16} aria-hidden /> Notifications
           {notifications.length > 0 && (
-            <span className="rounded-full px-1.5 text-[11px] font-medium leading-[18px] tabular-nums" style={{ background: 'var(--surface-high)', color: 'var(--text-2)' }}>{notifications.length}</span>
+            <span className="rounded-full px-1.5 text-xs font-medium leading-[18px] tabular-nums" style={{ background: 'var(--surface-high)', color: 'var(--text-2)' }}>{notifications.length}</span>
           )}
         </div>
         {notifications.length > 0 && (
@@ -683,7 +683,7 @@ function NotificationsPanel({
               {confirmingFolder ? <>Remove “{confirmingFolder.name}” from Universal Agent Manager and delete {confirmingChats}? The directory on disk will not be deleted.</> : null}
             </ConfirmDialog>
             {groups.flatMap((group) => [
-                <div key={`group-${group.label}`} className="uam-np-group">{group.label}</div>,
+                <div key={`group-${group.label}`} className="uam-label uam-np-group">{group.label}</div>,
                 ...group.items.map((notification) => {
                   const tone = notification.failure ? 'error' : notification.warning ? 'warning' : notification.notice === 'success' ? 'success' : 'info'
                   const ToneIcon = tone === 'error' ? CircleAlert : tone === 'warning' ? AlertTriangle : tone === 'success' ? CheckCircle2 : Info
@@ -822,7 +822,7 @@ function RightActivityRail({ alertCount, alertsOpen, monitor, updatesOpen, onTog
           onClick={onToggleAlerts}
         />
         {alertCount > 0 && (
-          <span className="absolute -right-1.5 -top-1.5 pointer-events-none min-w-4 rounded-full px-1 text-center text-[10px] font-bold leading-4" style={{ background: 'var(--accent)', color: 'var(--on-accent)' }} aria-hidden>
+          <span className="absolute -right-1.5 -top-1.5 pointer-events-none min-w-4 rounded-full px-1 text-center text-xs font-semibold leading-4" style={{ background: 'var(--accent)', color: 'var(--on-accent)' }} aria-hidden>
             {alertCount}
           </span>
         )}
@@ -836,7 +836,7 @@ function RightActivityRail({ alertCount, alertsOpen, monitor, updatesOpen, onTog
           onClick={onToggleUpdates}
         />
         {runtimeUpdateCount > 0 && (
-          <span className="absolute -right-1.5 -top-1.5 pointer-events-none min-w-4 rounded-full px-1 text-center text-[10px] font-bold leading-4" style={{ background: 'var(--accent)', color: 'var(--on-accent)' }} aria-hidden>
+          <span className="absolute -right-1.5 -top-1.5 pointer-events-none min-w-4 rounded-full px-1 text-center text-xs font-semibold leading-4" style={{ background: 'var(--accent)', color: 'var(--on-accent)' }} aria-hidden>
             {runtimeUpdateCount}
           </span>
         )}

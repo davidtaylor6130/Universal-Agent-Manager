@@ -3,7 +3,7 @@
   display: inline-block;
   width: 44px;
   height: 4px;
-  border-radius: 999px;
+  border-radius: var(--r-full);
   background: var(--surface-high);
   overflow: hidden;
 }
@@ -24,7 +24,7 @@
   gap: 6px;
   height: 20px;
   padding: 0 8px;
-  border-radius: 999px;
+  border-radius: var(--r-full);
   font-size: var(--fs-xs);
   font-weight: 500;
   background: var(--surface-up);
@@ -59,17 +59,17 @@
   width: 64px;
   height: 4px;
   border: 0;
-  border-radius: 999px;
+  border-radius: var(--r-full);
   overflow: hidden;
   background: var(--surface-high);
 }
-.uam-goal-progress::-webkit-progress-bar { background: var(--surface-high); border-radius: 999px; }
+.uam-goal-progress::-webkit-progress-bar { background: var(--surface-high); border-radius: var(--r-full); }
 .uam-goal-progress::-webkit-progress-value {
   background: var(--accent);
-  border-radius: 999px;
+  border-radius: var(--r-full);
   transition: inline-size var(--dur-base) var(--ease-out-soft);
 }
-.uam-goal-progress::-moz-progress-bar { background: var(--accent); border-radius: 999px; }
+.uam-goal-progress::-moz-progress-bar { background: var(--accent); border-radius: var(--r-full); }
 
 /* Overflow menu pops in from the trigger and fades out faster than it enters. */
 .uam-goal-menu {

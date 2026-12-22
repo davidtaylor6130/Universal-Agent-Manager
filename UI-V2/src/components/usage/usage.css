@@ -30,10 +30,6 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  font-size: var(--fs-xs);
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--text-3);
 }
 
 

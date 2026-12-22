@@ -5,11 +5,6 @@
 /* Section labels (Needs attention, Favorites, provider names). */
 .uam-np-group {
   padding: var(--sp-2) var(--sp-2) var(--sp-1);
-  font-size: var(--fs-xs);
-  font-weight: 500;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--text-3);
 }
 
 /* A qualifier after a provider label, such as Best effort for the Custom ACP agent. */
@@ -118,19 +113,7 @@
   color: var(--text-3);
   pointer-events: none;
 }
-.uam-np-search input {
-  width: 100%;
-  height: 30px;
-  padding: 0 var(--sp-2) 0 28px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-sm);
-  background: var(--bg);
-  color: var(--text);
-  font-size: var(--fs-sm);
-  transition: border-color var(--dur-fast) var(--ease);
-}
-.uam-np-search input::placeholder { color: var(--text-3); }
-.uam-np-search input:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-inset); }
+.uam-np-search input { width: 100%; padding-left: 28px; }
 
 /* Provider rail: one indicator glides between entries. */
 .uam-np-rail { position: relative; }
@@ -208,7 +191,7 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   padding: 0 var(--sp-1);
-  border-radius: 4px;
+  border-radius: var(--r-sm);
   font-family: var(--font-mono);
   font-size: var(--fs-xs);
   font-weight: 400;

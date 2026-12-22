@@ -3,7 +3,7 @@ import { ArrowDownToLine, ArrowUpFromLine, CheckCircle2, Info, ChevronRight, Cir
 import { useAppStore, type VcsChangedFile, type VcsCommitStatus, type VcsType } from '../../store/useAppStore'
 import type { SvnMirrorCommit, SvnMirrorState, VcsMergeSource, VcsOpenInAction, VcsResolveChoice, VcsUpdateResult } from '../../store/cpp/types'
 import { createRequestId } from '../../ipc/cefBridge'
-import { Button, ConfirmDialog, Dialog, IconButton, MenuItem, MenuSelect, Notice, Presence, RowButton, SectionHeader, Tab, Tabs, Tooltip, ViewportMenu, usePresence } from '../ui'
+import { Button, ConfirmDialog, Dialog, Disclosure, IconButton, MenuItem, MenuSelect, Notice, Presence, RowButton, SectionHeader, Tab, Tabs, Tooltip, ViewportMenu, usePresence } from '../ui'
 import { RepositoryDiffDialog } from '../shared/RepositoryDiffDialog'
 import { MERGE_TRACKING_LABEL, MERGE_TRACKING_NAME, MERGE_TRACKING_PROPERTY, MERGE_TRACKING_STAT, MERGE_TRACKING_TOOLTIP, MergeTrackingMark, isSvnMergeTrackingRow } from '../shared/svnMergeTracking'
 import { RecordedChatEdits } from './RecordedChatEdits'
@@ -952,10 +952,10 @@ export function VcsCommitPanel() {
               </span>
             </div>
           )}
-          {commitOutput && <details className="mb-3 text-xs"><summary className="cursor-pointer" style={{ color: 'var(--text-3)' }}>Command output</summary><pre className="mt-2 max-h-32 overflow-auto whitespace-pre-wrap break-words font-mono text-[11px]" style={{ color: 'var(--text-2)' }}>{commitOutput}</pre></details>}
+          {commitOutput && <Disclosure className="mb-3" summary="Command output"><pre className="max-h-32 overflow-auto whitespace-pre-wrap break-words font-mono text-xs" style={{ color: 'var(--text-2)' }}>{commitOutput}</pre></Disclosure>}
           <div className="mb-2 flex items-center gap-2 text-xs" style={{ color: 'var(--text-2)' }}>
             {snapshot ? (
-              <span className="rounded px-1.5 py-0.5 text-[10px] font-semibold" title={snapshot.sourceDirectory} style={{ background: 'var(--surface-up)', color: 'var(--text-2)' }}>Local snapshot (Git)</span>
+              <span className="rounded-sm px-1.5 py-0.5 text-xs font-semibold" title={snapshot.sourceDirectory} style={{ background: 'var(--surface-up)', color: 'var(--text-2)' }}>Local snapshot (Git)</span>
             ) : status.vcsTypes.length > 1 ? (
               <MenuSelect
                 label="VCS"
@@ -964,7 +964,7 @@ export function VcsCommitPanel() {
                 onChange={(type) => { void refresh(type as VcsType) }}
               />
             ) : (
-              <span className="rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold" style={{ background: 'var(--surface-up)', color: 'var(--text-2)' }}>{status.available ? status.activeVcsType.toUpperCase() : 'NONE'}</span>
+              <span className="rounded-sm px-1.5 py-0.5 font-mono text-xs font-semibold" style={{ background: 'var(--surface-up)', color: 'var(--text-2)' }}>{status.available ? status.activeVcsType.toUpperCase() : 'NONE'}</span>
             )}
             <GitBranch size={13} aria-hidden style={{ color: 'var(--text-3)' }} />
             <Tooltip label={mixedRevision ? `This working copy holds items from ${shownRevision.split(':').join(' to r')}. Update brings them all to the newest revision.` : undefined}>
@@ -982,7 +982,7 @@ export function VcsCommitPanel() {
             {/* The path keeps the row's width: the buttons move below it when both do not fit, and a long path breaks only
                 after a slash (a single overlong folder name breaks where it must). */}
             <span className="flex min-w-0 flex-[1_1_auto] items-center gap-2" data-svn-mirror-path>
-              <span className="shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold" style={{ background: 'var(--surface-up)', color: 'var(--text-2)' }}>SVN</span>
+              <span className="shrink-0 rounded-sm px-1.5 py-0.5 font-mono text-xs font-semibold" style={{ background: 'var(--surface-up)', color: 'var(--text-2)' }}>SVN</span>
               <span className="min-w-0 break-words font-mono" title={mirror.svnPath} style={{ color: 'var(--text)' }}>
                 {(mirror.svnPath || '-').split('/').map((segment, index, segments) => <Fragment key={index}>{segment}{index < segments.length - 1 && <>/<wbr /></>}</Fragment>)}
                 {mirror.revision > 0 && <span className="whitespace-nowrap">{` · r${mirror.revision}`}</span>}
@@ -1055,11 +1055,11 @@ export function VcsCommitPanel() {
                   </span>
                   <span className="uam-rv-file__stat">
                     {mergeTracking ? (
-                      <span className="text-[11px]" style={{ color: 'var(--text-3)' }}>{MERGE_TRACKING_STAT}</span>
+                      <span className="text-xs" style={{ color: 'var(--text-3)' }}>{MERGE_TRACKING_STAT}</span>
                     ) : !lineStatsReady ? (
-                      <span className="font-mono text-[11px]" style={{ color: 'var(--text-3)' }}>...</span>
+                      <span className="font-mono text-xs" style={{ color: 'var(--text-3)' }}>...</span>
                     ) : file.binary ? (
-                      <span className="font-mono text-[11px]" style={{ color: 'var(--text-3)' }}>BIN</span>
+                      <span className="font-mono text-xs" style={{ color: 'var(--text-3)' }}>BIN</span>
                     ) : (
                       <span className="uam-rv-stat">
                         <ChangeBar additions={file.additions} deletions={file.deletions} max={maxChange} />
@@ -1105,7 +1105,7 @@ export function VcsCommitPanel() {
         <div className="flex flex-1 flex-col p-3">
           <div className="mb-2 flex items-center gap-2">
             <input
-              className="uam-rv-field min-w-0 flex-1"
+              className="uam-field min-w-0 flex-1"
               placeholder="Summary"
               aria-label="Commit summary"
               value={title}
@@ -1119,7 +1119,7 @@ export function VcsCommitPanel() {
             />
           </div>
           <textarea
-            className="uam-rv-field mb-2 min-h-16 max-h-40 w-full flex-1 resize-none"
+            className="uam-field uam-field--area mb-2 min-h-16 max-h-40 w-full flex-1 resize-none"
             placeholder="Description"
             aria-label="Commit description"
             value={description}

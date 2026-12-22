@@ -183,7 +183,7 @@ export function ChatSearchBar({
                   <button
                     type="button"
                     role="menuitem"
-                    className="uam-sb-target rounded px-1.5 py-0.5 text-xs"
+                    className="uam-sb-target rounded-sm px-1.5 py-0.5 text-xs"
                     style={{ border: '1px solid var(--border)', color: 'var(--text-3)' }}
                     onClick={() => {
                       if (deepSearch) onToggleDeepSearch()
@@ -197,12 +197,12 @@ export function ChatSearchBar({
 
               <MenuItem
                 checked={deepSearch}
-                className="mb-2 rounded"
+                className="mb-2 rounded-sm"
                 label="Search contents"
                 onClick={onToggleDeepSearch}
               />
 
-              <div className="mb-1 text-xs uppercase" style={{ color: 'var(--text-3)', letterSpacing: '0.08em' }}>
+              <div className="uam-label mb-1">
                 State
               </div>
               <div className="mb-2 space-y-1">
@@ -213,7 +213,7 @@ export function ChatSearchBar({
                     <MenuItem
                       key={option.id}
                       checked={active}
-                      className="rounded"
+                      className="rounded-sm"
                       label={option.label}
                       onClick={() => onToggleStatusFilter(option.id)}
                     />
@@ -221,7 +221,7 @@ export function ChatSearchBar({
                 })}
               </div>
 
-              <div className="mb-1 text-xs uppercase" style={{ color: 'var(--text-3)', letterSpacing: '0.08em' }}>
+              <div className="uam-label mb-1">
                 Provider
               </div>
               {/* Even grid: 3–6 columns chosen so rows fill evenly (6 → 6, 7 → 4+3, 8 → 4+4). */}

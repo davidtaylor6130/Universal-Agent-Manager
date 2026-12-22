@@ -178,9 +178,8 @@ describe('commit panel layout', () => {
       await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Select owned-by-a.ts"]')!.click())
       typeSummary('Summary')
       await act(async () => commitButton().click())
-      const output = host.querySelector('details')!
-      expect(output.querySelector('summary')!.textContent).toBe('Command output')
-      expect(output.open).toBe(false)
+      const output = [...host.querySelectorAll('.uam-disclosure')].find((item) => item.querySelector('button')!.textContent === 'Command output')!
+      expect(output.querySelector('button')!.getAttribute('aria-expanded')).toBe('false')
       expect(output.querySelector('pre')!.textContent).toBe('[main abc123] Summary')
     } finally { act(() => useAppStore.setState({ commitVcsChanges: original })) }
   })

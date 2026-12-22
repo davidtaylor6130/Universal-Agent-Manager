@@ -172,7 +172,7 @@ export function MenuSelect({
             setOpen(true)
           }
         }}
-        className="uam-menu-select__trigger flex w-full items-center justify-between gap-2 rounded-md px-3 py-2 text-left text-sm"
+        className="uam-menu-select__trigger flex w-full items-center justify-between gap-2 text-left"
       >
         <span className="flex min-w-0 items-center gap-2 truncate">
           {selected?.icon && <span data-menu-select-icon aria-hidden className="shrink-0">{selected.icon}</span>}
@@ -194,7 +194,7 @@ export function MenuSelect({
         >
           {listHeader && <div role="note" className="sticky -top-1 z-[1] px-2 pb-1.5 pt-1 text-xs" style={{ color: 'var(--text-2)', background: 'var(--surface)', borderBottom: '1px solid var(--border)' }}>{listHeader}</div>}
           {options.map((option, index) => [
-            option.group && option.group !== options[index - 1]?.group && <div key={`group:${option.group}`} role="presentation" className="px-2 pb-1 pt-2 text-[10px] font-semibold uppercase tracking-wider" style={{ color: 'var(--text-3)' }}>{option.group}</div>,
+            option.group && option.group !== options[index - 1]?.group && <div key={`group:${option.group}`} role="presentation" className="uam-label px-2 pb-1 pt-2">{option.group}</div>,
             <button
               key={option.value}
               ref={(element) => { optionRefs.current[index] = element }}
@@ -208,14 +208,14 @@ export function MenuSelect({
                 onChange(option.value)
                 close()
               }}
-              className={`uam-menu-select__option flex w-full items-start gap-2 rounded px-2 py-2 text-left text-sm${option.value === value ? ' is-selected' : ''}`}
+              className={`uam-menu-select__option flex w-full items-start gap-2 rounded-sm px-2 py-2 text-left text-sm${option.value === value ? ' is-selected' : ''}`}
             >
               {option.icon && <span data-menu-select-icon aria-hidden className="mt-0.5 shrink-0">{option.icon}</span>}
               <span className="min-w-0 flex-1" style={matchTriggerWidth ? { overflowWrap: 'anywhere' } : undefined}>
                 {option.badge
                   ? <span className="flex min-w-0 items-center gap-2"><span className="min-w-0">{option.label}</span><Badge>{option.badge}</Badge></span>
                   : <span className="block">{option.label}</span>}
-                {option.description && <span className="block text-[11px]" style={{ color: 'var(--text-3)' }}>{option.description}</span>}
+                {option.description && <span className="block text-xs" style={{ color: 'var(--text-3)' }}>{option.description}</span>}
               </span>
               <Check size={13} aria-hidden className="mt-0.5 shrink-0" style={{ opacity: option.value === value ? 1 : 0 }} />
             </button>,

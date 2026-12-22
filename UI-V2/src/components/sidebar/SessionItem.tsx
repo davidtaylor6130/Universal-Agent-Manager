@@ -708,24 +708,24 @@ export const SessionItem = memo(function SessionItem({ sessionId, session, famil
           <div {...openProps} className="uam-sb-row__open uam-sb-activity flex min-w-0 flex-1 flex-col gap-0.5">
             <div className="flex min-w-0 items-center gap-2 [&>img]:h-4">
               <CustomIcon icon={sessionSummary.customIcon} fallback={null} />
-              <span className="block min-w-0 flex-1 truncate text-[13px] leading-5" style={{ color: isActive || selected ? 'var(--text)' : 'var(--text-2)' }}>{sessionName}</span>
+              <span className="block min-w-0 flex-1 truncate text-base leading-5" style={{ color: isActive || selected ? 'var(--text)' : 'var(--text-2)' }}>{sessionName}</span>
               {lifecycleStatus?.type === 'processing' ? (
-                <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium tabular-nums" style={{ color: 'var(--info)' }}>
+                <span className="inline-flex shrink-0 items-center gap-1 text-xs font-medium tabular-nums" style={{ color: 'var(--info)' }}>
                   <CircleDashed size={12} className="uam-working-ring shrink-0" aria-hidden />
                   <span>Working</span>
                   {workingStartedAtMs !== null && <span aria-hidden><WorkingDuration startedAtMs={workingStartedAtMs} /></span>}
                 </span>
               ) : activityStatus ? (
                 // Done and Snooze (siblings below) overlay the status/time on hover so the row never reflows.
-                <span className={`inline-flex shrink-0 items-center gap-1 text-[11px] font-medium transition-opacity duration-100${sessionSummary.automationHeld ? '' : ' group-hover:opacity-0 group-focus-within:opacity-0'}`} style={{ color: activityStatus.color }}>
+                <span className={`inline-flex shrink-0 items-center gap-1 text-xs font-medium transition-opacity duration-100${sessionSummary.automationHeld ? '' : ' group-hover:opacity-0 group-focus-within:opacity-0'}`} style={{ color: activityStatus.color }}>
                   <activityStatus.Icon size={12} className="shrink-0" aria-hidden />
                   <span>{activityStatus.label}</span>
                 </span>
               ) : (
-                <span className="shrink-0 text-[11px] tabular-nums transition-opacity duration-100 group-hover:opacity-0 group-focus-within:opacity-0" style={{ color: 'var(--text-3)' }} title={`Updated ${activityDate?.toLocaleString() ?? ''}`}>{formatActivityAge(activityDate)}</span>
+                <span className="shrink-0 text-xs tabular-nums transition-opacity duration-100 group-hover:opacity-0 group-focus-within:opacity-0" style={{ color: 'var(--text-3)' }} title={`Updated ${activityDate?.toLocaleString() ?? ''}`}>{formatActivityAge(activityDate)}</span>
               )}
             </div>
-            <div className="flex min-w-0 items-center gap-1.5 text-[11px] leading-4" style={{ color: 'var(--text-3)' }}>
+            <div className="flex min-w-0 items-center gap-1.5 text-xs leading-4" style={{ color: 'var(--text-3)' }}>
               <span className="flex min-w-0 flex-1 items-center gap-1" title={activityWorktree || undefined}>
                 <CustomIcon icon={activityFolderIcon} fallback={<FolderIcon size={12} aria-hidden />} />
                 <span className="truncate">{activityWorktree ? sourceWorkspaceName : activityFolderName || 'Unsorted'}</span>
@@ -749,7 +749,7 @@ export const SessionItem = memo(function SessionItem({ sessionId, session, famil
               <button
                 type="button"
                 aria-label={multiSelected ? 'Mark selected chats done' : `Mark ${sessionName} done`}
-                className="uam-sb-target inline-flex shrink-0 items-center gap-1 rounded px-1 hover:bg-[var(--sidebar-item-hover)]"
+                className="uam-sb-target inline-flex shrink-0 items-center gap-1 rounded-sm px-1 hover:bg-[var(--sidebar-item-hover)]"
                 style={{ color: 'var(--text-2)', background: 'transparent', border: 'none', cursor: 'pointer', fontSize: 'var(--fs-xs)', lineHeight: 1.4 }}
                 onClick={(e) => {
                   e.stopPropagation()
@@ -844,7 +844,7 @@ export const SessionItem = memo(function SessionItem({ sessionId, session, famil
                 setEditing(false)
               }
             }}
-            className="flex-1 bg-transparent text-xs outline-none min-w-0"
+            className="min-w-0 flex-1 bg-transparent text-base outline-none"
             style={{
               color: 'var(--text)',
               borderBottom: '1px solid var(--accent)',
@@ -854,9 +854,9 @@ export const SessionItem = memo(function SessionItem({ sessionId, session, famil
           />
         ) : (
           <div className="min-w-0 flex-1">
-            <span className="block truncate text-[13px]" style={{ color: isActive || selected ? 'var(--text)' : 'var(--text-2)' }}>{sessionName}</span>
+            <span className="block truncate text-base" style={{ color: isActive || selected ? 'var(--text)' : 'var(--text-2)' }}>{sessionName}</span>
             {!activityLayout && showWorktreePath && sessionSummary.worktreeDirectory && (
-              <span className="flex min-w-0 items-center gap-1 text-[10px]" title={sessionSummary.worktreeDirectory} style={{ color: 'var(--text-3)' }}>
+              <span className="flex min-w-0 items-center gap-1 text-xs" title={sessionSummary.worktreeDirectory} style={{ color: 'var(--text-3)' }}>
                 <span className="truncate">{sourceWorkspaceName}</span>
                 <GitBranch size={11} className="shrink-0" aria-hidden />
                 <span className="truncate">{worktreeName}</span>
@@ -868,7 +868,7 @@ export const SessionItem = memo(function SessionItem({ sessionId, session, famil
         {!editing && (
           <>
             {!activityLayout && isSnoozed && (
-              <span className={`inline-flex shrink-0 items-center gap-1 text-[10px] tabular-nums ${restingFade}`} style={{ color: 'var(--text-3)' }} title={`Wakes ${new Date(snoozedUntilMs).toLocaleString()}`}>
+              <span className={`inline-flex shrink-0 items-center gap-1 text-xs tabular-nums ${restingFade}`} style={{ color: 'var(--text-3)' }} title={`Wakes ${new Date(snoozedUntilMs).toLocaleString()}`}>
                 <Clock size={11} aria-hidden />
                 until {formatWakeTime(snoozedUntilMs)}
               </span>
@@ -876,7 +876,7 @@ export const SessionItem = memo(function SessionItem({ sessionId, session, famil
             {!activityLayout && <div className={`ml-auto flex items-center gap-1 ${restingFade}`}>
               {lastOpenedLabel && (
                 <span
-                  className={`max-w-[58px] ${HOVER_FADE} truncate text-[10px] tabular-nums`}
+                  className={`max-w-[58px] ${HOVER_FADE} truncate text-xs tabular-nums`}
                   title={lastOpenedTitle}
                   style={{
                     color: isActive ? 'var(--text-2)' : 'var(--text-3)',

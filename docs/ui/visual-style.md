@@ -18,11 +18,11 @@ Use shared theme tokens for colour, type, radius and spacing, and keep density c
 - Base 13px; UI text uses only `--fs-*` tokens, never raw pixel font sizes.
 - Scale: `--fs-xs` 11, `--fs-sm` 12, `--fs-base` 13, `--fs-md` 14, `--fs-lg` 16, `--fs-xl` 20, `--fs-2xl` 24.
 - Weights 400/500/600. Weight 700 is allowed only for tool-call views and elements styled like them; the `--font-mono` token is reserved for code, CLI output and identifiers (paths, IDs, SSH aliases, model ids).
-- Small uppercase tracked labels (11px, letter-spacing ~0.08em, `--text-3`) for group headings.
+- Small uppercase labels for group headings in lists, menus, pickers, cards and Settings use the one shared `uam-label` class: 11px, weight 600, 0.08em letter-spacing, `--text-3`. A feature class beside it only sets layout, or a status colour when the label itself carries a state.
 
 ## Radius and spacing
 
-- Radius and spacing tokens only: `--r-sm` 5, `--r-md` 8, `--r-lg` 12, `--r-full` 999; spacing `--sp-1` through `--sp-8` at a 4px rhythm; soft elevation `--elev-1` to `--elev-3`. No raw values.
+- Radius and spacing tokens only: `--r-sm` 5, `--r-md` 8, `--r-lg` 12, `--r-full` 999; spacing `--sp-1` through `--sp-8` at a 4px rhythm; soft elevation `--elev-1` to `--elev-3`. No raw values. Chips, badges, small controls and list items use `--r-sm`; buttons, fields, menus, notices and cards inside content use `--r-md`; dialogs, Settings cards and other large panels use `--r-lg`; only pills, dots, switches and round avatars use `--r-full`.
 
 ## Status
 

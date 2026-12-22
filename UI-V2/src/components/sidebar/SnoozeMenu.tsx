@@ -107,9 +107,9 @@ export function SnoozeMenu({ chatId, familyIds, untilMs = 0, onSnoozed, targets 
     {custom.mounted && <form aria-label="Custom snooze" noValidate className="uam-reveal uam-snooze-custom flex items-center gap-1.5 px-3 py-1.5" data-state={custom.closing ? 'closed' : 'open'} onSubmit={submitCustom}>
       <fieldset disabled={custom.closing} className="contents">
       <input aria-label="Snooze amount" type="number" min={1} step={1} inputMode="numeric" value={amount} disabled={presetsBlocked}
-        onChange={(event) => setAmount(event.target.value)} className="w-16 px-2 py-1 text-xs" style={{ background: 'var(--surface)', color: 'var(--text)', border: '1px solid var(--border)', borderRadius: 'var(--r-sm)' }} />
+        onChange={(event) => setAmount(event.target.value)} className="uam-field w-16" />
       <select aria-label="Snooze unit" value={unit} disabled={presetsBlocked} onChange={(event) => setUnit(event.target.value as SnoozeUnit)}
-        className="px-1.5 py-1 text-xs" style={{ background: 'var(--surface)', color: 'var(--text)', border: '1px solid var(--border)', borderRadius: 'var(--r-sm)' }}>
+        className="uam-field">
         <option value="minutes">minutes</option>
         <option value="hours">hours</option>
         <option value="days">days</option>

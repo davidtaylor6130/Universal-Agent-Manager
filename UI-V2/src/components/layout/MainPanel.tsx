@@ -321,7 +321,7 @@ const ChatPane = memo(function ChatPane({ session, active, leafId, paneIndex, mu
           <span className="uam-chat-pane__title truncate text-sm font-semibold" style={{ color: 'var(--text)' }} title={session.name}>{session.name}</span>
           <span
             data-testid={`chat-workspace-${session.id}`}
-            className="uam-chat-pane__workspace flex min-w-0 gap-1 text-[10px] font-normal"
+            className="uam-chat-pane__workspace flex min-w-0 gap-1 text-xs font-normal"
             style={{ color: 'var(--text-3)' }}
             // A remote host is its own chip with its own tooltip, so the native title covers only what the chip does not.
             title={executionHostIsRemote ? undefined : workspaceDirectory ? `${workspaceDirectory} · ${executionHostLabel}` : executionHostLabel}
@@ -335,7 +335,7 @@ const ChatPane = memo(function ChatPane({ session, active, leafId, paneIndex, mu
         <div
           className="uam-chat-pane__view-switch flex items-center p-0.5 mr-2"
           style={{
-            borderRadius: 6,
+            borderRadius: 'var(--r-sm)',
             background: 'var(--surface-up)',
           }}
         >
@@ -768,7 +768,7 @@ export function MainPanel() {
         label={label}
         tooltip={paneLimitReached ? `Maximum ${MAX_CHAT_PANES} panes` : undefined}
         tooltipSide="bottom"
-        className="uam-layout-button flex h-7 w-8 items-center justify-center rounded"
+        className="uam-layout-button flex h-7 w-8 items-center justify-center rounded-sm"
         disabled={paneLimitReached}
         onClick={() => splitActivePane(direction)}
         style={{ color: 'var(--text-2)', background: 'transparent' }}
@@ -791,7 +791,7 @@ export function MainPanel() {
               label="Close active pane"
               tooltipSide="bottom"
               variant="danger"
-              className="flex h-7 w-8 items-center justify-center rounded"
+              className="flex h-7 w-8 items-center justify-center rounded-sm"
               onClick={() => activeLeaf && closePane(activeLeaf.id)}
             />
           )}

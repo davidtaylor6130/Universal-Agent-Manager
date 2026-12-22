@@ -325,7 +325,7 @@ export function UsageLimits({ executionHostId, usage }: { executionHostId: strin
       {showTotal && <p className="uam-limits-lede__aside"><strong>{formatUsageCount(periodTotal!)}</strong>tokens {usage ? PERIOD_PHRASE[usage.days] : ''}{where}</p>}
     </Card>
     <div className="uam-limits-group">
-      <h2 className="uam-usage-label">Allowances · read on this computer</h2>
+      <h2 className="uam-label uam-usage-label">Allowances · read on this computer</h2>
       {!remote && <>
         <Reveal as="span" open={account.coolingDown}><span className="uam-limits-updated">Updated moments ago; refresh available shortly.</span></Reveal>
         {newest > 0 && !account.coolingDown && <span className="uam-limits-updated">Updated {relativeAgo(newest, now)}</span>}

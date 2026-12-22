@@ -121,7 +121,7 @@ export function niceTicks(peak: number): number[] {
 
 function StatTile({ label, value, detail, sub, title }: { label: string; value: string; detail?: string; sub?: string; title?: string }) {
   return <div className="uam-usage-tile">
-    <span className="uam-usage-label">{label}</span>
+    <span className="uam-label uam-usage-label">{label}</span>
     <span className="uam-usage-tile-value tabular-nums" title={title}>{value}{detail && <small>{detail}</small>}</span>
     <Reveal open={!!(sub)}><span className="uam-usage-muted text-xs">{sub}</span></Reveal>
   </div>
@@ -429,7 +429,7 @@ export function UsagePage({ onClose }: { onClose: () => void }) {
   }
   const historyRow = <div className={cx('uam-limits-group uam-tokens-group', history.loading && 'uam-progress-fill')} aria-busy={history.loading || undefined}
     data-indeterminate={readingPct === undefined && history.loading ? '' : undefined} style={history.loading && readingPct !== undefined ? { '--progress': readingPct / 100 } as CSSProperties : undefined}>
-    <h2 className="uam-usage-label">History · {machineName}</h2>
+    <h2 className="uam-label uam-usage-label">History · {machineName}</h2>
     {attentionSummary && <span className="uam-usage-reason is-warn">{attentionSummary}</span>}
     {progressText ? <span aria-hidden className="uam-limits-updated uam-tokens-group__end tabular-nums">{progressText}</span>
       : updatedText && <Tooltip label={shownAt}><span className="uam-limits-updated uam-tokens-group__end">{updatedText}</span></Tooltip>}
@@ -532,7 +532,7 @@ export function UsagePage({ onClose }: { onClose: () => void }) {
       <Reveal as="span" open={infoLines.length > 0}><IconButton ref={infoRef} size="sm" icon={<Info size={14} />} label="Usage status" tooltip="About these figures" aria-haspopup="dialog" aria-expanded={infoOpen} aria-controls={infoOpen ? infoId : undefined}
         active={infoOpen} className={cx('uam-usage-status', attention && 'is-attention', infoOpen && 'is-open')} onClick={() => setInfoOpen(open => !open)} onKeyDown={closeInfo} /></Reveal>
       <ViewportMenu ref={infoPanelRef} open={infoOpen && infoLines.length > 0} anchorRef={infoRef} id={infoId} role="dialog" aria-label="About these figures" className="uam-usage-info" onKeyDown={closeInfo}>
-        <h2 className="uam-usage-label">About these figures</h2>
+        <h2 className="uam-label uam-usage-label">About these figures</h2>
         <ul>{infoLines.map((line, index) => <li key={index} className="uam-usage-reason">{line}</li>)}</ul>
       </ViewportMenu>
       {/* Only remote hosts make the machine choice meaningful; with this computer alone, "All machines" and "This computer" are the same data. */}
@@ -557,7 +557,7 @@ export function UsagePage({ onClose }: { onClose: () => void }) {
             <Reveal open={visibleProviders.length === 0}><p className="uam-usage-empty">All providers are filtered out.</p></Reveal>
             <Reveal open={showFigures}><div className="uam-tokens grid">{headline}{chart}</div></Reveal>
             <Reveal open={providerRows.length > 0}><div className="uam-tokens grid">
-              <div className="uam-limits-group"><h2 className="uam-usage-label">By provider · models</h2><span className="uam-limits-updated">Bars share one scale across providers</span></div>
+              <div className="uam-limits-group"><h2 className="uam-label uam-usage-label">By provider · models</h2><span className="uam-limits-updated">Bars share one scale across providers</span></div>
               <div className="uam-limits-cards">{usedCards.map(providerCard)}{offCards.length > 1 ? <div className="uam-limits-off">{offCards.map(providerCard)}</div> : offCards.map(providerCard)}</div>
             </div></Reveal>
             <Reveal open={idleProviders.length > 0}><p className="uam-tokens-idle">{EMPTY_TEXT.idle}: {idleProviders.map(provider => providerLabel(provider.providerId)).join(', ')}</p></Reveal>

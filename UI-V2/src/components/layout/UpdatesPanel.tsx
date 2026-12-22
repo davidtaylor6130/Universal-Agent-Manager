@@ -166,7 +166,7 @@ export function UpdatesPanel({ monitor, onClose, closing = false }: { monitor: U
         <div className="flex min-w-0 flex-1 items-center gap-2 text-sm font-semibold" style={{ color: 'var(--text)' }}>
           <ArrowUpCircle size={16} aria-hidden />
           <span>Updates</span>
-          {checkedTime && <span className="text-[11px] font-normal" style={{ color: 'var(--text-3)' }}>{checkedTime}</span>}
+          {checkedTime && <span className="text-xs font-normal" style={{ color: 'var(--text-3)' }}>{checkedTime}</span>}
         </div>
         <IconButton
           size="sm"

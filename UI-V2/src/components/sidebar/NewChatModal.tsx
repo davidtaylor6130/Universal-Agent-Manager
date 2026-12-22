@@ -14,7 +14,7 @@ import { WorkspacePicker } from './WorkspacePicker'
 import { newChatInitialProviderId, newChatModelCatalog, newChatModelChoice, newChatStructuredBlocked, newChatWorkspaceKey } from './newChatDefaults'
 import { StatusIndicator } from '../shared/StatusIndicator'
 import { COPILOT_CLI_PROVIDER_ID, OPENCODE_CLI_PROVIDER_ID, providerDisabledOn } from '../../utils/providerMetadata'
-import { Button, Card, IconButton, MenuSelect, Notice, Overlay, FieldError } from '../ui'
+import { Button, Card, Disclosure, IconButton, MenuSelect, Notice, Overlay, FieldError } from '../ui'
 import { reasoningEffortForModel } from '../chat/modelOptions'
 import { ModelPickerContent } from '../chat/ModelPickerContent'
 import { isAbsoluteRemoteWorkspace, isSshHost } from '../../utils/remoteWorkspace'
@@ -113,7 +113,7 @@ export function NewChatModal({ onCreated }: { onCreated?: () => void }) {
   const nameRef = useRef<HTMLInputElement>(null)
   const browseRef = useRef<HTMLButtonElement>(null)
   const remotePathRef = useRef<HTMLInputElement>(null)
-  const moreOptionsRef = useRef<HTMLElement>(null)
+  const moreOptionsRef = useRef<HTMLDivElement>(null)
   // The remote browser and SSH routing replace this form; returning from one refocuses the control that opened it.
   const [stepReturn, setStepReturn] = useState<'browse' | 'routing' | null>(null)
   const creatingChatRef = useRef(false)
@@ -133,7 +133,7 @@ export function NewChatModal({ onCreated }: { onCreated?: () => void }) {
   // A passive effect, so it runs after the remounted form's own children (the model search) take focus on mount.
   useEffect(() => {
     if (!stepReturn || remoteBrowserOpen || routingOpen) return
-    const target = stepReturn === 'browse' ? browseRef.current ?? remotePathRef.current : moreOptionsRef.current
+    const target = stepReturn === 'browse' ? browseRef.current ?? remotePathRef.current : moreOptionsRef.current?.querySelector('button')
     ;(target ?? nameRef.current)?.focus()
     setStepReturn(null)
   }, [stepReturn, remoteBrowserOpen, routingOpen])
@@ -385,23 +385,13 @@ export function NewChatModal({ onCreated }: { onCreated?: () => void }) {
 
   return (
     // label as well as the visible title: scripts/perf_driven.py finds this dialog by [aria-label="New chat"].
-    <Overlay open zIndex={50} label="New chat" labelledBy={`${fieldId}-title`} onBackdropMouseDown={requestClose} returnFocusTo={returnFocus}>
-      <Card
-        elevation={2}
-        flush
-        className="flex max-h-[calc(100vh-32px)] w-full max-w-4xl flex-col overflow-hidden"
-        style={{ borderRadius: 'var(--r-lg)' }}
-      >
-        {/* Header */}
-        <div
-          className="flex shrink-0 items-center justify-between px-5 py-3"
-          style={{ borderBottom: '1px solid var(--border)' }}
-        >
-          <h2 id={`${fieldId}-title`} className="text-sm font-semibold" style={{ color: 'var(--text)' }}>
-            New chat
-          </h2>
+    <Overlay open zIndex={50} label="New chat" labelledBy={`${fieldId}-title`} onBackdropMouseDown={requestClose} returnFocusTo={returnFocus} className="uam-dialog-layer">
+      {/* The Dialog shell's own classes; this form keeps its layer because it owns Escape for its picker and steps. */}
+      <div className="uam-dialog max-w-4xl">
+        <header className="uam-dialog__header">
+          <div className="uam-dialog__heading"><h2 id={`${fieldId}-title`} className="uam-dialog__title">New chat</h2></div>
           <IconButton icon={<X size={16} />} label="Close new chat" disabled={creatingChat} onClick={requestClose} />
-        </div>
+        </header>
 
         <div className="min-h-0 flex-1 overflow-y-auto p-4 space-y-3 md:grid md:grid-cols-2 md:items-start md:gap-x-5 md:space-y-0">
           <div className="min-w-0 space-y-3">
@@ -418,18 +408,12 @@ export function NewChatModal({ onCreated }: { onCreated?: () => void }) {
                 if (e.key === 'Enter') void handleCreate()
               }}
               placeholder="New chat"
-              className="w-full rounded-md px-3 py-2 text-sm outline-none transition-all duration-150"
-              style={{
-                background: 'var(--surface-up)',
-                border: '1px solid var(--border)',
-                color: 'var(--text)',
-                fontFamily: 'inherit',
-              }}
+              className="uam-field w-full"
             />
           </div>
 
           <section aria-label="Workspace" className="space-y-3">
-          <h3 className="-mb-2 font-medium uppercase" style={{ color: 'var(--text-3)', fontSize: 'var(--fs-xs)', letterSpacing: '0.08em' }}>Workspace</h3>
+          <h3 className="uam-label -mb-2">Workspace</h3>
           <div>
           <div className="mb-1.5 text-xs font-medium" style={{ color: 'var(--text-2)' }}>Runs on</div>
           <SelectionGrid
@@ -506,8 +490,7 @@ export function NewChatModal({ onCreated }: { onCreated?: () => void }) {
                   onChange={(event) => setRemoteWorkspace(event.target.value)}
                   readOnly={selectedFolder !== null}
                   placeholder="/absolute/path/on/selected/host"
-                  className="w-full rounded-md pl-3 pr-10 py-2 text-sm outline-none"
-                  style={{ background: 'var(--surface-up)', border: '1px solid var(--border)', color: 'var(--text)', fontFamily: 'var(--font-mono)' }}
+                  className="uam-field w-full font-mono" style={{ paddingRight: 36 }}
                 />
                 <span className="absolute right-3 top-1/2 -translate-y-1/2"><StatusIndicator issues={remoteWorkspaceIssue ? [remoteWorkspaceIssue] : []} okLabel="Absolute workspace path" /></span>
                 </div>
@@ -536,18 +519,17 @@ export function NewChatModal({ onCreated }: { onCreated?: () => void }) {
           </div>}
           <FieldError id="new-chat-workspace-error">{workspaceError}</FieldError>
           {SSH_ENABLED && (
-            <details className="-mt-1">
-              <summary ref={moreOptionsRef} className="cursor-pointer select-none text-xs" style={{ color: 'var(--text-3)' }}>More options</summary>
-              <div className="mt-2 flex justify-start">
+            <div ref={moreOptionsRef} className="-mt-1">
+              <Disclosure summary="More options">
                 <Button variant="ghost" size="sm" leadingIcon={<Route size={13} />} disabled={creatingChat} onClick={() => setRoutingOpen(true)}>Configure SSH routing</Button>
-              </div>
-            </details>
+              </Disclosure>
+            </div>
           )}
           </section>
           </div>
           <section aria-label="Provider and model" className="flex min-w-0 flex-col gap-3">
           <div className="-mb-2 flex items-center justify-between gap-2">
-            <h3 className="font-medium uppercase" style={{ color: 'var(--text-3)', fontSize: 'var(--fs-xs)', letterSpacing: '0.08em' }}>Provider and model</h3>
+            <h3 className="uam-label">Provider and model</h3>
             <IconButton
               label={cachedAcp?.modelsLoading ? isRemote ? 'Discovering remote models…' : 'Discovering models…' : isRemote ? 'Discover remote models' : 'Refresh models'}
               icon={<RefreshCw size={14} className={cachedAcp?.modelsLoading ? 'animate-spin motion-reduce:animate-none' : undefined} />}
@@ -616,17 +598,13 @@ export function NewChatModal({ onCreated }: { onCreated?: () => void }) {
           </section>
         </div>
 
-        {/* Footer */}
-        <FieldError className="px-5 pt-3">{chatError}</FieldError>
-        <div
-          className="flex shrink-0 items-center justify-end gap-2 px-5 py-3"
-          style={{ borderTop: '1px solid var(--border)' }}
-        >
+        <FieldError className="px-4 pt-3">{chatError}</FieldError>
+        <footer className="uam-dialog__footer">
           {createBlockedReason && <p id="new-chat-create-blocked" role={createBlockedFault ? 'alert' : 'status'} className="mr-auto flex min-w-0 items-center gap-1.5 text-xs" style={{ color: createBlockedFault ? 'var(--error)' : 'var(--text-2)' }}>{createBlockedFault && <CircleAlert size={12} aria-hidden className="shrink-0" />}{createBlockedReason}</p>}
-          <Button variant="ghost" size="md" disabled={creatingChat} onClick={requestClose}>Cancel</Button>
+          <Button variant="secondary" size="sm" disabled={creatingChat} onClick={requestClose}>Cancel</Button>
           <Button
             variant="primary"
-            size="md"
+            size="sm"
             onClick={() => void handleCreate()}
             disabled={creatingChat || !canCreate || (structuredCreationBlocked && terminalCreationBlocked)}
             disabledReason={createBlockedReason || undefined}
@@ -634,8 +612,8 @@ export function NewChatModal({ onCreated }: { onCreated?: () => void }) {
           >
             {creatingChat ? 'Creating…' : 'Create chat'}
           </Button>
-        </div>
-      </Card>
+        </footer>
+      </div>
     </Overlay>
   )
 }
