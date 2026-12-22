@@ -96,6 +96,7 @@ namespace
 		Check(uam::SvnIgnorePatternToGitExclude("src", "*.gen", true) == "/src/**/*.gen", "svn:global-ignores covers every descendant");
 		Check(uam::SvnIgnorePatternToGitExclude("lib[1]", "*.tmp", false) == "/lib\\[1]/*.tmp", "folder names are literal");
 		Check(uam::SvnIgnorePatternToGitExclude("", "a/b", false).empty(), "SVN never matches a pattern with a slash");
+		Check(uam::SvnIgnorePatternToGitExclude("", " Build Output ", false) == "/ Build Output\\ ", "spaces in and around a pattern belong to it");
 		Check(uam::SvnIgnorePatternToGitExclude("", "#x", false) == "/\\#x" && uam::SvnIgnorePatternToGitExclude("", "!x", true) == "\\!x", "Git comment and negation characters are escaped");
 		Check(uam::SvnPathToGitRef("refs/uam-svn/upstream", "branches/chat branchy 1.0") == "refs/uam-svn/upstream/branches/chat%20branchy%201%2E0", "ref segments are percent-encoded");
 		Check(uam::SvnPathToGitRef("refs/uam-svn/upstream", "trunk") == "refs/uam-svn/upstream/trunk", "plain names stay readable");
@@ -332,7 +333,9 @@ namespace
 	/// The tree's files as `git ls-tree` names them.
 	std::set<std::string> TreeFiles(Fixture& f, const uam::SvnGitMirrorResult& mirror, const std::string& commit)
 	{
-		return Lines(f.MirrorGit(mirror, {"-c", "core.quotePath=false", "ls-tree", "-r", "--name-only", commit}));
+		std::string names = f.MirrorGit(mirror, {"ls-tree", "-r", "-z", "--name-only", commit});
+		std::replace(names.begin(), names.end(), '\0', '\n');
+		return Lines(names);
 	}
 
 	/// SVN's own file list of trunk at `revision`.
@@ -364,13 +367,18 @@ namespace
 		Check(f.MirrorGit(mirror, {"show", mirror.start_commit + ":README.txt"}) == "hello\n", "the person's uncommitted edit stays in their checkout");
 		Check(f.MirrorGit(mirror, {"ls-tree", mirror.start_commit, "run.sh"}).starts_with("100755"), "svn:executable becomes the executable mode");
 		Check(Trimmed(f.MirrorGit(mirror, {"rev-parse", mirror.upstream_ref})) == mirror.start_commit, "the upstream ref holds the first commit");
-		const std::string exclude = ReadAll(mirror.git_dir / "info" / "exclude");
+		Check(ReadAll(mirror.git_dir / "info" / "exclude").empty(), "the file every path of the mirror shares holds no rules");
+		const fs::path repository = f.root / "chat repository";
+		const auto created = uam::CreateSvnGitMirrorChatRepository(f.Scope(), repository, f.runner);
+		Check(created.ok && created.start_commit == mirror.start_commit, "chat repository: " + created.error);
+		const std::string exclude = ReadAll(repository / ".git" / "info" / "exclude");
 		Check(exclude.find("\n*.inh\n") != std::string::npos && exclude.find("\n/build\n") != std::string::npos && exclude.find("\n/src/**/*.gen\n") != std::string::npos, "inherited, folder and client ignores are all mapped: " + exclude);
 		const std::string message = f.MirrorGit(mirror, {"log", "-1", "--format=%an <%ae>%n%B", mirror.start_commit});
 		Check(message.starts_with("david <david@") && message.find("Initial content") != std::string::npos && message.find("UAM-SVN-Revision: 2\nUAM-SVN-Path: trunk") != std::string::npos, "authored as the SVN user with the revision trailers: " + message);
 
 		// Git's copy of the rules agrees with SVN on the same probe paths, in a chat worktree and in the person's checkout.
-		const fs::path chat = f.ChatWorktree(mirror, "chat/one");
+		const fs::path chat = f.root / "chat one";
+		f.Git({"worktree", "add", "-q", "-b", "chat/one", chat.string(), created.start_commit}, repository);
 		const std::vector<std::string> probes{"build/out.bin", "a.tmp", "src/a.tmp", "src/x.gen", "x.o", "src/y.o", "notes.txt", "lib[1]/z.tmp", "lib1/z.txt", "src/y.swp", "y.gen", "x.inh", "src/deep.inh"};
 		for (const auto& probe : probes)
 		{
@@ -1882,6 +1890,142 @@ namespace
 		std::cout << "PASS: BranchedChatPullsAndPublishesLikeItsParent\n";
 	}
 
+	std::string ExcludeOf(const MirrorChat& chat) { return ReadAll(chat.repository / ".git" / "info" / "exclude"); }
+
+	uam::SvnGitPublishResult PublishChat(Fixture& f, const MirrorChat& chat, const std::string& path)
+	{
+		uam::SvnGitPublishRequest request;
+		request.approval = {uam::SvnGitMirrorRequester::Person};
+		return uam::PublishSvnGitMirrorChat(f.Scope(), chat.repository, "chat " + chat.branch, chat.branch, Shown(f, chat), path, request, f.runner);
+	}
+
+	/// One mirror, two SVN paths with different ignore properties: each chat follows its own path's rules only.
+	void MirrorKeepsEachPathsOwnIgnoreRules()
+	{
+		Fixture f;
+		const MirrorChat trunk = MakeMirrorChat(f, "trunk", "agents/trunk");
+		const std::string rules = ExcludeOf(trunk);
+		f.Svn({"copy", "-m", "Release", f.url + "/trunk", f.url + "/branches/rel-1.0"}); // r3
+		f.Svn({"switch", f.url + "/branches/rel-1.0", "."}, f.checkout);
+		f.Svn({"propset", "svn:ignore", "*.dat\n", "--", ".@"}, f.checkout);
+		f.Svn({"commit", "-m", "Ignore data", "--", ".@"}, f.checkout); // r4
+		f.Svn({"update", "--", ".@"}, f.checkout);
+		const MirrorChat release = MakeMirrorChat(f, "release", "agents/release");
+		Check(ExcludeOf(release).find("\n/*.dat\n") != std::string::npos && ExcludeOf(release).find("\n/build\n") == std::string::npos, "the branch's chat has the branch's rules: " + ExcludeOf(release));
+		// Pull with nothing to import, then Publish: trunk keeps trunk's rules and accepts what only the branch ignores.
+		const auto pulled = uam::PullSvnGitMirrorChat(f.Scope(), trunk.repository, trunk.branch, f.runner);
+		Check(pulled.ok && pulled.imported.empty() && ExcludeOf(trunk) == rules, "Pull keeps trunk's rules: " + pulled.error + ExcludeOf(trunk));
+		ChatCommit(f, trunk.worktree, {{"table.dat", "data\n"}}, "Add a table");
+		const auto published = PublishChat(f, trunk, "trunk");
+		Check(published.ok && f.Svn({"cat", "--", f.url + "/trunk/table.dat"}) == "data\n" && ExcludeOf(trunk) == rules, "Publish checks trunk's rules: " + published.error);
+		WriteAll(release.worktree / "table.dat", "data\n");
+		f.Git({"add", "-f", "--", "table.dat"}, release.worktree);
+		f.Git({"commit", "-q", "-m", "Forced"}, release.worktree);
+		const auto refused = PublishChat(f, release, "branches/rel-1.0");
+		Check(!refused.ok && refused.error == "table.dat is ignored by SVN and would not be published; remove it from the branch.", "the branch still refuses it: " + refused.error);
+		// A mirror from an earlier version: one shared file with the last path's rules, and no file per path.
+		const fs::path home = pulled.git_dir.parent_path();
+		for (const auto& entry : std::vector<fs::directory_entry>(fs::directory_iterator(home), fs::directory_iterator()))
+			if (entry.path().filename().string().starts_with("exclude-")) fs::remove(entry.path());
+		WriteAll(pulled.git_dir / "info" / "exclude", "/more.txt\n");
+		const std::string head = Trimmed(f.Git({"rev-parse", "HEAD"}, trunk.worktree));
+		const fs::path copy = f.root / "branched repository";
+		const auto branched = uam::BranchSvnGitMirrorChatRepository(f.Scope(), trunk.repository, trunk.branch, head, copy, f.runner);
+		Check(branched.ok && ReadAll(copy / ".git" / "info" / "exclude") == rules, "a chat branched before the next Pull has its parent's rules: " + branched.error);
+		ChatCommit(f, trunk.worktree, {{"more.txt", "more\n"}}, "More");
+		const auto after = PublishChat(f, trunk, "trunk");
+		Check(after.ok && ReadAll(pulled.git_dir / "info" / "exclude").empty() && ExcludeOf(trunk) == rules, "the shared file no longer counts: " + after.error);
+		std::cout << "PASS: MirrorKeepsEachPathsOwnIgnoreRules\n";
+	}
+
+	/// svn:ignore holds one pattern per line, spaces included.
+	void MirrorKeepsSpacesInIgnorePatterns()
+	{
+		Fixture f;
+		f.Svn({"propset", "svn:ignore", "Build Output\n lead\ntrail \n", "--", "src@"}, f.checkout);
+		f.Svn({"propset", "svn:global-ignores", "*.my cache\n", "--", "src@"}, f.checkout);
+		f.Svn({"commit", "-m", "Patterns with spaces", "--", ".@"}, f.checkout);
+		f.Svn({"update", "--", ".@"}, f.checkout);
+		const Run inherited = Execute({"svnmucc", "--non-interactive", "--config-dir", f.config.string(), "-m", "Inherited", "propset", "svn:global-ignores", "Old Logs", f.url}, f.root, SvnEnv());
+		Check(inherited.ok, "inherited rule: " + inherited.err);
+		f.Svn({"update", "--", ".@"}, f.checkout);
+		const MirrorChat chat = MakeMirrorChat(f, "chat", "agents/spaces");
+		const std::vector<std::pair<std::string, bool>> probes{{"src/Build Output", true}, {"src/Build", false}, {"src/Output", false}, {"src/ lead", true}, {"src/lead", false}, {"src/trail ", true}, {"src/trail", false},
+		    {"src/a.my cache", true}, {"src/cache", false}, {"Old Logs", true}, {"Logs", false}};
+		for (const auto& [name, ignored] : probes)
+		{
+			WriteAll(f.checkout / name, "probe\n");
+			Check(f.Svn({"status", "--no-ignore", "--", name + "@"}, f.checkout).starts_with(ignored ? "I" : "?"), "SVN on '" + name + "'");
+			Check(f.GitOk({"check-ignore", "-q", "--", name}, chat.worktree) == ignored, "Git agrees on '" + name + "': " + ExcludeOf(chat));
+		}
+		ChatCommit(f, chat.worktree, {{"src/Build/make.txt", "make\n"}}, "Add the real Build folder");
+		const auto published = PublishChat(f, chat, "trunk");
+		Check(published.ok && f.Svn({"cat", "--", f.url + "/trunk/src/Build/make.txt"}) == "make\n", "publish: " + published.error);
+		std::cout << "PASS: MirrorKeepsSpacesInIgnorePatterns\n";
+	}
+
+	/// A Pull that stops after the revision that changed the ignore rules: the next action applies them.
+	void MirrorAppliesIgnoreRulesOfAStoppedPull()
+	{
+		for (const bool publish : {false, true})
+		{
+			Fixture f;
+			const MirrorChat chat = MakeMirrorChat(f, "chat", "agents/stopped");
+			f.BobCommit([&]()
+			{
+				f.Svn({"propset", "svn:ignore", "fresh\n", "--", ".@"}, f.other, "bob");
+				f.Svn({"propset", "svn:externals", "^/branches ext\n", "--", ".@"}, f.other, "bob");
+			}, "New rules"); // r3
+			f.BobCommit([&]() { WriteAll(f.other / "README.txt", "r4\n"); }, "r4");
+			f.intercept = [&](const uam::SvnGitMirrorCommand& command) -> std::optional<std::pair<bool, std::string>>
+			{
+				if (!command.git && command.args.front() == "update" && std::find(command.args.begin(), command.args.end(), "4") != command.args.end()) return std::pair(false, std::string("svn: E170013: Unable to connect"));
+				return std::nullopt;
+			};
+			auto pulled = uam::PullSvnGitMirrorChat(f.Scope(), chat.repository, chat.branch, f.runner);
+			Check(!pulled.ok && ExcludeOf(chat).find("\n/build\n") != std::string::npos, "the Pull stopped after r3");
+			f.intercept = nullptr;
+			if (publish)
+			{
+				// Everything the mirror has is on the branch; r4 stays on the server, so only the checks run.
+				f.Git({"fetch", "-q", "svn"}, chat.repository);
+				f.Git({"rebase", "-q", "svn/trunk"}, chat.worktree);
+				WriteAll(chat.worktree / "build", "now an ordinary file\n");
+				f.Git({"add", "-f", "--", "build"}, chat.worktree);
+				f.Git({"commit", "-q", "-m", "Build"}, chat.worktree);
+				const auto refused = PublishChat(f, chat, "trunk");
+				Check(!refused.ok && refused.error == "SVN has newer changes on trunk; pull them and rebase before publishing.", "the rule r3 removed no longer refuses a file: " + refused.error);
+			}
+			else
+			{
+				pulled = uam::PullSvnGitMirrorChat(f.Scope(), chat.repository, chat.branch, f.runner);
+				Check(pulled.ok && pulled.imported == std::vector<long long>{4} && pulled.externals_skipped, "the next Pull goes on and reports externals: " + pulled.error);
+			}
+			Check(ExcludeOf(chat).find("\n/fresh\n") != std::string::npos && ExcludeOf(chat).find("\n/build\n") == std::string::npos, "with r3's rules: " + ExcludeOf(chat));
+		}
+		std::cout << "PASS: MirrorAppliesIgnoreRulesOfAStoppedPull\n";
+	}
+
+	/// Only SVN's rules decide what SVN ignores: a committed `.gitignore` or the person's own Git exclude file does not.
+	void PublishIgnoresGitignoreFiles()
+	{
+		Fixture f;
+		const MirrorChat chat = MakeMirrorChat(f, "chat", "agents/gitignore");
+		ChatCommit(f, chat.worktree, {{".gitignore", "*.log\n"}}, "Ignore logs in Git");
+		Check(PublishChat(f, chat, "trunk").ok, "the .gitignore publishes");
+		WriteAll(f.root / "global-ignore", "*.txt\n");
+		f.Git({"config", "core.excludesFile", (f.root / "global-ignore").string()}, chat.repository);
+		const auto mirror = uam::PullSvnGitMirrorChat(f.Scope(), chat.repository, chat.branch, f.runner);
+		f.MirrorGit(mirror, {"config", "core.excludesFile", (f.root / "global-ignore").string()});
+		WriteAll(chat.worktree / "sample.log", "log\n");
+		WriteAll(chat.worktree / "global.txt", "text\n");
+		f.Git({"add", "-f", "--", "sample.log", "global.txt"}, chat.worktree);
+		f.Git({"commit", "-q", "-m", "A sample log"}, chat.worktree);
+		const auto published = PublishChat(f, chat, "trunk");
+		Check(published.ok && f.Svn({"cat", "--", f.url + "/trunk/sample.log"}) == "log\n", "a file only Git ignores publishes: " + published.error);
+		std::cout << "PASS: PublishIgnoresGitignoreFiles\n";
+	}
+
 	void PublishShowsEachCommitExactlyAsItWillBePublished()
 	{
 		Fixture f;
@@ -2080,6 +2224,10 @@ int main(int argc, char** argv)
 		    {"MirrorChatFromANewerCheckoutMustRebaseFirst", MirrorChatFromANewerCheckoutMustRebaseFirst},
 		    {"MirrorStopsWhenTheCallerCancels", MirrorStopsWhenTheCallerCancels},
 		    {"MirrorKeepsLiteralKeywordText", MirrorKeepsLiteralKeywordText},
+		    {"MirrorKeepsEachPathsOwnIgnoreRules", MirrorKeepsEachPathsOwnIgnoreRules},
+		    {"MirrorKeepsSpacesInIgnorePatterns", MirrorKeepsSpacesInIgnorePatterns},
+		    {"MirrorAppliesIgnoreRulesOfAStoppedPull", MirrorAppliesIgnoreRulesOfAStoppedPull},
+		    {"PublishIgnoresGitignoreFiles", PublishIgnoresGitignoreFiles},
 		};
 		for (const auto& [name, run] : cases)
 			if (only.empty() || only == name) run();
