@@ -11,6 +11,11 @@ on:
       - UI-V2/src/config/buildFeatures.ts
       - UI-V2/src/App.tsx
       - tools/build-configurator/**
+      - build.sh
+      - build.ps1
+      - run_uam.sh
+      - scripts/acquire_remote_runners.ps1
+      - scripts/runner_source_contract.ps1
       - .github/workflows/build-feature-matrix.yml
 permissions:
   contents: read
@@ -23,3 +28,4 @@ jobs:
         with:
           python-version: '3.12'
       - run: python tools/build-configurator/test_configurator.py
+      - run: python tools/build-configurator/test_build_scripts.py

@@ -47,21 +47,30 @@ def configuration(payload):
     return source, destination, providers, features
 
 
+def visual_studio(name):
+    """One property of the newest Visual Studio with the C++ compiler, Build Tools included. A stable edition wins over a Preview one."""
+    finder = Path(os.environ.get('ProgramFiles(x86)', 'C:/Program Files (x86)')) / 'Microsoft Visual Studio/Installer/vswhere.exe'
+    for preview in ([], ['-prerelease']) if finder.is_file() else ():
+        result = subprocess.run([str(finder), '-latest', '-products', '*', '-requires', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64', *preview, '-property', name], capture_output=True, text=True)
+        if result.stdout.strip():
+            return result.stdout.strip()
+    return ''
+
+
 def msvc_setup():
     if os.name != 'nt' or shutil.which('cl'):
         return None
-    finder = Path(os.environ.get('ProgramFiles(x86)', 'C:/Program Files (x86)')) / 'Microsoft Visual Studio/Installer/vswhere.exe'
-    if finder.is_file():
-        result = subprocess.run([str(finder), '-latest', '-products', '*', '-requires', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64', '-property', 'installationPath'], capture_output=True, text=True)
-        candidate = Path(result.stdout.strip()) / 'VC/Auxiliary/Build/vcvars64.bat'
-        if candidate.is_file():
-            return candidate
-    return None
+    installation = visual_studio('installationPath')
+    candidate = Path(installation) / 'VC/Auxiliary/Build/vcvars64.bat'
+    return candidate if installation and candidate.is_file() else None
 
 
 def prerequisites():
     missing = []
-    for command, recovery in [('node', 'Install Node.js LTS from nodejs.org.'), ('npm', 'Install Node.js LTS, which includes npm.'), ('cmake', 'Install CMake from cmake.org and add it to PATH.')]:
+    windows = platform.system() == 'Windows'
+    node_command = 'winget install --exact --id OpenJS.NodeJS.LTS' if windows else 'brew install node'
+    cmake_command = 'winget install --exact --id Kitware.CMake' if windows else 'brew install cmake'
+    for command, recovery in [('node', f'Install Node.js LTS from nodejs.org, or run: {node_command}.'), ('npm', 'Install Node.js LTS, which includes npm.'), ('cmake', f'Install CMake from cmake.org and add it to PATH, or run: {cmake_command}.')]:
         if not shutil.which(command):
             missing.append(recovery)
     if sys.version_info < (3, 9):
@@ -73,18 +82,28 @@ def prerequisites():
             result = subprocess.run([command, '--version'], capture_output=True, text=True)
             match = re.search(r'(\d+)\.(\d+)\.(\d+)', result.stdout)
             version = tuple(map(int, match.groups())) if match else (0, 0, 0)
-            supported = version >= (3, 20, 0) if command == 'cmake' else ((20, 19, 0) <= version < (21, 0, 0) or version >= (22, 12, 0))
+            supported = version >= (3, 24, 0) if command == 'cmake' else ((20, 19, 0) <= version < (21, 0, 0) or version >= (22, 12, 0))
             if result.returncode or not supported:
-                missing.append('Install Node.js LTS (20.19+ or 22.12+).' if command == 'node' else 'Install CMake 3.20 or newer.')
+                missing.append(f'Install Node.js LTS (20.19+ or 22.12+): {node_command}.' if command == 'node' else f'Install CMake 3.24 or newer: {cmake_command}.')
         except OSError:
             missing.append(f'{command} could not start. Reinstall it and check again.')
     if platform.system() == 'Darwin' and subprocess.run(['xcode-select', '-p'], capture_output=True).returncode:
         missing.append('Install Apple command line tools: open Terminal and run xcode-select --install.')
-    if platform.system() == 'Windows' and not shutil.which('cl') and not msvc_setup():
-        missing.append('Install Visual Studio Build Tools with Desktop development with C++, then check again.')
+    if windows and not shutil.which('cl') and not msvc_setup():
+        missing.append('Install Visual Studio Build Tools with Desktop development with C++, then check again. Run: winget install --exact --id Microsoft.VisualStudio.BuildTools --override "--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended".')
+    elif windows and shutil.which('cmake') and not cmake_knows_visual_studio():
+        missing.append(f'Install a newer CMake, because this one does not know the installed Visual Studio: {cmake_command}.')
     if platform.system() not in ('Darwin', 'Windows'):
         missing.append('UAM desktop builds support macOS and Windows.')
     return missing
+
+
+def cmake_knows_visual_studio():
+    """CMake falls back to NMake, which builds into another folder, for a Visual Studio newer than itself."""
+    version = (os.environ.get('VisualStudioVersion') or visual_studio('installationVersion')).split('.')[0]
+    if os.environ.get('CMAKE_GENERATOR') or not version:
+        return True
+    return f'Visual Studio {version} ' in subprocess.run(['cmake', '--help'], capture_output=True, text=True).stdout
 
 
 def reserve_local_build_version(source):
@@ -110,6 +129,13 @@ def artifact_path(destination):
     return destination / ('universal_agent_manager.app' if os.name != 'nt' else 'Release/universal_agent_manager.exe')
 
 
+def forget_first_configure(destination):
+    """A first configure that fails caches wrong answers, such as a missing compiler, that would break the next build."""
+    for folder in [destination, *destination.glob('_deps/*-subbuild')]:
+        (folder / 'CMakeCache.txt').unlink(missing_ok=True)
+        shutil.rmtree(folder / 'CMakeFiles', ignore_errors=True)
+
+
 def build(config):
     source, destination, providers, features = config
     try:
@@ -119,9 +145,11 @@ def build(config):
         with LOCK:
             STATE['version'] = local_version
         log_path = destination / 'configurator-build.log'
+        first_configure = not (destination / 'CMakeCache.txt').exists()
         with log_path.open('w', encoding='utf-8') as log:
             log.write(f'Local build version: {local_version}\n')
             for argv, message in commands(*config, local_version=local_version):
+                configuring = '-S' in argv
                 with LOCK:
                     STATE['message'] = f'{message} ({local_version})'
                 # Windows .cmd invocation is explicit; options are fixed and validated.
@@ -138,6 +166,8 @@ def build(config):
                     with LOCK:
                         STATE['output'] = (STATE['output'] + line)[-16000:]
                 if process.wait():
+                    if first_configure and configuring:
+                        forget_first_configure(destination)
                     raise RuntimeError(f'{message} failed. Check {log_path} for the error, fix it and build again.')
         artifact = artifact_path(destination)
         if not artifact.exists():

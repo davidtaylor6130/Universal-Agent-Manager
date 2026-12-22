@@ -1,4 +1,6 @@
-cmake_minimum_required(VERSION 3.20)
+# Dependency downloads use options that CMake 3.24 added; older versions stop with an unclear error about them.
+cmake_minimum_required(VERSION 3.24)
+cmake_policy(VERSION 3.20)
 if(POLICY CMP0091)
   cmake_policy(SET CMP0091 NEW)
 endif()
@@ -125,8 +127,8 @@ if(NOT UAM_BUILD_DIR_IN_REQUIRED_ROOT)
     message(FATAL_ERROR
       "Build directory must be inside '${UAM_REQUIRED_BUILD_ROOT}'.\n"
       "Use one of:\n"
-      "  cmake -S . -B Builds\n"
-      "  cmake -S . -B Builds/<name>\n"
+      "  cmake -S . -B Builds -DUAM_PACKAGE_REMOTE_RUNNERS=OFF\n"
+      "  cmake -S . -B Builds/<name> -DUAM_PACKAGE_REMOTE_RUNNERS=OFF\n"
       "\n"
       "CLion default profiles are also accepted (for example: cmake-build-debug)."
     )

@@ -8,9 +8,9 @@ Open **Build UAM.command** on macOS or **Build UAM.bat** on Windows for the brow
 
 Requirements:
 
-- CMake 3.20 or newer
+- CMake 3.24 or newer; 4.2 or newer to use Visual Studio 2026 as the CMake generator
 - A C++20 compiler
-- Node.js 20 and npm
+- Node.js 20.19 or a later 20 release, or 22.12 or newer, with npm
 - Internet access during the first configure so CMake can fetch CEF and `nlohmann/json`
 - Xcode command-line tools on macOS, or MSVC Build Tools on Windows
 - macOS 13 or newer to run the app: the bundled CEF 156 framework requires it, and every bundle declares it as `LSMinimumSystemVersion`. CMake sets `CMAKE_OSX_DEPLOYMENT_TARGET` to the same `13.0` (`UAM_MACOS_MINIMUM_VERSION`) before `project()` unless one is given, and rejects a higher one, so a build runs on macOS 13 whichever macOS built it
@@ -53,10 +53,9 @@ cmake --build Builds/dev --config Release --parallel 4
 
 Make and Ninja pick the build type when configuring and ignore `--config`. A configure that names no `CMAKE_BUILD_TYPE` now uses Release; before, it compiled the app without optimisation and without `NDEBUG`. Pass `-DCMAKE_BUILD_TYPE=Debug` for a debug build with those generators. An existing Make or Ninja build folder whose cached build type is empty becomes a Release build the next time it is configured, and rebuilds its objects once.
 
-On Windows, initialize MSVC before running the same commands:
+On Windows, run the same commands in the **x64 Native Tools Command Prompt** that Visual Studio adds to the Start menu. It works for every edition and version, including Build Tools:
 
 ```bat
-call "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
 npm --prefix UI-V2 ci
 cmake -S . -B Builds\dev -A x64 -DUAM_BUILD_TESTS=OFF -DUAM_PACKAGE_REMOTE_RUNNERS=OFF
 cmake --build Builds\dev --config Release --parallel 4
@@ -64,16 +63,32 @@ cmake --build Builds\dev --config Release --parallel 4
 
 The Windows app runs inside the Chromium sandbox through CEF's `bootstrap.exe` layout: UAM builds as `universal_agent_manager.dll`, and `universal_agent_manager.exe` beside it is CEF's bootstrap, renamed, which loads that DLL. Run the `.exe` as before. The build needs `mt.exe` from the Windows SDK; CMake takes it from the MSVC developer environment or finds it in the installed SDK. Sign the `.exe`, the `.dll` and `chrome_elf.dll` with one certificate or leave all three unsigned; see [security](reference/security-enterprise.md#known-gaps).
 
-### Complete macOS package
+### Build scripts
 
-`build.sh` builds the desktop app and cross-builds every remote helper. It requires [Zig](https://ziglang.org/) plus MinGW-w64:
+`./build.sh` on macOS and `.\build.ps1` on Windows build the complete desktop app from a downloaded source folder. They need no earlier setup: before changing anything they look for every tool the build needs, list each missing one with the command that installs it, and in the menu offer to run the Homebrew or winget commands for you. If Windows blocks scripts, start it with `powershell -ExecutionPolicy Bypass -File build.ps1`.
 
 ```bash
-brew install zig mingw-w64
-./build.sh
+./build.sh                                      # menu
+./build.sh --yes                                # everything, no questions
+./build.sh --yes --without antigravity,copilot  # leave providers out
 ```
 
-The interactive script lets you exclude provider runtimes, but at least one provider must remain enabled.
+| macOS | Windows | What it does |
+| --- | --- | --- |
+| `--yes` | `-Yes` | Builds straight away, with no menu and no questions. |
+| `--without NAME` | `-Without NAME` | Leaves out Gemini, Codex, Claude Code, OpenCode, Copilot or Antigravity (`gemini`, `codex`, `claude`, `opencode`, `copilot`, `antigravity`; separate several with commas). At least one must stay. |
+| `--skip-ssh-helpers` | `-SkipSshHelpers` | Leaves out the helpers UAM installs on Linux and Windows SSH hosts, so UAM cannot set up or update such a host. |
+| | `-RemoteRunnerArchiveDirectory FOLDER` | Takes the SSH helpers from ZIP files in this folder instead of downloading them. |
+| | `-Offline` | Downloads no SSH helpers and skips the provenance check of supplied ones. |
+| `--help` | `-Help` | Lists the options. |
+
+Leaving a provider out applies to the SSH helpers too. `build.sh` compiles the helpers itself with the same choices. `build.ps1` cannot compile Linux helpers and the published ones contain every provider, so a Windows build that leaves a provider out has no SSH helpers unless you supply ones built without it: build them on a Mac with the same `--without`, put each `Builds/remote-artifacts/<platform>` folder's four files in its own `UAM-runner-<platform>.zip`, and pass them with `-RemoteRunnerArchiveDirectory FOLDER -Offline`.
+
+`build.ps1` finds Visual Studio 2022 or 2026 itself, including Build Tools and Preview editions, and says which workload to add when the C++ tools are missing. `UAM_VCVARS64` names a specific `vcvars64.bat` instead. When the installed CMake does not know that Visual Studio version, it builds with Ninja, which keeps the `Builds\Release` folder.
+
+A build that stops while it is being prepared for the first time removes the half-written CMake cache, so running the script again is enough. Downloads and finished builds stay.
+
+On macOS the SSH helpers need [Zig](https://ziglang.org/) and MinGW-w64 (`brew install zig mingw-w64`); `--skip-ssh-helpers` does not.
 
 Linux helper compilation, static archive creation and archive indexing all use Zig;
 macOS `ar` and `ranlib` cannot supply the ELF archive index. The checked-in wrappers
@@ -82,7 +97,7 @@ to a specific Zig executable when needed. Windows helpers retain MinGW-w64's too
 
 ### Release-compatible direct build
 
-Full app packaging fails closed unless these helper artifacts, checksums, and version files exist:
+Full app packaging fails closed unless each of these folders has its helper, `uam-runner.sha256`, `uam-runner.version` and `uam-runner.manifest.json`:
 
 ```text
 Builds/remote-artifacts/
@@ -100,14 +115,15 @@ cmake -S . -B Builds \
 cmake --build Builds --config Release --parallel 4
 ```
 
+Helpers belong to the source they were built from. When the source has changed since, the configure stops with "Remote helper source mismatch" and says what to do: run `./build.sh`, which rebuilds them, or `.\build.ps1`, which fetches matching ones, or add `-DUAM_PACKAGE_REMOTE_RUNNERS=OFF` to build without them.
+
 The GitHub release workflow builds these helpers independently, verifies their reported version, attests each tagged runner archive's build provenance, and injects all three into each desktop package.
 
 macOS builds with phone access bundle the companion HTTPS transport from a pinned Caddy release (`UAM_CADDY_VERSION` in `CMakeLists.txt`), downloaded and checked against its repository-pinned SHA-256 during configuration; a mismatch fails the build. A `caddy` on the build machine's PATH is never used. The packaged-app smoke test checks the bundled version.
 
-On Windows, `./build.ps1` acquires the three matching `UAM-runner-<platform>-<architecture>.zip` release assets before configuring the app. Each downloaded or supplied archive must pass `gh attestation verify` against the build provenance the release workflow signs for the exact `v<version>` tag, so the GitHub CLI must be installed and signed in; an archive without that provenance, including one from a release published before attestations, is refused. Existing artifacts are reused only after their SHA-256, exact application version, protocol and source fingerprint pass validation. Releases publish these small archives separately from desktop packages. Local builds and CI use `scripts/acquire_remote_runners.ps1` and the same four-file contract.
+On Windows, `.\build.ps1` acquires the three matching `UAM-runner-<platform>-<architecture>.zip` release assets before configuring the app. Each downloaded or supplied archive must pass `gh attestation verify` against the build provenance the release workflow signs for the exact `v<version>` tag, so the GitHub CLI must be installed and signed in; an archive without that provenance, including one from a release published before attestations, is refused. Existing artifacts are reused only after their SHA-256, exact application version, protocol and source fingerprint pass validation. Releases publish these small archives separately from desktop packages. Local builds and CI use `scripts/acquire_remote_runners.ps1` and the same four-file contract.
 
-For an offline or unreleased source version, download that revision's three runner artifacts from CI. Put the runner, `uam-runner.sha256`, `uam-runner.version` and `uam-runner.manifest.json` files in each directory above, or provide the standalone ZIPs with `./build.ps1 -RemoteRunnerArchiveDirectory C:\UAM-helpers -Offline`. `-Offline` skips the provenance check, so use it only for artifacts you obtained from this repository's CI yourself. Acquisition fails before CMake and names the missing platform or mismatched version. It never substitutes an older helper.
-
+For an offline or unreleased source version, download that revision's three runner artifacts from CI. Put the runner, `uam-runner.sha256`, `uam-runner.version` and `uam-runner.manifest.json` files in each directory above, or provide the standalone ZIPs with `.\build.ps1 -RemoteRunnerArchiveDirectory C:\UAM-helpers -Offline`. `-Offline` skips the provenance check, so use it only for artifacts you obtained from this repository's CI yourself. Acquisition fails before CMake, names the missing platform or mismatched version and says how to go on; from the menu it offers to build without the helpers. It never substitutes an older helper.
 
 ## Tests and release gates
 
