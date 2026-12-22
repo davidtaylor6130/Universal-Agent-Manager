@@ -138,10 +138,10 @@ int main(int argc, char** argv)
 			std::cerr << error << '\n';
 			return 2;
 		}
-		if (!uam::remote::WriteFrame(
-		        std::cout,
-		        uam::remote::HandleRunnerRequest(request, UAM_REMOTE_RUNNER_VERSION, &state),
-		        &error))
+		std::string body;
+		const nlohmann::json response = uam::remote::AnswerRunnerRequest(request, [&]
+		{ return uam::remote::HandleRunnerRequest(request, UAM_REMOTE_RUNNER_VERSION, &state); }, body);
+		if (!uam::remote::WriteFrame(std::cout, response, &error))
 		{
 			std::cerr << error << '\n';
 			return 2;

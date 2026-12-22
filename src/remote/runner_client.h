@@ -151,7 +151,8 @@ namespace uam::remote
 		                            std::string control_token);
 		bool WriteProcess(const std::string& session_id, std::string_view bytes,
 		                  std::string* error_out = nullptr,
-		                  std::string_view delivery_id = {});
+		                  std::string_view delivery_id = {},
+		                  const std::function<bool()>& interrupt = {});
 		bool CloseProcessInput(const std::string& session_id, std::string* error_out = nullptr);
 		bool PollProcess(const std::string& session_id, ProcessPollResult& result,
 		                 std::string* error_out = nullptr,
@@ -161,7 +162,8 @@ namespace uam::remote
 		                 bool* missing_out = nullptr);
 		bool AcknowledgeProcessOutput(const std::string& session_id,
 		                              const ProcessPollResult& result,
-		                              std::string* error_out = nullptr);
+		                              std::string* error_out = nullptr,
+		                              const std::function<bool()>& interrupt = {});
 		bool StopProcess(const std::string& session_id, std::string* error_out = nullptr, bool graceful = false, std::string* outcome_out = nullptr);
 		bool RemoveProcess(const std::string& session_id, std::string* error_out = nullptr);
 		/// <summary>Leased handoffs require a fresh, never-reused UUID and attach_if_exists=false.</summary>

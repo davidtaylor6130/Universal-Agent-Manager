@@ -3122,6 +3122,9 @@ bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession
 			session.initialized = true;
 			session.session_ready = true;
 			session.lifecycle_state = session.processing ? kAcpLifecycleProcessing : kAcpLifecycleReady;
+			// The stop follows this attach. Input the host may not have must not start work ahead of it; it stays saved and
+			// marked as not confirmed.
+			if (session.remote_stop_unconfirmed && chat.remote_stop_cleanup_pending) return true;
 			if (session.remote_runner_protocol_version >= 3 &&
 			    !chat.remote_prompt_delivery_id.empty() &&
 			    !chat.remote_prompt_delivery_payload.empty())
@@ -4502,12 +4505,12 @@ bool SendQueuedPromptIfReady(AppState& app, AcpSessionState& session, ChatSessio
 						const bool remote_owned = state->identity.saved_image_retry->remote_scope.has_value();
 						state->message = uam::claude_input::BuildSavedImageRetry(state->identity.original_root, state->identity.saved_image_retry->chat_id, paths::PathFromUtf8(state->identity.workspace), state->identity.prompt, state->identity.saved_image_retry->attachments, state->error, state->cancel.get_token(),
 						    remote_owned ? uam::claude_input::SavedImageSourcePolicy::OwnedImagesOnly : uam::claude_input::SavedImageSourcePolicy::LocalCompatible,
-						    remote_owned ? 2 * 1024 * 1024 - 16 * 1024 : platform::kAsyncInputMaxQueuedBytes);
+						    remote_owned ? uam::remote::kMaxRemoteInputDeliveryBytes - 16 * 1024 : platform::kAsyncInputMaxQueuedBytes);
 					}
 					else if (state->host.id == execution_hosts::kLocalHostId)
 						state->message = uam::claude_input::Build(state->identity.prompt, paths::PathFromUtf8(state->identity.workspace), state->identity.images, state->error, true, state->cancel.get_token());
 					else
-						state->message = uam::claude_input::BuildWithReader(state->identity.prompt, state->identity.images, state->error, true, state->cancel.get_token(), [&client, &state](const MessageAttachment& image, std::string& bytes, std::size_t max_bytes, std::string& error) { return client->ReadWorkspaceAttachment(state->identity.workspace, image.path, bytes, max_bytes, &error, state->cancel.get_token()); }, 2 * 1024 * 1024 - 16 * 1024);
+						state->message = uam::claude_input::BuildWithReader(state->identity.prompt, state->identity.images, state->error, true, state->cancel.get_token(), [&client, &state](const MessageAttachment& image, std::string& bytes, std::size_t max_bytes, std::string& error) { return client->ReadWorkspaceAttachment(state->identity.workspace, image.path, bytes, max_bytes, &error, state->cancel.get_token()); }, uam::remote::kMaxRemoteInputDeliveryBytes - 16 * 1024);
 				}
 				catch (...) { state->error = "Image preparation failed; remove or replace the image."; }
 				state->finished.store(true, std::memory_order_release);
@@ -4568,7 +4571,7 @@ bool SendQueuedPromptIfReady(AppState& app, AcpSessionState& session, ChatSessio
 			FailAcpTurnOrSession(session, &chat, session.last_error);
 			return true;
 		}
-		if (remote && SerializeStructuredMessage(session, msg).size() > 2 * 1024 * 1024)
+		if (remote && SerializeStructuredMessage(session, msg).size() > uam::remote::kMaxRemoteInputDeliveryBytes)
 		{
 			FailAcpTurnOrSession(session, &chat, "The prompt and images exceed the 2 MiB SSH limit; shorten it or send fewer images.");
 			return true;

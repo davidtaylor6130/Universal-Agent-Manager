@@ -17,6 +17,7 @@
 #include <memory>
 #include <mutex>
 #include <stop_token>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -208,10 +209,9 @@ namespace uam::remote
 			return FrameReadResult::Ok;
 		}
 
-		bool WriteSocketFrame(int descriptor, const nlohmann::json& message)
+		bool WriteSocketBody(int descriptor, const std::string& body)
 		{
-			const std::string body = message.dump();
-			if (body.empty() || body.size() > kMaxRunnerFrameBytes) return false;
+			if (body.empty()) return false;
 			const std::uint32_t size = static_cast<std::uint32_t>(body.size());
 			const unsigned char header[4] = {
 			    static_cast<unsigned char>((size >> 24U) & 0xffU),
@@ -221,6 +221,11 @@ namespace uam::remote
 			};
 			return WriteExact(descriptor, reinterpret_cast<const char*>(header), sizeof(header)) &&
 			       WriteExact(descriptor, body.data(), body.size());
+		}
+
+		bool WriteSocketFrame(int descriptor, const nlohmann::json& message)
+		{
+			return WriteSocketBody(descriptor, EncodeFrameBody(message));
 		}
 
 		bool IsAuthorizedPeer(int descriptor)
@@ -393,7 +398,7 @@ namespace uam::remote
 				return client.done->load(std::memory_order_acquire);
 			});
 			auto done = std::make_shared<std::atomic<bool>>(false);
-			clients.push_back({done, std::jthread(
+			const auto serve =
 			    [&, descriptor, done](std::stop_token stop_token)
 			    {
 				    Socket client(descriptor);
@@ -403,56 +408,66 @@ namespace uam::remote
 				    });
 				    if (SetNoSigPipe(client.Get()) && IsAuthorizedPeer(client.Get()))
 				    {
-					    for (;;)
+					    try
 					    {
-						    nlohmann::json request;
-						    std::string client_error;
-						    const FrameReadResult result = ReadSocketFrame(
-						        client.Get(), request, client_error);
-						    if (result != FrameReadResult::Ok) break;
-						    if (request.value("type", "") == "service.shutdown")
+						    for (;;)
 						    {
-							    std::scoped_lock dispatch_lock(dispatch_mutex);
-							    const bool busy = state.HasManagedProcesses();
-							    if (busy)
+							    nlohmann::json request;
+							    std::string client_error;
+							    if (ReadSocketFrame(client.Get(), request, client_error) != FrameReadResult::Ok) break;
+							    const std::string type = RunnerRequestType(request);
+							    std::string body;
+							    if (type == "service.shutdown")
 							    {
-								    (void)WriteSocketFrame(client.Get(),
-								        {{"id", request.value("id", "")},
-								         {"type", "service.shutdown"}, {"ok", false},
-								         {"error", {{"code", "processes_active"},
-								                    {"message", "Runner service still owns remote processes."}}}});
-								    continue;
+								    std::scoped_lock dispatch_lock(dispatch_mutex);
+								    const nlohmann::json answer = AnswerRunnerRequest(request, [&]() -> nlohmann::json
+								    {
+									    if (state.HasManagedProcesses())
+										    return {{"id", request.value("id", "")}, {"type", "service.shutdown"}, {"ok", false},
+										            {"error", {{"code", "processes_active"},
+										                       {"message", "Runner service still owns remote processes."}}}};
+									    return {{"id", request.value("id", "")}, {"type", "service.shutdown"}, {"ok", true},
+									            {"result", nlohmann::json::object()}};
+								    }, body);
+								    (void)WriteSocketBody(client.Get(), body);
+								    if (!answer.value("ok", false)) continue;
+								    // Publish shutdown only after its reply is written; client cancellation closes sockets.
+								    shutdown_requested.store(true, std::memory_order_release);
+								    // Connecting wakes accept on macOS too.
+								    (void)SocketIsReachable(socket_path);
+								    break;
 							    }
-							    (void)WriteSocketFrame(client.Get(),
-							        {{"id", request.value("id", "")},
-							         {"type", "service.shutdown"}, {"ok", true},
-							         {"result", nlohmann::json::object()}});
-							    // Publish shutdown only after its reply is written; client cancellation closes sockets.
-							    shutdown_requested.store(true, std::memory_order_release);
-							    // Connecting wakes accept on macOS too.
-							    (void)SocketIsReachable(socket_path);
-							    break;
+							    const nlohmann::json response = AnswerRunnerRequest(request, [&]() -> nlohmann::json
+							    {
+								    if (type != "process.start" && type != "channel.open")
+									    return HandleRunnerRequest(request, runner_version, &state);
+								    std::scoped_lock dispatch_lock(dispatch_mutex);
+								    if (shutdown_requested.load(std::memory_order_acquire))
+									    return {{"id", request.value("id", "")}, {"type", "error"}, {"ok", false},
+									            {"error", {{"code", "service_stopping"},
+									                       {"message", "Runner service is stopping."}}}};
+								    return HandleRunnerRequest(request, runner_version, &state);
+							    }, body);
+							    if (!WriteSocketBody(client.Get(), body)) break;
+							    // The answer that was sent: an error in place of an exit report leaves that exit owed.
+							    state.ConfirmResponseDelivered(request, response);
 						    }
-						    nlohmann::json response;
-						    if (request.value("type", "") == "process.start" ||
-						        request.value("type", "") == "channel.open")
-						    {
-							    std::scoped_lock dispatch_lock(dispatch_mutex);
-							    response = shutdown_requested.load(std::memory_order_acquire)
-							        ? nlohmann::json{{"id", request.value("id", "")},
-							                         {"type", "error"}, {"ok", false},
-							                         {"error", {{"code", "service_stopping"},
-							                                    {"message", "Runner service is stopping."}}}}
-							        : HandleRunnerRequest(request, runner_version, &state);
-						    }
-						    else
-							    response = HandleRunnerRequest(request, runner_version, &state);
-						    if (!WriteSocketFrame(client.Get(), response)) break;
-						    state.ConfirmResponseDelivered(request, response);
+					    }
+					    catch (...)
+					    {
+						    // Only this bridge ends. Escaping the thread would end the helper and every process it owns.
 					    }
 				    }
 				    done->store(true, std::memory_order_release);
-			    })});
+			    };
+			try
+			{
+				clients.push_back({done, std::jthread(serve)});
+			}
+			catch (const std::system_error&)
+			{
+				(void)close(descriptor); // The host is out of threads: refuse this bridge, which can connect again, and keep every session.
+			}
 		}
 		for (ClientThread& client : clients) client.thread.request_stop();
 		return 0;
