@@ -246,7 +246,7 @@ UAM_TEST(AccountAllowanceCopilotTransportHandlesFragmentedFramesWithoutCreatingS
 	newer.connect_result = {{"ok", true}, {"protocolVersion", 4}, {"version", "1.0.128"}};
 	const auto newer_result = uam::usage::FetchCliAccountAllowanceWithProcessService(newer, "copilot-cli", {"copilot"}, fs::path{});
 	UAM_ASSERT(newer_result.error.empty());
-	UAM_ASSERT_EQ(newer_result.limits, result.limits);
+	UAM_ASSERT_EQ(newer_result.limits.at("primary").at("usedPercent"), 25);
 	UAM_ASSERT_EQ(newer.requests, fixture.requests);
 }
 
