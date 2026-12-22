@@ -934,16 +934,16 @@ describe('SVN through Git', () => {
     expect(notice).toContain('Already in SVN: 2 of the commits (r12\u2060\u2013\u2060r14).')
   })
 
-  it('says to rebase instead of offering a Publish list when the branch needs it', async () => {
+  it('says to pull and rebase instead of offering a Publish list when the branch needs it', async () => {
     useAppStore.setState({ getSvnMirrorState: vi.fn(async () => state({ svnPath: 'branches/feat', rebaseRequired: true, commits: [] })) })
     await act(async () => root.render(<VcsCommitPanel />))
     const publishButton = buttonByText('Publish to SVN')!
     expect(publishButton.disabled).toBe(true)
     // The visible line is the reason, linked for screen readers; no tooltip covers the branch row above it.
     const line = host.querySelector<HTMLElement>('[data-svn-mirror-rebase]')!
-    expect(line.textContent).toBe('Rebase onto svn/branches/feat first.')
+    expect(line.textContent).toBe('Pull from SVN, then rebase onto svn/branches/feat.')
     expect(publishButton.getAttribute('aria-describedby')).toBe(line.id)
-    expect(publishButton.textContent).not.toContain('Rebase onto')
+    expect(publishButton.textContent).not.toContain('rebase onto')
     await act(async () => publishButton.click())
     expect(dialog()).toBeNull()
   })
