@@ -2592,7 +2592,7 @@ namespace uam
 			    !WriteSnapshotExcludes(repository, svn_ignored, result.message) ||
 			    !CopySnapshotFiles(files, repository, result.message) ||
 			    !GitCommand(repository, "add -A", &result.message, stop) ||
-			    !GitCommand(repository, "commit --allow-empty -m " + uam::shell::EscapeArg("UAM isolation baseline"), &result.message, stop))
+			    !GitCommand(repository, "-c commit.gpgsign=false commit --allow-empty -m " + uam::shell::EscapeArg("UAM isolation baseline"), &result.message, stop))
 			{
 				cleanup_managed_repository();
 				return result;
@@ -3552,7 +3552,7 @@ namespace uam
 			return result;
 		}
 		const std::string commit_message = "UAM checkpoint: " + chat.id + " turn " + std::to_string(assistant_message_index);
-		if (!GitCommand(worktree, "-c user.name=UAM -c user.email=uam@local.invalid commit -m " + uam::shell::EscapeArg(commit_message), &result.message, stop_token) ||
+		if (!GitCommand(worktree, "-c user.name=UAM -c user.email=uam@local.invalid -c commit.gpgsign=false commit -m " + uam::shell::EscapeArg(commit_message), &result.message, stop_token) ||
 		    !GitOutput(worktree, "rev-parse HEAD", &result.checkpoint_sha, &result.message, stop_token) || !IsGitObjectId(result.checkpoint_sha))
 		{
 			(void)GitCommand(worktree, "reset --mixed " + uam::shell::EscapeArg(result.parent_sha));

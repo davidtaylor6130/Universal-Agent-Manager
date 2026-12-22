@@ -115,3 +115,33 @@ UAM_TEST(TurnCheckpointLeavesAttachmentCopiesOutOfItsCommit)
 		UAM_ASSERT(service.PreviewTurnRollback(app, isolated, 1).ok);
 	}
 }
+
+UAM_TEST(InternalCommitsAreNotSignedWhenTheUserSignsTheirOwn)
+{
+	TempDir temp("uam-checkpoint-signing");
+	const fs::path source = temp.root / "source";
+	UAM_ASSERT(uam::io::WriteTextFile(source / "agent.txt", "before\n"));
+	uam::AppState app;
+	app.data_root = temp.root / "data";
+	app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+	app.settings.git_snapshot_plain_folders = true;
+	ChatSession chat = ChatDomainService().CreateNewChat("", "codex-cli");
+	chat.workspace_directory = source.string();
+	chat.messages.push_back(Message{MessageRole::User, "Change agent.txt"});
+	chat.messages.push_back(Message{MessageRole::Assistant, "Done"});
+	app.chats.push_back(std::move(chat));
+	// Signing that always fails stands in for a key that asks for a passphrase no one can type.
+	const ScopedEnvVar signing("GIT_CONFIG_PARAMETERS", "'commit.gpgsign=true' 'gpg.program=uam-no-such-signer'");
+	uam::GitWorktreeService service;
+	ChatSession& isolated = app.chats.front();
+	const uam::GitWorktreeOperationResult created = service.CreateForChat(app, isolated);
+	if (!created.ok) throw TestFailure(created.message);
+	const fs::path worktree = isolated.workspace_worktree_directory;
+	UAM_ASSERT(uam::io::WriteTextFile(worktree / "agent.txt", "Assistant edit\n"));
+	const uam::GitTurnCheckpointResult checkpoint = service.CreateTurnCheckpoint(app, isolated, 1);
+	if (!checkpoint.changed) throw TestFailure(checkpoint.message);
+	// A commit made by the user or their agent still follows their settings.
+	UAM_ASSERT(uam::io::WriteTextFile(worktree / "agent.txt", "User edit\n"));
+	UAM_ASSERT(!RunGitForTest(worktree, "commit -am mine"));
+	UAM_ASSERT(!RunGitForTest(worktree, "config --local --get commit.gpgsign"));
+}
