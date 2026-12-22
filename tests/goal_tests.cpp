@@ -3116,6 +3116,7 @@ UAM_TEST(AcpGoalReviewWithoutAConversationBlocksInsteadOfWaitingForARepair)
 	GoalReviewBudgetFixture fixture(temp.root);
 	auto& session = fixture.Session();
 	session.running = true;
+	session.processing = false;
 	session.prompt_request_id = 0;
 	session.pending_request_methods.clear();
 	session.session_id.clear();
