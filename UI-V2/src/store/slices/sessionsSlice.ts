@@ -1843,9 +1843,10 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
         const response = await sendToCEF<VcsCommitMessageSuggestion>({
           action: 'generateVcsCommitMessage',
           payload: { chatId: id, vcsType, files },
-        })
+        }, false)
         if (!response.ok) {
-          console.error('[CEF] generateVcsCommitMessage failed:', response.error)
+          // The failure text can be the provider's own reply, and console errors reach the diagnostic log.
+          console.error(`[CEF] generateVcsCommitMessage failed (${response.code ?? 'no code'}, ${response.error?.length ?? 0} characters).`)
           return null
         }
         if (!isRecord(response.data)) {

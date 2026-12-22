@@ -1,9 +1,9 @@
 #include "diagnostic_log.h"
 
+#include "common/utils/log_redaction.h"
 #include "common/utils/time_utils.h"
 #include "common/paths/path_utils.h"
 #include "common/paths/workspace_lease.h"
-#include "common/secrets/secret_redactor.h"
 #include <atomic>
 
 #include <chrono>
@@ -135,8 +135,10 @@ namespace
 	std::string FormatLine(std::string_view message)
 	{
 		constexpr std::string_view truncation = " [truncated]";
-		// Scrub before truncation and control-byte folding, either of which could split or alter a registered secret.
-		std::string scrubbed; if (uam::secrets::Active()) message = scrubbed = uam::secrets::Scrub(message);
+		// Every caller gets this, so a line built from provider or tool text cannot carry a payload, credential or typed secret.
+		// It runs before truncation and control-byte folding, either of which could split or alter a value it looks for.
+		const std::string redacted = uam::log_redaction::Text(message);
+		message = redacted;
 		std::string line = uam::time::IsoUtcTimestampNow() + " ";
 		const std::size_t body_limit = kMaxEntryBytes - line.size() - truncation.size() - 1;
 		line.append(message.substr(0, body_limit));

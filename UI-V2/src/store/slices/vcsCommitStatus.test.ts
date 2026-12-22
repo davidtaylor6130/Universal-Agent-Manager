@@ -40,3 +40,17 @@ describe('getVcsCommitStatus failure reporting', () => {
     expect((await slice.getVcsCommitStatus('chat', 'git', { reportFailure: true }))?.error).toBe('UAM could not read the repository status.')
   })
 })
+
+describe('generateVcsCommitMessage failure logging', () => {
+  beforeEach(() => vi.resetAllMocks())
+
+  it('logs the size of the failure, not the provider reply it can carry', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    try {
+      vi.mocked(sendToCEF).mockResolvedValue({ ok: false, code: 400, error: 'Here is the message you wanted' })
+      await expect(actions().generateVcsCommitMessage('chat', 'git', ['a.ts'])).resolves.toBeNull()
+      expect(sendToCEF).toHaveBeenCalledWith({ action: 'generateVcsCommitMessage', payload: { chatId: 'chat', vcsType: 'git', files: ['a.ts'] } }, false)
+      expect(consoleError.mock.calls).toEqual([['[CEF] generateVcsCommitMessage failed (400, 30 characters).']])
+    } finally { consoleError.mockRestore() }
+  })
+})
