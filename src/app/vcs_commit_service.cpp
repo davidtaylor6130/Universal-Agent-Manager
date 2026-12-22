@@ -2493,7 +2493,9 @@ namespace uam
 				const bool changes_repository = SvnCommandChangesRepository(args);
 				output.clear();
 				if (changes_repository && stop.stop_requested()) { failure = "Canceled."; return false; }
-				std::vector<std::string> argv = {"svn"};
+				const bool svnversion = !args.empty() && args.front() == "svnversion";
+				std::vector<std::string> argv;
+				if (!svnversion) argv.push_back("svn");
 				argv.insert(argv.end(), args.begin(), args.end());
 				const ProcessExecutionResult result = context->Run(context->WorkspaceDirectory(), argv, uam::vcs::SvnEnvironment(context->Platform()), {}, timeout_ms, changes_repository ? std::stop_token{} : stop);
 				output = result.output;
@@ -2502,7 +2504,8 @@ namespace uam
 				else
 				{
 					failure = SvnFailureMessage(result, {});
-					LogSvnFailure(result, args.empty() ? "command" : args.front());
+					// Without svnversion the service reads the same from svn itself, so that is no failure to report.
+					if (!svnversion) LogSvnFailure(result, args.empty() ? "command" : args.front());
 				}
 				return succeeded;
 			};
