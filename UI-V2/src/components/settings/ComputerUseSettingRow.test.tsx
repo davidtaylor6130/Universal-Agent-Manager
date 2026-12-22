@@ -51,7 +51,7 @@ it('waits for authoritative enablement and keeps target approval explicit', asyn
   await act(async () => finish(receipt(true)))
   expect(toggle()?.checked).toBe(true)
   expect(toggle()?.disabled).toBe(false)
-  expect(host.textContent).toContain('Each chat asks before it uses an app.')
+  expect(host.textContent).toContain('Each chat asks before it uses a new app.')
 })
 
 it('retains persisted Off after failed revocation and retries only the global disable', async () => {
