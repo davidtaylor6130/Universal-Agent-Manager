@@ -2331,6 +2331,7 @@ namespace uam
 			}
 			override_head = created.start_commit;
 			svn_mirror_upstream = created.upstream_remote_ref;
+			snapshot_warning = created.warning;
 		}
 		else if (managed_repository)
 		{

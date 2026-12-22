@@ -671,9 +671,9 @@ describe('SVN through Git', () => {
   })
 
   it('pulls without confirmation, shows progress, then the outcome, and reloads the state', async () => {
-    let finish!: (value: { ok: boolean; error: string; imported: number[]; revision: number }) => void
+    let finish!: (value: { ok: boolean; error: string; imported: number[]; revision: number; warning: string }) => void
     const getState = vi.fn(async () => state())
-    const pull = vi.fn(() => new Promise<{ ok: boolean; error: string; imported: number[]; revision: number }>((resolve) => { finish = resolve }))
+    const pull = vi.fn(() => new Promise<{ ok: boolean; error: string; imported: number[]; revision: number; warning: string }>((resolve) => { finish = resolve }))
     useAppStore.setState({ getSvnMirrorState: getState, pullSvnMirror: pull })
     await act(async () => root.render(<VcsCommitPanel />))
     const calls = getState.mock.calls.length
@@ -682,15 +682,20 @@ describe('SVN through Git', () => {
     expect(dialog()).toBeNull()
     expect(buttonByText('Pulling…')).toBeDefined()
     expect(buttonByText('Publish to SVN')!.disabled).toBe(true)
-    await act(async () => finish({ ok: true, error: '', imported: [7, 5, 6], revision: 7 }))
+    await act(async () => finish({ ok: true, error: '', imported: [7, 5, 6], revision: 7, warning: '' }))
     expect(host.querySelector('[role="status"]')!.textContent).toContain('Pulled r5 to r7.')
     expect(getState.mock.calls.length).toBeGreaterThan(calls)
-    pull.mockResolvedValueOnce({ ok: true, error: '', imported: [], revision: 7 })
+    pull.mockResolvedValueOnce({ ok: true, error: '', imported: [], revision: 7, warning: '' })
     await act(async () => buttonByText('Pull from SVN')!.click())
     expect(host.querySelector('[role="status"]')!.textContent).toContain('SVN has no newer revisions.')
     // Nothing happened, so the outcome is information rather than a success.
     expect((host.querySelector('[role="status"]') as HTMLElement).style.background).toBe('var(--info-dim)')
-    pull.mockResolvedValueOnce({ ok: false, error: 'SVN could not be reached.', imported: [], revision: 0 })
+    // Something Git cannot hold was left out: the outcome stays, with the reason below it as a warning.
+    pull.mockResolvedValueOnce({ ok: true, error: '', imported: [8], revision: 8, warning: 'Left out of the Git mirror: trunk/lib/.git (SVN r8).' })
+    await act(async () => buttonByText('Pull from SVN')!.click())
+    expect(host.querySelector('[role="status"]')!.textContent).toContain('Pulled r8.Left out of the Git mirror: trunk/lib/.git (SVN r8).')
+    expect((host.querySelector('[role="status"]') as HTMLElement).style.background).toBe('var(--warning-dim)')
+    pull.mockResolvedValueOnce({ ok: false, error: 'SVN could not be reached.', imported: [], revision: 0, warning: '' })
     await act(async () => buttonByText('Pull from SVN')!.click())
     expect(host.querySelector('[role="status"]')!.textContent).toContain('SVN could not be reached.')
   })

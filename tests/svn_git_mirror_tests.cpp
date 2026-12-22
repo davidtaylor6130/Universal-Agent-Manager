@@ -1185,6 +1185,73 @@ namespace
 		std::cout << "PASS: MirrorReplacesABridgeSvnCannotRead\n";
 	}
 
+	void MirrorLeavesOutGitsOwnPaths()
+	{
+		Fixture f;
+		const auto mirror = Open(f);
+		Check(mirror.warning.empty() && mirror.left_out.empty(), "nothing is left out of an ordinary path");
+		// Somebody commits a folder with its own Git repository in it, and the other spellings Git refuses.
+		const auto commit = [&](const std::string& message, const std::vector<std::pair<std::string, std::string>>& files)
+		{
+			f.BobCommit([&]()
+			{
+				for (const auto& [path, text] : files)
+				{
+					WriteAll(f.other / path, text);
+					f.Svn({"add", "--force", "--parents", "--no-ignore", "--", path + "@"}, f.other, "bob");
+				}
+			}, message);
+		};
+		commit("Vendor a library", {{"vendor/lib/lib.c", "int lib;\n"}, {"vendor/lib/.git/config", "[core]\n"}, {"vendor/lib/.git/refs/heads/main", "0\n"}, {"README.txt", "r3\n"}}); // r3
+		commit("Odd names", {{"odd/.GIT", "gitdir: x\n"}, {"odd/git~1", "x\n"}, {"odd/.git. ", "x\n"}, {"odd/.gitignore", "*.log\n"}, {"odd/.github/a.yml", "a\n"}, {"odd/git~2", "kept\n"}}); // r4
+		auto pulled = uam::PullSvnGitMirror(f.Scope(), f.runner);
+		Check(pulled.ok && pulled.imported == std::vector<long long>{3, 4}, "the pull goes on: " + pulled.error + " [" + pulled.diagnostic + "]");
+		const std::set<std::string> files{"README.txt", "id.txt", "keep.o", "lib[1]/x.txt", "odd/.gitignore", "odd/.github/a.yml", "odd/git~2", "run.sh", "src/main.c", "vendor/lib/lib.c"};
+		Check(TreeFiles(f, pulled, pulled.upstream_ref) == files, "everything Git can hold is there");
+		std::vector<std::string> named;
+		for (const auto& item : pulled.left_out) named.push_back(item.path + "@" + std::to_string(item.revision));
+		Check(named == std::vector<std::string>{"trunk/odd/.GIT@4", "trunk/odd/.git. @4", "trunk/odd/git~1@4", "trunk/vendor/lib/.git@3"}, "each path once, with its revision");
+		Check(pulled.warning.starts_with("Left out of the Git mirror: trunk/odd/.GIT (SVN r4), ") && pulled.warning.find("trunk/vendor/lib/.git (SVN r3). Git keeps those names for its own files") != std::string::npos &&
+		      pulled.warning.find("UAM cannot tell which of the two those folders should follow, so it keeps following SVN.") != std::string::npos, "in plain words: " + pulled.warning);
+		// A change inside a path already named is not reported again; a new one is.
+		commit("Inside", {{"vendor/lib/.git/config", "[core]\n\tbare = false\n"}, {"vendor/lib/lib.c", "int lib = 5;\n"}}); // r5
+		pulled = uam::PullSvnGitMirror(f.Scope(), f.runner);
+		Check(pulled.ok && pulled.imported == std::vector<long long>{5} && pulled.warning.empty() && Show(f, pulled, pulled.upstream_ref + ":vendor/lib/lib.c") == "int lib = 5;\n", "the next revision comes in quietly: " + pulled.error + pulled.warning);
+		// A chat works, publishes next to it, and SVN keeps the folder.
+		const fs::path chat = f.ChatWorktree(pulled, "chat/vendor", pulled.upstream_ref);
+		ChatCommit(f, chat, {{"vendor/lib/more.c", "int more;\n"}}, "More");
+		const auto published = Publish(f, "chat/vendor"); // r6
+		Check(published.ok && f.Svn({"cat", "--", f.url + "/trunk/vendor/lib/.git/config"}) == "[core]\n\tbare = false\n", "publishing leaves SVN's folder alone: " + published.error);
+		// A new chat is told everything its workspace's path leaves out.
+		f.Svn({"update", "--", ".@"}, f.checkout);
+		const auto opened = Open(f);
+		Check(opened.left_out.size() == 4 && !opened.warning.empty(), "a new chat is told: " + opened.warning);
+		f.BobCommit([&]() { f.Svn({"rm", "--", "odd@"}, f.other, "bob"); f.Svn({"rm", "--", "vendor/lib/.git@"}, f.other, "bob"); }, "Clean up"); // r7
+		pulled = uam::PullSvnGitMirror(f.Scope(), f.runner);
+		Check(pulled.ok && pulled.warning.empty() && Open(f).left_out.empty(), "removed in SVN, no longer reported: " + pulled.error);
+		// A mirror that starts at such a revision, in one path or for a second workspace.
+		commit("Again", {{".git/HEAD", "ref: x\n"}}); // r8
+		f.Svn({"update", "--", ".@"}, f.other, "bob");
+		const auto second = uam::OpenSvnGitMirror({f.data, f.other, f.config}, f.runner);
+		Check(second.ok && second.left_out.size() == 1 && second.warning.starts_with("Left out of the Git mirror: trunk/.git (SVN r8). Git keeps that name for its own files, so it stays in SVN only."), "a start commit: " + second.error + second.warning);
+		const auto fresh = uam::OpenSvnGitMirror({f.root / "other data", f.other, f.config}, f.runner);
+		Check(fresh.ok && fresh.left_out.size() == 1 && !TreeFiles(f, fresh, fresh.start_commit).contains(".git/HEAD"), "a new mirror: " + fresh.error + " [" + fresh.diagnostic + "]");
+		std::cout << "PASS: MirrorLeavesOutGitsOwnPaths\n";
+	}
+
+	void MirrorStuckOnAGitPathGoesOn()
+	{
+		Fixture f;
+		const auto mirror = Open(f);
+		f.BobCommit([&]() { WriteAll(f.other / "lib" / ".git" / "HEAD", "ref: x\n"); f.Svn({"add", "--force", "--", "lib@"}, f.other, "bob"); }, "r3");
+		// What an earlier UAM left behind when Git refused the path: the bridge at r3, nothing recorded for it.
+		WriteAll(mirror.git_dir.parent_path() / ("moving-" + BridgeOf(mirror).filename().string()), "3");
+		f.Svn({"update", "-r", "3", "--", ".@"}, BridgeOf(mirror));
+		const auto pulled = uam::PullSvnGitMirror(f.Scope(), f.runner);
+		Check(pulled.ok && pulled.imported == std::vector<long long>{3} && pulled.warning.find("trunk/lib/.git (SVN r3)") != std::string::npos, "the stuck mirror goes on: " + pulled.error + " [" + pulled.diagnostic + "]");
+		std::cout << "PASS: MirrorStuckOnAGitPathGoesOn\n";
+	}
+
 	void RecoveryFindsACommitBeforeARenameAwayAndBack()
 	{
 		Fixture f;
@@ -1654,6 +1721,8 @@ int main(int argc, char** argv)
 		    {"MirrorRecordsSurviveATornLineAndALostState", MirrorRecordsSurviveATornLineAndALostState},
 		    {"MirrorWaitsForAnotherInstance", MirrorWaitsForAnotherInstance},
 		    {"MirrorRemovesGitLocksAnEndedProcessLeft", MirrorRemovesGitLocksAnEndedProcessLeft},
+		    {"MirrorLeavesOutGitsOwnPaths", MirrorLeavesOutGitsOwnPaths},
+		    {"MirrorStuckOnAGitPathGoesOn", MirrorStuckOnAGitPathGoesOn},
 		    {"MirrorPullFollowsAPathThatWasMadeAgain", MirrorPullFollowsAPathThatWasMadeAgain},
 		    {"MirrorCorrectsFilesOfAPathThatWasMadeAgain", MirrorCorrectsFilesOfAPathThatWasMadeAgain},
 		    {"RecoveryFindsACommitBeforeARenameAwayAndBack", RecoveryFindsACommitBeforeARenameAwayAndBack},

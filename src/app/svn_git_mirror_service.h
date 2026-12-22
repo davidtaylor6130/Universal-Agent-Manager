@@ -54,6 +54,14 @@ namespace uam
 		int inactivity_timeout_ms = 10 * 60 * 1000;
 	};
 
+	/// A path in SVN whose name Git keeps for its own files (`.git` at any depth), so Git cannot hold it: the
+	/// repository-relative path and the revision in which the mirror first met it.
+	struct SvnGitMirrorLeftOut
+	{
+		std::string path;
+		long long revision = 0;
+	};
+
 	struct SvnGitMirrorResult
 	{
 		bool ok = false;
@@ -73,6 +81,11 @@ namespace uam
 		std::vector<long long> imported;
 		/// The path has `svn:externals`, which the mirror does not follow.
 		bool externals_skipped = false;
+		/// What the mirror leaves out because Git cannot hold it: for Pull, what this call came across for the first time;
+		/// otherwise everything the path has.
+		std::vector<SvnGitMirrorLeftOut> left_out;
+		/// `left_out` in plain words for the person, naming each path and revision; empty when nothing was left out.
+		std::string warning;
 	};
 
 	/// Stops a long checkout or update that the caller cancels, or that writes nothing for `limit` (a hung server), so
