@@ -214,6 +214,7 @@ export function UpdatesPanel({ monitor, onClose, closing = false }: { monitor: U
           Only this provider's sessions on this machine will stop. Current work will end.
         </ConfirmDialog>
         <OwnInstallerDialog
+          key={Math.max(ownInstallerUpdates.length, 1)} // Each queued question opens fresh, with focus back on the safe answer.
           choice={ownInstallerChoice}
           onLeave={() => setOwnInstallerUpdates((queued) => queued.slice(1))}
           onUpdate={() => {

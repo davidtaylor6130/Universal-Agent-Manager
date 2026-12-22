@@ -220,6 +220,16 @@ UAM_TEST(StorageRetentionRejectsLinkedPolicyAndPreservesForeignFile)
 #if defined(__APPLE__)
 #include "common/platform/platform_services_macos_impl_internal.h"
 
+UAM_TEST(MacCliSearchFindsClisFromTheirOwnInstallersWithoutTheShellProfile)
+{
+	TempDir temp("uam-cli-search-dirs");
+	const ScopedEnvVar home("HOME", temp.root.string());
+	const ScopedEnvVar path("PATH", "/usr/bin:/bin");
+	const std::vector<std::string> directories = uam::platform_macos_impl::CollectTerminalPathSearchDirs();
+	UAM_ASSERT(std::ranges::find(directories, (temp.root / ".local/bin").string()) != directories.end());
+	UAM_ASSERT(std::ranges::find(directories, (temp.root / ".opencode/bin").string()) != directories.end());
+}
+
 UAM_TEST(StorageRetentionWriterHoldsActualRootLockUntilCompletion)
 {
 	TempDir temp("uam-storage-root-lock");

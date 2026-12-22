@@ -161,6 +161,18 @@ describe('UpdatesPanel', () => {
       expect(current.installProviderUpdates).toHaveBeenCalledExactlyOnceWith([expect.objectContaining({ providerId: 'gemini-cli' })])
       expect(document.querySelector('[role="alertdialog"]')!.textContent).toContain('Did you use Codex CLI’s own installer?')
     }))
+
+    it('puts focus back on the safe answer for each question', () => show({
+      updates: [...monitor().updates, { ...monitor().updates[0], id: 'claude-cli', providerId: 'claude-cli', name: 'Claude Code' }],
+      providerStates: [state, { ...state, providerId: 'claude-cli', ownUpdateCommand: 'claude update' }],
+    }, async (host) => {
+      await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Update everything"]')!.click())
+      const confirm = [...document.querySelectorAll('button')].find((button) => button.textContent === 'Yes, update it')!
+      confirm.focus()
+      await act(async () => confirm.click())
+      await vi.waitFor(() => expect(document.activeElement?.textContent).toBe('Leave it alone'))
+      expect(document.activeElement!.closest('[role="alertdialog"]')!.textContent).toContain('Did you use Claude Code’s own installer?')
+    }))
   })
 
   it('renders version-matched UAM, npm and Homebrew excerpts from the update projection', async () => {

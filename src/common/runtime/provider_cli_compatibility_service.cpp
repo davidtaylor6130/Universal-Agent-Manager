@@ -616,8 +616,9 @@ namespace
 			    "' -CommandType Application -ErrorAction SilentlyContinue|Select-Object -First 1).Source;";
 			// cmd.exe reports a missing command in the Windows display language, so the probe says it in fixed words.
 			script += "if(-not $p){Write-Output '[UAM CLI PATH] |';Write-Output '" + std::string(policy.executable_name) + " was not found on PATH';exit 0};";
+			// Windows PowerShell turns any npm warning on stderr into an error under Stop, so npm alone runs under Continue.
 			script += "$t='';try{if($p -and [IO.Path]::GetExtension($p) -eq '.cmd'){"
-			    "$prefix=(& npm.cmd prefix -g 2>$null|Select-Object -Last 1);"
+			    "$ErrorActionPreference='Continue';$prefix=(& npm.cmd prefix -g 2>$null|Select-Object -Last 1);$ErrorActionPreference='Stop';"
 			    "if($LASTEXITCODE -eq 0 -and $prefix -and "
 			    "[IO.Path]::GetDirectoryName($p).TrimEnd('\\') -eq $prefix.Trim().TrimEnd('\\')){"
 			    "$pkg=Join-Path $prefix.Trim() 'node_modules\\" + package_path + "';"

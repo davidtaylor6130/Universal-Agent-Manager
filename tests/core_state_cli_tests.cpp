@@ -1878,7 +1878,7 @@ UAM_TEST(CliProviderVersionRemoteUpdateRequiresUnchangedIdentifiedInstallation)
 	for (std::size_t index = 0; index < encoded_script.size(); index += 2) script.push_back(encoded_script[index]);
 	UAM_ASSERT(script.find("Get-Process -Name 'codex'") != std::string::npos);
 	UAM_ASSERT(script.find("[UAM CLI RUNNING]") != std::string::npos);
-	UAM_ASSERT(script.find("npm.cmd prefix -g") != std::string::npos);
+	UAM_ASSERT(script.find("$ErrorActionPreference='Continue';$prefix=(& npm.cmd prefix -g 2>$null|Select-Object -Last 1);$ErrorActionPreference='Stop';") != std::string::npos);
 	UAM_ASSERT(script.find("package.json") != std::string::npos);
 	UAM_ASSERT(script.find("node_modules\\@openai\\codex\\") != std::string::npos);
 	const std::string opencode_probe = BuildInstallAwareCliProbeForTests("opencode-cli", "linux");
@@ -2318,6 +2318,16 @@ UAM_TEST(CliProviderOwnUpdaterConfirmationSurvivesStoppingSessions)
 	UAM_ASSERT(ProviderCliCompatibilityService().StartInstallProviderVersion(app, claude, "2.1.300", &error, {}, true, true, false, true));
 	UAM_ASSERT(app.pending_cli_updates.at(claude).use_own_updater);
 	UAM_ASSERT(app.runtime_cli_install_tasks.empty());
+
+	// The confirmation covered the CLI's own updater only: if npm took over meanwhile, nothing starts.
+	app.acp_sessions.clear();
+	app.runtime_cli_versions_by_provider_id[claude].install_method = "npm";
+	app.runtime_cli_versions_by_provider_id["codex-cli"].install_method = "npm";
+	app.runtime_cli_install_tasks["codex-cli"].running = true;
+	ProviderCliCompatibilityService().Poll(app);
+	UAM_ASSERT(app.pending_cli_updates.empty());
+	UAM_ASSERT_EQ(app.runtime_cli_versions_by_provider_id.at(claude).message, std::string("This CLI's installation changed, so no update was started; check it again."));
+	UAM_ASSERT(!app.runtime_cli_install_tasks.contains(claude));
 }
 
 #if !defined(_WIN32)
