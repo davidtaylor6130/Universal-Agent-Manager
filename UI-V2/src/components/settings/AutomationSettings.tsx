@@ -1,13 +1,14 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Plus, RefreshCw, X } from 'lucide-react'
 import { useShallow } from 'zustand/react/shallow'
 import { sendToCEF } from '../../ipc/cefBridge'
 import { useAppStore } from '../../store/useAppStore'
 import { failureDetail, reportAppFailure } from '../../utils/appFailure'
 import { copyTextToClipboard } from '../../utils/copySelection'
-import { Button, ConfirmDialog, IconButton, MenuSelect, Notice, Overlay, Presence, Switch } from '../ui'
+import { Button, ConfirmDialog, Dialog, IconButton, MenuSelect, Notice, Presence, Switch } from '../ui'
 import { AutomationSchedules } from './AutomationSchedules'
 import { SettingRow, SettingsField, SettingsLoading, SettingsSection } from './SettingsPrimitives'
+import { UnsavedChangesDialog } from './UnsavedChangesDialog'
 
 export interface AutomationToken {
   id: string
@@ -56,6 +57,8 @@ export function AutomationSettings() {
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const [copied, setCopied] = useState(false)
+  const [leaving, setLeaving] = useState(false)
+  const nameRef = useRef<HTMLInputElement>(null)
   const [revoking, setRevoking] = useState<AutomationToken | null>(null)
   const [regenerating, setRegenerating] = useState<AutomationToken | null>(null)
 
@@ -73,9 +76,14 @@ export function AutomationSettings() {
     return () => { current = false }
   }, [])
 
-  const close = () => {
+  // Compared with the values `open` sets.
+  const dirty = name !== '' || trusted || git !== 'commit' || workspaces.length > 0 || lifetime !== '90'
+  const close = () => { setLeaving(false); setEditing(false); setSecret(''); setError(''); setCopied(false) }
+  /** Every way out except Create and Done: typed text and a token that cannot be shown again are never dropped without asking. */
+  const requestClose = () => {
     if (busy) return
-    setEditing(false); setSecret(''); setError(''); setCopied(false)
+    if (secret ? !copied : dirty) setLeaving(true)
+    else close()
   }
   const open = () => { setName(''); setTrusted(false); setGit('commit'); setWorkspaces([]); setLifetime('90'); setError(''); setSecret(''); setCopied(false); setEditing(true) }
   const create = async () => {
@@ -100,7 +108,7 @@ export function AutomationSettings() {
     setTokens(current => current?.map(value => value.id === next.id ? next : value) ?? [next])
     setError(''); setCopied(false); setSecret(response.data.secret); setEditing(true)
   }
-  const copy = async () => setCopied(await copyTextToClipboard(secret, document))
+  const copy = async () => { if (await copyTextToClipboard(secret, document)) setCopied(true) }
 
   return <div className="grid gap-0">
     <SettingsSection title="API access" actions={<Button size="sm" variant="secondary" leadingIcon={<Plus size={14} aria-hidden />} onClick={open}>New token</Button>}>
@@ -117,52 +125,50 @@ export function AutomationSettings() {
     <AutomationSchedules endpointOrigin={endpoint ? new URL(endpoint).origin : ''} />
 
     <Presence open={editing}>
-      <Overlay open zIndex={60} onBackdropMouseDown={secret ? undefined : close}>
-        <div role="dialog" aria-modal="true" data-settings-owned-overlay aria-label="New automation token" tabIndex={-1} className="uam-mcp-dialog uam-central-dialog"
-          onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close() } }}>
-          <header className="uam-central-dialog__head">
-            <span className="text-sm font-semibold">{secret ? 'Copy your token' : 'New automation token'}</span>
-            <IconButton size="sm" icon={<X size={14} />} label="Close token dialog" disabled={busy} onClick={close} />
-          </header>
-          {secret
-            ? <div className="uam-central-dialog__body">
-              <Notice tone="warning" dismissible={false} dismissLabel="Dismiss">This token is shown once. UAM keeps only its hash.</Notice>
-              <SettingsField label="Token">
-                <input readOnly autoFocus aria-label="Automation token" className="uam-field" value={secret} onFocus={event => event.currentTarget.select()} style={{ fontFamily: 'var(--font-mono)' }} />
-              </SettingsField>
-              <div className="flex justify-end gap-2">
-                <Button size="sm" variant="secondary" onClick={() => void copy()}>{copied ? 'Copied' : 'Copy token'}</Button>
-                <Button size="sm" onClick={close}>Done</Button>
-              </div>
+      <Dialog size="lg" zIndex={60} settingsOwned busy={busy} title={secret ? 'Copy your token' : 'New automation token'} closeLabel="Close token dialog" initialFocusRef={nameRef} onClose={requestClose}
+        // A click outside never closes the token; Escape and the X ask until it has been copied.
+        dismissible={!secret} onEscape={() => { if (!secret) return false; requestClose(); return true }}
+        actions={secret ? <>
+          <Button size="sm" variant="secondary" onClick={() => void copy()}>{copied ? 'Copied' : 'Copy token'}</Button>
+          <Button size="sm" onClick={close}>Done</Button>
+        </> : <>
+          <Button size="sm" variant="ghost" disabled={busy} onClick={requestClose}>Cancel</Button>
+          <Button size="sm" disabled={busy || !name.trim() || workspaces.length === 0} onClick={() => void create()}>{busy ? 'Creating…' : 'Create token'}</Button>
+        </>}>
+        {secret ? <>
+          <Notice tone="warning" dismissible={false} dismissLabel="Dismiss">This token is shown once. UAM keeps only its hash.</Notice>
+          <SettingsField label="Token">
+            <input readOnly autoFocus aria-label="Automation token" className="uam-field" value={secret} onFocus={event => event.currentTarget.select()} style={{ fontFamily: 'var(--font-mono)' }} />
+          </SettingsField>
+        </> : <>
+          <SettingsField label="Name">
+            <input ref={nameRef} aria-label="Token name" className="uam-field" value={name} placeholder="n8n homelab" maxLength={80} onChange={event => setName(event.currentTarget.value)} />
+          </SettingsField>
+          <SettingRow title="Start chats straight away" description="Off: chats wait in Active until you approve them."
+            control={<Switch hideLabel label="Start chats straight away" checked={trusted} onChange={event => setTrusted(event.currentTarget.checked)} />} />
+          <SettingsField label="Most Git access a request can ask for">
+            <MenuSelect label="Most Git access a request can ask for" value={git} options={GIT_OPTIONS} onChange={setGit} />
+          </SettingsField>
+          <SettingsField label="Expires after">
+            <MenuSelect label="Expires after" value={lifetime} options={LIFETIME_OPTIONS} onChange={setLifetime} />
+          </SettingsField>
+          <SettingsField label="Allowed workspaces">
+            <div className="grid gap-1">
+              {folders.map(folder => <SettingRow key={folder.id} title={folder.name} description={`${folder.directory} · ${folder.id}`}
+                control={<Switch hideLabel label={`Allow ${folder.name}`} checked={workspaces.includes(folder.id)}
+                  onChange={event => { const checked = event.currentTarget.checked; setWorkspaces(current => checked ? [...current, folder.id] : current.filter(value => value !== folder.id)) }} />} />)}
             </div>
-            : <div className="uam-central-dialog__body">
-              <SettingsField label="Name">
-                <input autoFocus aria-label="Token name" className="uam-field" value={name} placeholder="n8n homelab" maxLength={80} onChange={event => setName(event.currentTarget.value)} />
-              </SettingsField>
-              <SettingRow title="Start chats straight away" description="Off: chats wait in Active until you approve them."
-                control={<Switch hideLabel label="Start chats straight away" checked={trusted} onChange={event => setTrusted(event.currentTarget.checked)} />} />
-              <SettingsField label="Most Git access a request can ask for">
-                <MenuSelect label="Most Git access a request can ask for" value={git} options={GIT_OPTIONS} onChange={setGit} />
-              </SettingsField>
-              <SettingsField label="Expires after">
-                <MenuSelect label="Expires after" value={lifetime} options={LIFETIME_OPTIONS} onChange={setLifetime} />
-              </SettingsField>
-              <SettingsField label="Allowed workspaces">
-                <div className="grid gap-1">
-                  {folders.map(folder => <SettingRow key={folder.id} title={folder.name} description={`${folder.directory} · ${folder.id}`}
-                    control={<Switch hideLabel label={`Allow ${folder.name}`} checked={workspaces.includes(folder.id)}
-                      onChange={event => { const checked = event.currentTarget.checked; setWorkspaces(current => checked ? [...current, folder.id] : current.filter(value => value !== folder.id)) }} />} />)}
-                </div>
-              </SettingsField>
-              {error && <Notice tone="error" dismissible={false} dismissLabel="Dismiss">{error}</Notice>}
-              <div className="flex justify-end gap-2">
-                <Button size="sm" variant="ghost" disabled={busy} onClick={close}>Cancel</Button>
-                <Button size="sm" disabled={busy || !name.trim() || workspaces.length === 0} onClick={() => void create()}>{busy ? 'Creating…' : 'Create token'}</Button>
-              </div>
-            </div>}
-        </div>
-      </Overlay>
+          </SettingsField>
+          {error && <Notice tone="error" dismissible={false} dismissLabel="Dismiss">{error}</Notice>}
+        </>}
+      </Dialog>
     </Presence>
+
+    <Presence open={leaving}>{leaving && (secret
+      ? <ConfirmDialog open settingsOwned title="Close without copying the token?" confirmLabel="Close anyway" cancelLabel="Keep open" onCancel={() => setLeaving(false)} onConfirm={close}>
+        UAM cannot show this token again.
+      </ConfirmDialog>
+      : <UnsavedChangesDialog title="Unsaved token" detail="This token has not been created." onStay={() => setLeaving(false)} onDiscard={close} />)}</Presence>
 
     <ConfirmDialog open={revoking !== null} tone="danger" title="Revoke this token?" label="Revoke automation token" confirmLabel="Revoke token"
       onCancel={() => setRevoking(null)} onConfirm={() => { if (revoking) void revoke(revoking) }}>

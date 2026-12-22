@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Pencil, Plus, X } from 'lucide-react'
 import { useShallow } from 'zustand/react/shallow'
 import { sendToCEF } from '../../ipc/cefBridge'
@@ -6,8 +6,9 @@ import { useAppStore } from '../../store/useAppStore'
 import { reportAppFailure } from '../../utils/appFailure'
 import { copyTextToClipboard } from '../../utils/copySelection'
 import { WEBHOOKS_ENABLED } from '../../config/buildFeatures'
-import { Button, Chip, ConfirmDialog, IconButton, MenuSelect, Notice, Overlay, Presence, Switch } from '../ui'
+import { Button, Chip, ConfirmDialog, Dialog, IconButton, MenuSelect, Notice, Presence, Switch } from '../ui'
 import { SettingRow, SettingsField, SettingsLoading, SettingsSection } from './SettingsPrimitives'
+import { UnsavedChangesDialog } from './UnsavedChangesDialog'
 
 export type ScheduleTrigger = { kind: 'interval'; minutes: number } | { kind: 'weekly'; days: number[]; time: string } | { kind: 'webhook'; allowUnsigned: boolean }
 
@@ -16,12 +17,13 @@ export type ScheduleAction = { kind: 'newChat' } | { kind: 'existingChat'; chatI
 
 export interface ScheduleRequest {
   prompt: string
-  workspaceId: string
-  providerId: string
+  /** Absent, like the provider, when the schedule sends to an existing chat. */
+  workspaceId?: string
+  providerId?: string
   modelId?: string
   title?: string
-  maxIterations: number
-  gitPermission: string
+  maxIterations?: number
+  gitPermission?: string
 }
 
 export interface AutomationSchedule {
@@ -39,6 +41,8 @@ export interface AutomationSchedule {
   lastResult: '' | 'started' | 'awaitingApproval' | 'starting' | 'sent' | 'failed'
   lastError: string
   lastSkipped: number
+  /** Existing chat: runs skipped so far because the last message this schedule sent still waits in that chat. */
+  waitingSkipped?: number
   /** Webhook: the last request that named this schedule, accepted (200) or refused. */
   lastDeliveryMs?: number
   lastDeliveryStatus?: number
@@ -99,7 +103,9 @@ export function describeTrigger(trigger: ScheduleTrigger): string {
 const formatWhen = (ms: number) => new Date(ms).toLocaleString(undefined, { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })
 
 function describeLastRun(schedule: AutomationSchedule): string {
-  const skipped = schedule.lastSkipped > 0 ? ` · Skipped ${schedule.lastSkipped} missed ${schedule.lastSkipped === 1 ? 'run' : 'runs'}` : ''
+  const missed = schedule.lastSkipped > 0 ? ` · Skipped ${schedule.lastSkipped} missed ${schedule.lastSkipped === 1 ? 'run' : 'runs'}` : ''
+  const waiting = schedule.waitingSkipped ? ` · Skipped ${schedule.waitingSkipped} ${schedule.waitingSkipped === 1 ? 'run' : 'runs'} while its last message waited` : ''
+  const skipped = missed + waiting
   if (!schedule.lastRunMs) return skipped.replace(/^ · /, '')
   const result = schedule.lastResult === 'started' ? 'started a chat'
     : schedule.lastResult === 'awaitingApproval' ? 'chat waiting for approval'
@@ -154,14 +160,15 @@ const emptyDraft = (workspaceId: string, providerId: string): Draft => ({
 const draftFrom = (schedule: AutomationSchedule): Draft => ({
   name: schedule.name,
   prompt: schedule.request.prompt,
-  workspaceId: schedule.request.workspaceId,
-  providerId: schedule.request.providerId,
+  // A schedule that sends to an existing chat stores neither, so a change to a new chat has to choose them.
+  workspaceId: schedule.request.workspaceId ?? '',
+  providerId: schedule.request.providerId ?? '',
   modelId: schedule.request.modelId ?? '',
   repeat: schedule.trigger.kind === 'interval' ? String(schedule.trigger.minutes) : schedule.trigger.kind === 'weekly' ? 'weekly'
     // A trigger this build cannot run (such as a webhook without the flag) has no choice selected, so an edit can never
     // turn it into a timer by accident; Save stays disabled until the user picks one.
     : WEBHOOKS_ENABLED && schedule.trigger.kind === 'webhook' ? 'webhook' : '',
-  days: schedule.trigger.kind === 'weekly' ? schedule.trigger.days : [1, 2, 3, 4, 5],
+  days: schedule.trigger.kind === 'weekly' ? [...schedule.trigger.days].sort() : [1, 2, 3, 4, 5],
   time: schedule.trigger.kind === 'weekly' ? schedule.trigger.time : '09:00',
   missedPolicy: schedule.missedPolicy,
   trusted: schedule.trusted,
@@ -210,6 +217,10 @@ export function AutomationSchedules({ endpointOrigin = '' }: { endpointOrigin?: 
   const [schedules, setSchedules] = useState<AutomationSchedule[] | null>(null)
   const [editing, setEditing] = useState<AutomationSchedule | 'new' | null>(null)
   const [draft, setDraft] = useState<Draft>(() => emptyDraft('', ''))
+  // The draft as the dialog opened, so closing asks only when something was typed or changed.
+  const [openedDraft, setOpenedDraft] = useState(draft)
+  const [leaving, setLeaving] = useState(false)
+  const nameRef = useRef<HTMLInputElement>(null)
   const [busy, setBusy] = useState(false)
   const [deleting, setDeleting] = useState<AutomationSchedule | null>(null)
   const [pausing, setPausing] = useState<string[]>([])
@@ -217,6 +228,7 @@ export function AutomationSchedules({ endpointOrigin = '' }: { endpointOrigin?: 
   // A new webhook secret, shown once after a save and dropped when the dialog closes.
   const [revealed, setRevealed] = useState<{ secret: string; url: string } | null>(null)
   const [copied, setCopied] = useState('')
+  const [secretCopied, setSecretCopied] = useState(false)
 
   const load = useCallback(async (reportFailure: boolean) => {
     const response = await sendToCEF<{ schedules: AutomationSchedule[] }>({ action: 'getAutomationSchedules' })
@@ -243,13 +255,27 @@ export function AutomationSchedules({ endpointOrigin = '' }: { endpointOrigin?: 
     return list.some(value => value.id === next.id) ? list.map(value => value.id === next.id ? next : value) : [...list, next]
   })
   const open = (schedule: AutomationSchedule | 'new') => {
-    setDraft(schedule === 'new' ? emptyDraft(workspaceOptions[0]?.value ?? '', providerOptions[0]?.value ?? '') : draftFrom(schedule))
+    const next = schedule === 'new' ? emptyDraft(workspaceOptions[0]?.value ?? '', providerOptions[0]?.value ?? '') : draftFrom(schedule)
+    setDraft(next)
+    setOpenedDraft(next)
     setEditing(schedule)
   }
-  const close = () => { if (!busy) { setEditing(null); setRevealed(null); setCopied('') } }
-  const copy = async (label: string, text: string) => { if (await copyTextToClipboard(text, document)) setCopied(label) }
+  const dirty = JSON.stringify(draft) !== JSON.stringify(openedDraft)
+  const close = () => { setLeaving(false); setEditing(null); setRevealed(null); setCopied(''); setSecretCopied(false) }
+  /** Every way out except Save and Done: typed text and a secret that cannot be shown again are never dropped without asking. */
+  const requestClose = () => {
+    if (busy) return
+    if (revealed ? !secretCopied : dirty) setLeaving(true)
+    else close()
+  }
+  const copy = async (label: 'address' | 'secret', text: string) => {
+    if (!await copyTextToClipboard(text, document)) return
+    setCopied(label)
+    if (label === 'secret') setSecretCopied(true)
+  }
   const update = (patch: Partial<Draft>) => setDraft(current => ({ ...current, ...patch }))
   const save = async () => {
+    setLeaving(false)
     setBusy(true)
     const id = editing !== null && editing !== 'new' ? editing.id : ''
     const response = await sendToCEF<{ schedule: AutomationSchedule & { webhookSecret?: string } }>({ action: 'saveAutomationSchedule', payload: { id, schedule: specFrom(draft) } })
@@ -263,7 +289,7 @@ export function AutomationSchedules({ endpointOrigin = '' }: { endpointOrigin?: 
     const secret = WEBHOOKS_ENABLED ? saved.webhookSecret : undefined
     if (WEBHOOKS_ENABLED) delete saved.webhookSecret
     replace(saved)
-    if (WEBHOOKS_ENABLED && secret) { setCopied(''); setRevealed({ secret, url: endpointOrigin ? webhookUrl(endpointOrigin, saved.id) : '' }); return }
+    if (WEBHOOKS_ENABLED && secret) { setCopied(''); setSecretCopied(false); setRevealed({ secret, url: endpointOrigin ? webhookUrl(endpointOrigin, saved.id) : '' }); return }
     setEditing(null)
   }
   const setPaused = async (schedule: AutomationSchedule, paused: boolean) => {
@@ -293,11 +319,12 @@ export function AutomationSchedules({ endpointOrigin = '' }: { endpointOrigin?: 
     (!weekly || (draft.days.length > 0 && /^([01]\d|2[0-3]):[0-5]\d$/.test(draft.time)))
   // An edit that changes nothing keeps Save disabled, as every settings save does.
   const unchanged = editing !== null && editing !== 'new' && JSON.stringify(specFrom(draft)) === JSON.stringify(specFrom(draftFrom(editing)))
-  const workspaceName = (id: string) => folders.find(folder => folder.id === id)?.name ?? 'Missing workspace'
+  const workspaceName = (id?: string) => folders.find(folder => folder.id === id)?.name ?? 'Missing workspace'
   const chatName = (id: string) => chatOptions.find(option => option.value === id)?.label ?? 'a deleted chat'
   const describeTarget = (schedule: AutomationSchedule) => schedule.action?.kind === 'existingChat'
     ? `Sends to ${chatName(schedule.action.chatId)}`
     : `${workspaceName(schedule.request.workspaceId)} · ${schedule.trusted ? 'Starts straight away' : 'Waits for approval'}`
+  const dialogTitle = WEBHOOKS_ENABLED && revealed ? 'Copy your webhook secret' : editing === 'new' ? 'New schedule' : 'Edit schedule'
   const editingUrl = WEBHOOKS_ENABLED && editing !== null && editing !== 'new' && editing.trigger.kind === 'webhook' && endpointOrigin ? webhookUrl(endpointOrigin, editing.id) : ''
 
   return <>
@@ -316,96 +343,96 @@ export function AutomationSchedules({ endpointOrigin = '' }: { endpointOrigin?: 
     </SettingsSection>
 
     <Presence open={editing !== null}>
-      <Overlay open zIndex={60} onBackdropMouseDown={close}>
-        <div role="dialog" aria-modal="true" data-settings-owned-overlay aria-label={WEBHOOKS_ENABLED && revealed ? 'Copy your webhook secret' : editing === 'new' ? 'New schedule' : 'Edit schedule'} tabIndex={-1} className="uam-mcp-dialog uam-central-dialog"
-          onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close() } }}>
-          <header className="uam-central-dialog__head">
-            <span className="text-sm font-semibold">{WEBHOOKS_ENABLED && revealed ? 'Copy your webhook secret' : editing === 'new' ? 'New schedule' : 'Edit schedule'}</span>
-            <IconButton size="sm" icon={<X size={14} />} label="Close schedule dialog" disabled={busy} onClick={close} />
-          </header>
-          {WEBHOOKS_ENABLED && revealed ? <div className="uam-central-dialog__body">
-            <Notice tone="warning" dismissible={false} dismissLabel="Dismiss">This secret is shown once. UAM keeps it in this computer's keychain.</Notice>
-            <SettingsField label="Webhook address">
-              <input readOnly aria-label="Webhook address" className="uam-field" value={revealed.url || 'Turn on Phone access to get this address.'} onFocus={event => event.currentTarget.select()} style={{ fontFamily: 'var(--font-mono)' }} />
+      <Dialog size="lg" zIndex={60} settingsOwned busy={busy} title={dialogTitle} closeLabel="Close schedule dialog" initialFocusRef={nameRef} onClose={requestClose}
+        // A click outside never closes the secret; Escape and the X ask until it has been copied.
+        dismissible={!revealed} onEscape={() => { if (!revealed) return false; requestClose(); return true }}
+        actions={WEBHOOKS_ENABLED && revealed ? <>
+          {revealed.url && <Button size="sm" variant="secondary" onClick={() => void copy('address', revealed.url)}>{copied === 'address' ? 'Copied' : 'Copy address'}</Button>}
+          <Button size="sm" variant="secondary" onClick={() => void copy('secret', revealed.secret)}>{copied === 'secret' ? 'Copied' : 'Copy secret'}</Button>
+          <Button size="sm" onClick={close}>Done</Button>
+        </> : <>
+          <Button size="sm" variant="ghost" disabled={busy} onClick={requestClose}>Cancel</Button>
+          <Button size="sm" disabled={busy || !valid || unchanged} onClick={() => void save()}>{busy ? 'Saving…' : 'Save schedule'}</Button>
+        </>}>
+        {WEBHOOKS_ENABLED && revealed ? <>
+          <Notice tone="warning" dismissible={false} dismissLabel="Dismiss">This secret is shown once. UAM keeps it in this computer's keychain.</Notice>
+          <SettingsField label="Webhook address">
+            <input readOnly aria-label="Webhook address" className="uam-field" value={revealed.url || 'Turn on Phone access to get this address.'} onFocus={event => event.currentTarget.select()} style={{ fontFamily: 'var(--font-mono)' }} />
+          </SettingsField>
+          <SettingsField label="Signing secret" hint="Sign <delivery ID>.<timestamp>.<raw body> with HMAC-SHA256 and send X-UAM-Signature: sha256=<hex>, X-UAM-Delivery: a new ID for each request, and X-UAM-Timestamp: the time in Unix seconds.">
+            <input readOnly autoFocus aria-label="Webhook secret" className="uam-field" value={revealed.secret} onFocus={event => event.currentTarget.select()} style={{ fontFamily: 'var(--font-mono)' }} />
+          </SettingsField>
+        </> : <>
+          <SettingsField label="Name">
+            <input ref={nameRef} aria-label="Schedule name" className="uam-field" value={draft.name} placeholder="Nightly triage" maxLength={80} onChange={event => update({ name: event.currentTarget.value })} />
+          </SettingsField>
+          <SettingsField label="Prompt">
+            <textarea aria-label="Schedule prompt" className="uam-field" rows={4} value={draft.prompt} placeholder="Summarise yesterday's failing tests and fix the first one."
+              onChange={event => update({ prompt: event.currentTarget.value })} />
+          </SettingsField>
+          <SettingsField label="Each run">
+            <MenuSelect label="Each run" value={draft.target} options={ACTION_OPTIONS} onChange={value => update({ target: value === 'existingChat' ? 'existingChat' : 'newChat' })} />
+          </SettingsField>
+          {existingChat ? <SettingsField label="Chat" hint="Runs send the prompt to this chat. It waits behind a reply in progress; later runs are skipped until it is sent.">
+            <MenuSelect label="Chat" value={draft.chatId} options={chatOptions} placeholder="Choose a chat" onChange={value => update({ chatId: value })} />
+          </SettingsField> : <>
+            <SettingsField label="Workspace">
+              <MenuSelect label="Workspace" value={draft.workspaceId} options={workspaceOptions} placeholder="Choose a workspace" onChange={value => update({ workspaceId: value })} />
             </SettingsField>
-            <SettingsField label="Signing secret" hint="Sign each request body with HMAC-SHA256 and send it as X-UAM-Signature: sha256=<hex>, with a unique X-UAM-Delivery ID.">
-              <input readOnly autoFocus aria-label="Webhook secret" className="uam-field" value={revealed.secret} onFocus={event => event.currentTarget.select()} style={{ fontFamily: 'var(--font-mono)' }} />
+            <SettingsField label="Provider">
+              <MenuSelect label="Provider" value={draft.providerId} options={providerOptions} placeholder="Choose a provider" onChange={value => update({ providerId: value })} />
             </SettingsField>
-            <div className="flex justify-end gap-2">
-              {revealed.url && <Button size="sm" variant="secondary" onClick={() => void copy('address', revealed.url)}>{copied === 'address' ? 'Copied' : 'Copy address'}</Button>}
-              <Button size="sm" variant="secondary" onClick={() => void copy('secret', revealed.secret)}>{copied === 'secret' ? 'Copied' : 'Copy secret'}</Button>
-              <Button size="sm" onClick={close}>Done</Button>
-            </div>
-          </div> : <div className="uam-central-dialog__body">
-            <SettingsField label="Name">
-              <input autoFocus aria-label="Schedule name" className="uam-field" value={draft.name} placeholder="Nightly triage" maxLength={80} onChange={event => update({ name: event.currentTarget.value })} />
+            <SettingsField label="Model (optional)">
+              <input aria-label="Model" className="uam-field" value={draft.modelId} placeholder="Provider default" maxLength={256} onChange={event => update({ modelId: event.currentTarget.value })} />
             </SettingsField>
-            <SettingsField label="Prompt">
-              <textarea aria-label="Schedule prompt" className="uam-field" rows={4} value={draft.prompt} placeholder="Summarise yesterday's failing tests and fix the first one."
-                onChange={event => update({ prompt: event.currentTarget.value })} />
-            </SettingsField>
-            <SettingsField label="Each run">
-              <MenuSelect label="Each run" value={draft.target} options={ACTION_OPTIONS} onChange={value => update({ target: value === 'existingChat' ? 'existingChat' : 'newChat' })} />
-            </SettingsField>
-            {existingChat ? <SettingsField label="Chat" hint="Runs send the prompt to this chat; it waits behind a reply in progress.">
-              <MenuSelect label="Chat" value={draft.chatId} options={chatOptions} placeholder="Choose a chat" onChange={value => update({ chatId: value })} />
-            </SettingsField> : <>
-              <SettingsField label="Workspace">
-                <MenuSelect label="Workspace" value={draft.workspaceId} options={workspaceOptions} placeholder="Choose a workspace" onChange={value => update({ workspaceId: value })} />
-              </SettingsField>
-              <SettingsField label="Provider">
-                <MenuSelect label="Provider" value={draft.providerId} options={providerOptions} placeholder="Choose a provider" onChange={value => update({ providerId: value })} />
-              </SettingsField>
-              <SettingsField label="Model (optional)">
-                <input aria-label="Model" className="uam-field" value={draft.modelId} placeholder="Provider default" maxLength={256} onChange={event => update({ modelId: event.currentTarget.value })} />
-              </SettingsField>
-            </>}
-            <SettingsField label="Repeat">
-              <MenuSelect label="Repeat" value={draft.repeat} options={REPEAT_OPTIONS} placeholder="Choose when it runs" onChange={value => update({ repeat: value })} />
-            </SettingsField>
-            {editing !== null && editing !== 'new' && editing.unavailableReason && draft.repeat === '' &&
-              <Notice tone="warning" dismissible={false} dismissLabel="Dismiss">{editing.unavailableReason}</Notice>}
-            {webhook && <>
-              {editingUrl && <SettingsField label="Webhook address">
-                <div className="flex items-center gap-2">
-                  <input readOnly aria-label="Webhook address" className="uam-field min-w-0 flex-1" value={editingUrl} onFocus={event => event.currentTarget.select()} style={{ fontFamily: 'var(--font-mono)' }} />
-                  <Button size="sm" variant="secondary" onClick={() => void copy('address', editingUrl)}>{copied === 'address' ? 'Copied' : 'Copy address'}</Button>
-                </div>
-              </SettingsField>}
-              <SettingRow title="Accept unsigned requests" description="Off: requests must be signed with its secret."
-                control={<Switch hideLabel label="Accept unsigned requests" checked={draft.allowUnsigned} onChange={event => update({ allowUnsigned: event.currentTarget.checked })} />} />
-              {draft.allowUnsigned && <Notice tone="warning" dismissible={false} dismissLabel="Dismiss">Anyone who learns this address can start runs with any body. Keep it signed unless the sender cannot sign.</Notice>}
-              {unsignedToChat && <Notice tone="error" dismissible={false} dismissLabel="Dismiss">An unsigned webhook cannot send to an existing chat; require a signature or start a new chat.</Notice>}
-            </>}
-            {weekly && <SettingsField label="Days and time">
-              <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Days">
-                {DAY_ORDER.map(day => <Chip key={day} size="sm" selected={draft.days.includes(day)} aria-label={DAY_LABELS[day]}
-                  onClick={() => update({ days: draft.days.includes(day) ? draft.days.filter(value => value !== day) : [...draft.days, day] })}>{DAY_NAMES[day]}</Chip>)}
-                <input type="time" aria-label="Time" className="uam-field" style={{ width: 120 }} value={draft.time} onChange={event => update({ time: event.currentTarget.value })} />
+          </>}
+          <SettingsField label="Repeat">
+            <MenuSelect label="Repeat" value={draft.repeat} options={REPEAT_OPTIONS} placeholder="Choose when it runs" onChange={value => update({ repeat: value })} />
+          </SettingsField>
+          {editing !== null && editing !== 'new' && editing.unavailableReason && draft.repeat === '' &&
+            <Notice tone="warning" dismissible={false} dismissLabel="Dismiss">{editing.unavailableReason}</Notice>}
+          {webhook && <>
+            {editingUrl && <SettingsField label="Webhook address">
+              <div className="flex items-center gap-2">
+                <input readOnly aria-label="Webhook address" className="uam-field min-w-0 flex-1" value={editingUrl} onFocus={event => event.currentTarget.select()} style={{ fontFamily: 'var(--font-mono)' }} />
+                <Button size="sm" variant="secondary" onClick={() => void copy('address', editingUrl)}>{copied === 'address' ? 'Copied' : 'Copy address'}</Button>
               </div>
             </SettingsField>}
-            {!webhook && <SettingsField label="Runs missed while UAM was closed">
-              <MenuSelect label="Runs missed while UAM was closed" value={draft.missedPolicy} options={MISSED_OPTIONS} onChange={value => update({ missedPolicy: value === 'runOnce' ? 'runOnce' : 'skip' })} />
-            </SettingsField>}
-            {!existingChat && <>
-              <SettingRow title="Start chats straight away" description="Off: each chat waits in Active until you approve it."
-                control={<Switch hideLabel label="Start chats straight away" checked={draft.trusted} onChange={event => update({ trusted: event.currentTarget.checked })} />} />
-              <SettingsField label="Git access">
-                <MenuSelect label="Git access" value={draft.gitPermission} options={GIT_OPTIONS} onChange={value => update({ gitPermission: value })} />
-              </SettingsField>
-              <SettingsField label="Most goal loop iterations per chat">
-                <input aria-label="Most goal loop iterations per chat" className="uam-field" type="number" min={1} max={200} step={1} value={draft.maxIterations}
-                  aria-invalid={!iterationsValid(draft.maxIterations) || undefined} onChange={event => update({ maxIterations: event.currentTarget.value })} />
-              </SettingsField>
-            </>}
-            <div className="flex justify-end gap-2">
-              <Button size="sm" variant="ghost" disabled={busy} onClick={close}>Cancel</Button>
-              <Button size="sm" disabled={busy || !valid || unchanged} onClick={() => void save()}>{busy ? 'Saving…' : 'Save schedule'}</Button>
+            <SettingRow title="Accept unsigned requests" description="Off: requests must be signed with its secret."
+              control={<Switch hideLabel label="Accept unsigned requests" checked={draft.allowUnsigned} onChange={event => update({ allowUnsigned: event.currentTarget.checked })} />} />
+            {draft.allowUnsigned && <Notice tone="warning" dismissible={false} dismissLabel="Dismiss">Anyone who learns this address can start runs with any body. Keep it signed unless the sender cannot sign.</Notice>}
+            {unsignedToChat && <Notice tone="error" dismissible={false} dismissLabel="Dismiss">An unsigned webhook cannot send to an existing chat; require a signature or start a new chat.</Notice>}
+          </>}
+          {weekly && <SettingsField label="Days and time">
+            <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Days">
+              {DAY_ORDER.map(day => <Chip key={day} size="sm" selected={draft.days.includes(day)} aria-label={DAY_LABELS[day]}
+                onClick={() => update({ days: draft.days.includes(day) ? draft.days.filter(value => value !== day) : [...draft.days, day].sort() })}>{DAY_NAMES[day]}</Chip>)}
+              <input type="time" aria-label="Time" className="uam-field" style={{ width: 120 }} value={draft.time} onChange={event => update({ time: event.currentTarget.value })} />
             </div>
-          </div>}
-        </div>
-      </Overlay>
+          </SettingsField>}
+          {!webhook && <SettingsField label="Runs missed while UAM was closed">
+            <MenuSelect label="Runs missed while UAM was closed" value={draft.missedPolicy} options={MISSED_OPTIONS} onChange={value => update({ missedPolicy: value === 'runOnce' ? 'runOnce' : 'skip' })} />
+          </SettingsField>}
+          {!existingChat && <>
+            <SettingRow title="Start chats straight away" description="Off: each chat waits in Active until you approve it."
+              control={<Switch hideLabel label="Start chats straight away" checked={draft.trusted} onChange={event => update({ trusted: event.currentTarget.checked })} />} />
+            <SettingsField label="Git access">
+              <MenuSelect label="Git access" value={draft.gitPermission} options={GIT_OPTIONS} onChange={value => update({ gitPermission: value })} />
+            </SettingsField>
+            <SettingsField label="Most goal loop iterations per chat">
+              <input aria-label="Most goal loop iterations per chat" className="uam-field" type="number" min={1} max={200} step={1} value={draft.maxIterations}
+                aria-invalid={!iterationsValid(draft.maxIterations) || undefined} onChange={event => update({ maxIterations: event.currentTarget.value })} />
+            </SettingsField>
+          </>}
+        </>}
+      </Dialog>
     </Presence>
+
+    <Presence open={leaving}>{leaving && (WEBHOOKS_ENABLED && revealed
+      ? <ConfirmDialog open settingsOwned title="Close without copying the secret?" confirmLabel="Close anyway" cancelLabel="Keep open" onCancel={() => setLeaving(false)} onConfirm={close}>
+        UAM cannot show this signing secret again.
+      </ConfirmDialog>
+      : <UnsavedChangesDialog title="Unsaved schedule" saveDisabled={!valid || unchanged} onStay={() => setLeaving(false)} onDiscard={close} onSave={() => void save()} />)}</Presence>
 
     <ConfirmDialog open={deleting !== null} tone="danger" title="Delete this schedule?" label="Delete automation schedule" confirmLabel="Delete schedule"
       onCancel={() => setDeleting(null)} onConfirm={() => { if (deleting) void remove(deleting) }}>

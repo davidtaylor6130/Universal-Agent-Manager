@@ -2,6 +2,7 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AutomationSchedules, describeTrigger, type AutomationSchedule } from './AutomationSchedules'
+import { SettingsModal } from './SettingsModal'
 import { useAppStore } from '../../store/useAppStore'
 import { reportAppFailure } from '../../utils/appFailure'
 
@@ -9,7 +10,7 @@ import { reportAppFailure } from '../../utils/appFailure'
 
 const send = vi.hoisted(() => vi.fn())
 vi.mock('../../ipc/cefBridge', async importOriginal => ({ ...await importOriginal<typeof import('../../ipc/cefBridge')>(), sendToCEF: send }))
-vi.mock('../../utils/appFailure', () => ({ reportAppFailure: vi.fn() }))
+vi.mock('../../utils/appFailure', async importOriginal => ({ ...await importOriginal<typeof import('../../utils/appFailure')>(), reportAppFailure: vi.fn() }))
 
 const schedule: AutomationSchedule = {
   id: 'as_1', name: 'Nightly triage', paused: false, trusted: false,
@@ -191,6 +192,102 @@ describe('Automation schedules', () => {
       action: { kind: 'existingChat', chatId: 'chat-1' }, request: { prompt: 'Check the overnight build.' },
     } } })
     expect(host.textContent).toContain('Every day · Sends to Parser fix')
+  })
+
+  const dialog = () => document.querySelector<HTMLElement>('[role="dialog"][aria-modal="true"][data-settings-owned-overlay]')
+  const question = () => document.querySelector<HTMLElement>('[role="alertdialog"]')
+  const promptField = () => document.querySelector<HTMLTextAreaElement>('[aria-label="Schedule prompt"]')
+  const clickOutside = () => act(() => { dialog()!.parentElement!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true })) })
+  const escape = () => act(() => { (document.activeElement ?? document.body).dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })) })
+
+  it.each([
+    ['a click outside', clickOutside],
+    ['Escape', escape],
+    ['the close button', () => act(() => button('Close schedule dialog').click())],
+    ['Cancel', () => act(() => button('Cancel').click())],
+  ])('asks before %s drops a typed schedule, and closes at once when nothing was typed', async (_way, leave) => {
+    act(() => button('New schedule').click())
+    leave()
+    expect(dialog()).toBeNull()
+    expect(question()).toBeNull()
+
+    act(() => button('New schedule').click())
+    setValue(promptField()!, 'Check the overnight build.')
+    leave()
+    expect(question()?.textContent).toContain('Unsaved schedule')
+    act(() => button('Keep editing').click())
+    expect(question()).toBeNull()
+    expect(promptField()?.value).toBe('Check the overnight build.')
+    leave()
+    // A schedule with no name cannot be saved from the question either.
+    expect((button('Save and leave') as HTMLButtonElement).disabled).toBe(true)
+    act(() => button('Discard').click())
+    expect(dialog()).toBeNull()
+    expect(send).not.toHaveBeenCalledWith(expect.objectContaining({ action: 'saveAutomationSchedule' }))
+  })
+
+  it('saves an edited schedule from the question', async () => {
+    act(() => button('Edit Nightly triage').click())
+    setValue(promptField()!, 'Summarise every failure.')
+    clickOutside()
+    await act(async () => { button('Save and leave').click(); await Promise.resolve() })
+    await flush()
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ action: 'saveAutomationSchedule', payload: expect.objectContaining({ id: 'as_1', schedule: expect.objectContaining({ request: expect.objectContaining({ prompt: 'Summarise every failure.' }) }) }) }))
+    expect(dialog()).toBeNull()
+  })
+
+  it('keeps Settings open and asks about the draft when Escape follows a refused save', async () => {
+    act(() => root.unmount())
+    let finishSave: (response: unknown) => void = () => {}
+    send.mockImplementation(({ action }: { action: string }) => {
+      if (action === 'saveAutomationSchedule') return new Promise(resolve => { finishSave = resolve })
+      return Promise.resolve(action === 'getAutomationSchedules' ? { ok: true, data: { schedules: [schedule] } } : { ok: false })
+    })
+    useAppStore.setState({ isSettingsOpen: true, sessions: [], activeSessionId: null, providerModelCatalogs: [] })
+    root = createRoot(host)
+    await act(async () => root.render(<SettingsModal />))
+    await act(async () => button('Automation').click())
+    await flush()
+    act(() => button('Edit Nightly triage').click())
+    setValue(promptField()!, 'Summarise every failure.')
+    // Escape that cancels a text composition belongs to the field, so neither the dialog nor Settings answers it.
+    act(() => { promptField()!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', isComposing: true, bubbles: true, cancelable: true })) })
+    expect(useAppStore.getState().isSettingsOpen).toBe(true)
+    expect(question()).toBeNull()
+    const save = button('Save schedule')
+    save.focus()
+    await act(async () => { save.click(); await Promise.resolve() })
+    // The Save button is disabled while the request runs; keyboard focus stays in the dialog and Escape does nothing.
+    expect(dialog()!.contains(document.activeElement)).toBe(true)
+    escape()
+    expect(promptField()?.value).toBe('Summarise every failure.')
+    expect(question()).toBeNull()
+    await act(async () => { finishSave({ ok: false, error: 'That workspace no longer exists.' }); await Promise.resolve() })
+    await flush()
+    escape()
+    expect(useAppStore.getState().isSettingsOpen).toBe(true)
+    expect(question()?.textContent).toContain('Unsaved schedule')
+    expect(promptField()?.value).toBe('Summarise every failure.')
+  })
+
+  it('asks for a workspace and provider when a schedule changes from an existing chat to a new one', async () => {
+    send.mockImplementation(async ({ action }: { action: string }) => action === 'getAutomationSchedules'
+      ? { ok: true, data: { schedules: [{ ...schedule, action: { kind: 'existingChat', chatId: 'chat-1' }, request: { prompt: 'Check the overnight build.' } }] } }
+      : { ok: true, data: {} })
+    await render('')
+    act(() => button('Edit Nightly triage').click())
+    choose('Each run', 'Start a new chat')
+    expect((button('Save schedule') as HTMLButtonElement).disabled).toBe(true)
+    choose('Workspace', 'Parser')
+    expect((button('Save schedule') as HTMLButtonElement).disabled).toBe(true)
+    choose('Provider', 'Codex')
+    expect((button('Save schedule') as HTMLButtonElement).disabled).toBe(false)
+  })
+
+  it('shows how many runs were skipped while the last message waits', async () => {
+    send.mockImplementation(async () => ({ ok: true, data: { schedules: [{ ...schedule, lastResult: 'sent', lastError: '', waitingSkipped: 3 }] } }))
+    await render('')
+    expect(host.textContent).toContain('sent its message · Skipped 3 runs while its last message waited')
   })
 
   it('shows why schedules are unavailable instead of an empty list', async () => {
