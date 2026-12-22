@@ -285,10 +285,11 @@ UAM_TEST(SvnUpdateIsRefusedWhileAMergeIsUncommitted)
 {
 	bool updated = false;
 	bool merge_pending = true;
+	std::string root_row = " M      .\n";
 	const uam::VcsCommandRunner svn = [&](const std::vector<std::string>& args, int)
 	{
 		if (args.front() == "info") return Exit(0, InfoXml("14", "^/branches/x"));
-		if (args.front() == "status") return Exit(0, " M      .\n");
+		if (args.front() == "status") return Exit(0, root_row);
 		if (args.front() == "diff") return Exit(0, merge_pending ? "Property changes on: .\nModified: svn:mergeinfo\n   Merged /trunk:r3-5\n" : "Property changes on: .\nAdded: custom\n");
 		updated = true;
 		return Exit(0, "Updating '.':\nAt revision 14.\n");
@@ -296,6 +297,9 @@ UAM_TEST(SvnUpdateIsRefusedWhileAMergeIsUncommitted)
 	const uam::VcsUpdateResult refused = uam::svn_history::Update(svn);
 	UAM_ASSERT(!refused.ok);
 	UAM_ASSERT_EQ(refused.error, std::string(uam::svn_history::kUpdateDuringMerge));
+	// The merge also left another root property in conflict: still a merge.
+	root_row = " C      .\n";
+	UAM_ASSERT_EQ(uam::svn_history::Update(svn).error, std::string(uam::svn_history::kUpdateDuringMerge));
 	UAM_ASSERT(!updated);
 	// Another root property change is not a merge, so the update runs.
 	merge_pending = false;

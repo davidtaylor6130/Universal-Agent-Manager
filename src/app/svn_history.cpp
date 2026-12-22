@@ -432,10 +432,10 @@ namespace uam::svn_history
 	namespace
 	{
 		/// The root's property diff while a merge waits to be committed, naming the merged paths and revisions; empty when none
-		/// waits.
+		/// waits. svn marks changed properties `M`, or `C` when the merge left another root property in conflict.
 		std::string PendingMergeRecord(const VcsCommandRunner& svn, const std::vector<VcsChangedFile>& files)
 		{
-			if (std::ranges::none_of(files, [](const VcsChangedFile& file) { return file.path == "." && file.status.size() > 1 && file.status[1] == 'M'; })) return {};
+			if (std::ranges::none_of(files, [](const VcsChangedFile& file) { return file.path == "." && file.status.size() > 1 && (file.status[1] == 'M' || file.status[1] == 'C'); })) return {};
 			const ProcessExecutionResult diff = svn({"diff", "--internal-diff", "--properties-only", "--depth", "empty", "--non-interactive", "--", "."}, kReadTimeoutMs);
 			return Succeeded(diff) && diff.output.find("svn:mergeinfo") != std::string::npos ? diff.output : std::string();
 		}

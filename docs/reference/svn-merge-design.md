@@ -64,6 +64,7 @@ Real-svn cases against disposable `file://` repositories, skipped without `svn` 
 - `SvnReintegrateMergeIntoTrunk`: a fully synced branch merges back into a trunk working copy; a branch that is still behind is refused.
 - `SvnMergeRefusesMixedRevisionsAndLocalChanges`, `SvnMergeAbortRestoresWorkingCopy` and `SvnMergeRefusesTagsAndSubfolders`.
 - `SvnMergeAbortKeepsFilesThePersonMade` and `SvnMergeAbortRefusesToReplaceFilesThePersonMade`: an abort never costs the person a file.
+- `SvnMergeWithAConflictOnTheRootFolderIsStillAMerge`: a conflict on the root's own properties does not hide the merge.
 - A remote case through the fake-SSH runner fixture already used for SVN commits, plus Vitest cases for the source choice, Preview, the merge-commit form and the remote-commit card.
 
 Windows coverage follows the existing real-svn cases. David's live check on his work server covers a real sync merge, a conflict and a merge commit.

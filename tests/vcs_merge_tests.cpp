@@ -675,3 +675,42 @@ UAM_TEST(SvnMergeRefusesTagsAndSubfolders)
 	UAM_ASSERT(!inside.ok);
 	UAM_ASSERT(inside.error.find("folder inside /branches/second") != std::string::npos);
 }
+
+UAM_TEST(SvnMergeWithAConflictOnTheRootFolderIsStillAMerge)
+{
+	if (!RealSvnAvailable()) return;
+	using Kind = uam::VcsMergeRequest::Kind;
+	for (const bool abort : {false, true})
+	{
+		SvnMergeRepo fixture;
+		// The same property set differently on trunk's and the branch's root conflicts there, next to the merge tracking.
+		SvnOk(fixture.trunk, {"update", "--non-interactive"});
+		SvnOk(fixture.trunk, {"propset", "--non-interactive", "svn:ignore", "trunk-build", "."});
+		SvnOk(fixture.trunk, {"commit", "--non-interactive", "-m", "ignore on trunk"});
+		SvnOk(fixture.branch, {"propset", "--non-interactive", "svn:ignore", "branch-build", "."});
+		SvnOk(fixture.branch, {"commit", "--non-interactive", "-m", "ignore on branch"});
+		SvnOk(fixture.branch, {"update", "--non-interactive"});
+		const uam::VcsMergeResult merged = fixture.MergeTrunk();
+		UAM_ASSERT(merged.conflicts);
+		UAM_ASSERT(merged.conflicted_files == std::vector<std::string>{"."});
+
+		const uam::VcsCommitService vcs;
+		UAM_ASSERT(vcs.Status(fixture.app, fixture.chat, uam::VcsType::Svn).merge_in_progress);
+		UAM_ASSERT_EQ(vcs.Update(fixture.app, fixture.chat, uam::VcsType::Svn).error, std::string("Commit or abort the merge before updating."));
+		const uam::VcsMergeResult conflicted = fixture.Run(Kind::Commit, {}, {}, "merge");
+		UAM_ASSERT(!conflicted.ok);
+		UAM_ASSERT(conflicted.error.find("Resolve every conflict") != std::string::npos);
+		if (abort)
+		{
+			const uam::VcsMergeResult aborted = fixture.Run(Kind::Abort);
+			if (!aborted.ok) throw TestFailure(aborted.error);
+			UAM_ASSERT_EQ(fixture.Status(fixture.branch), std::string());
+			UAM_ASSERT_EQ(uam::strings::Trim(Svn(fixture.branch, {"propget", "svn:ignore", "--", "."}).output), std::string("branch-build"));
+			continue;
+		}
+		const uam::VcsResolveResult resolved = vcs.Resolve(fixture.app, fixture.chat, uam::VcsType::Svn, ".", "working");
+		if (!resolved.ok) throw TestFailure(resolved.error);
+		const uam::VcsMergeResult committed = fixture.Run(Kind::Commit, {}, {}, "merge");
+		if (!committed.ok) throw TestFailure(committed.error);
+	}
+}
