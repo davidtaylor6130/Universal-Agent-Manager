@@ -7844,6 +7844,16 @@ describe('useAppStore Gemini CLI slice', () => {
     })
   })
 
+  it('keeps an SVN merge commit refused for want of an update apart from other refusals', async () => {
+    const testWindow = ensureTestWindow()
+    testWindow.cefQuery = vi.fn(({ onSuccess }) => { onSuccess?.(JSON.stringify({ ok: false, error: 'This branch has newer commits.', updateNeeded: true })) }) as TestWindow['cefQuery']
+    expect(await useAppStore.getState().mergeVcsBranch('chat-1', 'svn', { commit: true, message: 'merge' })).toMatchObject({ ok: false, error: 'This branch has newer commits.', updateNeeded: true })
+    testWindow.cefQuery = vi.fn(({ onFailure }) => { onFailure?.(400, 'Resolve every conflict before committing the merge.') }) as TestWindow['cefQuery']
+    const refused = await useAppStore.getState().mergeVcsBranch('chat-1', 'svn', { commit: true, message: 'merge' })
+    expect(refused).toMatchObject({ ok: false, error: 'Resolve every conflict before committing the merge.' })
+    expect(refused.updateNeeded).toBeUndefined()
+  })
+
   it('rejects failed VCS file diff responses instead of rendering the error as a diff', async () => {
     const testWindow = ensureTestWindow()
     testWindow.cefQuery = vi.fn(({ request, onSuccess }) => {

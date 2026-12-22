@@ -196,6 +196,12 @@ namespace uam::svn_history
 			return out;
 		}
 
+		/// `^/path@HEAD`, encoded so svn reads every byte of the path literally.
+		std::string HeadTarget(std::string_view repository_path)
+		{
+			return "^" + EncodeRepositoryPath(repository_path) + "@HEAD";
+		}
+
 		/// An update line is four status columns, a space and the path; `C` in any column is a conflict. The columns
 		/// are the same in every locale, unlike the "Summary of conflicts" text.
 		bool ReportsConflict(std::string_view output)
@@ -440,6 +446,23 @@ namespace uam::svn_history
 			const ProcessExecutionResult diff = svn({"diff", "--internal-diff", "--properties-only", "--depth", "empty", "--non-interactive", "--", "."}, kReadTimeoutMs);
 			return Succeeded(diff) && diff.output.find("svn:mergeinfo") != std::string::npos ? diff.output : std::string();
 		}
+
+		/// The newest commit on the working copy's own path while any of the working copy is older: svn then refuses to commit its
+		/// root, and so a merge. Empty when it is up to date, or with `error` when svn could not say.
+		std::string NewerCommit(const VcsCommandRunner& svn, const WorkingCopy& copy, std::string& error)
+		{
+			const ProcessExecutionResult changed = svn({"info", "--show-item", "last-changed-revision", "--non-interactive", "--", HeadTarget(copy.path)}, kReadTimeoutMs);
+			// An update that was stopped leaves items at the older revision (`3:5`) under a root that already says the newer one.
+			const ProcessExecutionResult version = svn({"svnversion", "-n", "."}, kReadTimeoutMs);
+			const std::string range = Succeeded(version) ? ParseSvnVersion(version.output) : std::string();
+			long long newest = 0, oldest = 0;
+			if (!Succeeded(changed) || !ParseRevision(uam::strings::Trim(changed.output), newest) || !ParseRevision(range.empty() ? copy.revision : range.substr(0, range.find(':')), oldest))
+			{
+				error = Failure(changed, "SVN could not read the newest revision of this working copy's branch.", "info");
+				return {};
+			}
+			return newest > oldest ? std::to_string(newest) : std::string();
+		}
 	} // namespace
 
 	bool MergePending(const VcsCommandRunner& svn, const std::vector<VcsChangedFile>& files)
@@ -457,9 +480,14 @@ namespace uam::svn_history
 			update.error = kind.canceled ? "Canceled." : NotVersioned(kind) ? std::string(kNotVersionedFolder) : Failure(kind, "SVN could not read this working copy.", "info");
 			return update;
 		}
-		// Updating mid-merge would mix new revisions into the merge's uncommitted merge tracking.
+		// Updating mid-merge would mix new revisions into the merge's uncommitted merge tracking, so only the update without which
+		// svn refuses to commit the merge runs: the one that brings in newer commits on this same branch.
 		const ProcessExecutionResult root = svn({"status", "--depth", "empty", "--non-interactive", "--", "."}, kReadTimeoutMs);
-		if (Succeeded(root) && MergePending(svn, ParseSvnStatusOutput(root.output))) { update.error = std::string(kUpdateDuringMerge); return update; }
+		if (Succeeded(root) && MergePending(svn, ParseSvnStatusOutput(root.output)))
+		{
+			std::string unread;
+			if (NewerCommit(svn, ReadWorkingCopy(svn), unread).empty()) { update.error = unread.empty() ? std::string(kUpdateDuringMerge) : unread; return update; }
+		}
 		const ProcessExecutionResult result = svn({"update", "--non-interactive", "--accept", "postpone", "--", "."}, kUpdateTimeoutMs);
 		update.output = uam::strings::Trim(result.output);
 		if (!UpdateFinished(result))
@@ -638,12 +666,6 @@ namespace uam::svn_history
 		bool RangeStartsPastHead(const ProcessExecutionResult& result)
 		{
 			return SvnFailureSummary(result).find("E160006") != std::string::npos;
-		}
-
-		/// `^/path@HEAD`, encoded so svn reads every byte of the path literally.
-		std::string HeadTarget(std::string_view repository_path)
-		{
-			return "^" + EncodeRepositoryPath(repository_path) + "@HEAD";
 		}
 
 		/// The copy that created the line of history at `target`, when there was one: the oldest revision before a copy.
@@ -1197,7 +1219,11 @@ namespace uam::svn_history
 			if (found == sources.end()) { result.error = "Choose this working copy's origin, or a branch copied from this main line, to merge."; return false; }
 			if (!found->blocked.empty()) { result.error = found->blocked; return false; }
 			result.target = target.copy.path;
-			return CheckMergeable(svn, result.error);
+			if (!CheckMergeable(svn, result.error)) return false;
+			// Merging into a working copy that is behind its own branch would end in a merge commit svn refuses.
+			const std::string newer = NewerCommit(svn, target.copy, result.error);
+			if (!newer.empty()) result.error = target.copy.path + " has newer commits (r" + newer + ") than this working copy (r" + target.copy.revision + "). Update it, then merge.";
+			return result.error.empty();
 		}
 
 		/// Whether something the revert would replace is on disk where an item was deleted, which `svn status` does not show; `absent` when
@@ -1406,7 +1432,14 @@ namespace uam::svn_history
 			const ProcessExecutionResult committed = svn({"commit", "--non-interactive", "--force-log", "-m", message, "--", "."}, kUpdateTimeoutMs);
 			result.output = uam::strings::Trim(committed.output);
 			if (OutcomeUnknown(committed) || committed.canceled || committed.timed_out) { result.error = "The commit was stopped before svn confirmed it. Refresh, and check the repository's log before committing again."; return result; }
-			if (!Succeeded(committed)) { result.error = Failure(committed, "SVN did not commit the merge.", "commit"); return result; }
+			if (!Succeeded(committed))
+			{
+				result.error = Failure(committed, "SVN did not commit the merge.", "commit");
+				std::string unread;
+				result.update_needed = SvnFailureOutOfDate(committed) && !NewerCommit(svn, ReadWorkingCopy(svn), unread).empty();
+				if (result.update_needed) result.error = "This branch has newer commits. Update, then commit the merge again.";
+				return result;
+			}
 			const std::size_t at = result.output.rfind("Committed revision ");
 			if (at != std::string::npos) (void)ParseRevisionText(std::string_view(result.output).substr(at + 19, result.output.find('.', at + 19) - at - 19), result.revision);
 			result.ok = true;

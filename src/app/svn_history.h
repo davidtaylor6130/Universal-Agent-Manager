@@ -32,7 +32,8 @@ namespace uam::svn_history
 	/// <summary>True while a merge waits to be committed or aborted: the working copy's root has an uncommitted `svn:mergeinfo` change,
 	/// whether or not another of its properties conflicts. `files` are the working copy's `svn status` rows.</summary>
 	bool MergePending(const VcsCommandRunner& svn, const std::vector<VcsChangedFile>& files);
-	/// <summary>`svn update` with conflicts postponed for the user. Refused while a merge on the working copy's root is uncommitted. A broken `svn:externals` definition is a warning, not a failure.</summary>
+	/// <summary>`svn update` with conflicts postponed for the user. While a merge on the working copy's root is uncommitted it is refused,
+	/// unless the working copy's own branch has newer commits, without which svn would refuse the merge's commit. A broken `svn:externals` definition is a warning, not a failure.</summary>
 	VcsUpdateResult Update(const VcsCommandRunner& svn);
 
 	/// <summary>Whether an `svn update` run finished updating the working copy. svn exits 1 with only E205011 when an

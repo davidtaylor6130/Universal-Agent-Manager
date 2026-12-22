@@ -1577,6 +1577,8 @@ void UamQueryHandler::HandleMergeVcsBranch(CefRefPtr<CefBrowser> browser, const 
 		                 if (request.kind != Kind::Sources)
 			                 uam::diagnostics::Write(std::string("[vcs] ") + name + (!result.ok ? " failed." : result.conflicts ? " found conflicts in " + std::to_string(result.conflicted_files.size()) + " file(s)."
 			                     : request.kind == Kind::Preview ? " finished (" + std::to_string(result.previewed.size()) + " paths)." : " finished."));
+		                 // Refused for want of an update: the panel offers that update, which is otherwise off while a merge waits.
+		                 if (result.update_needed) return AsyncSuccess(WithOptionalRequestId(nlohmann::json{{"ok", false}, {"error", result.error}, {"updateNeeded", true}}, request_id));
 		                 if (!result.ok) return AsyncFailure(400, FailureDetailOrFallback(result.error, "The merge step failed."));
 		                 nlohmann::json sources = nlohmann::json::array();
 		                 for (const uam::VcsMergeSource& source : result.sources)

@@ -73,9 +73,9 @@ function previewPathLabel(path: string): string {
   return path === '.' ? '. (svn:mergeinfo)' : path
 }
 
-/** SVN: what each chat's merge in progress came from, and the paths svn left out of it.
- * Kept per chat for this app run; neither Abort merge nor Commit merge needs it after a restart. */
-const svnMergesInProgress = new Map<string, { reintegrate: boolean; source: string; skipped: string[] }>()
+/** SVN: what each chat's merge in progress came from, the paths svn left out of it, and whether its commit was refused until an
+ * update. Kept per chat for this app run; neither Abort merge nor Commit merge needs it after a restart. */
+const svnMergesInProgress = new Map<string, { reintegrate: boolean; source: string; skipped: string[]; updateNeeded: boolean }>()
 
 /** The revision range an `svn merge` reports (`--- Merging r3 through r5 into '.':`), as `r3:r5`; empty when it names none. */
 export function svnMergedRange(output: string): string {
@@ -579,8 +579,9 @@ export function VcsCommitPanel() {
     : mixedRevision ? `This working copy has items at different revisions (r${status.branchOrRevision}). Update it, then merge.`
     : uncommittedChanges ? (status.activeVcsType === 'svn' ? 'Commit or revert the local changes before merging.' : 'Commit or discard the uncommitted changes before merging.')
     : ''
-  // Updating mid-merge would mix new revisions into the merge's uncommitted merge tracking; native refuses it too.
-  const updateBlockedReason = status.activeVcsType === 'svn' && status.mergeInProgress ? 'Commit or abort the merge before updating.' : ''
+  // Updating mid-merge would mix new revisions into the merge's uncommitted merge tracking, so native allows only the update
+  // without which SVN refused to commit the merge.
+  const updateBlockedReason = status.activeVcsType === 'svn' && status.mergeInProgress && !svnMerge?.updateNeeded ? 'Commit or abort the merge before updating.' : ''
 
   /** Shows an update's progress and outcome while its chat stays selected; switching away and back picks it up again. */
   const followUpdate = useCallback(async (sourceSessionId: string, vcsType: VcsType, running: { requestId: string; vcsType: VcsType; result: Promise<VcsUpdateResult> }) => {
@@ -619,6 +620,10 @@ export function VcsCommitPanel() {
     const requestId = `vcs-update:${sourceSessionId}:${Date.now()}`
     const running = { requestId, vcsType: sourceVcsType, result: updateVcsWorkspace(sourceSessionId, sourceVcsType, requestId) }
     updatesInFlight.set(sourceSessionId, running)
+    void running.result.then((result) => {
+      const merging = svnMergesInProgress.get(sourceSessionId)
+      if (result.ok && merging) merging.updateNeeded = false
+    })
     void running.result.finally(() => { if (updatesInFlight.get(sourceSessionId) === running) updatesInFlight.delete(sourceSessionId) })
     setNotice('')
     setNoticeLines([])
@@ -710,8 +715,9 @@ export function VcsCommitPanel() {
     // Remembered even when the person has moved to another chat meanwhile: this chat's panel needs it when they return.
     const source = target.sources?.find((candidate) => candidate.path === target.branch)
     const skipped = result.skipped ?? []
-    if (svn && result.ok && target.mode === 'merge') svnMergesInProgress.set(target.chatId, { reintegrate: Boolean(source?.reintegrate), source: target.branch, skipped })
+    if (svn && result.ok && target.mode === 'merge') svnMergesInProgress.set(target.chatId, { reintegrate: Boolean(source?.reintegrate), source: target.branch, skipped, updateNeeded: false })
     else if (svn && result.ok) svnMergesInProgress.delete(target.chatId)
+    else if (result.updateNeeded) svnMergesInProgress.set(target.chatId, { reintegrate: false, source: '', skipped: [], ...known, updateNeeded: true })
     if (latestMergeRequestRef.current !== request || useAppStore.getState().activeSessionId !== target.chatId) {
       if (result.ok) await refresh(selectedVcsType, true)
       return

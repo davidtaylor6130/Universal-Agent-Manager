@@ -1255,6 +1255,8 @@ export interface VcsMergeResult {
   previewed?: { action: string; path: string }[]
   /** SVN merge: incoming paths svn left out because something it does not track was in the way; the merge is not complete. */
   skipped?: string[]
+  /** SVN commit: refused because the branch has newer commits. Update works despite the merge, and then the commit can. */
+  updateNeeded?: boolean
 }
 
 /** How `svn resolve` settles a conflicted path: keep the file as it is now, take the repository's version or keep the local one. */

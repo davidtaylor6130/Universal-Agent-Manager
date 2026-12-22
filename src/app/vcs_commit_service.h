@@ -261,6 +261,8 @@ namespace uam
 		std::vector<VcsHistoryPath> previewed;
 		/// SVN Merge: incoming paths svn left out because something it does not track was in the way. The merge is not complete.
 		std::vector<std::string> skipped;
+		/// SVN Commit: refused because this branch has newer commits; Update runs despite the merge, and then the commit can.
+		bool update_needed = false;
 		std::string output;
 		std::string error;
 	};

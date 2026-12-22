@@ -522,17 +522,18 @@ describe('SVN merge', () => {
     expect(host.querySelector('[role="status"]')?.textContent).toContain('Merge committed to SVN as r43.')
   })
 
-  /** A chat on `/branches/feature` whose Merge answers with `merged`, and whose status says a merge waits until it is aborted. */
-  function svnMerge(merged: Record<string, unknown>, steps: { abort?: Record<string, unknown> } = {}) {
+  /** A chat on `/branches/feature` whose Merge answers with `merged`, and whose status says a merge waits until it is committed or aborted. */
+  function svnMerge(merged: Record<string, unknown>, steps: { commit?: () => Record<string, unknown>; abort?: Record<string, unknown>; capabilities?: string[] } = {}) {
     let waiting = false
     const merge = vi.fn(async (_id: string, _type: string, request: Record<string, unknown>) => {
       if (request.sources) return { ...ok, target: '/branches/feature', sources: [{ path: '/trunk', reintegrate: false, eligible: 1, blocked: '' }] }
       if (request.preview) return { ...ok, revision: '7', previewed: [{ action: 'A', path: 'n.txt' }] }
       if (request.abort) { waiting = false; return { ...ok, ...steps.abort } }
+      if (request.commit) { const result = { ...ok, revision: '8', ...steps.commit?.() }; if (result.ok) waiting = false; return result }
       waiting = true
       return { ...ok, revision: '7', ...merged }
     })
-    const status = vi.fn(async () => svnStatus(waiting ? [{ path: '.', status: ' M' }] : [], waiting))
+    const status = vi.fn(async () => ({ ...svnStatus(waiting ? [{ path: '.', status: ' M' }] : [], waiting), ...(steps.capabilities ? { capabilities: steps.capabilities } : {}) }))
     useAppStore.setState({ getVcsCommitStatus: status as never, mergeVcsBranch: merge as never })
     return merge
   }
@@ -584,6 +585,27 @@ describe('SVN merge', () => {
     await act(async () => button('Abort merge')!.click())
     await act(async () => dialogButton('Abort merge')!.click())
     expect(host.textContent).not.toContain('This merge is not complete')
+  })
+
+  it('offers Update only when SVN refused the merge commit for want of it, and takes it back once updated', async () => {
+    let behind = true
+    svnMerge({}, { capabilities: ['status', 'commit', 'update', 'resolve', 'merge'], commit: () => behind ? { ok: false, error: 'This branch has newer commits. Update, then commit the merge again.', updateNeeded: true } : {} })
+    const update = vi.fn(async () => { behind = false; return { ok: true, conflicts: false, revision: '9', output: '', error: '', warnings: [] } })
+    useAppStore.setState({ updateVcsWorkspace: update as never })
+    const updateButton = () => [...host.querySelectorAll<HTMLButtonElement>('button')].find((candidate) => visibleText(candidate) === 'Update')!
+    await startMerge()
+    expect(updateButton().getAttribute('aria-disabled')).toBe('true')
+    await act(async () => button('Commit merge')!.click())
+    await act(async () => dialogButton('Commit to SVN')!.click())
+    expect(document.querySelector('[role="alertdialog"]')!.textContent).toContain('This branch has newer commits.')
+    await act(async () => dialogButton('Cancel')!.click())
+    expect(updateButton().getAttribute('aria-disabled')).not.toBe('true')
+    await act(async () => updateButton().click())
+    expect(update).toHaveBeenCalledTimes(1)
+    expect(updateButton().getAttribute('aria-disabled')).toBe('true')
+    await act(async () => button('Commit merge')!.click())
+    await act(async () => dialogButton('Commit to SVN')!.click())
+    expect(host.querySelector('[role="status"]')?.textContent).toContain('Merge committed to SVN as r8.')
   })
 })
 

@@ -746,6 +746,51 @@ UAM_TEST(SvnMergeReportsWhatSvnLeftOutAfterAll)
 	}
 }
 
+UAM_TEST(SvnMergeNeedsItsOwnBranchUpToDate)
+{
+	if (!RealSvnAvailable()) return;
+	SvnMergeRepo fixture;
+	using Kind = uam::VcsMergeRequest::Kind;
+	const fs::path other = fixture.temp.root / "other";
+	SvnOk(fixture.temp.root, {"checkout", "--non-interactive", fixture.url + "/branches/feature", uam::paths::Utf8PathString(other)});
+	const auto commit_elsewhere = [&](const std::string& name)
+	{
+		UAM_ASSERT(FileWrite(other / name, "from elsewhere\n"));
+		SvnOk(other, {"add", "--non-interactive", "--", name});
+		SvnOk(other, {"commit", "--non-interactive", "-m", "add " + name});
+		SvnOk(other, {"update", "--non-interactive"});
+	};
+	// The branch moved on in the repository: a merge here could not be committed, so it is not started.
+	commit_elsewhere("first.txt");
+	const uam::VcsMergeResult behind = fixture.Run(Kind::Preview, "/trunk");
+	UAM_ASSERT(!behind.ok);
+	UAM_ASSERT(behind.error.find("/branches/feature has newer commits") != std::string::npos);
+	UAM_ASSERT(behind.error.find("Update it, then merge") != std::string::npos);
+	const uam::VcsCommitService vcs;
+	UAM_ASSERT(vcs.Update(fixture.app, fixture.chat, uam::VcsType::Svn).ok);
+	fixture.MergeTrunk();
+
+	// Up to date, so there is nothing an update is needed for and it stays refused.
+	const uam::VcsUpdateResult refused = vcs.Update(fixture.app, fixture.chat, uam::VcsType::Svn);
+	UAM_ASSERT(!refused.ok);
+	UAM_ASSERT_EQ(refused.error, std::string("Commit or abort the merge before updating."));
+
+	// The branch moves on while the merge waits: the commit says so, and exactly that update is allowed.
+	commit_elsewhere("second.txt");
+	const uam::VcsMergeResult out_of_date = fixture.Run(Kind::Commit, {}, {}, "merge");
+	UAM_ASSERT(!out_of_date.ok);
+	UAM_ASSERT(out_of_date.update_needed);
+	const uam::VcsUpdateResult update = vcs.Update(fixture.app, fixture.chat, uam::VcsType::Svn);
+	if (!update.ok) throw TestFailure(update.error);
+	UAM_ASSERT(fs::exists(fixture.branch / "second.txt"));
+	UAM_ASSERT(vcs.Status(fixture.app, fixture.chat, uam::VcsType::Svn).merge_in_progress);
+	UAM_ASSERT(!vcs.Update(fixture.app, fixture.chat, uam::VcsType::Svn).ok);
+	const uam::VcsMergeResult committed = fixture.Run(Kind::Commit, {}, {}, "merge");
+	if (!committed.ok) throw TestFailure(committed.error);
+	UAM_ASSERT(!committed.update_needed);
+	UAM_ASSERT(Svn(fixture.branch, {"propget", "svn:mergeinfo", "--", "."}).output.find("/trunk:") != std::string::npos);
+}
+
 UAM_TEST(SvnMergeWithAConflictOnTheRootFolderIsStillAMerge)
 {
 	if (!RealSvnAvailable()) return;
