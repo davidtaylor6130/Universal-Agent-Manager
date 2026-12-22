@@ -1324,7 +1324,7 @@ UAM_TEST(GitWorktreePatchPortIgnoresPersonalDiffSettings)
 		PortFixture fixture("patch");
 		UAM_ASSERT(uam::io::WriteTextFile(fixture.source / "index.txt", "same\n"));
 		UAM_ASSERT(uam::io::WriteTextFile(fixture.source / "src" / "index.txt", "same\n"));
-		SourceCommit(fixture, "two files of one name");
+		SourceCommit(fixture, "same-name");
 		WorktreeGit(fixture, "merge -m catch-up " + fixture.source_head);
 		UAM_ASSERT(uam::io::WriteTextFile(fixture.worktree / "src" / "index.txt", "changed\n"));
 		UAM_ASSERT(RunGitForTest(fixture.source, "config " + setting));
