@@ -1830,12 +1830,27 @@ namespace uam
 
 		constexpr std::string_view kUntrackedUnchecked = "Could not check for local files that Git does not track, so nothing was changed.";
 
-		/// Why checking out `incoming`, paths the index does not have, would lose local files; empty when it would not.
-		/// Git protects an untracked file in the way but silently replaces or deletes an ignored one, so both are refused:
-		/// a file at the path itself, files in a folder there, and a file or nested repository where a parent folder goes.
-		std::string UntrackedOverwriteRefusal(const VcsCommandRunner& run, const std::vector<GitRawChange>& incoming, const std::string_view step)
+		/// `git diff` as raw rows, leaving out nothing for the person's own diff settings.
+		std::vector<std::string> GitRawDiffArgs(const std::vector<std::string>& selection)
 		{
-			if (incoming.empty()) return {};
+			std::vector<std::string> args{"-c", "diff.relative=false", "diff", "--raw", "--no-renames", "--no-abbrev", "-z", "--ignore-submodules=none"};
+			args.insert(args.end(), selection.begin(), selection.end());
+			return args;
+		}
+
+		/// Why a checkout that makes `changes` (added, deleted and type-changed paths) would lose local files; empty when it
+		/// would not. Git protects an untracked file in the way but silently replaces or deletes an ignored one, so both are
+		/// refused: a file at an added path, files in a folder there, a file or nested repository where a parent folder goes,
+		/// and files in a submodule that something else replaces.
+		std::string UntrackedOverwriteRefusal(const VcsCommandRunner& run, const std::vector<GitRawChange>& changes, const std::string_view step)
+		{
+			std::vector<GitRawChange> incoming;
+			std::vector<std::string> submodules;
+			for (const GitRawChange& change : changes) if (change.status == 'A') incoming.push_back(change);
+			for (const GitRawChange& change : changes)
+				if (change.status != 'A' && change.old_mode == GitRawChange::kSubmoduleMode &&
+				    (change.status == 'T' || std::ranges::any_of(incoming, [&](const GitRawChange& added) { return added.path.starts_with(change.path + "/"); }))) submodules.push_back(change.path);
+			if (incoming.empty() && submodules.empty()) return {};
 			const ProcessExecutionResult top = run({"rev-parse", "--show-toplevel"}, kVcsCommandTimeoutMs);
 			if (!CommandSucceeded(top)) return top.canceled ? "Canceled." : CommandOutputAndErrorOr(top, std::string(kUntrackedUnchecked));
 			const std::string root = uam::strings::Trim(top.output);
@@ -1856,6 +1871,13 @@ namespace uam
 			};
 
 			std::set<std::string> in_the_way, folders;
+			// The repository around a submodule never lists the files in it.
+			for (const std::string& submodule : submodules)
+			{
+				const ProcessExecutionResult listed = run({"-C", root + "/" + submodule, "ls-files", "--others", "-z"}, kVcsCommandTimeoutMs);
+				if (!CommandSucceeded(listed) || listed.output_truncated) return std::string(kUntrackedUnchecked);
+				for (const std::string& path : GitPathList(listed.output)) in_the_way.insert(submodule + "/" + path);
+			}
 			const auto match = [&](const bool folders_listed)
 			{
 				for (const GitRawChange& change : incoming)
@@ -2256,7 +2278,7 @@ namespace uam
 			{
 				std::vector<std::string> files;
 				// The same conflict listing the worktree port-back reports: unmerged paths, NUL-separated.
-				const ProcessExecutionResult unmerged = run({"diff", "--name-only", "--diff-filter=U", "-z"}, kVcsCommandTimeoutMs);
+				const ProcessExecutionResult unmerged = run({"-c", "diff.relative=false", "diff", "--name-only", "--diff-filter=U", "-z"}, kVcsCommandTimeoutMs);
 				if (!CommandSucceeded(unmerged)) return files;
 				std::string_view rest = unmerged.output;
 				while (!rest.empty())
@@ -2344,14 +2366,47 @@ namespace uam
 				return merge;
 			}
 
+			/// Why aborting would delete an ignored file the person has written to. A file such as `.env` that the current branch
+			/// stopped tracking and the other branch changed is left as a conflict, and an abort deletes it with what was typed there.
+			static std::string EditedIgnoredConflicts(const VcsCommandRunner& run)
+			{
+				const ProcessExecutionResult top = run({"rev-parse", "--show-toplevel"}, kVcsCommandTimeoutMs);
+				const std::string root = uam::strings::Trim(top.output);
+				const ProcessExecutionResult listed = CommandSucceeded(top) ? run({"-C", root, "ls-files", "--cached", "--ignored", "--exclude-standard", "--stage", "-z"}, kVcsCommandTimeoutMs) : top;
+				if (!CommandSucceeded(listed) || listed.output_truncated) return listed.canceled ? "Canceled." : std::string(kUntrackedUnchecked);
+				std::set<std::string> ours;
+				std::map<std::string, std::string> theirs;
+				for (const std::string& entry : GitPathList(listed.output))
+				{
+					// `<mode> <id> <stage>\t<path>`
+					std::istringstream header(entry.substr(0, entry.find('\t')));
+					std::string mode, id, stage;
+					header >> mode >> id >> stage;
+					const std::string path = entry.substr(std::min(entry.size(), entry.find('\t') + 1));
+					if (stage == "2") ours.insert(path);
+					else if (stage == "3") theirs.insert_or_assign(path, id);
+				}
+				std::vector<std::string> edited;
+				for (const auto& [path, id] : theirs)
+				{
+					if (ours.contains(path)) continue;
+					// A file that is gone has no id and nothing to lose.
+					const ProcessExecutionResult current = run({"-C", root, "hash-object", "--", path}, kVcsCommandTimeoutMs);
+					if (CommandSucceeded(current) && uam::strings::Trim(current.output) != id) edited.push_back(path);
+				}
+				if (edited.empty()) return {};
+				return "Aborting this merge would delete ignored files that were changed during it: " + vcs_command::NameSome(edited) + ". Move or rename them, then try again.";
+			}
+
 			static VcsMergeResult AbortMerge(const VcsCommandRunner& run)
 			{
 				VcsMergeResult aborted;
 				if (!MergeInProgress(run)) { aborted.error = "There is no merge in progress to abort."; return aborted; }
-				// Aborting brings back what the merge removed, so a local file now standing there is in its way like in a merge.
-				const ProcessExecutionResult removed = run({"diff", "--cached", "--raw", "--no-renames", "-z", "--diff-filter=D", "HEAD"}, kVcsCommandTimeoutMs);
-				if (!CommandSucceeded(removed)) { aborted.error = CommandOutputAndErrorOr(removed, std::string(kUntrackedUnchecked)); return aborted; }
-				aborted.error = UntrackedOverwriteRefusal(run, ParseGitRawDiff(removed.output), "aborting this merge");
+				// Aborting checks out what the merge removed, so a local file now standing there is in its way like in a merge.
+				const ProcessExecutionResult restored = run(GitRawDiffArgs({"--cached", "-R", "--diff-filter=ADT", "HEAD"}), kVcsCommandTimeoutMs);
+				if (!CommandSucceeded(restored) || restored.output_truncated) { aborted.error = restored.canceled ? "Canceled." : std::string(kUntrackedUnchecked); return aborted; }
+				aborted.error = UntrackedOverwriteRefusal(run, ParseGitRawDiff(restored.output), "aborting this merge");
+				if (aborted.error.empty()) aborted.error = EditedIgnoredConflicts(run);
 				if (!aborted.error.empty()) return aborted;
 				const ProcessExecutionResult result = run({"merge", "--abort"}, kVcsMergeTimeoutMs);
 				aborted.output = CommandOutputAndError(result);
@@ -2359,7 +2414,7 @@ namespace uam
 				if (!CommandSucceeded(result)) { aborted.error = aborted.output.empty() ? "The merge could not be aborted." : aborted.output; return aborted; }
 				aborted.ok = true;
 				// The tree was clean when the merge started, so any tracked change left now was made during the merge.
-				const ProcessExecutionResult left = run({"diff", "--name-only", "-z", "HEAD"}, kVcsCommandTimeoutMs);
+				const ProcessExecutionResult left = run({"-c", "diff.relative=false", "diff", "--name-only", "-z", "HEAD"}, kVcsCommandTimeoutMs);
 				if (CommandSucceeded(left))
 				{
 					std::string_view rest = left.output;
@@ -3439,10 +3494,12 @@ namespace uam
 	{
 		const auto changes = [&](const std::string& filter, const std::vector<std::string>& range, std::vector<GitRawChange>& found)
 		{
-			std::vector<std::string> args{"diff", "--raw", "--no-renames", "-z", "--diff-filter=" + filter};
-			args.insert(args.end(), range.begin(), range.end());
-			const ProcessExecutionResult listed = run(args, kVcsCommandTimeoutMs);
-			if (!CommandSucceeded(listed) || listed.output_truncated) return listed.canceled ? std::string("Canceled.") : CommandOutputAndErrorOr(listed, std::string(kUntrackedUnchecked));
+			std::vector<std::string> selection{"--diff-filter=" + filter};
+			selection.insert(selection.end(), range.begin(), range.end());
+			const ProcessExecutionResult listed = run(GitRawDiffArgs(selection), kVcsCommandTimeoutMs);
+			// Output cut off at its size limit is part of a file list, not a reason to show.
+			if (!CommandSucceeded(listed) || listed.output_truncated)
+				return listed.canceled ? std::string("Canceled.") : listed.output_truncated ? std::string(kUntrackedUnchecked) : CommandOutputAndErrorOr(listed, std::string(kUntrackedUnchecked));
 			found = ParseGitRawDiff(listed.output);
 			return std::string{};
 		};
@@ -3456,8 +3513,8 @@ namespace uam
 			for (std::string line; tree.empty() && std::getline(lines, line);)
 				if (line = uam::strings::Trim(line); IsGitObjectId(line)) tree = line;
 		}
-		std::vector<GitRawChange> added;
-		if (std::string error = changes("A", {"HEAD", tree.empty() ? ref : tree}, added); !error.empty()) return error;
+		std::vector<GitRawChange> incoming;
+		if (std::string error = changes("ADT", {"HEAD", tree.empty() ? ref : tree}, incoming); !error.empty()) return error;
 		if (tree.empty())
 		{
 			// An older Git: a file only the other branch has is written only if that branch changed it since they parted.
@@ -3465,9 +3522,9 @@ namespace uam
 			if (std::string error = changes("d", {"HEAD..." + ref}, changed); !error.empty()) return error;
 			std::set<std::string> written;
 			for (const GitRawChange& change : changed) written.insert(change.path);
-			std::erase_if(added, [&](const GitRawChange& change) { return !written.contains(change.path); });
+			std::erase_if(incoming, [&](const GitRawChange& change) { return change.status != 'D' && !written.contains(change.path); });
 		}
-		return UntrackedOverwriteRefusal(run, added, "this merge");
+		return UntrackedOverwriteRefusal(run, incoming, "this merge");
 	}
 
 	std::span<const VcsProvider* const> VcsProviders()

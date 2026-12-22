@@ -314,7 +314,7 @@ namespace uam
 		/// stops and lists them. Never pushes.</summary>
 		VcsMergeResult Merge(const AppState& app, const ChatSession& chat, VcsType type, const std::string& branch, std::stop_token stop = {}) const;
 		/// <summary>Abandons the merge in progress, restoring tracked files to their state before the merge. Refuses when that
-		/// would replace an untracked or ignored file.</summary>
+		/// would replace or delete an untracked or ignored file, or an ignored one changed while in conflict.</summary>
 		VcsMergeResult AbortMerge(const AppState& app, const ChatSession& chat, VcsType type, std::stop_token stop = {}) const;
 		/// <summary>Runs one merge operation; Merge and AbortMerge are its two common forms.</summary>
 		VcsMergeResult RunMerge(const AppState& app, const ChatSession& chat, VcsType type, const VcsMergeRequest& request, std::stop_token stop = {}) const;
