@@ -2636,7 +2636,7 @@ UAM_TEST(VcsChatBaselineReportsARemovedRefAsUnavailableBeforeAndAfterGc)
 }
 
 #ifndef _WIN32
-UAM_TEST(VcsChatBaselineKeepsARawGitFailureNamingABaselineFileRetryable)
+UAM_TEST(VcsChatComparisonNamesAnUnreadableFileAndKeepsTheRest)
 {
 	if (!GitAvailableForTests() || ::geteuid() == 0) return; // Root reads the unreadable file.
 	TempDir temp("uam-chat-baseline-raw-error");
@@ -2659,12 +2659,53 @@ UAM_TEST(VcsChatBaselineKeepsARawGitFailureNamingABaselineFileRetryable)
 	const fs::path unreadable = repo / "tests" / "baseline.json";
 	UAM_ASSERT(uam::io::WriteTextFile(unreadable, "{}\n"));
 	fs::permissions(unreadable, fs::perms::none);
+	UAM_ASSERT(uam::io::WriteTextFile(repo / "app.txt", "changed by the chat\n"));
 	const uam::VcsCommitStatus status = service.Status(app, chat, uam::VcsType::Git, true, "chat");
+	const std::string patch = service.Diff(app, chat, "app.txt", uam::VcsType::Git, &error, "chat");
+	// A new chat still starts, and its comparison works for everything Git can read.
+	ChatSession later = chat;
+	later.id = "unreadable-start-chat";
+	UAM_ASSERT(uam::PrepareChatRepositoryBaseline(app, later, &error) == uam::ChatBaselineReadiness::Pending);
+	UAM_ASSERT(uam::WaitForChatRepositoryBaseline(app.repository_baseline_preparations.at(later.id), {}, &error) == uam::ChatBaselineReadiness::Ready);
 	fs::permissions(unreadable, fs::perms::owner_all);
-	UAM_ASSERT(status.error.find("baseline.json") != std::string::npos);
-	UAM_ASSERT(!status.baseline_unavailable);
+	UAM_ASSERT(status.error.empty() && !status.baseline_unavailable);
+	UAM_ASSERT(status.warning.find("baseline.json") != std::string::npos);
+	UAM_ASSERT(status.changed_files.size() == 1 && status.changed_files.front().path == "app.txt");
+	UAM_ASSERT(patch.find("+changed by the chat") != std::string::npos);
 }
 #endif
+
+UAM_TEST(VcsChatBaselineStartsBesideANestedRepositoryWithoutACommit)
+{
+	UAM_ASSERT(GitAvailableForTests());
+	TempDir temp("uam-chat-baseline-nested");
+	const fs::path repo = temp.root / "repo";
+	fs::create_directories(repo / "nested");
+	UAM_ASSERT(RunTestCommand("git init " + ShellQuoteForTest(repo.string())));
+	UAM_ASSERT(RunTestCommand("git init " + ShellQuoteForTest((repo / "nested").string())));
+	UAM_ASSERT(uam::io::WriteTextFile(repo / "nested" / "inside.txt", "inside\n"));
+	UAM_ASSERT(uam::io::WriteTextFile(repo / "app.txt", "base\n"));
+	uam::AppState app;
+	app.data_root = temp.root / "data";
+	ChatSession chat;
+	chat.id = "nested-repository-chat";
+	chat.workspace_directory = repo.string();
+	std::string error;
+	UAM_ASSERT(uam::PrepareChatRepositoryBaseline(app, chat, &error) == uam::ChatBaselineReadiness::Pending);
+	UAM_ASSERT(uam::WaitForChatRepositoryBaseline(app.repository_baseline_preparations.at(chat.id), {}, &error) == uam::ChatBaselineReadiness::Ready);
+	UAM_ASSERT(uam::io::WriteTextFile(repo / "app.txt", "changed by the chat\n"));
+	const uam::VcsCommitStatus status = uam::VcsCommitService().Status(app, chat, uam::VcsType::Git, true, "chat");
+	UAM_ASSERT(status.error.empty() && status.changed_files.size() == 1 && status.changed_files.front().path == "app.txt");
+	UAM_ASSERT(status.warning.find("nested/") != std::string::npos);
+
+	// Git failing altogether leaves the comparison unavailable and the chat able to start.
+	ChatSession broken = chat;
+	broken.id = "broken-index-chat";
+	UAM_ASSERT(uam::io::WriteTextFile(repo / ".git" / "index", "not an index"));
+	UAM_ASSERT(uam::PrepareChatRepositoryBaseline(app, broken, &error) == uam::ChatBaselineReadiness::Pending);
+	UAM_ASSERT(uam::WaitForChatRepositoryBaseline(app.repository_baseline_preparations.at(broken.id), {}, &error) == uam::ChatBaselineReadiness::Unavailable);
+	UAM_ASSERT(uam::VcsCommitService().Status(app, broken, uam::VcsType::Git, true, "chat").baseline_unavailable);
+}
 
 UAM_TEST(AcpInitialRepositoryBaselineQueuesDurablyBeforeProviderLaunch)
 {

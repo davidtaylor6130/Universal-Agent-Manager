@@ -1403,7 +1403,41 @@ namespace uam
 			if (include_line_stats) ApplyGitComparisonDetails(git_root, comparison_ref, status.changed_files);
 		}
 
-		bool PrepareChatReviewIndex(GitReviewIndex& index, const std::string& ref, std::string* error_out, bool* baseline_unavailable = nullptr)
+		/// The paths Git quotes in its messages about files it could not add.
+		std::vector<std::string> PathsNamedByGit(const std::string& messages)
+		{
+			std::vector<std::string> paths;
+			std::istringstream lines(messages);
+			for (std::string line; std::getline(lines, line);)
+			{
+				const std::size_t start = line.find_first_of("'\"");
+				const std::size_t end = start == std::string::npos ? start : line.rfind(line[start]);
+				if (end == std::string::npos || end <= start + 1) continue;
+				const std::string path = line.substr(start + 1, end - start - 1);
+				if (std::ranges::find(paths, path) == paths.end()) paths.push_back(path);
+			}
+			return paths;
+		}
+
+		/// Stages every file Git can read. One it cannot read, or a nested repository without a commit, is left out and
+		/// named in the warning, so it never costs the rest of the comparison.
+		ProcessExecutionResult StageReadableFiles(GitReviewIndex& index, std::string* warning_out = nullptr)
+		{
+			ProcessExecutionResult result = index.Run({"add", "-A", "--ignore-errors", "--", "."});
+			// Git exits 1 when it only had to leave files out, and with another code when it staged nothing.
+			if (result.exit_code != 1 || result.timed_out || result.canceled || result.output_truncated) return result;
+			if (warning_out)
+			{
+				const std::vector<std::string> paths = PathsNamedByGit(CommandOutputAndError(result));
+				*warning_out = "Git could not read some files, so changes in them are not listed" + (paths.empty() ? std::string(".") : ": " + vcs_command::NameSome(paths) + ".");
+			}
+			result.ok = true;
+			result.exit_code = 0;
+			result.error.clear();
+			return result;
+		}
+
+		bool PrepareChatReviewIndex(GitReviewIndex& index, const std::string& ref, std::string* error_out, bool* baseline_unavailable = nullptr, std::string* warning_out = nullptr)
 		{
 			// The ref is what keeps the baseline's objects alive. Without it the comparison would only work until the next `git gc`.
 			ProcessExecutionResult result = index.Run({"for-each-ref", "--format=%(objectname)", "refs/uam/chat-baselines/"}, false);
@@ -1414,7 +1448,7 @@ namespace uam
 				return false;
 			}
 			if (CommandSucceeded(result)) result = index.Run({"read-tree", ref});
-			if (CommandSucceeded(result)) result = index.Run({"add", "-A", "--", "."});
+			if (CommandSucceeded(result)) result = StageReadableFiles(index, warning_out);
 			if (CommandSucceeded(result)) return true;
 			if (error_out) *error_out = CommandOutputAndError(result);
 			return false;
@@ -1429,7 +1463,7 @@ namespace uam
 				return;
 			}
 			GitReviewIndex index(root, {}, remote);
-			if (!PrepareChatReviewIndex(index, ref, &status.error, &status.baseline_unavailable)) return;
+			if (!PrepareChatReviewIndex(index, ref, &status.error, &status.baseline_unavailable, &status.warning)) return;
 			const ProcessExecutionResult names = index.Run({"diff", "--cached", "--no-ext-diff", "--no-textconv", "--name-status", "-z", ref, "--"});
 			if (!CommandSucceeded(names))
 			{
@@ -4138,7 +4172,15 @@ namespace uam
 					{
 						if (uam::paths::PathExistsNoThrow(ChatBaselinePath(snapshot, chat)))
 							result = SavedChatBaseline(snapshot, chat, uam::paths::PathFromUtf8(uam::strings::Trim(repository.output)), &error).empty() ? ChatBaselineReadiness::Unavailable : ChatBaselineReadiness::Ready;
-						else result = VcsCommitService().CaptureChatBaseline(snapshot, chat, &error, target->cancellation->get_token()) ? ChatBaselineReadiness::Ready : ChatBaselineReadiness::Failed;
+						else
+						{
+							bool storage_failed = false;
+							if (VcsCommitService().CaptureChatBaseline(snapshot, chat, &error, target->cancellation->get_token(), &storage_failed)) result = ChatBaselineReadiness::Ready;
+							// UAM's own data folder cannot be written, so the message is held for Retry rather than sent.
+							else if (storage_failed || target->cancellation->stop_requested()) result = ChatBaselineReadiness::Failed;
+							// Anything Git cannot do here must not block the chat: its comparison says the baseline is missing.
+							else uam::diagnostics::Write("[vcs] Git chat baseline was not recorded; the chat's changes will show as unavailable. " + error);
+						}
 					}
 					else if (!remote && settings.svn_enabled && SvnAvailable(workspace))
 					{
@@ -4170,8 +4212,9 @@ namespace uam
 		return found->second->result;
 	}
 
-	bool VcsCommitService::CaptureChatBaseline(const AppState& app, const ChatSession& chat, std::string* error_out, std::stop_token cancellation) const
+	bool VcsCommitService::CaptureChatBaseline(const AppState& app, const ChatSession& chat, std::string* error_out, std::stop_token cancellation, bool* storage_failed_out) const
 	{
+		if (storage_failed_out) *storage_failed_out = false;
 		if (error_out) error_out->clear();
 		if (chat.id.empty() || app.data_root.empty())
 		{
@@ -4215,7 +4258,7 @@ namespace uam
 		}
 		GitReviewIndex index(workspace, cancellation, remote.get());
 		ProcessExecutionResult result = index.SeedSourceIndex();
-		if (CommandSucceeded(result)) result = index.Run({"add", "-A", "--", "."});
+		if (CommandSucceeded(result)) result = StageReadableFiles(index);
 		if (CommandSucceeded(result)) result = index.Run({"write-tree"});
 		const std::string tree = uam::strings::Trim(result.output);
 		if (CommandSucceeded(result) && IsGitObjectId(tree)) result = index.Run({"-c", "user.name=UAM", "-c", "user.email=uam@local.invalid", "commit-tree", tree, "-m", "UAM chat review baseline"});
@@ -4236,6 +4279,7 @@ namespace uam
 		const nlohmann::json saved = {{"workspace", root}, {"ref", ref}, {"hostIdentity", ChatBaselineHostIdentity(app, chat)}};
 		if (directory_error || !uam::io::AtomicWriteFileDetailed(ChatBaselinePath(app, chat), saved.dump()).success)
 		{
+			if (storage_failed_out) *storage_failed_out = true;
 			if (error_out) *error_out = "Failed to save the chat repository baseline.";
 			return false;
 		}
