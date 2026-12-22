@@ -582,6 +582,8 @@ inline constexpr double kUntransportedPromptReconnectBudgetSeconds = 60.0;
 /// unsent rows, no prepared copy of it stays in the queue, input queued behind it is held, and the turn ends.
 void ReturnUnwrittenRemotePromptAsUnsent(AppState& app, AcpSessionState& session, ChatSession& chat, const std::string& message);
 void CompletePromptTurn(AcpSessionState& session, std::string_view lifecycle_state);
+/// Keeps the worktree's commit from before the turn with the message that started it, and returns it once.
+std::string RecordTurnStartHead(AcpSessionState& session, ChatSession& chat);
 bool QueueGoalInternalPrompt(AppState& app, AcpSessionState& session, ChatSession& chat,
                              const std::string& prompt, bool review_turn,
                              const std::string& model_id = {}, bool fresh_session = false, std::function<bool()> continuation_owned = {},

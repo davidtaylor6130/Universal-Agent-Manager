@@ -164,6 +164,7 @@ namespace uam::acp_detail
 	bool ScheduleTurnCheckpointPreflight(AppState& app, AcpSessionState& session, const ChatSession& chat)
 	{
 		session.turn_checkpoint_eligible = false;
+		session.turn_start_head_sha.clear();
 		session.turn_checkpoint_preflight_pending = false;
 		if (!app.settings.git_enabled || !uam::paths::IsGitWorktreeIsolated(chat) || HasTurnCheckpointTask(app, chat.id))
 		{
@@ -186,6 +187,7 @@ namespace uam::acp_detail
 					std::string reason;
 					state->eligible = GitWorktreeService().CanCheckpointTurn(snapshot, snapshot.chats.front(), &reason, stop_token);
 					state->message = std::move(reason);
+					state->head_sha = GitWorktreeService().WorktreeHead(snapshot, snapshot.chats.front(), stop_token);
 				}
 				catch (const std::exception& exception)
 				{
@@ -217,6 +219,8 @@ namespace uam::acp_detail
 		                                  AcpSessionState& session,
 		                                  ChatSession& chat,
 		                                  int assistant_message_index,
+		                                  bool create_checkpoint,
+		                                  const std::string& turn_start_head_sha,
 		                                  const std::string& completed_goal_turn_kind,
 		                                  bool completed_review_turn,
 		                                  const std::string& goal_id)
@@ -241,11 +245,15 @@ namespace uam::acp_detail
 			TurnCheckpointSnapshotInputs snapshot_inputs = CaptureTurnCheckpointSnapshot(app, chat);
 			try
 			{
-				task.worker = std::make_unique<std::jthread>([state, snapshot_inputs = std::move(snapshot_inputs), assistant_message_index](std::stop_token stop_token) mutable {
+				task.worker = std::make_unique<std::jthread>([state, snapshot_inputs = std::move(snapshot_inputs), assistant_message_index, create_checkpoint, turn_start_head_sha](std::stop_token stop_token) mutable {
 					try
 					{
 						AppState snapshot = BuildTurnCheckpointSnapshot(std::move(snapshot_inputs));
-						const GitTurnCheckpointResult result = GitWorktreeService().CreateTurnCheckpoint(snapshot, snapshot.chats.front(), assistant_message_index, stop_token, false);
+						GitTurnCheckpointResult result;
+						// Without a clean start the turn gets no rollback point, but a branch still needs to know where it ended.
+						if (create_checkpoint) result = GitWorktreeService().CreateTurnCheckpoint(snapshot, snapshot.chats.front(), assistant_message_index, stop_token, false, turn_start_head_sha);
+						else result.ok = true;
+						state->head_sha = GitWorktreeService().WorktreeHead(snapshot, snapshot.chats.front(), stop_token);
 						state->ok = result.ok;
 						state->changed = result.changed;
 						state->checkpoint_sha = result.checkpoint_sha;
@@ -1037,6 +1045,7 @@ bool PollTurnCheckpointTasks(AppState& app, CefRefPtr<CefBrowser> browser)
 				session->turn_checkpoint_preflight_pending = false;
 				const bool same_turn_waiting = session->turn_serial == task.turn_serial && session->processing && !session->queued_prompt.empty();
 				session->turn_checkpoint_eligible = same_turn_waiting && task.state->eligible;
+				session->turn_start_head_sha = same_turn_waiting ? task.state->head_sha : std::string();
 				if (same_turn_waiting && chat != nullptr)
 				{
 					(void)SendQueuedPromptIfReady(app, *session, *chat);
@@ -1068,24 +1077,28 @@ bool PollTurnCheckpointTasks(AppState& app, CefRefPtr<CefBrowser> browser)
 		const bool same_message = hydrated && task.assistant_message_index >= 0 &&
 		                          task.assistant_message_index < static_cast<int>(chat->messages.size()) &&
 		                          chat->messages[task.assistant_message_index].created_at == task.expected_message_created_at;
-		if (task.state->ok && task.state->changed && same_message)
+		if (!task.state->ok) app.status_line = uam::strings::NonEmptyOrFallback(task.state->message, "Automatic turn checkpoint failed.");
+		const bool record_checkpoint = task.state->ok && task.state->changed;
+		if (same_message && (record_checkpoint || !task.state->head_sha.empty()))
 		{
 			Message& message = chat->messages[task.assistant_message_index];
 			const std::string previous_sha = message.checkpoint_sha;
 			const std::string previous_parent = message.checkpoint_parent_sha;
-			message.checkpoint_sha = task.state->checkpoint_sha;
-			message.checkpoint_parent_sha = task.state->parent_sha;
+			const std::string previous_head = message.workspace_head_sha;
+			if (record_checkpoint)
+			{
+				message.checkpoint_sha = task.state->checkpoint_sha;
+				message.checkpoint_parent_sha = task.state->parent_sha;
+			}
+			message.workspace_head_sha = task.state->head_sha;
 			if (!ChatRepository::SaveChat(app.data_root, *chat))
 			{
 				message.checkpoint_sha = previous_sha;
 				message.checkpoint_parent_sha = previous_parent;
+				message.workspace_head_sha = previous_head;
 				if (retry_metadata("Checkpoint details could not be saved; UAM will retry.")) continue;
 				app.status_line = "Automatic turn checkpoint failed.";
 			}
-		}
-		else if (!task.state->ok)
-		{
-			app.status_line = uam::strings::NonEmptyOrFallback(task.state->message, "Automatic turn checkpoint failed.");
 		}
 		// The recorded checkpoint belongs to its message; continuation belongs to its completed turn.
 		if (session == nullptr || session->turn_serial != task.turn_serial || session->processing || session->manual_compaction_pending)
@@ -1230,6 +1243,7 @@ void CompletePromptTurnAndHandleGoalLoop(AppState& app, AcpSessionState& session
 	                                ? session.current_assistant_message_index
 	                                : session.turn_assistant_message_index;
 	const bool checkpoint_eligible = session.turn_checkpoint_eligible;
+	const std::string turn_start_head_sha = RecordTurnStartHead(session, chat);
 	session.turn_checkpoint_eligible = false;
 	session.turn_checkpoint_preflight_pending = false;
 	(void)RecordAcpTurnDuration(session, chat);
@@ -1239,8 +1253,8 @@ void CompletePromptTurnAndHandleGoalLoop(AppState& app, AcpSessionState& session
 	session.crash_restart_attempts = 0;
 	session.reconnect_attempts = 0;
 	session.reconnect_not_before_time_s = 0.0;
-	if (continue_goal_loop && checkpoint_eligible && ScheduleTurnCheckpointCommit(
-	        app, session, chat, assistant_index, completed_goal_turn_kind, completed_review_turn, goal_id))
+	if (continue_goal_loop && (checkpoint_eligible || !turn_start_head_sha.empty()) && ScheduleTurnCheckpointCommit(
+	        app, session, chat, assistant_index, checkpoint_eligible, turn_start_head_sha, completed_goal_turn_kind, completed_review_turn, goal_id))
 	{
 		return;
 	}

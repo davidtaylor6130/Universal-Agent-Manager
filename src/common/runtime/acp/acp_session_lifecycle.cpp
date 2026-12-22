@@ -1594,6 +1594,7 @@ void ResetAcpRuntimeState(AppState& app, AcpSessionState& session, ChatSession& 
 	session.cancel_requested_time_s = 0.0;
 	session.inactivity_timeout_pending = false;
 	session.turn_checkpoint_eligible = false;
+	session.turn_start_head_sha.clear();
 	session.turn_checkpoint_preflight_pending = false;
 	session.turn_checkpoint_commit_pending = false;
 	session.initialize_request_id = 0;
@@ -4972,6 +4973,15 @@ void SyncResolvedNativeSessionIdForChat(AppState& app, const ChatSession& chat, 
 	}
 }
 
+std::string RecordTurnStartHead(AcpSessionState& session, ChatSession& chat)
+{
+	std::string head_sha = std::exchange(session.turn_start_head_sha, {});
+	const int index = session.turn_first_user_message_index >= 0 ? session.turn_first_user_message_index : session.turn_user_message_index;
+	if (!head_sha.empty() && index >= 0 && index < static_cast<int>(chat.messages.size()) && chat.messages[static_cast<std::size_t>(index)].role == MessageRole::User)
+		chat.messages[static_cast<std::size_t>(index)].workspace_head_sha = head_sha;
+	return head_sha;
+}
+
 void CompletePromptTurn(AcpSessionState& session, std::string_view lifecycle_state)
 {
 	if (lifecycle_state != kAcpLifecycleReady && session.managed_parent_continuation)
@@ -5224,6 +5234,7 @@ void FailAcpTurnOrSession(AcpSessionState& session, ChatSession* chat,
 	session.last_error = message;
 	if (chat != nullptr)
 	{
+		(void)RecordTurnStartHead(session, *chat);
 		RestorePendingPromptDelivery(session, *chat);
 		// Retire rejected prepared wire text while retaining the authored unsent message.
 		// Unconfirmed deliveries and later queued prompts stay intact.

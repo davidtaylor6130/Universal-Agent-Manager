@@ -88,8 +88,20 @@ namespace uam
 		      chat.messages[snapshot.message_index].checkpoint_parent_sha == snapshot.checkpoint_parent_sha)));
 	}
 
+	namespace
+	{
+		/// The turn has no checkpoint left, and a branch from here on starts at the commit the worktree went back to.
+		void RecordTurnRollback(ChatSession& chat, const int message_index, const std::string& checkpoint_sha, const std::string& head_sha)
+		{
+			chat.messages[message_index].checkpoint_sha.clear();
+			chat.messages[message_index].checkpoint_parent_sha.clear();
+			for (std::size_t index = static_cast<std::size_t>(message_index); index < chat.messages.size(); ++index)
+				if (chat.messages[index].workspace_head_sha == checkpoint_sha) chat.messages[index].workspace_head_sha = head_sha;
+		}
+	}
+
 	bool ApplyGitTurnRollbackSnapshot(ChatSession& live_chat, const GitTurnRollbackSnapshot& before,
-	                                  const ChatSession& persisted_after, const std::string& checkpoint_sha)
+	                                  const ChatSession& persisted_after, const std::string& checkpoint_sha, const std::string& head_sha)
 	{
 		if (checkpoint_sha.empty() || !MatchesGitTurnRollbackSnapshot(live_chat, before) ||
 		    persisted_after.messages_loaded || persisted_after.id != before.chat_id ||
@@ -112,8 +124,7 @@ namespace uam
 			if (before.message_index < 0 || before.message_index >= static_cast<int>(live_chat.messages.size()) ||
 			    live_chat.messages[before.message_index].checkpoint_sha != checkpoint_sha)
 				return false;
-			live_chat.messages[before.message_index].checkpoint_sha.clear();
-			live_chat.messages[before.message_index].checkpoint_parent_sha.clear();
+			RecordTurnRollback(live_chat, before.message_index, checkpoint_sha, head_sha);
 		}
 		else if (!live_chat.messages.empty())
 		{
@@ -418,7 +429,7 @@ namespace uam
 			return true;
 		}
 
-		/// `<data root>/worktrees/<16 hex>/managed-repository-<16 hex>`: a plain-folder snapshot that UAM owns.
+		/// `<data root>/worktrees/<hex key>/managed-repository-<hex key>`: a plain-folder snapshot that UAM owns. Keys drop leading zeros.
 		bool IsManagedSnapshotRepository(const std::filesystem::path& data_root, const std::filesystem::path& repository)
 		{
 			const auto is_key = [](const std::string& value) { return !value.empty() && value.size() <= 16 && value.find_first_not_of("0123456789abcdef") == std::string::npos; };
@@ -2837,6 +2848,7 @@ namespace uam
 		const std::filesystem::path parent_repository = managed_repository ? parent_managed_repository : source_root;
 		if (!GitCommand(parent_repository, "cat-file -e " + uam::shell::EscapeArg(checkpoint_sha + "^{commit}"), &result.message))
 		{
+			result.base_unavailable = true;
 			result.message = "The branch checkpoint is no longer available in the source repository.";
 			return result;
 		}
@@ -3648,7 +3660,60 @@ namespace uam
 		return true;
 	}
 
-	GitTurnCheckpointResult GitWorktreeService::CreateTurnCheckpoint(AppState& app, ChatSession& chat, int assistant_message_index, std::stop_token stop_token, bool persist_chat) const
+	std::string GitWorktreeService::WorktreeHead(const AppState& app, const ChatSession& chat, std::stop_token stop_token) const
+	{
+		std::string head;
+		if (!app.settings.git_enabled || !uam::paths::IsControllerLocalWorkspace(chat) || !uam::paths::IsGitWorktreeIsolated(chat)) return head;
+		const std::filesystem::path worktree = TrimmedPathOrEmpty(chat.workspace_worktree_directory);
+		if (worktree.empty() || !uam::paths::IsDirectoryNoThrow(worktree)) return head;
+		return GitOutput(worktree, "rev-parse HEAD", &head, nullptr, stop_token) && IsGitObjectId(head) ? head : std::string();
+	}
+
+	namespace
+	{
+		constexpr std::string_view kCheckpointSubjectPrefix = "UAM checkpoint: ";
+
+		/// A finished turn's own commits: from where it started to where it ended, UAM's checkpoint of the rest aside.
+		struct TurnCommits
+		{
+			std::string end; ///< The last commit that UAM did not make.
+			std::vector<std::string> named;
+			std::string oldest; ///< The first commit on the chat's own line of history after the start.
+		};
+
+		bool ReadTurnCommits(const std::filesystem::path& worktree, const std::string& start, const std::string& checkpoint, TurnCommits& commits, std::string* error)
+		{
+			std::string subject;
+			if (!GitOutput(worktree, "show -s --no-show-signature --format=%s " + uam::shell::EscapeArg(checkpoint), &subject, error)) return false;
+			commits.end = checkpoint;
+			if (subject.starts_with(kCheckpointSubjectPrefix) && !GitOutput(worktree, "rev-parse --verify " + uam::shell::EscapeArg(checkpoint + "^1"), &commits.end, error)) return false;
+			if (commits.end == start) return true;
+			std::string listed, line_of_history;
+			const std::string range = uam::shell::EscapeArg(start + ".." + commits.end);
+			if (!GitOutput(worktree, "log --max-count=50 --no-show-signature --no-decorate --no-color --oneline " + range, &listed, error) ||
+			    !GitOutput(worktree, "rev-list --first-parent " + range, &line_of_history, error)) return false;
+			std::istringstream lines(listed);
+			for (std::string line; std::getline(lines, line);)
+				if (!uam::strings::Trim(line).empty()) commits.named.push_back(uam::strings::Trim(line));
+			commits.oldest = uam::strings::Trim(line_of_history.substr(line_of_history.find_last_of('\n') + 1));
+			return true;
+		}
+
+		/// Undoing a commit that others can already have would only make the two histories differ.
+		std::string UndoTurnCommitsRefusal(const std::filesystem::path& worktree, const std::string& start, const TurnCommits& commits)
+		{
+			std::string refs;
+			if (!CommandSucceeded(RunCommand(BuildGitCommandInDirectory(worktree, "merge-base --is-ancestor " + uam::shell::EscapeArg(start) + " " + uam::shell::EscapeArg(commits.end)))) || !IsGitObjectId(commits.oldest) ||
+			    !GitOutput(worktree, "for-each-ref --format=" + uam::shell::EscapeArg("%(refname)") + " --contains " + uam::shell::EscapeArg(commits.oldest) + " refs/remotes", &refs))
+				return "UAM could not check whether the commits were pushed.";
+			if (refs.empty()) return {};
+			return refs.starts_with("refs/remotes/svn") ? "Already published to SVN." : "Already pushed.";
+		}
+
+		std::string CountOfCommits(const std::size_t count) { return count == 1 ? "1 commit" : std::to_string(count) + " commits"; }
+	}
+
+	GitTurnCheckpointResult GitWorktreeService::CreateTurnCheckpoint(AppState& app, ChatSession& chat, int assistant_message_index, std::stop_token stop_token, bool persist_chat, const std::string& turn_start_sha) const
 	{
 		GitTurnCheckpointResult result;
 		if (!app.settings.git_enabled) { result.message = "Git is disabled in Settings."; return result; }
@@ -3695,27 +3760,38 @@ namespace uam
 
 		bool dirty = false;
 		if (!IsDirty(worktree, &dirty, &result.message, stop_token, OutsideAttachmentCopies())) return result;
-		if (!dirty)
-		{
-			result.ok = true;
-			result.message = "The completed turn did not change the isolated worktree.";
-			return result;
-		}
 		if (!GitOutput(worktree, "rev-parse HEAD", &result.parent_sha, &result.message, stop_token) || !IsGitObjectId(result.parent_sha))
 		{
 			return result;
 		}
-		if (!StageOutsideAttachmentCopies(worktree, &result.message, stop_token))
+		const std::string head_sha = result.parent_sha;
+		// Commits made during the turn belong to it, so rolling back can offer to undo them. Not when the turn rewrote history
+		// or left the chat's branch: then where it started is no longer behind it.
+		std::string branch;
+		const bool committed = IsGitObjectId(turn_start_sha) && turn_start_sha != head_sha &&
+		    GitOutput(worktree, "symbolic-ref --quiet --short HEAD", &branch, nullptr, stop_token) && branch == chat.workspace_branch_name &&
+		    CommandSucceeded(RunCommand(BuildGitCommandInDirectory(worktree, "merge-base --is-ancestor " + uam::shell::EscapeArg(turn_start_sha) + " " + uam::shell::EscapeArg(head_sha)), kVcsCommandTimeoutMs, stop_token));
+		if (!dirty && !committed)
 		{
-			(void)GitCommand(worktree, "reset --mixed " + uam::shell::EscapeArg(result.parent_sha));
+			result.ok = true;
+			result.parent_sha.clear();
+			result.message = "The completed turn did not change the isolated worktree.";
+			return result;
+		}
+		if (committed) result.parent_sha = turn_start_sha;
+		const auto undo_checkpoint = [&] { if (dirty) (void)GitCommand(worktree, "reset --mixed " + uam::shell::EscapeArg(head_sha)); };
+		if (!dirty) result.checkpoint_sha = head_sha;
+		if (dirty && !StageOutsideAttachmentCopies(worktree, &result.message, stop_token))
+		{
+			undo_checkpoint();
 			result.message = uam::strings::NonEmptyOrFallback(result.message, "Automatic checkpoint staging was cancelled or failed.");
 			return result;
 		}
-		const std::string commit_message = "UAM checkpoint: " + chat.id + " turn " + std::to_string(assistant_message_index);
-		if (!GitCommand(worktree, "-c user.name=UAM -c user.email=uam@local.invalid -c commit.gpgsign=false commit -m " + uam::shell::EscapeArg(commit_message), &result.message, stop_token) ||
-		    !GitOutput(worktree, "rev-parse HEAD", &result.checkpoint_sha, &result.message, stop_token) || !IsGitObjectId(result.checkpoint_sha))
+		const std::string commit_message = std::string(kCheckpointSubjectPrefix) + chat.id + " turn " + std::to_string(assistant_message_index);
+		if (dirty && (!GitCommand(worktree, "-c user.name=UAM -c user.email=uam@local.invalid -c commit.gpgsign=false commit -m " + uam::shell::EscapeArg(commit_message), &result.message, stop_token) ||
+		    !GitOutput(worktree, "rev-parse HEAD", &result.checkpoint_sha, &result.message, stop_token) || !IsGitObjectId(result.checkpoint_sha)))
 		{
-			(void)GitCommand(worktree, "reset --mixed " + uam::shell::EscapeArg(result.parent_sha));
+			undo_checkpoint();
 			result.message = uam::strings::NonEmptyOrFallback(result.message, "Automatic checkpoint creation was cancelled or failed.");
 			return result;
 		}
@@ -3727,12 +3803,12 @@ namespace uam
 		{
 			message.checkpoint_sha.clear();
 			message.checkpoint_parent_sha.clear();
-			(void)GitCommand(worktree, "reset --mixed " + uam::shell::EscapeArg(result.parent_sha));
+			undo_checkpoint();
 			return result;
 		}
 		result.ok = true;
 		result.changed = true;
-		result.message = "Created an automatic checkpoint for this completed turn.";
+		result.message = dirty ? "Created an automatic checkpoint for this completed turn." : "Recorded this completed turn's commits as its rollback point.";
 		return result;
 	}
 
@@ -3779,20 +3855,39 @@ namespace uam
 			result.message = "Save or discard the worktree's uncommitted changes before rolling back.";
 			return result;
 		}
-		const ProcessExecutionResult diff = RunCommand(BuildGitCommandInDirectory(worktree, "diff --stat " + uam::shell::EscapeArg(result.parent_sha) + " " + uam::shell::EscapeArg(result.checkpoint_sha)));
-		if (!CommandSucceeded(diff))
+		const auto changes_since = [&](const std::string& base, std::string& changes)
 		{
-			result.message = CommandOutputAndErrorOr(diff, "Failed to preview the checkpoint rollback.");
-			return result;
+			const ProcessExecutionResult diff = RunCommand(BuildGitCommandInDirectory(worktree, "diff --stat --no-color " + uam::shell::EscapeArg(base) + " " + uam::shell::EscapeArg(result.checkpoint_sha)));
+			if (!CommandSucceeded(diff))
+			{
+				result.message = CommandOutputAndErrorOr(diff, "Failed to preview the checkpoint rollback.");
+				return false;
+			}
+			changes = diff.output.substr(0, 64 * 1024);
+			return true;
+		};
+		if (!changes_since(result.parent_sha, result.diff)) return result;
+		for (int index = assistant_message_index - 1; index >= 0; --index)
+		{
+			if (chat.messages[index].workspace_head_sha.empty()) continue;
+			result.reaches_turn_start = chat.messages[index].workspace_head_sha == result.parent_sha;
+			break;
 		}
-		result.diff = diff.output.substr(0, 64 * 1024);
+		TurnCommits commits;
+		if (!ReadTurnCommits(worktree, result.parent_sha, result.checkpoint_sha, commits, &result.message)) return result;
+		if (!commits.named.empty())
+		{
+			result.commits = std::move(commits.named);
+			result.undo_commits_blocked = UndoTurnCommitsRefusal(worktree, result.parent_sha, commits);
+			if (commits.end != result.checkpoint_sha && !changes_since(commits.end, result.diff_keeping_commits)) return result;
+		}
 		result.ok = true;
 		result.changed = true;
 		result.message = "Rollback preview is ready.";
 		return result;
 	}
 
-	GitTurnCheckpointResult GitWorktreeService::RollbackTurn(AppState& app, ChatSession& chat, int assistant_message_index) const
+	GitTurnCheckpointResult GitWorktreeService::RollbackTurn(AppState& app, ChatSession& chat, int assistant_message_index, bool undo_commits) const
 	{
 		GitTurnCheckpointResult result = PreviewTurnRollback(app, chat, assistant_message_index);
 		if (!result.ok) return result;
@@ -3805,27 +3900,46 @@ namespace uam
 			return result;
 		}
 
-		if (!GitCommand(worktree, "reset --hard " + uam::shell::EscapeArg(result.parent_sha), &result.message))
+		const bool keep_commits = !result.commits.empty() && !undo_commits;
+		if (!result.commits.empty() && undo_commits && !result.undo_commits_blocked.empty())
+		{
+			result.ok = result.changed = false;
+			result.message = "The commits made during this turn cannot be undone. " + result.undo_commits_blocked;
+			return result;
+		}
+		result.head_sha = result.parent_sha;
+		if (keep_commits)
+		{
+			TurnCommits commits;
+			if (!ReadTurnCommits(worktree, result.parent_sha, result.checkpoint_sha, commits, &result.message) || commits.end == result.checkpoint_sha)
+			{
+				result.ok = result.changed = false;
+				if (commits.end == result.checkpoint_sha) result.message = "This turn left only commits, so there is nothing to roll back while they are kept.";
+				return result;
+			}
+			result.head_sha = commits.end;
+		}
+
+		if (!GitCommand(worktree, "reset --hard " + uam::shell::EscapeArg(result.head_sha), &result.message))
 		{
 			result.ok = false;
 			return result;
 		}
-		Message& message = chat.messages[assistant_message_index];
-		const std::string checkpoint_sha = message.checkpoint_sha;
-		const std::string parent_sha = message.checkpoint_parent_sha;
-		message.checkpoint_sha.clear();
-		message.checkpoint_parent_sha.clear();
+		const std::vector<Message> before = chat.messages;
+		RecordTurnRollback(chat, assistant_message_index, result.checkpoint_sha, result.head_sha);
 		chat.updated_at = uam::time::TimestampNow();
 		if (!SaveChat(app, chat, &result.message))
 		{
-			message.checkpoint_sha = checkpoint_sha;
-			message.checkpoint_parent_sha = parent_sha;
-			(void)GitCommand(worktree, "reset --hard " + uam::shell::EscapeArg(checkpoint_sha));
+			chat.messages = before;
+			(void)GitCommand(worktree, "reset --hard " + uam::shell::EscapeArg(result.checkpoint_sha));
 			result.ok = false;
 			return result;
 		}
 		result.ok = true;
-		result.message = "Rolled the isolated worktree back to before this turn.";
+		const std::string count = CountOfCommits(result.commits.size());
+		result.message = result.commits.empty() ? (result.reaches_turn_start ? "Rolled the isolated worktree back to before this turn." : "Rolled back the changes this turn left uncommitted.")
+		    : keep_commits ? "Rolled back this turn's uncommitted changes. " + count + " made during it " + (result.commits.size() == 1 ? "was" : "were") + " kept."
+		    : "Rolled the isolated worktree back to before this turn and undid " + count + " made during it.";
 		return result;
 	}
 } // namespace uam

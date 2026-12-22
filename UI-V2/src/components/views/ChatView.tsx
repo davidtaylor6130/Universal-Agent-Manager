@@ -440,6 +440,36 @@ const parentViewportVisits = new Map<string, ParentViewportDetails & { top: numb
 const receiptRetryAvailable = (prompt: AcpQueuedPrompt) => prompt.retryAllowed === true || (prompt.retryAllowed !== false && Number.isSafeInteger(prompt.existingUserMessageIndex) && prompt.existingUserMessageIndex! >= 0)
 
 /** Composer tab that enters and leaves with the shared subagent disclosure motion; reduced motion skips the exit wait. */
+interface TurnRollback { messageIndex: number; diff: string; diffKeepingCommits: string; commits: string[]; undoBlocked: string; undoCommits: boolean; reachesTurnStart: boolean }
+
+/** What rolling a turn back changes, and the choice about commits the agent made during it. */
+function TurnRollbackDetails({ rollback, onUndoCommitsChange }: { rollback: TurnRollback; onUndoCommitsChange: (undoCommits: boolean) => void }) {
+  const reasonId = useId()
+  const { commits, undoCommits, undoBlocked, diffKeepingCommits, reachesTurnStart } = rollback
+  const one = commits.length === 1
+  const keeping = commits.length > 0 && !undoCommits
+  const kept = one ? 'the commit is kept' : 'the commits are kept'
+  return <div className="grid gap-2">
+    {commits.length > 0 && <>
+      <p>{one ? 'The agent made a commit during this turn:' : `The agent made ${commits.length} commits during this turn:`}</p>
+      <ul className="max-h-24 overflow-y-auto font-mono text-xs">{commits.map((commit) => <li key={commit} className="truncate" title={commit}>{commit}</li>)}</ul>
+      <label className="flex items-center gap-2" style={{ color: undoBlocked ? 'var(--text-3)' : 'var(--text)' }}>
+        <input type="checkbox" className="uam-rv-check" style={{ marginTop: 0 }} checked={undoCommits} disabled={Boolean(undoBlocked)} aria-describedby={undoBlocked ? reasonId : undefined} onChange={(event) => onUndoCommitsChange(event.currentTarget.checked)} />
+        {one ? 'Also undo that commit' : 'Also undo those commits'}
+      </label>
+      {undoBlocked && <p id={reasonId} className="text-xs">{undoBlocked} {one ? 'It stays' : 'They stay'} in this chat's branch.</p>}
+    </>}
+    <p>{keeping
+      ? diffKeepingCommits
+        ? `Only the changes this turn left uncommitted are undone; ${kept}.`
+        : `This turn left no other changes, so there is nothing to roll back while ${kept}.`
+      : reachesTurnStart
+        ? 'This returns the isolated workspace to before this turn.'
+        : 'This undoes the changes this turn left uncommitted. Commits made during it are kept.'}</p>
+    {(!keeping || diffKeepingCommits) && <pre className="max-h-40 overflow-auto whitespace-pre-wrap font-mono text-xs">{(keeping ? diffKeepingCommits : rollback.diff).trimEnd()}</pre>}
+  </div>
+}
+
 function ComposerTab({ open, children }: { open: boolean; children: ReactElement<{ className?: string; 'data-state'?: string }> }) {
   const { mounted, closing } = usePresence(open)
   const last = useRef(children)
@@ -529,7 +559,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const messageBranchGenerationRef = useRef(0)
   const [branchingMessageIndex, setBranchingMessageIndex] = useState<number | null>(null)
   const [messageBranchError, setMessageBranchError] = useState('')
-  const [rollbackConfirmation, setRollbackConfirmation] = useState<{ messageIndex: number; diff: string } | null>(null)
+  const [rollbackConfirmation, setRollbackConfirmation] = useState<TurnRollback | null>(null)
   // Holds the chat the confirmation was opened for, so it never carries over to another chat.
   const [forceStopConfirmFor, setForceStopConfirmFor] = useState('')
   const [forceStopBusy, setForceStopBusy] = useState(false)
@@ -2247,14 +2277,19 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     setRollbackConfirmation({
       messageIndex: latestAssistantMessageIndex + historyStartIndex,
       diff: preview.diff || 'This checkpoint contains repository changes.',
+      diffKeepingCommits: preview.diffKeepingCommits ?? '',
+      commits: preview.commits ?? [],
+      undoBlocked: preview.undoCommitsBlocked ?? '',
+      undoCommits: !preview.undoCommitsBlocked && useAppStore.getState().gitRollbackUndoCommits,
+      reachesTurnStart: preview.reachesTurnStart ?? false,
     })
   }
   const confirmLatestTurnRollback = async () => {
     if (!rollbackConfirmation) return
-    const { messageIndex } = rollbackConfirmation
+    const { messageIndex, commits, undoCommits } = rollbackConfirmation
     setRollbackConfirmation(null)
     setWorkspaceActionBusy(true)
-    const result = await rollbackChatTurn(session.id, messageIndex)
+    const result = await rollbackChatTurn(session.id, messageIndex, commits.length > 0 && undoCommits)
     setWorkspaceActionBusy(false)
     if (!result) {
       setWorkspaceFeedback({ message: 'Rollback failed.', detail: 'Any later or uncommitted work was left untouched.', tone: 'error' })
@@ -4175,9 +4210,11 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
               tone="danger"
               busy={workspaceActionBusy}
               onCancel={() => setRollbackConfirmation(null)}
+              confirmDisabled={rollbackConfirmation !== null && rollbackConfirmation.commits.length > 0 && !rollbackConfirmation.undoCommits && !rollbackConfirmation.diffKeepingCommits}
               onConfirm={() => void confirmLatestTurnRollback()}
             >
-              This returns the isolated workspace to before the selected turn. {rollbackConfirmation?.diff}
+              {rollbackConfirmation && <TurnRollbackDetails rollback={rollbackConfirmation}
+                onUndoCommitsChange={(undoCommits) => setRollbackConfirmation({ ...rollbackConfirmation, undoCommits })} />}
             </ConfirmDialog>
             {!providerSupported && (
               <Notice key={`unsupported:${currentProviderId}`} tone="warning" title="Provider unavailable" dismissLabel="Dismiss unsupported provider warning">

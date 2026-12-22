@@ -246,6 +246,14 @@ export interface GitTurnCheckpointResult {
   diff: string
   checkpointSha: string
   parentSha: string
+  /** Commits made during the turn, newest first, as "<short id> <subject>". */
+  commits?: string[]
+  /** Why those commits cannot be undone; empty when they can. */
+  undoCommitsBlocked?: string
+  /** What rolling back changes when those commits are kept; empty when the turn left nothing else. */
+  diffKeepingCommits?: string
+  /** False when only the changes the turn left uncommitted can be rolled back. */
+  reachesTurnStart?: boolean
 }
 
 export type AcpToolCall = MessageToolCall
@@ -870,6 +878,8 @@ export interface VcsStorageSettings {
   gitAutoWorktree: boolean
   gitSnapshotSvn: boolean
   gitSnapshotPlainFolders: boolean
+  /** Whether Roll back turn starts with "Also undo that commit" ticked. */
+  gitRollbackUndoCommits: boolean
   gitDefaultBaseBranch: string
   gitPullBeforeChat: boolean
   svnUpdateBeforeChat: boolean

@@ -1,4 +1,6 @@
 #include "test_harness.h"
+#include "common/runtime/acp/acp_goal_loop.h"
+#include "common/runtime/acp/acp_session_internal.h"
 
 using namespace uam_test;
 
@@ -144,4 +146,200 @@ UAM_TEST(InternalCommitsAreNotSignedWhenTheUserSignsTheirOwn)
 	UAM_ASSERT(uam::io::WriteTextFile(worktree / "agent.txt", "User edit\n"));
 	UAM_ASSERT(!RunGitForTest(worktree, "commit -am mine"));
 	UAM_ASSERT(!RunGitForTest(worktree, "config --local --get commit.gpgsign"));
+}
+
+namespace
+{
+	/// A chat in its own worktree whose turns run through the same preflight and completion steps as a real one.
+	struct TurnFixture
+	{
+		TempDir temp{"uam-turn-commits"};
+		fs::path repo = temp.root / "repo";
+		uam::AppState app;
+		uam::GitWorktreeService service;
+		fs::path worktree;
+
+		TurnFixture()
+		{
+			fs::create_directories(repo);
+			UAM_ASSERT(RunTestCommand("git init " + ShellQuoteForTest(repo.string())));
+			UAM_ASSERT(RunGitForTest(repo, "config user.email uam@example.test"));
+			UAM_ASSERT(RunGitForTest(repo, "config user.name UAM"));
+			UAM_ASSERT(RunGitForTest(repo, "config core.autocrlf false"));
+			UAM_ASSERT(uam::io::WriteTextFile(repo / "app.txt", "before\n"));
+			UAM_ASSERT(RunGitForTest(repo, "add -A"));
+			UAM_ASSERT(RunGitForTest(repo, "commit -m initial"));
+			app.data_root = temp.root / "data";
+			app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+			ChatFolder folder;
+			folder.id = "folder";
+			folder.directory = repo.string();
+			app.folders.push_back(folder);
+			ChatSession chat = ChatDomainService().CreateNewChat(folder.id, "codex-cli");
+			chat.id = "turn-commits";
+			chat.workspace_directory = repo.string();
+			app.chats.push_back(std::move(chat));
+			UAM_ASSERT(service.CreateForChat(app, app.chats.front()).ok);
+			worktree = app.chats.front().workspace_worktree_directory;
+			auto session = std::make_unique<uam::AcpSessionState>();
+			session->chat_id = app.chats.front().id;
+			session->provider_id = "codex-cli";
+			session->running = true;
+			app.acp_sessions.push_back(std::move(session));
+		}
+
+		ChatSession& Chat() { return *ChatDomainService().FindChatById(app, "turn-commits"); }
+
+		std::string Git(const std::string& args) const
+		{
+			const ProcessExecutionResult result = PlatformServicesFactory::Instance().process_service.ExecuteCommand("git -C " + ShellQuoteForTest(worktree.string()) + " " + args, 120000);
+			UAM_ASSERT(result.ok);
+			return uam::strings::Trim(result.output);
+		}
+
+		void Commit(const std::string& file, const std::string& subject) const
+		{
+			UAM_ASSERT(uam::io::WriteTextFile(worktree / file, subject + "\n"));
+			UAM_ASSERT(RunGitForTest(worktree, "add " + file));
+			UAM_ASSERT(RunGitForTest(worktree, "commit -m " + ShellQuoteForTest(subject)));
+		}
+
+		void Settle()
+		{
+			for (int attempt = 0; attempt < 2000 && !app.turn_checkpoint_tasks.empty(); ++attempt)
+			{
+				(void)uam::acp_detail::PollTurnCheckpointTasks(app, nullptr);
+				std::this_thread::sleep_for(std::chrono::milliseconds(5));
+			}
+			UAM_ASSERT(app.turn_checkpoint_tasks.empty());
+		}
+
+		/// Returns the index of the turn's reply.
+		int Turn(const std::function<void()>& work, const bool finishes = true)
+		{
+			uam::AcpSessionState& session = *app.acp_sessions.front();
+			Chat().messages.push_back(Message{MessageRole::User, "Question " + std::to_string(Chat().messages.size())});
+			session.turn_user_message_index = session.turn_first_user_message_index = static_cast<int>(Chat().messages.size()) - 1;
+			session.processing = true;
+			session.queued_prompt = "Held until the worktree was read.";
+			++session.turn_serial;
+			UAM_ASSERT(uam::acp_detail::ScheduleTurnCheckpointPreflight(app, session, Chat()));
+			Settle();
+			session.queued_prompt.clear();
+			work();
+			Chat().messages.push_back(Message{MessageRole::Assistant, "Reply " + std::to_string(Chat().messages.size())});
+			const int reply = static_cast<int>(Chat().messages.size()) - 1;
+			session.current_assistant_message_index = session.turn_assistant_message_index = reply;
+			uam::acp_detail::CompletePromptTurnAndHandleGoalLoop(app, session, Chat(), "ready", nullptr, finishes);
+			Settle();
+			return reply;
+		}
+	};
+}
+
+UAM_TEST(TurnRollbackNamesTheAgentsCommitsAndUndoesThemOnlyWhenAsked)
+{
+	if (!GitAvailableForTests()) return;
+	TurnFixture fixture;
+	const std::string start = fixture.Git("rev-parse HEAD");
+	std::string committed;
+	const auto commit_and_leave_more = [&](const std::string& file)
+	{
+		fixture.Commit(file + ".txt", "Add " + file);
+		committed = fixture.Git("rev-parse HEAD");
+		UAM_ASSERT(uam::io::WriteTextFile(fixture.worktree / "left.txt", "left\n"));
+	};
+	int reply = fixture.Turn([&] { commit_and_leave_more("made"); });
+	uam::GitTurnCheckpointResult preview = fixture.service.PreviewTurnRollback(fixture.app, fixture.Chat(), reply);
+	UAM_ASSERT(preview.ok && preview.reaches_turn_start);
+	UAM_ASSERT_EQ(preview.parent_sha, start);
+	UAM_ASSERT_EQ(preview.commits.size(), static_cast<std::size_t>(1));
+	UAM_ASSERT(preview.commits[0].ends_with(" Add made"));
+	UAM_ASSERT(preview.undo_commits_blocked.empty());
+	UAM_ASSERT(preview.diff.find("made.txt") != std::string::npos && preview.diff.find("left.txt") != std::string::npos);
+	UAM_ASSERT(preview.diff_keeping_commits.find("made.txt") == std::string::npos && preview.diff_keeping_commits.find("left.txt") != std::string::npos);
+
+	const uam::GitTurnCheckpointResult kept = fixture.service.RollbackTurn(fixture.app, fixture.Chat(), reply);
+	UAM_ASSERT(kept.ok);
+	UAM_ASSERT_EQ(kept.message, std::string("Rolled back this turn's uncommitted changes. 1 commit made during it was kept."));
+	UAM_ASSERT_EQ(fixture.Git("rev-parse HEAD"), committed);
+	UAM_ASSERT(fs::exists(fixture.worktree / "made.txt") && !fs::exists(fixture.worktree / "left.txt"));
+	UAM_ASSERT_EQ(fixture.Chat().messages[reply].workspace_head_sha, committed);
+
+	// A turn that only committed can be rolled back too, but not while its commit is kept.
+	reply = fixture.Turn([&] { fixture.Commit("second.txt", "Add second"); });
+	preview = fixture.service.PreviewTurnRollback(fixture.app, fixture.Chat(), reply);
+	UAM_ASSERT(preview.ok && preview.diff_keeping_commits.empty());
+	UAM_ASSERT_EQ(preview.commits.size(), static_cast<std::size_t>(1));
+	UAM_ASSERT(!fixture.service.RollbackTurn(fixture.app, fixture.Chat(), reply).ok);
+	UAM_ASSERT(fs::exists(fixture.worktree / "second.txt"));
+	const uam::GitTurnCheckpointResult undone = fixture.service.RollbackTurn(fixture.app, fixture.Chat(), reply, true);
+	UAM_ASSERT(undone.ok);
+	UAM_ASSERT_EQ(undone.message, std::string("Rolled the isolated worktree back to before this turn and undid 1 commit made during it."));
+	UAM_ASSERT_EQ(fixture.Git("rev-parse HEAD"), committed);
+	UAM_ASSERT(!fs::exists(fixture.worktree / "second.txt"));
+
+	// Once others can have the commit it stays, whatever was asked.
+	const fs::path remote = fixture.temp.root / "remote.git";
+	UAM_ASSERT(RunTestCommand("git init --bare " + ShellQuoteForTest(remote.string())));
+	UAM_ASSERT(RunGitForTest(fixture.worktree, "remote add origin " + ShellQuoteForTest(remote.string())));
+	reply = fixture.Turn([&]
+	{
+		commit_and_leave_more("shared");
+		UAM_ASSERT(RunGitForTest(fixture.worktree, "push origin HEAD:refs/heads/shared"));
+		UAM_ASSERT(RunGitForTest(fixture.worktree, "fetch origin"));
+	});
+	UAM_ASSERT_EQ(fixture.service.PreviewTurnRollback(fixture.app, fixture.Chat(), reply).undo_commits_blocked, std::string("Already pushed."));
+	UAM_ASSERT(RunGitForTest(fixture.worktree, "update-ref -d refs/remotes/origin/shared"));
+	UAM_ASSERT(RunGitForTest(fixture.worktree, "update-ref refs/remotes/svn/trunk HEAD^"));
+	UAM_ASSERT_EQ(fixture.service.PreviewTurnRollback(fixture.app, fixture.Chat(), reply).undo_commits_blocked, std::string("Already published to SVN."));
+	UAM_ASSERT(!fixture.service.RollbackTurn(fixture.app, fixture.Chat(), reply, true).ok);
+	UAM_ASSERT(fs::exists(fixture.worktree / "left.txt"));
+	UAM_ASSERT(fixture.service.RollbackTurn(fixture.app, fixture.Chat(), reply).ok);
+	UAM_ASSERT_EQ(fixture.Git("rev-parse HEAD"), committed);
+}
+
+UAM_TEST(BranchFromAMessageKeepsTheAgentsOwnCommits)
+{
+	if (!GitAvailableForTests()) return;
+	TurnFixture fixture;
+	// The second turn starts with a file already uncommitted and the third is cancelled, so neither gets a checkpoint.
+	const int first = fixture.Turn([&] { fixture.Commit("first.txt", "Add first"); });
+	UAM_ASSERT(uam::io::WriteTextFile(fixture.worktree / "loose.txt", "loose\n"));
+	const int second = fixture.Turn([&] { fixture.Commit("second.txt", "Add second"); });
+	UAM_ASSERT(fixture.Chat().messages[second].checkpoint_sha.empty());
+	const int third = fixture.Turn([&] { fixture.Commit("third.txt", "Add third"); }, false);
+	fixture.Turn([] {});
+	UAM_ASSERT(ChatRepository::SaveChat(fixture.app.data_root, fixture.Chat()));
+	const std::optional<ChatSession> saved = ChatRepository::LoadLocalChat(fixture.app.data_root, "turn-commits", true);
+	UAM_ASSERT(saved.has_value());
+	UAM_ASSERT_EQ(saved->messages[second].workspace_head_sha, fixture.Chat().messages[second].workspace_head_sha);
+	UAM_ASSERT_EQ(saved->messages[second - 1].workspace_head_sha, fixture.Chat().messages[first].workspace_head_sha);
+
+	const auto branch_files = [&](const int message_index)
+	{
+		UAM_ASSERT(ChatDomainService().CreateBranchFromMessage(fixture.app, "turn-commits", message_index));
+		const fs::path folder = ChatDomainService().SelectedChat(fixture.app)->workspace_worktree_directory;
+		std::string files;
+		for (const char* name : {"first", "second", "third"}) files += fs::exists(folder / (std::string(name) + ".txt")) ? '1' : '0';
+		return files;
+	};
+	const std::string unrecorded = "UAM has no record of the exact commit";
+	UAM_ASSERT_EQ(branch_files(0), std::string("000"));
+	UAM_ASSERT_EQ(branch_files(first + 1), std::string("100"));
+	UAM_ASSERT_EQ(branch_files(second + 1), std::string("110"));
+	UAM_ASSERT_EQ(branch_files(third + 1), std::string("111"));
+	UAM_ASSERT(fixture.app.status_line.find(unrecorded) == std::string::npos);
+
+	// Without a record the branch starts from the last one before it, and says so.
+	for (const int index : {second, second + 1, third + 1}) fixture.Chat().messages[index].workspace_head_sha.clear();
+	UAM_ASSERT(ChatRepository::SaveChat(fixture.app.data_root, fixture.Chat()));
+	UAM_ASSERT_EQ(branch_files(second + 1), std::string("100"));
+	UAM_ASSERT(fixture.app.status_line.find(unrecorded) != std::string::npos);
+
+	// A recorded commit that Git has since removed does not stop the branch.
+	fixture.Chat().messages[second].workspace_head_sha = std::string(40, 'd');
+	UAM_ASSERT(ChatRepository::SaveChat(fixture.app.data_root, fixture.Chat()));
+	UAM_ASSERT_EQ(branch_files(second + 1), std::string("100"));
+	UAM_ASSERT(fixture.app.status_line.find(unrecorded) != std::string::npos);
 }

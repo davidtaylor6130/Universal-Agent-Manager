@@ -10508,9 +10508,54 @@ describe('ChatView', () => {
       await Promise.resolve()
       await Promise.resolve()
     })
-    expect(rollbackChatTurn).toHaveBeenCalledWith('chat-1', 1)
+    expect(rollbackChatTurn).toHaveBeenCalledWith('chat-1', 1, false)
     expect(appNotices).toContain('Rolled the isolated worktree back to before this turn.')
 
+    act(() => root.unmount())
+    host.remove()
+  })
+
+  it.each([
+    { title: 'undoes the commit by default', preferred: true, blocked: '', left: ' app.txt | 2 +-', ticked: true, undo: true },
+    { title: 'keeps the commit when that is preferred', preferred: false, blocked: '', left: ' app.txt | 2 +-', ticked: false, undo: false },
+    { title: 'keeps a pushed commit', preferred: true, blocked: 'Already pushed.', left: ' app.txt | 2 +-', ticked: false, undo: false },
+    { title: 'has nothing to do when a kept commit is all the turn left', preferred: true, blocked: 'Already published to SVN.', left: '', ticked: false, undo: null },
+  ])('names a commit made during the turn: $title', async ({ preferred, blocked, left, ticked, undo }) => {
+    const answer = { message: 'Rolled back.', diff: ' app.txt | 2 +-\n made.txt | 1 +', diffKeepingCommits: left, commits: ['1234567 Add made'], undoCommitsBlocked: blocked, reachesTurnStart: true, checkpointSha: 'a'.repeat(40), parentSha: 'b'.repeat(40) }
+    const rollbackChatTurn = vi.fn(() => Promise.resolve(answer))
+    useAppStore.setState((state) => ({
+      gitRollbackUndoCommits: preferred,
+      previewChatTurnRollback: vi.fn(() => Promise.resolve(answer)),
+      rollbackChatTurn,
+      sessions: state.sessions.map((session) => ({ ...session, workspaceSourceDirectory: '/tmp/project', workspaceIsolationKind: 'gitWorktree' })),
+      messages: { ...state.messages, 'chat-1': state.messages['chat-1'].map((message) => message.role === 'assistant' ? { ...message, checkpointSha: 'a'.repeat(40) } : message) },
+      acpBindingBySessionId: { ...state.acpBindingBySessionId, 'chat-1': { ...state.acpBindingBySessionId['chat-1'], running: false, lifecycleState: 'ready', processing: false, pendingPermission: null, pendingUserInput: null, queuedPrompts: [], turnEvents: [] } },
+    }))
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
+    await act(async () => { Array.from(host.querySelectorAll('button')).find((button) => button.textContent === 'Roll back turn')?.click(); await Promise.resolve(); await Promise.resolve() })
+
+    const dialog = document.body.querySelector('[role="alertdialog"]')!
+    const box = dialog.querySelector<HTMLInputElement>('input[type="checkbox"]')!
+    const confirm = Array.from(dialog.querySelectorAll('button')).find((button) => button.textContent === 'Roll back turn')!
+    expect(dialog.textContent).toContain('The agent made a commit during this turn:1234567 Add made')
+    expect(box.closest('label')?.textContent).toBe('Also undo that commit')
+    expect(box.checked).toBe(ticked)
+    expect(box.disabled).toBe(blocked !== '')
+    if (blocked) expect(dialog.textContent).toContain(blocked)
+    expect(dialog.textContent?.includes('to before this turn')).toBe(ticked)
+    expect(dialog.textContent?.includes('made.txt')).toBe(ticked)
+    expect(confirm.disabled).toBe(undo === null)
+    if (!blocked) {
+      act(() => box.click())
+      expect(dialog.textContent?.includes('to before this turn')).toBe(!ticked)
+      act(() => box.click())
+    }
+    await act(async () => { confirm.click(); await Promise.resolve(); await Promise.resolve() })
+    if (undo === null) expect(rollbackChatTurn).not.toHaveBeenCalled()
+    else expect(rollbackChatTurn).toHaveBeenCalledWith('chat-1', 1, undo)
     act(() => root.unmount())
     host.remove()
   })

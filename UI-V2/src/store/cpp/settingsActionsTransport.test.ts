@@ -14,14 +14,14 @@ describe('native settings data actions', () => {
   })
 
   it('preserves independent snapshot booleans and rejects nonboolean values', () => {
-    expect(sanitizeVcsStorageSettings({ gitSnapshotSvn: false, gitSnapshotPlainFolders: true })).toEqual({ gitSnapshotSvn: false, gitSnapshotPlainFolders: true })
+    expect(sanitizeVcsStorageSettings({ gitSnapshotSvn: false, gitSnapshotPlainFolders: true, gitRollbackUndoCommits: false })).toEqual({ gitSnapshotSvn: false, gitSnapshotPlainFolders: true, gitRollbackUndoCommits: false })
     expect(sanitizeVcsStorageSettings({ gitSnapshotSvn: 'false', gitSnapshotPlainFolders: 0 })).toEqual({})
   })
 
   it('hydrates snapshot policy without resetting omitted values and sends explicit false atomically', async () => {
     useAppStore.setState({ gitSnapshotSvn: false, gitSnapshotPlainFolders: true })
-    useAppStore.getState().loadFromCef(sanitizeCppAppState({ folders: [], chats: [], providers: [], settings: { gitSnapshotPlainFolders: false } })!)
-    expect(useAppStore.getState()).toMatchObject({ gitSnapshotSvn: false, gitSnapshotPlainFolders: false })
+    useAppStore.getState().loadFromCef(sanitizeCppAppState({ folders: [], chats: [], providers: [], settings: { gitSnapshotPlainFolders: false, gitRollbackUndoCommits: false } })!)
+    expect(useAppStore.getState()).toMatchObject({ gitSnapshotSvn: false, gitSnapshotPlainFolders: false, gitRollbackUndoCommits: false })
     const requests: Array<{ action: string; payload: unknown }> = []
     window.cefQuery = ({ request, onSuccess }) => { requests.push(JSON.parse(request)); onSuccess('{}') }
     await expect(useAppStore.getState().setVcsSettings({ gitEnabled: true, svnEnabled: true, gitSnapshotSvn: true, gitSnapshotPlainFolders: false })).resolves.toBe(true)
