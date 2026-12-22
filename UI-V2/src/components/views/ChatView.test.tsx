@@ -8373,10 +8373,8 @@ describe('ChatView', () => {
 
     show('strict')
     expect(chip().textContent).toBe('Memory On · Strict')
-    const textarea = host.querySelector('textarea') as HTMLTextAreaElement
     await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(textarea, '/memory de')
-      textarea.dispatchEvent(new Event('input', { bubbles: true }))
+      setInputValue(composerInput(host), '/memory de')
       await Promise.resolve()
     })
     expect(document.body.textContent).toContain('Current: Strict · Follow the parent chat, or the default setting.')
