@@ -1150,7 +1150,7 @@ export function VcsCommitPanel() {
         {merge?.mode === 'abort' ? (
           <span className="block">{merge.vcsType === 'svn'
             ? 'Puts every tracked file back as it was before the merge: conflict resolutions and other edits made to them since are lost, and files the merge added are removed. Files you made yourself are kept.'
-            : 'Puts tracked files back as they were before the merge and leaves files Git does not track alone. Staged conflict resolutions are lost; Git keeps edits that were never staged, and UAM lists them afterwards.'}</span>
+            : 'Puts tracked files back as they were before the merge and leaves files Git does not track alone. Staged changes and edits in files still in conflict are lost; Git keeps other edits that were never staged, and UAM lists them afterwards.'}</span>
         ) : merge?.mode === 'commit' ? (
           <>
             <span className="block">Commits the whole working copy to the SVN server as one revision, recording the merge. This changes the repository for everyone.</span>

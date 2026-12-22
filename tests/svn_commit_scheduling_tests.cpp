@@ -676,7 +676,9 @@ UAM_TEST(SvnSnapshotReadsAndUpdatesSourceWorkingCopyAndPortsBackAsPatchUnderMerg
 	UAM_ASSERT_EQ(svn.ChangedPaths(), (std::set<std::string>{"app.txt"}));
 }
 
-UAM_TEST(SvnMirrorChatPortsBackToItsWorkingCopy)
+namespace
+{
+void PortMirrorChatBack(const bool own_branch)
 {
 	RealSvnCheckout svn;
 	if (!svn.ready || !GitAvailableForTests()) return;
@@ -716,6 +718,14 @@ UAM_TEST(SvnMirrorChatPortsBackToItsWorkingCopy)
 	if (!pulled.ok) throw TestFailure(pulled.error);
 	UAM_ASSERT(RunGitForTest(worktree, "-c user.email=fixture@example.test -c user.name=Fixture rebase"));
 	UAM_ASSERT_EQ(ReadFile(worktree / "plain.txt"), std::string("theirs\n"));
+	if (own_branch)
+	{
+		// The chat carries on in another branch that tracks its first one, named as the mirror's own empty branch.
+		const std::string head = uam::strings::Trim(ReadFile(repository / ".git" / "HEAD"));
+		const std::string name = head.substr(head.rfind('/') + 1);
+		UAM_ASSERT(!name.empty());
+		UAM_ASSERT(RunGitForTest(worktree, "switch -c " + name + " --track " + isolated.workspace_branch_name));
+	}
 	UAM_ASSERT(uam::io::WriteTextFile(worktree / "new.txt", "chat file\n"));
 
 	// An edit in the working copy to a file the chat also changed is refused and stays as it was.
@@ -730,10 +740,19 @@ UAM_TEST(SvnMirrorChatPortsBackToItsWorkingCopy)
 	UAM_ASSERT_EQ(ReadFile(svn.workspace / "app.txt"), std::string("$Id$\nfirst\nchat line\n"));
 	UAM_ASSERT(!fs::exists(svn.workspace / "old@2.txt"));
 	UAM_ASSERT_EQ(ReadFile(svn.workspace / "new.txt"), std::string("chat file\n"));
-	// The other person's revision still comes from SVN, not from the port.
-	UAM_ASSERT_EQ(ReadFile(svn.workspace / "plain.txt"), std::string("plain\n"));
-	UAM_ASSERT_EQ(svn.ChangedPaths(), (std::set<std::string>{"app.txt", "old@2.txt", "new.txt"}));
 	UAM_ASSERT(isolated.workspace_worktree_directory.empty() && !fs::exists(worktree));
+	std::set<std::string> changed{"app.txt", "old@2.txt", "new.txt"};
+	// The other person's revision still comes from SVN, not from the port. Only a branch that tracks SVN shows which that is.
+	if (own_branch) changed.insert("plain.txt");
+	UAM_ASSERT_EQ(ReadFile(svn.workspace / "plain.txt"), own_branch ? std::string("theirs\n") : std::string("plain\n"));
+	UAM_ASSERT_EQ(svn.ChangedPaths(), changed);
+}
+}
+
+UAM_TEST(SvnMirrorChatPortsBackToItsWorkingCopy)
+{
+	PortMirrorChatBack(false);
+	PortMirrorChatBack(true);
 }
 #endif
 
