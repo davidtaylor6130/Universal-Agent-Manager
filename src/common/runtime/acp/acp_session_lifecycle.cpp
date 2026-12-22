@@ -1980,7 +1980,7 @@ static bool SavedImageRetryLaunchAllowed(const AppState& app, const AcpSessionSt
 }
 
 bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession& chat, std::string* error_out, const SavedImageRetryPermission* starting_saved_retry,
-    bool defer_until_saved)
+    bool defer_until_saved, bool relaunching_review)
 {
 	if (const char* refusal = chat.AutomationLaunchRefusal())
 	{
@@ -2534,6 +2534,12 @@ bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession
 		session.goal_review_user_prompt = goal_review_user_prompt;
 		session.goal_review_assistant_text = goal_review_assistant_text;
 		session.goal_review_decision = goal_review_decision;
+	}
+	else if (relaunching_review)
+	{
+		// The resume identity, approval mode and tool access below depend on both.
+		session.goal_internal_session = goal_internal_session;
+		session.goal_review_turn = goal_review_turn;
 	}
 	session.chat_id = chat.id;
 	session.provider_usage.context_usage = {};

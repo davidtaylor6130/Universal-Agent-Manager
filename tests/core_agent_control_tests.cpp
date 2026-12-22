@@ -231,7 +231,7 @@ UAM_TEST(OpenCodePermissionFeedbackDoesNotWaitForInteractionTimestampStorage)
 	});
 	UAM_ASSERT(locked.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
 	const std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
-	const bool handled = uam::ProcessAcpLineForTests(app, session, app.chats.front(), R"({"jsonrpc":"2.0","id":51,"method":"session/request_permission","params":{"toolCall":{"toolCallId":"private-read","title":"Read controlled fixture","kind":"read","status":"pending","rawInput":{"command":"cat private-fixture.txt"}},"options":[{"optionId":"once","name":"Allow once","kind":"allow_once"},{"optionId":"reject","name":"Reject","kind":"reject_once"}]}})");
+	const bool handled = uam::ProcessAcpLineForTests(app, session, app.chats.front(), R"({"jsonrpc":"2.0","id":51,"method":"session/request_permission","params":{"toolCall":{"toolCallId":"private-read","title":"Read controlled fixture","kind":"read","status":"pending","rawInput":{"filePath":"private-fixture.txt"}},"options":[{"optionId":"once","name":"Allow once","kind":"allow_once"},{"optionId":"reject","name":"Reject","kind":"reject_once"}]}})");
 	const std::chrono::steady_clock::duration elapsed = std::chrono::steady_clock::now() - started;
 	publication.join();
 	UAM_ASSERT(handled);
@@ -300,7 +300,7 @@ UAM_TEST(OpenCodePermissionReviewUsesIsolatedVerdictsAndPersistsOwnedResults)
 		nlohmann::json frame = {{"jsonrpc", "2.0"}, {"id", 88}, {"method", "session/request_permission"},
 		    {"params", {{"toolCall", {{"toolCallId", "reviewed-tool"}, {"title", scenario == "doom" ? "doom_loop" : "Read controlled fixture"},
 		    {"kind", "read"}, {"status", "pending"}, {"rawInput", scenario == "sensitive" ?
-		    nlohmann::json{{"password", "fixture-private"}} : nlohmann::json{{"command", "cat private-fixture.txt"}}}}},
+		    nlohmann::json{{"password", "fixture-private"}} : nlohmann::json{{"filePath", "private-fixture.txt"}}}}},
 		    {"options", nlohmann::json::array({{{"optionId", "once"}, {"name", "Allow once"}, {"kind", "allow_once"}},
 		    {{"optionId", "always"}, {"name", "Allow always"}, {"kind", "allow_always"}},
 		    {{"optionId", "reject"}, {"name", "Reject"}, {"kind", "reject_once"}}})}}}};

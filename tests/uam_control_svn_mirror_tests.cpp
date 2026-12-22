@@ -442,6 +442,38 @@ UAM_TEST(UamSvnPublishCancelledByItsProviderIsRecordedWithoutAReply)
 	UAM_ASSERT(f.Capability().svn_publish_preview.is_null());
 }
 
+UAM_TEST(UamSvnPublishStopsWhenItsToolConnectionIsReplaced)
+{
+	if (!SvnMirrorToolsCanRun()) return;
+	SvnMirrorToolFixture f;
+	f.Commit("one.txt", "Add one");
+	f.Commit("two.txt", "Add two");
+	UAM_ASSERT(f.Call("connect", "_mcp_initialized", {{"connectionId", "connection-a"}}).value("ok", false));
+	f.StartHeldPublish("publish-1");
+	UAM_ASSERT(f.Call("reconnect", "_mcp_initialized", {{"connectionId", "connection-b"}}).value("ok", false));
+	f.ReleaseCommit();
+	f.DrainBackgroundWork();
+	f.RequireStoppedAfterTheFirst("publish-1");
+}
+
+UAM_TEST(UamSvnPublishStopsWhenItsTurnEnds)
+{
+	if (!SvnMirrorToolsCanRun()) return;
+	SvnMirrorToolFixture f;
+	f.Commit("one.txt", "Add one");
+	f.Commit("two.txt", "Add two");
+	auto& session = *f.app.acp_sessions.front();
+	session.processing = true;
+	session.turn_serial = 1;
+	f.StartHeldPublish("publish-1");
+	// The provider gave up on the call without cancelling it and finished its turn.
+	session.processing = false;
+	(void)uam::UamControlService::ProcessPendingRequests(f.app);
+	f.ReleaseCommit();
+	UAM_ASSERT(!f.AwaitReply("publish-1").value("ok", true));
+	f.RequireStoppedAfterTheFirst("publish-1");
+}
+
 UAM_TEST(UamSvnPublishStoppedDuringItsLastCommitReportsSuccess)
 {
 	if (!SvnMirrorToolsCanRun()) return;

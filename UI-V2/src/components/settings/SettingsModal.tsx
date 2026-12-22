@@ -2145,7 +2145,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
                     permissionReviewerProviderId,
                     'AI permission reviewer provider',
                     [
-                      { id: '', label: 'Not configured', detail: 'AI review always falls back to you.' },
+                      { id: '', label: 'Same as chat', detail: 'Uses the small model of each chat’s provider; asks you when it cannot review.' },
                       ...providers.filter((provider) => providerSupportsTextWorkers(provider.id)).map((provider) => ({ id: provider.id, label: providerDisplayName(provider, provider.id), detail: provider.name ?? provider.id })),
                     ],
                     (providerId) => void setMemorySettings({ permissionReviewerProviderId: providerId, permissionReviewerModelId: '' }),

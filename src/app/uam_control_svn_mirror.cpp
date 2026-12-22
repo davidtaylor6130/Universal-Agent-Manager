@@ -174,7 +174,7 @@ namespace uam::uam_control_svn_mirror
 			if (method == "svn_pull")
 			{
 				const SvnGitMirrorResult pulled = PullSvnGitMirrorChat(scope, target.repository, target.branch, run);
-				LogOutcome("pull", chat.id, pulled, std::to_string(pulled.imported.size()) + " revisions imported");
+				LogOutcome("pull", chat.id, pulled, pulled.ok ? std::to_string(pulled.imported.size()) + " revisions imported" : "revisions already read are kept for the next pull");
 				if (pulled.stopped) return {.error = "Pulling from SVN was stopped. SVN and this chat's branch are unchanged; the next pull continues."};
 				if (!pulled.ok) return Failed(pulled, "Pulling from SVN failed.");
 				nlohmann::json reply{{"imported", pulled.imported}, {"revision", pulled.revision}, {"upstream", "svn/" + pulled.svn_path},

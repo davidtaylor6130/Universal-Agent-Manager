@@ -1556,6 +1556,7 @@ namespace uam
 			session.turn_serial = std::max(1, chat.remote_turn_serial);
 			session.goal_turn_kind = chat.goal_iteration_turn_kind;
 			session.goal_review_turn = chat.goal_iteration_turn_kind == acp_detail::kGoalTurnKindReview;
+			session.goal_internal_session = session.goal_review_turn;
 			session.goal_review_scheduled = session.goal_review_turn;
 			session.goal_review_goal_id = chat.goal_iteration_goal_id;
 			session.goal_review_repair_attempts = chat.goal_iteration_repair_attempts;
@@ -9119,7 +9120,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 				}
 
 				std::string restart_error;
-				if (!remote_startup_rejected && undelivered_prompt && session.crash_restart_attempts < 1 && StartAcpProcessForChat(app, session, chat, &restart_error))
+				if (!remote_startup_rejected && undelivered_prompt && session.crash_restart_attempts < 1 && StartAcpProcessForChat(app, session, chat, &restart_error, nullptr, false, goal_review_turn))
 				{
 					session.crash_restart_attempts = 1;
 					session.queued_prompt = pending_prompt;
@@ -9193,6 +9194,12 @@ For desktop observation and input, use only the provider's built-in controller; 
 								acp_detail::SaveChatQuietly(app, *owner);
 							}
 						}
+					}
+					// A review that could not be relaunched is over; no later prompt inherits its private context.
+					if (goal_review_turn && undelivered_prompt && !session.processing)
+					{
+						session.goal_internal_session = false;
+						ClearGoalReviewState(session);
 					}
 				}
 				changed = true;
