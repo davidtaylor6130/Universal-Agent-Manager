@@ -693,6 +693,123 @@ namespace
 		std::cout << "PASS: MirrorRemovesGitLocksAnEndedProcessLeft\n";
 	}
 
+	/// SVN's own content of every file of `path` at `revision`, compared with the mirror's commit.
+	void CheckExactFiles(Fixture& f, const uam::SvnGitMirrorResult& mirror, const std::string& commit, const std::string& path, long long revision, const std::string& what)
+	{
+		const std::string at = "@" + std::to_string(revision);
+		std::set<std::string> files;
+		for (const auto& line : Lines(f.Svn({"list", "-R", "--", f.url + "/" + path + at})))
+			if (!line.ends_with('/')) files.insert(line);
+		Check(TreeFiles(f, mirror, commit) == files, what + ": the same files");
+		for (const auto& file : files)
+			if (file != "id.txt") Check(f.MirrorGit(mirror, {"show", commit + ":" + file}) == f.Svn({"cat", "--", f.url + "/" + path + "/" + file + at}), what + ": " + file);
+	}
+
+	/// A second workspace on `branches/<name>`, copied from trunk, with a file of its own and without trunk's src folder.
+	fs::path BranchWorkspace(Fixture& f, const std::string& name)
+	{
+		const fs::path work = f.root / ("work " + name);
+		f.Svn({"copy", "-m", "Make the branch", f.url + "/trunk", f.url + "/branches/" + name});
+		f.Svn({"checkout", f.url + "/branches/" + name, work.string()});
+		WriteAll(work / "only-here.txt", "from the first branch\n");
+		WriteAll(work / "README.txt", "the first branch\n");
+		f.Svn({"add", "--", "only-here.txt@"}, work);
+		f.Svn({"rm", "--", "src@"}, work);
+		f.Svn({"commit", "-m", "Work on the branch", "--", ".@"}, work);
+		f.Svn({"update", "--", ".@"}, work);
+		return work;
+	}
+
+	void MirrorPullFollowsAPathThatWasMadeAgain()
+	{
+		const std::string branch = "branches/b";
+		// How SVN people start a branch over: in one commit, in two, or in two with work on trunk in between.
+		for (const std::string& form : {std::string("one commit"), std::string("two commits"), std::string("trunk in between"), std::string("an unrelated folder")})
+		{
+			Fixture f;
+			const fs::path work = BranchWorkspace(f, "b"); // r3, r4
+			const uam::SvnGitMirrorScope scope{f.data, work, f.config};
+			const auto mirror = uam::OpenSvnGitMirror(scope, f.runner);
+			Check(mirror.ok && mirror.revision == 4, "attach the branch: " + mirror.error);
+			std::vector<long long> expected;
+			f.BobCommit([&]() { WriteAll(f.other / "README.txt", "trunk moves on\n"); }, "Trunk"); // r5
+			if (form == "one commit")
+			{
+				// Replaces the branch in a working copy of the folder above it.
+				const fs::path above = f.root / "branches wc";
+				f.Svn({"checkout", f.url + "/branches", above.string()});
+				f.Svn({"rm", "--", "b@"}, above);
+				f.Svn({"copy", "--", f.url + "/trunk@5", "b"}, above);
+				f.Svn({"commit", "-m", "Start over", "--", ".@"}, above); // r6
+				expected = {6};
+			}
+			else
+			{
+				f.Svn({"rm", "-m", "Remove the branch", f.url + "/" + branch}); // r6
+				if (form == "trunk in between") f.BobCommit([&]() { WriteAll(f.other / "src" / "main.c", "int main() { return 7; }\n"); }, "Trunk again"); // r7
+				if (form == "an unrelated folder") f.Svn({"mkdir", "-m", "A new folder", f.url + "/" + branch}); // r7
+				else f.Svn({"copy", "-m", "Start over", f.url + "/trunk", f.url + "/" + branch}); // r7 or r8
+				expected = {f.Youngest()};
+			}
+			const fs::path again = f.root / "again";
+			f.Svn({"checkout", f.url + "/" + branch, again.string()});
+			WriteAll(again / "after.txt", "after\n");
+			f.Svn({"add", "--", "after.txt@"}, again);
+			f.Svn({"commit", "-m", "After", "--", ".@"}, again);
+			expected.push_back(f.Youngest());
+			const auto pulled = uam::PullSvnGitMirror(scope, f.runner);
+			Check(pulled.ok && pulled.imported == expected, form + ": the pull brings in the new branch: " + pulled.error + " [" + pulled.diagnostic + "]");
+			CheckExactFiles(f, pulled, pulled.upstream_ref + "~1", branch, expected.front(), form + ", when it was made again");
+			CheckExactFiles(f, pulled, pulled.upstream_ref, branch, expected.back(), form + ", afterwards");
+		}
+		// Renamed away and back, with a commit in between on the other name.
+		Fixture f;
+		const fs::path work = BranchWorkspace(f, "b"); // r3, r4
+		const uam::SvnGitMirrorScope scope{f.data, work, f.config};
+		Check(uam::OpenSvnGitMirror(scope, f.runner).ok, "attach the branch");
+		f.Svn({"move", "-m", "Away", f.url + "/" + branch, f.url + "/branches/other"}); // r5
+		const fs::path other = f.root / "other name";
+		f.Svn({"checkout", f.url + "/branches/other", other.string()});
+		WriteAll(other / "only-here.txt", "changed under the other name\n");
+		f.Svn({"commit", "-m", "Under the other name", "--", ".@"}, other); // r6
+		f.Svn({"move", "-m", "Back", f.url + "/branches/other", f.url + "/" + branch}); // r7
+		const auto pulled = uam::PullSvnGitMirror(scope, f.runner);
+		Check(pulled.ok && pulled.imported == std::vector<long long>{7}, "renamed away and back: " + pulled.error + " [" + pulled.diagnostic + "]");
+		CheckExactFiles(f, pulled, pulled.upstream_ref, branch, 7, "renamed away and back");
+		std::cout << "PASS: MirrorPullFollowsAPathThatWasMadeAgain\n";
+	}
+
+	void MirrorCorrectsFilesOfAPathThatWasMadeAgain()
+	{
+		Fixture f;
+		const fs::path work = BranchWorkspace(f, "b"); // r3, r4
+		const uam::SvnGitMirrorScope scope{f.data, work, f.config};
+		const auto mirror = uam::OpenSvnGitMirror(scope, f.runner);
+		f.Svn({"rm", "-m", "Remove the branch", f.url + "/branches/b"}); // r5
+		f.Svn({"copy", "-m", "Start over", f.url + "/trunk", f.url + "/branches/b"}); // r6
+		auto pulled = uam::PullSvnGitMirror(scope, f.runner);
+		Check(pulled.ok && pulled.imported == std::vector<long long>{6}, "pull: " + pulled.error);
+		// As an earlier UAM left it: r6 recorded with the deleted branch's files, and no note that the path was checked.
+		const fs::path home = pulled.git_dir.parent_path();
+		const std::string right = Trimmed(f.MirrorGit(pulled, {"rev-parse", pulled.upstream_ref}));
+		const std::string wrong = Trimmed(f.MirrorGit(pulled, {"commit-tree", mirror.start_commit + "^{tree}", "-p", mirror.start_commit, "-m", "r6 with old files"}));
+		std::string records = ReadAll(home / "revmap.jsonl");
+		records.replace(records.rfind(right), right.size(), wrong);
+		WriteAll(home / "revmap.jsonl", records);
+		f.MirrorGit(pulled, {"update-ref", pulled.upstream_ref, wrong});
+		auto state = nlohmann::json::parse(ReadAll(home / "state.json"));
+		state["paths"]["branches/b"].erase("remade_checked");
+		WriteAll(home / "state.json", state.dump());
+		pulled = uam::PullSvnGitMirror(scope, f.runner);
+		Check(pulled.ok && pulled.imported == std::vector<long long>{6}, "the next pull reports the corrected revision: " + pulled.error + " [" + pulled.diagnostic + "]");
+		CheckExactFiles(f, pulled, pulled.upstream_ref, "branches/b", 6, "corrected");
+		Check(Trimmed(f.MirrorGit(pulled, {"rev-parse", pulled.upstream_ref + "~1"})) == wrong, "on top of what the mirror held, so no chat loses its base");
+		const std::size_t lines = f.RevisionMapLines(pulled);
+		pulled = uam::PullSvnGitMirror(scope, f.runner);
+		Check(pulled.ok && pulled.imported.empty() && f.RevisionMapLines(pulled) == lines, "and only once");
+		std::cout << "PASS: MirrorCorrectsFilesOfAPathThatWasMadeAgain\n";
+	}
+
 	void MirrorAttachResumesAnInterruptedCheckout()
 	{
 		Fixture f;
@@ -1066,6 +1183,36 @@ namespace
 		Check(pulled.ok && pulled.imported == std::vector<long long>{3} && !fs::exists(journal) && !fs::exists(bridge / bad), "the next pull replaces the bridge and goes on: " + pulled.error + " [" + pulled.diagnostic + "]");
 		Check(TreeFiles(f, pulled, pulled.upstream_ref) == SvnFiles(f, 3) && Show(f, pulled, pulled.upstream_ref + ":id.txt") == "$Id$\n", "with SVN's own content");
 		std::cout << "PASS: MirrorReplacesABridgeSvnCannotRead\n";
+	}
+
+	void RecoveryFindsACommitBeforeARenameAwayAndBack()
+	{
+		Fixture f;
+		const auto mirror = Open(f);
+		const fs::path chat = f.ChatWorktree(mirror, "chat/renamed");
+		ChatCommit(f, chat, {{"new.txt", "new\n"}}, "New file");
+		// The commit reaches SVN (r3) but the reply is lost, and SVN stays away while UAM asks what happened.
+		bool lost = false;
+		f.intercept = [&](const uam::SvnGitMirrorCommand& command) -> std::optional<std::pair<bool, std::string>>
+		{
+			if (command.git) return std::nullopt;
+			if (lost) return std::pair<bool, std::string>{false, "svn: E170013: Unable to connect to a repository"};
+			if (command.args.front() != "commit") return std::nullopt;
+			std::vector<std::string> argv{"svn"};
+			argv.insert(argv.end(), command.args.begin(), command.args.end());
+			Check(Execute(argv, command.directory, SvnEnv()).ok, "the real commit");
+			lost = true;
+			return std::pair<bool, std::string>{false, "svn: E170013: Connection reset"};
+		};
+		Check(!Publish(f, "chat/renamed").ok && f.Youngest() == 3, "the publish cannot be confirmed");
+		f.intercept = nullptr;
+		f.Svn({"move", "-m", "Away", f.url + "/trunk", f.url + "/elsewhere"}, {}, "bob"); // r4
+		f.Svn({"move", "-m", "Back", f.url + "/elsewhere", f.url + "/trunk"}, {}, "bob"); // r5
+		const auto again = Publish(f, "chat/renamed");
+		Check(!again.ok && again.error.find("pull trunk") != std::string::npos && f.Youngest() == 5, "the commit is not published a second time: " + again.error);
+		const auto pulled = uam::PullSvnGitMirror(f.Scope(), f.runner);
+		Check(pulled.ok && pulled.imported == std::vector<long long>{5} && Show(f, pulled, pulled.upstream_ref + ":new.txt") == "new\n", "a pull brings it in: " + pulled.error);
+		std::cout << "PASS: RecoveryFindsACommitBeforeARenameAwayAndBack\n";
 	}
 
 	void PublishFallsBackWhenAHookRefusesRevisionProperties()
@@ -1507,6 +1654,9 @@ int main(int argc, char** argv)
 		    {"MirrorRecordsSurviveATornLineAndALostState", MirrorRecordsSurviveATornLineAndALostState},
 		    {"MirrorWaitsForAnotherInstance", MirrorWaitsForAnotherInstance},
 		    {"MirrorRemovesGitLocksAnEndedProcessLeft", MirrorRemovesGitLocksAnEndedProcessLeft},
+		    {"MirrorPullFollowsAPathThatWasMadeAgain", MirrorPullFollowsAPathThatWasMadeAgain},
+		    {"MirrorCorrectsFilesOfAPathThatWasMadeAgain", MirrorCorrectsFilesOfAPathThatWasMadeAgain},
+		    {"RecoveryFindsACommitBeforeARenameAwayAndBack", RecoveryFindsACommitBeforeARenameAwayAndBack},
 		    {"MirrorAttachResumesAnInterruptedCheckout", MirrorAttachResumesAnInterruptedCheckout},
 		    {"PublishOneRevisionPerCommitInOrder", PublishOneRevisionPerCommitInOrder},
 		    {"PublishStopsWhenSvnAhead", PublishStopsWhenSvnAhead},

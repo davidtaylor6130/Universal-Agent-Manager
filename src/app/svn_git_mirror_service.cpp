@@ -1163,12 +1163,16 @@ namespace uam
 				return head;
 			}
 
-			/// Revisions in `first..last` that changed the path, oldest first.
-			std::vector<long long> RevisionsOnPath(const std::string& svn_path, long long first, long long last)
+			/// Revisions in `first..last` that changed the path, oldest first, from the copy that made it when it was deleted
+			/// and made again in that range: SVN's log would otherwise go on with the revisions of whatever was copied. With
+			/// `follow_copies` it does, which finds a commit made before the path was renamed away and back.
+			std::vector<long long> RevisionsOnPath(const std::string& svn_path, long long first, long long last, bool follow_copies = false)
 			{
 				std::vector<long long> revisions;
 				if (first > last) return revisions;
-				const std::string xml = SvnOrThrow(m_home, {"log", "-q", "--xml", "-r", std::to_string(first) + ":" + std::to_string(last), "--", Peg(Url(svn_path)) + std::to_string(last)});
+				std::vector<std::string> args{"log", "-q", "--xml", "-r", std::to_string(first) + ":" + std::to_string(last), "--", Peg(Url(svn_path)) + std::to_string(last)};
+				if (!follow_copies) args.insert(args.begin() + 1, "--stop-on-copy");
+				const std::string xml = SvnOrThrow(m_home, std::move(args));
 				for (const auto& entry : XmlElements(xml, "logentry"))
 				{
 					long long revision = 0;
@@ -1198,17 +1202,56 @@ namespace uam
 			}
 
 			/// After an operation stopped while moving the bridge: clean up, return it to the last mapped revision and
-			/// restage its index in full from SVN's record.
-			void SettleBridge(const std::string& svn_path)
+			/// restage its index in full from SVN's record. Returns the revision CorrectRemadePath corrected, if any.
+			std::optional<long long> SettleBridge(const std::string& svn_path)
 			{
 				std::error_code error;
-				if (!fs::exists(MovingMarker(svn_path), error)) return;
 				const auto entries = PathEntries(svn_path);
-				if (entries.empty()) return;
-				CleanBridge(svn_path);
-				SvnOrThrow(Bridge(svn_path), {"update", "--ignore-externals", "--accept", "postpone", "-r", std::to_string(entries.back().revision), "--", "."}, true);
-				StageWholeTree(svn_path);
-				ClearMoving(svn_path);
+				if (entries.empty()) return std::nullopt;
+				if (fs::exists(MovingMarker(svn_path), error))
+				{
+					CleanBridge(svn_path);
+					SvnOrThrow(Bridge(svn_path), {"update", "--ignore-externals", "--accept", "postpone", "-r", std::to_string(entries.back().revision), "--", "."}, true);
+					StageWholeTree(svn_path);
+					ClearMoving(svn_path);
+				}
+				return CorrectRemadePath(svn_path);
+			}
+
+			/// Mirrors from before Pull compared a path that was deleted and made again with what the mirror held can still carry
+			/// the deleted path's files. Checked once per path: when the path was made again after the mirror started, its last
+			/// revision is staged in full, and where SVN's files differ a correcting commit follows. Returns its revision.
+			std::optional<long long> CorrectRemadePath(const std::string& svn_path)
+			{
+				const auto entries = PathEntries(svn_path);
+				const Json state = State();
+				const auto found = state["paths"].find(svn_path);
+				std::error_code error;
+				if (entries.empty() || (found != state["paths"].end() && found->value("remade_checked", false)) || fs::exists(JournalPath(), error)) return std::nullopt;
+				const long long last = entries.back().revision;
+				std::optional<long long> corrected;
+				if (entries.size() > 1)
+				{
+					const std::string xml = SvnOrThrow(m_home, {"log", "-q", "--xml", "--stop-on-copy", "--limit", "1", "-r", "1:" + std::to_string(last), "--", Peg(Url(svn_path)) + std::to_string(last)});
+					const auto first = XmlElements(xml, "logentry");
+					long long made = 0;
+					if (!first.empty() && ParseRevision(XmlAttribute(first.front().tag, "revision"), made) && made > entries.front().revision)
+					{
+						const std::string parent = entries.back().commit;
+						MoveBridge(svn_path, last);
+						const std::string tree = StageWholeTree(svn_path);
+						if (tree != TreeOf(parent))
+						{
+							const std::string commit = CommitRevision(svn_path, last, tree, parent, RevisionInfo{"UAM", {}, "Correct the mirror to SVN's files at r" + std::to_string(last), {}});
+							MapRevision(last, svn_path, commit, {});
+							GitOrThrow({"update-ref", Ref(svn_path), commit, parent});
+							corrected = last;
+						}
+						ClearMoving(svn_path);
+					}
+				}
+				SetPathState(svn_path, "remade_checked", true);
+				return corrected;
 			}
 
 			/// A fresh private checkout of `svn_path` at `revision`, in place of whatever is there. Links are removed, never followed.
@@ -1241,6 +1284,7 @@ namespace uam
 				MapRevision(revision, svn_path, commit, {});
 				GitOrThrow({"update-ref", Ref(svn_path), commit, ""});
 				SetLastRevision(svn_path, revision);
+				SetPathState(svn_path, "remade_checked", true);
 				WriteExcludes(svn_path);
 				return commit;
 			}
@@ -1273,12 +1317,13 @@ namespace uam
 			};
 
 			/// Moves the bridge from `previous` to `revision` and stages exactly the paths SVN's summary of that change
-			/// names. The summary is XML (UTF-8 on every platform) and does not depend on what an earlier, interrupted update
+			/// names. The summary compares the path as it was with the path as it is, not with the history of what it is now:
+			/// after a delete and a new copy those are two different things. The summary is XML (UTF-8 on every platform) and does not depend on what an earlier, interrupted update
 			/// already printed or applied.
 			Staged StageRevision(const std::string& svn_path, long long previous, long long revision, const std::string& parent)
 			{
 				const fs::path bridge = Bridge(svn_path);
-				const std::string xml = SvnOrThrow(m_home, {"diff", "--summarize", "--xml", "-r", std::to_string(previous) + ":" + std::to_string(revision), "--", Peg(Url(svn_path)) + std::to_string(revision)}, true);
+				const std::string xml = SvnOrThrow(m_home, {"diff", "--summarize", "--xml", "--old=" + Peg(Url(svn_path)) + std::to_string(previous), "--new=" + Peg(Url(svn_path)) + std::to_string(revision)}, true);
 				// The bridge's index matches the parent commit unless a stop came between staging and the map line.
 				BridgeGit(svn_path, {"read-tree", parent});
 				MoveBridge(svn_path, revision);
@@ -1319,7 +1364,7 @@ namespace uam
 			std::vector<long long> PullPath(const std::string& svn_path, long long up_to = -1)
 			{
 				std::vector<long long> imported;
-				SettleBridge(svn_path);
+				if (const auto corrected = SettleBridge(svn_path)) imported.push_back(*corrected);
 				const long long last = LastRevision(svn_path);
 				const long long head = up_to < 0 ? HeadRevision() : std::min(HeadRevision(), up_to);
 				if (head <= last) return imported;
@@ -1509,9 +1554,10 @@ namespace uam
 				const std::string svn_path = journal->value("path", std::string{}), commit = journal->value("commit", std::string{}), parent = journal->value("parent", std::string{});
 				const long long base = journal->value("base_rev", 0LL);
 				if (PathEntries(svn_path).empty() || !CommitId(commit) || !CommitId(parent)) throw MirrorError{"UAM could not read the SVN mirror's records."};
-				const auto candidates = RevisionsOnPath(svn_path, base + 1, HeadRevision());
+				const long long head = HeadRevision();
+				const auto candidates = RevisionsOnPath(svn_path, base + 1, head);
 				std::optional<long long> own;
-				for (const long long revision : candidates)
+				for (const long long revision : RevisionsOnPath(svn_path, base + 1, head, true))
 					if (PublishedFrom(ReadRevision(revision)) == commit)
 					{
 						own = revision;
@@ -1523,7 +1569,8 @@ namespace uam
 					WriteJournal(std::nullopt);
 					return;
 				}
-				if (std::any_of(candidates.begin(), candidates.end(), [&](long long revision) { return revision < *own; }))
+				// Someone else's revision came first, or the path was renamed away and back since: a Pull brings the result in.
+				if (candidates.empty() || candidates.front() != *own)
 				{
 					(*journal)["state"] = "awaiting-pull";
 					(*journal)["rev"] = *own;
