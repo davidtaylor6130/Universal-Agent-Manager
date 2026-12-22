@@ -166,7 +166,7 @@ namespace uam
 			const std::vector<std::string> command = argv.front() == "git"
 			    ? uam::vcs::HardenedGitArgv({argv.begin() + 1, argv.end()}, uam::vcs::IsWindowsHostPlatform(Platform()))
 			    : argv;
-			if (!m_client->StartProcess(session_id, std::filesystem::path(working_directory),
+			if (!m_client->StartProcess(session_id, uam::paths::PathFromUtf8(working_directory),
 			                            command, environment, &result.error))
 			{
 				m_lost_connection = !m_client->IsConnected();
@@ -236,7 +236,7 @@ namespace uam
 		{
 			return Ready(error_out) && m_client->CopyFile(
 			    "vcs-copy-" + PlatformServicesFactory::Instance().process_service.GenerateUuid(),
-			    std::filesystem::path(source), std::filesystem::path(target), overwrite,
+			    uam::paths::PathFromUtf8(source), uam::paths::PathFromUtf8(target), overwrite,
 			    error_out);
 		}
 
@@ -244,7 +244,7 @@ namespace uam
 		{
 			return Ready(nullptr) && m_client->RemoveFile(
 			    "vcs-remove-" + PlatformServicesFactory::Instance().process_service.GenerateUuid(),
-			    std::filesystem::path(path), nullptr);
+			    uam::paths::PathFromUtf8(path), nullptr);
 		}
 
 		std::string HostId() const { return m_host != nullptr ? m_host->id : std::string("unknown"); }
