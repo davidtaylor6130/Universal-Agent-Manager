@@ -6,7 +6,7 @@ import { CONTEXT_REFERENCE_MAX_COUNT } from '../../utils/contextReferences'
 import { captureWorkspaceFileReference } from '../../utils/fileContextReferences'
 import { captureRepositoryContextReference, type RepositoryReferenceKind } from '../../utils/repositoryContextReferences'
 import { useAppStore } from '../../store/useAppStore'
-import { Dialog, Notice } from '../ui'
+import { Dialog, Disclosure, Notice } from '../ui'
 import { ContextChip } from './ContextChip'
 
 function capturedTime(value: string) {
@@ -20,12 +20,11 @@ const mentionSpelling = (path: string) => path.replace(/\\/g, '/').replace(/^(?:
 function SnapshotDialog({ snapshot, label, onClose }: { snapshot: ContextReference; label: string; onClose: () => void }) {
   return <Dialog size="xl" zIndex={1100} flush label={`Captured ${label}`} closeLabel="Close captured context" onClose={onClose} maxHeight="85vh"
     title={<span className="break-all">{snapshot.sourcePath ?? snapshot.worktreeDirectory ?? snapshot.branchName ?? snapshot.label}</span>}
-    description={<details className="text-xs" style={{ color: 'var(--text-2)' }}>
-      <summary>Details</summary>
+    description={<Disclosure summary="Details">
       <div className="break-all">Host: {snapshot.executionHostId} · Workspace: {snapshot.workspaceDirectory}</div>
       <div className="break-all">Captured: <time dateTime={snapshot.capturedAt}>{capturedTime(snapshot.capturedAt)}</time></div>
       <div className="break-all">Source chat: {snapshot.sourceChatId}{snapshot.sourceChatCreatedAt && <> · Created: <time dateTime={snapshot.sourceChatCreatedAt}>{capturedTime(snapshot.sourceChatCreatedAt)}</time></>}</div>
-    </details>}>
+    </Disclosure>}>
     <p className="px-3 py-2 text-xs" style={{ color: 'var(--text-2)' }}>
       Captured for your message.{snapshot.truncated ? ' Limited to the first 16 KiB; this snapshot is incomplete.' : ' The source may have changed since capture.'}
       {snapshot.kind === 'branch' || snapshot.kind === 'worktree' ? ' This records context only; it does not switch branches or workspaces.' : ''}

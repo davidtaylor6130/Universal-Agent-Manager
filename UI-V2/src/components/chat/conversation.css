@@ -53,7 +53,7 @@
   width: fit-content;
   max-width: 85%;
   padding: 7px 10px;
-  border-radius: 10px;
+  border-radius: var(--r-md);
   background: var(--message-user-bg);
   color: var(--text);
 }
@@ -171,7 +171,7 @@
 .conversation-work__inline .conversation-work__reasoning .prose-msg { font-size: var(--fs-sm); line-height: 1.55; color: var(--text-3); }
 
 .context-compaction { margin: 16px 0; }
-.context-compaction > summary { display: flex; align-items: center; gap: 10px; padding: 6px 4px; border-radius: 6px; color: var(--text-3); font-size: var(--fs-sm); cursor: pointer; list-style: none; }
+.context-compaction > summary { display: flex; align-items: center; gap: 10px; padding: 6px 4px; border-radius: var(--r-sm); color: var(--text-3); font-size: var(--fs-sm); cursor: pointer; list-style: none; }
 .context-compaction > summary::-webkit-details-marker { display: none; }
 .context-compaction > summary::before, .context-compaction > summary::after { content: ""; flex: 1; height: 1px; background: var(--border); }
 .context-compaction > summary:hover { color: var(--text-2); }
@@ -202,7 +202,7 @@
 
 /* Message rail hover preview, beside the hovered mark. */
 .conversation-rail-preview { position: absolute; transform: translateY(-50%); left: 62px; width: 220px; padding: var(--sp-1) var(--sp-2); border: 1px solid var(--border-bright); border-radius: var(--r-md); background: var(--surface-up); box-shadow: var(--elev-2); color: var(--text-2); font-size: var(--fs-xs); line-height: 1.4; pointer-events: none; white-space: normal; text-align: left; animation: conversation-rail-in var(--dur-fast) var(--ease-out-soft) backwards; }
-.conversation-rail-preview__label { display: block; margin-bottom: 2px; color: var(--text-3); font-size: var(--fs-xs); font-weight: 600; letter-spacing: .08em; text-transform: uppercase; }
+.conversation-rail-preview__label { display: block; margin-bottom: 2px; }
 .conversation-rail-preview__title { color: var(--text); font-weight: 600; }
 .conversation-rail-preview__hint { margin-top: 2px; color: var(--text-3); }
 .conversation-rail-preview__text { display: -webkit-box; overflow: hidden; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow-wrap: anywhere; }

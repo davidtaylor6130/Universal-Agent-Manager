@@ -229,7 +229,7 @@ function NativeSubAgentHistory({ sourceChatId, tool }: { sourceChatId: string; t
       {messages.length === 0 && <div className="text-xs" style={{ color: 'var(--text-3)' }}>No messages recorded.</div>}
       {messages.map((message) => (
         <article key={message.id} className="space-y-2" style={{ borderLeft: '2px solid var(--border-bright)', paddingLeft: 10 }}>
-          <div className="text-[10px] uppercase" style={{ color: 'var(--text-3)' }}>{message.role}</div>
+          <div className="uam-label">{message.role}</div>
           <PersistedMessageContent
             message={message}
             workingMode={workingDisplayMode}
@@ -380,13 +380,13 @@ export function PlanBlock({
       style={{
         border: '1px solid color-mix(in srgb, var(--blue) 42%, var(--border))',
         borderLeft: '4px solid var(--blue)',
-        borderRadius: 6,
+        borderRadius: 'var(--r-sm)',
         background: 'color-mix(in srgb, var(--blue) 9%, var(--surface))',
         color: 'var(--text)',
         padding: 10,
       }}
     >
-      <div className="flex items-center gap-2 text-[11px] font-semibold" style={{ color: 'var(--text)' }}>
+      <div className="flex items-center gap-2 text-xs font-semibold" style={{ color: 'var(--text)' }}>
         <span>Plan</span>
       </div>
       {planSummary && <MarkdownContent content={planSummary} />}
@@ -407,17 +407,10 @@ export function PlanBlock({
           <Tooltip label={actionsDisabled ? disabledTitle : 'Approve plan'}>
             <Button
               size="sm"
-              className="h-7 px-3 text-[11px] font-medium"
+              variant="primary"
               disabled={actionsDisabled}
               // Radix tooltips don't fire on disabled buttons; native title carries the reason.
               title={actionsDisabled ? disabledTitle : undefined}
-              style={{
-                borderRadius: 6,
-                border: '1px solid color-mix(in srgb, var(--green) 52%, var(--border-bright))',
-                background: actionsDisabled ? 'var(--surface-up)' : 'color-mix(in srgb, var(--green) 16%, var(--surface-up))',
-                color: actionsDisabled ? 'var(--text-3)' : 'var(--text)',
-                opacity: actionsDisabled ? 0.65 : 1,
-              }}
               onClick={() => {
                 if (!actionsDisabled) onApprove?.()
               }}
@@ -428,16 +421,9 @@ export function PlanBlock({
           <Tooltip label={actionsDisabled ? disabledTitle : 'Deny plan'}>
             <Button
               size="sm"
-              className="h-7 px-3 text-[11px] font-medium"
               disabled={actionsDisabled}
+              // Radix tooltips don't fire on disabled buttons; native title carries the reason.
               title={actionsDisabled ? disabledTitle : undefined}
-              style={{
-                borderRadius: 6,
-                border: '1px solid color-mix(in srgb, var(--red) 48%, var(--border-bright))',
-                background: actionsDisabled ? 'var(--surface-up)' : 'color-mix(in srgb, var(--red) 12%, var(--surface-up))',
-                color: actionsDisabled ? 'var(--text-3)' : 'var(--text)',
-                opacity: actionsDisabled ? 0.65 : 1,
-              }}
               onClick={() => {
                 if (!actionsDisabled) onDeny?.()
               }}
@@ -520,16 +506,16 @@ export function GoalReviewBlock({ review }: { review: GoalReviewDecision }) {
       style={{
         border: '1px solid color-mix(in srgb, var(--purple) 44%, var(--border))',
         borderLeft: '4px solid var(--purple)',
-        borderRadius: 6,
+        borderRadius: 'var(--r-sm)',
         background: 'color-mix(in srgb, var(--purple) 10%, var(--surface))',
         color: 'var(--text)',
         padding: 10,
       }}
     >
-      <div className="flex items-center gap-2 text-[11px] font-semibold">
+      <div className="flex items-center gap-2 text-xs font-semibold">
         <span>Goal Review</span>
         <span
-          className="ml-auto inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] uppercase"
+          className="ml-auto inline-flex items-center gap-1 rounded-sm px-1.5 py-0.5 uam-label"
           style={{
             border: `1px solid color-mix(in srgb, ${decision.color} 48%, var(--border))`,
             color: decision.color,

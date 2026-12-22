@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs'
+import { readFileSync, readdirSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 
 const source = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8')
@@ -39,5 +39,39 @@ describe('theme token contract', () => {
     expect(styles).toContain('input[type="checkbox"]:disabled { opacity: .45;')
     // The switch override must outrank input[type="checkbox"]:disabled (0,2,1) regardless of source order.
     expect(styles).toMatch(/\.uam-switch input\[type="checkbox"\]:disabled \{[^}]*opacity: 0;/)
+  })
+})
+
+describe('one common style', () => {
+  const files = readdirSync('src', { recursive: true, encoding: 'utf8' }).map((file) => file.replaceAll('\\', '/'))
+  const read = (match: RegExp) => files.filter((file) => match.test(file) && !/\.test\.|^test\//.test(file)).map((file) => [file, readFileSync(`src/${file}`, 'utf8')] as const)
+  const rule = (selector: string) => styles.match(new RegExp(`(?:^|\\n)${selector.replace('.', '\\.')} \\{([^}]*)\\}`))?.[1] ?? ''
+  const value = (selector: string, property: string) => rule(selector).match(new RegExp(`(?:^|[\\s;{])${property}: ([^;]+);`))?.[1]
+
+  it('uses only the shared type and radius steps', () => {
+    // The crash fallback styles itself without the app stylesheet, and the theme preview tiles draw a miniature window.
+    const code = read(/\.tsx$/).filter(([file]) => !file.endsWith('InterfaceErrorBoundary.tsx'))
+    for (const [file, text] of code) {
+      expect(text.match(/\btext-\[\d+px\]|\brounded(?:-xl|-2xl|-3xl|-\[\d+px\])|\bfontSize: \d+|\bborderRadius: (?:[3-9]|\d{2,})\b/g), file).toBeNull()
+    }
+    for (const [file, css] of read(/\.css$/)) {
+      const text = css.replace(/font-size: [\d.]+px; \/\* glyph size, not text \*\//g, '')
+      const raw = [...text.matchAll(/([^\n{}]*)\{[^{}]*?(?:font-size: *\d+px|border-radius: *(?:[3-9]|\d{2,})px)/g)].map((match) => match[1].trim())
+      expect(raw.filter((selector) => selector !== '.uam-theme-tile__surface'), file).toEqual([])
+    }
+  })
+
+  it('draws small uppercase labels with one shared class', () => {
+    expect(rule('.uam-label')).toMatch(/font-size: var\(--fs-xs\).*font-weight: var\(--fw-semibold\).*letter-spacing: \.08em.*text-transform: uppercase.*color: var\(--text-3\)/s)
+    for (const name of ['uam-np-group', 'uam-sb-hits__label', 'uam-usage-label', 'uam-queue-row__label', 'conversation-rail-preview__label', 'qr-kicker', 'uam-set-section__title', 'uam-cmenu__section']) {
+      for (const [file, text] of read(/\.tsx$/)) for (const [, before] of text.matchAll(new RegExp(`class(?:Name)?=["{'\`]+([^"'\`]*)\\b${name}(?![\\w-])`, 'g'))) expect(before, `${file} ${name}`).toContain('uam-label')
+    }
+  })
+
+  it('gives text fields and select triggers one height, edge and radius', () => {
+    for (const property of ['height', 'padding', 'border', 'border-radius', 'font-size', 'background']) {
+      expect(value('.uam-field', property), property).toBeTruthy()
+      expect(value('.uam-menu-select__trigger', property), property).toBe(value('.uam-field', property))
+    }
   })
 })

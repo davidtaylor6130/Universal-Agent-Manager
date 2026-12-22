@@ -145,7 +145,7 @@ export function InlinePromptQueue({ steerUnavailable = false, prompts, unsentPro
     {unsentPrompts.length > 0 && <div className="uam-queue-list" role="group" aria-label="Unsent prompts">
       {unsentPrompts.map((prompt) => <div key={prompt.receipt?.id ?? prompt.messageIndex} className="uam-queue-row uam-queued-prompt" data-unsent-message-index={prompt.receipt ? undefined : prompt.messageIndex} data-unsent-receipt-id={prompt.receipt?.id}>
         <div className="uam-queue-row__main">
-          <span className="uam-queue-row__label">{prompt.sending ? 'Sending' : 'Unsent'}</span>
+          <span className="uam-label uam-queue-row__label">{prompt.sending ? 'Sending' : 'Unsent'}</span>
           <span className="uam-queue-row__text">{prompt.text}</span>
           <div className="uam-queue-row__actions">
             {onEditUnsent && !prompt.receipt && <IconButton size="sm" icon={<Pencil size={13} />} label="Edit unsent message" disabled={blocked || unsentActionsDisabled || Boolean(prompt.recoveryPending) || Boolean(editing)} onClick={() => onEditUnsent(prompt.messageIndex, prompt.text)} />}
@@ -195,7 +195,7 @@ export function InlinePromptQueue({ steerUnavailable = false, prompts, unsentPro
       >
       <div className="uam-queue-row__main">
         <span className="uam-queue-row__grip" aria-hidden title={canDrag ? 'Drag to reorder' : undefined} data-disabled={canDrag ? undefined : ''}><GripVertical size={13} /></span>
-        <span className="uam-queue-row__label">Queued{prompts.length > 1 ? ` ${index + 1}` : ''}</span>
+        <span className="uam-label uam-queue-row__label">Queued{prompts.length > 1 ? ` ${index + 1}` : ''}</span>
         <span className="uam-queue-row__text">{prompt.text}</span>
         <div className="uam-queue-row__actions">
           <IconButton size="sm" icon={<Pencil size={13} />} label="Edit queued prompt" disabled={blocked || !prompt.id || !prompt.revision || prompt.prepared || Boolean(editing)} onClick={() => { setEditing({ id: prompt.id!, revision: prompt.revision!, text: prompt.text }) }} />

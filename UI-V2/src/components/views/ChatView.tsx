@@ -402,7 +402,7 @@ function ProviderHandoffDialog({
       <div className="space-y-4">
         <p>UAM keeps the recorded conversation, but provider-native state cannot move between providers.</p>
         <div>
-          <div className="mb-1 text-xs font-semibold uppercase tracking-wide" style={{ color: 'var(--green)' }}>Kept</div>
+          <div className="uam-label mb-1" style={{ color: 'var(--green)' }}>Kept</div>
           <ul className="list-disc space-y-1 pl-5">
             <li>Chat messages and recorded tool results</li>
             <li>Chat title and workspace</li>
@@ -411,7 +411,7 @@ function ProviderHandoffDialog({
           </ul>
         </div>
         <div>
-          <div className="mb-1 text-xs font-semibold uppercase tracking-wide" style={{ color: 'var(--yellow)' }}>Reset for {targetName}</div>
+          <div className="uam-label mb-1" style={{ color: 'var(--yellow)' }}>Reset for {targetName}</div>
           <ul className="list-disc space-y-1 pl-5">
             <li>Native session and provider-specific live tool state</li>
             <li>Model, reviewer model, reasoning, speed and small model mode, from {targetName}'s defaults</li>
@@ -4026,15 +4026,15 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
               {!chatWorking && !historyIncomplete && (repositoryChanges || (isGitWorktree && latestAssistantMessage?.checkpointSha)) && (
                 <section
                   aria-label="Review changes"
-                  className="uam-changes-card mx-4 overflow-hidden rounded-md text-xs"
+                  className="uam-changes-card overflow-hidden rounded-md text-xs"
                   style={{ border: '1px solid var(--border)', background: 'var(--surface)' }}
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 font-medium" style={{ borderBottom: '1px solid var(--border)', color: 'var(--text)' }}>
-                    <div className="flex min-w-0 items-baseline gap-2">
+                    <div className="flex min-w-0 flex-wrap items-baseline gap-x-2">
                       <span>Changes from this chat</span>
                       {repositoryChanges && !repositoryChanges.error && (
                         <span className="font-normal" style={{ color: 'var(--text-3)' }}>
-                          {repositoryChanges.changedFiles.length} changed file{repositoryChanges.changedFiles.length === 1 ? '' : 's'} · +{repositoryChanges.changedFiles.reduce((total, file) => total + file.additions, 0)} / -{repositoryChanges.changedFiles.reduce((total, file) => total + file.deletions, 0)}
+                          {repositoryChanges.changedFiles.length} changed file{repositoryChanges.changedFiles.length === 1 ? '' : 's'}
                         </span>
                       )}
                       {repositoryChanges && !repositoryChanges.error && (() => {
@@ -4177,7 +4177,8 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
               onCancel={() => setRollbackConfirmation(null)}
               onConfirm={() => void confirmLatestTurnRollback()}
             >
-              This returns the isolated workspace to before the selected turn. {rollbackConfirmation?.diff}
+              <p>This returns the isolated workspace to before the selected turn.</p>
+              {rollbackConfirmation?.diff && <pre role="region" aria-label="Changes to roll back" tabIndex={0} className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap break-words font-mono text-xs" style={{ color: 'var(--text-2)' }}>{rollbackConfirmation.diff}</pre>}
             </ConfirmDialog>
             {!providerSupported && (
               <Notice key={`unsupported:${currentProviderId}`} tone="warning" title="Provider unavailable" dismissLabel="Dismiss unsupported provider warning">
@@ -4297,14 +4298,14 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                       aria-label="Workspace actions"
                       onRequestClose={() => setWorkspaceMenuOpen(false)}
                       className="animate-fade-in"
-                      style={{ width: 240, border: '1px solid var(--border-bright)', borderRadius: 8, background: 'var(--surface)', boxShadow: 'var(--elev-3)', padding: 6 }}
+                      style={{ width: 240, border: '1px solid var(--border-bright)', borderRadius: 'var(--r-md)', background: 'var(--surface)', boxShadow: 'var(--elev-3)', padding: 6 }}
                     >
-                      <div className="truncate px-2 py-1 text-[11px]" style={{ color: 'var(--text-3)' }} title={workspaceDirectory}>
+                      <div className="truncate px-2 py-1 text-xs" style={{ color: 'var(--text-3)' }} title={workspaceDirectory}>
                         {workspaceDirectory}
                       </div>
                       {isGitWorktree && (
                         <Tooltip label={workspaceDirectory} side="right">
-                          <div className="flex items-center gap-2 px-2 py-1 text-[11px]" style={{ color: 'var(--green)' }}>
+                          <div className="flex items-center gap-2 px-2 py-1 text-xs" style={{ color: 'var(--green)' }}>
                             <ComposerIcon name="git-tree" size={14} />
                             <span className="truncate">{session.workspaceBranchName || 'Git worktree'}</span>
                           </div>
@@ -4490,7 +4491,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                   role="listbox"
                   aria-label={permissionModeQuery !== undefined ? 'Permission modes' : codexOptionKind === 'reasoning' ? 'Reasoning options' : codexOptionKind === 'speed' ? 'Speed options' : OPENCODE_ENABLED && variantQuery !== undefined ? 'OpenCode variants' : mentionQuery !== undefined ? 'Context references' : 'Slash commands'}
                 >
-                  <div className="flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-medium uppercase tracking-wide" style={{ color: 'var(--text-3)', borderBottom: '1px solid var(--border)' }}>
+                  <div className="flex items-center gap-1.5 px-3 py-1.5 uam-label" style={{ borderBottom: '1px solid var(--border)' }}>
                     {permissionModeQuery !== undefined ? <Shield size={12} aria-hidden /> : codexOptionKind !== undefined || variantQuery !== undefined ? <Cpu size={12} aria-hidden /> : mentionQuery !== undefined ? <AtSign size={12} aria-hidden /> : <BookOpen size={12} aria-hidden />}
                     {permissionModeQuery !== undefined ? 'Permission mode' : codexOptionKind === 'reasoning' ? 'Reasoning' : codexOptionKind === 'speed' ? 'Speed' : OPENCODE_ENABLED && variantQuery !== undefined ? 'OpenCode variants' : mentionQuery !== undefined ? 'Context' : 'Commands'}
                   </div>
@@ -4534,12 +4535,12 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
               const path = group.id.slice('md-group:'.length)
               const anchor = { current: slashGroupButtonRefs.current[path] }
               if (!group.groupEntries || !anchor.current) return null
-              return <ViewportMenu key={group.id} id={`${slashListboxId}-group-${groupIndex}`} anchorRef={anchor} side="right" role="menu" manageFocus={false} aria-label={`${path} skills`} className="animate-fade-in" style={{ width: 280, border: '1px solid var(--border-bright)', borderRadius: 8, background: 'var(--surface)', boxShadow: 'var(--elev-3)', padding: 6 }}>
-                <div className="px-2 py-1 text-[11px]" style={{ color: 'var(--text-3)' }}>{path}</div>
+              return <ViewportMenu key={group.id} id={`${slashListboxId}-group-${groupIndex}`} anchorRef={anchor} side="right" role="menu" manageFocus={false} aria-label={`${path} skills`} className="animate-fade-in" style={{ width: 280, border: '1px solid var(--border-bright)', borderRadius: 'var(--r-md)', background: 'var(--surface)', boxShadow: 'var(--elev-3)', padding: 6 }}>
+                <div className="px-2 py-1 text-xs" style={{ color: 'var(--text-3)' }}>{path}</div>
                 {group.groupEntries.map((command, index) => {
                   const childPath = command.id.startsWith('md-group:') ? command.id.slice('md-group:'.length) : path
                   const active = group === activeSlashGroup && index === Math.min(slashGroupIndex, group.groupEntries!.length - 1)
-                  return <MenuItem key={command.id} id={`${slashListboxId}-group-${groupIndex}-option-${index}`} aria-haspopup={command.groupEntries ? 'menu' : undefined} aria-expanded={command.groupEntries ? slashGroup === childPath : undefined} onMouseEnter={() => { setSlashGroupIndex(command.groupEntries ? 0 : index); setSlashGroup(childPath) }} onMouseDown={(event) => { event.preventDefault(); runSlashCommand(command) }} className={`uam-menu-select__option w-full${active ? ' is-selected' : ''}`} style={{ borderRadius: 6, color: active ? 'var(--text)' : 'var(--text-2)' }} icon={command.groupEntries ? <BookOpen size={15} aria-hidden /> : <FileText size={15} aria-hidden />} detailLayout="stacked" label={<span className="font-mono text-sm" style={{ color: active ? 'var(--accent)' : 'var(--text)' }}>{command.label}{command.groupEntries && <span ref={(element) => { slashGroupButtonRefs.current[childPath] = element }}><ChevronRight className="ml-1 inline" size={14} aria-hidden /></span>}</span>} detail={command.hint} />
+                  return <MenuItem key={command.id} id={`${slashListboxId}-group-${groupIndex}-option-${index}`} aria-haspopup={command.groupEntries ? 'menu' : undefined} aria-expanded={command.groupEntries ? slashGroup === childPath : undefined} onMouseEnter={() => { setSlashGroupIndex(command.groupEntries ? 0 : index); setSlashGroup(childPath) }} onMouseDown={(event) => { event.preventDefault(); runSlashCommand(command) }} className={`uam-menu-select__option w-full${active ? ' is-selected' : ''}`} style={{ borderRadius: 'var(--r-sm)', color: active ? 'var(--text)' : 'var(--text-2)' }} icon={command.groupEntries ? <BookOpen size={15} aria-hidden /> : <FileText size={15} aria-hidden />} detailLayout="stacked" label={<span className="font-mono text-sm" style={{ color: active ? 'var(--accent)' : 'var(--text)' }}>{command.label}{command.groupEntries && <span ref={(element) => { slashGroupButtonRefs.current[childPath] = element }}><ChevronRight className="ml-1 inline" size={14} aria-hidden /></span>}</span>} detail={command.hint} />
                 })}
               </ViewportMenu>
             })}
@@ -4549,7 +4550,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                 role={dictationError ? 'alert' : 'status'}
                 aria-live={dictationError ? 'assertive' : 'polite'}
                 data-dictation-state={dictationError ? 'error' : dictationState}
-                className="flex items-center gap-2 px-3 pt-2 text-[11px]"
+                className="flex items-center gap-2 px-3 pt-2 text-xs"
                 style={{ color: dictationError ? 'var(--red)' : 'var(--accent)' }}
               >
                 {dictationError && <CircleAlert size={13} aria-hidden className="shrink-0" />}

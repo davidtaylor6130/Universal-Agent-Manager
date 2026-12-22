@@ -433,7 +433,7 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
             if (next && !event.currentTarget.contains(next) && !triggerRef.current?.contains(next)) setOpen(false)
           }}
           className="animate-fade-in"
-          style={{ width: 280, maxHeight: menuMaxHeight, border: '1px solid var(--border-bright)', borderRadius: 8, background: 'var(--surface)', boxShadow: 'var(--elev-3)', padding: 6 }}
+          style={{ width: 280, maxHeight: menuMaxHeight, border: '1px solid var(--border-bright)', borderRadius: 'var(--r-md)', background: 'var(--surface)', boxShadow: 'var(--elev-3)', padding: 6 }}
         >
           {loading ? (
             <div className="flex items-center gap-2 px-2 py-2 text-xs" style={{ color: 'var(--text-3)' }} role="status">
@@ -471,7 +471,7 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
                   value={query}
                   onChange={(event) => { setQuery(event.target.value); setHighlight(0); setSvnSelection(null) }}
                   onKeyDown={onSearchKeyDown}
-                  className="min-w-0 flex-1 bg-transparent py-1.5 text-[13px] outline-none"
+                  className="min-w-0 flex-1 bg-transparent py-1.5 text-base outline-none"
                   style={{ color: 'var(--text)' }}
                 />
               </div>
@@ -498,14 +498,14 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
                       disabled={busy || rowDisabled}
                       onMouseEnter={() => { if (!rowDisabled) setHighlight(index) }}
                       onClick={() => chooseBranch(item)}
-                      className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[13px] transition-colors disabled:cursor-default disabled:opacity-50"
+                      className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-base transition-colors disabled:cursor-default disabled:opacity-50"
                       style={{ background: active ? 'var(--surface-up)' : 'transparent', color: 'var(--text)' }}
                     >
                       <span className="flex w-3.5 shrink-0 justify-center" aria-hidden>
                         {item.current && <Check size={14} style={{ color: 'var(--accent)' }} />}
                       </span>
                       <span className="min-w-0 flex-1 truncate font-mono text-xs">{item.name}</span>
-                      {item.remote && <span className="shrink-0 text-[11px]" style={{ color: 'var(--text-3)' }}>remote</span>}
+                      {item.remote && <span className="shrink-0 text-xs" style={{ color: 'var(--text-3)' }}>remote</span>}
                       {item.revision && <Badge className="shrink-0">r{item.revision}</Badge>}
                     </RowButton>
                   )
@@ -585,7 +585,7 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
                     </div>
                   ) : (
                     <>
-                      <RowButton type="button" disabled={busy} onClick={() => { if (vcsType === 'svn') resetSvnCreate(); setCreating(true) }} className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[13px] disabled:opacity-50" style={{ color: 'var(--text-2)' }}>
+                      <RowButton type="button" disabled={busy} onClick={() => { if (vcsType === 'svn') resetSvnCreate(); setCreating(true) }} className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-base disabled:opacity-50" style={{ color: 'var(--text-2)' }}>
                         <Plus size={14} aria-hidden />
                         {vcsType === 'svn' ? 'Create SVN branch…' : 'Create branch from current…'}
                       </RowButton>

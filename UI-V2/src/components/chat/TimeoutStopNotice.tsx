@@ -99,7 +99,7 @@ export function TimeoutStopNotice({ timeoutStop, onRestart, onDismiss, copyActio
           <>
             <p>The provider repeated the same {timeoutStop.channel || 'output'} {timeoutStop.count} times, so this turn was stopped. Nothing was lost: your messages and any output so far are saved.</p>
             {timeoutStop.example && (
-              <pre aria-label="Repeated content" className="mt-1 max-h-24 overflow-auto whitespace-pre-wrap rounded px-2 py-1 font-mono" style={{ background: 'var(--surface)', color: 'var(--text-2)', overflowWrap: 'anywhere' }}>{timeoutStop.example}</pre>
+              <pre aria-label="Repeated content" className="mt-1 max-h-24 overflow-auto whitespace-pre-wrap rounded-sm px-2 py-1 font-mono" style={{ background: 'var(--surface)', color: 'var(--text-2)', overflowWrap: 'anywhere' }}>{timeoutStop.example}</pre>
             )}
           </>
         ) : (
