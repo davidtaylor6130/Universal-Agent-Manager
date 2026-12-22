@@ -146,6 +146,8 @@ class NativeRunnerTests(unittest.TestCase):
             attempts.clear()
             self.assertEqual(runner.run_tests(Path('/fixture'), 1, ['Flaky']), 1)
 
+    extra_output = ''
+
     def run_bad_exit(self, exits, inventory='One\nTwo', failing=(), missing=(), **options):
         """Each batch prints a [PASS] or [FAIL] line per case, then its process ends with the next code in exits."""
         exits, batches = list(exits), []
@@ -154,7 +156,7 @@ class NativeRunnerTests(unittest.TestCase):
                 return subprocess.CompletedProcess(command, 0, inventory)
             batches.append(command[1:])
             lines = [f'[FAIL] {name}: broken' if name in failing else f'[PASS] {name}' for name in command[1:] if name not in missing]
-            return subprocess.CompletedProcess(command, exits.pop(0), ''.join(f'{line}\n' for line in lines))
+            return subprocess.CompletedProcess(command, exits.pop(0), ''.join(f'{line}\n' for line in lines) + self.extra_output)
         with patch.object(runner.subprocess, 'run', side_effect=execute), contextlib.redirect_stdout(io.StringIO()) as output, \
                 contextlib.redirect_stderr(io.StringIO()) as errors:
             result = runner.run_tests(Path('/fixture'), 1, **options)
@@ -185,6 +187,23 @@ class NativeRunnerTests(unittest.TestCase):
         self.assertEqual(self.run_bad_exit([-6, 1, 0], **options)[0], 0)
         # Without the retry a quarantined failure does not excuse the crash either.
         self.assertEqual(self.run_bad_exit([-6], **{**options, 'retry_failed_once': False})[0], 1)
+
+    def test_failed_exit_check_beside_a_quarantined_failure_is_not_hidden(self):
+        options = {'retry_failed_once': True, 'quarantine': {'Known': '#1'}, 'inventory': 'Known\nOne', 'failing': ['Known']}
+        with patch.object(self, 'extra_output', '[FAIL] state pushes reused 1 cached value(s)\n'):
+            self.assertEqual(self.run_bad_exit([1, 1, 1], **options)[:2], (1, [['Known', 'One'], ['Known'], ['One']]))
+
+    def test_result_of_a_case_outside_the_batch_is_not_hidden(self):
+        with patch.object(self, 'extra_output', '[PASS] Ghost\n'):
+            self.assertEqual(self.run_bad_exit([0, 0], retry_failed_once=True)[:2], (1, [['One', 'Two'], ['One', 'Two']]))
+
+    def test_programs_flush_each_result_so_a_crash_cannot_lose_it(self):
+        tests = Path(__file__).resolve().parent
+        for name in ('core_tests.cpp', 'remote_refresh_feedback_test_main.cpp', 'bootstrap_probe/main.cpp'):
+            with self.subTest(program=name):
+                passes = [line for line in (tests / name).read_text(encoding='utf-8').splitlines() if '"[PASS] "' in line]
+                self.assertEqual(len(passes), 1)
+                self.assertIn('<< std::flush;', passes[0])
 
     def test_crash_inside_a_case_retries_only_the_cases_without_a_result(self):
         result, batches, _ = self.run_bad_exit([-11, 1], missing=['Two'], retry_failed_once=True)

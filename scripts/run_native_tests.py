@@ -128,10 +128,13 @@ def run_tests(binary, jobs, requested=(), retry_failed_once=False, quarantine=No
                         lines = result.stdout.splitlines()
                         reported = [name for name in batch if any(line.startswith(f'[FAIL] {name}:') for line in lines)]
                         clean = [name for name in batch if counts[name] == 1]
+                        # The harness reports a failed exit check as [FAIL] without a case name.
+                        outside = any(line.startswith('[FAIL] ') and not any(line.startswith(f'[FAIL] {name}:') for name in batch)
+                                      for line in lines)
                         # A failed case explains exit code 1, and a case without a result explains a crash. Anything
                         # else went wrong outside the cases, for example in teardown after the last one.
-                        if result.returncode and clean and set(clean) | set(reported) == set(batch) and \
-                                (result.returncode != 1 or not reported):
+                        if clean and set(clean) | set(reported) == set(batch) and \
+                                (outside or not reported or result.returncode not in (0, 1)):
                             bad_exits.append((clean, result.returncode))
                 except (OSError, subprocess.TimeoutExpired) as error:
                     print(f'Native test batch failed: {error}', file=sys.stderr)
