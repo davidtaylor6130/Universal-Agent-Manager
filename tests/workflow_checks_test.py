@@ -18,14 +18,14 @@ class WorkflowChecksTests(unittest.TestCase):
             return check_workflows.problems(Path(folder))
 
     def test_release_branch_pushes_must_start_the_workflow(self):
-        for branches in ('[main]', '[main, uam/v5-improvements, uam/v5.1-improvements]', '[uam/v5.3.0]', '[]'):
+        for branches in ('[main]', '[main, uam/v5-improvements, uam/v5.1-improvements]', '[uam/v5.3.0]', '[]', "['*']", "['uam/v*', '!uam/v*']"):
             with self.subTest(branches=branches):
                 found = self.release_branch_problems(f'on:\n  push:\n    branches: {branches}\n')
                 self.assertEqual(len(found), 1)
                 self.assertIn('pushes to release branches (uam/v*) do not start it', found[0])
 
     def test_other_triggers_are_left_alone(self):
-        for trigger in ("on:\n  push:\n    branches: [main, 'uam/v*']\n", "on:\n  push:\n    tags: ['v*']\n", 'on: push\n',
+        for trigger in ("on:\n  push:\n    branches: [main, 'uam/v*']\n", "on:\n  push:\n    branches: ['**']\n", "on:\n  push:\n    tags: ['v*']\n", 'on: push\n',
                         'on:\n  push:\n', 'on: [push, pull_request]\n', 'on:\n  pull_request:\n'):
             with self.subTest(trigger=trigger):
                 self.assertEqual(self.release_branch_problems(trigger), [])

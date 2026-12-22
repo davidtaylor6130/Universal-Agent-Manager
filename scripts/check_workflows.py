@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Check, without GitHub, that workflows parse, run on release branches, pin third-party actions and restore fetched sources first."""
-import fnmatch
 import pathlib
 import re
 import sys
@@ -20,7 +19,14 @@ def skips_release_branches(workflow):
     triggers = workflow.get('on', workflow.get(True))  # YAML 1.1 reads the key `on` as true.
     push = triggers.get('push') if isinstance(triggers, dict) else None
     branches = (push or {}).get('branches')
-    return branches is not None and not any(fnmatch.fnmatchcase(RELEASE_BRANCH, pattern) for pattern in branches)
+    if branches is None:
+        return False
+    covered = False
+    for pattern in branches:  # As on GitHub: * stops at a slash, ** does not, and a later !pattern excludes again.
+        expression = re.escape(pattern.removeprefix('!')).replace(r'\*\*', '.*').replace(r'\*', '[^/]*')
+        if re.fullmatch(expression, RELEASE_BRANCH):
+            covered = not pattern.startswith('!')
+    return not covered
 
 
 def problems(workflows):
