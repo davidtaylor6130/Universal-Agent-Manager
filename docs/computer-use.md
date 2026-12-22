@@ -2,6 +2,8 @@
 
 Computer use lets the selected provider observe and act on an explicitly granted local window or display through UAM’s packaged controller, or use an explicitly selected native provider controller. For UAM control, the agent's request to turn it on always waits for the user's explicit Allow or Deny in every permission mode, YOLO included (David's exception to YOLO's no-checks rule, [UAM tool permissions](providers/uam-tools.md#permissions)), and the user grants a target before observations are returned; subsequent actions stay within that grant, and Pause, Stop or disabling the feature revokes further work. Stop cannot retract input already delivered. Provider-native control has its own permission and stop model and must not inherit claims about UAM’s grants. SSH desktop control is outside the current implementation.
 
+The agent names the application it needs. UAM matches that name against applications first, by their own name or identity, and controls only windows that application owns; a window title is used only when no application matches, so another application's title never stands in for the one the user asked for. When the application has several open windows, the agent is given exact choices instead of a new window. On macOS UAM opens an installed application that has no window. On Windows it cannot open applications yet, so the agent is told to ask the user to open it.
+
 - [Provider routing](providers/computer-use.md)
 - [Settings](settings/computer-use.md)
 - [Engineering and platform reference](reference/computer-use.md)

@@ -23,12 +23,15 @@ def extract_method(source: str, marker: str, next_marker: str) -> str:
 HARNESS = (r'''#include <algorithm>
 #include <cstdint>
 #include <iostream>
+#include <map>
 #include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 struct Capture { std::string error; };
+struct ApplicationIdentity { std::string id; std::string title; };
 struct Target {
     std::string kind;
     std::uint64_t id = 0;
@@ -45,6 +48,7 @@ static std::string Trim(std::string value)
     const auto last = value.find_last_not_of(" \t\n\r");
     return value.substr(first, last - first + 1);
 }
+static std::string Trim(std::string_view value) { return Trim(std::string(value)); }
 static std::string ToLowerAscii(std::string value)
 {
     for (char& character : value)
@@ -52,14 +56,16 @@ static std::string ToLowerAscii(std::string value)
             character = static_cast<char>(character - 'A' + 'a');
     return value;
 }
-static std::string SafeLine(std::string value, std::size_t, bool)
-{
-    return value;
+static std::string ToLowerAscii(std::string_view value) { return ToLowerAscii(std::string(value)); }
+static bool EqualsIgnoreCase(std::string_view left, std::string_view right) { return ToLowerAscii(left) == ToLowerAscii(right); }
 }
-}
+
+APPLICATION_METHODS
 
 class Harness {
 public:
+    std::map<std::uint64_t, ApplicationIdentity> applications; // By process id.
+    std::map<std::string, ApplicationIdentity> installed;
     std::string m_targetKind = "window";
     std::uint64_t m_targetId = 42;
     std::uint64_t m_targetProcessId = 7;
@@ -81,14 +87,30 @@ public:
         return listed_targets;
     }
 
+    ApplicationIdentity ApplicationIdentityForTarget(const std::string&, std::uint64_t, std::uint64_t process_id) const
+    {
+        const auto found = applications.find(process_id);
+        return found == applications.end() ? ApplicationIdentity{} : found->second;
+    }
+
+    std::optional<ApplicationIdentity> ResolveApplication(std::string_view name, std::string* error) const
+    {
+        const auto found = installed.find(std::string(name));
+        if (found != installed.end()) return found->second;
+        *error = "Not installed.";
+        return std::nullopt;
+    }
+
     std::vector<Target> VisibleTargets(const std::vector<Target>& targets) const
     {
         return use_visible_targets ? visible_targets : targets;
     }
 
-    std::string FormatTargetChoices(const std::vector<Target>&) const
+    std::string FormatTargetChoices(const std::vector<Target>& targets) const
     {
-        return {};
+        std::string choices;
+        for (const Target& target : targets) choices += " " + std::to_string(target.id);
+        return choices;
     }
 
     std::optional<std::string> ValidateTargetPolicy(const Target&) const
@@ -162,6 +184,37 @@ int main()
     }
     {
         Harness h;
+        h.installed = {{"Slack", {"com.tinyspeck.slackmacgap", "Slack"}}};
+        h.applications = {{7, {"com.google.Chrome", "Google Chrome"}}};
+        h.listed_targets = {CurrentTarget(7, "Google Chrome — Slack")};
+        std::string error;
+        std::optional<ApplicationIdentity> installed;
+        ok &= Check(!h.ResolveRequestedTarget("Slack", &error, &installed) && installed && installed->id == "com.tinyspeck.slackmacgap", "another app's title must not stand in for an installed app without a window");
+        h.applications[8] = {"com.tinyspeck.slackmacgap", "Slack"};
+        h.listed_targets.push_back({"window", 43, 8, "general"});
+        installed.reset();
+        const auto target = h.ResolveRequestedTarget("Slack", &error, &installed);
+        ok &= Check(target && target->id == 43 && !installed, "the installed app's own window must win over another app's title");
+        h.listed_targets.push_back({"window", 44, 8, "random"});
+        ok &= Check(!h.ResolveRequestedTarget("Slack", &error, &installed) && !installed && error.ends_with(": 43 44"), "several windows of the app must return only those choices and never open it again");
+        const auto chosen = h.ResolveRequestedTarget("window 44 — title changed since", &error, &installed);
+        ok &= Check(chosen && chosen->id == 44, "an exact selector must resolve after its title changes");
+    }
+    {
+        Harness h;
+        h.applications = {{7, {R"(C:\Program Files\Google\Chrome\chrome.exe)", "Google Chrome"}}, {8, {R"(C:\Windows\notepad.exe)", "Notepad"}}};
+        h.listed_targets = {CurrentTarget(8, "chrome ideas.txt"), {"window", 43, 7, "Inbox"}};
+        std::string error;
+        for (const char* name : {"Google Chrome", "Chrome", "chrome.exe", R"(c:\program files\google\chrome\CHROME.EXE)"})
+        {
+            const auto target = h.ResolveRequestedTarget(name, &error);
+            ok &= Check(target && target->id == 43, "an app must be found by its name when its window title does not contain it");
+        }
+        const auto titled = h.ResolveRequestedTarget("ideas.txt", &error);
+        ok &= Check(titled && titled->id == 42, "a window title must still resolve when no app matches");
+    }
+    {
+        Harness h;
         h.listed_targets = {CurrentTarget()};
         const std::string result = h.HandleCaptureFailure(Capture{"temporary"});
         ok &= Check(!h.revoked && h.Cleared() && h.m_frameSerial == 11 && result.find("Observe again") != std::string::npos, "existing target must retain grant");
@@ -202,7 +255,7 @@ def main() -> int:
     source = SOURCE.read_text()
     resolve_method = extract_method(
         source,
-        "\t\t\tstd::optional<Target> ResolveRequestedTarget(std::string query, std::string* error_out) const",
+        "\t\t\tstd::optional<Target> ResolveRequestedTarget(",
         "\t\t\tstd::optional<std::string> ValidateTargetPolicy(const Target& target, const AppSettings& settings) const",
     )
     capture_method = extract_method(
@@ -210,7 +263,12 @@ def main() -> int:
         "\t\t\tstd::string HandleCaptureFailure(const Capture& failed_capture)",
         "\t\t\tnlohmann::json CallTool(const std::string& name, const nlohmann::json& arguments)",
     )
-    harness = HARNESS.replace("RESOLVE_METHOD", resolve_method).replace("METHOD", capture_method)
+    application_methods = extract_method(
+        source,
+        "\tbool ApplicationNamedInTask(std::string_view prompt, std::string_view application)",
+        "\n\tstd::optional<std::string> ConvertPointerCoordinates",
+    )
+    harness = HARNESS.replace("APPLICATION_METHODS", application_methods).replace("RESOLVE_METHOD", resolve_method).replace("METHOD", capture_method)
     with tempfile.TemporaryDirectory(prefix="uam-capture-recovery-") as directory:
         directory_path = pathlib.Path(directory)
         source_path = directory_path / "check.cpp"

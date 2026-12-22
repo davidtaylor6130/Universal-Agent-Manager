@@ -86,6 +86,15 @@ capture the whole display and use pointer actions in any visible application on
 it. Typing and hotkeys require an exact window grant so keyboard focus cannot
 escape the selected target.
 
+An application is identified by its bundle identifier on macOS (its executable
+path when it has none) and by its executable path on Windows, never by a process
+identifier or window title. Saved application rules and task locks compare that
+identity without regard to letter case, and a rule saved earlier with a leading
+`pid:<number>|` is reduced to the application when settings load or save. The
+Windows name comes from the executable's version resource, else its file name; a
+packaged app is identified by the process inside its shared frame window, and a
+frame whose application cannot be resolved is refused.
+
 On macOS, exact-window pointer actions are posted to the owning process and
 Accessibility presses are preferred, so they do not normally move the user's
 physical cursor. A display has no owning process; its pointer actions use
@@ -352,6 +361,10 @@ apply to Windows.
   observation and pointer-action only.
 - Windows input requires an interactive foreground desktop and cannot control
   the UAC secure desktop.
+- UAM opens applications on macOS only. On Windows the application must already
+  have a window, and tool descriptions say so.
+- A packaged Windows app's executable path contains its version, so a saved rule
+  for it must be saved again after the app updates.
 - No local model engine, Linux implementation, remote desktop service, or
   unattended service-mode controller is included.
 

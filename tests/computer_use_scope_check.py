@@ -73,6 +73,8 @@ std::string ToLowerAscii(std::string_view value)
         if (character >= 'A' && character <= 'Z') character = static_cast<char>(character - 'A' + 'a');
     return result;
 }
+
+bool EqualsIgnoreCase(std::string_view left, std::string_view right) { return ToLowerAscii(left) == ToLowerAscii(right); }
 }
 
 namespace uam::computer_use {
@@ -153,6 +155,8 @@ int main()
     test_state::settings.computer_use_allowlist_enabled = true;
     const std::vector<uam::computer_use::Target> allowed = Harness{}.Visible(windows);
     ok &= uam::computer_use::Check(allowed.size() == 1 && allowed.front().id == 42, "restriction on must list only the allowed application window");
+    test_state::settings.computer_use_allowed_applications = {{"bundleid", "ORG.mozilla.firefox"}};
+    ok &= uam::computer_use::Check(Harness{}.Visible(windows).size() == 1, "identity letter case must not break a saved application");
     test_state::settings.computer_use_allowed_applications.clear();
     ok &= uam::computer_use::Check(Harness{}.Visible(windows).empty(), "enabled empty allowlist must block all windows");
     test_state::settings.computer_use_allowlist_enabled = false;
@@ -174,6 +178,12 @@ int main()
     test_state::control.clear();
     ok &= uam::computer_use::Check(Harness{}.Check(firefox) == std::nullopt, "named Firefox must permit");
     ok &= uam::computer_use::Check(Harness{}.Check(uam).has_value(), "unnamed UAM app must deny");
+    const ApplicationIdentity chrome{R"(C:\Program Files\Google\Chrome\chrome.exe)", "Google Chrome"};
+    test_state::task = R"({"id":"task-1","prompt":"Open the page in Chrome"})";
+    ok &= uam::computer_use::Check(Harness{}.Check(chrome, "chrome") == std::nullopt, "the everyday part of an app name must permit");
+    ok &= uam::computer_use::Check(Harness{}.Check(firefox, "chrome").has_value(), "a named app must not permit another app");
+    ok &= uam::computer_use::Check(Harness{}.Check(chrome, "Google Chrome Beta").has_value(), "a target the message does not name must deny");
+    test_state::task = R"({"id":"task-1","prompt":"Open Firefox"})";
 
     test_state::control = R"({"applicationId":"org.mozilla.firefox","applicationTitle":"Firefox","taskId":"task-1"})";
     ok &= uam::computer_use::Check(Harness{}.Check(safari).has_value(), "same-task Safari must deny");

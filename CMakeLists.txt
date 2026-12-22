@@ -986,6 +986,7 @@ elseif(WIN32)
     user32
     uiautomationcore
     windowscodecs
+    version
     ws2_32
     # Last, so the libraries above (kernel32 named here, because MSVC appends its standard libraries after every
     # target library) resolve first: the umbrella would otherwise bind user32 and similar functions to load-time
@@ -1001,7 +1002,7 @@ if((APPLE AND UAM_MACOS_BUNDLE) OR WIN32)
 endif()
 if(WIN32)
   # Product system libraries that are not in CEF's list are delay-loaded too; the linker ignores unused entries.
-  target_link_options(universal_agent_manager PRIVATE ${UAM_CEF_DELAYLOAD_FLAGS} /DELAYLOAD:dnsapi.dll /DELAYLOAD:windowscodecs.dll)
+  target_link_options(universal_agent_manager PRIVATE ${UAM_CEF_DELAYLOAD_FLAGS} /DELAYLOAD:dnsapi.dll /DELAYLOAD:version.dll /DELAYLOAD:windowscodecs.dll)
   # bootstrap.exe loads the DLL named after itself, so the name must stay universal_agent_manager.dll. Keep the
   # DLL's import library out of the packaged folder; nothing links against it.
   set_target_properties(universal_agent_manager PROPERTIES PREFIX "" ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/uam-import-library")
@@ -2098,6 +2099,7 @@ if(UAM_BUILD_TESTS)
       user32
       uiautomationcore
       windowscodecs
+      version
       ws2_32
     )
     add_custom_command(TARGET uam_core_tests POST_BUILD

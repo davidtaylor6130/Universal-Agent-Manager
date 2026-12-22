@@ -241,6 +241,22 @@ UAM_TEST(ComputerUseSettingsRoundTripPreservesStableApplicationPolicy)
 	UAM_ASSERT_EQ(loaded.computer_use_allowed_applications[1].identity_kind, std::string("executablepath"));
 }
 
+UAM_TEST(ComputerUseSettingsKeepRulesSavedWithAProcessNumber)
+{
+	TempDir temp("uam-computer-use-process-rules");
+	AppSettings settings;
+	settings.computer_use_allowed_applications = {
+	    {"bundleId", "pid:812|com.apple.TextEdit"}, {"bundleId", "com.apple.TextEdit"},
+	    {"executablePath", R"(pid:44|C:\Windows\notepad.exe)"}, {"executablePath", "/opt/pid:7|tool"}, {"bundleId", "pid:9|"}};
+	const fs::path path = temp.root / "settings.txt";
+	UAM_ASSERT(SettingsStore::Save(path, settings));
+	AppSettings loaded;
+	UAM_ASSERT(SettingsStore::Load(path, loaded).loaded);
+	const std::vector<ComputerUseApplicationRule> expected = {
+	    {"bundleid", "com.apple.TextEdit"}, {"executablepath", R"(C:\Windows\notepad.exe)"}, {"executablepath", "/opt/pid:7|tool"}};
+	UAM_ASSERT_EQ(loaded.computer_use_allowed_applications, expected);
+}
+
 UAM_TEST(ComputerUseCodexLaunchSelectsExactlyOneController)
 {
 	const auto has_pair = [](const std::vector<std::string>& arguments,
@@ -382,6 +398,13 @@ UAM_TEST(ComputerUseToolSurfaceIsSmallBoundedAndAnnotated)
 	UAM_ASSERT(tools[0]["inputSchema"]["additionalProperties"] == false);
 	UAM_ASSERT(tools[0]["inputSchema"]["properties"].contains("target"));
 	UAM_ASSERT_EQ(tools[0]["inputSchema"]["properties"]["target"].value("maxLength", 0), 160);
+#if defined(__APPLE__)
+	constexpr bool opens_applications = true;
+#else
+	constexpr bool opens_applications = false;
+#endif
+	for (const std::string& text : {tools[0].value("description", ""), tools[0]["inputSchema"]["properties"]["target"].value("description", "")})
+		UAM_ASSERT_EQ(text.find("opened automatically") != std::string::npos, opens_applications);
 	UAM_ASSERT_EQ(tools[1]["inputSchema"]["properties"]["durationMs"].value("maximum", 0), 2000);
 	UAM_ASSERT(tools[1]["inputSchema"]["properties"].contains("elementId"));
 	UAM_ASSERT(tools[1]["inputSchema"]["properties"].contains("clickCount"));

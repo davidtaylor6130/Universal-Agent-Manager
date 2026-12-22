@@ -137,10 +137,11 @@ namespace uam::computer_use
 				NSRunningApplication* application = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
 				if (application == nil)
 					return {};
-				NSString* bundle = application.bundleIdentifier ?: @"";
+				// The identity names the application, not this process, so approvals and saved rules survive a restart.
+				NSString* identity = application.bundleIdentifier.length > 0 ? application.bundleIdentifier : application.executableURL.path ?: @"";
 				NSString* title = application.localizedName ?: application.executableURL.lastPathComponent ?: @"Application";
 				return {
-				    "pid:" + std::to_string(pid) + "|" + std::string(bundle.UTF8String ?: ""),
+				    std::string(identity.UTF8String ?: ""),
 				    std::string(title.UTF8String ?: "Application"),
 				};
 			}

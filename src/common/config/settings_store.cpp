@@ -630,9 +630,13 @@ constexpr std::string_view kActiveProviderIdKey = "active_provider_id";
 		for (const ComputerUseApplicationRule& rule : settings.computer_use_allowed_applications)
 		{
 			const std::string kind = uam::strings::ToLowerAscii(uam::strings::Trim(rule.identity_kind));
-			const std::string identity = uam::strings::Trim(rule.identity);
-			if ((kind == "bundleid" || kind == "executablepath") && !identity.empty())
-				allowed.push_back({kind, identity});
+			std::string identity = uam::strings::Trim(rule.identity);
+			// Rules saved with a leading "pid:<number>|" named one run of the application; keep only the application.
+			if (const std::size_t separator = identity.find('|'); identity.starts_with("pid:") && separator != std::string::npos && separator > 4 && identity.find_first_not_of("0123456789", 4) == separator)
+				identity.erase(0, separator + 1);
+			const ComputerUseApplicationRule normalized{kind, identity};
+			if ((kind == "bundleid" || kind == "executablepath") && !identity.empty() && std::ranges::find(allowed, normalized) == allowed.end())
+				allowed.push_back(normalized);
 		}
 		settings.computer_use_allowed_applications = std::move(allowed);
 		uam::editor_file_associations::AppendMissingDefaultEditorGroups(settings);
