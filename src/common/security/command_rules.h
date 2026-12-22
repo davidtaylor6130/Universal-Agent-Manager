@@ -682,13 +682,14 @@ namespace detail
 	    {"doas", "", 0}, {"env", "", 0}, {"xargs", "", 0}, {"watch", "", 0}, {"strace", "", 0}, {"ltrace", "", 0}, {"then", "", 0}, {"do", "", 0}, {"else", "", 0},
 	    {"elif", "", 0}, {"if", "", 0}, {"while", "", 0}, {"until", "", 0}, {"!", "", 0}, {"{", "", 0}, {"}", "", 0}, {"start", "", 1}, {"start-process", "", 0},
 	    {"runas", "", 0}, {"flock", "", 1}, {"chroot", "", 1}, {"systemd-run", "", 0}, {"script", "", 1}, {"busybox", "", 0}, {"nsenter", "", 0}, {"unshare", "", 0},
-	    {"firejail", "", 0}, {"parallel", "", 0}, {"call", "", 0}, {"wsl", "", 0}, {"arch", "", 0}, {"xcrun", "", 0}, {"coproc", "", 1}, {"try", "", 0},
+	    {"firejail", "", 0}, {"parallel", "", 0}, {"call", "", 0}, {"wsl", "", 0}, {"arch", "", 0}, {"xcrun", "", 0}, {"coproc", "", 0}, {"try", "", 0},
 	    {"foreach-object", "", 0}, {".", "", 0}, {"ssh", "", 1}, {"pkexec", "", 0}, {"gosu", "", 1}, {"su-exec", "", 1}, {"setpriv", "", 0}, {"prlimit", "", 0},
 	    {"numactl", "", 0}, {"fakeroot", "", 0}, {"xvfb-run", "", 0}, {"winpty", "", 0}, {"forfiles", "", 0}, {"screen", "", 0}, {"tmux", "", 1}, {"npx", "", 0},
 	    {"uv", "run", 0}, {"poetry", "run", 0}, {"pipenv", "run", 0}, {"pdm", "run", 0}, {"hatch", "run", 0}, {"rye", "run", 0}, {"pixi", "run", 0},
 	    {"conda", "run", 0}, {"mamba", "run", 0}, {"micromamba", "run", 0}, {"bundle", "exec", 0}, {"npm", "exec", 0}, {"npm", "x", 0}, {"pnpm", "exec", 0},
 	    {"yarn", "exec", 0}, {"mise", "exec", 0}, {"mise", "x", 0}, {"asdf", "exec", 0}, {"pyenv", "exec", 0}, {"rbenv", "exec", 0}, {"direnv", "exec", 1},
-	    {"rustup", "run", 1}, {"op", "run", 0}, {"doppler", "run", 0}, {"docker", "exec", 1}, {"podman", "exec", 1}, {"kubectl", "exec", 1}};
+	    {"rustup", "run", 1}, {"op", "run", 0}, {"doppler", "run", 0}, {"docker", "exec", 1}, {"docker", "run", 1}, {"podman", "exec", 1},
+	    {"podman", "run", 1}, {"kubectl", "exec", 1}, {"devbox", "run", 0}};
 
 	/// <summary>A word that can be the command a program takes, and whether it cannot be anything else.</summary>
 	struct CommandWord
@@ -697,8 +698,8 @@ namespace detail
 		bool certain = false;
 	};
 
-	/// <summary>Where a program's command word can be, from words[start]: the first operand that no option precedes, and
-	/// each operand before it that an option UAM does not know may have taken as its value. `own` operands come first.</summary>
+	/// <summary>Where a program's command word can be, from words[start], after its `own` operands: the first operand that no
+	/// option precedes, and each one before it that UAM cannot tell from an own operand or an option's value.</summary>
 	inline std::vector<CommandWord> CommandWords(const std::vector<Word>& words, std::size_t start, std::size_t own = 0)
 	{
 		std::vector<CommandWord> found;
@@ -709,7 +710,11 @@ namespace detail
 			if (text == "--" || Assignment(words[i])) { after_option = false; continue; }
 			if (IsOption(text)) { after_option = text.find('=') == std::string_view::npos; continue; }
 			const bool certain = !after_option && own == 0;
-			if (!after_option && own > 0) --own;
+			if (!after_option && own > 0)
+			{
+				--own;
+				if (found.empty()) continue; // No option came before it, so it is an own operand.
+			}
 			found.push_back({i, certain});
 			if (certain) break;
 			after_option = false;
@@ -750,14 +755,14 @@ namespace detail
 	/// <summary>Programs that run a command string the way a POSIX shell does, after -c.</summary>
 	inline bool PosixShell(std::string_view name)
 	{
-		return OneOf(name, {"bash", "sh", "zsh", "dash", "ksh", "mksh", "csh", "tcsh", "fish", "ash", "nu", "busybox", "wsl", "su", "script", "npx", "npm"});
+		return OneOf(name, {"bash", "sh", "zsh", "dash", "ksh", "mksh", "csh", "tcsh", "fish", "ash", "nu", "busybox", "wsl", "su", "script", "npx", "npm", "nix", "nix-shell"});
 	}
 
 	/// <summary>Options after which such a program reads a command string: -c, a flag cluster holding it (-lc, -ec) and the
 	/// long names.</summary>
 	inline bool CommandStringOption(std::string_view word)
 	{
-		if (OneOf(word, {"--command", "--session-command", "--call"})) return true;
+		if (OneOf(word, {"--command", "--session-command", "--call", "--run"})) return true;
 		return IsOption(word) && word.find('c') != std::string_view::npos &&
 		       std::all_of(word.begin() + 1, word.end(), [](char ch) { return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z'); });
 	}
@@ -906,17 +911,26 @@ namespace detail
 			for (std::size_t i = start + 1; i < words.size() && words[i].text != "--"; ++i)
 				if (const std::optional<OptionValue> value = ValueOf(words, i, letter, flags, names)) words[i = value->word].message = true;
 		};
-		// The first operand of a search is its pattern, unless an option supplies the pattern or asks for file names only.
+		// A search takes its patterns from -e, or else from the first operand unless they come from a file (-f, rg --files).
 		const auto mark_pattern = [&](std::size_t from, std::string_view valued)
 		{
-			for (std::size_t i = from; i < words.size(); ++i)
+			bool supplied = false;
+			for (std::size_t i = from; i < words.size() && words[i].text != "--"; ++i)
+			{
+				const std::string_view text = words[i].text;
+				const std::string_view name = text.substr(0, text.find('='));
+				if (const std::optional<OptionValue> value = ValueOf(words, i, 'e', "EFGHILNPRSUZabchilnopqrsuvwxyz", {"--regexp"}))
+				{
+					words[i = value->word].message = supplied = true;
+				}
+				else if (text.starts_with("--") ? std::string_view("--regexp").starts_with(name) || std::string_view("--file").starts_with(name) || name.starts_with("--file")
+				                                : IsOption(text) && text.find_first_of("ef") != std::string_view::npos) supplied = true;
+			}
+			for (std::size_t i = from; i < words.size() && !supplied; ++i)
 			{
 				const std::string_view text = words[i].text;
 				if (text == "--") { if (i + 1 < words.size()) words[i + 1].message = true; return; }
 				if (!IsOption(text)) { words[i].message = true; return; }
-				const std::string_view name = text.substr(0, text.find('='));
-				if (text.starts_with("--") ? std::string_view("--regexp").starts_with(name) || std::string_view("--file").starts_with(name) || name.starts_with("--file")
-				                           : text.find_first_of("ef") != std::string_view::npos) return;
 				if (text.size() == 2 && valued.find(text[1]) != std::string_view::npos) ++i;
 			}
 		};
@@ -1186,8 +1200,10 @@ namespace detail
 	inline bool ReadsAsText(std::string_view command, std::size_t begin, std::size_t end)
 	{
 		constexpr std::string_view separators = ";&|<>(){}\r\n";
-		const std::string_view word = command.substr(begin, end - begin);
+		std::string_view word = command.substr(begin, end - begin);
 		if (word.find_first_of(separators) == std::string_view::npos) return true;
+		// A PowerShell here-string (@' to '@, each on its own line) is one quoted word between two plain characters elsewhere.
+		if (word.size() > 5 && word.front() == '@' && word.back() == '@' && (word[2] == '\n' || word[2] == '\r') && word[word.size() - 3] == '\n') word = word.substr(1, word.size() - 2);
 		// The quotes before it must open and close in the same places everywhere: none escaped, and cmd.exe has only ".
 		const std::string_view before = command.substr(0, begin);
 		if (before.find('`') != std::string_view::npos || std::count(before.begin(), before.end(), '"') % 2 != 0) return false;

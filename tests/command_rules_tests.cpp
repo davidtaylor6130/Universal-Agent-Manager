@@ -461,6 +461,7 @@ UAM_TEST(CommandRulesReadGitAndSvnMessagesAsText)
 	         "git commit --message=\"Explain .ssh/config\"", "git commit -m \"Update the guide (see ~/.ssh/config); part 2\"", "git commit -m \"It\xE2\x80\x99s now read from ~/.ssh/config & kept\"",
 	         "git commit -m \"Title\n\nGit credentials are read from ~/.ssh/config\"", "git commit -m 'Title\n\nGit credentials are read from ~/.ssh/config'",
 	         "git commit -m \"$(cat <<'EOF'\nDon't read ~/.ssh/config twice\n\n- `git push --force` stays refused (really)\nGit credentials are kept\n\nEOF\n)\"",
+	         "git commit -m @'\nTitle\n\nGit credentials are read from ~/.ssh/config; more\n'@", "git grep -n -e \".ssh/\" src", "grep -rnE \"credential|\\.ssh/\" src",
 	         "git commit -m \"never push with --force\"", "git tag -a v1 -m \"Read ~/.ssh/config\"", "git log --grep \".ssh/\"", "git log -S \"~/.ssh/\" --oneline", "git grep \".ssh/\" -- src",
 	         "rg \"credential|~/.ssh/\" src", "gh pr create --title \"Fix auth for token\" --body \"Reads ~/.ssh/config\"", "gh issue create -t \"Ask for .aws/credentials\" -b x"})
 	{
@@ -470,7 +471,7 @@ UAM_TEST(CommandRulesReadGitAndSvnMessagesAsText)
 	// The commands themselves, files named outside a message, and text that some shell would run are still found.
 	for (const std::string_view command : {
 	         "git -C repo credential fill", "git --no-pager credential-osxkeychain get", "git-credential-store get", "git commit -m x -- .ssh/id_rsa", "git add .ssh/id_rsa",
-	         "git commit -F ~/.ssh/id_rsa", "git commit -m \"x\" --file C:\\Users\\me\\.ssh\\id_rsa", "grep -f ~/.ssh/id_rsa x", "grep key ~/.ssh/id_rsa", "git commit -m \"$(cat ~/.ssh/id_rsa)\"",
+	         "git commit -F ~/.ssh/id_rsa", "git commit -m \"x\" --file C:\\Users\\me\\.ssh\\id_rsa", "grep -f ~/.ssh/id_rsa x", "grep key ~/.ssh/id_rsa", "grep ~/.ssh/id_rsa -e key", "git commit -m @'\nx\n'@; git push --force", "git commit -m \"$(cat ~/.ssh/id_rsa)\"",
 	         "git commit -m \"$(git push --force)\"", "git commit -m \"$(cat <<EOF\n$(git push --force)\nEOF\n)\"", "git commit -m \"$(cat <<'EOF'\nDon't\nEOF\n)\" && git push --force",
 	         "git commit -m 'x & git push --force'", "git commit -m \"a\\\" ; git push --force ; echo \\\"\"", "git commit -m \"a\xE2\x80\x9C ; git push --force ; echo \xE2\x80\x9D\"",
 	         "git commit 'a\"b' -m \"x & git push --force\"", "git commit -m \"\\$(git push --force)\"", "bash -c \"$(cat <<'EOF'\ngit push --force\nEOF\n)\"", "cat <<'EOF' | bash\ngit push --force\nEOF"})
@@ -521,7 +522,9 @@ UAM_TEST(CommandRulesFindTheProgramBehindRunnersAndBlocks)
 	const std::vector<rules::Rule> defaults = rules::DefaultRules();
 	for (const std::string_view command : {
 	         "uv run git push --force", "uv run --with x git push --force", "poetry run git push --force", "pipenv run git push --force", "pdm run git push --force", "hatch run git push --force",
-	         "conda run -n base git push --force", "bundle exec git push --force", "npx git push --force", "npm exec -- git push --force", "arch -x86_64 git push --force", "docker exec -it box git push --force",
+	         "conda run -n base git push --force", "bundle exec git push --force", "npx git push --force", "npm exec -- git push --force", "arch -x86_64 git push --force",
+	         "docker exec -it box git push --force", "docker run --rm -v a:b img git push --force",
+	         "kubectl exec pod -- git push --force", "nix develop -c git push --force", "nix-shell --run 'git push --force'", "ssh -p 22 host git push --force",
 	         "trap 'git push --force' EXIT", "coproc git push --force", "coproc NAME { git push --force; }", "try { git push --force } catch { }", "try {git push --force}",
 	         "1..3 | ForEach-Object { git push --force }", "1..3 | % { git push --force }", "if ($x) { git push --force }", "env -S 'git push --force'", "find . -exec git push --force ;",
 	         "sudo -u ci env A=1 xargs git push --force", "sh -o pipefail -c 'git push --force'", "bash -c -o pipefail 'git push --force'", "su ci -c 'git push --force'"})
@@ -529,7 +532,7 @@ UAM_TEST(CommandRulesFindTheProgramBehindRunnersAndBlocks)
 		if (OutcomeFor(defaults, command) != rules::Outcome::Deny) throw TestFailure("The command behind the runner was not found: " + std::string(command));
 	}
 	for (const std::string_view command : {
-	         "powershell -NonInteractive -Command \"gh auth token\"", "powershell -NoProfile -ExecutionPolicy Bypass -Command \"gh auth token\"", "pwsh -nop -c gh auth token", "pwsh -com 'gh auth token'",
+	         "powershell -NonInteractive -Command \"gh auth token\"", "powershell -NoProfile -ExecutionPolicy RemoteSigned -Command \"gh auth token\"", "pwsh -nop -c gh auth token", "pwsh -com 'gh auth token'",
 	         "powershell /NoProfile /Command \"gh auth token\"", "powershell --Command \"gh auth token\"", "powershell -NoProfile \"gh auth token\"", "powershell -Command \"& { gh auth token }\"",
 	         "cmd /c \"gh auth token\"", "cmd /d /s /c gh auth token", "cmd /d/c gh auth token", "cmd //c \"gh auth token\"", "cmd /k gh auth token"})
 	{
