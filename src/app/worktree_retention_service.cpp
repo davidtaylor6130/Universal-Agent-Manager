@@ -21,15 +21,17 @@ namespace uam
 	{
 		constexpr std::string_view kManagedSnapshotPrefix = "managed-repository-";
 
-		std::string ManagedSnapshotName(const std::string& chat_id)
+		/// Protects a chat's snapshot under both key spellings, so one written before keys were padded stays protected.
+		void ProtectSnapshotNames(std::unordered_set<std::string>& names, const std::string& chat_id)
 		{
-			return std::string(kManagedSnapshotPrefix) + hashing::Hex64(hashing::Fnv1a64(chat_id));
+			const std::uint64_t hash = hashing::Fnv1a64(chat_id);
+			names.insert(std::string(kManagedSnapshotPrefix) + hashing::WorktreeStorageKey(hash));
+			names.insert(std::string(kManagedSnapshotPrefix) + hashing::Hex64(hash));
 		}
 
 		bool IsManagedSnapshotName(const std::string& name)
 		{
-			return name.size() == kManagedSnapshotPrefix.size() + 16 && name.starts_with(kManagedSnapshotPrefix) &&
-			    name.find_first_not_of("0123456789abcdef", kManagedSnapshotPrefix.size()) == std::string::npos;
+			return name.starts_with(kManagedSnapshotPrefix) && hashing::IsWorktreeStorageKey(std::string_view(name).substr(kManagedSnapshotPrefix.size()));
 		}
 	}
 
@@ -94,8 +96,8 @@ namespace uam
 		for (const ResourceCollection& collection : app.resource_collections)
 			for (const ResourceReference& reference : collection.references)
 				if (reference.type == "file" || reference.type == "desktop-app") snapshot.protected_paths.push_back(paths::PathFromUtf8(reference.target));
-		for (const std::string& id : chat_ids) snapshot.protected_snapshot_names.insert(ManagedSnapshotName(id));
-		for (const std::string& id : snapshot.agent_transcript_ids) snapshot.protected_snapshot_names.insert(ManagedSnapshotName(id));
+		for (const std::string& id : chat_ids) ProtectSnapshotNames(snapshot.protected_snapshot_names, id);
+		for (const std::string& id : snapshot.agent_transcript_ids) ProtectSnapshotNames(snapshot.protected_snapshot_names, id);
 		snapshot.known_chat_ids = std::move(chat_ids);
 		return true;
 	}
@@ -117,7 +119,7 @@ namespace uam
 			if (iterator->path().extension() != ".json") continue;
 			if (paths::IsLinkOrReparsePointNoThrow(iterator->path()) || !iterator->is_regular_file(error) || error) return false;
 			const std::string id = paths::Utf8PathString(iterator->path().stem());
-			protected_snapshot_names.insert(ManagedSnapshotName(id));
+			ProtectSnapshotNames(protected_snapshot_names, id);
 			if (snapshot.known_chat_ids.contains(id)) continue;
 			const std::optional<ChatSession> chat = ChatRepository::LoadLocalChatSummaryReadOnly(snapshot.data_root, id);
 			if (!chat) return false;
@@ -180,7 +182,7 @@ namespace uam
 			if (++visited >= 4096 || stop.stop_requested() || std::chrono::steady_clock::now() >= deadline || result.candidates.size() >= 32) break;
 			const std::filesystem::path bucket = bucket_iterator->path();
 			const std::string key = paths::Utf8PathString(bucket.filename());
-			if (key.empty() || key.size() > 16 || key.find_first_not_of("0123456789abcdef") != std::string::npos ||
+			if (!hashing::IsWorktreeStorageKey(key) ||
 			    paths::IsLinkOrReparsePointNoThrow(bucket) || !paths::IsDirectoryNoThrow(bucket)) continue;
 			std::deque<std::pair<std::filesystem::path, int>> directories{{bucket, 0}};
 			while (!directories.empty() && visited < 4096 && result.candidates.size() < 32 && !stop.stop_requested() && std::chrono::steady_clock::now() < deadline)
@@ -234,7 +236,7 @@ namespace uam
 						// A plain-folder snapshot's repository lives in this bucket; its worktrees follow the same rules.
 						const std::string source_name = paths::Utf8PathString(source.filename());
 						const bool managed_source = IsManagedSnapshotName(source_name) && paths::Utf8PathString(source.parent_path().filename()) == key;
-						if ((managed_source ? protected_snapshot_names.contains(source_name) : hashing::Hex64(hashing::Fnv1a64(paths::NormalizedPortablePathString(source))) != key) ||
+						if ((managed_source ? protected_snapshot_names.contains(source_name) : !hashing::MatchesWorktreeStorageKey(key, hashing::Fnv1a64(paths::NormalizedPortablePathString(source)))) ||
 						    paths::IsSameOrInsideRoot(path, source)) continue;
 						GitWorktreeRetentionCandidate candidate;
 						if (worktrees.InspectRetentionCandidate(snapshot.data_root, source, path, protected_paths, candidate, stop, snapshot.retention_days))

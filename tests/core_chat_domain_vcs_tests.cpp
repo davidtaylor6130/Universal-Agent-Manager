@@ -1574,7 +1574,7 @@ UAM_TEST(GitWorktreeNamesUseAgentAndTitleWithSafeFallbacksAndCollisions)
 		UAM_ASSERT_EQ(chat.workspace_branch_name, cases[index].second);
 		const fs::path worktree = uam::paths::PathFromUtf8(chat.workspace_worktree_directory);
 #if defined(_WIN32)
-		const std::string repo_key = uam::hashing::Hex64(uam::hashing::Fnv1a64(uam::paths::NormalizedPortablePathString(repo)));
+		const std::string repo_key = uam::hashing::Hex64Padded(uam::hashing::Fnv1a64(uam::paths::NormalizedPortablePathString(repo)));
 		const fs::path original_path = app.data_root / "worktrees" / repo_key / uam::paths::PathFromUtf8(cases[index].second);
 		if (uam::paths::Utf8PathString(uam::paths::AbsolutePathNoThrow(original_path) / ".git").size() > 220)
 		{
@@ -1639,7 +1639,7 @@ UAM_TEST(GitWorktreeWindowsPhysicalBudgetPreservesBranchesAndCleanup)
 	};
 	// The service keys worktrees by Git's verified top level, which Git for Windows reports in
 	// long-name form even when the runner's TEMP uses an 8.3 alias such as RUNNER~1.
-	const std::string repo_key = uam::hashing::Hex64(uam::hashing::Fnv1a64(uam::paths::NormalizedPortablePathString(uam::paths::PathFromUtf8(git_output("rev-parse --show-toplevel")))));
+	const std::string repo_key = uam::hashing::Hex64Padded(uam::hashing::Fnv1a64(uam::paths::NormalizedPortablePathString(uam::paths::PathFromUtf8(git_output("rev-parse --show-toplevel")))));
 	uam::AppState app;
 	app.data_root = temp.root / "data";
 	const std::size_t initial_parent_bytes = uam::paths::Utf8PathString(fs::weakly_canonical(app.data_root / "worktrees" / repo_key / "review")).size();
@@ -2113,7 +2113,7 @@ UAM_TEST(GitWorktreeServiceIsolatesSvnAndPlainFoldersWithManagedLocalGit)
 	UAM_ASSERT(created.status.managed_repository);
 	UAM_ASSERT(created.status.is_svn_workspace);
 	const fs::path svn_worktree = app.chats.front().workspace_worktree_directory;
-	const fs::path svn_repository = svn_worktree.parent_path().parent_path() / ("managed-repository-" + uam::hashing::Hex64(uam::hashing::Fnv1a64(app.chats.front().id)));
+	const fs::path svn_repository = svn_worktree.parent_path().parent_path() / ("managed-repository-" + uam::hashing::Hex64Padded(uam::hashing::Fnv1a64(app.chats.front().id)));
 	UAM_ASSERT_EQ(ReadFile(svn_worktree / "app.txt"), std::string("local baseline edit\n"));
 	UAM_ASSERT(!fs::exists(svn_worktree / ".svn"));
 	UAM_ASSERT(!fs::exists(svn_worktree / ".UAM"));
@@ -2138,7 +2138,7 @@ UAM_TEST(GitWorktreeServiceIsolatesSvnAndPlainFoldersWithManagedLocalGit)
 	app.chats.push_back(std::move(concurrent));
 	UAM_ASSERT(service.CreateForChat(app, app.chats.back()).ok);
 	const fs::path concurrent_worktree = app.chats.back().workspace_worktree_directory;
-	const fs::path concurrent_repository = concurrent_worktree.parent_path().parent_path() / ("managed-repository-" + uam::hashing::Hex64(uam::hashing::Fnv1a64(app.chats.back().id)));
+	const fs::path concurrent_repository = concurrent_worktree.parent_path().parent_path() / ("managed-repository-" + uam::hashing::Hex64Padded(uam::hashing::Fnv1a64(app.chats.back().id)));
 	UAM_ASSERT(concurrent_repository != svn_repository);
 
 	UAM_ASSERT(uam::io::WriteTextFile(svn_worktree / "app.txt", "discarded change\n"));
@@ -2162,7 +2162,7 @@ UAM_TEST(GitWorktreeServiceIsolatesSvnAndPlainFoldersWithManagedLocalGit)
 	UAM_ASSERT(created.status.managed_repository);
 	UAM_ASSERT(!created.status.is_svn_workspace);
 	const fs::path plain_worktree = app.chats.front().workspace_worktree_directory;
-	const fs::path plain_repository = plain_worktree.parent_path().parent_path() / ("managed-repository-" + uam::hashing::Hex64(uam::hashing::Fnv1a64(app.chats.front().id)));
+	const fs::path plain_repository = plain_worktree.parent_path().parent_path() / ("managed-repository-" + uam::hashing::Hex64Padded(uam::hashing::Fnv1a64(app.chats.front().id)));
 	UAM_ASSERT(uam::io::WriteTextFile(plain_worktree / "app.txt", "ported committed change\n"));
 	UAM_ASSERT(uam::io::WriteTextFile(plain_worktree / "new.txt", "new file\n"));
 	UAM_ASSERT(RunGitForTest(plain_worktree, "add -A"));

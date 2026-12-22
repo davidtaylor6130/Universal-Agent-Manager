@@ -348,11 +348,25 @@ namespace uam
 			return nearest.svn ? LocalSnapshotSource::Svn : LocalSnapshotSource::Plain;
 		}
 
+		/// `parent/<prefix><padded key>`, or the older unpadded name when only that folder exists, so storage written before
+		/// keys were padded keeps resolving. Only a key with a leading zero has two spellings, so the check rarely touches the disk.
+		std::filesystem::path KeyedStorageFolder(const std::filesystem::path& parent, std::string_view prefix, const std::uint64_t value)
+		{
+			const std::filesystem::path padded = parent / uam::paths::PathFromUtf8(std::string(prefix) + uam::hashing::WorktreeStorageKey(value));
+			const std::string legacy_key = uam::hashing::Hex64(value);
+			if (legacy_key.size() == 16) return padded;
+			const std::filesystem::path legacy = parent / uam::paths::PathFromUtf8(std::string(prefix) + legacy_key);
+			return !uam::paths::PathExistsNoThrow(padded) && uam::paths::PathExistsNoThrow(legacy) ? legacy : padded;
+		}
+
+		std::filesystem::path WorktreeBucket(const std::filesystem::path& data_root, const std::filesystem::path& source_root)
+		{
+			return KeyedStorageFolder(data_root / "worktrees", {}, uam::hashing::Fnv1a64(uam::paths::NormalizedPortablePathString(source_root)));
+		}
+
 		std::filesystem::path WorktreeRootForChat(const AppState& app, const std::filesystem::path& source_root, const std::string& relative_name)
 		{
-			const std::string normalized_source_root = uam::paths::NormalizedPortablePathString(source_root);
-			const std::string repo_key = uam::hashing::Hex64(uam::hashing::Fnv1a64(normalized_source_root));
-			const std::filesystem::path root = app.data_root / "worktrees" / repo_key;
+			const std::filesystem::path root = WorktreeBucket(app.data_root, source_root);
 			return relative_name.empty() ? root : root / uam::paths::PathFromUtf8(relative_name);
 		}
 
@@ -393,11 +407,27 @@ namespace uam
 			return true;
 		}
 
+		/// Both spellings of a source's bucket, padded first; one when its key has no leading zero. No disk access.
+		std::vector<std::filesystem::path> WorktreeBucketSpellings(const std::filesystem::path& data_root, const std::filesystem::path& source_root)
+		{
+			const std::uint64_t key = uam::hashing::Fnv1a64(uam::paths::NormalizedPortablePathString(source_root));
+			std::vector<std::filesystem::path> buckets{data_root / "worktrees" / uam::hashing::WorktreeStorageKey(key)};
+			if (const std::string legacy = uam::hashing::Hex64(key); legacy.size() < 16) buckets.push_back(data_root / "worktrees" / legacy);
+			return buckets;
+		}
+
+		/// A chat's existing snapshot under any spelling of its bucket and name, so a chat isolated before keys were padded
+		/// keeps it even after a padded bucket appears; otherwise where a new one goes.
 		std::filesystem::path ManagedRepositoryRoot(const AppState& app, const std::filesystem::path& source_root, const std::string& chat_id)
 		{
-			const std::string normalized_source_root = uam::paths::NormalizedPortablePathString(source_root);
-			const std::string repo_key = uam::hashing::Hex64(uam::hashing::Fnv1a64(normalized_source_root));
-			return app.data_root / "worktrees" / repo_key / ("managed-repository-" + uam::hashing::Hex64(uam::hashing::Fnv1a64(chat_id)));
+			const std::uint64_t id = uam::hashing::Fnv1a64(chat_id);
+			const std::vector<std::filesystem::path> buckets = WorktreeBucketSpellings(app.data_root, source_root);
+			const std::string legacy_name = "managed-repository-" + uam::hashing::Hex64(id);
+			if (buckets.size() > 1 || legacy_name.size() < std::string_view("managed-repository-").size() + 16)
+				for (const std::filesystem::path& bucket : buckets)
+					for (const std::string& name : {"managed-repository-" + uam::hashing::WorktreeStorageKey(id), legacy_name})
+						if (uam::paths::PathExistsNoThrow(bucket / uam::paths::PathFromUtf8(name))) return bucket / uam::paths::PathFromUtf8(name);
+			return KeyedStorageFolder(WorktreeBucket(app.data_root, source_root), "managed-repository-", id);
 		}
 
 		bool PathIsWithin(const std::filesystem::path& candidate, const std::filesystem::path& parent)
@@ -415,14 +445,27 @@ namespace uam
 			return true;
 		}
 
-		/// `<data root>/worktrees/<16 hex>/managed-repository-<16 hex>`: a plain-folder snapshot that UAM owns.
+		/// The bucket of `source_root`, in either spelling, that strictly contains `path` (absolute and normal), or empty.
+		/// A worktree made before keys were padded stays owned after a padded bucket for the same source appears.
+		std::filesystem::path OwningWorktreeBucket(const std::filesystem::path& data_root, const std::filesystem::path& source_root, const std::filesystem::path& path)
+		{
+			const std::filesystem::path actual = uam::paths::AbsolutePathNoThrow(path).lexically_normal();
+			for (const std::filesystem::path& spelling : WorktreeBucketSpellings(data_root, source_root))
+			{
+				const std::filesystem::path bucket = uam::paths::AbsolutePathNoThrow(spelling).lexically_normal();
+				if (actual != bucket && PathIsWithin(actual, bucket)) return bucket;
+			}
+			return {};
+		}
+
+		/// `<data root>/worktrees/<key>/managed-repository-<key>`: a plain-folder snapshot that UAM owns. Keys may be the older unpadded form.
 		bool IsManagedSnapshotRepository(const std::filesystem::path& data_root, const std::filesystem::path& repository)
 		{
-			const auto is_key = [](const std::string& value) { return value.size() == 16 && value.find_first_not_of("0123456789abcdef") == std::string::npos; };
 			const std::string name = uam::paths::Utf8PathString(repository.filename());
 			constexpr std::string_view prefix = "managed-repository-";
 			std::error_code error;
-			return name.starts_with(prefix) && is_key(name.substr(prefix.size())) && is_key(uam::paths::Utf8PathString(repository.parent_path().filename())) &&
+			return name.starts_with(prefix) && uam::hashing::IsWorktreeStorageKey(name.substr(prefix.size())) &&
+			    uam::hashing::IsWorktreeStorageKey(uam::paths::Utf8PathString(repository.parent_path().filename())) &&
 			    std::filesystem::equivalent(repository.parent_path().parent_path(), data_root / "worktrees", error) && !error;
 		}
 
@@ -1060,8 +1103,7 @@ namespace uam
 			if (ec || !folder || std::filesystem::canonical(paths::PathFromUtf8(folder->directory), ec) != original || ec)
 			{ error = "The Git source no longer matches the chat workspace."; return false; }
 			worktree = paths::AbsolutePathNoThrow(paths::PathFromUtf8(chat.workspace_worktree_directory)).lexically_normal();
-			const std::filesystem::path bucket = paths::AbsolutePathNoThrow(WorktreeRootForChat(app, source, "")).lexically_normal();
-			if (worktree == bucket || !PathIsWithin(worktree, bucket))
+			if (OwningWorktreeBucket(app.data_root, source, worktree).empty())
 			{ error = "The worktree is outside its owned repository directory."; return false; }
 			for (std::filesystem::path current = worktree; ; current = current.parent_path())
 			{
@@ -1107,9 +1149,14 @@ namespace uam
 			std::filesystem::path physical;
 			std::string error;
 			const std::filesystem::path actual = paths::AbsolutePathNoThrow(worktree).lexically_normal();
-			if (actual == paths::AbsolutePathNoThrow(WorktreeRootForChat(app, source, chat_id)).lexically_normal()) return false;
-			return actual == paths::AbsolutePathNoThrow(WorktreeRootForChat(app, source, branch)).lexically_normal() ||
-			    (PhysicalWorktreeRootForChat(app, source, branch, physical, error) && actual == paths::AbsolutePathNoThrow(physical).lexically_normal());
+			// Compared inside whichever spelling of the source's bucket holds the worktree.
+			const std::filesystem::path owner = OwningWorktreeBucket(app.data_root, source, actual);
+			if (owner.empty()) return false;
+			const std::filesystem::path default_bucket = paths::AbsolutePathNoThrow(WorktreeRootForChat(app, source, "")).lexically_normal();
+			const auto in_owner = [&](const std::filesystem::path& path) { return owner / paths::AbsolutePathNoThrow(path).lexically_normal().lexically_relative(default_bucket); };
+			if (actual == in_owner(WorktreeRootForChat(app, source, chat_id))) return false;
+			return actual == in_owner(WorktreeRootForChat(app, source, branch)) ||
+			    (PhysicalWorktreeRootForChat(app, source, branch, physical, error) && actual == in_owner(physical));
 		}
 
 		bool ClearWorktreeIsolation(AppState& app, ChatSession& chat, const GitWorktreeStatus& status, std::string* error_out,
@@ -2619,11 +2666,13 @@ namespace uam
 		if (!query(source_root, "rev-parse --show-toplevel", repository_root)) return false;
 		// A plain-folder snapshot's worktrees share the bucket of the folder it copied, which holds the snapshot repository itself.
 		const std::filesystem::path repository_path = uam::paths::PathFromUtf8(repository_root);
-		const std::filesystem::path bucket = IsManagedSnapshotRepository(data_root, repository_path) ? data_root / "worktrees" / repository_path.parent_path().filename() : data_root / "worktrees" /
-		    uam::hashing::Hex64(uam::hashing::Fnv1a64(uam::paths::NormalizedPortablePathString(repository_path)));
 		const std::filesystem::path absolute = uam::paths::AbsolutePathNoThrow(worktree).lexically_normal();
-		const std::filesystem::path owned_root = uam::paths::AbsolutePathNoThrow(bucket).lexically_normal();
-		if (absolute == owned_root || !PathIsWithin(absolute, owned_root)) return false;
+		if (IsManagedSnapshotRepository(data_root, repository_path))
+		{
+			const std::filesystem::path owned_root = uam::paths::AbsolutePathNoThrow(data_root / "worktrees" / repository_path.parent_path().filename()).lexically_normal();
+			if (absolute == owned_root || !PathIsWithin(absolute, owned_root)) return false;
+		}
+		else if (OwningWorktreeBucket(data_root, repository_path, absolute).empty()) return false;
 		if (!OwnedAncestorsAreRealDirectories(absolute, data_root) || OverlapsProtectedPath(absolute, protected_paths)) return false;
 		std::error_code error;
 		const std::filesystem::file_status marker_status = std::filesystem::symlink_status(absolute / ".git", error);
@@ -2790,7 +2839,7 @@ namespace uam
 		std::filesystem::path verified;
 		std::string path_error;
 		if ((!original_branch_path && !VerifiedBranchSelectionWorkspace(app, branch, verified, path_error)) ||
-		    !PathIsWithin(worktree, WorktreeRootForChat(app, source_root, "")) ||
+		    OwningWorktreeBucket(app.data_root, source_root, worktree).empty() ||
 		    !paths::IsDirectoryNoThrow(worktree) || paths::IsLinkOrReparsePointNoThrow(worktree))
 		{
 			if (error_out != nullptr) *error_out = "Branch worktree path is unavailable or unexpected; it was left untouched.";
@@ -2885,9 +2934,7 @@ namespace uam
 			{ result.message = "Merge and squash require an owned local Git worktree."; return result; }
 			const std::filesystem::path source = SourcePathFromStatusOrChat(app, chat, result.status);
 			const std::filesystem::path worktree = WorktreePathFromStatus(result.status);
-			const std::filesystem::path bucket = WorktreeRootForChat(app, source, {});
-			if (!PathIsWithin(uam::paths::AbsolutePathNoThrow(worktree).lexically_normal(), uam::paths::AbsolutePathNoThrow(bucket).lexically_normal()) ||
-			    worktree == bucket || uam::paths::IsLinkOrReparsePointNoThrow(worktree / ".git"))
+			if (OwningWorktreeBucket(app.data_root, source, worktree).empty() || uam::paths::IsLinkOrReparsePointNoThrow(worktree / ".git"))
 			{ result.message = "Workspace ownership could not be validated."; return result; }
 			for (std::filesystem::path path = uam::paths::AbsolutePathNoThrow(worktree).lexically_normal(); ; path = path.parent_path())
 			{

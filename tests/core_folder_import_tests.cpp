@@ -2554,6 +2554,35 @@ UAM_TEST(GeminiAndCopilotScansSkipOwnedWorktreeSessions)
 #endif
 }
 
+UAM_TEST(ImportedChatsLinkRemovedManagedWorktreesWhoseSourceKeyStartsWithZero)
+{
+	// Buckets are named with the 16-digit key; ones written before #1264 dropped its leading zeros. Both link to the source.
+	TempDir temp("uam-import-link-zero");
+	fs::path repo;
+	std::uint64_t key = 0;
+	for (int index = 0; index < (1 << 20) && repo.empty(); ++index)
+	{
+		const fs::path candidate = temp.root / ("repo-" + std::to_string(index));
+		key = uam::hashing::Fnv1a64(uam::paths::NormalizedPortablePathString(candidate));
+		if (uam::hashing::Hex64(key).size() < 16) repo = candidate;
+	}
+	UAM_ASSERT(!repo.empty());
+	fs::create_directories(repo);
+	ChatFolder folder;
+	folder.id = "repo-folder";
+	folder.directory = uam::paths::Utf8PathString(repo);
+	const fs::path worktrees = temp.root / "other-data-root" / "worktrees";
+	for (const std::string& bucket : {uam::hashing::WorktreeStorageKey(key), uam::hashing::Hex64(key)})
+	{
+		const fs::path removed = worktrees / bucket / "codex" / "fix-1264";
+		UAM_ASSERT(uam::ImportedWorkspaceMatchesFolder(removed, repo));
+		UAM_ASSERT_EQ(uam::FindImportedWorkspaceFolder({folder}, removed / "src")->id, folder.id);
+	}
+	// Another source's key, or the key with a wrong number of zeros, does not match.
+	UAM_ASSERT(!uam::ImportedWorkspaceMatchesFolder(worktrees / ("0" + uam::hashing::WorktreeStorageKey(key)) / "branch", repo));
+	UAM_ASSERT(!uam::ImportedWorkspaceMatchesFolder(worktrees / uam::hashing::WorktreeStorageKey(key + 1) / "branch", repo));
+}
+
 UAM_TEST(ImportedChatsLinkRemovedManagedWorktreesAndBundlesToWorkspaceFolders)
 {
 	TempDir temp("uam-import-link");
@@ -2568,7 +2597,7 @@ UAM_TEST(ImportedChatsLinkRemovedManagedWorktreesAndBundlesToWorkspaceFolders)
 	const std::vector<ChatFolder> folders = {broad, folder};
 	// The managed worktree was removed: only its <data-root>/worktrees/<source key>/<branch> path remains.
 	const fs::path worktrees = temp.root / "other-data-root" / "worktrees";
-	const fs::path removed = worktrees / uam::hashing::Hex64(uam::hashing::Fnv1a64(uam::paths::NormalizedPortablePathString(repo))) / "codex" / "fix-676";
+	const fs::path removed = worktrees / uam::hashing::Hex64Padded(uam::hashing::Fnv1a64(uam::paths::NormalizedPortablePathString(repo))) / "codex" / "fix-676";
 	UAM_ASSERT(!fs::exists(removed));
 	// The registered source wins over a broad folder that merely contains the data root.
 	UAM_ASSERT_EQ(uam::FindImportedWorkspaceFolder(folders, removed / "src")->id, folder.id);
