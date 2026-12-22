@@ -272,3 +272,50 @@ UAM_TEST(WorktreeRetentionRefusesSnapshotsOutsideTheirOwnedLayout)
 	UAM_ASSERT(!fs::exists(snapshot.repository));
 	UAM_ASSERT(fs::exists(foreign / ".git"));
 }
+
+UAM_TEST(WorktreeRetentionFinishesAnInterruptedRemoval)
+{
+	if (!GitAvailableForTests()) return;
+	TempDir temp("uam-retention-interrupted");
+	const fs::path repo = temp.root / "repo";
+	UAM_ASSERT(uam::io::WriteTextFile(repo / "folder" / "app.txt", "baseline\n"));
+	UAM_ASSERT(RunGitForTest(repo, "init"));
+	UAM_ASSERT(RunGitForTest(repo, "add ."));
+	UAM_ASSERT(RunGitForTest(repo, "-c user.name=UAM -c user.email=uam@example.test commit -m initial"));
+	uam::AppState app;
+	app.data_root = temp.root / "data";
+	app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+	ChatSession chat;
+	chat.id = "interrupted-removal";
+	chat.workspace_directory = repo.string();
+	const uam::GitWorktreeService git;
+	UAM_ASSERT(git.CreateForChat(app, chat).ok);
+	UAM_ASSERT(!ChatRepository::DeleteChatStorageFiles(app.data_root, chat.id).Failed());
+	const fs::path worktree = uam::paths::PathFromUtf8(chat.workspace_worktree_directory);
+	AgeWorktree(repo, worktree);
+	uam::WorktreeRetentionService service;
+	std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+	RunRetentionPasses(service, app, now);
+	UAM_ASSERT(!fs::exists(worktree));
+	const std::string branch = ShellQuoteForTest(chat.workspace_branch_name);
+	UAM_ASSERT(RunGitForTest(repo, "rev-parse --verify " + branch));
+
+	// The app quit right after the rename: Git still lists the folder and every file is there. Nothing has aged.
+	const fs::path bucket = app.data_root / "worktrees" / uam::hashing::Hex64(uam::hashing::Fnv1a64(uam::paths::NormalizedPortablePathString(repo)));
+	const fs::path tombstone = bucket / (std::string(uam::kWorktreeTombstonePrefix) + "1766400000000000");
+	const fs::path named_alike = bucket / (std::string(uam::kWorktreeTombstonePrefix) + "ui") / "app.txt";
+	UAM_ASSERT(RunGitForTest(repo, "worktree add " + ShellQuoteForTest(tombstone.string()) + " " + branch));
+	UAM_ASSERT(uam::io::WriteTextFile(named_alike, "a real folder\n"));
+	RunRetentionPasses(service, app, now);
+	UAM_ASSERT(!fs::exists(tombstone));
+	UAM_ASSERT(fs::exists(named_alike));
+
+	// It quit half way through the files, so `.git` is gone too.
+	UAM_ASSERT(uam::io::WriteTextFile(tombstone / "folder" / "app.txt", "left over\n"));
+	RunRetentionPasses(service, app, now);
+	UAM_ASSERT(!fs::exists(tombstone));
+	service.Stop();
+	// The branch is free again: Git kept no record of the deleted folder.
+	UAM_ASSERT(RunGitForTest(repo, "switch " + branch));
+	UAM_ASSERT_EQ(uam::io::ReadTextFile(repo / "folder" / "app.txt"), "baseline\n");
+}

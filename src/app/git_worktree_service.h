@@ -80,6 +80,12 @@ namespace uam
 	/// A plain-folder snapshot being deleted is first renamed to `<bucket>/<prefix><id hash>`; retention finishes any it finds.
 	inline constexpr std::string_view kManagedSnapshotTombstonePrefix = "removing-managed-repository-";
 
+	/// Likewise a managed worktree retention is deleting, renamed to `<bucket>/<prefix><digits>`.
+	inline constexpr std::string_view kWorktreeTombstonePrefix = "removing-worktree-";
+	bool IsWorktreeTombstoneName(std::string_view name);
+	/// Drops the renamed worktree's Git record and deletes its files; false when some are left for a later try.
+	bool FinishWorktreeTombstone(const std::filesystem::path& tombstone, std::stop_token stop_token = {});
+
 	struct GitWorktreeRetentionCandidate
 	{
 		std::filesystem::path directory;

@@ -200,6 +200,11 @@ namespace uam
 						(void)paths::RemoveTreeWithoutFollowingLinksNoThrow(path);
 						continue;
 					}
+					if (directory.second == 0 && IsWorktreeTombstoneName(name))
+					{
+						(void)FinishWorktreeTombstone(path, stop);
+						continue;
+					}
 					if (directory.second == 0 && IsManagedSnapshotName(name))
 					{
 						// A plain-folder snapshot of a chat that no longer exists, once its last linked worktree is gone.

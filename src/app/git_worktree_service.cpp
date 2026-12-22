@@ -2962,9 +2962,53 @@ namespace uam
 		if (!InspectRetentionCandidate(data_root, source_root, candidate.directory, protected_paths, current, stop_token, retention_days) ||
 		    current.administrative_directory != candidate.administrative_directory || current.branch_name != candidate.branch_name ||
 		    current.head_sha != candidate.head_sha || current.activity_at != candidate.activity_at) return false;
-		const ProcessExecutionResult result = RunCommand(BuildGitCommandInDirectory(source_root,
-		    "worktree remove " + uam::shell::EscapeArg(uam::paths::Utf8PathString(candidate.directory))), 2000, stop_token);
-		return CommandSucceeded(result);
+		// Deleting a large worktree can outlast any limit, or the app. Git moves it in one step first, with its own checks, so an
+		// interrupted deletion leaves a folder that a later scan recognises and finishes.
+		const std::filesystem::path bucket = *current.directory.lexically_relative(uam::paths::AbsolutePathNoThrow(data_root / "worktrees").lexically_normal()).begin();
+		const std::filesystem::path tombstone = data_root / "worktrees" / bucket /
+		    (std::string(kWorktreeTombstonePrefix) + uam::time::SystemEpochMicrosecondsTokenNow());
+		if (!CommandSucceeded(RunCommand(BuildGitCommandInDirectory(source_root, "worktree move " + uam::shell::EscapeArg(uam::paths::Utf8PathString(current.directory)) + " " +
+		        uam::shell::EscapeArg(uam::paths::Utf8PathString(uam::paths::AbsolutePathNoThrow(tombstone)))), 30000, stop_token))) return false;
+		(void)FinishWorktreeTombstone(tombstone, stop_token);
+		return true;
+	}
+
+	bool IsWorktreeTombstoneName(std::string_view name)
+	{
+		return name.size() >= kWorktreeTombstonePrefix.size() + 16 && name.starts_with(kWorktreeTombstonePrefix) &&
+		    name.find_first_not_of("0123456789", kWorktreeTombstonePrefix.size()) == std::string_view::npos;
+	}
+
+	bool FinishWorktreeTombstone(const std::filesystem::path& tombstone, std::stop_token stop_token)
+	{
+		// Git's record goes first, so the branch is free for use elsewhere even when the files take several scans.
+		const std::filesystem::path marker = tombstone / ".git";
+		std::error_code error;
+		if (std::filesystem::is_regular_file(std::filesystem::symlink_status(marker, error)))
+		{
+			const std::string link = uam::strings::Trim(uam::io::ReadTextFile(marker));
+			const std::filesystem::path admin = link.starts_with("gitdir: ") ? tombstone / uam::paths::PathFromUtf8(link.substr(8)) : std::filesystem::path();
+			// Only the record that points back at this folder, in a repository's own list of worktrees.
+			if (!admin.empty() && uam::paths::IsDirectoryNoThrow(admin) && uam::paths::Utf8PathString(admin.parent_path().filename()) == "worktrees" &&
+			    SamePhysicalPath(admin / uam::paths::PathFromUtf8(uam::strings::Trim(uam::io::ReadTextFile(admin / "gitdir"))), marker))
+				(void)uam::paths::RemoveTreeWithoutFollowingLinksNoThrow(admin);
+		}
+		// Quitting stops the deletion between folders; the next scan goes on.
+		const std::function<bool(const std::filesystem::path&, int)> remove = [&](const std::filesystem::path& folder, const int depth)
+		{
+			std::vector<std::filesystem::path> entries;
+			std::error_code list_error;
+			for (std::filesystem::directory_iterator it(folder, list_error), end; !list_error && it != end; it.increment(list_error)) entries.push_back(it->path());
+			bool complete = !list_error;
+			for (const std::filesystem::path& entry : entries)
+			{
+				if (stop_token.stop_requested()) return false;
+				if (depth < 4 && uam::paths::IsDirectoryNoThrow(entry) && !uam::paths::IsLinkOrReparsePointNoThrow(entry)) complete = remove(entry, depth + 1) && complete;
+				else complete = uam::paths::RemoveTreeWithoutFollowingLinksNoThrow(entry) && complete;
+			}
+			return complete && uam::paths::RemoveTreeWithoutFollowingLinksNoThrow(folder);
+		};
+		return !uam::paths::IsLinkOrReparsePointNoThrow(tombstone) && remove(tombstone, 0);
 	}
 
 	bool GitWorktreeService::InspectManagedSnapshotRetentionCandidate(const std::filesystem::path& data_root,
