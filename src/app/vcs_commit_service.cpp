@@ -1813,36 +1813,67 @@ namespace uam
 			return SuggestionFromJson(*parsed);
 		}
 
-		void ApplyRemoteGitFingerprints(RemoteVcsContext& context, const std::string& root,
-		                                std::vector<VcsChangedFile>& files)
+		/// `path` as a pathspec that matches this file but never what is inside a folder of that name: a wildcard has to match
+		/// the whole path, so the last character becomes one. Git's own wildcards in the name match themselves the same way.
+		std::string FileOnlyPathspec(std::string path)
 		{
-			for (VcsChangedFile& file : files)
-			{
-				std::string output;
-				if (RemoteOutput(context, root, {"git", "hash-object", "--", file.path},
-				                 &output))
-					file.content_fingerprint = output;
-				else if (file.status.find('D') != std::string::npos)
-					file.content_fingerprint = "missing";
-			}
+			std::size_t last = path.size() - 1;
+			while (last > 0 && (static_cast<unsigned char>(path[last]) & 0xC0) == 0x80) --last;
+			for (std::size_t index = 0; index < path.size(); ++index)
+				if (index >= last || path[index] == '*' || path[index] == '[' || path[index] == '\\') path[index] = '?';
+			return ":(glob)" + path;
 		}
 
-		/// Counts a new file as added lines on the remote host; SVN-only hosts without Git keep zero counts.
-		void ApplyRemoteUntrackedLineStats(RemoteVcsContext& context, const std::string& root, VcsChangedFile& file)
+		/// Counts new files as added lines on the remote host, many files per command because every command is a round trip.
+		/// SVN-only hosts without Git keep zero counts.
+		void ApplyRemoteUntrackedLineStats(RemoteVcsContext& context, const std::string& root, std::vector<VcsChangedFile>& files,
+		                                   const std::function<bool(const VcsChangedFile&)>& untracked)
 		{
-			const ProcessExecutionResult untracked = context.Run(
-			    root, {"git", "diff", "--no-index", "--numstat", "--",
-			           context.NullDevice(), file.path});
-			if (!untracked.ok || untracked.timed_out || untracked.canceled ||
-			    (untracked.exit_code != 0 && untracked.exit_code != 1))
-				return;
-			const auto parsed = ParseGitNumstat(untracked.output);
 			// Windows SVN status rows use `\`; Git prints `/`.
-			if (const auto found = parsed.find(SlashKey(file.path)); found != parsed.end())
+			const bool windows = uam::vcs::IsWindowsHostPlatform(context.Platform());
+			const auto key = [windows](const VcsChangedFile& file) { return windows ? SlashKey(file.path) : file.path; };
+			// Git's line count per file, which includes a last line without a newline. A file without any line is not listed.
+			const auto count = [&](std::vector<std::string> argv, std::map<std::string, int>& counts)
 			{
-				file.additions = found->second.additions;
-				file.deletions = found->second.deletions;
-				file.binary = found->second.binary;
+				const ProcessExecutionResult result = context.Run(root, argv);
+				if (!result.ok || result.output_truncated || (result.exit_code != 0 && result.exit_code != 1)) return false;
+				for (std::size_t start = 0; start < result.output.size();)
+				{
+					const std::size_t name_end = result.output.find('\0', start);
+					const std::size_t line_end = name_end == std::string::npos ? name_end : result.output.find('\n', name_end);
+					if (line_end == std::string::npos) break;
+					if (const std::optional<int> lines = uam::parse::NonNegativeIntStrict(result.output.substr(name_end + 1, line_end - name_end - 1)))
+						counts[result.output.substr(start, name_end - start)] = *lines;
+					start = line_end + 1;
+				}
+				return true;
+			};
+			// The helper takes 256 arguments per command and Windows about 32,000 characters.
+			constexpr std::size_t kFilesPerCommand = 200, kPathBytesPerCommand = 24000;
+			for (auto next = files.begin(); next != files.end();)
+			{
+				std::vector<std::string> paths;
+				std::size_t bytes = 0;
+				const auto first = next;
+				for (; next != files.end() && paths.size() < kFilesPerCommand && bytes < kPathBytesPerCommand; ++next)
+				{
+					if (!untracked(*next) || next->path.empty() || next->path.ends_with('/')) continue;
+					paths.push_back(FileOnlyPathspec(key(*next)));
+					bytes += paths.back().size() + 3;
+				}
+				if (paths.empty()) continue;
+				std::vector<std::string> argv{"git", "grep", "--no-index", "--no-color", "--no-full-name", "--count", "-z", "-e", "", "--"};
+				argv.insert(argv.end(), paths.begin(), paths.end());
+				std::map<std::string, int> all, text;
+				if (!count(argv, all)) return;
+				argv.insert(argv.begin() + 2, "-I"); // Leaves binary files out.
+				if (!count(argv, text)) return;
+				for (auto file = first; file != next; ++file)
+				{
+					if (!untracked(*file)) continue;
+					if (const auto found = text.find(key(*file)); found != text.end()) file->additions = found->second;
+					else file->binary = all.contains(key(*file));
+				}
 			}
 		}
 
@@ -1871,10 +1902,8 @@ namespace uam
 					file.deletions = found->second.deletions;
 					file.binary = found->second.binary;
 				}
-				if (file.status == "??" && file.additions == 0 && file.deletions == 0)
-					ApplyRemoteUntrackedLineStats(context, root, file);
 			}
-			ApplyRemoteGitFingerprints(context, root, files);
+			ApplyRemoteUntrackedLineStats(context, root, files, [](const VcsChangedFile& file) { return file.status == "??"; });
 		}
 
 		void ApplyRemoteGitComparisonDetails(RemoteVcsContext& context,
@@ -1896,7 +1925,6 @@ namespace uam
 					file.binary = found->second.binary;
 				}
 			}
-			ApplyRemoteGitFingerprints(context, root, files);
 		}
 
 		std::string RemoteNoIndexDiff(RemoteVcsContext& context, const std::string& cwd, const std::string& path, const VcsChangedFile& selected, std::string* error_out)
@@ -2170,7 +2198,6 @@ namespace uam
 				if (comparison_ref == "chat")
 				{
 					PopulateChatComparisonDetails(request.app, request.chat, status, uam::paths::PathFromUtf8(git_root), include_line_stats, &context);
-					ApplyRemoteGitFingerprints(context, git_root, status.changed_files);
 					return;
 				}
 
@@ -3392,8 +3419,7 @@ namespace uam
 					return;
 				}
 				if (PopulateSvnStatusDetails(RemoteSvnRunner(context, status.workspace_directory), RemoteSvnRunner(context, status.workspace_directory, true), status, request.include_line_stats, request.context_only) && request.include_line_stats)
-					for (VcsChangedFile& file : status.changed_files)
-						if (IsSvnUnversioned(file)) ApplyRemoteUntrackedLineStats(context, status.workspace_directory, file);
+					ApplyRemoteUntrackedLineStats(context, status.workspace_directory, status.changed_files, IsSvnUnversioned);
 			}
 
 			std::string LocalDiff(const AppState& app, const ChatSession& chat, const std::filesystem::path& workspace, const std::string& trimmed_path, std::string_view comparison_ref, std::string* error_out) const override

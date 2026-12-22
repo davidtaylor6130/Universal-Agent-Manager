@@ -878,6 +878,70 @@ UAM_TEST(RemoteGitCommitWhoseAnswerIsLostKeepsTheNewStagingArea)
 	UAM_ASSERT(other.error.find("The branch moved to a new commit in the meantime") != std::string::npos);
 }
 
+UAM_TEST(RemoteStatusCountsManyNewFilesInAFewCommands)
+{
+	if (!GitAvailableForTests()) return;
+	TempDir tools("uam-vcs-new-files");
+	RemoteVcsHost host(tools.root);
+	const fs::path calls = host.temp.root / "calls";
+	const fs::path repository = MakeChangedRepository(host, "repository");
+	host.chat.workspace_directory = repository.string();
+	for (int index = 0; index < 60; ++index)
+		UAM_ASSERT(uam::io::WriteTextFile(repository / ("new " + std::to_string(index) + ".txt"), "one\ntwo\n"));
+	const std::string wide = "d\xC3\xA9p\xC3\xB4t [x]*? \xE6\x97\xA5";
+	const std::map<std::string, int> special{{"open end", 2}, {"empty", 0}, {wide, 1}, {":(top)y", 1}};
+	UAM_ASSERT(uam::io::WriteTextFile(repository / "open end", "one\ntwo"));
+	UAM_ASSERT(uam::io::WriteTextFile(repository / "empty", ""));
+	UAM_ASSERT(uam::io::WriteTextFile(repository / uam::paths::PathFromUtf8(wide), "one\n"));
+	UAM_ASSERT(uam::io::WriteTextFile(repository / ":(top)y", "one\n"));
+	UAM_ASSERT(uam::io::WriteTextFile(repository / "binary", std::string("a\0b\n", 4)));
+	WriteGitWrapper(tools.root, "*) echo \"$*\" >> " + ShellQuoteForTest(calls.string()) + ";;");
+
+	const uam::VcsCommitService vcs;
+	const uam::VcsCommitStatus status = vcs.Status(host.app, host.chat, uam::VcsType::Git);
+	if (!status.error.empty()) throw TestFailure(status.error);
+	UAM_ASSERT_EQ(status.changed_files.size(), std::size_t{66});
+	for (const uam::VcsChangedFile& file : status.changed_files)
+	{
+		const auto expected = special.find(file.path);
+		const int additions = expected != special.end() ? expected->second : file.path == "tracked.txt" ? 1 : file.path == "binary" ? 0 : 2;
+		if (file.additions != additions) throw TestFailure(file.path + ": " + std::to_string(file.additions));
+		UAM_ASSERT_EQ(file.binary, file.path == "binary");
+	}
+	UAM_ASSERT(CountSubstring(ReadFile(calls), "\n") < 12);
+
+	// Opening one file reads no other file's contents.
+	fs::remove(calls);
+	std::string error;
+	UAM_ASSERT(vcs.Diff(host.app, host.chat, "new 7.txt", uam::VcsType::Git, &error).find("+two") != std::string::npos);
+	UAM_ASSERT_EQ(error, std::string());
+	UAM_ASSERT(ReadFile(calls).find("hash-object") == std::string::npos);
+	UAM_ASSERT(CountSubstring(ReadFile(calls), "\n") < 10);
+}
+
+UAM_TEST(RemoteSvnStatusCountsNewFilesWithoutReadingNewFolders)
+{
+	if (!GitAvailableForTests() || !RealSvnAvailable()) return;
+	RemoteVcsHost host;
+	const fs::path repository = host.temp.root / "repository";
+	const fs::path checkout = host.temp.root / "checkout";
+	UAM_ASSERT(RunTestCommand("svnadmin create " + ShellQuoteForTest(repository.string())));
+	UAM_ASSERT(uam::RunSvn(host.temp.root, {"checkout", "--non-interactive", "file://" + uam::paths::Utf8PathString(repository), checkout.string()}).exit_code == 0);
+	UAM_ASSERT(uam::io::WriteTextFile(checkout / "new.txt", "one\ntwo\nthree\n"));
+	fs::create_directories(checkout / "folder");
+	UAM_ASSERT(uam::io::WriteTextFile(checkout / "folder" / "inside.txt", "one\n"));
+	host.chat.workspace_directory = checkout.string();
+
+	const uam::VcsCommitStatus status = uam::VcsCommitService().Status(host.app, host.chat, uam::VcsType::Svn);
+	if (!status.error.empty()) throw TestFailure(status.error);
+	UAM_ASSERT_EQ(status.changed_files.size(), std::size_t{2});
+	for (const uam::VcsChangedFile& file : status.changed_files)
+	{
+		UAM_ASSERT_EQ(file.additions, file.path == "new.txt" ? 3 : 0);
+		UAM_ASSERT(!file.binary);
+	}
+}
+
 UAM_TEST(RemoteVcsStatusStillReportsAPlainFolderAsHavingNoRepository)
 {
 	RemoteVcsHost host;

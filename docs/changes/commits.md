@@ -8,6 +8,8 @@ The panel's views are tabs with an icon each (Workspace, Recorded chat edits, Hi
 
 For a chat on an SSH host the panel runs Git and SVN on that host, in the chat's folder there. Folder names with accents or other non-English letters work from macOS and Windows alike.
 
+The changed-file list costs a handful of commands on the host however many files changed. New files are counted many at a time, and opening one file does not read the others.
+
 A brief drop of the connection does not end a command that is running: the panel reconnects for up to a minute and carries on with the same command and its output, whether that is a status read, a commit or an SVN update. A command is stopped only when it is cancelled, runs out of time or prints too much. When the connection stays away, the error says that the result is unknown and to check the workspace.
 
 A Git commit whose answer was lost is checked on the host before anything is put back. If the commit was created it is reported as created; the previous staging area is restored only when the branch has not moved, because restoring it after a commit would stage the reverse of that commit. When the branch moved to some other commit, or Git cannot say, the staging area is left alone and the error asks for the history to be checked. Commits on this computer follow the same rule.
