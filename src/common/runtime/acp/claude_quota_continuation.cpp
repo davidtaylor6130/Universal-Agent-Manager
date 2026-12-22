@@ -8,6 +8,7 @@
 
 #include "app/chat_domain_service.h"
 #include "app/execution_routing_integration.h"
+#include "app/goal_service.h"
 #include "app/provider_resolution_service.h"
 #include "common/chat/chat_repository.h"
 #include "common/config/execution_host_config.h"
@@ -41,6 +42,30 @@ namespace uam::acp_detail
 			return owner.observed_at_epoch_s > 0 && owner.observed_at_epoch_s <= 253402282739 &&
 			    owner.resets_at_epoch_s > owner.observed_at_epoch_s &&
 			    owner.resets_at_epoch_s <= owner.observed_at_epoch_s + 18060;
+		}
+
+		std::string ResetClock(int64_t epoch_s)
+		{
+			return time::detail::FormatTimestamp(time::detail::LocalTimeSnapshot(static_cast<std::time_t>(epoch_s)), "%H:%M");
+		}
+
+		const ChatSession* GoalOwner(const AppState& app, const ChatSession& chat)
+		{
+			return ChatDomainService().FindChatById(app, chat.goal_owner_chat_id.empty() ? chat.id : chat.goal_owner_chat_id);
+		}
+
+		/// <summary>
+		/// A goal's own worker and review turns have no user message to continue from, so the goal keeps the reset time and
+		/// the stalled-loop resume starts its next turn then. The refused turn was the limit's doing, not a stall of the goal.
+		/// </summary>
+		void HoldGoalUntilReset(AppState& app, const AcpSessionState& session, const ChatSession& chat, int64_t reset_s)
+		{
+			const ChatSession* owner = GoalOwner(app, chat);
+			Goal* goal = owner == nullptr ? nullptr : GoalService::FindActiveGoal(app, owner->id);
+			if (goal == nullptr || GoalService::IsProviderManaged(*goal) || session.goal_command_revision != owner->goal_command_revision) return;
+			goal->limit_resets_at_epoch_s = reset_s;
+			goal->last_diagnostic = "Waiting for Claude's five-hour limit to reset at " + ResetClock(reset_s) + ".";
+			if (goal->unreviewed_resume_count > 0) --goal->unreviewed_resume_count;
 		}
 
 		std::string AcceptedMessageDigest(const Message& message)
@@ -294,6 +319,20 @@ namespace uam::acp_detail
 		}
 	}
 
+	std::string ClaudeLimitNotice(const AppState& app, const ChatSession& chat, bool waiting)
+	{
+		if (waiting)
+			return chat.claude_quota_continuation.state == "waiting"
+			    ? "UAM continues this chat when Claude's five-hour limit resets at " + ResetClock(chat.claude_quota_continuation.resets_at_epoch_s) + "."
+			    : std::string{};
+		const ChatSession* owner = GoalOwner(app, chat);
+		if (owner == nullptr) return {};
+		for (const Goal& goal : owner->goals)
+			if (goal.id == owner->active_goal_id && goal.status == GoalStatus::Active && goal.limit_resets_at_epoch_s > 0)
+				return "The goal continues when Claude's five-hour limit resets at " + ResetClock(goal.limit_resets_at_epoch_s) + ".";
+		return {};
+	}
+
 	std::string ClaudeQuotaContext(const AppState& app, const ChatSession& chat)
 	{
 		const ExecutionHost* host = execution_hosts::Find(app.settings.execution_hosts, chat.execution_host_id);
@@ -320,9 +359,10 @@ namespace uam::acp_detail
 	void ObserveClaudeQuota(AcpSessionState& session, const ChatSession& chat, const nlohmann::json& message, int64_t now_epoch_s)
 	{
 		if (!session.processing || session.turn_serial <= 0 || !session.queued_prompt.empty() || AcpSessionHasPendingCancel(session) ||
-		    session.goal_internal_session || session.model_discovery_only || session.provider_id != "claude-cli" ||
-		    JsonDiagnosticStringValue(message, "session_id") != session.session_id || session.session_id != chat.native_session_id)
-			return;
+		    session.model_discovery_only || session.provider_id != "claude-cli" ||
+		    JsonDiagnosticStringValue(message, "session_id") != session.session_id ||
+		    (session.goal_internal_session ? session.session_id.empty() : session.session_id != chat.native_session_id))
+			return; // A private goal review runs in its own native conversation.
 		// Each authoritative event replaces older evidence. Never infer reset times from prose or retry delays.
 		session.claude_quota_reset_epoch_s = 0;
 		session.claude_quota_evidence_turn_serial = 0;
@@ -336,7 +376,8 @@ namespace uam::acp_detail
 		candidate.resets_at_epoch_s = reset_s;
 		if (!ValidReset(candidate)) return;
 		// unifiedWindows is an object keyed by window name, not an array of status records.
-		if (JsonDiagnosticStringValue(info, "overageStatus") == "rejected") return;
+		// An account without extra usage always reports overageStatus "rejected"; only usage beyond the plan makes this reset irrelevant.
+		if (JsonBooleanValueOr(info, "isUsingOverage", false)) return;
 		if (info.contains("unifiedWindows"))
 		{
 			const nlohmann::json& windows = info["unifiedWindows"];
@@ -361,11 +402,19 @@ namespace uam::acp_detail
 		const bool usage_error = std::exchange(session.claude_quota_usage_error, false);
 		const int64_t reset_s = std::exchange(session.claude_quota_reset_epoch_s, 0);
 		const int evidence_turn = std::exchange(session.claude_quota_evidence_turn_serial, 0);
+		// Claude Code ends a turn that met the limit as subtype "success" with is_error set.
+		const std::string subtype = JsonDiagnosticStringValue(result, "subtype");
 		if (!usage_error || reset_s == 0 || evidence_turn != session.turn_serial || !session.processing || session.turn_serial <= 0 || !session.queued_prompt.empty() ||
-		    AcpSessionHasPendingCancel(session) || JsonDiagnosticStringValue(result, "session_id") != chat.native_session_id ||
-		    session.session_id != chat.native_session_id || JsonDiagnosticStringValue(result, "subtype") != "error_during_execution" ||
-		    !JsonBooleanValueOr(result, "is_error", false) || now_epoch_s < session.claude_quota_observed_epoch_s ||
-		    !chat.messages_loaded || session.turn_user_message_index < 0 || session.turn_user_message_index >= static_cast<int>(chat.messages.size()) ||
+		    AcpSessionHasPendingCancel(session) || JsonDiagnosticStringValue(result, "session_id") != session.session_id ||
+		    (subtype != "error_during_execution" && subtype != "success") ||
+		    !JsonBooleanValueOr(result, "is_error", false) || now_epoch_s < session.claude_quota_observed_epoch_s)
+			return false;
+		if (session.turn_user_message_index < 0 || session.goal_internal_session)
+		{
+			HoldGoalUntilReset(app, session, chat, reset_s);
+			return false;
+		}
+		if (session.session_id != chat.native_session_id || !chat.messages_loaded || session.turn_user_message_index < 0 || session.turn_user_message_index >= static_cast<int>(chat.messages.size()) ||
 		    chat.messages[session.turn_user_message_index].role != MessageRole::User || chat.messages[session.turn_user_message_index].acp_prompt_not_sent)
 			return false;
 		ClaudeQuotaContinuation owner;

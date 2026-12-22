@@ -832,7 +832,7 @@ void HandleClaudeResult(AppState& app, AcpSessionState& session, ChatSession& ch
 	session.cancel_request_id = 0;
 	if (!cancelled && (is_error || uam::acp_claude_stream::IsResultErrorSubtype(subtype)))
 	{
-		const std::string result_text = uam::strings::JoinNonEmpty(std::vector<std::string>{ContentTextFromJson(JsonArrayValue(message, "errors")), JsonDiagnosticStringValue(message, "error"), uam::nlohmann_json::TrimmedStringValueOr(message, "result", "")}, "\n");
+		const std::string result_text = uam::strings::JoinNonEmpty(std::vector<std::string>{ContentTextFromJson(JsonArrayValue(message, "errors")), JsonDiagnosticStringValue(message, "error"), uam::nlohmann_json::TrimmedStringValueOr(message, "result", ""), ClaudeLimitNotice(app, chat, quota_wait)}, "\n");
 		// Parent failure does not prove that its process-owned background tasks failed.
 		for (AcpToolCallState& tool : session.tool_calls)
 		{
@@ -855,6 +855,7 @@ void HandleClaudeResult(AppState& app, AcpSessionState& session, ChatSession& ch
 			(void)ConfirmTurnInputReceived(session, chat);
 		}
 		CompletePromptTurnAndHandleGoalLoop(app, session, chat, kAcpLifecycleReady, browser, !cancelled);
+		if (!cancelled) ClearGoalLimitWait(app, chat); // Claude answered, so the limit no longer applies.
 	}
 
 	if (browser)
@@ -883,7 +884,7 @@ void HandleClaudeMessage(AppState& app, AcpSessionState& session, ChatSession& c
 	if (session.manual_compaction_pending && (type == "assistant" || type == "user"))
 		return;
 	if (type == "assistant" && session.processing && session.turn_serial > 0 && session.queued_prompt.empty() &&
-	    JsonDiagnosticStringValue(message, "session_id") == session.session_id && session.session_id == chat.native_session_id &&
+	    JsonDiagnosticStringValue(message, "session_id") == session.session_id && (session.goal_internal_session || session.session_id == chat.native_session_id) &&
 	    JsonDiagnosticStringValue(message, "parent_tool_use_id").empty() && JsonDiagnosticStringValue(message, "error") == "rate_limit")
 		session.claude_quota_usage_error = true;
 	if (type == "rate_limit_event")

@@ -4080,6 +4080,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
               )}
               <ChatStatusStrip open={historyRefreshShown && historyRefreshing} tone="info" scene={<RefreshingScene />} title="Refreshing history" />
               <ChatStatusStrip open={Boolean(acp?.compacting)} tone="info" scene={<CompactingScene />} title="Compacting context" />
+              <ChatStatusStrip open={acp?.lifecycleState === 'waiting_quota'} tone="info" scene={<SleepingScene />} title="Waiting for Claude's five-hour limit to reset" />
               <SubagentWaitStatus binding={acp} />
               <ChatStatusStrip open={Boolean(stoppedStatusLabel)} tone="warning" scene={<SleepingScene />} title={stoppedStatusLabel} timeMode="since" />
               {acp && timeoutStop && timeoutStopShown && (

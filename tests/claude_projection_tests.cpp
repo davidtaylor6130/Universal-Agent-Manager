@@ -1295,8 +1295,10 @@ UAM_TEST(ClaudeFiveHourQuotaOwnsSettledTurnWithoutReplayingAcceptedWork)
 	    {"type", "rate_limit_event"}, {"session_id", chat.native_session_id},
 	    {"rate_limit_info", {{"status", "rejected"}, {"rateLimitType", "five_hour"}, {"resetsAt", reset}}}}).dump()));
 	UAM_ASSERT(uam::ProcessAcpLineForTests(app, session, app.chats.front(), nlohmann::json({
-	    {"type", "result"}, {"session_id", chat.native_session_id}, {"subtype", "error_during_execution"},
-	    {"is_error", true}, {"errors", nlohmann::json::array({"Usage limit"})}}).dump()));
+	    {"type", "result"}, {"session_id", chat.native_session_id}, {"subtype", "success"},
+	    {"is_error", true}, {"result", "You've hit your session limit"}}).dump()));
+	UAM_ASSERT(session.last_error.find("You've hit your session limit") != std::string::npos);
+	UAM_ASSERT(session.last_error.find("UAM continues this chat when Claude's five-hour limit resets at ") != std::string::npos);
 	UAM_ASSERT_EQ(session.lifecycle_state, std::string("waiting_quota"));
 	UAM_ASSERT(session.queued_prompt.empty());
 	UAM_ASSERT_EQ(app.chats.front().messages.front().content, user.content);
@@ -1357,12 +1359,13 @@ namespace
 		nlohmann::json Event() const
 		{
 			return {{"type", "rate_limit_event"}, {"session_id", app.chats.front().native_session_id},
-			    {"rate_limit_info", {{"status", "rejected"}, {"rateLimitType", "five_hour"}, {"resetsAt", now + 60}}}};
+			    {"rate_limit_info", {{"status", "rejected"}, {"rateLimitType", "five_hour"}, {"resetsAt", now + 60},
+			        {"overageStatus", "rejected"}, {"overageDisabledReason", "org_level_disabled"}, {"isUsingOverage", false}}}};
 		}
 		nlohmann::json Result() const
 		{
 			return {{"type", "result"}, {"session_id", app.chats.front().native_session_id},
-			    {"subtype", "error_during_execution"}, {"is_error", true}, {"errors", nlohmann::json::array({"Quota rejected"})}};
+			    {"subtype", "success"}, {"is_error", true}, {"result", "You've hit your session limit"}};
 		}
 		void Send(const nlohmann::json& message)
 		{
@@ -1384,7 +1387,7 @@ namespace
 UAM_TEST(ClaudeQuotaRejectsUntrustworthyResetsAndNonFiveHourWindows)
 {
 #if UAM_ENABLE_RUNTIME_CLAUDE_CLI
-	for (const std::string invalid : {"allowed", "weekly", "overage", "missing", "string", "fraction", "past", "far", "overflow", "wrong-session", "mixed-week", "bad-windows", "mismatched-reset", "overage-rejected"})
+	for (const std::string invalid : {"allowed", "weekly", "overage", "missing", "string", "fraction", "past", "far", "overflow", "wrong-session", "mixed-week", "bad-windows", "mismatched-reset", "using-overage"})
 	{
 		ClaudeQuotaFixture fixture;
 		nlohmann::json event = fixture.Event();
@@ -1402,7 +1405,7 @@ UAM_TEST(ClaudeQuotaRejectsUntrustworthyResetsAndNonFiveHourWindows)
 		if (invalid == "mixed-week") info["unifiedWindows"] = {{"seven_day", {{"utilization", 1.0}, {"resetsAt", fixture.now + 86400}}}};
 		if (invalid == "bad-windows") info["unifiedWindows"] = nlohmann::json::array();
 		if (invalid == "mismatched-reset") info["unifiedWindows"] = {{"five_hour", {{"utilization", 1.0}, {"resetsAt", fixture.now + 120}}}};
-		if (invalid == "overage-rejected") info["overageStatus"] = "rejected";
+		if (invalid == "using-overage") info["isUsingOverage"] = true;
 		fixture.Send(event);
 		fixture.Send(fixture.Result());
 		UAM_ASSERT(fixture.app.chats.front().claude_quota_continuation.id.empty());
@@ -1413,7 +1416,7 @@ UAM_TEST(ClaudeQuotaRejectsUntrustworthyResetsAndNonFiveHourWindows)
 UAM_TEST(ClaudeQuotaRequiresAcceptedTerminalFailureAndClearsStaleEvidence)
 {
 #if UAM_ENABLE_RUNTIME_CLAUDE_CLI
-	for (const std::string boundary : {"undelivered", "cancelled", "new-turn", "allowed-later", "success", "foreign-result", "duplicate-result", "event-alone"})
+	for (const std::string boundary : {"undelivered", "cancelled", "new-turn", "allowed-later", "success", "other-failure", "foreign-result", "duplicate-result", "event-alone"})
 	{
 		ClaudeQuotaFixture fixture;
 		fixture.Send(fixture.Event());
@@ -1424,6 +1427,7 @@ UAM_TEST(ClaudeQuotaRequiresAcceptedTerminalFailureAndClearsStaleEvidence)
 		if (boundary == "allowed-later") { nlohmann::json event = fixture.Event(); event["rate_limit_info"]["status"] = "allowed"; fixture.Send(event); }
 		nlohmann::json result = fixture.Result();
 		if (boundary == "success") { result["subtype"] = "success"; result["is_error"] = false; }
+		if (boundary == "other-failure") result["subtype"] = "error_max_turns";
 		if (boundary == "foreign-result") result["session_id"] = "foreign";
 		fixture.Send(result);
 		if (boundary == "duplicate-result")
@@ -1433,6 +1437,69 @@ UAM_TEST(ClaudeQuotaRequiresAcceptedTerminalFailureAndClearsStaleEvidence)
 			UAM_ASSERT(fixture.app.chats.front().claude_quota_continuation == owner);
 		}
 		else UAM_ASSERT(fixture.app.chats.front().claude_quota_continuation.id.empty());
+	}
+#endif
+}
+
+UAM_TEST(ClaudeQuotaStillWaitsForAnOlderExecutionErrorResult)
+{
+#if UAM_ENABLE_RUNTIME_CLAUDE_CLI
+	ClaudeQuotaFixture fixture;
+	fixture.Send(fixture.Event());
+	nlohmann::json result = fixture.Result();
+	result["subtype"] = "error_during_execution";
+	fixture.Send(result);
+	UAM_ASSERT_EQ(fixture.app.chats.front().claude_quota_continuation.state, std::string("waiting"));
+#endif
+}
+
+UAM_TEST(ClaudeQuotaKeepsAGoalWaitingWhenItsOwnTurnMeetsTheLimit)
+{
+#if UAM_ENABLE_RUNTIME_CLAUDE_CLI
+	for (const bool review : {false, true})
+	{
+		ClaudeQuotaFixture fixture;
+		ChatSession& chat = fixture.app.chats.front();
+		uam::AcpSessionState& session = *fixture.session;
+		Goal goal;
+		goal.id = "limited-goal"; goal.objective = "Finish the work"; goal.loop_count = 1; goal.unreviewed_resume_count = 2;
+		chat.goals.push_back(goal);
+		chat.active_goal_id = goal.id;
+		chat.goal_command_revision = session.goal_command_revision = "revision-1";
+		session.turn_user_message_index = -1;
+		session.goal_turn_kind = review ? "review" : "worker_continuation";
+		session.session_ready = true;
+		const std::string native = chat.native_session_id;
+		const std::string turn_session = review ? "44444444-4444-4444-8444-444444444444" : native;
+		session.goal_internal_session = session.goal_review_turn = review;
+		session.session_id = turn_session;
+		for (nlohmann::json message : {nlohmann::json{{"type", "assistant"}, {"error", "rate_limit"}, {"message", {{"content", nlohmann::json::array()}}}}, fixture.Event(), fixture.Result()})
+		{
+			message["session_id"] = turn_session;
+			UAM_ASSERT(uam::ProcessAcpLineForTests(fixture.app, session, chat, message.dump()));
+		}
+		UAM_ASSERT(chat.claude_quota_continuation.id.empty());
+		UAM_ASSERT_EQ(chat.native_session_id, native);
+		const Goal& limited = chat.goals.front();
+		UAM_ASSERT_EQ(limited.limit_resets_at_epoch_s, fixture.now + 60);
+		UAM_ASSERT_EQ(limited.unreviewed_resume_count, 1); // The refused resume does not count toward stopping the goal.
+		UAM_ASSERT(limited.last_diagnostic.find("five-hour limit") != std::string::npos);
+		UAM_ASSERT(session.last_error.find("The goal continues when Claude's five-hour limit resets at ") != std::string::npos);
+		const std::optional<ChatSession> saved = ChatRepository::LoadLocalChat(fixture.temp.root, chat.id);
+		UAM_ASSERT(saved && saved->goals.front().limit_resets_at_epoch_s == limited.limit_resets_at_epoch_s);
+
+		session.last_runtime_activity_time_s = 1.0;
+		for (int attempt = 0; attempt < 5; ++attempt)
+			UAM_ASSERT(!uam::ResumeStalledGoalLoopForTests(fixture.app, session, chat, 100000.0 + attempt));
+		UAM_ASSERT_EQ(chat.goals.front().status, GoalStatus::Active);
+
+		chat.goals.front().limit_resets_at_epoch_s = uam::time::TimestampNowSec() - 1;
+		UAM_ASSERT(uam::ResumeStalledGoalLoopForTests(fixture.app, session, chat, 100000.0));
+		UAM_ASSERT_EQ(chat.goals.front().limit_resets_at_epoch_s, int64_t{0});
+		UAM_ASSERT(chat.goals.front().last_diagnostic.empty());
+		UAM_ASSERT_EQ(chat.goals.front().unreviewed_resume_count, 2);
+		UAM_ASSERT_EQ(chat.goals.front().status, GoalStatus::Active);
+		UAM_ASSERT(!session.goal_internal_session);
 	}
 #endif
 }

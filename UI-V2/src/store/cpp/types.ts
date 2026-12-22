@@ -25,6 +25,8 @@ export type AcpLifecycleState =
   | 'processing'
   | 'waitingPermission'
   | 'waitingUserInput'
+  /** The Claude turn met its five-hour limit and continues after the reset. */
+  | 'waiting_quota'
   | 'error'
 
 export type AcpAttentionKind =

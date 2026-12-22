@@ -748,6 +748,27 @@ describe('ChatView', () => {
     }
   })
 
+  it('says that a turn is waiting for the five-hour limit, and stops saying it once the turn resumes', () => {
+    const setLifecycle = (lifecycleState: string) => useAppStore.setState((state) => ({
+      messages: { 'chat-1': [] },
+      acpBindingBySessionId: { 'chat-1': acpBindingFromCppChat({ id: 'chat-1', title: '', folderId: '', acpSession: { running: true, processing: true, lifecycleState } } as never, state.acpBindingBySessionId['chat-1']) },
+    }))
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    const strip = () => [...host.querySelectorAll('.chat-status-strip[data-state="open"]')].map((item) => item.textContent).join()
+    try {
+      setLifecycle('waiting_quota')
+      act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
+      expect(strip()).toContain('Waiting for Claude\'s five-hour limit to reset')
+      act(() => setLifecycle('processing'))
+      expect(strip()).not.toContain('five-hour limit')
+    } finally {
+      act(() => root.unmount())
+      host.remove()
+    }
+  })
+
   it('retains the observed idle timeout status after native reconciliation', () => {
     useAppStore.setState((state) => ({
       messages: { 'chat-1': [] },

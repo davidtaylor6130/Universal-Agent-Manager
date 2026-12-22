@@ -17,6 +17,8 @@ void ScheduleGoalReviewAfterSuccessfulTurn(AppState& app, AcpSessionState& sessi
 void CompletePromptTurnAndHandleGoalLoop(AppState& app, AcpSessionState& session, ChatSession& chat, std::string_view lifecycle_state, CefRefPtr<CefBrowser> browser, bool continue_goal_loop = true);
 /// Records the current runtime's elapsed turn time once, before completion or cancellation resets it.
 bool RecordAcpTurnDuration(AcpSessionState& session, ChatSession& chat);
+/// <summary>Drop the active goal's recorded usage-limit wait once the reset has passed or the provider answers again.</summary>
+void ClearGoalLimitWait(AppState& app, const ChatSession& chat);
 bool ResumeStalledGoalLoopIfNeeded(AppState& app, AcpSessionState& session, ChatSession& chat, CefRefPtr<CefBrowser> browser, double now_seconds);
 bool PollTurnCheckpointTasks(AppState& app, CefRefPtr<CefBrowser> browser);
 bool PollPendingGoalIterations(AppState& app);

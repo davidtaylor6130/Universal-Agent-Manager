@@ -417,6 +417,7 @@ export function normalizeAcpLifecycleState(value: unknown, running: boolean, pro
     value === 'processing' ||
     value === 'waitingPermission' ||
     value === 'waitingUserInput' ||
+    value === 'waiting_quota' ||
     value === 'error'
   ) {
     return value

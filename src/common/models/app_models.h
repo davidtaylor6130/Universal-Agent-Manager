@@ -513,6 +513,7 @@ struct Goal
 	int same_assistant_text_count = 0;           // consecutive identical worker outputs
 	int loop_count = 0;
 	int unreviewed_resume_count = 0;         // consecutive stalled-loop auto-resumes; only an applied review (or Restart) resets it
+	int64_t limit_resets_at_epoch_s = 0;     // an automatic turn reached the provider's usage limit; no resume before this time, 0 = no limit
 	int max_iterations = 0;                   // per-goal iteration ceiling; 0 uses only the Settings cap
 	std::string created_at;
 	std::string updated_at;
