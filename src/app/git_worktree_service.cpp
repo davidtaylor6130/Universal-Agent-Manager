@@ -1083,7 +1083,7 @@ namespace uam
 		/// What a port leaves behind: ignored files the source folder does not already hold, submodule folders with anything
 		/// in them, whose own branches and files Git does not list, and commits that only a branch or stash removed with the
 		/// worktree holds. False when they could not be listed.
-		bool WorkNotPorted(const std::filesystem::path& worktree, const std::filesystem::path& source, const std::string& branch, const bool snapshot, std::vector<std::string>& left)
+		bool WorkNotPorted(const std::filesystem::path& worktree, const std::filesystem::path& source, const std::string& branch, const std::string& base, const bool snapshot, std::vector<std::string>& left)
 		{
 			const ProcessExecutionResult ignored = RunCommand(BuildGitCommandInDirectory(worktree, "ls-files --others --ignored --exclude-standard --directory --no-empty-directory -z"));
 			if (!CommandSucceeded(ignored) || ignored.output_truncated) return false;
@@ -1122,7 +1122,8 @@ namespace uam
 				// `<id> <type>\t<ref>`
 				constexpr std::string_view heads = "refs/heads/";
 				const std::string ref = uam::strings::Trim(line.substr(std::min(line.size(), line.find('\t') + 1)));
-				if (ref.empty()) continue;
+				// A branch still at the commit the chat started from, such as a snapshot's own, holds none of its work.
+				if (ref.empty() || line.starts_with(base + " ")) continue;
 				left.push_back(ref.starts_with(heads) ? "branch " + ref.substr(heads.size()) : "stashed changes");
 			}
 			return true;
@@ -3377,7 +3378,10 @@ namespace uam
 			const auto return_to_source = [&](const std::string& message)
 			{
 				std::vector<std::string> left;
-				const bool listed = WorkNotPorted(worktree, source, BranchNameFromStatusOrChat(result.status, chat), result.status.managed_repository, left);
+				// Only a branch made for this worktree is removed with it.
+				std::string branch = BranchNameFromStatusOrChat(result.status, chat);
+				if (!OriginalWorktreeBranchPath(app, source, worktree, branch, chat.id)) branch.clear();
+				const bool listed = WorkNotPorted(worktree, source, branch, uam::strings::Trim(result.status.base_ref), result.status.managed_repository, left);
 				const bool keep_worktree = !listed || !left.empty();
 				std::string save_error;
 				if (!ClearWorktreeIsolation(app, chat, result.status, &save_error, m_cleanup_hook_for_tests, keep_worktree))

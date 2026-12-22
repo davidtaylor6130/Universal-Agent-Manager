@@ -1293,16 +1293,26 @@ UAM_TEST(GitWorktreePatchPortRefusesNestedRepositoriesAndSubmoduleWork)
 UAM_TEST(GitWorktreePatchPortKeepsCommitsOnlyTheChatBranchHolds)
 {
 	if (!GitAvailableForTests()) return;
-	PortFixture fixture("patch");
-	fs::remove(fixture.worktree / "private.txt");
-	const std::string branch = fixture.app.chats.front().workspace_branch_name;
-	WorktreeGit(fixture, "switch -c other " + fixture.source_head);
-	UAM_ASSERT(uam::io::WriteTextFile(fixture.worktree / "other.txt", "other work\n"));
-	const uam::GitWorktreeOperationResult ported = Port(fixture);
-	if (!ported.ok) throw TestFailure(ported.message);
-	UAM_ASSERT_EQ(uam::io::ReadTextFile(fixture.source / "other.txt"), "other work\n");
-	UAM_ASSERT(ported.message.find("branch " + branch) != std::string::npos);
-	UAM_ASSERT_EQ(PortGitOutput(fixture.source, "rev-parse refs/heads/" + branch), fixture.chat_head);
+	for (const bool own_branch : {true, false})
+	{
+		PortFixture fixture("patch");
+		fs::remove(fixture.worktree / "private.txt");
+		WorktreeGit(fixture, "switch -c other " + fixture.source_head);
+		// A branch the chat was switched to in UAM is not removed with the worktree, so it keeps nothing on disk.
+		if (!own_branch)
+		{
+			UAM_ASSERT(RunGitForTest(fixture.source, "branch -f survivor " + fixture.chat_head));
+			fixture.app.chats.front().workspace_branch_name = "survivor";
+		}
+		const std::string branch = fixture.app.chats.front().workspace_branch_name;
+		UAM_ASSERT(uam::io::WriteTextFile(fixture.worktree / "other.txt", "other work\n"));
+		const uam::GitWorktreeOperationResult ported = Port(fixture);
+		if (!ported.ok) throw TestFailure(ported.message);
+		UAM_ASSERT_EQ(uam::io::ReadTextFile(fixture.source / "other.txt"), "other work\n");
+		UAM_ASSERT_EQ(ported.message.find("branch " + branch) != std::string::npos, own_branch);
+		UAM_ASSERT_EQ(fs::exists(fixture.worktree), own_branch);
+		UAM_ASSERT_EQ(PortGitOutput(fixture.source, "rev-parse refs/heads/" + branch), fixture.chat_head);
+	}
 }
 
 UAM_TEST(GitWorktreePatchPortRefusesIgnoredFilesInItsWay)
@@ -1398,6 +1408,8 @@ UAM_TEST(GitWorktreeSnapshotPortKeepsAWorktreeWithIgnoredFiles)
 
 	// The snapshot's repository holds every branch of the chat, so commits outside the ported one keep it too.
 	const std::string identity = "-c user.email=fixture@example.test -c user.name=Fixture ";
+	// The one that only holds the snapshot itself does not count, even once the chat has rewritten that commit.
+	UAM_ASSERT(RunGitForTest(worktree, identity + "commit --amend --allow-empty -m amended"));
 	UAM_ASSERT(RunGitForTest(worktree, "branch aside"));
 	UAM_ASSERT(RunGitForTest(worktree, "switch aside"));
 	UAM_ASSERT(RunGitForTest(worktree, identity + "commit --allow-empty -m aside"));
@@ -1406,7 +1418,7 @@ UAM_TEST(GitWorktreeSnapshotPortKeepsAWorktreeWithIgnoredFiles)
 	const uam::GitWorktreeOperationResult ported = uam::GitWorktreeService().PortChatChanges(app, chat);
 	if (!ported.ok) throw TestFailure(ported.message);
 	UAM_ASSERT_EQ(uam::io::ReadTextFile(source / uam::paths::PathFromUtf8(accented)), "chat change\n");
-	UAM_ASSERT(ported.message.find("local.env") != std::string::npos && ported.message.find("branch aside") != std::string::npos);
+	UAM_ASSERT(ported.message.find("local.env") != std::string::npos && ported.message.find("branch aside") != std::string::npos && ported.message.find("branch ma") == std::string::npos);
 	UAM_ASSERT(RunGitForTest(worktree, "rev-parse --verify refs/heads/aside"));
 	UAM_ASSERT_EQ(uam::io::ReadTextFile(worktree / "local.env"), "only here\n");
 	// The kept worktree still works in Git, and the chat can take a new snapshot.

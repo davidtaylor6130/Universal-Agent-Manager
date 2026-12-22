@@ -1841,12 +1841,11 @@ namespace uam
 		/// and files in a submodule that something else replaces.
 		std::string UntrackedOverwriteRefusal(const VcsCommandRunner& run, const std::vector<GitRawChange>& changes, const std::string_view step)
 		{
-			std::vector<GitRawChange> incoming;
-			std::vector<std::string> submodules;
+			std::vector<GitRawChange> incoming, submodules;
 			for (const GitRawChange& change : changes) if (change.status == 'A') incoming.push_back(change);
 			for (const GitRawChange& change : changes)
 				if (change.status != 'A' && change.old_mode == GitRawChange::kSubmoduleMode &&
-				    (change.status == 'T' || std::ranges::any_of(incoming, [&](const GitRawChange& added) { return added.path.starts_with(change.path + "/"); }))) submodules.push_back(change.path);
+				    (change.status == 'T' || std::ranges::any_of(incoming, [&](const GitRawChange& added) { return added.path.starts_with(change.path + "/"); }))) submodules.push_back(change);
 			if (incoming.empty() && submodules.empty()) return {};
 			const ProcessExecutionResult top = run({"rev-parse", "--show-toplevel"}, kVcsCommandTimeoutMs);
 			if (!CommandSucceeded(top)) return top.canceled ? "Canceled." : CommandOutputAndErrorOr(top, std::string(kUntrackedUnchecked));
@@ -1869,11 +1868,31 @@ namespace uam
 
 			std::set<std::string> in_the_way, folders;
 			// The repository around a submodule never lists the files in it.
-			for (const std::string& submodule : submodules)
+			for (const GitRawChange& submodule : submodules)
 			{
-				const ProcessExecutionResult listed = run({"-C", root + "/" + submodule, "ls-files", "--others", "-z"}, kVcsCommandTimeoutMs);
-				if (!CommandSucceeded(listed) || listed.output_truncated) return std::string(kUntrackedUnchecked);
-				for (const std::string& path : GitPathList(listed.output)) in_the_way.insert(submodule + "/" + path);
+				const std::string folder = root + "/" + submodule.path;
+				const ProcessExecutionResult place = run({"-C", folder, "rev-parse", "--git-dir", "--show-prefix"}, kVcsCommandTimeoutMs);
+				if (!CommandSucceeded(place)) return place.canceled ? "Canceled." : std::string(kUntrackedUnchecked);
+				std::istringstream lines(place.output);
+				std::string git_dir, prefix;
+				std::getline(lines, git_dir);
+				std::getline(lines, prefix);
+				// A file in its place deletes the whole folder, with the repository itself when that is kept inside.
+				const bool deleted = submodule.status == 'T';
+				if (deleted && uam::strings::Trim(git_dir) == ".git") { in_the_way.insert(submodule.path + "/"); continue; }
+				// A folder that is not checked out belongs to the outer repository, whose listing skips it; searching its files does not.
+				const bool checked_out = uam::strings::Trim(prefix).empty();
+				const ProcessExecutionResult listed = checked_out ? run({"-C", folder, "ls-files", "--others", "-z"}, kVcsCommandTimeoutMs)
+				    : run({"-C", folder, "grep", "--no-index", "--files-with-matches", "-z", "-e", ""}, kVcsCommandTimeoutMs);
+				const bool none = !checked_out && listed.exit_code == 1 && !listed.timed_out && !listed.canceled;
+				if ((!CommandSucceeded(listed) && !none) || listed.output_truncated) return listed.canceled ? "Canceled." : std::string(kUntrackedUnchecked);
+				for (const std::string& path : GitPathList(listed.output))
+				{
+					// A folder in its place leaves files alone that no incoming path meets. A nested repository counts as one file.
+					const std::string file = submodule.path + "/" + path.substr(0, path.size() - (path.ends_with('/') ? 1 : 0));
+					if (deleted) in_the_way.insert(file);
+					else local.insert_or_assign(key(file), file);
+				}
 			}
 			const auto match = [&](const bool folders_listed)
 			{
@@ -2381,15 +2400,20 @@ namespace uam
 					header >> mode >> id >> stage;
 					const std::string path = entry.substr(std::min(entry.size(), entry.find('\t') + 1));
 					if (stage == "2") ours.insert(path);
-					else if (stage == "3") theirs.insert_or_assign(path, id);
+					else if (stage == "3" && mode != "120000") theirs.insert_or_assign(path, id);
 				}
 				std::vector<std::string> edited;
 				for (const auto& [path, id] : theirs)
 				{
 					if (ours.contains(path)) continue;
+					// As it is first: line endings stored without conversion then still count as unchanged.
+					const ProcessExecutionResult stored = run({"-C", root, "hash-object", "--no-filters", "--", path}, kVcsCommandTimeoutMs);
+					if (stored.canceled || stored.timed_out) return stored.canceled ? "Canceled." : std::string(kUntrackedUnchecked);
 					// A file that is gone has no id and nothing to lose.
-					const ProcessExecutionResult current = run({"-C", root, "hash-object", "--", path}, kVcsCommandTimeoutMs);
-					if (CommandSucceeded(current) && uam::strings::Trim(current.output) != id) edited.push_back(path);
+					if (!CommandSucceeded(stored) || uam::strings::Trim(stored.output) == id) continue;
+					const ProcessExecutionResult converted = run({"-C", root, "hash-object", "--", path}, kVcsCommandTimeoutMs);
+					if (converted.canceled) return "Canceled.";
+					if (!CommandSucceeded(converted) || uam::strings::Trim(converted.output) != id) edited.push_back(path);
 				}
 				if (edited.empty()) return {};
 				return "Aborting this merge would delete ignored files that were changed during it: " + vcs_command::NameSome(edited) + ". Move or rename them, then try again.";
