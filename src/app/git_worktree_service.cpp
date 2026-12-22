@@ -421,7 +421,7 @@ namespace uam
 		/// `<data root>/worktrees/<16 hex>/managed-repository-<16 hex>`: a plain-folder snapshot that UAM owns.
 		bool IsManagedSnapshotRepository(const std::filesystem::path& data_root, const std::filesystem::path& repository)
 		{
-			const auto is_key = [](const std::string& value) { return value.size() == 16 && value.find_first_not_of("0123456789abcdef") == std::string::npos; };
+			const auto is_key = [](const std::string& value) { return !value.empty() && value.size() <= 16 && value.find_first_not_of("0123456789abcdef") == std::string::npos; };
 			const std::string name = uam::paths::Utf8PathString(repository.filename());
 			constexpr std::string_view prefix = "managed-repository-";
 			std::error_code error;

@@ -28,7 +28,8 @@ namespace uam
 
 		bool IsManagedSnapshotName(const std::string& name)
 		{
-			return name.size() == kManagedSnapshotPrefix.size() + 16 && name.starts_with(kManagedSnapshotPrefix) &&
+			// A key drops its leading zeros, so it can be shorter than 16 digits.
+			return name.size() > kManagedSnapshotPrefix.size() && name.size() <= kManagedSnapshotPrefix.size() + 16 && name.starts_with(kManagedSnapshotPrefix) &&
 			    name.find_first_not_of("0123456789abcdef", kManagedSnapshotPrefix.size()) == std::string::npos;
 		}
 	}

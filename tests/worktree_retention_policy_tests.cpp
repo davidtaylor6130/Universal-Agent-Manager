@@ -174,7 +174,12 @@ UAM_TEST(WorktreeRetentionRemovesOrphanedPlainFolderSnapshotsOnlyWhenNothingIsLo
 	app.data_root = temp.root / "data";
 	app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
 	PlainFolderSnapshot live = CreatePlainFolderSnapshot(app, temp.root, "snapshot-live");
-	PlainFolderSnapshot orphan = CreatePlainFolderSnapshot(app, temp.root, "snapshot-orphan");
+	// About one storage key in sixteen is shorter than the rest; those snapshots are cleaned up like any other.
+	const auto short_key = [](const std::string& value) { return uam::hashing::Hex64(uam::hashing::Fnv1a64(value)).size() < 16; };
+	std::string orphan_id = "snapshot-orphan";
+	for (int attempt = 0; !short_key(orphan_id) || !short_key(uam::paths::NormalizedPortablePathString(temp.root / (orphan_id + "-folder"))); ++attempt)
+		orphan_id = "snapshot-orphan-" + std::to_string(attempt);
+	PlainFolderSnapshot orphan = CreatePlainFolderSnapshot(app, temp.root, orphan_id);
 	PlainFolderSnapshot committed = CreatePlainFolderSnapshot(app, temp.root, "snapshot-committed");
 	PlainFolderSnapshot dirty = CreatePlainFolderSnapshot(app, temp.root, "snapshot-dirty");
 	// Agent work committed on the snapshot branch is kept with its repository, like any branch.
