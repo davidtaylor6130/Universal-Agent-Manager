@@ -16,6 +16,7 @@
 #include "common/memory/memory_policy.h"
 #include "common/paths/path_utils.h"
 #include "common/paths/workspace_root.h"
+#include "common/provider/custom_acp_chat.h"
 #include "common/provider/provider_runtime.h"
 #include "common/runtime/terminal_common.h"
 #include "common/runtime/acp/acp_session_runtime.h"
@@ -1024,6 +1025,7 @@ bool ChatDomainService::CreateBranchFromMessage(uam::AppState& app, const std::s
 	branch.extra_flags = source.extra_flags;
 	branch.approval_mode = source.approval_mode;
 	branch.uam_agent_id = source.uam_agent_id;
+	uam::custom_acp::InheritChatAgent(branch, source, source.messages_loaded ? source : *prepared_source);
 	branch.command_safety_tier = source.command_safety_tier;
 	branch.computer_use_backend = source.computer_use_backend;
 	uam::memory_policy::CopyToSeparateChat(app, source, branch);

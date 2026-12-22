@@ -2324,6 +2324,37 @@ UAM_TEST(CustomAcpAgentOfAChatSurvivesLoadAndSaveInEveryBuild)
 	UAM_ASSERT_EQ(reopened->custom_acp_agent_id, std::string("agent-2"));
 }
 
+UAM_TEST(BranchOfACustomAcpChatKeepsItsAgent)
+{
+	struct Case { std::string source_agent; std::string reply_provider; std::string expected; };
+	for (const Case& item : {Case{"agent-2", "custom-acp", "agent-2"},
+	         Case{"", "", "agent-1"},             // Ran before chats recorded their agent.
+	         Case{"", "codex-cli", ""}})          // Only an earlier provider answered, so no agent has run yet.
+	{
+		TempDir temp("uam-custom-acp-branch");
+		uam::AppState app;
+		app.data_root = temp.root;
+		app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+		ChatSession source;
+		source.id = "chat-source";
+		source.folder_id = "folder-1";
+		source.provider_id = "custom-acp";
+		source.workspace_directory = temp.root.string();
+		source.custom_acp_agent_id = item.source_agent;
+		source.messages.push_back(Message{MessageRole::User, "First"});
+		source.messages.push_back(Message{MessageRole::Assistant, "Answer"});
+		source.messages.back().provider = item.reply_provider;
+		source.messages.push_back(Message{MessageRole::User, "Second"});
+		app.chats.push_back(source);
+
+		UAM_ASSERT(ChatDomainService().CreateBranchFromMessage(app, source.id, 0, std::string("Edited")));
+		const std::optional<ChatSession> saved = ChatRepository::LoadLocalChat(temp.root, ChatDomainService().SelectedChat(app)->id);
+		UAM_ASSERT(saved.has_value());
+		UAM_ASSERT_EQ(saved->provider_id, std::string("custom-acp"));
+		UAM_ASSERT_EQ(saved->custom_acp_agent_id, item.expected);
+	}
+}
+
 UAM_TEST(ChatDomainServiceBranchesPastUserMessagesWithoutOverwritingHistory)
 {
 	TempDir temp("uam-message-branch");

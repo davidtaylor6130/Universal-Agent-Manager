@@ -1,6 +1,11 @@
 #include "app/agent_run_scheduler.h"
 #include "chat_lifecycle_service.h"
 
+#include "common/config/build_features.h"
+#if UAM_ENABLE_RUNTIME_CUSTOM_ACP
+#include "common/provider/custom_acp_config.h"
+#endif
+
 #include "core/chat_import_utils.h"
 
 #include "app/chat_domain_service.h"
@@ -22,6 +27,7 @@
 #include "common/memory/memory_levels.h"
 #include "common/paths/app_paths.h"
 #include "common/paths/workspace_root.h"
+#include "common/provider/custom_acp_chat.h"
 #include "common/provider/provider_ids.h"
 #include "common/provider/provider_runtime.h"
 #include "app/execution_routing_integration.h"
@@ -1385,6 +1391,7 @@ std::optional<ChatSession> uam::BuildTemporarySideChatCandidate(AppState& app, c
 	side.service_tier_explicit = parent->service_tier_explicit;
 	side.small_model_mode = parent->small_model_mode;
 	side.uam_agent_id = parent->uam_agent_id;
+	custom_acp::InheritChatAgent(side, *parent, *parent);
 	side.memory_enabled = false;
 	side.memory_level = uam::memory_levels::kOff;
 	side.provider_handoff_context = reference;
@@ -1405,6 +1412,7 @@ bool uam::AdoptTemporarySideChat(AppState& app, ChatSession candidate, const std
 		current->command_safety_tier != candidate.command_safety_tier || current->reasoning_effort != candidate.reasoning_effort ||
 		current->service_tier != candidate.service_tier || current->service_tier_explicit != candidate.service_tier_explicit ||
 		current->small_model_mode != candidate.small_model_mode || current->uam_agent_id != candidate.uam_agent_id ||
+		current->custom_acp_agent_id != candidate.custom_acp_agent_id ||
 		current->provider_handoff_context != candidate.provider_handoff_context ||
 		candidate.temporary_storage_owner_token.empty()) return false;
 	app.chats.push_back(std::move(candidate));
@@ -2113,6 +2121,13 @@ uam::ChatProviderSwitchResult uam::SwitchChatProvider(AppState& app, std::string
 	chat->native_session_id.clear();
 	// Stops legacy-ID load normalization from resuming the previous provider's session as this one's.
 	chat->native_session_reset_pending = true;
+	// An earlier choice belongs to a session this chat has left. Moving to Custom ACP records the first agent in Settings now.
+	chat->custom_acp_agent_id.clear();
+#if UAM_ENABLE_RUNTIME_CUSTOM_ACP
+	// Not BindCustomAcpChatAgent: replies from before the chat last left Custom ACP must not map it to the migrated agent.
+	if (provider->id == provider_ids::kCustomAcp)
+		if (const std::vector<custom_acp::AgentConfig> agents = custom_acp::ActiveAgents(); !agents.empty()) chat->custom_acp_agent_id = agents.front().id;
+#endif
 	chat->acp_queue_held = false; // Refused above if it held input; the runtime and its hold are erased after the save.
 	if (uncertain_delivery) AbandonUncertainRemoteTurn(app, *chat, previous_chat.provider_id);
 	// An automatic assignment records the provider's identity, so an old one would refuse every later admission as changed ownership.

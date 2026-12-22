@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { sendToCEF } from '../../ipc/cefBridge'
 import { useAppStore, type AcpBinding } from '../../store/useAppStore'
 import { reportAppFailure } from '../../utils/appFailure'
+import { CUSTOM_ACP_PROVIDER_ID } from '../../utils/providerMetadata'
 import { MenuSelect, type MenuSelectOption } from '../ui'
 import { CustomAcpIcon } from '../settings/customAcpIcons'
 import { CUSTOM_ACP_AGENTS_CHANGED_EVENT, isCustomAcpAgentsView, type CustomAcpAgentView, type CustomAcpAgentsView } from '../settings/CustomAcpAgentSettings'
@@ -26,6 +27,7 @@ export const CustomAcpAgentPicker = /* @__PURE__ */ function CustomAcpAgentPicke
   disabled?: boolean
 }) {
   const session = useAppStore((state) => state.sessions.find((item) => item.id === state.activeSessionId))
+  const messages = useAppStore((state) => state.messages[state.activeSessionId ?? ''])
   const [agents, setAgents] = useState<CustomAcpAgentView[] | null>(null)
   const [sending, setSending] = useState(false)
 
@@ -41,9 +43,13 @@ export const CustomAcpAgentPicker = /* @__PURE__ */ function CustomAcpAgentPicke
 
   if (!session || !agents) return null
   const started = (session.messageCount ?? 0) > 0 || Boolean(acp?.running)
-  // A new chat takes the first agent and records it at launch; a started chat that recorded none is an earlier
-  // build's chat and continues only with the migrated agent, matching the desktop app.
-  const chosen = session.customAcpAgentId || (started ? MIGRATED_CUSTOM_ACP_AGENT_ID : agents[0]?.id) || ''
+  // A chat without a recorded agent takes the first one at launch, unless a Custom ACP agent already answered in it:
+  // that is an earlier build's chat and continues only with the migrated agent, matching the desktop app. Replies
+  // from a provider the chat used before are not such answers.
+  const ranBefore = messages?.length
+    ? messages.some((message) => message.role === 'assistant' && (!message.providerId || message.providerId === CUSTOM_ACP_PROVIDER_ID))
+    : started
+  const chosen = session.customAcpAgentId || (ranBefore ? MIGRATED_CUSTOM_ACP_AGENT_ID : agents[0]?.id) || ''
   const chosenAgent = agents.find((agent) => agent.id === chosen)
   const choose = async (agentId: string) => {
     if (agentId === chosen || sending) return

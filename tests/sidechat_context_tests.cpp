@@ -183,6 +183,30 @@ UAM_TEST(TemporarySideChatCreationDoesNotWaitForUnrelatedPublication)
 
 }
 
+UAM_TEST(SideChatOfACustomAcpChatKeepsItsAgent)
+{
+	TempDir temp("side-context-custom-acp-agent");
+	uam::AppState app;
+	app.data_root = temp.root;
+	ChatSession parent;
+	parent.id = "side-custom-acp-parent";
+	parent.provider_id = "custom-acp";
+	parent.custom_acp_agent_id = "agent-2";
+	parent.messages_loaded = true;
+	app.chats.push_back(parent);
+	const std::optional<ChatSession> candidate = uam::BuildTemporarySideChatCandidate(app, parent.id);
+	UAM_ASSERT(candidate.has_value());
+	UAM_ASSERT_EQ(candidate->custom_acp_agent_id, std::string("agent-2"));
+	std::string revision;
+	UAM_ASSERT(ChatRepository::SaveChatIfAbsent(temp.root, *candidate, &revision));
+	// The main chat chose another agent while the side chat was being saved.
+	app.chats.front().custom_acp_agent_id = "agent-3";
+	UAM_ASSERT(!uam::AdoptTemporarySideChat(app, *candidate, temp.root, revision, parent.metadata_incarnation));
+	app.chats.front().custom_acp_agent_id = "agent-2";
+	UAM_ASSERT(uam::AdoptTemporarySideChat(app, *candidate, temp.root, revision, parent.metadata_incarnation));
+	UAM_ASSERT_EQ(app.chats.back().custom_acp_agent_id, std::string("agent-2"));
+}
+
 UAM_TEST(TemporarySideChatStaleCleanupCannotDeleteReplacement)
 {
 	TempDir temp("side-context-guarded-cleanup");

@@ -40,10 +40,6 @@ const IProviderRuntime& GetCustomAcpProviderRuntime();
 /// <summary>Where the agent's command is looked up: the same folders the platform's own process launcher searches.</summary>
 uam::custom_acp::ExecutableSearch CustomAcpExecutableSearch();
 
-/// <summary>True when the chat has already run with an agent: it has a native session, a reply, or saved messages
-/// that are not loaded.</summary>
-bool CustomAcpChatStarted(const ChatSession& chat);
-
 /// <summary>Records on a chat that names no agent the agent its launch will use, so removing or reordering agents
 /// later never moves it to another. Returns true when the chat changed and must be saved before the launch.</summary>
 bool BindCustomAcpChatAgent(ChatSession& chat);

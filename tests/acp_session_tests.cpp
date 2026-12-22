@@ -1,5 +1,6 @@
 #include "test_harness.h"
 #include "common/config/provider_availability.h"
+#include "common/provider/custom_acp_config.h"
 #include "common/chat/chat_message_page_index.h"
 #include "common/utils/hash_utils.h"
 #include "common/utils/diagnostic_log.h"
@@ -16134,6 +16135,47 @@ UAM_TEST(OpenCodeDoomLoopRequiresUserDecision)
 	UAM_ASSERT(waiting_in_review);
 	UAM_ASSERT_EQ(raw_session->tool_calls.front().status, std::string("pending"));
 }
+
+#if UAM_ENABLE_RUNTIME_CUSTOM_ACP
+UAM_TEST(SwitchingToCustomAcpRecordsAConfiguredAgentAndLeavingForgetsIt)
+{
+	TempDir temp("uam-custom-acp-switch");
+	struct RestoreAgents
+	{
+		std::vector<uam::custom_acp::AgentConfig> agents = uam::custom_acp::ActiveAgents();
+		~RestoreAgents() { uam::custom_acp::SetActiveAgents(agents); }
+	} restore;
+	uam::custom_acp::AgentConfig first, second;
+	first.id = "agent-first";
+	second.id = "agent-second";
+	uam::custom_acp::SetActiveAgents({first, second});
+	uam::AppState app;
+	app.data_root = temp.root;
+	app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+	ChatSession chat;
+	chat.id = "custom-acp-switch";
+	chat.provider_id = "codex-cli";
+	chat.native_session_id = "codex-thread";
+	chat.workspace_directory = temp.root.string();
+	chat.messages.push_back(Message{MessageRole::User, "Remember 4821."});
+	chat.messages.push_back(Message{MessageRole::Assistant, "Done."}); // Codex answered, not a Custom ACP agent.
+	app.chats.push_back(chat);
+
+	UAM_ASSERT_EQ(uam::SwitchChatProvider(app, chat.id, "custom-acp"), uam::ChatProviderSwitchResult::Changed);
+	UAM_ASSERT_EQ(ChatRepository::LoadLocalChat(temp.root, chat.id)->custom_acp_agent_id, std::string("agent-first"));
+	// Reordering the agents afterwards does not move the chat.
+	uam::custom_acp::SetActiveAgents({second, first});
+	UAM_ASSERT_EQ(app.chats.front().custom_acp_agent_id, std::string("agent-first"));
+
+	// The agent's own answer from before the chat left must not map it to the migrated agent when it comes back.
+	app.chats.front().messages.push_back(Message{MessageRole::Assistant, "Agent answer."});
+	app.chats.front().messages.back().provider = "custom-acp";
+	UAM_ASSERT_EQ(uam::SwitchChatProvider(app, chat.id, "codex-cli"), uam::ChatProviderSwitchResult::Changed);
+	UAM_ASSERT_EQ(ChatRepository::LoadLocalChat(temp.root, chat.id)->custom_acp_agent_id, std::string());
+	UAM_ASSERT_EQ(uam::SwitchChatProvider(app, chat.id, "custom-acp"), uam::ChatProviderSwitchResult::Changed);
+	UAM_ASSERT_EQ(app.chats.front().custom_acp_agent_id, std::string("agent-second"));
+}
+#endif
 
 UAM_TEST(ProviderSwitchHandoffReopensAndBuildsFirstPromptWithoutToolReplay)
 {
