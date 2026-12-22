@@ -76,6 +76,9 @@ function Get-CacheValue([string]$Name) {
     return ''
 }
 
+# Without -Offline only published helpers pass the check, and those contain every provider.
+$ownHelpers = $RemoteRunnerArchiveDirectory -and $Offline
+
 # A build folder set up without SSH has no use for helpers.
 $sshHelpers = -not $SkipSshHelpers -and (Get-CacheValue 'UAM_ENABLE_SSH') -notin @('OFF', '0', 'NO', 'FALSE')
 
@@ -90,7 +93,7 @@ while (-not $Yes) {
     $restricted = @($providers | Where-Object { -not $_.Enabled }).Count -gt 0
     Write-Host 'SSH helpers. ON lets UAM set up Linux and Windows SSH hosts; they are downloaded from the UAM release:'
     if (-not $sshHelpers) { Write-Host '  S) [OFF] SSH helpers' }
-    elseif ($restricted -and -not $RemoteRunnerArchiveDirectory) { Write-Host '  S) [OFF] SSH helpers - left out, because the downloaded ones contain every provider (see -Help)' }
+    elseif ($restricted -and -not $ownHelpers) { Write-Host '  S) [OFF] SSH helpers - left out, because the downloaded ones contain every provider (see -Help)' }
     else { Write-Host '  S) [ON] SSH helpers' }
     Write-Host '  B) Build - check the tools, then build the app with the choices above'
     Write-Host '  Q) Quit  - stop without changing anything'
@@ -115,7 +118,7 @@ while (-not $Yes) {
 }
 
 $restricted = @($providers | Where-Object { -not $_.Enabled }).Count -gt 0
-if ($sshHelpers -and $restricted -and -not $RemoteRunnerArchiveDirectory) {
+if ($sshHelpers -and $restricted -and -not $ownHelpers) {
     $sshHelpers = $false
     Write-Host ''
     Write-Host 'This build leaves out the SSH helpers for Linux and Windows hosts: the downloaded ones contain every provider.'
@@ -145,15 +148,17 @@ function Get-ToolVersion([string]$Name, [string]$Pattern) {
     return [version]'0.0'
 }
 
-# Build Tools and Preview editions need -products * and -prerelease. A stable edition wins over a Preview one.
+# Build Tools and Preview editions need -products and -prerelease. SQL Server Management Studio is also listed by *, but
+# cannot take the C++ tools. A stable edition wins over a Preview one.
 function Find-VisualStudio([string[]]$Requires) {
     if (-not ${env:ProgramFiles(x86)}) { return $null }
     $vswhere = [IO.Path]::Combine(${env:ProgramFiles(x86)}, 'Microsoft Visual Studio', 'Installer', 'vswhere.exe')
     if (-not (Test-Path -LiteralPath $vswhere)) { return $null }
+    $editions = 'Community', 'Professional', 'Enterprise', 'BuildTools' | ForEach-Object { "Microsoft.VisualStudio.Product.$_" }
     foreach ($preview in @($false, $true)) {
         $filter = $Requires
         if ($preview) { $filter += '-prerelease' }
-        $answer = (& $vswhere -latest -products '*' -format json $filter | Out-String).Trim()
+        $answer = (& $vswhere -latest -version '[17.0,' -products $editions -format json $filter | Out-String).Trim()
         if (-not $answer) { continue }
         $instances = ConvertFrom-Json $answer
         $found = $instances | Where-Object { $_.installationPath } | Select-Object -First 1
@@ -225,7 +230,9 @@ function Test-Tools {
     elseif ($node -lt [version]'20.19' -or $node.Major -eq 21 -or ($node.Major -eq 22 -and $node.Minor -lt 12)) { Add-Missing "Node.js 20.19+, 22.12+ or newer ($((Find-Command 'node').Source) is $node)" @('OpenJS.NodeJS.LTS') '' }
 
     $generator = "$env:CMAKE_GENERATOR $(Get-CacheValue 'CMAKE_GENERATOR') $(Get-GeneratorArguments)"
-    if ($generator -match 'Ninja' -and -not (Find-Command 'ninja')) { Add-Missing 'Ninja, because this CMake does not know the installed Visual Studio or the build folder already uses Ninja' @('Ninja-build.Ninja') '' }
+    # A build folder remembers its own Ninja, such as CLion's.
+    $program = Get-CacheValue 'CMAKE_MAKE_PROGRAM'
+    if ($generator -match 'Ninja' -and -not (Find-Command 'ninja') -and -not ($program -and (Find-Command $program))) { Add-Missing 'Ninja, because this CMake does not know the installed Visual Studio or the build folder already uses Ninja' @('Ninja-build.Ninja') '' }
 
     if (Test-HelperDownloadNeeded) {
         if (-not (Find-Command 'gh')) { Add-Missing 'GitHub CLI, which checks that the SSH helpers are genuine (or use -SkipSshHelpers)' @('GitHub.cli') '' }
@@ -289,6 +296,8 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $cmakeArgs = @('-S', '.', '-B', 'Builds') + @(Get-GeneratorArguments) + @('-DUAM_BUILD_TESTS=OFF', "-DUAM_LOCAL_BUILD_VERSION=$localBuildVersion",
     "-DUAM_PACKAGE_REMOTE_RUNNERS=$(if ($sshHelpers) { 'ON' } else { 'OFF' })", "-DUAM_REMOTE_RUNNER_ARTIFACT_DIR=$($artifactRoot.Replace('\', '/'))")
+# Choosing helpers also turns SSH back on in a folder that was set up without it.
+if ($sshHelpers) { $cmakeArgs += '-DUAM_ENABLE_SSH=ON' }
 foreach ($provider in $providers) {
     $state = if ($provider.Enabled) { 'ON' } else { 'OFF' }
     $cmakeArgs += "-D$($provider.Flag)=$state"

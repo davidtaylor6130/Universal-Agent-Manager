@@ -164,10 +164,16 @@ check_tools()
         need "Node.js 20.19+, 22.12+ or newer ($(command -v node) is $version)" node
     fi
 
-    # Only a build folder or environment that already uses Ninja needs it.
-    if [[ "${CMAKE_GENERATOR:-}" == Ninja* ]] || grep -qs '^CMAKE_GENERATOR:INTERNAL=Ninja' Builds/CMakeCache.txt Builds/runner-*/CMakeCache.txt; then
-        command -v ninja >/dev/null || need "Ninja, which this build folder uses" ninja
-    fi
+    # Only a build folder or environment that already uses Ninja needs it. A folder remembers its own Ninja, such as CLion's.
+    local cache program ninja_missing=false
+    if [[ "${CMAKE_GENERATOR:-}" == Ninja* ]] && ! command -v ninja >/dev/null; then ninja_missing=true; fi
+    for cache in Builds/CMakeCache.txt Builds/runner-*/CMakeCache.txt; do
+        if grep -qs '^CMAKE_GENERATOR:INTERNAL=Ninja' "$cache"; then
+            program=$(grep '^CMAKE_MAKE_PROGRAM:' "$cache" || true)
+            command -v "${program#*=}" >/dev/null || command -v ninja >/dev/null || ninja_missing=true
+        fi
+    done
+    if [[ "$ninja_missing" == true ]]; then need "Ninja, which this build folder or CMAKE_GENERATOR uses" ninja; fi
 
     if [[ "$ssh_helpers" == ON ]]; then
         if ! command -v "${UAM_ZIG:-zig}" >/dev/null; then
@@ -287,11 +293,15 @@ if [[ "$ssh_helpers" == ON ]]; then
         -DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-g++
 fi
 
+# Choosing helpers also turns SSH back on in a folder that was set up without it.
+app_args=("-DUAM_PACKAGE_REMOTE_RUNNERS=$ssh_helpers")
+if [[ "$ssh_helpers" == ON ]]; then app_args+=(-DUAM_ENABLE_SSH=ON); fi
+
 local_version=$(cmake "-DUAM_SOURCE_DIR=$PWD" -P cmake/local_build_version.cmake)
 
 configure Builds "the app" -DCMAKE_BUILD_TYPE=Release -DUAM_BUILD_TESTS=OFF \
     "-DUAM_LOCAL_BUILD_VERSION=$local_version" \
-    "-DUAM_PACKAGE_REMOTE_RUNNERS=$ssh_helpers" \
+    "${app_args[@]}" \
     "-DUAM_REMOTE_RUNNER_ARTIFACT_DIR=$remote_artifacts" \
     "${provider_args[@]}"
 cmake --build Builds --config Release || fail "Building the app failed; the error above says why. Run ./build.sh again to continue from here."

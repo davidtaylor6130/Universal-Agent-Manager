@@ -51,7 +51,7 @@ def visual_studio(name):
     """One property of the newest Visual Studio with the C++ compiler, Build Tools included. A stable edition wins over a Preview one."""
     finder = Path(os.environ.get('ProgramFiles(x86)', 'C:/Program Files (x86)')) / 'Microsoft Visual Studio/Installer/vswhere.exe'
     for preview in ([], ['-prerelease']) if finder.is_file() else ():
-        result = subprocess.run([str(finder), '-latest', '-products', '*', '-requires', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64', *preview, '-property', name], capture_output=True, text=True)
+        result = subprocess.run([str(finder), '-latest', '-version', '[17.0,', '-products', '*', '-requires', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64', *preview, '-property', name], capture_output=True, text=True)
         if result.stdout.strip():
             return result.stdout.strip()
     return ''

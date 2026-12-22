@@ -182,6 +182,19 @@ class MacBuildScriptTests(ScriptFixture):
         (self.source / 'Builds').mkdir()
         (self.source / 'Builds/CMakeCache.txt').write_text('UAM_ENABLE_SSH:BOOL=OFF\n')
         self.assertIn('-DUAM_PACKAGE_REMOTE_RUNNERS=OFF', self.configures(self.build('--yes'))['Builds'])
+        (self.source / 'Builds/CMakeCache.txt').write_text('UAM_ENABLE_SSH:BOOL=OFF\n')
+        result = self.build(answers='s\nb\n')
+        self.assertIn('-DUAM_ENABLE_SSH=ON', self.configures(result)['Builds'])
+
+    def test_a_folder_that_remembers_its_own_ninja_needs_no_other(self):
+        ninja = self.tool('ninja', folder=self.root / 'ide with space')
+        (self.source / 'Builds').mkdir()
+        cache = f'CMAKE_GENERATOR:INTERNAL=Ninja\nCMAKE_MAKE_PROGRAM:FILEPATH={ninja}\n'
+        (self.source / 'Builds/CMakeCache.txt').write_text(cache)
+        self.assertEqual(self.build('--yes', '--skip-ssh-helpers').returncode, 0)
+        (self.source / 'Builds/CMakeCache.txt').write_text(cache)
+        ninja.unlink()
+        self.assertIn('brew install ninja', self.build('--yes', '--skip-ssh-helpers').stdout)
 
     def test_a_failed_first_configure_leaves_nothing_that_breaks_the_next_run(self):
         result = self.build('--yes', '--skip-ssh-helpers', STUB_CONFIGURE_FAILS='Builds')
@@ -216,6 +229,7 @@ class WindowsBuildScriptTests(ScriptFixture):
 echo "vswhere $*" >> "$STUB_LOG"
 set -- $STUB_STUDIO "$*"
 case "$1 $3" in "preview "*-prerelease*|"stable "*) ;; *) echo "[]"; exit 0 ;; esac
+case "$2 $3" in "ssms "*-requires*|"ssms "*.Product.*) echo "[]"; exit 0 ;; esac
 case "$2 $3" in "bare "*-requires*) echo "[]"; exit 0 ;; esac
 echo "[{\\"installationPath\\": \\"$STUB_STUDIO_PATH\\", \\"productId\\": \\"Microsoft.VisualStudio.Product.BuildTools\\", \\"displayName\\": \\"Visual Studio Build Tools 2026\\"}]"
 ''', self.programs / 'Microsoft Visual Studio/Installer')
@@ -245,7 +259,7 @@ echo "[{\\"installationPath\\": \\"$STUB_STUDIO_PATH\\", \\"productId\\": \\"Mic
         # Verified helpers with every provider are already here from an earlier full build.
         full = self.archives('full', 'every provider')
         self.assertEqual(self.build('-Yes', '-RemoteRunnerArchiveDirectory', full, '-Offline').returncode, 0)
-        for result in (self.build(answers='6\nb\n'), self.build('-Yes', '-Without', 'antigravity')):
+        for result in (self.build(answers='6\nb\n'), self.build('-Yes', '-Without', 'antigravity'), self.build('-Yes', '-Without', 'antigravity', '-RemoteRunnerArchiveDirectory', full)):
             self.assertEqual(result.returncode, 0, result.text)
             self.assertIn('contain every provider', result.stdout)
             self.assert_providers(self.configures(result)['Builds'], {'ANTIGRAVITY'})
@@ -280,7 +294,7 @@ echo "[{\\"installationPath\\": \\"$STUB_STUDIO_PATH\\", \\"productId\\": \\"Mic
             result = self.build('-Yes', '-SkipSshHelpers', STUB_STUDIO=studio)
             self.assertEqual(result.returncode, 0, result.text)
             self.assertTrue(any(line.startswith('cmd') and f'"{self.studio}/VC/Auxiliary/Build/vcvars64.bat"' in line for line in result.log), result.log)
-            self.assertTrue(all('-products *' in line for line in result.log if line.startswith('vswhere')))
+            self.assertTrue(all('.BuildTools' in line and '[17.0,' in line for line in result.log if line.startswith('vswhere')))
 
     def test_visual_studio_without_the_compiler_gets_the_command_that_adds_it(self):
         result = self.build('-Yes', '-SkipSshHelpers', STUB_STUDIO='stable bare')
@@ -298,6 +312,24 @@ echo "[{\\"installationPath\\": \\"$STUB_STUDIO_PATH\\", \\"productId\\": \\"Mic
         self.assertIn('Nothing was built', result.stdout)
         self.assertEqual(result.log, [])
         self.assertFalse((self.source / 'Builds').exists())
+
+    def test_a_product_that_cannot_take_the_compiler_is_not_offered_for_it(self):
+        result = self.build('-Yes', '-SkipSshHelpers', STUB_STUDIO='stable ssms')
+        self.assertIn('winget install --exact --id Microsoft.VisualStudio.BuildTools', result.stdout)
+        self.assertNotIn('setup.exe', result.stdout)
+
+    def test_a_folder_built_without_ssh_can_have_it_back(self):
+        (self.source / 'Builds').mkdir()
+        (self.source / 'Builds/CMakeCache.txt').write_text('UAM_ENABLE_SSH:BOOL=OFF\n')
+        result = self.build('-RemoteRunnerArchiveDirectory', self.archives('full', 'full'), '-Offline', answers='s\nb\n')
+        self.assertIn('-DUAM_ENABLE_SSH=ON', self.configures(result)['Builds'])
+
+    def test_a_folder_that_remembers_its_own_ninja_needs_no_other(self):
+        ninja = self.tool('ninja', folder=self.root / 'ide with space')
+        (self.source / 'Builds').mkdir()
+        (self.source / 'Builds/CMakeCache.txt').write_text(f'CMAKE_GENERATOR:INTERNAL=Ninja\nCMAKE_MAKE_PROGRAM:FILEPATH={ninja}\n')
+        result = self.build('-Yes', '-SkipSshHelpers')
+        self.assertEqual(result.returncode, 0, result.text)
 
     def test_downloading_helpers_needs_a_github_sign_in(self):
         result = self.build('-Yes', STUB_GH='1')

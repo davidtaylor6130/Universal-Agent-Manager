@@ -133,6 +133,7 @@ class BuildConfiguratorTests(unittest.TestCase):
         self.assertEqual(len(queries), 2)
         self.assertNotIn('-prerelease', queries[0])
         self.assertTrue(all(query[query.index('-products') + 1] == '*' for query in queries))
+        self.assertTrue(all('[17.0,' in query for query in queries))
 
     def test_cmake_must_know_the_installed_visual_studio(self):
         listing = Mock(stdout='* Visual Studio 17 2022          = Generates Visual Studio 2022 project files.')
