@@ -16,7 +16,7 @@ export function UnsavedChangesDialog({ title, label, detail, busy = false, saveD
   return <ConfirmDialog
     open
     settingsOwned
-    tone="primary"
+    tone={onSave ? 'primary' : 'danger'}
     title={title}
     label={label}
     error={error}

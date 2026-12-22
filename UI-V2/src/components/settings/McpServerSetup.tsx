@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
-import { ArrowLeft, Braces, ChevronRight, Download, ListPlus, Plus, Server, Trash2, Wand2 } from 'lucide-react'
+import { ArrowLeft, Braces, ChevronRight, Download, ListPlus, Plus, Server, Wand2, X } from 'lucide-react'
 import { useAppStore, type McpServerConfiguration } from '../../store/useAppStore'
 import { COMPUTER_USE_ENABLED, OPENCODE_ENABLED, SSH_ENABLED } from '../../config/buildFeatures'
 import { sendToCEF } from '../../ipc/cefBridge'
@@ -315,7 +315,7 @@ export function McpServerSetup({ onBusyChange, onDirtyChange, scopeExecutionHost
       actions={<>
         <Reveal as="span" open={view === 'form'}><Button size="sm" leadingIcon={<Plus size={14} />} disabled={busy} onClick={() => setSetup('choose')}>Add server</Button></Reveal>
         <Reveal open={dirty}><Button size="sm" className="uam-reveal" disabled={busy} onClick={() => { setServers(savedServers); setUamEnabled(savedUam); setJsonText(toJsonText(savedServers, savedUam)) }}>Undo changes</Button></Reveal>
-        <SaveButton size="sm" variant={dirty ? 'primary' : 'secondary'} saving={busy} loading={busy} disabled={busy || !dirty || setup !== null || Boolean(validationError)} disabledReason={setup !== null ? 'Finish or cancel setup before saving.' : validationError || undefined} onClick={() => void save()}>Save</SaveButton>
+        <SaveButton saving={busy} loading={busy} disabled={busy || !dirty || setup !== null || Boolean(validationError)} disabledReason={setup !== null ? 'Finish or cancel setup before saving.' : validationError || undefined} onClick={() => void save()}>Save</SaveButton>
       </>}>
       <SettingRow title="Editor view" status={issueLine(editorIssue)} control={<Tabs value={view} onChange={switchView} aria-label="Editor view" variant="pill" className="uam-prov-seg">
           <Tab value="form" className="uam-prov-seg__item" disabled={busy}>Form</Tab>
@@ -329,7 +329,7 @@ export function McpServerSetup({ onBusyChange, onDirtyChange, scopeExecutionHost
         <textarea aria-label="MCP JSON" className="uam-prov-json" rows={20} spellCheck={false} value={jsonText} disabled={busy} onChange={event => setJsonText(event.currentTarget.value)} />
         <p className="uam-set-field__hint"><code>{'"{env:VARIABLE}"'}</code> reads this machine's environment.</p>
       </div> : <>
-        <Reveal open={servers.length === 0}><SettingRow title={<span style={{ color: 'var(--text-3)' }}>No servers yet.</span>} /></Reveal>
+        <Reveal open={servers.length === 0}><p className="uam-prov-sub py-3">No servers yet.</p></Reveal>
         {servers.map((server, index) => {
           const expanded = open === server.id
           const removing = removingIds.has(server.id)
@@ -345,7 +345,7 @@ export function McpServerSetup({ onBusyChange, onDirtyChange, scopeExecutionHost
             control={<>
               {toggle(`${serverName} enabled`, server.enabled, enabled => update(server.id, { enabled }))}
               <IconButton size="sm" aria-expanded={expanded} icon={<ChevronRight size={14} aria-hidden style={{ transform: expanded ? 'rotate(90deg)' : 'none', transition: 'transform var(--dur-fast) var(--ease)' }} />} label={expanded ? `Collapse ${serverName}` : `Edit ${serverName}`} onClick={() => setOpen(expanded ? null : server.id)} />
-              <IconButton variant="danger" size="sm" icon={<Trash2 size={14} />} label={`Delete ${serverName}`} disabled={busy || removing} onClick={() => removeServer(server.id)} />
+              <IconButton size="sm" icon={<X size={14} />} label={`Delete ${serverName}`} disabled={busy || removing} onClick={() => removeServer(server.id)} />
             </>}>
             <ServerEditorCollapse open={expanded}><div className="uam-prov-enter grid gap-3 pb-1">
               <Reveal open={setupHintId === server.id}><p className="uam-set-field__hint">Enter the connection details, then Save.</p></Reveal>
@@ -356,7 +356,7 @@ export function McpServerSetup({ onBusyChange, onDirtyChange, scopeExecutionHost
                 <SettingsField label="Arguments" hint="One value per box, no quotes.">
                   {server.args.map((arg, index) => <div key={index} className="flex gap-2 uam-presence" data-state={removingRows.has(`${server.id}|arg|${index}`) ? 'closed' : 'open'}>
                     <input aria-label={`Argument ${index + 1}`} className="uam-field flex-1" value={arg} disabled={busy} onChange={event => { const value = event.currentTarget.value; update(server.id, { args: server.args.map((item, i) => i === index ? value : item) }) }} />
-                    <IconButton size="sm" disabled={busy} icon={<Trash2 size={13} />} label={`Remove argument ${index + 1}`} variant="danger" onClick={() => removeRow(`${server.id}|arg|${index}`, () => setServers(list => list.map(item => item.id === server.id ? { ...item, args: item.args.filter((_, i) => i !== index) } : item)))} />
+                    <IconButton size="sm" disabled={busy} icon={<X size={14} />} label={`Remove argument ${index + 1}`} onClick={() => removeRow(`${server.id}|arg|${index}`, () => setServers(list => list.map(item => item.id === server.id ? { ...item, args: item.args.filter((_, i) => i !== index) } : item)))} />
                   </div>)}
                   <Button size="sm" className="self-start" leadingIcon={<Plus size={14} />} disabled={busy} onClick={() => update(server.id, { args: [...server.args, ''] })}>Add argument</Button>
                                   </SettingsField>
@@ -368,7 +368,7 @@ export function McpServerSetup({ onBusyChange, onDirtyChange, scopeExecutionHost
                   <Swap className="flex-1 min-w-0" swapKey={ref.value !== undefined ? 'value' : 'variable'}>{ref.value !== undefined
                     ? <input aria-label={`Value ${index + 1}`} className="uam-field flex-1" placeholder="http://mcp.example.com:8081" value={ref.value} disabled={busy} onChange={event => { const value = event.currentTarget.value; setRefs(refs.map((item, i) => i === index ? { ...item, value } : item)) }} />
                     : <input aria-label={`Source variable ${index + 1}`} className="uam-field flex-1" placeholder="MY_TOKEN" value={ref.environmentVariable} disabled={busy} onChange={event => { const environmentVariable = event.currentTarget.value; setRefs(refs.map((item, i) => i === index ? { ...item, environmentVariable } : item)) }} />}</Swap>
-                  <IconButton size="sm" disabled={busy} icon={<Trash2 size={13} />} label={`Remove variable ${index + 1}`} variant="danger" onClick={() => removeRow(`${server.id}|ref|${index}`, () => setServers(list => list.map(item => item.id === server.id ? (item.transport === 'stdio' ? { ...item, environment: item.environment.filter((_, i) => i !== index) } : { ...item, headers: item.headers.filter((_, i) => i !== index) }) : item)))} />
+                  <IconButton size="sm" disabled={busy} icon={<X size={14} />} label={`Remove variable ${index + 1}`} onClick={() => removeRow(`${server.id}|ref|${index}`, () => setServers(list => list.map(item => item.id === server.id ? (item.transport === 'stdio' ? { ...item, environment: item.environment.filter((_, i) => i !== index) } : { ...item, headers: item.headers.filter((_, i) => i !== index) }) : item)))} />
                 </div>)}
                 <Button size="sm" className="self-start" leadingIcon={<Plus size={14} />} disabled={busy} onClick={() => setRefs([...refs, { name: '', environmentVariable: '', value: '' }])}>Add {server.transport === 'stdio' ? 'variable' : 'header'}</Button>
                               </SettingsField>

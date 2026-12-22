@@ -30,7 +30,7 @@ export function SettingsSection({ title, description, actions, children, flush =
     <section aria-label={title} className={cx('uam-set-section', className)}>
       <header className="uam-set-section__head">
         <div className="min-w-0">
-          <h3 className="uam-set-section__title">{title}</h3>
+          <h3 className="uam-label uam-set-section__title">{title}</h3>
           {description && <Tooltip label={typeof description === 'string' ? description : undefined}><p className="uam-set-section__desc">{description}</p></Tooltip>}
         </div>
         {actions && <div className="uam-set-section__actions">{actions}</div>}
@@ -125,22 +125,29 @@ export function SettingsField({ label, hint, children, htmlFor }: { label: React
 export function SettingsLoading({ label = 'Loading settings', rows = 3 }: { label?: string; rows?: number }) {
   return (
     <div role="status" aria-busy="true" aria-label={label} className="uam-set-section">
-      <div className="uam-set-section__head"><span className="uam-set-section__title">{label}…</span></div>
-      <div className="uam-set-card">
-        {Array.from({ length: rows }, (_, index) => (
-          <div key={index} className="uam-set-row" aria-hidden>
-            <div className="uam-set-row__main">
-              <div className="min-w-0 flex-1 grid gap-1.5">
-                <div className="uam-skeleton uam-set-skeleton" style={{ width: `${38 + (index * 17) % 30}%` }} />
-                <div className="uam-skeleton uam-set-skeleton uam-set-skeleton--thin" style={{ width: `${55 + (index * 23) % 30}%` }} />
-              </div>
-              <div className="uam-skeleton uam-set-skeleton uam-set-skeleton--control" />
-            </div>
-          </div>
-        ))}
-      </div>
+      <div className="uam-set-section__head"><span className="uam-label uam-set-section__title">{label}…</span></div>
+      <div className="uam-set-card"><SkeletonRows rows={rows} /></div>
     </div>
   )
+}
+
+/** The same skeleton for a list inside a SettingsSection, whose heading and card are already on screen. */
+export function SettingsLoadingRows({ label, rows = 3 }: { label: string; rows?: number }) {
+  return <div role="status" aria-busy="true" aria-label={label}><SkeletonRows rows={rows} /></div>
+}
+
+function SkeletonRows({ rows }: { rows: number }) {
+  return <>{Array.from({ length: rows }, (_, index) => (
+    <div key={index} className="uam-set-row" aria-hidden>
+      <div className="uam-set-row__main">
+        <div className="min-w-0 flex-1 grid gap-1.5">
+          <div className="uam-skeleton uam-set-skeleton" style={{ width: `${38 + (index * 17) % 30}%` }} />
+          <div className="uam-skeleton uam-set-skeleton uam-set-skeleton--thin" style={{ width: `${55 + (index * 23) % 30}%` }} />
+        </div>
+        <div className="uam-skeleton uam-set-skeleton uam-set-skeleton--control" />
+      </div>
+    </div>
+  ))}</>
 }
 
 /** Status mark with its state. Success and error boxes show no state text, so the word becomes their accessible name; other tones keep it visible. */

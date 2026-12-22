@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useState, type ReactNode } from 'react'
 import { Plus, Puzzle, TriangleAlert, X } from 'lucide-react'
-import { Button, ConfirmDialog, IconButton, Reveal, Tooltip } from '../ui'
+import { Button, ConfirmDialog, Dialog, FieldError, IconButton, Reveal, Tooltip } from '../ui'
 import { sendToCEF } from '../../ipc/cefBridge'
 import { reportAppFailure, reportAppNotice } from '../../utils/appFailure'
 import { SettingRow, SettingsField, SettingsLoading, SettingsSection, StatusMark } from './SettingsPrimitives'
@@ -126,9 +126,12 @@ export function VcsAdapterSettings() {
             </div>} />
         ))}
       </SettingsSection>
-      <ConfirmDialog open={Boolean(draft)} settingsOwned tone="primary" title="Add a VCS adapter" confirmLabel="Add" busy={busy} error={error || undefined}
-        confirmDisabled={!draft?.name.trim() || !draft?.executable.trim()} onConfirm={() => void add()} onCancel={closeDraft}>
-        {draft && <div className="grid gap-2">
+      <Dialog open={Boolean(draft)} settingsOwned size="md" title="Add a VCS adapter" busy={busy} onClose={closeDraft}
+        actions={<>
+          <Button size="sm" disabled={busy} onClick={closeDraft}>Cancel</Button>
+          <Button size="sm" variant="primary" loading={busy} disabled={busy || !draft?.name.trim() || !draft?.executable.trim()} onClick={() => void add()}>Add adapter</Button>
+        </>}>
+        {draft && <div className="grid gap-3">
           <SettingsField label="Name" htmlFor="vcs-adapter-name">
             <input id="vcs-adapter-name" className={field} value={draft.name} maxLength={40} disabled={busy} placeholder="Perforce"
               onChange={(event) => setDraft({ ...draft, name: event.currentTarget.value })} />
@@ -141,8 +144,9 @@ export function VcsAdapterSettings() {
             <textarea id="vcs-adapter-arguments" className="uam-field uam-field--area w-full font-mono" rows={3} value={draft.argumentsText} spellCheck={false} disabled={busy}
               onChange={(event) => setDraft({ ...draft, argumentsText: event.currentTarget.value })} />
           </SettingsField>
+          <FieldError>{error}</FieldError>
         </div>}
-      </ConfirmDialog>
+      </Dialog>
       <ConfirmDialog open={Boolean(reviewing)} settingsOwned tone="primary" title={`Allow ${reviewing?.name ?? 'adapter'}?`} confirmLabel="Allow" busy={busy} error={error || undefined}
         confirmDisabled={!reviewing?.fingerprint} onConfirm={() => void allow()} onCancel={() => { if (!busy) setReviewing(null) }}>
         {reviewing && <div className="grid gap-2">
@@ -154,7 +158,7 @@ export function VcsAdapterSettings() {
           <p>Any change to the program or to a file in {reviewing.folders.map((folder, index) => <span key={folder}>{index > 0 && ' or '}<code dir="ltr" style={{ ...commandStyle, display: 'inline' }}>{pathText(folder)}</code></span>)} asks again.</p>
         </div>}
       </ConfirmDialog>
-      <ConfirmDialog open={Boolean(removing)} settingsOwned title={`Remove ${removing?.name ?? 'adapter'}?`} confirmLabel="Remove" busy={busy} error={error || undefined}
+      <ConfirmDialog open={Boolean(removing)} settingsOwned title={`Remove ${removing?.name ?? 'adapter'}?`} confirmLabel="Remove adapter" busy={busy} error={error || undefined}
         onConfirm={() => void remove()} onCancel={() => { if (!busy) setRemoving(null) }}>
         Workspaces that use it lose its status and history.
       </ConfirmDialog>

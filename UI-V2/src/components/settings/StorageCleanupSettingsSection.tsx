@@ -65,7 +65,7 @@ export const StorageCleanupSettingsSection = forwardRef<StorageCleanupSettingsSe
   }
   return <div className="grid gap-0">
     <SettingsSection title="Worktrees" actions={<>
-        <Button size="sm" disabled={Boolean(saving) || !worktreeDirty} onClick={() => discard('worktree')}>Discard worktree changes</Button>
+        <Button size="sm" disabled={Boolean(saving) || !worktreeDirty} aria-label="Discard worktree changes" onClick={() => discard('worktree')}>Discard</Button>
         <SaveButton saving={saving === 'worktree'} disabled={Boolean(saving) || !worktreeDirty || !worktreeValid} onClick={() => void save('worktree')}>Save worktree settings</SaveButton>
       </>}>
       <SettingRow title="Worktree cleanup" description="Removes old worktrees only after safety checks." control={<Switch hideLabel label="Worktree cleanup" checked={draft.enabled} disabled={Boolean(saving)} onChange={(event) => edit({ enabled: event.currentTarget.checked })} />} />
@@ -74,7 +74,7 @@ export const StorageCleanupSettingsSection = forwardRef<StorageCleanupSettingsSe
       </SettingRow>
     </SettingsSection>
     <SettingsSection title="Logs and cache" actions={<>
-        <Button size="sm" disabled={Boolean(saving) || !storageDirty} onClick={() => discard('storage')}>Discard backup and cache changes</Button>
+        <Button size="sm" disabled={Boolean(saving) || !storageDirty} aria-label="Discard backup and cache changes" onClick={() => discard('storage')}>Discard</Button>
         <SaveButton saving={saving === 'storage'} disabled={Boolean(saving) || !storageDirty || !storageValid} onClick={() => void save('storage')}>Save backup and cache policy</SaveButton>
       </>}>
       <SettingRow title="Backup log retention" description="Current logs are kept. 0 keeps all backups." control={number('Backup log retention', draft.logs, 0, (value) => edit({ logs: value }))} />

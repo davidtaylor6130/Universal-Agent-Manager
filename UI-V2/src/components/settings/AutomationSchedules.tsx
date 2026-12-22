@@ -6,8 +6,8 @@ import { useAppStore } from '../../store/useAppStore'
 import { reportAppFailure } from '../../utils/appFailure'
 import { copyTextToClipboard } from '../../utils/copySelection'
 import { WEBHOOKS_ENABLED } from '../../config/buildFeatures'
-import { Button, Chip, ConfirmDialog, IconButton, MenuSelect, Notice, Overlay, Presence, Switch } from '../ui'
-import { SettingRow, SettingsField, SettingsLoading, SettingsSection } from './SettingsPrimitives'
+import { Button, Chip, ConfirmDialog, Dialog, IconButton, MenuSelect, Notice, Presence, Switch } from '../ui'
+import { SettingRow, SettingsField, SettingsLoadingRows, SettingsSection } from './SettingsPrimitives'
 
 export type ScheduleTrigger = { kind: 'interval'; minutes: number } | { kind: 'weekly'; days: number[]; time: string } | { kind: 'webhook'; allowUnsigned: boolean }
 
@@ -302,9 +302,9 @@ export function AutomationSchedules({ endpointOrigin = '' }: { endpointOrigin?: 
 
   return <>
     <SettingsSection title="Schedules" actions={<Button size="sm" variant="secondary" leadingIcon={<Plus size={14} aria-hidden />} disabled={loadError !== ''} onClick={() => open('new')}>New schedule</Button>}>
-      {schedules === null && <SettingsLoading label="Loading automation schedules" rows={2} />}
+      {schedules === null && <SettingsLoadingRows label="Loading automation schedules" rows={2} />}
       {schedules !== null && loadError !== '' && schedules.length === 0 && <SettingRow title="Schedules unavailable" status={loadError} />}
-      {schedules !== null && loadError === '' && schedules.length === 0 && <SettingRow title={<span style={{ color: 'var(--text-3)' }}>No schedules; they run while UAM is open, even with Phone access off.</span>} />}
+      {schedules !== null && loadError === '' && schedules.length === 0 && <p className="uam-prov-sub">No schedules. They run while UAM is open, even with Phone access off.</p>}
       {schedules?.map(schedule => <SettingRow key={schedule.id} title={schedule.name}
         description={schedule.unavailableReason ? `Not available in this build · ${describeTarget(schedule)}` : `${describeTrigger(schedule.trigger)} · ${describeTarget(schedule)}`}
         status={schedule.unavailableReason || describeStatus(schedule) || undefined}
@@ -316,14 +316,16 @@ export function AutomationSchedules({ endpointOrigin = '' }: { endpointOrigin?: 
     </SettingsSection>
 
     <Presence open={editing !== null}>
-      <Overlay open zIndex={60} onBackdropMouseDown={close}>
-        <div role="dialog" aria-modal="true" data-settings-owned-overlay aria-label={WEBHOOKS_ENABLED && revealed ? 'Copy your webhook secret' : editing === 'new' ? 'New schedule' : 'Edit schedule'} tabIndex={-1} className="uam-mcp-dialog uam-central-dialog"
-          onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close() } }}>
-          <header className="uam-central-dialog__head">
-            <span className="text-sm font-semibold">{WEBHOOKS_ENABLED && revealed ? 'Copy your webhook secret' : editing === 'new' ? 'New schedule' : 'Edit schedule'}</span>
-            <IconButton size="sm" icon={<X size={14} />} label="Close schedule dialog" disabled={busy} onClick={close} />
-          </header>
-          {WEBHOOKS_ENABLED && revealed ? <div className="uam-central-dialog__body">
+      <Dialog size="lg" zIndex={60} settingsOwned busy={busy} title={WEBHOOKS_ENABLED && revealed ? 'Copy your webhook secret' : editing === 'new' ? 'New schedule' : 'Edit schedule'} closeLabel="Close schedule dialog" onClose={close}
+        actions={WEBHOOKS_ENABLED && revealed ? <>
+          {revealed.url && <Button size="sm" variant="secondary" onClick={() => void copy('address', revealed.url)}>{copied === 'address' ? 'Copied' : 'Copy address'}</Button>}
+          <Button size="sm" variant="secondary" onClick={() => void copy('secret', revealed.secret)}>{copied === 'secret' ? 'Copied' : 'Copy secret'}</Button>
+          <Button size="sm" variant="primary" onClick={close}>Done</Button>
+        </> : <>
+          <Button size="sm" variant="secondary" disabled={busy} onClick={close}>Cancel</Button>
+          <Button size="sm" variant="primary" disabled={busy || !valid || unchanged} onClick={() => void save()}>{busy ? 'Saving…' : 'Save schedule'}</Button>
+        </>}>
+          {WEBHOOKS_ENABLED && revealed ? <>
             <Notice tone="warning" dismissible={false} dismissLabel="Dismiss">This secret is shown once. UAM keeps it in this computer's keychain.</Notice>
             <SettingsField label="Webhook address">
               <input readOnly aria-label="Webhook address" className="uam-field" value={revealed.url || 'Turn on Phone access to get this address.'} onFocus={event => event.currentTarget.select()} style={{ fontFamily: 'var(--font-mono)' }} />
@@ -331,17 +333,12 @@ export function AutomationSchedules({ endpointOrigin = '' }: { endpointOrigin?: 
             <SettingsField label="Signing secret" hint="Sign each request body with HMAC-SHA256 and send it as X-UAM-Signature: sha256=<hex>, with a unique X-UAM-Delivery ID.">
               <input readOnly autoFocus aria-label="Webhook secret" className="uam-field" value={revealed.secret} onFocus={event => event.currentTarget.select()} style={{ fontFamily: 'var(--font-mono)' }} />
             </SettingsField>
-            <div className="flex justify-end gap-2">
-              {revealed.url && <Button size="sm" variant="secondary" onClick={() => void copy('address', revealed.url)}>{copied === 'address' ? 'Copied' : 'Copy address'}</Button>}
-              <Button size="sm" variant="secondary" onClick={() => void copy('secret', revealed.secret)}>{copied === 'secret' ? 'Copied' : 'Copy secret'}</Button>
-              <Button size="sm" onClick={close}>Done</Button>
-            </div>
-          </div> : <div className="uam-central-dialog__body">
+          </> : <>
             <SettingsField label="Name">
               <input autoFocus aria-label="Schedule name" className="uam-field" value={draft.name} placeholder="Nightly triage" maxLength={80} onChange={event => update({ name: event.currentTarget.value })} />
             </SettingsField>
             <SettingsField label="Prompt">
-              <textarea aria-label="Schedule prompt" className="uam-field" rows={4} value={draft.prompt} placeholder="Summarise yesterday's failing tests and fix the first one."
+              <textarea aria-label="Schedule prompt" className="uam-field uam-field--area" rows={4} value={draft.prompt} placeholder="Summarise yesterday's failing tests and fix the first one."
                 onChange={event => update({ prompt: event.currentTarget.value })} />
             </SettingsField>
             <SettingsField label="Each run">
@@ -398,13 +395,8 @@ export function AutomationSchedules({ endpointOrigin = '' }: { endpointOrigin?: 
                   aria-invalid={!iterationsValid(draft.maxIterations) || undefined} onChange={event => update({ maxIterations: event.currentTarget.value })} />
               </SettingsField>
             </>}
-            <div className="flex justify-end gap-2">
-              <Button size="sm" variant="ghost" disabled={busy} onClick={close}>Cancel</Button>
-              <Button size="sm" disabled={busy || !valid || unchanged} onClick={() => void save()}>{busy ? 'Saving…' : 'Save schedule'}</Button>
-            </div>
-          </div>}
-        </div>
-      </Overlay>
+          </>}
+      </Dialog>
     </Presence>
 
     <ConfirmDialog open={deleting !== null} tone="danger" title="Delete this schedule?" label="Delete automation schedule" confirmLabel="Delete schedule"

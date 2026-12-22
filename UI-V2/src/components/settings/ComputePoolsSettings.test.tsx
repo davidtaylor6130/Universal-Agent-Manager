@@ -86,7 +86,7 @@ describe('ComputePoolsSettings', () => {
     show()
     await click('Delete InferDeck')
     expect(setComputePools).not.toHaveBeenCalled()
-    await click('Delete')
+    await click('Delete pool')
     await vi.waitFor(() => expect(setComputePools).toHaveBeenCalledWith([]))
   })
 })

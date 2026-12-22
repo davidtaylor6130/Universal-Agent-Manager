@@ -60,10 +60,10 @@ function HostLimitsSettings() {
   useEffect(() => { setDraft(saved); setSaveError('') }, [savedKey]) // eslint-disable-line react-hooks/exhaustive-deps
   const dirty = JSON.stringify(draft) !== savedKey
   const error = hostLimitsError(draft)
-  const field = (spec: LimitField) => <SettingsField key={spec.key} label={spec.label} hint={spec.hint}>
-    <input className="uam-field w-full" aria-label={spec.label} type="number" min={spec.min} max={spec.max} step={1} disabled={busy}
+  const field = (spec: LimitField) => <SettingRow key={spec.key} title={spec.label} description={spec.hint} control={<>
+    <input className="uam-field tabular-nums" style={{ width: 80, minWidth: 0 }} aria-label={spec.label} type="number" min={spec.min} max={spec.max} step={1} disabled={busy}
       value={Number.isNaN(draft[spec.key]) ? '' : draft[spec.key]} onChange={(event) => { const value = event.currentTarget.valueAsNumber; setSaveError(''); setDraft((current) => ({ ...current, [spec.key]: value })) }} />
-  </SettingsField>
+  </>} />
   const persist = async () => {
     if (!dirty || error) return
     setBusy(true)
@@ -71,15 +71,14 @@ function HostLimitsSettings() {
   }
   const hosts = Object.entries(usage)
   return <>
-    <SettingsSection title="Host limits">
-      <div className="uam-set-fields">{HOST_LIMIT_FIELDS.map(field)}</div>
-      <div className="uam-set-fields">{LOAD_FIELDS.map(field)}</div>
-      <p className="uam-prov-sub">Load limits apply once live load readings are available; until then only the slot counts apply.</p>
-      <div className="uam-set-actions flex items-center justify-end gap-2">
-        <FieldError className="mr-auto">{error || saveError}</FieldError>
+    <SettingsSection title="Host limits" actions={<>
         <Button size="sm" disabled={busy || !dirty} onClick={() => setDraft(saved)}>Discard</Button>
         <SaveButton saving={busy} loading={busy} disabled={busy || !dirty || Boolean(error)} onClick={() => void persist()}>Save limits</SaveButton>
-      </div>
+      </>}>
+      {HOST_LIMIT_FIELDS.map(field)}
+      {LOAD_FIELDS.map(field)}
+      <p className="uam-prov-sub">Load limits apply once live load readings are available; until then only the slot counts apply.</p>
+      <Reveal open={Boolean(error || saveError)}><FieldError className="pb-3">{error || saveError}</FieldError></Reveal>
     </SettingsSection>
     {hosts.length > 0 && <SettingsSection title="Computers">
       {hosts.map(([id, host]) => <SettingRow key={id} icon={<Server size={15} aria-hidden />} title={host.label}
@@ -149,7 +148,7 @@ export function ComputePoolsSettings() {
 
   return <div className="grid gap-0">
     <HostLimitsSettings />
-    <ConfirmDialog open={pendingDelete !== null} title="Delete compute pool?" confirmLabel="Delete" busy={busy} onCancel={() => setPendingDelete(null)} onConfirm={() => void deletePool()}>Chats using this pool stop waiting for its slots.</ConfirmDialog>
+    <ConfirmDialog open={pendingDelete !== null} title="Delete compute pool?" confirmLabel="Delete pool" busy={busy} onCancel={() => setPendingDelete(null)} onConfirm={() => void deletePool()}>Chats using this pool stop waiting for its slots.</ConfirmDialog>
     <SettingsSection title="Pools"
       actions={<Button size="sm" leadingIcon={<Plus size={14} />} disabled={busy} onClick={() => startEditing(newPool(defaultProviderId), true)}>Add pool</Button>}>
       <Reveal open={pools.length === 0}><p className="uam-prov-sub">No pools yet. Without one, chats run with no limit.</p></Reveal>

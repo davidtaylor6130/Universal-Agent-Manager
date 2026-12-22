@@ -110,7 +110,7 @@ describe('PermissionRulesSettings', () => {
     show()
     await click('Delete rule git ** push ** --force*')
     expect(save).not.toHaveBeenCalled()
-    await click('Delete')
+    await click('Delete rule')
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 400)) })
     expect(save.mock.calls[0][0].rules).toEqual([])
   })

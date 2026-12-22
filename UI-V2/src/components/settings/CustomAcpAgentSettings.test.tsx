@@ -140,7 +140,7 @@ describe('Custom ACP agent settings', () => {
     await act(async () => { button('Remove').click() })
     expect(document.body.textContent).toContain('Remove Fixture?')
     expect(send).not.toHaveBeenCalledWith(expect.objectContaining({ action: 'removeCustomAcpAgent' }))
-    const dialogRemove = [...document.querySelectorAll('[role="alertdialog"] button, [role="dialog"] button')].find(item => item.textContent?.trim() === 'Remove') as HTMLButtonElement
+    const dialogRemove = [...document.querySelectorAll('[role="alertdialog"] button, [role="dialog"] button')].find(item => item.textContent?.trim() === 'Remove agent') as HTMLButtonElement
     await act(async () => { dialogRemove.click() })
     await flush()
     expect(send).toHaveBeenCalledWith({ action: 'removeCustomAcpAgent', payload: { id: 'agent-1' } })

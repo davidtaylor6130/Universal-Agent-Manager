@@ -18,16 +18,6 @@
   .uam-settings-nav__indicator { transition: none; }
 }
 
-/* Memory library: loading and error states share one calm block. */
-.uam-memory-state {
-  display: grid;
-  justify-items: start;
-  gap: 8px;
-  padding: 16px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-lg);
-  background: var(--surface-up);
-}
 
 /* Page frame: header and content travel together, centred both ways; wide pages grow to the space available and scroll vertically. */
 .uam-settings-scroll { flex: 1; min-height: 0; overflow-y: auto; scrollbar-gutter: stable both-edges; display: flex; flex-direction: column; padding: var(--sp-6) var(--sp-6) var(--sp-8); }
@@ -41,7 +31,6 @@
 .uam-set-section { display: grid; gap: var(--sp-2); margin-bottom: var(--sp-6); animation: uam-set-in var(--dur-enter) var(--ease-out-soft) backwards; }
 .uam-set-section:nth-child(2) { animation-delay: 30ms; } .uam-set-section:nth-child(3) { animation-delay: 60ms; } .uam-set-section:nth-child(n+4) { animation-delay: 90ms; }
 .uam-set-section__head { display: flex; align-items: flex-end; justify-content: space-between; gap: var(--sp-3); padding-inline: 2px; }
-.uam-set-section__title { font-size: var(--fs-xs); font-weight: var(--fw-semibold); letter-spacing: .08em; text-transform: uppercase; color: var(--text-3); }
 .uam-set-section__desc { margin-top: 2px; font-size: var(--fs-xs); color: var(--text-3); line-height: 1.45; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .uam-set-section__actions { display: flex; align-items: center; gap: var(--sp-1); flex-shrink: 0; }
 .uam-set-card { border: 1px solid var(--border); border-radius: var(--r-lg); background: var(--surface); padding: 2px var(--sp-4); }
@@ -65,9 +54,9 @@
 .uam-set-field__hint { font-size: var(--fs-xs); color: var(--text-3); }
 @container (max-width: 560px) { .uam-set-row__main { flex-wrap: wrap; } .uam-set-row__control { max-width: none; width: 100%; } }
 @keyframes uam-set-in { from { opacity: 0; transform: translateY(4px); } }
-.uam-set-skeleton { height: 10px; border-radius: 5px; }
+.uam-set-skeleton { height: 10px; border-radius: var(--r-sm); }
 .uam-set-skeleton--thin { height: 8px; opacity: .7; }
-.uam-set-skeleton--control { width: 34px; height: 19px; border-radius: 999px; }
+.uam-set-skeleton--control { width: 34px; height: 19px; border-radius: var(--r-full); }
 @media (prefers-reduced-motion: reduce) { .uam-set-section { animation: none; } }
 /* Legacy SectionCard bodies: same card, stacked content on a 14px rhythm. */
 .uam-set-body { display: grid; gap: 14px; padding: 14px var(--sp-4); }
@@ -101,9 +90,9 @@
 .uam-theme-tile__label { overflow: hidden; font-size: var(--fs-xs); font-weight: var(--fw-medium); text-overflow: ellipsis; white-space: nowrap; }
 @media (prefers-reduced-motion: reduce) { .uam-theme-tile { transition: none; } }
 .uam-native-scope { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; padding: 0; list-style: none; }
-.uam-native-scope__chip { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 10px; border: 1px solid var(--border); border-radius: 999px; font-size: var(--fs-xs); color: var(--text-2); }
+.uam-native-scope__chip { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 10px; border: 1px solid var(--border); border-radius: var(--r-full); font-size: var(--fs-xs); color: var(--text-2); }
 .uam-native-scope__chip[data-issues] { border-color: color-mix(in srgb, var(--warning) 45%, var(--border)); }
-.uam-native-scope__count { min-width: 16px; padding: 0 5px; border-radius: 999px; background: color-mix(in srgb, var(--warning) 22%, transparent); color: var(--warning); font-size: var(--fs-xs); font-weight: var(--fw-medium); text-align: center; line-height: 16px; }
+.uam-native-scope__count { min-width: 16px; padding: 0 5px; border-radius: var(--r-full); background: color-mix(in srgb, var(--warning) 22%, transparent); color: var(--warning); font-size: var(--fs-xs); font-weight: var(--fw-medium); text-align: center; line-height: 16px; }
 .uam-native-notes { margin: 0; padding: var(--sp-1) 0 var(--sp-3) 18px; font-size: var(--fs-xs); color: var(--text-3); line-height: 1.6; }
 .uam-native-issues { display: grid; gap: var(--sp-2); margin: 0; padding: var(--sp-1) 0 var(--sp-3); list-style: none; font-size: var(--fs-xs); }
 .uam-native-issues > li { display: grid; grid-template-columns: 120px 1fr; column-gap: var(--sp-3); align-items: baseline; }

@@ -5,9 +5,9 @@ import { sendToCEF } from '../../ipc/cefBridge'
 import { useAppStore } from '../../store/useAppStore'
 import { failureDetail, reportAppFailure } from '../../utils/appFailure'
 import { copyTextToClipboard } from '../../utils/copySelection'
-import { Button, ConfirmDialog, IconButton, MenuSelect, Notice, Overlay, Presence, Switch } from '../ui'
+import { Button, ConfirmDialog, Dialog, IconButton, MenuSelect, Notice, Presence, Switch } from '../ui'
 import { AutomationSchedules } from './AutomationSchedules'
-import { SettingRow, SettingsField, SettingsLoading, SettingsSection } from './SettingsPrimitives'
+import { SettingRow, SettingsField, SettingsLoadingRows, SettingsSection } from './SettingsPrimitives'
 
 export interface AutomationToken {
   id: string
@@ -105,8 +105,8 @@ export function AutomationSettings() {
   return <div className="grid gap-0">
     <SettingsSection title="API access" actions={<Button size="sm" variant="secondary" leadingIcon={<Plus size={14} aria-hidden />} onClick={open}>New token</Button>}>
       <SettingRow title="Endpoint" description={endpoint || 'Turn on Phone access to reach this API.'} />
-      {tokens === null && <SettingsLoading label="Loading automation tokens" rows={2} />}
-      {tokens !== null && tokens.length === 0 && <SettingRow title={<span style={{ color: 'var(--text-3)' }}>No automation tokens.</span>} />}
+      {tokens === null && <SettingsLoadingRows label="Loading automation tokens" rows={2} />}
+      {tokens !== null && tokens.length === 0 && <p className="uam-prov-sub">No automation tokens.</p>}
       {tokens?.map(token => <SettingRow key={token.id} title={token.name} description={describeToken(token)} status={`workspaceId: ${token.workspaces.join(', ')}`}
         control={<div className="flex gap-1">
           <IconButton size="sm" icon={<RefreshCw size={14} />} label={`Regenerate ${token.name}`} onClick={() => setRegenerating(token)} />
@@ -117,25 +117,23 @@ export function AutomationSettings() {
     <AutomationSchedules endpointOrigin={endpoint ? new URL(endpoint).origin : ''} />
 
     <Presence open={editing}>
-      <Overlay open zIndex={60} onBackdropMouseDown={secret ? undefined : close}>
-        <div role="dialog" aria-modal="true" data-settings-owned-overlay aria-label="New automation token" tabIndex={-1} className="uam-mcp-dialog uam-central-dialog"
-          onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close() } }}>
-          <header className="uam-central-dialog__head">
-            <span className="text-sm font-semibold">{secret ? 'Copy your token' : 'New automation token'}</span>
-            <IconButton size="sm" icon={<X size={14} />} label="Close token dialog" disabled={busy} onClick={close} />
-          </header>
+      <Dialog size="lg" zIndex={60} settingsOwned busy={busy} dismissible={!secret} title={secret ? 'Copy your token' : 'New automation token'} label="New automation token" closeLabel="Close token dialog"
+        onEscape={() => { if (secret) close(); return Boolean(secret) }} onClose={close}
+        actions={secret ? <>
+          <Button size="sm" variant="secondary" onClick={() => void copy()}>{copied ? 'Copied' : 'Copy token'}</Button>
+          <Button size="sm" variant="primary" onClick={close}>Done</Button>
+        </> : <>
+          <Button size="sm" variant="secondary" disabled={busy} onClick={close}>Cancel</Button>
+          <Button size="sm" variant="primary" disabled={busy || !name.trim() || workspaces.length === 0} onClick={() => void create()}>{busy ? 'Creating…' : 'Create token'}</Button>
+        </>}>
           {secret
-            ? <div className="uam-central-dialog__body">
+            ? <>
               <Notice tone="warning" dismissible={false} dismissLabel="Dismiss">This token is shown once. UAM keeps only its hash.</Notice>
               <SettingsField label="Token">
                 <input readOnly autoFocus aria-label="Automation token" className="uam-field" value={secret} onFocus={event => event.currentTarget.select()} style={{ fontFamily: 'var(--font-mono)' }} />
               </SettingsField>
-              <div className="flex justify-end gap-2">
-                <Button size="sm" variant="secondary" onClick={() => void copy()}>{copied ? 'Copied' : 'Copy token'}</Button>
-                <Button size="sm" onClick={close}>Done</Button>
-              </div>
-            </div>
-            : <div className="uam-central-dialog__body">
+            </>
+            : <>
               <SettingsField label="Name">
                 <input autoFocus aria-label="Token name" className="uam-field" value={name} placeholder="n8n homelab" maxLength={80} onChange={event => setName(event.currentTarget.value)} />
               </SettingsField>
@@ -155,13 +153,8 @@ export function AutomationSettings() {
                 </div>
               </SettingsField>
               {error && <Notice tone="error" dismissible={false} dismissLabel="Dismiss">{error}</Notice>}
-              <div className="flex justify-end gap-2">
-                <Button size="sm" variant="ghost" disabled={busy} onClick={close}>Cancel</Button>
-                <Button size="sm" disabled={busy || !name.trim() || workspaces.length === 0} onClick={() => void create()}>{busy ? 'Creating…' : 'Create token'}</Button>
-              </div>
-            </div>}
-        </div>
-      </Overlay>
+            </>}
+      </Dialog>
     </Presence>
 
     <ConfirmDialog open={revoking !== null} tone="danger" title="Revoke this token?" label="Revoke automation token" confirmLabel="Revoke token"

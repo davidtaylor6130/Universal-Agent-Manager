@@ -66,7 +66,7 @@ import type { VoiceInputSettingsRequest } from '../../store/cpp/types'
 import { ProviderLogo } from '../shared/ProviderLogo'
 import { useShallow } from 'zustand/react/shallow'
 import { Cpu, Search, ShieldCheck, ArrowDown, ArrowLeft, ArrowUp, BookOpen, Brain, Check, ChevronRight, ClipboardList, Copy, Download, GripVertical, Upload, FolderOpen, Info, MemoryStick, MessageSquare, Mic, Minus, MousePointerClick, Palette, Pencil, Plus, RefreshCw, Route, Save, Server, Smartphone, Target, TerminalSquare, Trash2, TriangleAlert, Workflow, X, type LucideIcon } from 'lucide-react'
-import { Button, Card, ConfirmDialog, Dialog, Disclosure, EXIT_MS, IconButton, MenuItem, MenuSelect, Notice, Presence, ProgressFill, RowButton, SegmentedControl, StatusDot, Swap, Switch, ViewportMenu, cx, motionAllowed, scaledMs, Reveal, FieldError } from '../ui'
+import { Button, Card, ConfirmDialog, Dialog, Disclosure, EXIT_MS, IconButton, MenuItem, MenuSelect, Notice, Presence, ProgressFill, RowButton, SegmentedControl, SettingsScopeContext, StatusDot, Swap, Switch, ViewportMenu, cx, motionAllowed, scaledMs, Reveal, FieldError } from '../ui'
 import { REMOTE_HELPER_BUSY_CODE, RemoteHelperBusyDialog, type RemoteHelperBusyChoice } from '../shared/RemoteHelperBusyDialog'
 import { ShellActionsSettings, type ShellActionsHandle } from './ShellActionsSettings'
 import { ComputePoolsSettings } from './ComputePoolsSettings'
@@ -1619,10 +1619,10 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
         <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">{THEME_COLOR_FIELDS.map(({key,label}) => <div key={key} className="flex items-center gap-2 text-xs"><span aria-hidden className="w-4 h-4 border" style={{background:themeDraft.colors[key]}}/>{label}</div>)}</div>
       </div>}
       </Swap>
-      <div className="flex gap-2">
+      <div className="flex justify-end gap-2">
+        <Button size="sm" disabled={themeSaving} onClick={() => requestThemeExit(() => setThemeDraft(null))}>Cancel</Button>
         <Reveal open={themeStep > 0}><Button size="sm" disabled={themeSaving} onClick={() => setThemeStep(themeStep - 1)}>Back</Button></Reveal>
         <Swap swapKey={themeStep < 2 ? 'next' : 'save'}>{themeStep < 2 ? <Button size="sm" variant="primary" disabled={themeStep === 0 ? !themeDraft.name.trim() : !themeDraftValid} onClick={() => setThemeStep(themeStep + 1)}>Next</Button> : <SaveButton saving={themeSaving} disabled={!themeDirty || !themeDraftValid || themeSaving} onClick={() => void saveThemeDraft()}>Save theme</SaveButton>}</Swap>
-        <Button size="sm" disabled={themeSaving} onClick={() => requestThemeExit(() => setThemeDraft(null))}>Cancel</Button>
       </div>
     </Card>
   ) : null
@@ -2524,7 +2524,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
                       <span className="mr-2 text-xs" style={{ color: 'var(--text-3)' }}>{index + 1}</span>
                       <IconButton icon={<ArrowUp size={14} />} label={`Move ${agentId} up`} disabled={index === 0} onClick={() => moveFavorite(index, -1)} />
                       <IconButton icon={<ArrowDown size={14} />} label={`Move ${agentId} down`} disabled={index === favoriteUamAgentIds.length - 1} onClick={() => moveFavorite(index, 1)} />
-                      <IconButton icon={<X size={14} />} label={`Remove ${agentId}`} variant="danger" onClick={() => updatePreferences(favoriteUamAgentIds.filter((id) => id !== agentId))} />
+                      <IconButton icon={<X size={14} />} label={`Remove ${agentId}`} onClick={() => updatePreferences(favoriteUamAgentIds.filter((id) => id !== agentId))} />
                     </div>
                   }
                 />
@@ -2815,7 +2815,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
       )
       const remoteHostActions = (host: ExecutionHost) => <>
         <IconButton icon={<RefreshCw size={14} />} label={`Reinstall helper on ${host.label}`} disabled={isRemoteHostBusy(host.id)} onClick={() => void previewRemoteHost(host)} />
-        <IconButton icon={<Trash2 size={14} />} label={`Remove ${host.label}`} variant="danger" disabled={isRemoteHostBusy(host.id)} onClick={() => setPendingHostRemoval(host)} />
+        <IconButton icon={<X size={14} />} label={`Remove ${host.label}`} disabled={isRemoteHostBusy(host.id)} onClick={() => setPendingHostRemoval(host)} />
       </>
       // Per-host sub-page, like provider pages: the list stays scannable and each host's options get a full page.
       if (openRemoteHost) return (
@@ -2888,7 +2888,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
         <div className="grid gap-0">
           {addHostSection}
           <SettingsSection title="Configured hosts">
-            <Reveal open={remoteHosts.length === 0}><SettingRow title="No remote hosts yet" /></Reveal>
+            <Reveal open={remoteHosts.length === 0}><p className="uam-prov-sub">No remote hosts yet.</p></Reveal>
             <AnimatedRows items={remoteHosts} keyOf={(host) => host.id} render={(host) => (
               // A row holding controls cannot be a progressbar, so it takes the fill class as a busy group.
               <div className={isRemoteHostBusy(host.id) ? 'uam-progress-fill' : undefined} data-indeterminate={isRemoteHostBusy(host.id) || undefined} role={isRemoteHostBusy(host.id) ? 'group' : undefined} aria-busy={isRemoteHostBusy(host.id) || undefined} aria-label={isRemoteHostBusy(host.id) ? `Remote host task running on ${host.label}` : undefined}>
@@ -3135,7 +3135,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
                     description={<span className="font-mono">{extensionsText(association) || 'No extensions set'}</span>}
                     control={<div className="flex items-center gap-2">
                       <span className="text-xs" style={{ color: 'var(--text-3)' }}>Opens in {editorPresetLabel(association.editorPresetId)}</span>
-                      <IconButton icon={<Trash2 size={14}/>} label={`Delete ${groupName} editor group`} variant="danger" size="sm" disabled={editorSaving || editorAssociationsDraft.length <= 1} onClick={() => setPendingDelete({kind:'editor',id:association.id,name:groupName})}/>
+                      <IconButton icon={<X size={14}/>} label={`Delete ${groupName} editor group`} size="sm" disabled={editorSaving || editorAssociationsDraft.length <= 1} onClick={() => setPendingDelete({kind:'editor',id:association.id,name:groupName})}/>
                     </div>}
                   >
                     <Reveal open={expanded} id={panelId} className="grid grid-cols-3 gap-2">
@@ -3275,6 +3275,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
   }
 
   return (
+    <SettingsScopeContext.Provider value={true}>
     <div className="uam-settings-motion uam-settings-scope flex h-full min-h-0 min-w-0" style={{background:'var(--bg)',color:'var(--text)'}}>
       <div ref={dialogRef} role="region" aria-label="Settings" tabIndex={-1} className="w-full h-full min-h-0 flex flex-col overflow-hidden">
         <div className="grid flex-1 min-h-0" style={{gridTemplateColumns:'200px minmax(0,1fr)'}}>
@@ -3290,7 +3291,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
               {navIndicator && <span aria-hidden className="uam-settings-nav__indicator uam-selected-item" style={{ transform: `translateY(${navIndicator.top}px)`, height: navIndicator.height }} />}
               <Reveal open={visibleSettingsGroups.length === 0}><p role="status" className="px-2 text-xs" style={{color:'var(--text-3)'}}>No settings found.</p></Reveal>
               {visibleSettingsGroups.map(group => <div key={group.label} className="mb-5 last:mb-0">
-                <h2 className="px-2 mb-1 text-[length:var(--fs-xs)] font-semibold uppercase tracking-[0.08em]" style={{color:'var(--text-3)'}}>{group.label}</h2>
+                <h2 className="uam-label px-2 mb-1">{group.label}</h2>
                 {group.sections.map(id => {
                   const section = SETTINGS_SECTIONS.find(item => item.id === id)!
                   const active = selectedSection === section.id
@@ -3329,7 +3330,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
           </div>
         </div>
       </div>
-      <ConfirmDialog open={Boolean(editorExit)} tone="primary" title="Save editor changes?" label="Unsaved editor changes" confirmLabel="Save" cancelLabel="Stay" busy={editorSaving}
+      <ConfirmDialog open={Boolean(editorExit)} tone="primary" title="Save editor changes?" label="Unsaved editor changes" confirmLabel="Save" cancelLabel="Keep editing" busy={editorSaving}
         secondaryAction={{ label: 'Discard', onClick: () => { const next = editorExit; setEditorExit(null); next?.() } }}
         onCancel={() => setEditorExit(null)}
         onConfirm={async () => {
@@ -3341,7 +3342,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
         {editorExitMcp && <p>MCP server changes have not been saved either. Discard drops both; Save keeps Settings open.</p>}
       </ConfirmDialog>
       <ConfirmDialog open={Boolean(themeExit)} tone="primary" title="Save theme changes?" label="Unsaved theme changes" settingsOwned
-        confirmLabel="Save theme" cancelLabel="Stay" busy={themeSaving} confirmDisabled={!themeDirty || !themeDraftValid}
+        confirmLabel="Save theme" cancelLabel="Keep editing" busy={themeSaving} confirmDisabled={!themeDirty || !themeDraftValid}
         secondaryAction={{ label: 'Discard', onClick: () => { const next = themeExit; setThemeDraft(null); setThemeExit(null); next?.() } }}
         onCancel={() => setThemeExit(null)}
         onConfirm={async () => { if (await saveThemeDraft()) { const next = themeExit; setThemeExit(null); next?.() } }}>
@@ -3372,7 +3373,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
   				  <Reveal open={!remoteDirectoryValidation}><span className="block break-all font-mono text-[length:var(--fs-xs)]" style={{ color: 'var(--accent)' }}>Linux: ~/{remoteDirectory.trim()}/{appVersion.replace(/^v/i, '')}<br />Windows: %USERPROFILE%\{remoteDirectory.trim().replace(/\//g, '\\')}\{appVersion.replace(/^v/i, '')}</span></Reveal>
   				</Reveal>
   			  </fieldset>
-  			  <pre className="max-h-32 overflow-auto whitespace-pre-wrap rounded p-2 text-[length:var(--fs-xs)]" style={{ background: 'var(--bg)', color: 'var(--text-3)', border: '1px solid var(--border)' }}>{remotePreview.preview.split('\n').filter((line) => !line.startsWith('Install UAM runner')).join('\n')}</pre>
+  			  <pre className="max-h-32 overflow-auto whitespace-pre-wrap rounded-sm p-2 text-[length:var(--fs-xs)]" style={{ background: 'var(--bg)', color: 'var(--text-3)', border: '1px solid var(--border)' }}>{remotePreview.preview.split('\n').filter((line) => !line.startsWith('Install UAM runner')).join('\n')}</pre>
         </Dialog>}
       </Presence>}
       {SSH_ENABLED && <RemoteHelperBusyDialog
@@ -3418,5 +3419,6 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
         This removes the saved host configuration. Any helper files on that machine are left untouched.
       </ConfirmDialog>}
     </div>
+    </SettingsScopeContext.Provider>
   )
 })

@@ -621,7 +621,7 @@ export const MemoryLibraryModal = forwardRef<MemoryLibraryHandle, { embedded?: b
         </Disclosure>
 
         <div className="flex items-center justify-end gap-2">
-          <Button variant="ghost" size="sm" disabled={submitting} onClick={requestClose}>Cancel</Button>
+          <Button variant="secondary" size="sm" disabled={submitting} onClick={requestClose}>Cancel</Button>
           <SaveButton
             saving={submitting}
             pendingLabel="Saving..."
@@ -665,7 +665,7 @@ export const MemoryLibraryModal = forwardRef<MemoryLibraryHandle, { embedded?: b
       {selectedLocation.categories.map(({ label, entries }) => (
         <section key={`${selectedLocation.key}:${label}`}>
           <div className="mb-1 flex items-baseline justify-between gap-2 px-3">
-            <div className="uam-set-section__title">{label}</div>
+            <div className="uam-label uam-set-section__title">{label}</div>
             <span className="text-xs tabular-nums" style={{ color: 'var(--text-3)' }}>{entries.length}</span>
           </div>
           <div className="grid">
@@ -678,7 +678,7 @@ export const MemoryLibraryModal = forwardRef<MemoryLibraryHandle, { embedded?: b
                 <span className="uam-memory-row__meta" title={entry.lastObserved || undefined}>{entry.lastObserved ? formatObserved(entry.lastObserved) : ''}</span>
                 <div className="uam-memory-row__actions">
                   <IconButton size="sm" icon={<ExternalLink size={14} />} label={`Reveal ${entry.title} file`} onClick={() => void revealMemoryEntry(entry.id)} />
-                  <IconButton size="sm" icon={<Trash2 size={14} />} label={`Delete ${entry.title}`} variant="danger" onClick={() => setPendingDeleteEntryId(entry.id)} />
+                  <IconButton size="sm" icon={<X size={14} />} label={`Delete ${entry.title}`} onClick={() => setPendingDeleteEntryId(entry.id)} />
                 </div>
               </div>
             ))}
@@ -754,7 +754,7 @@ export const MemoryLibraryModal = forwardRef<MemoryLibraryHandle, { embedded?: b
         aria-modal={embedded ? undefined : true}
         aria-label={memoryTitle}
         tabIndex={-1}
-        className={embedded ? "uam-set-card uam-set-card--flush flex flex-col min-h-0 h-full" : "flex w-full max-w-6xl flex-col overflow-hidden rounded-xl border border-[var(--border-bright)] bg-[var(--surface)] shadow-[var(--elev-3)] h-[min(780px,calc(100vh-2rem))]"}
+        className={embedded ? "uam-set-card uam-set-card--flush flex flex-col min-h-0 h-full" : "flex w-full max-w-6xl flex-col overflow-hidden rounded-lg border border-[var(--border-bright)] bg-[var(--surface)] shadow-[var(--elev-3)] h-[min(780px,calc(100vh-2rem))]"}
         style={embedded ? { minHeight: 0 } : undefined}
       >
         {!embedded && <div
@@ -791,7 +791,7 @@ export const MemoryLibraryModal = forwardRef<MemoryLibraryHandle, { embedded?: b
                   return (
                     <Reveal key={collection.id} open={locations.length > 0}>
                       <div className="mt-3">
-                        <div className="uam-set-section__title uam-store-truncate px-2 py-1" title={collection.name}>{collection.name}</div>
+                        <div className="uam-label uam-set-section__title uam-store-truncate px-2 py-1" title={collection.name}>{collection.name}</div>
                         <div className="grid gap-0.5">
                           {locations.map((location) => listNavItem(location, FolderOpen))}
                         </div>
@@ -801,7 +801,7 @@ export const MemoryLibraryModal = forwardRef<MemoryLibraryHandle, { embedded?: b
                 })}
                 <Reveal open={unassignedLocations.length > 0}>
                   <div className="mt-3">
-                    <div className="uam-set-section__title px-2 py-1">Workspaces</div>
+                    <div className="uam-label uam-set-section__title px-2 py-1">Workspaces</div>
                     {unassignedLocations.map((location) => listNavItem(location, FolderOpen))}
                   </div>
                 </Reveal>
