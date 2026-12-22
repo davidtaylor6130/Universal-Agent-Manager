@@ -1198,6 +1198,7 @@ SettingsLoadResult SettingsStore::LoadInternal(const std::filesystem::path& sett
 			else
 			{
 				settings.permission_command_rules = uam::permission_command_rules::ParseLenient(parsed);
+				uam::command_rules::UpdateDefaultPatterns(settings.permission_command_rules);
 				if (settings.permission_command_rules.size() != parsed.size())
 					append_warning("Some saved permission rules were invalid, duplicated or over the 200-rule limit and were ignored.");
 			}
