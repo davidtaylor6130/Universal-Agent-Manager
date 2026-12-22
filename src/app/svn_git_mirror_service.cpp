@@ -1709,7 +1709,8 @@ namespace uam
 				const auto require_clean = [&]()
 				{
 					ContractKeywords(svn_path);
-					if (!Trim(SvnOrThrow(bridge, {"status", "--", "."})).empty())
+					const auto left = Status(svn_path, {"--", "."});
+					if (!std::all_of(left.begin(), left.end(), [&](const StatusEntry& entry) { return Untouched(svn_path, entry, parent); }))
 						throw MirrorError{"The mirror's private SVN checkout could not be returned to its last revision; the diagnostic log has the reason."};
 				};
 				try
@@ -1977,7 +1978,19 @@ namespace uam
 					std::string output;
 					if (m_run(SvnGitMirrorCommand{true, empty, std::move(args), {}}, output))
 					{
-						if (const auto lines = SplitLines(output); !lines.empty()) throw MirrorError{IgnoredMessage(lines.front().starts_with("./") ? lines.front().substr(2) : lines.front())};
+						if (const auto lines = SplitLines(output); !lines.empty())
+						{
+							// Git still quotes a name holding `"` or a backslash; control characters were refused above.
+							const std::string& line = lines.front();
+							const bool quoted = line.size() > 1 && line.front() == '"';
+							std::string name;
+							for (std::size_t index = quoted ? 1 : 0; index < line.size() - (quoted ? 1 : 0); ++index)
+							{
+								if (quoted && line[index] == '\\') ++index;
+								name += line[index];
+							}
+							throw MirrorError{IgnoredMessage(name.starts_with("./") ? name.substr(2) : name)};
+						}
 					}
 					// Exit 1 with nothing on standard error means no path matched.
 					else if (!Trim(output).empty()) throw MirrorError{"Git refused a step of the SVN mirror; the diagnostic log has the reason."};
@@ -1987,14 +2000,19 @@ namespace uam
 
 			/// Many paths through a --targets file: no command-line limit, no option or peg-revision reading of names. svn trims
 			/// the spaces around each line, so `./` and the peg's `@` keep the ones that belong to the name.
-			void TargetsCommand(const std::string& svn_path, std::vector<std::string> args, const std::vector<std::string>& paths)
+			std::vector<std::string> TargetsArguments(const std::vector<std::string>& paths)
 			{
 				std::string text;
 				for (const auto& path : paths) text += "./" + Peg(path) + "\n";
 				const fs::path targets = m_home / "targets.txt";
 				if (!WriteFileBytes(targets, text)) throw MirrorError{"UAM could not write the SVN mirror's records."};
-				args.push_back("--targets");
-				args.push_back(PathArgument(targets));
+				return {"--targets", PathArgument(targets)};
+			}
+
+			void TargetsCommand(const std::string& svn_path, std::vector<std::string> args, const std::vector<std::string>& paths)
+			{
+				const auto targets = TargetsArguments(paths);
+				args.insert(args.end(), targets.begin(), targets.end());
 				SvnOrThrow(Bridge(svn_path), std::move(args));
 			}
 
@@ -2015,8 +2033,16 @@ namespace uam
 				return entries;
 			}
 
-			/// What `svn commit` would send must be the Git commit's own changes, no more and no less, or nothing is written.
-			void RequireSameChanges(const std::string& target, const std::string& commit, const std::vector<Change>& changes, const std::set<std::string>& new_folders)
+			/// SVN also calls a file modified whose stored text it would write differently today, such as keyword text committed
+			/// before `svn:keywords` was set: its text is still exactly `commit`'s.
+			bool Untouched(const std::string& svn_path, const StatusEntry& entry, const std::string& commit)
+			{
+				std::string text;
+				return entry.item == "modified" && entry.properties != "modified" && ReadFileBytes(Bridge(svn_path) / uam::paths::PathFromUtf8(entry.path), text) && text == GitOrThrow({"cat-file", "blob", commit + ":" + entry.path});
+			}
+
+			/// The paths `svn commit` sends. They must be the Git commit's own changes, no more and no less, or nothing is written.
+			std::vector<std::string> RequireSameChanges(const std::string& target, const std::string& commit, const std::vector<Change>& changes, const std::set<std::string>& new_folders)
 			{
 				std::map<std::string, const Change*> expected;
 				for (const auto& change : changes) expected[change.path] = &change;
@@ -2041,10 +2067,8 @@ namespace uam
 					else if (entry.item == "replaced") throw unexpected(entry.item);
 					else if (entry.item == "modified" || entry.properties == "modified")
 					{
-						// SVN also calls a file modified whose stored text it would write differently today, though it was not touched.
-						std::string text;
-						if (git != 'M' && (entry.properties == "modified" || !ReadFileBytes(Bridge(target) / uam::paths::PathFromUtf8(entry.path), text) || text != GitOrThrow({"cat-file", "blob", commit + ":" + entry.path}))) throw unexpected(entry.item);
-						modified.insert(entry.path);
+						if (git == 'M') modified.insert(entry.path);
+						else if (!Untouched(target, entry, commit)) throw unexpected(entry.item);
 					}
 				}
 				for (const auto& change : changes)
@@ -2053,10 +2077,17 @@ namespace uam
 					for (std::size_t slash = change.path.find('/'); !listed && change.status == 'D' && slash != std::string::npos; slash = change.path.find('/', slash + 1)) listed = deleted.contains(change.path.substr(0, slash));
 					if (!listed) throw MirrorError{"SVN would not record every change " + Subject(commit) + " makes, so it was not published.", "svn status: a change is missing"};
 				}
+				std::vector<std::string> paths(added.begin(), added.end());
+				paths.insert(paths.end(), deleted.begin(), deleted.end());
+				paths.insert(paths.end(), modified.begin(), modified.end());
+				// Without a target `svn commit` would send the whole checkout.
+				if (paths.empty()) throw MirrorError{"SVN would not record every change " + Subject(commit) + " makes, so it was not published.", "svn status: nothing to commit"};
+				return paths;
 			}
 
-			/// Moves the bridge from the parent's tree to the commit's and schedules the matching SVN operations.
-			void ApplyCommit(const std::string& target, const std::string& parent, const std::string& commit)
+			/// Moves the bridge from the parent's tree to the commit's and schedules the matching SVN operations. Returns the
+			/// paths to commit.
+			std::vector<std::string> ApplyCommit(const std::string& target, const std::string& parent, const std::string& commit)
 			{
 				const fs::path bridge = Bridge(target);
 				const auto changes = ChangedPaths(parent, commit);
@@ -2115,7 +2146,7 @@ namespace uam
 					if (entry.item == "missing" && !fs::exists(fs::symlink_status(bridge / uam::paths::PathFromUtf8(entry.path), error))) emptied.push_back(entry.path);
 				}
 				if (!emptied.empty()) TargetsCommand(target, {"rm", "-q", "--force"}, emptied);
-				RequireSameChanges(target, commit, changes, folder_set);
+				return RequireSameChanges(target, commit, changes, folder_set);
 			}
 
 			/// svn lists the paths it sends first, and a path can hold the same words, so only the last whole line counts.
@@ -2160,11 +2191,12 @@ namespace uam
 				bool out_of_date = false;
 			};
 
-			CommitOutcome CommitToSvn(const std::string& target, const std::string& commit)
+			CommitOutcome CommitToSvn(const std::string& target, const std::string& commit, const std::vector<std::string>& paths)
 			{
 				std::string message = GitOrThrow({"log", "-1", "--format=%B", commit});
 				while (!message.empty() && (message.back() == '\n' || message.back() == '\r')) message.pop_back();
 				const fs::path message_file = m_home / kPublishMessage;
+				const auto targets = TargetsArguments(paths);
 				std::string output;
 				const bool ok = CommitWithFallback(Bridge(target), [&](bool property)
 				{
@@ -2172,7 +2204,7 @@ namespace uam
 					if (!WriteFileBytes(message_file, property ? message + "\n" : message + "\n" + std::string(kCommitTrailer) + commit + "\n")) throw MirrorError{"UAM could not write the SVN mirror's records."};
 					std::vector<std::string> args{"commit", "-F", PathArgument(message_file), "--encoding", "UTF-8"};
 					if (property) args.insert(args.end(), {"--with-revprop", std::string(kCommitProperty) + "=" + commit});
-					args.insert(args.end(), {"--", "."});
+					args.insert(args.end(), targets.begin(), targets.end());
 					return args;
 				}, output);
 				CommitOutcome outcome;
@@ -2317,9 +2349,10 @@ namespace uam
 					const long long base_revision = LastRevision(target);
 					Json journal{{"path", target}, {"branch", branch}, {"commit", commit}, {"parent", parent}, {"base_rev", base_revision}, {"state", "publishing"}};
 					WriteJournal(journal);
+					std::vector<std::string> paths;
 					try
 					{
-						ApplyCommit(target, parent, commit);
+						paths = ApplyCommit(target, parent, commit);
 					}
 					catch (const MirrorError&)
 					{
@@ -2340,7 +2373,7 @@ namespace uam
 					CommitOutcome outcome;
 					try
 					{
-						outcome = CommitToSvn(target, commit);
+						outcome = CommitToSvn(target, commit, paths);
 					}
 					catch (const MirrorError& error)
 					{

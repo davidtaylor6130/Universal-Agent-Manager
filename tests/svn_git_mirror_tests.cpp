@@ -2035,6 +2035,11 @@ namespace
 		Check(published.ok && published.published.size() == 2 && published.published[0].second == 4 && published.published[1].second == 5, "both commits publish with their own revisions: " + published.error + " [" + published.diagnostic + "]");
 		const std::set<std::string> files = SvnFilesAt(f, "trunk", 5);
 		Check(files.contains("notes.txt") && !files.contains(" notes.txt") && files == TreeFiles(f, published, published.upstream_ref), "SVN holds exactly the branch's files");
+		WriteAll(chat.worktree / "a\\b\"c.tmp", "w\n");
+		f.Git({"add", "-f", "--", "a\\b\"c.tmp"}, chat.worktree);
+		f.Git({"commit", "-q", "-m", "Ignored"}, chat.worktree);
+		const auto refused = PublishChat(f, chat, "trunk");
+		Check(refused.error == "a\\b\"c.tmp is ignored by SVN and would not be published; remove it from the branch.", "a refusal gives the name exactly: " + refused.error);
 		std::cout << "PASS: MirrorHandlesUnusualFileNames\n";
 	}
 
@@ -2062,6 +2067,37 @@ namespace
 			Check(published.ok && f.Youngest() == 3, "the bridge is clean again and the commit publishes: " + published.error);
 		}
 		std::cout << "PASS: PublishRefusesWhenSvnWouldRecordOtherChanges\n";
+	}
+
+	/// SVN calls such a file modified in every checkout, but a publish that does not touch it neither sends it nor gets stuck on it.
+	void PublishLeavesLiteralKeywordTextAlone()
+	{
+		Fixture f;
+		const std::string literal = "$Id: literal value $\n";
+		f.BobCommit([&]()
+		{
+			WriteAll(f.other / "literal.txt", literal);
+			f.Svn({"add", "--", "literal.txt@"}, f.other, "bob");
+		}, "Literal");
+		const Run keywords = Execute({"svnmucc", "--non-interactive", "--config-dir", f.config.string(), "-m", "Keywords on", "propset", "svn:keywords", "Id", f.url + "/trunk/literal.txt"}, f.root, SvnEnv());
+		Check(keywords.ok, "keywords on: " + keywords.err);
+		f.Svn({"update"}, f.checkout);
+		const MirrorChat chat = MakeMirrorChat(f, "chat", "agents/literal");
+		ChatCommit(f, chat.worktree, {{"a.txt", "a\n"}}, "Add a");
+		f.intercept = [](const uam::SvnGitMirrorCommand& command) -> std::optional<std::pair<bool, std::string>>
+		{
+			if (command.git || command.args.front() != "add") return std::nullopt;
+			return std::pair<bool, std::string>{false, "svn: E000028: No space left on device"};
+		};
+		const auto failed = PublishChat(f, chat, "trunk");
+		f.intercept = nullptr;
+		Check(!failed.ok && f.Youngest() == 4 && failed.error.find("could not be returned") == std::string::npos, "the failed publish tidies up after itself: " + failed.error);
+		const auto published = PublishChat(f, chat, "trunk");
+		Check(published.ok && f.Youngest() == 5, "the next publish works: " + published.error);
+		const std::string changed = f.Svn({"diff", "--summarize", "-c", "5", "--", f.url + "/trunk"});
+		Check(changed.find("a.txt") != std::string::npos && changed.find("literal.txt") == std::string::npos, "SVN records only the commit's own file: " + changed);
+		Check(f.Svn({"cat", "--ignore-keywords", "--", f.url + "/trunk/literal.txt"}) == literal, "the literal text is unchanged in SVN");
+		std::cout << "PASS: PublishLeavesLiteralKeywordTextAlone\n";
 	}
 
 	/// Only SVN's rules decide what SVN ignores: a committed `.gitignore` or the person's own Git exclude file does not.
@@ -2312,6 +2348,7 @@ int main(int argc, char** argv)
 		    {"MirrorChatFromANewerCheckoutMustRebaseFirst", MirrorChatFromANewerCheckoutMustRebaseFirst},
 		    {"MirrorStopsWhenTheCallerCancels", MirrorStopsWhenTheCallerCancels},
 		    {"MirrorKeepsLiteralKeywordText", MirrorKeepsLiteralKeywordText},
+		    {"PublishLeavesLiteralKeywordTextAlone", PublishLeavesLiteralKeywordTextAlone},
 		    {"MirrorKeepsEachPathsOwnIgnoreRules", MirrorKeepsEachPathsOwnIgnoreRules},
 		    {"MirrorKeepsSpacesInIgnorePatterns", MirrorKeepsSpacesInIgnorePatterns},
 		    {"MirrorAppliesIgnoreRulesOfAStoppedPull", MirrorAppliesIgnoreRulesOfAStoppedPull},
