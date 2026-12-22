@@ -631,6 +631,8 @@ export function VcsCommitPanel() {
   }, [svnMerge]) // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     if (svnMerge) Object.assign(svnMerge, { title, description })
+    // A merge started before UAM restarted, or outside it: only its message is known.
+    else if (mergeInProgress && status.activeVcsType === 'svn' && (title || description)) svnMergesInProgress.set(workingCopy, { reintegrate: false, source: '', skipped: [], revisionsLeft: false, updateNeeded: false, title, description })
   }, [title, description]) // eslint-disable-line react-hooks/exhaustive-deps
   const skippedCount = svnMerge?.skipped.length ?? 0
   // What svn:externals brings in belongs to another working copy: it neither blocks a merge nor waits to be resolved in one.

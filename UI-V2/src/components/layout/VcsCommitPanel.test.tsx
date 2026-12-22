@@ -637,6 +637,24 @@ describe('SVN merge', () => {
     expect(host.textContent).not.toContain('This merge is not complete')
   })
 
+  it('keeps a message typed for a merge it did not start itself, as after a restart', async () => {
+    useAppStore.setState({ getVcsCommitStatus: vi.fn(async (id: string) => id === 'chat-b' ? { ...svnStatus([], false), workspaceDirectory: '/tmp/b' } : svnStatus([{ path: '.', status: ' M' }], true)) as never })
+    const summary = () => host.querySelector<HTMLInputElement>('[aria-label="Commit summary"]')!
+    await act(async () => root.render(<VcsCommitPanel />))
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(summary(), 'Typed after a restart')
+      summary().dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await act(async () => useAppStore.setState({ activeSessionId: 'chat-b' }))
+    expect(summary().value).toBe('')
+    await act(async () => useAppStore.setState({ activeSessionId: 'chat-a' }))
+    expect(summary().value).toBe('Typed after a restart')
+    // Leave no merge behind for the next test: it was committed outside UAM.
+    useAppStore.setState({ getVcsCommitStatus: vi.fn(async () => svnStatus([], false)) as never })
+    await act(async () => useAppStore.setState({ activeSessionId: 'chat-b' }))
+    await act(async () => useAppStore.setState({ activeSessionId: 'chat-a' }))
+  })
+
   it('says that a merge stopped by conflicts has later revisions left, until they are merged too', async () => {
     svnMerge({ conflicts: true, conflictedFiles: ['a.txt'], revisionsLeft: true })
     const plain = useAppStore.getState().mergeVcsBranch
