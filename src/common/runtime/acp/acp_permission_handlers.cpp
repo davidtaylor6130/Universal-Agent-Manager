@@ -735,9 +735,14 @@ bool TryAutoApprovePendingPermission(AppState& app, AcpSessionState& session, co
 		}
 		const bool provider_requires_decision =
 		    ProviderRuntimeRegistry::ResolveById(session.provider_id).AcpPermissionRequiresUserDecision(session.pending_permission);
+		// Plan and read-only turns refuse a request whose meaning is unknown; no answer from the user could make it a read.
+		const bool read_ceiling = CapturedReadTurn(session) || uam::approval_modes::AppApprovalModeOrEmpty(chat.approval_mode) ==
+		    uam::approval_modes::kPlanApprovalMode;
+		const bool unknown_under_ceiling = read_ceiling &&
+		    !ProviderRuntimeRegistry::ResolveById(session.provider_id).AcpPermissionIsUnderstood(session.pending_permission);
 		const bool managed_shell_hold = session.launch_command_ceiling &&
 		    session.provider_id == uam::provider_ids::kCopilotCli && session.pending_permission.kind == "execute";
-		if (provider_requires_decision && !managed_shell_hold)
+		if (provider_requires_decision && !managed_shell_hold && !unknown_under_ceiling)
 		{
 			if (tier == uam::command_safety::Tier::AiReview)
 			{
@@ -745,9 +750,7 @@ bool TryAutoApprovePendingPermission(AppState& app, AcpSessionState& session, co
 			}
 			break;
 		}
-		if ((CapturedReadTurn(session) || uam::approval_modes::AppApprovalModeOrEmpty(chat.approval_mode) ==
-		         uam::approval_modes::kPlanApprovalMode) &&
-		    !PermissionFitsPlanCeiling(session, session.pending_permission))
+		if (unknown_under_ceiling || (read_ceiling && !PermissionFitsPlanCeiling(session, session.pending_permission)))
 		{
 			if (tier == uam::command_safety::Tier::AiReview)
 			{
