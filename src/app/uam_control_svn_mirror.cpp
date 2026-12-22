@@ -158,7 +158,7 @@ namespace uam::uam_control_svn_mirror
 			}
 			if (method == "svn_pull")
 			{
-				const SvnGitMirrorResult pulled = PullSvnGitMirrorChat(scope, target.repository, run);
+				const SvnGitMirrorResult pulled = PullSvnGitMirrorChat(scope, target.repository, target.branch, run);
 				if (!pulled.ok) return Failed(pulled, "Pulling from SVN failed.");
 				nlohmann::json reply{{"imported", pulled.imported}, {"revision", pulled.revision}, {"upstream", "svn/" + pulled.svn_path},
 				                     {"note", "Your branch and files are unchanged; rebase onto the upstream to bring the revisions in."}};

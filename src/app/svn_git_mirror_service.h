@@ -52,6 +52,9 @@ namespace uam
 		std::stop_token stop;
 		/// A checkout or update that writes nothing for this long is stopped (a server that stopped answering).
 		int inactivity_timeout_ms = 10 * 60 * 1000;
+		/// The repository-relative SVN path to work on instead of the checkout's own; the chat functions set it to the path
+		/// the chat was made on, so the checkout only says which repository it is (it may be switched to another path since).
+		std::optional<std::string> svn_path;
 	};
 
 	/// A path in SVN whose name Git keeps for its own files (`.git` at any depth), so Git cannot hold it: the
@@ -250,9 +253,11 @@ namespace uam
 		bool rebase_required = false;
 	};
 
+	/// State, Pull and Publish of a chat stay on the SVN path the chat was made on, whatever its workspace's checkout has
+	/// been switched to since. `branch` is the chat's.
 	SvnGitMirrorChatState ReadSvnGitMirrorChatState(const SvnGitMirrorScope&, const std::filesystem::path& repository, const std::string& branch, const SvnGitMirrorRunner&);
 	/// Pull, then the chat's remote-tracking refs follow; the chat's branch, worktree and files never change.
-	SvnGitMirrorResult PullSvnGitMirrorChat(const SvnGitMirrorScope&, const std::filesystem::path& repository, const SvnGitMirrorRunner&);
+	SvnGitMirrorResult PullSvnGitMirrorChat(const SvnGitMirrorScope&, const std::filesystem::path& repository, const std::string& branch, const SvnGitMirrorRunner&);
 	/// Publishes the chat branch's commits only when they are exactly `expected` (the list the person or the approval card
 	/// saw, in order); otherwise `changed` is set and nothing is written.
 	/// `expected` is the whole list that was shown; `request.publish_first` may limit the write to its first few.

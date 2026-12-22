@@ -712,6 +712,7 @@ namespace uam
 					throw MirrorError{"The workspace folder is not an SVN working copy UAM can read."};
 				checkout.svn_path = PercentDecode(relative.substr(2));
 				while (checkout.svn_path.ends_with('/')) checkout.svn_path.pop_back();
+				if (m_scope.svn_path) checkout.svn_path = *m_scope.svn_path;
 				return checkout;
 			}
 
@@ -2398,6 +2399,32 @@ namespace uam
 		}
 	}
 
+	namespace
+	{
+		/// The chat repository's note of the upstream ref it was made on.
+		constexpr const char* kChatUpstreamKey = "uam.svnUpstream";
+
+		/// `scope` for a chat: on the SVN path the chat was made on. Chats from before that was noted follow their branch's
+		/// Git upstream, which was set when they were made; without either, the checkout's own path stays.
+		SvnGitMirrorScope ChatScope(SvnGitMirrorScope scope, const fs::path& repository, const std::string& branch, const SvnGitMirrorRunner& run)
+		{
+			const std::string prefix = std::string(kUpstreamPrefix) + "/";
+			for (const std::string& key : {std::string(kChatUpstreamKey), "branch." + branch + ".merge"})
+			{
+				std::string ref;
+				if (repository.empty() || !run(SvnGitMirrorCommand{true, repository, {"config", "--local", "--get", key}, {}, false, 0, scope.stop}, ref)) continue;
+				ref = Trim(ref);
+				if (!ref.starts_with(prefix)) continue;
+				const std::string encoded = ref.substr(prefix.size());
+				const std::string path = encoded == "%2F" ? std::string{} : PercentDecode(encoded);
+				if (SvnPathToGitRef(kUpstreamPrefix, path) != ref) continue;
+				scope.svn_path = path;
+				break;
+			}
+			return scope;
+		}
+	}
+
 	std::string SvnGitMirrorRemoteRef(std::string_view svn_path) { return SvnPathToGitRef("refs/remotes/svn", svn_path); }
 
 	fs::path SvnGitMirrorChatRepositoryOf(const fs::path& worktree, const SvnGitMirrorRunner& run)
@@ -2425,6 +2452,7 @@ namespace uam
 			ChatGit(run, repository, {"config", "core.symlinks", "true"});
 			ChatGit(run, repository, {"config", "user.email", "uam@local.invalid"});
 			ChatGit(run, repository, {"config", "user.name", "UAM"});
+			ChatGit(run, repository, {"config", kChatUpstreamKey, mirror.upstream_ref});
 			ChatGit(run, repository, {"fetch", "-q", "svn"});
 			CopyExcludes(mirror.git_dir, repository);
 			created.ok = true;
@@ -2460,15 +2488,16 @@ namespace uam
 		return refreshed.ok;
 	}
 
-	SvnGitMirrorChatState ReadSvnGitMirrorChatState(const SvnGitMirrorScope& scope, const fs::path& repository, const std::string& branch, const SvnGitMirrorRunner& run)
+	SvnGitMirrorChatState ReadSvnGitMirrorChatState(const SvnGitMirrorScope& workspace, const fs::path& repository, const std::string& branch, const SvnGitMirrorRunner& run)
 	{
 		// Read-only and without the mirror's lock, so a panel refresh never blocks or fails a Pull or Publish: the person's
 		// checkout through `svn info`, the mirror's state file and refs, and the chat repository's branch.
 		return ChatGuarded<SvnGitMirrorChatState>([&]()
 		{
 			SvnGitMirrorChatState state;
-			const fs::path mirror_git = SvnGitMirrorOfChatRepository({scope.data_root}, repository, run);
+			const fs::path mirror_git = SvnGitMirrorOfChatRepository({workspace.data_root}, repository, run);
 			if (mirror_git.empty()) { state.ok = true; return state; }
+			const SvnGitMirrorScope scope = ChatScope(workspace, repository, branch, run);
 			Mirror reader(scope, run);
 			const Checkout checkout = reader.Identify();
 			const fs::path home = SvnGitMirrorDirectory(scope.data_root, checkout.root_url, checkout.uuid);
@@ -2517,9 +2546,9 @@ namespace uam
 		});
 	}
 
-	SvnGitMirrorResult PullSvnGitMirrorChat(const SvnGitMirrorScope& scope, const fs::path& repository, const SvnGitMirrorRunner& run)
+	SvnGitMirrorResult PullSvnGitMirrorChat(const SvnGitMirrorScope& scope, const fs::path& repository, const std::string& branch, const SvnGitMirrorRunner& run)
 	{
-		SvnGitMirrorResult pulled = PullSvnGitMirror(scope, run);
+		SvnGitMirrorResult pulled = PullSvnGitMirror(ChatScope(scope, repository, branch, run), run);
 		if (!pulled.ok) return pulled;
 		// The chat sees the new revisions as remote-tracking refs only; its branch and files stay as they are.
 		std::string error;
@@ -2569,7 +2598,7 @@ namespace uam
 		request.source = SvnPathToGitRef("refs/uam-svn/chats", chat_id);
 		request.expected_commits = expected;
 		request.expected_svn_path = expected_svn_path;
-		result = PublishSvnGitBranch(scope, request, run);
+		result = PublishSvnGitBranch(ChatScope(scope, repository, branch, run), request, run);
 		std::string error;
 		RefreshSvnGitMirrorChatRepository(repository, run, error);
 		return result;

@@ -1477,7 +1477,7 @@ namespace
 		// Pull while the chat works: only the remote-tracking ref moves.
 		WriteAll(worktree / "README.txt", "hello\nuncommitted\n");
 		f.BobCommit([&]() { WriteAll(f.other / "README.txt", "hello\nbob\n"); }, "Bob");
-		const auto pulled = uam::PullSvnGitMirrorChat(f.Scope(), repository, f.runner);
+		const auto pulled = uam::PullSvnGitMirrorChat(f.Scope(), repository, "uam/chat-1", f.runner);
 		Check(pulled.ok && pulled.imported == std::vector<long long>{3}, "pull: " + pulled.error);
 		Check(Trimmed(f.Git({"rev-parse", "HEAD"}, worktree)) == shown && ReadAll(worktree / "README.txt") == "hello\nuncommitted\n", "the chat's branch and files are unchanged");
 		Check(f.Git({"show", "refs/remotes/svn/trunk:README.txt"}, repository) == "hello\nbob\n", "the chat sees r3 as svn/trunk");
@@ -1595,6 +1595,38 @@ namespace
 		std::vector<std::string> ids;
 		for (const auto& commit : state.commits) ids.push_back(commit.commit);
 		return ids;
+	}
+
+	void ChatStaysOnItsSvnPathAfterTheCheckoutIsSwitched()
+	{
+		// A chat of today notes its path; one made before that has its branch's Git upstream only.
+		for (const bool noted : {true, false})
+		{
+			Fixture f;
+			const MirrorChat chat = MakeMirrorChat(f, "chat", "agents/stay");
+			f.Git({"branch", "-q", "--set-upstream-to=svn/trunk", chat.branch}, chat.repository);
+			if (!noted) f.Git({"config", "--unset", "uam.svnUpstream"}, chat.repository);
+			ChatCommit(f, chat.worktree, {{"chat.txt", "chat\n"}}, "Chat work");
+			f.Svn({"copy", "-m", "A release branch", f.url + "/trunk", f.url + "/branches/release 1"}); // r3
+			f.Svn({"switch", f.url + "/branches/release 1", "."}, f.checkout);
+			f.BobCommit([&]() { WriteAll(f.other / "README.txt", "hello\nbob on trunk\n"); }, "Bob on trunk"); // r4
+			auto state = uam::ReadSvnGitMirrorChatState(f.Scope(), chat.repository, chat.branch, f.runner);
+			Check(state.ok && state.svn_path == "trunk" && state.commits.size() == 1, "the chat still shows trunk: " + state.svn_path + " " + state.error);
+			const auto pulled = uam::PullSvnGitMirrorChat(f.Scope(), chat.repository, chat.branch, f.runner);
+			Check(pulled.ok && pulled.svn_path == "trunk" && pulled.imported == std::vector<long long>{4}, "Pull brings in trunk's revisions: " + pulled.error);
+			f.Git({"rebase", "-q", "svn/trunk"}, chat.worktree);
+			uam::SvnGitPublishRequest request;
+			request.approval = {uam::SvnGitMirrorRequester::Person};
+			const auto published = uam::PublishSvnGitMirrorChat(f.Scope(), chat.repository, "chat-stay", chat.branch, Shown(f, chat), "trunk", request, f.runner);
+			Check(published.ok && published.svn_path == "trunk" && f.Svn({"cat", "--", f.url + "/trunk/chat.txt"}) == "chat\n", "Publish writes to trunk: " + published.error);
+			Check(f.Svn({"list", "--", f.url + "/branches/release 1"}).find("chat.txt") == std::string::npos, "and nothing to the branch the checkout is on now");
+			// A chat made now is on that branch, and both go on side by side.
+			const MirrorChat now = MakeMirrorChat(f, "chat now", "agents/now");
+			state = uam::ReadSvnGitMirrorChatState(f.Scope(), now.repository, now.branch, f.runner);
+			Check(state.ok && state.svn_path == "branches/release 1", "a new chat takes the checkout's path: " + state.svn_path + " " + state.error);
+			Check(uam::ReadSvnGitMirrorChatState(f.Scope(), chat.repository, chat.branch, f.runner).svn_path == "trunk", "the first chat keeps its own");
+		}
+		std::cout << "PASS: ChatStaysOnItsSvnPathAfterTheCheckoutIsSwitched\n";
 	}
 
 	void PublishPublishesOnlyTheShownListOntoTheShownPath()
@@ -1742,6 +1774,7 @@ int main(int argc, char** argv)
 		    {"PublishRefusesWhatAutoPropsWouldRewrite", PublishRefusesWhatAutoPropsWouldRewrite},
 		    {"MirrorChatWorksInItsOwnCloneAndPublishesWhatWasShown", MirrorChatWorksInItsOwnCloneAndPublishesWhatWasShown},
 		    {"AgentPublishCardListsEveryCommitAndPublishesOnlyThatList", AgentPublishCardListsEveryCommitAndPublishesOnlyThatList},
+		    {"ChatStaysOnItsSvnPathAfterTheCheckoutIsSwitched", ChatStaysOnItsSvnPathAfterTheCheckoutIsSwitched},
 		    {"PublishPublishesOnlyTheShownListOntoTheShownPath", PublishPublishesOnlyTheShownListOntoTheShownPath},
 		    {"AgentCardRefusesWhatItCannotShowAndCapsLongNames", AgentCardRefusesWhatItCannotShowAndCapsLongNames},
 		    {"MirrorChatFromANewerCheckoutMustRebaseFirst", MirrorChatFromANewerCheckoutMustRebaseFirst},
