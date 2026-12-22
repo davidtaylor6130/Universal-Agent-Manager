@@ -1205,11 +1205,21 @@ namespace uam
 				if (!fs::exists(MovingMarker(svn_path), error)) return;
 				const auto entries = PathEntries(svn_path);
 				if (entries.empty()) return;
-				std::string ignored;
-				Svn(Bridge(svn_path), {"cleanup", "--", "."}, ignored, true);
+				CleanBridge(svn_path);
 				SvnOrThrow(Bridge(svn_path), {"update", "--ignore-externals", "--accept", "postpone", "-r", std::to_string(entries.back().revision), "--", "."}, true);
 				StageWholeTree(svn_path);
 				ClearMoving(svn_path);
+			}
+
+			/// A fresh private checkout of `svn_path` at `revision`, in place of whatever is there. Links are removed, never followed.
+			void CheckOutBridge(const std::string& svn_path, long long revision)
+			{
+				const fs::path bridge = Bridge(svn_path);
+				if (!uam::paths::RemoveTreeWithoutFollowingLinksNoThrow(bridge)) throw MirrorError{"UAM could not replace the SVN mirror's private checkout."};
+				std::error_code error;
+				fs::create_directories(bridge.parent_path(), error);
+				// A relative destination: svn reads an '@' in a checkout destination as a peg revision.
+				SvnOrThrow(bridge.parent_path(), {"checkout", "--ignore-externals", Peg(Url(svn_path)) + std::to_string(revision), "--", PathArgument(bridge.filename())}, true);
 			}
 
 			/// Starts mirroring `svn_path` at `revision`: a private checkout of exactly that revision, one commit without a
@@ -1223,13 +1233,7 @@ namespace uam
 				const bool resumable = fs::exists(bridge / ".svn", error) && Svn(bridge, {"cleanup", "--", "."}, url, true) &&
 				    Svn(bridge, {"info", "--show-item", "url", "--", "."}, url) && PercentDecode(Trim(url)) == PercentDecode(Url(svn_path));
 				if (resumable) SvnOrThrow(bridge, {"update", "--ignore-externals", "-r", std::to_string(revision), "--", "."}, true);
-				else
-				{
-					fs::remove_all(bridge, error);
-					fs::create_directories(bridge.parent_path(), error);
-					// A relative destination: svn reads an '@' in a checkout destination as a peg revision.
-					SvnOrThrow(bridge.parent_path(), {"checkout", "--ignore-externals", Peg(Url(svn_path)) + std::to_string(revision), "--", PathArgument(bridge.filename())}, true);
-				}
+				else CheckOutBridge(svn_path, revision);
 				fs::remove(Index(svn_path), error);
 				const std::string tree = StageWholeTree(svn_path);
 				// A server-side copy changes no content, so a new branch starts at the commit it was copied from.
@@ -1248,6 +1252,9 @@ namespace uam
 				const std::string ref = SvnPathToGitRef(kStartPrefix, svn_path) + "/r" + std::to_string(revision);
 				if (const auto existing = Tip(ref)) return *existing;
 				const auto entries = PathEntries(svn_path);
+				// A publish that was stopped, and is settled by the next Pull or Publish, may have left its changes here.
+				std::error_code error;
+				if (fs::exists(JournalPath(), error)) CleanBridge(svn_path);
 				MoveBridge(svn_path, revision);
 				const std::string tree = StageWholeTree(svn_path);
 				const std::string commit = CommitRevision(svn_path, revision, tree, std::nullopt);
@@ -1438,20 +1445,59 @@ namespace uam
 				Git(Bridge(svn_path), {"--git-dir=" + PathArgument(m_git_dir), "--work-tree=" + PathArgument(Bridge(svn_path)), "update-index", "-q", "--refresh"}, output, {{"GIT_INDEX_FILE", PathArgument(Index(svn_path))}});
 			}
 
-			/// Returns the bridge to `parent`'s tree. cleanup comes first: a checkout an interrupted svn left behind refuses revert.
-			void ResetBridge(const std::string& svn_path, const std::string& parent, std::optional<long long> base_revision = std::nullopt)
+			/// Undoes what a stopped or refused publish left in the bridge. cleanup comes first: a checkout an interrupted svn
+			/// left behind refuses revert. svn's revert and its removal of unversioned files both reach through a link that
+			/// covers a versioned folder, so such a link is removed (the link itself, never what it points to) before either.
+			void CleanBridge(const std::string& svn_path)
 			{
 				const fs::path bridge = Bridge(svn_path);
 				SvnOrThrow(bridge, {"cleanup", "--", "."});
+				std::istringstream rows(SvnOrThrow(bridge, {"status", "--no-ignore", "--", "."}));
+				for (std::string row; std::getline(rows, row);)
+				{
+					if (!row.empty() && row.back() == '\r') row.pop_back();
+					if (row.size() <= 8 || row.front() != '~') continue;
+					fs::path item = bridge;
+					for (const auto& part : uam::paths::PathFromUtf8(row.substr(8)))
+					{
+						item /= part;
+						if (!uam::paths::IsLinkOrReparsePointNoThrow(item)) continue;
+						if (!uam::paths::RemoveFileNoThrow(item)) throw MirrorError{"UAM could not remove a link from the SVN mirror's private checkout."};
+						break;
+					}
+				}
 				SvnOrThrow(bridge, {"revert", "-q", "-R", "--", "."});
 				SvnOrThrow(bridge, {"cleanup", "--remove-unversioned", "--remove-ignored", "--", "."});
-				// A stop after the commit leaves a mixed-revision checkout; return it to the revision the journal recorded.
-				if (base_revision) SvnOrThrow(bridge, {"update", "-q", "--ignore-externals", "-r", std::to_string(*base_revision), "--", "."});
-				ContractKeywords(svn_path);
+			}
+
+			/// Returns the bridge to `parent`'s tree at `base_revision`, or at the last revision checked. A bridge svn cannot
+			/// clean any more, for example one holding a file name svn cannot read, is replaced by a fresh checkout.
+			void ResetBridge(const std::string& svn_path, const std::string& parent, std::optional<long long> base_revision = std::nullopt)
+			{
+				const fs::path bridge = Bridge(svn_path);
+				const auto require_clean = [&]()
+				{
+					ContractKeywords(svn_path);
+					if (!Trim(SvnOrThrow(bridge, {"status", "--", "."})).empty())
+						throw MirrorError{"The mirror's private SVN checkout could not be returned to its last revision; the diagnostic log has the reason."};
+				};
+				try
+				{
+					CleanBridge(svn_path);
+					// A stop after the commit leaves a mixed-revision checkout; return it to the revision the journal recorded.
+					if (base_revision) SvnOrThrow(bridge, {"update", "-q", "--ignore-externals", "-r", std::to_string(*base_revision), "--", "."});
+					require_clean();
+				}
+				catch (const MirrorError&)
+				{
+					ThrowIfStopped();
+					// Throws while SVN cannot be reached, so the old checkout is only given up when a new one can take its place.
+					HeadRevision();
+					CheckOutBridge(svn_path, base_revision.value_or(LastRevision(svn_path)));
+					require_clean();
+				}
 				BridgeGit(svn_path, {"read-tree", parent});
 				RefreshIndex(svn_path);
-				if (!Trim(SvnOrThrow(bridge, {"status", "--", "."})).empty())
-					throw MirrorError{"The mirror's private SVN checkout could not be returned to its last revision; the diagnostic log has the reason."};
 			}
 
 			/// Settles an interrupted publish from SVN's own record of it, before any pull, publish or branch copy. A publish
@@ -1606,6 +1652,19 @@ namespace uam
 				return {};
 			}
 
+			static bool ValidUtf8(const std::string& text)
+			{
+				try
+				{
+					(void)Json(text).dump();
+					return true;
+				}
+				catch (const Json::exception&)
+				{
+					return false;
+				}
+			}
+
 			static std::string IgnoredMessage(const std::string& path) { return path + " is ignored by SVN and would not be published; remove it from the branch."; }
 
 			/// Refuses the whole branch, before anything is written, for anything SVN cannot record as the agent committed it.
@@ -1635,6 +1694,7 @@ namespace uam
 						if (wrapped.find("/.svn/") != std::string::npos) throw MirrorError{subject + " writes inside a .svn folder."};
 						if (std::any_of(change.path.begin(), change.path.end(), [](char ch) { return static_cast<unsigned char>(ch) < 32 || ch == 127; }))
 							throw MirrorError{subject + " has a file name with a control character, which SVN cannot store."};
+						if (!ValidUtf8(change.path)) throw MirrorError{subject + " has a file name that is not valid UTF-8, which SVN cannot store."};
 						if (change.status == 'T') throw MirrorError{subject + " changes a file into a link or back, which UAM does not publish yet."};
 						if (change.status == 'A') added.push_back(change.path);
 						if (change.status == 'A' || change.status == 'M')
@@ -1689,6 +1749,15 @@ namespace uam
 			{
 				const fs::path bridge = Bridge(target);
 				const auto changes = ChangedPaths(parent, commit);
+				// Git never shows an SVN folder that holds no files, so a commit can add a file or link with its name. SVN would
+				// refuse that only after the link had covered the folder; the checks before publishing cannot tell, because an
+				// earlier commit of the same branch may still delete the folder.
+				for (const auto& change : changes)
+				{
+					std::error_code error;
+					if (change.status == 'A' && fs::is_directory(fs::symlink_status(bridge / uam::paths::PathFromUtf8(change.path), error)))
+						throw MirrorError{Subject(commit) + " adds " + change.path + ", but SVN has a folder of that name that Git does not show; use another name, or delete the folder in SVN first."};
+				}
 				RefreshIndex(target);
 				BridgeGit(target, {"read-tree", "-m", "-u", parent, commit});
 				std::vector<std::string> added, deleted;

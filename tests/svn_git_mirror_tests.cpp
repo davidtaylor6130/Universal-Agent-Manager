@@ -957,6 +957,117 @@ namespace
 		std::cout << "PASS: PublishRecoversAfterAStop\n";
 	}
 
+	void PublishNeverReachesThroughALinkOverAnSvnFolder()
+	{
+		Fixture f;
+		// A folder of the person's own, outside the mirror, and versioned SVN folders that hold no files, which Git cannot show.
+		const fs::path outside = f.root / "outside";
+		const auto intact = [&]() { return ReadAll(outside / "keep.txt") == "keep\n" && ReadAll(outside / "sub" / "deep.txt") == "deep\n"; };
+		WriteAll(outside / "keep.txt", "keep\n");
+		WriteAll(outside / "sub" / "deep.txt", "deep\n");
+		fs::create_directory_symlink(outside, outside / "loop");
+		f.Svn({"mkdir", "-m", "Folders without files", f.url + "/trunk/data", f.url + "/trunk/lib[1]/tmp"}, {}, "bob");
+		f.Svn({"update", "--", ".@"}, f.checkout);
+		const auto mirror = Open(f);
+		const fs::path journal = mirror.git_dir.parent_path() / "publish-journal.json";
+		// A commit adding a link with the folder's name is refused before the link reaches the bridge.
+		const fs::path chat = f.ChatWorktree(mirror, "chat/link");
+		fs::create_directory_symlink(outside, chat / "data");
+		ChatCommit(f, chat, {}, "Link data");
+		auto refused = Publish(f, "chat/link");
+		Check(!refused.ok && refused.error == "\"Link data\" adds data, but SVN has a folder of that name that Git does not show; use another name, or delete the folder in SVN first." && f.Youngest() == 3, "a link over an SVN folder is refused: " + refused.error);
+		Check(intact() && !fs::exists(journal) && Trimmed(f.Svn({"status", "--", ".@"}, BridgeOf(mirror))).empty(), "nothing is deleted and the bridge is clean");
+		// The two-commit form: the first commit empties the folder but SVN still has lib[1]/tmp.
+		const fs::path split = f.ChatWorktree(mirror, "chat/split");
+		ChatCommit(f, split, {}, "Remove lib[1]", {"lib[1]/x.txt"});
+		fs::create_directory_symlink(outside, split / "lib[1]");
+		ChatCommit(f, split, {}, "Link lib[1]");
+		refused = Publish(f, "chat/split");
+		Check(!refused.ok && refused.published.size() == 1 && f.Youngest() == 4 && intact() && !fs::exists(journal), "the first commit is published, the second is refused and nothing outside is touched: " + refused.error);
+		// The split UAM recommends still publishes: once its last file is gone, the folder is gone from SVN too.
+		const fs::path replace = f.ChatWorktree(mirror, "chat/replace", mirror.upstream_ref);
+		ChatCommit(f, replace, {}, "Remove src", {"src/main.c"});
+		ChatCommit(f, replace, {{"src", "now a file\n"}}, "Add src as a file");
+		const auto published = Publish(f, "chat/replace");
+		Check(published.ok && published.published.size() == 2 && f.Svn({"cat", "--", f.url + "/trunk/src"}) == "now a file\n", "a folder replaced by a file in two commits: " + published.error);
+		std::cout << "PASS: PublishNeverReachesThroughALinkOverAnSvnFolder\n";
+	}
+
+	void MirrorRecoversABridgeLeftWithALinkOverAFolder()
+	{
+		Fixture f;
+		const fs::path outside = f.root / "outside";
+		const auto intact = [&]() { return ReadAll(outside / "keep.txt") == "keep\n" && ReadAll(outside / "sub" / "deep.txt") == "deep\n"; };
+		WriteAll(outside / "keep.txt", "keep\n");
+		WriteAll(outside / "sub" / "deep.txt", "deep\n");
+		fs::create_directory_symlink(outside / "sub", outside / "link");
+		f.Svn({"mkdir", "-m", "A folder without files", f.url + "/trunk/data"}, {}, "bob");
+		f.Svn({"update", "--", ".@"}, f.checkout);
+		const auto mirror = Open(f);
+		const fs::path home = mirror.git_dir.parent_path(), bridge = BridgeOf(mirror), journal = home / "publish-journal.json";
+		const fs::path chat = f.ChatWorktree(mirror, "chat/stuck");
+		ChatCommit(f, chat, {{"new.txt", "new\n"}}, "New file");
+		const std::string tip = Trimmed(f.Git({"rev-parse", "HEAD"}, chat));
+		// What a publish that failed part-way left behind: its journal, and a link where SVN has a folder.
+		const auto leave = [&]()
+		{
+			WriteAll(journal, nlohmann::json{{"path", "trunk"}, {"branch", "chat/stuck"}, {"commit", tip}, {"parent", mirror.start_commit}, {"base_rev", 3}, {"state", "publishing"}}.dump());
+			fs::remove_all(bridge / "data");
+			fs::create_directory_symlink(outside, bridge / "data");
+			WriteAll(bridge / "half.txt", "half\n");
+		};
+		leave();
+		// A new chat of a newer checkout stages the bridge without settling the publish: it must not reach through either.
+		f.BobCommit([&]() { WriteAll(f.other / "data" / "bob.txt", "bob\n"); f.Svn({"add", "--", "data/bob.txt@"}, f.other, "bob"); }, "r4");
+		f.Svn({"update", "--", ".@"}, f.other, "bob");
+		const auto newer = uam::OpenSvnGitMirror({f.data, f.other, f.config}, f.runner);
+		Check(newer.ok && TreeFiles(f, newer, newer.start_commit) == SvnFiles(f, 4) && intact() && !fs::exists(outside / "bob.txt"), "the newer checkout's start commit is exactly r4: " + newer.error);
+		leave();
+		const auto pulled = uam::PullSvnGitMirror(f.Scope(), f.runner);
+		Check(pulled.ok && pulled.imported == std::vector<long long>{4} && !fs::exists(journal), "the next pull recovers: " + pulled.error + " [" + pulled.diagnostic + "]");
+		Check(intact() && fs::is_symlink(outside / "link"), "the linked folder keeps everything");
+		Check(TreeFiles(f, pulled, pulled.upstream_ref) == SvnFiles(f, 4) && Trimmed(f.Svn({"status", "--", ".@"}, bridge)).empty(), "the bridge holds SVN's files again");
+		std::cout << "PASS: MirrorRecoversABridgeLeftWithALinkOverAFolder\n";
+	}
+
+	void MirrorReplacesABridgeSvnCannotRead()
+	{
+		Fixture f;
+		const auto mirror = Open(f);
+		const fs::path bridge = BridgeOf(mirror), journal = mirror.git_dir.parent_path() / "publish-journal.json";
+		const std::string bad = "bad\xFF.txt";
+		const fs::path chat = f.ChatWorktree(mirror, "chat/bytes");
+		std::ofstream(chat / bad) << "bytes\n";
+		if (!fs::exists(chat / bad))
+		{
+			std::cout << "PASS: MirrorReplacesABridgeSvnCannotRead (this file system refuses such names)\n";
+			return;
+		}
+		ChatCommit(f, chat, {}, "Raw name");
+		const auto refused = Publish(f, "chat/bytes");
+		Check(!refused.ok && refused.error == "\"Raw name\" has a file name that is not valid UTF-8, which SVN cannot store." && !fs::exists(journal), "refused before anything is written: " + refused.error);
+		// A mirror such a publish has already left stuck: svn cannot even list the bridge.
+		const auto leave = [&]()
+		{
+			WriteAll(journal, nlohmann::json{{"path", "trunk"}, {"branch", "chat/bytes"}, {"commit", Trimmed(f.Git({"rev-parse", "HEAD"}, chat))}, {"parent", mirror.start_commit}, {"base_rev", 2}, {"state", "publishing"}}.dump());
+			std::ofstream(bridge / bad) << "bytes\n";
+		};
+		leave();
+		f.BobCommit([&]() { WriteAll(f.other / "README.txt", "r3\n"); }, "r3");
+		// While SVN cannot be reached, the old checkout is kept.
+		f.intercept = [&](const uam::SvnGitMirrorCommand& command) -> std::optional<std::pair<bool, std::string>>
+		{
+			if (command.git || command.args.front() != "info" || command.args.back() != f.url) return std::nullopt;
+			return std::pair<bool, std::string>{false, "svn: E170013: Unable to connect to a repository"};
+		};
+		Check(!uam::PullSvnGitMirror(f.Scope(), f.runner).ok && fs::exists(bridge / ".svn"), "nothing is given up while SVN is away");
+		f.intercept = nullptr;
+		const auto pulled = uam::PullSvnGitMirror(f.Scope(), f.runner);
+		Check(pulled.ok && pulled.imported == std::vector<long long>{3} && !fs::exists(journal) && !fs::exists(bridge / bad), "the next pull replaces the bridge and goes on: " + pulled.error + " [" + pulled.diagnostic + "]");
+		Check(TreeFiles(f, pulled, pulled.upstream_ref) == SvnFiles(f, 3) && Show(f, pulled, pulled.upstream_ref + ":id.txt") == "$Id$\n", "with SVN's own content");
+		std::cout << "PASS: MirrorReplacesABridgeSvnCannotRead\n";
+	}
+
 	void PublishFallsBackWhenAHookRefusesRevisionProperties()
 	{
 		Fixture f;
@@ -1395,6 +1506,7 @@ int main(int argc, char** argv)
 		    {"MirrorStagesBytesAsSvnHoldsThem", MirrorStagesBytesAsSvnHoldsThem},
 		    {"MirrorRecordsSurviveATornLineAndALostState", MirrorRecordsSurviveATornLineAndALostState},
 		    {"MirrorWaitsForAnotherInstance", MirrorWaitsForAnotherInstance},
+		    {"MirrorRemovesGitLocksAnEndedProcessLeft", MirrorRemovesGitLocksAnEndedProcessLeft},
 		    {"MirrorAttachResumesAnInterruptedCheckout", MirrorAttachResumesAnInterruptedCheckout},
 		    {"PublishOneRevisionPerCommitInOrder", PublishOneRevisionPerCommitInOrder},
 		    {"PublishStopsWhenSvnAhead", PublishStopsWhenSvnAhead},
@@ -1402,6 +1514,9 @@ int main(int argc, char** argv)
 		    {"PublishNewBranchUsesSvnCopy", PublishNewBranchUsesSvnCopy},
 		    {"PublishAlwaysAsksBelowYolo", PublishAlwaysAsksBelowYolo},
 		    {"PublishRecoversAfterAStop", PublishRecoversAfterAStop},
+		    {"PublishNeverReachesThroughALinkOverAnSvnFolder", PublishNeverReachesThroughALinkOverAnSvnFolder},
+		    {"MirrorRecoversABridgeLeftWithALinkOverAFolder", MirrorRecoversABridgeLeftWithALinkOverAFolder},
+		    {"MirrorReplacesABridgeSvnCannotRead", MirrorReplacesABridgeSvnCannotRead},
 		    {"PublishFallsBackWhenAHookRefusesRevisionProperties", PublishFallsBackWhenAHookRefusesRevisionProperties},
 		    {"PublishRefusesWhatSvnWouldRewrite", PublishRefusesWhatSvnWouldRewrite},
 		    {"PublishConfirmsACommitWhoseReplyWasLost", PublishConfirmsACommitWhoseReplyWasLost},
@@ -1425,4 +1540,3 @@ int main(int argc, char** argv)
 		return 1;
 	}
 }
-		    {"MirrorRemovesGitLocksAnEndedProcessLeft", MirrorRemovesGitLocksAnEndedProcessLeft},
