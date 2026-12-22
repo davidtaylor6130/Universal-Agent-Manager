@@ -1,4 +1,5 @@
 import { AutomationStartQuestion } from '../chat/AutomationStartQuestion'
+import { ComputerUseHistoryDialog, describeComputerUseEntry } from '../chat/ComputerUseHistoryDialog'
 import { LinkedPullRequests, WatchPullRequestDialog } from '../chat/LinkedPullRequests'
 import type { AcpPromptPresentationObserver } from '../../store/storeTypes'
 import { subagentParentFor, subscribeSubagentNavigation, subagentNavigationRevision } from '../../utils/subagentNavigation'
@@ -31,7 +32,7 @@ import { assignChatToPane, readChatGridLayout } from '../../utils/chatGridStorag
 import { ClipboardEvent, DragEvent, FormEvent, KeyboardEvent, type ReactElement, type ReactNode, cloneElement, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
 import { useShallow } from 'zustand/react/shallow'
-import type { ComputerUseActionResult, Session } from '../../types/session'
+import type { ComputerUseActionResult, ComputerUseHistoryEntry, Session } from '../../types/session'
 import { useAppStore, type ChatAttachmentInput, type DictationPushMessage, type VcsChangedFile, type VcsCommitStatus, type UamAgentCycleShortcut, type UamAgentSummary } from '../../store/useAppStore'
 import type { Attachment, Message, MessageBranchWitness } from '../../types/message'
 import type { Provider } from '../../types/provider'
@@ -344,6 +345,8 @@ function setRepositoryReview(sessionId: string, review: VcsCommitStatus | null) 
   })
 }
 
+
+const EMPTY_COMPUTER_USE_HISTORY: ComputerUseHistoryEntry[] = []
 
 function ProviderHandoffDialog({
   sourceName,
@@ -1083,6 +1086,10 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const setSessionComputerUseEnabled = useAppStore((s) => s.setSessionComputerUseEnabled)
   const setSessionComputerUseControl = useAppStore((s) => s.setSessionComputerUseControl)
   const computerUseMode = COMPUTER_USE_ENABLED && Boolean(session.computerUseEnabled)
+  const computerUseControlledByUam = (session.computerUseEffectiveBackend ?? 'uam') === 'uam'
+  const computerUsePaused = computerUseMode && computerUseControlledByUam && session.computerUse?.state === 'paused'
+  const computerUseHistory = session.computerUse?.history ?? EMPTY_COMPUTER_USE_HISTORY
+  const [computerUseHistoryOpen, setComputerUseHistoryOpen] = useState(false)
   const remoteComputerUseDisabled = SSH_ENABLED && (session.executionHostId ?? 'local') !== 'local'
   const recoveryHost = useAppStore((s) => s.executionHosts.find((host) => host.id === session.executionHostId))
   const workspaceFolders = useAppStore((s) => s.folders)
@@ -3062,6 +3069,11 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     return result
   }
 
+  const toggleComputerUsePause = async () => {
+    const result = await setSessionComputerUseControl(session.id, computerUsePaused ? 'running' : 'paused')
+    if (!result.ok) setSlashNotice(noticeFor(`Computer use could not be ${computerUsePaused ? 'resumed' : 'paused'}.`, 'error', failureDetail(result.error, result.error ? '' : 'Try again.')))
+  }
+
   // Slash command palette: typing "/" at the start of an empty-ish draft opens
   // a traversable menu of UAM actions (Codex-style), filtered by what follows.
   const currentMemoryLevel: MemoryLevel = session.memoryLevel ?? ((session.memoryEnabled ?? true) ? 'strict' : 'off')
@@ -3882,6 +3894,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
             : <span style={{ color: 'var(--text-3)' }}>Started by a chat that is no longer available</span>}
         </nav>}
         <LinkedPullRequests chatId={session.id} />
+        {COMPUTER_USE_ENABLED && <ComputerUseHistoryDialog open={computerUseHistoryOpen} history={computerUseHistory} onClose={() => setComputerUseHistoryOpen(false)} returnFocusTo={() => composerInputRef.current} />}
         <WatchPullRequestDialog chatId={session.id} open={watchPullRequestOpen} onClose={() => setWatchPullRequestOpen(false)} />
         <div className="uam-chat-viewport relative flex-1 min-h-0" data-message-navigation={messageNavigationVisible || undefined}>
           <div ref={scrollRef} className="uam-chat-transcript relative z-0 h-full overflow-auto" data-copy-surface="chat" onScroll={handleScroll}>
@@ -4652,6 +4665,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
               uamAgents={uamAgents}
               computerUseMode={computerUseMode}
               computerUseAwaitingTarget={computerUseMode && !session.computerUseTargetId}
+              computerUsePaused={computerUsePaused}
               memoryLevel={currentMemoryLevel}
               memoryLevelInForce={currentMemoryLevelInForce}
               defaultMemoryLevel={defaultMemoryLevel}
@@ -4691,6 +4705,8 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
               onSelectUamAgent={(agentId) => void setSessionUamAgent(session.id, agentId)}
               onSelectPermissionMode={(modeId) => void selectPermissionMode(modeId)}
               onToggleComputerUseMode={() => void setComputerUseActive(!computerUseMode)}
+              onToggleComputerUsePause={computerUseControlledByUam ? () => void toggleComputerUsePause() : undefined}
+              onOpenComputerUseHistory={computerUseControlledByUam && (computerUseMode || computerUseHistory.some(describeComputerUseEntry)) ? () => setComputerUseHistoryOpen(true) : undefined}
               onSelectMemoryLevel={(level) => void setSessionMemoryLevel(session.id, level)}
               onToggleSmallModelMode={() => void setSessionSmallModelMode(session.id, !(session.smallModelMode ?? false))}
               goalArmed={goalArmNextMessage}

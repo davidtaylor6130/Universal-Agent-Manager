@@ -5703,6 +5703,79 @@ describe('ChatView', () => {
     host.remove()
   })
 
+  it('pauses and resumes Computer Use beside its chip and lists what the agent did', async () => {
+    const setSessionComputerUseControl = vi.fn((id: string, state: 'armed' | 'running' | 'paused' | 'stopped') => {
+      useAppStore.setState((current) => ({
+        sessions: current.sessions.map((session) => session.id === id ? { ...session, computerUse: { enabled: true, state, history: session.computerUse?.history ?? [] } } : session),
+      }))
+      return Promise.resolve({ ok: true as const })
+    })
+    useAppStore.setState((state) => ({
+      setSessionComputerUseControl,
+      sessions: state.sessions.map((session) => ({
+        ...session, computerUseEnabled: true, computerUseEffectiveBackend: 'uam' as const, computerUseTargetId: '42',
+        computerUse: { enabled: true, state: 'running' as const, history: [
+          { time: '2026-01-02T10:00:00Z', action: 'server', status: 'started', detail: 'Computer-use MCP server started.' },
+          { time: '2026-01-02T10:00:01Z', action: 'approval', status: 'allowed', detail: 'Notes' },
+          { time: '2026-01-02T10:00:02Z', action: 'type', status: 'completed', detail: 'Typed text (content redacted).' },
+          { time: '2026-01-02T10:00:03Z', action: 'grant', status: 'revoked', detail: 'The approved window closed or now belongs to another application.' },
+        ] },
+      })),
+    }))
+    const Chat = () => <ChatView session={useAppStore((state) => state.sessions[0])} />
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    act(() => root.render(<Chat />))
+    const button = (label: string) => host.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)
+
+    await act(async () => { button('Pause computer use')!.click(); await Promise.resolve() })
+    expect(setSessionComputerUseControl).toHaveBeenLastCalledWith('chat-1', 'paused')
+    expect(host.querySelector('[data-mode-chip="Computer use: paused"]')?.textContent).toContain('Computer paused')
+    expect(button('Pause computer use')).toBeNull()
+
+    setSessionComputerUseControl.mockResolvedValueOnce({ ok: false, error: 'Computer Use has already ended for this chat.' } as never)
+    await act(async () => { button('Resume computer use')!.click(); await Promise.resolve() })
+    expect(appFailures.at(-1)).toMatchObject({ message: 'Computer use could not be resumed.', detail: 'Computer Use has already ended for this chat.' })
+    await act(async () => { button('Resume computer use')!.click(); await Promise.resolve() })
+    expect(setSessionComputerUseControl).toHaveBeenLastCalledWith('chat-1', 'running')
+    expect(button('Pause computer use')).toBeTruthy()
+
+    act(() => button('Computer use history')!.click())
+    const rows = () => Array.from(document.body.querySelectorAll('ol[aria-label="Actions"] li')).map((row) => row.textContent)
+    expect(rows()).toHaveLength(3)
+    expect(rows()[0]).toContain('Control endedThe approved window closed or now belongs to another application.')
+    expect(rows()[1]).toContain('Type textDone')
+    expect(rows()[2]).toContain('Allowed Notes')
+    act(() => document.body.querySelector<HTMLButtonElement>('button[aria-label="Close Computer use history"]')!.click())
+
+    // The chip and its buttons go when control ends, so the history stays in the composer options.
+    act(() => useAppStore.setState((state) => ({ sessions: state.sessions.map((session) => ({ ...session, computerUseEnabled: false, computerUse: { ...session.computerUse!, enabled: false, state: 'stopped' as const } })) })))
+    expect(button('Pause computer use')).toBeNull()
+    openComposerOptions(host)
+    const option = Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')).find((item) => item.textContent === 'Computer use history')!
+    act(() => option.click())
+    expect(rows()).toHaveLength(3)
+
+    act(() => root.unmount())
+    host.remove()
+  })
+
+  it('leaves pausing to the provider when its own Computer Use is active', () => {
+    useAppStore.setState((state) => ({
+      sessions: state.sessions.map((session) => ({ ...session, computerUseEnabled: true, computerUseEffectiveBackend: 'provider' as const })),
+    }))
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
+    expect(host.querySelector('[data-mode-chip^="Computer use"]')).toBeTruthy()
+    expect(host.querySelector('button[aria-label="Pause computer use"]')).toBeNull()
+    expect(host.querySelector('button[aria-label="Computer use history"]')).toBeNull()
+    act(() => root.unmount())
+    host.remove()
+  })
+
   it('always offers /skills and exposes only favorite collision-safe skill commands', async () => {
     const attachMarkdownStoreEntry = vi.fn()
     useAppStore.setState({

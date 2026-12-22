@@ -192,7 +192,7 @@ def ended_control_names_its_real_reason(companion: Companion) -> None:
     ok, _, frame = companion.call("computer_observe", target="Notes")
     check(ok and companion.control()["state"] == "running", "an allowed window must be observed")
     companion.set_desktop("window", False)
-    closed = "The approved target closed or changed ownership."
+    closed = "The approved window closed or now belongs to another application."
     ok, text, _ = companion.call("computer_observe")
     check(not ok and says_who_ended_it(text, closed), "a closed window must say why control ended and how it continues: " + text)
     check(companion.control() == {"state": "stopped", "reason": closed}, "the reason must be saved beside the stopped state")
@@ -221,6 +221,39 @@ def ended_control_names_its_real_reason(companion: Companion) -> None:
     companion.set_desktop("disabled", False)
 
 
+def pausing_waits_for_the_user(companion: Companion) -> None:
+    _, _, frame = companion.call("computer_observe", target="Notes")
+    companion.write_control({**companion.control(), "state": "paused"})
+    ok, text, _ = companion.call("computer_action", action="click", x=5, y=5, frameId=frame)
+    check(not ok and "paused" in text and "Call computer_observe" in text and companion.log() == [], "a paused action must send no input and say how to wait: " + text)
+    companion.send("computer_observe", {})
+    time.sleep(0.6)
+    companion.write_control({**companion.control(), "state": "running"})
+    ok, text, resumed = companion.read()
+    check(ok and resumed != frame, "observing must wait and continue with a new frame once resumed: " + text)
+    ok, text, _ = companion.call("computer_action", action="click", x=5, y=5, frameId=resumed)
+    check(ok and companion.log() == ["execute click"], "a resumed task must act again: " + text)
+
+    # Before any window is selected, and ending the wait by turning Computer Use off.
+    companion.write_control({"state": "paused", "approvedApplications": ["com.example.notes"]})
+    companion.send("computer_observe", {"target": "Notes"})
+    time.sleep(0.6)
+    companion.write_control({"state": "stopped"})
+    ok, text, _ = companion.read()
+    check(not ok and says_who_ended_it(text, "Computer Use is off for this chat."), "turning it off must end the wait: " + text)
+
+
+def every_sent_action_is_listed(companion: Companion) -> None:
+    _, _, frame = companion.call("computer_observe", target="Notes")
+    companion.send("computer_action", {"action": "click", "x": 5, "y": 5, "frameId": frame})
+    while companion.log() == []:
+        time.sleep(0.005)
+    companion.write_control({**companion.control(), "state": "paused"})
+    ok, text, _ = companion.read()
+    entries = [json.loads(line) for line in (companion.session / "history.jsonl").read_text().splitlines()]
+    check([entry["action"] for entry in entries].count("click") == 1, "input sent just before a pause must be in the history: " + text)
+
+
 def cursor_leaves_the_screen(companion: Companion) -> None:
     def act() -> None:
         _, _, frame = companion.call("computer_observe", target="Notes")
@@ -244,7 +277,7 @@ def cursor_leaves_the_screen(companion: Companion) -> None:
     check(companion.log()[-1] == "hide", "the end of the task must hide the cursor")
 
 
-CHECKS = (ended_control_names_its_real_reason, cursor_leaves_the_screen)
+CHECKS = (ended_control_names_its_real_reason, pausing_waits_for_the_user, every_sent_action_is_listed, cursor_leaves_the_screen)
 
 
 def build(directory: pathlib.Path, compiler: str) -> pathlib.Path:

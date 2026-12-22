@@ -4,6 +4,14 @@ Computer use lets the selected provider observe and act on an explicitly granted
 
 The agent names the application it needs. UAM matches that name against applications first, by their own name or identity, and controls only windows that application owns; when no application matches, windows whose title mentions the name are only offered as choices with their application's name, so another application never stands in for the one the user asked for. When the application has several open windows, the agent is given the same kind of exact choices. On macOS UAM opens an installed application that has no window. On Windows it cannot open applications yet, so the agent is told to ask the user to open it.
 
+## Pausing, resuming and the action history
+
+While Computer Use is on through UAM's own controller, the composer shows a Pause button beside the Computer Use chip. Pausing takes effect before the agent's next action; input already sent cannot be taken back. The chip then says that Computer Use is paused and the button becomes Resume. A paused chat keeps its window and the applications the user allowed, and can also be paused before the agent has chosen a window. The agent is told to wait: its next look at the window waits up to 45 seconds for the user, then it may ask again, and it needs a fresh view before acting. An open question about an application closes on a pause and is asked again after resuming. Pause and Resume never turn Computer Use on; if control has already ended, UAM says so.
+
+Computer use history, beside the Pause button, lists what the agent did in that chat, newest first: each look, click, scroll, key press and wait with its time and result, which applications were asked about, allowed or denied, and when and why control ended. Typed text and pressed keys are not shown. UAM shows the latest 50 entries. After Computer Use ends the history stays available from the composer's options.
+
+A provider's own controller has its own pause and history, so UAM shows neither for it. Pausing and resuming are only available on the computer, not on the [phone](phone-access.md).
+
 ## Scrolling and keys
 
 The agent gives the same instructions on macOS and Windows. A positive vertical scroll moves down the content and a positive horizontal scroll moves right, in pixels; Windows turns them into whole wheel steps of about 100 pixels, at least one. The agent is given the list of keys it can press on that computer. On Windows, Shift is added for a symbol that needs it, and the arrow, Home, End, Page Up, Page Down and Delete keys are the real ones, not the number pad's.

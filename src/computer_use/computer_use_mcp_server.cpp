@@ -429,7 +429,7 @@ namespace uam::computer_use
 			std::string BlockedMessage(const std::string& state) const
 			{
 				if (state == "paused")
-					return "The user paused Computer Use. No input was applied. Wait for them to resume it.";
+					return "The user paused Computer Use. No input was applied. Call computer_observe, which waits until they resume it; do not use another tool on the desktop meanwhile.";
 				if (state == "armed" || state == "running")
 					return "Computer Use is on, but no application is selected. Call computer_observe with target naming the application requested by the user.";
 				AppSettings settings;
@@ -677,8 +677,8 @@ namespace uam::computer_use
 				while (std::chrono::steady_clock::now() < deadline)
 				{
 					std::this_thread::sleep_for(std::chrono::milliseconds(250));
-					if (ControlState() != initial_state)
-						return finish("cancelled", "Computer use was paused or stopped while waiting for the user. No access was granted.");
+					if (const std::string state = ControlState(); state != initial_state)
+						return finish("cancelled", BlockedMessage(state));
 					nlohmann::json task;
 					if (ReadTask(task) || JsonString(task, "id") != task_id)
 						return finish("cancelled", "Your task changed while waiting for the user. Observe again.");
@@ -903,10 +903,10 @@ namespace uam::computer_use
 						Record("capture", "failed", capture_error);
 						return capture_error + " Observe again before retrying.";
 					}
-					return RevokeGrant("The approved target closed or changed ownership.");
+					return RevokeGrant("The approved window closed or now belongs to another application.");
 				}
 				if (m_targetKind == "window" && target->process_id != m_targetProcessId)
-					return RevokeGrant("The approved target closed or changed ownership.");
+					return RevokeGrant("The approved window closed or now belongs to another application.");
 				if (const auto policy_error = ValidateTargetPolicy(*target))
 					return RevokeGrant(*policy_error);
 
@@ -925,15 +925,32 @@ namespace uam::computer_use
 				return ToolError("Unknown tool: " + name);
 			}
 
+			/// <summary>Waits for the user to resume, as long as one tool call may take, and returns the state it ended with. The window
+			/// can change meanwhile, so the frame from before the pause is dropped.</summary>
+			std::string WaitWhilePaused()
+			{
+				std::string state = ControlState();
+				if (state != "paused") return state;
+				m_lastCapture = {};
+				m_lastElementText.clear();
+				++m_frameSerial;
+				const auto deadline = std::chrono::steady_clock::now() + kApplicationAnswerWait;
+				while (state == "paused" && std::chrono::steady_clock::now() < deadline)
+				{
+					std::this_thread::sleep_for(std::chrono::milliseconds(250));
+					state = ControlState();
+				}
+				return state;
+			}
+
 			nlohmann::json Observe(const nlohmann::json& arguments)
 			{
 				if (const auto full = arguments.find("full"); full != arguments.end() && !full->is_boolean())
 					return ToolError("full must be a boolean.");
 				if (const auto target = arguments.find("target"); target != arguments.end() && !target->is_string())
 					return ToolError("target must be a string naming the intended application or window.");
-				const std::string initial_control = ControlState();
-				if (initial_control == "paused")
-					return ToolError(BlockedMessage(initial_control));
+				if (WaitWhilePaused() == "paused")
+					return ToolError("The user paused Computer Use and has not resumed it yet. Call computer_observe again to keep waiting. If it stays paused after a few calls, finish and tell the user what is left to do.");
 				std::string target_query = JsonString(arguments, "target");
 				if (target_query.empty() && m_targetId != 0 && !m_lastCapture.ok)
 					target_query = m_targetKind + " " + std::to_string(m_targetId);
@@ -954,7 +971,7 @@ namespace uam::computer_use
 				const std::vector<Target> targets = ListTargets();
 				const auto target = std::ranges::find_if(targets, [this](const Target& candidate) { return candidate.kind == m_targetKind && candidate.id == m_targetId && (m_targetKind == "screen" || candidate.process_id == m_targetProcessId); });
 				if (target == targets.end())
-					return ToolError(RevokeGrant("The approved target closed or changed ownership."));
+					return ToolError(RevokeGrant("The approved window closed or now belongs to another application."));
 				m_targetTitle = target->title;
 				if (ControlState() != "running")
 					return ToolError("Computer use was paused or stopped before observation.");
@@ -1013,7 +1030,7 @@ namespace uam::computer_use
 					return std::nullopt;
 				}
 				m_lastCapture = {};
-				return RevokeGrant("The approved target closed or changed ownership.");
+				return RevokeGrant("The approved window closed or now belongs to another application.");
 			}
 
 			std::optional<std::string> ValidateAction(const Action& action, const nlohmann::json& arguments) const
@@ -1199,6 +1216,7 @@ namespace uam::computer_use
 					}
 					input_applied = true;
 					++m_frameSerial;
+					Record(action.kind, "completed", action.kind == "type" ? "Typed text (content redacted)." : action.kind);
 					if (!WaitInterruptibly(120))
 					{
 						m_lastCapture = {};
@@ -1206,7 +1224,6 @@ namespace uam::computer_use
 					}
 				}
 
-				Record(action.kind, "completed", action.kind == "type" ? "Typed text (content redacted)." : action.kind);
 				if (ControlState() != "running")
 				{
 					if (!input_applied)
@@ -1353,7 +1370,7 @@ namespace uam::computer_use
 	nlohmann::json ToolDefinitionsForTests()
 	{
 		return nlohmann::json::array({
-			Tool("computer_observe", "Select or observe a target", "Name the intended application or window in target. Select the installed application named by the user; whole-display fallback is blocked. " + kClosedApplicationGuidance + " The user is asked in UAM to allow each app the first time. A different app requires a new user message naming it. Once the app is allowed, this selects the target and returns a bounded PNG screenshot and compact accessibility map. Later observations need no target. Unchanged state omits repeated content unless full is true.", ObserveSchema(), true),
+			Tool("computer_observe", "Select or observe a target", "Name the intended application or window in target. Select the installed application named by the user; whole-display fallback is blocked. " + kClosedApplicationGuidance + " The user is asked in UAM to allow each app the first time. A different app requires a new user message naming it. Once the app is allowed, this selects the target and returns a bounded PNG screenshot and compact accessibility map. Later observations need no target. Unchanged state omits repeated content unless full is true. While the user has paused Computer Use, the call waits for them to resume it.", ObserveSchema(), true),
 		    Tool("computer_action", "Act in approved target", "Execute exactly one bounded move, click, drag, scroll, type, hotkey, or wait action in the approved target without repeated UAM confirmations. Input actions show a visible virtual cursor when applicable. Wait invalidates the frame and returns no observation; call computer_observe afterward. Use the latest frameId, prefer elementId when available, and never batch or parallelise computer-use calls. Pause and stop always take precedence.", ActionSchema(), false),
 		});
 	}

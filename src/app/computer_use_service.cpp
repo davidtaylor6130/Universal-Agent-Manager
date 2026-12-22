@@ -402,7 +402,8 @@ namespace uam
 			    current->second.source_signature == source_signature) continue;
 			ComputerUseRuntimeState next = ReadState(app, chat);
 			next.source_signature = source_signature;
-			const bool enabled = next.state == "armed" || (next.state != "stopped" && !next.target_id.empty());
+			// Control can be paused before the agent has selected a window; only running needs one.
+			const bool enabled = next.state == "armed" || next.state == "paused" || (next.state == "running" && !next.target_id.empty());
 			const bool target_approved = next.state != "stopped" && !next.target_id.empty();
 			if (chat.computer_use_enabled != enabled ||
 			    chat.computer_use_target_kind != (target_approved ? next.target_kind : "window") ||
@@ -471,6 +472,16 @@ namespace uam
 		    kMaximumControlBytes);
 		nlohmann::json control = nlohmann::json::parse(control_text, nullptr, false);
 		if (!control.is_object()) control = nlohmann::json::object();
+		if (state == "paused" || state == "running")
+		{
+			// The companion may have ended control just before this pause or resume arrived; neither turns it on again.
+			if (NormalizeState(std::string(uam::nlohmann_json::StringViewOrEmpty(control, "state")), "stopped") == "stopped")
+			{
+				if (error != nullptr) *error = "Computer Use has already ended for this chat. Turn it on again to continue.";
+				return false;
+			}
+			if (state == "running" && uam::nlohmann_json::StringViewOrEmpty(control, "targetId").empty()) state = "armed";
+		}
 		if (state == "stopped")
 			control = nlohmann::json{{"state", "stopped"}};
 		else

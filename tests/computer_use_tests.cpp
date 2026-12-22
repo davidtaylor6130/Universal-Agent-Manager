@@ -618,9 +618,31 @@ UAM_TEST(ComputerUseControlStateIsIsolatedPerChat)
 	UAM_ASSERT_EQ(app.computer_use_by_chat_id.at("second-chat").state, std::string("running"));
 	UAM_ASSERT(app.chats[1].computer_use_enabled);
 
+	UAM_ASSERT(uam::ComputerUseService::SetControlState(app, "first-chat", "running", &error));
+	UAM_ASSERT_EQ(app.computer_use_by_chat_id.at("first-chat").state, std::string("running"));
+	UAM_ASSERT_EQ(app.chats[0].computer_use_target_id, std::string("11"));
+
 	UAM_ASSERT(uam::ComputerUseService::SetControlState(app, "first-chat", "stopped", &error));
 	UAM_ASSERT(!app.chats[0].computer_use_enabled);
 	UAM_ASSERT(app.chats[1].computer_use_enabled);
+
+	// Neither button turns control on again after it ended.
+	for (const char* state : {"paused", "running"})
+	{
+		UAM_ASSERT(!uam::ComputerUseService::SetControlState(app, "first-chat", state, &error));
+		UAM_ASSERT(error.find("Turn it on again") != std::string::npos);
+		UAM_ASSERT(!app.chats[0].computer_use_enabled);
+	}
+
+	// Control can be paused before the agent has selected a window, and goes back to waiting for one.
+	UAM_ASSERT(uam::ComputerUseService::SetControlState(app, "first-chat", "armed", &error));
+	UAM_ASSERT(uam::ComputerUseService::SetControlState(app, "first-chat", "paused", &error));
+	UAM_ASSERT(app.chats[0].computer_use_enabled);
+	UAM_ASSERT_EQ(app.computer_use_by_chat_id.at("first-chat").state, std::string("paused"));
+	UAM_ASSERT(uam::ComputerUseService::SetControlState(app, "first-chat", "running", &error));
+	UAM_ASSERT(app.chats[0].computer_use_enabled);
+	UAM_ASSERT_EQ(app.computer_use_by_chat_id.at("first-chat").state, std::string("armed"));
+	UAM_ASSERT(uam::ComputerUseService::SetControlState(app, "first-chat", "stopped", &error));
 	UAM_ASSERT_EQ(app.chats[1].computer_use_target_id, std::string("22"));
 }
 
@@ -781,6 +803,9 @@ UAM_TEST(ComputerUseMcpCannotReenableStoppedControl)
 	const fs::path directory = temp.root / "computer-use" / "stopped-chat";
 	UAM_ASSERT(fs::create_directories(directory));
 	UAM_ASSERT(uam::io::WriteTextFile(directory / "control.json", R"({"state":"stopped"})" "\n"));
+	AppSettings settings;
+	settings.computer_use_globally_enabled = true;
+	UAM_ASSERT(SettingsStore::Save(AppPaths::SettingsFilePath(temp.root), settings));
 	std::istringstream input(
 	    R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"computer_observe","arguments":{"target":"anything"}}})"
 	    "\n");
@@ -796,7 +821,7 @@ UAM_TEST(ComputerUseMcpCannotReenableStoppedControl)
 	UAM_ASSERT_EQ(exit_code, 0);
 	const nlohmann::json response = nlohmann::json::parse(output.str());
 	UAM_ASSERT(response["result"].value("isError", false));
-	UAM_ASSERT(response["result"]["content"][0].value("text", "").find("stopped") != std::string::npos);
+	UAM_ASSERT(response["result"]["content"][0].value("text", "").starts_with("Computer Use is off for this chat."));
 	UAM_ASSERT_EQ(nlohmann::json::parse(ReadFile(directory / "control.json")).value("state", ""),
 	    std::string("stopped"));
 }
@@ -832,7 +857,7 @@ UAM_TEST(ComputerUseControlStateAndRedactedHistoryAreBounded)
 
 	// A reason the companion saved when it ended control belongs to that stop only.
 	UAM_ASSERT(uam::io::WriteTextFile(temp.root / "computer-use" / chat.id / "control.json",
-	    R"({"state":"stopped","reason":"The approved target closed or changed ownership."})" "\n"));
+	    R"({"state":"stopped","reason":"The approved window closed or now belongs to another application."})" "\n"));
 	UAM_ASSERT(uam::ComputerUseService::SetControlState(app, chat.id, "armed", &error));
 	UAM_ASSERT_EQ(ReadFile(temp.root / "computer-use" / chat.id / "control.json"), std::string("{\"state\":\"armed\"}\n"));
 	UAM_ASSERT(uam::ComputerUseService::SetControlState(app, chat.id, "stopped", &error));

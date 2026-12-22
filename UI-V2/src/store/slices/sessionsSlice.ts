@@ -2614,9 +2614,10 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
         if (!response.ok) return computerUseFailure(response.error)
       }
       set((state) => ({
-        sessions: state.sessions.map((candidate) => candidate.id === id ? {
+        // Control may have ended while this was sent; a resumed chat without a window goes back to waiting for one.
+        sessions: state.sessions.map((candidate) => candidate.id === id && candidate.computerUseEnabled ? {
           ...candidate,
-          computerUse: { enabled: true, state: controlState, history: candidate.computerUse?.history ?? [] },
+          computerUse: { enabled: true, state: controlState === 'running' && !candidate.computerUseTargetId ? 'armed' : controlState, history: candidate.computerUse?.history ?? [] },
         } : candidate),
       }))
       return computerUseSuccess
