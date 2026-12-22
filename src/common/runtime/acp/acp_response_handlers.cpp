@@ -470,6 +470,9 @@ void FinishAcpSessionLoad(AppState& app, AcpSessionState& session, ChatSession& 
 	session.load_replay_quiet_until_s = 0.0;
 	session.session_ready = true;
 	session.ignore_session_updates_until_ready = false;
+	// The replay is over, so text that repeats an earlier reply is now part of the new one.
+	session.assistant_replay_prefixes.clear();
+	session.load_history_replay_updates.clear();
 	session.lifecycle_state = kAcpLifecycleReady;
 	(void)ProviderRuntimeRegistry::ResolveById(session.provider_id).OnAcpReconcileModelOptions(app, session, chat);
 	StopBackgroundModelDiscovery(app, session);

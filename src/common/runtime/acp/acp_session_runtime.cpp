@@ -3138,8 +3138,14 @@ For desktop observation and input, use only the provider's built-in controller; 
 			}
 			const ChatSession* goal_owner = ChatDomainService().FindChatById(app, uam::strings::NonEmptyOrFallback(chat.goal_owner_chat_id, chat.id));
 			session.goal_command_revision = goal_owner != nullptr ? goal_owner->goal_command_revision : "";
-			RememberAssistantReplayPrefixes(session, chat, session.turn_user_message_index);
-			RememberLoadHistoryReplayUpdates(session, chat, session.turn_user_message_index);
+			// Only a conversation that is still loading can replay its history; a reply on a ready one is always new text.
+			session.assistant_replay_prefixes.clear();
+			session.load_history_replay_updates.clear();
+			if (session.ignore_session_updates_until_ready)
+			{
+				RememberAssistantReplayPrefixes(session, chat, session.turn_user_message_index);
+				RememberLoadHistoryReplayUpdates(session, chat, session.turn_user_message_index);
+			}
 			ResetAcpTurnStreamState(session);
 			session.queued_skill_spans = std::move(skill_spans);
 			session.claude_quota_delivery_id = app.claude_quota_dispatch_id;

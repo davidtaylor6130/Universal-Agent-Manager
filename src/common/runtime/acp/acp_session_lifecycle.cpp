@@ -3313,10 +3313,13 @@ bool SendSessionSetupIfReady(AppState& app, AcpSessionState& session, ChatSessio
 	session.session_setup_request_id = id;
 	session.ignore_session_updates_until_ready = method == uam::acp_methods::kSessionLoad;
 	session.load_replay_quiet_until_s = 0.0;
+	session.assistant_replay_prefixes.clear();
+	session.load_history_replay_updates.clear();
 	if (session.ignore_session_updates_until_ready)
 	{
 		const int history_end = uam::AcpSessionHasActiveTurn(session) && session.turn_first_user_message_index >= 0
 		    ? session.turn_first_user_message_index : static_cast<int>(chat.messages.size());
+		RememberAssistantReplayPrefixes(session, chat, history_end);
 		RememberLoadHistoryReplayUpdates(session, chat, history_end);
 	}
 	session.lifecycle_state = kAcpLifecycleStarting;
@@ -3374,6 +3377,8 @@ bool RetrySessionNewAfterInvalidLoad(AppState& app, AcpSessionState& session, Ch
 	session.session_setup_request_id = retry_id;
 	session.ignore_session_updates_until_ready = false;
 	session.load_replay_quiet_until_s = 0.0;
+	session.assistant_replay_prefixes.clear();
+	session.load_history_replay_updates.clear();
 	session.lifecycle_state = kAcpLifecycleStarting;
 
 	ChatSession retry_chat = chat;

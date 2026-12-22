@@ -9546,6 +9546,7 @@ UAM_TEST(CodexResumedTurnRetainsRepeatedAnswersAndDedupesCompletedItems)
 
 UAM_TEST(AcpAssistantReplayIsStrippedFromNewTurn)
 {
+	// The conversation is still loading when the message is sent, so what arrives until the load settles is history.
 	TempDir temp("uam-acp-replay-strip");
 	uam::AppState app;
 	app.data_root = temp.root;
@@ -9574,9 +9575,12 @@ UAM_TEST(AcpAssistantReplayIsStrippedFromNewTurn)
 	session->protocol_kind = "gemini-acp";
 	session->running = true;
 	session->initialized = true;
-	session->session_ready = true;
+	session->ignore_session_updates_until_ready = true;
+	session->session_setup_request_id = 2;
+	session->next_request_id = 3;
+	session->pending_request_methods[2] = uam::acp_methods::kSessionLoad;
 	session->session_id = "gemini-session-1";
-	session->lifecycle_state = "ready";
+	session->lifecycle_state = "starting";
 	uam::AcpSessionState* raw_session = session.get();
 
 #if defined(_WIN32)
@@ -9608,6 +9612,10 @@ UAM_TEST(AcpAssistantReplayIsStrippedFromNewTurn)
 	                                           .dump()));
 	UAM_ASSERT_EQ(app.chats.front().messages.size(), static_cast<std::size_t>(3));
 	UAM_ASSERT(raw_session->turn_events.empty());
+	uam::acp_detail::HandleAcpResponse(app, *raw_session, app.chats.front(), {{"jsonrpc", "2.0"}, {"id", 2}, {"result", nlohmann::json::object()}});
+	UAM_ASSERT(uam::acp_detail::SettleAcpLoadReplay(app, *raw_session, app.chats.front(), raw_session->load_replay_quiet_until_s));
+	UAM_ASSERT(raw_session->session_ready && raw_session->processing);
+	UAM_ASSERT(raw_session->assistant_replay_prefixes.empty() && raw_session->load_history_replay_updates.empty());
 
 	UAM_ASSERT(uam::ProcessAcpLineForTests(app, *raw_session, app.chats.front(),
 	                                       nlohmann::json({
@@ -9618,7 +9626,7 @@ UAM_TEST(AcpAssistantReplayIsStrippedFromNewTurn)
 	                                                               {"update",
 	                                                                {
 	                                                                    {"sessionUpdate", "agent_message_chunk"},
-	                                                                    {"content", {{"type", "text"}, {"text", previous_response + "\n\nSecond answer"}}},
+	                                                                    {"content", {{"type", "text"}, {"text", "Second answer"}}},
 	                                                                }},
 	                                                           }},
 	                                                      })
@@ -9635,7 +9643,7 @@ UAM_TEST(AcpAssistantReplayIsStrippedFromNewTurn)
 	                                                               {"update",
 	                                                                {
 	                                                                    {"sessionUpdate", "agent_message_chunk"},
-	                                                                    {"content", {{"type", "text"}, {"text", previous_response + "\n\nSecond answer with suffix"}}},
+	                                                                    {"content", {{"type", "text"}, {"text", "Second answer with suffix"}}},
 	                                                                }},
 	                                                           }},
 	                                                      })
@@ -9646,6 +9654,62 @@ UAM_TEST(AcpAssistantReplayIsStrippedFromNewTurn)
 
 	PlatformServicesFactory::Instance().process_service.StopStdioProcess(*raw_session, true);
 	PlatformServicesFactory::Instance().process_service.CloseStdioProcessHandles(*raw_session);
+}
+
+UAM_TEST(AcpReplyThatRepeatsAnEarlierReplyKeepsAllItsText)
+{
+	const std::string earlier = "The build passed on macOS, Windows and Linux with no warnings.";
+	const auto chunk = [](const std::string& text)
+	{
+		return nlohmann::json({{"jsonrpc", "2.0"}, {"method", "session/update"},
+		    {"params", {{"update", {{"sessionUpdate", "agent_message_chunk"}, {"content", {{"type", "text"}, {"text", text}}}}}}}}).dump();
+	};
+	// A process that never loaded history, and one whose load has settled, both send only new text.
+	for (const bool loaded : {false, true})
+	{
+		TempDir temp("uam-acp-repeated-reply");
+		uam::AppState app;
+		app.data_root = temp.root;
+		app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+		ChatSession chat;
+		chat.id = "repeated-reply";
+		chat.provider_id = "gemini-cli";
+		chat.workspace_directory = temp.root.string();
+		chat.messages = {{.role = MessageRole::User, .content = "Status?"}, {.role = MessageRole::Assistant, .content = earlier}};
+		app.chats.push_back(std::move(chat));
+		std::unique_ptr<uam::AcpSessionState> owned = std::make_unique<uam::AcpSessionState>();
+		uam::AcpSessionState& session = *owned;
+		session.chat_id = "repeated-reply";
+		session.provider_id = "gemini-cli";
+		session.protocol_kind = "gemini-acp";
+		session.running = session.initialized = true;
+		session.session_ready = !loaded;
+		session.session_id = "gemini-session-1";
+		session.lifecycle_state = "ready";
+		if (loaded)
+		{
+			session.ignore_session_updates_until_ready = true;
+			session.session_setup_request_id = 2;
+			session.next_request_id = 3;
+			session.pending_request_methods[2] = uam::acp_methods::kSessionLoad;
+		}
+		std::string error;
+		IPlatformProcessService& process = PlatformServicesFactory::Instance().process_service;
+		UAM_ASSERT(process.StartStdioProcess(session, temp.root, StdioCatArgv(), &error));
+		app.acp_sessions.push_back(std::move(owned));
+		if (loaded)
+		{
+			uam::acp_detail::RememberAssistantReplayPrefixes(session, app.chats.front(), 2);
+			uam::acp_detail::RememberLoadHistoryReplayUpdates(session, app.chats.front(), 2);
+			uam::acp_detail::HandleAcpResponse(app, session, app.chats.front(), {{"jsonrpc", "2.0"}, {"id", 2}, {"result", nlohmann::json::object()}});
+			UAM_ASSERT(uam::acp_detail::SettleAcpLoadReplay(app, session, app.chats.front(), session.load_replay_quiet_until_s));
+		}
+		UAM_ASSERT(uam::SendAcpPrompt(app, "repeated-reply", "Status now?", {}, {}, false, &error));
+		UAM_ASSERT(uam::ProcessAcpLineForTests(app, session, app.chats.front(), chunk(earlier + " Nothing changed.")));
+		UAM_ASSERT_EQ(app.chats.front().messages.size(), static_cast<std::size_t>(4));
+		UAM_ASSERT_EQ(app.chats.front().messages.back().content, earlier + " Nothing changed.");
+		(void)uam::StopAcpSession(app, "repeated-reply");
+	}
 }
 
 UAM_TEST(AcpLoadHistoryReplaySuppressesShortAssistantResponse)
@@ -9737,8 +9801,7 @@ UAM_TEST(AcpNewShortAssistantReplyIsNotMistakenForOutOfOrderReplay)
 	app.acp_sessions.push_back(std::move(session));
 	UAM_ASSERT(uam::SendAcpPrompt(app, "chat-1", "Second prompt", {}, {}, false, &error));
 	UAM_ASSERT_EQ(raw_session->turn_user_message_index, 2);
-	UAM_ASSERT_EQ(raw_session->assistant_replay_prefixes.size(), static_cast<std::size_t>(1));
-	UAM_ASSERT_EQ(raw_session->load_history_replay_updates.size(), static_cast<std::size_t>(2));
+	UAM_ASSERT(raw_session->assistant_replay_prefixes.empty() && raw_session->load_history_replay_updates.empty());
 
 	UAM_ASSERT(uam::ProcessAcpLineForTests(app, *raw_session, app.chats.front(), R"({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"OK"}}}})"));
 	UAM_ASSERT_EQ(app.chats.front().messages.size(), static_cast<std::size_t>(4));
@@ -15780,6 +15843,57 @@ UAM_TEST(CodexNativeSteerKeepsTurnAndTranscriptOrder)
 	}
 }
 
+UAM_TEST(NativeSteerWaitsUntilTheTurnsOwnMessageIsWritten)
+{
+	for (const std::string provider : {"claude-cli", "copilot-cli"})
+	{
+		for (const bool queued : {false, true})
+		{
+			TempDir temp("uam-steer-before-prompt");
+			uam::AppState app;
+			app.data_root = temp.root;
+			app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+			ChatSession chat;
+			chat.id = "steer-before-prompt";
+			chat.provider_id = provider;
+			chat.workspace_directory = temp.root.string();
+			chat.native_session_id = "0c5c1d2e-3f40-4a51-8b62-333333333333";
+			chat.messages.push_back({.role = MessageRole::User, .content = "Main message.", .acp_prompt_not_sent = true});
+			app.chats.push_back(std::move(chat));
+			std::unique_ptr<uam::AcpSessionState> owned = std::make_unique<uam::AcpSessionState>();
+			uam::AcpSessionState& session = *owned;
+			session.chat_id = app.chats.front().id;
+			session.provider_id = provider;
+			session.process_execution_host_id = "local";
+			session.running = session.initialized = session.session_ready = session.processing = true;
+			session.lifecycle_state = "processing";
+			session.session_id = app.chats.front().native_session_id;
+			session.turn_serial = 3;
+			session.turn_first_user_message_index = session.turn_user_message_index = 0;
+			session.queued_prompt = "Main message.";
+			if (queued)
+			{
+				session.queued_user_prompts.push_back({.text = "Steer this.", .id = "queued-steer"});
+				app.chats.front().acp_queued_prompts.assign(session.queued_user_prompts.begin(), session.queued_user_prompts.end());
+			}
+			std::string error;
+			IPlatformProcessService& process = PlatformServicesFactory::Instance().process_service;
+			UAM_ASSERT(process.StartStdioProcess(session, temp.root, StdioCatArgv(), &error));
+			session.last_process_id = uam::acp_detail::AcpProcessHandleLabel(session);
+			app.acp_sessions.push_back(std::move(owned));
+
+			UAM_ASSERT(!(queued ? uam::SteerQueuedAcpPrompt(app, session.chat_id, 0, &error)
+			                    : uam::SteerAcpPrompt(app, session.chat_id, "Steer this.", {}, {}, false, &error)));
+			UAM_ASSERT_EQ(error, std::string("Wait for the provider to start the turn before steering."));
+			UAM_ASSERT(session.pending_steer_requests.empty() && session.pending_request_methods.empty());
+			UAM_ASSERT_EQ(session.queued_prompt, std::string("Main message."));
+			UAM_ASSERT_EQ(session.queued_user_prompts.size(), static_cast<std::size_t>(queued ? 1 : 0));
+			UAM_ASSERT_EQ(app.chats.front().messages.size(), static_cast<std::size_t>(1));
+			(void)uam::StopAcpSession(app, session.chat_id);
+		}
+	}
+}
+
 UAM_TEST(ClaudeNativeSteerDoesNotInterruptTurn)
 {
 	TempDir temp("uam-claude-native-steer");
@@ -15843,57 +15957,6 @@ UAM_TEST(ClaudeNativeSteerDoesNotInterruptTurn)
 	const nlohmann::json sent = nlohmann::json::parse(first_line);
 	UAM_ASSERT_EQ(sent.at("type").get<std::string>(), std::string("user"));
 	UAM_ASSERT_EQ(sent.at("priority").get<std::string>(), std::string("next"));
-UAM_TEST(NativeSteerWaitsUntilTheTurnsOwnMessageIsWritten)
-{
-	for (const std::string provider : {"claude-cli", "copilot-cli"})
-	{
-		for (const bool queued : {false, true})
-		{
-			TempDir temp("uam-steer-before-prompt");
-			uam::AppState app;
-			app.data_root = temp.root;
-			app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
-			ChatSession chat;
-			chat.id = "steer-before-prompt";
-			chat.provider_id = provider;
-			chat.workspace_directory = temp.root.string();
-			chat.native_session_id = "0c5c1d2e-3f40-4a51-8b62-333333333333";
-			chat.messages.push_back({.role = MessageRole::User, .content = "Main message.", .acp_prompt_not_sent = true});
-			app.chats.push_back(std::move(chat));
-			std::unique_ptr<uam::AcpSessionState> owned = std::make_unique<uam::AcpSessionState>();
-			uam::AcpSessionState& session = *owned;
-			session.chat_id = app.chats.front().id;
-			session.provider_id = provider;
-			session.process_execution_host_id = "local";
-			session.running = session.initialized = session.session_ready = session.processing = true;
-			session.lifecycle_state = "processing";
-			session.session_id = app.chats.front().native_session_id;
-			session.turn_serial = 3;
-			session.turn_first_user_message_index = session.turn_user_message_index = 0;
-			session.queued_prompt = "Main message.";
-			if (queued)
-			{
-				session.queued_user_prompts.push_back({.text = "Steer this.", .id = "queued-steer"});
-				app.chats.front().acp_queued_prompts.assign(session.queued_user_prompts.begin(), session.queued_user_prompts.end());
-			}
-			std::string error;
-			IPlatformProcessService& process = PlatformServicesFactory::Instance().process_service;
-			UAM_ASSERT(process.StartStdioProcess(session, temp.root, StdioCatArgv(), &error));
-			session.last_process_id = uam::acp_detail::AcpProcessHandleLabel(session);
-			app.acp_sessions.push_back(std::move(owned));
-
-			UAM_ASSERT(!(queued ? uam::SteerQueuedAcpPrompt(app, session.chat_id, 0, &error)
-			                    : uam::SteerAcpPrompt(app, session.chat_id, "Steer this.", {}, {}, false, &error)));
-			UAM_ASSERT_EQ(error, std::string("Wait for the provider to start the turn before steering."));
-			UAM_ASSERT(session.pending_steer_requests.empty() && session.pending_request_methods.empty());
-			UAM_ASSERT_EQ(session.queued_prompt, std::string("Main message."));
-			UAM_ASSERT_EQ(session.queued_user_prompts.size(), static_cast<std::size_t>(queued ? 1 : 0));
-			UAM_ASSERT_EQ(app.chats.front().messages.size(), static_cast<std::size_t>(1));
-			(void)uam::StopAcpSession(app, session.chat_id);
-		}
-	}
-}
-
 	UAM_ASSERT(sent.at("message").dump().find("Fold this in.") != std::string::npos);
 	(void)uam::StopAcpSession(app, session.chat_id);
 }
