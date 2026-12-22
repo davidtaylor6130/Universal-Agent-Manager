@@ -3110,6 +3110,25 @@ namespace
 	}
 }
 
+UAM_TEST(AcpGoalReviewWithoutAConversationBlocksInsteadOfWaitingForARepair)
+{
+	TempDir temp("uam-review-no-conversation-repair");
+	GoalReviewBudgetFixture fixture(temp.root);
+	auto& session = fixture.Session();
+	session.running = true;
+	session.processing = false;
+	session.prompt_request_id = 0;
+	session.pending_request_methods.clear();
+	session.session_id.clear();
+	session.goal_internal_session = true;
+	fixture.ReviewChat().messages.push_back(Message{MessageRole::Assistant, "Not a decision."});
+	session.turn_assistant_message_index = static_cast<int>(fixture.ReviewChat().messages.size()) - 1;
+	UAM_ASSERT(uam::acp_detail::HandleGoalReviewCompletion(fixture.app, session, fixture.ReviewChat(), nullptr));
+	UAM_ASSERT(session.queued_prompt.empty());
+	UAM_ASSERT(!session.goal_review_scheduled);
+	UAM_ASSERT(fixture.ReviewedGoal().status == GoalStatus::Blocked);
+}
+
 UAM_TEST(AcpGoalReviewUndeliveredStartupRetryStartsANewUsageReceipt)
 {
 	TempDir temp("uam-review-startup-retry-usage");

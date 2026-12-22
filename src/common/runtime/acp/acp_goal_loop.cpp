@@ -537,7 +537,9 @@ bool HandleGoalReviewCompletion(AppState& app, AcpSessionState& session, ChatSes
 	if (!verdict.has_value())
 	{
 		Goal* active_goal = GoalService::FindActiveGoal(app, owner_chat_id);
-		if (review_repair_attempts == 0 && active_goal != nullptr && active_goal->id == goal_id)
+		// A review picked up again after a restart has no saved conversation to repair in, and most providers cannot be sent a prompt without one.
+		const bool can_repair = !session.goal_internal_session || !session.session_id.empty() || ProviderRuntimeRegistry::ResolveById(session.provider_id).OnAcpCanSendPromptWithoutSessionId();
+		if (can_repair && review_repair_attempts == 0 && active_goal != nullptr && active_goal->id == goal_id)
 		{
 			if (!iteration_review)
 			{
@@ -575,7 +577,7 @@ bool HandleGoalReviewCompletion(AppState& app, AcpSessionState& session, ChatSes
 			ClearGoalReviewState(session);
 		}
 
-		const DecisionResult fallback = DecisionService::Fallback(review_request, "blocked", "Goal reviewer did not return a usable review after one repair attempt.", review_run);
+		const DecisionResult fallback = DecisionService::Fallback(review_request, "blocked", can_repair || review_repair_attempts > 0 ? "Goal reviewer did not return a usable review after one repair attempt." : "Goal reviewer did not return a usable review, and its reconnected session cannot be asked again.", review_run);
 		if (Goal* goal = GoalService::FindGoalById(app, owner_chat_id, goal_id); goal != nullptr)
 		{
 			goal->last_diagnostic = "goal_blocked_invalid_review";

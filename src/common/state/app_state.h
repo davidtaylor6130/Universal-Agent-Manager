@@ -468,6 +468,7 @@ namespace uam
 		std::string execution_command;
 		// Captured from the chat when the request arrives: where admitted reads and automatic edits may reach.
 		command_safety::ReadScope read_scope;
+		bool content_search = false; // The tool looks for text in files, so its pattern is not a place.
 		// Transient: an ask rule (or an unresolvable program name) keeps this request for the user, so neither
 		// automatic approval nor AI review may answer it.
 		bool command_rule_hold = false;
