@@ -186,6 +186,8 @@ namespace uam
 		std::function<bool(const SvnGitPublishStep&)> approve;
 		/// The commit to publish up to (a commit id or a ref in the mirror); empty: `refs/heads/<branch>`.
 		std::string source;
+		/// When set, a chat's repository: its branch is first brought into the mirror as `source`, under the mirror's lock.
+		std::filesystem::path source_repository;
 		/// The approved identity: when set, the commits Publish would write must be exactly these, in order, onto exactly this
 		/// SVN path, checked in the mirror under its lock before anything is written; otherwise `changed` is set.
 		std::optional<std::vector<std::string>> expected_commits;

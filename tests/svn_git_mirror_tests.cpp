@@ -1629,6 +1629,44 @@ namespace
 		std::cout << "PASS: ChatStaysOnItsSvnPathAfterTheCheckoutIsSwitched\n";
 	}
 
+	void PublishShowsEachCommitExactlyAsItWillBePublished()
+	{
+		Fixture f;
+		const MirrorChat chat = MakeMirrorChat(f, "chat", "agents/shown");
+		ChatCommit(f, chat.worktree, {{"first.txt", "first\n"}}, "First");
+		const std::string first = Trimmed(f.Git({"rev-parse", "HEAD"}, chat.worktree));
+		ChatCommit(f, chat.worktree, {{"second.txt", "second\n"}, {"src/main.c", "int main() { return 2; }\n"}}, "Second");
+		const std::string second = Trimmed(f.Git({"rev-parse", "HEAD"}, chat.worktree));
+		const auto exact = [&](const std::string& what)
+		{
+			const auto state = uam::ReadSvnGitMirrorChatState(f.Scope(), chat.repository, chat.branch, f.runner);
+			Check(state.ok && state.commits.size() == 2 && state.commits[0].commit == first && state.commits[0].subject == "First" && state.commits[0].files == std::vector<std::string>{"first.txt"} &&
+			          state.commits[1].commit == second && state.commits[1].subject == "Second" && state.commits[1].files == std::vector<std::string>{"second.txt", "src/main.c"}, what + ": " + state.error);
+		};
+		exact("both commits with their own files");
+		// Each commit is shown exactly as it will be published.
+		const std::string other = Trimmed(f.Git({"commit-tree", first + "^{tree}", "-p", first, "-m", "Other text"}, chat.repository));
+		f.Git({"replace", second, other}, chat.repository);
+		exact("shown as published, first");
+		const std::string mirror_git = Trimmed(f.Git({"config", "--get", "remote.svn.url"}, chat.repository));
+		f.Git({"--git-dir=" + mirror_git, "fetch", "-q", chat.repository.string(), "+refs/replace/*:refs/replace/*"});
+		exact("shown as published, second");
+		WriteAll(fs::path(mirror_git) / "info" / "grafts", second + " " + Trimmed(f.Git({"rev-parse", first + "^"}, chat.repository)) + "\n");
+		exact("shown as published, third");
+		uam::SvnGitPublishRequest request;
+		request.approval = {uam::SvnGitMirrorRequester::Person};
+		const auto published = uam::PublishSvnGitMirrorChat(f.Scope(), chat.repository, "chat-shown", chat.branch, {first, second}, "trunk", request, f.runner);
+		Check(published.ok && published.published.size() == 2 && Trimmed(SvnMessage(f, 4)) == "Second" && f.Svn({"cat", "--", f.url + "/trunk/second.txt@4"}) == "second\n", "and exactly that is published: " + published.error);
+		// The list is exactly what will be published, or none is shown.
+		ChatCommit(f, chat.worktree, {{"third.txt", "third\n"}}, "Third");
+		const std::string third = Trimmed(f.Git({"rev-parse", "HEAD"}, chat.worktree));
+		ChatCommit(f, chat.worktree, {{"fourth.txt", "fourth\n"}}, "Fourth");
+		WriteAll(chat.repository / ".git" / "info" / "grafts", Trimmed(f.Git({"rev-parse", "HEAD"}, chat.worktree)) + " " + second + "\n");
+		const auto state = uam::ReadSvnGitMirrorChatState(f.Scope(), chat.repository, chat.branch, f.runner);
+		Check(!state.ok || (state.commits.size() == 2 && state.commits[0].commit == third), "the whole list or none: " + state.error);
+		std::cout << "PASS: PublishShowsEachCommitExactlyAsItWillBePublished\n";
+	}
+
 	void PublishPublishesOnlyTheShownListOntoTheShownPath()
 	{
 		Fixture f;
@@ -1775,6 +1813,7 @@ int main(int argc, char** argv)
 		    {"MirrorChatWorksInItsOwnCloneAndPublishesWhatWasShown", MirrorChatWorksInItsOwnCloneAndPublishesWhatWasShown},
 		    {"AgentPublishCardListsEveryCommitAndPublishesOnlyThatList", AgentPublishCardListsEveryCommitAndPublishesOnlyThatList},
 		    {"ChatStaysOnItsSvnPathAfterTheCheckoutIsSwitched", ChatStaysOnItsSvnPathAfterTheCheckoutIsSwitched},
+		    {"PublishShowsEachCommitExactlyAsItWillBePublished", PublishShowsEachCommitExactlyAsItWillBePublished},
 		    {"PublishPublishesOnlyTheShownListOntoTheShownPath", PublishPublishesOnlyTheShownListOntoTheShownPath},
 		    {"AgentCardRefusesWhatItCannotShowAndCapsLongNames", AgentCardRefusesWhatItCannotShowAndCapsLongNames},
 		    {"MirrorChatFromANewerCheckoutMustRebaseFirst", MirrorChatFromANewerCheckoutMustRebaseFirst},

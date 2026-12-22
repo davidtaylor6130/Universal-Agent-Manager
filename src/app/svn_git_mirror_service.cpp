@@ -716,13 +716,19 @@ namespace uam
 				return checkout;
 			}
 
-			/// Binds the mirror for the checkout's repository, creating the bare repository on first use. The settings that
-			/// keep Git from rewriting content are applied every time, in case something changed them.
-			void Bind(const Checkout& checkout)
+			/// Points at the mirror of the checkout's repository without changing anything in it, for reads.
+			void Locate(const Checkout& checkout)
 			{
 				m_checkout = checkout;
 				m_home = SvnGitMirrorDirectory(m_scope.data_root, checkout.root_url, checkout.uuid);
 				m_git_dir = m_home / "mirror.git";
+			}
+
+			/// Binds the mirror for the checkout's repository, creating the bare repository on first use. The settings that
+			/// keep Git from rewriting content are applied every time, in case something changed them.
+			void Bind(const Checkout& checkout)
+			{
+				Locate(checkout);
 				RemoveStaleGitLocks(m_home);
 				std::error_code error;
 				if (!fs::exists(m_git_dir / "HEAD", error))
@@ -806,10 +812,12 @@ namespace uam
 				throw MirrorError{"SVN refused a step the mirror needs; the diagnostic log has the reason.", Detail("svn", args.front(), output)};
 			}
 
+			/// Every commit is read exactly as it will be published (`HEAD/none` is a path that cannot exist).
 			bool Git(const fs::path& directory, std::vector<std::string> args, std::string& output, std::vector<std::pair<std::string, std::string>> environment = {})
 			{
-				std::vector<std::string> argv{"--literal-pathspecs"};
+				std::vector<std::string> argv{"--literal-pathspecs", "--no-replace-objects"};
 				argv.insert(argv.end(), args.begin(), args.end());
+				environment.emplace_back("GIT_GRAFT_FILE", PathArgument(m_git_dir / "HEAD" / "none"));
 				ThrowIfStopped();
 				return m_run(SvnGitMirrorCommand{true, directory, std::move(argv), std::move(environment), false, 0, m_scope.stop}, output);
 			}
@@ -833,6 +841,13 @@ namespace uam
 				if (!Git(Bridge(svn_path), std::move(args), output, {{"GIT_INDEX_FILE", PathArgument(Index(svn_path))}}))
 					throw MirrorError{"Git refused a step of the SVN mirror; the diagnostic log has the reason.", Detail("git", step, output)};
 				return output;
+			}
+
+			/// Brings the chat branch's commits into the mirror, as `ref` when given. What UAM shows, checks and publishes is
+			/// then read from the mirror alone.
+			void FetchChatBranch(const fs::path& repository, const std::string& branch, const std::string& ref = {})
+			{
+				GitOrThrow({"fetch", "-q", "--no-tags", "--no-write-fetch-head", "--", PathArgument(repository), ref.empty() ? "refs/heads/" + branch : "+refs/heads/" + branch + ":" + ref});
 			}
 
 			std::optional<std::string> Tip(const std::string& ref)
@@ -2024,6 +2039,7 @@ namespace uam
 				Reconcile(source);
 				SettleBridge(source);
 				const std::string& branch = request.branch;
+				if (!request.source_repository.empty()) FetchChatBranch(request.source_repository, branch, request.source);
 				// A chat publishes from the commit the person or the card approved, fetched under a ref of that chat's own.
 				const std::string source_ref = request.source.empty() ? "refs/heads/" + branch : request.source;
 				const std::optional<std::string> tip = source_ref.empty() || source_ref.front() == '-' || branch.empty() || branch.front() == '-' ? std::nullopt : Tip(source_ref);
@@ -2490,8 +2506,9 @@ namespace uam
 
 	SvnGitMirrorChatState ReadSvnGitMirrorChatState(const SvnGitMirrorScope& workspace, const fs::path& repository, const std::string& branch, const SvnGitMirrorRunner& run)
 	{
-		// Read-only and without the mirror's lock, so a panel refresh never blocks or fails a Pull or Publish: the person's
-		// checkout through `svn info`, the mirror's state file and refs, and the chat repository's branch.
+		// Without the mirror's lock, so a panel refresh never blocks or fails a Pull or Publish: it reads the person's
+		// checkout through `svn info`, the mirror's state file and refs and the chat repository's branch, and changes no ref
+		// or file; the mirror only gains the branch's commits, which Publish would bring in anyway.
 		return ChatGuarded<SvnGitMirrorChatState>([&]()
 		{
 			SvnGitMirrorChatState state;
@@ -2500,6 +2517,7 @@ namespace uam
 			const SvnGitMirrorScope scope = ChatScope(workspace, repository, branch, run);
 			Mirror reader(scope, run);
 			const Checkout checkout = reader.Identify();
+			reader.Locate(checkout);
 			const fs::path home = SvnGitMirrorDirectory(scope.data_root, checkout.root_url, checkout.uuid);
 			if ((home / "mirror.git").lexically_normal() != mirror_git) throw MirrorError{"This chat's SVN mirror is not the one for its workspace's repository."};
 			state.mirror = true;
@@ -2514,13 +2532,14 @@ namespace uam
 				state.revision = records["paths"][checkout.svn_path].value("last_rev", 0LL);
 				for (const auto& [path, revision] : Mirror::LeftOutPaths(records, checkout.svn_path)) state.left_out.push_back({checkout.svn_path.empty() ? path : checkout.svn_path + "/" + path, revision});
 			}
-			// The list is taken against the mirror's own upstream commit, never the chat repository's remote ref.
+			// The list is taken against the mirror's own upstream commit, never the chat repository's remote ref, and the
+			// commits are read in the mirror, exactly as they will be published. The fetch moves no ref, so it needs no lock.
+			const auto upstream = reader.Tip(state.upstream_ref);
+			if (!upstream) throw MirrorError{"The mirror has no revisions of this path yet; pull from SVN first."};
+			const std::string tip = Trim(ChatGit(run, repository, {"rev-parse", "--verify", "refs/heads/" + branch}, scope.stop));
+			reader.FetchChatBranch(repository, branch);
 			std::string output;
-			if (!run(SvnGitMirrorCommand{true, home, {"--git-dir=" + Utf8(mirror_git), "rev-parse", "--verify", "-q", state.upstream_ref + "^{commit}"}, {}, false, 0, scope.stop}, output))
-				throw MirrorError{"The mirror has no revisions of this path yet; pull from SVN first."};
-			const std::string upstream = Trim(output);
-			const std::string tip = Trim(ChatGit(run, repository, {"rev-parse", "--verify", "refs/heads/" + branch + "^{commit}"}, scope.stop));
-			if (!run(SvnGitMirrorCommand{true, repository, {"merge-base", "--is-ancestor", upstream, tip}, {}, false, 0, scope.stop}, output))
+			if (!reader.Git(home, {"--git-dir=" + Utf8(mirror_git), "merge-base", "--is-ancestor", *upstream, tip}, output))
 			{
 				if (!Trim(output).empty()) throw MirrorError{"Git refused a step of the SVN mirror; the diagnostic log has the reason.", Detail("git", "merge-base", output)};
 				// A chat started from its own start commit (its checkout was newer than the mirror), or behind a rewrite.
@@ -2528,15 +2547,15 @@ namespace uam
 				state.ok = true;
 				return state;
 			}
-			std::istringstream commits(ChatGit(run, repository, {"rev-list", "--reverse", "--topo-order", upstream + ".." + tip}, scope.stop));
+			std::istringstream commits(reader.GitOrThrow({"rev-list", "--reverse", "--topo-order", *upstream + ".." + tip}));
 			for (std::string commit; std::getline(commits, commit);)
 			{
 				commit = Trim(commit);
 				if (commit.empty()) continue;
 				SvnGitMirrorChatCommit entry;
 				entry.commit = commit;
-				entry.subject = Trim(ChatGit(run, repository, {"log", "-1", "--format=%s", commit}, scope.stop));
-				std::istringstream files(ChatGit(run, repository, {"-c", "core.quotePath=false", "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", commit}, scope.stop));
+				entry.subject = Trim(reader.GitOrThrow({"log", "-1", "--format=%s", commit}));
+				std::istringstream files(reader.GitOrThrow({"-c", "core.quotePath=false", "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", commit}));
 				for (std::string file; std::getline(files, file);)
 					if (!Trim(file).empty()) entry.files.push_back(Trim(file));
 				state.commits.push_back(std::move(entry));
@@ -2577,24 +2596,10 @@ namespace uam
 			result.error = "Choose the commits to publish.";
 			return result;
 		}
-		const auto fetched = ChatGuarded<SvnGitMirrorResult>([&]()
-		{
-			// The chat's branch goes into the mirror under a ref of this chat's own, so two chats with the same branch name
-			// never see each other's commits; the mirror then decides what would be published (PublishSvnGitBranch).
-			ChatGit(run, mirror_git, {"--git-dir=" + Utf8(mirror_git), "fetch", "-q", "--no-tags", "--", Utf8(repository),
-			    "+refs/heads/" + branch + ":" + SvnPathToGitRef("refs/uam-svn/chats", chat_id)}, scope.stop);
-			SvnGitMirrorResult ok;
-			ok.ok = true;
-			return ok;
-		});
-		if (!fetched.ok)
-		{
-			result.error = fetched.error;
-			result.diagnostic = fetched.diagnostic;
-			return result;
-		}
 		request.branch = branch;
-		// The mirror lists the chat's branch from that chat's own ref and compares it with what was approved.
+		// The chat's branch goes into the mirror under a ref of this chat's own, so two chats with the same branch name never
+		// see each other's commits; the mirror then lists it from there and compares it with what was approved.
+		request.source_repository = repository;
 		request.source = SvnPathToGitRef("refs/uam-svn/chats", chat_id);
 		request.expected_commits = expected;
 		request.expected_svn_path = expected_svn_path;
