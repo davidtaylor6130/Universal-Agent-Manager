@@ -302,14 +302,20 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.changes.outputs.rows) }}
     runs-on: ${{ matrix.os }}
+    # Intel compiles everything and runs every core case in about 90 minutes; stop a stuck job well before GitHub's six hours.
+    timeout-minutes: 180
     permissions:
       contents: read
       actions: read
+    # Homebrew has no prebuilt packages for the Intel runner: SVN takes about an hour to compile there and ccache's
+    # dependencies (LLVM, Rust) never finish. Intel therefore builds without a compiler cache and skips the real-svn
+    # cases, which macOS ARM, Windows and Linux run.
     env:
-      UAM_REQUIRE_SVN: '1'
+      UAM_REQUIRE_SVN: ${{ matrix.arch == 'x86_64' && '0' || '1' }}
     steps:
       - uses: actions/checkout@v4
       - name: Install the SVN client
+        if: matrix.arch != 'x86_64'
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
           HOMEBREW_NO_INSTALL_CLEANUP: '1'
@@ -331,6 +337,7 @@ jobs:
       # cache and evicted entries mid-build (about 70% hits on base pushes). Entries unused for two days are dropped
       # before a push saves, so a failed build cannot empty the cache and one copy per platform stays well under 10 GB.
       - uses: hendrikmuhs/ccache-action@5ebbd400eff9e74630f759d94ddd7b6c26299639 # v1.2.20
+        if: matrix.arch != 'x86_64'
         with:
           key: ${{ runner.os }}-${{ matrix.arch }}-uam-native
           max-size: 3G
