@@ -73,9 +73,9 @@ function previewPathLabel(path: string): string {
   return path === '.' ? '. (svn:mergeinfo)' : path
 }
 
-/** SVN: the paths each chat's last merge added (Abort merge deletes only these) and its default commit message. Kept per chat
- * for this app run; after a restart Abort merge still reverts but leaves the added files as unversioned files. */
-const svnMergesInProgress = new Map<string, { added: string[]; message: string; reintegrate: boolean; source: string }>()
+/** SVN: what each chat's merge in progress came from, the paths svn left out of it, and whether its commit was refused until an
+ * update. Kept per chat for this app run; neither Abort merge nor Commit merge needs it after a restart. */
+const svnMergesInProgress = new Map<string, { reintegrate: boolean; source: string; skipped: string[]; updateNeeded: boolean }>()
 
 /** The revision range an `svn merge` reports (`--- Merging r3 through r5 into '.':`), as `r3:r5`; empty when it names none. */
 export function svnMergedRange(output: string): string {
@@ -451,6 +451,8 @@ export function VcsCommitPanel() {
     const effective = next ?? emptyStatus(session?.workspaceDirectory ?? '')
     setStatus(effective)
     setSelectedVcsType(effective.activeVcsType)
+    // Committed or reverted outside UAM: what was known about that merge no longer applies.
+    if (effective.available && effective.activeVcsType === 'svn' && !effective.mergeInProgress) svnMergesInProgress.delete(activeSessionId)
     setSelectedFiles((current) => current.filter((file) => effective.changedFiles.some((changed) => changed.path === file && !rowConflict(effective.activeVcsType, changed.status))))
     if (!includeLineStats && effective.available && effective.changedFiles.length > 0 && !effective.lineStatsReady) {
       const detailed = await getVcsCommitStatus(activeSessionId, effective.activeVcsType, {
@@ -564,10 +566,14 @@ export function VcsCommitPanel() {
   const mergeAvailable = systemEnabled && !snapshot && capabilities.includes('merge')
   // A merge stays in progress after its conflicts are staged, until it is committed whole or aborted.
   const mergeInProgress = mergeAvailable && status.mergeInProgress === true
-  const unmergedCount = status.changedFiles.filter((file) => rowConflict(status.activeVcsType, file.status)).length
+  const svnMerge = mergeInProgress && status.activeVcsType === 'svn' && activeSessionId ? svnMergesInProgress.get(activeSessionId) : undefined
+  const skippedCount = svnMerge?.skipped.length ?? 0
+  // What svn:externals brings in belongs to another working copy: it neither blocks a merge nor waits to be resolved in one.
+  const ownChanges = status.changedFiles.filter((file) => !file.external)
+  const unmergedCount = ownChanges.filter((file) => rowConflict(status.activeVcsType, file.status)).length
   const currentBranch = status.activeVcsType === 'git' && !status.detachedHead ? status.branchOrRevision : ''
   // Untracked files never block a merge; every other change does, as native checks again before merging.
-  const uncommittedChanges = status.changedFiles.some((file) => file.status.trim() !== '??' && file.status.trim() !== '?')
+  const uncommittedChanges = ownChanges.some((file) => file.status.trim() !== '??' && file.status.trim() !== '?')
   const mergeBlockedReason = chatWorking ? "Stop the chat's agent before merging."
     : updating ? 'Wait for the update to finish.'
     : committing ? 'Wait for the commit to finish.'
@@ -575,8 +581,9 @@ export function VcsCommitPanel() {
     : mixedRevision ? `This working copy has items at different revisions (r${status.branchOrRevision}). Update it, then merge.`
     : uncommittedChanges ? (status.activeVcsType === 'svn' ? 'Commit or revert the local changes before merging.' : 'Commit or discard the uncommitted changes before merging.')
     : ''
-  // Updating mid-merge would mix new revisions into the merge's uncommitted merge tracking; native refuses it too.
-  const updateBlockedReason = status.activeVcsType === 'svn' && status.mergeInProgress ? 'Commit or abort the merge before updating.' : ''
+  // Updating mid-merge would mix new revisions into the merge's uncommitted merge tracking, so native allows only the update
+  // without which SVN refused to commit the merge.
+  const updateBlockedReason = status.activeVcsType === 'svn' && status.mergeInProgress && !svnMerge?.updateNeeded ? 'Commit or abort the merge before updating.' : ''
 
   /** Shows an update's progress and outcome while its chat stays selected; switching away and back picks it up again. */
   const followUpdate = useCallback(async (sourceSessionId: string, vcsType: VcsType, running: { requestId: string; vcsType: VcsType; result: Promise<VcsUpdateResult> }) => {
@@ -615,6 +622,10 @@ export function VcsCommitPanel() {
     const requestId = `vcs-update:${sourceSessionId}:${Date.now()}`
     const running = { requestId, vcsType: sourceVcsType, result: updateVcsWorkspace(sourceSessionId, sourceVcsType, requestId) }
     updatesInFlight.set(sourceSessionId, running)
+    void running.result.then((result) => {
+      const merging = svnMergesInProgress.get(sourceSessionId)
+      if (result.ok && merging) merging.updateNeeded = false
+    })
     void running.result.finally(() => { if (updatesInFlight.get(sourceSessionId) === running) updatesInFlight.delete(sourceSessionId) })
     setNotice('')
     setNoticeLines([])
@@ -700,9 +711,15 @@ export function VcsCommitPanel() {
     setMerge({ ...target, busy: true, error: '' })
     const known = svnMergesInProgress.get(target.chatId)
     const result = await mergeVcsBranch(target.chatId, target.vcsType,
-      target.mode === 'abort' ? (svn ? { abort: true, added: known?.added ?? [] } : { abort: true })
+      target.mode === 'abort' ? { abort: true }
         : target.mode === 'commit' ? { commit: true, message: commitMessage }
         : svn ? { branch: target.branch, revision: target.preview!.revision } : { branch: target.branch })
+    // Remembered even when the person has moved to another chat meanwhile: this chat's panel needs it when they return.
+    const source = target.sources?.find((candidate) => candidate.path === target.branch)
+    const skipped = result.skipped ?? []
+    if (svn && result.ok && target.mode === 'merge') svnMergesInProgress.set(target.chatId, { reintegrate: Boolean(source?.reintegrate), source: target.branch, skipped, updateNeeded: false })
+    else if (svn && result.ok) svnMergesInProgress.delete(target.chatId)
+    else if (result.updateNeeded) svnMergesInProgress.set(target.chatId, { reintegrate: false, source: '', skipped: [], ...known, updateNeeded: true })
     if (latestMergeRequestRef.current !== request || useAppStore.getState().activeSessionId !== target.chatId) {
       if (result.ok) await refresh(selectedVcsType, true)
       return
@@ -715,27 +732,26 @@ export function VcsCommitPanel() {
     setCommitOutput(result.output)
     const into = svn ? target.target || 'this working copy' : currentBranch || 'the current branch'
     if (target.mode === 'merge' && svn) {
-      const source = target.sources?.find((candidate) => candidate.path === target.branch)
       const range = svnMergedRange(result.output)
       const message = `${source?.reintegrate ? 'Reintegrate' : 'Merge'} ^${target.branch}${range ? ` ${range}` : ''} into ^${target.target ?? ''}`.trim()
-      svnMergesInProgress.set(target.chatId, { added: result.added ?? [], message, reintegrate: Boolean(source?.reintegrate), source: target.branch })
       // The merge commit needs a message; offer the usual one, which the person can edit.
       if (!title.trim()) { draftRevisionRef.current += 1; setTitle(message) }
     }
-    if (target.mode !== 'merge') svnMergesInProgress.delete(target.chatId)
     if (target.mode === 'commit') { draftRevisionRef.current += 1; setTitle(''); setDescription('') }
-    // Git's abort keeps edits that were never staged, so those files are named rather than claiming a full restore.
+    // Git's abort keeps edits that were never staged, so those files are named rather than claiming a full restore. SVN's names
+    // the person's own files that are unversioned now, such as one in a folder the merge had added.
     const remaining = target.mode === 'abort' ? result.remainingFiles ?? [] : []
-    setNoticeTone(result.conflicts || remaining.length > 0 || (target.mode === 'abort' && svn && !known) ? 'warning' : 'success')
+    setNoticeTone(result.conflicts || skipped.length > 0 || (remaining.length > 0 && !svn) ? 'warning' : 'success')
     setNotice(target.mode === 'abort'
-      ? remaining.length > 0
+      ? remaining.length > 0 && !svn
         ? `Merge aborted. Git kept the unstaged edits made during the merge in ${remaining.length} file${remaining.length === 1 ? '' : 's'}; discard them to return to the commit before the merge.`
-        : `Merge aborted. The workspace is back as it was before the merge.${svn && !known ? ' Files the merge added were left as unversioned files, because UAM no longer has the merge\'s list of them.' : ''}`
+        : `Merge aborted. The workspace is back as it was before the merge.${remaining.length > 0 ? ' Your own files were kept and are unversioned now:' : ''}`
       : target.mode === 'commit' ? `Merge committed to SVN${result.revision ? ` as r${result.revision}` : ''}.${known?.reintegrate ? ` ${known.source} can now be deleted, or kept for reference; UAM does not delete it.` : ''}`
+      : skipped.length > 0 ? `This merge is not complete. SVN left out ${skipped.length} incoming path${skipped.length === 1 ? '' : 's'}, because something it does not track is already there. Abort the merge, move what is in the way, then merge again.`
       : result.conflicts ? `Merging ${target.branch} stopped with conflicts. Resolve them and commit, or abort the merge.`
       : svn ? `Merged ${target.branch} into ${into}. Commit the merge to record it in SVN; nothing has reached the server yet.`
       : `Merged ${target.branch} into ${into}. Nothing was pushed.`)
-    setNoticeLines(result.conflicts ? result.conflictedFiles : remaining)
+    setNoticeLines(skipped.length > 0 ? skipped : result.conflicts ? result.conflictedFiles : remaining)
     setHistoryEpoch((epoch) => epoch + 1)
     await refresh(selectedVcsType, true)
   }
@@ -1084,8 +1100,9 @@ export function VcsCommitPanel() {
           {mergeInProgress ? <>
             {/* Git refuses a commit of selected files mid-merge, so the merge is committed whole. */}
             {unmergedCount > 0 && <p className="mb-2 text-xs" style={{ color: 'var(--text-3)' }}>{status.activeVcsType === 'svn' ? 'Resolve' : 'Resolve and stage'} {unmergedCount} conflicted file{unmergedCount === 1 ? '' : 's'} before committing the merge.</p>}
+            {skippedCount > 0 && <p className="mb-2 text-xs" style={{ color: 'var(--text-3)' }}>This merge is not complete: SVN left out {skippedCount} incoming path{skippedCount === 1 ? '' : 's'}. Abort it, move what is in the way, then merge again.</p>}
             {/* An SVN merge commit goes to the server, so it is confirmed and needs a message. */}
-            <Button variant="primary" block disabled={committing || updating || unmergedCount > 0 || Boolean(merge) || (status.activeVcsType === 'svn' && !title.trim())} leadingIcon={committing ? <LoaderCircle size={15} className="animate-spin motion-reduce:animate-none" /> : <GitMerge size={15} />} onClick={() => { if (status.activeVcsType === 'svn') openMerge('commit'); else void commitMerge() }}>
+            <Button variant="primary" block disabled={committing || updating || unmergedCount > 0 || skippedCount > 0 || Boolean(merge) || (status.activeVcsType === 'svn' && !title.trim())} leadingIcon={committing ? <LoaderCircle size={15} className="animate-spin motion-reduce:animate-none" /> : <GitMerge size={15} />} onClick={() => { if (status.activeVcsType === 'svn') openMerge('commit'); else void commitMerge() }}>
               {committing ? 'Committing…' : 'Commit merge'}
             </Button>
           </> : <Button variant="primary" block disabled={commitDisabled} leadingIcon={committing ? <LoaderCircle size={15} className="animate-spin motion-reduce:animate-none" /> : <GitCommitHorizontal size={15} />} onClick={() => { void commit() }}>
@@ -1132,7 +1149,7 @@ export function VcsCommitPanel() {
       >
         {merge?.mode === 'abort' ? (
           <span className="block">{merge.vcsType === 'svn'
-            ? 'Puts the working copy back as it was before the merge. Conflict resolutions made so far are lost. Files the merge added are deleted; nothing else unversioned is touched.'
+            ? 'Puts every tracked file back as it was before the merge: conflict resolutions and other edits made to them since are lost, and files the merge added are removed. Files you made yourself are kept.'
             : 'Puts the workspace back as it was before the merge. Staged conflict resolutions are lost; Git keeps edits that were never staged, and UAM lists them afterwards.'}</span>
         ) : merge?.mode === 'commit' ? (
           <>

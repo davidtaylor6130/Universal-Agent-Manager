@@ -7911,14 +7911,14 @@ describe('useAppStore Gemini CLI slice', () => {
     expect(requests.at(-1)).toEqual({ action: 'mergeVcsBranch', payload: { chatId: 'chat-1', vcsType: 'git', commit: true, message: 'Merge feature' } })
   })
 
-  it('reads SVN merge sources, preview rows and added paths, dropping malformed entries', async () => {
+  it('reads SVN merge sources, preview rows and paths left out, dropping malformed entries', async () => {
     const testWindow = ensureTestWindow()
     testWindow.cefQuery = vi.fn(({ onSuccess }) => {
       onSuccess?.(JSON.stringify({
         ok: true, conflicts: false, conflictedFiles: [], revision: '42', output: '', target: '/branches/x',
         sources: [{ path: '/trunk', reintegrate: false, eligible: 3, blocked: '' }, { path: '', eligible: 1 }, 'bad'],
         previewed: [{ action: 'A', path: 'n.txt' }, { action: 'U' }],
-        added: ['n.txt', 4, ''],
+        skipped: ['n.txt', 4, ''],
       }))
     }) as TestWindow['cefQuery']
     const preview = await useAppStore.getState().mergeVcsBranch('chat-1', 'svn', { branch: '/trunk', preview: true })
@@ -7926,8 +7926,27 @@ describe('useAppStore Gemini CLI slice', () => {
       ok: true, revision: '42', target: '/branches/x',
       sources: [{ path: '/trunk', reintegrate: false, eligible: 3, blocked: '' }],
       previewed: [{ action: 'A', path: 'n.txt' }],
-      added: ['n.txt'],
+      skipped: ['n.txt'],
     })
+  })
+
+  it('keeps an SVN merge commit refused for want of an update apart from other refusals', async () => {
+    const testWindow = ensureTestWindow()
+    testWindow.cefQuery = vi.fn(({ onSuccess }) => { onSuccess?.(JSON.stringify({ ok: false, error: 'This branch has newer commits.', updateNeeded: true })) }) as TestWindow['cefQuery']
+    expect(await useAppStore.getState().mergeVcsBranch('chat-1', 'svn', { commit: true, message: 'merge' })).toMatchObject({ ok: false, error: 'This branch has newer commits.', updateNeeded: true })
+    testWindow.cefQuery = vi.fn(({ onFailure }) => { onFailure?.(400, 'Resolve every conflict before committing the merge.') }) as TestWindow['cefQuery']
+    const refused = await useAppStore.getState().mergeVcsBranch('chat-1', 'svn', { commit: true, message: 'merge' })
+    expect(refused).toMatchObject({ ok: false, error: 'Resolve every conflict before committing the merge.' })
+    expect(refused.updateNeeded).toBeUndefined()
+  })
+
+  it('reads which SVN status rows only come from externals', async () => {
+    const testWindow = ensureTestWindow()
+    testWindow.cefQuery = vi.fn(({ onSuccess }) => {
+      onSuccess?.(JSON.stringify({ available: true, vcsTypes: ['svn'], activeVcsType: 'svn', changedFiles: [{ path: 'ext', status: 'X', external: true }, { path: 'a.txt', status: 'M', external: false }] }))
+    }) as TestWindow['cefQuery']
+    const status = await useAppStore.getState().getVcsCommitStatus('chat-1', 'svn')
+    expect(status?.changedFiles.map((file) => Boolean(file.external))).toEqual([true, false])
   })
 
   it('rejects failed VCS file diff responses instead of rendering the error as a diff', async () => {

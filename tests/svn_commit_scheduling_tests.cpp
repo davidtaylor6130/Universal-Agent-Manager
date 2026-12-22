@@ -189,6 +189,8 @@ UAM_TEST(SvnStatusParserAcceptsOnlyValidStatusRows)
 	    "\n--- Changelist 'review':\n"
 	    "M       in-list.txt\n"
 	    "X       vendor\n"
+	    "    X   shared.h\n"
+	    "M   X   shared-edit.h\n"
 	    "\nPerforming status on external item at 'vendor':\n"
 	    "M       vendor/lib.c\n"
 	    "Summary of conflicts:\n"
@@ -199,12 +201,14 @@ UAM_TEST(SvnStatusParserAcceptsOnlyValidStatusRows)
 	const std::vector<uam::VcsChangedFile> files = uam::ParseSvnStatusOutput(output, "/workspace/root");
 	const std::vector<std::pair<std::string, std::string>> expected = {
 	    {"plain.txt", "M"}, {"props-only", " M"}, {"copied.txt", "A  +"}, {"tree.txt", "      C"}, {"locked-edit.txt", "M    K"}, {"in-list.txt", "M"},
-	    {"vendor", "X"}, {"vendor/lib.c", "M"}, {"caf\xC3\xA9 name.txt", "?"}, {"absolute.txt", "?"}};
+	    {"vendor", "X"}, {"shared.h", "    X"}, {"shared-edit.h", "M   X"}, {"vendor/lib.c", "M"}, {"caf\xC3\xA9 name.txt", "?"}, {"absolute.txt", "?"}};
 	UAM_ASSERT_EQ(files.size(), expected.size());
 	for (std::size_t index = 0; index < expected.size(); ++index)
 	{
 		UAM_ASSERT_EQ(files[index].path, expected[index].first);
 		UAM_ASSERT_EQ(files[index].status, expected[index].second);
+		// Unchanged externals and everything inside an external folder are no change here; an edited file external is.
+		UAM_ASSERT_EQ(files[index].external, files[index].path == "vendor" || files[index].path == "shared.h" || files[index].path == "vendor/lib.c");
 	}
 }
 

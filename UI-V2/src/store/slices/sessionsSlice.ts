@@ -1781,9 +1781,12 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       const abort = 'abort' in request
       if (!isCefContext()) return { ok: true, conflicts: false, conflictedFiles: [], revision: abort ? '' : 'abc1234', output: '', error: '' }
       const response = await sendToCEF({ action: 'mergeVcsBranch', payload: { chatId: id, vcsType, ...request } }, false)
-      if (!response.ok) return { ok: false, conflicts: false, conflictedFiles: [], revision: '', output: '', error: response.error || (abort ? 'Failed to abort the merge.' : 'commit' in request ? 'Failed to commit the merge.' : 'Failed to merge the branch.') }
+      const refusedMerge = (error: unknown, updateNeeded: boolean): VcsMergeResult => ({ ok: false, conflicts: false, conflictedFiles: [], revision: '', output: '', error: stringOr(error) || (abort ? 'Failed to abort the merge.' : 'commit' in request ? 'Failed to commit the merge.' : 'Failed to merge the branch.'), ...(updateNeeded ? { updateNeeded } : {}) })
+      // Native's refusal of a commit that needs an update first is a body with ok:false, which the bridge passes up whole.
+      if (!response.ok) return refusedMerge(response.error, isRecord(response) && response.updateNeeded === true)
       const data = cefPayloadOrRawResponse(response)
       if (!isRecord(data)) return { ok: true, conflicts: false, conflictedFiles: [], revision: '', output: '', error: '' }
+      if (data.ok === false) return refusedMerge(data.error, data.updateNeeded === true)
       return {
         ok: true,
         conflicts: data.conflicts === true,
@@ -1801,7 +1804,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
         previewed: Array.isArray(data.previewed)
           ? data.previewed.flatMap((row) => isRecord(row) && typeof row.path === 'string' ? [{ action: stringOr(row.action), path: row.path }] : [])
           : [],
-        added: Array.isArray(data.added) ? data.added.filter((path): path is string => typeof path === 'string' && path.length > 0) : [],
+        skipped: Array.isArray(data.skipped) ? data.skipped.filter((path): path is string => typeof path === 'string' && path.length > 0) : [],
       }
     },
 

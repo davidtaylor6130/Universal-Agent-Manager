@@ -1563,6 +1563,7 @@ export function sanitizeVcsCommitStatus(value: unknown): VcsCommitStatus | null 
                 deletions: finiteNumberOr(file.deletions, 0),
                 binary: booleanOr(file.binary),
                 contentFingerprint: stringOr(file.contentFingerprint),
+                ...(file.external === true ? { external: true } : {}),
               }]
             : []
         })

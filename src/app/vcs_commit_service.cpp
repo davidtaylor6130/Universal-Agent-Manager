@@ -1512,10 +1512,7 @@ namespace uam
 				status.warning = "SVN could not read its conflict details (" + leftover_error + "), so new files cannot be committed until the conflicts are resolved.";
 			}
 			std::erase_if(status.changed_files, [&](const VcsChangedFile& file) { return std::ranges::find(status.conflict_leftovers, file.path) != status.conflict_leftovers.end(); });
-			// An uncommitted merge always changes the root's svn:mergeinfo; only then is the property diff read.
-			if (std::ranges::any_of(status.changed_files, [](const VcsChangedFile& file) { return file.path == "." && file.status.size() > 1 && file.status[1] == 'M'; }) &&
-			    SvnOutput(svn, {"diff", "--internal-diff", "--properties-only", "--depth", "empty", "--non-interactive", "--", "."}, &output, error, nullptr, SvnLog::Quiet))
-				status.merge_in_progress = output.find("svn:mergeinfo") != std::string::npos;
+			status.merge_in_progress = svn_history::MergePending(timed, status.changed_files);
 			if (include_line_stats) ApplySvnLineStats(svn, status.changed_files);
 			return true;
 		}
@@ -3733,8 +3730,9 @@ namespace uam
 		ProcessExecutionResult result = RunSvnTool("svn", cwd, args, timeout_ms, stop);
 		// Windows svn writes its own status rows and info items in the ANSI code page, so a non-ASCII path in them is not
 		// UTF-8 (#1182). A narrow filesystem path is read in that code page on Windows and unchanged elsewhere; XML is
-		// always UTF-8, and other commands can carry file content, so only plain status and info are converted.
-		if (!args.empty() && (args.front() == "status" || args.front() == "info") && std::ranges::find(args, "--xml") == args.end())
+		// always UTF-8, and other commands can carry file content, so only plain status and info are converted, and what names the
+		// same paths: merge's rows and the merge record in a properties-only diff.
+		if (!args.empty() && (args.front() == "status" || args.front() == "info" || args.front() == "merge" || std::ranges::find(args, "--properties-only") != args.end()) && std::ranges::find(args, "--xml") == args.end())
 		{
 			try { result.output = uam::paths::Utf8PathString(std::filesystem::path(result.output)); }
 			catch (const std::exception&) {} // Bytes the code page cannot map stay as svn wrote them.

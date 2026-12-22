@@ -333,6 +333,7 @@ namespace
 			    {"deletions", file.deletions},
 			    {"binary", file.binary},
 			    {"contentFingerprint", file.content_fingerprint},
+			    {"external", file.external},
 			});
 		}
 
@@ -1517,7 +1518,6 @@ void UamQueryHandler::HandleMergeVcsBranch(CefRefPtr<CefBrowser> browser, const 
 	request.branch = payload.value("branch", "");
 	request.message = payload.value("message", "");
 	request.revision = payload.value("revision", "");
-	request.added = uam::nlohmann_json::TrimmedStringArrayField(payload, "added");
 	const std::string_view step = request.kind == Kind::Abort ? "aborting a merge" : request.kind == Kind::Commit ? "committing a merge" : request.kind == Kind::Merge ? "merging" : "previewing a merge";
 	// The stop is always registered so quitting ends git; a merge without a request id gets its own key.
 	std::string request_id = payload.value("requestId", "");
@@ -1553,6 +1553,8 @@ void UamQueryHandler::HandleMergeVcsBranch(CefRefPtr<CefBrowser> browser, const 
 		                 if (request.kind != Kind::Sources)
 			                 uam::diagnostics::Write(std::string("[vcs] ") + name + (!result.ok ? " failed." : result.conflicts ? " found conflicts in " + std::to_string(result.conflicted_files.size()) + " file(s)."
 			                     : request.kind == Kind::Preview ? " finished (" + std::to_string(result.previewed.size()) + " paths)." : " finished."));
+		                 // Refused for want of an update: the panel offers that update, which is otherwise off while a merge waits.
+		                 if (result.update_needed) return AsyncSuccess(WithOptionalRequestId(nlohmann::json{{"ok", false}, {"error", result.error}, {"updateNeeded", true}}, request_id));
 		                 if (!result.ok) return AsyncFailure(400, FailureDetailOrFallback(result.error, "The merge step failed."));
 		                 nlohmann::json sources = nlohmann::json::array();
 		                 for (const uam::VcsMergeSource& source : result.sources)
@@ -1560,7 +1562,7 @@ void UamQueryHandler::HandleMergeVcsBranch(CefRefPtr<CefBrowser> browser, const 
 		                 nlohmann::json previewed = nlohmann::json::array();
 		                 for (const uam::VcsHistoryPath& row : result.previewed) previewed.push_back({{"action", row.action}, {"path", row.path}});
 		                 return AsyncSuccess(WithOptionalRequestId(nlohmann::json{{"ok", true}, {"conflicts", result.conflicts}, {"conflictedFiles", result.conflicted_files}, {"remainingFiles", result.remaining_files}, {"revision", result.revision}, {"output", result.output},
-		                     {"target", result.target}, {"sources", std::move(sources)}, {"previewed", std::move(previewed)}, {"added", result.added}}, request_id));
+		                     {"target", result.target}, {"sources", std::move(sources)}, {"previewed", std::move(previewed)}, {"skipped", result.skipped}}, request_id));
 	                 },
 	                 [this, browser, fenced, request_id, stop](AsyncCefResult& result)
 	                 {

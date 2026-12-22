@@ -1067,6 +1067,8 @@ export interface VcsChangedFile {
   deletions: number
   binary: boolean
   contentFingerprint?: string
+  /** SVN: an unchanged item of svn:externals, or anything inside an external folder: no local change of this working copy. */
+  external?: boolean
 }
 
 export interface VcsCommitStatus {
@@ -1224,7 +1226,7 @@ export type VcsMergeBridgeRequest =
   | { branch: string; preview: true }
   | { branch: string; revision: string }
   | { sources: true }
-  | { abort: true; added?: string[] }
+  | { abort: true }
   | { commit: true; message: string }
 
 /** SVN: a path the working copy can merge from: its origin (sync), or a branch copied from this main line (reintegrate). */
@@ -1245,7 +1247,8 @@ export interface VcsMergeResult {
   conflictedFiles: string[]
   /** The merge commit after a clean merge or a committed one; for an SVN preview, the repository revision it pinned. */
   revision: string
-  /** After an abort: tracked files Git kept changed (edits that were never staged), so the workspace is not fully restored. */
+  /** After an abort. Git: tracked files it kept changed (edits that were never staged), so the workspace is not fully restored.
+   * SVN: the person's own files that were kept and are unversioned now. */
   remainingFiles?: string[]
   output: string
   error: string
@@ -1254,8 +1257,10 @@ export interface VcsMergeResult {
   sources?: VcsMergeSource[]
   /** SVN preview: what the merge would do, one row per path with svn's action letter. */
   previewed?: { action: string; path: string }[]
-  /** SVN merge: paths the merge added, which Abort merge may delete. */
-  added?: string[]
+  /** SVN merge: incoming paths svn left out because something it does not track was in the way; the merge is not complete. */
+  skipped?: string[]
+  /** SVN commit: refused because the branch has newer commits. Update works despite the merge, and then the commit can. */
+  updateNeeded?: boolean
 }
 
 /** How `svn resolve` settles a conflicted path: keep the file as it is now, take the repository's version or keep the local one. */
