@@ -16,4 +16,6 @@ Every line goes through the same [redaction step](../../src/common/utils/log_red
 
 The same rules apply to every provider and to the SSH helper's lines. A started or resumed session logs its session id, model, approval reviewer, sandbox, number of turns and byte size, never its preview or messages. A provider's error output logs only its failure lines, each shortened, and a count of the others. A permission reviewer's reason logs only its size.
 
+A launch line shows the provider's command with private values replaced by `[private configuration]`: instructions, prompts, Claude settings, the encoded launch of a remote terminal, and every MCP server setting passed to Codex except whether the server is enabled, its variable names and its default tool approval. The server and setting names stay visible. The Windows message for a launch that failed uses the same text.
+
 The complete provider message stays in the chat's in-memory error details, which only **Copy error** shows. Plain sentences inside a provider's own error message cannot be told apart from conversation text, so keep new callers to ids, states and codes.

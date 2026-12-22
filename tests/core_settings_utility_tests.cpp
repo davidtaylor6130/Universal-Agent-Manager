@@ -1150,9 +1150,31 @@ UAM_TEST(LaunchArgvRedactionHidesPrivateConfiguration)
 	const std::vector<std::string> argv{"codex", "-c", R"(mcp_servers.docs.env={"API_KEY" = "env-secret"})", "-c", R"(mcp_servers.docs.env_http_headers={"X-Api-Key" = "UAM_CENTRAL_MCP_HEADER_1"})",
 	    "-c", "developer_instructions=\"private\"", "-c", R"(mcp_servers.docs.command="/usr/bin/node")", "--settings", R"({"env":{"TOKEN":"settings-secret"}})", "--settings={}", "--model", "gpt"};
 	const std::vector<std::string> redacted = uam::launch_argv::Redacted(argv);
-	const std::vector<std::string> expected{"codex", "-c", "[private configuration]", "-c", "[private configuration]", "-c", "[private configuration]", "-c",
-	    R"(mcp_servers.docs.command="/usr/bin/node")", "--settings", "[private configuration]", "[private configuration]", "--model", "gpt"};
+	const std::vector<std::string> expected{"codex", "-c", "mcp_servers.docs.env=[private configuration]", "-c", "mcp_servers.docs.env_http_headers=[private configuration]",
+	    "-c", "[private configuration]", "-c", "mcp_servers.docs.command=[private configuration]", "--settings", "[private configuration]", "[private configuration]", "--model", "gpt"};
 	UAM_ASSERT(redacted == expected);
+
+	// An MCP server keeps its name and which setting was passed; only its switches and variable names are shown in full.
+	const std::vector<std::pair<std::string, std::string>> cases{
+	    {R"(mcp_servers.docs.args=["--api-key", "argument-secret"])", "mcp_servers.docs.args=[private configuration]"},
+	    {R"(mcp_servers.docs.url="https://user:url-secret@docs.example/mcp?key=url-secret")", "mcp_servers.docs.url=[private configuration]"},
+	    {R"(mcp_servers.docs.tool_timeout_sec=300)", "mcp_servers.docs.tool_timeout_sec=[private configuration]"},
+	    {R"(mcp_servers.docs.env.enabled="env-secret")", "mcp_servers.docs.env.enabled=[private configuration]"},
+	    {R"(mcp_servers.docs.enabled=true)", R"(mcp_servers.docs.enabled=true)"},
+	    {R"(mcp_servers.docs.env_vars=["DOCS_TOKEN", "DOCS_REGION"])", R"(mcp_servers.docs.env_vars=["DOCS_TOKEN", "DOCS_REGION"])"},
+	    {R"(mcp_servers.docs.default_tools_approval_mode="approve")", R"(mcp_servers.docs.default_tools_approval_mode="approve")"},
+	};
+	for (const auto& [argument, shown] : cases) UAM_ASSERT_EQ(uam::launch_argv::Redacted({"codex", "-c", argument})[2], shown);
+
+	// The other providers' inline forms, a worker's prompt and a remote terminal's encoded launch.
+	const std::vector<std::string> other = uam::launch_argv::Redacted({"claude", "--mcp-config", R"({"mcpServers":{"docs":{"args":["inline-secret"]}}})",
+	    "--append-system-prompt", "typed-instructions", "--resume", "session-1", "--", "Summarise this chat.\nprivate message"});
+	UAM_ASSERT(other == (std::vector<std::string>{"claude", "--mcp-config", "[private configuration]", "--append-system-prompt", "[private configuration]",
+	    "--resume", "session-1", "--", "[private configuration]"}));
+	UAM_ASSERT_EQ(uam::launch_argv::Redacted({"claude", "--mcp-config", "/tmp/launch/mcp.json"})[2], std::string("/tmp/launch/mcp.json"));
+	const std::vector<std::string> remote = uam::launch_argv::Redacted({"ssh", "-tt", "build-host", "~/.uam/runner/5.3.0/uam-runner terminal eyJhcmd2IjpbXX0="});
+	UAM_ASSERT_EQ(remote[3], std::string("~/.uam/runner/5.3.0/uam-runner terminal [private configuration]"));
+	UAM_ASSERT_EQ(uam::launch_argv::Redacted({"ssh", "~/.uam/uam-runner terminal --channel terminal-1"})[1], std::string("~/.uam/uam-runner terminal --channel terminal-1"));
 }
 
 UAM_TEST(SettingsStoreRejectsPartialNumericValuesAndParsesStrictBooleans)
