@@ -10571,6 +10571,7 @@ describe('ChatView', () => {
           workspaceDirectory: '/tmp/project/.uam-worktrees/chat-1',
           workspaceSourceDirectory: '/tmp/project',
           workspaceIsolationKind: 'gitWorktree',
+          workspaceBranchName: 'uam/chat-1',
         },
         {
           id: 'chat-2',
@@ -10620,8 +10621,13 @@ describe('ChatView', () => {
     const discardButton = Array.from(workspaceMenu?.querySelectorAll<HTMLButtonElement>('button') ?? []).find((button) => button.textContent === 'Discard & return')
     expect(discardButton).toBeTruthy()
 
+    act(() => discardButton?.click())
+    const confirmation = document.body.querySelector('[role="alertdialog"]')
+    expect(confirmation?.textContent).toContain('uam/chat-1')
+    expect(confirmation?.textContent).toContain('every uncommitted file and every commit made only there')
+    expect(discardChatWorktreeChanges).not.toHaveBeenCalled()
     await act(async () => {
-      discardButton?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+      Array.from(confirmation?.querySelectorAll('button') ?? []).find((button) => button.textContent === 'Discard & return')?.click()
       await Promise.resolve()
     })
 
@@ -10654,6 +10660,7 @@ describe('ChatView', () => {
               workspaceDirectory: '/tmp/project/.uam-worktrees/chat-1',
               workspaceSourceDirectory: '/tmp/project',
               workspaceIsolationKind: 'gitWorktree',
+          workspaceBranchName: 'uam/chat-1',
             }
           : session
       ),
@@ -10682,8 +10689,13 @@ describe('ChatView', () => {
     const discardButton = Array.from(workspaceMenu?.querySelectorAll<HTMLButtonElement>('button') ?? []).find((button) => button.textContent === 'Discard & return')
     expect(discardButton).toBeTruthy()
 
+    act(() => discardButton?.click())
+    const confirmation = document.body.querySelector('[role="alertdialog"]')
+    expect(confirmation?.textContent).toContain('uam/chat-1')
+    expect(confirmation?.textContent).toContain('every uncommitted file and every commit made only there')
+    expect(discardChatWorktreeChanges).not.toHaveBeenCalled()
     await act(async () => {
-      discardButton?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+      Array.from(confirmation?.querySelectorAll('button') ?? []).find((button) => button.textContent === 'Discard & return')?.click()
       await Promise.resolve()
     })
 

@@ -560,6 +560,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const [branchingMessageIndex, setBranchingMessageIndex] = useState<number | null>(null)
   const [messageBranchError, setMessageBranchError] = useState('')
   const [rollbackConfirmation, setRollbackConfirmation] = useState<TurnRollback | null>(null)
+  const [confirmDiscardWorktree, setConfirmDiscardWorktree] = useState(false)
   // Holds the chat the confirmation was opened for, so it never carries over to another chat.
   const [forceStopConfirmFor, setForceStopConfirmFor] = useState('')
   const [forceStopBusy, setForceStopBusy] = useState(false)
@@ -1266,6 +1267,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     setProviderHandoffTargetId('')
     setConfirmYolo(false)
     setRollbackConfirmation(null)
+    setConfirmDiscardWorktree(false)
   }, [session.id, sessionBirth])
 
   const renderedCountRef = useRef(renderedMessageCount)
@@ -4216,6 +4218,16 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
               {rollbackConfirmation && <TurnRollbackDetails rollback={rollbackConfirmation}
                 onUndoCommitsChange={(undoCommits) => setRollbackConfirmation({ ...rollbackConfirmation, undoCommits })} />}
             </ConfirmDialog>
+            <ConfirmDialog
+              open={confirmDiscardWorktree}
+              title="Discard this chat's worktree?"
+              confirmLabel="Discard & return"
+              tone="danger"
+              onCancel={() => setConfirmDiscardWorktree(false)}
+              onConfirm={() => { setConfirmDiscardWorktree(false); void runWorkspaceAction('discard') }}
+            >
+              This deletes the worktree and its branch{session.workspaceBranchName ? <> <span className="font-mono">{session.workspaceBranchName}</span></> : null}, with every uncommitted file and every commit made only there. The chat then works in its original folder again. This cannot be undone.
+            </ConfirmDialog>
             {!providerSupported && (
               <Notice key={`unsupported:${currentProviderId}`} tone="warning" title="Provider unavailable" dismissLabel="Dismiss unsupported provider warning">
                 {unsupportedProviderMessage}
@@ -4383,7 +4395,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                             <MenuItem icon={<ComposerIcon name="git-tree" size={14} />} label="Create worktree" disabled={workspaceActionsDisabled} onSelect={() => { setWorkspaceMenuOpen(false); void runWorkspaceAction('create') }} />
                           ) : (
                             <>
-                              <MenuItem label={'Discard & return'} disabled={workspaceActionsDisabled} onSelect={() => { setWorkspaceMenuOpen(false); void runWorkspaceAction('discard') }} />
+                              <MenuItem label={'Discard & return'} disabled={workspaceActionsDisabled} onSelect={() => { setWorkspaceMenuOpen(false); setConfirmDiscardWorktree(true) }} />
                               <MenuItem label={'Port back'} disabled={workspaceActionsDisabled} onSelect={() => { setWorkspaceMenuOpen(false); void runWorkspaceAction('port') }} />
                             </>
                           )}
