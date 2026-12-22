@@ -1029,6 +1029,11 @@ UAM_TEST(RemoteRunnerKeepsListingsWhenOneNameOrMemoryIsNotText)
 	UAM_ASSERT_EQ(listed["result"]["entries"][0].value("id", ""), category + "/readable.md");
 	UAM_ASSERT_EQ(listed["result"]["entries"][0].value("title", ""), std::string("Caf\xEF\xBF\xBD order"));
 	UAM_ASSERT_EQ(listed["result"]["entries"][0].value("preview", ""), std::string("One caf\xEF\xBF\xBD to go"));
+
+	const nlohmann::json recalled = request("context.memory", "workspace");
+	UAM_ASSERT(recalled.value("ok", false));
+	UAM_ASSERT(recalled["result"].value("text", "").find("One caf\xEF\xBF\xBD to go") != std::string::npos);
+	UAM_ASSERT(recalled["result"].value("text", "").find("Hidden") == std::string::npos);
 }
 
 UAM_TEST(RemoteDirectoryAttachmentAcceptsOnlyTheRequestedHelperDirectory)

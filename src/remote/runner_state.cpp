@@ -1115,7 +1115,7 @@ namespace uam::remote
 				{
 					const std::filesystem::file_status status = iterator->symlink_status(ec);
 					if (ec || std::filesystem::is_symlink(status)) return ProcessError(request, "unsafe_path", "Project memory cannot contain linked files.");
-					if (iterator->path().extension() != ".md") continue;
+					if (iterator->path().extension() != ".md" || !uam::paths::ValidUtf8PathString(iterator->path().filename())) continue;
 					if (!std::filesystem::is_regular_file(status) || ++file_count > 200 || iterator->file_size(ec) > 256 * 1024 || ec)
 						return ProcessError(request, "too_large", "Project memory must contain at most 200 regular bounded markdown files.");
 				}
@@ -1208,10 +1208,12 @@ namespace uam::remote
 			{
 				const std::filesystem::path read_path = resolved_error ? file : resolved_workspace / file.lexically_relative(workspace);
 				const nlohmann::json response = HandleProcessRequest({{"id", request["id"]}, {"type", "context.read"}, {"path", uam::paths::Utf8PathString(read_path)}});
-				if (!response.value("ok", false)) return response;
-				std::istringstream content(response["result"].value("text", ""));
-				const std::string preview = uam::memory::ReadFactPreview(content);
-				if (preview.empty()) continue;
+				// Its path and size passed; damaged text shows a replacement mark here as it does in the memory list.
+				const bool damaged_text = !response.value("ok", false) && response["error"].value("code", "") == "invalid_text";
+				if (!response.value("ok", false) && !damaged_text) return response;
+				std::istringstream content(damaged_text ? uam::io::ReadTextFile(FileSystemPath(read_path)) : response["result"].value("text", ""));
+				const std::string preview = WithValidUtf8(uam::memory::ReadFactPreview(content)).get<std::string>();
+				if (preview.empty() || preview.find('\0') != std::string::npos) continue;
 				std::string row = "- " + preview;
 				const std::string path = uam::paths::Utf8PathString(file);
 				if (fact_bytes + row.size() + 1 > static_cast<std::size_t>(requested_budget)) break;

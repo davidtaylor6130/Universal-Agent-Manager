@@ -48,8 +48,10 @@ def verify(runner):
             entries = bridge.request("memory.list", workspace=str(other))["result"]["entries"]
             assert [(entry["id"], entry["title"], entry["preview"]) for entry in entries] == [
                 ("Lessons/User_Lessons/latin.md", "Caf\ufffd title", "Order a caf\ufffd now")], entries
-            (category / "latin.md").unlink()
             (category / "plain.md").write_bytes(text.replace(b"\xe9", b"e") % b"Readable name")
+            recall = bridge.request("context.memory", workspace=str(other), budget=4096)["result"]["text"]
+            assert "Order a caf\ufffd now" in recall and "Readable name" in recall, recall
+            (category / "latin.md").unlink()
             if sys.platform == "linux":  # Only Linux file systems accept a name that is not text.
                 with open(os.fsencode(category) + b"/caf\xe9.md", "wb") as file:
                     file.write(text.replace(b"\xe9", b"e") % b"Unreadable name")
@@ -57,6 +59,9 @@ def verify(runner):
             assert [entry["preview"] for entry in entries] == ["Readable name"], entries
             recall = bridge.request("context.memory", workspace=str(other), budget=4096, detailReferences=True)["result"]["text"]
             assert "Readable name [details: " in recall and "Unreadable" not in recall, recall
+            for index in range(199):  # A name nothing can show does not use up the limit of 200.
+                (category / f"more-{index}.md").write_bytes(text.replace(b"\xe9", b"e") % b"More")
+            assert len(bridge.request("memory.list", workspace=str(other))["result"]["entries"]) == 200
         finally:
             bridge.close()
         assert bridge.process.returncode == 0
