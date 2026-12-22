@@ -1,4 +1,5 @@
 #include "test_harness.h"
+#include "common/config/provider_availability.h"
 #include "common/runtime/acp/acp_session_internal.h"
 #include "common/security/command_rules.h"
 
@@ -283,7 +284,7 @@ UAM_TEST(PermissionReviewCacheReplaysAnIdenticalVerdictWithoutAWorker)
 		fixture.Request(1, "execute", "npm test");
 		UAM_ASSERT(fixture.Waiting(1));
 		const ChatSession& chat = fixture.app.chats.front();
-		const std::string key = uam::acp_detail::PermissionReviewCacheKey(fixture.app, *fixture.session, chat, "gemini-cli");
+		const std::string key = uam::acp_detail::PermissionReviewCacheKey(fixture.app, *fixture.session, chat);
 		UAM_ASSERT(!key.empty());
 		fixture.app.permission_review_cache[key] = verdict;
 		fixture.app.permission_review_cache_order.push_back(key);
@@ -306,29 +307,153 @@ UAM_TEST(PermissionReviewCacheReplaysAnIdenticalVerdictWithoutAWorker)
 	}
 }
 
+namespace
+{
+	/// <summary>The recorded detail of the latest review diagnostic with this reason.</summary>
+	nlohmann::json ReviewDetail(const PermissionRuleFixture& fixture, std::string_view reason)
+	{
+		for (auto entry = fixture.session->diagnostics.rbegin(); entry != fixture.session->diagnostics.rend(); ++entry)
+			if (entry->event == "permission_review" && entry->reason == reason) return nlohmann::json::parse(entry->detail);
+		throw TestFailure("No review diagnostic: " + std::string(reason));
+	}
+
+	/// <summary>Asks for one command with a cached verdict, so a chosen reviewer shows in the diagnostics without a worker.</summary>
+	nlohmann::json CachedReviewDetail(PermissionRuleFixture& fixture)
+	{
+		fixture.app.settings.permission_ai_review_enabled = false;
+		fixture.Request(1, "execute", "npm test");
+		fixture.app.permission_review_cache[uam::acp_detail::PermissionReviewCacheKey(fixture.app, *fixture.session, fixture.app.chats.front())] = "approve";
+		fixture.app.settings.permission_ai_review_enabled = true;
+		(void)uam::acp_detail::TryAutoApprovePendingPermission(fixture.app, *fixture.session, fixture.app.chats.front());
+		return ReviewDetail(fixture, "cached");
+	}
+
+	/// <summary>The reason shown with the tool call the user is asked about.</summary>
+	std::string ShownReason(const PermissionRuleFixture& fixture)
+	{
+		for (const Message& message : fixture.app.chats.front().messages)
+			for (const ToolCall& tool : message.tool_calls)
+				if (tool.id == "tool-1") return tool.result_text;
+		return {};
+	}
+}
+
+UAM_TEST(PermissionReviewUsesTheChatProvidersSmallModelWhenNoReviewerIsChosen)
+{
+	// OpenCode and Copilot have no small model name, so their own default model reviews.
+	for (const auto& [provider, model] : std::vector<std::pair<std::string, std::string>>{
+#if UAM_ENABLE_RUNTIME_CODEX_CLI
+	         {"codex-cli", "gpt-5.4-mini"},
+#endif
+#if UAM_ENABLE_RUNTIME_CLAUDE_CLI
+	         {"claude-cli", "haiku"},
+#endif
+#if UAM_ENABLE_RUNTIME_OPENCODE_CLI
+	         {"opencode-cli", ""},
+#endif
+#if UAM_ENABLE_RUNTIME_COPILOT_CLI
+	         {"copilot-cli", ""},
+#endif
+	         {"gemini-cli", "flash-lite"}})
+	{
+		PermissionRuleFixture fixture("aiReview", {});
+		fixture.app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+		fixture.app.chats.front().provider_id = fixture.session->provider_id = provider;
+		// A model saved without a provider belongs to no provider and is not sent to this one.
+		fixture.app.settings.permission_reviewer_model_id = "another-providers-model";
+		const nlohmann::json detail = CachedReviewDetail(fixture);
+		UAM_ASSERT_EQ(detail.value("reviewerProviderId", ""), provider);
+		UAM_ASSERT_EQ(detail.value("requestedModelId", "missing"), model);
+		UAM_ASSERT_EQ(fixture.app.permission_review_tasks.front().requested_model_id, model);
+	}
+}
+
+#if UAM_ENABLE_RUNTIME_CODEX_CLI
+UAM_TEST(PermissionReviewKeepsAnExplicitlyChosenReviewer)
+{
+	for (const std::string model : {"chosen-model", ""})
+	{
+		PermissionRuleFixture fixture("aiReview", {});
+		fixture.app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+		fixture.app.settings.permission_reviewer_provider_id = "codex-cli";
+		fixture.app.settings.permission_reviewer_model_id = model;
+		const nlohmann::json detail = CachedReviewDetail(fixture);
+		UAM_ASSERT_EQ(detail.value("reviewerProviderId", ""), std::string("codex-cli"));
+		UAM_ASSERT_EQ(detail.value("requestedModelId", ""), model.empty() ? std::string("gpt-5.4-mini") : model);
+	}
+}
+#endif
+
+UAM_TEST(PermissionReviewSaysWhyNoReviewerCanRun)
+{
+	const auto refused = [](PermissionRuleFixture& fixture, std::string_view why)
+	{
+		fixture.Request(1, "execute", "npm test");
+		UAM_ASSERT(fixture.Waiting(1));
+		UAM_ASSERT(fixture.app.permission_review_tasks.empty());
+		UAM_ASSERT(fixture.Diagnostic("reviewer_unavailable"));
+		const std::string shown = ShownReason(fixture);
+		if (shown.find("AI Review (unavailable): ") == std::string::npos || shown.find(why) == std::string::npos) throw TestFailure("Reason not shown: " + shown);
+	};
+	{
+		PermissionRuleFixture disabled("aiReview", {});
+		disabled.app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+		UAM_ASSERT(uam::provider_availability::Set(disabled.app.settings, "gemini-cli", "local", false));
+		refused(disabled, uam::provider_availability::DisabledReason());
+	}
+#if UAM_ENABLE_RUNTIME_ANTIGRAVITY_CLI
+	{
+		PermissionRuleFixture unsupported("aiReview", {});
+		unsupported.app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+		unsupported.app.chats.front().provider_id = unsupported.session->provider_id = "antigravity-cli";
+		refused(unsupported, "does not support text workers");
+		std::shared_ptr<AsyncProcessTaskState> state;
+		std::unique_ptr<std::jthread> worker;
+		std::string reason;
+		UAM_ASSERT(!uam::acp_detail::StartIsolatedPermissionReview(unsupported.app, "antigravity-cli", unsupported.session->pending_permission, state, worker, &reason));
+		UAM_ASSERT(reason.find("does not support text workers") != std::string::npos);
+	}
+#endif
+#if UAM_ENABLE_RUNTIME_CODEX_CLI
+	{
+		// A chosen reviewer that is unavailable is never replaced by the chat's own provider.
+		PermissionRuleFixture chosen("aiReview", {});
+		chosen.app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+		chosen.app.settings.permission_reviewer_provider_id = "codex-cli";
+		UAM_ASSERT(uam::provider_availability::Set(chosen.app.settings, "codex-cli", "local", false));
+		refused(chosen, uam::provider_availability::DisabledReason());
+		UAM_ASSERT_EQ(ReviewDetail(chosen, "reviewer_unavailable").value("reviewerProviderId", ""), std::string("codex-cli"));
+	}
+#endif
+	PermissionRuleFixture excluded("aiReview", {});
+	excluded.app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+	excluded.app.settings.excluded_provider_selections["permission_reviewer_provider_id"] = {"codex-cli", ""};
+	refused(excluded, "does not include the chosen reviewer provider");
+}
+
 UAM_TEST(PermissionReviewCacheKeyCoversOnlyPlainTypedCommands)
 {
 	PermissionRuleFixture fixture("aiReview", {});
 	fixture.app.settings.permission_ai_review_enabled = false;
 	const ChatSession& chat = fixture.app.chats.front();
 	fixture.Request(1, "execute", "npm test");
-	const std::string first = uam::acp_detail::PermissionReviewCacheKey(fixture.app, *fixture.session, chat, "gemini-cli");
+	const std::string first = uam::acp_detail::PermissionReviewCacheKey(fixture.app, *fixture.session, chat);
 	// Per-call ids do not split the key; anything else in the tool input the reviewer judged does.
 	const std::string original_input = fixture.session->pending_permission.provider_input_json;
 	fixture.session->pending_permission.provider_input_json = R"({"command":"npm test","toolCallId":"another-call"})";
-	UAM_ASSERT_EQ(uam::acp_detail::PermissionReviewCacheKey(fixture.app, *fixture.session, chat, "gemini-cli"), first);
+	UAM_ASSERT_EQ(uam::acp_detail::PermissionReviewCacheKey(fixture.app, *fixture.session, chat), first);
 	fixture.session->pending_permission.provider_input_json = R"({"command":"npm test","dangerouslyDisableSandbox":true})";
-	UAM_ASSERT(uam::acp_detail::PermissionReviewCacheKey(fixture.app, *fixture.session, chat, "gemini-cli") != first);
+	UAM_ASSERT(uam::acp_detail::PermissionReviewCacheKey(fixture.app, *fixture.session, chat) != first);
 	fixture.session->pending_permission.provider_input_json = R"({"command":"npm test","workdir":"/elsewhere"})";
-	UAM_ASSERT(uam::acp_detail::PermissionReviewCacheKey(fixture.app, *fixture.session, chat, "gemini-cli") != first);
+	UAM_ASSERT(uam::acp_detail::PermissionReviewCacheKey(fixture.app, *fixture.session, chat) != first);
 	fixture.session->pending_permission.provider_input_json = original_input;
 	fixture.session->pending_permission.execution_command = "npm test -- --watch";
-	UAM_ASSERT(uam::acp_detail::PermissionReviewCacheKey(fixture.app, *fixture.session, chat, "gemini-cli") != first);
+	UAM_ASSERT(uam::acp_detail::PermissionReviewCacheKey(fixture.app, *fixture.session, chat) != first);
 	fixture.session->pending_permission.codex_approval_payload_json = R"({"grantRoot":"/"})";
-	UAM_ASSERT(uam::acp_detail::PermissionReviewCacheKey(fixture.app, *fixture.session, chat, "gemini-cli").empty());
+	UAM_ASSERT(uam::acp_detail::PermissionReviewCacheKey(fixture.app, *fixture.session, chat).empty());
 	fixture.session->pending_permission.codex_approval_payload_json.clear();
 	fixture.session->pending_permission.kind = "edit";
-	UAM_ASSERT(uam::acp_detail::PermissionReviewCacheKey(fixture.app, *fixture.session, chat, "gemini-cli").empty());
+	UAM_ASSERT(uam::acp_detail::PermissionReviewCacheKey(fixture.app, *fixture.session, chat).empty());
 }
 
 UAM_TEST(PermissionRulesRemoteCommitsAskBelowYoloWithNoUserRules)
@@ -402,7 +527,7 @@ UAM_TEST(PermissionReviewCacheIsNotConsultedForHeldOrHighRiskRequests)
 	high_risk.app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
 	high_risk.app.settings.permission_reviewer_provider_id = "gemini-cli";
 	high_risk.Request(1, "execute", "git push origin main");
-	const std::string key = uam::acp_detail::PermissionReviewCacheKey(high_risk.app, *high_risk.session, high_risk.app.chats.front(), "gemini-cli");
+	const std::string key = uam::acp_detail::PermissionReviewCacheKey(high_risk.app, *high_risk.session, high_risk.app.chats.front());
 	high_risk.app.permission_review_cache[key] = "approve";
 	(void)uam::acp_detail::TryAutoApprovePendingPermission(high_risk.app, *high_risk.session, high_risk.app.chats.front());
 	UAM_ASSERT(high_risk.Waiting(1));

@@ -1874,9 +1874,10 @@ namespace uam
 			auto review = std::make_shared<UamControlToolReview>();
 			std::string reason;
 			const UamControlService::ToolReviewStarter& starter = ToolReviewStarterOverride();
-			const bool started = starter ? starter(app, request, review->state, review->worker, &reason)
-			                             : acp_detail::StartIsolatedPermissionReview(app, request, review->state, review->worker, &reason);
+			const bool started = starter ? starter(app, capability.provider_id, request, review->state, review->worker, &reason)
+			                             : acp_detail::StartIsolatedPermissionReview(app, capability.provider_id, request, review->state, review->worker, &reason);
 			if (started && review->state != nullptr) pending.review = std::move(review);
+			else pending.reason = reason;
 			uam::diagnostics::Write("UAM " + pending.method + ": " + (pending.review ? std::string("AI review started") : "card shown: " + reason) +
 			                        " for chat " + capability.chat_id + ".");
 		}
@@ -3863,6 +3864,9 @@ namespace uam
 				question.question = "Allow " + uam::strings::SafeLine(capability.provider_id, 64, true) +
 				                   " to create this goal in " + uam::strings::SafeLine(chat->title, 120, true) +
 				                   "? " + uam::strings::SafeLine(capability.pending_approval->objective, 2048, true);
+			// Under AI Review, say why no reviewer looked at this request first.
+			if (!computer_use && !user_question && !capability.pending_approval->reason.empty())
+				question.question += "\n" + uam::strings::SafeLine(capability.pending_approval->reason, 512, true);
 			if (user_question)
 			{
 				for (const std::string& option : capability.pending_approval->question_options)

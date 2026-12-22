@@ -597,6 +597,19 @@ describe('SettingsModal memory settings', () => {
   })
 
 
+  it('says the chat’s own provider reviews when no reviewer provider is chosen', () => {
+    useAppStore.setState({ permissionReviewerProviderId: '', permissionReviewerModelId: '' })
+    const { host, root } = renderModal()
+    act(() => host.querySelector<HTMLButtonElement>('[aria-label="Chat defaults"]')?.click())
+    const control = host.querySelector<HTMLButtonElement>('button[title="AI permission reviewer provider"]')
+    expect(control?.textContent).toContain('Same as chat')
+    act(() => control!.click())
+    const listbox = document.body.querySelector('[role="listbox"][aria-label="AI permission reviewer provider"]')
+    expect(listbox?.textContent).toContain('asks you when it cannot review')
+    expect(listbox?.textContent).not.toContain('always falls back to you')
+    act(() => root.unmount()); host.remove()
+  })
+
   it('chooses what Send does while a turn is running in Chat Defaults', () => {
     const setSteerActiveTurnOnSend = vi.fn(() => Promise.resolve(true))
     useAppStore.setState({ steerActiveTurnOnSend: false, setSteerActiveTurnOnSend })

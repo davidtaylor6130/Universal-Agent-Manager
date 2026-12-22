@@ -76,8 +76,9 @@ namespace uam
 		using ChatCreateSender = std::function<bool(AppState&, const std::string&, const std::string&, std::string*)>;
 		static void FlushChatCreateLaunchesForTests(AppState& app, const ChatCreateSender& send);
 		/// <summary>Starts UAM's AI reviewer for a goal_create or chat_create request under AI Review; production uses
-		/// the isolated provider reviewer. False, with the reason, when no review can run.</summary>
-		using ToolReviewStarter = std::function<bool(AppState&, const AcpPendingPermissionState&, std::shared_ptr<AsyncProcessTaskState>&,
+		/// the isolated provider reviewer. The calling chat's provider reviews when Settings choose none.
+		/// False, with the reason, when no review can run.</summary>
+		using ToolReviewStarter = std::function<bool(AppState&, std::string_view, const AcpPendingPermissionState&, std::shared_ptr<AsyncProcessTaskState>&,
 		                                             std::unique_ptr<std::jthread>&, std::string*)>;
 		static void SetToolReviewStarterForTests(ToolReviewStarter starter);
 		/// <summary>Applies finished AI reviews of UAM tool requests (also run by ProcessPendingRequests).</summary>

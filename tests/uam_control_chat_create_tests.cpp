@@ -744,15 +744,17 @@ namespace
 	{
 		int started = 0;
 		std::string last_input;
+		std::string chat_provider;
 		bool available = true;
 		FakeToolReviewer()
 		{
-			uam::UamControlService::SetToolReviewStarterForTests([this](uam::AppState&, const uam::AcpPendingPermissionState& request,
+			uam::UamControlService::SetToolReviewStarterForTests([this](uam::AppState&, std::string_view chat_provider_id, const uam::AcpPendingPermissionState& request,
 			    std::shared_ptr<AsyncProcessTaskState>& state, std::unique_ptr<std::jthread>&, std::string* reason)
 			{
 				if (!available) { *reason = "No reviewer."; return false; }
 				++started;
 				last_input = request.provider_input_json;
+				chat_provider = chat_provider_id;
 				state = std::make_shared<AsyncProcessTaskState>();
 				return true;
 			});
@@ -794,6 +796,7 @@ UAM_TEST(UamControlChatCreateUnderAiReviewRunsRulesThenTheReviewer)
 	UAM_ASSERT(fixture.Call("reviewed", {{"task", "Do reviewed work."}}).value("pendingApproval", false));
 	UAM_ASSERT_EQ(reviewer.started, 1);
 	UAM_ASSERT(reviewer.last_input.find("Do reviewed work.") != std::string::npos);
+	UAM_ASSERT_EQ(reviewer.chat_provider, std::string("codex-cli"));
 	UAM_ASSERT(!uam::UamControlService::PendingApprovalForChat(fixture.app, "caller").has_value());
 	std::string error;
 	UAM_ASSERT(!uam::UamControlService::ResolveApproval(fixture.app, "caller", "uam-control:caller-capability:reviewed", {{"chatCreate", {"Allow"}}}, &error));
@@ -890,6 +893,7 @@ UAM_TEST(UamControlGoalCreateFollowsThePermissionLadder)
 	UAM_ASSERT(goal("unreviewed-goal").value("pendingApproval", false));
 	card = uam::UamControlService::PendingApprovalForChat(fixture.app, "caller");
 	UAM_ASSERT(card.has_value());
+	UAM_ASSERT(card->questions.front().question.find("No reviewer.") != std::string::npos);
 	UAM_ASSERT_EQ(card->questions.front().id, std::string("goalCreate"));
 }
 

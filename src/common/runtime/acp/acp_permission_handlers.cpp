@@ -314,6 +314,62 @@ namespace
 		AppendAcpDiagnostic(session, "permission_review", std::string(status), "", std::string(request_id), false, 0, std::string(reason), detail.dump());
 	}
 
+	/// <summary>The provider and model that review requests, or why nobody can.</summary>
+	struct PermissionReviewer
+	{
+		const ProviderProfile* provider = nullptr;
+		std::string provider_id;
+		std::string model_id;           // Empty means the provider's own default model.
+		std::string unavailable_reason; // Set when provider is null.
+	};
+
+	/// <summary>The reviewer chosen in Settings, or the chat's own provider when none is chosen. A chosen reviewer that is
+	/// unavailable is never replaced by another provider. The saved reviewer model belongs to the chosen provider, so the
+	/// fallback uses the chat provider's small model.</summary>
+	PermissionReviewer ResolvePermissionReviewer(const AppState& app, std::string_view chat_provider_id)
+	{
+		PermissionReviewer reviewer;
+		reviewer.provider_id = uam::provider_ids::NormalizeCliProviderAliasOrSelf(app.settings.permission_reviewer_provider_id);
+		if (reviewer.provider_id.empty())
+		{
+			// Settings keep a chosen provider this build excludes separately (see AppSettings::excluded_provider_selections).
+			if (app.settings.excluded_provider_selections.contains("permission_reviewer_provider_id"))
+			{
+				reviewer.unavailable_reason = "AI Review left this request for the user because this build does not include the chosen reviewer provider.";
+				return reviewer;
+			}
+			reviewer.provider_id = uam::provider_ids::NormalizeCliProviderAliasOrSelf(chat_provider_id);
+		}
+		else reviewer.model_id = uam::strings::Trim(app.settings.permission_reviewer_model_id);
+		if (reviewer.model_id.empty()) reviewer.model_id = std::string(ProviderRuntimeRegistry::ResolveById(reviewer.provider_id).DefaultTextWorkerModel());
+		const ProviderProfile* provider = ProviderProfileStore::FindById(app.provider_profiles, reviewer.provider_id);
+		if (provider != nullptr && ProviderRuntime::IsRuntimeEnabled(*provider)) reviewer.provider = provider;
+		else reviewer.unavailable_reason = "AI Review left this request for the user because no available reviewer provider is configured.";
+		return reviewer;
+	}
+
+	/// <summary>Prepares the isolated reviewer process. Empty, with the reason, when this provider cannot review.</summary>
+	ProviderWorkerInvocation BuildPermissionReviewWorker(const AppState& app, const PermissionReviewer& reviewer, std::string_view prompt, std::string& reason)
+	{
+		std::string launch_error;
+		ProviderWorkerInvocation invocation = BuildProviderWorkerInvocation(app, *reviewer.provider, app.settings, prompt, reviewer.model_id, ProviderWorkerPathMode::BasePath, &launch_error);
+		if (invocation.Empty())
+			reason = "AI Review left this request for the user because " + uam::strings::NonEmptyOrFallback(reviewer.provider->title, reviewer.provider_id) + " could not review it: " +
+			    uam::strings::NonEmptyOrFallback(launch_error, std::string("the isolated reviewer could not start."));
+		return invocation;
+	}
+
+	/// <summary>Records why no reviewer ran, in the diagnostics and on the tool call the user is asked about.</summary>
+	void NoteReviewerUnavailable(AppState& app, AcpSessionState& session, const std::string& chat_id, const PermissionReviewer& reviewer, const std::string& reason)
+	{
+		AppendPermissionReviewDiagnostic(session, "reviewer_unavailable", session.pending_permission.request_id_json, reason, "deterministic_gate", false, reviewer.provider_id, reviewer.model_id);
+		if (ChatSession* owner = ChatDomainService().FindChatById(app, chat_id); owner != nullptr && !session.pending_permission.tool_call_id.empty())
+		{
+			PersistPermissionReviewDiagnostic(*owner, session, "unavailable", reason);
+			ScheduleChatSave(app, *owner, 0.0);
+		}
+	}
+
 	bool TryStartPermissionReview(AppState& app, AcpSessionState& session, const ChatSession& chat)
 	{
 		if (!ParentPermissionReviewEligible(session, chat) ||
@@ -328,16 +384,16 @@ namespace
 			return false;
 		}
 
-		const std::string provider_id = uam::provider_ids::NormalizeCliProviderAliasOrSelf(app.settings.permission_reviewer_provider_id);
+		const PermissionReviewer reviewer = ResolvePermissionReviewer(app, session.provider_id);
 		const std::string prompt = BuildPermissionReviewPrompt(session.pending_permission);
 		if (prompt.empty())
 		{
-			AppendPermissionReviewDiagnostic(session, "input_not_reviewable", session.pending_permission.request_id_json, "AI Review could not read the complete request. Review it manually.", "deterministic_gate", false, provider_id, app.settings.permission_reviewer_model_id);
+			AppendPermissionReviewDiagnostic(session, "input_not_reviewable", session.pending_permission.request_id_json, "AI Review could not read the complete request. Review it manually.", "deterministic_gate", false, reviewer.provider_id, reviewer.model_id);
 			return false;
 		}
 		if (uam::sensitive::LooksSensitiveText(prompt))
 		{
-			AppendPermissionReviewDiagnostic(session, "sensitive_input", session.pending_permission.request_id_json, "AI Review left this request for the user because its content looked sensitive.", "deterministic_gate", false, provider_id, app.settings.permission_reviewer_model_id);
+			AppendPermissionReviewDiagnostic(session, "sensitive_input", session.pending_permission.request_id_json, "AI Review left this request for the user because its content looked sensitive.", "deterministic_gate", false, reviewer.provider_id, reviewer.model_id);
 			return false;
 		}
 		if (PendingIsHighRisk(session))
@@ -346,10 +402,9 @@ namespace
 			return false;
 		}
 
-		const ProviderProfile* provider = ProviderProfileStore::FindById(app.provider_profiles, provider_id);
-		if (provider == nullptr || !ProviderRuntime::IsRuntimeEnabled(*provider))
+		if (reviewer.provider == nullptr)
 		{
-			AppendPermissionReviewDiagnostic(session, "reviewer_unavailable", session.pending_permission.request_id_json, "AI Review left this request for the user because no available reviewer provider is configured.", "deterministic_gate", false, provider_id, app.settings.permission_reviewer_model_id);
+			NoteReviewerUnavailable(app, session, chat.id, reviewer, reviewer.unavailable_reason);
 			return false;
 		}
 
@@ -357,29 +412,29 @@ namespace
 		// command in the same workspace, working directory, provider, ceiling and reviewer reuses an earlier
 		// approve/deny from this run instead of a new worker. Eligibility above is rechecked first and again when
 		// the verdict is delivered. Requests the key cannot capture completely are never cached.
-		std::string cache_key = PermissionReviewCacheKey(app, session, chat, provider->id);
+		std::string cache_key = PermissionReviewCacheKey(app, session, chat);
 		if (const auto cached = cache_key.empty() ? app.permission_review_cache.end() : app.permission_review_cache.find(cache_key); cached != app.permission_review_cache.end())
 		{
 			AsyncPermissionReviewTask task;
 			task.chat_id = chat.id;
 			task.request_id_json = session.pending_permission.request_id_json;
 			task.permission_review_incarnation = session.permission_review_incarnation;
-			task.requested_model_id = app.settings.permission_reviewer_model_id;
+			task.requested_model_id = reviewer.model_id;
 			task.cached_decision = cached->second;
 			task.state = std::make_shared<AsyncProcessTaskState>();
-			task.state->provider_id = provider->id;
+			task.state->provider_id = reviewer.provider->id;
 			task.state->result.ok = true;
 			task.state->completed = true;
 			app.permission_review_tasks.push_back(std::move(task));
-			AppendPermissionReviewDiagnostic(session, "cached", session.pending_permission.request_id_json, "AI Review reused this run's verdict for an identical request.", "session_cache", false, provider->id, app.settings.permission_reviewer_model_id);
+			AppendPermissionReviewDiagnostic(session, "cached", session.pending_permission.request_id_json, "AI Review reused this run's verdict for an identical request.", "session_cache", false, reviewer.provider->id, reviewer.model_id);
 			return true;
 		}
 
-		std::string launch_error;
-		ProviderWorkerInvocation invocation = BuildProviderWorkerInvocation(app, *provider, app.settings, prompt, app.settings.permission_reviewer_model_id, ProviderWorkerPathMode::BasePath, &launch_error);
+		std::string unavailable_reason;
+		ProviderWorkerInvocation invocation = BuildPermissionReviewWorker(app, reviewer, prompt, unavailable_reason);
 		if (invocation.Empty())
 		{
-			AppendPermissionReviewDiagnostic(session, "reviewer_unavailable", session.pending_permission.request_id_json, "AI Review left this request for the user because the isolated reviewer could not start.", "deterministic_gate", false, provider_id, app.settings.permission_reviewer_model_id);
+			NoteReviewerUnavailable(app, session, chat.id, reviewer, unavailable_reason);
 			return false;
 		}
 
@@ -388,18 +443,18 @@ namespace
 		task.request_id_json = session.pending_permission.request_id_json;
 		task.permission_review_incarnation = session.permission_review_incarnation;
 		task.command_preview = invocation.command_preview;
-		task.requested_model_id = app.settings.permission_reviewer_model_id;
+		task.requested_model_id = reviewer.model_id;
 		task.cache_key = std::move(cache_key);
 		task.state = std::make_shared<AsyncProcessTaskState>();
 		task.state->launch_time = std::chrono::steady_clock::now();
-		task.state->provider_id = provider->id;
+		task.state->provider_id = reviewer.provider->id;
 		auto state = task.state;
 		task.worker = std::make_unique<std::jthread>([state, invocation = std::move(invocation)](std::stop_token stop_token) {
 			state->result = ExecuteProviderWorkerInvocation(invocation, uam::paths::CurrentPathOrDot(), kPermissionReviewTimeoutMs, stop_token);
 			state->completed = true;
 		});
 		app.permission_review_tasks.push_back(std::move(task));
-		AppendPermissionReviewDiagnostic(session, "started", session.pending_permission.request_id_json, "AI Review started in an isolated text-only worker.", "provider_worker", false, provider->id, app.settings.permission_reviewer_model_id);
+		AppendPermissionReviewDiagnostic(session, "started", session.pending_permission.request_id_json, "AI Review started in an isolated text-only worker.", "provider_worker", false, reviewer.provider->id, reviewer.model_id);
 		return true;
 	}
 
@@ -481,7 +536,7 @@ bool CapturedReadCeilingAllowsSavedPermissionResponse(const AcpSessionState& ses
 	return false;
 }
 
-std::string PermissionReviewCacheKey(const AppState& app, const AcpSessionState& session, const ChatSession& chat, std::string_view reviewer_provider_id)
+std::string PermissionReviewCacheKey(const AppState& app, const AcpSessionState& session, const ChatSession& chat)
 {
 	const AcpPendingPermissionState& pending = session.pending_permission;
 	const std::string kind = uam::strings::ToLowerAscii(uam::strings::Trim(pending.kind));
@@ -500,7 +555,8 @@ std::string PermissionReviewCacheKey(const AppState& app, const AcpSessionState&
 	if (input.is_object())
 		for (const char* id : {"toolCallId", "tool_call_id", "callId", "call_id", "id", "itemId", "item_id", "requestId", "request_id"}) input.erase(id);
 	const std::string canonical_input = input.dump();
-	for (const std::string_view part : {reviewer_provider_id, std::string_view(app.settings.permission_reviewer_model_id), std::string_view(session.provider_id),
+	const PermissionReviewer reviewer = ResolvePermissionReviewer(app, session.provider_id);
+	for (const std::string_view part : {std::string_view(reviewer.provider_id), std::string_view(reviewer.model_id), std::string_view(session.provider_id),
 	         std::string_view(ceiling ? "ceiling" : "open"), std::string_view(kind), std::string_view(workspace), std::string_view(cwd), std::string_view(pending.execution_command),
 	         std::string_view(canonical_input), std::string_view(pending.title), std::string_view(pending.content)})
 	{
@@ -1009,7 +1065,7 @@ void AdvanceAcpPermissionQueue(AppState& app, AcpSessionState& session, const Ch
 	(void)TryAutoApprovePendingPermission(app, session, chat, error_out);
 }
 
-bool StartIsolatedPermissionReview(AppState& app, const AcpPendingPermissionState& request, std::shared_ptr<AsyncProcessTaskState>& state,
+bool StartIsolatedPermissionReview(AppState& app, std::string_view chat_provider_id, const AcpPendingPermissionState& request, std::shared_ptr<AsyncProcessTaskState>& state,
                                    std::unique_ptr<std::jthread>& worker, std::string* reason_out)
 {
 	const auto refuse = [&](std::string reason)
@@ -1021,15 +1077,14 @@ bool StartIsolatedPermissionReview(AppState& app, const AcpPendingPermissionStat
 	const std::string prompt = BuildPermissionReviewPrompt(request);
 	if (prompt.empty()) return refuse("AI Review could not read the complete request. Review it manually.");
 	if (uam::sensitive::LooksSensitiveText(prompt)) return refuse("AI Review left this request for the user because its content looked sensitive.");
-	const std::string provider_id = uam::provider_ids::NormalizeCliProviderAliasOrSelf(app.settings.permission_reviewer_provider_id);
-	const ProviderProfile* provider = ProviderProfileStore::FindById(app.provider_profiles, provider_id);
-	if (provider == nullptr || !ProviderRuntime::IsRuntimeEnabled(*provider))
-		return refuse("AI Review left this request for the user because no available reviewer provider is configured.");
-	ProviderWorkerInvocation invocation = BuildProviderWorkerInvocation(app, *provider, app.settings, prompt, app.settings.permission_reviewer_model_id, ProviderWorkerPathMode::BasePath);
-	if (invocation.Empty()) return refuse("AI Review left this request for the user because the isolated reviewer could not start.");
+	const PermissionReviewer reviewer = ResolvePermissionReviewer(app, chat_provider_id);
+	if (reviewer.provider == nullptr) return refuse(reviewer.unavailable_reason);
+	std::string unavailable_reason;
+	ProviderWorkerInvocation invocation = BuildPermissionReviewWorker(app, reviewer, prompt, unavailable_reason);
+	if (invocation.Empty()) return refuse(std::move(unavailable_reason));
 	state = std::make_shared<AsyncProcessTaskState>();
 	state->launch_time = std::chrono::steady_clock::now();
-	state->provider_id = provider->id;
+	state->provider_id = reviewer.provider->id;
 	worker = std::make_unique<std::jthread>([state, invocation = std::move(invocation)](std::stop_token stop_token) {
 		state->result = ExecuteProviderWorkerInvocation(invocation, uam::paths::CurrentPathOrDot(), kPermissionReviewTimeoutMs, stop_token);
 		state->completed = true;
@@ -1098,7 +1153,8 @@ bool PollPermissionReviewTasks(AppState& app)
 			    : result.ok && !result.output_truncated ? ParsePermissionReviewWorkerOutput(task.state->provider_id, result.output) : std::nullopt;
 			if (!decision)
 			{
-				const std::string reason = "AI Review could not make a valid decision; the request remains for the user.";
+				const std::string cause = !result.error.empty() ? " " + result.error : !result.ok && result.exit_code > 0 ? " The reviewer exited with code " + std::to_string(result.exit_code) + "." : std::string{};
+				const std::string reason = PermissionReviewReasonForDiagnostic("AI Review could not make a valid decision; the request remains for the user." + cause);
 				PersistPermissionReviewDiagnostic(*chat, *session, "error", reason);
 				AppendPermissionReviewDiagnostic(*session, result.timed_out ? "timeout" : result.canceled ? "canceled" : "invalid_result", task.request_id_json, reason, "provider_worker", false, task.state->provider_id, task.requested_model_id);
 			}
