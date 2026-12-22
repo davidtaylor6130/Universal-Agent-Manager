@@ -30,6 +30,13 @@ inline AsyncCefResult AsyncSuccess(nlohmann::json body)
 	return {true, 200, body.dump(), ""};
 }
 
+/// <summary>AsyncSuccess for text that is only shown, such as repository output: a byte that is not valid UTF-8 (a Latin-1 source
+/// file or file name) becomes U+FFFD instead of failing the whole reply. Never use it for text the person can edit and save back.</summary>
+inline AsyncCefResult AsyncDisplaySuccess(const nlohmann::json& body)
+{
+	return {true, 200, body.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace), ""};
+}
+
 inline AsyncCefResult AsyncFailure(int status, std::string error)
 {
 	return {false, status, "", std::move(error)};
