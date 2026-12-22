@@ -1,7 +1,9 @@
 name: CI
 
 on:
+  # A draft pull request runs nothing; marking it ready for review starts the checks.
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main, uam/v5-improvements, uam/v5.1-improvements]
   workflow_dispatch:
@@ -19,6 +21,7 @@ jobs:
   # with the core cases mapped from the change; macOS Intel and the full Windows suite run after merge.
   changes:
     name: Select platform jobs
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     outputs:
       native: ${{ steps.scope.outputs.native }}
@@ -51,6 +54,7 @@ jobs:
 
   security-evidence:
     name: Dependency evidence
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -69,6 +73,7 @@ jobs:
 
   docs:
     name: Documentation and script checks
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -88,6 +93,7 @@ jobs:
 
   custom-acp:
     name: Custom ACP agent (Linux)
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -98,6 +104,7 @@ jobs:
 
   frontend:
     name: Frontend
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -129,6 +136,7 @@ jobs:
   # Native jobs wait for all three rows (scripts/wait_for_remote_runners.py 3); keep that count in step with this matrix.
   remote-runner:
     name: Remote runner ${{ matrix.platform }} ${{ matrix.arch }}
+    if: ${{ !github.event.pull_request.draft }}
     strategy:
       fail-fast: false
       matrix:

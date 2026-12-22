@@ -8,6 +8,7 @@ on:
   # changes are covered after merge, as with the other Windows checks. The provider contract rows probe
   # the latest published CLIs rather than this repository's code, so they run on those pushes and weekly.
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - '.github/workflows/computer-use-companion.yml'
       - 'src/computer_use/**'
@@ -31,6 +32,7 @@ permissions:
 jobs:
   windows-runtime:
     name: External-window runtime (Windows)
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
