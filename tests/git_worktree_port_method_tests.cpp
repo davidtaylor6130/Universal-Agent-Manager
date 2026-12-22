@@ -1511,3 +1511,49 @@ UAM_TEST(GitWorktreePatchPortFailureLeavesTheWorktreeUnstaged)
 	UAM_ASSERT_EQ(PortGitOutput(fixture.worktree, "status --porcelain"), "?? new.txt");
 	fixture.AssertRetained();
 }
+
+UAM_TEST(GitWorktreeStagedPortNamesFilesThatWereNeverCommitted)
+{
+	if (!GitAvailableForTests()) return;
+	for (const std::string method : {"merge", "squash"})
+	{
+		PortFixture fixture(method);
+		// Attachment copies are chat input and ignored files are never ported, so neither refuses the port.
+		UAM_ASSERT(uam::io::WriteTextFile(fixture.worktree / ".UAM" / "attachments" / "chat" / "notes.txt", "input\n"));
+		UAM_ASSERT(uam::io::WriteTextFile(fixture.worktree / "folder" / "new file.txt", "only here\n"));
+		const ScopedEnvVar hidden("GIT_CONFIG_PARAMETERS", "'status.showUntrackedFiles=no' 'merge.ff=false'");
+		const uam::GitWorktreeOperationResult refused = Port(fixture);
+		if (refused.ok || refused.message.find("folder/new file.txt.") == std::string::npos || refused.message.find("notes.txt") != std::string::npos) throw TestFailure(method + ": " + refused.message);
+		UAM_ASSERT(refused.port_state.empty() && refused.operation_receipt.empty());
+		UAM_ASSERT(!fs::exists(fixture.source / "chat.txt"));
+		fixture.AssertRetained();
+
+		fs::remove_all(fixture.worktree / "folder");
+		const uam::GitWorktreeOperationResult staged = Port(fixture);
+		if (!staged.ok || staged.port_state != "staged") throw TestFailure(method + ": " + staged.message);
+	}
+}
+
+UAM_TEST(GitWorktreeStagedPortSaysWhenNothingWasCommitted)
+{
+	if (!GitAvailableForTests()) return;
+	for (const std::string method : {"merge", "squash"})
+		for (const bool copied : {false, true})
+		{
+			PortFixture fixture(method);
+			if (!copied) WorktreeGit(fixture, "reset --hard " + fixture.source_head);
+			else
+			{
+				// The source already has the same content under a commit of its own, so only a merge has history left to record.
+				UAM_ASSERT(uam::io::WriteTextFile(fixture.source / "chat.txt", "committed chat change\n"));
+				SourceCommit(fixture, "copied");
+			}
+			const uam::GitWorktreeOperationResult ported = Port(fixture);
+			const bool merging = method == "merge" && copied;
+			UAM_ASSERT(ported.ok);
+			if ((ported.message.find("no committed changes to port") == std::string::npos) != merging) throw TestFailure(method + ": " + ported.message);
+			UAM_ASSERT_EQ(RunGitForTest(fixture.source, "rev-parse --verify --quiet MERGE_HEAD"), merging);
+			UAM_ASSERT(PortGitOutput(fixture.source, "status --porcelain").empty());
+			UAM_ASSERT(fs::exists(fixture.worktree));
+		}
+}

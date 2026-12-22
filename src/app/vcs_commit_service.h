@@ -251,6 +251,8 @@ namespace uam
 		bool conflicts = false;
 		/// Workspace-relative paths left conflicted, when `conflicts` is set.
 		std::vector<std::string> conflicted_files;
+		/// Git: the current branch already held everything on the chosen branch, so nothing changed.
+		bool up_to_date = false;
 		/// The merge commit after a clean merge or a committed one; for an SVN Preview, the pinned repository revision.
 		std::string revision;
 		/// After an abort: tracked files that still differ from the commit before the merge. Git's abort keeps edits that

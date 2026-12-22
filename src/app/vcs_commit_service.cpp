@@ -2392,6 +2392,12 @@ namespace uam
 					merge.error = "The branch '" + name + "' was not found.";
 					return merge;
 				}
+				const ProcessExecutionResult contained = run({"merge-base", "--is-ancestor", ref, "HEAD"}, kVcsCommandTimeoutMs);
+				if (CommandSucceeded(contained))
+				{
+					merge.ok = merge.up_to_date = true;
+					return merge;
+				}
 				merge.error = GitMergeOverwriteRefusal(run, ref);
 				if (!merge.error.empty()) return merge;
 				// The full ref cannot resolve to a same-named tag; the message names the branch as Git's own would.

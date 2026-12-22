@@ -1790,6 +1790,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       return {
         ok: true,
         conflicts: data.conflicts === true,
+        ...(data.upToDate === true ? { upToDate: true } : {}),
         conflictedFiles: Array.isArray(data.conflictedFiles) ? data.conflictedFiles.filter((path): path is string => typeof path === 'string' && path.length > 0) : [],
         remainingFiles: Array.isArray(data.remainingFiles) ? data.remainingFiles.filter((path): path is string => typeof path === 'string' && path.length > 0) : [],
         revision: stringOr(data.revision),

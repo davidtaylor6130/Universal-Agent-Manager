@@ -903,6 +903,21 @@ namespace uam
 			return GitCommand(repo, "add -A", error_out, stop_token) && GitCommand(repo, "reset -q -- .UAM/attachments", error_out, stop_token);
 		}
 
+		/// Every changed, new or conflicted file that no commit in `repo` holds yet, attachment copies aside.
+		bool UncommittedFiles(const std::filesystem::path& repo, std::vector<std::string>& files, std::string& error, std::stop_token stop_token = {})
+		{
+			const ProcessExecutionResult status = RunCommand(BuildGitCommandInDirectory(repo, "status --porcelain=v1 -z --no-renames --untracked-files=all" + OutsideAttachmentCopies()), kVcsCommandTimeoutMs, stop_token);
+			if (!CommandSucceeded(status) || status.output_truncated)
+			{
+				error = CommandOutputAndErrorOr(status, "Could not read the worktree's uncommitted files.");
+				return false;
+			}
+			// `XY <path>` per entry; `--no-renames` keeps every entry to one path.
+			for (const std::string& entry : GitPathList(status.output))
+				if (entry.size() > 3) files.push_back(entry.substr(3));
+			return true;
+		}
+
 		bool IsDirty(const std::filesystem::path& repo, bool* dirty_out, std::string* error_out = nullptr, std::stop_token stop_token = {}, const std::string& pathspec = {})
 		{
 			if (dirty_out != nullptr)
@@ -3133,6 +3148,10 @@ namespace uam
 			    !SamePortPath(uam::paths::PathFromUtf8(top), worktree) ||
 			    chat.workspace_base_ref.empty())
 			{ result.message = "Workspace branch, baseline or repository ownership changed."; return result; }
+			std::vector<std::string> uncommitted;
+			if (!UncommittedFiles(worktree, uncommitted, result.message, stop)) return result;
+			if (!uncommitted.empty())
+			{ result.message = "Merge and squash port only what is committed on the chat's branch. Commit or remove these files in its worktree first: " + vcs_command::NameSome(uncommitted) + "."; return result; }
 			for (const std::filesystem::path& directory : {source, worktree})
 			{
 				if (!GitOutput(directory, "status --porcelain --untracked-files=no", &dirty, &result.message) || !dirty.empty())
@@ -3147,6 +3166,9 @@ namespace uam
 			}
 			std::string common_base;
 			if (!SharedPortBase(source, worktree, common_base, result.message, stop)) return result;
+			constexpr std::string_view kNothingToPort = "The chat has no committed changes to port. Nothing was staged, and its worktree was kept.";
+			if (common_base == worktree_sha)
+			{ result.ok = true; result.message = kNothingToPort; return result; }
 			result.message = GitMergeOverwriteRefusal(LocalGitRunner(source, stop), worktree_sha);
 			if (!result.message.empty()) return result;
 			const std::filesystem::path receipt_root = app.data_root / ".worktree-ports";
@@ -3170,16 +3192,19 @@ namespace uam
 #endif
 			const ProcessExecutionResult operation = RunCommand(environment + BuildGitCommandInDirectory(source,
 			    "-c credential.interactive=false -c core.askPass= -c core.hooksPath=" + uam::shell::EscapeArg(hooks) +
-			    " merge " + (method == "merge" ? "--no-ff --no-commit " : "--squash --no-commit ") + uam::shell::EscapeArg(worktree_sha)), kVcsCommandTimeoutMs, stop);
+			    " merge " + (method == "merge" ? "--no-ff --no-commit " : "--squash --ff --no-commit ") + uam::shell::EscapeArg(worktree_sha)), kVcsCommandTimeoutMs, stop);
 			std::string conflicts;
 			const bool inspected = GitOutput(source, "diff --name-only --diff-filter=U", &conflicts, &result.message);
-			result.port_state = CommandSucceeded(operation) ? "staged" : inspected && !conflicts.empty() ? "conflicts" : operation.canceled || operation.timed_out ? "interrupted" : "failed";
+			// A squash whose changes are all in the source already stages nothing and leaves no merge to commit.
+			std::string staged;
+			const bool nothing_staged = CommandSucceeded(operation) && method == "squash" && GitOutput(source, "diff --cached --name-only", &staged) && staged.empty();
+			result.port_state = nothing_staged ? "unchanged" : CommandSucceeded(operation) ? "staged" : inspected && !conflicts.empty() ? "conflicts" : operation.canceled || operation.timed_out ? "interrupted" : "failed";
 			receipt["state"] = result.port_state;
 			receipt["conflicts"] = conflicts;
 			if (!uam::io::WriteTextFile(result.operation_receipt, receipt.dump()))
 			{ result.message = "Git finished but its result could not be saved; check the source folder."; return result; }
 			result.ok = CommandSucceeded(operation);
-			result.message = result.ok ? "Changes are staged in the source folder; review and commit them to finish." :
+			result.message = nothing_staged ? std::string(kNothingToPort) : result.ok ? "Changes are staged in the source folder; review and commit them to finish." :
 			    result.port_state == "conflicts" ? "Porting left conflicts to resolve in the source folder; the chat worktree was kept." : CommandOutputAndErrorOr(operation, "Git refused to stage the port operation.");
 			return result;
 		}

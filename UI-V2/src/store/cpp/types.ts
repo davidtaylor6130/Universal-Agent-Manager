@@ -1245,6 +1245,8 @@ export interface VcsMergeResult {
   ok: boolean
   /** The merge stopped with conflicts; the workspace stays mid-merge until they are resolved and committed, or the merge is aborted. */
   conflicts: boolean
+  /** Git: the current branch already held everything on the chosen branch, so nothing changed. */
+  upToDate?: boolean
   conflictedFiles: string[]
   /** The merge commit after a clean merge or a committed one; for an SVN preview, the repository revision it pinned. */
   revision: string
