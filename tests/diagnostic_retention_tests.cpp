@@ -1,6 +1,8 @@
 #include "test_harness.h"
+#include "injected_acp_input.h"
 #include "common/runtime/acp/acp_session_internal.h"
 #include "common/runtime/acp/acp_session_runtime.h"
+#include "common/secrets/secret_redactor.h"
 #include "common/utils/diagnostic_log.h"
 #include "common/utils/log_redaction.h"
 #include "common/utils/stage_timing_summary.h"
@@ -285,6 +287,54 @@ UAM_TEST(DiagnosticLogSummarisesResumedConversationsForEveryProvider)
 		UAM_ASSERT(uam::strings::Contains(written, std::string("method=") + item.method + " request_id=7 detail=\"result=bytes=" + std::to_string(nlohmann::json::parse(item.result).dump().size()) + " " + item.shown + "\""));
 		UAM_ASSERT(!uam::strings::Contains(written, "private"));
 	}
+}
+
+UAM_TEST(DiagnosticLogCountsAnswersAndHidesSecretOnes)
+{
+	uam::secrets::ResetForTests();
+	struct Forget { ~Forget() { uam::secrets::ResetForTests(); } } forget;
+	CapturedLog log;
+	uam::AppState app;
+	app.data_root = log.temp.root / "data";
+	ChatSession chat;
+	chat.id = "chat-answers";
+	chat.provider_id = "codex-cli";
+	app.chats.push_back(chat);
+	auto owned = std::make_unique<uam::AcpSessionState>();
+	uam::AcpSessionState& session = *owned;
+	session.chat_id = chat.id;
+	session.provider_id = chat.provider_id;
+	session.protocol_kind = "codex-app-server";
+	InjectedAcpInput input;
+	input.Attach(session);
+	session.processing = session.waiting_for_user_input = true;
+	session.pending_user_input.request_id_json = "7";
+	uam::AcpUserInputQuestionState name;
+	name.id = "What is your name?";
+	uam::AcpUserInputQuestionState key;
+	key.id = "key";
+	key.is_secret = true;
+	uam::AcpUserInputQuestionState region = key;
+	region.id = "region";
+	region.options = {{"Production", ""}};
+	session.pending_user_input.questions = {name, key, region};
+	app.acp_sessions.push_back(std::move(owned));
+	std::string error;
+	UAM_ASSERT(uam::ResolveAcpUserInput(app, chat.id, "7", {{name.id, {"Private Person"}}, {"key", {"hunter2-typed"}}, {"region", {"Production"}}}, &error));
+	const std::string written = log.Text();
+	UAM_ASSERT(uam::strings::Contains(written, "event=write reason=sent"));
+	UAM_ASSERT(uam::strings::Contains(written, "response_result=bytes="));
+	UAM_ASSERT(uam::strings::Contains(written, " answers=3\""));
+	for (const char* typed : {"Private Person", "What is your name", "hunter2"}) UAM_ASSERT(!uam::strings::Contains(written, typed));
+	// A diagnostic field is cut before the line is written, so a value across that cut must already be hidden.
+	uam::acp_detail::AppendAcpDiagnostic(session, "provider", "note", "", "", false, 0, std::string(505, '.') + "hunter2-typed", "");
+	UAM_ASSERT(!uam::strings::Contains(log.Text(), "hunter2"));
+	// A provider that repeats the secret answer later is covered too; an offered option stays ordinary text.
+	UAM_ASSERT_EQ(uam::secrets::Scrub("echo hunter2-typed to Production"), std::string("echo [redacted secret] to Production"));
+	// The provider still receives the answers as typed.
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+	while (!uam::strings::Contains(input.Bytes(), "\n") && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	UAM_ASSERT(uam::strings::Contains(input.Bytes(), "hunter2-typed") && uam::strings::Contains(input.Bytes(), "Private Person"));
 }
 
 UAM_TEST(DiagnosticLogKeepsReviewOutcomesWithoutTheReviewersText)

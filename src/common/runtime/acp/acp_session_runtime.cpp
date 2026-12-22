@@ -88,6 +88,7 @@
 #include "cef/cef_push.h"
 #include "common/runtime/acp/acp_tool_kinds.h"
 #include "common/runtime/app_time.h"
+#include "common/secrets/secret_redactor.h"
 #include "common/utils/nlohmann_json_utils.h"
 #include "common/utils/parse_utils.h"
 #include "common/utils/range_utils.h"
@@ -8115,6 +8116,17 @@ For desktop observation and input, use only the provider's built-in controller; 
 				*error_out = "This question is no longer active.";
 			}
 			return false;
+		}
+
+		// A secret answer joins the values hidden from the log and from provider output before anything is built from it.
+		// An offered option is ordinary text, already shown with the question.
+		for (const AcpUserInputQuestionState& question : session->pending_user_input.questions)
+		{
+			const auto answered = answers.find(question.id);
+			if (!question.is_secret || answered == answers.end()) continue;
+			for (const std::string& value : answered->second)
+				if (std::ranges::find(question.options, value, &AcpUserInputOptionState::label) == question.options.end())
+					(void)uam::secrets::Register(value);
 		}
 
 		const IProviderRuntime& runtime = ProviderRuntimeRegistry::ResolveById(session->provider_id);
