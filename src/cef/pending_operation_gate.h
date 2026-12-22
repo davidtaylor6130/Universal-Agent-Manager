@@ -37,4 +37,16 @@ namespace uam::cef
 		        action == "deleteFolders" || action == "rescanFolderChats")
 		    ? "An earlier deletion is not finished. Choose Try again in its notification on the computer running UAM, then repeat this." : std::string_view{};
 	}
+
+	/// <summary>
+	/// Actions only a person takes in a chat, on the desktop or the phone: each renews that chat's UAM tool access.
+	/// Terminal keystrokes renew it in their own handler, once one is submitted. Automations, wake-ups and goal turns do not come through the bridge.
+	/// </summary>
+	inline bool IsUserChatActivity(std::string_view action)
+	{
+		return action == "sendAcpPrompt" || action == "retryFailedMessage" || action == "manageQueuedAcpPrompt" || action == "resumeQueuedAcpPrompts" ||
+		       action == "steerCliTerminal" || action == "compactAcpSession" || action == "submitManagedSubagentFollowup" ||
+		       action == "resolveAcpPermission" || action == "resolveAcpUserInput" || action == "submitSecretRequest" ||
+		       action == "setGoal" || action == "resumeGoal" || action == "updateGoalObjective";
+	}
 }

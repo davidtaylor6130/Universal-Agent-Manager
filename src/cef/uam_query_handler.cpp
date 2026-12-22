@@ -3,6 +3,7 @@
 #include "app/timer_service.h"
 #include "cef/uam_bridge_request.h"
 #include "cef/pending_operation_gate.h"
+#include "app/uam_control_service.h"
 #include "cef/uam_cef_security.h"
 #include "common/chat/attachment_payload.h"
 #include "common/companion/protocol.h"
@@ -612,6 +613,8 @@ bool UamQueryHandler::DispatchAction(std::string_view action, CefRefPtr<CefBrows
 	{
 		if (route.action == action)
 		{
+			// First, so an answer to a waiting UAM card is accepted even after the tools paused.
+			if (uam::cef::IsUserChatActivity(action)) uam::UamControlService::RenewForUserActivity(m_app, chat_id);
 			(this->*route.handler)(browser, payload, cb);
 			if (m_app.poll_after_action) m_app.poll_after_action();
 			return true;

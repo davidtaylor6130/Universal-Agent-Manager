@@ -2162,6 +2162,9 @@ void UamQueryHandler::HandleResumeAgentRun(CefRefPtr<CefBrowser> browser, const 
 		cb->Failure(409, FailureDetailOrFallback(error, "Managed run could not be resumed."));
 		return;
 	}
+	// The request names only the run, so its chat's UAM tools are renewed here rather than with the other user actions.
+	if (const auto run = std::ranges::find(m_app.agent_runs, new_run_id, &AgentRun::id); run != m_app.agent_runs.end())
+		uam::UamControlService::RenewForUserActivity(m_app, run->root_chat_id);
 	uam::PushStateUpdateIfChanged(browser, m_app);
 	cb->Success(nlohmann::json{{"runId", new_run_id}, {"status", "queued"}}.dump());
 }
