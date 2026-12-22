@@ -35,6 +35,7 @@ UAM_TEST(DeletionNativeCleanupFailurePreservesRecoveryEvidence)
 	uam::CommitWorkspaceDeletion(app, task);
 	UAM_ASSERT(task.metadata_saved && !task.commit_rejected);
 	UAM_ASSERT(!uam::CleanupWorkspaceDeletion(task));
+	UAM_ASSERT(task.failure_detail.find("provider history could not be removed") != std::string::npos);
 	UAM_ASSERT(fs::exists(app.data_root / "deletion-transaction.json"));
 	UAM_ASSERT(fs::exists(app.data_root / ".deletion-transaction"));
 	UAM_ASSERT_EQ(ReadFile(collision / "keep.txt"), "private failure fixture");

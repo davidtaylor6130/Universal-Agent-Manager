@@ -3411,10 +3411,18 @@ UAM_TEST(FolderDeletionRetainsJournalUntilNativeWorkspaceCanBeStaged)
 	UAM_ASSERT(DeleteFolderById(app, folder_id));
 	UAM_ASSERT(fs::exists(app.data_root / "deletion-transaction.json"));
 	UAM_ASSERT(fs::exists(source / "history.json"));
-	UAM_ASSERT(!uam::RecoverPendingDeletionTransaction(app));
+	// The deletion stays pending and says which workspace is left; starting again keeps both the record and the history.
+	UAM_ASSERT(app.pending_deletion && app.pending_deletion->detail.find("Workspace \"Workspace\"") != std::string::npos);
+	uam::AppState restarted;
+	restarted.data_root = app.data_root;
+	restarted.provider_profiles = app.provider_profiles;
+	UAM_ASSERT(!uam::RecoverPendingDeletionTransaction(restarted));
+	UAM_ASSERT(restarted.pending_deletion && restarted.pending_deletion->detail.find("Workspace \"Workspace\"") != std::string::npos);
+	UAM_ASSERT(fs::exists(app.data_root / "deletion-transaction.json"));
 	UAM_ASSERT(fs::exists(source / "history.json"));
 	fs::remove(staged);
 	UAM_ASSERT(uam::RecoverPendingDeletionTransaction(app));
+	UAM_ASSERT(!app.pending_deletion);
 	UAM_ASSERT(uam::RecoverPendingDeletionTransaction(app));
 	UAM_ASSERT(!fs::exists(source));
 	UAM_ASSERT(!fs::exists(staged));
@@ -3476,6 +3484,79 @@ UAM_TEST(NativeWorkspaceDeletionResumesStagedCleanupWithoutDeletingNewHistory)
 		UAM_ASSERT(ChatHistorySyncService().DeleteNativeWorkspaceHistoryForFolder(app, folder, &error));
 		UAM_ASSERT(fs::exists(source / "chats" / "new.json"));
 	}
+}
+
+UAM_TEST(UnfinishedWorkspaceDeletionRemovesHistorySetAsideAfterTheDirectoryIsUsedAgain)
+{
+	TempDir temp("uam-folder-set-aside-reused");
+	const fs::path gemini_home = temp.root / "gemini-home";
+	const fs::path workspace = temp.root / "workspace";
+	const fs::path source = gemini_home / ".gemini" / "tmp" / "project";
+	const fs::path staged = gemini_home / ".gemini" / ".uam-deleted-project";
+	ScopedEnvVar gemini_home_env("GEMINI_CLI_HOME", gemini_home.string());
+	fs::create_directories(workspace);
+	const fs::path data_root = temp.root / "data";
+	const ChatFolder deleted{"deleted", "Deleted", workspace.string(), false};
+	const ChatFolder added_again{"added-again", "Added again", workspace.string(), false};
+	UAM_ASSERT(ChatFolderStore::Save(data_root, {added_again}));
+	UAM_ASSERT(ChatFolderStore::Save(data_root / ".deletion-transaction", {deleted}));
+	UAM_ASSERT(uam::io::WriteTextFileWithBackup(data_root / "deletion-transaction.json",
+	    nlohmann::json{{"version", 2}, {"complete", true}, {"folderIds", {deleted.id}}, {"chatIds", nlohmann::json::array()}}.dump()));
+	// An earlier try moved the old history aside; since then the user added the directory again and made new history.
+	UAM_ASSERT(uam::io::WriteTextFileWithBackup(data_root / ".deletion-transaction" / "native-workspace.json",
+	    nlohmann::json{{"workspaces", {{deleted.id, {{"source", source.string()}, {"staged", true}}}}}}.dump()));
+	fs::create_directories(staged);
+	UAM_ASSERT(uam::io::WriteTextFile(staged / "old.json", "old"));
+	fs::create_directories(source);
+	UAM_ASSERT(uam::io::WriteTextFile(source / ".project_root", workspace.string()));
+	UAM_ASSERT(uam::io::WriteTextFile(source / "new.json", "new"));
+	uam::AppState app;
+	app.data_root = data_root;
+	app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+	UAM_ASSERT(uam::RecoverPendingDeletionTransaction(app));
+	UAM_ASSERT(!fs::exists(staged));
+	UAM_ASSERT_EQ(ReadFile(source / "new.json"), "new");
+	UAM_ASSERT_EQ(ChatFolderStore::Load(data_root).size(), std::size_t{1});
+}
+
+UAM_TEST(UnreadableWorkspaceListKeepsTheWorkspaceDeletionPendingAndHidden)
+{
+	TempDir temp("uam-folder-pending-unreadable-list");
+	ScopedEnvVar gemini_home_env("GEMINI_CLI_HOME", (temp.root / "gemini-home").string());
+	const ChatFolder doomed{"doomed", "Doomed", (temp.root / "doomed").string(), false};
+	const ChatFolder kept{"kept", "Kept", (temp.root / "kept").string(), false};
+	const auto chat_in = [](const ChatFolder& folder)
+	{
+		ChatSession chat;
+		chat.id = "chat-" + folder.id;
+		chat.folder_id = folder.id;
+		chat.provider_id = uam::provider_ids::kCodexCli;
+		chat.workspace_directory = folder.directory;
+		chat.messages.push_back({MessageRole::User, "text"});
+		return chat;
+	};
+	for (const ChatFolder& folder : {doomed, kept}) UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat_in(folder)));
+	UAM_ASSERT(ChatRepository::SaveChat(temp.root / ".deletion-transaction", chat_in(doomed)));
+	UAM_ASSERT(ChatFolderStore::Save(temp.root / ".deletion-transaction", {doomed, kept}));
+	UAM_ASSERT(uam::io::WriteTextFileWithBackup(temp.root / "deletion-transaction.json",
+	    nlohmann::json{{"version", 2}, {"complete", true}, {"folderIds", {doomed.id}}, {"chatIds", {"chat-doomed"}}}.dump()));
+	const std::string damaged = "folders_format_version=1\n\n[folder]\nid=doomed\ntitle=Doomed\n\n[folder]\nid=kept\ntit";
+	UAM_ASSERT(uam::io::WriteTextFile(temp.root / "folders.txt", damaged));
+
+	uam::AppState app;
+	app.data_root = temp.root;
+	app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+	UAM_ASSERT(!uam::RecoverPendingDeletionTransaction(app));
+	UAM_ASSERT(app.pending_deletion.has_value());
+	app.folders = ChatFolderStore::Load(temp.root);
+	uam::HidePendingDeletionFolders(temp.root, app.folders);
+	UAM_ASSERT(std::ranges::none_of(app.folders, [](const ChatFolder& folder) { return folder.id == "doomed"; }));
+	ChatHistorySyncService().LoadSidebarChats(app, ChatRepository::LoadLocalChatSummaries(temp.root), {});
+	UAM_ASSERT_EQ(app.chats.size(), std::size_t{1});
+	UAM_ASSERT_EQ(app.chats.front().id, "chat-kept");
+	// Nothing was removed or rewritten while the list cannot be read.
+	UAM_ASSERT_EQ(ReadFile(temp.root / "folders.txt"), damaged);
+	UAM_ASSERT(ChatRepository::LoadLocalChat(temp.root, "chat-doomed").has_value());
 }
 
 UAM_TEST(NativeWorkspaceBatchRecoveryKeepsIndependentCompletedRecords)

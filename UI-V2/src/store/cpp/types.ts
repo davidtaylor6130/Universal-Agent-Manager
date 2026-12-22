@@ -1331,6 +1331,7 @@ export interface CppAppState {
   shellActionNotification?: string
   statusLine?: string
   deletionProgress?: CppDeletionProgress
+  pendingDeletion?: CppPendingDeletion | null
 }
 
 export interface CppDeletionProgress {
@@ -1338,6 +1339,13 @@ export interface CppDeletionProgress {
   completed: number
   total: number
   currentLabel?: string
+}
+
+/** Deleted items whose files could not be removed yet; `attempt` grows each time a try fails. */
+export interface CppPendingDeletion {
+  detail: string
+  attempt: number
+  retrying: boolean
 }
 
 export interface CppCompanionUnchangedState {
@@ -1371,6 +1379,8 @@ export interface CppStatePatch {
   timers?: { notices: TimerNotice[] }
   shellActionNotification?: string
   statusLine?: string
+  /** Absent means unchanged; null means cleared. */
+  pendingDeletion?: CppPendingDeletion | null
 }
 
 export interface CliBinding {

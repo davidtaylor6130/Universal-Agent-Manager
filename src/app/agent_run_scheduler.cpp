@@ -27,6 +27,7 @@
 
 #include "app/managed_subagent_control_service.h"
 #include "app/chat_domain_service.h"
+#include "app/chat_lifecycle_service.h"
 #include "app/runtime_orchestration_services.h"
 #include "common/chat/chat_repository.h"
 #include "common/chat/chat_transcript_snapshot.h"
@@ -4134,11 +4135,13 @@ namespace uam
 	std::size_t AgentRunScheduler::RequestStartupStops(AppState& app, const std::vector<std::string>& interrupted_run_ids)
 	{
 		std::size_t requested = 0;
+		const PendingDeletionItems pending_deletion = ReadPendingDeletionItems(app.data_root);
 		for (const std::string& id : interrupted_run_ids)
 		{
 			const AgentRun* run = FindRun(app, id);
 			// A version-2 record has no runtime owner after a restart, so the ordinary Stop path cannot be asked for it.
 			if (!run || run->managed_continuation || run->status != "interrupted" || ChatDomainService().FindChatById(app, run->transcript_chat_id)) continue;
+			if (pending_deletion.chat_ids.contains(run->transcript_chat_id)) continue; // Already deleted; only its files are left.
 			auto chat = ChatRepository::LoadLocalChat(app.data_root, run->transcript_chat_id, false, nullptr, false);
 			// A local child has no saved identity that proves a surviving process is the same one, so none is killed.
 			if (!chat || chat->agent_run_id != id || chat->imported_read_only || chat->execution_host_id.empty() || chat->execution_host_id == execution_hosts::kLocalHostId ||

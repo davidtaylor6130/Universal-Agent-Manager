@@ -204,10 +204,6 @@ class UamQueryHandler : public CefMessageRouterBrowserSide::Handler
 	};
 	std::unordered_map<std::string, UnconfirmedNativeMediaHistory> m_unconfirmedNativeMediaHistory;
 	bool m_workspaceDeletionPending = false;
-	// A deletion's commit was rejected: its recovery record completes it at restart, its chats stay fenced until
-	// then, and no other deletion can start. Nothing else in the app is held.
-	bool m_deletionAwaitsRestart = false;
-	std::unordered_set<std::string> m_chatsDeletedAtRestart;
 	// Chats whose last-opened value could not be written to a stale summary: an ordinary background save is queued
 	// for each once the history read started by the same selection has finished with the file.
 	std::unordered_set<std::string> m_recencySaveAfterRead;
@@ -448,6 +444,7 @@ class UamQueryHandler : public CefMessageRouterBrowserSide::Handler
 	void HandleCreateFolder(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb);
 	void HandleRenameFolder(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb);
 	void HandleDeleteFolders(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb);
+	void HandleRetryPendingDeletion(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb);
 	void StartWorkspaceDeletion(CefRefPtr<CefBrowser> browser, const std::vector<std::string>& folder_ids, CefRefPtr<Callback> cb);
 	void StartChatDeletion(CefRefPtr<CefBrowser> browser, const std::vector<std::string>& chat_ids, bool single_chat, CefRefPtr<Callback> cb);
 	void StartPreparedDeletion(CefRefPtr<CefBrowser> browser, std::shared_ptr<uam::WorkspaceDeletionTask> task, bool single_chat, CefRefPtr<Callback> cb);

@@ -42,6 +42,7 @@ import type {
   CppChat,
   CppCliDebugState,
   CppDeletionProgress,
+  CppPendingDeletion,
   CppCliDebugTerminal,
   CppFolder,
   CppGoal,
@@ -2447,6 +2448,7 @@ export function sanitizeCppAppState(value: unknown): CppAppState | null {
     shellActionNotification: stringOr(value.shellActionNotification),
     statusLine: stringOr(value.statusLine),
     deletionProgress: sanitizeDeletionProgress(value.deletionProgress),
+    pendingDeletion: sanitizePendingDeletion(value.pendingDeletion) ?? null,
   }
 }
 
@@ -2463,6 +2465,14 @@ export function sanitizeDeletionProgress(value: unknown): CppDeletionProgress | 
     total: all,
     currentLabel: isString(value.currentLabel) ? value.currentLabel : undefined,
   }
+}
+
+/** null means nothing is pending; undefined means the value is absent or malformed, so a patch keeps the current one. */
+function sanitizePendingDeletion(value: unknown): CppPendingDeletion | null | undefined {
+  if (value === null) return null
+  if (!isRecord(value) || !isString(value.detail) || !value.detail.trim()) return undefined
+  if (!Number.isSafeInteger(value.attempt) || (value.attempt as number) < 1) return undefined
+  return { detail: value.detail, attempt: value.attempt as number, retrying: value.retrying === true }
 }
 
 function sanitizeProviderModelCatalogs(value: unknown): ProviderModelCatalog[] {
@@ -2736,5 +2746,6 @@ export function sanitizeCppStatePatch(value: unknown): CppStatePatch | null {
     timers: value.timers !== undefined ? sanitizeTimers(value.timers) : undefined,
     shellActionNotification: value.shellActionNotification !== undefined ? stringOr(value.shellActionNotification) : undefined,
     statusLine: value.statusLine !== undefined ? stringOr(value.statusLine) : undefined,
+    pendingDeletion: sanitizePendingDeletion(value.pendingDeletion),
   }
 }

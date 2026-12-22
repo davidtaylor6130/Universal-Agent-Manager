@@ -28,6 +28,7 @@ import type {
   CppSettings,
   CppCliDebugState,
   CppDeletionProgress,
+  CppPendingDeletion,
   EditorFileAssociation,
   GitWorktreeResult,
   GitWorktreeStatus,
@@ -237,6 +238,8 @@ export interface AppState extends VoiceInputSettings, VcsStorageSettings {
   shellActionNotification: string
   statusLine: string
   deletionProgress?: CppDeletionProgress
+  /** Deleted items whose files could not be removed yet; native-owned, null when nothing is pending. */
+  pendingDeletion: CppPendingDeletion | null
   workspaceFolderRecoveryError: string
 
   // UI
@@ -423,6 +426,8 @@ export interface AppState extends VoiceInputSettings, VcsStorageSettings {
   workspaceDeletionError: string
   deleteFolder: (id: string) => Promise<boolean>
   deleteFolders: (ids: string[]) => Promise<boolean>
+  /** Tries again to remove what an earlier deletion left; settles when the try ended. */
+  retryPendingDeletion: () => Promise<void>
   browseFolderDirectory: (currentValue: string) => Promise<string | null>
   listRemoteDirectories: (executionHostId: string, directory: string) => Promise<RemoteDirectoryBrowseResult>
   setCustomIcon: (targetType: CustomIconTarget, targetId: string, icon: CustomIconInput) => Promise<boolean>

@@ -135,6 +135,11 @@ UAM_TEST(NativeSubchatImportFollowsParentLinksNestedChildrenAndIsIdempotent)
 		for (const auto& candidate : ready.candidates) UAM_ASSERT(candidate.native_session_id == "ses_parent" || candidate.native_session_id == "ses_other");
 		const auto parent_row = std::ranges::find_if(ready.candidates, [](const auto& candidate) { return candidate.native_session_id == "ses_parent"; });
 		std::string error;
+		// An import would wait for chats a refused deletion still holds, and another try at that deletion for the import.
+		fixture.app.pending_deletion = uam::PendingDeletion{"Nothing was deleted yet.", 1, false, {"chat-held"}};
+		UAM_ASSERT(!service.Decide(fixture.app, ready.generation, {parent_row->candidate_id}, {}, &error));
+		UAM_ASSERT(error.find("Try again") != std::string::npos);
+		fixture.app.pending_deletion.reset();
 		UAM_ASSERT(service.Decide(fixture.app, ready.generation, {parent_row->candidate_id}, {}, &error));
 		fixture.Wait(service);
 		UAM_ASSERT_EQ(Joined(service.Snapshot().errors), std::string{});
