@@ -895,6 +895,7 @@ export interface CppSettings extends VoiceInputSettings, Partial<VcsStorageSetti
   sidebarPinnedChatOrder?: string[]
   sidebarActiveChatOrder?: string[]
   steerActiveTurnOnSend?: boolean
+  gettingStartedPending?: boolean
   permissionCommandRules?: PermissionCommandRule[]
   permissionAiReviewEnabled?: boolean
   gitEnabled?: boolean

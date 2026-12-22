@@ -96,6 +96,7 @@ constexpr std::string_view kActiveProviderIdKey = "active_provider_id";
 	constexpr std::string_view kGoalMaxLoopIterationsKey = "goal_max_loop_iterations";
 	constexpr std::string_view kGoalTokenBudgetKey = "goal_token_budget";
 	constexpr std::string_view kAcpTurnOutputLimitMiBKey = "acp_turn_output_limit_mib";
+	constexpr std::string_view kGettingStartedPendingKey = "getting_started_pending";
 	constexpr std::string_view kUpdateChecksEnabledKey = "update_checks_enabled";
 	constexpr std::string_view kUpdateLastCheckedAtKey = "update_last_checked_at";
 	constexpr std::string_view kDismissedUpdateVersionsKey = "dismissed_update_versions";
@@ -743,6 +744,7 @@ bool SettingsStore::SaveInternal(const std::filesystem::path& settings_file, con
 		WriteSettingValue(lines, kGoalMaxLoopIterationsKey, normalized.goal_max_loop_iterations);
 		WriteSettingValue(lines, kGoalTokenBudgetKey, normalized.goal_token_budget);
 		WriteSettingValue(lines, kAcpTurnOutputLimitMiBKey, normalized.acp_turn_output_limit_mib);
+		WriteBoolSetting(lines, kGettingStartedPendingKey, normalized.getting_started_pending);
 		WriteBoolSetting(lines, kUpdateChecksEnabledKey, normalized.update_checks_enabled);
 		WriteBoolSetting(lines, "automatic_provider_updates", normalized.automatic_provider_updates);
 		WriteEncodedSetting(lines, kUpdateLastCheckedAtKey, normalized.update_last_checked_at);
@@ -933,8 +935,13 @@ SettingsLoadResult SettingsStore::LoadInternal(const std::filesystem::path& sett
 		}
 		else
 		{
-			// A first run starts with the safe default rules; unreadable files are not overwritten here.
-			if (!primary_exists && !backup_exists) settings.permission_command_rules = uam::command_rules::DefaultRules();
+			// A first run starts with the safe default rules and the getting started guide; unreadable files are not
+			// overwritten here.
+			if (!primary_exists && !backup_exists)
+			{
+				settings.permission_command_rules = uam::command_rules::DefaultRules();
+				settings.getting_started_pending = true;
+			}
 			ClampSettings(settings);
 			result.unrecovered_error = primary_exists || backup_exists;
 			if (result.unrecovered_error)
@@ -1155,6 +1162,10 @@ SettingsLoadResult SettingsStore::LoadInternal(const std::filesystem::path& sett
 		else if (key == kAcpTurnOutputLimitMiBKey)
 		{
 			settings.acp_turn_output_limit_mib = uam::parse::IntOr(value, settings.acp_turn_output_limit_mib);
+		}
+		else if (key == kGettingStartedPendingKey)
+		{
+			settings.getting_started_pending = uam::parse::BoolOr(value, false);
 		}
 		else if (key == kUpdateChecksEnabledKey)
 		{

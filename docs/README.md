@@ -25,7 +25,7 @@ These docs describe what UAM’s features mean and how they are expected to beha
 | Changes and diffs | [Workspace review, recorded edits and commits](changes/changes.md) |
 | File inspection | [Current file content and host identity](files/inspection.md) |
 | Updates | [Application, provider and helper updates](updates/updates.md) |
-| Navigation | [Main surfaces, keyboard and focus](navigation/navigation.md) |
+| Navigation | [Main surfaces, keyboard and focus](navigation/navigation.md), [Getting started guide](navigation/getting-started.md) |
 | UI | [Visual language, primitives, accessibility and interaction](ui/design-language.md) |
 
 ## Implementation and maintenance

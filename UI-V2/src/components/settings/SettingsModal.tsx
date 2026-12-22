@@ -534,7 +534,7 @@ const SETTINGS_SEARCH_TERMS: Partial<Record<SettingsSectionId, string>> = {
   'shell-actions': 'finder explorer context menus shell actions groups save',
   'compute-pools': 'compute pools limit concurrency slots queue gpu models local inference',
   'chat-data': 'chat data native provider history discovery storage import export backup',
-  about: 'version build release updates app information',
+  about: 'version build release updates app information getting started guide first run onboarding help',
 }
 
 const WINDOWS_POWERSHELL_OPTIONS: { value: WindowsPowerShellPreference; label: string }[] = [
@@ -817,6 +817,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
   const updateChecksEnabled = useAppStore((s) => s.updateChecksEnabled)
   const automaticProviderUpdates = useAppStore((s) => s.automaticProviderUpdates)
   const setUpdateSettings = useAppStore((s) => s.setUpdateSettings)
+  const openGettingStarted = useAppStore((s) => s.openGettingStarted)
   const customThemes = useAppStore(useShallow((s) => s.customThemes))
   const saveCustomTheme = useAppStore((s) => s.saveCustomTheme)
   const deleteCustomTheme = useAppStore((s) => s.deleteCustomTheme)
@@ -950,7 +951,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
   const [chatDataFolder, setChatDataFolder] = useState('')
   const steerActiveTurnOnSend = useAppStore((state) => state.steerActiveTurnOnSend)
   const setSteerActiveTurnOnSend = useAppStore((state) => state.setSteerActiveTurnOnSend)
-  const [selectedSection, setSelectedSection] = useState<SettingsSectionId>('appearance')
+  const [selectedSection, setSelectedSection] = useState<SettingsSectionId>(() => useAppStore.getState().requestedSettingsSection ?? 'appearance')
   // Measure the active nav item so one indicator (tint + line) can glide between items.
   useLayoutEffect(() => {
     const nav = navRef.current
@@ -1232,6 +1233,15 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
     dialogRef.current?.focus()
     return () => openerRef.current?.focus()
   }, [])
+
+  // A link from another surface (the getting started guide) moves an open Settings through the usual unsaved-changes checks.
+  const requestedSection = useAppStore((s) => s.requestedSettingsSection)
+  useEffect(() => {
+    if (!requestedSection) return
+    useAppStore.setState({ requestedSettingsSection: null })
+    dialogRef.current?.focus()
+    changeSectionRef.current(requestedSection)
+  }, [requestedSection])
 
   useEffect(() => {
     if (!themeDraft) return
@@ -3268,6 +3278,13 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
           <SettingRow
             title="Check for updates automatically"
             control={<Switch hideLabel label="Automatically check for updates" checked={updateChecksEnabled} onChange={(event) => { void setUpdateSettings({ updateChecksEnabled: event.target.checked }) }} />}
+          />
+        </SettingsSection>
+        <SettingsSection title="Help">
+          <SettingRow
+            title="Getting started guide"
+            description="What UAM changes and where permissions come from."
+            control={<Button size="sm" onClick={openGettingStarted}>Open guide</Button>}
           />
         </SettingsSection>
       </div>

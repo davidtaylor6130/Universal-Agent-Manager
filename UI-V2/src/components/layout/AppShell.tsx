@@ -1,5 +1,6 @@
 import { SettingsLoading } from '../settings/SettingsPrimitives'
 import { StartupNativeImportChooser } from '../modals/StartupNativeImportChooser'
+import { GettingStartedGuide, isFirstRunGuideOpen } from '../modals/GettingStartedGuide'
 import { LegacyChatImportPrompt } from '../modals/LegacyChatImportPrompt'
 import { CompanionConfirmationPrompt } from '../modals/CompanionConfirmationPrompt'
 import { ProviderMcpWarning } from '../shared/ProviderMcpWarning'
@@ -852,6 +853,12 @@ export function AppShell() {
   const refreshCustomThemes = useAppStore((state) => state.refreshCustomThemes)
   const isNewChatModalOpen = useAppStore((s) => s.isNewChatModalOpen)
   const isSettingsOpen = useAppStore((s) => s.isSettingsOpen)
+  const firstRunGuideOpen = useAppStore(isFirstRunGuideOpen)
+  // A link in the first-run guide opens Settings, so the startup questions also wait until that page is closed.
+  const startupQuestionsHeld = useRef(false)
+  startupQuestionsHeld.current = firstRunGuideOpen || (startupQuestionsHeld.current && isSettingsOpen)
+  // Settings has its own button to review existing history; that request is answered at once.
+  const historyReviewRequested = useAppStore((state) => state.startupNativeImportReviewSequence > 0)
   const [usageOpen, setUsageOpen] = useState(false)
   const isMemoryScanModalOpen = useAppStore((s) => s.isMemoryScanModalOpen)
   const isMarkdownStoreOpen = useAppStore((s) => s.isMarkdownStoreOpen)
@@ -1302,8 +1309,10 @@ export function AppShell() {
         }}
       />
 
-      <StartupNativeImportChooser />
-      <LegacyChatImportPrompt />
+      <GettingStartedGuide />
+      {/* The startup questions about existing history wait for the first-run guide and the Settings page it opened. */}
+      {(!startupQuestionsHeld.current || historyReviewRequested) && <StartupNativeImportChooser />}
+      {!startupQuestionsHeld.current && <LegacyChatImportPrompt />}
       {MOBILE_COMPANION_ENABLED && <CompanionConfirmationPrompt />}
       <TransientAlertSurface alerts={alertSuppressed ? [] : transientAlerts} notice={alertNotice} fallbackId={alertFallbackId} onFallbackChange={setAlertFallback} onAction={(action) => action === 'updates' ? openUpdates() : openNotifications()} onDismiss={dismissTransientAlert} />
 

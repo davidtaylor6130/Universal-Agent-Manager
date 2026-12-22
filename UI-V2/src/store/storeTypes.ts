@@ -105,6 +105,9 @@ export type AcpPromptPresentationObserver = ((identity: { requestId: string; ses
   submissionToken?: string
 }
 
+/** Settings pages other surfaces link to; each exists in every build. */
+export type LinkedSettingsSection = 'agents' | 'provider-summary' | 'permission-rules' | 'central-configuration'
+
 export interface AppState extends VoiceInputSettings, VcsStorageSettings {
   providerAvailability: ProviderAvailabilityOverride[]
   startupNativeImports: StartupNativeImportStatus
@@ -163,6 +166,12 @@ export interface AppState extends VoiceInputSettings, VcsStorageSettings {
   sidebarPinnedChatOrder: string[]
   sidebarActiveChatOrder: string[]
   steerActiveTurnOnSend: boolean
+  /** Native: true from a first run until the getting started guide is closed. */
+  gettingStartedPending: boolean
+  /** This window's guide: `auto` follows gettingStartedPending; an explicit open or close wins over it. */
+  gettingStartedView: 'auto' | 'open' | 'closed'
+  /** Page Settings should show next; Settings clears it once it has asked to move there. */
+  requestedSettingsSection: LinkedSettingsSection | null
   /** User allow/ask/deny rules checked locally before AI review; validated natively on load and save. */
   permissionCommandRules: PermissionCommandRule[]
   /** Whether AI Review asks the reviewer model about requests no rule decides. */
@@ -510,6 +519,9 @@ export interface AppState extends VoiceInputSettings, VcsStorageSettings {
   testPermissionCommandRules: (rules: PermissionCommandRule[], command: string) => Promise<PermissionRuleTestResult | { error: string }>
   setNewChatModalOpen: (open: boolean, folderId?: string | null, worktreeContext?: NewChatWorktreeContext | null) => void
   setSettingsOpen: (open: boolean) => void
+  openSettingsSection: (section: LinkedSettingsSection) => void
+  openGettingStarted: () => void
+  closeGettingStarted: () => Promise<void>
   setSettingsScopeHostId: (hostId: string) => void
   setSidebarCollapsed: (collapsed: boolean) => void
   setCommitPanelOpen: (open: boolean) => void

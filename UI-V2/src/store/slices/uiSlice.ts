@@ -19,7 +19,7 @@ import {
 } from '../cpp/reconcile'
 import { DEFAULT_NATIVE_IMPORT_STARTUP_MAX_AGE_DAYS, sanitizeVcsStorageSettings, sanitizeProviderAvailability, sanitizeVoiceInputSettings } from '../cpp/sanitizers'
 import type { NewChatWorktreeContext, VcsSettingsRequest, StorageSettingsRequest, ProviderAvailabilityRequest, VoiceInputSettingsRequest } from '../cpp/types'
-import type { AppState, ZustandSet, ZustandGet } from '../storeTypes'
+import type { AppState, LinkedSettingsSection, ZustandSet, ZustandGet } from '../storeTypes'
 import type { PermissionCommandRule, PermissionRuleTestResult } from '../../types/permissionRules'
 
 export function readDocumentTheme(): StoredTheme {
@@ -151,6 +151,9 @@ export function createUiSlice(set: ZustandSet, get: ZustandGet, inCef: boolean) 
     sidebarPinnedChatOrder: [] as string[],
     sidebarActiveChatOrder: [] as string[],
     steerActiveTurnOnSend: false,
+    gettingStartedPending: false,
+    gettingStartedView: 'auto' as const,
+    requestedSettingsSection: null,
     permissionCommandRules: [],
     permissionAiReviewEnabled: true,
     nativeImportExcludedTitlePrefixes: [] as string[],
@@ -427,6 +430,14 @@ export function createUiSlice(set: ZustandSet, get: ZustandGet, inCef: boolean) 
       // Retire embedded memory before closing, so it cannot reappear as a standalone overlay.
       if (!open && get().isSettingsOpen) get().closeMemoryLibrary()
       set({ isSettingsOpen: open })
+    },
+    openSettingsSection: (section: LinkedSettingsSection) => set({ isSettingsOpen: true, requestedSettingsSection: section }),
+    openGettingStarted: () => set({ gettingStartedView: 'open' }),
+    closeGettingStarted: async () => {
+      set({ gettingStartedView: 'closed' })
+      if (!get().gettingStartedPending || !isCefContext()) return
+      const response = await sendToCEF({ action: 'dismissGettingStarted', requestId: createRequestId('dismissGettingStarted') })
+      if (!response.ok) reportAppFailure('Could not save that you closed the getting started guide.', 'It opens again the next time you start UAM.')
     },
     setWorkingDisplayMode: (workingDisplayMode: 'compact' | 'verbose') => set((state: AppState) => {
       writeStoredAppShellLayout({ ...state, workingDisplayMode })

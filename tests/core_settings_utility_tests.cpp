@@ -3918,6 +3918,45 @@ UAM_TEST(SettingsStorePersistsUpdateCheckPreferences)
 	UAM_ASSERT_EQ(loaded.dismissed_update_versions["codex-cli"], std::string("0.130.0"));
 }
 
+UAM_TEST(SettingsStoreShowsGettingStartedGuideOnlyUntilAFirstRunClosesIt)
+{
+	TempDir temp("uam-getting-started");
+	const fs::path settings_file = temp.root / "settings.txt";
+
+	// No settings file yet: a first run, which stays pending across saves until the guide is closed.
+	AppSettings first_run;
+	SettingsStore::Load(settings_file, first_run);
+	UAM_ASSERT(first_run.getting_started_pending);
+	UAM_ASSERT(SettingsStore::Save(settings_file, first_run));
+	AppSettings restarted;
+	SettingsStore::Load(settings_file, restarted);
+	UAM_ASSERT(restarted.getting_started_pending);
+	restarted.getting_started_pending = false;
+	UAM_ASSERT(SettingsStore::Save(settings_file, restarted));
+	AppSettings closed;
+	SettingsStore::Load(settings_file, closed);
+	UAM_ASSERT(!closed.getting_started_pending);
+
+	// A file saved before the guide existed belongs to someone who already uses UAM.
+	std::string text = ReadFile(settings_file);
+	const std::string line = "getting_started_pending=0\n";
+	const std::size_t at = text.find(line);
+	UAM_ASSERT(at != std::string::npos);
+	text.erase(at, line.size());
+	UAM_ASSERT(uam::io::WriteTextFile(settings_file, text));
+	AppSettings upgraded;
+	SettingsStore::Load(settings_file, upgraded);
+	UAM_ASSERT(!upgraded.getting_started_pending);
+
+	// Unreadable settings are a problem to report, not a first run.
+	const fs::path broken_file = temp.root / "broken" / "settings.txt";
+	fs::create_directories(broken_file.parent_path());
+	UAM_ASSERT(uam::io::WriteTextFile(broken_file, "not settings"));
+	AppSettings broken;
+	UAM_ASSERT(SettingsStore::Load(broken_file, broken).unrecovered_error);
+	UAM_ASSERT(!broken.getting_started_pending);
+}
+
 UAM_TEST(SettingsStorePersistsSidebarDisplaySettings)
 {
 	TempDir temp("uam-sidebar-settings");
