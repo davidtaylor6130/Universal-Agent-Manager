@@ -267,6 +267,41 @@ UAM_TEST(ChatBranchingTrimsStoredRelationshipIdsBeforeValidation)
 	UAM_ASSERT_EQ(chats[1].branch_from_message_index, 0);
 }
 
+UAM_TEST(ChatBranchingNormalizeReadsTheDiskOnlyForAChatWhoseParentIsMissing)
+{
+	TempDir temp("uam-branch-normalize-probes");
+	std::vector<ChatSession> chats;
+	for (int index = 0; index < 40; ++index)
+	{
+		ChatSession chat;
+		chat.id = "chat-" + std::to_string(index);
+		chat.provider_id = uam::provider_ids::kCodexCli;
+		chat.native_session_id = "session-" + std::to_string(index);
+		chat.workspace_directory = uam::paths::Utf8PathString(temp.root / ("workspace-" + std::to_string(index)));
+		if (index % 2 == 1) chat.parent_chat_id = chats.back().id;
+		chats.push_back(chat);
+	}
+	const std::size_t before = uam::paths::FileSystemProbeCountOnThisThread();
+	ChatBranching::Normalize(chats);
+	UAM_ASSERT_EQ(uam::paths::FileSystemProbeCountOnThisThread() - before, std::size_t{0});
+	UAM_ASSERT_EQ(chats[1].parent_chat_id, std::string("chat-0"));
+
+	// A parent named by its provider session is still found, and one that two chats share is never guessed.
+	ChatSession child = chats[0];
+	child.id = "native-child";
+	child.native_session_id = "child-session";
+	child.parent_chat_id = "session-0";
+	chats.push_back(child);
+	ChatBranching::Normalize(chats);
+	UAM_ASSERT_EQ(chats.back().parent_chat_id, std::string("chat-0"));
+	ChatSession twin = chats[0];
+	twin.id = "chat-twin";
+	chats.push_back(twin);
+	chats[chats.size() - 2].parent_chat_id = "session-0";
+	ChatBranching::Normalize(chats);
+	UAM_ASSERT(chats[chats.size() - 2].parent_chat_id.empty());
+}
+
 UAM_TEST(ChatBranchingNormalizeBreaksParentCycles)
 {
 	ChatSession first;

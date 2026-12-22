@@ -4,6 +4,7 @@
 
 #include "common/utils/string_utils.h"
 
+#include <optional>
 #include <unordered_map>
 #include <utility>
 #include <unordered_set>
@@ -134,15 +135,30 @@ void ChatBranching::ReparentChildrenAfterDeletes(uam::StampedElements<ChatSessio
 void ChatBranching::Normalize(std::vector<ChatSession>& chats)
 {
 	std::unordered_map<std::string, std::size_t> index_by_id = BuildIndexById(chats);
-	std::unordered_map<std::string, std::string> owner_by_native_identity;
-	for (const ChatSession& chat : chats)
+	// Resolving a workspace path reads the disk, so owners are compared only for the rare chat whose parent is missing.
+	std::optional<std::unordered_multimap<std::string, const ChatSession*>> chats_by_native_session;
+	uam::chat_identity::NativeWorkspaceCache workspaces;
+	const auto native_owner_id = [&](const ChatSession& identity) -> std::string
 	{
-		if (!uam::strings::StartsWith(chat.id, "chat-") || uam::strings::IsBlank(chat.native_session_id)) continue;
-		const std::string key = uam::chat_identity::NativeIdentityKeyForHistoryImport(chat);
-		const std::pair<std::unordered_map<std::string, std::string>::iterator, bool> inserted = owner_by_native_identity.emplace(key, chat.id);
-		// Two deliberately separate UAM chats can share a native session. Never guess.
-		if (!inserted.second && inserted.first->second != chat.id) inserted.first->second.clear();
-	}
+		if (!chats_by_native_session)
+		{
+			chats_by_native_session.emplace();
+			for (const ChatSession& chat : chats)
+				if (uam::strings::StartsWith(chat.id, "chat-") && !uam::strings::IsBlank(chat.native_session_id))
+					chats_by_native_session->emplace(uam::strings::Trim(chat.native_session_id), &chat);
+		}
+		const std::string key = uam::chat_identity::NativeIdentityKeyForHistoryImport(identity, workspaces);
+		std::string owner;
+		const auto [first, last] = chats_by_native_session->equal_range(uam::strings::Trim(identity.native_session_id));
+		for (auto candidate = first; candidate != last; ++candidate)
+		{
+			if (candidate->second->id == owner || uam::chat_identity::NativeIdentityKeyForHistoryImport(*candidate->second, workspaces) != key) continue;
+			// Two deliberately separate UAM chats can share a native session. Never guess.
+			if (!owner.empty()) return {};
+			owner = candidate->second->id;
+		}
+		return owner;
+	};
 
 	for (ChatSession& chat : chats)
 	{
@@ -170,8 +186,8 @@ void ChatBranching::Normalize(std::vector<ChatSession>& chats)
 			parent_identity.workspace_directory = chat.workspace_directory;
 			parent_identity.workspace_worktree_directory = chat.workspace_worktree_directory;
 			parent_identity.native_session_id = chat.parent_chat_id;
-			const std::unordered_map<std::string, std::string>::const_iterator owner = owner_by_native_identity.find(uam::chat_identity::NativeIdentityKeyForHistoryImport(parent_identity));
-			chat.parent_chat_id = owner != owner_by_native_identity.end() && owner->second != chat.id ? owner->second : "";
+			const std::string owner = native_owner_id(parent_identity);
+			chat.parent_chat_id = owner != chat.id ? owner : "";
 		}
 	}
 
