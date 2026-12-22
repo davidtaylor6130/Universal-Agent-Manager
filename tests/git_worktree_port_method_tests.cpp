@@ -495,7 +495,7 @@ UAM_TEST(GitWorktreeExpiredRunChildLinkRequiresCompleteLedgerObservation)
 UAM_TEST(GitWorktreeManagedFamilyRefusesActiveQueuedStoppingAndHeldClaims)
 {
 	if (!GitAvailableForTests()) return;
-	for (int claim = 0; claim < 8; ++claim)
+	for (int claim = 0; claim < 12; ++claim)
 	{
 		PortFixture fixture("patch");
 		const auto run_id = AddFinishedWorktreeChild(fixture);
@@ -507,16 +507,47 @@ UAM_TEST(GitWorktreeManagedFamilyRefusesActiveQueuedStoppingAndHeldClaims)
 		if (claim == 4) child.remote_stop_cleanup_pending = true;
 		if (claim == 5) fixture.app.pending_chat_save_at_by_chat_id[child.id] = 1;
 		if (claim == 6) fixture.app.execution_routing_restored_unresolved_chat_ids.insert(child.id);
-		if (claim == 7)
+		if (claim >= 7)
 		{
 			auto session = std::make_unique<uam::AcpSessionState>();
-			session->chat_id = child.id; // Even idle live runtimes must complete ordinary Stop.
+			session->chat_id = child.id;
+			if (claim == 7) // Even idle live runtimes must complete ordinary Stop.
+			{
+				session->running = session->session_ready = true;
+				session->lifecycle_state = "ready";
+			}
+			if (claim == 8) session->local_stop_pending = true;
+			if (claim == 9) session->reconnect_pending = true;
+			if (claim == 10) session->queued_user_prompts.emplace_back().id = "private-queued";
+			if (claim == 11) session->claude_live_background_task_ids.insert("private-task");
 			fixture.app.acp_sessions.push_back(std::move(session));
 		}
 		std::string error;
 		UAM_ASSERT(!uam::ManagedSubagentControlService::CaptureWorktreeFamily(fixture.app, fixture.app.chats.front().id, &error));
 		UAM_ASSERT(!error.empty());
 		fixture.AssertRetained();
+	}
+}
+
+UAM_TEST(GitWorktreeCleanupAcceptsFinishedChildWithStoppedSession)
+{
+	// A finished child's stopped session stays in memory; it is not work, so Port back and Discard go ahead.
+	if (!GitAvailableForTests()) return;
+	for (const bool discard : {false, true})
+	{
+		PortFixture fixture("patch");
+		const auto run_id = AddFinishedWorktreeChild(fixture);
+		const auto child_id = fixture.app.hidden_agent_chat_ownership.chats.front().id;
+		auto session = std::make_unique<uam::AcpSessionState>();
+		session->chat_id = child_id;
+		session->managed_agent_run_id = run_id;
+		session->lifecycle_state = "stopped";
+		fixture.app.acp_sessions.push_back(std::move(session));
+		AdmitWorktreeFamily(fixture);
+		const auto result = discard ? uam::GitWorktreeService().DiscardChatChanges(fixture.app, fixture.app.chats.front()) : uam::GitWorktreeService().PortChatChanges(fixture.app, fixture.app.chats.front());
+		if (!result.ok) uam_test::Fail(result.message.c_str(), __FILE__, __LINE__);
+		UAM_ASSERT(!fs::exists(fixture.worktree));
+		UAM_ASSERT(ChatRepository::LoadLocalChat(fixture.app.data_root, child_id, true));
 	}
 }
 
@@ -1098,6 +1129,7 @@ UAM_TEST(GitWorktreeFollowupRetirementRefusesUnsettledFamilyWithoutWriting)
 		{
 			auto session = std::make_unique<uam::AcpSessionState>();
 			session->chat_id = child.id;
+			session->running = true;
 			fixture.app.acp_sessions.push_back(std::move(session));
 		}
 		std::string error;

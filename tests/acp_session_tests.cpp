@@ -25416,6 +25416,49 @@ UAM_TEST(AcpPendingWorkspaceSelectionDriftHoldsOriginalDirectIntent)
 #endif
 }
 
+UAM_TEST(AcpPendingWorkspaceFailureKeepsItsReasonOnHeldDirectInput)
+{
+#if UAM_ENABLE_RUNTIME_CODEX_CLI
+	// The workspace fails while the message is still being saved. The save then finds the message no longer admitted; it
+	// stays held with the reason the workspace gave, not the generic one.
+	WorkspacePendingDirectFixture fixture;
+	const auto captured = fixture.Admit();
+	fixture.AwaitActualFuture(false, true);
+	fixture.AssertHeldOwner(captured);
+	const std::string reason = "Other chats still use this workspace (private-other-chat); stop them or let them finish, then retry.";
+	const auto task = std::make_shared<uam::WorktreeLaunchPreparationTask>();
+	task->data_root = fixture.app.data_root;
+	task->original = fixture.Chat();
+	task->base_branch = fixture.app.settings.git_default_base_branch;
+	task->pull_before_chat = fixture.app.settings.git_pull_before_chat;
+	task->git_enabled = fixture.app.settings.git_enabled;
+	task->automatic_worktree = fixture.app.settings.git_auto_worktree;
+	task->snapshot_svn = fixture.app.settings.git_snapshot_svn;
+	task->snapshot_plain_folders = fixture.app.settings.git_snapshot_plain_folders;
+	task->svn_enabled = fixture.app.settings.svn_enabled;
+	task->svn_update_before_chat = fixture.app.settings.svn_update_before_chat;
+	task->resolved_source = uam::paths::Utf8PathString(uam::paths::ResolveWorkspaceRootPath(fixture.app, fixture.Chat()));
+	task->update_only = true;
+	task->error = reason;
+	fixture.app.worktree_launch_preparations.emplace(fixture.Chat().id, task);
+	(void)uam::PollAllAcpSessions(fixture.app);
+	UAM_ASSERT_EQ(fixture.Session().last_error, reason);
+	UAM_ASSERT_EQ(fixture.receipt->calls, 0);
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+	while (fixture.receipt->calls == 0 && std::chrono::steady_clock::now() < deadline)
+	{
+		(void)uam::FlushPendingChatSaves(fixture.app);
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+	UAM_ASSERT_EQ(fixture.receipt->calls, 1);
+	UAM_ASSERT(fixture.Session().queue_held && fixture.Chat().acp_queue_held);
+	UAM_ASSERT_EQ(fixture.Session().last_error, reason);
+	UAM_ASSERT_EQ(fixture.Session().queued_user_prompts, (std::deque<uam::AcpQueuedUserPromptState>{captured}));
+	UAM_ASSERT_EQ(fixture.Chat().acp_queued_prompts, (std::vector<uam::AcpQueuedUserPromptState>{captured}));
+	fixture.AssertNoLaunch();
+#endif
+}
+
 UAM_TEST(AcpPendingWorkspaceDiagnosticSeparatesSavedBytesFromPolicyOwnership)
 {
 #if UAM_ENABLE_RUNTIME_CODEX_CLI

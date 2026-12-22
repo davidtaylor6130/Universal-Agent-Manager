@@ -268,7 +268,7 @@ namespace uam
 		/// A finished delegated child of this parent that only names the parent's worktree as its workspace. Lineage comes from the
 		/// run ledger; restart-inert v2 runs are absent from the live ledger, so the worker's read-only observation supplies them.
 		/// Once no readable record names the child, its expired run leaves only the root link saved at its birth.
-		/// Terminal status alone is not settlement: retained input, a runtime, a save or a helper process still protects the worktree.
+		/// Terminal status alone is not settlement: retained input, a runtime with live work, a save or a helper process still protects the worktree.
 		bool SettledChildReference(const AppState& app, const ChatSession& parent, const ChatSession& reference, const PreparedLaunchWorktree& prepared)
 		{
 			if (reference.agent_run_id.empty() || reference.execution_host_id != parent.execution_host_id || !reference.workspace_worktree_directory.empty()) return false;
@@ -288,15 +288,16 @@ namespace uam
 			    (run->status != "completed" && run->status != "failed" && run->status != "cancelled" && run->status != "interrupted")) return false;
 			const ChatSession* live_chat = ChatDomainService().FindChatById(app, reference.id);
 			const ChatSession& chat = live_chat ? *live_chat : reference;
+			const AcpSessionState* session = FindAcpSessionForChat(app, chat.id);
+			if (session && !AcpSessionHasNoLiveWork(*session)) return false;
+			// A follow-up being prepared is input for this child before its run record says so.
+			if (AcpStopInProgress(app, chat.id) || AcpStopExitUnobserved(app, chat.id) || app.managed_followups.contains(chat.agent_run_id)) return false;
+			// Only the runtime attached to the saved helper process can say that process is idle.
+			const bool idle_process_observed = session && session->running && !chat.remote_process_control_token.empty() &&
+			    session->remote_output_delivery_token == chat.remote_process_control_token;
 			// The same saved-state settlement Port back and Discard require, plus the live claims only this owner sees.
-			if (!ManagedSubagentControlService::ChildInputSettled(chat) || !chat.acp_queued_prompts.empty() || !chat.acp_unsent_prompt_recoveries.empty() || chat.acp_queue_storage_error ||
-			    chat.remote_process_exists || chat.remote_turn_reconnect_pending || chat.remote_stop_cleanup_pending || chat.remote_restart_pending ||
-			    !chat.remote_pending_requests.empty() || !chat.remote_active_turn_id.empty() || chat.remote_source_exit_pending ||
-			    chat.remote_manual_compaction_pending || !chat.remote_process_control_token.empty() || !chat.remote_interaction_responses.empty() ||
-			    !chat.remote_prompt_delivery_session_id.empty() || !chat.remote_prompt_delivery_id.empty() ||
-			    !chat.remote_prompt_delivery_payload.empty() || !chat.remote_prompt_delivery_input_ids.empty() || app.worktree_operation_chat_ids.contains(chat.id) ||
+			if (!ManagedSubagentControlService::ChildInputSettled(chat, idle_process_observed) || app.worktree_operation_chat_ids.contains(chat.id) ||
 			    app.pending_chat_save_at_by_chat_id.contains(chat.id) || app.pending_chat_save_tasks.contains(chat.id)) return false;
-			if (const AcpSessionState* session = FindAcpSessionForChat(app, chat.id); session && !AcpSessionCanIdleShutdown(*session, chat)) return false;
 			return std::ranges::none_of(app.cli_terminals, [&chat](const auto& terminal)
 			    { return terminal && terminal->running && (terminal->attached_chat_id == chat.id || terminal->frontend_chat_id == chat.id); });
 		}
