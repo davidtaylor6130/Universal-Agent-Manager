@@ -1,4 +1,3 @@
-import { browserDictationAvailable } from '../../ipc/companionPlatform'
 import { AutomationStartQuestion } from '../chat/AutomationStartQuestion'
 import { LinkedPullRequests, WatchPullRequestDialog } from '../chat/LinkedPullRequests'
 import type { AcpPromptPresentationObserver } from '../../store/storeTypes'
@@ -58,7 +57,7 @@ import { MEMORY_LEVEL_OPTIONS, type MemoryLevel } from '../../types/memory'
 import { Button, ConfirmDialog, Dialog, IconButton, Reveal, Tooltip, motionAllowed, scaledMs, usePresence } from '../ui'
 import { messageMotionPhase, type MessageMotionPhase } from '../chat/messageMotion'
 import '../chat/SubagentDisclosure.css'
-import { isCompanionContext, isCefContext, sendToCEF, createRequestId } from '../../ipc/cefBridge'
+import { isCefContext, sendToCEF, createRequestId } from '../../ipc/cefBridge'
 import { setPreferredBranch } from '../../utils/branchPreferenceStorage'
 import { ContextChip } from '../chat/ContextChip'
 import { ComposerReferenceChips, useComposerReferences } from '../chat/ComposerContextReferences'
@@ -119,7 +118,6 @@ function normalizePermissionChangeResult(result: boolean | PermissionChangeResul
 }
 
 const INITIAL_RENDERED_MESSAGES = 200
-const COMPANION_INITIAL_RENDERED_MESSAGES = 50
 const EMPTY_GOALS: Goal[] = []
 const RENDERED_MESSAGE_BATCH_SIZE = 100
 const IDLE_PALETTE_DRAFT: ComposerDraftSnapshot = { text: '', selection: { start: 0, end: 0 } }
@@ -211,7 +209,7 @@ function nativeFileEntries(data: unknown): NativeFileEntry[] {
 
 function readFileBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
-    if (file.size > MAX_INLINE_ATTACHMENT_BYTES) { reject(new Error(isCefContext() && !isCompanionContext() ? `${file.name || 'Attachment'} is larger than the 25 MB limit for dropped or pasted data. Use the attach button to add a larger file from disk.` : `${file.name || 'Attachment'} is larger than the 25 MB limit.`)); return }
+    if (file.size > MAX_INLINE_ATTACHMENT_BYTES) { reject(new Error(isCefContext() ? `${file.name || 'Attachment'} is larger than the 25 MB limit for dropped or pasted data. Use the attach button to add a larger file from disk.` : `${file.name || 'Attachment'} is larger than the 25 MB limit.`)); return }
     const reader = new FileReader()
     reader.onload = () => {
       const result = typeof reader.result === 'string' ? reader.result : ''
@@ -458,7 +456,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const sessionBirth = session.createdAt.getTime()
   const showComposerRef = useRef(showComposer)
   showComposerRef.current = showComposer
-  const viewportKey = JSON.stringify([session.id, session.createdAt.getTime(), session.providerId, session.executionHostId, navigationKey, isCompanionContext() ? 'companion' : 'desktop'])
+  const viewportKey = JSON.stringify([session.id, session.createdAt.getTime(), session.providerId, session.executionHostId, navigationKey])
   // Retention belongs to an explicit pane visit; standalone mounts keep their normal initial window.
   const restoredViewport = useMemo(() => navigationKey ? parentViewportVisits.get(viewportKey) : undefined, [viewportKey, navigationKey])
   const subagentDisclosures = useMemo(() => restoredViewport?.subagentDisclosures ?? new Set<string>(), [viewportKey])
@@ -529,7 +527,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   // Holds the chat the confirmation was opened for, so it never carries over to another chat.
   const [forceStopConfirmFor, setForceStopConfirmFor] = useState('')
   const [forceStopBusy, setForceStopBusy] = useState(false)
-  const [renderedMessageCount, setRenderedMessageCount] = useState(() => restoredViewport?.renderedCount ?? (isCompanionContext() ? COMPANION_INITIAL_RENDERED_MESSAGES : INITIAL_RENDERED_MESSAGES))
+  const [renderedMessageCount, setRenderedMessageCount] = useState(() => restoredViewport?.renderedCount ?? INITIAL_RENDERED_MESSAGES)
   const [olderHistoryLoading, setOlderHistoryLoading] = useState(false)
   const [selectedRepositoryFile, setSelectedRepositoryFile] = useState<VcsChangedFile | null>(null)
   const [providerHandoffTargetId, setProviderHandoffTargetId] = useState('')
@@ -1084,11 +1082,6 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   useEffect(() => {
     void refreshUamAgents(session.id)
   }, [refreshUamAgents, session.id, workspaceDirectory])
-  useEffect(() => {
-    if (isCompanionContext() && !session.importedReadOnly) {
-      void discoverProviderModels(session.id, '', '', '', true)
-    }
-  }, [discoverProviderModels, session.id, session.modelId, session.uamAgentId, session.importedReadOnly])
 
   const openSessionWorkspace = useAppStore((s) => s.openSessionWorkspace)
   const openSessionWorkspaceEditor = useAppStore((s) => s.openSessionWorkspaceEditor)
@@ -1483,7 +1476,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     setBranchingMessageIndex(null)
     setMessageBranchError('')
     setClaudePlanPrompt(null)
-    setRenderedMessageCount(restoredViewport?.renderedCount ?? (isCompanionContext() ? COMPANION_INITIAL_RENDERED_MESSAGES : INITIAL_RENDERED_MESSAGES))
+    setRenderedMessageCount(restoredViewport?.renderedCount ?? INITIAL_RENDERED_MESSAGES)
     setOlderHistoryLoading(false)
     setDictationState('idle')
     setDictationError('')
@@ -1592,13 +1585,8 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     }
   }, [modelOpen, workspaceMenuOpen])
 
-  // Both staging paths share this prefix: the browser companion stages no attachments here (no paths or bytes);
-  // see "Browser companion attachments" in docs/documentation-review.md.
-  const canStageAttachments = () => {
-    if (!showComposerRef.current) return false
-    if (isCompanionContext()) { setAttachmentError('Add attachments from the desktop app.'); return false }
-    return true
-  }
+  // Both staging paths share this prefix.
+  const canStageAttachments = () => showComposerRef.current
 
   const beginStagingAttachments = (pending: LocalAttachment[]) => {
     setAttachmentError('')
@@ -1728,14 +1716,14 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
         .map(fileUriToPath)
       void stageDirectoryPaths(paths)
     }
-    if (files.length === 0 || !isCefContext() || isCompanionContext()) { void stageFiles(files); return }
+    if (files.length === 0 || !isCefContext()) { void stageFiles(files); return }
     // The desktop app knows where the dropped files live, so large ones are copied from disk instead of read here.
     void sendToCEF({ action: 'takeDroppedAttachmentPaths', payload: {} })
       .then((response) => stageFiles(files, response.ok ? nativeFileEntries(response.data) : []), () => stageFiles(files))
   }
 
   const pickAttachmentFiles = () => {
-    if (!isCefContext() || isCompanionContext()) { fileInputRef.current?.click(); return }
+    if (!isCefContext()) { fileInputRef.current?.click(); return }
     if (attachmentDialogOpenRef.current) return
     attachmentDialogOpenRef.current = true
     void sendToCEF({ action: 'pickChatAttachmentFiles', payload: {} }).then((response) => {
@@ -1884,12 +1872,11 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
 
   // Local commands neither queue nor steer, so Send names what the command does instead of Queue or Steer (#750).
   const commandDraft = paletteDraft.text.trim()
-  const sideCommandsAvailable = !isCompanionContext()
   const commandSendLabel = editingMessageIndex !== null ? undefined
     : compactCommandInstructions(commandDraft) !== null ? 'Compact context'
-    : sideCommandsAvailable && !session.temporaryParentChatId && commandDraft === '/side' ? 'Open side chat'
-    : sideCommandsAvailable && session.temporaryParentChatId && commandDraft === '/side-return' ? 'Return to parent chat'
-    : sideCommandsAvailable && session.temporaryParentChatId && commandDraft === '/side-dismiss' ? 'Dismiss side chat'
+    : !session.temporaryParentChatId && commandDraft === '/side' ? 'Open side chat'
+    : session.temporaryParentChatId && commandDraft === '/side-return' ? 'Return to parent chat'
+    : session.temporaryParentChatId && commandDraft === '/side-dismiss' ? 'Dismiss side chat'
     : undefined
   const submit = async (event?: FormEvent, promptOverride?: string, steerOverride?: boolean) => {
     event?.preventDefault()
@@ -1926,8 +1913,8 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
 	  .filter((attachment) => attachment.status === 'ready')
 	  .map(({ status, error, ...attachment }) => attachment)
 
-    if (prompt === '/side' && !session.temporaryParentChatId && !isCompanionContext()) { setDraft(''); await navigateSide(); return }
-    if ((prompt === '/side-return' || prompt === '/side-dismiss') && session.temporaryParentChatId && !isCompanionContext()) { setDraft(''); await navigateSide(prompt === '/side-return' ? 'return' : 'dismiss'); return }
+    if (prompt === '/side' && !session.temporaryParentChatId) { setDraft(''); await navigateSide(); return }
+    if ((prompt === '/side-return' || prompt === '/side-dismiss') && session.temporaryParentChatId) { setDraft(''); await navigateSide(prompt === '/side-return' ? 'return' : 'dismiss'); return }
     // Handle /goal command
     if (prompt.startsWith('/goal ')) { await submitGoal(prompt, steerNow); return }
     const nativeGoalCommand = currentProvider.nativeGoalCommand?.trim() ?? ''
@@ -1992,7 +1979,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const pendingPermission = acp?.pendingPermission
   const pendingUserInput = acp?.pendingUserInput
   const latestAssistantMessage = latestAssistantMessageIndex >= 0 ? messages[latestAssistantMessageIndex] : undefined
-  const repositoryComparisonRef = !isCompanionContext() && session.workspaceIsolationKind === 'gitWorktree' && session.workspaceBaseRef?.trim()
+  const repositoryComparisonRef = session.workspaceIsolationKind === 'gitWorktree' && session.workspaceBaseRef?.trim()
     ? session.workspaceBaseRef.trim()
     : 'chat'
   const reviewGoal = activeGoalId ? goals.find(goal => goal.id === activeGoalId) : null
@@ -2037,7 +2024,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const repositoryBaselineMissing = repositoryChanges?.baselineUnavailable === true
   useEffect(() => {
     let cancelled = false
-    if (isCompanionContext() || !workspaceDirectory) return
+    if (!workspaceDirectory) return
     // One light read per chat/workspace open (no polling): feeds the composer's repository branch. An SSH chat's read
     // runs natively through its host's runner, off the UI thread, so a fresh SSH chat shows its branch too.
     void getVcsCommitStatus(session.id, 'git', { includeLineStats: false, contextOnly: true, requestId: `composer-branch:${composerBranchScope}` }).then((status) => {
@@ -2085,7 +2072,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   useSyncExternalStore(subscribeSubagentNavigation, subagentNavigationRevision)
   const subagentParent = useAppStore(state => subagentParentFor(session, state.sessions))
   const startedBy = useAppStore(state => session.createdByChatId ? state.sessions.find(candidate => candidate.id === session.createdByChatId) : undefined)
-  const showSideChatControls = !isCompanionContext() && Boolean(session.temporaryParentChatId || liveSideChatId)
+  const showSideChatControls = Boolean(session.temporaryParentChatId || liveSideChatId)
   // Keeps the tab row mounted while the Editing tab plays its exit.
   const editTabMounted = usePresence(editingMessageIndex !== null).mounted
   // A question the running turn waits on replaces the composer body; any other pending question (UAM control, or one
@@ -2282,7 +2269,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const currentErrorSource = `Universal Agent Manager · ${providerShortName(errorProvider, errorProviderId)} ${providerRuntimeLabel(errorProvider, acp)}`
   const currentErrorTitle = `${currentErrorSource} error`
   // Desktop only: the phone has no confirmation for an override that can leave a process running on the host.
-  const remoteStopForceAvailable = Boolean(acp?.remoteStopForceAvailable) && !isCompanionContext()
+  const remoteStopForceAvailable = Boolean(acp?.remoteStopForceAvailable)
   const currentAcpError = acp?.promptActionError?.message || acp?.lastError || (remoteStopForceAvailable ? 'Remote stop could not be confirmed.' : '')
   const currentAcpErrorKey = acp?.promptActionError ? `${session.id}:prompt:${acp.promptActionError.id}` : currentAcpError ? `${session.id}:${currentAcpError}` : ''
   const stoppedStatusLabel = acp && !acp.running && !currentAcpError && acp.lastStopReason &&
@@ -2582,7 +2569,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     () => editingMessageIndex === null && providerSupported && !session.importedReadOnly && (draftHasText || composerAttachments.length > 0) && !submitting && !goalSubmitting && !referenceCaptureLoading && !composerAttachments.some((attachment) => attachment.status !== 'ready'),
     [editingMessageIndex, providerSupported, session.importedReadOnly, draftHasText, submitting, goalSubmitting, referenceCaptureLoading, composerAttachments]
   )
-  const dictationAvailable = isCompanionContext() ? browserDictationAvailable() : isCefContext()
+  const dictationAvailable = isCefContext()
   submitDictatedPromptRef.current = (prompt, steerOverride) => {
     void submit(undefined, prompt, steerOverride)
   }
@@ -3074,8 +3061,8 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
       }
 
       const commands: SlashCommand[] = [
-        ...(!session.temporaryParentChatId && !isCompanionContext() ? [{ id: 'side', label: '/side', hint: liveSideChatId ? 'Resume the open side chat' : 'Open a temporary side chat', icon: <MessageSquareDashed size={15} />, run: () => void navigateSide() }] : []),
-        ...(session.temporaryParentChatId && !isCompanionContext() ? [
+        ...(!session.temporaryParentChatId ? [{ id: 'side', label: '/side', hint: liveSideChatId ? 'Resume the open side chat' : 'Open a temporary side chat', icon: <MessageSquareDashed size={15} />, run: () => void navigateSide() }] : []),
+        ...(session.temporaryParentChatId ? [
           { id: 'side-return', label: '/side-return', hint: 'Back to the main chat; this side chat stays open', icon: <CornerUpLeft size={15} />, run: () => void navigateSide('return') },
           { id: 'side-dismiss', label: '/side-dismiss', hint: 'Close and discard this side chat', icon: <X size={15} />, run: () => void navigateSide('dismiss') },
         ] : []),
@@ -3596,13 +3583,13 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                         delivery={unsentByLoadedIndex.has(index) ? (unsentByLoadedIndex.get(index)!.retryable ? UNSENT_DELIVERY : HELD_DELIVERY)
                           : nativeDirectReceipt ? (nativeDirectReceipt.sending ? SENDING_DELIVERY : RECEIPT_DELIVERY)
                           : unsentProjection.pendingIndices.has(index) ? SENDING_DELIVERY : outgoingUnresolved ? attemptDelivery(outgoingAlias!) : acp?.computePoolWait && message.acpPromptNotSent ? POOL_WAIT_DELIVERY : undefined}
-                        deliveryActions={unsentByLoadedIndex.has(index) && !isCompanionContext() ? <OutgoingRecoveryActions
+                        deliveryActions={unsentByLoadedIndex.has(index) ? <OutgoingRecoveryActions
                           onEdit={() => beginEditingUnsentMessage(index + historyStartIndex, message.content)}
                           onRetry={unsentByLoadedIndex.get(index)!.retryable ? () => unsentActionsRef.current.retryUnsent(index + historyStartIndex) : undefined}
                           onRemove={() => unsentActionsRef.current.removeUnsent(index + historyStartIndex)}
                           editDisabled={unsentActionsDisabled || !acp?.editableUnsentMessageIndices?.includes(index + historyStartIndex)}
                           editDisabledReason={!acp?.editableUnsentMessageIndices?.includes(index + historyStartIndex) ? "This input cannot currently be edited locally. Check the latest chat history before editing." : undefined} retryDisabled={unsentActionsDisabled} removeDisabled={unsentActionsDisabled} />
-                          : nativeDirectReceipt && !nativeDirectReceipt.sending && !isCompanionContext() ? <OutgoingRecoveryActions
+                          : nativeDirectReceipt && !nativeDirectReceipt.sending ? <OutgoingRecoveryActions
                             retryUnavailable={!receiptRetryAvailable(nativeDirectReceipt.prompt)}
                             onRetry={receiptRetryAvailable(nativeDirectReceipt.prompt) ? () => unsentActionsRef.current.retryUnsentReceipt({ id: nativeDirectReceipt.prompt.id!, revision: nativeDirectReceipt.prompt.revision! }) : undefined}
                             retryDisabled={unsentReceiptDeleteDisabled}
@@ -3679,7 +3666,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                   return { attempt: alias, node: outgoingSlot(alias?.key ?? prompt.receipt?.id ?? String(prompt.messageIndex),
                     outgoingMessage(prompt.receipt?.id ?? String(prompt.messageIndex), prompt.text, prompt.attachments, alias?.createdAt),
                     prompt.sending ? SENDING_DELIVERY : RECEIPT_DELIVERY,
-                    !prompt.sending && prompt.receipt && !isCompanionContext() ? <OutgoingRecoveryActions
+                    !prompt.sending && prompt.receipt ? <OutgoingRecoveryActions
                       retryUnavailable={!nativeReceipt || !receiptRetryAvailable(nativeReceipt)}
                       onRetry={nativeReceipt && receiptRetryAvailable(nativeReceipt) ? () => unsentActionsRef.current.retryUnsentReceipt(prompt.receipt!) : undefined}
                       retryDisabled={unsentReceiptDeleteDisabled}
@@ -3833,8 +3820,8 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
             ? <Button type="button" size="sm" variant="ghost" leadingIcon={<CornerUpLeft size={14} aria-hidden />} onClick={() => showChatInPane(startedBy.id)}>Started by {startedBy.name}</Button>
             : <span style={{ color: 'var(--text-3)' }}>Started by a chat that is no longer available</span>}
         </nav>}
-        {!isCompanionContext() && <LinkedPullRequests chatId={session.id} />}
-        {!isCompanionContext() && <WatchPullRequestDialog chatId={session.id} open={watchPullRequestOpen} onClose={() => setWatchPullRequestOpen(false)} />}
+        <LinkedPullRequests chatId={session.id} />
+        <WatchPullRequestDialog chatId={session.id} open={watchPullRequestOpen} onClose={() => setWatchPullRequestOpen(false)} />
         <div className="uam-chat-viewport relative flex-1 min-h-0" data-message-navigation={messageNavigationVisible || undefined}>
           <div ref={scrollRef} className="uam-chat-transcript relative z-0 h-full overflow-auto" data-copy-surface="chat" onScroll={handleScroll}>
             <div ref={transcriptContentRef} className="uam-chat-content w-full py-4" style={{ paddingBottom: 'calc(var(--composer-dock-h, 0px) + 16px)' }}>
@@ -3999,7 +3986,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                         )
                       })()}
                     </div>
-                    <Button style={isCompanionContext() ? { display: 'none' } : undefined} type="button" size="sm" variant="secondary" aria-label="Open commit panel" onClick={() => setCommitPanelOpen(true)}>
+                    <Button type="button" size="sm" variant="secondary" aria-label="Open commit panel" onClick={() => setCommitPanelOpen(true)}>
                       Open commit panel
                     </Button>
                   </div>
@@ -4217,8 +4204,8 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                 onStopRuntime={stopLiveRuntime}
               />
             )}
-            {((showComposer && (!isCompanionContext() || displayedGoal || showSideChatControls)) || editTabMounted || questionTabMounted) && <div className="uam-composer-tabs" data-workspace={showComposer && (!isCompanionContext() || displayedGoal) ? 'true' : undefined}>
-            {showComposer && !isCompanionContext() && <div className="uam-composer-workspace-tab" data-worktree={isGitWorktree || undefined}>
+            {(showComposer || editTabMounted || questionTabMounted) && <div className="uam-composer-tabs" data-workspace={showComposer ? 'true' : undefined}>
+            {showComposer && <div className="uam-composer-workspace-tab" data-worktree={isGitWorktree || undefined}>
               <>
                 <div ref={workspaceMenuRef} className="relative shrink-0">
                   <IconButton
@@ -4303,10 +4290,8 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                           )}
                         </>
                       )}
-                      {!isCompanionContext() && <>
-                        <div className="my-1 border-t" style={{ borderColor: 'var(--border)' }} />
-                        <MenuItem icon={<Eye size={14} aria-hidden />} label="Watch pull request…" onSelect={() => { setWorkspaceMenuOpen(false); setWatchPullRequestOpen(true) }} />
-                      </>}
+                      <div className="my-1 border-t" style={{ borderColor: 'var(--border)' }} />
+                      <MenuItem icon={<Eye size={14} aria-hidden />} label="Watch pull request…" onSelect={() => { setWorkspaceMenuOpen(false); setWatchPullRequestOpen(true) }} />
                     </ViewportMenu>
                   )}
                 </div>
@@ -4424,7 +4409,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                       // A copy still running stops between chunks and removes what it wrote.
                       if (attachment.status === 'staging' && isCefContext()) void sendToCEF({ action: 'cancelChatAttachmentStaging', payload: { attachmentId: attachment.id } }).catch(() => undefined)
                       // A finished copy that was never sent is deleted with its chip; the native side keeps anything a message or queue holds.
-                      if (attachment.status === 'ready' && attachment.type !== 'directory' && attachment.path && !submitInFlightRef.current && isCefContext() && !isCompanionContext()) void sendToCEF({ action: 'discardStagedChatAttachment', payload: { chatId: session.id, path: attachment.path } }, false).catch(() => undefined)
+                      if (attachment.status === 'ready' && attachment.type !== 'directory' && attachment.path && !submitInFlightRef.current && isCefContext()) void sendToCEF({ action: 'discardStagedChatAttachment', payload: { chatId: session.id, path: attachment.path } }, false).catch(() => undefined)
                       setComposerAttachments((current) => current.filter((item) => item.id !== attachment.id))
                     }}
                     removeLabel={`Remove ${attachment.name} attachment`}
@@ -4538,7 +4523,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
               textareaRef={composerTextareaRef}
               handlersRef={composerTextareaHandlersRef}
               ariaLabel={editingMessageIndex !== null ? "Edit message" : undefined}
-              placeholder={`Message ${currentProviderName} · / for commands · @ for context${isCompanionContext() ? ' · keyboard mic for dictation' : ''}`}
+              placeholder={`Message ${currentProviderName} · / for commands · @ for context`}
               disabled={dictationActive || session.importedReadOnly === true || branchingMessageIndex !== null}
               ariaDescribedBy={dictationActive || dictationError ? `dictation-status-${session.id}` : undefined}
               ariaExpanded={slashOpen}

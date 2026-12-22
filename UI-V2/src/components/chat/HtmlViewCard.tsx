@@ -4,7 +4,7 @@ import { Button, Card, IconButton, Notice, motionAllowed } from '../ui'
 import { CopyTextButton } from './StatusHelpers'
 import { useAppStore } from '../../store/useAppStore'
 import { useResolvedTheme } from '../../hooks/useTheme'
-import { isCefContext, isCompanionContext, sendToCEF } from '../../ipc/cefBridge'
+import { isCefContext, sendToCEF } from '../../ipc/cefBridge'
 import { HTML_VIEW_SANDBOX, htmlViewFrameUrl, htmlViewRunAllowed, prepareHtmlViewDocument, rememberHtmlViewRun } from './htmlView'
 import './HtmlViewCard.css'
 
@@ -70,13 +70,6 @@ export function HtmlViewCard({ viewId, title, html }: { viewId: string; title: s
   }, [viewId, html])
   const stillMotion = !useSyncExternalStore(subscribeMotion, motionAllowed, () => false)
   const native = isCefContext()
-
-  if (isCompanionContext()) {
-    return <Card elevation={0} flush className="uam-html-view" role="group" aria-label={`HTML view: ${title}`}>
-      <div className="uam-html-view__header"><AppWindow size={14} className="uam-html-view__icon" aria-hidden /><span className="uam-html-view__title">{title}</span></div>
-      <p className="uam-html-view__placeholder">HTML view. Open this chat on the desktop to see it.</p>
-    </Card>
-  }
 
   const run = async (action: 'openHtmlView' | 'saveHtmlView', fallback: string) => {
     setFailure('')

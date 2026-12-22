@@ -41,16 +41,12 @@ describe('ChatView outgoing admission without a delivery witness', () => {
   let root: Root
   let requests: Array<{ action: string; requestId: string; payload: Record<string, unknown> }>
   let callbacks: Array<{ settled: boolean; ack: (data?: unknown) => void; fail: () => void }>
-  let previousUrl: string
-  let previousHistoryState: unknown
   let previousStorageDescriptor: PropertyDescriptor | undefined
 
   beforeEach(() => {
     requests = []; callbacks = []
     previous = useAppStore.getState()
     previousCef = window.cefQuery
-    previousUrl = window.location.href
-    previousHistoryState = window.history.state
     vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} })
     const saved = new Map<string, string>()
     const storage: Storage = { get length() { return saved.size }, clear: () => saved.clear(),
@@ -59,7 +55,6 @@ describe('ChatView outgoing admission without a delivery witness', () => {
     previousStorageDescriptor = Object.getOwnPropertyDescriptor(window, 'localStorage')
     vi.stubGlobal('localStorage', storage)
     Object.defineProperty(window, 'localStorage', { configurable: true, value: storage })
-    window.history.replaceState({}, '', '/') // Private jsdom surface, never companion transport.
     resetOutgoingPresentation()
     removeComposerDrafts(['delivery-fixture'])
     writeChatComposerDraft('delivery-fixture', { text: TEXT, attachments: [FILE] })
@@ -101,7 +96,6 @@ describe('ChatView outgoing admission without a delivery witness', () => {
     resetOutgoingPresentation(); removeComposerDrafts(['delivery-fixture'])
     useAppStore.setState(previous, true)
     window.cefQuery = previousCef
-    window.history.replaceState(previousHistoryState, '', previousUrl)
     vi.restoreAllMocks(); vi.unstubAllGlobals()
     if (previousStorageDescriptor) Object.defineProperty(window, 'localStorage', previousStorageDescriptor)
     else Reflect.deleteProperty(window, 'localStorage')

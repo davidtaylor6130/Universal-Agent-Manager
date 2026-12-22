@@ -28,7 +28,7 @@ struct PendingInputView: View
                         {
                             Text(permission.text("title", "Permission requested")).font(.subheadline.weight(.medium))
                             if !permission.text("content").isEmpty
-                            { Text(permission.text("content")).font(.system(size: 12, design: .monospaced)).textSelection(.enabled) }
+                            { Text(permission.text("content")).font(.uamMono(12, relativeTo: .caption)).textSelection(.enabled) }
                             ForEach(permission.objects("options"), id: \.selfID) { option in
                                 Button(option.text("name", option.text("id")))
                                 {
@@ -47,6 +47,13 @@ struct PendingInputView: View
                         if !input.isEmpty
                         {
                             ForEach(input.objects("questions"), id: \.selfID) { question in questionView(question) }
+                            // Only a UAM Control Allow answer is held for confirmation on the computer.
+                            let held = model.isAwaitingDesktopConfirmation(MobileAppModel.confirmationKey("resolveAcpUserInput", ["chatId": originChatID, "requestId": inputRequestID]))
+                            if held
+                            {
+                                Label("Confirm this answer on your computer. It waits there for 5 minutes.", systemImage: "desktopcomputer")
+                                    .font(.footnote).foregroundStyle(.secondary)
+                            }
                             Button("Send answer")
                             {
                                 var answers: [String: [String]] = [:]
@@ -65,14 +72,14 @@ struct PendingInputView: View
                                           current.runtime.object("pendingUserInput").text("requestId") == inputRequestID else { return }
                                     await model.perform("resolveAcpUserInput", ["chatId": originChatID, "requestId": inputRequestID, "answers": answers])
                                 }
-                            }.buttonStyle(.borderedProminent).disabled(!canAnswer(input) || model.busyActions.contains("resolveAcpUserInput"))
+                            }.buttonStyle(.borderedProminent).disabled(held || !canAnswer(input) || model.busyActions.contains("resolveAcpUserInput"))
                         }
                     }.padding(.top, 10)
                 }.frame(maxHeight: 270)
             } label: {
                 Label("Your input is needed", systemImage: "hand.raised").font(.subheadline.weight(.medium))
             }
-        }.padding(15).background(UAMTheme.surface, in: .rect(cornerRadius: 20))
+        }.padding(15).background(UAMTheme.surface, in: .rect(cornerRadius: UAMTheme.Radius.xl))
             .id(permission.text("requestId", input.text("requestId")))
     }
 

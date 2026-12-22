@@ -5,7 +5,7 @@ import { ProviderMcpWarning } from './ProviderMcpWarning'
 import { useAppStore } from '../../store/useAppStore'
 
 const bridge = vi.hoisted(() => vi.fn())
-vi.mock('../../ipc/cefBridge', async importOriginal => ({ ...await importOriginal<typeof import('../../ipc/cefBridge')>(), sendToCEF: bridge, isCompanionContext: () => false }))
+vi.mock('../../ipc/cefBridge', async importOriginal => ({ ...await importOriginal<typeof import('../../ipc/cefBridge')>(), sendToCEF: bridge }))
 ;(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 let host: HTMLDivElement
 let root: Root

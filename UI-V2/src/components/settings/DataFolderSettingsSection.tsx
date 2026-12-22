@@ -1,5 +1,5 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react'
-import { createRequestId, isCompanionContext, sendToCEF, type CEFRequest, type CEFResponse } from '../../ipc/cefBridge'
+import { createRequestId, sendToCEF, type CEFRequest, type CEFResponse } from '../../ipc/cefBridge'
 import { Button, ConfirmDialog, Tooltip, usePresence, Reveal } from '../ui'
 import { failureDetail, reportAppFailure } from '../../utils/appFailure'
 import { SettingRow, SettingsLoading, SettingsSection } from './SettingsPrimitives'
@@ -27,7 +27,6 @@ export const DataFolderSettingsSection = forwardRef<DataFolderSettingsHandle>(fu
   const [restartAttempt, setRestartAttempt] = useState(readUnconfirmedFolderRestart)
   const busyRef = useRef(false)
   const alive = useRef(true)
-  const companion = isCompanionContext()
   const remember = (value: UnconfirmedFolderChoice | null) => {
     retainUnconfirmedFolderChoice(value)
     if (alive.current) setUnconfirmed(value)
@@ -58,9 +57,9 @@ export const DataFolderSettingsSection = forwardRef<DataFolderSettingsHandle>(fu
   }
   useEffect(() => {
     alive.current = true
-    if (!companion) void refresh()
+    void refresh()
     return () => { alive.current = false }
-  }, [companion])
+  }, [])
   useImperativeHandle(ref, () => ({ requestLeave: (next) => { if (!busyRef.current && !candidate && !restartConfirmation) next() } }))
   const choose = async () => {
     if (!settings || !settings.canChange || unconfirmed || restartAttempt || !start()) return
@@ -115,7 +114,6 @@ export const DataFolderSettingsSection = forwardRef<DataFolderSettingsHandle>(fu
   const restartNote = usePresence(Boolean(restartAttempt))
   const shownRestart = useRef(restartAttempt)
   if (restartAttempt) shownRestart.current = restartAttempt
-  if (companion) return <SettingsSection title="Application data folder"><SettingRow title="Desktop folder choice" description="Change the data folder on the main computer." /></SettingsSection>
   if (!settings && busy) return <SettingsLoading label="Loading application data folder" rows={1} />
   const blocked = busy || !settings?.canChange || Boolean(unconfirmed) || Boolean(restartAttempt)
   return <SettingsSection title="Application data folder" actions={<Button size="sm" disabled={busy} onClick={() => void refresh()}>Refresh folder state</Button>}>

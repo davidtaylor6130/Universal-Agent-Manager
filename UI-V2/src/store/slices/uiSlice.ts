@@ -1,4 +1,4 @@
-import { sendToCEF, isCefContext, isCompanionContext, createRequestId } from '../../ipc/cefBridge'
+import { sendToCEF, isCefContext, createRequestId } from '../../ipc/cefBridge'
 import {
   applyDocumentTheme,
   normalizeCustomTheme,
@@ -180,7 +180,7 @@ export function createUiSlice(set: ZustandSet, get: ZustandGet, inCef: boolean) 
       if (!pendingRequestIdsByKey.has(requestKey)) { confirmedTheme = get().theme; confirmedThemeSerial = themeRequestSerial }
       persistTheme(theme, get().customThemes)
       set({ theme })
-      if (isCefContext() && !isCompanionContext()) {
+      if (isCefContext()) {
         const serial = ++themeRequestSerial
         const requestId = createRequestId('setTheme')
         rememberPendingRequest(requestKey, requestId)

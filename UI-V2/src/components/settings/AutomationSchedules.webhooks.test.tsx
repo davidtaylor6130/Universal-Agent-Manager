@@ -8,7 +8,7 @@ import { reportAppFailure } from '../../utils/appFailure'
 ;(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
 const send = vi.hoisted(() => vi.fn())
-vi.mock('../../ipc/cefBridge', async importOriginal => ({ ...await importOriginal<typeof import('../../ipc/cefBridge')>(), isCompanionContext: () => false, sendToCEF: send }))
+vi.mock('../../ipc/cefBridge', async importOriginal => ({ ...await importOriginal<typeof import('../../ipc/cefBridge')>(), sendToCEF: send }))
 vi.mock('../../utils/appFailure', () => ({ reportAppFailure: vi.fn() }))
 // A build with the opt-in webhook triggers turned on (UAM_ENABLE_WEBHOOKS, #518).
 vi.mock('../../config/buildFeatures', async importOriginal => ({ ...await importOriginal<typeof import('../../config/buildFeatures')>(), WEBHOOKS_ENABLED: true }))

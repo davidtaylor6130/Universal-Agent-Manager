@@ -3,6 +3,24 @@ import XCTest
 
 final class TranscriptTests: XCTestCase
 {
+    func testDayDividersMarkTheFirstMessageOfEachDay()
+    {
+        let today = Date.now.ISO8601Format()
+        let earlier = Date.now.addingTimeInterval(-3 * 86400).ISO8601Format()
+        let messages = [(0, earlier), (1, earlier), (2, today), (3, ""), (4, today)].map
+        { MobileMessage(index: $0.0, raw: ["role": "user", "content": "m", "createdAt": $0.1]) }
+        let dividers = ConversationView.dayDividers(messages)
+        XCTAssertEqual(Set(dividers.keys), [0, 2], "Undated messages and later messages on the same day add no divider.")
+        XCTAssertEqual(dividers[2], "Today")
+    }
+
+    func testToolRunsKeepMixedSubagentOrder()
+    {
+        let tools: [WireObject] = [["id": "a", "isSubAgent": true], ["id": "x"], ["id": "b", "isSubAgent": true], ["id": "c", "isSubAgent": true], ["id": "y"]]
+        let runs = ConversationView.toolRuns(tools).map { $0.map { $0["id"] as? String ?? "" } }
+        XCTAssertEqual(runs, [["a"], ["x"], ["b", "c"], ["y"]], "Only adjacent subagents share a row, so the step keeps its real order.")
+    }
+
     func testTextToolsAndFinalAnswerRetainOrderWithoutDuplicatingContent()
     {
         let message = MobileMessage(index: 7, raw: ["role": "assistant", "content": "BeforeAfter", "toolCalls": [["id": "one"], ["id": "two"]],

@@ -5,9 +5,6 @@ import { UserInputInlineCard } from './QuestionInput'
 import { useAppStore, type AcpPendingUserInput, type AcpSecretRequest } from '../../store/useAppStore'
 import { sanitizePendingUserInput } from '../../store/cpp/sanitizers'
 
-const bridge = vi.hoisted(() => ({ companion: false }))
-vi.mock('../../ipc/cefBridge', async (original) => ({ ...await original<typeof import('../../ipc/cefBridge')>(), isCompanionContext: () => bridge.companion }))
-
 ;(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 const CANARY = 'ghp_CANARY_7Hq2mZcLx41TfVwB9rN0'
 const base: AcpSecretRequest = {
@@ -25,7 +22,6 @@ let host: HTMLDivElement
 let previousCef: typeof window.cefQuery
 beforeEach(() => {
     previousCef = window.cefQuery
-    bridge.companion = false
     host = document.createElement('div')
     document.body.appendChild(host)
     root = createRoot(host)
@@ -224,14 +220,6 @@ describe('SecretRequestCard', () => {
         await render({ ...pending({ planOptIn: true }), requestId: 'uam-control:cap:req-4' })
         await click('Deny')
         expect(onResolve).toHaveBeenLastCalledWith('uam-control:cap:req-4', { secretRequest: ['Deny'] })
-    })
-
-    it('shows a read-only notice on the phone', async () => {
-        bridge.companion = true
-        await render(pending())
-        expect(host.textContent).toBe('Codex asks for a secret: GitHub personal access token. Answer it on the computer.')
-        expect(host.querySelector('input')).toBeNull()
-        expect(host.querySelector('button')).toBeNull()
     })
 
     it('never offers a free-text answer for a malformed secret request', async () => {

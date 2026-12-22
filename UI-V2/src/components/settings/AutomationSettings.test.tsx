@@ -7,7 +7,7 @@ import { useAppStore } from '../../store/useAppStore'
 ;(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
 const send = vi.hoisted(() => vi.fn())
-vi.mock('../../ipc/cefBridge', async importOriginal => ({ ...await importOriginal<typeof import('../../ipc/cefBridge')>(), isCompanionContext: () => false, sendToCEF: send }))
+vi.mock('../../ipc/cefBridge', async importOriginal => ({ ...await importOriginal<typeof import('../../ipc/cefBridge')>(), sendToCEF: send }))
 vi.mock('../../utils/appFailure', () => ({ reportAppFailure: vi.fn() }))
 
 const token = { id: 'at_1', name: 'n8n homelab', trusted: false, workspaces: ['folder-a'], maxGitPermission: 'commit', createdAt: '2026-11-09', lifetimeDays: 90, expiresAt: Math.floor(Date.now() / 1000) + 86400 }

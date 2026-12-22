@@ -384,9 +384,6 @@
 }
 .uam-overlay:not([data-state="closed"]) { animation: uam-backdrop-in var(--dur-enter) var(--ease-out-soft); }
 .uam-overlay[data-state="closed"] { animation: uam-backdrop-out var(--dur-exit) var(--ease) forwards; pointer-events: none; }
-/* Phone browser dialogs are portalled out of .uam-companion, so they repeat its field rule (companion.css): 16px text
-   keeps iOS Safari from zooming when a field takes focus. */
-.uam-companion-overlay input { background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 10px; font-size: var(--fs-lg); }
 /* An Overlay that is itself the dialog takes programmatic focus on open; the layer is not a control, so it draws no ring. */
 .uam-overlay[role]:focus { outline: none; }
 .uam-overlay:not([data-state="closed"]) > * { animation: uam-dialog-in var(--dur-enter) var(--ease-out-soft) backwards; }
@@ -1657,7 +1654,7 @@ summary,
 .uam-switch input, .uam-switch input[type="checkbox"]:disabled { position: absolute; opacity: 0; pointer-events: none; } /* outranks the global disabled-checkbox opacity */
 .uam-switch__track { position: relative; width: 34px; height: 19px; flex: 0 0 auto; border-radius: 999px; background: var(--surface-high); border: 1px solid var(--border-bright); transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease); }
 .uam-switch__thumb { position: absolute; top: 2px; left: 2px; width: 13px; height: 13px; border-radius: 50%; background: var(--text-3); box-shadow: 0 1px 3px rgba(0,0,0,.25); transition: transform 160ms var(--ease), background 160ms var(--ease); }
-/* On is neutral (high-contrast ink); outside Settings (composer menu, companion) the thumb is plain black and white with no icons. */
+/* On is neutral (high-contrast ink); outside Settings (composer menu) the thumb is plain black and white with no icons. */
 .uam-switch input:checked + .uam-switch__track { background: var(--text); border-color: var(--text); }
 .uam-switch input:checked + .uam-switch__track .uam-switch__thumb { transform: translateX(15px); background: var(--bg); }
 .uam-switch__icon { display: none; }

@@ -179,6 +179,9 @@ namespace uam
 		/// <summary>Cancel running and prevent new remote scans on this host until every copy of the returned lease is released; cancelled scopes rescan later.</summary>
 		std::shared_ptr<void> PauseBackgroundScanOnHost(const std::string& host_id);
 		bool SelectedImportPendingOnHost(const std::string& host_id) const;
+		/// <summary>Ends the selected import as if it had finished, so histories it has not imported yet return to the review.
+		/// The selection is one batch, so this stops it for every host. Returns false when no import was running.</summary>
+		bool StopSelectedImport(AppState& app);
 		/// <summary>Copies what planning reads from the app and this review. Reads memory only; runs on the app thread.</summary>
 		StartupNativeImportPlanningSnapshot CapturePlanningSnapshot(const AppState& app) const;
 		/// <summary>Hash of every app and review input a plan depends on. Reads memory only; a plan merges only while it matches.</summary>

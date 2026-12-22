@@ -126,16 +126,6 @@ describe('native window controls', () => {
     expect(requests).toEqual([])
   })
 
-  it('never exposes desktop controls through the phone transport', async () => {
-    const previous = window.location.href
-    window.history.replaceState({}, '', '/companion')
-    try {
-      await mount()
-      expect(host.querySelector('[data-testid="window-chrome"]')).toBeNull()
-      expect(requests).toEqual([])
-    } finally { window.history.replaceState({}, '', previous) }
-  })
-
   it('keeps Linux system window decorations', async () => {
     vi.spyOn(navigator, 'platform', 'get').mockReturnValue('Linux x86_64')
     await mount()

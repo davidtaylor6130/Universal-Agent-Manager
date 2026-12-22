@@ -15,9 +15,26 @@ struct DraftContext: Codable, Hashable, Sendable
     { Self(connectionID: connectionID, kind: "new", itemID: projectID) }
 }
 
+/// Attachment bytes never change after import (ComposerAttachment.data is a let with a unique id), so each
+/// digest is computed once instead of re-hashing up to 20 MB on every typing pause.
+private final class AttachmentDigestCache: @unchecked Sendable
+{
+    private let lock = NSLock()
+    private var digests: [String: String] = [:]
+    func digest(_ attachment: ComposerAttachment, compute: (Data) -> String) -> String
+    {
+        let key = attachment.id + ":" + String(attachment.data.count)
+        if let known = lock.withLock({ digests[key] }) { return known }
+        let value = compute(attachment.data)
+        lock.withLock { digests[key] = value }
+        return value
+    }
+}
+
 struct DraftStore
 {
     let directory: URL
+    private let digests = AttachmentDigestCache()
 
     init(directory: URL = URL.applicationSupportDirectory.appending(path: "Drafts", directoryHint: .isDirectory))
     { self.directory = directory }
@@ -139,7 +156,7 @@ struct DraftStore
         var references: [BlobReference] = []
         for attachment in draft.attachments
         {
-            let name = digest(attachment.data)
+            let name = digests.digest(attachment, compute: digest)
             let blob = folder.appendingPathComponent(name)
             if files.fileExists(atPath: blob.path)
             {

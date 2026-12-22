@@ -10,7 +10,7 @@ import { Provider } from '../types/provider'
 import type { MemoryLevel } from '../types/memory'
 import type { PermissionCommandRule } from '../types/permissionRules'
 import type { Goal } from '../types/goal'
-import { sendToCEF, isCefContext, isCompanionContext } from '../ipc/cefBridge'
+import { sendToCEF, isCefContext } from '../ipc/cefBridge'
 import {
   CLI_TRANSCRIPT_FLUSH_DELAY_MS,
   STREAM_TOKEN_FLUSH_DELAY_MS,
@@ -848,8 +848,7 @@ export const useAppStore = create<AppState>((set, get) => {
     pushFlushTimers.streamToken = window.setTimeout(flushPendingStreamTokens, STREAM_TOKEN_FLUSH_DELAY_MS)
   }
 
-  // CompanionShell bootstraps after authentication and preserves phone-local selection.
-  // Desktop state arrives via uamPush later too.
+  // Desktop state arrives via uamPush after this pull too.
   // Native stamps statePatch at revision + 1 without bumping on getInitialState, and the
   // reply and pushes travel separate IPC paths, so a diff-only patch can overtake the
   // snapshot. Until a full state hydrates, re-pull a stale snapshot (#622).
@@ -869,8 +868,6 @@ export const useAppStore = create<AppState>((set, get) => {
   let bootstrapPulls = 0
   const pullInitialState = (attempt = 0, lastStaleRevision = -1) => {
     bootstrapRetryTimer = null
-    // Companion pages bootstrap through CompanionShell, never this desktop pull.
-    if (isCompanionContext()) return
     bootstrapPulls += 1
     sendToCEF<CppAppState>({ action: 'getInitialState', payload: { summaryOnly: true } }).then((resp) => {
       // A reloaded or new desktop window still shows phone requests waiting for confirmation.
@@ -1028,7 +1025,7 @@ export const useAppStore = create<AppState>((set, get) => {
       }
     }).catch((error: unknown) => failBootstrap(`Startup state could not be applied: ${error instanceof Error ? error.message : String(error)}`))
   }
-  if (isCefContext() && !isCompanionContext()) pullInitialState()
+  if (isCefContext()) pullInitialState()
 
   // Register window.uamPush SYNCHRONOUSLY at module load time (before React mounts)
   // so that C++'s OnLoadEnd push is never missed.  Using getState() avoids stale closures.
@@ -1132,8 +1129,8 @@ export const useAppStore = create<AppState>((set, get) => {
     let fullStateRevisionDuringResync = -1
 
     const requestStateResync = (reason: string) => {
-      // Bootstrap owns the first pull, and companion pages poll full state through CompanionShell.
-      if (!bootstrapHydrated || isCompanionContext() || window.uamPush !== ownedUamPush) return
+      // Bootstrap owns the first pull.
+      if (!bootstrapHydrated || window.uamPush !== ownedUamPush) return
       const now = Date.now()
       if (now - lastStateGapAt >= STATE_RESYNC_QUIET_RESET_MS) stateResyncSpacingMs = STATE_RESYNC_MIN_SPACING_MS
       lastStateGapAt = now
@@ -1261,8 +1258,7 @@ export const useAppStore = create<AppState>((set, get) => {
           lastPushAtMs: state.lastPushAtMs,
         }))
         // One short line: native writes console arguments to its log, where the payload was only [object Object].
-        // Companion pages never run the desktop bootstrap, so only a desktop window waits for hydration.
-        const beforeHydration = Boolean(parsed.mayHaveCarriedState) && !bootstrapHydrated && !isCompanionContext()
+        const beforeHydration = Boolean(parsed.mayHaveCarriedState) && !bootstrapHydrated
         const detail = [
           parsed.stateRevision === undefined ? '' : `revision ${parsed.stateRevision}`,
           parsed.missingModelCatalogId ? `missing model catalogue ${parsed.missingModelCatalogId}` : '',
@@ -1603,7 +1599,7 @@ export const useAppStore = create<AppState>((set, get) => {
   return {
     bootstrapStateError: '',
     bootstrapStateLoading: false,
-    bootstrapPending: inCef && !isCompanionContext(),
+    bootstrapPending: inCef,
     retryBootstrapState: () => {
       if (bootstrapRetryTimer !== null) clearTimeout(bootstrapRetryTimer)
       // Keep the error (and its Notice) mounted while the retry runs so focus stays on Retry.

@@ -148,8 +148,10 @@ jobs:
       contents: read
       actions: read
     # Real-svn cases fail instead of skipping when the SVN client is missing, as in CI.
+    # macOS Intel skips them: Homebrew builds subversion from source there (Tier 3) and its
+    # downloads and links fail often; macOS ARM, Windows and Linux CI keep the real-svn coverage.
     env:
-      UAM_REQUIRE_SVN: '1'
+      UAM_REQUIRE_SVN: ${{ matrix.arch == 'x86_64' && '0' || '1' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -235,11 +237,16 @@ jobs:
         run: Add-MpPreference -ExclusionPath "$env:GITHUB_WORKSPACE", "$env:RUNNER_TEMP", "$env:TEMP"
 
       - name: Install the SVN client (macOS)
-        if: steps.candidate.outputs.passed != 'true' && runner.os == 'macOS'
+        if: steps.candidate.outputs.passed != 'true' && runner.os == 'macOS' && matrix.arch != 'x86_64'
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
           HOMEBREW_NO_INSTALL_CLEANUP: '1'
-        run: brew install subversion && svn --version --quiet && svnadmin --version --quiet
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
+          HOMEBREW_NO_INSTALL_UPGRADE: '1'
+        # A link clash with a preinstalled runner formula must not fail the step; the version checks still do.
+        run: |
+          brew install subversion || brew link --overwrite subversion || true
+          svn --version --quiet && svnadmin --version --quiet
 
       # SlikSVN's installer changes the machine PATH, which this job's later steps do not see, so add its folder here.
       - name: Install the SVN client (Windows)

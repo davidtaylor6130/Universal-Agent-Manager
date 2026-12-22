@@ -202,27 +202,6 @@ describe('FolderTree', () => {
     host.remove()
   })
 
-  it('shows all chats in an expanded companion workspace', () => {
-    window.history.replaceState(null, '', '/companion')
-    const host = document.createElement('div')
-    document.body.appendChild(host)
-    const root = createRoot(host)
-
-    try {
-      act(() => {
-        root.render(<FolderTree searchQuery="" />)
-      })
-
-      expect(host.textContent).toContain('Chat 6')
-      expect(host.textContent).toContain('Chat 7')
-      expect(host.textContent).not.toContain('Show 2 more')
-    } finally {
-      act(() => root.unmount())
-      host.remove()
-      window.history.replaceState(null, '', '/')
-    }
-  })
-
   it('keeps workspace headers keyboard reachable while searching, without nesting the actions button', () => {
     const host = document.createElement('div')
     document.body.appendChild(host)
@@ -244,63 +223,6 @@ describe('FolderTree', () => {
     } finally {
       act(() => root.unmount())
       host.remove()
-    }
-  })
-
-  it('does not enable desktop folder dragging in the companion chat list', () => {
-    window.history.replaceState(null, '', '/companion')
-    const setActiveSession = vi.fn()
-    useAppStore.setState({ setActiveSession, activeSessionId: 'chat-2' })
-    const host = document.createElement('div')
-    document.body.appendChild(host)
-    const root = createRoot(host)
-
-    try {
-      act(() => root.render(<FolderTree searchQuery="" />))
-      expect((host.querySelector('[data-testid="folder-row-project"]') as HTMLElement | null)?.draggable).toBe(false)
-      act(() => host.querySelector('[data-testid="session-row-chat-1"]')?.dispatchEvent(new MouseEvent('click', { bubbles: true })))
-      expect(setActiveSession).toHaveBeenCalledWith('chat-1')
-    } finally {
-      act(() => root.unmount())
-      host.remove()
-      useAppStore.setState({ setActiveSession: originalSetActiveSession })
-      window.history.replaceState(null, '', '/')
-    }
-  })
-
-  it('hides unsupported folder actions and bulk selection in companion context', () => {
-    useAppStore.setState({
-      folders: ['a', 'b', 'c'].map((id) => ({ ...makeFolder(), id, name: id })),
-      sessions: ['a', 'b', 'c'].map((id, index) => ({ ...makeSession(index), folderId: id })),
-    })
-    const host = document.createElement('div')
-    document.body.appendChild(host)
-    const root = createRoot(host)
-    try {
-      act(() => root.render(<FolderTree searchQuery="" />))
-      act(() => host.querySelector<HTMLElement>('[data-testid="folder-header-a"]')!.click())
-      act(() => host.querySelector<HTMLElement>('[data-testid="folder-header-c"]')!.dispatchEvent(new MouseEvent('click', { bubbles: true, shiftKey: true })))
-      expect(host.querySelector('[aria-label="Delete 3 selected workspaces"]')).toBeTruthy()
-      act(() => (host.querySelector('button[aria-label="Actions for a"]') as HTMLButtonElement).click())
-      expect(document.body.querySelector('[role="menu"][aria-label="a actions"]')?.textContent).toContain('Rename folder')
-
-      window.history.replaceState(null, '', '/companion')
-      act(() => useAppStore.setState((state) => ({ folders: state.folders.map((folder) => ({ ...folder })) })))
-      expect(host.querySelector('[aria-label="Delete 3 selected workspaces"]')).toBeNull()
-      expect(Array.from(host.querySelectorAll('[data-workspace-id][aria-label$="selected for bulk actions"]'))).toHaveLength(0)
-      const menu = document.body.querySelector('[role="menu"][aria-label="a actions"]')
-      expect(menu?.textContent).toContain('New chat')
-      expect(menu?.textContent).not.toContain('Rename folder')
-      expect(menu?.textContent).not.toContain('Delete folder')
-      expect(menu?.textContent).not.toContain('Review chats')
-
-      act(() => host.querySelector<HTMLElement>('[data-testid="folder-header-b"]')!.dispatchEvent(new MouseEvent('click', { bubbles: true, shiftKey: true })))
-      expect(host.querySelector('[aria-label="Delete 2 selected workspaces"]')).toBeNull()
-      expect(host.querySelector('[data-testid="folder-header-b"]')?.getAttribute('aria-label')).toBe('b')
-    } finally {
-      act(() => root.unmount())
-      host.remove()
-      window.history.replaceState(null, '', '/')
     }
   })
 
