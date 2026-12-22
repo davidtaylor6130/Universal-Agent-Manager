@@ -3380,7 +3380,7 @@ UAM_TEST(CommandSafetyClassifiesReadsWritesNetworkAndTierEnforcement)
 	         "$TOOL x", "\"$TOOL\" x", "%TOOL% x", "npm \"install", "echo 'https://example.invalid'"})
 		if (ClassifyCommand(command) != RiskLevel::WarnHigh) throw TestFailure("Not high risk: " + std::string(command));
 	for (const char* command : {"npm run install-check", "npm --prefix app test", "npm --silent run build", "npm run ci", "\"npm\" test", "uv run pytest", "uv run ruff check src", "poetry run pytest -k rm",
-	         "yarn test", "yarn workspace app test", "cargo test add", "timeout 60 npm test", "echo rm", "mkdir git", "make -C app all"})
+	         "yarn test", "yarn workspace app test", "cargo test add", "timeout 60 npm test", "echo rm", "mkdir git", "make -C app all", "tmux ls", "flock rm echo x"})
 		if (ClassifyCommand(command) != RiskLevel::Warn) throw TestFailure("Not left to the reviewer: " + std::string(command));
 
 	UAM_ASSERT(!RequiresApproval(Tier::Off));
