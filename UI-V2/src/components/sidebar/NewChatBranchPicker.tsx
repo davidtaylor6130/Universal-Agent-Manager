@@ -31,7 +31,7 @@ function isSvnContext(value: unknown): value is SvnBranchContext {
 }
 
 /** Native checks every file of the working copy first, which takes a while on a large one; its own limits end it sooner. */
-const SVN_READ_LIMIT_MS = 150_000
+const SVN_READ_LIMIT_MS = 300_000
 
 /** Lists the layout's branches for a new chat in the workspace; resolves to the reason (empty when none was given) when it cannot. */
 async function readSvnBranches(folderId: string): Promise<SvnListing | string> {

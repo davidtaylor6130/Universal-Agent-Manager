@@ -707,6 +707,79 @@ UAM_TEST(SvnUpdateOntoAnUntrackedItemKeepsBothVersions)
 	UAM_ASSERT_EQ(uam::strings::Trim(uam::io::ReadTextFile(theirs / files[0])), std::string("mine"));
 }
 
+UAM_TEST(SvnUntrackedItemConflictsResolveInSubfoldersAndNextToOtherWorkingCopies)
+{
+	if (!RealSvnAvailable()) return;
+	TempDir temp("uam-svn-blocked-sub");
+	const fs::path repository = temp.root / "repository";
+	UAM_ASSERT(RunTestCommand("svnadmin create " + ShellQuoteForTest(uam::paths::Utf8PathString(repository))));
+	const std::string generic = repository.generic_string();
+	const std::string url = "file://" + std::string(generic.starts_with('/') ? "" : "/") + generic;
+	const fs::path mine = temp.root / "mine";
+	const fs::path theirs = temp.root / "theirs";
+	Svn(temp.root, {"mkdir", "-m", "layout", url + "/trunk", url + "/trunk/d", url + "/other", url + "/other/inner"});
+	Svn(temp.root, {"checkout", url + "/trunk", mine.string()});
+	Svn(temp.root, {"checkout", url + "/trunk", theirs.string()});
+	fs::create_directories(theirs / "d" / "lib");
+	UAM_ASSERT(uam::io::WriteTextFile(theirs / "d" / "lib" / "a.txt", "theirs\n"));
+	UAM_ASSERT(uam::io::WriteTextFile(theirs / "d" / "n.txt", "theirs\n"));
+	UAM_ASSERT(uam::io::WriteTextFile(theirs / "d" / "again.txt", "first\n"));
+	Svn(theirs, {"add", "--force", "."});
+	Svn(theirs, {"commit", "-m", "they add these"});
+	// The same name again in one commit is another item, so the revision before it still has one.
+	Svn(theirs, {"delete", "d/again.txt"});
+	UAM_ASSERT(uam::io::WriteTextFile(theirs / "d" / "again.txt", "second\n"));
+	Svn(theirs, {"add", "d/again.txt"});
+	Svn(theirs, {"commit", "-m", "they replace one"});
+	UAM_ASSERT(uam::io::WriteTextFile(mine / "d" / "n.txt", "mine\n"));
+	UAM_ASSERT(uam::io::WriteTextFile(mine / "d" / "again.txt", "mine\n"));
+	fs::create_directories(mine / "d" / "lib");
+	UAM_ASSERT(uam::io::WriteTextFile(mine / "d" / "lib" / "a.txt", "mine\n"));
+	Svn(temp.root, {"checkout", url + "/other", (mine / "d" / "lib" / "nested").string()});
+
+	uam::AppState app;
+	app.settings.svn_enabled = true;
+	ChatSession chat;
+	chat.workspace_directory = (mine / "d").string();
+	const uam::VcsCommitService vcs;
+	const uam::VcsUpdateResult update = vcs.Update(app, chat, uam::VcsType::Svn);
+	if (!update.ok) throw TestFailure(update.error);
+	const auto status_of = [&](const std::string& path)
+	{
+		const uam::VcsCommitStatus status = vcs.Status(app, chat, uam::VcsType::Svn, false);
+		const auto row = std::ranges::find(status.changed_files, path, &uam::VcsChangedFile::path);
+		return row == status.changed_files.end() ? uam::VcsChangedFile{} : *row;
+	};
+	const uam::VcsResolveResult taken = vcs.Resolve(app, chat, uam::VcsType::Svn, "n.txt", "theirs-full");
+	if (!taken.ok) throw TestFailure(taken.error);
+	UAM_ASSERT_EQ(uam::strings::Trim(uam::io::ReadTextFile(mine / "d" / "n.txt")), std::string("theirs"));
+	UAM_ASSERT_EQ(uam::strings::Trim(uam::io::ReadTextFile(mine / "d" / "n.txt.local")), std::string("mine"));
+	const uam::VcsResolveResult kept = vcs.Resolve(app, chat, uam::VcsType::Svn, "again.txt", "mine-full");
+	if (!kept.ok) throw TestFailure(kept.error);
+	UAM_ASSERT_EQ(status_of("again.txt").status, std::string("M"));
+
+	// Whether svn can move a folder with another working copy in it depends on that copy; either way nothing is lost or left to be deleted.
+	UAM_ASSERT(uam::io::WriteTextFile(mine / "d" / "lib" / "nested" / "inner" / "new.txt", "mine\n"));
+	const uam::VcsResolveResult nested = vcs.Resolve(app, chat, uam::VcsType::Svn, "lib", "theirs-full");
+	if (nested.ok)
+	{
+		UAM_ASSERT_EQ(uam::strings::Trim(uam::io::ReadTextFile(mine / "d" / "lib.local" / "a.txt")), std::string("mine"));
+		UAM_ASSERT(fs::exists(mine / "d" / "lib.local" / "nested"));
+		UAM_ASSERT(status_of("lib").path.empty());
+	}
+	else
+	{
+		UAM_ASSERT(status_of("lib").blocks_incoming);
+		UAM_ASSERT_EQ(uam::strings::Trim(uam::io::ReadTextFile(mine / "d" / "lib" / "a.txt")), std::string("mine"));
+		UAM_ASSERT(fs::exists(mine / "d" / "lib" / "nested"));
+		const uam::VcsResolveResult mine_kept = vcs.Resolve(app, chat, uam::VcsType::Svn, "lib", "mine-full");
+		if (!mine_kept.ok) throw TestFailure(mine_kept.error);
+	}
+	Svn(mine, {"commit", "-m", "my versions"});
+	Svn(theirs, {"update"});
+	UAM_ASSERT(fs::exists(theirs / "d" / "lib" / "a.txt") && fs::exists(theirs / "d" / "n.txt") && fs::exists(theirs / "d" / "again.txt"));
+}
+
 UAM_TEST(SvnResolveNeverLeavesAnUntrackedItemAsADeletionWhenAStepFails)
 {
 	const std::string info = "<entry kind=\"file\" path=\"a.txt\" revision=\"5\"><tree-conflict victim=\"a.txt\" reason=\"unversioned\" action=\"add\" operation=\"update\">"
@@ -717,20 +790,21 @@ UAM_TEST(SvnResolveNeverLeavesAnUntrackedItemAsADeletionWhenAStepFails)
 	{
 		calls.push_back(args);
 		if (args.front() == failing) return Exit(1, "svn: E170013: Unable to connect");
-		if (args.front() == "status") return Exit(0, "D     C a.txt\n");
+		if (args.front() == "status") return Exit(0, args[1] == "--verbose" ? "" : "D     C a.txt\n");
 		if (args.front() == "info") return Exit(0, info);
+		if (args.front() == "log" && args.back().ends_with("@3")) return Exit(1, "svn: E160013: File not found: revision 3");
 		if (args.front() == "log") return Exit(0, "<log><logentry revision=\"4\"></logentry></log>");
 		return Exit(0, "");
 	};
 	std::string output;
-	for (const auto& [step, accept] : {std::pair<const char*, const char*>{"update", "mine-full"}, {"move", "theirs-full"}})
-	{
-		calls.clear();
-		failing = step;
-		const std::string error = uam::svn_history::Resolve(svn, "a.txt", accept, output);
-		UAM_ASSERT(error.find("Your version of 'a.txt' was kept") != std::string::npos);
-		UAM_ASSERT(calls.back().front() == "add");
-	}
+	// Going back fails, so the local item is made a replacement; when only the last step fails, the conflict comes back.
+	failing = "update";
+	UAM_ASSERT(uam::svn_history::Resolve(svn, "a.txt", "mine-full", output).find("Your version of 'a.txt' was kept") != std::string::npos);
+	UAM_ASSERT(calls.back().front() == "add");
+	calls.clear();
+	failing = "move";
+	UAM_ASSERT(uam::svn_history::Resolve(svn, "a.txt", "theirs-full", output).find("the conflict is still there") != std::string::npos);
+	UAM_ASSERT(calls.back() == std::vector<std::string>({"update", "--non-interactive", "--ignore-externals", "--accept", "postpone", "--revision", "5", "--", "a.txt@"}));
 	// When the server cannot say where to go back to, the conflict is not touched.
 	calls.clear();
 	failing = "log";
