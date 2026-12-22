@@ -229,6 +229,11 @@ namespace uam
 	/// objects are borrowed, nothing is copied from the person's checkout, and the mirror's ignore rules apply. The chat's
 	/// worktree then starts from `start_commit`, the checkout's own revision.
 	SvnGitMirrorChatRepository CreateSvnGitMirrorChatRepository(const SvnGitMirrorScope&, const std::filesystem::path& repository, const SvnGitMirrorRunner&);
+	/// The repository of a chat branched from the chat in `parent`, whose branch is `parent_branch`: another shared clone of
+	/// the same mirror on the parent's SVN path, which also holds the parent's commit `checkpoint` to start from. Nothing is
+	/// pulled, and SVN is only read (`svn info` of the checkout) for a parent that has no note of its path.
+	SvnGitMirrorChatRepository BranchSvnGitMirrorChatRepository(const SvnGitMirrorScope&, const std::filesystem::path& parent, const std::string& parent_branch, const std::string& checkpoint,
+	    const std::filesystem::path& repository, const SvnGitMirrorRunner&);
 	/// The mirror a chat repository was cloned from, when it is one UAM owns under the data root; empty otherwise.
 	std::filesystem::path SvnGitMirrorOfChatRepository(const AppPathsForMirror&, const std::filesystem::path& repository, const SvnGitMirrorRunner&);
 	/// Fetches the mirror's upstream and start refs into the chat repository: remote-tracking refs and ignore rules only.

@@ -153,6 +153,56 @@ namespace
 	}
 }
 
+UAM_TEST(BranchingAnSvnMirrorChatKeepsPullPublishAndIgnoreRules)
+{
+	if (!SvnMirrorToolsCanRun()) return;
+	SvnMirrorToolFixture f;
+	UAM_ASSERT(RunTestCommand("svn propset --non-interactive -q svn:ignore build -- " + ShellQuoteForTest(f.checkout.string() + "@")));
+	UAM_ASSERT(RunTestCommand("svn commit --non-interactive -q -m ignore -- " + ShellQuoteForTest(f.checkout.string() + "@")));
+	UAM_ASSERT(RunTestCommand("svn update --non-interactive -q -- " + ShellQuoteForTest(f.checkout.string() + "@")));
+	// The fixture's own mirror is older than the ignore rule.
+	f.app.data_root = f.temp.root / "new-data";
+	f.app.settings.svn_git_mirror_workspaces = {f.checkout.string()};
+	ChatSession parent = ChatDomainService().CreateNewChat("", "codex-cli");
+	parent.id = "svn-mirror-parent";
+	parent.title = "Parent";
+	parent.workspace_directory = f.checkout.string();
+	uam::GitWorktreeService service;
+	const uam::GitWorktreeOperationResult created = service.CreateForChat(f.app, parent);
+	if (!created.ok) uam_test::Fail(created.message.c_str(), __FILE__, __LINE__);
+	const fs::path parent_worktree = uam::paths::PathFromUtf8(parent.workspace_worktree_directory);
+	UAM_ASSERT(uam::io::WriteTextFile(parent_worktree / "work.txt", "work\n"));
+	UAM_ASSERT(RunGitForTest(parent_worktree, "add work.txt"));
+	UAM_ASSERT(RunGitForTest(parent_worktree, "commit -q -m Work"));
+	const std::string checkpoint = CommandOutput("git -C " + ShellQuoteForTest(parent_worktree.string()) + " rev-parse HEAD");
+
+	ChatSession branch = ChatDomainService().CreateNewChat("", "codex-cli", false);
+	branch.id = "svn-mirror-branch";
+	branch.title = "Branch";
+	branch.workspace_directory = f.checkout.string();
+	const uam::GitWorktreeOperationResult branched = service.CreateBranchForChat(f.app, parent, branch, checkpoint);
+	if (!branched.ok) uam_test::Fail(branched.message.c_str(), __FILE__, __LINE__);
+	const fs::path worktree = uam::paths::PathFromUtf8(branch.workspace_worktree_directory);
+	UAM_ASSERT_EQ(ReadFile(worktree / "work.txt"), std::string("work\n"));
+	const uam::SvnGitMirrorRunner run = uam::CreateSvnGitMirrorRunner();
+	const fs::path repository = uam::SvnGitMirrorChatRepositoryOf(worktree, run);
+	UAM_ASSERT(repository != uam::SvnGitMirrorChatRepositoryOf(parent_worktree, run));
+	UAM_ASSERT(!uam::SvnGitMirrorOfChatRepository({f.app.data_root}, repository, run).empty());
+	UAM_ASSERT_EQ(CommandOutput("git -C " + ShellQuoteForTest(worktree.string()) + " rev-parse --abbrev-ref @{upstream}"), std::string("svn/trunk"));
+	UAM_ASSERT(RunGitForTest(worktree, "check-ignore -q build"));
+	const uam::SvnGitMirrorScope scope{f.app.data_root, f.checkout};
+	const uam::SvnGitMirrorChatState state = uam::ReadSvnGitMirrorChatState(scope, repository, branch.workspace_branch_name, run);
+	UAM_ASSERT(state.ok && state.mirror);
+	UAM_ASSERT_EQ(state.svn_path, std::string("trunk"));
+	UAM_ASSERT_EQ(state.commits.size(), static_cast<std::size_t>(1));
+	UAM_ASSERT_EQ(state.commits.front().commit, checkpoint);
+	uam::SvnGitPublishRequest request;
+	request.approval = {uam::SvnGitMirrorRequester::Person};
+	const uam::SvnGitPublishResult published = uam::PublishSvnGitMirrorChat(scope, repository, branch.id, branch.workspace_branch_name, {checkpoint}, "trunk", request, run);
+	if (!published.ok) uam_test::Fail(published.error.c_str(), __FILE__, __LINE__);
+	UAM_ASSERT_EQ(CommandOutput("svn cat --non-interactive " + ShellQuoteForTest(f.url + "/trunk/work.txt")), std::string("work"));
+}
+
 UAM_TEST(UamSvnPublishAsksOnceForTheWholeListAndPublishesExactlyIt)
 {
 	if (!SvnMirrorToolsCanRun()) return;

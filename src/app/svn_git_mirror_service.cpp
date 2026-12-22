@@ -2441,6 +2441,25 @@ namespace uam
 		}
 	}
 
+	namespace
+	{
+		/// `repository` as a shared clone of the mirror for a chat on `svn_path`. It keeps the mirror as its remote `svn`,
+		/// whose fetch brings the upstream and start refs, never branches.
+		void CloneMirrorForChat(const SvnGitMirrorRunner& run, const fs::path& mirror_git, const std::string& svn_path, const fs::path& repository)
+		{
+			ChatGit(run, repository.parent_path(), {"clone", "--shared", "--no-checkout", "-q", "-o", "svn", "--", Utf8(mirror_git), Utf8(repository)});
+			ChatGit(run, repository, {"config", "remote.svn.fetch", "+refs/uam-svn/upstream/*:refs/remotes/svn/*"});
+			ChatGit(run, repository, {"config", "--add", "remote.svn.fetch", "+refs/uam-svn/start/*:refs/remotes/svn-start/*"});
+			ChatGit(run, repository, {"config", "core.autocrlf", "false"});
+			ChatGit(run, repository, {"config", "core.symlinks", "true"});
+			ChatGit(run, repository, {"config", "user.email", "uam@local.invalid"});
+			ChatGit(run, repository, {"config", "user.name", "UAM"});
+			ChatGit(run, repository, {"config", kChatUpstreamKey, SvnPathToGitRef(kUpstreamPrefix, svn_path)});
+			ChatGit(run, repository, {"fetch", "-q", "svn"});
+			CopyExcludes(mirror_git, repository);
+		}
+	}
+
 	std::string SvnGitMirrorRemoteRef(std::string_view svn_path) { return SvnPathToGitRef("refs/remotes/svn", svn_path); }
 
 	fs::path SvnGitMirrorChatRepositoryOf(const fs::path& worktree, const SvnGitMirrorRunner& run)
@@ -2460,19 +2479,31 @@ namespace uam
 		created.ok = false;
 		return ChatGuarded<SvnGitMirrorChatRepository>([&]()
 		{
-			// The clone keeps the mirror as its remote `svn`; its fetch brings the upstream and start refs, never branches.
-			ChatGit(run, repository.parent_path(), {"clone", "--shared", "--no-checkout", "-q", "-o", "svn", "--", Utf8(mirror.git_dir), Utf8(repository)});
-			ChatGit(run, repository, {"config", "remote.svn.fetch", "+refs/uam-svn/upstream/*:refs/remotes/svn/*"});
-			ChatGit(run, repository, {"config", "--add", "remote.svn.fetch", "+refs/uam-svn/start/*:refs/remotes/svn-start/*"});
-			ChatGit(run, repository, {"config", "core.autocrlf", "false"});
-			ChatGit(run, repository, {"config", "core.symlinks", "true"});
-			ChatGit(run, repository, {"config", "user.email", "uam@local.invalid"});
-			ChatGit(run, repository, {"config", "user.name", "UAM"});
-			ChatGit(run, repository, {"config", kChatUpstreamKey, mirror.upstream_ref});
-			ChatGit(run, repository, {"fetch", "-q", "svn"});
-			CopyExcludes(mirror.git_dir, repository);
+			CloneMirrorForChat(run, mirror.git_dir, mirror.svn_path, repository);
 			created.ok = true;
 			created.upstream_remote_ref = SvnGitMirrorRemoteRef(mirror.svn_path);
+			return created;
+		});
+	}
+
+	SvnGitMirrorChatRepository BranchSvnGitMirrorChatRepository(const SvnGitMirrorScope& workspace, const fs::path& parent, const std::string& parent_branch, const std::string& checkpoint,
+	    const fs::path& repository, const SvnGitMirrorRunner& run)
+	{
+		return ChatGuarded<SvnGitMirrorChatRepository>([&]()
+		{
+			const fs::path mirror_git = SvnGitMirrorOfChatRepository({workspace.data_root}, parent, run);
+			if (mirror_git.empty()) throw MirrorError{"This chat does not work through the SVN mirror."};
+			const SvnGitMirrorScope scope = ChatScope(workspace, parent, parent_branch, run);
+			SvnGitMirrorChatRepository created;
+			created.git_dir = mirror_git;
+			created.svn_path = scope.svn_path ? *scope.svn_path : Mirror(scope, run).Identify().svn_path;
+			created.upstream_ref = SvnPathToGitRef(kUpstreamPrefix, created.svn_path);
+			created.upstream_remote_ref = SvnGitMirrorRemoteRef(created.svn_path);
+			created.start_commit = checkpoint;
+			CloneMirrorForChat(run, mirror_git, created.svn_path, repository);
+			// Any commit of the parent chat, whether or not a branch still names it; protocol 2 serves a commit by its id.
+			ChatGit(run, repository, {"-c", "protocol.version=2", "fetch", "-q", "--no-tags", "--", Utf8(parent), checkpoint});
+			created.ok = true;
 			return created;
 		});
 	}

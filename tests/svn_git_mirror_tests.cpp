@@ -1629,6 +1629,39 @@ namespace
 		std::cout << "PASS: ChatStaysOnItsSvnPathAfterTheCheckoutIsSwitched\n";
 	}
 
+	void BranchedChatPullsAndPublishesLikeItsParent()
+	{
+		Fixture f;
+		const MirrorChat parent = MakeMirrorChat(f, "parent", "agents/parent");
+		ChatCommit(f, parent.worktree, {{"one.txt", "one\n"}}, "One");
+		const std::string checkpoint = Trimmed(f.Git({"rev-parse", "HEAD"}, parent.worktree));
+		ChatCommit(f, parent.worktree, {{"two.txt", "two\n"}}, "Two");
+		// The checkpoint is no longer on any branch of the parent, which has been switched to other work meanwhile.
+		f.Git({"reset", "-q", "--hard", "HEAD~2"}, parent.worktree);
+		f.Svn({"copy", "-m", "A release branch", f.url + "/trunk", f.url + "/branches/release"}); // r3
+		f.Svn({"switch", f.url + "/branches/release", "."}, f.checkout);
+		const MirrorChat branch{f.root / "branch repository", f.root / "branch worktree", "agents/branch"};
+		const auto created = uam::BranchSvnGitMirrorChatRepository(f.Scope(), parent.repository, parent.branch, checkpoint, branch.repository, f.runner);
+		Check(created.ok && created.svn_path == "trunk" && created.upstream_remote_ref == "refs/remotes/svn/trunk", "the branch's repository: " + created.error + " [" + created.diagnostic + "]");
+		f.Git({"worktree", "add", "-q", "-b", branch.branch, branch.worktree.string(), checkpoint}, branch.repository);
+		Check(ReadAll(branch.worktree / "one.txt") == "one\n" && !fs::exists(branch.worktree / "two.txt"), "it starts at the checkpoint");
+		Check(ReadAll(branch.repository / ".git" / "info" / "exclude").find("\n/build\n") != std::string::npos, "SVN's ignore rules apply");
+		// It does not need the parent's repository any more.
+		fs::remove_all(parent.worktree);
+		fs::remove_all(parent.repository);
+		f.BobCommit([&]() { WriteAll(f.other / "README.txt", "hello\nbob\n"); }, "Bob"); // r4
+		const auto pulled = uam::PullSvnGitMirrorChat(f.Scope(), branch.repository, branch.branch, f.runner);
+		Check(pulled.ok && pulled.svn_path == "trunk" && pulled.imported == std::vector<long long>{4} && f.Git({"show", "svn/trunk:README.txt"}, branch.repository) == "hello\nbob\n", "Pull: " + pulled.error);
+		f.Git({"rebase", "-q", "svn/trunk"}, branch.worktree);
+		uam::SvnGitPublishRequest request;
+		request.approval = {uam::SvnGitMirrorRequester::Person};
+		const auto published = uam::PublishSvnGitMirrorChat(f.Scope(), branch.repository, "chat-branch", branch.branch, Shown(f, branch), "trunk", request, f.runner);
+		Check(published.ok && published.published.size() == 1 && f.Svn({"cat", "--", f.url + "/trunk/one.txt"}) == "one\n", "Publish: " + published.error);
+		const auto plain = uam::BranchSvnGitMirrorChatRepository(f.Scope(), f.root, "main", checkpoint, f.root / "none", f.runner);
+		Check(!plain.ok && !fs::exists(f.root / "none"), "a chat outside the mode is not branched this way");
+		std::cout << "PASS: BranchedChatPullsAndPublishesLikeItsParent\n";
+	}
+
 	void PublishShowsEachCommitExactlyAsItWillBePublished()
 	{
 		Fixture f;
@@ -1813,6 +1846,7 @@ int main(int argc, char** argv)
 		    {"MirrorChatWorksInItsOwnCloneAndPublishesWhatWasShown", MirrorChatWorksInItsOwnCloneAndPublishesWhatWasShown},
 		    {"AgentPublishCardListsEveryCommitAndPublishesOnlyThatList", AgentPublishCardListsEveryCommitAndPublishesOnlyThatList},
 		    {"ChatStaysOnItsSvnPathAfterTheCheckoutIsSwitched", ChatStaysOnItsSvnPathAfterTheCheckoutIsSwitched},
+		    {"BranchedChatPullsAndPublishesLikeItsParent", BranchedChatPullsAndPublishesLikeItsParent},
 		    {"PublishShowsEachCommitExactlyAsItWillBePublished", PublishShowsEachCommitExactlyAsItWillBePublished},
 		    {"PublishPublishesOnlyTheShownListOntoTheShownPath", PublishPublishesOnlyTheShownListOntoTheShownPath},
 		    {"AgentCardRefusesWhatItCannotShowAndCapsLongNames", AgentCardRefusesWhatItCannotShowAndCapsLongNames},
