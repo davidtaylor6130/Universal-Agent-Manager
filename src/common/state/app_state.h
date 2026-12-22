@@ -130,6 +130,17 @@ namespace uam
 	struct PendingManagedFollowup;
 	struct ManagedFollowupCompletedOwnerWitness;
 	struct ManagedInitialRuntimeOwner;
+	/// Runtime lookup over the provider event receipts saved in a chat's messages; see copilot_event_receipts.h.
+	struct ProviderEventReceiptIndex
+	{
+		std::unordered_set<std::string> saved;
+		std::unordered_set<std::string> partial;         ///< Streamed pieces of the running turn.
+		std::unordered_set<std::string> settled_partial; ///< Streamed pieces of finished turns, still to be dropped.
+		std::size_t message_count = 0;
+		std::size_t receipt_count = 0;
+		std::uintmax_t settled_cursor = 0; ///< Remote output already acknowledged when settled_partial last grew.
+	};
+
 	struct AcpSessionState;
 	struct PendingAcpPromptDelivery;
 	struct LocalInputWriteObservation;
@@ -828,6 +839,7 @@ namespace uam
 		bool claude_manual_compaction_supported = false;
 		bool claude_manual_compaction_boundary_seen = false;
 		nlohmann::json copilot_native_state = nlohmann::json::object();
+		ProviderEventReceiptIndex provider_event_receipts;
 		std::string session_id;
 		std::string codex_thread_id;
 		std::string codex_turn_id;
@@ -1609,6 +1621,8 @@ namespace uam
 
 	struct AppState
 	{
+		/// True from startup until a chat is chosen for the first time, so earlier saves keep the remembered chat.
+		bool chat_selection_pending = false;
 		/// True while the desktop window is open but the saved chat list is still loading off the app thread.
 		/// Bridge requests wait for it, so no action can see or change the not-yet-loaded chats.
 		bool startup_state_loading = false;
@@ -1621,8 +1635,6 @@ namespace uam
 		std::shared_ptr<DataFolderSettingsService> data_folder_settings;
 		std::shared_ptr<ExecutionRoutingService> execution_routing_service;
 		/// The gate every process start asks before it runs on a computer; null in tools and tests that do not create it.
-		/// True from startup until a chat is chosen for the first time, so earlier saves keep the remembered chat.
-		bool chat_selection_pending = false;
 		std::shared_ptr<host_admission::HostAdmission> host_admission;
 		/// Load reading per computer from the host load signal. Unset, or an unknown reading, means slot counts only.
 		std::function<host_admission::LoadSample(const std::string& host_id)> host_load_sample;
