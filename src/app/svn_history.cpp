@@ -663,6 +663,64 @@ namespace uam::svn_history
 		}
 
 		constexpr std::size_t kConflictTargetsPerInfo = 100;
+
+		/// What is on disk at `path`, as far down as `depth`: svn's comparison of it with its own empty scratch folder calls it `deleted`.
+		ProcessExecutionResult ListDisk(const VcsCommandRunner& svn, const std::string& path, const char* depth)
+		{
+			return svn({"diff", "--summarize", "--xml", "--non-interactive", "--depth", depth, "--old", path + "@", "--new", ".svn/tmp@"}, kReadTimeoutMs);
+		}
+
+		struct SummaryItem
+		{
+			std::string path;
+			std::string item;
+			bool folder = false;
+		};
+
+		/// The rows of `svn diff --summarize --xml`, with paths relative to the working copy.
+		std::vector<SummaryItem> ReadSummary(std::string_view xml)
+		{
+			std::vector<SummaryItem> items;
+			for (std::size_t at = xml.find("<path"); at != std::string_view::npos; at = xml.find("<path", at + 1))
+			{
+				if (xml.substr(at).starts_with("<paths")) continue;
+				const std::size_t tag_end = xml.find('>', at);
+				const std::size_t close = tag_end == std::string_view::npos ? tag_end : xml.find("</path>", tag_end);
+				if (close == std::string_view::npos) break;
+				const std::string_view tag = xml.substr(at, tag_end - at);
+				items.push_back({ForwardSlashes(Unescape(xml.substr(tag_end + 1, close - tag_end - 1))), Attribute(tag, "item"), Attribute(tag, "kind") == "dir"});
+			}
+			return items;
+		}
+
+		/// What an update brought in where an unversioned item of the same name already was.
+		struct BlockedAdd
+		{
+			std::string repository_path;
+			std::string revision;
+			bool folder = false;
+		};
+
+		/// Reads that tree conflict from one `<entry>` of `svn info --xml`; nothing for every other conflict. svn keeps the person's
+		/// item on disk and schedules the repository's for deletion, so resolving as it stands and committing would delete it.
+		std::optional<BlockedAdd> ReadBlockedAdd(std::string_view entry)
+		{
+			for (std::size_t at = entry.find("<tree-conflict"); at != std::string_view::npos; at = entry.find("<tree-conflict", at + 1))
+			{
+				const std::string_view conflict = entry.substr(at, entry.find("</tree-conflict>", at) - at);
+				const std::string_view tag = conflict.substr(0, conflict.find('>'));
+				if (Attribute(tag, "reason") != "unversioned" || Attribute(tag, "action") != "add") continue;
+				BlockedAdd add;
+				for (std::size_t version = conflict.find("<version"); version != std::string_view::npos; version = conflict.find("<version", version + 1))
+				{
+					const std::string_view side = conflict.substr(version, conflict.find('>', version) - version);
+					if (Attribute(side, "side") != "source-right") continue;
+					add = {"/" + Attribute(side, "path-in-repos"), Attribute(side, "revision"), Attribute(side, "kind") == "dir"};
+				}
+				return add;
+			}
+			return std::nullopt;
+		}
 	} // namespace
 
 	std::vector<std::string> ParseConflictLeftovers(const std::string_view xml)
@@ -705,7 +763,7 @@ namespace uam::svn_history
 		return leftovers;
 	}
 
-	bool ConflictLeftovers(const VcsCommandRunner& svn, const std::vector<VcsChangedFile>& files, std::vector<std::string>& leftovers, std::string& error)
+	bool ConflictLeftovers(const VcsCommandRunner& svn, const std::vector<VcsChangedFile>& files, std::vector<std::string>& leftovers, std::string& error, std::vector<std::string>* blocking)
 	{
 		leftovers.clear();
 		std::vector<std::string> conflicted;
@@ -724,11 +782,96 @@ namespace uam::svn_history
 				return false;
 			}
 			for (std::string& path : ParseConflictLeftovers(result.output)) named.push_back(std::move(path));
+			if (blocking == nullptr) continue;
+			const std::string_view xml = result.output;
+			for (std::size_t at = xml.find("<entry"); at != std::string_view::npos; at = xml.find("<entry", at + 1))
+			{
+				const std::string_view entry = xml.substr(at, xml.find("</entry>", at) - at);
+				if (ReadBlockedAdd(entry)) blocking->push_back(ForwardSlashes(Attribute(entry.substr(0, entry.find('>')), "path")));
+			}
 		}
 		for (const VcsChangedFile& file : files)
 			if (file.status == "?" && std::ranges::find(named, ForwardSlashes(file.path)) != named.end()) leftovers.push_back(file.path);
 		return true;
 	}
+
+	namespace
+	{
+		/// Whether something is on disk where svn has nothing versioned or an item it is to delete, which `svn status` does not show.
+		/// svn has no properties to read there (E155035), and lists nothing when nothing is.
+		bool Occupied(const VcsCommandRunner& svn, const std::string& path, std::string& error)
+		{
+			const ProcessExecutionResult disk = ListDisk(svn, path, "empty");
+			if (Succeeded(disk)) return std::ranges::any_of(ReadSummary(disk.output), [](const SummaryItem& found) { return found.item == "deleted"; });
+			if (UpdateText(disk).find("E155035") != std::string::npos) return true;
+			error = Failure(disk, "SVN could not check what is on disk.", "diff");
+			return false;
+		}
+
+		/// Settles a BlockedAdd by keeping the person's item as an edit of the repository's (`keep`), or by taking the repository's
+		/// and leaving theirs beside it, unversioned. svn has no single command for either. Their item is never overwritten: until
+		/// the last step it is on disk, and a step that fails leaves it scheduled to replace the repository's rather than that one deleted.
+		std::string ResolveBlockedAdd(const VcsCommandRunner& svn, const std::string& path, const BlockedAdd& add, const bool keep, std::string& output)
+		{
+			const std::string target = path + "@";
+			std::string failure;
+			const auto run = [&](std::vector<std::string> args)
+			{
+				args.insert(args.begin() + 1, "--non-interactive");
+				const ProcessExecutionResult result = svn(args, kUpdateTimeoutMs);
+				if (!Succeeded(result)) failure = result.canceled ? "Canceled." : Failure(result, "SVN could not resolve this conflict.", args.front());
+				return Succeeded(result);
+			};
+			long long created = 0;
+			std::string beside;
+			if (keep)
+			{
+				// svn takes the item out again only by going back to before it existed.
+				const ProcessExecutionResult first = svn({"log", "--xml", "--quiet", "--non-interactive", "--stop-on-copy", "--limit", "1", "--revision", "0:" + add.revision, "--", RepositoryTarget(add.repository_path, add.revision)}, kReadTimeoutMs);
+				const std::vector<VcsHistoryEntry> entries = Succeeded(first) ? ParseLogXml(first.output, 0) : std::vector<VcsHistoryEntry>();
+				if (entries.empty() || !ParseRevision(entries.front().revision, created)) return Failure(first, "SVN could not read when this item was added.", "log");
+			}
+			else
+			{
+				for (int number = 1; number <= 20 && beside.empty(); ++number)
+				{
+					const std::string name = path + (number == 1 ? ".local" : ".local-" + std::to_string(number));
+					if (!Occupied(svn, name, failure)) beside = name;
+					if (!failure.empty()) return failure;
+				}
+				if (beside.empty()) return "Move or rename '" + path + "' yourself, then resolve this conflict: every name UAM would keep it under is taken.";
+			}
+			if (!run({"resolve", "--accept", "working", "--", target})) return failure;
+			// Without this the conflict is gone while the repository's item is still scheduled for deletion.
+			const auto undone = [&]
+			{
+				const std::string reason = failure;
+				if (run({"add", "--force", "--no-auto-props", "--", target})) return reason + " Your version of '" + path + "' was kept, and committing it now would replace the repository's.";
+				return reason + " Your version of '" + path + "' is still on disk, but committing this row now would delete the repository's. Do not commit it yet.";
+			};
+			if (keep)
+			{
+				if (!run({"update", "--ignore-externals", "--accept", "postpone", "--revision", std::to_string(created - 1), "--", target})) return undone();
+				if (!run({"resolve", "--accept", "working", "--", target})) return failure;
+				if (!run({"update", "--ignore-externals", "--force", "--accept", "postpone", "--revision", add.revision, "--", target})) return failure;
+				const ProcessExecutionResult state = svn({"status", "--non-interactive", "--depth", "empty", "--", target}, kReadTimeoutMs);
+				const std::vector<VcsChangedFile> rows = ParseSvnStatusOutput(state.output);
+				if (!Succeeded(state) || (!rows.empty() && rows.front().status.starts_with('D') && !IsConflicted(rows.front())))
+				{
+					failure = "SVN could not keep this as a change to the repository's item.";
+					return undone();
+				}
+				if (!rows.empty() && IsConflicted(rows.front()))
+					return "'" + path + "' is a " + (add.folder ? "folder in the repository and a file here" : "file in the repository and a folder here") + ", so yours cannot be kept as an edit of it. Use the repository version; yours is then kept beside it.";
+				output = "Your version of '" + path + "' is kept as a change to the repository's.";
+				return {};
+			}
+			if (!run({"add", "--force", "--no-ignore", "--no-auto-props", "--", target}) || !run({"move", "--", target, beside})) return undone();
+			if (!run({"revert", "--depth", "infinity", "--", target, beside + "@"})) return failure + " Your version is now '" + beside + "'.";
+			output = "Your version of '" + path + "' was kept as '" + beside + "', which SVN does not track.";
+			return {};
+		}
+	} // namespace
 
 	std::string Resolve(const VcsCommandRunner& svn, const std::string_view path, const std::string_view accept, std::string& output)
 	{
@@ -743,6 +886,16 @@ namespace uam::svn_history
 		const std::string& code = rows.front().status;
 		const bool content_conflict = code[0] == 'C' || (code.size() > 1 && code[1] == 'C');
 		// svn applies a whole-file choice only to text and property conflicts (W195024 otherwise).
+		if (!content_conflict)
+		{
+			const ProcessExecutionResult info = svn({"info", "--xml", "--non-interactive", "--", target}, kReadTimeoutMs);
+			if (!Succeeded(info)) return Failure(info, "SVN could not read its conflict details.", "info");
+			if (const std::optional<BlockedAdd> add = ReadBlockedAdd(info.output))
+			{
+				if (accept == "working") return "Choose which version to keep: marking this resolved as it is would delete the repository's '" + std::string(path) + "' with the next commit.";
+				return ResolveBlockedAdd(svn, std::string(path), *add, accept == "mine-full", output);
+			}
+		}
 		if (!content_conflict && accept != "working") return "A tree conflict can only be marked resolved with the working copy as it is.";
 		const ProcessExecutionResult result = svn({"resolve", "--non-interactive", "--accept", std::string(accept), "--", target}, kReadTimeoutMs);
 		output = uam::strings::Trim(result.output);
@@ -1326,35 +1479,6 @@ namespace uam::svn_history
 			return skipped;
 		}
 
-		/// What is on disk at `path`, as far down as `depth`: svn's comparison of it with its own empty scratch folder calls it `deleted`.
-		ProcessExecutionResult ListDisk(const VcsCommandRunner& svn, const std::string& path, const char* depth)
-		{
-			return svn({"diff", "--summarize", "--xml", "--non-interactive", "--depth", depth, "--old", path + "@", "--new", ".svn/tmp@"}, kReadTimeoutMs);
-		}
-
-		struct SummaryItem
-		{
-			std::string path;
-			std::string item;
-			bool folder = false;
-		};
-
-		/// The rows of `svn diff --summarize --xml`, with paths relative to the working copy.
-		std::vector<SummaryItem> ReadSummary(std::string_view xml)
-		{
-			std::vector<SummaryItem> items;
-			for (std::size_t at = xml.find("<path"); at != std::string_view::npos; at = xml.find("<path", at + 1))
-			{
-				if (xml.substr(at).starts_with("<paths")) continue;
-				const std::size_t tag_end = xml.find('>', at);
-				const std::size_t close = tag_end == std::string_view::npos ? tag_end : xml.find("</path>", tag_end);
-				if (close == std::string_view::npos) break;
-				const std::string_view tag = xml.substr(at, tag_end - at);
-				items.push_back({ForwardSlashes(Unescape(xml.substr(tag_end + 1, close - tag_end - 1))), Attribute(tag, "item"), Attribute(tag, "kind") == "dir"});
-			}
-			return items;
-		}
-
 		/// Items svn does not track here: unversioned, ignored and external ones.
 		std::set<std::string> UntrackedItems(const std::vector<VcsChangedFile>& files)
 		{
@@ -1423,17 +1547,6 @@ namespace uam::svn_history
 			const std::string newer = NewerCommit(svn, target.copy, result.error);
 			if (!newer.empty()) result.error = target.copy.path + " has newer commits (r" + newer + ") than this working copy (r" + target.copy.revision + "). Update it, then merge.";
 			return result.error.empty();
-		}
-
-		/// Whether something is on disk where an item was deleted, which `svn status` does not show. svn has no properties to read there
-		/// (E155035), and lists nothing when nothing is.
-		bool Occupied(const VcsCommandRunner& svn, const std::string& path, std::string& error)
-		{
-			const ProcessExecutionResult disk = ListDisk(svn, path, "empty");
-			if (Succeeded(disk)) return std::ranges::any_of(ReadSummary(disk.output), [](const SummaryItem& found) { return found.item == "deleted"; });
-			if (UpdateText(disk).find("E155035") != std::string::npos) return true;
-			error = Failure(disk, "SVN could not check what the merge deleted.", "diff");
-			return false;
 		}
 
 		/// Equal for paths a disk that ignores case may take for the same file; letters outside ASCII are left out.

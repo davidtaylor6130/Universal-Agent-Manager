@@ -1509,12 +1509,14 @@ namespace uam
 			// would let a commit publish them, so they are hidden and refused until the conflict is resolved.
 			std::string leftover_error;
 			const VcsCommandRunner timed = [&svn](const std::vector<std::string>& args, int) { return svn(args); };
-			if (!svn_history::ConflictLeftovers(timed, status.changed_files, status.conflict_leftovers, leftover_error))
+			std::vector<std::string> blocking;
+			if (!svn_history::ConflictLeftovers(timed, status.changed_files, status.conflict_leftovers, leftover_error, &blocking))
 			{
 				status.conflict_leftovers_unknown = true;
 				status.warning = "SVN could not read its conflict details (" + leftover_error + "), so new files cannot be committed until the conflicts are resolved.";
 			}
 			std::erase_if(status.changed_files, [&](const VcsChangedFile& file) { return std::ranges::find(status.conflict_leftovers, file.path) != status.conflict_leftovers.end(); });
+			for (VcsChangedFile& file : status.changed_files) file.blocks_incoming = std::ranges::find(blocking, SlashKey(file.path)) != blocking.end();
 			status.merge_in_progress = svn_history::MergePending(timed, status.changed_files);
 			if (include_line_stats) ApplySvnLineStats(svn, status.changed_files);
 			return true;

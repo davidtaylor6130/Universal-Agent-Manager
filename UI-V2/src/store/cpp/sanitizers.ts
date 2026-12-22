@@ -1566,6 +1566,7 @@ export function sanitizeVcsCommitStatus(value: unknown): VcsCommitStatus | null 
                 binary: booleanOr(file.binary),
                 contentFingerprint: stringOr(file.contentFingerprint),
                 ...(file.external === true ? { external: true } : {}),
+                ...(file.blocksIncoming === true ? { blocksIncoming: true } : {}),
               }]
             : []
         })

@@ -147,40 +147,46 @@ const GIT_CONFLICT_TOOLTIP = 'Git could not merge this file. Resolve the conflic
 
 const CONFLICT_TOOLTIP = 'SVN could not merge the update into your changes here. Resolve the conflict before committing; the copies SVN left beside it (.mine, .rN, .prej) are hidden and cannot be committed.'
 
-type ConflictKind = 'text' | 'property' | 'tree'
+const BLOCKED_TOOLTIP = 'An update brought in an item with this name, but you already had one here that SVN did not track. Choose which version to keep before committing.'
+
+type ConflictKind = 'text' | 'property' | 'tree' | 'blocked'
 
 /** A text conflict (first column) takes whole-file wording; a property-only one (second) and a tree conflict (seventh) their own. */
-function conflictKind(conflict: { content: boolean; tree: boolean }, status: string): ConflictKind {
-  return status.charAt(0) === 'C' ? 'text' : conflict.content ? 'property' : 'tree'
+function conflictKind(conflict: { content: boolean; tree: boolean }, { status, blocksIncoming }: VcsChangedFile): ConflictKind {
+  return blocksIncoming ? 'blocked' : status.charAt(0) === 'C' ? 'text' : conflict.content ? 'property' : 'tree'
 }
 
-/** What each `svn resolve --accept` choice does, worded per conflict kind for its menu line and confirmation. A tree conflict accepts only `working`. */
+/** What each `svn resolve --accept` choice does, worded per conflict kind for its menu line and confirmation. A tree conflict accepts only `working`, and one where
+ * an update met an untracked item only the other two: left as it is, the next commit would delete the repository's item. */
 const RESOLVE_CHOICES: { accept: VcsResolveChoice; label: string; tone: 'primary' | 'danger'; icon: ReactNode; detail: Record<ConflictKind, string>; confirm: Record<ConflictKind, string> }[] = [
   {
     accept: 'working', label: 'Mark resolved', tone: 'primary', icon: <FileCheck2 size={14} aria-hidden />,
-    detail: { text: 'Keep the file as it is now', property: 'Keep the properties as they are now', tree: 'Keep the working copy as it is now' },
+    detail: { text: 'Keep the file as it is now', property: 'Keep the properties as they are now', tree: 'Keep the working copy as it is now', blocked: '' },
     confirm: {
       text: 'Keeps the file exactly as it is now and marks the conflict resolved. Remove any conflict markers (<<<<<<<) first, or they will be committed.',
       property: 'Keeps the properties exactly as they are now and marks the conflict resolved. Check the rejected changes in the .prej file first.',
       tree: 'Keeps the working copy exactly as it is now and marks the tree conflict resolved. Check that the files are where you want them first.',
+      blocked: '',
     },
   },
   {
     accept: 'theirs-full', label: 'Use the repository version', tone: 'danger', icon: <Download size={14} aria-hidden />,
-    detail: { text: 'Discards your local changes to this file', property: 'Discards your local property changes', tree: '' },
+    detail: { text: 'Discards your local changes to this file', property: 'Discards your local property changes', tree: '', blocked: 'Keeps yours beside it as .local' },
     confirm: {
       text: 'Replaces the whole file with the version from the repository. Your local changes to this file are lost.',
       property: 'Takes the properties from the repository. Your local property changes are lost.',
       tree: '',
+      blocked: 'Puts the item from the repository here. Yours is renamed with .local at the end of its name and stays beside it, not tracked by SVN.',
     },
   },
   {
     accept: 'mine-full', label: 'Keep my version', tone: 'danger', icon: <Undo2 size={14} aria-hidden />,
-    detail: { text: 'Discards the incoming changes to this file', property: 'Discards the incoming property changes', tree: '' },
+    detail: { text: 'Discards the incoming changes to this file', property: 'Discards the incoming property changes', tree: '', blocked: 'As a change to the repository version' },
     confirm: {
       text: 'Keeps your local version of the whole file and discards the incoming changes to it. Committing this file afterwards undoes them in the repository.',
       property: 'Keeps your local properties and discards the incoming property changes. Committing afterwards undoes them in the repository.',
       tree: '',
+      blocked: 'Keeps what you have here as a local change to the item from the repository. Nothing reaches the repository until you commit; review the difference first.',
     },
   },
 ]
@@ -192,7 +198,7 @@ function ConflictActions({ file, kind, disabledReason, onChoose }: { file: VcsCh
   const presence = usePresence(open)
   const name = file.path.split(/[\\/]/).pop() || file.path
   const menuId = useId()
-  const choices = kind === 'tree' ? RESOLVE_CHOICES.filter((choice) => choice.accept === 'working') : RESOLVE_CHOICES
+  const choices = RESOLVE_CHOICES.filter((choice) => choice.detail[kind])
   return <>
     <IconButton
       ref={triggerRef}
@@ -712,7 +718,7 @@ export function VcsCommitPanel() {
     }
     setResolving(null)
     setNoticeTone('success')
-    setNotice(`Marked ${target.path} resolved.`)
+    setNotice(target.kind === 'blocked' && result.output ? result.output : `Marked ${target.path} resolved.`)
     setNoticeLines([])
     setCommitOutput(result.output)
     await refresh(selectedVcsType, true)
@@ -1120,13 +1126,13 @@ export function VcsCommitPanel() {
                 >
                   {selected ? <CheckCircle2 size={15} aria-hidden style={{ color: 'var(--accent)' }} /> : <Circle size={15} aria-hidden style={{ color: 'var(--text-3)' }} />}
                 </button>}
-                {conflict ? <Tooltip label={status.activeVcsType === 'git' ? GIT_CONFLICT_TOOLTIP : CONFLICT_TOOLTIP}>{row}</Tooltip> : row}
+                {conflict ? <Tooltip label={status.activeVcsType === 'git' ? GIT_CONFLICT_TOOLTIP : file.blocksIncoming ? BLOCKED_TOOLTIP : CONFLICT_TOOLTIP}>{row}</Tooltip> : row}
                 {conflict && resolveAvailable && activeSessionId && (
                   <ConflictActions
                     file={file}
-                    kind={conflictKind(conflict, file.status)}
+                    kind={conflictKind(conflict, file)}
                     disabledReason={updating ? 'Wait for the update to finish.' : committing ? 'Wait for the commit to finish.' : resolving ? 'Finish the open resolve first.' : ''}
-                    onChoose={(accept) => { latestResolveRequestRef.current += 1; setResolving({ chatId: activeSessionId, path: file.path, kind: conflictKind(conflict, file.status), accept, busy: false, error: '' }) }}
+                    onChoose={(accept) => { latestResolveRequestRef.current += 1; setResolving({ chatId: activeSessionId, path: file.path, kind: conflictKind(conflict, file), accept, busy: false, error: '' }) }}
                   />
                 )}
               </div>

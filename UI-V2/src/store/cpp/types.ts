@@ -1070,6 +1070,8 @@ export interface VcsChangedFile {
   contentFingerprint?: string
   /** SVN: an unchanged item of svn:externals, or anything inside an external folder: no local change of this working copy. */
   external?: boolean
+  /** SVN tree conflict: an update brought in an item where this unversioned one was; left as it is, a commit would delete the repository's. */
+  blocksIncoming?: boolean
 }
 
 export interface VcsCommitStatus {

@@ -45,6 +45,9 @@ namespace uam
 		/// SVN: an unchanged item of `svn:externals`, or anything inside an external folder. It belongs to another working copy, so it
 		/// is no local change of this one. A changed file external is not marked: svn keeps it in this working copy.
 		bool external = false;
+		/// SVN tree conflict: an update brought in an item where this unversioned one was. svn has scheduled the repository's for
+		/// deletion, so the conflict is settled by keeping either version, never by leaving it as it is.
+		bool blocks_incoming = false;
 	};
 
 	struct VcsCommitStatus

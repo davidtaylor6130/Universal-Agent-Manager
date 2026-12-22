@@ -334,6 +334,7 @@ namespace
 			    {"binary", file.binary},
 			    {"contentFingerprint", file.content_fingerprint},
 			    {"external", file.external},
+			    {"blocksIncoming", file.blocks_incoming},
 			});
 		}
 

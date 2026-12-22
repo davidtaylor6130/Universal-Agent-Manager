@@ -597,6 +597,147 @@ UAM_TEST(SvnUpdateBringsInNewRevisionsAndPostponesAConflict)
 	UAM_ASSERT(std::ranges::any_of(status.changed_files, [](const uam::VcsChangedFile& file) { return file.status.starts_with("C"); }));
 }
 
+UAM_TEST(SvnUpdateOntoAnUntrackedItemKeepsBothVersions)
+{
+	if (!RealSvnAvailable()) return;
+	TempDir temp("uam-svn-blocked-add");
+	const fs::path repository = temp.root / "repository";
+	UAM_ASSERT(RunTestCommand("svnadmin create " + ShellQuoteForTest(uam::paths::Utf8PathString(repository))));
+	const std::string generic = repository.generic_string();
+	const std::string url = "file://" + std::string(generic.starts_with('/') ? "" : "/") + generic;
+	const fs::path mine = temp.root / "mine";
+	const fs::path theirs = temp.root / "theirs";
+	Svn(temp.root, {"mkdir", "-m", "layout", url + "/trunk", url + "/trunk/d"});
+	Svn(temp.root, {"checkout", url + "/trunk", mine.string()});
+	Svn(temp.root, {"checkout", url + "/trunk", theirs.string()});
+	const std::vector<std::string> files = {"d/keep@2 x.txt", "take.txt", "same.txt"};
+	for (const std::string& file : files) UAM_ASSERT(uam::io::WriteTextFile(theirs / file, "theirs\n"));
+	for (const char* folder : {"keep", "take"})
+	{
+		fs::create_directories(theirs / folder);
+		UAM_ASSERT(uam::io::WriteTextFile(theirs / folder / "x.txt", "theirs\n"));
+	}
+	fs::create_directories(theirs / "file-here");
+	Svn(theirs, {"add", "--force", "."});
+	Svn(theirs, {"propset", "note", "kept", "d/keep@2 x.txt@"});
+	Svn(theirs, {"commit", "-m", "they add these"});
+	// A later edit, so going back to just before the item existed is not simply one revision back.
+	UAM_ASSERT(uam::io::WriteTextFile(theirs / files[0], "theirs again\n"));
+	Svn(theirs, {"commit", "-m", "they edit one"});
+
+	for (const std::string& file : files) UAM_ASSERT(uam::io::WriteTextFile(mine / file, file == "same.txt" ? "theirs\n" : "mine\n"));
+	UAM_ASSERT(uam::io::WriteTextFile(mine / "file-here", "mine\n"));
+	UAM_ASSERT(uam::io::WriteTextFile(mine / "take.txt.local", "older\n"));
+	for (const char* folder : {"keep", "take"})
+	{
+		fs::create_directories(mine / folder);
+		UAM_ASSERT(uam::io::WriteTextFile(mine / folder / "x.txt", "mine\n"));
+		// Ignored by svn's defaults, so it must be moved along on purpose.
+		UAM_ASSERT(uam::io::WriteTextFile(mine / folder / "built.o", "object"));
+	}
+
+	uam::AppState app;
+	app.settings.svn_enabled = true;
+	ChatSession chat;
+	chat.workspace_directory = mine.string();
+	const uam::VcsCommitService vcs;
+	const uam::VcsUpdateResult update = vcs.Update(app, chat, uam::VcsType::Svn);
+	if (!update.ok) throw TestFailure(update.error);
+	UAM_ASSERT(update.conflicts);
+	const auto status_of = [&](std::string path)
+	{
+#if defined(_WIN32)
+		std::ranges::replace(path, '/', '\\');
+#endif
+		const uam::VcsCommitStatus status = vcs.Status(app, chat, uam::VcsType::Svn, false);
+		const auto row = std::ranges::find(status.changed_files, path, &uam::VcsChangedFile::path);
+		return row == status.changed_files.end() ? uam::VcsChangedFile{} : *row;
+	};
+	const auto resolve = [&](const std::string& path, const std::string& accept)
+	{
+		const uam::VcsResolveResult result = vcs.Resolve(app, chat, uam::VcsType::Svn, path, accept);
+		if (!result.ok) throw TestFailure(path + ": " + result.error);
+		return result.output;
+	};
+	const auto text = [&](const std::string& path) { return uam::strings::Trim(uam::io::ReadTextFile(mine / path)); };
+	for (const char* path : {"d/keep@2 x.txt", "take.txt", "same.txt", "keep", "take", "file-here"})
+	{
+		UAM_ASSERT(status_of(path).blocks_incoming && uam::svn_history::IsConflicted(status_of(path)));
+		// As it is, the repository's item is scheduled for deletion.
+		const uam::VcsResolveResult as_is = vcs.Resolve(app, chat, uam::VcsType::Svn, path, "working");
+		UAM_ASSERT(!as_is.ok && as_is.error.find("would delete the repository's") != std::string::npos);
+	}
+
+	resolve(files[0], "mine-full");
+	UAM_ASSERT_EQ(status_of(files[0]).status, std::string("M"));
+	UAM_ASSERT(!status_of(files[0]).blocks_incoming);
+	UAM_ASSERT_EQ(text(files[0]), std::string("mine"));
+	resolve("same.txt", "mine-full");
+	UAM_ASSERT(status_of("same.txt").path.empty());
+	resolve("keep", "mine-full");
+	UAM_ASSERT(status_of("keep").path.empty());
+	UAM_ASSERT_EQ(status_of("keep/x.txt").status, std::string("M"));
+	UAM_ASSERT_EQ(text("keep/x.txt"), std::string("mine"));
+	UAM_ASSERT(fs::exists(mine / "keep" / "built.o"));
+
+	UAM_ASSERT(resolve("take.txt", "theirs-full").find("'take.txt.local-2'") != std::string::npos);
+	UAM_ASSERT_EQ(text("take.txt"), std::string("theirs"));
+	UAM_ASSERT_EQ(text("take.txt.local"), std::string("older"));
+	UAM_ASSERT_EQ(text("take.txt.local-2"), std::string("mine"));
+	UAM_ASSERT_EQ(status_of("take.txt.local-2").status, std::string("?"));
+	resolve("take", "theirs-full");
+	UAM_ASSERT(status_of("take").path.empty() && status_of("take/x.txt").path.empty());
+	UAM_ASSERT_EQ(text("take/x.txt"), std::string("theirs"));
+	UAM_ASSERT_EQ(text("take.local/x.txt"), std::string("mine"));
+	UAM_ASSERT_EQ(text("take.local/built.o"), std::string("object"));
+	UAM_ASSERT(!fs::exists(mine / "take" / "built.o"));
+
+	// A file cannot become an edit of a folder: nothing is lost and the choice is still open.
+	const uam::VcsResolveResult mismatch = vcs.Resolve(app, chat, uam::VcsType::Svn, "file-here", "mine-full");
+	UAM_ASSERT(!mismatch.ok && mismatch.error.find("folder in the repository and a file here") != std::string::npos);
+	UAM_ASSERT(status_of("file-here").blocks_incoming);
+	resolve("file-here", "theirs-full");
+	UAM_ASSERT(fs::is_directory(mine / "file-here"));
+	UAM_ASSERT_EQ(text("file-here.local"), std::string("mine"));
+
+	// Nothing is left that a commit would delete.
+	Svn(mine, {"commit", "-m", "my versions"});
+	Svn(theirs, {"update"});
+	for (const char* path : {"take.txt", "same.txt", "take/x.txt", "file-here"}) UAM_ASSERT(fs::exists(theirs / path));
+	UAM_ASSERT_EQ(uam::strings::Trim(uam::io::ReadTextFile(theirs / files[0])), std::string("mine"));
+}
+
+UAM_TEST(SvnResolveNeverLeavesAnUntrackedItemAsADeletionWhenAStepFails)
+{
+	const std::string info = "<entry kind=\"file\" path=\"a.txt\" revision=\"5\"><tree-conflict victim=\"a.txt\" reason=\"unversioned\" action=\"add\" operation=\"update\">"
+	                         "<version side=\"source-right\" kind=\"file\" revision=\"5\" path-in-repos=\"trunk/a.txt\"/></tree-conflict></entry>";
+	std::vector<std::vector<std::string>> calls;
+	std::string failing;
+	const uam::VcsCommandRunner svn = [&](const std::vector<std::string>& args, int)
+	{
+		calls.push_back(args);
+		if (args.front() == failing) return Exit(1, "svn: E170013: Unable to connect");
+		if (args.front() == "status") return Exit(0, "D     C a.txt\n");
+		if (args.front() == "info") return Exit(0, info);
+		if (args.front() == "log") return Exit(0, "<log><logentry revision=\"4\"></logentry></log>");
+		return Exit(0, "");
+	};
+	std::string output;
+	for (const auto& [step, accept] : {std::pair<const char*, const char*>{"update", "mine-full"}, {"move", "theirs-full"}})
+	{
+		calls.clear();
+		failing = step;
+		const std::string error = uam::svn_history::Resolve(svn, "a.txt", accept, output);
+		UAM_ASSERT(error.find("Your version of 'a.txt' was kept") != std::string::npos);
+		UAM_ASSERT(calls.back().front() == "add");
+	}
+	// When the server cannot say where to go back to, the conflict is not touched.
+	calls.clear();
+	failing = "log";
+	UAM_ASSERT(!uam::svn_history::Resolve(svn, "a.txt", "mine-full", output).empty());
+	UAM_ASSERT(calls.back().front() == "log");
+}
+
 UAM_TEST(SvnUpdatePastABrokenExternalHidesConflictLeftoversAndResolves)
 {
 	if (!RealSvnAvailable()) return;
