@@ -2,6 +2,7 @@ name: Build configurator
 on:
   workflow_dispatch:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - CMakeLists.txt
       - src/common/config/build_features.h
@@ -16,6 +17,7 @@ permissions:
   contents: read
 jobs:
   configurator:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
