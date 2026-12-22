@@ -97,6 +97,7 @@ namespace
 		Check(uam::SvnIgnorePatternToGitExclude("lib[1]", "*.tmp", false) == "/lib\\[1]/*.tmp", "folder names are literal");
 		Check(uam::SvnIgnorePatternToGitExclude("", "a/b", false).empty(), "SVN never matches a pattern with a slash");
 		Check(uam::SvnIgnorePatternToGitExclude("", " Build Output ", false) == "/ Build Output\\ ", "spaces in and around a pattern belong to it");
+		Check(uam::SvnGitMirrorUpstreamName("branches/rel 1.0") == "svn/branches/rel%201%2E0" && uam::SvnGitMirrorUpstreamName("trunk") == "svn/trunk", "messages name the ref as Git has it");
 		Check(uam::SvnIgnorePatternToGitExclude("", "#x", false) == "/\\#x" && uam::SvnIgnorePatternToGitExclude("", "!x", true) == "\\!x", "Git comment and negation characters are escaped");
 		Check(uam::SvnPathToGitRef("refs/uam-svn/upstream", "branches/chat branchy 1.0") == "refs/uam-svn/upstream/branches/chat%20branchy%201%2E0", "ref segments are percent-encoded");
 		Check(uam::SvnPathToGitRef("refs/uam-svn/upstream", "trunk") == "refs/uam-svn/upstream/trunk", "plain names stay readable");
@@ -2083,6 +2084,36 @@ namespace
 		std::cout << "PASS: PublishIgnoresGitignoreFiles\n";
 	}
 
+	/// The upstream is named as Git has it, so the agent's or the person's `git rebase` finds it.
+	void MirrorNamesTheUpstreamAsGitHasIt()
+	{
+		namespace tools = uam::uam_control_svn_mirror;
+		Fixture f;
+		g_tool_runner = f.runner;
+		f.Svn({"copy", "-m", "Release", f.url + "/trunk", f.url + "/branches/rel 1.0"}); // r3
+		f.Svn({"switch", f.url + "/branches/rel 1.0", "."}, f.checkout);
+		const MirrorChat made = MakeMirrorChat(f, "chat", "agents/upstream");
+		ChatSession chat;
+		chat.id = "chat-upstream";
+		chat.workspace_isolation_kind = uam::paths::kGitWorktreeIsolationKind;
+		chat.workspace_worktree_directory = made.worktree.string();
+		chat.workspace_source_directory = f.checkout.string();
+		chat.workspace_directory = f.checkout.string();
+		chat.workspace_branch_name = made.branch;
+		const uam::SvnGitPublishApproval card{uam::SvnGitMirrorRequester::Agent, false, false};
+		WriteAll(f.checkout / "README.txt", "r4\n");
+		f.Svn({"commit", "-m", "r4", "--", ".@"}, f.checkout);
+		const auto pulled = tools::MakeWork("svn_pull", f.data, chat, nlohmann::json::object(), card, nlohmann::json())({});
+		const std::string upstream = pulled.ok ? pulled.result.value("upstream", "") : pulled.error;
+		Check(upstream == "svn/branches/rel%201%2E0", "svn_pull names the upstream: " + upstream);
+		const auto preview = tools::MakeWork("svn_publish_preview", f.data, chat, nlohmann::json::object(), card, nlohmann::json())({});
+		Check(preview.ok && preview.result.value("rebaseRequired", false) && preview.result["note"].get<std::string>().find("rebase it onto " + upstream + " first") != std::string::npos, "so does the preview's note: " + preview.result.dump());
+		f.Git({"rebase", "-q", upstream}, made.worktree);
+		Check(ReadAll(made.worktree / "README.txt") == "r4\n", "and Git finds it");
+		g_tool_runner = nullptr;
+		std::cout << "PASS: MirrorNamesTheUpstreamAsGitHasIt\n";
+	}
+
 	void PublishShowsEachCommitExactlyAsItWillBePublished()
 	{
 		Fixture f;
@@ -2287,6 +2318,7 @@ int main(int argc, char** argv)
 		    {"MirrorHandlesUnusualFileNames", MirrorHandlesUnusualFileNames},
 		    {"PublishRefusesWhenSvnWouldRecordOtherChanges", PublishRefusesWhenSvnWouldRecordOtherChanges},
 		    {"PublishIgnoresGitignoreFiles", PublishIgnoresGitignoreFiles},
+		    {"MirrorNamesTheUpstreamAsGitHasIt", MirrorNamesTheUpstreamAsGitHasIt},
 		};
 		for (const auto& [name, run] : cases)
 			if (only.empty() || only == name) run();

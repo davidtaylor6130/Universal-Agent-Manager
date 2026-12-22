@@ -773,7 +773,7 @@ describe('SVN through Git', () => {
     { commit: 'c1', subject: 'Add the parser', files: ['src/parser.c', 'src/parser.h'] },
     { commit: 'c2', subject: 'Wire the parser in', files: Array.from({ length: 11 }, (_, index) => `src/file${index}.c`) },
   ]
-  const state = (patch: Partial<MirrorState> = {}): MirrorState => ({ ok: true, error: '', mirror: true, svnPath: 'trunk', branch: 'uam/a', revision: 42, commits, rebaseRequired: false, ...patch })
+  const state = (patch: Partial<MirrorState> = {}): MirrorState => ({ ok: true, error: '', mirror: true, svnPath: 'trunk', upstream: 'svn/trunk', branch: 'uam/a', revision: 42, commits, rebaseRequired: false, ...patch })
   const original = useAppStore.getState()
   afterEach(() => { useAppStore.setState({ getSvnMirrorState: original.getSvnMirrorState, pullSvnMirror: original.pullSvnMirror, publishSvnMirror: original.publishSvnMirror }) })
   const buttonByText = (text: string, scope: ParentNode = host) => [...scope.querySelectorAll<HTMLButtonElement>('button')].find((button) => visibleText(button).trim() === text)
@@ -924,6 +924,17 @@ describe('SVN through Git', () => {
     expect(host.querySelector('.uam-rv-alert')).toBeNull()
   })
 
+  it('names the upstream as Git has it when the changed branch needs a rebase', async () => {
+    const getState = vi.fn(async () => state({ svnPath: 'branches/rel-1.0', upstream: 'svn/branches/rel-1%2E0' }))
+    useAppStore.setState({ getSvnMirrorState: getState, publishSvnMirror: vi.fn(async (): Promise<PublishResult> => ({ ok: false, error: '', published: [], changed: true })) })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await act(async () => buttonByText('Publish to SVN')!.click())
+    getState.mockImplementation(async () => state({ svnPath: 'branches/rel-1.0', upstream: 'svn/branches/rel-1%2E0', rebaseRequired: true, commits: [] }))
+    await act(async () => buttonByText('Publish 2 commits', dialog()!)!.click())
+    expect(dialog()).toBeNull()
+    expect(host.textContent).toContain('The branch changed. Rebase onto svn/branches/rel-1%2E0 first.')
+  })
+
   it('shows the spaces that belong to a file name in the Publish list', async () => {
     useAppStore.setState({ getSvnMirrorState: vi.fn(async () => state({ commits: [{ commit: 'c1', subject: 'Remove notes', files: [' notes.txt'] }] })) })
     await act(async () => root.render(<VcsCommitPanel />))
@@ -944,13 +955,14 @@ describe('SVN through Git', () => {
   })
 
   it('says to rebase instead of offering a Publish list when the branch needs it', async () => {
-    useAppStore.setState({ getSvnMirrorState: vi.fn(async () => state({ svnPath: 'branches/feat', rebaseRequired: true, commits: [] })) })
+    useAppStore.setState({ getSvnMirrorState: vi.fn(async () => state({ svnPath: 'branches/rel-1.0', upstream: 'svn/branches/rel-1%2E0', rebaseRequired: true, commits: [] })) })
     await act(async () => root.render(<VcsCommitPanel />))
     const publishButton = buttonByText('Publish to SVN')!
     expect(publishButton.disabled).toBe(true)
+    // It names the ref as Git has it, so the command it suggests works.
     // The visible line is the reason, linked for screen readers; no tooltip covers the branch row above it.
     const line = host.querySelector<HTMLElement>('[data-svn-mirror-rebase]')!
-    expect(line.textContent).toBe('Rebase onto svn/branches/feat first.')
+    expect(line.textContent).toBe('Rebase onto svn/branches/rel-1%2E0 first.')
     expect(publishButton.getAttribute('aria-describedby')).toBe(line.id)
     expect(publishButton.textContent).not.toContain('Rebase onto')
     await act(async () => publishButton.click())

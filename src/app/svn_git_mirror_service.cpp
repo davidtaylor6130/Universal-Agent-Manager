@@ -2700,6 +2700,8 @@ namespace uam
 
 	std::string SvnGitMirrorRemoteRef(std::string_view svn_path) { return SvnPathToGitRef("refs/remotes/svn", svn_path); }
 
+	std::string SvnGitMirrorUpstreamName(std::string_view svn_path) { return SvnPathToGitRef("svn", svn_path); }
+
 	fs::path SvnGitMirrorChatRepositoryOf(const fs::path& worktree, const SvnGitMirrorRunner& run)
 	{
 		std::string output;

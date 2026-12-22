@@ -1682,6 +1682,7 @@ export function sanitizeSvnMirrorState(value: unknown, fallbackError = ''): SvnM
     error: ok ? '' : stringOr(record.error) || fallbackError,
     mirror: ok && record.mirror === true,
     svnPath: stringOr(record.svnPath),
+    upstream: stringOr(record.upstream),
     branch: stringOr(record.branch),
     revision: svnRevisionNumber(record.revision),
     rebaseRequired: ok && record.rebaseRequired === true,
