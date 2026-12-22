@@ -81,6 +81,13 @@ public struct CompanionEndpoint: Sendable, Equatable
 /// Protocol checks are public so clients can validate fixtures without a network connection.
 public enum CompanionProtocol
 {
+    /// Why the phone cannot give this answer to a UAM request, or nil when it can. The host refuses the same answer.
+    public static func desktopOnlyReason(requestID: String, questionID: String, answer: String) -> String?
+    {
+        requestID.hasPrefix("uam-control:") && questionID == "computerUse" && answer == "Allow"
+            ? "Computer Use can only be allowed on the computer. Open this chat there to allow it." : nil
+    }
+
     public static func isValidAccessToken(_ token: String) -> Bool
     { !token.isEmpty && token.utf8.count <= 8192 && token.unicodeScalars.allSatisfy { (33...126).contains($0.value) } }
 

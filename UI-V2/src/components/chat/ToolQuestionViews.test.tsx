@@ -6,6 +6,9 @@ import type { AcpPendingPermission, AcpPendingUserInput } from '../../store/useA
 import { sanitizePendingUserInput } from '../../store/cpp/sanitizers'
 import { createQuestionMemory, type QuestionMemory } from './QuestionInput'
 
+const companion = vi.hoisted(() => ({ value: false }))
+vi.mock('../../ipc/cefBridge', async importOriginal => ({ ...await importOriginal<typeof import('../../ipc/cefBridge')>(), isCompanionContext: () => companion.value }));
+
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 let root: Root
 let host: HTMLDivElement
@@ -21,6 +24,7 @@ afterEach(() => {
     act(() => root.unmount())
     host.remove()
     window.cefQuery = previousCef
+    companion.value = false
     vi.useRealTimers()
     vi.restoreAllMocks()
     vi.unstubAllGlobals()
@@ -714,5 +718,42 @@ describe('SVN Publish approval card', () => {
         expect(host.querySelector('legend')!.textContent).toBe(svnQuestion.question)
         expect(toggles()).toHaveLength(0)
         expect(allow().disabled).toBe(false)
+    })
+})
+
+describe('Computer Use approval on the phone', () => {
+    const card = (requestId: string, questionId: string): AcpPendingUserInput => ({ requestId, itemId: requestId, status: 'pending', questions: [
+        { id: questionId, header: 'Request', question: 'Allow this request?', isOther: false, isSecret: false, options: [{ label: 'Allow', description: '' }, { label: 'Deny', description: '' }] },
+    ] })
+    const radios = () => Array.from(host.querySelectorAll<HTMLInputElement>('input[type="radio"]'))
+    const hint = 'Computer Use can only be allowed on the computer. Open this chat there to allow it.'
+
+    it('explains that Allow needs the computer and still submits Deny', async () => {
+        companion.value = true
+        const onResolve = vi.fn().mockResolvedValue(true)
+        await render(<UserInputInlineCard input={card('uam-control:cap:1', 'computerUse')} onResolve={onResolve} />)
+        expect(host.textContent).toContain(hint)
+        expect(radios()[0].disabled).toBe(true)
+        expect(document.getElementById(radios()[0].getAttribute('aria-describedby')!)?.textContent).toBe(hint)
+        await act(async () => { radios()[1].click() })
+        await click('Submit answers')
+        expect(onResolve).toHaveBeenCalledWith('uam-control:cap:1', { computerUse: ['Deny'] })
+    })
+
+    it('leaves Allow available on the desktop and for every other phone request', async () => {
+        const input = card('uam-control:cap:1', 'computerUse')
+        await render(<UserInputInlineCard input={input} onResolve={vi.fn()} />)
+        expect(radios()[0].disabled).toBe(false)
+        expect(host.textContent).not.toContain(hint)
+        companion.value = true
+        for (const id of ['chatCreate', 'goalCreate', 'uamTool'])
+        {
+            const onResolve = vi.fn().mockResolvedValue(true)
+            await render(<UserInputInlineCard key={id} input={card(`uam-control:cap:${id}`, id)} onResolve={onResolve} />)
+            expect(host.textContent).not.toContain(hint)
+            await act(async () => { radios()[0].click() })
+            await click('Submit answers')
+            expect(onResolve).toHaveBeenCalledWith(`uam-control:cap:${id}`, { [id]: ['Allow'] })
+        }
     })
 })
