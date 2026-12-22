@@ -1563,7 +1563,7 @@ struct CopilotAutoDeadlineSink
 		CopilotAutoRoutingSeedFixture(*owned, chat);
 		chat.created_at = "2026-10-17T00:00:00Z";
 		chat.workspace_directory = temp.root.string();
-		chat.memory_enabled = false;
+		chat.memory_enabled = false; chat.memory_level = "off";
 		chat.uam_control_enabled = false;
 		owned->current_mode_id = uam::approval_modes::EffectiveProviderMode(chat.approval_mode, chat.command_safety_tier);
 		owned->launch_model_options_id = chat.model_id;

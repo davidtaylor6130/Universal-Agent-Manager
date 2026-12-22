@@ -5600,6 +5600,25 @@ describe('useAppStore Gemini CLI slice', () => {
     })
   })
 
+  it('drops the memory level in force until the app reports what Default gives, and restores it on refusal', async () => {
+    const now = new Date('2026-01-01T00:00:00.000Z')
+    let refuse: () => void = () => { throw new Error('memory request was not sent') }
+    window.cefQuery = ({ onFailure }) => { refuse = () => onFailure(500, 'Memory failed') }
+    useAppStore.setState({
+      sessions: [{ id: 'chat-1', name: 'Chat', viewMode: 'chat', folderId: 'default', providerId: 'codex-cli', memoryEnabled: true, memoryLevel: 'balanced', memoryLevelInForce: 'balanced', createdAt: now, updatedAt: now }],
+      acpBindingBySessionId: {},
+    })
+    const change = useAppStore.getState().setSessionMemoryLevel('chat-1', 'default')
+    expect(useAppStore.getState().sessions[0]).toMatchObject({ memoryLevel: 'default', memoryLevelInForce: undefined })
+    refuse()
+    expect(await change).toBe(false)
+    expect(useAppStore.getState().sessions[0]).toMatchObject({ memoryLevel: 'balanced', memoryLevelInForce: 'balanced' })
+    const off = useAppStore.getState().setSessionMemoryLevel('chat-1', 'off')
+    expect(useAppStore.getState().sessions[0]).toMatchObject({ memoryLevel: 'off', memoryLevelInForce: 'off' })
+    refuse()
+    await off
+  })
+
   it.each([
     ['Codex options', () => useAppStore.getState().setSessionCodexOptions('chat-1', { reasoningEffort: 'high' }), false],
     ['approval mode', () => useAppStore.getState().setSessionApprovalMode('chat-1', 'plan'), false],

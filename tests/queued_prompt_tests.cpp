@@ -480,7 +480,7 @@ namespace
 			chat.created_at = chat.updated_at = "2026-10-22T12:00:00Z";
 			chat.workspace_directory = temp.root.string();
 			chat.workspace_isolation_kind = uam::paths::kPendingGitWorktreeIsolationKind;
-			chat.memory_enabled = false;
+			chat.memory_enabled = false; chat.memory_level = "off";
 			Message row; row.role = MessageRole::User; row.content = "One retained input, no new authored row.";
 			row.created_at = chat.created_at; row.provider = chat.provider_id; row.interrupted = row.acp_prompt_not_sent = true;
 			chat.messages.push_back(row);

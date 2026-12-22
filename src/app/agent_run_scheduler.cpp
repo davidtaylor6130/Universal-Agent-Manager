@@ -1148,6 +1148,8 @@ namespace uam
 		    approval_modes::AppApprovalModeOrEmpty(root->approval_mode) == approval_modes::kPlanApprovalMode;
 		transcript.approval_mode = read_only ? approval_modes::kPlanApprovalMode : root->approval_mode;
 		transcript.command_safety_tier = root->command_safety_tier;
+		transcript.memory_level = root->memory_level;
+		transcript.memory_enabled = root->memory_enabled;
 		transcript.uam_agent_id = definition->id;
 		transcript.uam_control_enabled = root->uam_control_enabled;
 		transcript.uam_control_explicitly_disabled = root->uam_control_explicitly_disabled;
@@ -3728,6 +3730,8 @@ namespace uam
 			transcript.reasoning_effort = normalized;
 		}
 		transcript.command_safety_tier = root_chat->command_safety_tier;
+		transcript.memory_level = root_chat->memory_level;
+		transcript.memory_enabled = root_chat->memory_enabled;
 		transcript.approval_mode = read_only ? approval_modes::kPlanApprovalMode : root_chat->approval_mode;
 		transcript.uam_agent_id = requested_agent;
 		transcript.uam_control_enabled = root_chat->uam_control_enabled;
@@ -3953,6 +3957,8 @@ namespace uam
 		transcript.folder_id = root_chat->folder_id;
 		transcript.execution_host_id = root_chat->execution_host_id;
 		transcript.workspace_directory = root_chat->workspace_directory;
+		transcript.memory_level = root_chat->memory_level;
+		transcript.memory_enabled = root_chat->memory_enabled;
 		transcript.native_session_id.clear();
 		transcript.routing_mode = root_chat->routing_mode;
 		transcript.routing_source_folder_id = root_chat->routing_source_folder_id;

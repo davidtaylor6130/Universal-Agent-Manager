@@ -151,6 +151,7 @@ export interface CppChat {
   computerUse?: ComputerUseState
   memoryEnabled?: boolean
   memoryLevel?: MemoryLevel
+  memoryLevelInForce?: MemoryLevel
   smallModelMode?: boolean
   memoryLastProcessedMessageCount?: number
   memoryLastProcessedAt?: string

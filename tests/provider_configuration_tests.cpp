@@ -2176,6 +2176,46 @@ UAM_TEST(CliViewPreparesMcpInheritedFromSourceWorkspace)
 	UAM_ASSERT_EQ(generated["mcp"][server.name]["url"], nlohmann::json(server.url));
 }
 
+UAM_TEST(CliViewGivesASubagentMemoryDetailsOnlyWhileItsParentHasMemoryOn)
+{
+	for (const bool parent_on : {false, true})
+	{
+		TempDir temp("uam-cli-view-parent-memory");
+		uam::AppState app;
+		app.data_root = temp.root / "data";
+		app.settings.central_provider_configuration.enabled = true;
+		app.settings.memory_level_default = parent_on ? "off" : "strict";
+		const fs::path category = MemoryService::GlobalMemoryRoot(app.data_root) / "Lessons/User_Lessons";
+		fs::create_directories(category);
+		UAM_ASSERT(uam::io::WriteTextFile(category / "example.md", "# Example\n\n## Memory\nUse Allman braces."));
+		ChatSession parent;
+		parent.id = "parent";
+		parent.memory_level = parent_on ? "balanced" : "off";
+		parent.memory_enabled = parent_on;
+		ChatSession child;
+		child.id = "child";
+		child.provider_id = "opencode-cli";
+		child.uam_control_enabled = false;
+		child.workspace_directory = temp.root.string();
+		child.subagent_parent_chat_id = parent.id;
+		app.chats = {parent, child};
+		ChatSession& chat = app.chats.back();
+		ExecutionHost host;
+		uam::CliTerminalState terminal;
+		std::vector<std::string> argv{"opencode"};
+		uam::provider_setup::Environment environment;
+		std::string channel, error;
+		UAM_ASSERT(!uam::PrepareCliProviderHandoffAsync(app, terminal, chat, host, argv, environment, channel, error));
+		UAM_ASSERT(terminal.context_preparation != nullptr);
+		app.cli_context_preparation_tasks.back().worker->join();
+		const fs::path installed = terminal.context_preparation->provider_configuration_directory;
+		UAM_ASSERT(uam::PrepareCliProviderHandoffAsync(app, terminal, chat, host, argv, environment, channel, error));
+		UAM_ASSERT(!installed.empty());
+		UAM_ASSERT_EQ(fs::exists(installed / "memory/index.md"), parent_on);
+		UAM_ASSERT_EQ(chat.memory_level, std::string("default"));
+	}
+}
+
 UAM_TEST(CodexSetupInputCoversAThreadStartAfterARejectedResume)
 {
 	const auto frame = [](const std::string& method) { return nlohmann::json{{"id", 1}, {"method", method}, {"params", nlohmann::json::object()}}.dump() + "\n"; };
@@ -3422,7 +3462,7 @@ UAM_TEST(PreparedVersionWaitExpiredBranchReservationKeepsLaunch)
 		RemoteOpenCodeVersionLaunchFixture fixture;
 		fixture.app.settings.provider_chat_defaults["opencode-cli"].feature_preference = "provider";
 		fixture.app.chats.front().model_id = "private/selected-model";
-		fixture.app.chats.front().memory_enabled = false;
+		fixture.app.chats.front().memory_enabled = false; fixture.app.chats.front().memory_level = "off";
 		fixture.Session().goal_turn_model_id = "private/previous-model";
 		std::string error;
 		UAM_ASSERT(uam::SendAcpPrompt(fixture.app, fixture.app.chats.front().id, "Private authored version-wait input", &error));

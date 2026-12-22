@@ -893,7 +893,7 @@ std::string SavedImageRetryExecutionOwnership(const AppState& app, const AcpSess
 	        chat.workspace_branch_name, chat.svn_update_pending, chat.routing_mode, chat.routing_assigned_connection_identity,
 	        chat.model_id, chat.reasoning_effort, chat.service_tier, chat.service_tier_explicit, chat.approval_mode,
 	        chat.command_safety_tier, chat.extra_flags, chat.active_goal_id, chat.goal_command_revision, chat.uam_agent_id,
-	        chat.small_model_mode, chat.memory_level, memory_policy::Resolve(app.settings, chat), chat.uam_control_enabled,
+	        chat.small_model_mode, chat.memory_level, memory_policy::Resolve(app, chat), chat.uam_control_enabled,
 	        chat.uam_control_explicitly_disabled, chat.computer_use_enabled, chat.computer_use_backend,
 	        chat.computer_use_target_kind, chat.computer_use_target_id, chat.computer_use_target_process_id, chat.computer_use_target_input_mode}),
 	    include_runtime ? nlohmann::json::array({session.session_id, session.process_execution_host_id, AcpProcessHandleLabel(session),
@@ -954,7 +954,7 @@ namespace
 		return nlohmann::json::array({chat.model_id, chat.reasoning_effort, chat.service_tier, chat.service_tier_explicit,
 		    chat.approval_mode, chat.command_safety_tier, session.current_model_id,
 		    session.current_mode_id, session.goal_turn_model_id, session.active_uam_agent_id,
-		    session.active_uam_agent_definition_hash, chat.memory_level, memory_policy::Resolve(app.settings, chat),
+		    session.active_uam_agent_definition_hash, chat.memory_level, memory_policy::Resolve(app, chat),
 		    app.settings.memory_recall_budget_bytes, app.settings.computer_use_globally_enabled, chat.computer_use_enabled,
 		    chat.computer_use_backend, chat.computer_use_target_id,
 		    chat.computer_use_target_process_id, chat.computer_use_target_input_mode,
@@ -2611,6 +2611,9 @@ bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession
 	if (session.goal_review_turn || session.active_uam_agent_workspace_access != "write") launch_chat.approval_mode = uam::approval_modes::kPlanApprovalMode;
 	// Keep Computer Use outside a captured command ceiling and restart a process launched without it.
 	launch_chat.launch_command_ceiling = !session.active_uam_agent_command_limits.empty();
+	// The setup worker sees this chat alone, so it is given the level in force rather than a parent to follow.
+	launch_chat.memory_level = memory_policy::Resolve(app, chat);
+	launch_chat.memory_enabled = memory_levels::IsEnabled(launch_chat.memory_level);
 	session.launch_command_ceiling = launch_chat.launch_command_ceiling;
 	if (!session.goal_turn_model_id.empty()) launch_chat.model_id = session.goal_turn_model_id;
 	if (runtime.ModelOptionsRequireRestart() && launch_chat.model_id != chat.model_id)
@@ -3478,7 +3481,7 @@ static MemoryRecallIdentity MemoryRecallSnapshot(const AppState& app, const AcpS
 	return {app.data_root, paths::Utf8PathString(paths::ResolveWorkspaceRootPath(app, chat)),
 	    chat.id, session.provider_id, session.session_id, session.queued_prompt, session.memory_recall_query,
 	    session.memory_recall_position.value_or(0), session.turn_serial, app.settings.memory_recall_budget_bytes,
-	    memory_policy::Resolve(app.settings, chat), chat.small_model_mode};
+	    memory_policy::Resolve(app, chat), chat.small_model_mode};
 }
 
 static std::string PreparedPromptText(const AcpSessionState& session)
@@ -4090,7 +4093,7 @@ bool SendQueuedPromptIfReady(AppState& app, AcpSessionState& session, ChatSessio
 	if (app.pending_chat_save_at_by_chat_id.contains(chat.id)) return false;
 	if (session.memory_recall_preparation != nullptr &&
 	    (!paths::IsControllerLocalWorkspace(chat) || !session.memory_recall_position.has_value() ||
-	     session.queued_prompt.empty() || !memory_levels::IsEnabled(memory_policy::Resolve(app.settings, chat)) ||
+	     session.queued_prompt.empty() || !memory_levels::IsEnabled(memory_policy::Resolve(app, chat)) ||
 	     app.settings.memory_recall_budget_bytes <= 0 ||
 	     session.memory_recall_preparation->state->identity != MemoryRecallSnapshot(app, session, chat)))
 		session.memory_recall_preparation.reset();
@@ -4098,14 +4101,14 @@ bool SendQueuedPromptIfReady(AppState& app, AcpSessionState& session, ChatSessio
 	if (session.remote_context_preparation != nullptr)
 	{
 		const ExecutionHost* host = execution_hosts::Find(app.settings.execution_hosts, chat.execution_host_id);
-		const int memory_budget = session.turn_first_user_message_index <= 0 && memory_levels::IsEnabled(memory_policy::Resolve(app.settings, chat))
+		const int memory_budget = session.turn_first_user_message_index <= 0 && memory_levels::IsEnabled(memory_policy::Resolve(app, chat))
 		    ? app.settings.memory_recall_budget_bytes : 0;
 		const std::shared_ptr<RemoteContextPreparation>& preparation = session.remote_context_preparation;
 		if (chat.execution_host_id == execution_hosts::kLocalHostId || host == nullptr ||
 		    !execution_hosts::SameConnection(preparation->host, *host) ||
 		    preparation->workspace != paths::Utf8PathString(paths::ResolveWorkspaceRootPath(app, chat)) ||
 		    preparation->prompt != session.queued_prompt || preparation->memory_budget != memory_budget ||
-		    preparation->memory_level != memory_policy::Resolve(app.settings, chat))
+		    preparation->memory_level != memory_policy::Resolve(app, chat))
 		{
 			preparation->cancel.request_stop();
 			session.remote_context_preparation.reset();
@@ -4253,7 +4256,7 @@ bool SendQueuedPromptIfReady(AppState& app, AcpSessionState& session, ChatSessio
 			return AbortSavedImageRetry(app, session, chat, strings::NonEmptyOrFallback(error, "The prompt was not sent because the provider could not confirm saved-image support."));
 	}
 	if (paths::IsControllerLocalWorkspace(chat) && session.memory_recall_position.has_value() &&
-	    memory_levels::IsEnabled(memory_policy::Resolve(app.settings, chat)) && app.settings.memory_recall_budget_bytes > 0)
+	    memory_levels::IsEnabled(memory_policy::Resolve(app, chat)) && app.settings.memory_recall_budget_bytes > 0)
 	{
 		if (*session.memory_recall_position > session.queued_prompt.size())
 		{
@@ -4319,7 +4322,7 @@ bool SendQueuedPromptIfReady(AppState& app, AcpSessionState& session, ChatSessio
 		const ExecutionHost* host = execution_hosts::Find(app.settings.execution_hosts, chat.execution_host_id);
 		const std::string workspace = paths::Utf8PathString(paths::ResolveWorkspaceRootPath(app, chat));
 		const bool first_prompt = session.turn_first_user_message_index <= 0;
-		const int memory_budget = first_prompt && memory_levels::IsEnabled(memory_policy::Resolve(app.settings, chat))
+		const int memory_budget = first_prompt && memory_levels::IsEnabled(memory_policy::Resolve(app, chat))
 		    ? app.settings.memory_recall_budget_bytes : 0;
 		if (host == nullptr)
 		{
@@ -4333,7 +4336,7 @@ bool SendQueuedPromptIfReady(AppState& app, AcpSessionState& session, ChatSessio
 			std::shared_ptr<RemoteContextPreparation>& preparation = session.remote_context_preparation;
 			if (preparation != nullptr && (!execution_hosts::SameConnection(preparation->host, *host) ||
 			    preparation->workspace != workspace || preparation->prompt != prompt ||
-		    preparation->memory_budget != memory_budget || preparation->memory_level != memory_policy::Resolve(app.settings, chat)))
+		    preparation->memory_budget != memory_budget || preparation->memory_level != memory_policy::Resolve(app, chat)))
 			{
 				preparation->cancel.request_stop();
 				preparation.reset();
@@ -4344,7 +4347,7 @@ bool SendQueuedPromptIfReady(AppState& app, AcpSessionState& session, ChatSessio
 				preparation->host = *host; preparation->workspace = workspace; preparation->prompt = prompt;
 				preparation->memory_budget = memory_budget;
 				preparation->capture_host_text = capture_host_text;
-				preparation->memory_level = memory_policy::Resolve(app.settings, chat);
+				preparation->memory_level = memory_policy::Resolve(app, chat);
 				RemoteContextTask task;
 				task.state = preparation;
 				task.worker = std::make_unique<std::jthread>([state = preparation, memory_budget](std::stop_token shutdown)

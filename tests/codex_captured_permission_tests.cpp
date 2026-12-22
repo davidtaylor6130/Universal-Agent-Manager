@@ -85,7 +85,7 @@ namespace
 			chat.execution_host_id = "local";
 			chat.approval_mode = "default";
 			chat.command_safety_tier = "off";
-			chat.memory_enabled = false;
+			chat.memory_enabled = false; chat.memory_level = "off";
 			chat.interaction_at = "2026-01-01T00:00:00.000Z";
 			chat.messages.push_back({MessageRole::User, "Inspect the private Codex fixture"});
 			chat.messages.push_back({MessageRole::Assistant, ""});

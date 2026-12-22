@@ -2684,7 +2684,14 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       const applyMemory = () => {
         set((state) => ({
           sessions: state.sessions.map((s) =>
-            s.id === id ? { ...s, memoryLevel: requestedLevel, memoryEnabled: enabled, updatedAt: new Date() } : s
+            s.id === id ? {
+              ...s,
+              memoryLevel: requestedLevel,
+              memoryEnabled: enabled,
+              // Only the app knows what Default gives this chat; its next update says.
+              memoryLevelInForce: requestedLevel === 'default' ? undefined : requestedLevel,
+              updatedAt: new Date(),
+            } : s
           ),
         }))
       }
@@ -2711,6 +2718,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
               ...s,
               memoryLevel: previousSession.memoryLevel,
               memoryEnabled: previousSession.memoryEnabled,
+              memoryLevelInForce: previousSession.memoryLevelInForce,
             } : s)),
           }))
           pendingRequestIdsByKey.delete(requestKey)

@@ -26,7 +26,7 @@ import {
 } from './modelOptions'
 import { Button, IconButton, MenuSelect, Switch, Tooltip, ViewportMenu } from '../ui'
 import { ProviderAllowanceIndicator } from './ProviderAllowanceIndicator'
-import { MEMORY_LEVEL_OPTIONS, type MemoryLevel } from '../../types/memory'
+import { MEMORY_LEVEL_OPTIONS, memoryLevelLabel, type MemoryLevel } from '../../types/memory'
 import { ProviderLogo } from '../shared/ProviderLogo'
 import { ModelPickerContent } from './ModelPickerContent'
 import { CopilotAutoRoutingControl } from './CopilotAutoRoutingControl'
@@ -213,6 +213,7 @@ export function ComposerToolbar({
   computerUseMode,
   computerUseAwaitingTarget,
   memoryLevel,
+  memoryLevelInForce,
   defaultMemoryLevel,
   smallModelMode,
   modelOpen,
@@ -285,6 +286,8 @@ export function ComposerToolbar({
   computerUseMode: boolean
   computerUseAwaitingTarget: boolean
   memoryLevel: MemoryLevel
+  /** What the chosen level gives this chat now; only Default can differ. */
+  memoryLevelInForce: MemoryLevel
   defaultMemoryLevel: MemoryLevel
   smallModelMode: boolean
   modelOpen: boolean
@@ -427,7 +430,7 @@ export function ComposerToolbar({
     background: 'color-mix(in srgb, var(--surface-up) 72%, transparent)',
     color: 'var(--text-2)',
   }
-  const memoryOn = memoryLevel !== 'off'
+  const memoryOn = memoryLevelInForce !== 'off'
   // Turning memory back on uses the default level; a default of "off" falls back to Strict.
   const memoryRestoreLevel: MemoryLevel = defaultMemoryLevel === 'off' ? 'strict' : defaultMemoryLevel
   const iconChipStyle = {
@@ -622,7 +625,11 @@ export function ComposerToolbar({
               <MenuSelect
                 label="Memory"
                 value={memoryLevel}
-                options={MEMORY_LEVEL_OPTIONS.map((option) => ({ value: option.id, label: option.label, description: option.detail }))}
+                options={MEMORY_LEVEL_OPTIONS.map((option) => ({
+                  value: option.id,
+                  label: option.id === 'default' && memoryLevel === 'default' ? `Default (${memoryLevelLabel(memoryLevelInForce)})` : option.label,
+                  description: option.detail,
+                }))}
                 onChange={(level) => onSelectMemoryLevel(level as MemoryLevel)}
                 disabled={memoryDisabled}
               />
@@ -680,7 +687,7 @@ export function ComposerToolbar({
           className="uam-composer-action inline-flex h-[26px] min-w-0 shrink-0 items-center gap-1.5 px-2 text-xs"
           style={{ ...chipStyle, color: memoryOn ? 'var(--text)' : 'var(--text-3)' }}
         >
-          <span>{memoryOn ? `Memory On · ${MEMORY_LEVEL_OPTIONS.find((option) => option.id === memoryLevel)?.label ?? memoryLevel}` : 'Memory Off'}</span>
+          <span>{memoryOn ? `Memory On · ${memoryLevelLabel(memoryLevelInForce)}` : 'Memory Off'}</span>
         </Button></Tooltip>
         {featurePreference === 'uam' && smallModelMode && <ActiveModeChip label="Architect + worker" compactLabel="Architect" icon={<Cpu size={12} aria-hidden style={{ color: 'var(--accent)' }} />} onClear={modelDisabled ? undefined : onToggleSmallModelMode} />}
         {featurePreference === 'uam' && smallModelMode && <ActiveModeChip label={`Reviewer: ${currentReviewerModel.label}`} compactLabel={`Review: ${currentReviewerModel.shortLabel}`} icon={<Sparkles size={12} aria-hidden style={{ color: 'var(--purple)' }} />} />}

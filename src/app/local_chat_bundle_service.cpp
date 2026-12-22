@@ -9,6 +9,7 @@
 #include "common/chat/message_attachment_sources.h"
 #include "common/chat/native_chat_identity.h"
 #include "common/chat/native_attachment_assets.h"
+#include "common/memory/memory_levels.h"
 #include "common/paths/app_paths.h"
 #include "common/paths/path_utils.h"
 #include "common/paths/workspace_root.h"
@@ -45,6 +46,7 @@ namespace uam
 		constexpr std::size_t kMaxTotalChatBytes = 256ULL * 1024ULL * 1024ULL;
 		constexpr std::size_t kMaxNativeMetadataBytes = 1024U * 1024U;
 		constexpr std::string_view kLegacyImportLedgerFilename = "legacy-data-imports.json";
+		constexpr const char* kMemoryLevelField = "memory_level"; // As saved by ChatRepository.
 		constexpr std::size_t kMaxLegacyChatBytes = 256ULL * 1024ULL * 1024ULL; // Matches the repository chat limit.
 
 		// legacy-data-imports.json: copied and declined ("Brand new") sources plus every chat/folder ID
@@ -905,14 +907,18 @@ namespace uam
 			chat.uam_control_enabled = false;
 			chat.command_safety_tier = "off";
 			chat.extra_flags.clear();
-			chat.memory_enabled = false;
-			chat.memory_level = "off";
 			chat.memory_last_processed_message_count = 0;
 			chat.memory_last_processed_at.clear();
 			chat.small_model_mode = false;
 			chat.goals.clear();
 			chat.active_goal_id.clear();
 			chat.uam_control_audit.clear();
+		}
+
+		/// <summary>For an imported chat saved without a memory level. The loader gives this computer's own old chats Strict.</summary>
+		void FollowMemorySettings(ChatSession& chat)
+		{
+			if (chat.memory_enabled) chat.memory_level = uam::memory_levels::kDefault;
 		}
 	} // namespace
 
@@ -1094,6 +1100,7 @@ namespace uam
 				candidate.chat.id = candidate.imported_id;
 				candidate.chat.title = candidate.imported_title;
 				StripImportedExecutionAuthority(candidate.chat);
+				if (!candidate.document.contains(kMemoryLevelField)) FollowMemorySettings(candidate.chat);
 				if (const ChatFolder* folder = uam::FindImportedWorkspaceFolder(folders, uam::paths::PathFromUtf8(uam::strings::Trim(candidate.chat.workspace_directory))))
 					candidate.chat.folder_id = folder->id;
 				candidate.document["id"] = candidate.imported_id;
@@ -1239,6 +1246,10 @@ namespace uam
 				    tombstones->contains(chat_identity::NativeIdentityKeyForHistoryImport(*chat)))
 					continue; // Provider sessions the user already deleted here stay deleted.
 				if (chat) item.imported_title = chat->title;
+				// Quotes inside message text are escaped, so this finds only a saved field.
+				std::string saved_text;
+				if (chat && uam::io::TryReadTextFile(it->path(), saved_text, kMaxLegacyChatBytes) &&
+				    saved_text.find('"' + std::string(kMemoryLevelField) + '"') == std::string::npos) FollowMemorySettings(*chat);
 				item.imported = chat && chat->id == id && ChatRepository::SaveChatIfAbsent(data_root, *chat);
 				if (item.imported)
 				{

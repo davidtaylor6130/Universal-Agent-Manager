@@ -12800,7 +12800,7 @@ namespace
 			chat.workspace_directory = (temp.root / "workspace").string();
 			chat.workspace_source_directory = chat.workspace_directory;
 			chat.workspace_isolation_kind = uam::paths::kPendingGitWorktreeIsolationKind;
-			chat.memory_enabled = false;
+			chat.memory_enabled = false; chat.memory_level = "off";
 			fs::create_directories(chat.workspace_directory);
 			Message row{MessageRole::User, "Synthetic retained input: remove only this exact receipt."};
 			row.created_at = chat.created_at;

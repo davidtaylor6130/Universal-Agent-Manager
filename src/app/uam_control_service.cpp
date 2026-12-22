@@ -60,6 +60,7 @@
 #include "common/utils/diagnostic_log.h"
 #include "common/usage/account_allowance_service.h"
 #include "common/config/provider_chat_defaults.h"
+#include "common/memory/memory_policy.h"
 #include "computer_use/computer_use_mcp_config.h"
 
 #include <algorithm>
@@ -1700,6 +1701,7 @@ namespace uam
 			// Exact copies: the new chat can never be more permissive than its caller.
 			chat.approval_mode = caller->approval_mode;
 			chat.command_safety_tier = caller->command_safety_tier;
+			memory_policy::CopyToSeparateChat(app, *caller, chat);
 			chat.uam_control_enabled = caller->uam_control_enabled;
 			chat.uam_agent_id = caller->uam_agent_id;
 			chat.created_by_chat_id = caller->id;

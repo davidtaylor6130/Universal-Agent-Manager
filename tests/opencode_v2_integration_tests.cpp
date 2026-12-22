@@ -53,7 +53,7 @@ namespace
 			ChatSession chat;
 			chat.id = "owned-v2-chat"; chat.provider_id = "opencode-cli";
 			chat.native_session_id = "ses_v2_owned"; chat.opencode_v2_session_id = chat.native_session_id;
-			chat.workspace_directory = temp.root.string(); chat.memory_enabled = false;
+			chat.workspace_directory = temp.root.string(); chat.memory_enabled = false; chat.memory_level = "off";
 			chat.created_at = chat.updated_at = "2026-10-24T08:00:00.000Z";
 			Message user; user.role = MessageRole::User; user.content = "Already delivered"; user.created_at = chat.created_at;
 			Message assistant; assistant.role = MessageRole::Assistant; assistant.content = "Partial response"; assistant.created_at = chat.created_at;

@@ -28,7 +28,7 @@ namespace
 			chat.provider_id = "gemini-cli";
 			chat.workspace_directory = temp.root.string();
 			chat.approval_mode.clear();
-			chat.memory_enabled = false;
+			chat.memory_enabled = false; chat.memory_level = "off";
 			chat.messages.push_back({.role = MessageRole::User, .content = "Previously saved history"});
 			app.chats.push_back(std::move(chat));
 			UAM_ASSERT(ChatRepository::SaveChat(app.data_root, app.chats.front()));
@@ -1738,7 +1738,7 @@ done
 	if (variation.empty()) chat.model_id = "selected-cold-model";
 	chat.uam_agent_id = "build";
 	chat.approval_mode.clear();
-	chat.memory_enabled = false;
+	chat.memory_enabled = false; chat.memory_level = "off";
 	chat.workspace_directory = temp.root.string();
 	chat.messages.push_back({.role = MessageRole::User, .content = "Previously durable history"});
 	app.chats.push_back(std::move(chat));
@@ -2540,7 +2540,7 @@ UAM_TEST(AcpControlOnlyLaunchDefersColdConfiguration)
 	chat.workspace_directory = uam::paths::Utf8PathString(temp.root);
 	chat.uam_control_enabled = true;
 	chat.model_id = "selected-control-model";
-	chat.memory_enabled = false;
+	chat.memory_enabled = false; chat.memory_level = "off";
 	app.chats.push_back(std::move(chat));
 	std::unique_ptr<uam::AcpSessionState> owned = std::make_unique<uam::AcpSessionState>();
 	owned->chat_id = app.chats.front().id;

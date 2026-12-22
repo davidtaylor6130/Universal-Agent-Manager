@@ -1372,6 +1372,7 @@ export function sanitizeCppChat(value: unknown): CppChat | null {
       : undefined,
     memoryEnabled: memoryEnabledForLevel(value.memoryLevel, booleanOr(value.memoryEnabled, true)),
     memoryLevel: normalizeMemoryLevel(value.memoryLevel, booleanOr(value.memoryEnabled, true)),
+    memoryLevelInForce: isString(value.memoryLevelInForce) ? normalizeMemoryLevel(value.memoryLevelInForce, true, false) : undefined,
     smallModelMode: booleanOr(value.smallModelMode),
     memoryLastProcessedMessageCount: finiteNumberOr(value.memoryLastProcessedMessageCount, 0),
     memoryLastProcessedAt: isString(value.memoryLastProcessedAt) ? value.memoryLastProcessedAt : undefined,

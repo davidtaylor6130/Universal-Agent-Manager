@@ -845,7 +845,7 @@ namespace
 			chat.branch_root_chat_id = "original";
 			chat.execution_host_id = "missing-host";
 			chat.workspace_directory = temp.root.string();
-			chat.memory_enabled = false;
+			chat.memory_enabled = false; chat.memory_level = "off";
 			chat.messages.clear();
 			for (int index = 0; index < user_index; ++index)
 				chat.messages.push_back({.role = index % 2 ? MessageRole::Assistant : MessageRole::User,
@@ -2879,7 +2879,7 @@ namespace
 			source.execution_host_id = "local";
 			source.workspace_directory = workspace.string();
 			source.native_session_id = "ffffffff-ffff-4fff-8fff-ffffffffffff";
-			source.memory_enabled = false;
+			source.memory_enabled = false; source.memory_level = "off";
 			source.messages = {{MessageRole::User, "Inspect the retained source."}, {MessageRole::Assistant, "Recorded answer with retained context."}, {MessageRole::User, "Continue from this selected message."}};
 			for (std::size_t index = 0; index < source.messages.size(); ++index)
 			{

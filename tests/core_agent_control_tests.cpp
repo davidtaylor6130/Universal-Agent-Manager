@@ -634,7 +634,7 @@ UAM_TEST(ManualCompactionRejectionDrainsQueuedUserFollowup)
 	chat.id = "compact";
 	chat.provider_id = "codex-cli";
 	chat.workspace_directory = temp.root.string();
-	chat.memory_enabled = false;
+	chat.memory_enabled = false; chat.memory_level = "off";
 	app.chats.push_back(chat);
 	app.acp_sessions.push_back(std::make_unique<uam::AcpSessionState>());
 	uam::AcpSessionState& session = *app.acp_sessions.back();
@@ -3772,6 +3772,8 @@ UAM_TEST(AgentRunSchedulerResumesInterruptedRunsAsNewDurableContinuations)
 	root.workspace_directory = "/opt/containers/project";
 	root.created_at = uam::time::TimestampNow();
 	root.updated_at = root.created_at;
+	root.memory_level = "off";
+	root.memory_enabled = false;
 	app.folders.push_back({root.folder_id, "Homelab workspace", root.workspace_directory,
 	                       false, root.execution_host_id});
 	app.chats.push_back(root);
@@ -3829,6 +3831,7 @@ UAM_TEST(AgentRunSchedulerResumesInterruptedRunsAsNewDurableContinuations)
 	UAM_ASSERT_EQ(app.chats.back().folder_id, root.folder_id);
 	UAM_ASSERT_EQ(app.chats.back().execution_host_id, root.execution_host_id);
 	UAM_ASSERT_EQ(app.chats.back().workspace_directory, root.workspace_directory);
+	UAM_ASSERT_EQ(app.chats.back().memory_level, std::string("off"));
 	UAM_ASSERT(app.chats.back().native_session_id.empty());
 	UAM_ASSERT_EQ(app.queued_agent_run_ids.back(), resumed_id);
 	UAM_ASSERT(!uam::AgentRunScheduler::ResumeInterrupted(

@@ -2256,7 +2256,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 					if (recall_position != nullptr && paths::IsControllerLocalWorkspace(chat))
 					{
 						// Two directory probes preserve the empty-memory fast path; bodies are worker-only.
-						if (memory_levels::IsEnabled(memory_policy::Resolve(app.settings, chat)) && app.settings.memory_recall_budget_bytes > 0 &&
+						if (memory_levels::IsEnabled(memory_policy::Resolve(app, chat)) && app.settings.memory_recall_budget_bytes > 0 &&
 						    (paths::IsDirectoryNoThrow(MemoryService::GlobalMemoryRoot(app.data_root)) ||
 						     paths::IsDirectoryNoThrow(MemoryService::LocalMemoryRoot(paths::ResolveControllerWorkspaceRootPath(app, chat)))))
 							*recall_position = effective_prompt.size();
@@ -5237,6 +5237,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 		chat.approval_mode = "default";
 		chat.command_safety_tier = "off";
 		chat.memory_enabled = false;
+		chat.memory_level = memory_levels::kOff;
 		app.model_discovery_chats.push_back(std::move(chat));
 		ChatSession& discovery_chat = app.model_discovery_chats.back();
 		AcpSessionState& session = EnsureAcpSessionForChat(app, discovery_chat);
