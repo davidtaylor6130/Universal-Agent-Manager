@@ -274,6 +274,9 @@ namespace uam
 	SvnGitPublishResult PublishSvnGitMirrorChat(const SvnGitMirrorScope&, const std::filesystem::path& repository, const std::string& chat_id,
 	    const std::string& branch, const std::vector<std::string>& expected, const std::string& expected_svn_path, SvnGitPublishRequest request, const SvnGitMirrorRunner&);
 
+	/// Contracts expanded keywords as the mirror stores them, for a file whose `svn:keywords` value is `keywords`. False,
+	/// with `text` unchanged, when one is a keyword UAM does not know.
+	bool ContractSvnKeywords(std::string& text, const std::string& keywords);
 	/// One SVN ignore pattern as a Git exclude line (design note "Ignore rules"); empty when SVN could never match it.
 	/// `recursive` is for svn:global-ignores and the client list; `folder` is relative to the mirrored path.
 	std::string SvnIgnorePatternToGitExclude(std::string_view folder, std::string_view pattern, bool recursive);

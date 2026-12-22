@@ -1230,7 +1230,7 @@ export type VcsMergeBridgeRequest =
   | { abort: true }
   | { commit: true; message: string }
 
-/** SVN: a path the working copy can merge from: its origin (sync), or a branch copied from this main line (reintegrate). */
+/** What the workspace can merge from. Git: a local branch. SVN: a path, its origin (sync) or a branch copied from this main line (reintegrate). */
 export interface VcsMergeSource {
   path: string
   reintegrate: boolean
@@ -1253,7 +1253,7 @@ export interface VcsMergeResult {
   remainingFiles?: string[]
   output: string
   error: string
-  /** SVN sources: the working copy's repository path and what it can merge from. */
+  /** Sources: what the merge would go into (Git's current branch, the SVN working copy's repository path) and what it can merge from. */
   target?: string
   sources?: VcsMergeSource[]
   /** SVN preview: what the merge would do, one row per path with svn's action letter. */

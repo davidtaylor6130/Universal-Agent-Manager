@@ -314,10 +314,10 @@ describe('branch merge', () => {
   const button = (name: string) => [...host.querySelectorAll<HTMLButtonElement>('button')].find((candidate) => visibleText(candidate) === name)
   const dialogButton = (name: string) => [...document.querySelectorAll<HTMLButtonElement>('[role="alertdialog"] button')].find((candidate) => candidate.textContent === name)
 
-  beforeEach(() => {
-    bridge.send.mockReset()
-    bridge.send.mockResolvedValue({ ok: true, data: { vcsType: 'git', branches: [{ name: 'main', current: true }, { name: 'feature', current: false }, { name: 'origin/feature', current: false, remote: true }] } })
-  })
+  beforeEach(() => { bridge.send.mockReset() })
+
+  /** The Merge dialog's own branch list, which the merge service reads for any Git workspace. */
+  const listed = { ok: true, conflicts: false, conflictedFiles: [], revision: '', output: '', error: '', target: 'main', sources: [{ path: 'feature', reintegrate: false, eligible: 0, blocked: '' }] }
 
   it('offers Merge only for a system that declares it', async () => {
     useAppStore.setState({ getVcsCommitStatus: vi.fn(async () => gitStatus([], ['status', 'commit'])) as never })
@@ -326,17 +326,18 @@ describe('branch merge', () => {
   })
 
   it('confirms the chosen local branch, then reports the merge without pushing', async () => {
-    const merge = vi.fn(async () => ({ ok: true, conflicts: false, conflictedFiles: [], revision: 'abc1234', output: 'Merge made', error: '' }))
+    const merge = vi.fn(async (_id: string, _type: string, request: object) => 'sources' in request ? listed : { ok: true, conflicts: false, conflictedFiles: [], revision: 'abc1234', output: 'Merge made', error: '' })
     useAppStore.setState({ getVcsCommitStatus: vi.fn(async () => gitStatus([])) as never, mergeVcsBranch: merge })
     await act(async () => root.render(<VcsCommitPanel />))
     await act(async () => button('Merge')!.click())
-    expect(bridge.send).toHaveBeenCalledWith(expect.objectContaining({ action: 'listChatBranches', payload: { chatId: 'chat-a' } }))
+    // Switching a chat's branch refuses workspaces that can still be merged into, so its list is not used here.
+    expect(merge).toHaveBeenCalledWith('chat-a', 'git', { sources: true })
+    expect(bridge.send).not.toHaveBeenCalledWith(expect.objectContaining({ action: 'listChatBranches' }))
     expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain('Merge a branch into main?')
     // Nothing is merged until a branch is chosen.
     expect(dialogButton('Merge')!.disabled).toBe(true)
     await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Merge from"]')!.click())
     const options = [...document.querySelectorAll<HTMLElement>('[role="option"]')].map((option) => option.textContent)
-    // The current branch and remote-tracking branches are not offered.
     expect(options).toEqual(['feature'])
     await act(async () => document.querySelector<HTMLElement>('[role="option"]')!.click())
     await act(async () => dialogButton('Merge')!.click())
@@ -345,6 +346,14 @@ describe('branch merge', () => {
     expect(host.querySelector('[role="status"]')?.textContent).toContain('Merged feature into main. Nothing was pushed.')
     // The notice keeps the standard gap above the branch row (.uam-rv-alert resets margins).
     expect(host.querySelector<HTMLElement>('[role="status"]')!.style.marginBottom).toBe('var(--sp-3)')
+  })
+
+  it('shows why the branches could not be listed', async () => {
+    useAppStore.setState({ getVcsCommitStatus: vi.fn(async () => gitStatus([])) as never, mergeVcsBranch: vi.fn(async () => ({ ...listed, ok: false, sources: [], error: 'The remote host is unavailable.' })) })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await act(async () => button('Merge')!.click())
+    expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain('The remote host is unavailable.')
+    expect(dialogButton('Merge')!.disabled).toBe(true)
   })
 
   it('names the files Git kept changed after an abort instead of claiming a full restore', async () => {
@@ -360,7 +369,7 @@ describe('branch merge', () => {
   })
 
   it('labels the branch picker visibly', async () => {
-    useAppStore.setState({ getVcsCommitStatus: vi.fn(async () => gitStatus([])) as never })
+    useAppStore.setState({ getVcsCommitStatus: vi.fn(async () => gitStatus([])) as never, mergeVcsBranch: vi.fn(async () => listed) })
     await act(async () => root.render(<VcsCommitPanel />))
     await act(async () => button('Merge')!.click())
     const picker = document.querySelector<HTMLButtonElement>('[aria-label="Merge from"]')!
@@ -394,7 +403,8 @@ describe('branch merge', () => {
 
   it('lists conflicted files after a stopped merge and confirms Abort merge', async () => {
     let conflicted = false
-    const merge = vi.fn(async (_id: string, _type: string, request: { branch: string } | { abort: true }) => {
+    const merge = vi.fn(async (_id: string, _type: string, request: object) => {
+      if ('sources' in request) return listed
       if ('abort' in request) { conflicted = false; return { ok: true, conflicts: false, conflictedFiles: [], revision: '', output: '', error: '' } }
       conflicted = true
       return { ok: true, conflicts: true, conflictedFiles: ['shared.txt'], revision: '', output: 'CONFLICT', error: '' }
@@ -421,10 +431,11 @@ describe('branch merge', () => {
     expect([...host.querySelectorAll<HTMLButtonElement>('button')].filter((candidate) => candidate.textContent === 'Commit merge').at(-1)!.disabled).toBe(true)
     await act(async () => button('Abort merge')!.click())
     expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain('Abort the merge?')
-    expect(merge).toHaveBeenCalledTimes(1)
+    expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain('leaves files Git does not track alone')
+    expect(merge).not.toHaveBeenCalledWith('chat-a', 'git', { abort: true })
     await act(async () => dialogButton('Abort merge')!.click())
     expect(merge).toHaveBeenLastCalledWith('chat-a', 'git', { abort: true })
-    expect(host.querySelector('[role="status"]')?.textContent).toContain('Merge aborted.')
+    expect(host.querySelector('[role="status"]')?.textContent).toContain('Merge aborted. Tracked files are back as they were before the merge.')
     expect(button('Merge')).toBeDefined()
   })
 })

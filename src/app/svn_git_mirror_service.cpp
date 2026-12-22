@@ -2689,4 +2689,9 @@ namespace uam
 		RefreshSvnGitMirrorChatRepository(repository, run, error);
 		return result;
 	}
+
+	bool ContractSvnKeywords(std::string& text, const std::string& keywords)
+	{
+		return ContractKeywordText(text, keywords);
+	}
 }

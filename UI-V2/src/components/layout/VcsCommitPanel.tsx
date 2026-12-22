@@ -2,7 +2,7 @@ import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState, typ
 import { ArrowDownToLine, ArrowUpFromLine, CheckCircle2, Info, ChevronRight, Circle, ExternalLink, FileCheck2, FolderGit2, FolderOpen, GitBranch, GitCommitHorizontal, GitMerge, Globe, History, LoaderCircle, MessageSquareDiff, PanelRightClose, RotateCw, Sparkles, TriangleAlert, Undo2, Download } from 'lucide-react'
 import { useAppStore, type VcsChangedFile, type VcsCommitStatus, type VcsType } from '../../store/useAppStore'
 import type { SvnMirrorCommit, SvnMirrorState, VcsMergeSource, VcsOpenInAction, VcsResolveChoice, VcsUpdateResult } from '../../store/cpp/types'
-import { createRequestId, sendToCEF } from '../../ipc/cefBridge'
+import { createRequestId } from '../../ipc/cefBridge'
 import { Button, ConfirmDialog, Dialog, IconButton, MenuItem, MenuSelect, Notice, Presence, RowButton, SectionHeader, Tab, Tabs, Tooltip, ViewportMenu, usePresence } from '../ui'
 import { RepositoryDiffDialog } from '../shared/RepositoryDiffDialog'
 import { RecordedChatEdits } from './RecordedChatEdits'
@@ -677,10 +677,10 @@ export function VcsCommitPanel() {
       })
       return
     }
-    void sendToCEF<{ branches?: { name: string; current?: boolean; remote?: boolean }[] }>({ action: 'listChatBranches', payload: { chatId }, requestId: createRequestId('merge-branches') }).then((response) => {
+    void mergeVcsBranch(chatId, vcsType, { sources: true }).then((result) => {
       if (latestMergeRequestRef.current !== request) return
-      const branches = response.ok ? (response.data?.branches ?? []).filter((branch) => !branch.current && !branch.remote && branch.name !== currentBranch).map((branch) => branch.name) : []
-      setMerge((open) => open && open.chatId === chatId ? { ...open, loading: false, branches, error: response.ok ? '' : response.error || 'Branches could not be listed.' } : open)
+      const branches = (result.sources ?? []).map((source) => source.path).filter((branch) => branch !== currentBranch)
+      setMerge((open) => open && open.chatId === chatId ? { ...open, loading: false, branches, error: result.ok ? '' : result.error || 'Branches could not be listed.' } : open)
     })
   }
 
@@ -745,7 +745,7 @@ export function VcsCommitPanel() {
     setNotice(target.mode === 'abort'
       ? remaining.length > 0 && !svn
         ? `Merge aborted. Git kept the unstaged edits made during the merge in ${remaining.length} file${remaining.length === 1 ? '' : 's'}; discard them to return to the commit before the merge.`
-        : `Merge aborted. The workspace is back as it was before the merge.${remaining.length > 0 ? ' Your own files were kept and are unversioned now:' : ''}`
+        : `Merge aborted. ${svn ? 'The workspace is back as it was before the merge.' : 'Tracked files are back as they were before the merge.'}${remaining.length > 0 ? ' Your own files were kept and are unversioned now:' : ''}`
       : target.mode === 'commit' ? `Merge committed to SVN${result.revision ? ` as r${result.revision}` : ''}.${known?.reintegrate ? ` ${known.source} can now be deleted, or kept for reference; UAM does not delete it.` : ''}`
       : skipped.length > 0 ? `This merge is not complete. SVN left out ${skipped.length} incoming path${skipped.length === 1 ? '' : 's'}, because something it does not track is already there. Abort the merge, move what is in the way, then merge again.`
       : result.conflicts ? `Merging ${target.branch} stopped with conflicts. Resolve them and commit, or abort the merge.`
@@ -1150,7 +1150,7 @@ export function VcsCommitPanel() {
         {merge?.mode === 'abort' ? (
           <span className="block">{merge.vcsType === 'svn'
             ? 'Puts every tracked file back as it was before the merge: conflict resolutions and other edits made to them since are lost, and files the merge added are removed. Files you made yourself are kept.'
-            : 'Puts the workspace back as it was before the merge. Staged conflict resolutions are lost; Git keeps edits that were never staged, and UAM lists them afterwards.'}</span>
+            : 'Puts tracked files back as they were before the merge and leaves files Git does not track alone. Staged conflict resolutions are lost; Git keeps edits that were never staged, and UAM lists them afterwards.'}</span>
         ) : merge?.mode === 'commit' ? (
           <>
             <span className="block">Commits the whole working copy to the SVN server as one revision, recording the merge. This changes the repository for everyone.</span>

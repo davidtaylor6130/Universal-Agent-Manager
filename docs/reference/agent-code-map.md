@@ -137,7 +137,7 @@ Current bridge actions, grouped by domain (the live dispatch table is `UamQueryH
 | `getVcsFileDiff` | Return a file diff for the commit panel |
 | `commitVcsChanges` | Commit staged changes |
 | `resolveVcsConflict` | Mark one conflicted SVN path resolved (`working`, `theirs-full` or `mine-full`) |
-| `mergeVcsBranch` | Merge a local branch into the chat's current Git branch (`branch`), or abort the merge in progress (`abort`) |
+| `mergeVcsBranch` | List what the workspace can merge from (`sources`), merge a local branch into the chat's current Git branch (`branch`), or abort the merge in progress (`abort`) |
 | `getVcsHistory` | Return one page of revision history for the commit panel |
 | `getVcsRevisionDiff` | Return the patch one revision applied to a path |
 | `updateVcsWorkspace` | Update the working copy to the latest revision |

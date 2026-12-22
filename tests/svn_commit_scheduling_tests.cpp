@@ -1,4 +1,5 @@
 #include "test_harness.h"
+#include "app/svn_git_mirror_service.h"
 #include "app/svn_history.h"
 #include "common/security/command_safety.h"
 #include "common/security/read_only_command.h"
@@ -673,6 +674,66 @@ UAM_TEST(SvnSnapshotReadsAndUpdatesSourceWorkingCopyAndPortsBackAsPatchUnderMerg
 	UAM_ASSERT(ported.ok && ported.message.find(uam::kSnapshotPatchPortNotice) != std::string::npos);
 	UAM_ASSERT_EQ(ReadFile(svn.workspace / "app.txt"), std::string("chat change\n"));
 	UAM_ASSERT_EQ(svn.ChangedPaths(), (std::set<std::string>{"app.txt"}));
+}
+
+UAM_TEST(SvnMirrorChatPortsBackToItsWorkingCopy)
+{
+	RealSvnCheckout svn;
+	if (!svn.ready || !GitAvailableForTests()) return;
+	UAM_ASSERT(uam::io::WriteTextFile(svn.workspace / "app.txt", "$Id$\nfirst\n"));
+	UAM_ASSERT(uam::io::WriteTextFile(svn.workspace / "plain.txt", "plain\n"));
+	UAM_ASSERT(uam::io::WriteTextFile(svn.workspace / "old@2.txt", "$Rev$\n"));
+	UAM_ASSERT(svn.Svn({"add", "--", "app.txt", "plain.txt", "old@2.txt@"}));
+	UAM_ASSERT(svn.Svn({"propset", "svn:keywords", "Id Rev", "--", "app.txt", "old@2.txt@"}));
+	UAM_ASSERT(svn.Svn({"commit", "-m", "first"}));
+	UAM_ASSERT(svn.Svn({"update"}));
+	const std::string expanded = ReadFile(svn.workspace / "app.txt");
+	UAM_ASSERT(expanded.starts_with("$Id: app.txt "));
+
+	svn.app.settings.git_enabled = true;
+	svn.app.settings.svn_git_mirror_workspaces = {svn.workspace.string()};
+	svn.app.data_root = svn.temporary.root / "data";
+	svn.app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+	ChatSession chat = ChatDomainService().CreateNewChat("", "codex-cli");
+	chat.workspace_directory = svn.workspace.string();
+	svn.app.chats.push_back(chat);
+	ChatSession& isolated = svn.app.chats.front();
+	const uam::GitWorktreeOperationResult created = uam::GitWorktreeService().CreateForChat(svn.app, isolated);
+	if (!created.ok) throw TestFailure(created.message);
+	const fs::path worktree = isolated.workspace_worktree_directory;
+	UAM_ASSERT_EQ(ReadFile(worktree / "app.txt"), std::string("$Id$\nfirst\n"));
+
+	// Another person commits; the chat pulls the revision and moves its work on top of it.
+	const fs::path other = svn.temporary.root / "other";
+	UAM_ASSERT(svn.Svn(svn.temporary.root, {"checkout", svn.url, "other"}));
+	UAM_ASSERT(uam::io::WriteTextFile(other / "plain.txt", "theirs\n"));
+	UAM_ASSERT(svn.Svn(other, {"commit", "-m", "second"}));
+	UAM_ASSERT(uam::io::WriteTextFile(worktree / "app.txt", "$Id$\nfirst\nchat line\n"));
+	fs::remove(worktree / "old@2.txt");
+	UAM_ASSERT(RunGitForTest(worktree, "-c user.email=fixture@example.test -c user.name=Fixture commit -am chat"));
+	const fs::path repository = uam::SvnGitMirrorChatRepositoryOf(worktree, uam::CreateSvnGitMirrorRunner());
+	const uam::SvnGitMirrorResult pulled = uam::PullSvnGitMirrorChat({svn.app.data_root, svn.workspace, {}, {}}, repository, uam::CreateSvnGitMirrorRunner());
+	if (!pulled.ok) throw TestFailure(pulled.error);
+	UAM_ASSERT(RunGitForTest(worktree, "-c user.email=fixture@example.test -c user.name=Fixture rebase"));
+	UAM_ASSERT_EQ(ReadFile(worktree / "plain.txt"), std::string("theirs\n"));
+	UAM_ASSERT(uam::io::WriteTextFile(worktree / "new.txt", "chat file\n"));
+
+	// An edit in the working copy to a file the chat also changed is refused and stays as it was.
+	UAM_ASSERT(uam::io::WriteTextFile(svn.workspace / "app.txt", expanded + "mine\n"));
+	const uam::GitWorktreeOperationResult conflicted = uam::GitWorktreeService().PortChatChanges(svn.app, isolated);
+	UAM_ASSERT(!conflicted.ok && conflicted.message.find("Source changed after the isolation baseline at app.txt") != std::string::npos);
+	UAM_ASSERT_EQ(ReadFile(svn.workspace / "app.txt"), expanded + "mine\n");
+	UAM_ASSERT(svn.Svn({"revert", "--", "app.txt"}));
+
+	const uam::GitWorktreeOperationResult ported = uam::GitWorktreeService().PortChatChanges(svn.app, isolated);
+	if (!ported.ok) throw TestFailure(ported.message);
+	UAM_ASSERT_EQ(ReadFile(svn.workspace / "app.txt"), std::string("$Id$\nfirst\nchat line\n"));
+	UAM_ASSERT(!fs::exists(svn.workspace / "old@2.txt"));
+	UAM_ASSERT_EQ(ReadFile(svn.workspace / "new.txt"), std::string("chat file\n"));
+	// The other person's revision still comes from SVN, not from the port.
+	UAM_ASSERT_EQ(ReadFile(svn.workspace / "plain.txt"), std::string("plain\n"));
+	UAM_ASSERT_EQ(svn.ChangedPaths(), (std::set<std::string>{"app.txt", "old@2.txt", "new.txt"}));
+	UAM_ASSERT(isolated.workspace_worktree_directory.empty() && !fs::exists(worktree));
 }
 #endif
 

@@ -178,6 +178,105 @@ UAM_TEST(GitMergeAbortNamesUnstagedEditsGitKeeps)
 	UAM_ASSERT((aborted.remaining_files == (kept ? std::vector<std::string>{"shared.txt"} : std::vector<std::string>{})));
 }
 
+UAM_TEST(GitMergeRefusesToReplaceIgnoredFiles)
+{
+	if (!GitAvailableForTests()) return;
+	// What the branch adds, and the ignored local file that stands in its way: at the same path, inside an ignored folder,
+	// as a file where a folder goes, inside a folder that becomes a file, and in a folder renamed since the branch began.
+	for (const std::pair<std::string, std::string>& item : {std::pair<std::string, std::string>{".env", ".env"}, {"private/deep/key.txt", "private/deep/key.txt"},
+	         {"logs/today.txt", "logs"}, {"settings", "settings/.env"}, {"config/new.local", "conf/new.local"}})
+	{
+		const auto& [added, local] = item;
+		MergeRepo fixture;
+		const fs::path& repo = fixture.repo;
+		UAM_ASSERT(FileWrite(repo / ".gitignore", ".env\nprivate/\nlogs\n*.local\n"));
+		UAM_ASSERT(FileWrite(repo / "settings" / "a.txt", "a\n"));
+		UAM_ASSERT(FileWrite(repo / "config" / "old.txt", "old\n"));
+		UAM_ASSERT(RunGitForTest(repo, "add -A"));
+		UAM_ASSERT(RunGitForTest(repo, "commit -qm folders"));
+		UAM_ASSERT(RunGitForTest(repo, "checkout -q -b incoming"));
+		if (added == "settings") UAM_ASSERT(RunGitForTest(repo, "rm -rq settings"));
+		UAM_ASSERT(FileWrite(repo / added, "from the branch\n"));
+		UAM_ASSERT(RunGitForTest(repo, "add -A -f"));
+		UAM_ASSERT(RunGitForTest(repo, "commit -qm incoming"));
+		UAM_ASSERT(RunGitForTest(repo, "checkout -q main"));
+		UAM_ASSERT(RunGitForTest(repo, "mv config conf"));
+		UAM_ASSERT(RunGitForTest(repo, "commit -qm renamed"));
+		const std::string main_before = GitOutput(repo, "rev-parse HEAD");
+		UAM_ASSERT(FileWrite(repo / local, "my only copy\n"));
+
+		const uam::VcsMergeResult refused = uam::VcsCommitService().Merge(fixture.app, fixture.chat, uam::VcsType::Git, "incoming");
+		if (refused.ok) throw TestFailure("merged over " + local);
+		UAM_ASSERT(refused.error.find(local) != std::string::npos);
+		UAM_ASSERT_EQ(FileText(repo / local), std::string("my only copy\n"));
+		UAM_ASSERT_EQ(GitOutput(repo, "rev-parse HEAD"), main_before);
+		UAM_ASSERT(!RunGitForTest(repo, "rev-parse --quiet --verify MERGE_HEAD"));
+
+		// Out of the way, it no longer stops the merge.
+		fs::rename(repo / local, fixture.temp.root / "moved");
+		const uam::VcsMergeResult merged = uam::VcsCommitService().Merge(fixture.app, fixture.chat, uam::VcsType::Git, "incoming");
+		if (!merged.ok) throw TestFailure(merged.error);
+	}
+}
+
+UAM_TEST(GitMergeAndAbortKeepIgnoredFiles)
+{
+	if (!GitAvailableForTests()) return;
+	MergeRepo fixture;
+	const fs::path& repo = fixture.repo;
+	UAM_ASSERT(FileWrite(repo / ".gitignore", "private/\n*.local\n"));
+	UAM_ASSERT(FileWrite(repo / "cfg.local", "tracked\n"));
+	UAM_ASSERT(RunGitForTest(repo, "add -A -f"));
+	UAM_ASSERT(RunGitForTest(repo, "commit -qm config"));
+	UAM_ASSERT(RunGitForTest(repo, "checkout -q -b incoming"));
+	UAM_ASSERT(RunGitForTest(repo, "rm -q cfg.local"));
+	UAM_ASSERT(FileWrite(repo / "private" / "deep" / "key.txt", "from the branch\n"));
+	UAM_ASSERT(FileWrite(repo / "shared.txt", "incoming\n"));
+	UAM_ASSERT(RunGitForTest(repo, "add -A -f"));
+	UAM_ASSERT(RunGitForTest(repo, "commit -qm incoming"));
+	UAM_ASSERT(RunGitForTest(repo, "checkout -q main"));
+	UAM_ASSERT(FileWrite(repo / "shared.txt", "main\n"));
+	UAM_ASSERT(RunGitForTest(repo, "commit -qam main"));
+
+	// Another ignored file in the folder the branch adds to is not in the way.
+	UAM_ASSERT(FileWrite(repo / "private" / "notes.txt", "my notes\n"));
+	const uam::VcsMergeResult merged = uam::VcsCommitService().Merge(fixture.app, fixture.chat, uam::VcsType::Git, "incoming");
+	if (!merged.ok) throw TestFailure(merged.error);
+	UAM_ASSERT(merged.conflicts && !fs::exists(repo / "cfg.local"));
+
+	// A local file made during the merge, where the abort would bring a tracked one back, stops the abort.
+	UAM_ASSERT(FileWrite(repo / "cfg.local", "my only copy\n"));
+	const uam::VcsMergeResult refused = uam::VcsCommitService().AbortMerge(fixture.app, fixture.chat, uam::VcsType::Git);
+	UAM_ASSERT(!refused.ok);
+	UAM_ASSERT(refused.error.find("cfg.local") != std::string::npos);
+	UAM_ASSERT_EQ(FileText(repo / "cfg.local"), std::string("my only copy\n"));
+	UAM_ASSERT(RunGitForTest(repo, "rev-parse --quiet --verify MERGE_HEAD"));
+
+	fs::rename(repo / "cfg.local", fixture.temp.root / "moved");
+	const uam::VcsMergeResult aborted = uam::VcsCommitService().AbortMerge(fixture.app, fixture.chat, uam::VcsType::Git);
+	if (!aborted.ok) throw TestFailure(aborted.error);
+	UAM_ASSERT_EQ(FileText(repo / "cfg.local"), std::string("tracked\n"));
+	UAM_ASSERT_EQ(FileText(repo / "shared.txt"), std::string("main\n"));
+	UAM_ASSERT_EQ(FileText(repo / "private" / "notes.txt"), std::string("my notes\n"));
+}
+
+UAM_TEST(GitMergeListsLocalBranchesWithoutAChatWorktree)
+{
+	if (!GitAvailableForTests()) return;
+	MergeRepo fixture;
+	// A remote-tracking branch of the same repository is not offered.
+	UAM_ASSERT(RunGitForTest(fixture.repo, "update-ref refs/remotes/origin/feature feature"));
+	uam::VcsMergeRequest request;
+	request.kind = uam::VcsMergeRequest::Kind::Sources;
+	const uam::VcsMergeResult listed = uam::VcsCommitService().RunMerge(fixture.app, fixture.chat, uam::VcsType::Git, request);
+	if (!listed.ok) throw TestFailure(listed.error);
+	UAM_ASSERT_EQ(listed.target, std::string("main"));
+	UAM_ASSERT_EQ(listed.sources.size(), std::size_t{1});
+	UAM_ASSERT_EQ(listed.sources.front().path, std::string("feature"));
+	UAM_ASSERT(listed.sources.front().blocked.empty());
+	UAM_ASSERT(uam::VcsCommitService().Merge(fixture.app, fixture.chat, uam::VcsType::Git, listed.sources.front().path).ok);
+}
+
 UAM_TEST(GitMergeRefusedWhileAgentRuns)
 {
 	if (!GitAvailableForTests()) return;
