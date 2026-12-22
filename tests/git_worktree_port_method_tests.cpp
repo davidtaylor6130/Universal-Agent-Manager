@@ -1057,7 +1057,8 @@ UAM_TEST(GitWorktreeRetiresFinishedV2FollowupsThenPortsAndDiscardsPreservingHist
 		for (const bool live : {true, false})
 		{
 			PortFixture fixture("patch");
-			if (!discard) fs::remove(fixture.worktree / "private.txt"); // A port keeps a worktree with ignored files.
+			const bool kept = !discard && live; // A port keeps a worktree with ignored files, whose family is settled all the same.
+			if (!discard && !kept) fs::remove(fixture.worktree / "private.txt");
 			const auto run_id = AddFinishedV2WorktreeChild(fixture, live);
 			const auto child_id = fixture.app.hidden_agent_chat_ownership.chats.front().id;
 			if (!live) LoadRestartCatalogue(fixture); // After a restart the record is held only by the restart history.
@@ -1076,7 +1077,8 @@ UAM_TEST(GitWorktreeRetiresFinishedV2FollowupsThenPortsAndDiscardsPreservingHist
 			const auto before = ChatRepository::ChatStorageRevision(fixture.app.data_root, child_id);
 			const auto result = discard ? uam::GitWorktreeService().DiscardChatChanges(fixture.app, fixture.app.chats.front()) : uam::GitWorktreeService().PortChatChanges(fixture.app, fixture.app.chats.front());
 			if (!result.ok) uam_test::Fail(result.message.c_str(), __FILE__, __LINE__);
-			UAM_ASSERT(!fs::exists(fixture.worktree));
+			UAM_ASSERT_EQ(fs::exists(fixture.worktree), kept);
+			UAM_ASSERT(fixture.app.chats.front().workspace_worktree_directory.empty());
 			UAM_ASSERT(before == ChatRepository::ChatStorageRevision(fixture.app.data_root, child_id));
 			const auto history = ChatRepository::LoadLocalChat(fixture.app.data_root, child_id, true);
 			UAM_ASSERT(history && history->agent_run_id == run_id);
@@ -1205,8 +1207,8 @@ UAM_TEST(GitWorktreePortComparesWithTheCommitSharedWithTheSource)
 UAM_TEST(GitWorktreePatchPortRefusesNestedRepositoriesAndSubmoduleWork)
 {
 	if (!GitAvailableForTests()) return;
-	enum class Work { NestedRepository, NestedRepositoryOnly, Edit, Commit, None };
-	for (const Work work : {Work::NestedRepository, Work::NestedRepositoryOnly, Work::Edit, Work::Commit, Work::None})
+	enum class Work { NestedRepository, NestedRepositoryOnly, NestedRepositoryInTrackedFolder, Edit, Commit, FileWithoutCheckout, None };
+	for (const Work work : {Work::NestedRepository, Work::NestedRepositoryOnly, Work::NestedRepositoryInTrackedFolder, Work::Edit, Work::Commit, Work::FileWithoutCheckout, Work::None})
 	{
 		PortFixture fixture("patch");
 		const fs::path module = fixture.temporary.root / "module";
@@ -1221,22 +1223,25 @@ UAM_TEST(GitWorktreePatchPortRefusesNestedRepositoriesAndSubmoduleWork)
 		UAM_ASSERT(RunGitForTest(fixture.source, "-c protocol.file.allow=always submodule add " + ShellQuoteForTest(module.string()) + " module"));
 		// A person can hide submodule changes from Git's own status and diff.
 		UAM_ASSERT(RunGitForTest(fixture.source, "config diff.ignoreSubmodules all"));
+		UAM_ASSERT(uam::io::WriteTextFile(fixture.source / "tools" / "lib.txt", "v1\n"));
 		SourceCommit(fixture, "submodule");
 		if (work == Work::NestedRepositoryOnly) WorktreeGit(fixture, "reset --hard " + fixture.source_head);
 		else WorktreeGit(fixture, "merge -m catch-up " + fixture.source_head);
-		WorktreeGit(fixture, "submodule update --init");
+		if (work != Work::FileWithoutCheckout) WorktreeGit(fixture, "submodule update --init");
 		fixture.chat_head = PortGitOutput(fixture.worktree, "rev-parse HEAD");
 		fs::remove(fixture.worktree / "private.txt");
 
 		std::string named = "module";
 		if (work == Work::NestedRepository || work == Work::NestedRepositoryOnly) { repository(fixture.worktree / "experiment"); named = "experiment"; }
+		if (work == Work::NestedRepositoryInTrackedFolder) { repository(fixture.worktree / "tools"); named = "tools"; }
+		if (work == Work::FileWithoutCheckout) UAM_ASSERT(uam::io::WriteTextFile(fixture.worktree / "module" / "lib.txt", "chat file\n"));
 		if (work == Work::Edit || work == Work::Commit) UAM_ASSERT(uam::io::WriteTextFile(fixture.worktree / "module" / "lib.txt", "chat edit\n"));
 		if (work == Work::Commit) UAM_ASSERT(RunGitForTest(fixture.worktree / "module", "-c user.email=fixture@example.test -c user.name=Fixture commit -am edit"));
 
 		const uam::GitWorktreeOperationResult result = Port(fixture);
-		if (work == Work::None)
+		if (work == Work::None || work == Work::FileWithoutCheckout)
 		{
-			// Nothing in the submodule changed, so the port works; its checkout can still hold branches of its own.
+			// Git reports no change in the submodule, so the port works; its folder can still hold files or branches of its own.
 			if (!result.ok) throw TestFailure(result.message);
 			UAM_ASSERT_EQ(uam::io::ReadTextFile(fixture.source / "chat.txt"), "committed chat change\n");
 			UAM_ASSERT(result.message.find("module") != std::string::npos);
@@ -1250,6 +1255,49 @@ UAM_TEST(GitWorktreePatchPortRefusesNestedRepositoriesAndSubmoduleWork)
 		UAM_ASSERT_EQ(uam::io::ReadTextFile(fixture.worktree / named / "lib.txt"), named == "module" ? "chat edit\n" : "v1\n");
 		UAM_ASSERT(PortGitOutput(fixture.worktree, "diff --cached --name-only --ignore-submodules=none").empty());
 		UAM_ASSERT(PortGitOutput(fixture.source, "status --porcelain").empty());
+	}
+}
+
+UAM_TEST(GitWorktreePatchPortKeepsCommitsOnlyTheChatBranchHolds)
+{
+	if (!GitAvailableForTests()) return;
+	PortFixture fixture("patch");
+	fs::remove(fixture.worktree / "private.txt");
+	const std::string branch = fixture.app.chats.front().workspace_branch_name;
+	WorktreeGit(fixture, "switch -c other " + fixture.source_head);
+	UAM_ASSERT(uam::io::WriteTextFile(fixture.worktree / "other.txt", "other work\n"));
+	const uam::GitWorktreeOperationResult ported = Port(fixture);
+	if (!ported.ok) throw TestFailure(ported.message);
+	UAM_ASSERT_EQ(uam::io::ReadTextFile(fixture.source / "other.txt"), "other work\n");
+	UAM_ASSERT(ported.message.find("branch " + branch) != std::string::npos);
+	UAM_ASSERT_EQ(PortGitOutput(fixture.source, "rev-parse refs/heads/" + branch), fixture.chat_head);
+}
+
+UAM_TEST(GitWorktreePatchPortRefusesIgnoredFilesInItsWay)
+{
+	if (!GitAvailableForTests()) return;
+	for (const std::string blocked : {"private.txt", "folder/private.txt"})
+	{
+		PortFixture fixture("patch");
+		UAM_ASSERT(uam::io::WriteTextFile(fixture.source / "folder" / "a.txt", "tracked\n"));
+		SourceCommit(fixture, "folder");
+		WorktreeGit(fixture, "merge -m catch-up " + fixture.source_head);
+		fs::remove(fixture.worktree / "private.txt");
+		if (blocked == "private.txt") UAM_ASSERT(uam::io::WriteTextFile(fixture.worktree / "private.txt" / "a.txt", "chat\n"));
+		else
+		{
+			fs::remove_all(fixture.worktree / "folder");
+			UAM_ASSERT(uam::io::WriteTextFile(fixture.worktree / "folder", "chat\n"));
+		}
+		WorktreeGit(fixture, "add -A -f");
+		WorktreeGit(fixture, "commit -m swapped");
+		UAM_ASSERT(uam::io::WriteTextFile(fixture.source / blocked, "my only copy\n"));
+		const uam::GitWorktreeOperationResult refused = Port(fixture);
+		if (refused.ok || refused.message.find(blocked) == std::string::npos) throw TestFailure(blocked + ": " + refused.message);
+		UAM_ASSERT_EQ(uam::io::ReadTextFile(fixture.source / blocked), "my only copy\n");
+		UAM_ASSERT_EQ(uam::io::ReadTextFile(fixture.source / "folder" / "a.txt"), "tracked\n");
+		UAM_ASSERT(PortGitOutput(fixture.source, "status --porcelain").empty());
+		UAM_ASSERT(fs::exists(fixture.worktree));
 	}
 }
 
@@ -1308,10 +1356,26 @@ UAM_TEST(GitWorktreeSnapshotPortKeepsAWorktreeWithIgnoredFiles)
 	UAM_ASSERT(!conflicted.ok && conflicted.message.find("Source changed after the isolation baseline at " + accented) != std::string::npos);
 	UAM_ASSERT(uam::io::WriteTextFile(source / uam::paths::PathFromUtf8(accented), "baseline\n"));
 
+	// So is a file made in the source where the chat has a folder.
+	UAM_ASSERT(uam::io::WriteTextFile(worktree / "logs" / "a.txt", "chat log\n"));
+	UAM_ASSERT(uam::io::WriteTextFile(source / "logs", "my log\n"));
+	const uam::GitWorktreeOperationResult blocked = uam::GitWorktreeService().PortChatChanges(app, chat);
+	UAM_ASSERT(!blocked.ok && blocked.message.find("in the way of the chat's changes: logs.") != std::string::npos);
+	UAM_ASSERT_EQ(uam::io::ReadTextFile(source / uam::paths::PathFromUtf8(accented)), "baseline\n");
+	fs::remove(source / "logs");
+
+	// The snapshot's repository holds every branch of the chat, so commits outside the ported one keep it too.
+	const std::string identity = "-c user.email=fixture@example.test -c user.name=Fixture ";
+	UAM_ASSERT(RunGitForTest(worktree, "branch aside"));
+	UAM_ASSERT(RunGitForTest(worktree, "switch aside"));
+	UAM_ASSERT(RunGitForTest(worktree, identity + "commit --allow-empty -m aside"));
+	UAM_ASSERT(RunGitForTest(worktree, "switch " + chat.workspace_branch_name));
+
 	const uam::GitWorktreeOperationResult ported = uam::GitWorktreeService().PortChatChanges(app, chat);
 	if (!ported.ok) throw TestFailure(ported.message);
 	UAM_ASSERT_EQ(uam::io::ReadTextFile(source / uam::paths::PathFromUtf8(accented)), "chat change\n");
-	UAM_ASSERT(ported.message.find("local.env") != std::string::npos);
+	UAM_ASSERT(ported.message.find("local.env") != std::string::npos && ported.message.find("branch aside") != std::string::npos);
+	UAM_ASSERT(RunGitForTest(worktree, "rev-parse --verify refs/heads/aside"));
 	UAM_ASSERT_EQ(uam::io::ReadTextFile(worktree / "local.env"), "only here\n");
 	// The kept worktree still works in Git, and the chat can take a new snapshot.
 	UAM_ASSERT(RunGitForTest(worktree, "log -1"));
