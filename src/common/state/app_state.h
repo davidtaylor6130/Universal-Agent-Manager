@@ -1040,6 +1040,20 @@ namespace uam
 		std::string goal_review_user_prompt;
 		std::string goal_review_assistant_text;
 		int goal_review_repair_attempts = 0;
+		// A finished goal worker turn whose private review waits for the background work the turn left running: starting the
+		// review ends the provider process and that work with it. The indexes outlive a provider exit during the wait.
+		struct GoalReviewWait
+		{
+			std::string goal_id;
+			std::string goal_turn_kind;
+			std::string user_prompt;
+			int user_message_index = -1;
+			int assistant_message_index = -1;
+			std::int64_t charged_tokens = 0; // Already counted for the goal; the review adds only what came later.
+			bool ready = false;              // The work is done and the provider stayed quiet, so the review may start.
+		};
+		std::optional<GoalReviewWait> goal_review_wait;
+		std::optional<double> goal_background_work_seen_at; // When an idle check last found background work running.
 		// One goal review decision, which can span its single JSON repair turn. Reset whenever no review is pending.
 		struct GoalReviewDecisionTiming
 		{

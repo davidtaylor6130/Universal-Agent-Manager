@@ -1035,7 +1035,8 @@ void RecordGoalReviewTurnUsage(AcpSessionState& session, std::int64_t tokens, bo
 {
 	auto& receipt = session.goal_review_usage;
 	// Worker and reviewer turns share the receipt; it only counts the turn it was opened for.
-	if (!session.processing || receipt.turn_serial != session.turn_serial || receipt.consumed || tokens < 0) return;
+	// A turn waiting for its background work is still being worked on, so what is added in the meantime belongs to it.
+	if ((!session.processing && !(incremental && session.goal_review_wait)) || receipt.turn_serial != session.turn_serial || receipt.consumed || tokens < 0) return;
 	if (session.session_id.empty() || (!receipt.session_id.empty() && receipt.session_id != session.session_id))
 	{
 		receipt.tokens.reset();
@@ -1061,7 +1062,7 @@ void RecordGoalReviewCumulativeUsage(AcpSessionState& session, std::int64_t toke
 	}
 	usage.goal_cumulative_total = std::max(usage.goal_cumulative_total.value_or(0), tokens);
 	auto& receipt = session.goal_review_usage;
-	if (!session.processing || receipt.turn_serial != session.turn_serial || receipt.consumed) return;
+	if ((!session.processing && !session.goal_review_wait) || receipt.turn_serial != session.turn_serial || receipt.consumed) return;
 	if (receipt.fresh_session && receipt.session_id.empty()) receipt.session_id = session.session_id;
 	if (session.session_id.empty() || receipt.session_id != session.session_id ||
 	    !receipt.cumulative_baseline)
@@ -1074,7 +1075,7 @@ void RecordGoalReviewCumulativeUsage(AcpSessionState& session, std::int64_t toke
 	if (tokens < *receipt.cumulative_baseline) return;
 	const std::int64_t delta = tokens - *receipt.cumulative_baseline;
 	if (receipt.tokens && delta < *receipt.tokens) return;
-	RecordGoalReviewTurnUsage(session, delta);
+	receipt.tokens = delta;
 }
 
 bool CanQueueGoalInternalPrompt(const AcpSessionState& session)
