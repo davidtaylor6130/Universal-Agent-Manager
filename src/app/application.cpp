@@ -1252,8 +1252,6 @@ bool Application::InitializeCef(CefMainArgs main_args, void* windows_sandbox_inf
 	if (!m_managementNode)
 	{
 		settings.windowless_rendering_enabled = true;
-		// ponytail: the hidden HTML view runtime check stays off, so agent pages run only after the user chooses Run.
-		// Turning it back on is m_app.html_view_render_checker = uam::cef::CreateHtmlViewRenderChecker().
 	}
 
 	// Only Windows passes sandbox information; macOS sandboxes its helper bundles instead.
@@ -1264,6 +1262,8 @@ bool Application::InitializeCef(CefMainArgs main_args, void* windows_sandbox_inf
 		return false;
 	}
 	m_cefInitialized = true;
+	// Hidden check of agent-published pages. A management node has no windowless browser to run it in.
+	if (!m_managementNode) m_app.html_view_render_checker = uam::cef::CreateHtmlViewRenderChecker();
 
 	return true;
 }

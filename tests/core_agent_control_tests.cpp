@@ -4580,6 +4580,18 @@ namespace
 	};
 }
 
+UAM_TEST(HtmlViewToolsTellAgentsThatPagesAreCheckedAndShownStraightAway)
+{
+	for (const nlohmann::json& tool : uam::UamControlService::ToolDefinitionsForTests())
+	{
+		const std::string name = tool.value("name", ""), description = tool.value("description", "");
+		if (name != "html_view_preview" && name != "html_view_publish") continue;
+		UAM_ASSERT(description.find("runs once in a hidden sandbox") != std::string::npos);
+		UAM_ASSERT(description.find("not_run") == std::string::npos);
+		UAM_ASSERT(description.find("chooses Run") == std::string::npos);
+	}
+}
+
 UAM_TEST(HtmlViewPublishReturnsThrownPageErrorsThroughTheToolResult)
 {
 	HtmlViewControlFixture fixture;
