@@ -112,6 +112,9 @@ jobs:
       - name: Test isolated helper acquisition
         shell: pwsh
         run: ./scripts/test_remote_runner_acquisition.ps1
+      - name: Test the Windows package contents
+        shell: pwsh
+        run: ./scripts/test_windows_package.ps1
 
       - uses: actions/setup-node@v4
         with:
@@ -588,9 +591,7 @@ jobs:
           if-no-files-found: error
       - name: Package Windows review build
         shell: pwsh
-        run: |
-          Remove-Item Builds/tests/Release/uam_core_tests* -Force -ErrorAction SilentlyContinue
-          Compress-Archive -Path Builds/tests/Release/* -DestinationPath UAM-Windows-PR.zip
+        run: ./scripts/package_windows.ps1 Builds/tests/Release UAM-Windows-PR.zip
       - name: Smoke test packaged Windows app
         shell: pwsh
         run: ./scripts/smoke_packaged_windows.ps1 UAM-Windows-PR.zip Builds/tests/UI-V2/dist

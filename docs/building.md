@@ -117,6 +117,8 @@ cmake --build Builds --config Release --parallel 4
 
 Helpers belong to the source they were built from. When the source has changed since, the configure stops with "Remote helper source mismatch" and says what to do: run `./build.sh`, which rebuilds them, or `.\build.ps1`, which fetches matching ones, or add `-DUAM_PACKAGE_REMOTE_RUNNERS=OFF` to build without them.
 
+The Windows ZIP is the build output folder without its by-products: `scripts/package_windows.ps1` leaves out every program except `universal_agent_manager.exe`, the linker's files (`.lib`, `.exp`, `.pdb`, `.ilk`) and the SSH helper's own build output, whose shipped copy is in `remote/`. The release and pull-request packages both use it, and the packaged-app smoke test fails when a program or linker file other than the app and its helpers is inside. `scripts/test_windows_package.ps1` checks both on any system with PowerShell 7.
+
 The GitHub release workflow builds these helpers independently, verifies their reported version, attests each tagged runner archive's build provenance, and injects all three into each desktop package.
 
 macOS builds with phone access bundle the companion HTTPS transport from a pinned Caddy release (`UAM_CADDY_VERSION` in `CMakeLists.txt`), downloaded and checked against its repository-pinned SHA-256 during configuration; a mismatch fails the build. A `caddy` on the build machine's PATH is never used. The packaged-app smoke test checks the bundled version.
