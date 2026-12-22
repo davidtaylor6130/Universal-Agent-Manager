@@ -63,6 +63,7 @@
 #include "common/provider/provider_profile.h"
 #include "common/provider/provider_runtime.h"
 #include "common/provider/runtime/provider_build_config.h"
+#include "common/runtime/acp/acp_session_internal.h"
 #include "common/runtime/acp/acp_session_state_helpers.h"
 #include "common/runtime/acp/acp_session_runtime.h"
 #include "common/runtime/terminal_common.h"
@@ -1341,11 +1342,9 @@ void Application::Shutdown()
 	m_app.resolved_native_sessions_by_chat_id.clear();
 	ResetRuntimeCliVersionState(m_app);
 	MemoryService::StopMemoryTasks(m_app);
-	for (uam::AsyncPermissionReviewTask& task : m_app.permission_review_tasks)
-	{
-		uam::StopAsyncPermissionReviewTask(task);
-	}
-	m_app.permission_review_tasks.clear();
+	// Ask every reviewer to stop before waiting for any of them.
+	uam::acp_detail::StopPermissionReviewTasks(m_app);
+	m_app.retiring_permission_review_tasks.clear();
 	m_app.permission_review_cache.clear();
 	m_app.permission_review_cache_order.clear();
 	uam::platform::ResetAsyncNativeChatLoadTask(m_app.native_chat_load_task);

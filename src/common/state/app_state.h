@@ -1821,6 +1821,8 @@ namespace uam
 		bool remote_host_health_changed = false;
 		std::vector<AsyncMemoryExtractionTask> memory_extraction_tasks;
 		std::vector<AsyncPermissionReviewTask> permission_review_tasks;
+		// Stopped reviews whose worker is still ending its provider process. They decide nothing and are joined once done, or at exit.
+		std::vector<AsyncPermissionReviewTask> retiring_permission_review_tasks;
 		// In-memory, this run only: approve/deny verdicts keyed by the exact reviewer input, reviewer, provider and
 		// workspace. Never persisted or logged; bounded by kPermissionReviewCacheLimit, oldest first out.
 		std::unordered_map<std::string, std::string> permission_review_cache;
