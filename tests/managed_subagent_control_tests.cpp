@@ -1813,6 +1813,24 @@ UAM_TEST(ManagedInitialOwnerThatLosesOwnershipEndsItsRunAndFreesItsSlot)
 	UAM_ASSERT(!uam::AgentRunScheduler::HasPendingInitialMention(fixture.app, fixture.root_id));
 }
 
+UAM_TEST(ManagedInitialRunWithALongDamagedErrorIsStillSavedAsFailed)
+{
+	InitialMentionFixture fixture(3);
+	const std::string run_id = fixture.Begin("Fail with a very long provider error.", {}, false);
+	const std::string transcript_id = fixture.LiveRun(run_id)->transcript_chat_id;
+	const std::string error = "Provider failed: " + std::string(1, '\0') + "\xff" + std::string(5U * 1024U, 'x');
+	UAM_ASSERT(PumpScheduler(fixture.app, [&]
+	{
+		// The turn fails as soon as its provider process exists; before that the report is ignored.
+		if (uam::AcpSessionState* session = uam::FindAcpSessionForChat(fixture.app, transcript_id))
+			uam::AgentRunScheduler::InitialTurnSettled(*session, "failed", error);
+		return SavedRun(fixture.app.data_root, run_id).status == "failed";
+	}));
+	const AgentRun saved = SavedRun(fixture.app.data_root, run_id);
+	UAM_ASSERT(saved.diagnostic.starts_with("Provider failed: \xEF\xBF\xBDxxx"));
+	UAM_ASSERT(saved.diagnostic.size() <= 4096U && saved.diagnostic.find('\0') == std::string::npos);
+}
+
 UAM_TEST(ManagedInitialTerminalResultIsDeliveredExactlyOnceAfterRestart)
 {
 	InitialMentionFixture fixture;

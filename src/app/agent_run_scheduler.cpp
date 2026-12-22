@@ -342,6 +342,7 @@ namespace uam
 		// Every live run a chat owns at any depth: four top-level runs with four children each.
 		constexpr std::size_t kMaxLiveRunsPerChat = kMaxDirectChildren + kMaxDirectChildren * kMaxDirectChildren;
 		constexpr std::size_t kMaxResultExcerptBytes = 16U * 1024U;
+		constexpr std::size_t kMaxDiagnosticBytes = 4096U; // AgentRunLedger refuses a longer one
 		constexpr int64_t kMaxRunElapsedMs = 30LL * 60LL * 1000LL;
 		constexpr int64_t kProviderCrashWindowMs = 60LL * 1000LL;
 		constexpr int64_t kProviderCircuitCooldownMs = 5LL * 60LL * 1000LL;
@@ -433,20 +434,30 @@ namespace uam
 			return true;
 		}
 
+		/// <summary>Provider text bounded and cleaned to what the run ledger accepts, so a long or damaged error cannot stop a run from being saved as finished.</summary>
+		std::string LedgerText(std::string_view text, std::size_t max_bytes)
+		{
+			text = uam::strings::Utf8Prefix(text, max_bytes);
+			std::string result;
+			result.reserve(text.size());
+			for (std::size_t at = 0; at < text.size();)
+			{
+				const std::size_t size = uam::strings::Utf8Scalar(text, at);
+				if (size == 0) result += "\xEF\xBF\xBD"; // U+FFFD
+				else if (text[at] != '\0') result += text.substr(at, size);
+				at += size == 0 ? 1 : size;
+			}
+			result.resize(uam::strings::Utf8Prefix(result, max_bytes).size());
+			return result;
+		}
+
 		std::string ResultExcerpt(const ChatSession& chat, std::size_t first = 0)
 		{
 			for (auto message = chat.messages.rbegin(); message != chat.messages.rend(); ++message)
 			{
 				if (static_cast<std::size_t>(std::distance(message, chat.messages.rend()) - 1) < first) break;
 				if (message->role != MessageRole::Assistant) continue;
-				std::string result = uam::strings::Trim(message->content);
-				if (result.size() > kMaxResultExcerptBytes)
-				{
-					std::size_t end = kMaxResultExcerptBytes;
-					while (end > 0 && (static_cast<unsigned char>(result[end]) & 0xc0U) == 0x80U) --end;
-					result.resize(end);
-				}
-				return result;
+				return LedgerText(uam::strings::Trim(message->content), kMaxResultExcerptBytes);
 			}
 			return {};
 		}
@@ -466,7 +477,7 @@ namespace uam
 				if (updated.result_delivery_id.empty()) updated.result_delivery_id = updated.id;
 			}
 			updated.diagnostic_code = std::move(diagnostic_code);
-			updated.diagnostic = std::move(diagnostic);
+			updated.diagnostic = LedgerText(diagnostic, kMaxDiagnosticBytes);
 			if (!AgentRunLedger::Save(app.data_root, updated)) return false;
 			run = std::move(updated);
 			if (ChatSession* root = ChatDomainService().FindChatById(app, run.root_chat_id))
@@ -2979,7 +2990,7 @@ namespace uam
 				++failed.managed_continuation->state_revision;
 				failed.status = "failed";
 				failed.diagnostic_code = "initial_ownership_changed";
-				failed.diagnostic = strings::NonEmptyOrFallback(owner->diagnostic, "Managed initial ownership changed.");
+				failed.diagnostic = LedgerText(strings::NonEmptyOrFallback(owner->diagnostic, "Managed initial ownership changed."), kMaxDiagnosticBytes);
 				failed.finished_at = failed.updated_at = time::TimestampNow();
 				failed.finished_at_epoch_ms = time::SystemEpochMillisecondsNow();
 				auto& turn = failed.managed_continuation->turns.back();
@@ -3174,7 +3185,7 @@ namespace uam
 					candidate.finished_at_epoch_ms = now_epoch_ms;
 					candidate.result_excerpt = owner->output;
 					candidate.diagnostic_code = owner->diagnostic_code;
-					candidate.diagnostic = owner->diagnostic;
+					candidate.diagnostic = LedgerText(owner->diagnostic, kMaxDiagnosticBytes);
 					auto& turn = candidate.managed_continuation->turns.back();
 					turn.status = candidate.status == "completed" ? ManagedRunTurnStatus::Completed : candidate.status == "cancelled" ? ManagedRunTurnStatus::Cancelled : candidate.status == "interrupted" ? ManagedRunTurnStatus::Interrupted : ManagedRunTurnStatus::Failed;
 					turn.finished_at_epoch_ms = candidate.finished_at_epoch_ms;
