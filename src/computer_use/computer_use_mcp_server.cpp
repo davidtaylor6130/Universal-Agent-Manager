@@ -55,6 +55,7 @@ namespace uam::computer_use
 #else
 		const std::string kClosedApplicationGuidance = "UAM cannot open apps on this computer: if the app has no open window, ask the user to open it.";
 #endif
+		const std::string kTurnOnAgainGuidance = "Computer Use is off for this chat. Do not retry: the user must turn it on again in UAM before you can observe or act. Use computer_use_request to ask them if that tool is available; otherwise finish and tell them.";
 
 		std::filesystem::path ResolveDataRoot()
 		{
@@ -399,6 +400,12 @@ namespace uam::computer_use
 				return {{"jsonrpc", "2.0"}, {"id", request.value("id", nlohmann::json(nullptr))}, {"error", {{"code", code}, {"message", std::move(message)}}}};
 			}
 
+			nlohmann::json ReadControl() const
+			{
+				std::string text;
+				return uam::io::TryReadTextFile(m_controlFile, text, kMaxControlBytes) ? nlohmann::json::parse(text, nullptr, false) : nlohmann::json{};
+			}
+
 			std::string ControlState() const
 			{
 				// Re-read policy at each input cancellation boundary, including an already-running helper.
@@ -406,12 +413,27 @@ namespace uam::computer_use
 				if (!LoadLivePolicy(settings) ||
 				    !settings.computer_use_globally_enabled)
 					return "stopped";
-				std::string text;
-				if (!uam::io::TryReadTextFile(m_controlFile, text, kMaxControlBytes))
-					return "stopped";
-				const nlohmann::json value = nlohmann::json::parse(text, nullptr, false);
+				const nlohmann::json value = ReadControl();
 				const std::string state = value.is_object() ? JsonString(value, "state", "stopped") : "stopped";
 				return state == "armed" || state == "running" || state == "paused" ? state : "stopped";
+			}
+
+			/// <summary>Tells the agent why Computer Use cannot continue. UAM or this companion may have ended it, so the user is
+			/// named only when they are known to have done it.</summary>
+			std::string BlockedMessage(const std::string& state) const
+			{
+				if (state == "paused")
+					return "The user paused Computer Use. No input was applied. Wait for them to resume it.";
+				if (state == "armed" || state == "running")
+					return "Computer Use is on, but no application is selected. Call computer_observe with target naming the application requested by the user.";
+				AppSettings settings;
+				if (!LoadLivePolicy(settings))
+					return "Computer Use settings could not be read; control is blocked.";
+				if (!settings.computer_use_globally_enabled)
+					return "Computer Use is turned off in UAM's Computer Use settings. Do not retry: only the user can turn it on again there.";
+				const nlohmann::json control = ReadControl();
+				const std::string reason = control.is_object() ? JsonString(control, kStopReasonField) : std::string{};
+				return (reason.empty() ? std::string{} : reason + " ") + kTurnOnAgainGuidance;
 			}
 
 			void Record(std::string action, std::string status, std::string detail)
@@ -621,7 +643,7 @@ namespace uam::computer_use
 
 				const std::string initial_state = ControlState();
 				if (initial_state != "armed" && initial_state != "running")
-					return "Computer use is " + initial_state + " by the user.";
+					return BlockedMessage(initial_state);
 				// An unanswered card for this application is still open, so this call waits on it instead of asking twice.
 				std::string request_text;
 				(void)uam::io::TryReadTextFile(m_applicationRequestFile, request_text, kMaxControlBytes);
@@ -720,7 +742,7 @@ namespace uam::computer_use
 			{
 				const std::string control_state = ControlState();
 				if (control_state != "armed" && control_state != "running")
-					return "Computer use is " + control_state + " by the user. Enable Computer Use before selecting a target.";
+					return BlockedMessage(control_state);
 				std::string error;
 				nlohmann::json task;
 				if (const auto task_error = ReadTask(task)) return task_error;
@@ -799,7 +821,7 @@ namespace uam::computer_use
 					return *policy_error;
 				const std::string current_control_state = ControlState();
 				if (current_control_state != "armed" && current_control_state != "running")
-					return "Computer use is " + current_control_state + " by the user.";
+					return BlockedMessage(current_control_state);
 
 				nlohmann::json control = {
 				    {"state", "running"},
@@ -839,9 +861,11 @@ namespace uam::computer_use
 
 			std::string RevokeGrant(std::string reason)
 			{
+				// Later calls repeat this reason, so they do not claim that the user stopped Computer Use.
+				reason = uam::strings::SafeLine(reason, 400, true);
 				const bool persisted = uam::io::WriteTextFile(
-				    m_controlFile, nlohmann::json{{"state", "stopped"}}.dump() + "\n");
-				Record("grant", "revoked", uam::strings::SafeLine(reason, 240, true));
+				    m_controlFile, nlohmann::json{{"state", "stopped"}, {kStopReasonField, reason}}.dump() + "\n");
+				Record("grant", "revoked", reason);
 				m_targetKind = "window";
 				m_targetId = 0;
 				m_targetProcessId = 0;
@@ -850,7 +874,7 @@ namespace uam::computer_use
 				m_lastElementText.clear();
 				if (!persisted)
 					reason += " UAM could not persist the stopped state, but this controller released the target and will apply no further input.";
-				return reason + " The grant was revoked. Retry computer_observe with target naming the replacement application or window.";
+				return reason + " " + kTurnOnAgainGuidance;
 			}
 
 			std::string HandleCaptureFailure(const Capture& failed_capture)
@@ -902,7 +926,7 @@ namespace uam::computer_use
 					return ToolError("target must be a string naming the intended application or window.");
 				const std::string initial_control = ControlState();
 				if (initial_control == "paused")
-					return ToolError("Computer use is paused by the user.");
+					return ToolError(BlockedMessage(initial_control));
 				std::string target_query = JsonString(arguments, "target");
 				if (target_query.empty() && m_targetId != 0 && !m_lastCapture.ok)
 					target_query = m_targetKind + " " + std::to_string(m_targetId);
@@ -914,12 +938,12 @@ namespace uam::computer_use
 				if (m_targetId == 0 || (m_targetKind == "window" && m_targetProcessId == 0))
 				{
 					if (ControlState() == "stopped")
-						return ToolError("Computer use is stopped by the user. Enable Computer Use before selecting a target.");
+						return ToolError(BlockedMessage("stopped"));
 					return ToolError(TargetSelectionMessage());
 				}
 				const std::string control = ControlState();
 				if (control != "running")
-					return ToolError("Computer use is " + control + " by the user.");
+					return ToolError(BlockedMessage(control));
 				const std::vector<Target> targets = ListTargets();
 				const auto target = std::ranges::find_if(targets, [this](const Target& candidate) { return candidate.kind == m_targetKind && candidate.id == m_targetId && (m_targetKind == "screen" || candidate.process_id == m_targetProcessId); });
 				if (target == targets.end())
@@ -960,7 +984,7 @@ namespace uam::computer_use
 				{
 					capture.ok = false;
 					capture.png.clear();
-					capture.error = "The approved window closed or now belongs to another application. Call computer_observe with target naming the replacement window.";
+					capture.error = "The approved window closed or now belongs to another application.";
 				}
 				return capture;
 			}
@@ -1046,7 +1070,7 @@ namespace uam::computer_use
 				bool input_applied = false;
 				const std::string control = ControlState();
 				if (control != "running")
-					return ToolError("Computer use is " + control + " by the user.");
+					return ToolError(BlockedMessage(control));
 				if (!m_lastCapture.ok)
 					return ToolError("Observe the selected window before acting.");
 				if (!arguments.contains("frameId") || !arguments["frameId"].is_string())

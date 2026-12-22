@@ -1786,7 +1786,7 @@ if(UAM_BUILD_TESTS)
   endforeach()
   if(NOT WIN32)
     # Each compiles extracted Computer Use source with clang++/c++ in a few seconds.
-    foreach(computer_use_check capture_recovery global_permission scope)
+    foreach(computer_use_check capture_recovery companion global_permission scope)
       add_test(NAME uam_computer_use_${computer_use_check}_check
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/computer_use_${computer_use_check}_check.py")
       set_tests_properties(uam_computer_use_${computer_use_check}_check PROPERTIES

@@ -12,6 +12,8 @@ Naming an application in a message says what the task is about; it does not allo
 - **Deny** holds until the user's next message. The agent is told not to ask again before then, and automatic turns do not reset it.
 - **An application saved in [Computer Use settings](settings/computer-use.md)** is already allowed and does not ask, whether or not chats are restricted to the saved applications.
 
+When UAM itself ends control, because the window closed, its application is no longer allowed or a macOS permission is missing, the agent is told that reason, now and on every later try, and that the user must turn Computer Use on again. It is never told that the user stopped it. Turning Computer Use on again lets the agent choose a new window for the same message.
+
 An answer belongs to the application, not to a window title or a running process.
 
 UAM knows an application is part of the task only from messages sent in Chat. In CLI View the agent can use applications named in the last Computer Use message sent from Chat, and submitting new terminal input counts as the next message for a Deny. A message queued before Computer Use was turned on does not reset a Deny; the one after it does.

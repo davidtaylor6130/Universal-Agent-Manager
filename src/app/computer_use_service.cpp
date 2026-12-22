@@ -474,7 +474,10 @@ namespace uam
 		if (state == "stopped")
 			control = nlohmann::json{{"state", "stopped"}};
 		else
+		{
 			control["state"] = state;
+			control.erase(uam::computer_use::kStopReasonField);
+		}
 		if (path_error || !uam::io::WriteTextFile(directory / "control.json",
 		                      control.dump() + "\n"))
 		{

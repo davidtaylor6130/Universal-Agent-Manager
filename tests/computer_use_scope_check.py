@@ -159,6 +159,7 @@ private:
         if (test_state::while_waiting && !test_state::request.empty()) std::exchange(test_state::while_waiting, nullptr)();
         return JsonString(nlohmann::json::parse(test_state::control, nullptr, false), "state", "stopped");
     }
+    static std::string BlockedMessage(const std::string& state) { return "blocked: " + state; }
 
 SCOPE_METHOD
 POLICY_METHOD

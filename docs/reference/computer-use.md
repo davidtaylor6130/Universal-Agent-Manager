@@ -125,6 +125,9 @@ card. Saved application rules count as an Allow. Anything that writes the
 `stopped` state clears the answers: Stop, turning Computer Use off, the
 companion releasing a closed window, and the UAM startup reset. A new user
 message clears the denials.
+When the companion itself ends control it saves why as `reason` beside the
+`stopped` state, and repeats it on later calls instead of blaming the user. A
+stop written by UAM has no reason. Turning Computer Use on again removes it.
 Every later observation and action checks again that the window's application is
 allowed. Typed content stays redacted from local history.
 

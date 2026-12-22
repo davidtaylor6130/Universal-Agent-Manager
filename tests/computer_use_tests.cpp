@@ -753,6 +753,13 @@ UAM_TEST(ComputerUseControlStateAndRedactedHistoryAreBounded)
 	UAM_ASSERT_EQ(stopped_control.size(), static_cast<std::size_t>(1));
 	UAM_ASSERT_EQ(stopped_control.value("state", ""), std::string("stopped"));
 
+	// A reason the companion saved when it ended control belongs to that stop only.
+	UAM_ASSERT(uam::io::WriteTextFile(temp.root / "computer-use" / chat.id / "control.json",
+	    R"({"state":"stopped","reason":"The approved target closed or changed ownership."})" "\n"));
+	UAM_ASSERT(uam::ComputerUseService::SetControlState(app, chat.id, "armed", &error));
+	UAM_ASSERT_EQ(ReadFile(temp.root / "computer-use" / chat.id / "control.json"), std::string("{\"state\":\"armed\"}\n"));
+	UAM_ASSERT(uam::ComputerUseService::SetControlState(app, chat.id, "stopped", &error));
+
 	UAM_ASSERT(uam::io::WriteTextFile(temp.root / "computer-use" / chat.id / "history.jsonl",
 	    R"({"time":"now","action":"type","status":"completed","detail":"Typed text (content redacted)."})" "\n"));
 	UAM_ASSERT(uam::ComputerUseService::Poll(app));
