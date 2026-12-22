@@ -880,6 +880,7 @@ namespace uam
 		void BindQueuedAgentForLaunch(const AppState& app, const ChatSession& chat, AcpSessionState& session, const AcpQueuedUserPromptState& first)
 		{
 			session.active_uam_agent_command_limits = acp_detail::CapturedAgentCommandLimits(app, chat, first.uam_agent_id, first.uam_agent_definition_snapshot);
+			session.active_uam_agent_outside_reads = acp_detail::CapturedAgentOutsideReads(app, chat, first.uam_agent_id, first.uam_agent_definition_snapshot);
 			session.active_uam_agent_id = first.uam_agent_id;
 			session.active_uam_agent_definition_hash = first.uam_agent_definition_hash;
 			session.active_uam_agent_definition_snapshot = first.uam_agent_definition_snapshot;

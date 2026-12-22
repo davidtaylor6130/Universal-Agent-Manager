@@ -8,6 +8,9 @@ import './provider-settings.css'
 import { UnsavedChangesDialog } from './UnsavedChangesDialog'
 import { failureDetail, reportAppFailure, reportAppNotice } from '../../utils/appFailure'
 import { AGENT_SCOPE_LABEL, agentKey, listAgentDefinitions, type AgentDefinition } from './agentDefinitions'
+import { AgentPermissionFields } from './AgentPermissionFields'
+import { ChipAdd, ChipList, type ChipOption } from './ChipPicker'
+import { agentCommandListError, agentPermissionSummary, cleanCommandList } from '../../types/permissionRules'
 import type { AgentDefinitionScope } from '../../store/useAppStore'
 
 const AGENT_NAME = /^[a-z0-9][a-z0-9_-]*$/
@@ -15,43 +18,18 @@ const same = (left: unknown, right: unknown) => JSON.stringify(left) === JSON.st
 
 type Agent = AgentDefinition
 type InstructionEditor = { path: string; content: string; original: string; loading: boolean; readFailed: boolean; error: string }
-const blankAgent = (): Agent => ({ id: '', description: '', mode: 'primary', workspaceAccess: 'write', skills: [], delegates: [], instructions: '', builtIn: false, scope: 'global' })
+const blankAgent = (): Agent => ({ id: '', description: '', mode: 'primary', workspaceAccess: 'write', skills: [], delegates: [], instructions: '', builtIn: false, scope: 'global', allowCommands: [], denyCommands: [], outsideReads: '' })
 /** How long a just-imported agent's row stays highlighted. */
 const HIGHLIGHT_MS = 4000
 const field = 'uam-field w-full'
-type Option = { value: string; label: string; group?: string }
 const USED_AS = [
   { value: 'primary', label: 'Chat agent', detail: 'Pick it as the agent for a chat.' },
   { value: 'subagent', label: 'Helper', detail: 'Other agents can delegate work to it.' },
   { value: 'both', label: 'Both', detail: 'A chat agent that helpers can also use.' },
 ]
+/** The first-agent walkthrough asks for the same fields as the editor, one question at a time. */
+const GUIDE_STEPS = ['Name it', 'Choose what it may do', 'Say how it works'] as const
 const fileName = (path: string) => path.split(/[\\/]/).pop() || path
-
-/** Chosen items as removable chips. */
-function ChipList({ values, options, onChange, label, disabled }: { values: string[]; options: Option[]; onChange: (values: string[]) => void; label: string; disabled?: boolean }) {
-  const labelFor = (value: string) => options.find(option => option.value === value)?.label ?? `${value} (missing)`
-  return <div className="uam-central-chips">
-    {values.map(value => <span key={value} className="uam-central-chip">
-      {labelFor(value)}
-      <IconButton size="sm" icon={<X size={12} />} label={`Remove ${labelFor(value)} from ${label}`} disabled={disabled} onClick={() => onChange(values.filter(item => item !== value))} />
-    </span>)}
-  </div>
-}
-
-/** Organised "Add" picker for the items not chosen yet. */
-function ChipAdd({ label, values, options, onChange, disabled }: { label: string; values: string[]; options: Option[]; onChange: (values: string[]) => void; disabled?: boolean }) {
-  const remaining = options.filter(option => !values.includes(option.value))
-  return <MenuSelect
-    label={`Add ${label}`}
-    value=""
-    disabled={disabled || remaining.length === 0}
-    options={[
-      { value: '', label: remaining.length ? `Add ${label}…` : `No more ${label}s` },
-      ...remaining.map(option => ({ value: option.value, label: option.label, description: option.group })),
-    ]}
-    onChange={value => { if (value) onChange([...values, value]) }}
-  />
-}
 
 /** Shared instructions, default agent, default skills and agents, and the agent store. Installed natively at every provider launch, local and SSH. */
 export interface CentralProviderSettingsHandle { requestLeave(next: () => void): void }
@@ -68,7 +46,8 @@ export const CentralProviderSettings = forwardRef<CentralProviderSettingsHandle,
   const [agents, setAgents] = useState<Agent[]>([])
   const [agentsLoaded, setAgentsLoaded] = useState(false)
   const [agentErrors, setAgentErrors] = useState<string[]>([])
-  const [editing, setEditing] = useState<{ draft: Agent; isNew: boolean } | null>(null)
+  const [commandLimitsRunHere, setCommandLimitsRunHere] = useState(false)
+  const [editing, setEditing] = useState<{ draft: Agent; isNew: boolean; guideStep?: number } | null>(null)
   const [busy, setBusy] = useState(false)
   const [saving, setSaving] = useState<'defaults' | 'agent' | null>(null)
   const [pendingDelete, setPendingDelete] = useState<string | null>(null)
@@ -102,7 +81,7 @@ export const CentralProviderSettings = forwardRef<CentralProviderSettingsHandle,
     const request = ++agentsRequest.current
     const result = await listAgentDefinitions(activeSessionId)
     if (request !== agentsRequest.current) return
-    if (result.ok) { setAgents(result.agents); setAgentErrors(result.errors) }
+    if (result.ok) { setAgents(result.agents); setAgentErrors(result.errors); setCommandLimitsRunHere(result.commandLimitsRunHere) }
     else setAgentErrors([result.error])
     setAgentsLoaded(true)
   }, [activeSessionId])
@@ -140,15 +119,17 @@ export const CentralProviderSettings = forwardRef<CentralProviderSettingsHandle,
     catch { reportAppFailure(failedMessage, 'Your changes are kept. Try again.'); return false }
     finally { setBusy(false); setSaving(null) }
   }
-  const startEditing = (next: { draft: Agent; isNew: boolean } | null) => { editingOriginal.current = next ? { ...next.draft } : null; setAgentExitPrompt(false); setEditing(next) }
+  const startEditing = (next: { draft: Agent; isNew: boolean; guideStep?: number } | null) => { editingOriginal.current = next ? { ...next.draft } : null; setAgentExitPrompt(false); setEditing(next) }
   const draftId = editing ? editing.draft.id.trim().toLowerCase() : ''
   // New agents are saved for all workspaces; a workspace agent with the same name keeps overriding it in that workspace.
   const nameError = !editing?.isNew ? '' : !draftId ? 'Enter a name.' : !AGENT_NAME.test(draftId) ? 'Use lowercase letters, numbers, - or _.' : agents.some(agent => agent.scope === 'global' && agent.id === draftId) ? `An agent named ${draftId} already exists.` : ''
+  const commandError = editing ? agentCommandListError(editing.draft.allowCommands, true) || agentCommandListError(editing.draft.denyCommands, false) : ''
+  const agentBlocked = Boolean(nameError || commandError)
   const agentDirty = Boolean(editing && !same(editing.draft, editingOriginal.current))
   const saveAgent = async () => {
-    if (!editing || nameError) return false
+    if (!editing || agentBlocked) return false
     const { scope: _scope, ...fields } = editing.draft
-    const draft = { ...fields, id: draftId, description: editing.draft.description.trim() }
+    const draft = { ...fields, id: draftId, description: editing.draft.description.trim(), allowCommands: cleanCommandList(fields.allowCommands), denyCommands: cleanCommandList(fields.denyCommands), outsideReads: fields.outsideReads ?? '' }
     if (!await run(() => sendToCEF({ action: 'saveAgentDefinition', payload: draft }), `Agent ${draft.id} saved.`, 'agent')) return false
     startEditing(null); await loadAgents()
     return true
@@ -195,8 +176,8 @@ export const CentralProviderSettings = forwardRef<CentralProviderSettingsHandle,
     ? `${agent.id} (${AGENT_SCOPE_LABEL[agent.scope].toLowerCase()})`
     : agent.id
   const skillName = (entry: typeof skills[number]) => entry.commandName || entry.title
-  const skillOptions: Option[] = skills.map(entry => ({ value: skillName(entry), label: entry.title, group: entry.group || 'Ungrouped' }))
-  const agentOptions: Option[] = globalAgents.filter(agent => !agent.builtIn).map(agent => ({ value: agent.id, label: agent.id, group: agent.mode === 'subagent' ? 'Helpers' : 'Chat agents' }))
+  const skillOptions: ChipOption[] = skills.map(entry => ({ value: skillName(entry), label: entry.title, group: entry.group || 'Ungrouped' }))
+  const agentOptions: ChipOption[] = globalAgents.filter(agent => !agent.builtIn).map(agent => ({ value: agent.id, label: agent.id, group: agent.mode === 'subagent' ? 'Helpers' : 'Chat agents' }))
   const defaultAgentChoices = [
     ...primaryAgents.map(agent => ({ value: agent.id, label: agent.id, description: agent.description })),
     ...(primaryAgents.some(agent => agent.id === defaultAgentId) ? [] : [{ value: defaultAgentId, label: `${defaultAgentId} (not found)` }]),
@@ -260,7 +241,7 @@ export const CentralProviderSettings = forwardRef<CentralProviderSettingsHandle,
     busy={busy} error={instructionDirty && instructionEditor?.error ? instructionEditor.error : undefined}
     onStay={() => setPendingExit(null)}
     onDiscard={() => { undoDefaults(); setInstructionEditor(null); startEditing(null); const next = pendingExit.next; setPendingExit(null); next() }}
-    onSave={!nameError ? async () => {
+    onSave={!agentBlocked ? async () => {
       if (instructionDirty && !await saveInstructionFile()) return
       if (defaultsDirty && !await saveDefaults()) return
       if (agentDirty && !await saveAgent()) return
@@ -315,6 +296,8 @@ export const CentralProviderSettings = forwardRef<CentralProviderSettingsHandle,
     <SettingsSection title="Agent store"
       actions={<Button size="sm" leadingIcon={<Plus size={14} />} disabled={busy} onClick={() => startEditing({ draft: blankAgent(), isNew: true })}>Add agent</Button>}>
       <Reveal open={agentErrors.length > 0}>{agentErrors.map(error => <Notice key={error} tone="error" title="Some agents could not be read" dismissLabel="Dismiss">{error}</Notice>)}</Reveal>
+      <Reveal open={!agents.some(agent => !agent.builtIn)}><SettingRow title="Create your first agent" description="Three steps: name it, choose what it may do, say how it works."
+        control={<Button size="sm" disabled={busy} onClick={() => startEditing({ draft: blankAgent(), isNew: true, guideStep: 0 })}>Start</Button>} /></Reveal>
       <Reveal open={agents.length === 0}><p className="uam-prov-sub">No agents yet. Add one to give every provider a helper.</p></Reveal>
       {agents.map(agent => {
         const key = agentKey(agent)
@@ -323,6 +306,7 @@ export const CentralProviderSettings = forwardRef<CentralProviderSettingsHandle,
         const readOnly = agent.builtIn || agent.scope === 'workspace'
         const usedAs = USED_AS.find(option => option.value === agent.mode)
         const name = agentAccessibleName(agent)
+        const permissions = agent.builtIn ? '' : agentPermissionSummary(agent)
         return <Reveal key={key} open={!removingKeys.has(`agent:${key}`)}>
           <div className="uam-central-agent" data-highlighted={highlightedKey === key || undefined}
             ref={element => { if (element) agentRows.current.set(key, element); else agentRows.current.delete(key) }}>
@@ -331,6 +315,7 @@ export const CentralProviderSettings = forwardRef<CentralProviderSettingsHandle,
                 <span className="truncate">{agent.id}</span>
                 {!agent.builtIn && <Badge>{AGENT_SCOPE_LABEL[agent.scope]}</Badge>}
                 {delegateOnly && <Badge>Delegate-only</Badge>}
+                {permissions && <Badge>{permissions}</Badge>}
               </span>}
               description={[delegateOnly ? undefined : usedAs?.label, agent.builtIn ? 'Built in · read only' : agent.description || 'No description yet'].filter(Boolean).join(' · ')}
               control={<>
@@ -344,14 +329,21 @@ export const CentralProviderSettings = forwardRef<CentralProviderSettingsHandle,
 
     <Presence open={editing !== null}>
       {editing && (() => {
-          const { draft, isNew } = editing
+          const { draft, isNew, guideStep } = editing
+          const guided = guideStep !== undefined
+          const lastStep = !guided || guideStep === GUIDE_STEPS.length - 1
+          const goToStep = (step: number) => setEditing(current => current && { ...current, guideStep: step })
+          // A step opens the next one only when its own answers are ready.
+          const stepReady = guideStep === 0 ? !nameError && Boolean(draft.description.trim()) : guideStep === 1 ? !commandError : Boolean(draft.instructions.trim())
           // Built-in and workspace agents open read-only: saving here would write an agent for all workspaces instead.
           const builtIn = draft.builtIn || draft.scope === 'workspace'
           const set = (change: Partial<Agent>) => setEditing(current => current && { ...current, draft: { ...current.draft, ...change } })
           return <Dialog size="lg" zIndex={60} busy={busy} label={isNew ? 'New agent' : `${builtIn ? 'View' : 'Edit'} ${agentAccessibleName(draft)}`}
             title={isNew ? 'New agent' : builtIn ? draft.id : `Edit ${draft.id}`} closeLabel="Close agent editor" onClose={closeEditor}
             description={!builtIn || draft.scope === 'workspace' ? <>
-              {!builtIn && <p className="uam-prov-sub">Changes apply to new chats.</p>}
+              {guided
+                ? <p className="uam-prov-sub" role="status">{`Step ${guideStep + 1} of ${GUIDE_STEPS.length}: ${GUIDE_STEPS[guideStep]}`}</p>
+                : !builtIn && <p className="uam-prov-sub">Changes apply to new chats.</p>}
               {draft.scope === 'workspace' && <p className="uam-prov-sub">Saved in this workspace. Edit its file in the workspace's .uam/agents folder.</p>}
             </> : undefined}
             actions={<>
@@ -362,36 +354,40 @@ export const CentralProviderSettings = forwardRef<CentralProviderSettingsHandle,
                 <p className="mr-auto text-sm" role="status">Save agent changes? Your changes have not been saved.</p>
                 <Button size="sm" onClick={() => setAgentExitPrompt(false)}>Keep editing</Button>
                 <Button size="sm" variant="secondary" onClick={() => startEditing(null)}>Discard</Button>
-                <SaveButton saving={saving === 'agent'} loading={busy} disabled={busy || Boolean(nameError)} onClick={() => void saveAgent()}>Save agent</SaveButton>
+                <SaveButton saving={saving === 'agent'} loading={busy} disabled={busy || agentBlocked} onClick={() => void saveAgent()}>Save agent</SaveButton>
               </Reveal>
               <Reveal open={!builtIn && !agentExitPrompt} className="flex items-center justify-end gap-2">
                 <Button size="sm" disabled={busy} onClick={closeEditor}>Cancel</Button>
-                <SaveButton saving={saving === 'agent'} loading={busy} disabled={busy || !agentDirty || Boolean(nameError)} onClick={() => void saveAgent()}>Save agent</SaveButton>
+                {guided && guideStep > 0 && <Button size="sm" disabled={busy} onClick={() => goToStep(guideStep - 1)}>Back</Button>}
+                {lastStep
+                  ? <SaveButton saving={saving === 'agent'} loading={busy} disabled={busy || !agentDirty || agentBlocked || (guided && !stepReady)} onClick={() => void saveAgent()}>Save agent</SaveButton>
+                  : <Button size="sm" variant="primary" disabled={busy || !stepReady} onClick={() => goToStep(guideStep! + 1)}>Next</Button>}
               </Reveal>
             </>}>
-              <SettingsField label="Name" hint="Lowercase letters, numbers, - or _. Cannot be changed after saving.">
-                <input className={field} aria-label="Agent name" value={draft.id} placeholder="reviewer" disabled={busy || builtIn || !isNew} onChange={event => set({ id: event.currentTarget.value })} />
-              </SettingsField>
-              <SettingsField label="Description">
-                <input className={field} aria-label="Agent description" value={draft.description} placeholder="Reviews diffs for bugs" disabled={busy || builtIn} onChange={event => set({ description: event.currentTarget.value })} />
-              </SettingsField>
-              <div className="grid gap-3 sm:grid-cols-2">
+              {(!guided || guideStep === 0) && <>
+                <SettingsField label="Name" hint="Lowercase letters, numbers, - or _. Cannot be changed after saving.">
+                  <input className={field} aria-label="Agent name" value={draft.id} placeholder="reviewer" disabled={busy || builtIn || !isNew} onChange={event => set({ id: event.currentTarget.value })} />
+                </SettingsField>
+                <SettingsField label="Description">
+                  <input className={field} aria-label="Agent description" value={draft.description} placeholder="Reviews diffs for bugs" disabled={busy || builtIn} onChange={event => set({ description: event.currentTarget.value })} />
+                </SettingsField>
                 <SettingsField label="Used as">
                   <MenuSelect label="Used as" value={draft.mode} disabled={busy || builtIn} options={USED_AS.map(option => ({ value: option.value, label: option.label, description: option.detail }))} onChange={mode => set({ mode })} />
                 </SettingsField>
-                <SettingsField label="Workspace access">
-                  <MenuSelect label="Workspace access" value={draft.workspaceAccess} disabled={busy || builtIn} options={[{ value: 'write', label: 'Read and write', disabled: draft.maxWorkspaceAccess === 'read', description: draft.maxWorkspaceAccess === 'read' ? 'Imported from a read-only source.' : undefined }, { value: 'read', label: 'Read only' }]} onChange={workspaceAccess => set({ workspaceAccess })} />
+              </>}
+              {(!guided || guideStep === 1) && <AgentPermissionFields draft={draft} disabled={busy || builtIn} runHere={commandLimitsRunHere} onChange={set} />}
+              {(!guided || guideStep === 2) && <>
+                <SettingsField label="Skills for this agent">
+                  <div className="grid gap-2">
+                    <Reveal open={draft.skills.length > 0}><ChipList label="this agent" values={draft.skills} options={skillOptions} onChange={skills => set({ skills })} disabled={busy || builtIn} /></Reveal>
+                    <ChipAdd label="skill" values={draft.skills} options={skillOptions} onChange={skills => set({ skills })} disabled={busy || builtIn} />
+                  </div>
                 </SettingsField>
-              </div>
-              <SettingsField label="Skills for this agent">
-                <div className="grid gap-2">
-                  <Reveal open={draft.skills.length > 0}><ChipList label="this agent" values={draft.skills} options={skillOptions} onChange={skills => set({ skills })} disabled={busy || builtIn} /></Reveal>
-                  <ChipAdd label="skill" values={draft.skills} options={skillOptions} onChange={skills => set({ skills })} disabled={busy || builtIn} />
-                </div>
-              </SettingsField>
-              <SettingsField label="Instructions">
-                <textarea className={field} rows={10} style={{ minHeight: 160, height: "auto", resize: "vertical", fontFamily: "var(--font-mono)", fontSize: "var(--fs-sm)" }} value={draft.instructions} disabled={busy || builtIn} onChange={event => set({ instructions: event.currentTarget.value })} />
-              </SettingsField>
+                <SettingsField label="Instructions">
+                  <textarea aria-label="Instructions" className={field} rows={10} style={{ minHeight: 160, height: "auto", resize: "vertical", fontFamily: "var(--font-mono)", fontSize: "var(--fs-sm)" }} value={draft.instructions} disabled={busy || builtIn} onChange={event => set({ instructions: event.currentTarget.value })} />
+                </SettingsField>
+                {guided && <p className="uam-prov-sub">Save it, then choose it as the agent in a new chat.</p>}
+              </>}
           </Dialog>
         })()}
     </Presence>

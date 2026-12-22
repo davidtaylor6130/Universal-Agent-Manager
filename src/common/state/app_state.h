@@ -469,6 +469,8 @@ namespace uam
 		// Captured from the chat when the request arrives: where admitted reads and automatic edits may reach.
 		command_safety::ReadScope read_scope;
 		bool content_search = false; // The tool looks for text in files, so its pattern is not a place.
+		// A read beyond the workspace that Settings or the agent lets AI Review judge; no rule may approve it.
+		bool outside_read_review = false;
 		// Transient: an ask rule (or an unresolvable program name) keeps this request for the user, so neither
 		// automatic approval nor AI review may answer it.
 		bool command_rule_hold = false;
@@ -927,6 +929,8 @@ namespace uam
 		/// Runtime-only: the bound agent's own command limits plus those its callers passed down; checked before any
 		/// rule, review or automatic approval. An unreadable captured definition is one layer refusing every command.
 		std::vector<uam::agent_command_limits::Limits> active_uam_agent_command_limits;
+		/// Runtime-only: whether AI Review may judge reads outside the workspace: "review", "ask", or empty for the setting.
+		std::string active_uam_agent_outside_reads;
 		/// Runtime-only: the running process was launched without provider settings that run commands unasked.
 		bool launch_command_ceiling = false;
 		std::filesystem::path active_uam_agent_adapter_directory;

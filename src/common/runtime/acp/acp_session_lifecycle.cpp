@@ -345,6 +345,23 @@ std::vector<agent_command_limits::Limits> CapturedAgentCommandLimits(const AppSt
 	return layers;
 }
 
+std::string CapturedAgentOutsideReads(const AppState& app, const ChatSession& chat, const std::string& agent_id, const std::string& snapshot)
+{
+	const std::string own = AgentDefinitionService::CapturedOutsideReads(agent_id, snapshot);
+	if (own == "ask" || chat.agent_run_id.empty()) return own;
+	auto run = std::ranges::find(app.agent_runs, chat.agent_run_id, &AgentRun::id);
+	if (run == app.agent_runs.end()) return "ask";
+	const AcpSessionState* root = FindAcpSessionForChat(app, run->root_chat_id);
+	if (root == nullptr || root->active_uam_agent_outside_reads == "ask") return "ask"; // An unknown caller keeps them for the user.
+	for (std::size_t depth = 0; !run->parent_run_id.empty(); ++depth)
+	{
+		run = std::ranges::find(app.agent_runs, run->parent_run_id, &AgentRun::id);
+		if (run == app.agent_runs.end() || depth > agent_command_limits::kMaxLayers ||
+		    AgentDefinitionService::CapturedOutsideReads(run->agent_id, run->definition_snapshot) == "ask") return "ask";
+	}
+	return own;
+}
+
 bool RestoreRemoteLaunchAgentPolicy(const AppState& app, AcpSessionState& session, const ChatSession& chat)
 {
 	if (!chat.remote_process_exists)
@@ -356,9 +373,11 @@ bool RestoreRemoteLaunchAgentPolicy(const AppState& app, AcpSessionState& sessio
 		if (run == app.agent_runs.end() || run->transcript_chat_id != chat.id)
 		{
 			session.active_uam_agent_command_limits = {agent_command_limits::Limits{.deny = {"**"}}};
+			session.active_uam_agent_outside_reads = "ask";
 			return false;
 		}
 		session.active_uam_agent_command_limits = CapturedAgentCommandLimits(app, chat, run->agent_id, run->definition_snapshot);
+		session.active_uam_agent_outside_reads = CapturedAgentOutsideReads(app, chat, run->agent_id, run->definition_snapshot);
 		return true;
 	}
 	if (!chat.remote_launch_agent_policy)
@@ -389,6 +408,7 @@ bool RestoreRemoteLaunchAgentPolicy(const AppState& app, AcpSessionState& sessio
 	session.active_uam_agent_skills = std::move(definition.skills);
 	session.active_uam_agent_delegates = std::move(definition.delegates);
 	session.active_uam_agent_command_limits = CapturedAgentCommandLimits(app, chat, policy.agent_id, policy.definition_snapshot);
+	session.active_uam_agent_outside_reads = CapturedAgentOutsideReads(app, chat, policy.agent_id, policy.definition_snapshot);
 	session.remote_control_agent_policy_unknown = false;
 	return true;
 }

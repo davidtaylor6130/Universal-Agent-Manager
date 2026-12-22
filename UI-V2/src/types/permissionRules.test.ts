@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { permissionRuleError, sanitizePermissionCommandRules } from './permissionRules'
+import { AGENT_PERMISSION_PRESETS, agentCommandListError, agentPermissionSummary, permissionRuleError, sanitizePermissionCommandRules } from './permissionRules'
 
 describe('permission rules', () => {
   it('drops malformed, duplicate and multi-line rules instead of repairing them', () => {
@@ -35,5 +35,21 @@ describe('permission rules', () => {
     expect(permissionRuleError({ action: 'deny', tool: 'command', pattern: 'rm', workspace: '~/project' })).not.toBe('')
     expect(permissionRuleError({ action: 'deny', tool: 'command', pattern: 'rm', workspace: '/work/project' })).toBe('')
     expect(permissionRuleError({ action: 'deny', tool: 'command', pattern: 'rm', workspace: 'C:\\work' })).toBe('')
+  })
+
+  it('accepts only whole known command groups', () => {
+    for (const action of ['allow', 'deny'] as const) expect(permissionRuleError({ action, tool: 'command', pattern: '@svn-write' })).toBe('')
+    for (const pattern of ['@git', '@git-write push']) expect(permissionRuleError({ action: 'deny', tool: 'command', pattern })).toContain('Unknown command group.')
+  })
+
+  it('names an agent by its ready-made permissions and keeps those lists valid', () => {
+    for (const preset of AGENT_PERMISSION_PRESETS) {
+      expect(agentPermissionSummary(preset as never)).toBe(preset.value === 'open' ? '' : preset.label)
+      expect(agentCommandListError(preset.allowCommands, true) + agentCommandListError(preset.denyCommands, false)).toBe('')
+    }
+    expect(agentPermissionSummary({ workspaceAccess: 'write', allowCommands: ['@git-write', '@git-read'] })).toBe('Git read and write')
+    expect(agentPermissionSummary({ workspaceAccess: 'write', denyCommands: ['rm'] })).toBe('Custom command limits')
+    expect(agentCommandListError(['rm', ' rm '], false)).toBe('rm is listed twice.')
+    expect(agentCommandListError(Array.from({ length: 33 }, (_, index) => `tool${index}`), false)).toBe('List at most 32 commands.')
   })
 })

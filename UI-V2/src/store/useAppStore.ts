@@ -159,6 +159,7 @@ function deserializeState(
     steerActiveTurnOnSend: boolean
     permissionCommandRules: PermissionCommandRule[]
     permissionAiReviewEnabled: boolean
+    permissionAiReviewOutsideReads: boolean
     gitEnabled?: boolean
     svnEnabled?: boolean
     updateChecksEnabled: boolean
@@ -364,6 +365,7 @@ function deserializeState(
     steerActiveTurnOnSend: cpp.settings.steerActiveTurnOnSend ?? false,
     permissionCommandRules: cpp.settings.permissionCommandRules ?? [],
     permissionAiReviewEnabled: cpp.settings.permissionAiReviewEnabled ?? true,
+    permissionAiReviewOutsideReads: cpp.settings.permissionAiReviewOutsideReads ?? false,
     gitEnabled: typeof cpp.settings.gitEnabled === 'boolean' ? cpp.settings.gitEnabled : true,
     svnEnabled: typeof cpp.settings.svnEnabled === 'boolean' ? cpp.settings.svnEnabled : true,
     updateChecksEnabled: cpp.settings.updateChecksEnabled,
@@ -631,6 +633,7 @@ function applyStatePatch(patch: CppStatePatch, current: AppState): Partial<AppSt
     steerActiveTurnOnSend: patch.settings?.steerActiveTurnOnSend ?? current.steerActiveTurnOnSend,
     permissionCommandRules: patch.settings?.permissionCommandRules ?? current.permissionCommandRules,
     permissionAiReviewEnabled: patch.settings?.permissionAiReviewEnabled ?? current.permissionAiReviewEnabled,
+    permissionAiReviewOutsideReads: patch.settings?.permissionAiReviewOutsideReads ?? current.permissionAiReviewOutsideReads,
     gitEnabled: typeof patch.settings?.gitEnabled === 'boolean' ? patch.settings.gitEnabled : current.gitEnabled,
     svnEnabled: typeof patch.settings?.svnEnabled === 'boolean' ? patch.settings.svnEnabled : current.svnEnabled,
     updateChecksEnabled: patch.settings?.updateChecksEnabled ?? current.updateChecksEnabled,
@@ -925,6 +928,7 @@ export const useAppStore = create<AppState>((set, get) => {
           steerActiveTurnOnSend: current.steerActiveTurnOnSend,
           permissionCommandRules: current.permissionCommandRules,
           permissionAiReviewEnabled: current.permissionAiReviewEnabled,
+          permissionAiReviewOutsideReads: current.permissionAiReviewOutsideReads,
         gitEnabled: current.gitEnabled,
         svnEnabled: current.svnEnabled,
           updateChecksEnabled: current.updateChecksEnabled,
@@ -1527,6 +1531,7 @@ export const useAppStore = create<AppState>((set, get) => {
       steerActiveTurnOnSend: current.steerActiveTurnOnSend,
       permissionCommandRules: current.permissionCommandRules,
       permissionAiReviewEnabled: current.permissionAiReviewEnabled,
+      permissionAiReviewOutsideReads: current.permissionAiReviewOutsideReads,
       gitEnabled: current.gitEnabled,
       svnEnabled: current.svnEnabled,
       updateChecksEnabled: current.updateChecksEnabled,

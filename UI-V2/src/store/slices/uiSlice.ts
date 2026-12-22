@@ -153,6 +153,7 @@ export function createUiSlice(set: ZustandSet, get: ZustandGet, inCef: boolean) 
     steerActiveTurnOnSend: false,
     permissionCommandRules: [],
     permissionAiReviewEnabled: true,
+    permissionAiReviewOutsideReads: false,
     nativeImportExcludedTitlePrefixes: [] as string[],
     nativeImportExcludedDirectories: [] as string[],
     nativeImportStartupMaxAgeDays: DEFAULT_NATIVE_IMPORT_STARTUP_MAX_AGE_DAYS,
@@ -363,22 +364,25 @@ export function createUiSlice(set: ZustandSet, get: ZustandGet, inCef: boolean) 
       return response.ok
     },
 
-    setPermissionCommandRules: async (patch: { rules?: PermissionCommandRule[]; aiReviewEnabled?: boolean }) => {
+    setPermissionCommandRules: async (patch: { rules?: PermissionCommandRule[]; aiReviewEnabled?: boolean; aiReviewOutsideReads?: boolean }) => {
       if (!isCefContext()) {
         set({
           ...(patch.rules ? { permissionCommandRules: patch.rules } : {}),
           ...(patch.aiReviewEnabled !== undefined ? { permissionAiReviewEnabled: patch.aiReviewEnabled } : {}),
+          ...(patch.aiReviewOutsideReads !== undefined ? { permissionAiReviewOutsideReads: patch.aiReviewOutsideReads } : {}),
         })
         return { ok: true }
       }
       const payload: Record<string, unknown> = {}
       if (patch.rules) payload.rules = patch.rules
       if (patch.aiReviewEnabled !== undefined) payload.aiReviewEnabled = patch.aiReviewEnabled
+      if (patch.aiReviewOutsideReads !== undefined) payload.aiReviewOutsideReads = patch.aiReviewOutsideReads
       const response = await sendToCEF({ action: 'setPermissionCommandRules', payload, requestId: createRequestId('setPermissionCommandRules') })
       if (!response.ok) return { ok: false, error: response.error ?? 'Could not save the permission rules.' }
       set({
         ...(patch.rules ? { permissionCommandRules: patch.rules } : {}),
         ...(patch.aiReviewEnabled !== undefined ? { permissionAiReviewEnabled: patch.aiReviewEnabled } : {}),
+        ...(patch.aiReviewOutsideReads !== undefined ? { permissionAiReviewOutsideReads: patch.aiReviewOutsideReads } : {}),
       })
       return { ok: true }
     },

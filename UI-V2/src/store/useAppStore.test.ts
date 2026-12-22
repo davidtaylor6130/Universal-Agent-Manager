@@ -7229,7 +7229,7 @@ describe('useAppStore Gemini CLI slice', () => {
       requests.push(JSON.parse(request))
       onSuccess(JSON.stringify({ agents: [
         { id: 'build', description: 'Build', builtIn: true, mode: 'primary' },
-        { id: 'reviewer', description: 'Review', builtIn: false, mode: 'both' },
+        { id: 'reviewer', description: 'Review', builtIn: false, mode: 'both', workspaceAccess: 'write', allowCommands: ['@git-read'], denyCommands: [] },
         { id: 'helper', description: 'Help', builtIn: false, mode: 'subagent' },
       ] }))
     }
@@ -7238,7 +7238,7 @@ describe('useAppStore Gemini CLI slice', () => {
     expect(requests[0]).toMatchObject({ action: 'listUamAgents', payload: { chatId: 'chat-1', includeDelegateOnly: true } })
     expect(useAppStore.getState().uamAgentsBySessionId['chat-1']).toEqual([
       { id: 'build', description: 'Build', builtIn: true },
-      { id: 'reviewer', description: 'Review', builtIn: false },
+      { id: 'reviewer', description: 'Review', builtIn: false, permissions: 'Git read only' },
       { id: 'helper', description: 'Help', builtIn: false, delegateOnly: true },
     ])
   })

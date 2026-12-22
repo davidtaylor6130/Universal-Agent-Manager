@@ -315,9 +315,9 @@ it("lists the open chat's workspace agents beside global ones with scope and Del
   expect(send).toHaveBeenCalledWith({ action: 'listAgentDefinitions', payload: { chatId: 'chat-1' } })
   const badges = (id: string) => [...rowFor(id)!.querySelectorAll('.uam-badge')].map(badge => badge.textContent)
   expect(badges('build')).toEqual([])
-  expect(badges('shared')).toEqual(['All workspaces'])
-  expect(badges('helper')).toEqual(['All workspaces', 'Delegate-only'])
-  expect(badges('local-reviewer')).toEqual(['This workspace'])
+  expect(badges('shared')).toEqual(['All workspaces', 'Read only'])
+  expect(badges('helper')).toEqual(['All workspaces', 'Delegate-only', 'Read only'])
+  expect(badges('local-reviewer')).toEqual(['This workspace', 'Read only'])
   // Workspace agents live in that workspace's files: viewable here, never saved or deleted as global agents.
   expect(host.querySelector('[aria-label="View local-reviewer"]')).toBeTruthy()
   expect(host.querySelector('[aria-label="Delete agent local-reviewer"]')).toBeNull()
@@ -372,4 +372,73 @@ it('names the scope in the actions of a global and a workspace agent that share 
   await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Close agent editor"]')!.click())
   await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Delete agent reviewer (all workspaces)"]')!.click())
   expect(document.body.textContent).toContain('Delete reviewer (all workspaces)?')
+})
+
+const typeInto = (selector: string, value: string) => act(() => {
+  const element = document.querySelector<HTMLInputElement | HTMLTextAreaElement>(selector)!
+  Object.getOwnPropertyDescriptor(Object.getPrototypeOf(element), 'value')!.set!.call(element, value)
+  element.dispatchEvent(new Event('input', { bubbles: true }))
+})
+const pick = async (menu: string, option: string) => {
+  await act(async () => document.querySelector<HTMLButtonElement>(`button[aria-label="${menu}"]`)!.click())
+  const item = [...document.querySelectorAll<HTMLButtonElement>('[role="option"]')].find(candidate => candidate.textContent?.includes(option))!
+  await act(async () => item.click())
+}
+const savedAgent = () => vi.mocked(bridge.sendToCEF).mock.calls.map(([request]) => request).find(request => request.action === 'saveAgentDefinition')?.payload
+const customAgent = { id: 'helper', description: 'Helps', mode: 'primary', workspaceAccess: 'write', skills: [], delegates: [], instructions: 'Help.', builtIn: false, allowCommands: ['@git-read', 'npm test'], denyCommands: ['git push'], outsideReads: 'ask' }
+
+it('fills an agent from a ready-made choice and keeps its limits visible and editable', async () => {
+  vi.mocked(bridge.sendToCEF).mockResolvedValue({ ok: true, data: { agents: [customAgent], errors: [], commandLimitsRunHere: true } })
+  await act(async () => root.render(<CentralProviderSettings ref={handle} />))
+  expect(host.textContent).toContain('Custom command limits')
+  await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Edit helper"]')!.click())
+  expect(document.querySelector('[aria-label="Permissions"]')?.textContent).toContain('Custom')
+  expect(document.querySelector('.uam-central-chip')?.textContent).toContain('Git read commands')
+  expect(document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Allowed commands"]')!.value).toBe('npm test')
+  expect(document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Denied commands"]')!.value).toBe('git push')
+  expect(document.body.textContent).toContain('Starts only in a local Copilot CLI 1.0.112 chat, where every command asks you first.')
+
+  await pick('Permissions', 'SVN read and write')
+  typeInto('textarea[aria-label="Denied commands"]', ' svn delete \n\n')
+  await pick('Reads outside the workspace', 'AI Review may approve')
+  await click('Save agent')
+  expect(savedAgent()).toMatchObject({ id: 'helper', workspaceAccess: 'write', allowCommands: ['@svn-read', '@svn-write'], denyCommands: ['svn delete'], outsideReads: 'review' })
+})
+
+it('says when limits cannot run and blocks a command list the app would refuse', async () => {
+  vi.mocked(bridge.sendToCEF).mockResolvedValue({ ok: true, data: { agents: [customAgent], errors: [], commandLimitsRunHere: false } })
+  await act(async () => root.render(<CentralProviderSettings ref={handle} />))
+  await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Edit helper"]')!.click())
+  expect(document.body.textContent).toContain('This agent cannot start with this setup.')
+  await pick('Workspace access', 'Read only')
+  expect(document.body.textContent).toContain('command limits need Read and write access')
+  const save = () => [...document.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === 'Save agent')!
+  typeInto('textarea[aria-label="Allowed commands"]', '* status')
+  expect(document.body.textContent).toContain('* status: An allow pattern must start with a program name.')
+  expect(save().disabled).toBe(true)
+  await pick('Permissions', 'Read only')
+  expect(document.body.textContent).not.toContain('This agent cannot start')
+  expect(save().disabled).toBe(false)
+})
+
+it('walks through a first agent one question at a time', async () => {
+  await act(async () => root.render(<CentralProviderSettings ref={handle} />))
+  await click('Start')
+  const next = () => [...document.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === 'Next')!
+  expect(document.body.textContent).toContain('Step 1 of 3: Name it')
+  expect(next().disabled).toBe(true)
+  typeInto('[aria-label="Agent name"]', 'reader')
+  typeInto('[aria-label="Agent description"]', 'Reads the code')
+  await click('Next')
+  expect(document.querySelector('[aria-label="Agent name"]')).toBeNull()
+  await pick('Permissions', 'Read only')
+  await click('Next')
+  await click('Back')
+  expect(document.querySelector('[aria-label="Permissions"]')?.textContent).toContain('Read only')
+  await click('Next')
+  const save = [...document.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === 'Save agent')!
+  expect(save.disabled).toBe(true)
+  typeInto('textarea[aria-label="Instructions"]', 'Explain what the code does.')
+  await click('Save agent')
+  expect(savedAgent()).toMatchObject({ id: 'reader', description: 'Reads the code', workspaceAccess: 'read', allowCommands: [], denyCommands: [], outsideReads: '', instructions: 'Explain what the code does.' })
 })

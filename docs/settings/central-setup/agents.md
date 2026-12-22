@@ -4,13 +4,41 @@ An agent is a reusable definition of role, instructions, allowed skills and exec
 
 [Provider agent selection](../../providers/agent-selection.md) · [Subagent history](../../providers/agent-history.md) · [Side chats](../../providers/side-chats.md).
 
-Built-in definitions are read-only; custom definitions can be created, edited or explicitly deleted with their supported role, workspace access and skill attachments. An agent file can also carry [command limits](#command-limits). Favourites and the configured cycling shortcut select Build, Plan and eligible custom agents without weakening imported restrictions. [Central Setup](central-setup.md) owns shared default agents/skills; a saved definition does not retroactively replace setup captured by a running session.
+Built-in definitions are read-only; custom definitions can be created, edited or explicitly deleted with their supported role, workspace access and skill attachments. Each agent's [permissions](#agent-permissions) say what it may do, including [command limits](#command-limits). Favourites and the configured cycling shortcut select Build, Plan and eligible custom agents without weakening imported restrictions. [Central Setup](central-setup.md) owns shared default agents/skills; a saved definition does not retroactively replace setup captured by a running session.
+
+## Create your first agent
+
+1. Open Settings › Central Setup and find the agent store. Until an agent of your own exists it offers **Create your first agent**; choose **Start**. **Add agent** opens the same questions on one page.
+2. Name it, for example `reader`, and describe it in one line, such as “Explains the code”. The name cannot be changed later.
+3. Choose what it may do. **Read only** suits an agent that only answers questions. The Git and SVN choices limit which commands it runs; a note says whether an agent with command limits can start on this computer.
+4. Say how it works in the instructions, for example “Explain how the code works and name the files you used.” Skills are optional.
+5. Save it, then choose it in the Agent menu of a new chat. The menu shows its limits before you pick it.
+
+## Agent permissions
+
+The agent editor offers ready-made permissions, then shows the same limits spelled out so they can be changed. Anything that matches no ready-made choice shows as Custom.
+
+| Choice | What the agent may do |
+| --- | --- |
+| No limits of its own | Follows the chat's permission level. |
+| Read only | Reads and searches; it never changes files. Read-only access, with no command limits. |
+| Git read only | Runs only [Git read commands](../../providers/permissions/rules.md#command-groups). |
+| Git read and write | Runs only Git commands. |
+| SVN read only | Runs only SVN read commands. |
+| SVN read and write | Runs only SVN commands. |
+| No commands | Runs no shell command. |
+
+The Git, SVN and No commands choices limit shell commands, not file edits: edits still follow the chat's permission level. They keep Read and write access because no provider can yet hold read-only access and command limits together, and the editor says so when both are chosen.
+
+**Allowed commands** and **Denied commands** hold whole command groups as removable chips and any other [command pattern](../../providers/permissions/rules.md#allow-rules-and-matching) as one line of text. A list UAM would refuse shows its reason and blocks saving. **Reads outside the workspace** follows the [Permission rules](../permission-rules.md) switch, or lets [AI Review](../../providers/permissions/ai-review.md#reads-outside-the-workspace) judge them, or always asks, for this agent only; an agent file stores the choice as `outsideReads: review` or `outsideReads: ask`. A delegated run asks when any agent above it is set to ask.
+
+The agent store, the read-only view of a workspace agent and the desktop agent pickers show the limits by name. Changes apply to new chats.
 
 ## Command limits
 
-**David's standard, 2026-12-01.** A custom agent file's limits are a ceiling in every permission level, YOLO included: YOLO only removes approval checks and permission rules, it never lets an agent exceed its own file. Below YOLO, [permission rules](../../providers/permissions/rules.md) can still refuse or hold an allowed command. In the supported Copilot route, an allowed shell command always needs one-time approval from the user. Besides workspace access, an agent file can limit the shell commands its agent may run with `allowCommands` and `denyCommands`, one-line JSON lists of up to 32 patterns in the [permission rule pattern syntax](../../providers/permissions/rules.md). A command a deny pattern matches, or might match once the shell expands it, is refused; with an allow list, only one plain command that an allow pattern definitely matches can run, so chained, piped, redirected or expanded commands are refused; a command UAM cannot read or resolve is refused whenever any limit exists; and `denyCommands: ["**"]` refuses every command. A refused command is answered with a one-time denial before rules, AI review or automatic approval, and no manual answer can approve it. Commands within the limits can be approved once per request. Delegated children inherit their callers' limits on top of their own. Only routes where every shell command reaches UAM as a permission request can run a limited agent; others, including CLI View, refuse to start it with one sentence naming why ([provider routes](../../providers/permissions/permissions.md#agent-command-limits)). Computer Use is not available to a limited agent. Settings edits keep the limits a file already has; they are changed in the file itself.
+**David's standard, 2026-12-01.** A custom agent file's limits are a ceiling in every permission level, YOLO included: YOLO only removes approval checks and permission rules, it never lets an agent exceed its own file. Below YOLO, [permission rules](../../providers/permissions/rules.md) can still refuse or hold an allowed command. In the supported Copilot route, an allowed shell command always needs one-time approval from the user. Besides workspace access, an agent file can limit the shell commands its agent may run with `allowCommands` and `denyCommands`, one-line JSON lists of up to 32 patterns in the [permission rule pattern syntax](../../providers/permissions/rules.md). A command a deny pattern matches, or might match once the shell expands it, is refused; with an allow list, only one plain command that an allow pattern definitely matches can run, so chained, piped, redirected or expanded commands are refused; a command UAM cannot read or resolve is refused whenever any limit exists; and `denyCommands: ["**"]` refuses every command. A refused command is answered with a one-time denial before rules, AI review or automatic approval, and no manual answer can approve it. Commands within the limits can be approved once per request. Delegated children inherit their callers' limits on top of their own. Only routes where every shell command reaches UAM as a permission request can run a limited agent; others, including CLI View, refuse to start it with one sentence naming why ([provider routes](../../providers/permissions/permissions.md#agent-command-limits)). Computer Use is not available to a limited agent. Settings edits the limits of agents saved for all workspaces; an edit that does not carry them keeps the file's own.
 
-The import preview lists the limits and the [Copilot CLI route](../../providers/permissions/permissions.md#agent-command-limits) required to run them. Read-only agents with command limits stay unavailable until a provider route can enforce both restrictions. The agent store does not show or edit command limits.
+The import preview lists the limits and the [Copilot CLI route](../../providers/permissions/permissions.md#agent-command-limits) required to run them. Read-only agents with command limits stay unavailable until a provider route can enforce both restrictions.
 
 ## Built-in delegation
 
