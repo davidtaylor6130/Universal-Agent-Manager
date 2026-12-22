@@ -2,11 +2,13 @@
 
 #include "common/companion/request_transfer.h"
 #include "common/companion/settings_protocol.h"
+#include "common/utils/string_utils.h"
 
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <mutex>
 #include <limits>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -106,6 +108,36 @@ namespace uam::companion
 	{
 		const auto value = object.find(std::string(key));
 		return value != object.end() && value->is_string() && !value->get_ref<const std::string&>().empty() && value->get_ref<const std::string&>().size() <= maximum && value->get_ref<const std::string&>().find_first_not_of(" \t\r\n") != std::string::npos;
+	}
+
+	/// <summary>True for one plain ASCII name that means a file or folder of its own on every platform, so not a hidden or
+	/// parent folder, a drive, or a Windows device.</summary>
+	inline bool PlainAssetName(std::string_view name)
+	{
+		if (name.empty() || name.front() == '.' || !std::ranges::all_of(name, [](char value)
+		    { return (value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z') || (value >= '0' && value <= '9') || value == '-' || value == '_' || value == '.'; }))
+			return false;
+		const std::string base = uam::strings::ToLowerAscii(std::string(name.substr(0, name.find('.'))));
+		const bool numbered = base.size() == 4 && (base.starts_with("com") || base.starts_with("lpt")) && base[3] >= '0' && base[3] <= '9';
+		return !numbered && base != "con" && base != "prn" && base != "aux" && base != "nul";
+	}
+
+	/// <summary>Maps a GET path to a file of the packaged phone browser UI by its text alone, so it is settled before any
+	/// file-system call. The result is always relative to the UI folder.</summary>
+	inline std::optional<std::string> UiAssetPath(std::string_view path)
+	{
+		if (path == "/companion" || path == "/companion/") return "index.html";
+		if (path == "/apple-touch-icon.png") return "app_icon-180.png";
+		constexpr std::string_view prefix = "/companion/";
+		if (!path.starts_with('/')) return std::nullopt;
+		path.remove_prefix(path.starts_with(prefix) ? prefix.size() : 1);
+		for (std::string_view rest = path;;)
+		{
+			const std::size_t separator = rest.find('/');
+			if (!PlainAssetName(rest.substr(0, separator))) return std::nullopt;
+			if (separator == std::string_view::npos) return std::string(path);
+			rest.remove_prefix(separator + 1);
+		}
 	}
 
 	inline nlohmann::json Pick(const nlohmann::json& source, std::initializer_list<std::string_view> keys)

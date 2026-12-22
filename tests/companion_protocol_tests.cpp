@@ -822,6 +822,22 @@ namespace
 		Require(!queue.Take(listed[1]["id"].get<std::string>(), start + DesktopConfirmations::kLifetime), "Expired requests cannot be allowed");
 		Require(queue.ToJson().empty() && queue.Add({"", "a", "", "", "d", Json::object(), {}}, start + DesktopConfirmations::kLifetime), "Expiry frees the queue");
 	}
+
+	void UiAssetPathAcceptsOnlyPlainNames()
+	{
+		const auto maps = [](std::string_view path, std::string_view expected) { return UiAssetPath(path) == std::optional<std::string>(expected); };
+		Require(maps("/companion", "index.html") && maps("/companion/", "index.html"), "The phone page must open with and without a trailing slash");
+		Require(maps("/apple-touch-icon.png", "app_icon-180.png"), "The home-screen icon must keep its fixed file");
+		Require(maps("/assets/index-Ab_9-x.js", "assets/index-Ab_9-x.js") && maps("/companion/assets/KaTeX_Main-Regular-B22Nviop.woff2", "assets/KaTeX_Main-Regular-B22Nviop.woff2"), "Built assets must be served below both prefixes");
+		Require(maps("/companion.webmanifest", "companion.webmanifest") && maps("/companion-sw.js", "companion-sw.js"), "The manifest and service worker must be served");
+		Require(maps("/assets/common.js", "assets/common.js") && maps("/assets/console-1.js", "assets/console-1.js"), "Names that only begin like a device must be served");
+		for (const std::string_view path : {"", "/", "assets/index.js", "//name/share/x.js", "///name/share/x.js", "/companion//name/share/x.js", "/companion///name/share/x.js", "/companion/companion//x.js",
+		         "/\\name\\share\\x.js", "/\\\\name\\share\\x.js", "/companion/\\\\name\\share\\x.js", "/assets\\index.js", "/C:/x.js", "/companion/C:x.js", "/index.html:stream",
+		         "/../x.js", "/assets/../../x.js", "/companion/..", "/./index.html", "/assets//index.js", "/assets/", "/.vite/manifest.json", "/%2e%2e/x.js", "/%5C%5Cname/x.js", "/~/x.js", "/a b.js", "/caf\xC3\xA9.js",
+		         "/nul", "/CON.js", "/assets/com1.js", "/LPT9/x.js"})
+			Require(!UiAssetPath(path), ("A path that is not a plain asset name must be refused: " + std::string(path)).c_str());
+		Require(!UiAssetPath(std::string_view("/index\0.html", 12)), "An embedded NUL must be refused");
+	}
 } // namespace
 
 int main(int argc, char** argv)
@@ -861,6 +877,7 @@ int main(int argc, char** argv)
 	    {"DesktopConfirmationGatesOnlyLoosening", DesktopConfirmationGatesOnlyLoosening},
 	    {"DesktopConfirmationHoldsUamApprovalAllow", DesktopConfirmationHoldsUamApprovalAllow},
 	    {"DesktopConfirmationQueueBoundsAndExpiry", DesktopConfirmationQueueBoundsAndExpiry},
+	    {"UiAssetPathAcceptsOnlyPlainNames", UiAssetPathAcceptsOnlyPlainNames},
 	};
 	// clang-format on
 	int run = 0;

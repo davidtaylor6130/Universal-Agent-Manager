@@ -726,19 +726,19 @@ void UamCompanionServer::OnHttpRequest(CefRefPtr<CefServer> server, int connecti
 	if (automation_path) { HandleAutomationRequest(request, path, reply); return; }
 	if (request->GetMethod() == "GET")
 	{
+		// Judged as text first: no file-system call may see a path that is not a plain name inside the packaged UI.
+		const std::optional<std::string> relative = uam::companion::UiAssetPath(path);
+		if (!relative) { reply->Failure(404, "Not found."); return; }
 		const std::filesystem::path executable = PlatformServicesFactory::Instance().process_service.ResolveCurrentExecutablePath();
 #if defined(__APPLE__)
 		const std::filesystem::path root = executable.parent_path().parent_path() / "Resources/UI-V2/dist";
 #else
 		const std::filesystem::path root = executable.parent_path() / "UI-V2/dist";
 #endif
-		const std::string relative = path == "/companion" || path == "/companion/" ? "index.html" :
-		                             path == "/apple-touch-icon.png" ? "app_icon-180.png" :
-		                             path.substr(path.starts_with("/companion/") ? 11 : 1);
 		std::error_code error;
 		const std::filesystem::path canonical_root = std::filesystem::weakly_canonical(root, error);
 		if (error) { reply->Failure(404, "Companion UI unavailable."); return; }
-		const std::filesystem::path file = std::filesystem::weakly_canonical(root / relative, error);
+		const std::filesystem::path file = std::filesystem::weakly_canonical(root / *relative, error);
 		const std::filesystem::path within = file.lexically_relative(canonical_root);
 		if (error || within.empty() || *within.begin() == ".." || !std::filesystem::is_regular_file(file, error))
 		{ reply->Failure(404, "Not found."); return; }
