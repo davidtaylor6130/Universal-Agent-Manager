@@ -267,6 +267,11 @@ namespace uam
 
 	/// <summary>Runs one system's client with `args` in the captured workspace, locally or on its SSH host, honouring the caller's cancellation.</summary>
 	using VcsCommandRunner = std::function<ProcessExecutionResult(const std::vector<std::string>& args, int timeout_ms)>;
+	/// <summary>Runs `git args...` as argv in a workspace on this computer, with UAM's Git safety options.</summary>
+	VcsCommandRunner LocalGitRunner(std::filesystem::path workspace, std::stop_token stop);
+	/// <summary>Why merging `ref` into the current branch would lose local files, naming them; empty when it would not. Git
+	/// silently replaces or deletes ignored files in a merge's way, so every merge UAM runs checks this first.</summary>
+	std::string GitMergeOverwriteRefusal(const VcsCommandRunner& run, const std::string& ref);
 
 	std::string VcsTypeToString(VcsType type);
 	VcsType VcsTypeFromString(std::string_view value);
@@ -305,9 +310,11 @@ namespace uam
 		/// takes the repository's version and `mine-full` keeps the local version, each for the whole file.</summary>
 		VcsResolveResult Resolve(const AppState& app, const ChatSession& chat, VcsType type, const std::string& path, const std::string& accept, std::stop_token stop = {}) const;
 		/// <summary>Merges the local branch `branch` into the workspace's current branch with a merge commit. Refuses a detached
-		/// HEAD, uncommitted changes or a merge already in progress; on conflicts stops and lists them. Never pushes.</summary>
+		/// HEAD, uncommitted changes, a merge already in progress or an untracked or ignored file in its way; on conflicts
+		/// stops and lists them. Never pushes.</summary>
 		VcsMergeResult Merge(const AppState& app, const ChatSession& chat, VcsType type, const std::string& branch, std::stop_token stop = {}) const;
-		/// <summary>Abandons the merge in progress, restoring the workspace to its state before the merge.</summary>
+		/// <summary>Abandons the merge in progress, restoring tracked files to their state before the merge. Refuses when that
+		/// would replace an untracked or ignored file.</summary>
 		VcsMergeResult AbortMerge(const AppState& app, const ChatSession& chat, VcsType type, std::stop_token stop = {}) const;
 		/// <summary>Runs one merge operation; Merge and AbortMerge are its two common forms.</summary>
 		VcsMergeResult RunMerge(const AppState& app, const ChatSession& chat, VcsType type, const VcsMergeRequest& request, std::stop_token stop = {}) const;

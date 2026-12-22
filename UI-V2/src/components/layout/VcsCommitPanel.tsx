@@ -730,7 +730,7 @@ export function VcsCommitPanel() {
     setNotice(target.mode === 'abort'
       ? remaining.length > 0
         ? `Merge aborted. Git kept the unstaged edits made during the merge in ${remaining.length} file${remaining.length === 1 ? '' : 's'}; discard them to return to the commit before the merge.`
-        : `Merge aborted. The workspace is back as it was before the merge.${svn && !known ? ' Files the merge added were left as unversioned files, because UAM no longer has the merge\'s list of them.' : ''}`
+        : `Merge aborted. ${svn ? 'The workspace is back as it was before the merge.' : 'Tracked files are back as they were before the merge.'}${svn && !known ? ' Files the merge added were left as unversioned files, because UAM no longer has the merge\'s list of them.' : ''}`
       : target.mode === 'commit' ? `Merge committed to SVN${result.revision ? ` as r${result.revision}` : ''}.${known?.reintegrate ? ` ${known.source} can now be deleted, or kept for reference; UAM does not delete it.` : ''}`
       : result.conflicts ? `Merging ${target.branch} stopped with conflicts. Resolve them and commit, or abort the merge.`
       : svn ? `Merged ${target.branch} into ${into}. Commit the merge to record it in SVN; nothing has reached the server yet.`
@@ -1132,7 +1132,7 @@ export function VcsCommitPanel() {
         {merge?.mode === 'abort' ? (
           <span className="block">{merge.vcsType === 'svn'
             ? 'Puts the working copy back as it was before the merge. Conflict resolutions made so far are lost. Files the merge added are deleted; nothing else unversioned is touched.'
-            : 'Puts the workspace back as it was before the merge. Staged conflict resolutions are lost; Git keeps edits that were never staged, and UAM lists them afterwards.'}</span>
+            : 'Puts tracked files back as they were before the merge and leaves files Git does not track alone. Staged conflict resolutions are lost; Git keeps edits that were never staged, and UAM lists them afterwards.'}</span>
         ) : merge?.mode === 'commit' ? (
           <>
             <span className="block">Commits the whole working copy to the SVN server as one revision, recording the merge. This changes the repository for everyone.</span>

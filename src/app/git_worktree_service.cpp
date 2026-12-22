@@ -2921,6 +2921,8 @@ namespace uam
 			}
 			std::string common_base;
 			if (!GitOutput(source, "merge-base " + uam::shell::EscapeArg(source_sha) + " " + uam::shell::EscapeArg(worktree_sha), &common_base, &result.message)) return result;
+			result.message = GitMergeOverwriteRefusal(LocalGitRunner(source, stop), worktree_sha);
+			if (!result.message.empty()) return result;
 			const std::filesystem::path receipt_root = app.data_root / ".worktree-ports";
 			if (uam::paths::IsLinkOrReparsePointNoThrow(receipt_root) || !uam::paths::CreateDirectoriesNoThrow(receipt_root))
 			{ result.message = "Could not create safe port operation storage."; return result; }

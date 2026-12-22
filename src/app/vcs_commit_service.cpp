@@ -78,9 +78,12 @@ namespace uam
 		using vcs_command::CommandOutputAndErrorOr;
 		using vcs_command::CommandStdoutOr;
 		using vcs_command::CommandSucceeded;
+		using vcs_command::GitPathList;
+		using vcs_command::GitRawChange;
 		using vcs_command::IsGitObjectId;
 		using vcs_command::kVcsCommandTimeoutMs;
 		using vcs_command::kVcsMergeTimeoutMs;
+		using vcs_command::ParseGitRawDiff;
 		using vcs_command::RunCommand;
 		constexpr std::size_t kGitPorcelainStatusCodeWidth = 2;
 		constexpr std::size_t kGitPorcelainPathOffset = 3;
@@ -1825,6 +1828,80 @@ namespace uam
 			return {};
 		}
 
+		constexpr std::string_view kUntrackedUnchecked = "Could not check for local files that Git does not track, so nothing was changed.";
+
+		/// Why checking out `incoming`, paths the index does not have, would lose local files; empty when it would not.
+		/// Git protects an untracked file in the way but silently replaces or deletes an ignored one, so both are refused:
+		/// a file at the path itself, files in a folder there, and a file or nested repository where a parent folder goes.
+		std::string UntrackedOverwriteRefusal(const VcsCommandRunner& run, const std::vector<GitRawChange>& incoming, const std::string_view step)
+		{
+			if (incoming.empty()) return {};
+			const ProcessExecutionResult top = run({"rev-parse", "--show-toplevel"}, kVcsCommandTimeoutMs);
+			if (!CommandSucceeded(top)) return top.canceled ? "Canceled." : CommandOutputAndErrorOr(top, std::string(kUntrackedUnchecked));
+			const std::string root = uam::strings::Trim(top.output);
+			const bool ignore_case = uam::strings::Trim(run({"config", "--type=bool", "--get", "core.ignorecase"}, kVcsCommandTimeoutMs).output) == "true";
+			const auto key = [ignore_case](const std::string& path) { return ignore_case ? uam::strings::ToLowerAscii(path) : path; };
+
+			// Untracked and ignored paths. A folder's name ends in '/'; its key does not.
+			std::map<std::string, std::string> local;
+			const auto list = [&](const std::vector<std::string>& selection)
+			{
+				std::vector<std::string> args{"-C", root, "--literal-pathspecs", "ls-files", "--others", "-z"};
+				args.insert(args.end(), selection.begin(), selection.end());
+				const ProcessExecutionResult listed = run(args, kVcsCommandTimeoutMs);
+				if (!CommandSucceeded(listed) || listed.output_truncated) return false;
+				for (const std::string& path : GitPathList(listed.output))
+					local.insert_or_assign(key(path.ends_with('/') ? path.substr(0, path.size() - 1) : path), path);
+				return true;
+			};
+
+			std::set<std::string> in_the_way, folders;
+			const auto match = [&](const bool folders_listed)
+			{
+				for (const GitRawChange& change : incoming)
+				{
+					const std::string path = key(change.path);
+					bool settled = false;
+					for (std::size_t slash = path.find('/'); slash != std::string::npos && !settled; slash = path.find('/', slash + 1))
+					{
+						const auto parent = local.find(path.substr(0, slash));
+						if (parent == local.end()) continue;
+						settled = true;
+						// Once a folder's files are listed one by one, only a nested repository is still listed as a folder.
+						if (parent->second.ends_with('/') && !folders_listed) folders.insert(parent->second);
+						else in_the_way.insert(parent->second);
+					}
+					if (settled) continue;
+					// Git leaves an existing folder alone where a submodule goes.
+					if (const auto same = local.find(path); same != local.end())
+					{
+						if (!change.Submodule() || !same->second.ends_with('/')) in_the_way.insert(same->second);
+						continue;
+					}
+					const auto inside = local.lower_bound(path + "/");
+					if (!change.Submodule() && inside != local.end() && inside->first.starts_with(path + "/")) in_the_way.insert(inside->second);
+				}
+			};
+			// Folders with nothing tracked in them are listed by name first, so a large ignored folder costs one entry; the
+			// few that a path goes into are then listed in full.
+			if (!list({"--directory", "--no-empty-directory"})) return std::string(kUntrackedUnchecked);
+			match(false);
+			if (!folders.empty())
+			{
+				std::vector<std::string> selection{"--"};
+				for (const std::string& folder : folders)
+				{
+					local.erase(key(folder.substr(0, folder.size() - 1)));
+					selection.push_back(folder);
+				}
+				if (!list(selection)) return std::string(kUntrackedUnchecked);
+				match(true);
+			}
+			if (in_the_way.empty()) return {};
+			return "Local files that Git does not track are in the way of " + std::string(step) + ", which would replace or delete them: " +
+			    vcs_command::NameSome({in_the_way.begin(), in_the_way.end()}) + ". Move or rename them, then try again.";
+		}
+
 		/// <summary>Isolation for the systems whose isolated copy GitWorktreeService makes: it picks a linked worktree for a
 		/// Git repository and a managed local Git snapshot for an SVN working copy or plain folder, so both delegate unchanged.</summary>
 		class GitBackedIsolationProvider : public VcsProvider
@@ -2233,7 +2310,7 @@ namespace uam
 				if (!merge.error.empty()) return merge;
 				if (current == name) { merge.error = "Choose a branch other than the current one."; return merge; }
 				if (MergeInProgress(run)) { merge.error = "A merge is already in progress. Resolve and commit it, or abort it, first."; return merge; }
-				// Untracked files do not block: Git itself refuses a merge that would overwrite one. Modified submodules do.
+				// Untracked files block only when the merge would write over them, checked below. Modified submodules always do.
 				const ProcessExecutionResult status = run({"status", "--porcelain=v1", "--untracked-files=no", "--ignore-submodules=none"}, kVcsCommandTimeoutMs);
 				if (!CommandSucceeded(status)) { merge.error = CommandOutputAndErrorOr(status, "Could not read the workspace status."); return merge; }
 				if (!uam::strings::Trim(status.output).empty()) { merge.error = "Commit or discard the uncommitted changes (including changed submodules) before merging."; return merge; }
@@ -2243,6 +2320,8 @@ namespace uam
 					merge.error = "The branch '" + name + "' was not found.";
 					return merge;
 				}
+				merge.error = GitMergeOverwriteRefusal(run, ref);
+				if (!merge.error.empty()) return merge;
 				// The full ref cannot resolve to a same-named tag; the message names the branch as Git's own would.
 				const ProcessExecutionResult merged = run({"merge", "--no-ff", "--no-edit", "-m", "Merge branch '" + name + "' into " + current, ref}, kVcsMergeTimeoutMs);
 				merge.output = CommandOutputAndError(merged);
@@ -2269,6 +2348,11 @@ namespace uam
 			{
 				VcsMergeResult aborted;
 				if (!MergeInProgress(run)) { aborted.error = "There is no merge in progress to abort."; return aborted; }
+				// Aborting brings back what the merge removed, so a local file now standing there is in its way like in a merge.
+				const ProcessExecutionResult removed = run({"diff", "--cached", "--raw", "--no-renames", "-z", "--diff-filter=D", "HEAD"}, kVcsCommandTimeoutMs);
+				if (!CommandSucceeded(removed)) { aborted.error = CommandOutputAndErrorOr(removed, std::string(kUntrackedUnchecked)); return aborted; }
+				aborted.error = UntrackedOverwriteRefusal(run, ParseGitRawDiff(removed.output), "aborting this merge");
+				if (!aborted.error.empty()) return aborted;
 				const ProcessExecutionResult result = run({"merge", "--abort"}, kVcsMergeTimeoutMs);
 				aborted.output = CommandOutputAndError(result);
 				if (result.canceled || result.timed_out) { aborted.error = std::string(kMergeInterrupted); return aborted; }
@@ -3340,6 +3424,52 @@ namespace uam
 		}
 	} // namespace
 
+	VcsCommandRunner LocalGitRunner(std::filesystem::path workspace, std::stop_token stop)
+	{
+		return [workspace = std::move(workspace), stop = std::move(stop)](const std::vector<std::string>& args, const int timeout_ms)
+		{
+			ProviderWorkerInvocation invocation;
+			invocation.direct_process = true;
+			invocation.argv = uam::vcs::HardenedGitArgv(args, uam::vcs::kLocalHostIsWindows);
+			return ExecuteProviderWorkerInvocation(invocation, workspace, timeout_ms, stop);
+		};
+	}
+
+	std::string GitMergeOverwriteRefusal(const VcsCommandRunner& run, const std::string& ref)
+	{
+		const auto changes = [&](const std::string& filter, const std::vector<std::string>& range, std::vector<GitRawChange>& found)
+		{
+			std::vector<std::string> args{"diff", "--raw", "--no-renames", "-z", "--diff-filter=" + filter};
+			args.insert(args.end(), range.begin(), range.end());
+			const ProcessExecutionResult listed = run(args, kVcsCommandTimeoutMs);
+			if (!CommandSucceeded(listed) || listed.output_truncated) return listed.canceled ? std::string("Canceled.") : CommandOutputAndErrorOr(listed, std::string(kUntrackedUnchecked));
+			found = ParseGitRawDiff(listed.output);
+			return std::string{};
+		};
+		// Git 2.38 and later can name the tree a merge produces, conflicts included, so files moved with a renamed folder count too.
+		std::string tree;
+		const ProcessExecutionResult predicted = run({"merge-tree", "--write-tree", "--name-only", "--no-messages", "HEAD", ref}, kVcsMergeTimeoutMs);
+		if (predicted.canceled) return "Canceled.";
+		if (!predicted.timed_out && (predicted.exit_code == 0 || predicted.exit_code == 1))
+		{
+			std::istringstream lines(predicted.output);
+			for (std::string line; tree.empty() && std::getline(lines, line);)
+				if (line = uam::strings::Trim(line); IsGitObjectId(line)) tree = line;
+		}
+		std::vector<GitRawChange> added;
+		if (std::string error = changes("A", {"HEAD", tree.empty() ? ref : tree}, added); !error.empty()) return error;
+		if (tree.empty())
+		{
+			// An older Git: a file only the other branch has is written only if that branch changed it since they parted.
+			std::vector<GitRawChange> changed;
+			if (std::string error = changes("d", {"HEAD..." + ref}, changed); !error.empty()) return error;
+			std::set<std::string> written;
+			for (const GitRawChange& change : changed) written.insert(change.path);
+			std::erase_if(added, [&](const GitRawChange& change) { return !written.contains(change.path); });
+		}
+		return UntrackedOverwriteRefusal(run, added, "this merge");
+	}
+
 	std::span<const VcsProvider* const> VcsProviders()
 	{
 		static const GitVcsProvider git;
@@ -3534,14 +3664,7 @@ namespace uam
 		{
 			if (uam::paths::IsControllerLocalWorkspace(chat))
 			{
-				const std::filesystem::path workspace = uam::paths::ResolveWorkspaceRootPath(app, chat);
-				return operation([&](const std::vector<std::string>& args, const int timeout_ms)
-				{
-					ProviderWorkerInvocation invocation;
-					invocation.direct_process = true;
-					invocation.argv = uam::vcs::HardenedGitArgv(args, uam::vcs::kLocalHostIsWindows);
-					return ExecuteProviderWorkerInvocation(invocation, workspace, timeout_ms, stop);
-				});
+				return operation(LocalGitRunner(uam::paths::ResolveWorkspaceRootPath(app, chat), stop));
 			}
 			RemoteVcsContext context(app, chat);
 			return operation([&](const std::vector<std::string>& args, const int timeout_ms)

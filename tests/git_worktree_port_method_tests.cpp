@@ -1129,3 +1129,34 @@ UAM_TEST(ManagedFollowupRetiredChildRefusesWithReasonAndStaysRetired)
 	UAM_ASSERT(!uam::AgentRunLedger::PrepareSave(fixture.app.data_root, retired, restored, &error));
 	UAM_ASSERT(SavedFollowupRetired(fixture, run_id));
 }
+
+namespace
+{
+	/// Runs Git in the worktree under a fixture identity.
+	void WorktreeGit(const PortFixture& fixture, const std::string& arguments)
+	{
+		if (!RunGitForTest(fixture.worktree, "-c user.email=fixture@example.test -c user.name=Fixture -c protocol.file.allow=always " + arguments)) throw TestFailure("git " + arguments);
+	}
+
+	uam::GitWorktreeOperationResult Port(PortFixture& fixture)
+	{
+		return uam::GitWorktreeService().PortChatChanges(fixture.app, fixture.app.chats.front());
+	}
+}
+
+UAM_TEST(GitWorktreePortMergeAndSquashRefuseToReplaceIgnoredSourceFiles)
+{
+	if (!GitAvailableForTests()) return;
+	for (const std::string method : {"merge", "squash"})
+	{
+		PortFixture fixture(method);
+		WorktreeGit(fixture, "add -f private.txt");
+		WorktreeGit(fixture, "commit -m private");
+		fixture.chat_head = PortGitOutput(fixture.worktree, "rev-parse HEAD");
+		const uam::GitWorktreeOperationResult refused = Port(fixture);
+		UAM_ASSERT(!refused.ok && refused.operation_receipt.empty() && refused.port_state.empty());
+		UAM_ASSERT(refused.message.find("private.txt") != std::string::npos);
+		UAM_ASSERT(!fs::exists(fixture.source / "chat.txt"));
+		fixture.AssertRetained();
+	}
+}

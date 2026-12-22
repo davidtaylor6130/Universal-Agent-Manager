@@ -620,7 +620,7 @@ UAM_TEST(RemoteGitMergeRunsThroughTheRunnerAndReportsAMergeInProgress)
 	host.chat.workspace_directory = repository.string();
 
 	const uam::VcsCommitService vcs;
-	// The branch list reads the remote repository too.
+	// The branch list and the check for local files in the way read the remote repository too.
 	uam::VcsMergeRequest request;
 	request.kind = uam::VcsMergeRequest::Kind::Sources;
 	const uam::VcsMergeResult listed = vcs.RunMerge(host.app, host.chat, uam::VcsType::Git, request);
@@ -629,6 +629,10 @@ UAM_TEST(RemoteGitMergeRunsThroughTheRunnerAndReportsAMergeInProgress)
 	std::set<std::string> branches;
 	for (const uam::VcsMergeSource& source : listed.sources) branches.insert(source.path);
 	UAM_ASSERT_EQ(branches, (std::set<std::string>{"feature", "tracked-env"}));
+	UAM_ASSERT(uam::io::WriteTextFile(repository / ".env", "my only copy\n"));
+	const uam::VcsMergeResult refused = vcs.Merge(host.app, host.chat, uam::VcsType::Git, "tracked-env");
+	UAM_ASSERT(!refused.ok && refused.error.find(".env") != std::string::npos);
+	UAM_ASSERT_EQ(uam::io::ReadTextFile(repository / ".env"), std::string("my only copy\n"));
 
 	const uam::VcsMergeResult merged = vcs.Merge(host.app, host.chat, uam::VcsType::Git, "feature");
 	if (!merged.ok) throw TestFailure(merged.error);
