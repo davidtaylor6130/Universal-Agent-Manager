@@ -3377,15 +3377,19 @@ namespace
 		return {};
 	}
 
-	bool CanonicalBirthAllowsValue(const fs::path& primary, std::string_view candidate)
+	bool CanonicalBirthAllowsValue(const CanonicalBirth& current, std::string_view candidate)
 	{
-		const auto current = ReadCanonicalBirth(primary);
 		if (current.kind == CanonicalBirthKind::Unknown || current.kind == CanonicalBirthKind::Invalid) return false;
 		return current.kind != CanonicalBirthKind::Bound || current.value == candidate;
 	}
-	bool CanonicalBirthAllowsStage(const fs::path& primary, const fs::path& stage)
+	bool CanonicalBirthAllowsValue(const fs::path& primary, std::string_view candidate)
+	{
+		return CanonicalBirthAllowsValue(ReadCanonicalBirth(primary), candidate);
+	}
+	bool CanonicalBirthAllowsStage(const fs::path& primary, const fs::path& stage, bool* primary_damaged = nullptr)
 	{
 		const auto current = ReadCanonicalBirth(primary);
+		if (primary_damaged != nullptr) *primary_damaged = current.kind == CanonicalBirthKind::Corrupt;
 		if (current.kind == CanonicalBirthKind::Unknown || current.kind == CanonicalBirthKind::Invalid) return false;
 		if (current.kind != CanonicalBirthKind::Bound) return true;
 		const auto candidate = ReadCanonicalBirth(stage);
@@ -4126,9 +4130,14 @@ try
 	if (ChatContentRefusesSave(chat)) return SaveRefused("content_not_storable");
 
 	const fs::path file_path = AppPaths::UamChatFilePath(data_root, chat.id);
-	if (fingerprint == nullptr && prepared == nullptr &&
-	    !CanonicalBirthAllowsValue(file_path, chat.managed_followup_incarnation))
-		return ReadCanonicalBirth(file_path).kind == CanonicalBirthKind::Unknown ? SaveFailed("primary_unreadable") : SaveRefused("managed_followup_identity_mismatch");
+	bool primary_damaged = false;
+	if (fingerprint == nullptr && prepared == nullptr)
+	{
+		const CanonicalBirth current = ReadCanonicalBirth(file_path);
+		if (!CanonicalBirthAllowsValue(current, chat.managed_followup_incarnation))
+			return current.kind == CanonicalBirthKind::Unknown ? SaveFailed("primary_unreadable") : SaveRefused("managed_followup_identity_mismatch");
+		primary_damaged = current.kind == CanonicalBirthKind::Corrupt;
+	}
 	if (fingerprint == nullptr && !fail_if_exists && !chat.temporary_storage_owner_token.empty() &&
 		!PrimaryTemporaryOwnerMatches(file_path, chat.temporary_parent_chat_id, chat.temporary_storage_owner_token)) return SaveRefused("temporary_owner_mismatch");
 	const fs::path queue_path = QueueJournalPath(data_root, chat.id);
@@ -4143,7 +4152,14 @@ try
 	if (fingerprint == nullptr && *queue_revision != "missing")
 	{
 		const std::optional<JsonValue> saved = SavedQueueMetadata(data_root, chat.id);
-		if (!saved || (chat.acp_queue_full_save_revision != JsonStringOrEmpty(saved->Find(kQueueFullRevisionField)) &&
+		if (!saved)
+		{
+			// A primary that is gone or no longer JSON has no queue binding left to protect. This chat already carries
+			// the journal's own revision (checked above), so its save is the newest copy of both and replaces them.
+			const CanonicalBirthKind primary = ReadCanonicalBirth(file_path).kind;
+			if (primary != CanonicalBirthKind::Missing && primary != CanonicalBirthKind::Corrupt) return SaveRefused("queue_journal_not_bound_to_primary");
+		}
+		else if ((chat.acp_queue_full_save_revision != JsonStringOrEmpty(saved->Find(kQueueFullRevisionField)) &&
 		    QueuePayload(chat) != QueuePayload(*saved))) return SaveRefused("queue_journal_not_bound_to_primary");
 		full_queue_revision = uam::io::MakeTempWritePath(fs::path("queue-full")).filename().string();
 	}
@@ -4473,7 +4489,8 @@ try
 	std::string persisted_messages_digest = chat.messages_loaded && fingerprint == nullptr
 	    ? SummaryDigest(chat, persisted_message_count)
 	    : chat.persisted_messages_digest;
-	bool preserve_existing_primary_as_backup = true;
+	// A damaged primary must not replace the last good backup.
+	bool preserve_existing_primary_as_backup = !primary_damaged;
 	const bool stream_primary = prepared != nullptr && fingerprint == nullptr &&
 	    !(publication && publication->m_inline_primary) && (chat.imported_read_only || (chat.messages_loaded && !chat.messages.empty()) || (!chat.messages_loaded && chat.persisted_message_count > 0));
 	if (fingerprint == nullptr && chat.messages_loaded && !chat.messages.empty() && !stream_primary)
@@ -5035,9 +5052,10 @@ bool ChatRepository::PublishPreparedChatSave(const std::shared_ptr<PreparedChatS
 	    !MatchesSavedChatPrimaryWitness(prepared->binding_data_root, prepared->chat_id, *prepared->binding_expected_primary)) return false;
 	if (prepared->primary_temp.empty())
 		return uam::io::CommitSyncedAtomicTemp(prepared->summary_path, prepared->summary_temp, false, {}, sync_directory).success;
-	if (!CanonicalBirthAllowsStage(prepared->primary_path, prepared->primary_temp)) return false;
+	bool primary_damaged = false;
+	if (!CanonicalBirthAllowsStage(prepared->primary_path, prepared->primary_temp, &primary_damaged)) return false;
 	if (primary_publication_state) *primary_publication_state = ChatPublicationState::Uncertain;
-	const uam::io::AtomicWriteResult primary = uam::io::CommitSyncedAtomicTemp(prepared->primary_path, prepared->primary_temp, prepared->preserve_backup, primary_stage_hook_for_tests, sync_directory);
+	const uam::io::AtomicWriteResult primary = uam::io::CommitSyncedAtomicTemp(prepared->primary_path, prepared->primary_temp, prepared->preserve_backup && !primary_damaged, primary_stage_hook_for_tests, sync_directory);
 	if (primary_publication_state && primary.primary_committed) *primary_publication_state = ChatPublicationState::Committed;
 	if (!primary.success) return false;
 	if (!prepared->index_temp.empty()) (void)uam::io::CommitSyncedAtomicTemp(prepared->index_path, prepared->index_temp, false, {}, sync_directory);
@@ -5285,7 +5303,14 @@ try
 	const std::optional<std::string> current = QueueJournalRevision(queue_path);
 	if (!current || (*current != "missing" && *current != chat.acp_queue_storage_revision)) return false;
 	const std::optional<std::string> primary_revision = ChatStorageRevision(data_root, chat.id);
-	if (!primary_revision || (*primary_revision == "missing" && !chat.acp_queue_storage_revision.empty())) return false;
+	if (!primary_revision) return false;
+	if (*primary_revision == "missing" && !chat.acp_queue_storage_revision.empty())
+	{
+		// The saved chat disappeared: only a full save can put it back, and the journal alone would have no chat.
+		// Without the chats folder the data folder itself is unreachable, so the edit is only refused.
+		if (full_save_required != nullptr) *full_save_required = uam::paths::IsDirectoryNoThrow(AppPaths::UamChatsRootPath(data_root));
+		return false;
+	}
 	const fs::path primary = AppPaths::UamChatFilePath(data_root, chat.id);
 	const fs::path summary_path = AppPaths::UamChatSummaryFilePath(data_root, chat.id);
 	std::string text;
@@ -5918,6 +5943,40 @@ namespace
 		return recovered;
 	}
 
+	void ScrubLegacyOpenCodeNativeSecret(const fs::path& data_root, const std::string& chat_id);
+
+	/// <summary>Restores a validated backup as the saved chat while a queue journal exists.</summary>
+	/// <remarks>The journal was written beside the lost primary, so an ordinary save of the backup is refused. The backup
+	/// and journal are both kept, and the normal load then decides about the queued input. The backup is usually one
+	/// save older: when the journal belongs to the same chat, the restored file takes the journal's native session and
+	/// workspace, and the queue revision it extends, so its input is shown held and later saves work.</remarks>
+	bool RestoreBackupBesideQueueJournal(const fs::path& data_root, const fs::path& backup_path, const fs::path& primary_path, const ChatSession& recovered)
+	{
+		std::lock_guard<std::mutex> lock(ChatSaveMutex());
+		// A saved file that is still JSON may be newer than the backup, even when this version cannot load it.
+		const CanonicalBirthKind current = ReadCanonicalBirth(primary_path).kind;
+		std::string text;
+		if ((current != CanonicalBirthKind::Missing && current != CanonicalBirthKind::Corrupt) || uam::paths::IsLinkOrReparsePointNoThrow(backup_path) ||
+		    !uam::io::TryReadTextFile(backup_path, text, kMaxChatJsonBytes)) return false;
+		if (recovered.imported_read_only) return uam::io::WriteTextFile(primary_path, text);
+		std::optional<JsonValue> root = ParseJson(text);
+		if (!root || root->type != JsonValue::Type::Object) return false;
+		uam::json::SetString(*root, kChatIdField, recovered.id);
+		uam::json::SetString(*root, kChatBranchRootChatIdField, recovered.branch_root_chat_id);
+		bool exists = false;
+		const std::optional<QueueJournal> journal = ReadQueueJournal(QueueJournalPath(data_root, recovered.id), exists);
+		if (journal && journal->revision != JsonStringOrEmpty(root->Find(kQueueRevisionField)))
+		{
+			JsonValue bound = *root;
+			if (const std::optional<JsonValue> owner = ParseJson(journal->owner); owner && owner->type == JsonValue::Type::Object)
+				for (const std::string_view key : {kChatNativeSessionIdField, kChatWorkspaceDirectoryField, kChatWorkspaceWorktreeDirectoryField})
+					uam::json::SetString(bound, key, JsonStringOrEmpty(owner->Find(key)));
+			uam::json::SetString(bound, kQueueRevisionField, journal->base_queue_revision);
+			if (QueueOwner(bound) == journal->owner) *root = std::move(bound);
+		}
+		return uam::io::WriteTextFile(primary_path, SerializeJson(*root, kMaxChatJsonBytes));
+	}
+
 	void RecoverChatFromBackup(const fs::path& data_root,
 	                              const fs::path& backup_path,
 	                              const fs::path& restored_primary_path,
@@ -5951,7 +6010,21 @@ namespace
 			return;
 		}
 
-		if (!ChatRepository::SaveChat(data_root, recovered))
+		const bool beside_journal = QueueJournalRevision(QueueJournalPath(data_root, recovered.id)) != std::optional<std::string>("missing") &&
+		    !recovered.managed_followup_input_unavailable && !ChatRepository::ChatContentRefusesSave(recovered);
+		bool saved = beside_journal && RestoreBackupBesideQueueJournal(data_root, backup_path, restored_primary_path, recovered);
+		if (saved)
+		{
+			LoadChatResult restored = ParseLocalChatFile(restored_primary_path, include_messages);
+			if (restored.legacy_opencode_native_secret)
+			{
+				ScrubLegacyOpenCodeNativeSecret(data_root, recovered.id);
+				restored = ParseLocalChatFile(restored_primary_path, include_messages);
+			}
+			saved = restored.chat.has_value();
+			if (saved) recovered = std::move(*restored.chat);
+		}
+		if (!saved && (beside_journal || !ChatRepository::SaveChat(data_root, recovered)))
 		{
 			uam::diagnostics::Write("[chatRepository] Recovered backup file " + backup_path.string() + ", but failed to save " + restored_primary_path.string());
 			AppendWarning(warning_out, "A chat was recovered from backup but could not be saved.");
@@ -6620,8 +6693,10 @@ ChatPublicationResult ChatRepository::PublishPreparedChatPublication(
 			return outcome;
 		};
 
+		const bool primary_damaged = prepared->m_mode == ChatPublicationMode::UpdateExisting && !prepared->HasOwnPublicationPredecessor() &&
+		    ReadCanonicalBirth(legacy.primary_path).kind == CanonicalBirthKind::Corrupt;
 		const auto primary = attempt(ChatPublicationFile::Primary, prepared->m_primary, legacy.primary_path,
-		    prepared->m_primary_recovery, legacy.preserve_backup, nullptr);
+		    prepared->m_primary_recovery, legacy.preserve_backup && !primary_damaged, nullptr);
 		primary_confirmed = primary.confirmed;
 		if (!primary_confirmed)
 		{
