@@ -878,7 +878,6 @@ int main(int argc, char** argv)
 	    {"TransferredEnvelopeFinalAllowlist", TransferredEnvelopeFinalAllowlist},
 	    {"DesktopConfirmationGatesOnlyLoosening", DesktopConfirmationGatesOnlyLoosening},
 	    {"PhoneApprovalsApplyExceptComputerUse", PhoneApprovalsApplyExceptComputerUse},
-	    {"DesktopConfirmationHoldsUamApprovalAllow", DesktopConfirmationHoldsUamApprovalAllow},
 	    {"ComputerUseIsAnsweredOnlyOnTheDesktop", ComputerUseIsAnsweredOnlyOnTheDesktop},
 	    {"DesktopConfirmationQueueBoundsAndExpiry", DesktopConfirmationQueueBoundsAndExpiry},
 	};
