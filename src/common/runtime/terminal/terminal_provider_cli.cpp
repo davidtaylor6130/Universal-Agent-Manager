@@ -1067,7 +1067,7 @@ static bool PrepareCliProviderHandoffAsyncImpl(AppState& app, CliTerminalState& 
 			}
 			catch (const std::exception& exception)
 			{
-				state->error = std::string("Provider context preparation failed; retry opening the terminal. ") + exception.what();
+				state->error = std::string("Provider context preparation failed; retry opening the terminal. ") + uam::provider_setup::ValidText(exception.what());
 			}
 			catch (...)
 			{

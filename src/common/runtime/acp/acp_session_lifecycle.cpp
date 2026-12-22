@@ -2796,7 +2796,7 @@ bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession
 					result->environment.insert(result->environment.end(), launch_environment.begin(), launch_environment.end());
 					result->success = PrepareProviderConfiguration(result->root, configuration_settings, launch_chat, result->host, workspace_root, result->bundle, result->error, central_native ? &central_instructions : nullptr, configuration_provider_version, !launch_control_servers.empty(), ProviderRuntimeRegistry::ResolveById(provider.id).DeliversHostInstructionsInFirstPrompt()) && (result->bundle.local_directory.empty() || uam::provider_setup::Apply(provider.id, result->bundle.local_directory, workspace_root, result->argv, result->environment, result->error, launch_control_servers, &result->instructions));
 				}
-				catch (const std::exception& exception) { uam::diagnostics::Write(std::string("[acp] Local configuration preparation failed: ") + exception.what()); result->error = std::string("Local configuration preparation failed: ") + exception.what(); }
+				catch (const std::exception& exception) { uam::diagnostics::Write(std::string("[acp] Local configuration preparation failed: ") + exception.what()); result->error = "Local configuration preparation failed: " + uam::provider_setup::ValidText(exception.what()); }
 				catch (...) { result->error = "Local configuration preparation failed."; }
 				result->bundle.files.clear();
 				result->finished.store(true, std::memory_order_release);

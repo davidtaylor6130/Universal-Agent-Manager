@@ -1155,6 +1155,18 @@ UAM_TEST(SharedSkillFolderIgnoresFoldersThatHoldNoSkill)
 	std::string error;
 	if (!uam::PrepareProviderConfiguration(temp.root / "data", settings, ChatSession{}, ExecutionHost{}, temp.root, bundle, error)) throw std::runtime_error(error);
 	UAM_ASSERT(bundle.files.contains("skills/example/SKILL.md"));
+#if !defined(_WIN32)
+	if (::geteuid() == 0) return; // Root opens folders without read permission.
+	// A skill this account cannot reach is reported, never left out silently.
+	const fs::path locked = fs::canonical(temp.root) / "skills" / "locked";
+	UAM_ASSERT(uam::io::WriteTextFile(locked / "SKILL.md", "Skill"));
+	settings.central_provider_configuration.skill_directories = {uam::paths::Utf8PathString(locked.parent_path())};
+	fs::permissions(locked, fs::perms::none);
+	const bool prepared = uam::PrepareProviderConfiguration(temp.root / "data", settings, ChatSession{}, ExecutionHost{}, temp.root, bundle, error);
+	fs::permissions(locked, fs::perms::owner_all);
+	UAM_ASSERT(!prepared);
+	CheckProblem(error, "Shared skill file", locked / "SKILL.md", " no permission to read " + uam::paths::Utf8PathString(locked));
+#endif
 }
 
 UAM_TEST(UnusableLaunchFilesNameTheirOwnCauseAndConfiguredPath)

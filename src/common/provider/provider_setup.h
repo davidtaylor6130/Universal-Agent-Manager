@@ -108,11 +108,16 @@ namespace uam::provider_setup
 	inline constexpr ResourceUse kMemoryFolder{"Memory folder", "Correct the folder, then try again."};
 	inline constexpr ResourceUse kMemoryFile{"Memory file", "Correct the file or remove it."};
 
-	/// <summary>The system's reason in brackets. Localised Windows text can use another code page, which would stop the whole message being sent.</summary>
+	/// <summary>System text that is safe to send. Localised Windows text can use another code page, which would stop the whole message.</summary>
+	inline std::string ValidText(const std::string& text)
+	{
+		return nlohmann::json::parse(nlohmann::json(text).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace)).get<std::string>();
+	}
+
+	/// <summary>The system's reason in brackets.</summary>
 	inline std::string SystemReason(const std::error_code& error)
 	{
-		if (!error) return {};
-		return " (" + nlohmann::json::parse(nlohmann::json(error.message()).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace)).get<std::string>() + ")";
+		return error ? " (" + ValidText(error.message()) + ")" : std::string{};
 	}
 
 	/// <summary>Says why a refused file or folder cannot be used: one cause, the path the user knows and what to do.
@@ -135,7 +140,14 @@ namespace uam::provider_setup
 			return name + " was not found because the folder " + uam::paths::Utf8PathString(at) + " does not exist or is not connected" + where +
 			    "If it is on a network share or another drive, connect it and try again. " + remedy;
 		};
-		const auto is_denied = [](const std::error_code& error) { return error == std::errc::permission_denied || error == std::errc::operation_not_permitted; };
+		const auto is_denied = [](const std::error_code& error)
+		{
+#if defined(_WIN32)
+			// Windows also reports a file another program has locked as permission_denied.
+			if (error.category() == std::system_category()) return error.value() == ERROR_ACCESS_DENIED;
+#endif
+			return error == std::errc::permission_denied || error == std::errc::operation_not_permitted;
+		};
 		std::error_code error;
 		std::filesystem::path current = path.root_path();
 		// A disconnected drive has no root; a share's root is its first folder, which the loop reaches.
@@ -151,7 +163,9 @@ namespace uam::provider_setup
 				return name + " cannot be used because " + uam::paths::Utf8PathString(current) + " is a symbolic link" + where + "Use the real path instead.";
 #endif
 			if (is_denied(error)) return denied(parent);
-			if (error == std::errc::not_a_directory)
+			// Windows reports a path below a file as not found.
+			std::error_code parent_error;
+			if (error == std::errc::not_a_directory || ((!error || error == std::errc::no_such_file_or_directory) && std::filesystem::is_regular_file(parent, parent_error)))
 				return name + " was not found because " + uam::paths::Utf8PathString(parent) + " is a file, not a folder" + where + remedy;
 			if (error && error != std::errc::no_such_file_or_directory)
 				return name + " could not be reached" + SystemReason(error) + where + "Check that its network share or drive is connected, then try again.";

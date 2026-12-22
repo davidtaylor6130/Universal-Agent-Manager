@@ -138,13 +138,22 @@ namespace uam
 				if (!provider_setup::NoSymlinks(root) || !std::filesystem::is_directory(root, ec) || ec)
 				{ error = provider_setup::PathProblem(root, provider_setup::kSharedSkillFolder, {}, true); return false; }
 				std::vector<std::filesystem::path> skills;
-				// A folder without SKILL.md, or an entry that cannot be inspected, is skipped; only listing itself can fail.
+				// A folder without SKILL.md is skipped; one that cannot be inspected stops the launch instead of losing its skill.
 				std::error_code entry_error;
-				if (std::filesystem::is_regular_file(root / "SKILL.md", entry_error)) skills.push_back(root);
+				const auto holds_skill = [&](const std::filesystem::path& folder)
+				{
+					const bool found = std::filesystem::is_directory(folder, entry_error) && std::filesystem::is_regular_file(folder / "SKILL.md", entry_error);
+					if (!entry_error || entry_error == std::errc::no_such_file_or_directory || entry_error == std::errc::not_a_directory) return found;
+					error = provider_setup::PathProblem(folder / "SKILL.md", provider_setup::kSharedSkillFile, {}, false, entry_error);
+					return false;
+				};
+				error.clear();
+				if (holds_skill(root)) skills.push_back(root);
 				else
 				{
-					for (std::filesystem::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec))
-						if (it->is_directory(entry_error) && std::filesystem::is_regular_file(it->path() / "SKILL.md", entry_error)) skills.push_back(it->path());
+					for (std::filesystem::directory_iterator it(root, ec), end; error.empty() && !ec && it != end; it.increment(ec))
+						if (holds_skill(it->path())) skills.push_back(it->path());
+					if (!error.empty()) return false;
 					if (ec) { error = provider_setup::PathProblem(root, provider_setup::kSharedSkillFolder, {}, true, ec); return false; }
 				}
 				for (const std::filesystem::path& skill : skills)
@@ -189,7 +198,13 @@ namespace uam
 					const std::filesystem::path source = uam::paths::PathFromUtf8(entry.source_path);
 					std::error_code ec;
 					std::error_code entry_error;
-					if (source.filename() != "SKILL.md" || !std::filesystem::is_regular_file(source, entry_error)) continue;
+					if (source.filename() != "SKILL.md") continue;
+					if (!std::filesystem::is_regular_file(source, entry_error))
+					{
+						if (!entry_error || entry_error == std::errc::no_such_file_or_directory) continue;
+						error = provider_setup::PathProblem(source, provider_setup::kLibrarySkillFile, {}, false, entry_error);
+						return false;
+					}
 					for (std::filesystem::recursive_directory_iterator it(source.parent_path(), ec), end; !ec && it != end; it.increment(ec))
 					{
 						const std::filesystem::directory_entry& asset = *it;
