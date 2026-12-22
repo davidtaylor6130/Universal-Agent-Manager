@@ -5971,8 +5971,13 @@ UAM_TEST(RemoteContextReadUsesTargetFilesAndRejectsUnsafeOrUnboundedInputs)
 		};
 		UAM_ASSERT_EQ(read(file)["result"].value("text", ""), "Host instructions\n");
 		UAM_ASSERT(!read("relative.md").value("ok", true));
-		UAM_ASSERT(!read(temp.root / "missing.md").value("ok", true));
-		UAM_ASSERT(!read(temp.root).value("ok", true));
+		const fs::path missing = workspace / "missing.md";
+		const nlohmann::json missing_error = read(missing)["error"];
+		UAM_ASSERT_EQ(missing_error.value("code", ""), "not_found");
+		UAM_ASSERT(missing_error.value("message", "").starts_with("This file is missing: " + uam::paths::Utf8PathString(missing)));
+		const nlohmann::json folder_error = read(workspace)["error"];
+		UAM_ASSERT_EQ(folder_error.value("code", ""), "not_found");
+		UAM_ASSERT(folder_error.value("message", "").starts_with("This file is a folder, not a file: " + uam::paths::Utf8PathString(workspace)));
 		UAM_ASSERT(uam::io::WriteTextFile(file, std::string(256 * 1024 + 1, 'x')));
 		UAM_ASSERT_EQ(read(file)["error"].value("code", ""), "too_large");
 		UAM_ASSERT(uam::io::WriteTextFile(file, std::string("bad\0text", 8)));
@@ -5981,6 +5986,7 @@ UAM_TEST(RemoteContextReadUsesTargetFilesAndRejectsUnsafeOrUnboundedInputs)
 		const fs::path link = workspace / "linked.md";
 		fs::create_symlink(file, link);
 		UAM_ASSERT_EQ(read(link)["error"].value("code", ""), "unsafe_path");
+		UAM_ASSERT(read(link)["error"].value("message", "").find(uam::paths::Utf8PathString(link) + " is a symbolic link") != std::string::npos);
 		const fs::path linked_directory = workspace / "linked directory";
 		fs::create_directory_symlink(workspace, linked_directory);
 		UAM_ASSERT_EQ(read(linked_directory / file.filename())["error"].value("code", ""), "unsafe_path");

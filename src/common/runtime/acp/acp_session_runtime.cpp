@@ -1882,7 +1882,7 @@ namespace uam
 			if (agent == agents.definitions.end() || (agent->mode != "primary" && agent->mode != "both"))
 			{
 				uam::diagnostics::Write("[acp] Selected UAM agent is unavailable for primary chat use: " + id);
-				if (error_out != nullptr) *error_out = "The selected UAM agent can't be used as a chat's main agent.";
+				if (error_out != nullptr) *error_out = AgentDefinitionService::UnavailableMessage(agents, app.data_root, id);
 				return false;
 			}
 			queued.uam_agent_id = agent->id;

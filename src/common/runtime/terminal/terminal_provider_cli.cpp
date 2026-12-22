@@ -1065,6 +1065,10 @@ static bool PrepareCliProviderHandoffAsyncImpl(AppState& app, CliTerminalState& 
 				if (state->cancellation.stop_requested())
 					state->succeeded = false;
 			}
+			catch (const std::exception& exception)
+			{
+				state->error = std::string("Provider context preparation failed; retry opening the terminal. ") + exception.what();
+			}
 			catch (...)
 			{
 				state->error = "Provider context preparation failed; retry opening the terminal.";

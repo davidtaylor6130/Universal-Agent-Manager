@@ -1406,8 +1406,15 @@ namespace uam::remote
 			if (!IsBoundedText(path_text, kMaxWorkingDirectoryBytes) || !path.is_absolute())
 				return ProcessError(request, "invalid_request", "An absolute bounded context file path is required.");
 			std::error_code error;
+			const std::filesystem::path requested_path = path;
+			const bool linked_ancestors = request.value("allowLinkedAncestors", false);
+			const auto problem = [&]
+			{
+				constexpr uam::provider_setup::ResourceUse use{"This file", "Restore it on the host, or change its path in UAM."};
+				return linked_ancestors ? uam::provider_setup::PathProblemBehindLinkedParent(requested_path, use) : uam::provider_setup::PathProblem(path, use);
+			};
 			// Host instruction files may sit behind a link above them; the file itself must still not be a link.
-			if (request.value("allowLinkedAncestors", false))
+			if (linked_ancestors)
 			{
 				std::error_code resolve_error;
 				const std::filesystem::path parent = std::filesystem::canonical(FileSystemPath(path.parent_path()), resolve_error);
@@ -1419,19 +1426,22 @@ namespace uam::remote
 			{
 				ancestor /= part;
 				if (std::filesystem::is_symlink(std::filesystem::symlink_status(FileSystemPath(ancestor), error)))
-					return ProcessError(request, "unsafe_path", "Context files cannot use symbolic links.");
-				if (error) return ProcessError(request, "read_failed", "The remote context file cannot be inspected.");
+					return ProcessError(request, "unsafe_path", problem());
+				if (error == std::errc::no_such_file_or_directory) return ProcessError(request, "not_found", problem());
+				if (error) return ProcessError(request, "read_failed", problem());
 			}
 			const std::filesystem::path native_path = FileSystemPath(path);
 			if (!std::filesystem::is_regular_file(native_path, error) || error)
-				return ProcessError(request, "not_found", "The remote context file does not exist or is not a regular file.");
+				return ProcessError(request, "not_found", problem());
 			const std::uintmax_t size = std::filesystem::file_size(native_path, error);
-			if (error || size > 256 * 1024)
-				return ProcessError(request, "too_large", "Context files must be at most 256 KiB.");
+			if (error) return ProcessError(request, "read_failed", problem());
+			if (size > 256 * 1024)
+				return ProcessError(request, "too_large", "This file is larger than 256 KiB: " + uam::paths::Utf8PathString(requested_path) + ". Shorten it, then try again.");
 			std::ifstream input(native_path, std::ios::binary);
 			std::string text(static_cast<std::size_t>(size), '\0');
-			if (!input || (size != 0 && !input.read(text.data(), static_cast<std::streamsize>(size))) || input.peek() != std::char_traits<char>::eof())
-				return ProcessError(request, "read_failed", "The remote context file could not be read consistently.");
+			if (!input) return ProcessError(request, "read_failed", problem());
+			if ((size != 0 && !input.read(text.data(), static_cast<std::streamsize>(size))) || input.peek() != std::char_traits<char>::eof())
+				return ProcessError(request, "read_failed", "This file changed while UAM was reading it: " + uam::paths::Utf8PathString(requested_path) + ". Try again.");
 			if (text.find('\0') != std::string::npos)
 				return ProcessError(request, "invalid_text", "Context files must contain text without NUL bytes.");
 			try { (void)nlohmann::json(text).dump(); }

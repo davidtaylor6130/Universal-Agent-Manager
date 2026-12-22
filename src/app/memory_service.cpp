@@ -1939,17 +1939,17 @@ bool MemoryService::BuildRecallResources(const fs::path& data_root, const AppSet
 	{
 		std::error_code ec;
 		if (!fs::exists(root, ec) && !ec) continue;
-		if (ec || !uam::provider_setup::NoSymlinks(root)) { error = "Memory resources require an accessible unlinked root."; return false; }
+		if (ec || !uam::provider_setup::NoSymlinks(root)) { error = uam::provider_setup::PathProblem(root, uam::provider_setup::kMemoryFolder, {}, true, ec); return false; }
 		for (const std::string& category : uam::memory::SupportedCategories())
 		{
 			const fs::path directory = root / category;
 			if (!fs::exists(directory, ec) && !ec) continue;
-			if (ec || !uam::provider_setup::NoSymlinks(directory)) { error = "Memory resource categories cannot be linked."; return false; }
+			if (ec || !uam::provider_setup::NoSymlinks(directory)) { error = uam::provider_setup::PathProblem(directory, uam::provider_setup::kMemoryFolder, {}, true, ec); return false; }
 			std::vector<fs::path> entries;
 			fs::directory_iterator iterator(directory, ec);
 			for (; !ec && iterator != fs::directory_iterator{}; iterator.increment(ec))
 				if (iterator->path().extension() == ".md") entries.push_back(iterator->path());
-			if (ec) { error = "Memory resources could not be listed."; return false; }
+			if (ec) { error = uam::provider_setup::PathProblem(directory, uam::provider_setup::kMemoryFolder, {}, true, ec); return false; }
 			std::ranges::sort(entries);
 			for (const fs::path& entry : entries)
 			{
@@ -1958,7 +1958,7 @@ bool MemoryService::BuildRecallResources(const fs::path& data_root, const AppSet
 				std::string bytes;
 				if (!uam::provider_setup::SafeRelativePath(name) || !uam::memory::IsSafeDetailReference(relative))
 				{ error = "Memory resource paths must be safe single-line references."; return false; }
-				if (!uam::provider_setup::ReadFile(entry, bytes, error)) return false;
+				if (!uam::provider_setup::ReadFile(entry, bytes, error, {}, uam::provider_setup::kMemoryFile)) return false;
 				if (files.contains(name) || files.size() + pending.size() + 2 > uam::provider_setup::kMaxFiles ||
 				    bytes.size() > uam::provider_setup::kMaxBundleBytes - std::min(total_bytes, uam::provider_setup::kMaxBundleBytes))
 				{ error = "Memory resources exceed the approved setup bundle."; return false; }

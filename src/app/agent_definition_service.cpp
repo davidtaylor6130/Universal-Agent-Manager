@@ -329,7 +329,10 @@ namespace uam
 			const std::optional<std::uintmax_t> size = ValidDefinitionFileSize(root, path);
 			if (!size.has_value())
 			{
-				*error_out = "Agent definition must be a direct regular file, not a link or traversal.";
+				// Only the file itself is judged here; the agent folder was checked before its files were listed.
+				std::error_code link_error;
+				*error_out = std::filesystem::is_symlink(std::filesystem::symlink_status(path, link_error)) || uam::paths::IsLinkOrReparsePointNoThrow(path)
+				    ? "Agent definition must be an ordinary file, not a link." : "Agent definition is missing or is not an ordinary file.";
 				return std::nullopt;
 			}
 			if (*size == 0 || *size > kMaxDefinitionBytes)
@@ -584,6 +587,23 @@ namespace uam
 		}
 	}
 
+	std::string AgentDefinitionService::UnavailableMessage(const AgentDefinitionCatalog& catalog,
+	    const std::filesystem::path& data_root, const std::string& agent_id)
+	{
+		if (std::ranges::find(catalog.definitions, agent_id, &AgentDefinition::id) != catalog.definitions.end())
+			return "The agent \"" + agent_id + "\" can only work for another agent. Choose another agent for this chat.";
+		// Load reports each file it could not use as "<path>: <reason>".
+		const std::string file_name = agent_id + ".md";
+		for (const std::string& problem : catalog.errors)
+		{
+			const std::size_t at = problem.find(file_name + ": ");
+			if (at != std::string::npos && at > 0 && (problem[at - 1] == '/' || problem[at - 1] == '\\'))
+				return "The agent file cannot be used: " + problem + " Correct the file, or choose another agent for this chat.";
+		}
+		return "The agent file " + file_name + " is missing. UAM looked in " + uam::paths::Utf8PathString(data_root / "agents") +
+		    " and, for a local chat, in the workspace's .uam/agents folder. Restore it, or choose another agent for this chat.";
+	}
+
 	bool AgentDefinitionService::CaptureSelectedPrimary(const std::filesystem::path& data_root,
 	    const std::filesystem::path& workspace_root, const std::string& agent_id,
 	    SelectedPrimaryAgentSnapshot& snapshot, std::string& error)
@@ -595,7 +615,7 @@ namespace uam
 		if (before != after) { error = "Agent sources changed during preparation."; return false; }
 		const std::vector<AgentDefinition>::const_iterator selected = std::ranges::find(catalog.definitions, agent_id, &AgentDefinition::id);
 		if (selected == catalog.definitions.end() || (selected->mode != "primary" && selected->mode != "both"))
-		{ error = "Selected UAM agent is unavailable for primary chat use: " + agent_id + "."; return false; }
+		{ error = UnavailableMessage(catalog, data_root, agent_id); return false; }
 		snapshot = {*selected, data_root, workspace_root, after};
 		return true;
 	}

@@ -526,7 +526,7 @@ std::string BuildPermissionReviewPrompt(const AcpPendingPermissionState& pending
 std::string SerializeStructuredMessage(const AcpSessionState& session, const nlohmann::json& message)
 {
 	nlohmann::json native = message;
-	ProviderRuntimeRegistry::ResolveById(session.provider_id).PrepareStructuredMessage(native);
+	ProviderRuntimeRegistry::ResolveById(session.provider_id).PrepareStructuredMessage(session, native);
 	const std::string body = native.dump();
 	return session.protocol_kind == uam::provider_profile_constants::kProtocolCopilotSdk
 	    ? uam::structured_framing::Encode(body) : body + '\n';

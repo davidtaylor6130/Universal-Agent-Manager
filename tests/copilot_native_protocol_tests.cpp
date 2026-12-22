@@ -49,6 +49,35 @@ struct CopilotPrivateWriter
 #endif
 		std::fclose(file);
 	}
+	std::string Bytes()
+	{
+		if (session.stdin_writer) (void)session.stdin_writer->Flush(std::chrono::seconds(2));
+		std::string bytes = *written;
+		std::fflush(file);
+		std::rewind(file);
+		for (int c; (c = std::fgetc(file)) != EOF;) bytes.push_back(static_cast<char>(c));
+		return bytes;
+	}
+	/// Every message sent so far, exactly as the CLI reads it.
+	std::vector<nlohmann::json> Sent()
+	{
+		const std::string bytes = Bytes();
+		std::vector<nlohmann::json> messages;
+		for (std::string_view rest = bytes; !rest.empty();)
+		{
+			const auto frame = uam::structured_framing::Read(rest);
+			UAM_ASSERT(frame.status == uam::structured_framing::Status::Complete);
+			messages.push_back(nlohmann::json::parse(rest.substr(frame.body_offset, frame.body_bytes)));
+			rest.remove_prefix(frame.consumed_bytes);
+		}
+		return messages;
+	}
+	nlohmann::json LastSent(const std::string& method)
+	{
+		nlohmann::json last;
+		for (const nlohmann::json& message : Sent()) if (message.value("method", "") == method) last = message;
+		return last;
+	}
 };
 
 nlohmann::json CopilotEvent(const std::string& type, const nlohmann::json& data,
@@ -57,6 +86,66 @@ nlohmann::json CopilotEvent(const std::string& type, const nlohmann::json& data,
 	return {{"jsonrpc", "2.0"}, {"method", "session.event"}, {"params", {
 	    {"sessionId", session_id}, {"event", {{"type", type}, {"id", id}, {"data", data}}}}}};
 }
+
+/// One Copilot chat past the ping of a CLI that speaks the given SDK protocol.
+struct CopilotProtocolFixture
+{
+	TempDir root{"uam-copilot-protocol"};
+	uam::AppState app;
+	const IProviderRuntime& runtime = ProviderRuntimeRegistry::ResolveById(uam::provider_ids::kCopilotCli);
+	std::unique_ptr<CopilotPrivateWriter> writer;
+	int next_event = 0;
+
+	explicit CopilotProtocolFixture(int protocol, const std::string& safety_tier = "off")
+	{
+		app.data_root = root.root;
+		app.provider_profiles = {ProviderProfileStore::DefaultCopilotProfile()};
+		ChatSession chat;
+		chat.id = "copilot-protocol-chat";
+		chat.provider_id = uam::provider_ids::kCopilotCli;
+		chat.native_session_id = "native-session";
+		chat.execution_host_id = "local";
+		chat.workspace_directory = root.root.string();
+		chat.command_safety_tier = safety_tier;
+		app.chats.push_back(std::move(chat));
+		auto session = std::make_unique<uam::AcpSessionState>();
+		session->chat_id = Chat().id;
+		session->provider_id = Chat().provider_id;
+		session->protocol_kind = "copilot-sdk";
+		session->session_id = "native-session";
+		session->active_uam_agent_workspace_access = "write";
+		session->running = session->initialized = true;
+		app.acp_sessions.push_back(std::move(session));
+		writer = std::make_unique<CopilotPrivateWriter>(Session());
+		runtime.OnAcpInitializeResult(Session(), {{"message", "pong"}, {"protocolVersion", protocol}});
+		UAM_ASSERT(Session().initialized);
+	}
+	ChatSession& Chat() { return app.chats.front(); }
+	uam::AcpSessionState& Session() { return *app.acp_sessions.front(); }
+	void StartTurn()
+	{
+		Session().session_ready = Session().processing = true;
+		++Session().turn_serial;
+		std::string method;
+		const int id = uam::acp_detail::NextAcpRequestId(Session(), "session.send");
+		UAM_ASSERT(uam::acp_detail::WriteAcpMessage(Session(), runtime.OnAcpBuildPrompt(Session(), id, "Inspect the project", Chat(), method)));
+		Receive({{"jsonrpc", "2.0"}, {"id", id}, {"result", {{"messageId", "accepted"}}}});
+	}
+	void Receive(const nlohmann::json& message) { UAM_ASSERT(uam::ProcessAcpLineForTests(app, Session(), Chat(), message.dump())); }
+	void Emit(const std::string& type, const nlohmann::json& data, const std::string& agent = {})
+	{
+		nlohmann::json event = CopilotEvent(type, data, "event-" + std::to_string(++next_event));
+		if (!agent.empty()) event["params"]["event"]["agentId"] = agent;
+		Receive(event);
+	}
+	const ToolCall* Tool(const std::string& id)
+	{
+		for (const Message& message : Chat().messages)
+			for (const ToolCall& tool : message.tool_calls) if (tool.id == id) return &tool;
+		return nullptr;
+	}
+	std::string ToolText(const std::string& id) { const ToolCall* tool = Tool(id); return tool ? tool->result_text : "(no tool)"; }
+};
 
 }
 
@@ -95,13 +184,282 @@ UAM_TEST(CopilotNativeMcpConversionPreservesEnvironmentAndIsIdempotent)
 	nlohmann::json message = {{"method", "session.create"}, {"params", {{"mcpServers", nlohmann::json::array({
 	    {{"name", "test"}, {"command", "/test/server"}, {"args", {"--stdio"}},
 	     {"env", nlohmann::json::array({{{"name", "TEST_VALUE"}, {"value", "retained"}}})}}})}}}};
-	runtime.PrepareStructuredMessage(message);
+	const uam::AcpSessionState session;
+	runtime.PrepareStructuredMessage(session, message);
 	UAM_ASSERT(message["params"]["mcpServers"].is_object());
 	UAM_ASSERT_EQ(message["params"]["mcpServers"]["test"]["env"]["TEST_VALUE"], "retained");
 	UAM_ASSERT_EQ(message["params"]["mcpServers"]["test"]["tools"], nlohmann::json::array({"*"}));
 	const nlohmann::json normalized = message;
-	runtime.PrepareStructuredMessage(message);
+	runtime.PrepareStructuredMessage(session, message);
 	UAM_ASSERT_EQ(message, normalized);
+}
+
+UAM_TEST(CopilotNativeSetupIsSentInTheShapeOfTheProtocolTheCliReported)
+{
+	const nlohmann::json servers = {{"files", {{"command", "/test/server"}, {"args", {"--stdio"}}, {"env", {{"TEST_VALUE", "retained"}}}, {"tools", {"*"}}}}};
+	const nlohmann::json policy = {{"permissions", {{"disableBypassPermissionsMode", "disable"}, {"deny", {"shell", "write"}}}}};
+	for (const bool resume : {false, true})
+	{
+		for (const int protocol : {3, 4})
+		{
+			CopilotProtocolFixture fixture(protocol);
+			ChatSession chat = fixture.Chat();
+			chat.model_id = "claude-sonnet";
+			chat.reasoning_effort = "high";
+			if (!resume) chat.native_session_id.clear();
+			std::string method;
+			nlohmann::json setup = fixture.runtime.OnAcpBuildSetupRequest(7, chat, "/workspace", true, method);
+			// The options a captured agent, its command limits and attached MCP servers add before the request is sent.
+			setup["params"]["mcpServers"] = nlohmann::json::array({{{"name", "files"}, {"command", "/test/server"}, {"args", {"--stdio"}},
+			    {"env", nlohmann::json::array({{{"name", "TEST_VALUE"}, {"value", "retained"}}})}}});
+			setup["params"]["availableTools"] = {"builtin:view", "builtin:grep"};
+			setup["params"]["excludedTools"] = {"mcp:*", "custom:*"};
+			setup["params"]["toolFilterPrecedence"] = "excluded";
+			setup["params"]["managedSettings"] = policy;
+			setup["params"]["enableFileHooks"] = false;
+			setup["params"]["hookDirectories"] = nlohmann::json::array();
+			UAM_ASSERT(uam::acp_detail::WriteAcpMessage(fixture.Session(), setup));
+
+			nlohmann::json expected = {{"workingDirectory", "/workspace"}, {"clientName", "UAM"}, {"model", "claude-sonnet"}};
+			if (resume) expected["sessionId"] = "native-session";
+			if (protocol == 3)
+				expected.update({{"streaming", true}, {"includeSubAgentStreamingEvents", true}, {"requestPermission", true}, {"requestUserInput", true},
+				    {"requestExitPlanMode", true}, {"envValueMode", "direct"}, {"mcpServers", servers}, {"reasoningEffort", "high"},
+				    {"availableTools", {"builtin:view", "builtin:grep"}}, {"excludedTools", {"mcp:*", "custom:*"}}, {"toolFilterPrecedence", "excluded"},
+				    {"managedSettings", policy}, {"enableFileHooks", false}, {"hookDirectories", nlohmann::json::array()}});
+			else
+				expected.update({{"events", {{"streaming", true}, {"includeSubAgentStreamingEvents", true}}},
+				    {"permissions", {{"request", true}, {"mode", "manual"}}},
+				    {"interaction", {{"requestUserInput", true}, {"requestExitPlanMode", true}}},
+				    {"mcp", {{"envValueMode", "direct"}, {"servers", servers}}}, {"inference", {{"reasoningEffort", "high"}}},
+				    {"tools", {{"availableTools", {"builtin:view", "builtin:grep"}}, {"excludedTools", {"mcp:*", "custom:*"}}}},
+				    {"policy", {{"managedSettings", policy}}}, {"hooks", {{"enableRepositoryHooks", false}, {"directories", nlohmann::json::array()}}}});
+			const nlohmann::json sent = fixture.writer->LastSent(resume ? "session.resume" : "session.create");
+			UAM_ASSERT_EQ(sent.at("params"), expected);
+			nlohmann::json again = sent;
+			fixture.runtime.PrepareStructuredMessage(fixture.Session(), again);
+			UAM_ASSERT_EQ(again, sent);
+		}
+	}
+}
+
+UAM_TEST(CopilotNativeSessionThatWouldNotAskForApprovalIsStoppedBeforeAnyPrompt)
+{
+	for (const std::string mode : {"manual", "assisted", "allow-all"})
+	{
+		// Copilot refused manual approval when the session was resumed.
+		CopilotProtocolFixture fixture(4);
+		fixture.Session().processing = true;
+		fixture.Session().queued_prompt = "Keep this unsent instruction";
+		const int id = uam::acp_detail::NextAcpRequestId(fixture.Session(), "session.resume");
+		fixture.Session().session_setup_request_id = id;
+		fixture.Receive({{"jsonrpc", "2.0"}, {"id", id}, {"result", {{"sessionId", "native-session"}, {"permissionModeResult", {{"success", mode == "manual"}, {"mode", mode}}}}}});
+		UAM_ASSERT_EQ(fixture.writer->LastSent("session.send").is_null(), mode != "manual");
+		if (mode == "manual") continue;
+		UAM_ASSERT(!fixture.Session().session_ready);
+		UAM_ASSERT(fixture.Session().last_error.find("\"" + mode + "\" permission mode") != std::string::npos);
+		UAM_ASSERT_EQ(fixture.Chat().native_session_id, std::string("native-session"));
+
+		// Something changed the mode during a turn.
+		CopilotProtocolFixture changed(4);
+		changed.StartTurn();
+		changed.Emit("session.permissions_changed", {{"previousMode", "manual"}, {"mode", mode}});
+		UAM_ASSERT(!changed.Session().session_ready);
+		UAM_ASSERT(!changed.Session().processing);
+		UAM_ASSERT(changed.Session().last_error.find("\"" + mode + "\" permission mode") != std::string::npos);
+	}
+}
+
+UAM_TEST(CopilotNativeBothProtocolsRunAScriptedChatFromModelsToResume)
+{
+	for (const int protocol : {3, 4})
+	{
+		CopilotProtocolFixture fixture(protocol);
+		const nlohmann::json models = fixture.writer->LastSent("models.list");
+		UAM_ASSERT(!models.is_null());
+		fixture.Receive({{"jsonrpc", "2.0"}, {"id", models.at("id")}, {"result", {{"models", {{{"id", "claude-sonnet"}, {"name", "Claude Sonnet"},
+		    {"capabilities", {{"supports", {{"vision", true}}}, {"limits", {{"max_context_window_tokens", 200000}, {"max_output_tokens", 16000}}}}},
+		    {"supportedReasoningEfforts", {"low", "high"}}, {"defaultReasoningEffort", "high"}}}}}}});
+		UAM_ASSERT_EQ(fixture.Session().available_models.size(), std::size_t(1));
+		UAM_ASSERT_EQ(fixture.Session().available_models.front().id, std::string("claude-sonnet"));
+
+		fixture.StartTurn();
+		const nlohmann::json send = fixture.writer->LastSent("session.send");
+		UAM_ASSERT_EQ(send.at("params"), (nlohmann::json{{"sessionId", "native-session"}, {"prompt", "Inspect the project"}, {"mode", "enqueue"}, {"agentMode", "interactive"}}));
+		fixture.Emit("assistant.turn_start", {{"turnId", "0"}});
+		fixture.Emit("assistant.message_delta", {{"messageId", "message"}, {"deltaContent", "Looking"}});
+		fixture.Emit("assistant.message_delta", {{"messageId", "message"}, {"deltaContent", " now"}});
+		UAM_ASSERT_EQ(fixture.Chat().messages.back().content, std::string("Looking now"));
+		fixture.Emit("assistant.message", {{"messageId", "message"}, {"content", "Looking now."}});
+		UAM_ASSERT_EQ(fixture.Chat().messages.back().content, std::string("Looking now."));
+
+		fixture.Emit("tool.execution_start", {{"toolCallId", "list"}, {"toolName", "bash"}, {"arguments", {{"command", "ls"}}}});
+		fixture.Emit("permission.requested", {{"requestId", "ask-list"}, {"permissionRequest", {{"kind", "shell"}, {"toolCallId", "list"}, {"fullCommandText", "ls"}}}});
+		UAM_ASSERT(fixture.Session().waiting_for_permission);
+		std::string error;
+		UAM_ASSERT(uam::ResolveAcpPermission(fixture.app, fixture.Chat().id, "\"ask-list\"", "allow_once", false, &error));
+		UAM_ASSERT_EQ(fixture.writer->LastSent("session.permissions.handlePendingPermissionRequest").at("params"),
+		    (nlohmann::json{{"sessionId", "native-session"}, {"requestId", "ask-list"}, {"result", {{"kind", "approve-once"}}}}));
+		if (protocol == 3) fixture.Emit("tool.execution_partial_result", {{"toolCallId", "list"}, {"partialOutput", "README.md\n"}});
+		else fixture.Emit("tool.shell_output", {{"toolCallId", "list"}, {"stream", "stdout"}, {"text", "README.md\n"}, {"sequence", 0}});
+		UAM_ASSERT_EQ(fixture.ToolText("list"), std::string("README.md\n"));
+		fixture.Emit("tool.execution_complete", {{"toolCallId", "list"}, {"success", true}, {"result", {{"content", "README.md\nsrc\n"}}}});
+		UAM_ASSERT_EQ(fixture.ToolText("list"), std::string("README.md\nsrc\n"));
+		UAM_ASSERT_EQ(fixture.Tool("list")->status, std::string("completed"));
+
+		std::string method;
+		const int cancel = uam::acp_detail::NextAcpRequestId(fixture.Session(), "session.abort");
+		UAM_ASSERT(uam::acp_detail::WriteAcpMessage(fixture.Session(), fixture.runtime.OnAcpBuildCancel(fixture.Session(), cancel, method)));
+		UAM_ASSERT_EQ(fixture.writer->LastSent("session.abort").at("params"), (nlohmann::json{{"sessionId", "native-session"}}));
+		fixture.Emit("session.idle", {{"aborted", true}});
+		UAM_ASSERT(!fixture.Session().processing);
+
+		// The same conversation continues after a resume.
+		fixture.Session().session_ready = false;
+		const int resume = uam::acp_detail::NextAcpRequestId(fixture.Session(), "session.resume");
+		fixture.Session().session_setup_request_id = resume;
+		fixture.Receive({{"jsonrpc", "2.0"}, {"id", resume}, {"result", {{"sessionId", "native-session"}}}});
+		UAM_ASSERT(fixture.Session().session_ready);
+		UAM_ASSERT_EQ(fixture.Chat().native_session_id, std::string("native-session"));
+		UAM_ASSERT(fixture.Session().last_error.empty());
+	}
+}
+
+UAM_TEST(CopilotNativeShellOutputAppendsOnceAndYieldsToTheFinishedResult)
+{
+	CopilotProtocolFixture fixture(4);
+	fixture.StartTurn();
+	fixture.Emit("tool.execution_start", {{"toolCallId", "build"}, {"toolName", "bash"}, {"arguments", {{"command", "make"}}}});
+	fixture.Emit("tool.shell_output", {{"toolCallId", "build"}, {"text", "one\n"}, {"sequence", 0}});
+	fixture.Emit("tool.shell_output", {{"toolCallId", "build"}, {"stream", "stderr"}, {"text", "two\n"}, {"sequence", 1}});
+	UAM_ASSERT_EQ(fixture.ToolText("build"), std::string("one\ntwo\n"));
+	// CLI 1.0.112 can send the same output under both names.
+	fixture.Emit("tool.execution_partial_result", {{"toolCallId", "build"}, {"partialOutput", "one\ntwo\n"}});
+	UAM_ASSERT_EQ(fixture.ToolText("build"), std::string("one\ntwo\n"));
+	UAM_ASSERT_EQ(fixture.Tool("build")->status, std::string("in_progress"));
+	fixture.Emit("tool.execution_complete", {{"toolCallId", "build"}, {"success", false}, {"error", {{"message", "make failed"}}}});
+	fixture.Emit("tool.shell_output", {{"toolCallId", "build"}, {"text", "late\n"}, {"sequence", 2}});
+	UAM_ASSERT_EQ(fixture.ToolText("build"), std::string("make failed"));
+	UAM_ASSERT_EQ(fixture.Tool("build")->status, std::string("failed"));
+
+	// Output is only a preview: once a message holds very many receipts it stops, and the turn goes on.
+	fixture.Emit("tool.execution_start", {{"toolCallId", "chatty"}, {"toolName", "bash"}, {"arguments", {{"command", "yes"}}}});
+	Message& message = fixture.Chat().messages.back();
+	while (message.provider_event_ids.size() < 32768) message.provider_event_ids.push_back("native-session:filler-" + std::to_string(message.provider_event_ids.size()));
+	fixture.Emit("tool.shell_output", {{"toolCallId", "chatty"}, {"text", "y\n"}, {"sequence", 0}});
+	UAM_ASSERT(fixture.Session().processing);
+	UAM_ASSERT_EQ(fixture.ToolText("chatty"), std::string());
+	fixture.Emit("tool.execution_complete", {{"toolCallId", "chatty"}, {"success", true}, {"result", {{"content", "y"}}}});
+	UAM_ASSERT_EQ(fixture.ToolText("chatty"), std::string("y"));
+}
+
+UAM_TEST(CopilotNativeSubAgentWorkIsAttributedOnBothProtocols)
+{
+	for (const int protocol : {3, 4})
+	{
+		CopilotProtocolFixture fixture(protocol);
+		fixture.StartTurn();
+		for (const std::string name : {"first", "second"})
+		{
+			fixture.Emit("tool.execution_start", {{"toolCallId", "spawn-" + name}, {"toolName", "task"}, {"arguments", {{"prompt", name}}}});
+			fixture.Emit("subagent.started", {{"toolCallId", "spawn-" + name}, {"agentName", name}, {"agentDisplayName", name}, {"agentDescription", "Reviewer"}}, "agent-" + name);
+		}
+		const std::string second_activity = fixture.Tool("spawn-second")->child_activity;
+		// Protocol 4 names only the sub-agent; protocol 3 also names the tool call that started it.
+		nlohmann::json read = {{"toolCallId", "child-read"}, {"toolName", "view"}, {"arguments", {{"path", "a.txt"}}}};
+		nlohmann::json text = {{"messageId", "child-message"}, {"content", "Child reply"}};
+		if (protocol == 3) read["parentToolCallId"] = text["parentToolCallId"] = "spawn-first";
+		fixture.Emit("tool.execution_start", read, "agent-first");
+		fixture.Emit("assistant.message", text, "agent-first");
+		UAM_ASSERT_EQ(fixture.Tool("spawn-first")->child_activity, std::string("view"));
+		UAM_ASSERT_EQ(fixture.Tool("spawn-second")->child_activity, second_activity);
+		UAM_ASSERT_EQ(fixture.Tool("spawn-first")->sub_agent_id, BuildCopilotAgentHistoryId("native-session", "agent-first", "local"));
+		UAM_ASSERT(std::ranges::none_of(fixture.Chat().messages, [](const Message& message) { return message.content.find("Child reply") != std::string::npos; }));
+		// A sub-agent UAM never saw start is not given to another one.
+		fixture.Emit("tool.execution_start", {{"toolCallId", "unknown-read"}, {"toolName", "grep"}, {"arguments", {{"pattern", "x"}}}}, "agent-unknown");
+		UAM_ASSERT_EQ(fixture.Tool("spawn-first")->child_activity, std::string("view"));
+		UAM_ASSERT_EQ(fixture.Tool("spawn-second")->child_activity, second_activity);
+	}
+}
+
+UAM_TEST(CopilotNativePermissionRequestsReachApprovalAndFailClosedOnBothProtocols)
+{
+	const std::string decision = "session.permissions.handlePendingPermissionRequest";
+	for (const int protocol : {3, 4})
+	{
+		struct Case { nlohmann::json request; bool asks; };
+		const std::vector<Case> cases = {
+		    // YOLO answers a request it understands.
+		    {{{"kind", "shell"}, {"fullCommandText", "ls"}}, false},
+		    {{{"kind", "write"}, {"fileName", "a.txt"}, {"intention", "Edit"}}, false},
+		    // It never answers one it cannot read: a new kind, no kind, no request, or a command that was not sent.
+		    {{{"kind", "extension-launch"}, {"extensionName", "helper"}}, true},
+		    {{{"kind", "a-later-kind"}, {"fullCommandText", "ls"}}, true},
+		    {{{"fullCommandText", "ls"}}, true},
+		    {nlohmann::json::object(), true},
+		    {nullptr, true},
+		    {"shell", true},
+		    {{{"kind", "shell"}, {"intention", "Run something"}}, true},
+		    {{{"kind", "shell"}, {"fullCommandText", "ls"}, {"managedApprovalRequired", "yes"}}, true}};
+		for (const std::string event : {"permission.requested", "program.permission_requested"})
+		{
+			for (const std::string agent : {"", "agent-first"})
+			{
+				for (const Case& item : cases)
+				{
+					CopilotProtocolFixture fixture(protocol, "yolo");
+					fixture.StartTurn();
+					fixture.Emit(event, {{"requestId", "ask"}, {"permissionRequest", item.request}}, agent);
+					UAM_ASSERT_EQ(fixture.Session().waiting_for_permission, item.asks);
+					if (!item.asks)
+					{
+						UAM_ASSERT_EQ(fixture.writer->LastSent(decision).at("params").at("result").at("kind"), "approve-once");
+						continue;
+					}
+					UAM_ASSERT(fixture.writer->LastSent(decision).is_null());
+					UAM_ASSERT(!fixture.Session().pending_permission.title.empty());
+					std::string error;
+					UAM_ASSERT(uam::ResolveAcpPermission(fixture.app, fixture.Chat().id, "\"ask\"", "reject_once", false, &error));
+					UAM_ASSERT_EQ(fixture.writer->LastSent(decision).at("params"),
+					    (nlohmann::json{{"sessionId", "native-session"}, {"requestId", "ask"}, {"result", {{"kind", "reject"}}}}));
+				}
+			}
+		}
+
+		// An organisation's own-decision rule can be marked only on the prompt.
+		CopilotProtocolFixture organisation(protocol, "yolo");
+		organisation.StartTurn();
+		organisation.Emit("permission.requested", {{"requestId", "ask"}, {"permissionRequest", {{"kind", "shell"}, {"fullCommandText", "ls"}}},
+		    {"promptRequest", {{"kind", "commands"}, {"managedApprovalRequired", true}}}});
+		UAM_ASSERT(organisation.Session().waiting_for_permission);
+
+		// A read-only agent refuses a kind it does not know without asking.
+		CopilotProtocolFixture read_only(protocol, "yolo");
+		read_only.Session().active_uam_agent_workspace_access = "read";
+		read_only.StartTurn();
+		read_only.Emit("permission.requested", {{"requestId", "ask"}, {"permissionRequest", {{"kind", "extension-launch"}, {"extensionName", "helper"}}}});
+		const nlohmann::json refusal = read_only.writer->LastSent(decision);
+		UAM_ASSERT(refusal.is_null() || refusal.at("params").at("result").at("kind") == "reject");
+		std::string error;
+		if (refusal.is_null())
+		{
+			UAM_ASSERT(!uam::ResolveAcpPermission(read_only.app, read_only.Chat().id, "\"ask\"", "allow_once", false, &error));
+			UAM_ASSERT(read_only.writer->LastSent(decision).is_null() || read_only.writer->LastSent(decision).at("params").at("result").at("kind") != "approve-once");
+		}
+
+		// Nothing can answer a request without an ID, so the turn stops with a reason instead of waiting for ever.
+		for (const nlohmann::json& id : {nlohmann::json(), nlohmann::json(""), nlohmann::json::object(), nlohmann::json(1.5)})
+		{
+			CopilotProtocolFixture fixture(protocol, "yolo");
+			fixture.StartTurn();
+			fixture.Emit("permission.requested", {{"requestId", id}, {"permissionRequest", {{"kind", "shell"}, {"fullCommandText", "ls"}}}});
+			UAM_ASSERT(!fixture.Session().processing);
+			UAM_ASSERT(!fixture.Session().waiting_for_permission);
+			UAM_ASSERT(fixture.Session().last_error.find("without a request ID") != std::string::npos);
+			UAM_ASSERT(fixture.writer->LastSent(decision).is_null());
+			UAM_ASSERT_EQ(fixture.writer->LastSent("session.abort").at("params"), (nlohmann::json{{"sessionId", "native-session"}}));
+		}
+	}
 }
 
 UAM_TEST(CopilotNativeSendAcknowledgmentDoesNotCompleteTurn)
@@ -192,7 +550,7 @@ UAM_TEST(CopilotNativeUnsupportedProtocolAndFailedCompactionRemainExplicit)
 	ChatSession chat;
 	runtime.OnAcpInitializeResult(session, {{"protocolVersion", 99}});
 	UAM_ASSERT_EQ(session.lifecycle_state, std::string("error"));
-	UAM_ASSERT_EQ(session.last_error, std::string("This Copilot CLI uses protocol 99; UAM supports 3."));
+	UAM_ASSERT_EQ(session.last_error, std::string("This Copilot CLI uses protocol 99; UAM supports 3 and 4."));
 	session.manual_compaction_pending = true;
 	session.processing = true;
 	UAM_ASSERT(runtime.OnAcpHandleResult(app, session, chat, "session.history.compact", "5", {{"success", false}}));
@@ -205,35 +563,37 @@ UAM_TEST(CopilotNativeUnsupportedProtocolAndFailedCompactionRemainExplicit)
 UAM_TEST(CopilotSdkProtocolGateAdmitsOnlyVerifiedProtocolsWithOnePlainLine)
 {
 	using namespace uam::copilot;
-	UAM_ASSERT_EQ(VerifiedSdkProtocolsText(), std::string("3"));
-	UAM_ASSERT(IsVerifiedSdkProtocolResult({{"message", "pong"}, {"protocolVersion", 3}}));
-	// Copilot CLI 1.0.113 and 1.0.114 answer ping, connect and status.get with protocol 4.
+	UAM_ASSERT_EQ(VerifiedSdkProtocolsText(), std::string("3 and 4"));
+	// Copilot CLI 1.0.112 answers ping with protocol 3; 1.0.113 and later answer ping, connect and status.get with 4.
+	UAM_ASSERT(IsVerifiedSdkProtocolResult({{"message", "pong: uam"}, {"protocolVersion", 3}}));
+	UAM_ASSERT(IsVerifiedSdkProtocolResult({{"message", "pong: uam"}, {"timestamp", "2026-12-22T20:52:15.816Z"}, {"protocolVersion", 4}}));
+	UAM_ASSERT(IsVerifiedSdkProtocolResult({{"version", "1.0.128"}, {"protocolVersion", 4}, {"hostDiagnostics", {{"errorReporting", "enabled"}}}}));
 	for (const nlohmann::json& result : {
-	         nlohmann::json{{"message", "pong"}, {"timestamp", "2026-11-23T13:52:29.000Z"}, {"protocolVersion", 4}},
-	         nlohmann::json{{"ok", true}, {"protocolVersion", 4}, {"version", "1.0.114"}},
-	         nlohmann::json{{"version", "1.0.114"}, {"protocolVersion", 4}}})
+	         nlohmann::json{{"message", "pong"}, {"timestamp", "2027-01-23T13:52:29.000Z"}, {"protocolVersion", 5}},
+	         nlohmann::json{{"ok", true}, {"protocolVersion", 5}, {"version", "1.1.0"}},
+	         nlohmann::json{{"version", "1.1.0"}, {"protocolVersion", 5}}})
 	{
 		UAM_ASSERT(!IsVerifiedSdkProtocolResult(result));
-		UAM_ASSERT_EQ(SdkProtocolRefusalForResult(result), std::string("This Copilot CLI uses protocol 4; UAM supports 3."));
+		UAM_ASSERT_EQ(SdkProtocolRefusalForResult(result), std::string("This Copilot CLI uses protocol 5; UAM supports 3 and 4."));
 	}
 	for (const nlohmann::json& result : {nlohmann::json::object(), nlohmann::json{{"protocolVersion", "3"}}, nlohmann::json{{"protocolVersion", 3.0}},
 	         nlohmann::json{{"protocolVersion", -3}}, nlohmann::json{{"protocolVersion", nullptr}}, nlohmann::json{{"protocolVersion", true}},
 	         nlohmann::json{{"protocolVersion", std::numeric_limits<std::uint64_t>::max()}}, nlohmann::json::array({3}), nlohmann::json(3)})
 	{
 		UAM_ASSERT(!IsVerifiedSdkProtocolResult(result));
-		UAM_ASSERT_EQ(SdkProtocolRefusalForResult(result), std::string("This Copilot CLI did not report a protocol; UAM supports 3."));
+		UAM_ASSERT_EQ(SdkProtocolRefusalForResult(result), std::string("This Copilot CLI did not report a protocol; UAM supports 3 and 4."));
 	}
-	for (const std::int64_t protocol : {0, 2, 4, 5})
+	for (const std::int64_t protocol : {0, 2, 5, 99})
 		UAM_ASSERT(!IsVerifiedSdkProtocol(protocol));
-	const std::string refusal = SdkProtocolRefusal(std::optional<std::int64_t>(4));
+	const std::string refusal = SdkProtocolRefusal(std::optional<std::int64_t>(5));
 	UAM_ASSERT(refusal.find('\n') == std::string::npos);
 	UAM_ASSERT(refusal.find("update") == std::string::npos);
 }
 
-UAM_TEST(CopilotNativeProtocolFourPingIsRefusedBeforeAnyFurtherWireMessage)
+UAM_TEST(CopilotNativeUnknownProtocolPingIsRefusedBeforeAnyFurtherWireMessage)
 {
 	const IProviderRuntime& runtime = ProviderRuntimeRegistry::ResolveById(uam::provider_ids::kCopilotCli);
-	for (const int protocol : {4, 3})
+	for (const int protocol : {5, 4, 3})
 	{
 		uam::AcpSessionState session;
 		session.chat_id = "chat-protocol";
@@ -242,37 +602,28 @@ UAM_TEST(CopilotNativeProtocolFourPingIsRefusedBeforeAnyFurtherWireMessage)
 		CopilotPrivateWriter writer(session);
 		const nlohmann::json ping = runtime.OnAcpBuildInitialize(session, 1);
 		UAM_ASSERT_EQ(ping.at("method"), "ping");
-		// The exact wire reply the 1.0.114 SDK server sends to ping.
+		// The shape of the reply every Copilot SDK server sends to ping.
 		const nlohmann::json pong = {{"message", "pong"}, {"timestamp", "2026-11-23T13:52:29.000Z"}, {"protocolVersion", protocol}};
 		session.initialized = true;
 		runtime.OnAcpInitializeResult(session, pong);
-		const auto wire = [&]
-		{
-			if (session.stdin_writer) UAM_ASSERT(session.stdin_writer->Flush(std::chrono::seconds(2)));
-			std::string bytes = *writer.written;
-			std::fflush(writer.file);
-			std::rewind(writer.file);
-			for (int c; (c = std::fgetc(writer.file)) != EOF;) bytes.push_back(static_cast<char>(c));
-			return bytes;
-		};
-		if (protocol == 4)
+		if (protocol == 5)
 		{
 			UAM_ASSERT(!session.initialized);
 			UAM_ASSERT_EQ(session.lifecycle_state, std::string("error"));
-			UAM_ASSERT_EQ(session.last_error, std::string("This Copilot CLI uses protocol 4; UAM supports 3."));
+			UAM_ASSERT_EQ(session.last_error, std::string("This Copilot CLI uses protocol 5; UAM supports 3 and 4."));
 			UAM_ASSERT(!session.copilot_native_state.contains("protocolVersion"));
 			UAM_ASSERT(session.pending_request_methods.empty());
 			// Nothing reaches the CLI after the refused ping. SendSessionSetupIfReady only sends
 			// session.create/resume for an initialized runtime, and the refusal cleared that above.
-			UAM_ASSERT(wire().empty());
+			UAM_ASSERT(writer.Bytes().empty());
 			UAM_ASSERT_EQ(session.session_setup_request_id, 0);
 		}
 		else
 		{
 			UAM_ASSERT(session.initialized);
 			UAM_ASSERT(session.last_error.empty());
-			UAM_ASSERT_EQ(session.copilot_native_state.at("protocolVersion"), 3);
-			UAM_ASSERT(wire().find("\"models.list\"") != std::string::npos);
+			UAM_ASSERT_EQ(session.copilot_native_state.at("protocolVersion"), protocol);
+			UAM_ASSERT(writer.Bytes().find("\"models.list\"") != std::string::npos);
 		}
 	}
 }
@@ -617,11 +968,7 @@ UAM_TEST(CopilotNativeSavedOldPermissionKindReplaysAsCurrentDecision)
 	CopilotPrivateWriter writer(session);
 	UAM_ASSERT(runtime.OnAcpHandleMessage(app, session, chat, event, nullptr));
 	UAM_ASSERT(!session.waiting_for_permission);
-	if (session.stdin_writer) (void)session.stdin_writer->Flush(std::chrono::seconds(2));
-	std::string bytes = *writer.written;
-	std::fflush(writer.file);
-	std::rewind(writer.file);
-	for (int c; (c = std::fgetc(writer.file)) != EOF;) bytes.push_back(static_cast<char>(c));
+	const std::string bytes = writer.Bytes();
 	UAM_ASSERT(bytes.find("\"approve-once\"") != std::string::npos);
 	UAM_ASSERT(bytes.find("\"approved\"") == std::string::npos);
 }

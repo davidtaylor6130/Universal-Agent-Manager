@@ -4277,7 +4277,8 @@ namespace uam
 				acp_detail::AppendAcpDiagnostic(*session, "process_launch", "managed_launch_failed", "", "", false, 0,
 				    session->last_error, "agentRunId=" + run.id);
 				FinishRun(app, run, "failed", "managed_launch_failed",
-				          "The managed provider launch failed before it started; managed runs are not relaunched.");
+				          "The managed provider launch failed before it started; managed runs are not relaunched." +
+				              (session->last_error.empty() ? std::string{} : " " + session->last_error));
 				changed = true;
 				continue;
 			}
