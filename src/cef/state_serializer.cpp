@@ -1905,8 +1905,8 @@ namespace uam
 			w.Set("waitSeconds", 0);
 			w.Set("pendingPermission", nullptr);
 			w.Set("pendingUserInput", nullptr);
-			// Without any control capability there is no approval to find, and looking reads the system clock per chat.
-			const auto approval = app.uam_control_capabilities.empty() ? std::optional<AcpPendingUserInputState>{} : UamControlService::PendingApprovalForChat(app, chat.id);
+			// Without any control capability or Computer Use state there is no approval to find, and looking reads the system clock per chat.
+			const auto approval = app.uam_control_capabilities.empty() && !app.computer_use_by_chat_id.contains(chat.id) ? std::optional<AcpPendingUserInputState>{} : UamControlService::PendingApprovalForChat(app, chat.id);
 			if (approval.has_value())
 			{
 				w.Set("pendingUserInput", SerializePendingAcpUserInput(*approval));

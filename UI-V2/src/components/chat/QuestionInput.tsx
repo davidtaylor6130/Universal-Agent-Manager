@@ -1,8 +1,9 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type MutableRefObject, type ReactNode } from 'react'
 import { Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, MessageSquare } from 'lucide-react'
-import { Button, IconButton, usePresence, FieldError } from '../ui'
+import { Button, IconButton, Notice, usePresence, FieldError } from '../ui'
 import type { AcpPendingUserInput, AcpUserInputAnswers } from '../../store/useAppStore'
 import type { AcpSvnPublishCard } from '../../store/cpp/types'
+import { isCompanionContext } from '../../ipc/cefBridge'
 import { SecretRequestCard } from './SecretRequestCard'
 import './QuestionInput.css'
 
@@ -55,6 +56,11 @@ export function UserInputInlineCard(props: Props)
     // A secret request is never a free-text question, even when its details failed validation.
     if (props.input.secretRequest || props.input.questions[0]?.id === 'secretRequest')
         return <SecretRequestCard key={props.input.requestId} input={props.input} sessionId={props.sessionId} onResolve={props.onResolve} />
+    // Computer Use is allowed or denied only on the computer it controls; the backend refuses the phone's answer too.
+    if (props.input.questions[0]?.id === 'computerUse' && isCompanionContext())
+        return <div className="secret-card secret-card--readonly" data-testid="desktop-only-request-card">
+            <Notice tone="info" title={props.input.questions[0].question} dismissible={false}>Answer it on the computer.</Notice>
+        </div>
     return <QuestionRequest key={`${props.input.requestId}:${props.input.itemId}`} {...props} />
 }
 

@@ -47,25 +47,31 @@ struct PendingInputView: View
                         if !input.isEmpty
                         {
                             ForEach(input.objects("questions"), id: \.selfID) { question in questionView(question) }
-                            Button("Send answer")
+                            // Computer Use is allowed or denied only on the computer it controls.
+                            if desktopOnly(input)
+                            { Text("Answer it on the computer.").font(.caption).foregroundStyle(.secondary) }
+                            else
                             {
-                                var answers: [String: [String]] = [:]
-                                for question in input.objects("questions")
+                                Button("Send answer")
                                 {
-                                    let id = question.text("id")
-                                    var values = Array(selected[id] ?? []).sorted()
-                                    if let text = freeText[id]?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty { values.append(text) }
-                                    answers[id] = values
-                                }
-                                Task
-                                {
-                                    guard model.draftContextID == originContextID, model.activeChatID == originChatID,
-                                          !inputRequestID.isEmpty, let current = model.chat,
-                                          current.id == originChatID,
-                                          current.runtime.object("pendingUserInput").text("requestId") == inputRequestID else { return }
-                                    await model.perform("resolveAcpUserInput", ["chatId": originChatID, "requestId": inputRequestID, "answers": answers])
-                                }
-                            }.buttonStyle(.borderedProminent).disabled(!canAnswer(input) || model.busyActions.contains("resolveAcpUserInput"))
+                                    var answers: [String: [String]] = [:]
+                                    for question in input.objects("questions")
+                                    {
+                                        let id = question.text("id")
+                                        var values = Array(selected[id] ?? []).sorted()
+                                        if let text = freeText[id]?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty { values.append(text) }
+                                        answers[id] = values
+                                    }
+                                    Task
+                                    {
+                                        guard model.draftContextID == originContextID, model.activeChatID == originChatID,
+                                              !inputRequestID.isEmpty, let current = model.chat,
+                                              current.id == originChatID,
+                                              current.runtime.object("pendingUserInput").text("requestId") == inputRequestID else { return }
+                                        await model.perform("resolveAcpUserInput", ["chatId": originChatID, "requestId": inputRequestID, "answers": answers])
+                                    }
+                                }.buttonStyle(.borderedProminent).disabled(!canAnswer(input) || model.busyActions.contains("resolveAcpUserInput"))
+                            }
                         }
                     }.padding(.top, 10)
                 }.frame(maxHeight: 270)
@@ -74,6 +80,11 @@ struct PendingInputView: View
             }
         }.padding(15).background(UAMTheme.surface, in: .rect(cornerRadius: 20))
             .id(permission.text("requestId", input.text("requestId")))
+    }
+
+    private func desktopOnly(_ input: WireObject) -> Bool
+    {
+        input.objects("questions").contains { $0.text("id") == "computerUse" }
     }
 
     private func canAnswer(_ input: WireObject) -> Bool
@@ -88,7 +99,7 @@ struct PendingInputView: View
     {
         let id = question.text("id")
         Text(question.text("question")).font(.subheadline)
-        ForEach(question.objects("options"), id: \.optionLabel) { option in
+        ForEach(id == "computerUse" ? [] : question.objects("options"), id: \.optionLabel) { option in
             let label = option.text("label")
             Button
             {

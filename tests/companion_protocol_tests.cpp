@@ -790,20 +790,34 @@ namespace
 		{ return Json{{"chatId", "c"}, {"requestId", request}, {"answers", {{question, value}}}}; };
 		const auto held = [&](const Json& payload) { return LooseningRequest("resolveAcpUserInput", payload, &chat); };
 		// An Allow on a UAM request card grants the agent more, so the phone must wait for the desktop.
-		Require(held(answer("uam-control:cap:req", "computerUse", "Allow")) == "Allow Computer Use for this chat", "Phone Allow for Computer Use waits for the desktop");
 		Require(held(answer("uam-control:cap:req", "chatCreate", "Allow")) == "Allow the agent to start a new chat", "Phone Allow for a new chat waits for the desktop");
 		Require(held(answer("uam-control:cap:req", "goalCreate", "Allow")) == "Allow the agent to create a goal", "Phone Allow for a goal waits for the desktop");
 		Require(!held(answer("uam-control:cap:req", "goalCreate", Json::array({"Allow"}))).empty(), "The handler's list form is held too");
-		Require(!LooseningRequest("resolveAcpUserInput", answer("uam-control:cap:req", "computerUse", "Allow"), nullptr).empty(), "An unknown chat cannot skip the hold");
+		Require(!LooseningRequest("resolveAcpUserInput", answer("uam-control:cap:req", "goalCreate", "Allow"), nullptr).empty(), "An unknown chat cannot skip the hold");
 		Require(!held({{"chatId", "c"}, {"requestId", "uam-control:cap:req"}, {"answers", {{"goalCreate", "Allow"}, {"userQuestion", "yes"}}}}).empty(),
 		    "Mixing an Allow with another answer is still held");
 		// Deny, question answers and provider-owned requests apply from the phone.
-		for (const char* question : {"computerUse", "chatCreate", "goalCreate"})
+		for (const char* question : {"chatCreate", "goalCreate"})
 			Require(held(answer("uam-control:cap:req", question, "Deny")).empty(), "A phone Deny applies directly");
 		Require(held(answer("uam-control:cap:req", "userQuestion", "Allow")).empty(), "A question answer applies directly, whatever its text");
-		Require(held(answer("acp-request-7", "computerUse", "Allow")).empty() && held(answer("UAM-CONTROL:cap:req", "computerUse", "Allow")).empty(),
+		Require(held(answer("acp-request-7", "goalCreate", "Allow")).empty() && held(answer("UAM-CONTROL:cap:req", "goalCreate", "Allow")).empty(),
 		    "Only ids the handler routes to UAM Control are held");
 		Require(held({{"chatId", "c"}, {"requestId", "uam-control:cap:req"}, {"answers", "Allow"}}).empty(), "Malformed answers fail in the handler instead");
+	}
+
+	void ComputerUseIsAnsweredOnlyOnTheDesktop()
+	{
+		const auto answers = [](const char* request, const Json& values) { return AnswersComputerUse("resolveAcpUserInput", {{"chatId", "c"}, {"requestId", request}, {"answers", values}}); };
+		for (const char* choice : {"Allow", "Deny"})
+		{
+			Require(answers("uam-control:cap:req", {{"computerUse", choice}}), "Turning Computer Use on is answered on the desktop");
+			Require(answers("uam-control:app-access:17", {{"computerUse", Json::array({choice})}}), "Each app is answered on the desktop");
+		}
+		Require(answers("uam-control:app-access:17", {{"goalCreate", "Allow"}}) && answers("uam-control:app-access:17", "Allow"), "An app request is refused whatever the answer looks like");
+		Require(answers("uam-control:cap:req", {{"userQuestion", "yes"}, {"computerUse", "Allow"}}), "Mixing it with another answer is refused too");
+		Require(!answers("uam-control:cap:req", {{"goalCreate", "Allow"}}) && !answers("uam-control:cap:req", {{"userQuestion", "computerUse"}}), "Other UAM cards stay answerable");
+		Require(!answers("acp-request-7", {{"computerUse", "Allow"}}) && !AnswersComputerUse("sendAcpPrompt", {{"requestId", "uam-control:app-access:17"}}), "Provider questions and other actions are untouched");
+		Require(!AnswersComputerUse("resolveAcpUserInput", Json::array()) && !AnswersComputerUse("resolveAcpUserInput", {{"requestId", 7}}), "Malformed requests fail in the handler instead");
 	}
 
 	void DesktopConfirmationQueueBoundsAndExpiry()
@@ -860,6 +874,7 @@ int main(int argc, char** argv)
 	    {"TransferredEnvelopeFinalAllowlist", TransferredEnvelopeFinalAllowlist},
 	    {"DesktopConfirmationGatesOnlyLoosening", DesktopConfirmationGatesOnlyLoosening},
 	    {"DesktopConfirmationHoldsUamApprovalAllow", DesktopConfirmationHoldsUamApprovalAllow},
+	    {"ComputerUseIsAnsweredOnlyOnTheDesktop", ComputerUseIsAnsweredOnlyOnTheDesktop},
 	    {"DesktopConfirmationQueueBoundsAndExpiry", DesktopConfirmationQueueBoundsAndExpiry},
 	};
 	// clang-format on

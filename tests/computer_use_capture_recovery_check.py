@@ -161,6 +161,7 @@ int main()
     {
         Harness h;
         h.listed_targets = {CurrentTarget(7, "Firefox — UAM Canvas Input Test")};
+        h.applications = {{7, {"org.mozilla.firefox", "Firefox"}}};
         std::string error;
         const auto target = h.ResolveRequestedTarget("Firefox UAM Canvas Input Test", &error);
         ok &= Check(target && target->id == 42 && error.empty(), "title without separator must resolve");
@@ -171,6 +172,7 @@ int main()
             CurrentTarget(7, "Firefox — First Window"),
             {"window", 43, 7, "Firefox — Second Window"},
         };
+        h.applications = {{7, {"org.mozilla.firefox", "Firefox"}}};
         std::string error;
         const auto target = h.ResolveRequestedTarget("firefox", &error);
         ok &= Check(!target && error.find("ambiguous") != std::string::npos, "ambiguous same-app query must reject");
@@ -211,7 +213,7 @@ int main()
             ok &= Check(target && target->id == 43, "an app must be found by its name when its window title does not contain it");
         }
         const auto titled = h.ResolveRequestedTarget("ideas.txt", &error);
-        ok &= Check(titled && titled->id == 42, "a window title must still resolve when no app matches");
+        ok &= Check(!titled && error.find("titles mention it") != std::string::npos && error.ends_with(": 42"), "a window that only mentions the name must be offered with its app, not selected");
     }
     {
         Harness h;

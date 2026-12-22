@@ -405,6 +405,7 @@ UAM_TEST(ComputerUseToolSurfaceIsSmallBoundedAndAnnotated)
 #endif
 	for (const std::string& text : {tools[0].value("description", ""), tools[0]["inputSchema"]["properties"]["target"].value("description", "")})
 		UAM_ASSERT_EQ(text.find("opened automatically") != std::string::npos, opens_applications);
+	UAM_ASSERT(tools[0].value("description", "").find("asked in UAM to allow each app") != std::string::npos);
 	UAM_ASSERT_EQ(tools[1]["inputSchema"]["properties"]["durationMs"].value("maximum", 0), 2000);
 	UAM_ASSERT(tools[1]["inputSchema"]["properties"].contains("elementId"));
 	UAM_ASSERT(tools[1]["inputSchema"]["properties"].contains("clickCount"));
@@ -1018,6 +1019,131 @@ UAM_TEST(ComputerUseApprovalRevokesChangedTurnChatProviderHostAndPermission)
 		UAM_ASSERT(!fixture.app.uam_control_capabilities.front().pending_approval.has_value());
 		UAM_ASSERT(!fixture.Chat().computer_use_enabled);
 		UAM_ASSERT(!fs::exists(fixture.TaskPath()));
+	}
+}
+
+namespace
+{
+	/// A chat with Computer Use on, whose running turn is waiting to use an application.
+	struct ApplicationRequestFixture : ComputerApprovalFixture
+	{
+		ApplicationRequestFixture()
+		{
+			UAM_ASSERT(Allow(Queue()));
+			Ask("Safari", "com.apple.Safari");
+		}
+		fs::path RequestPath() const { return TaskPath().parent_path() / uam::computer_use::kApplicationRequestFile; }
+		nlohmann::json Control() const { return nlohmann::json::parse(ReadFile(TaskPath().parent_path() / "control.json")); }
+		void Ask(const std::string& name, const std::string& identity, std::int64_t lifetime_ms = 60'000)
+		{
+			const nlohmann::json request = {{"id", "request-" + name}, {"applicationId", identity}, {"applicationTitle", name},
+			    {"expiresAt", uam::time::SystemEpochMillisecondsNow() + lifetime_ms}};
+			UAM_ASSERT(uam::io::WriteTextFile(RequestPath(), request.dump()));
+			(void)uam::ComputerUseService::Poll(app, Chat().id);
+		}
+		std::optional<uam::AcpPendingUserInputState> Card() { return uam::UamControlService::PendingApprovalForChat(app, Chat().id); }
+		bool Answer(const std::string& answer, std::string* error = nullptr)
+		{
+			const auto card = Card();
+			UAM_ASSERT(card.has_value());
+			return uam::UamControlService::ResolveApproval(app, Chat().id, card->request_id_json, {{"computerUse", {answer}}}, error);
+		}
+	};
+}
+
+UAM_TEST(ComputerUseEachApplicationNeedsItsOwnAnswerInEveryPermissionMode)
+{
+	for (const char* mode : {"", "default", "acceptEdits", "yolo"})
+	{
+		ApplicationRequestFixture fixture;
+		fixture.Chat().approval_mode = mode;
+		const auto card = fixture.Card();
+		UAM_ASSERT(card.has_value());
+		UAM_ASSERT_EQ(card->questions.front().id, std::string("computerUse"));
+		UAM_ASSERT(card->questions.front().question.find("Safari") != std::string::npos);
+		UAM_ASSERT(card->questions.front().question.find("com.apple.Safari") != std::string::npos);
+		UAM_ASSERT(!uam::UamControlService::ResolveApproval(fixture.app, fixture.Chat().id, card->request_id_json, {{"computerUse", {"Maybe"}}}));
+		UAM_ASSERT(!uam::UamControlService::ResolveApproval(fixture.app, fixture.Chat().id, card->request_id_json + "0", {{"computerUse", {"Allow"}}}));
+		UAM_ASSERT(!fixture.Control().contains(uam::computer_use::kApprovedApplicationsField));
+		UAM_ASSERT(fixture.Answer("Allow"));
+		UAM_ASSERT_EQ(fixture.Control()[uam::computer_use::kApprovedApplicationsField], nlohmann::json::array({"com.apple.Safari"}));
+		UAM_ASSERT(!fs::exists(fixture.RequestPath()) && !fixture.Card().has_value());
+		// The first answer covers one application only.
+		fixture.Ask("Terminal", "com.apple.Terminal");
+		UAM_ASSERT(fixture.Card().has_value());
+		UAM_ASSERT(fixture.Answer("Deny"));
+		UAM_ASSERT_EQ(fixture.Control()[uam::computer_use::kApprovedApplicationsField], nlohmann::json::array({"com.apple.Safari"}));
+		UAM_ASSERT_EQ(fixture.Control()[uam::computer_use::kDeniedApplicationsField], nlohmann::json::array({"com.apple.Terminal"}));
+	}
+}
+
+UAM_TEST(ComputerUseApplicationAnswersLastUntilStopAndDeniesUntilTheNextMessage)
+{
+	ApplicationRequestFixture fixture;
+	UAM_ASSERT(fixture.Answer("Allow"));
+	fixture.Ask("Terminal", "com.apple.Terminal");
+	UAM_ASSERT(fixture.Answer("Deny"));
+	std::string error;
+	// An automatic turn on the same message is not the user changing their mind.
+	UAM_ASSERT(uam::ComputerUseService::PersistTrustedTask(fixture.app, fixture.Chat().id, "Open Safari and inspect my original task.", &error, false));
+	UAM_ASSERT(fixture.Control().contains(uam::computer_use::kDeniedApplicationsField));
+	fixture.Ask("Mail", "com.apple.mail");
+	UAM_ASSERT(uam::ComputerUseService::PersistTrustedTask(fixture.app, fixture.Chat().id, "Now use Terminal", &error));
+	UAM_ASSERT(!fixture.Control().contains(uam::computer_use::kDeniedApplicationsField));
+	UAM_ASSERT_EQ(fixture.Control()[uam::computer_use::kApprovedApplicationsField], nlohmann::json::array({"com.apple.Safari"}));
+	// A new message closes the previous message's card.
+	UAM_ASSERT(!fs::exists(fixture.RequestPath()) && !fixture.Card().has_value());
+	fixture.Ask("Mail", "com.apple.mail");
+	UAM_ASSERT(uam::ComputerUseService::SetControlState(fixture.app, fixture.Chat().id, "stopped", &error));
+	UAM_ASSERT(!fixture.Control().contains(uam::computer_use::kApprovedApplicationsField));
+	UAM_ASSERT(!fs::exists(fixture.RequestPath()) && !fixture.Card().has_value());
+}
+
+UAM_TEST(ComputerUseApplicationRequestEndsWithItsTurn)
+{
+	{
+		ApplicationRequestFixture fixture;
+		(void)uam::UamControlService::DeclinePendingApprovalForSession(fixture.app, fixture.Session(), "The turn was cancelled.");
+		UAM_ASSERT(!fs::exists(fixture.RequestPath()) && !fixture.Card().has_value());
+	}
+	{
+		ApplicationRequestFixture fixture;
+		uam::UamControlService::RevokeForSession(fixture.app, fixture.Session());
+		UAM_ASSERT(!fs::exists(fixture.RequestPath()) && !fixture.Card().has_value());
+	}
+	{
+		ApplicationRequestFixture fixture;
+		fixture.Session().processing = false;
+		// A finished turn leaves no card behind.
+		UAM_ASSERT(!fixture.Card().has_value());
+		fixture.app.cli_terminals.push_back(std::make_unique<uam::CliTerminalState>());
+		fixture.app.cli_terminals.back()->attached_chat_id = fixture.app.cli_terminals.back()->frontend_chat_id = fixture.Chat().id;
+		fixture.app.cli_terminals.back()->running = true;
+		fixture.app.cli_terminals.back()->turn_state = uam::CliTerminalTurnState::Idle;
+		UAM_ASSERT(!fixture.Card().has_value());
+		fixture.app.cli_terminals.back()->turn_state = uam::CliTerminalTurnState::Busy;
+		// CLI View shows the same card.
+		UAM_ASSERT(fixture.Card().has_value());
+		fixture.app.cli_terminals.clear();
+	}
+	{
+		// Nobody answered and the agent stopped asking.
+		ApplicationRequestFixture fixture;
+		const auto card = fixture.Card();
+		UAM_ASSERT(card.has_value());
+		fixture.app.computer_use_by_chat_id.at(fixture.Chat().id).application_request_expires_at_ms = 1;
+		fixture.Ask("Safari", "com.apple.Safari", -1);
+		UAM_ASSERT(!fixture.Card().has_value());
+		UAM_ASSERT(!uam::UamControlService::ResolveApproval(fixture.app, fixture.Chat().id, card->request_id_json, {{"computerUse", {"Allow"}}}));
+		UAM_ASSERT(!fixture.Control().contains(uam::computer_use::kApprovedApplicationsField));
+	}
+	{
+		ApplicationRequestFixture fixture;
+		fixture.Chat().approval_mode = "plan";
+		std::string error;
+		UAM_ASSERT(!fixture.Answer("Allow", &error));
+		UAM_ASSERT(error.find("Plan mode") != std::string::npos);
+		UAM_ASSERT(fixture.Answer("Deny"));
 	}
 }
 
