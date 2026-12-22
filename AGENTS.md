@@ -76,11 +76,10 @@ cmake -S . -B Builds -DUAM_PACKAGE_REMOTE_RUNNERS=OFF
 cmake --build Builds --config Release
 ```
 
-Windows must initialize MSVC first:
+Windows uses the same commands in the **x64 Native Tools Command Prompt** from the Start menu, which every Visual Studio and Build Tools edition adds:
 
 ```bat
-call "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
-# Local build without packaged SSH helpers; see docs/building.md to package them.
+rem Local build without packaged SSH helpers; see docs/building.md to package them.
 cmake -S . -B Builds -DUAM_PACKAGE_REMOTE_RUNNERS=OFF
 cmake --build Builds --config Release
 ```
@@ -89,8 +88,8 @@ cmake --build Builds --config Release
 
 CMake enforces the build directory must be inside `Builds/`. Use one of:
 
-- `cmake -S . -B Builds`
-- `cmake -S . -B Builds/<name>`
+- `cmake -S . -B Builds -DUAM_PACKAGE_REMOTE_RUNNERS=OFF`
+- `cmake -S . -B Builds/<name> -DUAM_PACKAGE_REMOTE_RUNNERS=OFF`
 
 CLion default `cmake-build-*` directories are also accepted.
 

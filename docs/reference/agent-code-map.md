@@ -197,6 +197,7 @@ CMake options (all default `ON`):
 -DUAM_ENABLE_RUNTIME_CLAUDE_CLI=ON
 -DUAM_ENABLE_RUNTIME_OPENCODE_CLI=ON
 -DUAM_ENABLE_RUNTIME_COPILOT_CLI=ON
+-DUAM_ENABLE_RUNTIME_ANTIGRAVITY_CLI=ON
 ```
 
 Disabling a flag excludes that runtime from the registry. Removed runtime flags for old structured providers, Ollama, and RAG intentionally fail configuration.
@@ -228,7 +229,7 @@ Builds/Release/universal_agent_manager.exe   (CEF's bootstrap.exe; loads univers
 Tests:
 
 ```bash
-cmake -S . -B Builds/tests -DCMAKE_BUILD_TYPE=Debug -DUAM_BUILD_TESTS=ON
+cmake -S . -B Builds/tests -DCMAKE_BUILD_TYPE=Debug -DUAM_BUILD_TESTS=ON -DUAM_PACKAGE_REMOTE_RUNNERS=OFF
 cmake --build Builds/tests --config Debug
 ctest --test-dir Builds/tests -C Debug --output-on-failure
 ```

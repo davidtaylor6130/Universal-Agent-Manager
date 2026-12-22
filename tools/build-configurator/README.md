@@ -1,8 +1,8 @@
 # Build UAM
 
-Open **Build UAM.command** on macOS or **Build UAM.bat** on Windows. Install Python 3 from python.org if the launcher requests it. A local browser page lets you select its listed providers, optional features and a new output folder inside `Builds/`. See the provider-exclusion gap below before using it for an organisation-restricted build.
+Open **Build UAM.command** on macOS or **Build UAM.bat** on Windows. A local browser page lets you select providers, optional features and a new output folder inside `Builds/`. The page needs Python 3; without it the launcher says how to install it and opens the terminal menu of `build.sh` or `build.ps1` instead.
 
-Click **Check prerequisites**. Install any missing tools named by the page: Node.js LTS, CMake, Apple command line tools on macOS or Visual Studio Build Tools with **Desktop development with C++** on Windows. The configurator finds installed Visual Studio tools and initializes their environment itself. An internet connection is needed to download locked frontend packages, CEF and zlib when the toolchain does not already provide it. CMake dependency sources and binaries remain inside the selected build folder. Frontend dependencies are installed in the selected source folder’s `UI-V2/node_modules`.
+Click **Check prerequisites**. It names every missing tool with the command that installs it: Node.js, CMake 3.24 or newer, Apple command line tools on macOS or Visual Studio Build Tools with **Desktop development with C++** on Windows. The configurator finds installed Visual Studio tools, including Build Tools and Preview editions, and initializes their environment itself. An internet connection is needed to download locked frontend packages, CEF and zlib when the toolchain does not already provide it. CMake dependency sources and binaries remain inside the selected build folder. Frontend dependencies are installed in the selected source folder’s `UI-V2/node_modules`.
 
 Click **Build UAM**. Progress and the latest compiler output appear on the page. The full log is `<build-folder>/configurator-build.log`. After success, use **Launch UAM** or **Open build folder**. Launch starts this artifact directly with its own data folder at `<build-folder>/data`, so it can run beside an installed UAM. Keep the launcher window open until the build finishes. Builds never install or update provider CLIs; selected providers still need their own CLI installation to run chats.
 
@@ -10,7 +10,7 @@ The configurator protects existing build directories. It reuses only output mark
 
 ## Optional feature flags
 
-CMake feature and all six provider flags default to **ON**. **Known configurator gap:** the browser configurator currently enumerates only Gemini, Codex, Claude, OpenCode and Copilot; it does not emit an Antigravity flag, so a restricted selection can leave Antigravity enabled by default. Use explicit CMake flags for a restricted profile until this is fixed. Set at least one `UAM_ENABLE_RUNTIME_<GEMINI|CODEX|CLAUDE|OPENCODE|COPILOT|ANTIGRAVITY>_CLI=ON`.
+All six provider flags and the feature flags below default to **ON** unless marked opt-in. The configurator passes an explicit flag for every provider, so one you untick is left out of the app and its SSH helper. Set at least one `UAM_ENABLE_RUNTIME_<GEMINI|CODEX|CLAUDE|OPENCODE|COPILOT|ANTIGRAVITY>_CLI=ON`.
 
 | CMake flag | ON includes | OFF excludes |
 | --- | --- | --- |
@@ -30,9 +30,9 @@ cmake -S . -B Builds/minimal -DUAM_PACKAGE_REMOTE_RUNNERS=OFF -DUAM_ENABLE_RUNTI
 cmake --build Builds/minimal --config Release --target universal_agent_manager
 ```
 
-The default build configuration enables all optional features and all six provider flags; CI and release verification must check the actual selected artifact profile. The configurator workflow runs its focused unit tests without additional application builds. Configurator regressions run with `python3 tools/build-configurator/test_configurator.py`.
+The default build configuration enables all six providers, computer use, SSH and phone access; the opt-in features (external VCS adapters, webhook triggers and the custom ACP agent) stay off until their flag is set. CI and release verification must check the actual selected artifact profile. The configurator workflow runs its focused unit tests without additional application builds. Configurator regressions run with `python3 tools/build-configurator/test_configurator.py`, and those of `build.sh` and `build.ps1` with `python3 tools/build-configurator/test_build_scripts.py`, which replaces every build tool with a stand-in.
 
-Local configurator, `build.sh` and `build.ps1` builds reserve one `X.Y.Z-alpha-Q` version per requested build. Linked worktrees share a locked counter in the main checkout’s ignored `Builds/local-versions/` folder. The release version and remote runner protocol version stay unchanged. To reserve a version for separately packaged local artifacts without starting a build:
+Local configurator, `build.sh` and `build.ps1` builds reserve one `X.Y.Z-alpha-Q` version per requested build. Linked worktrees share a locked counter in the main checkout’s ignored `Builds/local-versions/` folder. A network share that refuses file locks, such as SMB on macOS, still works: the lock then sits in this computer’s temporary folder, so its own builds never share a number, and only two computers building from the same share at the same moment could show the same label. The release version and remote runner protocol version stay unchanged. To reserve a version for separately packaged local artifacts without starting a build:
 
 ```sh
 cmake -DUAM_SOURCE_DIR="/absolute/path/to/source" -P cmake/local_build_version.cmake

@@ -27,11 +27,11 @@ namespace
 	{
 		explicit ReadFailureInjection(const fs::path& path)
 		{
-			uam::io::t_read_failure_path_for_tests = path;
+			uam::io::ReadFailurePathForTests() = path;
 		}
 		~ReadFailureInjection()
 		{
-			uam::io::t_read_failure_path_for_tests.clear();
+			uam::io::ReadFailurePathForTests().clear();
 		}
 	};
 } // namespace
