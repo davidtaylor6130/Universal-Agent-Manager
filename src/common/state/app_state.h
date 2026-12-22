@@ -1621,6 +1621,8 @@ namespace uam
 		std::shared_ptr<DataFolderSettingsService> data_folder_settings;
 		std::shared_ptr<ExecutionRoutingService> execution_routing_service;
 		/// The gate every process start asks before it runs on a computer; null in tools and tests that do not create it.
+		/// True from startup until a chat is chosen for the first time, so earlier saves keep the remembered chat.
+		bool chat_selection_pending = false;
 		std::shared_ptr<host_admission::HostAdmission> host_admission;
 		/// Load reading per computer from the host load signal. Unset, or an unknown reading, means slot counts only.
 		std::function<host_admission::LoadSample(const std::string& host_id)> host_load_sample;

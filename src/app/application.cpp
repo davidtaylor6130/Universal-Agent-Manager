@@ -922,6 +922,7 @@ bool Application::InitializeState()
 	}
 	if (m_app.status_line != status_before_settings) m_settingsLoadNotice = m_app.status_line;
 	m_settingsLoaded = true;
+	m_app.chat_selection_pending = true;
 	m_app.storage_retention_service = std::make_shared<uam::StorageRetentionService>(m_dataRootLock);
 	m_app.pr_watch_service = std::make_shared<uam::PrWatchService>(m_app.data_root);
 	m_app.timer_service = std::make_shared<uam::TimerService>(m_app.data_root);
