@@ -10,6 +10,7 @@
 #include "common/paths/app_paths.h"
 #include "common/paths/path_utils.h"
 #include "common/runtime/acp/acp_model_json.h"
+#include "common/runtime/acp/acp_session_state_helpers.h"
 #include <fstream>
 #include "common/provider/provider_ids.h"
 #include "common/utils/uuid.h"
@@ -960,19 +961,22 @@ namespace uam
 	namespace
 	{
 		/// Saved work-in-flight claims only. The persisted chat-recovery preference is a setting, not work, so it is left to
-		/// CleanupSettled, which also refuses it for Port back and Discard.
-		bool ChildWorkSettled(const ChatSession& chat)
+		/// CleanupSettled, which also refuses it for Port back and Discard. The helper process counts until its removal is
+		/// confirmed, unless the caller sees it idle between turns. Its control token and last turn identity stay saved after
+		/// that removal, so on their own they are not a claim.
+		bool ChildWorkSettled(const ChatSession& chat, bool idle_process_observed = false)
 		{
 			return !chat.imported_read_only && !chat.side_cleanup_requested && !chat.managed_followup_input_unavailable &&
 			    !chat.routing_reservation_pending && !chat.native_session_reset_pending && !chat.acp_queue_storage_error &&
 			    !chat.acp_queue_held && chat.acp_queued_prompts.empty() && chat.acp_unsent_prompt_recoveries.empty() &&
 			    !chat.passive_queued_prompt_archive && chat.acp_dispatched_queued_prompt_count == 0 && !chat.AwaitsAutomationApproval() &&
-			    !chat.remote_turn_reconnect_pending && !chat.remote_process_exists && !chat.remote_manual_compaction_pending &&
+			    !chat.remote_turn_reconnect_pending && (!chat.remote_process_exists || (idle_process_observed && chat.remote_active_turn_id.empty())) &&
+			    !chat.remote_manual_compaction_pending &&
 			    !chat.remote_stop_cleanup_pending && !chat.remote_restart_pending &&
 			    chat.remote_recovery_state.empty() && !chat.remote_source_exit_pending && chat.remote_interaction_responses.empty() &&
-			    chat.remote_process_control_token.empty() && chat.remote_prompt_delivery_session_id.empty() &&
+			    chat.remote_prompt_delivery_session_id.empty() &&
 			    chat.remote_prompt_delivery_id.empty() && chat.remote_prompt_delivery_payload.empty() &&
-			    chat.remote_prompt_delivery_input_ids.empty() && chat.remote_pending_requests.empty() && chat.remote_active_turn_id.empty();
+			    chat.remote_prompt_delivery_input_ids.empty() && chat.remote_pending_requests.empty();
 		}
 		bool CleanupSettled(const ChatSession& chat)
 		{
@@ -1123,6 +1127,7 @@ namespace uam
 			if (HasPendingAgentInputForWorkspace(app, chat) ||
 			    std::ranges::any_of(app.pending_acp_remote_stops, [&](const auto& stop) { return stop && stop->chat_id == chat.id; }) ||
 			    std::ranges::any_of(app.acp_process_stop_tasks, [&](const auto& stop) { return stop.chat_id == chat.id; }) ||
+			    AcpStopInProgress(app, chat.id) || AcpStopExitUnobserved(app, chat.id) ||
 			    !CleanupSettled(chat) || app.worktree_operation_chat_ids.contains(chat.id) || app.worktree_launch_preparations.contains(chat.id) ||
 			    app.pending_chat_save_at_by_chat_id.contains(chat.id) || app.pending_chat_save_tasks.contains(chat.id) ||
 			    app.chat_save_failures_by_chat_id.contains(chat.id) || app.pending_chat_save_retry_owners.contains(chat.id) ||
@@ -1130,7 +1135,8 @@ namespace uam
 			    app.execution_routing_reserved_chat_ids.contains(chat.id) || app.execution_routing_waits.contains(chat.id) ||
 			    app.agent_startup_stop_deadline_steady_ms.contains(chat.id) || (branch != app.branch_preparations.end() && !branch->second.expired()) ||
 			    AgentRunScheduler::HasPendingInitialMention(app, chat.id) ||
-			    (chat.id != root_id && std::ranges::any_of(app.acp_sessions, [&](const auto& session) { return session && session->chat_id == chat.id; })) ||
+			    // Cleanup removes the folder, so a child's process must have stopped; the stopped session it leaves behind is not work.
+			    (chat.id != root_id && std::ranges::any_of(app.acp_sessions, [&](const auto& session) { return session && session->chat_id == chat.id && (session->running || !AcpSessionHasNoLiveWork(*session)); })) ||
 			    std::ranges::any_of(app.cli_terminals, [&](const auto& terminal) { return terminal && (terminal->running || terminal->should_launch || terminal->worktree_launch_pending) && (terminal->attached_chat_id == chat.id || terminal->frontend_chat_id == chat.id); }))
 			{ Fail(error, "Stop the parent and managed child runtimes and wait for input, recovery and saves to settle before cleanup."); return {}; }
 			family->identities.emplace_back(chat.id, CleanupIdentity(chat));
@@ -1152,9 +1158,9 @@ namespace uam
 		return family;
 	}
 
-	bool ManagedSubagentControlService::ChildInputSettled(const ChatSession& chat)
+	bool ManagedSubagentControlService::ChildInputSettled(const ChatSession& chat, bool idle_process_observed)
 	{
-		return ChildWorkSettled(chat);
+		return ChildWorkSettled(chat, idle_process_observed);
 	}
 
 	bool ManagedSubagentControlService::SavedRootLinkMatches(const ChatSession& root, const ChatSession& child)

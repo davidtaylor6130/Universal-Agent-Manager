@@ -2843,9 +2843,11 @@ For desktop observation and input, use only the provider's built-in controller; 
 								    return;
 							    }
 						    }
+						    // A workspace failure already held this message with its own reason, which says how to recover.
+						    const bool explained = owner->queue_held && owner->lifecycle_state == kAcpLifecycleError && !owner->last_error.empty();
 						    owner->queue_held = current->acp_queue_held = true;
 						    owner->reconnect_pending = false;
-						    owner->last_error = "This message is held because UAM could not confirm it was accepted.";
+						    if (!explained) owner->last_error = "This message is held because UAM could not confirm it was accepted.";
 						    LogDirectAdmissionHeld(*probe);
 						    ScheduleChatSave(app, *current, 0.0);
 					    }, DurableAdmissionFailurePurpose::Prompt, [probe](AdmissionCompletionFacts facts) noexcept
