@@ -3360,7 +3360,8 @@ namespace uam
 					return false;
 				}
 				if (result.status.managed_repository && ManagedSourceHasConflicts(repository, source, staged, mirror, contracted, result.message)) return false;
-				diff_result = RunCommand(BuildGitCommandInDirectory(worktree, "diff --binary --cached " + uam::shell::EscapeArg(base_ref)));
+				// Personal Git settings such as diff.noprefix must not change what git apply reads back.
+				diff_result = RunCommand(BuildGitCommandInDirectory(worktree, "diff --binary --no-color --no-ext-diff --no-textconv --src-prefix=a/ --dst-prefix=b/ --cached " + uam::shell::EscapeArg(base_ref)));
 				if (diff_result.output_truncated) result.message = "The chat's changes are too large to port as one patch.";
 				else if (!CommandSucceeded(diff_result)) result.message = CommandOutputAndErrorOr(diff_result, "Git could not write the chat's changes as a patch.");
 				return result.message.empty();

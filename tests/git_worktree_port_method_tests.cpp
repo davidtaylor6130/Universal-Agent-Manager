@@ -538,6 +538,7 @@ UAM_TEST(GitWorktreeCleanupAcceptsFinishedChildWithStoppedSession)
 	for (const bool discard : {false, true})
 	{
 		PortFixture fixture("patch");
+		fs::remove(fixture.worktree / "private.txt"); // Port back keeps a worktree that holds ignored files.
 		const auto run_id = AddFinishedWorktreeChild(fixture);
 		const auto child_id = fixture.app.hidden_agent_chat_ownership.chats.front().id;
 		auto session = std::make_unique<uam::AcpSessionState>();
@@ -1312,6 +1313,25 @@ UAM_TEST(GitWorktreePatchPortKeepsCommitsOnlyTheChatBranchHolds)
 		UAM_ASSERT_EQ(ported.message.find("branch " + branch) != std::string::npos, own_branch);
 		UAM_ASSERT_EQ(fs::exists(fixture.worktree), own_branch);
 		UAM_ASSERT_EQ(PortGitOutput(fixture.source, "rev-parse refs/heads/" + branch), fixture.chat_head);
+	}
+}
+
+UAM_TEST(GitWorktreePatchPortIgnoresPersonalDiffSettings)
+{
+	if (!GitAvailableForTests()) return;
+	for (const std::string setting : {"diff.noprefix true", "diff.mnemonicPrefix true", "color.ui always"})
+	{
+		PortFixture fixture("patch");
+		UAM_ASSERT(uam::io::WriteTextFile(fixture.source / "index.txt", "same\n"));
+		UAM_ASSERT(uam::io::WriteTextFile(fixture.source / "src" / "index.txt", "same\n"));
+		SourceCommit(fixture, "two files of one name");
+		WorktreeGit(fixture, "merge -m catch-up " + fixture.source_head);
+		UAM_ASSERT(uam::io::WriteTextFile(fixture.worktree / "src" / "index.txt", "changed\n"));
+		UAM_ASSERT(RunGitForTest(fixture.source, "config " + setting));
+		const uam::GitWorktreeOperationResult ported = Port(fixture);
+		if (!ported.ok) throw TestFailure(setting + ": " + ported.message);
+		UAM_ASSERT_EQ(uam::io::ReadTextFile(fixture.source / "src" / "index.txt"), "changed\n");
+		UAM_ASSERT_EQ(uam::io::ReadTextFile(fixture.source / "index.txt"), "same\n");
 	}
 }
 
