@@ -1067,6 +1067,8 @@ export interface VcsChangedFile {
   deletions: number
   binary: boolean
   contentFingerprint?: string
+  /** SVN: an unchanged item of svn:externals, or anything inside an external folder: no local change of this working copy. */
+  external?: boolean
 }
 
 export interface VcsCommitStatus {

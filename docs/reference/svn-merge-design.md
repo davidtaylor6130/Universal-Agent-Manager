@@ -31,9 +31,9 @@ Both cases use the automatic merge of SVN 1.8 and newer: `svn merge ^/<source>` 
 UAM refuses Merge with one plain line, before running anything, when:
 
 - the chat's agent or terminal is working, another chat sharing the working copy is working or busy, or a chat in a local snapshot of it is porting back (the same fence as Update and Resolve, held until the merge or its abort finishes);
-- the working copy has local changes, conflicts or a lock left by an interrupted command (`svn status` shows anything other than unversioned files, or `svnversion` reports `M`);
+- the working copy has local changes, conflicts or a lock left by an interrupted command (`svn status` shows anything other than unversioned files and unchanged externals, or `svnversion` reports `M`);
 - its own branch has newer commits than the working copy, because SVN would refuse the merge's commit; the panel advises **Update** first;
-- an unversioned or ignored item is where the merge would put a file. SVN leaves such a file out, exits successfully and records it as merged. The dry run runs again just before the real merge, and if the real merge still leaves something out the panel says so and does not offer to commit it;
+- an unversioned, ignored or external item is where the merge would put a file. SVN leaves such a file out, exits successfully and records it as merged. The dry run runs again just before the real merge, and if the real merge still leaves something out the panel says so and does not offer to commit it;
 - its items are at mixed revisions (`svnversion` shows a range such as `3:5`) or part of it is switched (`S`). SVN refuses a reintegrate merge in that state and a sync merge into it records misleading merge tracking, so the panel offers **Update** first, and Merge is enabled after the working copy is at one revision;
 - the workspace is a subfolder of the checkout, the target is a tag (a path under the layout's tags folder), or the working copy is sparse (`--depth` below infinity). Merge tracking is recorded on the folder merged into, so a merge into part of a branch splits its history;
 - the server's merge tracking cannot be read. UAM does not merge without it, because a later merge could then apply the same revisions twice.
@@ -68,8 +68,8 @@ Real-svn cases against disposable `file://` repositories, skipped without `svn` 
 - `SvnReintegrateMergeIntoTrunk`: a fully synced branch merges back into a trunk working copy; a branch that is still behind is refused.
 - `SvnMergeRefusesMixedRevisionsAndLocalChanges`, `SvnMergeAbortRestoresWorkingCopy` and `SvnMergeRefusesTagsAndSubfolders`.
 - `SvnMergeAbortKeepsFilesThePersonMade` and `SvnMergeAbortRefusesToReplaceFilesThePersonMade`: an abort never costs the person a file.
-- `SvnMergeRefusesWhatSvnWouldLeaveOut` and `SvnMergeReportsWhatSvnLeftOutAfterAll`: nothing is recorded as merged that was left out unnoticed.
-- `SvnMergeNeedsItsOwnBranchUpToDate` and `SvnMergeWithAConflictOnTheRootFolderIsStillAMerge`.
+- `SvnMergeRefusesWhatSvnWouldLeaveOut`, `SvnMergeReportsWhatSvnLeftOutAfterAll` and `SvnMergeIsRefusedWhereAnExternalIsInItsWay`: nothing is recorded as merged that was left out unnoticed.
+- `SvnMergeNeedsItsOwnBranchUpToDate`, `SvnMergeWithAConflictOnTheRootFolderIsStillAMerge` and `SvnMergeDoesNotCountExternalsAsLocalChanges`.
 - A remote case through the fake-SSH runner fixture already used for SVN commits, plus Vitest cases for the source choice, Preview, the merge-commit form and the remote-commit card.
 
 Windows coverage follows the existing real-svn cases. David's live check on his work server covers a real sync merge, a conflict and a merge commit.

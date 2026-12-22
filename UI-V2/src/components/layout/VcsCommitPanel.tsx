@@ -568,10 +568,12 @@ export function VcsCommitPanel() {
   const mergeInProgress = mergeAvailable && status.mergeInProgress === true
   const svnMerge = mergeInProgress && status.activeVcsType === 'svn' && activeSessionId ? svnMergesInProgress.get(activeSessionId) : undefined
   const skippedCount = svnMerge?.skipped.length ?? 0
-  const unmergedCount = status.changedFiles.filter((file) => rowConflict(status.activeVcsType, file.status)).length
+  // What svn:externals brings in belongs to another working copy: it neither blocks a merge nor waits to be resolved in one.
+  const ownChanges = status.changedFiles.filter((file) => !file.external)
+  const unmergedCount = ownChanges.filter((file) => rowConflict(status.activeVcsType, file.status)).length
   const currentBranch = status.activeVcsType === 'git' && !status.detachedHead ? status.branchOrRevision : ''
   // Untracked files never block a merge; every other change does, as native checks again before merging.
-  const uncommittedChanges = status.changedFiles.some((file) => file.status.trim() !== '??' && file.status.trim() !== '?')
+  const uncommittedChanges = ownChanges.some((file) => file.status.trim() !== '??' && file.status.trim() !== '?')
   const mergeBlockedReason = chatWorking ? "Stop the chat's agent before merging."
     : updating ? 'Wait for the update to finish.'
     : committing ? 'Wait for the commit to finish.'

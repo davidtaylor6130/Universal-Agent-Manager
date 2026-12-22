@@ -42,6 +42,9 @@ namespace uam
 		bool binary = false;
 		std::string content_fingerprint;
 		std::string previous_path;
+		/// SVN: an unchanged item of `svn:externals`, or anything inside an external folder. It belongs to another working copy, so it
+		/// is no local change of this one. A changed file external is not marked: svn keeps it in this working copy.
+		bool external = false;
 	};
 
 	struct VcsCommitStatus

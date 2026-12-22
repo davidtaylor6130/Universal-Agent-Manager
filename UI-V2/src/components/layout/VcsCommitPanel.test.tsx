@@ -665,6 +665,24 @@ describe('SVN merge review fixes', () => {
     expect(reason(merge)).toBe(expected)
   })
 
+  it('does not count what svn:externals brings in as a local change, but does count an edited external file', async () => {
+    const externals = [{ path: 'ext', status: 'X', external: true }, { path: 'h.txt', status: '    X', external: true }, { path: 'ext/a.txt', status: 'M', external: true }, { path: 'ext/b.txt', status: 'C', external: true }]
+    const show = async (changedFiles: { path: string; status: string }[], merging = false) => {
+      act(() => root.unmount())
+      root = createRoot(host)
+      useAppStore.setState({ getVcsCommitStatus: vi.fn(async () => svnStatus(changedFiles, merging)) as never })
+      await act(async () => root.render(<VcsCommitPanel />))
+    }
+    await show(externals)
+    expect(button('Merge')!.getAttribute('aria-disabled')).not.toBe('true')
+    expect(button('Merge')!.disabled).toBe(false)
+    await show([...externals, { path: 'edited.txt', status: 'M   X' }])
+    expect(reason(button('Merge')!)).toBe('Commit or revert the local changes before merging.')
+    // A conflict inside an external folder is not one this merge has to settle.
+    await show([...externals, { path: '.', status: ' M' }], true)
+    expect(host.textContent).not.toContain('before committing the merge.')
+  })
+
   it('labels the root merge-tracking row and disables Update while the merge is uncommitted', async () => {
     useAppStore.setState({ getVcsCommitStatus: vi.fn(async () => svnStatus([{ path: '.', status: ' M' }, { path: 'a.txt', status: 'M' }], true)) as never })
     await act(async () => root.render(<VcsCommitPanel />))

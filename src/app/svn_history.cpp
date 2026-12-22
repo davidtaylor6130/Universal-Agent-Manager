@@ -503,6 +503,11 @@ namespace uam::svn_history
 		return update;
 	}
 
+	bool IsExternalFile(const VcsChangedFile& file)
+	{
+		return file.status.size() > 4 && file.status[4] == 'X';
+	}
+
 	bool IsConflicted(const VcsChangedFile& file)
 	{
 		const std::string& code = file.status;
@@ -1051,12 +1056,12 @@ namespace uam::svn_history
 			if (!Succeeded(status)) { error = Failure(status, "SVN could not read this working copy.", "status"); return false; }
 			for (const VcsChangedFile& file : ParseSvnStatusOutput(status.output))
 			{
-				// Unversioned files may stay; an external's own folder (`X`) is not a change of this working copy.
-				if (file.status == "?" || file.status == "X") continue;
+				// Unversioned files may stay, and an external is not a change of this working copy.
+				if (file.status == "?" || file.external) continue;
 				if (IsConflicted(file)) { error = "Resolve the conflicts in this working copy before merging."; return false; }
 				if (file.status.starts_with('!')) { error = "'" + file.path + "' is missing from this working copy. Restore or delete it with svn before merging."; return false; }
 				if (file.status.size() > 2 && file.status[2] == 'L') { error = "This working copy is locked by an interrupted svn command. Run svn cleanup, then merge."; return false; }
-				error = "Commit or revert the local changes before merging.";
+				error = IsExternalFile(file) ? "'" + file.path + "' comes from svn:externals and has local changes. Commit or revert them before merging." : "Commit or revert the local changes before merging.";
 				return false;
 			}
 			if (text.find('M') != std::string::npos) { error = "Commit or revert the local changes before merging."; return false; }
@@ -1162,12 +1167,12 @@ namespace uam::svn_history
 			return files;
 		}
 
-		/// Items svn does not track here: unversioned and ignored ones.
+		/// Items svn does not track here: unversioned, ignored and external ones.
 		std::set<std::string> UntrackedItems(const std::vector<VcsChangedFile>& files)
 		{
 			std::set<std::string> items;
 			for (const VcsChangedFile& file : files)
-				if (file.status == "?" || file.status == "I") items.insert(ForwardSlashes(file.path));
+				if (file.status == "?" || file.status == "I" || file.external) items.insert(ForwardSlashes(file.path));
 			return items;
 		}
 
@@ -1191,13 +1196,18 @@ namespace uam::svn_history
 			const std::set<std::string> untracked = UntrackedItems(files);
 			std::vector<std::string> in_the_way = SkippedPaths(dry.output, untracked);
 			// svn merges an incoming folder into an unversioned one of the same name, but the dry run does not say which files inside
-			// it the merge would leave out.
+			// it the merge would leave out, nor that an external there makes the merge fail halfway.
 			std::set<std::string> incoming, folders;
 			for (const VcsHistoryPath& row : MergeRows(dry.output))
 			{
 				const std::string path = ForwardSlashes(row.path);
 				const std::string holder = untracked.contains(path) ? path : FolderHolding(untracked, path);
-				if (!holder.empty() && row.action.starts_with('A')) { incoming.insert(path); folders.insert(holder); }
+				if (holder.empty()) continue;
+				if (std::ranges::any_of(files, [&](const VcsChangedFile& file) { return file.external && ForwardSlashes(file.path) == holder; }))
+				{
+					if (std::ranges::find(in_the_way, holder) == in_the_way.end()) in_the_way.push_back(holder);
+				}
+				else if (row.action.starts_with('A')) { incoming.insert(path); folders.insert(holder); }
 			}
 			for (const std::string& folder : folders)
 				for (const std::string& file : UnversionedFiles(svn, folder))
@@ -1254,6 +1264,11 @@ namespace uam::svn_history
 				const bool copy = file.status.size() > 3 && file.status[3] == '+';
 				if (file.status == "?" || file.status == "I" || (file.status.front() == 'A' && !copy)) own.insert(ForwardSlashes(file.path));
 				else if ((file.status.front() == 'A' || file.status.front() == 'R') && copy) copied.push_back(file.path);
+				else if (IsExternalFile(file) && !file.external)
+				{
+					error = "'" + file.path + "' comes from svn:externals and has changes that aborting would undo. Commit or revert them, then abort the merge.";
+					return false;
+				}
 			}
 			// The merge's own copies came from the same path in a source its record names; any other copy is the person's.
 			const std::string root = ReadWorkingCopy(svn).root;
@@ -1464,6 +1479,7 @@ namespace uam
 		// Valid characters per status column; anything else is a header, summary or tree-conflict detail line.
 		static constexpr std::string_view columns[kSvnStatusCodeWidth] = {" ADMRCXI?!~", " MC", " L", " +", " SX", " KOTB", " C"};
 		std::vector<VcsChangedFile> files;
+		std::vector<std::string> external_folders;
 		std::size_t position = 0;
 		while (position < output.size())
 		{
@@ -1486,7 +1502,12 @@ namespace uam
 			if (!workspace.empty() && path.size() > workspace.size() + 1 && path.starts_with(workspace) &&
 			    (path[workspace.size()] == '/' || path[workspace.size()] == '\\'))
 				path.erase(0, workspace.size() + 1);
-			files.push_back({std::move(path), std::move(code), true});
+			VcsChangedFile file{std::move(path), std::move(code), true};
+			// svn lists an external folder first and what changed inside it afterwards.
+			const auto inside = [&](const std::string& folder) { return file.path.size() > folder.size() && file.path.starts_with(folder) && (file.path[folder.size()] == '/' || file.path[folder.size()] == '\\'); };
+			file.external = file.status.front() == 'X' || file.status == "    X" || std::ranges::any_of(external_folders, inside);
+			if (file.status.front() == 'X') external_folders.push_back(file.path);
+			files.push_back(std::move(file));
 		}
 		return files;
 	}

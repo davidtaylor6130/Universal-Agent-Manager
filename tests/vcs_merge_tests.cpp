@@ -829,3 +829,73 @@ UAM_TEST(SvnMergeWithAConflictOnTheRootFolderIsStillAMerge)
 		if (!committed.ok) throw TestFailure(committed.error);
 	}
 }
+
+UAM_TEST(SvnMergeDoesNotCountExternalsAsLocalChanges)
+{
+	if (!RealSvnAvailable()) return;
+	SvnMergeRepo fixture;
+	using Kind = uam::VcsMergeRequest::Kind;
+	SvnOk(fixture.temp.root, {"mkdir", "--non-interactive", "-m", "library", fixture.url + "/library"});
+	const fs::path library = fixture.temp.root / "library";
+	SvnOk(fixture.temp.root, {"checkout", "--non-interactive", fixture.url + "/library", uam::paths::Utf8PathString(library)});
+	UAM_ASSERT(FileWrite(library / "h.txt", "shared\n"));
+	SvnOk(library, {"add", "--non-interactive", "--", "h.txt"});
+	SvnOk(library, {"commit", "--non-interactive", "-m", "shared file"});
+	SvnOk(fixture.branch, {"propset", "--non-interactive", "svn:externals", "^/library ext\n^/library/h.txt h.txt", "."});
+	SvnOk(fixture.branch, {"commit", "--non-interactive", "-m", "externals"});
+	SvnOk(fixture.branch, {"update", "--non-interactive"});
+	UAM_ASSERT(fs::exists(fixture.branch / "ext" / "h.txt"));
+	UAM_ASSERT(fs::exists(fixture.branch / "h.txt"));
+
+	const uam::VcsCommitService vcs;
+	const auto external = [&](const std::string& path)
+	{
+		const uam::VcsCommitStatus status = vcs.Status(fixture.app, fixture.chat, uam::VcsType::Svn);
+		const auto found = std::ranges::find_if(status.changed_files, [&](const uam::VcsChangedFile& file) { return file.path == path; });
+		UAM_ASSERT(found != status.changed_files.end());
+		return found->external;
+	};
+	UAM_ASSERT(external("ext"));
+	UAM_ASSERT(external("h.txt"));
+	UAM_ASSERT(fixture.Run(Kind::Preview, "/trunk").ok);
+
+	// A folder external is a working copy of its own, so an edit inside it is not a change here either.
+	UAM_ASSERT(FileWrite(fixture.branch / "ext" / "h.txt", "edited in the library\n"));
+	UAM_ASSERT(external("ext/h.txt"));
+	UAM_ASSERT(fixture.Run(Kind::Preview, "/trunk").ok);
+
+	// A file external belongs to this working copy, so editing it is a change, named as what it is.
+	UAM_ASSERT(FileWrite(fixture.branch / "h.txt", "edited here\n"));
+	UAM_ASSERT(!external("h.txt"));
+	const uam::VcsMergeResult edited = fixture.Run(Kind::Preview, "/trunk");
+	UAM_ASSERT(!edited.ok);
+	UAM_ASSERT(edited.error.find("'h.txt' comes from svn:externals") != std::string::npos);
+	SvnOk(fixture.branch, {"revert", "--non-interactive", "--", "h.txt"});
+
+	// Reverting would undo an edit made to it during the merge, which is no part of the merge.
+	fixture.MergeTrunk();
+	UAM_ASSERT(FileWrite(fixture.branch / "h.txt", "edited during the merge\n"));
+	const uam::VcsMergeResult refused = fixture.Run(Kind::Abort);
+	UAM_ASSERT(!refused.ok);
+	UAM_ASSERT(refused.error.find("'h.txt' comes from svn:externals") != std::string::npos);
+	UAM_ASSERT_EQ(FileText(fixture.branch / "h.txt"), std::string("edited during the merge\n"));
+	SvnOk(fixture.branch, {"revert", "--non-interactive", "--", "h.txt"});
+	const uam::VcsMergeResult aborted = fixture.Run(Kind::Abort);
+	if (!aborted.ok) throw TestFailure(aborted.error);
+	UAM_ASSERT_EQ(FileText(fixture.branch / "ext" / "h.txt"), std::string("edited in the library\n"));
+	UAM_ASSERT(aborted.remaining_files.empty());
+}
+
+UAM_TEST(SvnMergeIsRefusedWhereAnExternalIsInItsWay)
+{
+	if (!RealSvnAvailable()) return;
+	SvnMergeRepo fixture;
+	SvnOk(fixture.temp.root, {"mkdir", "--non-interactive", "-m", "library", fixture.url + "/library"});
+	SvnOk(fixture.branch, {"propset", "--non-interactive", "svn:externals", "^/library d", "."});
+	SvnOk(fixture.branch, {"commit", "--non-interactive", "-m", "external folder"});
+	SvnOk(fixture.branch, {"update", "--non-interactive"});
+	// Trunk adds a folder of that name. svn's dry run shows nothing wrong, but the merge would stop halfway.
+	const uam::VcsMergeResult preview = fixture.Run(uam::VcsMergeRequest::Kind::Preview, "/trunk");
+	UAM_ASSERT(!preview.ok);
+	UAM_ASSERT(preview.error.find("'d'") != std::string::npos);
+}

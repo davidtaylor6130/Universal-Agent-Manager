@@ -7854,6 +7854,15 @@ describe('useAppStore Gemini CLI slice', () => {
     expect(refused.updateNeeded).toBeUndefined()
   })
 
+  it('reads which SVN status rows only come from externals', async () => {
+    const testWindow = ensureTestWindow()
+    testWindow.cefQuery = vi.fn(({ onSuccess }) => {
+      onSuccess?.(JSON.stringify({ available: true, vcsTypes: ['svn'], activeVcsType: 'svn', changedFiles: [{ path: 'ext', status: 'X', external: true }, { path: 'a.txt', status: 'M', external: false }] }))
+    }) as TestWindow['cefQuery']
+    const status = await useAppStore.getState().getVcsCommitStatus('chat-1', 'svn')
+    expect(status?.changedFiles.map((file) => Boolean(file.external))).toEqual([true, false])
+  })
+
   it('rejects failed VCS file diff responses instead of rendering the error as a diff', async () => {
     const testWindow = ensureTestWindow()
     testWindow.cefQuery = vi.fn(({ request, onSuccess }) => {
