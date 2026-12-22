@@ -2795,7 +2795,7 @@ namespace uam
 			}
 			if (!saved.contains("complete") || !saved["complete"].is_boolean() || !saved["complete"].get<bool>())
 			{
-				error = "This chat began with more local changes than UAM records, so its own changes cannot be told apart.";
+				error = "UAM could not record every local change before this chat began, so its own changes cannot be told apart.";
 				return false;
 			}
 			baseline.revisions.root = JsonText(saved, "revision");
@@ -2979,12 +2979,26 @@ namespace uam
 			};
 			const SvnBaselineLimits limits = SvnBaselineLimitsStore();
 			const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + limits.time_budget;
-			const SvnRunner svn{[&](const std::vector<std::string>& args) { return RunSvn(workspace, args, kVcsCommandTimeoutMs, cancellation); }, uam::paths::Utf8PathString(workspace)};
-			const SvnRunner svnversion{[&](const std::vector<std::string>& args) { return RunSvnVersion(workspace, args, kVcsCommandTimeoutMs, cancellation); }, svn.workspace};
+			const auto late = [deadline] { return std::chrono::steady_clock::now() >= deadline; };
+			// The provider waits for this capture, so every svn command gets only what is left of the time budget.
+			const auto within_budget = [&](const auto& run, const std::vector<std::string>& args)
+			{
+				ProcessExecutionResult out_of_time;
+				out_of_time.timed_out = true;
+				if (late()) return out_of_time;
+				const auto left = std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
+				return run(workspace, args, static_cast<int>(std::clamp<long long>(left, 1, kVcsCommandTimeoutMs)), cancellation);
+			};
+			const SvnRunner svn{[&](const std::vector<std::string>& args) { return within_budget(RunSvn, args); }, uam::paths::Utf8PathString(workspace)};
+			const SvnRunner svnversion{[&](const std::vector<std::string>& args) { return within_budget(RunSvnVersion, args); }, svn.workspace};
 			VcsCommitStatus status;
 			status.workspace_directory = svn.workspace;
-			if (!PopulateSvnStatusDetails(svn, svnversion, status, false)) return fail(uam::strings::NonEmptyOrFallback(status.error, "Failed to read SVN status."));
-			if (status.branch_or_revision.empty()) return fail("SVN did not report the working copy's revision.");
+			const bool read = PopulateSvnStatusDetails(svn, svnversion, status, false);
+			if (!late())
+			{
+				if (!read) return fail(uam::strings::NonEmptyOrFallback(status.error, "Failed to read SVN status."));
+				if (status.branch_or_revision.empty()) return fail("SVN did not report the working copy's revision.");
+			}
 			const SvnRevisionState revisions = ReadSvnRevisionState(svn, svnversion, status);
 			std::optional<std::vector<std::string>> ignores;
 			std::vector<std::pair<std::string, std::string>> paths;
@@ -3017,7 +3031,7 @@ namespace uam
 					total += size_error ? 0 : size;
 				}
 			}
-			bool complete = paths.size() <= limits.files && total <= limits.bytes;
+			bool complete = paths.size() <= limits.files && total <= limits.bytes && !late();
 			const std::filesystem::path copies = SvnBaselineCopies(app, chat);
 			std::error_code error;
 			std::filesystem::remove_all(copies, error);
@@ -3026,7 +3040,7 @@ namespace uam
 			nlohmann::json entries = nlohmann::json::array();
 			for (std::size_t index = 0; complete && index < paths.size() && !cancellation.stop_requested(); ++index)
 			{
-				if (std::chrono::steady_clock::now() > deadline)
+				if (late())
 				{
 					complete = false;
 					break;
@@ -4136,6 +4150,8 @@ namespace uam
 		std::mutex mutex;
 		ChatBaselineReadiness result = ChatBaselineReadiness::Pending;
 		std::string error;
+		/// The chat was deleted, so nothing this capture reads or writes may stay behind. A stop alone keeps a saved baseline.
+		bool chat_deleted = false;
 		// Destroy the worker first so its result fields remain alive until it exits.
 		std::jthread worker;
 	};
@@ -4163,6 +4179,11 @@ namespace uam
 
 	void DeleteChatRepositoryBaseline(AppState& app, const std::string& chat_id)
 	{
+		if (const auto found = app.repository_baseline_preparations.find(chat_id); found != app.repository_baseline_preparations.end())
+		{
+			std::scoped_lock lock(found->second->mutex);
+			found->second->chat_deleted = true;
+		}
 		CancelChatRepositoryBaseline(app, chat_id);
 		RemoveSvnChatBaseline(app, chat_id);
 	}
@@ -4273,6 +4294,7 @@ namespace uam
 				std::string error;
 				ChatBaselineReadiness result = ChatBaselineReadiness::Unavailable;
 				bool svn_capture = false;
+				bool already_saved = false;
 				try
 				{
 					std::unique_ptr<RemoteVcsContext> remote;
@@ -4288,6 +4310,7 @@ namespace uam
 					else if (!remote && settings.svn_enabled && SvnAvailable(workspace))
 					{
 						svn_capture = true;
+						already_saved = uam::paths::PathExistsNoThrow(ChatBaselinePath(snapshot, chat));
 						if (VcsCommitService().CaptureChatBaseline(snapshot, chat, &error, target->cancellation->get_token())) result = ChatBaselineReadiness::Ready;
 						// A broken or missing SVN client must not block the chat: its comparison says the baseline is missing.
 						else if (target->cancellation->stop_requested()) result = ChatBaselineReadiness::Failed;
@@ -4298,10 +4321,11 @@ namespace uam
 				catch (...) { result = ChatBaselineReadiness::Failed; error = "Repository baseline capture failed."; }
 				std::scoped_lock lock(target->mutex);
 				// A chat deleted while this capture ran was cancelled while still pending (under this lock), so whatever
-				// the capture wrote after its last check is removed here rather than left behind.
+				// the capture wrote after its last check is removed here rather than left behind. A baseline that was already saved
+				// and only read again outlives a stop: the chat has messages by now, so it could never be captured anew.
 				if (svn_capture && target->cancellation->stop_requested())
 				{
-					RemoveSvnChatBaseline(snapshot, chat.id);
+					if (target->chat_deleted || !already_saved) RemoveSvnChatBaseline(snapshot, chat.id);
 					if (result == ChatBaselineReadiness::Ready) result = ChatBaselineReadiness::Failed;
 				}
 				target->result = result;
