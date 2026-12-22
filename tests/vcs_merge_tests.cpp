@@ -922,6 +922,34 @@ UAM_TEST(SvnMergeNeedsItsOwnBranchUpToDate)
 	UAM_ASSERT(Svn(fixture.branch, {"propget", "svn:mergeinfo", "--", "."}).output.find("/trunk:") != std::string::npos);
 }
 
+UAM_TEST(SvnMergeAlreadyCommittedElsewhereIsAbortedNotUpdated)
+{
+	if (!RealSvnAvailable()) return;
+	SvnMergeRepo fixture;
+	using Kind = uam::VcsMergeRequest::Kind;
+	const uam::VcsCommitService vcs;
+	// Someone else merges the same revisions into the branch and commits first.
+	const fs::path other = fixture.temp.root / "other";
+	SvnOk(fixture.temp.root, {"checkout", "--non-interactive", fixture.url + "/branches/feature", uam::paths::Utf8PathString(other)});
+	fixture.MergeTrunk();
+	SvnOk(other, {"merge", "--non-interactive", "--", "^/trunk", "."});
+	SvnOk(other, {"commit", "--non-interactive", "-m", "the same merge"});
+
+	const uam::VcsMergeResult refused = fixture.Run(Kind::Commit, {}, {}, "merge");
+	UAM_ASSERT(!refused.ok);
+	UAM_ASSERT(!refused.update_needed);
+	UAM_ASSERT(refused.error.find("Abort this merge, then update") != std::string::npos);
+	// That update would bury the merge under conflicts with its own files.
+	UAM_ASSERT_EQ(vcs.Update(fixture.app, fixture.chat, uam::VcsType::Svn).error, refused.error);
+	UAM_ASSERT(vcs.Status(fixture.app, fixture.chat, uam::VcsType::Svn).merge_in_progress);
+	const uam::VcsMergeResult aborted = fixture.Run(Kind::Abort);
+	if (!aborted.ok) throw TestFailure(aborted.error);
+	const uam::VcsUpdateResult update = vcs.Update(fixture.app, fixture.chat, uam::VcsType::Svn);
+	if (!update.ok) throw TestFailure(update.error);
+	UAM_ASSERT_EQ(fixture.Status(fixture.branch), std::string());
+	UAM_ASSERT_EQ(FileText(fixture.branch / "n.txt"), std::string("new\n"));
+}
+
 UAM_TEST(SvnMergeWithAConflictOnTheRootFolderIsStillAMerge)
 {
 	if (!RealSvnAvailable()) return;

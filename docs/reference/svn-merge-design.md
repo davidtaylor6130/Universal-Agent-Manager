@@ -47,7 +47,7 @@ The commit stays separate and explicit. A merge in SVN is not finished until it 
 - When the person commits from the panel, the panel's confirmation is the approval. While a merge is uncommitted, the panel replaces its file-by-file selection with **Commit merge**, which commits the whole working copy, because a merge committed without its root `svn:mergeinfo` change or without some of its files breaks merge tracking. The default message is `Merge ^/trunk r101:r120 into branches/feature-x` (or `Reintegrate ^/branches/feature-x into trunk`), which the person can edit.
 - When an agent asks to commit a merge, through `svn commit` or a UAM tool, the request waits for the person on the same remote-commit approval card agents get today, with the message and the number of files shown.
 
-**Update** stays refused while a merge is uncommitted, except when the branch has newer commits: SVN refuses the merge's commit until they are in the working copy, so exactly that update runs and the merge can then be committed.
+**Update** stays refused while a merge is uncommitted, except when the branch has newer commits: SVN refuses the merge's commit until they are in the working copy, so exactly that update runs and the merge can then be committed. If the newer commits already record the same merge, the update is refused too: it would remove the merge state and leave conflicts with the merge's own files, so the panel advises to abort and then update.
 
 After a reintegrate merge is committed, the panel says the branch can be deleted or kept for reference; UAM does not delete it.
 
@@ -69,7 +69,7 @@ Real-svn cases against disposable `file://` repositories, skipped without `svn` 
 - `SvnMergeRefusesMixedRevisionsAndLocalChanges`, `SvnMergeAbortRestoresWorkingCopy` and `SvnMergeRefusesTagsAndSubfolders`.
 - `SvnMergeAbortKeepsFilesThePersonMade`, `SvnMergeAbortKeepsAFileBroughtBackFromTheSource`, `SvnMergeAbortKeepsFilesInAFolderTheMergeReplaced` and `SvnMergeAbortRefusesToReplaceFilesThePersonMade`: an abort never costs the person a file. `SvnMergeAbortChecksManyDeletedFilesAtOnce`: that check does not run svn once per file.
 - `SvnMergeRefusesWhatSvnWouldLeaveOut`, `SvnMergeReportsWhatSvnLeftOutAfterAll` and `SvnMergeIsRefusedWhereAnExternalIsInItsWay`: nothing is recorded as merged that was left out unnoticed.
-- `SvnMergeNeedsItsOwnBranchUpToDate`, `SvnMergeWithAConflictOnTheRootFolderIsStillAMerge` and `SvnMergeDoesNotCountExternalsAsLocalChanges`.
+- `SvnMergeNeedsItsOwnBranchUpToDate`, `SvnMergeAlreadyCommittedElsewhereIsAbortedNotUpdated`, `SvnMergeWithAConflictOnTheRootFolderIsStillAMerge` and `SvnMergeDoesNotCountExternalsAsLocalChanges`.
 - A remote case through the fake-SSH runner fixture already used for SVN commits, plus Vitest cases for the source choice, Preview, the merge-commit form and the remote-commit card.
 
 Windows coverage follows the existing real-svn cases. David's live check on his work server covers a real sync merge, a conflict and a merge commit.

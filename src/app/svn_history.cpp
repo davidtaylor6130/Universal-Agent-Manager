@@ -504,6 +504,27 @@ namespace uam::svn_history
 			}
 			return newest > oldest ? std::to_string(newest) : std::string();
 		}
+
+		/// Whether everything the uncommitted merge in `record` brings in is already recorded on the branch, because the same merge was
+		/// committed from elsewhere. An update would then leave no merge to commit or abort, only conflicts with its files.
+		bool MergeAlreadyCommitted(const VcsCommandRunner& svn, const WorkingCopy& copy, const std::string& record)
+		{
+			const ProcessExecutionResult value = svn({"propget", "--xml", "--non-interactive", "svn:mergeinfo", "--", HeadTarget(copy.path)}, kReadTimeoutMs);
+			const std::size_t property = value.output.find("<property");
+			const std::size_t open = property == std::string::npos ? property : value.output.find('>', property);
+			const std::size_t close = open == std::string::npos ? open : value.output.find("</property>", open);
+			if (!Succeeded(value) || close == std::string::npos) return false;
+			const MergedRevisions committed = ReadMergedRevisions(Unescape(std::string_view(value.output).substr(open + 1, close - open - 1)));
+			const MergedRevisions pending = ReadMergedRevisions(record);
+			return !pending.empty() && std::ranges::all_of(pending, [&](const auto& source) {
+				const auto found = committed.find(source.first);
+				return found != committed.end() && std::ranges::all_of(source.second, [&](const auto& range) {
+					return std::ranges::any_of(found->second, [&](const auto& there) { return there.first <= range.first && range.second <= there.second; });
+				});
+			});
+		}
+
+		constexpr std::string_view kMergeAlreadyCommitted = "The same merge was already committed to this branch from elsewhere. Abort this merge, then update.";
 	} // namespace
 
 	bool MergePending(const VcsCommandRunner& svn, const std::vector<VcsChangedFile>& files)
@@ -524,10 +545,14 @@ namespace uam::svn_history
 		// Updating mid-merge would mix new revisions into the merge's uncommitted merge tracking, so only the update without which
 		// svn refuses to commit the merge runs: the one that brings in newer commits on this same branch.
 		const ProcessExecutionResult root = svn({"status", "--depth", "empty", "--non-interactive", "--", "."}, kReadTimeoutMs);
-		if (Succeeded(root) && MergePending(svn, ParseSvnStatusOutput(root.output)))
+		const std::string record = Succeeded(root) ? PendingMergeRecord(svn, ParseSvnStatusOutput(root.output)) : std::string();
+		if (!record.empty())
 		{
 			std::string unread;
-			if (NewerCommit(svn, ReadWorkingCopy(svn), unread).empty()) { update.error = unread.empty() ? std::string(kUpdateDuringMerge) : unread; return update; }
+			const WorkingCopy copy = ReadWorkingCopy(svn);
+			if (NewerCommit(svn, copy, unread).empty()) update.error = unread.empty() ? std::string(kUpdateDuringMerge) : unread;
+			else if (MergeAlreadyCommitted(svn, copy, record)) update.error = std::string(kMergeAlreadyCommitted);
+			if (!update.error.empty()) return update;
 		}
 		const ProcessExecutionResult result = svn({"update", "--non-interactive", "--accept", "postpone", "--", "."}, kUpdateTimeoutMs);
 		update.output = uam::strings::Trim(result.output);
@@ -1547,7 +1572,8 @@ namespace uam::svn_history
 			std::vector<VcsChangedFile> files;
 			if (!ReadStatus(svn, files, result.error)) return result;
 			if (std::ranges::any_of(files, [](const VcsChangedFile& file) { return IsConflicted(file); })) { result.error = "Resolve every conflict before committing the merge."; return result; }
-			if (!MergePending(svn, files)) { result.error = "No merge is waiting to be committed in this working copy."; return result; }
+			const std::string record = PendingMergeRecord(svn, files);
+			if (record.empty()) { result.error = "No merge is waiting to be committed in this working copy."; return result; }
 			const ProcessExecutionResult committed = svn({"commit", "--non-interactive", "--force-log", "-m", message, "--", "."}, kUpdateTimeoutMs);
 			result.output = uam::strings::Trim(committed.output);
 			if (OutcomeUnknown(committed) || committed.canceled || committed.timed_out) { result.error = "The commit was stopped before svn confirmed it. Refresh, and check the repository's log before committing again."; return result; }
@@ -1555,8 +1581,10 @@ namespace uam::svn_history
 			{
 				result.error = Failure(committed, "SVN did not commit the merge.", "commit");
 				std::string unread;
-				result.update_needed = SvnFailureOutOfDate(committed) && !NewerCommit(svn, ReadWorkingCopy(svn), unread).empty();
-				if (result.update_needed) result.error = "This branch has newer commits. Update, then commit the merge again.";
+				const WorkingCopy copy = ReadWorkingCopy(svn);
+				if (!SvnFailureOutOfDate(committed) || NewerCommit(svn, copy, unread).empty()) return result;
+				result.update_needed = !MergeAlreadyCommitted(svn, copy, record);
+				result.error = result.update_needed ? "This branch has newer commits. Update, then commit the merge again." : std::string(kMergeAlreadyCommitted);
 				return result;
 			}
 			const std::size_t at = result.output.rfind("Committed revision ");
