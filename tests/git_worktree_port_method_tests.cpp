@@ -1557,3 +1557,69 @@ UAM_TEST(GitWorktreeStagedPortSaysWhenNothingWasCommitted)
 			UAM_ASSERT(fs::exists(fixture.worktree));
 		}
 }
+
+UAM_TEST(GitWorktreeDiscardFinishesAfterGitForgotTheWorktree)
+{
+	if (!GitAvailableForTests()) return;
+	enum class Left { RecordGone, MarkerGone, OtherRepository, NewRepository };
+	for (const Left left : {Left::RecordGone, Left::MarkerGone, Left::OtherRepository, Left::NewRepository})
+	{
+		PortFixture fixture("patch");
+		const fs::path admin = uam::paths::PathFromUtf8(PortGitOutput(fixture.worktree, "rev-parse --absolute-git-dir"));
+		// Git leaves this behind when one file could not be deleted: a folder with some files and no record of it.
+		if (left == Left::RecordGone) fs::remove_all(admin);
+		// And this when it is stopped part way.
+		if (left == Left::MarkerGone) fs::remove(fixture.worktree / ".git");
+		if (left == Left::OtherRepository)
+		{
+			UAM_ASSERT(RunGitForTest(fixture.temporary.root, "clone source other"));
+			fs::remove_all(admin);
+			fs::remove_all(fixture.worktree);
+			UAM_ASSERT(RunGitForTest(fixture.temporary.root / "other", "worktree add " + ShellQuoteForTest(fixture.worktree.string())));
+			UAM_ASSERT(uam::io::WriteTextFile(fixture.worktree / "private.txt", "worktree survivor\n"));
+		}
+		if (left == Left::NewRepository)
+		{
+			fs::remove_all(admin);
+			fs::remove(fixture.worktree / ".git");
+			UAM_ASSERT(RunGitForTest(fixture.worktree, "init"));
+		}
+		// The user's own worktree on a disk that is not connected must keep its record.
+		UAM_ASSERT(RunGitForTest(fixture.source, "worktree add " + ShellQuoteForTest((fixture.temporary.root / "mine").string()) + " survivor"));
+		fs::rename(fixture.temporary.root / "mine", fixture.temporary.root / "unplugged");
+		const uam::GitWorktreeOperationResult discarded = uam::GitWorktreeService().DiscardChatChanges(fixture.app, fixture.app.chats.front());
+		UAM_ASSERT(PortGitOutput(fixture.source, "worktree list --porcelain").find("refs/heads/survivor") != std::string::npos);
+		if (left == Left::OtherRepository || left == Left::NewRepository)
+		{
+			UAM_ASSERT(!discarded.ok);
+			UAM_ASSERT_EQ(uam::io::ReadTextFile(fixture.worktree / "private.txt"), "worktree survivor\n");
+			UAM_ASSERT(!fixture.app.chats.front().workspace_worktree_directory.empty());
+			continue;
+		}
+		if (!discarded.ok) throw TestFailure(discarded.message);
+		UAM_ASSERT(!fs::exists(fixture.worktree));
+		UAM_ASSERT(fixture.app.chats.front().workspace_worktree_directory.empty());
+		UAM_ASSERT(!RunGitForTest(fixture.source, "show-ref --verify refs/heads/" + fixture.chat_branch));
+		UAM_ASSERT(PortGitOutput(fixture.source, "worktree list --porcelain").find(fixture.chat_branch) == std::string::npos);
+		UAM_ASSERT_EQ(uam::io::ReadTextFile(fixture.source / "private.txt"), "source private survivor\n");
+	}
+}
+
+#if !defined(_WIN32)
+UAM_TEST(GitWorktreeDiscardRetryFinishesOnceAFileCanBeDeleted)
+{
+	if (!GitAvailableForTests() || geteuid() == 0) return; // Root deletes from any folder.
+	PortFixture fixture("patch");
+	const fs::path locked = fixture.worktree / "zz-locked";
+	UAM_ASSERT(uam::io::WriteTextFile(locked / "file.txt", "open elsewhere\n"));
+	fs::permissions(locked, fs::perms::owner_read | fs::perms::owner_exec);
+	const uam::GitWorktreeOperationResult failed = uam::GitWorktreeService().DiscardChatChanges(fixture.app, fixture.app.chats.front());
+	UAM_ASSERT(!failed.ok && fs::exists(locked / "file.txt"));
+	UAM_ASSERT(failed.message.find("retry Discard") != std::string::npos);
+	UAM_ASSERT(!fixture.app.chats.front().workspace_worktree_directory.empty());
+	fs::permissions(locked, fs::perms::owner_all);
+	const uam::GitWorktreeOperationResult finished = uam::GitWorktreeService().DiscardChatChanges(fixture.app, fixture.app.chats.front());
+	if (!finished.ok) throw TestFailure(finished.message);
+	UAM_ASSERT(!fs::exists(fixture.worktree) && fixture.app.chats.front().workspace_worktree_directory.empty());
+}
+#endif

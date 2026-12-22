@@ -1328,6 +1328,76 @@ namespace uam
 			    (PhysicalWorktreeRootForChat(app, source, branch, physical, error) && actual == paths::AbsolutePathNoThrow(physical).lexically_normal());
 		}
 
+		struct LinkedWorktree
+		{
+			std::filesystem::path path;
+			std::string branch;
+			bool locked = false;
+			bool prunable = false;
+		};
+
+		bool ListLinkedWorktrees(const std::filesystem::path& repository, std::vector<LinkedWorktree>& linked, std::stop_token stop)
+		{
+			linked.clear();
+			std::string text;
+			if (!GitOutput(repository, "worktree list --porcelain", &text, nullptr, stop)) return false;
+			std::istringstream lines(text);
+			std::string line;
+			while (std::getline(lines, line))
+			{
+				if (!line.empty() && line.back() == '\r') line.pop_back();
+				if (line.starts_with("worktree ")) linked.push_back({paths::PathFromUtf8(line.substr(9)), {}, false, false});
+				else if (linked.empty()) continue;
+				else if (line.starts_with("branch ")) linked.back().branch = line.substr(7);
+				else if (line == "locked" || line.starts_with("locked ")) linked.back().locked = true;
+				else if (line == "prunable" || line.starts_with("prunable ")) linked.back().prunable = true;
+			}
+			return true;
+		}
+
+		bool SamePhysicalPath(const std::filesystem::path& left, const std::filesystem::path& right)
+		{
+			std::error_code left_error, right_error;
+			const std::filesystem::path a = std::filesystem::weakly_canonical(left, left_error);
+			const std::filesystem::path b = std::filesystem::weakly_canonical(right, right_error);
+			return !left_error && !right_error && uam::paths::NormalizedPortablePathString(a) == uam::paths::NormalizedPortablePathString(b);
+		}
+
+		/// Removes a worktree UAM owns, its files and its Git record. Git drops its record even when one file cannot be deleted,
+		/// or is stopped after `.git` is gone; either way it refuses the folder from then on, so UAM finishes what is left.
+		bool RemoveOwnedWorktree(const std::filesystem::path& data_root, const std::filesystem::path& repository, const std::filesystem::path& worktree, std::string* error_out)
+		{
+			const std::string remove = "worktree remove --force " + uam::shell::EscapeArg(uam::paths::Utf8PathString(worktree));
+			std::string error;
+			if (GitCommand(repository, remove, &error)) return true;
+			if (error_out != nullptr) *error_out = error;
+			const std::filesystem::path root = uam::paths::AbsolutePathNoThrow(data_root / "worktrees").lexically_normal();
+			const std::filesystem::path folder = uam::paths::AbsolutePathNoThrow(worktree).lexically_normal();
+			if (folder == root || !PathIsWithin(folder, root) || !OwnedAncestorsAreRealDirectories(folder, data_root)) return false;
+			std::vector<LinkedWorktree> linked;
+			if (!ListLinkedWorktrees(repository, linked, {})) return false;
+			const bool listed = std::ranges::any_of(linked, [&](const LinkedWorktree& known) { return SamePhysicalPath(known.path, folder); });
+			// A folder whose `.git` still leads to a repository is a worktree of another one, or one Git refuses for its own reason.
+			const std::filesystem::path marker = folder / ".git";
+			std::error_code ec;
+			const std::filesystem::file_status marker_status = std::filesystem::symlink_status(marker, ec);
+			if (std::filesystem::exists(marker_status))
+			{
+				if (listed || !std::filesystem::is_regular_file(marker_status)) return false;
+				const std::string link = uam::strings::Trim(uam::io::ReadTextFile(marker));
+				if (!link.starts_with("gitdir: ") || uam::paths::PathExistsNoThrow(folder / uam::paths::PathFromUtf8(link.substr(8)))) return false;
+			}
+			else if (ec && ec != std::errc::no_such_file_or_directory) return false;
+			if (!uam::paths::RemoveTreeWithoutFollowingLinksNoThrow(folder, &ec))
+			{
+				if (error_out != nullptr) *error_out = "Could not delete " + uam::paths::PortablePathString(folder) + ": " + ec.message();
+				return false;
+			}
+			// With the folder gone, Git accepts dropping a record it still had. Pruning instead would also drop the user's own
+			// worktrees on a disk that is not connected.
+			return !listed || GitCommand(repository, remove, error_out);
+		}
+
 		/// Returns the chat to its source folder and removes its worktree, or with `keep_worktree` leaves the worktree and its
 		/// branch on disk for the files only it holds.
 		bool ClearWorktreeIsolation(AppState& app, ChatSession& chat, const GitWorktreeStatus& status, std::string* error_out,
@@ -1381,7 +1451,7 @@ namespace uam
 			if (observe) observe(GitWorktreeCleanupStage::BeforeWorktreeRemoval);
 			if (!current()) return false;
 			if (!keep_worktree && !worktree.empty() && uam::paths::PathExistsNoThrow(worktree) &&
-			    !GitCommand(repository, "worktree remove --force " + uam::shell::EscapeArg(uam::paths::Utf8PathString(worktree)), error_out))
+			    !RemoveOwnedWorktree(app.data_root, repository, worktree, error_out))
 				return interrupted();
 			if (observe) observe(GitWorktreeCleanupStage::AfterWorktreeRemoval);
 			if (!current()) return interrupted();
@@ -2232,41 +2302,6 @@ namespace uam
 		long long FileTimeSeconds(std::filesystem::file_time_type time) { return static_cast<long long>(std::chrono::duration_cast<std::chrono::seconds>(time.time_since_epoch()).count()); }
 		std::atomic<long long> g_workspace_intent_epoch{FileTimeSeconds(std::filesystem::file_time_type::clock::now())};
 		constexpr std::chrono::seconds kWorkspaceIntentQuietPeriod{60};
-
-		struct LinkedWorktree
-		{
-			std::filesystem::path path;
-			std::string branch;
-			bool locked = false;
-			bool prunable = false;
-		};
-
-		bool ListLinkedWorktrees(const std::filesystem::path& repository, std::vector<LinkedWorktree>& linked, std::stop_token stop)
-		{
-			linked.clear();
-			std::string text;
-			if (!GitOutput(repository, "worktree list --porcelain", &text, nullptr, stop)) return false;
-			std::istringstream lines(text);
-			std::string line;
-			while (std::getline(lines, line))
-			{
-				if (!line.empty() && line.back() == '\r') line.pop_back();
-				if (line.starts_with("worktree ")) linked.push_back({paths::PathFromUtf8(line.substr(9)), {}, false, false});
-				else if (linked.empty()) continue;
-				else if (line.starts_with("branch ")) linked.back().branch = line.substr(7);
-				else if (line == "locked" || line.starts_with("locked ")) linked.back().locked = true;
-				else if (line == "prunable" || line.starts_with("prunable ")) linked.back().prunable = true;
-			}
-			return true;
-		}
-
-		bool SamePhysicalPath(const std::filesystem::path& left, const std::filesystem::path& right)
-		{
-			std::error_code left_error, right_error;
-			const std::filesystem::path a = std::filesystem::weakly_canonical(left, left_error);
-			const std::filesystem::path b = std::filesystem::weakly_canonical(right, right_error);
-			return !left_error && !right_error && uam::paths::NormalizedPortablePathString(a) == uam::paths::NormalizedPortablePathString(b);
-		}
 
 		/// True only when every file under the directory is byte-identical to the base commit, so removing it loses nothing.
 		/// Missing files are expected after an interrupted checkout; any changed, added or unreadable entry answers false.
