@@ -77,33 +77,6 @@ namespace
 		IMPLEMENT_REFCOUNTING(PendingWorktreeCreationTask);
 	};
 
-	constexpr const char* kRemoteHelperSetupRunning = "This host's helper is being set up; try again shortly.";
-
-	/// Queued remote Git work. Reads count as running on their host only while they run, so a queue behind an
-	/// unreachable host does not block helper setup; a commit counts from the moment it is queued. Work that
-	/// would start during helper setup is refused instead.
-	struct RemoteVcsQueuedWork
-	{
-		std::optional<uam::RemoteVcsActivity> activity;
-		std::shared_ptr<void> queued;
-		std::chrono::steady_clock::time_point queued_at = std::chrono::steady_clock::now();
-
-		/// False while helper setup has the host fenced.
-		bool Hold(std::shared_ptr<void>& lease) const
-		{
-			if (!activity) return true;
-			lease = activity->Hold();
-			return lease != nullptr;
-		}
-	};
-
-	RemoteVcsQueuedWork QueueRemoteVcsWork(uam::AppState& app, const std::string& host_id)
-	{
-		if (host_id.empty() || host_id == uam::execution_hosts::kLocalHostId) return {};
-		const uam::RemoteVcsActivity& activity = app.remote_vcs_operation_leases_by_host_id[host_id];
-		return {activity, activity.Queue()};
-	}
-
 	uam::AppState BuildReadOnlyAppSnapshot(std::filesystem::path data_root, AppSettings settings, std::vector<ChatFolder> folders, std::vector<ProviderProfile> provider_profiles, std::unordered_map<std::string, uam::CliProviderVersionState> provider_versions)
 	{
 		uam::AppState snapshot;

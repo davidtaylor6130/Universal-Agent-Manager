@@ -2645,6 +2645,19 @@ UAM_TEST(RemoteHelperUpdateBlocksEveryRemoteCleanupState)
 	UAM_ASSERT(body.find("remote_vcs_operation_leases_by_host_id") != std::string::npos);
 	UAM_ASSERT(body.find("!lease->second.expired()") != std::string::npos);
 
+	// Branch work over SSH holds the host too: listing and checking while they run, a create or switch from queueing to its end.
+	const std::string branch_source = ReadFile(source_root / "src/cef/chat_branch_handlers.cpp");
+	for (const auto& [method, hold] : {std::pair{"HandleListChatBranches", "remote_vcs.Hold(remote_vcs_lease)"}, std::pair{"HandleSwitchChatBranch", "remote_vcs.Hold(remote_vcs_lease)"},
+	         std::pair{"ContinueSwitchChatBranch", ".Hold(request->remote_vcs_lease)"}})
+	{
+		const std::size_t begin = branch_source.find(std::string("void UamQueryHandler::") + method + "(");
+		UAM_ASSERT(begin != std::string::npos);
+		const std::string handler = branch_source.substr(begin, branch_source.find("\nvoid UamQueryHandler::", begin + 1) - begin);
+		UAM_ASSERT(handler.find("QueueRemoteVcsWork(m_app, request->chat.execution_host_id)") != std::string::npos);
+		UAM_ASSERT(handler.find(hold) != std::string::npos);
+		UAM_ASSERT(handler.find("kRemoteHelperSetupRunning") != std::string::npos);
+	}
+
 	const std::string vcs_source = ReadFile(source_root / "src/cef/vcs_handlers.cpp");
 	for (const char* method : {"HandleGetVcsCommitStatus", "HandleGetVcsFileDiff", "HandleCommitVcsChanges", "HandleGenerateVcsCommitMessage"})
 	{

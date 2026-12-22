@@ -17,7 +17,7 @@ CMake feature and all six provider flags default to **ON**. **Known configurator
 | `UAM_ENABLE_COMPUTER_USE` | Capture/input platform code, MCP server, macOS Computer Use app, cursor/policy resources and UI controls | Native capture/input dependencies and companion artifacts; MCP invocation and controls are unavailable |
 | `UAM_ENABLE_SSH` | Remote connection support and the current platform's SSH helper | SSH connection admission, remote host controls and bundled remote helper artifacts |
 | `UAM_ENABLE_VCS_ADAPTERS` (opt-in, default **OFF**) | External VCS adapter registration and approval on the Version control settings page | The adapter registry, its Settings bridge actions and the Adapters section |
-| `UAM_ENABLE_MOBILE_COMPANION` | Companion HTTP server, mobile frontend and optional Caddy HTTPS resources | Companion server source, mobile frontend chunk, phone access controls and HTTPS resources |
+| `UAM_ENABLE_MOBILE_COMPANION` | Companion HTTP server and optional Caddy HTTPS resources | Companion server source, phone access controls and HTTPS resources |
 
 Excluded providers and features are compiled out of the interface bundle and their native sources, bridge actions and configuration-folder reads are removed; shared native runtime and state code still names them, so the stricter [product agreement](../../docs/build-flags.md) of no mention in the resulting application is not yet met for native artifacts. `scripts/check_build_flag_leaks.py --build-dir <folder>` reports what remains for a selected profile. A disabled feature cannot be enabled through saved settings or bridge requests. Rebuilding with a feature OFF removes its old generated bundle artifacts.
 

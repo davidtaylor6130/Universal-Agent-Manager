@@ -1,6 +1,6 @@
 # Companion protocol, version 1
 
-Technical reference for the restricted transport used by the native iPhone client. The main UAM process owns chats, provider processes, downstream SSH and persistence. This extends the existing HTTP protocol; it does not add a provider runtime, standalone service or WebSocket. Product agreements remain in [Phone access](../phone-access.md), [Native iPhone client](../phone-native.md) and [Phone settings](../settings/phone-access.md). The server serves no web page: every GET outside the automation API returns 404, and only `POST /api` and the automation API answer. Native-client product wording and acceptance are maintained by the parent implementation task.
+Technical reference for the restricted transport used by the native iPhone client. The main UAM process owns chats, provider processes, downstream SSH and persistence. This extends the existing HTTP protocol; it does not add a provider runtime, standalone service or WebSocket. Product agreements remain in [Phone access](../phone-access.md), [Native iPhone client](../phone-native.md) and [Phone settings](../settings/phone-access.md). The server serves no web page: every GET outside the automation API and its webhook route returns 404, and only `POST /api`, the [automation API](../automation-api.md) and, in builds that turn them on, [webhook triggers](../automation-api.md#webhooks) answer. Native-client product wording and acceptance are maintained by the parent implementation task.
 
 ## Connection and authorization
 

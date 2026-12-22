@@ -462,7 +462,7 @@ namespace uam::remote_install
 		{
 		case HostRuntimeBlockReason::None: return {};
 		case HostRuntimeBlockReason::VcsLease:
-			text = "A Git operation is running on this host; update the helper after it finishes.";
+			text = "A Git or SVN operation is running on this host; update the helper after it finishes.";
 			break;
 		case HostRuntimeBlockReason::ChatReconnect:
 		case HostRuntimeBlockReason::SessionRecoverTurn:

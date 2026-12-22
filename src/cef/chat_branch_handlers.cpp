@@ -17,6 +17,7 @@
 #include <chrono>
 #include <optional>
 #include "common/runtime/terminal/terminal_identity.h"
+#include "remote/runner_client.h"
 
 namespace
 {
@@ -101,6 +102,9 @@ namespace
 		ChatSession chat;
 		ChatDomainService::BranchHistoryIdentity identity;
 		std::shared_ptr<uam::WorkspaceLeaseGate::Lease> lease;
+		/// Keeps helper setup, including Stop and update, off the host from queueing a switch until it has finished.
+		std::shared_ptr<void> remote_vcs_lease;
+		std::chrono::steady_clock::time_point remote_vcs_queued_at = std::chrono::steady_clock::now();
 		/// Set by the switch worker when the system recorded the branch on `chat`.
 		bool chat_updated = false;
 	};
@@ -239,8 +243,12 @@ void UamQueryHandler::HandleListChatBranches(CefRefPtr<CefBrowser>, const nlohma
 	const std::shared_ptr<BranchRequest> request = CaptureBranchRequest(m_app, *chat);
 	const uam::VcsProvider* provider = &BranchProvider(payload);
 	const std::string parent = payload.value("svnParent", std::string{});
-	uam::query_handler_async::RunAsyncCefQuery(SlowQueryRunner(request->chat), m_asyncLifetime, cb, [request, provider, parent, stop = m_svnBranchDiscoveryStop.get_token()]()
+	const uam::query_handler_internal::RemoteVcsQueuedWork remote_vcs = uam::query_handler_internal::QueueRemoteVcsWork(m_app, request->chat.execution_host_id);
+	uam::query_handler_async::RunAsyncCefQuery(SlowQueryRunner(request->chat), m_asyncLifetime, cb, [request, provider, parent, remote_vcs, stop = m_svnBranchDiscoveryStop.get_token()]()
 	{
+		std::shared_ptr<void> remote_vcs_lease;
+		if (!remote_vcs.Hold(remote_vcs_lease)) return uam::query_handler_async::AsyncFailure(409, uam::query_handler_internal::kRemoteHelperSetupRunning);
+		const uam::remote::ScopedRunnerQueuedWork queued(remote_vcs.queued_at);
 		const uam::AppState snapshot = BranchSnapshot(*request);
 		const uam::VcsBranchListing listing = provider->ListBranches(snapshot, request->chat, parent, stop);
 		if (!listing.ok) return uam::query_handler_async::AsyncFailure(400, listing.error);
@@ -294,8 +302,12 @@ void UamQueryHandler::HandleSwitchChatBranch(CefRefPtr<CefBrowser> browser, cons
 		return;
 	}
 	const std::shared_ptr<BranchRequest> request = CaptureBranchRequest(m_app, *chat);
-	uam::query_handler_async::RunAsyncCefQuery(SlowQueryRunner(request->chat), m_asyncLifetime, cb, [request, provider, selection, stop = m_svnBranchDiscoveryStop.get_token()]()
+	const uam::query_handler_internal::RemoteVcsQueuedWork remote_vcs = uam::query_handler_internal::QueueRemoteVcsWork(m_app, request->chat.execution_host_id);
+	uam::query_handler_async::RunAsyncCefQuery(SlowQueryRunner(request->chat), m_asyncLifetime, cb, [request, provider, selection, remote_vcs, stop = m_svnBranchDiscoveryStop.get_token()]()
 	{
+		std::shared_ptr<void> remote_vcs_lease;
+		if (!remote_vcs.Hold(remote_vcs_lease)) return uam::query_handler_async::AsyncFailure(409, uam::query_handler_internal::kRemoteHelperSetupRunning);
+		const uam::remote::ScopedRunnerQueuedWork queued(remote_vcs.queued_at);
 		const uam::AppState snapshot = BranchSnapshot(*request);
 		const uam::VcsBranchOutcome checked = provider->CheckBranchSelection(snapshot, request->chat, selection, stop);
 		if (!checked.ok) return uam::query_handler_async::AsyncFailure(checked.conflict ? 409 : 400, checked.error);
@@ -398,11 +410,14 @@ void UamQueryHandler::ContinueSwitchChatBranch(CefRefPtr<CefBrowser> browser, co
 	// Unlike the shared mutation lease, exclusivity prevents adding a worktree user during checkout.
 	request->lease = m_app.worktree_retention_gate.TryAcquireCleanup();
 	if (!request->lease) { cb->Failure(409, "A workspace operation is finishing; try again shortly."); return; }
+	if (!uam::query_handler_internal::QueueRemoteVcsWork(m_app, request->chat.execution_host_id).Hold(request->remote_vcs_lease))
+	{ cb->Failure(409, uam::query_handler_internal::kRemoteHelperSetupRunning); return; }
 	m_app.worktree_operation_chat_ids.insert(chat->id);
 	uam::query_handler_async::DispatchBranchOperation(m_app.worktree_operation_chat_ids, request->chat.id, [&]()
 	{
 		return uam::query_handler_async::RunAsyncCefQuery(SlowQueryRunner(request->chat), m_asyncLifetime, cb, [request, provider, selection, stop = m_svnBranchDiscoveryStop.get_token()]()
 		{
+			const uam::remote::ScopedRunnerQueuedWork queued(request->remote_vcs_queued_at);
 			const uam::AppState snapshot = BranchSnapshot(*request);
 			const uam::VcsBranchOutcome checked = provider->CheckBranchSwitch(snapshot, request->chat, selection, stop);
 			if (!checked.ok) return uam::query_handler_async::AsyncFailure(checked.conflict ? 409 : 400, checked.error);
@@ -419,6 +434,7 @@ void UamQueryHandler::ContinueSwitchChatBranch(CefRefPtr<CefBrowser> browser, co
 			{
 				return uam::query_handler_async::RunAsyncCefQuery(SlowQueryRunner(request->chat), m_asyncLifetime, cb, [request, provider, selection, stop = m_svnBranchDiscoveryStop.get_token()]()
 				{
+					const uam::remote::ScopedRunnerQueuedWork queued(request->remote_vcs_queued_at);
 					uam::AppState snapshot = BranchSnapshot(*request);
 					const uam::VcsBranchOutcome outcome = provider->SwitchBranch(snapshot, request->chat, selection, stop);
 					if (!outcome.ok) return uam::query_handler_async::AsyncFailure(409, outcome.error);
