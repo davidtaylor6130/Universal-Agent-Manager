@@ -686,6 +686,8 @@ class IProviderRuntime
 	virtual nlohmann::json OnAcpBuildUserInputResponse(const uam::AcpSessionState& session, const std::map<std::string, std::vector<std::string>>& answers) const;
 
 	/// <summary>Preserves provider recovery decisions that must not be automatically approved.</summary>
+	/// False when the request's meaning is unknown: a read-only or Plan ceiling refuses it, otherwise only the user can allow it.
+	virtual bool AcpPermissionIsUnderstood(const uam::AcpPendingPermissionState&) const { return true; }
 	virtual bool AcpPermissionRequiresUserDecision(const uam::AcpPendingPermissionState&) const { return false; }
 
 	/// <summary>Identifies a native continuation question that grants no tool or filesystem action.</summary>

@@ -74,6 +74,7 @@ class CopilotCliProviderRuntime final : public IProviderRuntime
 	    const std::map<std::string, std::vector<std::string>>& answers, nlohmann::json& response, std::string* error) const override;
 	void NoteAcpUserInputResponse(uam::AcpSessionState& session, const nlohmann::json& response) const override;
 	void NoteAcpPermissionResponse(uam::AcpSessionState& session, const nlohmann::json& response) const override;
+	bool AcpPermissionIsUnderstood(const uam::AcpPendingPermissionState& pending) const override;
 	bool AcpPermissionRequiresUserDecision(const uam::AcpPendingPermissionState& pending) const override;
 	ProviderAcpSettingChangeAction AcpModeChangeAction(const uam::AcpSessionState&) const override { return ProviderAcpSettingChangeAction::RestartSession; }
 	ProviderAcpSettingChangeAction AcpModelChangeAction() const override { return ProviderAcpSettingChangeAction::RestartSession; }

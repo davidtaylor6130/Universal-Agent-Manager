@@ -267,7 +267,22 @@ UAM_TEST(CopilotNativeSessionThatWouldNotAskForApprovalIsStoppedBeforeAnyPrompt)
 		UAM_ASSERT(!changed.Session().session_ready);
 		UAM_ASSERT(!changed.Session().processing);
 		UAM_ASSERT(changed.Session().last_error.find("\"" + mode + "\" permission mode") != std::string::npos);
+
+		// A session reattached on a remote host has no recorded protocol.
+		CopilotProtocolFixture reattached(4);
+		reattached.StartTurn();
+		reattached.Session().copilot_native_state.erase("protocolVersion");
+		reattached.Emit("session.permissions_changed", {{"previousMode", "manual"}, {"mode", mode}});
+		UAM_ASSERT(!reattached.Session().session_ready);
 	}
+
+	// A reported mode UAM cannot read is not manual approval.
+	CopilotProtocolFixture unreadable(4);
+	const int id = uam::acp_detail::NextAcpRequestId(unreadable.Session(), "session.resume");
+	unreadable.Session().session_setup_request_id = id;
+	unreadable.Receive({{"jsonrpc", "2.0"}, {"id", id}, {"result", {{"sessionId", "native-session"}, {"permissionModeResult", {{"success", false}}}}}});
+	UAM_ASSERT(!unreadable.Session().session_ready);
+	UAM_ASSERT(unreadable.Session().last_error.find("\"unknown\" permission mode") != std::string::npos);
 }
 
 UAM_TEST(CopilotNativeBothProtocolsRunAScriptedChatFromModelsToResume)
@@ -433,18 +448,19 @@ UAM_TEST(CopilotNativePermissionRequestsReachApprovalAndFailClosedOnBothProtocol
 		    {"promptRequest", {{"kind", "commands"}, {"managedApprovalRequired", true}}}});
 		UAM_ASSERT(organisation.Session().waiting_for_permission);
 
-		// A read-only agent refuses a kind it does not know without asking.
-		CopilotProtocolFixture read_only(protocol, "yolo");
-		read_only.Session().active_uam_agent_workspace_access = "read";
-		read_only.StartTurn();
-		read_only.Emit("permission.requested", {{"requestId", "ask"}, {"permissionRequest", {{"kind", "extension-launch"}, {"extensionName", "helper"}}}});
-		const nlohmann::json refusal = read_only.writer->LastSent(decision);
-		UAM_ASSERT(refusal.is_null() || refusal.at("params").at("result").at("kind") == "reject");
-		std::string error;
-		if (refusal.is_null())
+		// Plan and read-only agents refuse a request UAM does not know without waiting for an answer.
+		for (const bool plan : {false, true})
 		{
-			UAM_ASSERT(!uam::ResolveAcpPermission(read_only.app, read_only.Chat().id, "\"ask\"", "allow_once", false, &error));
-			UAM_ASSERT(read_only.writer->LastSent(decision).is_null() || read_only.writer->LastSent(decision).at("params").at("result").at("kind") != "approve-once");
+			for (const nlohmann::json& request : {nlohmann::json{{"kind", "extension-launch"}, {"extensionName", "helper"}}, nlohmann::json{{"kind", "shell"}, {"intention", "Run something"}}})
+			{
+				CopilotProtocolFixture limited(protocol, "yolo");
+				if (plan) limited.Chat().approval_mode = "plan";
+				else limited.Session().active_uam_agent_workspace_access = "read";
+				limited.StartTurn();
+				limited.Emit("permission.requested", {{"requestId", "ask"}, {"permissionRequest", request}});
+				UAM_ASSERT(!limited.Session().waiting_for_permission);
+				UAM_ASSERT_EQ(limited.writer->LastSent(decision).at("params").at("result").at("kind"), "reject");
+			}
 		}
 
 		// Nothing can answer a request without an ID, so the turn stops with a reason instead of waiting for ever.

@@ -1593,15 +1593,21 @@ nlohmann::json CopilotCliProviderRuntime::OnAcpBuildPermissionResponse(const uam
 	return PermissionResponse(session, pending, option_id, cancelled);
 }
 
-bool CopilotCliProviderRuntime::AcpPermissionRequiresUserDecision(const uam::AcpPendingPermissionState& pending) const
+bool CopilotCliProviderRuntime::AcpPermissionIsUnderstood(const uam::AcpPendingPermissionState& pending) const
 {
 	const nlohmann::json request = nlohmann::json::parse(pending.provider_request_params_json, nullptr, false);
-	// The request kinds whose meaning is checked. A kind added by a newer CLI waits for the user under every permission level.
+	// The request kinds whose meaning is checked; a newer CLI can add others.
 	static constexpr std::array<std::string_view, 12> kKnownKinds{"shell", "write", "read", "mcp", "url", "memory", "custom-tool", "hook",
 	    "workflow", "extension-management", "extension-permission-access", "extension-env-access"};
 	const std::string kind = Text(request, "kind");
-	return request.is_discarded() || std::ranges::find(kKnownKinds, kind) == kKnownKinds.end() ||
-	    (kind == "shell" && Text(request, "fullCommandText").empty()) || Marked(request, "managedApprovalRequired") ||
+	return !request.is_discarded() && std::ranges::find(kKnownKinds, kind) != kKnownKinds.end() &&
+	    (kind != "shell" || !Text(request, "fullCommandText").empty());
+}
+
+bool CopilotCliProviderRuntime::AcpPermissionRequiresUserDecision(const uam::AcpPendingPermissionState& pending) const
+{
+	const nlohmann::json request = nlohmann::json::parse(pending.provider_request_params_json, nullptr, false);
+	return !AcpPermissionIsUnderstood(pending) || Marked(request, "managedApprovalRequired") ||
 	    Flag(request, "requestSandboxBypass") || Flag(request, "requiresUserInteraction") || Flag(request, "mustPrompt");
 }
 
@@ -1804,8 +1810,12 @@ bool CopilotCliProviderRuntime::OnAcpHandleResult(uam::AppState& app, uam::AcpSe
 	if ((method == "session.create" || method == "session.resume") && UsesGroupedOptions(session))
 	{
 		// Copilot reports here when it refused manual approval, for example because of an organisation policy.
-		const std::string mode = Text(JsonObjectValue(result, "permissionModeResult"), "mode");
-		if (!mode.empty() && mode != "manual") { StopSessionThatDoesNotAsk(app, session, chat, mode); return true; }
+		const nlohmann::json* reported = uam::nlohmann_json::FindField(result, "permissionModeResult");
+		if (reported != nullptr && !reported->is_null())
+		{
+			const std::string mode = Text(*reported, "mode");
+			if (mode != "manual") { StopSessionThatDoesNotAsk(app, session, chat, mode.empty() ? "unknown" : mode); return true; }
+		}
 	}
 	if (uam::copilot::managed_read::HandleResult(app, session, chat, method, request_id, result)) return true;
 	if (HandleSavedImageResponse(app, session, chat, method, request_id, result)) return true;
@@ -2205,7 +2215,9 @@ bool CopilotCliProviderRuntime::OnAcpHandleMessage(uam::AppState& app, uam::AcpS
 		}
 	}
 	MarkAcpRuntimeActivity(session);
-	if (type == "session.permissions_changed" && !child && session.session_ready && UsesGroupedOptions(session))
+	// A session reattached on a remote host has no recorded protocol, so only a known protocol 3 session skips this.
+	if (type == "session.permissions_changed" && !child && session.session_ready &&
+	    Count(session.copilot_native_state, "protocolVersion").value_or(4) >= 4)
 	{
 		if (const std::string mode = Text(data, "mode"); !mode.empty() && mode != "manual") StopSessionThatDoesNotAsk(app, session, chat, mode);
 		return true;

@@ -42,7 +42,7 @@ Copilot still raises `permission.requested` and waits for `session.permissions.h
 ## Events
 
 - `parentToolCallId` is gone from `assistant.message`, `assistant.message_delta`, `assistant.usage`, `tool.execution_start` and `tool.execution_complete`. The event's `agentId` remains, and `subagent.started` ties that id to its tool call, so UAM looks the parent up there.
-- `tool.execution_partial_result` is replaced by `tool.shell_output`, which appends `text` and counts `sequence` from 0. CLI 1.0.112 can send both for the same output; UAM shows it once. The completed result replaces the live text.
+- `tool.execution_partial_result` is replaced by `tool.shell_output`, which appends `text` and counts `sequence` from 0. CLI 1.0.112 can send both for the same output; UAM shows it once. CLI 1.0.60 describes the older event as an incremental chunk and 1.0.112 as a merged snapshot, so UAM prefers `tool.shell_output` whenever a CLI sends it. The completed result replaces the live text.
 
 ## Unknown without a live run
 

@@ -14,7 +14,7 @@ Chat behaves the same on both protocols. UAM sends session setup in the shape th
 
 Every approval Copilot asks for, from the main agent, a sub-agent or a program it runs, goes through UAM's normal [permission rules and levels](../permissions/permissions.md). When UAM cannot understand a request it does not approve it:
 
-- A kind of request UAM does not know, such as one added by a newer CLI, waits for the user under every permission level, including YOLO, and is refused in Plan and for read-only agents. So does a shell request that does not say which command it runs.
+- A kind of request UAM does not know, such as one added by a newer CLI, or a shell request that does not say which command it runs, waits for the user under every permission level, including YOLO. In Plan and for read-only agents UAM refuses it straight away.
 - A request without an ID cannot be answered. UAM stops the turn, says so in the chat and approves nothing.
 - On protocol 4, UAM asks for manual approval when it creates or resumes a session. If Copilot reports another permission mode then or later, UAM stops the session and names the mode, because Copilot could run tools without asking. The saved conversation and unsent messages are kept.
 
