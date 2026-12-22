@@ -241,13 +241,20 @@ UAM_TEST(AccountAllowanceCopilotTransportHandlesFragmentedFramesWithoutCreatingS
 	UAM_ASSERT_EQ(fixture.requests.size(), std::size_t(2));
 	UAM_ASSERT_EQ(fixture.requests[0].at("method"), "connect");
 	UAM_ASSERT_EQ(fixture.requests[1].at("method"), "account.getQuota");
+
+	AccountAllowanceProcessFixture newer; newer.copilot = true;
+	newer.connect_result = {{"ok", true}, {"protocolVersion", 4}, {"version", "1.0.128"}};
+	const auto newer_result = uam::usage::FetchCliAccountAllowanceWithProcessService(newer, "copilot-cli", {"copilot"}, fs::path{});
+	UAM_ASSERT(newer_result.error.empty());
+	UAM_ASSERT_EQ(newer_result.limits, result.limits);
+	UAM_ASSERT_EQ(newer.requests, fixture.requests);
 }
 
 UAM_TEST(AccountAllowanceCopilotRefusesUnverifiedSdkProtocolBeforeAccountRead)
 {
 	const std::vector<std::pair<nlohmann::json, std::string>> cases = {
-	    {{{"ok", true}, {"protocolVersion", 4}, {"version", "1.0.114"}}, "This Copilot CLI uses protocol 4; UAM supports 3."},
-	    {{{"ok", true}, {"version", "1.0.114"}}, "This Copilot CLI did not report a protocol; UAM supports 3."}};
+	    {{{"ok", true}, {"protocolVersion", 5}, {"version", "1.1.0"}}, "This Copilot CLI uses protocol 5; UAM supports 3 and 4."},
+	    {{{"ok", true}, {"version", "1.0.114"}}, "This Copilot CLI did not report a protocol; UAM supports 3 and 4."}};
 	for (const auto& [connect_result, message] : cases)
 	{
 		AccountAllowanceProcessFixture fixture; fixture.copilot = true; fixture.connect_result = connect_result;

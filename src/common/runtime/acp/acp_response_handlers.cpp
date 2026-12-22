@@ -767,7 +767,7 @@ void HandleAcpResponse(AppState& app, AcpSessionState& session, ChatSession& cha
 				RecoverDisconnectedRemoteAcpTransport(app, session, chat, session.last_error);
 				return;
 			}
-			// The provider answered and refused (Copilot without SDK protocol 3): the transport is healthy, so this is
+			// The provider answered and refused (Copilot with an SDK protocol UAM does not support): the transport is healthy, so this is
 			// not a disconnect. Remote recovery relaunched the same refusal and then read the replacement's reply as
 			// a broken frame, hiding the real message. Unlike an initialize error response, whose undelivered prompt
 			// is retried on a fresh process, this refusal is deterministic and nothing relaunches it.

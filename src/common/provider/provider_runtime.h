@@ -193,7 +193,7 @@ class IProviderRuntime
   public:
 	virtual ~IProviderRuntime() = default;
 	/// Converts native setup payloads immediately before wire encoding; must be idempotent.
-	virtual void PrepareStructuredMessage(nlohmann::json&) const {}
+	virtual void PrepareStructuredMessage(const uam::AcpSessionState&, nlohmann::json&) const {}
 	/// Native side channels may accept a provider-owned response without writing it to ACP stdio.
 	virtual std::optional<bool> TryWriteAcpOutOfBandMessage(uam::AcpSessionState&, const nlohmann::json&, std::string*) const { return std::nullopt; }
 	/// Prepare a native decision before the shared caller durably admits any policy change.

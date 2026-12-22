@@ -335,7 +335,7 @@ UAM_TEST(ComputerUseStructuredFallbackProvidersInjectUam)
 		std::string method;
 		const IProviderRuntime& runtime = ProviderRuntimeRegistry::ResolveById(provider_id);
 		nlohmann::json setup = runtime.OnAcpBuildSetupRequest(41, chat, "/tmp/project", true, method);
-		runtime.PrepareStructuredMessage(setup);
+		runtime.PrepareStructuredMessage(uam::AcpSessionState{}, setup);
 		const nlohmann::json& servers = setup["params"]["mcpServers"];
 		UAM_ASSERT_EQ(servers.size(), static_cast<std::size_t>(1));
 		if (provider_id == "copilot-cli")
