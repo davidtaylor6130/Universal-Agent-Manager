@@ -222,6 +222,9 @@ bool UamQueryHandler::StartCompanion(CefRefPtr<CefBrowser> browser)
 		nlohmann::json payload = request.value("payload", nlohmann::json::object());
 		if (action == "getProviderAllowances") uam::companion::ApplyKeychainPromptPolicy(action, payload, CompanionAllowsKeychainPrompts());
 		if (action == "resolveCompanionConfirmation") { callback->Failure(403, "Phone requests are confirmed on the desktop."); return; }
+#if UAM_ENABLE_COMPUTER_USE
+		if (uam::companion::AnswersComputerUse(action, payload)) { callback->Failure(403, "Computer Use is allowed or denied only on the computer."); return; }
+#endif
 		if (HoldCompanionLoosening(browser, action, payload, callback)) return;
 		m_dispatchingCompanion = true;
 		struct CompanionDispatchReset { bool& flag; ~CompanionDispatchReset() { flag = false; } } reset{m_dispatchingCompanion};

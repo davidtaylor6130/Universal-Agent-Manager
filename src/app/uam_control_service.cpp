@@ -48,6 +48,7 @@
 #include "common/runtime/acp/acp_protocol_methods.h"
 #include "common/runtime/acp/acp_session_internal.h"
 #include "common/runtime/acp/acp_session_runtime.h"
+#include "common/runtime/terminal/terminal_identity.h"
 #include "common/runtime/acp/acp_control_capability_retention.h"
 #include "common/runtime/app_time.h"
 #include "common/security/command_rules.h"
@@ -887,6 +888,63 @@ namespace uam
 			           ? std::string_view(capability.session_chat_id)
 			           : std::string_view(capability.chat_id);
 		}
+
+#if UAM_ENABLE_COMPUTER_USE
+		/// Request ids of cards that ask about one app; the rest is the companion's own request id.
+		constexpr std::string_view kApplicationRequestPrefix = "uam-control:app-access:";
+
+		/// <summary>The card for an app a running Computer Use turn or terminal is waiting to use. Every permission mode asks.</summary>
+		std::optional<AcpPendingUserInputState> ApplicationRequestForChat(const AppState& app, std::string_view chat_id)
+		{
+			const std::string id(chat_id);
+			const auto found = app.computer_use_by_chat_id.find(id);
+			if (found == app.computer_use_by_chat_id.end() || found->second.application_request_id.empty() || found->second.application_request_identity.empty()) return std::nullopt;
+			const ComputerUseRuntimeState& state = found->second;
+			const ChatSession* chat = ChatDomainService().FindChatById(app, id);
+			if (chat == nullptr) return std::nullopt;
+			const AcpSessionState* session = FindAcpSessionForChat(app, id);
+			const CliTerminalState* terminal = FindCliTerminalForChat(app, *chat);
+			const bool turn_active = session != nullptr && session->running && (AcpSessionHasActiveTurn(*session) || session->claude_self_started_turn) && !AcpSessionHasPendingCancel(*session);
+			// Some provider terminals do not report their activity, so only a known idle one has nobody waiting.
+			const bool terminal_active = terminal != nullptr && terminal->running && terminal->turn_state != CliTerminalTurnState::Idle;
+			if ((!turn_active && !terminal_active) ||
+			    !app.settings.computer_use_globally_enabled || app.computer_use_revocation_pending_chat_ids.contains(id) || !chat->computer_use_enabled ||
+			    !uam::computer_use::AvailableForChat(*chat) || !uam::computer_use::UsesUamBackend(*chat) || (state.state != "armed" && state.state != "running")) return std::nullopt;
+			AcpPendingUserInputState input;
+			input.request_id_json = std::string(kApplicationRequestPrefix) + state.application_request_id;
+			input.status = "pending";
+			input.attention_kind = "question";
+			AcpUserInputQuestionState question;
+			question.id = "computerUse";
+			question.header = "Computer Use";
+			question.question = "Allow " + uam::strings::SafeLine(chat->provider_id, 64, true) + " to see and control " +
+			                   uam::strings::SafeLine(uam::strings::NonEmptyOrFallback(state.application_request_title, "this app"), 80, true) + " in " +
+			                   uam::strings::SafeLine(chat->title, 120, true) + "? App: " + uam::strings::SafeLine(state.application_request_identity, 512, true);
+			question.options = {{"Allow", "Use this app in this chat until Computer Use is stopped."}, {"Deny", "Do not use this app for this message."}};
+			input.questions.push_back(std::move(question));
+			return input;
+		}
+
+		bool ResolveApplicationRequest(AppState& app, std::string_view chat_id, std::string_view request_id,
+		                               const std::map<std::string, std::vector<std::string>>& answers, std::string* error_out)
+		{
+			const auto fail = [error_out](const char* message) {
+				if (error_out != nullptr) *error_out = message;
+				return false;
+			};
+			const auto answer = answers.find("computerUse");
+			if (answers.size() != 1 || answer == answers.end() || answer->second.size() != 1 ||
+			    (answer->second.front() != "Allow" && answer->second.front() != "Deny"))
+				return fail("Choose Allow or Deny for this UAM request.");
+			const std::optional<AcpPendingUserInputState> card = ApplicationRequestForChat(app, chat_id);
+			if (!card.has_value() || card->request_id_json != request_id) return fail("This UAM request is no longer pending.");
+			const bool allow = answer->second.front() == "Allow";
+			const ChatSession* chat = ChatDomainService().FindChatById(app, std::string(chat_id));
+			if (allow && (chat == nullptr || uam::approval_modes::AppApprovalModeOrEmpty(chat->approval_mode) == uam::approval_modes::kPlanApprovalMode))
+				return fail("This request cannot be approved in Plan mode.");
+			return ComputerUseService::AnswerApplicationRequest(app, std::string(chat_id), request_id.substr(kApplicationRequestPrefix.size()), allow, error_out);
+		}
+#endif
 
 		AgentDefinitionCatalog AgentCatalog(const AppState& app, const ChatSession& chat)
 		{
@@ -3123,7 +3181,7 @@ namespace uam
 			    std::move(user_question),
 			    std::move(secret_request),
 			    { {"name", "computer_use_request"},
-			      {"description", "Ask the user in UAM to enable Computer Use for this local chat. The tool waits for an explicit Allow or Deny decision; it never approves itself. Do not retry after denial or timeout."},
+			      {"description", "Ask the user in UAM to enable Computer Use for this local chat. The tool waits for an explicit Allow or Deny decision; it never approves itself. Do not retry after denial or timeout. Each app then needs its own Allow, which computer_observe asks for."},
 			      {"inputSchema", {{"type", "object"}, {"properties", {{"reason", {{"type", "string"}}}}},
 			                       {"required", nlohmann::json::array({"reason"})}, {"additionalProperties", false}}} },
 			});
@@ -3758,6 +3816,9 @@ namespace uam
 	void UamControlService::RevokeForSession(AppState& app, AcpSessionState& session)
 	{
 		ManagedParentContinuationService::Revoke(app, session.chat_id, "control_revoked");
+#if UAM_ENABLE_COMPUTER_USE
+		ComputerUseService::WithdrawApplicationRequest(app, session.chat_id);
+#endif
 		const std::string id = session.uam_control_capability_id;
 		for (auto& capability : app.uam_control_capabilities)
 			if (capability.id == id) (void)RetireCapabilityDirectory(app, capability);
@@ -3770,6 +3831,10 @@ namespace uam
 
 	bool UamControlService::DeclinePendingApprovalForSession(AppState& app, const AcpSessionState& session, std::string_view reason)
 	{
+#if UAM_ENABLE_COMPUTER_USE
+		// An app request belongs to the turn, not to UAM Control, so it ends with the turn either way.
+		ComputerUseService::WithdrawApplicationRequest(app, session.chat_id);
+#endif
 		if (session.uam_control_capability_id.empty()) return false;
 		if (app.html_view_render_checker) app.html_view_render_checker->Cancel(session.uam_control_capability_id);
 		const auto capability = std::ranges::find(app.uam_control_capabilities, session.uam_control_capability_id,
@@ -3870,7 +3935,7 @@ namespace uam
 				question.is_other = true;
 			}
 			else question.options = computer_use
-			    ? std::vector<AcpUserInputOptionState>{{"Allow", "Enable Computer Use for this chat."},
+			    ? std::vector<AcpUserInputOptionState>{{"Allow", "Enable Computer Use for this chat. UAM asks again before each app."},
 			                                          {"Deny", "Keep Computer Use disabled."}}
 			    : chat_create
 			    ? std::vector<AcpUserInputOptionState>{{"Allow", "Start this chat."},
@@ -3880,7 +3945,11 @@ namespace uam
 			input.questions.push_back(std::move(question));
 			return input;
 		}
+#if UAM_ENABLE_COMPUTER_USE
+		return ApplicationRequestForChat(app, chat_id);
+#else
 		return std::nullopt;
+#endif
 	}
 
 	bool UamControlService::ResolveApproval(
@@ -3892,6 +3961,9 @@ namespace uam
 			if (error_out != nullptr) *error_out = std::move(message);
 			return false;
 		};
+#if UAM_ENABLE_COMPUTER_USE
+		if (request_id.starts_with(kApplicationRequestPrefix)) return ResolveApplicationRequest(app, chat_id, request_id, answers, error_out);
+#endif
 		const int64_t now = uam::time::SystemEpochMillisecondsNow();
 		for (UamControlCapability& capability : app.uam_control_capabilities)
 		{

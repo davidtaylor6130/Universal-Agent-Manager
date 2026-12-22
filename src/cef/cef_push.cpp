@@ -832,6 +832,10 @@ namespace uam
 		{
 			if (capability.pending_approval.has_value()) signature += "a" + capability.pending_approval->request_id + ';';
 		}
+		for (const auto& [chat_id, state] : app.computer_use_by_chat_id)
+		{
+			if (!state.application_request_id.empty()) signature += "r" + chat_id + state.application_request_id + ';';
+		}
 		for (const auto& terminal : app.cli_terminals)
 		{
 			if (terminal == nullptr) continue;

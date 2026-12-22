@@ -4,8 +4,10 @@
 #include "cef/uam_query_handler_internal.h"
 #include "cef/uam_query_handler_async.h"
 
+#include "app/computer_use_service.h"
 #include "app/provider_resolution_service.h"
 #include "cef/cef_push.h"
+#include "common/config/build_features.h"
 #include "common/chat/chat_repository.h"
 #include "common/platform/platform_services.h"
 #include "common/provider/provider_runtime.h"
@@ -613,6 +615,10 @@ void UamQueryHandler::HandleWriteCliInput(CefRefPtr<CefBrowser> browser, const n
 			}
 			if (CliInputLooksLikeTurnSubmit(data))
 			{
+#if UAM_ENABLE_COMPUTER_USE
+				// Input during a running turn answers that turn; otherwise it is the user's next message.
+				if (!uam::IsCliTerminalTurnBusy(*term)) (void)uam::ComputerUseService::ForgetDeniedApplications(m_app, chat_id);
+#endif
 				uam::MarkCliTerminalTurnBusy(*term);
 				uam::LogCliDiagnosticEvent(m_app, "handle_write_cli_input", "turn_submitted", term);
 				uam::PushStateUpdateIfChanged(browser, m_app);

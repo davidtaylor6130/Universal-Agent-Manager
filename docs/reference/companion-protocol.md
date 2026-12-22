@@ -243,7 +243,7 @@ Commit consumes the ID **before** parsing, policy checks or action dispatch. Inc
 |---|---|
 | 400 | Invalid envelope, fields, offset type or strict base64 |
 | 401 | Missing/incorrect bearer or rejected origin |
-| 403 | Disallowed action, nested transfer, read-only chat, unowned attachment descriptor, or `resolveAcpUserInput` answering Allow to a `uam-control:` Computer Use request, which stays pending for the desktop |
+| 403 | Disallowed action, nested transfer, read-only chat, unowned attachment descriptor, or `resolveAcpUserInput` answering a `uam-control:` Computer Use request, Allow or Deny, which stays pending for the desktop |
 | 404 | Unknown, expired or consumed transfer ID / missing chat |
 | 409 | Noncontiguous offset, incomplete consumed commit, or existing handler revision/runtime conflict |
 | 413 | Wire body over 64 KiB, declared total/chunk/attachment too large or chunk overruns total |

@@ -56,6 +56,23 @@ const key = async (name: string) => {
 const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 120)) })
 
 describe('SecretRequestCard', () => {
+    it('shows a Computer Use request read-only on the phone and answerable on the computer', async () => {
+        const computerUse: AcpPendingUserInput = {
+            requestId: 'uam-control:app-access:17', itemId: '', status: 'pending', attentionKind: 'question',
+            questions: [{ id: 'computerUse', header: 'Computer Use', question: 'Allow codex-cli to see and control Safari?', isOther: false, isSecret: false,
+                options: [{ label: 'Allow', description: '' }, { label: 'Deny', description: '' }] }],
+        }
+        bridge.companion = true
+        await render(computerUse)
+        expect(host.textContent).toContain('Allow codex-cli to see and control Safari?')
+        expect(host.textContent).toContain('Answer it on the computer.')
+        expect(host.querySelector('button, input')).toBeNull()
+        bridge.companion = false
+        await render(computerUse)
+        expect(host.textContent).not.toContain('Answer it on the computer.')
+        expect(host.querySelectorAll('input[type="radio"]').length).toBe(2)
+    })
+
     it('renders the local card with a masked, unassisted field and the local assurance', async () => {
         await render(pending())
         expect(host.querySelector('h2')?.textContent).toBe('Codex asks for a secret')

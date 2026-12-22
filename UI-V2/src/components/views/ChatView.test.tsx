@@ -5690,7 +5690,7 @@ describe('ChatView', () => {
     host.remove()
   })
 
-  it('labels an enabled Computer Use chat as awaiting target approval until MCP grants one', () => {
+  it('says an enabled Computer Use chat asks before each app until one is in use', () => {
     useAppStore.setState((state) => ({
       sessions: state.sessions.map((session) => ({ ...session, computerUseEnabled: true, computerUseTargetId: '', computerUse: { enabled: true, state: 'armed', history: [] } })),
     }))
@@ -5698,7 +5698,7 @@ describe('ChatView', () => {
     document.body.appendChild(host)
     const root = createRoot(host)
     act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
-    expect(host.querySelector('[data-mode-chip="Computer use: awaiting target approval"]')).toBeTruthy()
+    expect(host.querySelector('[data-mode-chip="Computer use: asks before each app"]')).toBeTruthy()
     act(() => root.unmount())
     host.remove()
   })

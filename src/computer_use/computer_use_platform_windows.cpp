@@ -12,7 +12,9 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cwchar>
 #include <filesystem>
+#include <iterator>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -310,6 +312,71 @@ namespace uam::computer_use
 			return std::nullopt;
 		}
 
+		std::wstring ProcessExecutable(DWORD process_id)
+		{
+			const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, process_id);
+			if (process == nullptr)
+				return {};
+			std::wstring executable(32768, L'\0');
+			DWORD size = static_cast<DWORD>(executable.size());
+			const BOOL found = QueryFullProcessImageNameW(process, 0, executable.data(), &size);
+			CloseHandle(process);
+			executable.resize(found ? size : 0);
+			return executable;
+		}
+
+		/// <summary>The name an application gives itself in its version resource, else its executable's file name.</summary>
+		std::string ExecutableDisplayName(const std::wstring& executable)
+		{
+			struct Translation
+			{
+				WORD language;
+				WORD code_page;
+			};
+			DWORD ignored = 0;
+			std::vector<unsigned char> version(GetFileVersionInfoSizeW(executable.c_str(), &ignored));
+			void* translations = nullptr;
+			UINT translation_bytes = 0;
+			if (!version.empty() && GetFileVersionInfoW(executable.c_str(), 0, static_cast<DWORD>(version.size()), version.data()) &&
+			    VerQueryValueW(version.data(), L"\\VarFileInfo\\Translation", &translations, &translation_bytes) && translation_bytes >= sizeof(Translation))
+			{
+				const Translation* translation = static_cast<const Translation*>(translations);
+				wchar_t block[32]{};
+				(void)swprintf(block, std::size(block), L"\\StringFileInfo\\%04x%04x\\", static_cast<unsigned>(translation->language), static_cast<unsigned>(translation->code_page));
+				for (const wchar_t* field : {L"FileDescription", L"ProductName"})
+				{
+					void* value = nullptr;
+					UINT length = 0;
+					if (!VerQueryValueW(version.data(), (std::wstring(block) + field).c_str(), &value, &length) || length == 0)
+						continue;
+					std::wstring_view text(static_cast<const wchar_t*>(value), length);
+					text = text.substr(0, text.find(L'\0'));
+					const std::string name = uam::strings::SafeLine(uam::strings::Trim(Utf8(text)), 160, true);
+					if (!name.empty())
+						return name;
+				}
+			}
+			return Utf8(std::filesystem::path(executable).stem().wstring());
+		}
+
+		struct FrameContent
+		{
+			DWORD frame_process_id = 0;
+			DWORD process_id = 0;
+		};
+
+		BOOL CALLBACK FindFrameContent(HWND window, LPARAM context)
+		{
+			FrameContent& content = *reinterpret_cast<FrameContent*>(context);
+			DWORD process_id = 0;
+			GetWindowThreadProcessId(window, &process_id);
+			if (process_id == 0 || process_id == content.frame_process_id)
+				return TRUE;
+			content.process_id = process_id;
+			return FALSE;
+		}
+
+		/// <summary>Identity is the executable path, so it stays the same when the application restarts. Empty when unknown.</summary>
 		ApplicationIdentity ApplicationForWindow(HWND window, std::uint64_t* process_id_out = nullptr)
 		{
 			if (window == nullptr)
@@ -318,19 +385,29 @@ namespace uam::computer_use
 			GetWindowThreadProcessId(window, &process_id);
 			if (process_id_out != nullptr)
 				*process_id_out = process_id;
-			std::wstring executable(32768, L'\0');
-			DWORD size = static_cast<DWORD>(executable.size());
-			HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, process_id);
-			if (process != nullptr)
+			// One Windows process hosts the frame of every packaged app; the app itself owns the window inside it.
+			wchar_t class_name[64]{};
+			(void)GetClassNameW(window, class_name, static_cast<int>(std::size(class_name)));
+			const bool framed = std::wstring_view(class_name) == L"ApplicationFrameWindow";
+			if (framed)
 			{
-				if (QueryFullProcessImageNameW(process, 0, executable.data(), &size))
-					executable.resize(size);
-				else
-					executable.clear();
-				CloseHandle(process);
+				FrameContent content{process_id, 0};
+				(void)EnumChildWindows(window, FindFrameContent, reinterpret_cast<LPARAM>(&content));
+				process_id = content.process_id;
 			}
-			const std::string title = WindowTitle(window);
-			return {"pid:" + std::to_string(process_id) + "|" + Utf8(executable), title.empty() ? "Application" : title};
+			const std::wstring executable = process_id == 0 ? std::wstring{} : ProcessExecutable(process_id);
+			if (executable.empty())
+				return {};
+			if (framed)
+			{
+				// Windows ends a frame title with the packaged app's own display name.
+				const std::string title = WindowTitle(window);
+				const std::size_t separator = title.rfind(" - ");
+				const std::string name = uam::strings::Trim(separator == std::string::npos ? title : title.substr(separator + 3));
+				if (!name.empty())
+					return {Utf8(executable), name};
+			}
+			return {Utf8(executable), ExecutableDisplayName(executable)};
 		}
 
 		std::string BstrText(BSTR value)
@@ -408,13 +485,13 @@ namespace uam::computer_use
 
 	std::optional<ApplicationIdentity> ResolveApplication(std::string_view, std::string* error_out)
 	{
-		if (error_out != nullptr) *error_out = "Application registry resolution is not available on Windows yet.";
+		if (error_out != nullptr) *error_out = "UAM cannot open applications on Windows. Ask the user to open it, then observe again.";
 		return std::nullopt;
 	}
 
 	bool LaunchApplication(const ApplicationIdentity&, std::string* error_out)
 	{
-		if (error_out != nullptr) *error_out = "Application launching is not available on Windows yet.";
+		if (error_out != nullptr) *error_out = "UAM cannot open applications on Windows. Ask the user to open it, then observe again.";
 		return false;
 	}
 

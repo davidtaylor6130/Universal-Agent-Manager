@@ -307,21 +307,6 @@ namespace uam::companion
 		return payload.size() == 1 ? PolicyResult{} : PolicyResult{400, "Commit requires only id."};
 	}
 
-	/// Whether a companion answer allows an agent's Computer Use request, which only the desktop may do. Deny and every other
-	/// UAM request apply from the phone. Reads answers as the handler does: one string or a list, for any uam-control: id.
-	inline bool AllowsComputerUse(std::string_view action, const nlohmann::json& payload)
-	{
-		if (action != "resolveAcpUserInput") return false;
-		const auto request = payload.find("requestId");
-		if (request == payload.end() || !request->is_string() || !request->get_ref<const std::string&>().starts_with("uam-control:")) return false;
-		const auto answers = payload.find("answers");
-		if (answers == payload.end() || !answers->is_object()) return false;
-		const auto answer = answers->find("computerUse");
-		if (answer == answers->end()) return false;
-		const auto is_allow = [](const nlohmann::json& value) { return value.is_string() && value.get_ref<const std::string&>() == "Allow"; };
-		return is_allow(*answer) || (answer->is_array() && std::any_of(answer->begin(), answer->end(), is_allow));
-	}
-
 	inline PolicyResult PrepareRequest(std::string_view action, nlohmann::json& payload)
 	{
 		const Action* policy = FindAction(action);
@@ -336,8 +321,6 @@ namespace uam::companion
 		}
 		if (policy->chat_scoped && !NonBlankString(payload, "chatId"))
 			return {400, "An explicit chatId is required."};
-		if (AllowsComputerUse(action, payload))
-			return {403, "Computer Use can only be allowed on the computer. Open this chat on the desktop to allow it."};
 		if (action == "getVcsCommitStatus" || action == "getVcsFileDiff")
 		{
 			const nlohmann::json vcs_type = payload.value("vcsType", nlohmann::json("git"));

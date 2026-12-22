@@ -47,16 +47,6 @@ final class ProtocolTests: XCTestCase
         XCTAssertTrue(CompanionError.http(status: 429).localizedDescription.contains("waiting for confirmation"))
     }
 
-    func testOnlyComputerUseAllowNeedsTheComputer()
-    {
-        let reason = CompanionProtocol.desktopOnlyReason(requestID: "uam-control:cap:req", questionID: "computerUse", answer: "Allow")
-        XCTAssertEqual(reason?.contains("only be allowed on the computer"), true)
-        XCTAssertNil(CompanionProtocol.desktopOnlyReason(requestID: "uam-control:cap:req", questionID: "computerUse", answer: "Deny"))
-        XCTAssertNil(CompanionProtocol.desktopOnlyReason(requestID: "7", questionID: "computerUse", answer: "Allow"))
-        for question in ["chatCreate", "goalCreate", "uamTool", "userQuestion"]
-        { XCTAssertNil(CompanionProtocol.desktopOnlyReason(requestID: "uam-control:cap:req", questionID: question, answer: "Allow")) }
-    }
-
     func testDescriptorBounds() throws
     {
         for json: JSONValue in [

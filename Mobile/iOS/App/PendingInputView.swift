@@ -1,5 +1,4 @@
 import SwiftUI
-import UAMKit
 
 struct PendingInputView: View
 {
@@ -47,26 +46,32 @@ struct PendingInputView: View
                         }
                         if !input.isEmpty
                         {
-                            ForEach(input.objects("questions"), id: \.selfID) { question in questionView(question, requestID: inputRequestID) }
-                            Button("Send answer")
+                            ForEach(input.objects("questions"), id: \.selfID) { question in questionView(question) }
+                            // Computer Use is allowed or denied only on the computer it controls.
+                            if desktopOnly(input)
+                            { Text("Answer it on the computer.").font(.caption).foregroundStyle(.secondary) }
+                            else
                             {
-                                var answers: [String: [String]] = [:]
-                                for question in input.objects("questions")
+                                Button("Send answer")
                                 {
-                                    let id = question.text("id")
-                                    var values = Array(selected[id] ?? []).sorted()
-                                    if let text = freeText[id]?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty { values.append(text) }
-                                    answers[id] = values
-                                }
-                                Task
-                                {
-                                    guard model.draftContextID == originContextID, model.activeChatID == originChatID,
-                                          !inputRequestID.isEmpty, let current = model.chat,
-                                          current.id == originChatID,
-                                          current.runtime.object("pendingUserInput").text("requestId") == inputRequestID else { return }
-                                    await model.perform("resolveAcpUserInput", ["chatId": originChatID, "requestId": inputRequestID, "answers": answers])
-                                }
-                            }.buttonStyle(.borderedProminent).disabled(held || !canAnswer(input) || model.busyActions.contains("resolveAcpUserInput"))
+                                    var answers: [String: [String]] = [:]
+                                    for question in input.objects("questions")
+                                    {
+                                        let id = question.text("id")
+                                        var values = Array(selected[id] ?? []).sorted()
+                                        if let text = freeText[id]?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty { values.append(text) }
+                                        answers[id] = values
+                                    }
+                                    Task
+                                    {
+                                        guard model.draftContextID == originContextID, model.activeChatID == originChatID,
+                                              !inputRequestID.isEmpty, let current = model.chat,
+                                              current.id == originChatID,
+                                              current.runtime.object("pendingUserInput").text("requestId") == inputRequestID else { return }
+                                        await model.perform("resolveAcpUserInput", ["chatId": originChatID, "requestId": inputRequestID, "answers": answers])
+                                    }
+                                }.buttonStyle(.borderedProminent).disabled(!canAnswer(input) || model.busyActions.contains("resolveAcpUserInput"))
+                            }
                         }
                     }.padding(.top, 10)
                 }.frame(maxHeight: 270)
@@ -77,6 +82,11 @@ struct PendingInputView: View
             .id(permission.text("requestId", input.text("requestId")))
     }
 
+    private func desktopOnly(_ input: WireObject) -> Bool
+    {
+        input.objects("questions").contains { $0.text("id") == "computerUse" }
+    }
+
     private func canAnswer(_ input: WireObject) -> Bool
     {
         input.objects("questions").allSatisfy { question in
@@ -85,13 +95,12 @@ struct PendingInputView: View
         }
     }
 
-    @ViewBuilder private func questionView(_ question: WireObject, requestID: String) -> some View
+    @ViewBuilder private func questionView(_ question: WireObject) -> some View
     {
         let id = question.text("id")
         Text(question.text("question")).font(.subheadline)
-        ForEach(question.objects("options"), id: \.optionLabel) { option in
+        ForEach(id == "computerUse" ? [] : question.objects("options"), id: \.optionLabel) { option in
             let label = option.text("label")
-            let desktopOnly = CompanionProtocol.desktopOnlyReason(requestID: requestID, questionID: id, answer: label)
             Button
             {
                 var choices = selected[id] ?? []
@@ -109,8 +118,7 @@ struct PendingInputView: View
                         if !option.text("description").isEmpty { Text(option.text("description")).font(.caption).foregroundStyle(.secondary) }
                     }
                 }.font(.subheadline).frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 5)
-            }.buttonStyle(.plain).disabled(desktopOnly != nil)
-            if let desktopOnly { Text(desktopOnly).font(.caption).foregroundStyle(.secondary) }
+            }.buttonStyle(.plain)
         }
         if question.objects("options").isEmpty || question.flag("isOther")
         {

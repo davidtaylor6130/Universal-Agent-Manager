@@ -1523,6 +1523,11 @@ namespace uam
 		std::string target_process_id;
 		std::string target_title;
 		std::string target_input_mode;
+		/// The app the agent is waiting to use. Shown only until the expiry, which the companion renews while it waits.
+		std::string application_request_id;
+		std::string application_request_identity;
+		std::string application_request_title;
+		std::int64_t application_request_expires_at_ms = 0;
 		std::vector<ComputerUseHistoryEntry> history;
 		std::string fingerprint;
 		std::string source_signature;
