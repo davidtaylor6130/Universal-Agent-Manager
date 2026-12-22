@@ -48,7 +48,8 @@ namespace uam
 		std::filesystem::path checkout;
 		/// SVN configuration folder whose `global-ignores` applies; empty means the person's own.
 		std::filesystem::path svn_config;
-		/// Stops the action between and during reads, checkouts and updates; the next action cleans the bridge up.
+		/// Stops the action between and during reads, checkouts and updates; the next action cleans the bridge up. A publish
+		/// stops before its next `svn commit`; one already running is finished and recorded first.
 		std::stop_token stop;
 		/// A checkout or update that writes nothing for this long is stopped (a server that stopped answering).
 		int inactivity_timeout_ms = 10 * 60 * 1000;
@@ -61,6 +62,8 @@ namespace uam
 		std::string error;
 		/// When `ok` is false, the step that refused and the tool's first line, for the diagnostic log only.
 		std::string diagnostic;
+		/// `ok` is false because the caller's stop ended the action; no change to SVN is in doubt.
+		bool stopped = false;
 		std::filesystem::path git_dir;
 		/// Repository-relative SVN path of the checkout, decoded (`trunk`, `branches/a b`); empty for the repository root.
 		std::string svn_path;

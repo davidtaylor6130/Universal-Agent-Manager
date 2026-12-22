@@ -51,7 +51,12 @@ namespace uam
 			std::string message;
 			/// For the diagnostic log only: which step refused and svn's or Git's first line, never shown to the person.
 			std::string detail = {};
+			/// The caller's stop ended the action, always between two changes to SVN.
+			bool stopped = false;
 		};
+
+		/// A stopped action ends with one line; whatever it left in the bridge is cleaned up by the next one.
+		MirrorError StoppedError() { return {"The SVN mirror action was stopped; the next one tidies up after it.", {}, true}; }
 
 		/// What the diagnostic log may hold about a failed step: the tool, the step and svn's error code, never the tool's
 		/// text, which carries repository URLs, paths and branch names.
@@ -702,17 +707,36 @@ namespace uam
 					argv.push_back(PathArgument(m_scope.svn_config));
 				}
 				argv.insert(argv.end(), args.begin() + 1, args.end());
-				ThrowIfStopped();
 				// A commit or copy runs to its end: no time limit, no inactivity stop and no caller stop.
-				if (changes_repository) return m_run(SvnGitMirrorCommand{false, directory, std::move(argv), {}, true, 0, {}}, output);
-				return m_run(SvnGitMirrorCommand{false, directory, std::move(argv), {}, long_running, long_running ? m_scope.inactivity_timeout_ms : 0, m_scope.stop}, output);
+				if (changes_repository)
+				{
+					if (m_scope.stop.stop_requested()) throw StoppedError();
+					return m_run(SvnGitMirrorCommand{false, directory, std::move(argv), {}, true, 0, {}}, output);
+				}
+				ThrowIfStopped();
+				const bool ok = m_run(SvnGitMirrorCommand{false, directory, std::move(argv), {}, long_running, long_running ? m_scope.inactivity_timeout_ms : 0, StopToken()}, output);
+				if (!ok) ThrowIfStopped();
+				return ok;
 			}
 
-			/// A stopped action ends with one line; whatever it left in the bridge is cleaned up by the next one.
+			/// Also checked after a command fails: one the stop ended says nothing about the mirror or SVN.
 			void ThrowIfStopped() const
 			{
-				if (m_scope.stop.stop_requested()) throw MirrorError{"The SVN mirror action was stopped; the next one tidies up after it."};
+				if (!m_finishing_step && m_scope.stop.stop_requested()) throw StoppedError();
 			}
+
+			std::stop_token StopToken() const { return m_finishing_step ? std::stop_token{} : m_scope.stop; }
+
+			/// While one exists, a stop waits: undoing a step that wrote nothing, or an SVN commit and the record of it, is
+			/// finished first, so a stop never leaves a revision unrecorded. No further commit to SVN starts meanwhile.
+			struct FinishStep
+			{
+				explicit FinishStep(Mirror& owner) : mirror(owner) { mirror.m_finishing_step = true; }
+				~FinishStep() { mirror.m_finishing_step = false; }
+				FinishStep(const FinishStep&) = delete;
+				FinishStep& operator=(const FinishStep&) = delete;
+				Mirror& mirror;
+			};
 
 			/// `svn propget` fails with W200017 when no path has the property (svn 1.15 also with -R): that means no values.
 			std::string Propget(const fs::path& directory, std::vector<std::string> args)
@@ -740,7 +764,9 @@ namespace uam
 				std::vector<std::string> argv{"--literal-pathspecs"};
 				argv.insert(argv.end(), args.begin(), args.end());
 				ThrowIfStopped();
-				return m_run(SvnGitMirrorCommand{true, directory, std::move(argv), std::move(environment), false, 0, m_scope.stop}, output);
+				const bool ok = m_run(SvnGitMirrorCommand{true, directory, std::move(argv), std::move(environment), false, 0, StopToken()}, output);
+				if (!ok) ThrowIfStopped();
+				return ok;
 			}
 
 			/// Git against the bare mirror only (refs, objects, configuration).
@@ -1911,17 +1937,35 @@ namespace uam
 					}
 					catch (const MirrorError&)
 					{
+						const FinishStep undo(*this);
 						ResetBridge(target, parent);
 						WriteJournal(std::nullopt);
 						throw;
 					}
 					catch (const std::exception&)
 					{
+						const FinishStep undo(*this);
 						ResetBridge(target, parent);
 						WriteJournal(std::nullopt);
 						throw MirrorError{"Publishing " + subject + " failed; the diagnostic log has the reason."};
 					}
-					const CommitOutcome outcome = CommitToSvn(target, commit);
+					// From here a stop waits until this commit is recorded, then ends the publish before the next one.
+					const FinishStep finish(*this);
+					CommitOutcome outcome;
+					try
+					{
+						outcome = CommitToSvn(target, commit);
+					}
+					catch (const MirrorError& error)
+					{
+						if (error.stopped)
+						{
+							// The stop came before `svn commit` started, so SVN has nothing of this commit.
+							ResetBridge(target, parent);
+							WriteJournal(std::nullopt);
+						}
+						throw;
+					}
 					if (!outcome.revision && outcome.out_of_date)
 					{
 						// SVN refused the whole commit, which is atomic: nothing was written.
@@ -1957,6 +2001,8 @@ namespace uam
 						throw MirrorError{"SVN refused " + subject + "; the diagnostic log has SVN's reason."};
 					}
 					const long long revision = *outcome.revision;
+					// SVN has it, whatever the steps that record it in the mirror do.
+					result.published.emplace_back(commit, revision);
 					// Publish never brings in anyone else's revision (David, 2026-11-23): one that landed first waits for a Pull,
 					// which maps this commit's revision too.
 					auto others = RevisionsOnPath(target, base_revision + 1, revision);
@@ -1966,12 +2012,10 @@ namespace uam
 						journal["state"] = "awaiting-pull";
 						journal["rev"] = revision;
 						WriteJournal(journal);
-						result.published.emplace_back(commit, revision);
 						throw MirrorError{subject + " is in SVN, but SVN also has newer revisions from someone else; pull them, rebase and publish the rest."};
 					}
 					PullPath(target, revision);
 					WriteJournal(std::nullopt);
-					result.published.emplace_back(commit, revision);
 					if (Tip(Ref(target)) != commit) throw MirrorError{"SVN stored " + subject + " differently; rebase onto the pulled revisions and check it."};
 				}
 			}
@@ -1996,6 +2040,7 @@ namespace uam
 			Checkout m_checkout;
 			fs::path m_home, m_git_dir;
 			std::map<std::string, std::string> m_auto_props;
+			bool m_finishing_step = false;
 		};
 
 		template <typename Result = SvnGitMirrorResult, typename Operation> Result Guarded(const SvnGitMirrorScope& scope, const SvnGitMirrorRunner& run, Operation operation)
@@ -2015,6 +2060,7 @@ namespace uam
 				Result result;
 				result.error = error.message;
 				result.diagnostic = error.detail;
+				result.stopped = error.stopped;
 				return result;
 			}
 			catch (const std::exception& error)
@@ -2131,7 +2177,10 @@ namespace uam
 			const std::string step = args.empty() ? std::string{} : args.front();
 			args.insert(args.begin(), "--literal-pathspecs");
 			if (!run(SvnGitMirrorCommand{true, directory, std::move(args), {}, false, 0, stop}, output))
+			{
+				if (stop.stop_requested()) throw StoppedError();
 				throw MirrorError{"Git refused a step of the SVN mirror; the diagnostic log has the reason.", Detail("git", step, output)};
+			}
 			return output;
 		}
 
@@ -2158,6 +2207,7 @@ namespace uam
 				Result result;
 				result.error = error.message;
 				result.diagnostic = error.detail;
+				result.stopped = error.stopped;
 				return result;
 			}
 			catch (const std::exception& error)
@@ -2330,6 +2380,7 @@ namespace uam
 		{
 			result.error = fetched.error;
 			result.diagnostic = fetched.diagnostic;
+			result.stopped = fetched.stopped;
 			return result;
 		}
 		request.branch = branch;

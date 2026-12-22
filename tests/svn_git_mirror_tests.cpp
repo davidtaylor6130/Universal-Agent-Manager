@@ -919,6 +919,60 @@ namespace
 		std::cout << "PASS: PublishRecoversAfterAStop\n";
 	}
 
+	void PublishStopsBetweenCommits()
+	{
+		Fixture f;
+		const auto mirror = Open(f);
+		const fs::path chat = f.ChatWorktree(mirror, "chat/stopped");
+		for (const char* name : {"one", "two", "three"}) ChatCommit(f, chat, {{std::string(name) + ".txt", std::string(name) + "\n"}}, std::string("Add ") + name);
+		uam::SvnGitPublishRequest request;
+		request.branch = "chat/stopped";
+		request.approval = {uam::SvnGitMirrorRequester::Person};
+		const fs::path journal = mirror.git_dir.parent_path() / "publish-journal.json";
+		const auto settled = [&] { return !fs::exists(journal) && Trimmed(f.Svn({"status", "--", ".@"}, BridgeOf(mirror))).empty(); };
+		// Requests a stop as the named svn command starts; the command itself still runs.
+		const auto publish_stopped_at = [&](const std::string& command_name)
+		{
+			std::stop_source stop;
+			uam::SvnGitMirrorScope scope = f.Scope();
+			scope.stop = stop.get_token();
+			f.intercept = [&](const uam::SvnGitMirrorCommand& command) -> std::optional<std::pair<bool, std::string>>
+			{
+				if (!command.git && command.args.front() == command_name) stop.request_stop();
+				return std::nullopt;
+			};
+			const auto result = uam::PublishSvnGitBranch(scope, request, f.runner);
+			f.intercept = nullptr;
+			return result;
+		};
+		// Before the first `svn commit`: nothing is written and the mirror is clean again at once.
+		const auto unwritten = publish_stopped_at("add");
+		Check(!unwritten.ok && unwritten.stopped && unwritten.published.empty() && f.Youngest() == 2, "a stop before the commit writes nothing: " + unwritten.error);
+		Check(settled(), "and leaves no journal and a clean bridge");
+		// During `svn commit`: that commit is finished, recorded and reported; the next one never starts.
+		const auto first = publish_stopped_at("commit");
+		Check(!first.ok && first.stopped && first.published.size() == 1 && first.published[0].second == 3 && f.Youngest() == 3, "a stop during the commit reports the revision it wrote: " + first.error);
+		Check(settled() && Trimmed(f.MirrorGit(first, {"rev-parse", first.upstream_ref})) == first.published[0].first, "and the mirror has recorded it");
+		const auto rest = Publish(f, "chat/stopped");
+		Check(rest.ok && rest.published.size() == 2 && rest.published[0].second == 4 && rest.published[1].second == 5 && f.Youngest() == 5, "the next publish writes only the rest: " + rest.error);
+		// The commit is in SVN but reading it back fails: the reported outcome still names its revision.
+		ChatCommit(f, chat, {{"four.txt", "four\n"}}, "Add four");
+		bool committed = false;
+		f.intercept = [&](const uam::SvnGitMirrorCommand& command) -> std::optional<std::pair<bool, std::string>>
+		{
+			if (command.git) return std::nullopt;
+			if (command.args.front() == "commit") committed = true;
+			else if (committed && command.args.front() == "log") return std::pair<bool, std::string>{false, "svn: E170013: Unable to connect"};
+			return std::nullopt;
+		};
+		const auto unread = uam::PublishSvnGitBranch(f.Scope(), request, f.runner);
+		f.intercept = nullptr;
+		Check(!unread.ok && !unread.stopped && unread.published.size() == 1 && unread.published[0].second == 6, "a commit SVN accepted is reported although recording it failed: " + unread.error);
+		const auto pulled = uam::PullSvnGitMirror(f.Scope(), f.runner);
+		Check(pulled.ok && settled() && Trimmed(f.MirrorGit(pulled, {"rev-parse", pulled.upstream_ref})) == unread.published[0].first, "and the next pull records it: " + pulled.error);
+		std::cout << "PASS: PublishStopsBetweenCommits\n";
+	}
+
 	void PublishFallsBackWhenAHookRefusesRevisionProperties()
 	{
 		Fixture f;
@@ -1364,6 +1418,7 @@ int main(int argc, char** argv)
 		    {"PublishNewBranchUsesSvnCopy", PublishNewBranchUsesSvnCopy},
 		    {"PublishAlwaysAsksBelowYolo", PublishAlwaysAsksBelowYolo},
 		    {"PublishRecoversAfterAStop", PublishRecoversAfterAStop},
+		    {"PublishStopsBetweenCommits", PublishStopsBetweenCommits},
 		    {"PublishFallsBackWhenAHookRefusesRevisionProperties", PublishFallsBackWhenAHookRefusesRevisionProperties},
 		    {"PublishRefusesWhatSvnWouldRewrite", PublishRefusesWhatSvnWouldRewrite},
 		    {"PublishConfirmsACommitWhoseReplyWasLost", PublishConfirmsACommitWhoseReplyWasLost},

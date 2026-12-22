@@ -126,12 +126,14 @@ namespace uam
 		bool scope_lost = false; // The caller is still current but the child changed: the sealed reply is an explicit error.
 	};
 
-	/// One read-only tool read (worktree_status, memory_search) on a detached worker. The worker holds its own reference,
-	/// so the app thread can drop this at any time without waiting; the worker never touches AppState and publishes
-	/// its outcome fields before `done`.
+	/// One tool's work on a detached worker: a read (worktree_status, memory_search, svn_publish_preview), or svn_pull and
+	/// svn_publish. The worker holds its own reference, so the app thread can drop this at any time without waiting; the
+	/// worker never touches AppState and publishes its outcome fields before `done`.
 	struct UamControlBackgroundRead
 	{
 		std::string capability_id, request_id, method;
+		/// Who asked, kept for the audit record of an svn_pull or svn_publish that outlives its capability.
+		UamControlCapability caller;
 		std::filesystem::path directory;
 		// The chat that was read; a change to it before the reply turns the reply into an error.
 		std::string chat_id, workspace, worktree, host_id;
@@ -140,6 +142,8 @@ namespace uam
 		std::optional<ExecutionHost> host;
 		std::shared_ptr<const std::uint8_t> chat_incarnation;
 		std::stop_source stop;
+		/// The provider cancelled the call itself, so nobody waits for its reply.
+		bool caller_gone = false;
 		std::atomic<bool> done{false};
 		bool ok = false;
 		/// The work threw; logged once on the app thread, without content.
@@ -1455,6 +1459,10 @@ namespace uam
 			read->capability_id = capability.id;
 			read->request_id = request_id;
 			read->method = std::string(method);
+			read->caller.chat_id = capability.chat_id;
+			read->caller.provider_id = capability.provider_id;
+			read->caller.agent_id = capability.agent_id;
+			read->caller.agent_run_id = capability.agent_run_id;
 			read->directory = capability.directory;
 			read->chat_id = chat->id;
 			read->workspace = chat->workspace_directory;
@@ -1472,7 +1480,9 @@ namespace uam
 					{
 						read->ok = false;
 						read->failed_unexpectedly = true;
-						read->error = "The read failed unexpectedly. Try again.";
+						read->error = uam_control_svn_mirror::NeedsCard(read->method)
+						    ? "The SVN action failed unexpectedly. Call svn_publish_preview to see which commits are not in SVN yet."
+						    : "The read failed unexpectedly. Try again.";
 					}
 					read->done.store(true, std::memory_order_release);
 				}).detach();
@@ -1486,8 +1496,25 @@ namespace uam
 			return {.ok = true, .deferred = true};
 		}
 
+		/// <summary>Asks a capability's running svn_pull or svn_publish to stop: it ends before its next step, never inside an
+		/// SVN commit, and FinishBackgroundReads reports what it really did. A read just runs to its end.</summary>
+		void StopSvnMirrorWork(AppState& app, const UamControlCapability& capability)
+		{
+			for (const auto& read : app.uam_control_background_reads)
+				if (read->capability_id == capability.id && uam_control_svn_mirror::NeedsCard(read->method)) read->stop.request_stop();
+		}
+
+		/// <summary>Tells the user how an svn_pull or svn_publish ended after its chat was stopped or its caller left.</summary>
+		void NoticeSvnMirrorOutcome(AppState& app, const UamControlBackgroundRead& read, const ToolResult& result)
+		{
+			const ChatSession* chat = ChatDomainService().FindChatById(app, read.chat_id);
+			app.status_line = (read.method == "svn_publish" ? std::string("SVN publish") : std::string("SVN pull")) +
+			    (chat == nullptr || chat->title.empty() ? std::string{} : " in \"" + uam::strings::SafeLine(chat->title, 120, true) + "\"") + ": " + (result.ok ? result.reason : result.error);
+		}
+
 		/// <summary>Replies to every finished background read whose capability is still current. A read whose chat moved
-		/// to another workspace, host or incarnation meanwhile is answered with an error instead of stale data.</summary>
+		/// to another workspace, host or incarnation meanwhile is answered with an error instead of stale data. An svn_pull or
+		/// svn_publish nobody waits for any more is still recorded in the audit and shown to the user.</summary>
 		bool FinishBackgroundReads(AppState& app)
 		{
 			bool changed = false;
@@ -1498,21 +1525,30 @@ namespace uam
 				it = app.uam_control_background_reads.erase(it);
 				changed = true;
 				if (read->failed_unexpectedly) uam::diagnostics::Write("UAM " + read->method + ": a read for chat " + read->chat_id + " failed unexpectedly.");
+				const bool svn_work = uam_control_svn_mirror::NeedsCard(read->method);
 				UamControlCapability* capability = FindCapability(app, read->capability_id);
-				if (capability == nullptr || capability->directory != read->directory || capability->background_read_request_id != read->request_id) continue;
-				capability->background_read_request_id.clear();
-				if (read->stop.stop_requested()) continue; // Cancelled: its caller is gone, so no reply is written.
+				if (capability != nullptr && (capability->directory != read->directory || capability->background_read_request_id != read->request_id)) capability = nullptr;
+				if (capability != nullptr) capability->background_read_request_id.clear();
+				// Its caller is gone, so no reply is written; a read is simply dropped.
+				const bool unanswered = capability == nullptr || read->caller_gone;
+				if (unanswered && !svn_work) continue;
 				// The commits svn_publish may name next, and the card lists; any other svn call forgets them.
-				if (read->method == "svn_publish_preview") capability->svn_publish_preview = read->ok ? read->result : nlohmann::json();
-				else if (read->method == "svn_publish") capability->svn_publish_preview = nlohmann::json();
+				if (capability != nullptr && read->method == "svn_publish_preview") capability->svn_publish_preview = read->ok ? read->result : nlohmann::json();
+				else if (capability != nullptr && read->method == "svn_publish") capability->svn_publish_preview = nlohmann::json();
 				ToolResult result = read->ok ? ToolResult{.ok = true, .result = std::move(read->result), .reason = read->reason}
 				                             : ToolResult{.error = read->error};
+				if (svn_work && (unanswered || read->stop.stop_requested())) NoticeSvnMirrorOutcome(app, *read, result);
+				if (unanswered)
+				{
+					(void)AppendAuditAndSave(app, read->caller, read->request_id, read->method, result);
+					continue;
+				}
 				// Same revalidation as the commit panel: the resolved root and the host's connection, not just the saved fields.
 				const ChatSession* chat = ChatDomainService().FindChatById(app, read->chat_id);
 				const ExecutionHost* host = chat == nullptr ? nullptr : execution_hosts::Find(app.settings.execution_hosts, chat->execution_host_id);
 				const bool same_host = host == nullptr ? !read->host.has_value() : read->host.has_value() && execution_hosts::SameConnection(*host, *read->host);
 				// A pull or publish has already changed SVN or the mirror: its real outcome is the reply, whatever the chat did meanwhile.
-				if (!uam_control_svn_mirror::NeedsCard(read->method) &&
+				if (!svn_work &&
 				    (chat == nullptr || chat->metadata_incarnation != read->chat_incarnation || chat->workspace_directory != read->workspace ||
 				    chat->workspace_worktree_directory != read->worktree || chat->execution_host_id != read->host_id || !same_host ||
 				    BackgroundReadScope(app, *chat, read->method) != read->scope))
@@ -2365,6 +2401,7 @@ namespace uam
 		bool RetireCapabilityDirectory(AppState& app, UamControlCapability& capability)
 		{
 			RetireAgentWait(app, capability);
+			StopSvnMirrorWork(app, capability);
 			if (app.html_view_render_checker) app.html_view_render_checker->Cancel(capability.id);
 			const bool writing = std::ranges::any_of(app.uam_wait_retirements, [&](const auto& wait)
 			{ return wait->directory == capability.directory && wait->response_future.valid(); });
@@ -2686,12 +2723,17 @@ namespace uam
 					const std::string cancelled_id = arguments.at("requestId");
 					if (DeclineAbandonedApproval(app, *capability, cancelled_id))
 						return {{"ok", true}, {"result", nlohmann::json::object()}};
-					// A cancelled background read is asked to stop and its result is dropped. Its slot stays taken until
-					// the work really ends, so cancelling and retrying cannot pile up git or svn processes.
+					// Cancelled background work is asked to stop and gets no reply; what an svn_pull or svn_publish did is still
+					// recorded. Its slot stays taken until the work really ends, so cancelling and retrying cannot pile up git or
+					// svn processes.
 					if (!capability->background_read_request_id.empty() && capability->background_read_request_id == cancelled_id)
 					{
 						for (const auto& read : app.uam_control_background_reads)
-							if (read->capability_id == capability->id && read->request_id == cancelled_id) read->stop.request_stop();
+							if (read->capability_id == capability->id && read->request_id == cancelled_id)
+							{
+								read->caller_gone = true;
+								read->stop.request_stop();
+							}
 						return {{"ok", true}, {"result", nlohmann::json::object()}};
 					}
 					if (capability->pending_agent_wait && capability->pending_agent_wait->request_id == cancelled_id)
@@ -3530,8 +3572,14 @@ namespace uam
 		for (auto& session : app.acp_sessions)
 			if (session != nullptr) session->uam_control_capability_id.clear();
 		app.uam_control_capabilities.clear();
-		// Detached readers hold their own state; ask them to stop and drop their replies.
+		// Detached workers hold their own state; ask them to stop and drop their replies. An svn_pull or svn_publish is still
+		// recorded: with its outcome when it has finished, otherwise as unfinished.
 		for (const auto& read : app.uam_control_background_reads) read->stop.request_stop();
+		(void)FinishBackgroundReads(app);
+		for (const auto& read : app.uam_control_background_reads)
+			if (uam_control_svn_mirror::NeedsCard(read->method))
+				(void)AppendAuditAndSave(app, read->caller, read->request_id, read->method,
+				    {.error = "UAM closed while this was running. The next SVN pull or publish first checks what SVN recorded."});
 		app.uam_control_background_reads.clear();
 		// Explicit shutdown barrier only; normal owner polling never waits for IO.
 		HarvestWaitRetirements(app, true);
@@ -3726,7 +3774,9 @@ namespace uam
 		if (app.html_view_render_checker) app.html_view_render_checker->Cancel(session.uam_control_capability_id);
 		const auto capability = std::ranges::find(app.uam_control_capabilities, session.uam_control_capability_id,
 		                                          &UamControlCapability::id);
-		if (capability == app.uam_control_capabilities.end() || !capability->pending_approval.has_value()) return false;
+		if (capability == app.uam_control_capabilities.end()) return false;
+		StopSvnMirrorWork(app, *capability);
+		if (!capability->pending_approval.has_value()) return false;
 		const ToolResult cancelled{.error = std::string(reason)};
 		(void)AppendAuditAndSave(app, *capability, capability->pending_approval->request_id,
 		                         capability->pending_approval->method, cancelled);
