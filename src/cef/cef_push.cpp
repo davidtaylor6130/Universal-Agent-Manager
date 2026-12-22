@@ -77,6 +77,7 @@ namespace
 	nlohmann::json g_last_pushed_timers_fingerprint;
 	std::string g_last_pushed_shell_action_notification;
 	nlohmann::json g_last_pushed_pending_deletion;
+	nlohmann::json g_last_pushed_deletion_progress;
 	std::string g_last_pushed_status_line;
 	std::string g_last_pushed_selected_chat_id;
 	nlohmann::json g_last_pushed_chat_order_fingerprint;
@@ -251,6 +252,7 @@ namespace
 		g_last_pushed_timers_fingerprint = std::move(fingerprint_state.at("timers"));
 		g_last_pushed_shell_action_notification = uam::nlohmann_json::TrimmedStringValue(fingerprint_state, {"shellActionNotification"});
 		g_last_pushed_pending_deletion = std::move(fingerprint_state.at("pendingDeletion"));
+		g_last_pushed_deletion_progress = std::move(fingerprint_state.at("deletionProgress"));
 		g_last_pushed_status_line = fingerprint_state.value("statusLine", std::string{});
 		g_last_pushed_selected_chat_id = ChatDomainService().SelectedChatId(app);
 		g_last_pushed_chat_order_fingerprint = ChatOrderForPatch(app);
@@ -580,6 +582,7 @@ namespace
 		AddChangedJsonField(data, "timers", fingerprint_state.at("timers"), g_last_pushed_timers_fingerprint);
 
 		AddChangedJsonField(data, "pendingDeletion", fingerprint_state.at("pendingDeletion"), g_last_pushed_pending_deletion);
+		AddChangedJsonField(data, "deletionProgress", fingerprint_state.at("deletionProgress"), g_last_pushed_deletion_progress);
 
 		const std::string shell_notification = uam::nlohmann_json::TrimmedStringValue(fingerprint_state, {"shellActionNotification"});
 		if (shell_notification != g_last_pushed_shell_action_notification)

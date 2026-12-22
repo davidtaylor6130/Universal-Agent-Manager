@@ -2399,6 +2399,13 @@ namespace uam
 			return providers_json;
 		}
 
+	/// null while no deletion is running, so a patch can also end the shown progress.
+	nlohmann::json DeletionProgressForFrontend(const uam::AppState& app)
+	{
+		if (!app.deletion_progress) return nullptr;
+		return {{"completed", app.deletion_progress->completed}, {"total", app.deletion_progress->total}, {"currentLabel", app.deletion_progress->current_label}};
+	}
+
 		/// Null when nothing is waiting, so a patch can also withdraw the notice.
 		nlohmann::json PendingDeletionForFrontend(const AppState& app)
 		{
@@ -2650,11 +2657,7 @@ namespace uam
 		j["shellActionNotification"] = app.shell_action_notification;
 		j["statusLine"] = app.status_line;
 		j["pendingDeletion"] = PendingDeletionForFrontend(app);
-		if (app.deletion_progress)
-		{
-			j["deletionProgress"] = {{"completed", app.deletion_progress->completed},
-			    {"total", app.deletion_progress->total}, {"currentLabel", app.deletion_progress->current_label}};
-		}
+		j["deletionProgress"] = DeletionProgressForFrontend(app);
 		const StartupNativeImportSnapshot import_snapshot = app.startup_native_import_service
 		    ? app.startup_native_import_service->Snapshot(0, 0) : StartupNativeImportSnapshot{};
 		j["startupNativeImports"] = {{"phase", import_snapshot.phase}, {"generation", import_snapshot.generation},
@@ -2797,11 +2800,7 @@ namespace uam
 		j["shellActionNotification"] = app.shell_action_notification;
 		j["statusLine"] = app.status_line;
 		j["pendingDeletion"] = PendingDeletionForFrontend(app);
-		if (app.deletion_progress)
-		{
-			j["deletionProgress"] = {{"completed", app.deletion_progress->completed},
-			    {"total", app.deletion_progress->total}, {"currentLabel", app.deletion_progress->current_label}};
-		}
+		j["deletionProgress"] = DeletionProgressForFrontend(app);
 		const StartupNativeImportSnapshot import_snapshot = app.startup_native_import_service
 		    ? app.startup_native_import_service->Snapshot(0, 0) : StartupNativeImportSnapshot{};
 		j["startupNativeImports"] = {{"phase", import_snapshot.phase}, {"generation", import_snapshot.generation},

@@ -1383,6 +1383,8 @@ export interface CppStatePatch {
   statusLine?: string
   /** Absent means unchanged; null means cleared. */
   pendingDeletion?: CppPendingDeletion | null
+  /** null once the deletion has ended; absent when unchanged. */
+  deletionProgress?: CppDeletionProgress | null
 }
 
 export interface CliBinding {
