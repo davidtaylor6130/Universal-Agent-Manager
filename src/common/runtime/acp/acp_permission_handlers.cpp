@@ -102,6 +102,25 @@ namespace
 		return std::ranges::all_of(paths, [&](const std::string& path) { return uam::command_safety::IsInsideReadScope(path, pending.read_scope); });
 	}
 
+	/// <summary>Whether a request that is neither a command nor a file change reaches outside the workspace or into UAM's
+	/// own data: a named path outside the read scope, a read that names no path, a search or listing whose working
+	/// directory is outside, or OpenCode's own request for access beyond the workspace. Provider questions are answers,
+	/// not actions.</summary>
+	bool ReachesOutsideReadScope(const ChatSession& chat, const AcpPendingPermissionState& pending, std::string_view kind)
+	{
+		if (ProviderRuntimeRegistry::ResolveById(chat.provider_id).AcpPermissionIsNonActionQuestion(pending)) return false;
+		if (chat.provider_id == uam::provider_ids::kOpenCodeCli)
+		{
+			// OpenCode asks this separately from the tool itself and does not always send the directories it means.
+			const std::string title = uam::strings::ToLowerAscii(uam::strings::Trim(pending.title));
+			if (title == "external_directory" || title == "external directory access") return true;
+		}
+		const std::vector<std::string> paths = PermissionTargetPaths(pending);
+		if (paths.empty() && kind == "read") return true;
+		if (kind != uam::acp_tool_kinds::kOther && !pending.read_scope.cwd.empty() && !uam::command_safety::IsInsideReadScope("", pending.read_scope)) return true;
+		return !PathsInReadScope(paths, pending);
+	}
+
 	bool NetworkValue(const nlohmann::json& value, int depth = 0)
 	{
 		if (depth > 8) return false;
@@ -1200,8 +1219,10 @@ void ApplyCommandSafetyDecision(const AppState& app, const ChatSession& chat, Ac
 		}
 		return;
 	}
-	// Network access and Codex sandbox/permission escalations are high risk whatever their kind.
-	const bool high = PermissionUsesNetwork(pending) || kind == uam::acp_permissions::kPermissionsToolKind;
+	// Network access and Codex sandbox/permission escalations are high risk whatever their kind, and so is any other
+	// request that reaches outside the workspace. In-scope reads and searches stay unrated.
+	const bool high = PermissionUsesNetwork(pending) || kind == uam::acp_permissions::kPermissionsToolKind ||
+	    (!command && !file_change && ReachesOutsideReadScope(chat, pending, kind));
 	if (!command && !file_change && !high) return;
 	const auto risk = high ? uam::command_safety::RiskLevel::WarnHigh
 	    : file_change ? (EditStaysInWorkspace(pending) ? uam::command_safety::RiskLevel::Warn : uam::command_safety::RiskLevel::WarnHigh)

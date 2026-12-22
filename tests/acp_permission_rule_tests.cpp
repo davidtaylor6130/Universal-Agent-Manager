@@ -63,10 +63,15 @@ namespace
 
 		void Request(int id, const std::string& kind, const std::string& command)
 		{
+			Request(id, kind, "Run a command", {{"command", command}});
+		}
+
+		void Request(int id, const std::string& kind, const std::string& title, const nlohmann::json& input)
+		{
 			const nlohmann::json frame = {
 			    {"jsonrpc", "2.0"}, {"id", id}, {"method", "session/request_permission"},
 			    {"params", {{"sessionId", session->session_id},
-			        {"toolCall", {{"toolCallId", "tool-" + std::to_string(id)}, {"title", "Run a command"}, {"kind", kind}, {"rawInput", {{"command", command}}}}},
+			        {"toolCall", {{"toolCallId", "tool-" + std::to_string(id)}, {"title", title}, {"kind", kind}, {"rawInput", input}}},
 			        {"options", nlohmann::json::array({{{"optionId", "allow-once"}, {"name", "Allow once"}, {"kind", "allow_once"}},
 			                                           {{"optionId", "reject-once"}, {"name", "Reject"}, {"kind", "reject_once"}}})}}}};
 			uam::acp_detail::HandlePermissionRequest(app, *session, app.chats.front(), frame);
@@ -118,6 +123,61 @@ UAM_TEST(PermissionRulesAllowCannotApproveHighRiskRequests)
 		UAM_ASSERT(!fixture.Diagnostic("approved_by_rule"));
 	}
 }
+
+UAM_TEST(AiReviewLeavesReadsOutsideTheWorkspaceForTheUser)
+{
+	rules::Rule allow_reads;
+	allow_reads.id = "allow-reads";
+	allow_reads.action = rules::Action::Allow;
+	allow_reads.tool = rules::Tool::ReadOnly;
+	const auto left_for_user = [](const PermissionRuleFixture& fixture)
+	{
+		return fixture.Waiting(1) && fixture.Diagnostic("user_decision_required") && !fixture.Diagnostic("approved_by_rule") &&
+		       fixture.session->pending_permission.safety_risk == "warn_high" && fixture.app.permission_review_tasks.empty();
+	};
+	for (const nlohmann::json& input : {nlohmann::json{{"file_path", "../outside.txt"}}, nlohmann::json{{"file_path", "data/settings.txt"}}, nlohmann::json::object()})
+	{
+		PermissionRuleFixture fixture("aiReview", {allow_reads});
+		fixture.Request(1, "read", "Read a file", input);
+		if (!left_for_user(fixture)) throw TestFailure("Read was not left for the user: " + input.dump());
+	}
+	// A search without a path runs in its working directory, so that must be inside the workspace too.
+	PermissionRuleFixture elsewhere("aiReview", {allow_reads});
+	elsewhere.Request(1, "search", "Search", {{"pattern", "TODO"}, {"cwd", ".."}});
+	UAM_ASSERT(left_for_user(elsewhere));
+
+	for (const auto& [kind, input] : std::vector<std::pair<std::string, nlohmann::json>>{{"read", {{"file_path", "notes.txt"}}}, {"search", {{"pattern", "TODO"}}}})
+	{
+		PermissionRuleFixture fixture("aiReview", {allow_reads});
+		fixture.Request(1, kind, "Look", input);
+		UAM_ASSERT(!fixture.Waiting(1));
+		UAM_ASSERT(fixture.Diagnostic("approved_by_rule"));
+	}
+	PermissionRuleFixture yolo("yolo", {});
+	yolo.Request(1, "read", "Read a file", {{"file_path", "../outside.txt"}});
+	UAM_ASSERT(!yolo.Waiting(1));
+}
+
+#if UAM_ENABLE_RUNTIME_OPENCODE_CLI
+UAM_TEST(AiReviewLeavesOpenCodeExternalDirectoryAccessForTheUser)
+{
+	// OpenCode V1 and V2 title the request differently and need not say which directory they mean.
+	for (const char* title : {"external_directory", "External directory access"})
+	{
+		PermissionRuleFixture fixture("aiReview", {});
+		fixture.app.chats.front().provider_id = fixture.session->provider_id = "opencode-cli";
+		fixture.Request(1, "other", title, {{"command", "make build"}});
+		UAM_ASSERT(fixture.Waiting(1));
+		UAM_ASSERT_EQ(fixture.session->pending_permission.safety_risk, std::string("warn_high"));
+		UAM_ASSERT(fixture.Diagnostic("user_decision_required"));
+	}
+	PermissionRuleFixture question("aiReview", {});
+	question.app.chats.front().provider_id = question.session->provider_id = "opencode-cli";
+	question.Request(1, "other", "doom_loop", {{"tool", "read"}, {"input", {{"filePath", "../outside.txt"}}}});
+	UAM_ASSERT(question.Waiting(1));
+	UAM_ASSERT(question.session->pending_permission.safety_risk.empty());
+}
+#endif
 
 UAM_TEST(PermissionRulesRunAfterThePlanCeiling)
 {

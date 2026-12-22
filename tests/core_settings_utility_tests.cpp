@@ -3415,7 +3415,30 @@ UAM_TEST(CommandSafetyDecisionScopesAcceptEditsAndSendsHighRiskToTheUser)
 	UAM_ASSERT_EQ(decide("aiReview", "edit", {{"file_path", "src/main.cpp"}}).safety_risk, std::string("warn"));
 	UAM_ASSERT_EQ(decide("aiReview", "edit", {{"file_path", "../outside.txt"}}).safety_risk, std::string("warn_high"));
 	UAM_ASSERT_EQ(decide("aiReview", "edit", {{"file_path", ".zshrc"}}).safety_risk, std::string("warn_high"));
+	// Reads and searches inside the workspace stay unrated, so rules and the reviewer may decide them.
 	UAM_ASSERT(decide("aiReview", "read", {{"file_path", "src/main.cpp"}}).safety_risk.empty());
+	UAM_ASSERT(decide("aiReview", "read", {{"absolute_path", uam::paths::PortablePathString(workspace / "src" / "main.cpp")}}).safety_risk.empty());
+	UAM_ASSERT(decide("aiReview", "search", {{"pattern", "TODO"}}).safety_risk.empty());
+	UAM_ASSERT(decide("aiReview", "search", {{"pattern", "TODO"}, {"path", "src"}, {"glob", "**/*.cpp"}}).safety_risk.empty());
+	UAM_ASSERT(decide("aiReview", "other", {{"name", "/etc/hosts"}, {"note", "../outside.txt"}}).safety_risk.empty());
+	// Anything that names a place outside it, or UAM's own data, goes to the user, and so does a read that names nothing.
+	const std::string outside = uam::paths::PortablePathString(temp.root / "outside.txt");
+	for (const auto& [kind, input] : std::vector<std::pair<std::string, nlohmann::json>>{
+	         {"read", {{"file_path", outside}}}, {"read", {{"filePath", "../outside.txt"}}}, {"read", {{"absolute_path", outside}}}, {"read", {{"path", "~/notes.txt"}}},
+	         {"read", {{"paths", {"src/main.cpp", outside}}}}, {"read", {{"locations", {{{"path", outside}}}}}}, {"read", {{"file_path", "uam-data/settings.json"}}},
+	         {"read", nlohmann::json::object()}, {"search", {{"pattern", "TODO"}, {"path", ".."}}}, {"search", {{"dir_path", outside}}}, {"search", {{"pattern", "../*"}}},
+	         {"other", {{"path", outside}}}, {"other", {{"patterns", {uam::paths::PortablePathString(temp.root / "*")}}}}, {"think", {{"file_path", outside}}}})
+	{
+		const uam::AcpPendingPermissionState rated = decide("aiReview", kind, input);
+		if (rated.safety_risk != "warn_high" || !rated.safety_requires_approval) throw TestFailure("Not left for the user: " + kind + " " + input.dump());
+		for (const char* tier : {"off", "acceptEdits", "yolo"}) UAM_ASSERT(decide(tier, kind, input).safety_risk.empty());
+	}
+	// A workspace inside UAM's data folder, such as a chat's own worktree, is still that chat's workspace.
+	chat.workspace_directory = (app.data_root / "worktrees" / "chat").string();
+	fs::create_directories(chat.workspace_directory);
+	UAM_ASSERT(decide("aiReview", "read", {{"file_path", "main.cpp"}}).safety_risk.empty());
+	UAM_ASSERT_EQ(decide("aiReview", "read", {{"file_path", "../../settings.json"}}).safety_risk, std::string("warn_high"));
+	chat.workspace_directory = workspace.string();
 	// Every tier captures the read scope for the ceiling and replay.
 	const uam::AcpPendingPermissionState off = decide("off", "read", nlohmann::json::object());
 	UAM_ASSERT(!off.read_scope.workspace.empty());
