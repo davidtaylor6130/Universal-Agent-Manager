@@ -2,9 +2,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <iterator>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -45,6 +47,14 @@ namespace uam::computer_use
 		/// The key exists twice, so without this flag Windows presses its numeric keypad twin.
 		bool extended = false;
 	};
+
+	/// <summary>A shortcut such as Ctrl+1 means the digit's own key, also on layouts that need Shift to type the digit.</summary>
+	inline void PressShortcutDigitsWithoutShift(const std::vector<std::string>& names, std::vector<std::uint16_t>& keys)
+	{
+		if (std::ranges::none_of(keys, [](std::uint16_t key) { return key == 0x11 || key == 0x12 || key == 0x5B; })) return; // Ctrl, Alt, Windows
+		for (std::size_t index = 0; index < std::min(names.size(), keys.size()); ++index)
+			if (names[index].size() == 1 && names[index].front() >= '0' && names[index].front() <= '9') keys[index] = static_cast<std::uint16_t>(keys[index] & 0xFF);
+	}
 
 	/// <summary>Turns resolved keys into the presses of one Windows chord, in order. Each key holds the virtual key in its low
 	/// byte and, as VkKeyScanW returns it, the Shift (1), Ctrl (2) and Alt (4) that character needs in its high byte.

@@ -1002,6 +1002,7 @@ namespace uam::computer_use
 				}
 				keys.push_back(*resolved);
 			}
+			PressShortcutDigitsWithoutShift(action.keys, keys);
 			const std::vector<WindowsChordKey> chord = WindowsChord(keys).value_or(std::vector<WindowsChordKey>{});
 			std::vector<WindowsChordKey> pressed;
 			bool post_failed = false;

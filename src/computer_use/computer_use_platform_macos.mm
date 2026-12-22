@@ -819,8 +819,12 @@ namespace uam::computer_use
 			}
 
 			CFTypeRef children_value = nullptr;
-			if (AXUIElementCopyAttributeValue(element, kAXChildrenAttribute, &children_value) != kAXErrorSuccess || children_value == nullptr || CFGetTypeID(children_value) != CFArrayGetTypeID())
+			const AXError children_error = AXUIElementCopyAttributeValue(element, kAXChildrenAttribute, &children_value);
+			if (children_error != kAXErrorSuccess || children_value == nullptr || CFGetTypeID(children_value) != CFArrayGetTypeID())
 			{
+				// The application did not answer; other errors only mean that this element has no children.
+				if (children_error == kAXErrorCannotComplete)
+					truncated = true;
 				if (children_value != nullptr)
 					CFRelease(children_value);
 				return;
@@ -880,6 +884,8 @@ namespace uam::computer_use
 				AppendAxElements(window, window_bounds, result, 0, visited_nodes, truncated);
 				CFRelease(window);
 			}
+			else
+				truncated = true;
 			if (application != nullptr)
 				CFRelease(application);
 			if (truncated_out != nullptr)

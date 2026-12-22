@@ -620,6 +620,13 @@ UAM_TEST(ComputerUseControlStateIsIsolatedPerChat)
 
 	UAM_ASSERT(uam::ComputerUseService::SetControlState(app, "first-chat", "running", &error));
 	UAM_ASSERT_EQ(app.computer_use_by_chat_id.at("first-chat").state, std::string("running"));
+	const auto pause_count = [&temp]() {
+		return nlohmann::json::parse(ReadFile(temp.root / "computer-use" / "first-chat" / "control.json")).value(uam::computer_use::kPauseCountField, 0);
+	};
+	UAM_ASSERT_EQ(pause_count(), 1);
+	UAM_ASSERT(uam::ComputerUseService::SetControlState(app, "first-chat", "paused", &error));
+	UAM_ASSERT(uam::ComputerUseService::SetControlState(app, "first-chat", "running", &error));
+	UAM_ASSERT_EQ(pause_count(), 2);
 	UAM_ASSERT_EQ(app.chats[0].computer_use_target_id, std::string("11"));
 
 	UAM_ASSERT(uam::ComputerUseService::SetControlState(app, "first-chat", "stopped", &error));
@@ -684,6 +691,13 @@ UAM_TEST(ComputerUseWindowsChordsPressTheRealKeys)
 	UAM_ASSERT_EQ(pressed({control, shift, plus}), std::string("17 16 187 "));
 	UAM_ASSERT_EQ(pressed({shift, left}), std::string("16 37e "));
 	UAM_ASSERT_EQ(pressed({delete_key}), std::string("46e "));
+	// Ctrl+1 is the digit's own key on a layout that types 1 with Shift; 1 alone still needs that Shift.
+	std::vector<std::uint16_t> shortcut = {control, std::uint16_t{0x131}};
+	PressShortcutDigitsWithoutShift({"ctrl", "1"}, shortcut);
+	UAM_ASSERT_EQ(pressed(shortcut), std::string("17 49 "));
+	std::vector<std::uint16_t> digit = {std::uint16_t{0x131}};
+	PressShortcutDigitsWithoutShift({"1"}, digit);
+	UAM_ASSERT_EQ(pressed(digit), std::string("16 49 "));
 	// AltGr characters need Ctrl and Alt; other modifiers cannot be sent.
 	UAM_ASSERT_EQ(pressed({std::uint16_t{0x651}}), std::string("17 18 81 "));
 	UAM_ASSERT(!WindowsChord({std::uint16_t{0x841}}));

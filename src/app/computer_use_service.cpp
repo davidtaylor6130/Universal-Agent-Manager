@@ -487,6 +487,12 @@ namespace uam
 		else
 		{
 			control["state"] = state;
+			// The companion refuses a screenshot taken before the latest pause, also when no tool call came in between.
+			if (state == "paused")
+			{
+				nlohmann::json& count = control[uam::computer_use::kPauseCountField];
+				count = count.is_number_integer() ? count.get<std::int64_t>() + 1 : std::int64_t{1};
+			}
 			control.erase(uam::computer_use::kStopReasonField);
 		}
 		if (path_error || !uam::io::WriteTextFile(directory / "control.json",

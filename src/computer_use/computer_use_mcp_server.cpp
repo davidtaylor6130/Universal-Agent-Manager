@@ -390,6 +390,7 @@ namespace uam::computer_use
 			std::string m_listedQuery;
 			std::string m_lastElementText;
 			std::uint64_t m_frameSerial = 0;
+			std::int64_t m_framePauseCount = 0;
 			CursorTimer m_cursor{kCursorIdleTime, [this]() { return ControlState() == "running"; }, HideVirtualCursor};
 
 			std::string FrameId() const
@@ -429,7 +430,7 @@ namespace uam::computer_use
 			std::string BlockedMessage(const std::string& state) const
 			{
 				if (state == "paused")
-					return "The user paused Computer Use. No input was applied. Call computer_observe, which waits until they resume it; do not use another tool on the desktop meanwhile.";
+					return "The user paused Computer Use. Call computer_observe, which waits until they resume it; do not use another tool on the desktop meanwhile.";
 				if (state == "armed" || state == "running")
 					return "Computer Use is on, but no application is selected. Call computer_observe with target naming the application requested by the user.";
 				AppSettings settings;
@@ -440,6 +441,20 @@ namespace uam::computer_use
 				const nlohmann::json control = ReadControl();
 				const std::string reason = control.is_object() ? JsonString(control, kStopReasonField) : std::string{};
 				return (reason.empty() ? std::string{} : reason + " ") + kTurnOnAgainGuidance;
+			}
+
+			/// <summary>Why a call that had started may not go on. The user may already have resumed a short pause.</summary>
+			std::string InterruptedMessage() const
+			{
+				const std::string state = ControlState();
+				return state == "running" ? "The user paused Computer Use for a moment. Observe again before acting." : BlockedMessage(state);
+			}
+
+			/// <summary>How often the user paused this grant, so that a screenshot from before a pause is recognised after it.</summary>
+			std::int64_t PauseCount() const
+			{
+				const nlohmann::json control = ReadControl();
+				return control.is_object() ? static_cast<std::int64_t>(JsonNumber(control, kPauseCountField)) : 0;
 			}
 
 			void Record(std::string action, std::string status, std::string detail)
@@ -869,10 +884,11 @@ namespace uam::computer_use
 			{
 				// Later calls repeat this reason, so they do not claim that the user stopped Computer Use.
 				reason = uam::strings::SafeLine(reason, 400, true);
+				// First, because it also stops the cursor's own reads of the file written next.
+				m_cursor.HideNow();
 				const bool persisted = uam::io::WriteTextFile(
 				    m_controlFile, nlohmann::json{{"state", "stopped"}, {kStopReasonField, reason}}.dump() + "\n");
 				Record("grant", "revoked", reason);
-				m_cursor.HideNow();
 				m_targetKind = "window";
 				m_targetId = 0;
 				m_targetProcessId = 0;
@@ -925,15 +941,10 @@ namespace uam::computer_use
 				return ToolError("Unknown tool: " + name);
 			}
 
-			/// <summary>Waits for the user to resume, as long as one tool call may take, and returns the state it ended with. The window
-			/// can change meanwhile, so the frame from before the pause is dropped.</summary>
+			/// <summary>Waits for the user to resume, as long as one tool call may take, and returns the state it ended with.</summary>
 			std::string WaitWhilePaused()
 			{
 				std::string state = ControlState();
-				if (state != "paused") return state;
-				m_lastCapture = {};
-				m_lastElementText.clear();
-				++m_frameSerial;
 				const auto deadline = std::chrono::steady_clock::now() + kApplicationAnswerWait;
 				while (state == "paused" && std::chrono::steady_clock::now() < deadline)
 				{
@@ -941,6 +952,18 @@ namespace uam::computer_use
 					state = ControlState();
 				}
 				return state;
+			}
+
+			/// <summary>Whether the window this message's grant is locked to is gone. Another message may choose a new window instead.</summary>
+			bool GrantedWindowClosed() const
+			{
+				if (m_targetId == 0 || ControlState() != "running") return false;
+				nlohmann::json task;
+				const nlohmann::json control = ReadControl();
+				if (ReadTask(task) || !control.is_object() || JsonString(control, "taskId") != JsonString(task, "id")) return false;
+				std::string list_error;
+				const std::vector<Target> targets = ListTargets(&list_error);
+				return list_error.empty() && std::ranges::none_of(targets, [this](const Target& candidate) { return candidate.kind == m_targetKind && candidate.id == m_targetId && candidate.process_id == m_targetProcessId; });
 			}
 
 			nlohmann::json Observe(const nlohmann::json& arguments)
@@ -951,6 +974,8 @@ namespace uam::computer_use
 					return ToolError("target must be a string naming the intended application or window.");
 				if (WaitWhilePaused() == "paused")
 					return ToolError("The user paused Computer Use and has not resumed it yet. Call computer_observe again to keep waiting. If it stays paused after a few calls, finish and tell the user what is left to do.");
+				if (GrantedWindowClosed())
+					return ToolError(RevokeGrant("The approved window closed or now belongs to another application."));
 				std::string target_query = JsonString(arguments, "target");
 				if (target_query.empty() && m_targetId != 0 && !m_lastCapture.ok)
 					target_query = m_targetKind + " " + std::to_string(m_targetId);
@@ -974,7 +999,8 @@ namespace uam::computer_use
 					return ToolError(RevokeGrant("The approved window closed or now belongs to another application."));
 				m_targetTitle = target->title;
 				if (ControlState() != "running")
-					return ToolError("Computer use was paused or stopped before observation.");
+					return ToolError(InterruptedMessage());
+				const std::int64_t pause_count = PauseCount();
 				const bool full = JsonBool(arguments, "full");
 				const std::string previous_png = full ? std::string{} : m_lastCapture.png;
 				const std::string previous_elements = full ? std::string{} : m_lastElementText;
@@ -983,12 +1009,13 @@ namespace uam::computer_use
 				{
 					m_lastCapture = {};
 					m_lastElementText.clear();
-					return ToolError("Screenshot interrupted by the user.");
+					return ToolError(InterruptedMessage());
 				}
 				if (!capture.ok)
 					return ToolError(HandleCaptureFailure(capture));
 				m_lastCapture = std::move(capture);
 				m_lastElementText = ElementText(m_lastCapture);
+				m_framePauseCount = pause_count;
 				Record("observe", m_lastCapture.ok ? "completed" : "failed", m_lastCapture.ok ? "selected " + m_targetKind : m_lastCapture.error);
 				if (m_lastCapture.ok)
 					++m_frameSerial;
@@ -1094,9 +1121,15 @@ namespace uam::computer_use
 				bool input_applied = false;
 				const std::string control = ControlState();
 				if (control != "running")
-					return ToolError(BlockedMessage(control));
+					return ToolError("No input was applied. " + BlockedMessage(control));
 				if (!m_lastCapture.ok)
 					return ToolError("Observe the selected window before acting.");
+				if (PauseCount() != m_framePauseCount)
+				{
+					m_lastCapture = {};
+					m_lastElementText.clear();
+					return ToolError("The user paused Computer Use after your latest screenshot and may have changed the window. No input was applied. Observe again before acting.");
+				}
 				if (!arguments.contains("frameId") || !arguments["frameId"].is_string())
 					return ToolError("frameId must be a string from the latest observation or action.");
 				if (JsonString(arguments, "frameId") != FrameId())
@@ -1151,7 +1184,7 @@ namespace uam::computer_use
 				if (action.kind == "wait")
 				{
 					if (!WaitInterruptibly(action.duration_ms))
-						return ToolError("Wait interrupted by the user.");
+						return ToolError("The wait was interrupted. " + InterruptedMessage());
 					m_lastCapture = {};
 					m_lastElementText.clear();
 					++m_frameSerial;
@@ -1169,11 +1202,11 @@ namespace uam::computer_use
 					std::string lock_error;
 					if (!AcquireControllerLock(&lock_error))
 						return ToolError(lock_error.empty() ? "Another UAM computer-use action is in progress. Observe again, then retry." : lock_error);
-					if (ControlState() != "running")
+					if (ControlState() != "running" || PauseCount() != m_framePauseCount)
 					{
 						ReleaseControllerLock();
 						Record(action.kind, "interrupted", "Computer use paused or stopped before input.");
-						return ToolError("Computer use was paused or stopped by the user before input.");
+						return ToolError("No input was applied. " + InterruptedMessage());
 					}
 					if (const auto geometry_error = RefreshReferenceGeometry())
 					{
@@ -1220,17 +1253,18 @@ namespace uam::computer_use
 					if (!WaitInterruptibly(120))
 					{
 						m_lastCapture = {};
-						return ActionAppliedError("Action completed, then computer use was paused or stopped by the user.", FrameId());
+						return ActionAppliedError("The action completed. " + InterruptedMessage(), FrameId());
 					}
 				}
 
 				if (ControlState() != "running")
 				{
 					if (!input_applied)
-						return ToolError("Computer use was paused or stopped by the user.");
+						return ToolError(InterruptedMessage());
 					m_lastCapture = {};
-					return ActionAppliedError("Computer use was paused or stopped by the user after the action.", FrameId());
+					return ActionAppliedError("The action completed. " + InterruptedMessage(), FrameId());
 				}
+				const std::int64_t pause_count = PauseCount();
 				const std::string previous_png = m_lastCapture.png;
 				const std::string previous_elements = m_lastElementText;
 				Capture capture = CaptureSelectedTarget();
@@ -1238,7 +1272,7 @@ namespace uam::computer_use
 				{
 					m_lastCapture = {};
 					m_lastElementText.clear();
-					return input_applied ? ActionAppliedError("Action completed, but its updated screenshot was interrupted by the user.", FrameId()) : ToolError("Updated screenshot interrupted by the user.");
+					return input_applied ? ActionAppliedError("The action completed without an updated screenshot. " + InterruptedMessage(), FrameId()) : ToolError(InterruptedMessage());
 				}
 				if (!capture.ok)
 				{
@@ -1247,6 +1281,7 @@ namespace uam::computer_use
 				}
 				m_lastCapture = std::move(capture);
 				m_lastElementText = ElementText(m_lastCapture);
+				m_framePauseCount = pause_count;
 				if (m_lastCapture.ok && !input_applied)
 					++m_frameSerial;
 				return CaptureResult(m_lastCapture, previous_png == m_lastCapture.png ? "Input sent; the selected target is visually unchanged." : "Input sent. Updated screenshot follows.", FrameId(), previous_png, previous_elements, input_applied);

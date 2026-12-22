@@ -165,8 +165,8 @@ class Companion:
         result = self.answer()
         return not result["isError"], result["content"][0]["text"], result["structuredContent"].get("frameId", "")
 
-    def wait_for_hide(self, message: str) -> None:
-        deadline = time.monotonic() + 10
+    def wait_for_hide(self, message: str, seconds: float = 10) -> None:
+        deadline = time.monotonic() + seconds
         while self.log()[-1] != "hide":
             check(time.monotonic() < deadline, message)
             time.sleep(0.05)
@@ -199,6 +199,17 @@ def ended_control_names_its_real_reason(companion: Companion) -> None:
     for tool, arguments in (("computer_observe", {"target": "Notes"}), ("computer_observe", {}), ("computer_action", {"action": "wait", "frameId": frame})):
         ok, text, _ = companion.call(tool, **arguments)
         check(not ok and says_who_ended_it(text, closed), "a later call must repeat the real reason: " + text)
+
+    # The window also closes while nobody looks: after a wait, or before the agent names the application again.
+    for name, wait in (("", True), ("Notes", False)):
+        companion.set_desktop("window", True)
+        companion.arm()
+        _, _, frame = companion.call("computer_observe", target="Notes")
+        if wait:
+            companion.call("computer_action", action="wait", durationMs=0, frameId=frame)
+        companion.set_desktop("window", False)
+        ok, text, _ = companion.call("computer_observe", target=name)
+        check(not ok and says_who_ended_it(text, closed) and companion.control()["state"] == "stopped", "a window closed between calls must end control: " + text)
 
     companion.set_desktop("window", True)
     companion.arm()
@@ -234,6 +245,23 @@ def pausing_waits_for_the_user(companion: Companion) -> None:
     ok, text, _ = companion.call("computer_action", action="click", x=5, y=5, frameId=resumed)
     check(ok and companion.log() == ["execute click"], "a resumed task must act again: " + text)
 
+    # A pause and resume between two calls still makes the old screenshot unusable.
+    companion.write_control({**companion.control(), "pauseCount": 1})
+    ok, text, _ = companion.call("computer_action", action="click", x=5, y=5, frameId=str(int(resumed) + 1))
+    check(not ok and "paused" in text and companion.log() == ["execute click"], "a screenshot from before a pause must not be acted on: " + text)
+    _, _, frame = companion.call("computer_observe")
+    ok, text, _ = companion.call("computer_action", action="click", x=5, y=5, frameId=frame)
+    check(ok and companion.log()[-1] == "execute click", "a new screenshot after the pause must work: " + text)
+
+    companion.write_control({**companion.control(), "state": "paused"})
+    companion.send("computer_observe", {})
+    time.sleep(0.6)
+    companion.set_desktop("window", False)
+    companion.write_control({**companion.control(), "state": "running"})
+    ok, text, _ = companion.read()
+    check(not ok and says_who_ended_it(text, "The approved window closed or now belongs to another application."), "a window closed during a pause must end control: " + text)
+    companion.set_desktop("window", True)
+
     # Before any window is selected, and ending the wait by turning Computer Use off.
     companion.write_control({"state": "paused", "approvedApplications": ["com.example.notes"]})
     companion.send("computer_observe", {"target": "Notes"})
@@ -251,6 +279,7 @@ def every_sent_action_is_listed(companion: Companion) -> None:
     companion.write_control({**companion.control(), "state": "paused"})
     ok, text, _ = companion.read()
     entries = [json.loads(line) for line in (companion.session / "history.jsonl").read_text().splitlines()]
+    check("The action completed." in text and "Call computer_observe" in text, "an action followed by a pause must say that it ran and how to wait: " + text)
     check([entry["action"] for entry in entries].count("click") == 1, "input sent just before a pause must be in the history: " + text)
 
 
@@ -262,7 +291,7 @@ def cursor_leaves_the_screen(companion: Companion) -> None:
 
     act()
     companion.write_control({**companion.control(), "state": "paused"})
-    companion.wait_for_hide("pausing must hide the cursor without another tool call")
+    companion.wait_for_hide("pausing must hide the cursor without another tool call", 3)
     companion.write_control({**companion.control(), "state": "running"})
     act()
     companion.set_desktop("window", False)

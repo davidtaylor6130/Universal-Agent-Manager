@@ -26,6 +26,8 @@ namespace uam::computer_use
 	inline constexpr const char* kDeniedApplicationsField = "deniedApplications";
 	/// Why the companion itself stopped, beside the "stopped" state in control.json. Absent when UAM or the user stopped it.
 	inline constexpr const char* kStopReasonField = "reason";
+	/// How often UAM paused the current grant, in control.json.
+	inline constexpr const char* kPauseCountField = "pauseCount";
 
 	std::string BackendPreference(std::string_view value);
 	bool ProviderBackendAvailable(std::string_view provider_id);

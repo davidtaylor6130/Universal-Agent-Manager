@@ -157,8 +157,11 @@ key or global emergency hotkey.
 The composer's Pause and Resume send `setComputerUseControl` with `paused` or
 `running`. Resuming a chat whose control file has no window writes `armed`.
 UAM refuses both when Computer Use is off or the file already says `stopped`.
-While paused, `computer_action` is refused and `computer_observe` drops the
-previous frame and waits up to 45 seconds for the user to resume.
+While paused, `computer_action` is refused and `computer_observe` waits up to 45
+seconds for the user to resume, or for the pause to end another way; a provider
+that exits meanwhile leaves its companion running until then. Each pause raises
+`pauseCount` in the control file, and the companion refuses a frame taken before
+the latest pause, so resuming always needs a new observation.
 
 While the companion's on-screen cursor is shown, `CursorTimer` watches the same
 state and hides the cursor as soon as control is not `running`, or five seconds
