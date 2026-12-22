@@ -10,6 +10,7 @@ import { chatGridLeaves, defaultChatGridLayout, readChatGridLayout, setChatInLea
 import { clearSubagentView, openSubagentView, rememberSubagentParent, subagentRouteFor } from '../../utils/subagentNavigation'
 import { sanitizeCppChat } from '../../store/cpp/sanitizers'
 import { sessionsEquivalent, sessionFromCppChat } from '../../store/cpp/reconcile'
+import { composerInput, inputDisabled, inputValue, setInputValue } from '../../test/composerInput'
 
 ;(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 const parent: Session = { id: 'navigation-root', name: 'Main task', providerId: 'codex-cli', viewMode: 'chat', folderId: null, createdAt: new Date('2026-10-16T10:00:00Z'), updatedAt: new Date('2026-10-16T10:00:00Z') }
@@ -41,8 +42,8 @@ function orphanReturn(pane: Element) {
   return back!
 }
 function input(text: string) {
-  const field = host.querySelector<HTMLTextAreaElement>('[data-testid="chat-pane-navigation-root"] textarea')!
-  Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, text)
+  const field = composerInput(host.querySelector('[data-testid="chat-pane-navigation-root"]')!)
+  setInputValue(field, text)
   field.dispatchEvent(new Event('input', { bubbles: true }))
 }
 beforeEach(() => {
@@ -133,7 +134,7 @@ describe('David subagent catalogue and pane navigation', () => {
     expect(pane.dataset.pane).toBe('1')
     expect(pane.textContent).toContain('Child alone')
     expect(pane.textContent).not.toContain('Parent transcript')
-    expect(pane.querySelector('textarea,form,input')).toBeNull()
+    expect(pane.querySelector('textarea,form,input,.uam-composer-input')).toBeNull()
     expect(host.querySelector('[role="group"][aria-label="Subagents of Main task"] [data-managed-run="run-selected"]')?.getAttribute('aria-current')).toBe('page')
     expect(host.querySelector('[data-testid="chat-pane-navigation-root"]')).toBeNull()
     expect(host.querySelector('[data-testid="chat-pane-navigation-other"]')).not.toBeNull()
@@ -147,9 +148,9 @@ describe('David subagent catalogue and pane navigation', () => {
     await act(async () => back())
     const returned = host.querySelector<HTMLElement>('[data-testid="chat-pane-navigation-root"]')!
     expect(returned.dataset.pane).toBe('1')
-    expect(returned.querySelector<HTMLTextAreaElement>('textarea')!.value).toBe('Unsent parent draft')
+    expect(inputValue(composerInput(returned))).toBe('Unsent parent draft')
     expect(returned.querySelector<HTMLElement>('.uam-chat-transcript')!.scrollTop).toBe(240)
-    expect(document.activeElement).toBe(returned.querySelector('textarea'))
+    expect(document.activeElement).toBe(composerInput(returned))
     expect(chatGridLeaves(readChatGridLayout().root).map(leaf => leaf.sessionId)).toEqual([parent.id, other.id])
     expect(readChatGridLayout().activeLeafId).toBe(leaves[0].id)
   })
@@ -192,7 +193,7 @@ describe('David subagent catalogue and pane navigation', () => {
     await act(async () => useAppStore.getState().setActiveSession(child.id))
     const pane = host.querySelector('[data-testid="subagent-pane-navigation-root"]')!
     expect(pane.textContent).toContain('No readable transcript from the provider.')
-    expect(pane.querySelector('textarea,input,form')).toBeNull()
+    expect(pane.querySelector('textarea,input,form,.uam-composer-input')).toBeNull()
     expect(useAppStore.getState().activeSessionId).toBe(parent.id)
     await act(async () => useAppStore.setState(state => ({ messages: { ...state.messages, [child.id]: [{ id: 'native-message', sessionId: child.id, role: 'assistant', content: 'Available child history', createdAt: new Date() }] } })))
     expect(pane.textContent).toContain('Available child history')
@@ -212,7 +213,7 @@ describe('David subagent catalogue and pane navigation', () => {
     await act(async () => click('[data-subagent-row="managed:run-selected"]'))
     const pane = host.querySelector('[data-testid="subagent-pane-navigation-root"]')!
     expect(pane.textContent).toContain('Child alone')
-    expect(pane.querySelector('form,textarea')).toBeNull()
+    expect(pane.querySelector('form,textarea,.uam-composer-input')).toBeNull()
     expect(host.querySelector('[data-testid="chat-pane-navigation-root"]')).toBeNull()
     expect(requests.some(query => query.action === 'openNativeSessionChat')).toBe(false)
     expect(requests.filter(query => query.action === 'getManagedAgentTranscript').at(-1)?.payload).toEqual({ chatId: parent.id, transcriptChatId: run.transcriptChatId })
@@ -254,7 +255,7 @@ describe('David subagent catalogue and pane navigation', () => {
     expect(pane.textContent).toContain('Orphan stored history')
     expect(pane.textContent).toContain('Parent unavailable')
     orphanReturn(pane)
-    expect(pane.querySelector('textarea,input,form')).toBeNull()
+    expect(pane.querySelector('textarea,input,form,.uam-composer-input')).toBeNull()
     expect(host.querySelector('[aria-label="Open read-only subagent Orphan worker"]')?.getAttribute('aria-current')).toBe('page')
     expect(requests.some(query => query.action === 'selectSession' && query.payload.chatId === child.id)).toBe(false)
     await act(async () => orphanReturn(pane).click())
@@ -302,7 +303,7 @@ describe('David subagent catalogue and pane navigation', () => {
     expect(pane).not.toBeNull()
     expect(host.querySelector('[data-testid="chat-pane-navigation-root"]')).toBeNull()
     expect(host.querySelectorAll('nav[aria-label="Subagent lineage"]')).toHaveLength(1)
-    expect(pane.querySelector('textarea.uam-composer-textarea')).toBeNull()
+    expect(composerInput(pane)).toBeNull()
     const followup = [...pane.querySelectorAll<HTMLButtonElement>('nav button')].find(button => button.getAttribute('aria-label') === 'Follow up')
     expect(followup).toBeDefined()
     expect(followup!.getAttribute('aria-expanded')).toBe('false')
@@ -318,9 +319,9 @@ describe('David subagent catalogue and pane navigation', () => {
     expect(requests.some(query => query.action === 'selectSession' && query.payload.chatId === child.id)).toBe(true)
     await act(async () => back())
     const returned = host.querySelector('[data-testid="chat-pane-navigation-root"]')!
-    expect(returned.querySelector<HTMLTextAreaElement>('textarea')!.value).toBe('Independent parent draft')
+    expect(inputValue(composerInput(returned))).toBe('Independent parent draft')
     expect(returned.querySelector<HTMLElement>('.uam-chat-transcript')!.scrollTop).toBe(220)
-    expect(document.activeElement).toBe(returned.querySelector('textarea'))
+    expect(document.activeElement).toBe(composerInput(returned))
     expect(useAppStore.getState().activeSessionId).toBe(source.id)
   })
 
@@ -332,7 +333,7 @@ describe('David subagent catalogue and pane navigation', () => {
     await act(async () => root.render(<MainPanel />))
     await act(async () => useAppStore.getState().setActiveSession(child.id))
     const pane = host.querySelector('[data-testid="subagent-pane-navigation-root"]')!
-    expect(pane.querySelector('textarea,form,input')).toBeNull()
+    expect(pane.querySelector('textarea,form,input,.uam-composer-input')).toBeNull()
     expect(pane.querySelector('[aria-label="Terminal fallback"]')).toBeNull()
     expect(pane.textContent).toContain('Read-only native conversation')
     expect(useAppStore.getState().activeSessionId).toBe(source.id)
@@ -438,7 +439,7 @@ describe('David subagent catalogue and pane navigation', () => {
     expect(subagentRouteFor('catalogue-left', source)?.kind).toBe('managed')
     expect(subagentRouteFor('catalogue-right', source)).toBeUndefined()
     const returned = host.querySelector('[data-leaf-id="catalogue-right"] [data-testid="chat-pane-navigation-root"]')!
-    expect(returned.querySelector<HTMLTextAreaElement>('textarea')!.value).toBe('Right parent draft')
+    expect(inputValue(composerInput(returned))).toBe('Right parent draft')
     expect(returned.querySelector<HTMLElement>('.uam-chat-transcript')!.scrollTop).toBe(280)
   })
 
@@ -562,7 +563,7 @@ describe('David subagent catalogue and pane navigation', () => {
     await act(async () => click('#all-chat-list [data-session-id="native-parent"]'))
     const childPane = host.querySelector('[data-testid="chat-pane-native-parent"]')!
     const field = await openOwnFollowup(childPane)
-    act(() => { Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, 'Immediate parent draft'); field.dispatchEvent(new Event('input', { bubbles: true })) })
+    act(() => { setInputValue(field, 'Immediate parent draft'); field.dispatchEvent(new Event('input', { bubbles: true })) })
     const scroll = childPane.querySelector<HTMLElement>('.uam-chat-transcript')!
     Object.defineProperties(scroll, { scrollHeight: { value: 2000, configurable: true }, clientHeight: { value: 300, configurable: true } })
     scroll.scrollTop = 260
@@ -576,13 +577,13 @@ describe('David subagent catalogue and pane navigation', () => {
     expect(host.querySelector('[data-testid="chat-pane-native-parent"]')).toBeNull()
     expect(grandchildPane.querySelectorAll('nav[aria-label="Subagent lineage"]')).toHaveLength(1); expect(grandchildPane.textContent!.startsWith(grandchildPane.querySelector('nav')!.textContent!)).toBe(true)
     if (passive) {
-      expect(grandchildPane.querySelector('textarea,form,input')).toBeNull()
+      expect(grandchildPane.querySelector('textarea,form,input,.uam-composer-input')).toBeNull()
       expect(useAppStore.getState().activeSessionId).toBe(child.id)
       expect(requests.some(query => query.action === 'selectSession' && query.payload.chatId === grandchild.id)).toBe(false)
     } else {
       const executable = grandchildPane.querySelector('[data-testid="chat-pane-native-grandchild"]')!
       const grandchildInput = await openOwnFollowup(executable)
-      expect(grandchildInput.disabled).toBe(false)
+      expect(inputDisabled(grandchildInput)).toBe(false)
       expect(useAppStore.getState().activeSessionId).toBe(grandchild.id)
       expect(requests.some(query => query.action === 'selectSession' && query.payload.chatId === grandchild.id)).toBe(true)
     }
@@ -591,12 +592,12 @@ describe('David subagent catalogue and pane navigation', () => {
     await act(async () => back())
     const returned = host.querySelector('[data-testid="chat-pane-native-parent"]')!
     const returnedInput = await openOwnFollowup(returned)
-    expect(returnedInput.value).toBe('Immediate parent draft')
+    expect(inputValue(returnedInput)).toBe('Immediate parent draft')
     expect(returned.querySelector<HTMLElement>('.uam-chat-transcript')!.scrollTop).toBe(260)
-    expect(document.activeElement).toBe(returned.querySelector('textarea'))
+    expect(document.activeElement).toBe(composerInput(returned))
     expect(readChatGridLayout().activeLeafId).toBe(leaves[0].id)
     await act(async () => back())
-    expect(host.querySelector<HTMLTextAreaElement>('[data-testid="chat-pane-navigation-root"] textarea')!.value).toBe('Root draft before descendants')
+    expect(inputValue(composerInput(host.querySelector('[data-testid="chat-pane-navigation-root"]')!))).toBe('Root draft before descendants')
     expect(readChatGridLayout().activeLeafId).toBe(leaves[0].id)
     await act(async () => root.render(<><FolderTree searchQuery="Distinct grandchild" /><MainPanel /></>))
     expect(host.querySelector('#all-chat-list [data-session-id="navigation-root"]')).not.toBeNull()
@@ -637,7 +638,7 @@ describe('David subagent catalogue and pane navigation', () => {
     orphanReturn(ownerPane)
     expect(ownerPane.querySelector('[aria-label="Close subagent view"]')).toBeNull()
     const field = await openOwnFollowup(ownerPane)
-    act(() => { Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, 'Orphan owner independent draft'); field.dispatchEvent(new Event('input', { bubbles: true })) })
+    act(() => { setInputValue(field, 'Orphan owner independent draft'); field.dispatchEvent(new Event('input', { bubbles: true })) })
     const scroll = ownerPane.querySelector<HTMLElement>('.uam-chat-transcript')!
     Object.defineProperties(scroll, { scrollHeight: { value: 2000, configurable: true }, clientHeight: { value: 300, configurable: true } })
     scroll.scrollTop = 230
@@ -649,18 +650,18 @@ describe('David subagent catalogue and pane navigation', () => {
     expect(pane.textContent).toContain('Descendant stored conversation')
     expect(pane.textContent).not.toContain('Owner stored conversation')
     expect(pane.querySelector<HTMLButtonElement>('nav button')!.disabled).toBe(false)
-    expect(pane.querySelector('textarea')).toBeNull()
+    expect(composerInput(pane)).toBeNull()
     if (!passive) await openOwnFollowup(pane)
-    expect(Boolean(pane.querySelector('textarea'))).toBe(!passive)
+    expect(Boolean(composerInput(pane))).toBe(!passive)
     expect(useAppStore.getState().activeSessionId).toBe(passive ? child.id : grandchild.id)
     if (passive) expect(requests.some(query => query.action === 'selectSession' && query.payload.chatId === grandchild.id)).toBe(false)
     expect(readChatGridLayout().activeLeafId).toBe(leafId)
     await act(async () => back())
     const returned = host.querySelector('[data-testid="orphan-subagent-pane-orphan-owner"]')!
     const returnedInput = await openOwnFollowup(returned)
-    expect(returnedInput.value).toBe('Orphan owner independent draft')
+    expect(inputValue(returnedInput)).toBe('Orphan owner independent draft')
     expect(returned.querySelector<HTMLElement>('.uam-chat-transcript')!.scrollTop).toBe(230)
-    expect(document.activeElement).toBe(returned.querySelector('textarea'))
+    expect(document.activeElement).toBe(composerInput(returned))
     orphanReturn(returned)
     expect(readChatGridLayout().activeLeafId).toBe(leafId)
     expect(useAppStore.getState().sessions.some(session => session.id === 'unavailable-ancestor')).toBe(false)
@@ -687,15 +688,15 @@ describe('David subagent catalogue and pane navigation', () => {
     await act(async () => root.render(<><FolderTree searchQuery="Passive orphan descendant" /><MainPanel /></>))
     expect(requests.filter(query => query.action === 'listManagedSubagents')).toHaveLength(0)
     const orphan = host.querySelector('[data-testid="orphan-subagent-pane-passive-orphan-owner"]')!
-    expect(orphan.querySelector('textarea,input,form')).toBeNull()
+    expect(orphan.querySelector('textarea,input,form,.uam-composer-input')).toBeNull()
     orphanReturn(orphan)
     await reveal()
     await act(async () => click('[aria-label="Subagents of Passive orphan owner"] [data-session-id="passive-orphan-descendant"]'))
     const pane = host.querySelector('[data-testid="subagent-pane-passive-orphan-owner"]')!
-    expect(pane.querySelector('textarea,input,form')).toBeNull()
+    expect(pane.querySelector('textarea,input,form,.uam-composer-input')).toBeNull()
     await act(async () => back())
     const returned = host.querySelector('[data-testid="orphan-subagent-pane-passive-orphan-owner"]')!
-    expect(returned.querySelector('textarea,input,form')).toBeNull()
+    expect(returned.querySelector('textarea,input,form,.uam-composer-input')).toBeNull()
     orphanReturn(returned)
     expect(requests.some(query => query.action === 'selectSession' && [owner.id, child.id].includes(query.payload.chatId as string))).toBe(false)
     await act(async () => orphanReturn(returned).click())
@@ -727,7 +728,7 @@ describe('David subagent catalogue and pane navigation', () => {
     const returned = host.querySelector('[data-leaf-id="row-return-right"] [data-testid="orphan-subagent-pane-row-return-owner"]')!
     expect(returned).not.toBeNull()
     orphanReturn(returned)
-    expect(returned.querySelector('textarea,form,input')).toBeNull()
+    expect(returned.querySelector('textarea,form,input,.uam-composer-input')).toBeNull()
     expect(returned.querySelector('[aria-label="Close subagent view"]')).toBeNull()
     expect(subagentRouteFor('row-return-right', owner)).toBeUndefined()
     expect(subagentRouteFor('row-return-left', owner)).toMatchObject({ kind: 'native', chatId: child.id })
@@ -787,7 +788,7 @@ it('opens a last-reported saved managed child from All Chats with fixed parent r
   expect(pane.textContent).toMatch(/last reported:\s*running/i)
   expect(pane.textContent).toContain('Saved managed child alone')
   expect(pane.textContent).not.toContain('Parent transcript')
-  expect(pane.querySelector('textarea,input,form,.uam-working-ring')).toBeNull()
+  expect(pane.querySelector('textarea,input,form,.uam-working-ring,.uam-composer-input')).toBeNull()
   expect(useAppStore.getState().activeSessionId).toBe(parent.id)
   expect(host.querySelector('#active-chat-list [data-session-id="hidden-transcript"]')).toBeNull()
   expect(useAppStore.getState().sessions.some(session => session.id === run.transcriptChatId)).toBe(false)
@@ -797,7 +798,7 @@ it('opens a last-reported saved managed child from All Chats with fixed parent r
   expect(send).not.toHaveBeenCalled(); expect(start).not.toHaveBeenCalled(); expect(stop).not.toHaveBeenCalled()
   await act(async () => back())
   const returned = host.querySelector<HTMLElement>('[data-testid="chat-pane-navigation-root"]')!
-  expect(returned.querySelector<HTMLTextAreaElement>('textarea')?.value).toBe('Parent draft survives saved-child inspection')
+  expect(inputValue(composerInput(returned))).toBe('Parent draft survives saved-child inspection')
   expect(host.querySelector('[data-testid="subagent-pane-navigation-root"]')).toBeNull()
 })
 
@@ -815,7 +816,7 @@ it('does not announce saved child activity as current while its transcript respo
   expect(reply).toBeTypeOf('function')
   const pane = host.querySelector<HTMLElement>('[data-testid="subagent-pane-navigation-root"]')!
   expect(pane.querySelector('.uam-managed-conversation__meta[role="status"]')?.textContent).not.toMatch(/^Running\b/i)
-  expect(pane.querySelector('.uam-working-ring, textarea, input, form')).toBeNull()
+  expect(pane.querySelector('.uam-working-ring, textarea, input, form, .uam-composer-input')).toBeNull()
   await act(async () => reply!(JSON.stringify({ runId: run.runId, title: 'Saved review worker', status: 'running', lastReported: true, messages: [{ role: 'assistant', content: 'Previously saved work' }] })))
   expect(pane.querySelector('.uam-managed-conversation__meta[role="status"]')?.textContent).toMatch(/last reported:\s*running/i)
   expect(pane.textContent).toContain('Previously saved work')
@@ -888,12 +889,12 @@ function expectAtChildTail(pane: Element) {
 }
 
 async function openOwnFollowup(pane: Element) {
-  expect(pane.querySelector('textarea')).toBeNull()
+  expect(composerInput(pane)).toBeNull()
   const open = [...pane.querySelectorAll<HTMLButtonElement>('nav button')]
     .find(button => (button.getAttribute('aria-label') || button.textContent?.trim()) === 'Follow up')
   expect(open, 'The actually executable current Session must expose explicit Follow up').toBeDefined()
   await act(async () => open!.click())
-  const field = pane.querySelector<HTMLTextAreaElement>('textarea')
+  const field = composerInput(pane)
   expect(field).not.toBeNull()
   return field!
 }
@@ -1009,7 +1010,7 @@ it('retains passive native child page and scroll after Back while reopened histo
   expect.soft(returned.textContent).toContain('Native viewport message 21')
   expect(returned.querySelector('[data-message-index=\"20\"]')).not.toBeNull() // Original owned reading rows stay available; earlier rows remain continuous.
   expect.soft(returned.scrollTop).toBe(savedVisit.top)
-  expect(pane.querySelector('textarea,input,form')).toBeNull()
+  expect(pane.querySelector('textarea,input,form,.uam-composer-input')).toBeNull()
   expect(requests.some(query => ['sendAcpPrompt', 'startAcpSession', 'stopAcpSession', 'cancelManagedSubagent', 'openNativeSessionChat'].includes(query.action))).toBe(false)
 })
 
@@ -1138,7 +1139,7 @@ it.each([false, true])('keeps a passive native latest-page reader at its page af
   expect(returned.querySelector('[data-message-index="80"]')).not.toBeNull() // New rows render below the off-tail reader, without moving its visible message.
   if (followTail) expectAtChildTail(pane)
   else expect.soft(returned.scrollTop).toBe(savedVisit.top)
-  expect(pane.querySelector('textarea,input,form')).toBeNull()
+  expect(pane.querySelector('textarea,input,form,.uam-composer-input')).toBeNull()
   expect(requests.some(query => ['sendAcpPrompt', 'startAcpSession', 'stopAcpSession', 'openNativeSessionChat'].includes(query.action))).toBe(false)
 })
 
@@ -1191,7 +1192,7 @@ it('replaces live sibling A with the exact saved sibling B in the same pane and 
   expect(pendingB.textContent).not.toContain('CURRENT-A-ONLY')
   expect(pendingB.querySelector('h3')?.textContent).toBe(savedB.taskTitle)
   expect(pendingB.querySelector('.uam-managed-conversation__meta[role="status"]')?.textContent).not.toMatch(/^Running\b/i)
-  expect(pendingB.querySelector('.uam-working-ring, textarea, input, form')).toBeNull()
+  expect(pendingB.querySelector('.uam-working-ring, textarea, input, form, .uam-composer-input')).toBeNull()
   await act(async () => replyB!(JSON.stringify({ runId: savedB.runId, title: 'Correct saved sibling B', status: 'running', lastReported: true,
     messages: [{ role: 'assistant', content: 'SAVED-B-ONLY' }] })))
   expect(pendingB.textContent).toContain('SAVED-B-ONLY')
@@ -1234,7 +1235,7 @@ it('keeps a mounted passive native latest-page reader on messages 61–80 when m
   expect.soft(region.textContent).toContain('Native mounted message 80')
   expect(region.querySelector('[data-message-index="80"]')).not.toBeNull() // Appended row is below the same visible reader anchor.
   expect.soft(region.scrollTop).toBe(savedVisit.top)
-  expect(pane.querySelector('textarea,input,form')).toBeNull()
+  expect(pane.querySelector('textarea,input,form,.uam-composer-input')).toBeNull()
   expect(requests.some(query => ['sendAcpPrompt', 'submitManagedSubagentFollowup', 'startAcpSession', 'stopAcpSession', 'cancelManagedSubagent', 'openNativeSessionChat'].includes(query.action))).toBe(false)
 })
 
@@ -1482,7 +1483,7 @@ it('R8 collapsed work preserves earlier assistant launch slots and exact child n
   expect(subagentRouteFor(readChatGridLayout().activeLeafId, parent)).toMatchObject({ kind: 'managed', runId: id })
   expect(requests.filter(q => q.action === 'getManagedAgentTranscript').at(-1)?.payload).toEqual({ chatId: parent.id, transcriptChatId: current.transcriptChatId })
   await act(async () => back())
-  expect(host.querySelector<HTMLTextAreaElement>('[data-testid="chat-pane-navigation-root"] textarea')!.value).toBe('Draft retained while child is open')
+  expect(inputValue(composerInput(host.querySelector('[data-testid="chat-pane-navigation-root"]')!))).toBe('Draft retained while child is open')
   await act(async () => click('[aria-label="Expand work trace"]'))
   expect(host.textContent).toContain('Earlier ordinary prose')
   expect(host.textContent).toContain('Earlier private reasoning')

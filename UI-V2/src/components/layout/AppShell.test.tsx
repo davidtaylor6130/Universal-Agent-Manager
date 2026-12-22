@@ -29,6 +29,7 @@ import { moveResourceToCollection } from '../sidebar/CollectionMenuItems'
 import { FILE_MANAGER_NAME } from '../../utils/shortcuts'
 import { APP_FAILURE_EVENT, reportAppFailure, reportAppNotice, resolveAppNotice } from '../../utils/appFailure'
 import { retainUnconfirmedFolderChoice, retainUnconfirmedFolderRestart } from '../settings/dataFolderSettings'
+import { setInputValue } from '../../test/composerInput'
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
@@ -286,7 +287,7 @@ describe('AppShell', () => {
       act(() => Array.from(host.querySelectorAll<HTMLButtonElement>('button')).find(button => button.textContent === 'JSON')!.click())
       const editor = host.querySelector<HTMLTextAreaElement>('[aria-label="MCP JSON"]')!
       act(() => {
-        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(editor, '[{"name":"draft"}]')
+        setInputValue(editor, '[{"name":"draft"}]')
         editor.dispatchEvent(new Event('input', { bubbles: true }))
       })
       await act(async () => { host.querySelector<HTMLButtonElement>('[aria-label="Usage"]')!.click(); await import('../usage/UsagePage') })
@@ -2301,9 +2302,9 @@ describe('AppShell', () => {
     try {
       await act(async () => root.render(<AppShell />))
       const panes = document.createElement('div')
-      panes.innerHTML = '<div class="uam-chat-pane" data-focused="false"><textarea class="uam-composer-textarea">Other</textarea></div><div class="uam-chat-pane" data-focused="true"><textarea class="uam-composer-textarea">Draft</textarea></div>'
+      panes.innerHTML = '<div class="uam-chat-pane" data-focused="false"><div class="uam-composer-input" contenteditable="true" tabindex="0">Other</div></div><div class="uam-chat-pane" data-focused="true"><div class="uam-composer-input" contenteditable="true" tabindex="0">Draft</div></div>'
       host.appendChild(panes)
-      const input = panes.querySelectorAll('textarea')[1]
+      const input = panes.querySelectorAll('.uam-composer-input')[1]
       const key = () => new KeyboardEvent('keydown', { key: 'L', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true })
       const event = key()
       act(() => host.dispatchEvent(event))
@@ -2315,7 +2316,7 @@ describe('AppShell', () => {
       act(() => modal.dispatchEvent(blocked))
       expect(document.activeElement).toBe(modal)
       expect(blocked.defaultPrevented).toBe(false)
-      expect(input.value).toBe('Draft')
+      expect(input.textContent).toBe('Draft')
     } finally { act(() => root.unmount()); host.remove() }
   })
 

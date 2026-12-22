@@ -522,7 +522,7 @@ export function MainPanel() {
   useLayoutEffect(() => {
     if (!returnFocusLeaf) return
     const target = [...(panelRef.current?.querySelectorAll<HTMLElement>('[data-leaf-id]') || [])].find(element => element.dataset.leafId === returnFocusLeaf)
-    target?.querySelector<HTMLTextAreaElement>('textarea')?.focus({ preventScroll: true })
+    target?.querySelector<HTMLElement>('.uam-composer-input')?.focus({ preventScroll: true })
     setReturnFocusLeaf('')
   }, [returnFocusLeaf])
   useEffect(() => writeChatGridLayout(layout), [layout])

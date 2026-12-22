@@ -154,7 +154,7 @@ export function ComposerReferenceChips({ references }: { references: ComposerRef
         onInspect={() => setSelected({ snapshot, label })} onRemove={() => {
           const chips = rootRef.current?.querySelectorAll<HTMLElement>('.uam-context-chip__body')
           // Falls back to the composer input, where @ offers more references (this group unmounts when empty).
-          removedFocusTarget.current = chips?.[index + 1] ?? chips?.[index - 1] ?? rootRef.current?.closest('.uam-composer-surface')?.querySelector<HTMLElement>('textarea') ?? null
+          removedFocusTarget.current = chips?.[index + 1] ?? chips?.[index - 1] ?? rootRef.current?.closest('.uam-composer-surface')?.querySelector<HTMLElement>('.uam-composer-input') ?? null
           const current = readChatComposerDraft(chatId)
           writeChatComposerDraft(chatId, { ...current, references: (current.references ?? []).filter((reference) => reference.id !== snapshot.id) })
         }} removeLabel={`Remove ${label} reference`} />

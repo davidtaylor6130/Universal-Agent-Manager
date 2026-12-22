@@ -94,6 +94,7 @@ import type {
 import type { AppState, AcceptedHistoryPage, AcpPromptPresentationObserver, ZustandSet, ZustandGet } from '../storeTypes'
 import { removeChatsFromGrid, writeChatViewMode } from '../../utils/chatGridStorage'
 import { removeComposerDrafts } from '../../utils/composerDraftStorage'
+import { authoredText, promptSkillEntries } from '../../utils/skillTokens'
 import { discardPendingPushesForChats, discardPendingTranscriptPushesForChat } from '../push/pushBuffers'
 
 const initialFolders = [
@@ -3152,7 +3153,12 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
           [sessionId]: { ...binding, promptActionError: undefined },
         } } : state
       })
-      const sentMarkdownEntries = new Set(get().markdownStoreAttachedBySessionId[sessionId] ?? [])
+      // The library loads lazily, so a restored, pasted or dictated draft can name a skill before anything has opened it.
+      // ponytail: a library that really is empty is listed again on each send with a `/`; keep a loaded flag if that ever shows in a profile.
+      if (authoredText(prompt).includes('/') && get().markdownStoreEntries.length === 0) await get().refreshMarkdownStore()
+      // Skills travel as `/command` tokens in the text the user wrote (never in quoted context appended after it);
+      // native puts each reference where its token was written.
+      const sentMarkdownEntries = new Set(promptSkillEntries(prompt, get().markdownStoreEntries, get().markdownStoreAttachedBySessionId[sessionId] ?? []))
       const markdownStoreFiles = [...sentMarkdownEntries].map((entry) => entry.filePath)
       const state = get()
       const stateAtAdmission = state

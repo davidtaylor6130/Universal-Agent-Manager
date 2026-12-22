@@ -11,6 +11,7 @@ import { sanitizeCppAcpSession } from '../../store/cpp/sanitizers'
 import { readChatComposerDraft, removeComposerDrafts, writeChatComposerDraft } from '../../utils/composerDraftStorage'
 import type { ProviderModelCatalog, CppChat } from '../../store/cpp/types'
 import type { Provider } from '../../types/provider'
+import { composerInput, inputValue, setInputValue } from '../../test/composerInput'
 
 vi.mock('../chat/ManagedSubagentPanel', () => ({ ManagedSubagentPanel: () => null }))
 ;(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
@@ -128,9 +129,9 @@ describe('post143 scoped model refresh boundary', () => {
       setSessionProvider: setProvider, setSessionModel: setModel, sendAcpPrompt: send,
     })
     const { host, root } = surface(); act(() => root.render(<ChatView session={displayed} />))
-    const textarea = host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!
+    const textarea = composerInput(host)!
     expect(textarea).not.toBeNull()
-    act(() => { Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(textarea, TEXT); textarea.dispatchEvent(new Event('input', { bubbles: true })) })
+    act(() => { setInputValue(textarea, TEXT); textarea.dispatchEvent(new Event('input', { bubbles: true })) })
     act(() => window.dispatchEvent(new Event('pagehide')))
     const draft = readChatComposerDraft(ID)
     expect(draft).toEqual({ text: TEXT, attachments: [FILE] })
@@ -143,7 +144,7 @@ describe('post143 scoped model refresh boundary', () => {
     const assertRetained = () => {
       expect(document.body.querySelector('.uam-model-picker')).toBe(menu)
       expect(menu.querySelector('[role="menuitemradio"][aria-checked="true"]')).toBe(selected)
-      expect(host.querySelector('.uam-composer-textarea')).toBe(textarea); expect(textarea.value).toBe(TEXT)
+      expect(composerInput(host)).toBe(textarea); expect(inputValue(textarea)).toBe(TEXT)
       act(() => window.dispatchEvent(new Event('pagehide')))
       expect(readChatComposerDraft(ID)).toEqual(draft)
       expect(readChatComposerDraft(OTHER).text).toBe('Other pane draft must stay separate')

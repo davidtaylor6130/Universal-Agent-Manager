@@ -150,17 +150,17 @@ export function ComposerAgentSelector({ agents, agentId, nextTurn, onSelectUamAg
     const element = agentRef.current
     const row = element?.parentElement
     if (!element || !row) return
-    const textarea = row.querySelector('textarea')
-    const followScroll = () => { element.style.transform = `translateY(${-(textarea?.scrollTop ?? 0)}px)` }
+    const input = row.querySelector('.uam-composer-input')
+    const followScroll = () => { element.style.transform = `translateY(${-(input?.scrollTop ?? 0)}px)` }
     followScroll()
-    textarea?.addEventListener('scroll', followScroll, { passive: true })
+    input?.addEventListener('scroll', followScroll, { passive: true })
     const measure = () => row.style.setProperty('--agent-prefix-width', `${element.getBoundingClientRect().width}px`)
     measure()
     const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure)
     observer?.observe(element)
     return () => {
       observer?.disconnect()
-      textarea?.removeEventListener('scroll', followScroll)
+      input?.removeEventListener('scroll', followScroll)
       row.style.removeProperty('--agent-prefix-width')
     }
   }, [agentId, agents])

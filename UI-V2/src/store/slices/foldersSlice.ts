@@ -20,6 +20,8 @@ import { removeComposerDrafts } from '../../utils/composerDraftStorage'
 import { reportAppFailure, reportDeletionRejections, type DeletionRejection } from '../../utils/appFailure'
 
 let folderCounter = 10
+/** The newest Skills library listing; one it superseded resolves with it. */
+let latestMarkdownStoreRefresh: Promise<boolean> = Promise.resolve(true)
 
 function makeId(prefix: string, counter: number) {
   return `${prefix}-${counter}`
@@ -465,37 +467,43 @@ export function createFoldersSlice(set: ZustandSet, get: ZustandGet) {
 
     clearMarkdownStoreError: () => set({ markdownStoreError: '' }),
 
-    refreshMarkdownStore: async () => {
-      if (isCefContext()) {
-        const requestKey = 'listMarkdownStoreEntries'
-        const requestId = createRequestId(requestKey)
-        rememberPendingRequest(requestKey, requestId)
-        const response = await sendToCEF<{ directory?: string; entries?: MarkdownStoreEntry[] }>({
-          action: 'listMarkdownStoreEntries',
-          payload: { requestId },
-          requestId,
-        })
-        // Superseded is not a failure; the newer refresh owns loading and error state.
-        if (!isLatestPendingRequest(requestKey, response.requestId)) return true
-        clearPendingRequest(requestKey, response.requestId)
-        if (!response.ok) {
-          set({
-            markdownStoreLoading: false,
-            markdownStoreError: response.error ?? 'Failed to load Skills.',
+    refreshMarkdownStore: () => {
+      const list = async (): Promise<boolean> => {
+        if (isCefContext()) {
+          const requestKey = 'listMarkdownStoreEntries'
+          const requestId = createRequestId(requestKey)
+          rememberPendingRequest(requestKey, requestId)
+          const response = await sendToCEF<{ directory?: string; entries?: MarkdownStoreEntry[] }>({
+            action: 'listMarkdownStoreEntries',
+            payload: { requestId },
+            requestId,
           })
-          return false
+          // Superseded is not a failure; the newer refresh owns loading and error state, and this one ends with it, so
+          // a caller that waited (a send resolving an inline skill) goes on with the library that refresh loaded.
+          if (!isLatestPendingRequest(requestKey, response.requestId)) return latestMarkdownStoreRefresh === refresh ? true : latestMarkdownStoreRefresh
+          clearPendingRequest(requestKey, response.requestId)
+          if (!response.ok) {
+            set({
+              markdownStoreLoading: false,
+              markdownStoreError: response.error ?? 'Failed to load Skills.',
+            })
+            return false
+          }
+          set({
+            markdownStoreDirectory: response.data?.directory ?? get().markdownStoreDirectory,
+            markdownStoreEntries: response.data?.entries ?? [],
+            markdownStoreLoading: false,
+            markdownStoreError: '',
+          })
+          return true
         }
-        set({
-          markdownStoreDirectory: response.data?.directory ?? get().markdownStoreDirectory,
-          markdownStoreEntries: response.data?.entries ?? [],
-          markdownStoreLoading: false,
-          markdownStoreError: '',
-        })
+
+        set({ markdownStoreLoading: false, markdownStoreError: '' })
         return true
       }
-
-      set({ markdownStoreLoading: false, markdownStoreError: '' })
-      return true
+      const refresh = list()
+      latestMarkdownStoreRefresh = refresh
+      return refresh
     },
 
     createMarkdownStoreEntry: async (draft: MarkdownStoreDraft) => {

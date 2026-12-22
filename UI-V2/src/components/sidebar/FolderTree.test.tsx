@@ -2453,8 +2453,10 @@ describe('FolderTree', () => {
       const pane = document.createElement('div')
       pane.className = 'uam-chat-pane'
       pane.dataset.focused = 'true'
-      const composer = document.createElement('textarea')
-      composer.className = 'uam-composer-textarea'
+      const composer = document.createElement('div')
+      composer.className = 'uam-composer-input'
+      composer.setAttribute('contenteditable', 'true')
+      composer.tabIndex = 0
       pane.appendChild(composer)
       document.body.appendChild(pane)
       onTestFinished(() => pane.remove())

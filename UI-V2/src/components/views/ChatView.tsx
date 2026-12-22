@@ -63,9 +63,10 @@ import { ContextChip } from '../chat/ContextChip'
 import { ComposerReferenceChips, useComposerReferences } from '../chat/ComposerContextReferences'
 import { draftFileMentions } from '../../utils/fileContextReferences'
 import { createComposerDraftStore, useComposerDraftSelector, type ComposerDraftSnapshot } from '../chat/composerDraftStore'
-import { ComposerDraftTextarea, type ComposerDraftTextareaHandlers } from '../chat/ComposerDraftTextarea'
+import { ComposerRichInput, composerInputEditable, setComposerInputSelection, type ComposerInputHandlers } from '../chat/ComposerRichInput'
 import { mentionActionToken, replaceSlashAction, slashActionToken } from '../../utils/slashActionToken'
 import { compactCommandInstructions } from '../../utils/compactCommand'
+import { findSkillTokens, promptSkillEntries, retainedSkillFiles, sameSkillPath, skillCommandName, slashName } from '../../utils/skillTokens'
 import { acknowledgeChatComposerDraft, readChatComposerDraft, subscribeComposerDraftAcknowledgements, withoutAcknowledgedComposerDraft, writeChatComposerDraft } from '../../utils/composerDraftStorage'
 import { getTopmostModal } from '../../utils/modalFocus'
 
@@ -88,6 +89,8 @@ type SlashCommand = {
   hint: string
   icon: ReactNode
   run: () => void
+  /** Picking from a typed `/` token writes this into the draft in its place (a skill's inline token). */
+  insertText?: string
   groupEntries?: SlashCommand[]
   /** Listed with its reason but not selectable. */
   disabled?: boolean
@@ -122,12 +125,17 @@ const EMPTY_GOALS: Goal[] = []
 const RENDERED_MESSAGE_BATCH_SIZE = 100
 const IDLE_PALETTE_DRAFT: ComposerDraftSnapshot = { text: '', selection: { start: 0, end: 0 } }
 const draftHasTextSelector = (draft: ComposerDraftSnapshot) => draft.text.trim().length > 0
-/** The draft while a command, `/` token or `@` token can change what ChatView shows; otherwise null, so plain typing skips ChatView. */
+/** The draft while the caret is on a `/` or `@` token, which is when a palette can show; otherwise null, so plain typing skips ChatView. */
 function paletteDraftSelector(draft: ComposerDraftSnapshot): ComposerDraftSnapshot | null {
   const { text, selection } = draft
-  return text.trimStart().startsWith('/') || slashActionToken(text, selection.start, selection.end) || mentionActionToken(text, selection.start, selection.end)
-    ? draft : null
+  return slashActionToken(text, selection.start, selection.end) || mentionActionToken(text, selection.start, selection.end) ? draft : null
 }
+/** The local command the whole draft is, so Send can name it. A string, so typing a message after a leading `/skill` changes nothing here. */
+function draftCommandSelector(draft: ComposerDraftSnapshot): string {
+  const text = draft.text.trim()
+  return compactCommandInstructions(text) !== null ? '/compact' : /^\/side(-return|-dismiss)?$/.test(text) ? text : ''
+}
+const draftHasSlashSelector = (draft: ComposerDraftSnapshot) => draft.text.includes('/')
 const SCROLL_NEAR_BOTTOM_THRESHOLD = 100
 
 export { buildVisibleWorkSections, reviewAssistantLabel }
@@ -151,7 +159,7 @@ export function buildUamAgentCycle(agents: UamAgentSummary[], favoriteIds: strin
 
 export function matchesUamAgentCycleShortcut(
   shortcut: UamAgentCycleShortcut,
-  event: Pick<KeyboardEvent<HTMLTextAreaElement>, 'key' | 'shiftKey' | 'ctrlKey' | 'altKey' | 'metaKey'>,
+  event: Pick<KeyboardEvent<HTMLElement>, 'key' | 'shiftKey' | 'ctrlKey' | 'altKey' | 'metaKey'>,
 ) {
   if (shortcut === 'disabled' || event.key !== 'Tab' || !event.shiftKey) return false
   return event.ctrlKey === (shortcut === 'control+shift+tab') &&
@@ -228,13 +236,6 @@ function joinedDictationText(base: string, finalText: string, interimText: strin
   return [base.trimEnd(), finalText.trim(), interimText.trim()].filter(Boolean).join(' ')
 }
 
-function slashName(value: string, fallback = 'skill') {
-  return value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || fallback
-}
-
-function skillCommandName(entry: { commandName?: string; title: string }) {
-  return entry.commandName || slashName(entry.title)
-}
 
 function fileUriToPath(uri: string): string {
   if (!uri.startsWith('file://')) return uri
@@ -476,8 +477,10 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const setDraft = draftStore.setText
   const setComposerSelection = draftStore.setSelection
   const draftHasText = useComposerDraftSelector(draftStore, draftHasTextSelector)
-  // The palettes and command label read the draft only while it is a command or holds a `/` or `@` token.
+  // The palettes read the draft only while the caret is on a `/` or `@` token; the Send label reads only which local command it is.
   const paletteDraft = useComposerDraftSelector(draftStore, paletteDraftSelector) ?? IDLE_PALETTE_DRAFT
+  const draftCommand = useComposerDraftSelector(draftStore, draftCommandSelector)
+  const draftHasSlash = useComposerDraftSelector(draftStore, draftHasSlashSelector)
   const [submitting, setSubmitting] = useState(false)
   const [referenceCaptureLoading, setReferenceCaptureLoading] = useState(false)
   // The @ word the list was closed for (position and text); editing the word reopens the list.
@@ -517,6 +520,8 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const [dismissedAcpErrorKey, setDismissedAcpErrorKey] = useState('')
   const [editingMessageIndex, setEditingMessageIndex] = useState<number | null>(null)
   const [editingMessageText, setEditingMessageText] = useState('')
+  // The text as it was when editing began: a skill it wrote inline is kept only while its token stays.
+  const [editingOriginalText, setEditingOriginalText] = useState('')
   const [editingMessageAttachments, setEditingMessageAttachments] = useState<Attachment[]>([])
   const [editingMessageSource, setEditingMessageSource] = useState<{ kind: 'branch'; hadMarkdownStoreAttachments?: boolean; recovered?: { message: Message; owner: Session; witness: MessageBranchWitness } } | { kind: 'unsent'; message: Message; owner: Session }>({ kind: 'branch' })
   const unsentEditInFlightRef = useRef<number | null>(null)
@@ -899,11 +904,17 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     const binding = state.acpBindingBySessionId[chatId]
     const owner = state.sessions.find((candidate) => candidate.id === chatId)
     const scope = owner ? outgoingScope(chatId, owner.createdAt) : ''
+    // The same resolution the store's send makes: skills named in the authored text, never in the quoted context after it.
+    const skillFiles = () => {
+      const current = useAppStore.getState()
+      return promptSkillEntries(submittedText, current.markdownStoreEntries, current.markdownStoreAttachedBySessionId[chatId]).map((entry) => entry.filePath)
+    }
+    const skillFilesAtCapture = skillFiles()
     const attempt: OutgoingAttempt | null = binding?.processing || !owner ? null : {
       key: nextOutgoingKey(), text: submittedText.trim(),
       nativeIndex: Math.max((state.historyStartIndexBySessionId[chatId] ?? 0) + (state.messages[chatId]?.length ?? 0),
         state.sessions.find((candidate) => candidate.id === chatId)?.messageCount ?? 0),
-      attachments: messageAttachments({ markdownStoreFiles: (state.markdownStoreAttachedBySessionId[chatId] ?? []).map((entry) => entry.filePath), attachments: attachments ?? [] }),
+      attachments: messageAttachments({ markdownStoreFiles: skillFilesAtCapture, attachments: attachments ?? [] }),
       receiptIds: new Set([...(binding?.pendingDirectPrompts ?? []), ...(binding?.unsentDirectPrompts ?? []), ...(binding?.queuedPrompts ?? [])].flatMap((prompt) => prompt.id ? [prompt.id] : [])),
       nativeInputIdsAtCapture: new Set([
         ...(state.messages[chatId] ?? []), ...(binding?.pendingDirectPrompts ?? []), ...(binding?.unsentDirectPrompts ?? []), ...(binding?.queuedPrompts ?? []),
@@ -917,7 +928,10 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
           identity.createdAtMs !== owner?.createdAt.getTime() || !identity.requestId || identity.requestId.length > 128) return
       startedRequestId = identity.requestId
       // Existing presentation record only; the store calls this before IPC, never from its ACK callback.
-      updateOutgoingAttempts(scope, new Map([[attempt.key, { actionCorrelationId: identity.requestId }]]))
+      // The send loads a skill library that was still empty first, so the row takes the skills it resolved with it.
+      const sentSkillFiles = skillFiles()
+      updateOutgoingAttempts(scope, new Map([[attempt.key, { actionCorrelationId: identity.requestId,
+        ...(sentSkillFiles.join('\n') === skillFilesAtCapture.join('\n') ? {} : { attachments: messageAttachments({ markdownStoreFiles: sentSkillFiles, attachments: attachments ?? [] }) }) }]]))
     }
     let recordedInputObserved = false
     onStarted.onInputRecorded = (identity) => {
@@ -1099,6 +1113,29 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const attachMarkdownStoreEntry = useAppStore((s) => s.attachMarkdownStoreEntry)
   const markdownStoreAttachments = useAppStore(useShallow((s) => s.markdownStoreAttachedBySessionId[session.id] ?? []))
   const detachMarkdownStoreEntry = useAppStore((s) => s.detachMarkdownStoreEntry)
+  // Skills draw as pills, and resolve at send, by matching their `/command` against the library. Load it once as soon as
+  // a sent message carries a skill or the draft or an edit holds a `/` (a restored or pasted draft never opens the `/` list).
+  const transcriptHasSkills = useMemo(() => messages.some((message) => message.attachments?.some((attachment) => attachment.type === 'markdown-store')), [messages])
+  const needsSkillLibrary = transcriptHasSkills || draftHasSlash || editingMessageText.includes('/')
+  const requestedSkillLibraryRef = useRef(false)
+  useEffect(() => {
+    if (!needsSkillLibrary || requestedSkillLibraryRef.current || useAppStore.getState().markdownStoreEntries.length > 0) return
+    requestedSkillLibraryRef.current = true
+    void refreshMarkdownStore()
+  }, [needsSkillLibrary, refreshMarkdownStore])
+  // The Skills window hands a skill over here; it joins the end of the draft as its inline token.
+  // One the library list does not hold yet stays a chip until it does, so it is never silently dropped.
+  useEffect(() => {
+    const known = markdownStoreAttachments.filter((entry) => markdownStoreEntries.some((candidate) => sameSkillPath(candidate.filePath, entry.filePath)))
+    if (known.length === 0) return
+    const { text } = draftStore.get()
+    const tokens = known.filter((entry) => findSkillTokens(text, [entry]).length === 0).map((entry) => `/${skillCommandName(entry)}`)
+    if (tokens.length > 0) {
+      const next = `${text}${text && !/\s$/.test(text) ? ' ' : ''}${tokens.join(' ')} `
+      draftStore.setText(next, { start: next.length, end: next.length })
+    }
+    for (const entry of known) detachMarkdownStoreEntry(session.id, entry.filePath)
+  }, [markdownStoreAttachments, markdownStoreEntries, draftStore, detachMarkdownStoreEntry, session.id])
   const goals = useAppStore((s) => s.goalsByChatId[session.id] ?? EMPTY_GOALS)
   const activeGoalId = useAppStore((s) => s.activeGoalIdByChatId[session.id] ?? null)
   const setGoalStore = useAppStore((s) => s.setGoal)
@@ -1120,7 +1157,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const [showScrollToBottom, setShowScrollToBottom] = useState(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const attachmentDialogOpenRef = useRef(false)
-  const composerTextareaRef = useRef<HTMLTextAreaElement>(null)
+  const composerInputRef = useRef<HTMLDivElement>(null)
   const modelMenuRef = useRef<HTMLDivElement>(null)
   const workspaceMenuRef = useRef<HTMLDivElement>(null)
   const dictationActiveRef = useRef(false)
@@ -1159,10 +1196,10 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     // Use only this ChatView's existing scoped ref; global focus cannot distinguish nested child panes.
     // Mounting a normal main chat (default true) does not gain autofocus.
     if (previous.owner === composerFocusOwner && !previous.visible && showComposer && currentSessionIdRef.current === session.id) {
-      const input = composerTextareaRef.current
-      if (input && !input.disabled && !input.readOnly) input.focus({ preventScroll: true })
+      const input = composerInputRef.current
+      if (input && composerInputEditable(input)) input.focus({ preventScroll: true })
     }
-    if (!showComposer && editingMessageIndex !== null) composerTextareaRef.current?.focus({ preventScroll: true })
+    if (!showComposer && editingMessageIndex !== null) composerInputRef.current?.focus({ preventScroll: true })
   }, [showComposer, editingMessageIndex, composerFocusOwner])
   const removedAttachmentIdsRef = useRef(new Set<string>())
 
@@ -1733,8 +1770,8 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     }, () => { attachmentDialogOpenRef.current = false; fileInputRef.current?.click() })
   }
 
-  const onComposerPaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
-    const files = Array.from(event.clipboardData.files)
+  const onComposerPaste = (event: ClipboardEvent<HTMLElement>) => {
+    const files = Array.from(event.clipboardData?.files ?? [])
     if (files.length === 0) return
     void stageFiles(files)
   }
@@ -1871,12 +1908,11 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   }
 
   // Local commands neither queue nor steer, so Send names what the command does instead of Queue or Steer (#750).
-  const commandDraft = paletteDraft.text.trim()
   const commandSendLabel = editingMessageIndex !== null ? undefined
-    : compactCommandInstructions(commandDraft) !== null ? 'Compact context'
-    : !session.temporaryParentChatId && commandDraft === '/side' ? 'Open side chat'
-    : session.temporaryParentChatId && commandDraft === '/side-return' ? 'Return to parent chat'
-    : session.temporaryParentChatId && commandDraft === '/side-dismiss' ? 'Dismiss side chat'
+    : draftCommand === '/compact' ? 'Compact context'
+    : !session.temporaryParentChatId && draftCommand === '/side' ? 'Open side chat'
+    : session.temporaryParentChatId && draftCommand === '/side-return' ? 'Return to parent chat'
+    : session.temporaryParentChatId && draftCommand === '/side-dismiss' ? 'Dismiss side chat'
     : undefined
   const submit = async (event?: FormEvent, promptOverride?: string, steerOverride?: boolean) => {
     event?.preventDefault()
@@ -1889,7 +1925,8 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
         if (editingMessageSource.kind === 'unsent') await saveEditedUnsentMessage()
         else {
           const nativeIds = editingMessageAttachments.filter((attachment) => attachment.type !== 'markdown-store').map((attachment) => attachment.id)
-          const skillFiles = editingMessageAttachments.filter((attachment) => attachment.type === 'markdown-store').map((attachment) => attachment.id)
+          const skillFiles = retainedSkillFiles(editingMessageAttachments.filter((attachment) => attachment.type === 'markdown-store'),
+            useAppStore.getState().markdownStoreEntries, editingOriginalText, editingMessageText)
           await createMessageBranch(editingMessageIndex, editingMessageText, nativeIds,
             editingMessageSource.hadMarkdownStoreAttachments || skillFiles.length > 0 ? skillFiles : undefined, editingMessageSource.recovered?.witness)
         }
@@ -2102,7 +2139,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   useEffect(() => {
     if (questionInComposer) { questionWasInComposer.current = true; return }
     // Answering removes the focused question; give focus back to the restored composer.
-    if (questionWasInComposer.current && (!document.activeElement || document.activeElement === document.body)) composerTextareaRef.current?.focus({ preventScroll: true })
+    if (questionWasInComposer.current && (!document.activeElement || document.activeElement === document.body)) composerInputRef.current?.focus({ preventScroll: true })
   }, [questionInComposer])
   const isGitWorktree = session.workspaceIsolationKind === 'gitWorktree'
   // Agent or workspace work in progress; branch switching waits for it, independent of remote computer use.
@@ -2342,6 +2379,13 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     })
   }, [staleUnsentEditor, branchingMessageIndex, canRebindUnsentEdit, canBranchRefreshedEdit, editNoticeId])
   useEffect(() => () => { editRecoveryAction.current = null; resolveAppNotice(editNoticeId) }, [editNoticeId])
+  // An edit can keep only the skills the message already carried, so only those draw as pills while editing.
+  const editingSkillEntries = useMemo(() => markdownStoreEntries.filter((entry) => editingMessageAttachments.some((attachment) =>
+    attachment.type === 'markdown-store' && sameSkillPath(entry.filePath, attachment.path ?? attachment.id))), [markdownStoreEntries, editingMessageAttachments])
+  // Skills the original text wrote inline leave with their token, so the edit row shows no chip for them.
+  const inlineEditingSkillIds = useMemo(() => new Set(editingMessageAttachments.filter((attachment) => attachment.type === 'markdown-store' &&
+    retainedSkillFiles([attachment], markdownStoreEntries, editingOriginalText, '').length === 0).map((attachment) => attachment.id)),
+  [editingMessageAttachments, markdownStoreEntries, editingOriginalText])
   const canSaveEdit = !staleUnsentEditor && branchingMessageIndex === null && canChangeProvider && (editingMessageText.trim().length > 0 || editingMessageAttachments.length > 0)
   const unsentActionsDisabled = session.importedReadOnly || !canManageUnsent || branchingMessageIndex !== null || editingMessageIndex !== null
   const unsentReceiptDeleteDisabled = session.importedReadOnly || !canDeleteUnsentReceipt || branchingMessageIndex !== null || editingMessageIndex !== null
@@ -2450,7 +2494,10 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     setBranchingMessageIndex(editingMessageIndex)
     setMessageBranchError('')
     try {
-      const result = await editUnsentMessage(session.id, editingMessageIndex, editingMessageSource.message, editingMessageText, editingMessageAttachments)
+      const keptSkills = new Set(retainedSkillFiles(editingMessageAttachments.filter((attachment) => attachment.type === 'markdown-store'),
+        useAppStore.getState().markdownStoreEntries, editingOriginalText, editingMessageText))
+      const result = await editUnsentMessage(session.id, editingMessageIndex, editingMessageSource.message, editingMessageText,
+        editingMessageAttachments.filter((attachment) => attachment.type !== 'markdown-store' || keptSkills.has(attachment.id)))
       if (!ownsFeedback()) return
       if (!result.ok) {
         setMessageBranchError(result.error || 'Could not save the unsent message. Your edit is kept.')
@@ -2467,7 +2514,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
       if (ownsFeedback()) {
         setBranchingMessageIndex(null)
         window.requestAnimationFrame(() => {
-          if (ownsFeedback()) composerTextareaRef.current?.focus()
+          if (ownsFeedback()) composerInputRef.current?.focus()
         })
       }
     }
@@ -2516,11 +2563,12 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     setBranchingMessageIndex(null)
     setEditingMessageIndex(messageIndex)
     setEditingMessageText(content)
+    setEditingOriginalText(content)
     const message = useAppStore.getState().messages[session.id]?.[messageIndex - historyStartIndex]
     setEditingMessageSource({ kind: 'branch', hadMarkdownStoreAttachments: Boolean(message?.attachments?.some((attachment) => attachment.type === 'markdown-store')) })
     setEditingMessageAttachments([...(message?.attachments ?? [])])
     setMessageBranchError('')
-    composerTextareaRef.current?.focus()
+    composerInputRef.current?.focus()
   }, [session.id, historyStartIndex])
   const beginEditingUnsentMessage = useCallback((messageIndex: number, content: string) => {
     // Anchor the row/resources that produced this rendered action, never a newer same-ID store row.
@@ -2531,9 +2579,10 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     setEditingMessageIndex(messageIndex)
     setEditingMessageSource({ kind: 'unsent', message, owner: session })
     setEditingMessageText(content)
+    setEditingOriginalText(content)
     setEditingMessageAttachments([...(message.attachments ?? [])])
     setMessageBranchError('')
-    composerTextareaRef.current?.focus()
+    composerInputRef.current?.focus()
   }, [historyStartIndex, messages, session.id])
   const removeEditingAttachment = useCallback((id: string, markdownStore: boolean) => {
     setEditingMessageAttachments((current) => current.filter((attachment) => attachment.id !== id || (attachment.type === 'markdown-store') !== markdownStore))
@@ -2622,7 +2671,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     setDictationState('idle')
     setDictationError('')
     if (wasActive) void sendToCEF({ action: 'stopDictation', payload: { dictationId: dictationIdRef.current } })
-    window.setTimeout(() => { if (showComposerRef.current) composerTextareaRef.current?.focus() }, 0)
+    window.setTimeout(() => { if (showComposerRef.current) composerInputRef.current?.focus() }, 0)
   }
 
   // Large attachments are copied from disk in chunks; the native side reports how far each copy has got.
@@ -3027,6 +3076,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
         label: `/${label}`,
         hint: `${entry.title}${entry.sourceProvider ? ` · ${entry.sourceProvider}` : ''}`,
         icon: <FileText size={15} />,
+        insertText: `/${skillCommandName(entry)}`,
         run: () => attachMarkdownStoreEntry(session.id, entry),
       })
       const groupName = (entry: typeof favorites[number]) => entry.group?.split('/').map((part) => part.trim()).filter(Boolean).join('/') || ''
@@ -3086,6 +3136,8 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
         ...groupedSkills(favorites),
       ]
       const usedLabels = new Set(commands.map((command) => command.label.toLowerCase()))
+      // Any library skill's `/command` resolves to that skill at send, so a same-named provider command could never run.
+      for (const entry of markdownStoreEntries) usedLabels.add(`/${skillCommandName(entry)}`)
       for (const command of providerAcp?.availableCommands ?? []) {
         const label = `/${command.name}`
         if (label.toLowerCase() === '/compact' || usedLabels.has(label.toLowerCase())) continue
@@ -3119,7 +3171,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     setDraft((current) => current.slice(token.start, token.end) === draft.slice(token.start, token.end)
       ? `${current.slice(0, token.start)}${current.slice(token.end).replace(/^ /, '')}` : current)
     setComposerSelection({ start: token.start, end: token.start })
-    requestAnimationFrame(() => composerTextareaRef.current?.setSelectionRange(token.start, token.start))
+    requestAnimationFrame(() => { if (composerInputRef.current) setComposerInputSelection(composerInputRef.current, token.start) })
   }
   const mentionMatches: SlashCommand[] = mentionQuery === undefined || !activeMentionToken ? [] : [
     ...(['branch', 'worktree'] as const).filter((kind) => kind.startsWith(mentionQuery.toLowerCase())).map((kind) => {
@@ -3220,6 +3272,15 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
       setSlashGroupIndex(0)
       return
     }
+    if (activeSlashToken && command.insertText && !slashSubPalette) {
+      // A skill stays in the sentence as its `/command` token; send resolves it, and the composer draws it as a pill.
+      const replacement = `${command.insertText} `
+      setDraft(replaceSlashAction(draft, activeSlashToken, replacement))
+      setComposerSelection({ start: activeSlashToken.commandStart + replacement.length, end: activeSlashToken.commandStart + replacement.length })
+      setSlashIndex(0)
+      setSlashGroup('')
+      return
+    }
     if (activeSlashToken) {
       const opensSubPalette = !slashSubPalette && ['permission', 'memory', 'reasoning', 'speed', 'variants'].includes(command.id)
       const insertsProviderCommand = !slashSubPalette && command.id.startsWith('acp:')
@@ -3257,7 +3318,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     ? [slashListboxId, ...activeSlashGroups.map((_, index) => `${slashListboxId}-group-${index}`)].join(' ')
     : undefined
 
-  const onComposerKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+  const onComposerKeyDown = (event: KeyboardEvent<HTMLElement>) => {
     if (!showComposerRef.current && editingMessageIndex === null) return
     if (editingMessageIndex !== null) {
       if (event.key === 'Escape') { event.preventDefault(); cancelEditingMessage() }
@@ -3724,27 +3785,25 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   }, [messageMotionAnchor, transcriptRows])
 
   // The memoized input calls these through a ref, so stream renders keep its props equal and skip it.
-  const composerTextareaHandlers: ComposerDraftTextareaHandlers = {
-    onChange: (event) => {
-      if (editingMessageIndex !== null) { setEditingMessageText(event.target.value); return }
-      setDraft(event.target.value, { start: event.target.selectionStart, end: event.target.selectionEnd })
+  const composerInputHandlers: ComposerInputHandlers = {
+    onChange: (value, selection) => {
+      if (editingMessageIndex !== null) { setEditingMessageText(value); return }
+      setDraft(value, selection)
       // Plain typing only reaches ChatView when one of these is open.
       if (slashGroup) setSlashGroup('')
       if (permissionMenuOpen) setPermissionMenuOpen(false)
     },
-    onSelect: (event) => {
+    onSelect: (selection) => {
       const text = draftStore.get().text
-      if (text.includes('/') || text.includes('@')) {
-        setComposerSelection({ start: event.currentTarget.selectionStart, end: event.currentTarget.selectionEnd })
-      }
+      if (text.includes('/') || text.includes('@')) setComposerSelection(selection)
     },
     onKeyDown: onComposerKeyDown,
     // Leaving the input closes the @ list for this word instead of leaving it drawn over the chips.
     onBlur: () => { if (activeMentionToken) setDismissedMention(`${activeMentionToken.start}:${activeMentionToken.query}`) },
     onPaste: (event) => { if (editingMessageIndex === null) onComposerPaste(event) },
   }
-  const composerTextareaHandlersRef = useRef(composerTextareaHandlers)
-  composerTextareaHandlersRef.current = composerTextareaHandlers
+  const composerInputHandlersRef = useRef(composerInputHandlers)
+  composerInputHandlersRef.current = composerInputHandlers
 
   return (
     <FileInspectionProvider chatId={session.id}>
@@ -4385,6 +4444,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
             {editingMessageIndex === null && <ComposerReferenceChips key={`${session.id}:${session.createdAt.getTime()}`} references={composerReferences} />}
             {editingMessageIndex === null && (markdownStoreAttachments.length > 0 || composerAttachments.length > 0) && (
               <div className="flex flex-wrap gap-2 px-3 pt-3">
+                {/* Only a skill the library list has not loaded yet waits here; the rest are inline tokens in the draft. */}
                 {markdownStoreAttachments.map((entry) => (
                   <ContextChip
                     key={entry.filePath}
@@ -4419,11 +4479,11 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
             )}
             {slashOpen && (
                 <ViewportMenu
-                  anchorRef={composerTextareaRef}
+                  anchorRef={composerInputRef}
                   side="top"
                   id={slashListboxId}
                   className="overflow-hidden rounded-lg animate-fade-in"
-                  style={{ width: composerTextareaRef.current?.getBoundingClientRect().width ?? 320, border: '1px solid var(--border-bright)', background: 'var(--surface)', boxShadow: 'var(--elev-3)' }}
+                  style={{ width: composerInputRef.current?.getBoundingClientRect().width ?? 320, border: '1px solid var(--border-bright)', background: 'var(--surface)', boxShadow: 'var(--elev-3)' }}
                   role="listbox"
                   aria-label={permissionModeQuery !== undefined ? 'Permission modes' : codexOptionKind === 'reasoning' ? 'Reasoning options' : codexOptionKind === 'speed' ? 'Speed options' : OPENCODE_ENABLED && variantQuery !== undefined ? 'OpenCode variants' : mentionQuery !== undefined ? 'Context references' : 'Slash commands'}
                 >
@@ -4517,11 +4577,11 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                 onSelectUamAgent={(agentId) => void setSessionUamAgent(session.id, agentId)}
               />}
 
-            <ComposerDraftTextarea
+            <ComposerRichInput
               draftStore={draftStore}
               editingText={editingMessageIndex !== null ? editingMessageText : null}
-              textareaRef={composerTextareaRef}
-              handlersRef={composerTextareaHandlersRef}
+              inputRef={composerInputRef}
+              handlersRef={composerInputHandlersRef}
               ariaLabel={editingMessageIndex !== null ? "Edit message" : undefined}
               placeholder={`Message ${currentProviderName} · / for commands · @ for context`}
               disabled={dictationActive || session.importedReadOnly === true || branchingMessageIndex !== null}
@@ -4529,11 +4589,12 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
               ariaExpanded={slashOpen}
               ariaControls={controlledSlashMenuIds}
               ariaActiveDescendant={activeSlashOptionId}
+              skillEntries={editingMessageIndex !== null ? editingSkillEntries : markdownStoreEntries}
             />
             </div>
             {editingMessageIndex !== null && (
               <div className="flex flex-wrap items-center justify-end gap-2 px-3 pb-2">
-                {editingMessageAttachments.map((attachment) => (
+                {editingMessageAttachments.filter((attachment) => !inlineEditingSkillIds.has(attachment.id)).map((attachment) => (
                   <div key={`${attachment.type === 'markdown-store' ? 'skill' : 'native'}:${attachment.id}`} className="inline-flex items-center gap-1">
                     <AttachmentList attachments={[attachment]} chatId={session.id} nativeMessageIndex={messages[editingMessageIndex - historyStartIndex]?.nativeMessageIndex} />
                     <IconButton icon={<X size={14} />} label={`Remove ${attachment.name} from edited message`} disabled={branchingMessageIndex !== null} onClick={() => removeEditingAttachment(attachment.id, attachment.type === 'markdown-store')} />
@@ -4635,7 +4696,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
               onCancelTurn={cancelLiveTurn}
               onSendAlternate={() => {
                 void submit(undefined, undefined, !useAppStore.getState().steerActiveTurnOnSend)
-                composerTextareaRef.current?.focus({ preventScroll: true })
+                composerInputRef.current?.focus({ preventScroll: true })
               }}
               onAttachFile={pickAttachmentFiles}
               onOpenMarkdownStore={() => void openMarkdownStore()}
