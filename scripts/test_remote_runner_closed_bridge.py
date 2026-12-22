@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The native runner service must survive bridges that close first, keep its descriptors out of the processes it starts, and never hang on a socket nobody serves."""
+"""The native runner service must survive bridges that close first and requests it cannot answer, keep its descriptors out of the processes it starts, and never hang on a socket nobody serves."""
 import argparse
 import base64
 import json
@@ -76,6 +76,54 @@ def check_started_processes_hold_only_standard_streams(service, runner, path, wo
             request("process.remove", session)
 
 
+def check_bad_requests_keep_other_sessions(service, path, workspace):
+    """A request that cannot be read, handled or answered gets an error for that request; it costs neither its own connection nor another session's process."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as owner, owner.makefile("rb") as owner_replies, \
+            socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as other, other.makefile("rb") as other_replies:
+        def exchange(bridge, replies, **message):
+            body = json.dumps(message).encode()
+            bridge.sendall(struct.pack(">I", len(body)) + body)
+            header = replies.read(4)
+            assert len(header) == 4, f"The helper closed the connection on {message} (exit {service.poll()})."
+            return json.loads(replies.read(struct.unpack(">I", header)[0]))
+
+        def owned(kind, session="owner", **fields):
+            reply = exchange(owner, owner_replies, id=kind, type=kind, sessionId=session, controlToken="token", **fields)
+            assert reply.get("ok"), f"{kind} failed: {reply}"
+            return reply["result"]
+
+        def refused(code, **message):
+            reply = exchange(other, other_replies, **message)
+            assert not reply["ok"] and reply["error"]["code"] == code and reply["error"]["message"], f"{message}: {reply}"
+            assert reply["id"] == (message["id"] if isinstance(message["id"], str) else None), reply
+
+        owner.connect(path)
+        other.connect(path)
+        owned("process.start", cwd=workspace, argv=["/bin/cat"])
+
+        os.symlink("loop", os.path.join(workspace, "loop"))
+        with open(os.fsencode(workspace) + b"/caf\xe9.txt", "w") as file:
+            file.write("text")
+        os.symlink(b"caf\xe9.txt", os.path.join(workspace, "link.txt"))
+        refused("invalid_request", id="type-number", type=5)
+        refused("request_failed", id=5, type="service.shutdown")
+        refused("unsendable_response", id="linked-name", type="workspace.file.read", workspace=workspace, path="link.txt")
+        start = dict(id="start", type="process.start", sessionId="retry", controlToken="token", argv=["/bin/cat"])
+        refused("start_failed", cwd=os.path.join(workspace, "loop"), **start)  # A folder the system cannot open at all.
+        assert exchange(other, other_replies, cwd=workspace, **start)["ok"], "A failed start kept its session."
+        refused("request_failed", id="stop", type="process.stop", sessionId="retry", controlToken="token", graceful="yes")
+
+        # Both processes still run and are still read.
+        for session in ("owner", "retry"):
+            owned("process.write", session, dataBase64="YWxpdmUK")
+            deadline = time.monotonic() + 10
+            while base64.b64decode(owned("process.poll", session)["stdoutBase64"]) != b"alive\n":
+                assert time.monotonic() < deadline, f"The process of {session} was no longer read."
+                time.sleep(0.02)
+            owned("process.stop", session)
+            owned("process.remove", session)
+
+
 # Makes setenv fatal in a forked child that has not reached exec yet. Such a child of the multithreaded service can
 # wait forever on the environment lock another thread held at fork, piling up as `uam-runner start` processes (#871).
 FORKED_SETENV_SHIM = r"""
@@ -131,6 +179,72 @@ def check_children_reach_exec_safely(runner, directory):
             output += base64.b64decode(poll["stdoutBase64"])
             assert output == b"ran", f"The started process did not run with its environment (exit {poll.get('exitCode')})."
             request("process.remove")
+        assert subprocess.run([str(runner), "stop", "--socket", path], timeout=15).returncode == 0
+        service.wait(timeout=15)
+    finally:
+        if service.poll() is None:
+            service.kill()
+            service.wait()
+
+
+# Refuses new threads while the file named by UAM_NO_THREADS exists, as a host at its thread limit does.
+THREAD_LIMIT_SHIM = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <pthread.h>
+#include <stdlib.h>
+#include <unistd.h>
+int pthread_create(pthread_t* thread, const pthread_attr_t* attributes, void* (*run)(void*), void* argument)
+{
+    const char* limit = getenv("UAM_NO_THREADS");
+    if (limit && access(limit, F_OK) == 0) return EAGAIN;
+    return ((int (*)(pthread_t*, const pthread_attr_t*, void* (*)(void*), void*))dlsym(RTLD_NEXT, "pthread_create"))(thread, attributes, run, argument);
+}
+"""
+
+
+def check_thread_limit_keeps_sessions(runner, directory):
+    """At the host's thread limit a new bridge or process start fails by itself, and works again afterwards."""
+    compiler = shutil.which("cc")
+    if compiler is None:
+        print("SKIP: no C compiler for the thread-limit check")
+        return
+    source, shim, path, limit = directory / "threads.c", directory / "threads.so", str(directory / "t.sock"), directory / "limit"
+    source.write_text(THREAD_LIMIT_SHIM)
+    subprocess.run([compiler, "-shared", "-fPIC", "-o", str(shim), str(source), "-ldl", "-lpthread"], check=True)
+    service = subprocess.Popen([str(runner), "serve", "--socket", path], stdin=subprocess.DEVNULL,
+                               env={**os.environ, "LD_PRELOAD": str(shim), "UAM_NO_THREADS": str(limit)})
+    try:
+        deadline = time.monotonic() + 10
+        while not listening(path):
+            assert service.poll() is None and time.monotonic() < deadline, "Runner service did not start."
+            time.sleep(0.01)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as bridge, bridge.makefile("rb") as replies:
+            bridge.connect(path)
+
+            def request(kind, session="limited", **fields):
+                body = json.dumps({"id": kind, "type": kind, "sessionId": session, "controlToken": "token", **fields}).encode()
+                bridge.sendall(struct.pack(">I", len(body)) + body)
+                header = replies.read(4)
+                assert len(header) == 4, f"The helper died on {kind} (exit {service.poll()})."
+                return json.loads(replies.read(struct.unpack(">I", header)[0]))
+
+            start = dict(cwd=str(directory), argv=["/bin/cat"])
+            assert request("process.start", session="owner", cwd=str(directory), argv=["/bin/cat"])["ok"]
+            limit.touch()
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as refused:
+                refused.settimeout(10)
+                refused.connect(path)
+                assert refused.recv(1) == b"", "A bridge the helper could not serve was left open."
+            assert request("process.start", **start)["error"]["code"] == "request_failed"
+            limit.unlink()
+            assert listening(path) and request("process.start", **start)["ok"], "A start that failed half-way kept its session."
+            children = [entry for entry in pathlib.Path("/proc").iterdir() if entry.name.isdigit() and
+                        (entry / "stat").exists() and (entry / "stat").read_text().rsplit(")", 1)[1].split()[1] == str(service.pid)]
+            assert len(children) == 2, f"The program of the failed start still runs: {children}."
+            for session in ("owner", "limited"):
+                assert request("process.stop", session=session)["ok"] and request("process.remove", session=session)["ok"]
         assert subprocess.run([str(runner), "stop", "--socket", path], timeout=15).returncode == 0
         service.wait(timeout=15)
     finally:
@@ -200,15 +314,17 @@ def verify(runner):
                 check_sockets_close_on_exec(service.pid)
                 directory = pathlib.Path(temporary).resolve()
                 check_started_processes_hold_only_standard_streams(service, runner, path, str(directory))
+                check_bad_requests_keep_other_sessions(service, path, str(directory))
                 check_unserved_socket_cannot_hang(runner, directory)
                 check_children_reach_exec_safely(runner, directory)
+                check_thread_limit_keeps_sessions(runner, directory)
             assert subprocess.run([str(runner), "stop", "--socket", path], timeout=15).returncode == 0
             service.wait(timeout=15)
         finally:
             if service.poll() is None:
                 service.kill()
                 service.wait()
-    print("PASS: runner service survives closed bridges, keeps its descriptors and does not hang on an unserved socket")
+    print("PASS: runner service survives closed bridges and bad requests, keeps its descriptors and does not hang on an unserved socket")
 
 
 if __name__ == "__main__":

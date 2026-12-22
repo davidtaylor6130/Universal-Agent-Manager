@@ -1190,6 +1190,8 @@ namespace uam::remote
 				for (; !error && iterator != std::filesystem::directory_iterator{}; iterator.increment(error))
 				{
 					if (iterator->path().extension() != ".md") continue;
+					// The memory list leaves such a file out too: nothing can name it in an answer.
+					if (!uam::paths::ValidUtf8PathString(iterator->path().filename())) continue;
 					if (files.size() == 200) return ProcessError(request, "too_large", "Remote project memory contains more than 200 files.");
 					files.push_back(directory / iterator->path().filename()); // Keep the caller's spelling for references.
 				}
@@ -1390,7 +1392,7 @@ namespace uam::remote
 			return ProcessSuccess(request, {{"providerId", provider}, {"sessionId", session}, {"agentId", agent}, {"workspace", snapshot->workspace},
 			    {"snapshotId", token}, {"fingerprint", snapshot->fingerprint}, {"offset", offset}, {"totalBytes", snapshot->text.size()},
 			    {"data", base64::Encode(std::string_view(snapshot->text).substr(offset, count))},
-			    {"workspaceYaml", offset == 0 ? snapshot->workspace_yaml : std::string{}}});
+			    {"workspaceYaml", offset == 0 ? WithValidUtf8(snapshot->workspace_yaml) : nlohmann::json(std::string{})}});
 		}
 		if (type == "context.read")
 		{
@@ -1474,12 +1476,14 @@ namespace uam::remote
 				const std::filesystem::directory_entry& entry = *iterator;
 				std::error_code entry_error;
 				if (!entry.is_directory(entry_error) || entry_error) continue;
+				std::optional<std::string> name = uam::paths::ValidUtf8PathString(entry.path().filename());
+				if (!name) continue; // It could not be shown or opened again, and must not cost the listing.
 				if (directories.size() == kMaxListedDirectories)
 				{
 					truncated = true;
 					break;
 				}
-				directories.emplace_back(uam::paths::Utf8PathString(entry.path().filename()),
+				directories.emplace_back(std::move(*name),
 				                         uam::paths::Utf8PathString(entry.path().lexically_normal()));
 			}
 			if (error == std::errc::permission_denied)
@@ -2086,35 +2090,49 @@ namespace uam::remote
 				if (found != m_processes.end() && found->second == process)
 					m_processes.erase(found);
 			};
+			try
 			{
-				std::ofstream stdout_file(process->stdout_spool, std::ios::binary);
-				std::ofstream stderr_file(process->stderr_spool, std::ios::binary);
-				if (!stdout_file || !stderr_file)
+				{
+					std::ofstream stdout_file(process->stdout_spool, std::ios::binary);
+					std::ofstream stderr_file(process->stderr_spool, std::ios::binary);
+					if (!stdout_file || !stderr_file)
+					{
+						abandon_start();
+						return ProcessError(request, "spool_unavailable",
+						                    "The remote process output spool could not be created.");
+					}
+				}
+				// The marker is launch-only: the saved environment still compares equal to a repeated start request.
+				auto marked_environment = environment;
+				marked_environment.emplace_back(std::string(kRemoteSessionEnvironment), session_id);
+				// Agent and background work from the controller starts lowered here too; anything else keeps normal priority.
+				const uam::platform::ScopedChildProcessClass process_class(uam::platform::ParseChildProcessClass(
+				    request.contains("processClass") && request["processClass"].is_string() ? request["processClass"].get_ref<const std::string&>() : std::string_view()));
+				if (!ProcessService().StartStdioProcess(process->fields, working_directory,
+				                                                arguments, &error, marked_environment))
 				{
 					abandon_start();
-					return ProcessError(request, "spool_unavailable",
-					                    "The remote process output spool could not be created.");
+					return ProcessError(request, "start_failed",
+					                    error.empty() ? "The remote process could not start." : error);
 				}
+				// Restart the lease once running; a slow spawn must not consume it before the first renewal.
+				RenewLease(*process);
+				StartDrainer(*process);
+				process->ready.store(true, std::memory_order_release);
+				return ProcessSuccess(request, {{"sessionId", session_id}, {"running", true},
+				                                {"inputSequence", 0}});
 			}
-			// The marker is launch-only: the saved environment still compares equal to a repeated start request.
-			auto marked_environment = environment;
-			marked_environment.emplace_back(std::string(kRemoteSessionEnvironment), session_id);
-			// Agent and background work from the controller starts lowered here too; anything else keeps normal priority.
-			const uam::platform::ScopedChildProcessClass process_class(uam::platform::ParseChildProcessClass(
-			    request.contains("processClass") && request["processClass"].is_string() ? request["processClass"].get_ref<const std::string&>() : std::string_view()));
-			if (!ProcessService().StartStdioProcess(process->fields, working_directory,
-			                                                arguments, &error, marked_environment))
+			catch (...)
 			{
-				abandon_start();
-				return ProcessError(request, "start_failed",
-				                    error.empty() ? "The remote process could not start." : error);
+				// The program may already run, and a start that never finishes can be neither used nor stopped: retire it, which ends it and frees its session.
+				{
+					std::scoped_lock lock(m_stateMutex);
+					if (const auto found = m_processes.find(session_id); found != m_processes.end() && found->second == process)
+						m_retiringProcesses.insert(m_processes.extract(found));
+				}
+				SweepExpiredTransientProcesses();
+				throw;
 			}
-			// Restart the lease once running; a slow spawn must not consume it before the first renewal.
-			RenewLease(*process);
-			StartDrainer(*process);
-			process->ready.store(true, std::memory_order_release);
-			return ProcessSuccess(request, {{"sessionId", session_id}, {"running", true},
-			                                {"inputSequence", 0}});
 		}
 
 		if (!request.contains("sessionId") || !request["sessionId"].is_string() ||
@@ -2289,13 +2307,14 @@ namespace uam::remote
 
 		if (type == "process.stop")
 		{
+			const bool graceful = request.value("graceful", false); // Read first: a wrong type must not cost the process its drainer.
 			process.drainer.request_stop();
 			if (process.drainer.joinable()) process.drainer.join();
 			std::string outcome = "forced";
 			int exit_code = -1;
 			{
 				std::scoped_lock lock(process.mutex);
-				if (request.value("graceful", false))
+				if (graceful)
 				{
 					platform::ObservedProcessStopResult result;
 					if (process.exited.load(std::memory_order_acquire))

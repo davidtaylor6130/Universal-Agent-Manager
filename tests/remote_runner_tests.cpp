@@ -931,6 +931,95 @@ UAM_TEST(RemoteRunnerListsOnlyBoundedDirectChildDirectories)
 	UAM_ASSERT_EQ(file["error"].value("code", ""), std::string("not_directory"));
 }
 
+UAM_TEST(RemoteRunnerAnswersARequestItCannotHandleOrSendWithAnError)
+{
+	const nlohmann::json request = {{"id", "bad-answer"}, {"type", "directory.list"}};
+	const auto answer = [&request](const std::function<nlohmann::json()>& handle)
+	{
+		std::string body;
+		const nlohmann::json response = uam::remote::AnswerRunnerRequest(request, handle, body);
+		UAM_ASSERT(!body.empty() && body.size() <= uam::remote::kMaxRunnerFrameBytes);
+		UAM_ASSERT_EQ(nlohmann::json::parse(body), response); // What is sent is what the caller sees as sent.
+		UAM_ASSERT_EQ(response["id"], request["id"]);
+		return response;
+	};
+	const nlohmann::json good = {{"id", "bad-answer"}, {"ok", true}, {"result", {{"name", "caf\xC3\xA9"}}}};
+	UAM_ASSERT_EQ(answer([&good] { return good; }), good);
+
+	for (const nlohmann::json& refused : {
+	         answer([]() -> nlohmann::json { throw std::runtime_error("caf\xE9"); }),
+	         answer([]() -> nlohmann::json { throw 1; }),
+	         answer([]() -> nlohmann::json { return {{"id", "bad-answer"}, {"ok", true}, {"result", "caf\xE9"}}; }),
+	         answer([]() -> nlohmann::json { return {{"id", "bad-answer"}, {"ok", true}, {"result", std::string(uam::remote::kMaxRunnerFrameBytes, 'x')}}; })})
+	{
+		UAM_ASSERT(!refused.value("ok", true));
+		UAM_ASSERT(!refused["error"].value("message", "").empty());
+	}
+	// A refusal keeps its own code and reason: clients act on the code, and the reason names what to look at.
+	const nlohmann::json reason = answer([]() -> nlohmann::json
+	{ return {{"id", "bad-answer"}, {"ok", false}, {"error", {{"code", "start_failed"}, {"message", "Cannot open caf\xE9."}}}}; });
+	UAM_ASSERT_EQ(reason["error"].value("code", ""), std::string("start_failed"));
+	UAM_ASSERT_EQ(reason["error"].value("message", ""), std::string("Cannot open caf\xEF\xBF\xBD."));
+
+	std::ostringstream wire;
+	std::string error;
+	UAM_ASSERT(!uam::remote::WriteFrame(wire, {{"name", "caf\xE9"}}, &error));
+	UAM_ASSERT(wire.str().empty() && !error.empty());
+	UAM_ASSERT_EQ(uam::remote::RunnerRequestType({{"type", 5}}), std::string());
+	UAM_ASSERT_EQ(uam::remote::RunnerRequestType(request), std::string("directory.list"));
+}
+
+UAM_TEST(RemoteRunnerKeepsListingsWhenOneNameOrMemoryIsNotText)
+{
+	TempDir temp("uam-runner-unreadable-text");
+	uam::remote::RunnerState state;
+	const std::string workspace = uam::paths::Utf8PathString(fs::canonical(temp.root));
+	const auto request = [&](const char* type, const char* field)
+	{
+		std::string body;
+		const nlohmann::json message = {{"id", type}, {"type", type}, {field, workspace}};
+		return uam::remote::AnswerRunnerRequest(message, [&] { return uam::remote::HandleRunnerRequest(message, "test-version", &state); }, body);
+	};
+	const std::string category = uam::memory::SupportedCategories().front();
+	const fs::path memories = temp.root / ".UAM" / category;
+	fs::create_directories(memories);
+	const auto entry = [&category](const std::string& title, const std::string& memory)
+	{ return "# " + title + "\n\nCategory: " + category + "\n\n## Memory\n\n" + memory + "\n"; };
+	UAM_ASSERT(uam::io::WriteTextFile(memories / "readable.md", entry("Caf\xE9 order", "One caf\xE9 to go")));
+#if defined(_WIN32)
+	const fs::path unreadable(L"caf\xD800");
+#else
+	const fs::path unreadable("caf\xE9");
+#endif
+	UAM_ASSERT(!uam::paths::ValidUtf8PathString(unreadable));
+	std::error_code refused;
+	const bool created = fs::create_directory(temp.root / unreadable, refused);
+#if !defined(__APPLE__)
+	UAM_ASSERT(created); // Windows and Linux file systems accept a name that is not text; macOS refuses to create one.
+#endif
+	if (created)
+	{
+		fs::path unreadable_memory = memories / unreadable;
+		unreadable_memory += ".md";
+		std::ofstream(unreadable_memory, std::ios::binary) << entry("Unreadable name", "Hidden");
+		UAM_ASSERT(fs::exists(unreadable_memory));
+	}
+	fs::create_directory(temp.root / "alpha");
+
+	const nlohmann::json directories = request("directory.list", "path");
+	UAM_ASSERT(directories.value("ok", false));
+	std::vector<std::string> names;
+	for (const nlohmann::json& directory : directories["result"]["directories"]) names.push_back(directory.value("name", ""));
+	UAM_ASSERT_EQ(names, (std::vector<std::string>{".UAM", "alpha"}));
+
+	const nlohmann::json listed = request("memory.list", "workspace");
+	UAM_ASSERT(listed.value("ok", false));
+	UAM_ASSERT_EQ(listed["result"]["entries"].size(), std::size_t{1});
+	UAM_ASSERT_EQ(listed["result"]["entries"][0].value("id", ""), category + "/readable.md");
+	UAM_ASSERT_EQ(listed["result"]["entries"][0].value("title", ""), std::string("Caf\xEF\xBF\xBD order"));
+	UAM_ASSERT_EQ(listed["result"]["entries"][0].value("preview", ""), std::string("One caf\xEF\xBF\xBD to go"));
+}
+
 UAM_TEST(RemoteDirectoryAttachmentAcceptsOnlyTheRequestedHelperDirectory)
 {
 	TempDir temp("uam-runner-directory-attachment");

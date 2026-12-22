@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Exercise project-memory persistence on the actual native runner, including Linux."""
 import argparse
+import os
 import pathlib
 import subprocess
+import sys
 import tempfile
 
 from test_remote_runner_compatibility import Bridge
@@ -37,10 +39,28 @@ def verify(runner):
                 raise AssertionError("Memory deletion accepted a path outside its workspace")
             bridge.request("memory.delete", workspace=str(workspace), entryId=entry["id"])
             assert bridge.request("memory.list", workspace=str(workspace))["result"]["entries"] == []
+
+            # One stray byte in a saved memory, or in its file name, costs neither the list nor the helper.
+            category = other / ".UAM" / "Lessons" / "User_Lessons"
+            category.mkdir(parents=True)
+            text = b"# Caf\xe9 title\n\nCategory: Lessons/User_Lessons\nConfidence: high\n\n## Memory\n\n%s\n\n## Evidence\n\nFixture\n"
+            (category / "latin.md").write_bytes(text % b"Order a caf\xe9 now")
+            entries = bridge.request("memory.list", workspace=str(other))["result"]["entries"]
+            assert [(entry["id"], entry["title"], entry["preview"]) for entry in entries] == [
+                ("Lessons/User_Lessons/latin.md", "Caf\ufffd title", "Order a caf\ufffd now")], entries
+            (category / "latin.md").unlink()
+            (category / "plain.md").write_bytes(text.replace(b"\xe9", b"e") % b"Readable name")
+            if sys.platform == "linux":  # Only Linux file systems accept a name that is not text.
+                with open(os.fsencode(category) + b"/caf\xe9.md", "wb") as file:
+                    file.write(text.replace(b"\xe9", b"e") % b"Unreadable name")
+            entries = bridge.request("memory.list", workspace=str(other))["result"]["entries"]
+            assert [entry["preview"] for entry in entries] == ["Readable name"], entries
+            recall = bridge.request("context.memory", workspace=str(other), budget=4096, detailReferences=True)["result"]["text"]
+            assert "Readable name [details: " in recall and "Unreadable" not in recall, recall
         finally:
             bridge.close()
         assert bridge.process.returncode == 0
-    print("PASS: native runner memory persistence, recall, deletion, workspace isolation and path validation")
+    print("PASS: native runner memory persistence, recall, deletion, workspace isolation, unreadable text and path validation")
 
 
 if __name__ == "__main__":

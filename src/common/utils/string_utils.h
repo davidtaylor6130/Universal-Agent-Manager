@@ -116,6 +116,36 @@ namespace uam::strings
 		return value.substr(start, end - start);
 	}
 
+	/// Byte length of the strictly valid UTF-8 scalar at `text[at]`, or 0 for a stray/truncated/overlong/surrogate/out-of-range sequence.
+	inline std::size_t Utf8Scalar(std::string_view text, std::size_t at)
+	{
+		const auto byte = [&](std::size_t index) { return static_cast<unsigned char>(text[index]); };
+		const unsigned char lead = byte(at);
+		if (lead < 0x80)
+			return 1;
+		const std::size_t size = lead >= 0xC2 && lead <= 0xDF ? 2 : lead >= 0xE0 && lead <= 0xEF ? 3 : lead >= 0xF0 && lead <= 0xF4 ? 4 : 0;
+		if (size == 0 || at + size > text.size())
+			return 0;
+		for (std::size_t i = 1; i < size; ++i)
+			if ((byte(at + i) & 0xC0) != 0x80)
+				return 0;
+		const unsigned char second = byte(at + 1);
+		if ((lead == 0xE0 && second < 0xA0) || (lead == 0xED && second > 0x9F) || (lead == 0xF0 && second < 0x90) || (lead == 0xF4 && second > 0x8F))
+			return 0;
+		return size;
+	}
+
+	inline bool IsValidUtf8(std::string_view text)
+	{
+		while (!text.empty())
+		{
+			const std::size_t size = Utf8Scalar(text, 0);
+			if (size == 0) return false;
+			text.remove_prefix(size);
+		}
+		return true;
+	}
+
 	// Byte-bounded cuts that never split a UTF-8 sequence, so clipped text stays valid JSON.
 	inline std::string_view Utf8Prefix(std::string_view value, std::size_t max_bytes)
 	{
