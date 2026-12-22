@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <functional>
 #include <iterator>
+#include <map>
 #include <optional>
 #include <set>
 #include <system_error>
@@ -438,6 +439,46 @@ namespace uam::svn_history
 
 	namespace
 	{
+		/// The next line of `text`, without its line break; false at the end.
+		bool NextLine(std::string_view& text, std::string_view& line)
+		{
+			if (text.empty()) return false;
+			const std::size_t end = std::min(text.find('\n'), text.size());
+			line = text.substr(0, end);
+			text.remove_prefix(std::min(end + 1, text.size()));
+			if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+			return true;
+		}
+
+		/// Revision ranges by the repository path they were merged from.
+		using MergedRevisions = std::map<std::string, std::vector<std::pair<long long, long long>>>;
+
+		/// Reads a merge record's rows (`   Merged /trunk:r3-6,9`, whose verb follows svn's language) or an `svn:mergeinfo` value (`/trunk:3-6,9`).
+		MergedRevisions ReadMergedRevisions(std::string_view text)
+		{
+			MergedRevisions merged;
+			for (std::string_view line; NextLine(text, line);)
+			{
+				const std::size_t path = line.find('/');
+				const std::size_t colon = line.rfind(':');
+				if (path == std::string_view::npos || colon == std::string_view::npos || colon < path) continue;
+				std::string_view ranges = line.substr(colon + 1);
+				if (ranges.starts_with('r')) ranges.remove_prefix(1);
+				while (!ranges.empty())
+				{
+					const std::size_t comma = std::min(ranges.find(','), ranges.size());
+					std::string_view range = ranges.substr(0, comma);
+					ranges.remove_prefix(std::min(comma + 1, ranges.size()));
+					if (range.ends_with('*')) range.remove_suffix(1);
+					const std::size_t dash = std::min(range.find('-'), range.size());
+					long long first = 0, last = 0;
+					if (ParseRevision(range.substr(0, dash), first) && ParseRevision(dash == range.size() ? range : range.substr(dash + 1), last))
+						merged[std::string(line.substr(path, colon - path))].emplace_back(first, last);
+				}
+			}
+			return merged;
+		}
+
 		/// The root's property diff while a merge waits to be committed, naming the merged paths and revisions; empty when none
 		/// waits. svn marks changed properties `M`, or `C` when the merge left another root property in conflict.
 		std::string PendingMergeRecord(const VcsCommandRunner& svn, const std::vector<VcsChangedFile>& files)
@@ -1079,17 +1120,6 @@ namespace uam::svn_history
 			return true;
 		}
 
-		/// The next line of `text`, without its line break; false at the end.
-		bool NextLine(std::string_view& text, std::string_view& line)
-		{
-			if (text.empty()) return false;
-			const std::size_t end = std::min(text.find('\n'), text.size());
-			line = text.substr(0, end);
-			text.remove_prefix(std::min(end + 1, text.size()));
-			if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
-			return true;
-		}
-
 		/// Whether `line` is a notification row of `svn merge`: four status columns, a space and the path.
 		bool IsMergeRow(std::string_view line)
 		{
@@ -1147,14 +1177,16 @@ namespace uam::svn_history
 			return skipped;
 		}
 
-		/// Files on disk inside an unversioned folder, relative to the working copy. svn only lists such a folder as a whole, so it is
-		/// compared with svn's own empty scratch folder. Empty when this svn cannot say.
-		std::vector<std::string> UnversionedFiles(const VcsCommandRunner& svn, const std::string& folder)
+		/// What is on disk at `path`, as far down as `depth`: svn's comparison of it with its own empty scratch folder.
+		ProcessExecutionResult ListDisk(const VcsCommandRunner& svn, const std::string& path, const char* depth)
 		{
-			const ProcessExecutionResult listed = svn({"diff", "--summarize", "--xml", "--non-interactive", "--old", folder + "@", "--new", ".svn/tmp@"}, kReadTimeoutMs);
-			std::vector<std::string> files;
-			if (!Succeeded(listed)) return files;
-			const std::string_view xml = listed.output;
+			return svn({"diff", "--summarize", "--xml", "--non-interactive", "--depth", depth, "--old", path + "@", "--new", ".svn/tmp@"}, kReadTimeoutMs);
+		}
+
+		/// The paths in a `ListDisk` answer, relative to the working copy.
+		std::set<std::string> ListedPaths(std::string_view xml, const bool files_only)
+		{
+			std::set<std::string> paths;
 			for (std::size_t at = xml.find("<path"); at != std::string_view::npos; at = xml.find("<path", at + 1))
 			{
 				if (xml.substr(at).starts_with("<paths")) continue;
@@ -1162,9 +1194,9 @@ namespace uam::svn_history
 				const std::size_t close = tag_end == std::string_view::npos ? tag_end : xml.find("</path>", tag_end);
 				if (close == std::string_view::npos) break;
 				const std::string_view tag = xml.substr(at, tag_end - at);
-				if (Attribute(tag, "kind") == "file" && Attribute(tag, "item") == "deleted") files.push_back(ForwardSlashes(Unescape(xml.substr(tag_end + 1, close - tag_end - 1))));
+				if (Attribute(tag, "item") == "deleted" && (!files_only || Attribute(tag, "kind") == "file")) paths.insert(ForwardSlashes(Unescape(xml.substr(tag_end + 1, close - tag_end - 1))));
 			}
-			return files;
+			return paths;
 		}
 
 		/// Items svn does not track here: unversioned, ignored and external ones.
@@ -1210,8 +1242,9 @@ namespace uam::svn_history
 				else if (row.action.starts_with('A')) { incoming.insert(path); folders.insert(holder); }
 			}
 			for (const std::string& folder : folders)
-				for (const std::string& file : UnversionedFiles(svn, folder))
-					if (incoming.contains(file)) in_the_way.push_back(file);
+				if (const ProcessExecutionResult inside = ListDisk(svn, folder, "infinity"); Succeeded(inside))
+					for (const std::string& file : ListedPaths(inside.output, true))
+						if (incoming.contains(file)) in_the_way.push_back(file);
 			if (in_the_way.empty()) return true;
 			error = "SVN would leave " + NameSome(in_the_way) + " out of this merge, because something SVN does not track is already there. Move or rename it, then preview again.";
 			return false;
@@ -1236,21 +1269,65 @@ namespace uam::svn_history
 			return result.error.empty();
 		}
 
-		/// Whether something the revert would replace is on disk where an item was deleted, which `svn status` does not show; `absent` when
-		/// nothing is. A dry-run patch only checks that the file it is given exists.
-		bool OwnItemAtDeletedPath(const VcsCommandRunner& svn, const std::string& path, bool& absent, std::string& error)
+		/// Whether something is on disk where an item was deleted, which `svn status` does not show. svn has no properties to read there
+		/// (E155035), and lists nothing when nothing is.
+		bool Occupied(const VcsCommandRunner& svn, const std::string& path, std::string& error)
 		{
-			const ProcessExecutionResult probe = svn({"patch", "--dry-run", "--non-interactive", "--", path + "@", "."}, kReadTimeoutMs);
-			absent = false;
-			if (Succeeded(probe)) return true;
-			const std::string text = UpdateText(probe);
-			// E200009 is svn's answer for a path that does not exist or is a folder; anything else leaves it unknown.
-			if (text.find("E200009") == std::string::npos) { error = Failure(probe, "SVN could not check the files the merge deleted.", "patch"); return false; }
-			absent = text.find("is not a file") == std::string::npos;
-			if (absent) return false;
-			// A folder again at a deleted folder's path is only a parent; one at a deleted file's path would be replaced whole.
+			const ProcessExecutionResult disk = ListDisk(svn, path, "empty");
+			if (Succeeded(disk)) return !ListedPaths(disk.output, false).empty();
+			if (UpdateText(disk).find("E155035") != std::string::npos) return true;
+			error = Failure(disk, "SVN could not check what the merge deleted.", "diff");
+			return false;
+		}
+
+		/// Whether a folder is on disk again where a folder was deleted: only a parent, which a revert puts the deleted items back into.
+		bool FolderAgain(const VcsCommandRunner& svn, const std::string& path)
+		{
 			const ProcessExecutionResult kind = svn({"info", "--show-item", "kind", "--non-interactive", "--", path + "@"}, kReadTimeoutMs);
-			return !Succeeded(kind) || uam::strings::Trim(kind.output) != "dir";
+			// A dry-run patch accepts any file it is given and refuses a folder with E200009.
+			return Succeeded(kind) && uam::strings::Trim(kind.output) == "dir" &&
+			    UpdateText(svn({"patch", "--dry-run", "--non-interactive", "--", path + "@", "."}, kReadTimeoutMs)).find("E200009") != std::string::npos;
+		}
+
+		/// Equal for paths a disk that ignores case may take for the same file; letters outside ASCII are left out.
+		std::string FoldedPath(std::string path)
+		{
+			std::erase_if(path, [](const char letter) { return static_cast<unsigned char>(letter) >= 0x80; });
+			std::ranges::transform(path, path.begin(), [](const char letter) { return letter >= 'A' && letter <= 'Z' ? static_cast<char>(letter - 'A' + 'a') : letter; });
+			return path;
+		}
+
+		/// Which of the `deleted` paths have something of the person's on disk, which a revert would replace.
+		bool FindReplacements(const VcsCommandRunner& svn, const std::vector<std::string>& deleted, const std::set<std::string>& own, std::vector<std::string>& in_the_way, std::string& error)
+		{
+			const std::set<std::string> names(deleted.begin(), deleted.end());
+			std::set<std::string> folded;
+			for (const std::string& path : own) folded.insert(FoldedPath(path));
+			// Listing the folder once answers for everything deleted from it unless something is there.
+			std::map<std::string, bool> suspect;
+			std::set<std::string> unexplained;
+			std::string gone;
+			for (const std::string& path : deleted)
+			{
+				if (!gone.empty() && path.starts_with(gone + "/")) continue;
+				const std::string parent = ParentRelative(path);
+				const auto [folder, first] = suspect.try_emplace(parent, true);
+				if (first)
+				{
+					const ProcessExecutionResult disk = ListDisk(svn, parent.empty() ? "." : parent, "immediates");
+					folder->second = !Succeeded(disk) || std::ranges::any_of(ListedPaths(disk.output, false), [&](const std::string& item) { return names.contains(item); });
+					if (UpdateText(disk).find("E155035") != std::string::npos) unexplained.insert(parent);
+				}
+				const bool occupied = (folder->second || folded.contains(FoldedPath(path))) && Occupied(svn, path, error);
+				if (!error.empty()) return false;
+				if (!occupied) { gone = path; continue; }
+				unexplained.erase(parent);
+				if (!FolderAgain(svn, path)) in_the_way.push_back(path);
+			}
+			// svn found something there but not which, such as a link that leads nowhere.
+			for (const std::string& parent : unexplained)
+				if (!names.contains(parent)) in_the_way.push_back(parent.empty() ? "." : parent);
+			return true;
 		}
 
 		/// Makes the revert of an abort safe for what the person created since the merge, collected in `own`. svn deletes every copied
@@ -1270,8 +1347,10 @@ namespace uam::svn_history
 					return false;
 				}
 			}
-			// The merge's own copies came from the same path in a source its record names; any other copy is the person's.
+			// The merge's own copies came from the same path in a source its record names and were last changed in what it merged; any
+			// other copy is the person's, such as a file the branch had deleted and they brought back.
 			const std::string root = ReadWorkingCopy(svn).root;
+			const MergedRevisions merged = ReadMergedRevisions(record);
 			std::set<std::string> merged_folders, own_copies;
 			for (std::size_t first = 0; first < copied.size(); first += kConflictTargetsPerInfo)
 			{
@@ -1287,26 +1366,51 @@ namespace uam::svn_history
 					const std::string url = ElementText(entry, "copy-from-url");
 					const std::string from = url.starts_with(root) ? PercentDecode(std::string_view(url).substr(root.size())) : std::string();
 					const std::string source = from.ends_with("/" + path) ? from.substr(0, from.size() - path.size() - 1) : std::string();
-					if (from.ends_with("/" + path) && record.find(" " + (source.empty() ? "/" : source) + ":r") != std::string::npos) merged_folders.insert(path);
+					const std::size_t commit = entry.find("<commit");
+					long long changed = 0;
+					const bool in_merge = commit != std::string_view::npos && ParseRevision(Attribute(entry.substr(commit, entry.find('>', commit) - commit), "revision"), changed) &&
+					    std::ranges::any_of(merged, [&](const auto& ranges) { return std::ranges::any_of(ranges.second, [&](const auto& range) { return range.first <= changed && changed <= range.second; }); });
+					if (from.ends_with("/" + path) && merged.contains(source.empty() ? "/" : source) && in_merge) merged_folders.insert(path);
 					else if (!path.empty()) { own.insert(path); own_copies.insert(path); }
 				}
 			}
-			std::string gone;
+			std::vector<std::string> deleted, replaced;
 			for (const VcsChangedFile& file : files)
 			{
 				const std::string path = ForwardSlashes(file.path);
 				const char code = file.status.front();
+				if (code == 'R' && merged_folders.contains(path)) { replaced.push_back(path); continue; }
 				// Inside a folder the merge added or the person made nothing versioned is put back, so what is there stays.
 				if ((code != 'D' && code != 'R' && code != '~') || !FolderHolding(merged_folders, path).empty() || !FolderHolding(own, path).empty()) continue;
-				bool absent = false;
-				if (code == '~' || (code == 'R' && !merged_folders.contains(path))) in_the_way.push_back(path);
-				else if (code == 'D' && (gone.empty() || !path.starts_with(gone + "/")))
+				if (code == 'D') deleted.push_back(path);
+				else in_the_way.push_back(path);
+			}
+			// Only a verbose status names what a folder that the merge replaced held before: those items come back too.
+			const std::set<std::string> replaced_folders(replaced.begin(), replaced.end());
+			std::set<std::string> folders_before;
+			for (std::size_t first = 0; first < replaced.size(); first += kConflictTargetsPerInfo)
+			{
+				std::vector<std::string> args = {"status", "--verbose", "--xml", "--non-interactive", "--"};
+				for (std::size_t index = first; index < std::min(replaced.size(), first + kConflictTargetsPerInfo); ++index) args.push_back(replaced[index] + "@");
+				const ProcessExecutionResult inside = svn(args, kReadTimeoutMs);
+				if (!Succeeded(inside)) { error = Failure(inside, "SVN could not read what the merge replaced.", "status"); return false; }
+				for (std::size_t at = inside.output.find("<entry"), end = 0; at != std::string::npos; at = inside.output.find("<entry", end))
 				{
-					if (OwnItemAtDeletedPath(svn, file.path, absent, error)) in_the_way.push_back(path);
-					else if (!error.empty()) return false;
-					else if (absent) gone = path;
+					end = std::min(inside.output.find("</entry>", at), inside.output.size());
+					const std::string_view entry = std::string_view(inside.output).substr(at, end - at);
+					const std::size_t state = entry.find("<wc-status");
+					if (state == std::string_view::npos || Attribute(entry.substr(state, entry.find('>', state) - state), "item") != "deleted") continue;
+					deleted.push_back(ForwardSlashes(Attribute(entry.substr(0, entry.find('>')), "path")));
+					folders_before.insert(FolderHolding(replaced_folders, deleted.back()));
 				}
 			}
+			// What the person put in such a folder goes with it when a file comes back in its place. Where a folder comes back, an
+			// unversioned item stays, but one they added with svn may have the name of an item that comes back.
+			const std::set<std::string> untracked = UntrackedItems(files);
+			for (const std::string& path : own)
+				if (const std::string folder = FolderHolding(replaced_folders, path); !folder.empty() && FolderHolding(own, path).empty() && !(folders_before.contains(folder) && untracked.contains(path)))
+					in_the_way.push_back(path);
+			if (!FindReplacements(svn, deleted, own, in_the_way, error)) return false;
 			if (!in_the_way.empty())
 			{
 				error = "Aborting would replace what you put at " + NameSome(in_the_way) + " since the merge. Move it out of this working copy, then abort the merge.";

@@ -22,7 +22,7 @@ After a clean merge the panel lists the merged changes, including the property c
 | Preview | `svn merge --dry-run --non-interactive --accept postpone -- ^/<source>@<rev> .` |
 | Merge | `svn merge --non-interactive --accept postpone -- ^/<source>@<rev> .` |
 | Conflicts | `svn status --xml` for conflicted items; resolving is the existing `svn resolve --accept …` action |
-| Abort | `svn revert --depth infinity .`, which also removes the files the merge added. Files the person copied with svn since the merge are first taken out of version control with `svn delete --keep-local`, because a revert would delete them |
+| Abort | `svn revert --depth infinity .`, which also removes the files the merge added. Files the person copied with svn since the merge are first taken out of version control with `svn delete --keep-local`, because a revert would delete them. Items the merge deleted or replaced are first compared with what is on disk (`svn diff --summarize --old <folder>`), because `svn status` does not show a file the person put in their place; if there is one, nothing is reverted |
 
 Both cases use the automatic merge of SVN 1.8 and newer: `svn merge ^/<source>` with no revision range. SVN works out whether it is a sync or a reintegrate merge from merge tracking, so UAM never passes the deprecated `--reintegrate` or a hand-made range. `<rev>` is the repository revision read just before Preview, pinned so Preview and Merge merge the same revisions; when the source has moved since, Merge says so and asks for a new Preview instead of merging something the person did not see. Sources are repository paths with SVN's own `^/` prefix, never URLs to another repository; a path the layout does not place under this repository is refused, as the composer's selector refuses it today. `--accept postpone` keeps svn from prompting; `--non-interactive` makes a prompt for credentials fail with the existing plain line about `svn info <url>`.
 
@@ -67,7 +67,7 @@ Real-svn cases against disposable `file://` repositories, skipped without `svn` 
 - `SvnMergeConflictPostponed`: the same line changed on both sides leaves a conflict that Resolve can settle; nothing was committed.
 - `SvnReintegrateMergeIntoTrunk`: a fully synced branch merges back into a trunk working copy; a branch that is still behind is refused.
 - `SvnMergeRefusesMixedRevisionsAndLocalChanges`, `SvnMergeAbortRestoresWorkingCopy` and `SvnMergeRefusesTagsAndSubfolders`.
-- `SvnMergeAbortKeepsFilesThePersonMade` and `SvnMergeAbortRefusesToReplaceFilesThePersonMade`: an abort never costs the person a file.
+- `SvnMergeAbortKeepsFilesThePersonMade`, `SvnMergeAbortKeepsAFileBroughtBackFromTheSource`, `SvnMergeAbortKeepsFilesInAFolderTheMergeReplaced` and `SvnMergeAbortRefusesToReplaceFilesThePersonMade`: an abort never costs the person a file. `SvnMergeAbortChecksManyDeletedFilesAtOnce`: that check does not run svn once per file.
 - `SvnMergeRefusesWhatSvnWouldLeaveOut`, `SvnMergeReportsWhatSvnLeftOutAfterAll` and `SvnMergeIsRefusedWhereAnExternalIsInItsWay`: nothing is recorded as merged that was left out unnoticed.
 - `SvnMergeNeedsItsOwnBranchUpToDate`, `SvnMergeWithAConflictOnTheRootFolderIsStillAMerge` and `SvnMergeDoesNotCountExternalsAsLocalChanges`.
 - A remote case through the fake-SSH runner fixture already used for SVN commits, plus Vitest cases for the source choice, Preview, the merge-commit form and the remote-commit card.
