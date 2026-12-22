@@ -48,6 +48,25 @@ describe('recorded chat edit scope', () => {
     expect(host.querySelector('[aria-label="Commit summary"]')).not.toBeNull()
     expect(document.querySelector('[aria-label="Changes in Recorded edit: old.ts"]')).toBeNull()
   })
+  it.each([
+    ['a patch with file headers', '--- a/q.sql\n+++ b/q.sql\n@@ -1,2 +1,3 @@\n--- old comment\n+++ counter\n+select 1\n keep', 2, 1],
+    ['a patch without hunks', '--- old comment\n+++ counter\n+select 1', 2, 1],
+  ])('counts changed lines that start with -- or ++ in %s', async (_name, patch, additions, deletions) => {
+    getReceipts.mockResolvedValue(response([{ ...receipt, patch }]))
+    await openRecorded()
+    expect(host.querySelector('.uam-rv-stat__add')?.textContent).toBe(`+${additions}`)
+    expect(host.querySelector('.uam-rv-stat__del')?.textContent).toBe(`-${deletions}`)
+    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Review recorded edit 1: old.ts"]')!.click())
+    const dialog = document.querySelector('[role="dialog"]')!
+    expect(dialog.textContent).toContain(`+${additions}`)
+    expect(dialog.textContent).toContain(`-${deletions}`)
+  })
+  it.each([['add', 4, 0], ['delete', 0, 4]])('counts every line of the text recorded for a file %s', async (type, additions, deletions) => {
+    getReceipts.mockResolvedValue(response([{ ...receipt, destinationPath: '', kind: { type }, patch: '---\ntitle: x\n---\n- item\n' }]))
+    await openRecorded()
+    expect(host.querySelector('.uam-rv-stat__add')?.textContent).toBe(`+${additions}`)
+    expect(host.querySelector('.uam-rv-stat__del')?.textContent).toBe(`-${deletions}`)
+  })
   it('shows honest empty and omitted receipt states', async () => {
     getReceipts.mockResolvedValue(response([], 3))
     await openRecorded()

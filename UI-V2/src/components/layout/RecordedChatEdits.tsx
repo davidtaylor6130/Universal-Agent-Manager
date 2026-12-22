@@ -7,9 +7,13 @@ import { RepositoryDiffDialog } from '../shared/RepositoryDiffDialog'
 import '../shared/review.css'
 import { CODEX_CLI_PROVIDER_ID } from '../../utils/providerMetadata'
 
+function receiptOperation(receipt: ChatFileChangeReceipt): string {
+  return typeof receipt.kind === 'string' ? receipt.kind : receipt.kind.type
+}
+
 function receiptStatus(receipt: ChatFileChangeReceipt): string {
   if (receipt.destinationPath) return 'R'
-  const operation = typeof receipt.kind === 'string' ? receipt.kind : receipt.kind.type
+  const operation = receiptOperation(receipt)
   return operation === 'delete' ? 'D' : operation === 'add' ? 'A' : operation === 'update' ? 'M' : '?'
 }
 
@@ -18,12 +22,27 @@ function statusColor(status: string): string {
   return status === 'A' || status === '?' ? 'var(--success)' : status === 'D' ? 'var(--error)' : status === 'R' ? 'var(--info)' : 'var(--warning)'
 }
 
-function patchStats(patch: string): { additions: number; deletions: number } {
-  const lines = patch.split('\n')
-  return {
-    additions: lines.filter((line) => line.startsWith('+') && !line.startsWith('+++')).length,
-    deletions: lines.filter((line) => line.startsWith('-') && !line.startsWith('---')).length,
+/** Changed lines in a patch. `---` and `+++` are file headers only before the first hunk; inside one they are changed lines
+ * whose text starts with `--` or `++`. A patch without hunks has no headers, and for a created or deleted file Codex records
+ * the file's whole text instead of a patch. */
+function receiptStats(receipt: ChatFileChangeReceipt): { additions: number; deletions: number } {
+  const patch = receipt.patch
+  const headerless = !/^@@ -\d/m.test(patch)
+  const operation = receiptOperation(receipt)
+  if (headerless && (operation === 'add' || operation === 'delete')) {
+    const lines = patch ? patch.replace(/\n$/, '').split('\n').length : 0
+    return operation === 'add' ? { additions: lines, deletions: 0 } : { additions: 0, deletions: lines }
   }
+  let counting = headerless
+  let additions = 0
+  let deletions = 0
+  for (const line of patch.split('\n')) {
+    if (line.startsWith('@@')) counting = true
+    else if (line.startsWith('diff ') || line.startsWith('Index: ')) counting = headerless
+    else if (counting && line.startsWith('+')) additions++
+    else if (counting && line.startsWith('-')) deletions++
+  }
+  return { additions, deletions }
 }
 
 function baseName(path: string): string {
@@ -90,7 +109,7 @@ export function RecordedChatEdits({ chatId, workspaceDirectory, workspaceWorktre
     return () => { generation.current += 1 }
   }, [refresh])
   const recordedDiff = useCallback(async () => selected?.patch ?? '', [selected])
-  const maxChange = receipts.reduce((max, item) => { const stats = patchStats(item.patch); return Math.max(max, stats.additions + stats.deletions) }, 1)
+  const maxChange = receipts.reduce((max, item) => { const stats = receiptStats(item); return Math.max(max, stats.additions + stats.deletions) }, 1)
   return <div className="flex min-h-0 flex-1 flex-col px-3 py-3">
     <div className="mb-3 flex items-center gap-2 text-xs">
       <span className="min-w-0 flex-1">Completed Codex edits. Read-only saved changes.</span>
@@ -102,7 +121,7 @@ export function RecordedChatEdits({ chatId, workspaceDirectory, workspaceWorktre
       {receipts.length === 0 && <p role="status" className="text-xs">No Codex edits recorded. Shell and other providers are not shown.</p>}
       {omitted > 0 && <p role="status" className="mb-2 text-xs">{omitted} saved edit{omitted === 1 ? '' : 's'} could not be shown within supported limits.</p>}
       <div className="min-h-0 overflow-auto">{receipts.map((receipt, index) => {
-        const stats = patchStats(receipt.patch)
+        const stats = receiptStats(receipt)
         const cut = Math.max(receipt.path.lastIndexOf('/'), receipt.path.lastIndexOf('\\'))
         const dir = cut > 0 ? receipt.path.slice(0, cut) : ''
         const name = receipt.destinationPath ? `${baseName(receipt.path)} → ${baseName(receipt.destinationPath)}` : baseName(receipt.path)
@@ -132,9 +151,6 @@ export function RecordedChatEdits({ chatId, workspaceDirectory, workspaceWorktre
         </div>
       })}</div>
     </>}
-    <Presence open={Boolean(selected)}>{selected && <RepositoryDiffDialog chatId={chatId} vcsType="git" sourcePath={selected.destinationPath || selected.path} comparisonLabel="Recorded agent edit" file={{ path: `Recorded edit: ${selected.path}`, status: receiptStatus(selected), staged: false, binary: false,
-      additions: selected.patch.split('\n').filter((line) => line.startsWith('+') && !line.startsWith('+++')).length,
-      deletions: selected.patch.split('\n').filter((line) => line.startsWith('-') && !line.startsWith('---')).length,
-    }} getDiff={recordedDiff} onClose={() => setSelected(null)} />}</Presence>
+    <Presence open={Boolean(selected)}>{selected && <RepositoryDiffDialog chatId={chatId} vcsType="git" sourcePath={selected.destinationPath || selected.path} comparisonLabel="Recorded agent edit" file={{ path: `Recorded edit: ${selected.path}`, status: receiptStatus(selected), staged: false, binary: false, ...receiptStats(selected) }} getDiff={recordedDiff} onClose={() => setSelected(null)} />}</Presence>
   </div>
 }
