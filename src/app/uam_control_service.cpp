@@ -4201,6 +4201,8 @@ namespace uam
 				uam::diagnostics::Write("UAM " + method + ": " + (rule.outcome == uam::command_rules::Outcome::AskUser ? std::string("a permission rule now asks")
 				                        : decision.has_value() ? std::string("AI review was uncertain") : std::string("AI review gave no valid decision")) +
 				                        "; card shown for chat " + capability.chat_id + ".");
+				if (rule.outcome != uam::command_rules::Outcome::AskUser)
+					capability.pending_approval->reason = decision.has_value() ? "AI Review was not sure: " + decision->reason : acp_detail::PermissionReviewFailureReason(review->state->result);
 				continue;
 			}
 			if (decision->decision == "approve")

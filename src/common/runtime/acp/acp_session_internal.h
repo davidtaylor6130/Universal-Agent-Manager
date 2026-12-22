@@ -196,6 +196,8 @@ bool StartIsolatedPermissionReview(AppState& app, std::string_view chat_provider
                                    std::unique_ptr<std::jthread>& worker, std::string* reason_out = nullptr);
 /// <summary>The verdict of a finished isolated review, or nothing when it failed, timed out or gave no valid answer.</summary>
 std::optional<PermissionReviewDecision> IsolatedPermissionReviewDecision(const AsyncProcessTaskState& state);
+/// <summary>What the user is told when a review that ran gave no valid verdict: its error or exit code, redacted.</summary>
+std::string PermissionReviewFailureReason(const ProcessExecutionResult& result);
 void StopPermissionReviewTasks(AppState& app, std::string_view chat_id = {}, std::string_view request_id_json = {});
 void CancelPendingAcpPermissions(AcpSessionState& session, std::string* error_out = nullptr);
 void AppendIgnoredRequestDuringCancelDiagnostic(AcpSessionState& session, const nlohmann::json& message, const char* reason, const char* diagnostic_message);

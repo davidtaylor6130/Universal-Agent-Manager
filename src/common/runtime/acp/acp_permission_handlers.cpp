@@ -65,6 +65,36 @@ namespace
 		       (pattern.size() > 1 && pattern[1] == ':');
 	}
 
+	/// <summary>Keys that name the folder a tool works in rather than a file it targets.</summary>
+	bool DirectoryKey(std::string_view key)
+	{
+		constexpr auto keys = std::to_array<std::string_view>({"cwd", "workdir", "working_directory", "workingDirectory", "repo_path", "repoPath"});
+		return std::ranges::find(keys, key) != keys.end();
+	}
+
+	/// <summary>Every folder the request says it works in.</summary>
+	void CollectDirectories(const nlohmann::json& value, std::vector<std::string>& paths, int depth = 0)
+	{
+		if (depth > 8 || paths.size() > 256 || !value.is_structured()) return;
+		for (const auto& [key, field] : value.items())
+		{
+			if (value.is_object() && field.is_string() && DirectoryKey(key)) paths.push_back(field.get<std::string>());
+			CollectDirectories(field, paths, depth + 1);
+		}
+	}
+
+	/// <summary>Drops a content search's own expression, which is text to find and not a place.</summary>
+	void RemoveSearchExpressions(nlohmann::json& value, int depth = 0)
+	{
+		if (depth > 8 || !value.is_structured()) return;
+		if (value.is_object())
+		{
+			value.erase("pattern");
+			value.erase("patterns");
+		}
+		for (nlohmann::json& field : value) RemoveSearchExpressions(field, depth + 1);
+	}
+
 	void CollectPaths(const nlohmann::json& value, std::vector<std::string>& paths, int depth = 0)
 	{
 		if (depth > 8 || paths.size() > 256) return;
@@ -103,22 +133,32 @@ namespace
 	}
 
 	/// <summary>Whether a request that is neither a command nor a file change reaches outside the workspace or into UAM's
-	/// own data: a named path outside the read scope, a read that names no path, a search or listing whose working
-	/// directory is outside, or OpenCode's own request for access beyond the workspace. Provider questions are answers,
+	/// own data: a named path or working folder outside the read scope, a read that names no path, a search or listing
+	/// whose working directory is outside, or OpenCode's own request for access beyond the workspace. Provider questions are answers,
 	/// not actions.</summary>
 	bool ReachesOutsideReadScope(const ChatSession& chat, const AcpPendingPermissionState& pending, std::string_view kind)
 	{
 		if (ProviderRuntimeRegistry::ResolveById(chat.provider_id).AcpPermissionIsNonActionQuestion(pending)) return false;
+		bool content_search = false;
 		if (chat.provider_id == uam::provider_ids::kOpenCodeCli)
 		{
 			// OpenCode asks this separately from the tool itself and does not always send the directories it means.
 			const std::string title = uam::strings::ToLowerAscii(uam::strings::Trim(pending.title));
 			if (title == "external_directory" || title == "external directory access") return true;
+			content_search = title == "grep" || title == "child agent: grep";
 		}
-		const std::vector<std::string> paths = PermissionTargetPaths(pending);
-		if (paths.empty() && kind == "read") return true;
+		std::vector<std::string> paths, directories;
+		for (const std::string* text : {&pending.provider_input_json, &pending.provider_request_params_json, &pending.codex_approval_payload_json})
+		{
+			if (text->empty()) continue;
+			nlohmann::json input = nlohmann::json::parse(*text, nullptr, false);
+			if (content_search) RemoveSearchExpressions(input);
+			CollectPaths(input, paths);
+			CollectDirectories(input, directories);
+		}
+		if (paths.empty() && kind == "read" && !content_search) return true;
 		if (kind != uam::acp_tool_kinds::kOther && !pending.read_scope.cwd.empty() && !uam::command_safety::IsInsideReadScope("", pending.read_scope)) return true;
-		return !PathsInReadScope(paths, pending);
+		return !PathsInReadScope(paths, pending) || !PathsInReadScope(directories, pending);
 	}
 
 	bool NetworkValue(const nlohmann::json& value, int depth = 0)
@@ -1098,6 +1138,12 @@ std::optional<PermissionReviewDecision> IsolatedPermissionReviewDecision(const A
 	return ParsePermissionReviewWorkerOutput(state.provider_id, state.result.output);
 }
 
+std::string PermissionReviewFailureReason(const ProcessExecutionResult& result)
+{
+	const std::string cause = !result.error.empty() ? " " + result.error : !result.ok && result.exit_code > 0 ? " The reviewer exited with code " + std::to_string(result.exit_code) + "." : std::string{};
+	return PermissionReviewReasonForDiagnostic("AI Review could not make a valid decision; the request remains for the user." + cause);
+}
+
 void StopPermissionReviewTasks(AppState& app, std::string_view chat_id, std::string_view request_id_json)
 {
 	for (auto it = app.permission_review_tasks.begin(); it != app.permission_review_tasks.end();)
@@ -1153,8 +1199,7 @@ bool PollPermissionReviewTasks(AppState& app)
 			    : result.ok && !result.output_truncated ? ParsePermissionReviewWorkerOutput(task.state->provider_id, result.output) : std::nullopt;
 			if (!decision)
 			{
-				const std::string cause = !result.error.empty() ? " " + result.error : !result.ok && result.exit_code > 0 ? " The reviewer exited with code " + std::to_string(result.exit_code) + "." : std::string{};
-				const std::string reason = PermissionReviewReasonForDiagnostic("AI Review could not make a valid decision; the request remains for the user." + cause);
+				const std::string reason = PermissionReviewFailureReason(result);
 				PersistPermissionReviewDiagnostic(*chat, *session, "error", reason);
 				AppendPermissionReviewDiagnostic(*session, result.timed_out ? "timeout" : result.canceled ? "canceled" : "invalid_result", task.request_id_json, reason, "provider_worker", false, task.state->provider_id, task.requested_model_id);
 			}
@@ -1325,6 +1370,13 @@ void HandlePermissionRequest(AppState& app, AcpSessionState& session, ChatSessio
 	pending.provider_request_method = JsonDiagnosticStringValue(message, "method");
 	const nlohmann::json* raw_input = uam::nlohmann_json::FindField(tool_call, "rawInput");
 	pending.provider_input_json = (raw_input != nullptr ? *raw_input : tool_call).dump();
+	if (raw_input != nullptr && raw_input->is_object() && raw_input->empty())
+	{
+		// OpenCode asks about a read without its file, which the update for the same call already named.
+		const auto& calls = std::as_const(session.tool_calls);
+		const auto call = std::ranges::find(calls, pending.tool_call_id, &AcpToolCallState::id);
+		if (call != calls.end() && !call->input_json.empty()) pending.provider_input_json = call->input_json;
+	}
 	pending.provider_request_params_json = params.dump();
 	pending.title = JsonDiagnosticStringValueOr(tool_call, "title", "Permission required");
 	pending.kind = JsonDiagnosticStringValueOr(tool_call, "kind", uam::acp_tool_kinds::kOther);

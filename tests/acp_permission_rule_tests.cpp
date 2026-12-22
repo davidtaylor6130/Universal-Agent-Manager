@@ -178,6 +178,39 @@ UAM_TEST(AiReviewLeavesOpenCodeExternalDirectoryAccessForTheUser)
 	UAM_ASSERT(question.Waiting(1));
 	UAM_ASSERT(question.session->pending_permission.safety_risk.empty());
 }
+
+UAM_TEST(AiReviewReadsOpenCodeRequestsAsOpenCodeSendsThem)
+{
+	rules::Rule allow_reads;
+	allow_reads.id = "allow-reads";
+	allow_reads.action = rules::Action::Allow;
+	allow_reads.tool = rules::Tool::ReadOnly;
+	// V1 names the file on the tool call and then asks with an empty input.
+	for (const auto& [file, asks] : std::vector<std::pair<std::string, bool>>{{"notes.txt", false}, {"../outside.txt", true}, {"", true}})
+	{
+		PermissionRuleFixture fixture("aiReview", {allow_reads});
+		fixture.app.chats.front().provider_id = fixture.session->provider_id = "opencode-cli";
+		if (!file.empty())
+			UAM_ASSERT(uam::ProcessAcpLineForTests(fixture.app, *fixture.session, fixture.app.chats.front(), nlohmann::json{{"jsonrpc", "2.0"}, {"method", "session/update"},
+			    {"params", {{"sessionId", fixture.session->session_id}, {"update", {{"sessionUpdate", "tool_call_update"}, {"toolCallId", "tool-1"}, {"kind", "read"},
+			        {"status", "in_progress"}, {"title", "read"}, {"rawInput", {{"filePath", file}}}}}}}}.dump()));
+		fixture.Request(1, "read", "read", nlohmann::json::object());
+		UAM_ASSERT_EQ(fixture.Waiting(1), asks);
+		UAM_ASSERT_EQ(fixture.Diagnostic("approved_by_rule"), !asks);
+	}
+	// The text a content search looks for is not a place; the folder it searches is.
+	for (const auto& [title, kind, input, high] : std::vector<std::tuple<std::string, std::string, nlohmann::json, bool>>{
+	         {"grep", "search", {{"pattern", "/api/users"}, {"path", "src"}}, false}, {"grep", "search", {{"pattern", "x"}, {"path", ".."}}, true},
+	         {"Child agent: grep", "read", {{"permission", "grep"}, {"patterns", {"std::vector"}}}, false}, {"glob", "search", {{"pattern", "../*"}}, true}})
+	{
+		PermissionRuleFixture fixture("aiReview", {});
+		fixture.app.settings.permission_ai_review_enabled = false;
+		fixture.app.chats.front().provider_id = fixture.session->provider_id = "opencode-cli";
+		fixture.Request(1, kind, title, input);
+		UAM_ASSERT(fixture.Waiting(1));
+		if ((fixture.session->pending_permission.safety_risk == "warn_high") != high) throw TestFailure("Wrong rating: " + title + " " + input.dump());
+	}
+}
 #endif
 
 UAM_TEST(PermissionRulesRunAfterThePlanCeiling)

@@ -268,6 +268,7 @@ namespace uam
 		double stream_watch_finished_s = 0.0; // Runtime-only: when the stream watch first saw this call finished.
 		bool stream_watch_observed = false; // Runtime-only: its terminal result has been fed to the stream watch.
 		double declared_timeout_s = 0.0; // Runtime-only: the timeout this call declared for itself; 0 when it declared none.
+		std::string input_json; // Runtime-only: the call's latest small native input, for a permission request that repeats none of it.
 	};
 
 	struct AcpPlanEntryState

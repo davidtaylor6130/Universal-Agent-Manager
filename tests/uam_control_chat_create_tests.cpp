@@ -887,8 +887,23 @@ UAM_TEST(UamControlGoalCreateFollowsThePermissionLadder)
 	UAM_ASSERT(Response(fixture, "reviewed-goal").value("ok", false));
 	UAM_ASSERT(uam::GoalService::FindActiveGoal(fixture.app, "caller") != nullptr);
 
-	// AI Review with no reviewer available falls back to the card.
+	// A reviewer that ran without a verdict, or was unsure, leaves the card with the reason.
 	UAM_ASSERT(uam::GoalService::ClearActiveGoal(fixture.app, "caller", true));
+	UAM_ASSERT(goal("failed-review").value("pendingApproval", false));
+	auto& failed = *fixture.app.uam_control_capabilities.front().pending_approval->review->state;
+	failed.result.error = "Sign in first.";
+	failed.completed = true;
+	UAM_ASSERT(uam::UamControlService::FinishToolReviews(fixture.app));
+	card = uam::UamControlService::PendingApprovalForChat(fixture.app, "caller");
+	UAM_ASSERT(card.has_value() && card->questions.front().question.find("Sign in first.") != std::string::npos);
+	UAM_ASSERT(uam::UamControlService::ResolveApproval(fixture.app, "caller", card->request_id_json, {{"goalCreate", {"Deny"}}}, &error));
+	UAM_ASSERT(goal("unsure-review").value("pendingApproval", false));
+	FakeToolReviewer::Finish(fixture.app, R"({"decision":"uncertain","reason":"The scope is unclear."})");
+	card = uam::UamControlService::PendingApprovalForChat(fixture.app, "caller");
+	UAM_ASSERT(card.has_value() && card->questions.front().question.find("The scope is unclear.") != std::string::npos);
+	UAM_ASSERT(uam::UamControlService::ResolveApproval(fixture.app, "caller", card->request_id_json, {{"goalCreate", {"Deny"}}}, &error));
+
+	// AI Review with no reviewer available falls back to the card.
 	reviewer.available = false;
 	UAM_ASSERT(goal("unreviewed-goal").value("pendingApproval", false));
 	card = uam::UamControlService::PendingApprovalForChat(fixture.app, "caller");

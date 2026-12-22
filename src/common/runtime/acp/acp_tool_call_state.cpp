@@ -80,7 +80,14 @@ void ApplySubAgentMetadata(AcpToolCallState& tool_call, const nlohmann::json& up
 	}
 	// The input can arrive on a later update than the one that opened the call.
 	if (const auto input = update.find("rawInput"); input != update.end())
+	{
 		tool_call.declared_timeout_s = runtime.AcpToolDeclaredTimeoutSeconds(tool_call.kind, *input);
+		if (input->is_object() && !input->empty())
+		{
+			tool_call.input_json = input->dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+			if (tool_call.input_json.size() > 12 * 1024) tool_call.input_json.clear();
+		}
+	}
 	runtime.ApplyAcpToolMetadata(tool_call, update);
 }
 

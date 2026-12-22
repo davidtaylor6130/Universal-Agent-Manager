@@ -3427,7 +3427,7 @@ UAM_TEST(CommandSafetyDecisionScopesAcceptEditsAndSendsHighRiskToTheUser)
 	         {"read", {{"file_path", outside}}}, {"read", {{"filePath", "../outside.txt"}}}, {"read", {{"absolute_path", outside}}}, {"read", {{"path", "~/notes.txt"}}},
 	         {"read", {{"paths", {"src/main.cpp", outside}}}}, {"read", {{"locations", {{{"path", outside}}}}}}, {"read", {{"file_path", "uam-data/settings.json"}}},
 	         {"read", nlohmann::json::object()}, {"search", {{"pattern", "TODO"}, {"path", ".."}}}, {"search", {{"dir_path", outside}}}, {"search", {{"pattern", "../*"}}},
-	         {"other", {{"path", outside}}}, {"other", {{"patterns", {uam::paths::PortablePathString(temp.root / "*")}}}}, {"think", {{"file_path", outside}}}})
+	         {"other", {{"path", outside}}}, {"other", {{"repo_path", outside}}}, {"other", {{"cwd", ".."}}}, {"other", {{"patterns", {uam::paths::PortablePathString(temp.root / "*")}}}}, {"think", {{"file_path", outside}}}})
 	{
 		const uam::AcpPendingPermissionState rated = decide("aiReview", kind, input);
 		if (rated.safety_risk != "warn_high" || !rated.safety_requires_approval) throw TestFailure("Not left for the user: " + kind + " " + input.dump());
