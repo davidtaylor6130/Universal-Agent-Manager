@@ -280,6 +280,10 @@ namespace uam
 	/// One SVN ignore pattern as a Git exclude line (design note "Ignore rules"); empty when SVN could never match it.
 	/// `recursive` is for svn:global-ignores and the client list; `folder` is relative to the mirrored path.
 	std::string SvnIgnorePatternToGitExclude(std::string_view folder, std::string_view pattern, bool recursive);
+	/// svn:ignore, svn:global-ignores (own and inherited) and the client's list for a whole working copy, as Git exclude lines.
+	/// `propget` runs svn with those arguments in `working_copy` and returns its XML, empty when no path has the property.
+	std::vector<std::string> SvnIgnoreRulesAsGitExcludes(const std::filesystem::path& working_copy, const std::filesystem::path& svn_config,
+	    const std::function<std::string(std::vector<std::string>)>& propget);
 	/// `prefix` plus the SVN path with every segment percent-encoded, so any SVN folder name is a valid ref name.
 	std::string SvnPathToGitRef(std::string_view prefix, std::string_view svn_path);
 	/// `<data_root>/svn-mirrors/<hash>`; the URL's scheme and host are compared without regard to case.

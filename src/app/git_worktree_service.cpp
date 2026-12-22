@@ -542,29 +542,70 @@ namespace uam
 			return true;
 		}
 
-		/// Keeps ignored SVN items untracked in the managed repository, so later checkpoints and ports skip them too.
-		bool WriteSnapshotExcludes(const std::filesystem::path& repository, const std::set<std::filesystem::path>& ignored, std::string& error)
+		/// SVN's own ignore patterns as Git exclude lines. Fails closed like the listing above.
+		bool SvnIgnoreRules(const std::filesystem::path& source_root, std::vector<std::string>& rules, std::string& error, std::stop_token stop)
 		{
-			if (ignored.empty()) return true;
-			std::string patterns;
-			for (const std::filesystem::path& path : ignored)
+			rules = SvnIgnoreRulesAsGitExcludes(source_root, {}, [&](const std::vector<std::string>& args)
 			{
-				const std::string name = paths::PortablePathString(path);
-				const std::size_t kept = name.find_last_not_of(' ') + 1;
-				patterns += '/';
-				for (std::size_t index = 0; index < name.size(); ++index)
-				{
-					const char ch = name[index];
-					// Git drops unescaped trailing spaces and treats these characters as globs.
-					if (ch == '\\' || ch == '*' || ch == '?' || ch == '[' || index >= kept) patterns += '\\';
-					patterns += ch;
-				}
-				patterns += '\n';
+				if (!error.empty()) return std::string();
+				const ProcessExecutionResult result = RunSvn(source_root, args, kVcsCommandTimeoutMs, stop);
+				// W200017: no path has the property (svn 1.15 also with -R).
+				if (CommandSucceeded(result) && !result.output_truncated) return result.output;
+				if (CommandOutputAndError(result).find("W200017") != std::string::npos) return std::string();
+				const std::string detail = SvnFailureSummary(result);
+				error = "Could not read the SVN ignore rules, so no managed snapshot was created" + (detail.empty() ? std::string(".") : " (" + detail + ").");
+				return std::string();
+			});
+			return error.empty();
+		}
+
+		/// One path, exactly, as a Git exclude line.
+		std::string ExcludeLine(const std::filesystem::path& path)
+		{
+			const std::string name = paths::PortablePathString(path);
+			const std::size_t kept = name.find_last_not_of(' ') + 1;
+			std::string line = "/";
+			for (std::size_t index = 0; index < name.size(); ++index)
+			{
+				const char ch = name[index];
+				// Git drops unescaped trailing spaces and treats these characters as globs.
+				if (ch == '\\' || ch == '*' || ch == '?' || ch == '[' || index >= kept) line += '\\';
+				line += ch;
 			}
+			return line;
+		}
+
+		/// Keeps what SVN ignores untracked in the managed repository, so later checkpoints and ports skip it too: the ignored
+		/// items there now and, by pattern, those made later. Runs after the baseline is committed, because SVN's patterns
+		/// never apply to a file or folder that is versioned.
+		bool WriteSnapshotExcludes(const std::filesystem::path& repository, const std::set<std::filesystem::path>& ignored, const std::vector<std::string>& rules, std::string& error, std::stop_token stop)
+		{
+			if (ignored.empty() && rules.empty()) return true;
+			std::string text;
+			for (const std::string& rule : rules) text += rule + "\n";
+			for (const std::filesystem::path& path : ignored) text += ExcludeLine(path) + "\n";
 			std::error_code ec;
-			if (paths::CreateDirectoriesNoThrow(repository / ".git" / "info", &ec) && io::WriteTextFile(repository / ".git" / "info" / "exclude", patterns)) return true;
-			error = "Could not record SVN ignore rules for the managed snapshot.";
-			return false;
+			const std::filesystem::path exclude = repository / ".git" / "info" / "exclude";
+			const auto write = [&]
+			{
+				if (paths::CreateDirectoriesNoThrow(exclude.parent_path(), &ec) && io::WriteTextFile(exclude, text)) return true;
+				error = "Could not record SVN ignore rules for the managed snapshot.";
+				return false;
+			};
+			if (!write()) return false;
+			// Git would skip a new file in a versioned folder whose name matches a pattern; SVN does not.
+			const ProcessExecutionResult matched = RunCommand(BuildGitCommandInDirectory(repository, "ls-files --cached --ignored --exclude-standard -z"), kVcsCommandTimeoutMs, stop);
+			if (!CommandSucceeded(matched) || matched.output_truncated)
+			{
+				error = "Could not check SVN ignore rules for the managed snapshot.";
+				return false;
+			}
+			std::set<std::filesystem::path> folders;
+			for (const std::string& file : GitPathList(matched.output))
+				for (std::filesystem::path folder = paths::PathFromUtf8(file).parent_path(); !folder.empty(); folder = folder.parent_path()) folders.insert(folder);
+			if (folders.empty()) return true;
+			for (const std::filesystem::path& folder : folders) text += "!" + ExcludeLine(folder) + "/\n";
+			return write();
 		}
 
 		/// `git clone` does not take a repository's own ignore rules along, so a branched chat's snapshot gets its parent's.
@@ -2600,7 +2641,8 @@ namespace uam
 			std::vector<SnapshotFile> files;
 			std::set<std::filesystem::path> svn_ignored;
 			std::vector<std::filesystem::path> skipped_links, unreadable_repositories;
-			if (source_kind == LocalSnapshotSource::Svn && !SvnIgnoredSnapshotPaths(source_root, svn_ignored, result.message, stop)) return result;
+			std::vector<std::string> svn_rules;
+			if (source_kind == LocalSnapshotSource::Svn && (!SvnIgnoredSnapshotPaths(source_root, svn_ignored, result.message, stop) || !SvnIgnoreRules(source_root, svn_rules, result.message, stop))) return result;
 			if (!CollectSnapshotFiles(app, source_root, unborn_source, files, result.message, svn_ignored, skipped_links, unreadable_repositories))
 			{
 				return result;
@@ -2640,10 +2682,10 @@ namespace uam
 			};
 			if (!GitCommand(repository, "init", &result.message, stop) ||
 			    !ConfigureSnapshotRepository(repository, result.message, stop) ||
-			    !WriteSnapshotExcludes(repository, svn_ignored, result.message) ||
 			    !CopySnapshotFiles(files, repository, result.message) ||
 			    !GitCommand(repository, "add -A", &result.message, stop) ||
-			    !GitCommand(repository, "-c commit.gpgsign=false commit --allow-empty -m " + uam::shell::EscapeArg("UAM isolation baseline"), &result.message, stop))
+			    !GitCommand(repository, "-c commit.gpgsign=false commit --allow-empty -m " + uam::shell::EscapeArg("UAM isolation baseline"), &result.message, stop) ||
+			    !WriteSnapshotExcludes(repository, svn_ignored, svn_rules, result.message, stop))
 			{
 				cleanup_managed_repository();
 				return result;

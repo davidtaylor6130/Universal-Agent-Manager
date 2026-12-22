@@ -405,6 +405,22 @@ namespace uam
 			return out;
 		}
 
+		/// A path below `folder`, relative and with forward slashes, from svn's absolute or relative name. svn makes a
+		/// relative target absolute from its resolved working folder (`/private/var` for `/var` on macOS).
+		std::string SvnNameBelow(const fs::path& folder, const std::string& name)
+		{
+			std::string path = SlashPath(name);
+			std::error_code error;
+			const fs::path resolved = fs::weakly_canonical(folder, error);
+			for (const fs::path& base_path : {folder, error ? folder : resolved})
+			{
+				const std::string base = SlashPath(uam::paths::Utf8PathString(base_path));
+				if (path == base) return {};
+				if (path.starts_with(base + "/")) return path.substr(base.size() + 1);
+			}
+			return path;
+		}
+
 		/// Expanded keyword names each `svn:keywords` value covers.
 		const std::map<std::string, std::vector<std::string>>& KeywordNames()
 		{
@@ -988,21 +1004,7 @@ namespace uam
 
 			// ----- Staging SVN's exact versioned content.
 
-			/// Paths below the bridge, relative and with forward slashes, from svn's absolute or relative names. svn makes a
-			/// relative target absolute from its resolved working folder (`/private/var` for `/var` on macOS).
-			std::string BridgeRelative(const std::string& svn_path, const std::string& name)
-			{
-				std::string path = SlashPath(name);
-				std::error_code error;
-				const fs::path resolved = fs::weakly_canonical(Bridge(svn_path), error);
-				for (const fs::path& bridge_path : {Bridge(svn_path), error ? Bridge(svn_path) : resolved})
-				{
-					const std::string bridge = SlashPath(PathArgument(bridge_path));
-					if (path == bridge) return {};
-					if (path.starts_with(bridge + "/")) return path.substr(bridge.size() + 1);
-				}
-				return path;
-			}
+			std::string BridgeRelative(const std::string& svn_path, const std::string& name) { return SvnNameBelow(Bridge(svn_path), name); }
 
 			/// Every versioned file under `folder` ("." for all), from SVN's own record rather than ignore rules: a committed
 			/// file matching an ignore pattern is included and unversioned or ignored files are not.
@@ -1221,22 +1223,10 @@ namespace uam
 			void WriteExcludes(const std::string& svn_path)
 			{
 				std::vector<std::string> lines{"# Written by UAM from SVN's ignore rules; change them in SVN, not here.", ".svn/"};
-				for (const auto& pattern : ClientGlobalIgnores(m_scope.svn_config))
-					if (auto line = SvnIgnorePatternToGitExclude("", pattern, true); !line.empty()) lines.push_back(std::move(line));
-				// Values set on folders above the mirrored path apply to all of it.
-				const std::string inherited = Propget(Bridge(svn_path), {"propget", "--show-inherited-props", "--xml", "svn:global-ignores", "--", "."});
-				for (const auto& target : XmlElements(inherited, "target"))
-					for (const auto& value : XmlElements(target.body, "inherited_property"))
-						for (const auto& pattern : SplitWhitespace(XmlText(value.body)))
-							if (auto line = SvnIgnorePatternToGitExclude("", pattern, true); !line.empty()) lines.push_back(std::move(line));
-				for (const auto& [property, recursive] : {std::pair<std::string, bool>{"svn:ignore", false}, {"svn:global-ignores", true}})
-					for (const auto& [folder, value] : Properties(svn_path, property))
-						for (const auto& pattern : SplitWhitespace(value))
-							if (auto line = SvnIgnorePatternToGitExclude(folder, pattern, recursive); !line.empty()) lines.push_back(std::move(line));
+				for (auto& line : SvnIgnoreRulesAsGitExcludes(Bridge(svn_path), m_scope.svn_config, [&](std::vector<std::string> args) { return Propget(Bridge(svn_path), std::move(args)); }))
+					lines.push_back(std::move(line));
 				std::string text;
-				std::set<std::string> seen;
-				for (const auto& line : lines)
-					if (seen.insert(line).second) text += line + "\n";
+				for (const auto& line : lines) text += line + "\n";
 				std::error_code error;
 				fs::create_directories(m_git_dir / "info", error);
 				ReplaceFile(m_git_dir / "info" / "exclude", text);
@@ -2398,6 +2388,32 @@ namespace uam
 		const std::string prefix = folder.empty() ? std::string{} : "/" + GlobEscape(folder);
 		if (recursive) return folder.empty() ? pattern : prefix + "/**/" + pattern;
 		return prefix + "/" + pattern;
+	}
+
+	std::vector<std::string> SvnIgnoreRulesAsGitExcludes(const fs::path& working_copy, const fs::path& svn_config, const std::function<std::string(std::vector<std::string>)>& propget)
+	{
+		std::vector<std::string> lines;
+		std::set<std::string> seen;
+		const auto add = [&](const std::string& folder, const std::string& value, const bool recursive)
+		{
+			// One pattern per line, as SVN reads these properties; "*.o *.a" on one line is a single name to it.
+			std::istringstream patterns{value};
+			for (std::string pattern; std::getline(patterns, pattern);)
+				if (std::string line = SvnIgnorePatternToGitExclude(folder, Trim(pattern), recursive); !line.empty() && seen.insert(line).second) lines.push_back(std::move(line));
+		};
+		for (const auto& pattern : ClientGlobalIgnores(svn_config)) add("", pattern, true);
+		// Values set on folders above the working copy's root apply to all of it.
+		const std::string inherited = propget({"propget", "--show-inherited-props", "--xml", "svn:global-ignores", "--", "."});
+		for (const auto& target : XmlElements(inherited, "target"))
+			for (const auto& value : XmlElements(target.body, "inherited_property")) add("", XmlText(value.body), true);
+		for (const auto& [property, recursive] : {std::pair<std::string, bool>{"svn:ignore", false}, {"svn:global-ignores", true}})
+		{
+			const std::string xml = propget({"propget", "-R", "--xml", property, "--", "."});
+			for (const auto& target : XmlElements(xml, "target"))
+				for (const auto& found : XmlElements(target.body, "property"))
+					if (XmlAttribute(found.tag, "name") == property) add(SvnNameBelow(working_copy, XmlAttribute(target.tag, "path")), XmlText(found.body), recursive);
+		}
+		return lines;
 	}
 
 	std::string SvnPathToGitRef(std::string_view prefix, std::string_view svn_path)
