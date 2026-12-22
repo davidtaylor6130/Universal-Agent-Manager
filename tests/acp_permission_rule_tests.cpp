@@ -370,7 +370,9 @@ namespace
 	{
 		for (auto entry = fixture.session->diagnostics.rbegin(); entry != fixture.session->diagnostics.rend(); ++entry)
 			if (entry->event == "permission_review" && entry->reason == reason) return nlohmann::json::parse(entry->detail);
-		throw TestFailure("No review diagnostic: " + std::string(reason));
+		std::string found;
+		for (const uam::AcpDiagnosticEntryState& entry : fixture.session->diagnostics) found += "\n  " + entry.event + " " + entry.reason + " " + entry.detail;
+		throw TestFailure("No review diagnostic: " + std::string(reason) + " for " + fixture.session->provider_id + ", only:" + found);
 	}
 
 	/// <summary>Asks for one command with a cached verdict, so a chosen reviewer shows in the diagnostics without a worker.</summary>
