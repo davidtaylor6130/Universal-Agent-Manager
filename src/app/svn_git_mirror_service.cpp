@@ -616,6 +616,30 @@ namespace uam
 			std::string path, commit, published_from;
 		};
 
+		/// Removes the lock files a Git process left in the mirror when it was killed or lost its power: Git refuses every
+		/// later step that needs one, however often it is retried. A lock is only taken away when no running process names
+		/// this mirror, so one still in use stays.
+		void RemoveStaleGitLocks(const fs::path& home)
+		{
+			std::vector<fs::path> locks;
+			const auto collect = [&locks](auto files)
+			{
+				std::error_code error;
+				for (const decltype(files) end{}; files != end; files.increment(error))
+				{
+					if (error) return;
+					std::error_code status_error;
+					if (files->path().extension() == ".lock" && fs::is_regular_file(files->symlink_status(status_error))) locks.push_back(files->path());
+				}
+			};
+			std::error_code error;
+			collect(fs::directory_iterator(home, error));
+			collect(fs::directory_iterator(home / "mirror.git", error));
+			collect(fs::recursive_directory_iterator(home / "mirror.git" / "refs", error));
+			if (locks.empty() || uam::platform::RunningCommandLineContains(uam::paths::Utf8PathString(home.filename()) + "/mirror.git")) return;
+			for (const auto& lock : locks) fs::remove(lock, error);
+		}
+
 		/// svn's errors for a working copy an interrupted svn left locked or unfinished; `svn cleanup` clears them.
 		bool NeedsCleanup(const std::string& error)
 		{
@@ -653,6 +677,7 @@ namespace uam
 				m_checkout = checkout;
 				m_home = SvnGitMirrorDirectory(m_scope.data_root, checkout.root_url, checkout.uuid);
 				m_git_dir = m_home / "mirror.git";
+				RemoveStaleGitLocks(m_home);
 				std::error_code error;
 				if (!fs::exists(m_git_dir / "HEAD", error))
 				{

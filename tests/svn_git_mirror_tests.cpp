@@ -28,6 +28,7 @@
 
 #ifndef _WIN32
 #include <fcntl.h>
+#include <signal.h>
 #include <sys/file.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -653,6 +654,43 @@ namespace
 		const auto pulled = uam::PullSvnGitMirror(f.Scope(), f.runner);
 		Check(pulled.ok && pulled.imported == std::vector<long long>{3}, "proceeds once released");
 		std::cout << "PASS: MirrorWaitsForAnotherInstance\n";
+	}
+
+	void MirrorRemovesGitLocksAnEndedProcessLeft()
+	{
+		Fixture f;
+		const auto mirror = Open(f);
+		const fs::path home = mirror.git_dir.parent_path();
+		fs::path index;
+		for (const auto& entry : fs::directory_iterator(home))
+			if (entry.path().filename().string().starts_with("index-")) index = entry.path();
+		Check(!index.empty(), "the bridge has its own index");
+		const std::vector<fs::path> locks{index.string() + ".lock", mirror.git_dir / "config.lock", mirror.git_dir / "refs" / "uam-svn" / "upstream" / "trunk.lock"};
+		f.BobCommit([&]() { WriteAll(f.other / "README.txt", "r3\n"); }, "r3");
+		for (const auto& lock : locks) WriteAll(lock, "");
+		// While a process that names this mirror still runs, the locks may be its own.
+		int ready[2], hold[2];
+		Check(pipe(ready) == 0 && pipe(hold) == 0, "pipes");
+		const pid_t running = fork();
+		if (running == 0)
+		{
+			const std::string git_dir = "--git-dir=" + mirror.git_dir.string();
+			dup2(hold[0], 0);
+			dup2(ready[1], 1);
+			execlp("sh", "sh", "-c", "echo ready; read never", "git", git_dir.c_str(), static_cast<char*>(nullptr));
+			_exit(127);
+		}
+		char byte = 0;
+		Check(running > 0 && read(ready[0], &byte, 1) == 1, "the other process runs");
+		const auto refused = uam::PullSvnGitMirror(f.Scope(), f.runner);
+		kill(running, SIGKILL);
+		waitpid(running, nullptr, 0);
+		for (const int end : {ready[0], ready[1], hold[0], hold[1]}) close(end);
+		Check(!refused.ok && std::all_of(locks.begin(), locks.end(), [](const fs::path& lock) { return fs::exists(lock); }), "a lock in use is left alone");
+		const auto pulled = uam::PullSvnGitMirror(f.Scope(), f.runner);
+		Check(pulled.ok && pulled.imported == std::vector<long long>{3}, "the next pull removes the left-over locks and goes on: " + pulled.error + " [" + pulled.diagnostic + "]");
+		Check(std::none_of(locks.begin(), locks.end(), [](const fs::path& lock) { return fs::exists(lock); }), "no lock is left");
+		std::cout << "PASS: MirrorRemovesGitLocksAnEndedProcessLeft\n";
 	}
 
 	void MirrorAttachResumesAnInterruptedCheckout()
@@ -1387,3 +1425,4 @@ int main(int argc, char** argv)
 		return 1;
 	}
 }
+		    {"MirrorRemovesGitLocksAnEndedProcessLeft", MirrorRemovesGitLocksAnEndedProcessLeft},
