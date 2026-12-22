@@ -1260,6 +1260,8 @@ export interface VcsMergeResult {
   previewed?: { action: string; path: string }[]
   /** SVN merge: incoming paths svn left out because something it does not track was in the way; the merge is not complete. */
   skipped?: string[]
+  /** SVN preview and merge: svn stopped at conflicts before the source's later revisions; merging again afterwards brings them in. */
+  revisionsLeft?: boolean
   /** SVN commit: refused because the branch has newer commits. Update works despite the merge, and then the commit can. */
   updateNeeded?: boolean
 }

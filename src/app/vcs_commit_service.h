@@ -264,6 +264,9 @@ namespace uam
 		std::vector<VcsHistoryPath> previewed;
 		/// SVN Merge: incoming paths svn left out because something it does not track was in the way. The merge is not complete.
 		std::vector<std::string> skipped;
+		/// SVN Preview and Merge: svn stops at the first conflicts when it merges in steps, so the source has later revisions that
+		/// this merge does not bring in. Merging again after this one is resolved and committed brings them in.
+		bool revisions_left = false;
 		/// SVN Commit: refused because this branch has newer commits; Update runs despite the merge, and then the commit can.
 		bool update_needed = false;
 		std::string output;

@@ -774,7 +774,7 @@ UAM_TEST(SvnOriginSummaryFindsTheCopyPointAndTheOriginsRevisions)
 	inherited.recorded_merges = "/branches/other:3-8\n/trunk another:2-9\n";
 	UAM_ASSERT(!uam::svn_history::Origin(inherited.Runner(), {}).merges_recorded);
 	const auto mergeinfo = std::ranges::find_if(script.calls, [](const std::vector<std::string>& args) { return args.front() == "mergeinfo"; });
-	UAM_ASSERT(*mergeinfo == std::vector<std::string>({"mergeinfo", "--show-revs", "eligible", "--non-interactive", "--", "^/trunk%20a@HEAD", "^/branches/feat%20x@HEAD"}));
+	UAM_ASSERT(*mergeinfo == std::vector<std::string>({"mergeinfo", "--show-revs", "eligible", "--recursive", "--non-interactive", "--", "^/trunk%20a@HEAD", "^/branches/feat%20x@HEAD"}));
 
 	// A working copy of a folder inside the branch is compared with the same folder inside the origin.
 	OriginScript inside;
