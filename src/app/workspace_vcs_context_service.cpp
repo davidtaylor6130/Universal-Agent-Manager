@@ -42,7 +42,7 @@ namespace uam
 			const int timeout = static_cast<int>(std::min(remaining, 2000LL));
 			const ProcessExecutionResult result = svn_item != nullptr
 			    ? RunSvn(directory, {"info", "--non-interactive", "--show-item", svn_item, "--", "."}, timeout, stop)
-			    : PlatformServicesFactory::Instance().process_service.ExecuteCommand(command, timeout, stop);
+			    : PlatformServicesFactory::Instance().process_service.ExecuteCommandForParsing(command, timeout, stop);
 			if (!result.ok || result.exit_code != 0 || result.output_truncated || result.canceled || result.timed_out) return false;
 			output = uam::strings::Trim(result.output);
 			return true;

@@ -1777,7 +1777,7 @@ namespace
 		{
 			const int remaining = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count());
 			if (remaining <= 0) return false;
-			const ProcessExecutionResult result = PlatformServicesFactory::Instance().process_service.ExecuteCommand(
+			const ProcessExecutionResult result = PlatformServicesFactory::Instance().process_service.ExecuteCommandForParsing(
 			    uam::vcs::HardenedGitShellCommandInDirectory(directory, "--no-optional-locks " + args),
 			    std::min(1500, remaining));
 			if (!result.ok || result.timed_out || result.canceled || result.exit_code != 0 || result.output_truncated || result.output.size() > 8192) return false;

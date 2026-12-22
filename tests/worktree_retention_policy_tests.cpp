@@ -231,6 +231,35 @@ UAM_TEST(WorktreeRetentionRemovesOrphanedPlainFolderSnapshotsOnlyWhenNothingIsLo
 	UAM_ASSERT(fs::exists(patches / "notes.txt"));
 }
 
+#if !defined(_WIN32)
+UAM_TEST(WorktreeRetentionKeepsAWorktreeWithAFolderItCannotRead)
+{
+	if (!GitAvailableForTests()) return;
+	TempDir temp("uam-retention-unreadable");
+	uam::AppState app;
+	app.data_root = temp.root / "data";
+	app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+	const PlainFolderSnapshot snapshot = CreatePlainFolderSnapshot(app, temp.root, "snapshot-unreadable");
+	const fs::path closed = snapshot.worktree / "closed";
+	fs::create_directories(closed);
+	UAM_ASSERT(uam::io::WriteTextFile(closed / "work.txt", "unsaved\n"));
+	AgeTree(snapshot.repository);
+	AgeTree(snapshot.worktree);
+	fs::permissions(closed, fs::perms::none);
+	std::error_code readable;
+	const bool ignores_permissions = fs::directory_iterator(closed, readable) != fs::directory_iterator(); // Root reads it anyway.
+	uam::GitWorktreeRetentionCandidate candidate;
+	const bool offered = uam::GitWorktreeService().InspectRetentionCandidate(app.data_root, snapshot.repository, snapshot.worktree, {}, candidate);
+	fs::permissions(closed, fs::perms::owner_all);
+	UAM_ASSERT(!offered);
+	if (ignores_permissions) return;
+	// Git lists nothing for that folder and only warns, so the same worktree without it is offered.
+	fs::remove_all(closed);
+	AgeTree(snapshot.worktree);
+	UAM_ASSERT(uam::GitWorktreeService().InspectRetentionCandidate(app.data_root, snapshot.repository, snapshot.worktree, {}, candidate));
+}
+#endif
+
 UAM_TEST(WorktreeRetentionRefusesSnapshotsOutsideTheirOwnedLayout)
 {
 	if (!GitAvailableForTests()) return;

@@ -481,7 +481,7 @@ namespace uam
 				{
 					break;
 				}
-				const std::string path = status.substr(position, path_end - position);
+				VcsChangedFile file{status.substr(position, path_end - position), code, code[0] != ' ' && code[0] != '?'};
 				position = path_end + 1;
 				if (code.find('R') != std::string::npos || code.find('C') != std::string::npos)
 				{
@@ -490,9 +490,10 @@ namespace uam
 					{
 						break;
 					}
+					file.previous_path = status.substr(position, original_path_end - position);
 					position = original_path_end + 1;
 				}
-				files.push_back({path, code, code[0] != ' ' && code[0] != '?'});
+				files.push_back(std::move(file));
 			}
 			return files;
 		}
@@ -508,6 +509,12 @@ namespace uam
 			const ExecutionHost* host = uam::execution_hosts::Find(app.settings.execution_hosts, chat.execution_host_id);
 			if (!host) return "missing:" + chat.execution_host_id;
 			return nlohmann::json::array({host->id, host->transport, host->ssh_alias, host->platform, host->runner_directory}).dump();
+		}
+
+		/// A copied file also names its source, but that file's own edits are not part of the copy's diff.
+		bool IsRename(const VcsChangedFile& file)
+		{
+			return !file.previous_path.empty() && file.status.find('R') != std::string::npos;
 		}
 
 		class GitReviewIndex
@@ -557,7 +564,10 @@ namespace uam
 				const std::filesystem::path absolute = source.is_absolute() ? source : m_root / source;
 				if (!uam::paths::PathExistsNoThrow(absolute)) return Run({"read-tree", "--empty"});
 				std::error_code error;
-				std::filesystem::copy_file(absolute, m_index, std::filesystem::copy_options::none, error);
+				// Git reads a file again when it changed as late as the index was written, so the copy keeps the index's own time.
+				const std::filesystem::file_time_type written = std::filesystem::last_write_time(absolute, error);
+				if (!error) std::filesystem::copy_file(absolute, m_index, std::filesystem::copy_options::none, error);
+				if (!error) std::filesystem::last_write_time(m_index, written, error);
 				result.ok = !error;
 				result.exit_code = error ? 1 : 0;
 				if (error)
@@ -577,6 +587,7 @@ namespace uam
 				}
 				ProviderWorkerInvocation invocation;
 				invocation.direct_process = true;
+				invocation.structured_stdout = true; // Git's warnings stay out of the lists and ids read from its output.
 				args.insert(args.begin(), {"-C", uam::paths::Utf8PathString(m_root)});
 				if (use_index) invocation.environment_overrides = {{"GIT_INDEX_FILE", m_remote ? m_remoteIndex : uam::paths::Utf8PathString(m_index)}};
 				if (m_remote)
@@ -824,46 +835,31 @@ namespace uam
 			return value == "-";
 		}
 
-		std::string NumstatPath(std::string path)
-		{
-			path = uam::strings::Trim(path);
-			const auto rename_open = path.find(" => ");
-			if (rename_open != std::string::npos)
-			{
-				const auto brace_open = path.find('{');
-				const auto brace_close = path.find('}');
-				if (brace_open != std::string::npos && brace_close != std::string::npos && brace_open < rename_open && rename_open < brace_close)
-				{
-					const std::string prefix = path.substr(0, brace_open);
-					const std::string suffix = path.substr(brace_close + 1);
-					const std::string replacement = path.substr(rename_open + 4, brace_close - rename_open - 4);
-					return uam::strings::Trim(prefix + replacement + suffix);
-				}
-				return uam::strings::Trim(path.substr(rename_open + 4));
-			}
-			return path;
-		}
-
-		std::map<std::string, LineStats> ParseGitNumstat(const std::string& output)
+		/// Reads `git diff --numstat -z`. A rename has an empty path, then the old and the new name; the new one keys the counts.
+		std::map<std::string, LineStats> ParseGitNumstat(const std::string_view output)
 		{
 			std::map<std::string, LineStats> stats;
-			std::istringstream lines(output);
-			std::string line;
-			while (std::getline(lines, line))
+			std::size_t position = 0;
+			const auto next_name = [&]
 			{
-				std::istringstream parts(line);
-				std::string additions_text;
-				std::string deletions_text;
-				std::string path;
-				if (!(parts >> additions_text >> deletions_text))
-				{
-					continue;
-				}
-				std::getline(parts, path);
-				path = NumstatPath(path);
+				const std::size_t end = std::min(output.find('\0', position), output.size());
+				const std::string_view name = output.substr(position, end - position);
+				position = std::min(end + 1, output.size());
+				return name;
+			};
+			while (position < output.size())
+			{
+				const std::string_view entry = next_name();
+				const std::size_t additions_end = entry.find('\t');
+				const std::size_t deletions_end = additions_end == std::string_view::npos ? additions_end : entry.find('\t', additions_end + 1);
+				if (deletions_end == std::string_view::npos) continue;
+				const std::string additions_text(entry.substr(0, additions_end));
+				const std::string deletions_text(entry.substr(additions_end + 1, deletions_end - additions_end - 1));
+				std::string path(entry.substr(deletions_end + 1));
 				if (path.empty())
 				{
-					continue;
+					(void)next_name();
+					path = std::string(next_name());
 				}
 
 				LineStats file_stats;
@@ -873,28 +869,44 @@ namespace uam
 				}
 				else
 				{
-					if (const std::optional<int> additions = uam::parse::NonNegativeIntStrict(additions_text))
-					{
-						file_stats.additions = *additions;
-					}
-					if (const std::optional<int> deletions = uam::parse::NonNegativeIntStrict(deletions_text))
-					{
-						file_stats.deletions = *deletions;
-					}
+					file_stats.additions = uam::parse::NonNegativeIntStrict(additions_text).value_or(0);
+					file_stats.deletions = uam::parse::NonNegativeIntStrict(deletions_text).value_or(0);
 				}
 				stats[path] = file_stats;
 			}
 			return stats;
 		}
 
-		void MergeLineStats(std::map<std::string, LineStats>& target, const std::map<std::string, LineStats>& source)
+		/// Before a repository's first commit there is no HEAD, and Git compares against the empty tree instead.
+		std::string HeadOrEmptyTree(const VcsCommandRunner& run)
 		{
-			for (const auto& entry : source)
+			const ProcessExecutionResult head = run({"rev-parse", "--verify", "--quiet", "HEAD"}, kVcsCommandTimeoutMs);
+			if (head.timed_out || head.canceled || head.exit_code != 1) return "HEAD";
+			// Git knows these two ids without storing the object.
+			const ProcessExecutionResult format = run({"rev-parse", "--show-object-format"}, kVcsCommandTimeoutMs);
+			return CommandSucceeded(format) && uam::strings::Trim(format.output) == "sha256" ? "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321" : "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+		}
+
+		/// Line counts of the tracked `files` between `ref` and the working tree, in at most two Git processes whatever their number.
+		void ApplyTrackedLineStats(const VcsCommandRunner& run, const std::string& ref, std::vector<VcsChangedFile>& files)
+		{
+			const ProcessExecutionResult counted = run({"diff", "--numstat", "-z", ref, "--"}, kVcsCommandTimeoutMs);
+			if (!CommandSucceeded(counted)) return;
+			std::map<std::string, LineStats> stats = ParseGitNumstat(counted.output);
+			// Git lists a file that this diff paired with another one as a rename only under its new name; counted one by one, each has its own row.
+			if (std::ranges::any_of(files, [&](const VcsChangedFile& file) { return file.status != "??" && !stats.contains(file.path); }))
 			{
-				LineStats& stats = target[entry.first];
-				stats.additions += entry.second.additions;
-				stats.deletions += entry.second.deletions;
-				stats.binary = stats.binary || entry.second.binary;
+				const ProcessExecutionResult separate = run({"diff", "--numstat", "-z", "--no-renames", ref, "--"}, kVcsCommandTimeoutMs);
+				if (CommandSucceeded(separate)) stats.merge(ParseGitNumstat(separate.output));
+			}
+			for (VcsChangedFile& file : files)
+			{
+				if (const auto found = stats.find(file.path); found != stats.end())
+				{
+					file.additions = found->second.additions;
+					file.deletions = found->second.deletions;
+					file.binary = found->second.binary;
+				}
 			}
 		}
 
@@ -975,81 +987,14 @@ namespace uam
 			}
 		}
 
-		LineStats ParseUnifiedDiffLineStats(const std::string& diff);
-
-		void ApplyGitLineStats(const std::filesystem::path& workspace, std::vector<VcsChangedFile>& files)
+		void ApplyGitLineStats(const std::filesystem::path& workspace, const std::string& ref, std::vector<VcsChangedFile>& files)
 		{
-			std::string output;
-			std::map<std::string, LineStats> stats;
-			if (OutputCommand(BuildGitCommandInDirectory(workspace, "diff --numstat HEAD --"), &output))
-			{
-				MergeLineStats(stats, ParseGitNumstat(output));
-			}
-			else
-			{
-				if (OutputCommand(BuildGitCommandInDirectory(workspace, "diff --numstat --"), &output))
-				{
-					MergeLineStats(stats, ParseGitNumstat(output));
-				}
-				if (OutputCommand(BuildGitCommandInDirectory(workspace, "diff --numstat --cached --"), &output))
-				{
-					MergeLineStats(stats, ParseGitNumstat(output));
-				}
-			}
-
+			ApplyTrackedLineStats(LocalGitRunner(workspace, {}), ref, files);
 			for (VcsChangedFile& file : files)
 			{
-				if (const auto found = stats.find(file.path); found != stats.end())
-				{
-					file.additions = found->second.additions;
-					file.deletions = found->second.deletions;
-					file.binary = found->second.binary;
-				}
-
-				if (file.status != "??" && !file.binary && file.additions == 0 && file.deletions == 0)
-				{
-					if (OutputCommand(BuildGitCommandInDirectory(workspace, "diff HEAD -- " + uam::shell::EscapeArg(file.path)), &output))
-					{
-						const LineStats fallback = ParseUnifiedDiffLineStats(output);
-						file.additions = fallback.additions;
-						file.deletions = fallback.deletions;
-					}
-				}
-				else if (file.status == "??")
-				{
-					if (const std::optional<int> lines = CountTextFileLines(uam::paths::LexicallyNormalPath(workspace / uam::paths::PathFromUtf8(file.path))))
-					{
-						file.additions = *lines;
-					}
-					else
-					{
-						file.binary = true;
-					}
-				}
-			}
-		}
-
-		void ApplyGitComparisonDetails(const std::filesystem::path& workspace, const std::string& comparison_ref, std::vector<VcsChangedFile>& files)
-		{
-			std::string output;
-			std::map<std::string, LineStats> stats;
-			if (OutputCommand(BuildGitCommandInDirectory(workspace, "diff --numstat " + uam::shell::EscapeArg(comparison_ref) + " --"), &output))
-			{
-				stats = ParseGitNumstat(output);
-			}
-			for (VcsChangedFile& file : files)
-			{
-				if (const auto found = stats.find(file.path); found != stats.end())
-				{
-					file.additions = found->second.additions;
-					file.deletions = found->second.deletions;
-					file.binary = found->second.binary;
-				}
-				else if (file.status == "??")
-				{
-					if (const std::optional<int> lines = CountTextFileLines(uam::paths::LexicallyNormalPath(workspace / uam::paths::PathFromUtf8(file.path)))) file.additions = *lines;
-					else file.binary = true;
-				}
+				if (file.status != "??") continue;
+				if (const std::optional<int> lines = CountTextFileLines(uam::paths::LexicallyNormalPath(workspace / uam::paths::PathFromUtf8(file.path)))) file.additions = *lines;
+				else file.binary = true;
 			}
 			ApplyContentFingerprints(workspace, files);
 		}
@@ -1059,12 +1004,12 @@ namespace uam
 			LineStats stats;
 			std::istringstream lines(diff);
 			std::string line;
+			// Only the lines above the first hunk are file headers: inside one, `--- x` is the removed line `-- x`.
+			bool in_hunk = false;
 			while (std::getline(lines, line))
 			{
-				if (uam::strings::StartsWith(line, "+++") || uam::strings::StartsWith(line, "---"))
-				{
-					continue;
-				}
+				in_hunk = in_hunk || line.starts_with("@@ ") || line.starts_with("## ");
+				if (!in_hunk) continue;
 				if (!line.empty() && line[0] == '+')
 				{
 					++stats.additions;
@@ -1364,8 +1309,7 @@ namespace uam
 				status.merge_in_progress = OutputCommand(BuildGitCommandInDirectory(workspace, "rev-parse --quiet --verify MERGE_HEAD"), &output);
 				if (include_line_stats)
 				{
-					ApplyGitLineStats(git_root, status.changed_files);
-					ApplyContentFingerprints(git_root, status.changed_files);
+					ApplyGitLineStats(git_root, HeadOrEmptyTree(LocalGitRunner(git_root, {})), status.changed_files);
 				}
 				return;
 			}
@@ -1400,7 +1344,7 @@ namespace uam
 					else if (working_file.status == "??") status.changed_files.push_back(working_file);
 				}
 			}
-			if (include_line_stats) ApplyGitComparisonDetails(git_root, comparison_ref, status.changed_files);
+			if (include_line_stats) ApplyGitLineStats(git_root, comparison_ref, status.changed_files);
 		}
 
 		bool PrepareChatReviewIndex(GitReviewIndex& index, const std::string& ref, std::string* error_out, bool* baseline_unavailable = nullptr)
@@ -1413,11 +1357,56 @@ namespace uam
 				if (error_out) *error_out = "This chat's repository baseline was removed from the repository.";
 				return false;
 			}
-			if (CommandSucceeded(result)) result = index.Run({"read-tree", ref});
+			if (CommandSucceeded(result))
+			{
+				// The repository's own index says which files Git has already read, so only the changed ones are read again.
+				const bool seeded = CommandSucceeded(index.SeedSourceIndex());
+				result = seeded ? index.Run({"read-tree", "--reset", ref}) : index.Run({"read-tree", ref});
+			}
 			if (CommandSucceeded(result)) result = index.Run({"add", "-A", "--", "."});
 			if (CommandSucceeded(result)) return true;
 			if (error_out) *error_out = CommandOutputAndError(result);
 			return false;
+		}
+
+		/// The files that differ between the chat's baseline and a prepared review index.
+		bool ChatComparisonFiles(const GitReviewIndex& index, const std::string& ref, std::vector<VcsChangedFile>& files, std::string& error)
+		{
+			const ProcessExecutionResult names = index.Run({"diff", "--cached", "--name-status", "-z", ref, "--"});
+			if (!CommandSucceeded(names))
+			{
+				error = CommandOutputAndError(names);
+				return false;
+			}
+			files = ParseGitNameStatus(names.output);
+			return true;
+		}
+
+		/// One file's patch since the chat began, locally or on the chat's SSH host.
+		std::string ChatComparisonPatch(const AppState& app, const ChatSession& chat, const std::filesystem::path& root, const std::string& path, std::string* error_out, RemoteVcsContext* remote = nullptr)
+		{
+			const std::string ref = SavedChatBaseline(app, chat, root, error_out);
+			GitReviewIndex index(root, {}, remote);
+			std::vector<VcsChangedFile> files;
+			std::string error;
+			if (ref.empty() || !PrepareChatReviewIndex(index, ref, error_out)) return {};
+			if (!ChatComparisonFiles(index, ref, files, error))
+			{
+				if (error_out) *error_out = error;
+				return {};
+			}
+			const auto selected = std::ranges::find(files, path, &VcsChangedFile::path);
+			if (selected == files.end())
+			{
+				if (error_out) *error_out = "The selected file is no longer changed in this chat.";
+				return {};
+			}
+			std::vector<std::string> args = {"--literal-pathspecs", "diff", "--cached", ref, "--", path};
+			if (IsRename(*selected)) args.push_back(selected->previous_path);
+			const ProcessExecutionResult patch = index.Run(std::move(args));
+			if (CommandSucceeded(patch)) return patch.output;
+			if (error_out) *error_out = CommandOutputAndError(patch);
+			return {};
 		}
 
 		void PopulateChatComparisonDetails(const AppState& app, const ChatSession& chat, VcsCommitStatus& status, const std::filesystem::path& root, bool include_line_stats, RemoteVcsContext* remote = nullptr)
@@ -1430,13 +1419,7 @@ namespace uam
 			}
 			GitReviewIndex index(root, {}, remote);
 			if (!PrepareChatReviewIndex(index, ref, &status.error, &status.baseline_unavailable)) return;
-			const ProcessExecutionResult names = index.Run({"diff", "--cached", "--no-ext-diff", "--no-textconv", "--name-status", "-z", ref, "--"});
-			if (!CommandSucceeded(names))
-			{
-				status.error = CommandOutputAndError(names);
-				return;
-			}
-			status.changed_files = ParseGitNameStatus(names.output);
+			if (!ChatComparisonFiles(index, ref, status.changed_files, status.error)) return;
 			const ProcessExecutionResult working = index.Run({"--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all"}, false);
 			const std::string& porcelain = working.output;
 			if (CommandSucceeded(working))
@@ -1448,7 +1431,7 @@ namespace uam
 				}
 			}
 			if (!include_line_stats) return;
-			const ProcessExecutionResult numstat = index.Run({"diff", "--cached", "--no-ext-diff", "--no-textconv", "--numstat", ref, "--"});
+			const ProcessExecutionResult numstat = index.Run({"diff", "--cached", "--numstat", "-z", ref, "--"});
 			if (!CommandSucceeded(numstat))
 			{
 				status.error = CommandOutputAndError(numstat);
@@ -1742,7 +1725,7 @@ namespace uam
 		void ApplyRemoteUntrackedLineStats(RemoteVcsContext& context, const std::string& root, VcsChangedFile& file)
 		{
 			const ProcessExecutionResult untracked = context.Run(
-			    root, {"git", "diff", "--no-index", "--numstat", "--",
+			    root, {"git", "diff", "--no-index", "--numstat", "-z", "--",
 			           context.NullDevice(), file.path});
 			if (!untracked.ok || untracked.timed_out || untracked.canceled ||
 			    (untracked.exit_code != 0 && untracked.exit_code != 1))
@@ -1757,56 +1740,22 @@ namespace uam
 			}
 		}
 
-		void ApplyRemoteGitLineStats(RemoteVcsContext& context, const std::string& root,
-		                             std::vector<VcsChangedFile>& files)
+		VcsCommandRunner RemoteGitRunner(RemoteVcsContext& context, const std::string& root)
 		{
-			std::string output;
-			std::map<std::string, LineStats> stats;
-			if (RemoteOutput(context, root, {"git", "diff", "--numstat", "HEAD", "--"},
-			                 &output))
-				MergeLineStats(stats, ParseGitNumstat(output));
-			else
+			return [&context, root](const std::vector<std::string>& args, const int timeout_ms)
 			{
-				if (RemoteOutput(context, root, {"git", "diff", "--numstat", "--"}, &output))
-					MergeLineStats(stats, ParseGitNumstat(output));
-				if (RemoteOutput(context, root,
-				                 {"git", "diff", "--numstat", "--cached", "--"}, &output))
-					MergeLineStats(stats, ParseGitNumstat(output));
-			}
-
-			for (VcsChangedFile& file : files)
-			{
-				if (const auto found = stats.find(file.path); found != stats.end())
-				{
-					file.additions = found->second.additions;
-					file.deletions = found->second.deletions;
-					file.binary = found->second.binary;
-				}
-				if (file.status == "??" && file.additions == 0 && file.deletions == 0)
-					ApplyRemoteUntrackedLineStats(context, root, file);
-			}
-			ApplyRemoteGitFingerprints(context, root, files);
+				std::vector<std::string> argv = {"git"}; // RemoteVcsContext::Run adds the safety options for the host's platform.
+				argv.insert(argv.end(), args.begin(), args.end());
+				return context.Run(root, argv, {}, {}, timeout_ms);
+			};
 		}
 
-		void ApplyRemoteGitComparisonDetails(RemoteVcsContext& context,
-		                                     const std::string& root,
-		                                     const std::string& comparison_ref,
-		                                     std::vector<VcsChangedFile>& files)
+		void ApplyRemoteGitLineStats(RemoteVcsContext& context, const std::string& root, const std::string& ref,
+		                             std::vector<VcsChangedFile>& files)
 		{
-			std::string output;
-			std::map<std::string, LineStats> stats;
-			if (RemoteOutput(context, root,
-			                 {"git", "diff", "--numstat", comparison_ref, "--"}, &output))
-				stats = ParseGitNumstat(output);
+			ApplyTrackedLineStats(RemoteGitRunner(context, root), ref, files);
 			for (VcsChangedFile& file : files)
-			{
-				if (const auto found = stats.find(file.path); found != stats.end())
-				{
-					file.additions = found->second.additions;
-					file.deletions = found->second.deletions;
-					file.binary = found->second.binary;
-				}
-			}
+				if (file.status == "??") ApplyRemoteUntrackedLineStats(context, root, file);
 			ApplyRemoteGitFingerprints(context, root, files);
 		}
 
@@ -2074,7 +2023,7 @@ namespace uam
 					std::string merge_head;
 					status.merge_in_progress = RemoteOutput(context, git_root, {"git", "rev-parse", "--quiet", "--verify", "MERGE_HEAD"}, &merge_head);
 					if (include_line_stats)
-						ApplyRemoteGitLineStats(context, git_root, status.changed_files);
+						ApplyRemoteGitLineStats(context, git_root, HeadOrEmptyTree(RemoteGitRunner(context, git_root)), status.changed_files);
 					return;
 				}
 
@@ -2111,8 +2060,7 @@ namespace uam
 					}
 				}
 				if (include_line_stats)
-					ApplyRemoteGitComparisonDetails(context, git_root, comparison_ref,
-					                                status.changed_files);
+					ApplyRemoteGitLineStats(context, git_root, comparison_ref, status.changed_files);
 			}
 
 			std::string LocalDiff(const AppState& app, const ChatSession& chat, const std::filesystem::path& workspace, const std::string& trimmed_path, std::string_view comparison_ref, std::string* error_out) const override
@@ -2128,31 +2076,7 @@ namespace uam
 						if (error_out) *error_out = "No Git repository is available for this chat.";
 						return {};
 					}
-					const std::filesystem::path review_root = uam::paths::PathFromUtf8(root);
-					const VcsCommitStatus status = service.Status(app, chat, VcsType::Git, false, "chat");
-					if (!status.error.empty())
-					{
-						if (error_out) *error_out = status.error;
-						return {};
-					}
-					const auto selected = std::ranges::find(status.changed_files, trimmed_path, &VcsChangedFile::path);
-					if (selected == status.changed_files.end())
-					{
-						if (error_out) *error_out = "The selected file is no longer changed in this chat.";
-						return {};
-					}
-					const std::string saved_ref = SavedChatBaseline(app, chat, review_root, error_out);
-					GitReviewIndex index(review_root);
-					if (saved_ref.empty() || !PrepareChatReviewIndex(index, saved_ref, error_out)) return {};
-					std::vector<std::string> args = {"--literal-pathspecs", "diff", "--cached", "--no-color", "--no-ext-diff", "--no-textconv", saved_ref, "--", trimmed_path};
-					if (!selected->previous_path.empty()) args.push_back(selected->previous_path);
-					const ProcessExecutionResult patch = index.Run(std::move(args));
-					if (!CommandSucceeded(patch))
-					{
-						if (error_out) *error_out = CommandOutputAndError(patch);
-						return {};
-					}
-					return patch.output;
+					return ChatComparisonPatch(app, chat, uam::paths::PathFromUtf8(root), trimmed_path, error_out);
 				}
 				if (!ref.empty() && !IsGitObjectId(ref))
 				{
@@ -2173,11 +2097,11 @@ namespace uam
 					return OutputGitUntrackedDiff(diff_workspace, trimmed_path, &output, error_out) ? output : "";
 				}
 				std::string output;
-				if (!ref.empty())
-				{
-					return OutputCommand(BuildGitCommandInDirectory(diff_workspace, "diff " + uam::shell::EscapeArg(ref) + " -- " + uam::shell::EscapeArg(trimmed_path)), &output, error_out) ? output : "";
-				}
-				return OutputCommand(BuildLiteralGitCommandInDirectory(diff_workspace, "diff HEAD -- " + uam::shell::EscapeArg(trimmed_path)), &output, error_out) ? output : "";
+				const std::string base = ref.empty() ? HeadOrEmptyTree(LocalGitRunner(diff_workspace, {})) : ref;
+				std::string arguments = "diff " + uam::shell::EscapeArg(base) + " -- " + uam::shell::EscapeArg(trimmed_path);
+				// With only its new name, Git shows a renamed file as entirely new.
+				if (changed_file != status.changed_files.end() && IsRename(*changed_file)) arguments += " " + uam::shell::EscapeArg(changed_file->previous_path);
+				return OutputCommand(BuildLiteralGitCommandInDirectory(diff_workspace, arguments), &output, error_out) ? output : "";
 			}
 
 			std::string RemoteDiff(RemoteVcsContext& context, const AppState& app, const ChatSession& chat, const std::string& path, const VcsChangedFile& selected, std::string cwd, const std::string& comparison_ref, std::string* error_out) const override
@@ -2185,23 +2109,12 @@ namespace uam
 				std::string detected_root;
 				if (RemoteOutput(context, cwd, {"git", "rev-parse", "--show-toplevel"}, &detected_root))
 					cwd = std::move(detected_root);
-				if (comparison_ref == "chat")
-				{
-					const std::filesystem::path root = uam::paths::PathFromUtf8(cwd);
-					const std::string ref = SavedChatBaseline(app, chat, root, error_out);
-					GitReviewIndex index(root, {}, &context);
-					if (ref.empty() || !PrepareChatReviewIndex(index, ref, error_out)) return {};
-					std::vector<std::string> args = {"--literal-pathspecs", "diff", "--cached", "--no-color", "--no-ext-diff", "--no-textconv", ref, "--", path};
-					if (!selected.previous_path.empty()) args.push_back(selected.previous_path);
-					const ProcessExecutionResult patch = index.Run(std::move(args));
-					if (!CommandSucceeded(patch)) { if (error_out) *error_out = CommandOutputAndError(patch); return {}; }
-					return patch.output;
-				}
+				if (comparison_ref == "chat") return ChatComparisonPatch(app, chat, uam::paths::PathFromUtf8(cwd), path, error_out, &context);
 				if (selected.status == "??" || IsSvnUnversioned(selected)) return RemoteNoIndexDiff(context, cwd, path, selected, error_out);
 				std::vector<std::string> argv = {"git", "--literal-pathspecs", "diff"};
-				if (!comparison_ref.empty()) argv.push_back(comparison_ref);
-				else argv.push_back("HEAD");
+				argv.push_back(comparison_ref.empty() ? HeadOrEmptyTree(RemoteGitRunner(context, cwd)) : comparison_ref);
 				argv.insert(argv.end(), {"--", path});
+				if (IsRename(selected)) argv.push_back(selected.previous_path);
 				std::string output;
 				return RemoteOutput(context, cwd, argv, &output, error_out) ? output : "";
 			}
@@ -3433,6 +3346,8 @@ namespace uam
 		                       const std::string& path, const VcsType type,
 		                       std::string* error_out, const std::string& comparison_ref, const AppSettings& settings)
 		{
+			// Git compares the chat's files itself; reading them here as well would prepare the same comparison twice.
+			if (type == VcsType::Git && comparison_ref == "chat") return VcsProviderFor(type).RemoteDiff(context, app, chat, path, {}, context.WorkspaceDirectory(), comparison_ref, error_out);
 			const VcsCommitStatus status = RemoteStatus(context, app, chat, type, false,
 			                                                  comparison_ref, false, settings);
 			if (!status.error.empty())
@@ -3506,6 +3421,7 @@ namespace uam
 		{
 			ProviderWorkerInvocation invocation;
 			invocation.direct_process = true;
+			invocation.structured_stdout = true; // Git's warnings stay out of the lists and ids read from its output.
 			invocation.argv = uam::vcs::HardenedGitArgv(args, uam::vcs::kLocalHostIsWindows);
 			return ExecuteProviderWorkerInvocation(invocation, workspace, timeout_ms, stop);
 		};

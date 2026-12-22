@@ -21,6 +21,7 @@
 #include "app/startup_native_import_service.h"
 #include "app/runtime_orchestration_internal.h"
 #include "app/uam_control_service.h"
+#include "app/vcs_command.h"
 #include "cef/state_serializer.h"
 #include "cef/uam_cef_client.h"
 #include "cef/uam_query_handler_internal.h"
@@ -3081,6 +3082,245 @@ UAM_TEST(VcsCommitServiceShowsDiffForStagedChanges)
 	UAM_ASSERT(diff.find("after") != std::string::npos);
 }
 
+namespace
+{
+	/// A new repository with an identity, plus the chat that works in it.
+	struct VcsTestRepository
+	{
+		TempDir temp;
+		fs::path repo;
+		uam::AppState app;
+		ChatSession chat;
+
+		explicit VcsTestRepository(const std::string& name) : temp(name), repo(temp.root / "repo")
+		{
+			fs::create_directories(repo);
+			UAM_ASSERT(RunTestCommand("git init -q " + ShellQuoteForTest(repo.string())));
+			UAM_ASSERT(RunGitForTest(repo, "config user.email uam@example.test"));
+			UAM_ASSERT(RunGitForTest(repo, "config user.name UAM"));
+			app.data_root = temp.root / "data";
+			chat.id = name;
+			chat.workspace_directory = repo.string();
+		}
+		void Write(const std::string& path, const std::string& text) const { UAM_ASSERT(uam::io::WriteTextFile(repo / uam::paths::PathFromUtf8(path), text)); }
+		void Git(const std::string& arguments) const { UAM_ASSERT(RunGitForTest(repo, arguments)); }
+		uam::VcsCommitStatus Status(const std::string& comparison = {}) const { return uam::VcsCommitService().Status(app, chat, uam::VcsType::Git, true, comparison); }
+		std::string Diff(const std::string& path, const std::string& comparison = {}) const
+		{
+			std::string error;
+			const std::string diff = uam::VcsCommitService().Diff(app, chat, path, uam::VcsType::Git, &error, comparison);
+			UAM_ASSERT_EQ(error, std::string());
+			return diff;
+		}
+	};
+
+	const uam::VcsChangedFile& ChangedFile(const uam::VcsCommitStatus& status, const std::string& path)
+	{
+		const auto found = std::ranges::find(status.changed_files, path, &uam::VcsChangedFile::path);
+		UAM_ASSERT(found != status.changed_files.end());
+		return *found;
+	}
+}
+
+UAM_TEST(VcsCommitServiceComparesFilesStagedBeforeTheFirstCommitWithNothing)
+{
+	if (!GitAvailableForTests()) return;
+	VcsTestRepository fixture("uam-vcs-first-commit");
+	fixture.Write("a.txt", "one\ntwo\n");
+	fixture.Git("add a.txt");
+	fixture.Write("a.txt", "one\nsecond\nthree\n");
+
+	const uam::VcsCommitStatus status = fixture.Status();
+	UAM_ASSERT_EQ(ChangedFile(status, "a.txt").additions, 3);
+	UAM_ASSERT_EQ(ChangedFile(status, "a.txt").deletions, 0);
+	const std::string diff = fixture.Diff("a.txt");
+	UAM_ASSERT(diff.find("+one\n+second\n+three") != std::string::npos);
+	UAM_ASSERT(diff.find("two") == std::string::npos);
+
+	// A SHA-256 repository names the empty tree differently.
+	fs::remove_all(fixture.repo / ".git");
+	if (!RunTestCommand("git init -q --object-format=sha256 " + ShellQuoteForTest(fixture.repo.string()))) return;
+	fixture.Git("add a.txt");
+	UAM_ASSERT(fixture.Diff("a.txt").find("+one\n+second\n+three") != std::string::npos);
+	UAM_ASSERT_EQ(ChangedFile(fixture.Status(), "a.txt").additions, 3);
+}
+
+UAM_TEST(VcsCommitServiceReadsPatchesTheSameWayWhateverTheGitColourAndPrefixSettings)
+{
+	if (!GitAvailableForTests()) return;
+	VcsTestRepository fixture("uam-vcs-colour");
+	fixture.Write("app.txt", "before\n");
+	fixture.Git("add app.txt");
+	fixture.Git("commit -q -m initial");
+	std::string error;
+	UAM_ASSERT(uam::VcsCommitService().CaptureChatBaseline(fixture.app, fixture.chat, &error));
+	fixture.Git("config color.ui always");
+	fixture.Git("config color.diff always");
+	fixture.Git("config diff.noprefix true");
+	fixture.Write("app.txt", "after\n");
+	fixture.Write("new.txt", "new\n");
+	for (const std::string& diff : {fixture.Diff("app.txt"), fixture.Diff("app.txt", "chat")})
+	{
+		UAM_ASSERT(diff.find('\x1b') == std::string::npos);
+		UAM_ASSERT(diff.find("--- a/app.txt\n+++ b/app.txt\n@@ -1 +1 @@\n-before\n+after") != std::string::npos);
+	}
+	UAM_ASSERT(fixture.Diff("new.txt").find('\x1b') == std::string::npos);
+	UAM_ASSERT_EQ(ChangedFile(fixture.Status(), "app.txt").additions, 1);
+}
+
+UAM_TEST(VcsCommitServiceKeepsGitWarningsOutOfDiffsAndCounts)
+{
+	if (!GitAvailableForTests()) return;
+	VcsTestRepository fixture("uam-vcs-warning");
+	fixture.Write("app.txt", "before\n");
+	fixture.Git("add app.txt");
+	fixture.Git("commit -q -m initial");
+	std::string error;
+	UAM_ASSERT(uam::VcsCommitService().CaptureChatBaseline(fixture.app, fixture.chat, &error));
+	// Git now warns on standard error, before its output, that it would replace this file's line endings.
+	fixture.Git("config core.autocrlf true");
+	fixture.Git("config core.safecrlf warn");
+	fixture.Write("app.txt", "before\nafter\n");
+	const ProcessExecutionResult raw = uam::vcs_command::RunCommand(uam::vcs::HardenedGitShellCommandInDirectory(fixture.repo, "diff --numstat HEAD --"));
+	if ((raw.output + raw.diagnostic_tail).find("warning:") == std::string::npos) return; // An old Git without this warning.
+	UAM_ASSERT_EQ(raw.output, std::string("1\t0\tapp.txt\n"));
+	for (const std::string comparison : {"", "chat"})
+	{
+		const uam::VcsCommitStatus status = fixture.Status(comparison);
+		UAM_ASSERT_EQ(status.error, std::string());
+		UAM_ASSERT_EQ(status.changed_files.size(), static_cast<std::size_t>(1));
+		UAM_ASSERT_EQ(ChangedFile(status, "app.txt").additions, 1);
+		UAM_ASSERT(fixture.Diff("app.txt", comparison).starts_with("diff --git a/app.txt b/app.txt"));
+		UAM_ASSERT(fixture.Diff("app.txt", comparison).find("warning:") == std::string::npos);
+	}
+}
+
+UAM_TEST(VcsCommitServiceCountsRenamesAndRevertedFilesInAFixedNumberOfGitCommands)
+{
+	if (!GitAvailableForTests()) return;
+	VcsTestRepository fixture("uam-vcs-rename-counts");
+	const std::string body = "1\n2\n3\n4\n5\n6\n7\n8\n";
+	const std::string accented = "caf\xc3\xa9 => tea.txt";
+	fixture.Write("old.txt", body);
+	fixture.Write("moved.txt", body + "moved\n");
+	fixture.Write("plain.txt", "plain\n");
+	for (int index = 0; index < 6; ++index) fixture.Write("reverted" + std::to_string(index) + ".txt", "original\n");
+	fixture.Git("add -A");
+	fixture.Git("commit -q -m initial");
+	fixture.Git("mv old.txt new.txt");
+	fixture.Git("mv moved.txt sub.txt");
+	fixture.Write("sub.txt", body + "moved\nmore\n");
+#ifndef _WIN32
+	fixture.Git("mv plain.txt " + ShellQuoteForTest(accented)); // Windows file names cannot contain `>`.
+	fixture.Write(accented, "plain\nadded\n");
+#endif
+	// Staged, then put back: the index differs from the commit but the working file does not.
+	for (int index = 0; index < 6; ++index) fixture.Write("reverted" + std::to_string(index) + ".txt", "changed\n");
+	fixture.Git("add -A");
+	for (int index = 0; index < 6; ++index) fixture.Write("reverted" + std::to_string(index) + ".txt", "original\n");
+
+	const fs::path trace = fixture.temp.root / "trace.txt";
+	uam::VcsCommitStatus status;
+	{
+		const ScopedEnvVar tracing("GIT_TRACE", trace.string());
+		status = fixture.Status();
+	}
+	std::size_t diffs = 0;
+	const std::string log = uam::io::ReadTextFile(trace);
+	for (std::size_t at = 0; (at = log.find("built-in: git diff", at)) != std::string::npos; ++at) ++diffs;
+	UAM_ASSERT(diffs > 0 && diffs <= 2);
+
+	UAM_ASSERT_EQ(ChangedFile(status, "new.txt").previous_path, std::string("old.txt"));
+	UAM_ASSERT_EQ(ChangedFile(status, "new.txt").additions, 0);
+	UAM_ASSERT_EQ(ChangedFile(status, "new.txt").deletions, 0);
+	UAM_ASSERT_EQ(ChangedFile(status, "sub.txt").additions, 1);
+	UAM_ASSERT_EQ(ChangedFile(status, "sub.txt").deletions, 0);
+#ifndef _WIN32
+	UAM_ASSERT_EQ(ChangedFile(status, accented).additions, 1);
+#endif
+	UAM_ASSERT_EQ(ChangedFile(status, "reverted3.txt").additions, 0);
+	// The dialog agrees with the counts: a rename, not a whole new file.
+	const std::string diff = fixture.Diff("new.txt");
+	UAM_ASSERT(diff.find("rename from old.txt") != std::string::npos);
+	UAM_ASSERT(diff.find("+1") == std::string::npos);
+}
+
+#ifndef _WIN32
+UAM_TEST(VcsChatComparisonReadsOnlyTheFilesThatChanged)
+{
+	if (!GitAvailableForTests()) return;
+	VcsTestRepository fixture("uam-vcs-warm-review");
+	const fs::path log = fixture.temp.root / "read.log";
+	if (log.string().find_first_of(" '\"\\") != std::string::npos) return; // The filter command below is unquoted.
+	// Git passes a file through its clean filter exactly when it reads the file's content.
+	UAM_ASSERT(uam::io::WriteTextFile(fixture.temp.root / "clean.sh", "#!/bin/sh\necho \"$1\" >> " + log.string() + "\nexec cat\n"));
+	fs::permissions(fixture.temp.root / "clean.sh", fs::perms::owner_all);
+	fixture.Git("config filter.log.clean '" + (fixture.temp.root / "clean.sh").string() + " %f'");
+	fixture.Write(".gitattributes", "*.txt filter=log\n");
+	for (int index = 0; index < 5; ++index) fixture.Write("same" + std::to_string(index) + ".txt", "same\n");
+	fixture.Write("edited.txt", "before\n");
+	const fs::file_time_type earlier = fs::file_time_type::clock::now() - std::chrono::hours(1);
+	for (const fs::directory_entry& entry : fs::directory_iterator(fixture.repo))
+		if (entry.is_regular_file()) fs::last_write_time(entry.path(), earlier);
+	fixture.Git("add -A");
+	fixture.Git("commit -q -m initial");
+	std::string error;
+	UAM_ASSERT(uam::VcsCommitService().CaptureChatBaseline(fixture.app, fixture.chat, &error));
+	fixture.Write("edited.txt", "after\n");
+	const std::string index_before = uam::io::ReadTextFile(fixture.repo / ".git" / "index");
+	fs::remove(log);
+
+	UAM_ASSERT(fixture.Diff("edited.txt", "chat").find("-before\n+after") != std::string::npos);
+	UAM_ASSERT_EQ(uam::io::ReadTextFile(log), std::string("edited.txt\n"));
+	fs::remove(log);
+	const uam::VcsCommitStatus status = fixture.Status("chat");
+	UAM_ASSERT_EQ(status.changed_files.size(), static_cast<std::size_t>(1));
+	UAM_ASSERT_EQ(ChangedFile(status, "edited.txt").additions, 1);
+	UAM_ASSERT(uam::io::ReadTextFile(log).find("same") == std::string::npos);
+	UAM_ASSERT_EQ(uam::io::ReadTextFile(fixture.repo / ".git" / "index"), index_before);
+}
+
+UAM_TEST(VcsChatComparisonSeesAnEditMadeAsTheIndexWasWritten)
+{
+	if (!GitAvailableForTests()) return;
+	VcsTestRepository fixture("uam-vcs-same-second");
+	// Only size and time then tell Git that a file changed, as when an edit lands in the same second as `git add`.
+	fixture.Git("config core.checkStat minimal");
+	fixture.Git("config core.trustctime false");
+	const fs::file_time_type second = fs::file_time_type::clock::now() - std::chrono::hours(1);
+	fixture.Write("version.txt", "1.2.3\n");
+	fs::last_write_time(fixture.repo / "version.txt", second);
+	fixture.Git("add -A");
+	fixture.Git("commit -q -m initial");
+	std::string error;
+	UAM_ASSERT(uam::VcsCommitService().CaptureChatBaseline(fixture.app, fixture.chat, &error));
+	fixture.Write("version.txt", "1.2.9\n");
+	fs::last_write_time(fixture.repo / "version.txt", second);
+	fs::last_write_time(fixture.repo / ".git" / "index", second);
+	const uam::VcsCommitStatus status = fixture.Status("chat");
+	UAM_ASSERT_EQ(status.changed_files.size(), static_cast<std::size_t>(1));
+	UAM_ASSERT(fixture.Diff("version.txt", "chat").find("-1.2.3\n+1.2.9") != std::string::npos);
+}
+
+UAM_TEST(VcsChatComparisonLeavesFilesOutsideASparseCheckoutAlone)
+{
+	if (!GitAvailableForTests()) return;
+	VcsTestRepository fixture("uam-vcs-sparse-review");
+	fixture.Write("kept/a.txt", "before\n");
+	fixture.Write("left-out/b.txt", "b\n");
+	fixture.Git("add -A");
+	fixture.Git("commit -q -m initial");
+	if (!RunGitForTest(fixture.repo, "sparse-checkout set kept")) return; // Git before 2.25.
+	UAM_ASSERT(!fs::exists(fixture.repo / "left-out"));
+	std::string error;
+	UAM_ASSERT(uam::VcsCommitService().CaptureChatBaseline(fixture.app, fixture.chat, &error));
+	fixture.Write("kept/a.txt", "after\n");
+	const uam::VcsCommitStatus status = fixture.Status("chat");
+	UAM_ASSERT_EQ(status.changed_files.size(), static_cast<std::size_t>(1));
+	UAM_ASSERT_EQ(status.changed_files.front().path, std::string("kept/a.txt"));
+}
+#endif
+
 UAM_TEST(VcsCommitServiceShowsDiffForUntrackedFilesFromWorkspaceSubdirectories)
 {
 	if (!GitAvailableForTests())
@@ -3378,8 +3618,8 @@ UAM_TEST(GitCommandBuildersNeutraliseRepositoryConfiguredPrograms)
 		return argv;
 	};
 	UAM_ASSERT(uam::vcs::HardenedGitArgv({"--literal-pathspecs", "-C", "/w s", "diff", "--numstat", "--", "show"}, false) ==
-	           with({"--literal-pathspecs", "-C", "/w s", "diff", "--no-ext-diff", "--no-textconv", "--numstat", "--", "show"}));
-	UAM_ASSERT(uam::vcs::HardenedGitArgv({"show", "HEAD"}, false) == with({"show", "--no-ext-diff", "--no-textconv", "HEAD"}));
+	           with({"--literal-pathspecs", "-C", "/w s", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--numstat", "--", "show"}));
+	UAM_ASSERT(uam::vcs::HardenedGitArgv({"show", "HEAD"}, false) == with({"show", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "HEAD"}));
 	UAM_ASSERT(uam::vcs::HardenedGitArgv({"-c", "user.name=UAM", "show-ref", "diff"}, false) == with({"-c", "user.name=UAM", "show-ref", "diff"}));
 	UAM_ASSERT(uam::vcs::HardenedGitArgv({"status"}, true)[4] == std::string("core.hooksPath=NUL"));
 	UAM_ASSERT(uam::vcs::IsWindowsHostPlatform("Windows") && !uam::vcs::IsWindowsHostPlatform("linux"));
@@ -3389,15 +3629,15 @@ UAM_TEST(GitCommandBuildersNeutraliseRepositoryConfiguredPrograms)
 	const fs::path workspace = uam::paths::PathFromUtf8("/repo dir");
 	const std::string cwd = " -C " + uam::shell::EscapeArg(uam::paths::Utf8PathString(workspace)) + " ";
 	UAM_ASSERT_EQ(uam::vcs::HardenedGitShellCommandInDirectory(workspace, "--literal-pathspecs diff HEAD -- 'a b'"),
-	              prefix + cwd + "--literal-pathspecs diff --no-ext-diff --no-textconv HEAD -- 'a b'");
+	              prefix + cwd + "--literal-pathspecs diff --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ HEAD -- 'a b'");
 	UAM_ASSERT_EQ(uam::vcs::HardenedGitShellCommandInDirectory(workspace, "-c core.autocrlf=false apply --check p"),
 	              prefix + cwd + "-c core.autocrlf=false apply --check p");
 	UAM_ASSERT_EQ(uam::vcs::HardenedGitShellCommand("clone --quiet a b"), prefix + " clone --quiet a b");
 	// A quoted option value before the subcommand is one word, even when it contains spaces or the word diff.
 	UAM_ASSERT_EQ(uam::vcs::HardenedGitShellCommand("--work-tree='/a diff b' diff --name-status"),
-	              prefix + " --work-tree='/a diff b' diff --no-ext-diff --no-textconv --name-status");
+	              prefix + " --work-tree='/a diff b' diff --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ --name-status");
 	UAM_ASSERT_EQ(uam::vcs::HardenedGitShellCommand("--work-tree=\"C:\\a diff\\\\\" diff -z"),
-	              prefix + " --work-tree=\"C:\\a diff\\\\\" diff --no-ext-diff --no-textconv -z");
+	              prefix + " --work-tree=\"C:\\a diff\\\\\" diff --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ -z");
 	UAM_ASSERT_EQ(uam::vcs::HardenedGitShellCommandInDirectory(workspace, "status --porcelain=v1 -z"), prefix + cwd + "status --porcelain=v1 -z");
 }
 

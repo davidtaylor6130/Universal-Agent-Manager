@@ -312,6 +312,26 @@ UAM_TEST(SvnLineStatsFallBackToEachFileAndOlderPegSpelling)
 	UAM_ASSERT_EQ(scheduled[1].additions, 1);
 }
 
+UAM_TEST(SvnLineCountsIncludeChangedLinesThatLookLikeFileHeaders)
+{
+	const auto svn = [](const std::vector<std::string>&)
+	{
+		ProcessExecutionResult result;
+		result.ok = true;
+		result.exit_code = 0;
+		// A removed SQL comment `-- old` prints as `--- old`, and an added `++ i` as `+++ i`.
+		result.output = "Index: a.sql\n===\n--- a.sql\t(revision 1)\n+++ a.sql\t(working copy)\n@@ -1,2 +1,2 @@\n--- old\n-x\n+++ i\n+y\n"
+		                "Index: b.txt\n===\n--- b.txt\n+++ b.txt\n\nProperty changes on: b.txt\n___\nAdded: svn:keywords\n## -0,0 +1 ##\n+Id\n";
+		return result;
+	};
+	std::vector<uam::VcsChangedFile> files = {{"a.sql", "M", true}, {"b.txt", " M", true}};
+	uam::VcsCommitService::ApplySvnLineStatsForTests(svn, files);
+	UAM_ASSERT_EQ(files[0].additions, 2);
+	UAM_ASSERT_EQ(files[0].deletions, 2);
+	UAM_ASSERT_EQ(files[1].additions, 1);
+	UAM_ASSERT_EQ(files[1].deletions, 0);
+}
+
 UAM_TEST(SvnReadOnlyCommandsAvoidPromptsWithoutAllowingWritesOrDiffHelpers)
 {
 	using uam::command_safety::RiskLevel;
