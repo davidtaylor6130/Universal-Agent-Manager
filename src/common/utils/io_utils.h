@@ -537,6 +537,62 @@ namespace uam::io
 		std::erase_if(listings[key].temp_names, [&removed](const std::string& name) { return std::ranges::find(removed, name) != removed.end(); });
 	}
 
+	/// <summary>What a failed two-step replacement (Windows ReplaceFileW) left behind, after recovery.</summary>
+	enum class InterruptedReplaceOutcome
+	{
+		Unchanged, // The destination holds its previous file; the candidate may be discarded.
+		Installed, // The previous file was gone, so the candidate was installed: the replacement is complete.
+		Held       // The destination is missing; every surviving copy is kept outside any sweep.
+	};
+
+	/// <summary>Recovers from a replacement that failed after it may already have moved the destination aside.</summary>
+	/// <remarks>ReplaceFileW is not atomic: it can fail with the previous file moved to predecessor and nothing at the
+	/// destination. The previous file is put back first, so a failed save leaves it in place; without one the candidate
+	/// is installed. If neither can be moved, both are renamed to "&lt;name&gt;.held.&lt;token&gt;" and named in the error.
+	/// predecessor_is_evidence marks a caller-reserved path whose owner reports it, so only the restore is attempted.
+	/// Paths are native; move must not replace an existing target.</remarks>
+	template <typename Move>
+	inline InterruptedReplaceOutcome RecoverInterruptedReplace(const std::filesystem::path& destination, const std::filesystem::path& candidate,
+	    const std::filesystem::path& predecessor, bool predecessor_is_evidence, const Move& move, AtomicWriteResult& result)
+	{
+		const auto missing = [](const std::filesystem::path& value)
+		{
+			std::error_code error;
+			return std::filesystem::symlink_status(value, error).type() == std::filesystem::file_type::not_found;
+		};
+		std::string kept;
+		const auto hold = [&](const std::filesystem::path& value)
+		{
+			if (missing(value)) return;
+			std::filesystem::path held = destination;
+			held += ".held." + MakeTempWritePath(std::filesystem::path("x")).extension().string().substr(1);
+			const std::filesystem::path& where = move(value, held) ? held : value;
+			kept += (kept.empty() ? "" : ", ") + uam::paths::Utf8PathString(where.filename());
+		};
+		if (!missing(destination))
+		{
+			// Another writer recreated the destination after the previous file was moved aside.
+			if (!predecessor_is_evidence) hold(predecessor);
+			if (!kept.empty()) result.error += "; its previous file is kept beside it as " + kept;
+			return InterruptedReplaceOutcome::Unchanged;
+		}
+		if (!missing(predecessor) && move(predecessor, destination))
+		{
+			result.error += "; its previous file was restored";
+			return InterruptedReplaceOutcome::Unchanged;
+		}
+		if (predecessor_is_evidence) return InterruptedReplaceOutcome::Held;
+		if (missing(predecessor) && !missing(candidate) && move(candidate, destination))
+		{
+			result.error.clear();
+			return InterruptedReplaceOutcome::Installed;
+		}
+		hold(predecessor);
+		hold(candidate);
+		result.error += "; the destination is missing and its surviving copies are kept beside it as " + (kept.empty() ? std::string("(none)") : kept);
+		return InterruptedReplaceOutcome::Held;
+	}
+
 #if defined(_WIN32)
 
 	inline bool WriteAndSyncAtomicTemp(
@@ -605,29 +661,45 @@ namespace uam::io
 		return !sync_to_disk || ContinueAtomicWrite(hook, AtomicWriteStage::AfterFileSync, result);
 	}
 
-	inline bool ReplaceAtomicTemp(
+	// Test-only: ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 (1177) moves the destination aside first, as ReplaceFileW does when
+	// it fails there; any other value fails the replacement before anything moved.
+	inline thread_local DWORD t_replace_file_error_for_tests = 0;
+
+	/// <summary>Installs the candidate, moving an existing destination to predecessor_path.</summary>
+	/// <remarks>The predecessor path is always given to ReplaceFileW: without one, a partial failure can delete the
+	/// previous file before the candidate is in place.</remarks>
+	inline InterruptedReplaceOutcome ReplaceAtomicTemp(
 	    const std::filesystem::path& path,
 	    const std::filesystem::path& temp_path,
-	    const std::filesystem::path& backup_temp_path,
+	    const std::filesystem::path& predecessor_path,
 	    bool destination_exists,
-	    bool preserve_backup,
+	    bool predecessor_is_evidence,
 	    AtomicWriteResult& result, bool sync_to_disk = true)
 	{
 		std::filesystem::path native_path;
 		std::filesystem::path native_temp_path;
-		std::filesystem::path native_backup_temp_path;
+		std::filesystem::path native_predecessor_path;
 		if (!NativeFilePath(path, native_path, result.error) ||
 		    !NativeFilePath(temp_path, native_temp_path, result.error) ||
-		    (preserve_backup && !NativeFilePath(backup_temp_path, native_backup_temp_path, result.error))) return false;
-		const bool replaced = destination_exists
-		    ? ReplaceFileW(native_path.c_str(), native_temp_path.c_str(), preserve_backup ? native_backup_temp_path.c_str() : nullptr, sync_to_disk ? REPLACEFILE_WRITE_THROUGH : 0, nullptr, nullptr)
-		    : MoveFileExW(native_temp_path.c_str(), native_path.c_str(), sync_to_disk ? MOVEFILE_WRITE_THROUGH : 0);
-		if (!replaced)
+		    (destination_exists && !NativeFilePath(predecessor_path, native_predecessor_path, result.error))) return InterruptedReplaceOutcome::Unchanged;
+		const DWORD move_flags = sync_to_disk ? MOVEFILE_WRITE_THROUGH : 0;
+		if (!destination_exists)
 		{
-			result.error = "Failed to atomically replace destination: " + AtomicWriteSystemError(GetLastError());
-			return false;
+			if (MoveFileExW(native_temp_path.c_str(), native_path.c_str(), move_flags)) return InterruptedReplaceOutcome::Installed;
+			result.error = "Failed to atomically install destination: " + AtomicWriteSystemError(GetLastError());
+			return InterruptedReplaceOutcome::Unchanged;
 		}
-		return true;
+		DWORD error = t_replace_file_error_for_tests;
+		if (error == ERROR_UNABLE_TO_MOVE_REPLACEMENT_2) (void)MoveFileExW(native_path.c_str(), native_predecessor_path.c_str(), move_flags);
+		if (error == 0)
+		{
+			if (ReplaceFileW(native_path.c_str(), native_temp_path.c_str(), native_predecessor_path.c_str(), sync_to_disk ? REPLACEFILE_WRITE_THROUGH : 0, nullptr, nullptr))
+				return InterruptedReplaceOutcome::Installed;
+			error = GetLastError();
+		}
+		result.error = "Failed to atomically replace destination: " + AtomicWriteSystemError(error);
+		return RecoverInterruptedReplace(native_path, native_temp_path, native_predecessor_path, predecessor_is_evidence,
+		    [move_flags](const std::filesystem::path& from, const std::filesystem::path& to) { return MoveFileExW(from.c_str(), to.c_str(), move_flags) != FALSE; }, result);
 	}
 
 	/// Installs a recovery backup over its predecessor. A retained attribute-only witness may still
@@ -1195,16 +1267,17 @@ namespace uam::io
 		const bool destination_exists = !ec && status.type() != std::filesystem::file_type::not_found;
 		if (destination_exists && !std::filesystem::is_regular_file(status)) { result.error = "Destination must be a regular file."; return result; }
 		const std::filesystem::path backup_path = MakeBackupPath(path);
-		const std::filesystem::path backup_temp_path = MakeTempWritePath(backup_path);
 		if (!ContinueAtomicWrite(hook, AtomicWriteStage::BeforeReplace, result))
 		{
 			return result;
 		}
 
 #if defined(_WIN32)
-		if (!ReplaceAtomicTemp(path, temp_path, backup_temp_path, destination_exists, preserve_backup, result, sync_replace))
+		const std::filesystem::path predecessor_path = MakeTempWritePath(preserve_backup ? backup_path : path);
+		const InterruptedReplaceOutcome replaced = ReplaceAtomicTemp(path, temp_path, predecessor_path, destination_exists, false, result, sync_replace);
+		if (replaced != InterruptedReplaceOutcome::Installed)
 		{
-			RemoveAtomicTempNoThrow(temp_path);
+			if (replaced == InterruptedReplaceOutcome::Unchanged) RemoveAtomicTempNoThrow(temp_path);
 			return result;
 		}
 		result.primary_committed = true;
@@ -1252,25 +1325,23 @@ namespace uam::io
 		{
 			if (!preserve_backup)
 			{
-#if !defined(_WIN32)
 				RemoveAtomicTempNoThrow(predecessor_path);
-#endif
 				result.success = true;
 				result.primary_committed = true;
 				result.stage = AtomicWriteStage::Complete;
 				return result;
 			}
 #if defined(_WIN32)
-			std::filesystem::path native_backup_temp_path;
+			std::filesystem::path native_predecessor_path;
 			std::filesystem::path native_backup_path;
-			if (!NativeFilePath(backup_temp_path, native_backup_temp_path, result.error) ||
+			if (!NativeFilePath(predecessor_path, native_predecessor_path, result.error) ||
 			    !NativeFilePath(backup_path, native_backup_path, result.error))
 			{
 				result.success = true;
 				result.backup_degraded = true;
 				return result;
 			}
-			if (!InstallBackupReplacing(native_backup_temp_path, native_backup_path))
+			if (!InstallBackupReplacing(native_predecessor_path, native_backup_path))
 			{
 				result.error = "Destination was saved, but its recovery backup could not be installed: " + AtomicWriteSystemError(GetLastError());
 				result.success = true;
@@ -1385,7 +1456,7 @@ namespace uam::io
 #if defined(_WIN32)
 		// Capture predecessors for secondary files too. Failed ReplaceFileW can be partial:
 		// do not delete either possible evidence location after replacement permission.
-		if (!ReplaceAtomicTemp(destination, candidate, evidence, destination_exists, destination_exists, result, sync_replace)) return result;
+		if (ReplaceAtomicTemp(destination, candidate, evidence, destination_exists, true, result, sync_replace) != InterruptedReplaceOutcome::Installed) return result;
 		result.primary_committed = true;
 #else
 		// The reserved private evidence path holds a fallback's kept predecessor, so retained evidence covers it.
@@ -1602,8 +1673,6 @@ namespace uam::io
 		CleanupAbandonedAtomicTempsThrottled(path);
 
 		const std::filesystem::path temp_path = MakeTempWritePath(path);
-		const std::filesystem::path backup_path = MakeBackupPath(path);
-		const std::filesystem::path backup_temp_path = MakeTempWritePath(backup_path);
 		if (!WriteAndSyncAtomicTemp(temp_path, content, hook, result, sync_to_disk))
 		{
 			if (!result.interrupted)
