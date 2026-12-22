@@ -1268,7 +1268,7 @@ export function VcsCommitPanel() {
             <span className="block font-medium" style={{ color: 'var(--text)' }}>{commit.subject || commit.commit.slice(0, 12)}</span>
             {commit.files.length > 0 && <ul aria-label={`Files in ${commit.subject || commit.commit.slice(0, 12)}`} className="mt-1 font-mono text-xs" style={{ color: 'var(--text-2)' }}>
               {/* Every file of every commit, in full (David, 2026-12-15): the dialog body scrolls when the list is long. */}
-              {commit.files.map((file) => <li key={file} className="break-words">{file}</li>)}
+              {commit.files.map((file) => <li key={file} className="whitespace-pre-wrap break-words">{file}</li>)}
             </ul>}
           </li>)}
         </ol>

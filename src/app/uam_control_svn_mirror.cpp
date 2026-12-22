@@ -34,6 +34,14 @@ namespace uam::uam_control_svn_mirror
 			return commits;
 		}
 
+		/// A path on one bounded line, with the spaces that are part of its name.
+		std::string PathLine(std::string path)
+		{
+			std::ranges::replace_if(path, [](char ch) { return ch == '\r' || ch == '\n'; }, ' ');
+			path.resize(uam::strings::Utf8Prefix(path, kMaxFileBytes).size());
+			return path;
+		}
+
 		struct MirrorChat
 		{
 			std::filesystem::path repository, checkout;
@@ -109,13 +117,13 @@ namespace uam::uam_control_svn_mirror
 		}
 		const std::string path = preview.value("svnPath", std::string{});
 		std::string question = "Publish " + std::to_string(requested.size()) + (requested.size() == 1 ? " commit" : " commits") + " to SVN path " +
-		    (path.empty() ? std::string("the repository root") : uam::strings::SafeLine(path, kMaxFileBytes, true)) + (requested.size() == 1 ? ", as one revision?" : ", one revision each, in this order?");
+		    (path.empty() ? std::string("the repository root") : PathLine(path)) + (requested.size() == 1 ? ", as one revision?" : ", one revision each, in this order?");
 		for (std::size_t index = 0; index < requested.size(); ++index)
 		{
 			const nlohmann::json& commit = preview["commits"][index];
 			question += "\n" + std::to_string(index + 1) + ". " + uam::strings::SafeLine(commit.value("subject", std::string{}), kMaxSubjectBytes, true);
 			for (const auto& file : commit.value("files", nlohmann::json::array()))
-				if (file.is_string()) question += "\n    " + uam::strings::SafeLine(file.get<std::string>(), kMaxFileBytes, true);
+				if (file.is_string()) question += "\n    " + PathLine(file.get<std::string>());
 		}
 		if (question.size() > kMaxCardBytes)
 		{
@@ -136,10 +144,10 @@ namespace uam::uam_control_svn_mirror
 			const nlohmann::json& commit = preview["commits"][index];
 			nlohmann::json files = nlohmann::json::array();
 			for (const auto& file : commit.value("files", nlohmann::json::array()))
-				if (file.is_string()) files.push_back(uam::strings::SafeLine(file.get<std::string>(), kMaxFileBytes, true));
+				if (file.is_string()) files.push_back(PathLine(file.get<std::string>()));
 			commits.push_back({{"commit", commit.value("commit", std::string{})}, {"subject", uam::strings::SafeLine(commit.value("subject", std::string{}), kMaxSubjectBytes, true)}, {"files", std::move(files)}});
 		}
-		return {{"svnPath", uam::strings::SafeLine(preview.value("svnPath", std::string{}), kMaxFileBytes, true)}, {"commits", std::move(commits)}};
+		return {{"svnPath", PathLine(preview.value("svnPath", std::string{}))}, {"commits", std::move(commits)}};
 	}
 
 	Work MakeWork(std::string_view method, const std::filesystem::path& data_root, const ChatSession& chat, const nlohmann::json& arguments,

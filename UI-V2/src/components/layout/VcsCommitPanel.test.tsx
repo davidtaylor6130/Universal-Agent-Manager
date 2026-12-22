@@ -924,6 +924,15 @@ describe('SVN through Git', () => {
     expect(host.querySelector('.uam-rv-alert')).toBeNull()
   })
 
+  it('shows the spaces that belong to a file name in the Publish list', async () => {
+    useAppStore.setState({ getSvnMirrorState: vi.fn(async () => state({ commits: [{ commit: 'c1', subject: 'Remove notes', files: [' notes.txt'] }] })) })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await act(async () => buttonByText('Publish to SVN')!.click())
+    const file = dialog()!.querySelector('ul[aria-label="Files in Remove notes"] > li')!
+    expect(file.textContent).toBe(' notes.txt')
+    expect(file.classList.contains('whitespace-pre-wrap')).toBe(true)
+  })
+
   it('names the commits already in SVN when a Publish fails part-way', async () => {
     useAppStore.setState({ getSvnMirrorState: vi.fn(async () => state()), publishSvnMirror: vi.fn(async (): Promise<PublishResult> => ({ ok: false, error: 'SVN refused the commit.', published: [{ commit: 'c1', revision: 12 }, { commit: 'c2', revision: 14 }], changed: false })) })
     await act(async () => root.render(<VcsCommitPanel />))

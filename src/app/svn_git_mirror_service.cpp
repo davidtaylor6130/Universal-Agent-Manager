@@ -260,9 +260,10 @@ namespace uam
 			return uam::hashing::Hex64Padded(uam::hashing::Fnv1a64(text));
 		}
 
+		/// svn prints Windows' own separators there; elsewhere a backslash is an ordinary character of a file name.
 		std::string SlashPath(std::string text)
 		{
-			std::replace(text.begin(), text.end(), '\\', '/');
+			if constexpr (uam::paths::kHostUsesWindowsPathRules) std::replace(text.begin(), text.end(), '\\', '/');
 			while (text.starts_with("./")) text.erase(0, 2);
 			if (text == ".") text.clear();
 			return text;
@@ -1984,11 +1985,12 @@ namespace uam
 				return commits;
 			}
 
-			/// Many paths through a --targets file: no command-line limit, no option or peg-revision reading of names.
+			/// Many paths through a --targets file: no command-line limit, no option or peg-revision reading of names. svn trims
+			/// the spaces around each line, so `./` and the peg's `@` keep the ones that belong to the name.
 			void TargetsCommand(const std::string& svn_path, std::vector<std::string> args, const std::vector<std::string>& paths)
 			{
 				std::string text;
-				for (const auto& path : paths) text += Peg(path) + "\n";
+				for (const auto& path : paths) text += "./" + Peg(path) + "\n";
 				const fs::path targets = m_home / "targets.txt";
 				if (!WriteFileBytes(targets, text)) throw MirrorError{"UAM could not write the SVN mirror's records."};
 				args.push_back("--targets");
@@ -1996,16 +1998,61 @@ namespace uam
 				SvnOrThrow(Bridge(svn_path), std::move(args));
 			}
 
-			std::vector<std::pair<char, std::string>> StatusLines(const std::string& output)
+			struct StatusEntry
 			{
-				std::vector<std::pair<char, std::string>> lines;
-				std::istringstream stream(output);
-				for (std::string line; std::getline(stream, line);)
+				std::string path, item, properties;
+			};
+
+			/// `svn status` of the bridge as XML, which is UTF-8 on every platform and gives each name exactly.
+			std::vector<StatusEntry> Status(const std::string& svn_path, std::vector<std::string> args)
+			{
+				args.insert(args.begin(), {"status", "--xml"});
+				std::vector<StatusEntry> entries;
+				const std::string xml = SvnOrThrow(Bridge(svn_path), std::move(args));
+				for (const auto& entry : XmlElements(xml, "entry"))
+					for (const auto& status : XmlElements(entry.body, "wc-status"))
+						entries.push_back({BridgeRelative(svn_path, XmlAttribute(entry.tag, "path")), XmlAttribute(status.tag, "item"), XmlAttribute(status.tag, "props")});
+				return entries;
+			}
+
+			/// What `svn commit` would send must be the Git commit's own changes, no more and no less, or nothing is written.
+			void RequireSameChanges(const std::string& target, const std::string& commit, const std::vector<Change>& changes, const std::set<std::string>& new_folders)
+			{
+				std::map<std::string, const Change*> expected;
+				for (const auto& change : changes) expected[change.path] = &change;
+				std::set<std::string> added, deleted, modified;
+				const auto unexpected = [&](const std::string& item) { return MirrorError{"SVN would record other changes than " + Subject(commit) + " makes, so it was not published.", "svn status: unexpected " + item}; };
+				for (const auto& entry : Status(target, {"--", "."}))
 				{
-					if (!line.empty() && line.back() == '\r') line.pop_back();
-					if (line.size() > 8) lines.emplace_back(line[0], SlashPath(line.substr(8)));
+					const auto found = expected.find(entry.path);
+					const char git = found == expected.end() ? '\0' : found->second->status;
+					if (entry.item == "added")
+					{
+						if (git != 'A' && !new_folders.contains(entry.path)) throw unexpected(entry.item);
+						added.insert(entry.path);
+					}
+					else if (entry.item == "deleted")
+					{
+						// SVN lists a folder the commit emptied as well as, or instead of, the files in it.
+						const std::string inside = entry.path + "/";
+						if (git != 'D' && std::none_of(changes.begin(), changes.end(), [&](const Change& change) { return change.status == 'D' && change.path.starts_with(inside); })) throw unexpected(entry.item);
+						deleted.insert(entry.path);
+					}
+					else if (entry.item == "replaced") throw unexpected(entry.item);
+					else if (entry.item == "modified" || entry.properties == "modified")
+					{
+						// SVN also calls a file modified whose stored text it would write differently today, though it was not touched.
+						std::string text;
+						if (git != 'M' && (entry.properties == "modified" || !ReadFileBytes(Bridge(target) / uam::paths::PathFromUtf8(entry.path), text) || text != GitOrThrow({"cat-file", "blob", commit + ":" + entry.path}))) throw unexpected(entry.item);
+						modified.insert(entry.path);
+					}
 				}
-				return lines;
+				for (const auto& change : changes)
+				{
+					bool listed = change.status == 'A' ? added.contains(change.path) : change.status == 'D' ? deleted.contains(change.path) : modified.contains(change.path) || change.old_mode != change.new_mode;
+					for (std::size_t slash = change.path.find('/'); !listed && change.status == 'D' && slash != std::string::npos; slash = change.path.find('/', slash + 1)) listed = deleted.contains(change.path.substr(0, slash));
+					if (!listed) throw MirrorError{"SVN would not record every change " + Subject(commit) + " makes, so it was not published.", "svn status: a change is missing"};
+				}
 			}
 
 			/// Moves the bridge from the parent's tree to the commit's and schedules the matching SVN operations.
@@ -2047,10 +2094,10 @@ namespace uam
 				// An explicit `svn add` adds an ignored file without complaint, so SVN's own status decides first.
 				for (std::size_t first = 0; first < added.size(); first += kArgumentChunk)
 				{
-					std::vector<std::string> args{"status", "--no-ignore", "--"};
+					std::vector<std::string> args{"--no-ignore", "--"};
 					for (std::size_t index = first; index < std::min(added.size(), first + kArgumentChunk); ++index) args.push_back(Peg(added[index]));
-					for (const auto& [code, path] : StatusLines(SvnOrThrow(bridge, std::move(args))))
-						if (code == 'I') throw MirrorError{IgnoredMessage(path)};
+					for (const auto& entry : Status(target, std::move(args)))
+						if (entry.item == "ignored") throw MirrorError{IgnoredMessage(entry.path)};
 				}
 				if (!added.empty()) TargetsCommand(target, {"add", "-q"}, added);
 				if (!deleted.empty()) TargetsCommand(target, {"rm", "-q", "--force"}, deleted);
@@ -2062,21 +2109,27 @@ namespace uam
 				}
 				// Git cannot hold an empty folder, so a versioned folder the commit emptied is gone from disk: delete it in SVN.
 				std::vector<std::string> emptied;
-				for (const auto& [code, path] : StatusLines(SvnOrThrow(bridge, {"status", "--", "."})))
+				for (const auto& entry : Status(target, {"--", "."}))
 				{
 					std::error_code error;
-					if (code == '!' && !fs::exists(fs::symlink_status(bridge / uam::paths::PathFromUtf8(path), error))) emptied.push_back(path);
+					if (entry.item == "missing" && !fs::exists(fs::symlink_status(bridge / uam::paths::PathFromUtf8(entry.path), error))) emptied.push_back(entry.path);
 				}
 				if (!emptied.empty()) TargetsCommand(target, {"rm", "-q", "--force"}, emptied);
+				RequireSameChanges(target, commit, changes, folder_set);
 			}
 
+			/// svn lists the paths it sends first, and a path can hold the same words, so only the last whole line counts.
 			static std::optional<long long> CommittedRevision(const std::string& output)
 			{
-				static const std::regex kCommitted("revision ([0-9]+)\\.");
-				std::smatch match;
-				long long revision = 0;
-				if (std::regex_search(output, match, kCommitted) && ParseRevision(match[1].str(), revision)) return revision;
-				return std::nullopt;
+				static const std::regex kCommitted("Committed revision ([0-9]+)\\.");
+				std::optional<long long> committed;
+				for (const auto& line : SplitLines(output))
+				{
+					std::smatch match;
+					long long revision = 0;
+					if (std::regex_match(line, match, kCommitted) && ParseRevision(match[1].str(), revision)) committed = revision;
+				}
+				return committed;
 			}
 
 			static bool Contains(const std::string& text, std::string_view code) { return text.find(code) != std::string::npos; }
@@ -2774,9 +2827,9 @@ namespace uam
 				SvnGitMirrorChatCommit entry;
 				entry.commit = commit;
 				entry.subject = Trim(reader.GitOrThrow({"log", "-1", "--format=%s", commit}));
-				std::istringstream files(reader.GitOrThrow({"-c", "core.quotePath=false", "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", commit}));
-				for (std::string file; std::getline(files, file);)
-					if (!Trim(file).empty()) entry.files.push_back(Trim(file));
+				std::istringstream files(reader.GitOrThrow({"diff-tree", "--no-commit-id", "--name-only", "-z", "-r", "--root", commit}));
+				for (std::string file; std::getline(files, file, '\0');)
+					if (!file.empty()) entry.files.push_back(std::move(file));
 				state.commits.push_back(std::move(entry));
 			}
 			state.ok = true;

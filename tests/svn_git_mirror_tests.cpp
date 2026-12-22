@@ -2006,6 +2006,63 @@ namespace
 		std::cout << "PASS: MirrorAppliesIgnoreRulesOfAStoppedPull\n";
 	}
 
+	/// Names SVN accepts and that SVN's text output, target files or Git's path syntax could misread.
+	void MirrorHandlesUnusualFileNames()
+	{
+		Fixture f;
+		const std::vector<std::string> names{"dev-disk\\x2duuid.mount", " notes.txt", "notes.txt", "trailing ", ":colon.txt", "quote\"d.txt", "Report revision 2024.txt", "Committed revision 9.", "d i r\\x/ in side.txt"};
+		for (const auto& name : names) WriteAll(f.checkout / name, name + "\n");
+		f.Svn({"add", "-q", "--force", "--", ".@"}, f.checkout);
+		f.Svn({"commit", "-m", "Unusual names", "--", ".@"}, f.checkout); // r3
+		f.Svn({"update", "--", ".@"}, f.checkout);
+		const MirrorChat chat = MakeMirrorChat(f, "chat", "agents/names");
+		for (const auto& name : names) Check(ReadAll(chat.worktree / name) == name + "\n", "the chat has '" + name + "'");
+
+		// Deleting ` notes.txt` keeps `notes.txt`, and the preview names the right one.
+		fs::remove(chat.worktree / " notes.txt");
+		ChatCommit(f, chat.worktree, {{"Report revision 2024.txt", "edited\n"}, {"new\\file.txt", "n\n"}, {" new.txt", "n\n"}, {":!new", "n\n"}, {"Committed revision 7.", "n\n"}, {"sub revision 3./x", "n\n"}}, "Unusual changes");
+		const auto state = uam::ReadSvnGitMirrorChatState(f.Scope(), chat.repository, chat.branch, f.runner);
+		const std::set<std::string> listed = state.commits.empty() ? std::set<std::string>{} : std::set<std::string>(state.commits[0].files.begin(), state.commits[0].files.end());
+		Check(state.ok && listed == std::set<std::string>{" new.txt", " notes.txt", ":!new", "Committed revision 7.", "Report revision 2024.txt", "new\\file.txt", "sub revision 3./x"}, "the preview gives each name exactly");
+		nlohmann::json preview{{"svnPath", "trunk"}, {"commits", {{{"commit", state.commits[0].commit}, {"subject", "s"}, {"files", state.commits[0].files}}}}};
+		std::string refusal;
+		const nlohmann::json arguments{{"commits", {state.commits[0].commit}}};
+		Check(uam::uam_control_svn_mirror::CardQuestion("svn_publish", arguments, preview, refusal).find("\n     notes.txt\n") != std::string::npos &&
+		        uam::uam_control_svn_mirror::CardData("svn_publish", arguments, preview)["commits"][0]["files"][1] == " notes.txt", "so does the agent's card");
+		ChatCommit(f, chat.worktree, {{"README.txt", "second\n"}}, "Second");
+		const auto published = PublishChat(f, chat, "trunk");
+		Check(published.ok && published.published.size() == 2 && published.published[0].second == 4 && published.published[1].second == 5, "both commits publish with their own revisions: " + published.error + " [" + published.diagnostic + "]");
+		const std::set<std::string> files = SvnFilesAt(f, "trunk", 5);
+		Check(files.contains("notes.txt") && !files.contains(" notes.txt") && files == TreeFiles(f, published, published.upstream_ref), "SVN holds exactly the branch's files");
+		std::cout << "PASS: MirrorHandlesUnusualFileNames\n";
+	}
+
+	/// Before `svn commit`, what SVN would send is compared with the Git commit; a difference publishes nothing.
+	void PublishRefusesWhenSvnWouldRecordOtherChanges()
+	{
+		for (const bool wrong_file : {true, false})
+		{
+			Fixture f;
+			const MirrorChat chat = MakeMirrorChat(f, "chat", "agents/other");
+			fs::remove(chat.worktree / "README.txt");
+			ChatCommit(f, chat.worktree, {{"id.txt", "$Id$\nmore\n"}, {"new/a.txt", "a\n"}}, "Mixed");
+			f.intercept = [&](const uam::SvnGitMirrorCommand& command) -> std::optional<std::pair<bool, std::string>>
+			{
+				if (command.git || command.args.front() != "rm") return std::nullopt;
+				// svn removes another file than the one named, or as well as it.
+				if (wrong_file) f.Svn({"rm", "-q", "--force", "--", "run.sh@"}, command.directory);
+				else f.Svn({"revert", "-q", "--", "id.txt@"}, command.directory);
+				return std::nullopt;
+			};
+			const auto refused = PublishChat(f, chat, "trunk");
+			f.intercept = nullptr;
+			Check(!refused.ok && refused.published.empty() && f.Youngest() == 2 && refused.error.starts_with(wrong_file ? "SVN would record other changes than \"Mixed\"" : "SVN would not record every change \"Mixed\""), "nothing is published: " + refused.error);
+			const auto published = PublishChat(f, chat, "trunk");
+			Check(published.ok && f.Youngest() == 3, "the bridge is clean again and the commit publishes: " + published.error);
+		}
+		std::cout << "PASS: PublishRefusesWhenSvnWouldRecordOtherChanges\n";
+	}
+
 	/// Only SVN's rules decide what SVN ignores: a committed `.gitignore` or the person's own Git exclude file does not.
 	void PublishIgnoresGitignoreFiles()
 	{
@@ -2227,6 +2284,8 @@ int main(int argc, char** argv)
 		    {"MirrorKeepsEachPathsOwnIgnoreRules", MirrorKeepsEachPathsOwnIgnoreRules},
 		    {"MirrorKeepsSpacesInIgnorePatterns", MirrorKeepsSpacesInIgnorePatterns},
 		    {"MirrorAppliesIgnoreRulesOfAStoppedPull", MirrorAppliesIgnoreRulesOfAStoppedPull},
+		    {"MirrorHandlesUnusualFileNames", MirrorHandlesUnusualFileNames},
+		    {"PublishRefusesWhenSvnWouldRecordOtherChanges", PublishRefusesWhenSvnWouldRecordOtherChanges},
 		    {"PublishIgnoresGitignoreFiles", PublishIgnoresGitignoreFiles},
 		};
 		for (const auto& [name, run] : cases)
