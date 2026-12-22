@@ -3340,6 +3340,16 @@ UAM_TEST(CommandSafetyClassifiesReadsWritesNetworkAndTierEnforcement)
 	UAM_ASSERT_EQ(ClassifyCommand("npm test"), RiskLevel::Warn);
 	UAM_ASSERT_EQ(ClassifyCommand("make build"), RiskLevel::Warn);
 	UAM_ASSERT_EQ(ClassifyCommand("mkdir build"), RiskLevel::Warn);
+	// The program is found through quotes, options before the verb, runners and blocks.
+	for (const char* command : {"\"npm\" install lodash", "npm --prefix app install", "npm --prefix=app install", "npm -C app i lodash", "npm --silent ci", "\"git\" reset --hard", "'rm' -rf build",
+	         "\"rm\" -rf build", "uv pip install x", "uv tool install x", "pip --quiet install x", "yarn", "yarn workspace app add x", "cargo +nightly install x", "npm exec x", "npm dlx x",
+	         "uv run git reset --hard", "uv run --with x rm -rf build", "poetry run python x.py", "hatch run rm x", "arch -x86_64 rm -rf build", "trap 'rm x' EXIT", "coproc rm x",
+	         "try { rm x }", "ForEach-Object { rm x }", "timeout 60 npm --prefix app install", "setsid rm x", "watch rm x", "cmd /d /c del x", "git-push", "hub push",
+	         "$TOOL x", "\"$TOOL\" x", "%TOOL% x", "npm \"install", "echo 'https://example.invalid'"})
+		if (ClassifyCommand(command) != RiskLevel::WarnHigh) throw TestFailure("Not high risk: " + std::string(command));
+	for (const char* command : {"npm run install-check", "npm --prefix app test", "npm --silent run build", "npm run ci", "\"npm\" test", "uv run pytest", "uv run ruff check src", "poetry run pytest -k rm",
+	         "yarn test", "yarn workspace app test", "cargo test add", "timeout 60 npm test", "echo rm", "mkdir git", "make -C app all"})
+		if (ClassifyCommand(command) != RiskLevel::Warn) throw TestFailure("Not left to the reviewer: " + std::string(command));
 
 	UAM_ASSERT(!RequiresApproval(Tier::Off));
 	UAM_ASSERT(!RequiresApproval(Tier::AcceptEdits));

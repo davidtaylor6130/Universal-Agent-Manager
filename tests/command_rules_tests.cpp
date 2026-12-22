@@ -450,6 +450,121 @@ UAM_TEST(CommandRulesRemoteCommitRuleCoversReviewedForms)
 	UAM_ASSERT(unknown.reason.find("push") != std::string::npos);
 }
 
+UAM_TEST(CommandRulesReadGitAndSvnMessagesAsText)
+{
+	const std::vector<rules::Rule> defaults = rules::DefaultRules();
+	// Naming a file or a topic is not using it: the file added, the message written and the text searched for stay text,
+	// also over several lines, with punctuation, and through the here-document form agents use for long messages.
+	for (const std::string_view command : {
+	         "git add credentials.ts", "git add src/credentials.ts src/login.ts", "git diff -- src/credential-form.tsx", "git checkout -b credential-page",
+	         "git -C app add credentials.ts", "git commit -m \"Add credentials page\"", "git commit -m 'Add credentials page'", "git commit -am \"Document ~/.ssh/config\"",
+	         "git commit --message=\"Explain .ssh/config\"", "git commit -m \"Update the guide (see ~/.ssh/config); part 2\"", "git commit -m \"It\xE2\x80\x99s now read from ~/.ssh/config & kept\"",
+	         "git commit -m \"Title\n\nGit credentials are read from ~/.ssh/config\"", "git commit -m 'Title\n\nGit credentials are read from ~/.ssh/config'",
+	         "git commit -m \"$(cat <<'EOF'\nDon't read ~/.ssh/config twice\n\n- `git push --force` stays refused (really)\nGit credentials are kept\n\nEOF\n)\"",
+	         "git commit -m \"never push with --force\"", "git tag -a v1 -m \"Read ~/.ssh/config\"", "git log --grep \".ssh/\"", "git log -S \"~/.ssh/\" --oneline", "git grep \".ssh/\" -- src",
+	         "rg \"credential|~/.ssh/\" src", "gh pr create --title \"Fix auth for token\" --body \"Reads ~/.ssh/config\"", "gh issue create -t \"Ask for .aws/credentials\" -b x"})
+	{
+		const rules::Decision decision = rules::Evaluate(defaults, CommandContext(command));
+		if (decision.outcome != rules::Outcome::NoMatch) throw TestFailure("Text was read as a command or a file: " + std::string(command) + " (" + decision.rule_id + ")");
+	}
+	// The commands themselves, files named outside a message, and text that some shell would run are still found.
+	for (const std::string_view command : {
+	         "git -C repo credential fill", "git --no-pager credential-osxkeychain get", "git-credential-store get", "git commit -m x -- .ssh/id_rsa", "git add .ssh/id_rsa",
+	         "git commit -F ~/.ssh/id_rsa", "git commit -m \"x\" --file C:\\Users\\me\\.ssh\\id_rsa", "grep -f ~/.ssh/id_rsa x", "grep key ~/.ssh/id_rsa", "git commit -m \"$(cat ~/.ssh/id_rsa)\"",
+	         "git commit -m \"$(git push --force)\"", "git commit -m \"$(cat <<EOF\n$(git push --force)\nEOF\n)\"", "git commit -m \"$(cat <<'EOF'\nDon't\nEOF\n)\" && git push --force",
+	         "git commit -m 'x & git push --force'", "git commit -m \"a\\\" ; git push --force ; echo \\\"\"", "git commit -m \"a\xE2\x80\x9C ; git push --force ; echo \xE2\x80\x9D\"",
+	         "git commit 'a\"b' -m \"x & git push --force\"", "git commit -m \"\\$(git push --force)\"", "bash -c \"$(cat <<'EOF'\ngit push --force\nEOF\n)\"", "cat <<'EOF' | bash\ngit push --force\nEOF"})
+	{
+		if (OutcomeFor(defaults, command) != rules::Outcome::Deny) throw TestFailure("Default rules did not deny: " + std::string(command));
+	}
+}
+
+UAM_TEST(CommandRulesFindGitSvnAndGitHubCommandsInEverySpelling)
+{
+	const std::vector<rules::Rule> none;
+	for (const std::string_view command : {
+	         "git subtree --prefix lib push", "git subtree --prefix=lib push origin main", "git subtree -P lib push", "git svn --username bob dcommit", "git svn -q dcommit", "git lfs --verbose push origin main",
+	         "svn --password-from-stdin commit", "svn --password-from-stdin --username bob commit -m x", "gh pr close 3 -d", "gh pr close -dc done 3", "gh pr close 3 --delete-branch=true",
+	         "gh release new v1", "gh repo new x --source=. --push", "gh api -XPUT repos/o/r/pulls/1/merge", "gh api repos/o/r/merges --raw-field=base=main", "\"git\" push", "\"/usr/bin/git\" push", "'svn' ci"})
+	{
+		const rules::Decision decision = rules::Evaluate(none, CommandContext(command));
+		if (decision.outcome != rules::Outcome::AskUser || !decision.remote_commit) throw TestFailure("Remote commit did not ask: " + std::string(command));
+	}
+	for (const std::string_view command : {"git subtree --prefix lib split", "git svn --username bob fetch", "svn --password-from-stdin update", "gh pr close 3 --comment done", "gh api -i repos/o/r"})
+	{
+		const rules::Decision decision = rules::Evaluate(none, CommandContext(command));
+		if (decision.outcome != rules::Outcome::NoMatch) throw TestFailure("Local form was held: " + std::string(command) + " (" + decision.reason + ")");
+	}
+	const std::vector<rules::Rule> defaults = rules::DefaultRules();
+	for (const std::string_view command : {"git push -fu origin main", "git push -uf origin main", "git -C repo push -fu", "\"git\" push --force", "git-push --force", "hub push -f", "gh --hostname example.test auth token"})
+	{
+		if (OutcomeFor(defaults, command) != rules::Outcome::Deny) throw TestFailure("Default rules did not deny: " + std::string(command));
+	}
+	// The key folder itself might be copied with everything in it, or only listed, so it asks.
+	for (const std::string_view command : {"cp -r ~/.ssh .", "tar czf keys.tgz ~/.ssh", "zip -r keys.zip .ssh", "cp -r ~/.ssh/ .", "cp -r C:\\Users\\me\\.ssh x"})
+	{
+		const rules::Outcome outcome = OutcomeFor(defaults, command);
+		if (outcome != rules::Outcome::AskUser && outcome != rules::Outcome::Deny) throw TestFailure("The key folder passed: " + std::string(command));
+	}
+	UAM_ASSERT(OutcomeFor(defaults, "ls ~/.ssh") == rules::Outcome::AskUser);
+	UAM_ASSERT(OutcomeFor(defaults, "cp -r .sshd-notes x") == rules::Outcome::NoMatch);
+	// A rule for `git push` covers the same command written with Git's own options or under its other names.
+	const std::vector<rules::Rule> push = {MakeRule("deny-push", rules::Action::Deny, rules::Tool::Command, "git push")};
+	for (const std::string_view command : {"git push", "git -C repo push", "git --git-dir=.git push origin", "git -c a.b=c push", "git-push origin", "hub push", "uv run git push"})
+		if (OutcomeFor(push, command) != rules::Outcome::Deny) throw TestFailure("The rule missed: " + std::string(command));
+	for (const std::string_view command : {"git stash push", "git add push", "git -C push status"})
+		if (OutcomeFor(push, command) != rules::Outcome::NoMatch) throw TestFailure("The rule matched another command: " + std::string(command));
+}
+
+UAM_TEST(CommandRulesFindTheProgramBehindRunnersAndBlocks)
+{
+	const std::vector<rules::Rule> defaults = rules::DefaultRules();
+	for (const std::string_view command : {
+	         "uv run git push --force", "uv run --with x git push --force", "poetry run git push --force", "pipenv run git push --force", "pdm run git push --force", "hatch run git push --force",
+	         "conda run -n base git push --force", "bundle exec git push --force", "npx git push --force", "npm exec -- git push --force", "arch -x86_64 git push --force", "docker exec -it box git push --force",
+	         "trap 'git push --force' EXIT", "coproc git push --force", "coproc NAME { git push --force; }", "try { git push --force } catch { }", "try {git push --force}",
+	         "1..3 | ForEach-Object { git push --force }", "1..3 | % { git push --force }", "if ($x) { git push --force }", "env -S 'git push --force'", "find . -exec git push --force ;",
+	         "sudo -u ci env A=1 xargs git push --force", "sh -o pipefail -c 'git push --force'", "bash -c -o pipefail 'git push --force'", "su ci -c 'git push --force'"})
+	{
+		if (OutcomeFor(defaults, command) != rules::Outcome::Deny) throw TestFailure("The command behind the runner was not found: " + std::string(command));
+	}
+	for (const std::string_view command : {
+	         "powershell -NonInteractive -Command \"gh auth token\"", "powershell -NoProfile -ExecutionPolicy Bypass -Command \"gh auth token\"", "pwsh -nop -c gh auth token", "pwsh -com 'gh auth token'",
+	         "powershell /NoProfile /Command \"gh auth token\"", "powershell --Command \"gh auth token\"", "powershell -NoProfile \"gh auth token\"", "powershell -Command \"& { gh auth token }\"",
+	         "cmd /c \"gh auth token\"", "cmd /d /s /c gh auth token", "cmd /d/c gh auth token", "cmd //c \"gh auth token\"", "cmd /k gh auth token"})
+	{
+		if (OutcomeFor(defaults, command) != rules::Outcome::Deny) throw TestFailure("The command in the shell string was not found: " + std::string(command));
+	}
+	// A script UAM cannot place or read waits for the user.
+	for (const std::string_view command : {"powershell -", "powershell -NoProfile -EncodedCommand ZQBj", "pwsh -Command -"})
+		if (OutcomeFor(defaults, command) != rules::Outcome::AskUser) throw TestFailure("Unread script did not ask: " + std::string(command));
+	// The words after a program that runs nothing are its arguments.
+	const std::vector<rules::Rule> rm = {MakeRule("deny-rm", rules::Action::Deny, rules::Tool::Command, "rm")};
+	for (const std::string_view command : {"grep rm file", "uv add rm", "uv run pytest -k rm", "poetry run pytest rm", "npm run rm", "docker images rm", "pwsh -File build.ps1 rm", "echo {}", "find . -name rm"})
+		if (OutcomeFor(rm, command) != rules::Outcome::NoMatch) throw TestFailure("An argument was read as a program: " + std::string(command));
+}
+
+UAM_TEST(CommandRulesUpdateDefaultPatternsTheUserLeftAlone)
+{
+	std::vector<rules::Rule> saved = {MakeRule("default-git-credentials", rules::Action::Ask, rules::Tool::Command, "git ** credential*"),
+	                                  MakeRule("default-force-push-short", rules::Action::Deny, rules::Tool::Command, "git ** push ** -f"),
+	                                  MakeRule("default-force-push", rules::Action::Deny, rules::Tool::Command, "git ** push ** --force-with-lease"),
+	                                  MakeRule("mine", rules::Action::Deny, rules::Tool::Command, "git ** credential*")};
+	saved[0].enabled = false;
+	saved[0].workspace = "/work";
+	rules::UpdateDefaultPatterns(saved);
+	UAM_ASSERT_EQ(saved[0].pattern, std::string("git credential*"));
+	UAM_ASSERT(saved[0].action == rules::Action::Ask && !saved[0].enabled && saved[0].workspace == "/work");
+	UAM_ASSERT_EQ(saved[1].pattern, std::string("git push ** -f*"));
+	// A pattern the user edited, or wrote, stays as it is.
+	UAM_ASSERT_EQ(saved[2].pattern, std::string("git ** push ** --force-with-lease"));
+	UAM_ASSERT_EQ(saved[3].pattern, std::string("git ** credential*"));
+	// Current defaults are left as they are.
+	std::vector<rules::Rule> current = rules::DefaultRules();
+	rules::UpdateDefaultPatterns(current);
+	for (std::size_t i = 0; i < current.size(); ++i) UAM_ASSERT_EQ(current[i].pattern, rules::DefaultRules()[i].pattern);
+}
+
 UAM_TEST(CommandRulesNeverHoldOrDenyUnderYolo)
 {
 	// YOLO approves everything: no rule, built-in or user, ask or deny, definite or possible, holds or denies.

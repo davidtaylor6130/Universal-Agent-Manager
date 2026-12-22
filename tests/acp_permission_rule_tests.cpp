@@ -117,6 +117,16 @@ UAM_TEST(PermissionRulesAllowCannotApproveHighRiskRequests)
 		UAM_ASSERT(fixture.Waiting(1));
 		UAM_ASSERT(!fixture.Diagnostic("approved_by_rule"));
 	}
+	// Quoting the program, putting options before the verb or going through a runner does not change the level.
+	for (const std::string_view command : {"\"npm\" install left-pad", "npm --prefix app install", "\"git\" reset --hard", "uv run git reset --hard"})
+	{
+		PermissionRuleFixture fixture("aiReview", {CommandRule("allow-npm", rules::Action::Allow, "npm **"), CommandRule("allow-git", rules::Action::Allow, "git **"),
+		                                           CommandRule("allow-uv", rules::Action::Allow, "uv run **")});
+		fixture.Request(1, "execute", std::string(command));
+		UAM_ASSERT(fixture.Waiting(1));
+		UAM_ASSERT(!fixture.Diagnostic("approved_by_rule"));
+		UAM_ASSERT(fixture.app.permission_review_tasks.empty());
+	}
 }
 
 UAM_TEST(PermissionRulesRunAfterThePlanCeiling)
@@ -428,6 +438,15 @@ UAM_TEST(PermissionRulesPersistAndAreValidatedAtLoad)
 	AppSettings emptied;
 	(void)SettingsStore::Load(file, emptied);
 	UAM_ASSERT(emptied.permission_command_rules.empty());
+
+	// A default rule saved with its earlier pattern loads with the current one; an edited pattern stays.
+	saved.permission_command_rules = {CommandRule("default-git-credentials", rules::Action::Deny, "git ** credential*"), CommandRule("default-force-push", rules::Action::Deny, "git ** push ** --mirror")};
+	UAM_ASSERT(SettingsStore::Save(file, saved));
+	AppSettings updated;
+	(void)SettingsStore::Load(file, updated);
+	UAM_ASSERT_EQ(updated.permission_command_rules.size(), std::size_t{2});
+	UAM_ASSERT_EQ(updated.permission_command_rules[0].pattern, std::string("git credential*"));
+	UAM_ASSERT_EQ(updated.permission_command_rules[1].pattern, std::string("git ** push ** --mirror"));
 
 	// Hand-edited invalid entries are dropped at load, never widened.
 	std::string text;
