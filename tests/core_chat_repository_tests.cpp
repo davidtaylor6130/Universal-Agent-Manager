@@ -23,6 +23,7 @@
 #include "cef/uam_query_handler_internal.h"
 #include "cef/uam_query_handler_async.h"
 #include "common/config/mcp_server_config.h"
+#include "common/chat/acp_prompt_recovery.h"
 #include "common/chat/chat_repository.h"
 #include "common/runtime/acp/acp_session_internal.h"
 #include "common/runtime/acp/acp_goal_loop.h"
@@ -559,6 +560,146 @@ UAM_TEST(NativeHistoryRefreshPreservesIndependentModelControls)
 	UAM_ASSERT_EQ(native_chats.front().memory_last_processed_message_count, 3);
 	UAM_ASSERT_EQ(native_chats.front().goals.size(), static_cast<std::size_t>(1));
 	UAM_ASSERT_EQ(native_chats.front().active_goal_id, std::string("goal-1"));
+}
+
+namespace
+{
+	// Holds a value unlike a new chat's for every field the saved chat file can carry. It is only compared in memory, so
+	// fields that never occur together in one real chat may sit side by side.
+	ChatSession ChatWithEverySavedField(const fs::path& root)
+	{
+		ChatSession c;
+		c.id = "chat-every-field"; c.provider_id = "opencode-cli"; c.native_session_id = "ses_every_field"; c.opencode_v2_session_id = "ses_every_field";
+		c.execution_host_id = "fixture-ssh"; c.workspace_directory = uam::paths::Utf8PathString(root / "workspace"); c.workspace_worktree_directory = uam::paths::Utf8PathString(root / "worktree");
+		c.created_at = "2026-10-16T09:00:00Z"; c.updated_at = "2026-10-16T12:00:00Z"; c.last_opened_at = "2026-10-16T13:00:00Z"; c.interaction_at = "2026-10-16T13:00:01Z";
+		c.messages = {Message{MessageRole::User, "Kept question"}};
+		c.messages.front().created_at = "2026-10-16T11:59:00Z";
+		c.title = "My title"; c.folder_id = "folder-1"; c.custom_icon = {"text", "AB"}; c.pinned = true; c.linked_files = {"src/a.cpp"};
+		c.settled_at = "2026-10-16T13:00:02Z"; c.snoozed_until_ms = 1800000000000; c.attention_revision = "attention-1"; c.attention_source = "fallback"; c.last_stop_reason = "max_tokens";
+		c.routing_mode = "automatic"; c.routing_inherited_default_fields = {"model_id"}; c.routing_source_folder_id = "route-folder"; c.routing_source_directory = "/route/source";
+		c.routing_assigned_connection_identity = "route-connection"; c.routing_assigned_provider_configuration_identity = "route-provider";
+		c.routing_reservation_pending = true; c.routing_reservation_runner_version = "1.2.3"; c.routing_identity_current_format = true;
+		c.claude_quota_continuation.id = "quota-1"; c.claude_quota_continuation.state = "waiting";
+		c.remote_claude_session_unstarted = c.remote_turn_reconnect_pending = c.remote_process_exists = c.remote_prompt_image_supported = true;
+		c.remote_structured_protocol = "claude-stream-json"; c.remote_manual_compaction_pending = true; c.remote_manual_compaction_boundary_json = "{\"a\":1}";
+		c.remote_stop_cleanup_pending = c.remote_restart_pending = c.remote_recovery_enabled = true; c.remote_recovery_state = "recovering";
+		c.remote_process_control_token = "token-1"; c.remote_launch_agent_policy = uam::AcpRemoteLaunchAgentPolicy{"token-1", "reviewer", "snapshot", "read"};
+		c.remote_delivered_stdout_cursor = 11; c.remote_delivered_stderr_cursor = 12; c.remote_source_exit_pending = true; c.remote_source_exit_code = 7; c.remote_uam_control_channel_id = "channel-1";
+		c.remote_interaction_responses = {{"\"req-1\"", "{\"ok\":true}"}};
+		c.remote_prompt_delivery_session_id = "delivery-session"; c.remote_prompt_delivery_id = "delivery-1"; c.remote_prompt_delivery_payload = "{}"; c.remote_prompt_delivery_input_ids = {"11111111-1111-4111-8111-111111111111"};
+		uam::AcpRemotePendingRequestState request;
+		request.request_id = 5; request.method = "session/prompt"; request.delivery_id = "delivery-2"; request.payload = "{}"; request.user_message_index = 0; request.turn_serial = 3; request.provider_turn_id = "turn-3";
+		c.remote_pending_requests = {request};
+		c.remote_next_request_id = 6; c.remote_active_turn_id = "turn-3"; c.remote_turn_serial = 3; c.remote_turn_user_message_index = 0;
+		uam::AcpQueuedUserPromptState first, second;
+		first.text = "Held follow-up"; first.id = "queued-1"; first.uam_agent_id = "plan"; second.text = "Next follow-up"; second.id = "queued-2";
+		c.acp_queued_prompts = {first, second}; c.acp_queue_held = true; c.acp_dispatched_queued_prompt_count = 1; c.acp_queue_storage_revision = "queue-revision"; c.acp_queue_full_save_revision = "queue-full-revision";
+		c.acp_unsent_prompt_recoveries = {uam::prompt_recovery::Capture(c, 0, first)};
+		c.temporary_parent_chat_id = "temporary-parent"; c.temporary_storage_owner_token = "temporary-owner"; c.side_cleanup_requested = true;
+		c.parent_chat_id = "parent-1"; c.branch_root_chat_id = "root-1"; c.branch_from_message_index = 0; c.branch_message_edited = true; c.branch_operation_id = "branch-1"; c.branch_retry_error = "retry failed";
+		c.subagent_parent_chat_id = "subagent-parent"; c.subagent_parent_created_at = "2026-10-16T11:00:00Z";
+		c.agent_run_id = "run-1"; c.managed_root_chat_id = "managed-root"; c.managed_root_created_at = "2026-10-16T08:00:00Z"; c.managed_followup_incarnation = "33333333-3333-4333-8333-333333333333";
+		c.created_by_chat_id = "creator-1"; c.created_by_request_key = "request-key";
+		c.goal_owner_chat_id = "goal-owner"; c.goal_iteration_goal_id = "goal-1"; c.goal_iteration_turn_kind = "review"; c.goal_iteration_repair_attempts = 2; c.goal_command_revision = "command-1"; c.goal_pending_continuation_id = "continuation-1";
+		c.goals = {Goal{.id = "goal-1", .objective = "Finish"}}; c.active_goal_id = "goal-1";
+		c.workspace_isolation_kind = "gitWorktree"; c.workspace_source_directory = "/source"; c.workspace_base_ref = "abc123"; c.workspace_branch_name = "uam/x"; c.pending_git_branch_name = "pending/x"; c.git_base_branch_override = "release/2"; c.svn_update_pending = true;
+#if UAM_ENABLE_RUNTIME_CUSTOM_ACP
+		c.custom_acp_agent_id = "agent-1";
+#endif
+		c.provider_handoff_context = "User: carried"; c.provider_handoff_session_id = "handoff-session"; c.host_instructions_delivery = "native:digest";
+		c.provider_handoff_cli_contexts.emplace_back(); c.provider_handoff_cli_contexts.back().directory = "/handoff";
+		c.approval_mode = "plan"; c.uam_agent_id = "plan"; c.last_prompt_agent_definition_hash = "definition-hash"; c.command_safety_tier = "aiReview"; c.computer_use_backend = "uam";
+		c.model_id = "model-1"; c.reviewer_model_id = "reviewer-1"; c.reasoning_effort = "high"; c.service_tier = "fast"; c.service_tier_explicit = true; c.extra_flags = "--fixture"; c.small_model_mode = true;
+		c.memory_level = "off"; c.memory_enabled = false; c.memory_last_processed_message_count = 1; c.memory_last_processed_at = "2026-10-16T12:30:00Z";
+		c.uam_control_enabled = c.uam_control_explicitly_disabled = true; c.uam_control_audit.emplace_back(); c.uam_control_audit.back().request_id = "audit-1";
+		c.automation_token_id = "automation-1"; c.automation_token_name = "CI"; c.automation_pending_prompt = "Pending"; c.automation_max_iterations = 7; c.automation_git_permission = "commit";
+		ManagedParentResultRecord result; result.id = "result-1"; result.stage = "held"; c.managed_parent_result = result;
+		ManagedParentInputReceipt receipt;
+		receipt.id = "receipt-1"; receipt.origin_id = "origin-1"; receipt.root_id = c.id; receipt.provider_id = "codex-cli"; receipt.host_id = "local"; receipt.workspace = "/workspace"; receipt.native_thread = "thread-1"; receipt.origin_turn = "turn-1"; receipt.payload = "result"; receipt.run_ids = {"run-1"};
+		c.managed_parent_input_receipts = {receipt}; c.managed_parent_input_receipts_present = true;
+		return c;
+	}
+
+	nlohmann::json SavedFields(const fs::path& root, const ChatSession& chat)
+	{
+		nlohmann::json fields = nlohmann::json::parse(ChatRepository::ChatMetadataFingerprint(root, chat));
+		for (auto field = fields.begin(); field != fields.end();)
+			field = field.key().starts_with("validation") ? fields.erase(field) : std::next(field);
+		return fields;
+	}
+}
+
+UAM_TEST(NativeHistoryRefreshKeepsEverySavedChatField)
+{
+	TempDir temp("uam-native-refresh-every-field");
+	const ChatSession saved = ChatWithEverySavedField(temp.root);
+	const nlohmann::json expected = SavedFields(temp.root, saved);
+	// These two stop a chat from being refreshed at all; the last assertions cover them.
+	const std::set<std::string> covered_below{"imported_read_only", "native_session_reset_pending"};
+	ChatSession blank;
+	blank.id = "blank";
+	const nlohmann::json fresh = SavedFields(temp.root, blank);
+	for (const auto& [key, value] : expected.items())
+	{
+		if (covered_below.contains(key) || !fresh.contains(key) || fresh.at(key) != value) continue;
+		// A new saved field needs a value in ChatWithEverySavedField, so that the comparison below can notice its loss.
+		UAM_ASSERT_EQ(key, std::string("a field with a test value"));
+	}
+
+	ChatSession native;
+	native.id = "ses_every_field"; native.provider_id = saved.provider_id; native.native_session_id = saved.native_session_id; native.execution_host_id = saved.execution_host_id;
+	native.workspace_directory = saved.workspace_worktree_directory; native.title = "Provider title"; native.created_at = "2026-10-16T11:59:00Z"; native.updated_at = "2026-10-16T14:00:00Z";
+	native.messages = {saved.messages.front(), Message{MessageRole::Assistant, "New provider answer"}};
+	const std::shared_ptr<const std::uint8_t> incarnation = native.metadata_incarnation;
+	for (int repeat = 0; repeat < 2; ++repeat) // Callers may merge the same saved chat twice.
+	{
+		ChatHistorySyncService().OverlayPreparedLocalHistory(saved, native);
+		nlohmann::json actual = SavedFields(temp.root, native);
+		UAM_ASSERT_EQ(actual.at("updated_at").get<std::string>(), std::string("2026-10-16T14:00:00Z"));
+		actual["updated_at"] = expected.at("updated_at");
+		UAM_ASSERT_EQ(nlohmann::json::diff(expected, actual).dump(), std::string("[]"));
+		UAM_ASSERT_EQ(native.messages.size(), static_cast<std::size_t>(2));
+		UAM_ASSERT_EQ(native.messages.back().content, std::string("New provider answer"));
+		UAM_ASSERT(native.metadata_incarnation == incarnation);
+	}
+
+	ChatSession locked = saved;
+	locked.imported_read_only = locked.native_session_reset_pending = true;
+	ChatSession unlocked = native;
+	unlocked.imported_read_only = unlocked.native_session_reset_pending = false;
+	ChatHistorySyncService().OverlayPreparedLocalHistory(locked, unlocked);
+	UAM_ASSERT(unlocked.imported_read_only && unlocked.native_session_reset_pending);
+}
+
+UAM_TEST(NativeHistoryRefreshKeepsTheProviderWhenTheSavedChatNamesNone)
+{
+	ChatSession saved, native;
+	saved.id = "chat-1"; saved.native_session_id = native.native_session_id = "native-1"; saved.title = "Saved";
+	native.id = "native-1"; native.provider_id = "codex-cli"; native.created_at = "2026-10-16T11:00:00Z"; native.last_opened_at = "2026-10-16T12:00:00Z";
+	ChatHistorySyncService().OverlayPreparedLocalHistory(saved, native);
+	UAM_ASSERT_EQ(native.provider_id, std::string("codex-cli"));
+	UAM_ASSERT_EQ(native.created_at, std::string("2026-10-16T11:00:00Z"));
+	UAM_ASSERT_EQ(native.last_opened_at, std::string("2026-10-16T12:00:00Z"));
+	UAM_ASSERT_EQ(native.title, std::string("Saved"));
+}
+
+UAM_TEST(NativeHistoryRefreshDropsUnsentPromptRecordsOfReplacedMessages)
+{
+	TempDir temp("uam-native-refresh-replaced-unsent");
+	ChatSession saved = ChatWithEverySavedField(temp.root);
+	saved.messages.push_back(Message{MessageRole::User, "Replaced question"});
+	saved.messages.back().created_at = "2026-10-16T12:00:00Z";
+	saved.acp_unsent_prompt_recoveries.push_back(uam::prompt_recovery::Capture(saved, 1, saved.acp_queued_prompts.back()));
+	UAM_ASSERT(uam::prompt_recovery::BindingsMatch(saved));
+	ChatSession native = saved;
+	native.updated_at = "2026-10-16T14:00:00Z";
+	native.messages.resize(1);
+	native.messages.push_back(Message{MessageRole::User, "Question from the terminal"});
+	native.messages.push_back(Message{MessageRole::Assistant, "Terminal answer"});
+	ChatHistorySyncService().OverlayPreparedLocalHistory(saved, native);
+	UAM_ASSERT_EQ(native.messages.size(), static_cast<std::size_t>(3));
+	UAM_ASSERT_EQ(native.acp_unsent_prompt_recoveries.size(), static_cast<std::size_t>(1));
+	UAM_ASSERT(uam::prompt_recovery::BindingsMatch(native)); // Retry stays available for the message that is still there.
 }
 
 UAM_TEST(NativeHistoryOverlayScopesMetadataToProviderAndWorkspace)
