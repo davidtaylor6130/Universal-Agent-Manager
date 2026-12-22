@@ -158,6 +158,7 @@ function resetStore() {
     shellActions: [],
     shellActionNotification: '',
     statusLine: '',
+    pendingDeletion: null,
     memoryActivity: {
       entryCount: 0,
       lastCreatedAt: '',
@@ -7400,6 +7401,60 @@ describe('useAppStore Gemini CLI slice', () => {
     expect(cefStore.getState()).toMatchObject({ gitEnabled: true, svnEnabled: false })
     testWindow.uamPush!({ type: 'statePatch', data: malformed })
     expect(cefStore.getState()).toMatchObject({ gitEnabled: true, svnEnabled: false })
+  })
+
+  it('applies, keeps and clears an unfinished deletion across full state and patches', async () => {
+    const testWindow = ensureTestWindow()
+    vi.resetModules()
+    testWindow.dispatchEvent = vi.fn(() => true)
+    const pending = { detail: 'Chat “Alpha”: /tmp/a could not be removed.', attempt: 1, retrying: false }
+    testWindow.cefQuery = ({ onSuccess }) => onSuccess(JSON.stringify({ ...makeCppState(1), pendingDeletion: pending }))
+    const { useAppStore: cefStore } = await import('./useAppStore')
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(cefStore.getState().pendingDeletion).toEqual(pending)
+    const patch = (stateRevision: number, fields: object) => testWindow.uamPush!({ type: 'statePatch', data: { stateRevision, ...fields } as never })
+    patch(2, { statusLine: 'Unrelated' })
+    expect(cefStore.getState()).toMatchObject({ statusLine: 'Unrelated', pendingDeletion: pending })
+    patch(3, { pendingDeletion: { ...pending, attempt: 2 } })
+    expect(cefStore.getState().pendingDeletion).toEqual({ ...pending, attempt: 2 })
+    patch(4, { pendingDeletion: { attempt: 'x' } })
+    expect(cefStore.getState().pendingDeletion).toEqual({ ...pending, attempt: 2 })
+    patch(5, { pendingDeletion: null })
+    expect(cefStore.getState()).toMatchObject({ lastAppliedStateRevision: 5, pendingDeletion: null })
+    patch(6, { pendingDeletion: pending })
+    cefStore.getState().loadFromCef(makeCppState(7))
+    expect(cefStore.getState().pendingDeletion).toBeNull()
+  })
+
+  it('retries an unfinished deletion once at a time and reports a retry that could not start', async () => {
+    const requests: Array<{ action: string; payload?: unknown }> = []
+    const failures: AppFailure[] = []
+    let refuse = false
+    const testWindow = ensureTestWindow()
+    testWindow.dispatchEvent = vi.fn((event: Event) => {
+      if (event.type === APP_FAILURE_EVENT) failures.push((event as CustomEvent<AppFailure>).detail)
+      return true
+    })
+    window.cefQuery = ({ request, onSuccess, onFailure }) => {
+      requests.push(JSON.parse(request))
+      if (refuse) onFailure(409, 'Chats are still being deleted.')
+      else onSuccess('{}')
+    }
+    const pending = { detail: 'Chat “Alpha”: /tmp/a could not be removed.', attempt: 1, retrying: false }
+    for (const value of [null, { ...pending, retrying: true }]) {
+      useAppStore.setState({ pendingDeletion: value })
+      await useAppStore.getState().retryPendingDeletion()
+    }
+    expect(requests).toEqual([])
+    useAppStore.setState({ pendingDeletion: pending })
+    await useAppStore.getState().retryPendingDeletion()
+    expect(requests).toHaveLength(1)
+    expect(requests[0]).toMatchObject({ action: 'retryPendingDeletion', payload: {} })
+    expect(failures).toEqual([])
+    refuse = true
+    await useAppStore.getState().retryPendingDeletion()
+    expect(failures).toEqual([expect.objectContaining({ message: 'Could not try again to remove the deleted items.', detail: 'Chats are still being deleted.' })])
+    expect(useAppStore.getState().pendingDeletion).toEqual(pending)
   })
 
   it('saves and applies shell actions through CEF', async () => {

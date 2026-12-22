@@ -2399,6 +2399,13 @@ namespace uam
 			return providers_json;
 		}
 
+		/// Null when nothing is waiting, so a patch can also withdraw the notice.
+		nlohmann::json PendingDeletionForFrontend(const AppState& app)
+		{
+			if (!app.pending_deletion) return nullptr;
+			return {{"detail", app.pending_deletion->detail}, {"attempt", app.pending_deletion->attempt}, {"retrying", app.pending_deletion->retrying}};
+		}
+
 		nlohmann::json SerializeShellActionsForFrontend(const std::vector<ShellAction>& actions)
 		{
 			nlohmann::json result = JsonArrayWithCapacity(actions.size());
@@ -2642,6 +2649,7 @@ namespace uam
 		j["timers"] = app.timer_service != nullptr ? app.timer_service->SerializeForFrontend() : nlohmann::json{{"notices", nlohmann::json::array()}};
 		j["shellActionNotification"] = app.shell_action_notification;
 		j["statusLine"] = app.status_line;
+		j["pendingDeletion"] = PendingDeletionForFrontend(app);
 		if (app.deletion_progress)
 		{
 			j["deletionProgress"] = {{"completed", app.deletion_progress->completed},
@@ -2788,6 +2796,7 @@ namespace uam
 		j["timers"] = app.timer_service != nullptr ? app.timer_service->SerializeForFrontend() : nlohmann::json{{"notices", nlohmann::json::array()}};
 		j["shellActionNotification"] = app.shell_action_notification;
 		j["statusLine"] = app.status_line;
+		j["pendingDeletion"] = PendingDeletionForFrontend(app);
 		if (app.deletion_progress)
 		{
 			j["deletionProgress"] = {{"completed", app.deletion_progress->completed},

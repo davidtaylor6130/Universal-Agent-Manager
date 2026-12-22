@@ -41,6 +41,12 @@ namespace uam
 		std::vector<DeletionRejection> rejected;
 		/// <summary>Worker-only logical item completions; observers must marshal live state to the UI thread.</summary>
 		std::function<void(std::size_t, std::size_t, const std::string&)> progress;
+		/// <summary>What could not be removed and why, one item per line. Set when a phase fails.</summary>
+		std::string failure_detail;
+		/// <summary>Continues the deletion already recorded on disk instead of recording a new one.</summary>
+		bool resume_pending = false;
+		/// <summary>Kept chats whose saved file still names a deleted chat as its parent, found on the worker of another try.</summary>
+		std::unordered_set<std::string> relinked_ids;
 		bool commit_rejected = false;
 		bool deleting_chats = false;
 		bool metadata_saved = false;
@@ -61,6 +67,26 @@ namespace uam
 	void CommitWorkspaceDeletion(AppState& app, WorkspaceDeletionTask& task);
 	/// <summary>Removes committed history on a worker; failures retain the recovery transaction.</summary>
 	bool CleanupWorkspaceDeletion(WorkspaceDeletionTask& task);
+	/// <summary>Tells the user about a deletion whose cleanup did not finish, or withdraws that once it did.</summary>
+	void PublishDeletionOutcome(AppState& app, const WorkspaceDeletionTask& task, bool completed);
+	/// <summary>Captures the unfinished deletion for another try through the ordinary stage, commit and cleanup phases.
+	/// False with a status line when it cannot run now, or without a pending deletion when nothing is left to do.</summary>
+	bool PreparePendingDeletionRetry(AppState& app, WorkspaceDeletionTask& task);
+
+	/// <summary>Chats and workspaces that the user deleted but UAM has not finished removing from disk.</summary>
+	struct PendingDeletionItems
+	{
+		std::unordered_set<std::string> chat_ids;
+		std::unordered_set<std::string> folder_ids;
+	};
+	/// <summary>Reads the deletion record, so every reader of saved chats can leave deleted items out. Empty without one.</summary>
+	PendingDeletionItems ReadPendingDeletionItems(const std::filesystem::path& data_root);
+	/// <summary>Leaves the deleted chats out and gives their branches the parent the finished deletion would.</summary>
+	void HidePendingDeletionChats(const std::filesystem::path& data_root, std::vector<ChatSession>& chats);
+	void HidePendingDeletionFolders(const std::filesystem::path& data_root, std::vector<ChatFolder>& folders);
+	/// <summary>The recorded copies of those chats, which still name the provider sessions that must not be imported again.</summary>
+	std::vector<ChatSession> ReadPendingDeletionChats(const std::filesystem::path& data_root);
+	std::vector<ChatFolder> ReadPendingDeletionFolders(const std::filesystem::path& data_root);
 
 	struct WorkspaceFolderRecoveryChat
 	{
@@ -160,6 +186,8 @@ namespace uam
 	/// move, so an interruption between the two writes never leaves a saved chat naming an unsaved workspace.
 	/// The hook runs between those writes so tests can inspect the files an interruption would leave.</summary>
 	bool MigrateWorkspaceFolderOwnership(AppState& app, const std::function<void()>& between_saves_for_tests = {});
+	/// <summary>Finishes a deletion an earlier run left behind. False means something is still pending: app.pending_deletion
+	/// names it, its record is kept for the next try, and UAM starts normally without the deleted items.</summary>
 	bool RecoverPendingDeletionTransaction(AppState& app);
 	bool BranchFromMessageAndRetry(AppState& app, const std::string& source_chat_id, int message_index, const std::optional<std::string>& replacement_content, std::string* branch_id_out = nullptr, std::string* error_out = nullptr, const std::optional<std::string>& operation_id = std::nullopt, std::string* warning_out = nullptr, const std::optional<std::vector<std::string>>& retained_attachment_ids = std::nullopt, const ChatSession* prepared_source = nullptr, const ChatSession* prepared_existing_branch = nullptr, uam::PreparedBranchOriginals* prepared_originals = nullptr, const std::optional<std::vector<std::string>>& retained_markdown_store_files = std::nullopt, bool select_chat = true, bool regenerate = true);
 	/// Companion callers retain their explicit selection/regeneration controls.

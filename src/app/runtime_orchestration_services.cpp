@@ -522,7 +522,8 @@ namespace
 	    const std::unordered_set<std::string>* live_chat_ids = nullptr, chat_identity::NativeWorkspaceCache* shared_workspaces = nullptr)
 	{
 		const fs::path& data_root = app.data_root;
-		const std::vector<ChatSession> loaded = sidebar == nullptr ? ChatRepository::LoadLocalChatSummaries(data_root) : std::vector<ChatSession>{};
+		std::vector<ChatSession> loaded = sidebar == nullptr ? ChatRepository::LoadLocalChatSummaries(data_root) : std::vector<ChatSession>{};
+		uam::HidePendingDeletionChats(data_root, loaded);
 		const std::vector<ChatSession>& local_chats = sidebar != nullptr ? *sidebar : loaded;
 		NativeImportIndex import_index;
 		// Many chats share a workspace; resolve each distinct path once per index build.
@@ -560,7 +561,19 @@ namespace
 			}
 		}
 
-		for (const ChatSession& chat : app.excluded_provider_chats)
+		// Chats of an unfinished deletion are hidden but still own their sessions, so no import can bring them back.
+		// Neither can sessions UAM never imported bring back a workspace whose provider history is still being removed.
+		const std::vector<ChatSession> pending_deletion = uam::ReadPendingDeletionChats(data_root);
+		for (const ChatFolder& folder : uam::ReadPendingDeletionFolders(data_root))
+		{
+			ChatSession workspace;
+			workspace.provider_id = kDefaultNativeHistoryProviderId;
+			workspace.execution_host_id = folder.execution_host_id;
+			workspace.workspace_directory = folder.directory;
+			import_index.pending_native_workspace_keys.insert(chat_identity::NativeIdentityKeyForHistoryImport(workspace, workspaces));
+		}
+		for (const std::vector<ChatSession>* hidden : {&app.excluded_provider_chats, &pending_deletion})
+		for (const ChatSession& chat : *hidden)
 		{
 			import_index.existing_ids.insert(chat.id);
 			if (uam::strings::IsBlank(chat.native_session_id)) continue;
@@ -6745,6 +6758,7 @@ void ChatHistorySyncService::LoadSidebarChats(uam::AppState& app) const
 
 void ChatHistorySyncService::LoadSidebarChats(uam::AppState& app, std::vector<ChatSession> chats, std::string warning) const
 {
+	uam::HidePendingDeletionChats(app.data_root, chats);
 	RetainHiddenAgentChats(app, chats);
 	NormalizeLegacyOpenCodeChatsForSidebar(app, chats);
 	app.excluded_provider_chats.clear(); // A full reload, possibly of another data folder.
@@ -6761,6 +6775,7 @@ void ChatHistorySyncService::MergeSidebarChatsPreservingCurrent(uam::AppState& a
 	const std::unordered_set<std::string> published(published_chat_ids.begin(), published_chat_ids.end());
 	std::string warning;
 	std::vector<ChatSession> chats = ChatRepository::LoadLocalChatSummaries(app.data_root, &warning);
+	uam::HidePendingDeletionChats(app.data_root, chats);
 	// Validate retained retirement proofs against the still-visible original live owners.
 	RetainHiddenAgentChats(app, chats);
 	std::unordered_map<std::string, ChatSession> current_by_id;
@@ -7647,7 +7662,11 @@ ChatSession* ChatHistorySyncService::FindOrImportNativeSessionChatForOpen(uam::A
 				candidate_chats.push_back(std::move(*native_chat));
 			}
 		}
-		if (candidate_chats.empty()) candidate_chats = prepared_local_summaries == nullptr ? ChatRepository::LoadLocalChats(app.data_root) : *prepared_local_summaries;
+		if (candidate_chats.empty())
+		{
+			candidate_chats = prepared_local_summaries == nullptr ? ChatRepository::LoadLocalChats(app.data_root) : *prepared_local_summaries;
+			uam::HidePendingDeletionChats(app.data_root, candidate_chats);
+		}
 		if (prepared_local_summaries != nullptr)
 			for (ChatSession& candidate : candidate_chats)
 				if (!ChatRepository::HydrateChatMessages(app.data_root, candidate)) return nullptr;
@@ -7917,6 +7936,7 @@ std::vector<ChatSession> ChatHistorySyncService::OverlayLocalHistory(const uam::
 	};
 	native_chats = ChatDomainService().DeduplicateChatsById(std::move(native_chats));
 	std::vector<ChatSession> local_chats = prepared_local_summaries == nullptr ? ChatRepository::LoadLocalChatSummaries(app.data_root) : *prepared_local_summaries;
+	uam::HidePendingDeletionChats(app.data_root, local_chats);
 
 	for (ChatSession& local_chat : local_chats)
 	{

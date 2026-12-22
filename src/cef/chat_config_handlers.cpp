@@ -809,6 +809,7 @@ void UamQueryHandler::HandleOpenNativeSessionChat(CefRefPtr<CefBrowser> browser,
 		    snapshot->updated_at = uam::strings::NonEmptyOrFallback(snapshot->messages.empty() ? std::string{} : snapshot->messages.back().created_at, snapshot->updated_at);
 		    if (request->stop_requested()) return AsyncFailure(409, "Child history preparation was stopped.");
 		    std::vector<ChatSession> local_summaries = ChatRepository::LoadLocalChatSummariesReadOnly(data_root, request->get_token());
+		    uam::HidePendingDeletionChats(data_root, local_summaries);
 		    std::unordered_map<std::string, std::string> revisions;
 		    for (ChatSession& local : local_summaries)
 		    {

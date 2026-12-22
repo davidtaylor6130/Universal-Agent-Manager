@@ -8,7 +8,7 @@ import {
   isLatestPendingRequest,
   rememberPendingRequest,
 } from '../cpp/reconcile'
-import type { ComputePool, ComputePoolUsage, CppFolder, HostAdmissionSettings, HostAdmissionUsage, PullRequestWatch, ShellAction, TimerNotice } from '../cpp/types'
+import type { ComputePool, ComputePoolUsage, CppFolder, CppPendingDeletion, HostAdmissionSettings, HostAdmissionUsage, PullRequestWatch, ShellAction, TimerNotice } from '../cpp/types'
 import { DEFAULT_HOST_ADMISSION } from '../cpp/sanitizers'
 import { EMPTY_HOST_LOAD, type ExecutionHostLoad } from '../../types/hostLoad'
 import { DEFAULT_PROVIDER_ID } from '../../utils/providerMetadata'
@@ -17,7 +17,7 @@ import { deleteSessionsFromState } from './sessionsSlice'
 import { discardPendingPushesForChats } from '../push/pushBuffers'
 import { removeChatsFromGrid } from '../../utils/chatGridStorage'
 import { removeComposerDrafts } from '../../utils/composerDraftStorage'
-import { reportAppFailure, reportDeletionRejections, type DeletionRejection } from '../../utils/appFailure'
+import { failureDetail, reportAppFailure, reportDeletionRejections, type DeletionRejection } from '../../utils/appFailure'
 
 let folderCounter = 10
 /** The newest Skills library listing; one it superseded resolves with it. */
@@ -127,6 +127,7 @@ export function createFoldersSlice(set: ZustandSet, get: ZustandGet) {
     prWatches: [] as PullRequestWatch[],
     timerNotices: [] as TimerNotice[],
     shellActionNotification: '',
+    pendingDeletion: null as CppPendingDeletion | null,
     workspaceFolderRecoveryError: '',
     workspaceDeletionError: '',
 
@@ -310,6 +311,14 @@ export function createFoldersSlice(set: ZustandSet, get: ZustandGet) {
 
     deleteFolder: (id: string) => deleteWorkspaceFolders([id], 'deleteFolder'),
     deleteFolders: (ids: string[]) => deleteWorkspaceFolders(ids, 'deleteFolders'),
+
+    retryPendingDeletion: async () => {
+      const pending = get().pendingDeletion
+      if (!pending || pending.retrying || !isCefContext()) return
+      const response = await sendToCEF({ action: 'retryPendingDeletion', payload: {} })
+      // A try that ran reports its outcome through pushed state.
+      if (!response.ok) reportAppFailure('Could not try again to remove the deleted items.', failureDetail(response.error))
+    },
 
     browseFolderDirectory: async (currentValue: string) => {
       if (!isCefContext()) {

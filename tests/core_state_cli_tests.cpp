@@ -508,6 +508,18 @@ UAM_TEST(StatePatchIncludesEveryChangedTopLevelStateSlice)
 	UAM_ASSERT_EQ(patch.value("statusLine", ""), after.status_line);
 }
 
+UAM_TEST(StatePatchShowsAndWithdrawsAnUnfinishedDeletion)
+{
+	uam::AppState idle;
+	uam::AppState pending;
+	pending.pending_deletion = uam::PendingDeletion{"Chat \"Old\": in use.", 3, true};
+	const nlohmann::json expected = {{"detail", "Chat \"Old\": in use."}, {"attempt", 3}, {"retrying", true}};
+	UAM_ASSERT_EQ(uam::StateSerializer::Serialize(pending).at("pendingDeletion"), expected);
+	UAM_ASSERT_EQ(nlohmann::json::parse(uam::StatePatchForTests(idle, pending))["data"].at("pendingDeletion"), expected);
+	UAM_ASSERT(nlohmann::json::parse(uam::StatePatchForTests(pending, idle))["data"].at("pendingDeletion").is_null());
+	UAM_ASSERT(!nlohmann::json::parse(uam::StatePatchForTests(pending, pending))["data"].contains("pendingDeletion"));
+}
+
 UAM_TEST(StatePushReplacesMalformedUtf8InsteadOfCrashing)
 {
 	uam::AppState before;
