@@ -15843,6 +15843,57 @@ UAM_TEST(ClaudeNativeSteerDoesNotInterruptTurn)
 	const nlohmann::json sent = nlohmann::json::parse(first_line);
 	UAM_ASSERT_EQ(sent.at("type").get<std::string>(), std::string("user"));
 	UAM_ASSERT_EQ(sent.at("priority").get<std::string>(), std::string("next"));
+UAM_TEST(NativeSteerWaitsUntilTheTurnsOwnMessageIsWritten)
+{
+	for (const std::string provider : {"claude-cli", "copilot-cli"})
+	{
+		for (const bool queued : {false, true})
+		{
+			TempDir temp("uam-steer-before-prompt");
+			uam::AppState app;
+			app.data_root = temp.root;
+			app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+			ChatSession chat;
+			chat.id = "steer-before-prompt";
+			chat.provider_id = provider;
+			chat.workspace_directory = temp.root.string();
+			chat.native_session_id = "0c5c1d2e-3f40-4a51-8b62-333333333333";
+			chat.messages.push_back({.role = MessageRole::User, .content = "Main message.", .acp_prompt_not_sent = true});
+			app.chats.push_back(std::move(chat));
+			std::unique_ptr<uam::AcpSessionState> owned = std::make_unique<uam::AcpSessionState>();
+			uam::AcpSessionState& session = *owned;
+			session.chat_id = app.chats.front().id;
+			session.provider_id = provider;
+			session.process_execution_host_id = "local";
+			session.running = session.initialized = session.session_ready = session.processing = true;
+			session.lifecycle_state = "processing";
+			session.session_id = app.chats.front().native_session_id;
+			session.turn_serial = 3;
+			session.turn_first_user_message_index = session.turn_user_message_index = 0;
+			session.queued_prompt = "Main message.";
+			if (queued)
+			{
+				session.queued_user_prompts.push_back({.text = "Steer this.", .id = "queued-steer"});
+				app.chats.front().acp_queued_prompts.assign(session.queued_user_prompts.begin(), session.queued_user_prompts.end());
+			}
+			std::string error;
+			IPlatformProcessService& process = PlatformServicesFactory::Instance().process_service;
+			UAM_ASSERT(process.StartStdioProcess(session, temp.root, StdioCatArgv(), &error));
+			session.last_process_id = uam::acp_detail::AcpProcessHandleLabel(session);
+			app.acp_sessions.push_back(std::move(owned));
+
+			UAM_ASSERT(!(queued ? uam::SteerQueuedAcpPrompt(app, session.chat_id, 0, &error)
+			                    : uam::SteerAcpPrompt(app, session.chat_id, "Steer this.", {}, {}, false, &error)));
+			UAM_ASSERT_EQ(error, std::string("Wait for the provider to start the turn before steering."));
+			UAM_ASSERT(session.pending_steer_requests.empty() && session.pending_request_methods.empty());
+			UAM_ASSERT_EQ(session.queued_prompt, std::string("Main message."));
+			UAM_ASSERT_EQ(session.queued_user_prompts.size(), static_cast<std::size_t>(queued ? 1 : 0));
+			UAM_ASSERT_EQ(app.chats.front().messages.size(), static_cast<std::size_t>(1));
+			(void)uam::StopAcpSession(app, session.chat_id);
+		}
+	}
+}
+
 	UAM_ASSERT(sent.at("message").dump().find("Fold this in.") != std::string::npos);
 	(void)uam::StopAcpSession(app, session.chat_id);
 }

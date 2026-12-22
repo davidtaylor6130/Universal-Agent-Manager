@@ -3262,7 +3262,9 @@ For desktop observation and input, use only the provider's built-in controller; 
 				if (error_out != nullptr) *error_out = "Wait for context compaction to finish before steering.";
 				return false;
 			}
-			if (!session.running || !session.session_ready || !session.processing || AcpSessionHasPendingCancel(session))
+			// A turn whose own message is still waiting to be written would receive the steer first.
+			if (!session.running || !session.session_ready || !session.processing || AcpSessionHasPendingCancel(session) ||
+			    !session.queued_prompt.empty() || session.pending_prompt_delivery)
 			{
 				if (error_out != nullptr) *error_out = "Wait for the provider to start the turn before steering.";
 				return false;
