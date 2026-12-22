@@ -1147,6 +1147,41 @@ namespace
 		std::cout << "PASS: MirrorRecoversABridgeLeftWithALinkOverAFolder\n";
 	}
 
+	void MirrorNeverReachesThroughALinkOverADeletedFolder()
+	{
+		Fixture f;
+		const fs::path outside = f.root / "outside";
+		const auto fill = [&]() { WriteAll(outside / "keep.txt", "keep\n"); WriteAll(outside / "sub" / "deep.txt", "deep\n"); };
+		fill();
+		f.BobCommit([&]()
+		{
+			fs::create_directories(f.other / "data" / "sub");
+			fs::create_symlink("README.txt", f.other / "own link");
+			f.Svn({"add", "--", "data@", "own link@"}, f.other, "bob");
+		}, "Folders without files, and a link"); // r3
+		f.Svn({"update", "--", ".@"}, f.checkout);
+		const auto mirror = Open(f);
+		const fs::path home = mirror.git_dir.parent_path(), bridge = BridgeOf(mirror), journal = home / "publish-journal.json";
+		const fs::path chat = f.ChatWorktree(mirror, "chat/link");
+		ChatCommit(f, chat, {{"new.txt", "new\n"}}, "New file");
+		const std::string tip = Trimmed(f.Git({"rev-parse", "HEAD"}, chat));
+		// What an earlier UAM left behind: a link over a folder it had not finished publishing, and an update of the
+		// checkout to the revision that deletes the folder and back. svn then calls the folder deleted, not covered.
+		WriteAll(journal, nlohmann::json{{"path", "trunk"}, {"branch", "chat/link"}, {"commit", tip}, {"parent", mirror.start_commit}, {"base_rev", 3}, {"state", "publishing"}}.dump());
+		f.BobCommit([&]() { f.Svn({"rm", "--", "data@"}, f.other, "bob"); }, "The folder goes"); // r4
+		fs::remove_all(bridge / "data");
+		fs::create_directory_symlink(outside, bridge / "data");
+		for (const char* revision : {"4", "3"}) (void)Execute({"svn", "--non-interactive", "update", "-q", "--accept", "postpone", "-r", revision, "--", ".@"}, bridge, SvnEnv());
+		fill();
+		const std::string status = f.Svn({"status", "--", ".@"}, bridge);
+		Check(status.starts_with("D     C data") && status.find('~') == std::string::npos, "svn does not report the link as covering a folder: " + status);
+		const auto pulled = uam::PullSvnGitMirror(f.Scope(), f.runner);
+		Check(ReadAll(outside / "keep.txt") == "keep\n" && ReadAll(outside / "sub" / "deep.txt") == "deep\n", "the linked folder keeps everything");
+		Check(pulled.ok && pulled.imported == std::vector<long long>{4} && !fs::exists(journal), "the pull recovers: " + pulled.error + " [" + pulled.diagnostic + "]");
+		Check(TreeFiles(f, pulled, pulled.upstream_ref) == SvnFiles(f, 4) && fs::is_symlink(bridge / "own link") && Trimmed(f.Svn({"status", "--", ".@"}, bridge)).empty(), "the bridge holds SVN's files again, its own link too");
+		std::cout << "PASS: MirrorNeverReachesThroughALinkOverADeletedFolder\n";
+	}
+
 	void MirrorReplacesABridgeSvnCannotRead()
 	{
 		Fixture f;
@@ -1237,6 +1272,121 @@ namespace
 		const auto fresh = uam::OpenSvnGitMirror({f.root / "other data", f.other, f.config}, f.runner);
 		Check(fresh.ok && fresh.left_out.size() == 1 && !TreeFiles(f, fresh, fresh.start_commit).contains(".git/HEAD"), "a new mirror: " + fresh.error + " [" + fresh.diagnostic + "]");
 		std::cout << "PASS: MirrorLeavesOutGitsOwnPaths\n";
+	}
+
+	void MirrorStillNamesALeftOutPathAfterAFailedPull()
+	{
+		Fixture f;
+		const auto mirror = Open(f);
+		f.BobCommit([&]()
+		{
+			WriteAll(f.other / "lib" / ".git" / "HEAD", "ref: x\n");
+			fs::create_symlink("README.txt", f.other / ".gitmodules");
+			f.Svn({"add", "--force", "--", "lib@", ".gitmodules@"}, f.other, "bob");
+		}, "r3");
+		f.BobCommit([&]() { WriteAll(f.other / "README.txt", "r4\n"); }, "r4");
+		f.intercept = [&](const uam::SvnGitMirrorCommand& command) -> std::optional<std::pair<bool, std::string>>
+		{
+			if (command.git || command.args.front() != "diff" || command.args.back().find("@4") == std::string::npos) return std::nullopt;
+			return std::pair<bool, std::string>{false, "svn: E170013: Unable to connect to a repository"};
+		};
+		auto pulled = uam::PullSvnGitMirror(f.Scope(), f.runner);
+		Check(!pulled.ok && f.MirrorGit(mirror, {"rev-list", "--count", mirror.upstream_ref}) == "2\n", "r3 comes in, r4 does not: " + pulled.error);
+		f.intercept = nullptr;
+		pulled = uam::PullSvnGitMirror(f.Scope(), f.runner);
+		Check(pulled.ok && pulled.imported == std::vector<long long>{4} && pulled.left_out.size() == 2, "the next pull goes on: " + pulled.error);
+		Check(pulled.warning.starts_with("Left out of the Git mirror: trunk/.gitmodules (SVN r3), trunk/lib/.git (SVN r3)."), "and names what the failed one left out: " + pulled.warning);
+		f.BobCommit([&]() { WriteAll(f.other / "README.txt", "r5\n"); fs::remove(f.other / ".gitmodules"); f.Svn({"rm", "--", ".gitmodules@"}, f.other, "bob"); }, "r5");
+		f.BobCommit([&]() { WriteAll(f.other / ".gitmodules", "[submodule]\n"); f.Svn({"add", "--", ".gitmodules@"}, f.other, "bob"); }, "r6");
+		pulled = uam::PullSvnGitMirror(f.Scope(), f.runner);
+		Check(pulled.ok && pulled.warning.empty() && Show(f, pulled, pulled.upstream_ref + ":.gitmodules") == "[submodule]\n", "told once, and an ordinary file of that name stays: " + pulled.error + pulled.warning);
+		std::cout << "PASS: MirrorStillNamesALeftOutPathAfterAFailedPull\n";
+	}
+
+	void NewChatStartsWhileSvnCannotBeReached()
+	{
+		Fixture f;
+		const auto mirror = Open(f);
+		f.BobCommit([&]() { WriteAll(f.other / "README.txt", "r3\n"); }, "r3");
+		Check(uam::PullSvnGitMirror(f.Scope(), f.runner).ok, "a second revision");
+		// A mirror from an earlier UAM, which has not been checked for a path that was made again.
+		const fs::path state = mirror.git_dir.parent_path() / "state.json";
+		nlohmann::json records = nlohmann::json::parse(ReadAll(state));
+		records["paths"]["trunk"].erase("remade_checked");
+		WriteAll(state, records.dump());
+		f.intercept = [&](const uam::SvnGitMirrorCommand& command) -> std::optional<std::pair<bool, std::string>>
+		{
+			if (command.git || command.args.back().find("file://") == std::string::npos) return std::nullopt;
+			return std::pair<bool, std::string>{false, "svn: E170013: Unable to connect to a repository"};
+		};
+		const auto opened = Open(f);
+		Check(opened.ok && opened.start_commit == mirror.start_commit, "the new chat starts: " + opened.error + " [" + opened.diagnostic + "]");
+		Check(!uam::PullSvnGitMirror(f.Scope(), f.runner).ok && !nlohmann::json::parse(ReadAll(state))["paths"]["trunk"].contains("remade_checked"), "the check is still to do");
+		f.intercept = nullptr;
+		Check(uam::PullSvnGitMirror(f.Scope(), f.runner).ok && nlohmann::json::parse(ReadAll(state))["paths"]["trunk"].contains("remade_checked"), "the next pull does it");
+		std::cout << "PASS: NewChatStartsWhileSvnCannotBeReached\n";
+	}
+
+	/// Leaves a publish of `path` in progress, as a stop between its journal and its result does.
+	void LeavePublishInProgress(const uam::SvnGitMirrorResult& mirror, const std::string& path, const std::string& commit, long long base, const std::string& state = "publishing")
+	{
+		WriteAll(mirror.git_dir.parent_path() / "publish-journal.json", nlohmann::json{{"path", path}, {"branch", "chat/stopped"}, {"commit", commit}, {"parent", mirror.start_commit}, {"base_rev", base}, {"state", state}, {"rev", base + 1}}.dump());
+	}
+
+	void InterruptedPublishOnADeletedPathDoesNotBlockTheMirror()
+	{
+		for (const std::string state : {"publishing", "awaiting-pull"})
+		{
+			Fixture f;
+			f.Svn({"copy", "-m", "Branch", f.url + "/trunk", f.url + "/branches/b"}, {}, "bob"); // r3
+			const auto mirror = Open(f);
+			f.Svn({"checkout", f.url + "/branches/b", (f.root / "b").string()}, {}, "bob");
+			const auto branch = uam::OpenSvnGitMirror({f.data, f.root / "b", f.config}, f.runner);
+			Check(branch.ok, "the branch is mirrored: " + branch.error);
+			const fs::path chat = f.ChatWorktree(branch, "chat/stopped");
+			ChatCommit(f, chat, {{"new.txt", "new\n"}}, "New file");
+			LeavePublishInProgress(branch, "branches/b", Trimmed(f.Git({"rev-parse", "HEAD"}, chat)), 3, state);
+			f.Svn({"rm", "-m", "The branch goes", f.url + "/branches/b"}, {}, "bob"); // r4
+			f.BobCommit([&]() { WriteAll(f.other / "README.txt", "trunk\n"); }, "Trunk goes on"); // r5
+			const auto pulled = uam::PullSvnGitMirror(f.Scope(), f.runner);
+			Check(pulled.ok && pulled.imported == std::vector<long long>{5} && !fs::exists(mirror.git_dir.parent_path() / "publish-journal.json"), state + ": trunk goes on: " + pulled.error + " [" + pulled.diagnostic + "]");
+			const fs::path trunk = f.ChatWorktree(pulled, "chat/trunk", pulled.upstream_ref);
+			ChatCommit(f, trunk, {{"more.txt", "more\n"}}, "More");
+			const auto published = Publish(f, "chat/trunk");
+			Check(published.ok, state + ": and publishes: " + published.error);
+		}
+		std::cout << "PASS: InterruptedPublishOnADeletedPathDoesNotBlockTheMirror\n";
+	}
+
+	void MirrorWaitsForAPublishThatIsStillRunning()
+	{
+		Fixture f;
+		const auto mirror = Open(f);
+		const fs::path chat = f.ChatWorktree(mirror, "chat/stopped");
+		ChatCommit(f, chat, {{"new.txt", "new\n"}}, "New file");
+		LeavePublishInProgress(mirror, "trunk", Trimmed(f.Git({"rev-parse", "HEAD"}, chat)), 2);
+		WriteAll(BridgeOf(mirror) / "new.txt", "new\n");
+		int hold[2], ready[2];
+		Check(pipe(hold) == 0 && pipe(ready) == 0, "pipes");
+		const pid_t running = fork();
+		if (running == 0)
+		{
+			const std::string message = (mirror.git_dir.parent_path() / "publish-message.txt").string();
+			dup2(hold[0], 0);
+			dup2(ready[1], 1);
+			execlp("sh", "sh", "-c", "echo ready; read never", "svn", "commit", "-F", message.c_str(), static_cast<char*>(nullptr));
+			_exit(127);
+		}
+		char byte = 0;
+		Check(running > 0 && read(ready[0], &byte, 1) == 1, "the svn commit runs");
+		const auto waiting = uam::PullSvnGitMirror(f.Scope(), f.runner);
+		kill(running, SIGKILL);
+		waitpid(running, nullptr, 0);
+		for (const int end : {ready[0], ready[1], hold[0], hold[1]}) close(end);
+		Check(!waiting.ok && waiting.error == "An earlier publish to SVN is still running; try again when it has finished." && fs::exists(BridgeOf(mirror) / "new.txt"), "its checkout is left alone: " + waiting.error);
+		const auto pulled = uam::PullSvnGitMirror(f.Scope(), f.runner);
+		Check(pulled.ok && !fs::exists(BridgeOf(mirror) / "new.txt") && !fs::exists(mirror.git_dir.parent_path() / "publish-journal.json"), "settled once it has ended: " + pulled.error);
+		std::cout << "PASS: MirrorWaitsForAPublishThatIsStillRunning\n";
 	}
 
 	void MirrorStuckOnAGitPathGoesOn()
@@ -1683,6 +1833,22 @@ namespace
 		std::cout << "PASS: ChatStaysOnItsSvnPathAfterTheCheckoutIsSwitched\n";
 	}
 
+	void ChatPullClearsALockItsOwnFetchLeft()
+	{
+		Fixture f;
+		const MirrorChat chat = MakeMirrorChat(f, "locked", "agents/locked");
+		const fs::path refs = chat.repository / ".git" / "refs";
+		const fs::path ours = refs / "remotes" / "svn" / "trunk.lock", theirs = refs / "heads" / "main.lock";
+		f.BobCommit([&]() { WriteAll(f.other / "README.txt", "r3\n"); }, "r3");
+		for (const auto& lock : {ours, theirs}) WriteAll(lock, "");
+		Check(!uam::PullSvnGitMirrorChat(f.Scope(), chat.repository, chat.branch, f.runner).ok && fs::exists(ours), "a lock that may be in use stays");
+		for (const auto& lock : {ours, theirs}) fs::last_write_time(lock, fs::file_time_type::clock::now() - std::chrono::minutes(2));
+		const auto pulled = uam::PullSvnGitMirrorChat(f.Scope(), chat.repository, chat.branch, f.runner);
+		Check(pulled.ok && f.Git({"show", "svn/trunk:README.txt"}, chat.repository) == "r3\n", "an old one is cleared: " + pulled.error + " [" + pulled.diagnostic + "]");
+		Check(!fs::exists(ours) && fs::exists(theirs), "the chat's own locks are left to it");
+		std::cout << "PASS: ChatPullClearsALockItsOwnFetchLeft\n";
+	}
+
 	void BranchedChatPullsAndPublishesLikeItsParent()
 	{
 		Fixture f;
@@ -1901,6 +2067,12 @@ int main(int argc, char** argv)
 		    {"MirrorChatWorksInItsOwnCloneAndPublishesWhatWasShown", MirrorChatWorksInItsOwnCloneAndPublishesWhatWasShown},
 		    {"AgentPublishCardListsEveryCommitAndPublishesOnlyThatList", AgentPublishCardListsEveryCommitAndPublishesOnlyThatList},
 		    {"ChatStaysOnItsSvnPathAfterTheCheckoutIsSwitched", ChatStaysOnItsSvnPathAfterTheCheckoutIsSwitched},
+		    {"MirrorNeverReachesThroughALinkOverADeletedFolder", MirrorNeverReachesThroughALinkOverADeletedFolder},
+		    {"MirrorStillNamesALeftOutPathAfterAFailedPull", MirrorStillNamesALeftOutPathAfterAFailedPull},
+		    {"NewChatStartsWhileSvnCannotBeReached", NewChatStartsWhileSvnCannotBeReached},
+		    {"InterruptedPublishOnADeletedPathDoesNotBlockTheMirror", InterruptedPublishOnADeletedPathDoesNotBlockTheMirror},
+		    {"MirrorWaitsForAPublishThatIsStillRunning", MirrorWaitsForAPublishThatIsStillRunning},
+		    {"ChatPullClearsALockItsOwnFetchLeft", ChatPullClearsALockItsOwnFetchLeft},
 		    {"BranchedChatPullsAndPublishesLikeItsParent", BranchedChatPullsAndPublishesLikeItsParent},
 		    {"PublishShowsEachCommitExactlyAsItWillBePublished", PublishShowsEachCommitExactlyAsItWillBePublished},
 		    {"PublishPublishesOnlyTheShownListOntoTheShownPath", PublishPublishesOnlyTheShownListOntoTheShownPath},
