@@ -3337,7 +3337,8 @@ namespace uam
 		                                              const std::function<WaitAbortReason()>& wait_probe = {},
 		                                              std::string* request_id_out = nullptr,
 		                                              WaitAbortReason* abort_out = nullptr,
-		                                              bool* budget_expired_out = nullptr)
+		                                              bool* budget_expired_out = nullptr,
+		                                              const std::function<void()>& on_held = {})
 		{
 			if (budget_expired_out != nullptr) *budget_expired_out = false;
 			const bool wait_method = method == "agent_wait";
@@ -3380,12 +3381,17 @@ namespace uam
 			// timer-throttled machine, and the caller's wait must not stretch with it. HTML views wait for their bounded runtime check.
 			auto budget_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(IsHtmlViewMethod(method) || IsBackgroundReadMethod(method) ? 20 : 10);
 			bool budget_spent = false;
+			bool held = false;
 			std::optional<nlohmann::json> timeout_reply;
 			while (!cancel.stop_requested())
 			{
 				if (aborted()) break;
 				// A permission ask rule turned this call into a card: wait for the user's answer like any other card.
-				if (!card_method && RuleHoldableMethod(method) && uam::paths::PathExistsNoThrow(held_path)) card_method = true;
+				if (!held && (card_method || RuleHoldableMethod(method)) && uam::paths::PathExistsNoThrow(held_path))
+				{
+					held = card_method = true;
+					if (on_held) on_held();
+				}
 				if (wait_method || cancel_receipt)
 				{
 					if (std::chrono::steady_clock::now() >= deadline) break;
@@ -3489,6 +3495,7 @@ namespace uam
 		// A provider that outlived its previous tool server (remote reattach, relay restart) already finished its MCP
 		// handshake and never repeats it, so this replacement records the connection itself.
 		const bool resumed = uam::env::GetNonEmptyString(uam::remote::kUamControlResumedEnvironment).has_value();
+		const bool held_notice = uam::env::GetNonEmptyString(uam::remote::kUamControlHeldNoticeEnvironment).has_value();
 		std::jthread heartbeat;
 		StdioInputPump input(PlatformServicesFactory::Instance().process_service);
 		int exit_code = 0;
@@ -3571,7 +3578,11 @@ namespace uam
 					bool budget_expired = false;
 					const auto manager_response = SubmitToManager(*capability, name, request["params"]["arguments"], {},
 					    wait_call ? std::function<WaitAbortReason()>([&] { return input.ProbeWait(); }) : std::function<WaitAbortReason()>{},
-					    wait_call ? &wait_request_id : nullptr, wait_call ? &abort : nullptr, &budget_expired);
+					    wait_call ? &wait_request_id : nullptr, wait_call ? &abort : nullptr, &budget_expired,
+					    held_notice ? std::function<void()>([&id]
+					    {
+					        std::cout << nlohmann::json{{"jsonrpc", "2.0"}, {"method", uam::remote::kUamControlHeldNotice}, {"params", {{"requestId", id}}}}.dump() << '\n' << std::flush;
+					    }) : std::function<void()>{});
 					if (wait_call)
 					{
 						const WaitAbortReason latest = input.ProbeWait();

@@ -265,6 +265,7 @@ namespace uam::remote
 			                          {"processOutputAcknowledgement", state != nullptr},
 			                          {"channelOutputAcknowledgement", state != nullptr},
 		                          {"leasedChannelTake", state != nullptr},
+		                          {"heldToolNotice", state != nullptr},
 		                          {"providerNativeContext", state != nullptr},
 		                          {"centralProviderConfiguration", state != nullptr},
 #if UAM_ENABLE_RUNTIME_GEMINI_CLI

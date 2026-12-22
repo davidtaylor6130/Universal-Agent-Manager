@@ -443,6 +443,7 @@ namespace uam::remote
 		m_runnerStartup = response["capabilities"].value("runnerStartup", false);
 		m_runnerStartupObservation = response["capabilities"].value("runnerStartupObservation", false);
 		m_leasedChannelTake = response["capabilities"].value("leasedChannelTake", false);
+		m_heldToolNotice = response["capabilities"].value("heldToolNotice", false);
 		m_providerNativeContext = response["capabilities"].value("providerNativeContext", false);
 		m_centralProviderConfiguration = response["capabilities"].value("centralProviderConfiguration", false);
 #if UAM_ENABLE_RUNTIME_GEMINI_CLI
@@ -2189,6 +2190,7 @@ namespace uam::remote
 		m_runnerStartup = false;
 		m_runnerStartupObservation = false;
 		m_leasedChannelTake = false;
+		m_heldToolNotice = false;
 		m_providerNativeContext = false;
 		m_centralProviderConfiguration = false;
 #if UAM_ENABLE_RUNTIME_GEMINI_CLI

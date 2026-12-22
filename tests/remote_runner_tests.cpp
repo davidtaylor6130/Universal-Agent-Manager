@@ -3054,6 +3054,22 @@ UAM_TEST(RemoteMcpShimAnswersForADesktopThatIsNotConnected)
 			UAM_ASSERT(!filter.Observe(false, "server-1", replies) && replies.empty());
 		}
 	}
+	{
+		// So does any other call once the desktop says that a permission rule or the permission mode holds it.
+		int id = 40;
+		for (const char* tool : {"agent_delegate", "agent_cancel", "pr_watch", "pr_unwatch", "schedule"})
+		{
+			uam::remote::RemoteMcpShimFilter filter;
+			replies.clear();
+			(void)filter.FromProvider(call(++id, tool), true, replies);
+			filter.Sent("server-1");
+			const std::string notice = nlohmann::json{{"jsonrpc", "2.0"}, {"method", "notifications/uam_held"}, {"params", {{"requestId", id}}}}.dump() + "\n";
+			UAM_ASSERT_EQ(filter.FromDesktop(notice), std::string()); // The provider never sees it.
+			UAM_ASSERT(!filter.Observe(false, "server-1", replies) && replies.empty());
+			const std::string answer = nlohmann::json{{"jsonrpc", "2.0"}, {"id", id}, {"result", {{"content", nlohmann::json::array()}}}}.dump() + "\n";
+			UAM_ASSERT_EQ(filter.FromDesktop(answer), answer);
+		}
+	}
 }
 
 UAM_TEST(RemoteRunnerChannelsRelayBoundedBytesInBothDirections)

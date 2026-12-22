@@ -131,6 +131,8 @@ namespace uam::remote
 		/// <summary>Asks the helper where handoff context can live; a helper that cannot choose keeps the requested folder.</summary>
 		bool ProviderContextLocation(const std::filesystem::path& requested, std::filesystem::path& directory, std::string* error_out = nullptr, std::stop_token stop_token = {});
 		bool InstallProviderConfiguration(const std::filesystem::path& source, const std::filesystem::path& target, std::string* error_out = nullptr, std::stop_token stop_token = {});
+		/// The helper's tool relay understands kUamControlHeldNotice; an older one would pass it on to the provider.
+		bool SupportsHeldToolNotice() const { return m_heldToolNotice; }
 		bool SupportsProviderNativeContext() const { return m_providerNativeContext; }
 		bool PrepareProviderContext(const std::filesystem::path& directory, std::string* error_out = nullptr, std::stop_token stop_token = {});
 		bool RemoveProviderContext(const std::filesystem::path& directory, std::string* error_out = nullptr, std::stop_token stop_token = {});
@@ -328,6 +330,7 @@ namespace uam::remote
 		bool m_runnerStartup = false;
 		bool m_runnerStartupObservation = false;
 		bool m_leasedChannelTake = false;
+		bool m_heldToolNotice = false;
 		bool m_providerNativeContext = false;
 		bool m_centralProviderConfiguration = false;
 #if UAM_ENABLE_RUNTIME_GEMINI_CLI
