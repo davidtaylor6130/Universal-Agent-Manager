@@ -169,7 +169,9 @@ std::string FormatAcpDiagnosticLogLine(const AcpSessionState& session, const Acp
 	// Redacted before each field is quoted and cut to its limit, which would split a payload the log writer looks for.
 	// A permission reviewer writes its reason about the request itself, so only its size is kept.
 	AppendQuotedAcpLogField(out, "message", entry.event == "permission_review" && !entry.message.empty() ? std::to_string(entry.message.size()) + " bytes" : AcpDiagnosticLogText(entry.message));
-	AppendQuotedAcpLogField(out, "detail", AcpDiagnosticLogText(entry.detail));
+	// A line that is not a protocol object, or a bare JSON string, is text with nothing in it to identify.
+	const bool plain_text = entry.reason == "invalid_json" || entry.detail.starts_with('"');
+	AppendQuotedAcpLogField(out, "detail", plain_text && !entry.detail.empty() ? std::to_string(entry.detail.size()) + " bytes" : AcpDiagnosticLogText(entry.detail));
 	AppendAcpLogField(out, "t", entry.time);
 	return out.str();
 }

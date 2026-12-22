@@ -1163,6 +1163,8 @@ UAM_TEST(LaunchArgvRedactionHidesPrivateConfiguration)
 	    {R"(mcp_servers.docs.enabled=true)", R"(mcp_servers.docs.enabled=true)"},
 	    {R"(mcp_servers.docs.env_vars=["DOCS_TOKEN", "DOCS_REGION"])", R"(mcp_servers.docs.env_vars=["DOCS_TOKEN", "DOCS_REGION"])"},
 	    {R"(mcp_servers.docs.default_tools_approval_mode="approve")", R"(mcp_servers.docs.default_tools_approval_mode="approve")"},
+	    {R"(mcp_servers.docs.enabled=true -c mcp_servers.docs.command="node")", "[private configuration]"},
+	    {R"(instructions="private words")", "[private configuration]"},
 	};
 	for (const auto& [argument, shown] : cases) UAM_ASSERT_EQ(uam::launch_argv::Redacted({"codex", "-c", argument})[2], shown);
 
@@ -1171,6 +1173,10 @@ UAM_TEST(LaunchArgvRedactionHidesPrivateConfiguration)
 	    "--append-system-prompt", "typed-instructions", "--resume", "session-1", "--", "Summarise this chat.\nprivate message"});
 	UAM_ASSERT(other == (std::vector<std::string>{"claude", "--mcp-config", "[private configuration]", "--append-system-prompt", "[private configuration]",
 	    "--resume", "session-1", "--", "[private configuration]"}));
+	for (const char* option : {"-p", "--prompt", "--system-prompt", "--append-subagent-system-prompt"})
+		UAM_ASSERT_EQ(uam::launch_argv::Redacted({"copilot", option, "one line prompt"})[2], std::string("[private configuration]"));
+	UAM_ASSERT_EQ(uam::launch_argv::Redacted({"copilot", "--prompt=one line prompt"})[1], std::string("[private configuration]"));
+	UAM_ASSERT_EQ(uam::launch_argv::Redacted({"codex", "-p", "work"})[2], std::string("work"));
 	UAM_ASSERT_EQ(uam::launch_argv::Redacted({"claude", "--mcp-config", "/tmp/launch/mcp.json"})[2], std::string("/tmp/launch/mcp.json"));
 	const std::vector<std::string> remote = uam::launch_argv::Redacted({"ssh", "-tt", "build-host", "~/.uam/runner/5.3.0/uam-runner terminal eyJhcmd2IjpbXX0="});
 	UAM_ASSERT_EQ(remote[3], std::string("~/.uam/runner/5.3.0/uam-runner terminal [private configuration]"));

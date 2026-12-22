@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <initializer_list>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -20,16 +21,19 @@ namespace uam::launch_argv
 	{
 		const std::string_view argument = argv[index];
 		const std::string_view option = index > 0 ? std::string_view(argv[index - 1]) : std::string_view{};
-		if (argument.find("developer_instructions=") != std::string_view::npos || argument.find('\n') != std::string_view::npos ||
-		    argument.starts_with("--settings=") || option == "--settings" || argument.starts_with("--append-system-prompt=") ||
-		    option == "--append-system-prompt" || ((option == "--mcp-config" || option == "--additional-mcp-config") && argument.starts_with('{')))
+		for (const std::string_view name : std::initializer_list<std::string_view>{"--settings", "--append-system-prompt", "--append-subagent-system-prompt", "--system-prompt", "--prompt", "--prompt-interactive"})
+			if (option == name || (argument.starts_with(name) && argument.substr(name.size()).starts_with('='))) return std::string(kRedacted);
+		// -p is also a profile or a port, neither of which holds a space.
+		if (argument.find("instructions=") != std::string_view::npos || argument.find('\n') != std::string_view::npos ||
+		    (option == "-p" && argument.find(' ') != std::string_view::npos) ||
+		    ((option == "--mcp-config" || option == "--additional-mcp-config") && argument.starts_with('{')))
 			return std::string(kRedacted);
 		constexpr std::string_view servers = "mcp_servers.";
 		if (const std::size_t server = argument.find(servers); server != std::string_view::npos)
 		{
 			const std::size_t field = argument.find('.', server + servers.size());
 			const std::size_t value = argument.find('=', server);
-			if (field == std::string_view::npos || value == std::string_view::npos || field > value) return std::string(kRedacted);
+			if (field == std::string_view::npos || value == std::string_view::npos || field > value || argument.rfind(servers) != server) return std::string(kRedacted);
 			const std::string_view setting = argument.substr(field + 1, value - field - 1);
 			if (setting == "enabled" || setting == "env_vars" || setting == "default_tools_approval_mode") return std::string(argument);
 			return std::string(argument.substr(0, value + 1)) + std::string(kRedacted);

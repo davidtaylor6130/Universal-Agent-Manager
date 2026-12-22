@@ -20,6 +20,7 @@ namespace uam::log_redaction
 		constexpr std::size_t kMaxIdentifierBytes = 200;
 		constexpr std::size_t kMaxErrorTextBytes = 240;
 		constexpr std::size_t kMaxFailureLineBytes = 200;
+		constexpr std::size_t kMaxDumpDepth = 64; ///< Parsing and printing recurse, so a deeper dump is only measured.
 
 		// Values UAM or a provider's protocol chose. A string prints only while it looks like an identifier.
 		constexpr auto kValueFields = std::to_array<std::string_view>({
@@ -103,15 +104,13 @@ namespace uam::log_redaction
 			Debug, ///< A language's own object notation, such as { name: 'value' }.
 		};
 
-		// How the object or list of objects opening at `at` is written; an ordinary bracketed tag is not one.
+		// How the object or list opening at `at` is written; an ordinary bracketed tag is not one.
 		Dump DumpAt(std::string_view text, std::size_t at)
 		{
 			std::size_t next = at;
-			if (text[next] == '[')
-			{
-				next = SkipSpace(text, next + 1);
-				if (next >= text.size()) return Dump::None;
-			}
+			while (next < text.size() && text[next] == '[') next = SkipSpace(text, next + 1);
+			if (next >= text.size()) return Dump::None;
+			if (next > at && text[next] == '"') return Dump::Json;
 			if (text[next] != '{') return Dump::None;
 			next = SkipSpace(text, next + 1);
 			if (next >= text.size()) return Dump::None;
@@ -124,11 +123,17 @@ namespace uam::log_redaction
 			return next < text.size() && text[next] == ':' ? Dump::Debug : Dump::None;
 		}
 
-		// One past the bracket that closes the dump opening at `at`; the end of the text when a cut dump never closes.
-		std::size_t DumpEnd(std::string_view text, std::size_t at, Dump dump)
+		struct DumpSpan
 		{
-			if (dump == Dump::Escaped) return text.size();
+			std::size_t end = 0; ///< One past the closing bracket; the end of the text when a cut dump never closes.
 			std::size_t depth = 0;
+		};
+
+		DumpSpan MeasureDump(std::string_view text, std::size_t at, Dump dump)
+		{
+			if (dump == Dump::Escaped) return {text.size(), 0};
+			std::size_t depth = 0;
+			std::size_t deepest = 0;
 			char quote = '\0';
 			for (std::size_t index = at; index < text.size(); ++index)
 			{
@@ -139,10 +144,23 @@ namespace uam::log_redaction
 					if (c == quote) quote = '\0';
 				}
 				else if (c == '"' || (dump == Dump::Debug && (c == '\'' || c == '`'))) quote = c;
-				else if (c == '{' || c == '[') ++depth;
-				else if ((c == '}' || c == ']') && --depth == 0) return index + 1;
+				else if (c == '{' || c == '[') deepest = std::max(deepest, ++depth);
+				else if ((c == '}' || c == ']') && --depth == 0) return {index + 1, deepest};
 			}
-			return text.size();
+			return {text.size(), deepest};
+		}
+
+		// A launch line's list of variable names, spaced so it does not read as a cut message; empty when it holds anything else.
+		std::string VariableNames(const nlohmann::json& value)
+		{
+			if (!value.is_array()) return {};
+			std::vector<std::string> names;
+			for (const nlohmann::json& name : value)
+			{
+				if (!name.is_string() || !IsIdentifier(name.get_ref<const std::string&>())) return {};
+				names.push_back(name.dump());
+			}
+			return "[" + uam::strings::Join(names, ", ") + "]";
 		}
 
 		std::string WithoutDumps(std::string_view text)
@@ -164,11 +182,12 @@ namespace uam::log_redaction
 					out.push_back(text[at++]);
 					continue;
 				}
-				const std::size_t end = DumpEnd(text, at, dump);
+				const auto [end, depth] = MeasureDump(text, at, dump);
 				const std::string_view source = text.substr(at, end - at);
-				const nlohmann::json value = dump == Dump::Json ? nlohmann::json::parse(source, nullptr, false) : nlohmann::json(nlohmann::json::value_t::discarded);
+				const nlohmann::json value = dump == Dump::Json && depth <= kMaxDumpDepth ? nlohmann::json::parse(source, nullptr, false) : nlohmann::json(nlohmann::json::value_t::discarded);
 				const bool error = out.ends_with("error=") || out.ends_with("error.data=") || out.ends_with("codexErrorInfo=");
 				if (value.is_discarded()) out.append(Bytes(source.size(), " of data"));
+				else if (const std::string names = out.ends_with(".env_vars=") ? VariableNames(value) : std::string{}; !names.empty()) out.append(names);
 				else out.append("(").append(Outline(value, error ? Payload::Error : Payload::Protocol)).append(")");
 				at = end;
 			}
@@ -176,21 +195,55 @@ namespace uam::log_redaction
 		}
 
 		// A message cut at its start has no opening bracket left, only the punctuation between its fields.
+		bool HasDumpPunctuation(std::string_view line)
+		{
+			constexpr auto marks = std::to_array<std::string_view>({"\"}", "\",\""});
+			if (uam::strings::ContainsAny(line, marks)) return true;
+			// A quoted field name, a colon and the start of its value, however they are spaced.
+			for (std::size_t colon = line.find(':'); colon != std::string_view::npos; colon = line.find(':', colon + 1))
+			{
+				std::size_t name_end = colon;
+				while (name_end > 0 && line[name_end - 1] == ' ') --name_end;
+				const std::size_t value = SkipSpace(line, colon + 1);
+				if (name_end > 0 && (line[name_end - 1] == '"' || line[name_end - 1] == '\'') && value < line.size() && uam::strings::Contains("\"'{[\\", line[value])) return true;
+			}
+			return false;
+		}
+
+		// How much of a line with a cut message is still the caller's own: its [tag], name=identifier fields and a last name=.
+		std::size_t CallerPrefix(std::string_view line)
+		{
+			std::size_t kept = 0;
+			if (line.starts_with('['))
+			{
+				std::size_t end = 1;
+				while (end < line.size() && (IsNameChar(line[end]) || line[end] == ' ')) ++end;
+				if (end < line.size() && line[end] == ']') kept = SkipSpace(line, end + 1);
+			}
+			while (true)
+			{
+				std::size_t value = kept;
+				while (value < line.size() && IsNameChar(line[value])) ++value;
+				if (value == kept || value >= line.size() || line[value] != '=') return kept;
+				kept = ++value;
+				const std::size_t end = std::min(line.find_first_of(" ,", value), line.size());
+				if (end == line.size() || !IsIdentifier(line.substr(value, end - value))) return kept;
+				kept = SkipSpace(line, line[end] == ',' ? end + 1 : end);
+			}
+		}
+
 		std::string WithoutDumpRemainders(const std::string& text)
 		{
-			constexpr auto marks = std::to_array<std::string_view>({"\"}", "\":\"", "\":{", "\":[", "\",\""});
-			if (!uam::strings::ContainsAny(text, marks)) return text;
+			if (!HasDumpPunctuation(text)) return text;
 			std::string out;
 			for (std::size_t begin = 0; begin < text.size();)
 			{
 				const std::size_t newline = std::min(text.find('\n', begin), text.size());
 				const std::string_view line = std::string_view(text).substr(begin, newline - begin);
-				if (uam::strings::ContainsAny(line, marks))
+				if (HasDumpPunctuation(line))
 				{
-					std::size_t label = 0;
-					while (label < line.size() && IsNameChar(line[label])) ++label;
-					label = label > 0 && label < line.size() && line[label] == '=' ? label + 1 : 0;
-					out.append(line.substr(0, label)).append(Bytes(line.size() - label, " of data"));
+					const std::size_t kept = CallerPrefix(line);
+					out.append(line.substr(0, kept)).append(Bytes(line.size() - kept, " of data"));
 				}
 				else out.append(line);
 				if (newline < text.size()) out.push_back('\n');

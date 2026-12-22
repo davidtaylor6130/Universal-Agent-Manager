@@ -197,6 +197,10 @@ UAM_TEST(DiagnosticLogDescribesPayloadsAndKeepsIdentifiers)
 	uam::diagnostics::Write("[new caller] Cut message: " + payload.substr(0, payload.size() - 40));
 	uam::diagnostics::Write("[new caller] Message tail: " + payload.substr(40));
 	uam::diagnostics::Write("[new caller] Quoted: " + nlohmann::json(payload).dump());
+	for (const std::string part : {R"("text": "private sentence", "role": "user" })", R"('text': 'private sentence', 'role': 'user'})", R"(["private one", "private two"])", R"([["private answer"]])"})
+		uam::diagnostics::Write("[new caller] code=5 method=x " + part);
+	const std::string deep(20000, '[');
+	uam::diagnostics::Write("[new caller] Deep: {\"a\":" + deep + std::string(20000, ']') + "}");
 	uam::diagnostics::Write("[new caller] Printed object: { name: 'APIError', prompt: 'private sentence' } code=17");
 	for (const std::string invalid : {R"({"text":"private sentence"} trailing)", "{\"text\":\"private sentence\n\"}"})
 	{
@@ -210,6 +214,12 @@ UAM_TEST(DiagnosticLogDescribesPayloadsAndKeepsIdentifiers)
 	UAM_ASSERT(!uam::strings::Contains(written, "What is your name"));
 	UAM_ASSERT(uam::strings::Contains(written, "Unexpected message: (bytes=" + std::to_string(payload.size()) + " id=7 method=item/started params.item.id=item-1 params.item.type=agentMessage params.threadId=thread-1)"));
 	UAM_ASSERT(uam::strings::Contains(written, "code=17"));
+	UAM_ASSERT(uam::strings::Contains(written, "[new caller] code=5 method=x [44 bytes of data]"));
+	UAM_ASSERT(uam::strings::Contains(written, "[new caller] code=5 method=x (bytes=29 entries=2)"));
+	UAM_ASSERT(uam::strings::Contains(written, "Deep: [40006 bytes of data]"));
+	// Variable names stay readable whichever way the list was spaced, and so does the rest of the line.
+	UAM_ASSERT_EQ(uam::log_redaction::Text(R"(cwd=/repo, argv=codex -c mcp_servers.docs.env_vars=["A","B"] -c enabled_tools=["a","b"] app-server, nativeSessionId=n1)"),
+	    std::string(R"(cwd=/repo, argv=codex -c mcp_servers.docs.env_vars=["A", "B"] -c enabled_tools=(bytes=9 entries=2) app-server, nativeSessionId=n1)"));
 	UAM_ASSERT(uam::strings::Contains(written, "[json.exception.parse_error.101]"));
 }
 
@@ -252,6 +262,30 @@ UAM_TEST(DiagnosticLogKeepsOnlyTheFailureLinesOfProcessOutput)
 	UAM_ASSERT(!uam::strings::Contains(written, "private"));
 	// The chat's own error details keep the complete text.
 	UAM_ASSERT(uam::strings::Contains(session.diagnostics.back().detail, "my private sentence"));
+}
+
+UAM_TEST(DiagnosticLogMeasuresProviderLinesThatAreNotMessages)
+{
+	for (const std::string line : {"Here is your private reply text", R"("text": "private sentence",)", R"("private bare string")", R"(["private entry"])"})
+	{
+		CapturedLog log;
+		uam::AppState app;
+		app.data_root = log.temp.root / "data";
+		ChatSession chat;
+		chat.id = "chat-plain-line";
+		chat.provider_id = "gemini-cli";
+		app.chats.push_back(chat);
+		uam::AcpSessionState session;
+		session.chat_id = chat.id;
+		session.provider_id = chat.provider_id;
+		session.protocol_kind = "gemini-acp";
+		session.running = session.initialized = true;
+		(void)uam::ProcessAcpLineForTests(app, session, app.chats.front(), line);
+		const std::string written = log.Text();
+		UAM_ASSERT(uam::strings::Contains(written, "chat-plain-line"));
+		UAM_ASSERT(!uam::strings::Contains(written, "private"));
+		if (!line.starts_with('[')) UAM_ASSERT(uam::strings::Contains(written, "detail=\"" + std::to_string(line.size()) + " bytes\""));
+	}
 }
 
 UAM_TEST(DiagnosticLogSummarisesResumedConversationsForEveryProvider)
