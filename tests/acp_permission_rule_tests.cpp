@@ -69,12 +69,14 @@ namespace
 
 		void Request(int id, const std::string& kind, const std::string& title, const nlohmann::json& input)
 		{
-			const nlohmann::json frame = {
+			nlohmann::json frame = {
 			    {"jsonrpc", "2.0"}, {"id", id}, {"method", "session/request_permission"},
 			    {"params", {{"sessionId", session->session_id},
 			        {"toolCall", {{"toolCallId", "tool-" + std::to_string(id)}, {"title", title}, {"kind", kind}, {"rawInput", input}}},
 			        {"options", nlohmann::json::array({{{"optionId", "allow-once"}, {"name", "Allow once"}, {"kind", "allow_once"}},
 			                                           {{"optionId", "reject-once"}, {"name", "Reject"}, {"kind", "reject_once"}}})}}}};
+			// Copilot names what it asks for; UAM leaves a request without a kind it knows to the user.
+			if (session->provider_id == uam::provider_ids::kCopilotCli && kind == "execute") frame["params"].update({{"kind", "shell"}, {"fullCommandText", input.value("command", "")}});
 			uam::acp_detail::HandlePermissionRequest(app, *session, app.chats.front(), frame);
 		}
 
