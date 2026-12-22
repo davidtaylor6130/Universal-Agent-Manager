@@ -15,6 +15,7 @@
 #include "app/runtime_activity.h"
 
 #include <future>
+#include <stop_token>
 #include <thread>
 #include <chrono>
 #include <cstdint>
@@ -90,6 +91,9 @@ class Application
 	// Desktop startup: the saved chat list loading off the app thread, and the runs it must stop once loaded.
 	std::future<std::pair<std::vector<ChatSession>, std::string>> m_startupChats;
 	std::thread m_startupChatLoader;
+	/// Fetches saved files missing from chats copied by an earlier release; stops between chats on quit.
+	std::thread m_copiedChatFiles;
+	std::stop_source m_copiedChatFilesStop;
 	std::vector<std::string> m_startupInterruptedRunIds;
 	/// Status text the settings load produced, restored after later startup messages replace the status line.
 	std::string m_settingsLoadNotice;

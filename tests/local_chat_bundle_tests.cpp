@@ -308,6 +308,7 @@ UAM_TEST(LocalChatBundleExportRedactsRawAuthorityAfterPassiveNormalization)
 
 // Native originals are portable bytes, not merely owner-bound JSON references.
 // Keep these public Export/Import contracts independent of bundle filenames/version.
+#include "app/attachment_preview_service.h"
 #include "common/chat/native_attachment_assets.h"
 #include "common/chat/native_media_chat_save.h"
 
@@ -1461,6 +1462,113 @@ UAM_TEST(LegacyDataRootImportCopiesV49ChatsOnceWithoutTouchingSource)
 	UAM_ASSERT_EQ(ChatRepository::LoadLocalChatSummaries(target).size(), std::size_t{1});
 	UAM_ASSERT_EQ(TreeBytes(legacy), source_before);
 }
+
+#if defined(__APPLE__) || defined(_WIN32)
+namespace
+{
+	/// An earlier data root whose chat refers to an original in its transcript, one in its queue and a thumbnail.
+	ChatSession WriteLegacyRootWithSavedFiles(const fs::path& root)
+	{
+		ChatSession chat = SaveBundleNativeOriginals(root);
+		MessageAttachment picture;
+		picture.id = "picture";
+		picture.name = "picture.png";
+		picture.kind = "image";
+		picture.mime_type = "image/png";
+		picture.path = uam::paths::Utf8PathString(root / "picture.png");
+		picture.size_bytes = 4;
+		picture.preview_key = uam::attachment_preview::Digest("thumbnail bytes");
+		UAM_ASSERT(uam::io::WriteTextFile(root / "attachment-previews" / (picture.preview_key + ".png"), "thumbnail bytes"));
+		Message message{MessageRole::User, "See this picture"};
+		message.attachments.push_back(picture);
+		chat.messages.push_back(std::move(message));
+		UAM_ASSERT(ChatRepository::SaveChat(root, chat));
+		return *ChatRepository::LoadLocalChat(root, chat.id);
+	}
+
+	bool HasSavedFiles(const fs::path& root, const ChatSession& chat)
+	{
+		return bundle_assets::ReadOwned(root, chat.id, chat.messages[0].attachments[0].native_asset_key).ok &&
+		    bundle_assets::ReadOwned(root, chat.id, chat.acp_queued_prompts[0].attachments[0].native_asset_key).ok &&
+		    fs::exists(root / "attachment-previews" / (chat.messages[1].attachments[0].preview_key + ".png"));
+	}
+}
+
+UAM_TEST(LegacyDataRootImportCopiesSavedOriginalsAndThumbnails)
+{
+	TempDir temp("uam-legacy-originals");
+	const fs::path legacy = temp.root / "legacy", target = temp.root / "target";
+	const ChatSession chat = WriteLegacyRootWithSavedFiles(legacy);
+	const auto source_before = BundleFileSnapshot(legacy);
+
+	const uam::LocalChatBundleImportResult result = uam::LocalChatBundleService::ImportLegacyDataRoot(target, legacy);
+	UAM_ASSERT(result.ok && result.imported_count == 1 && result.errors.empty());
+	UAM_ASSERT(HasSavedFiles(target, chat));
+	UAM_ASSERT_EQ(ChatRepository::LoadLocalChat(target, chat.id)->messages, chat.messages);
+	UAM_ASSERT_EQ(BundleFileSnapshot(legacy), source_before);
+	// One chat without its originals used to stop every export.
+	UAM_ASSERT(uam::LocalChatBundleService::Export(target, temp.root / "bundle").ok);
+}
+
+UAM_TEST(LegacyDataRootImportIsOfferedAgainUntilEveryOriginalIsCopied)
+{
+	TempDir temp("uam-legacy-originals-retry");
+	const fs::path legacy = temp.root / "legacy", target = temp.root / "target";
+	const ChatSession chat = WriteLegacyRootWithSavedFiles(legacy);
+	const fs::path original = FindBundleOriginalFile(legacy, BundlePngBytes());
+	fs::rename(original, temp.root / "moved-away");
+
+	const uam::LocalChatBundleImportResult first = uam::LocalChatBundleService::ImportLegacyDataRoot(target, legacy);
+	UAM_ASSERT(!first.ok && first.degraded && first.errors.size() == 1);
+	UAM_ASSERT(ChatRepository::LoadLocalChat(target, chat.id).has_value());
+	UAM_ASSERT(uam::LocalChatBundleService::LegacyDataRootPending(target, legacy));
+
+	fs::rename(temp.root / "moved-away", original);
+	const uam::LocalChatBundleImportResult second = uam::LocalChatBundleService::ImportLegacyDataRoot(target, legacy);
+	UAM_ASSERT(second.ok && second.imported_count == 0);
+	UAM_ASSERT(HasSavedFiles(target, chat));
+	UAM_ASSERT(!uam::LocalChatBundleService::LegacyDataRootPending(target, legacy));
+}
+
+UAM_TEST(ChatsCopiedWithoutTheirFilesByAnEarlierReleaseGetThemBackOnce)
+{
+	TempDir temp("uam-legacy-originals-repair");
+	const fs::path legacy = temp.root / "legacy", target = temp.root / "target";
+	const ChatSession chat = WriteLegacyRootWithSavedFiles(legacy);
+	UAM_ASSERT(uam::LocalChatBundleService::ImportLegacyDataRoot(target, legacy).ok);
+	const fs::path originals = target / std::string(bundle_assets::kStoreDirectory);
+	const fs::path ledger_path = target / "legacy-data-imports.json";
+	const auto forget_files = [&]
+	{
+		fs::remove_all(originals);
+		fs::remove_all(target / "attachment-previews");
+	};
+	// The records an earlier release wrote, and an original cut short by an interrupted copy.
+	forget_files();
+	nlohmann::json ledger = nlohmann::json::parse(ReadFile(ledger_path));
+	ledger.erase("chat_files_pending");
+	UAM_ASSERT(uam::io::WriteTextFile(ledger_path, ledger.dump()));
+	const fs::path original = FindBundleOriginalFile(legacy, BundlePngBytes());
+	const fs::path generation = originals / original.parent_path().parent_path().filename() / original.parent_path().filename();
+	fs::create_directories(generation);
+#if !defined(_WIN32)
+	for (const fs::path& directory : {originals, generation.parent_path(), generation}) fs::permissions(directory, fs::perms::owner_all);
+#endif
+	UAM_ASSERT(uam::io::WriteTextFile(generation / original.filename(), "cut short"));
+
+	fs::rename(legacy, temp.root / "unplugged");
+	uam::LocalChatBundleService::CopyMissingLegacyChatFiles(target);
+	fs::rename(temp.root / "unplugged", legacy);
+	UAM_ASSERT(!HasSavedFiles(target, chat));
+	uam::LocalChatBundleService::CopyMissingLegacyChatFiles(target);
+	UAM_ASSERT(HasSavedFiles(target, chat));
+	UAM_ASSERT(uam::LocalChatBundleService::Export(target, temp.root / "bundle").ok);
+
+	forget_files();
+	uam::LocalChatBundleService::CopyMissingLegacyChatFiles(target);
+	UAM_ASSERT(!fs::exists(originals)); // A finished source is not read again.
+}
+#endif
 
 UAM_TEST(LegacyDataRootImportCopiesNoChatsWhenItsWorkspacesCannotBeSaved)
 {

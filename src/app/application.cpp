@@ -1137,6 +1137,14 @@ void Application::FinishStartupState(std::vector<ChatSession> chats, std::string
 	const std::chrono::steady_clock::time_point native_import_finished = std::chrono::steady_clock::now();
 	// Counting memory entries probes every chat's workspace; the poll applies the count when it is ready.
 	MemoryService::RefreshMemoryActivityAsync(m_app);
+	try
+	{
+		m_copiedChatFiles = uam::platform::StartBackgroundThread([data_root = m_app.data_root, stop = m_copiedChatFilesStop.get_token()]
+		{
+			uam::LocalChatBundleService::CopyMissingLegacyChatFiles(data_root, stop);
+		});
+	}
+	catch (const std::system_error& error) { uam::diagnostics::Write(std::string("[legacy-import] Could not check copied chats for missing files: ") + error.what()); }
 
 	if (!m_app.chats.empty())
 	{
@@ -1279,6 +1287,7 @@ void Application::Shutdown()
 	uam::remote::BeginRunnerShutdown();
 	// Load readers stop now, while their helper connections fail fast, rather than when the app state is destroyed.
 	m_app.host_load_sampler.reset();
+	m_copiedChatFilesStop.request_stop(); // Joined after the final saves: a slow old folder must not hold them up.
 	if (m_startupChats.valid())
 	{
 		// Quit while the chat list loads: the loader writes summary caches under the data-folder lock released below,
@@ -1360,6 +1369,7 @@ void Application::Shutdown()
 	// PollTick has stopped; settle authenticated final history before app/CEF teardown.
 	ChatHistorySyncService().SettleTerminalNativeMediaForExit(m_app);
 
+	if (m_copiedChatFiles.joinable()) m_copiedChatFiles.join();
 	// Created on the CEF UI/main thread; join here before CEF/data-root teardown.
 	// Stop cannot interrupt filesystem I/O parked on OS consent and may wait for it.
 	if (m_markdownSeedWorker != nullptr)

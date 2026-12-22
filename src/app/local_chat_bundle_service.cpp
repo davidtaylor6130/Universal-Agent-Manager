@@ -2,6 +2,7 @@
 #include "common/provider/excluded_provider_data.h"
 
 #include "app/runtime_orchestration_services.h"
+#include "app/attachment_preview_service.h"
 #include "app/chat_lifecycle_service.h"
 
 #include "common/chat/chat_folder_store.h"
@@ -27,6 +28,7 @@
 #include <cstdint>
 #include <map>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <unordered_map>
@@ -50,6 +52,9 @@ namespace uam
 		constexpr const char* kMemoryLevelField = "memory_level"; // As saved by ChatRepository.
 		constexpr std::size_t kMaxLegacyChatBytes = 256ULL * 1024ULL * 1024ULL; // Matches the repository chat limit.
 
+		/// Held around each change to the import records, which the startup file check also writes.
+		std::mutex g_legacy_ledger_mutex;
+
 		// legacy-data-imports.json: copied and declined ("Brand new") sources plus every chat/folder ID
 		// ever imported, so a moved, renamed or partly imported source never brings back a deletion.
 		bool LoadLegacyImportLedger(const fs::path& data_root, nlohmann::json& ledger)
@@ -64,6 +69,10 @@ namespace uam
 				if (value.is_null()) value = nlohmann::json::array();
 				if (!value.is_array()) return false;
 			}
+			// Copied source -> imported chats whose saved files could not be copied yet. A source missing here was
+			// copied before those files were included, so all its chats still need checking.
+			nlohmann::json& files = ledger["chat_files_pending"];
+			if (!files.is_object()) files = nlohmann::json::object();
 			return true;
 		}
 
@@ -174,6 +183,44 @@ namespace uam
 			for (auto& prompt : chat.acp_queued_prompts)
 				for (auto& attachment : prompt.attachments) if (!visit(attachment)) return false;
 			return true;
+		}
+
+		/// Copies the saved originals and thumbnails a chat refers to from the data root it is copied from. The chat keeps
+		/// its ID, so its references stay valid unchanged. False when any original could not be copied or a stop was requested.
+		bool CopyLegacyChatFiles(const fs::path& legacy_root, const fs::path& data_root, ChatSession& chat, std::stop_token cancel = {})
+		{
+			const fs::path source = fs::absolute(legacy_root), destination = fs::absolute(data_root);
+			std::unordered_set<std::string> seen;
+			bool complete = true;
+			const auto copy = [&](const MessageAttachment& attachment)
+			{
+				if (cancel.stop_requested()) return complete = false;
+				std::string error;
+				if (attachment.source == AttachmentSource::OwnedNativeAsset && seen.insert(attachment.native_asset_key).second &&
+				    !native_assets::CopyOwned(source, destination, chat.id, attachment.native_asset_key, error))
+				{
+					complete = false;
+					uam::diagnostics::Write("[legacy-import] Could not copy a saved file of chat " + chat.id + ": " + error);
+				}
+				if (!attachment.preview_key.empty() && seen.insert(attachment.preview_key).second &&
+				    !attachment_preview::CopyStored(source, destination, attachment.preview_key))
+				{
+					complete = false;
+					uam::diagnostics::Write("[legacy-import] Could not copy a saved thumbnail of chat " + chat.id + ".");
+				}
+				return true;
+			};
+			(void)VisitAttachments(chat, copy);
+			if (chat.passive_queued_prompt_archive)
+			{
+				const std::optional<std::vector<AcpQueuedUserPromptState>> archive = ChatRepository::ParseArchivalQueuedPrompts(
+				    "{\"id\":" + nlohmann::json(chat.id).dump() + ",\"acp_queued_prompts\":" + chat.passive_queued_prompt_archive->canonical_prompts_json + "}", chat.id);
+				if (!archive) complete = false;
+				else
+					for (const AcpQueuedUserPromptState& prompt : *archive)
+						for (const MessageAttachment& attachment : prompt.attachments) (void)copy(attachment);
+			}
+			return complete;
 		}
 
 		bool RawAttachmentMatches(const nlohmann::json& raw, const MessageAttachment& attachment)
@@ -530,6 +577,7 @@ namespace uam
 			candidates.reserve(chat_ids.size());
 			std::size_t total_bytes = 0;
 			std::size_t metadata_bytes = 0;
+			std::size_t uncertain_queues = 0;
 			const auto budget = std::make_shared<native_assets::PayloadBudget>();
 			for (const std::string& chat_id : chat_ids)
 			{
@@ -555,6 +603,24 @@ namespace uam
 					AppendLoggedError(errors, "Could not read a chat file for export.", chat_id);
 					return {};
 				}
+				// Queue edits are saved beside the chat file until its next full save.
+				const ChatRepository::SavedQueueChange queue = ChatRepository::ReadSavedQueueChange(data_root, chat_id, canonical_text);
+				if (queue.uncertain)
+				{
+					++uncertain_queues;
+					uam::diagnostics::Write("[chat-bundle] Queued messages saved separately could not be matched for export (" + chat_id + ")");
+				}
+				if (!queue.fields_json.empty())
+				{
+					nlohmann::json merged = nlohmann::json::parse(canonical_text, nullptr, false);
+					if (!merged.is_object())
+					{
+						AppendLoggedError(errors, "Could not read a chat file for export.", chat_id);
+						return {};
+					}
+					merged.update(nlohmann::json::parse(queue.fields_json));
+					canonical_text = merged.dump(2);
+				}
 				if (canonical_text.size() > kMaxChatBytes ||
 				    total_bytes > kMaxTotalChatBytes - canonical_text.size())
 				{
@@ -576,7 +642,6 @@ namespace uam
 					{
 						AppendLoggedError(errors, "Could not remove private session details from an exported chat.", chat_id);
 						return {};
-			std::size_t uncertain_queues = 0;
 					}
 					const bool has_authority =
 					    portable.contains("remote_launch_agent_policy") ||
@@ -602,25 +667,10 @@ namespace uam
 				if (!CollectOriginals(data_root, candidate.chat, candidate.canonical_text, candidate.document,
 				        budget, metadata_bytes, candidate.originals, errors)) return {};
 				candidates.push_back(std::move(candidate));
-				// Queue edits are saved beside the chat file until its next full save.
-				const ChatRepository::SavedQueueChange queue = ChatRepository::ReadSavedQueueChange(data_root, chat_id, canonical_text);
-				if (queue.uncertain)
-				{
-					++uncertain_queues;
-					uam::diagnostics::Write("[chat-bundle] Queued messages saved separately could not be matched for export (" + chat_id + ")");
-				}
-				if (!queue.fields_json.empty())
-				{
-					nlohmann::json merged = nlohmann::json::parse(canonical_text, nullptr, false);
-					if (!merged.is_object())
-					{
-						AppendLoggedError(errors, "Could not read a chat file for export.", chat_id);
-						return {};
-					}
-					merged.update(nlohmann::json::parse(queue.fields_json));
-					canonical_text = merged.dump(2);
-				}
 			}
+			if (uncertain_queues > 0)
+				warnings.push_back(std::to_string(uncertain_queues) + (uncertain_queues == 1 ? " chat has" : " chats have") +
+				    " queued messages that could not be matched to the saved chat, so the export may leave some out. They are still in Universal Agent Manager.");
 			return candidates;
 		}
 
@@ -667,9 +717,6 @@ namespace uam
 			std::string schema;
 			if (!ReadRequiredString(manifest, "schema", schema) || schema != LocalChatBundleService::kSchema)
 			{
-			if (uncertain_queues > 0)
-				warnings.push_back(std::to_string(uncertain_queues) + (uncertain_queues == 1 ? " chat has" : " chats have") +
-				    " queued messages that could not be matched to the saved chat, so the export may leave some out. They are still in Universal Agent Manager.");
 				AppendError(errors, "The selected folder is not a supported Universal Agent Manager local chat bundle.");
 				return false;
 			}
@@ -1257,6 +1304,12 @@ namespace uam
 				}
 			}
 
+			if (!uam::paths::CreateDirectoriesNoThrow(data_root))
+			{
+				AppendError(result.errors, "Could not create the data folder.");
+				return result;
+			}
+			nlohmann::json files_pending = nlohmann::json::array();
 			std::error_code ec;
 			for (fs::directory_iterator it(AppPaths::UamChatsRootPath(legacy_root), ec), end; !ec && it != end; it.increment(ec))
 			{
@@ -1264,6 +1317,13 @@ namespace uam
 				if (!uam::paths::IsRegularFileWithExtensionNoThrow(*it, ".json") || !uam::chat_ids::IsSafeStorageChatId(id)) continue;
 				++result.total_count;
 				const fs::path stored = AppPaths::UamChatFilePath(data_root, id);
+				if (LedgerContains(*imported_chats, id) && !pending_deletion.chat_ids.contains(id) && uam::paths::PathExistsNoThrow(stored))
+				{
+					// An earlier attempt copied this chat, but perhaps not every file it refers to.
+					std::optional<ChatSession> copied = ChatRepository::LoadLocalChatBounded(legacy_root, id, kMaxLegacyChatBytes);
+					if (!copied || copied->id != id || !CopyLegacyChatFiles(legacy_root, data_root, *copied)) files_pending.push_back(id);
+					continue;
+				}
 				if (LedgerContains(*imported_chats, id) || pending_deletion.chat_ids.contains(id) || uam::paths::PathExistsNoThrow(stored) || uam::paths::PathExistsNoThrow(uam::io::MakeBackupPath(stored))) continue;
 				LocalChatBundleImportItem item;
 				item.source_id = id;
@@ -1279,10 +1339,21 @@ namespace uam
 				std::string saved_text;
 				if (chat && uam::io::TryReadTextFile(it->path(), saved_text, kMaxLegacyChatBytes) &&
 				    saved_text.find('"' + std::string(kMemoryLevelField) + '"') == std::string::npos) FollowMemorySettings(*chat);
+				// Files before the chat that refers to them. A chat is still copied when one of its files cannot be: the
+				// source then stays uncopied, so Copy chats offers it again and fetches only what is missing.
+				const bool files_copied = chat && chat->id == id && CopyLegacyChatFiles(legacy_root, data_root, *chat);
 				item.imported = chat && chat->id == id && ChatRepository::SaveChatIfAbsent(data_root, *chat);
 				if (item.imported)
 				{
 					imported_chats->push_back(id);
+					if (!files_copied)
+					{
+						files_pending.push_back(id);
+						// Recorded at once, so a retry after a crash still knows this chat came from here and lacks files.
+						ledger["chat_files_pending"][source_key] = files_pending;
+						const std::lock_guard<std::mutex> lock(g_legacy_ledger_mutex);
+						(void)uam::io::WriteTextFile(data_root / kLegacyImportLedgerFilename, ledger.dump(2));
+					}
 					++result.imported_count;
 				}
 				else
@@ -1296,8 +1367,13 @@ namespace uam
 			}
 			if (ec) AppendLoggedError(result.errors, "Could not read every previous-version chat.", uam::paths::Utf8PathString(legacy_root) + ": " + ec.message());
 
+			if (!files_pending.empty())
+				AppendError(result.errors, "Some saved images or files in " + std::to_string(files_pending.size()) + (files_pending.size() == 1 ? " copied chat" : " copied chats") +
+				    " could not be read. Copy again to retry, or choose Brand new to keep what was copied and stop asking.");
 			result.ok = result.errors.empty();
 			if (result.ok) completed->push_back(source_key);
+			ledger["chat_files_pending"][source_key] = std::move(files_pending);
+			const std::lock_guard<std::mutex> lock(g_legacy_ledger_mutex);
 			if ((result.ok || result.imported_count > 0 || folders.size() != existing_folder_count) &&
 			    !uam::io::WriteTextFile(data_root / kLegacyImportLedgerFilename, ledger.dump(2)))
 			{
@@ -1313,6 +1389,46 @@ namespace uam
 			result.degraded = result.imported_count > 0;
 			AppendError(result.errors, "Previous-version chat import failed; the original data was left in place.");
 			return result;
+		}
+	}
+
+	void LocalChatBundleService::CopyMissingLegacyChatFiles(const std::filesystem::path& data_root, std::stop_token cancel)
+	{
+		try
+		{
+			nlohmann::json ledger;
+			if (!uam::paths::PathExistsNoThrow(data_root / kLegacyImportLedgerFilename) || !LoadLegacyImportLedger(data_root, ledger)) return;
+			for (const nlohmann::json& source : ledger["completed_sources"])
+			{
+				if (!source.is_string()) continue;
+				const std::string source_key = source.get<std::string>();
+				const auto pending = ledger["chat_files_pending"].find(source_key);
+				const nlohmann::json& chat_ids = pending == ledger["chat_files_pending"].end() ? ledger["imported_chat_ids"] : *pending;
+				const fs::path legacy_root = uam::paths::PathFromUtf8(source_key);
+				// An unplugged or removed source is tried again at a later start.
+				if (!chat_ids.is_array() || chat_ids.empty() || !uam::paths::IsDirectoryNoThrow(AppPaths::UamChatsRootPath(legacy_root))) continue;
+				nlohmann::json unfinished = nlohmann::json::array();
+				for (const nlohmann::json& value : chat_ids)
+				{
+					if (cancel.stop_requested()) return;
+					const std::string id = value.is_string() ? value.get<std::string>() : std::string{};
+					// The records do not say which source a chat came from; one without this chat has nothing to copy.
+					if (!uam::chat_ids::IsSafeStorageChatId(id) || !uam::paths::PathExistsNoThrow(AppPaths::UamChatFilePath(data_root, id)) ||
+					    !uam::paths::PathExistsNoThrow(AppPaths::UamChatFilePath(legacy_root, id))) continue;
+					std::optional<ChatSession> chat = ChatRepository::LoadLocalChatBounded(legacy_root, id, kMaxLegacyChatBytes);
+					if (!chat || chat->id != id || !CopyLegacyChatFiles(legacy_root, data_root, *chat, cancel)) unfinished.push_back(id);
+				}
+				if (cancel.stop_requested()) return;
+				const std::lock_guard<std::mutex> lock(g_legacy_ledger_mutex);
+				nlohmann::json current;
+				if (!LoadLegacyImportLedger(data_root, current)) return;
+				current["chat_files_pending"][source_key] = std::move(unfinished);
+				if (!uam::io::WriteTextFile(data_root / kLegacyImportLedgerFilename, current.dump(2))) return;
+			}
+		}
+		catch (const std::exception& error)
+		{
+			uam::diagnostics::Write(std::string("[legacy-import] Checking copied chats for missing files stopped: ") + error.what());
 		}
 	}
 
@@ -1339,6 +1455,7 @@ namespace uam
 	    const std::filesystem::path& data_root,
 	    const std::filesystem::path& legacy_root)
 	{
+		const std::lock_guard<std::mutex> lock(g_legacy_ledger_mutex);
 		nlohmann::json ledger;
 		if (!LoadLegacyImportLedger(data_root, ledger)) return false;
 		const std::string source_key = uam::paths::NormalizedNativePathString(legacy_root);
