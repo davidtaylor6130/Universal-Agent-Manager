@@ -4327,7 +4327,7 @@ UAM_TEST(GeminiSavedBranchRetryDeliversOwnedPngThroughNegotiatedAcp)
 	// Normal skill delivery publishes captured bytes and emits an immutable reference.
 	// Decode only this actual native reference, then establish fixture-local ownership before reading it.
 	const std::string reference_prefix = "Attached skill: read ";
-	const std::string reference_suffix = " before using it; if read is denied or unavailable, do not use this skill.";
+	const std::string reference_suffix = " before using it; if you cannot read it, ask the user to grant access.";
 	const auto reference_start = text.find(reference_prefix);
 	UAM_ASSERT(reference_start != std::string::npos);
 	const auto path_start = reference_start + reference_prefix.size();
@@ -4462,7 +4462,7 @@ UAM_TEST(GeminiColdEditedBranchRegenerationNegotiatesAndDeliversOwnedOriginal)
 	UAM_ASSERT(text.find("Describe this edited Gemini original.") != std::string::npos);
 	// Validate the actual skill reference before any fixture read, as the independent warm test does.
 	const std::string reference_prefix = "Attached skill: read ";
-	const std::string reference_suffix = " before using it; if read is denied or unavailable, do not use this skill.";
+	const std::string reference_suffix = " before using it; if you cannot read it, ask the user to grant access.";
 	const auto reference_start = text.find(reference_prefix);
 	UAM_ASSERT(reference_start != std::string::npos);
 	const auto path_start = reference_start + reference_prefix.size();
@@ -5742,7 +5742,7 @@ store('peer-exit.json', dict(pid=os.getpid(), eof=True))
 		// Inspect the actual wire reference, then read the actual helper-installed
 		// private resource. This proves delivery, not native backend consumption.
 		const std::string reference_prefix = "Attached skill: read ";
-		const std::string reference_suffix = " before using it; if read is denied or unavailable, do not use this skill.";
+		const std::string reference_suffix = " before using it; if you cannot read it, ask the user to grant access.";
 		const auto start = retry_text.find(reference_prefix);
 		UAM_ASSERT(start != std::string::npos);
 		const auto path_start = start + reference_prefix.size();

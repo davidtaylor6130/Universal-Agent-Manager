@@ -13,6 +13,7 @@ import type { Message } from '../../types/message'
 import type { CppChat, CppMessage } from '../../store/cpp/types'
 import { removeComposerDrafts, writeChatComposerDraft } from '../../utils/composerDraftStorage'
 import { outgoingScope, readOutgoingAttempts, resetOutgoingPresentation, subscribeOutgoingAttempts } from '../../utils/outgoingMessagePresentation'
+import { composerInput, inputValue, setInputValue } from '../../test/composerInput'
 
 // Same narrow panel isolation as canonical ChatView tests; sendAcpPrompt is NEVER mocked.
 vi.mock('../chat/ManagedSubagentPanel', () => ({ ManagedSubagentPanel: () => null }))
@@ -164,7 +165,7 @@ describe('ChatView outgoing admission without a delivery witness', () => {
     publish([...HISTORY, { role: 'assistant', content: 'Unrelated provider diagnostic output', createdAt: '2026-01-02T00:00:00.000Z' }],
       { lifecycleState: 'error', running: false, processing: false, lastError: 'Pull before chat requires a configured upstream' })
     assertRetained(row, article, 'unconfirmed')
-    expect(host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!.value).toBe(TEXT)
+    expect(inputValue(composerInput(host))).toBe(TEXT)
     noReplay()
   })
 
@@ -270,9 +271,9 @@ describe('ChatView outgoing admission without a delivery witness', () => {
   })
 
   const editDraft = async (text: string) => {
-    const input = host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!
+    const input = composerInput(host)!
     await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, text)
+      setInputValue(input, text)
       input.dispatchEvent(new Event('input', { bubbles: true }))
     })
   }
@@ -286,7 +287,7 @@ describe('ChatView outgoing admission without a delivery witness', () => {
     expect(idempotencyId(1)).toBe(idempotencyId(0))
     await act(async () => callbacks[1].ack({ duplicateSend: true, originRequestId: sends()[0].requestId }))
     expect(host.querySelectorAll('[data-outgoing-message]')).toHaveLength(1)
-    expect(host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!.value).toBe('')
+    expect(inputValue(composerInput(host))).toBe('')
     noReplay(2)
   })
 

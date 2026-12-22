@@ -14,9 +14,10 @@ export function focusActiveInput(doc: Document = document): boolean {
     return true
   })
   if (panes.length !== 1) return false
-  const composer = panes[0].querySelector<HTMLTextAreaElement>('textarea.uam-composer-textarea')
+  const composer = panes[0].querySelector<HTMLElement>('.uam-composer-input')
   if (composer) {
-    if (composer.disabled || composer.readOnly) return false
+    // Disabled and read-only composer inputs are not contenteditable.
+    if (composer.getAttribute('contenteditable') !== 'true') return false
     composer.focus()
     return doc.activeElement === composer
   }

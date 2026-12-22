@@ -8,6 +8,7 @@ import { readChatComposerDraft, removeComposerDrafts } from '../../utils/compose
 import { expectWithinBudget, INPUT_BUDGET_MS, INTERACTION_BUDGET_MS, HISTORY_PAGE_BUDGET_MS } from '../../test/interactionBudgets'
 import type { Message } from '../../types/message'
 import type { Session } from '../../types/session'
+import { composerInput, inputValue, inputDisabled, setInputValue } from '../../test/composerInput'
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 const initial = useAppStore.getState()
@@ -50,14 +51,14 @@ describe('chat interaction code-path performance', () => {
     const warmUp: Session = { ...session, id: 'performance-warm-up' }
     useAppStore.setState((state) => ({ sessions: [...state.sessions, warmUp], messages: { ...state.messages, [warmUp.id]: [] } }))
     act(() => root.render(<ChatView session={warmUp} />))
-    expect(host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')?.disabled).toBe(false)
+    expect(inputDisabled(composerInput(host))).toBe(false)
     act(() => root.unmount())
     root = createRoot(host)
     expectWithinBudget('empty chat to usable composer', INPUT_BUDGET_MS, () => {
       act(() => root.render(<ChatView session={session} />))
-      const input = host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')
+      const input = composerInput(host)
       expect(input).not.toBeNull()
-      expect(input!.disabled).toBe(false)
+      expect(inputDisabled(input)).toBe(false)
     })
   })
 
@@ -66,9 +67,9 @@ describe('chat interaction code-path performance', () => {
     const send = vi.fn(() => new Promise<boolean>((resolve) => { finish = resolve }))
     useAppStore.setState({ sendAcpPrompt: send })
     act(() => root.render(<ChatView session={session} />))
-    const input = host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!
+    const input = composerInput(host)!
     act(() => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, 'Send fixture')
+      setInputValue(input, 'Send fixture')
       input.dispatchEvent(new Event('input', { bubbles: true }))
     })
     const button = host.querySelector<HTMLButtonElement>('[aria-label="Send prompt"]')!
@@ -77,12 +78,12 @@ describe('chat interaction code-path performance', () => {
       act(() => button.click())
       expect(send).toHaveBeenCalledWith(session.id, 'Send fixture', [], undefined, expect.any(Function))
       expect(button.disabled).toBe(true)
-      expect(input.disabled).toBe(false)
+      expect(inputDisabled(input)).toBe(false)
     })
     act(() => host.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })))
     expect(send).toHaveBeenCalledTimes(1)
     await act(async () => finish(true))
-    expect(input.value).toBe('')
+    expect(inputValue(input)).toBe('')
   })
 
   it('shows the shared loading skeleton within 250ms and keeps it stable while typing during a history read', () => {
@@ -99,15 +100,15 @@ describe('chat interaction code-path performance', () => {
       expect(placeholders.length).toBeGreaterThan(0)
     })
     // The sweep is CSS-only: typing while history loads commits within budget and never remounts the placeholders.
-    const input = host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!
+    const input = composerInput(host)!
     for (let index = 0; index < 10; index += 1) {
       const text = `Draft while loading ${index}`
       expectWithinBudget(`input ${index} during history load`, INPUT_BUDGET_MS, () => {
         act(() => {
-          Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, text)
+          setInputValue(input, text)
           input.dispatchEvent(new Event('input', { bubbles: true }))
         })
-        expect(input.value).toBe(text)
+        expect(inputValue(input)).toBe(text)
       })
     }
     expect([...host.querySelectorAll('.uam-skeleton')]).toEqual(placeholders)
@@ -123,7 +124,7 @@ describe('chat interaction code-path performance', () => {
     expectWithinBudget(`history response to committed initial page (${count} messages)`, HISTORY_PAGE_BUDGET_MS, () => {
       act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
       expect(host.textContent).toContain(`Fixture message ${pageSize - 1}`)
-      expect(host.querySelector('textarea')).not.toBeNull()
+      expect(composerInput(host)).not.toBeNull()
     })
   })
 
@@ -139,7 +140,7 @@ describe('chat interaction code-path performance', () => {
         } }, undefined),
     } : {} })
     act(() => root.render(<ChatView session={session} />))
-    const input = host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!
+    const input = composerInput(host)!
     expect(input).not.toBeNull()
     for (let index = 0; index < 20; index += 1) {
       if (streaming) {
@@ -157,17 +158,17 @@ describe('chat interaction code-path performance', () => {
       const text = `Draft ${'typed '.repeat(index + 1)}`
       expectWithinBudget(`input ${index} to committed draft`, INPUT_BUDGET_MS, () => {
         act(() => {
-          Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, text)
+          setInputValue(input, text)
           input.dispatchEvent(new Event('input', { bubbles: true }))
         })
-        expect(input.value).toBe(text)
+        expect(inputValue(input)).toBe(text)
       })
       // Verify React retained the input separately; a second render is not part of the event response.
       act(() => root.render(<ChatView session={session} />))
-      expect(input.value).toBe(text)
+      expect(inputValue(input)).toBe(text)
     }
     // Persistence is intentionally debounced; pagehide flush verifies the React-owned draft.
     act(() => window.dispatchEvent(new Event('pagehide')))
-    expect(readChatComposerDraft(session.id).text).toBe(input.value)
+    expect(readChatComposerDraft(session.id).text).toBe(inputValue(input))
   })
 })

@@ -1,7 +1,7 @@
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { describe, expect, it, vi } from 'vitest'
-import { MarkdownContent, MarkdownTextBlock } from './Markdown'
+import { MarkdownContent, MarkdownTextBlock, MessageSkillTokensContext } from './Markdown'
 
 ;(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
@@ -159,5 +159,115 @@ describe('MarkdownContent chips', () => {
     expect(host.querySelector('strong')?.textContent).toBe('prose')
     expect(host.textContent).toContain('Tail')
     host.remove()
+  })
+})
+
+describe('MarkdownContent skill tokens', () => {
+  const skills = [
+    { filePath: '/skills/deploy.md', title: 'Deploy', commandName: 'deploy' },
+    { filePath: '/skills/code.md', title: 'Code', commandName: 'code' },
+    { filePath: '/skills/docs.md', title: '', commandName: 'docs' },
+  ]
+  function renderSent(content: string, carried = skills) {
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    act(() => root.render(<MessageSkillTokensContext.Provider value={carried}><MarkdownContent content={content} /></MessageSkillTokensContext.Provider>))
+    const chips = Array.from(host.querySelectorAll<HTMLElement>('.uam-context-chip.is-command'))
+    return { host, chips, names: chips.map((chip) => chip.textContent), done: () => { act(() => root.unmount()); host.remove() } }
+  }
+
+  // Native resolves each skill's first token in the whole message; a later one reaches the provider as typed.
+  it.each([
+    ['one paragraph', '/deploy first and /deploy again'],
+    ['two paragraphs', '/deploy first\n\nthen /deploy again'],
+    ['either side of bold', '/deploy **now** and /deploy again'],
+    ['either side of code and a later paragraph', 'Run /deploy on `x` then /deploy again\n\nAlso /deploy here.'],
+    ['two list items', '- /deploy a\n- /deploy b'],
+    ['a heading, a quote and a table cell', '# /deploy\n\n> /deploy quoted\n\n| a | b |\n| --- | --- |\n| /deploy | x |'],
+  ])('draws only the first token of a skill as a chip across %s', (_name, content) => {
+    const sent = renderSent(content)
+    expect(sent.names).toEqual(['/deploy'])
+    expect(sent.host.textContent).not.toMatch(/[\uE000\uE001]/)
+    // The chip is the first one written; the rest of the text is unchanged.
+    expect(sent.host.textContent!.indexOf('/deploy')).toBe(sent.host.textContent!.indexOf(sent.chips[0].textContent!))
+    expect(sent.host.textContent!.split('/deploy')).toHaveLength(content.split('/deploy').length)
+    sent.done()
+  })
+
+  it('does not chip a token glued to a code span, bold text or a link, and chips the real one after it', () => {
+    for (const glued of ['`y`/code', '**b**/code', '[l](https://example.com)/code']) {
+      const sent = renderSent(`Glued ${glued} now and /code later.`)
+      expect(sent.names).toEqual(['/code'])
+      expect(sent.chips[0].previousSibling?.textContent).toBe('/code now and ')
+      sent.done()
+    }
+    const none = renderSent('/deploy x **b**/code')
+    expect(none.names).toEqual(['/deploy'])
+    none.done()
+  })
+
+  it('draws a token that native resolved inside code, bold or a link as its chip there', () => {
+    const inline = renderSent('see ` /docs ` there, **then /deploy now** and [the /code page](https://example.com)')
+    expect(inline.names).toEqual(['/docs', '/deploy', '/code'])
+    expect(inline.host.querySelector('code .uam-context-chip.is-command')?.textContent).toBe('/docs')
+    expect(inline.host.querySelector('strong .uam-context-chip.is-command')?.textContent).toBe('/deploy')
+    expect(inline.host.querySelector('a[href="https://example.com"] .uam-context-chip.is-command')?.textContent).toBe('/code')
+    expect(inline.host.textContent).toBe('see  /docs  there, then /deploy now and the /code page')
+    inline.done()
+
+    const address = renderSent('open [the page](/deploy) now')
+    expect(address.names).toEqual(['/deploy'])
+    expect(address.host.textContent).toBe('open [the page](/deploy) now')
+    address.done()
+
+    const fenced = renderSent('```sh\nrun /Deploy now\n```')
+    expect(fenced.names).toEqual(['/Deploy'])
+    expect(fenced.host.querySelector('pre code')?.textContent).toBe('run /Deploy now')
+    expect(fenced.chips[0].getAttribute('data-detail')).toBe('Deploy\n/skills/deploy.md')
+    fenced.done()
+  })
+
+  it('chips only skills the message carried, never quoted context, and nothing without the context', () => {
+    const quoted = renderSent('/deploy this\n\nReferenced context (quoted snapshot):\n{"kind":"file","text":"Use /code, then /deploy."}')
+    expect(quoted.names).toEqual(['/deploy'])
+    quoted.done()
+
+    const carriedOne = renderSent('/deploy and /code', [skills[0]])
+    expect(carriedOne.names).toEqual(['/deploy'])
+    carriedOne.done()
+
+    // Icon fonts use the same private-use code points as the internal marks; without skills they are ordinary text.
+    const host = renderMarkdown('/deploy \uE000glyph\uE001 and `\uE000`')
+    expect(host.querySelector('.uam-context-chip')).toBeNull()
+    expect(host.textContent).toBe('/deploy \uE000glyph\uE001 and \uE000')
+    host.remove()
+  })
+
+  it('keeps private-use characters the message itself contains, in prose, inline code and fenced code and its copy', async () => {
+    const code = 'icon \uE000 x\uE001 /code \uE001\uE000'
+    const sent = renderSent(`Run /deploy with \uE000glyph\uE001 and \uE001 alone, **bold \uE000**, \`tick \uE001\`\n\n\`\`\`txt\n${code}\n\`\`\``)
+    expect(sent.names).toEqual(['/deploy', '/code'])
+    expect(sent.host.querySelector('p')?.textContent).toBe('Run /deploy with \uE000glyph\uE001 and \uE001 alone, bold \uE000, tick \uE001')
+    expect(sent.host.querySelector('strong')?.textContent).toBe('bold \uE000')
+    expect(sent.host.querySelector('p code')?.textContent).toBe('tick \uE001')
+    expect(sent.host.querySelector('pre code')?.textContent).toBe(code)
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
+    try {
+      await act(async () => { sent.host.querySelector<HTMLButtonElement>('button[aria-label="Copy code block"]')!.click() })
+      expect(writeText).toHaveBeenCalledExactlyOnceWith(code)
+    } finally {
+      if (originalClipboard) Object.defineProperty(navigator, 'clipboard', originalClipboard)
+      else delete (navigator as { clipboard?: unknown }).clipboard
+      sent.done()
+    }
+
+    // A private-use character before the slash is no token boundary: native left it as text, so it is no chip here.
+    const glued = renderSent('\uE000/deploy now')
+    expect(glued.names).toEqual([])
+    expect(glued.host.textContent).toBe('\uE000/deploy now')
+    glued.done()
   })
 })
