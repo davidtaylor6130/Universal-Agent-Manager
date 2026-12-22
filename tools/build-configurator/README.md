@@ -32,7 +32,7 @@ cmake --build Builds/minimal --config Release --target universal_agent_manager
 
 The default build configuration enables all optional features and all six provider flags; CI and release verification must check the actual selected artifact profile. The configurator workflow runs its focused unit tests without additional application builds. Configurator regressions run with `python3 tools/build-configurator/test_configurator.py`.
 
-Local configurator, `build.sh` and `build.ps1` builds reserve one `X.Y.Z-alpha-Q` version per requested build. Linked worktrees share a locked counter in the main checkout’s ignored `Builds/local-versions/` folder. The release version and remote runner protocol version stay unchanged. To reserve a version for separately packaged local artifacts without starting a build:
+Local configurator, `build.sh` and `build.ps1` builds reserve one `X.Y.Z-alpha-Q` version per requested build. Linked worktrees share a locked counter in the main checkout’s ignored `Builds/local-versions/` folder. A network share that refuses file locks, such as SMB on macOS, still works: the lock then sits in this computer’s temporary folder, so its own builds never share a number, and only two computers building from the same share at the same moment could show the same label. The release version and remote runner protocol version stay unchanged. To reserve a version for separately packaged local artifacts without starting a build:
 
 ```sh
 cmake -DUAM_SOURCE_DIR="/absolute/path/to/source" -P cmake/local_build_version.cmake
