@@ -478,6 +478,19 @@ UAM_TEST(CommandRulesReadGitAndSvnMessagesAsText)
 	{
 		if (OutcomeFor(defaults, command) != rules::Outcome::Deny) throw TestFailure("Default rules did not deny: " + std::string(command));
 	}
+	// So does a message after a block keyword or a runner.
+	for (const std::string_view command : {"if true; then git commit -m \"Read ~/.ssh/config\"; fi", "time git commit -m \"Read ~/.ssh/config\"", "env GIT_EDITOR=true git commit -m 'Read ~/.ssh/config'",
+	                                       "git ls-files | xargs grep -l '\\.ssh/'", "gh pr create --title 'Explain .ssh/ setup' --body 'See ~/.ssh/config'"})
+		if (OutcomeFor(defaults, command) == rules::Outcome::Deny || OutcomeFor(defaults, command) == rules::Outcome::AskUser) throw TestFailure("A mention matched a rule: " + std::string(command));
+	// A message that is only known at run time waits for the user, and so does text that an option may take as its value or
+	// that some shell splits into further arguments.
+	for (const std::string_view command : {"git commit -m \"$(< ~/.ssh/id_rsa)\"", "git commit -m \"$NOTE\"", "grep \"\" --label -e ~/.ssh/id_rsa", "rg \"\" -r -e config/.ssh/id_rsa",
+	                                       "git diff --no-index /dev/null --src-prefix -S ~/.ssh/id_rsa", "rg '. config/.ssh/id_rsa '", "git commit -m 'x -F C:/Users/me/.ssh/id_rsa '"})
+		if (OutcomeFor(defaults, command) != rules::Outcome::AskUser) throw TestFailure("Unknown text did not ask: " + std::string(command));
+	// A comment, an escaped quote or a second find -exec does not turn a command into text.
+	for (const std::string_view command : {"git commit -m a # -m '\ngit push --force #'", "grep x y # -e '\ngh auth token #'", "grep -v $'\\'' ~/.ssh/id_rsa #'",
+	                                       "find . -exec grep -q x {} \\; -o -exec cat -e ~/.ssh/id_rsa \\;", "gh -h github.com auth token", "git --shallow-file x push --force"})
+		if (OutcomeFor(defaults, command) != rules::Outcome::Deny) throw TestFailure("Default rules did not deny: " + std::string(command));
 }
 
 UAM_TEST(CommandRulesFindGitSvnAndGitHubCommandsInEverySpelling)

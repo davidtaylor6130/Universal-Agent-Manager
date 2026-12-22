@@ -236,6 +236,14 @@ namespace detail
 		return p == pattern.size();
 	}
 
+	/// <summary>Whether a word is message or search text of its command, never the name of a file (MarkMessages).</summary>
+	enum class Message : char
+	{
+		No,
+		Likely, // Unless an option takes it as its value, or some shell splits the text into several arguments.
+		Certain,
+	};
+
 	struct Word
 	{
 		std::string text;
@@ -243,7 +251,8 @@ namespace detail
 		bool dynamic = false; // Contains a parameter, command or ANSI-C expansion: its run-time value is unknown.
 		bool quoted = false;
 		bool brace_list = false; // Holds an unquoted {a,b} or {1..3} list: the shell turns it into several words.
-		bool message = false;    // Message or search text of its command, never the name of a file (MarkMessages).
+		Message message = Message::No;
+		bool message_only = false; // The command reads no file that a further word of that message could name.
 		bool from_quotes = false; // Quote-blind reading only: the text was quoted before the quotes were removed.
 		std::size_t begin = 0;   // Where the word sits in the text that was read, quotes included.
 		std::size_t end = 0;
@@ -404,8 +413,9 @@ namespace detail
 			if (j < text.size() && (text[j] == '{' || (text[j] == '\'' && !in_double_quotes)))
 			{
 				const char close = text[j] == '{' ? '}' : '\'';
-				const std::size_t end = text.find(close, j + 1);
-				const std::size_t stop = end == std::string_view::npos ? text.size() : end + 1;
+				std::size_t end = j + 1;
+				while (end < text.size() && text[end] != close) end += close == '\'' && text[end] == '\\' ? 2 : 1; // $'\'' holds an escaped quote.
+				const std::size_t stop = std::min(end + 1, text.size());
 				for (; j < stop; ++j) put(text[j], kDynamicMark);
 				return j;
 			}
@@ -865,7 +875,7 @@ namespace detail
 	{
 		VcsCommand command;
 		const std::string name = ProgramName(words[start].text);
-		const auto git_operands = [&] { return Operands(words, start + 1, {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env", "--super-prefix", "--attr-source"}); };
+		const auto git_operands = [&] { return Operands(words, start + 1, {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env", "--super-prefix", "--attr-source", "--shallow-file"}); };
 		if (name.starts_with("git-") && name.size() > 4)
 		{
 			// Git's own programs: git-push, git-send-pack, git-svn, git-subtree, git-lfs and the rest.
@@ -891,7 +901,7 @@ namespace detail
 		else if (name == "gh")
 		{
 			command.program = VcsProgram::GitHub;
-			command.operands = Operands(words, start + 1, {"-R", "--repo", "--hostname", "-X", "--method", "-f", "-F", "--field", "--raw-field",
+			command.operands = Operands(words, start + 1, {"-R", "--repo", "-h", "--hostname", "-u", "--user", "-X", "--method", "-f", "-F", "--field", "--raw-field",
 			    "--input", "-H", "--header", "-q", "--jq", "-t", "--template", "--cache", "-p", "--preview"});
 		}
 		if (command.operands.empty()) return command;
@@ -906,22 +916,42 @@ namespace detail
 	/// They name no file, so file patterns for any program skip them. Anything unclear stays unmarked.</summary>
 	inline void MarkMessages(std::vector<Word>& words, std::size_t start, const VcsCommand& command)
 	{
-		const auto mark_values = [&](char letter, std::string_view flags, std::initializer_list<std::string_view> names)
+		// The command ends early inside find -exec ... ; or a block.
+		const auto ends = [&](std::size_t i) { return OneOf(words[i].text, {"--", ";", "}"}) || (words[i].text == "+" && words[i - 1].text == "{}"); };
+		// Marks words[at], which words[option] supplies. An option UAM does not know before that one may have taken it as its value.
+		const auto mark = [&](std::size_t at, std::size_t option, std::string_view flags)
 		{
-			for (std::size_t i = start + 1; i < words.size() && words[i].text != "--"; ++i)
-				if (const std::optional<OptionValue> value = ValueOf(words, i, letter, flags, names)) words[i = value->word].message = true;
+			const std::string_view before = words[option - 1].text;
+			const bool known = !IsOption(before) || before.find('=') != std::string_view::npos ||
+			                   (before.starts_with("--") ? OneOf(before, {"--all", "--allow-empty", "--amend", "--annotate", "--approve", "--cached", "--draft", "--fill", "--files-with-matches", "--hidden", "--ignore-case",
+			                                                   "--line-number", "--no-commit", "--no-edit", "--no-ff", "--no-gpg-sign", "--no-verify", "--oneline", "--patch", "--quiet", "--recursive", "--request-changes", "--signoff",
+			                                                   "--squash", "--staged", "--stat", "--verbose", "--web"})
+			                                             : before.find_first_not_of(flags, 1) == std::string_view::npos);
+			words[at].message = known && !words[at].from_quotes ? Message::Certain : Message::Likely;
+		};
+		const auto mark_values = [&](char letter, std::string_view flags, std::initializer_list<std::string_view> names, bool message_only = false)
+		{
+			for (std::size_t i = start + 1; i < words.size() && !ends(i); ++i)
+				if (const std::optional<OptionValue> value = ValueOf(words, i, letter, flags, names))
+				{
+					mark(value->word, i, flags);
+					words[value->word].message_only = message_only;
+					i = value->word;
+				}
 		};
 		// A search takes its patterns from -e, or else from the first operand unless they come from a file (-f, rg --files).
-		const auto mark_pattern = [&](std::size_t from, std::string_view valued)
+		const auto mark_pattern = [&](std::size_t from, std::string_view valued, std::string_view flags)
 		{
 			bool supplied = false;
-			for (std::size_t i = from; i < words.size() && words[i].text != "--"; ++i)
+			for (std::size_t i = from; i < words.size() && !ends(i); ++i)
 			{
 				const std::string_view text = words[i].text;
 				const std::string_view name = text.substr(0, text.find('='));
-				if (const std::optional<OptionValue> value = ValueOf(words, i, 'e', "EFGHILNPRSUZabchilnopqrsuvwxyz", {"--regexp"}))
+				if (const std::optional<OptionValue> value = ValueOf(words, i, 'e', flags, {"--regexp"}))
 				{
-					words[i = value->word].message = supplied = true;
+					supplied = true;
+					mark(value->word, i, flags);
+					i = value->word;
 				}
 				else if (text.starts_with("--") ? std::string_view("--regexp").starts_with(name) || std::string_view("--file").starts_with(name) || name.starts_with("--file")
 				                                : IsOption(text) && text.find_first_of("ef") != std::string_view::npos) supplied = true;
@@ -929,27 +959,29 @@ namespace detail
 			for (std::size_t i = from; i < words.size() && !supplied; ++i)
 			{
 				const std::string_view text = words[i].text;
-				if (text == "--") { if (i + 1 < words.size()) words[i + 1].message = true; return; }
-				if (!IsOption(text)) { words[i].message = true; return; }
+				if (text == "--" && i + 1 < words.size()) return mark(i + 1, i + 1, flags);
+				if (ends(i)) return;
+				if (!IsOption(text)) return mark(i, i, flags);
 				if (text.size() == 2 && valued.find(text[1]) != std::string_view::npos) ++i;
 			}
 		};
 		const std::string name = ProgramName(words[start].text);
 		const std::string_view sub = command.subcommand;
-		if (OneOf(name, {"grep", "egrep", "fgrep"})) mark_pattern(start + 1, "ABCm");
-		else if (name == "rg") mark_pattern(start + 1, "ABCmgtTjMr");
-		else if (command.program == VcsProgram::Git && sub == "grep") mark_pattern(command.at + 1, "ABCm");
-		else if (command.program == VcsProgram::Git && OneOf(sub, {"commit", "commit-tree", "tag", "merge", "notes", "stash"})) mark_values('m', "aeinopqsvz", {"--message"});
+		constexpr std::string_view grep_flags = "EFGHILPRUZabchilnopqrsvwxyz";
+		if (OneOf(name, {"grep", "egrep", "fgrep"})) mark_pattern(start + 1, "ABm", grep_flags);
+		else if (name == "rg") mark_pattern(start + 1, "ABCmgtTjMr", "FHILNPSUabchilnopqsuvwxz");
+		else if (command.program == VcsProgram::Git && sub == "grep") mark_pattern(command.at + 1, "ABCm", grep_flags);
+		else if (command.program == VcsProgram::Git && OneOf(sub, {"commit", "commit-tree", "tag", "merge", "notes", "stash"})) mark_values('m', "aeinopqsvz", {"--message"}, true);
 		else if (command.program == VcsProgram::Git && OneOf(sub, {"log", "show", "shortlog", "rev-list", "whatchanged", "diff", "reflog"}))
 		{
-			mark_values('S', "", {"--grep", "--grep-reflog", "--author", "--committer"});
-			mark_values('G', "", {});
+			mark_values('S', "0123456789pu", {"--grep", "--grep-reflog", "--author", "--committer"});
+			mark_values('G', "0123456789pu", {});
 		}
-		else if (command.program == VcsProgram::Svn) mark_values('m', "gNqRuv", {"--message", "--search", "--search-and"});
+		else if (command.program == VcsProgram::Svn) mark_values('m', "gNqRuv", {"--message", "--search", "--search-and"}, OneOf(sub, {"commit", "ci"}));
 		else if (command.program == VcsProgram::GitHub && OneOf(sub, {"pr", "issue", "release"}))
 		{
-			mark_values('t', "dfsw", {"--title", "--subject"});
-			mark_values('b', "dfsw", {"--body"});
+			mark_values('t', "dfsw", {"--title", "--subject"}, sub != "release");
+			mark_values('b', "dfsw", {"--body"}, sub != "release");
 			mark_values('n', "dp", {"--notes"});
 			mark_values('S', "", {"--search"});
 		}
@@ -1195,22 +1227,34 @@ namespace detail
 		       (document.quoted || (body.find('`') == std::string_view::npos && body.find("$(") == std::string_view::npos));
 	}
 
-	/// <summary>Whether POSIX shells, cmd.exe and PowerShell all read the word at command[begin, end) as text, so nothing in it
-	/// can start a command whichever of them runs it.</summary>
-	inline bool ReadsAsText(std::string_view command, std::size_t begin, std::size_t end)
+	/// <summary>How POSIX shells, cmd.exe and PowerShell read the message at command[begin, end): Certain when it is one text in
+	/// all of them, Likely when one may split it into arguments but none can start a command in it, No when one could. With
+	/// `message_only`, further arguments matter only when they are options.</summary>
+	inline Message ReadsAsText(std::string_view command, std::size_t begin, std::size_t end, bool message_only)
 	{
 		constexpr std::string_view separators = ";&|<>(){}\r\n";
 		std::string_view word = command.substr(begin, end - begin);
-		if (word.find_first_of(separators) == std::string_view::npos) return true;
+		const bool plain = word.find_first_of(separators) == std::string_view::npos;
+		if (plain && word.find_first_of(" \t\v\f\xC2") == std::string_view::npos) return Message::Certain;
+		const Message otherwise = plain ? Message::Likely : Message::No;
 		// A PowerShell here-string (@' to '@, each on its own line) is one quoted word between two plain characters elsewhere.
 		if (word.size() > 5 && word.front() == '@' && word.back() == '@' && (word[2] == '\n' || word[2] == '\r') && word[word.size() - 3] == '\n') word = word.substr(1, word.size() - 2);
-		// The quotes before it must open and close in the same places everywhere: none escaped, and cmd.exe has only ".
+		// The quotes before it must open and close in the same places everywhere: none escaped, none in a comment, and
+		// cmd.exe has only ".
 		const std::string_view before = command.substr(0, begin);
-		if (before.find('`') != std::string_view::npos || std::count(before.begin(), before.end(), '"') % 2 != 0) return false;
-		for (std::size_t i = 1; i < before.size(); ++i)
-			if ((before[i] == '"' || before[i] == '\'') && (before[i - 1] == '\\' || before[i - 1] == '^')) return false;
+		if (before.find('`') != std::string_view::npos || std::count(before.begin(), before.end(), '"') % 2 != 0) return otherwise;
+		char quoted = 0;
+		for (std::size_t i = 0; i < before.size(); ++i)
+		{
+			const char previous = i == 0 ? ' ' : before[i - 1];
+			if (before[i] == '#' && quoted == 0 && (Space(previous) || separators.find(previous) != std::string_view::npos)) return otherwise;
+			if (before[i] != '"' && before[i] != '\'') continue;
+			if (previous == '\\' || previous == '^') return otherwise;
+			if (quoted == 0) quoted = before[i];
+			else if (quoted == before[i]) quoted = 0;
+		}
 		const std::size_t open = word.find_first_of("\"'"); // After an option in the same word: --message="text".
-		if (open == std::string_view::npos || word.find_first_of(separators) < open || word.size() < open + 2 || word.back() != word[open]) return false;
+		if (open == std::string_view::npos || word.find_first_of(separators) < open || word.size() < open + 2 || word.back() != word[open]) return otherwise;
 		const std::string_view text = word.substr(open + 1, word.size() - open - 2);
 		// PowerShell takes typographic quotes as quotes too: U+2018 to U+201B as ', and U+201C to U+201F as ".
 		const auto typographic = [](std::string_view part, unsigned char first, unsigned char last)
@@ -1219,24 +1263,34 @@ namespace detail
 				if (static_cast<unsigned char>(part[i + 2]) >= first && static_cast<unsigned char>(part[i + 2]) <= last) return true;
 			return false;
 		};
-		if (typographic(before, 0x98, 0x9F) || (word[open] == '"' ? typographic(text, 0x9C, 0x9F) : typographic(text, 0x98, 0x9B))) return false;
-		if (word[open] == '\'') return text.find_first_of("'&|<>") == std::string_view::npos; // cmd.exe reads ' as text.
-		if (text.starts_with("$(") && text.ends_with(')') && PrintsText(text.substr(2, text.size() - 3))) return true;
-		return text.find('"') == std::string_view::npos && text.find("\\$") == std::string_view::npos;
+		if (typographic(before, 0x98, 0x9F) || (word[open] == '"' ? typographic(text, 0x9C, 0x9F) : typographic(text, 0x98, 0x9B))) return otherwise;
+		if (word[open] == '\'')
+		{
+			// cmd.exe reads ' as text, so it splits the first line at its blanks. It stops at the end of that line.
+			if (text.find_first_of("'&|<>") != std::string_view::npos) return otherwise;
+			const std::string_view line = text.substr(0, text.find_first_of("\r\n"));
+			for (std::size_t blank = line.find_first_of(" \t"); blank != std::string_view::npos; blank = line.find_first_of(" \t", blank + 1))
+				if (!message_only || line.substr(blank + 1).starts_with('-')) return Message::Likely;
+			return Message::Certain;
+		}
+		if (text.starts_with("$(") && text.ends_with(')') && PrintsText(text.substr(2, text.size() - 3))) return Message::Certain;
+		return text.find('"') == std::string_view::npos && text.find("\\$") == std::string_view::npos ? Message::Certain : otherwise;
 	}
 
-	/// <summary>Part of a command, by position.</summary>
+	/// <summary>Where a message sits in a command, and whether every shell reads it as one text.</summary>
 	struct TextRange
 	{
 		std::size_t begin = 0;
 		std::size_t end = 0;
+		bool certain = false;
 	};
 
 	/// <summary>The command with quote characters and the cmd.exe escape removed and backslashes read as path
 	/// separators. Lexing it as well exposes operators that only POSIX quoting hides (cmd.exe treats ' as text
 	/// and has no backslash escape) and Windows paths, so deny and ask rules over-approximate across shells. A placeholder
-	/// stands for each of `messages`, which are text in every shell. `from_quotes` receives, per character, whether it was quoted.</summary>
-	inline std::string QuoteBlind(std::string_view command, const std::vector<TextRange>& messages, std::vector<char>& from_quotes)
+	/// stands for a message that is one text in every shell, and other `messages` keep their words. `origin` receives, per
+	/// character, 0 for plain text, 1 for quoted text and 2 for a message.</summary>
+	inline std::string QuoteBlind(std::string_view command, const std::vector<TextRange>& messages, std::vector<char>& origin)
 	{
 		std::string blind;
 		char open = 0;
@@ -1244,11 +1298,13 @@ namespace detail
 		auto message = messages.begin();
 		for (std::size_t i = 0; i < command.size(); ++i)
 		{
-			if (message != messages.end() && message->begin == i)
+			if (message != messages.end() && i >= message->end) ++message;
+			const bool inside = message != messages.end() && i >= message->begin;
+			if (inside && message->certain)
 			{
-				i = (message++)->end - 1;
+				i = message->end - 1;
 				blind.push_back('_');
-				from_quotes.push_back(1);
+				origin.push_back(1);
 				continue;
 			}
 			char ch = command[i];
@@ -1260,17 +1316,17 @@ namespace detail
 			if (ch == '\\') ch = '/';
 			else if (ch == '\v' || ch == '\f') ch = ' '; // PowerShell separates words with these.
 			else if (command.substr(i, 2) == "\xC2\xA0") { ch = ' '; ++i; } // So does a no-break space.
+			else if (inside && std::string_view(";(){}`\r\n").find(ch) != std::string_view::npos) ch = ' ';
 			blind.push_back(ch);
-			from_quotes.push_back(open != 0);
+			origin.push_back(inside ? 2 : open != 0 ? 1 : 0);
 		}
 		return blind;
 	}
 
-	/// <summary>Adds every simple command and nested body that was read. `messages` receives the message and search words that
-	/// every shell reads as text.</summary>
+	/// <summary>Adds every simple command and nested body that was read. `messages` receives the message and search words in
+	/// which no shell can start a command.</summary>
 	inline void AddSegments(Lexed& lexed, CommandView& view, int depth, std::string_view command, std::vector<TextRange>& messages)
 	{
-		const std::size_t count = lexed.segments.size();
 		std::vector<std::size_t> added; // Where each simple command went; past the end when the limits left it out.
 		for (std::vector<Word>& segment : lexed.segments)
 		{
@@ -1282,14 +1338,15 @@ namespace detail
 			added.push_back(view.segments.size() > index ? index : std::string_view::npos);
 			if (added.back() == std::string_view::npos) continue;
 			for (const Word& word : view.segments[index])
-				if (word.message && ReadsAsText(command, word.begin, word.end)) messages.push_back({word.begin, word.end});
+				if (word.message != Message::No)
+					if (const Message text = ReadsAsText(command, word.begin, word.end, word.message_only); text != Message::No) messages.push_back({word.begin, word.end, text == Message::Certain && word.message == Message::Certain});
 		}
 		for (Substitution& nested : lexed.nested)
 		{
-			// The message of git commit -m "$(cat <<'EOF' ...)" is text, not commands.
-			const bool message = nested.segment < count && added[nested.segment] != std::string_view::npos && nested.word < view.segments[added[nested.segment]].size() &&
-			                     view.segments[added[nested.segment]][nested.word].message;
-			if (!message || !PrintsText(nested.body)) AddNested(view, std::move(nested.body), depth);
+			// The message of git commit -m "$(cat <<'EOF' ...)" is text, not commands, and known in full.
+			std::vector<Word>* words = nested.segment < added.size() && added[nested.segment] != std::string_view::npos ? &view.segments[added[nested.segment]] : nullptr;
+			if (words == nullptr || nested.word >= words->size() || (*words)[nested.word].message == Message::No || !PrintsText(nested.body)) AddNested(view, std::move(nested.body), depth);
+			else if ((*words)[nested.word].text == "$") (*words)[nested.word].dynamic = false;
 		}
 	}
 
@@ -1300,13 +1357,18 @@ namespace detail
 		if (!lexed.ok) view.unresolved = true;
 		std::vector<TextRange> messages, unused;
 		AddSegments(lexed, view, depth, command, messages);
-		std::vector<char> from_quotes;
-		if (const std::string blind = QuoteBlind(command, messages, from_quotes); blind != command)
+		std::vector<char> origin;
+		if (const std::string blind = QuoteBlind(command, messages, origin); blind != command)
 		{
 			Lexed extra = Lex(blind);
 			if (!extra.ok) view.unresolved = true;
 			for (std::vector<Word>& segment : extra.segments)
-				for (Word& word : segment) word.from_quotes = word.end > 0 && from_quotes[word.end - 1] != 0;
+				for (Word& word : segment)
+				{
+					const char from = word.end > 0 ? origin[word.end - 1] : '\0';
+					word.from_quotes = from != 0;
+					if (from == 2) word.message = Message::Likely;
+				}
 			AddSegments(extra, view, depth, blind, unused);
 		}
 		std::vector<std::string> nested = std::move(view.nested);
@@ -1461,16 +1523,19 @@ namespace detail
 	inline Certainty WordMatches(const Word& part, const Word& word, bool program_position, bool deny_side, bool any_program = false)
 	{
 		if (!deny_side) return GlobMatch(part.text, word.text) ? kDefiniteMatch : kNoMatch;
-		// A file pattern for any program is about the files a command names, not about the text of a message or a search.
-		if (any_program && word.message && FilePattern(part.text)) return kNoMatch;
+		// A file pattern for any program is about the files a command names, not about the text of a message or a search. Text
+		// that is only known at run time could come from such a file, and text that may not be text waits for the user.
+		const bool file = any_program && FilePattern(part.text);
+		if (file && word.message == Message::Certain && !word.dynamic) return kNoMatch;
+		const Certainty match = word.message == Message::Likely && (file || word.from_quotes) ? kPossibleMatch : kDefiniteMatch;
 		// Program words that expand are already unresolved; compare them as written.
 		if (program_position && part.text.find_first_of("/\\") == std::string::npos)
-			return GlobMatch(ProgramName(part.text), ProgramName(word.text), true) ? kDefiniteMatch : kNoMatch;
+			return GlobMatch(ProgramName(part.text), ProgramName(word.text), true) ? match : kNoMatch;
 		if (word.literal && !word.dynamic)
 		{
 			std::string normalized = word.text;
 			std::replace(normalized.begin(), normalized.end(), '\\', '/');
-			if (GlobMatch(part.text, normalized, true)) return kDefiniteMatch;
+			if (GlobMatch(part.text, normalized, true)) return match;
 			// The folder itself (cp -r ~/.ssh .) might be read with everything in it, or only listed.
 			return FolderPattern(part.text) && GlobMatch(part.text, normalized + "/", true) ? kPossibleMatch : kNoMatch;
 		}
@@ -1510,7 +1575,7 @@ namespace detail
 					if (!current[w]) continue;
 					const char matched = argument_table != nullptr && w > 0
 					    ? (*argument_table)[p * words.size() + start + w]
-					    : static_cast<char>(WordMatches(pattern[p], words[start + w], w == 0, deny_side));
+					    : static_cast<char>(WordMatches(pattern[p], words[start + w], w == 0, deny_side, IsSpan(pattern.front())));
 					if (matched) next[w + 1] = std::max(next[w + 1], std::min(current[w], matched));
 				}
 			}
