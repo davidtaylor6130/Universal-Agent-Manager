@@ -512,6 +512,43 @@ namespace
 		    ". Chats and workspaces cannot be deleted while it is there; to give up that earlier deletion, move the file elsewhere and choose Try again.";
 	}
 
+	/// <summary>Stages a chat that cannot be opened (too large, damaged or missing) so that it can still be deleted.</summary>
+	/// <remarks>The recovery copy is the saved file and its backup exactly as they are, streamed at any size. A chat
+	/// record without a transcript goes beside it, because an interrupted deletion still needs the chat's provider
+	/// session and workspace. Only a file that exists and cannot be copied stops the deletion.</remarks>
+	bool StageUnopenableChat(const std::filesystem::path& data_root, const std::filesystem::path& staging_root, const ChatSession& chat)
+	{
+		const std::filesystem::path primary = AppPaths::UamChatFilePath(data_root, chat.id);
+		const std::filesystem::path originals = staging_root / "originals";
+		if (!uam::paths::CreateDirectoriesNoThrow(originals)) return false;
+		for (const std::filesystem::path& source : {primary, uam::io::MakeBackupPath(primary)})
+		{
+			std::error_code error;
+			const std::filesystem::file_status status = std::filesystem::symlink_status(source, error);
+			if (status.type() == std::filesystem::file_type::not_found) continue;
+			if (error || !std::filesystem::is_regular_file(status)) return false;
+			std::filesystem::copy_file(source, originals / source.filename(), error);
+			if (error)
+			{
+				uam::diagnostics::Write("[deletion] Could not copy the saved file of chat " + chat.id + " before deleting it: " + error.message());
+				return false;
+			}
+		}
+		ChatSession record = chat;
+		record.messages.clear();
+		record.messages_loaded = true;
+		record.persisted_message_count = 0;
+		record.persisted_messages_digest.clear();
+		record.memory_last_processed_message_count = 0;
+		record.acp_queued_prompts.clear();
+		record.acp_dispatched_queued_prompt_count = 0;
+		record.acp_queue_storage_error = false;
+		record.acp_unsent_prompt_recoveries.clear();
+		record.managed_followup_input_unavailable = false;
+		record.passive_queued_prompt_archive.reset();
+		return ChatRepository::SaveChatIfAbsent(staging_root, record);
+	}
+
 	bool BeginDeletionTransaction(const uam::AppState& app, const std::vector<ChatSession>& deleted_chats, const std::vector<std::string>& folder_ids,
 	                              const std::unordered_set<std::string>& retained_keys,
 	                              const std::vector<uam::NativeDeletionOwner>& retained_owners)
@@ -530,17 +567,16 @@ namespace
 		for (const ChatSession& chat : deleted_chats)
 		{
 			// Hydrate only the current rollback snapshot, then release its transcript.
-			if (chat.messages_loaded)
-			{
-				if (!ChatRepository::SaveChatIfAbsent(staging_root, chat)) return false;
-			}
+			bool staged = false;
+			if (chat.messages_loaded) staged = ChatRepository::SaveChatIfAbsent(staging_root, chat);
 			else
 			{
 				ChatSession snapshot = chat;
-				if (!ChatRepository::HydrateChatMessages(app.data_root, snapshot)) return false;
+				const bool opened = ChatRepository::HydrateChatMessages(app.data_root, snapshot);
 				snapshot.native_session_id = chat.native_session_id;
-				if (!ChatRepository::SaveChatIfAbsent(staging_root, snapshot)) return false;
+				staged = opened && ChatRepository::SaveChatIfAbsent(staging_root, snapshot);
 			}
+			if (!staged && !StageUnopenableChat(app.data_root, staging_root, chat)) return false;
 		}
 		if (!folder_ids.empty() && !ChatFolderStore::Save(staging_root, app.folders)) return false;
 
