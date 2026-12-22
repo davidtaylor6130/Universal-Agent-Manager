@@ -4069,6 +4069,15 @@ For desktop observation and input, use only the provider's built-in controller; 
 			if (error_out != nullptr) *error_out = kAwaitingAutomationApprovalError;
 			return false;
 		}
+		// The desktop send creates the chosen branch before it gets here; any other sender would start on the wrong branch.
+		if (const ChatSession* unstarted = ChatDomainService().FindChatById(app, chat_id); unstarted != nullptr)
+		{
+			if (std::string refusal = GitWorktreeService::PendingBranchSendRefusal(*unstarted); !refusal.empty())
+			{
+				if (error_out != nullptr) *error_out = std::move(refusal);
+				return false;
+			}
+		}
 		ManagedParentContinuationService::Revoke(app, chat_id, "new_authored_input");
 		if (HasPendingEmptyHeldSend(app, chat_id))
 		{

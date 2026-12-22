@@ -167,6 +167,9 @@ namespace uam
 		bool SwitchChatBranch(AppState& app, ChatSession& chat, const std::string& branch, bool create, std::string& error) const;
 		/// <summary>True until the chat has a user message; a new branch chosen now is saved as pending and created on first send.</summary>
 		static bool BranchCreationWaitsForFirstMessage(const ChatSession& chat);
+		/// Why a prompt cannot start this chat yet: only the user's own first message, goal or terminal creates the new
+		/// branch chosen for it. Empty when no such branch waits.
+		static std::string PendingBranchSendRefusal(const ChatSession& chat);
 		GitWorktreeStatus Status(const AppState& app, const ChatSession& chat) const;
 		/// Creates the saved default worktree before a new local chat launches a provider.
 		bool PrepareForFirstLaunch(AppState& app, ChatSession& chat, std::string* error_out = nullptr) const;

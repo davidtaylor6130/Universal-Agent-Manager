@@ -149,6 +149,8 @@ namespace
 		uam::AppState app;
 		std::shared_ptr<std::vector<std::pair<std::string, std::string>>> wakes = std::make_shared<std::vector<std::pair<std::string, std::string>>>();
 		std::shared_ptr<bool> accept = std::make_shared<bool>(true);
+		/// Accepted messages wait in the chat's saved queue, as they do behind a turn that is still running.
+		std::shared_ptr<bool> chat_busy = std::make_shared<bool>(false);
 		/// Credentials and requests the fake creator received; empty when the real one is used.
 		std::shared_ptr<std::vector<uam::AutomationScheduleCredential>> runs = std::make_shared<std::vector<uam::AutomationScheduleCredential>>();
 		std::shared_ptr<int> throw_on_run = std::make_shared<int>(0);
@@ -214,7 +216,7 @@ namespace
 					return response;
 				};
 			service = std::make_unique<uam::TimerService>(app.data_root,
-			    [wakes = wakes, accept = accept](uam::AppState&, const std::string& chat_id, const std::string& text, std::string* error)
+			    [wakes = wakes, accept = accept, chat_busy = chat_busy](uam::AppState& state, const std::string& chat_id, const std::string& text, std::string* error, std::string* input_id)
 			    {
 				    if (!*accept)
 				    {
@@ -222,6 +224,15 @@ namespace
 					    return false;
 				    }
 				    wakes->emplace_back(chat_id, text);
+				    const std::string id = "input-" + std::to_string(wakes->size());
+				    if (input_id != nullptr) *input_id = id;
+				    if (*chat_busy)
+				    {
+					    uam::AcpQueuedUserPromptState queued;
+					    queued.text = text;
+					    queued.native_input_id = id;
+					    std::ranges::find(state.chats, chat_id, &ChatSession::id)->acp_queued_prompts.push_back(std::move(queued));
+				    }
 				    return true;
 			    },
 			    creator, kClock
@@ -765,7 +776,7 @@ namespace
 			app.chats[0].uam_control_enabled = true;
 			app.chats[0].provider_id = "codex-cli";
 			app.chats[0].created_at = "2026-11-01 10:00:00";
-			app.timer_service = std::make_shared<uam::TimerService>(app.data_root, [](uam::AppState&, const std::string&, const std::string&, std::string*) { return true; });
+			app.timer_service = std::make_shared<uam::TimerService>(app.data_root, [](uam::AppState&, const std::string&, const std::string&, std::string*, std::string*) { return true; });
 			Issue("capability", {});
 			Issue("child-capability", "run-1");
 			Issue("reviewer-capability", {});
@@ -990,6 +1001,23 @@ UAM_TEST(WebhookSendsToAnExistingChatAndBodyValuesChangeOnlyThePrompt)
 	UAM_ASSERT(request["prompt"] == "Triage other." && request["workspaceId"] == "folder-a" && request["providerId"] == "codex-cli");
 }
 
+UAM_TEST(WebhookIsRefusedWhileItsLastMessageStillWaits)
+{
+	TimerFixture fixture;
+	const auto [id, secret] = fixture.CreateWebhook(false, "Triage {{body.issue}}.", {{"kind", "existingChat"}, {"chatId", "chat-1"}});
+	*fixture.chat_busy = true;
+	UAM_ASSERT_EQ(fixture.Signed(id, secret, R"({"issue":"1"})", "d-1").status, 200);
+	const uam::AutomationApiResponse refused = fixture.Signed(id, secret, R"({"issue":"2"})", "d-2");
+	UAM_ASSERT(refused.status == 409 && refused.body.value("error", std::string{}).find("still waiting") != std::string::npos);
+	UAM_ASSERT(fixture.wakes->size() == 1 && fixture.Only().last_result == "sent" && fixture.Only().last_delivery_status == 409);
+	// A retry of the delivery that did run is still answered as a duplicate.
+	UAM_ASSERT_EQ(fixture.Signed(id, secret, R"({"issue":"1"})", "d-1").body.value("status", std::string{}), std::string("duplicate"));
+	// The refused delivery was not lost: the sender's retry runs once the chat has taken the first message.
+	fixture.app.chats.front().acp_queued_prompts.clear();
+	UAM_ASSERT_EQ(fixture.Signed(id, secret, R"({"issue":"2"})", "d-2").status, 200);
+	UAM_ASSERT(fixture.wakes->size() == 2 && fixture.wakes->back().second == "Triage 2.");
+}
+
 UAM_TEST(WebhookRateLimitsRunsAndBadSignatures)
 {
 	TimerFixture fixture;
@@ -1164,6 +1192,118 @@ UAM_TEST(ScheduleSendsToExistingChatOnce)
 	UAM_ASSERT(!fixture.service->CreateSchedule(fixture.app, spec, fixture.now, &error).has_value() && error.find("read-only") != std::string::npos);
 	spec["action"]["chatId"] = "no-such-chat";
 	UAM_ASSERT(!fixture.service->CreateSchedule(fixture.app, spec, fixture.now, &error).has_value() && error.find("deleted") != std::string::npos);
+}
+
+UAM_TEST(ScheduleSkipsRunsWhileItsLastMessageStillWaits)
+{
+	TimerFixture fixture;
+	fixture.AddChat("chat-2");
+	std::string error;
+	nlohmann::json spec = {{"name", "Morning nudge"}, {"trigger", {{"kind", "interval"}, {"minutes", 60}}}, {"action", {{"kind", "existingChat"}, {"chatId", "chat-1"}}},
+	    {"request", {{"prompt", "Check the build."}}}};
+	const auto created = fixture.service->CreateSchedule(fixture.app, spec, fixture.now, &error);
+	UAM_ASSERT(created.has_value());
+	ChatSession& chat = fixture.app.chats.front();
+	// The user's own queued message is not this schedule's, so the first run still queues behind it.
+	uam::AcpQueuedUserPromptState own;
+	own.native_input_id = "typed-by-the-user";
+	chat.acp_queued_prompts.push_back(own);
+	*fixture.chat_busy = true;
+	fixture.PollAt(kMonday8 + kHour);
+	fixture.PollAt(kMonday8 + 2 * kHour);
+	// The waiting message is remembered across a restart, and the row says how many runs it held back.
+	fixture.Restart();
+	fixture.PollAt(kMonday8 + 3 * kHour);
+	UAM_ASSERT_EQ(fixture.wakes->size(), std::size_t{1});
+	UAM_ASSERT_EQ(chat.acp_queued_prompts.size(), std::size_t{2});
+	UAM_ASSERT(fixture.Only().last_result == "sent" && fixture.Only().last_run_ms == kMonday8 + kHour && fixture.Only().last_error.empty());
+	UAM_ASSERT_EQ(fixture.service->ListSchedules()->at(0).value("waitingSkipped", 0), 2);
+	UAM_ASSERT(fixture.service->SerializeForFrontend()["notices"].empty());
+	// A held queue sends nothing by itself, so the row and one notice say what to do, and still nothing is added.
+	chat.acp_queue_held = true;
+	fixture.PollAt(kMonday8 + 3 * kHour + 30 * kMinute);
+	UAM_ASSERT(fixture.Only().last_result == "sent");
+	fixture.PollAt(kMonday8 + 4 * kHour);
+	fixture.PollAt(kMonday8 + 5 * kHour);
+	UAM_ASSERT(fixture.wakes->size() == 1 && fixture.Only().last_result == "failed" && fixture.Only().last_error.find("resume the queue") != std::string::npos);
+	UAM_ASSERT_EQ(fixture.service->SerializeForFrontend()["notices"].size(), std::size_t{1});
+	chat.acp_queue_held = false;
+	// Once the provider has the message it no longer waits, even while it is still listed as dispatched.
+	std::ranges::reverse(chat.acp_queued_prompts);
+	chat.acp_dispatched_queued_prompt_count = 1;
+	fixture.PollAt(kMonday8 + 6 * kHour);
+	UAM_ASSERT_EQ(fixture.wakes->size(), std::size_t{2});
+	UAM_ASSERT(fixture.Only().last_result == "sent" && fixture.Only().last_error.empty());
+	UAM_ASSERT_EQ(fixture.Only().waiting_skipped, 0);
+	// Pointing the schedule at another chat does not leave it held by the message waiting in the first.
+	fixture.PollAt(kMonday8 + 7 * kHour);
+	UAM_ASSERT(fixture.wakes->size() == 2 && fixture.Only().waiting_skipped == 1);
+	spec["action"]["chatId"] = "chat-2";
+	UAM_ASSERT(fixture.service->UpdateSchedule(fixture.app, created->at("id").get<std::string>(), spec, fixture.now, &error).has_value());
+	UAM_ASSERT_EQ(fixture.Only().waiting_skipped, 0);
+	fixture.PollAt(kMonday8 + 8 * kHour);
+	UAM_ASSERT(fixture.wakes->size() == 3 && fixture.wakes->back().first == "chat-2");
+}
+
+#if UAM_ENABLE_RUNTIME_CODEX_CLI
+UAM_TEST(ScheduleRecognisesItsOwnMessageInABusyChatsRealQueue)
+{
+	// The real sender, behind a turn that is still running; no provider starts.
+	TimerFixture fixture;
+	ChatSession& chat = fixture.app.chats.front();
+	chat.provider_id = "codex-cli";
+	fixture.app.provider_profiles = {ProviderProfileStore::DefaultCodexProfile()};
+	fixture.app.provider_profiles.front().interactive_command.clear();
+	fixture.app.settings.central_provider_configuration.enabled = false;
+	auto session = std::make_unique<uam::AcpSessionState>();
+	session->chat_id = "chat-1";
+	session->provider_id = "codex-cli";
+	session->protocol_kind = "codex-app-server";
+	session->processing = true;
+	fixture.app.acp_sessions.push_back(std::move(session));
+	fixture.service = std::make_unique<uam::TimerService>(fixture.app.data_root, nullptr, nullptr, kClock);
+	std::string error;
+	const nlohmann::json spec = {{"name", "Morning nudge"}, {"trigger", {{"kind", "interval"}, {"minutes", 60}}}, {"action", {{"kind", "existingChat"}, {"chatId", "chat-1"}}},
+	    {"request", {{"prompt", "Check the build."}}}};
+	UAM_ASSERT(fixture.service->CreateSchedule(fixture.app, spec, fixture.now, &error).has_value());
+	fixture.PollAt(kMonday8 + kHour);
+	UAM_ASSERT_EQ(chat.acp_queued_prompts.size(), std::size_t{1});
+	UAM_ASSERT_EQ(chat.acp_queued_prompts.front().native_input_id.value_or(""), fixture.Only().sent_input_id);
+	fixture.PollAt(kMonday8 + 2 * kHour);
+	UAM_ASSERT(chat.acp_queued_prompts.size() == 1 && fixture.Only().waiting_skipped == 1 && fixture.Only().last_result == "sent");
+}
+#endif
+
+UAM_TEST(ScheduleDoesNotStartAChatWhoseNewBranchWaitsForTheUser)
+{
+	TimerFixture fixture;
+	std::string error;
+	const nlohmann::json spec = {{"name", "Morning nudge"}, {"trigger", {{"kind", "interval"}, {"minutes", 60}}}, {"action", {{"kind", "existingChat"}, {"chatId", "chat-1"}}},
+	    {"request", {{"prompt", "Check the build."}}}};
+	UAM_ASSERT(fixture.service->CreateSchedule(fixture.app, spec, fixture.now, &error).has_value());
+	ChatSession& chat = fixture.app.chats.front();
+	chat.pending_git_branch_name = "feature/x";
+	fixture.PollAt(kMonday8 + kHour);
+	UAM_ASSERT(fixture.wakes->empty() && fixture.Only().last_result == "failed" && fixture.Only().last_error.find("feature/x") != std::string::npos);
+	UAM_ASSERT_EQ(chat.pending_git_branch_name, std::string("feature/x"));
+	UAM_ASSERT(!fixture.service->CreateSchedule(fixture.app, spec, fixture.now, &error).has_value() && error.find("feature/x") != std::string::npos);
+	// The user's first message created the branch, so the next run is an ordinary one.
+	chat.pending_git_branch_name.clear();
+	fixture.PollAt(kMonday8 + 2 * kHour);
+	UAM_ASSERT(fixture.wakes->size() == 1 && fixture.Only().last_result == "sent");
+}
+
+UAM_TEST(PromptSendRefusesAChatWhoseNewBranchWaitsForTheUser)
+{
+	// Every sender that does not create the branch itself, such as a follow-up or a pull request update, ends here.
+	TimerFixture fixture;
+	ChatSession& chat = fixture.app.chats.front();
+	chat.pending_git_branch_name = "feature/x";
+	std::string error;
+	UAM_ASSERT(!uam::SendAcpPrompt(fixture.app, "chat-1", "Check the build.", &error));
+	UAM_ASSERT(error.find("feature/x") != std::string::npos);
+	UAM_ASSERT_EQ(chat.pending_git_branch_name, std::string("feature/x"));
+	UAM_ASSERT(chat.messages.empty() && chat.acp_queued_prompts.empty() && fixture.app.acp_sessions.empty());
 }
 
 UAM_TEST(ScheduleExistingChatDeletedReportsFailure)

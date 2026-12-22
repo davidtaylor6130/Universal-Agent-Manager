@@ -2001,6 +2001,12 @@ namespace uam
 		    : chat.persisted_message_count == 0;
 	}
 
+	std::string GitWorktreeService::PendingBranchSendRefusal(const ChatSession& chat)
+	{
+		if (chat.pending_git_branch_name.empty() || !BranchCreationWaitsForFirstMessage(chat)) return {};
+		return "The chat's new branch " + chat.pending_git_branch_name + " is created when its first message is typed in UAM, so it cannot receive other messages yet.";
+	}
+
 	bool GitWorktreeService::SwitchChatBranch(AppState& app, ChatSession& chat, const std::string& branch, bool create, std::string& error) const
 	{
 		if (chat.acp_queue_held || !chat.acp_queued_prompts.empty())
