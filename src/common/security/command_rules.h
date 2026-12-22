@@ -1693,6 +1693,8 @@ namespace detail
 			const std::string_view text = words[i].text;
 			if (!IsOption(text)) { ++operands; continue; }
 			const std::string_view name = text.substr(0, text.find('='));
+			// Short options can be joined (-av); each letter must be a listed option of its own.
+			if (text[1] != '-' && std::all_of(text.begin() + 1, text.end(), [&](char letter) { return OneOf(std::string("-") + letter, flags); })) continue;
 			if (OneOf(name, valued)) { if (name.size() == text.size()) ++i; }
 			else if (!OneOf(name, flags) && !(name.starts_with("-n") && name.find_first_not_of("0123456789", 2) == std::string_view::npos)) return false;
 		}
@@ -1707,7 +1709,8 @@ namespace detail
 		const std::size_t from = vcs.at + 1;
 		const auto any_option = [&](auto&& matches)
 		{
-			for (std::size_t i = from; i < words.size() && words[i].text != "--"; ++i)
+			// "--" ends nothing here: Git takes it as the value of an option such as `grep -e --` and reads options after it.
+			for (std::size_t i = from; i < words.size(); ++i)
 				if (matches(std::string_view(words[i].text))) return true;
 			return false;
 		};
@@ -1725,7 +1728,7 @@ namespace detail
 			    "--show-current", "--abbrev", "--no-abbrev", "--color", "--no-color", "--column", "--no-column", "--omit-empty"},
 			    {"--contains", "--no-contains", "--merged", "--no-merged", "--points-at", "--sort", "--format"}, operands);
 			// With an operand these create something, unless an option makes it a pattern to list.
-			return known && (operands == 0 || any_option([](std::string_view word) { return word == "-l" || word == "--list" || word.starts_with("-n") ||
+			return known && (operands == 0 || any_option([](std::string_view word) { return ShortOptionIn(word, "l") || word == "--list" || word.starts_with("-n") ||
 			    LongOptionIn(word, {"--contains", "--no-contains", "--merged", "--no-merged", "--points-at"}); }));
 		}
 		if (command == "remote") return OneOf(first, {"show", "get-url"}) || (OnlyOptions(words, from, {"-v", "--verbose"}, {}, operands) && operands == 0);
@@ -1775,6 +1778,8 @@ namespace detail
 		const bool fed = std::any_of(words.begin(), words.begin() + static_cast<std::ptrdiff_t>(start), [](const Word& word) { return OneOf(ProgramName(word.text), {"xargs", "parallel"}); });
 		if (vcs.subcommand.empty()) return fed ? kPossibleMatch : kNoMatch;
 		if (vcs.expanded) return kPossibleMatch;
+		// Git runs its own commands only in lower case; `git STATUS` starts an alias, which may do anything.
+		if (git && vcs.at != start && words[vcs.at].text != vcs.subcommand) return kPossibleMatch;
 		const std::string_view command = vcs.subcommand;
 		const bool only_reads = git ? GitOnlyReads(words, vcs) : SvnOnlyReads(words, vcs, start);
 		const bool reads = git ? GitReadSubcommand(command) : SvnReadSubcommand(command);
@@ -1790,9 +1795,10 @@ namespace detail
 			const Word& word = words[i];
 			// Git's own -c, --config-env and --exec-path can name a program that a read then starts.
 			if (git && i < vcs.at && (word.text == "-c" || LongOptionIn(word.text, {"--config-env", "--exec-path"}))) return kPossibleMatch;
-			if (word.text == "--") options = false;
-			// A word the shell expands could become an option that writes.
-			if (options && (word.dynamic || !word.literal) && !word.text.empty() && (word.text.front() == '-' || (!word.meta.empty() && word.meta.front() != 0))) return kPossibleMatch;
+			// After an option, "--" can be that option's value instead of the end of the options.
+			if (word.text == "--" && !IsOption(words[i - 1].text)) options = false;
+			// A word the shell expands could become an option that writes; a variable can also split into further words.
+			if (options && (word.dynamic || !word.literal) && !word.text.empty() && (word.dynamic || word.text.front() == '-' || (!word.meta.empty() && word.meta.front() != 0))) return kPossibleMatch;
 		}
 		return kNoMatch;
 	}
@@ -1823,7 +1829,7 @@ namespace detail
 		if (group == CommandGroup::GitRead) return GitOnlyReads(words, vcs);
 		if (!GitWriteSubcommand(vcs.subcommand) || GitOnlyReads(words, vcs)) return false;
 		const std::string_view command = vcs.subcommand;
-		for (std::size_t i = at + 1; i < words.size() && words[i].text != "--"; ++i)
+		for (std::size_t i = at + 1; i < words.size(); ++i) // Past "--" too: it can be the value of the option before it.
 		{
 			const std::string_view word = words[i].text;
 			if (LongOptionIn(word, {"--exec", "--upload-pack", "--receive-pack"})) return false;

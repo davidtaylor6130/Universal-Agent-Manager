@@ -10,7 +10,7 @@ UAM classifies the typed native command, never its display text. It finds the pr
 
 Reads outside the workspace are left for the user unless **Review reads outside the workspace** in [Permission rules](../../settings/permission-rules.md) is on, or the running agent [allows it](../../settings/central-setup/agents.md#agent-permissions). It is off by default, and an agent's own choice wins either way. When allowed, a file read, a search or a plain read command such as `cat` whose only problem is lying outside the workspace goes to the reviewer, which is told so. No rule or automatic approval can approve it, read-only agents and Plan still refuse it, and if the choice changes while the reviewer works its verdict is dropped and the request waits for the user.
 
-These always go to the user, whatever the setting: anything in UAM's own data folder, reached by any path or link, and any folder that contains it; names that look like credentials; home (`~`), variable, wildcard and network-share paths; reads that name no path; Git and SVN commands aimed at another folder; OpenCode's external directory requests, which ask for a whole folder and do not always name it; and everything in SSH chats.
+These always go to the user, whatever the setting: anything in UAM's own data folder, reached by any path or link, and any folder that contains it; names that look like credentials; home (`~`), variable, wildcard and network-share paths, including a drive or link that leads to a share; macOS paths under `/System/Volumes`; reads that name no path; Git and SVN commands aimed at another folder; OpenCode's external directory requests, which ask for a whole folder and do not always name it; and everything in SSH chats.
 
 ## How the reviewer runs
 

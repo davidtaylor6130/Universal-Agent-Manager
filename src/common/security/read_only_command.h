@@ -242,12 +242,20 @@ inline bool OutsideReadable(std::string_view operand, const ReadScope& scope)
 	const bool drive = operand.size() > 1 && operand[1] == ':'; // ForeignDrivePath refused these off Windows.
 	if (operand.find(':', drive ? 2 : 0) != std::string_view::npos) return false;
 	const std::filesystem::path base = BaseDirectory(scope);
-	const std::filesystem::path target = Resolved(operand.empty() ? base : base / Utf8Path(operand), true);
+	const std::filesystem::path typed = operand.empty() ? base : base / Utf8Path(operand);
 	const std::filesystem::path data_root = Resolved(scope.data_root, true);
-	if (target.empty() || data_root.empty() || Overlaps(target, data_root)) return false;
-	for (const char* aliases : {"/.vol", "/proc", "/dev"}) // System folders that reopen files under other names.
-		if (Within(target, aliases)) return false;
-	return !command_rules::LooksCredentialLike(operand) && !command_rules::LooksCredentialLike(Utf8Text(target));
+	if (data_root.empty()) return false;
+	// A tool may follow links before `..` or tidy the text first, which are different places after a link, so both must pass.
+	for (const std::filesystem::path& target : {Resolved(typed, true), Folded(typed.lexically_normal())})
+	{
+		if (target.empty() || Overlaps(target, data_root)) return false;
+		const std::string text = Utf8Text(target);
+		if (text.starts_with("//")) return false; // A mapped drive or link that leads to a network share.
+		for (const char* name : {"/.vol", "/proc", "/dev", "/System/Volumes"}) // System folders that reopen files under other names.
+			if (const std::filesystem::path alias = Folded(name); Within(target, alias) || Within(alias, target)) return false;
+		if (command_rules::LooksCredentialLike(text) || text.ends_with("/auth.json") || text.ends_with("/hosts.yml")) return false; // CLI sign-ins.
+	}
+	return !command_rules::LooksCredentialLike(operand);
 }
 
 inline bool InsideScope(std::string_view operand, const ReadScope& scope)

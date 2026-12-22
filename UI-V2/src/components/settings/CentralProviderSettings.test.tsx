@@ -402,7 +402,7 @@ it('fills an agent from a ready-made choice and keeps its limits visible and edi
   typeInto('textarea[aria-label="Denied commands"]', ' svn delete \n\n')
   await pick('Reads outside the workspace', 'AI Review may approve')
   await click('Save agent')
-  expect(savedAgent()).toMatchObject({ id: 'helper', workspaceAccess: 'write', allowCommands: ['@svn-read', '@svn-write'], denyCommands: ['svn delete'], outsideReads: 'review' })
+  expect(savedAgent()).toMatchObject({ id: 'helper', workspaceAccess: 'write', allowCommands: ['@svn-read', '@svn-write'], denyCommands: ['svn delete'], outsideReads: 'review', isNew: false })
 })
 
 it('says when limits cannot run and blocks a command list the app would refuse', async () => {
@@ -419,6 +419,13 @@ it('says when limits cannot run and blocks a command list the app would refuse',
   await pick('Permissions', 'Read only')
   expect(document.body.textContent).not.toContain('This agent cannot start')
   expect(save().disabled).toBe(false)
+})
+
+it('does not offer a first agent when the saved agents could not be read', async () => {
+  vi.mocked(bridge.sendToCEF).mockResolvedValue({ ok: false, error: 'Unavailable' })
+  await act(async () => root.render(<CentralProviderSettings ref={handle} />))
+  expect(host.textContent).toContain('Unavailable')
+  expect(host.textContent).not.toContain('Create your first agent')
 })
 
 it('walks through a first agent one question at a time', async () => {
@@ -440,5 +447,5 @@ it('walks through a first agent one question at a time', async () => {
   expect(save.disabled).toBe(true)
   typeInto('textarea[aria-label="Instructions"]', 'Explain what the code does.')
   await click('Save agent')
-  expect(savedAgent()).toMatchObject({ id: 'reader', description: 'Reads the code', workspaceAccess: 'read', allowCommands: [], denyCommands: [], outsideReads: '', instructions: 'Explain what the code does.' })
+  expect(savedAgent()).toMatchObject({ id: 'reader', description: 'Reads the code', workspaceAccess: 'read', allowCommands: [], denyCommands: [], outsideReads: '', instructions: 'Explain what the code does.', isNew: true })
 })

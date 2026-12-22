@@ -815,7 +815,7 @@ namespace uam
 	}
 
 	bool AgentDefinitionService::SaveGlobalAgent(const std::filesystem::path& data_root, const AgentDefinition& agent, std::string* error_out,
-	                                             bool replace_permissions)
+	                                             bool replace_permissions, bool must_be_new)
 	{
 		const auto fail = [&](const std::string& message) { if (error_out != nullptr) *error_out = message; return false; };
 		const std::string id = uam::strings::TrimAndLowerAscii(agent.id);
@@ -827,6 +827,7 @@ namespace uam
 		if (create_error || !PathComponentsAreSafe(data_root, root) || uam::paths::IsLinkOrReparsePointNoThrow(root)) return fail("The agent directory could not be created safely.");
 		const std::filesystem::path target = root / (id + ".md");
 		std::string previous;
+		if (must_be_new && uam::paths::PathExistsNoThrow(target)) return fail("An agent named " + id + " already exists. Choose another name.");
 		if (uam::paths::PathExistsNoThrow(target) && !uam::io::TryReadTextFile(target, previous)) return fail("The existing agent could not be read.");
 		std::string permission = agent.open_code_permission_json;
 		std::string ceiling;
@@ -863,6 +864,7 @@ namespace uam
 		if (!permission.empty())
 		{
 			if (!agent.delegates.empty()) return fail("delegates: an agent with imported tool rules cannot delegate.");
+			if (replace_permissions && !command_limits.Empty()) return fail("This agent keeps the tool rules it was imported with, which run only in OpenCode. Command limits run only in Copilot CLI, so it cannot have both.");
 			// Read access may only tighten the imported rules; write access cannot reopen denied edits.
 			if (agent.workspace_access == "read") permission = provider_agent_import::TightenPolicyForRead(permission);
 			else if (!provider_agent_import::ValidStoredPolicy(permission, agent.workspace_access))

@@ -129,7 +129,7 @@ export const CentralProviderSettings = forwardRef<CentralProviderSettingsHandle,
   const saveAgent = async () => {
     if (!editing || agentBlocked) return false
     const { scope: _scope, ...fields } = editing.draft
-    const draft = { ...fields, id: draftId, description: editing.draft.description.trim(), allowCommands: cleanCommandList(fields.allowCommands), denyCommands: cleanCommandList(fields.denyCommands), outsideReads: fields.outsideReads ?? '' }
+    const draft = { ...fields, id: draftId, description: editing.draft.description.trim(), allowCommands: cleanCommandList(fields.allowCommands), denyCommands: cleanCommandList(fields.denyCommands), outsideReads: fields.outsideReads ?? '', isNew: editing.isNew }
     if (!await run(() => sendToCEF({ action: 'saveAgentDefinition', payload: draft }), `Agent ${draft.id} saved.`, 'agent')) return false
     startEditing(null); await loadAgents()
     return true
@@ -296,7 +296,7 @@ export const CentralProviderSettings = forwardRef<CentralProviderSettingsHandle,
     <SettingsSection title="Agent store"
       actions={<Button size="sm" leadingIcon={<Plus size={14} />} disabled={busy} onClick={() => startEditing({ draft: blankAgent(), isNew: true })}>Add agent</Button>}>
       <Reveal open={agentErrors.length > 0}>{agentErrors.map(error => <Notice key={error} tone="error" title="Some agents could not be read" dismissLabel="Dismiss">{error}</Notice>)}</Reveal>
-      <Reveal open={!agents.some(agent => !agent.builtIn)}><SettingRow title="Create your first agent" description="Three steps: name it, choose what it may do, say how it works."
+      <Reveal open={agentErrors.length === 0 && !agents.some(agent => !agent.builtIn)}><SettingRow title="Create your first agent" description="Three steps: name it, choose what it may do, say how it works."
         control={<Button size="sm" disabled={busy} onClick={() => startEditing({ draft: blankAgent(), isNew: true, guideStep: 0 })}>Start</Button>} /></Reveal>
       <Reveal open={agents.length === 0}><p className="uam-prov-sub">No agents yet. Add one to give every provider a helper.</p></Reveal>
       {agents.map(agent => {

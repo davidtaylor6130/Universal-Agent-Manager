@@ -1883,6 +1883,7 @@ void UamQueryHandler::HandleListAgentDefinitions(CefRefPtr<CefBrowser>, const nl
 void UamQueryHandler::HandleSaveAgentDefinition(CefRefPtr<CefBrowser>, const nlohmann::json& payload, CefRefPtr<Callback> cb)
 {
 	uam::AgentDefinition agent;
+	bool is_new = false;
 	// Only an editor that shows the agent's permissions sends them, and then all of them; otherwise the saved file keeps its own.
 	const bool permissions = payload.contains("allowCommands") || payload.contains("denyCommands") || payload.contains("outsideReads");
 	try
@@ -1900,10 +1901,11 @@ void UamQueryHandler::HandleSaveAgentDefinition(CefRefPtr<CefBrowser>, const nlo
 		agent.skills = payload.value("skills", std::vector<std::string>{});
 		agent.delegates = payload.value("delegates", std::vector<std::string>{});
 		agent.instructions = payload.at("instructions").get<std::string>();
+		is_new = payload.value("isNew", false);
 	}
 	catch (const nlohmann::json::exception&) { cb->Failure(400, "Agent fields are missing or invalid."); return; }
 	std::string error;
-	if (!uam::AgentDefinitionService::SaveGlobalAgent(m_app.data_root, agent, &error, permissions)) { cb->Failure(400, error); return; }
+	if (!uam::AgentDefinitionService::SaveGlobalAgent(m_app.data_root, agent, &error, permissions, is_new)) { cb->Failure(400, error); return; }
 	cb->Success("{}");
 }
 

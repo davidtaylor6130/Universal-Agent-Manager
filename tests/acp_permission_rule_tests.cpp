@@ -182,11 +182,11 @@ UAM_TEST(AiReviewJudgesReadsOutsideTheWorkspaceOnlyWhenAllowed)
 	allow_reads.action = rules::Action::Allow;
 	allow_reads.tool = rules::Tool::ReadOnly;
 	struct Case { std::string kind; nlohmann::json input; };
-	const auto review = [&](const Case& request, bool setting, const std::string& agent, bool outside_data = true)
+	const auto review = [&](const Case& request, bool setting, const std::string& agent, bool reviewer = true)
 	{
 		PermissionRuleFixture fixture("aiReview", {allow_reads, CommandRule("allow-type", rules::Action::Allow, "type **")});
-		if (outside_data) fixture.app.data_root = other.root / "uam-data";
-		fixture.app.settings.permission_ai_review_enabled = false; // No worker: a request handed to the reviewer stops at this switch.
+		fixture.app.data_root = other.root / "uam-data";
+		fixture.app.settings.permission_ai_review_enabled = reviewer; // No provider profiles, so no worker can start.
 		fixture.app.settings.permission_ai_review_outside_reads = setting;
 		fixture.session->active_uam_agent_outside_reads = agent;
 		fixture.Request(1, request.kind, "Look elsewhere", request.input);
@@ -203,13 +203,15 @@ UAM_TEST(AiReviewJudgesReadsOutsideTheWorkspaceOnlyWhenAllowed)
 		UAM_ASSERT(review(read, true, ""));
 		UAM_ASSERT(review(read, false, "review")); // The agent's own choice wins both ways.
 		UAM_ASSERT(!review(read, true, "ask"));
+		UAM_ASSERT(!review(read, true, "review", false)); // Nothing changes while the reviewer is off.
 	}
 	// UAM's own data, the folders that hold it, credentials, unresolved places and anything but a plain read always ask.
 	const std::string data = (other.root / "uam-data").generic_string();
 	for (const Case& kept : std::vector<Case>{{"read", {{"file_path", data + "/settings.txt"}}}, {"read", {{"file_path", (other.root / "library/../uam-data/chats/a.json").generic_string()}}},
 	         {"search", {{"pattern", "x"}, {"path", other.root.generic_string()}}}, {"search", {{"pattern", other.root.generic_string() + "/uam-*/**"}}},
-	         {"execute", {{"command", "type \"" + data + "/settings.txt\""}}}, {"read", {{"file_path", (other.root / "library/.env").generic_string()}}},
-	         {"read", {{"file_path", "~/notes.txt"}}}, {"read", {{"file_path", "$HOME/../notes.txt"}}}, {"read", nlohmann::json::object()}, {"read", {{"file_path", "//server/share/a.txt"}}},
+	         {"execute", {{"command", "type \"" + data + "/settings.txt\""}}}, {"read", {{"file_path", (other.root / "library/.env").generic_string()}}}, {"read", {{"file_path", (other.root / "library/auth.json").generic_string()}}},
+	         {"search", {{"pattern", "x"}, {"path", "/System/Volumes/Data"}}},
+	         {"read", {{"file_path", "~/notes.txt"}}}, {"read", {{"file_path", "../$HOME/notes.txt"}}}, {"read", nlohmann::json::object()}, {"read", {{"file_path", "//server/share/a.txt"}}},
 	         {"read", {{"file_path", file}, {"url", "https://example.invalid"}}}, {"other", {{"file_path", file}}}, {"edit", {{"file_path", file}}},
 	         {"execute", {{"command", "git diff \"" + file + "\""}}}, {"execute", {{"command", "type \"" + file + "\" > copy.txt"}}}})
 		if (review(kept, true, "review")) throw TestFailure("Sent to the reviewer: " + kept.input.dump());
@@ -217,6 +219,11 @@ UAM_TEST(AiReviewJudgesReadsOutsideTheWorkspaceOnlyWhenAllowed)
 	std::error_code link_error;
 	fs::create_directory_symlink(other.root / "uam-data", other.root / "library" / "linked", link_error);
 	if (!link_error) UAM_ASSERT(!review({"read", {{"file_path", (other.root / "library/linked/settings.txt").generic_string()}}}, true, ""));
+	// A tool that tidies `..` before following the link lands in the data folder, although the link itself leads elsewhere.
+	fs::create_directories(other.root / "far" / "a" / "b");
+	link_error.clear();
+	fs::create_directory_symlink(other.root / "far" / "a" / "b", other.root / "library" / "jump", link_error);
+	if (!link_error) UAM_ASSERT(!review({"read", {{"file_path", (other.root / "library/jump/../../uam-data/settings.txt").generic_string()}}}, true, ""));
 }
 
 UAM_TEST(AiReviewVerdictForAnOutsideReadIsDroppedWhenTheChoiceChanges)
@@ -227,15 +234,13 @@ UAM_TEST(AiReviewVerdictForAnOutsideReadIsDroppedWhenTheChoiceChanges)
 	for (const bool still_allowed : {true, false})
 	{
 		PermissionRuleFixture fixture("aiReview", {});
-		fixture.app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
 		fixture.app.settings.permission_reviewer_provider_id = "gemini-cli";
 		fixture.app.settings.permission_ai_review_outside_reads = true;
-		fixture.app.settings.permission_ai_review_enabled = false;
-		fixture.Request(1, "execute", command);
+		fixture.Request(1, "execute", command); // Without provider profiles no worker starts yet.
 		UAM_ASSERT(fixture.session->pending_permission.outside_read_review);
+		fixture.app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
 		UAM_ASSERT(uam::acp_detail::BuildPermissionReviewPrompt(fixture.session->pending_permission).find("outside the chat's workspace") != std::string::npos);
 		fixture.app.permission_review_cache[uam::acp_detail::PermissionReviewCacheKey(fixture.app, *fixture.session, fixture.app.chats.front())] = "approve";
-		fixture.app.settings.permission_ai_review_enabled = true;
 		(void)uam::acp_detail::TryAutoApprovePendingPermission(fixture.app, *fixture.session, fixture.app.chats.front());
 		UAM_ASSERT_EQ(fixture.app.permission_review_tasks.size(), std::size_t{1});
 		fixture.app.settings.permission_ai_review_outside_reads = still_allowed;

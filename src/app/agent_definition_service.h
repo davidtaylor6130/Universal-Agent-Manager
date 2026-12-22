@@ -146,9 +146,10 @@ namespace uam
 		                                AgentDefinition* imported_out = nullptr,
 		                                std::string* error_out = nullptr);
 		/// <summary>Write or replace a global agent under data_root/agents after canonical validation. A stored file keeps its own
-		/// command limits and outside-read choice unless `replace_permissions` says the caller shows and edits them.</summary>
+		/// command limits and outside-read choice unless `replace_permissions` says the caller shows and edits them.
+		/// `must_be_new` refuses a name that is already saved, so creating an agent never replaces one.</summary>
 		static bool SaveGlobalAgent(const std::filesystem::path& data_root, const AgentDefinition& agent, std::string* error_out = nullptr,
-		                            bool replace_permissions = false);
+		                            bool replace_permissions = false, bool must_be_new = false);
 		static bool DeleteGlobalAgent(const std::filesystem::path& data_root, const std::string& id, std::string* error_out = nullptr);
 		static std::string ExecutionCapabilityForProvider(const std::string& provider_id);
 		/// <summary>Read a validated provider-bound policy from the immutable canonical snapshot.</summary>

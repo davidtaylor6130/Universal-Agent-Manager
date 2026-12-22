@@ -136,6 +136,7 @@ namespace
 	/// the setting when it makes none.</summary>
 	bool OutsideReadsMayBeReviewed(const AppState& app, const ChatSession& chat)
 	{
+		if (!app.settings.permission_ai_review_enabled) return false; // No reviewer: the request keeps its high-risk label.
 		const AcpSessionState* session = FindAcpSessionForChat(app, chat.id);
 		const std::string_view choice = session != nullptr ? std::string_view(session->active_uam_agent_outside_reads) : std::string_view{};
 		return choice == "review" || (choice.empty() && app.settings.permission_ai_review_outside_reads);
