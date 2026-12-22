@@ -1253,6 +1253,8 @@ export interface VcsMergeResult {
   sources?: VcsMergeSource[]
   /** SVN preview: what the merge would do, one row per path with svn's action letter. */
   previewed?: { action: string; path: string }[]
+  /** SVN merge: incoming paths svn left out because something it does not track was in the way; the merge is not complete. */
+  skipped?: string[]
 }
 
 /** How `svn resolve` settles a conflicted path: keep the file as it is now, take the repository's version or keep the local one. */

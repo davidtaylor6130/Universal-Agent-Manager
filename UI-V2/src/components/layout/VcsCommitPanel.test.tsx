@@ -570,6 +570,21 @@ describe('SVN merge', () => {
     expect(notice).toContain('Merge aborted. The workspace is back as it was before the merge.')
     expect(notice).not.toContain('unversioned')
   })
+
+  it('does not call a merge complete when SVN left paths out, and holds its commit until it is aborted', async () => {
+    svnMerge({ skipped: ['n.txt', 'd/x.txt'] })
+    await startMerge()
+    const notice = host.querySelector('[role="status"]')!.textContent
+    expect(notice).toContain('This merge is not complete. SVN left out 2 incoming paths')
+    expect(notice).toContain('n.txt')
+    expect(notice).toContain('d/x.txt')
+    expect(host.querySelector<HTMLInputElement>('[aria-label="Commit summary"]')!.value).not.toBe('')
+    expect(button('Commit merge')!.disabled).toBe(true)
+    expect(host.textContent).toContain('This merge is not complete: SVN left out 2 incoming paths. Abort it, move what is in the way, then merge again.')
+    await act(async () => button('Abort merge')!.click())
+    await act(async () => dialogButton('Abort merge')!.click())
+    expect(host.textContent).not.toContain('This merge is not complete')
+  })
 })
 
 describe('svnMergedRange', () => {

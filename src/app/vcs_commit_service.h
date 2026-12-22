@@ -259,6 +259,8 @@ namespace uam
 		std::vector<VcsMergeSource> sources;
 		/// SVN Preview: what the merge would do, one row per path with svn's action letter.
 		std::vector<VcsHistoryPath> previewed;
+		/// SVN Merge: incoming paths svn left out because something it does not track was in the way. The merge is not complete.
+		std::vector<std::string> skipped;
 		std::string output;
 		std::string error;
 	};

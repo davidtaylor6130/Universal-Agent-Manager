@@ -7825,13 +7825,14 @@ describe('useAppStore Gemini CLI slice', () => {
     expect(requests.at(-1)).toEqual({ action: 'mergeVcsBranch', payload: { chatId: 'chat-1', vcsType: 'git', commit: true, message: 'Merge feature' } })
   })
 
-  it('reads SVN merge sources and preview rows, dropping malformed entries', async () => {
+  it('reads SVN merge sources, preview rows and paths left out, dropping malformed entries', async () => {
     const testWindow = ensureTestWindow()
     testWindow.cefQuery = vi.fn(({ onSuccess }) => {
       onSuccess?.(JSON.stringify({
         ok: true, conflicts: false, conflictedFiles: [], revision: '42', output: '', target: '/branches/x',
         sources: [{ path: '/trunk', reintegrate: false, eligible: 3, blocked: '' }, { path: '', eligible: 1 }, 'bad'],
         previewed: [{ action: 'A', path: 'n.txt' }, { action: 'U' }],
+        skipped: ['n.txt', 4, ''],
       }))
     }) as TestWindow['cefQuery']
     const preview = await useAppStore.getState().mergeVcsBranch('chat-1', 'svn', { branch: '/trunk', preview: true })
@@ -7839,6 +7840,7 @@ describe('useAppStore Gemini CLI slice', () => {
       ok: true, revision: '42', target: '/branches/x',
       sources: [{ path: '/trunk', reintegrate: false, eligible: 3, blocked: '' }],
       previewed: [{ action: 'A', path: 'n.txt' }],
+      skipped: ['n.txt'],
     })
   })
 

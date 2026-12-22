@@ -5,6 +5,7 @@
 #include "common/config/svn_layout_lookup.h"
 
 #include <algorithm>
+#include <cctype>
 #include <charconv>
 #include <cstdint>
 #include <functional>
@@ -1051,21 +1052,31 @@ namespace uam::svn_history
 			return true;
 		}
 
-		/// Notification rows of `svn merge`: four status columns, a space and the path, relative to the working copy.
+		/// The next line of `text`, without its line break; false at the end.
+		bool NextLine(std::string_view& text, std::string_view& line)
+		{
+			if (text.empty()) return false;
+			const std::size_t end = std::min(text.find('\n'), text.size());
+			line = text.substr(0, end);
+			text.remove_prefix(std::min(end + 1, text.size()));
+			if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+			return true;
+		}
+
+		/// Whether `line` is a notification row of `svn merge`: four status columns, a space and the path.
+		bool IsMergeRow(std::string_view line)
+		{
+			return line.size() >= 6 && line[4] == ' ' && line.substr(0, 4).find_first_not_of(" ADUCGERB") == std::string_view::npos && line.substr(0, 4) != "    ";
+		}
+
+		/// The rows of `svn merge`, with paths relative to the working copy.
 		std::vector<VcsHistoryPath> MergeRows(std::string_view output)
 		{
 			std::vector<VcsHistoryPath> rows;
-			for (std::size_t start = 0; start < output.size() && rows.size() < kMaxPreviewPaths;)
+			for (std::string_view line; NextLine(output, line);)
 			{
-				std::size_t end = output.find('\n', start);
-				if (end == std::string_view::npos) end = output.size();
-				std::string_view line = output.substr(start, end - start);
-				start = end + 1;
-				if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
-				if (line.size() < 6 || line[4] != ' ') continue;
-				const std::string_view columns = line.substr(0, 4);
-				if (columns.find_first_not_of(" ADUCGERB") != std::string_view::npos || columns == "    ") continue;
-				std::string action(columns);
+				if (!IsMergeRow(line)) continue;
+				std::string action(line.substr(0, 4));
 				while (!action.empty() && action.back() == ' ') action.pop_back();
 				rows.push_back({std::move(action), std::string(line.substr(5)), {}, {}, {}});
 			}
@@ -1078,6 +1089,55 @@ namespace uam::svn_history
 			for (std::string parent = ParentRelative(path); !parent.empty(); parent = ParentRelative(parent))
 				if (folders.contains(parent)) return parent;
 			return {};
+		}
+
+		/// Paths `svn merge` said it left out. svn exits 0 and still records their revisions as merged. The sentence follows svn's
+		/// language, but always quotes the path, so one of the working copy's `untracked` items is also recognised by name.
+		std::vector<std::string> SkippedPaths(std::string_view output, const std::set<std::string>& untracked)
+		{
+			std::vector<std::string> skipped;
+			for (std::string_view line; NextLine(output, line);)
+			{
+				// Headers start with dashes; rows and the closing summary's counts with a column or an indent.
+				if (line.empty() || line.front() == ' ' || line.starts_with("---") || IsMergeRow(line)) continue;
+				std::string path;
+				const std::size_t open = line.find('\'');
+				if (line.starts_with("Skipped ") && open != std::string_view::npos)
+				{
+					const std::size_t reason = line.rfind("' -- ");
+					const std::size_t close = reason == std::string_view::npos ? line.rfind('\'') : reason;
+					if (close > open) path = ForwardSlashes(std::string(line.substr(open + 1, close - open - 1)));
+				}
+				else
+				{
+					const std::string text = ForwardSlashes(std::string(line));
+					const auto quoted = [&](const std::size_t at) { return at < text.size() && std::string_view("/._- ").find(text[at]) == std::string_view::npos && !std::isalnum(static_cast<unsigned char>(text[at])); };
+					for (const std::string& item : untracked)
+						if (const std::size_t at = text.find(item); at != std::string::npos && at > 0 && quoted(at - 1) && quoted(at + item.size()) && item.size() > path.size()) path = item;
+				}
+				if (!path.empty() && std::ranges::find(skipped, path) == skipped.end()) skipped.push_back(std::move(path));
+			}
+			return skipped;
+		}
+
+		/// Files on disk inside an unversioned folder, relative to the working copy. svn only lists such a folder as a whole, so it is
+		/// compared with svn's own empty scratch folder. Empty when this svn cannot say.
+		std::vector<std::string> UnversionedFiles(const VcsCommandRunner& svn, const std::string& folder)
+		{
+			const ProcessExecutionResult listed = svn({"diff", "--summarize", "--xml", "--non-interactive", "--old", folder + "@", "--new", ".svn/tmp@"}, kReadTimeoutMs);
+			std::vector<std::string> files;
+			if (!Succeeded(listed)) return files;
+			const std::string_view xml = listed.output;
+			for (std::size_t at = xml.find("<path"); at != std::string_view::npos; at = xml.find("<path", at + 1))
+			{
+				if (xml.substr(at).starts_with("<paths")) continue;
+				const std::size_t tag_end = xml.find('>', at);
+				const std::size_t close = tag_end == std::string_view::npos ? tag_end : xml.find("</path>", tag_end);
+				if (close == std::string_view::npos) break;
+				const std::string_view tag = xml.substr(at, tag_end - at);
+				if (Attribute(tag, "kind") == "file" && Attribute(tag, "item") == "deleted") files.push_back(ForwardSlashes(Unescape(xml.substr(tag_end + 1, close - tag_end - 1))));
+			}
+			return files;
 		}
 
 		/// Items svn does not track here: unversioned and ignored ones.
@@ -1095,6 +1155,34 @@ namespace uam::svn_history
 			std::string text;
 			for (std::size_t index = 0; index < std::min(paths.size(), kNamed); ++index) text += (index == 0 ? "'" : ", '") + paths[index] + "'";
 			return paths.size() > kNamed ? text + " and " + std::to_string(paths.size() - kNamed) + " more" : text;
+		}
+
+		/// The dry run of a merge. Refused when something svn does not track is in the way of what the merge brings in: svn would leave
+		/// that path out yet record it as merged, so a later reintegrate would delete it from the source.
+		bool DryRun(const VcsCommandRunner& svn, const std::string& source, const std::string& revision, ProcessExecutionResult& dry, std::string& error)
+		{
+			dry = svn({"merge", "--dry-run", "--non-interactive", "--accept", "postpone", "--", RepositoryTarget(source, revision), "."}, kUpdateTimeoutMs);
+			if (dry.canceled) { error = "Canceled."; return false; }
+			if (!Succeeded(dry)) { error = Failure(dry, "SVN could not preview this merge.", "merge"); return false; }
+			std::vector<VcsChangedFile> files;
+			if (!ReadStatus(svn, files, error)) return false;
+			const std::set<std::string> untracked = UntrackedItems(files);
+			std::vector<std::string> in_the_way = SkippedPaths(dry.output, untracked);
+			// svn merges an incoming folder into an unversioned one of the same name, but the dry run does not say which files inside
+			// it the merge would leave out.
+			std::set<std::string> incoming, folders;
+			for (const VcsHistoryPath& row : MergeRows(dry.output))
+			{
+				const std::string path = ForwardSlashes(row.path);
+				const std::string holder = untracked.contains(path) ? path : FolderHolding(untracked, path);
+				if (!holder.empty() && row.action.starts_with('A')) { incoming.insert(path); folders.insert(holder); }
+			}
+			for (const std::string& folder : folders)
+				for (const std::string& file : UnversionedFiles(svn, folder))
+					if (incoming.contains(file)) in_the_way.push_back(file);
+			if (in_the_way.empty()) return true;
+			error = "SVN would leave " + NameSome(in_the_way) + " out of this merge, because something SVN does not track is already there. Move or rename it, then preview again.";
+			return false;
 		}
 
 		/// The chosen source, re-read now so only an offered, unblocked sync or reintegrate source can be merged.
@@ -1251,10 +1339,10 @@ namespace uam::svn_history
 			if (!CheckSource(svn, request, result)) return result;
 			const ProcessExecutionResult head = svn({"info", "--show-item", "revision", "--non-interactive", "--", "^/@HEAD"}, kReadTimeoutMs);
 			if (!Succeeded(head) || !ParseRevisionText(head.output, result.revision)) { result.error = Failure(head, "SVN could not read the repository's newest revision.", "info"); return result; }
-			const ProcessExecutionResult dry = svn({"merge", "--dry-run", "--non-interactive", "--accept", "postpone", "--", RepositoryTarget(request.branch, result.revision), "."}, kUpdateTimeoutMs);
-			if (dry.canceled) { result.error = "Canceled."; return result; }
-			if (!Succeeded(dry)) { result.error = Failure(dry, "SVN could not preview this merge.", "merge"); return result; }
+			ProcessExecutionResult dry;
+			if (!DryRun(svn, request.branch, result.revision, dry, result.error)) return result;
 			result.previewed = MergeRows(dry.output);
+			if (result.previewed.size() > kMaxPreviewPaths) result.previewed.resize(kMaxPreviewPaths);
 			result.conflicts = ReportsConflict(dry.output);
 			result.output = uam::strings::Trim(dry.output);
 			result.ok = true;
@@ -1269,6 +1357,9 @@ namespace uam::svn_history
 			std::string latest;
 			if (!Succeeded(changed) || !ParseRevisionText(changed.output, latest)) { result.error = Failure(changed, "SVN could not read the source's newest revision.", "info"); return result; }
 			if (std::stoll(latest) > std::stoll(pinned)) { result.error = request.branch + " changed since the preview. Preview again to see what would merge now."; return result; }
+			// Something may have appeared in the merge's way since the preview.
+			ProcessExecutionResult dry;
+			if (!DryRun(svn, request.branch, pinned, dry, result.error)) return result;
 			const ProcessExecutionResult merged = svn({"merge", "--non-interactive", "--accept", "postpone", "--", RepositoryTarget(request.branch, pinned), "."}, kUpdateTimeoutMs);
 			result.output = uam::strings::Trim(merged.output);
 			if (OutcomeUnknown(merged)) { result.error = std::string(kMergeOutcomeUnknown); return result; }
@@ -1279,6 +1370,7 @@ namespace uam::svn_history
 			(void)ReadStatus(svn, files, unread);
 			for (const VcsChangedFile& file : files)
 				if (IsConflicted(file)) result.conflicted_files.push_back(file.path);
+			result.skipped = SkippedPaths(merged.output, UntrackedItems(files));
 			result.conflicts = !result.conflicted_files.empty() || ReportsConflict(merged.output);
 			result.revision = pinned;
 			result.ok = true;
