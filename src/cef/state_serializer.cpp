@@ -2310,6 +2310,7 @@ namespace uam
 			provider_json["running"] = check_running_for_provider || install_running_for_provider || update_pending_for_provider;
 			provider_json["blockingChatIds"] = ProviderCliBlockingChatIds(app, provider_id, execution_host.id);
 			provider_json["installMethod"] = provider_state.install_method;
+			provider_json["ownUpdateCommand"] = policy != nullptr ? std::string(policy->self_update_command) : std::string();
 			provider_json["lastInstallStatus"] = provider_state.last_install_status;
 			provider_json["lastCommand"] = install_running_for_provider
 			                                   ? install->second.command_preview

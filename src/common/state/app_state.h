@@ -1480,7 +1480,8 @@ namespace uam
 		bool supported = false;
 		std::string installed_version;
 		std::string selected_version;
-		std::string install_method = "npm";
+		/// "unknown" until a check identifies the installation; npm must never run on a guess.
+		std::string install_method = "unknown";
 		std::string install_command;
 		std::string last_install_status = "none";
 		std::string raw_output;
@@ -1498,6 +1499,7 @@ namespace uam
 		std::string version;
 		ExecutionHost execution_host;
 		double deadline = 0;
+		bool use_own_updater = false;
 	};
 
 	struct PendingGoalIterationState

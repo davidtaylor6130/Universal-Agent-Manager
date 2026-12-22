@@ -631,6 +631,10 @@ describe('automatic provider update release age', () => {
     expect(await autoInstallRequests({ '1.0.0': { daysAgo: 90 }, '1.5.0': { daysAgo: 8 }, '2.0.0': { daysAgo: 2 } })).toEqual(target('1.5.0'))
   })
 
+  it('never auto-updates a CLI that did not come from npm, Homebrew or WinGet', async () => {
+    expect(await autoInstallRequests({ '1.0.0': { daysAgo: 90 }, '2.0.0': { daysAgo: 30 } }, { installMethod: 'unknown' })).toEqual([])
+  })
+
   it('waits when every newer release is younger than seven days', async () => {
     expect(await autoInstallRequests({ '1.0.0': { daysAgo: 90 }, '1.5.0': { daysAgo: 6 }, '2.0.0': { daysAgo: 1 } })).toEqual([])
   })

@@ -96,6 +96,73 @@ describe('UpdatesPanel', () => {
       copy.mockRestore()
     }
   })
+  describe('a CLI that npm does not list', () => {
+    const state = { providerId: 'codex-cli', installedVersion: '0.124.0', selectedVersion: '', availableVersions: [], preferredVersion: 'latest', status: 'verified' as const, message: '', running: false, blockingChatIds: [] as string[], installMethod: 'unknown' as const, ownUpdateCommand: 'codex update', lastCommand: '', lastOutput: '' }
+    const dialogButton = (text: string) => [...document.querySelectorAll<HTMLButtonElement>('[role="alertdialog"] button, [role="dialog"] button')].find((button) => button.textContent === text)
+    async function show(overrides: Partial<UpdateMonitor>, run: (host: HTMLElement, current: UpdateMonitor) => Promise<void>) {
+      const host = document.body.appendChild(document.createElement('div'))
+      const root = createRoot(host)
+      const current = monitor({ providerStates: [state], ...overrides })
+      try {
+        await act(async () => root.render(<UpdatesPanel monitor={current} onClose={vi.fn()} />))
+        await run(host, current)
+      } finally {
+        act(() => root.unmount())
+        host.remove()
+      }
+    }
+    const update = (host: HTMLElement) => act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Update Codex CLI to 0.130.0"]')!.click())
+
+    it('asks about its own installer and runs nothing when it is left alone', () => show({}, async (host, current) => {
+      await update(host)
+      const dialog = document.querySelector('[role="alertdialog"]')!
+      expect(dialog.textContent).toContain('Did you use Codex CLI’s own installer?')
+      expect(dialog.textContent).toContain('UAM found Codex CLI 0.124.0, and it did not come from npm.')
+      expect(dialog.textContent).toContain('codex update')
+      await act(async () => dialogButton('Leave it alone')!.click())
+      expect(current.requestCliProviderUpdate).not.toHaveBeenCalled()
+    }))
+
+    it('runs its own update command once confirmed', () => show({}, async (host, current) => {
+      await update(host)
+      await act(async () => dialogButton('Yes, update it')!.click())
+      expect(current.requestCliProviderUpdate).toHaveBeenCalledExactlyOnceWith('codex-cli', '0.130.0', undefined, true)
+    }))
+
+    it('keeps the confirmation when running sessions must stop first', () => show({ providerStates: [{ ...state, blockingChatIds: ['chat'] }] }, async (host, current) => {
+      await update(host)
+      await act(async () => dialogButton('Yes, update it')!.click())
+      expect(current.requestCliProviderUpdate).not.toHaveBeenCalled()
+      await act(async () => dialogButton('Stop session and install update')!.click())
+      expect(current.stopSessionsAndUpdate).toHaveBeenCalledExactlyOnceWith('codex-cli', '0.130.0', undefined, true)
+    }))
+
+    it('only explains when the CLI has no update command or is on another computer', async () => {
+      await show({ providerStates: [{ ...state, ownUpdateCommand: undefined }] }, async (host) => {
+        await update(host)
+        expect(document.querySelector('[role="dialog"]')!.textContent).toContain('If you did, run that installer again.')
+        expect(dialogButton('Yes, update it')).toBeUndefined()
+      })
+      await show({
+        updates: [{ ...monitor().updates[0], shortName: 'Codex CLI', name: 'Codex CLI · Lab', executionHostId: 'lab' }],
+        providerStates: [{ ...state, executionHostId: 'lab', executionHostName: 'Lab' }],
+      }, async (host) => {
+        await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Update Codex CLI · Lab to 0.130.0"]')!.click())
+        expect(document.querySelector('[role="dialog"]')!.textContent).toContain('run codex update on Lab')
+        expect(dialogButton('Yes, update it')).toBeUndefined()
+      })
+    })
+
+    it('is left out of Update everything and asked about afterwards', () => show({
+      updates: [...monitor().updates, { ...monitor().updates[0], id: 'gemini-cli', providerId: 'gemini-cli', name: 'Gemini CLI' }],
+      providerStates: [state, { ...state, providerId: 'gemini-cli', installMethod: 'npm' }],
+    }, async (host, current) => {
+      await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Update everything"]')!.click())
+      expect(current.installProviderUpdates).toHaveBeenCalledExactlyOnceWith([expect.objectContaining({ providerId: 'gemini-cli' })])
+      expect(document.querySelector('[role="alertdialog"]')!.textContent).toContain('Did you use Codex CLI’s own installer?')
+    }))
+  })
+
   it('renders version-matched UAM, npm and Homebrew excerpts from the update projection', async () => {
     const host = document.createElement('div')
     const root = createRoot(host)

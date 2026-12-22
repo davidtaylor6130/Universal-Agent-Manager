@@ -113,6 +113,7 @@ const ProviderCliPolicy* ClaudeCliProviderRuntime::CliVersionPolicy() const
 		.executable_name = "claude",
 		.version_probe_command = "claude --version",
 		.homebrew_package = "claude-code",
+		.self_update_command = "claude update",
 		.homebrew_cask = true,
 		.preferred_version = "latest",
 		.provider_managed = true,

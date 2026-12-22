@@ -72,6 +72,7 @@ import { ShellActionsSettings, type ShellActionsHandle } from './ShellActionsSet
 import { ComputePoolsSettings } from './ComputePoolsSettings'
 import { MemoryLibraryModal, type MemoryLibraryHandle } from './MemoryLibraryModal'
 import { MarkdownStoreModal, type MarkdownStoreHandle } from './MarkdownStoreModal'
+import { OwnInstallerDialog, type OwnInstallerChoice } from '../shared/OwnInstallerDialog'
 import { StatusIndicator } from '../shared/StatusIndicator'
 import {
   CLAUDE_CLI_PROVIDER_ID,
@@ -87,6 +88,7 @@ import {
   providerMetadataForId,
   providerSupportsTextWorkers,
   providerShortName,
+  cliFromOwnInstaller,
 } from '../../utils/providerMetadata'
 import { buildProviderReasoningOptions, buildCodexSpeedOptions, buildModelOptions, modelCatalogForDefaults, reasoningEffortForModel, titleFromModelId } from '../chat/modelOptions'
 import './settings-motion.css'
@@ -873,6 +875,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
   })})).filter(group => group.sections.length > 0)
   const [openMemoryMenu, setOpenMemoryMenu] = useState<string | null>(null)
   const [openCliVersionMenu, setOpenCliVersionMenu] = useState<string | null>(null)
+  const [ownInstallerCli, setOwnInstallerCli] = useState<(OwnInstallerChoice & { providerId: string }) | null>(null)
   const [pendingCliInstall, setPendingCliInstall] = useState<{ providerId: string; providerName: string; version: string } | null>(null)
   const [pendingDefaultYolo, setPendingDefaultYolo] = useState<{ providerId: string; providerName: string; defaults: ProviderChatDefaults } | null>(null)
   const [expandedEditorGroups, setExpandedEditorGroups] = useState<Record<string, boolean>>({})
@@ -2718,6 +2721,11 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
               ? manager.executionHostName || executionHosts.find((host) => host.id === manager.executionHostId)?.label || manager.executionHostId
               : 'this computer'
             const issues = cliVersionIssues(manager)
+            const remote = Boolean(manager.executionHostId && manager.executionHostId !== 'local')
+            const ownInstaller = manager.canInstall !== false && cliFromOwnInstaller(manager)
+            // Native reports a confirmed-missing CLI as unavailable with no checkError.
+            const missing = !manager.running && manager.status === 'unavailable' && !manager.checkError
+            const downloadable = manager.canInstall !== false && manager.installMethod !== 'unknown'
             const requestInstall = (version: string) => {
               setOpenCliVersionMenu(null)
               setPendingCliInstall({providerId:manager.providerId,providerName,version})
@@ -2726,8 +2734,13 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
               <>
                 <Reveal open={issues.length > 0}>{issues.map(issue => <SettingRow key={issue} title="Version" status={<span className="inline-flex items-center gap-1.5"><TriangleAlert size={13} aria-hidden style={{ color: 'var(--warning)' }} />{issue}</span>} />)}</Reveal>
                 {/* The installed-version row is what the running task changes, so it alone is the progress track. */}
-                <ProgressFill label={`${providerName} CLI task running`} indeterminate active={manager.running}><SettingRow title="Installed" control={<span>{manager.installedVersion || 'Not detected'}</span>} /></ProgressFill>
+                <ProgressFill label={`${providerName} CLI task running`} indeterminate active={manager.running}><SettingRow title="Installed" status={ownInstaller ? 'Did not come from npm, so UAM asks before updating it.' : undefined} control={<span>{manager.installedVersion || 'Not detected'}</span>} /></ProgressFill>
                 <SettingRow title="Recommended" control={<span>{manager.preferredVersion || 'Unavailable'}</span>} />
+                <Reveal open={missing}><SettingRow
+                  title="Only have a desktop app?"
+                  description={downloadable ? 'UAM needs the CLI. A desktop app alone is not enough.' : `UAM needs the CLI. Install it on ${installHostName}, then check again.`}
+                  control={downloadable ? <Button size="sm" leadingIcon={<Download size={14} aria-hidden />} onClick={() => requestInstall(manager.preferredVersion || 'latest')}>Download CLI</Button> : undefined}
+                /></Reveal>
                 <Reveal open={pendingCliInstall?.providerId === manager.providerId}>{pendingCliInstall?.providerId === manager.providerId && <div role="group" aria-label="Confirm CLI installation">
                   <SettingRow
                     title={`Install ${pendingCliInstall.providerName} ${pendingCliInstall.version} on ${installHostName} using ${manager.installMethod || 'npm'}?`}
@@ -2784,7 +2797,8 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
                       try { if (!await (manager.executionHostId && manager.executionHostId !== 'local' ? refreshCliProviderVersion(manager.providerId, manager.executionHostId) : refreshCliProviderVersion(manager.providerId))) reportAppFailure('Version check could not start.', 'Try again.') }
                       catch { reportAppFailure('Version check could not start.', 'Try again.') }
                     }}/>
-                    <Reveal open={manager.canInstall !== false}><IconButton ref={element => { if (element) popupAnchorsRef.current.set(`${manager.providerId}:download`,element) }} icon={<Download size={15}/>} label={`Download ${providerName} CLI`} aria-haspopup="menu" aria-expanded={openCliVersionMenu === `${manager.providerId}:download`} disabled={manager.running} onClick={() => setOpenCliVersionMenu(current => current === `${manager.providerId}:download` ? null : `${manager.providerId}:download`)}/></Reveal>
+                    <Reveal open={ownInstaller}><IconButton icon={<Download size={15}/>} label={`Update ${providerName} CLI`} disabled={manager.running} onClick={() => setOwnInstallerCli({ providerId: manager.providerId, name: providerName, version: manager.installedVersion, hostName: remote ? installHostName : undefined, command: manager.ownUpdateCommand })}/></Reveal>
+                    <Reveal open={downloadable}><IconButton ref={element => { if (element) popupAnchorsRef.current.set(`${manager.providerId}:download`,element) }} icon={<Download size={15}/>} label={`Download ${providerName} CLI`} aria-haspopup="menu" aria-expanded={openCliVersionMenu === `${manager.providerId}:download`} disabled={manager.running} onClick={() => setOpenCliVersionMenu(current => current === `${manager.providerId}:download` ? null : `${manager.providerId}:download`)}/></Reveal>
                     {openCliVersionMenu === `${manager.providerId}:download` && <ViewportMenu anchorRef={{current:popupAnchorsRef.current.get(`${manager.providerId}:download`) ?? null}} role="menu" aria-label={`${providerName} download choices`} className="uam-settings-scope grid gap-1 p-2" style={{background:'var(--surface)',border:'1px solid var(--border)',borderRadius:'var(--r-md)'}}>
                       <MenuItem label={`Download recommended${manager.preferredVersion ? ` ${manager.preferredVersion}` : ''}`} disabled={!manager.preferredVersion} onSelect={() => requestInstall(manager.preferredVersion)} />
                       <MenuItem label="Download latest" onSelect={() => requestInstall('latest')} />
@@ -2796,6 +2810,13 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
               </SettingsSection>
             )
           })}
+          <OwnInstallerDialog settingsOwned choice={ownInstallerCli} onLeave={() => setOwnInstallerCli(null)} onUpdate={async () => {
+            const pending = ownInstallerCli
+            setOwnInstallerCli(null)
+            if (!pending) return
+            try { if (!await applyCliProviderVersion(pending.providerId, 'latest', undefined, true)) reportAppFailure('Update could not start.', 'Stop this provider’s sessions or check its CLI version, then try again.') }
+            catch { reportAppFailure('Update could not start.', 'Check provider output.') }
+          }} />
           {!scopedProviderId && <SettingRow title="Install provider updates automatically" description="Active sessions delay installation." control={<Switch hideLabel label="Install provider updates automatically" checked={automaticProviderUpdates} onChange={(event) => { void setUpdateSettings({ automaticProviderUpdates: event.target.checked }) }} />} />}
         </div>
       )

@@ -240,6 +240,7 @@ const ProviderCliPolicy* CodexCliProviderRuntime::CliVersionPolicy() const
 		.executable_name = "codex",
 		.version_probe_command = "codex --version",
 		.homebrew_package = "codex",
+		.self_update_command = "codex update",
 		.homebrew_cask = true,
 		.preferred_version = "latest",
 		.fallback_version = "0.148.0",

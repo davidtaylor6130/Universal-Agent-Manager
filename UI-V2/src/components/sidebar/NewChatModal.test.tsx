@@ -522,7 +522,7 @@ describe('NewChatModal', () => {
       const create = Array.from(document.body.querySelectorAll<HTMLButtonElement>('button')).find((button) => button.textContent?.startsWith('Create chat'))!
       expect(create.getAttribute('aria-disabled')).toBe('true')
       const reason = document.getElementById('new-chat-create-blocked')
-      expect(reason?.textContent).toContain('Gemini CLI is not installed or not on PATH.')
+      expect(reason?.textContent).toContain('Gemini CLI is not installed or not on PATH. A desktop app alone is not enough. Check Settings > CLI Version.')
       expect(reason?.textContent).not.toContain('Could not check')
       expect(reason?.getAttribute('role')).toBe('alert')
       expect(Array.from(document.body.querySelectorAll('p')).filter((line) => line.textContent?.includes('not on PATH'))).toHaveLength(1)

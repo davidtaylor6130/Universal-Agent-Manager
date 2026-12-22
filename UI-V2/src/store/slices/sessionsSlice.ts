@@ -2990,7 +2990,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       return false
     },
 
-    applyCliProviderVersion: async (providerId: string, version: string, executionHostId?: string): Promise<boolean> => {
+    applyCliProviderVersion: async (providerId: string, version: string, executionHostId?: string, useOwnUpdater?: boolean): Promise<boolean> => {
       const targetProviderId = normalizeCliProviderIdAlias(providerId)
       const targetVersion = version.trim()
       if (!targetProviderId || !targetVersion) return false
@@ -2998,7 +2998,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       if (isCefContext()) {
         const response = await sendToCEF({
           action: 'applyCliProviderVersion',
-          payload: { providerId: targetProviderId, version: targetVersion, allowInteractiveElevation: true, ...(executionHostId?.trim() ? { executionHostId: executionHostId.trim() } : {}) },
+          payload: { providerId: targetProviderId, version: targetVersion, allowInteractiveElevation: true, ...(executionHostId?.trim() ? { executionHostId: executionHostId.trim() } : {}), ...(useOwnUpdater ? { useOwnUpdater } : {}) },
           requestId: createRequestId('applyCliProviderVersion'),
         })
         return response.ok

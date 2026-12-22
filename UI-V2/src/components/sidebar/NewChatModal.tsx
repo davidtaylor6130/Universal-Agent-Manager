@@ -13,7 +13,7 @@ import { SelectionGrid } from '../shared/SelectionGrid'
 import { WorkspacePicker } from './WorkspacePicker'
 import { newChatInitialProviderId, newChatModelCatalog, newChatModelChoice, newChatStructuredBlocked, newChatWorkspaceKey } from './newChatDefaults'
 import { StatusIndicator } from '../shared/StatusIndicator'
-import { COPILOT_CLI_PROVIDER_ID, OPENCODE_CLI_PROVIDER_ID, providerDisabledOn } from '../../utils/providerMetadata'
+import { COPILOT_CLI_PROVIDER_ID, OPENCODE_CLI_PROVIDER_ID, missingCliMessage, providerDisabledOn } from '../../utils/providerMetadata'
 import { Button, Card, IconButton, MenuSelect, Notice, Overlay, FieldError } from '../ui'
 import { reasoningEffortForModel } from '../chat/modelOptions'
 import { ModelPickerContent } from '../chat/ModelPickerContent'
@@ -239,8 +239,7 @@ export function NewChatModal({ onCreated }: { onCreated?: () => void }) {
       if (provider.supportsStructured === false) issues.push(provider.supportsCli !== false ? 'This provider supports terminal chat only.' : 'This provider does not support structured chat. Choose another provider or check Settings.')
       if (provider.supportsCli === false && provider.supportsStructured === false) issues.push('This provider does not support terminal chat. Choose another provider or check Settings.')
       if (routingMode !== 'automatic' && !isRemote && (provider.supportsStructured !== false || readiness) && (['checking', 'installing', 'known-incompatible', 'unavailable'].includes(status) || Boolean(readiness?.checkError))) {
-        // Native reports a confirmed-missing CLI with its generic check-failure text.
-        const message = confirmedUnavailable ? `${provider.name} is not installed or not on PATH.` : status === 'installing' ? 'Installing the provider CLI.' : readiness?.checkError || readiness?.message || ({
+        const message = status === 'installing' ? 'Installing the provider CLI.' : readiness?.checkError || readiness?.message || ({
           unknown: 'Provider readiness has not been checked.',
           checking: 'Checking provider compatibility.',
           installing: 'Installing the provider CLI.',
@@ -250,7 +249,7 @@ export function NewChatModal({ onCreated }: { onCreated?: () => void }) {
           unavailable: 'The provider CLI is unavailable.',
         } as Record<string, string>)[status]
         readinessOnlyInforms = status === 'checking' || checkFailed
-        issues.push(status === 'checking' ? message : `${message}${provider.id === COPILOT_CLI_PROVIDER_ID && status === 'known-incompatible' ? ' Terminal fallback is also unavailable.' : ''} Check Settings > CLI Version.`)
+        issues.push(confirmedUnavailable ? missingCliMessage(provider.name) : status === 'checking' ? message : `${message}${provider.id === COPILOT_CLI_PROVIDER_ID && status === 'known-incompatible' ? ' Terminal fallback is also unavailable.' : ''} Check Settings > CLI Version.`)
       }
     }
     return { structuredBlocked, terminalBlocked, issues, blockingIssue: issues[issues.length - (readinessOnlyInforms ? 2 : 1)] }

@@ -1762,6 +1762,12 @@ UAM_TEST(CliProviderVersionCommandsUseCuratedPackages)
 	UAM_ASSERT_EQ(ExtractCliProviderInstallMethodForTests("[UAM CLI PATH] /opt/homebrew/bin/codex|/opt/homebrew/Caskroom/codex/0.144.5/codex\ncodex-cli 0.144.5\n"), std::string("homebrew-cask"));
 	UAM_ASSERT_EQ(ExtractCliProviderInstallMethodForTests("[UAM CLI PATH] /opt/homebrew/bin/claude|../lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe\n2.1.207\n"), std::string("npm"));
 	UAM_ASSERT_EQ(ExtractCliProviderInstallMethodForTests("[UAM CLI PATH] C:\\Users\\Jos\xc3\xa9\\AppData\\Local\\Microsoft\\WinGet\\Links\\copilot.exe|\n1.0.75\n"), std::string("winget"));
+	// Only npm's own global package is npm: its own installer, a project's node_modules on PATH and a probe that never ran are not.
+	UAM_ASSERT_EQ(ExtractCliProviderInstallMethodForTests("[UAM CLI PATH] /Users/dev/.local/bin/claude|/Users/dev/.local/share/claude/versions/2.1.207\n2.1.207 (Claude Code)\n"), std::string("unknown"));
+	UAM_ASSERT_EQ(ExtractCliProviderInstallMethodForTests("[UAM CLI PATH] C:\\Users\\dev\\.local\\bin\\claude.exe|\n2.1.207 (Claude Code)\n"), std::string("unknown"));
+	UAM_ASSERT_EQ(ExtractCliProviderInstallMethodForTests("[UAM CLI PATH] /Users/dev/app/node_modules/.bin/codex|../@openai/codex/bin/codex.js\n0.148.0\n"), std::string("unknown"));
+	UAM_ASSERT_EQ(ExtractCliProviderInstallMethodForTests("codex-cli 0.148.0\n"), std::string("unknown"));
+	UAM_ASSERT_EQ(ExtractCliProviderInstallMethodForTests("Failed to run command: " + BuildInstallAwareCliProbeForTests("codex-cli", "macos") + "\n\nCould not start the shell."), std::string("unknown"));
 	UAM_ASSERT_EQ(BuildCliProviderInstallCommandForTests("unknown-provider", "0.38.1"), std::string(""));
 	UAM_ASSERT_EQ(BuildCliProviderInstallCommandForTests("codex-cli", "--bad"), std::string(""));
 	UAM_ASSERT_EQ(BuildCliProviderInstallCommandForTests("claude-cli", "--bad"), std::string(""));
@@ -1886,6 +1892,8 @@ UAM_TEST(CliProviderVersionRemoteUpdateRequiresUnchangedIdentifiedInstallation)
 	for (std::size_t index = 0; index < encoded_script.size(); index += 2) script.push_back(encoded_script[index]);
 	UAM_ASSERT(script.find("Get-Process -Name 'opencode'") != std::string::npos);
 	UAM_ASSERT(script.find("node_modules\\opencode-ai\\") != std::string::npos);
+	// cmd.exe's own missing-command text follows the Windows display language, so every probe reports it in fixed words.
+	UAM_ASSERT(script.find("Write-Output '[UAM CLI PATH] |';Write-Output 'opencode was not found on PATH'") != std::string::npos);
 	const std::string copilot_probe = BuildInstallAwareCliProbeForTests("copilot-cli", "windows");
 	UAM_ASSERT(uam::base64::Decode(copilot_probe.substr(copilot_probe.find("-EncodedCommand ") + 16), encoded_script));
 	script.clear();
@@ -1908,6 +1916,9 @@ UAM_TEST(CliProviderVersionRemoteUpdateRequiresUnchangedIdentifiedInstallation)
 		ProviderCliCompatibilityService().Poll(app);
 		const uam::CliProviderVersionState& result = app.runtime_cli_versions_by_provider_id.at(uam::provider_ids::kCodexCli);
 		UAM_ASSERT_EQ(result.check_error.empty(), missing);
+		// A first install may use npm; a failed check must not lead to one.
+		UAM_ASSERT_EQ(result.install_method, missing ? std::string("npm") : std::string("unknown"));
+		UAM_ASSERT_EQ(result.message, missing ? std::string("Codex CLI is not installed or not on PATH.") : std::string("Could not check Codex CLI version."));
 	}
 }
 
@@ -2219,6 +2230,153 @@ UAM_TEST(CliProviderInstallTreatsLaunchAndTimeoutFailuresAsFailures)
 	}
 }
 
+// Feeds one finished local version check to the service, as its worker would.
+static void CompleteLocalCliCheckForTests(uam::AppState& app, std::string_view provider_id, std::string output)
+{
+	app.runtime_cli_version_provider_id = std::string(provider_id);
+	app.runtime_cli_version_check_task.running = true;
+	app.runtime_cli_version_check_task.state = std::make_shared<AsyncProcessTaskState>();
+	app.runtime_cli_version_check_task.state->result.output = std::move(output);
+	app.runtime_cli_version_check_task.state->completed.store(true);
+	ProviderCliCompatibilityService().Poll(app);
+}
+
+UAM_TEST(CliProviderLocalUpdateNeverUsesNpmForCliFromItsOwnInstaller)
+{
+	const std::string native_probe = "[UAM CLI PATH] /Users/dev/.local/bin/claude|/Users/dev/.local/share/claude/versions/2.1.207\n[UAM CLI RUNNING] 0\n2.1.207 (Claude Code)\n";
+	const ProviderCliCompatibilityService service;
+	const std::string claude = uam::provider_ids::kClaudeCli;
+	uam::AppState app;
+	app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+	uam::CliProviderVersionState& state = app.runtime_cli_versions_by_provider_id[claude];
+	std::string error;
+
+	// Nothing is known before the first check, so nothing may be installed.
+	UAM_ASSERT(!service.StartInstallProviderVersion(app, claude, "2.1.300", &error, {}, false, true));
+	UAM_ASSERT(error.find("Check this computer's installed CLI version") != std::string::npos);
+
+	CompleteLocalCliCheckForTests(app, claude, native_probe);
+	UAM_ASSERT_EQ(state.install_method, std::string("unknown"));
+	UAM_ASSERT_EQ(state.installed_version, std::string("2.1.207"));
+	UAM_ASSERT(!service.StartInstallProviderVersion(app, claude, "2.1.300", &error, {}, false, true));
+	UAM_ASSERT(error.find("did not come from npm") != std::string::npos);
+	UAM_ASSERT(error.find("own installer") != std::string::npos);
+	UAM_ASSERT(state.install_command.empty());
+
+	// Automatic updates and Update everything carry no confirmation, so they are refused too.
+	service.StartInstallProviderVersions(app, {{claude, "2.1.300", "local"}});
+	UAM_ASSERT(app.runtime_cli_install_tasks.empty());
+	UAM_ASSERT(state.install_command.empty());
+
+	// Once the user confirmed it, the CLI's own command runs and the offered version stays the minimum to reach.
+	UAM_ASSERT(service.StartInstallProviderVersion(app, claude, "2.1.300", &error, {}, false, true, false, true));
+	UAM_ASSERT_EQ(state.install_command, std::string("claude update"));
+	UAM_ASSERT_EQ(state.selected_version, std::string("latest"));
+	UAM_ASSERT_EQ(state.requested_minimum_version, std::string("2.1.300"));
+	state.last_install_status = "succeeded";
+	state.install_output = "Updater finished.";
+	CompleteLocalCliCheckForTests(app, claude, native_probe);
+	UAM_ASSERT_EQ(state.last_install_status, std::string("failed"));
+
+	// The confirmation covers only the installation it was given for.
+	CompleteLocalCliCheckForTests(app, claude, "[UAM CLI PATH] /opt/homebrew/bin/claude|../lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe\n2.1.207\n");
+	UAM_ASSERT_EQ(state.install_method, std::string("npm"));
+	UAM_ASSERT(!service.StartInstallProviderVersion(app, claude, "2.1.300", &error, {}, false, true, false, true));
+	UAM_ASSERT(error.find("installation changed") != std::string::npos);
+	UAM_ASSERT(service.StartInstallProviderVersion(app, claude, "2.1.300", &error, {}, false, true));
+	UAM_ASSERT_EQ(state.install_command, std::string("npm install -g @anthropic-ai/claude-code@2.1.300"));
+
+	// Gemini CLI has no update command of its own, so UAM leaves such a copy alone even when asked.
+	CompleteLocalCliCheckForTests(app, uam::provider_ids::kGeminiCli, "[UAM CLI PATH] /Users/dev/bin/gemini|\n0.55.1\n");
+	UAM_ASSERT(!service.StartInstallProviderVersion(app, uam::provider_ids::kGeminiCli, "latest", &error, {}, false, true, false, true));
+}
+
+UAM_TEST(CliProviderLocalFirstInstallStillUsesNpm)
+{
+	uam::AppState app;
+	app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+	CompleteLocalCliCheckForTests(app, uam::provider_ids::kClaudeCli, "[UAM CLI PATH] |\n[UAM CLI RUNNING] 0\nsh: claude: command not found\n\n[Provider CLI exited with code 127]");
+	const uam::CliProviderVersionState& state = app.runtime_cli_versions_by_provider_id.at(uam::provider_ids::kClaudeCli);
+	std::string error;
+	UAM_ASSERT(ProviderCliCompatibilityService().StartInstallProviderVersion(app, uam::provider_ids::kClaudeCli, "latest", &error, {}, false, true));
+	UAM_ASSERT_EQ(state.install_command, std::string("npm install -g @anthropic-ai/claude-code@latest"));
+}
+
+UAM_TEST(CliProviderOwnUpdaterConfirmationSurvivesStoppingSessions)
+{
+	uam::AppState app;
+	app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+	const std::string claude = uam::provider_ids::kClaudeCli;
+	uam::CliProviderVersionState& state = app.runtime_cli_versions_by_provider_id[claude];
+	state.checked = true;
+	state.installed_version = "2.1.207";
+	auto session = std::make_unique<uam::AcpSessionState>();
+	session->provider_id = claude;
+	session->running = true;
+	app.acp_sessions.push_back(std::move(session));
+	std::string error;
+	UAM_ASSERT(ProviderCliCompatibilityService().StartInstallProviderVersion(app, claude, "2.1.300", &error, {}, true, true, false, true));
+	UAM_ASSERT(app.pending_cli_updates.at(claude).use_own_updater);
+	UAM_ASSERT(app.runtime_cli_install_tasks.empty());
+}
+
+#if !defined(_WIN32)
+UAM_TEST(CliProviderLocalProbeRecognizesOnlyNpmGlobalPackage)
+{
+	namespace fs = std::filesystem;
+	TempDir temp("uam-cli-origin");
+	const fs::path bin = temp.root / "bin";
+	const fs::path npm_prefix = temp.root / "npm";
+	const fs::path package = npm_prefix / "lib/node_modules/@anthropic-ai/claude-code/cli.js";
+	const auto write_program = [](const fs::path& path, const std::string& body)
+	{
+		fs::create_directories(path.parent_path());
+		std::ofstream(path) << "#!/bin/sh\n" << body << "\n";
+		fs::permissions(path, fs::perms::owner_all);
+	};
+	write_program(bin / "npm", "echo '" + npm_prefix.string() + "'");
+	write_program(package, "echo '2.1.207 (Claude Code)'");
+	fs::create_directories(npm_prefix / "bin");
+	fs::create_symlink("../lib/node_modules/@anthropic-ai/claude-code/cli.js", npm_prefix / "bin/claude");
+	const auto method_for = [&](const fs::path& cli_directory, std::string_view platform)
+	{
+		const fs::path script = temp.root / "probe.sh";
+		const fs::path output = temp.root / "probe.txt";
+		std::ofstream(script) << "PATH='" << cli_directory.string() << ":" << bin.string() << ":/usr/bin:/bin'\n" << BuildInstallAwareCliProbeForTests("claude-cli", platform) << "\n";
+		UAM_ASSERT_EQ(std::system(("/bin/sh '" + script.string() + "' > '" + output.string() + "'").c_str()), 0);
+		std::ostringstream text;
+		text << std::ifstream(output).rdbuf();
+		UAM_ASSERT_EQ(ExtractCliProviderSemverVersionForTests(text.str()), std::string("2.1.207"));
+		return ExtractCliProviderInstallMethodForTests(text.str());
+	};
+
+	UAM_ASSERT_EQ(method_for(npm_prefix / "bin", "macos"), std::string("npm"));
+	UAM_ASSERT_EQ(method_for(npm_prefix / "bin", "linux"), std::string("npm"));
+
+	// A Node version manager puts a link to npm's prefix on PATH.
+	fs::create_directory_symlink(npm_prefix, temp.root / "current-node");
+	UAM_ASSERT_EQ(method_for(temp.root / "current-node/bin", "macos"), std::string("npm"));
+
+	// Claude Code's own installer, while an npm copy also exists.
+	const fs::path native = temp.root / "share/claude/versions/2.1.207";
+	write_program(native, "echo '2.1.207 (Claude Code)'");
+	fs::create_directories(temp.root / "native");
+	fs::create_symlink(native, temp.root / "native/claude");
+	UAM_ASSERT_EQ(method_for(temp.root / "native", "macos"), std::string("unknown"));
+
+	// Yarn and bun keep their global packages in a node_modules folder that npm does not list.
+	for (const std::string link : {std::string("node_modules/.bin/claude"), std::string("node_modules/@anthropic-ai/claude-code/cli.js")})
+	{
+		const fs::path other = temp.root / ("other-" + std::to_string(link.size()));
+		write_program(other / "global" / link, "echo '2.1.207 (Claude Code)'");
+		fs::create_directories(other / "bin");
+		fs::create_symlink("../global/" + link, other / "bin/claude");
+		UAM_ASSERT_EQ(method_for(other / "bin", "macos"), std::string("unknown"));
+		UAM_ASSERT_EQ(method_for(other / "bin", "linux"), std::string("unknown"));
+	}
+}
+#endif
+
 UAM_TEST(CliProviderVersionInstallRejectsUnknownProvider)
 {
 	uam::AppState app;
@@ -2243,6 +2401,7 @@ UAM_TEST(CliProviderVersionInstallBlocksActiveProviderAliases)
 	session->provider_id = " CoDeX ";
 	session->prompt_request_id = 42;
 	app.acp_sessions.push_back(std::move(session));
+	app.runtime_cli_versions_by_provider_id[uam::provider_ids::kCodexCli].install_method = "npm";
 
 	UAM_ASSERT(!ProviderCliCompatibilityService().StartInstallProviderVersion(app, uam::provider_ids::kCodexCli, "0.124.0", &error));
 	UAM_ASSERT_EQ(error, std::string("Provider sessions are running; stop them and retry the update."));
@@ -2251,6 +2410,7 @@ UAM_TEST(CliProviderVersionInstallBlocksActiveProviderAliases)
 	session->provider_id = " GEMINI ";
 	session->prompt_request_id = 42;
 	app.acp_sessions.push_back(std::move(session));
+	app.runtime_cli_versions_by_provider_id[uam::provider_ids::kGeminiCli].install_method = "npm";
 
 	UAM_ASSERT(!ProviderCliCompatibilityService().StartInstallProviderVersion(app, uam::provider_ids::kGeminiCli, "latest", &error));
 	UAM_ASSERT_EQ(error, std::string("Provider sessions are running; stop them and retry the update."));
@@ -2314,6 +2474,7 @@ UAM_TEST(CliProviderVersionInstallBlocksTerminalsMatchedByNativeSession)
 	terminal->turn_state = uam::CliTerminalTurnState::Busy;
 	app.cli_terminals.push_back(std::move(terminal));
 
+	app.runtime_cli_versions_by_provider_id[provider_id].install_method = "npm";
 	const std::string version = ProviderCliCompatibilityService().PreferredVersionForProvider(provider_id);
 	UAM_ASSERT(!ProviderCliCompatibilityService().StartInstallProviderVersion(app, provider_id, version, &error));
 	UAM_ASSERT_EQ(error, std::string("Provider sessions are running; stop them and retry the update."));
