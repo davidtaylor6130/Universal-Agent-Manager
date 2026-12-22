@@ -140,6 +140,41 @@ UAM_TEST(GitWorktreeDefaultBasePreservesManagedAndSvnSnapshots)
 	}
 }
 
+UAM_TEST(BranchedSnapshotChatKeepsItsParentsIgnoreRulesAndSettings)
+{
+	const ScopedCleanSvnStatus clean_svn;
+	if (!GitAvailableForTests()) return;
+	TempDir temp("uam-worktree-branched-snapshot");
+	const fs::path source = temp.root / "source";
+	fs::create_directories(source / ".svn");
+	UAM_ASSERT(uam::io::WriteTextFile(source / "content.txt", "baseline\n"));
+	uam::AppState app;
+	app.data_root = temp.root / "data";
+	ChatSession parent = ChatDomainService().CreateNewChat("", "codex-cli", false);
+	parent.id = "snapshot-parent";
+	parent.workspace_directory = source.string();
+	uam::GitWorktreeService service;
+	UAM_ASSERT(service.CreateForChat(app, parent).ok);
+	const auto output = [](const fs::path& worktree, const std::string& arguments)
+	{
+		return uam::strings::Trim(PlatformServicesFactory::Instance().process_service.ExecuteCommand("git -C " + ShellQuoteForTest(worktree.string()) + " " + arguments, 10000).output);
+	};
+	const fs::path parent_worktree = uam::paths::PathFromUtf8(parent.workspace_worktree_directory);
+	// What the snapshot of an SVN working copy records for an item SVN ignores.
+	UAM_ASSERT(uam::io::WriteTextFile(fs::path(output(parent_worktree, "rev-parse --path-format=absolute --git-common-dir")) / "info" / "exclude", "/build\n"));
+	ChatSession branch = ChatDomainService().CreateNewChat("", "codex-cli", false);
+	branch.id = "snapshot-branch";
+	branch.workspace_directory = source.string();
+	const uam::GitWorktreeOperationResult branched = service.CreateBranchForChat(app, parent, branch, parent.workspace_base_ref);
+	if (!branched.ok) uam_test::Fail(branched.message.c_str(), __FILE__, __LINE__);
+	const fs::path worktree = uam::paths::PathFromUtf8(branch.workspace_worktree_directory);
+	UAM_ASSERT(uam::io::WriteTextFile(worktree / "build", "ignored\n"));
+	UAM_ASSERT_EQ(output(worktree, "status --porcelain"), std::string());
+	UAM_ASSERT_EQ(output(worktree, "config --local --get user.name"), std::string("UAM"));
+	UAM_ASSERT_EQ(output(worktree, "config --local --get core.symlinks"), std::string("true"));
+	UAM_ASSERT_EQ(output(worktree, "remote"), std::string());
+}
+
 UAM_TEST(ManagedSnapshotPolicySeparatesSvnAndPlainFoldersBeforeOwnedIntent)
 {
 	UAM_ASSERT(GitAvailableForTests());

@@ -1310,8 +1310,10 @@ void UamQueryHandler::HandleGetSvnMirrorState(CefRefPtr<CefBrowser> /*browser*/,
 		        }
 		        nlohmann::json commits = nlohmann::json::array();
 		        for (const auto& commit : state.commits) commits.push_back({{"commit", commit.commit}, {"subject", commit.subject}, {"files", commit.files}});
+		        nlohmann::json left_out = nlohmann::json::array();
+		        for (const auto& item : state.left_out) left_out.push_back({{"path", item.path}, {"revision", item.revision}});
 		        return AsyncSuccess(nlohmann::json{{"ok", true}, {"mirror", state.mirror}, {"svnPath", state.svn_path}, {"branch", state.branch}, {"revision", state.revision},
-		            {"rebaseRequired", state.rebase_required}, {"commits", std::move(commits)}});
+		            {"rebaseRequired", state.rebase_required}, {"commits", std::move(commits)}, {"leftOut", std::move(left_out)}});
 	        },
 	        [this, request_id, stop](AsyncCefResult&)
 	        {
@@ -1341,9 +1343,9 @@ void UamQueryHandler::HandlePullSvnMirror(CefRefPtr<CefBrowser> browser, const n
 		        const uam::SvnGitMirrorRunner run = uam::CreateSvnGitMirrorRunner();
 		        const SvnMirrorChat target = FindSvnMirrorChat(data_root, chat, run);
 		        if (target.repository.empty()) return AsyncSuccess(nlohmann::json{{"ok", false}, {"error", "This chat does not work through the SVN mirror."}});
-		        const uam::SvnGitMirrorResult pulled = uam::PullSvnGitMirrorChat({data_root, target.checkout, {}, stop->get_token()}, target.repository, run);
+		        const uam::SvnGitMirrorResult pulled = uam::PullSvnGitMirrorChat({data_root, target.checkout, {}, stop->get_token()}, target.repository, target.branch, run);
 		        if (!pulled.ok) return AsyncSuccess(WithOptionalRequestId(SvnMirrorFailure(pulled, "Pulling from SVN failed; the diagnostic log has the reason."), request_id));
-		        return AsyncSuccess(WithOptionalRequestId(nlohmann::json{{"ok", true}, {"imported", pulled.imported}, {"revision", pulled.revision}}, request_id));
+		        return AsyncSuccess(WithOptionalRequestId(nlohmann::json{{"ok", true}, {"imported", pulled.imported}, {"revision", pulled.revision}, {"warning", pulled.warning}}, request_id));
 	        },
 	        [this, browser, request_id, stop](AsyncCefResult& result)
 	        {

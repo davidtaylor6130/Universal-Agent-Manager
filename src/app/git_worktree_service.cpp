@@ -564,6 +564,31 @@ namespace uam
 			return false;
 		}
 
+		/// `git clone` does not take a repository's own ignore rules along, so a branched chat's snapshot gets its parent's.
+		bool CopySnapshotExcludes(const std::filesystem::path& parent, const std::filesystem::path& repository, std::string& error)
+		{
+			const std::filesystem::path rules = parent / ".git" / "info" / "exclude";
+			if (!uam::paths::PathExistsNoThrow(rules)) return true;
+			std::error_code ec;
+			if (paths::CreateDirectoriesNoThrow(repository / ".git" / "info", &ec) &&
+			    std::filesystem::copy_file(rules, repository / ".git" / "info" / "exclude", std::filesystem::copy_options::overwrite_existing, ec)) return true;
+			error = "Could not copy the source chat's ignore rules to the new snapshot.";
+			return false;
+		}
+
+		/// The settings every managed snapshot repository needs, for a new one and for one cloned from a parent chat's.
+		bool ConfigureSnapshotRepository(const std::filesystem::path& repository, std::string& error, std::stop_token stop = {})
+		{
+			return GitCommand(repository, "config user.email uam@local.invalid", &error, stop) && GitCommand(repository, "config user.name UAM", &error, stop) &&
+			    GitCommand(repository, "config core.autocrlf false", &error, stop) && GitCommand(repository, "config core.symlinks true", &error, stop);
+		}
+
+		/// A plain `git rebase` (or `git pull --rebase`) in a chat on the SVN mirror brings pulled SVN revisions in.
+		void SetSvnMirrorUpstream(const std::filesystem::path& repository, const std::string& upstream_ref, const std::string& branch)
+		{
+			(void)GitCommand(repository, "branch --set-upstream-to=" + uam::shell::EscapeArg(upstream_ref.substr(std::string_view("refs/remotes/").size())) + " " + uam::shell::EscapeArg(branch));
+		}
+
 		/// skipped_links lists links left out because they leave the workspace; unreadable_repositories lists nested
 		/// folders copied whole because Git could not read their ignore rules.
 		bool CollectSnapshotFiles(const AppState& app, const std::filesystem::path& source_root, bool source_is_git, std::vector<SnapshotFile>& files, std::string& error,
@@ -2331,6 +2356,7 @@ namespace uam
 			}
 			override_head = created.start_commit;
 			svn_mirror_upstream = created.upstream_remote_ref;
+			snapshot_warning = created.warning;
 		}
 		else if (managed_repository)
 		{
@@ -2376,10 +2402,7 @@ namespace uam
 				uam::paths::RemoveAllNoThrow(repository, &cleanup_error);
 			};
 			if (!GitCommand(repository, "init", &result.message, stop) ||
-			    !GitCommand(repository, "config user.email uam@local.invalid", &result.message, stop) ||
-			    !GitCommand(repository, "config user.name UAM", &result.message, stop) ||
-			    !GitCommand(repository, "config core.autocrlf false", &result.message, stop) ||
-			    !GitCommand(repository, "config core.symlinks true", &result.message, stop) ||
+			    !ConfigureSnapshotRepository(repository, result.message, stop) ||
 			    !WriteSnapshotExcludes(repository, svn_ignored, result.message) ||
 			    !CopySnapshotFiles(files, repository, result.message) ||
 			    !GitCommand(repository, "add -A", &result.message, stop) ||
@@ -2470,8 +2493,7 @@ namespace uam
 			return result;
 		}
 
-		// A plain `git rebase` (or `git pull --rebase`) in the chat brings pulled SVN revisions in.
-		if (svn_mirror) (void)GitCommand(repository, "branch --set-upstream-to=" + uam::shell::EscapeArg(svn_mirror_upstream.substr(std::string_view("refs/remotes/").size())) + " " + uam::shell::EscapeArg(branch_name));
+		if (svn_mirror) SetSvnMirrorUpstream(repository, svn_mirror_upstream, branch_name);
 		const std::string previous_isolation_kind = chat.workspace_isolation_kind;
 		chat.workspace_isolation_kind = uam::paths::kGitWorktreeIsolationKind;
 		chat.workspace_source_directory = uam::paths::Utf8PathString(source_root);
@@ -2561,14 +2583,30 @@ namespace uam
 			result.message = "Could not create the worktree folder for this branch.";
 			return result;
 		}
-		if (managed_repository)
+		std::string svn_mirror_upstream;
+		const SvnGitMirrorRunner mirror_run = CreateSvnGitMirrorRunner();
+		if (managed_repository && !SvnGitMirrorOfChatRepository({app.data_root}, parent_repository, mirror_run).empty())
+		{
+			// A chat on the SVN mirror branches into another one, so the branch can pull and publish like its parent.
+			const SvnGitMirrorChatRepository created = BranchSvnGitMirrorChatRepository({app.data_root, source_root}, parent_repository, source.workspace_branch_name, checkpoint_sha, repository, mirror_run);
+			if (!created.ok)
+			{
+				if (!created.diagnostic.empty()) diagnostics::Write("[Worktree] SVN mirror: " + created.diagnostic);
+				(void)uam::paths::RemoveAllNoThrow(repository, &ec);
+				result.message = created.error;
+				return result;
+			}
+			svn_mirror_upstream = created.upstream_remote_ref;
+		}
+		else if (managed_repository)
 		{
 			const ProcessExecutionResult clone = RunCommand(uam::vcs::HardenedGitShellCommand("clone --no-hardlinks --quiet " +
 			    uam::shell::EscapeArg(uam::paths::Utf8PathString(parent_repository)) + " " +
 			    uam::shell::EscapeArg(uam::paths::Utf8PathString(repository))));
 			if (!CommandSucceeded(clone) ||
 			    !GitCommand(repository, "remote remove origin", &result.message) ||
-			    !GitCommand(repository, "config core.autocrlf false", &result.message))
+			    !ConfigureSnapshotRepository(repository, result.message) ||
+			    !CopySnapshotExcludes(parent_repository, repository, result.message))
 			{
 				if (!CommandSucceeded(clone)) result.message = CommandOutputAndErrorOr(clone, "Failed to clone the source chat's managed repository.");
 				(void)uam::paths::RemoveAllNoThrow(repository, &ec);
@@ -2589,6 +2627,7 @@ namespace uam
 			return result;
 		}
 
+		if (!svn_mirror_upstream.empty()) SetSvnMirrorUpstream(repository, svn_mirror_upstream, branch_name);
 		branch.workspace_isolation_kind = uam::paths::kGitWorktreeIsolationKind;
 		branch.workspace_source_directory = uam::paths::Utf8PathString(source_root);
 		branch.workspace_worktree_directory = uam::paths::Utf8PathString(worktree);

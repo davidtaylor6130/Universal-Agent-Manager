@@ -1697,6 +1697,7 @@ export function sanitizeSvnMirrorPullResult(value: unknown, fallbackError = ''):
     error: ok ? '' : stringOr(record.error) || fallbackError,
     imported: Array.isArray(record.imported) ? record.imported.filter((revision): revision is number => typeof revision === 'number' && Number.isSafeInteger(revision) && revision > 0) : [],
     revision: svnRevisionNumber(record.revision),
+    warning: ok ? stringOr(record.warning) : '',
   }
 }
 

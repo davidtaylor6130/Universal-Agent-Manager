@@ -28,8 +28,8 @@ describe('SVN through Git bridge actions', () => {
   })
 
   it('sends Pull with its request id and reads the imported revisions', async () => {
-    vi.mocked(sendToCEF).mockResolvedValueOnce({ ok: true, imported: [5, 6, 7], revision: 7 } as never)
-    await expect(actions().pullSvnMirror('chat-1', 'pull-1')).resolves.toEqual({ ok: true, error: '', imported: [5, 6, 7], revision: 7 })
+    vi.mocked(sendToCEF).mockResolvedValueOnce({ ok: true, imported: [5, 6, 7], revision: 7, warning: 'Left out of the Git mirror: trunk/lib/.git (SVN r6).' } as never)
+    await expect(actions().pullSvnMirror('chat-1', 'pull-1')).resolves.toEqual({ ok: true, error: '', imported: [5, 6, 7], revision: 7, warning: 'Left out of the Git mirror: trunk/lib/.git (SVN r6).' })
     expect(sendToCEF).toHaveBeenLastCalledWith({ action: 'pullSvnMirror', payload: { chatId: 'chat-1', requestId: 'pull-1' } }, false)
     vi.mocked(sendToCEF).mockResolvedValueOnce({ ok: false, error: 'SVN could not be reached.' } as never)
     await expect(actions().pullSvnMirror('chat-1', 'pull-2')).resolves.toMatchObject({ ok: false, error: 'SVN could not be reached.', imported: [] })

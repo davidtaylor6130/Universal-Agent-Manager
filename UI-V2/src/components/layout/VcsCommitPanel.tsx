@@ -780,10 +780,11 @@ export function VcsCommitPanel() {
     const result = await pullSvnMirror(chatId, createRequestId('svn-mirror-pull'))
     if (latestMirrorActionRef.current !== request || useAppStore.getState().activeSessionId !== chatId) return
     setMirrorAction(null)
-    setNoticeTone(!result.ok ? 'error' : result.imported.length === 0 ? 'info' : 'success')
+    setNoticeTone(!result.ok ? 'error' : result.warning ? 'warning' : result.imported.length === 0 ? 'info' : 'success')
     setNotice(!result.ok ? result.error || 'Failed to pull from SVN.'
       : result.imported.length === 0 ? 'SVN has no newer revisions.'
       : `Pulled ${revisionSpan(result.imported, ' to ')}.`)
+    setNoticeLines(result.warning ? [result.warning] : [])
     setHistoryEpoch((epoch) => epoch + 1)
     await refresh(selectedVcsType, true)
   }

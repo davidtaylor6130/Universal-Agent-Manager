@@ -1206,6 +1206,8 @@ export interface SvnMirrorPullResult {
   error: string
   imported: number[]
   revision: number
+  /** What this Pull left out of the mirror because Git cannot hold it, in plain words; empty when nothing was. */
+  warning: string
 }
 
 export interface SvnMirrorPublishResult {
