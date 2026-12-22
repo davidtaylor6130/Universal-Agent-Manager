@@ -3235,7 +3235,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 				}
 				std::size_t payload_bytes = durable.payload.size();
 				for (const AcpRemotePendingRequestState& entry : chat.remote_pending_requests) payload_bytes += entry.payload.size();
-				if (chat.remote_pending_requests.size() >= 64 || payload_bytes > 2 * 1024 * 1024)
+				if (chat.remote_pending_requests.size() >= 64 || payload_bytes > uam::remote::kMaxRemoteInputDeliveryBytes)
 				{
 					session.pending_steer_requests.erase(request_key);
 					if (error_out != nullptr) *error_out = "Wait for pending remote messages to be confirmed before steering again.";

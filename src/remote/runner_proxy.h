@@ -97,6 +97,18 @@ namespace uam::remote
 	inline constexpr std::string_view kRemoteSourceExitAckPrefix = "\x1eUAM_REMOTE_SOURCE_EXIT_ACK ";
 	inline constexpr std::string_view kRemoteInputDeliveryPrefix = "\x1eUAM_REMOTE_INPUT ";
 	inline constexpr std::string_view kRemoteInputReceiptPrefix = "\x1eUAM_REMOTE_INPUT_ACK ";
+	/// Largest input sent to a remote chat as one delivery, before its base64 encoding.
+	inline constexpr std::size_t kMaxRemoteInputDeliveryBytes = 2 * 1024 * 1024;
+	inline constexpr std::size_t kMaxRemoteDeliveryTokenBytes = 256;
+	inline constexpr std::size_t kMaxRemoteDeliveryIdBytes = 96;
+	/// Longest line BuildRemoteInputDeliveryLine returns: prefix, token, id, base64 payload, two spaces and the newline.
+	inline constexpr std::size_t kMaxRemoteInputDeliveryLineBytes = kRemoteInputDeliveryPrefix.size() +
+	    kMaxRemoteDeliveryTokenBytes + kMaxRemoteDeliveryIdBytes + (kMaxRemoteInputDeliveryBytes + 2) / 3 * 4 + 3;
+	/// Largest native framed message body the desktop proxy forwards.
+	inline constexpr std::size_t kMaxRemoteNativeFrameBytes = 4 * 1024 * 1024;
+	/// Input the desktop proxy holds while it waits for the host: the largest single message and what follows it.
+	inline constexpr std::size_t kMaxProxyInputBytes = kMaxRemoteNativeFrameBytes + 64 * 1024;
+	static_assert(kMaxProxyInputBytes >= kMaxRemoteInputDeliveryLineBytes + 64 * 1024);
 	inline bool UsesDurableRemoteOutputHandshake(int protocol_version,
 	                                            std::string_view delivery_token)
 	{
