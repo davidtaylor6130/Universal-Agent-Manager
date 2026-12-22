@@ -10,9 +10,11 @@
 #include "common/runtime/acp/acp_attention_kind.h"
 #include "common/runtime/acp/acp_content.h"
 #include "common/runtime/acp/acp_permissions.h"
+#include "common/runtime/acp/acp_json_rpc.h"
 #include "common/runtime/acp/acp_protocol_methods.h"
 #include "common/runtime/acp/acp_statuses.h"
 #include "common/runtime/acp/acp_tool_items.h"
+#include "common/provider/codex/cli/codex_mcp_elicitation.h"
 #include "common/provider/codex/cli/codex_tool_item.h"
 #include "common/provider/codex/cli/codex_thread_id.h"
 #include "common/provider/codex/codex_options.h"
@@ -595,6 +597,24 @@ void HandleCodexToolItem(AcpSessionState& session, ChatSession& chat, const nloh
 	(void)SyncAcpToolCallsToAssistantMessage(chat, session, false);
 }
 
+/// <summary>The running call an MCP approval is about. Codex names only the server and the arguments, so a server's own
+/// running call is used, preferring the one with the same arguments; empty when none is running.</summary>
+std::string ActiveMcpToolCallId(const AcpSessionState& session, const nlohmann::json& params)
+{
+	const std::string server = JsonDiagnosticStringValue(params, "serverName");
+	const nlohmann::json arguments = JsonObjectValue(JsonObjectValue(params, "_meta"), "tool_params");
+	std::string running;
+	for (const AcpToolCallState& tool : session.tool_calls)
+	{
+		if (tool.kind != uam::acp_tool_items::kMcpToolCall || !uam::acp_statuses::IsActiveStatus(tool.status)) continue;
+		const nlohmann::json item = nlohmann::json::parse(tool.content, nullptr, false);
+		if (JsonDiagnosticStringValue(item, "server") != server) continue;
+		if (JsonObjectValue(item, "arguments") == arguments) return tool.id;
+		running = tool.id;
+	}
+	return running;
+}
+
 void HandleCodexPendingPermission(AppState& app, AcpSessionState& session, ChatSession& chat, const nlohmann::json& message, const std::string& kind)
 {
 	if (uam::AcpSessionHasPendingCancel(session))
@@ -604,12 +624,13 @@ void HandleCodexPendingPermission(AppState& app, AcpSessionState& session, ChatS
 	}
 
 	const nlohmann::json params = JsonObjectValue(message, "params");
+	const bool mcp_tool = kind == uam::acp_permissions::kCodexMcpToolRequestKind;
 	AcpPendingPermissionState pending;
 	pending.request_id_json = JsonRpcIdToStableString(JsonRpcIdOrNull(message));
 	pending.provider_request_method = JsonDiagnosticStringValue(message, "method");
 	pending.provider_request_kind = kind;
 	pending.codex_approval_payload_json = params.dump();
-	pending.tool_call_id = JsonDiagnosticStringValueOr(params, "itemId", pending.request_id_json);
+	pending.tool_call_id = mcp_tool ? ActiveMcpToolCallId(session, params) : JsonDiagnosticStringValueOr(params, "itemId", pending.request_id_json);
 	pending.status = uam::acp_statuses::kPending;
 
 	if (kind == uam::acp_permissions::kCodexCommandRequestKind)
@@ -648,6 +669,24 @@ void HandleCodexPendingPermission(AppState& app, AcpSessionState& session, ChatS
 			if (observed.is_object() && observed.contains("changes")) pending.provider_input_json = nlohmann::json{{"changes", observed["changes"]}}.dump();
 		}
 	}
+	else if (mcp_tool)
+	{
+		const nlohmann::json meta = JsonObjectValue(params, "_meta");
+		pending.title = "MCP tool approval";
+		pending.kind = uam::acp_tool_items::kMcpToolCall;
+		pending.desktop_only = uam::codex::elicitation::FromComputerUse(params);
+		pending.content = JsonDiagnosticStringValueOr(params, "message", JsonDiagnosticStringValue(params, "serverName"));
+		if (const std::string description = JsonDiagnosticStringValue(meta, "tool_description"); !description.empty()) pending.content += "\n\n" + description;
+		if (const nlohmann::json* arguments = uam::nlohmann_json::FindObjectField(meta, "tool_params"); arguments != nullptr && !arguments->empty())
+		{
+			pending.content += "\n\n" + arguments->dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
+			pending.provider_input_json = arguments->dump();
+		}
+		pending.options.push_back(AcpPermissionOptionState{uam::acp_permissions::kAcceptDecision, uam::acp_permissions::CodexDecisionLabel(uam::acp_permissions::kAcceptDecision), uam::acp_permissions::kDecisionOptionKind});
+		if (uam::codex::elicitation::OffersSessionApproval(params))
+			pending.options.push_back(AcpPermissionOptionState{uam::acp_permissions::kAcceptForSessionDecision, uam::acp_permissions::CodexDecisionLabel(uam::acp_permissions::kAcceptForSessionDecision), uam::acp_permissions::kDecisionOptionKind});
+		pending.options.push_back(AcpPermissionOptionState{uam::acp_permissions::kDeclineDecision, uam::acp_permissions::CodexDecisionLabel(uam::acp_permissions::kDeclineDecision), uam::acp_permissions::kDecisionOptionKind});
+	}
 	else
 	{
 		pending.title = "Permission approval";
@@ -665,7 +704,8 @@ void HandleCodexPendingPermission(AppState& app, AcpSessionState& session, ChatS
 	ApplyCommandSafetyDecision(app, chat, pending); // Before replay: saved responses are checked against the captured scope.
 	if (ReplayPersistedInteractionResponseIfMatched(app, session, chat, message, &pending)) return;
 
-	if (!pending.tool_call_id.empty())
+	// An MCP call keeps the row Codex already gave it, with the tool's own name and arguments.
+	if (!pending.tool_call_id.empty() && !mcp_tool)
 	{
 		AcpToolCallState& tracked_tool_call = UpsertToolCall(session, pending.tool_call_id);
 		tracked_tool_call.title = pending.title;
@@ -766,6 +806,59 @@ void HandleCodexUserInputRequest(AcpSessionState& session, const nlohmann::json&
 	session.pending_user_input = std::move(pending);
 	session.waiting_for_user_input = true;
 	BeginAcpPendingWait(session, kAcpLifecycleWaitingUserInput);
+}
+
+/// <summary>Answers or shows an MCP server's request to the user: a tool approval uses the ordinary permission flow and a
+/// form or web page uses the question card. Anything UAM cannot show is declined, with a row in the chat that says so.</summary>
+void HandleCodexMcpElicitation(AppState& app, AcpSessionState& session, ChatSession& chat, const nlohmann::json& message)
+{
+	const nlohmann::json params = JsonObjectValue(message, "params");
+	const auto answer = [&](const char* action)
+	{ (void)WriteAcpMessage(session, uam::acp_json_rpc::SuccessResponse(JsonRpcIdOrNull(message), uam::codex::elicitation::Result(action))); };
+	if (uam::AcpSessionHasPendingCancel(session))
+	{
+		AppendIgnoredRequestDuringCancelDiagnostic(session, message, "cancelled_elicitation_during_cancel", "Cancelled an MCP server request while a turn cancel is pending.");
+		answer(uam::acp_permissions::kCancelDecision);
+		return;
+	}
+	// Waiting for an answer marks the chat busy until its turn ends, so a request outside a turn would leave it busy for good.
+	const bool turn_open = uam::AcpSessionHasActiveTurn(session) || session.recovering_remote_turn ||
+	    CodexGoalOwnsNativeTurn(session, chat, JsonDiagnosticStringValue(params, "threadId"));
+	if (turn_open && uam::codex::elicitation::IsToolApproval(params))
+	{
+		HandleCodexPendingPermission(app, session, chat, message, uam::acp_permissions::kCodexMcpToolRequestKind);
+		return;
+	}
+	AcpPendingUserInputState pending;
+	if (turn_open) pending.questions = uam::codex::elicitation::Questions(params);
+	const std::string request_id = JsonRpcIdToStableString(JsonRpcIdOrNull(message));
+	const bool other_question_open = session.waiting_for_user_input && session.pending_user_input.request_id_json != request_id;
+	if (pending.questions.empty() || other_question_open)
+	{
+		AcpToolCallState& declined = UpsertToolCall(session, "mcp-request-" + request_id);
+		declined.title = "MCP server request declined";
+		declined.kind = uam::acp_tool_items::kUserInput;
+		declined.status = uam::acp_statuses::kFailed;
+		declined.content = JsonDiagnosticStringValueOr(params, "serverName", "An MCP server") + " asked: " + JsonDiagnosticStringValue(params, "message") + "\n\n" +
+		    (!turn_open ? "UAM declined it because no turn was running." : other_question_open ? "UAM declined it because another question was still waiting for an answer." : "UAM declined it because it cannot show this kind of request.");
+		AppendToolTurnEventIfNeeded(session, declined.id);
+		answer(uam::acp_permissions::kDeclineDecision);
+	}
+	else
+	{
+		pending.request_id_json = request_id;
+		pending.provider_input_json = params.dump();
+		pending.status = uam::acp_statuses::kPending;
+		pending.attention_kind = "question";
+		pending.desktop_only = uam::codex::elicitation::FromComputerUse(params);
+		AppendUserInputTurnEventIfNeeded(session, pending.request_id_json, pending.item_id);
+		session.pending_user_input = std::move(pending);
+		session.waiting_for_user_input = true;
+		BeginAcpPendingWait(session, kAcpLifecycleWaitingUserInput);
+	}
+	(void)SyncAcpToolCallsToAssistantMessage(chat, session, false);
+	(void)SyncCurrentAssistantMessageBlocksFromTurnEvents(chat, session);
+	SaveChatQuietly(app, chat);
 }
 
 } // anonymous namespace
@@ -994,7 +1087,7 @@ void HandleCodexMessage(AppState& app, AcpSessionState& session, ChatSession& ch
 	const bool permission_request = method == uam::acp_methods::kItemCommandExecutionRequestApproval ||
 	                                method == uam::acp_methods::kItemFileChangeRequestApproval ||
 	                                method == uam::acp_methods::kItemPermissionsRequestApproval;
-	if ((permission_request || method == uam::acp_methods::kItemToolRequestUserInput) &&
+	if ((permission_request || method == uam::acp_methods::kItemToolRequestUserInput || method == uam::acp_methods::kMcpServerElicitationRequest) &&
 	    ReplayPersistedInteractionResponseIfMatched(app, session, chat, message))
 		return;
 	const bool pending_cancel = uam::AcpSessionHasPendingCancel(session);
@@ -1323,6 +1416,11 @@ void HandleCodexMessage(AppState& app, AcpSessionState& session, ChatSession& ch
 	if (method == uam::acp_methods::kItemPermissionsRequestApproval)
 	{
 		HandleCodexPendingPermission(app, session, chat, message, uam::acp_permissions::kCodexPermissionsRequestKind);
+		return;
+	}
+	if (method == uam::acp_methods::kMcpServerElicitationRequest)
+	{
+		HandleCodexMcpElicitation(app, session, chat, message);
 		return;
 	}
 	if (method == uam::acp_methods::kItemToolRequestUserInput)

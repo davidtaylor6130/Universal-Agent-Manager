@@ -639,6 +639,7 @@ bool ProcessAcpLine(AppState& app, AcpSessionState& session, ChatSession& chat, 
 		    method == uam::acp_methods::kItemFileChangeRequestApproval ||
 		    method == uam::acp_methods::kItemPermissionsRequestApproval ||
 		    method == uam::acp_methods::kItemToolRequestUserInput ||
+		    method == uam::acp_methods::kMcpServerElicitationRequest ||
 		    (JsonDiagnosticStringValue(message, "type") == "control_request" &&
 		     JsonDiagnosticStringValue(JsonObjectValue(message, "request"), "subtype") == "can_use_tool");
 		if (interaction)

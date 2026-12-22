@@ -29,7 +29,10 @@ struct PendingInputView: View
                             Text(permission.text("title", "Permission requested")).font(.subheadline.weight(.medium))
                             if !permission.text("content").isEmpty
                             { Text(permission.text("content")).font(.uamMono(12, relativeTo: .caption)).textSelection(.enabled) }
-                            ForEach(permission.objects("options"), id: \.selfID) { option in
+                            // Computer Use is allowed or denied only on the computer it controls.
+                            if permission.flag("desktopOnly")
+                            { Text("Answer it on the computer.").font(.caption).foregroundStyle(.secondary) }
+                            ForEach(permission.flag("desktopOnly") ? [] : permission.objects("options"), id: \.selfID) { option in
                                 Button(option.text("name", option.text("id")))
                                 {
                                     Task
@@ -84,7 +87,7 @@ struct PendingInputView: View
 
     private func desktopOnly(_ input: WireObject) -> Bool
     {
-        input.objects("questions").contains { $0.text("id") == "computerUse" }
+        input.flag("desktopOnly") || input.objects("questions").contains { $0.text("id") == "computerUse" }
     }
 
     private func canAnswer(_ input: WireObject) -> Bool

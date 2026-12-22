@@ -1739,6 +1739,7 @@ namespace uam
 			permission_json["safetyTier"] = permission.safety_tier;
 			permission_json["safetyRequiresApproval"] = permission.safety_requires_approval;
 			if (!permission.command_rule_notice.empty()) permission_json["ruleNotice"] = permission.command_rule_notice;
+			if (permission.desktop_only) permission_json["desktopOnly"] = true;
 
 			nlohmann::json options = JsonArrayWithCapacity(permission.options.size());
 			for (const AcpPermissionOptionState& option : permission.options)
@@ -1798,6 +1799,7 @@ namespace uam
 			input_json["questions"] = std::move(questions);
 			if (!input.secret_request.is_null()) input_json["secretRequest"] = input.secret_request;
 			if (!input.svn_publish.is_null()) input_json["svnPublish"] = input.svn_publish;
+			if (input.desktop_only) input_json["desktopOnly"] = true;
 			return input_json;
 		}
 

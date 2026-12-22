@@ -7,6 +7,7 @@
 #include "common/chat/attachment_payload.h"
 #include "common/companion/protocol.h"
 #include "app/chat_domain_service.h"
+#include "common/runtime/acp/acp_session_runtime.h"
 #include "cef/cef_push.h"
 #include "common/utils/nlohmann_json_utils.h"
 #include "cef/uam_window_chrome.h"
@@ -225,6 +226,11 @@ bool UamQueryHandler::StartCompanion(CefRefPtr<CefBrowser> browser)
 #if UAM_ENABLE_COMPUTER_USE
 		if (uam::companion::AnswersComputerUse(action, payload)) { callback->Failure(403, "Computer Use is allowed or denied only on the computer."); return; }
 #endif
+		if (const std::string chat_id = payload.is_object() && payload.contains("chatId") && payload["chatId"].is_string() ? payload["chatId"].get<std::string>() : std::string{}; !chat_id.empty())
+			if (const uam::AcpSessionState* session = uam::FindAcpSessionForChat(m_app, chat_id); session != nullptr && uam::companion::AnswersDesktopOnlyRequest(action, payload,
+			        session->pending_permission.desktop_only ? std::string_view(session->pending_permission.request_id_json) : std::string_view{},
+			        session->pending_user_input.desktop_only ? std::string_view(session->pending_user_input.request_id_json) : std::string_view{}))
+			{ callback->Failure(403, "Computer Use is allowed or denied only on the computer."); return; }
 		if (HoldCompanionLoosening(browser, action, payload, callback)) return;
 		m_dispatchingCompanion = true;
 		struct CompanionDispatchReset { bool& flag; ~CompanionDispatchReset() { flag = false; } } reset{m_dispatchingCompanion};

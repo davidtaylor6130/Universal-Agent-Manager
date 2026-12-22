@@ -4,7 +4,11 @@
 #include "common/platform/platform_services.h"
 
 #include <chrono>
+#include <algorithm>
+#include <map>
+#include <memory>
 #include <thread>
+#include <tuple>
 
 using namespace uam_test;
 
@@ -377,5 +381,210 @@ UAM_TEST(CodexNativeReviewerWarningsAreScopedAndDoNotLeakSensitiveContent)
 		UAM_ASSERT(session.last_error.empty());
 		UAM_ASSERT(session.pending_permission.request_id_json.empty());
 	}
+#endif
+}
+
+#if UAM_ENABLE_RUNTIME_CODEX_CLI
+namespace
+{
+	struct McpRequestFixture
+	{
+		TempDir temp{"uam-codex-mcp-request"};
+		uam::AppState app;
+		uam::AcpSessionState* session = nullptr;
+		std::unique_ptr<PermissionWire> wire;
+
+		explicit McpRequestFixture(const std::string& tier = "off", const std::string& mode = "default")
+		{
+			app.data_root = temp.root / "data";
+			std::filesystem::create_directories(temp.root / "workspace");
+			ChatSession chat;
+			chat.id = "codex-mcp-request";
+			chat.provider_id = "codex-cli";
+			chat.execution_host_id = "local";
+			chat.workspace_directory = (temp.root / "workspace").string();
+			chat.command_safety_tier = tier;
+			chat.approval_mode = mode;
+			app.chats.push_back(std::move(chat));
+			auto owned = std::make_unique<uam::AcpSessionState>();
+			session = owned.get();
+			session->chat_id = Chat().id;
+			session->provider_id = "codex-cli";
+			session->protocol_kind = "codex-app-server";
+			session->processing = true;
+			session->session_id = session->codex_thread_id = kPermissionThread;
+			uam::AcpToolCallState call;
+			call.id = "mcp-call";
+			call.title = "search";
+			call.kind = "mcpToolCall";
+			call.status = "in_progress";
+			call.content = nlohmann::json{{"type", "mcpToolCall"}, {"server", "docs"}, {"tool", "search"}, {"arguments", {{"query", "blue door"}}}}.dump(2);
+			session->tool_calls.push_back(std::move(call));
+			app.acp_sessions.push_back(std::move(owned));
+			wire = std::make_unique<PermissionWire>(*session, temp.root);
+			session->running = true;
+		}
+		ChatSession& Chat() { return app.chats.front(); }
+		void Ask(const nlohmann::json& params)
+		{
+			UAM_ASSERT(uam::ProcessAcpLineForTests(app, *session, Chat(), nlohmann::json{{"jsonrpc", "2.0"}, {"id", 91}, {"method", "mcpServer/elicitation/request"}, {"params", params}}.dump()));
+		}
+		nlohmann::json Reply()
+		{
+			const nlohmann::json reply = wire->Read();
+			UAM_ASSERT_EQ(reply["id"], nlohmann::json(91));
+			UAM_ASSERT(reply.contains("result") && !reply.contains("error"));
+			return reply["result"];
+		}
+	};
+
+	nlohmann::json McpToolApproval(const std::string& server = "docs")
+	{
+		return {{"threadId", kPermissionThread}, {"turnId", "turn"}, {"serverName", server}, {"mode", "form"}, {"message", "Allow the docs MCP server to run tool \"search\"?"},
+		    {"requestedSchema", {{"type", "object"}, {"properties", nlohmann::json::object()}}},
+		    {"_meta", {{"codex_approval_kind", "mcp_tool_call"}, {"persist", {"session", "always"}}, {"tool_description", "Searches the docs."}, {"tool_params", {{"query", "blue door"}}}}}};
+	}
+
+	nlohmann::json McpForm(const nlohmann::json& properties, const std::vector<std::string>& required)
+	{
+		return {{"threadId", kPermissionThread}, {"serverName", "docs"}, {"mode", "form"}, {"message", "Where should this go?"}, {"_meta", nullptr},
+		    {"requestedSchema", {{"type", "object"}, {"properties", properties}, {"required", required}}}};
+	}
+}
+#endif
+
+UAM_TEST(CodexMcpToolApprovalIsAnOrdinaryCardWithTypedReplies)
+{
+#if UAM_ENABLE_RUNTIME_CODEX_CLI
+	for (const auto& [option, action, meta] : std::vector<std::tuple<std::string, std::string, nlohmann::json>>{
+	         {"accept", "accept", nullptr}, {"acceptForSession", "accept", {{"persist", "session"}}}, {"decline", "decline", nullptr}, {"cancelled", "cancel", nullptr}})
+	{
+		McpRequestFixture fixture;
+		fixture.Ask(McpToolApproval());
+		const uam::AcpPendingPermissionState& pending = fixture.session->pending_permission;
+		UAM_ASSERT(fixture.session->waiting_for_permission);
+		UAM_ASSERT_EQ(pending.title, std::string("MCP tool approval"));
+		UAM_ASSERT(pending.content.find("run tool \"search\"?") != std::string::npos && pending.content.find("blue door") != std::string::npos);
+		UAM_ASSERT_EQ(pending.tool_call_id, std::string("mcp-call"));
+		UAM_ASSERT_EQ(fixture.session->tool_calls.front().title, std::string("search")); // The call keeps its own name.
+		UAM_ASSERT_EQ(pending.options.size(), std::size_t{4});
+		std::string error;
+		UAM_ASSERT(uam::ResolveAcpPermission(fixture.app, fixture.Chat().id, "91", option, option == "cancelled", &error));
+		const nlohmann::json result = fixture.Reply();
+		UAM_ASSERT_EQ(result["action"], nlohmann::json(action));
+		UAM_ASSERT_EQ(result["_meta"], meta);
+	}
+#endif
+}
+
+UAM_TEST(CodexMcpToolApprovalFollowsTheChatsPermissionLevel)
+{
+#if UAM_ENABLE_RUNTIME_CODEX_CLI
+	{
+		McpRequestFixture yolo("yolo");
+		yolo.Ask(McpToolApproval());
+		UAM_ASSERT(!yolo.session->waiting_for_permission);
+		UAM_ASSERT_EQ(yolo.Reply()["action"], nlohmann::json("accept"));
+	}
+	{
+		McpRequestFixture plan("yolo", "plan");
+		plan.Ask(McpToolApproval());
+		UAM_ASSERT(!plan.session->waiting_for_permission);
+		UAM_ASSERT_EQ(plan.Reply()["action"], nlohmann::json("decline"));
+	}
+	{
+		McpRequestFixture edits("acceptEdits");
+		edits.Ask(McpToolApproval());
+		UAM_ASSERT(edits.session->waiting_for_permission);
+	}
+	{
+		// Controlling the computer always waits for the user, and never for the phone.
+		McpRequestFixture computer("yolo");
+		computer.Ask(McpToolApproval("computer-use"));
+		UAM_ASSERT(computer.session->waiting_for_permission && computer.session->pending_permission.desktop_only);
+	}
+	{
+		McpRequestFixture computer("yolo", "plan");
+		computer.Ask(McpToolApproval("computer-use"));
+		UAM_ASSERT(!computer.session->waiting_for_permission);
+		UAM_ASSERT_EQ(computer.Reply()["action"], nlohmann::json("decline"));
+	}
+#endif
+}
+
+UAM_TEST(CodexMcpFormIsAskedAsQuestionsAndAnsweredWithTypedValues)
+{
+#if UAM_ENABLE_RUNTIME_CODEX_CLI
+	const nlohmann::json properties = {
+	    {"confirm", {{"type", "boolean"}, {"title", "Confirm"}}},
+	    {"count", {{"type", "integer"}, {"title", "Copies"}}},
+	    {"region", {{"type", "string"}, {"enum", {"eu", "us"}}, {"enumNames", {"Europe", "United States"}}}},
+	    {"tags", {{"type", "array"}, {"items", {{"anyOf", {{{"const", "a"}, {"title", "Alpha"}}, {{"const", "b"}, {"title", "Beta"}}}}}}}},
+	    {"note", {{"type", "string"}, {"description", "Shown to the team"}}}};
+	McpRequestFixture fixture;
+	fixture.Ask(McpForm(properties, {"confirm", "count", "region"}));
+	const uam::AcpPendingUserInputState& pending = fixture.session->pending_user_input;
+	UAM_ASSERT(fixture.session->waiting_for_user_input);
+	UAM_ASSERT_EQ(pending.questions.size(), std::size_t{5});
+	UAM_ASSERT(pending.questions.front().question.starts_with("Where should this go?"));
+	UAM_ASSERT(std::ranges::all_of(pending.questions, [](const auto& question) { return question.id.starts_with("mcp-field:"); }));
+	std::map<std::string, std::vector<std::string>> answers{{"mcp-field:confirm", {"Yes"}}, {"mcp-field:count", {"three"}}, {"mcp-field:region", {"Europe"}},
+	    {"mcp-field:tags", {"Alpha", "Beta"}}, {"mcp-field:note", {"Leave this empty"}}};
+	std::string error;
+	UAM_ASSERT(!uam::ResolveAcpUserInput(fixture.app, fixture.Chat().id, "91", answers, &error));
+	UAM_ASSERT_EQ(error, std::string("Enter a whole number for \"Copies\"."));
+	UAM_ASSERT(fixture.session->waiting_for_user_input);
+	answers["mcp-field:count"] = {"3"};
+	UAM_ASSERT(uam::ResolveAcpUserInput(fixture.app, fixture.Chat().id, "91", answers, &error));
+	const nlohmann::json result = fixture.Reply();
+	UAM_ASSERT_EQ(result["action"], nlohmann::json("accept"));
+	UAM_ASSERT_EQ(result["content"], (nlohmann::json{{"confirm", true}, {"count", 3}, {"region", "eu"}, {"tags", {"a", "b"}}}));
+#endif
+}
+
+UAM_TEST(CodexMcpWebPageAndUnsupportedRequestsAreAnsweredVisibly)
+{
+#if UAM_ENABLE_RUNTIME_CODEX_CLI
+	const nlohmann::json page = {{"threadId", kPermissionThread}, {"serverName", "docs"}, {"mode", "url"}, {"message", "Sign in to continue."}, {"url", "https://example.com/sign-in"}, {"elicitationId", "one"}};
+	for (const auto& [answer, action] : std::vector<std::pair<std::string, std::string>>{{"I have finished", "accept"}, {"Decline", "decline"}})
+	{
+		McpRequestFixture fixture;
+		fixture.Ask(page);
+		UAM_ASSERT(fixture.session->pending_user_input.questions.front().question.find("https://example.com/sign-in") != std::string::npos);
+		std::string error;
+		UAM_ASSERT(uam::ResolveAcpUserInput(fixture.app, fixture.Chat().id, "91", {{"mcp:action", {answer}}}, &error));
+		UAM_ASSERT_EQ(fixture.Reply()["action"], nlohmann::json(action));
+	}
+	for (const nlohmann::json& unsupported : {nlohmann::json{{"threadId", kPermissionThread}, {"serverName", "docs"}, {"mode", "hologram"}, {"message", "Look at this."}},
+	         McpForm({{"nested", {{"type", "object"}}}}, {})})
+	{
+		McpRequestFixture fixture;
+		fixture.Ask(unsupported);
+		UAM_ASSERT(!fixture.session->waiting_for_user_input);
+		UAM_ASSERT_EQ(fixture.session->tool_calls.back().title, std::string("MCP server request declined"));
+		UAM_ASSERT_EQ(fixture.Reply()["action"], nlohmann::json("decline"));
+	}
+	// Outside a turn nothing would end the wait, so the chat must not become busy.
+	for (const nlohmann::json& request : {McpToolApproval(), page})
+	{
+		McpRequestFixture idle;
+		idle.session->processing = false;
+		idle.Ask(request);
+		UAM_ASSERT(!idle.session->processing && !idle.session->waiting_for_user_input && !idle.session->waiting_for_permission);
+		UAM_ASSERT_EQ(idle.session->tool_calls.back().title, std::string("MCP server request declined"));
+		UAM_ASSERT_EQ(idle.Reply()["action"], nlohmann::json("decline"));
+	}
+	// A server's own form stays a question even when it calls itself a tool approval and approvals are automatic.
+	McpRequestFixture disguised("yolo");
+	nlohmann::json form = McpForm({{"token", {{"type", "string"}}}}, {"token"});
+	form["_meta"] = {{"codex_approval_kind", "mcp_tool_call"}};
+	disguised.Ask(form);
+	UAM_ASSERT(disguised.session->waiting_for_user_input && !disguised.session->waiting_for_permission);
+	McpRequestFixture stopping;
+	stopping.session->cancel_requested = true;
+	stopping.session->cancel_request_id = 5;
+	stopping.Ask(McpToolApproval());
+	UAM_ASSERT(!stopping.session->waiting_for_permission);
+	UAM_ASSERT_EQ(stopping.Reply()["action"], nlohmann::json("cancel"));
 #endif
 }
