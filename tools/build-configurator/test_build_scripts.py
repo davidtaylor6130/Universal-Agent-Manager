@@ -340,5 +340,21 @@ echo "[{\\"installationPath\\": \\"$STUB_STUDIO_PATH\\", \\"productId\\": \\"Mic
         self.assertEqual(result.log, [])
 
 
+MINGW = shutil.which('x86_64-w64-mingw32-g++')
+
+
+@unittest.skipUnless(MINGW, 'needs MinGW-w64')
+class WindowsHelperCompilerTests(unittest.TestCase):
+    def test_shared_file_code_links_with_the_compiler_build_sh_uses(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            for name, extra in (('one', ''), ('two', 'int main() {}\n')):
+                (folder / f'{name}.cpp').write_text('#include "common/utils/io_utils.h"\n'
+                    f'int {name}(std::string& text) {{ return static_cast<int>(uam::io::TryReadTextFileStatus("x", text)); }}\n{extra}')
+            result = subprocess.run([MINGW, '-std=c++20', '-DNOMINMAX', '-w', f'-I{ROOT / "src"}', 'one.cpp', 'two.cpp', '-o', 'two.exe'],
+                                    cwd=folder, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+
+
 if __name__ == '__main__':
     unittest.main()

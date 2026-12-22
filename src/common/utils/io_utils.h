@@ -192,7 +192,12 @@ namespace uam::io
 	};
 
 	/// Test-only: a read of this exact path reports ReadFileStatus::Error on this thread.
-	inline thread_local std::filesystem::path t_read_failure_path_for_tests;
+	/// A function, because MinGW-w64 cannot link an inline thread_local that has a constructor.
+	inline std::filesystem::path& ReadFailurePathForTests()
+	{
+		thread_local std::filesystem::path path;
+		return path;
+	}
 
 	/// Reads a whole file, reporting Missing only when nothing exists at the path. A path that exists
 	/// but cannot be opened, is not a regular file or hits a stream error reports Error, never "".
@@ -200,7 +205,7 @@ namespace uam::io
 	inline ReadFileStatus TryReadTextFileStatus(const std::filesystem::path& path, std::string& out)
 	{
 		out.clear();
-		if (!t_read_failure_path_for_tests.empty() && path == t_read_failure_path_for_tests) return ReadFileStatus::Error;
+		if (const std::filesystem::path& failing = ReadFailurePathForTests(); !failing.empty() && path == failing) return ReadFileStatus::Error;
 		std::filesystem::path native_path;
 		std::string error;
 		if (!NativeFilePath(path, native_path, error)) return ReadFileStatus::Error;
@@ -642,7 +647,9 @@ namespace uam::io
 		rename->Flags = FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
 		rename->FileNameLength = static_cast<DWORD>(target.size() * sizeof(wchar_t));
 		std::copy(target.begin(), target.end(), rename->FileName);
-		const bool renamed = SetFileInformationByHandle(source, FileRenameInfoEx, rename, static_cast<DWORD>(buffer.size())) != FALSE;
+		// FileRenameInfoEx, which MinGW-w64 before version 12 does not declare.
+		constexpr auto rename_info_ex = static_cast<FILE_INFO_BY_HANDLE_CLASS>(22);
+		const bool renamed = SetFileInformationByHandle(source, rename_info_ex, rename, static_cast<DWORD>(buffer.size())) != FALSE;
 		CloseHandle(source);
 		if (!renamed) SetLastError(legacy_error);
 		return renamed;
