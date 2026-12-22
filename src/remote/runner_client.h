@@ -68,6 +68,8 @@ namespace uam::remote
 	/// Quit must not wait on a remote host: from this call no new connection starts, and every wait already
 	/// under way in the process ends at one shared instant, wait_budget from now, however many are waiting.
 	void BeginRunnerShutdown(std::chrono::milliseconds wait_budget = std::chrono::seconds(2));
+	/// True from BeginRunnerShutdown on: waiting for a host to come back is then pointless.
+	bool RunnerShutdownStarted();
 	void ResetRunnerShutdownForTesting();
 
 	/// Work queued before its host's latest connection failure fails with that error at once, on this
@@ -160,6 +162,8 @@ namespace uam::remote
 		                 bool* interrupted_out = nullptr,
 		                 const ProcessPollResult* resume_after = nullptr,
 		                 bool* missing_out = nullptr);
+		/// The helper keeps process output until it is acknowledged, so a repeated request neither loses nor repeats any.
+		bool SupportsProcessOutputAcknowledgement() const { return m_processOutputAcknowledgement; }
 		bool AcknowledgeProcessOutput(const std::string& session_id,
 		                              const ProcessPollResult& result,
 		                              std::string* error_out = nullptr,

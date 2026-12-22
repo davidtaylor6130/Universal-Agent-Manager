@@ -37,6 +37,7 @@
 #include <algorithm>
 #include <regex>
 #include <array>
+#include <atomic>
 #include <mutex>
 #include <thread>
 #include <cctype>
@@ -105,6 +106,15 @@ namespace uam
 
 	}
 
+	namespace
+	{
+		constexpr std::string_view kRemoteVcsResultUnknown = "The connection to the remote host was lost before this command finished, so its result is unknown. Check the workspace before you try again.";
+		// The helper stops a command nobody has followed for this long, so reconnecting later cannot find it running.
+		std::atomic<std::int64_t> g_remoteReconnectWindowMs{60000};
+	}
+
+	void SetRemoteVcsReconnectWindowForTests(const std::chrono::milliseconds window) { g_remoteReconnectWindowMs = window.count(); }
+
 	class RemoteVcsContext
 	{
 	  public:
@@ -166,50 +176,67 @@ namespace uam
 			const std::vector<std::string> command = argv.front() == "git"
 			    ? uam::vcs::HardenedGitArgv({argv.begin() + 1, argv.end()}, uam::vcs::IsWindowsHostPlatform(Platform()))
 			    : argv;
-			if (!m_client->StartProcess(session_id, uam::paths::PathFromUtf8(working_directory),
-			                            command, environment, &result.error))
-			{
-				m_lost_connection = !m_client->IsConnected();
-				return result;
-			}
-			if (!standard_input.empty() &&
-			    !m_client->WriteProcess(session_id, standard_input, &result.error))
-			{
-				m_lost_connection = !m_client->IsConnected();
-				(void)m_client->StopProcess(session_id);
-				(void)m_client->RemoveProcess(session_id);
-				return result;
-			}
-			if (!m_client->CloseProcessInput(session_id, &result.error))
-			{
-				m_lost_connection = !m_client->IsConnected();
-				(void)m_client->StopProcess(session_id);
-				(void)m_client->RemoveProcess(session_id);
-				return result;
-			}
-
 			const auto deadline = std::chrono::steady_clock::now() +
 			                      std::chrono::milliseconds(timeout_ms);
-			while (!cancellation.stop_requested() && std::chrono::steady_clock::now() < deadline)
+			const auto ended = [&]
 			{
-				uam::remote::ProcessPollResult polled;
-				if (!m_client->PollProcess(session_id, polled, &result.error)) break;
-				if (!uam::platform::AppendCapturedCommandOutput(
-				        result, polled.standard_output.data(), polled.standard_output.size()))
+				return cancellation.stop_requested() || std::chrono::steady_clock::now() >= deadline;
+			};
+			// A dropped connection leaves the command running on the host. Reconnect and repeat the request while the
+			// helper still keeps the command; a helper that answers with a refusal ends the attempt. An older helper that
+			// does not wait for acknowledgements could lose output or take input twice, so nothing is repeated there.
+			const bool can_follow = m_client->SupportsProcessOutputAcknowledgement();
+			std::string request_error;
+			const auto follow = [&](const std::function<bool()>& request)
+			{
+				std::optional<std::chrono::steady_clock::time_point> give_up;
+				for (;;)
 				{
-					result.error = std::string(uam::platform::kCapturedCommandOutputLimitError);
-					break;
+					request_error.clear();
+					if (request()) return true;
+					if (m_client->IsConnected() || !can_follow) return false;
+					if (!give_up) give_up = std::chrono::steady_clock::now() + std::chrono::milliseconds(g_remoteReconnectWindowMs.load());
+					const auto stop_waiting = [&] { return ended() || std::chrono::steady_clock::now() >= *give_up || uam::remote::RunnerShutdownStarted(); };
+					do
+					{
+						if (stop_waiting()) return false;
+						std::this_thread::sleep_for(std::chrono::milliseconds(100));
+					} while (!m_client->Connect(&request_error, cancellation, stop_waiting));
 				}
-				if (result.error.size() + polled.standard_error.size() <=
-				    uam::platform::kCapturedCommandMaxOutputBytes)
-					result.error += polled.standard_error;
-				else
+			};
+			bool missing = false;
+			bool following = m_client->StartProcess(session_id, uam::paths::PathFromUtf8(working_directory), command, environment, &request_error);
+			if (!following && m_client->IsConnected())
+			{
+				result.error = request_error;
+				return result; // The helper refused the command, so nothing was started.
+			}
+			// The connection went before the start was confirmed. Starting again could run the command twice, so only the
+			// original one is looked up; the loop below reads its output from the beginning.
+			if (!following && can_follow)
+			{
+				uam::remote::ProcessPollResult found;
+				following = follow([&] { return m_client->PollProcess(session_id, found, &request_error, {}, nullptr, nullptr, &missing); });
+			}
+			following = following && (standard_input.empty() ||
+			                  follow([&] { return m_client->WriteProcess(session_id, standard_input, &request_error); })) &&
+			                 follow([&] { return m_client->CloseProcessInput(session_id, &request_error); });
+			// Output is asked for from the last byte received, so a repeated request neither loses nor repeats any.
+			uam::remote::ProcessPollResult polled;
+			std::string stopped_because;
+			while (following && !ended())
+			{
+				const uam::remote::ProcessPollResult received = std::move(polled);
+				if (!follow([&] { return m_client->PollProcess(session_id, polled, &request_error, {}, nullptr, &received, &missing); })) { following = false; break; }
+				if (!uam::platform::AppendCapturedCommandOutput(
+				        result, polled.standard_output.data(), polled.standard_output.size()) ||
+				    result.error.size() + polled.standard_error.size() > uam::platform::kCapturedCommandMaxOutputBytes)
 				{
 					result.output_truncated = true;
 					result.error = std::string(uam::platform::kCapturedCommandOutputLimitError);
 					break;
 				}
-				if (!m_client->AcknowledgeProcessOutput(session_id, polled, &result.error)) break;
+				result.error += polled.standard_error;
 				if (!polled.running)
 				{
 					result.ok = true;
@@ -217,15 +244,28 @@ namespace uam
 					(void)m_client->RemoveProcess(session_id);
 					return result;
 				}
+				// A dropped connection is picked up by the next poll, which reports what it has already received.
+				if (!m_client->AcknowledgeProcessOutput(session_id, polled, &request_error) && m_client->IsConnected()) following = false;
+				if (!following) break;
 				std::this_thread::sleep_for(std::chrono::milliseconds(10));
 			}
-			if (result.error.empty())
-			{
-				result.timed_out = true;
-				result.error = "The remote VCS command timed out.";
-			}
 			// Read before the cleanup below: StopProcess reconnects, so a dropped bridge would otherwise read as connected.
-			m_lost_connection = !m_client->IsConnected();
+			// A command the host no longer knows ended while the connection was down.
+			m_lost_connection = !m_client->IsConnected() || missing;
+			if (!result.output_truncated)
+			{
+				if (cancellation.stop_requested())
+				{
+					result.canceled = true;
+					stopped_because = "The remote VCS command was canceled.";
+				}
+				else if (m_lost_connection) stopped_because = std::string(kRemoteVcsResultUnknown);
+				else if (!following) stopped_because = uam::strings::NonEmptyOrFallback(request_error, std::string(kRemoteVcsResultUnknown));
+				else stopped_because = "The remote VCS command timed out.";
+				if (!result.canceled && std::chrono::steady_clock::now() >= deadline) result.timed_out = true;
+				if (!result.error.empty() && !result.error.ends_with('\n')) result.error += '\n';
+				result.error += stopped_because;
+			}
 			(void)m_client->StopProcess(session_id);
 			(void)m_client->RemoveProcess(session_id);
 			return result;
@@ -1243,6 +1283,8 @@ namespace uam
 			return trimmed_files;
 		}
 
+		constexpr std::string_view kGitHeadUnreadable = "Git could not read the current commit, so nothing was committed. Try again.";
+
 		struct GitIndexSnapshot
 		{
 			std::filesystem::path path;
@@ -1271,6 +1313,53 @@ namespace uam
 			std::error_code error;
 			std::filesystem::remove(snapshot.path, error);
 			return !error;
+		}
+
+		/// <summary>The commit HEAD names, empty before the first commit, nothing when Git could not answer.</summary>
+		std::optional<std::string> GitHeadCommit(const VcsCommandRunner& git)
+		{
+			const ProcessExecutionResult head = git({"rev-parse", "--verify", "--quiet", "HEAD"}, kVcsCommandTimeoutMs);
+			if (CommandSucceeded(head)) return uam::strings::Trim(head.output);
+			if (!head.timed_out && !head.canceled && !head.output_truncated && head.exit_code == 1) return std::string{};
+			return std::nullopt;
+		}
+
+		/// <summary>Settles a `git commit` that did not report success. Once HEAD has moved, the saved staging area describes the
+		/// previous commit and restoring it would stage the reverse of the new one, so it is restored only while HEAD is unchanged.
+		/// Returns true when the commit was created and only its answer was lost.</summary>
+		bool SettleUnconfirmedGitCommit(const VcsCommandRunner& git, const std::string& previous_head, const std::string& message, const std::function<bool()>& restore_index,
+		                                const std::function<void()>& drop_backup, ProcessExecutionResult& committed, std::string& error)
+		{
+			const std::optional<std::string> head = GitHeadCommit(git);
+			if (!head)
+			{
+				error += " UAM could not check whether the commit was created, so it left the staging area alone. Check the history before you commit again.";
+				return false;
+			}
+			if (*head == previous_head)
+			{
+				if (!restore_index()) error += " The previous Git staging area could not be restored.";
+				return false;
+			}
+			drop_backup();
+			const bool git_answered = committed.exit_code >= 0 && !committed.timed_out && !committed.canceled;
+			if (!git_answered)
+			{
+				// Someone else can commit here during the drop, so the commit must follow ours and carry this message.
+				const ProcessExecutionResult created = git({"log", "-1", "--no-show-signature", "--encoding=UTF-8", "--format=%H %P%n%B", *head}, kVcsCommandTimeoutMs);
+				const std::string subject = uam::strings::Trim(message.substr(0, message.find('\n')));
+				if (CommandSucceeded(created) && uam::strings::Trim(created.output.substr(0, created.output.find('\n'))) == *head + (previous_head.empty() ? "" : " " + previous_head) &&
+				    created.output.find(subject) != std::string::npos)
+				{
+					committed = {};
+					committed.ok = true;
+					committed.exit_code = 0;
+					error.clear();
+					return true;
+				}
+			}
+			error += " The branch moved to a new commit in the meantime, so UAM left the staging area alone. Check the history before you commit again.";
+			return false;
 		}
 
 		bool OutputGitUntrackedDiff(const std::filesystem::path& workspace, const std::string& path, std::string* output_out, std::string* error_out)
@@ -2209,6 +2298,9 @@ namespace uam
 			bool LocalCommit(const std::filesystem::path& workspace, const std::string& message, const std::vector<std::string>& files, const VcsCommitStatus&, ProcessExecutionResult& committed, std::string& error) const override
 			{
 				const std::string quoted_files = JoinQuotedFiles(files);
+				const VcsCommandRunner git = LocalGitRunner(workspace, {});
+				const std::optional<std::string> previous_head = GitHeadCommit(git);
+				if (!previous_head) { error = std::string(kGitHeadUnreadable); return false; }
 				GitIndexSnapshot index_snapshot;
 				if (!CaptureGitIndex(workspace, index_snapshot, error)) return false;
 				if (!Command(BuildLiteralGitCommandInDirectory(workspace, "add -- " + quoted_files), nullptr, &error))
@@ -2217,10 +2309,7 @@ namespace uam
 					return false;
 				}
 				if (!Command(BuildLiteralGitCommandInDirectory(workspace, "commit -m " + uam::shell::EscapeArg(message) + " -- " + quoted_files), &committed, &error))
-				{
-					if (!RestoreGitIndex(index_snapshot)) error += " The previous Git staging area could not be restored.";
-					return false;
-				}
+					return SettleUnconfirmedGitCommit(git, *previous_head, message, [&] { return RestoreGitIndex(index_snapshot); }, [] {}, committed, error);
 				return true;
 			}
 
@@ -2229,6 +2318,13 @@ namespace uam
 				std::string root;
 				if (RemoteOutput(context, cwd, {"git", "rev-parse", "--show-toplevel"}, &root))
 					cwd = std::move(root);
+				const VcsCommandRunner git = [&](std::vector<std::string> args, const int timeout_ms)
+				{
+					args.insert(args.begin(), "git");
+					return context.Run(cwd, args, {}, {}, timeout_ms);
+				};
+				const std::optional<std::string> previous_head = GitHeadCommit(git);
+				if (!previous_head) { error = std::string(kGitHeadUnreadable); return false; }
 				std::string index_path;
 				if (!RemoteOutput(context, cwd,
 				                  {"git", "rev-parse", "--path-format=absolute", "--git-path", "index"},
@@ -2264,8 +2360,7 @@ namespace uam
 				if (!CommandSucceeded(committed))
 				{
 					error = CommandOutputAndError(committed);
-					if (!restore_index()) error += " The previous Git staging area could not be restored.";
-					return false;
+					return SettleUnconfirmedGitCommit(git, *previous_head, message, restore_index, [&] { if (had_index) (void)context.RemoveFile(backup_path); }, committed, error);
 				}
 				if (had_index) (void)context.RemoveFile(backup_path);
 				return true;

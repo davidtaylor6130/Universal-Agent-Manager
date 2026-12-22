@@ -298,6 +298,9 @@ namespace uam
 	/// operation, or a chat isolated in a snapshot of it is porting back. `action` completes "stop it before …".</summary>
 	std::string VcsFenceWorkingCopySharers(const AppState& app, const ChatSession& chat, const std::filesystem::path& workspace, std::string_view action, std::vector<std::string>& fenced);
 
+	/// <summary>How long a command on an SSH host is looked for again after its connection drops.</summary>
+	void SetRemoteVcsReconnectWindowForTests(std::chrono::milliseconds window);
+
 	class VcsCommitService
 	{
 	  public:

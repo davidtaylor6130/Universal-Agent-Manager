@@ -240,6 +240,11 @@ namespace uam::remote
 		    SteadyNanoseconds() + std::chrono::duration_cast<std::chrono::nanoseconds>(wait_budget).count());
 	}
 
+	bool RunnerShutdownStarted()
+	{
+		return ShuttingDown();
+	}
+
 	void ResetRunnerShutdownForTesting()
 	{
 		g_shutdownDeadline.store(0);

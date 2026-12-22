@@ -104,6 +104,41 @@ namespace
 			service.CloseStdioProcessHandles(process);
 		}
 	};
+
+	/// Gives up on a dropped connection after `window` instead of the minute the app allows.
+	struct ScopedReconnectWindow
+	{
+		explicit ScopedReconnectWindow(std::chrono::milliseconds window) { uam::SetRemoteVcsReconnectWindowForTests(window); }
+		~ScopedReconnectWindow() { uam::SetRemoteVcsReconnectWindowForTests(std::chrono::seconds(60)); }
+	};
+
+	/// Shell command that drops only the host's connection; its helper and every command it runs stay up.
+	std::string DropConnection(const RemoteVcsHost& host)
+	{
+		return "pkill -9 -f " + ShellQuoteForTest("bridge --socket " + host.socket.string());
+	}
+
+	void WriteGitWrapper(const fs::path& directory, const std::string& cases)
+	{
+		static const std::string real = ResolvedTool("git"); // Before any wrapper is on PATH.
+		UAM_ASSERT(uam::io::WriteTextFile(directory / "git", "#!/bin/sh\nreal=\"" + real + "\"\ncase \" $* \" in " + cases + " esac\nexec \"$real\" \"$@\"\n"));
+		fs::permissions(directory / "git", fs::perms::owner_all);
+	}
+
+	/// A repository with one commit and `tracked.txt` changed since.
+	fs::path MakeChangedRepository(const RemoteVcsHost& host, const std::string& name)
+	{
+		const fs::path repository = host.temp.root / name;
+		fs::create_directories(repository);
+		UAM_ASSERT(RunTestCommand("git init " + ShellQuoteForTest(repository.string())));
+		UAM_ASSERT(RunGitForTest(repository, "config user.email uam@example.test"));
+		UAM_ASSERT(RunGitForTest(repository, "config user.name UAM"));
+		UAM_ASSERT(uam::io::WriteTextFile(repository / "tracked.txt", "v1\n"));
+		UAM_ASSERT(RunGitForTest(repository, "add tracked.txt"));
+		UAM_ASSERT(RunGitForTest(repository, "commit -m baseline"));
+		UAM_ASSERT(uam::io::WriteTextFile(repository / "tracked.txt", "v2\n"));
+		return repository;
+	}
 #endif
 }
 
@@ -738,6 +773,7 @@ UAM_TEST(RemoteVcsStatusReportsALostConnectionInsteadOfNoRepository)
 	UAM_ASSERT(uam::io::WriteTextFile(repository / "new.txt", "new\n"));
 	host.chat.workspace_directory = repository.string();
 
+	const ScopedReconnectWindow no_reconnect(std::chrono::milliseconds(0));
 	const uam::VcsCommitStatus status = uam::VcsCommitService().Status(host.app, host.chat, uam::VcsType::Git, true, "chat");
 	UAM_ASSERT(!status.available);
 	UAM_ASSERT(status.warning.empty());
@@ -764,11 +800,82 @@ UAM_TEST(RemoteVcsStatusDoesNotFallBackToSvnWhenTheGitProbeLosesItsConnection)
 	UAM_ASSERT(uam::io::WriteTextFile(checkout / "new.txt", "new\n"));
 	host.chat.workspace_directory = checkout.string();
 
+	const ScopedReconnectWindow no_reconnect(std::chrono::milliseconds(0));
 	const uam::VcsCommitStatus status = uam::VcsCommitService().Status(host.app, host.chat, uam::VcsType::Git, true, "chat");
 	UAM_ASSERT(!status.available);
 	UAM_ASSERT(status.vcs_types.empty());
 	UAM_ASSERT(status.changed_files.empty());
 	UAM_ASSERT_EQ(status.error, std::string("Lost the connection to the remote host while reading the repository."));
+}
+
+UAM_TEST(RemoteGitCommitAndDiffSurviveADroppedConnection)
+{
+	if (!GitAvailableForTests()) return;
+	TempDir tools("uam-vcs-brief-drop");
+	RemoteVcsHost host(tools.root);
+	const fs::path repository = MakeChangedRepository(host, "d\xC3\xA9p\xC3\xB4t");
+	std::string changed;
+	for (int line = 0; line < 200; ++line) changed += "changed line " + std::to_string(line) + "\n";
+	UAM_ASSERT(uam::io::WriteTextFile(repository / "tracked.txt", changed));
+	host.chat.workspace_directory = repository.string();
+	UAM_ASSERT(RunTestCommand("git -C " + ShellQuoteForTest(repository.string()) + " diff HEAD -- tracked.txt > " + ShellQuoteForTest((host.temp.root / "expected.diff").string())));
+	// Half of the diff is written before the drop and half after it, and the commit starts only once the connection is gone.
+	const std::string half = ShellQuoteForTest((host.temp.root / "half").string());
+	WriteGitWrapper(tools.root,
+	    "*\" diff HEAD -- tracked.txt \"*) \"$real\" \"$@\" > " + half + "; head -c 900 " + half + "; sleep 0.3; " + DropConnection(host) + "; tail -c +901 " + half + "; echo note >&2; exit 0;; "
+	    "*\" commit -m \"*) " + DropConnection(host) + "; sleep 0.5;;");
+
+	const uam::VcsCommitService vcs;
+	std::string error;
+	const std::string diff = vcs.Diff(host.app, host.chat, "tracked.txt", uam::VcsType::Git, &error);
+	UAM_ASSERT_EQ(error, std::string());
+	UAM_ASSERT_EQ(diff, uam::strings::Trim(ReadFile(host.temp.root / "expected.diff")));
+
+	const uam::VcsCommitResult committed = vcs.Commit(host.app, host.chat, uam::VcsType::Git, "after the drop", {"tracked.txt"});
+	if (!committed.ok) throw TestFailure(committed.error);
+	UAM_ASSERT(RunGitForTest(repository, "log -1 --format=%s | grep -qx 'after the drop'"));
+	UAM_ASSERT(RunGitForTest(repository, "rev-list --count HEAD | grep -qx 2"));
+	UAM_ASSERT(RunGitForTest(repository, "diff --cached --quiet"));
+	UAM_ASSERT(committed.status.changed_files.empty());
+}
+
+UAM_TEST(RemoteGitCommitWhoseAnswerIsLostKeepsTheNewStagingArea)
+{
+	if (!GitAvailableForTests()) return;
+	TempDir tools("uam-vcs-lost-answer");
+	RemoteVcsHost host(tools.root);
+	const fs::path repository = MakeChangedRepository(host, "repository");
+	host.chat.workspace_directory = repository.string();
+	const std::string commit = "*\" commit -m \"*) ";
+	const std::string drop = "sleep 0.3; " + DropConnection(host) + "; sleep 2; exit 0;;";
+	const ScopedReconnectWindow no_reconnect(std::chrono::milliseconds(0));
+
+	// The commit is created, then the connection goes: restoring the old staging area would stage its reverse.
+	WriteGitWrapper(tools.root, commit + "\"$real\" \"$@\"; " + drop);
+	const uam::VcsCommitService vcs;
+	const uam::VcsCommitResult landed = vcs.Commit(host.app, host.chat, uam::VcsType::Git, "answer lost", {"tracked.txt"});
+	if (!landed.ok) throw TestFailure(landed.error);
+	UAM_ASSERT(RunGitForTest(repository, "log -1 --format=%s | grep -qx 'answer lost'"));
+	UAM_ASSERT(RunGitForTest(repository, "diff --cached --quiet"));
+	UAM_ASSERT(RunGitForTest(repository, "status --porcelain | wc -l | grep -qx ' *0'"));
+
+	// Nothing was committed before the drop: the staging area goes back to what it was and the failure is reported.
+	UAM_ASSERT(uam::io::WriteTextFile(repository / "tracked.txt", "v3\n"));
+	WriteGitWrapper(tools.root, commit + drop);
+	const uam::VcsCommitResult lost = vcs.Commit(host.app, host.chat, uam::VcsType::Git, "never created", {"tracked.txt"});
+	UAM_ASSERT(!lost.ok);
+	UAM_ASSERT(lost.error.find("result is unknown") != std::string::npos);
+	UAM_ASSERT(RunGitForTest(repository, "log -1 --format=%s | grep -qx 'answer lost'"));
+	UAM_ASSERT(RunGitForTest(repository, "diff --cached --quiet"));
+	UAM_ASSERT_EQ(ReadFile(repository / "tracked.txt"), std::string("v3\n"));
+	for (const fs::directory_entry& entry : fs::directory_iterator(repository / ".git"))
+		UAM_ASSERT(entry.path().filename().string().find("uam-backup") == std::string::npos);
+
+	// Someone else's commit during the drop is not taken for this one.
+	WriteGitWrapper(tools.root, commit + "\"$real\" commit -q --allow-empty -m theirs; " + drop);
+	const uam::VcsCommitResult other = vcs.Commit(host.app, host.chat, uam::VcsType::Git, "ours", {"tracked.txt"});
+	UAM_ASSERT(!other.ok);
+	UAM_ASSERT(other.error.find("The branch moved to a new commit in the meantime") != std::string::npos);
 }
 
 UAM_TEST(RemoteVcsStatusStillReportsAPlainFolderAsHavingNoRepository)
