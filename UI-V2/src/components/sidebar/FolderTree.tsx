@@ -301,11 +301,19 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
 
   useEffect(() => {
     if (addingFolder || addingCollection) {
-      const reveal = () => addControlsRef.current?.scrollIntoView?.({ block: 'nearest' })
+      const controls = addControlsRef.current
+      const reveal = () => controls?.scrollIntoView?.({ block: 'nearest' })
       reveal()
-      // Focusing the first field and laying out the rows above can move the list again, which left the buttons out of view.
-      const frame = requestAnimationFrame(() => requestAnimationFrame(reveal))
-      return () => cancelAnimationFrame(frame)
+      // Sub-agent rows load once they come near the view, so this scroll can make the list grow and push the buttons
+      // out again. Follow the list while it settles, and leave it alone as soon as the person scrolls.
+      const list = controls?.parentElement
+      if (!list || typeof ResizeObserver === 'undefined') return
+      const observer = new ResizeObserver(reveal)
+      const stop = () => observer.disconnect()
+      observer.observe(list)
+      window.addEventListener('wheel', stop, { once: true, passive: true })
+      const timer = window.setTimeout(stop, 1000)
+      return () => { stop(); window.clearTimeout(timer); window.removeEventListener('wheel', stop) }
     }
   }, [addingCollection, addingFolder])
 

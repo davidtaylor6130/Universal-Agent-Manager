@@ -2912,6 +2912,9 @@ describe('FolderTree', () => {
     const scrollIntoView = vi.fn()
     const previousScrollIntoView = HTMLElement.prototype.scrollIntoView
     HTMLElement.prototype.scrollIntoView = scrollIntoView
+    let listGrew = () => {}
+    const disconnect = vi.fn()
+    vi.stubGlobal('ResizeObserver', class { constructor(callback: () => void) { listGrew = callback } observe() {} unobserve() {} disconnect() { disconnect() } })
     const host = document.createElement('div')
     document.body.appendChild(host)
     const root = createRoot(host)
@@ -2924,10 +2927,18 @@ describe('FolderTree', () => {
     act(() => newFolder?.click())
 
     expect(scrollIntoView).toHaveBeenCalledWith({ block: 'nearest' })
+    // Rows above load after the scroll: the form is brought back into view until the person scrolls.
+    scrollIntoView.mockClear()
+    listGrew()
+    expect(scrollIntoView).toHaveBeenCalledWith({ block: 'nearest' })
+    disconnect.mockClear()
+    window.dispatchEvent(new Event('wheel'))
+    expect(disconnect).toHaveBeenCalled()
 
     act(() => root.unmount())
     host.remove()
     HTMLElement.prototype.scrollIntoView = previousScrollIntoView
+    vi.unstubAllGlobals()
   })
 
   it('uses the shared Cancel and Create buttons and clears cancelled workspace fields', async () => {
