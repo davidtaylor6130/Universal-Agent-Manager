@@ -398,16 +398,19 @@ void UamQueryHandler::HandleReleaseChatMessages(CefRefPtr<CefBrowser>, const nlo
 	if (!generation) { cb->Success("{}"); return; }
 	const auto data_root = m_app.data_root;
 	auto persisted = std::make_shared<std::optional<ChatSession>>();
+	const std::shared_ptr<const uam::SavedTranscript> saved = ChatRepository::CurrentSavedTranscriptRows(data_root, id);
 	uam::query_handler_async::RunAsyncCefQuery(m_asyncLifetime, cb,
-	    [data_root, id, persisted]()
+	    [data_root, id, persisted, saved]()
 	    {
-		    *persisted = ChatRepository::LoadLocalChat(data_root, id, true, nullptr, false);
+		    if (!saved) *persisted = ChatRepository::LoadLocalChat(data_root, id, true, nullptr, false);
 		    return uam::query_handler_async::AsyncSuccess(nlohmann::json::object());
 	    },
-	    [this, id, generation, persisted, data_root](uam::query_handler_async::AsyncCefResult&)
+	    [this, id, generation, persisted, saved, data_root](uam::query_handler_async::AsyncCefResult&)
 	    {
 		    const auto released = std::make_shared<std::vector<Message>>();
-		    if (m_app.data_root == data_root && persisted->has_value())
+		    if (m_app.data_root == data_root && saved)
+			    m_transcriptRetention.CompleteRelease(m_app, id, *generation, *saved, released.get());
+		    else if (m_app.data_root == data_root && persisted->has_value())
 			    m_transcriptRetention.CompleteRelease(m_app, id, *generation, **persisted, released.get());
 		    // Dispose both large vectors on the managed worker, including rejected releases.
 		    uam::query_handler_async::RunAsyncCefQuery(m_asyncLifetime, nullptr, [released, persisted]()

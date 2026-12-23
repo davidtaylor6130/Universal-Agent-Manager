@@ -57,6 +57,47 @@ namespace
 	}
 }
 
+UAM_TEST(ReleasingALargeTranscriptDoesNotReadItAgain)
+{
+	TempDir temp("uam-transcript-release-large");
+	uam::AppState app;
+	app.data_root = temp.root;
+	app.chats.push_back(LargeRetentionChat());
+	const ChatSession original = app.chats.front();
+	UAM_ASSERT(ChatRepository::SaveChat(app.data_root, original));
+	uam::TranscriptRetentionService retention;
+	retention.SetVisibleChatIds({});
+	const auto release = [&](const std::shared_ptr<const uam::SavedTranscript>& saved, std::vector<Message>* released = nullptr)
+	{
+		const auto generation = retention.BeginRelease(app, original.id);
+		return saved && generation && retention.CompleteRelease(app, original.id, *generation, *saved, released);
+	};
+	const std::uint64_t read = ChatRepository::TranscriptBytesReadForTests();
+	const auto saved = ChatRepository::CurrentSavedTranscriptRows(app.data_root, original.id);
+	// Anything the file does not hold keeps the transcript in memory.
+	app.chats.front().messages[3].content += " unsaved";
+	UAM_ASSERT(!release(saved));
+	app.chats.front().messages = original.messages;
+	app.chats.front().messages.push_back(Message{MessageRole::User, "unsaved"});
+	UAM_ASSERT(!release(saved));
+	app.chats.front().messages = original.messages;
+	std::vector<Message> released;
+	UAM_ASSERT(release(saved, &released));
+	UAM_ASSERT_EQ(ChatRepository::TranscriptBytesReadForTests(), read);
+	UAM_ASSERT_EQ(released, original.messages.items());
+	UAM_ASSERT(app.chats.front().messages.empty() && !app.chats.front().messages_loaded);
+	UAM_ASSERT_EQ(app.chats.front().persisted_message_count, original.messages.size());
+	// The released chat opens again by page and in full.
+	UAM_ASSERT(ChatRepository::ReadMessagePage(app.data_root, app.chats.front(), 20));
+	UAM_ASSERT(ChatRepository::HydrateChatMessages(app.data_root, app.chats.front()));
+	UAM_ASSERT_EQ(app.chats.front().messages, original.messages);
+	// A file changed since then is not what those rows describe.
+	const fs::path primary = AppPaths::UamChatFilePath(app.data_root, original.id);
+	UAM_ASSERT(uam::io::WriteTextFile(primary, ReadFile(primary) + "\n"));
+	UAM_ASSERT(!release(saved));
+	UAM_ASSERT(app.chats.front().messages_loaded);
+}
+
 UAM_TEST(TailCacheOfAStagedSaveNeedsOnlyTheChangedMessages)
 {
 	TempDir temp("uam-tail-cache-staged");

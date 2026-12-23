@@ -5,6 +5,7 @@
 #include "app/uam_control_service.h"
 #include "common/chat/chat_repository.h"
 #include "common/chat/native_chat_identity.h"
+#include "common/chat/saved_transcript.h"
 #include "common/config/execution_host_config.h"
 #include "common/runtime/acp/acp_session_state_helpers.h"
 #include "common/runtime/terminal/terminal_chat_sync.h"
@@ -497,6 +498,18 @@ namespace uam
 		return ChatRepository::CanAdoptHydratedMessages(current, loaded, expected_count, expected_digest);
 	}
 
+	namespace
+	{
+		void ReleaseMessages(ChatSession& chat, const std::string& persisted_messages_digest, std::vector<Message>* released)
+		{
+			chat.persisted_message_count = chat.messages.size();
+			chat.persisted_messages_digest = persisted_messages_digest;
+			if (released) released->swap(chat.messages);
+			else std::vector<Message>().swap(chat.messages);
+			chat.messages_loaded = false;
+		}
+	}
+
 	void TranscriptRetentionService::SetVisibleChatIds(const std::vector<std::string>& chat_ids)
 	{
 		m_visibilityKnown = true;
@@ -555,11 +568,19 @@ namespace uam
 		ChatSession* chat = ChatDomainService().FindChatById(app, chat_id);
 		if (current == m_generations.end() || current->second != generation || !chat || !CanRelease(app, *chat) ||
 		    persisted.id != chat_id || !persisted.messages_loaded || persisted.messages != chat->messages) return false;
-		chat->persisted_message_count = persisted.messages.size();
-		chat->persisted_messages_digest = persisted.persisted_messages_digest;
-		if (released) released->swap(chat->messages);
-		else std::vector<Message>().swap(chat->messages);
-		chat->messages_loaded = false;
+		ReleaseMessages(*chat, persisted.persisted_messages_digest, released);
+		return true;
+	}
+
+	bool TranscriptRetentionService::CompleteRelease(AppState& app, const std::string& chat_id, std::uint64_t generation, const SavedTranscript& saved, std::vector<Message>* released)
+	{
+		const auto current = m_generations.find(chat_id);
+		ChatSession* chat = ChatDomainService().FindChatById(app, chat_id);
+		if (current == m_generations.end() || current->second != generation || !chat || !CanRelease(app, *chat) || saved.persisted_messages_digest.empty() ||
+		    ChatRepository::ChatStorageRevision(app.data_root, chat_id) != std::optional<std::string>(saved.revision) ||
+		    !std::equal(saved.rows.begin(), saved.rows.end(), std::as_const(chat->messages).begin(), std::as_const(chat->messages).end(),
+		        [](const SavedTranscriptRow& row, const Message& message) { return row.reads_back && row.fingerprint == FingerprintMessage(message); })) return false;
+		ReleaseMessages(*chat, saved.persisted_messages_digest, released);
 		return true;
 	}
 }

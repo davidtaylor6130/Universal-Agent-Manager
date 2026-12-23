@@ -138,6 +138,8 @@ namespace uam
 		void Invalidate(const std::string& chat_id);
 		std::optional<std::uint64_t> BeginRelease(const AppState& app, const std::string& chat_id);
 		bool CompleteRelease(AppState& app, const std::string& chat_id, std::uint64_t generation, const ChatSession& persisted, std::vector<Message>* released = nullptr);
+		/// <summary>The same against what this process knows the saved file to hold, so releasing a large transcript does not first load it a second time.</summary>
+		bool CompleteRelease(AppState& app, const std::string& chat_id, std::uint64_t generation, const SavedTranscript& saved, std::vector<Message>* released = nullptr);
 
 	private:
 		bool CanRelease(const AppState& app, const ChatSession& chat) const;
