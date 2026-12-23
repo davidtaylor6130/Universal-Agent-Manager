@@ -33,6 +33,7 @@ describe('LeftoverShellActionPrompt', () => {
   it('asks about each unfinished action in turn and starts none unanswered', async () => {
     const view = await mount(actions)
     expect(view.dialog()?.textContent).toContain('“Bug Fix” was chosen for /work/Café app and 1 more')
+    expect(view.dialog()?.querySelector('[role="alert"]')).toBeNull()
     expect(bridge.send).toHaveBeenCalledTimes(1)
     await act(async () => button('Run').click())
     expect(bridge.send).toHaveBeenLastCalledWith({ action: 'resolveLeftoverShellAction', payload: { id: '1.json', run: true } })
