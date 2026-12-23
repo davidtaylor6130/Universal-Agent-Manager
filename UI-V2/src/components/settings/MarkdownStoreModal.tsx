@@ -8,7 +8,7 @@ import { ProviderLogo } from '../shared/ProviderLogo'
 import { SelectionGrid } from '../shared/SelectionGrid'
 import { reportAppFailure, reportAppNotice } from '../../utils/appFailure'
 import { fromViewportMenu } from '../../utils/modalFocus'
-import { SaveButton, SettingRow, SettingsField, SettingsLoading } from './SettingsPrimitives'
+import { SaveButton, SettingRow, SettingsField, SettingsLoadingRows } from './SettingsPrimitives'
 import { normalizeCliProviderIdAlias, providerMetadataForId, SUPPORTED_TEXT_WORKER_PROVIDER_IDS } from '../../utils/providerMetadata'
 import type { MarkdownStoreConflictAction, MarkdownStoreDraft, MarkdownStoreEntry, MarkdownStoreImportCandidate } from '../../types/markdownStore'
 import { ArrowLeft, ChevronRight, Download, ExternalLink, FileInput, FileText, Folder, FolderInput, FolderOpen, Paperclip, Pencil, Pin, Plus, RefreshCw, Search, X } from 'lucide-react'
@@ -445,10 +445,10 @@ export const MarkdownStoreModal = forwardRef<MarkdownStoreHandle, { embedded?: b
           { label: 'Import from provider', hint: 'Copy skills from a CLI provider', icon: <Download size={14} />, action: () => { ++importPreviewRequestRef.current; setPreviewing(false); resetError(); setAddView('provider') } },
           { label: 'Import file', hint: 'Add one skill file from disk', icon: <FileInput size={14} />, action: () => void chooseImport('file') },
           { label: 'Import folder', hint: 'Add every skill in a folder', icon: <FolderInput size={14} />, action: () => void chooseImport('folder') },
-        ].map((choice) => <RowButton key={choice.label} className="uam-skill-choice" aria-label={choice.label} disabled={previewing} onClick={choice.action}>
-          <span className="uam-skill-choice__icon" aria-hidden>{choice.icon}</span>
-          <span className="uam-skill-choice__label">{choice.label}</span>
-          <span className="uam-skill-choice__hint">{choice.hint}</span>
+        ].map((choice) => <RowButton key={choice.label} className="uam-step-choice" aria-label={choice.label} disabled={previewing} onClick={choice.action}>
+          <span className="uam-step-choice__icon" aria-hidden>{choice.icon}</span>
+          <span className="uam-step-choice__label">{choice.label}</span>
+          <span className="uam-step-choice__hint">{choice.hint}</span>
           <ChevronRight size={14} aria-hidden />
         </RowButton>)}
         </ProgressFill>
@@ -458,6 +458,8 @@ export const MarkdownStoreModal = forwardRef<MarkdownStoreHandle, { embedded?: b
       </>}</div></div></Swap>
   </div>
 
+  const reload = async () => { setRefreshing(true); await runAction(refresh, 'Could not refresh Skills.'); setRefreshing(false) }
+  const readingFirstTime = loading || (refreshing && entries.length === 0)
   const listView = <>
     <div className="uam-store-toolbar">
       <label className="uam-field uam-store-field flex min-w-0 flex-1 items-center gap-2 px-2.5">
@@ -467,12 +469,12 @@ export const MarkdownStoreModal = forwardRef<MarkdownStoreHandle, { embedded?: b
       <div className="shrink-0" style={{ width: 'max-content' }}>
         <MenuSelect label="Filter skills" value={filter} onChange={setFilter} options={filterOptions} />
       </div>
-      <IconButton icon={<RefreshCw size={15} />} label="Refresh skills" disabled={loading || refreshing} onClick={async () => { setRefreshing(true); await runAction(refresh, 'Could not refresh Skills.'); setRefreshing(false) }} />
+      <IconButton icon={<RefreshCw size={15} />} label="Refresh skills" disabled={loading || refreshing} onClick={() => void reload()} />
       <Button ref={addTriggerRef} variant="primary" size="sm" leadingIcon={<Plus size={14} aria-hidden />} disabled={!markdownStoreDirectory} onClick={openAddChoices}>New skill</Button>
     </div>
-    <Swap swapKey={loading ? 'loading' : listed.length === 0 ? 'empty' : 'list'} className="flex min-h-0 flex-1 flex-col">{loading ? <SettingsLoading label="Loading skills" rows={5} /> : listed.length === 0 ? (search.trim() || filter !== 'all' || folderKey
+    <Swap swapKey={readingFirstTime ? 'loading' : listed.length === 0 ? 'empty' : 'list'} className="flex min-h-0 flex-1 flex-col">{readingFirstTime ? <div className="p-4"><SettingsLoadingRows label="Loading skills" rows={5} /></div> : listed.length === 0 ? (search.trim() || filter !== 'all' || folderKey
       ? <StoreEmpty>No skills match this view.</StoreEmpty>
-      : visibleError ? <div className="flex-1" />
+      : visibleError ? <div className="p-4"><Notice tone="error" dismissible={false} actions={<Button size="sm" disabled={refreshing} onClick={() => void reload()}>Retry</Button>}>{visibleError}</Notice></div>
       : <StoreEmpty action={<Button variant="primary" size="sm" leadingIcon={<Plus size={14} aria-hidden />} disabled={!markdownStoreDirectory} onClick={openAddChoices}>New skill</Button>}>No skills yet.</StoreEmpty>)
       : <SkillRows entries={listed} onOpen={setOpenPath} onPin={(entry) => void runAction(() => setFavorite(entry, !entry.favorite), 'Could not update the pinned skill.')} />}</Swap>
   </>

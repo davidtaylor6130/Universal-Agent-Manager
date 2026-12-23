@@ -1312,8 +1312,8 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
               role="menu"
               aria-label="Unsorted actions"
               align="end"
-              className="rounded-md py-1 animate-fade-in"
-              style={{ minWidth: 220, background: 'var(--surface-up)', border: '1px solid var(--border-bright)', boxShadow: 'var(--elev-2)' }}
+              
+              style={{ minWidth: 220 }}
             >
               
               <MenuItem
@@ -1810,7 +1810,7 @@ function FolderCollection({ collection, folderCount, hiddenPaneColors, selected,
       </div>
       </Tooltip>
       {menuOpen && (
-        <ViewportMenu ref={menuRef} {...(menuPoint ? { point: menuPoint } : { anchorRef: menuTriggerRef, align: 'end' as const })} role="menu" aria-label={`${collection.name} actions`} onRequestClose={() => { setMenuOpen(false); setMenuPoint(null) }} onClick={(e) => e.stopPropagation()} className="fixed z-50 rounded-md py-1 animate-fade-in" style={{ minWidth: 168, background: 'var(--surface-up)', border: '1px solid var(--border-bright)', boxShadow: 'var(--elev-2)' }}>
+        <ViewportMenu ref={menuRef} {...(menuPoint ? { point: menuPoint } : { anchorRef: menuTriggerRef, align: 'end' as const })} role="menu" aria-label={`${collection.name} actions`} onRequestClose={() => { setMenuOpen(false); setMenuPoint(null) }} onClick={(e) => e.stopPropagation()}  style={{ minWidth: 168 }}>
           {selectionTargets ? <>
             <SingleOnlyMenuItem noun="collection" icon={<Pencil size={14} aria-hidden />} label="Rename" />
             <FolderMenuItem icon={<Library size={14} aria-hidden />} label={`Change icon for ${selectionTargets.length} collections`} onClick={() => { setMenuOpen(false); iconPicker.open('collection', selectionTargets, `${selectionTargets.length} collections`) }} />
@@ -2277,13 +2277,9 @@ const FolderRow = memo(function FolderRow({
           role="menu"
           aria-label={`${folder.name} actions`}
           onRequestClose={() => setMenuPos(null)}
-          className="fixed z-50 rounded-md py-1 animate-fade-in"
           style={{
             minWidth: 168,
-            maxWidth: 280,
-            background: 'var(--surface-up)',
-            border: '1px solid var(--border-bright)',
-            boxShadow: 'var(--elev-2)',
+            maxWidth: 280
           }}
           onClick={(e) => e.stopPropagation()}
         >

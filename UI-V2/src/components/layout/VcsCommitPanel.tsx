@@ -198,8 +198,7 @@ function ConflictActions({ file, kind, disabledReason, onChoose }: { file: VcsCh
         data-state={presence.closing ? 'closed' : 'open'}
         onRequestClose={() => setOpen(false)}
         // The same raised surface as the other menus, so its items never draw over the rows below.
-        className="rounded-md p-1"
-        style={{ minWidth: 240, background: 'var(--surface)', border: '1px solid var(--border-bright)', boxShadow: 'var(--elev-3)' }}
+        style={{ minWidth: 240 }}
       >
         {choices.map((choice) => (
           <MenuItem
@@ -302,8 +301,7 @@ function OpenInActions({ chatId, vcsType, onError }: { chatId: string; vcsType: 
         aria-busy={actions === null || undefined}
         data-state={presence.closing ? 'closed' : 'open'}
         onRequestClose={() => setOpen(false)}
-        className="rounded-md p-1"
-        style={{ minWidth: Math.min(220, maxWidth), maxWidth, background: 'var(--surface)', border: '1px solid var(--border-bright)', boxShadow: 'var(--elev-3)' }}
+        style={{ minWidth: Math.min(220, maxWidth), maxWidth }}
       >
         {actions === null
           ? <MenuItem icon={<LoaderCircle size={14} aria-hidden className="animate-spin motion-reduce:animate-none" />} label="Reading the repository…" disabled />
@@ -939,9 +937,9 @@ export function VcsCommitPanel() {
         ) : <p className="px-3 py-3 text-xs">Select a chat to review recorded edits.</p>
       ) : <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
         <div className="shrink-0 px-3 pt-3">
-          {(status.warning || status.error || notice) && (
+          {((!loading && status.warning) || status.error || notice) && (
             /* .uam-rv-alert resets margins, so the gap to the branch row is set here. */
-            <div role="status" className="uam-rv-alert flex items-start gap-2" style={{ marginBottom: 'var(--sp-3)', background: `var(--${shownTone}-dim)`, border: '1px solid var(--border)', color: 'var(--text)' }}>
+            <div role="status" className="uam-rv-alert flex items-start gap-2" style={{ marginBottom: 'var(--sp-3)', background: `var(--${shownTone}-dim)`, border: `1px solid color-mix(in srgb, var(--${shownTone}) 42%, var(--border))`, color: 'var(--text)' }}>
               {shownTone === 'success'
                 ? <CheckCircle2 size={14} aria-hidden className="mt-0.5 shrink-0" style={{ color: 'var(--success)' }} />
                 : shownTone === 'info' ? <Info size={14} aria-hidden className="mt-0.5 shrink-0" style={{ color: 'var(--info)' }} />
@@ -1029,7 +1027,7 @@ export function VcsCommitPanel() {
         {/* Sized to its rows (scrolling once full) so the form stays attached directly below; the bottom padding keeps the last row's focus ring inside this clip. */}
         <div className="mx-3 min-h-16 flex-initial overflow-y-auto pb-1" data-has-conflicts={unmergedCount > 0 ? '' : undefined}>
           {status.changedFiles.length === 0 ? (
-            <div className="px-3 py-6 text-center text-xs" style={{ color: 'var(--text-3)' }}>No changed files.</div>
+            <div className="px-3 py-6 text-center text-xs" style={{ color: 'var(--text-3)' }}>{loading ? 'Loading changes…' : 'No changed files.'}</div>
           ) : status.changedFiles.map((file) => {
             const selected = selectedFileSet.has(file.path)
             const conflict = rowConflict(status.activeVcsType, file.status)

@@ -269,7 +269,10 @@
 }
 
 /* Update rows: the row is the progress track (ProgressFill). Failed and succeeded rows tint the whole row. */
-.uam-update-row { background: var(--surface-up); border: 1px solid var(--border); }
+/* Plain rows, like the Notifications panel beside it. */
+.uam-update-row { background: transparent; border: 1px solid transparent; }
+.uam-update-row:hover,
+.uam-update-row:focus-within { background: var(--surface-up); }
 .uam-update-row--error { background: var(--error-dim); }
 .uam-update-row--success.uam-progress-fill::before { background: var(--success-dim); }
 

@@ -68,6 +68,30 @@ describe('one common style', () => {
     }
   })
 
+  it('gives every menu, picker and popover the surface of the shared menu', () => {
+    const menu = readFileSync('src/components/ui/viewport-menu.css', 'utf8')
+    expect(menu).toMatch(/\n\.uam-viewport-menu \{\s*border: 1px solid var\(--border-bright\);\s*border-radius: var\(--r-md\);\s*background: var\(--surface\);\s*color: var\(--text\);\s*box-shadow: var\(--elev-3\);\s*\}/)
+    for (const [file, text] of read(/\.tsx$/)) {
+      for (const [, props] of text.matchAll(/<ViewportMenu\b(.*?[^=]>)/gs)) {
+        expect(props, file).not.toMatch(/\b(?:background|boxShadow|borderRadius|border): |\b(?:rounded|shadow)-/)
+      }
+    }
+  })
+
+  it('keeps a segmented choice as wide as its options', () => {
+    expect(value('.uam-seg', 'width')).toBe('fit-content')
+    expect(value('.uam-tabs', 'width')).toBe('fit-content')
+  })
+
+  it('keeps form fields inside the sidebar form card', () => {
+    expect(styles).toContain('.uam-inline-form,\n.uam-inline-form > label { grid-template-columns: minmax(0, 1fr); }')
+  })
+
+  it('gives the tabs on top of the composer one height and a background the transcript cannot show through', () => {
+    for (const name of ['.uam-composer-side-controls', '.uam-composer-workspace-tab', '.uam-composer-goal-tab']) expect(value(name, 'height'), name).toBe('30px')
+    expect(value('.uam-composer-side-controls', 'background')).toMatch(/, var\(--surface\)\)$/)
+  })
+
   it('gives text fields and select triggers one height, edge and radius', () => {
     for (const property of ['height', 'padding', 'border', 'border-radius', 'font-size', 'background']) {
       expect(value('.uam-field', property), property).toBeTruthy()

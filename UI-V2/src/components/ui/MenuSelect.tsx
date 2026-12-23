@@ -189,8 +189,7 @@ export function MenuSelect({
           role="listbox"
           aria-label={label}
           onKeyDown={onListKeyDown}
-          className="rounded-md p-1"
-          style={{ minWidth: triggerRef.current?.getBoundingClientRect().width, width: matchTriggerWidth ? triggerRef.current?.getBoundingClientRect().width : undefined, maxHeight: placement.maxHeight, background: 'var(--surface)', border: '1px solid var(--border-bright)', boxShadow: 'var(--elev-3)' }}
+          style={{ minWidth: triggerRef.current?.getBoundingClientRect().width, width: matchTriggerWidth ? triggerRef.current?.getBoundingClientRect().width : undefined, maxHeight: placement.maxHeight }}
         >
           {listHeader && <div role="note" className="sticky -top-1 z-[1] px-2 pb-1.5 pt-1 text-xs" style={{ color: 'var(--text-2)', background: 'var(--surface)', borderBottom: '1px solid var(--border)' }}>{listHeader}</div>}
           {options.map((option, index) => [

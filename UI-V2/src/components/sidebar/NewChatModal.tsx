@@ -567,7 +567,6 @@ export function NewChatModal({ onCreated }: { onCreated?: () => void }) {
           {terminalFallback && <p role="status" className="flex items-center gap-2 text-xs" style={{ color: 'var(--text)' }}><SquareTerminal size={14} aria-hidden />Creates a terminal chat. Structured chat is unavailable.</p>}
 
           <div role="group" aria-label="Model and reasoning" className="space-y-3">
-            <StatusIndicator issues={cachedAcp?.modelRefreshError ? [cachedAcp.modelRefreshError] : cachedAcp?.modelsLoading ? ['Discovering models.'] : []} okLabel="Model options available" />
             {cachedAcp?.modelRefreshError && (
               <Notice
                 key={`${providerId}\n${executionHostId}\n${workspaceKey(selectedWorkspace)}\n${cachedAcp.modelRefreshError}`}

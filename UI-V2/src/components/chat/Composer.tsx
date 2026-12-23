@@ -735,11 +735,7 @@ export function ComposerToolbar({
               className="uam-composer-model-popover"
               style={{
                 width: 360,
-                border: '1px solid var(--border-bright)',
-                borderRadius: 'var(--r-md)',
-                background: 'var(--surface)',
-                boxShadow: 'var(--elev-3)',
-                padding: 0,
+                padding: 0
               }}
             >
               <ModelPickerContent

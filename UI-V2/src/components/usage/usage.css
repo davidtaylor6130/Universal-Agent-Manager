@@ -54,8 +54,8 @@
 .uam-usage-status.is-attention { color: var(--warning); }
 
 /* About these figures: the info control's panel. It grows from the control (ViewportMenu) and lists every note. */
-.uam-usage-info { display: grid; gap: var(--sp-2); width: min(26rem, calc(100vw - 16px)); padding: var(--sp-3) var(--sp-4); border: 1px solid var(--border-bright); border-radius: var(--r-md); background: var(--surface); box-shadow: var(--elev-2); }
-.uam-usage-info h2 { margin: 0; font-weight: 400; }
+.uam-usage-info { display: grid; gap: var(--sp-2); width: min(26rem, calc(100vw - 16px)); padding: var(--sp-3) var(--sp-4); }
+.uam-usage-info h2 { margin: 0; }
 .uam-usage-info ul { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
 .uam-usage-info .uam-usage-reason { display: flex; color: var(--text-2); }
 

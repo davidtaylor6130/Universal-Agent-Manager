@@ -1150,13 +1150,13 @@ describe('SessionItem status icons', () => {
         'RenameF2',
         'Regenerate title',
         'Pin chat',
-        'Icon…',
+        'Change icon',
         '---',
         'Copy',
         'Snooze',
         'Move to collection',
         '---',
-        'Delete…Del',
+        'DeleteDel',
       ])
     } finally { act(() => root.unmount()); host.remove() }
   })

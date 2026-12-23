@@ -3887,11 +3887,11 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
           <div ref={scrollRef} className="uam-chat-transcript relative z-0 h-full overflow-auto" data-copy-surface="chat" onScroll={handleScroll}>
             <div ref={transcriptContentRef} className="uam-chat-content w-full py-4" style={{ paddingBottom: 'calc(var(--composer-dock-h, 0px) + 16px)' }}>
               {chatHistoryError && (
-                <div className="mb-2 flex justify-end px-4">
+                <Notice tone="error" role="status" dismissible={false} title={historyRefreshFailed ? 'Chat history did not refresh.' : 'Chat history did not load.'} actions={
                   <Button size="sm" variant="secondary" loading={chatHistoryRetryingIds.has(session.id)} onClick={() => void retryChatHistory(session.id)}>
                     {historyRefreshFailed ? 'Reload history' : 'Retry'}
                   </Button>
-                </div>
+                } />
               )}
               <InlineSubagentProvider key={session.id} sourceChatId={session.id} onOpenManagedRun={runId => {
                 const parent = useAppStore.getState().sessions.find(candidate => candidate.id === session.id)
@@ -4209,7 +4209,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                   <CopyTextButton text={buildAcpErrorCopyText({ ...acp, lastError: currentAcpError }, currentErrorTitle)} label="Copy error" title="Copy error details" />
                 </>}
               >
-                {currentErrorSource}: {currentAcpError}
+                {currentAcpError}
               </Notice>
             )}
             <ConfirmDialog
@@ -4297,8 +4297,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                       role="menu"
                       aria-label="Workspace actions"
                       onRequestClose={() => setWorkspaceMenuOpen(false)}
-                      className="animate-fade-in"
-                      style={{ width: 240, border: '1px solid var(--border-bright)', borderRadius: 'var(--r-md)', background: 'var(--surface)', boxShadow: 'var(--elev-3)', padding: 6 }}
+                      style={{ width: 240 }}
                     >
                       <div className="truncate px-2 py-1 text-xs" style={{ color: 'var(--text-3)' }} title={workspaceDirectory}>
                         {workspaceDirectory}
@@ -4486,8 +4485,8 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                   anchorRef={composerInputRef}
                   side="top"
                   id={slashListboxId}
-                  className="overflow-hidden rounded-lg animate-fade-in"
-                  style={{ width: composerInputRef.current?.getBoundingClientRect().width ?? 320, border: '1px solid var(--border-bright)', background: 'var(--surface)', boxShadow: 'var(--elev-3)' }}
+                  className="overflow-hidden"
+                  style={{ width: composerInputRef.current?.getBoundingClientRect().width ?? 320, padding: 0 }}
                   role="listbox"
                   aria-label={permissionModeQuery !== undefined ? 'Permission modes' : codexOptionKind === 'reasoning' ? 'Reasoning options' : codexOptionKind === 'speed' ? 'Speed options' : OPENCODE_ENABLED && variantQuery !== undefined ? 'OpenCode variants' : mentionQuery !== undefined ? 'Context references' : 'Slash commands'}
                 >
@@ -4535,7 +4534,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
               const path = group.id.slice('md-group:'.length)
               const anchor = { current: slashGroupButtonRefs.current[path] }
               if (!group.groupEntries || !anchor.current) return null
-              return <ViewportMenu key={group.id} id={`${slashListboxId}-group-${groupIndex}`} anchorRef={anchor} side="right" role="menu" manageFocus={false} aria-label={`${path} skills`} className="animate-fade-in" style={{ width: 280, border: '1px solid var(--border-bright)', borderRadius: 'var(--r-md)', background: 'var(--surface)', boxShadow: 'var(--elev-3)', padding: 6 }}>
+              return <ViewportMenu key={group.id} id={`${slashListboxId}-group-${groupIndex}`} anchorRef={anchor} side="right" role="menu" manageFocus={false} aria-label={`${path} skills`} style={{ width: 280 }}>
                 <div className="px-2 py-1 text-xs" style={{ color: 'var(--text-3)' }}>{path}</div>
                 {group.groupEntries.map((command, index) => {
                   const childPath = command.id.startsWith('md-group:') ? command.id.slice('md-group:'.length) : path

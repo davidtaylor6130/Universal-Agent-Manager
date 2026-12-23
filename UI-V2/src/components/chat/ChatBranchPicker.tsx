@@ -432,8 +432,7 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
             const next = event.relatedTarget as Node | null
             if (next && !event.currentTarget.contains(next) && !triggerRef.current?.contains(next)) setOpen(false)
           }}
-          className="animate-fade-in"
-          style={{ width: 280, maxHeight: menuMaxHeight, border: '1px solid var(--border-bright)', borderRadius: 'var(--r-md)', background: 'var(--surface)', boxShadow: 'var(--elev-3)', padding: 6 }}
+          style={{ width: 280, maxHeight: menuMaxHeight }}
         >
           {loading ? (
             <div className="flex items-center gap-2 px-2 py-2 text-xs" style={{ color: 'var(--text-3)' }} role="status">

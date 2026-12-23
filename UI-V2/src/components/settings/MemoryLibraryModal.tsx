@@ -1,5 +1,5 @@
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { SaveButton, SettingsField, SettingsLoading } from './SettingsPrimitives'
+import { SaveButton, SettingsField, SettingsLoading, SettingsLoadingRows } from './SettingsPrimitives'
 import './stores.css'
 import './settings-shell.css'
 import { ArrowLeft, ExternalLink, FolderOpen, Globe, Plus, RefreshCw, Search, Trash2, X, type LucideIcon } from 'lucide-react'
@@ -411,7 +411,7 @@ export const MemoryLibraryModal = forwardRef<MemoryLibraryHandle, { embedded?: b
     if (!embedded) return null
     return memoryLibraryError
       ? <Notice tone="error" dismissible={false} dismissLabel="Dismiss" title="The memory library did not open"
-          actions={<Button size="sm" onClick={() => void openAllMemoryLibrary()}>Try again</Button>}>{memoryLibraryError}</Notice>
+          actions={<Button size="sm" onClick={() => void openAllMemoryLibrary()}>Retry</Button>}>{memoryLibraryError}</Notice>
       : <SettingsLoading label="Loading memory library" rows={3} />
   }
 
@@ -700,7 +700,7 @@ export const MemoryLibraryModal = forwardRef<MemoryLibraryHandle, { embedded?: b
     if (isAdding) return addForm
     if (viewingEntry) return detailView
     // A refresh keeps the shown list in place; the skeleton is only for a list not read yet.
-    if (memoryLibraryLoading && !hasEntries) return <SettingsLoading label="Loading memory library" rows={4} />
+    if (memoryLibraryLoading && !hasEntries) return <SettingsLoadingRows label="Loading memory library" rows={4} />
     if (!hasEntries) return memoryLibraryError ? null : emptyView
     return listView
   }
@@ -810,17 +810,17 @@ export const MemoryLibraryModal = forwardRef<MemoryLibraryHandle, { embedded?: b
           </aside>
 
           <div className="flex min-h-0 min-w-0 flex-col">
-            <div className="shrink-0 px-4" style={{ height: 'var(--pane-header-h)' }}>
-              <Swap swapKey={toolbarKey} className="h-full">
+            <div className="uam-store-toolbar">
+              <Swap swapKey={toolbarKey} className="h-full min-w-0 flex-1">
                 <div className="flex h-full items-center gap-2">{toolbar}</div>
               </Swap>
             </div>
 
-            <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-4 pb-4">
+            <div className="flex min-h-0 flex-1 flex-col overflow-y-auto p-4">
               {errorPresence.mounted && (
                 <div data-state={errorPresence.closing ? 'closed' : 'open'} className="uam-presence mb-4">
                   <Notice tone="error" dismissLabel="Dismiss memory error" onDismiss={() => useAppStore.setState({ memoryLibraryError: '' })}
-                    actions={<Button size="sm" variant="ghost" disabled={memoryLibraryLoading} onClick={() => void refreshMemoryLibrary()}>Try again</Button>}>
+                    actions={<Button size="sm" disabled={memoryLibraryLoading} onClick={() => void refreshMemoryLibrary()}>Retry</Button>}>
                     {lastError.current}
                   </Notice>
                 </div>

@@ -2149,7 +2149,7 @@ describe('AppShell', () => {
       expect(surface.getBoundingClientRect().bottom).toBe(284)
       expect(surface.getBoundingClientRect().top).toBeGreaterThanOrEqual(96)
       // The stack (and so one long notice) is capped at 30% of the 300px window, less padding.
-      expect(Number.parseFloat(text.style.maxHeight)).toBe(80)
+      expect(Number.parseFloat(text.style.maxHeight)).toBe(54)
       expect(text.style.overflowY).toBe('auto')
       expect(text.tabIndex).toBe(0)
       expect(text.textContent).toBe(message.trim())

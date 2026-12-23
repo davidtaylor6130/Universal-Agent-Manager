@@ -149,7 +149,7 @@ export function WorkspacePicker({ folders, collections, executionHostId, value, 
       <span className="flex min-w-0 items-center gap-2">{selected && <CustomIcon icon={selected.icon} fallback={<FolderIcon size={14} aria-hidden />} />}<span className="truncate">{selected?.label ?? 'Choose workspace'}</span></span><ChevronDown size={14} aria-hidden />
     </button>
     {open && <ViewportMenu ref={menuRef} anchorRef={triggerRef} manageFocus={false} onRequestClose={() => close()} onKeyDown={onKeyDown}
-      className="p-1" style={{ minWidth: Math.max(triggerRef.current?.getBoundingClientRect().width ?? 0, 260), maxHeight: 320, background: 'var(--surface-up)', color: 'var(--text)', border: '1px solid var(--border-bright)' }}>
+      style={{ minWidth: Math.max(triggerRef.current?.getBoundingClientRect().width ?? 0, 260), maxHeight: 320 }}>
       <input ref={searchRef} type="search" aria-label="Search workspaces" aria-controls={listId} aria-activedescendant={visible.length ? `${listId}-option-${activeIndex}` : undefined} value={query}
         onChange={(event) => { setQuery(event.target.value); setActiveKey('') }} className="uam-field mb-1 w-full" placeholder="Search workspaces" />
       <div id={listId} role="listbox" aria-label={label}>

@@ -270,17 +270,18 @@ export function McpServerSetup({ onBusyChange, onDirtyChange, scopeExecutionHost
   const cancelSetup = () => { setSetup(null); setImportWarnings([]) }
   const setupTitle = setup === 'choose' ? 'Add a server' : setup === 'import' ? 'Import configuration' : 'Step 1 of 2: name and connection'
   const option = (icon: ReactNode, label: string, detail: string, onClick: () => void) => <Tooltip label={detail} side="bottom" align="start">
-    <RowButton className="uam-prov-option" aria-label={label} onClick={onClick}>
-      <span className="uam-prov-option__icon" aria-hidden>{icon}</span>
-      <span className="uam-prov-option__label min-w-0 text-left">{label}</span>
-      <ChevronRight size={14} aria-hidden className="uam-prov-option__chevron" />
+    <RowButton className="uam-step-choice" aria-label={label} onClick={onClick}>
+      <span className="uam-step-choice__icon" aria-hidden>{icon}</span>
+      <span className="uam-step-choice__label">{label}</span>
+      <span className="uam-step-choice__hint">{detail}</span>
+      <ChevronRight size={14} aria-hidden />
     </RowButton>
   </Tooltip>
-  const setupBody = setup === 'choose' ? <div className="grid gap-2">
-    {option(<Download size={16} />, 'Import configuration', OPENCODE_ENABLED ? 'Bring servers over from OpenCode or pasted JSON.' : 'Bring servers over from pasted JSON.', () => { setSetup('import'); setImportText(''); setImportSources([]) })}
-    {option(<Wand2 size={16} />, 'Step by step', 'Answer two short questions. Best for a single new server.', () => { setSetup('guided'); setGuidedName(''); setGuidedTransport('stdio') })}
-    {option(<ListPlus size={16} />, 'Manual form', 'Fill in every field yourself.', () => { const server = newServer(''); setServers(list => [...list, server]); setOpen(server.id); setSetup(null) })}
-    {option(<Braces size={16} />, 'Edit JSON', 'Edit the full server list as JSON.', () => { switchView('json'); setSetup(null) })}
+  const setupBody = setup === 'choose' ? <div className="grid">
+    {option(<Download size={14} />, 'Import configuration', OPENCODE_ENABLED ? 'Bring servers over from OpenCode or pasted JSON.' : 'Bring servers over from pasted JSON.', () => { setSetup('import'); setImportText(''); setImportSources([]) })}
+    {option(<Wand2 size={14} />, 'Step by step', 'Answer two short questions. Best for a single new server.', () => { setSetup('guided'); setGuidedName(''); setGuidedTransport('stdio') })}
+    {option(<ListPlus size={14} />, 'Manual form', 'Fill in every field yourself.', () => { const server = newServer(''); setServers(list => [...list, server]); setOpen(server.id); setSetup(null) })}
+    {option(<Braces size={14} />, 'Edit JSON', 'Edit the full server list as JSON.', () => { switchView('json'); setSetup(null) })}
   </div> : setup === 'import' ? <>
     {OPENCODE_ENABLED && <>
       <p className="text-sm" style={{ color: 'var(--text-2)' }}>Read OpenCode's config or paste its MCP section.</p>
@@ -317,13 +318,13 @@ export function McpServerSetup({ onBusyChange, onDirtyChange, scopeExecutionHost
         <Reveal open={dirty}><Button size="sm" className="uam-reveal" disabled={busy} onClick={() => { setServers(savedServers); setUamEnabled(savedUam); setJsonText(toJsonText(savedServers, savedUam)) }}>Undo changes</Button></Reveal>
         <SaveButton saving={busy} loading={busy} disabled={busy || !dirty || setup !== null || Boolean(validationError)} disabledReason={setup !== null ? 'Finish or cancel setup before saving.' : validationError || undefined} onClick={() => void save()}>Save</SaveButton>
       </>}>
-      <SettingRow title="Editor view" status={issueLine(editorIssue)} control={<Tabs value={view} onChange={switchView} aria-label="Editor view" variant="pill" className="uam-prov-seg">
-          <Tab value="form" className="uam-prov-seg__item" disabled={busy}>Form</Tab>
-          <Tab value="json" className="uam-prov-seg__item" disabled={busy}>JSON</Tab>
+      <SettingRow title="Editor view" status={issueLine(editorIssue)} control={<Tabs value={view} onChange={switchView} aria-label="Editor view" variant="pill">
+          <Tab value="form" disabled={busy}>Form</Tab>
+          <Tab value="json" disabled={busy}>JSON</Tab>
         </Tabs>} />
       <Swap swapKey={view}>{setupPresence.mounted && setupSnapshot.current && view === 'form' ? <div role="group" aria-label="MCP setup" tabIndex={-1} data-closing={setupPresence.closing ? 'true' : undefined}
         className="uam-skills-step uam-skills-step--inline grid gap-3 py-3" onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); if (!busy) cancelSetup() } }}>
-        <div className="flex items-center gap-2"><Button size="sm" disabled={busy} leadingIcon={<ArrowLeft size={14} aria-hidden />} onClick={cancelSetup}>Back</Button><strong className="text-sm">{setupSnapshot.current.title}</strong></div>
+        <div className="flex items-center gap-2"><IconButton size="sm" icon={<ArrowLeft size={15} aria-hidden />} label="Back" disabled={busy} onClick={cancelSetup} /><strong className="text-sm">{setupSnapshot.current.title}</strong></div>
         <Swap swapKey={setupSnapshot.current.step}>{setupSnapshot.current.body}</Swap>
       </div> : view === 'json' ? <div className="grid gap-2 py-3">
         <textarea aria-label="MCP JSON" className="uam-prov-json" rows={20} spellCheck={false} value={jsonText} disabled={busy} onChange={event => setJsonText(event.currentTarget.value)} />

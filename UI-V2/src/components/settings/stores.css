@@ -59,13 +59,13 @@
 .uam-store-row .uam-store-command { font-family: var(--font-mono); font-size: var(--fs-xs); color: var(--text-3); }
 .uam-chip.uam-store-command { font-family: var(--font-mono); color: var(--text-3); border-color: var(--border); }
 
-/* Add skill choices: one 44px line each (icon, label, muted hint, chevron), divided, top-aligned under the step header. */
-.uam-skill-choice { display: flex; align-items: center; gap: var(--sp-3); height: 44px; padding: 0 var(--sp-3); border-bottom: 1px solid var(--border); color: var(--text); font-size: var(--fs-sm); text-align: left; }
-.uam-skill-choice:last-child { border-bottom: 0; }
-.uam-skill-choice > svg { flex-shrink: 0; color: var(--text-3); }
-.uam-skill-choice__icon { display: inline-grid; flex-shrink: 0; place-items: center; width: 24px; height: 24px; border-radius: var(--r-md); background: var(--surface-high); color: var(--text-2); }
-.uam-skill-choice__label { flex-shrink: 0; font-weight: var(--fw-medium); white-space: nowrap; }
-.uam-skill-choice__hint { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-xs); color: var(--text-3); }
+/* Step choices (New skill, Add a server): one 44px line each (icon, label, muted hint, chevron), divided, top-aligned under the step header. */
+.uam-step-choice { display: flex; align-items: center; gap: var(--sp-3); height: 44px; padding: 0 var(--sp-3); border-bottom: 1px solid var(--border); color: var(--text); font-size: var(--fs-sm); text-align: left; }
+.uam-step-choice:last-child { border-bottom: 0; }
+.uam-step-choice > svg { flex-shrink: 0; color: var(--text-3); }
+.uam-step-choice__icon { display: inline-grid; flex-shrink: 0; place-items: center; width: 24px; height: 24px; border-radius: var(--r-md); background: var(--surface-high); color: var(--text-2); }
+.uam-step-choice__label { flex-shrink: 0; font-weight: var(--fw-medium); white-space: nowrap; }
+.uam-step-choice__hint { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-xs); color: var(--text-3); }
 
 /* Detail: title, chips, body as the hero, then a collapsed Details list. */
 .uam-store-detail__title { margin: 0; font-size: var(--fs-lg); font-weight: var(--fw-semibold); color: var(--text); }

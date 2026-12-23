@@ -74,11 +74,6 @@
 /* Overflow menu pops in from the trigger and fades out faster than it enters. */
 .uam-goal-menu {
   min-width: 160px;
-  padding: var(--sp-1) 0;
-  border: 1px solid var(--border-bright);
-  border-radius: var(--r-md);
-  background: var(--surface-up);
-  box-shadow: var(--elev-2);
 }
 .uam-goal-menu[data-state="closed"] {
   animation: uam-goal-menu-out var(--dur-exit) var(--ease) forwards;

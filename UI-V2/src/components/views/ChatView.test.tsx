@@ -1739,7 +1739,7 @@ describe('ChatView', () => {
     expect(getVcsCommitStatus).toHaveBeenCalledWith('chat-1', 'git', expect.objectContaining({ comparisonRef: 'chat' }))
     const summary = host.querySelector('[aria-label="Review changes"]') as HTMLElement
     expect(summary.textContent).toContain('Changes from this chat')
-    expect(summary.textContent).toContain('2 changed files · +1 / -0')
+    expect(summary.textContent).toContain('2 changed files+1-0')
     expect(summary.querySelector('[aria-label="Review changes to scripts/run.sh"]')).not.toBeNull()
     await act(async () => { (host.querySelector('[aria-label="Review changes to src/chat.ts"]') as HTMLButtonElement).click(); await Promise.resolve() })
     expect(getVcsFileDiff).toHaveBeenCalledWith('chat-1', 'src/chat.ts', 'git', 'chat')
@@ -6775,7 +6775,7 @@ describe('ChatView', () => {
 
     const trigger = host.querySelector('button[aria-label="Select provider and model"]') as HTMLButtonElement
     expect(trigger.getAttribute('aria-haspopup')).toBe('menu')
-    expect(trigger.style.borderRadius).toBe('6px')
+    expect(trigger.style.borderRadius).toBe('var(--r-sm)')
     act(() => trigger.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true })))
 
     const menu = document.body.querySelector('[role="menu"][aria-label="Provider and model"]') as HTMLDivElement
@@ -9109,8 +9109,8 @@ describe('ChatView', () => {
     })
 
     const form = host.querySelector('form')
-      expect(form?.textContent).toContain('Universal Agent Manager · Gemini ACP:')
-      expect(form?.textContent).not.toContain('OpenCode ACP:')
+      expect(form?.textContent).toContain('Universal Agent Manager · Gemini ACP error')
+      expect(form?.textContent).not.toContain('OpenCode ACP')
       expect(form?.textContent).toContain('Internal ACP failure')
       expect(form?.textContent).not.toContain('Diagnostics')
       expect(form?.textContent).not.toContain('Exit code: 137')
@@ -9130,7 +9130,7 @@ describe('ChatView', () => {
       expect(writeText.mock.calls[0][0]).toContain('jsonrpc_error')
       expect(writeText.mock.calls[0][0]).toContain('error.data={"cause":"boom"}')
       const text = host.textContent ?? ''
-      expect(text.indexOf('After tool.')).toBeLessThan(text.indexOf('Gemini ACP:'))
+      expect(text.indexOf('After tool.')).toBeLessThan(text.indexOf('Gemini ACP error'))
       const dismissErrorButton = form?.querySelector<HTMLButtonElement>('button[aria-label="Dismiss composer error"]')
       expect(dismissErrorButton).toBeTruthy()
       act(() => dismissErrorButton?.click())

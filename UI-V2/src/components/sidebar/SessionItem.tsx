@@ -973,8 +973,7 @@ export const SessionItem = memo(function SessionItem({ sessionId, session, famil
           point={snoozePos}
           role="menu"
           aria-label={snoozeTargets.length > 1 ? `Snooze ${snoozeTargets.length} chats` : `Snooze ${sessionName}`}
-          className="fixed z-50 rounded-md py-1 animate-fade-in"
-          style={{ minWidth: 170, background: 'var(--surface-up)', border: '1px solid var(--border-bright)', boxShadow: 'var(--elev-2)' }}
+          style={{ minWidth: 170 }}
         >
           <SnoozeMenu chatId={sessionId} familyIds={familySessionIds} untilMs={snoozedUntilMs} targets={snoozeTargets} />
         </ViewportMenu>
@@ -987,13 +986,7 @@ export const SessionItem = memo(function SessionItem({ sessionId, session, famil
           point={menuPos}
           role="menu"
           aria-label={menuSelectionIds.length > 0 ? `Actions for ${menuSelectionIds.length} selected chats` : `Actions for ${sessionName}`}
-          className="fixed z-50 rounded-md py-1 animate-fade-in"
-          style={{
-            minWidth: 170,
-            background: 'var(--surface-up)',
-            border: '1px solid var(--border-bright)',
-            boxShadow: 'var(--elev-2)',
-          }}
+          style={{ minWidth: 170 }}
         >
           {menuSelectionIds.length > 0 ? (
             <ChatSelectionMenuItems
@@ -1022,7 +1015,7 @@ export const SessionItem = memo(function SessionItem({ sessionId, session, famil
             label={cancellingTitle ? 'Cancelling…' : 'Cancel title generation'} onSelect={() => { void cancelTitle() }} />}
           <MenuItem className="uam-sb-menu-item" icon={<Pin size={13} fill={isPinned ? 'currentColor' : 'none'} aria-hidden />} label={isPinned ? 'Unpin chat' : 'Pin chat'}
             onSelect={() => { setMenuPos(null); void setSessionPinned(sessionId, !isPinned) }} />
-          <MenuItem className="uam-sb-menu-item" icon={<SmilePlus size={13} aria-hidden />} label="Icon…"
+          <MenuItem className="uam-sb-menu-item" icon={<SmilePlus size={13} aria-hidden />} label="Change icon"
             onSelect={() => { setMenuPos(null); iconPicker.open('chat', sessionId, sessionName) }} />
           {canBrowseGeminiChildren && <MenuItem className="uam-sb-menu-item" icon={<Bot size={13} aria-hidden />} label="Subagent conversations…"
             onSelect={() => { setMenuPos(null); setChildBrowserOpen(true) }} />}
@@ -1035,7 +1028,7 @@ export const SessionItem = memo(function SessionItem({ sessionId, session, famil
           </RowSubmenu>}
           <CollectionMenuItems showDivider={false} type="chat" target={sessionId} label={sessionName} onAdded={() => setMenuPos(null)} />
           <MenuDivider />
-          <MenuItem className="uam-sb-menu-item uam-sb-menu-item--danger" icon={<Trash2 size={13} aria-hidden />} label="Delete…" shortcut="Del"
+          <MenuItem className="uam-sb-menu-item uam-sb-menu-item--danger" icon={<Trash2 size={13} aria-hidden />} label="Delete" shortcut="Del"
             onSelect={() => { setMenuPos(null); setDeleteError(''); setConfirmDelete(true) }} />
           </>}
         </ViewportMenu>

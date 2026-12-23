@@ -168,15 +168,10 @@ export function ChatSearchBar({
               role="menu"
               aria-label="Chat filters"
               onRequestClose={closeFilters}
-              className="uam-reveal w-56 rounded-md p-2 text-xs shadow-xl"
-              style={{
-                background: 'var(--surface-up)',
-                border: '1px solid var(--border-bright)',
-                color: 'var(--text)',
-              }}
+              className="w-56 p-2 text-xs"
             >
               <div className="mb-2 flex items-center justify-between gap-2">
-                <span className="font-semibold" style={{ color: 'var(--text-2)' }}>Filters</span>
+                <span className="uam-label">Filters</span>
                 {(activeFilterCount > 0) && (
                   
                   // ui: raw button kept — small bordered text pill with menuitem role; Chip is a choice button, not a menu item. uam-sb-target gives it a 24px hit area.

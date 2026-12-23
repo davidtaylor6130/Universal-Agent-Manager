@@ -1736,7 +1736,7 @@ describe('SettingsModal memory settings', () => {
     expect(importProviderAgent).not.toHaveBeenCalled()
 
     await act(async () => buttonNamed('Replace agent…')!.click())
-    await act(async () => buttonNamed('Replace')!.click())
+    await act(async () => buttonNamed('Replace theme')!.click())
     expect(importProviderAgent).toHaveBeenCalledOnce()
     expect(importProviderAgent).toHaveBeenCalledWith(expect.objectContaining({ canonicalId: 'reviewer-native', workspaceScope: false, replaceExisting: true }))
     act(() => root.unmount())
