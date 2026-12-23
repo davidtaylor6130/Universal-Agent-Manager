@@ -455,9 +455,30 @@ namespace uam
 	TranscriptRetentionService::SavedPageRead TranscriptRetentionService::ReadSavedPage(const std::filesystem::path& data_root, const ChatSession& expected, std::size_t limit, std::optional<std::size_t> before, const std::function<bool()>& cancelled)
 	{
 		SavedPageRead result;
+		result.by_page_only = OpensOnlyByPage(data_root, expected.id);
 		result.page = ChatRepository::ReadMessagePage(data_root, expected, limit, before, &result.warning, cancelled);
+		// No full read can answer for a file this large, so its own metadata replaces what memory expected of it.
+		if (!result.page && result.by_page_only && !(cancelled && cancelled()))
+			result.page = ChatRepository::ReadSavedPrimaryMessagePage(data_root, expected.id, limit, before, &result.warning, cancelled);
 		result.refused = !result.page && !(cancelled && cancelled());
 		return result;
+	}
+
+	bool TranscriptRetentionService::OpensOnlyByPage(const std::filesystem::path& data_root, std::string_view chat_id)
+	{
+		std::error_code error;
+		const std::uintmax_t bytes = std::filesystem::file_size(AppPaths::UamChatFilePath(data_root, chat_id), error);
+		return !error && bytes > ChatRepository::MaxChatReadBytes();
+	}
+
+	bool TranscriptRetentionService::CompletePageRead(ChatSession& current, const ChatMessagePage& page, std::size_t expected_count, std::string_view expected_digest, bool primary_is_authority)
+	{
+		if (ChatRepository::MatchesMessagePage(current, page)) return true;
+		if (!primary_is_authority || current.messages_loaded || current.persisted_message_count != expected_count || current.persisted_messages_digest != expected_digest ||
+		    !ChatRepository::MatchesSavedPrimaryObservation(current, page)) return false;
+		current.persisted_message_count = page.total_count;
+		current.persisted_messages_digest = page.chat.persisted_messages_digest;
+		return true;
 	}
 
 	bool TranscriptRetentionService::CompleteHistoryLoad(ChatSession& current, ChatSession&& loaded, std::size_t expected_count, std::string_view expected_digest, bool retain_history, bool primary_is_authority)

@@ -524,16 +524,19 @@ void UamQueryHandler::HandleGetChatMessages(CefRefPtr<CefBrowser> browser, const
 		const ManagedSubagentWorker read_saved_history =
 		    [data_root, chat_id, known_digest, page, defer_tool_call_content, search_target, loaded, tail, cached_revision, expected_count, expected_digest, expected, indexed, lifetime, recover_cold_unsent, recover_direct_receipt, hydrate_unsent, unsent_revision, loaded_revision, page_refused]()
 		    {
-			    *hydrate_unsent = recover_direct_receipt;
+			    // A transcript above the read limit is only shown by page; restoring its unsent input needs all of it.
+			    const bool by_page_only = page && uam::TranscriptRetentionService::OpensOnlyByPage(data_root, chat_id);
+			    const bool recover_unsent = recover_cold_unsent && !by_page_only;
+			    *hydrate_unsent = recover_direct_receipt && !by_page_only;
 			    if (!*hydrate_unsent && page && !page->second && page->first <= 50 && defer_tool_call_content && !search_target)
 			    {
 				    *cached_revision = ChatRepository::ChatStorageRevision(data_root, chat_id);
 				    const std::optional<nlohmann::json> cached = uam::MessageTailCache::Read(data_root, chat_id, expected_count, expected_digest, page->first,
-				        recover_cold_unsent ? std::string_view{} : std::string_view(known_digest), &expected);
+				        recover_unsent ? std::string_view{} : std::string_view(known_digest), &expected);
 				    if (cached && *cached_revision == ChatRepository::ChatStorageRevision(data_root, chat_id))
 				    {
 					    const nlohmann::json* rows = uam::nlohmann_json::FindArrayField(*cached, "messages");
-					    *hydrate_unsent = recover_cold_unsent && rows && std::ranges::any_of(*rows, [](const nlohmann::json& row)
+					    *hydrate_unsent = recover_unsent && rows && std::ranges::any_of(*rows, [](const nlohmann::json& row)
 					    {
 						    const auto flag = row.find("acpPromptNotSent");
 						    return flag != row.end() && flag->is_boolean() && flag->get<bool>();
@@ -565,7 +568,7 @@ void UamQueryHandler::HandleGetChatMessages(CefRefPtr<CefBrowser> browser, const
 				    *page_refused = paged.refused;
 				    if (*indexed)
 				    {
-					    *hydrate_unsent = recover_cold_unsent && std::ranges::any_of((*indexed)->chat.messages,
+					    *hydrate_unsent = recover_unsent && std::ranges::any_of((*indexed)->chat.messages,
 					        [](const Message& row) { return row.acp_prompt_not_sent; });
 					    if (!*hydrate_unsent)
 						    return uam::query_handler_async::AsyncSuccess(uam::StateSerializer::SerializeDetachedMessagePage(
@@ -618,16 +621,24 @@ void UamQueryHandler::HandleGetChatMessages(CefRefPtr<CefBrowser> browser, const
 					    response = SerializeGuardedChatMessagesResult(*current, known_digest, page, defer_tool_call_content, search_target, ChatDomainService().SelectedChatId(m_app) == current->id);
 					    return;
 				    }
+				    const auto primary_is_unchanged = [&](const std::optional<std::string>& revision)
+				    {
+					    return revision.has_value() && !m_app.pending_chat_save_at_by_chat_id.contains(chat_id) && !m_app.pending_chat_save_tasks.contains(chat_id) &&
+					        !m_app.worktree_operation_chat_ids.contains(chat_id) && uam::FindAcpSessionForChat(m_app, chat_id) == nullptr &&
+					        ChatRepository::ChatStorageRevision(data_root, chat_id) == revision;
+				    };
 				    if (*indexed)
 				    {
 					    if ((search_target && (!uam::ChatSearchTargetMatchesPageOrLive(*current, search_target->first,
 					        search_target->second, (*indexed)->messages_digest, (*indexed)->total_count) ||
 					        search_target->second < (*indexed)->start_index ||
 					        search_target->second >= (*indexed)->start_index + (*indexed)->chat.messages.size())) ||
-					        !ChatRepository::MatchesMessagePage(*current, **indexed) || m_app.worktree_operation_chat_ids.contains(chat_id) ||
+					        !uam::TranscriptRetentionService::CompletePageRead(*current, **indexed, expected_count, expected_digest, primary_is_unchanged((*indexed)->storage_revision)) || m_app.worktree_operation_chat_ids.contains(chat_id) ||
 					        // A queued save alone does not refuse the page: it still matches this chat and the file it was read from.
 					        ChatRepository::ChatStorageRevision(data_root, chat_id) != (*indexed)->storage_revision)
 						    response = uam::query_handler_async::AsyncFailure(409, "Chat history changed while loading. Retry to refresh it.");
+					    else if (current->persisted_messages_digest != expected_digest)
+						    uam::PushStateUpdateIfChanged(browser, m_app); // The corrected count reaches the chat list.
 					    return;
 				    }
 				    if (cached_revision->has_value())
@@ -649,10 +660,7 @@ void UamQueryHandler::HandleGetChatMessages(CefRefPtr<CefBrowser> browser, const
 				    }
 				    // With nothing queued to save and the file unchanged since the read, the saved primary is the transcript
 				    // authority for this unloaded chat, so a stale in-memory count is corrected instead of refused forever.
-				    const bool primary_is_authority = !*hydrate_unsent && loaded_revision->has_value() &&
-				        !m_app.pending_chat_save_at_by_chat_id.contains(chat_id) && !m_app.pending_chat_save_tasks.contains(chat_id) &&
-				        !m_app.worktree_operation_chat_ids.contains(chat_id) && uam::FindAcpSessionForChat(m_app, chat_id) == nullptr &&
-				        ChatRepository::ChatStorageRevision(data_root, chat_id) == *loaded_revision;
+				    const bool primary_is_authority = !*hydrate_unsent && primary_is_unchanged(*loaded_revision);
 				    if (!uam::TranscriptRetentionService::CompleteHistoryLoad(
 				            *current, std::move(**loaded), expected_count, expected_digest, !page.has_value() || *hydrate_unsent || *page_refused, primary_is_authority))
 					    response = uam::query_handler_async::AsyncFailure(409, "Chat history changed while loading. Retry to refresh it.");

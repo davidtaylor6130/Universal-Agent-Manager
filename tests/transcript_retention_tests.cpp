@@ -1,6 +1,7 @@
 #include "test_harness.h"
 #include "app/transcript_retention_service.h"
 #include "cef/state_serializer.h"
+#include "common/chat/chat_message_page_index.h"
 #include "common/chat/saved_transcript.h"
 #include "common/runtime/acp/acp_session_state_helpers.h"
 
@@ -79,6 +80,51 @@ UAM_TEST(TailCacheOfAStagedSaveNeedsOnlyTheChangedMessages)
 	tail->erase("chatId");
 	tail->erase("unchanged");
 	UAM_ASSERT_EQ(*tail, uam::StateSerializer::SerializeMessagePage(chat, 20, std::nullopt, true));
+}
+
+UAM_TEST(ChatAboveTheReadLimitOpensByPage)
+{
+	struct ScopedReadLimit
+	{
+		explicit ScopedReadLimit(std::size_t bytes) { ChatRepository::SetMaxChatReadBytesForTests(bytes); }
+		~ScopedReadLimit() { ChatRepository::SetMaxChatReadBytesForTests(0); }
+		ScopedReadLimit(const ScopedReadLimit&) = delete;
+		ScopedReadLimit& operator=(const ScopedReadLimit&) = delete;
+	};
+	TempDir temp("uam-oversized-by-page");
+	const ChatSession chat = LargeRetentionChat();
+	UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat));
+	std::optional<ChatSession> cold = ChatRepository::LoadLocalChat(temp.root, chat.id, false);
+	UAM_ASSERT(cold);
+	UAM_ASSERT(!uam::TranscriptRetentionService::OpensOnlyByPage(temp.root, chat.id));
+	// Memory remembers one message fewer than the file holds; for a readable chat the full read settles that.
+	const std::string digest = cold->persisted_messages_digest;
+	cold->persisted_message_count -= 1;
+	cold->persisted_messages_digest = "stale";
+	UAM_ASSERT(uam::TranscriptRetentionService::ReadSavedPage(temp.root, *cold, 20, std::nullopt).refused);
+
+	const ScopedReadLimit limit(512 * 1024);
+	UAM_ASSERT(uam::TranscriptRetentionService::OpensOnlyByPage(temp.root, chat.id));
+	UAM_ASSERT(uam::paths::RemoveFileNoThrow(uam::chat_pages::IndexPath(AppPaths::UamChatFilePath(temp.root, chat.id))));
+	std::size_t before = chat.messages.size();
+	while (before != 0)
+	{
+		const uam::TranscriptRetentionService::SavedPageRead read = uam::TranscriptRetentionService::ReadSavedPage(temp.root, *cold, 200, before);
+		UAM_ASSERT(read.page && !read.refused && read.by_page_only);
+		for (std::size_t index = 0; index < read.page->chat.messages.size(); ++index)
+			UAM_ASSERT_EQ(read.page->chat.messages[index], chat.messages[read.page->start_index + index]);
+		UAM_ASSERT(read.page->start_index < before);
+		before = read.page->start_index;
+		// Only with nothing newer in memory may the file correct it.
+		ChatSession unproven = *cold;
+		UAM_ASSERT(!uam::TranscriptRetentionService::CompletePageRead(unproven, *read.page, unproven.persisted_message_count, unproven.persisted_messages_digest, false));
+		UAM_ASSERT(!uam::TranscriptRetentionService::CompletePageRead(unproven, *read.page, chat.messages.size() + 1, unproven.persisted_messages_digest, true));
+		ChatSession current = *cold;
+		UAM_ASSERT(uam::TranscriptRetentionService::CompletePageRead(current, *read.page, cold->persisted_message_count, cold->persisted_messages_digest, true));
+		UAM_ASSERT_EQ(current.persisted_message_count, chat.messages.size());
+		UAM_ASSERT_EQ(current.persisted_messages_digest, digest);
+		UAM_ASSERT(!current.messages_loaded);
+	}
 }
 
 UAM_TEST(ManagedAgentTranscriptDetachedReadValidatesColdIdentityAndKeepsLiveStateCold)

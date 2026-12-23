@@ -125,10 +125,15 @@ namespace uam
 	public:
 		/// <summary>Validate a background history load; page requests must leave cold transcripts detached.</summary>
 		/// <summary>A paged read of an unloaded chat. `refused` (not cancelled) is not a failed open: the caller serves the page from one full read and keeps that copy loaded, so later pages come from memory rather than repeating the full read.</summary>
-		struct SavedPageRead { std::optional<ChatMessagePage> page; bool refused = false; std::string warning; };
+		/// `by_page_only`: the file is above the full read limit, so what needs the whole transcript is unavailable.
+		struct SavedPageRead { std::optional<ChatMessagePage> page; bool refused = false; std::string warning; bool by_page_only = false; };
 		static SavedPageRead ReadSavedPage(const std::filesystem::path& data_root, const ChatSession& expected, std::size_t limit, std::optional<std::size_t> before, const std::function<bool()>& cancelled = {});
 		/// <summary>primary_is_authority: the caller proved nothing is queued to save and the file is unchanged, so a stale in-memory count is corrected from the saved primary.</summary>
 		static bool CompleteHistoryLoad(ChatSession& current, ChatSession&& loaded, std::size_t expected_count, std::string_view expected_digest, bool retain_history, bool primary_is_authority = false);
+		/// <summary>Accepts a page read from an unloaded chat's saved file, correcting a stale in-memory count as CompleteHistoryLoad does.</summary>
+		static bool CompletePageRead(ChatSession& current, const ChatMessagePage& page, std::size_t expected_count, std::string_view expected_digest, bool primary_is_authority);
+		/// Whether the saved file is above the full read limit.
+		static bool OpensOnlyByPage(const std::filesystem::path& data_root, std::string_view chat_id);
 		void SetVisibleChatIds(const std::vector<std::string>& chat_ids);
 		void Invalidate(const std::string& chat_id);
 		std::optional<std::uint64_t> BeginRelease(const AppState& app, const std::string& chat_id);
