@@ -447,8 +447,8 @@ const MemorySettingsControls = forwardRef<SettingsDraftHandle>(function MemorySe
   const openMemoryScanModal = useAppStore((state) => state.openMemoryScanModal)
   const [edits, setEdits] = useState<Partial<typeof saved>>({})
   const [bindingEdits, setBindingEdits] = useState<Record<string, MemoryWorkerBinding>>({})
-  // A chat choice belongs to the chat it was made for, even if another chat opens meanwhile.
-  const [chatEdit, setChatEdit] = useState<{ sessionId: string; level: MemoryLevel } | null>(null)
+  // A chat choice belongs to the chat it was made for, even if another chat becomes the current one meanwhile.
+  const [chatEdits, setChatEdits] = useState<Record<string, MemoryLevel>>({})
   const [saving, setSaving] = useState(false)
   const localWorkspace = folders.find((folder) => (folder.executionHostId || 'local') === 'local')?.directory || ''
   const draft = { ...saved, ...edits }
@@ -460,14 +460,16 @@ const MemorySettingsControls = forwardRef<SettingsDraftHandle>(function MemorySe
   }))
   const activeSession = sessions.find((session) => session.id === activeSessionId)
   const activeLevelInForce = activeSession && memoryLevelInForce(activeSession, saved.memoryLevelDefault)
-  const savedChatLevel = activeSession?.memoryLevel ?? 'default'
-  const chatLevel = chatEdit && chatEdit.sessionId === activeSessionId ? chatEdit.level : savedChatLevel
-  const chatChanged = chatLevel !== savedChatLevel
+  const changedChats = Object.entries(chatEdits).filter(([id, level]) => {
+    const session = sessions.find((candidate) => candidate.id === id)
+    return session && level !== (session.memoryLevel ?? 'default')
+  })
+  const chatChanged = changedChats.some(([id]) => id === activeSessionId)
   const settingsChanged = Object.keys(changedSettings).length > 0 || Object.keys(changedBindings).length > 0
-  const dirty = settingsChanged || chatChanged
+  const dirty = settingsChanged || changedChats.length > 0
   const [exit, setExit] = useLeaveGuard(ref, dirty, saving)
   const edit = (patch: Partial<typeof saved>) => setEdits((current) => ({ ...current, ...patch }))
-  const discard = () => { setEdits({}); setBindingEdits({}); setChatEdit(null) }
+  const discard = () => { setEdits({}); setBindingEdits({}); setChatEdits({}) }
   const save = async (next?: () => void) => {
     if (saving || !dirty) return
     setSaving(true)
@@ -477,14 +479,14 @@ const MemorySettingsControls = forwardRef<SettingsDraftHandle>(function MemorySe
         ...changedSettings,
         ...(Object.keys(changedBindings).length > 0 ? { memoryWorkerBindings: { ...savedBindings, ...changedBindings } } : {}),
       })) return
-      if (chatChanged && activeSessionId && !await setSessionMemoryLevel(activeSessionId, chatLevel)) {
-        reportAppFailure('Could not save the memory setting for this chat.', 'Try again.')
+      for (const [id, level] of changedChats) if (!await setSessionMemoryLevel(id, level)) {
+        reportAppFailure('Could not save the chat memory setting.', 'Try again.')
         return
       }
       // Anything edited again while the save ran is still unsaved.
       setEdits((current) => current === edits ? {} : current)
       setBindingEdits((current) => current === bindingEdits ? {} : current)
-      setChatEdit((current) => current === chatEdit ? null : current)
+      setChatEdits((current) => current === chatEdits ? {} : current)
       if (next) { setExit(null); next() }
     } catch { reportAppFailure('Could not save the memory settings.', 'Try again.') }
     finally { setSaving(false) }
@@ -510,9 +512,9 @@ const MemorySettingsControls = forwardRef<SettingsDraftHandle>(function MemorySe
       <Reveal open={activeSession !== undefined}><SettingRow title="Current chat memory" description="Default follows the parent chat or the provider policy."
         status={!chatChanged && activeSession?.memoryLevel && activeSession.memoryLevel !== activeLevelInForce
           ? `In force now: ${MEMORY_POLICY_CHOICES.find((option) => option.id === activeLevelInForce)?.label}` : undefined}
-        control={<MenuSelect label="Current chat memory policy" value={chatLevel} disabled={saving}
+        control={<MenuSelect label="Current chat memory policy" value={(activeSessionId && chatEdits[activeSessionId]) || (activeSession?.memoryLevel ?? 'default')} disabled={saving}
           options={MEMORY_POLICY_CHOICES.map((option) => ({ value: option.id, label: option.label, description: option.detail }))}
-          onChange={(level) => { if (activeSessionId) setChatEdit({ sessionId: activeSessionId, level: level as MemoryLevel }) }} />} /></Reveal>
+          onChange={(level) => { if (activeSessionId) setChatEdits((current) => ({ ...current, [activeSessionId]: level as MemoryLevel })) }} />} /></Reveal>
       <SettingRow
         title="Idle delay"
         description="Idle time before a chat's memory is processed."

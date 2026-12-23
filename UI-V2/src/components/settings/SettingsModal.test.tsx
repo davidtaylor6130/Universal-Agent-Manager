@@ -3792,6 +3792,21 @@ describe('SettingsModal memory settings', () => {
       } finally { done() }
     })
 
+    it('keeps a chat memory choice with its chat when another chat becomes current', async () => {
+      const chat = vi.fn(async (_id: string, _level: string) => true)
+      useAppStore.setState((state) => ({ setSessionMemoryLevel: chat, sessions: [...state.sessions, { ...state.sessions[0], id: 'chat-2' }] }))
+      const { page, done } = show('Memory settings')
+      try {
+        await choose('Current chat memory policy', 'Read only')
+        act(() => useAppStore.setState({ activeSessionId: 'chat-2' }))
+        expect(button('Current chat memory policy').textContent).toContain('Default')
+        await close(page)
+        expect(prompt('Unsaved memory settings')).toBeTruthy()
+        await click('Save and leave')
+        expect(chat.mock.calls).toEqual([['chat-1', 'readOnly']])
+      } finally { done() }
+    })
+
     it('keeps memory edits when the save fails', async () => {
       useAppStore.setState({ setMemorySettings: vi.fn(async () => false) })
       const { page, done } = show('Memory settings')
