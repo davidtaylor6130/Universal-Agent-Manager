@@ -145,6 +145,8 @@ namespace uam
 		std::shared_ptr<OpenCodeTerminalActivityObserver> opencode_activity_observer;
 		std::shared_ptr<AcpSessionState> uam_control_session;
 		std::unique_ptr<std::jthread> uam_control_relay;
+		/// The installed setup copy this CLI View was launched with; upkeep never removes it while the terminal exists.
+		std::filesystem::path provider_configuration_directory;
 		std::string terminal_id;
 		// A final history receipt survives handle close/row erasure, never a new launch.
 		std::shared_ptr<CliTerminalHistoryGeneration> native_history_generation = std::make_shared<CliTerminalHistoryGeneration>();

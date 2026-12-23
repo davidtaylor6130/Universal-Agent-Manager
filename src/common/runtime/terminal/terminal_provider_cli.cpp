@@ -821,8 +821,11 @@ bool PrepareConfiguredCliProviderHandoff(AppState& app, ChatSession& chat, const
 	ChatSession launch_chat = chat;
 	launch_chat.memory_level = memory_level;
 	launch_chat.memory_enabled = uam::memory_levels::IsEnabled(memory_level);
+	std::shared_lock<std::shared_mutex> setup_copy;
 	if (!PrepareProviderConfiguration(app.data_root, settings, launch_chat, host, workspace, bundle, error, agent.instructions.empty() ? nullptr : &agent.instructions,
-	                                 CheckedProviderConfigurationVersion(app, chat.provider_id, host))) return false;
+	                                 CheckedProviderConfigurationVersion(app, chat.provider_id, host), false, false, &setup_copy)) return false;
+	// Installing on an SSH host can take minutes; its copy was just used, so upkeep leaves it alone without the lock.
+	if (host.id != uam::execution_hosts::kLocalHostId) setup_copy = {};
 	if (installed_directory) *installed_directory = bundle.local_directory;
 	std::filesystem::path target;
 	std::unique_ptr<uam::remote::RunnerClient> client;
@@ -946,6 +949,7 @@ static bool PrepareCliProviderHandoffAsyncImpl(AppState& app, CliTerminalState& 
 			}
 			return PrepareCliProviderHandoffAsyncImpl(app, terminal, chat, host, argv, environment, launch_channel, error, true);
 		}
+		terminal.provider_configuration_directory = state->provider_configuration_directory;
 		if (terminal.uam_control_session != nullptr)
 		{
 			terminal.uam_control_session->provider_configuration_directory = state->provider_configuration_directory;

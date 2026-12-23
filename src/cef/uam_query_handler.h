@@ -150,6 +150,8 @@ class UamQueryHandler : public CefMessageRouterBrowserSide::Handler
 	void PersistGoalMutation(CefRefPtr<CefBrowser> browser, const std::string& chat_id,
 	    std::function<void()> rollback, std::function<bool(std::string*, std::function<bool()>, std::function<bool()>, std::function<void(bool, std::string)>)> execute,
 	    CefRefPtr<Callback> callback, std::string success = "{}");
+	// The combined Memory Store read of every SSH host; a newer request or shutdown stops it.
+	std::stop_source m_memoryListStop;
 	std::shared_ptr<std::atomic<std::uint64_t>> m_searchGeneration = std::make_shared<std::atomic<std::uint64_t>>(0);
 	std::int64_t m_searchQueryId = -1;
 	// Cancelling a native history query withdraws delivery only (David, 2026-10-25):
