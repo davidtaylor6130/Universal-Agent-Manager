@@ -17,8 +17,9 @@ import { SessionItem } from './SessionItem'
 import { chatRowStatusText } from './chatRowStatus'
 import { sidebarIconPaint } from './sidebarIconPaint'
 import { DeleteConfirmDialog, chatDeleteFailure, countLabel, relatedBranchContents } from './DeleteConfirmDialog'
+import { DeletionProgressBar } from './DeletionProgress'
 import './sidebar.css'
-import { Button, ConfirmDialog, Dialog, IconButton, MenuItem, MenuSelect, Notice, ProgressFill, RowButton, Tooltip, ViewportMenu } from '../ui'
+import { Button, ConfirmDialog, Dialog, IconButton, MenuItem, MenuSelect, Notice, RowButton, Tooltip, ViewportMenu } from '../ui'
 import {
   type ChatSearchFilters,
   type ChatSearchFilterContext,
@@ -252,7 +253,20 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
   const [editFolderDirectory, setEditFolderDirectory] = useState('')
   const [pendingDeleteFolderId, setPendingDeleteFolderId] = useState<string | null>(null)
   const [deleteFolderError, setDeleteFolderError] = useState('')
-  const [deletingFolder, setDeletingFolder] = useState(false)
+  // A delete goes on after its confirmation closes, so each confirmation is busy only with its own items. The ref
+  // refuses a second confirm before the busy state has rendered.
+  const [deletingIds, setDeletingIds] = useState<ReadonlySet<string>>(() => new Set())
+  const deletingIdsRef = useRef(new Set<string>())
+  const beginDelete = (ids: readonly string[]) => {
+    if (ids.some((id) => deletingIdsRef.current.has(id))) return false
+    ids.forEach((id) => deletingIdsRef.current.add(id))
+    setDeletingIds(new Set(deletingIdsRef.current))
+    return true
+  }
+  const endDelete = (ids: readonly string[]) => {
+    ids.forEach((id) => deletingIdsRef.current.delete(id))
+    setDeletingIds(new Set(deletingIdsRef.current))
+  }
   const [activeCollapsed, setActiveCollapsed] = useState(false)
   const [snoozedCollapsed, setSnoozedCollapsed] = useState(false)
   const [pinnedCollapsed, setPinnedCollapsed] = useState(false)
@@ -260,7 +274,6 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
   const [unsortedCollapsed, setUnsortedCollapsed] = useState(false)
   const [selectedFolderIds, setSelectedFolderIds] = useState<Set<string>>(() => new Set())
   const folderSelectionAnchorRef = useRef<HTMLElement | null>(null)
-  const workspaceDeleteInFlightRef = useRef(false)
   const [pendingDeleteFolderIds, setPendingDeleteFolderIds] = useState<string[] | null>(null)
   const [selectedSessionIds, setSelectedSessionIds] = useState<Set<string>>(() => new Set())
   const [selectedCollectionIds, setSelectedCollectionIds] = useState<Set<string>>(() => new Set())
@@ -269,8 +282,6 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
   const selectionAnchorRowRef = useRef<HTMLElement | null>(null)
   const [pendingBulkDeleteIds, setPendingBulkDeleteIds] = useState<string[] | null>(null)
   const [bulkDeleteFailed, setBulkDeleteFailed] = useState(false)
-  const [bulkDeleting, setBulkDeleting] = useState(false)
-  const bulkDeleteInFlightRef = useRef(false)
   const [unsortedMenuPoint, setUnsortedMenuPoint] = useState<{ x: number; y: number } | null>(null)
   const [recoveryDialogOpen, setRecoveryDialogOpen] = useState(false)
   const [recoveryPreview, setRecoveryPreview] = useState<WorkspaceFolderRecoveryPreview | null>(null)
@@ -475,6 +486,11 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
   const singleWorkspaceDelete = pendingDeleteFolderIds
     ? (pendingDeleteFolderIds.length === 1 ? folders.find((folder) => folder.id === pendingDeleteFolderIds[0]) : undefined)
     : pendingDeleteFolder ?? undefined
+  const workspaceDeleteIds = useMemo(() => pendingDeleteFolderIds ?? (pendingDeleteFolderId === null ? [] : [pendingDeleteFolderId]), [pendingDeleteFolderIds, pendingDeleteFolderId])
+  const deletingFolder = workspaceDeleteIds.some((id) => deletingIds.has(id))
+  const bulkDeleting = pendingBulkDeleteIds?.some((id) => deletingIds.has(id)) ?? false
+  const openDeleteRef = useRef({ workspaces: workspaceDeleteIds, chats: pendingBulkDeleteIds })
+  openDeleteRef.current = { workspaces: workspaceDeleteIds, chats: pendingBulkDeleteIds }
   const workspaceDeleteChatCount = pendingDeleteFolderIds ? pendingDeleteWorkspaceChatCount : pendingDeleteChatCount
   const unsortedExpanded = searchModel.isSearching || !unsortedCollapsed
 
@@ -544,6 +560,11 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
 
   const visibleFolderRows = useCallback(() => Array.from(treeRef.current?.querySelectorAll<HTMLElement>('[data-workspace-id]') ?? []).filter((row) => !row.closest('[hidden], [inert], [aria-hidden="true"]')), [])
 
+  const closeWorkspaceDelete = useCallback(() => {
+    setPendingDeleteFolderIds(null)
+    setPendingDeleteFolderId(null)
+    setDeleteFolderError('')
+  }, [])
   const clearWorkspaceSelection = useCallback(() => {
     setSelectedFolderIds(new Set())
     folderSelectionAnchorRef.current = null
@@ -646,23 +667,29 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
     return () => document.removeEventListener('keydown', clear)
   }, [selectedFolderIds.size, pendingDeleteFolderIds, clearWorkspaceSelection])
 
-  const confirmDeleteWorkspaces = async () => {
-    if (!pendingDeleteFolderIds || workspaceDeleteInFlightRef.current) return
-    workspaceDeleteInFlightRef.current = true
-    setDeletingFolder(true)
+  const confirmWorkspaceDelete = async () => {
+    const ids = workspaceDeleteIds
+    if (ids.length === 0 || !beginDelete(ids)) return
     setDeleteFolderError('')
-    const failure = pendingDeleteFolderIds.length === 1 ? 'The workspace could not be deleted. Try again.' : 'The workspaces could not be deleted. Try again.'
+    const failure = ids.length === 1 ? 'The workspace could not be deleted.' : 'The workspaces could not be deleted.'
+    let deleted = false
+    let error = ''
     try {
-      const ids = pendingDeleteFolderIds
-      if (await deleteFolders(ids)) clearWorkspaceSelection()
+      deleted = pendingDeleteFolderIds ? await deleteFolders(ids) : await deleteFolder(ids[0])
+      const state = useAppStore.getState()
       // Partial deletion: refused workspaces were reported by name and stay selected for another try.
-      else if (ids.some((id) => !useAppStore.getState().folders.some((folder) => folder.id === id))) setPendingDeleteFolderIds(null)
-      else setDeleteFolderError(useAppStore.getState().workspaceDeletionError || failure)
-    } catch (error) {
-      setDeleteFolderError(error instanceof Error && error.message.trim() ? error.message : failure)
-    } finally {
-      workspaceDeleteInFlightRef.current = false
-      setDeletingFolder(false)
+      if (!deleted && ids.every((id) => state.folders.some((folder) => folder.id === id))) error = state.workspaceDeletionError || `${failure} Try again.`
+    } catch (cause) {
+      error = cause instanceof Error && cause.message.trim() ? cause.message : `${failure} Try again.`
+    }
+    endDelete(ids)
+    const open = openDeleteRef.current.workspaces.join('\n') === ids.join('\n')
+    if (error) {
+      if (open) setDeleteFolderError(error)
+      else reportAppFailure(failure, error)
+    } else if (open) {
+      if (deleted && pendingDeleteFolderIds) clearWorkspaceSelection()
+      closeWorkspaceDelete()
     }
   }
 
@@ -728,7 +755,6 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
     if (pendingDeleteFolderId !== null && !pendingDeleteFolder) {
       setPendingDeleteFolderId(null)
       setDeleteFolderError('')
-      setDeletingFolder(false)
     }
   }, [pendingDeleteFolder, pendingDeleteFolderId])
 
@@ -793,23 +819,6 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
       setEditingFolderId(null)
     } else {
       reportAppFailure('The workspace could not be updated.', 'Finish active work and try again.')
-    }
-  }
-
-  const confirmDeleteFolder = async () => {
-    if (!pendingDeleteFolder || deletingFolder) return
-    setDeletingFolder(true)
-    setDeleteFolderError('')
-    try {
-      if (await deleteFolder(pendingDeleteFolder.id)) {
-        setPendingDeleteFolderId(null)
-      } else {
-        setDeleteFolderError(useAppStore.getState().workspaceDeletionError || 'The workspace could not be deleted. Try again.')
-      }
-    } catch (error) {
-      setDeleteFolderError(error instanceof Error && error.message.trim() ? error.message : 'The workspace could not be deleted. Try again.')
-    } finally {
-      setDeletingFolder(false)
     }
   }
 
@@ -1396,25 +1405,26 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
         returnFocusTo={() => rowFocusTarget('data-session-id', pendingBulkDeleteIds?.[0])}
         error={bulkDeleteFailed ? chatDeleteFailure(pendingBulkDeleteIds?.length ?? 0) : ''}
         busy={bulkDeleting}
-        onCancel={() => { if (!bulkDeleteInFlightRef.current) setPendingBulkDeleteIds(null) }}
+        onCancel={() => setPendingBulkDeleteIds(null)}
         onConfirm={() => {
-          if (!pendingBulkDeleteFamilyIds || bulkDeleteInFlightRef.current) return
+          if (!pendingBulkDeleteFamilyIds || !beginDelete(pendingBulkDeleteFamilyIds)) return
           const ids = pendingBulkDeleteFamilyIds
-          bulkDeleteInFlightRef.current = true
-          setBulkDeleting(true)
+          const selected = pendingBulkDeleteIds
           setBulkDeleteFailed(false)
           void (async () => {
             try {
-              if (await deleteSessions(ids)) clearBulkSelection()
+              const deleted = await deleteSessions(ids)
+              // Refusals are also reported as notifications, which is all a closed dialog leaves.
+              if (openDeleteRef.current.chats !== selected) return
+              if (deleted) clearBulkSelection()
               // Partial deletion: refused chats were reported by name and stay selected for another try.
               else if (ids.some((id) => !useAppStore.getState().sessions.some((session) => session.id === id))) setPendingBulkDeleteIds(null)
               else setBulkDeleteFailed(true)
             } catch (cause) {
-              setBulkDeleteFailed(true)
+              if (openDeleteRef.current.chats === selected) setBulkDeleteFailed(true)
               reportAppFailure('Could not confirm chat deletion.', cause instanceof Error ? cause.message : 'Check the chat state before trying again.')
             } finally {
-              bulkDeleteInFlightRef.current = false
-              setBulkDeleting(false)
+              endDelete(ids)
             }
           })()
         }}
@@ -1599,13 +1609,8 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
         busy={deletingFolder}
         error={deleteFolderError || undefined}
         returnFocusTo={() => rowFocusTarget('data-workspace-id', pendingDeleteFolderIds?.[0] ?? pendingDeleteFolderId)}
-        onCancel={() => {
-          if (deletingFolder) return
-          setPendingDeleteFolderIds(null)
-          setPendingDeleteFolderId(null)
-          setDeleteFolderError('')
-        }}
-        onConfirm={() => { void (pendingDeleteFolderIds ? confirmDeleteWorkspaces() : confirmDeleteFolder()) }}
+        onCancel={closeWorkspaceDelete}
+        onConfirm={() => { void confirmWorkspaceDelete() }}
       >
         <p className="mt-2">{singleWorkspaceDelete ? 'The folder on disk is kept.' : 'Workspace directories stay on disk.'}</p>
         {singleWorkspaceDelete?.directory && <p className="mt-1 text-xs" style={{ color: 'var(--text-3)' }}>{singleWorkspaceDelete.directory}</p>}
@@ -1968,19 +1973,6 @@ function PaneColorIcon({ Icon, colors, testId }: { Icon: LucideIcon; colors: str
 function rowFocusTarget(attribute: 'data-session-id' | 'data-workspace-id', id: string | null | undefined): HTMLElement | null {
   if (!id) return null
   return Array.from(document.querySelectorAll<HTMLElement>(`[${attribute}]`)).find((row) => row.getAttribute(attribute) === id) ?? null
-}
-
-// Determinate only when the backend reports per-item progress; otherwise the indeterminate sweep (no fake percentage).
-function DeletionProgressBar({ label, className }: { label: string; className?: string }) {
-  const progress = useAppStore((s) => s.deletionProgress)
-  const row = `flex h-6 min-w-0 items-center justify-between gap-2 rounded-md px-2 text-xs${className ? ` ${className}` : ''}`
-  if (!progress || progress.total <= 0) {
-    return <ProgressFill label={label} indeterminate className={row} />
-  }
-  return <ProgressFill label={label} value={progress.completed} max={progress.total} className={row}>
-    <span className="shrink-0 tabular-nums">{progress.completed} of {progress.total} removed</span>
-    {progress.currentLabel && <span className="truncate" style={{ color: 'var(--text-3)' }}>{progress.currentLabel}</span>}
-  </ProgressFill>
 }
 
 interface WorkspaceFolderRecoveryModalProps {

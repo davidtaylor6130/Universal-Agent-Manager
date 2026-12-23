@@ -477,6 +477,8 @@ export const SessionItem = memo(function SessionItem({ sessionId, session, famil
   const snoozedUntilMs = sessionSummary.snoozedUntilMs
   const isSnoozed = snoozedUntilMs > Date.now()
   const [confirmDelete, setConfirmDelete] = useState(false)
+  const confirmDeleteRef = useRef(confirmDelete)
+  confirmDeleteRef.current = confirmDelete
   const [childBrowserOpen, setChildBrowserOpen] = useState(false)
   const canBrowseGeminiChildren = GEMINI_ENABLED && sessionSummary.providerId === GEMINI_CLI_PROVIDER_ID && !sessionSummary.importedReadOnly && !isSubagentRow && isCefContext()
   const [deleting, setDeleting] = useState(false)
@@ -644,11 +646,11 @@ export const SessionItem = memo(function SessionItem({ sessionId, session, famil
     setDeleting(true)
     setDeleteError('')
     try {
-      if (await deleteSessions(familySessionIds)) {
+      // deleteSessions reports a refusal as a notification too, so it also reaches a user who closed the dialog.
+      if (!await deleteSessions(familySessionIds)) setDeleteError(chatDeleteFailure(1))
+      else if (confirmDeleteRef.current) {
         setConfirmDelete(false)
         rowRef.current?.focus()
-      } else {
-        setDeleteError(chatDeleteFailure(1))
       }
     } catch {
       setDeleteError(chatDeleteFailure(1))

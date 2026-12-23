@@ -676,13 +676,14 @@ function NotificationsPanel({
               title="Remove workspace folder?"
               confirmLabel="Confirm removal"
               busy={busyAction === 'remove-folder'}
+              background
               onCancel={() => setConfirmingFolderId('')}
               onConfirm={() => {
                 if (!confirmingFolder) return
                 setBusyAction('remove-folder')
                 void deleteFolder(confirmingFolder.id).then((deleted) => {
                   if (deleted) setConfirmingFolderId('')
-                  else { setConfirmingFolderId(''); reportAppFailure('The workspace could not be removed.', 'Finish active work and try again.') }
+                  else { setConfirmingFolderId(''); reportAppFailure('The workspace could not be removed.', useAppStore.getState().workspaceDeletionError || 'Finish active work and try again.') }
                 }).catch(() => {
                   setConfirmingFolderId('')
                   reportAppFailure('The workspace could not be removed.', 'Finish active work and try again.')

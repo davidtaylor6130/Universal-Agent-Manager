@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Plus } from 'lucide-react'
 import { FolderTree } from '../sidebar/FolderTree'
 import { listedSessions } from '../../utils/listedSessions'
+import { SidebarDeletionProgress } from '../sidebar/DeletionProgress'
 import { ChatSearchBar } from '../sidebar/ChatSearchBar'
 import { Button, Notice, RowButton } from '../ui'
 import { useAppStore } from '../../store/useAppStore'
@@ -155,6 +156,7 @@ export function Sidebar() {
       >
         {bootstrapPending ? <SidebarLoading /> : <FolderTree searchQuery={searchQuery} deepSearchSessionIds={deepSearch ? deepSearchSessionIds : undefined} filters={filters} />}
       </div>
+      <SidebarDeletionProgress />
       <div
         className="flex-shrink-0 p-3"
         style={{
