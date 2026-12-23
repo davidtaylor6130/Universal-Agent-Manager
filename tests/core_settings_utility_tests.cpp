@@ -2725,7 +2725,7 @@ UAM_TEST(FolderDeleteStopsIdleRuntimesBeforeNativeCleanup)
 	const std::string source = ReadFile(source_root / "src/app/chat_lifecycle_service.cpp");
 	const std::size_t folder_delete = source.find("bool DeleteFolderById");
 	const std::size_t stop = source.find("StopChatRuntimes(app, deleted.chats)", folder_delete);
-	const std::size_t snapshot = source.find("task.snapshot.chats = std::move(deleted.chats)", stop);
+	const std::size_t snapshot = source.find("task.snapshot.chats = TakeDeletedChats(app, task.deleted_ids)", stop);
 	const std::size_t cleanup = source.find("bool uam::CleanupWorkspaceDeletion", snapshot);
 
 	UAM_ASSERT(folder_delete != std::string::npos);
@@ -4061,6 +4061,36 @@ UAM_TEST(TemporarySideChatCleanupRemovesOneSideChatPerPoll)
 	UAM_ASSERT(!uam::PollTemporarySideChatCleanup(app));
 	UAM_ASSERT_EQ(app.chats.size(), std::size_t{1});
 	UAM_ASSERT(ChatDomainService().FindChatById(app, parent.id) != nullptr);
+}
+
+// The bridge deletes on its own thread, so the poll that finds a stopped side chat must not run the deletion itself.
+UAM_TEST(TemporarySideChatCleanupHandsTheDeletionToTheBridge)
+{
+	TempDir temp("uam-side-cleanup-background");
+	uam::AppState app;
+	app.data_root = temp.root;
+	ChatSession parent = ChatDomainService().CreateNewChat("project", "codex-cli");
+	parent.workspace_directory = temp.root.string();
+	app.chats.push_back(parent);
+	std::string side_id;
+	UAM_ASSERT(uam::CreateTemporarySideChat(app, parent.id, &side_id));
+	UAM_ASSERT(uam::RequestTemporarySideChatCleanup(app, side_id));
+	std::vector<std::string> started;
+	bool busy = true;
+	app.delete_side_chat_in_background = [&](const std::string& chat_id)
+	{
+		started.push_back(chat_id);
+		return !busy;
+	};
+	UAM_ASSERT(!uam::PollTemporarySideChatCleanup(app));
+	UAM_ASSERT(!uam::PollTemporarySideChatCleanup(app)); // A refused start keeps its retry delay.
+	UAM_ASSERT_EQ(started, (std::vector<std::string>{side_id}));
+	busy = false;
+	ChatDomainService().FindChatById(app, side_id)->side_cleanup_retry_time_s = 0.0;
+	UAM_ASSERT(uam::PollTemporarySideChatCleanup(app));
+	UAM_ASSERT_EQ(started.size(), std::size_t{2});
+	UAM_ASSERT(ChatDomainService().FindChatById(app, side_id) != nullptr);
+	UAM_ASSERT(fs::exists(AppPaths::UamChatFilePath(temp.root, side_id)));
 }
 
 UAM_TEST(TemporarySideChatCleanupSaveFailureKeepsItsRecoveryMetadata)

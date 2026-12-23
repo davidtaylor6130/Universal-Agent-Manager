@@ -1087,7 +1087,7 @@ void UamQueryHandler::HandleRefreshLocalNativeMedia(CefRefPtr<CefBrowser> browse
 		ChatSession* current = ChatDomainService().FindChatById(m_app, id);
 		if (request->stop_requested() || pending == m_nativeHistoryRequests.end() || pending->second != request ||
 		    m_app.data_root != root || !current || current->metadata_incarnation != incarnation || current->created_at != birth ||
-		    !current->messages_loaded || current->imported_read_only || m_workspaceDeletionPending || m_app.deletion_progress ||
+		    !current->messages_loaded || current->imported_read_only ||
 		    m_app.pending_chat_save_at_by_chat_id.contains(id) || m_app.pending_chat_save_tasks.contains(id) ||
 		    m_app.worktree_operation_chat_ids.contains(id) ||
 		    uam::runtime_orch_impl::ChatNeedsTranscriptPreserved(m_app, *current) ||
@@ -1240,7 +1240,7 @@ std::function<ChatSession*()> UamQueryHandler::CaptureUnconfirmedNativeMediaOwne
 		auto* current = same_owner();
 		if (pending == m_unconfirmedNativeMediaHistory.end() || pending->second.observation != observation || !current ||
 		    RemoteNativeMediaMetadata(root, *current) != metadata || uam::StateSerializer::MessageDigest(*current, false) != digest ||
-		    m_workspaceDeletionPending || m_app.deletion_progress || m_nativeHistoryRequests.contains(chat_id) ||
+		    m_nativeHistoryRequests.contains(chat_id) ||
 		    m_app.pending_chat_save_at_by_chat_id.contains(chat_id) || m_app.pending_chat_save_tasks.contains(chat_id) ||
 		    m_app.worktree_operation_chat_ids.contains(chat_id) || uam::runtime_orch_impl::ChatNeedsTranscriptPreserved(m_app, *current)) return nullptr;
 		return current;
@@ -1445,7 +1445,7 @@ void UamQueryHandler::HandleRefreshRemoteGeminiMedia(CefRefPtr<CefBrowser> brows
 		const auto pending = m_nativeHistoryRequests.find(id);
 		auto* current = same_owner();
 		if (!current || request->stop_requested() || pending == m_nativeHistoryRequests.end() || pending->second != request ||
-		    m_workspaceDeletionPending || m_app.deletion_progress || m_app.pending_chat_save_at_by_chat_id.contains(id) ||
+		    m_app.pending_chat_save_at_by_chat_id.contains(id) ||
 		    m_app.pending_chat_save_tasks.contains(id) || m_app.worktree_operation_chat_ids.contains(id) ||
 		    uam::runtime_orch_impl::ChatNeedsTranscriptPreserved(m_app, *current) ||
 		    RemoteNativeMediaMetadata(root, *current) != metadata || uam::StateSerializer::MessageDigest(*current, false) != original_digest ||
@@ -2606,7 +2606,7 @@ void UamQueryHandler::SavePassiveChatMetadata(CefRefPtr<CefBrowser> browser, con
 		ChatSession* current = ChatDomainService().FindChatById(m_app, id);
 		if (pending == m_passiveMetadataSaves.end() || pending->second.lock() != request || m_app.data_root != root ||
 		    !current || !current->imported_read_only || current->metadata_incarnation != incarnation || current->created_at != birth ||
-		    m_workspaceDeletionPending || m_app.deletion_progress || m_app.worktree_operation_chat_ids.contains(id) ||
+		    m_app.worktree_operation_chat_ids.contains(id) ||
 		    m_app.pending_chat_save_at_by_chat_id.contains(id) || m_app.pending_chat_save_tasks.contains(id) ||
 		    ChatRepository::ChatMetadataFingerprint(root, *current) != metadata ||
 		    ChatRepository::ChatStorageRevision(root, id) != revision ||
@@ -2863,7 +2863,7 @@ void UamQueryHandler::HandleSetChatSnoozedUntil(CefRefPtr<CefBrowser> browser, c
 		    if (current == nullptr || m_app.data_root != data_root || current->snoozed_until_ms != previous_until ||
 		        current->last_opened_at != metadata.last_opened_at || current->interaction_at != previous_interaction ||
 		        current->attention_revision != metadata.attention_revision || current->settled_at != previous_settled ||
-		        m_workspaceDeletionPending || m_app.worktree_operation_chat_ids.contains(metadata.id) || m_app.pending_chat_save_tasks.contains(metadata.id) ||
+		        m_app.worktree_operation_chat_ids.contains(metadata.id) || m_app.pending_chat_save_tasks.contains(metadata.id) ||
 		        !ChatDomainService().ValidateChatSnooze(m_app, metadata.id, metadata.snoozed_until_ms, &validation_error))
 		    { result = uam::query_handler_async::AsyncFailure(409, validation_error.empty() ? "The chat changed, so its current wake time was kept." : validation_error); return; }
 		    if (!ChatRepository::PublishPreparedChatSave(*prepared, true, current))

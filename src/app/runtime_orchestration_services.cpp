@@ -388,6 +388,13 @@ namespace
 		return true;
 	}
 
+	/// <summary>Held from reading the tombstones to saving them, because deletions and imports change them on their own threads.</summary>
+	std::mutex& NativeImportTombstonesMutex()
+	{
+		static std::mutex mutex;
+		return mutex;
+	}
+
 	NativeImportTombstones LoadNativeImportTombstones(const fs::path& data_root)
 	{
 		NativeImportTombstones result;
@@ -3242,6 +3249,7 @@ bool ChatHistorySyncService::AddNativeImportTombstones(
 	{
 		return true;
 	}
+	const std::lock_guard<std::mutex> lock(NativeImportTombstonesMutex());
 	NativeImportTombstones tombstones = LoadNativeImportTombstones(data_root);
 	if (!tombstones.available)
 	{
@@ -3316,6 +3324,7 @@ bool ChatHistorySyncService::RemoveNativeImportTombstones(
 	{
 		return true;
 	}
+	const std::lock_guard<std::mutex> lock(NativeImportTombstonesMutex());
 	NativeImportTombstones tombstones = LoadNativeImportTombstones(data_root);
 	if (!tombstones.available) return false;
 	std::unordered_set<std::string>& keys = tombstones.keys;
@@ -3330,6 +3339,7 @@ std::unordered_set<std::string> ChatHistorySyncService::RecordNativeFormatRefusa
 {
 	std::unordered_set<std::string> already_reported;
 	if (refusals.empty()) return already_reported;
+	const std::lock_guard<std::mutex> lock(NativeImportTombstonesMutex());
 	NativeImportTombstones tombstones = LoadNativeImportTombstones(data_root);
 	// An unreadable record reports everything again rather than hiding a refusal.
 	if (!tombstones.available) return already_reported;

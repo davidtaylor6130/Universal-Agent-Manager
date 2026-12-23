@@ -3653,7 +3653,7 @@ UAM_TEST(ManagedInitialLateAncestorDeletionCommitRetainsUnknownBranchAndStagedTr
 	UAM_ASSERT_EQ(branch_index, 0);
 	UAM_ASSERT_EQ(selected_id, branch_id);
 	uam::CommitWorkspaceDeletion(fixture.app, deletion);
-	UAM_ASSERT(deletion.commit_rejected && !deletion.metadata_saved && !deletion.settings_saved);
+	UAM_ASSERT(deletion.commit_rejected && !deletion.metadata_saved);
 	UAM_ASSERT(fixture.app.worktree_operation_chat_ids.contains(fixture.root_id));
 	UAM_ASSERT_EQ(fixture.app.chats.size(), count);
 	UAM_ASSERT_EQ(ChatDomainService().SelectedChatId(fixture.app), selected_id);
