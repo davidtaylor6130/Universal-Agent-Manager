@@ -387,6 +387,77 @@ describe('UpdatesPanel', () => {
     }
   })
 
+  it('alerts again when a retry fails with the same message', async () => {
+    const host = document.createElement('div')
+    const root = createRoot(host)
+    const failed = [{ providerId: 'codex-cli', name: 'Codex CLI', status: 'failed' as const, message: 'npm exited with 1', output: 'log' }]
+    try {
+      await act(async () => root.render(<UpdatesPanel monitor={monitor()} onClose={vi.fn()} />))
+      await act(async () => root.render(<UpdatesPanel monitor={monitor({ providerUpdateResults: failed })} onClose={vi.fn()} />))
+      expect(appFailures).toHaveLength(1)
+      // The same outcome in a later snapshot is not a new failure.
+      await act(async () => root.render(<UpdatesPanel monitor={monitor({ providerUpdateResults: [...failed] })} onClose={vi.fn()} />))
+      expect(appFailures).toHaveLength(1)
+      await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Retry Codex CLI update to 0.130.0"]')!.click())
+      expect(host.querySelector('.uam-update-row--error')).toBeNull()
+      await act(async () => root.render(<UpdatesPanel monitor={monitor({ providerUpdateResults: [...failed] })} onClose={vi.fn()} />))
+      expect(appFailures).toHaveLength(2)
+      expect(host.querySelector('.uam-update-row--error')?.textContent).toContain('Codex CLI update failed')
+      // An update started elsewhere clears the result while it runs, so its failure counts too.
+      await act(async () => root.render(<UpdatesPanel monitor={monitor({ providerUpdateResults: [] })} onClose={vi.fn()} />))
+      await act(async () => root.render(<UpdatesPanel monitor={monitor({ providerUpdateResults: [...failed] })} onClose={vi.fn()} />))
+      expect(appFailures).toHaveLength(3)
+    } finally {
+      act(() => root.unmount())
+    }
+  })
+
+  it('offers a newer update after an earlier one finished in the same panel', async () => {
+    vi.useFakeTimers()
+    const host = document.createElement('div')
+    const root = createRoot(host)
+    const succeeded = [{ providerId: 'codex-cli', name: 'Codex CLI', status: 'succeeded' as const, message: 'Updated' }]
+    const offer = (currentVersion: string, latestVersion: string) => [{ ...monitor().updates[0], currentVersion, latestVersion }]
+    try {
+      await act(async () => root.render(<UpdatesPanel monitor={monitor()} onClose={vi.fn()} />))
+      await act(async () => root.render(<UpdatesPanel monitor={monitor({ providerUpdateResults: succeeded })} onClose={vi.fn()} />))
+      await act(async () => { await vi.advanceTimersByTimeAsync(3_000) })
+      expect(host.querySelector('.uam-update-row')).toBeNull()
+      await act(async () => root.render(<UpdatesPanel monitor={monitor({ providerUpdateResults: succeeded, updates: offer('0.130.0', '0.131.0') })} onClose={vi.fn()} />))
+      expect(host.querySelector('button[aria-label="Update Codex CLI to 0.131.0"]')).not.toBeNull()
+      // An install that only reaches an intermediate version leaves the rest of the update on offer.
+      await act(async () => root.render(<UpdatesPanel monitor={monitor({ providerUpdateResults: [{ ...succeeded[0], message: 'Updated again' }], updates: offer('0.130.5', '0.131.0') })} onClose={vi.fn()} />))
+      await act(async () => { await vi.advanceTimersByTimeAsync(3_000) })
+      expect(host.querySelector('button[aria-label="Update Codex CLI to 0.131.0"]')).not.toBeNull()
+    } finally {
+      act(() => root.unmount())
+      vi.useRealTimers()
+    }
+  })
+
+  it.each([
+    ['fails', { ok: false, error: 'Host unreachable.' }, 'Host unreachable.'],
+    ['is held back by host work', { ok: false, code: 423, error: 'Work is running on lab.' }, 'Work is running on lab.'],
+  ])('alerts when an SSH helper %s after Update everything outlives the panel', async (_name, reply, detail) => {
+    const host = document.createElement('div')
+    const root = createRoot(host)
+    let finish!: (result: { ok: boolean; error?: string }) => void
+    const state = monitor({
+      updates: [...monitor().updates, { id: 'remote-helper-lab', remoteHostId: 'lab', name: 'Homelab SSH helper', currentVersion: '5.2.2', latestVersion: '5.2.3', url: '', installable: true }],
+      applyRemoteHelperUpdate: vi.fn(() => new Promise<{ ok: boolean; error?: string }>((resolve) => { finish = resolve })),
+      installProviderUpdates: vi.fn(async () => ({ ok: false, error: 'Another update is running.' })),
+    })
+    await act(async () => root.render(<UpdatesPanel monitor={state} onClose={vi.fn()} />))
+    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Update everything"]')!.click())
+    act(() => root.unmount())
+    expect(appFailures).toEqual([])
+    await act(async () => finish(reply))
+    expect(reportedText()).toContain('Homelab SSH helper update failed')
+    expect(reportedText()).toContain(detail)
+    expect(reportedText()).toContain('Codex CLI update failed Another update is running.')
+    expect(appFailures).toHaveLength(2)
+  })
+
   it('updates every installable item from one button', async () => {
     const host = document.createElement('div')
     const root = createRoot(host)
