@@ -64,7 +64,8 @@ using JsonArrayElementConsumer = std::function<void(JsonValue element, std::size
 /// <summary>ParseJson for a document dominated by one root array: each of its elements goes to the consumer as soon as it is
 /// read and the returned root keeps the array empty, so the whole array is never held as one tree.</summary>
 /// A null result means the document is invalid; elements already consumed must then be discarded.
-std::optional<JsonValue> ParseJsonStreamingArray(std::string_view text, std::string_view array_key, const JsonArrayElementConsumer& consume);
+/// The root field named skipped_key is passed over and left out, without checking more of it than where it ends.
+std::optional<JsonValue> ParseJsonStreamingArray(std::string_view text, std::string_view array_key, const JsonArrayElementConsumer& consume, std::string_view skipped_key = {});
 std::string SerializeJson(const JsonValue& value);
 /// <summary>Checks the exact escaped output size before allocating; throws length_error when the limit is exceeded.</summary>
 std::string SerializeJson(const JsonValue& value, std::size_t max_bytes);

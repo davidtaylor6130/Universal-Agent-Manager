@@ -24,8 +24,8 @@ class JsonParser
 	{
 	}
 
-	JsonParser(std::string_view input, std::string_view streamed_key, const JsonArrayElementConsumer& consume)
-	    : input_(input), streamed_key_(streamed_key), consume_(&consume)
+	JsonParser(std::string_view input, std::string_view streamed_key, const JsonArrayElementConsumer& consume, std::string_view skipped_key)
+	    : input_(input), streamed_key_(streamed_key), skipped_key_(skipped_key), consume_(&consume)
 	{
 	}
 
@@ -138,10 +138,14 @@ class JsonParser
 			}
 
 			SkipWhitespace();
-			// The first of two equal keys wins, as it does without streaming.
-			const bool streamed = root && Peek() == '[' && key == streamed_key_ && !out.object_value.contains(key);
-			JsonValue value = streamed ? StreamArray() : ParseValue();
-			out.object_value.emplace(key, std::move(value));
+			if (root && !skipped_key_.empty() && key == skipped_key_) SkipValue();
+			else
+			{
+				// The first of two equal keys wins, as it does without streaming.
+				const bool streamed = root && Peek() == '[' && key == streamed_key_ && !out.object_value.contains(key);
+				JsonValue value = streamed ? StreamArray() : ParseValue();
+				out.object_value.emplace(key, std::move(value));
+			}
 			SkipWhitespace();
 
 			if (Consume('}'))
@@ -215,6 +219,40 @@ class JsonParser
 			if (!Consume(',')) error_ = true;
 		}
 		return out;
+	}
+
+	void SkipValue()
+	{
+		std::size_t depth = 0;
+		do
+		{
+			SkipWhitespace();
+			const char ch = Peek();
+			if (ch == '"') SkipString();
+			else if (ch == '{' || ch == '[') { ++depth; ++pos_; }
+			else if (depth != 0 && (ch == '}' || ch == ']')) { --depth; ++pos_; }
+			else if (depth != 0 && (ch == ',' || ch == ':')) ++pos_;
+			else
+			{
+				const std::size_t end = std::min(input_.find_first_of(",:{}[]\" \t\r\n", pos_), input_.size());
+				if (end == pos_) error_ = true;
+				pos_ = end;
+			}
+		} while (!error_ && depth != 0);
+	}
+
+	void SkipString()
+	{
+		const std::size_t begin = pos_ + 1;
+		for (std::size_t end = input_.find('"', begin); end != std::string_view::npos; end = input_.find('"', end + 1))
+		{
+			std::size_t text_end = end;
+			while (text_end > begin && input_[text_end - 1] == '\\') --text_end;
+			if ((end - text_end) % 2 != 0) continue; // An odd run of backslashes escapes this quote.
+			pos_ = end + 1;
+			return;
+		}
+		error_ = true;
 	}
 
 	JsonValue ParseBool()
@@ -555,6 +593,7 @@ class JsonParser
 
 	std::string_view input_;
 	std::string_view streamed_key_;
+	std::string_view skipped_key_;
 	const JsonArrayElementConsumer* consume_ = nullptr;
 	std::size_t pos_ = 0;
 	bool error_ = false;
@@ -820,9 +859,9 @@ std::optional<JsonValue> ParseJson(std::string_view text)
 	return parser.Parse();
 }
 
-std::optional<JsonValue> ParseJsonStreamingArray(std::string_view text, std::string_view array_key, const JsonArrayElementConsumer& consume)
+std::optional<JsonValue> ParseJsonStreamingArray(std::string_view text, std::string_view array_key, const JsonArrayElementConsumer& consume, std::string_view skipped_key)
 {
-	uam::json_runtime_detail::JsonParser parser(text, array_key, consume);
+	uam::json_runtime_detail::JsonParser parser(text, array_key, consume, skipped_key);
 	return parser.Parse();
 }
 

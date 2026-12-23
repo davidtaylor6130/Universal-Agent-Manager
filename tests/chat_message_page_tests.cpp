@@ -1,6 +1,7 @@
 #include "test_harness.h"
 #include "common/chat/chat_message_page_index.h"
 #include "common/runtime/json_runtime.h"
+#include "app/transcript_retention_service.h"
 #include <array>
 #include <chrono>
 #include <limits>
@@ -366,6 +367,45 @@ UAM_TEST(OpeningALargeChatHoldsOneMessageTreeAtATime)
 	}
 	for (const std::string& damaged : {text.substr(0, text.size() / 2), std::string(R"({"messages":[1,]})"), std::string(R"({"messages":[1 2]})"), std::string(R"({"messages":[1}})")})
 		UAM_ASSERT(!ParseJsonStreamingArray(damaged, "messages", [](JsonValue, std::size_t, std::size_t) {}));
+}
+
+UAM_TEST(PassingOverARootFieldLeavesEverythingElse)
+{
+	const auto without = [](const std::string& text) { return ParseJsonStreamingArray(text, "messages", [](JsonValue, std::size_t, std::size_t) {}, "tail"); };
+	const std::string expected = SerializeJson(*ParseJson(R"({"a":{"tail":1},"z":[2]})"));
+	for (const std::string_view skipped : {R"("text \\\" , ] } \\")", R"("")", "-12.5e3", "null", "true", "{}", "[]", R"([ 1 , {"tail" : "}]\"" } , [ ] ])", R"({"page":{"messages":[{"content":"\\"}]}})"})
+		for (const std::string& text : {R"({"a":{"tail":1},"tail":)" + std::string(skipped) + R"(,"z":[2]})", R"({"tail" : )" + std::string(skipped) + R"( , "a":{"tail":1},"z":[2]})",
+		         R"({"a":{"tail":1},"z":[2],"tail":)" + std::string(skipped) + "}"})
+		{
+			UAM_ASSERT(ParseJson(text));
+			const std::optional<JsonValue> value = without(text);
+			UAM_ASSERT(value);
+			UAM_ASSERT_EQ(SerializeJson(*value), expected);
+		}
+	for (const std::string& damaged : {R"({"tail":)", R"({"tail":"text)", R"({"tail":"text\"})", R"({"tail":[1,2)", R"({"tail":})", R"({"tail":[1]]})", R"({"tail":1 2})"}) UAM_ASSERT(!without(damaged));
+}
+
+UAM_TEST(ListingAChatPassesOverTheNewestMessagesInItsSummary)
+{
+	TempDir temp("uam-list-summary-tail");
+	const ChatSession chat = LargeChat(3);
+	const std::shared_ptr<PreparedChatSave> prepared = ChatRepository::PrepareChatSave(temp.root, chat);
+	UAM_ASSERT(uam::MessageTailCache::Attach(temp.root, chat, prepared));
+	UAM_ASSERT(ChatRepository::PublishPreparedChatSave(prepared));
+	const fs::path summary = AppPaths::UamChatSummaryFilePath(temp.root, chat.id);
+	nlohmann::json changed = nlohmann::json::parse(ReadFile(summary));
+	UAM_ASSERT_EQ(changed["frontendMessageTail"]["page"]["messages"].size(), std::size_t{3});
+	changed["title"] = "Read from the summary";
+	changed["frontendMessageTail"] = "@";
+	// Not JSON inside the newest messages: only a reader that parses them would turn to the chat file.
+	std::string text = changed.dump();
+	text.replace(text.find("\"@\""), 3, "{\"page\":[1x]}");
+	UAM_ASSERT(!ParseJson(text));
+	UAM_ASSERT(uam::io::WriteTextFile(summary, text));
+	const std::vector<ChatSession> chats = ChatRepository::LoadLocalChatSummaries(temp.root);
+	UAM_ASSERT_EQ(chats.size(), std::size_t{1});
+	UAM_ASSERT_EQ(chats.front().title, std::string("Read from the summary"));
+	UAM_ASSERT_EQ(chats.front().persisted_message_count, chat.messages.size());
 }
 
 UAM_TEST(SavedChatScanFindsTheSameMessagesInAnyLayout)

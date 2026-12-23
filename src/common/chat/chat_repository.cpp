@@ -229,6 +229,8 @@ namespace
 	constexpr std::string_view kChatSummarySourceSizeField = "summary_source_size";
 	constexpr std::string_view kChatSmallModelModeField = "small_model_mode";
 	constexpr std::string_view kChatMessagesField = "messages";
+	// Most of a summary file. Only the message tail cache reads it, so listing chats passes over it.
+	constexpr std::string_view kChatSummaryMessageTailField = "frontendMessageTail";
 
 	MessageRole ParseLegacyMessageRoleFromFilename(const fs::path& message_file)
 	{
@@ -2049,7 +2051,7 @@ namespace
 		{
 			++message_elements;
 			if (include_messages && element.type == JsonValue::Type::Object) parsed_messages.push_back(JsonToMessage(element));
-		});
+		}, kChatSummaryMessageTailField);
 		if (!root_opt || root_opt->type != JsonValue::Type::Object)
 		{
 			return {std::nullopt, "contains invalid JSON"};
