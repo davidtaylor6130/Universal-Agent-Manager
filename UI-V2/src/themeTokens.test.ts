@@ -85,6 +85,16 @@ describe('one common style', () => {
     expect(source('./components/sidebar/SessionItem.tsx')).not.toContain("color: 'var(--warning)'")
   })
 
+  it('fades message box chips that do not fit instead of cutting them', () => {
+    expect(styles).toMatch(/\.uam-composer-status-chips \{[^}]*mask-image: linear-gradient/)
+    expect(source('./components/layout/panels.css')).toContain('.uam-np-model[data-highlight="true"]:not([data-selected="true"])')
+  })
+
+  it('titles a failed read without a full stop', () => {
+    for (const file of ['./components/layout/VcsCommitPanel.tsx', './components/settings/AutomationSettings.tsx', './components/settings/AutomationSchedules.tsx', './components/sidebar/GeminiChildBrowser.tsx', './components/chat/SecretRequestCard.tsx'])
+      expect(source(file), file).not.toMatch(/title="[^"]*\."/)
+  })
+
   it('keeps the commit panel flat like the other side panels', () => {
     const review = source('./components/shared/review.css')
     expect(review.match(/^\.uam-rv-panel \{/gm)).toHaveLength(1)

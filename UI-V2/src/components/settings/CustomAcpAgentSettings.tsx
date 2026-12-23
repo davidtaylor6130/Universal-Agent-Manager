@@ -231,10 +231,10 @@ export const CustomAcpAgentSettings = /* @__PURE__ */ forwardRef<CustomAcpAgentS
       <Reveal open={draft !== null}>
         {draft && (
           <SettingsSection title={selectedId === NEW_AGENT ? 'New agent' : current?.name ?? 'Agent'} actions={<>
-              {current && <Button size="sm" variant="danger" disabled={saving || removing} onClick={() => setConfirmRemove(true)}>Remove</Button>}
+              {current && <Button size="sm" variant="danger" disabled={saving || removing} onClick={() => setConfirmRemove(true)}>Remove agent</Button>}
               <Button size="sm" disabled={saving || (!dirty && selectedId !== NEW_AGENT)}
                 onClick={() => selectedId === NEW_AGENT ? select(null) : setDraft(draftFrom(current))}>Discard</Button>
-              <SaveButton saving={saving} disabled={(!dirty && selectedId !== NEW_AGENT) || saving || Boolean(environmentError)} onClick={() => void save()}>Save</SaveButton>
+              <SaveButton saving={saving} disabled={(!dirty && selectedId !== NEW_AGENT) || saving || Boolean(environmentError)} onClick={() => void save()}>Save agent</SaveButton>
             </>}>
             <SettingsField label="Name" htmlFor="custom-acp-name">
               <input id="custom-acp-name" className={field} value={draft.displayName} placeholder="Custom ACP agent" maxLength={80} disabled={saving}

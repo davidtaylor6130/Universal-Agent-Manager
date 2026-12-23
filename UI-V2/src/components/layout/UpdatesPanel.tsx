@@ -303,6 +303,7 @@ export function UpdatesPanel({ monitor, onClose, closing = false }: { monitor: U
                   </span>}
                   {update.url && !succeeded && (
                     <IconButton
+                      className="shrink-0"
                       size="sm"
                       icon={<ArrowUpRight size={14} />}
                       label={`Release notes for ${update.name} ${update.latestVersion}`}
@@ -314,6 +315,7 @@ export function UpdatesPanel({ monitor, onClose, closing = false }: { monitor: U
                     <Loader2 size={14} aria-hidden className="shrink-0 animate-spin" style={{ color: 'var(--accent)' }} />
                   ) : !succeeded && (helper || providerInstallable) && (
                     <IconButton
+                      className="shrink-0"
                       size="sm"
                       icon={<Download size={14} />}
                       label={`Update ${update.name} to ${update.latestVersion}`}
@@ -322,7 +324,7 @@ export function UpdatesPanel({ monitor, onClose, closing = false }: { monitor: U
                       onClick={install}
                     />
                   )}
-                  {!succeeded && <IconButton size="sm" icon={<X size={14} />} label={`Dismiss ${update.name} ${update.latestVersion}`} onClick={dismiss} />}
+                  {!succeeded && <IconButton className="shrink-0" size="sm" icon={<X size={14} />} label={`Dismiss ${update.name} ${update.latestVersion}`} onClick={dismiss} />}
                 </>
               )
               return (

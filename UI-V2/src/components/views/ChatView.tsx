@@ -3887,7 +3887,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
           <div ref={scrollRef} className="uam-chat-transcript relative z-0 h-full overflow-auto" data-copy-surface="chat" onScroll={handleScroll}>
             <div ref={transcriptContentRef} className="uam-chat-content w-full py-4" style={{ paddingBottom: 'calc(var(--composer-dock-h, 0px) + 16px)' }}>
               {chatHistoryError && (
-                <Notice tone="error" role="status" dismissible={false} title={historyRefreshFailed ? 'Chat history did not refresh.' : 'Chat history did not load.'} actions={
+                <Notice tone="error" role="status" dismissible={false} title={historyRefreshFailed ? 'Chat history did not refresh' : 'Chat history did not load'} actions={
                   <Button size="sm" variant="secondary" loading={chatHistoryRetryingIds.has(session.id)} onClick={() => void retryChatHistory(session.id)}>
                     {historyRefreshFailed ? 'Reload history' : 'Retry'}
                   </Button>
@@ -4358,7 +4358,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                   )}
                 </div>
                 <span className="inline-flex min-w-0 items-center gap-1 truncate text-xs" title={workspaceDirectory}>
-                  <span className="max-w-[12rem] shrink-0 truncate">{workspaceName}</span>
+                  <span className="uam-composer-workspace-name min-w-0 max-w-[12rem] truncate">{workspaceName}</span>
                   {(composerBranch || composerChosenBase) && (!composerChosenBase
                     ? <ChatBranchPicker key={`${composerBranchScope}:${composerVcsType}`} chatId={session.id} branch={composerBranch} vcsType={composerVcsType} disabled={!canSwitchComposerBranch || branchSwitchDisabled} displayOnly={!canSwitchComposerBranch} pendingBranch={session.pendingGitBranch} disabledReason={composerBranchSwitchReason || branchSwitchDisabledReason} onSwitched={handleBranchSwitched} />
                     : <Tooltip label={`Starts from ${composerChosenBase}.${composerBranch ? ` Local copy is on ${composerBranch}.` : ''}`}>

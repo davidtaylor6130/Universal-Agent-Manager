@@ -60,7 +60,7 @@ describe('Automation settings', () => {
     act(() => root.render(<AutomationSettings />))
     await flush()
     const access = host.querySelector('section[aria-label="API access"]')!
-    expect(access.textContent).toContain('Automation tokens did not load.')
+    expect(access.textContent).toContain('Automation tokens did not load')
     expect(access.textContent).not.toContain('No automation tokens.')
     failing = false
     act(() => [...access.querySelectorAll('button')].find(item => item.textContent === 'Retry')!.click())

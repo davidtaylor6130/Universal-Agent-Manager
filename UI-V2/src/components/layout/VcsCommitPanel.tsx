@@ -945,7 +945,7 @@ export function VcsCommitPanel() {
         ) : <p className="px-3 py-3 text-xs">Select a chat to review recorded edits.</p>
       ) : <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
         <div className="shrink-0 px-3 pt-3">
-          {status.error && <Notice tone="error" title="Changes did not load." dismissible={false}
+          {status.error && <Notice tone="error" title="Changes did not load" dismissible={false}
             actions={<Button size="sm" disabled={loading} onClick={() => { void refresh(selectedVcsType, true) }}>Retry</Button>}>{status.error}</Notice>}
           {notice ? <Notice tone={noticeTone} dismissible={false}>
             {notice}

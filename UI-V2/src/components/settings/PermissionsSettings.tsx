@@ -33,13 +33,13 @@ export function PermissionsSettings() {
   const [loadError, setLoadError] = useState<{ title: string; detail: string } | null>(null)
   const refresh = async () => {
     setBusy(true)
-    let title = 'Permissions were not checked.'
+    let title = 'Permissions were not checked'
     try {
       const response = await sendToCEF<PermissionState>({ action: 'getAppPermissions' })
       if (!response.ok || !response.data) throw new Error(response.error || 'Permission checks require the desktop app.')
       setPermissions(response.data)
       if (COMPUTER_USE_ENABLED) {
-        title = 'Computer Use permissions were not checked.'
+        title = 'Computer Use permissions were not checked'
         const result = await sendToCEF<ComputerPermissions>({ action: 'checkComputerUsePermissions' })
         if (!result.ok || !result.data) throw new Error(result.error || 'Could not check Computer Use permissions.')
         setComputer(result.data)

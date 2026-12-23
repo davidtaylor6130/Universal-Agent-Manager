@@ -1,5 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react'
-import { Check, ChevronDown, ChevronRight, Folder as FolderIcon } from 'lucide-react'
+import { Check, ChevronDown, ChevronRight, Folder as FolderIcon, Search } from 'lucide-react'
 import type { Folder } from '../../types/session'
 import type { ResourceCollection } from '../../types/resourceCollection'
 import type { CustomIcon as Icon } from '../../types/customIcon'
@@ -150,8 +150,11 @@ export function WorkspacePicker({ folders, collections, executionHostId, value, 
     </button>
     {open && <ViewportMenu ref={menuRef} anchorRef={triggerRef} manageFocus={false} onRequestClose={() => close()} onKeyDown={onKeyDown}
       style={{ minWidth: Math.max(triggerRef.current?.getBoundingClientRect().width ?? 0, 260), maxHeight: 320 }}>
-      <input ref={searchRef} type="search" aria-label="Search workspaces" aria-controls={listId} aria-activedescendant={visible.length ? `${listId}-option-${activeIndex}` : undefined} value={query}
-        onChange={(event) => { setQuery(event.target.value); setActiveKey('') }} className="uam-field mb-1 w-full" placeholder="Search workspaces" />
+      <div className="relative p-1">
+        <Search size={14} aria-hidden className="pointer-events-none absolute" style={{ left: 13, top: '50%', transform: 'translateY(-50%)', color: 'var(--text-3)' }} />
+        <input ref={searchRef} type="search" aria-label="Search workspaces" aria-controls={listId} aria-activedescendant={visible.length ? `${listId}-option-${activeIndex}` : undefined} value={query}
+        onChange={(event) => { setQuery(event.target.value); setActiveKey('') }} className="uam-field w-full" style={{ paddingLeft: 30 }} placeholder="Search workspaces" />
+      </div>
       <div id={listId} role="listbox" aria-label={label}>
         {filtered.map((row, index) => {
           const optionIndex = optionIndexByKey.get(row.key) ?? -1

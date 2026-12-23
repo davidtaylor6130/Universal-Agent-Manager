@@ -175,7 +175,7 @@ export function MenuSelect({
         className="uam-menu-select__trigger flex w-full items-center justify-between gap-2 text-left"
       >
         <span className="flex min-w-0 items-center gap-2 truncate">
-          {selected?.icon && <span data-menu-select-icon aria-hidden className="shrink-0">{selected.icon}</span>}
+          {selected?.icon && <span data-menu-select-icon aria-hidden className="inline-flex shrink-0 items-center">{selected.icon}</span>}
           <span className="truncate" style={selected ? undefined : { color: 'var(--text-2)' }}>{selected?.label ?? placeholder ?? value}</span>
         </span>
         <ChevronDown className={open ? 'uam-menu-select__chevron is-open' : 'uam-menu-select__chevron'} size={14} aria-hidden />
@@ -209,7 +209,7 @@ export function MenuSelect({
               }}
               className={`uam-menu-select__option flex w-full items-start gap-2 rounded-sm px-2 py-2 text-left text-sm${option.value === value ? ' is-selected' : ''}`}
             >
-              {option.icon && <span data-menu-select-icon aria-hidden className="mt-0.5 shrink-0">{option.icon}</span>}
+              {option.icon && <span data-menu-select-icon aria-hidden className="mt-0.5 inline-flex shrink-0 items-center">{option.icon}</span>}
               <span className="min-w-0 flex-1" style={matchTriggerWidth ? { overflowWrap: 'anywhere' } : undefined}>
                 {option.badge
                   ? <span className="flex min-w-0 items-center gap-2"><span className="min-w-0">{option.label}</span><Badge>{option.badge}</Badge></span>

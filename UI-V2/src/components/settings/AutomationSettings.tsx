@@ -112,7 +112,7 @@ export function AutomationSettings() {
   return <div className="grid gap-0">
     <SettingsSection title="API access" actions={<Button size="sm" variant="secondary" leadingIcon={<Plus size={14} aria-hidden />} onClick={open}>New token</Button>}>
       <SettingRow title="Endpoint" description={endpoint || 'Turn on Phone access to reach this API.'} />
-      {loadError && <LoadFailure title="Automation tokens did not load." detail={loadError} onRetry={loadTokens} />}
+      {loadError && <LoadFailure title="Automation tokens did not load" detail={loadError} onRetry={loadTokens} />}
       {tokens === null && !loadError && <SettingsLoadingRows label="Loading automation tokens" rows={2} />}
       {tokens !== null && tokens.length === 0 && <p className="uam-prov-sub">No automation tokens.</p>}
       {tokens?.map(token => <SettingRow key={token.id} title={token.name} description={describeToken(token)} status={`workspaceId: ${token.workspaces.join(', ')}`}

@@ -1779,7 +1779,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
     try { configuredHost = new URL(address).hostname } catch { /* No configured address. */ }
     const repairAddresses = configuredHost && configuredHost !== '127.0.0.1' && /^\d+\.\d+\.\d+\.\d+$/.test(configuredHost) && !currentAddresses.includes(configuredHost) ? currentAddresses : []
     // Load failures persist until a retry succeeds; action results are reported as app events.
-    const phoneFeedback = <Reveal open={Boolean(companionLoadError)}><Notice tone="error" dismissible={false} dismissLabel="Dismiss">{companionLoadError}</Notice></Reveal>
+    const phoneFeedback = <Reveal open={Boolean(companionLoadError)}><Notice tone="error" title="Phone access did not load" dismissible={false}>{companionLoadError}</Notice></Reveal>
     return <div className="grid gap-0">
       <div className="uam-set-card">
         <SettingRow
@@ -2807,7 +2807,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
       const remoteHostStatus = (host: ExecutionHost) => (
         <span className="inline-flex flex-wrap items-center gap-1.5">
           <StatusMark tone={RUNNER_STATUS[host.runnerStatus]?.tone ?? 'neutral'} label={RUNNER_STATUS[host.runnerStatus]?.label ?? host.runnerStatus} />
-          <Reveal as="span" open={Boolean(host.runnerVersion || host.platform)}><span style={{ color: 'var(--text-3)' }}>· {[host.runnerVersion ? `helper ${host.runnerBuildLabel || host.runnerVersion}` : '', host.platform ? `${host.platform} ${host.architecture}` : ''].filter(Boolean).join(' · ')}</span></Reveal>
+          <Reveal as="span" open={Boolean(host.runnerVersion || host.platform)}><span style={{ color: 'var(--text-3)' }}>{RUNNER_STATUS[host.runnerStatus]?.tone !== 'success' && '· '}{[host.runnerVersion ? `helper ${host.runnerBuildLabel || host.runnerVersion}` : '', host.platform ? `${host.platform} ${host.architecture}` : ''].filter(Boolean).join(' · ')}</span></Reveal>
           {/* Only a recorded label can differ (older records and release installs have none), and only a different helper binary matters. */}
           {host.runnerBuildLabel && host.runnerBuildLabel !== appBuildLabel && host.runnerSha256 !== host.bundledRunnerSha256 && <StatusMark tone="warning" label={`App is ${appBuildLabel}`} />}
         </span>

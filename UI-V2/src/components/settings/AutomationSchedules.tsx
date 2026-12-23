@@ -303,7 +303,7 @@ export function AutomationSchedules({ endpointOrigin = '' }: { endpointOrigin?: 
   return <>
     <SettingsSection title="Schedules" actions={<Button size="sm" variant="secondary" leadingIcon={<Plus size={14} aria-hidden />} disabled={loadError !== ''} onClick={() => open('new')}>New schedule</Button>}>
       {schedules === null && <SettingsLoadingRows label="Loading automation schedules" rows={2} />}
-      {schedules !== null && loadError !== '' && schedules.length === 0 && <LoadFailure title="Automation schedules did not load." detail={loadError} onRetry={() => load(true)} />}
+      {schedules !== null && loadError !== '' && schedules.length === 0 && <LoadFailure title="Automation schedules did not load" detail={loadError} onRetry={() => load(true)} />}
       {schedules !== null && loadError === '' && schedules.length === 0 && <p className="uam-prov-sub">No schedules. They run while UAM is open, even with Phone access off.</p>}
       {schedules?.map(schedule => <SettingRow key={schedule.id} title={schedule.name}
         description={schedule.unavailableReason ? `Not available in this build · ${describeTarget(schedule)}` : `${describeTrigger(schedule.trigger)} · ${describeTarget(schedule)}`}

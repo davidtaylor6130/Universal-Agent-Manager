@@ -593,6 +593,10 @@ code, pre, kbd, samp, .mono, .cli, .terminal, .xterm {
 
 .uam-composer-status-chips {
   scrollbar-width: none;
+  /* Chips that do not fit fade out instead of being cut mid-letter; the padding keeps the last chip clear once scrolled. */
+  padding-right: 20px !important;
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 20px), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 20px), transparent);
 }
 
 .uam-composer-status-chips::-webkit-scrollbar {
@@ -2444,6 +2448,8 @@ button.uam-commit-check { cursor: pointer; }
 }
 /* Tab and composer read as one piece: square the corner the tab sits on. */
 .uam-composer-tabs[data-workspace="true"] + .uam-composer-surface { border-top-left-radius: 0 !important; }
+/* In a narrow pane the branch gives way first, so the workspace name stays readable. */
+.uam-composer-workspace-name ~ * { flex-shrink: 100; }
 .uam-composer-workspace-tab__badge {
   margin-left: 4px;
   padding: 0 6px;

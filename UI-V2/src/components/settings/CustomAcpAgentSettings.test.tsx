@@ -114,7 +114,7 @@ describe('Custom ACP agent settings', () => {
     setValue(host.querySelector<HTMLTextAreaElement>('#custom-acp-arguments')!, '--acp')
     await act(async () => { host.querySelector<HTMLButtonElement>('[aria-label="Lightning"]')!.click() })
     expect(host.querySelector('[aria-label="Lightning"]')!.getAttribute('aria-pressed')).toBe('true')
-    await act(async () => { button('Save').click() })
+    await act(async () => { button('Save agent').click() })
     await flush()
     expect(send).toHaveBeenCalledWith({ action: 'setCustomAcpAgent', payload: { id: '', displayName: 'Second', icon: 'zap', command: 'agent', arguments: ['--acp'], environment: [] } })
     expect([...host.querySelectorAll('[role="listitem"]')].map(item => item.textContent)).toEqual([expect.stringContaining('Fixture'), expect.stringContaining('Second')])
@@ -127,17 +127,17 @@ describe('Custom ACP agent settings', () => {
     expect(button('Allow this command').disabled).toBe(true)
     expect(host.textContent).toContain('Save your changes to review the new command.')
     setValue(host.querySelector<HTMLTextAreaElement>('#custom-acp-environment')!, 'BROKEN')
-    expect(button('Save').disabled).toBe(true)
+    expect(button('Save agent').disabled).toBe(true)
     expect(host.querySelector('#custom-acp-environment')!.getAttribute('aria-invalid')).toBe('true')
     setValue(host.querySelector<HTMLTextAreaElement>('#custom-acp-environment')!, 'AGENT_TOKEN=x')
-    await act(async () => { button('Save').click() })
+    await act(async () => { button('Save agent').click() })
     await flush()
     expect(send).toHaveBeenCalledWith({ action: 'setCustomAcpAgent', payload: { id: 'agent-1', displayName: 'Fixture', icon: 'bot', command: 'agent', arguments: ['--acp'], environment: [{ name: 'AGENT_TOKEN', value: 'x' }] } })
     expect(host.querySelector('[aria-label="Exact command"]')?.textContent).toBe('agent --acp')
   })
 
   it('removes an agent only after confirming', async () => {
-    await act(async () => { button('Remove').click() })
+    await act(async () => { button('Remove agent').click() })
     expect(document.body.textContent).toContain('Remove Fixture?')
     expect(send).not.toHaveBeenCalledWith(expect.objectContaining({ action: 'removeCustomAcpAgent' }))
     const dialogRemove = [...document.querySelectorAll('[role="alertdialog"] button, [role="dialog"] button')].find(item => item.textContent?.trim() === 'Remove agent') as HTMLButtonElement
@@ -164,7 +164,7 @@ describe('Custom ACP agent settings', () => {
       ? { ok: false, error: 'Environment variable names must start with a letter or underscore and use only letters, digits and underscores.' }
       : { ok: true, data: list([agent()]) })
     setValue(host.querySelector<HTMLInputElement>('#custom-acp-name')!, 'Renamed')
-    await act(async () => { button('Save').click() })
+    await act(async () => { button('Save agent').click() })
     await flush()
     expect(failure).toHaveBeenCalledWith('Environment variable names must start with a letter or underscore and use only letters, digits and underscores.', 'Your changes are kept.')
     expect(host.querySelector<HTMLInputElement>('#custom-acp-name')!.value).toBe('Renamed')

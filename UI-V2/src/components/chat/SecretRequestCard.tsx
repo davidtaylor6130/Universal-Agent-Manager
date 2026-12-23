@@ -131,7 +131,7 @@ export function SecretRequestCard({ input, sessionId, onResolve }: Props)
     if (!request)
     {
         return <div className="secret-card secret-card--readonly" data-testid="secret-request-card">
-            <Notice tone="info" title="UAM could not show this secret request." dismissible={false} />
+            <Notice tone="info" dismissible={false}>UAM could not show this secret request.</Notice>
             <Button size="sm" variant="ghost" loading={busy === 'deny'} onClick={() => void resolve('Deny', 'deny')}>Cancel request</Button>
         </div>
     }

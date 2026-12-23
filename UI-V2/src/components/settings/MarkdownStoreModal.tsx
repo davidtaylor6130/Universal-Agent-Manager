@@ -108,7 +108,7 @@ export const MarkdownStoreModal = forwardRef<MarkdownStoreHandle, { embedded?: b
   const openAddChoices = () => { editorTriggerRef.current = addTriggerRef.current; resetError(); setAddView('choose') }
   const previousChildOpenRef = useRef(false)
   const visibleError = error || operationError
-  useEffect(() => { if (visibleError) reportAppFailure('Skills action failed', visibleError) }, [visibleError])
+  useEffect(() => { if (visibleError) reportAppFailure('Skills action failed.', visibleError) }, [visibleError])
 
   function resetError() {
     clearError()
@@ -428,7 +428,7 @@ export const MarkdownStoreModal = forwardRef<MarkdownStoreHandle, { embedded?: b
           {lastConfirmation.current === 'overwrite' && 'This replaces the saved entry.'}
         </Notice>
       </div>}
-      {idleActionsPresence.mounted && <div className="flex items-center justify-end gap-2 uam-presence" data-state={idleActionsPresence.closing ? 'closed' : 'open'}><Button variant="secondary" size="sm" disabled={submitting} onClick={requestEditorClose}>Cancel</Button><SaveButton saving={submitting} pendingLabel="Saving..." disabled={submitting || !draftDirty || !draft.title.trim() || !draft.body.trim()} onClick={() => void saveDraft()}>Save</SaveButton></div>}
+      {idleActionsPresence.mounted && <div className="flex items-center justify-end gap-2 uam-presence" data-state={idleActionsPresence.closing ? 'closed' : 'open'}><Button variant="secondary" size="sm" disabled={submitting} onClick={requestEditorClose}>Cancel</Button><SaveButton saving={submitting} pendingLabel="Saving..." disabled={submitting || !draftDirty || !draft.title.trim() || !draft.body.trim()} onClick={() => void saveDraft()}>Save skill</SaveButton></div>}
     </> : imports.length ? <>
       <div data-import-candidates className="grid min-h-0 gap-2">{imports.map((candidate) => <Reveal key={candidate.id} open><div title={candidate.sourcePath} className="flex flex-wrap items-start gap-2 py-2 text-xs" style={{ borderBottom: '1px solid var(--border)', color: 'var(--text-2)' }}>
         <div className="flex min-w-0 flex-1 flex-col gap-1">
@@ -474,7 +474,7 @@ export const MarkdownStoreModal = forwardRef<MarkdownStoreHandle, { embedded?: b
     </div>
     <Swap swapKey={readingFirstTime ? 'loading' : listed.length === 0 ? 'empty' : 'list'} className="flex min-h-0 flex-1 flex-col">{readingFirstTime ? <div className="p-4"><SettingsLoadingRows label="Loading skills" rows={5} /></div> : listed.length === 0 ? (search.trim() || filter !== 'all' || folderKey
       ? <StoreEmpty>No skills match this view.</StoreEmpty>
-      : visibleError ? <div className="p-4"><Notice tone="error" dismissible={false} actions={<Button size="sm" disabled={refreshing} onClick={() => { searchRef.current?.focus(); void reload() }}>Retry</Button>}>{visibleError}</Notice></div>
+      : visibleError ? <div className="p-4"><Notice tone="error" title={error ? 'Skills did not load' : undefined} dismissible={false} actions={<Button size="sm" disabled={refreshing} onClick={() => { searchRef.current?.focus(); void reload() }}>Retry</Button>}>{visibleError}</Notice></div>
       : <StoreEmpty action={<Button variant="primary" size="sm" leadingIcon={<Plus size={14} aria-hidden />} disabled={!markdownStoreDirectory} onClick={openAddChoices}>New skill</Button>}>No skills yet.</StoreEmpty>)
       : <SkillRows entries={listed} onOpen={setOpenPath} onPin={(entry) => void runAction(() => setFavorite(entry, !entry.favorite), 'Could not update the pinned skill.')} />}</Swap>
   </>
