@@ -69,7 +69,7 @@ export function ProviderMcpWarning() {
     <Notice tone="warning" title={paused ? 'UAM tools are paused in this chat' : 'UAM tools are unavailable in this chat'} dismissLabel="Dismiss" dismissible={false}>
     <p className="uam-prov-sub flex items-center gap-1.5">{showResult && result?.success && <Check size={14} aria-hidden style={{ color: 'var(--success)' }} />}{showResult ? result?.text : notice.connection.detail}</p>
     <div className="mt-2 flex flex-wrap gap-2">
-      {/* A paused connection resumes with the next message; there is nothing to enable. */}
+      {/* A paused connection resumes with the next message; there is nothing to enable or to continue without. */}
       {!paused && <Button size="sm" variant="primary" loading={busy} onClick={() => {
         if (!session) return
         const selected = session; const submittedKey = key
@@ -88,7 +88,7 @@ export function ProviderMcpWarning() {
         })()
       }}>{busy ? 'Enabling…' : 'Enable UAM connection'}</Button>}
       <Button size="sm" onClick={() => useAppStore.getState().setSettingsOpen(true)}>View settings</Button>
-      <Button size="sm" variant="ghost" disabled={busy} onClick={() => { if (session) setDismissed(previous => new Map(previous).set(scopeKey, { chatId: session.id, runtimeId })) }}>Continue without it</Button>
+      {!paused && <Button size="sm" variant="ghost" disabled={busy} onClick={() => { if (session) setDismissed(previous => new Map(previous).set(scopeKey, { chatId: session.id, runtimeId })) }}>Continue without it</Button>}
     </div>
     </Notice>
   </div>

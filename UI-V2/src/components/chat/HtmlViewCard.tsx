@@ -1,4 +1,4 @@
-import { useRef, useState, useSyncExternalStore } from 'react'
+import { useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { AppWindow, Download, ExternalLink, Maximize2, Minimize2 } from 'lucide-react'
 import { Card, IconButton, Notice, motionAllowed } from '../ui'
 import { CopyTextButton } from './StatusHelpers'
@@ -57,6 +57,19 @@ export function HtmlViewCard({ title, html }: { title: string; html: string }) {
   const page = useRef({ html, revision: 0 })
   if (page.current.html !== html) page.current = { html, revision: page.current.revision + 1 }
 
+  // The chat holds its end in place while it grows, which would push the top of an expanded page out of view.
+  // This observer is newer than the chat's own, so it runs after it and before anything is painted.
+  const header = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    if (!expanded || !header.current) return
+    const observer = new ResizeObserver(() => {
+      observer.disconnect()
+      header.current?.scrollIntoView?.({ block: 'start' })
+    })
+    observer.observe(header.current)
+    return () => observer.disconnect()
+  }, [expanded])
+
   const run = async (action: 'openHtmlView' | 'saveHtmlView', fallback: string) => {
     setFailure('')
     try {
@@ -69,7 +82,7 @@ export function HtmlViewCard({ title, html }: { title: string; html: string }) {
 
   return (
     <Card elevation={0} flush className={expanded ? 'uam-html-view uam-html-view--expanded' : 'uam-html-view'} role="group" aria-label={`HTML view: ${title}`}>
-      <div className="uam-html-view__header">
+      <div ref={header} className="uam-html-view__header">
         <AppWindow size={14} className="uam-html-view__icon" aria-hidden />
         <span className="uam-html-view__title" title={title}>{title}</span>
         <span className="uam-html-view__kind">HTML view</span>

@@ -148,6 +148,25 @@ describe('HtmlViewCard presentation', () => {
     unmount()
   })
 
+  it('brings the top of the page into view when expanded, after the chat has settled its own scroll', () => {
+    const original = globalThis.ResizeObserver
+    const callbacks: Array<() => void> = []
+    globalThis.ResizeObserver = class { constructor(callback: () => void) { callbacks.push(callback) } observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver
+    const scrolled = vi.fn()
+    const { host, unmount } = mount(<HtmlViewCard title="Chart" html="<p>hi</p>" />)
+    try {
+      host.querySelector('.uam-html-view__header')!.scrollIntoView = scrolled
+      expect(callbacks).toHaveLength(0)
+      act(() => host.querySelector<HTMLButtonElement>('button[aria-label="Expand HTML view"]')!.click())
+      expect(callbacks).toHaveLength(1)
+      expect(scrolled).not.toHaveBeenCalled()
+      callbacks[0]()
+      expect(scrolled).toHaveBeenCalledExactlyOnceWith({ block: 'start' })
+      act(() => host.querySelector<HTMLButtonElement>('button[aria-label="Collapse HTML view"]')!.click())
+      expect(callbacks).toHaveLength(1)
+    } finally { unmount(); globalThis.ResizeObserver = original }
+  })
+
   it('hides native-only actions outside the desktop app', () => {
     const { host, unmount } = mount(<HtmlViewCard title="Chart" html="<p>hi</p>" />)
     const labels = [...host.querySelectorAll('button')].map((button) => button.getAttribute('aria-label'))
