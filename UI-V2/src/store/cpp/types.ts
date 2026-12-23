@@ -915,6 +915,8 @@ export interface WorktreeCleanupQuestion {
   snapshot: boolean
   /** More than one chat works in it, so it cannot be removed for one of them. */
   shared: boolean
+  /** It holds submodules, which UAM cannot check completely. */
+  submodules: boolean
   /** Changed files saved earlier, whose chat no longer exists. */
   savedCopy: boolean
   told: boolean

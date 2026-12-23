@@ -104,7 +104,10 @@ namespace uam
 	bool FinishWorktreeTombstone(const std::filesystem::path& tombstone, std::stop_token stop_token = {});
 
 	/// Puts back a worktree that was being checked for removal when UAM stopped. False when `folder` is not such a folder.
-	bool ReturnCheckedWorktree(const std::filesystem::path& folder);
+	/// `make_room` moves aside what something else created at its place, for when no chat can be working there yet.
+	bool ReturnCheckedWorktree(const std::filesystem::path& folder, bool make_room = false);
+	/// The same for every such folder, at startup and whatever the cleanup settings are.
+	void ReturnCheckedWorktrees(const std::filesystem::path& data_root);
 
 	struct GitWorktreeRetentionCandidate
 	{
@@ -126,6 +129,8 @@ namespace uam
 		std::size_t ignored_count = 0;
 		/// Commits that no other branch and no remote holds.
 		std::size_t commits = 0;
+		/// Initialised submodules, whose own files are not looked through completely.
+		bool submodules = false;
 		/// Differs once any of this, or a named file's size or time, has changed: an answer counts only for the state it was given for.
 		std::string state;
 		bool Any() const { return changed_count != 0 || ignored_count != 0 || commits != 0; }

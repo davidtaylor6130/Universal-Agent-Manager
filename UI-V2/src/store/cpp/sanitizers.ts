@@ -2125,7 +2125,7 @@ function sanitizeWorktreeCleanup(value: unknown): WorktreeCleanup | undefined {
     questions: value.questions.filter(isRecord).filter((entry) => text(entry.id) && text(entry.state)).map((entry) => ({
       id: text(entry.id), state: text(entry.state), folder: text(entry.folder), source: text(entry.source), branch: text(entry.branch), chatId: text(entry.chatId),
       changed: texts(entry.changed), changedCount: count(entry.changedCount), ignored: texts(entry.ignored), ignoredCount: count(entry.ignoredCount),
-      commits: count(entry.commits), snapshot: entry.snapshot === true, shared: entry.shared === true, savedCopy: entry.savedCopy === true, told: entry.told === true,
+      commits: count(entry.commits), snapshot: entry.snapshot === true, shared: entry.shared === true, submodules: entry.submodules === true, savedCopy: entry.savedCopy === true, told: entry.told === true,
     })),
     saved: value.saved.filter(isRecord).map((entry) => ({ folder: text(entry.folder), savedAt: text(entry.savedAt), fileCount: count(entry.fileCount), chatIds: texts(entry.chatIds) })),
   }

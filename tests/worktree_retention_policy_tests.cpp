@@ -5,6 +5,7 @@
 #include "common/utils/hash_utils.h"
 
 #include <functional>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <thread>
@@ -683,7 +684,7 @@ UAM_TEST(WorktreeCleanupKeepsTheWholeWorktreeWhenAnyPartCannotBeSavedExactly)
 	cases.push_back({"link", [](const fs::path& worktree) { fs::create_symlink("old.txt", worktree / "link.txt"); }});
 	cases.push_back({"private", [](const fs::path& worktree) { UAM_ASSERT(uam::io::WriteTextFile(worktree / "private.txt", "p\n")); fs::permissions(worktree / "private.txt", fs::perms::owner_read | fs::perms::owner_write); }});
 #endif
-	const std::vector<std::string> reasons{"Ignored files", "nothing here", "inner", "lines.dat", "part", "unfinished", "link", "permissions of private.txt"};
+	const std::vector<std::string> reasons{"Ignored files", "nothing here", "inner", "lines.dat", "submodules", "unfinished", "link", "permissions of private.txt"};
 	std::vector<fs::path> worktrees;
 	for (const auto& [name, change] : cases)
 	{
@@ -804,7 +805,12 @@ UAM_TEST(WorktreeCleanupLooksInsideFoldersAndAtFilesGitWasToldToOverlook)
 	UAM_ASSERT(RunGitForTest(fixture.repo, "commit -am ignore-store"));
 	const fs::path used = fixture.AddWorktree("used", false), idle = fixture.AddWorktree("idle", false), nested = fixture.AddWorktree("nested", false),
 	    skipped = fixture.AddWorktree("skipped", false), assumed = fixture.AddWorktree("assumed", false);
-	for (const fs::path& worktree : {used, idle})
+	const fs::path linked = fixture.AddWorktree("linked", false);
+#if !defined(_WIN32)
+	fs::create_directories(linked / "store" / "bin");
+	fs::create_symlink("../notes.txt", linked / "store" / "bin" / "tool");
+#endif
+	for (const fs::path& worktree : {used, idle, linked})
 	{
 		UAM_ASSERT(uam::io::WriteTextFile(worktree / "notes.txt", "unsaved\n"));
 		UAM_ASSERT(uam::io::WriteTextFile(worktree / "store" / "deep" / "db.txt", "old\n"));
@@ -823,6 +829,9 @@ UAM_TEST(WorktreeCleanupLooksInsideFoldersAndAtFilesGitWasToldToOverlook)
 	UAM_ASSERT(fixture.QuestionFor(idle)->ignored == std::vector<std::string>{"store/ (1 file)"});
 	for (const fs::path& worktree : {skipped, assumed}) UAM_ASSERT(fixture.QuestionFor(worktree)->changed == std::vector<std::string>{"old.txt"});
 	std::string error;
+	// What did not change is removed as answered, links included.
+	if (!fixture.Answer(uam::WorktreeCleanupAnswer::Remove, linked, error)) uam_test::Fail(error.c_str(), __FILE__, __LINE__);
+	UAM_ASSERT(!fs::exists(linked));
 	for (const fs::path& written : {idle / "store" / "deep" / "db.txt", nested / "inner" / "a.txt", skipped / "old.txt"})
 		UAM_ASSERT(uam::io::WriteTextFile(written, "written after the question\n"));
 	for (const fs::path& worktree : {idle, nested, skipped}) UAM_ASSERT(!fixture.Answer(uam::WorktreeCleanupAnswer::Remove, worktree, error) && fs::exists(worktree));
@@ -901,9 +910,44 @@ UAM_TEST(WorktreeCleanupKeepsAWorktreeUsedWhileItIsSavedOrChecked)
 	const fs::path checked = fixture.app.data_root / "worktrees" / *worktree.lexically_relative(fixture.app.data_root / "worktrees").begin() / "checking-worktree-1234567890123456";
 	UAM_ASSERT(RunGitForTest(fixture.repo, "worktree move " + ShellQuoteForTest(worktree.string()) + " " + ShellQuoteForTest(checked.string())));
 	UAM_ASSERT(!fs::exists(worktree));
+	// Also with cleanup off, and with something created at its place meanwhile.
+	fixture.app.settings.worktree_cleanup_enabled = false;
+	UAM_ASSERT(uam::io::WriteTextFile(worktree / "attached.txt", "meanwhile\n"));
 	fixture.Scan();
-	UAM_ASSERT(!fs::exists(checked) && fs::exists(worktree / "late.txt"));
+	UAM_ASSERT(!fs::exists(checked) && fs::exists(worktree / "late.txt") && !fs::exists(worktree / "attached.txt"));
+	std::size_t found = 0;
+	for (const fs::directory_entry& entry : fs::directory_iterator(worktree.parent_path())) if (fs::exists(entry.path() / "attached.txt")) ++found;
+	UAM_ASSERT_EQ(found, std::size_t{1});
 }
+
+#if !defined(_WIN32)
+UAM_TEST(WorktreeCleanupReadsFileListsTooLongForOneAnswerAndLeavesSubmodulesToThePerson)
+{
+	if (!GitAvailableForTests()) return;
+	CleanupFixture fixture("uam-cleanup-large");
+	const std::string name(230, 'n');
+	for (int folder = 0; folder < 4; ++folder)
+	{
+		fs::create_directories(fixture.repo / std::to_string(folder));
+		for (int file = 0; file < 4700; ++file) std::ofstream(fixture.repo / std::to_string(folder) / (name + std::to_string(file)));
+	}
+	UAM_ASSERT(RunGitForTest(fixture.repo, "add ."));
+	UAM_ASSERT(RunGitForTest(fixture.repo, "commit -q -m many"));
+	const fs::path clean = fixture.AddWorktree("clean", false), hidden = fixture.AddWorktree("hidden", false), modules = fixture.AddWorktree("modules", false);
+	const std::string marked = "2/" + name + "7";
+	UAM_ASSERT(RunGitForTest(hidden, "update-index --skip-worktree " + marked));
+	UAM_ASSERT(uam::io::WriteTextFile(hidden / marked, "my local settings\n"));
+	UAM_ASSERT(RunGitForTest(modules, "-c protocol.file.allow=always submodule add --quiet " + ShellQuoteForTest(fixture.repo.string()) + " part"));
+	fixture.Age();
+	fixture.Scan();
+	UAM_ASSERT(!fs::exists(clean));
+	UAM_ASSERT(fixture.QuestionFor(hidden)->changed == std::vector<std::string>{marked});
+	UAM_ASSERT(fixture.QuestionFor(modules)->submodules);
+	std::string error;
+	UAM_ASSERT(!fixture.Answer(uam::WorktreeCleanupAnswer::Remove, modules, error) && fs::exists(modules / "part" / "old.txt"));
+	UAM_ASSERT(error.find("submodules") != std::string::npos);
+}
+#endif
 
 UAM_TEST(WorktreeCleanupDiscardAlsoRemovesACopyAnInterruptedSaveLeft)
 {

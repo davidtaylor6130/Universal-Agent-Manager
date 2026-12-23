@@ -253,7 +253,8 @@ namespace uam
 	WorktreeRetentionService::Result WorktreeRetentionService::Discover(const Snapshot& snapshot, std::stop_token stop)
 	{
 		Result result;
-		const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+		// Looking through large folders takes a while; this runs a few times a day and keeps nobody waiting.
+		const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::minutes(5);
 		std::size_t visited = 0;
 		std::vector<std::filesystem::path> protected_paths = snapshot.protected_paths;
 		std::unordered_set<std::string> protected_snapshot_names = snapshot.protected_snapshot_names;
@@ -379,6 +380,7 @@ namespace uam
 						question.ignored_count = work.ignored_count;
 						question.commits = work.commits;
 						question.snapshot = managed_source;
+						question.submodules = work.submodules;
 						question.shared = owned && chats_by_folder[chat->first].size() > 1;
 						if (StillAsks(answers, question)) result.questions.push_back(std::move(question));
 						break;
@@ -411,7 +413,7 @@ namespace uam
 			if (StillAsks(answers, question)) result.questions.push_back(std::move(question));
 		}
 		std::ranges::sort(result.questions, {}, &WorktreeCleanupQuestion::folder);
-		result.discovered = true;
+		result.discovered = visited < 4096 && result.candidates.size() < 32 && std::chrono::steady_clock::now() < deadline;
 		return result;
 	}
 
@@ -449,6 +451,11 @@ namespace uam
 		if (question.ignored_count > question.ignored.size())
 		{
 			error = "This worktree holds too many ignored files to name them all here. Remove it yourself if none of them matter.";
+			return {};
+		}
+		if (question.submodules)
+		{
+			error = "The whole worktree was kept. It holds submodules, which UAM cannot check completely. Remove it yourself if nothing in them matters.";
 			return {};
 		}
 		if (!Capture(app, *snapshot)) { error = busy; return {}; }
@@ -575,6 +582,7 @@ namespace uam
 		{
 			m_policyStop.request_stop();
 			m_candidates.clear();
+			if (m_policyRoot != app.data_root) ReturnCheckedWorktrees(app.data_root);
 			m_policyRoot = app.data_root;
 			m_policyDays = app.settings.worktree_retention_days;
 			m_policyEnabled = app.settings.worktree_cleanup_enabled;
@@ -597,7 +605,14 @@ namespace uam
 				{
 					m_candidates = std::move(result.candidates);
 					if (m_workerAnswers != app.worktree_cleanup_answers) m_nextScan = now;
-					else if (result.discovered && result.questions != app.worktree_cleanup_questions)
+					else if (!result.discovered)
+					{
+						// Only part was looked at: what was asked about elsewhere stays.
+						for (WorktreeCleanupQuestion& question : app.worktree_cleanup_questions)
+							if (paths::PathExistsNoThrow(question.folder) && std::ranges::none_of(result.questions, [&](const WorktreeCleanupQuestion& found) { return found.id == question.id; })) result.questions.push_back(question);
+						std::ranges::sort(result.questions, {}, &WorktreeCleanupQuestion::folder);
+					}
+					if (m_workerAnswers == app.worktree_cleanup_answers && result.questions != app.worktree_cleanup_questions)
 					{
 						app.worktree_cleanup_questions = std::move(result.questions);
 						changed = true;

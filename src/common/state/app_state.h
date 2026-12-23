@@ -1634,6 +1634,8 @@ namespace uam
 		bool snapshot = false;
 		/// More than one chat works in it, so it cannot be removed for one of them.
 		bool shared = false;
+		/// It holds submodules, which UAM cannot check completely, so the person removes it by hand.
+		bool submodules = false;
 		bool saved_copy = false;
 		bool told = false;
 		bool operator==(const WorktreeCleanupQuestion&) const = default;

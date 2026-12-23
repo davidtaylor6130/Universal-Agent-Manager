@@ -48,9 +48,10 @@ export function UnusedWorktreesSettingsSection() {
         return <SettingRow key={question.id} title={name} description={worktreeCleanupReason(question)} status={question.folder}
           control={<div className="flex flex-wrap justify-end gap-2">
             <Button size="sm" disabled={Boolean(busyId)} aria-label={`Keep ${name}`} onClick={() => void answer(question, 'keep')}>Keep</Button>
-            {question.chatId && question.ignoredCount === 0 && <Button size="sm" disabled={Boolean(busyId)} aria-label={`Keep only the changed files of ${name}`} onClick={() => { setError(''); setConfirm({ question, answer: 'saveChanges' }) }}>Keep only the changed files</Button>}
-            <Button size="sm" variant="danger" disabled={Boolean(busyId) || question.shared || question.ignoredCount > question.ignored.length} aria-label={`Remove ${name}`} onClick={() => { setError(''); setConfirm({ question, answer: 'remove' }) }}>Remove…</Button>
+            {question.chatId && question.ignoredCount === 0 && !question.submodules && <Button size="sm" disabled={Boolean(busyId)} aria-label={`Keep only the changed files of ${name}`} onClick={() => { setError(''); setConfirm({ question, answer: 'saveChanges' }) }}>Keep only the changed files</Button>}
+            <Button size="sm" variant="danger" disabled={Boolean(busyId) || question.shared || question.submodules || question.ignoredCount > question.ignored.length} aria-label={`Remove ${name}`} onClick={() => { setError(''); setConfirm({ question, answer: 'remove' }) }}>Remove…</Button>
           </div>}>
+          {question.submodules && <p className="m-0 text-xs" style={{ color: 'var(--text-3)' }}>It holds submodules, which UAM cannot check completely. Remove it yourself if nothing in them matters.</p>}
           {question.shared && <p className="m-0 text-xs" style={{ color: 'var(--text-3)' }}>More than one chat uses it. Delete the other chats to remove it here.</p>}
           {question.ignoredCount > question.ignored.length && <p className="m-0 text-xs" style={{ color: 'var(--text-3)' }}>It holds too many ignored files to name here. Remove it yourself if none of them matter.</p>}
         </SettingRow>
