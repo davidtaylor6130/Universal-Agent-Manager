@@ -68,7 +68,7 @@ import { ComposerRichInput, composerInputEditable, setComposerInputSelection, ty
 import { mentionActionToken, replaceSlashAction, slashActionToken } from '../../utils/slashActionToken'
 import { compactCommandInstructions } from '../../utils/compactCommand'
 import { findSkillTokens, promptSkillEntries, retainedSkillFiles, sameSkillPath, skillCommandName, slashName } from '../../utils/skillTokens'
-import { acknowledgeChatComposerDraft, readChatComposerDraft, subscribeComposerDraftAcknowledgements, withoutAcknowledgedComposerDraft, writeChatComposerDraft } from '../../utils/composerDraftStorage'
+import { acknowledgeChatComposerDraft, beginStagingAttachments, composerAttachmentsFor, failStagingAttachments, finishStagingAttachments, readChatComposerDraft, readyAttachments as finishedAttachments, restoreComposerAttachments, subscribeComposerAttachments, subscribeComposerDraftAcknowledgements, updateComposerAttachments, withoutAcknowledgedComposerDraft, writeChatComposerDraft, type LocalAttachment } from '../../utils/composerDraftStorage'
 import { getTopmostModal } from '../../utils/modalFocus'
 
 // Confirmed pre-send refusals only; a replaced chat's in-flight outcome is unknown and keeps its own notice.
@@ -187,13 +187,8 @@ interface PendingClaudePlanPrompt {
 const PLAN_APPROVE_PROMPT = 'Proceed with the plan.'
 const PLAN_DENY_PROMPT = 'Do not proceed with this plan. Please revise it before making changes.'
 
-type LocalAttachmentStatus = 'ready' | 'staging' | 'failed'
 /** `message` is one fixed sentence for the notice; backend text and next steps go in `detail`. */
 type WorkspaceFeedback = { message: string; tone: 'success' | 'warning' | 'error'; detail?: string }
-interface LocalAttachment extends Attachment {
-  status: LocalAttachmentStatus
-  error?: string
-}
 
 function filePathFromBrowserFile(file: File): string {
   const maybeFile = file as File & { path?: string }
@@ -514,11 +509,10 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const [slashGroupIndex, setSlashGroupIndex] = useState(0)
   const [permissionMenuOpen, setPermissionMenuOpen] = useState(false)
   const [confirmYolo, setConfirmYolo] = useState(false)
-  const [composerAttachments, setComposerAttachments] = useState<LocalAttachment[]>(() =>
-    readChatComposerDraft(session.id).attachments.map((attachment) => ({ ...attachment, status: 'ready' }))
-  )
-  const [attachmentError, setAttachmentError] = useState('')
-  const [attachmentProgress, setAttachmentProgress] = useState<Record<string, number>>({})
+  // Chips live outside ChatView, so a copy still running keeps its chip when this view unmounts and comes back.
+  useMemo(() => restoreComposerAttachments(session.id), [session.id])
+  const composerAttachments = useSyncExternalStore(subscribeComposerAttachments, () => composerAttachmentsFor(session.id))
+  const setComposerAttachments = useCallback((update: (current: readonly LocalAttachment[]) => readonly LocalAttachment[]) => updateComposerAttachments(session.id, update), [session.id])
   const [dismissedAcpErrorKey, setDismissedAcpErrorKey] = useState('')
   const [editingMessageIndex, setEditingMessageIndex] = useState<number | null>(null)
   const [editingMessageText, setEditingMessageText] = useState('')
@@ -554,17 +548,15 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const composerDraftRef = useRef({ text: draftStore.get().text, attachments: [] as Attachment[] })
   composerDraftRef.current = {
     text: draftStore.get().text,
-    attachments: composerAttachments
-      .filter((attachment) => attachment.status === 'ready')
-      .map(({ status: _status, error: _error, ...attachment }) => attachment),
+    attachments: finishedAttachments(composerAttachments),
   }
   const draftPersistTimerRef = useRef<number | undefined>(undefined)
   useEffect(() => {
     const schedule = () => {
       window.clearTimeout(draftPersistTimerRef.current)
-      draftPersistTimerRef.current = window.setTimeout(() => writeChatComposerDraft(session.id, composerDraftRef.current), 250)
+      draftPersistTimerRef.current = window.setTimeout(() => writeChatComposerDraft(session.id, { ...composerDraftRef.current, attachments: finishedAttachments(composerAttachmentsFor(session.id)) }), 250)
     }
-    schedule()
+    // Only this pane's own typing saves text. Chips are shared with another pane showing the chat and save themselves.
     let text = draftStore.get().text
     const unsubscribe = draftStore.subscribe(() => {
       if (draftStore.get().text === text) return
@@ -576,11 +568,12 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
       unsubscribe()
       window.clearTimeout(draftPersistTimerRef.current)
     }
-  }, [composerAttachments, draftStore, session.id])
+  }, [draftStore, session.id])
   useEffect(() => {
 	const flush = () => {
 	  if (useAppStore.getState().sessions.some((candidate) => candidate.id === session.id)) {
-		writeChatComposerDraft(session.id, composerDraftRef.current)
+		// A copy that finished after the last render is in the chip store but not in the ref yet.
+		writeChatComposerDraft(session.id, { ...composerDraftRef.current, attachments: finishedAttachments(composerAttachmentsFor(session.id)) })
 	  }
 	}
     window.addEventListener('pagehide', flush)
@@ -1203,7 +1196,6 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     }
     if (!showComposer && editingMessageIndex !== null) composerInputRef.current?.focus({ preventScroll: true })
   }, [showComposer, editingMessageIndex, composerFocusOwner])
-  const removedAttachmentIdsRef = useRef(new Set<string>())
 
   useEffect(() => subscribeComposerDraftAcknowledgements((chatId, createdAt, submitted) => {
     if (chatId !== session.id || createdAt !== session.createdAt.getTime()) return
@@ -1494,7 +1486,6 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
 
   useEffect(() => {
     setSteering(false)
-    setAttachmentError('')
     setGoalError('')
     goalMutationGenerationRef.current += 1
     goalMutationOwnerRef.current = null
@@ -1561,11 +1552,6 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     reportAppFailure(editingMessageSource.kind === 'unsent' ? 'The message edit was not saved.' : 'The message branch was not created.', messageBranchError)
     setMessageBranchError('')
   }, [messageBranchError])
-  useEffect(() => {
-    if (!attachmentError) return
-    reportAppFailure('The attachment could not be added.', attachmentError)
-    setAttachmentError('')
-  }, [attachmentError])
   // Toggling showComposer re-runs this effect; the reported ref keeps one alert per distinct dictation error.
   useEffect(() => {
     if (!dictationError) reportedDictationError.current = ''
@@ -1627,47 +1613,20 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   // Both staging paths share this prefix.
   const canStageAttachments = () => showComposerRef.current
 
-  const beginStagingAttachments = (pending: LocalAttachment[]) => {
-    setAttachmentError('')
-    setComposerAttachments((current) => [...current, ...pending])
-  }
-
-  /** Swap staged chips for their copies, or write them into the draft of the chat they were added to. */
-  const applyStagedAttachments = (stagingSessionId: string, staged: Awaited<ReturnType<typeof stageChatAttachments>>) => {
-    if (!mountedRef.current || currentSessionIdRef.current !== stagingSessionId) {
-      if (!useAppStore.getState().sessions.some((candidate) => candidate.id === stagingSessionId)) return
-      const stored = readChatComposerDraft(stagingSessionId)
-      writeChatComposerDraft(stagingSessionId, {
-        ...stored,
-        attachments: [...stored.attachments, ...staged.filter((candidate) =>
-          !removedAttachmentIdsRef.current.has(candidate.id) &&
-          !stored.attachments.some((attachment) => attachment.id === candidate.id)
-        )],
-      })
-      return
+  /** The copy may outlive this view, so its result goes to the chat it was added to, wherever the user is now. */
+  const stageInto = async (stagingSessionId: string, pending: LocalAttachment[], items: () => Promise<ChatAttachmentInput[]>, fallback: string) => {
+    beginStagingAttachments(stagingSessionId, pending)
+    const chat = () => useAppStore.getState().sessions.find((candidate) => candidate.id === stagingSessionId)
+    try {
+      const staged = await stageChatAttachments(stagingSessionId, await items())
+      if (chat()) finishStagingAttachments(stagingSessionId, staged)
+    } catch (err) {
+      const message = err instanceof Error ? err.message : fallback
+      const owner = chat()
+      if (!owner || !failStagingAttachments(stagingSessionId, pending.map((attachment) => attachment.id), message)) return
+      const shown = mountedRef.current && currentSessionIdRef.current === stagingSessionId
+      reportAppFailure(shown ? 'The attachment could not be added.' : `An attachment could not be added to ${owner.name || 'a chat'}.`, message)
     }
-    setComposerAttachments((current) =>
-      current.map((attachment) => {
-        const replacement = staged.find((candidate) => candidate.id === attachment.id)
-        return replacement
-          ? { ...replacement, status: 'ready' as LocalAttachmentStatus }
-          : attachment
-      })
-    )
-  }
-
-  const failStagedAttachments = (stagingSessionId: string, pending: LocalAttachment[], err: unknown, fallback: string) => {
-    if (!mountedRef.current || currentSessionIdRef.current !== stagingSessionId) return
-    // Every chip of this request was removed while copying: the copy was canceled on purpose, so nothing to report.
-    if (pending.every((attachment) => removedAttachmentIdsRef.current.has(attachment.id))) return
-    const message = err instanceof Error ? err.message : fallback
-    setAttachmentError(message)
-    const failedIds = new Set(pending.map((attachment) => attachment.id))
-    setComposerAttachments((current) =>
-      current.map((attachment) =>
-        failedIds.has(attachment.id) ? { ...attachment, status: 'failed', error: message } : attachment
-      )
-    )
   }
 
   const stageFiles = async (files: File[], nativeEntries: NativeFileEntry[] = []) => {
@@ -1693,9 +1652,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
       path: source.path,
       status: 'staging',
     }))
-    beginStagingAttachments(pending)
-
-    try {
+    await stageInto(stagingSessionId, pending, async () => {
       const items: ChatAttachmentInput[] = []
       for (let index = 0; index < sources.length; index += 1) {
         const source = sources[index]
@@ -1710,10 +1667,8 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
           dataBase64: source.path || !source.file ? undefined : await readFileBase64(source.file),
         })
       }
-      applyStagedAttachments(stagingSessionId, await stageChatAttachments(stagingSessionId, items))
-    } catch (err) {
-      failStagedAttachments(stagingSessionId, pending, err, 'Failed to stage attachments.')
-    }
+      return items
+    }, 'Failed to stage attachments.')
   }
 
   const stageDirectoryPaths = async (paths: string[]) => {
@@ -1730,18 +1685,12 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
       path,
       status: 'staging',
     }))
-    beginStagingAttachments(pending)
-
-    try {
-      applyStagedAttachments(stagingSessionId, await stageChatAttachments(stagingSessionId, pending.map((attachment) => ({
-        id: attachment.id,
-        name: attachment.name,
-        kind: 'directory',
-        path: attachment.path,
-      }))))
-    } catch (err) {
-      failStagedAttachments(stagingSessionId, pending, err, 'Failed to stage directory references.')
-    }
+    await stageInto(stagingSessionId, pending, async () => pending.map((attachment) => ({
+      id: attachment.id,
+      name: attachment.name,
+      kind: 'directory',
+      path: attachment.path,
+    })), 'Failed to stage directory references.')
   }
 
   const onComposerDrop = (event: DragEvent<HTMLDivElement>) => {
@@ -1813,7 +1762,6 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
       if (request.disarm) setGoalArmNextMessage(false)
       setDraft((current) => current === submittedDraft ? '' : current)
       setComposerAttachments((current) => current.filter((attachment) => !request.attachments.some((sentAttachment) => attachmentsEquivalent([attachment], [sentAttachment]))))
-      setAttachmentError('')
     } catch {
       if (ownsFeedback()) setGoalError('Failed to create goal.')
     } finally {
@@ -1836,7 +1784,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     const providerManaged = featurePreference === 'provider' && Boolean(nativeGoalCommand)
     await createGoalAndSend({ objective, tokenBudget, executionOwner: providerManaged ? 'provider' : 'uam',
       prompt: providerManaged ? `${nativeGoalCommand} ${objective}` : objective,
-      attachments: composerAttachments.filter((attachment) => attachment.status === 'ready').map(({ status, error, ...attachment }) => attachment),
+      attachments: finishedAttachments(composerAttachments),
       sendFailure: 'Goal was created, but the first prompt failed to send.', steerNow: steerNow || undefined })
     return true
   }
@@ -1948,9 +1896,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
 	  await stopDictation({ steerOverride })
 	  return
 	}
-	const readyAttachments = composerAttachments
-	  .filter((attachment) => attachment.status === 'ready')
-	  .map(({ status, error, ...attachment }) => attachment)
+	const readyAttachments = finishedAttachments(composerAttachments)
 
     if (prompt === '/side' && !session.temporaryParentChatId) { setDraft(''); await navigateSide(); return }
     if ((prompt === '/side-return' || prompt === '/side-dismiss') && session.temporaryParentChatId) { setDraft(''); await navigateSide(prompt === '/side-return' ? 'return' : 'dismiss'); return }
@@ -2010,7 +1956,6 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
       setDraft((current) => current === draft ? '' : current)
       setComposerAttachments((current) => current.filter((attachment) => !readyAttachments.some((sentAttachment) =>
         attachmentsEquivalent([attachment], [sentAttachment]))))
-      setAttachmentError('')
     }
   }
 
@@ -2675,19 +2620,6 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     if (wasActive) void sendToCEF({ action: 'stopDictation', payload: { dictationId: dictationIdRef.current } })
     window.setTimeout(() => { if (showComposerRef.current) composerInputRef.current?.focus() }, 0)
   }
-
-  // Large attachments are copied from disk in chunks; the native side reports how far each copy has got.
-  useEffect(() => {
-    setAttachmentProgress({})
-    const onAttachmentProgress = (event: Event) => {
-      const detail = (event as CustomEvent<{ chatId?: string; attachmentId?: string; copiedBytes?: number; totalBytes?: number }>).detail
-      if (!detail || detail.chatId !== session.id || !detail.attachmentId || !detail.totalBytes) return
-      const percent = Math.min(100, Math.floor(((detail.copiedBytes ?? 0) / detail.totalBytes) * 100))
-      setAttachmentProgress((current) => current[detail.attachmentId!] === percent ? current : { ...current, [detail.attachmentId!]: percent })
-    }
-    window.addEventListener('uam-attachment-progress', onAttachmentProgress)
-    return () => window.removeEventListener('uam-attachment-progress', onAttachmentProgress)
-  }, [session.id])
 
   useEffect(() => {
     if (!showComposer) {
@@ -3488,7 +3420,6 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
       if (!ok) { setSlashNotice(noticeFor('Could not confirm the prompt. Check its saved state before retrying.', 'warning')); return }
       setDraft((current) => current === submission.draft ? '' : current)
       setComposerAttachments((current) => current.filter((attachment) => !readyAttachments.some((sentAttachment) => attachmentsEquivalent([attachment], [sentAttachment]))))
-      setAttachmentError('')
       setClaudePlanPrompt(null)
     } catch {
       if (ownsFeedback()) setSlashNotice(noticeFor('Could not confirm the prompt. Check its saved state before retrying.', 'warning'))
@@ -4466,10 +4397,9 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                     name={attachment.name}
                     detail={attachment.error || attachmentLabel(attachment)}
                     path={attachment.status === 'ready' ? attachment.path : undefined}
-                    meta={attachment.status === 'staging' ? (attachmentProgress[attachment.id] === undefined ? 'copying' : `copying ${attachmentProgress[attachment.id]}%`) : undefined}
+                    meta={attachment.status === 'staging' ? (attachment.progress === undefined ? 'copying' : `copying ${attachment.progress}%`) : undefined}
                     error={attachment.status === 'failed'}
                     onRemove={() => {
-                      removedAttachmentIdsRef.current.add(attachment.id)
                       // A copy still running stops between chunks and removes what it wrote.
                       if (attachment.status === 'staging' && isCefContext()) void sendToCEF({ action: 'cancelChatAttachmentStaging', payload: { attachmentId: attachment.id } }).catch(() => undefined)
                       // A finished copy that was never sent is deleted with its chip; the native side keeps anything a message or queue holds.

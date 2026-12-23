@@ -10849,6 +10849,112 @@ describe('ChatView', () => {
     } finally { act(() => root.unmount()); host.remove() }
   })
 
+  // ChatView unmounts on every chat and view switch, so each case leaves the chat by unmounting and comes back.
+  const openChat = async () => {
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    await act(async () => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
+    return { host, leave: () => { act(() => root.unmount()); host.remove() } }
+  }
+  const readyBinding = (extra: Partial<AcpBinding> = {}) => useAppStore.setState((state) => ({
+    acpBindingBySessionId: { ...state.acpBindingBySessionId, 'chat-1': { ...state.acpBindingBySessionId['chat-1'],
+      lifecycleState: 'ready', processing: false, pendingPermission: null, pendingUserInput: null, ...extra } },
+  }))
+  const setDraftText = (host: HTMLElement, text: string) => act(() => setInputValue(composerInput(host), text))
+  const sendButton = (host: HTMLElement) => host.querySelector<HTMLButtonElement>('.uam-composer-surface button[type="submit"]')!
+
+  it('keeps an unfinished copy and its progress across a chat switch, and sends it once finished', async () => {
+    let finish!: (items: Array<{ id: string; name: string; type: string; size: number; path: string }>) => void
+    const stageChatAttachments = vi.fn((_sessionId: string, _items: Array<{ id: string }>) => new Promise<never>((resolve) => { finish = resolve as never }))
+    const sendAcpPrompt = vi.fn(() => Promise.resolve(true))
+    useAppStore.setState({ stageChatAttachments, sendAcpPrompt })
+    readyBinding()
+    let chat = await openChat()
+    try {
+      await dropUriList(chat.host, 'file:///Users/me/large\n')
+      const id = stageChatAttachments.mock.calls[0][1][0].id
+      setDraftText(chat.host, 'Read the attached file')
+      chat.leave()
+      act(() => { window.dispatchEvent(new CustomEvent('uam-attachment-progress', { detail: { chatId: 'chat-1', attachmentId: id, copiedBytes: 40, totalBytes: 100 } })) })
+
+      chat = await openChat()
+      expect(chat.host.querySelector('button[aria-label="Remove large attachment"]')).toBeTruthy()
+      expect(chat.host.textContent).toContain('copying 40%')
+      expect(sendButton(chat.host).disabled).toBe(true)
+      expect(readChatComposerDraft('chat-1').attachments).toEqual([])
+
+      await act(async () => { finish([{ id, name: 'large', type: 'directory', size: 0, path: '/Users/me/large' }]); await Promise.resolve() })
+      expect(chat.host.textContent).not.toContain('copying')
+      expect(sendButton(chat.host).disabled).toBe(false)
+      await act(async () => { sendButton(chat.host).click(); await Promise.resolve() })
+      expect(sendAcpPrompt).toHaveBeenCalledTimes(1)
+      expect(JSON.stringify(sendAcpPrompt.mock.calls[0])).toContain(id)
+    } finally { chat.leave(); removeComposerDrafts(['chat-1']) }
+  })
+
+  it('cancels a copy that is removed after coming back to its chat', async () => {
+    let finish!: (items: Array<{ id: string; name: string; type: string; size: number; path: string }>) => void
+    const stageChatAttachments = vi.fn((_sessionId: string, _items: Array<{ id: string }>) => new Promise<never>((resolve) => { finish = resolve as never }))
+    useAppStore.setState({ stageChatAttachments })
+    readyBinding()
+    let chat = await openChat()
+    try {
+      await dropUriList(chat.host, 'file:///Users/me/large\n')
+      const id = stageChatAttachments.mock.calls[0][1][0].id
+      chat.leave()
+      chat = await openChat()
+      act(() => chat.host.querySelector<HTMLButtonElement>('button[aria-label="Remove large attachment"]')!.click())
+      await act(async () => { finish([{ id, name: 'large', type: 'directory', size: 0, path: '/Users/me/large' }]); await Promise.resolve() })
+      expect(chat.host.querySelector('button[aria-label="Remove large attachment"]')).toBeNull()
+      expect(readChatComposerDraft('chat-1').attachments).toEqual([])
+    } finally { chat.leave(); removeComposerDrafts(['chat-1']) }
+  })
+
+  it('reports a copy that fails while its chat is closed and still shows it there', async () => {
+    let fail!: (error: Error) => void
+    useAppStore.setState({ stageChatAttachments: vi.fn(() => new Promise<never>((_resolve, reject) => { fail = reject })) })
+    readyBinding()
+    let chat = await openChat()
+    try {
+      await dropUriList(chat.host, 'file:///Users/me/large\n')
+      chat.leave()
+      await act(async () => { fail(new Error('The disk is full.')); await Promise.resolve() })
+      const name = useAppStore.getState().sessions[0].name
+      expect(appFailures.map(({ message, detail }) => ({ message, detail }))).toEqual([{ message: `An attachment could not be added to ${name}.`, detail: 'The disk is full.' }])
+      chat = await openChat()
+      expect(chat.host.querySelector('.uam-context-chip.is-error')?.getAttribute('data-detail')).toBe('The disk is full.')
+      expect(sendButton(chat.host).disabled).toBe(true)
+    } finally { chat.leave(); removeComposerDrafts(['chat-1']) }
+  })
+
+  it('keeps typed text and a removal when the chat is open in two panes', async () => {
+    vi.useFakeTimers()
+    const saved = { id: 'saved', name: 'saved.png', type: 'image', size: 4, path: '/tmp/saved.png' }
+    const stageChatAttachments = vi.fn((_sessionId: string, items: Array<{ id: string }>) => Promise.resolve([{ ...saved, id: items[0].id, name: 'second.png' }]))
+    useAppStore.setState({ stageChatAttachments })
+    readyBinding()
+    writeChatComposerDraft('chat-1', { text: '', attachments: [saved] })
+    const first = await openChat()
+    const second = await openChat()
+    let third: typeof first | undefined
+    try {
+      setDraftText(first.host, 'Typed in the first pane')
+      act(() => { vi.advanceTimersByTime(300) })
+      await dropUriList(first.host, 'file:///Users/me/second\n')
+      act(() => { vi.advanceTimersByTime(300) })
+      expect(readChatComposerDraft('chat-1').text).toBe('Typed in the first pane')
+      expect(second.host.textContent).toContain('second.png')
+
+      // Another pane that opens straight after a removal does not bring the attachment back.
+      act(() => first.host.querySelector<HTMLButtonElement>('button[aria-label="Remove saved.png attachment"]')!.click())
+      act(() => { vi.advanceTimersByTime(200) })
+      third = await openChat()
+      expect([first, second, third].map((pane) => Boolean(pane.host.querySelector('button[aria-label="Remove saved.png attachment"]')))).toEqual([false, false, false])
+      expect(readChatComposerDraft('chat-1').attachments.map((item) => item.name)).toEqual(['second.png'])
+    } finally { third?.leave(); second.leave(); first.leave(); removeComposerDrafts(['chat-1']); vi.useRealTimers() }
+  })
+
   it('does not block normal text paste in the composer', async () => {
     const stageChatAttachments = vi.fn((_sessionId, items) => Promise.resolve([
       {
