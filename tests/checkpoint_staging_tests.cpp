@@ -291,7 +291,7 @@ UAM_TEST(TurnRollbackNamesTheAgentsCommitsAndUndoesThemOnlyWhenAsked)
 	});
 	UAM_ASSERT_EQ(fixture.service.PreviewTurnRollback(fixture.app, fixture.Chat(), reply).undo_commits_blocked, std::string("Already pushed."));
 	UAM_ASSERT(RunGitForTest(fixture.worktree, "update-ref -d refs/remotes/origin/shared"));
-	UAM_ASSERT(RunGitForTest(fixture.worktree, "update-ref refs/remotes/svn/trunk HEAD^"));
+	UAM_ASSERT(RunGitForTest(fixture.worktree, "update-ref refs/remotes/svn/trunk HEAD~1"));
 	UAM_ASSERT_EQ(fixture.service.PreviewTurnRollback(fixture.app, fixture.Chat(), reply).undo_commits_blocked, std::string("Already published to SVN."));
 	UAM_ASSERT(!fixture.service.RollbackTurn(fixture.app, fixture.Chat(), reply, true).ok);
 	UAM_ASSERT(fs::exists(fixture.worktree / "left.txt"));

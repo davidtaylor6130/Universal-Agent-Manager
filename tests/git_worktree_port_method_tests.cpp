@@ -1461,6 +1461,7 @@ UAM_TEST(GitWorktreePatchPortIgnoresTheUsersOwnGitSettings)
 			if (!snapshot)
 			{
 				UAM_ASSERT(RunGitForTest(source, "init"));
+				UAM_ASSERT(RunGitForTest(source, "config core.autocrlf false"));
 				UAM_ASSERT(RunGitForTest(source, "add ."));
 				UAM_ASSERT(RunGitForTest(source, "-c user.email=fixture@example.test -c user.name=Fixture commit -m baseline"));
 			}
