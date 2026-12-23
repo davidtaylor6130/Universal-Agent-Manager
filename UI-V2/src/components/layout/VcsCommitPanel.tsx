@@ -21,6 +21,8 @@ function ChangeBar({ additions, deletions, max }: { additions: number; deletions
   </span>
 }
 
+const NO_REPOSITORY_WARNING = 'No Git or SVN repository detected for this workspace.'
+
 function emptyStatus(workspaceDirectory = ''): VcsCommitStatus {
   return {
     available: false,
@@ -30,7 +32,7 @@ function emptyStatus(workspaceDirectory = ''): VcsCommitStatus {
     branchOrRevision: '',
     changedFiles: [],
     lineStatsReady: true,
-    warning: 'No Git or SVN repository detected for this workspace.',
+    warning: NO_REPOSITORY_WARNING,
     error: '',
   }
 }
@@ -879,6 +881,8 @@ export function VcsCommitPanel() {
     await refresh(selectedVcsType, true)
   }
 
+  // Nothing is known about the workspace until its first answer arrives.
+  const unread = loading && status.warning === NO_REPOSITORY_WARNING
   const shownTone = notice ? noticeTone : status.error ? 'error' : 'warning'
 
   return (
@@ -937,7 +941,7 @@ export function VcsCommitPanel() {
         ) : <p className="px-3 py-3 text-xs">Select a chat to review recorded edits.</p>
       ) : <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
         <div className="shrink-0 px-3 pt-3">
-          {((!loading && status.warning) || status.error || notice) && (
+          {((status.warning && !unread) || status.error || notice) && (
             /* .uam-rv-alert resets margins, so the gap to the branch row is set here. */
             <div role="status" className="uam-rv-alert flex items-start gap-2" style={{ marginBottom: 'var(--sp-3)', background: `var(--${shownTone}-dim)`, border: `1px solid color-mix(in srgb, var(--${shownTone}) 42%, var(--border))`, color: 'var(--text)' }}>
               {shownTone === 'success'
@@ -1027,7 +1031,7 @@ export function VcsCommitPanel() {
         {/* Sized to its rows (scrolling once full) so the form stays attached directly below; the bottom padding keeps the last row's focus ring inside this clip. */}
         <div className="mx-3 min-h-16 flex-initial overflow-y-auto pb-1" data-has-conflicts={unmergedCount > 0 ? '' : undefined}>
           {status.changedFiles.length === 0 ? (
-            <div className="px-3 py-6 text-center text-xs" style={{ color: 'var(--text-3)' }}>{loading ? 'Loading changes…' : 'No changed files.'}</div>
+            <div className="px-3 py-6 text-center text-xs" style={{ color: 'var(--text-3)' }}>{unread ? 'Loading changes…' : 'No changed files.'}</div>
           ) : status.changedFiles.map((file) => {
             const selected = selectedFileSet.has(file.path)
             const conflict = rowConflict(status.activeVcsType, file.status)
@@ -1117,7 +1121,8 @@ export function VcsCommitPanel() {
             />
           </div>
           <textarea
-            className="uam-field uam-field--area mb-2 min-h-16 max-h-40 w-full flex-1 resize-none"
+            className="uam-field uam-field--area mb-2 min-h-16 max-h-40 w-full flex-1"
+            style={{ resize: 'none' }}
             placeholder="Description"
             aria-label="Commit description"
             value={description}

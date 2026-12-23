@@ -217,7 +217,8 @@ export function PermissionInlineCard({
     }
   }
 
-  const primaryOption = normalizedOptions.find((option) => option.kind.startsWith('allow'))
+  // Only a one-time approval is highlighted, never a lasting one, whatever order the provider lists them in.
+  const primaryOption = normalizedOptions.find((option) => option.kind === 'allow_once')
   return (
     <div
       className="my-2 uam-attention-card"

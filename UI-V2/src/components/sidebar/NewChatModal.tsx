@@ -490,7 +490,7 @@ export function NewChatModal({ onCreated }: { onCreated?: () => void }) {
                   onChange={(event) => setRemoteWorkspace(event.target.value)}
                   readOnly={selectedFolder !== null}
                   placeholder="/absolute/path/on/selected/host"
-                  className="uam-field w-full font-mono" style={{ paddingRight: 36 }}
+                  className="uam-field w-full" style={{ paddingRight: 36, fontFamily: 'var(--font-mono)' }}
                 />
                 <span className="absolute right-3 top-1/2 -translate-y-1/2"><StatusIndicator issues={remoteWorkspaceIssue ? [remoteWorkspaceIssue] : []} okLabel="Absolute workspace path" /></span>
                 </div>

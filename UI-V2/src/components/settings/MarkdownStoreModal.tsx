@@ -474,7 +474,7 @@ export const MarkdownStoreModal = forwardRef<MarkdownStoreHandle, { embedded?: b
     </div>
     <Swap swapKey={readingFirstTime ? 'loading' : listed.length === 0 ? 'empty' : 'list'} className="flex min-h-0 flex-1 flex-col">{readingFirstTime ? <div className="p-4"><SettingsLoadingRows label="Loading skills" rows={5} /></div> : listed.length === 0 ? (search.trim() || filter !== 'all' || folderKey
       ? <StoreEmpty>No skills match this view.</StoreEmpty>
-      : visibleError ? <div className="p-4"><Notice tone="error" dismissible={false} actions={<Button size="sm" disabled={refreshing} onClick={() => void reload()}>Retry</Button>}>{visibleError}</Notice></div>
+      : visibleError ? <div className="p-4"><Notice tone="error" dismissible={false} actions={<Button size="sm" disabled={refreshing} onClick={() => { searchRef.current?.focus(); void reload() }}>Retry</Button>}>{visibleError}</Notice></div>
       : <StoreEmpty action={<Button variant="primary" size="sm" leadingIcon={<Plus size={14} aria-hidden />} disabled={!markdownStoreDirectory} onClick={openAddChoices}>New skill</Button>}>No skills yet.</StoreEmpty>)
       : <SkillRows entries={listed} onOpen={setOpenPath} onPin={(entry) => void runAction(() => setFavorite(entry, !entry.favorite), 'Could not update the pinned skill.')} />}</Swap>
   </>

@@ -117,7 +117,7 @@ export function RemoteDirectoryBrowser({ host, initialPath, onCancel, onSelect, 
                   setError('')
                 }}
                 onKeyDown={(event) => { if (event.key === 'Enter') void load(path) }}
-                className="uam-field w-full font-mono" style={{ paddingRight: 36 }}
+                className="uam-field w-full" style={{ paddingRight: 36, fontFamily: 'var(--font-mono)' }}
               />
               <span className="absolute right-3 top-1/2 -translate-y-1/2"><StatusIndicator issues={canConfirm ? [] : [error || (loading ? 'Loading directory.' : 'Load the directory before selecting it.')]} okLabel="Directory verified" /></span>
               </div>

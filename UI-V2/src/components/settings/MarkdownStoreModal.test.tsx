@@ -126,6 +126,15 @@ describe('MarkdownStoreModal', () => {
     expect(useAppStore.getState().closeMarkdownStore).toHaveBeenCalledTimes(1)
   })
 
+  it('keeps keyboard focus in the page when a failed read is retried', async () => {
+    useAppStore.setState({ markdownStoreEntries: [], markdownStoreError: 'The folder could not be read.', refreshMarkdownStore: vi.fn(() => new Promise<boolean>(() => {})) })
+    const { host } = mountSkills()
+    const retry = button('Retry', host)
+    retry.focus()
+    await act(async () => retry.click())
+    expect(document.activeElement?.getAttribute('aria-label')).toBe('Search skills')
+  })
+
   it('keeps the preview and actions on the visible filtered entry', () => {
     const { host } = mountSkills()
 

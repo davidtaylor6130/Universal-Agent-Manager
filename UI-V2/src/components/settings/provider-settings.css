@@ -110,8 +110,6 @@
 .uam-prov-provider-cell { min-width: 168px; }
 .uam-prov-glyph-cell { width: 1%; text-align: center; }
 
-/* Legacy dialog shell kept only for settings/AutomationSchedules.tsx and AutomationSettings.tsx until they move to Dialog (#678 follow-up),
-   and the optional advanced disclosure inside a server row. */
 .uam-mcp-advanced > summary { color: var(--text-2); border-radius: var(--r-sm); }
 .uam-mcp-advanced > summary:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-offset); }
 
@@ -132,10 +130,6 @@
 .uam-central-editor { display: grid; gap: var(--sp-3); padding-block: var(--sp-3); border-top: 1px solid var(--border); }
 .uam-central-editor .uam-set-field { gap: 4px; }
 .uam-central-editor textarea.uam-field { font-family: var(--font-mono); font-size: var(--fs-xs); }
-
-/* Add-server chooser: descriptive option cards. */
-
-/* Agent editor dialog: fixed header and footer, the fields scroll between them. */
 
 /* Scan current chats dialog: fixed head and foot, the candidate list scrolls. */
 .uam-scan-title-row { display: inline-flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; }

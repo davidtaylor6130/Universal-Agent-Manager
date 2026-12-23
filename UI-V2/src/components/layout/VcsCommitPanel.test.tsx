@@ -43,6 +43,24 @@ afterEach(() => {
   host.remove()
 })
 
+describe('workspace warning', () => {
+  it('waits for the first answer, then stays in place while the panel refreshes', async () => {
+    type Status = Awaited<ReturnType<ReturnType<typeof useAppStore.getState>['getVcsCommitStatus']>>
+    const answers: Array<(value: Status) => void> = []
+    useAppStore.setState({ getVcsCommitStatus: vi.fn(() => new Promise<Status>((resolve) => { answers.push(resolve) })) })
+    await act(async () => root.render(<VcsCommitPanel />))
+    expect(host.textContent).toContain('Loading changes…')
+    expect(host.textContent).not.toContain('No Git or SVN repository')
+    const warning = 'SVN could not read its conflict details.'
+    await act(async () => answers.forEach((answer) => answer({ available: true, vcsTypes: ['git'], activeVcsType: 'git', workspaceDirectory: '/tmp/a', branchOrRevision: 'main', changedFiles: [], lineStatsReady: true, warning, error: '' } as Status)))
+    expect(host.textContent).toContain(warning)
+    const asked = answers.length
+    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label^="Refresh"]')!.click())
+    expect(answers.length).toBeGreaterThan(asked)
+    expect(host.textContent).toContain(warning)
+  })
+})
+
 describe('commit diff ownership', () => {
   it.each(['chat', 'workspace', 'worktree', 'host'] as const)('closes the old diff before requesting it from a changed %s', async (change) => {
     await act(async () => root.render(<VcsCommitPanel />))

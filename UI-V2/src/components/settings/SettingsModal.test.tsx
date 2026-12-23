@@ -1736,7 +1736,7 @@ describe('SettingsModal memory settings', () => {
     expect(importProviderAgent).not.toHaveBeenCalled()
 
     await act(async () => buttonNamed('Replace agent…')!.click())
-    await act(async () => buttonNamed('Replace theme')!.click())
+    await act(async () => buttonNamed('Replace agent')!.click())
     expect(importProviderAgent).toHaveBeenCalledOnce()
     expect(importProviderAgent).toHaveBeenCalledWith(expect.objectContaining({ canonicalId: 'reviewer-native', workspaceScope: false, replaceExisting: true }))
     act(() => root.unmount())
@@ -3406,7 +3406,7 @@ describe('SettingsModal memory settings', () => {
     expect(dialog()).toBeNull()
 
     await importJson({ ...ocean, colors: { ...ocean.colors, accent: '#00ff00' } })
-    await choose('Replace')
+    await choose('Replace theme')
     expect(save).toHaveBeenLastCalledWith(expect.objectContaining({ id: 'custom:ocean', name: 'Ocean' }))
     expect(save).toHaveBeenCalledTimes(2)
 
