@@ -49,6 +49,27 @@ function baseName(path: string): string {
   return path.split(/[\\/]/).pop() || path
 }
 
+function folderSegments(path: string): string[] {
+  return path.split(/[\\/]/).slice(0, -1)
+}
+
+/** Where a moved file came from and went. When space is short the part both folders share gives way first, then the middle, so
+ * the folder that changed and the last one stay readable. The row's title and accessible name hold the full paths. */
+function MovedFolders({ from, to }: { from: string[]; to: string[] }) {
+  let shared = 0
+  while (shared < Math.min(from.length, to.length) - 1 && from[shared] === to[shared]) shared++
+  const folder = (segments: string[]) => {
+    const start = segments.slice(0, shared).join('/')
+    const middle = segments.slice(shared, -1).join('/')
+    return <span className="uam-rv-file__folder">
+      {start && <span data-part="start">{start}/</span>}
+      {middle && <span data-part="middle">{middle}/</span>}
+      <span>{segments[segments.length - 1] ?? 'Top folder'}</span>
+    </span>
+  }
+  return <span className="uam-rv-file__move">{folder(from)}<span>→</span>{folder(to)}</span>
+}
+
 function ChangeBar({ additions, deletions, max }: { additions: number; deletions: number; max: number }) {
   return <span className="uam-rv-bar" aria-hidden>
     <span className="uam-rv-bar__fill" style={{ width: `${((additions + deletions) / max) * 100}%` }}>
@@ -124,19 +145,23 @@ export function RecordedChatEdits({ chatId, workspaceDirectory, workspaceWorktre
         const stats = receiptStats(receipt)
         const cut = Math.max(receipt.path.lastIndexOf('/'), receipt.path.lastIndexOf('\\'))
         const dir = cut > 0 ? receipt.path.slice(0, cut) : ''
-        const name = receipt.destinationPath ? `${baseName(receipt.path)} → ${baseName(receipt.destinationPath)}` : baseName(receipt.path)
-        return <div key={`${receipt.messageIndex}:${receipt.toolCallId}:${index}`} className="uam-rv-file group" style={{ color: 'var(--text-2)' }}>
+        const from = folderSegments(receipt.path)
+        const to = folderSegments(receipt.destinationPath)
+        const moved = Boolean(receipt.destinationPath) && from.join('/') !== to.join('/')
+        const newName = receipt.destinationPath ? baseName(receipt.destinationPath) : ''
+        const name = newName && newName !== baseName(receipt.path) ? `${baseName(receipt.path)} → ${newName}` : baseName(receipt.path)
+        return <div key={`${receipt.messageIndex}:${receipt.toolCallId}:${index}`} className="uam-rv-file group" data-moved={moved || undefined} style={{ color: 'var(--text-2)' }}>
           <RowButton
             type="button"
             className="uam-rv-file__open"
-            aria-label={`Review recorded edit ${index + 1}: ${receipt.path}`}
+            aria-label={`Review recorded edit ${index + 1}: ${receipt.path}${receipt.destinationPath ? `, renamed to ${receipt.destinationPath}` : ''}`}
             title={`${receipt.path}${receipt.destinationPath ? ` → ${receipt.destinationPath}` : ''}`}
             onClick={() => setSelected(receipt)}
           >
             <span className="uam-rv-file__status" style={{ color: statusColor(receiptStatus(receipt)) }}>{receiptStatus(receipt)}</span>
             <span className="uam-rv-file__path">
               <span className="uam-rv-file__name">{name}</span>
-              {dir && <span className="uam-rv-file__dir">{dir}</span>}
+              {dir && !moved && <span className="uam-rv-file__dir">{dir}</span>}
             </span>
             <span className="uam-rv-file__stat">
               <span className="uam-rv-stat">
@@ -145,6 +170,7 @@ export function RecordedChatEdits({ chatId, workspaceDirectory, workspaceWorktre
                 <span className="uam-rv-stat__del" style={{ color: 'var(--error)' }}>-{stats.deletions}</span>
               </span>
             </span>
+            {moved && <MovedFolders from={from} to={to} />}
             <span className="sr-only">Message {receipt.messageIndex + 1}{receipt.messageCreatedAt ? <> · <time dateTime={receipt.messageCreatedAt} title={receipt.messageCreatedAt}>{readableReceiptTime(receipt.messageCreatedAt)}</time></> : ''}</span>
             <ChevronRight size={13} aria-hidden className="uam-rv-file__chevron" style={{ color: 'var(--text-3)' }} />
           </RowButton>
