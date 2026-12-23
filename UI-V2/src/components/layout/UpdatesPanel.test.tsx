@@ -138,18 +138,24 @@ describe('UpdatesPanel', () => {
     }))
 
     it('only explains when the CLI has no update command or is on another computer', async () => {
-      await show({ providerStates: [{ ...state, ownUpdateCommand: undefined }] }, async (host) => {
+      await show({ providerStates: [{ ...state, ownUpdateCommand: undefined }] }, async (host, current) => {
         await update(host)
-        expect(document.querySelector('[role="dialog"]')!.textContent).toContain('If you did, run that installer again.')
-        expect(dialogButton('Yes, update it')).toBeUndefined()
+        const dialog = document.querySelector('[role="dialog"]')!
+        expect(dialog.querySelector('h2')!.textContent).toBe('Codex CLI did not come from npm')
+        expect(dialog.textContent).toContain('Update it the way you installed it.')
+        expect([...dialog.querySelectorAll('button')].map((button) => button.textContent)).toEqual(['Close'])
+        await act(async () => dialogButton('Close')!.click())
+        expect(current.requestCliProviderUpdate).not.toHaveBeenCalled()
       })
       await show({
         updates: [{ ...monitor().updates[0], shortName: 'Codex CLI', name: 'Codex CLI · Lab', executionHostId: 'lab' }],
         providerStates: [{ ...state, executionHostId: 'lab', executionHostName: 'Lab' }],
       }, async (host) => {
         await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Update Codex CLI · Lab to 0.130.0"]')!.click())
-        expect(document.querySelector('[role="dialog"]')!.textContent).toContain('run codex update on Lab')
-        expect(dialogButton('Yes, update it')).toBeUndefined()
+        const dialog = document.querySelector('[role="dialog"]')!
+        expect(dialog.querySelector('h2')!.textContent).toBe('Codex CLI did not come from npm')
+        expect(dialog.textContent).toContain('run codex update on Lab')
+        expect([...dialog.querySelectorAll('button')].map((button) => button.textContent)).toEqual(['Close'])
       })
     })
 
