@@ -434,7 +434,7 @@ function deserializeState(
     timerNotices: cpp.timers?.notices ?? existing.timerNotices,
     shellActionNotification: cpp.shellActionNotification ?? existing.shellActionNotification,
     statusLine: cpp.statusLine ?? existing.statusLine,
-    // Full-state only: absent means no deletion is running, so do not keep the previous value.
+    // Absent from full state means no deletion is running, so do not keep the previous value.
     deletionProgress: cpp.deletionProgress,
     pendingDeletion: cpp.pendingDeletion ?? null,
   }
@@ -688,7 +688,8 @@ function applyStatePatch(patch: CppStatePatch, current: AppState): Partial<AppSt
     timerNotices: patch.timers?.notices ?? current.timerNotices,
     shellActionNotification: patch.shellActionNotification ?? current.shellActionNotification,
     statusLine: patch.statusLine ?? current.statusLine,
-    // null clears it; only an absent value keeps the current one.
+    // null clears these; only an absent value keeps the current one.
+    deletionProgress: patch.deletionProgress === undefined ? current.deletionProgress : patch.deletionProgress ?? undefined,
     pendingDeletion: patch.pendingDeletion === undefined ? current.pendingDeletion : patch.pendingDeletion,
   }
 }

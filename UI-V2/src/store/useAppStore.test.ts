@@ -7483,6 +7483,23 @@ describe('useAppStore Gemini CLI slice', () => {
     expect(cefStore.getState().pendingDeletion).toBeNull()
   })
 
+  it('applies, keeps and clears deletion progress across full state and patches', async () => {
+    const testWindow = ensureTestWindow()
+    vi.resetModules()
+    testWindow.dispatchEvent = vi.fn(() => true)
+    testWindow.cefQuery = ({ onSuccess }) => onSuccess(JSON.stringify(makeCppState(1)))
+    const { useAppStore: cefStore } = await import('./useAppStore')
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    const patch = (stateRevision: number, fields: object) => testWindow.uamPush!({ type: 'statePatch', data: { stateRevision, ...fields } as never })
+    patch(2, { deletionProgress: { completed: 2, total: 5 } })
+    expect(cefStore.getState().deletionProgress).toEqual({ completed: 2, total: 5 })
+    patch(3, { statusLine: 'Unrelated' })
+    expect(cefStore.getState().deletionProgress).toEqual({ completed: 2, total: 5 })
+    patch(4, { deletionProgress: null })
+    expect(cefStore.getState()).toMatchObject({ lastAppliedStateRevision: 4 })
+    expect(cefStore.getState().deletionProgress).toBeUndefined()
+  })
+
   it('retries an unfinished deletion once at a time and reports a retry that could not start', async () => {
     const requests: Array<{ action: string; payload?: unknown }> = []
     const failures: AppFailure[] = []

@@ -95,6 +95,7 @@ namespace
 	nlohmann::json g_last_pushed_timers_fingerprint;
 	std::string g_last_pushed_shell_action_notification;
 	nlohmann::json g_last_pushed_pending_deletion;
+	nlohmann::json g_last_pushed_deletion_progress;
 	std::string g_last_pushed_status_line;
 	std::string g_last_pushed_selected_chat_id;
 	// Model catalogue ids the page holds from patches; patches send only catalogues missing here.
@@ -278,6 +279,7 @@ namespace
 		g_last_pushed_timers_fingerprint = std::move(fingerprint_state.at("timers"));
 		g_last_pushed_shell_action_notification = uam::nlohmann_json::TrimmedStringValue(fingerprint_state, {"shellActionNotification"});
 		g_last_pushed_pending_deletion = std::move(fingerprint_state.at("pendingDeletion"));
+		g_last_pushed_deletion_progress = fingerprint_state.value("deletionProgress", nlohmann::json(nullptr));
 		g_last_pushed_status_line = fingerprint_state.value("statusLine", std::string{});
 		g_last_pushed_selected_chat_id = ChatDomainService().SelectedChatId(app);
 		g_last_summary_push_time_by_chat_id.clear();
@@ -598,6 +600,8 @@ namespace
 		compare_slice("prWatches", g_last_pushed_pr_watches_fingerprint);
 		compare_slice("timers", g_last_pushed_timers_fingerprint);
 		compare_slice("pendingDeletion", g_last_pushed_pending_deletion);
+		// Its absence means that nothing is being deleted, so it is compared as null.
+		AddChangedJsonField(data, "deletionProgress", fingerprint_state.value("deletionProgress", nlohmann::json(nullptr)), g_last_pushed_deletion_progress);
 
 		const std::string shell_notification = uam::nlohmann_json::TrimmedStringValue(fingerprint_state, {"shellActionNotification"});
 		if (shell_notification != g_last_pushed_shell_action_notification)
