@@ -235,7 +235,10 @@ namespace
 	    bool include_quota_settlement = true)
 	{
 		const ProviderProfile& provider = ProviderResolutionService().ProviderForChatOrDefault(app, chat);
-		nlohmann::json settings = settings_frontend_json::SerializeFingerprintSettingsFields(app.settings);
+		nlohmann::json settings = settings_frontend_json::SerializeLaunchSettingsFields(app.settings);
+		// The delivery configuration below already carries this chat's part of these two.
+		settings.erase("providerChatDefaults");
+		settings.erase("hostScopedSettingsValues");
 		// Health observations can be published by compatibility polling between the two
 		// ownership checks; they do not change launch configuration or host identity.
 		for (nlohmann::json& host : settings["executionHosts"])
@@ -652,6 +655,12 @@ namespace
 					    row.first <= static_cast<std::size_t>(task->cold_input_last) &&
 					    row.first < chat.messages.size() && chat.messages[row.first] == row.second)
 						chat.messages[row.first].acp_prompt_not_sent = chat.messages[row.first].interrupted = true;
+				if (!task->cold_recovery && task->cold_processing && chat.execution_host_id == execution_hosts::kLocalHostId &&
+				    session.managed_agent_run_id.empty() && session.processing && session.turn_serial == task->cold_serial)
+				{
+					// Nothing started, so the turn ends here: its message can be retried and only input queued behind it stays held.
+					RecordAcpStartupFailure(app, session, chat, "The provider launch was abandoned before it started, so the message was not sent.", false);
+				}
 				if (!task->cold_recovery && task->cold_authority == ColdLaunchAuthority(chat) && chat.execution_host_id != execution_hosts::kLocalHostId)
 				{
 					chat.remote_process_exists = false;

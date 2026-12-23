@@ -1653,7 +1653,7 @@ namespace uam
 			    chat.workspace_branch_name, chat.routing_mode, chat.active_goal_id, chat.goal_command_revision,
 			    chat.uam_agent_id, provider.interactive_command, provider.runtime_flags, provider.resume_argument,
 			    provider.supports_structured, provider.structured_protocol, AcpProcessHandleLabel(session),
-			    settings_frontend_json::SerializeFingerprintSettingsFields(app.settings), app.settings.git_auto_worktree,
+			    settings_frontend_json::SerializeLaunchSettingsFields(app.settings), app.settings.git_auto_worktree,
 			    PromptDeliveryConfiguration(app, session, chat)}).dump();
 		}
 

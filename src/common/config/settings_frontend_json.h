@@ -228,4 +228,21 @@ namespace uam::settings_frontend_json
 		settings_json["permissionReviewerModelId"] = uam::strings::Trim(settings.permission_reviewer_model_id);
 		return settings_json;
 	}
+
+	/// <summary>Settings a provider start can depend on. Saving any other setting never takes a starting provider's message away.</summary>
+	inline nlohmann::json SerializeLaunchSettingsFields(const AppSettings& settings)
+	{
+		nlohmann::json settings_json = SerializeFingerprintSettingsFields(settings);
+		// Nothing reads these while a provider starts. A setting missing from this list counts as a launch setting.
+		for (const char* unrelated : {"activeProviderId", "acpTurnOutputLimitMiB", "automaticProviderUpdates", "backupLogRetentionDays",
+		    "defaultEditorPresetId", "defaultNewChatProviderId", "dismissedUpdateVersions", "editorFileAssociations", "favoriteUamAgentIds",
+		    "fileExplorerApplication", "gitPortMethod", "goalMaxLoopIterations", "goalTokenBudget", "httpCacheClearIntervalDays",
+		    "memoryIdleDelaySeconds", "nativeImportExcludedDirectories", "nativeImportExcludedTitlePrefixes", "nativeImportStartupMaxAgeDays",
+		    "showProviderIconsInSidebar", "showWorktreePathInSidebar", "sidebarActiveChatOrder", "sidebarPinnedChatOrder",
+		    "steerActiveTurnOnSend", "streamLoopRepeatLimit", "theme", "uamAgentCycleShortcut", "updateChecksEnabled", "updateLastCheckedAt",
+		    "voiceInputApiKeyEnv", "voiceInputMode", "voiceInputServerBaseUrl", "voiceInputServerEndpoint", "voiceInputServerModel",
+		    "worktreeCleanupEnabled", "worktreeRetentionDays"})
+			settings_json.erase(unrelated);
+		return settings_json;
+	}
 } // namespace uam::settings_frontend_json

@@ -12795,6 +12795,50 @@ UAM_TEST(AcpRepeatedStartupFailureStopsAndReturnsTheMessageWithQueuedInputHeld)
 	}
 }
 
+UAM_TEST(AcpSavingSettingsWhileAProviderStartsKeepsTheMessage)
+{
+	StartingProviderFixture fixture("exit 1", 0);
+	fixture.Send();
+	int changes = 0;
+	// Saved on every poll of the start, so each stage of the launch sees a change.
+	UAM_ASSERT(fixture.PollUntil([&]
+	{
+		if (!fixture.Session().running)
+		{
+			++changes;
+			fixture.app.settings.ui_theme = changes % 2 != 0 ? "light" : "dark";
+			fixture.app.settings.update_last_checked_at = std::to_string(changes);
+			fixture.app.settings.provider_chat_defaults["codex-cli"].model_id = "model-" + std::to_string(changes);
+		}
+		return fs::exists(fixture.received);
+	}));
+	UAM_ASSERT(changes > 1);
+	UAM_ASSERT_EQ(fixture.Launches(), 1);
+	UAM_ASSERT(!fixture.Session().queue_held && !fixture.Chat().acp_queue_held);
+}
+
+UAM_TEST(AcpMessageGivenUpByALaunchSettingChangeCanBeRetried)
+{
+	for (const bool queued_behind : {false, true})
+	{
+		StartingProviderFixture fixture("exit 1", 0);
+		fixture.Send();
+		UAM_ASSERT(fixture.PollUntil([&] { return uam::acp_detail::HasPendingAcpColdLaunch(fixture.Session()); }));
+		if (queued_behind) UAM_ASSERT(uam::SendAcpPrompt(fixture.app, fixture.Chat().id, "Then the next one.", {}, {}, true, &fixture.error));
+		fixture.app.settings.permission_ai_review_enabled = !fixture.app.settings.permission_ai_review_enabled;
+		UAM_ASSERT(fixture.PollUntil([&] { return !fixture.Session().processing; }));
+		UAM_ASSERT_EQ(fixture.Launches(), 0);
+		UAM_ASSERT(fixture.Chat().messages.front().acp_prompt_not_sent && fixture.Chat().messages.front().interrupted);
+		UAM_ASSERT_EQ(fixture.Session().queue_held, queued_behind);
+		UAM_ASSERT_EQ(fixture.Chat().acp_queue_held, queued_behind);
+		UAM_ASSERT_EQ(fixture.Session().queued_user_prompts.size(), static_cast<std::size_t>(queued_behind ? 1 : 0));
+		if (queued_behind) continue;
+		UAM_ASSERT(uam::RecoverableUnsentAcpMessageIndices(fixture.app, fixture.Chat()) == std::vector<int>{0});
+		UAM_ASSERT(uam::RetryFailedAcpMessage(fixture.app, fixture.Chat().id, 0, &fixture.error));
+		UAM_ASSERT(fixture.PollUntil([&] { return fs::exists(fixture.received); }));
+		UAM_ASSERT_EQ(fixture.Launches(), 1);
+	}
+}
 #endif
 
 UAM_TEST(AcpUnresponsiveTurnThatIsStoppedKeepsQueuedInputHeldAndSaved)
