@@ -10955,6 +10955,52 @@ describe('ChatView', () => {
     } finally { third?.leave(); second.leave(); first.leave(); removeComposerDrafts(['chat-1']); vi.useRealTimers() }
   })
 
+  const question = (id: string, extra = {}) => ({ id, header: id, question: `${id}?`, isOther: true, isSecret: false, options: [], ...extra })
+  const typeAnswer = (host: HTMLElement, id: string, text: string) => act(() => {
+    const field = host.querySelector<HTMLInputElement>(`input[aria-label="${id}?"]`)!
+    setInputValue(field, text)
+    field.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  const answer = (host: HTMLElement, id: string) => host.querySelector<HTMLInputElement>(`input[aria-label="${id}?"]`)?.value
+
+  it('keeps a typed answer when the chat is left, until its question is gone', async () => {
+    const asked = { requestId: '7', itemId: 'ask', status: 'pending', questions: [question('note')] }
+    readyBinding({ lifecycleState: 'waitingUserInput', processing: true, pendingUserInput: asked })
+    let chat = await openChat()
+    try {
+      typeAnswer(chat.host, 'note', 'Half an answer')
+      chat.leave()
+      chat = await openChat()
+      expect(answer(chat.host, 'note')).toBe('Half an answer')
+      expect(JSON.stringify({ ...localStorage })).not.toContain('Half an answer')
+
+      // The question settles while the chat is closed; the provider then reuses its request id for a new one.
+      chat.leave()
+      act(() => readyBinding())
+      act(() => readyBinding({ lifecycleState: 'waitingUserInput', processing: true, pendingUserInput: asked }))
+      chat = await openChat()
+      expect(answer(chat.host, 'note')).toBe('')
+    } finally { chat.leave(); act(() => readyBinding()) }
+  })
+
+  it('keeps an answer while another question takes its place, but never a secret one after leaving', async () => {
+    const asked = { requestId: '8', itemId: 'ask', status: 'pending', questions: [question('token', { isSecret: true })] }
+    const plain = { requestId: '9', itemId: 'ask', status: 'pending', questions: [question('note')] }
+    const waiting = (pendingUserInput: typeof asked) => act(() => readyBinding({ lifecycleState: 'waitingUserInput', processing: true, pendingUserInput }))
+    waiting(plain)
+    let chat = await openChat()
+    try {
+      typeAnswer(chat.host, 'note', 'Kept')
+      waiting(asked)
+      typeAnswer(chat.host, 'token', 'hunter2')
+      chat.leave()
+      chat = await openChat()
+      expect(answer(chat.host, 'token')).toBe('')
+      waiting(plain)
+      expect(answer(chat.host, 'note')).toBe('Kept')
+    } finally { chat.leave(); act(() => readyBinding()) }
+  })
+
   it('does not block normal text paste in the composer', async () => {
     const stageChatAttachments = vi.fn((_sessionId, items) => Promise.resolve([
       {

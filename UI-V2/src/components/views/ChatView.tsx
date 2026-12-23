@@ -45,7 +45,8 @@ import { buildAcpErrorCopyText, ChatAnnouncer, ChatStatusStrip, CopyTextButton, 
 import { restartWithRaisedTimeout, TIMEOUT_RESTART_STEP_SECONDS, TimeoutStopNotice, type TimeoutRestartOutcome } from '../chat/TimeoutStopNotice'
 import { SubAgentDisclosureProvider, WorkSectionContext, ConversationWork, type WorkTraceDisclosureState } from '../chat/ConversationWork'
 import { MessageFrame, ToolCallModal, UserInputInlineCard } from '../chat/ToolCallViews'
-import { createQuestionMemory, type QuestionMemory, type QuestionSubmitState } from '../chat/QuestionInput'
+import type { QuestionSubmitState } from '../chat/QuestionInput'
+import { questionKeyFor, useQuestionMemory } from '../chat/questionMemoryStore'
 import { RepositoryDiffDialog } from '../shared/RepositoryDiffDialog'
 import { attachmentChipKind, AttachmentList, PersistedMessageContent, TurnTimelineContent, formatWorkedDuration, stoppedResponseLabel, attachmentLabel, goalReviewForMessage, type WorkingDisplayMode } from '../chat/MessageBlocks'
 import { acpRuntimeBlocksControlChanges, PERMISSION_MODES, ComposerIcon, ComposerSendButton, ComposerToolbar, ComposerAgentSelector, permissionModeIcon, permissionModeForTier, providerConfigVariantOptions, type DictationState } from '../chat/Composer'
@@ -2061,20 +2062,12 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const editTabMounted = usePresence(editingMessageIndex !== null).mounted
   // A question the running turn waits on replaces the composer body; any other pending question (UAM control, or one
   // arriving while editing or without a composer) floats above the composer so it stays usable.
-  const questionKey = pendingUserInput ? `${session.id}:${pendingUserInput.requestId}:${pendingUserInput.itemId}` : ''
+  const questionKey = pendingUserInput ? questionKeyFor(session, pendingUserInput) : ''
   const [answeredQuestionKey, setAnsweredQuestionKey] = useState('')
-  // Both card forms share one answer state per question, so a lifecycle flip (permission, message edit) never resets it.
-  const [questionMemories] = useState(() => new Map<string, QuestionMemory>())
-  if (questionKey && !questionMemories.has(questionKey)) questionMemories.set(questionKey, createQuestionMemory())
-  const questionMemory = questionMemories.get(questionKey)
-  // Once the chat has no pending question its answer state is dropped, so a provider that reuses a request id
-  // (Copilot's JSON-RPC ids restart with the runtime) opens a fresh, answerable question.
-  useEffect(() => {
-    if (pendingUserInput) return
-    const prefix = `${session.id}:`
-    for (const key of questionMemories.keys()) if (key.startsWith(prefix)) questionMemories.delete(key)
-    setAnsweredQuestionKey((key) => key.startsWith(prefix) ? '' : key)
-  }, [pendingUserInput, questionMemories, session.id])
+  // Both card forms share one answer state per question, so neither a lifecycle flip (permission, message edit) nor
+  // leaving the chat resets it.
+  const questionMemory = useQuestionMemory(session, pendingUserInput)
+  useEffect(() => { if (!pendingUserInput) setAnsweredQuestionKey('') }, [pendingUserInput])
   const showQuestion = Boolean(pendingUserInput && !session.importedReadOnly)
   // An answer accepted from the floating card keeps that card's "Answers submitted" until native clears the question.
   const questionInComposer = showQuestion && questionKey !== answeredQuestionKey && !questionMemory?.accepted && showComposer && editingMessageIndex === null &&
