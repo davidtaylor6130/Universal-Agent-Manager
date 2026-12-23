@@ -2311,6 +2311,7 @@ namespace uam
 			provider_json["blockingChatIds"] = ProviderCliBlockingChatIds(app, provider_id, execution_host.id);
 			provider_json["installMethod"] = provider_state.install_method;
 			provider_json["lastInstallStatus"] = provider_state.last_install_status;
+			provider_json["installAttempt"] = provider_state.install_attempt;
 			provider_json["lastCommand"] = install_running_for_provider
 			                                   ? install->second.command_preview
 			                                   : (check_running_for_provider ? app.runtime_cli_version_check_task.command_preview : provider_state.install_command);

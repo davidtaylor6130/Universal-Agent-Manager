@@ -738,6 +738,8 @@ export interface CliVersionProviderState {
   running: boolean
   installMethod?: 'npm' | 'homebrew-formula' | 'homebrew-cask' | 'winget' | 'unknown'
   lastInstallStatus?: 'none' | 'running' | 'awaiting-verification' | 'succeeded' | 'failed'
+  /** Counts installs asked for; tells a repeated failure from the same one sent again. */
+  installAttempt?: number
   lastCommand: string
   lastOutput: string
 }

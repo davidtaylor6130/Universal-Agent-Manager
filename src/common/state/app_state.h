@@ -1483,6 +1483,8 @@ namespace uam
 		std::string install_method = "npm";
 		std::string install_command;
 		std::string last_install_status = "none";
+		// Counts installs asked for, so the page can tell a repeated failure from the same one sent again.
+		int install_attempt = 0;
 		std::string raw_output;
 		std::string message;
 		std::string check_error;

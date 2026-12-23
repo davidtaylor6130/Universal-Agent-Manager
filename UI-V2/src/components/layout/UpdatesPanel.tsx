@@ -100,11 +100,13 @@ export function UpdatesPanel({ monitor, onClose, closing = false }: { monitor: U
     window.clearTimeout(timers.current.get(id))
     timers.current.set(id, window.setTimeout(() => { timers.current.delete(id); run() }, ms))
   }
-  const failRow = (update: UpdateItem, reason: string, output?: string) => {
-    reportAppFailure(`${update.name} update failed`, reason)
-    if (!mounted.current) return
+  const markFailed = (update: UpdateItem, reason: string, output?: string) => {
     setOutcomes((current) => ({ ...current, [update.id]: { tone: 'error', output: output || reason } }))
     settleAfter(update.id, FAILURE_MS, () => clearOutcome(update.id))
+  }
+  const failRow = (update: UpdateItem, reason: string, output?: string) => {
+    reportAppFailure(`${update.name} update failed`, reason)
+    if (mounted.current) markFailed(update, reason, output)
   }
 
   // Provider results arrive asynchronously from the monitor: a new result drives its row (the first snapshot is history, not a new event).
@@ -112,18 +114,16 @@ export function UpdatesPanel({ monitor, onClose, closing = false }: { monitor: U
     const initial = seenResults.current === null
     const seen = seenResults.current ?? new Map<string, string>()
     seenResults.current = seen
-    // A result leaves while its provider updates again, so the same outcome afterwards is a new event.
-    const owners = new Set(monitor.providerUpdateResults.map(ownerKey))
-    for (const owner of [...seen.keys()]) if (!owners.has(owner)) seen.delete(owner)
     for (const result of monitor.providerUpdateResults) {
       const key = ownerKey(result)
-      const outcome = JSON.stringify([result.status, result.message])
+      // A version check rewrites the message or hides the result for a while; only a new attempt or outcome is an event.
+      const outcome = `${result.attempt}:${result.status}`
       if (seen.get(key) === outcome) continue
       seen.set(key, outcome)
       const update = findUpdate(result)
-      // Failures from before mount still count; successes from before mount are history.
+      // Failures from before mount still count; successes from before mount are history. The monitor raised the alert.
       if (result.status === 'failed') {
-        if (update) failRow(update, result.message, result.output)
+        if (update) markFailed(update, result.message, result.output)
         else setOrphans((current) => [...current.filter((orphan) => orphan.key !== key), { key, result }])
         continue
       }
@@ -140,7 +140,6 @@ export function UpdatesPanel({ monitor, onClose, closing = false }: { monitor: U
   }, [monitor.providerUpdateResults])
   // After the effect above, which compares each row with the version it showed before.
   useEffect(() => { rowVersions.current = new Map(monitor.updates.map((update) => [update.id, update.currentVersion])) }, [monitor.updates])
-  const forgetResult = (update: UpdateItem) => { seenResults.current?.delete(ownerKey(update)) }
 
   async function installProvider(update: UpdateItem) {
     if (pendingInstalls.current.has(update.id) || batchRunning.current) return
@@ -150,7 +149,6 @@ export function UpdatesPanel({ monitor, onClose, closing = false }: { monitor: U
     pendingInstalls.current.add(update.id)
     setPendingInstallIds(new Set(pendingInstalls.current))
     clearOutcome(update.id)
-    forgetResult(update)
     try {
       const result = await monitor.requestCliProviderUpdate(update.providerId!, update.latestVersion, ...update.executionHostId ? [update.executionHostId] : [])
       if (!result.ok) failRow(update, result.error?.trim() || 'Check its installation and connection, then retry.', result.error)
@@ -211,7 +209,6 @@ export function UpdatesPanel({ monitor, onClose, closing = false }: { monitor: U
           onCancel={() => setBlockedUpdate(null)}
           onConfirm={async () => {
             if (!blockedUpdate) return
-            forgetResult(blockedUpdate)
             const result = await monitor.stopSessionsAndUpdate(blockedUpdate.providerId!, blockedUpdate.latestVersion, blockedUpdate.executionHostId)
             if (result.ok) setBlockedUpdate(null)
             else setInstallError(result.error || 'Could not stop the provider sessions. The update was not installed.')
@@ -388,7 +385,6 @@ export function UpdatesPanel({ monitor, onClose, closing = false }: { monitor: U
                   setInstallError('')
                   try {
                     const providers = installableUpdates.filter((update): update is typeof update & { providerId: string } => Boolean(update.providerId && !(__UAM_FEATURE_SSH__ && update.remoteHostId)))
-                    providers.forEach(forgetResult)
                     const helpers = __UAM_FEATURE_SSH__ ? installableUpdates.filter((update) => update.remoteHostId) : []
                     const results = await Promise.allSettled([
                       ...(providers.length ? [monitor.installProviderUpdates(providers)] : []),

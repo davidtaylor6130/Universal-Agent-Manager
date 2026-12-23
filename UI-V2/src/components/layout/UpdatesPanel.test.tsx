@@ -387,28 +387,49 @@ describe('UpdatesPanel', () => {
     }
   })
 
-  it('alerts again when a retry fails with the same message', async () => {
+  it('marks the row again when a retry fails the same way, but not for a version check', async () => {
+    vi.useFakeTimers()
     const host = document.createElement('div')
     const root = createRoot(host)
-    const failed = [{ providerId: 'codex-cli', name: 'Codex CLI', status: 'failed' as const, message: 'npm exited with 1', output: 'log' }]
+    const failed = (attempt: number, message = 'npm exited with 1') => monitor({ providerUpdateResults: [{ providerId: 'codex-cli', name: 'Codex CLI', shortName: 'Codex', status: 'failed', message, output: 'log', installedVersion: '0.124.0', attempt }] })
+    const show = (state: UpdateMonitor) => act(async () => root.render(<UpdatesPanel monitor={state} onClose={vi.fn()} />))
+    const row = () => host.querySelector('.uam-update-row--error')
     try {
-      await act(async () => root.render(<UpdatesPanel monitor={monitor()} onClose={vi.fn()} />))
-      await act(async () => root.render(<UpdatesPanel monitor={monitor({ providerUpdateResults: failed })} onClose={vi.fn()} />))
-      expect(appFailures).toHaveLength(1)
-      // The same outcome in a later snapshot is not a new failure.
-      await act(async () => root.render(<UpdatesPanel monitor={monitor({ providerUpdateResults: [...failed] })} onClose={vi.fn()} />))
-      expect(appFailures).toHaveLength(1)
+      await show(monitor())
+      await show(failed(1))
+      expect(row()?.textContent).toContain('Codex CLI update failed')
       await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Retry Codex CLI update to 0.130.0"]')!.click())
-      expect(host.querySelector('.uam-update-row--error')).toBeNull()
-      await act(async () => root.render(<UpdatesPanel monitor={monitor({ providerUpdateResults: [...failed] })} onClose={vi.fn()} />))
-      expect(appFailures).toHaveLength(2)
-      expect(host.querySelector('.uam-update-row--error')?.textContent).toContain('Codex CLI update failed')
-      // An update started elsewhere clears the result while it runs, so its failure counts too.
-      await act(async () => root.render(<UpdatesPanel monitor={monitor({ providerUpdateResults: [] })} onClose={vi.fn()} />))
-      await act(async () => root.render(<UpdatesPanel monitor={monitor({ providerUpdateResults: [...failed] })} onClose={vi.fn()} />))
-      expect(appFailures).toHaveLength(3)
+      expect(row()).toBeNull()
+      await show(failed(2))
+      expect(row()?.textContent).toContain('Codex CLI update failed')
+      await act(async () => { await vi.advanceTimersByTimeAsync(16_000) })
+      expect(row()).toBeNull()
+      await show(failed(2, 'Checking installed Codex CLI version...'))
+      expect(row()).toBeNull()
+      // The update monitor owns these alerts, so they do not depend on this panel being open.
+      expect(appFailures).toEqual([])
     } finally {
       act(() => root.unmount())
+      vi.useRealTimers()
+    }
+  })
+
+  it('does not take a version check after an earlier update as that update finishing again', async () => {
+    vi.useFakeTimers()
+    const host = document.createElement('div')
+    const root = createRoot(host)
+    const succeeded = [{ providerId: 'codex-cli', name: 'Codex CLI', shortName: 'Codex', status: 'succeeded' as const, message: 'Installed 0.124.0.', output: '', installedVersion: '0.124.0', attempt: 1 }]
+    const show = (state: UpdateMonitor) => act(async () => root.render(<UpdatesPanel monitor={state} onClose={vi.fn()} />))
+    try {
+      await show(monitor({ updates: [], providerUpdateResults: succeeded }))
+      // The result is held back while the version is checked, then returns next to a newer offer.
+      await show(monitor({ updates: [], providerUpdateResults: [] }))
+      await show(monitor({ providerUpdateResults: succeeded }))
+      await act(async () => { await vi.advanceTimersByTimeAsync(3_000) })
+      expect(host.querySelector('button[aria-label="Update Codex CLI to 0.130.0"]')).not.toBeNull()
+    } finally {
+      act(() => root.unmount())
+      vi.useRealTimers()
     }
   })
 
@@ -416,7 +437,7 @@ describe('UpdatesPanel', () => {
     vi.useFakeTimers()
     const host = document.createElement('div')
     const root = createRoot(host)
-    const succeeded = [{ providerId: 'codex-cli', name: 'Codex CLI', status: 'succeeded' as const, message: 'Updated' }]
+    const succeeded = [{ providerId: 'codex-cli', name: 'Codex CLI', shortName: 'Codex', status: 'succeeded' as const, message: 'Updated', output: '', installedVersion: '0.130.0', attempt: 1 }]
     const offer = (currentVersion: string, latestVersion: string) => [{ ...monitor().updates[0], currentVersion, latestVersion }]
     try {
       await act(async () => root.render(<UpdatesPanel monitor={monitor()} onClose={vi.fn()} />))
@@ -426,7 +447,7 @@ describe('UpdatesPanel', () => {
       await act(async () => root.render(<UpdatesPanel monitor={monitor({ providerUpdateResults: succeeded, updates: offer('0.130.0', '0.131.0') })} onClose={vi.fn()} />))
       expect(host.querySelector('button[aria-label="Update Codex CLI to 0.131.0"]')).not.toBeNull()
       // An install that only reaches an intermediate version leaves the rest of the update on offer.
-      await act(async () => root.render(<UpdatesPanel monitor={monitor({ providerUpdateResults: [{ ...succeeded[0], message: 'Updated again' }], updates: offer('0.130.5', '0.131.0') })} onClose={vi.fn()} />))
+      await act(async () => root.render(<UpdatesPanel monitor={monitor({ providerUpdateResults: [{ ...succeeded[0], attempt: 2 }], updates: offer('0.130.5', '0.131.0') })} onClose={vi.fn()} />))
       await act(async () => { await vi.advanceTimersByTimeAsync(3_000) })
       expect(host.querySelector('button[aria-label="Update Codex CLI to 0.131.0"]')).not.toBeNull()
     } finally {
