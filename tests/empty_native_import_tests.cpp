@@ -69,7 +69,7 @@ std::optional<int> RunEmptyNativeImportFixture(int argc, char** argv)
 		auto response = type == "hello" || type.starts_with("provider.history.") ? uam::remote::HandleRunnerRequest(request, "test", &state)
 		    : nlohmann::json{{"id", request["id"]}, {"ok", true}, {"result", result}};
 		// An older helper that cannot list journal sessions.
-		if (type.starts_with("provider.history.") && data.contains("requestLog")) std::ofstream(data["requestLog"].get<std::string>(), std::ios::app) << type << "\n";
+		if (type.starts_with("provider.history.") && data.contains("requestLog")) std::ofstream(data["requestLog"].get<std::string>(), std::ios::app | std::ios::binary) << type << "\n";
 		// A helper from before session change times were reported.
 		if (data.value("omitChangeTimes", false) && response.contains("result") && response["result"].is_object()) response["result"].erase("changedAt");
 		if (type == "hello" && data.value("legacyHelper", false) && response.contains("capabilities")) response["capabilities"].erase("providerHistorySessions");
