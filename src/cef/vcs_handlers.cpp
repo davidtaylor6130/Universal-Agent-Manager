@@ -1439,7 +1439,7 @@ void UamQueryHandler::HandleCommitVcsChanges(CefRefPtr<CefBrowser> browser, cons
 	std::shared_ptr<uam::WorkspaceLeaseGate::Lease> lease = m_app.worktree_retention_gate.TryAcquireMutation();
 	if (!lease) { cb->Failure(409, "Workspace cleanup is finishing; try again shortly."); return; }
 
-	const std::vector<std::string> files = uam::nlohmann_json::TrimmedStringArrayField(payload, "files");
+	const std::vector<std::string> files = uam::nlohmann_json::StringArrayField(payload, "files");
 	const std::string message = payload.value("message", "");
 	const uam::VcsType type = uam::VcsTypeFromString(payload.value("vcsType", "git"));
 	ChatSession chat_snapshot = uam::CaptureVcsChatContext(*chat);
@@ -1585,7 +1585,7 @@ void UamQueryHandler::HandleGenerateVcsCommitMessage(CefRefPtr<CefBrowser> /*bro
 		return;
 	}
 
-	std::vector<std::string> files = uam::nlohmann_json::TrimmedStringArrayField(payload, "files");
+	std::vector<std::string> files = uam::nlohmann_json::StringArrayField(payload, "files");
 	const uam::VcsType type = uam::VcsTypeFromString(payload.value("vcsType", "git"));
 	const std::string request_id = payload.value("requestId", "");
 	ChatSession chat_snapshot = uam::CaptureVcsChatContext(*chat);

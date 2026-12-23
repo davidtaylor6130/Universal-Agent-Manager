@@ -1,4 +1,5 @@
 #include "test_harness.h"
+#include "app/svn_branch_service.h"
 #include "app/svn_history.h"
 #include "app/vcs_commit_service.h"
 #include "app/vcs_provider.h"
@@ -597,6 +598,57 @@ namespace
 		}
 	};
 } // namespace
+
+#if !defined(_WIN32)
+UAM_TEST(CommitMessagesKeepTheirLineBreaksWithoutPassingThemAsArguments)
+{
+	if (!GitAvailableForTests()) return;
+	// Windows flattens line breaks in an argument, so here `git` and `svn` refuse one that has any.
+	TempDir wrappers("uam-vcs-arguments");
+	const bool svn_available = RealSvnAvailable();
+	const auto wrap = [&](const std::string& tool)
+	{
+		const std::string real = uam::strings::Trim(PlatformServicesFactory::Instance().process_service.ExecuteCommand("command -v " + tool, 120000).output);
+		UAM_ASSERT(FileWrite(wrappers.root / tool, "#!/bin/sh\ncase \"$*\" in *'\n'*) echo 'A line break in an argument.' >&2; exit 98;; esac\nexec \"" + real + "\" \"$@\"\n"));
+		fs::permissions(wrappers.root / tool, fs::perms::owner_all);
+	};
+	wrap("git");
+	if (svn_available) wrap("svn");
+	const ScopedEnvVar path("PATH", wrappers.root.string() + ":" + uam::env::GetNonEmptyString("PATH").value_or("/usr/bin:/bin"));
+	const std::string message = "Caf\xC3\xA9 title\n\n- first line\n- second line";
+
+	MergeRepo fixture;
+	UAM_ASSERT(FileWrite(fixture.repo / "shared.txt", "main\n"));
+	UAM_ASSERT(RunGitForTest(fixture.repo, "commit -am main"));
+	UAM_ASSERT(uam::VcsCommitService().Merge(fixture.app, fixture.chat, uam::VcsType::Git, "feature").conflicts);
+	UAM_ASSERT(FileWrite(fixture.repo / "shared.txt", "resolved\n"));
+	UAM_ASSERT(RunGitForTest(fixture.repo, "add -- shared.txt"));
+	uam::VcsMergeRequest commit;
+	commit.kind = uam::VcsMergeRequest::Kind::Commit;
+	commit.message = message;
+	const uam::VcsMergeResult merged = uam::VcsCommitService().RunMerge(fixture.app, fixture.chat, uam::VcsType::Git, commit);
+	if (!merged.ok) throw TestFailure(merged.error);
+	UAM_ASSERT_EQ(GitOutput(fixture.repo, "log -1 --format=%B"), message);
+	if (!svn_available) return;
+
+	SvnMergeRepo svn;
+	const auto logged = [&](const std::string& url) { return Svn(svn.temp.root, {"log", "--non-interactive", "-l", "1", url}).output.find("\n\n" + message + "\n---") != std::string::npos; };
+	// The merge commit.
+	(void)svn.MergeTrunk();
+	const uam::VcsMergeResult svn_merged = svn.Run(uam::VcsMergeRequest::Kind::Commit, {}, {}, message);
+	if (!svn_merged.ok) throw TestFailure(svn_merged.error);
+	UAM_ASSERT(logged(svn.url + "/branches/feature"));
+	// A commit of selected files.
+	UAM_ASSERT(FileWrite(svn.branch / "a.txt", "edited\n"));
+	const uam::VcsCommitResult selected = uam::VcsCommitService().Commit(svn.app, svn.chat, uam::VcsType::Svn, message, {"a.txt"});
+	if (!selected.ok) throw TestFailure(selected.error);
+	UAM_ASSERT(logged(svn.url + "/branches/feature"));
+	// Creating a branch.
+	std::string output, failure;
+	if (!uam::CreateSvnBranchRunner()({"copy", "--non-interactive", "--force-log", "-m", message, "--", svn.url + "/trunk", svn.url + "/branches/new"}, 120000, output, failure)) throw TestFailure(failure);
+	UAM_ASSERT(logged(svn.url + "/branches/new"));
+}
+#endif
 
 UAM_TEST(SvnMergeFromTrunkRecordsMergeinfo)
 {

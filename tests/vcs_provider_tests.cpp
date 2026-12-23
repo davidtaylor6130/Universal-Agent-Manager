@@ -7,8 +7,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <functional>
+#include <set>
 #include <sstream>
 #include <thread>
+#include <tuple>
 
 using namespace uam_test;
 
@@ -34,6 +37,15 @@ namespace
 	std::string ResolvedTool(const std::string& name)
 	{
 		return uam::strings::Trim(PlatformServicesFactory::Instance().process_service.ExecuteCommand("command -v " + name).output);
+	}
+
+	/// Installs a wrapper that holds `tool` to a Windows command line: no line breaks in an argument and 8,191 characters in all.
+	void WriteWindowsLimitsWrapper(const fs::path& directory, const std::string& tool)
+	{
+		const fs::path wrapper = directory / tool;
+		const std::string real = ResolvedTool(tool);
+		UAM_ASSERT(uam::io::WriteTextFile(wrapper, "#!/bin/sh\nall=\"$*\"\nif [ \"${#all}\" -gt 8191 ]; then echo 'The command line is too long.' >&2; exit 97; fi\ncase \"$all\" in *'\n'*) echo 'A line break in an argument.' >&2; exit 98;; esac\nexec \"" + real + "\" \"$@\"\n"));
+		fs::permissions(wrapper, fs::perms::owner_all);
 	}
 
 #endif
@@ -105,6 +117,81 @@ namespace
 		}
 	};
 #endif
+
+	/// A repository with one commit, for a commit made from the panel.
+	void StartGitRepository(const fs::path& repository, const std::vector<std::pair<std::string, std::string>>& files)
+	{
+		fs::create_directories(repository);
+		UAM_ASSERT(RunTestCommand("git init " + ShellQuoteForTest(uam::paths::Utf8PathString(repository))));
+		for (const char* setting : {"user.email uam@example.test", "user.name UAM", "commit.gpgsign false", "core.autocrlf false", "core.quotePath true"})
+			UAM_ASSERT(RunGitForTest(repository, std::string("config ") + setting));
+		for (const auto& [path, text] : files)
+		{
+			fs::create_directories((repository / uam::paths::PathFromUtf8(path)).parent_path());
+			UAM_ASSERT(uam::io::WriteTextFile(repository / uam::paths::PathFromUtf8(path), text));
+		}
+		UAM_ASSERT(RunGitForTest(repository, "add --all"));
+		UAM_ASSERT(RunGitForTest(repository, "commit -m base"));
+	}
+
+	/// `git args...` run without a shell, with its output untouched.
+	std::string GitText(const fs::path& repository, const std::vector<std::string>& args)
+	{
+		return uam::LocalGitRunner(repository, {})(args, 120000).output;
+	}
+
+	/// What the last commit changed, as `<status> <path>` rows with renames shown as a removal and an addition.
+	std::set<std::string> LastCommitChanges(const fs::path& repository)
+	{
+		std::set<std::string> rows;
+		std::istringstream fields(GitText(repository, {"-c", "core.quotePath=false", "show", "--format=", "--name-status", "--no-renames", "HEAD"}));
+		for (std::string row; std::getline(fields, row);)
+			if (!row.empty()) { std::ranges::replace(row, '\t', ' '); rows.insert(row); }
+		return rows;
+	}
+
+	/// Runs `check` for a chat on this computer and, where the test runner exists, for one on an SSH host. `windows_limits` holds
+	/// git to a Windows command line, so those cases are covered on every platform.
+	void ForLocalAndRemoteGit(const std::function<void(const uam::AppState& app, ChatSession& chat, const fs::path& root)>& check, [[maybe_unused]] const bool windows_limits = false)
+	{
+		if (!GitAvailableForTests()) return;
+		fs::path tools;
+#if !defined(_WIN32)
+		TempDir wrappers("uam-vcs-limits");
+		std::optional<ScopedEnvVar> path;
+		if (windows_limits)
+		{
+			tools = wrappers.root;
+			WriteWindowsLimitsWrapper(tools, "git");
+			path.emplace("PATH", tools.string() + ":" + uam::env::GetNonEmptyString("PATH").value_or("/usr/bin:/bin"));
+		}
+#endif
+		{
+			TempDir temp("uam-vcs-commit");
+			uam::AppState app;
+			ChatSession chat;
+			app.data_root = temp.root / "data";
+			chat.id = "local-commit-chat";
+			check(app, chat, temp.root);
+		}
+#if !defined(_WIN32) && UAM_ENABLE_SSH
+		RemoteVcsHost host(tools);
+		check(host.app, host.chat, host.temp.root);
+#endif
+	}
+
+	void CommitOk(const uam::AppState& app, const ChatSession& chat, const std::string& message, const std::vector<std::string>& files)
+	{
+		const uam::VcsCommitResult committed = uam::VcsCommitService().Commit(app, chat, uam::VcsType::Git, message, files);
+		if (!committed.ok) throw TestFailure(committed.error);
+	}
+
+	std::vector<std::string> ChangedPaths(const uam::VcsCommitStatus& status)
+	{
+		std::vector<std::string> paths;
+		for (const uam::VcsChangedFile& file : status.changed_files) paths.push_back(file.path);
+		return paths;
+	}
 }
 
 UAM_TEST(VcsProvidersRegisterGitThenSvnWithTheirOwnDeclarations)
@@ -898,4 +985,232 @@ UAM_TEST(ReferenceContextCapturesSvnBranch)
 	const uam::VcsChatReference git_worktree = uam::CaptureVcsChatReference(snapshot, chat, "worktree");
 	if (!git_worktree.ok) throw TestFailure(git_worktree.error);
 	UAM_ASSERT_EQ(git_worktree.worktree_directory, git_worktree.workspace_directory);
+}
+
+UAM_TEST(GitCommitFromASubfolderCommitsTheRootsFile)
+{
+	ForLocalAndRemoteGit([](const uam::AppState& app, ChatSession& chat, const fs::path& root)
+	{
+		const fs::path repository = root / "commit-subfolder";
+		StartGitRepository(repository, {{"app.txt", "root\n"}, {"sub/app.txt", "sub\n"}, {"other.txt", "other\n"}});
+		UAM_ASSERT(uam::io::WriteTextFile(repository / "app.txt", "root changed\n"));
+		UAM_ASSERT(uam::io::WriteTextFile(repository / "sub" / "app.txt", "sub changed\n"));
+		UAM_ASSERT(uam::io::WriteTextFile(repository / "other.txt", "other changed\n"));
+		chat.workspace_directory = uam::paths::Utf8PathString(repository / "sub");
+
+		CommitOk(app, chat, "root file", {"app.txt"});
+		UAM_ASSERT((LastCommitChanges(repository) == std::set<std::string>{"M app.txt"}));
+		CommitOk(app, chat, "file above the workspace", {"other.txt"});
+		UAM_ASSERT((LastCommitChanges(repository) == std::set<std::string>{"M other.txt"}));
+
+		// A selection that is not a listed change is refused before anything is staged.
+		const std::string head = GitText(repository, {"rev-parse", "HEAD"});
+		const uam::VcsCommitResult stale = uam::VcsCommitService().Commit(app, chat, uam::VcsType::Git, "stale", {"sub/app.txt", "app.txt"});
+		UAM_ASSERT(!stale.ok);
+		UAM_ASSERT_EQ(stale.error, std::string("A selected file is no longer changed: app.txt"));
+		UAM_ASSERT_EQ(GitText(repository, {"rev-parse", "HEAD"}), head);
+		UAM_ASSERT(GitText(repository, {"diff", "--cached", "--name-only"}).empty());
+	});
+}
+
+UAM_TEST(GitCommitRecordsStagedRenamesCopiesAndDeletionsWhole)
+{
+	ForLocalAndRemoteGit([](const uam::AppState& app, ChatSession& chat, const fs::path& root)
+	{
+		const fs::path repository = root / "commit-staged";
+		const std::string text = "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\n";
+		StartGitRepository(repository, {{"old.txt", text}, {"source.txt", "copy " + text}, {"gone.txt", "gone\n"}, {"untrack.txt", "kept on disk\n"}, {"missing.txt", "missing\n"}, {"kept.txt", "kept\n"}});
+		UAM_ASSERT(RunGitForTest(repository, "config status.renames copies"));
+		chat.workspace_directory = uam::paths::Utf8PathString(repository);
+		UAM_ASSERT(RunGitForTest(repository, "mv old.txt new.txt"));
+		UAM_ASSERT(RunGitForTest(repository, "rm -q gone.txt"));
+		UAM_ASSERT(RunGitForTest(repository, "rm -q --cached untrack.txt"));
+		UAM_ASSERT(uam::io::WriteTextFile(repository / "kept.txt", "staged, not selected\n"));
+		UAM_ASSERT(RunGitForTest(repository, "add kept.txt"));
+		fs::remove(repository / "missing.txt");
+
+		CommitOk(app, chat, "rename", {"new.txt"});
+		UAM_ASSERT((LastCommitChanges(repository) == std::set<std::string>{"A new.txt", "D old.txt"}));
+		CommitOk(app, chat, "delete", {"gone.txt", "missing.txt", "untrack.txt"});
+		UAM_ASSERT((LastCommitChanges(repository) == std::set<std::string>{"D gone.txt", "D missing.txt", "D untrack.txt"}));
+		UAM_ASSERT_EQ(ReadFile(repository / "untrack.txt"), std::string("kept on disk\n"));
+		UAM_ASSERT((ChangedPaths(uam::VcsCommitService().Status(app, chat, uam::VcsType::Git, false)) == std::vector<std::string>{"kept.txt", "untrack.txt"}));
+
+		// A copy's source is a change of its own.
+		UAM_ASSERT(uam::io::WriteTextFile(repository / "copied.txt", "copy " + text));
+		UAM_ASSERT(uam::io::WriteTextFile(repository / "source.txt", "copy " + text + "nine\n"));
+		UAM_ASSERT(RunGitForTest(repository, "add copied.txt source.txt"));
+		CommitOk(app, chat, "copy", {"copied.txt"});
+		UAM_ASSERT((LastCommitChanges(repository) == std::set<std::string>{"A copied.txt"}));
+
+		// What was staged but not selected is still staged.
+		UAM_ASSERT_EQ(GitText(repository, {"diff", "--cached", "--name-only"}), std::string("kept.txt\nsource.txt\n"));
+	});
+}
+
+UAM_TEST(GitCommitTakesFoldersReplacedByLinksAndFilesReplacedByFolders)
+{
+	ForLocalAndRemoteGit([](const uam::AppState& app, ChatSession& chat, const fs::path& root)
+	{
+		const fs::path repository = root / "commit-replaced";
+		StartGitRepository(repository, {{"folder/a.txt", "a\n"}, {"folder/b.txt", "b\n"}, {"moved/a.txt", "a\n"}, {"file", "file\n"}});
+		chat.workspace_directory = uam::paths::Utf8PathString(repository);
+		fs::remove_all(repository / "folder");
+		std::error_code link_error;
+		// The link leads to a folder with the same names, so every old path still seems to be there.
+		fs::create_directory_symlink("moved", repository / "folder", link_error);
+		if (link_error) return; // Windows without permission to create links.
+		fs::remove(repository / "file");
+		fs::create_directories(repository / "file");
+		UAM_ASSERT(uam::io::WriteTextFile(repository / "file" / "inside.txt", "inside\n"));
+
+		CommitOk(app, chat, "replaced", ChangedPaths(uam::VcsCommitService().Status(app, chat, uam::VcsType::Git, false)));
+		UAM_ASSERT((LastCommitChanges(repository) == std::set<std::string>{"A folder", "D folder/a.txt", "D folder/b.txt", "D file", "A file/inside.txt"}));
+		UAM_ASSERT(GitText(repository, {"status", "--porcelain"}).empty());
+	});
+}
+
+UAM_TEST(GitCommitKeepsTheMessageAsTyped)
+{
+	ForLocalAndRemoteGit([](const uam::AppState& app, ChatSession& chat, const fs::path& root)
+	{
+		const fs::path repository = root / "commit-message";
+		StartGitRepository(repository, {{"app.txt", "1\n"}});
+		chat.workspace_directory = uam::paths::Utf8PathString(repository);
+		UAM_ASSERT(uam::io::WriteTextFile(repository / "app.txt", "2\n"));
+		const std::string message = "Caf\xC3\xA9 \"quoted\" 100% title\n\n- first line\n- second line\n# not a comment";
+		CommitOk(app, chat, message, {"app.txt"});
+		UAM_ASSERT_EQ(uam::strings::Trim(GitText(repository, {"log", "-1", "--format=%B"})), message);
+	}, true);
+}
+
+UAM_TEST(GitCommitTakesMoreFilesThanACommandLineHolds)
+{
+	ForLocalAndRemoteGit([](const uam::AppState& app, ChatSession& chat, const fs::path& root)
+	{
+		const fs::path repository = root / "commit-many";
+		StartGitRepository(repository, {{"base.txt", "base\n"}});
+		chat.workspace_directory = uam::paths::Utf8PathString(repository);
+		// Past the 32,767 characters Windows gives a process, so neither a shell nor an argument list could carry them.
+		// Together also past the 256 KiB an SSH host's runner takes in one write.
+		const std::string folder = std::string(60, 'a') + "/" + std::string(60, 'b');
+		fs::create_directories(repository / folder);
+		std::vector<std::string> files;
+		for (int index = 0; index < 1700; ++index)
+		{
+			files.push_back(folder + "/generated-file-with-a-long-name-" + std::to_string(index) + ".txt");
+			UAM_ASSERT(uam::io::WriteTextFile(repository / files.back(), "x\n"));
+		}
+		UAM_ASSERT(uam::io::WriteTextFile(repository / "left.txt", "left\n"));
+		CommitOk(app, chat, "many files", files);
+		UAM_ASSERT_EQ(LastCommitChanges(repository).size(), files.size());
+		UAM_ASSERT_EQ(GitText(repository, {"status", "--porcelain"}), std::string("?? left.txt\n"));
+	}, true);
+}
+
+UAM_TEST(GitCommitAndCountsUseFileNamesExactly)
+{
+	ForLocalAndRemoteGit([](const uam::AppState& app, ChatSession& chat, const fs::path& root)
+	{
+		const fs::path repository = root / "commit-names";
+		const std::string accented = "caf\xC3\xA9/\xE2\x98\x83.txt";
+		const std::string text = "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\n";
+		StartGitRepository(repository, {{"app.txt", "1\n"}, {" app.txt", "1\n"}, {accented, "1\n"}, {"notes.txt", "1\n"}, {"old.txt", text}});
+		chat.workspace_directory = uam::paths::Utf8PathString(repository);
+		const std::string base = uam::strings::Trim(GitText(repository, {"rev-parse", "HEAD"}));
+		const uam::VcsCommitService vcs;
+		std::string error;
+		if (!vcs.CaptureChatBaseline(app, chat, &error)) throw TestFailure(error);
+		const std::string renamed = "r\xC3\xA9nam\xC3\xA9.txt";
+		for (const std::string& path : {std::string("app.txt"), std::string(" app.txt"), accented, std::string("notes.txt")})
+			UAM_ASSERT(uam::io::WriteTextFile(repository / uam::paths::PathFromUtf8(path), "2\n3\n"));
+		(void)GitText(repository, {"mv", "old.txt", renamed});
+		UAM_ASSERT(uam::io::WriteTextFile(repository / uam::paths::PathFromUtf8(renamed), text + "nine\n"));
+
+		// Uncommitted changes, changes since a commit and changes since the chat started all count the same lines.
+		for (const std::string& comparison : {std::string(), base, std::string("chat")})
+		{
+			const uam::VcsCommitStatus status = vcs.Status(app, chat, uam::VcsType::Git, true, comparison);
+			if (!status.error.empty()) throw TestFailure(status.error);
+			for (const auto& [path, additions, deletions] : std::vector<std::tuple<std::string, int, int>>{{" app.txt", 2, 1}, {accented, 2, 1}, {renamed, 1, 0}})
+			{
+				const auto file = std::ranges::find(status.changed_files, path, &uam::VcsChangedFile::path);
+				UAM_ASSERT(file != status.changed_files.end());
+				UAM_ASSERT_EQ(file->additions, additions);
+				UAM_ASSERT_EQ(file->deletions, deletions);
+			}
+		}
+
+		UAM_ASSERT(!vcs.Diff(app, chat, " app.txt", uam::VcsType::Git, &error).empty());
+		UAM_ASSERT(error.empty());
+		CommitOk(app, chat, "edge space", {"", " app.txt"});
+		UAM_ASSERT((LastCommitChanges(repository) == std::set<std::string>{"M  app.txt"}));
+		CommitOk(app, chat, "accents", {accented, renamed});
+		UAM_ASSERT((LastCommitChanges(repository) == std::set<std::string>{"M " + accented, "A " + renamed, "D old.txt"}));
+	});
+}
+
+UAM_TEST(GitCommitKeepsAStagedExecutableBitTheDiskDoesNotShow)
+{
+	ForLocalAndRemoteGit([](const uam::AppState& app, ChatSession& chat, const fs::path& root)
+	{
+		const fs::path repository = root / "commit-mode";
+		StartGitRepository(repository, {{"run.sh", "run\n"}});
+		UAM_ASSERT(RunGitForTest(repository, "config core.fileMode false"));
+		chat.workspace_directory = uam::paths::Utf8PathString(repository);
+		UAM_ASSERT(uam::io::WriteTextFile(repository / "new.sh", "new\n"));
+		UAM_ASSERT(RunGitForTest(repository, "add new.sh"));
+		UAM_ASSERT(RunGitForTest(repository, "update-index --chmod=+x run.sh new.sh"));
+		CommitOk(app, chat, "executable", {"run.sh", "new.sh"});
+		UAM_ASSERT(GitText(repository, {"ls-tree", "HEAD", "run.sh"}).starts_with("100755 "));
+		UAM_ASSERT(GitText(repository, {"ls-tree", "HEAD", "new.sh"}).starts_with("100755 "));
+		UAM_ASSERT(GitText(repository, {"status", "--porcelain"}).empty());
+	});
+}
+
+UAM_TEST(GitCommitIgnoresOnlyWhatStatusLeavesOut)
+{
+	ForLocalAndRemoteGit([](const uam::AppState& app, ChatSession& chat, const fs::path& root)
+	{
+		// A file added despite an ignore rule is a listed change, and is not in the last commit yet.
+		const fs::path repository = root / "commit-ignored";
+		StartGitRepository(repository, {{".gitignore", "*.log\n"}});
+		chat.workspace_directory = uam::paths::Utf8PathString(repository);
+		UAM_ASSERT(uam::io::WriteTextFile(repository / "wanted.log", "wanted\n"));
+		UAM_ASSERT(uam::io::WriteTextFile(repository / "ignored.log", "ignored\n"));
+		UAM_ASSERT(RunGitForTest(repository, "add --force wanted.log"));
+		CommitOk(app, chat, "forced", {"wanted.log"});
+		UAM_ASSERT((LastCommitChanges(repository) == std::set<std::string>{"A wanted.log"}));
+	});
+}
+
+UAM_TEST(GitCommitOfSelectedFilesIsRefusedDuringACherryPick)
+{
+	ForLocalAndRemoteGit([](const uam::AppState& app, ChatSession& chat, const fs::path& root)
+	{
+		const fs::path repository = root / "commit-cherry-pick";
+		StartGitRepository(repository, {{"shared.txt", "base\n"}, {"other.txt", "base\n"}});
+		UAM_ASSERT(RunGitForTest(repository, "checkout -b side"));
+		UAM_ASSERT(uam::io::WriteTextFile(repository / "shared.txt", "side\n"));
+		UAM_ASSERT(RunGitForTest(repository, "commit -am side"));
+		UAM_ASSERT(RunGitForTest(repository, "checkout -"));
+		UAM_ASSERT(uam::io::WriteTextFile(repository / "shared.txt", "ours\n"));
+		UAM_ASSERT(RunGitForTest(repository, "commit -am ours"));
+		UAM_ASSERT(!RunGitForTest(repository, "cherry-pick side"));
+		UAM_ASSERT(uam::io::WriteTextFile(repository / "other.txt", "changed\n"));
+		chat.workspace_directory = uam::paths::Utf8PathString(repository);
+		const std::string head = GitText(repository, {"rev-parse", "HEAD"});
+		const std::string staged = GitText(repository, {"ls-files", "--stage"});
+
+		const auto refused = [&](const std::string& path, const std::string& reason)
+		{
+			const uam::VcsCommitResult result = uam::VcsCommitService().Commit(app, chat, uam::VcsType::Git, "partial", {path});
+			UAM_ASSERT(!result.ok);
+			UAM_ASSERT(result.error.find(reason) != std::string::npos);
+			UAM_ASSERT_EQ(GitText(repository, {"rev-parse", "HEAD"}), head);
+			UAM_ASSERT_EQ(GitText(repository, {"ls-files", "--stage"}), staged);
+		};
+		refused("shared.txt", "Resolve the conflict in 'shared.txt'");
+		refused("other.txt", "cherry-pick or rebase is in progress");
+	});
 }
