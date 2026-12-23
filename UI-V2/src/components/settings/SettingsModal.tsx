@@ -1126,7 +1126,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
       return
     }
     const text = result.status === 'complete'
-      ? `Imported ${result.importedCount ?? 0} chats${result.renamedCount ? `; ${result.renamedCount} were given new IDs` : ''}.`
+      ? `Imported ${result.importedCount ?? 0} chats${detail ? ' with a warning' : ''}${result.renamedCount ? `; ${result.renamedCount} were given new IDs` : ''}.`
       : `Imported ${result.importedCount ?? 0} of ${result.totalCount} chats${result.renamedCount ? `; ${result.renamedCount} were given new IDs` : ''}.`
     if (result.status === 'complete') reportAppNotice(text, detail ? 'warning' : 'success', { detail })
     else reportAppFailure(text, failureDetail(detail || 'Some chats could not be imported.', 'Check the chat data folder and try again.'))

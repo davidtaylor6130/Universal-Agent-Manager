@@ -1520,6 +1520,7 @@ UAM_TEST(LegacyDataRootImportIsOfferedAgainUntilEveryOriginalIsCopied)
 
 	const uam::LocalChatBundleImportResult first = uam::LocalChatBundleService::ImportLegacyDataRoot(target, legacy);
 	UAM_ASSERT(!first.ok && first.degraded && first.errors.size() == 1);
+	UAM_ASSERT(uam::strings::Contains(first.errors.front(), "Choose Copy chats to try again")); // The prompt's button says Copy chats.
 	UAM_ASSERT(ChatRepository::LoadLocalChat(target, chat.id).has_value());
 	UAM_ASSERT(uam::LocalChatBundleService::LegacyDataRootPending(target, legacy));
 

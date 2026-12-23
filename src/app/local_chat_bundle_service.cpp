@@ -1369,7 +1369,7 @@ namespace uam
 
 			if (!files_pending.empty())
 				AppendError(result.errors, "Some saved images or files in " + std::to_string(files_pending.size()) + (files_pending.size() == 1 ? " copied chat" : " copied chats") +
-				    " could not be read. Copy again to retry, or choose Brand new to keep what was copied and stop asking.");
+				    " could not be read. Choose Copy chats to try again, or Brand new to keep what was copied and stop asking.");
 			result.ok = result.errors.empty();
 			if (result.ok) completed->push_back(source_key);
 			ledger["chat_files_pending"][source_key] = std::move(files_pending);

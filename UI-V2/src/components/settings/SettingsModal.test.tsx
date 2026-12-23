@@ -3502,6 +3502,19 @@ describe('SettingsModal memory settings', () => {
     act(() => root.unmount())
     host.remove()
   })
+  it.each([[0, 'Imported 2 chats with a warning.'], [1, 'Imported 2 chats with a warning; 1 were given new IDs.']])('says in the title that a finished chat import had a warning (%i renamed)', async (renamedCount, message) => {
+    const warning = 'One attachment is missing from the bundle.'
+    window.cefQuery = ({ request, onSuccess }) => {
+      if (JSON.parse(request).action === 'importLocalChats')
+        onSuccess(JSON.stringify({ cancelled: false, status: 'complete', folder: '/tmp/uam-import', totalCount: 2, importedCount: 2, failedCount: 0, renamedCount, warnings: [warning], errors: [], items: [] }))
+    }
+    const { host, root } = renderModal()
+    openChatDataSection(host)
+    await act(async () => Array.from(host.querySelectorAll('button')).find((button) => button.textContent === 'Import chat bundle')!.click())
+    expect(failures.at(-1)).toMatchObject({ message, detail: warning, tone: 'warning' })
+    act(() => root.unmount())
+    host.remove()
+  })
 
   it('retains a blank editor name, commits on blur, and keeps failed edits guarded', async () => {
     const save = vi.fn(async () => false)
