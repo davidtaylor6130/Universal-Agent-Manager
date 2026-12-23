@@ -1423,7 +1423,7 @@ namespace uam
 		/// named in the warning, so it never costs the rest of the comparison.
 		ProcessExecutionResult StageReadableFiles(GitReviewIndex& index, std::string* warning_out = nullptr)
 		{
-			ProcessExecutionResult result = index.Run({"add", "-A", "--ignore-errors", "--", "."});
+			ProcessExecutionResult result = index.Run({"-c", "core.safecrlf=false", "-c", "advice.addEmbeddedRepo=false", "add", "-A", "--ignore-errors", "--", "."});
 			// Git exits 1 when it only had to leave files out, and with another code when it staged nothing.
 			if (result.exit_code != 1 || result.timed_out || result.canceled || result.output_truncated) return result;
 			if (warning_out)
@@ -4185,7 +4185,7 @@ namespace uam
 							// UAM's own data folder cannot be written, so the message is held for Retry rather than sent.
 							else if (storage_failed || target->cancellation->stop_requested()) result = ChatBaselineReadiness::Failed;
 							// Anything Git cannot do here must not block the chat: its comparison says the baseline is missing.
-							else uam::diagnostics::Write("[vcs] Git chat baseline was not recorded; the chat's changes will show as unavailable. " + error);
+							else uam::diagnostics::Write("[vcs] Git chat baseline was not recorded; the chat's changes will show as unavailable.");
 						}
 					}
 					else if (!remote && settings.svn_enabled && SvnAvailable(workspace))

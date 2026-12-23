@@ -2697,6 +2697,11 @@ UAM_TEST(VcsChatBaselineStartsBesideANestedRepositoryWithoutACommit)
 	const uam::VcsCommitStatus status = uam::VcsCommitService().Status(app, chat, uam::VcsType::Git, true, "chat");
 	UAM_ASSERT(status.error.empty() && status.changed_files.size() == 1 && status.changed_files.front().path == "app.txt");
 	UAM_ASSERT(status.warning.find("nested/") != std::string::npos);
+	// Git's notes about line endings are not about files it cannot read.
+	UAM_ASSERT(RunGitForTest(repo, "config core.autocrlf true"));
+	const std::string warning = uam::VcsCommitService().Status(app, chat, uam::VcsType::Git, true, "chat").warning;
+	UAM_ASSERT(warning.find("nested/") != std::string::npos && warning.find("app.txt") == std::string::npos);
+	UAM_ASSERT(RunGitForTest(repo, "config --unset core.autocrlf"));
 
 	// Git failing altogether leaves the comparison unavailable and the chat able to start.
 	ChatSession broken = chat;
