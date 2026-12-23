@@ -1201,7 +1201,18 @@ namespace uam
 		std::string model_change_previous_id;
 		std::optional<std::string> model_change_previous_chat_id;
 		std::string model_change_requested_id;
-		std::vector<AcpTurnEventState> turn_events;
+		/// Stamped for the same reason: a streamed token opens the last event only.
+		uam::RevisionedVector<AcpTurnEventState> turn_events;
+		/// The state in which the chat last received this turn's tool calls and events. While all of it stands still, streamed
+		/// text is appended to the message instead of comparing every tool output and rebuilding every block again.
+		struct MessageSyncPoint
+		{
+			uam::RevisionedVector<AcpToolCallState>::Position tool_calls;
+			std::uint64_t turn_events = 0;
+			std::uint64_t messages = 0;
+			int assistant_message_index = -1;
+		};
+		MessageSyncPoint message_sync_point;
 		std::uint64_t turn_protocol_bytes = 0;
 		bool turn_output_warning_emitted = false;
 		std::array<std::uint64_t, 60> turn_output_bytes_per_second{};

@@ -7,6 +7,8 @@
 #include "common/memory/memory_levels.h"
 #include "common/memory/memory_policy.h"
 #include "common/paths/recent_path_probe.h"
+#include "common/runtime/acp/acp_session_internal.h"
+#include "common/secrets/secret_redactor.h"
 
 #include <algorithm>
 #include <array>
@@ -2518,4 +2520,193 @@ UAM_TEST(PerformanceSuiteUamRequestOverhead)
 			measure("cli", server);
 		}
 	}
+}
+
+// A long transcript that grows at its end keeps what was derived from the messages before it.
+UAM_TEST(RevisionedVectorKnowsWhichLeadingMessagesAreUnchanged)
+{
+	uam::RevisionedVector<Message> messages;
+	for (int index = 0; index < 6; ++index) messages.push_back(Message{MessageRole::User, std::to_string(index)});
+	const auto start = messages.position();
+	UAM_ASSERT_EQ(messages.UnchangedPrefix(start), std::size_t{6});
+	messages.back().content += " token";
+	messages.back().content += " token";
+	UAM_ASSERT_EQ(messages.UnchangedPrefix(start), std::size_t{5});
+	messages.push_back(Message{MessageRole::Assistant, "reply"});
+	const auto grown = messages.position();
+	UAM_ASSERT_EQ(messages.UnchangedPrefix(start), std::size_t{5});
+	messages[2].content = "edited";
+	UAM_ASSERT_EQ(messages.UnchangedPrefix(start), std::size_t{2});
+	UAM_ASSERT_EQ(messages.UnchangedPrefix(grown), std::size_t{2});
+	// More openings than the list remembers one by one: the answer may only become more cautious, and the newest stay exact.
+	const auto edited = messages.position();
+	for (int index = 0; index < 20; ++index) messages.push_back(Message{MessageRole::Assistant, "burst"});
+	const auto burst = messages.position();
+	messages.back().content += "!";
+	UAM_ASSERT(messages.UnchangedPrefix(edited) <= 7);
+	UAM_ASSERT(messages.UnchangedPrefix(start) <= 2);
+	UAM_ASSERT_EQ(messages.UnchangedPrefix(burst), messages.size() - 1);
+
+	// A copy is written on its own, so an earlier state of the original says nothing about it.
+	uam::RevisionedVector<Message> copy = messages;
+	const auto original = messages.position();
+	copy[0].content = "copy";
+	UAM_ASSERT_EQ(copy.UnchangedPrefix(original), std::size_t{0});
+	UAM_ASSERT_EQ(messages.UnchangedPrefix(original), messages.size());
+	uam::RevisionedVector<Message> moved = std::move(messages);
+	UAM_ASSERT_EQ(moved.UnchangedPrefix(original), moved.size());
+	moved.clear();
+	UAM_ASSERT_EQ(moved.UnchangedPrefix(original), std::size_t{0});
+}
+
+namespace
+{
+	/// <summary>A running Gemini turn that is fed the provider's own output lines.</summary>
+	struct LiveTurn
+	{
+		uam::AppState app;
+		uam::AcpSessionState* session = nullptr;
+
+		explicit LiveTurn(const fs::path& root)
+		{
+			app.data_root = root;
+			app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+			ChatSession chat;
+			chat.id = "live-turn";
+			chat.provider_id = "gemini-cli";
+			chat.messages.push_back(Message{MessageRole::User, "Read the files"});
+			app.chats.push_back(std::move(chat));
+			auto owned = std::make_unique<uam::AcpSessionState>();
+			owned->chat_id = "live-turn";
+			owned->provider_id = "gemini-cli";
+			owned->session_id = "live-session";
+			owned->running = owned->session_ready = owned->processing = true;
+			owned->lifecycle_state = "processing";
+			owned->prompt_request_id = 7;
+			owned->turn_user_message_index = 0;
+			session = owned.get();
+			app.acp_sessions.push_back(std::move(owned));
+		}
+
+		const ChatSession& Chat() const { return app.chats[0]; }
+		const Message& Reply() const { return Chat().messages.back(); }
+
+		void Update(const nlohmann::json& update)
+		{
+			UAM_ASSERT(uam::acp_detail::AppendAcpStdoutChunk(*session, nlohmann::json{{"jsonrpc", "2.0"}, {"method", "session/update"},
+			    {"params", {{"sessionId", "live-session"}, {"update", update}}}}.dump() + "\n"));
+			UAM_ASSERT_EQ(uam::acp_detail::ProcessBufferedAcpStdoutForTests(app, *session, app.chats[0], nullptr, 1), std::size_t{1});
+		}
+		void Text(const std::string& text, bool thought = false)
+		{
+			Update({{"sessionUpdate", thought ? "agent_thought_chunk" : "agent_message_chunk"}, {"content", {{"type", "text"}, {"text", text}}}});
+		}
+		void Tool(const std::string& id, const std::string& status, const std::string& output)
+		{
+			Update({{"sessionUpdate", "tool_call_update"}, {"toolCallId", id}, {"title", "Read file"}, {"kind", "read"}, {"status", status},
+			    {"content", nlohmann::json::array({{{"type", "content"}, {"content", {{"type", "text"}, {"text", output}}}}})}});
+		}
+
+		/// <summary>The reply shows exactly what a comparison with everything the turn holds would give it.</summary>
+		void RequireReplyHoldsTurn() const
+		{
+			UAM_ASSERT(uam::acp_detail::MessageBlocksEqual(Reply().blocks, uam::acp_detail::MessageBlocksFromTurnEvents(*session)));
+			UAM_ASSERT_EQ(Reply().tool_calls.size(), std::as_const(*session).tool_calls.size());
+			for (std::size_t index = 0; index < Reply().tool_calls.size(); ++index)
+				UAM_ASSERT(Reply().tool_calls[index] == uam::acp_detail::PersistedToolCallFromAcpToolCall(std::as_const(*session).tool_calls[index]));
+		}
+	};
+}
+
+// A streamed word is added to the reply; the tool outputs and text the turn already holds are left alone, however much it has read.
+UAM_TEST(StreamedTextLeavesFinishedToolCallsAlone)
+{
+	TempDir temp("uam-streamed-text");
+	LiveTurn turn(temp.root);
+	turn.Tool("call-1", "completed", std::string(20 * 1024, 'a'));
+	turn.Tool("call-2", "completed", std::string(20 * 1024, 'b'));
+	turn.Text("The files say");
+	turn.RequireReplyHoldsTurn();
+
+	const auto tools = std::as_const(*turn.session).tool_calls.position();
+	const auto events = std::as_const(*turn.session).turn_events.position();
+	const auto words = [&turn]
+	{
+		for (const char* word : {" that", " the", " build", " works"}) turn.Text(word);
+	};
+	words();
+	UAM_ASSERT_EQ(turn.Reply().content, std::string("The files say that the build works"));
+	UAM_ASSERT_EQ(turn.Reply().blocks.back().text, turn.Reply().content);
+	turn.RequireReplyHoldsTurn();
+	UAM_ASSERT_EQ(std::as_const(*turn.session).tool_calls.revision(), tools.revision);
+	UAM_ASSERT_EQ(std::as_const(*turn.session).turn_events.UnchangedPrefix(events), std::as_const(*turn.session).turn_events.size() - 1);
+
+	// Looking for a secret someone typed reads the newest text; only finding one writes it.
+	struct Forget { ~Forget() { uam::secrets::ResetForTests(); } } forget;
+	UAM_ASSERT(uam::secrets::Register("hunter2-typed"));
+	words();
+	UAM_ASSERT_EQ(std::as_const(*turn.session).tool_calls.revision(), tools.revision);
+	turn.Text(" hunter2-");
+	turn.Text("typed");
+	UAM_ASSERT(turn.Reply().content.ends_with("[redacted secret]"));
+	turn.RequireReplyHoldsTurn();
+
+	const auto scrubbed = std::as_const(*turn.session).tool_calls.position();
+	// An update of the newest call does not open the finished ones before it, and one that says nothing new opens no message.
+	turn.Tool("call-3", "in_progress", "line 1");
+	turn.Tool("call-3", "in_progress", "line 1\nline 2");
+	UAM_ASSERT_EQ(std::as_const(*turn.session).tool_calls.UnchangedPrefix(scrubbed), std::size_t{1}); // call-2 was settled by the call after it.
+	turn.RequireReplyHoldsTurn();
+	const std::uint64_t messages = turn.Chat().messages.revision();
+	turn.Tool("call-3", "in_progress", "line 1\nline 2");
+	UAM_ASSERT_EQ(turn.Chat().messages.revision(), messages);
+}
+
+// Calls that arrive before the turn has a reply are all placed once it gets one, not only the newest.
+UAM_TEST(ToolCallsBeforeTheReplyAreAllPlacedInIt)
+{
+	TempDir temp("uam-calls-before-reply");
+	for (const bool by_text : {true, false})
+	{
+		LiveTurn turn(temp.root);
+		turn.Tool("call-1", "completed", "first");
+		turn.Tool("call-2", "completed", "second");
+		turn.Tool("call-3", "completed", "third");
+		UAM_ASSERT_EQ(turn.Chat().messages.size(), std::size_t{1});
+		if (by_text) turn.Text("Done.");
+		else UAM_ASSERT(uam::acp_detail::SyncAcpToolCallsToAssistantMessage(turn.app.chats[0], *turn.session, true));
+		turn.RequireReplyHoldsTurn();
+		UAM_ASSERT_EQ(turn.Reply().tool_calls.size(), std::size_t{3});
+	}
+}
+
+// Whatever order text, thoughts and tool calls arrive in, and whoever else writes to the reply in between.
+UAM_TEST(StreamedTurnAndSavedReplyStayTheSame)
+{
+	TempDir temp("uam-streamed-turn");
+	LiveTurn turn(temp.root);
+	turn.Text("Start.");
+	std::uint32_t random = 7;
+	const auto next = [&random](std::uint32_t bound) { random = random * 1103515245u + 12345u; return (random >> 16) % bound; };
+	for (int step = 0; step < 400; ++step)
+	{
+		switch (next(8))
+		{
+			case 0: turn.Tool("call-" + std::to_string(next(12)), next(2) == 0 ? "in_progress" : "completed", "output " + std::to_string(step)); break;
+			case 1: turn.Text(" thought " + std::to_string(step), true); break;
+			case 2:
+				// An event with nothing to show separates text that belongs together.
+				if (next(4) == 0) turn.session->turn_events.push_back({.type = "permission_request"});
+				break;
+			case 3:
+				if (next(4) == 0) turn.app.chats[0].messages.back().tool_calls.clear();
+				else if (next(4) == 0) turn.app.chats[0].messages.back().blocks.clear();
+				turn.Text(" after another writer");
+				break;
+			default: turn.Text(" word " + std::to_string(step));
+		}
+		if (std::as_const(turn).Reply().role != MessageRole::Assistant) continue;
+		turn.RequireReplyHoldsTurn();
+	}
+	UAM_ASSERT_EQ(turn.Chat().messages.size(), std::size_t{2});
 }

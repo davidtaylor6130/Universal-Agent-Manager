@@ -5,6 +5,9 @@
 #include "common/chat/html_view.h"
 
 #include <algorithm>
+#include <set>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace uam::acp_detail
@@ -83,30 +86,28 @@ bool CanMergeTurnEventWithLastBlock(const AcpTurnEventState& event, const std::v
 	    blocks.back().type == event.type && blocks.back().request_id_json == event.request_id_json;
 }
 
-bool HasMatchingTurnBlock(const std::vector<MessageBlock>& blocks, const AcpTurnEventState& event)
+namespace
 {
-	for (const MessageBlock& block : blocks)
+	MessageBlock MessageBlockFromTurnEvent(const AcpTurnEventState& event)
 	{
-		if (event.type == uam::acp_stream_types::kTurnEventToolCall && block.type == uam::acp_stream_types::kTurnEventToolCall && block.tool_call_id == event.tool_call_id)
-		{
-			return true;
-		}
-		if (event.type == uam::acp_stream_types::kTurnEventPermissionRequest && block.type == uam::acp_stream_types::kTurnEventPermissionRequest && block.request_id_json == event.request_id_json)
-		{
-			return true;
-		}
-		if (event.type == uam::acp_stream_types::kTurnEventUserInputRequest && block.type == uam::acp_stream_types::kTurnEventUserInputRequest && block.request_id_json == event.request_id_json)
-		{
-			return true;
-		}
+		MessageBlock block;
+		block.type = event.type;
+		block.text = event.text;
+		block.tool_call_id = event.tool_call_id;
+		block.request_id_json = event.request_id_json;
+		block.title = event.title;
+		block.compaction_tokens_before = event.compaction_tokens_before;
+		block.compaction_tokens_after = event.compaction_tokens_after;
+		return block;
 	}
-	return false;
 }
 
 std::vector<MessageBlock> MessageBlocksFromTurnEvents(const AcpSessionState& session)
 {
 	std::vector<MessageBlock> blocks;
 	blocks.reserve(session.turn_events.size());
+	// One block per tool call and per request, however often its event is repeated.
+	std::set<std::pair<std::string_view, std::string_view>> shown;
 	for (const AcpTurnEventState& event : session.turn_events)
 	{
 		if (!PersistableTurnEvent(event))
@@ -120,22 +121,21 @@ std::vector<MessageBlock> MessageBlocksFromTurnEvents(const AcpSessionState& ses
 			continue;
 		}
 
-		if (HasMatchingTurnBlock(blocks, event))
-		{
-			continue;
-		}
+		const bool tool_call = event.type == uam::acp_stream_types::kTurnEventToolCall;
+		if (tool_call || event.type == uam::acp_stream_types::kTurnEventPermissionRequest || event.type == uam::acp_stream_types::kTurnEventUserInputRequest)
+			if (!shown.emplace(event.type, tool_call ? event.tool_call_id : event.request_id_json).second) continue;
 
-		MessageBlock block;
-		block.type = event.type;
-		block.text = event.text;
-		block.tool_call_id = event.tool_call_id;
-		block.request_id_json = event.request_id_json;
-		block.title = event.title;
-		block.compaction_tokens_before = event.compaction_tokens_before;
-		block.compaction_tokens_after = event.compaction_tokens_after;
-		blocks.push_back(std::move(block));
+		blocks.push_back(MessageBlockFromTurnEvent(event));
 	}
 	return blocks;
+}
+
+void AppendTurnTextToMessageBlocks(Message& message, const AcpSessionState& session, const std::string& text)
+{
+	const AcpTurnEventState& event = session.turn_events.back();
+	if (!PersistableTurnEvent(event)) return;
+	if (CanMergeTurnEventWithLastBlock(event, message.blocks)) message.blocks.back().text += text;
+	else message.blocks.push_back(MessageBlockFromTurnEvent(event));
 }
 
 namespace
@@ -328,7 +328,7 @@ bool SyncCurrentAssistantMessageBlocksFromTurnEvents(ChatSession& chat, AcpSessi
 void AppendAssistantTextTurnEvent(AcpSessionState& session, const std::string& chunk, const std::string& identity)
 {
 	const bool summary = provider_ids::NormalizeCliProviderAlias(session.provider_id) == provider_ids::kOpenCodeCli && identity.starts_with("opencode-message:") &&
-	    std::ranges::any_of(session.turn_events, [&](const AcpTurnEventState& event)
+	    std::ranges::any_of(session.turn_events.items(), [&](const AcpTurnEventState& event)
 	    { return event.type == "context_compaction_summary" && event.request_id_json == identity; });
 	const std::string type = summary ? "context_compaction_summary" : uam::acp_stream_types::kTurnEventAssistantText;
 	if (!summary) session.stream_watch.ObserveText(stream_watch::Channel::Text, chunk);
@@ -469,7 +469,7 @@ bool AppendAcpHtmlView(AcpSessionState& session, ChatSession& chat, const std::s
 
 void RemoveAcpHtmlView(AcpSessionState& session, ChatSession& chat, const std::string& view_id)
 {
-	std::erase_if(session.turn_events, [&](const AcpTurnEventState& event) { return event.type == html_view::kBlockType && event.request_id_json == view_id; });
+	session.turn_events.erase_if([&](const AcpTurnEventState& event) { return event.type == html_view::kBlockType && event.request_id_json == view_id; });
 	for (Message& message : chat.messages)
 		std::erase_if(message.blocks, [&](const MessageBlock& block) { return block.type == html_view::kBlockType && block.request_id_json == view_id; });
 }
