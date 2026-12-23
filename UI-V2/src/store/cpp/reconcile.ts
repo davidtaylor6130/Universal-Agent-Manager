@@ -9,7 +9,7 @@ import type { Session, Folder } from '../../types/session'
 import type { Attachment, Message, MessageBlock } from '../../types/message'
 import type { Provider } from '../../types/provider'
 import { readChatViewMode } from '../../utils/chatGridStorage'
-import { COPILOT_ENABLED, CUSTOM_ACP_ENABLED } from '../../config/buildFeatures'
+import { COMPUTER_USE_ENABLED, COPILOT_ENABLED, CUSTOM_ACP_ENABLED } from '../../config/buildFeatures'
 import {
   DEFAULT_PROVIDER_ID,
   COPILOT_CLI_PROVIDER_ID,
@@ -199,7 +199,7 @@ export function sessionsEquivalent(previous: Session, next: Session): boolean {
     (previous.computerUseTargetId ?? '') === (next.computerUseTargetId ?? '') &&
     (previous.computerUseTargetTitle ?? '') === (next.computerUseTargetTitle ?? '') &&
     (previous.computerUseTargetInputMode ?? 'foreground') === (next.computerUseTargetInputMode ?? 'foreground') &&
-    sameComputerUse(previous.computerUse, next.computerUse) &&
+    (!COMPUTER_USE_ENABLED || sameComputerUse(previous.computerUse, next.computerUse)) &&
     (previous.memoryEnabled ?? true) === next.memoryEnabled &&
     (previous.memoryLevel ?? ((previous.memoryEnabled ?? true) ? 'strict' : 'off')) === next.memoryLevel &&
     previous.memoryLevelInForce === next.memoryLevelInForce &&
@@ -285,7 +285,7 @@ export function sessionFromCppChat(
     computerUseTargetId: chat.computerUseTargetId ?? '',
     computerUseTargetTitle: chat.computerUseTargetTitle ?? '',
     computerUseTargetInputMode: chat.computerUseTargetInputMode ?? 'foreground',
-    computerUse: sameComputerUse(previous?.computerUse, chat.computerUse) ? previous?.computerUse : chat.computerUse,
+    ...(COMPUTER_USE_ENABLED ? { computerUse: sameComputerUse(previous?.computerUse, chat.computerUse) ? previous?.computerUse : chat.computerUse } : {}),
     memoryLevel: normalizeMemoryLevel(chat.memoryLevel, chat.memoryEnabled ?? true),
     memoryEnabled: memoryEnabledForLevel(chat.memoryLevel, chat.memoryEnabled ?? true),
     memoryLevelInForce: chat.memoryLevelInForce,
