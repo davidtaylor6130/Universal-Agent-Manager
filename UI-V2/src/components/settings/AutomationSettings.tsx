@@ -165,8 +165,8 @@ export function AutomationSettings() {
     </Presence>
 
     <Presence open={leaving}>{leaving && (secret
-      ? <ConfirmDialog open settingsOwned title="Close without copying the token?" confirmLabel="Close anyway" cancelLabel="Keep open" onCancel={() => setLeaving(false)} onConfirm={close}>
-        UAM cannot show this token again.
+      ? <ConfirmDialog open settingsOwned title="Close without the token?" confirmLabel="Close anyway" cancelLabel="Keep open" onCancel={() => setLeaving(false)} onConfirm={close}>
+        You cannot see it again.
       </ConfirmDialog>
       : <UnsavedChangesDialog title="Unsaved token" detail="This token has not been created." onStay={() => setLeaving(false)} onDiscard={close} />)}</Presence>
 

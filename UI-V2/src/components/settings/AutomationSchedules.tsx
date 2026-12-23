@@ -314,9 +314,19 @@ export function AutomationSchedules({ endpointOrigin = '' }: { endpointOrigin?: 
   const existingChat = draft.target === 'existingChat'
   // The same rule UAM applies when saving: an unsigned webhook could put any prompt into the chosen chat.
   const unsignedToChat = webhook && draft.allowUnsigned && existingChat
-  const valid = !unsignedToChat && draft.repeat !== '' && draft.name.trim() !== '' && draft.prompt.trim() !== '' &&
-    (existingChat ? draft.chatId !== '' : draft.workspaceId !== '' && draft.providerId !== '' && iterationsValid(draft.maxIterations)) &&
-    (!weekly || (draft.days.length > 0 && /^([01]\d|2[0-3]):[0-5]\d$/.test(draft.time)))
+  const missing = [
+    draft.name.trim() === '' && 'a name',
+    draft.prompt.trim() === '' && 'a prompt',
+    existingChat && draft.chatId === '' && 'a chat',
+    !existingChat && draft.workspaceId === '' && 'a workspace',
+    !existingChat && draft.providerId === '' && 'a provider',
+    draft.repeat === '' && 'when it repeats',
+    weekly && draft.days.length === 0 && 'a day',
+    weekly && !/^([01]\d|2[0-3]):[0-5]\d$/.test(draft.time) && 'a time',
+    !existingChat && !iterationsValid(draft.maxIterations) && '1 to 200 iterations',
+  ].filter(Boolean).join(', ')
+  const missingText = missing && `Still needed: ${missing}.`
+  const valid = !unsignedToChat && missing === ''
   // An edit that changes nothing keeps Save disabled, as every settings save does.
   const unchanged = editing !== null && editing !== 'new' && JSON.stringify(specFrom(draft)) === JSON.stringify(specFrom(draftFrom(editing)))
   const workspaceName = (id?: string) => folders.find(folder => folder.id === id)?.name ?? 'Missing workspace'
@@ -351,15 +361,19 @@ export function AutomationSchedules({ endpointOrigin = '' }: { endpointOrigin?: 
           <Button size="sm" variant="secondary" onClick={() => void copy('secret', revealed.secret)}>{copied === 'secret' ? 'Copied' : 'Copy secret'}</Button>
           <Button size="sm" onClick={close}>Done</Button>
         </> : <>
+          {missingText && <span id="schedule-save-reason" className="mr-auto text-xs" style={{ color: 'var(--text-3)' }}>{missingText}</span>}
           <Button size="sm" variant="ghost" disabled={busy} onClick={requestClose}>Cancel</Button>
-          <Button size="sm" disabled={busy || !valid || unchanged} onClick={() => void save()}>{busy ? 'Saving…' : 'Save schedule'}</Button>
+          <Button size="sm" disabled={busy || !valid || unchanged} aria-describedby={missingText ? 'schedule-save-reason' : undefined} onClick={() => void save()}>{busy ? 'Saving…' : 'Save schedule'}</Button>
         </>}>
         {WEBHOOKS_ENABLED && revealed ? <>
           <Notice tone="warning" dismissible={false} dismissLabel="Dismiss">This secret is shown once. UAM keeps it in this computer's keychain.</Notice>
           <SettingsField label="Webhook address">
             <input readOnly aria-label="Webhook address" className="uam-field" value={revealed.url || 'Turn on Phone access to get this address.'} onFocus={event => event.currentTarget.select()} style={{ fontFamily: 'var(--font-mono)' }} />
           </SettingsField>
-          <SettingsField label="Signing secret" hint="Sign <delivery ID>.<timestamp>.<raw body> with HMAC-SHA256 and send X-UAM-Signature: sha256=<hex>, X-UAM-Delivery: a new ID for each request, and X-UAM-Timestamp: the time in Unix seconds.">
+          <SettingsField label="Signing secret" hint={<>
+            Sign {'<new ID>.<Unix seconds>.<raw body>'} with HMAC-SHA256, then send:
+            {['X-UAM-Delivery: <new ID>', 'X-UAM-Timestamp: <Unix seconds>', 'X-UAM-Signature: sha256=<hex>'].map(header => <code key={header} className="block">{header}</code>)}
+          </>}>
             <input readOnly autoFocus aria-label="Webhook secret" className="uam-field" value={revealed.secret} onFocus={event => event.currentTarget.select()} style={{ fontFamily: 'var(--font-mono)' }} />
           </SettingsField>
         </> : <>
@@ -367,7 +381,7 @@ export function AutomationSchedules({ endpointOrigin = '' }: { endpointOrigin?: 
             <input ref={nameRef} aria-label="Schedule name" className="uam-field" value={draft.name} placeholder="Nightly triage" maxLength={80} onChange={event => update({ name: event.currentTarget.value })} />
           </SettingsField>
           <SettingsField label="Prompt">
-            <textarea aria-label="Schedule prompt" className="uam-field" rows={4} value={draft.prompt} placeholder="Summarise yesterday's failing tests and fix the first one."
+            <textarea aria-label="Schedule prompt" className="uam-field uam-field--area uam-field--grow" rows={4} value={draft.prompt} placeholder="Summarise yesterday's failing tests and fix the first one."
               onChange={event => update({ prompt: event.currentTarget.value })} />
           </SettingsField>
           <SettingsField label="Each run">
@@ -429,10 +443,10 @@ export function AutomationSchedules({ endpointOrigin = '' }: { endpointOrigin?: 
     </Presence>
 
     <Presence open={leaving}>{leaving && (WEBHOOKS_ENABLED && revealed
-      ? <ConfirmDialog open settingsOwned title="Close without copying the secret?" confirmLabel="Close anyway" cancelLabel="Keep open" onCancel={() => setLeaving(false)} onConfirm={close}>
-        UAM cannot show this signing secret again.
+      ? <ConfirmDialog open settingsOwned title="Close without the secret?" confirmLabel="Close anyway" cancelLabel="Keep open" onCancel={() => setLeaving(false)} onConfirm={close}>
+        You cannot see it again.
       </ConfirmDialog>
-      : <UnsavedChangesDialog title="Unsaved schedule" saveDisabled={!valid || unchanged} onStay={() => setLeaving(false)} onDiscard={close} onSave={() => void save()} />)}</Presence>
+      : <UnsavedChangesDialog title="Unsaved schedule" detail={missingText || undefined} saveDisabled={!valid || unchanged} onStay={() => setLeaving(false)} onDiscard={close} onSave={() => void save()} />)}</Presence>
 
     <ConfirmDialog open={deleting !== null} tone="danger" title="Delete this schedule?" label="Delete automation schedule" confirmLabel="Delete schedule"
       onCancel={() => setDeleting(null)} onConfirm={() => { if (deleting) void remove(deleting) }}>

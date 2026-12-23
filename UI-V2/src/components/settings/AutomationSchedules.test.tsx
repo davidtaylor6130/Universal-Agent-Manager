@@ -215,6 +215,7 @@ describe('Automation schedules', () => {
     setValue(promptField()!, 'Check the overnight build.')
     leave()
     expect(question()?.textContent).toContain('Unsaved schedule')
+    expect(question()?.textContent).toContain('Still needed: a name.')
     act(() => button('Keep editing').click())
     expect(question()).toBeNull()
     expect(promptField()?.value).toBe('Check the overnight build.')
@@ -276,12 +277,16 @@ describe('Automation schedules', () => {
       : { ok: true, data: {} })
     await render('')
     act(() => button('Edit Nightly triage').click())
+    const reason = () => document.getElementById(button('Save schedule').getAttribute('aria-describedby') ?? '')?.textContent
     choose('Each run', 'Start a new chat')
     expect((button('Save schedule') as HTMLButtonElement).disabled).toBe(true)
+    expect(reason()).toBe('Still needed: a workspace, a provider.')
     choose('Workspace', 'Parser')
     expect((button('Save schedule') as HTMLButtonElement).disabled).toBe(true)
+    expect(reason()).toBe('Still needed: a provider.')
     choose('Provider', 'Codex')
     expect((button('Save schedule') as HTMLButtonElement).disabled).toBe(false)
+    expect(dialog()!.textContent).not.toContain('Still needed')
   })
 
   it('shows how many runs were skipped while the last message waits', async () => {

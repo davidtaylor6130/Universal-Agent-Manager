@@ -122,7 +122,7 @@ describe('Automation schedule webhooks', () => {
     expect(question()).toBeNull()
     for (const leave of [escape, () => act(() => button('Close schedule dialog').click())]) {
       leave()
-      expect(question()?.textContent).toContain('UAM cannot show this signing secret again.')
+      expect(question()?.textContent).toContain('You cannot see it again.')
       act(() => button('Keep open').click())
       expect(secretField()?.value).toBe('uamwh_once')
     }
@@ -146,7 +146,7 @@ describe('Automation schedule webhooks', () => {
   it('names the signed text and every header a sender needs', async () => {
     await saveSignedWebhook()
     const text = document.querySelector('[role="dialog"]')!.textContent
-    for (const part of ['<delivery ID>.<timestamp>.<raw body>', 'X-UAM-Signature: sha256=<hex>', 'X-UAM-Delivery', 'X-UAM-Timestamp', 'Unix seconds']) expect(text).toContain(part)
+    for (const part of ['<new ID>.<Unix seconds>.<raw body>', 'HMAC-SHA256', 'X-UAM-Delivery: <new ID>', 'X-UAM-Timestamp: <Unix seconds>', 'X-UAM-Signature: sha256=<hex>']) expect(text).toContain(part)
   })
 
   it('shows a refused webhook request on its row', async () => {

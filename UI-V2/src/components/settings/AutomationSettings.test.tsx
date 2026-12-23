@@ -93,6 +93,8 @@ describe('Automation settings', () => {
     type(nameField()!, 'New one')
     leave()
     expect(question()?.textContent).toContain('This token has not been created.')
+    // Discard is never the main button, here or in the schedule question.
+    expect([...question()!.querySelectorAll('button')].map(value => [value.textContent, value.classList.contains('uam-btn--secondary')])).toEqual([['Keep editing', true], ['Discard', true]])
     act(() => button('Keep editing').click())
     expect(nameField()?.value).toBe('New one')
     leave()
@@ -129,7 +131,7 @@ describe('Automation settings', () => {
     expect(tokenField()?.value).toBe(fresh)
     expect(question()).toBeNull()
     escape()
-    expect(question()?.textContent).toContain('UAM cannot show this token again.')
+    expect(question()?.textContent).toContain('You cannot see it again.')
     act(() => button('Keep open').click())
     expect(tokenField()?.value).toBe(fresh)
     act(() => button('Close token dialog').click())
