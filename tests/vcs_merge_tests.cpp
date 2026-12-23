@@ -904,15 +904,14 @@ UAM_TEST(SvnMergeAbortKeepsFilesInAFolderTheMergeReplaced)
 	if (!RealSvnAvailable()) return;
 	SvnMergeRepo fixture;
 	using Kind = uam::VcsMergeRequest::Kind;
-	// Trunk replaces a file with a folder, a folder with another of the same name that no longer has d/x.txt or the folder d/was and
-	// has a folder where d/part was a file, and a folder with one that has the same names in it.
+	// Trunk replaces a file with a folder, a folder with another of the same name that no longer has d/x.txt or the folder d/was,
+	// and a folder with one that has the same names in it.
 	SvnOk(fixture.trunk, {"update", "--non-interactive"});
 	fs::create_directories(fixture.trunk / "same");
 	UAM_ASSERT(FileWrite(fixture.trunk / "same" / "s.txt", "before\n"));
 	fs::create_directories(fixture.trunk / "d" / "was");
 	UAM_ASSERT(FileWrite(fixture.trunk / "d" / "was" / "w.txt", "w\n"));
-	UAM_ASSERT(FileWrite(fixture.trunk / "d" / "part", "a file\n"));
-	SvnOk(fixture.trunk, {"add", "--non-interactive", "--", "same", "d/part", "d/was"});
+	SvnOk(fixture.trunk, {"add", "--non-interactive", "--", "same", "d/was"});
 	SvnOk(fixture.trunk, {"commit", "--non-interactive", "-m", "before the branch"});
 	SvnOk(fixture.trunk, {"update", "--non-interactive"});
 	fixture.Branch("second");
@@ -920,11 +919,10 @@ UAM_TEST(SvnMergeAbortKeepsFilesInAFolderTheMergeReplaced)
 	SvnOk(fixture.trunk, {"commit", "--non-interactive", "-m", "delete"});
 	SvnOk(fixture.trunk, {"update", "--non-interactive"});
 	fs::create_directories(fixture.trunk / "n.txt");
-	fs::create_directories(fixture.trunk / "d" / "part");
+	fs::create_directories(fixture.trunk / "d");
 	fs::create_directories(fixture.trunk / "same");
 	UAM_ASSERT(FileWrite(fixture.trunk / "n.txt" / "part.txt", "part\n"));
 	UAM_ASSERT(FileWrite(fixture.trunk / "d" / "y.txt", "y\n"));
-	UAM_ASSERT(FileWrite(fixture.trunk / "d" / "part" / "p.txt", "p\n"));
 	UAM_ASSERT(FileWrite(fixture.trunk / "same" / "s.txt", "after\n"));
 	SvnOk(fixture.trunk, {"add", "--non-interactive", "--", "n.txt", "d", "same"});
 	SvnOk(fixture.trunk, {"commit", "--non-interactive", "-m", "replace"});
@@ -943,9 +941,8 @@ UAM_TEST(SvnMergeAbortKeepsFilesInAFolderTheMergeReplaced)
 		if (added) SvnOk(fixture.branch, {"revert", "--non-interactive", "--", path});
 		fs::remove(fixture.branch / path);
 	};
-	// The file comes back in the folder's place, also for a folder inside the replaced one, and d/x.txt and d/was in the folder that
-	// comes back.
-	for (const char* path : {"n.txt/mine.txt", "d/part/mine.txt", "d/x.txt", "d/was"})
+	// The file comes back in the folder's place, and d/x.txt and d/was in the folder that comes back.
+	for (const char* path : {"n.txt/mine.txt", "d/x.txt", "d/was"})
 		for (const bool added : {false, true}) refused_for(path, added);
 
 	// Nothing comes back where these are, so they are no reason to refuse.
@@ -955,12 +952,47 @@ UAM_TEST(SvnMergeAbortKeepsFilesInAFolderTheMergeReplaced)
 	if (!aborted.ok) throw TestFailure(aborted.error);
 	UAM_ASSERT_EQ(FileText(fixture.branch / "same" / "s.txt"), std::string("before\n"));
 	UAM_ASSERT_EQ(FileText(fixture.branch / "same" / "built.o"), std::string("ignored\n"));
-	UAM_ASSERT_EQ(FileText(fixture.branch / "d" / "part"), std::string("a file\n"));
 	UAM_ASSERT_EQ(FileText(fixture.branch / "n.txt"), std::string("new\n"));
 	UAM_ASSERT_EQ(FileText(fixture.branch / "d" / "x.txt"), std::string("x\n"));
 	UAM_ASSERT(!fs::exists(fixture.branch / "d" / "y.txt"));
 	UAM_ASSERT_EQ(FileText(fixture.branch / "d" / "mine.txt"), std::string("mine\n"));
 	UAM_ASSERT_EQ(uam::strings::Trim(fixture.Status(fixture.branch)), std::string("?       d/mine.txt"));
+}
+
+UAM_TEST(SvnMergeAbortHandlesAFolderWhereAFileWasInAReplacedFolder)
+{
+	if (!RealSvnAvailable()) return;
+	SvnMergeRepo fixture;
+	SvnOk(fixture.trunk, {"update", "--non-interactive"});
+	UAM_ASSERT(FileWrite(fixture.trunk / "d" / "part", "a file\n"));
+	SvnOk(fixture.trunk, {"add", "--non-interactive", "--", "d/part"});
+	SvnOk(fixture.trunk, {"commit", "--non-interactive", "-m", "before the branch"});
+	SvnOk(fixture.trunk, {"update", "--non-interactive"});
+	fixture.Branch("second");
+	SvnOk(fixture.trunk, {"delete", "--non-interactive", "--", "d"});
+	SvnOk(fixture.trunk, {"commit", "--non-interactive", "-m", "delete"});
+	SvnOk(fixture.trunk, {"update", "--non-interactive"});
+	fs::create_directories(fixture.trunk / "d" / "part");
+	UAM_ASSERT(FileWrite(fixture.trunk / "d" / "part" / "p.txt", "p\n"));
+	SvnOk(fixture.trunk, {"add", "--non-interactive", "--", "d"});
+	SvnOk(fixture.trunk, {"commit", "--non-interactive", "-m", "replace"});
+	fixture.MergeTrunk();
+
+	const fs::path mine = fixture.branch / "d" / "part" / "mine.txt";
+	UAM_ASSERT(FileWrite(mine, "mine\n"));
+	const uam::VcsMergeResult refused = fixture.Run(uam::VcsMergeRequest::Kind::Abort);
+	UAM_ASSERT(!refused.ok);
+	UAM_ASSERT_EQ(FileText(mine), std::string("mine\n"));
+	fs::remove(mine);
+	const uam::VcsMergeResult aborted = fixture.Run(uam::VcsMergeRequest::Kind::Abort);
+	if (!aborted.ok)
+	{
+		// SVN 1.15 cannot list this case, so nothing is touched and the reason names the command that restores it.
+		if (aborted.error.find("svn revert --recursive .") == std::string::npos) throw TestFailure(aborted.error);
+		UAM_ASSERT_EQ(FileText(fixture.branch / "d" / "part" / "p.txt"), std::string("p\n"));
+		SvnOk(fixture.branch, {"revert", "--recursive", "--non-interactive", "--", "."});
+	}
+	UAM_ASSERT_EQ(FileText(fixture.branch / "d" / "part"), std::string("a file\n"));
 }
 
 UAM_TEST(SvnMergeAbortKeepsAFileBroughtBackFromTheSource)

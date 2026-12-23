@@ -1419,6 +1419,12 @@ namespace uam::svn_history
 			{
 				// Everything the revert puts back, also inside folders that were deleted or replaced, which `svn status` does not name.
 				const ProcessExecutionResult summary = svn({"diff", "--summarize", "--xml", "--non-interactive", "--", "."}, kReadTimeoutMs);
+				// SVN 1.15 cannot list a folder the merge replaced when a folder inside it now stands where a file was.
+				if (UpdateText(summary).find("E145001") != std::string::npos)
+				{
+					error = "This SVN version cannot list everything the merge replaced, so UAM cannot check that aborting is safe for your files. Move your own files out of this working copy, then run svn revert --recursive . in it.";
+					return false;
+				}
 				if (!Succeeded(summary)) { error = Failure(summary, "SVN could not list what the merge changed.", "diff"); return false; }
 				const std::vector<SummaryItem> changes = ReadSummary(summary.output);
 				std::map<std::string, bool> deleted;
