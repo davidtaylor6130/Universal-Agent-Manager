@@ -3325,7 +3325,7 @@ namespace uam
 #endif
 			const ProcessExecutionResult operation = RunCommand(environment + BuildGitCommandInDirectory(source,
 			    "-c credential.interactive=false -c core.askPass= -c core.hooksPath=" + uam::shell::EscapeArg(hooks) +
-			    " merge " + (method == "merge" ? "--no-ff --no-commit " : "--squash --ff --no-commit ") + uam::shell::EscapeArg(worktree_sha)), kVcsCommandTimeoutMs, stop);
+			    " merge " + (method == "merge" ? "--no-ff --no-verify-signatures --no-commit " : "--squash --ff --no-verify-signatures --no-commit ") + uam::shell::EscapeArg(worktree_sha)), kVcsCommandTimeoutMs, stop);
 			std::string conflicts;
 			const bool inspected = GitOutput(source, "diff --name-only --diff-filter=U", &conflicts, &result.message);
 			// A squash whose changes are all in the source already stages nothing and leaves no merge to commit.

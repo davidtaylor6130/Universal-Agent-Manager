@@ -1521,7 +1521,7 @@ UAM_TEST(GitWorktreeStagedPortNamesFilesThatWereNeverCommitted)
 		// Attachment copies are chat input and ignored files are never ported, so neither refuses the port.
 		UAM_ASSERT(uam::io::WriteTextFile(fixture.worktree / ".UAM" / "attachments" / "chat" / "notes.txt", "input\n"));
 		UAM_ASSERT(uam::io::WriteTextFile(fixture.worktree / "folder" / "new file.txt", "only here\n"));
-		const ScopedEnvVar hidden("GIT_CONFIG_PARAMETERS", "'status.showUntrackedFiles=no' 'merge.ff=false'");
+		const ScopedEnvVar hidden("GIT_CONFIG_PARAMETERS", "'status.showUntrackedFiles=no' 'merge.ff=false' 'merge.verifySignatures=true'");
 		const uam::GitWorktreeOperationResult refused = Port(fixture);
 		if (refused.ok || refused.message.find("folder/new file.txt.") == std::string::npos || refused.message.find("notes.txt") != std::string::npos) throw TestFailure(method + ": " + refused.message);
 		UAM_ASSERT(refused.port_state.empty() && refused.operation_receipt.empty());
