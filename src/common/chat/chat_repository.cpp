@@ -2035,6 +2035,9 @@ namespace
 		log_once("held", "Queued inputs held: journal is unreadable or does not match saved chat " + chat.id);
 	}
 
+	/// Saved transcripts read from start to end, for tests that count work instead of time.
+	std::atomic<std::uint64_t> g_transcript_bytes_read{0};
+
 	LoadChatResult ParseLocalChatDocument(const fs::path& path, std::string file_text, bool include_messages, std::uintmax_t expected_source_size, bool publish_summary_cache, std::size_t max_read_bytes,
 	    bool* recognized_managed_input = nullptr, bool apply_queue_journal = true)
 	try
@@ -2852,6 +2855,7 @@ namespace
 		}
 
 		bool recognized_managed_input = false;
+		if (include_messages) g_transcript_bytes_read += file_text.size();
 		LoadChatResult result = ParseLocalChatDocument(path, std::move(file_text), include_messages,
 		    expected_source_size, publish_summary_cache, max_read_bytes, &recognized_managed_input);
 		result.managed_followup_input_unavailable = recognized_managed_input;
@@ -3068,7 +3072,7 @@ namespace
 	class BirthEnvelopeReader
 	{
 	public:
-		explicit BirthEnvelopeReader(std::ifstream& input) : m_input(input) {}
+		explicit BirthEnvelopeReader(std::istream& input) : m_input(input) {}
 		int Peek()
 		{
 			if (m_position == m_count && !Refill()) return -1;
@@ -3101,7 +3105,7 @@ namespace
 			m_eof = m_input.eof();
 			return m_count != 0;
 		}
-		std::ifstream& m_input;
+		std::istream& m_input;
 		std::array<char, 65536> m_buffer{};
 		std::size_t m_position = 0, m_count = 0;
 		std::uintmax_t m_bytes = 0;
@@ -3349,9 +3353,29 @@ namespace
 		if (error) return {};
 		return BirthFileStamp{size, modified};
 	}
-	CanonicalBirth ReadCanonicalBirth(const fs::path& path)
+	/// The birth is a root field, so an index of exactly this revision supplies it without the message bodies.
+	/// Anything unexpected returns nothing and the complete file decides.
+	std::optional<CanonicalBirth> ReadIndexedCanonicalBirth(const fs::path& path, const fs::path& index_path)
+	{
+		if (index_path.empty() || uam::paths::IsLinkOrReparsePointNoThrow(path) || uam::paths::IsLinkOrReparsePointNoThrow(index_path)) return {};
+		const std::optional<std::string> revision = StorageRevision(path);
+		if (!revision || *revision == "missing") return {};
+		const std::optional<uam::chat_pages::Index> index = uam::chat_pages::ReadIndex(index_path, *revision);
+		std::error_code error;
+		if (!index || fs::file_size(path, error) != index->source_size || error) return {};
+		std::ifstream input;
+		std::string text;
+		if (!uam::io::OpenReadFile(path, input) || !uam::chat_pages::ReadMetadata(input, *index, text)) return {};
+		std::istringstream metadata(std::move(text));
+		BirthEnvelopeReader reader(metadata);
+		BirthEnvelopeParser parser(reader);
+		if (!parser.Parse() || reader.Failed() || StorageRevision(path) != revision) return {};
+		return parser.Result();
+	}
+	CanonicalBirth ReadCanonicalBirth(const fs::path& path, const fs::path& index_path)
 	try
 	{
+		if (const std::optional<CanonicalBirth> indexed = ReadIndexedCanonicalBirth(path, index_path)) return *indexed;
 		fs::path native;
 		std::string path_error;
 		if (!uam::io::NativeFilePath(path, native, path_error)) return {};
@@ -3369,6 +3393,7 @@ namespace
 		if (parser.ResourceLimit()) return {};
 		// Drain a syntax failure too: an IO failure/truncated observation is not legacy corruption permission.
 		reader.Drain();
+		g_transcript_bytes_read += reader.BytesRead();
 		if (reader.Failed() || reader.BytesRead() != before->size || ReadBirthFileStamp(native) != before) return {};
 		return complete ? parser.Result() : CanonicalBirth{CanonicalBirthKind::Corrupt, {}};
 	}
@@ -3379,16 +3404,16 @@ namespace
 
 	bool CanonicalBirthAllowsValue(const fs::path& primary, std::string_view candidate)
 	{
-		const auto current = ReadCanonicalBirth(primary);
+		const auto current = ReadCanonicalBirth(primary, uam::chat_pages::IndexPath(primary));
 		if (current.kind == CanonicalBirthKind::Unknown || current.kind == CanonicalBirthKind::Invalid) return false;
 		return current.kind != CanonicalBirthKind::Bound || current.value == candidate;
 	}
-	bool CanonicalBirthAllowsStage(const fs::path& primary, const fs::path& stage)
+	bool CanonicalBirthAllowsStage(const fs::path& primary, const fs::path& stage, const fs::path& stage_index = {})
 	{
-		const auto current = ReadCanonicalBirth(primary);
+		const auto current = ReadCanonicalBirth(primary, uam::chat_pages::IndexPath(primary));
 		if (current.kind == CanonicalBirthKind::Unknown || current.kind == CanonicalBirthKind::Invalid) return false;
 		if (current.kind != CanonicalBirthKind::Bound) return true;
-		const auto candidate = ReadCanonicalBirth(stage);
+		const auto candidate = ReadCanonicalBirth(stage, stage_index);
 		return candidate.kind == CanonicalBirthKind::Bound && candidate.value == current.value;
 	}
 
@@ -4128,7 +4153,7 @@ try
 	const fs::path file_path = AppPaths::UamChatFilePath(data_root, chat.id);
 	if (fingerprint == nullptr && prepared == nullptr &&
 	    !CanonicalBirthAllowsValue(file_path, chat.managed_followup_incarnation))
-		return ReadCanonicalBirth(file_path).kind == CanonicalBirthKind::Unknown ? SaveFailed("primary_unreadable") : SaveRefused("managed_followup_identity_mismatch");
+		return ReadCanonicalBirth(file_path, uam::chat_pages::IndexPath(file_path)).kind == CanonicalBirthKind::Unknown ? SaveFailed("primary_unreadable") : SaveRefused("managed_followup_identity_mismatch");
 	if (fingerprint == nullptr && !fail_if_exists && !chat.temporary_storage_owner_token.empty() &&
 		!PrimaryTemporaryOwnerMatches(file_path, chat.temporary_parent_chat_id, chat.temporary_storage_owner_token)) return SaveRefused("temporary_owner_mismatch");
 	const fs::path queue_path = QueueJournalPath(data_root, chat.id);
@@ -5035,7 +5060,7 @@ bool ChatRepository::PublishPreparedChatSave(const std::shared_ptr<PreparedChatS
 	    !MatchesSavedChatPrimaryWitness(prepared->binding_data_root, prepared->chat_id, *prepared->binding_expected_primary)) return false;
 	if (prepared->primary_temp.empty())
 		return uam::io::CommitSyncedAtomicTemp(prepared->summary_path, prepared->summary_temp, false, {}, sync_directory).success;
-	if (!CanonicalBirthAllowsStage(prepared->primary_path, prepared->primary_temp)) return false;
+	if (!CanonicalBirthAllowsStage(prepared->primary_path, prepared->primary_temp, prepared->index_temp)) return false;
 	if (primary_publication_state) *primary_publication_state = ChatPublicationState::Uncertain;
 	const uam::io::AtomicWriteResult primary = uam::io::CommitSyncedAtomicTemp(prepared->primary_path, prepared->primary_temp, prepared->preserve_backup, primary_stage_hook_for_tests, sync_directory);
 	if (primary_publication_state && primary.primary_committed) *primary_publication_state = ChatPublicationState::Committed;
@@ -6189,6 +6214,11 @@ std::size_t ChatRepository::MaxChatReadBytes()
 {
 	const std::size_t override_bytes = g_max_chat_read_bytes_for_tests.load(std::memory_order_relaxed);
 	return override_bytes != 0 ? override_bytes : kMaxChatJsonBytes;
+}
+
+std::uint64_t ChatRepository::TranscriptBytesReadForTests()
+{
+	return g_transcript_bytes_read.load();
 }
 
 void ChatRepository::SetMaxChatReadBytesForTests(std::size_t max_bytes)

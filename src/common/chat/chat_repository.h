@@ -224,6 +224,8 @@ class ChatRepository
 	static std::size_t MaxChatReadBytes();
 	/// Test seam: lowers the chat read limit for the whole process; zero restores the default.
 	static void SetMaxChatReadBytesForTests(std::size_t max_bytes);
+	/// Bytes of saved transcripts this process has read from start to end, so a test can count work instead of time.
+	static std::uint64_t TranscriptBytesReadForTests();
 	/// Conditional durable full-primary storage only; does not admit execution or mint identities.
 	static std::shared_ptr<PreparedChatPublication> PrepareChatPublication(
 	    const std::filesystem::path& data_root, const ChatSession& candidate,

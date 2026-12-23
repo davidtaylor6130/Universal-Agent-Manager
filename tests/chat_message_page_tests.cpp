@@ -303,6 +303,29 @@ UAM_TEST(StreamedMetadataPublishRejectsChangedPrimary)
 	UAM_ASSERT_EQ(complete->messages, newer.messages);
 }
 
+UAM_TEST(ManagedIdentityCheckOfAnIndexedSaveReadsNoTranscript)
+{
+	TempDir temp("uam-indexed-birth-check");
+	ChatSession chat = PageMetadata();
+	chat.managed_followup_incarnation = "8f1c2b9e-4d3a-4c55-9b0e-000000001323";
+	for (std::size_t index = 0; index < 40; ++index) chat.messages.push_back(PageMessage(index, 4096));
+	UAM_ASSERT(ChatRepository::PublishPreparedChatSave(ChatRepository::PrepareChatSave(temp.root, chat)));
+	const std::uint64_t read = ChatRepository::TranscriptBytesReadForTests();
+	chat.messages.back().content += " more";
+	UAM_ASSERT(ChatRepository::PublishPreparedChatSave(ChatRepository::PrepareChatSave(temp.root, chat)));
+	UAM_ASSERT_EQ(ChatRepository::TranscriptBytesReadForTests(), read);
+	// The shortcut still sees the saved identity, with and without a usable index.
+	ChatSession other = chat;
+	other.managed_followup_incarnation = "8f1c2b9e-4d3a-4c55-9b0e-000000001324";
+	UAM_ASSERT(!ChatRepository::PublishPreparedChatSave(ChatRepository::PrepareChatSave(temp.root, other)));
+	UAM_ASSERT(!ChatRepository::SaveChat(temp.root, other));
+	UAM_ASSERT_EQ(ChatRepository::TranscriptBytesReadForTests(), read);
+	UAM_ASSERT(uam::paths::RemoveFileNoThrow(uam::chat_pages::IndexPath(AppPaths::UamChatFilePath(temp.root, chat.id))));
+	UAM_ASSERT(!ChatRepository::SaveChat(temp.root, other));
+	UAM_ASSERT(ChatRepository::TranscriptBytesReadForTests() > read);
+	UAM_ASSERT_EQ(ChatRepository::LoadLocalChat(temp.root, chat.id)->messages, chat.messages);
+}
+
 UAM_TEST(IndexedPageClampsCursorsAndPreservesEmptyOlderPages)
 {
 	TempDir temp("uam-indexed-page-cursor");
