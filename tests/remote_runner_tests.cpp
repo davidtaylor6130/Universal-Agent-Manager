@@ -5585,7 +5585,8 @@ import os,sys
 if sys.argv[-1]=='uname -s && uname -m':
  print('Linux\nx86_64'); sys.exit(0)
 with open(os.environ['UAM_TEST_LOCK_PID'],'w') as output: output.write(str(os.getpid()))
-os.execv('/bin/sh',['sh','-c',sys.argv[-1]])
+shell=os.environ.get('UAM_TEST_LOGIN_SHELL') or '/bin/sh'
+os.execv(shell,[os.path.basename(shell),'-c',sys.argv[-1]])
 )"));
 		UAM_ASSERT(uam::io::WriteTextFile(root / "flock", "#!" + interpreter + R"(
 import fcntl,sys
@@ -5689,7 +5690,20 @@ exec /bin/mv "$@"
 			}
 			else UAM_ASSERT(uam::remote::FinalizeBootstrapPlan(plan, result, mode == "commit", &error));
 		}
-		if (mode != "commit")
+		if (mode == "commit")
+		{
+			// The next update fails before it touches the helper: the committed install must not look interrupted.
+			UAM_ASSERT(uam::io::WriteTextFile(temp.root / "scp", "#!/bin/sh\nexit 1\n"));
+			fs::permissions(temp.root / "scp", fs::perms::owner_all);
+			uam::remote::BootstrapPlan next;
+			UAM_ASSERT(uam::remote::BuildBootstrapPlan("fixture", "4.5.7", "next", {{"linux", "x86_64", runner, digest}}, next, &error, "r"));
+			result = ExecuteTestBootstrapPlan(next);
+			UAM_ASSERT(!result.ok);
+			UAM_ASSERT(!result.recovery_required);
+			UAM_ASSERT(result.PreviousInstallationConfirmed());
+			UAM_ASSERT_EQ(uam::io::ReadTextFile(installed), bytes);
+		}
+		else
 		{
 			if (first_install) { UAM_ASSERT(!fs::exists(installed)); UAM_ASSERT(!fs::exists(manifest)); }
 			else
@@ -5707,6 +5721,12 @@ exec /bin/mv "$@"
 
 UAM_TEST(RemoteBootstrapPublishesVerifiedLinuxMetadataUnderInstallLease)
 {
+	CheckBootstrapMetadataTransaction("commit");
+}
+
+UAM_TEST(RemoteBootstrapInstallsThroughAZshLoginShell)
+{
+	ScopedEnvVar shell("UAM_TEST_LOGIN_SHELL", "/bin/zsh");
 	CheckBootstrapMetadataTransaction("commit");
 }
 
