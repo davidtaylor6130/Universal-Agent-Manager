@@ -40,6 +40,10 @@ namespace uam::chat_pages
 
 	/// <summary>Shares the existing frontend fingerprint across streamed messages and hydrated views.</summary>
 	void AppendMessageDigest(std::uint64_t& hash, const Message& message);
+	/// The same message into two digests for the price of hashing its text once.
+	void AppendMessageDigest(std::uint64_t& hash, std::uint64_t& second_hash, const Message& message);
+	/// Whether a message is one of the positions kept for navigation between user messages.
+	bool IndexesUserMessage(const Message& message);
 	std::string FinishMessageDigest(std::uint64_t hash, std::size_t count);
 	std::filesystem::path IndexPath(const std::filesystem::path& primary);
 	bool ReadSpan(std::ifstream& input, Span span, std::string& text);
@@ -78,6 +82,7 @@ namespace uam::chat_pages
 		std::size_t Count() const { return m_count; }
 	private:
 		struct PrivateRecords;
+		void CountRow(bool indexed_user);
 		bool AppendRecord(std::string_view record);
 		bool SealPrivateRecords();
 		std::unique_ptr<PrivateRecords> m_privateRecords;

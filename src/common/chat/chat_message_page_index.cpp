@@ -2,7 +2,6 @@
 #include "common/chat/message_attachment_sources.h"
 #include "common/platform/platform_incremental_sha256.h"
 #include "common/utils/io_utils.h"
-#include <nlohmann/json.hpp>
 #include <array>
 #include <limits>
 
@@ -10,18 +9,29 @@ namespace uam::chat_pages
 {
 	namespace
 	{
-		void FingerprintHashString(std::uint64_t& hash, const std::string& value)
+		/// The digests one message is folded into; hashing the text is the expensive part and happens once.
+		struct DigestFolds
+		{
+			std::uint64_t* first = nullptr;
+			std::uint64_t* second = nullptr;
+		};
+		void FoldBytes(const DigestFolds& hash, const unsigned char* bytes, std::size_t count)
+		{
+			hashing::UpdateFnv1a64(*hash.first, bytes, count);
+			if (hash.second != nullptr) hashing::UpdateFnv1a64(*hash.second, bytes, count);
+		}
+		void FingerprintHashString(const DigestFolds& hash, const std::string& value)
 		{
 			const std::uint64_t value_hash = std::hash<std::string>{}(value);
-			hashing::UpdateFnv1a64(hash, reinterpret_cast<const unsigned char*>(&value_hash), sizeof(value_hash));
+			FoldBytes(hash, reinterpret_cast<const unsigned char*>(&value_hash), sizeof(value_hash));
 		}
-		void FingerprintHashBool(std::uint64_t& hash, bool value)
+		void FingerprintHashBool(const DigestFolds& hash, bool value)
 		{
 			const unsigned char byte = value ? 1 : 0;
-			hashing::UpdateFnv1a64(hash, &byte, 1);
+			FoldBytes(hash, &byte, 1);
 		}
 	}
-	void AppendMessageDigest(std::uint64_t& hash, const Message& message)
+	static void FoldMessage(const DigestFolds& hash, const Message& message)
 	{
 		FingerprintHashString(hash, (message.role == MessageRole::Assistant ? "assistant" : message.role == MessageRole::System ? "system" : "user"));
 		FingerprintHashString(hash, message.created_at);
@@ -155,9 +165,21 @@ namespace uam::chat_pages
 		FingerprintHashBool(hash, message.priority_steer);
 		FingerprintHashBool(hash, message.continues_turn);
 	}
+	void AppendMessageDigest(std::uint64_t& hash, const Message& message)
+	{
+		FoldMessage({&hash, nullptr}, message);
+	}
+	void AppendMessageDigest(std::uint64_t& hash, std::uint64_t& second_hash, const Message& message)
+	{
+		FoldMessage({&hash, &second_hash}, message);
+	}
+	bool IndexesUserMessage(const Message& message)
+	{
+		return message.role == MessageRole::User && !message.acp_prompt_discarded;
+	}
 	std::string FinishMessageDigest(std::uint64_t hash, std::size_t count)
 	{
-		FingerprintHashString(hash, std::to_string(count));
+		FingerprintHashString({&hash, nullptr}, std::to_string(count));
 		return hashing::Hex64Padded(hash);
 	}
 	namespace
@@ -194,7 +216,11 @@ namespace uam::chat_pages
 		}
 		std::string Record(Span span, std::uint64_t hash, std::uint64_t ordinal)
 		{
-			return Encode(span.offset) + Encode(span.length) + Encode(hash) + Encode(ordinal);
+			std::string bytes(kRecordBytes, '\0');
+			std::size_t position = 0;
+			for (const std::uint64_t value : {span.offset, span.length, hash, ordinal})
+				for (std::size_t index = 0; index < 8; ++index) bytes[position++] = static_cast<char>(value >> (index * 8));
+			return bytes;
 		}
 	}
 
@@ -460,16 +486,19 @@ namespace uam::chat_pages
 		if (std::any_of(message.attachments.begin(), message.attachments.end(), [&](const auto& attachment)
 		    { return !attachment_sources::IsPersistable(attachment, m_attachmentOwner); })) return false;
 		std::uint64_t hash = hashing::kFnv1a64OffsetBasis;
-		AppendMessageDigest(hash, message);
+		AppendMessageDigest(hash, m_hash, message);
 		if (!AppendRecord(Record(span, hash, m_count))) return false;
-		AppendMessageDigest(m_hash, message);
-		if (m_users && message.role == MessageRole::User && !message.acp_prompt_discarded)
+		CountRow(IndexesUserMessage(message));
+		return true;
+	}
+	void Builder::CountRow(bool indexed_user)
+	{
+		if (m_users && indexed_user)
 		{
 			if (m_users->size() == 32768) m_users.reset();
 			else m_users->push_back(m_count);
 		}
 		++m_count;
-		return true;
 	}
 	bool Builder::CopyRecords(const std::filesystem::path& path, const Index& index, std::uint64_t array_begin)
 	{
@@ -614,104 +643,142 @@ namespace uam::chat_pages
 
 	namespace
 	{
-		class OffsetSax final : public nlohmann::json_sax<nlohmann::json>
+		/// Finds the parts of a saved chat without building them: only the message being read is held, whatever the file's size.
+		/// It follows strings and nesting; each message and the remaining fields are validated when they are decoded.
+		class SavedChatReader
 		{
 		public:
-			OffsetSax(std::ifstream& input, std::ifstream& body, Builder& builder,
-			    const std::function<std::optional<Message>(std::string_view)>& decode,
-			    const std::function<bool()>& cancelled)
-			    : m_input(input), m_body(body), m_builder(builder), m_decode(decode), m_cancelled(cancelled) {}
-			bool null() override { return Scalar(); }
-			bool boolean(bool) override { return Scalar(); }
-			bool number_integer(number_integer_t) override { return Scalar(); }
-			bool number_unsigned(number_unsigned_t) override { return Scalar(); }
-			bool number_float(number_float_t, const string_t&) override { return Scalar(); }
-			bool string(string_t&) override { return Scalar(); }
-			bool binary(binary_t&) override { return false; }
-			bool key(string_t& key) override
+			SavedChatReader(std::ifstream& input, const std::function<bool()>& cancelled) : m_input(input), m_cancelled(cancelled) {}
+			std::uint64_t Position() const { return m_bufferBegin + m_position; }
+			/// The next byte that is not white space, or -1 at the end.
+			int Peek()
 			{
-				if (!Alive()) return false;
-				if (m_depth == 1 && key == "messages")
+				for (; m_position < m_buffer.size() || Refill(); ++m_position)
 				{
-					if (found) return false;
-					m_nextMessages = true;
+					const char value = m_buffer[m_position];
+					if (value != ' ' && value != '\t' && value != '\r' && value != '\n') return static_cast<unsigned char>(value);
 				}
-				return true;
+				return -1;
 			}
-			bool start_object(std::size_t) override
+			bool Consume(char expected)
 			{
-				if (!Alive() || m_nextMessages) return false;
-				if (m_inMessages && m_depth == 2) m_messageStart = Position() - 1;
-				++m_depth;
+				if (Peek() != static_cast<unsigned char>(expected)) return false;
+				++m_position;
 				return true;
 			}
-			bool end_object() override
+			/// Reads one complete value, or only moves past it.
+			bool Value(std::string* raw)
 			{
-				if (!Alive() || m_depth == 0) return false;
-				if (m_inMessages && m_depth == 3)
-				{
-					const Span span{m_messageStart, Position() - m_messageStart};
-					std::string raw;
-					if (!ReadSpan(m_body, span, raw)) return false;
-					const std::optional<Message> message = m_decode(raw);
-					if (!message || !m_builder.Add(span, *message)) return false;
-				}
-				--m_depth;
-				return true;
+				const int first = Peek();
+				if (first < 0) return false;
+				if (raw != nullptr) raw->clear();
+				m_capture = raw;
+				m_captureBegin = m_position;
+				const bool complete = first == '"' ? String() : first == '{' || first == '[' ? Nested() : Scalar();
+				if (m_capture != nullptr) m_capture->append(m_buffer, m_captureBegin, m_position - m_captureBegin);
+				m_capture = nullptr;
+				return complete;
 			}
-			bool start_array(std::size_t) override
-			{
-				if (!Alive() || (m_inMessages && m_depth == 2)) return false;
-				if (m_nextMessages)
-				{
-					found = true;
-					m_nextMessages = false;
-					m_inMessages = true;
-					array_begin = Position() - 1;
-				}
-				++m_depth;
-				return true;
-			}
-			bool end_array() override
-			{
-				if (!Alive() || m_depth == 0) return false;
-				if (m_inMessages && m_depth == 2)
-				{
-					array_end = Position() - 1;
-					m_inMessages = false;
-				}
-				--m_depth;
-				return true;
-			}
-			bool parse_error(std::size_t, const std::string&, const nlohmann::detail::exception&) override { return false; }
-			std::uint64_t array_begin = 0;
-			std::uint64_t array_end = 0;
-			bool found = false;
+
 		private:
-			bool Alive() const { return !m_cancelled || !m_cancelled(); }
-			bool Scalar() { return Alive() && !m_nextMessages && !(m_inMessages && m_depth == 2); }
-			std::uint64_t Position() const { return static_cast<std::uint64_t>(m_input.tellg()); }
+			bool Refill()
+			{
+				if (m_cancelled && m_cancelled()) return false;
+				if (m_capture != nullptr) m_capture->append(m_buffer, m_captureBegin);
+				m_captureBegin = 0;
+				m_bufferBegin += m_buffer.size();
+				m_position = 0;
+				m_buffer.resize(kChunkBytes);
+				m_input.read(m_buffer.data(), static_cast<std::streamsize>(m_buffer.size()));
+				m_buffer.resize(static_cast<std::size_t>(m_input.gcount()));
+				return !m_buffer.empty();
+			}
+			bool String()
+			{
+				++m_position;
+				for (bool escaped = false; m_position < m_buffer.size() || Refill();)
+				{
+					const char value = m_buffer[m_position++];
+					if (escaped) escaped = false;
+					else if (value == '\\') escaped = true;
+					else if (value == '"') return true;
+				}
+				return false;
+			}
+			bool Nested()
+			{
+				for (std::size_t depth = 0; m_position < m_buffer.size() || Refill();)
+				{
+					const char value = m_buffer[m_position];
+					if (value == '"')
+					{
+						if (!String()) return false;
+						continue;
+					}
+					++m_position;
+					if (value == '{' || value == '[') ++depth;
+					else if ((value == '}' || value == ']') && --depth == 0) return true;
+				}
+				return false;
+			}
+			bool Scalar()
+			{
+				const std::uint64_t begin = Position();
+				for (; m_position < m_buffer.size() || Refill(); ++m_position)
+				{
+					const char value = m_buffer[m_position];
+					if (value == ',' || value == '}' || value == ']' || value == ' ' || value == '\t' || value == '\r' || value == '\n') return Position() != begin;
+				}
+				return false;
+			}
+
+			static constexpr std::size_t kChunkBytes = 1024U * 1024U;
 			std::ifstream& m_input;
-			std::ifstream& m_body;
-			Builder& m_builder;
-			const std::function<std::optional<Message>(std::string_view)>& m_decode;
 			const std::function<bool()>& m_cancelled;
-			std::size_t m_depth = 0;
-			std::uint64_t m_messageStart = 0;
-			bool m_nextMessages = false;
-			bool m_inMessages = false;
+			std::string m_buffer;
+			std::size_t m_position = 0;
+			std::uint64_t m_bufferBegin = 0;
+			std::string* m_capture = nullptr;
+			std::size_t m_captureBegin = 0;
 		};
 	}
 	bool Scan(const std::filesystem::path& primary, Builder& builder,
 	    const std::function<std::optional<Message>(std::string_view)>& decode,
 	    std::uint64_t& array_begin, std::uint64_t& array_end, const std::function<bool()>& cancelled)
 	{
-		std::ifstream input(primary, std::ios::binary), body(primary, std::ios::binary);
-		if (!input || !body) return false;
-		OffsetSax sax(input, body, builder, decode, cancelled);
-		if (!nlohmann::json::sax_parse(input, &sax) || !sax.found) return false;
-		array_begin = sax.array_begin;
-		array_end = sax.array_end;
-		return true;
+		std::ifstream input;
+		if (!io::OpenReadFile(primary, input)) return false;
+		SavedChatReader reader(input, cancelled);
+		const auto alive = [&]() { return !cancelled || !cancelled(); };
+		std::string text;
+		bool found = false;
+		if (reader.Peek() == 0xEF && !(reader.Consume('\xEF') && reader.Consume('\xBB') && reader.Consume('\xBF'))) return false;
+		if (!reader.Consume('{')) return false;
+		do
+		{
+			if (reader.Peek() != '"' || !reader.Value(&text) || !reader.Consume(':')) return false;
+			if (text != "\"messages\"")
+			{
+				if (!reader.Value(nullptr)) return false;
+				continue;
+			}
+			// Two transcripts in one file cannot be told apart by position.
+			if (found || !reader.Consume('[')) return false;
+			found = true;
+			array_begin = reader.Position() - 1;
+			if (reader.Peek() != ']')
+				do
+				{
+					// One message can be most of the file, so a closed chat is noticed between reading, decoding and hashing it.
+					if (!alive() || reader.Peek() != '{') return false;
+					const std::uint64_t begin = reader.Position();
+					if (!reader.Value(&text) || !alive()) return false;
+					const std::optional<Message> message = decode(text);
+					if (!message || !alive() || !builder.Add({begin, text.size()}, *message)) return false;
+				} while (reader.Consume(','));
+			if (!reader.Consume(']')) return false;
+			array_end = reader.Position() - 1;
+		} while (reader.Consume(','));
+		return found && reader.Consume('}') && reader.Peek() < 0 && !input.bad() && alive();
 	}
 }

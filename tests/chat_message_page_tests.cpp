@@ -326,6 +326,48 @@ UAM_TEST(ManagedIdentityCheckOfAnIndexedSaveReadsNoTranscript)
 	UAM_ASSERT_EQ(ChatRepository::LoadLocalChat(temp.root, chat.id)->messages, chat.messages);
 }
 
+namespace
+{
+	ChatSession LargeChat(std::size_t count = 400)
+	{
+		ChatSession chat = PageMetadata();
+		for (std::size_t index = 0; index < count; ++index) chat.messages.push_back(PageMessage(index, 4096));
+		return chat;
+	}
+}
+
+UAM_TEST(SavedChatScanFindsTheSameMessagesInAnyLayout)
+{
+	TempDir temp("uam-indexed-scan-layouts");
+	ChatSession chat = LargeChat(6);
+	// One message spans several of the scan's chunks and holds the characters that end strings and objects.
+	for (int part = 0; part < 60000; ++part) chat.messages[2].content += "\\\"}],{ \\\\\" 🚀 \n";
+	UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat));
+	const fs::path primary = AppPaths::UamChatFilePath(temp.root, chat.id);
+	const nlohmann::json saved = nlohmann::json::parse(ReadFile(primary));
+	nlohmann::json nested = saved;
+	nested["aaa"] = {{"messages", {1, 2}}, {"text", "}]\""}};
+	const auto page_of = [&](const std::string& text)
+	{
+		UAM_ASSERT(uam::io::WriteTextFile(primary, text));
+		(void)uam::paths::RemoveFileNoThrow(uam::chat_pages::IndexPath(primary));
+		return ChatRepository::ReadSavedPrimaryMessagePage(temp.root, chat.id, 20);
+	};
+	for (const std::string& text : {saved.dump(), saved.dump(4) + "\n \t", "\xEF\xBB\xBF" + saved.dump(1), nested.dump()})
+	{
+		const std::optional<ChatMessagePage> page = page_of(text);
+		UAM_ASSERT(page);
+		UAM_ASSERT_EQ(page->chat.messages, chat.messages);
+		UAM_ASSERT_EQ(page->messages_digest, uam::StateSerializer::MessageDigest(chat));
+	}
+	const std::string compact = saved.dump();
+	nlohmann::json scalar = saved;
+	scalar["messages"].push_back("not a message");
+	for (const std::string& text : {compact.substr(0, compact.size() - 1), compact.substr(0, compact.size() / 2), compact + "x", scalar.dump(),
+	         compact.substr(0, compact.size() - 1) + ",\"messages\":[]}", std::string("{}"), std::string("[]"), std::string()})
+		UAM_ASSERT(!page_of(text));
+}
+
 UAM_TEST(IndexedPageClampsCursorsAndPreservesEmptyOlderPages)
 {
 	TempDir temp("uam-indexed-page-cursor");

@@ -3595,6 +3595,7 @@ namespace
 		std::error_code error;
 		const std::uintmax_t size = fs::file_size(primary, error);
 		if (error || (cancelled && cancelled()) || StorageRevision(primary) != revision) return std::nullopt;
+		g_transcript_bytes_read += size;
 		const std::shared_ptr<PreparedChatSave> staged = std::make_shared<PreparedChatSave>();
 		staged->index_path = uam::chat_pages::IndexPath(primary);
 		staged->index_temp = uam::io::MakeTempWritePath(staged->index_path);
