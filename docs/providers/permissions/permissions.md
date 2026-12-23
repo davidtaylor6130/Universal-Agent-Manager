@@ -45,7 +45,7 @@ When UAM does not accept a permission response, the card keeps its choices and s
 
 ## Saved Codex rules
 
-UAM respects the allow rules a person saved in Codex (`.codex/rules` in their home folder and in projects they trust), also in Plan, read-only agent and goal-review turns, in Chat and CLI View. When every part of a command matches such a rule, Codex can run it without asking and outside its read-only sandbox, so it can change files or use the network. UAM neither refuses these launches nor edits the rules; it tells people in the [Getting started guide](../../navigation/getting-started.md). This covers only rules the person saved in Codex: UAM's own read-only launch settings still apply, including when a goal review restarts.
+UAM respects the allow rules a person saved in Codex (`.codex/rules` in their home folder and in projects they trust), also in Plan, read-only agent and goal-review turns, in Chat and CLI View. When every part of a command matches such a rule, Codex can run it without asking and outside its read-only sandbox, so it can change files or use the network. UAM neither refuses these launches nor edits the rules; it warns people in the [Getting started guide](../../navigation/getting-started.md) and explains it under **Settings › Permission rules › Saved Codex rules**. This covers only rules the person saved in Codex: UAM's own read-only launch settings still apply, including when a goal review restarts.
 
 ## Launch ceilings
 

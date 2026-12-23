@@ -29,12 +29,13 @@ describe('getting started guide', () => {
     useAppStore.setState({ gettingStartedPending: false, gettingStartedView: 'auto', isSettingsOpen: false, requestedSettingsSection: null })
   })
 
-  it('explains provider settings and saved Codex rules on a first run', () => {
+  it('starts with the setup links, then explains settings and saved Codex rules', () => {
     const text = dialog()!.textContent!
-    expect(text).toContain('Their own settings come first, and UAM fills the gaps.')
-    expect(text).toContain('UAM does not edit them')
-    expect(text).toContain('Saved Codex rules can run commands in read-only modes')
-    expect(text).toContain('without asking and outside its read-only sandbox')
+    expect(text).toContain('Those come first, and UAM does not edit them.')
+    expect(Array.from(dialog()!.querySelectorAll('h3')).map((heading) => heading.textContent)).toEqual(['Set up', 'Your settings', 'Permissions'])
+    expect(text).toContain('fills the gaps')
+    expect(text).toContain('Codex can run commands you already allowed.')
+    expect(text).toContain('without asking, even in a chat that should only read')
     expect(text).toContain('Settings › About')
   })
 
@@ -65,6 +66,7 @@ describe('getting started guide', () => {
     ['Open Providers', 'provider-summary'],
     ['Open Permission rules', 'permission-rules'],
     ['Open Central setup', 'central-configuration'],
+    ['Learn more', 'permission-rules'],
   ])('%s closes the guide and opens that Settings page', async (label, section) => {
     await click(label)
     expect(dialog()).toBeNull()

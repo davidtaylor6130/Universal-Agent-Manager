@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Ban, CircleCheck, CircleHelp, Lock, Pencil, Plus, X } from 'lucide-react'
+import { CODEX_ENABLED } from '../../config/buildFeatures'
 import { useAppStore } from '../../store/useAppStore'
 import { permissionRuleError, type PermissionCommandRule, type PermissionRuleAction, type PermissionRuleTestResult, type PermissionRuleTool } from '../../types/permissionRules'
 import { providerShortName } from '../../utils/providerMetadata'
@@ -166,6 +167,11 @@ export function PermissionRulesSettings() {
         status={switchError ? <FieldError>{switchError}</FieldError> : undefined}
         control={<Switch hideLabel label="Ask the AI reviewer" checked={aiReviewEnabled} disabled={busy} onChange={(event) => void toggleAiReview(event.target.checked)} />} />
     </SettingsSection>
+
+    {CODEX_ENABLED && <SettingsSection title="Saved Codex rules">
+      <p className="text-sm">If a rule saved in Codex allows a command, Codex can run it without asking and outside its read-only limits. This includes Plan, read-only agents and goal reviews. The command could change files or use the network, and the rules below cannot stop it.</p>
+      <p className="text-sm">Codex keeps these rules in <code>.codex/rules</code>, in your home folder and in projects you trust. UAM does not edit them. Remove a rule there to stop it.</p>
+    </SettingsSection>}
 
     <SettingsSection title="Rules"
       actions={<Button size="sm" leadingIcon={<Plus size={14} />} disabled={busy} onClick={() => startEditing(newRule(), true)}>Add rule</Button>}>

@@ -513,7 +513,7 @@ const UAM_CONTROL_PROTOCOLS = [
 // Terms name controls inside each page so searches work beyond sidebar titles.
 const SETTINGS_SEARCH_TERMS: Partial<Record<SettingsSectionId, string>> = {
   permissions: 'privacy local network microphone speech recording accessibility authorization',
-  'permission-rules': 'command rules allow deny ask list allowlist denylist ai review reviewer approve automatic patterns force push rm credentials test',
+  'permission-rules': 'command rules saved codex allow deny ask list allowlist denylist ai review reviewer approve automatic patterns force push rm credentials test',
   vcs: 'git svn source control version control worktrees checkpoints commits revisions base branch merge squash patch pull',
   'storage-cleanup': 'data folder directory storage migration restart cleanup retention worktrees backup logs cache days',
   appearance: 'themes colours colors palettes dark light import export sidebar icons worktree paths compact working activity typography font fonts size text code monospace terminal message input',
@@ -966,6 +966,10 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
     observer.observe(nav)
     return () => observer.disconnect()
   }, [selectedSection, visibleSettingsGroups.length])
+  // A link can select a page further down the list than the part on screen.
+  useLayoutEffect(() => {
+    navRef.current?.querySelector<HTMLElement>('[data-active="true"]')?.scrollIntoView?.({ block: 'nearest' })
+  }, [selectedSection])
   const memoryRef = useRef<MemoryLibraryHandle>(null)
   const markdownStoreRef = useRef<MarkdownStoreHandle>(null)
   const shellRef = useRef<ShellActionsHandle>(null)

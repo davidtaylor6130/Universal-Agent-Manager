@@ -2158,6 +2158,8 @@ describe('SettingsModal memory settings', () => {
 
   it('opens the getting started guide from About and follows its page links', () => {
     useAppStore.setState({ requestedSettingsSection: 'permission-rules', gettingStartedView: 'auto' })
+    const scrolled: Array<string | null> = []
+    HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) { scrolled.push(this.getAttribute('aria-label')) }
     const { host, root } = renderModal()
     const active = () => host.querySelector('.uam-settings-nav-item[data-active="true"]')?.getAttribute('aria-label')
     // A link opens Settings on its page, then is used up.
@@ -2170,6 +2172,9 @@ describe('SettingsModal memory settings', () => {
     act(() => useAppStore.getState().openSettingsSection('agents'))
     expect(active()).toBe('Agents')
     expect(useAppStore.getState().requestedSettingsSection).toBeNull()
+    // The page list keeps the selected page on screen.
+    expect(scrolled).toEqual(['Permission rules', 'About', 'Agents'])
+    delete (HTMLElement.prototype as Partial<HTMLElement>).scrollIntoView
     act(() => root.unmount())
     host.remove()
     useAppStore.setState({ gettingStartedView: 'auto' })
