@@ -1,3 +1,4 @@
+import { COPILOT_ENABLED } from '../../config/buildFeatures'
 import { FieldError, MenuSelect, Notice, Reveal } from '../ui'
 import { AGENT_PERMISSION_PRESETS, COMMAND_GROUPS, agentCommandListError, agentPermissionPreset, cleanCommandList } from '../../types/permissionRules'
 import type { AgentDefinition } from './agentDefinitions'
@@ -57,6 +58,8 @@ export function AgentPermissionFields({ draft, disabled, runHere, onChange }: {
     <Reveal open={limited}>
       {draft.workspaceAccess === 'read'
         ? <Notice tone="warning" dismissible={false}>This agent cannot start: command limits need Read and write access. For an agent that never changes files, choose No file edits.</Notice>
+        : !COPILOT_ENABLED
+          ? <Notice tone="warning" dismissible={false}>This agent cannot start: no provider in this build can enforce command limits. No file edits works more widely.</Notice>
         : runHere
           ? <Notice dismissible={false}>Starts only in a local Copilot CLI 1.0.112 chat, where every command asks you first. Other providers refuse it, because they can run commands without asking UAM. File edits still follow the chat’s permission level.</Notice>
           : <Notice tone="warning" dismissible={false}>This agent cannot start with this setup. Command limits need Copilot CLI 1.0.112 on a Mac with Apple silicon and Central setup off. No file edits works more widely.</Notice>}
