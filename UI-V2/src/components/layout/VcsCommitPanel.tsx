@@ -939,11 +939,13 @@ export function VcsCommitPanel() {
             executionHostId={session?.executionHostId}
           />
         ) : <p className="px-3 py-3 text-xs">Select a chat to review recorded edits.</p>
+      ) : status.conflict?.follow === '' ? (
+        /* Neither system is read before the choice, so there is no list and nothing to commit. */
+        <VcsFollowChoice key={activeSessionId} conflict={status.conflict} executionHostId={session?.executionHostId} inPanel />
       ) : <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
         <div className="shrink-0 px-3 pt-3">
-          {/* The unanswered question replaces the plain warning, which says the same without the choice. */}
-          <VcsFollowChoice key={activeSessionId} conflict={status.conflict} executionHostId={session?.executionHostId} showChosen />
-          {((status.warning && status.conflict?.follow !== '') || status.error || notice) && (
+          <VcsFollowChoice key={activeSessionId} conflict={status.conflict} executionHostId={session?.executionHostId} inPanel />
+          {(status.warning || status.error || notice) && (
             /* .uam-rv-alert resets margins, so the gap to the branch row is set here. */
             <div role="status" className="uam-rv-alert flex items-start gap-2" style={{ marginBottom: 'var(--sp-3)', background: `var(--${shownTone}-dim)`, border: '1px solid var(--border)', color: 'var(--text)' }}>
               {shownTone === 'success'
@@ -1026,14 +1028,14 @@ export function VcsCommitPanel() {
           >
             {allSelected ? <CheckCircle2 size={16} aria-hidden style={{ color: 'var(--accent)' }} /> : <Circle size={16} aria-hidden />}
           </button>}
-          <span className="min-w-0 flex-1 font-medium">{loading ? 'Refreshing changes' : status.conflict?.follow === '' ? 'Changed files' : `${status.changedFiles.length} changed file${status.changedFiles.length === 1 ? '' : 's'}`}</span>
+          <span className="min-w-0 flex-1 font-medium">{loading ? 'Refreshing changes' : `${status.changedFiles.length} changed file${status.changedFiles.length === 1 ? '' : 's'}`}</span>
           {(loading || (!lineStatsReady && status.changedFiles.length > 0)) && <LoaderCircle size={13} role="img" aria-label="Loading VCS status" className="animate-spin motion-reduce:animate-none" />}
           {!mergeInProgress && <span style={{ color: 'var(--text-3)' }}>{selectedFiles.length} selected</span>}
         </div>
         {/* Sized to its rows (scrolling once full) so the form stays attached directly below; the bottom padding keeps the last row's focus ring inside this clip. */}
         <div className="mx-3 min-h-16 flex-initial overflow-y-auto pb-1" data-has-conflicts={unmergedCount > 0 ? '' : undefined}>
           {status.changedFiles.length === 0 ? (
-            <div className="px-3 py-6 text-center text-xs" style={{ color: 'var(--text-3)' }}>{status.conflict?.follow === '' ? 'Choose which system to follow to see changes.' : 'No changed files.'}</div>
+            <div className="px-3 py-6 text-center text-xs" style={{ color: 'var(--text-3)' }}>No changed files.</div>
           ) : status.changedFiles.map((file) => {
             const selected = selectedFileSet.has(file.path)
             const conflict = rowConflict(status.activeVcsType, file.status)

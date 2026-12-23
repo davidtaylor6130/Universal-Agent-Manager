@@ -422,7 +422,7 @@ describe('SVN repository layouts', () => {
 })
 
 describe('Folders with both Git and SVN', () => {
-  it('changes or forgets a remembered choice under Save, and SVN through Git replaces it', async () => {
+  it('offers all three answers in one row per folder, and forgets one, under Save', async () => {
     const requests: { action: string; payload: Record<string, unknown> }[] = []
     window.cefQuery = ({ request, onSuccess }) => { requests.push(JSON.parse(request)); onSuccess('{}'); return 1 }
     const choice = (directory: string, vcsType: 'git' | 'svn', executionHostId = 'local') => ({ executionHostId, directory, vcsType })
@@ -432,15 +432,24 @@ describe('Folders with both Git and SVN', () => {
     })
     const { host, root } = mount()
     try {
-      const section = host.querySelector<HTMLElement>('section[aria-label="Folders with both Git and SVN"]')!
+      const section = host.querySelector<HTMLElement>('section[aria-label="SVN through Git"]')!
       expect(section.textContent).toContain('tools on build-box')
-      act(() => button(section.querySelector<HTMLElement>('[aria-label="System followed in engine"]')!, 'Git').click())
+      act(() => button(section.querySelector<HTMLElement>('[aria-label="System followed in Engine"]')!, 'Git').click())
       act(() => section.querySelectorAll<HTMLButtonElement>('[aria-label="Forget the choice for tools and ask again"]')[0].click())
       expect(requests).toHaveLength(0)
       await act(async () => button(host, 'Save VCS settings').click())
       expect(requests[0].payload.vcsWorkspaceChoices).toEqual([choice('/work/engine', 'git'), choice('/work/tools', 'git', 'build-box')])
-      act(() => toggle(host, 'SVN through Git for Engine').click())
+      // One row answers for the folder: no second switch, and the row stays while the change is unsaved.
+      expect(section.querySelectorAll('input[type="checkbox"]')).toHaveLength(0)
+      expect(section.querySelector('[aria-label="System followed in tools"]')!.textContent).toBe('GitSVN')
+      const engine = () => section.querySelector<HTMLElement>('[aria-label="System followed in Engine"]')!
+      act(() => button(engine(), 'SVN through Git').click())
+      act(() => button(engine(), 'Git').click())
+      expect(button(host, 'Save VCS settings').disabled).toBe(true)
+      act(() => button(engine(), 'SVN through Git').click())
+      expect(button(engine(), 'SVN through Git').getAttribute('aria-pressed')).toBe('true')
       await act(async () => button(host, 'Save VCS settings').click())
+      expect(toggle(host, 'SVN through Git for Engine').checked).toBe(true)
       expect(requests[1].payload).toMatchObject({ vcsWorkspaceChoices: [choice('/work/tools', 'git', 'build-box')], svnGitMirrorWorkspaces: ['/work/engine'] })
     } finally { act(() => root.unmount()) }
   })

@@ -49,7 +49,7 @@ describe('Git and SVN in one folder', () => {
 
   it('connects Git and SVN in one step, turning on the isolation it needs', async () => {
     useAppStore.setState({ gitAutoWorktree: false, vcsWorkspaceChoices: [{ executionHostId: 'local', directory: '/work/game/', vcsType: 'git' }] })
-    act(() => root.render(<VcsFollowChoice conflict={{ ...conflict, follow: 'git' }} showChosen />))
+    act(() => root.render(<VcsFollowChoice conflict={{ ...conflict, follow: 'git' }} inPanel />))
     expect(host.textContent).toContain('Follows Git. This folder also has SVN files.')
     await press(button('Change'))
     expect(option('git').getAttribute('aria-current')).toBe('true')

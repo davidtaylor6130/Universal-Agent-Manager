@@ -79,7 +79,7 @@ function branchContext(value: unknown): BranchContext | undefined {
 }
 
 /** Read-only choices; the native launch/send path owns validation and isolation. Mount per workspace. */
-export function NewChatBranchPicker({ folderId, defaultBranch, value, onChange, unavailableReason = '', localFolder = false, disabled = false, svnAvailable = false, svnValue, onSvnChange }: {
+export function NewChatBranchPicker({ folderId, defaultBranch, value, onChange, unavailableReason = '', localFolder = false, disabled = false, svnAvailable = false, svnValue, onSvnChange, onUndecidedChange }: {
   folderId: string
   defaultBranch: string
   value: string | undefined
@@ -94,11 +94,18 @@ export function NewChatBranchPicker({ folderId, defaultBranch, value, onChange, 
   /** Chosen SVN branch path; undefined keeps the working copy where it is. */
   svnValue?: string
   onSvnChange?: (choice: SvnStartingBranch | undefined) => void
+  /** Reports whether Git or SVN must be chosen before a chat can start here. Must be stable. */
+  onUndecidedChange?: (undecided: boolean) => void
 }) {
   const [context, setContext] = useState<BranchContext>()
   const [svn, setSvn] = useState<SvnListing>()
   const [conflict, setConflict] = useState<VcsConflict>()
   const vcsFollowKey = useVcsFollowKey()
+  const undecided = conflict?.follow === ''
+  useEffect(() => {
+    onUndecidedChange?.(undecided)
+    return () => onUndecidedChange?.(false)
+  }, [undecided, onUndecidedChange])
   // Which preference picked the branch shown as preselected, for its helper line.
   const [autoReason, setAutoReason] = useState<'recent' | 'ahead'>('ahead')
   // While the SVN list is open its header carries the refusal, so the line under the field is hidden from screen readers.
@@ -154,7 +161,8 @@ export function NewChatBranchPicker({ folderId, defaultBranch, value, onChange, 
       }
       busyRetried.current = false
       const next = response.ok ? branchContext(response.data) : undefined
-      if (response.ok) setConflict(sanitizeVcsConflict((response.data as { conflict?: unknown } | null)?.conflict))
+      // A folder that could not be read is not known to need a choice, so an old question must not keep blocking the dialog.
+      setConflict(response.ok ? sanitizeVcsConflict((response.data as { conflict?: unknown } | null)?.conflict) : undefined)
       // An earlier choice's SVN list must not outlive a change to Git.
       if (next && next.vcs !== 'svn') setSvn(undefined)
       if (next?.vcs === 'svn' && svnAvailable) {
@@ -179,6 +187,7 @@ export function NewChatBranchPicker({ folderId, defaultBranch, value, onChange, 
       setLoading(false)
     }).catch(() => {
       if (cancelled) return
+      setConflict(undefined)
       setSettled(true)
       setLoading(false)
     })
@@ -288,7 +297,7 @@ export function NewChatBranchPicker({ folderId, defaultBranch, value, onChange, 
 
   const message = (loading ? 'Loading branches…' : unavailableReason) || (context?.vcs === 'svn'
     ? svnAvailable ? "SVN branches could not be listed; the chat starts on the working copy's current branch." : 'Enable SVN in Version Control settings to choose an SVN branch.'
-    : conflict?.follow === '' ? 'Choose Git or SVN before starting a chat here.'
+    : undecided ? 'Branches are listed once you choose Git or SVN.'
     : context?.vcs === '' ? 'This workspace has no enabled Git repository.'
     : attachedContext ? "The chat's isolated worktree starts from the chosen branch."
     : 'This chat starts from the default or current branch.')

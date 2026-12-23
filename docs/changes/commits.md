@@ -10,7 +10,7 @@ When the active system declares them, the panel adds a **History** tab and an **
 
 ## Git and SVN in one folder
 
-The panel works with one system. In a workspace with both Git and SVN files it first asks [which to follow](../settings/version-control/version-control.md#folders-with-both-git-and-svn); afterwards it shows the followed system with **Change**, and the other system's commits, updates and conflict resolution are not offered.
+The panel works with one system. In a workspace with both Git and SVN files it first shows only a prompt to choose [which to follow](../settings/version-control/version-control.md#folders-with-both-git-and-svn), with no file list or commit form and without repeating the warning above the composer; afterwards it shows the followed system with **Change**, and the other system's commits, updates and conflict resolution are not offered.
 
 ## Open in
 

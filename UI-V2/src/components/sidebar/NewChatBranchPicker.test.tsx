@@ -63,7 +63,7 @@ describe('NewChatBranchPicker', () => {
     send.mockResolvedValue({ ok: true, data: { vcs: '', conflict } })
     await act(async () => render())
     expect(host.textContent).toContain('both Git (/work/game/.git) and SVN (/work/game/.svn) files')
-    expect(host.textContent).toContain('Choose Git or SVN before starting a chat here.')
+    expect(host.textContent).toContain('Branches are listed once you choose Git or SVN.')
     expect(trigger().disabled).toBe(true)
     send.mockResolvedValue({ ok: true, data: { ...context, conflict: { ...conflict, follow: 'git' } } })
     await act(async () => useAppStore.setState({ vcsWorkspaceChoices: [{ executionHostId: 'local', directory: '/work/game', vcsType: 'git' }] }))

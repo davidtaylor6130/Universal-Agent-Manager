@@ -67,15 +67,21 @@ function VcsFollowDialog({ conflict, executionHostId, onClose }: { conflict: Vcs
   </Dialog>
 }
 
-/** The warning for a folder both systems claim, or, once one is chosen and `showChosen` is set, that choice with a way to change it. */
-export function VcsFollowChoice({ conflict, executionHostId = 'local', showChosen = false }: { conflict?: VcsConflict; executionHostId?: string; showChosen?: boolean }) {
+/**
+ * The warning for a folder both systems claim; nothing once one is chosen. `inPanel` is the commit panel's version: a short
+ * prompt, since the chat beside it carries the warning, then the chosen system with a way to change it.
+ */
+export function VcsFollowChoice({ conflict, executionHostId = 'local', inPanel = false }: { conflict?: VcsConflict; executionHostId?: string; inPanel?: boolean }) {
   const [open, setOpen] = useState(false)
   if (!conflict) return null
   return <>
-    {!conflict.follow ? <Notice tone="warning" title="Git or SVN?" dismissible={false}
+    {!conflict.follow ? inPanel ? <div className="px-3 py-6 text-center text-xs" style={{ color: 'var(--text-3)' }}>
+      <p className="mb-3">Choose Git or SVN to see changes and commit.</p>
+      <Button size="sm" variant="secondary" aria-haspopup="dialog" onClick={() => setOpen(true)}>Choose</Button>
+    </div> : <Notice tone="warning" title="Git or SVN?" dismissible={false}
       actions={<Button size="sm" variant="secondary" aria-haspopup="dialog" onClick={() => setOpen(true)}>Choose</Button>}>
       This workspace has both Git ({conflict.gitPath}) and SVN ({conflict.svnPath}) files, and UAM does not know which to follow.
-    </Notice> : showChosen && <p className="mb-2 flex items-center gap-2 text-xs" style={{ color: 'var(--text-3)' }}>
+    </Notice> : inPanel && <p className="mb-2 flex items-center gap-2 text-xs" style={{ color: 'var(--text-3)' }}>
       <span className="min-w-0 flex-1">Follows {VCS_FOLLOW_LABELS[conflict.follow]}. This folder also has {conflict.follow === 'git' ? 'SVN' : 'Git'} files.</span>
       <Button asLink aria-haspopup="dialog" onClick={() => setOpen(true)}>Change</Button>
     </p>}
