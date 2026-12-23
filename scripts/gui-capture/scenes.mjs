@@ -187,19 +187,23 @@ add('settings', 'shell-empty', 'Settings, Shell actions, none', { state: (s) => 
 add('settings', 'hosts-empty', 'Settings, Remote hosts, none', { state: (s) => { quiet(s); s.settings.executionHosts.splice(1) ; s.chats = s.chats.filter((c) => c.executionHostId === 'local'); s.folders = s.folders.filter((f) => f.executionHostId === 'local'); s.settings.executionRouting.hosts = [] }, act: settings('Remote hosts') })
 // ---- Unused worktrees and the one cleanup age
 const DATA = '/Users/sam/Library/Application Support/UAM/worktrees'
-const asked = (id, more) => ({ id, state: `${id}-state`, folder: `${DATA}/shop/${id}`, source: '/Users/sam/code/corner-shop', branch: `uam/${id}`, chatId: '', changed: [], changedCount: 0, ignored: [], ignoredCount: 0, commits: 0, snapshot: false, savedCopy: false, told: true, ...more })
+const asked = (id, more) => ({ id, state: `${id}-state`, folder: `${DATA}/shop/${id}`, source: '/Users/sam/code/corner-shop', branch: `uam/${id}`, chatId: '', changed: [], changedCount: 0, ignored: [], ignoredCount: 0, commits: 0, snapshot: false, shared: false, submodules: false, savedCopy: false, told: true, ...more })
 const unused = [
   asked('basket-discount', { chatId: CHAT.done, changed: ['src/basket/discount.ts', 'src/basket/total.ts', 'tests/discount.test.ts'], changedCount: 3, commits: 2 }),
-  asked('gift-cards', { changed: ['src/gift/card.ts'], changedCount: 1, ignored: ['.env', 'certs/local.pem'], ignoredCount: 2 }),
+  asked('gift-cards', { changed: ['src/gift/card.ts'], changedCount: 1, ignored: ['.env', 'certs/ (2 files)'], ignoredCount: 2 }),
   asked('ledger-notes', { source: '/Users/sam/notes', snapshot: true, commits: 1 }),
 ]
 const withUnused = (more = {}) => (s) => { s.settings.worktreeCleanup = { questions: unused.map((q) => ({ ...q, ...more })), saved: [] } }
 const toUnused = (then) => settings('Chat data', async (p) => { await p.getByText('Automatic cleanup', { exact: true }).first().scrollIntoViewIfNeeded(); await p.getByText('ledger-notes', { exact: true }).first().scrollIntoViewIfNeeded().catch(() => {}); await p.waitForTimeout(200); await then?.(p) })
 add('cleanup', 'storage', 'Settings, Storage cleanup', { act: settings('Storage') })
 add('cleanup', 'age', 'Settings, Chat data, automatic cleanup', { act: settings('Chat data', async (p) => { await p.getByLabel('Weeks unused before cleanup').first().scrollIntoViewIfNeeded().catch(() => {}); await p.waitForTimeout(200) }) })
+add('cleanup', 'leave', 'Leaving with unsaved cleanup settings', { act: settings('Chat data', async (p) => { await p.getByLabel('Remove unused worktrees and setup copies').first().dispatchEvent('click'); await p.waitForTimeout(200); await p.getByText('Storage', { exact: true }).first().click(); await p.waitForTimeout(400) }) })
 add('cleanup', 'questions', 'Unused worktrees that hold work', { state: withUnused(), act: toUnused() })
 add('cleanup', 'remove', 'Remove worktree question, ignored files named', { state: withUnused(), act: toUnused((p) => click(p, 'Remove gift-cards')) })
 add('cleanup', 'remove-chat', 'Remove worktree question for a chat', { state: withUnused(), act: toUnused((p) => click(p, /^Remove (?!gift|ledger).*/)) })
+add('cleanup', 'shared', 'Unused worktrees that cannot be removed here', { state: (s) => { s.settings.worktreeCleanup = { questions: [{ ...unused[0], shared: true }, asked('with-submodules', { changed: ['notes.txt'], changedCount: 1, submodules: true })], saved: [] } }, act: settings('Chat data', async (p) => { await p.getByText('It holds submodules', { exact: false }).first().scrollIntoViewIfNeeded().catch(() => {}); await p.waitForTimeout(200) }) })
+add('cleanup', 'remove-snapshot', 'Remove worktree question, commits in the kept copy', { state: withUnused(), act: toUnused((p) => click(p, 'Remove ledger-notes')) })
+add('cleanup', 'remove-saved', 'Remove saved files question', { state: (s) => { s.settings.worktreeCleanup = { questions: [asked('old-prices', { savedCopy: true, changed: ['src/prices.ts', 'tests/prices.test.ts'], changedCount: 2, commits: 1 })], saved: [] } }, act: settings('Chat data', async (p) => { await p.getByText('old-prices', { exact: true }).first().scrollIntoViewIfNeeded(); await click(p, 'Remove old-prices') }) })
 add('cleanup', 'save', 'Keep only the changed files question', { state: withUnused(), act: toUnused((p) => click(p, /^Keep only the changed files of/)) })
 add('cleanup', 'notice', 'Unused worktrees announced once', { state: withUnused({ told: false }), keepAlerts: true, updatesOff: true })
 add('cleanup', 'notice-panel', 'Unused worktrees in the bell panel', { state: withUnused({ told: false }), updatesOff: true, act: async (p) => { await p.locator('[data-notification-bell]').first().click(); await p.waitForTimeout(400); await p.locator('.uam-np-row').filter({ hasText: 'unused worktrees' }).first().click({ position: { x: 60, y: 12 } }).catch(() => {}); await p.waitForTimeout(300) } })
