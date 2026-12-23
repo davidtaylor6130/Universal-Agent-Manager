@@ -244,6 +244,12 @@ describe('MarkdownContent skill tokens', () => {
     host.remove()
   })
 
+  it('continues the written step numbers when sub-bullets or a code block split a numbered list', () => {
+    const host = renderMarkdown('1. First\n   - detail\n2. Second\n\n```sh\nmake\n```\n\n3. Third\n4. Fourth')
+    expect(Array.from(host.querySelectorAll('ol')).map((list) => [list.start, list.children.length])).toEqual([[1, 1], [2, 1], [3, 2]])
+    host.remove()
+  })
+
   it('keeps private-use characters the message itself contains, in prose, inline code and fenced code and its copy', async () => {
     const code = 'icon \uE000 x\uE001 /code \uE001\uE000'
     const sent = renderSent(`Run /deploy with \uE000glyph\uE001 and \uE001 alone, **bold \uE000**, \`tick \uE001\`\n\n\`\`\`txt\n${code}\n\`\`\``)

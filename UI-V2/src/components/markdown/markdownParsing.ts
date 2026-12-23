@@ -51,7 +51,8 @@ export function splitTableRow(line: string): string[] {
 
   for (const char of trimmed) {
     if (escaped) {
-      cell += char
+      // Only `\|` is an escape in a table cell; any other backslash belongs to the text, such as a Windows path.
+      cell += char === '|' ? char : `\\${char}`
       escaped = false
       continue
     }
