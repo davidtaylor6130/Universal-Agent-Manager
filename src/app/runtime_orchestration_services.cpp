@@ -4798,6 +4798,14 @@ bool ChatHistorySyncService::FilterStartupImportCandidates(const uam::AppState& 
 
 namespace
 {
+	/// What the user is told about a sub-chat an import left out. A title can be its first prompt, so the log names it by ID.
+	std::string SubchatImportError(const ChatSession& chat, const std::string& reason)
+	{
+		uam::diagnostics::Write("[history import] Sub-chat " + uam::strings::NonEmptyOrFallback(chat.native_session_id, chat.id) + " (" + chat.provider_id + ") was not imported: " + reason);
+		return "Sub-chat \"" + uam::strings::SafeLine(chat.title, 120, true) + "\" was not imported: " + reason;
+	}
+	constexpr const char* kMissingImportParent = "its parent chat was not imported. A later scan offers them together again.";
+
 	/// Reads a sub-chat for the staged import. A journal (Claude, Gemini, Copilot) is read through the same reader an
 	/// explicit open uses, locally or from the parent's SSH helper, which checks that it names this parent, agent and
 	/// workspace; a controller-local OpenCode child is exported so the staged save can check its own parent ID. Codex
@@ -4808,8 +4816,7 @@ namespace
 		ChatSession& chat = candidate.chat;
 		const auto fail = [&](const std::string& reason)
 		{
-			candidate.error = "Sub-chat \"" + uam::strings::SafeLine(chat.title, 120, true) + "\" was not imported: " + reason;
-			uam::diagnostics::Write("[history import] Sub-chat " + uam::strings::NonEmptyOrFallback(chat.native_session_id, chat.id) + " (" + chat.provider_id + ") was not imported: " + reason);
+			candidate.error = SubchatImportError(chat, reason);
 			return false;
 		};
 		if (!chat.imported_read_only)
@@ -4999,7 +5006,11 @@ ChatHistorySyncService::ImportResult ChatHistorySyncService::ImportDiscoveredPro
 			if (!candidate.expected_live && !candidate.chat.subagent_parent_chat_id.empty())
 			{
 				const ChatSession* parent = ChatDomainService().FindChatById(app, candidate.chat.subagent_parent_chat_id);
-				if (parent == nullptr || parent->created_at != candidate.chat.subagent_parent_created_at) continue;
+				if (parent == nullptr || parent->created_at != candidate.chat.subagent_parent_created_at)
+				{
+					if (policy == ImportPolicy::SelectedNewChatsOnly && !tombstones.keys.contains(chat_identity::NativeParentIdentityKeyForHistoryImport(candidate.chat))) result.Fail(SubchatImportError(candidate.chat, kMissingImportParent));
+					continue;
+				}
 			}
 			const ChatFolder* destination = ChatDomainService().FindFolderById(app, candidate.chat.folder_id);
 			if (destination == nullptr || (policy == ImportPolicy::SelectedNewChatsOnly
@@ -5091,8 +5102,23 @@ ChatHistorySyncService::ImportResult ChatHistorySyncService::ImportDiscoveredPro
 	if (!index.tombstones_available) { discovery.CancelPending(); result.Fail("Deletion records could not be read; import stopped."); return result; }
 	// Histories that may hold inline originals stage in worker-owned batches of their own, so the others never wait for
 	// those bounded workers. The next history picks the kind of batch; while the media workers are busy the others go
-	// ahead. Order is kept within each kind, so no sub-chat overtakes its parent: a media history's children are media too.
-	bool media_batch = !discovery.chats.empty() && MayStageDiscoveredNativeMedia(discovery.chats.back());
+	// ahead. A media sub-chat can have a text-only parent, so the kinds alone do not keep a parent first: a sub-chat
+	// whose parent is still queued is passed over until a later batch.
+	const auto queue_key = [](const ChatSession& chat, const std::string& native_id)
+	{
+		return chat.provider_id + '\n' + chat.execution_host_id + '\n' + native_id;
+	};
+	std::unordered_multiset<std::string> queued_histories;
+	for (const ChatSession& queued : discovery.chats)
+		if (!uam::strings::IsBlank(queued.native_session_id)) queued_histories.insert(queue_key(queued, queued.native_session_id));
+	const auto waits_for_parent = [&](const ChatSession& chat)
+	{
+		return !uam::strings::IsBlank(chat.native_parent_session_id) && queued_histories.contains(queue_key(chat, chat.native_parent_session_id));
+	};
+	const auto next = std::ranges::find_if_not(discovery.chats.rbegin(), discovery.chats.rend(), waits_for_parent);
+	// Histories that only name each other as parents have no first one; none of them may hold up the import.
+	if (next == discovery.chats.rend()) queued_histories.clear();
+	bool media_batch = !discovery.chats.empty() && MayStageDiscoveredNativeMedia(next == discovery.chats.rend() ? discovery.chats.back() : *next);
 	std::shared_ptr<PreparedHistoryBatch> candidates;
 	if (media_batch)
 	{
@@ -5111,7 +5137,7 @@ ChatHistorySyncService::ImportResult ChatHistorySyncService::ImportDiscoveredPro
 	const auto next_chat = [&]() -> std::optional<std::size_t>
 	{
 		for (std::size_t index = discovery.chats.size(); index-- > 0;)
-			if (MayStageDiscoveredNativeMedia(discovery.chats[index]) == media_batch) return index;
+			if (MayStageDiscoveredNativeMedia(discovery.chats[index]) == media_batch && !waits_for_parent(discovery.chats[index])) return index;
 		return std::nullopt;
 	};
 	candidates->expected_data_root = app.data_root;
@@ -5168,6 +5194,7 @@ ChatHistorySyncService::ImportResult ChatHistorySyncService::ImportDiscoveredPro
 		{
 			chat = std::move(discovery.chats[*picked]);
 			discovery.chats.erase(discovery.chats.begin() + static_cast<std::ptrdiff_t>(*picked));
+			if (const auto queued = queued_histories.find(queue_key(chat, chat.native_session_id)); queued != queued_histories.end()) queued_histories.erase(queued);
 			const auto source = discovery.open_code_exports.find(chat_identity::NativeIdentityKeyForHistoryImport(chat));
 			if (source != discovery.open_code_exports.end())
 			{
@@ -5241,7 +5268,12 @@ ChatHistorySyncService::ImportResult ChatHistorySyncService::ImportDiscoveredPro
 			const ChatSession* parent = parent_id == index.existing_id_by_native_key.end() ? nullptr : ChatDomainService().FindChatById(app, parent_id->second);
 			const auto admitted = parent_id == index.existing_id_by_native_key.end() ? admitted_parents.end() : admitted_parents.find(parent_id->second);
 			if (parent == nullptr && admitted != admitted_parents.end()) parent = &admitted->second;
-			if (parent == nullptr || !ChatRepository::ApplyImportedNativeChildLineage(*parent, chat)) continue;
+			if (parent == nullptr)
+			{
+				if (policy == ImportPolicy::SelectedNewChatsOnly && !index.tombstoned_native_keys.contains(chat_identity::NativeParentIdentityKeyForHistoryImport(chat))) result.Fail(SubchatImportError(chat, kMissingImportParent));
+				continue;
+			}
+			if (!ChatRepository::ApplyImportedNativeChildLineage(*parent, chat)) continue;
 			chat.folder_id = parent->folder_id;
 		}
 		if (chat.folder_id.empty())

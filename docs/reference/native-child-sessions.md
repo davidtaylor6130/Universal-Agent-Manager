@@ -54,7 +54,7 @@ A parent-owned journal has no native session ID, so its reference ID is its impo
 
 The scan's imported count (`StartupNativeImportSnapshot::imported_count`) counts the histories the user selected. Sub-chats published behind them, or by a manual-scan backfill, are counted separately in `ImportResult::imported_subchat_count` and left out of it, so selecting one history reports one import however many sub-chats follow it.
 
-A parent that fails staging publishes nothing, and its queued children are dropped with it: none is saved under a missing parent or as an ordinary chat, and none is marked deleted, so a later scan imports the family once the parent can be read.
+A parent that fails staging publishes nothing, and its queued children are dropped with it: none is saved under a missing parent or as an ordinary chat, and none is marked deleted, so a later scan imports the family once the parent can be read. Media histories and ordinary ones stage in separate batches, so a child is passed over while its parent is still queued, and a child whose parent is neither saved nor queued is reported.
 
 ## Known limits
 
