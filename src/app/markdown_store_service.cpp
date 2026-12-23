@@ -111,7 +111,8 @@ namespace
 		while (std::getline(header_lines, line))
 		{
 			const std::size_t colon = line.find(':');
-			if (colon == std::string::npos)
+			// An indented key belongs to the value above it, so it never stands in for the skill's own field.
+			if (colon == std::string::npos || line.front() == ' ' || line.front() == '\t')
 			{
 				continue;
 			}
@@ -183,7 +184,8 @@ namespace
 		return uam::strings::AsciiSlug(title, kCommandMaxChars - 10, "skill") + "-" + suffix.str();
 	}
 
-	bool ParseEntryFile(const fs::path& path, MarkdownStoreService::Entry& out_entry)
+	/// <summary>Reads one skill as valid UTF-8. original_bytes keeps the file's own bytes, only for writing them back unchanged.</summary>
+	bool ParseEntryFile(const fs::path& path, MarkdownStoreService::Entry& out_entry, bool original_bytes = false)
 	{
 		out_entry = MarkdownStoreService::Entry{};
 
@@ -192,6 +194,7 @@ namespace
 		{
 			return false;
 		}
+		if (!original_bytes) text = uam::strings::ReplaceInvalidUtf8(std::move(text));
 
 		const MarkdownDocumentParts parts = ParseMarkdownDocumentParts(text);
 
@@ -310,7 +313,8 @@ namespace
 				}
 				continue;
 			}
-			if (uam::paths::IsRegularFileWithExtensionNoThrow(*it, ".uam")) visit(*it);
+			// A name with no UTF-8 form cannot be listed or opened again, so only that file is left out.
+			if (uam::paths::ValidUtf8PathString(it->path()) && uam::paths::IsRegularFileWithExtensionNoThrow(*it, ".uam")) visit(*it);
 		}
 		return !ec;
 	}
@@ -337,6 +341,24 @@ namespace
 		if (!summary.empty()) uam::diagnostics::Write(summary);
 	}
 
+	/// <summary>Held while a skill's file is chosen and written, so an import running in the background and an edit never pick or overwrite the same file.</summary>
+	std::mutex& LibraryWriteMutex()
+	{
+		static std::mutex mutex;
+		return mutex;
+	}
+
+	std::string UniqueCommandName(std::string_view title, const std::set<std::string>& used)
+	{
+		const std::string base = uam::strings::AsciiSlug(title, kCommandMaxChars, "skill");
+		std::string candidate = base;
+		for (int suffix = 2; used.contains(candidate); ++suffix)
+		{
+			candidate = uam::strings::AsciiSlug(base, kCommandMaxChars - 8, "skill") + "-" + std::to_string(suffix);
+		}
+		return candidate;
+	}
+
 	std::string UniqueCommandName(const fs::path& root, std::string_view title, const fs::path& ignored_path = {})
 	{
 		std::set<std::string> used;
@@ -349,14 +371,7 @@ namespace
 				used.insert(entry.command_name.empty() ? uam::strings::AsciiSlug(entry.title, kCommandMaxChars, "skill") : entry.command_name);
 			}
 		});
-
-		const std::string base = uam::strings::AsciiSlug(title, kCommandMaxChars, "skill");
-		std::string candidate = base;
-		for (int suffix = 2; used.contains(candidate); ++suffix)
-		{
-			candidate = uam::strings::AsciiSlug(base, kCommandMaxChars - 8, "skill") + "-" + std::to_string(suffix);
-		}
-		return candidate;
+		return UniqueCommandName(title, used);
 	}
 
 	bool IsSupportedImportFile(const fs::path& path)
@@ -396,12 +411,24 @@ namespace
 			SetError(error_out, "Could not read import source.");
 			return std::nullopt;
 		}
+		// Importing would save replacement marks in place of the original characters, so the person converts the file first.
+		if (!uam::strings::IsValidUtf8(text))
+		{
+			SetError(error_out, "This file is not saved as UTF-8 text. Save it as UTF-8, then import it again.");
+			return std::nullopt;
+		}
 		const MarkdownDocumentParts parts = ParseMarkdownDocumentParts(text);
 		MarkdownStoreService::Draft draft;
 		draft.title = uam::strings::SafeLine(HeaderValue(parts.headers, "title"), kTitleMaxChars, true);
 		if (draft.title.empty()) draft.title = FirstHeadingTitle(parts.body);
+		if (draft.title.empty()) draft.title = uam::strings::SafeLine(HeaderValue(parts.headers, "name"), kTitleMaxChars, true);
 		if (draft.title.empty())
-			draft.title = uam::paths::Utf8PathString(path.stem());
+		{
+			// Every provider skill is a SKILL.md inside its own folder, so the folder is what tells them apart.
+			const fs::path folder = path.parent_path().filename();
+			const bool provider_skill = uam::strings::EqualsIgnoreCase(uam::paths::Utf8PathString(path.filename()), "skill.md");
+			draft.title = uam::paths::Utf8PathString(provider_skill && !folder.empty() ? folder : path.stem());
+		}
 		draft.maker = uam::strings::SafeLine(HeaderValue(parts.headers, "maker"), kMakerMaxChars, true);
 		draft.review = uam::strings::SafeLine(HeaderValue(parts.headers, "review"), kReviewMaxChars, true);
 		draft.body = uam::strings::Trim(parts.body);
@@ -419,12 +446,15 @@ namespace
 		if (uam::paths::IsRegularFileNoThrow(source)) return {source};
 		std::vector<fs::path> files;
 		if (!uam::paths::IsDirectoryNoThrow(source)) return files;
-		const bool skills_directory = uam::strings::TrimAndLowerAscii(source.filename().string()) == "skills";
+		const bool skills_directory = uam::strings::EqualsIgnoreCase(uam::paths::ValidUtf8PathString(source.filename()).value_or(""), "skills");
 		std::error_code ec;
 		for (fs::recursive_directory_iterator it(source, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec))
 		{
-			if (it->is_regular_file(ec) && !it->is_symlink(ec) && (!skills_directory || uam::strings::TrimAndLowerAscii(it->path().filename().string()) == "skill.md"))
+			if (it->is_regular_file(ec) && !it->is_symlink(ec))
 			{
+				// A path with no UTF-8 form cannot be shown or requested, so only that file is left out.
+				if (!uam::paths::ValidUtf8PathString(it->path())) continue;
+				if (skills_directory && !uam::strings::EqualsIgnoreCase(uam::paths::Utf8PathString(it->path().filename()), "skill.md")) continue;
 				files.push_back(it->path());
 			}
 		}
@@ -637,6 +667,7 @@ bool MarkdownStoreService::CreateEntry(const fs::path& root, const Draft& input,
 		return false;
 	}
 
+	const std::lock_guard<std::mutex> lock(LibraryWriteMutex());
 	const fs::path target = ResolveCreateTarget(root, draft.title);
 	PersistedMetadata metadata;
 	metadata.command_name = UniqueCommandName(root, draft.title);
@@ -669,10 +700,18 @@ bool MarkdownStoreService::UpdateEntry(const fs::path& root, std::string_view fi
 
 	Draft draft;
 	if (!SanitizeDraft(input, draft, error_out)) return false;
+	const std::lock_guard<std::mutex> lock(LibraryWriteMutex());
 	Entry existing;
 	if (!ParseEntryFile(target, existing))
 	{
 		SetError(error_out, "Markdown Store entry could not be loaded.");
+		return false;
+	}
+	std::string stored;
+	if (uam::io::TryReadTextFile(target, stored) && !uam::strings::IsValidUtf8(stored) &&
+	    (draft.title + draft.maker + draft.review + draft.group + draft.body).find(uam::strings::kUtf8Replacement) != std::string::npos)
+	{
+		SetError(error_out, "This skill's file is not saved as UTF-8 text, so some characters are shown as \xEF\xBF\xBD. Replace those marks before you save, or save the file as UTF-8 in a text editor.");
 		return false;
 	}
 	PersistedMetadata metadata{existing.date_created, existing.favorite, existing.source_provider, existing.source_path,
@@ -700,13 +739,15 @@ bool MarkdownStoreService::SetFavorite(const fs::path& root, std::string_view fi
 	if (updated_entry != nullptr) *updated_entry = Entry{};
 	fs::path target;
 	if (!ValidateStoreFilePath(root, file_path, &target, error_out)) return false;
+	const std::lock_guard<std::mutex> lock(LibraryWriteMutex());
 	Entry existing;
-	if (!ParseEntryFile(target, existing))
+	if (!ParseEntryFile(target, existing, true))
 	{
 		SetError(error_out, "Markdown Store entry could not be loaded.");
 		return false;
 	}
-	Draft draft{existing.title, existing.maker, existing.review, existing.body, existing.group};
+	// Trimmed like every other save: the stored body includes the blank lines that writing the file adds around it.
+	Draft draft{existing.title, existing.maker, existing.review, uam::strings::Trim(existing.body), existing.group};
 	PersistedMetadata metadata{existing.date_created, favorite, existing.source_provider, existing.source_path,
 	                           existing.command_name.empty() ? UniqueCommandName(root, existing.title, target) : existing.command_name};
 	if (!uam::io::WriteTextFile(target, BuildMarkdown(draft, metadata)))
@@ -770,7 +811,7 @@ std::vector<MarkdownStoreService::ImportCandidate> MarkdownStoreService::Preview
 	ClearError(error_out);
 	if (!IsConfiguredRoot(root, error_out)) return {};
 	std::string list_error;
-	const std::vector<Entry> entries = ListEntries(root, &list_error);
+	std::vector<Entry> entries = ListEntries(root, &list_error);
 	if (!list_error.empty())
 	{
 		SetError(error_out, list_error);
@@ -807,6 +848,13 @@ std::vector<MarkdownStoreService::ImportCandidate> MarkdownStoreService::Preview
 					candidate.review = draft->review;
 					candidate.preview = PreviewFromBody(draft->body);
 					candidate.collision_path = FindCollision(entries, provider, path, draft->title);
+					// A later file in the same import can share this name, and needs the same choice as one already in the library.
+					Entry pending;
+					pending.title = draft->title;
+					pending.source_provider = provider;
+					pending.source_path = uam::paths::Utf8PathString(candidate.source_path);
+					pending.file_path = candidate.source_path;
+					entries.push_back(std::move(pending));
 				}
 				else candidate.validation_error = validation_error;
 			}
@@ -827,6 +875,10 @@ std::vector<MarkdownStoreService::ImportResult> MarkdownStoreService::ImportEntr
 		SetError(error_out, list_error);
 		return {};
 	}
+
+	// Read once: checking the whole library again for every file made a large import take minutes.
+	std::set<std::string> command_names;
+	for (const Entry& entry : entries) command_names.insert(entry.command_name);
 
 	std::vector<ImportResult> results;
 	for (const ImportRequest& request : requests)
@@ -859,11 +911,12 @@ std::vector<MarkdownStoreService::ImportResult> MarkdownStoreService::ImportEntr
 			results.push_back(std::move(result));
 			continue;
 		}
+		const std::lock_guard<std::mutex> lock(LibraryWriteMutex());
 		const fs::path target = !collision.empty() && request.conflict_action == ImportConflictAction::Replace ? collision : ResolveCreateTarget(root, draft->title);
 		Entry existing;
 		if (target == collision) (void)ParseEntryFile(target, existing);
 		PersistedMetadata metadata{existing.date_created, existing.favorite, provider, uam::paths::Utf8PathString(result.source_path),
-		                           existing.command_name.empty() ? UniqueCommandName(root, draft->title, target) : existing.command_name};
+		                           existing.command_name.empty() ? UniqueCommandName(draft->title, command_names) : existing.command_name};
 		if (!uam::io::WriteTextFile(target, BuildMarkdown(*draft, metadata)))
 		{
 			result.status = "error";
@@ -875,7 +928,8 @@ std::vector<MarkdownStoreService::ImportResult> MarkdownStoreService::ImportEntr
 		result.entry.id = EntryIdForPath(root, target);
 		result.status = "imported";
 		result.message = target == collision ? "Replaced the matching managed entry." : "Imported as a new managed entry.";
-		entries.erase(std::remove_if(entries.begin(), entries.end(), [&target](const Entry& entry) { return uam::paths::NormalizeExistingPath(entry.file_path) == uam::paths::NormalizeExistingPath(target); }), entries.end());
+		if (target == collision) std::erase_if(entries, [&target](const Entry& entry) { return entry.file_path == target; });
+		command_names.insert(result.entry.command_name);
 		entries.push_back(result.entry);
 		results.push_back(std::move(result));
 	}

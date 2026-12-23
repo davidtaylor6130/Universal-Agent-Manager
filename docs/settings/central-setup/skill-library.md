@@ -4,4 +4,8 @@ The library lets users search and group installed skills, pin favourites, inspec
 
 A subfolder of the library that UAM cannot open is skipped rather than emptying the whole library, and the remaining skills still list. A library folder that cannot be opened or entered itself still fails. The library view does not yet say that folders were skipped ([known gap](../../documentation-review.md#known-gaps-retained)).
 
+An imported skill is named from its title, then its first heading, then the skill name in its file details. A `SKILL.md` with none of these takes the name of its folder. When two files in one import share a name, the review offers the same choice as for a skill already in the library, and every result names the skill it is about. The library is read once for the whole import and the work runs in the background, so a large import does not freeze the window. Pinning or unpinning a favourite never changes the skill's text.
+
+A skill file that is not saved as UTF-8 text affects only itself: characters UAM cannot read show as �, the skill can still be opened and used, and pinning it keeps its original characters. An edit that still contains those marks is refused, so they never replace the original characters. Importing such a file is refused with that reason while the other selected files import. A file whose name is not valid text is left out of the list.
+
 [Skill definition](skills.md) · [Delivery](../../providers/skills.md) · [Composer attachments](../../chat/composer/attachments.md).

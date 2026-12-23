@@ -383,8 +383,9 @@ export const MarkdownStoreModal = forwardRef<MarkdownStoreHandle, { embedded?: b
       })))
       if (results.length) {
         for (const result of results) {
-          if (result.status === 'error') reportAppFailure(`Could not import ${result.sourcePath.split(/[\\/]/).pop()}.`, result.message)
-          else reportAppNotice(result.message, result.status === 'imported' ? 'success' : 'info')
+          const name = selectedCandidates.find((candidate) => candidate.sourcePath === result.sourcePath)?.title || result.sourcePath.split(/[\\/]/).pop()
+          if (result.status === 'error') reportAppFailure(`Could not import ${name}.`, result.message)
+          else reportAppNotice(`${name}: ${result.message}`, result.status === 'imported' ? 'success' : 'info')
         }
         // Successful items leave the review; failed or missing results stay available for retry.
         const completed = new Set(results.filter((result) => result.status !== 'error').map((result) => result.sourcePath))

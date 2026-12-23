@@ -380,7 +380,8 @@ describe('MarkdownStoreModal', () => {
       await Promise.resolve()
     })
     expect(host.querySelector('[role="group"][aria-label="Import skills"]')).toBeNull()
-    expect(reportAppNotice).toHaveBeenCalledWith('Already exists', 'info')
+    expect(reportAppNotice).toHaveBeenCalledWith('Skill 0: Already exists', 'info')
+    expect(reportAppNotice).toHaveBeenCalledWith('Skill 39: Already exists', 'info')
   })
 
   it('keeps the most recently requested import preview', async () => {
@@ -684,7 +685,7 @@ describe('MarkdownStoreModal', () => {
     await openProviderImports()
     await act(async () => { button('Import selected').click(); await Promise.resolve() })
     expect(host.querySelector('[role="group"][aria-label="Import skills"]')).toBeTruthy()
-    expect(reportAppFailure).toHaveBeenCalledWith('Could not import two.md.', 'Permission denied')
+    expect(reportAppFailure).toHaveBeenCalledWith('Could not import two.', 'Permission denied')
     expect(host.querySelectorAll('[data-import-candidates] input').length).toBe(1)
     await act(async () => { button('Import selected').click(); await Promise.resolve() })
     expect(importEntries).toHaveBeenLastCalledWith([{ sourceProvider: 'codex', sourcePath: '/tmp/two.md', conflictAction: 'skip' }])
