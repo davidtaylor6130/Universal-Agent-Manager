@@ -701,10 +701,30 @@ namespace
 			}));
 		}
 
-		void WriteClaude(const std::string& agent) const
+		/// Waits for a scan, or the import that follows it, to settle.
+		void Settle(uam::StartupNativeImportService& service)
 		{
-			std::string encoded = workspace;
-			for (char& value : encoded) if (!uam::strings::IsAsciiAlnum(static_cast<unsigned char>(value))) value = '-';
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+			while (service.Snapshot().phase == "scanning" || service.ImportPending())
+			{
+				UAM_ASSERT(std::chrono::steady_clock::now() < deadline);
+				service.Poll(app);
+				std::this_thread::sleep_for(std::chrono::milliseconds(2));
+			}
+		}
+
+		/// A service whose local scan finds nothing and whose SSH scans run as the app runs them.
+		static uam::StartupNativeImportService::Scanner NoLocalHistory()
+		{
+			return [](const uam::StartupNativeImportScanRequest&, std::stop_token) { return ChatHistorySyncService::LocalHistoryDiscovery{}; };
+		}
+
+		/// `project` is the folder name Claude Code chose; empty derives it for a workspace path that is all ASCII.
+		void WriteClaude(const std::string& agent, const std::string& project_name = {}) const
+		{
+			std::string encoded = project_name.empty() ? workspace : project_name;
+			if (project_name.empty())
+				for (char& value : encoded) if (!uam::strings::IsAsciiAlnum(static_cast<unsigned char>(value))) value = '-';
 			const fs::path project = temp.root / "claude" / "projects" / encoded;
 			const auto row = [&](const char* type, const char* uuid, const char* previous, nlohmann::json content, const std::string& sidechain_agent = {})
 			{
@@ -857,6 +877,36 @@ UAM_TEST(RemoteGeminiChildWithInlineImageImported)
 	UAM_ASSERT(attachments.front().native_inline_payload == nullptr && !attachments.front().native_asset_key.empty());
 }
 #endif
+
+UAM_TEST(ClaudeHistoryIsFoundForAWorkspaceWithANonAsciiPathLocallyAndOverSsh)
+{
+#if UAM_ENABLE_RUNTIME_CLAUDE_CLI
+	RemoteJournalFixture fixture;
+	// Claude Code writes one dash for each UTF-16 unit outside A-Z, a-z and 0-9: one each for the accented and Chinese
+	// letters, two for the emoji.
+	std::string project = uam::paths::Utf8PathString(fixture.temp.root);
+	for (char& value : project) if (!uam::strings::IsAsciiAlnum(static_cast<unsigned char>(value))) value = '-';
+	project += "-Zo---------app";
+	fixture.workspace = uam::paths::Utf8PathString(fixture.temp.root / uam::paths::PathFromUtf8("Zo\xC3\xAB-\xE9\xA1\xB9\xE7\x9B\xAE-\xF0\x9F\x98\x80--app"));
+	fs::create_directories(uam::paths::PathFromUtf8(fixture.workspace));
+	fixture.app.folders.front().directory = fixture.workspace;
+	const std::string agent = "a1b2c3d4e5f60718";
+	fixture.WriteClaude(agent, project);
+	auto discovery = fixture.Discover();
+	UAM_ASSERT(discovery.result.success);
+	UAM_ASSERT_EQ(discovery.chats.size(), std::size_t{2});
+	const auto result = fixture.Import(discovery);
+	UAM_ASSERT(result.success);
+	UAM_ASSERT_EQ(result.imported_count, 2);
+	fixture.AssertImportedUnder(uam::native_agents::BuildHistoryId("claude-cli", kRemoteJournalParent, agent, fixture.Host().id), "Child answer");
+	// The same history found on this computer belongs to the same workspace.
+	ChatFolder local;
+	local.id = "local"; local.directory = fixture.workspace; local.execution_host_id = "local";
+	const auto found = ChatHistorySyncService().DiscoverProviderChatsForFolder(local, nullptr, {}, 0, false, {}, {}, "claude-cli");
+	UAM_ASSERT(found.result.success);
+	UAM_ASSERT(std::ranges::find(found.chats, kRemoteJournalParent, &ChatSession::native_session_id) != found.chats.end());
+#endif
+}
 
 UAM_TEST(RemoteNestedOpenCodeChildImported)
 {

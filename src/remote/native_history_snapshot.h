@@ -78,6 +78,24 @@ namespace uam::remote::native_history
 		const auto field = value.find(key);
 		return field != value.end() && field->is_string() ? field->get<std::string>() : std::string{};
 	}
+	// Claude Code files a session under its workspace path with every character but ASCII letters and digits replaced by
+	// a dash. It counts UTF-16 code units, so an accented letter is one dash and an emoji is two, whatever their UTF-8 size.
+	inline std::string ClaudeProjectName(std::string_view workspace)
+	{
+		std::string name;
+		for (std::size_t index = 0; index < workspace.size();)
+		{
+			const unsigned char lead = static_cast<unsigned char>(workspace[index++]);
+			if (strings::IsAsciiAlnum(lead)) { name.push_back(static_cast<char>(lead)); continue; }
+			name.push_back('-');
+			std::size_t trailing = lead >= 0xF0 && lead < 0xF8 ? 3 : lead >= 0xE0 && lead < 0xF0 ? 2 : lead >= 0xC2 && lead < 0xE0 ? 1 : 0;
+			if (trailing == 3) name.push_back('-');
+			for (; trailing > 0 && index < workspace.size() && (static_cast<unsigned char>(workspace[index]) & 0xC0) == 0x80; --trailing) ++index;
+		}
+		return name;
+	}
+	// Claude records its current folder on every row and keeps the session where it began, even after a later cd.
+	// The first conversation row naming a folder therefore proves the workspace; every row must still name this session.
 	inline bool ClaudeIdentity(const std::string& text, const std::string& id, const std::string& workspace, std::string& recorded)
 	{
 		std::istringstream input(text);
@@ -94,7 +112,7 @@ namespace uam::remote::native_history
 			if (type != "user" && type != "assistant") continue;
 			conversation = true;
 			const std::string cwd = String(row, "cwd");
-			if (!cwd.empty())
+			if (!cwd.empty() && recorded.empty())
 			{
 				if (!SameWorkspace(cwd, workspace)) return false;
 				recorded = cwd;
@@ -121,6 +139,7 @@ namespace uam::remote::native_history
 		}
 		return false;
 	}
+	// As ClaudeIdentity: a sub-agent that starts in the parent's workspace stays its child after a later cd.
 	inline bool ClaudeChildIdentity(const std::string& text, const std::string& parent, const std::string& agent, const std::string& workspace)
 	{
 		std::istringstream input(text);
@@ -138,7 +157,7 @@ namespace uam::remote::native_history
 			    !row.contains("isSidechain") || !row["isSidechain"].is_boolean() || !row["isSidechain"].get<bool>()) return false;
 			conversation = true;
 			const std::string cwd = String(row, "cwd");
-			if (!cwd.empty()) { if (!SameWorkspace(cwd, workspace)) return false; owned_workspace = true; }
+			if (!cwd.empty() && !owned_workspace) { if (!SameWorkspace(cwd, workspace)) return false; owned_workspace = true; }
 		}
 		return conversation && owned_workspace;
 	}
@@ -395,11 +414,7 @@ namespace uam::remote::native_history
 		if (provider == uam::provider_ids::kClaudeCli)
 		{
 			if (!home || !home->is_absolute()) return false;
-			// Claude Code files a session under its workspace path with every non-alphanumeric character replaced.
-			std::string encoded = workspace;
-			for (char& character : encoded)
-				if (!strings::IsAsciiAlnum(static_cast<unsigned char>(character))) character = '-';
-			const auto directory = env::GetTrimmedPath("CLAUDE_CONFIG_DIR").value_or(*home / ".claude") / "projects" / encoded;
+			const auto directory = env::GetTrimmedPath("CLAUDE_CONFIG_DIR").value_or(*home / ".claude") / "projects" / ClaudeProjectName(workspace);
 			std::error_code scan_error;
 			for (std::filesystem::directory_iterator file(directory, scan_error), end; !scan_error && file != end && !result.truncated; file.increment(scan_error))
 			{

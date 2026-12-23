@@ -4246,15 +4246,7 @@ ChatHistorySyncService::LocalHistoryDiscovery ChatHistorySyncService::DiscoverPr
 	{
 	const std::optional<fs::path> configured_claude = uam::env::GetTrimmedPath("CLAUDE_CONFIG_DIR");
 	const fs::path claude_root = !native_history_root.empty() ? native_history_root : configured_claude ? *configured_claude : uam::env::GetUserHomePath().value_or(fs::path{}) / ".claude";
-	const auto encode_project = [](const std::string& directory)
-	{
-		std::string encoded = directory;
-		for (char& character : encoded)
-			if (!((character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') || (character >= '0' && character <= '9'))) character = '-';
-		return encoded;
-	};
-	const std::string encoded = encode_project(folder.directory);
-	std::unordered_set<std::string> project_names{encoded};
+	std::unordered_set<std::string> project_names{uam::remote::native_history::ClaudeProjectName(folder.directory)};
 	if (!folder.directory.empty() && native_history_root.empty())
 	{
 		const fs::path location = uam::paths::NormalizeExistingPath(uam::ResolveImportedWorkspaceFolderDirectory(uam::paths::PathFromUtf8(folder.directory)));
@@ -4274,9 +4266,9 @@ ChatHistorySyncService::LocalHistoryDiscovery ChatHistorySyncService::DiscoverPr
 				const fs::path linked = relative == "." ? linked_root : linked_root / relative;
 				if (uam::ImportedWorkspaceMatchesFolder(linked, uam::paths::PathFromUtf8(folder.directory)))
 				{
-					project_names.insert(encode_project(uam::paths::Utf8PathString(linked.lexically_normal())));
+					project_names.insert(uam::remote::native_history::ClaudeProjectName(uam::paths::Utf8PathString(linked.lexically_normal())));
 					const fs::path alias = uam::paths::PathFromUtf8(folder.directory) / linked.lexically_relative(location);
-					project_names.insert(encode_project(uam::paths::Utf8PathString(alias.lexically_normal())));
+					project_names.insert(uam::remote::native_history::ClaudeProjectName(uam::paths::Utf8PathString(alias.lexically_normal())));
 				}
 			}
 		}
@@ -5927,11 +5919,7 @@ std::optional<ChatSession> ChatHistorySyncService::ParseRemoteNativeHistorySnaps
 #if UAM_ENABLE_RUNTIME_CLAUDE_CLI
 	    if (provider == uam::provider_ids::kClaudeCli)
 	{
-		std::string encoded = workspace;
-		for (char& character : encoded)
-			if (!uam::strings::IsAsciiAlnum(static_cast<unsigned char>(character)))
-				character = '-';
-		if (!uam::io::WriteTextFile(root / "projects" / encoded / (chat.native_session_id + ".jsonl"), text->get_ref<const std::string&>()))
+		if (!uam::io::WriteTextFile(root / "projects" / uam::remote::native_history::ClaudeProjectName(workspace) / (chat.native_session_id + ".jsonl"), text->get_ref<const std::string&>()))
 			return fail("Could not stage the isolated Claude native transcript.");
 		ChatFolder folder;
 		folder.directory = workspace;

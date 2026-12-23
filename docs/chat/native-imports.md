@@ -12,6 +12,17 @@ Discovery never blocks the app. Deciding which found sessions to offer (import f
 
 Remote startup scans run off the app thread, one worker per SSH host and at most four hosts at once, so an unresponsive host does not hold up the others. Each host's folders share one runner connection for the scan. If a host cannot be reached, UAM tries once more a few seconds later; if that also fails, the host's remaining workspaces stay pending and are retried automatically in the background (after one minute, then at doubling intervals up to 15 minutes) without leaving the review, and one notice names the host, the reason and the workspaces it will retry. A host that was already unavailable when the scan started is reported once. Remote OpenCode history checks the CLI version on that host and uses the matching list and export commands. Only the last non-empty line of the version output counts, so a wrapper's own version printed first is ignored; output without one clear version sends no history command. The checked version is reused for that host, command and folder for the rest of the app run, and checked again after a history command fails. A version UAM has not verified is refused with that reason, once per host. An untitled remote OpenCode session is valid and is named `Session <id>`.
 
+## Complete conversations
+
+An imported or refreshed chat holds the whole conversation the provider recorded, not only its latest part:
+
+- A Claude Code session that was compacted, once or many times, keeps every message from before each compaction, in order.
+- When Claude Code runs several tools at once, every tool call and every result is kept with its own call.
+- A Claude Code session belongs to the workspace it started in. Changing folder during the session neither hides it from an SSH scan nor refuses it or its sub-chats, locally or over SSH.
+- Claude Code histories are found for a workspace whose path has accented letters, non-Latin scripts or emoji, on this computer and over SSH.
+
+**Implementation: Needs verification.** Native tests cover each case with synthetic histories; histories from the live provider CLIs have not been checked.
+
 [Imports and exports](imports.md) · [Portable bundles](../settings/chat-data.md) · [Source of truth](../architecture/source-of-truth.md).
 
 ## Sub-chats
