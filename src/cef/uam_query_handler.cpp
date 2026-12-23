@@ -216,6 +216,8 @@ bool UamQueryHandler::StartCompanion(CefRefPtr<CefBrowser> browser)
 		{ callback->Failure(403, "Desktop transcript ownership is required."); return; }
 		if (request.value("action", std::string{}) == "getLegacyChatImports" || request.value("action", std::string{}) == "resolveLegacyChatImport")
 		{ callback->Failure(403, "Previous-version chat history is decided on the desktop."); return; }
+		if (request.value("action", std::string{}) == "getLeftoverShellActions" || request.value("action", std::string{}) == "resolveLeftoverShellAction")
+		{ callback->Failure(403, "Unfinished shell actions are answered on the desktop."); return; }
 		if (lifetime.expired()) { callback->Failure(503, "UAM is shutting down."); return; }
 		if (m_app.startup_state_loading) { callback->Failure(503, "UAM is still loading its chats; try again in a moment."); return; }
 		const std::string action = request.at("action").get<std::string>();
@@ -475,6 +477,8 @@ bool UamQueryHandler::DispatchAction(std::string_view action, CefRefPtr<CefBrows
 		{"setHostAdmission", &UamQueryHandler::HandleSetHostAdmission},
 		{"runHeldWorkAnyway", &UamQueryHandler::HandleRunHeldWorkAnyway},
 		{"applyShellActions", &UamQueryHandler::HandleApplyShellActions},
+		{"getLeftoverShellActions", &UamQueryHandler::HandleGetLeftoverShellActions},
+		{"resolveLeftoverShellAction", &UamQueryHandler::HandleResolveLeftoverShellAction},
 		{"dismissShellActionNotification", &UamQueryHandler::HandleDismissShellActionNotification},
 		{"managePullRequestWatch", &UamQueryHandler::HandleManagePullRequestWatch},
 		{"refreshCliProviderVersion", &UamQueryHandler::HandleRefreshCliProviderVersion},

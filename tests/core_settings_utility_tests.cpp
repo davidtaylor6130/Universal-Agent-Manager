@@ -1681,6 +1681,67 @@ UAM_TEST(ShellActionOpenWorkspaceRequestCreatesAndSelectsPersistedChat)
 	UAM_ASSERT(uam::paths::PathExistsNoThrow(AppPaths::UamChatFilePath(app.data_root, app.chats.front().id)));
 }
 
+UAM_TEST(LeftoverShellActionsWaitForAnAnswerAndRestartsQueueNothing)
+{
+	TempDir temp("uam-shell-leftover");
+	const fs::path workspace = temp.root / uam::paths::PathFromUtf8("Project é with spaces");
+	fs::create_directories(workspace);
+	uam::AppState app;
+	app.data_root = temp.root / "data";
+	const fs::path requests = app.data_root / "shell-action-requests";
+	ShellAction action;
+	action.id = "open-workspace";
+	action.label = "Open in UAM";
+	action.provider_id = provider_build_config::FirstEnabledProviderId();
+	action.open_workspace = true;
+	app.shell_actions.push_back(action);
+	const std::vector<std::string> launch{"uam", "--uam-shell-action", action.id, uam::paths::Utf8PathString(workspace), "--uam-supervised-gui", "--uam-supervisor-pid=4242"};
+	bool recognized = false;
+	std::string error;
+	UAM_ASSERT(ShellActionService::PendingRequestNames(app.data_root).empty());
+
+	// A crash or in-app restart keeps the original command line; only the first start carries the action out.
+	std::vector<std::string> restarted = launch;
+	restarted.push_back("--uam-restarted");
+	UAM_ASSERT(ShellActionService::QueueLaunchRequest(app.data_root, restarted, &recognized, &error));
+	UAM_ASSERT(!recognized);
+	UAM_ASSERT(ShellActionService::PendingRequestNames(app.data_root).empty());
+
+	// Two requests an earlier run left behind, one of them unreadable.
+	UAM_ASSERT(ShellActionService::QueueLaunchRequest(app.data_root, launch, &recognized, &error));
+	const std::vector<std::string> kept = ShellActionService::PendingRequestNames(app.data_root);
+	UAM_ASSERT_EQ(kept.size(), static_cast<std::size_t>(1));
+	UAM_ASSERT(uam::io::WriteTextFile(requests / "broken.json", "not json"));
+	ShellActionService::HoldLeftoverRequests(app, ShellActionService::PendingRequestNames(app.data_root));
+	UAM_ASSERT_EQ(app.leftover_shell_actions.size(), static_cast<std::size_t>(1));
+	UAM_ASSERT_EQ(app.leftover_shell_actions.front().action_id, action.id);
+	UAM_ASSERT_EQ(app.leftover_shell_actions.front().paths, std::vector<std::string>{uam::paths::Utf8PathString(workspace)});
+
+	UAM_ASSERT(ShellActionService::ProcessPendingRequests(app));
+	UAM_ASSERT(app.shell_action_notification.find("Ignored an invalid") != std::string::npos);
+	UAM_ASSERT(app.chats.empty());
+	UAM_ASSERT(!ShellActionService::ProcessPendingRequests(app));
+	UAM_ASSERT(fs::exists(requests / kept.front())); // Still there to ask about after another quit.
+
+	// This launch's own request, and any that arrive later, run as before.
+	UAM_ASSERT(ShellActionService::QueueLaunchRequest(app.data_root, launch, &recognized, &error));
+	UAM_ASSERT(ShellActionService::ProcessPendingRequests(app));
+	UAM_ASSERT_EQ(app.chats.size(), static_cast<std::size_t>(1));
+
+	UAM_ASSERT(ShellActionService::ResolveLeftoverRequest(app, kept.front(), true, &error));
+	UAM_ASSERT_EQ(app.chats.size(), static_cast<std::size_t>(2));
+	UAM_ASSERT(ShellActionService::PendingRequestNames(app.data_root).empty());
+	UAM_ASSERT(!ShellActionService::ResolveLeftoverRequest(app, kept.front(), true, &error));
+	UAM_ASSERT_EQ(app.chats.size(), static_cast<std::size_t>(2));
+
+	UAM_ASSERT(ShellActionService::QueueLaunchRequest(app.data_root, launch, &recognized, &error));
+	ShellActionService::HoldLeftoverRequests(app, ShellActionService::PendingRequestNames(app.data_root));
+	UAM_ASSERT(ShellActionService::ResolveLeftoverRequest(app, std::string(app.leftover_shell_actions.front().id), false, &error));
+	UAM_ASSERT(!ShellActionService::ProcessPendingRequests(app));
+	UAM_ASSERT_EQ(app.chats.size(), static_cast<std::size_t>(2));
+	UAM_ASSERT(ShellActionService::PendingRequestNames(app.data_root).empty());
+}
+
 UAM_TEST(ShellActionSkillRequestFromSupervisedLaunchOpensChatAndSendsSkill)
 {
 	TempDir temp("uam-shell-skill-launch");

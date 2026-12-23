@@ -140,6 +140,14 @@ namespace uam
 	struct PendingAgentInputPreparation;
 	struct PendingQueuedHistoryPreparation;
 	struct ClaudeQuotaHistoryTask;
+	/// <summary>A shell action request found at launch, waiting for the user to run or forget it.</summary>
+	struct LeftoverShellAction
+	{
+		std::string id; // The request's file name.
+		std::string action_id;
+		std::vector<std::string> paths;
+	};
+
 	struct CliTerminalState : public platform::CliTerminalPlatformFields
 	{
 		std::shared_ptr<OpenCodeTerminalActivityObserver> opencode_activity_observer;
@@ -1685,6 +1693,8 @@ namespace uam
 		/// The saved shell actions file existed but could not be read on the last load, so the next save sets it aside first.
 		bool shell_actions_unreadable = false;
 		std::string shell_action_notification;
+		/// Shell actions an earlier run of UAM did not finish. Their request files stay until the user answers for each one.
+		std::vector<LeftoverShellAction> leftover_shell_actions;
 		std::vector<ProviderProfile> provider_profiles;
 
 		std::vector<ChatSession> chats;
