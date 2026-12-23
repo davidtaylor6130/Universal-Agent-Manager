@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <random>
@@ -30,9 +31,11 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #if defined(__APPLE__)
+#include <sys/clonefile.h>
 #include <sys/stdio.h>
 #else
 #include <linux/fs.h>
+#include <sys/ioctl.h>
 #include <sys/syscall.h>
 #endif
 #include <unistd.h>
@@ -379,6 +382,8 @@ namespace uam::io
 		/// POSIX only: the destination's volume refused an exchange rename, so the predecessor was kept by a
 		/// copy before a plain rename replaced the destination (see ReplaceExistingDestination).
 		bool replace_fallback = false;
+		/// The temporary file shares its AtomicTempPrefix with the source on disk instead of holding a copy.
+		bool shares_prefix = false;
 		AtomicWriteStage stage = AtomicWriteStage::None;
 		std::string error;
 	};
@@ -1014,12 +1019,70 @@ namespace uam::io
 	/// <summary>Publishes an already synced temporary file with the normal atomic backup contract.</summary>
 	using AtomicTempProducer = std::function<bool(const std::function<bool(std::string_view)>&)>;
 
+	/// <summary>The first bytes of a new temporary file, taken from an existing file instead of from the producer.</summary>
+	/// The caller proves which revision of the source it read; the source is only read.
+	struct AtomicTempPrefix
+	{
+		std::filesystem::path source;
+		std::uint64_t bytes = 0;
+	};
+
+#if !defined(_WIN32)
+	/// Creates the temporary file with the prefix already in it, sharing the source's disk blocks, so the prefix costs no
+	/// copying and no disk space. Returns -1 and leaves no file when the volume cannot share blocks.
+	inline int CreateSharedPrefixTemp(const std::filesystem::path& temp_path, const AtomicTempPrefix& prefix)
+	{
+#if defined(__APPLE__)
+		if (clonefile(prefix.source.c_str(), temp_path.c_str(), CLONE_NOFOLLOW | CLONE_NOOWNERCOPY) != 0) return -1;
+		const int file = open(temp_path.c_str(), O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
+		const bool shared = file >= 0;
+#else
+		const int source = open(prefix.source.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+		if (source < 0) return -1;
+		const int file = open(temp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, S_IRUSR | S_IWUSR);
+		const bool shared = file >= 0 && ioctl(file, FICLONE, source) == 0;
+		close(source);
+		if (file < 0) return -1;
+#endif
+		struct stat status{};
+		// A source shorter than the prefix would be padded with zeros by the truncation.
+		if (shared && fstat(file, &status) == 0 && status.st_size >= 0 && static_cast<std::uint64_t>(status.st_size) >= prefix.bytes &&
+		    fchmod(file, S_IRUSR | S_IWUSR) == 0 && ftruncate(file, static_cast<off_t>(prefix.bytes)) == 0 && lseek(file, 0, SEEK_END) >= 0)
+			return file;
+		if (file >= 0) close(file);
+#if defined(__APPLE__)
+		// A clone keeps the source's flags, and a locked file cannot be removed.
+		(void)lchflags(temp_path.c_str(), 0);
+#endif
+		(void)unlink(temp_path.c_str());
+		return -1;
+	}
+#endif
+
+	/// <summary>Passes part of an existing file to a producer's sink in bounded chunks.</summary>
+	inline bool AppendFileRange(const std::filesystem::path& path, std::uint64_t offset, std::uint64_t bytes, const std::function<bool(std::string_view)>& append)
+	{
+		if (bytes == 0) return true;
+		std::ifstream source;
+		if (offset > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()) || !OpenReadFile(path, source)) return false;
+		source.seekg(static_cast<std::streamoff>(offset));
+		std::string buffer(static_cast<std::size_t>(std::min<std::uint64_t>(bytes, 1024U * 1024U)), '\0');
+		while (bytes != 0)
+		{
+			const std::size_t count = static_cast<std::size_t>(std::min<std::uint64_t>(bytes, buffer.size()));
+			if (!source.read(buffer.data(), static_cast<std::streamsize>(count)) || !append(std::string_view(buffer.data(), count))) return false;
+			bytes -= count;
+		}
+		return true;
+	}
+
 	/// <summary>Produces a complete private temporary file in bounded chunks and syncs it before publication.</summary>
 	inline bool WriteAndSyncAtomicTemp(const std::filesystem::path& temp_path,
-	    const AtomicTempProducer& produce, const AtomicWriteStageHook& hook, AtomicWriteResult& result)
+	    const AtomicTempProducer& produce, const AtomicWriteStageHook& hook, AtomicWriteResult& result, const AtomicTempPrefix& prefix = {})
 	{
 		DelayDurableWriteForTests();
 		bool file_closed = false;
+		bool copy_prefix = prefix.bytes != 0;
 #if defined(_WIN32)
 		std::filesystem::path native_path;
 		if (!NativeFilePath(temp_path, native_path, result.error)) return false;
@@ -1036,7 +1099,13 @@ namespace uam::io
 			return closed;
 		};
 #else
-		const int file = open(temp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, S_IRUSR | S_IWUSR);
+		int file = copy_prefix ? CreateSharedPrefixTemp(temp_path, prefix) : -1;
+		if (file >= 0)
+		{
+			copy_prefix = false;
+			result.shares_prefix = true;
+		}
+		else file = open(temp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, S_IRUSR | S_IWUSR);
 		if (file < 0) { result.error = "Failed to create temporary file: " + AtomicWriteSystemError(errno); return false; }
 		const auto close_file = [&]()
 		{
@@ -1077,6 +1146,12 @@ namespace uam::io
 				}
 				return true;
 			};
+			if (copy_prefix && !AppendFileRange(prefix.source, 0, prefix.bytes, append))
+			{
+				if (result.error.empty() && !result.interrupted) result.error = "Failed to copy the unchanged start of the previous file.";
+				close_file();
+				return false;
+			}
 			if (!produce(append) || (!writing_started && !ContinueAtomicWrite(hook, AtomicWriteStage::DuringWrite, result)) ||
 			    !ContinueAtomicWrite(hook, AtomicWriteStage::AfterFlush, result)) { close_file(); return false; }
 #if defined(_WIN32)

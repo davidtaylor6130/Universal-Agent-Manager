@@ -64,6 +64,11 @@ namespace uam::chat_pages
 		    const std::filesystem::path& private_records_path);
 		~Builder();
 		bool Add(Span span, const Message& message);
+		/// Adds a row whose hashes an earlier build already computed; the running digest continues from it.
+		bool AddKnown(const Span& span, std::uint64_t running_digest, bool indexed_user);
+		/// Content hash of the row added last and the digest of every row so far.
+		std::uint64_t LastContentHash() const { return m_lastContentHash; }
+		std::uint64_t RunningDigest() const { return m_hash; }
 		bool CopyRecords(const std::filesystem::path& path, const Index& index, std::uint64_t array_begin);
 		bool Finish(const std::filesystem::path& temporary_index, std::string_view revision,
 		    std::uint64_t source_size, std::uint64_t array_begin, std::uint64_t array_end);
@@ -95,6 +100,7 @@ namespace uam::chat_pages
 		std::string m_digestOverride;
 		std::string m_attachmentOwner;
 		std::uint64_t m_hash = hashing::kFnv1a64OffsetBasis;
+		std::uint64_t m_lastContentHash = 0;
 		std::optional<std::vector<std::size_t>> m_users = std::vector<std::size_t>{};
 	};
 

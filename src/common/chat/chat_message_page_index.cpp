@@ -488,7 +488,16 @@ namespace uam::chat_pages
 		std::uint64_t hash = hashing::kFnv1a64OffsetBasis;
 		AppendMessageDigest(hash, m_hash, message);
 		if (!AppendRecord(Record(span, hash, m_count))) return false;
+		m_lastContentHash = hash;
 		CountRow(IndexesUserMessage(message));
+		return true;
+	}
+	bool Builder::AddKnown(const Span& span, std::uint64_t running_digest, bool indexed_user)
+	{
+		if (!m_recordsOwned || !AppendRecord(Record(span, span.content_hash, m_count))) return false;
+		m_hash = running_digest;
+		m_lastContentHash = span.content_hash;
+		CountRow(indexed_user);
 		return true;
 	}
 	void Builder::CountRow(bool indexed_user)

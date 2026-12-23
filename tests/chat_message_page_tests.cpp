@@ -1,5 +1,6 @@
 #include "test_harness.h"
 #include "common/chat/chat_message_page_index.h"
+#include "common/chat/saved_transcript.h"
 #include "common/runtime/json_runtime.h"
 #include "app/transcript_retention_service.h"
 #include <array>
@@ -330,12 +331,148 @@ UAM_TEST(ManagedIdentityCheckOfAnIndexedSaveReadsNoTranscript)
 
 namespace
 {
+	/// Large enough for a save to reuse rows of the saved file.
 	ChatSession LargeChat(std::size_t count = 400)
 	{
 		ChatSession chat = PageMetadata();
 		for (std::size_t index = 0; index < count; ++index) chat.messages.push_back(PageMessage(index, 4096));
 		return chat;
 	}
+
+	/// The saved file holds exactly this transcript, for a full read, for its page index and for an index built anew from the file.
+	void CheckSavedTranscript(const fs::path& root, const ChatSession& chat)
+	{
+		const fs::path primary = AppPaths::UamChatFilePath(root, chat.id);
+		const nlohmann::json document = nlohmann::json::parse(ReadFile(primary));
+		UAM_ASSERT_EQ(document["messages"].size(), chat.messages.size());
+		const std::optional<ChatSession> loaded = ChatRepository::LoadLocalChat(root, chat.id, true, nullptr, false);
+		UAM_ASSERT(loaded);
+		UAM_ASSERT_EQ(loaded->messages, chat.messages);
+		UAM_ASSERT_EQ(loaded->title, chat.title);
+		const fs::path index_path = uam::chat_pages::IndexPath(primary);
+		const auto read_index = [&](std::vector<uam::chat_pages::Span>& spans)
+		{
+			const std::optional<uam::chat_pages::Index> index = uam::chat_pages::ReadIndex(index_path, *ChatRepository::ChatStorageRevision(root, chat.id));
+			UAM_ASSERT(index);
+			UAM_ASSERT_EQ(index->message_count, static_cast<std::uint64_t>(chat.messages.size()));
+			UAM_ASSERT_EQ(index->messages_digest, uam::StateSerializer::MessageDigest(chat));
+			UAM_ASSERT(uam::chat_pages::ReadMessageSpans(index_path, *index, 0, chat.messages.size(), spans));
+			return *index;
+		};
+		std::vector<uam::chat_pages::Span> spans, rebuilt_spans;
+		const uam::chat_pages::Index index = read_index(spans);
+		UAM_ASSERT(uam::paths::RemoveFileNoThrow(index_path));
+		const std::optional<ChatMessagePage> page = ChatRepository::ReadSavedPrimaryMessagePage(root, chat.id, 20);
+		UAM_ASSERT(page);
+		UAM_ASSERT_EQ(page->chat.messages.back(), chat.messages.back());
+		const uam::chat_pages::Index rebuilt = read_index(rebuilt_spans);
+		UAM_ASSERT(rebuilt.array_begin == index.array_begin && rebuilt.array_end == index.array_end && rebuilt.user_indices == index.user_indices);
+		for (std::size_t row = 0; row < spans.size(); ++row)
+			UAM_ASSERT(rebuilt_spans[row].offset == spans[row].offset && rebuilt_spans[row].content_hash == spans[row].content_hash);
+	}
+
+	enum class SaveRoute { Synchronous, Prepared };
+	bool SaveBy(SaveRoute route, const fs::path& root, const ChatSession& chat)
+	{
+		return route == SaveRoute::Synchronous ? ChatRepository::SaveChat(root, chat) : ChatRepository::PublishPreparedChatSave(ChatRepository::PrepareChatSave(root, chat));
+	}
+}
+
+UAM_TEST(SavingALargeChatWritesOnlyTheMessagesThatChanged)
+{
+	for (const SaveRoute route : {SaveRoute::Synchronous, SaveRoute::Prepared})
+	{
+		TempDir temp("uam-large-chat-append");
+		ChatSession chat = LargeChat();
+		UAM_ASSERT(SaveBy(route, temp.root, chat));
+		const fs::path primary = AppPaths::UamChatFilePath(temp.root, chat.id);
+		const auto serialized_by = [&](const std::function<void()>& change)
+		{
+			const std::string previous = ReadFile(primary);
+			change();
+			const std::uint64_t serialized = ChatRepository::TranscriptBytesSerializedForTests();
+			const std::uint64_t read = ChatRepository::TranscriptBytesReadForTests();
+			UAM_ASSERT(SaveBy(route, temp.root, chat));
+			const std::uint64_t bytes = ChatRepository::TranscriptBytesSerializedForTests() - serialized;
+			UAM_ASSERT_EQ(ChatRepository::TranscriptBytesReadForTests(), read);
+			// The file replaced by this save is still the complete previous one.
+			UAM_ASSERT_EQ(ReadFile(uam::io::MakeBackupPath(primary)), previous);
+			CheckSavedTranscript(temp.root, chat);
+			return bytes;
+		};
+		constexpr std::uint64_t few_messages = 3 * 8192;
+		UAM_ASSERT(serialized_by([&] { chat.messages.back().content += " streamed"; }) < few_messages);
+		UAM_ASSERT(serialized_by([&] { chat.messages.push_back(PageMessage(chat.messages.size(), 4096)); }) < few_messages);
+		UAM_ASSERT(serialized_by([&] { chat.messages[chat.messages.size() - 3].tool_calls.front().status = "failed"; }) < 5 * 8192);
+		UAM_ASSERT_EQ(serialized_by([&] { chat.title = "Renamed"; }), std::uint64_t{0});
+		UAM_ASSERT_EQ(serialized_by([&] { chat.messages.erase(chat.messages.end() - 4, chat.messages.end()); }), std::uint64_t{0});
+		// An earlier change writes that message and what follows it, never less.
+		UAM_ASSERT(serialized_by([&] { chat.messages[100].content[0] = 'm'; }) > 200 * 4096);
+		(void)serialized_by([&] { chat.messages.erase(chat.messages.begin() + 50); });
+		(void)serialized_by([&] { chat.messages.insert(chat.messages.begin(), PageMessage(0, 100)); });
+	}
+}
+
+UAM_TEST(FirstSaveAfterOpeningALargeChatReusesItsFileInBothLayouts)
+{
+	for (const bool metadata_first : {false, true})
+	{
+		TempDir temp("uam-large-chat-first-save");
+		ChatSession chat = LargeChat();
+		UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat));
+		// Another data folder: nothing about this file is known until it is opened.
+		const fs::path other = temp.root / "other";
+		const fs::path primary = AppPaths::UamChatFilePath(other, chat.id);
+		fs::create_directories(primary.parent_path());
+		std::string text = ReadFile(AppPaths::UamChatFilePath(temp.root, chat.id));
+		if (metadata_first) text = nlohmann::json::parse(text).dump(2); // Sorted fields, as small chats and earlier releases are saved.
+		UAM_ASSERT_EQ(text.starts_with("{\"messages\":["), !metadata_first);
+		UAM_ASSERT(uam::io::WriteTextFile(primary, text));
+		std::optional<ChatSession> opened = ChatRepository::LoadLocalChat(other, chat.id, true, nullptr, false);
+		UAM_ASSERT(opened);
+		UAM_ASSERT_EQ(opened->messages, chat.messages);
+		opened->messages.back().content += " continued";
+		const std::uint64_t serialized = ChatRepository::TranscriptBytesSerializedForTests();
+		UAM_ASSERT(ChatRepository::SaveChat(other, *opened));
+		UAM_ASSERT(ChatRepository::TranscriptBytesSerializedForTests() - serialized < 2 * 8192);
+		UAM_ASSERT(ReadFile(primary).starts_with("{\"messages\":["));
+		UAM_ASSERT_EQ(ReadFile(uam::io::MakeBackupPath(primary)), text);
+		CheckSavedTranscript(other, *opened);
+	}
+}
+
+UAM_TEST(LargeChatChangedOutsideThisProcessIsWrittenCompletely)
+{
+	TempDir temp("uam-large-chat-external-change");
+	ChatSession chat = LargeChat();
+	UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat));
+	const fs::path primary = AppPaths::UamChatFilePath(temp.root, chat.id);
+	const auto known_rows = ChatRepository::CurrentSavedTranscriptRows(temp.root, chat.id);
+	UAM_ASSERT(known_rows && known_rows->rows.size() == chat.messages.size());
+	// A captured snapshot carries only its last messages and relies on the file for the others.
+	uam::ReusedTranscriptRows captured;
+	captured.fingerprints = uam::FingerprintMessages(chat.messages);
+	captured.Match(known_rows);
+	captured.first_row = captured.count - 1;
+	ChatSession snapshot = chat;
+	snapshot.messages.erase(snapshot.messages.begin(), snapshot.messages.end() - 1);
+
+	nlohmann::json changed = nlohmann::json::parse(ReadFile(primary));
+	for (nlohmann::json& message : changed["messages"]) message["content"] = "Rewritten elsewhere";
+	UAM_ASSERT(uam::io::WriteTextFile(primary, changed.dump()));
+	UAM_ASSERT(!ChatRepository::CurrentSavedTranscriptRows(temp.root, chat.id));
+	ChatSaveFailure failure;
+	UAM_ASSERT(!ChatRepository::PrepareChatSave(temp.root, snapshot, {}, &failure, &captured));
+	UAM_ASSERT_EQ(failure.reason, std::string("saved_transcript_changed"));
+	UAM_ASSERT_EQ(nlohmann::json::parse(ReadFile(primary)), changed);
+	UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat));
+	CheckSavedTranscript(temp.root, chat);
+
+	// With the file as captured, the same snapshot saves the complete transcript.
+	captured.Match(ChatRepository::CurrentSavedTranscriptRows(temp.root, chat.id));
+	captured.first_row = captured.count - 1;
+	UAM_ASSERT(ChatRepository::PublishPreparedChatSave(ChatRepository::PrepareChatSave(temp.root, snapshot, {}, &failure, &captured)));
+	CheckSavedTranscript(temp.root, chat);
 }
 
 UAM_TEST(OpeningALargeChatHoldsOneMessageTreeAtATime)

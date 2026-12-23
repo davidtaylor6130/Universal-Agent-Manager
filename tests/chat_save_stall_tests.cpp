@@ -842,6 +842,42 @@ UAM_TEST(UpdatesToEarlierRowReachDiskWhileTheyContinue)
 	UAM_ASSERT_EQ(fixture.SavedRow(row), fixture.Chat().messages[row].content);
 }
 
+UAM_TEST(BackgroundSaveOfAnUnchangedLargeTranscriptKeepsEveryMessage)
+{
+	SaveStallFixture fixture(400, 6 * 1024);
+	const fs::path primary = AppPaths::UamChatFilePath(fixture.app.data_root, "stall-chat");
+	const std::uintmax_t transcript_bytes = 400 * 6 * 1024;
+	for (const char* title : {"Renamed", "Renamed again", "Renamed once more"})
+	{
+		fixture.Chat().title = title;
+		uam::acp_detail::ScheduleChatSave(fixture.app, fixture.Chat(), 0.0);
+		fixture.Drain();
+		const std::optional<ChatSession> saved = ChatRepository::LoadLocalChat(fixture.app.data_root, "stall-chat", true, nullptr, false);
+		UAM_ASSERT(saved && saved->title == title);
+		UAM_ASSERT(saved->messages == std::as_const(fixture.Chat()).messages);
+		UAM_ASSERT(fs::file_size(primary) > transcript_bytes);
+		UAM_ASSERT(fs::file_size(uam::io::MakeBackupPath(primary)) > transcript_bytes);
+	}
+}
+
+UAM_TEST(BackgroundSaveAfterRemovingTheLastMessagesKeepsTheOthers)
+{
+	SaveStallFixture fixture(400, 6 * 1024);
+	fixture.Chat().messages.pop_back();
+	fixture.Chat().messages.pop_back();
+	uam::acp_detail::ScheduleChatSave(fixture.app, fixture.Chat(), 0.0);
+	fixture.Drain();
+	const std::optional<ChatSession> saved = ChatRepository::LoadLocalChat(fixture.app.data_root, "stall-chat", true, nullptr, false);
+	UAM_ASSERT(saved);
+	UAM_ASSERT_EQ(saved->messages.size(), std::size_t(398));
+	UAM_ASSERT(saved->messages == std::as_const(fixture.Chat()).messages);
+	fixture.Chat().messages.clear();
+	uam::acp_detail::ScheduleChatSave(fixture.app, fixture.Chat(), 0.0);
+	fixture.Drain();
+	const std::optional<ChatSession> emptied = ChatRepository::LoadLocalChat(fixture.app.data_root, "stall-chat", true, nullptr, false);
+	UAM_ASSERT(emptied && emptied->messages.empty());
+}
+
 UAM_TEST(OlderSnapshotDoesNotReplaceNewerSummaryOverlay)
 {
 	SaveStallFixture fixture(2000, 6 * 1024);

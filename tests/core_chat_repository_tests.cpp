@@ -1045,6 +1045,30 @@ UAM_TEST(BoundedFileReadRefusesOversizedFileBeforeReadingIt)
 	UAM_ASSERT(missing.status == uam::io::BoundedReadStatus::Unreadable);
 }
 
+UAM_TEST(TemporaryFileContinuesTheStartOfAnExistingFile)
+{
+	TempDir temp("uam-atomic-prefix");
+	const fs::path source = temp.root / "source.json";
+	std::string text;
+	for (int index = 0; index < 400000; ++index) text += std::to_string(index) + ",";
+	UAM_ASSERT(uam::io::WriteTextFile(source, text));
+	const uam::io::AtomicTempProducer tail = [](const std::function<bool(std::string_view)>& append) { return append("tail"); };
+	for (const std::size_t bytes : {std::size_t{0}, std::size_t{1}, std::size_t{4096}, std::size_t{1024 * 1024 + 7}, text.size()})
+	{
+		const fs::path file = temp.root / "copy.tmp";
+		uam::io::AtomicWriteResult result;
+		UAM_ASSERT(uam::io::WriteAndSyncAtomicTemp(file, tail, {}, result, {source, bytes}));
+		UAM_ASSERT_EQ(uam::io::ReadTextFile(file), text.substr(0, bytes) + "tail");
+		UAM_ASSERT(uam::paths::RemoveFileNoThrow(file));
+	}
+	// A source that no longer holds the whole start is refused, never padded.
+	uam::io::AtomicWriteResult result;
+	UAM_ASSERT(!uam::io::WriteAndSyncAtomicTemp(temp.root / "short.tmp", tail, {}, result, {source, text.size() + 1}));
+	UAM_ASSERT(!result.error.empty());
+	UAM_ASSERT(!uam::io::WriteAndSyncAtomicTemp(temp.root / "missing.tmp", tail, {}, result, {temp.root / "missing.json", 1}));
+	UAM_ASSERT_EQ(uam::io::ReadTextFile(source), text);
+}
+
 UAM_TEST(ChatRepositoryRefusesOversizedChatWithoutChangingItsFiles)
 {
 	TempDir temp("uam-chat-oversized");
