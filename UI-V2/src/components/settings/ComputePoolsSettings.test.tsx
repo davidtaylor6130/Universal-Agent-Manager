@@ -89,4 +89,31 @@ describe('ComputePoolsSettings', () => {
     await click('Delete')
     await vi.waitFor(() => expect(setComputePools).toHaveBeenCalledWith([]))
   })
+
+  it('follows live use per computer while host limits are being edited', async () => {
+    const limits = { localSlotLimit: 0, remoteSlotLimit: 8, backgroundBudget: 2, softCpuPercent: 70, softFreeMemoryPercent: 15, hardCpuPercent: 90, hardCpuSeconds: 10, hardFreeMemoryPercent: 10 }
+    const usage = (interactive: number) => ({ local: { label: 'This computer', health: 'ready' as const, interactive, agent: 0, background: 0, waiting: 0, slotLimit: 6, backgroundBudget: 2 } })
+    useAppStore.setState({ hostAdmission: limits, hostAdmissionUsage: usage(1) })
+    show()
+    expect(document.body.textContent).toContain('1/6 running')
+    type('Remote computers', '12')
+    act(() => useAppStore.setState({ hostAdmission: { ...limits, localSlotLimit: 4 }, hostAdmissionUsage: usage(3) }))
+    expect(document.body.textContent).toContain('3/6 running')
+    // A change from elsewhere shows without dropping the edit.
+    expect(input('Remote computers').value).toBe('12')
+    expect(input('This computer').value).toBe('4')
+    const escape = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+    act(() => { input('Remote computers').dispatchEvent(escape) })
+    expect(escape.defaultPrevented).toBe(true)
+    expect(input('Remote computers').value).toBe('8')
+    expect(button('Save limits').disabled).toBe(true)
+  })
+
+  it('warns before the window closes with unsaved host limits', () => {
+    show()
+    const closing = () => { const event = new Event('beforeunload', { cancelable: true }); act(() => { window.dispatchEvent(event) }); return event.defaultPrevented }
+    expect(closing()).toBe(false)
+    type('Remote computers', '12')
+    expect(closing()).toBe(true)
+  })
 })

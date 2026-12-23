@@ -1,7 +1,7 @@
-import { act } from 'react'
+import { act, createRef } from 'react'
 import { createRoot } from 'react-dom/client'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { SettingsModal } from './SettingsModal'
+import { SettingsModal, type SettingsHandle } from './SettingsModal'
 import * as cefBridge from '../../ipc/cefBridge'
 import * as copySelection from '../../utils/copySelection'
 import { useAppStore } from '../../store/useAppStore'
@@ -2303,6 +2303,8 @@ describe('SettingsModal memory settings', () => {
     host.remove()
   })
 
+  const saveMemorySettings = (host: HTMLElement) => Array.from(host.querySelectorAll<HTMLButtonElement>('button')).find((button) => button.textContent === 'Save memory settings')!
+
   it('updates the default memory selectivity level', async () => {
     const { host, root } = renderModal()
     openMemorySettingsSection(host)
@@ -2311,9 +2313,12 @@ describe('SettingsModal memory settings', () => {
     act(() => defaultLevel.click())
     expect(Array.from(document.body.querySelectorAll('[role="option"]')).map((option) => option.querySelector('span.block')?.textContent)).toEqual(['Off', 'Read only', 'Strict creation', 'Balanced creation', 'Remember everything'])
     await act(async () => Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="option"]')).find((option) => option.textContent?.includes('Balanced creation'))!.click())
+    expect(useAppStore.getState().setMemorySettings).not.toHaveBeenCalled()
+    await act(async () => saveMemorySettings(host).click())
     expect(useAppStore.getState().setMemorySettings).toHaveBeenCalledWith({ memoryLevelDefault: 'balanced' })
     act(() => host.querySelector<HTMLButtonElement>('button[aria-label="Default memory level"]')!.click())
     await act(async () => Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="option"]')).find((option) => option.textContent?.includes('Read only'))!.click())
+    await act(async () => saveMemorySettings(host).click())
     expect(useAppStore.getState().setMemorySettings).toHaveBeenCalledWith({ memoryLevelDefault: 'readOnly' })
     const chatPolicy = host.querySelector<HTMLButtonElement>('button[aria-label="Current chat memory policy"]')!
     act(() => chatPolicy.click())
@@ -2868,7 +2873,7 @@ describe('SettingsModal memory settings', () => {
     host.remove()
   })
 
-  it('updates the memory worker provider through the custom menu', () => {
+  it('updates the memory worker provider through the custom menu', async () => {
     const { host, root } = renderModal()
 
     openMemorySettingsSection(host)
@@ -2890,6 +2895,7 @@ describe('SettingsModal memory settings', () => {
     act(() => {
       codexOption?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
     })
+    await act(async () => saveMemorySettings(host).click())
 
     expect(useAppStore.getState().setMemorySettings).toHaveBeenCalledWith({
       memoryWorkerBindings: {
@@ -2903,7 +2909,7 @@ describe('SettingsModal memory settings', () => {
     host.remove()
   })
 
-  it('updates the memory worker model through the custom menu', () => {
+  it('updates the memory worker model through the custom menu', async () => {
     useAppStore.setState({
       memoryWorkerBindings: {
         'gemini-cli': { workerProviderId: 'gemini-cli', workerModelId: '' },
@@ -2930,6 +2936,7 @@ describe('SettingsModal memory settings', () => {
     act(() => {
       flashOption?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
     })
+    await act(async () => saveMemorySettings(host).click())
 
     expect(useAppStore.getState().setMemorySettings).toHaveBeenCalledWith({
       memoryWorkerBindings: {
@@ -3720,6 +3727,157 @@ describe('SettingsModal memory settings', () => {
       expect(host.querySelector('[aria-label="Unsaved voice settings"]')).toBeNull()
       expect(host.querySelector('[aria-label="Default memory level"]')).toBeTruthy()
     } finally { act(() => root.unmount()); host.remove() }
+  })
+
+  describe('pages with Save and Discard', () => {
+    const button = (name: string) => Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find((item) => (item.getAttribute('aria-label') || item.textContent?.trim()) === name)!
+    const input = (name: string) => document.querySelector<HTMLInputElement>(`input[aria-label="${name}"]`)!
+    const click = async (name: string) => { await act(async () => button(name).click()) }
+    const type = (name: string, value: string) => act(() => {
+      input(name).focus()
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input(name), value)
+      input(name).dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    const escape = () => act(() => { document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })) })
+    const choose = async (menu: string, option: string) => {
+      await click(menu)
+      await act(async () => Array.from(document.querySelectorAll<HTMLButtonElement>('[role="option"]')).find((item) => item.textContent?.includes(option))!.click())
+    }
+    const prompt = (title: string) => document.querySelector(`[role="alertdialog"][aria-label="${title}"]`)
+    const close = async (page: { current: SettingsHandle | null }) => { await act(async () => page.current!.requestClose()) }
+
+    const original = useAppStore.getState()
+    const show = (section: string) => {
+      const page = createRef<SettingsHandle>()
+      const host = document.createElement('div')
+      document.body.appendChild(host)
+      const root = createRoot(host)
+      act(() => root.render(<SettingsModal ref={page} />))
+      act(() => host.querySelector<HTMLButtonElement>(`nav [aria-label="${section}"]`)!.click())
+      return { page, done: () => {
+        act(() => root.unmount())
+        host.remove()
+        useAppStore.setState({ setSessionMemoryLevel: original.setSessionMemoryLevel, setHostAdmission: original.setHostAdmission, setSettingsOpen: original.setSettingsOpen })
+      } }
+    }
+
+    it('keeps memory edits in a draft until they are saved together', async () => {
+      const memory = vi.fn(async (patch: object) => { useAppStore.setState(patch); return true })
+      const chat = vi.fn(async (_id: string, _level: string) => true)
+      useAppStore.setState({ setMemorySettings: memory, setSessionMemoryLevel: chat })
+      const { page, done } = show('Memory settings')
+      try {
+        const saved = input('Idle delay (seconds)').value
+        type('Idle delay (seconds)', '900')
+        await choose('Current chat memory policy', 'Read only')
+        expect(memory).not.toHaveBeenCalled()
+        expect(chat).not.toHaveBeenCalled()
+        await click('Discard')
+        expect(input('Idle delay (seconds)').value).toBe(saved)
+        expect(button('Current chat memory policy').textContent).toContain('Default')
+        expect(button('Save memory settings').disabled).toBe(true)
+
+        type('Idle delay (seconds)', '900')
+        await choose('Current chat memory policy', 'Read only')
+        await close(page)
+        expect(prompt('Unsaved memory settings')).toBeTruthy()
+        await click('Keep editing')
+        expect(input('Idle delay (seconds)').value).toBe('900')
+        await act(async () => button('Goal loops').click())
+        expect(prompt('Unsaved memory settings')).toBeTruthy()
+        await click('Save and leave')
+        expect(memory).toHaveBeenCalledWith({ memoryIdleDelaySeconds: 900 })
+        expect(chat).toHaveBeenCalledWith(useAppStore.getState().activeSessionId, 'readOnly')
+        expect(input('Idle delay (seconds)')).toBeNull()
+      } finally { done() }
+    })
+
+    it('keeps memory edits when the save fails', async () => {
+      useAppStore.setState({ setMemorySettings: vi.fn(async () => false) })
+      const { page, done } = show('Memory settings')
+      try {
+        type('Recall budget (bytes)', '8192')
+        // Leaving by shortcut never blurs the field, so its typed text still counts.
+        await close(page)
+        expect(prompt('Unsaved memory settings')).toBeTruthy()
+        await click('Save and leave')
+        expect(prompt('Unsaved memory settings')).toBeTruthy()
+        await click('Keep editing')
+        expect(input('Recall budget (bytes)').value).toBe('8192')
+        expect(button('Save memory settings').disabled).toBe(false)
+      } finally { done() }
+    })
+
+    it('restores a number field on Escape without closing Settings', () => {
+      const setSettingsOpen = vi.fn()
+      useAppStore.setState({ setSettingsOpen })
+      const { done } = show('Memory settings')
+      try {
+        const saved = input('Idle delay (seconds)').value
+        type('Idle delay (seconds)', '900')
+        escape()
+        expect(input('Idle delay (seconds)').value).toBe(saved)
+        expect(setSettingsOpen).not.toHaveBeenCalled()
+        expect(button('Save memory settings').disabled).toBe(true)
+        escape()
+        expect(setSettingsOpen).toHaveBeenCalledWith(false)
+      } finally { done() }
+    })
+
+    it('asks before unsaved host limits are lost', async () => {
+      const setHostAdmission = vi.fn(async (_limits: object) => 'The settings file is read-only.')
+      const setSettingsOpen = vi.fn()
+      useAppStore.setState({ setHostAdmission, setSettingsOpen })
+      const { page, done } = show('Compute pools')
+      try {
+        type('Remote computers', '12')
+        await act(async () => button('Memory settings').click())
+        expect(prompt('Unsaved host limits')).toBeTruthy()
+        await click('Keep editing')
+        expect(input('Remote computers').value).toBe('12')
+        await close(page)
+        await click('Save and leave')
+        expect(setHostAdmission).toHaveBeenCalledWith(expect.objectContaining({ remoteSlotLimit: 12 }))
+        expect(prompt('Unsaved host limits')!.textContent).toContain('The settings file is read-only.')
+        expect(setSettingsOpen).not.toHaveBeenCalled()
+        await act(async () => Array.from(prompt('Unsaved host limits')!.querySelectorAll('button')).find((item) => item.textContent === 'Discard')!.click())
+        expect(setSettingsOpen).toHaveBeenCalledWith(false)
+      } finally { done() }
+    })
+
+    it('asks before unsaved typography is lost, also when the theme editor would replace the page', async () => {
+      const { page, done } = show('Appearance')
+      try {
+        type('Message input font size', '18')
+        await close(page)
+        expect(prompt('Unsaved typography')).toBeTruthy()
+        await click('Keep editing')
+        await click('Add theme')
+        expect(prompt('Unsaved typography')).toBeTruthy()
+        expect(input('Theme name')).toBeNull()
+        await click('Keep editing')
+        expect(input('Message input font size').value).toBe('18')
+      } finally { done() }
+    })
+  })
+
+  it('asks on Escape as soon as import filters have unsaved edits', async () => {
+    const setSettingsOpen = vi.fn()
+    const original = useAppStore.getState().setSettingsOpen
+    useAppStore.setState({ setSettingsOpen })
+    const { host, root } = renderModal()
+    try {
+      act(() => host.querySelector<HTMLButtonElement>('nav [aria-label="Chat data"]')!.click())
+      const field = host.querySelector<HTMLTextAreaElement>('#native-import-title-prefixes')!
+      act(() => {
+        field.focus()
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, '[robot]')
+        field.dispatchEvent(new Event('input', { bubbles: true }))
+      })
+      act(() => { field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })) })
+      expect(setSettingsOpen).not.toHaveBeenCalled()
+      expect(document.body.querySelector('[role="alertdialog"]')).toBeTruthy()
+    } finally { useAppStore.setState({ setSettingsOpen: original }); act(() => root.unmount()); host.remove() }
   })
 
   it('binds provider saves to the selected host and retains a failed draft for retry', async () => {
