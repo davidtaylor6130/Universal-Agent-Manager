@@ -596,10 +596,13 @@ export const SessionItem = memo(function SessionItem({ sessionId, session, famil
     }
   }, [snoozePos])
 
+  // The title may change while the field is open (Regenerate title, a rename on the phone), so an untouched field is
+  // recognised by the title it opened with, and leaving it never writes that older title back.
+  const renameStartRef = useRef(sessionName)
+  const beginRename = () => { renameStartRef.current = sessionName; setEditValue(sessionName); setEditing(true) }
   const commitRename = () => {
     const trimmed = editValue.trim()
-    if (trimmed && trimmed !== sessionName) renameSession(sessionId, trimmed)
-    else setEditValue(sessionName)
+    if (trimmed && trimmed !== renameStartRef.current.trim() && trimmed !== sessionName) renameSession(sessionId, trimmed)
     setEditing(false)
   }
 
@@ -650,8 +653,7 @@ export const SessionItem = memo(function SessionItem({ sessionId, session, famil
         event.preventDefault()
         // Rename is single-chat only; it never silently renames one row of a multi-selection.
         if (selectionIds().length > 0) return
-        setEditing(true)
-        setEditValue(sessionName)
+        beginRename()
       } else if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
         event.preventDefault()
         const rect = (frameRef.current ?? event.currentTarget).getBoundingClientRect()
@@ -693,8 +695,7 @@ export const SessionItem = memo(function SessionItem({ sessionId, session, famil
         }}
         onDoubleClick={() => {
           if (editing) return
-          setEditing(true)
-          setEditValue(sessionName)
+          beginRename()
         }}
         onContextMenu={(e) => {
           // The rename field keeps its own text menu.
@@ -1015,7 +1016,7 @@ export const SessionItem = memo(function SessionItem({ sessionId, session, famil
             }} />
           <MenuDivider />
           <MenuItem className="uam-sb-menu-item" icon={<Pencil size={13} aria-hidden />} label="Rename" shortcut="F2"
-            onSelect={() => { setMenuPos(null); setEditing(true); setEditValue(sessionName) }} />
+            onSelect={() => { setMenuPos(null); beginRename() }} />
           <MenuItem className="uam-sb-menu-item" nativeDisabled disabled={generatingTitle} icon={<RefreshCw size={13} aria-hidden />}
             label={generatingTitle ? 'Generating title…' : 'Regenerate title'} onSelect={() => { void regenerateTitle() }} />
           {generatingTitle && <MenuItem className="uam-sb-menu-item" nativeDisabled disabled={cancellingTitle}

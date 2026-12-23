@@ -158,7 +158,11 @@ export function createResourceCollectionsSlice(set: ZustandSet, get: ZustandGet)
         })
         if (!isLatestPendingRequest(requestKey, response.requestId)) return false
         clearPendingRequest(requestKey, response.requestId)
-        if (!response.ok) return false
+        if (!response.ok) {
+          // Reported here because only this branch is a failure; the other false results mean a newer rename won.
+          reportAppFailure(`The collection “${previous.name}” was not renamed.`, 'Try again.')
+          return false
+        }
         // A state push (another window or a paired phone) may already contain a later authoritative rename.
         const current = get().resourceCollections.find((item) => item.id === collectionId)
         if (!current || (current.name !== previous.name && current.name !== normalized)) return false

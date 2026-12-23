@@ -341,21 +341,6 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
     () => new Map(sessions.map((session) => [session.id, session])),
     [sessions]
   )
-  const activeStatusCounts = useMemo(() => {
-    const counts = { running: 0, attention: 0, done: 0 }
-    for (const sessionId of searchModel.activeSessionIds) {
-      const status = sessionsById.get(sessionId)?.automationPendingPrompt ? 'attention:automation' : runtimeStatusBySessionId.get(sessionId)
-      if (status === 'processing') counts.running += 1
-      else if (status?.startsWith('attention:')) counts.attention += 1
-      else if (status === 'done') counts.done += 1
-    }
-    return counts
-  }, [runtimeStatusBySessionId, searchModel.activeSessionIds, sessionsById])
-  const activeStatusSummary = [
-    activeStatusCounts.running ? `${activeStatusCounts.running} running` : '',
-    activeStatusCounts.attention ? `${activeStatusCounts.attention} attention` : '',
-    activeStatusCounts.done ? `${activeStatusCounts.done} done` : '',
-  ].filter(Boolean).join(' · ')
   const snoozedExpanded = searchModel.isSearching || !snoozedCollapsed
   const activeExpanded = searchModel.isSearching || !activeCollapsed
   const pinnedExpanded = searchModel.isSearching || !pinnedCollapsed
@@ -388,6 +373,27 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
     return families
   }, [sessions, nativeChildIds])
   useLayoutEffect(() => { previousFamiliesRef.current = familySessionIdsByRootId }, [familySessionIdsByRootId])
+  // An Active row stands for its branch family, so the counts, the attention strip and Clear all read the family's
+  // status in the row's own order: attention, then running, then done.
+  const activeStatusById = useMemo(() => new Map(searchModel.activeSessionIds.map((id): [string, CompactRuntimeStatus | 'attention:automation'] => {
+    if (sessionsById.get(id)?.automationPendingPrompt) return [id, 'attention:automation']
+    const statuses = (familySessionIdsByRootId.get(id) ?? [id]).map((member) => runtimeStatusBySessionId.get(member) ?? '')
+    return [id, statuses.find((status) => status.startsWith('attention:')) ?? statuses.find((status) => status === 'processing') ?? statuses.find((status) => status === 'done') ?? '']
+  })), [familySessionIdsByRootId, runtimeStatusBySessionId, searchModel.activeSessionIds, sessionsById])
+  const activeStatusCounts = useMemo(() => {
+    const counts = { running: 0, attention: 0, done: 0 }
+    for (const status of activeStatusById.values()) {
+      if (status === 'processing') counts.running += 1
+      else if (status.startsWith('attention:')) counts.attention += 1
+      else if (status === 'done') counts.done += 1
+    }
+    return counts
+  }, [activeStatusById])
+  const activeStatusSummary = [
+    activeStatusCounts.running ? `${activeStatusCounts.running} running` : '',
+    activeStatusCounts.attention ? `${activeStatusCounts.attention} attention` : '',
+    activeStatusCounts.done ? `${activeStatusCounts.done} done` : '',
+  ].filter(Boolean).join(' · ')
   // Rows carry their status in their names, not in a live region each; the sidebar's one polite region
   // announces an Active row whose spoken status changes to waiting or done. Each row's status is worked out
   // as SessionItem does for its name (branch family bindings, held automation, pull request watch). Running
@@ -447,9 +453,10 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
   const workspaceDeleteChatCount = pendingDeleteFolderIds ? pendingDeleteWorkspaceChatCount : pendingDeleteChatCount
   const unsortedExpanded = searchModel.isSearching || !unsortedCollapsed
 
+  // Subagent rows open their chat but are never part of a bulk selection: they show no selected state and follow their parent.
   const visibleSessionRows = useCallback(() => Array.from(
     treeRef.current?.querySelectorAll<HTMLElement>('[data-session-id]') ?? []
-  ).filter((row) => !row.closest('[inert]')), [])
+  ).filter((row) => !row.closest('[inert], .uam-subagent-catalogue__children')), [])
   const visibleSessionIds = useCallback(() => visibleSessionRows()
     .map((row) => row.dataset.sessionId ?? '').filter(Boolean), [visibleSessionRows])
 
@@ -1134,7 +1141,7 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
                   const { setChatSettled } = useAppStore.getState()
                   // Questions and approvals stay: they need an answer, not a dismissal.
                   for (const id of searchModel.activeSessionIds) {
-                    if (!runtimeStatusBySessionId.get(id)?.startsWith('attention:')) void setChatSettled(id, true)
+                    if (!activeStatusById.get(id)?.startsWith('attention:')) void setChatSettled(id, true)
                   }
                 }}
               >
@@ -1716,10 +1723,12 @@ function FolderCollection({ collection, folderCount, hiddenPaneColors, selected,
     }
   }, [menuOpen])
 
+  // The field starts from the saved name each time, so a refused rename is not offered or sent again.
+  const nameAtStartRef = useRef(collection.name)
+  const beginRename = () => { nameAtStartRef.current = collection.name; setName(collection.name); setEditing(true) }
   const commitName = () => {
     const trimmed = name.trim()
-    if (trimmed && trimmed !== collection.name) void rename(collection.id, trimmed)
-    else setName(collection.name)
+    if (trimmed && trimmed !== nameAtStartRef.current && trimmed !== collection.name) void rename(collection.id, trimmed)
     setEditing(false)
   }
   const cancelChild = () => { setChildName(''); setAddingChild(false) }
@@ -1835,7 +1844,7 @@ function FolderCollection({ collection, folderCount, hiddenPaneColors, selected,
             <MenuDivider />
             <FolderMenuItem icon={<Trash2 size={14} aria-hidden />} label={`Delete ${selectionTargets.length} collections…`} danger onClick={() => { setMenuOpen(false); onDeleteSelected() }} />
           </> : <>
-          <FolderMenuItem icon={<Pencil size={14} aria-hidden />} label="Rename" onClick={() => { setMenuOpen(false); setEditing(true) }} />
+          <FolderMenuItem icon={<Pencil size={14} aria-hidden />} label="Rename" onClick={() => { setMenuOpen(false); beginRename() }} />
           <FolderMenuItem icon={<Library size={14} aria-hidden />} label="Change icon" onClick={() => { setMenuOpen(false); iconPicker.open('collection', collection.id, collection.name) }} />
           {canNestInside && <FolderMenuItem icon={<Plus size={14} aria-hidden />} label="New collection inside" onClick={startChild} />}
           {moveTargets.length > 0 && (
