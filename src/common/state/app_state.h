@@ -162,6 +162,11 @@ namespace uam
 		std::shared_ptr<std::stop_source> repository_baseline_cancel;
 		std::string attached_chat_id;
 		std::string attached_session_id;
+		/// The --session-id a first Claude launch will use, kept while its context is prepared. The chat is linked to
+		/// it only when the launch is ready, so an abandoned preparation never leaves a session that was not created.
+		std::string pending_claude_session_id;
+		/// The provider, computer and workspace the pending ID was made for.
+		std::string pending_claude_session_owner;
 		std::vector<std::string> session_ids_before;
 		bool native_session_discovery_ambiguous = false;
 		bool native_identity_requires_owned_reply = false;

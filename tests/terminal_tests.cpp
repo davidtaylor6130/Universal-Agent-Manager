@@ -529,29 +529,46 @@ UAM_TEST(ClaudeCliReusesItsAssignedSessionLocallyAndRemotelyAndOffersLegacyPicke
 	TempDir temp("uam-remote-claude-session");
 	uam::AppState app;
 	app.data_root = temp.root;
+	uam::CliTerminalState terminal;
 	ChatSession chat = ChatDomainService().CreateNewChat("", uam::provider_ids::kClaudeCli);
 	UAM_ASSERT(chat.remote_claude_session_unstarted);
 	std::vector<std::string> first_argv{"claude"};
 	std::string error;
-	UAM_ASSERT(uam::PrepareFreshClaudeTerminalArgv(app, chat, first_argv, error));
+	UAM_ASSERT(uam::PrepareFreshClaudeTerminalArgv(terminal, chat, "workspace-a", first_argv, error));
 	UAM_ASSERT(error.empty());
 	UAM_ASSERT_EQ(first_argv[first_argv.size() - 2], std::string("--session-id"));
-	UAM_ASSERT_EQ(first_argv.back(), chat.native_session_id);
+	const std::string pending = first_argv.back();
+	UAM_ASSERT(!pending.empty());
+	// Choosing the ID is not a session: until the launch is ready the chat is neither linked nor saved.
+	UAM_ASSERT(chat.native_session_id.empty() && chat.remote_claude_session_unstarted);
+	UAM_ASSERT(ChatRepository::LoadLocalChats(app.data_root).empty());
+	std::vector<std::string> again{"claude"};
+	UAM_ASSERT(uam::PrepareFreshClaudeTerminalArgv(terminal, chat, "workspace-a", again, error));
+	UAM_ASSERT_EQ(again, first_argv);
+	std::vector<std::string> moved{"claude"};
+	UAM_ASSERT(uam::PrepareFreshClaudeTerminalArgv(terminal, chat, "workspace-b", moved, error));
+	UAM_ASSERT(moved.back() != pending);
+
+	const std::string assigned = terminal.pending_claude_session_id;
+	UAM_ASSERT(uam::BindFreshClaudeTerminalSession(app, terminal, chat, error));
+	UAM_ASSERT_EQ(chat.native_session_id, assigned);
+	UAM_ASSERT_EQ(terminal.attached_session_id, assigned);
+	UAM_ASSERT(terminal.pending_claude_session_id.empty());
 	UAM_ASSERT(!chat.remote_claude_session_unstarted);
 	const std::vector<ChatSession> saved = ChatRepository::LoadLocalChats(app.data_root);
 	UAM_ASSERT_EQ(saved.size(), static_cast<std::size_t>(1));
 	UAM_ASSERT_EQ(saved.front().native_session_id, chat.native_session_id);
 	UAM_ASSERT(!saved.front().remote_claude_session_unstarted);
 
-	ProviderProfile claude = ProviderProfileStore::DefaultClaudeProfile();
-	const std::vector<std::string> resumed = ProviderRuntimeRegistry::Resolve(claude).BuildInteractiveArgv(claude, chat, app.settings);
-	const auto resume_argument = std::ranges::find(resumed, "--resume");
-	UAM_ASSERT(resume_argument != resumed.end());
-	UAM_ASSERT_EQ(*(resume_argument + 1), chat.native_session_id);
+	// A process that never started leaves nothing to resume, and a provider switch still waiting for its new session keeps waiting.
+	uam::UnbindFreshClaudeTerminalSession(app, terminal, chat, true);
+	UAM_ASSERT(chat.native_session_reset_pending && ChatRepository::LoadLocalChats(app.data_root).front().native_session_reset_pending);
+	UAM_ASSERT(chat.native_session_id.empty() && chat.remote_claude_session_unstarted && terminal.attached_session_id.empty());
+	UAM_ASSERT(ChatRepository::LoadLocalChats(app.data_root).front().native_session_id.empty());
 
 	ChatSession legacy;
 	std::vector<std::string> legacy_argv{"claude"};
-	UAM_ASSERT(uam::PrepareFreshClaudeTerminalArgv(app, legacy, legacy_argv, error));
+	UAM_ASSERT(uam::PrepareFreshClaudeTerminalArgv(terminal, legacy, "workspace-a", legacy_argv, error));
 	UAM_ASSERT_EQ(legacy_argv.back(), std::string("--resume"));
 	UAM_ASSERT(legacy.native_session_id.empty());
 
@@ -559,10 +576,113 @@ UAM_TEST(ClaudeCliReusesItsAssignedSessionLocallyAndRemotelyAndOffersLegacyPicke
 	UAM_ASSERT(uam::io::WriteTextFile(app.data_root, "storage unavailable"));
 	ChatSession blocked = ChatDomainService().CreateNewChat("", uam::provider_ids::kClaudeCli);
 	std::vector<std::string> blocked_argv{"claude"};
-	UAM_ASSERT(!uam::PrepareFreshClaudeTerminalArgv(app, blocked, blocked_argv, error));
+	UAM_ASSERT(uam::PrepareFreshClaudeTerminalArgv(terminal, blocked, "workspace-a", blocked_argv, error));
+	UAM_ASSERT(!uam::BindFreshClaudeTerminalSession(app, terminal, blocked, error));
+	UAM_ASSERT(error.find("Could not save") != std::string::npos);
 	UAM_ASSERT(blocked.native_session_id.empty());
 	UAM_ASSERT(blocked.remote_claude_session_unstarted);
-	UAM_ASSERT_EQ(blocked_argv.size(), static_cast<std::size_t>(1));
+	UAM_ASSERT(terminal.pending_claude_session_id.empty());
+}
+
+UAM_TEST(ClaudeSavedSessionIsCreatedInsteadOfResumedOnlyWhenItsTranscriptIsKnownMissing)
+{
+#if UAM_ENABLE_RUNTIME_CLAUDE_CLI
+	TempDir temp("uam-claude-unused-session");
+	const fs::path config = temp.root / uam::paths::PathFromUtf8("Clau dé");
+	ScopedEnvVar config_directory("CLAUDE_CONFIG_DIR", uam::paths::Utf8PathString(config));
+	const ProviderProfile claude = ProviderProfileStore::DefaultClaudeProfile();
+	const IProviderRuntime& runtime = ProviderRuntimeRegistry::Resolve(claude);
+	ChatSession chat;
+	chat.provider_id = claude.id;
+	chat.native_session_id = "0f8fad5b-d9cb-469f-a165-70867728950e";
+	chat.claude_named_session = ClaudeNamedSessionKey(chat.native_session_id);
+	const auto flag = [&](const ChatSession& source, bool structured)
+	{
+		const std::vector<std::string> argv = structured ? runtime.BuildStructuredLaunchArgv(claude, source) : runtime.BuildInteractiveArgv(claude, source, {});
+		const auto id = std::ranges::find(argv, source.native_session_id);
+		UAM_ASSERT(id != argv.begin() && id != argv.end());
+		return *std::prev(id);
+	};
+	for (const bool structured : {false, true})
+	{
+		fs::remove_all(config);
+		UAM_ASSERT_EQ(flag(chat, structured), std::string("--resume")); // No Claude folder to read proves nothing.
+		fs::create_directories(config);
+		UAM_ASSERT_EQ(flag(chat, structured), std::string("--session-id"));
+		fs::create_directories(config / "projects" / "-some-workspace");
+		UAM_ASSERT_EQ(flag(chat, structured), std::string("--session-id"));
+
+		ChatSession unrecorded = chat;
+		unrecorded.claude_named_session.clear();
+		UAM_ASSERT_EQ(flag(unrecorded, structured), std::string("--resume"));
+		{
+			// The conversation may be in the folder Claude used before, so another folder without it proves nothing.
+			const fs::path other = temp.root / "other-claude";
+			fs::create_directories(other / "projects");
+			ScopedEnvVar other_directory("CLAUDE_CONFIG_DIR", uam::paths::Utf8PathString(other));
+			UAM_ASSERT_EQ(flag(chat, structured), std::string("--resume"));
+		}
+		ChatSession remote = chat;
+		remote.execution_host_id = "ssh-host";
+		UAM_ASSERT_EQ(flag(remote, structured), std::string("--resume"));
+		ChatSession answered = chat;
+		answered.messages.emplace_back();
+		answered.messages.back().role = MessageRole::Assistant;
+		UAM_ASSERT_EQ(flag(answered, structured), std::string("--resume"));
+		ChatSession unloaded = chat;
+		unloaded.messages_loaded = false;
+		unloaded.persisted_message_count = 2;
+		UAM_ASSERT_EQ(flag(unloaded, structured), std::string("--resume"));
+		ChatSession structured_first = chat;
+		structured_first.remote_claude_session_unstarted = true;
+		UAM_ASSERT_EQ(flag(structured_first, structured), std::string("--resume"));
+
+		UAM_ASSERT(uam::io::WriteTextFile(config / "projects" / "-some-workspace" / (chat.native_session_id + ".jsonl"), "{}\n"));
+		UAM_ASSERT_EQ(flag(chat, structured), std::string("--resume"));
+	}
+#endif
+}
+
+UAM_TEST(ClaudeCliViewOpenedFirstLaunchesTheSameSessionAfterPreparation)
+{
+#if UAM_ENABLE_RUNTIME_CLAUDE_CLI
+	TempDir temp("uam-claude-first-terminal");
+	uam::AppState app;
+	app.data_root = temp.root / "data";
+	fs::create_directories(app.data_root);
+	ProviderProfile provider = ProviderProfileStore::DefaultClaudeProfile();
+	provider.output_mode = uam::provider_profile_constants::kOutputModeCli;
+	provider.interactive_command = "\"" + uam::paths::Utf8PathString(PlatformServicesFactory::Instance().process_service.ResolveCurrentExecutablePath()) + "\" --uam-test-opencode-terminal";
+	app.provider_profiles = {provider};
+	app.settings.active_provider_id = provider.id;
+	uam::execution_hosts::Normalize(app.settings.execution_hosts);
+	ChatSession chat;
+	chat.id = "claude-terminal-first";
+	chat.provider_id = provider.id;
+	chat.remote_claude_session_unstarted = true;
+	chat.workspace_directory = uam::paths::Utf8PathString(temp.root);
+	chat.service_tier_explicit = true; // A launch option that is prepared in the background.
+	uam::CliTerminalState terminal;
+	UAM_ASSERT(uam::StartCliTerminalForChat(app, terminal, chat, 24, 80));
+	UAM_ASSERT(!terminal.running && terminal.context_preparation != nullptr);
+	UAM_ASSERT(chat.native_session_id.empty() && terminal.attached_session_id.empty());
+	const std::string pending = terminal.pending_claude_session_id;
+	UAM_ASSERT(!pending.empty());
+	app.cli_context_preparation_tasks.back().worker->join();
+	const bool launched = uam::StartCliTerminalForChat(app, terminal, chat, 24, 80);
+	const bool running = terminal.running;
+	const std::string launch_error = terminal.last_error;
+	const std::string attached = terminal.attached_session_id;
+	uam::StopCliTerminal(terminal, false, uam::CliTerminalStopMode::FastExit);
+	if (!launched) throw std::runtime_error("Claude terminal fixture launch failed: " + launch_error);
+	UAM_ASSERT(running);
+	UAM_ASSERT_EQ(chat.native_session_id, pending);
+	UAM_ASSERT_EQ(attached, pending);
+	UAM_ASSERT(terminal.pending_claude_session_id.empty());
+	const ChatSession saved = ChatRepository::LoadLocalChats(app.data_root).front();
+	UAM_ASSERT_EQ(saved.native_session_id, pending);
+	UAM_ASSERT_EQ(saved.claude_named_session, ClaudeNamedSessionKey(pending));
+#endif
 }
 
 UAM_TEST(NewProviderLaunchesUseTheDefaultIsolatedWorktree)
