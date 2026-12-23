@@ -182,6 +182,8 @@ class StateSerializer
 	static nlohmann::json SerializeResourceReference(const ResourceReference& reference);
 
 	/// Serialise a provider profile.
+	/// <summary>Unused worktrees that wait for an answer, and the chats whose worktree was reduced to its changed files.</summary>
+	static nlohmann::json SerializeWorktreeCleanup(const AppState& app);
 	static nlohmann::json SerializeProvider(const ProviderProfile& profile);
 
   private:

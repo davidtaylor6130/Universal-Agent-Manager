@@ -1,6 +1,7 @@
 #include "app/pr_watch_service.h"
 #include "app/timer_service.h"
 #include "app/agent_run_scheduler.h"
+#include "app/git_worktree_service.h"
 #include "cef/uam_query_handler.h"
 #include "cef/uam_query_handler_async.h"
 #include "cef/uam_query_handler_internal.h"
@@ -1299,6 +1300,11 @@ void UamQueryHandler::HandleStageChatAttachments(CefRefPtr<CefBrowser> browser, 
 	if (workspace_root.empty())
 	{
 		cb->Failure(400, "Chat has no workspace directory.");
+		return;
+	}
+	if (uam::SavedChangesInPlaceOfWorktree(m_app.data_root, *chat))
+	{
+		cb->Failure(409, std::string(uam::kWorktreeReducedMessage));
 		return;
 	}
 	const ExecutionHost* execution_host = uam::execution_hosts::Find(

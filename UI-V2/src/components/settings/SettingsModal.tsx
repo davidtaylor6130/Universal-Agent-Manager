@@ -1,6 +1,7 @@
 import { VcsSettingsSection } from './VcsSettingsSection'
 import { VcsAdapterSettings } from './VcsAdapterSettings'
 import { AutomaticCleanupSettingsSection } from './AutomaticCleanupSettingsSection'
+import { UnusedWorktreesSettingsSection } from './UnusedWorktreesSettingsSection'
 import { StorageCleanupSettingsSection } from './StorageCleanupSettingsSection'
 import { NativeHistorySettings } from './NativeHistorySettings'
 import { DataFolderSettingsSection, type DataFolderSettingsHandle } from './DataFolderSettingsSection'
@@ -1102,6 +1103,12 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
   const changeSectionRef = useRef(changeSection)
   changeSectionRef.current = changeSection
   selectedSectionRef.current = selectedSection
+  const requestedSection = useAppStore((state) => state.requestedSettingsSection)
+  useEffect(() => {
+    if (!requestedSection) return
+    useAppStore.setState({ requestedSettingsSection: null })
+    changeSectionRef.current(requestedSection)
+  }, [requestedSection])
 
   useImperativeHandle(ref, () => ({ requestClose, showMemory: () => changeSection('memory-store') }))
 
@@ -3265,6 +3272,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
             />
           </SettingsSection>
           <AutomaticCleanupSettingsSection ref={automaticCleanupRef} />
+          <UnusedWorktreesSettingsSection />
         </div>
       )
     }

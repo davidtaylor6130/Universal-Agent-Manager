@@ -896,10 +896,35 @@ export interface VcsStorageSettings {
   backupLogRetentionDays: number
   httpCacheClearIntervalDays: number
 }
+/** An unused worktree that holds work and stays until the person answers. `state` names exactly what was shown. */
+export interface WorktreeCleanupQuestion {
+  id: string
+  state: string
+  folder: string
+  source: string
+  branch: string
+  /** The chat that works in it; empty when none does. */
+  chatId: string
+  changed: string[]
+  changedCount: number
+  ignored: string[]
+  ignoredCount: number
+  /** Commits that no other branch holds. */
+  commits: number
+  /** The branch lives in UAM's own snapshot of the folder and goes with it. */
+  snapshot: boolean
+  /** Changed files saved earlier, whose chat no longer exists. */
+  savedCopy: boolean
+  told: boolean
+}
+export interface SavedWorktree { folder: string; savedAt: string; fileCount: number; chatIds: string[] }
+export interface WorktreeCleanup { questions: WorktreeCleanupQuestion[]; saved: SavedWorktree[] }
+export type WorktreeCleanupAnswer = 'told' | 'keep' | 'remove' | 'saveChanges'
 export type VcsSettingsRequest = { gitEnabled: boolean; svnEnabled: boolean } & Partial<Omit<VcsStorageSettings, 'backupLogRetentionDays' | 'httpCacheClearIntervalDays'>>
 export type StorageSettingsRequest = Pick<VcsStorageSettings, 'backupLogRetentionDays' | 'httpCacheClearIntervalDays'>
 
 export interface CppSettings extends VoiceInputSettings, Partial<VcsStorageSettings> {
+  worktreeCleanup?: WorktreeCleanup
   providerAvailability?: ProviderAvailabilityOverride[]
   activeProviderId: string
   theme: StoredTheme

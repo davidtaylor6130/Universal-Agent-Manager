@@ -2518,6 +2518,19 @@ namespace uam
 	// StateSerializer implementation
 	// ---------------------------------------------------------------------------
 
+	nlohmann::json StateSerializer::SerializeWorktreeCleanup(const AppState& app)
+	{
+		nlohmann::json questions = nlohmann::json::array(), saved = nlohmann::json::array();
+		for (const WorktreeCleanupQuestion& question : app.worktree_cleanup_questions)
+			questions.push_back({{"id", question.id}, {"state", question.state}, {"folder", paths::Utf8PathString(question.folder)}, {"source", paths::Utf8PathString(question.source)},
+			    {"branch", question.branch_name}, {"chatId", question.chat_id}, {"changed", question.changed}, {"changedCount", question.changed_count},
+			    {"ignored", question.ignored}, {"ignoredCount", question.ignored_count}, {"commits", question.commits}, {"snapshot", question.snapshot},
+			    {"savedCopy", question.saved_copy}, {"told", question.told}});
+		for (const SavedWorktreeSummary& copy : app.saved_worktrees)
+			if (!copy.chat_ids.empty()) saved.push_back({{"folder", paths::Utf8PathString(copy.folder)}, {"savedAt", copy.saved_at}, {"fileCount", copy.file_count}, {"chatIds", copy.chat_ids}});
+		return {{"questions", std::move(questions)}, {"saved", std::move(saved)}};
+	}
+
 	nlohmann::json StateSerializer::SerializeStartupNativeImports(const StartupNativeImportSnapshot& snapshot)
 	{
 		nlohmann::json candidates = nlohmann::json::array();
@@ -2715,6 +2728,7 @@ namespace uam
 			j["settings"]["computerUseRevocationPending"] = !app.computer_use_revocation_pending_chat_ids.empty();
 			j["settings"]["branchSwitching"] = true;
 			j["settings"]["branchSwitchSystems"] = BranchSwitchSystems();
+			j["settings"]["worktreeCleanup"] = SerializeWorktreeCleanup(app);
 			for (nlohmann::json& host : j["settings"]["executionHosts"])
 			{
 				const ExecutionHost* configured = uam::execution_hosts::Find(app.settings.execution_hosts, host.value("id", ""));
@@ -2845,6 +2859,7 @@ namespace uam
 			j["settings"]["computerUseRevocationPending"] = !app.computer_use_revocation_pending_chat_ids.empty();
 			j["settings"]["branchSwitching"] = true;
 			j["settings"]["branchSwitchSystems"] = BranchSwitchSystems();
+			j["settings"]["worktreeCleanup"] = SerializeWorktreeCleanup(app);
 			for (nlohmann::json& host : j["settings"]["executionHosts"])
 			{
 				const ExecutionHost* configured = uam::execution_hosts::Find(app.settings.execution_hosts, host.value("id", ""));

@@ -17,7 +17,7 @@ import { defaultsForExecutionHost, withSettingsScope } from '../../utils/setting
 import type { Attachment, Message, MessageBranchWitness } from '../../types/message'
 import type { Provider } from '../../types/provider'
 import type { MemoryLevel } from '../../types/memory'
-import type { WindowsPowerShellPreference, CreateSessionOptions, VoiceInputMode, VcsStorageSettings, SvnMirrorPublishResult, SvnMirrorPullResult, SvnMirrorState, ChatFileChangeReceiptsResponse, McpServerConfiguration } from '../cpp/types'
+import type { WindowsPowerShellPreference, CreateSessionOptions, VoiceInputMode, VcsStorageSettings, WorktreeCleanupAnswer, WorktreeCleanupQuestion, SvnMirrorPublishResult, SvnMirrorPullResult, SvnMirrorState, ChatFileChangeReceiptsResponse, McpServerConfiguration } from '../cpp/types'
 import type { CEFResponse } from '../../ipc/cefBridge'
 import { sendWhenRemoteStopSettles, sendToCEF, isCefContext, createRequestId } from '../../ipc/cefBridge'
 import { COMPUTER_USE_ENABLED, SSH_ENABLED } from '../../config/buildFeatures'
@@ -684,6 +684,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
     worktreeRetentionDays: 14,
     backupLogRetentionDays: 14,
     httpCacheClearIntervalDays: 0,
+    worktreeCleanup: { questions: [], saved: [] },
     centralProviderConfiguration: DEFAULT_CENTRAL_PROVIDER_CONFIGURATION,
     mcpServers: [] as McpServerConfiguration[],
     hostScopedSettingsValues: {},
@@ -1558,6 +1559,18 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       }
 
       return failedGitWorktreeResult('Git worktree actions require the desktop runtime.')
+    },
+
+    answerWorktreeCleanup: async (question: Pick<WorktreeCleanupQuestion, 'id' | 'state'>, answer: WorktreeCleanupAnswer) => {
+      if (!isCefContext()) return 'Worktree cleanup requires the desktop runtime.'
+      const response = await sendToCEF({ action: 'answerWorktreeCleanup', payload: { id: question.id, state: question.state, answer } })
+      return response.ok ? '' : response.error || 'UAM could not carry out your answer.'
+    },
+
+    restoreChatWorktree: async (id: string) => {
+      if (!isCefContext()) return 'Worktree cleanup requires the desktop runtime.'
+      const response = await sendToCEF({ action: 'restoreChatWorktree', payload: { chatId: id } })
+      return response.ok ? '' : response.error || 'UAM could not restore the worktree.'
     },
 
     portChatWorktreeChanges: async (id: string): Promise<GitWorktreeResult> => {

@@ -8,11 +8,15 @@
 #include "common/platform/platform_services.h"
 #include "common/utils/diagnostic_log.h"
 #include "common/utils/hash_utils.h"
+#include "common/utils/io_utils.h"
 #include "common/utils/shell_escape.h"
 #include "common/vcs/git_command.h"
 #include "common/utils/string_utils.h"
 
 #include <deque>
+#include <mutex>
+#include <nlohmann/json.hpp>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace uam
@@ -32,6 +36,54 @@ namespace uam
 			return name.size() > kManagedSnapshotPrefix.size() && name.size() <= kManagedSnapshotPrefix.size() + 16 && name.starts_with(kManagedSnapshotPrefix) &&
 			    name.find_first_not_of("0123456789abcdef", kManagedSnapshotPrefix.size()) == std::string::npos;
 		}
+
+		/// What the person has been told about and chose to keep, by folder key: `{ folder, activity, kept }`.
+		std::filesystem::path AnswersPath(const std::filesystem::path& data_root) { return data_root / "worktrees" / "cleanup-answers.json"; }
+
+		std::mutex& AnswersMutex()
+		{
+			static std::mutex mutex;
+			return mutex;
+		}
+
+		nlohmann::json LoadAnswers(const std::filesystem::path& data_root)
+		{
+			std::string text;
+			if (!io::TryReadTextFile(AnswersPath(data_root), text)) return nlohmann::json::object();
+			nlohmann::json answers = nlohmann::json::parse(text, nullptr, false);
+			return answers.is_object() ? answers : nlohmann::json::object();
+		}
+
+		/// Marks `question` told, or drops it when the person keeps the folder and has not used it since.
+		bool StillAsks(const nlohmann::json& answers, WorktreeCleanupQuestion& question)
+		{
+			const auto found = answers.find(question.id);
+			if (found == answers.end() || !found->is_object() || !found->contains("activity") || (*found)["activity"] != question.activity) return true;
+			question.told = true;
+			return !found->contains("kept") || (*found)["kept"] != true;
+		}
+
+		bool SaveAnswers(const std::filesystem::path& data_root, const std::vector<WorktreeCleanupQuestion>& questions, const bool kept)
+		{
+			const std::lock_guard<std::mutex> lock(AnswersMutex());
+			nlohmann::json answers = LoadAnswers(data_root);
+			for (auto it = answers.begin(); it != answers.end();)
+			{
+				const std::string folder = it->is_object() && it->contains("folder") && (*it)["folder"].is_string() ? (*it)["folder"].get<std::string>() : std::string();
+				if (folder.empty() || !paths::PathExistsNoThrow(paths::PathFromUtf8(folder))) it = answers.erase(it);
+				else ++it;
+			}
+			for (const WorktreeCleanupQuestion& question : questions)
+			{
+				// Being told again never undoes a decision to keep.
+				WorktreeCleanupQuestion known = question;
+				if (!kept && !StillAsks(answers, known)) continue;
+				answers[question.id] = {{"folder", paths::Utf8PathString(question.folder)}, {"activity", question.activity}, {"kept", kept}};
+			}
+			return paths::CreateDirectoriesNoThrow(data_root / "worktrees") && io::AtomicWriteFile(AnswersPath(data_root), answers.dump(2) + "\n");
+		}
+
+		std::string ActivityText(const std::filesystem::file_time_type time) { return std::to_string(time.time_since_epoch().count()); }
 	}
 
 	WorktreeRetentionService::~WorktreeRetentionService() { Stop(); }
@@ -57,13 +109,20 @@ namespace uam
 		if (app.folders_load.Unrecovered() || app.resource_collections_load.Unrecovered()) return false;
 		snapshot.data_root = app.data_root;
 		snapshot.retention_days = app.settings.worktree_retention_days;
-		std::unordered_set<std::string> chat_ids;
+		std::unordered_set<std::string> chat_ids, running;
+		for (const std::unique_ptr<AcpSessionState>& session : app.acp_sessions) if (session) running.insert(session->chat_id);
+		for (const std::unique_ptr<CliTerminalState>& terminal : app.cli_terminals)
+			if (terminal) running.insert({terminal->frontend_chat_id, terminal->attached_chat_id});
 		for (const ChatSession& chat : app.chats)
 		{
 			chat_ids.insert(chat.id);
 			if (!paths::IsControllerLocalWorkspace(chat)) continue;
 			for (const std::string* path : {&chat.workspace_directory, &chat.workspace_worktree_directory, &chat.workspace_source_directory})
 				if (!path->empty()) snapshot.protected_paths.push_back(paths::PathFromUtf8(*path));
+			if (paths::IsGitWorktreeIsolated(chat) && !chat.workspace_worktree_directory.empty() && !running.contains(chat.id))
+				snapshot.chat_worktrees.push_back({chat.id, paths::PathFromUtf8(chat.workspace_worktree_directory)});
+			else if (running.contains(chat.id) && !chat.workspace_worktree_directory.empty())
+				snapshot.running_folders.push_back(paths::PathFromUtf8(chat.workspace_worktree_directory));
 		}
 		// Archived agent transcripts are deliberately excluded from the sidebar catalogue.
 		for (const AgentRun& run : app.agent_runs)
@@ -76,6 +135,7 @@ namespace uam
 		{
 			if (!paths::IsControllerLocalWorkspace(folder) || folder.directory.empty()) continue;
 			snapshot.protected_paths.push_back(paths::PathFromUtf8(folder.directory));
+			snapshot.workspace_folders.push_back(paths::PathFromUtf8(folder.directory));
 		}
 		for (const std::unique_ptr<AcpSessionState>& session : app.acp_sessions)
 		{
@@ -143,6 +203,16 @@ namespace uam
 		return true;
 	}
 
+	std::vector<std::filesystem::path> WorktreeRetentionService::OtherProtectedPaths(const Snapshot& snapshot,
+	    const std::vector<std::filesystem::path>& protected_paths, const std::filesystem::path& folder)
+	{
+		std::vector<std::filesystem::path> others = snapshot.running_folders;
+		const std::string key = WorktreeFolderKey(folder);
+		for (const std::filesystem::path& path : protected_paths) if (WorktreeFolderKey(path) != key) others.push_back(path);
+		others.insert(others.end(), snapshot.workspace_folders.begin(), snapshot.workspace_folders.end());
+		return others;
+	}
+
 	std::size_t WorktreeRetentionService::PrunePortPatches(const Snapshot& snapshot, std::stop_token stop)
 	{
 		// A patch is written for every port; after a failed apply its path is shown so it can be applied by hand within the retention period.
@@ -173,6 +243,9 @@ namespace uam
 		if (const std::size_t patches = PrunePortPatches(snapshot, stop); patches > 0)
 			diagnostics::Write("[retention] Removed " + std::to_string(patches) + " port patch file(s) older than the retention period.");
 		const GitWorktreeService worktrees;
+		const nlohmann::json answers = LoadAnswers(snapshot.data_root);
+		std::unordered_map<std::string, std::string> chat_by_folder;
+		for (const ChatWorktree& chat : snapshot.chat_worktrees) chat_by_folder.emplace(WorktreeFolderKey(chat.folder), chat.chat_id);
 		const std::filesystem::path storage = snapshot.data_root / "worktrees";
 		if (paths::IsLinkOrReparsePointNoThrow(storage) || paths::IsLinkOrReparsePointNoThrow(snapshot.data_root)) return result;
 		std::error_code error;
@@ -240,22 +313,227 @@ namespace uam
 						// A plain-folder snapshot's repository lives in this bucket; its worktrees follow the same rules.
 						const std::string source_name = paths::Utf8PathString(source.filename());
 						const bool managed_source = IsManagedSnapshotName(source_name) && paths::Utf8PathString(source.parent_path().filename()) == key;
-						if ((managed_source ? protected_snapshot_names.contains(source_name) : hashing::Hex64(hashing::Fnv1a64(paths::NormalizedPortablePathString(source))) != key) ||
+						const auto chat = chat_by_folder.find(WorktreeFolderKey(path));
+						const bool owned = chat != chat_by_folder.end();
+						if ((managed_source ? protected_snapshot_names.contains(source_name) && !owned : hashing::Hex64(hashing::Fnv1a64(paths::NormalizedPortablePathString(source))) != key) ||
 						    paths::IsSameOrInsideRoot(path, source)) continue;
 						GitWorktreeRetentionCandidate candidate;
-						if (worktrees.InspectRetentionCandidate(snapshot.data_root, source, path, protected_paths, candidate, stop, snapshot.retention_days))
-							result.candidates.push_back({source, std::move(candidate)});
+						GitWorktreeUnsavedWork work;
+						if (!worktrees.InspectRetentionCandidate(snapshot.data_root, source, path, owned ? OtherProtectedPaths(snapshot, protected_paths, path) : protected_paths,
+						        candidate, stop, snapshot.retention_days, &work)) break;
+						if (!work.Any())
+						{
+							if (!owned) result.candidates.push_back({source, std::move(candidate)});
+							break;
+						}
+						std::filesystem::file_time_type activity = candidate.activity_at;
+						if (owned)
+						{
+							// A conversation that changed no file still used its worktree.
+							std::error_code time_error;
+							const std::filesystem::file_time_type saved = std::filesystem::last_write_time(AppPaths::UamChatFilePath(snapshot.data_root, chat->second), time_error);
+							if (!time_error && saved >= std::filesystem::file_time_type::clock::now() - std::chrono::hours(24 * snapshot.retention_days)) break;
+							if (!time_error) activity = std::max(activity, saved);
+						}
+						// Only ignored files: left alone without a question.
+						if (work.changed_count == 0 && work.commits == 0) break;
+						WorktreeCleanupQuestion question;
+						question.id = WorktreeFolderKey(path);
+						question.state = work.state;
+						question.activity = ActivityText(activity);
+						question.folder = candidate.directory;
+						question.source = source;
+						question.branch_name = candidate.branch_name;
+						question.chat_id = owned ? chat->second : std::string();
+						question.changed = std::move(work.changed);
+						question.changed_count = work.changed_count;
+						question.ignored = std::move(work.ignored);
+						question.ignored_count = work.ignored_count;
+						question.commits = work.commits;
+						question.snapshot = managed_source;
+						if (StillAsks(answers, question)) result.questions.push_back(std::move(question));
 						break;
 					}
 				}
 			}
 		}
+		// Files saved from a worktree stay while any chat can put them back. After that they are asked about like the worktree they came from.
+		RemoveAbandonedSavedWorktreeWork(snapshot.data_root, stop);
+		std::unordered_set<std::string> used;
+		for (const std::filesystem::path& path : protected_paths) used.insert(WorktreeFolderKey(path));
+		for (const SavedWorktreeChanges& saved : ListSavedWorktreeChanges(snapshot.data_root))
+		{
+			std::error_code time_error;
+			const std::filesystem::file_time_type saved_at = std::filesystem::last_write_time(saved.folder / "copy.json", time_error);
+			if (used.contains(saved.id) || time_error || saved_at >= std::filesystem::file_time_type::clock::now() - std::chrono::hours(24 * snapshot.retention_days)) continue;
+			WorktreeCleanupQuestion question;
+			question.id = "saved-" + saved.id;
+			question.state = saved.files_tree + saved.staged_tree;
+			question.activity = ActivityText(saved_at);
+			question.folder = saved.folder;
+			question.source = saved.repository;
+			question.branch_name = saved.branch_name;
+			question.changed_count = saved.file_count;
+			question.saved_copy = true;
+			if (StillAsks(answers, question)) result.questions.push_back(std::move(question));
+		}
+		std::ranges::sort(result.questions, {}, &WorktreeCleanupQuestion::folder);
+		result.discovered = true;
 		return result;
 	}
 
-	void WorktreeRetentionService::Poll(const AppState& app, std::chrono::steady_clock::time_point now)
+	bool WorktreeRetentionService::RefreshSavedWorktrees(AppState& app)
 	{
-		if (m_stop.stop_requested()) return;
+		std::vector<SavedWorktreeSummary> saved;
+		for (SavedWorktreeChanges& copy : ListSavedWorktreeChanges(app.data_root))
+			if (!paths::PathExistsNoThrow(copy.worktree)) saved.push_back({copy.id, std::move(copy.folder), std::move(copy.saved_at), copy.file_count, {}});
+		if (!saved.empty())
+			for (const ChatSession& chat : app.chats)
+			{
+				if (!paths::IsControllerLocalWorkspace(chat) || !paths::IsGitWorktreeIsolated(chat)) continue;
+				const std::string key = WorktreeFolderKey(paths::PathFromUtf8(chat.workspace_worktree_directory));
+				for (SavedWorktreeSummary& copy : saved) if (copy.id == key) copy.chat_ids.push_back(chat.id);
+			}
+		if (saved == app.saved_worktrees) return false;
+		app.saved_worktrees = std::move(saved);
+		return true;
+	}
+
+	std::shared_ptr<WorktreeRetentionService::AnswerTask> WorktreeRetentionService::Begin(AppState& app, const WorktreeCleanupAnswer answer,
+	    const std::string& id, const std::string& state, std::string& error)
+	{
+		const std::shared_ptr<AnswerTask> task = std::make_shared<AnswerTask>();
+		task->answer = answer;
+		for (const WorktreeCleanupQuestion& question : app.worktree_cleanup_questions)
+			if ((answer == WorktreeCleanupAnswer::Told && id.empty()) || (question.id == id && question.state == state)) task->questions.push_back(question);
+		if (task->questions.empty()) { error = "This worktree changed since you were asked. It was kept."; return {}; }
+		const std::shared_ptr<Snapshot> snapshot = std::make_shared<Snapshot>();
+		snapshot->data_root = app.data_root;
+		task->snapshot = snapshot;
+		if (answer == WorktreeCleanupAnswer::Told || answer == WorktreeCleanupAnswer::Keep) return task;
+		const WorktreeCleanupQuestion& question = task->questions.front();
+		constexpr const char* busy = "UAM is busy with another worktree. Try again shortly.";
+		if (question.ignored_count > question.ignored.size())
+		{
+			error = "This worktree holds too many ignored files to name them all here. Remove it yourself if none of them matter.";
+			return {};
+		}
+		if (!Capture(app, *snapshot)) { error = busy; return {}; }
+		if (question.saved_copy)
+		{
+			if (answer != WorktreeCleanupAnswer::Remove) { error = "These files are already saved."; return {}; }
+		}
+		else if (question.chat_id.empty() && answer == WorktreeCleanupAnswer::SaveChanges)
+		{
+			error = "No chat uses this worktree, so there is nowhere to put its files back from.";
+			return {};
+		}
+		else if (!question.chat_id.empty())
+		{
+			for (const ChatWorktree& chat : snapshot->chat_worktrees) if (WorktreeFolderKey(chat.folder) == question.id) task->chat_ids.push_back(chat.chat_id);
+			if (std::ranges::find(task->chat_ids, question.chat_id) == task->chat_ids.end()) { error = "The chat is using this worktree, so it was kept."; return {}; }
+			if (std::ranges::any_of(task->chat_ids, [&](const std::string& chat) { return app.pending_chat_save_at_by_chat_id.contains(chat) || app.pending_chat_save_tasks.contains(chat); })) { error = busy; return {}; }
+			if (answer == WorktreeCleanupAnswer::Remove) { task->discard_chat_id = question.chat_id; return task; }
+		}
+		task->lease = app.worktree_retention_gate.TryAcquireCleanup();
+		if (!task->lease) { error = busy; return {}; }
+		return task;
+	}
+
+	std::shared_ptr<WorktreeRetentionService::AnswerTask> WorktreeRetentionService::BeginRestore(AppState& app, const ChatSession& chat, std::string& error)
+	{
+		const std::shared_ptr<AnswerTask> task = std::make_shared<AnswerTask>();
+		task->answer = WorktreeCleanupAnswer::Restore;
+		task->saved = SavedChangesInPlaceOfWorktree(app.data_root, chat);
+		if (!task->saved) { error = "This chat has no saved worktree to restore."; return {}; }
+		task->lease = app.worktree_retention_gate.TryAcquireMutation();
+		if (!task->lease) { error = "UAM is busy with another worktree. Try again shortly."; return {}; }
+		const std::shared_ptr<Snapshot> snapshot = std::make_shared<Snapshot>();
+		snapshot->data_root = app.data_root;
+		task->snapshot = snapshot;
+		for (const ChatSession& other : app.chats)
+			if (paths::IsControllerLocalWorkspace(other) && paths::IsGitWorktreeIsolated(other) &&
+			    WorktreeFolderKey(paths::PathFromUtf8(other.workspace_worktree_directory)) == task->saved->id) task->chat_ids.push_back(other.id);
+		if (std::ranges::any_of(task->chat_ids, [&](const std::string& id) { return app.worktree_operation_chat_ids.contains(id); })) { error = "Wait for the chat's workspace operation to finish."; return {}; }
+		return task;
+	}
+
+	bool WorktreeRetentionService::StillAsShown(const AnswerTask& task)
+	{
+		const WorktreeCleanupQuestion& question = task.questions.front();
+		GitWorktreeRetentionCandidate candidate;
+		GitWorktreeUnsavedWork work;
+		return GitWorktreeService().InspectRetentionCandidate(task.snapshot->data_root, question.source, question.folder,
+		    OtherProtectedPaths(*task.snapshot, task.snapshot->protected_paths, question.folder), candidate, {}, task.snapshot->retention_days, &work) && work.state == question.state;
+	}
+
+	bool WorktreeRetentionService::Run(AnswerTask& task, std::string& error, const GitWorktreeService& worktrees, std::stop_token stop)
+	{
+		const std::shared_ptr<WorkspaceLeaseGate::Lease> lease = std::move(task.lease);
+		const std::filesystem::path& data_root = task.snapshot->data_root;
+		if (task.answer == WorktreeCleanupAnswer::Told || task.answer == WorktreeCleanupAnswer::Keep)
+		{
+			if (SaveAnswers(data_root, task.questions, task.answer == WorktreeCleanupAnswer::Keep)) return true;
+			error = "Your answer could not be saved. The worktree stays.";
+			return false;
+		}
+		if (task.answer == WorktreeCleanupAnswer::Restore)
+		{
+			const bool restored = worktrees.RestoreSavedWorktree(data_root, *task.saved, error, stop);
+			diagnostics::Write(std::string("[retention] ") + (restored ? "Restored " : "Could not restore ") + paths::Utf8PathString(task.saved->worktree) + (restored ? "." : ": " + error));
+			return restored;
+		}
+		const WorktreeCleanupQuestion& question = task.questions.front();
+		error = "This worktree changed since you were asked, or could not be checked. It was kept.";
+		// Chats stored but not listed count too, and may have started using the folder since the question was made.
+		std::vector<std::filesystem::path> protected_paths = task.snapshot->protected_paths;
+		std::unordered_set<std::string> protected_snapshot_names = task.snapshot->protected_snapshot_names;
+		if (!ProtectProcessWorkspace(data_root, protected_paths) || !ProtectStoredWorkspaces(*task.snapshot, protected_paths, protected_snapshot_names, stop)) return false;
+		if (question.saved_copy)
+		{
+			for (const SavedWorktreeChanges& saved : ListSavedWorktreeChanges(data_root))
+			{
+				if (saved.folder != question.folder || saved.files_tree + saved.staged_tree != question.state ||
+				    std::ranges::any_of(protected_paths, [&](const std::filesystem::path& path) { return WorktreeFolderKey(path) == saved.id; })) continue;
+				if (!RemoveSavedWorktreeChanges(saved)) { error = "The saved files could not be deleted."; return false; }
+				error.clear();
+				return true;
+			}
+			return false;
+		}
+		if (!question.chat_id.empty()) protected_paths = OtherProtectedPaths(*task.snapshot, protected_paths, question.folder);
+		GitWorktreeRetentionCandidate candidate;
+		GitWorktreeUnsavedWork work;
+		if (!worktrees.InspectRetentionCandidate(data_root, question.source, question.folder, protected_paths, candidate, stop, task.snapshot->retention_days, &work) || work.state != question.state) return false;
+		std::filesystem::path tombstone;
+		const bool removed = task.answer == WorktreeCleanupAnswer::SaveChanges
+		    ? worktrees.SaveChangesAndRemoveWorktree(data_root, question.source, candidate, protected_paths, *lease, task.snapshot->retention_days, question.state, tombstone, error, stop)
+		    : worktrees.RemoveRetentionCandidate(data_root, question.source, candidate, protected_paths, *lease, stop, task.snapshot->retention_days, &tombstone, question.state);
+		diagnostics::Write(std::string("[retention] ") + (removed ? task.answer == WorktreeCleanupAnswer::SaveChanges ? "Saved the changed files of and removed " : "Removed as answered " : "Kept ") +
+		    paths::Utf8PathString(question.folder) + (removed ? "; branch " + question.branch_name + " remains." : ": " + error));
+		if (removed) { error.clear(); task.tombstone = tombstone; }
+		return removed;
+	}
+
+	void WorktreeRetentionService::Finish(AppState& app, const AnswerTask& task, const bool done)
+	{
+		if (done)
+		{
+			++app.worktree_cleanup_answers;
+			for (const WorktreeCleanupQuestion& answered : task.questions)
+				if (task.answer == WorktreeCleanupAnswer::Told)
+				{
+					for (WorktreeCleanupQuestion& question : app.worktree_cleanup_questions) if (question.id == answered.id && question.activity == answered.activity) question.told = true;
+				}
+				else std::erase_if(app.worktree_cleanup_questions, [&](const WorktreeCleanupQuestion& question) { return question.id == answered.id; });
+		}
+		(void)RefreshSavedWorktrees(app);
+	}
+
+	bool WorktreeRetentionService::Poll(AppState& app, std::chrono::steady_clock::time_point now)
+	{
+		if (m_stop.stop_requested()) return false;
+		bool changed = false;
 		if (m_policyRoot != app.data_root || m_policyDays != app.settings.worktree_retention_days ||
 		    m_policyEnabled != app.settings.worktree_cleanup_enabled || m_policyGitEnabled != app.settings.git_enabled)
 		{
@@ -266,37 +544,51 @@ namespace uam
 			m_policyEnabled = app.settings.worktree_cleanup_enabled;
 			m_policyGitEnabled = app.settings.git_enabled;
 			++m_policyRevision;
+			// Changing the age or switching cleanup off takes the questions back; the next scan asks again where it still applies.
+			changed = !app.worktree_cleanup_questions.empty();
+			app.worktree_cleanup_questions.clear();
+			changed = RefreshSavedWorktrees(app) || changed;
 			if (m_policyRevision > 1) m_nextScan = now;
 			m_nextCapture = {};
 		}
 		if (m_worker.valid())
 		{
-			if (m_worker.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+			if (m_worker.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return changed;
 			try
 			{
 				Result result = m_worker.get();
-				if (!m_removing && m_workerRevision == m_policyRevision) m_candidates = std::move(result.candidates);
+				if (!m_removing && m_workerRevision == m_policyRevision)
+				{
+					m_candidates = std::move(result.candidates);
+					if (m_workerAnswers != app.worktree_cleanup_answers) m_nextScan = now;
+					else if (result.discovered && result.questions != app.worktree_cleanup_questions)
+					{
+						app.worktree_cleanup_questions = std::move(result.questions);
+						changed = true;
+					}
+					changed = RefreshSavedWorktrees(app) || changed;
+				}
 			}
 			catch (const std::exception& exception) { diagnostics::Write("[retention] Cleanup failed: " + std::string(exception.what())); }
 			m_removing = false;
 		}
-		if (!app.settings.git_enabled || !app.settings.worktree_cleanup_enabled) return;
+		if (!app.settings.git_enabled || !app.settings.worktree_cleanup_enabled) return changed;
 		Snapshot snapshot;
-		if (m_candidates.empty() && now < m_nextScan) return;
+		if (m_candidates.empty() && now < m_nextScan) return changed;
 		const std::array<std::size_t, 5> capture_shape{app.chats.size(), app.acp_sessions.size(), app.cli_terminals.size(),
 		    app.agent_runs.size(), app.worktree_operation_chat_ids.size()};
-		if (now < m_nextCapture && capture_shape == m_refusedCaptureShape) return;
+		if (now < m_nextCapture && capture_shape == m_refusedCaptureShape) return changed;
 		std::shared_ptr<WorkspaceLeaseGate::Lease> lease;
 		if (!m_candidates.empty())
 		{
 			lease = app.worktree_retention_gate.TryAcquireCleanup();
-			if (!lease) return;
+			if (!lease) return changed;
 		}
 		if (!Capture(app, snapshot))
 		{
 			m_nextCapture = now + std::chrono::seconds(30);
 			m_refusedCaptureShape = capture_shape;
-			return;
+			return changed;
 		}
 		try
 		{
@@ -305,6 +597,7 @@ namespace uam
 			if (m_candidates.empty())
 			{
 				m_nextScan = now + std::chrono::hours(6);
+				m_workerAnswers = app.worktree_cleanup_answers;
 				m_worker = std::async(std::launch::async, [snapshot = std::move(snapshot), stop = m_policyStop.get_token()]() { return Discover(snapshot, stop); });
 			}
 			else
@@ -349,5 +642,6 @@ namespace uam
 			m_removing = false;
 			diagnostics::Write("[retention] Cleanup could not start: " + std::string(exception.what()));
 		}
+		return changed;
 	}
 }

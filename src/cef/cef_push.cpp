@@ -225,6 +225,7 @@ namespace
 	{
 		nlohmann::json settings = uam::settings_frontend_json::SerializeLiveSettingsFields(app.settings, app.memory_last_status);
 		settings["computerUseRevocationPending"] = !app.computer_use_revocation_pending_chat_ids.empty();
+		settings["worktreeCleanup"] = uam::StateSerializer::SerializeWorktreeCleanup(app);
 		return settings;
 	}
 

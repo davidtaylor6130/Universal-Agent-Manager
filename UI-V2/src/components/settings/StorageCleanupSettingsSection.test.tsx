@@ -3,6 +3,8 @@ import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AutomaticCleanupSettingsSection, type AutomaticCleanupSettingsSectionHandle } from './AutomaticCleanupSettingsSection'
 import { StorageCleanupSettingsSection } from './StorageCleanupSettingsSection'
+import { UnusedWorktreesSettingsSection } from './UnusedWorktreesSettingsSection'
+import { sanitizeCppAppState } from '../../store/cpp/sanitizers'
 import { useAppStore } from '../../store/useAppStore'
 import { reportAppFailure } from '../../utils/appFailure'
 vi.mock('../../utils/appFailure', async importOriginal => ({ ...await importOriginal<typeof import('../../utils/appFailure')>(), reportAppFailure: vi.fn() }));
@@ -106,6 +108,58 @@ describe('Cleanup policy controls', () => {
       expect(requests).toHaveLength(2)
       expect(requests[1]).toEqual({ action: 'setVcsSettings', payload: { gitEnabled: true, svnEnabled: true, worktreeCleanupEnabled: false, worktreeRetentionDays: 14 } })
       expect(button(host, 'Save cleanup settings').disabled).toBe(true)
+    } finally { act(() => root.unmount()) }
+  })
+})
+
+describe('Unused worktrees with work in them', () => {
+  const base = { id: 'one', state: 's1', folder: '/data/worktrees/one', source: '/repo', branch: 'uam/one', chatId: '', changed: ['src/app.ts'], changedCount: 1, ignored: [] as string[], ignoredCount: 0, commits: 2, snapshot: false, savedCopy: false, told: true }
+  function mountQuestions(...questions: (typeof base)[]) {
+    useAppStore.setState({ worktreeCleanup: { questions, saved: [] }, sessions: [{ id: 'chat', name: 'Fix login' }] as never })
+    const answers: Record<string, unknown>[] = []
+    const reply = { error: '' }
+    window.cefQuery = ({ request, onSuccess, onFailure }) => { answers.push(JSON.parse(request).payload); if (reply.error) onFailure(409, reply.error); else onSuccess('{}') }
+    const host = document.createElement('div'); document.body.appendChild(host)
+    const root = createRoot(host); act(() => root.render(<UnusedWorktreesSettingsSection />))
+    return { host, root, answers, reply, labelled: (label: string) => host.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`) }
+  }
+
+  it('shows nothing without questions and drops malformed ones from native state', () => {
+    const { host, root } = mountQuestions()
+    expect(host.textContent).toBe('')
+    act(() => root.unmount())
+    const state = sanitizeCppAppState({ settings: { worktreeCleanup: { questions: [base, { folder: '/x' }, 4], saved: [{ folder: '/data/worktrees/two', savedAt: 't', fileCount: 3, chatIds: ['chat', 1] }] } } })
+    expect(state?.settings.worktreeCleanup).toEqual({ questions: [base], saved: [{ folder: '/data/worktrees/two', savedAt: 't', fileCount: 3, chatIds: ['chat'] }] })
+  })
+  it('names every ignored file and what stays before removing, and removes only after the confirmation', async () => {
+    const { host, root, answers, reply, labelled } = mountQuestions({ ...base, ignored: ['.env'], ignoredCount: 1 })
+    try {
+      expect(host.textContent).toContain('1 changed file, 2 commits on no other branch, 1 ignored file')
+      expect(labelled('Keep only the changed files of one')).toBeNull()
+      act(() => labelled('Remove one')!.click())
+      expect(answers).toEqual([])
+      for (const text of ['src/app.ts', '.env', 'Its 2 commits stay on branch uam/one.']) expect(document.body.textContent).toContain(text)
+      act(() => button(document.body, 'Cancel').click())
+      expect(answers).toEqual([])
+      act(() => labelled('Remove one')!.click())
+      reply.error = 'This worktree changed since you were asked.'
+      await act(async () => button(document.body, 'Remove worktree').click())
+      expect(document.body.textContent).toContain('This worktree changed since you were asked.')
+      reply.error = ''
+      await act(async () => button(document.body, 'Remove worktree').click())
+      expect(answers).toEqual(Array(2).fill({ id: 'one', state: 's1', answer: 'remove' }))
+    } finally { act(() => root.unmount()) }
+  })
+  it('keeps at once, offers the smaller copy only for a chat, and never removes ignored files it cannot name', async () => {
+    const { root, answers, labelled } = mountQuestions({ ...base, chatId: 'chat' }, { ...base, id: 'many', folder: '/data/worktrees/many', ignored: ['a'], ignoredCount: 2 })
+    try {
+      expect(labelled('Remove many')!.disabled).toBe(true)
+      expect(labelled('Keep only the changed files of many')).toBeNull()
+      act(() => labelled('Keep only the changed files of Fix login')!.click())
+      expect(answers).toEqual([])
+      await act(async () => button(document.body, 'Save files and remove folder').click())
+      await act(async () => labelled('Keep many')!.click())
+      expect(answers).toEqual([{ id: 'one', state: 's1', answer: 'saveChanges' }, { id: 'many', state: 's1', answer: 'keep' }])
     } finally { act(() => root.unmount()) }
   })
 })

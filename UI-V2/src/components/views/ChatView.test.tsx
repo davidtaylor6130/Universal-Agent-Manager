@@ -10585,6 +10585,28 @@ describe('ChatView', () => {
     host.remove()
   })
 
+  it('says how to restore a worktree whose folder was removed and does it', async () => {
+    const original = useAppStore.getState().restoreChatWorktree
+    const restoreChatWorktree = vi.fn(async () => 'The folder is in use.')
+    useAppStore.setState({ restoreChatWorktree, worktreeCleanup: { questions: [], saved: [{ folder: '/data/worktrees/other', savedAt: '', fileCount: 1, chatIds: ['chat-2'] }] } })
+    const host = document.createElement('div'); document.body.appendChild(host)
+    const root = createRoot(host)
+    try {
+      act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
+      const restore = () => Array.from(host.querySelectorAll('button')).find((button) => button.textContent === 'Restore worktree')
+      expect(restore()).toBeUndefined()
+      act(() => useAppStore.setState({ worktreeCleanup: { questions: [], saved: [{ folder: '/data/worktrees/one', savedAt: '', fileCount: 3, chatIds: ['chat-1'] }] } }))
+      expect(host.textContent).toContain('Restore puts the folder back with its 3 changed files.')
+      await act(async () => restore()!.click())
+      expect(restoreChatWorktree).toHaveBeenCalledExactlyOnceWith('chat-1')
+      expect(reportedText()).toContain('The worktree was not restored. The folder is in use.')
+      expect(restore()).toBeTruthy()
+    } finally {
+      act(() => root.unmount()); host.remove()
+      useAppStore.setState({ restoreChatWorktree: original, worktreeCleanup: { questions: [], saved: [] } })
+    }
+  })
+
   it('clears transient worktree action messages when the active chat changes', async () => {
     const originalDiscardChatWorktreeChanges = useAppStore.getState().discardChatWorktreeChanges
     const discardChatWorktreeChanges = vi.fn(() => Promise.resolve({ ok: true, message: 'Discarded changes in the chat worktree.', patchPath: '' }))

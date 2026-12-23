@@ -162,6 +162,7 @@ export function createUiSlice(set: ZustandSet, get: ZustandGet, inCef: boolean) 
     newChatFolderId: null as string | null,
     newChatWorktreeContext: null as NewChatWorktreeContext | null,
     isSettingsOpen: false,
+    requestedSettingsSection: null,
     settingsScopeHostId: '*',
     sidebarCollapsed: storedShellLayout.sidebarCollapsed,
     commitPanelOpen: storedShellLayout.commitPanelOpen,
@@ -426,8 +427,9 @@ export function createUiSlice(set: ZustandSet, get: ZustandGet, inCef: boolean) 
     setSettingsOpen: (open: boolean) => {
       // Retire embedded memory before closing, so it cannot reappear as a standalone overlay.
       if (!open && get().isSettingsOpen) get().closeMemoryLibrary()
-      set({ isSettingsOpen: open })
+      set({ isSettingsOpen: open, ...(!open && { requestedSettingsSection: null }) })
     },
+    openSettingsSection: (section: 'chat-data') => set({ isSettingsOpen: true, requestedSettingsSection: section }),
     setWorkingDisplayMode: (workingDisplayMode: 'compact' | 'verbose') => set((state: AppState) => {
       writeStoredAppShellLayout({ ...state, workingDisplayMode })
       return { workingDisplayMode }

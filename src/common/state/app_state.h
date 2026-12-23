@@ -1612,12 +1612,51 @@ namespace uam
 	/// Test seam: builds the reader that asks one computer for its load on the sampling thread.
 	using HostLoadReaderFactoryBuilder = std::function<host_load::ReaderFactory(const ExecutionHost&)>;
 
+	/// An unused worktree that still holds work, or files saved from one whose chat is gone. It stays until the person decides.
+	struct WorktreeCleanupQuestion
+	{
+		/// WorktreeFolderKey of the folder.
+		std::string id;
+		/// An answer counts only while this and `activity` are what they were when the question was shown.
+		std::string state;
+		std::string activity;
+		std::filesystem::path folder;
+		std::filesystem::path source;
+		std::string branch_name;
+		/// The chat that works in it; empty when none does.
+		std::string chat_id;
+		std::vector<std::string> changed;
+		std::size_t changed_count = 0;
+		std::vector<std::string> ignored;
+		std::size_t ignored_count = 0;
+		std::size_t commits = 0;
+		/// The branch lives in UAM's own snapshot of the source folder, which goes when its chat stops using it.
+		bool snapshot = false;
+		bool saved_copy = false;
+		bool told = false;
+		bool operator==(const WorktreeCleanupQuestion&) const = default;
+	};
+	/// Changed files saved from a worktree whose folder was removed, and the chats that need it back before they can work.
+	struct SavedWorktreeSummary
+	{
+		std::string id;
+		std::filesystem::path folder;
+		std::string saved_at;
+		std::size_t file_count = 0;
+		std::vector<std::string> chat_ids;
+		bool operator==(const SavedWorktreeSummary&) const = default;
+	};
+
 	struct AppState
 	{
 		/// True while the desktop window is open but the saved chat list is still loading off the app thread.
 		/// Bridge requests wait for it, so no action can see or change the not-yet-loaded chats.
 		bool startup_state_loading = false;
 		WorkspaceLeaseGate worktree_retention_gate;
+		std::vector<WorktreeCleanupQuestion> worktree_cleanup_questions;
+		std::vector<SavedWorktreeSummary> saved_worktrees;
+		/// Counts answers, so a scan that began before one does not bring its question back.
+		std::uint64_t worktree_cleanup_answers = 0;
 		std::shared_ptr<StorageRetentionService> storage_retention_service;
 		/// Pull request watches for every chat; null in tools and tests that do not create it.
 		std::shared_ptr<PrWatchService> pr_watch_service;

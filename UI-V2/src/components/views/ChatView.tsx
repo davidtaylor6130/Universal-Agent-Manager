@@ -1168,6 +1168,15 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const openSubAgentSession = useAppStore((s) => s.openSubAgentSession)
   const createChatWorktree = useAppStore((s) => s.createChatWorktree)
   const discardChatWorktreeChanges = useAppStore((s) => s.discardChatWorktreeChanges)
+  const savedWorktree = useAppStore((s) => s.worktreeCleanup.saved.find((copy) => copy.chatIds.includes(session.id)))
+  const [restoringWorktree, setRestoringWorktree] = useState(false)
+  const restoreWorktree = async () => {
+    setRestoringWorktree(true)
+    const refused = await useAppStore.getState().restoreChatWorktree(session.id).catch(() => 'Try again.')
+    setRestoringWorktree(false)
+    if (refused) reportAppFailure('The worktree was not restored.', refused)
+    else reportAppNotice('Worktree restored.', 'success')
+  }
   const portChatWorktreeChanges = useAppStore((s) => s.portChatWorktreeChanges)
   const previewChatTurnRollback = useAppStore((s) => s.previewChatTurnRollback)
   const rollbackChatTurn = useAppStore((s) => s.rollbackChatTurn)
@@ -4273,6 +4282,12 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
             {geminiThinkingUnverified && (
               <Notice tone="info" title="Using Default thinking" dismissLabel="Dismiss Default thinking notice">
                 {currentProviderName}'s version could not be checked, so a launch now uses Default thinking instead of your saved level. Check Settings &gt; CLI Version.
+              </Notice>
+            )}
+            {savedWorktree && (
+              <Notice tone="warning" title="Worktree removed, changes saved" dismissible={false}
+                actions={<Button type="button" size="sm" variant="secondary" loading={restoringWorktree} onClick={() => void restoreWorktree()}>Restore worktree</Button>}>
+                Restore puts the folder back with {savedWorktree.fileCount === 1 ? 'its changed file' : savedWorktree.fileCount > 0 ? `its ${savedWorktree.fileCount} changed files` : 'its commits'}. This chat cannot continue without it.
               </Notice>
             )}
             {session.importedReadOnly && (
