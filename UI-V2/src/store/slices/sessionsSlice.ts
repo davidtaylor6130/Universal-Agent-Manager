@@ -3530,14 +3530,19 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       return Boolean(response.data?.started || response.data?.pending || response.data?.current)
     },
 
-    setAcpConfigOption: async (sessionId: string, configId: string, value: string): Promise<boolean> => {
+    setAcpConfigOption: async (sessionId: string, configId: string, value: string, onFailure?: (reason: string) => void): Promise<boolean> => {
       const option = get().acpBindingBySessionId[sessionId]?.configOptions?.find((candidate) => candidate.id === configId)
-      if (!option || !option.options.some((choice) => choice.value === value)) return false
+      const title = `${option?.name || configId} was not changed`
+      if (!option || !option.options.some((choice) => choice.value === value)) {
+        reportRefusal(title, 'The provider no longer offers that choice.', onFailure)
+        return false
+      }
       if (!isCefContext()) return false
       const response = await sendToCEF({
         action: 'setAcpConfigOption',
         payload: { chatId: sessionId, configId, value },
       })
+      if (!response.ok) reportRefusal(title, response.error, onFailure)
       return response.ok
     },
 

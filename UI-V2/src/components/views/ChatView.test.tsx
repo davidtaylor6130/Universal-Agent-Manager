@@ -16,6 +16,7 @@ import { readChatComposerDraft, removeComposerDrafts, writeChatComposerDraft } f
 import { resetOutgoingPresentation } from '../../utils/outgoingMessagePresentation'
 import { ManagedSubagentConversation } from '../chat/ManagedSubagentConversation'
 import { NativeConversation } from '../chat/SubagentPaneContent'
+import { configOptionBlockReason } from '../chat/Composer'
 import { composerInput, inputValue, inputDisabled, inputSelection, setInputSelection, setInputValue } from '../../test/composerInput'
 
 const realSendAcpPrompt = useAppStore.getState().sendAcpPrompt
@@ -10999,6 +11000,103 @@ describe('ChatView', () => {
       waiting(plain)
       expect(answer(chat.host, 'note')).toBe('Kept')
     } finally { chat.leave(); act(() => readyBinding()) }
+  })
+
+  it('applies local commands from Send exactly as Enter does', async () => {
+    const setSessionPermissionMode = vi.fn(() => Promise.resolve(true))
+    const setSessionMemoryLevel = vi.fn(() => Promise.resolve(true))
+    const setSessionCodexOptions = vi.fn(() => Promise.resolve(true))
+    const sendAcpPrompt = vi.fn(() => Promise.resolve(true))
+    useAppStore.setState((state) => ({
+      setSessionMemoryLevel, setSessionCodexOptions, sendAcpPrompt, setAcpMode: setSessionPermissionMode as never,
+      sessions: state.sessions.map((session) => session.id === 'chat-1' ? { ...session, providerId: 'codex-cli', modelId: 'gpt-5.4' } : session),
+    }))
+    readyBinding({ providerId: 'codex-cli', protocolKind: 'codex-app-server', currentModelId: 'gpt-5.4',
+      availableModels: [{ id: 'gpt-5.4', name: 'GPT-5.4', description: '', supportedReasoningEfforts: ['low', 'high'], defaultReasoningEffort: 'low' }] as never })
+    const chat = await openChat()
+    const send = async (text: string) => {
+      setDraftText(chat.host, text)
+      const label = sendButton(chat.host).getAttribute('aria-label')
+      await act(async () => { sendButton(chat.host).click(); await Promise.resolve() })
+      return label
+    }
+    try {
+      expect(await send('/reasoning high')).toBe('Change reasoning')
+      expect(setSessionCodexOptions).toHaveBeenCalledWith('chat-1', { reasoningEffort: 'high' }, expect.any(Function))
+      expect(inputValue(composerInput(chat.host))).toBe('')
+      expect(await send('/memory off')).toBe('Change memory level')
+      expect(setSessionMemoryLevel).toHaveBeenCalledWith('chat-1', 'off')
+      expect(await send('/permission default')).toBe('Change permission mode')
+      expect(await send('/model')).toBe('Choose model')
+      // A command without its choice lists the choices, and a wrong one keeps the text and says so.
+      await send('/memory')
+      expect(inputValue(composerInput(chat.host))).toBe('/memory ')
+      await send('/memory nonsense')
+      expect(inputValue(composerInput(chat.host))).toBe('/memory nonsense')
+      expect(reportedText()).toContain('Unsupported memory level "nonsense"')
+      expect(sendAcpPrompt).not.toHaveBeenCalled()
+      // Text that only starts like a command is still a message.
+      await send('/memory off please')
+      expect(sendAcpPrompt).toHaveBeenCalledTimes(1)
+    } finally { chat.leave(); removeComposerDrafts(['chat-1']) }
+  })
+
+  it('sends a provider command that UAM does not offer itself', async () => {
+    const sendAcpPrompt = vi.fn(() => Promise.resolve(true))
+    useAppStore.setState({ sendAcpPrompt })
+    readyBinding({ availableCommands: [{ name: 'variants', description: 'Provider variants' }] as never })
+    const chat = await openChat()
+    try {
+      setDraftText(chat.host, '/variants')
+      await act(async () => { sendButton(chat.host).click(); await Promise.resolve() })
+      expect(sendAcpPrompt).toHaveBeenCalledTimes(1)
+      expect(JSON.stringify(sendAcpPrompt.mock.calls[0])).toContain('/variants')
+    } finally { chat.leave(); removeComposerDrafts(['chat-1']) }
+  })
+
+  it('sends a library skill named like a command UAM does not offer', async () => {
+    const sendAcpPrompt = vi.fn(() => Promise.resolve(true))
+    useAppStore.setState({ sendAcpPrompt, markdownStoreEntries: [{ id: 'skill-speed', title: 'Speed', filePath: '/skills/speed.md', command: 'speed', favorite: false }] as never })
+    readyBinding()
+    const chat = await openChat()
+    try {
+      setDraftText(chat.host, '/speed')
+      await act(async () => { sendButton(chat.host).click(); await Promise.resolve() })
+      expect(sendAcpPrompt).toHaveBeenCalledTimes(1)
+    } finally { chat.leave(); removeComposerDrafts(['chat-1']); useAppStore.setState({ markdownStoreEntries: [] }) }
+  })
+
+  it('keeps effort choices available after a turn that failed but left its session running', () => {
+    const acp = { ...useAppStore.getState().acpBindingBySessionId['chat-1'], running: true, processing: false, processingStartedAtMs: null, pendingPermission: null, pendingUserInput: null }
+    expect(configOptionBlockReason({ ...acp, lifecycleState: 'error' }, 'OpenCode')).toBe('')
+    expect(configOptionBlockReason({ ...acp, running: false, lifecycleState: 'error' }, 'OpenCode')).toContain('OpenCode is not running')
+  })
+
+  it.each([
+    { state: 'stopped', running: false, reason: 'OpenCode is not running in this chat. Send a message to start it, then choose.' },
+    { state: 'starting', running: true, reason: 'OpenCode is still starting. Choose again when it is ready.' },
+  ])('says why OpenCode effort cannot change while the provider is $state', async ({ state: lifecycleState, running, reason }) => {
+    const setAcpConfigOption = vi.fn(() => Promise.resolve(true))
+    useAppStore.setState((state) => ({
+      setAcpConfigOption,
+      providers: [...state.providers, { id: 'opencode-cli', name: 'OpenCode', shortName: 'OpenCode', color: '#14b8a6', description: '', outputMode: 'cli', supportsCli: true, supportsStructured: true, structuredProtocol: 'opencode-acp' }],
+      sessions: state.sessions.map((session) => session.id === 'chat-1' ? { ...session, providerId: 'opencode-cli' } : session),
+    }))
+    readyBinding({ providerId: 'opencode-cli', protocolKind: 'opencode-acp', running, lifecycleState: lifecycleState as AcpBinding['lifecycleState'], configOptions: [
+      { id: 'effort', name: 'Effort', description: '', category: 'thought_level', currentValue: 'low', options: [{ value: 'low', name: 'Low', description: '' }, { value: 'high', name: 'High', description: '' }] },
+    ] })
+    const chat = await openChat()
+    try {
+      const trigger = chat.host.querySelector<HTMLButtonElement>('button[aria-label="Effort"]')!
+      act(() => trigger.click())
+      expect(document.body.textContent).toContain(reason)
+      const high = Array.from(document.body.querySelectorAll<HTMLElement>('[role="option"]')).find((option) => option.textContent?.startsWith('High'))!
+      await act(async () => { high.click(); await Promise.resolve() })
+      setDraftText(chat.host, '/variants high')
+      await act(async () => { sendButton(chat.host).click(); await Promise.resolve() })
+      expect(setAcpConfigOption).not.toHaveBeenCalled()
+      expect(reportedText()).toContain(reason)
+    } finally { chat.leave(); removeComposerDrafts(['chat-1']) }
   })
 
   it('does not block normal text paste in the composer', async () => {

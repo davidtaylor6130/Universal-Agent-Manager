@@ -65,6 +65,14 @@ export function providerConfigVariantOptions(acp: AcpBinding | undefined, provid
   )
 }
 
+/** Why effort and variant choices cannot be made now, or '' when they can: they apply to a running session, so with none the provider refuses every one. A failed turn leaves its session running. */
+export function configOptionBlockReason(acp: AcpBinding | undefined, providerName: string): string {
+  if (acpRuntimeBlocksControlChanges(acp) || (acp?.running && acp.lifecycleState !== 'starting')) return ''
+  return acp?.lifecycleState === 'starting'
+    ? `${providerName} is still starting. Choose again when it is ready.`
+    : `${providerName} is not running in this chat. Send a message to start it, then choose.`
+}
+
 export function ComposerIcon({ name, size = 14 }: { name: ComposerIconName; size?: number }) {
   if (name === 'markdown') {
     return (
@@ -322,6 +330,8 @@ export function ComposerToolbar({
   dictationAvailable: boolean
   onToggleDictation: () => void
 }) {
+  const variantReasonId = useId()
+  const goalToggleId = useId()
   const modelVisibility = useAppStore((state) => state.providerChatDefaults[providerId])
   const caps = providerCapabilities(providerId, provider)
   const modelOptions = buildModelOptions(acp, modelId ?? '', provider, providerId, includeDefaultModel, modelVisibility)
@@ -340,6 +350,17 @@ export function ComposerToolbar({
   )
   const currentSpeed = modelOptionFor(speedOptions, speedExplicit ? serviceTier : CODEX_SPEED_INHERIT_ID)
   const variantOptions = providerConfigVariantOptions(acp, providerId)
+  const variantBlockReason = variantOptions.length > 0 ? configOptionBlockReason(acp, providerShortName(provider, providerId)) : ''
+  // The list still opens without a session, so the saved choice and the reason stay readable; its options are unavailable.
+  const variantMenuProps = (option: AcpConfigOption) => ({
+    label: option.name || option.id,
+    value: option.currentValue,
+    options: option.options.map((choice) => ({ value: choice.value, label: choice.name || choice.value, description: choice.description, disabled: Boolean(variantBlockReason) })),
+    onChange: (value: string) => onSelectConfigOption(option.id, value),
+    disabled: modelDisabled,
+    listHeader: variantBlockReason || undefined,
+    describedBy: variantBlockReason ? variantReasonId : undefined,
+  })
   const goalPairLocked = featurePreference === 'uam' && smallModelMode && goalActive
   const modelDisabled = acpRuntimeBlocksControlChanges(acp) || goalPairLocked
   const architectModelsInOptions = featurePreference === 'uam' && smallModelMode
@@ -396,7 +417,6 @@ export function ComposerToolbar({
   const modelTriggerRef = useRef<HTMLButtonElement>(null)
   const modelWasOpenRef = useRef(false)
   const modelListId = useId()
-  const goalToggleId = useId()
   const computerUseToggleId = useId()
   const architectToggleId = useId()
 
@@ -565,13 +585,7 @@ export function ComposerToolbar({
             {variantOptions.map((option) => (
               <div key={option.id} className="uam-cmenu__setting">
                 <span className="truncate">{option.name || option.id}</span>
-                <MenuSelect
-                  label={option.name || option.id}
-                  value={option.currentValue}
-                  options={option.options.map((choice) => ({ value: choice.value, label: choice.name || choice.value, description: choice.description }))}
-                  onChange={(value) => onSelectConfigOption(option.id, value)}
-                  disabled={modelDisabled}
-                />
+                <MenuSelect {...variantMenuProps(option)} />
               </div>
             ))}
             {featurePreference === 'uam' && (
@@ -689,7 +703,8 @@ export function ComposerToolbar({
         {featurePreference === 'uam' && smallModelMode && <ActiveModeChip label="Architect + worker" compactLabel="Architect" icon={<Cpu size={12} aria-hidden style={{ color: 'var(--accent)' }} />} onClear={modelDisabled ? undefined : onToggleSmallModelMode} />}
         {featurePreference === 'uam' && smallModelMode && <ActiveModeChip label={`Reviewer: ${currentReviewerModel.label}`} compactLabel={`Review: ${currentReviewerModel.shortLabel}`} icon={<Sparkles size={12} aria-hidden style={{ color: 'var(--purple)' }} />} />}
         {hasReasoningEffort && <ComposerChoice label="Reasoning" chipLabel={`Reasoning: ${currentReasoning.label}`} value={currentReasoning.id} icon={<Cpu size={12} aria-hidden />} options={reasoningOptions.map((option) => ({ value: option.id, label: option.label, description: option.detail, disabled: option.disabled }))} onChange={onSelectReasoning} disabled={modelDisabled} />}
-        {variantOptions.map((option) => <ComposerChoice key={option.id} label={option.name || option.id} value={option.currentValue} icon={<Cpu size={12} aria-hidden />} options={option.options.map((choice) => ({ value: choice.value, label: choice.name || choice.value, description: choice.description }))} onChange={(value) => onSelectConfigOption(option.id, value)} disabled={modelDisabled} />)}
+        {variantOptions.map((option) => <ComposerChoice key={option.id} {...variantMenuProps(option)} icon={<Cpu size={12} aria-hidden />} />)}
+        {variantBlockReason && <span id={variantReasonId} className="sr-only">{variantBlockReason}</span>}
         {speedExplicit && <ComposerChoice label="Speed" chipLabel={`Speed: ${currentSpeed.label}`} value={currentSpeed.id} icon={<Sparkles size={12} aria-hidden />} options={speedOptions.map((option) => ({ value: option.id, label: option.label, description: option.detail }))} onChange={onSelectSpeed} disabled={modelDisabled} />}
 
       </fieldset>

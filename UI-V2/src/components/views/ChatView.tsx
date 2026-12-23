@@ -49,7 +49,7 @@ import type { QuestionSubmitState } from '../chat/QuestionInput'
 import { questionKeyFor, useQuestionMemory } from '../chat/questionMemoryStore'
 import { RepositoryDiffDialog } from '../shared/RepositoryDiffDialog'
 import { attachmentChipKind, AttachmentList, PersistedMessageContent, TurnTimelineContent, formatWorkedDuration, stoppedResponseLabel, attachmentLabel, goalReviewForMessage, type WorkingDisplayMode } from '../chat/MessageBlocks'
-import { acpRuntimeBlocksControlChanges, PERMISSION_MODES, ComposerIcon, ComposerSendButton, ComposerToolbar, ComposerAgentSelector, permissionModeIcon, permissionModeForTier, providerConfigVariantOptions, type DictationState } from '../chat/Composer'
+import { acpRuntimeBlocksControlChanges, PERMISSION_MODES, ComposerIcon, ComposerSendButton, ComposerToolbar, ComposerAgentSelector, permissionModeIcon, permissionModeForTier, configOptionBlockReason, providerConfigVariantOptions, type DictationState } from '../chat/Composer'
 import { MenuItem, Notice, ViewportMenu, type NoticeTone } from '../ui'
 import { CustomIcon } from '../shared/CustomIcon'
 import { ChatBranchPicker } from '../chat/ChatBranchPicker'
@@ -135,7 +135,22 @@ function paletteDraftSelector(draft: ComposerDraftSnapshot): ComposerDraftSnapsh
 /** The local command the whole draft is, so Send can name it. A string, so typing a message after a leading `/skill` changes nothing here. */
 function draftCommandSelector(draft: ComposerDraftSnapshot): string {
   const text = draft.text.trim()
-  return compactCommandInstructions(text) !== null ? '/compact' : /^\/side(-return|-dismiss)?$/.test(text) ? text : ''
+  return compactCommandInstructions(text) !== null ? '/compact' : /^\/side(-return|-dismiss)?$/.test(text) || parseLocalCommand(text) ? text : ''
+}
+/** Commands UAM applies itself. The first group takes one choice; the second is only ever the whole draft. */
+const LOCAL_CHOICE_COMMAND = /^\/(permission|memory|reasoning|speed|variants)(?:\s+(\S+))?$/i
+const LOCAL_PLAIN_COMMAND = /^\/(model|goal|computer|attach|skills)$/i
+function parseLocalCommand(text: string): { name: string; choice?: string; takesChoice: boolean } | null {
+  const match = LOCAL_CHOICE_COMMAND.exec(text) ?? LOCAL_PLAIN_COMMAND.exec(text)
+  return match && { name: match[1].toLowerCase(), choice: match[2], takesChoice: LOCAL_CHOICE_COMMAND.test(text) }
+}
+/** The choice typed after a local command: an exact id or name, else the only one it begins. */
+function matchLocalChoice<T extends { id: string; name: string }>(choices: readonly T[], typed: string): T | undefined {
+  const wanted = typed.toLowerCase()
+  const keys = (choice: T) => [choice.id.toLowerCase(), choice.name.toLowerCase().replace(/\s+/g, '-')]
+  const exact = choices.filter((choice) => keys(choice).includes(wanted))
+  const matches = exact.length > 0 ? exact : choices.filter((choice) => keys(choice).some((key) => key.startsWith(wanted)))
+  return matches.length === 1 ? matches[0] : undefined
 }
 const draftHasSlashSelector = (draft: ComposerDraftSnapshot) => draft.text.includes('/')
 const SCROLL_NEAR_BOTTOM_THRESHOLD = 100
@@ -1858,13 +1873,6 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     }
   }
 
-  // Local commands neither queue nor steer, so Send names what the command does instead of Queue or Steer (#750).
-  const commandSendLabel = editingMessageIndex !== null ? undefined
-    : draftCommand === '/compact' ? 'Compact context'
-    : !session.temporaryParentChatId && draftCommand === '/side' ? 'Open side chat'
-    : session.temporaryParentChatId && draftCommand === '/side-return' ? 'Return to parent chat'
-    : session.temporaryParentChatId && draftCommand === '/side-dismiss' ? 'Dismiss side chat'
-    : undefined
   const submit = async (event?: FormEvent, promptOverride?: string, steerOverride?: boolean) => {
     event?.preventDefault()
     const draft = draftStore.get().text
@@ -1890,6 +1898,11 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     // Typed `/compact` and `/compact <instructions>` always take the compact action, never an ordinary send.
     const compactInstructions = compactCommandInstructions(prompt)
     if (compactInstructions !== null) { await runCompact(promptOverride ?? draft, false, compactInstructions); return }
+    // Enter and Send share this route, so a local command is applied either way and never reaches the provider.
+    if (promptOverride !== undefined || !dictationActiveRef.current) {
+      const localCommand = localCommandFor(prompt)
+      if (localCommand) { runLocalCommand(localCommand); return }
+    }
     if (!providerSupported || session.importedReadOnly || (!prompt && composerAttachments.length === 0) || submitInFlightRef.current || goalSubmitting || referenceCaptureLoading ||
       useAppStore.getState().sessions.find((chat) => chat.id === session.id)?.createdAt.getTime() !== session.createdAt.getTime() ||
       composerAttachments.some((attachment) => attachment.status !== 'ready')) return
@@ -2841,8 +2854,13 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
       setSlashNotice(noticeFor(`${currentProviderName} is still working.`, 'warning'))
       return
     }
-    const changed = await setAcpConfigOption(session.id, configId, value)
-    setSlashNotice(noticeFor(changed ? `${label} requested.` : `Failed to change ${label}.`, changed ? 'success' : 'error'))
+    const blockReason = configOptionBlockReason(providerAcp, currentProviderName)
+    if (blockReason) { setSlashNotice(noticeFor(blockReason, 'warning')); return }
+    // One notice names the change, so it carries the refusal reason.
+    let refusal = ''
+    const changed = await setAcpConfigOption(session.id, configId, value, (reason) => { refusal = reason })
+    setSlashNotice(changed ? noticeFor(`${label} requested.`, 'success') : null)
+    if (!changed) reportAppFailure(`Failed to change ${label}. ${refusal || 'Try again.'}`, '')
   }
   const supportsPlanActions = isCodexProvider(currentProvider, currentProviderId) && currentModeId === 'plan'
   const latestPlanMessageIndex = useMemo(() => supportsPlanActions ? messages.reduce((latest, message, index) => {
@@ -3183,6 +3201,62 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const slashOpen = showComposer && editingMessageIndex === null && !questionInComposer && !appModalOpen && slashMatches.length > 0 && (slashQuery !== null || permissionModeQuery !== undefined || memoryLevelQuery !== undefined || codexOptionKind !== undefined || variantQuery !== undefined || mentionQuery !== undefined)
   const slashPaletteVisible = showComposer && (slashQuery !== null || permissionModeQuery !== undefined || memoryLevelQuery !== undefined || codexOptionKind !== undefined || variantQuery !== undefined || mentionQuery !== undefined)
   const commandPaletteVisible = slashPaletteVisible && mentionQuery === undefined
+  /** The local command a whole draft is, unless UAM does not offer it here: then a provider command or library skill of that name is sent. */
+  const localCommandFor = (text: string) => {
+    const command = parseLocalCommand(text)
+    if (!command || slashCommands.some((candidate) => candidate.id === command.name)) return command
+    if (providerAcp?.availableCommands?.some((candidate) => candidate.name.toLowerCase() === command.name)) return null
+    if (markdownStoreEntries.some((entry) => skillCommandName(entry).toLowerCase() === command.name)) return null
+    // These two explain why they are unavailable; any other unoffered name is ordinary text.
+    return command.name === 'reasoning' || command.name === 'speed' ? command : null
+  }
+  const openLocalChoices = (name: string) => {
+    const text = `/${name} `
+    setDraft(text, { start: text.length, end: text.length })
+    setSlashIndex(0)
+    requestAnimationFrame(() => { if (composerInputRef.current) { composerInputRef.current.focus({ preventScroll: true }); setComposerInputSelection(composerInputRef.current, text.length) } })
+  }
+  const runLocalCommand = ({ name, choice, takesChoice }: NonNullable<ReturnType<typeof parseLocalCommand>>) => {
+    setSlashNotice(null)
+    if (!takesChoice) { setDraft(''); slashCommands.find((command) => command.id === name)?.run(); return }
+    if (name === 'permission' || name === 'reasoning' || name === 'speed') {
+      const isPermission = name === 'permission'
+      const choices = isPermission ? permissionModes : (name === 'reasoning' ? reasoningOptions : speedOptions).map((option) => ({ id: option.id || 'default', name: option.label }))
+      // Without choices to offer, the command itself says why.
+      const unavailable = isPermission ? !permissionsManagedByUam || permissionControlsDisabled : choices.length === 0 || runtimeBlocksControlChanges
+      if (!choice && !unavailable) { openLocalChoices(name); return }
+      setDraft('')
+      const value = choice && (matchLocalChoice<{ id: string; name: string }>(choices, choice)?.id ?? choice)
+      void (isPermission ? runPermissionCommand(value) : runCodexOptionCommand(name, value))
+      return
+    }
+    if (!choice) { openLocalChoices(name); return }
+    if (name === 'memory') {
+      const level = matchLocalChoice(MEMORY_LEVEL_OPTIONS.map((option) => ({ id: option.id, name: option.label })), choice)
+      if (!level) { setSlashNotice(noticeFor(`Unsupported memory level "${choice}". Supported: ${MEMORY_LEVEL_OPTIONS.map((option) => option.id).join(', ')}.`, 'error')); return }
+      setDraft('')
+      runMemoryCommand(level.id)
+      return
+    }
+    const variant = matchLocalChoice(variantChoices.map((entry) => ({ ...entry, id: entry.choice.value, name: entry.choice.name || entry.choice.value })), choice)
+    if (!variant) { setSlashNotice(noticeFor(`Choose one model variant for "${choice}". Supported: ${variantChoices.map((entry) => entry.choice.value).join(', ')}.`, 'error')); return }
+    setDraft('')
+    void runVariantCommand(variant.option.id, variant.id, `${variant.option.name || variant.option.id} ${variant.name}`)
+  }
+  const draftLocalCommand = localCommandFor(draftCommand)?.name
+  const localCommandLabels: Record<string, string> = {
+    permission: 'Change permission mode', memory: 'Change memory level', reasoning: 'Change reasoning', speed: 'Change speed', variants: 'Change model variant',
+    model: 'Choose model', attach: 'Attach files', skills: 'Open Skills', computer: `Turn ${computerUseMode ? 'off' : 'on'} computer use`,
+    goal: activeGoal ? 'Pause goal' : displayedGoal?.status === 'paused' || displayedGoal?.status === 'blocked' ? 'Resume goal' : goalArmNextMessage ? 'Cancel goal for next message' : 'Use next message as goal',
+  }
+  // Local commands neither queue nor steer, so Send names what the command does instead of Queue or Steer (#750).
+  const commandSendLabel = editingMessageIndex !== null ? undefined
+    : draftCommand === '/compact' ? 'Compact context'
+    : !session.temporaryParentChatId && draftCommand === '/side' ? 'Open side chat'
+    : session.temporaryParentChatId && draftCommand === '/side-return' ? 'Return to parent chat'
+    : session.temporaryParentChatId && draftCommand === '/side-dismiss' ? 'Dismiss side chat'
+    : draftLocalCommand ? localCommandLabels[draftLocalCommand]
+    : undefined
   useEffect(() => {
     if (commandPaletteVisible && markdownStoreEntries.length === 0) {
       void refreshMarkdownStore()
@@ -3330,20 +3404,6 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
         setPermissionMenuOpen(false)
         return
       }
-    }
-    const permissionCommand = /^\/permission(?:\s+(\S+))?\s*$/i.exec(draftStore.get().text)
-    if (event.key === 'Enter' && !event.shiftKey && permissionCommand) {
-      event.preventDefault()
-      setDraft('')
-      void runPermissionCommand(permissionCommand[1])
-      return
-    }
-    const codexOptionCommand = /^\/(reasoning|speed)(?:\s+(\S+))?\s*$/i.exec(draftStore.get().text)
-    if (event.key === 'Enter' && !event.shiftKey && codexOptionCommand) {
-      event.preventDefault()
-      setDraft('')
-      void runCodexOptionCommand(codexOptionCommand[1].toLowerCase() as 'reasoning' | 'speed', codexOptionCommand[2])
-      return
     }
     if (event.key === 'Enter' && !event.shiftKey) {
       event.preventDefault()
