@@ -8,7 +8,8 @@ import '../shared/review.css'
 import { CODEX_CLI_PROVIDER_ID } from '../../utils/providerMetadata'
 
 function receiptOperation(receipt: ChatFileChangeReceipt): string {
-  return typeof receipt.kind === 'string' ? receipt.kind : receipt.kind.type
+  const operation = typeof receipt.kind === 'string' ? receipt.kind : receipt.kind.type
+  return typeof operation === 'string' ? operation : ''
 }
 
 function receiptStatus(receipt: ChatFileChangeReceipt): string {
