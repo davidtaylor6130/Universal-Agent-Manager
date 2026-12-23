@@ -56,8 +56,8 @@ set(UAM_LOCAL_VERSION_STATE_DIR "{self.state.as_posix()}")
 uam_reserve_local_build_version("{self.source.as_posix()}" "4.9.0" 0 reserved)
 execute_process(COMMAND "${{CMAKE_COMMAND}}" -E echo "${{reserved}}")
 ''')
-        # The macro above reads its arguments again as code, where a Windows path's backslashes are escapes.
-        env = {**os.environ, 'TMPDIR': self.source.as_posix()}
+        # A macro reads its arguments again, so a Windows temp path must not bring backslashes.
+        env = {name: value.replace('\\', '/') if name in ('TEMP', 'TMP', 'TMPDIR') else value for name, value in os.environ.items()}
         with ThreadPoolExecutor(max_workers=4) as executor:
             results = list(executor.map(lambda _: subprocess.run(['cmake', '-P', str(script)], capture_output=True, text=True, env=env), range(8)))
         self.assertEqual([result.stderr for result in results if result.returncode], [])

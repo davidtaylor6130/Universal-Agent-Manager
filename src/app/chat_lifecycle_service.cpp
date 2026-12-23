@@ -858,7 +858,7 @@ namespace
 					if (error)
 					{
 						native_cleanup_failed = true;
-						failures.push_back(DeletionItemLabel("Workspace", folder.title, folder.id) + ": its Gemini history in " + uam::paths::Utf8PathString(AppPaths::GeminiHomePath()) + " could not be removed (" + error.message() + ").");
+						failures.push_back(DeletionItemLabel("Workspace", folder.title, folder.id) + ": its chat history in " + uam::paths::Utf8PathString(AppPaths::GeminiHomePath()) + " could not be removed (" + error.message() + ").");
 						continue;
 					}
 					complete_item(folder.title);
@@ -868,7 +868,7 @@ namespace
 				ChatHistorySyncService().DeleteNativeWorkspaceHistoryForFolder(app, folder, &error);
 				native_cleanup_failed = native_cleanup_failed || static_cast<bool>(error);
 				if (!error) complete_item(folder.title);
-				else failures.push_back(DeletionItemLabel("Workspace", folder.title, folder.id) + ": its Gemini history in " + uam::paths::Utf8PathString(AppPaths::GeminiHomePath()) + " could not be removed (" + error.message() + ").");
+				else failures.push_back(DeletionItemLabel("Workspace", folder.title, folder.id) + ": its chat history in " + uam::paths::Utf8PathString(AppPaths::GeminiHomePath()) + " could not be removed (" + error.message() + ").");
 			}
 		}
 
