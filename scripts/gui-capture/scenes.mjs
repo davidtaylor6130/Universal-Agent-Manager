@@ -185,6 +185,25 @@ add('settings', 'pools-empty', 'Settings, Compute pools, none', { state: (s) => 
 add('settings', 'rules-empty', 'Settings, Permission rules, none', { state: (s) => { s.settings.permissionCommandRules = [] }, act: settings('Permission rules') })
 add('settings', 'shell-empty', 'Settings, Shell actions, none', { state: (s) => { s.shellActions = [] }, act: settings('Shell actions') })
 add('settings', 'hosts-empty', 'Settings, Remote hosts, none', { state: (s) => { quiet(s); s.settings.executionHosts.splice(1) ; s.chats = s.chats.filter((c) => c.executionHostId === 'local'); s.folders = s.folders.filter((f) => f.executionHostId === 'local'); s.settings.executionRouting.hosts = [] }, act: settings('Remote hosts') })
+// ---- Unused worktrees and the one cleanup age
+const DATA = '/Users/sam/Library/Application Support/UAM/worktrees'
+const asked = (id, more) => ({ id, state: `${id}-state`, folder: `${DATA}/shop/${id}`, source: '/Users/sam/code/corner-shop', branch: `uam/${id}`, chatId: '', changed: [], changedCount: 0, ignored: [], ignoredCount: 0, commits: 0, snapshot: false, savedCopy: false, told: true, ...more })
+const unused = [
+  asked('basket-discount', { chatId: CHAT.done, changed: ['src/basket/discount.ts', 'src/basket/total.ts', 'tests/discount.test.ts'], changedCount: 3, commits: 2 }),
+  asked('gift-cards', { changed: ['src/gift/card.ts'], changedCount: 1, ignored: ['.env', 'certs/local.pem'], ignoredCount: 2 }),
+  asked('ledger-notes', { source: '/Users/sam/notes', snapshot: true, commits: 1 }),
+]
+const withUnused = (more = {}) => (s) => { s.settings.worktreeCleanup = { questions: unused.map((q) => ({ ...q, ...more })), saved: [] } }
+const toUnused = (then) => settings('Chat data', async (p) => { await p.getByText('Automatic cleanup', { exact: true }).first().scrollIntoViewIfNeeded(); await p.getByText('ledger-notes', { exact: true }).first().scrollIntoViewIfNeeded().catch(() => {}); await p.waitForTimeout(200); await then?.(p) })
+add('cleanup', 'storage', 'Settings, Storage cleanup', { act: settings('Storage') })
+add('cleanup', 'age', 'Settings, Chat data, automatic cleanup', { act: settings('Chat data', async (p) => { await p.getByLabel('Weeks unused before cleanup').first().scrollIntoViewIfNeeded().catch(() => {}); await p.waitForTimeout(200) }) })
+add('cleanup', 'questions', 'Unused worktrees that hold work', { state: withUnused(), act: toUnused() })
+add('cleanup', 'remove', 'Remove worktree question, ignored files named', { state: withUnused(), act: toUnused((p) => click(p, 'Remove gift-cards')) })
+add('cleanup', 'remove-chat', 'Remove worktree question for a chat', { state: withUnused(), act: toUnused((p) => click(p, /^Remove (?!gift|ledger).*/)) })
+add('cleanup', 'save', 'Keep only the changed files question', { state: withUnused(), act: toUnused((p) => click(p, /^Keep only the changed files of/)) })
+add('cleanup', 'notice', 'Unused worktrees announced once', { state: withUnused({ told: false }), keepAlerts: true, updatesOff: true })
+add('cleanup', 'notice-panel', 'Unused worktrees in the bell panel', { state: withUnused({ told: false }), updatesOff: true, act: async (p) => { await p.locator('[data-notification-bell]').first().click(); await p.waitForTimeout(400); await p.locator('.uam-np-row').filter({ hasText: 'unused worktrees' }).first().click({ position: { x: 60, y: 12 } }).catch(() => {}); await p.waitForTimeout(300) } })
+add('cleanup', 'restore', 'Chat whose worktree was reduced to its changed files', { chat: CHAT.done, narrow: true, state: (s) => { const c = s.chats.find((chat) => chat.id === CHAT.done); c.workspaceDirectory = `${DATA}/shop/basket-discount`; c.workspaceIsolationKind = 'gitWorktree'; s.settings.worktreeCleanup = { questions: [], saved: [{ folder: `${DATA}/saved/basket-discount`, savedAt: '2026-01-10T09:00:00Z', fileCount: 3, chatIds: [CHAT.done] }] } } })
 // ---- Whole-app windows
 const window_ = (id, title, scene) => add('window', id, title, scene)
 window_('import', 'Import chats from other tools', { state: (s) => { s.startupNativeImports = { phase: 'ready', generation: 'gen-1', totalCount: 3, importedCount: 0 } }, act: (p) => p.waitForTimeout(700) })
