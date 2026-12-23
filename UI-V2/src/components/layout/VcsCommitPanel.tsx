@@ -859,7 +859,7 @@ export function VcsCommitPanel() {
       setPublish(null)
       setNoticeTone('warning')
       setNotice(next && !next.ok ? `The branch changed, and its commits could not be read again: ${next.error}`
-        : next?.rebaseRequired ? `The branch changed. Rebase onto ${next.upstream} first.`
+        : next?.rebaseRequired ? `The branch changed. Rebase onto ${next.svnPath || 'the repository root'} first.`
         : 'The branch changed and has no commits left to publish.')
       setNoticeLines([])
       await refresh(selectedVcsType, true)
@@ -1000,7 +1000,10 @@ export function VcsCommitPanel() {
             </Button>
             </span>
           </div>}
-          {mirror?.rebaseRequired && <p id={mirrorRebaseLineId} className="mb-2 text-xs" data-svn-mirror-rebase style={{ color: 'var(--text-3)' }}>Rebase onto {mirror.upstream} first.</p>}
+          {mirror?.rebaseRequired && <p id={mirrorRebaseLineId} className="mb-2 text-xs" data-svn-mirror-rebase style={{ color: 'var(--text-3)' }}>
+            Rebase onto {mirror.svnPath || 'the repository root'} first: <code className="break-words font-mono" style={{ color: 'var(--text-2)' }}>git rebase {mirror.upstream}</code>
+            {mirror.upstream.includes('%') && ' (Git needs the % codes)'}
+          </p>}
           {snapshot && <p className="mb-2 text-xs" style={{ color: 'var(--text-3)' }}>
             {snapshotSvn
               ? `Commits stay in this hidden copy. Publishing to SVN happens after you port the chat's changes back to ${snapshotSourceName}${historyAvailable || updateAvailable ? '; SVN history and Update use that working copy' : ''}.`

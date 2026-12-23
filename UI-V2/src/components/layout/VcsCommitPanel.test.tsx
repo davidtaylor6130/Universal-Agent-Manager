@@ -924,7 +924,7 @@ describe('SVN through Git', () => {
     expect(host.querySelector('.uam-rv-alert')).toBeNull()
   })
 
-  it('names the upstream as Git has it when the changed branch needs a rebase', async () => {
+  it('names the SVN branch when the changed branch needs a rebase', async () => {
     const getState = vi.fn(async () => state({ svnPath: 'branches/rel-1.0', upstream: 'svn/branches/rel-1%2E0' }))
     useAppStore.setState({ getSvnMirrorState: getState, publishSvnMirror: vi.fn(async (): Promise<PublishResult> => ({ ok: false, error: '', published: [], changed: true })) })
     await act(async () => root.render(<VcsCommitPanel />))
@@ -932,7 +932,8 @@ describe('SVN through Git', () => {
     getState.mockImplementation(async () => state({ svnPath: 'branches/rel-1.0', upstream: 'svn/branches/rel-1%2E0', rebaseRequired: true, commits: [] }))
     await act(async () => buttonByText('Publish 2 commits', dialog()!)!.click())
     expect(dialog()).toBeNull()
-    expect(host.textContent).toContain('The branch changed. Rebase onto svn/branches/rel-1%2E0 first.')
+    expect(host.querySelector('.uam-rv-alert')!.textContent).toBe('The branch changed. Rebase onto branches/rel-1.0 first.')
+    expect(host.querySelector('[data-svn-mirror-rebase] code')!.textContent).toBe('git rebase svn/branches/rel-1%2E0')
   })
 
   it('shows the spaces that belong to a file name in the Publish list', async () => {
@@ -959,14 +960,21 @@ describe('SVN through Git', () => {
     await act(async () => root.render(<VcsCommitPanel />))
     const publishButton = buttonByText('Publish to SVN')!
     expect(publishButton.disabled).toBe(true)
-    // It names the ref as Git has it, so the command it suggests works.
     // The visible line is the reason, linked for screen readers; no tooltip covers the branch row above it.
     const line = host.querySelector<HTMLElement>('[data-svn-mirror-rebase]')!
-    expect(line.textContent).toBe('Rebase onto svn/branches/rel-1%2E0 first.')
+    expect(line.textContent).toBe('Rebase onto branches/rel-1.0 first: git rebase svn/branches/rel-1%2E0 (Git needs the % codes)')
+    // Only the command has the name as Git has it, so it works when run.
+    expect(line.querySelector('code')!.textContent).toBe('git rebase svn/branches/rel-1%2E0')
     expect(publishButton.getAttribute('aria-describedby')).toBe(line.id)
     expect(publishButton.textContent).not.toContain('Rebase onto')
     await act(async () => publishButton.click())
     expect(dialog()).toBeNull()
+  })
+
+  it('does not explain codes when the rebase command has none', async () => {
+    useAppStore.setState({ getSvnMirrorState: vi.fn(async () => state({ rebaseRequired: true, commits: [] })) })
+    await act(async () => root.render(<VcsCommitPanel />))
+    expect(host.querySelector('[data-svn-mirror-rebase]')!.textContent).toBe('Rebase onto trunk first: git rebase svn/trunk')
   })
 
   it('keeps the shown row when a later state read fails, and hides it only when native says the chat left the mode', async () => {
