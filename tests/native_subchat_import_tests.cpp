@@ -883,7 +883,8 @@ namespace
 				folder.directory = workspace;
 				// As the startup scan does: histories UAM already holds are not read again.
 				const auto known = ChatHistorySyncService().KnownNativeImportKeys(request.saved_native_keys ? *request.saved_native_keys : std::unordered_set<std::string>{}, request.data_root);
-				return ChatHistorySyncService().DiscoverProviderChatsForFolder(folder, &profile, stop, 0, false, {}, {}, "opencode-cli", {}, {}, &known);
+				return ChatHistorySyncService().DiscoverProviderChatsForFolder(folder, &profile, stop, 0, false, {}, {}, "opencode-cli", {}, {}, &known,
+				    request.user_started ? request.saved_native_keys.get() : nullptr);
 			};
 		}
 
@@ -959,6 +960,45 @@ UAM_TEST(NestedOpenCodeChildImported)
 	UAM_ASSERT_EQ(fixture.base.app.chats.size(), std::size_t{3});
 	UAM_ASSERT_EQ(fixture.Exports("ses_child"), std::size_t{0});
 	UAM_ASSERT_EQ(fixture.Exports("ses_grandchild"), std::size_t{0});
+}
+
+UAM_TEST(NestedOpenCodeChildAddedBelowASavedChildIsImportedByTheScanTheUserStarts)
+{
+	OpenCodeCliFixture fixture;
+	const std::string workspace = uam::paths::Utf8PathString(fixture.base.workspace);
+	UAM_ASSERT(uam::io::WriteTextFile(fixture.base.workspace / "list.json", nlohmann::json::array({
+	    {{"id", "ses_parent"}, {"title", "Parent session"}, {"directory", workspace}, {"created", 1793527200000}, {"updated", 1793527260000}}}).dump()));
+	fixture.WriteExport("ses_parent", {}, nlohmann::json::array({fixture.Text("user", "Parent request"), fixture.Task("ses_child"), fixture.Task("ses_deleted")}));
+	fixture.WriteExport("ses_child", "ses_parent", nlohmann::json::array({fixture.Text("user", "Inspect the tests."), fixture.Text("assistant", "Child answer")}));
+	fixture.WriteExport("ses_deleted", "ses_parent", nlohmann::json::array({fixture.Text("user", "Unwanted work."), fixture.Text("assistant", "Unwanted answer")}));
+	{
+		uam::StartupNativeImportService service(fixture.Scanner());
+		(void)fixture.base.Import(service);
+		UAM_ASSERT_EQ(fixture.base.app.chats.size(), std::size_t{3});
+	}
+	std::vector<std::string> added;
+	UAM_ASSERT(ChatHistorySyncService().AddNativeImportTombstones(fixture.base.app.data_root, {*fixture.base.Chat("ses_deleted")}, added));
+	ChatRepository::DeleteChatStorageFiles(fixture.base.app.data_root, fixture.base.Chat("ses_deleted")->id);
+	std::erase_if(fixture.base.app.chats, [](const ChatSession& chat) { return chat.native_session_id == "ses_deleted"; });
+	// Both saved sub-chats go on to start one of their own.
+	fixture.WriteExport("ses_child", "ses_parent", nlohmann::json::array({fixture.Text("user", "Inspect the tests."), fixture.Task("ses_grandchild")}));
+	fixture.WriteExport("ses_grandchild", "ses_child", nlohmann::json::array({fixture.Text("user", "Inspect one test."), fixture.Text("assistant", "Grandchild answer")}));
+	fixture.WriteExport("ses_deleted", "ses_parent", nlohmann::json::array({fixture.Text("user", "Unwanted work."), fixture.Task("ses_deleted_child")}));
+	fixture.WriteExport("ses_deleted_child", "ses_deleted", nlohmann::json::array({fixture.Text("user", "Unwanted detail."), fixture.Text("assistant", "Unwanted")}));
+
+	fs::remove(fixture.base.workspace / "exports.log");
+	uam::StartupNativeImportService service(fixture.Scanner());
+	(void)fixture.base.Scan(service);
+	UAM_ASSERT_EQ(fixture.Exports("ses_child"), std::size_t{0});
+	std::string error;
+	UAM_ASSERT(service.DiscoverLocalHistory(fixture.base.app, &error));
+	fixture.base.Wait(service);
+	UAM_ASSERT_EQ(Joined(service.Snapshot().errors), std::string{});
+	UAM_ASSERT_EQ(fixture.base.app.chats.size(), std::size_t{3});
+	fixture.base.AssertLinked("ses_grandchild", "ses_child");
+	// A deleted sub-chat stays deleted and is not read, so nothing below it comes back either.
+	UAM_ASSERT_EQ(fixture.Exports("ses_deleted"), std::size_t{0});
+	UAM_ASSERT_EQ(fixture.Exports("ses_deleted_child"), std::size_t{0});
 }
 
 UAM_TEST(NestedOpenCodeDepthCapStops)

@@ -10,6 +10,7 @@
 #include "common/utils/string_utils.h"
 
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -348,6 +349,7 @@ namespace uam::remote::native_history
 	struct SessionListing
 	{
 		std::vector<std::string> session_ids;
+		std::vector<std::int64_t> changed_at; // Each session file's last write in epoch seconds; 0 when it is unknown.
 		bool truncated = false;
 	};
 	// Reads one line of at most `limit` bytes; a longer line is consumed to its end and reported as too long.
@@ -505,7 +507,14 @@ namespace uam::remote::native_history
 		if (stop_token.stop_requested()) return false;
 		std::ranges::sort(found, [](const Found& left, const Found& right) { return left.changed != right.changed ? left.changed > right.changed : left.id < right.id; });
 		if (found.size() > kMaxListedSessions) { found.resize(kMaxListedSessions); result.truncated = true; }
-		for (Found& row : found) result.session_ids.push_back(std::move(row.id));
+		// Every supported compiler can take the age of a file; not all convert a file time to a calendar time.
+		const auto file_now = std::filesystem::file_time_type::clock::now();
+		const auto now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch());
+		for (Found& row : found)
+		{
+			result.session_ids.push_back(std::move(row.id));
+			result.changed_at.push_back(row.changed == std::filesystem::file_time_type{} ? 0 : (now - std::chrono::floor<std::chrono::seconds>(file_now - row.changed)).count());
+		}
 		error.clear();
 		return true;
 	}

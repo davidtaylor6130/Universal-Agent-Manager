@@ -703,10 +703,11 @@ namespace
 	/// OpenCode lists root sessions only and names a child only on its parent's task call, so a child's own sub-agent
 	/// sessions are found by reading that child. `read` loads one child and appends the children it names. A child three
 	/// levels below the root is not read further, a session already seen in this tree is never added again (a cycle
-	/// ends there), and one tree reads at most 64 children and keeps at most 256. A child UAM already holds (or was told to
-	/// leave out) is not read, so a tree whose children are all imported costs no export.
-	template <typename Read>
-	void ExpandNestedOpenCodeChildren(const std::string& root_id, std::vector<ChatSession>& children, Read&& read, std::stop_token stop, const std::unordered_set<std::string>* known_native_keys)
+	/// ends there), and one tree reads at most 64 children and keeps at most 256. `skip` names children left unread: in a
+	/// startup scan every child UAM holds or was told to leave out, so a tree whose children are all imported costs no
+	/// export; in a scan the user starts only the ones left out, so a saved child's new children are found.
+	template <typename Read, typename Skip>
+	void ExpandNestedOpenCodeChildren(const std::string& root_id, std::vector<ChatSession>& children, Read&& read, std::stop_token stop, Skip&& skip)
 	{
 		std::unordered_set<std::string> seen{root_id};
 		for (const ChatSession& child : children) seen.insert(child.native_session_id);
@@ -715,8 +716,7 @@ namespace
 		for (std::size_t index = 0; index < children.size() && !stop.stop_requested(); ++index)
 		{
 			if (depth[index] >= kMaxOpenCodeChildDepth || reads >= kMaxDiscoveredNativeChildrenPerParent) continue;
-			// A child already in UAM, deleted or declined is not read again on every scan.
-			if (known_native_keys != nullptr && known_native_keys->contains(chat_identity::NativeIdentityKeyForHistoryImport(children[index]))) continue;
+			if (skip(children[index])) continue;
 			++reads;
 			std::vector<ChatSession> found;
 			if (!read(children[index], found)) continue;
@@ -3980,7 +3980,7 @@ ChatHistorySyncService::ImportResult ChatHistorySyncService::ImportCodexRolloutC
 	return result;
 }
 
-ChatHistorySyncService::LocalHistoryDiscovery ChatHistorySyncService::DiscoverProviderChatsForFolder(const ChatFolder& folder, const ProviderProfile* open_code_profile, std::stop_token stop_token, std::size_t open_code_scan_offset, bool open_code_only, std::optional<std::size_t> open_code_remaining, const std::string& open_code_list_fingerprint, const std::string& provider_filter, const std::string& native_session_filter, const fs::path& native_history_root, const std::unordered_set<std::string>* known_native_keys) const
+ChatHistorySyncService::LocalHistoryDiscovery ChatHistorySyncService::DiscoverProviderChatsForFolder(const ChatFolder& folder, const ProviderProfile* open_code_profile, std::stop_token stop_token, std::size_t open_code_scan_offset, bool open_code_only, std::optional<std::size_t> open_code_remaining, const std::string& open_code_list_fingerprint, const std::string& provider_filter, const std::string& native_session_filter, const fs::path& native_history_root, const std::unordered_set<std::string>* known_native_keys, const std::unordered_set<std::string>* reread_native_keys) const
 {
 	LocalHistoryDiscovery discovery;
 	if (!uam::paths::IsControllerLocalWorkspace(folder) || (!folder.id.empty() && uam::strings::IsBlank(folder.directory)))
@@ -4235,7 +4235,12 @@ ChatHistorySyncService::LocalHistoryDiscovery ChatHistorySyncService::DiscoverPr
 				child.created_at = first;
 				child.updated_at = uam::strings::NonEmptyOrFallback(last, first);
 				return true;
-			}, stop_token, known_native_keys);
+			}, stop_token, [&](const ChatSession& child)
+			{
+				if (known_native_keys == nullptr) return false;
+				const std::string key = chat_identity::NativeIdentityKeyForHistoryImport(child);
+				return known_native_keys->contains(key) && (reread_native_keys == nullptr || !reread_native_keys->contains(key));
+			});
 			discovery.chats.push_back(std::move(chat));
 			for (ChatSession& child : children) discovery.chats.push_back(std::move(child));
 		}
@@ -4560,8 +4565,9 @@ ChatHistorySyncService::RemoteHistoryScanContext::RemoteHistoryScanContext(const
 }
 
 ChatHistorySyncService::LocalHistoryDiscovery ChatHistorySyncService::DiscoverRemoteProviderChatsForFolder(
-    const ChatFolder& folder, const ExecutionHost& host, const ProviderProfile* open_code_profile, std::stop_token stop_token, RemoteHistoryScanContext* scan, const std::unordered_set<std::string>* known_native_keys) const
+    const ChatFolder& folder, const ExecutionHost& host, const ProviderProfile* open_code_profile, std::stop_token stop_token, RemoteHistoryScanContext* scan, const std::unordered_set<std::string>* known_native_keys, const RemoteHistoryReadPlan* read_plan) const
 {
+	const RemoteHistoryReadPlan reads = read_plan != nullptr ? *read_plan : RemoteHistoryReadPlan{};
 	LocalHistoryDiscovery discovery;
 	if (host.transport != "ssh" || host.runner_status != "ready" || folder.execution_host_id != host.id ||
 	    !uam::execution_hosts::IsAbsoluteRemotePath(host.platform, folder.directory) || stop_token.stop_requested()) return discovery;
@@ -4597,7 +4603,20 @@ ChatHistorySyncService::LocalHistoryDiscovery ChatHistorySyncService::DiscoverRe
 		chat.messages_loaded = false;
 		discovery.chats.push_back(std::move(chat));
 	};
-	if (open_code_profile != nullptr && ProviderRuntime::IsRuntimeEnabled(*open_code_profile))
+	const auto known = [&](const ChatSession& chat)
+	{
+		return known_native_keys != nullptr && known_native_keys->contains(chat_identity::NativeIdentityKeyForHistoryImport(chat));
+	};
+	const bool open_code = open_code_profile != nullptr && ProviderRuntime::IsRuntimeEnabled(*open_code_profile);
+	if (reads.only != nullptr)
+		for (const ChatSession& chat : *reads.only)
+		{
+			// A journal imported or declined since then needs nothing. An OpenCode root is read for its sub-chats either
+			// way, and waits while OpenCode is turned off for this host.
+			if (chat.provider_id == uam::provider_ids::kOpenCodeCli) (open_code ? discovery.chats : discovery.remote_unread).push_back(chat);
+			else if (!known(chat)) discovery.chats.push_back(chat);
+		}
+	if (reads.only == nullptr && open_code)
 	{
 		const RemoteOpenCodeDiscovery remote = DiscoverRemoteOpenCodeSessions(folder, host, *open_code_profile, stop_token, &host_scan);
 		report_discovery_error(remote.error);
@@ -4612,7 +4631,7 @@ ChatHistorySyncService::LocalHistoryDiscovery ChatHistorySyncService::DiscoverRe
 			if (session.open_code_v2 && discovery.chats.size() > before) discovery.chats.back().opencode_v2_session_id = session.id;
 		}
 	}
-	if (!stop_token.stop_requested() && !host_scan.connect_failed && ProviderRuntime::IsRuntimeEnabled(uam::provider_ids::kCodexCli))
+	if (reads.only == nullptr && !stop_token.stop_requested() && !host_scan.connect_failed && ProviderRuntime::IsRuntimeEnabled(uam::provider_ids::kCodexCli))
 	{
 		const RemoteCodexDiscovery remote = DiscoverRemoteCodexSessions(host, folder, stop_token, &host_scan);
 		report_discovery_error(remote.error);
@@ -4630,7 +4649,7 @@ ChatHistorySyncService::LocalHistoryDiscovery ChatHistorySyncService::DiscoverRe
 	// each child journal, as a local scan finds them.
 	for (const char* provider : {uam::provider_ids::kClaudeCli, uam::provider_ids::kGeminiCli, uam::provider_ids::kCopilotCli})
 	{
-		if (stop_token.stop_requested() || host_scan.connect_failed) break;
+		if (reads.only != nullptr || stop_token.stop_requested() || host_scan.connect_failed) break;
 		if (!ProviderRuntime::IsRuntimeEnabled(provider)) continue;
 		RemoteHistoryClient history_client(host, &host_scan);
 		std::string error;
@@ -4646,19 +4665,25 @@ ChatHistorySyncService::LocalHistoryDiscovery ChatHistorySyncService::DiscoverRe
 		}
 		if (listing.value("truncated", false))
 			uam::diagnostics::Write("[history import] The helper on " + host.id + " listed only the newest " + std::to_string(listing["sessions"].size()) + " " + provider + " sessions of a workspace.");
-		for (const nlohmann::json& id : listing["sessions"])
+		const auto changed_at = listing.find("changedAt");
+		const std::size_t unread_before_listing = discovery.remote_unread.size();
+		for (std::size_t index = 0; index < listing["sessions"].size(); ++index)
 		{
 			ChatSession chat;
-			chat.id = chat.branch_root_chat_id = chat.native_session_id = id.get<std::string>();
+			chat.id = chat.branch_root_chat_id = chat.native_session_id = listing["sessions"][index].get<std::string>();
 			chat.provider_id = provider;
 			chat.folder_id = folder.id;
 			chat.execution_host_id = host.id;
 			chat.workspace_directory = folder.directory;
 			chat.messages_loaded = false;
 			// A history UAM already holds, deleted or declined is not read again; only new sessions cost a read.
-			if (known_native_keys != nullptr && known_native_keys->contains(chat_identity::NativeIdentityKeyForHistoryImport(chat))) continue;
-			discovery.chats.push_back(std::move(chat));
+			if (known(chat)) continue;
+			// Startup would hold back a history this old after reading all of it, so it is left for the scan the user starts.
+			const std::int64_t changed = changed_at != listing.end() ? (*changed_at)[index].get<std::int64_t>() : 0;
+			(changed > 0 && changed < reads.unread_before ? discovery.remote_unread : discovery.chats).push_back(std::move(chat));
 		}
+		if (const std::size_t unread = discovery.remote_unread.size() - unread_before_listing; unread != 0)
+			uam::diagnostics::Write("[history import] Left " + std::to_string(unread) + " " + provider + " sessions on " + host.id + " unread because they are older than the startup age limit.");
 	}
 	const ProviderProfile profile = open_code_profile ? *open_code_profile : ProviderProfileStore::DefaultOpenCodeProfile();
 	std::vector<ChatSession> verified;
@@ -4674,6 +4699,7 @@ ChatHistorySyncService::LocalHistoryDiscovery ChatHistorySyncService::DiscoverRe
 			// provider's spawn call names its child journal. A nested OpenCode child is found by reading its parent child.
 			std::vector<ChatSession> children;
 			AppendNativeChildCandidates(chat, children);
+			bool may_gain_children = false;
 			if (chat.provider_id == uam::provider_ids::kOpenCodeCli)
 				ExpandNestedOpenCodeChildren(chat.native_session_id, children, [&](ChatSession& child, std::vector<ChatSession>& found)
 				{
@@ -4683,9 +4709,20 @@ ChatHistorySyncService::LocalHistoryDiscovery ChatHistorySyncService::DiscoverRe
 					AppendNativeChildCandidates(child, found);
 					UnloadPersistedTranscript(child);
 					return true;
-				}, stop_token, known_native_keys);
+				}, stop_token, [&](const ChatSession& child)
+				{
+					if (!known(child))
+					{
+						may_gain_children = true; // It may be imported before the user's next scan.
+						return false;
+					}
+					const bool saved = reads.saved_native_keys != nullptr && reads.saved_native_keys->contains(chat_identity::NativeIdentityKeyForHistoryImport(child));
+					may_gain_children = may_gain_children || saved;
+					return !(saved && reads.reread_saved_children);
+				});
 			if (uam::strings::IsBlank(chat.title)) chat.title = "Session " + chat.native_session_id;
 			UnloadPersistedTranscript(chat);
+			if (may_gain_children) discovery.remote_unread.push_back(chat);
 			verified.push_back(std::move(chat));
 			for (ChatSession& child : children) verified.push_back(std::move(child));
 		}
@@ -4694,6 +4731,8 @@ ChatHistorySyncService::LocalHistoryDiscovery ChatHistorySyncService::DiscoverRe
 		{
 			const std::string message = chat.provider_id + " session " + chat.native_session_id + " on " + host.id + ": " + error;
 			discovery.result.Fail(message);
+			// Nothing lists these roots again in this run of the app, so one that could not be read waits for the next try.
+			if (reads.only != nullptr) discovery.remote_unread.push_back(chat);
 			// A journal the helper lists but cannot read is reported once by startup scans until its error changes, as a
 			// history the reader cannot read yet is; it is still read again, and a scan the user starts lists it.
 			if (IsRemoteJournalProvider(chat.provider_id))

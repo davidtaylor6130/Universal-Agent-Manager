@@ -244,7 +244,8 @@ namespace uam::remote
 		/// Reads one exact immutable native transcript, releasing its bounded runner snapshot on success or cancellation.
 		bool ReadNativeHistory(const std::string& provider, const std::string& session, const std::string& workspace,
 		    nlohmann::json& snapshot, std::string* error_out = nullptr, std::stop_token stop_token = {}, const std::string& agent_id = {});
-		/// Lists the root sessions Claude Code, Gemini or Copilot stored for one workspace on this host. A helper
+		/// Lists the root sessions Claude Code, Gemini or Copilot stored for one workspace on this host. `changedAt`, when
+		/// the helper reports it, holds each session file's last write in epoch seconds, 0 for unknown. A helper
 		/// without the call reports `unsupported_out` and no error: its histories are simply not listed.
 		bool ListNativeHistorySessions(const std::string& provider, const std::string& workspace, nlohmann::json& listing, bool* unsupported_out = nullptr, std::string* error_out = nullptr, std::stop_token stop_token = {});
 #if UAM_ENABLE_RUNTIME_GEMINI_CLI

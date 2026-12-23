@@ -1816,6 +1816,13 @@ namespace uam::remote
 			if (error_out) *error_out = "The runner returned an invalid native session list.";
 			return false;
 		}
+		// An older helper reports no change times.
+		if (const auto changed = result->find("changedAt"); changed != result->end() && (!changed->is_array() || changed->size() != sessions->size() ||
+		    !std::ranges::all_of(*changed, [](const nlohmann::json& time) { return time.is_number_integer(); })))
+		{
+			if (error_out) *error_out = "The runner returned invalid native session times.";
+			return false;
+		}
 		listing = *result;
 		return true;
 	}

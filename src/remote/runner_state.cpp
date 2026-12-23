@@ -1326,7 +1326,7 @@ namespace uam::remote
 			try { ok = native_history::ListSessions(provider, workspace, listing, list_error, {}, deadline); }
 			catch (const std::exception&) { list_error = "The native sessions could not be listed safely."; }
 			if (!ok) return ProcessError(request, "history_unavailable", list_error);
-			return ProcessSuccess(request, {{"providerId", provider}, {"workspace", workspace}, {"sessions", listing.session_ids}, {"truncated", listing.truncated}});
+			return ProcessSuccess(request, {{"providerId", provider}, {"workspace", workspace}, {"sessions", listing.session_ids}, {"changedAt", listing.changed_at}, {"truncated", listing.truncated}});
 		}
 
 		if (type == "provider.history.read" || type == "provider.history.release")
