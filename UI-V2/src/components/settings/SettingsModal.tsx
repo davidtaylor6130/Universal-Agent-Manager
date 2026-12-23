@@ -429,14 +429,13 @@ function memoryModelOptions(provider?: Provider, providerId = '', selectedModelI
 }
 
 /** Memory defaults and workers share one draft, so one Save or Discard covers the page. */
-const MemorySettingsControls = forwardRef<SettingsDraftHandle>(function MemorySettingsControls(_props, ref) {
+const MemorySettingsControls = forwardRef<SettingsDraftHandle, { providers: Provider[] }>(function MemorySettingsControls({ providers }, ref) {
   const saved = useAppStore(useShallow((state) => ({
     memoryLevelDefault: state.memoryLevelDefault,
     memoryIdleDelaySeconds: state.memoryIdleDelaySeconds,
     memoryRecallBudgetBytes: state.memoryRecallBudgetBytes,
   })))
   const savedBindings = useAppStore(useShallow((state) => state.memoryWorkerBindings))
-  const providers = useAppStore(useShallow((state) => state.providers))
   const sessions = useAppStore(useShallow((state) => state.sessions))
   const folders = useAppStore(useShallow((state) => state.folders))
   const acpBindings = useAppStore(useShallow((state) => state.acpBindingBySessionId))
@@ -3047,7 +3046,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
     if (selectedSection === 'memory-settings') {
       return (
         <div className="grid gap-0">
-          <MemorySettingsControls ref={memorySettingsRef} />
+          <MemorySettingsControls ref={memorySettingsRef} providers={providers} />
 
           {/* The last run and its log are their own card after the workers, so a failure is a row status, not inline text. */}
           <Reveal open={Boolean(memoryLastStatus) || hasWorkerLog}><SettingsSection title="Last worker log">

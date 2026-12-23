@@ -2873,6 +2873,18 @@ describe('SettingsModal memory settings', () => {
     host.remove()
   })
 
+  it('lists memory workers in the usual provider order, whatever order the app reports', () => {
+    useAppStore.setState((state) => ({ providers: [...state.providers].reverse() }))
+    const { host, root } = renderModal()
+    openMemorySettingsSection(host)
+    const names = Array.from(host.querySelectorAll('button[title$=" memory worker provider"]'), (item) => item.getAttribute('title')!.replace(' memory worker provider', ''))
+    const navigation = Array.from(host.querySelectorAll('nav button'), (item) => item.getAttribute('aria-label')!)
+    expect(names.length).toBeGreaterThan(2)
+    expect(names).toEqual(navigation.filter((name) => names.includes(name)))
+    act(() => root.unmount())
+    host.remove()
+  })
+
   it('updates the memory worker provider through the custom menu', async () => {
     const { host, root } = renderModal()
 
