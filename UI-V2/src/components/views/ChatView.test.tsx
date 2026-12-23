@@ -4224,7 +4224,7 @@ describe('ChatView', () => {
     }
   })
 
-  it.each(['restart', 'output', 'refused'] as const)('presents a timeout stop as a notice and restarts it after saving the raised limit (%s)', async (branch) => {
+  it.each(['restart', 'output', 'queued', 'refused'] as const)('presents a timeout stop as a notice and restarts it after saving the raised limit (%s)', async (branch) => {
     const order: string[] = []
     const setMemorySettings = vi.fn(async () => { order.push('save'); return true })
     const retryFailedMessage = vi.fn(async () => { order.push('retry'); return branch === 'refused' ? { ok: false, error: 'Wait for pending runtime work.' } : { ok: true } })
@@ -4238,6 +4238,7 @@ describe('ChatView', () => {
         ...state.acpBindingBySessionId,
         'chat-1': { ...state.acpBindingBySessionId['chat-1'], lifecycleState: 'error', processing: false, running: true,
           lastError: 'Internal error: The operation timed out.', timeoutStop: { label: 'OpenCode request timeout', seconds: 1800 },
+          queueHeld: branch === 'queued', queuedPrompts: branch === 'queued' ? [{ id: 'waiting', revision: 1, text: 'Next message', attachments: [], uamAgentId: '', markdownStoreFiles: [], goalMode: false, goalId: '' }] : [],
           pendingPermission: null, pendingUserInput: null, turnEvents: [] },
       },
     }))
@@ -4254,6 +4255,12 @@ describe('ChatView', () => {
       if (branch === 'output') {
         expect(retryFailedMessage).not.toHaveBeenCalled()
         expect(host.textContent).toContain('This turn already produced output')
+        expect(restart.isConnected).toBe(false)
+      } else if (branch === 'queued') {
+        expect(retryFailedMessage).not.toHaveBeenCalled()
+        expect(host.textContent).toContain('Queued messages are held')
+        expect(restart.isConnected).toBe(false)
+        expect(Array.from(host.querySelectorAll('button')).some((button) => button.textContent === 'Resume queue')).toBe(true)
       } else {
         // A refused restart saves the previous limit back, so the setting is not left raised.
         expect(order).toEqual(branch === 'refused' ? ['save', 'retry', 'save'] : ['save', 'retry'])

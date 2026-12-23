@@ -43,6 +43,11 @@ export async function restartWithRaisedTimeout({ previous, raised, queued, retry
   return { tone: 'error', message: await saveTimeout(previous) ? refused : `${raisedText} ${refused}` }
 }
 
+/** Restart is gone once its outcome shows, so keyboard focus moves to that outcome instead of being lost. */
+function keepFocusOnOutcome(node: HTMLParagraphElement | null) {
+  if (document.activeElement === document.body) node?.focus({ preventScroll: true })
+}
+
 /**
  * A timeout stop explained in plain words, replacing the raw provider error banner. Restart is offered
  * only for a limit UAM owns (a known value); another provider limit is explained without it. A stream-watch
@@ -74,7 +79,8 @@ export function TimeoutStopNotice({ timeoutStop, onRestart, onDismiss, copyActio
         actions={(
           <>
             {copyAction}
-            {owned && (
+            {/* The limit is already raised and only a follow-up continues the turn, so Restart no longer applies. */}
+            {owned && outcome?.tone !== 'info' && (
               <Button
                 size="sm"
                 variant="primary"
@@ -110,7 +116,7 @@ export function TimeoutStopNotice({ timeoutStop, onRestart, onDismiss, copyActio
             ? `${restartLabel === 'Restart' ? '' : 'Continue in new chat re-runs your message in a branch chat; queued messages stay in this chat. '}You can change or turn off this limit in Settings, Goal Loops, Repeated output limit.`
             : owned ? `You can also change this limit in Settings, Goal Loops, ${tool ? 'Tool call limit' : 'Provider turn timeout'}.` : 'This limit is set in the provider’s own configuration, not by UAM.'}
         </p>
-        {outcome?.tone === 'info' && <p className="mt-1">{outcome.message}</p>}
+        {outcome?.tone === 'info' && <p ref={keepFocusOnOutcome} tabIndex={-1} className="mt-1">{outcome.message}</p>}
       </Notice>
       {outcome?.tone === 'error' && (
         <FieldError className="mb-2 px-2">{outcome.message}</FieldError>
