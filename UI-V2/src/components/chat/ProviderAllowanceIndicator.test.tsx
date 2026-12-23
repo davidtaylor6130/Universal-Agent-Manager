@@ -1,8 +1,9 @@
-import { act } from 'react'
+import { act, type ComponentProps } from 'react'
 import { createRoot } from 'react-dom/client'
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AcpRateLimits } from '../../store/cpp/types'
-import { ProviderAllowanceIndicator } from './ProviderAllowanceIndicator'
+import { ProviderAllowanceIndicator as Indicator } from './ProviderAllowanceIndicator'
+import { clearProviderAllowanceCache, type ProviderAllowance } from '../../services/providerAllowances'
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 const now = 1_700_000_000_000
@@ -13,6 +14,10 @@ const limits: AcpRateLimits = {
   credits: { hasCredits: true, unlimited: false, balance: '4.50' }, individualLimit: null,
   spendControlReached: null, planType: 'plus', rateLimitReachedType: '',
 }
+
+type Props = ComponentProps<typeof Indicator>
+/** A chat on another computer, where the session's own report is the only source, unless a case says otherwise. */
+const ProviderAllowanceIndicator = (props: Omit<Props, 'executionHostId' | 'processing'> & Partial<Props>) => <Indicator executionHostId="lab" processing={false} {...props} />
 
 function render(props: Parameters<typeof ProviderAllowanceIndicator>[0]) {
   const host = document.createElement('div')
@@ -42,9 +47,9 @@ describe('ProviderAllowanceIndicator', () => {
       expect(accessibleName(view)).toContain('20% remaining')
       await act(async () => { view.host.querySelector('button')!.focus() })
       const tooltip = document.querySelector('[role="tooltip"]')?.textContent
-      expect(tooltip).toContain('Codex session-reported account allowance')
+      expect(tooltip).toContain('Codex account allowance, reported by this chat')
       expect(tooltip).toContain('Updated 1 min ago')
-      expect(tooltip).toContain('Primary: 75% remaining')
+      expect(tooltip).toContain('5-hour: 75% remaining')
       expect(tooltip).toContain(new Date((now / 1000 + 3600) * 1000).toLocaleString())
       expect(tooltip).toContain('Credits: 4.5')
       expect(document.querySelector('[title="4.50"]')?.textContent).toBe('Credits: 4.5')
@@ -131,8 +136,8 @@ describe('ProviderAllowanceIndicator', () => {
     try {
       expect(accessibleName(view)).toContain('20% remaining')
       await act(async () => view.host.querySelector('button')!.focus())
-      expect(document.querySelector('[role="tooltip"]')?.textContent).toContain('Claude session-reported account allowance')
-      expect(document.querySelector('[role="tooltip"]')?.textContent).not.toContain('Codex session-reported')
+      expect(document.querySelector('[role="tooltip"]')?.textContent).toContain('Claude account allowance, reported by this chat')
+      expect(document.querySelector('[role="tooltip"]')?.textContent).not.toContain('Codex')
     } finally { view.close() }
   })
 
@@ -180,6 +185,98 @@ describe('ProviderAllowanceIndicator', () => {
       expect(view.host.querySelector('button')?.getAttribute('data-cached')).toBe('true')
       expect(view.host.querySelector('button')?.getAttribute('data-credit')).toBe('credits')
       expect(view.host.querySelectorAll('button svg').length).toBe(3)
+    } finally { view.close() }
+  })
+})
+
+describe('ProviderAllowanceIndicator on this computer', () => {
+  const account = (row: Partial<ProviderAllowance> & { providerId: string }, refreshing = false) => ({ executionHostId: 'local', refreshing, providers: [{ scope: 'account', status: 'ready', error: '', limits: null, ...row }] })
+  let answer: unknown
+  let reads: string[] = []
+  beforeAll(() => vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} }))
+  afterAll(() => vi.unstubAllGlobals())
+  beforeEach(() => {
+    clearProviderAllowanceCache()
+    reads = []
+    window.cefQuery = ({ request, onSuccess }) => { reads.push(JSON.parse(request).action); onSuccess(JSON.stringify(answer)) }
+  })
+  afterEach(() => { delete window.cefQuery; vi.useRealTimers() })
+  const local = async (props: Partial<Props>) => {
+    const view = render({ providerId: 'copilot-cli', sourceProviderId: 'copilot-cli', running: true, nowMs: now, executionHostId: 'local', ...props } as Props)
+    await act(async () => {})
+    return view
+  }
+  const tooltip = async (view: { host: HTMLElement }) => {
+    await act(async () => view.host.querySelector('button')!.focus())
+    return document.querySelector('[role="tooltip"]')?.textContent ?? ''
+  }
+
+  it('shows the Copilot account quota although the chat session reports none', async () => {
+    answer = account({ providerId: 'copilot-cli', primaryLabel: 'Premium requests allowance', limits: { ...limits, primary: { usedPercent: 37.5, resetsAt: now / 1000 + 3600, windowDurationMinutes: null }, secondary: null, credits: null } })
+    const view = await local({ rateLimits: null })
+    try {
+      expect(accessibleName(view)).toBe('Account allowance: 62% remaining')
+      expect(view.host.querySelector('[data-needle]')).not.toBeNull()
+      expect(await tooltip(view)).toContain('Premium requests allowance: 62% remaining')
+    } finally { view.close() }
+  })
+
+  it('shows the account snapshot instead of a different session report, running or not', async () => {
+    answer = account({ providerId: 'codex-cli', limits })
+    const view = await local({ providerId: 'codex-cli', sourceProviderId: 'codex-cli', rateLimits: { ...limits, primary: { ...limits.primary!, usedPercent: 1 }, secondary: null }, running: false })
+    try { expect(accessibleName(view)).toBe('Account allowance: 20% remaining') } finally { view.close() }
+  })
+
+  it('says why an account cannot be read rather than showing the session report', async () => {
+    answer = account({ providerId: 'codex-cli', status: 'error', error: 'Sign in again to read account allowances.' })
+    const view = await local({ providerId: 'codex-cli', sourceProviderId: 'codex-cli', rateLimits: limits })
+    try {
+      expect(accessibleName(view)).toBe('Account allowance: Unavailable')
+      expect(await tooltip(view)).toBe('Sign in again to read account allowances.')
+    } finally { view.close() }
+  })
+
+  it('keeps known values as cached after a failed read', async () => {
+    answer = account({ providerId: 'codex-cli', status: 'error', error: 'Timed out.', limits })
+    const view = await local({ providerId: 'codex-cli', sourceProviderId: 'codex-cli' })
+    try {
+      expect(accessibleName(view)).toBe('Account allowance: Cached 20% remaining')
+      expect(await tooltip(view)).toContain('Timed out.')
+    } finally { view.close() }
+  })
+
+  it('lists the most used model allowances and points to Usage for the rest', async () => {
+    const windows = [5, 72, 12, 48, 1].map((usedPercent, index) => ({ id: `m${index}`, label: `Model ${index}`, usedPercent, resetsAt: null, windowDurationMinutes: null }))
+    answer = account({ providerId: 'antigravity-cli', windows, limits: { ...limits, primary: null, secondary: null, credits: null } })
+    const view = await local({ providerId: 'antigravity-cli', sourceProviderId: undefined })
+    try {
+      expect(accessibleName(view)).toBe('Account allowance: 28% remaining')
+      const text = await tooltip(view)
+      expect(text.indexOf('Model 1: 28%')).toBeLessThan(text.indexOf('Model 3: 52%'))
+      expect(text).not.toContain('Model 4')
+      expect(text).toContain('1 more in Usage')
+    } finally { view.close() }
+  })
+
+  it('follows a running read until it settles, then asks again only when a turn ends or on focus', async () => {
+    vi.useFakeTimers(); vi.setSystemTime(now)
+    answer = account({ providerId: 'copilot-cli', status: 'loading' }, true)
+    const view = await local({})
+    try {
+      expect(accessibleName(view)).toBe('Account allowance: Reading')
+      answer = account({ providerId: 'copilot-cli', limits })
+      await act(async () => vi.advanceTimersByTimeAsync(1000))
+      expect(accessibleName(view)).toBe('Account allowance: 20% remaining')
+      const settled = reads.length
+      await act(async () => vi.advanceTimersByTimeAsync(3_600_000))
+      expect(reads).toHaveLength(settled)
+      const props = { providerId: 'copilot-cli', sourceProviderId: 'copilot-cli', running: true, nowMs: now, executionHostId: 'local' }
+      await act(async () => view.root.render(<ProviderAllowanceIndicator {...props} processing />))
+      expect(reads).toHaveLength(settled)
+      await act(async () => view.root.render(<ProviderAllowanceIndicator {...props} processing={false} />))
+      expect(reads).toHaveLength(settled + 1)
+      await act(async () => view.host.querySelector('button')!.focus())
+      expect(reads).toHaveLength(settled + 2)
     } finally { view.close() }
   })
 })
