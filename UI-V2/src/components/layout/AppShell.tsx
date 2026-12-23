@@ -1183,7 +1183,7 @@ export function AppShell() {
 
   return (
     <div
-      className="h-screen w-screen overflow-hidden flex uam-app"
+      className="h-screen w-screen flex uam-app"
       data-right-panel-open={commitPanelOpen || alertsOpen || updatesOpen ? 'true' : 'false'}
       data-window-platform={windowChrome.state?.platform}
       data-window-fullscreen={windowChrome.state?.fullscreen ? 'true' : undefined}

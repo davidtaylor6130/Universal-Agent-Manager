@@ -81,7 +81,7 @@ export function BootstrapStateNotice() {
   if (!error) return null
   return (
     <div className="px-2 pt-2">
-      <Notice tone="error" title="Startup state not loaded" dismissible={false} actions={<Button
+      <Notice tone="error" title="Startup state did not load" dismissible={false} actions={<Button
         size="sm"
         aria-label="Retry loading startup state"
         // aria-disabled, not disabled: a disabled button drops focus to body mid-retry.

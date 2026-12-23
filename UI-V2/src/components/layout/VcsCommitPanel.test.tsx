@@ -369,12 +369,12 @@ describe('branch merge', () => {
     expect(bridge.send).not.toHaveBeenCalledWith(expect.objectContaining({ action: 'listChatBranches' }))
     expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain('Merge a branch into main?')
     // Nothing is merged until a branch is chosen.
-    expect(dialogButton('Merge')!.disabled).toBe(true)
+    expect(dialogButton('Merge branch')!.disabled).toBe(true)
     await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Merge from"]')!.click())
     const options = [...document.querySelectorAll<HTMLElement>('[role="option"]')].map((option) => option.textContent)
     expect(options).toEqual(['feature'])
     await act(async () => document.querySelector<HTMLElement>('[role="option"]')!.click())
-    await act(async () => dialogButton('Merge')!.click())
+    await act(async () => dialogButton('Merge branch')!.click())
     expect(merge).toHaveBeenCalledWith('chat-a', 'git', { branch: 'feature' })
     expect(document.querySelector('[role="alertdialog"]')).toBeNull()
     expect(host.querySelector('[role="status"]')?.textContent).toContain('Merged feature into main. Nothing was pushed.')
@@ -385,7 +385,7 @@ describe('branch merge', () => {
     await act(async () => root.render(<VcsCommitPanel />))
     await act(async () => button('Merge')!.click())
     expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain('The remote host is unavailable.')
-    expect(dialogButton('Merge')!.disabled).toBe(true)
+    expect(dialogButton('Merge branch')!.disabled).toBe(true)
   })
 
   it('names the files Git kept changed after an abort instead of claiming a full restore', async () => {
@@ -446,7 +446,7 @@ describe('branch merge', () => {
     await act(async () => button('Merge')!.click())
     await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Merge from"]')!.click())
     await act(async () => document.querySelector<HTMLElement>('[role="option"]')!.click())
-    await act(async () => dialogButton('Merge')!.click())
+    await act(async () => dialogButton('Merge branch')!.click())
     const notice = host.querySelector('[role="status"]')!.textContent
     expect(notice).toContain('Merging feature stopped with conflicts. Resolve them and commit, or abort the merge.')
     expect(notice).toContain('shared.txt')
@@ -540,7 +540,7 @@ describe('SVN merge', () => {
     const picker = document.querySelector<HTMLButtonElement>('[aria-label="Merge from"]')!
     expect(document.querySelector(`label[for="${picker.id}"]`)?.textContent).toBe('Merge from')
     // The one source that can merge is chosen, but Merge waits for its Preview.
-    expect(dialogButton('Merge')!.disabled).toBe(true)
+    expect(dialogButton('Merge branch')!.disabled).toBe(true)
     await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Merge from"]')!.click())
     const blocked = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find((option) => option.textContent?.includes('/branches/other'))!
     expect((blocked as HTMLButtonElement).disabled).toBe(true)
@@ -552,7 +552,7 @@ describe('SVN merge', () => {
     // svn's property column survives (` U`), and the root row says it is the merge tracking.
     const rootRow = [...document.querySelectorAll<HTMLElement>('[role="alertdialog"] .whitespace-pre')].map((cell) => cell.parentElement!.textContent)
     expect(rootRow).toContain(' U . (svn:mergeinfo)')
-    await act(async () => dialogButton('Merge')!.click())
+    await act(async () => dialogButton('Merge branch')!.click())
     expect(merge).toHaveBeenCalledWith('chat-a', 'svn', { branch: '/trunk', revision: '42' })
     expect(host.querySelector('[role="status"]')?.textContent).toContain('nothing has reached the server yet')
     // The merge commit's message is offered, and committing it is confirmed as a commit to the server.
@@ -584,7 +584,7 @@ describe('SVN merge', () => {
     await act(async () => root.render(<VcsCommitPanel />))
     await act(async () => button('Merge')!.click())
     await act(async () => dialogButton('Preview')!.click())
-    await act(async () => dialogButton('Merge')!.click())
+    await act(async () => dialogButton('Merge branch')!.click())
   }
 
   it('says what an abort loses and keeps, and names the kept files that are unversioned afterwards', async () => {

@@ -59,7 +59,7 @@ Close, dismiss and remove controls use the lucide `X` icon directly inside the b
 
 A step inside a card or panel (a new skill, a new memory, adding an MCP server) starts with an icon-only back arrow beside the step's title; leaving a whole page uses a quiet text button that names where it goes, such as Back to hosts. A list of ways to start is divided one-line rows with a small icon, a label, a muted hint and a chevron.
 
-A read that fails where its content would be shows the error Notice there with a secondary Retry button, as Usage, Memory store, Skills, automation tokens and schedules, permissions, the commit panel and chat history do. In a settings card that is LoadFailure. While a list has not been read yet it shows its loading state, never its empty message.
+A read that fails where its content would be shows the error Notice there with a secondary Retry button, as Usage, Memory store, Skills, automation tokens and schedules, permissions, the commit panel and chat history do. In a settings card that is LoadFailure. Its title names what is missing ("Usage did not load") and the reason follows as the body. While a list has not been read yet it shows its loading state, never its empty message.
 
 The same action keeps the same icon everywhere: importing is Download, exporting is Upload, refreshing is RefreshCw, closing is X and changing an icon is SmilePlus. Row actions end with the X that removes the row. The commit, updates and notifications panels share one header: `--pane-header-h` tall, a leading icon, a small semibold title, then Refresh and X.
 

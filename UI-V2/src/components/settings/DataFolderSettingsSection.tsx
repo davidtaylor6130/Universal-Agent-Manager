@@ -1,6 +1,7 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react'
 import { createRequestId, sendToCEF, type CEFRequest, type CEFResponse } from '../../ipc/cefBridge'
-import { Button, ConfirmDialog, Tooltip, usePresence, Reveal } from '../ui'
+import { RefreshCw } from 'lucide-react'
+import { Button, ConfirmDialog, IconButton, Tooltip, usePresence, Reveal } from '../ui'
 import { failureDetail, reportAppFailure } from '../../utils/appFailure'
 import { SettingRow, SettingsLoading, SettingsSection } from './SettingsPrimitives'
 import { observesFolderChoice, parseDataFolderSettings, readUnconfirmedFolderChoice, retainUnconfirmedFolderChoice,
@@ -116,7 +117,7 @@ export const DataFolderSettingsSection = forwardRef<DataFolderSettingsHandle>(fu
   if (restartAttempt) shownRestart.current = restartAttempt
   if (!settings && busy) return <SettingsLoading label="Loading application data folder" rows={1} />
   const blocked = busy || !settings?.canChange || Boolean(unconfirmed) || Boolean(restartAttempt)
-  return <SettingsSection title="Application data folder" actions={<Button size="sm" disabled={busy} onClick={() => void refresh()}>Refresh folder state</Button>}>
+  return <SettingsSection title="Application data folder" actions={<IconButton size="sm" icon={<RefreshCw size={14} aria-hidden />} label="Refresh folder state" disabled={busy} onClick={() => void refresh()} />}>
     <Reveal open={!!settings}>{settings && <SettingRow title="Current folder" description={settings.externalOverride ? 'Set by the startup environment.' : 'Chats and application history are stored here.'}
       control={<Button size="sm" disabled={blocked || Boolean(settings.pendingFolder)} onClick={() => void choose()}>Choose folder…</Button>}>
       <p className="text-sm break-all" style={{ color: 'var(--text-2)', fontFamily: 'var(--font-mono)' }}>{settings.currentFolder}</p>

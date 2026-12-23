@@ -301,7 +301,11 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
 
   useEffect(() => {
     if (addingFolder || addingCollection) {
-      addControlsRef.current?.scrollIntoView?.({ block: 'nearest' })
+      const reveal = () => addControlsRef.current?.scrollIntoView?.({ block: 'nearest' })
+      reveal()
+      // Focusing the first field and laying out the rows above can move the list again, which left the buttons out of view.
+      const frame = requestAnimationFrame(() => requestAnimationFrame(reveal))
+      return () => cancelAnimationFrame(frame)
     }
   }, [addingCollection, addingFolder])
 

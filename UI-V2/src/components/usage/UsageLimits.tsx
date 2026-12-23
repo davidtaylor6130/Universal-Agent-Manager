@@ -335,7 +335,7 @@ export function UsageLimits({ executionHostId, usage }: { executionHostId: strin
     {entries.some(entry => entry.rows.some(row => row.pace)) && <ul className="uam-limits-key" aria-hidden>
       <li><b />Used</li><li><i />Time passed in the window</li><li><u />Run-out at this pace</li>
     </ul>}
-    <Reveal open={!!account.error}><Notice tone="warning" title={account.error} dismissLabel="Dismiss allowance error" dismissible={false}>{account.data ? 'Showing the last snapshot.' : null}</Notice></Reveal>
+    <Reveal open={!!account.error}><Notice tone="warning" title="Allowances did not refresh" dismissLabel="Dismiss allowance error" dismissible={false}>{account.error}{account.data ? ' Showing the last snapshot.' : null}</Notice></Reveal>
     <div className="uam-limits-cards">
       {live.map(card)}
       {/* Unreadable providers sit last, two to a row once there are two of them. */}

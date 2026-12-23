@@ -110,6 +110,7 @@ describe('Custom ACP agent settings', () => {
     await act(async () => { button('Add agent').click() })
     expect(host.querySelector<HTMLInputElement>('#custom-acp-name')!.value).toBe('')
     setValue(host.querySelector<HTMLInputElement>('#custom-acp-name')!, 'Second')
+    expect(button('Save agent').disabled).toBe(true)
     setValue(host.querySelector<HTMLInputElement>('#custom-acp-command')!, 'agent')
     setValue(host.querySelector<HTMLTextAreaElement>('#custom-acp-arguments')!, '--acp')
     await act(async () => { host.querySelector<HTMLButtonElement>('[aria-label="Lightning"]')!.click() })

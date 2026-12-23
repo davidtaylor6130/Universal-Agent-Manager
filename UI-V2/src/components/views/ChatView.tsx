@@ -4054,7 +4054,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                   {repositoryChanges?.error && (repositoryBaselineMissing ? (
                     <p role="status" className="px-3 py-2" style={{ color: 'var(--text-2)' }}>Unavailable for this chat. {repositoryChanges.error}</p>
                   ) : (
-                    <div className="px-3 pt-2"><Notice tone="error" title="Could not read changes" dismissible={false}
+                    <div className="px-3 pt-2"><Notice tone="error" title="Changes did not load" dismissible={false}
                       actions={<Button type="button" size="sm" variant="secondary" onClick={() => setRepositoryReviewRetry((count) => count + 1)}>Retry</Button>}>{repositoryChanges.error}</Notice></div>
                   ))}
                   {repositoryChanges?.warning && !repositoryChanges.error && (
@@ -4516,13 +4516,13 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                           if (command.id !== `md-group:${slashGroup}`) setSlashGroup('')
                         }}
                         onMouseDown={(e) => { e.preventDefault(); runSlashCommand(command) }}
-                        className={`uam-menu-select__option flex w-full items-start gap-2.5 px-3 py-2 text-left${active ? ' is-selected' : ''}`}
+                        className={`uam-slash-option uam-menu-select__option flex w-full items-start gap-2.5 px-3 py-2 text-left${active ? ' is-selected' : ''}`}
                         style={{ color: command.disabled ? 'var(--text-3)' : active ? 'var(--text)' : 'var(--text-2)', cursor: command.disabled ? 'not-allowed' : undefined }}
                       >
                         <span aria-hidden className="mt-0.5 shrink-0" style={{ color: command.disabled ? 'var(--text-3)' : active ? 'var(--accent)' : 'var(--text-2)' }}>{command.icon}</span>
                         <span className="min-w-0 flex-1">
                           <span className={permissionModeQuery === undefined && codexOptionKind === undefined && variantQuery === undefined ? 'block font-mono text-sm' : 'block text-sm'} style={{ color: command.disabled ? 'var(--text-3)' : active ? 'var(--accent)' : 'var(--text)' }}>{command.label}{command.groupEntries && <span ref={(element) => { slashGroupButtonRefs.current[command.id.slice('md-group:'.length)] = element }} data-slash-group-anchor=""><ChevronRight className="ml-1 inline" size={14} aria-hidden /></span>}</span>
-                          <span className="block truncate text-xs" style={{ color: 'var(--text-3)' }}>{command.hint}</span>
+                          <span className="block truncate text-xs" style={{ color: command.disabled ? 'var(--text-2)' : 'var(--text-3)' }}>{command.hint}</span>
                         </span>
                       </button>
                     )

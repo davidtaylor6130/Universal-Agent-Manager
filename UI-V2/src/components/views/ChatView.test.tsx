@@ -1825,7 +1825,7 @@ describe('ChatView', () => {
       expect(getVcsCommitStatus).toHaveBeenCalledWith('chat-1', 'git', expect.objectContaining({ comparisonRef: 'chat', reportFailure: true }))
       const summary = host.querySelector('[aria-label="Review changes"]') as HTMLElement
       expect(summary).not.toBeNull()
-      expect(summary.querySelector('[role="alert"] .font-semibold')?.textContent).toBe('Could not read changes')
+      expect(summary.querySelector('[role="alert"] .font-semibold')?.textContent).toBe('Changes did not load')
       expect(summary.querySelector('[role="alert"]')?.textContent).toContain('The remote runner request failed.')
       const retry = [...summary.querySelectorAll('button')].find((button) => button.textContent === 'Retry') as HTMLButtonElement
       await act(async () => { retry.click(); await Promise.resolve() })

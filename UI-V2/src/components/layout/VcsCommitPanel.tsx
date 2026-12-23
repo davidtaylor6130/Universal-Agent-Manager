@@ -1168,7 +1168,7 @@ export function VcsCommitPanel() {
       <ConfirmDialog
         open={Boolean(merge && merge.chatId === activeSessionId && !merge.refused)}
         title={merge?.mode === 'abort' ? 'Abort the merge?' : merge?.mode === 'commit' ? 'Commit the merge to SVN?' : merge?.vcsType === 'svn' ? `Merge into ${merge.target || 'this working copy'}?` : `Merge a branch into ${currentBranch}?`}
-        confirmLabel={merge?.mode === 'abort' ? 'Abort merge' : merge?.mode === 'commit' ? 'Commit to SVN' : 'Merge'}
+        confirmLabel={merge?.mode === 'abort' ? 'Abort merge' : merge?.mode === 'commit' ? 'Commit to SVN' : 'Merge branch'}
         tone={merge?.mode === 'abort' ? 'danger' : 'primary'}
         busy={merge?.busy}
         error={merge?.error || undefined}

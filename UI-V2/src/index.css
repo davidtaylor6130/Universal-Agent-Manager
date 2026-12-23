@@ -467,7 +467,7 @@ code, pre, kbd, samp, .mono, .cli, .terminal, .xterm {
   height: 100%;
   display: flex;
   flex-direction: row;
-  overflow: hidden;
+  overflow: clip; /* hidden could still be scrolled by focus or scrollIntoView, sliding the whole window up */
   background: var(--bg);
 }
 
@@ -1721,6 +1721,8 @@ summary,
 .uam-menu-select__option.is-selected { background: var(--accent-dim); }
 .uam-menu-select__option[aria-disabled="true"],
 .uam-menu-select__option:disabled { opacity: .5; cursor: default; }
+/* A command that cannot run says why, so only its icon and name dim. */
+.uam-slash-option.uam-menu-select__option[aria-disabled="true"] { opacity: 1; }
 .uam-menu-select__option[aria-disabled="true"]:hover,
 .uam-menu-select__option:disabled:hover { background: transparent; outline: none; }
 

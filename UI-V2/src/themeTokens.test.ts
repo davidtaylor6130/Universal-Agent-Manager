@@ -90,6 +90,11 @@ describe('one common style', () => {
     expect(source('./components/layout/panels.css')).toContain('.uam-np-model[data-highlight="true"]:not([data-selected="true"])')
   })
 
+  it('never lets focus or scrolling slide the whole window', () => {
+    expect(styles).toMatch(/\.uam-app \{[^}]*overflow: clip;/)
+    expect(source('./components/layout/AppShell.tsx')).not.toMatch(/overflow-hidden[^"]*uam-app/)
+  })
+
   it('titles a failed read without a full stop', () => {
     for (const file of ['./components/layout/VcsCommitPanel.tsx', './components/settings/AutomationSettings.tsx', './components/settings/AutomationSchedules.tsx', './components/sidebar/GeminiChildBrowser.tsx', './components/chat/SecretRequestCard.tsx'])
       expect(source(file), file).not.toMatch(/title="[^"]*\."/)
