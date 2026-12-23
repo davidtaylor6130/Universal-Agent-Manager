@@ -3894,13 +3894,13 @@ namespace uam
 		}
 		const auto changes_since = [&](const std::string& base, std::string& changes)
 		{
-			const ProcessExecutionResult diff = RunCommand(BuildGitCommandInDirectory(worktree, "diff --stat --no-color " + uam::shell::EscapeArg(base) + " " + uam::shell::EscapeArg(result.checkpoint_sha)));
+			const ProcessExecutionResult diff = RunCommand(BuildGitCommandInDirectory(worktree, "-c core.quotePath=false diff --numstat --no-color " + uam::shell::EscapeArg(base) + " " + uam::shell::EscapeArg(result.checkpoint_sha)));
 			if (!CommandSucceeded(diff))
 			{
 				result.message = CommandOutputAndErrorOr(diff, "Failed to preview the checkpoint rollback.");
 				return false;
 			}
-			changes = diff.output.substr(0, 64 * 1024);
+			changes = diff.output;
 			return true;
 		};
 		if (!changes_since(result.parent_sha, result.diff)) return result;

@@ -2661,6 +2661,8 @@ UAM_TEST(VcsChatComparisonNamesAnUnreadableFileAndKeepsTheRest)
 	fs::permissions(unreadable, fs::perms::none);
 	UAM_ASSERT(uam::io::WriteTextFile(repo / "app.txt", "changed by the chat\n"));
 	const uam::VcsCommitStatus status = service.Status(app, chat, uam::VcsType::Git, true, "chat");
+	// Only the chat's own comparison leaves the file out, so the commit panel beside it has nothing to repeat.
+	UAM_ASSERT(service.Status(app, chat, uam::VcsType::Git, true).warning.empty());
 	const std::string patch = service.Diff(app, chat, "app.txt", uam::VcsType::Git, &error, "chat");
 	// A new chat still starts, and its comparison works for everything Git can read.
 	ChatSession later = chat;

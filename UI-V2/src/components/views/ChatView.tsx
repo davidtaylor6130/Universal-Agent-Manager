@@ -441,6 +441,39 @@ const receiptRetryAvailable = (prompt: AcpQueuedPrompt) => prompt.retryAllowed =
 
 interface TurnRollback { messageIndex: number; diff: string; diffKeepingCommits: string; commits: string[]; commitCount: number; undoBlocked: string; undoCommits: boolean; reachesTurnStart: boolean }
 
+const ROLLBACK_FILES_SHOWN = 200
+
+/** The files a rollback changes, one row each, with the total below. */
+function TurnRollbackFiles({ diff }: { diff: string }) {
+  const files = [...diff.matchAll(/^(\d+|-)\t(\d+|-)\t(.+)$/gm)].map(([, added, removed, path]) =>
+    ({ path, binary: added === '-', additions: Number(added) || 0, deletions: Number(removed) || 0 }))
+  if (files.length === 0) return <p>No files change.</p>
+  const totals = changedLineTotals(files)
+  const counts = (additions: number, deletions: number) => <>
+    <span className="uam-rv-stat__add" style={{ color: 'var(--success)' }}>+{additions}</span>
+    <span className="uam-rv-stat__del" style={{ color: 'var(--error)' }}>-{deletions}</span>
+  </>
+  return <div className="text-xs">
+    <ul aria-label="Changed files" className="grid max-h-40 grid-cols-1 gap-1 overflow-y-auto">
+      {files.slice(0, ROLLBACK_FILES_SHOWN).map((file) => {
+        const cut = file.path.lastIndexOf('/')
+        return <li key={file.path} className="flex items-center justify-between gap-3" title={file.path}>
+          <span className="uam-rv-file__path">
+            <span className="uam-rv-file__name">{file.path.slice(cut + 1)}</span>
+            {cut > 0 && <>{' '}<span className="uam-rv-file__dir">{file.path.slice(0, cut)}</span></>}
+          </span>{' '}
+          <span className="uam-rv-stat shrink-0">{file.binary ? 'Binary' : counts(file.additions, file.deletions)}</span>
+        </li>
+      })}
+      {files.length > ROLLBACK_FILES_SHOWN && <li>and {files.length - ROLLBACK_FILES_SHOWN} more</li>}
+    </ul>
+    <div className="mt-1 flex items-center justify-between gap-3 pt-1" style={{ borderTop: '1px solid var(--border)', color: 'var(--text)' }}>
+      <span>{files.length} {files.length === 1 ? 'file' : 'files'} changed</span>{' '}
+      <span className="uam-rv-stat">{counts(totals.additions, totals.deletions)}</span>
+    </div>
+  </div>
+}
+
 /** What rolling a turn back changes, and the choice about commits the agent made during it. */
 function TurnRollbackDetails({ rollback, onUndoCommitsChange }: { rollback: TurnRollback; onUndoCommitsChange: (undoCommits: boolean) => void }) {
   const reasonId = useId()
@@ -448,7 +481,7 @@ function TurnRollbackDetails({ rollback, onUndoCommitsChange }: { rollback: Turn
   const one = commitCount === 1
   const keeping = commits.length > 0 && !undoCommits
   const kept = one ? 'the commit is kept' : 'the commits are kept'
-  return <div className="grid gap-2">
+  return <div className="grid grid-cols-1 gap-2">
     {commits.length > 0 && <>
       <p>{one ? 'The agent made a commit during this turn:' : `The agent made ${commitCount} commits during this turn:`}</p>
       <ul className="max-h-24 overflow-y-auto font-mono text-xs">{commits.map((commit) => <li key={commit} className="truncate" title={commit}>{commit}</li>)}{commitCount > commits.length && <li>and {commitCount - commits.length} more</li>}</ul>
@@ -465,7 +498,7 @@ function TurnRollbackDetails({ rollback, onUndoCommitsChange }: { rollback: Turn
       : reachesTurnStart
         ? 'This returns the isolated workspace to before this turn.'
         : 'This undoes the changes this turn left uncommitted. Commits made during it are kept.'}</p>
-    {(!keeping || diffKeepingCommits) && <pre className="max-h-40 overflow-auto whitespace-pre-wrap font-mono text-xs">{(keeping ? diffKeepingCommits : rollback.diff).trimEnd()}</pre>}
+    {(!keeping || diffKeepingCommits) && <TurnRollbackFiles diff={keeping ? diffKeepingCommits : rollback.diff} />}
   </div>
 }
 
@@ -2262,7 +2295,11 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
         ? { message: 'Workspace action finished with a warning.', detail: warning, tone: 'warning' }
         : { message: result.message || (action === 'port' ? 'Applied chat changes and returned to the source workspace.' : 'Workspace action complete.'), tone: 'success' })
     } else {
-      setWorkspaceFeedback({ message: 'Workspace action failed.', detail: failureDetail(result.status?.error || result.message), tone: 'error' })
+      const reason = failureDetail(result.status?.error || result.message)
+      // The alert shows only the message, and a refused Port back needs its reason to be put right.
+      setWorkspaceFeedback(action === 'port'
+        ? { message: `Port back did not finish. ${reason || 'Try again.'}`, tone: 'error' }
+        : { message: 'Workspace action failed.', detail: reason, tone: 'error' })
     }
   }
   const rollbackLatestTurn = async () => {
@@ -2278,7 +2315,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     setWorkspaceActionBusy(false)
     setRollbackConfirmation({
       messageIndex: latestAssistantMessageIndex + historyStartIndex,
-      diff: preview.diff || 'This checkpoint contains repository changes.',
+      diff: preview.diff,
       diffKeepingCommits: preview.diffKeepingCommits ?? '',
       commits: preview.commits ?? [],
       commitCount: preview.commitCount ?? preview.commits?.length ?? 0,

@@ -256,7 +256,7 @@ UAM_TEST(TurnRollbackNamesTheAgentsCommitsAndUndoesThemOnlyWhenAsked)
 	UAM_ASSERT_EQ(preview.commits.size(), static_cast<std::size_t>(1));
 	UAM_ASSERT(preview.commits[0].ends_with(" Add made"));
 	UAM_ASSERT(preview.undo_commits_blocked.empty());
-	UAM_ASSERT(preview.diff.find("made.txt") != std::string::npos && preview.diff.find("left.txt") != std::string::npos);
+	UAM_ASSERT(preview.diff.find("1\t0\tleft.txt\n") != std::string::npos && preview.diff.find("\tmade.txt\n") != std::string::npos);
 	UAM_ASSERT(preview.diff_keeping_commits.find("made.txt") == std::string::npos && preview.diff_keeping_commits.find("left.txt") != std::string::npos);
 
 	const uam::GitTurnCheckpointResult kept = fixture.service.RollbackTurn(fixture.app, fixture.Chat(), reply);

@@ -243,6 +243,7 @@ export interface GitWorktreeResult {
 
 export interface GitTurnCheckpointResult {
   message: string
+  /** What rolling back changes, one "<added>\t<removed>\t<path>" row per file; a binary file has "-" for both. */
   diff: string
   checkpointSha: string
   parentSha: string

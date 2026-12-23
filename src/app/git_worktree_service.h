@@ -75,6 +75,7 @@ namespace uam
 		bool changed = false;
 		std::string checkpoint_sha;
 		std::string parent_sha;
+		/// What rolling back changes, as `git diff --numstat` prints it: a row of added lines, removed lines and path per file.
 		std::string diff;
 		std::string message;
 		/// Commits made during the turn by the agent or the user, newest first, each as "<short id> <subject>".

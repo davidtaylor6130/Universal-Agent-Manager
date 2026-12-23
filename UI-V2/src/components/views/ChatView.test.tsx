@@ -10445,13 +10445,13 @@ describe('ChatView', () => {
   it('previews and confirms an isolated turn rollback before applying it', async () => {
     const previewChatTurnRollback = vi.fn(() => Promise.resolve({
       message: 'Rollback preview is ready.',
-      diff: ' app.txt | 2 +-',
+      diff: '1\t1\tapp.txt\n',
       checkpointSha: 'a'.repeat(40),
       parentSha: 'b'.repeat(40),
     }))
     const rollbackChatTurn = vi.fn(() => Promise.resolve({
       message: 'Rolled the isolated worktree back to before this turn.',
-      diff: ' app.txt | 2 +-',
+      diff: '1\t1\tapp.txt\n',
       checkpointSha: 'a'.repeat(40),
       parentSha: 'b'.repeat(40),
     }))
@@ -10499,7 +10499,7 @@ describe('ChatView', () => {
     })
 
     expect(previewChatTurnRollback).toHaveBeenCalledWith('chat-1', 1)
-    expect(document.body.textContent).toContain('app.txt | 2 +-')
+    expect(document.body.textContent).toContain('app.txt +1-11 file changed +1-1')
     expect(rollbackChatTurn).not.toHaveBeenCalled()
     const confirmRollback = Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="alertdialog"] button'))
       .find((button) => button.textContent === 'Roll back turn')
@@ -10516,13 +10516,13 @@ describe('ChatView', () => {
   })
 
   it.each([
-    { title: 'undoes the commit by default', preferred: true, blocked: '', left: ' app.txt | 2 +-', ticked: true, undo: true },
-    { title: 'keeps the commit when that is preferred', preferred: false, blocked: '', left: ' app.txt | 2 +-', ticked: false, undo: false },
-    { title: 'counts more commits than it names', preferred: true, blocked: '', left: ' app.txt | 2 +-', ticked: true, undo: true, count: 60 },
-    { title: 'keeps a pushed commit', preferred: true, blocked: 'Already pushed.', left: ' app.txt | 2 +-', ticked: false, undo: false },
+    { title: 'undoes the commit by default', preferred: true, blocked: '', left: '1\t1\tapp.txt\n', ticked: true, undo: true },
+    { title: 'keeps the commit when that is preferred', preferred: false, blocked: '', left: '1\t1\tapp.txt\n', ticked: false, undo: false },
+    { title: 'counts more commits than it names', preferred: true, blocked: '', left: '1\t1\tapp.txt\n', ticked: true, undo: true, count: 60 },
+    { title: 'keeps a pushed commit', preferred: true, blocked: 'Already pushed.', left: '1\t1\tapp.txt\n', ticked: false, undo: false },
     { title: 'has nothing to do when a kept commit is all the turn left', preferred: true, blocked: 'Already published to SVN.', left: '', ticked: false, undo: null },
   ])('names a commit made during the turn: $title', async ({ preferred, blocked, left, ticked, undo, count = 1 }) => {
-    const answer = { message: 'Rolled back.', diff: ' app.txt | 2 +-\n made.txt | 1 +', diffKeepingCommits: left, commits: ['1234567 Add made'], commitCount: count, undoCommitsBlocked: blocked, reachesTurnStart: true, checkpointSha: 'a'.repeat(40), parentSha: 'b'.repeat(40) }
+    const answer = { message: 'Rolled back.', diff: '1\t1\tapp.txt\n12\t0\tsrc/deep/made.txt\n-\t-\tlogo.png\n', diffKeepingCommits: left, commits: ['1234567 Add made'], commitCount: count, undoCommitsBlocked: blocked, reachesTurnStart: true, checkpointSha: 'a'.repeat(40), parentSha: 'b'.repeat(40) }
     const rollbackChatTurn = vi.fn(() => Promise.resolve(answer))
     useAppStore.setState((state) => ({
       gitRollbackUndoCommits: preferred,
@@ -10548,6 +10548,11 @@ describe('ChatView', () => {
     if (blocked) expect(dialog.textContent).toContain(blocked)
     expect(dialog.textContent?.includes('to before this turn')).toBe(ticked)
     expect(dialog.textContent?.includes('made.txt')).toBe(ticked)
+    if (ticked) {
+      const list = dialog.querySelector('ul[aria-label="Changed files"]')!
+      expect(Array.from(list.children, (row) => row.textContent)).toEqual(['app.txt +1-1', 'made.txt src/deep +12-0', 'logo.png Binary'])
+      expect(list.nextElementSibling?.textContent).toBe('3 files changed +13-1')
+    }
     expect(confirm.disabled).toBe(undo === null)
     if (!blocked) {
       act(() => box.click())
@@ -10557,6 +10562,24 @@ describe('ChatView', () => {
     await act(async () => { confirm.click(); await Promise.resolve(); await Promise.resolve() })
     if (undo === null) expect(rollbackChatTurn).not.toHaveBeenCalled()
     else expect(rollbackChatTurn).toHaveBeenCalledWith('chat-1', 1, undo)
+    act(() => root.unmount())
+    host.remove()
+  })
+
+  it('says in the alert itself why Port back was refused', async () => {
+    const reason = "The chat's worktree has files that were never committed: notes.txt."
+    useAppStore.setState((state) => ({
+      portChatWorktreeChanges: vi.fn(() => Promise.resolve({ ok: false, message: reason, patchPath: '' })),
+      sessions: state.sessions.map((session) => ({ ...session, workspaceSourceDirectory: '/tmp/project', workspaceIsolationKind: 'gitWorktree' })),
+      acpBindingBySessionId: { ...state.acpBindingBySessionId, 'chat-1': { ...state.acpBindingBySessionId['chat-1'], running: false, lifecycleState: 'ready', processing: false, pendingPermission: null, pendingUserInput: null, queuedPrompts: [], turnEvents: [] } },
+    }))
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
+    act(() => host.querySelector<HTMLButtonElement>('button[aria-label="Workspace actions"]')?.click())
+    await act(async () => { Array.from(document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')).find((item) => item.textContent === 'Port back')?.click(); await Promise.resolve(); await Promise.resolve() })
+    expect(appNotices).toEqual([`Port back did not finish. ${reason}`])
     act(() => root.unmount())
     host.remove()
   })
