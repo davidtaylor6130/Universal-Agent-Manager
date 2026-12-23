@@ -61,6 +61,29 @@ describe('commit diff ownership', () => {
   })
 })
 
+describe('a workspace with both Git and SVN files', () => {
+  it('asks which to follow, reads again once chosen, and offers a way to change it', async () => {
+    const base = await useAppStore.getState().getVcsCommitStatus('chat-a')
+    const conflict = { directory: '/tmp/a', gitPath: '/tmp/a/.git', svnPath: '/tmp/a/.svn' }
+    const read = vi.fn(async () => useAppStore.getState().vcsWorkspaceChoices.length > 0
+      ? { ...base!, conflict: { ...conflict, follow: 'git' as const } }
+      : { ...base!, available: false, vcsTypes: [], changedFiles: [], warning: 'Plain warning.', conflict: { ...conflict, follow: '' as const } })
+    useAppStore.setState({ vcsWorkspaceChoices: [], svnGitMirrorWorkspaces: [], getVcsCommitStatus: read })
+    await act(async () => root.render(<VcsCommitPanel />))
+    expect(host.textContent).toContain('both Git (/tmp/a/.git) and SVN (/tmp/a/.svn) files')
+    expect(host.textContent).not.toContain('Plain warning.')
+    // Nothing was read yet, so the panel must not claim there are no changes.
+    expect(host.textContent).toContain('Choose which system to follow to see changes.')
+    expect(host.textContent).not.toContain('No changed files.')
+    await act(async () => Array.from(host.querySelectorAll('button')).find((value) => value.textContent === 'Choose')!.click())
+    await act(async () => document.querySelector<HTMLButtonElement>('[data-follow="git"]')!.click())
+    expect(useAppStore.getState().vcsWorkspaceChoices).toEqual([{ executionHostId: 'local', directory: '/tmp/a', vcsType: 'git' }])
+    expect(host.textContent).toContain('Follows Git. This folder also has SVN files.')
+    expect(host.querySelector('[aria-label="Select owned-by-a.ts"]')).not.toBeNull()
+    useAppStore.setState({ vcsWorkspaceChoices: [] })
+  })
+})
+
 describe('commit draft ownership', () => {
   function edit(label: string, value: string) {
     const input = host.querySelector<HTMLInputElement | HTMLTextAreaElement>(`[aria-label="${label}"]`)!

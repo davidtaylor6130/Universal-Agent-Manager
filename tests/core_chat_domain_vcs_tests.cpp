@@ -2227,11 +2227,51 @@ UAM_TEST(VcsCommitServiceDetectsGitSvnBothAndNone)
 	UAM_ASSERT(uam::ranges::Contains(git_status.vcs_types, uam::VcsType::Git));
 
 	fs::create_directories(repo / ".svn");
-	uam::VcsCommitStatus both_status = uam::VcsCommitService().Status(app, chat);
-	UAM_ASSERT(both_status.available);
-	UAM_ASSERT_EQ(both_status.active_vcs_type, uam::VcsType::Git);
-	UAM_ASSERT(uam::ranges::Contains(both_status.vcs_types, uam::VcsType::Git));
-	UAM_ASSERT(uam::ranges::Contains(both_status.vcs_types, uam::VcsType::Svn));
+	// Both kinds of files: nothing is guessed until a system is chosen, then only that one is offered.
+	const uam::VcsCommitStatus undecided = uam::VcsCommitService().Status(app, chat);
+	UAM_ASSERT(!undecided.available && undecided.vcs_types.empty());
+	UAM_ASSERT(undecided.conflict && undecided.conflict->follow.empty());
+	UAM_ASSERT_EQ(undecided.conflict->directory, uam::paths::Utf8PathString(repo));
+	UAM_ASSERT(undecided.warning.find(uam::paths::Utf8PathString(repo / ".git")) != std::string::npos);
+	UAM_ASSERT(undecided.warning.find(uam::paths::Utf8PathString(repo / ".svn")) != std::string::npos);
+	UAM_ASSERT(undecided.warning.find("does not know which to follow") != std::string::npos);
+	for (const auto& [name, followed, other] : {std::tuple{"git", uam::VcsType::Git, uam::VcsType::Svn}, std::tuple{"svn", uam::VcsType::Svn, uam::VcsType::Git}})
+	{
+		app.settings.vcs_workspace_choices = {{"local", undecided.conflict->directory, name}};
+		// A panel still asking for the other system gets the followed one.
+		const uam::VcsCommitStatus chosen = uam::VcsCommitService().Status(app, chat, other);
+		UAM_ASSERT(chosen.available && chosen.vcs_types == std::vector<uam::VcsType>{followed});
+		UAM_ASSERT_EQ(chosen.active_vcs_type, followed);
+		UAM_ASSERT_EQ(chosen.conflict->follow, std::string(name));
+	}
+}
+
+UAM_TEST(VcsChangesGoOnlyThroughTheFollowedSystem)
+{
+	if (!GitAvailableForTests()) return;
+	TempDir temp("uam-vcs-followed-only");
+	const fs::path repo = temp.root / "repo";
+	fs::create_directories(repo / ".svn");
+	UAM_ASSERT(RunTestCommand("git init " + ShellQuoteForTest(repo.string())));
+	UAM_ASSERT(RunGitForTest(repo, "config user.email uam@example.test"));
+	UAM_ASSERT(RunGitForTest(repo, "config user.name UAM"));
+	UAM_ASSERT(uam::io::WriteTextFile(repo / "app.txt", "work\n"));
+	uam::AppState app;
+	app.data_root = temp.root / "data";
+	ChatSession chat;
+	chat.id = "followed-only";
+	chat.workspace_directory = repo.string();
+	const uam::VcsCommitService service;
+	const auto committed = [&]() { return RunGitForTest(repo, "rev-parse --verify --quiet HEAD"); };
+	UAM_ASSERT(service.Commit(app, chat, uam::VcsType::Git, "Guess", {"app.txt"}).error.find("does not know which to follow") != std::string::npos);
+	UAM_ASSERT(service.Update(app, chat, uam::VcsType::Svn).error.find("does not know which to follow") != std::string::npos);
+	app.settings.vcs_workspace_choices = {{"local", repo.string(), "svn"}};
+	UAM_ASSERT(service.Commit(app, chat, uam::VcsType::Git, "Wrong system", {"app.txt"}).error.find("follows SVN") != std::string::npos);
+	UAM_ASSERT(!committed());
+	app.settings.vcs_workspace_choices.front().vcs_type = "git";
+	UAM_ASSERT(service.Update(app, chat, uam::VcsType::Svn).error.find("follows Git") != std::string::npos);
+	UAM_ASSERT(service.Commit(app, chat, uam::VcsType::Git, "Followed system", {"app.txt"}).ok);
+	UAM_ASSERT(committed());
 }
 
 UAM_TEST(VcsCommitServiceUsesResolvedWorkspaceForGitStatusDiffAndCommit)
@@ -2507,6 +2547,11 @@ UAM_TEST(VcsChatBaselineLookupPassesThroughSvnCheckoutToGit)
 	chat.id = "baseline-svn-child";
 	chat.workspace_directory = svn_child.string();
 	std::string error;
+	// Before the choice there is no comparison point to record.
+	UAM_ASSERT(uam::PrepareChatRepositoryBaseline(app, chat, &error) == uam::ChatBaselineReadiness::Unavailable);
+	UAM_ASSERT(!uam::VcsCommitService().CaptureChatBaseline(app, chat, &error));
+	UAM_ASSERT(error.find("does not know which to follow") != std::string::npos);
+	app.settings.vcs_workspace_choices = {{"local", svn_child.string(), "git"}};
 	// A lookup ending at either marker would stop at vendor/.svn and report no repository.
 	const uam::ChatBaselineReadiness readiness = uam::PrepareChatRepositoryBaseline(app, chat, &error);
 	UAM_ASSERT(readiness != uam::ChatBaselineReadiness::Unavailable);

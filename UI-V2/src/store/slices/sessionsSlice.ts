@@ -678,6 +678,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
     svnUpdateBeforeChat: false,
     svnRepositoryLayouts: [],
     svnGitMirrorWorkspaces: [],
+    vcsWorkspaceChoices: [],
     gitPortMethod: 'patch' as VcsStorageSettings['gitPortMethod'],
     worktreeCleanupEnabled: true,
     worktreeRetentionDays: 14,

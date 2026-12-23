@@ -23,7 +23,7 @@
 #include "common/utils/string_utils.h"
 #include "common/utils/time_utils.h"
 #include "common/vcs/git_command.h"
-#include "common/config/svn_git_mirror_workspaces.h"
+#include "common/config/vcs_workspace_choices.h"
 #include "app/svn_git_mirror_service.h"
 #include "remote/runner_client.h"
 
@@ -300,9 +300,15 @@ namespace uam
 			return uam::paths::ResolveWorkspaceRootPath(app, source_chat);
 		}
 
-		bool IsSvnWorkspace(const std::filesystem::path& workspace)
+		/// True when the chat works with SVN. Where Git files claim the source too, an isolated chat keeps the system its
+		/// copy was made from and any other chat follows the saved choice.
+		bool ChatUsesSvn(const AppState& app, const ChatSession& chat)
 		{
-			return uam::paths::FindNearestVcsRoot(workspace).svn;
+			const std::filesystem::path source = EffectiveSourceWorkspace(app, chat);
+			if (!uam::paths::FindNearestVcsRoot(source).svn) return false;
+			const vcs_choice::Follow follow = vcs_choice::Decide(app.settings, source).follow;
+			if (follow == vcs_choice::Follow::NoConflict) return true;
+			return uam::paths::IsGitWorktreeIsolated(chat) ? DescribeLocalSnapshotSource(app, chat) == LocalSnapshotSourceKind::Svn : vcs_choice::FollowsSvn(follow);
 		}
 
 		enum class LocalSnapshotSource { Unknown, Git, Svn, Plain };
@@ -344,11 +350,18 @@ namespace uam
 			std::error_code source_error;
 			const std::filesystem::path physical = std::filesystem::canonical(source, source_error);
 			if (source_error || !paths::IsDirectoryNoThrow(physical)) return LocalSnapshotSource::Unknown;
-			// Any enclosing Git repository outranks an SVN marker nearer the source.
+			// Any enclosing Git repository outranks an SVN marker nearer the source; FollowedSnapshotSource applies the saved choice.
 			const paths::NearestVcsRoot nearest = paths::FindNearestVcsRoot(physical, paths::VcsRootKinds::GitOnly, &ProbeSnapshotSourceMarkers);
 			if (nearest.stop) return LocalSnapshotSource::Unknown;
 			if (nearest.git) return LocalSnapshotSource::Git;
 			return nearest.svn ? LocalSnapshotSource::Svn : LocalSnapshotSource::Plain;
+		}
+
+		/// What a new copy of `source` is made from: the followed system where both Git and SVN files claim the folder.
+		LocalSnapshotSource FollowedSnapshotSource(const AppSettings& settings, const std::filesystem::path& source)
+		{
+			const LocalSnapshotSource found = ClassifyLocalSnapshotSource(source);
+			return found == LocalSnapshotSource::Git && vcs_choice::FollowsSvn(vcs_choice::Decide(settings, source).follow) ? LocalSnapshotSource::Svn : found;
 		}
 
 		std::filesystem::path WorktreeRootForChat(const AppState& app, const std::filesystem::path& source_root, const std::string& relative_name)
@@ -584,6 +597,34 @@ namespace uam
 		{
 			return GitCommand(repository, "config user.email uam@local.invalid", &error, stop) && GitCommand(repository, "config user.name UAM", &error, stop) &&
 			    GitCommand(repository, "config core.autocrlf false", &error, stop) && GitCommand(repository, "config core.symlinks true", &error, stop);
+		}
+
+		/// Marks a copy made from an SVN working copy, so it stays one when Git files claim its source folder as well.
+		bool MarkSvnSnapshot(const std::filesystem::path& repository, std::string& error, std::stop_token stop = {})
+		{
+			return GitCommand(repository, "config uam.source svn", &error, stop);
+		}
+
+		/// True for a copy with that mark, or one on UAM's mirror of the working copy. Reads one small file, no subprocess.
+		bool IsSvnSnapshot(const std::filesystem::path& repository)
+		{
+			std::string config;
+			return io::TryReadTextFile(repository / ".git" / "config", config, 64 * 1024) &&
+			    (config.find("[remote \"svn\"]") != std::string::npos || config.find("\tsource = svn\n") != std::string::npos);
+		}
+
+		/// The folder inside the surrounding repository that a snapshot's patch belongs to, as `git apply` options. Without
+		/// it Git skips every file of a patch applied below a repository's own folder and still reports success.
+		bool SnapshotPatchFolder(const std::filesystem::path& source, std::string& options, std::string& error)
+		{
+			options.clear();
+			std::string root, folder;
+			if (!GitOutput(source, "rev-parse --show-toplevel", &root) || !GitOutput(source, "rev-parse --show-prefix", &folder) || folder.empty()) return true;
+			std::error_code ec;
+			if (!std::filesystem::equivalent(uam::paths::PathFromUtf8(root) / uam::paths::PathFromUtf8(folder), source, ec) || ec)
+			{ error = "The source folder could not be located in the Git repository around it, so nothing was ported."; return false; }
+			options = "--directory=" + uam::shell::EscapeArg(folder) + " ";
+			return true;
 		}
 
 		/// A plain `git rebase` (or `git pull --rebase`) in a chat on the SVN mirror brings pulled SVN revisions in.
@@ -1253,7 +1294,7 @@ namespace uam
 			{ error = "Choose an editable local Git worktree."; return false; }
 			error = "Could not verify the linked worktree ownership.";
 			const std::filesystem::path source = EffectiveSourceWorkspace(app, chat);
-			if (IsSvnWorkspace(source)) { error = "Branch switching is unavailable for SVN."; return false; }
+			if (ChatUsesSvn(app, chat)) { error = "Branch switching is unavailable for SVN."; return false; }
 			const ChatFolder* folder = ChatDomainService().FindFolderById(app, chat.folder_id);
 			std::error_code ec;
 			const std::filesystem::path original = std::filesystem::canonical(source, ec);
@@ -1491,7 +1532,9 @@ namespace uam
 		const std::filesystem::path managed = ManagedRepositoryRoot(app, source, chat.id);
 		if (!uam::paths::IsDirectoryNoThrow(managed) || uam::paths::IsLinkOrReparsePointNoThrow(managed)) return LocalSnapshotSourceKind::None;
 		if (source_out != nullptr) *source_out = source;
-		return ClassifyLocalSnapshotSource(source) == LocalSnapshotSource::Svn ? LocalSnapshotSourceKind::Svn : LocalSnapshotSourceKind::Folder;
+		const LocalSnapshotSource kind = ClassifyLocalSnapshotSource(source);
+		// Git files beside the working copy, added before or after the copy was made, do not change what it came from.
+		return kind == LocalSnapshotSource::Svn || (kind == LocalSnapshotSource::Git && IsSvnSnapshot(managed)) ? LocalSnapshotSourceKind::Svn : LocalSnapshotSourceKind::Folder;
 	}
 
 	std::string RemoteWorktreeHostIdentity(const ExecutionHost& host)
@@ -1585,26 +1628,34 @@ namespace uam
 			return path.substr(0, separator);
 		}
 
-		bool RemoteWorkspaceHasGitMetadata(remote::RunnerClient& client, const ExecutionHost& host,
-		    const std::string& source, bool& found, std::string& error, std::stop_token stop)
+		/// `git_root` and `svn_root` are the nearest folders holding each system's files, or empty. The walk ends at Git, so
+		/// both are set only when the SVN working copy lies in the repository's folder and both claim its files.
+		bool FindRemoteVcsRoots(remote::RunnerClient& client, const ExecutionHost& host,
+		    const std::string& source, std::string& git_root, std::string& svn_root, std::string& error, std::stop_token stop)
 		{
-			found = false;
+			git_root.clear();
+			svn_root.clear();
 			std::string directory = source;
 			for (int depth = 0; depth < 256 && !stop.stop_requested(); ++depth)
 			{
-				remote::PathInspection marker, head, objects;
+				remote::PathInspection marker, svn, head, objects;
 				if (!client.InspectPath(execution_hosts::JoinRemotePath(host.platform, directory, ".git"), true, marker, &error, stop)) return false;
-				if (marker.exists) { found = true; return true; }
+				if (svn_root.empty())
+				{
+					if (!client.InspectPath(execution_hosts::JoinRemotePath(host.platform, directory, ".svn"), true, svn, &error, stop)) return false;
+					if (svn.exists) svn_root = directory;
+				}
+				if (marker.exists) { git_root = directory; return true; }
 				// Bare repositories also count as Git; broken metadata must never become a plain-folder fallback.
 				if (!client.InspectPath(execution_hosts::JoinRemotePath(host.platform, directory, "HEAD"), true, head, &error, stop) ||
 				    !client.InspectPath(execution_hosts::JoinRemotePath(host.platform, directory, "objects"), true, objects, &error, stop)) return false;
-				if (head.exists && objects.exists) { found = true; return true; }
+				if (head.exists && objects.exists) { git_root = directory; return true; }
 				if (head.exists || objects.exists)
 				{
 					remote::PathInspection refs, config;
 					if (!client.InspectPath(execution_hosts::JoinRemotePath(host.platform, directory, "refs"), true, refs, &error, stop) ||
 					    !client.InspectPath(execution_hosts::JoinRemotePath(host.platform, directory, "config"), true, config, &error, stop)) return false;
-					if (refs.exists && config.exists) { found = true; return true; }
+					if (refs.exists && config.exists) { git_root = directory; return true; }
 				}
 				const std::string normalized = execution_hosts::NormalizeRemotePath(host.platform, directory);
 				const std::string parent = RemoteParent(host, directory);
@@ -1694,10 +1745,15 @@ namespace uam
 			remote::RunnerClient client(PlatformServicesFactory::Instance().process_service,
 			    *host);
 			std::string requested, source, common, output;
-			bool git_metadata = false;
+			RemoteVcsDecision decision;
 			if (!InspectRemoteDirectory(client, chat.workspace_directory, requested, result.message, stop) ||
-			    !RemoteWorkspaceHasGitMetadata(client, *host, requested, git_metadata, result.message, stop)) return result;
-			if (!git_metadata)
+			    !DecideRemoteVcs(client, *host, snapshot.settings, requested, decision, result.message, stop)) return result;
+			if (decision.follow == vcs_choice::Follow::Undecided)
+			{
+				result.message = vcs_choice::UndecidedRefusal(vcs_choice::UndecidedMessage(decision.git_path, decision.svn_path));
+				return result;
+			}
+			if (decision.git_root.empty() || vcs_choice::FollowsSvn(decision.follow))
 			{
 				if (explicit_create || chat.git_base_branch_override || chat.workspace_isolation_kind != paths::kPendingGitWorktreeIsolationKind ||
 				    !chat.workspace_source_directory.empty() || !chat.workspace_worktree_directory.empty() || !chat.workspace_branch_name.empty() || !chat.workspace_base_ref.empty())
@@ -1782,6 +1838,21 @@ namespace uam
 		}
 	}
 
+	bool DecideRemoteVcs(remote::RunnerClient& client, const ExecutionHost& host, const AppSettings& settings, const std::string& directory,
+	    RemoteVcsDecision& decision, std::string& error, std::stop_token stop)
+	{
+		decision = {};
+		std::string start;
+		if (!InspectRemoteDirectory(client, directory, start, error, stop) ||
+		    !FindRemoteVcsRoots(client, host, start, decision.git_root, decision.svn_root, error, stop)) return false;
+		if (decision.git_root.empty() || decision.svn_root.empty() || !settings.git_enabled || !settings.svn_enabled) return true;
+		decision.git_path = execution_hosts::JoinRemotePath(host.platform, decision.git_root, ".git");
+		decision.svn_path = execution_hosts::JoinRemotePath(host.platform, decision.svn_root, ".svn");
+		decision.follow = vcs_choice::SavedChoice(settings.vcs_workspace_choices, host.id,
+		    [&](const std::string& saved) { return execution_hosts::RemotePathsMatch(host.platform, saved, decision.svn_root); });
+		return true;
+	}
+
 	bool GitWorktreeService::ValidateRemotePreparedWorkspace(const ExecutionHost& host, const std::filesystem::path& root,
 	    const std::filesystem::path& receipt, const ChatSession& metadata, std::string& error, std::stop_token stop, bool* definite_failure_out) const
 	{
@@ -1795,10 +1866,10 @@ namespace uam
 			{
 				remote::RunnerClient client(PlatformServicesFactory::Instance().process_service,
 				    host);
-				std::string source;
-				bool git_metadata = false;
+				std::string source, git_root, svn_root;
+				// Preparation leaves a folder without a worktree when it has no Git files or follows its SVN working copy.
 				return InspectRemoteDirectory(client, metadata.workspace_directory, source, error, stop) &&
-				    RemoteWorkspaceHasGitMetadata(client, host, source, git_metadata, error, stop) && !git_metadata;
+				    FindRemoteVcsRoots(client, host, source, git_root, svn_root, error, stop) && (git_root.empty() || !svn_root.empty());
 			}
 			std::string bytes;
 			if (!io::TryReadTextFile(receipt, bytes, 64 * 1024)) return false;
@@ -1902,14 +1973,22 @@ namespace uam
 		status.base_ref = uam::strings::Trim(chat.workspace_base_ref);
 
 		const std::filesystem::path source_candidate = EffectiveSourceWorkspace(app, chat);
-		status.is_svn_workspace = app.settings.svn_enabled && IsSvnWorkspace(source_candidate);
+		status.is_svn_workspace = app.settings.svn_enabled && ChatUsesSvn(app, chat);
 		if (!app.settings.git_enabled)
 		{
 			status.warning = "Git is disabled in Settings.";
 			status.worktree_missing = status.isolated && !uam::paths::IsDirectoryNoThrow(TrimmedPathOrEmpty(chat.workspace_worktree_directory));
 			return status;
 		}
-		PopulateSourceRepositoryStatus(status, source_candidate);
+		const vcs_choice::Decision decision = status.isolated ? vcs_choice::Decision{} : vcs_choice::Decide(app.settings, source_candidate);
+		if (decision.follow == vcs_choice::Follow::Undecided)
+		{
+			status.warning = vcs_choice::UndecidedMessage(*decision.conflict);
+			return status;
+		}
+		// The Git files around a followed SVN working copy, or around the source of an SVN copy, are not this chat's.
+		if (!vcs_choice::FollowsSvn(decision.follow) && !(status.isolated && DescribeLocalSnapshotSource(app, chat) == LocalSnapshotSourceKind::Svn))
+			PopulateSourceRepositoryStatus(status, source_candidate);
 		if (status.isolated && status.is_git_repository)
 		{
 			// A verified unborn source can have an owned snapshot baseline while remaining a Git repository.
@@ -1945,7 +2024,7 @@ namespace uam
 	bool GitWorktreeService::ListChatBranches(const AppState& app, const ChatSession& chat, std::vector<GitChatBranch>& branches, bool& svn, std::string& error) const
 	{
 		branches.clear();
-		svn = paths::IsControllerLocalWorkspace(chat) && IsSvnWorkspace(EffectiveSourceWorkspace(app, chat));
+		svn = paths::IsControllerLocalWorkspace(chat) && ChatUsesSvn(app, chat);
 		if (svn) return true;
 		std::filesystem::path worktree;
 		if (!VerifiedBranchSelectionWorkspace(app, chat, worktree, error)) return false;
@@ -2067,10 +2146,10 @@ namespace uam
 	{
 		if ((app.settings.git_snapshot_svn && app.settings.git_snapshot_plain_folders) ||
 		    !paths::IsControllerLocalWorkspace(chat) || paths::IsGitWorktreeIsolated(chat)) return {};
-		const LocalSnapshotSource source = ClassifyLocalSnapshotSource(EffectiveSourceWorkspace(app, chat));
+		const LocalSnapshotSource source = FollowedSnapshotSource(app.settings, EffectiveSourceWorkspace(app, chat));
 		// SVN through Git replaces the snapshot for its workspaces, so its own switch decides (#521).
 		if (source == LocalSnapshotSource::Svn && !app.settings.git_snapshot_svn &&
-		    !uam::svn_git_mirror::UsesMirror(app.settings.svn_git_mirror_workspaces, EffectiveSourceWorkspace(app, chat)))
+		    !uam::vcs_choice::UsesSvnThroughGit(app.settings, EffectiveSourceWorkspace(app, chat)))
 			return "Managed Git snapshots for SVN workspaces are disabled in VCS settings.";
 		if (source == LocalSnapshotSource::Plain && !app.settings.git_snapshot_plain_folders)
 			return "Managed Git snapshots for plain folders are disabled in VCS settings.";
@@ -2456,6 +2535,11 @@ namespace uam
 			return result;
 		}
 		result.status = Status(app, chat);
+		if (!result.status.isolated)
+		{
+			if (const vcs_choice::Decision decision = vcs_choice::Decide(app.settings, EffectiveSourceWorkspace(app, chat)); decision.follow == vcs_choice::Follow::Undecided)
+			{ result.message = vcs_choice::UndecidedRefusal(vcs_choice::UndecidedMessage(*decision.conflict)); return result; }
+		}
 		if (result.status.isolated)
 		{
 			CompleteSuccessfulResult(result, result.status, "Chat already has an isolated Git worktree.");
@@ -2471,7 +2555,7 @@ namespace uam
 		LocalSnapshotSource source_kind = LocalSnapshotSource::Unknown;
 		if (managed_repository && !unborn_source)
 		{
-			source_kind = ClassifyLocalSnapshotSource(source_root);
+			source_kind = FollowedSnapshotSource(app.settings, source_root);
 			if (source_kind == LocalSnapshotSource::Git || source_kind == LocalSnapshotSource::Unknown)
 			{
 				result.message = source_kind == LocalSnapshotSource::Git ? "Source Git metadata could not be verified, so no snapshot was created." : "The source folder is unavailable; restore it, then retry.";
@@ -2512,12 +2596,14 @@ namespace uam
 		GitWorktreeCreationIntent intent{source_root, repository, preferred_worktree, {}, {}, managed_repository};
 		if (record && !record(intent, result.message)) return result;
 		// Once owned mutation begins, finish bookkeeping; cancellation only revokes publication.
+		// Only the first SVN through Git import, which can take long, still stops: its failure path removes what it made.
+		const std::stop_token import_stop = stop;
 		if (record) stop = {};
 		std::string head;
 		// SVN through Git (#521): the chat's managed repository is a shared clone of the UAM-owned mirror of the working
 		// copy, starting at the checkout's committed revision; nothing is copied from the checkout.
 		const bool svn_mirror = managed_repository && source_kind == LocalSnapshotSource::Svn && !unborn_source &&
-		    uam::svn_git_mirror::UsesMirror(app.settings.svn_git_mirror_workspaces, source_root);
+		    uam::vcs_choice::UsesSvnThroughGit(app.settings, source_root);
 		std::string svn_mirror_upstream;
 		if (svn_mirror)
 		{
@@ -2532,7 +2618,7 @@ namespace uam
 				result.message = "Could not create the snapshot folder for this chat.";
 				return result;
 			}
-			const SvnGitMirrorChatRepository created = CreateSvnGitMirrorChatRepository({app.data_root, source_root, {}, stop}, repository, CreateSvnGitMirrorRunner());
+			const SvnGitMirrorChatRepository created = CreateSvnGitMirrorChatRepository({app.data_root, source_root, {}, import_stop}, repository, CreateSvnGitMirrorRunner());
 			if (!created.ok)
 			{
 				if (!created.diagnostic.empty()) diagnostics::Write("[Worktree] SVN mirror: " + created.diagnostic);
@@ -2589,6 +2675,7 @@ namespace uam
 			};
 			if (!GitCommand(repository, "init", &result.message, stop) ||
 			    !ConfigureSnapshotRepository(repository, result.message, stop) ||
+			    (source_kind == LocalSnapshotSource::Svn && !MarkSvnSnapshot(repository, result.message, stop)) ||
 			    !WriteSnapshotExcludes(repository, svn_ignored, result.message) ||
 			    !CopySnapshotFiles(files, repository, result.message) ||
 			    !GitCommand(repository, "add -A", &result.message, stop) ||
@@ -2792,6 +2879,7 @@ namespace uam
 			if (!CommandSucceeded(clone) ||
 			    !GitCommand(repository, "remote remove origin", &result.message) ||
 			    !ConfigureSnapshotRepository(repository, result.message) ||
+			    (IsSvnSnapshot(parent_repository) && !MarkSvnSnapshot(repository, result.message)) ||
 			    !CopySnapshotExcludes(parent_repository, repository, result.message))
 			{
 				if (!CommandSucceeded(clone)) result.message = CommandOutputAndErrorOr(clone, "Failed to clone the source chat's managed repository.");
@@ -3409,6 +3497,8 @@ namespace uam
 				return result;
 			}
 
+			std::string patch_folder;
+			if (result.status.managed_repository && !SnapshotPatchFolder(source, patch_folder, result.message)) return result;
 			// Expanded keywords are not in the patch's text; SVN sees no change in a file with contracted ones.
 			std::size_t rewritten = 0;
 			const auto restore_keywords = [&]
@@ -3425,7 +3515,7 @@ namespace uam
 			}
 			if (result.status.managed_repository)
 			{
-				const ProcessExecutionResult check_result = RunCommand(BuildGitCommandInDirectory(source, "-c core.autocrlf=false apply --check " + uam::shell::EscapeArg(uam::paths::Utf8PathString(patch_path))));
+				const ProcessExecutionResult check_result = RunCommand(BuildGitCommandInDirectory(source, "-c core.autocrlf=false apply --check " + patch_folder + uam::shell::EscapeArg(uam::paths::Utf8PathString(patch_path))));
 				if (!CommandSucceeded(check_result))
 				{
 					restore_keywords();
@@ -3435,7 +3525,7 @@ namespace uam
 				}
 			}
 			if (app.worktree_cleanup_family && !ManagedSubagentControlService::ValidateWorktreeFamily(*app.worktree_cleanup_family, &result.message)) { restore_keywords(); return result; }
-			ProcessExecutionResult apply_result = RunCommand(BuildGitCommandInDirectory(source, std::string(result.status.managed_repository ? "-c core.autocrlf=false apply " : "apply --3way ") + uam::shell::EscapeArg(uam::paths::Utf8PathString(patch_path))));
+			ProcessExecutionResult apply_result = RunCommand(BuildGitCommandInDirectory(source, (result.status.managed_repository ? "-c core.autocrlf=false apply " + patch_folder : std::string("apply --3way ")) + uam::shell::EscapeArg(uam::paths::Utf8PathString(patch_path))));
 			if (!CommandSucceeded(apply_result))
 			{
 				restore_keywords();

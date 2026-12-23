@@ -13,6 +13,7 @@ import {
   Folder as FolderIcon, GitBranch, Monitor, Server, CircleDashed, CircleCheck,
   MessageCircleQuestion, ShieldQuestion, Copy, RefreshCw, MessageSquarePlus, AlarmClockOff, Clock, SmilePlus, Bot, Eye,
 } from 'lucide-react'
+import { useVcsFollowKey } from '../shared/VcsFollowChoice'
 import { useAppStore, type AcpAttentionKind } from '../../store/useAppStore'
 import { useShallow } from 'zustand/react/shallow'
 import { shallow } from 'zustand/shallow'
@@ -67,6 +68,7 @@ function useActivityBranch(session: Session | null | undefined, row: RefObject<H
   const importedReadOnly = session?.importedReadOnly === true
   const scope = sessionId ? JSON.stringify([sessionId, session?.executionHostId ?? 'local', session?.workspaceDirectory ?? '', session?.workspaceWorktreeDirectory ?? '', session?.folderId ?? '']) : ''
   const refresh = (session?.interactionAt ?? session?.updatedAt)?.getTime() ?? 0
+  const vcsFollowKey = useVcsFollowKey()
   const [branch, setBranch] = useState(() => ({ scope, name: branchCache.get(scope) || '' }))
   const [visible, setVisible] = useState(() => typeof IntersectionObserver === 'undefined')
   useEffect(() => {
@@ -89,7 +91,7 @@ function useActivityBranch(session: Session | null | undefined, row: RefObject<H
       setBranch({ scope, name: next })
     })
     return () => { cancelled = true }
-  }, [scope, refresh, sessionId, isolatedBranch, importedReadOnly, visible])
+  }, [scope, refresh, sessionId, isolatedBranch, importedReadOnly, visible, vcsFollowKey])
   return importedReadOnly ? '' : isolatedBranch || (branch.scope === scope ? branch.name : '')
 }
 

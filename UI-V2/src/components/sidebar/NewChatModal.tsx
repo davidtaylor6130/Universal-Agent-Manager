@@ -482,6 +482,7 @@ export function NewChatModal({ onCreated }: { onCreated?: () => void }) {
             defaultBranch={gitDefaultBaseBranch}
             value={selectedGitBaseBranch}
             unavailableReason={branchUnavailableReason}
+            localFolder={!isRemote}
             disabled={creatingChat}
             onChange={(branch) => { setBranchChoice({ scope: branchScope, branch }); setChatError('') }}
             svnAvailable={svnBranchesAvailable}

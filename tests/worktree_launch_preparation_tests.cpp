@@ -1,5 +1,6 @@
 #include "test_harness.h"
 #include "app/worktree_launch_preparation_service.h"
+#include "app/svn_git_mirror_service.h"
 #include "app/svn_history.h"
 #include "app/vcs_commit_service.h"
 #include "common/runtime/acp/acp_session_internal.h"
@@ -901,6 +902,174 @@ UAM_TEST(SvnUpdateBeforeChatReceiptRecoveryNeverRepeatsCompletedUpdate)
 	UAM_ASSERT_EQ(uam::PrepareWorktreeForLaunch(fixture.app, fixture.app.chats.front()).state, uam::WorktreeLaunchPreparationState::Failed);
 	UAM_ASSERT_EQ(uam::io::ReadTextFile(fixture.log), "update\n");
 #endif
+}
+
+namespace
+{
+	/// A real SVN working copy in a folder of a Git repository, so both systems claim its files.
+	struct BothSystemsFixture
+	{
+		TempDir temp{"uam-both-systems-launch"};
+		fs::path root = fs::canonical(temp.root);
+		fs::path outer = root / "outer";
+		fs::path checkout = outer / "game client";
+		uam::AppState app;
+
+		BothSystemsFixture()
+		{
+			const fs::path repository = root / "repository";
+			UAM_ASSERT(RunTestCommand("svnadmin create " + ShellQuoteForTest(repository.string())));
+			fs::create_directories(outer);
+			UAM_ASSERT(RunTestCommand("svn mkdir --non-interactive -q -m layout " + ShellQuoteForTest(SvnFileUrlForTest(repository) + "/trunk")));
+			UAM_ASSERT(RunTestCommand("svn checkout --non-interactive -q " + ShellQuoteForTest(SvnFileUrlForTest(repository) + "/trunk") + " " + ShellQuoteForTest(checkout.string())));
+			UAM_ASSERT(uam::io::WriteTextFile(checkout / "source.txt", "from svn\n"));
+			UAM_ASSERT(RunTestCommand("svn add --non-interactive -q -- " + ShellQuoteForTest((checkout / "source.txt").string())));
+			UAM_ASSERT(RunTestCommand("svn commit --non-interactive -q -m source -- " + ShellQuoteForTest(checkout.string())));
+			UAM_ASSERT(RunTestCommand("svn update --non-interactive -q -- " + ShellQuoteForTest(checkout.string())));
+			app.data_root = root / "data";
+			app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+		}
+
+		void AddGit()
+		{
+			UAM_ASSERT(RunTestCommand("git init -q " + ShellQuoteForTest(outer.string())));
+			UAM_ASSERT(RunGitForTest(outer, "config user.email uam@example.test"));
+			UAM_ASSERT(RunGitForTest(outer, "config user.name UAM"));
+			UAM_ASSERT(uam::io::WriteTextFile(outer / "outer.txt", "from git\n"));
+			UAM_ASSERT(RunGitForTest(outer, "add outer.txt"));
+			UAM_ASSERT(RunGitForTest(outer, "commit -q -m base"));
+		}
+
+		ChatSession& AddChat()
+		{
+			ChatSession chat = ChatDomainService().CreateNewChat("", "codex-cli");
+			chat.id = "both-systems-" + std::to_string(app.chats.size());
+			chat.workspace_directory = checkout.string();
+			UAM_ASSERT(ChatRepository::SaveChat(app.data_root, chat));
+			app.chats.push_back(std::move(chat));
+			return app.chats.back();
+		}
+
+		uam::WorktreeLaunchPreparationResult Launch(ChatSession& chat)
+		{
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+			for (;;)
+			{
+				const uam::WorktreeLaunchPreparationResult result = uam::PrepareWorktreeForLaunch(app, chat);
+				if (result.state != uam::WorktreeLaunchPreparationState::Pending) return result;
+				UAM_ASSERT(std::chrono::steady_clock::now() < deadline);
+				(void)uam::FlushPendingChatSaves(app);
+				(void)uam::PollWorktreeLaunchPreparations(app);
+				std::this_thread::sleep_for(std::chrono::milliseconds(2));
+			}
+		}
+
+		void LaunchReady(ChatSession& chat)
+		{
+			const uam::WorktreeLaunchPreparationResult result = Launch(chat);
+			if (result.state != uam::WorktreeLaunchPreparationState::Ready) uam_test::Fail(result.error.c_str(), __FILE__, __LINE__);
+			UAM_ASSERT(uam::paths::IsGitWorktreeIsolated(chat));
+		}
+	};
+}
+
+UAM_TEST(WorktreeLaunchAsksBeforeFollowingGitOrSvn)
+{
+	if (!GitAvailableForTests() || !RealSvnAvailable()) return;
+	BothSystemsFixture fixture;
+	fixture.AddGit();
+	fixture.app.settings.svn_update_before_chat = true;
+	ChatSession& chat = fixture.AddChat();
+	const uam::WorktreeLaunchPreparationResult asked = fixture.Launch(chat);
+	UAM_ASSERT_EQ(asked.state, uam::WorktreeLaunchPreparationState::Failed);
+	UAM_ASSERT(asked.error.find(uam::paths::Utf8PathString(fixture.outer / ".git")) != std::string::npos);
+	UAM_ASSERT(asked.error.find(uam::paths::Utf8PathString(fixture.checkout / ".svn")) != std::string::npos);
+	UAM_ASSERT(asked.error.find("Choose Git, SVN or SVN through Git") != std::string::npos);
+	UAM_ASSERT_EQ(chat.workspace_isolation_kind, std::string(uam::paths::kPendingGitWorktreeIsolationKind));
+	const uam::GitWorktreeOperationResult direct = uam::GitWorktreeService().CreateForChat(fixture.app, chat);
+	UAM_ASSERT(!direct.ok && direct.message == asked.error);
+	const uam::GitWorktreeStatus undecided = uam::GitWorktreeService().Status(fixture.app, chat);
+	UAM_ASSERT(!undecided.is_git_repository && !undecided.is_svn_workspace && !undecided.warning.empty());
+	UAM_ASSERT(!fs::exists(fixture.app.data_root / "worktrees") && !fs::exists(fixture.app.data_root / ".worktree-launch"));
+
+	// The same chat starts once Git is chosen, from the repository around the working copy.
+	fixture.app.settings.vcs_workspace_choices = {{"local", fixture.checkout.string(), "git"}};
+	fixture.LaunchReady(chat);
+	UAM_ASSERT_EQ(ReadFile(fs::path(chat.workspace_worktree_directory) / "outer.txt"), std::string("from git\n"));
+	UAM_ASSERT(!fs::exists(fixture.app.data_root / ".svn-launch"));
+	const uam::GitWorktreeStatus git = uam::GitWorktreeService().Status(fixture.app, chat);
+	UAM_ASSERT(git.is_git_repository && !git.is_svn_workspace && !git.managed_repository);
+
+	// A later choice is for new chats; this one keeps its Git worktree.
+	fixture.app.settings.vcs_workspace_choices.front().vcs_type = "svn";
+	const uam::GitWorktreeStatus kept = uam::GitWorktreeService().Status(fixture.app, chat);
+	UAM_ASSERT(kept.is_git_repository && !kept.is_svn_workspace && kept.error.empty());
+}
+
+UAM_TEST(SvnFollowedInsideAGitRepositoryCopiesAndPortsTheWorkingCopy)
+{
+	if (!GitAvailableForTests() || !RealSvnAvailable()) return;
+	BothSystemsFixture fixture;
+	fixture.AddGit();
+	fixture.app.settings.vcs_workspace_choices = {{"local", fixture.checkout.string(), "svn"}};
+	ChatSession& chat = fixture.AddChat();
+	fixture.LaunchReady(chat);
+	const fs::path worktree = chat.workspace_worktree_directory;
+	UAM_ASSERT_EQ(ReadFile(worktree / "source.txt"), std::string("from svn\n"));
+	UAM_ASSERT(!fs::exists(worktree / "outer.txt"));
+	UAM_ASSERT(uam::DescribeLocalSnapshotSource(fixture.app, chat) == uam::LocalSnapshotSourceKind::Svn);
+	// The copy came from SVN, whatever is chosen for new chats afterwards.
+	fixture.app.settings.vcs_workspace_choices.front().vcs_type = "git";
+	UAM_ASSERT(uam::DescribeLocalSnapshotSource(fixture.app, chat) == uam::LocalSnapshotSourceKind::Svn);
+	const uam::GitWorktreeStatus status = uam::GitWorktreeService().Status(fixture.app, chat);
+	UAM_ASSERT(status.managed_repository && status.is_svn_workspace && !status.is_git_repository);
+
+	// Git would skip a patch meant for a folder below its own and report success, losing the work.
+	UAM_ASSERT(uam::io::WriteTextFile(worktree / "source.txt", "changed by the chat\n"));
+	UAM_ASSERT(uam::io::WriteTextFile(worktree / "added.txt", "added by the chat\n"));
+	const uam::GitWorktreeOperationResult ported = uam::GitWorktreeService().PortChatChanges(fixture.app, chat);
+	if (!ported.ok) uam_test::Fail(ported.message.c_str(), __FILE__, __LINE__);
+	UAM_ASSERT_EQ(ReadFile(fixture.checkout / "source.txt"), std::string("changed by the chat\n"));
+	UAM_ASSERT_EQ(ReadFile(fixture.checkout / "added.txt"), std::string("added by the chat\n"));
+	UAM_ASSERT(!fs::exists(fixture.outer / "added.txt"));
+}
+
+UAM_TEST(SvnThroughGitStartsWithTheChatWithOrWithoutGitFilesBeside)
+{
+	if (!GitAvailableForTests() || !RealSvnAvailable()) return;
+	BothSystemsFixture fixture;
+	fixture.app.settings.svn_git_mirror_workspaces = {fixture.checkout.string()};
+	for (const bool beside_git : {false, true})
+	{
+		if (beside_git) fixture.AddGit();
+		ChatSession& chat = fixture.AddChat();
+		fixture.LaunchReady(chat);
+		const fs::path worktree = chat.workspace_worktree_directory;
+		UAM_ASSERT_EQ(ReadFile(worktree / "source.txt"), std::string("from svn\n"));
+		// Only a chat on the mirror can pull from and publish to SVN.
+		const uam::SvnGitMirrorRunner run = uam::CreateSvnGitMirrorRunner();
+		UAM_ASSERT(!uam::SvnGitMirrorOfChatRepository({fixture.app.data_root}, uam::SvnGitMirrorChatRepositoryOf(worktree, run), run).empty());
+		UAM_ASSERT(uam::DescribeLocalSnapshotSource(fixture.app, chat) == uam::LocalSnapshotSourceKind::Svn);
+	}
+}
+
+UAM_TEST(StoppedFirstSvnThroughGitImportLeavesNothingBehindAndCanBeRetried)
+{
+	if (!GitAvailableForTests() || !RealSvnAvailable()) return;
+	BothSystemsFixture fixture;
+	fixture.app.settings.svn_git_mirror_workspaces = {fixture.checkout.string()};
+	fixture.AddChat();
+	ChatSession metadata = fixture.app.chats.front();
+	std::stop_source stopping;
+	fs::path repository;
+	// The person stops the launch right after UAM records what it is about to create.
+	const uam::GitWorktreeOperationResult stopped = uam::GitWorktreeService().PrepareForChat(fixture.app, metadata,
+	    [&](const uam::GitWorktreeCreationIntent& intent, std::string&) { repository = intent.repository; stopping.request_stop(); return true; }, stopping.get_token());
+	UAM_ASSERT(!stopped.ok);
+	UAM_ASSERT(!repository.empty() && !fs::exists(repository));
+	UAM_ASSERT(metadata.workspace_worktree_directory.empty());
+	fixture.LaunchReady(fixture.app.chats.front());
+	UAM_ASSERT_EQ(ReadFile(fs::path(fixture.app.chats.front().workspace_worktree_directory) / "source.txt"), std::string("from svn\n"));
 }
 
 UAM_TEST(ManagedSnapshotDisabledAutomaticLaunchUsesOriginalFolder)

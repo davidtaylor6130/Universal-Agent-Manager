@@ -5,6 +5,7 @@ import { Button, ConfirmDialog, Dialog, IconButton, Notice, Presence, SegmentedC
 import { useAppStore } from '../../store/useAppStore'
 import { reportAppFailure, reportAppNotice } from '../../utils/appFailure'
 import { isSvnLayoutFolder, sanitizeGitBaseBranch } from '../../store/cpp/sanitizers'
+import { isInside, sameFolder, withSvnThroughGit } from '../../utils/vcsFollow'
 import { SaveButton, SettingRow, SettingsField, SettingsSection } from './SettingsPrimitives'
 
 export interface VcsSettingsSectionHandle { requestLeave: (next: () => void) => void }
@@ -15,7 +16,7 @@ export const VcsSettingsSection = forwardRef<VcsSettingsSectionHandle>(function 
     gitSnapshotSvn: state.gitSnapshotSvn, gitSnapshotPlainFolders: state.gitSnapshotPlainFolders,
     gitAutoWorktree: state.gitAutoWorktree, gitDefaultBaseBranch: state.gitDefaultBaseBranch,
     gitPortMethod: state.gitPortMethod, gitPullBeforeChat: state.gitPullBeforeChat, svnUpdateBeforeChat: state.svnUpdateBeforeChat,
-    svnRepositoryLayouts: state.svnRepositoryLayouts, svnGitMirrorWorkspaces: state.svnGitMirrorWorkspaces,
+    svnRepositoryLayouts: state.svnRepositoryLayouts, svnGitMirrorWorkspaces: state.svnGitMirrorWorkspaces, vcsWorkspaceChoices: state.vcsWorkspaceChoices,
   })))
   const folders = useAppStore((state) => state.folders)
   const saveSettings = useAppStore((state) => state.setVcsSettings)
@@ -74,25 +75,32 @@ export const VcsSettingsSection = forwardRef<VcsSettingsSectionHandle>(function 
       ;(edits?.[Math.min(index, (edits?.length ?? 1) - 1)] ?? layoutListRef.current?.closest('section')?.querySelector<HTMLButtonElement>('button[data-add-layout]'))?.focus()
     })
   }
+  const forgetChoice = (index: number) => {
+    edit({ vcsWorkspaceChoices: draft.vcsWorkspaceChoices.filter((_, at) => at !== index) })
+    // Focus moves to the next remembered folder, or to the section below when none is left.
+    window.setTimeout(() => {
+      const page = layoutListRef.current?.closest('section')?.parentElement
+      const forgets = page?.querySelectorAll<HTMLButtonElement>('button[aria-label^="Forget the choice for"]')
+      ;(forgets?.[Math.min(index, forgets.length - 1)] ?? page?.querySelector<HTMLButtonElement>('button[data-add-layout]'))?.focus()
+    })
+  }
   // One row per local workspace directory; a saved directory with no folder left keeps a row so it can still be turned off.
-  const mirrorKey = (directory: string) => directory.replace(/(.)[\\/]+$/, '$1')
   const mirrored = draft.svnGitMirrorWorkspaces
   const mirrorRows = (() => {
     const rows: { directory: string; title: string }[] = []
     for (const folder of folders) {
       const directory = folder.directory.trim()
       if (!directory || (folder.executionHostId && folder.executionHostId !== 'local')) continue
-      if (!rows.some((row) => mirrorKey(row.directory) === mirrorKey(directory))) rows.push({ directory, title: folder.name || directory })
+      if (!rows.some((row) => sameFolder(row.directory, directory))) rows.push({ directory, title: folder.name || directory })
     }
     for (const directory of mirrored) {
-      if (!rows.some((row) => mirrorKey(row.directory) === mirrorKey(directory))) rows.push({ directory, title: directory.split(/[\\/]/).filter(Boolean).pop() || directory })
+      if (!rows.some((row) => isInside(row.directory, directory))) rows.push({ directory, title: directory.split(/[\\/]/).filter(Boolean).pop() || directory })
     }
     return rows
   })()
-  const setMirror = (directory: string, on: boolean) => {
-    const others = mirrored.filter((candidate) => mirrorKey(candidate) !== mirrorKey(directory))
-    edit({ svnGitMirrorWorkspaces: on ? [...others, directory] : others })
-  }
+  const setMirror = (directory: string, on: boolean) => edit(withSvnThroughGit(draft, directory, on))
+  const hosts = useAppStore((state) => state.executionHosts)
+  const choiceHost = (hostId: string) => hostId === 'local' ? '' : hosts.find((host) => host.id === hostId)?.label ?? hostId
   const layoutInvalid = layouts.some((layout, index) => Boolean(layoutProblem(layout, index)))
   const validationNotice = usePresence(Boolean(validation))
   const shownValidation = useRef(validation)
@@ -105,7 +113,7 @@ export const VcsSettingsSection = forwardRef<VcsSettingsSectionHandle>(function 
       const current = useAppStore.getState()
       const accepted = { gitEnabled: current.gitEnabled, svnEnabled: current.svnEnabled,
         gitSnapshotSvn: current.gitSnapshotSvn, gitSnapshotPlainFolders: current.gitSnapshotPlainFolders, gitAutoWorktree: current.gitAutoWorktree,
-        gitDefaultBaseBranch: current.gitDefaultBaseBranch, gitPortMethod: current.gitPortMethod, gitPullBeforeChat: current.gitPullBeforeChat, svnUpdateBeforeChat: current.svnUpdateBeforeChat, svnRepositoryLayouts: current.svnRepositoryLayouts, svnGitMirrorWorkspaces: current.svnGitMirrorWorkspaces }
+        gitDefaultBaseBranch: current.gitDefaultBaseBranch, gitPortMethod: current.gitPortMethod, gitPullBeforeChat: current.gitPullBeforeChat, svnUpdateBeforeChat: current.svnUpdateBeforeChat, svnRepositoryLayouts: current.svnRepositoryLayouts, svnGitMirrorWorkspaces: current.svnGitMirrorWorkspaces, vcsWorkspaceChoices: current.vcsWorkspaceChoices }
       setDraft(accepted); setBaseline(accepted); setExit(null)
       reportAppNotice('VCS settings saved.', 'success')
     } catch { reportAppFailure('Could not save VCS settings.', 'Your changes are retained.') }
@@ -138,8 +146,20 @@ export const VcsSettingsSection = forwardRef<VcsSettingsSectionHandle>(function 
     <SettingsSection title="SVN through Git" description="Chats work in Git; Pull and Publish cross to SVN.">
       {mirrorRows.length === 0 && <SettingRow title="No local workspace folders" description="Add a workspace folder to use SVN through Git." />}
       {mirrorRows.map((row) => <SettingRow key={row.directory} title={row.title} description={<span title={row.directory}>{row.directory}</span>}
-        control={toggle(`SVN through Git for ${row.title}`, mirrored.some((candidate) => mirrorKey(candidate) === mirrorKey(row.directory)), (value) => setMirror(row.directory, value), !draft.svnEnabled)} />)}
+        control={toggle(`SVN through Git for ${row.title}`, mirrored.some((candidate) => isInside(row.directory, candidate)), (value) => setMirror(row.directory, value), !draft.svnEnabled)} />)}
     </SettingsSection>
+    {draft.vcsWorkspaceChoices.length > 0 && <SettingsSection title="Folders with both Git and SVN" description="UAM follows only the chosen system.">
+      {draft.vcsWorkspaceChoices.map((choice, index) => {
+        const name = choice.directory.split(/[\\/]/).filter(Boolean).pop() || choice.directory
+        const host = choiceHost(choice.executionHostId)
+        return <SettingRow key={`${choice.executionHostId}\n${choice.directory}`} title={host ? `${name} on ${host}` : name} description={<span title={choice.directory}>{choice.directory}</span>}
+          control={<>
+            <SegmentedControl aria-label={`System followed in ${name}`} disabled={saving} value={choice.vcsType} options={[{ value: 'git', label: 'Git' }, { value: 'svn', label: 'SVN' }]}
+              onChange={(vcsType) => edit({ vcsWorkspaceChoices: draft.vcsWorkspaceChoices.map((other, at) => at === index ? { ...other, vcsType } : other) })} />
+            <IconButton size="sm" icon={<X size={14} />} label={`Forget the choice for ${name} and ask again`} disabled={saving} onClick={() => forgetChoice(index)} />
+          </>} />
+      })}
+    </SettingsSection>}
     <SettingsSection title="SVN repository layouts" actions={
       <Button size="sm" data-add-layout leadingIcon={<Plus size={14} aria-hidden />} disabled={saving || layouts.length >= 64} onClick={() => setLayoutEditor({ index: null, draft: { repository: '', trunk: 'trunk', branches: 'branches', tags: 'tags' } })}>Add repository</Button>}>
       <div ref={layoutListRef} className="contents">

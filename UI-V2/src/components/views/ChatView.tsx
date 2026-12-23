@@ -32,6 +32,7 @@ import { ClipboardEvent, DragEvent, FormEvent, KeyboardEvent, type ReactElement,
 import { createPortal } from 'react-dom'
 import { useShallow } from 'zustand/react/shallow'
 import type { ComputerUseActionResult, Session } from '../../types/session'
+import { VcsFollowChoice, useVcsFollowKey } from '../shared/VcsFollowChoice'
 import { useAppStore, type ChatAttachmentInput, type DictationPushMessage, type VcsChangedFile, type VcsCommitStatus, type UamAgentCycleShortcut, type UamAgentSummary } from '../../store/useAppStore'
 import type { Attachment, Message, MessageBranchWitness } from '../../types/message'
 import type { Provider } from '../../types/provider'
@@ -1014,13 +1015,14 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   // Branch read once when the chat (or its workspace) is opened; see the composer branch effect below.
   const [composerVcsBranch, setComposerVcsBranch] = useState<{
     scope: string
-    status: Pick<VcsCommitStatus, 'available' | 'activeVcsType' | 'branchOrRevision'> | null
+    status: Pick<VcsCommitStatus, 'available' | 'activeVcsType' | 'branchOrRevision' | 'conflict'> | null
   }>({ scope: '', status: null })
   const composerBranchScope = `${session.id}\n${workspaceDirectory}\n${session.executionHostId ?? ''}`
   // The composer's own read (refreshed after a branch switch) wins over the last completed-turn snapshot.
   const composerRepository = composerVcsBranch.scope === composerBranchScope && composerVcsBranch.status
     ? composerVcsBranch.status
     : repositoryChanges?.workspaceDirectory === workspaceDirectory ? repositoryChanges : null
+  const vcsFollowKey = useVcsFollowKey()
   const composerBranch = composerRepository
     ? composerRepository.available ? composerRepository.branchOrRevision : ''
     : session.workspaceBranchName ?? ''
@@ -2070,7 +2072,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
       setComposerVcsBranch({ scope: composerBranchScope, status })
     })
     return () => { cancelled = true }
-  }, [composerBranchScope, getVcsCommitStatus, session.id, workspaceDirectory])
+  }, [composerBranchScope, getVcsCommitStatus, session.id, vcsFollowKey, workspaceDirectory])
   const handleBranchSwitched = (branch: string, vcsType: 'git' | 'svn' = 'git') => {
     setComposerVcsBranch({ scope: composerBranchScope, status: { available: true, activeVcsType: vcsType, branchOrRevision: branch } })
     void getVcsCommitStatus(session.id, vcsType, { includeLineStats: false, contextOnly: true, requestId: `composer-branch:${composerBranchScope}` }).then((status) => {
@@ -4189,6 +4191,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                 {currentProviderName}'s version could not be checked, so a launch now uses Default thinking instead of your saved level. Check Settings &gt; CLI Version.
               </Notice>
             )}
+            {!session.importedReadOnly && <VcsFollowChoice conflict={composerRepository?.conflict} executionHostId={session.executionHostId} />}
             {session.importedReadOnly && (
               <Notice tone="warning" title="Imported transcript" dismissLabel="Dismiss imported transcript notice">
                 This portable transcript is read-only and cannot start a provider. Create a new chat in a workspace to continue.

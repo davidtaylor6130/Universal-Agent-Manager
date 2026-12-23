@@ -1,5 +1,6 @@
 #include "app/workspace_vcs_context_service.h"
 #include "app/vcs_commit_service.h"
+#include "common/config/vcs_workspace_choices.h"
 #include "common/platform/platform_services.h"
 #include "common/paths/path_utils.h"
 #include "common/utils/shell_escape.h"
@@ -25,14 +26,23 @@ namespace uam
 	}
 
 	WorkspaceVcsContext ReadWorkspaceVcsContext(const std::filesystem::path& directory,
-	    bool git_enabled, bool svn_enabled, std::stop_token stop)
+	    const AppSettings& settings, std::stop_token stop)
 	{
 		WorkspaceVcsContext context;
 		if (stop.stop_requested()) { context.error = "Repository context was canceled."; return context; }
 		std::error_code ec;
 		if (!directory.is_absolute() || !std::filesystem::is_directory(directory, ec) || ec)
 		{ context.error = "The workspace directory is unavailable."; return context; }
+		bool git_enabled = settings.git_enabled, svn_enabled = settings.svn_enabled;
 		if (!git_enabled && !svn_enabled) return context;
+		if (const vcs_choice::Decision decision = vcs_choice::Decide(settings, directory); decision.conflict && git_enabled && svn_enabled)
+		{
+			context.conflict = VcsConflictStatus{paths::Utf8PathString(decision.conflict->directory), paths::Utf8PathString(decision.conflict->git_path),
+			    paths::Utf8PathString(decision.conflict->svn_path), std::string(vcs_choice::FollowId(decision.follow))};
+			if (decision.follow == vcs_choice::Follow::Undecided) return context;
+			git_enabled = decision.follow == vcs_choice::Follow::Git;
+			svn_enabled = !git_enabled;
+		}
 
 		const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
 		const std::function<bool(const std::string&, std::string&, const char*)> run = [&](const std::string& command, std::string& output, const char* svn_item)

@@ -10,6 +10,7 @@
 #include "app/host_load_integration.h"
 #include "common/config/settings_store.h"
 #include "common/config/svn_git_mirror_workspaces.h"
+#include "common/config/vcs_workspace_choices.h"
 #include "common/config/svn_repository_layout.h"
 #include "common/config/host_scoped_settings.h"
 #include "common/config/provider_availability.h"
@@ -1740,6 +1741,12 @@ void UamQueryHandler::HandleSetVcsSettings(CefRefPtr<CefBrowser> browser, const 
 	{
 		cb->Failure(400, "SVN through Git takes at most 64 absolute workspace folders."); return;
 	}
+	std::vector<VcsWorkspaceChoice> workspace_choices;
+	const bool has_workspace_choices = payload.contains("vcsWorkspaceChoices");
+	if (has_workspace_choices && !uam::vcs_choice::ParseChoices(payload["vcsWorkspaceChoices"], workspace_choices))
+	{
+		cb->Failure(400, "Each remembered choice needs an absolute workspace folder and either Git or SVN."); return;
+	}
 	const nlohmann::json* port_value = uam::nlohmann_json::FindStringField(payload, "gitPortMethod");
 	const std::string port_method = port_value ? port_value->get<std::string>() : std::string();
 	if (payload.contains("gitPortMethod") && (!port_value || (port_method != "patch" && port_method != "merge" && port_method != "squash")))
@@ -1792,6 +1799,7 @@ void UamQueryHandler::HandleSetVcsSettings(CefRefPtr<CefBrowser> browser, const 
 	if (svn_update_before_chat) m_app.settings.svn_update_before_chat = *svn_update_before_chat;
 	if (has_svn_layouts) m_app.settings.svn_repository_layouts = std::move(svn_layouts);
 	if (has_mirror_workspaces) m_app.settings.svn_git_mirror_workspaces = std::move(mirror_workspaces);
+	if (has_workspace_choices) m_app.settings.vcs_workspace_choices = std::move(workspace_choices);
 	if (port_value) m_app.settings.git_port_method = port_method == "merge" ? GitPortMethod::Merge : port_method == "squash" ? GitPortMethod::Squash : GitPortMethod::Patch;
 	if (base_value) m_app.settings.git_default_base_branch = base_branch;
 	if (cleanup_enabled) m_app.settings.worktree_cleanup_enabled = *cleanup_enabled;

@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -47,6 +48,16 @@ namespace uam
 		bool external = false;
 	};
 
+	/// Both Git and SVN files claim the workspace. `follow` is what the person chose: `git`, `svn`, `svn-git` for SVN
+	/// through Git, or empty while UAM waits for the choice and follows neither.
+	struct VcsConflictStatus
+	{
+		std::string directory;
+		std::string git_path;
+		std::string svn_path;
+		std::string follow;
+	};
+
 	struct VcsCommitStatus
 	{
 		bool available = false;
@@ -79,6 +90,7 @@ namespace uam
 		std::string snapshot_source_directory;
 		/// The source system's read and update capabilities offered for that source (`history`, `update`, `originComparison`).
 		std::vector<std::string> snapshot_source_capabilities;
+		std::optional<VcsConflictStatus> conflict;
 	};
 
 	struct VcsCommitResult

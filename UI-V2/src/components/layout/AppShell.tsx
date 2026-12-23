@@ -40,6 +40,7 @@ import { MainPanel } from './MainPanel'
 import { WindowChrome, useWindowChrome } from './WindowChrome'
 import { UpdatesPanel } from './UpdatesPanel'
 import type { SettingsHandle } from '../settings/SettingsModal'
+import { useVcsFollowKey } from '../shared/VcsFollowChoice'
 import { useAppStore } from '../../store/useAppStore'
 import { Logo } from '../shared/Logo'
 import { ThemeToggle } from '../shared/ThemeToggle'
@@ -783,6 +784,7 @@ function RightActivityRail({ alertCount, alertsOpen, monitor, updatesOpen, onTog
   const commitPanelOpen = useAppStore((s) => s.commitPanelOpen)
   const activeSessionId = useAppStore((s) => s.activeSessionId)
   const getChatWorktreeStatus = useAppStore((s) => s.getChatWorktreeStatus)
+  const vcsFollowKey = useVcsFollowKey()
   const [vcsKind, setVcsKind] = useState<'git' | 'svn' | null>(null)
 
   // Detect the active chat's VCS so the toggle shows the matching logo.
@@ -794,7 +796,7 @@ function RightActivityRail({ alertCount, alertsOpen, monitor, updatesOpen, onTog
       setVcsKind(status?.isSvnWorkspace ? 'svn' : status?.isGitRepository ? 'git' : null)
     })
     return () => { cancelled = true }
-  }, [activeSessionId, getChatWorktreeStatus])
+  }, [activeSessionId, getChatWorktreeStatus, vcsFollowKey])
 
   const vcsLabelKind = vcsKind === 'svn' ? 'SVN' : vcsKind === 'git' ? 'Git' : 'Git/SVN'
   const vcsIcon = vcsKind === 'svn' ? <SvnLogo size={17} /> : vcsKind === 'git' ? <GithubLogo size={16} /> : <GitBranch size={17} />
