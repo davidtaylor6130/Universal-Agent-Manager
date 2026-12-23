@@ -181,6 +181,10 @@ class StateSerializer
 	/// Serialise a single resource reference.
 	static nlohmann::json SerializeResourceReference(const ResourceReference& reference);
 
+	/// Adds what the settings fields alone cannot supply to each host: its icon image and the checksum of the helper this build
+	/// packages for it. Every settings slice sent to the page needs it, because a slice replaces the page's hosts whole.
+	static void DecorateExecutionHosts(const AppState& app, nlohmann::json& settings);
+
 	/// Serialise a provider profile.
 	static nlohmann::json SerializeProvider(const ProviderProfile& profile);
 

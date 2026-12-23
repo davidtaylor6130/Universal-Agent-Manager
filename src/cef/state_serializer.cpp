@@ -2715,17 +2715,23 @@ namespace uam
 			j["settings"]["computerUseRevocationPending"] = !app.computer_use_revocation_pending_chat_ids.empty();
 			j["settings"]["branchSwitching"] = true;
 			j["settings"]["branchSwitchSystems"] = BranchSwitchSystems();
-			for (nlohmann::json& host : j["settings"]["executionHosts"])
-			{
-				const ExecutionHost* configured = uam::execution_hosts::Find(app.settings.execution_hosts, host.value("id", ""));
-				if (configured != nullptr) uam::icons::AddFrontendAsset(host, app.data_root, configured->custom_icon);
-				// The UI compares this with the host's installed runnerSha256 to offer rebuilt helpers.
-				if (configured != nullptr && configured->transport == "ssh")
-					host["bundledRunnerSha256"] = uam::remote::PackagedRunnerSha256(configured->platform, configured->architecture);
-			}
+			DecorateExecutionHosts(app, j["settings"]);
 		}
 
 		return j;
+	}
+
+	void StateSerializer::DecorateExecutionHosts(const AppState& app, nlohmann::json& settings)
+	{
+		for (nlohmann::json& host : settings["executionHosts"])
+		{
+			const ExecutionHost* configured = uam::execution_hosts::Find(app.settings.execution_hosts, host.value("id", ""));
+			if (configured == nullptr) continue;
+			uam::icons::AddFrontendAsset(host, app.data_root, configured->custom_icon);
+			// The UI compares this with the host's installed runnerSha256 to offer rebuilt helpers.
+			if (configured->transport == "ssh")
+				host["bundledRunnerSha256"] = uam::remote::PackagedRunnerSha256(configured->platform, configured->architecture);
+		}
 	}
 
 	nlohmann::json StateSerializer::SerializeChatSummary(const AppState& app, const ChatSession& chat, nlohmann::json* model_catalogs)
@@ -2845,11 +2851,7 @@ namespace uam
 			j["settings"]["computerUseRevocationPending"] = !app.computer_use_revocation_pending_chat_ids.empty();
 			j["settings"]["branchSwitching"] = true;
 			j["settings"]["branchSwitchSystems"] = BranchSwitchSystems();
-			for (nlohmann::json& host : j["settings"]["executionHosts"])
-			{
-				const ExecutionHost* configured = uam::execution_hosts::Find(app.settings.execution_hosts, host.value("id", ""));
-				if (configured != nullptr) uam::icons::AddFrontendAsset(host, app.data_root, configured->custom_icon);
-			}
+			DecorateExecutionHosts(app, j["settings"]);
 		}
 
 		return j;
