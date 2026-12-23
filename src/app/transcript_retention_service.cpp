@@ -374,21 +374,39 @@ namespace uam
 		if (expected.chat_id.empty() || tool_call_id.empty() || tool_call_id.size() > 256 ||
 		    expected.messages_digest.empty() || (expected.message_index && *expected.message_index >= expected.message_count))
 			return std::nullopt;
-		const std::optional<ChatSession> loaded = ChatRepository::LoadLocalChat(data_root, expected.chat_id, true);
-		if (!loaded || loaded->id != expected.chat_id || !loaded->messages_loaded ||
-		    loaded->provider_id != expected.provider_id || loaded->execution_host_id != expected.execution_host_id ||
-		    loaded->native_session_id != expected.native_session_id ||
-		    loaded->workspace_directory != expected.workspace_directory ||
-		    loaded->workspace_isolation_kind != expected.workspace_isolation_kind ||
-		    loaded->workspace_source_directory != expected.workspace_source_directory ||
-		    loaded->workspace_base_ref != expected.workspace_base_ref ||
-		    loaded->workspace_branch_name != expected.workspace_branch_name ||
-		    loaded->workspace_worktree_directory != expected.workspace_worktree_directory ||
-		    loaded->updated_at != expected.updated_at || loaded->messages.size() != expected.message_count ||
-		    loaded->persisted_messages_digest != expected.messages_digest)
-			return std::nullopt;
-
+		const auto matches_identity = [&](const ChatSession& saved, std::size_t message_count)
+		{
+			return saved.id == expected.chat_id && saved.provider_id == expected.provider_id && saved.execution_host_id == expected.execution_host_id &&
+			    saved.native_session_id == expected.native_session_id &&
+			    saved.workspace_directory == expected.workspace_directory &&
+			    saved.workspace_isolation_kind == expected.workspace_isolation_kind &&
+			    saved.workspace_source_directory == expected.workspace_source_directory &&
+			    saved.workspace_base_ref == expected.workspace_base_ref &&
+			    saved.workspace_branch_name == expected.workspace_branch_name &&
+			    saved.workspace_worktree_directory == expected.workspace_worktree_directory &&
+			    saved.updated_at == expected.updated_at && message_count == expected.message_count &&
+			    saved.persisted_messages_digest == expected.messages_digest;
+		};
 		std::optional<ToolCallContentSnapshot> match;
+		if (expected.message_index)
+		{
+			// One known message: read it alone. The complete file is only the fallback for a page that cannot be read.
+			const std::optional<ChatMessagePage> page = ChatRepository::ReadSavedPrimaryMessagePage(data_root, expected.chat_id, 1, *expected.message_index + 1);
+			if (page && (!matches_identity(page->chat, page->total_count) || page->start_index != *expected.message_index || page->chat.messages.size() != 1)) return std::nullopt;
+			if (page)
+			{
+				for (const ToolCall& tool_call : page->chat.messages.front().tool_calls)
+				{
+					if (tool_call.id != tool_call_id) continue;
+					if (match) return std::nullopt;
+					match = ToolCallContentSnapshot{expected, *expected.message_index, tool_call};
+				}
+				return match;
+			}
+		}
+		const std::optional<ChatSession> loaded = ChatRepository::LoadLocalChat(data_root, expected.chat_id, true);
+		if (!loaded || !loaded->messages_loaded || !matches_identity(*loaded, loaded->messages.size())) return std::nullopt;
+
 		for (std::size_t message_index = 0; message_index < loaded->messages.size(); ++message_index)
 		{
 			if (expected.message_index && message_index != *expected.message_index) continue;
