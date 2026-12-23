@@ -210,7 +210,9 @@ UAM_TEST(AiReviewJudgesReadsOutsideTheWorkspaceOnlyWhenAllowed)
 	for (const Case& kept : std::vector<Case>{{"read", {{"file_path", data + "/settings.txt"}}}, {"read", {{"file_path", (other.root / "library/../uam-data/chats/a.json").generic_string()}}},
 	         {"search", {{"pattern", "x"}, {"path", other.root.generic_string()}}}, {"search", {{"pattern", other.root.generic_string() + "/uam-*/**"}}},
 	         {"execute", {{"command", "type \"" + data + "/settings.txt\""}}}, {"read", {{"file_path", (other.root / "library/.env").generic_string()}}}, {"read", {{"file_path", (other.root / "library/auth.json").generic_string()}}},
-	         {"search", {{"pattern", "x"}, {"path", "/System/Volumes/Data"}}},
+#if defined(__APPLE__)
+	         {"search", {{"pattern", "x"}, {"path", "/System/Volumes/Data"}}}, // Another name for the folders that hold UAM's data.
+#endif
 	         {"read", {{"file_path", "~/notes.txt"}}}, {"read", {{"file_path", "../$HOME/notes.txt"}}}, {"read", nlohmann::json::object()}, {"read", {{"file_path", "//server/share/a.txt"}}},
 	         {"read", {{"file_path", file}, {"url", "https://example.invalid"}}}, {"other", {{"file_path", file}}}, {"edit", {{"file_path", file}}},
 	         {"execute", {{"command", "git diff \"" + file + "\""}}}, {"execute", {{"command", "type \"" + file + "\" > copy.txt"}}}})
