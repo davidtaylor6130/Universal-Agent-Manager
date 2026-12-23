@@ -3217,7 +3217,21 @@ bool DecorateAcpSessionSetupRequest(AppState& app, AcpSessionState& session, std
 	return AddWorkspaceMcpServers(app, session, method, cwd, request);
 }
 
-bool SendSessionSetupIfReady(AppState& app, AcpSessionState& session, ChatSession& chat)
+namespace
+{
+// Setup repeats every poll while the process runs, and a process whose setup was refused cannot be used.
+// Queued input is held, because a relaunch would start and be rejected again without counting as a failed reconnect.
+// With no queue there is nothing to hold, and the failed message keeps its Retry.
+bool RetireRejectedSessionSetup(AppState& app, AcpSessionState& session, ChatSession& chat, const std::string& rejection)
+{
+	session.last_error = rejection;
+	(void)FailAcpSessionSetupWrite(app, session, chat, rejection);
+	if (session.queued_user_prompts.empty()) InvalidateAcpTransport(app, session, chat, rejection);
+	else HoldAcpTransportForExplicitRecovery(app, session, chat, rejection);
+	return false;
+}
+
+bool SendOwnedSessionSetupIfReady(AppState& app, AcpSessionState& session, ChatSession& chat)
 {
 	if (!AgentRunScheduler::InitialSessionOwned(app, session, chat))
 		return false;
@@ -3268,16 +3282,8 @@ bool SendSessionSetupIfReady(AppState& app, AcpSessionState& session, ChatSessio
 		return false;
 	if (setup_preflight == AcpRequestPreflight::Rejected)
 	{
-		session.last_error = uam::strings::NonEmptyOrFallback(
-		    setup_error, "The provider could not verify session setup, so no task input was sent.");
-		const std::string rejection = session.last_error;
-		(void)FailAcpSessionSetupWrite(app, session, chat, rejection);
-		// Setup repeats every poll while the process runs, and a process that failed preflight cannot be used.
-		// Queued input is held, because a relaunch would start and be rejected again without counting as a failed reconnect.
-		// With no queue there is nothing to hold, and the failed message keeps its Retry.
-		if (session.queued_user_prompts.empty()) InvalidateAcpTransport(app, session, chat, rejection);
-		else HoldAcpTransportForExplicitRecovery(app, session, chat, rejection);
-		return false;
+		return RetireRejectedSessionSetup(app, session, chat, uam::strings::NonEmptyOrFallback(
+		    setup_error, "The provider could not verify session setup, so no task input was sent."));
 	}
 
 	const int id = session.next_request_id++;
@@ -3339,6 +3345,22 @@ bool SendSessionSetupIfReady(AppState& app, AcpSessionState& session, ChatSessio
 		return false;
 	}
 	return written;
+}
+}
+
+bool SendSessionSetupIfReady(AppState& app, AcpSessionState& session, ChatSession& chat)
+{
+	try
+	{
+		return SendOwnedSessionSetupIfReady(app, session, chat);
+	}
+	catch (const std::exception& exception)
+	{
+		// Text that cannot be written as JSON throws. Left to the poll it would throw again every tick, with the chat
+		// shown as starting until its setup timeout.
+		uam::diagnostics::Write(std::string("[acp] Session setup failed: ") + exception.what());
+		return RetireRejectedSessionSetup(app, session, chat, "UAM could not prepare the provider session, so no task input was sent.");
+	}
 }
 
 bool RetrySessionNewAfterInvalidLoad(AppState& app, AcpSessionState& session, ChatSession& chat, const AcpResponseFailureDetails& details)

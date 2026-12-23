@@ -4449,7 +4449,7 @@ ChatHistorySyncService::ImportResult ChatHistorySyncService::ImportDiscoveredPro
 			}
 			ProviderChatSource source;
 			source.folder_directory = chat.workspace_directory;
-			source.folder_title = uam::paths::PathFromUtf8(chat.workspace_directory).filename().string();
+			source.folder_title = uam::paths::Utf8PathString(uam::paths::PathFromUtf8(chat.workspace_directory).filename());
 			const std::size_t prior_folder_count = app.folders.size();
 			chat.folder_id = ResolvePersistedImportFolderIdForSource(app, source);
 			if (chat.folder_id.empty()) { result.Fail("Could not save imported workspace."); continue; }
@@ -5253,7 +5253,7 @@ ChatHistorySyncService::ImportResult ChatHistorySyncService::ImportDiscoveredPro
 			if (!uam::paths::PathFromUtf8(chat.workspace_directory).is_absolute()) { result.Fail("Provider history has no absolute workspace."); continue; }
 			ProviderChatSource source;
 			source.folder_directory = chat.workspace_directory;
-			source.folder_title = uam::paths::PathFromUtf8(chat.workspace_directory).filename().string();
+			source.folder_title = uam::paths::Utf8PathString(uam::paths::PathFromUtf8(chat.workspace_directory).filename());
 			chat.folder_id = ResolvePersistedImportFolderIdForSource(folder_plan, source, false);
 			if (chat.folder_id.empty()) { result.Fail("Could not save imported workspace."); continue; }
 		}
