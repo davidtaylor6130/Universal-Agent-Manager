@@ -14,6 +14,8 @@ public:
 		std::vector<Scope> remote_scopes;
 		/// Workspaces of the combined view that could not even be asked, such as one whose SSH host was removed.
 		std::vector<Failure> unavailable;
+		/// The local data folder, whose installed setup copies must lose a deleted memory too.
+		std::filesystem::path data_root;
 	};
 	static bool ResolveScope(const uam::AppState& app, std::string_view scope_type, std::string_view folder_id, Scope& out_scope, std::string* error_out = nullptr);
 	/// <summary>Lists one location, or every location for "all". There an unreadable location is reported in failures_out and never hides the others; error_out is then unused.</summary>

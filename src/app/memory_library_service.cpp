@@ -5,6 +5,7 @@
 
 #include "app/chat_domain_service.h"
 #include "app/memory_service.h"
+#include "app/provider_setup_copies.h"
 #include "common/memory/memory_categories.h"
 #include "common/paths/path_utils.h"
 #include "common/paths/workspace_root.h"
@@ -132,6 +133,7 @@ bool MemoryLibraryService::ResolveScope(const uam::AppState& app, std::string_vi
 {
 	ClearError(error_out);
 	out_scope = Scope{};
+	out_scope.data_root = app.data_root;
 	const std::string normalized_scope = uam::strings::TrimAndLowerAscii(scope_type);
 	if (normalized_scope == "all")
 	{
@@ -396,5 +398,19 @@ bool MemoryLibraryService::DeleteEntry(const Scope& scope, std::string_view id, 
 		}
 		SetError(error_out, "The memory entry's SSH workspace no longer exists."); return false;
 	}
-	return MemoryLibraryStore::DeleteEntry(scope, id, error_out);
+	fs::path deleted;
+	if (!MemoryLibraryStore::DeleteEntry(scope, id, error_out, &deleted)) return false;
+	if (scope.data_root.empty()) return true;
+	// Providers read memories from installed setup copies, so the memory leaves those now, not when a copy is next replaced.
+	const fs::path global_root = MemoryService::GlobalMemoryRoot(scope.data_root);
+	std::vector<Root> roots = scope.roots;
+	roots.push_back(Root{scope.scope_type, scope.folder_id, scope.label, scope.root_path});
+	for (const Root& root : roots)
+	{
+		const std::optional<fs::path> relative = root.root_path.empty() ? std::nullopt : uam::paths::RelativePathIfInsideRoot(root.root_path, deleted);
+		if (!relative) continue;
+		(void)uam::provider_setup_copies::RemoveMemory(scope.data_root, root.root_path == global_root ? "global" : "workspace", root.root_path, uam::paths::PortablePathString(*relative));
+		break;
+	}
+	return true;
 }

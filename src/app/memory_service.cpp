@@ -1965,6 +1965,7 @@ bool MemoryService::BuildRecallResources(const fs::path& data_root, const AppSet
 			std::ranges::sort(entries);
 			for (const fs::path& entry : entries)
 			{
+				if (!uam::paths::ValidUtf8PathString(entry.filename())) continue; // Left out of the library and recall too: nothing could open it by name.
 				const std::string relative = scope + "/" + category + "/" + uam::paths::Utf8PathString(entry.filename());
 				const std::string name = "memory/" + relative;
 				std::string bytes;
