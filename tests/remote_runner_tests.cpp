@@ -6087,6 +6087,7 @@ UAM_TEST(RemoteLinuxStartupIsReversibleIdempotentAndRollsBackFailedRegistration)
 		ScopedEnvVar broken("UAM_STARTUP_FAIL", "yes");
 		UAM_ASSERT(!uam::remote::ConfigureLinuxRunnerStartup(service, home, executable, socket, true, error));
 		UAM_ASSERT(error.find("systemd user session") != std::string::npos);
+		UAM_ASSERT(error.find("Fixture user session unavailable") != std::string::npos);
 		UAM_ASSERT(!fs::exists(unit));
 	}
 	UAM_ASSERT(uam::io::WriteTextFile(unit, "foreign entry"));
