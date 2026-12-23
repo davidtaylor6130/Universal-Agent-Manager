@@ -56,6 +56,8 @@ final class MobileAppModel
     @ObservationIgnored private var client: CompanionClient?
     @ObservationIgnored private var generation = UUID()
     @ObservationIgnored private var messagesDigest = ""
+    /// The unread reply the loaded transcript is known to contain, until it is acknowledged.
+    @ObservationIgnored private var loadedAttentionRevision = ""
     @ObservationIgnored private var bootID = ""
     @ObservationIgnored private var stateRevision: Double?
     @ObservationIgnored private var fullRefreshCountdown = 0
@@ -352,7 +354,7 @@ final class MobileAppModel
         historyTask?.cancel(); historyTask = nil; historyOwner = nil; historyRequestID = nil
         chats = []; folders = []; resourceCollections = []; providers = []; catalogs = []; settings = [:]; capabilities = [:]
         activeChatID = nil; messages = []; draft = ComposerDraft(); bootID = ""; stateRevision = nil
-        historyStartIndex = 0; historyTotal = 0; messagesDigest = ""; connected = false; error = nil; connectionProblem = nil; connectionRequiresPairing = false
+        historyStartIndex = 0; historyTotal = 0; messagesDigest = ""; loadedAttentionRevision = ""; connected = false; error = nil; connectionProblem = nil; connectionRequiresPairing = false
         appVersion = ""; lastUpdated = nil; turnElapsedMilliseconds = nil; runtimeMetricsReceivedAt = nil
         refreshing = false; loadingHistory = false; loadingOlder = false; fullRefreshCountdown = 0
         busyActions = []; awaitingDesktopConfirmation = [:]
@@ -432,6 +434,9 @@ final class MobileAppModel
             if let id = activeChatID
             {
                 await loadMessages(id, force: force)
+                // A reply that finished while its chat is open has been seen; a running turn has nothing to mark yet.
+                if generation == stamp, let chat, !chat.runtime.flag("processing"), !chat.raw.object("cliTerminal").flag("processing")
+                { await acknowledgeLoadedReply(id) }
                 if generation == stamp, activeChatID == id, chat?.processing == true, supports("getChatRuntimeMetrics"),
                    let metrics = try? await request("getChatRuntimeMetrics", ["chatId": id]),
                    generation == stamp, activeChatID == id,
@@ -494,20 +499,27 @@ final class MobileAppModel
         historyTask?.cancel()
         activeChatID = id; draftNavigation = UUID()
         turnElapsedMilliseconds = nil; runtimeMetricsReceivedAt = nil
-        messages = []; messagesDigest = ""; historyStartIndex = 0; historyTotal = 0
+        messages = []; messagesDigest = ""; loadedAttentionRevision = ""; historyStartIndex = 0; historyTotal = 0
         loadDraft()
         loadingHistory = true
         let navigation = draftNavigation
-        let attentionRevision = chat?.raw.text("attentionRevision") ?? ""
         await loadMessages(id, force: true)
         guard draftNavigation == navigation else { return false }
         loadingHistory = false
-        if historyTotal > 0, !attentionRevision.isEmpty, supports("acknowledgeChatAttention")
-        {
-            // Acknowledge the exact reply that was opened, never a newer completion.
-            _ = try? await request("acknowledgeChatAttention", ["chatId": id, "attentionRevision": attentionRevision])
-        }
+        await acknowledgeLoadedReply(id)
         return draftNavigation == navigation
+    }
+
+    /// Marks the exact reply the open chat has loaded as read, never a newer completion: the computer ignores a
+    /// revision that is no longer current. A failed request is repeated after the next successful read, so read-only
+    /// chats are left out: the computer always refuses to change them.
+    private func acknowledgeLoadedReply(_ id: String) async
+    {
+        guard foregroundActive, activeChatID == id, chat?.readOnly == false, historyTotal > 0, !loadedAttentionRevision.isEmpty,
+              supports("acknowledgeChatAttention") else { return }
+        let revision = loadedAttentionRevision
+        loadedAttentionRevision = ""
+        _ = try? await request("acknowledgeChatAttention", ["chatId": id, "attentionRevision": revision])
     }
 
     /// Preserve the source-message location while loading contiguous bounded pages.
@@ -542,7 +554,7 @@ final class MobileAppModel
         historyTask?.cancel(); historyTask = nil; historyOwner = nil; historyRequestID = nil
         draftWriteTask?.cancel(); draftWriteTask = nil
         loadingHistory = false; loadingOlder = false
-        activeChatID = nil; draftNavigation = UUID(); messages = []; messagesDigest = ""; draft = ComposerDraft()
+        activeChatID = nil; draftNavigation = UUID(); messages = []; messagesDigest = ""; loadedAttentionRevision = ""; draft = ComposerDraft()
         turnElapsedMilliseconds = nil; runtimeMetricsReceivedAt = nil
     }
 
@@ -577,6 +589,8 @@ final class MobileAppModel
         guard activeChatID == id, draftNavigation == navigation, !Task.isCancelled else { return }
         if older { loadingOlder = true }
         let stamp = generation
+        // Read before the request, so the page that comes back is at least as new as this reply.
+        let attentionRevision = older ? "" : chat?.raw.text("attentionRevision") ?? ""
         defer { if draftNavigation == navigation { loadingOlder = false } }
         do
         {
@@ -585,7 +599,7 @@ final class MobileAppModel
             else if !force, !messagesDigest.isEmpty { payload["messagesDigest"] = messagesDigest }
             var page = try await request("getChatMessages", payload)
             guard activeChatID == id, generation == stamp, draftNavigation == navigation, !Task.isCancelled else { return }
-            guard !page.flag("unchanged") else { return }
+            guard !page.flag("unchanged") else { if !older { loadedAttentionRevision = attentionRevision }; return }
             var start = Int(page.number("startIndex"))
             var loaded = page.objects("messages").enumerated().map { MobileMessage(index: start + $0.offset, raw: $0.element) }
             var merge = HistoryPageMerge(existing: messages, existingDigest: messagesDigest, loaded: loaded, pageDigest: page.text("messagesDigest"), older: older)
@@ -602,6 +616,7 @@ final class MobileAppModel
             historyStartIndex = messages.first?.index ?? start
             historyTotal = Int(page.number("totalCount"))
             messagesDigest = merge.digest
+            if !older { loadedAttentionRevision = attentionRevision }
         }
         catch is CancellationError { }
         catch CompanionError.cancelled { }
