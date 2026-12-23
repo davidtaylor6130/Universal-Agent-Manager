@@ -463,7 +463,8 @@ namespace uam::remote
 	bool RunnerClient::Request(nlohmann::json request, nlohmann::json& response,
 	                           std::string* error_out,
 	                           const std::function<bool()>& interrupt,
-	                           bool* interrupted_out)
+	                           bool* interrupted_out,
+	                           std::optional<std::chrono::steady_clock::time_point> ends_at)
 	try
 	{
 		if (interrupted_out != nullptr) *interrupted_out = false;
@@ -487,10 +488,12 @@ namespace uam::remote
 			return false;
 		}
 		std::string error;
+		const std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
+		const std::chrono::milliseconds allowed = ends_at ? std::max(std::chrono::milliseconds{0}, std::chrono::ceil<std::chrono::milliseconds>(*ends_at - started)) : m_requestDeadline;
 		if (!m_processService.WriteToStdioProcess(m_bridge, frame.data(), frame.size(), &error) ||
 		    !(request.value("type", "") == "hello"
 		        ? ReadResponse(response, &error, interrupt, interrupted_out, m_handshakeEndsAt, m_handshakeDeadline)
-		        : ReadResponse(response, &error, interrupt, interrupted_out, std::chrono::steady_clock::now() + m_requestDeadline, m_requestDeadline)))
+		        : ReadResponse(response, &error, interrupt, interrupted_out, ends_at.value_or(std::chrono::steady_clock::now() + allowed), allowed)))
 		{
 			if (error_out != nullptr)
 				*error_out = error.empty() ? "The remote runner request failed." : error;
@@ -1655,7 +1658,7 @@ namespace uam::remote
 				nlohmann::json request{{"type", "usage.accounting"}, {"format", "jsonl-v3"}, {"offset", offset}};
 				if (!fingerprint.empty()) request["fingerprint"] = fingerprint;
 				nlohmann::json response;
-				if (!Request(request, response, error_out, interrupted)) return false;
+				if (!Request(request, response, error_out, interrupted, nullptr, deadline)) return false;
 				const nlohmann::json result = response.value("result", nlohmann::json{});
 				if (result.is_object() && result.contains("pending"))
 				{
@@ -1732,7 +1735,7 @@ namespace uam::remote
 			nlohmann::json request = {{"type", "usage.accounting"}, {"offset", text.size()}};
 			if (!fingerprint.empty()) request["fingerprint"] = fingerprint;
 			nlohmann::json response;
-			if (!Request(request, response, error_out, interrupted)) return false;
+			if (!Request(request, response, error_out, interrupted, nullptr, deadline)) return false;
 			const nlohmann::json result = response.value("result", nlohmann::json{});
 			if (result.is_object() && result.contains("pending"))
 			{
@@ -1803,7 +1806,7 @@ namespace uam::remote
 		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
 		nlohmann::json response;
 		if (!Request({{"type", "provider.history.sessions"}, {"providerId", provider}, {"workspace", workspace}}, response, error_out,
-		    [&]() { return stop_token.stop_requested() || std::chrono::steady_clock::now() >= deadline; })) return false;
+		    [&]() { return stop_token.stop_requested(); }, nullptr, deadline)) return false;
 		const auto result = response.find("result");
 		const nlohmann::json* sessions = result != response.end() && result->is_object() && result->contains("sessions") ? &(*result)["sessions"] : nullptr;
 		if (sessions == nullptr || !sessions->is_array() || sessions->size() > native_history::kMaxListedSessions ||
@@ -1830,7 +1833,7 @@ namespace uam::remote
 		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
 		nlohmann::json response;
 		if (!Request({{"type", "provider.history.children"}, {"providerId", provider_ids::kGeminiCli}, {"sessionId", session}, {"workspace", workspace}}, response, error_out,
-		    [&]() { return stop_token.stop_requested() || std::chrono::steady_clock::now() >= deadline; })) return false;
+		    [&]() { return stop_token.stop_requested(); }, nullptr, deadline)) return false;
 		const auto result = response.find("result");
 		if (result == response.end() || !result->is_object())
 		{
@@ -1877,7 +1880,7 @@ namespace uam::remote
 			if (interrupted()) { if (error_out) *error_out = "Native history refresh was cancelled or timed out."; return finish(false); }
 			nlohmann::json response;
 			if (!Request({{"type", "provider.history.read"}, {"providerId", provider}, {"sessionId", session}, {"agentId", agent_id}, {"workspace", workspace},
-			    {"snapshotId", token}, {"fingerprint", fingerprint}, {"offset", snapshot.text.size()}}, response, error_out, interrupted)) return finish(false);
+			    {"snapshotId", token}, {"fingerprint", fingerprint}, {"offset", snapshot.text.size()}}, response, error_out, interrupted, nullptr, deadline)) return finish(false);
 			const auto result = response.find("result");
 			if (result == response.end() || !result->is_object()) { if (error_out) *error_out = "The runner returned an invalid native history snapshot."; return finish(false); }
 			const auto& value = *result;

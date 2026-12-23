@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <functional>
 #include <initializer_list>
+#include <optional>
 #include <set>
 #include <string>
 #include <stop_token>
@@ -264,10 +265,12 @@ namespace uam::remote
 		std::int64_t m_channelDesktopIdleMs = -1;
 		bool m_channelDesktopReported = false;
 		std::string m_channelDesktopEpoch;
+		/// `ends_at` replaces the ordinary request deadline for work the helper may take longer over, such as reading history.
 		bool Request(nlohmann::json request, nlohmann::json& response,
 		             std::string* error_out,
 		             const std::function<bool()>& interrupt = {},
-		             bool* interrupted_out = nullptr);
+		             bool* interrupted_out = nullptr,
+		             std::optional<std::chrono::steady_clock::time_point> ends_at = std::nullopt);
 		bool ReadResponse(nlohmann::json& response, std::string* error_out,
 		                  const std::function<bool()>& interrupt,
 		                  bool* interrupted_out, std::chrono::steady_clock::time_point deadline_at, std::chrono::milliseconds deadline);

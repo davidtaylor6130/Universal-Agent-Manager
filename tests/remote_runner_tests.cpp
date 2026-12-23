@@ -210,6 +210,11 @@ std::optional<int> RunBridgeFixture(int argc, char** argv)
 			std::this_thread::sleep_for(std::chrono::seconds(30));
 			return 0;
 		}
+		else if (behaviour == "slowread" && (type.starts_with("provider.history.") || type == "usage.accounting"))
+		{
+			std::this_thread::sleep_for(std::chrono::milliseconds(600));
+			refuse("history_unavailable", "The slow read finished.");
+		}
 		else if (behaviour == "dropstart" && type == "process.start") return 0;
 		else if (behaviour == "rejectstart" && type == "process.start") refuse("invalid_request", "The working directory does not exist.");
 		else if (behaviour == "rejectstart" && type.starts_with("process.")) refuse("session_not_found", "The remote process does not exist.");
@@ -11846,6 +11851,38 @@ UAM_TEST(RemoteRunnerHandshakeDeadlineIsSeparateFromRequestDeadline)
 	UAM_ASSERT(ElapsedSince(started) < std::chrono::seconds(3));
 	UAM_ASSERT_EQ(error, kTimeout);
 	UAM_ASSERT(!client.IsConnected());
+}
+
+UAM_TEST(RemoteHistoryAndUsageReadsMayOutlastTheOrdinaryRequestDeadline)
+{
+	TempDir temp("uam-runner-slow-read");
+	IPlatformProcessService& service = PlatformServicesFactory::Instance().process_service;
+	uam::remote::RunnerClient client(service, TestBridge(temp.root / "slow", "slowread"));
+	client.SetDeadlines(std::chrono::seconds(20), std::chrono::milliseconds(200));
+	std::string error;
+	UAM_ASSERT(client.Connect(&error));
+	// The helper answers each of these after the ordinary deadline; its own answer arrives and the connection stays open.
+	const std::string session = "11111111-1111-4111-8111-111111111111", workspace = uam::paths::Utf8PathString(kBridgeWorkspace);
+	const auto answered = [&](bool succeeded)
+	{
+		UAM_ASSERT(!succeeded);
+		UAM_ASSERT_EQ(error, std::string("The slow read finished."));
+		UAM_ASSERT(client.IsConnected());
+	};
+	nlohmann::json value;
+	answered(client.ListNativeHistorySessions("claude-cli", workspace, value, nullptr, &error));
+	answered(client.ReadNativeHistory("claude-cli", session, workspace, value, &error));
+#if UAM_ENABLE_RUNTIME_GEMINI_CLI
+	answered(client.ListGeminiChildren(session, workspace, value, &error));
+#endif
+	answered(client.ReadUsageAccounting(value, &error));
+	answered(client.ReadUsageAccountingFile(temp.root / "usage" / "host.jsonl", value, &error));
+	// Cancelling still ends such a wait at once.
+	std::stop_source stop;
+	const std::jthread cancel = StopAfter(stop, std::chrono::milliseconds(100));
+	const auto started = std::chrono::steady_clock::now();
+	UAM_ASSERT(!client.ListNativeHistorySessions("claude-cli", workspace, value, nullptr, &error, stop.get_token()));
+	UAM_ASSERT(ElapsedSince(started) < std::chrono::milliseconds(500));
 }
 
 UAM_TEST(RemoteCommandCancelInterruptsConnectAndInFlightRequests)
