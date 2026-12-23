@@ -251,6 +251,68 @@ import UAMKit
         XCTAssertTrue(fixture.acknowledged.isEmpty, "A closed chat keeps its unread reply")
     }
 
+    func testSecretIsSentOnceExactlyAsTypedOnlyOverAVerifiedConnection() async throws
+    {
+        var pending: WireObject = ["requestId": "uam-control:secret", "secretRequest": ["label": "GitHub token"]]
+        var sent: [WireObject] = [], failure: CompanionError?
+        let model = try model(handler: { action, payload in
+            if action == "getInitialState" { return ["chats": [["id": "a", "acpSession": ["pendingUserInput": pending]]], "folders": [], "bootId": "test", "settings": [:], "providers": []] }
+            if action == "getCompanionCapabilities" { return ["actions": [["action": "submitSecretRequest"]]] }
+            if action == "submitSecretRequest" { sent.append(payload); if let failure { throw failure }; pending = [:] }
+            return [:]
+        })
+        let id = try XCTUnwrap(model.activeConnectionID)
+        model.connections = [.init(id: id, name: "Fixture", address: "https://uam.invalid")]
+        await model.refresh(force: true)
+        model.activeChatID = "a"
+        let context = model.draftContextID
+        func submit(_ value: String, request: String = "uam-control:secret") async -> Bool
+        { await model.submitSecret(value, chatID: "a", contextID: context, requestID: request) }
+
+        XCTAssertTrue(model.canEnterSecrets)
+        for invalid in ["", "two\nlines", "nul\0", "two\r\nlines", String(repeating: "x", count: 8193)]
+        { let ok = await submit(invalid); XCTAssertFalse(ok) }
+        let stale = await submit("value", request: "uam-control:other"); XCTAssertFalse(stale)
+        model.connections = [.init(id: id, name: "Fixture", address: "http://127.0.0.1:1")]
+        XCTAssertFalse(model.canEnterSecrets, "Cleartext never carries a secret")
+        let cleartext = await submit("value"); XCTAssertFalse(cleartext)
+        model.connections = [.init(id: id, name: "Fixture", address: "https://uam.invalid")]
+        model.capabilities = ["actions": [WireObject]()]
+        XCTAssertFalse(model.canEnterSecrets, "An older computer takes no secret from the phone")
+        model.capabilities = ["actions": [["action": "submitSecretRequest"]]]
+        XCTAssertTrue(sent.isEmpty)
+
+        failure = .conflict("The secret request is no longer waiting.")
+        let failed = await submit(" typed value "); XCTAssertFalse(failed)
+        XCTAssertEqual(model.error, "The secret request is no longer waiting.", "Only the computer's reason is shown")
+        failure = nil
+        let delivered = await submit(" typed value "); XCTAssertTrue(delivered)
+        XCTAssertEqual(sent.last?.text("value"), " typed value ")
+        XCTAssertEqual(sent.last.map { Set($0.keys) }, ["chatId", "requestId", "value"])
+        let repeated = await submit(" typed value "); XCTAssertFalse(repeated)
+        XCTAssertEqual(sent.count, 2, "A settled request takes no second value")
+    }
+
+    func testSecretRequestIsDeclinedOrAllowedWithoutAValue() async throws
+    {
+        var answers: [String] = []
+        let model = try model(handler: { action, payload in
+            if action == "resolveAcpUserInput" { answers.append(((payload["answers"] as? WireObject)?["secretRequest"] as? [String])?.joined() ?? "") }
+            if action == "getInitialState" { return ["chats": [["id": "a", "acpSession": ["pendingUserInput": ["requestId": "uam-control:secret"]]]], "folders": [], "bootId": "test", "settings": [:], "providers": []] }
+            return [:]
+        })
+        await model.refresh(force: true)
+        model.activeChatID = "a"
+        for allow in [false, true]
+        {
+            let ok = await model.answerSecretRequest(allow: allow, chatID: "a", contextID: model.draftContextID, requestID: "uam-control:secret")
+            XCTAssertTrue(ok)
+        }
+        let stale = await model.answerSecretRequest(allow: false, chatID: "a", contextID: model.draftContextID, requestID: "uam-control:other")
+        XCTAssertFalse(stale)
+        XCTAssertEqual(answers, ["Deny", "Allow"])
+    }
+
     func testOtherHeldChangesShowNoticeWithoutHolding() async throws
     {
         let model = try model(handler: { action, _ in

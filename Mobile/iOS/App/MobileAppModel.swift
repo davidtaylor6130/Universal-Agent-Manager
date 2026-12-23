@@ -769,6 +769,35 @@ final class MobileAppModel
         }
     }
 
+    /// A secret may be typed here only when this computer takes one from the phone and is reached over HTTPS, where
+    /// every request verifies the certificate against the paired root or the system's trust before anything is sent.
+    var canEnterSecrets: Bool
+    { supports("submitSecretRequest") && connection.flatMap { URL(string: $0.address)?.scheme?.lowercased() } == "https" }
+
+    /// Sends a typed secret for the request the user is looking at. The value is never stored, logged or shown in an error.
+    @discardableResult
+    func submitSecret(_ value: String, chatID: String, contextID: String, requestID: String) async -> Bool
+    {
+        guard connected, canEnterSecrets, isPendingInput(chatID: chatID, contextID: contextID, requestID: requestID) else { return false }
+        guard !value.isEmpty, value.utf8.count <= 8192, !value.utf8.contains(where: { [0, 10, 13].contains($0) }) else
+        { error = "Enter a single-line secret of at most 8192 bytes."; return false }
+        return await perform("submitSecretRequest", ["chatId": chatID, "requestId": requestID, "value": value])
+    }
+
+    /// Declines a secret request, or gives a Plan-mode request its Allow once. Neither carries a value.
+    @discardableResult
+    func answerSecretRequest(allow: Bool, chatID: String, contextID: String, requestID: String) async -> Bool
+    {
+        guard isPendingInput(chatID: chatID, contextID: contextID, requestID: requestID) else { return false }
+        return await perform("resolveAcpUserInput", ["chatId": chatID, "requestId": requestID, "answers": ["secretRequest": [allow ? "Allow" : "Deny"]]])
+    }
+
+    private func isPendingInput(chatID: String, contextID: String, requestID: String) -> Bool
+    {
+        draftContextID == contextID && !requestID.isEmpty && chat?.id == chatID &&
+            chat?.runtime.object("pendingUserInput").text("requestId") == requestID
+    }
+
     static func confirmationKey(_ action: String, _ payload: WireObject) -> String
     { action + ":" + payload.text("chatId") + ":" + payload.text("requestId") }
 
