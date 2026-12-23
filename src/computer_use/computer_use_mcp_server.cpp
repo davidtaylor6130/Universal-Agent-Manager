@@ -1049,7 +1049,7 @@ namespace uam::computer_use
 					if (std::abs(target.width - m_lastCapture.desktop_width) > 0.5 || std::abs(target.height - m_lastCapture.desktop_height) > 0.5)
 					{
 						m_lastCapture = {};
-						return "The selected target was resized. Observe it again before acting.";
+						return "The window changed size. Observe it again before acting.";
 					}
 					m_lastCapture.desktop_x = target.x;
 					m_lastCapture.desktop_y = target.y;

@@ -155,6 +155,9 @@
 /* The status chips sit in a horizontally scrolling strip, so their ring is drawn inside the chip. */
 .uam-composer-status-chips :focus-visible { outline-offset: var(--focus-inset); }
 
+/* A narrow composer keeps the pause icon, named by its tooltip. */
+@container (max-width: 520px) { .uam-composer-pause .uam-btn__label { display: none; } }
+
 /* Bottom bar: every chip is 26px tall, the send action is 32px. */
 .uam-composer-toolbar { min-height: 40px; }
 /* Toolbar chips sit in a horizontally scrolling fieldset, so their ring is drawn inside the chip. */

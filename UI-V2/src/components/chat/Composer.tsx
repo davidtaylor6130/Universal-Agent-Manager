@@ -674,13 +674,15 @@ export function ComposerToolbar({
       <fieldset style={{ border: 0, padding: 0, margin: 0 }} className="animate-fade-in uam-composer-status-chips flex min-w-0 flex-1 items-center gap-2 overflow-x-auto">
         {goalArmed && <ActiveModeChip label="Goal: next message" compactLabel="Goal" icon={<Target size={12} aria-hidden style={{ color: 'var(--purple)' }} />} onClear={onToggleGoal} />}
         {COMPUTER_USE_ENABLED && computerUseMode && <ActiveModeChip label={computerUsePaused ? 'Computer use: paused' : computerUseAwaitingTarget ? 'Computer use: asks before each app' : 'Computer use'} compactLabel={computerUsePaused ? 'Computer paused' : 'Computer'} icon={<MousePointer2 size={12} aria-hidden style={{ color: computerUsePaused ? 'var(--text-3)' : 'var(--accent)' }} />} onClear={onToggleComputerUseMode} />}
-        {COMPUTER_USE_ENABLED && computerUseMode && onToggleComputerUsePause && <IconButton
-          icon={computerUsePaused ? <Play size={14} aria-hidden /> : <Pause size={14} aria-hidden />}
-          label={computerUsePaused ? 'Resume computer use' : 'Pause computer use'}
+        {COMPUTER_USE_ENABLED && computerUseMode && onToggleComputerUsePause && <Tooltip label={computerUsePaused ? 'Resume computer use' : 'Pause computer use'}><Button
+          variant="ghost"
           size="sm"
+          leadingIcon={computerUsePaused ? <Play size={12} aria-hidden /> : <Pause size={12} aria-hidden />}
+          aria-label={computerUsePaused ? 'Resume computer use' : 'Pause computer use'}
           onClick={onToggleComputerUsePause}
-          className="uam-composer-action h-[26px] w-[26px] shrink-0"
-        />}
+          className="uam-composer-action uam-composer-pause inline-flex h-[26px] shrink-0 items-center gap-1.5 px-2 text-xs"
+          style={chipStyle}
+        >{computerUsePaused ? 'Resume' : 'Pause'}</Button></Tooltip>}
         {COMPUTER_USE_ENABLED && computerUseMode && onOpenComputerUseHistory && <IconButton
           icon={<History size={14} aria-hidden />}
           label="Computer use history"
@@ -820,7 +822,7 @@ export function ComposerToolbar({
           style={{ borderRadius: 6 }}
         />}
         {running && !editing && (holdSend || !canSend) && (
-          <IconButton title="Cancel turn" icon={<Square size={11} fill="currentColor" aria-hidden />} label="Cancel turn" tooltip={false} onClick={onCancelTurn} className="uam-composer-action h-8 w-8 shrink-0 text-xs font-semibold inline-flex items-center justify-center" style={{ width: 32, height: 32, borderRadius: 8, border: '1px solid color-mix(in srgb, var(--red) 46%, var(--border-bright))', background: 'color-mix(in srgb, var(--red) 14%, var(--surface))', color: 'var(--red)' }} />
+          <IconButton icon={<Square size={11} fill="currentColor" aria-hidden />} label="Cancel turn" onClick={onCancelTurn} className="uam-composer-action h-8 w-8 shrink-0 text-xs font-semibold inline-flex items-center justify-center" style={{ width: 32, height: 32, borderRadius: 8, border: '1px solid color-mix(in srgb, var(--red) 46%, var(--border-bright))', background: 'color-mix(in srgb, var(--red) 14%, var(--surface))', color: 'var(--red)' }} />
         )}
         {(holdSend || editing || !running || canSend) && <ComposerSendButton canSend={canSend} running={running} editing={editing} steer={steerByDefault} label={sendLabel ?? (steerByDefault ? steerLabel : undefined)} title={sendTitle ?? (steerByDefault ? `${steerLabel}: ${steerDetail}` : undefined)} />}
     </div>

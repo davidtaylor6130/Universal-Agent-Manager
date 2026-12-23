@@ -32,15 +32,20 @@ const GRANTS: Record<string, { label: string; status: string; tone: StatusTone }
   failed: { label: 'Control could not start', status: 'Failed', tone: 'error' },
 }
 
+/** The recorded detail also told the agent what to do next; the person reads only what happened. */
+function whatHappened(detail: string) {
+  return detail.replace(/\s*\b(?:Observe (?:it )?again|Do not retry|Use computer_use_request)\b[^.]*\./g, '').trim() || undefined
+}
+
 /** One recorded step in words; the status says whether it happened. The companion also records its own start, which is not an action. */
 export function describeComputerUseEntry({ action, status, detail }: ComputerUseHistoryEntry): { label: string; status: string; tone: StatusTone; detail?: string } | null {
   if (action === 'server') return null
   const approval = action === 'approval' ? APPROVALS[status] : undefined
   if (approval) return { ...approval, label: `${approval.label} ${detail}` }
   const grant = action === 'grant' ? GRANTS[status] : undefined
-  if (grant) return status === 'approved' ? { ...grant, label: `${grant.label} ${detail}` } : { ...grant, detail }
+  if (grant) return status === 'approved' ? { ...grant, label: `${grant.label} ${detail}` } : { ...grant, detail: whatHappened(detail) }
   const known = STATUS[status] ?? { label: status, tone: 'neutral' as const }
-  return { label: ACTION_LABELS[action] ?? action, status: known.label, tone: known.tone, detail: status === 'completed' ? undefined : detail }
+  return { label: ACTION_LABELS[action] ?? action, status: known.label, tone: known.tone, detail: status === 'completed' ? undefined : whatHappened(detail) }
 }
 
 function entryTime(time: string) {

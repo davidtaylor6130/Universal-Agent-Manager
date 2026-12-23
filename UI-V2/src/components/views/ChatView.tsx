@@ -3071,7 +3071,8 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
 
   const toggleComputerUsePause = async () => {
     const result = await setSessionComputerUseControl(session.id, computerUsePaused ? 'running' : 'paused')
-    if (!result.ok) setSlashNotice(noticeFor(`Computer use could not be ${computerUsePaused ? 'resumed' : 'paused'}.`, 'error', failureDetail(result.error, result.error ? '' : 'Try again.')))
+    // The toast shows only the message, so a refused control carries its reason there.
+    if (!result.ok) reportAppFailure(`Computer use could not be ${computerUsePaused ? 'resumed' : 'paused'}. ${failureDetail(result.error) || 'Try again.'}`, '')
   }
 
   // Slash command palette: typing "/" at the start of an empty-ish draft opens

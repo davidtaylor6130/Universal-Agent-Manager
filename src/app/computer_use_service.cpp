@@ -499,7 +499,7 @@ namespace uam
 		                      control.dump() + "\n"))
 		{
 			if (state == "stopped") app.computer_use_revocation_pending_chat_ids.insert(chat_id);
-			if (error != nullptr) *error = "Failed to update computer-use controls.";
+			if (error != nullptr) *error = "The change could not be saved.";
 			return false;
 		}
 		if (state == "stopped") (void)uam::paths::RemoveFileNoThrow(directory / uam::computer_use::kApplicationRequestFile);

@@ -2454,7 +2454,7 @@ describe('ChatView', () => {
       root.render(<ChatView session={useAppStore.getState().sessions[0]} />)
     })
 
-    const stopButton = Array.from(host.querySelectorAll('button')).find((button) => button.title === 'Cancel turn') as HTMLButtonElement
+    const stopButton = Array.from(host.querySelectorAll('button')).find((button) => button.getAttribute('aria-label') === 'Cancel turn') as HTMLButtonElement
     expect(stopButton).toBeTruthy()
     expect(host.querySelector('[data-mode-chip="Permissions: Default"]')).toBeTruthy()
     expect(host.querySelector('button[aria-label="Permissions: Default"]')).toBeNull()
@@ -4531,7 +4531,7 @@ describe('ChatView', () => {
 
     const sendButton = Array.from(host.querySelectorAll('button')).find((button) => button.title === 'Send prompt') as HTMLButtonElement
     expect(sendButton).toBeTruthy()
-    expect(Array.from(host.querySelectorAll('button')).some((button) => button.title === 'Cancel turn' && button.textContent === 'Stop')).toBe(false)
+    expect(Array.from(host.querySelectorAll('button')).some((button) => button.getAttribute('aria-label') === 'Cancel turn' && button.textContent === 'Stop')).toBe(false)
 
     act(() => {
       root.unmount()
@@ -4642,7 +4642,7 @@ describe('ChatView', () => {
       }))
     })
     expect(host.textContent).not.toContain('Working')
-    expect(host.querySelector('button[title="Cancel turn"]')).toBeNull()
+    expect(host.querySelector('button[aria-label="Cancel turn"]')).toBeNull()
 
     act(() => {
       root.unmount()
@@ -5718,7 +5718,8 @@ describe('ChatView', () => {
           { time: '2026-01-02T10:00:00Z', action: 'server', status: 'started', detail: 'Computer-use MCP server started.' },
           { time: '2026-01-02T10:00:01Z', action: 'approval', status: 'allowed', detail: 'Notes' },
           { time: '2026-01-02T10:00:02Z', action: 'type', status: 'completed', detail: 'Typed text (content redacted).' },
-          { time: '2026-01-02T10:00:03Z', action: 'grant', status: 'revoked', detail: 'The approved window closed or now belongs to another application.' },
+          { time: '2026-01-02T10:00:03Z', action: 'click', status: 'interrupted', detail: 'The window changed size. Observe it again before acting.' },
+          { time: '2026-01-02T10:00:04Z', action: 'grant', status: 'revoked', detail: 'The approved window closed or now belongs to another application.' },
         ] },
       })),
     }))
@@ -5729,24 +5730,29 @@ describe('ChatView', () => {
     act(() => root.render(<Chat />))
     const button = (label: string) => host.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)
 
+    expect(button('Pause computer use')!.textContent).toBe('Pause')
+    act(() => button('Pause computer use')!.focus())
+    expect(document.body.querySelector('[role="tooltip"]')?.textContent).toContain('Pause computer use')
     await act(async () => { button('Pause computer use')!.click(); await Promise.resolve() })
+    expect(button('Resume computer use')!.textContent).toBe('Resume')
     expect(setSessionComputerUseControl).toHaveBeenLastCalledWith('chat-1', 'paused')
     expect(host.querySelector('[data-mode-chip="Computer use: paused"]')?.textContent).toContain('Computer paused')
     expect(button('Pause computer use')).toBeNull()
 
     setSessionComputerUseControl.mockResolvedValueOnce({ ok: false, error: 'Computer Use has already ended for this chat.' } as never)
     await act(async () => { button('Resume computer use')!.click(); await Promise.resolve() })
-    expect(appFailures.at(-1)).toMatchObject({ message: 'Computer use could not be resumed.', detail: 'Computer Use has already ended for this chat.' })
+    expect(appFailures.at(-1)).toMatchObject({ message: 'Computer use could not be resumed. Computer Use has already ended for this chat.', detail: '' })
     await act(async () => { button('Resume computer use')!.click(); await Promise.resolve() })
     expect(setSessionComputerUseControl).toHaveBeenLastCalledWith('chat-1', 'running')
     expect(button('Pause computer use')).toBeTruthy()
 
     act(() => button('Computer use history')!.click())
     const rows = () => Array.from(document.body.querySelectorAll('ol[aria-label="Actions"] li')).map((row) => row.textContent)
-    expect(rows()).toHaveLength(3)
+    expect(rows()).toHaveLength(4)
     expect(rows()[0]).toContain('Control endedThe approved window closed or now belongs to another application.')
-    expect(rows()[1]).toContain('Type textDone')
-    expect(rows()[2]).toContain('Allowed Notes')
+    expect(rows()[1]).toMatch(/ClickThe window changed size\.Interrupted$/)
+    expect(rows()[2]).toContain('Type textDone')
+    expect(rows()[3]).toContain('Allowed Notes')
     act(() => document.body.querySelector<HTMLButtonElement>('button[aria-label="Close Computer use history"]')!.click())
 
     // The chip and its buttons go when control ends, so the history stays in the composer options.
@@ -5755,7 +5761,7 @@ describe('ChatView', () => {
     openComposerOptions(host)
     const option = Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')).find((item) => item.textContent === 'Computer use history')!
     act(() => option.click())
-    expect(rows()).toHaveLength(3)
+    expect(rows()).toHaveLength(4)
 
     act(() => root.unmount())
     host.remove()
