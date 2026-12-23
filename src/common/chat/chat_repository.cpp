@@ -5081,6 +5081,7 @@ try
 	const bool primary_unchanged = skip_unchanged && matches_file(file_path, json);
 	if (!primary_unchanged)
 	{
+		ForgetSavedTranscript(file_path);
 		// The detailed writer is what WriteTextFile(WithBackup) wraps; its error text names the step and OS error, not the path.
 		const uam::io::AtomicWriteResult written = uam::io::AtomicWriteFileDetailed(file_path, json, {}, preserve_existing_primary_as_backup);
 		if (!written.success) return SaveFailed("write: " + (written.error.empty() ? std::string("unknown error") : written.error));
@@ -6916,6 +6917,7 @@ ChatPublicationResult ChatRepository::PublishPreparedChatPublication(
 			return outcome;
 		};
 
+		ForgetSavedTranscript(legacy.primary_path);
 		const auto primary = attempt(ChatPublicationFile::Primary, prepared->m_primary, legacy.primary_path,
 		    prepared->m_primary_recovery, legacy.preserve_backup, nullptr);
 		primary_confirmed = primary.confirmed;

@@ -475,6 +475,31 @@ UAM_TEST(LargeChatChangedOutsideThisProcessIsWrittenCompletely)
 	CheckSavedTranscript(temp.root, chat);
 }
 
+UAM_TEST(SaveInAnotherLayoutVoidsRememberedRowsOfTheSameSizeAndTime)
+{
+	TempDir temp("uam-remembered-rows-void");
+	ChatSession chat = LargeChat();
+	chat.title.assign(200000, 'a');
+	UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat));
+	UAM_ASSERT(ChatRepository::CurrentSavedTranscriptRows(temp.root, chat.id));
+	const fs::path primary = AppPaths::UamChatFilePath(temp.root, chat.id);
+	const std::uintmax_t size = fs::file_size(primary);
+	const fs::file_time_type time = fs::last_write_time(primary);
+	// Two different messages trade places, so only their order and the layout differ from the remembered rows.
+	std::swap(chat.messages[3], chat.messages[4]);
+	chat.title.clear();
+	UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat, true));
+	UAM_ASSERT(fs::file_size(primary) < size);
+	chat.title.assign(static_cast<std::size_t>(size - fs::file_size(primary)), 't');
+	UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat, true));
+	fs::last_write_time(primary, time);
+	UAM_ASSERT_EQ(fs::file_size(primary), size);
+	UAM_ASSERT(!ChatRepository::CurrentSavedTranscriptRows(temp.root, chat.id));
+	chat.messages.back().content += " more";
+	UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat));
+	CheckSavedTranscript(temp.root, chat);
+}
+
 UAM_TEST(OpeningALargeChatHoldsOneMessageTreeAtATime)
 {
 	TempDir temp("uam-large-chat-open");
