@@ -187,7 +187,7 @@ describe('resource collection state', () => {
       expect(failures).toEqual([])
       refuse[1]()
       expect(await newest).toBe(false)
-      expect(failures).toEqual(['The collection “Original” was not renamed.'])
+      expect(failures).toEqual(['The collection “Original” was not renamed. Save failed.'])
       expect(useAppStore.getState().resourceCollections[0].name).toBe('Original')
     } finally { window.removeEventListener(APP_FAILURE_EVENT, collect) }
   })

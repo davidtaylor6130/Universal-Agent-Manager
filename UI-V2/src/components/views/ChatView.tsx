@@ -1641,7 +1641,8 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
       const owner = chat()
       if (!owner || !failStagingAttachments(stagingSessionId, pending.map((attachment) => attachment.id), message)) return
       const shown = mountedRef.current && currentSessionIdRef.current === stagingSessionId
-      reportAppFailure(shown ? 'The attachment could not be added.' : `An attachment could not be added to ${owner.name || 'a chat'}.`, message)
+      // The toast never shows a notice's detail, so the reason is in the message.
+      reportAppFailure(`${shown ? 'The attachment could not be added.' : `An attachment could not be added to ${owner.name || 'a chat'}.`} ${failureDetail(message) || 'Try again.'}`, '')
     }
   }
 

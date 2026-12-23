@@ -10922,7 +10922,7 @@ describe('ChatView', () => {
       chat.leave()
       await act(async () => { fail(new Error('The disk is full.')); await Promise.resolve() })
       const name = useAppStore.getState().sessions[0].name
-      expect(appFailures.map(({ message, detail }) => ({ message, detail }))).toEqual([{ message: `An attachment could not be added to ${name}.`, detail: 'The disk is full.' }])
+      expect(appFailures.map(({ message, detail }) => ({ message, detail }))).toEqual([{ message: `An attachment could not be added to ${name}. The disk is full.`, detail: '' }])
       chat = await openChat()
       expect(chat.host.querySelector('.uam-context-chip.is-error')?.getAttribute('data-detail')).toBe('The disk is full.')
       expect(sendButton(chat.host).disabled).toBe(true)
