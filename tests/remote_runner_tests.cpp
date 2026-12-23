@@ -4404,9 +4404,16 @@ UAM_TEST(RemoteHelperCheckScriptRunsAgainstAProcessTableAndFailsClosed)
 	{
 		const std::string script = uam::remote::RemoteProcessCheckCommand("linux", "1.2.3", "session-1", folder.string(), check_helper, root.string());
 		UAM_ASSERT(!script.empty());
-		int syntax = -1;
-		(void)RunShellForTest({"/bin/sh", "-n", "-c", script}, syntax);
-		UAM_ASSERT_EQ(syntax, 0);
+		if (fs::exists("/bin/zsh"))
+		{
+			// The account's login shell only starts sh, so what it makes of the script's patterns cannot change the answer.
+			int zsh_exit = -1;
+			const std::string through_zsh = RunShellForTest({"/bin/zsh", "-c", script}, zsh_exit);
+			const std::string through_sh = RunShellForTest({"/bin/sh", "-c", script}, exit_code);
+			UAM_ASSERT_EQ(through_zsh, through_sh);
+			UAM_ASSERT_EQ(zsh_exit, exit_code);
+			return through_sh;
+		}
 		return RunShellForTest({"/bin/sh", "-c", script}, exit_code);
 	};
 	const auto expect_in = [&](const fs::path& folder, const fs::path& process, const std::string& output, int expected_exit = 0, bool check_helper = true)

@@ -53,19 +53,6 @@ namespace uam::remote
 			        "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", alias, std::move(command)};
 		}
 
-		/// <summary>One command that runs a single-line POSIX script in sh whatever the account's login shell is (bash, dash, zsh, fish, tcsh).</summary>
-		std::string PosixShellCommand(std::string_view script)
-		{
-			// A backslash or `!` stays outside the quotes: fish unescapes backslashes and tcsh expands `!` inside single quotes.
-			std::string command = "exec sh -c '";
-			for (const char character : script)
-			{
-				if (character == '\'' || character == '\\' || character == '!') command.append("'\\").append(1, character).append("'");
-				else command += character;
-			}
-			return command + "'";
-		}
-
 		std::string PowerShellCommand(std::string_view script)
 		{
 			std::string utf16_le;
@@ -834,7 +821,7 @@ done
 			    "command=$(printf '%s' \"$line\" | base64 -d); if output=$(sh -c \"$command\" 9>&- 2>&1); then status=0; else status=$?; fi; "
 			    "printf 'UAM_INSTALL_RESULT:%s:%s:%s\\n' \"$id\" \"$status\" \"$(printf '%s' \"$output\" | base64 -w 0)\"; done";
 			// The guard is the one script the login shell itself would interpret; every later step runs through the guard's own sh.
-			command = PosixShellCommand(command);
+			command = uam::shell::PosixShellCommand(command);
 		}
 		else
 		{

@@ -9,6 +9,7 @@
 #include "common/utils/base64.h"
 #include "common/utils/env_utils.h"
 #include "common/utils/io_utils.h"
+#include "common/utils/shell_escape.h"
 #include "common/utils/string_utils.h"
 #include "common/provider/provider_native_context.h"
 #include "common/provider/opencode_native_http.h"
@@ -842,12 +843,7 @@ namespace uam::remote
 			// - a process marked for another session belongs to that session and is ignored;
 			// - a process that hides its details from its own account cannot be judged: only the SSH server's own session
 			//   process (sshd) and systemd's per-user PAM holder (sd-pam), present on every systemd login, are known to be harmless.
-			std::string script = R"SH(LC_ALL=C; export LC_ALL; R=@R@; w=@W@; readlink "$R/self/exe" >/dev/null 2>&1 || exit 3; w=$(d=$w; t=; while [ -n "$d" ] && ! cd "$d" 2>/dev/null; do t="/${d##*/}$t"; d=${d%/*}; done; [ -n "$d" ] || cd / || exit 3; r=$(pwd -P) || exit 3; printf '%s' "${r%/}$t") || exit 3; [ -n "$w" ] || w=/; for p in "$R"/[0-9]*; do [ -O "$p" ] || continue; [ -r "$p/status" ] || continue; grep -q '^State:[[:space:]]*Z' "$p/status" 2>/dev/null && continue; [ "${p##*/}" = "$$" ] && continue; if l=$(readlink "$p/exe" 2>/dev/null); then @HELPER_EXE@ else [ -d "$p" ] || continue; case "$(sed -n 's/^Name:[[:space:]]*//p' "$p/status" 2>/dev/null)" in sshd*|'(sd-pam)') continue;; uam-runner*) @HELPER_NAME@;; *) [ -d "$p" ] && exit 3; continue;; esac; fi; e=$(tr '\000' '\n' < "$p/environ" 2>/dev/null) || { [ -d "$p" ] && exit 3; continue; }; case "
-$e
-" in *"
-@M@=@S@
-"*) echo UAM_SESSION_PROCESS_RUNNING; exit 0;; *"
-@M@="*) continue;; esac; c=$(readlink "$p/cwd" 2>/dev/null) || { [ -d "$p" ] && exit 3; continue; }; c=${c% (deleted)}; case "$c" in "$w"|"${w%/}"/*) echo UAM_SESSION_PROCESS_RUNNING; exit 0;; esac; done; echo @TOKEN@)SH";
+			std::string script = R"SH(LC_ALL=C; export LC_ALL; n=$(printf '\nx'); n=${n%x}; R=@R@; w=@W@; readlink "$R/self/exe" >/dev/null 2>&1 || exit 3; w=$(d=$w; t=; while [ -n "$d" ] && ! cd "$d" 2>/dev/null; do t="/${d##*/}$t"; d=${d%/*}; done; [ -n "$d" ] || cd / || exit 3; r=$(pwd -P) || exit 3; printf '%s' "${r%/}$t") || exit 3; [ -n "$w" ] || w=/; for p in "$R"/[0-9]*; do [ -O "$p" ] || continue; [ -r "$p/status" ] || continue; grep -q '^State:[[:space:]]*Z' "$p/status" 2>/dev/null && continue; [ "${p##*/}" = "$$" ] && continue; if l=$(readlink "$p/exe" 2>/dev/null); then @HELPER_EXE@ else [ -d "$p" ] || continue; case "$(sed -n 's/^Name:[[:space:]]*//p' "$p/status" 2>/dev/null)" in sshd*|'(sd-pam)') continue;; uam-runner*) @HELPER_NAME@;; *) [ -d "$p" ] && exit 3; continue;; esac; fi; e=$(tr '\000' '\n' < "$p/environ" 2>/dev/null) || { [ -d "$p" ] && exit 3; continue; }; case "$n$e$n" in *"${n}@M@=@S@$n"*) echo UAM_SESSION_PROCESS_RUNNING; exit 0;; *"${n}@M@="*) continue;; esac; c=$(readlink "$p/cwd" 2>/dev/null) || { [ -d "$p" ] && exit 3; continue; }; c=${c% (deleted)}; case "$c" in "$w"|"${w%/}"/*) echo UAM_SESSION_PROCESS_RUNNING; exit 0;; esac; done; echo @TOKEN@)SH";
 			script = replace_all(std::move(script), "@HELPER_EXE@", check_helper
 			    ? "case \"$l\" in *" + version + "*/uam-runner|*" + version + "*\"/uam-runner (deleted)\") echo UAM_HELPER_RUNNING; exit 0;; esac;" : std::string(":;"));
 			script = replace_all(std::move(script), "@HELPER_NAME@", check_helper ? std::string("echo UAM_HELPER_RUNNING; exit 0") : std::string("continue"));
@@ -855,7 +851,8 @@ $e
 			script = replace_all(std::move(script), "@S@", session_id);
 			script = replace_all(std::move(script), "@TOKEN@", std::string(kRemoteHelperNotRunningToken));
 			script = replace_all(std::move(script), "@R@", quoted(proc_root));
-			return replace_all(std::move(script), "@W@", quoted(workspace));
+			script = replace_all(std::move(script), "@W@", quoted(workspace));
+			return uam::shell::PosixShellCommand(script); // Another login shell can read a pattern differently and miss a survivor.
 		}
 		if ((platform == "windows" || platform == "Windows") && check_helper)
 		{
