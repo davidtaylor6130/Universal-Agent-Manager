@@ -7131,21 +7131,31 @@ For desktop observation and input, use only the provider's built-in controller; 
 		return true;
 	}
 
+	/** Stops a turn that will not end by itself. Input queued behind it stays held, in the session and in the saved chat. */
+	static void StopAcpTurnHoldingQueue(AppState& app, AcpSessionState& session, ChatSession& chat)
+	{
+		if (!session.queued_user_prompts.empty())
+		{
+			session.queue_held = chat.acp_queue_held = true;
+			chat.acp_queued_prompts.assign(session.queued_user_prompts.begin(), session.queued_user_prompts.end());
+			chat.acp_dispatched_queued_prompt_count = 0;
+		}
+		(void)StopAcpSession(app, session.chat_id, AcpStopPurpose::Interrupt, session.queue_held);
+	}
+
 	void FinalizeAcpTurnInactivityTimeout(AppState& app, AcpSessionState& session, ChatSession& chat, bool maintenance_operation)
 	{
 		maintenance_operation = maintenance_operation || session.manual_compaction_pending;
 		const std::string message = uam::strings::NonEmptyOrFallback(session.last_error, std::string(RuntimeDisplayName(session)) + " turn stopped after provider inactivity.");
 		const bool marked = !session.timeout_stop_error.empty() && session.timeout_stop_error == session.last_error;
-		std::deque<AcpQueuedUserPromptState> queued = std::move(session.queued_user_prompts);
-		(void)StopAcpSession(app, session.chat_id);
-		session.queued_user_prompts = std::move(queued);
+		StopAcpTurnHoldingQueue(app, session, chat);
 		session.inactivity_timeout_pending = false;
 		session.last_error = message;
 		if (marked) session.timeout_stop_error = message;
 		session.lifecycle_state = kAcpLifecycleError;
 		if (!maintenance_operation) BlockActiveGoalForInactivityTimeout(app, session, chat, message);
 		chat.remote_turn_reconnect_pending = false;
-		acp_detail::SaveChatQuietly(app, chat);
+		acp_detail::SaveChatQuietly(app, chat, session.queue_held ? acp_detail::AcpChatSavePurpose::PreserveQueuedIntent : acp_detail::AcpChatSavePurpose::SettleFailedDirect);
 		MarkAcpChatUnseenIfBackground(app, chat);
 	}
 
@@ -8812,6 +8822,14 @@ For desktop observation and input, use only the provider's built-in controller; 
 			}
 			if (uam::AcpSessionHasPendingCancel(session) && session.cancel_requested_time_s > 0.0 && now_seconds - session.cancel_requested_time_s >= kAcpCancelTimeoutSeconds)
 			{
+				if (session.queue_held)
+				{
+					// The person cancelled with input queued: the provider is stopped and that input waits for Resume.
+					AppendAcpDiagnostic(session, "cancel", "timeout_stop", "", "", false, 0, "Cancellation timed out; stopping the structured runtime and keeping queued input held.");
+					StopAcpTurnHoldingQueue(app, session, chat);
+					changed = true;
+					continue;
+				}
 				if (chat.execution_host_id != uam::execution_hosts::kLocalHostId &&
 				    !session.queued_user_prompts.empty())
 				{

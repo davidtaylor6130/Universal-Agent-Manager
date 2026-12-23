@@ -12797,6 +12797,80 @@ UAM_TEST(AcpRepeatedStartupFailureStopsAndReturnsTheMessageWithQueuedInputHeld)
 
 #endif
 
+UAM_TEST(AcpUnresponsiveTurnThatIsStoppedKeepsQueuedInputHeldAndSaved)
+{
+	// The provider ignores a person's Cancel, or goes quiet until the turn limit and ignores UAM's own cancel.
+	for (const std::string provider : {"gemini-cli", "codex-cli", "claude-cli", "copilot-cli", "antigravity-cli"})
+	for (const bool person_cancelled : {true, false})
+	{
+		TempDir temp("uam-unresponsive-held-queue");
+		uam::AppState app;
+		app.data_root = temp.root / "data";
+		app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+		app.settings.active_turn_inactivity_timeout_seconds = 60;
+		// A start after the stop would be refused here, so any attempt shows as an error instead of a real process.
+		UAM_ASSERT(uam::provider_availability::Set(app.settings, provider, "local", false));
+		ChatSession chat;
+		chat.id = "unresponsive-held-queue";
+		chat.provider_id = provider;
+		chat.native_session_id = "01a13bf6-87d5-7691-889f-79a8bf5a7b27";
+		chat.workspace_directory = temp.root.string();
+		chat.messages.push_back({.role = MessageRole::User, .content = "Delivered request."});
+		app.chats.push_back(std::move(chat));
+		UAM_ASSERT(ChatRepository::SaveChat(app.data_root, app.chats.front()));
+		std::unique_ptr<uam::AcpSessionState> owned = std::make_unique<uam::AcpSessionState>();
+		uam::AcpSessionState& session = *owned;
+		session.chat_id = app.chats.front().id;
+		session.provider_id = provider;
+		session.session_id = app.chats.front().native_session_id;
+		session.process_execution_host_id = "local";
+		session.running = session.initialized = session.session_ready = session.processing = true;
+		session.prompt_request_id = 1;
+		session.pending_request_methods[1] = "session/prompt";
+		session.turn_serial = 1;
+		session.turn_user_message_index = session.turn_first_user_message_index = 0;
+		session.lifecycle_state = uam::acp_detail::kAcpLifecycleProcessing;
+		session.turn_started_time_s = session.last_runtime_activity_time_s = uam::GetAppTimeSeconds();
+		session.queued_user_prompts.push_back({.text = "First queued.", .id = "queued-first", .revision = 1});
+		session.queued_user_prompts.push_back({.text = "Second queued.", .id = "queued-second", .revision = 1});
+#if defined(_WIN32)
+		const std::vector<std::string> argv = {"cmd.exe", "/d", "/s", "/c", "ping -n 31 127.0.0.1 > NUL"};
+#else
+		const std::vector<std::string> argv = {"/bin/sh", "-c", "sleep 30"};
+#endif
+		std::string error;
+		UAM_ASSERT(PlatformServicesFactory::Instance().process_service.StartStdioProcess(session, temp.root, argv, &error));
+		session.last_process_id = uam::acp_detail::AcpProcessHandleLabel(session);
+		app.acp_sessions.push_back(std::move(owned));
+		if (person_cancelled)
+		{
+			UAM_ASSERT(uam::CancelAcpTurn(app, session.chat_id, &error, true, true, true));
+			UAM_ASSERT(session.queue_held);
+			// The app clock starts at zero in a test, so the wait is set relative to it.
+			session.cancel_requested_time_s = 0.001;
+		}
+		else UAM_ASSERT(uam::HandleAcpTurnInactivityTimeout(app, session, app.chats.front(), uam::GetAppTimeSeconds() + 61.0));
+		const double deadline = uam::GetAppTimeSeconds() + 20.0;
+		while ((session.running || uam::AcpStopInProgress(app, session.chat_id)) && uam::GetAppTimeSeconds() < deadline)
+		{
+			if (!person_cancelled) (void)uam::HandleAcpTurnInactivityTimeout(app, session, app.chats.front(), uam::GetAppTimeSeconds() + 120.0);
+			(void)uam::PollAllAcpSessions(app);
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		}
+		for (int poll = 0; poll < 20; ++poll) (void)uam::PollAllAcpSessions(app);
+		UAM_ASSERT(!session.running && !session.processing && !session.reconnect_pending && session.queued_prompt.empty());
+		UAM_ASSERT(session.queue_held && app.chats.front().acp_queue_held);
+		UAM_ASSERT_EQ(session.queued_user_prompts.size(), static_cast<std::size_t>(2));
+		UAM_ASSERT_EQ(std::ranges::count(app.chats.front().messages, MessageRole::User, &Message::role), 1);
+		uam::FlushPendingChatSaves(app, true);
+		const std::optional<ChatSession> saved = ChatRepository::LoadLocalChat(app.data_root, session.chat_id);
+		UAM_ASSERT(saved && saved->acp_queue_held && saved->acp_dispatched_queued_prompt_count == 0);
+		UAM_ASSERT_EQ(saved->acp_queued_prompts.size(), static_cast<std::size_t>(2));
+		UAM_ASSERT_EQ(saved->acp_queued_prompts.front().text, std::string("First queued."));
+		UAM_ASSERT_EQ(saved->acp_queued_prompts.back().text, std::string("Second queued."));
+	}
+}
+
 UAM_TEST(AcpSetupInactivityTimeoutStopsAndReconnectsWithoutDroppingQueuedWork)
 {
 	TempDir temp("uam-acp-setup-timeout");
