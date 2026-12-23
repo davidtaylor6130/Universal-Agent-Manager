@@ -29,6 +29,7 @@
 #include "common/chat/acp_prompt_recovery.h"
 #include "common/chat/attachment_payload.h"
 #include "common/chat/staged_attachment_discard.h"
+#include "remote/last_stderr_line.h"
 #include "remote/runner_service_posix.h"
 #include "injected_acp_input.h"
 
@@ -36,7 +37,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iostream>
+#include <map>
 #include <set>
+#include <sstream>
 
 #if defined(__APPLE__)
 #include <signal.h>
@@ -1157,6 +1161,52 @@ UAM_TEST(WindowsRemoteRunnerStartsWhenTemporaryDirectoryIsUnavailable)
 	    "test-version", &state);
 	UAM_ASSERT(removed.value("ok", false));
 #endif
+}
+
+UAM_TEST(RemoteProxyErrorLinesStayWholeWhenTwoThreadsWriteThem)
+{
+	std::ostringstream written;
+	struct Restore
+	{
+		std::streambuf* previous;
+		~Restore() { std::cerr.rdbuf(previous); }
+	} restore{std::cerr.rdbuf(written.rdbuf())};
+	constexpr int kLines = 2000;
+	std::string last;
+	std::string unfinished;
+	{
+		uam::remote::LastStderrLine line;
+		const auto write = [](std::string_view name)
+		{
+			for (int index = 0; index < kLines; ++index)
+				std::cerr << name << " line " << index << " ends " << name << '\n';
+		};
+		std::thread relay(write, "relay");
+		write("proxy");
+		relay.join();
+
+		// An unfinished line shows on a flush, as provider output must; another thread then starts on its own line.
+		std::cerr << "half" << std::flush;
+		unfinished = written.str().substr(written.str().rfind('\n') + 1);
+		std::thread([] { std::cerr << "relay " << "stopped" << '\n'; }).join();
+		last = line.Line();
+		std::cerr << " done" << '\n';
+		UAM_ASSERT_EQ(line.Line(), "half done");
+		std::cerr << "no end";
+	}
+	UAM_ASSERT_EQ(unfinished, "half");
+	UAM_ASSERT_EQ(last, "relay stopped");
+	UAM_ASSERT(written.str().ends_with("\nhalf\nrelay stopped\n done\nno end"));
+	std::map<std::string, int> next;
+	std::istringstream lines(written.str());
+	std::string text;
+	for (int index = 0; index < 2 * kLines; ++index)
+	{
+		UAM_ASSERT(static_cast<bool>(std::getline(lines, text)));
+		const std::string name = text.substr(0, text.find(' '));
+		UAM_ASSERT(name == "relay" || name == "proxy");
+		UAM_ASSERT_EQ(text, name + " line " + std::to_string(next[name]++) + " ends " + name);
+	}
 }
 
 UAM_TEST(RemoteRunnerReplaysPolledOutputUntilItIsAcknowledged)

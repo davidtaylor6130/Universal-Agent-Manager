@@ -12,6 +12,7 @@
 #include "common/utils/string_utils.h"
 #include "common/provider/provider_native_context.h"
 #include "common/provider/opencode_native_http.h"
+#include "remote/last_stderr_line.h"
 #include "remote/runner_client.h"
 #include "common/runtime/structured_framing.h"
 
@@ -25,7 +26,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
-#include <streambuf>
 #include <optional>
 #include <string>
 #include <thread>
@@ -902,29 +902,6 @@ $e
 			service.CloseStdioProcessHandles(probe);
 			return exited && exit_code == 0 ? std::string(uam::strings::TrimAsciiView(output)) : std::string();
 		}
-
-		/// Remembers the last complete line this process wrote to stderr, which is the line the app reads its outcome from.
-		class LastStderrLine final : public std::streambuf
-		{
-		  public:
-			LastStderrLine() : m_target(std::cerr.rdbuf(this)) {}
-			~LastStderrLine() override { std::cerr.rdbuf(m_target); }
-			const std::string& Line() const { return m_last; }
-		  protected:
-			int_type overflow(int_type value) override
-			{
-				if (traits_type::eq_int_type(value, traits_type::eof())) return traits_type::not_eof(value);
-				const char character = traits_type::to_char_type(value);
-				if (character == '\n') { if (!uam::strings::TrimAsciiView(m_current).empty()) m_last = std::string(uam::strings::TrimAsciiView(m_current)); m_current.clear(); }
-				else m_current.push_back(character);
-				return m_target->sputc(character);
-			}
-			int sync() override { return m_target->pubsync(); }
-		  private:
-			std::streambuf* m_target;
-			std::string m_current;
-			std::string m_last;
-		};
 
 		/// What an attach learned that decides whether the host must be asked about surviving processes.
 		struct ProxyAttachFacts
