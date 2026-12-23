@@ -26,6 +26,10 @@ Sidebar hover/focus warm-up (`prefetchSessionMessages`, #624) reuses the ordinar
 
 Native sends `streamToken` for every running chat, open or not. React drops tokens for a chat whose history is not loaded and whose summary counts saved messages, both when they arrive and when the buffer flushes, so a background turn neither starts a one-message transcript nor makes `streamDone` read and keep that chat's latest page for the rest of the session. Opening the chat mid-turn shows the ordinary history loading; the page holds the text streamed until native read it and later tokens continue it. Pushes and replies travel separate IPC paths, so a token sent around the time native reads the page can be missing or repeated in the visible reply until the turn completes and the transcript reloads. A chat whose summary still counts no messages starts its transcript from the first token, so a brand-new chat that streams before a patch raises its count keeps its page like an opened chat.
 
+## What a streaming update costs the page
+
+Applying a `statePatch` or a batch of tokens costs the chats it names, not every chat. The store replaces patched chats in place, finds a chat through an index that the next chat list takes over (`utils/sessionIndex.ts`) and copies a per-chat map only when one of its entries really changes (`utils/draftRecord.ts`), so whatever a patch leaves alone keeps its identity and nothing that reads it runs again. A chat field parsed again with the same content (Computer Use state, icon, waiting hosts) also keeps its object. The theme is written to the page and to browser storage only when a patch carries one. New code looks a chat up with `sessionById` instead of searching `sessions`. `useAppStore.test.ts` counts the chat ids read by one patch and one token batch among 400 chats.
+
 ## Ownership and checks
 
 - Frontend transport and state: `UI-V2/src/ipc/cefBridge.ts`, `UI-V2/src/store/useAppStore.ts`, `UI-V2/src/store/push/`.

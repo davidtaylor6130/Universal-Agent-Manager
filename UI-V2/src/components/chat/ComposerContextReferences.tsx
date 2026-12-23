@@ -1,3 +1,4 @@
+import { sessionById } from '../../utils/sessionIndex'
 import { useCallback, useId, useLayoutEffect, useRef, useState } from 'react'
 import { LoaderCircle } from 'lucide-react'
 import type { ContextReference } from '../../types/contextReference'
@@ -49,8 +50,10 @@ export function useComposerReferences({ chatId, ownerKey, disabled, onBusyChange
   // Each chat incarnation gets a generation; a capture finishing after a switch is discarded.
   const generation = useRef(0)
   const busy = useRef(false)
-  const worktreeConfigured = useAppStore((state) => state.sessions.some((chat) => chat.id === chatId &&
-    chat.workspaceIsolationKind?.trim() === 'gitWorktree' && Boolean(chat.workspaceWorktreeDirectory?.trim())))
+  const worktreeConfigured = useAppStore((state) => {
+    const chat = sessionById(state.sessions, chatId)
+    return chat?.workspaceIsolationKind?.trim() === 'gitWorktree' && Boolean(chat.workspaceWorktreeDirectory?.trim())
+  })
   // Layout effect: a previous chat's chips must not paint for a frame after a switch.
   useLayoutEffect(() => {
     const owned = ++generation.current
