@@ -979,7 +979,7 @@ UAM_TEST(NestedOpenCodeChildAddedBelowASavedChildIsImportedByTheScanTheUserStart
 	std::vector<std::string> added;
 	UAM_ASSERT(ChatHistorySyncService().AddNativeImportTombstones(fixture.base.app.data_root, {*fixture.base.Chat("ses_deleted")}, added));
 	ChatRepository::DeleteChatStorageFiles(fixture.base.app.data_root, fixture.base.Chat("ses_deleted")->id);
-	std::erase_if(fixture.base.app.chats, [](const ChatSession& chat) { return chat.native_session_id == "ses_deleted"; });
+	fixture.base.app.chats.erase(std::ranges::find(fixture.base.app.chats, "ses_deleted", &ChatSession::native_session_id));
 	// Both saved sub-chats go on to start one of their own.
 	fixture.WriteExport("ses_child", "ses_parent", nlohmann::json::array({fixture.Text("user", "Inspect the tests."), fixture.Task("ses_grandchild")}));
 	fixture.WriteExport("ses_grandchild", "ses_child", nlohmann::json::array({fixture.Text("user", "Inspect one test."), fixture.Text("assistant", "Grandchild answer")}));
