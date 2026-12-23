@@ -33,6 +33,7 @@ import { assignChatToPane, readChatGridLayout } from '../../utils/chatGridStorag
 import { ClipboardEvent, DragEvent, FormEvent, KeyboardEvent, type ReactElement, type ReactNode, cloneElement, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
 import { useShallow } from 'zustand/react/shallow'
+import { shallow } from 'zustand/shallow'
 import type { ComputerUseActionResult, Session } from '../../types/session'
 import { useAppStore, type ChatAttachmentInput, type DictationPushMessage, type VcsChangedFile, type VcsCommitStatus, type UamAgentCycleShortcut, type UamAgentSummary } from '../../store/useAppStore'
 import type { Attachment, Message, MessageBranchWitness } from '../../types/message'
@@ -272,6 +273,18 @@ function contentIsExactlyTurnText(content: string, events: readonly AcpTurnEvent
  * loses nothing, and keeping it would show its saved view cards beside the timeline's copies (#746). */
 function rowMatchesTextFreeTurn(content: string, events: readonly AcpTurnEvent[]) {
   return events.length > 0 && !events.some((event) => event.type === 'assistant_text' && event.text.trim()) && !content.trim()
+}
+
+/** Streamed text is appended to the last row while the turn's own events show it, so that row growing changes nothing on
+ * screen. Once the turn ends or another row takes over, the row's latest text is read again. */
+function onlyHiddenTailGrew(previous: Message[], next: Message[], acp: AcpBinding | undefined, historyStartIndex: number) {
+  const last = next.length - 1
+  if (last < 0 || previous.length !== next.length || !acp?.processing || !acp.turnEvents?.length) return false
+  const recorded = (acp.turnAssistantMessageIndex ?? -1) - historyStartIndex
+  if (recorded !== last && (recorded !== last - 1 || next[recorded]?.role !== 'assistant')) return false
+  const [before, after] = [previous[last], next[last]]
+  return after.role === 'assistant' && Boolean(before.isStreaming && after.isStreaming && before.content.trim()) &&
+    shallow({ ...before, content: after.content }, after) && previous.every((message, index) => index === last || message === next[index])
 }
 
 function lastMessageIndexWithRole(messages: Message[], role: Message['role']) {
@@ -591,7 +604,13 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     }
   }, [session.id])
   const slashGroupButtonRefs = useRef<Record<string, HTMLSpanElement | null>>({})
-  const messages = useAppStore(useShallow((s) => s.messages[session.id] ?? []))
+  const shownMessages = useRef<Message[]>([])
+  const messages = useAppStore((s) => {
+    const previous = shownMessages.current
+    const next = s.messages[session.id] ?? []
+    if (shallow(previous, next) || onlyHiddenTailGrew(previous, next, s.acpBindingBySessionId[session.id], s.historyStartIndexBySessionId[session.id] ?? 0)) return previous
+    return shownMessages.current = next
+  })
   const acp = useAppStore((s) => s.acpBindingBySessionId[session.id])
   const historyStartIndex = useAppStore((s) => s.historyStartIndexBySessionId[session.id] ?? 0)
   const searchNavigation = useAppStore((s) => s.chatSearchNavigation?.chatId === session.id ? s.chatSearchNavigation : null)

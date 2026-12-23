@@ -32,6 +32,8 @@ Applying a `statePatch` or a batch of tokens costs the chats it names, not every
 
 The sidebar, the window around the panes and every other list of chats read `listedSessions` (`utils/listedSessions.ts`), not `sessions`: the same list, holding the same chat objects, until something a list shows changes. A streaming reply moves a chat's `updatedAt`, digest and message counts on every patch, and those alone do not change it; `updatedAt` does count for a chat with no `interactionAt`, because it is ordered by it. A row that shows its chat's age therefore reads `updatedAt` from the store itself, and code that needs the current digest or count reads `sessions`. `useListedSessions` runs a selector over all chats only when that list changes. A sidebar row reads the store through one subscription that first compares the few values it read last, and `runtimeStatusById` looks only at the chats whose bindings changed. `ConcurrentStreaming.performance.test.tsx` holds a background chat's patches to no render of the window at all, and `SessionItem.performance.test.tsx` holds unrelated updates to no read of a row's chat.
 
+Tokens and turn events carry the same reply twice. While a running turn's own events show the reply, the tokens only lengthen the transcript row that the timeline stands in for, so the chat view keeps the row it last read and does not render for them; the text on screen moves with the turn's patches. It reads the row again when the turn ends, when another row takes over or when anything but the row's text changes. A reply without turn events still renders from its tokens, every 48 ms at most.
+
 ## Ownership and checks
 
 - Frontend transport and state: `UI-V2/src/ipc/cefBridge.ts`, `UI-V2/src/store/useAppStore.ts`, `UI-V2/src/store/push/`.
