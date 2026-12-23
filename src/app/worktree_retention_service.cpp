@@ -316,6 +316,7 @@ namespace uam
 				{
 					std::shared_ptr<WorkspaceLeaseGate::Lease> active = std::move(lease);
 					Result result;
+					std::filesystem::path tombstone;
 					std::unordered_set<std::string> protected_snapshot_names = snapshot.protected_snapshot_names;
 					if (ProtectProcessWorkspace(snapshot.data_root, snapshot.protected_paths) && ProtectStoredWorkspaces(snapshot, snapshot.protected_paths, protected_snapshot_names, stop))
 					{
@@ -325,10 +326,13 @@ namespace uam
 						if (IsManagedSnapshotName(snapshot_name) && protected_snapshot_names.contains(snapshot_name))
 							result.removed = false;
 						else if (!candidate.managed_snapshot)
-							result.removed = GitWorktreeService().RemoveRetentionCandidate(snapshot.data_root, candidate.source, candidate.worktree, snapshot.protected_paths, *active, stop, snapshot.retention_days);
+							result.removed = GitWorktreeService().RemoveRetentionCandidate(snapshot.data_root, candidate.source, candidate.worktree, snapshot.protected_paths, *active, stop, snapshot.retention_days, &tombstone);
 						else
 							result.removed = GitWorktreeService().RemoveManagedSnapshotRetentionCandidate(snapshot.data_root, candidate.worktree, snapshot.protected_paths, *active, stop, snapshot.retention_days);
 					}
+					// Once moved aside, the files are nobody's workspace, so deleting them must not keep chats waiting.
+					active.reset();
+					if (!tombstone.empty()) (void)FinishWorktreeTombstone(tombstone, stop);
 					if (candidate.managed_snapshot)
 						diagnostics::Write(std::string("[retention] ") + (result.removed ? "Removed plain-folder snapshot " : "Preserved plain-folder snapshot ") +
 						    paths::Utf8PathString(candidate.worktree.directory) + (result.removed ? "." : " after validation or removal failed."));

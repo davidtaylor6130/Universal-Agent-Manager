@@ -169,7 +169,7 @@ namespace uam
 		/// Requires the live data-root gate's exclusive lease and freshly captured references. Keeps the branch and its commits.
 		bool RemoveRetentionCandidate(const std::filesystem::path& data_root, const std::filesystem::path& source_root,
 		    const GitWorktreeRetentionCandidate& candidate, const std::vector<std::filesystem::path>& protected_paths,
-		    const WorkspaceLeaseGate::Lease& lease, std::stop_token stop_token = {}, int retention_days = 14) const;
+		    const WorkspaceLeaseGate::Lease& lease, std::stop_token stop_token = {}, int retention_days = 14, std::filesystem::path* tombstone_out = nullptr) const;
 		/// Background-only inspection of a plain-folder snapshot repository (`worktrees/<key>/managed-repository-<id>`) that has no
 		/// linked worktree, no uncommitted or ignored files, no ref with commits beyond its snapshot and no activity within the retention period.
 		/// The caller also refuses snapshots that belong to a known chat.

@@ -3009,21 +3009,29 @@ namespace uam
 	bool GitWorktreeService::RemoveRetentionCandidate(const std::filesystem::path& data_root,
 	    const std::filesystem::path& source_root, const GitWorktreeRetentionCandidate& candidate,
 	    const std::vector<std::filesystem::path>& protected_paths, const WorkspaceLeaseGate::Lease& lease,
-	    std::stop_token stop_token, int retention_days) const
+	    std::stop_token stop_token, int retention_days, std::filesystem::path* tombstone_out) const
 	{
 		if (!lease.IsExclusive() || stop_token.stop_requested()) return false;
 		GitWorktreeRetentionCandidate current;
 		if (!InspectRetentionCandidate(data_root, source_root, candidate.directory, protected_paths, current, stop_token, retention_days) ||
 		    current.administrative_directory != candidate.administrative_directory || current.branch_name != candidate.branch_name ||
 		    current.head_sha != candidate.head_sha || current.activity_at != candidate.activity_at) return false;
-		// Deleting a large worktree can outlast any limit, or the app. Git moves it in one step first, with its own checks, so an
-		// interrupted deletion leaves a folder that a later scan recognises and finishes.
+		// Deleting a large worktree can outlast any limit, or the app. Git moves it in one step first, so an interrupted deletion
+		// leaves a folder that a later scan recognises and finishes.
 		const std::filesystem::path bucket = *current.directory.lexically_relative(uam::paths::AbsolutePathNoThrow(data_root / "worktrees").lexically_normal()).begin();
 		const std::filesystem::path tombstone = data_root / "worktrees" / bucket /
 		    (std::string(kWorktreeTombstonePrefix) + uam::time::SystemEpochMicrosecondsTokenNow());
 		if (!CommandSucceeded(RunCommand(BuildGitCommandInDirectory(source_root, "worktree move " + uam::shell::EscapeArg(uam::paths::Utf8PathString(current.directory)) + " " +
 		        uam::shell::EscapeArg(uam::paths::Utf8PathString(uam::paths::AbsolutePathNoThrow(tombstone)))), 30000, stop_token))) return false;
-		(void)FinishWorktreeTombstone(tombstone, stop_token);
+		// Unlike removing, moving does not look at the files, so anything written since the inspection sends the worktree back.
+		const ProcessExecutionResult moved = RunCommand(BuildGitCommandInDirectory(tombstone, "--no-optional-locks status --porcelain --untracked-files=normal --ignored=matching"), 30000);
+		if (!CommandSucceeded(moved) || !uam::strings::IsBlank(moved.output))
+		{
+			(void)GitCommand(source_root, "worktree move " + uam::shell::EscapeArg(uam::paths::Utf8PathString(uam::paths::AbsolutePathNoThrow(tombstone))) + " " + uam::shell::EscapeArg(uam::paths::Utf8PathString(current.directory)));
+			return false;
+		}
+		if (tombstone_out != nullptr) *tombstone_out = tombstone;
+		else (void)FinishWorktreeTombstone(tombstone, stop_token);
 		return true;
 	}
 

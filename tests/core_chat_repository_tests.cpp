@@ -3302,8 +3302,13 @@ UAM_TEST(WorktreeRetentionInspectionPreservesReferencesDirtyFilesAndBranches)
 	fs::last_write_time(worktree, old);
 	UAM_ASSERT(!service.RemoveRetentionCandidate(app.data_root, repo, eligible, {worktree}, *cleanup));
 	UAM_ASSERT(!service.RemoveRetentionCandidate(app.data_root, repo, eligible, {}, *cleanup, canceled.get_token()));
-	UAM_ASSERT(service.RemoveRetentionCandidate(app.data_root, repo, eligible, {}, *cleanup));
-	UAM_ASSERT(!fs::exists(worktree));
+	// The move is all that needs the gate; the files are deleted after it was released.
+	fs::path tombstone;
+	UAM_ASSERT(service.RemoveRetentionCandidate(app.data_root, repo, eligible, {}, *cleanup, {}, 14, &tombstone));
+	UAM_ASSERT(!fs::exists(worktree) && fs::exists(tombstone / "app.txt"));
+	cleanup.reset();
+	UAM_ASSERT(uam::FinishWorktreeTombstone(tombstone, {}));
+	UAM_ASSERT(!fs::exists(tombstone));
 	UAM_ASSERT(RunGitForTest(repo, "show-ref --verify " + ShellQuoteForTest("refs/heads/" + chat.workspace_branch_name)));
 }
 
