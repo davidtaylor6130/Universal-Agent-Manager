@@ -48,7 +48,7 @@ import { VIEWPORT_MENU_Z_INDEX } from '../ui/ViewportMenu'
 import type { ButtonVariant } from '../ui'
 import { useUpdateMonitor, type UpdateMonitor } from '../../hooks/useUpdateMonitor'
 import { FILE_MANAGER_NAME, matchShortcut, shortcutLabel } from '../../utils/shortcuts'
-import { focusActiveInput } from '../../utils/activeInputFocus'
+import { COMPOSER_DOCK_RESIZE_EVENT, focusActiveInput } from '../../utils/activeInputFocus'
 import { APP_FAILURE_EVENT, APP_NOTICE_RESOLVED_EVENT, reportAppFailure, reportAppNotice, resolveAppNotice, type AppFailure } from '../../utils/appFailure'
 import { reportPullRequestWatchNotices } from '../../utils/prWatchNotices'
 import { reportTimerNotices } from '../../utils/timerNotices'
@@ -83,6 +83,8 @@ const ALERT_GAP_PX = 16
 const ALERT_STACK_HEIGHT_RATIO = 0.3
 /** One single-line notice (or the Show N more toggle) plus its gap; measured rows that are taller count at their height. */
 const ALERT_ROW_PX = 44
+/** The least room a notice may take: one line of text above its row of buttons. */
+const ALERT_MIN_HEIGHT_PX = 72
 
 /** Adds a notice at the bottom of the stack; an identical visible notice gains a count and restarts its countdown instead. */
 export function pushStackedAlert(stack: StackedAlert[], alert: TransientAlert): StackedAlert[] {
@@ -190,10 +192,10 @@ function TransientAlertSurface({ alerts, notice, onAction, onDismiss, fallbackId
     })
     if (changed) setMeasured((count) => count + 1)
   })
-  const [placement, setPlacement] = useState<{ right: number; width: number; height: number; fits: boolean } | null>(null)
+  const [placement, setPlacement] = useState<{ right: number; bottom: number; width: number; height: number; fits: boolean } | null>(null)
   const [announcement, setAnnouncement] = useState<{ id: string; message: string } | null>(null)
-  // Anchored bottom-right of the chat area, left of the right rail, with the same gap on both edges.
-  // David explicitly permits covering Send; composer growth and first-send FLIP do not lift it.
+  // Bottom-right of the chat area, left of the right rail, in the lowest room clear of every message box and pane header,
+  // so Send, Stop and the model picker stay reachable. Without such room the bell keeps the notice.
   useLayoutEffect(() => {
     if (!mounted || !surfaceRef.current) {
       setPlacement(null)
@@ -220,18 +222,26 @@ function TransientAlertSurface({ alerts, notice, onAction, onDismiss, fallbackId
       const bottomEdge = window.innerHeight - ALERT_GAP_PX
       const appRect = app?.getBoundingClientRect()
       const stripHeight = app ? Number.parseFloat(getComputedStyle(app).paddingTop) || 0 : 0
-      let topEdge = Math.max(16, (appRect?.top ?? 0) + stripHeight + 8)
-      for (const header of app?.querySelectorAll('.uam-chat-pane__header') ?? []) {
-        const rect = visibleRect(header)
-        if (rect && overlaps(rect) && rect.top < bottomEdge) topEdge = Math.max(topEdge, rect.bottom + 8)
-      }
-      const height = Math.max(0, bottomEdge - topEdge)
       // One notice's actions decide whether a readable notice fits; the stack itself is capped separately.
       const buttons = Array.from(surface.querySelector('[data-testid="transient-alert-item"]')?.querySelectorAll('button') ?? []).map((button) => button.getBoundingClientRect())
       const actionWidth = buttons.reduce((sum, rect) => sum + rect.width, 0) + 32
       const actionHeight = Math.max(26, ...buttons.map((rect) => rect.height)) + 10
-      const fits = Boolean(railRect && bellRect && width >= actionWidth + 64 && height >= actionHeight)
-      const next = { right: window.innerWidth - rightEdge, width, height, fits }
+      const topEdge = Math.max(16, (appRect?.top ?? 0) + stripHeight + 8)
+      const obstacles = [...app?.querySelectorAll('.uam-composer-dock, .uam-chat-pane__header') ?? []]
+        .map(visibleRect).filter((rect): rect is DOMRect => rect !== null && overlaps(rect) && rect.top < bottomEdge)
+        .sort((a, b) => b.bottom - a.bottom)
+      const needed = Math.max(ALERT_MIN_HEIGHT_PX, actionHeight)
+      let floor = bottomEdge
+      let height = 0
+      for (const rect of obstacles) {
+        height = floor - Math.max(topEdge, rect.bottom + 8)
+        if (height >= needed) break
+        floor = Math.min(floor, rect.top - 8)
+        height = floor - topEdge
+      }
+      if (obstacles.length === 0) height = floor - topEdge
+      const fits = Boolean(railRect && bellRect && width >= actionWidth + 64 && height >= needed)
+      const next = { right: window.innerWidth - rightEdge, bottom: fits ? window.innerHeight - floor : ALERT_GAP_PX, width, height: Math.max(0, height), fits }
       setPlacement((current) => current && Object.keys(next).every((key) => current[key as keyof typeof next] === next[key as keyof typeof next]) ? current : next)
       onFallbackChange(!fits)
       if (!fits && surface.contains(document.activeElement)) bell?.focus()
@@ -257,9 +267,11 @@ function TransientAlertSurface({ alerts, notice, onAction, onDismiss, fallbackId
             previous.sessions.map((session) => `${session.id}:${session.viewMode}`).join('|'))) schedule()
     })
     window.addEventListener('resize', schedule)
+    window.addEventListener(COMPOSER_DOCK_RESIZE_EVENT, schedule)
     measure()
     return () => {
       resize?.disconnect()
+      window.removeEventListener(COMPOSER_DOCK_RESIZE_EVENT, schedule)
       unsubscribeGrid()
       unsubscribeChild()
       unsubscribeStore()
@@ -296,7 +308,7 @@ function TransientAlertSurface({ alerts, notice, onAction, onDismiss, fallbackId
     <div ref={surfaceRef} data-testid="transient-alert" data-state={alerts.every((alert) => alert.leaving) ? 'closed' : 'open'}
       aria-hidden={!placement?.fits || undefined}
       className="uam-transient-alert-stack fixed flex flex-col items-stretch"
-      style={{ zIndex: VIEWPORT_MENU_Z_INDEX + 1, right: placement?.right ?? ALERT_GAP_PX, bottom: ALERT_GAP_PX, width: placement?.width ?? 360, maxHeight: budget, visibility: placement?.fits ? 'visible' : 'hidden' }}>
+      style={{ zIndex: VIEWPORT_MENU_Z_INDEX - 1, right: placement?.right ?? ALERT_GAP_PX, bottom: placement?.bottom ?? ALERT_GAP_PX, width: placement?.width ?? 360, maxHeight: budget, visibility: placement?.fits ? 'visible' : 'hidden' }}>
       {overflowing && <Button className="self-end shrink-0" variant="secondary" size="sm" aria-expanded={expanded} onClick={() => setExpanded((open) => !open)}>
         {expanded ? 'Show fewer' : `Show ${hidden} more`}
       </Button>}

@@ -2307,7 +2307,12 @@ describe('ChatView', () => {
     expect(observe).toHaveBeenCalledWith(dock)
     expect(observe).toHaveBeenCalledWith(content)
     expect(observe).toHaveBeenCalledWith(transcript)
+    const dockResized = vi.fn()
+    window.addEventListener('uam-composer-dock-resize', dockResized)
     act(notifyResize)
+    act(notifyResize)
+    window.removeEventListener('uam-composer-dock-resize', dockResized)
+    expect(dockResized).toHaveBeenCalledTimes(1)
     expect(dock.parentElement?.style.getPropertyValue('--composer-dock-h')).toBe('150px')
     expect(transcript.scrollTop).toBe(1000)
 

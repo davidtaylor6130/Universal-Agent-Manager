@@ -69,6 +69,7 @@ import { mentionActionToken, replaceSlashAction, slashActionToken } from '../../
 import { compactCommandInstructions } from '../../utils/compactCommand'
 import { findSkillTokens, promptSkillEntries, retainedSkillFiles, sameSkillPath, skillCommandName, slashName } from '../../utils/skillTokens'
 import { acknowledgeChatComposerDraft, readChatComposerDraft, subscribeComposerDraftAcknowledgements, withoutAcknowledgedComposerDraft, writeChatComposerDraft } from '../../utils/composerDraftStorage'
+import { COMPOSER_DOCK_RESIZE_EVENT } from '../../utils/activeInputFocus'
 import { getTopmostModal } from '../../utils/modalFocus'
 
 // Confirmed pre-send refusals only; a replaced chat's in-flight outcome is unknown and keeps its own notice.
@@ -1424,6 +1425,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
       if (height !== lastHeight) {
         lastHeight = height
         dock?.parentElement?.style.setProperty('--composer-dock-h', `${height}px`)
+        window.dispatchEvent(new Event(COMPOSER_DOCK_RESIZE_EVENT))
       }
       const el = scrollRef.current
       if (el && isNearBottomRef.current && !searchNavigationRef.current) el.scrollTop = el.scrollHeight

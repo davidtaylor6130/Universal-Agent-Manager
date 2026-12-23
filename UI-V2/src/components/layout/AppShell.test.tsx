@@ -27,6 +27,8 @@ vi.mock('./MainPanel', () => ({
 import { AppShell, pushStackedAlert, updateNoticeText } from './AppShell'
 import { moveResourceToCollection } from '../sidebar/CollectionMenuItems'
 import { FILE_MANAGER_NAME } from '../../utils/shortcuts'
+import { COMPOSER_DOCK_RESIZE_EVENT } from '../../utils/activeInputFocus'
+import { VIEWPORT_MENU_Z_INDEX } from '../ui/ViewportMenu'
 import { APP_FAILURE_EVENT, reportAppFailure, reportAppNotice, resolveAppNotice } from '../../utils/appFailure'
 import { retainUnconfirmedFolderChoice, retainUnconfirmedFolderRestart } from '../settings/dataFolderSettings'
 import { setInputValue } from '../../test/composerInput'
@@ -2047,85 +2049,76 @@ describe('AppShell', () => {
       .toBe('Update available: Homelab SSH helper 5.0.0-alpha-13')
   })
 
-  // David explicitly superseded composer-clearance on 2026-10-21: bottom edge, allow covering Send.
-  // Prior R3 collision/R4 clearance receipts and the original test preimage remain immutable evidence.
-  it('stays at the GUI bottom edge as composers grow and permits covering Send while keeping the rail alignment', async () => {
+  it('sits above the message box so Send stays reachable, and follows it as it grows', async () => {
     vi.useFakeTimers()
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 })
     Object.defineProperty(window, 'innerHeight', { configurable: true, value: 800 })
     useAppStore.setState({ updateChecksEnabled: false })
-    const fixture = await mountShell()
-    const { host, alertSurface, layoutRects, notifyResize, cleanup } = fixture
-    const dock = document.createElement('div'); dock.className = 'uam-composer-dock'
-    const other = document.createElement('div'); other.className = 'uam-composer-dock'
-    const left = document.createElement('div'); left.className = 'uam-composer-dock'
-    host.querySelector('.uam-app')!.append(dock, other, left)
-    layoutRects.set(dock, new DOMRect(44, 612.85, 1192, 187.15))
-    layoutRects.set(other, new DOMRect(900, 500, 336, 300))
-    layoutRects.set(left, new DOMRect(44, 100, 400, 700))
+    const { host, alertSurface, layoutRects, settle, activeObserverCount, cleanup } = await mountShell()
+    const add = (className: string, rect: DOMRect) => {
+      const element = document.createElement('div'); element.className = className
+      host.querySelector('.uam-app')!.append(element); layoutRects.set(element, rect)
+      return element
+    }
+    const resized = () => { act(() => { window.dispatchEvent(new Event(COMPOSER_DOCK_RESIZE_EVENT)) }); settle(20) }
+    add('uam-chat-pane__header', new DOMRect(44, 44, 1192, 44))
+    const dock = add('uam-composer-dock', new DOMRect(44, 620, 1192, 180))
+    // A second chat beside it that the notice does not reach.
+    add('uam-composer-dock', new DOMRect(44, 100, 400, 700))
     try {
-      act(() => reportAppFailure('A private layout failure', 'Retained detail'))
+      act(() => reportAppFailure('A layout failure', 'Retained detail'))
       const surface = alertSurface()!
-      const send = new DOMRect(1068, 750, 32, 32) // Prior collision is now intentionally permitted.
-      const rect = surface.getBoundingClientRect()
       expect(surface.getAttribute('aria-hidden')).toBeNull()
-      expect(surface.style.bottom).toBe('16px')
-      expect(rect.bottom).toBe(784)
-      expect(rect.right).toBe(1220)
-      expect(rect.width).toBe(360)
-      expect(Math.min(rect.right, send.right) - Math.max(rect.left, send.left)).toBeGreaterThan(0)
-      expect(Math.min(rect.bottom, send.bottom) - Math.max(rect.top, send.top)).toBeGreaterThan(0)
-      expect(fixture.observed.has(dock)).toBe(false)
-      layoutRects.set(other, new DOMRect(900, 350, 336, 450))
-      layoutRects.set(dock, new DOMRect(44, 492.85, 1192, 307.15))
-      notifyResize()
-      expect(surface.getBoundingClientRect()).toEqual(rect)
-      // Horizontal placement still follows the real rail at a narrower viewport.
-      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 480 })
-      notifyResize()
-      expect(surface.getBoundingClientRect().right).toBe(420)
-      expect(surface.getBoundingClientRect().width).toBe(360)
+      expect(surface.getBoundingClientRect().bottom).toBe(612)
+      expect(surface.getBoundingClientRect().right).toBe(1220)
+      // The model picker and other menus open over a notice, never under it.
+      expect(Number(surface.style.zIndex)).toBeLessThan(VIEWPORT_MENU_Z_INDEX)
+      layoutRects.set(dock, new DOMRect(44, 480, 1192, 320)); resized()
+      expect(surface.getBoundingClientRect().bottom).toBe(472)
+      // A new chat keeps its message box in the middle, which leaves the bottom corner free.
+      layoutRects.set(dock, new DOMRect(44, 330, 1192, 180)); resized()
+      expect(surface.getBoundingClientRect().bottom).toBe(784)
+      // Nearly the whole pane is message box: the bell keeps the notice instead.
+      layoutRects.set(dock, new DOMRect(44, 150, 1192, 650)); resized()
+      expect(surface.getAttribute('aria-hidden')).toBe('true')
+      // No message box, as in Settings.
+      layoutRects.set(dock, new DOMRect(0, 0, 0, 0)); resized()
+      expect(surface.getAttribute('aria-hidden')).toBeNull()
       expect(surface.getBoundingClientRect().bottom).toBe(784)
     } finally {
       cleanup()
-      expect(fixture.activeObserverCount()).toBe(0)
+      expect(activeObserverCount()).toBe(0)
       vi.useRealTimers()
     }
   })
 
-  it('keeps bottom and horizontal position fixed throughout first-send form FLIP transitions', async () => {
+  it('stays clear of both message boxes when chats are stacked in rows', async () => {
     vi.useFakeTimers()
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 })
     Object.defineProperty(window, 'innerHeight', { configurable: true, value: 800 })
     useAppStore.setState({ updateChecksEnabled: false })
     const { host, alertSurface, layoutRects, notifyResize, cleanup } = await mountShell()
-    const dock = document.createElement('div'); dock.className = 'uam-composer-dock'
-    const form = document.createElement('form'); dock.append(form)
-    host.querySelector('.uam-app')!.append(dock)
-    layoutRects.set(dock, new DOMRect(44, 612.85, 1192, 187.15))
-    layoutRects.set(form, new DOMRect(172, 703, 936, 85))
-    const transition = (type: string) => {
-      const event = new Event(type, { bubbles: true })
-      Object.defineProperty(event, 'propertyName', { value: 'transform' })
-      act(() => form.dispatchEvent(event))
-    }
+    const rects: Array<[string, DOMRect]> = [
+      ['uam-chat-pane__header', new DOMRect(44, 44, 1192, 44)], ['uam-composer-dock', new DOMRect(44, 300, 1192, 120)],
+      ['uam-chat-pane__header', new DOMRect(44, 424, 1192, 44)], ['uam-composer-dock', new DOMRect(44, 680, 1192, 120)],
+    ]
+    const elements = rects.map(([className, rect]) => {
+      const element = document.createElement('div'); element.className = className
+      host.querySelector('.uam-app')!.append(element); layoutRects.set(element, rect)
+      return element
+    })
     try {
-      act(() => reportAppFailure('Notice during the first turn', 'Retained detail'))
+      act(() => reportAppFailure('A layout failure', 'Retained detail'))
       const surface = alertSurface()!
-      const initial = surface.getBoundingClientRect()
-      expect(initial.bottom).toBe(784)
-      expect(initial.right).toBe(1220)
-      for (const top of [250, 500, 703]) {
-        layoutRects.set(form, new DOMRect(172, top, 936, 85))
-        transition(top === 250 ? 'transitionrun' : top === 703 ? 'transitionend' : 'transitioncancel')
-        notifyResize()
-        expect(surface.style.bottom).toBe('16px')
-        expect(surface.getBoundingClientRect()).toEqual(initial)
-      }
+      expect(surface.getBoundingClientRect().bottom).toBe(672)
+      expect(Number.parseFloat(surface.style.maxHeight)).toBeLessThanOrEqual(672 - 476)
+      // No room in the lower chat: the upper chat's transcript is next.
+      layoutRects.set(elements[3], new DOMRect(44, 500, 1192, 300)); notifyResize()
+      expect(surface.getBoundingClientRect().bottom).toBe(292)
     } finally { cleanup(); vi.useRealTimers() }
   })
 
-  it('bounds bottom-edge long messages and uses the retained bell when the viewport cannot fit accessible actions', async () => {
+  it('bounds long messages and uses the retained bell when the viewport cannot fit accessible actions', async () => {
     vi.useFakeTimers()
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: 720 })
     Object.defineProperty(window, 'innerHeight', { configurable: true, value: 300 })
@@ -2145,11 +2138,10 @@ describe('AppShell', () => {
       const surface = alertSurface()!
       const text = surface.querySelector<HTMLElement>('[aria-label="Notification message"]')!
       expect(surface.getAttribute('aria-hidden')).toBeNull()
-      expect(surface.style.bottom).toBe('16px')
-      expect(surface.getBoundingClientRect().bottom).toBe(284)
+      expect(surface.getBoundingClientRect().bottom).toBe(172)
       expect(surface.getBoundingClientRect().top).toBeGreaterThanOrEqual(96)
-      // The stack (and so one long notice) is capped at 30% of the 300px window, less padding.
-      expect(Number.parseFloat(text.style.maxHeight)).toBe(54)
+      // The stack (and so one long notice) is capped by the 76px between header and message box, less padding.
+      expect(Number.parseFloat(text.style.maxHeight)).toBe(40)
       expect(text.style.overflowY).toBe('auto')
       expect(text.tabIndex).toBe(0)
       expect(text.textContent).toBe(message.trim())
@@ -2158,12 +2150,6 @@ describe('AppShell', () => {
       settle(9000)
       expect(document.activeElement).toBe(text)
       expect(alertSurface()).toBe(surface)
-      // Composer growth cannot hide or lift a bottom-edge notification.
-      layoutRects.set(dock, new DOMRect(44, 110, 632, 190))
-      notifyResize()
-      expect(surface.getAttribute('aria-hidden')).toBeNull()
-      expect(surface.getBoundingClientRect().bottom).toBe(284)
-      expect(document.activeElement).toBe(text)
       // An actually short viewport leaves insufficient room below the header for accessible actions.
       Object.defineProperty(window, 'innerHeight', { configurable: true, value: 120 })
       layoutRects.set(rail, new DOMRect(676, 44, 44, 76))
@@ -2193,7 +2179,7 @@ describe('AppShell', () => {
       layoutRects.set(bell(), new DOMRect(683, 222, 30, 30))
       notifyResize()
       expect(surface.getAttribute('aria-hidden')).toBeNull()
-      expect(surface.getBoundingClientRect().bottom).toBe(284)
+      expect(surface.getBoundingClientRect().bottom).toBe(172)
       expect(bell().hasAttribute('aria-describedby')).toBe(false)
       act(() => bell().click()); settle(200)
       expect(alertSurface()).toBeNull()
