@@ -212,13 +212,13 @@ const VoiceInputControls = forwardRef<SettingsDraftHandle>(function VoiceInputCo
           <Reveal open={unavailableVoiceReasons.length > 0}>{unavailableVoiceReasons.map((reason, index) => <p key={index} className="text-xs" style={{ color: 'var(--text-3)' }}>{reason}</p>)}</Reveal>
         </div>
       } />
-      <Reveal open={draft.mode === 'server'} className="grid gap-3 p-3">
+      <Reveal open={draft.mode === 'server'} className="grid gap-3 py-3">
         {([{ key: 'serverBaseUrl', label: 'Server URL' }, { key: 'serverEndpoint', label: 'Endpoint' }, { key: 'serverModel', label: 'Model' }, { key: 'apiKeyEnv', label: 'API key environment variable' }] as const).map((field) =>
           <SettingsField key={field.key} label={field.label} htmlFor={`voice-${field.key}`}>
             <input id={`voice-${field.key}`} aria-label={field.label} className="uam-field w-full" value={draft[field.key] ?? ''} disabled={saving} autoComplete="off" spellCheck={false} onChange={(event) => edit({ ...draft, [field.key]: event.currentTarget.value })} />
           </SettingsField>)}
       </Reveal>
-      <Reveal open={Boolean(validationError)} className="px-3"><Notice tone="error" dismissible={false} dismissLabel="Dismiss">{validationError}</Notice></Reveal>
+      <Reveal open={Boolean(validationError)}><Notice tone="error" dismissible={false} dismissLabel="Dismiss">{validationError}</Notice></Reveal>
     </SettingsSection>
     <Presence open={Boolean(exit)}>{exit && <UnsavedChangesDialog title="Unsaved voice settings" busy={saving} error={validationError} onStay={() => setExit(null)}
       onDiscard={() => { const next = exit; edit(saved); setExit(null); next() }} onSave={supported && !validationError ? () => void save(exit) : undefined} />}</Presence>
@@ -619,7 +619,7 @@ const BUILT_IN_THEME_SWATCHES: Record<BuiltInTheme, ThemeSwatch> = {
   dark: { background: '#0f1117', surface: '#12141b', accent: '#ff6a00', text: '#eef1f7' },
   light: { background: '#f7f8fa', surface: '#ffffff', accent: '#ff6a00', text: '#141820' },
   // Follows the OS: split preview of the light and dark palettes.
-  system: { background: 'linear-gradient(135deg, #f7f8fa 50%, #0f1117 50%)', surface: 'linear-gradient(135deg, #ffffff 50%, #12141b 50%)', accent: '#ff6a00', text: 'linear-gradient(135deg, #141820 50%, #eef1f7 50%)' },
+  system: { background: 'linear-gradient(135deg, #f7f8fa 50%, #0f1117 50%) border-box', surface: 'linear-gradient(135deg, #ffffff 50%, #12141b 50%)', accent: '#ff6a00', text: 'linear-gradient(135deg, #141820 50%, #eef1f7 50%)' },
   midnight: { background: '#0b1020', surface: '#11182b', accent: '#60a5fa', text: '#e6eefc' },
   paper: { background: '#f8f7f1', surface: '#fffef9', accent: '#0f766e', text: '#26302a' },
   dusk: { background: '#211c2d', surface: '#292239', accent: '#c4a7ff', text: '#f1eafd' },
@@ -2588,7 +2588,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
             </Reveal>
             <div className="grid gap-0">
               <SettingRow title="Or a file path" htmlFor="agent-import-path" control={
-                <div className="flex gap-2" style={{ width: 440, maxWidth: '100%' }}>
+                <div className="flex items-center gap-2" style={{ width: 440, maxWidth: '100%' }}>
                   <input
                     id="agent-import-path"
                     aria-label="Native agent Markdown file"
@@ -3190,7 +3190,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
               description={customExplorer ? 'A custom application opens folders.' : 'Your system file manager opens folders.'}
               control={<MenuSelect label="File explorer" disabled={editorSaving} value={customExplorer ? 'custom' : 'system'} options={[{ value: 'system', label: 'System default' }, { value: 'custom', label: 'Custom application' }]} onChange={(value) => { setCustomExplorer(value === 'custom'); if (value === 'system') void saveExplorer('') }} />}
             >
-              <Reveal open={customExplorer}><div className="flex gap-2">
+              <Reveal open={customExplorer}><div className="flex items-center gap-2">
                 <input aria-label="File explorer application path" value={explorerDraft} onChange={(event) => setExplorerDraft(event.target.value)} className="uam-field min-w-0 flex-1 font-mono" placeholder="/Applications/Path Finder.app" />
                 <Button size="sm" onClick={async () => { const response = await sendToCEF<{ selectedPath: string }>({ action: 'browseFolderDirectory', payload: { currentValue: explorerDraft, application: true } }); if (!response.ok) reportAppFailure('Application picker could not be opened.', failureDetail(response.error, 'Try again.')); else if (response.data?.selectedPath) setExplorerDraft(response.data.selectedPath) }}>Browse</Button>
                 <Button size="sm" variant="primary" disabled={!explorerDraft.trim() || explorerDraft.trim() === fileExplorerApplication || editorSaving} onClick={() => void saveExplorer(explorerDraft.trim())}>Save</Button>

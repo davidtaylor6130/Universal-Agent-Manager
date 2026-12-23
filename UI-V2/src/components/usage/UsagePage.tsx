@@ -158,7 +158,7 @@ function PriceEditor({ model, prices, onSave, onClose }: { model: UsageModel; pr
       <input type="number" min="0" step="any" className="uam-field w-full" value={fields[index]} onChange={event => setFields(previous => previous.map((value, i) => i === index ? event.target.value : value))} />
     </label>)}</div>
     <Reveal open={errorNote.mounted}><FieldError>{shownError.current}</FieldError></Reveal>
-    <div className="flex gap-2"><Button size="sm" variant="primary" type="submit">Save prices</Button><Button size="sm" type="button" onClick={onClose}>Cancel</Button><Reveal as="span" open={!!existing}><Button size="sm" type="button" onClick={() => save(true)}>Remove override</Button></Reveal></div>
+    <div className="flex justify-end gap-2"><Button size="sm" type="button" onClick={onClose}>Cancel</Button><Reveal as="span" open={!!existing}><Button size="sm" type="button" onClick={() => save(true)}>Remove override</Button></Reveal><Button size="sm" variant="primary" type="submit">Save prices</Button></div>
   </form>
 }
 
