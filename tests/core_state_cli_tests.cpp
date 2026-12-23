@@ -2324,7 +2324,15 @@ UAM_TEST(CliProviderOwnUpdaterConfirmationSurvivesStoppingSessions)
 	app.runtime_cli_versions_by_provider_id[claude].install_method = "npm";
 	app.runtime_cli_versions_by_provider_id["codex-cli"].install_method = "npm";
 	app.runtime_cli_install_tasks["codex-cli"].running = true;
+	app.runtime_cli_install_tasks["codex-cli"].state = std::make_shared<AsyncProcessTaskState>(); // Still running, however often it is polled.
+	// The session stops on its own thread, and the update waits until that has finished.
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
 	ProviderCliCompatibilityService().Poll(app);
+	while (!app.pending_cli_updates.empty() && std::chrono::steady_clock::now() < deadline)
+	{
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+		ProviderCliCompatibilityService().Poll(app);
+	}
 	UAM_ASSERT(app.pending_cli_updates.empty());
 	UAM_ASSERT_EQ(app.runtime_cli_versions_by_provider_id.at(claude).message, std::string("This CLI's installation changed, so no update was started; check it again."));
 	UAM_ASSERT(!app.runtime_cli_install_tasks.contains(claude));
