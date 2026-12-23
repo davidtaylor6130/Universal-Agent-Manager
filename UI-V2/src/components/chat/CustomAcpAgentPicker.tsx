@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useId, useState } from 'react'
 import { sendToCEF } from '../../ipc/cefBridge'
 import { useAppStore, type AcpBinding } from '../../store/useAppStore'
 import { reportAppFailure } from '../../utils/appFailure'
@@ -30,6 +30,7 @@ export const CustomAcpAgentPicker = /* @__PURE__ */ function CustomAcpAgentPicke
   const messages = useAppStore((state) => state.messages[state.activeSessionId ?? ''])
   const [agents, setAgents] = useState<CustomAcpAgentView[] | null>(null)
   const [sending, setSending] = useState(false)
+  const reasonId = useId()
 
   useEffect(() => {
     let active = true
@@ -65,17 +66,20 @@ export const CustomAcpAgentPicker = /* @__PURE__ */ function CustomAcpAgentPicke
   })
   if (chosen && !chosenAgent) options.push({ value: chosen, label: 'Removed agent', description: 'Start a new chat with another agent.', disabled: true })
   if (options.length === 0) return null
+  const lockedReason = !started ? '' : chosen && !chosenAgent ? 'This agent was removed. Start a new chat.' : 'Can’t change once the chat has started.'
 
-  return (
+  return <>
     <div className="uam-cmenu__setting">
       <span className="flex items-center gap-1"><CustomAcpIcon id={chosenAgent?.icon ?? 'bot'} />ACP agent</span>
       <MenuSelect
         label="Custom ACP agent"
+        describedBy={lockedReason ? reasonId : undefined}
         value={chosen}
         options={options}
         onChange={(value) => void choose(value)}
         disabled={disabled || started || sending}
       />
     </div>
-  )
+    {lockedReason && <p id={reasonId} className="px-2 pb-1 text-[11px]" style={{ color: 'var(--text-3)' }}>{lockedReason}</p>}
+  </>
 }

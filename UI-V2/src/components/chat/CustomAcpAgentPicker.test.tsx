@@ -23,6 +23,7 @@ const render = async (session: Partial<Session>, executionHostId = 'local') => {
   await flush()
 }
 const trigger = () => host.querySelector<HTMLButtonElement>('button[aria-haspopup], button')!
+const reason = () => document.getElementById(trigger().getAttribute('aria-describedby') ?? '')?.textContent
 
 beforeEach(() => {
   send.mockReset()
@@ -48,11 +49,13 @@ describe('Custom ACP agent picker', () => {
     await render({})
     expect(trigger().textContent).toContain('First')
     expect(trigger().disabled).toBe(false)
+    expect(reason()).toBeUndefined()
   })
 
-  it('is read-only once the chat has started', async () => {
+  it('is read-only once the chat has started and says why', async () => {
     await render({ customAcpAgentId: 'agent-2', messageCount: 2 })
     expect(trigger().disabled).toBe(true)
+    expect(reason()).toBe('Can’t change once the chat has started.')
   })
 
   it('keeps a started chat that recorded no agent on the migrated agent only', async () => {
@@ -88,5 +91,9 @@ describe('Custom ACP agent picker', () => {
   it('shows a removed agent instead of silently switching', async () => {
     await render({ customAcpAgentId: 'agent-gone' })
     expect(trigger().textContent).toContain('Removed agent')
+    act(() => root!.unmount())
+    await render({ customAcpAgentId: 'agent-gone', messageCount: 2 })
+    expect(trigger().textContent).toContain('Removed agent')
+    expect(reason()).toBe('This agent was removed. Start a new chat.')
   })
 })
