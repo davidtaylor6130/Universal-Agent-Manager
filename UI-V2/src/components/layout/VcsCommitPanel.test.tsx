@@ -475,8 +475,14 @@ describe('merge in progress', () => {
     await act(async () => button('Commit merge')!.click())
     const notice = host.querySelector('[role="status"]')?.textContent
     expect(notice).toContain('Merge committed as def5678.')
-    expect(notice).toContain('Run git submodule update before the next commit')
-    expect(host.textContent).toContain('libs/module')
+    expect(notice).toContain('This submodule does not match the merge:libs/moduleBefore the next commit, run:git submodule update')
+    expect(notice).toContain('If you moved it yourself, commit it first.')
+    expect([...host.querySelectorAll('[role="status"] code')].map((code) => code.textContent)).toEqual(['libs/module', 'git submodule update'])
+    const writeText = vi.fn(async () => undefined)
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
+    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Copy command"]')!.click())
+    vi.unstubAllGlobals()
+    expect(writeText).toHaveBeenCalledWith('git submodule update')
   })
 
   it('disables Merge while an update runs', async () => {

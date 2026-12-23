@@ -4,6 +4,7 @@ import { useAppStore, type VcsChangedFile, type VcsCommitStatus, type VcsType } 
 import type { SvnMirrorCommit, SvnMirrorState, VcsMergeSource, VcsOpenInAction, VcsResolveChoice, VcsUpdateResult } from '../../store/cpp/types'
 import { createRequestId } from '../../ipc/cefBridge'
 import { Button, ConfirmDialog, Dialog, IconButton, MenuItem, MenuSelect, Notice, Presence, RowButton, SectionHeader, Tab, Tabs, Tooltip, ViewportMenu, usePresence } from '../ui'
+import { CopyTextButton } from '../chat/StatusHelpers'
 import { RepositoryDiffDialog } from '../shared/RepositoryDiffDialog'
 import { MERGE_TRACKING_LABEL, MERGE_TRACKING_NAME, MERGE_TRACKING_PROPERTY, MERGE_TRACKING_STAT, MERGE_TRACKING_TOOLTIP, MergeTrackingMark, isSvnMergeTrackingRow } from '../shared/svnMergeTracking'
 import { RecordedChatEdits } from './RecordedChatEdits'
@@ -389,7 +390,7 @@ export function VcsCommitPanel() {
   const [notice, setNotice] = useState('')
   const [noticeTone, setNoticeTone] = useState<'success' | 'info' | 'warning' | 'error'>('error')
   // Extra lines under the notice, one each, such as externals an update could not reach.
-  const [noticeLines, setNoticeLines] = useState<string[]>([])
+  const [noticeLines, setNoticeLines] = useState<ReactNode[]>([])
   const [resolving, setResolving] = useState<{ chatId: string; path: string; kind: ConflictKind; accept: VcsResolveChoice; busy: boolean; error: string } | null>(null)
   const latestResolveRequestRef = useRef(0)
   const [updating, setUpdating] = useState(false)
@@ -809,8 +810,14 @@ export function VcsCommitPanel() {
     // Git leaves a submodule's folder on its old commit, and committing that row next would undo the merged update.
     const submodules = result.remainingFiles ?? []
     setNoticeTone(submodules.length > 0 ? 'warning' : 'success')
-    setNotice(`Merge committed${result.revision ? ` as ${result.revision}` : ''}. Nothing was pushed.${submodules.length > 0 ? ` ${submodules.length === 1 ? 'This submodule folder is' : 'These submodule folders are'} on a different commit than the merge recorded. Run git submodule update before the next commit, or, if you moved ${submodules.length === 1 ? 'it' : 'one'} yourself, stage it (git add) and commit it.` : ''}`)
-    setNoticeLines(submodules)
+    setNotice(`Merge committed${result.revision ? ` as ${result.revision}` : ''}. Nothing was pushed.`)
+    setNoticeLines(submodules.length === 0 ? [] : [
+      submodules.length === 1 ? 'This submodule does not match the merge:' : 'These submodules do not match the merge:',
+      ...submodules.map((folder) => <code>{folder}</code>),
+      'Before the next commit, run:',
+      <span className="flex items-center gap-1"><code className="rounded-md px-1" style={{ background: 'var(--surface-up)' }}>git submodule update</code><CopyTextButton size="sm" text="git submodule update" label="Copy command" title="Copy command" /></span>,
+      `If you moved ${submodules.length === 1 ? 'it' : 'one'} yourself, commit it first.`,
+    ])
     setHistoryEpoch((epoch) => epoch + 1)
     await refresh(selectedVcsType, true)
   }
@@ -951,7 +958,7 @@ export function VcsCommitPanel() {
                 : <TriangleAlert size={14} aria-hidden className="mt-0.5 shrink-0" style={{ color: `var(--${shownTone})` }} />}
               <span>
                 {notice || status.error || status.warning}
-                {notice && noticeLines.map((line) => <span key={line} className="block">{line}</span>)}
+                {notice && noticeLines.map((line, index) => <span key={index} className="block">{line}</span>)}
               </span>
             </div>
           )}
