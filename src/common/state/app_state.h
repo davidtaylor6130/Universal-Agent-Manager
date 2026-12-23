@@ -892,6 +892,8 @@ namespace uam
 		bool inactivity_timeout_pending = false;
 		stream_watch::StreamWatch stream_watch; // Runtime-only, reset per turn.
 		bool turn_checkpoint_eligible = false;
+		/// The isolated worktree's commit when this turn was sent; empty until its preflight finished.
+		std::string turn_start_head_sha;
 		bool turn_checkpoint_preflight_pending = false;
 		bool turn_checkpoint_commit_pending = false;
 		int next_request_id = 1;
@@ -1399,6 +1401,7 @@ namespace uam
 		bool changed = false;
 		std::string checkpoint_sha;
 		std::string parent_sha;
+		std::string head_sha; // The worktree's commit when the task finished.
 		std::string message;
 	};
 

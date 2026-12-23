@@ -99,6 +99,7 @@ namespace
 	constexpr std::string_view kMessageTimeToFirstTokenMsField = "time_to_first_token_ms";
 	constexpr std::string_view kMessageProcessingTimeMsField = "processing_time_ms";
 	constexpr std::string_view kMessageCheckpointShaField = "checkpoint_sha";
+	constexpr std::string_view kMessageWorkspaceHeadShaField = "workspace_head_sha";
 	constexpr std::string_view kMessageCheckpointParentShaField = "checkpoint_parent_sha";
 	constexpr std::string_view kMessageInterruptedField = "interrupted";
 	constexpr std::string_view kMessagePrioritySteerField = "priority_steer";
@@ -1063,6 +1064,7 @@ namespace
 			uam::json::SetBool(obj, kMessagePrioritySteerField, true);
 		}
 		SetNonEmptyString(obj, kMessageCheckpointShaField, msg.checkpoint_sha);
+		SetNonEmptyString(obj, kMessageWorkspaceHeadShaField, msg.workspace_head_sha);
 		SetNonEmptyString(obj, kMessageCheckpointParentShaField, msg.checkpoint_parent_sha);
 		SetNonEmptyString(obj, kMessageThoughtsField, msg.thoughts);
 		SetNonEmptyString(obj, kMessagePlanSummaryField, msg.plan_summary);
@@ -1210,6 +1212,7 @@ namespace
 		msg.acp_prompt_not_sent = JsonBoolOrDefault(obj.Find("acp_prompt_not_sent"), false);
 		msg.acp_prompt_discarded = JsonBoolOrDefault(obj.Find("acp_prompt_discarded"), false);
 		msg.checkpoint_sha = JsonStringOrEmpty(obj.Find(kMessageCheckpointShaField));
+		msg.workspace_head_sha = JsonStringOrEmpty(obj.Find(kMessageWorkspaceHeadShaField));
 		msg.checkpoint_parent_sha = JsonStringOrEmpty(obj.Find(kMessageCheckpointParentShaField));
 		msg.thoughts = JsonStringOrEmpty(obj.Find(kMessageThoughtsField));
 		msg.plan_summary = JsonStringOrEmpty(obj.Find(kMessagePlanSummaryField));
@@ -1450,7 +1453,7 @@ namespace
 
 	bool MessageTimingFieldsEquivalentForRecovery(const Message& lhs, const Message& rhs)
 	{
-		return lhs.time_to_first_token_ms == rhs.time_to_first_token_ms && lhs.processing_time_ms == rhs.processing_time_ms && lhs.interrupted == rhs.interrupted && lhs.stop_reason == rhs.stop_reason && lhs.priority_steer == rhs.priority_steer && lhs.continues_turn == rhs.continues_turn && lhs.checkpoint_sha == rhs.checkpoint_sha && lhs.checkpoint_parent_sha == rhs.checkpoint_parent_sha && lhs.acp_prompt_not_sent == rhs.acp_prompt_not_sent && lhs.acp_prompt_discarded == rhs.acp_prompt_discarded;
+		return lhs.time_to_first_token_ms == rhs.time_to_first_token_ms && lhs.processing_time_ms == rhs.processing_time_ms && lhs.interrupted == rhs.interrupted && lhs.stop_reason == rhs.stop_reason && lhs.priority_steer == rhs.priority_steer && lhs.continues_turn == rhs.continues_turn && lhs.checkpoint_sha == rhs.checkpoint_sha && lhs.checkpoint_parent_sha == rhs.checkpoint_parent_sha && lhs.workspace_head_sha == rhs.workspace_head_sha && lhs.acp_prompt_not_sent == rhs.acp_prompt_not_sent && lhs.acp_prompt_discarded == rhs.acp_prompt_discarded;
 	}
 
 	bool MessageNarrativeFieldsEquivalentForRecovery(const Message& lhs, const Message& rhs)

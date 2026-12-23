@@ -439,6 +439,69 @@ const parentViewportVisits = new Map<string, ParentViewportDetails & { top: numb
 
 const receiptRetryAvailable = (prompt: AcpQueuedPrompt) => prompt.retryAllowed === true || (prompt.retryAllowed !== false && Number.isSafeInteger(prompt.existingUserMessageIndex) && prompt.existingUserMessageIndex! >= 0)
 
+interface TurnRollback { messageIndex: number; diff: string; diffKeepingCommits: string; commits: string[]; commitCount: number; undoBlocked: string; undoCommits: boolean; reachesTurnStart: boolean }
+
+const ROLLBACK_FILES_SHOWN = 200
+
+/** The files a rollback changes, one row each, with the total below. */
+function TurnRollbackFiles({ diff }: { diff: string }) {
+  const files = [...diff.matchAll(/^(\d+|-)\t(\d+|-)\t(.+)$/gm)].map(([, added, removed, path]) =>
+    ({ path, binary: added === '-', additions: Number(added) || 0, deletions: Number(removed) || 0 }))
+  if (files.length === 0) return <p>No files change.</p>
+  const totals = changedLineTotals(files)
+  const counts = (additions: number, deletions: number) => <>
+    <span className="uam-rv-stat__add" style={{ color: 'var(--success)' }}>+{additions}</span>
+    <span className="uam-rv-stat__del" style={{ color: 'var(--error)' }}>-{deletions}</span>
+  </>
+  return <div className="text-xs">
+    <ul aria-label="Changed files" className="grid max-h-40 grid-cols-1 gap-1 overflow-y-auto">
+      {files.slice(0, ROLLBACK_FILES_SHOWN).map((file) => {
+        const cut = file.path.lastIndexOf('/')
+        return <li key={file.path} className="flex items-center justify-between gap-3" title={file.path}>
+          <span className="uam-rv-file__path">
+            <span className="uam-rv-file__name">{file.path.slice(cut + 1)}</span>
+            {cut > 0 && <>{' '}<span className="uam-rv-file__dir">{file.path.slice(0, cut)}</span></>}
+          </span>{' '}
+          <span className="uam-rv-stat shrink-0">{file.binary ? 'Binary' : counts(file.additions, file.deletions)}</span>
+        </li>
+      })}
+      {files.length > ROLLBACK_FILES_SHOWN && <li>and {files.length - ROLLBACK_FILES_SHOWN} more</li>}
+    </ul>
+    <div className="mt-1 flex items-center justify-between gap-3 pt-1" style={{ borderTop: '1px solid var(--border)', color: 'var(--text)' }}>
+      <span>{files.length} {files.length === 1 ? 'file' : 'files'} changed</span>{' '}
+      <span className="uam-rv-stat">{counts(totals.additions, totals.deletions)}</span>
+    </div>
+  </div>
+}
+
+/** What rolling a turn back changes, and the choice about commits the agent made during it. */
+function TurnRollbackDetails({ rollback, onUndoCommitsChange }: { rollback: TurnRollback; onUndoCommitsChange: (undoCommits: boolean) => void }) {
+  const reasonId = useId()
+  const { commits, commitCount, undoCommits, undoBlocked, diffKeepingCommits, reachesTurnStart } = rollback
+  const one = commitCount === 1
+  const keeping = commits.length > 0 && !undoCommits
+  const kept = one ? 'the commit is kept' : 'the commits are kept'
+  return <div className="grid grid-cols-1 gap-2">
+    {commits.length > 0 && <>
+      <p>{one ? 'The agent made a commit during this turn:' : `The agent made ${commitCount} commits during this turn:`}</p>
+      <ul className="max-h-24 overflow-y-auto font-mono text-xs">{commits.map((commit) => <li key={commit} className="truncate" title={commit}>{commit}</li>)}{commitCount > commits.length && <li>and {commitCount - commits.length} more</li>}</ul>
+      <label className="flex items-center gap-2" style={{ color: undoBlocked ? 'var(--text-3)' : 'var(--text)' }}>
+        <input type="checkbox" className="uam-rv-check" style={{ marginTop: 0 }} checked={undoCommits} disabled={Boolean(undoBlocked)} aria-describedby={undoBlocked ? reasonId : undefined} onChange={(event) => onUndoCommitsChange(event.currentTarget.checked)} />
+        {one ? 'Also undo that commit' : 'Also undo those commits'}
+      </label>
+      {undoBlocked && <p id={reasonId} className="text-xs">{undoBlocked} {one ? 'It stays' : 'They stay'} in this chat's branch.</p>}
+    </>}
+    <p>{keeping
+      ? diffKeepingCommits
+        ? `Only the changes this turn left uncommitted are undone; ${kept}.`
+        : `This turn left no other changes, so there is nothing to roll back while ${kept}.`
+      : reachesTurnStart
+        ? 'This returns the isolated workspace to before this turn.'
+        : 'This undoes the changes this turn left uncommitted. Commits made during it are kept.'}</p>
+    {(!keeping || diffKeepingCommits) && <TurnRollbackFiles diff={keeping ? diffKeepingCommits : rollback.diff} />}
+  </div>
+}
+
 /** Composer tab that enters and leaves with the shared subagent disclosure motion; reduced motion skips the exit wait. */
 function ComposerTab({ open, children }: { open: boolean; children: ReactElement<{ className?: string; 'data-state'?: string }> }) {
   const { mounted, closing } = usePresence(open)
@@ -529,7 +592,8 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const messageBranchGenerationRef = useRef(0)
   const [branchingMessageIndex, setBranchingMessageIndex] = useState<number | null>(null)
   const [messageBranchError, setMessageBranchError] = useState('')
-  const [rollbackConfirmation, setRollbackConfirmation] = useState<{ messageIndex: number; diff: string } | null>(null)
+  const [rollbackConfirmation, setRollbackConfirmation] = useState<TurnRollback | null>(null)
+  const [confirmDiscardWorktree, setConfirmDiscardWorktree] = useState(false)
   // Holds the chat the confirmation was opened for, so it never carries over to another chat.
   const [forceStopConfirmFor, setForceStopConfirmFor] = useState('')
   const [forceStopBusy, setForceStopBusy] = useState(false)
@@ -1236,6 +1300,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     setProviderHandoffTargetId('')
     setConfirmYolo(false)
     setRollbackConfirmation(null)
+    setConfirmDiscardWorktree(false)
   }, [session.id, sessionBirth])
 
   const renderedCountRef = useRef(renderedMessageCount)
@@ -2230,7 +2295,11 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
         ? { message: 'Workspace action finished with a warning.', detail: warning, tone: 'warning' }
         : { message: result.message || (action === 'port' ? 'Applied chat changes and returned to the source workspace.' : 'Workspace action complete.'), tone: 'success' })
     } else {
-      setWorkspaceFeedback({ message: 'Workspace action failed.', detail: failureDetail(result.status?.error || result.message), tone: 'error' })
+      const reason = failureDetail(result.status?.error || result.message)
+      // The alert shows only the message, and a refused Port back needs its reason to be put right.
+      setWorkspaceFeedback(action === 'port'
+        ? { message: `Port back did not finish. ${reason || 'Try again.'}`, tone: 'error' }
+        : { message: 'Workspace action failed.', detail: reason, tone: 'error' })
     }
   }
   const rollbackLatestTurn = async () => {
@@ -2246,15 +2315,21 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     setWorkspaceActionBusy(false)
     setRollbackConfirmation({
       messageIndex: latestAssistantMessageIndex + historyStartIndex,
-      diff: preview.diff || 'This checkpoint contains repository changes.',
+      diff: preview.diff,
+      diffKeepingCommits: preview.diffKeepingCommits ?? '',
+      commits: preview.commits ?? [],
+      commitCount: preview.commitCount ?? preview.commits?.length ?? 0,
+      undoBlocked: preview.undoCommitsBlocked ?? '',
+      undoCommits: !preview.undoCommitsBlocked && useAppStore.getState().gitRollbackUndoCommits,
+      reachesTurnStart: preview.reachesTurnStart ?? false,
     })
   }
   const confirmLatestTurnRollback = async () => {
     if (!rollbackConfirmation) return
-    const { messageIndex } = rollbackConfirmation
+    const { messageIndex, commits, undoCommits } = rollbackConfirmation
     setRollbackConfirmation(null)
     setWorkspaceActionBusy(true)
-    const result = await rollbackChatTurn(session.id, messageIndex)
+    const result = await rollbackChatTurn(session.id, messageIndex, commits.length > 0 && undoCommits)
     setWorkspaceActionBusy(false)
     if (!result) {
       setWorkspaceFeedback({ message: 'Rollback failed.', detail: 'Any later or uncommitted work was left untouched.', tone: 'error' })
@@ -4175,9 +4250,21 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
               tone="danger"
               busy={workspaceActionBusy}
               onCancel={() => setRollbackConfirmation(null)}
+              confirmDisabled={rollbackConfirmation !== null && rollbackConfirmation.commits.length > 0 && !rollbackConfirmation.undoCommits && !rollbackConfirmation.diffKeepingCommits}
               onConfirm={() => void confirmLatestTurnRollback()}
             >
-              This returns the isolated workspace to before the selected turn. {rollbackConfirmation?.diff}
+              {rollbackConfirmation && <TurnRollbackDetails rollback={rollbackConfirmation}
+                onUndoCommitsChange={(undoCommits) => setRollbackConfirmation({ ...rollbackConfirmation, undoCommits })} />}
+            </ConfirmDialog>
+            <ConfirmDialog
+              open={confirmDiscardWorktree}
+              title="Discard this chat's worktree?"
+              confirmLabel="Discard & return"
+              tone="danger"
+              onCancel={() => setConfirmDiscardWorktree(false)}
+              onConfirm={() => { setConfirmDiscardWorktree(false); void runWorkspaceAction('discard') }}
+            >
+              This deletes the worktree and its branch{session.workspaceBranchName ? <> <span className="font-mono">{session.workspaceBranchName}</span></> : null}, with every uncommitted file and every commit made only there. The chat then works in its original folder again. This cannot be undone.
             </ConfirmDialog>
             {!providerSupported && (
               <Notice key={`unsupported:${currentProviderId}`} tone="warning" title="Provider unavailable" dismissLabel="Dismiss unsupported provider warning">
@@ -4346,7 +4433,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                             <MenuItem icon={<ComposerIcon name="git-tree" size={14} />} label="Create worktree" disabled={workspaceActionsDisabled} onSelect={() => { setWorkspaceMenuOpen(false); void runWorkspaceAction('create') }} />
                           ) : (
                             <>
-                              <MenuItem label={'Discard & return'} disabled={workspaceActionsDisabled} onSelect={() => { setWorkspaceMenuOpen(false); void runWorkspaceAction('discard') }} />
+                              <MenuItem label={'Discard & return'} disabled={workspaceActionsDisabled} onSelect={() => { setWorkspaceMenuOpen(false); setConfirmDiscardWorktree(true) }} />
                               <MenuItem label={'Port back'} disabled={workspaceActionsDisabled} onSelect={() => { setWorkspaceMenuOpen(false); void runWorkspaceAction('port') }} />
                             </>
                           )}
