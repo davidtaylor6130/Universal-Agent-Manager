@@ -35,6 +35,9 @@ export function AgentPermissionFields({ draft, disabled, runHere, onChange }: {
   const preset = agentPermissionPreset(draft)
   const limited = cleanCommandList(allow).length + cleanCommandList(deny).length > 0
   const imported = draft.maxWorkspaceAccess === 'read'
+  // The hint says what the lists mean together: an empty allow list lets everything through only when nothing else decides.
+  const allowHint = cleanCommandList(deny).includes('**') ? 'Every command is denied below.'
+    : cleanCommandList(allow).length ? 'Only the commands listed here can run. One per line.' : 'One command per line. Leave empty to allow any command.'
   return <>
     <SettingsField label="Permissions">
       <MenuSelect label="Permissions" value={preset?.value ?? 'custom'} disabled={disabled}
@@ -53,15 +56,15 @@ export function AgentPermissionFields({ draft, disabled, runHere, onChange }: {
     </SettingsField>
     <Reveal open={limited}>
       {draft.workspaceAccess === 'read'
-        ? <Notice tone="warning" dismissible={false}>This agent cannot start: command limits need Read and write access. For an agent that never changes files, choose Read only.</Notice>
+        ? <Notice tone="warning" dismissible={false}>This agent cannot start: command limits need Read and write access. For an agent that never changes files, choose No file edits.</Notice>
         : runHere
           ? <Notice dismissible={false}>Starts only in a local Copilot CLI 1.0.112 chat, where every command asks you first. Other providers refuse it, because they can run commands without asking UAM. File edits still follow the chat’s permission level.</Notice>
-          : <Notice tone="warning" dismissible={false}>This agent cannot start with this setup. Command limits need Copilot CLI 1.0.112 on a Mac with Apple silicon and Central setup off. Read only without command limits works more widely.</Notice>}
+          : <Notice tone="warning" dismissible={false}>This agent cannot start with this setup. Command limits need Copilot CLI 1.0.112 on a Mac with Apple silicon and Central setup off. No file edits works more widely.</Notice>}
     </Reveal>
     <SettingsField label="Workspace access">
       <MenuSelect label="Workspace access" value={draft.workspaceAccess} disabled={disabled} options={[{ value: 'write', label: 'Read and write', disabled: imported, description: imported ? 'Imported from a read-only source.' : undefined }, { value: 'read', label: 'Read only' }]} onChange={(workspaceAccess) => onChange({ workspaceAccess })} />
     </SettingsField>
-    <CommandLimitField label="Allowed commands" hint="One command per line. Leave empty to allow any command." allow patterns={allow} disabled={disabled} onChange={(allowCommands) => onChange({ allowCommands })} />
+    <CommandLimitField label="Allowed commands" hint={allowHint} allow patterns={allow} disabled={disabled} onChange={(allowCommands) => onChange({ allowCommands })} />
     <CommandLimitField label="Denied commands" hint="Refused even when allowed above, and under YOLO." allow={false} patterns={deny} disabled={disabled} onChange={(denyCommands) => onChange({ denyCommands })} />
     <SettingsField label="Reads outside the workspace">
       <MenuSelect label="Reads outside the workspace" value={draft.outsideReads ?? ''} disabled={disabled} options={[

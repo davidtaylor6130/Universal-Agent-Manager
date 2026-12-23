@@ -317,7 +317,7 @@ export const CentralProviderSettings = forwardRef<CentralProviderSettingsHandle,
                 {delegateOnly && <Badge>Delegate-only</Badge>}
                 {permissions && <Badge>{permissions}</Badge>}
               </span>}
-              description={[delegateOnly ? undefined : usedAs?.label, agent.builtIn ? 'Built in · read only' : agent.description || 'No description yet'].filter(Boolean).join(' · ')}
+              description={[delegateOnly ? undefined : usedAs?.label, agent.builtIn ? 'Built in' : agent.description || 'No description yet'].filter(Boolean).join(' · ')}
               control={<>
                 <IconButton size="sm" icon={<Pencil size={14} />} label={readOnly ? `View ${name}` : `Edit ${name}`} disabled={busy} onClick={() => startEditing({ draft: { ...agent }, isNew: false })} />
                 {!readOnly && <IconButton size="sm" icon={<X size={14} />} label={`Delete agent ${name}`} disabled={busy} onClick={() => setPendingDelete(agent.id)} />}
@@ -333,11 +333,17 @@ export const CentralProviderSettings = forwardRef<CentralProviderSettingsHandle,
           const guided = guideStep !== undefined
           const lastStep = !guided || guideStep === GUIDE_STEPS.length - 1
           const goToStep = (step: number) => setEditing(current => current && { ...current, guideStep: step })
+          // Says why Next or Save is unavailable; a refused command list explains itself beside its field.
+          const missing = guideStep === 2 ? (draft.instructions.trim() ? '' : 'Enter instructions.')
+            : guideStep === 1 ? '' : nameError || (guided && !draft.description.trim() ? 'Enter a description.' : '')
           // A step opens the next one only when its own answers are ready.
-          const stepReady = guideStep === 0 ? !nameError && Boolean(draft.description.trim()) : guideStep === 1 ? !commandError : Boolean(draft.instructions.trim())
+          const stepReady = guideStep === 1 ? !commandError : !missing
           // Built-in and workspace agents open read-only: saving here would write an agent for all workspaces instead.
           const builtIn = draft.builtIn || draft.scope === 'workspace'
           const set = (change: Partial<Agent>) => setEditing(current => current && { ...current, draft: { ...current.draft, ...change } })
+          const instructions = <SettingsField label="Instructions">
+            <textarea aria-label="Instructions" className={field} rows={10} style={{ minHeight: 160, height: "auto", resize: "vertical", fontFamily: "var(--font-mono)", fontSize: "var(--fs-sm)" }} value={draft.instructions} disabled={busy || builtIn} onChange={event => set({ instructions: event.currentTarget.value })} />
+          </SettingsField>
           return <Dialog size="lg" zIndex={60} busy={busy} label={isNew ? 'New agent' : `${builtIn ? 'View' : 'Edit'} ${agentAccessibleName(draft)}`}
             title={isNew ? 'New agent' : builtIn ? draft.id : `Edit ${draft.id}`} closeLabel="Close agent editor" onClose={closeEditor}
             description={!builtIn || draft.scope === 'workspace' ? <>
@@ -356,7 +362,8 @@ export const CentralProviderSettings = forwardRef<CentralProviderSettingsHandle,
                 <Button size="sm" variant="secondary" onClick={() => startEditing(null)}>Discard</Button>
                 <SaveButton saving={saving === 'agent'} loading={busy} disabled={busy || agentBlocked} onClick={() => void saveAgent()}>Save agent</SaveButton>
               </Reveal>
-              <Reveal open={!builtIn && !agentExitPrompt} className="flex items-center justify-end gap-2">
+              <Reveal open={!builtIn && !agentExitPrompt} className="flex min-w-0 flex-1 items-center justify-end gap-2">
+                <p className="mr-auto text-sm" role="status">{missing}</p>
                 <Button size="sm" disabled={busy} onClick={closeEditor}>Cancel</Button>
                 {guided && guideStep > 0 && <Button size="sm" disabled={busy} onClick={() => goToStep(guideStep - 1)}>Back</Button>}
                 {lastStep
@@ -371,20 +378,19 @@ export const CentralProviderSettings = forwardRef<CentralProviderSettingsHandle,
                 <SettingsField label="Description">
                   <input className={field} aria-label="Agent description" value={draft.description} placeholder="Reviews diffs for bugs" disabled={busy || builtIn} onChange={event => set({ description: event.currentTarget.value })} />
                 </SettingsField>
+                {!guided && instructions}
                 <SettingsField label="Used as">
                   <MenuSelect label="Used as" value={draft.mode} disabled={busy || builtIn} options={USED_AS.map(option => ({ value: option.value, label: option.label, description: option.detail }))} onChange={mode => set({ mode })} />
                 </SettingsField>
               </>}
               {(!guided || guideStep === 1) && <AgentPermissionFields draft={draft} disabled={busy || builtIn} runHere={commandLimitsRunHere} onChange={set} />}
               {(!guided || guideStep === 2) && <>
+                {guided && instructions}
                 <SettingsField label="Skills for this agent">
                   <div className="grid gap-2">
                     <Reveal open={draft.skills.length > 0}><ChipList label="this agent" values={draft.skills} options={skillOptions} onChange={skills => set({ skills })} disabled={busy || builtIn} /></Reveal>
                     <ChipAdd label="skill" values={draft.skills} options={skillOptions} onChange={skills => set({ skills })} disabled={busy || builtIn} />
                   </div>
-                </SettingsField>
-                <SettingsField label="Instructions">
-                  <textarea aria-label="Instructions" className={field} rows={10} style={{ minHeight: 160, height: "auto", resize: "vertical", fontFamily: "var(--font-mono)", fontSize: "var(--fs-sm)" }} value={draft.instructions} disabled={busy || builtIn} onChange={event => set({ instructions: event.currentTarget.value })} />
                 </SettingsField>
                 {guided && <p className="uam-prov-sub">Save it, then choose it as the agent in a new chat.</p>}
               </>}

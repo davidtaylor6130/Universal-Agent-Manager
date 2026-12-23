@@ -1,4 +1,4 @@
-import { KeyboardEvent, ReactNode, useEffect, useId, useRef, useState } from 'react'
+import { KeyboardEvent, ReactNode, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { Check, ChevronDown } from 'lucide-react'
 import { ViewportMenu } from './ViewportMenu'
 import { Badge } from './Badge'
@@ -71,6 +71,16 @@ export function MenuSelect({
     reportedOpen.current = open
     onOpenChangeRef.current?.(open)
   }, [open])
+
+  // A list too tall for its cap ends after a whole option instead of cutting one in half.
+  useLayoutEffect(() => {
+    const list = listRef.current
+    if (!open || !list || list.scrollHeight <= list.clientHeight) return
+    const ends = optionRefs.current.slice(0, options.length).map((option) => option ? option.offsetTop + option.offsetHeight : 0)
+    const last = Math.max(0, ...ends.filter((end) => end <= list.clientHeight))
+    const maxHeight = last + list.offsetHeight - list.clientHeight
+    if (last > 0) setPlacement((current) => current.maxHeight === maxHeight ? current : { ...current, maxHeight })
+  }, [open, options, placement])
 
   useEffect(() => {
     if (!open) return

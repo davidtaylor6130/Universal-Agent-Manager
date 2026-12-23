@@ -98,7 +98,7 @@ export interface AgentPermissions {
 /** Ready-made agent permissions. A listed command still follows the chat's permission level; any other command is refused. */
 export const AGENT_PERMISSION_PRESETS = [
   { value: 'open', label: 'No limits of its own', description: 'Follows the chat’s permission level.', workspaceAccess: 'write', allowCommands: [], denyCommands: [] },
-  { value: 'read-only', label: 'Read only', description: 'Reads and searches. Never changes files.', workspaceAccess: 'read', allowCommands: [], denyCommands: [] },
+  { value: 'read-only', label: 'No file edits', description: 'Reads and searches. Never changes files.', workspaceAccess: 'read', allowCommands: [], denyCommands: [] },
   { value: 'git-read', label: 'Git read only', description: 'Runs only Git commands that read.', workspaceAccess: 'write', allowCommands: ['@git-read'], denyCommands: [] },
   { value: 'git-write', label: 'Git read and write', description: 'Runs only Git commands.', workspaceAccess: 'write', allowCommands: ['@git-read', '@git-write'], denyCommands: [] },
   { value: 'svn-read', label: 'SVN read only', description: 'Runs only SVN commands that read.', workspaceAccess: 'write', allowCommands: ['@svn-read'], denyCommands: [] },
