@@ -1,12 +1,13 @@
 #pragma once
 
 #include "remote/runner_startup.h"
-#include "common/utils/string_utils.h"
+
+#include <functional>
 
 namespace uam::remote
 {
 	/// <summary>Reads this helper's owned registration without changing login settings.</summary>
-	inline std::string ObserveLinuxRunnerStartup(IPlatformProcessService& service,
+	inline std::string ObserveLinuxRunnerStartup(const std::function<ProcessExecutionResult(const std::vector<std::string>&)>& systemctl,
 	    const std::filesystem::path& home, const std::filesystem::path& executable,
 	    const std::filesystem::path& socket, std::string& error)
 	{
@@ -24,23 +25,29 @@ namespace uam::remote
 		std::string contents;
 		if (present && (!std::filesystem::is_regular_file(file) || !io::TryReadTextFile(path, contents, expected.size()) || contents != expected))
 		{ error = "The runner startup entry does not match this helper."; return {}; }
-		const ProcessExecutionResult registration = service.ExecuteCommand(
-		    shell::JoinEscapedArgs({"systemctl", "--user", "is-enabled", name}), 15000);
+		const ProcessExecutionResult registration = systemctl({"is-enabled", name});
 		if (registration.timed_out || registration.canceled || registration.output_truncated || !registration.error.empty())
-		{ error = "Runner startup could not be confirmed in the systemd user session."; return {}; }
+		{ error = WithSystemctlReason("Runner startup could not be confirmed in the systemd user session.", registration); return {}; }
 		const std::string state = strings::Trim(registration.output);
 		if (state == "enabled" && registration.exit_code == 0 && present)
 		{
-			const ProcessExecutionResult fragment = service.ExecuteCommand(shell::JoinEscapedArgs(
-			    {"systemctl", "--user", "show", "--property=FragmentPath", "--value", name}), 15000);
+			const ProcessExecutionResult fragment = systemctl({"show", "--property=FragmentPath", "--value", name});
 			if (!fragment.timed_out && !fragment.canceled && !fragment.output_truncated && fragment.error.empty() && fragment.exit_code == 0 && strings::Trim(fragment.output) == paths::Utf8PathString(path)) return "enabled";
 			error = "The active runner startup entry does not match this helper.";
 			return {};
 		}
 		if ((state == "disabled" || state == "static" || state == "indirect" || state == "masked") && present && (registration.exit_code == 0 || registration.exit_code == 1)) return "disabled";
 		if (state == "not-found" && !present && (registration.exit_code == 0 || registration.exit_code == 1 || registration.exit_code == 4)) return "disabled";
-		error = "Runner startup could not be confirmed in the systemd user session.";
+		error = WithSystemctlReason("Runner startup could not be confirmed in the systemd user session.", registration);
 		return {};
+	}
+
+	inline std::string ObserveLinuxRunnerStartup(IPlatformProcessService& service,
+	    const std::filesystem::path& home, const std::filesystem::path& executable,
+	    const std::filesystem::path& socket, std::string& error)
+	{
+		return ObserveLinuxRunnerStartup([&service](const std::vector<std::string>& arguments) { return RunUserSystemctl(service, arguments); },
+		    home, executable, socket, error);
 	}
 
 #if defined(_WIN32)

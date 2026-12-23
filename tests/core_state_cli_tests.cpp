@@ -1580,6 +1580,44 @@ UAM_TEST(StateSerializerProjectsBundledHelperChecksumForSshHostsOnly)
 	}
 }
 
+UAM_TEST(StatePatchKeepsHostIconsAndBundledHelperChecksums)
+{
+	TempDir temp{"uam-host-patch"};
+	struct Restore
+	{
+		uam::remote::PackagedRunnerChecksums previous;
+		~Restore() { uam::remote::SetPackagedRunnerChecksumsForTesting(std::move(previous)); }
+	} restore{uam::remote::SetPackagedRunnerChecksumsForTesting({{"linux-x86_64", std::string(64, 'c')}})};
+	std::string bytes;
+	UAM_ASSERT(uam::base64::Decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==", bytes));
+	fs::create_directories(temp.root / "icons");
+	uam::AppState before;
+	before.data_root = temp.root;
+	ExecutionHost host;
+	host.id = "lab";
+	host.transport = "ssh";
+	host.ssh_alias = "uam-lab";
+	host.platform = "linux";
+	host.architecture = "x86_64";
+	host.custom_icon = {"png", "12345678-1234-1234-1234-123456789abc.png"};
+	UAM_ASSERT(uam::io::WriteBinaryFile(temp.root / "icons" / host.custom_icon.value, bytes));
+	before.settings.execution_hosts = {uam::execution_hosts::LocalHost(), host};
+	uam::AppState after;
+	after.data_root = temp.root;
+	after.settings = before.settings;
+	// Any settings change sends every host again, and the page replaces its copies with these.
+	after.settings.execution_hosts.back().label = "Renamed";
+
+	const nlohmann::json patch = nlohmann::json::parse(uam::StatePatchForTests(before, after))["data"];
+	const nlohmann::json& patched = patch["settings"]["executionHosts"].back();
+	UAM_ASSERT_EQ(patched.value("label", ""), "Renamed");
+	UAM_ASSERT_EQ(patched.value("bundledRunnerSha256", ""), std::string(64, 'c'));
+	UAM_ASSERT_EQ(patched["customIcon"].value("dataUrl", ""), "data:image/png;base64," + uam::base64::Encode(bytes));
+	UAM_ASSERT_EQ(patched, uam_test::SerializeStateInline(after)["settings"]["executionHosts"].back());
+	UAM_ASSERT(!patch["settings"]["executionHosts"].front().contains("bundledRunnerSha256"));
+	UAM_ASSERT(!nlohmann::json::parse(uam::StatePatchForTests(after, after))["data"].contains("settings"));
+}
+
 UAM_TEST(ConfiguredRemoteCliRowsExposeUnknownScopedPoliciesBeforeAnyProbe)
 {
 	uam::AppState app;

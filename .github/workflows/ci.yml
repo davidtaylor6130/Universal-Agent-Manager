@@ -196,6 +196,9 @@ jobs:
       - name: Verify runner survives closed bridges (Linux)
         if: runner.os == 'Linux'
         run: python3 scripts/test_remote_runner_closed_bridge.py --runner Builds/runner/uam-runner
+      - name: Verify runner start at login (Linux)
+        if: runner.os == 'Linux'
+        run: python3 scripts/test_remote_runner_startup.py --runner Builds/runner/uam-runner
       - name: Smoke runner version (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
