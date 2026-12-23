@@ -13065,7 +13065,10 @@ describe('ChatView committed unsent editing', () => {
     removeComposerDrafts(['chat-1', 'chat-2']); writeChatComposerDraft('chat-1', draft)
     writeChatComposerDraft('chat-2', { text: 'Second pane draft', attachments: [] })
     window.cefQuery = ({ request, onSuccess }) => {
-      const parsed = JSON.parse(request); requests.push(parsed)
+      const parsed = JSON.parse(request)
+      // The composer's account allowance is read on its own and is not an editor request.
+      if (parsed.action === 'getProviderAllowances') return
+      requests.push(parsed)
       if (parsed.action === 'getChatMessages') onSuccess(JSON.stringify(page))
       else if (parsed.action === 'manageQueuedAcpPrompt') reply = data => onSuccess(JSON.stringify(data))
       else throw new Error(`Unexpected editor request: ${parsed.action}`)

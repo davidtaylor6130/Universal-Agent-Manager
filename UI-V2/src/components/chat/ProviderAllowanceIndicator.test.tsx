@@ -2,6 +2,7 @@ import { act, type ComponentProps } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AcpRateLimits } from '../../store/cpp/types'
+import { useAppStore } from '../../store/useAppStore'
 import { ProviderAllowanceIndicator as Indicator } from './ProviderAllowanceIndicator'
 import { clearProviderAllowanceCache, type ProviderAllowance } from '../../services/providerAllowances'
 
@@ -192,13 +193,13 @@ describe('ProviderAllowanceIndicator', () => {
 describe('ProviderAllowanceIndicator on this computer', () => {
   const account = (row: Partial<ProviderAllowance> & { providerId: string }, refreshing = false) => ({ executionHostId: 'local', refreshing, providers: [{ scope: 'account', status: 'ready', error: '', limits: null, ...row }] })
   let answer: unknown
-  let reads: string[] = []
+  let reads: Array<{ turnFinishedProviderId?: string }> = []
   beforeAll(() => vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} }))
   afterAll(() => vi.unstubAllGlobals())
   beforeEach(() => {
     clearProviderAllowanceCache()
     reads = []
-    window.cefQuery = ({ request, onSuccess }) => { reads.push(JSON.parse(request).action); onSuccess(JSON.stringify(answer)) }
+    window.cefQuery = ({ request, onSuccess }) => { reads.push(JSON.parse(request).payload); onSuccess(JSON.stringify(answer)) }
   })
   afterEach(() => { delete window.cefQuery; vi.useRealTimers() })
   const local = async (props: Partial<Props>) => {
@@ -232,7 +233,7 @@ describe('ProviderAllowanceIndicator on this computer', () => {
     const view = await local({ providerId: 'codex-cli', sourceProviderId: 'codex-cli', rateLimits: limits })
     try {
       expect(accessibleName(view)).toBe('Account allowance: Unavailable')
-      expect(await tooltip(view)).toBe('Sign in again to read account allowances.')
+      expect(await tooltip(view)).toBe('Sign in again to read account allowances. Refresh allowances is in Usage, under Limits.')
     } finally { view.close() }
   })
 
@@ -275,8 +276,69 @@ describe('ProviderAllowanceIndicator on this computer', () => {
       expect(reads).toHaveLength(settled)
       await act(async () => view.root.render(<ProviderAllowanceIndicator {...props} processing={false} />))
       expect(reads).toHaveLength(settled + 1)
+      expect(reads[settled].turnFinishedProviderId).toBe('copilot-cli')
+      expect(reads[0].turnFinishedProviderId).toBeUndefined()
       await act(async () => view.host.querySelector('button')!.focus())
       expect(reads).toHaveLength(settled + 2)
+    } finally { view.close() }
+  })
+
+  it('stops saying Reading and gives the reason when following a read fails', async () => {
+    vi.useFakeTimers(); vi.setSystemTime(now)
+    answer = account({ providerId: 'copilot-cli', status: 'loading' }, true)
+    const view = await local({})
+    try {
+      window.cefQuery = ({ onFailure }) => onFailure(503, 'Account service temporarily unavailable')
+      await act(async () => vi.advanceTimersByTimeAsync(1000))
+      expect(accessibleName(view)).toBe('Account allowance: Unavailable')
+      expect(await tooltip(view)).toBe('Account service temporarily unavailable')
+    } finally { view.close() }
+  })
+
+  it('asks again when a provider is turned on or off', async () => {
+    answer = account({ providerId: 'copilot-cli', status: 'unavailable', error: 'Off.' })
+    const view = await local({})
+    const previous = useAppStore.getState().providerAvailability
+    try {
+      answer = account({ providerId: 'copilot-cli', limits })
+      await act(async () => useAppStore.setState({ providerAvailability: [{ providerId: 'copilot-cli', executionHostId: 'local', enabled: true }] }))
+      expect(accessibleName(view)).toBe('Account allowance: 20% remaining')
+    } finally { view.close(); useAppStore.setState({ providerAvailability: previous }) }
+  })
+
+  it('marks an untouched snapshot as cached at 5 minutes and reads once more only if a turn ended since', async () => {
+    vi.useFakeTimers(); vi.setSystemTime(now)
+    answer = account({ providerId: 'copilot-cli', limits: { ...limits, updatedAt: now } })
+    const view = await local({ nowMs: undefined })
+    const props = { providerId: 'copilot-cli', sourceProviderId: 'copilot-cli', running: true, executionHostId: 'local' }
+    try {
+      const idle = reads.length
+      await act(async () => vi.advanceTimersByTimeAsync(299_999))
+      expect(accessibleName(view)).toBe('Account allowance: 20% remaining')
+      await act(async () => vi.advanceTimersByTimeAsync(1))
+      expect(accessibleName(view)).toBe('Account allowance: Cached 20% remaining')
+      expect(reads).toHaveLength(idle)
+      answer = account({ providerId: 'copilot-cli', limits: { ...limits, updatedAt: Date.now() } })
+      await act(async () => view.root.render(<ProviderAllowanceIndicator {...props} processing />))
+      await act(async () => view.root.render(<ProviderAllowanceIndicator {...props} processing={false} />))
+      await act(async () => vi.advanceTimersByTimeAsync(1000))
+      await act(async () => view.root.render(<ProviderAllowanceIndicator {...props} processing />))
+      await act(async () => view.root.render(<ProviderAllowanceIndicator {...props} processing={false} />))
+      const ended = reads.length
+      await act(async () => vi.advanceTimersByTimeAsync(300_000))
+      expect(reads).toHaveLength(ended + 1)
+      await act(async () => vi.advanceTimersByTimeAsync(1_000_000))
+      expect(reads).toHaveLength(ended + 1)
+    } finally { view.close() }
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('shows a reached usage limit as nothing remaining, as Limits does', async () => {
+    answer = account({ providerId: 'codex-cli', limits: { ...limits, rateLimitReachedType: 'primary' } })
+    const view = await local({ providerId: 'codex-cli', sourceProviderId: 'codex-cli' })
+    try {
+      expect(accessibleName(view)).toBe('Account allowance: 0% remaining')
+      expect(await tooltip(view)).toContain('Usage limit reached')
     } finally { view.close() }
   })
 })

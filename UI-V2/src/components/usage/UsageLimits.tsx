@@ -8,7 +8,7 @@ import { preloadProviderAllowances, type ProviderAllowance } from '../../service
 import { Check, CircleAlert, Equal, Gauge, RefreshCw, Timer, TrendingUp } from 'lucide-react'
 import { Button, Card, Disclosure, Notice, ProgressFill, StatusDot, Tooltip, cx, Reveal } from '../ui'
 import type { AllowancePace } from './allowancePace'
-import { CACHED_AFTER_MS, snapshotStale, validUpdateTime, windowRows, type WindowRow } from './allowanceWindows'
+import { CACHED_AFTER_MS, reportedStop, snapshotStale, validUpdateTime, windowRows, type WindowRow } from './allowanceWindows'
 import { ProviderLogo } from '../shared/ProviderLogo'
 import { formatCreditBalance } from '../../utils/providerAllowanceFormatting'
 import './usage.css'
@@ -116,8 +116,6 @@ const neededRate = (row: WindowRow, now: number) => (100 - row.window!.usedPerce
 const MIN_LEFT_TO_USE_FIRST = 10
 /** A window whose provider reports its length. These nest: a 5-hour allowance is spent from the weekly one. Quotas with no length (model buckets, Copilot's chat and completions) stand alone. */
 const isTimeWindow = (row: WindowRow) => !!row.pace && !!row.window!.windowDurationMinutes
-/** The provider's own stop, which holds whatever its windows say. */
-const reportedStop = (limits: AcpRateLimits | null | undefined) => limits?.spendControlReached ? 'spend limit' : limits?.rateLimitReachedType ? 'usage limit' : null
 /** How long past the cached age a recommendation holds, to cover the 30-second poll and the read it starts. */
 const RE_READ_GRACE_MS = 60000
 /** Current enough to recommend from: read successfully, even if being read again, and within the grace period. A failed read stays out until one succeeds. */
