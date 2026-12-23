@@ -1,3 +1,6 @@
+import { useListedSessions } from '../../hooks/useListedSessions'
+import { listedSessions } from '../../utils/listedSessions'
+import { shallow } from 'zustand/shallow'
 import { SettingsLoading } from '../settings/SettingsPrimitives'
 import { StartupNativeImportChooser } from '../modals/StartupNativeImportChooser'
 import { LegacyChatImportPrompt } from '../modals/LegacyChatImportPrompt'
@@ -365,7 +368,14 @@ function matchingRemoteConnectionError(...errors: Array<string | undefined>): st
   return errors.find((error) => error && REMOTE_CONNECTION_ERROR.test(error)) ?? ''
 }
 
+let remoteIssues: { inputs: unknown[]; signature: string } = { inputs: [], signature: '' }
 function remoteConnectionIssueSignature(state: ReturnType<typeof useAppStore.getState>): string {
+  const inputs = [state.executionHosts, listedSessions(state.sessions), state.acpBindingBySessionId, state.cliBindingBySessionId]
+  if (!shallow(remoteIssues.inputs, inputs)) remoteIssues = { inputs, signature: readRemoteConnectionIssues(state) }
+  return remoteIssues.signature
+}
+
+function readRemoteConnectionIssues(state: ReturnType<typeof useAppStore.getState>): string {
   const hosts = new Map(state.executionHosts.map((host) => [host.id, host]))
   const signature: string[] = []
   for (const host of state.executionHosts) {
@@ -512,12 +522,12 @@ function NotificationsPanel({
   const missingFolders = useAppStore(useShallow((s) => s.folders.filter((folder) => folder.missing)))
   const shellActionNotification = useAppStore((s) => s.shellActionNotification)
   const statusLine = useAppStore((s) => s.statusLine)
-  const sessions = useAppStore((s) => s.sessions)
   const browseFolderDirectory = useAppStore((s) => s.browseFolderDirectory)
   const renameFolder = useAppStore((s) => s.renameFolder)
   const deleteFolder = useAppStore((s) => s.deleteFolder)
   const [busyAction, setBusyAction] = useState('')
   const [confirmingFolderId, setConfirmingFolderId] = useState('')
+  const confirmingChatCount = useListedSessions((sessions) => confirmingFolderId ? sessions.filter((session) => session.folderId === confirmingFolderId).length : 0, [confirmingFolderId])
   const headingRef = useRef<HTMLDivElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
   const rows = useRowLeave()
@@ -608,7 +618,6 @@ function NotificationsPanel({
     time: notificationTimes.get(notification.id) ?? now,
   })).sort((a, b) => b.time - a.time)
   const confirmingFolder = missingFolders.find((folder) => folder.id === confirmingFolderId)
-  const confirmingChatCount = confirmingFolder ? sessions.filter((session) => session.folderId === confirmingFolder.id).length : 0
   const confirmingChats = confirmingChatCount === 1 ? '1 chat' : `${confirmingChatCount} chats`
 
   const runAction = async (notificationId: string, action: NotificationAction) => {

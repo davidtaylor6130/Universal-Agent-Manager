@@ -1,6 +1,7 @@
 import { OrphanSubagentItem, SubagentSearchMatches, SubagentSessionItem } from './SubagentSessionItem'
 import { hasNativeSubagentLineage, subscribeSubagentNavigation, subagentNavigationRevision } from '../../utils/subagentNavigation'
 import { useSnoozeClock } from './useSnoozeClock'
+import { listedSessions } from '../../utils/listedSessions'
 import { CustomIcon, useCustomIconPicker } from '../shared/CustomIcon'
 import { reportAppFailure } from '../../utils/appFailure'
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, useMemo, useSyncExternalStore } from 'react'
@@ -37,6 +38,7 @@ import { runForEach, type BulkTarget } from '../../utils/runForEach'
 import type { ResourceCollection } from '../../types/resourceCollection'
 import { canNestCollection, collectionPath, collectionSubtreeIds } from '../../utils/collectionTree'
 import { fromViewportMenu } from '../../utils/modalFocus'
+import { changedKeys } from '../../utils/draftRecord'
 import { isAbsoluteRemoteWorkspace, isRemoteDirectoryBrowseAvailable, isSshHost } from '../../utils/remoteWorkspace'
 import { RemoteDirectoryBrowser } from './RemoteDirectoryBrowser'
 import { usePresence } from '../ui/Overlay'
@@ -160,37 +162,66 @@ function SidebarSectionHeader({ label, listId, expanded, onToggle, trailing, act
   return action ? <div className="group/section relative flex items-center">{toggle}<div className="absolute right-2 hidden group-hover/section:flex group-focus-within/section:flex">{action}</div></div> : toggle
 }
 
-const countAutomationStarts = (state: AppState) => state.sessions.filter((chat) => automationStartPending(chat, state.acpBindingBySessionId[chat.id]?.pendingDirectPrompts)).length
+const automationChats = new WeakMap<Session[], Session[]>()
+/** Chats an automation started, separated by newlines, while their first message is still being sent. */
+function startingAutomations(state: AppState, sessions: Session[]): string {
+  let chats = automationChats.get(sessions)
+  if (!chats) automationChats.set(sessions, chats = sessions.filter((chat) => chat.automationTokenName))
+  return chats.filter((chat) => automationStartPending(chat, state.acpBindingBySessionId[chat.id]?.pendingDirectPrompts)).map((chat) => chat.id).join('\n')
+}
+
+let runtimeStatuses: { cli: AppState['cliBindingBySessionId']; acp: AppState['acpBindingBySessionId']; byId: Map<string, CompactRuntimeStatus> } = { cli: {}, acp: {}, byId: new Map() }
+let displayedStatuses: { byId: Map<string, CompactRuntimeStatus> | null; starting: string; result: Map<string, CompactRuntimeStatus> } = { byId: null, starting: '', result: new Map() }
+/** The status of every chat that has one; the same map until a status changes, whatever else its bindings stream. */
+function runtimeStatusById(state: AppState, sessions: Session[]): Map<string, CompactRuntimeStatus> {
+  const [cli, acp] = [state.cliBindingBySessionId, state.acpBindingBySessionId]
+  if (runtimeStatuses.cli !== cli || runtimeStatuses.acp !== acp) {
+    const changedCli = changedKeys(runtimeStatuses.cli, cli)
+    const changedAcp = changedKeys(runtimeStatuses.acp, acp)
+    const previous = runtimeStatuses.byId
+    const known = changedCli && changedAcp
+    const byId = new Map(known ? previous : [])
+    for (const id of known ? [...changedCli, ...changedAcp] : [...Object.keys(acp), ...Object.keys(cli)]) {
+      const status = combinedRuntimeStatus(cli[id], acp[id])
+      if (status) byId.set(id, status)
+      else byId.delete(id)
+    }
+    const same = byId.size === previous.size && [...byId].every(([id, status]) => previous.get(id) === status)
+    runtimeStatuses = { cli, acp, byId: same ? previous : byId }
+  }
+  const starting = startingAutomations(state, sessions)
+  if (displayedStatuses.byId !== runtimeStatuses.byId || displayedStatuses.starting !== starting) {
+    let result = runtimeStatuses.byId
+    if (starting) {
+      result = new Map(result)
+      for (const id of starting.split('\n')) if ((result.get(id) ?? 'done') === 'done') result.set(id, 'processing')
+    }
+    displayedStatuses = { byId: runtimeStatuses.byId, starting, result }
+  }
+  return displayedStatuses.result
+}
 
 export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessionOpen }: FolderTreeProps) {
   const navigationRevision = useSyncExternalStore(subscribeSubagentNavigation, subagentNavigationRevision)
   const folders = useAppStore(useShallow((s) => s.folders))
-  const sessions = useAppStore(useShallow((s) => s.sessions))
+  const sessions = useAppStore((s) => listedSessions(s.sessions))
   const executionHosts = useAppStore(useShallow((s) => s.executionHosts))
   const resourceCollections = useAppStore(useShallow((s) => s.resourceCollections))
   // Attempts live outside the app store, so their changes need their own re-render; the selector then reads them.
-  useSyncExternalStore(subscribeOutgoingAttempts, () => countAutomationStarts(useAppStore.getState()))
-  const runtimeStatuses = useAppStore(useShallow((s) => sessions.map((chat) => {
-    const status = combinedRuntimeStatus(s.cliBindingBySessionId[chat.id], s.acpBindingBySessionId[chat.id])
-    return (!status || status === 'done') && automationStartPending(chat, s.acpBindingBySessionId[chat.id]?.pendingDirectPrompts) ? 'processing' : status
-  })))
-  const runtimeStatusBySessionId = useMemo(
-    () => new Map(sessions.map((session, index) => [session.id, runtimeStatuses[index]])),
-    [runtimeStatuses, sessions],
-  )
+  useSyncExternalStore(subscribeOutgoingAttempts, () => startingAutomations(useAppStore.getState(), sessions))
+  const runtimeStatusBySessionId = useAppStore((s) => runtimeStatusById(s, sessions))
   const snoozeNowMs = useSnoozeClock(sessions)
   const prWatches = useAppStore((s) => s.prWatches)
   const watchingSessionIds = useMemo(() => new Set(prWatches.filter((watch) => watch.watching).map((watch) => watch.chatId)), [prWatches])
   const runtimeBindings = useMemo<ChatSearchFilterContext>(() => {
     const acpBindingBySessionId: NonNullable<ChatSearchFilterContext['acpBindingBySessionId']> = {}
-    sessions.forEach((session, index) => {
-      const status = runtimeStatuses[index]
-      if (status === 'processing') acpBindingBySessionId[session.id] = { processing: true }
-      else if (status === 'done') acpBindingBySessionId[session.id] = { readySinceLastSelect: true }
-      else if (status) acpBindingBySessionId[session.id] = { attentionKind: status.slice('attention:'.length) as AcpAttentionKind }
-    })
+    for (const [sessionId, status] of runtimeStatusBySessionId) {
+      if (status === 'processing') acpBindingBySessionId[sessionId] = { processing: true }
+      else if (status === 'done') acpBindingBySessionId[sessionId] = { readySinceLastSelect: true }
+      else if (status) acpBindingBySessionId[sessionId] = { attentionKind: status.slice('attention:'.length) as AcpAttentionKind }
+    }
     return { acpBindingBySessionId, nowMs: snoozeNowMs, watchingSessionIds }
-  }, [runtimeStatuses, sessions, snoozeNowMs, watchingSessionIds])
+  }, [runtimeStatusBySessionId, snoozeNowMs, watchingSessionIds])
   const toggleFolder        = useAppStore((s) => s.toggleFolder)
   const addFolder           = useAppStore((s) => s.addFolder)
   const renameFolder        = useAppStore((s) => s.renameFolder)

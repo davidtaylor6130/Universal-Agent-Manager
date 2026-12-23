@@ -1,3 +1,5 @@
+import { sessionById } from '../../utils/sessionIndex'
+import { useListedSessions } from '../../hooks/useListedSessions'
 import { AutomationStartQuestion } from '../chat/AutomationStartQuestion'
 import { LinkedPullRequests, WatchPullRequestDialog } from '../chat/LinkedPullRequests'
 import type { AcpPromptPresentationObserver } from '../../store/storeTypes'
@@ -603,7 +605,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const chatHistoryError = storedHistoryError || (historyPageMissing && (session.messageCount ?? 0) > 0 && !historyReadPending && searchNavigation?.phase !== 'loading'
     ? 'Saved chat history has not loaded. Retry to refresh it.' : '')
   const outgoingScopeKey = outgoingScope(session.id, session.createdAt)
-  const currentOutgoingBirth = useAppStore((state) => state.sessions.find((chat) => chat.id === session.id)?.createdAt.getTime())
+  const currentOutgoingBirth = useAppStore((state) => sessionById(state.sessions, session.id)?.createdAt.getTime())
   const readScopedAttempts = useCallback(() => readOutgoingAttempts(currentOutgoingBirth === session.createdAt.getTime() ? outgoingScopeKey : ''),
     [outgoingScopeKey, currentOutgoingBirth, session.createdAt])
   const outgoingAttempts = useSyncExternalStore(subscribeOutgoingAttempts, readScopedAttempts, readScopedAttempts)
@@ -1055,9 +1057,9 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const branchFromMessage = useAppStore((s) => s.branchFromMessage)
   const setActiveSession = useAppStore((s) => s.setActiveSession)
   const branchRootChatId = session.branchRootChatId || session.parentChatId || session.id
-  const branchSessions = useAppStore(useShallow((s) => s.sessions
+  const branchSessions = useListedSessions((sessions) => sessions
     .filter((candidate) => (candidate.branchRootChatId || candidate.parentChatId || candidate.id) === branchRootChatId)
-    .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())))
+    .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime()), [branchRootChatId])
   const retryFailedMessage = useAppStore((s) => s.retryFailedMessage)
   const setMemorySettings = useAppStore((s) => s.setMemorySettings)
   const cancelAcpTurn = useAppStore((s) => s.cancelAcpTurn)
@@ -1091,8 +1093,8 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   useEffect(() => { setRemoteMoveFolderId(''); setRemoteBrowseKey('') }, [remoteContextKey])
   const setSessionMemoryLevel = useAppStore((s) => s.setSessionMemoryLevel)
   const setSessionSmallModelMode = useAppStore((s) => s.setSessionSmallModelMode)
-  const configuredApprovalMode = useAppStore((s) => s.sessions.find((candidate) => candidate.id === session.id)?.approvalMode)
-  const configuredUamAgentId = useAppStore((s) => s.sessions.find((candidate) => candidate.id === session.id)?.uamAgentId)
+  const configuredApprovalMode = useAppStore((s) => sessionById(s.sessions, session.id)?.approvalMode)
+  const configuredUamAgentId = useAppStore((s) => sessionById(s.sessions, session.id)?.uamAgentId)
 
   useEffect(() => {
     void refreshUamAgents(session.id)
@@ -2087,7 +2089,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const [sideBusy, setSideBusy] = useState(false)
   // A main chat keeps at most one live side chat; reopening it is a local switch,
   // so it never re-copies the parent context through the backend.
-  const liveSideChatId = useAppStore((s) => session.temporaryParentChatId ? undefined : s.sessions.find((candidate) => candidate.temporaryParentChatId === session.id && !candidate.sideCleanupRequested)?.id)
+  const liveSideChatId = useListedSessions((sessions) => session.temporaryParentChatId ? undefined : sessions.find((candidate) => candidate.temporaryParentChatId === session.id && !candidate.sideCleanupRequested)?.id, [session.id, session.temporaryParentChatId])
   const showChatInPane = (id: string) => {
     if (useAppStore.getState().activeSessionId !== session.id) return
     assignChatToPane(id, readChatGridLayout().activeLeafId)
@@ -2109,7 +2111,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   }
   useSyncExternalStore(subscribeSubagentNavigation, subagentNavigationRevision)
   const subagentParent = useAppStore(state => subagentParentFor(session, state.sessions))
-  const startedBy = useAppStore(state => session.createdByChatId ? state.sessions.find(candidate => candidate.id === session.createdByChatId) : undefined)
+  const startedBy = useAppStore(state => session.createdByChatId ? sessionById(state.sessions, session.createdByChatId) : undefined)
   const showSideChatControls = Boolean(session.temporaryParentChatId || liveSideChatId)
   // Keeps the tab row mounted while the Editing tab plays its exit.
   const editTabMounted = usePresence(editingMessageIndex !== null).mounted

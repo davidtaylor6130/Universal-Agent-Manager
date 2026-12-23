@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Plus } from 'lucide-react'
 import { FolderTree } from '../sidebar/FolderTree'
+import { listedSessions } from '../../utils/listedSessions'
 import { ChatSearchBar } from '../sidebar/ChatSearchBar'
 import { Button, Notice, RowButton } from '../ui'
 import { useAppStore } from '../../store/useAppStore'
@@ -25,7 +26,7 @@ export function Sidebar() {
   const [filters, setFilters] = useState<ChatSearchFilters>({ providerIds: [], statusIds: [] })
   const latestDeepSearchRequestRef = useRef('')
   const setNewChatModalOpen = useAppStore((s) => s.setNewChatModalOpen)
-  const sessions = useAppStore((s) => s.sessions)
+  const sessions = useAppStore((s) => listedSessions(s.sessions))
   const bootstrapPending = useAppStore((s) => s.bootstrapPending)
   const providers = useAppStore((s) => s.providers)
   const providerAvailability = useAppStore((s) => s.providerAvailability)
