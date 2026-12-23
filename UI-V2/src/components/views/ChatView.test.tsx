@@ -1707,6 +1707,9 @@ describe('ChatView', () => {
     act(() => textarea.dispatchEvent(new Event('input', { bubbles: true })))
 
     await act(async () => { await useAppStore.getState().deleteSession('chat-1') })
+    // Also not by the save that was still waiting for a pause in typing.
+    await act(async () => { await new Promise((resolve) => window.setTimeout(resolve, 300)) })
+    expect(readChatComposerDraft('chat-1')).toEqual({ text: '', attachments: [] })
     act(() => root.unmount())
 
     expect(readChatComposerDraft('chat-1')).toEqual({ text: '', attachments: [] })

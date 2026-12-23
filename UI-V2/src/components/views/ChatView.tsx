@@ -573,10 +573,14 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
       .map(({ status: _status, error: _error, ...attachment }) => attachment),
   }
   const draftPersistTimerRef = useRef<number | undefined>(undefined)
+  // A chat can be deleted while its save still waits; its draft must stay deleted with it.
+  const saveComposerDraft = useCallback(() => {
+    if (useAppStore.getState().sessions.some((candidate) => candidate.id === session.id)) writeChatComposerDraft(session.id, composerDraftRef.current)
+  }, [session.id])
   useEffect(() => {
     const schedule = () => {
       window.clearTimeout(draftPersistTimerRef.current)
-      draftPersistTimerRef.current = window.setTimeout(() => writeChatComposerDraft(session.id, composerDraftRef.current), 250)
+      draftPersistTimerRef.current = window.setTimeout(saveComposerDraft, 250)
     }
     schedule()
     let text = draftStore.get().text
@@ -590,19 +594,14 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
       unsubscribe()
       window.clearTimeout(draftPersistTimerRef.current)
     }
-  }, [composerAttachments, draftStore, session.id])
+  }, [composerAttachments, draftStore, saveComposerDraft])
   useEffect(() => {
-	const flush = () => {
-	  if (useAppStore.getState().sessions.some((candidate) => candidate.id === session.id)) {
-		writeChatComposerDraft(session.id, composerDraftRef.current)
-	  }
-	}
-    window.addEventListener('pagehide', flush)
+    window.addEventListener('pagehide', saveComposerDraft)
     return () => {
-      window.removeEventListener('pagehide', flush)
-      flush()
+      window.removeEventListener('pagehide', saveComposerDraft)
+      saveComposerDraft()
     }
-  }, [session.id])
+  }, [saveComposerDraft])
   const slashGroupButtonRefs = useRef<Record<string, HTMLSpanElement | null>>({})
   const shownMessages = useRef<Message[]>([])
   const messages = useAppStore((s) => {
