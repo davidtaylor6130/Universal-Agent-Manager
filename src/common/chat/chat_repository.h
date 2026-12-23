@@ -249,6 +249,12 @@ class ChatRepository
 	/// <summary>Serializes and syncs temporary files on a worker without changing saved chat files.</summary>
 	/// With captured rows the chat may carry only the messages from their first_row on; the rest comes from the saved file.
 	static std::shared_ptr<PreparedChatSave> PrepareChatSave(const std::filesystem::path& data_root, const ChatSession& chat, std::string_view expected_storage_revision = {}, ChatSaveFailure* failure = nullptr, const uam::ReusedTranscriptRows* captured_rows = nullptr);
+	/// <summary>The newest messages of a staged chat file, for a summary that shows them before the transcript is read.</summary>
+	/// Stops at the first message that keep refuses, so a caller's budget bounds the work; ChatMessagePage::chat carries only the ID and messages.
+	static std::optional<ChatMessagePage> ReadPreparedMessageTail(const PreparedChatSave& prepared, std::string_view chat_id, std::size_t limit,
+	    const std::function<bool(const Message&)>& keep);
+	/// Whether saves of this chat reuse rows of its saved file; a smaller transcript is simply written again.
+	static bool KeepsSavedTranscriptRows(const ChatSession& chat);
 	/// <summary>The rows this process knows the saved chat to hold, or nothing when it is small, was not read or saved here, or has changed since.</summary>
 	static std::shared_ptr<const uam::SavedTranscript> CurrentSavedTranscriptRows(const std::filesystem::path& data_root, std::string_view chat_id);
 	using ImportMessageProducer = std::function<bool(const std::function<bool(const Message&)>&, ChatSession&)>;

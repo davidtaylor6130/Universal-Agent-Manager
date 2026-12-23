@@ -16,44 +16,60 @@
 
 namespace uam
 {
+	namespace
+	{
+		/// Newest messages fit until their text together passes a page's budget.
+		bool TakeTailMessage(const Message& message, std::size_t& text_bytes)
+		{
+			constexpr std::size_t text_budget = 256 * 1024;
+			if (message.content.size() > text_budget || message.thoughts.size() > text_budget - message.content.size()) return false;
+			std::size_t message_bytes = message.content.size() + message.thoughts.size();
+			for (const MessageBlock& block : message.blocks)
+			{
+				if (block.text.size() > text_budget - message_bytes) return false;
+				message_bytes += block.text.size();
+			}
+			if (message_bytes > text_budget - text_bytes) return false;
+			text_bytes += message_bytes;
+			return true;
+		}
+	}
+
 	bool MessageTailCache::Attach(const std::filesystem::path&, const ChatSession& chat, const std::shared_ptr<PreparedChatSave>& prepared)
 	try
 	{
 		if (!prepared || !chat.messages_loaded || prepared->primary_revision.empty()) return false;
-		constexpr std::size_t text_budget = 256 * 1024;
-		std::size_t text_bytes = 0;
-		std::size_t count = 0;
-		for (std::size_t index = chat.messages.size(); index > 0 && count < 50; --index)
-		{
-			const Message& message = chat.messages[index - 1];
-			if (message.content.size() > text_budget || message.thoughts.size() > text_budget - message.content.size()) break;
-			std::size_t message_bytes = message.content.size() + message.thoughts.size();
-			for (const MessageBlock& block : message.blocks)
-			{
-				if (block.text.size() > text_budget - message_bytes)
-				{
-					message_bytes = text_budget + 1;
-					break;
-				}
-				message_bytes += block.text.size();
-			}
-			if (message_bytes > text_budget - text_bytes) break;
-			text_bytes += message_bytes;
-			++count;
-		}
-		if (count == 0 && !chat.messages.empty()) return false;
 		std::string text;
 		if (!io::TryReadTextFile(prepared->summary_temp, text, 4 * 1024 * 1024)) return false;
 		nlohmann::json summary = nlohmann::json::parse(text, nullptr, false);
 		if (!summary.is_object() || summary.value("id", "") != chat.id) return false;
+		constexpr std::size_t message_limit = 50;
+		std::size_t text_bytes = 0;
+		std::size_t count = 0;
+		// A staged save already holds its newest messages, totals and digest; the snapshot may carry only the changed ones.
+		std::optional<ChatMessagePage> staged;
+		if (!prepared->index_temp.empty())
+		{
+			staged = ChatRepository::ReadPreparedMessageTail(*prepared, chat.id, message_limit, [&](const Message& message) { return TakeTailMessage(message, text_bytes); });
+			if (!staged) return false;
+			count = staged->chat.messages.size();
+		}
+		else
+			while (count < std::min(message_limit, chat.messages.size()) && TakeTailMessage(chat.messages[chat.messages.size() - count - 1], text_bytes)) ++count;
+		if (count == 0 && (staged ? staged->total_count : chat.messages.size()) != 0) return false;
 		for (;;)
 		{
 			summary["frontendMessageTail"] = {{"version", 2}, {"sourceRevision", prepared->primary_revision},
-			    {"page", StateSerializer::SerializeMessagePage(chat, count, std::nullopt, true)}};
+			    {"page", staged ? StateSerializer::SerializeDetachedMessagePage(*staged, true) : StateSerializer::SerializeMessagePage(chat, count, std::nullopt, true)}};
 			text = summary.dump();
 			if (text.size() <= 512 * 1024) break;
 			if (count <= 1) return false;
 			// Keep complete messages; metadata can exceed the text-only budget too.
+			if (staged)
+			{
+				staged->chat.messages.erase(staged->chat.messages.cbegin(), staged->chat.messages.cend() - static_cast<std::ptrdiff_t>(count / 2));
+				staged->start_index = staged->total_count - count / 2;
+			}
 			count /= 2;
 		}
 		const std::filesystem::path replacement = io::MakeTempWritePath(prepared->summary_path);

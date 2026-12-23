@@ -582,6 +582,59 @@ UAM_TEST(ToolCallUpdateDoesNotWriteTranscriptOnCallingThread)
 	UAM_ASSERT_EQ(fixture.SavedTail(), fixture.Chat().messages.back().content);
 }
 
+UAM_TEST(BackgroundSaveOfALargeChatWritesOnlyWhatStreamed)
+{
+	SaveStallFixture fixture(2000, 6 * 1024);
+	const auto work_of = [&](const std::function<void()>& change)
+	{
+		const std::uint64_t serialized = ChatRepository::TranscriptBytesSerializedForTests();
+		const std::uint64_t read = ChatRepository::TranscriptBytesReadForTests();
+		change();
+		fixture.Drain();
+		return std::pair{ChatRepository::TranscriptBytesSerializedForTests() - serialized, ChatRepository::TranscriptBytesReadForTests() - read};
+	};
+	const auto check_saved = [&]
+	{
+		const std::optional<ChatSession> saved = ChatRepository::LoadLocalChat(fixture.app.data_root, "stall-chat", true, nullptr, false);
+		UAM_ASSERT(saved && saved->messages == fixture.Chat().messages);
+	};
+	for (int burst = 0; burst < 3; ++burst)
+	{
+		const auto [serialized, read] = work_of([&] { fixture.Stream(" streamed"); });
+		UAM_ASSERT(serialized > 0 && serialized < 32 * 1024);
+		UAM_ASSERT_EQ(read, std::uint64_t{0});
+		check_saved();
+	}
+
+	// A file this process has not read yet is read on the worker for its first save, and then never again.
+	const fs::path other = fixture.temporary.root / "other";
+	fs::create_directories(other);
+	fs::copy(fixture.app.data_root / "chats", other / "chats", fs::copy_options::recursive);
+	const std::uint64_t bytes = fs::file_size(AppPaths::UamChatFilePath(other, "stall-chat"));
+	fixture.app.data_root = other;
+	for (int burst = 0; burst < 2; ++burst)
+	{
+		const auto [serialized, read] = work_of([&] { fixture.Stream(" elsewhere"); });
+		UAM_ASSERT(serialized > 0 && serialized < 32 * 1024);
+		UAM_ASSERT(burst == 0 ? read >= bytes : read == 0);
+	}
+	check_saved();
+}
+
+UAM_TEST(ChangeThroughAnEarlierReferenceIsStillOwedASave)
+{
+	SaveStallFixture fixture(2000, 6 * 1024);
+	Message& row = fixture.Chat().messages[10];
+	fixture.Stream(" streamed");
+	fixture.AwaitCapture();
+	const std::uint64_t revision = std::as_const(fixture.Chat()).messages.revision();
+	row.content += " written without a new stamp";
+	UAM_ASSERT_EQ(std::as_const(fixture.Chat()).messages.revision(), revision);
+	fixture.Drain();
+	UAM_ASSERT_EQ(fixture.SavedRow(10), row.content);
+	UAM_ASSERT_EQ(fixture.SavedTail(), std::as_const(fixture.Chat()).messages.back().content);
+}
+
 UAM_TEST(ChatSaveFailureSurfacesOnceAndBacksOff)
 {
 	SaveStallFixture fixture(4, 64);
@@ -665,13 +718,13 @@ UAM_TEST(ChatSaveRecordsDoNotOutliveDeletedChat)
 	SaveStallFixture fixture(4, 64);
 	fixture.Stream(" saved once");
 	fixture.Drain();
-	UAM_ASSERT(fixture.app.chat_save_pace_by_chat_id.contains("stall-chat") && !fixture.app.saved_chat_rows.empty());
+	UAM_ASSERT(fixture.app.chat_save_pace_by_chat_id.contains("stall-chat"));
 	(void)uam::acp_detail::NoteChatSaveFailed(fixture.app, "stall-chat");
 	UAM_ASSERT_EQ(fixture.app.status_line, std::string(uam::acp_detail::kChatSaveFailedStatus));
 	fixture.app.acp_sessions.clear(); fixture.app.chats.clear();
 	fixture.app.chat_save_records_pruned_at = uam::GetAppTimeSeconds() - 10.0;
 	uam::FlushPendingChatSaves(fixture.app);
-	UAM_ASSERT(fixture.app.chat_save_failures_by_chat_id.empty() && fixture.app.chat_save_pace_by_chat_id.empty() && fixture.app.saved_chat_rows.empty());
+	UAM_ASSERT(fixture.app.chat_save_failures_by_chat_id.empty() && fixture.app.chat_save_pace_by_chat_id.empty());
 	UAM_ASSERT(fixture.app.status_line.empty());
 }
 

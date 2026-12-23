@@ -6444,6 +6444,43 @@ std::uint64_t ChatRepository::TranscriptBytesSerializedForTests()
 	return g_transcript_bytes_serialized.load();
 }
 
+std::optional<ChatMessagePage> ChatRepository::ReadPreparedMessageTail(const PreparedChatSave& prepared, std::string_view chat_id, std::size_t limit,
+    const std::function<bool(const Message&)>& keep)
+{
+	const std::optional<uam::chat_pages::Index> index = uam::chat_pages::ReadIndex(prepared.index_temp, prepared.primary_revision);
+	if (!index || index->attachment_owner != chat_id) return std::nullopt;
+	ChatMessagePage page;
+	page.chat.id = chat_id;
+	page.total_count = static_cast<std::size_t>(index->message_count);
+	page.messages_digest = index->messages_digest;
+	page.storage_revision = prepared.primary_revision;
+	page.user_message_indices = index->user_indices;
+	std::vector<uam::chat_pages::Span> spans;
+	std::ifstream input;
+	if (!uam::chat_pages::ReadMessageSpans(prepared.index_temp, *index, page.total_count - std::min(limit, page.total_count), page.total_count, spans) ||
+	    !uam::io::OpenReadFile(prepared.primary_temp, input)) return std::nullopt;
+	std::vector<Message> newest_first;
+	for (auto span = spans.rbegin(); span != spans.rend(); ++span)
+	{
+		std::string raw;
+		if (!uam::chat_pages::ReadSpan(input, *span, raw)) return std::nullopt;
+		const std::optional<JsonValue> value = ParseJson(raw);
+		if (!value || value->type != JsonValue::Type::Object) return std::nullopt;
+		Message message = JsonToMessage(*value);
+		if (!keep(message)) break;
+		newest_first.push_back(std::move(message));
+	}
+	std::ranges::reverse(newest_first);
+	page.start_index = page.total_count - newest_first.size();
+	page.chat.messages = std::move(newest_first);
+	return page;
+}
+
+bool ChatRepository::KeepsSavedTranscriptRows(const ChatSession& chat)
+{
+	return chat.messages_loaded && !chat.imported_read_only && TranscriptIsLarge(chat.messages);
+}
+
 std::shared_ptr<const uam::SavedTranscript> ChatRepository::CurrentSavedTranscriptRows(const fs::path& data_root, std::string_view chat_id)
 {
 	if (!uam::chat_ids::IsSafeStorageChatId(chat_id)) return {};

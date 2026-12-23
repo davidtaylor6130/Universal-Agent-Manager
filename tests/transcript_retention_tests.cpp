@@ -1,6 +1,7 @@
 #include "test_harness.h"
 #include "app/transcript_retention_service.h"
 #include "cef/state_serializer.h"
+#include "common/chat/saved_transcript.h"
 #include "common/runtime/acp/acp_session_state_helpers.h"
 
 using namespace uam_test;
@@ -37,6 +38,47 @@ UAM_TEST(TranscriptRetentionReleasesDurableColdHistoryAndRehydrates)
 	UAM_ASSERT_EQ(app.chats.front().persisted_messages_digest, saved->persisted_messages_digest);
 	UAM_ASSERT(ChatRepository::HydrateChatMessages(app.data_root, app.chats.front()));
 	UAM_ASSERT_EQ(app.chats.front().messages, saved->messages);
+}
+
+namespace
+{
+	ChatSession LargeRetentionChat()
+	{
+		ChatSession chat = RetentionChat();
+		chat.created_at = chat.updated_at = "2026-10-01T00:00:00.000Z";
+		for (int index = 0; index < 400; ++index)
+		{
+			Message message{index % 2 == 0 ? MessageRole::User : MessageRole::Assistant, "message " + std::to_string(index) + std::string(4096, 'r')};
+			if (index % 2 != 0) message.tool_calls.push_back(ToolCall{.id = "tool-" + std::to_string(index), .name = "read", .result_text = "tool output"});
+			chat.messages.push_back(std::move(message));
+		}
+		return chat;
+	}
+}
+
+UAM_TEST(TailCacheOfAStagedSaveNeedsOnlyTheChangedMessages)
+{
+	TempDir temp("uam-tail-cache-staged");
+	ChatSession chat = LargeRetentionChat();
+	UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat));
+	chat.messages.back().content += " streamed";
+	uam::ReusedTranscriptRows captured;
+	captured.fingerprints = uam::FingerprintMessages(chat.messages);
+	captured.Match(ChatRepository::CurrentSavedTranscriptRows(temp.root, chat.id));
+	UAM_ASSERT_EQ(captured.count, chat.messages.size() - 1);
+	captured.first_row = captured.count;
+	ChatSession snapshot = chat;
+	snapshot.messages.erase(snapshot.messages.begin(), snapshot.messages.end() - 1);
+	const std::shared_ptr<PreparedChatSave> prepared = ChatRepository::PrepareChatSave(temp.root, snapshot, {}, nullptr, &captured);
+	UAM_ASSERT(uam::MessageTailCache::Attach(temp.root, snapshot, prepared));
+	UAM_ASSERT(ChatRepository::PublishPreparedChatSave(prepared));
+	const std::optional<ChatSession> summary = ChatRepository::LoadLocalChat(temp.root, chat.id, false);
+	UAM_ASSERT(summary);
+	std::optional<nlohmann::json> tail = uam::MessageTailCache::Read(temp.root, chat.id, summary->persisted_message_count, summary->persisted_messages_digest, 20);
+	UAM_ASSERT(tail);
+	tail->erase("chatId");
+	tail->erase("unchanged");
+	UAM_ASSERT_EQ(*tail, uam::StateSerializer::SerializeMessagePage(chat, 20, std::nullopt, true));
 }
 
 UAM_TEST(ManagedAgentTranscriptDetachedReadValidatesColdIdentityAndKeepsLiveStateCold)
