@@ -2206,9 +2206,9 @@ describe('SettingsModal memory settings', () => {
       expect(cleanup()).toBeTruthy()
       act(() => cleanup()!.click())
       openAgentsSection(host)
-      expect(document.body.textContent).toContain('Discard unsaved cleanup changes?')
+      expect(document.body.textContent).toContain('Unsaved cleanup settings')
       expect(cleanup()).toBeTruthy()
-      const discard = Array.from(document.body.querySelectorAll('button')).find((button) => button.textContent === 'Discard and leave')!
+      const discard = Array.from(document.body.querySelectorAll<HTMLButtonElement>('[aria-label="Unsaved cleanup settings"] button')).find((button) => button.textContent === 'Discard')!
       act(() => discard.click())
       expect(cleanup()).toBeNull()
       expect(host.querySelector('[aria-label="Source provider"]')).toBeTruthy()

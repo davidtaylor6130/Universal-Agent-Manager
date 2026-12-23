@@ -98,13 +98,22 @@ describe('Cleanup policy controls', () => {
       expect(weeks().matches(':disabled')).toBe(true)
       act(() => handle.current!.requestLeave(left))
       expect(left).toHaveBeenCalledTimes(1)
-      expect(document.body.textContent).toContain('Discard unsaved cleanup changes?')
+      expect(document.body.textContent).toContain('Unsaved cleanup settings')
       act(() => button(document.body, 'Keep editing').click())
 
       await act(async () => button(host, 'Save cleanup settings').click())
       expect(button(host, 'Save cleanup settings').disabled).toBe(false)
       accept = true
-      await act(async () => button(host, 'Save cleanup settings').click())
+      // Leaving with a save: a refused one stays on the page with the draft, a good one goes on.
+      accept = false
+      act(() => handle.current!.requestLeave(left))
+      await act(async () => button(document.body, 'Save and leave').click())
+      expect(document.body.textContent).toContain('Could not save cleanup settings.')
+      expect(left).toHaveBeenCalledTimes(1)
+      accept = true
+      requests.length = 1
+      await act(async () => button(document.body, 'Save and leave').click())
+      expect(left).toHaveBeenCalledTimes(2)
       expect(requests).toHaveLength(2)
       expect(requests[1]).toEqual({ action: 'setVcsSettings', payload: { gitEnabled: true, svnEnabled: true, worktreeCleanupEnabled: false, worktreeRetentionDays: 14 } })
       expect(button(host, 'Save cleanup settings').disabled).toBe(true)
