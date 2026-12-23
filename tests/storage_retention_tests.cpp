@@ -351,27 +351,42 @@ UAM_TEST(StorageRetentionRemovesUnusedSetupCopiesButNeverOneInUse)
 	uam::AppState app;
 	app.data_root = temp.root;
 	const fs::path root = temp.root / "runtime" / "provider-setup";
-	const auto install = [&](const std::string& name)
+	const auto install_at = [&](const fs::path& root, const std::string& name)
 	{
 		fs::create_directories(root / name);
 		UAM_ASSERT(uam::io::WriteTextFile(root / name / "owner.json", "{}"));
-		fs::last_write_time(root / name / "owner.json", fs::file_time_type::clock::now() - std::chrono::hours(48));
+		fs::last_write_time(root / name / "owner.json", fs::file_time_type::clock::now() - std::chrono::hours(24 * 15));
 		return root / name;
 	};
+	const auto install = [&](const std::string& name) { return install_at(root, name); };
+	const fs::path unused_agent = install_at(temp.root / "runtime" / "agent-adapters", "00000000000000ab");
+	const fs::path chat_agent = install_at(temp.root / "runtime" / "agent-adapters", "00000000000000ac");
+	const fs::path unused_skill = install_at(temp.root / "attached-skills", "00000000000000ad");
+	const fs::path attachment = install_at(temp.root / "attachments", "00000000000000ae");
 	const fs::path unused = install("00000000000000aa");
 	const fs::path chat_copy = install("00000000000000bb");
 	const fs::path terminal_copy = install("00000000000000cc");
 	const fs::path control_copy = install("00000000000000dd");
 	app.acp_sessions.push_back(std::make_unique<uam::AcpSessionState>());
 	app.acp_sessions.back()->provider_configuration_directory = chat_copy;
+	app.acp_sessions.back()->active_uam_agent_adapter_directory = chat_agent;
 	app.cli_terminals.push_back(std::make_unique<uam::CliTerminalState>());
 	app.cli_terminals.back()->provider_configuration_directory = terminal_copy;
 	app.uam_control_capabilities.emplace_back();
 	app.uam_control_capabilities.back().provider_configuration_directory = control_copy;
 	uam::StorageRetentionService service;
+	// Automatic cleanup off, or an age that has not passed: nothing goes.
+	app.settings.worktree_cleanup_enabled = false;
 	PollStorage(service, app, 1000);
-	UAM_ASSERT(!fs::exists(unused));
-	UAM_ASSERT(fs::exists(chat_copy) && fs::exists(terminal_copy) && fs::exists(control_copy));
+	UAM_ASSERT(fs::exists(unused) && fs::exists(unused_agent) && fs::exists(unused_skill));
+	app.settings.worktree_cleanup_enabled = true;
+	app.settings.worktree_retention_days = 21;
+	PollStorage(service, app, 1000);
+	UAM_ASSERT(fs::exists(unused) && fs::exists(unused_agent) && fs::exists(unused_skill));
+	app.settings.worktree_retention_days = 14;
+	PollStorage(service, app, 1000);
+	UAM_ASSERT(!fs::exists(unused) && !fs::exists(unused_agent) && !fs::exists(unused_skill));
+	UAM_ASSERT(fs::exists(chat_copy) && fs::exists(chat_agent) && fs::exists(terminal_copy) && fs::exists(control_copy) && fs::exists(attachment));
 
 	// The next pass runs an hour later and takes a copy whose chat has since closed.
 	app.acp_sessions.clear();

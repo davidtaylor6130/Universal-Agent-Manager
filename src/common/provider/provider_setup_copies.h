@@ -5,6 +5,7 @@
 #include "common/utils/diagnostic_log.h"
 #include "common/utils/string_utils.h"
 
+#include <array>
 #include <chrono>
 #include <mutex>
 #include <set>
@@ -12,10 +13,9 @@
 #include <stop_token>
 #include <thread>
 
-/// <summary>Upkeep of the setup copies UAM installs for local launches: a deleted memory leaves every copy at once, and copies no launch has used for a day are removed.</summary>
+/// <summary>Upkeep of the copies UAM writes for launches: a deleted memory leaves every setup copy at once, and Automatic cleanup removes copies no launch has used for its chosen age.</summary>
 namespace uam::provider_setup_copies
 {
-	inline constexpr std::chrono::hours kUnusedAge{24};
 	inline constexpr std::string_view kRemovalPrefix = ".removing-";
 
 	/// <summary>Launches hold this shared while they read memories and install or apply a copy; upkeep takes it alone, so it never sees or removes a half-prepared copy.</summary>
@@ -25,8 +25,8 @@ namespace uam::provider_setup_copies
 		return mutex;
 	}
 
-	/// <summary>The folder holding every copy. A link above the data folder is the user's own path; links below it stay refused.</summary>
-	inline std::filesystem::path Root(const std::filesystem::path& data_root)
+	/// <summary>A link above the data folder is the user's own path; links below it stay refused.</summary>
+	inline std::filesystem::path ResolvedDataRoot(const std::filesystem::path& data_root)
 	{
 		std::filesystem::path resolved_data_root = data_root;
 		if (!provider_setup::NoSymlinks(data_root))
@@ -35,7 +35,13 @@ namespace uam::provider_setup_copies
 			const std::filesystem::path resolved = std::filesystem::weakly_canonical(data_root, error);
 			if (!error) resolved_data_root = resolved;
 		}
-		return resolved_data_root / "runtime" / "provider-setup";
+		return resolved_data_root;
+	}
+
+	/// <summary>The folder holding every setup copy.</summary>
+	inline std::filesystem::path Root(const std::filesystem::path& data_root)
+	{
+		return ResolvedDataRoot(data_root) / "runtime" / "provider-setup";
 	}
 
 	inline bool IsCopyName(std::string_view name)
@@ -110,7 +116,7 @@ namespace uam::provider_setup_copies
 			if (has_file && !std::filesystem::remove(file, remove_error) && remove_error) complete = false;
 			if (has_index && kept != listed && !provider_setup::WriteRuntimeFile(index, kept, error, true, copy)) complete = false;
 		}
-		if (!complete) diagnostics::Write("[Memory] A deleted memory could not be removed from an installed setup copy; the copy is removed once unused.");
+		if (!complete) diagnostics::Write("[Memory] A deleted memory could not be removed from an installed setup copy.");
 		return complete;
 	}
 
@@ -123,9 +129,19 @@ namespace uam::provider_setup_copies
 		return std::filesystem::last_write_time(copy, error);
 	}
 
-	/// <summary>Removes copies that no running provider uses and no launch has used for a day.</summary>
+	/// <summary>Records that a launch is about to use this copy. A missing copy is made afresh by the caller.</summary>
+	inline void MarkUsed(const std::filesystem::path& copy)
+	{
+		const std::shared_lock<std::shared_mutex> lock(Mutex());
+		if (paths::IsLinkOrReparsePointNoThrow(copy) || !paths::IsDirectoryNoThrow(copy)) return;
+		const std::filesystem::path owner = copy / "owner.json";
+		std::error_code ignored;
+		std::filesystem::last_write_time(paths::PathExistsNoThrow(owner) ? owner : copy, std::filesystem::file_time_type::clock::now(), ignored);
+	}
+
+	/// <summary>Removes setup, custom agent and attached skill copies that no running provider uses and no launch has used for the given age. Every launch writes the copy it needs again.</summary>
 	/// <param name="in_use">Folder names of the copies held by running chats and CLI Views.</param>
-	inline std::size_t RemoveUnused(const std::filesystem::path& data_root, const std::set<std::string>& in_use,
+	inline std::size_t RemoveUnused(const std::filesystem::path& data_root, const std::set<std::string>& in_use, std::chrono::hours unused_age,
 	    std::stop_token stop = {}, std::filesystem::file_time_type now = std::filesystem::file_time_type::clock::now())
 	{
 		std::size_t removed = 0;
@@ -133,9 +149,13 @@ namespace uam::provider_setup_copies
 		{
 			std::error_code error;
 			const std::filesystem::file_time_type used = LastUsed(copy, error);
-			return !error && used < now && now - used >= kUnusedAge;
+			return !error && used < now && now - used >= unused_age;
 		};
-		for (const std::filesystem::path& folder : OwnedFolders(Root(data_root)))
+		const std::filesystem::path resolved = ResolvedDataRoot(data_root);
+		std::vector<std::filesystem::path> folders;
+		for (const std::filesystem::path& root : std::array{resolved / "runtime" / "provider-setup", resolved / "runtime" / "agent-adapters", resolved / "attached-skills"})
+			for (std::filesystem::path& folder : OwnedFolders(root)) folders.push_back(std::move(folder));
+		for (const std::filesystem::path& folder : folders)
 		{
 			if (stop.stop_requested()) break;
 			std::filesystem::path target = folder;

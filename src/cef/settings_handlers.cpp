@@ -1771,12 +1771,13 @@ void UamQueryHandler::HandleSetVcsSettings(CefRefPtr<CefBrowser> browser, const 
 	const bool has_cleanup = payload.contains("worktreeCleanupEnabled");
 	const bool has_days = payload.contains("worktreeRetentionDays");
 	const std::optional<bool> cleanup_enabled = uam::nlohmann_json::BoolFieldStrict(payload, "worktreeCleanupEnabled");
-	const std::optional<int> retention_days = uam::nlohmann_json::IntFieldStrict(payload, "worktreeRetentionDays");
+	std::optional<int> retention_days = uam::nlohmann_json::IntFieldStrict(payload, "worktreeRetentionDays");
 	if ((has_cleanup && !cleanup_enabled) || (has_days && (!retention_days || *retention_days < 1 || *retention_days > 3650)))
 	{
-		cb->Failure(400, "Worktree cleanup requires a boolean and retention from 1 to 3650 days.");
+		cb->Failure(400, "Automatic cleanup requires a boolean and retention from 1 to 3650 days.");
 		return;
 	}
+	if (retention_days) retention_days = uam::settings::CleanupRetentionDays(*retention_days);
 	// Accepted policy changes cannot race an exclusive background removal.
 	const bool policy_changed = m_app.settings.git_enabled != *git_enabled ||
 	    (cleanup_enabled && m_app.settings.worktree_cleanup_enabled != *cleanup_enabled) ||
@@ -1785,7 +1786,7 @@ void UamQueryHandler::HandleSetVcsSettings(CefRefPtr<CefBrowser> browser, const 
 	if (policy_changed)
 	{
 		lease = m_app.worktree_retention_gate.TryAcquireMutation();
-		if (!lease) { cb->Failure(409, "Worktree cleanup is finishing; change the setting again shortly."); return; }
+		if (!lease) { cb->Failure(409, "Automatic cleanup is finishing; change the setting again shortly."); return; }
 	}
 	const AppSettings previous = m_app.settings;
 	m_app.settings.git_enabled = *git_enabled;

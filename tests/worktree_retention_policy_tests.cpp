@@ -41,10 +41,13 @@ UAM_TEST(WorktreeRetentionPolicySettingsRoundTripAndBounds)
 	AppSettings loaded;
 	SettingsStore::Load(temp.root / "settings.ini", loaded);
 	UAM_ASSERT(!loaded.worktree_cleanup_enabled);
-	UAM_ASSERT_EQ(loaded.worktree_retention_days, 30);
+	// Cleanup is set in whole weeks; other day counts keep things longer, never shorter.
+	UAM_ASSERT_EQ(loaded.worktree_retention_days, 35);
 	const nlohmann::json frontend = uam::settings_frontend_json::SerializeCommonSettingsFields(loaded);
 	UAM_ASSERT_EQ(frontend.at("worktreeCleanupEnabled"), nlohmann::json(false));
-	UAM_ASSERT_EQ(frontend.at("worktreeRetentionDays"), nlohmann::json(30));
+	UAM_ASSERT_EQ(frontend.at("worktreeRetentionDays"), nlohmann::json(35));
+	for (const std::pair<int, int>& days : {std::pair{1, 7}, std::pair{7, 7}, std::pair{8, 14}, std::pair{14, 14}, std::pair{3650, 3647}})
+		UAM_ASSERT_EQ(uam::settings::CleanupRetentionDays(days.first), days.second);
 	for (const int days : {-1, 0, 3651, 2147483647})
 	{
 		settings.worktree_retention_days = days;

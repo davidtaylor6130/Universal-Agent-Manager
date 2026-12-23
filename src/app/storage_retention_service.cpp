@@ -1,6 +1,7 @@
 #include "app/storage_retention_service.h"
-#include "app/provider_setup_copies.h"
+#include "common/config/settings_normalization.h"
 #include "common/platform/background_thread_priority.h"
+#include "common/provider/provider_setup_copies.h"
 
 #include "common/state/app_state.h"
 #include "common/paths/path_utils.h"
@@ -145,11 +146,16 @@ namespace uam
 	{
 		if (m_setupCopiesWorker.valid())
 		{
+			if (!app.settings.worktree_cleanup_enabled && m_setupCopies) CancelOwner(m_setupCopies);
 			if (m_setupCopiesWorker.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
 			try { m_setupCopiesWorker.get(); }
 			catch (const std::exception& exception) { diagnostics::Write("[storage retention] Setup copy cleanup failed: " + std::string(exception.what())); }
 			m_setupCopies.reset();
 		}
+		if (!app.settings.worktree_cleanup_enabled) { m_setupCopiesAtMs = 0; return; }
+		const std::chrono::hours unused_age(24 * settings::CleanupRetentionDays(app.settings.worktree_retention_days));
+		if (unused_age != m_setupCopiesAge) m_setupCopiesAtMs = 0;
+		m_setupCopiesAge = unused_age;
 		// A clock set back must not postpone the next run beyond one interval.
 		if (now_ms < m_setupCopiesAtMs && m_setupCopiesAtMs - now_ms <= kSetupCopiesIntervalMs) return;
 		m_setupCopiesAtMs = now_ms + kSetupCopiesIntervalMs;
@@ -159,17 +165,21 @@ namespace uam
 			if (!directory.empty()) in_use.insert(paths::Utf8PathString(directory.filename()));
 		};
 		for (const std::unique_ptr<AcpSessionState>& session : app.acp_sessions)
-			if (session) keep(session->provider_configuration_directory);
+		{
+			if (!session) continue;
+			keep(session->provider_configuration_directory);
+			keep(session->active_uam_agent_adapter_directory);
+		}
 		for (const std::unique_ptr<CliTerminalState>& terminal : app.cli_terminals)
 			if (terminal) keep(terminal->provider_configuration_directory);
 		for (const UamControlCapability& capability : app.uam_control_capabilities) keep(capability.provider_configuration_directory);
 		const std::shared_ptr<Owner> owner = std::make_shared<Owner>();
 		owner->root_lease = m_rootLease; owner->root_lease_bound = m_originallyBound;
-		std::packaged_task<void()> work([owner, root = m_root, in_use = std::move(in_use)]()
+		std::packaged_task<void()> work([owner, unused_age, root = m_root, in_use = std::move(in_use)]()
 		{
 			const std::shared_ptr<void> root_lease = owner->root_lease.lock();
 			if (owner->root_lease_bound && !root_lease) return;
-			(void)provider_setup_copies::RemoveUnused(root, in_use, owner->cancellation.get_token());
+			(void)provider_setup_copies::RemoveUnused(root, in_use, unused_age, owner->cancellation.get_token());
 		});
 		m_setupCopies = owner;
 		m_setupCopiesWorker = work.get_future();

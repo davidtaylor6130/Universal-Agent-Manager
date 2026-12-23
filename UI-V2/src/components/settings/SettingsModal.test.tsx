@@ -2198,6 +2198,26 @@ describe('SettingsModal memory settings', () => {
     host.remove()
   })
 
+  it('asks before leaving Chat data with unsaved cleanup changes', () => {
+    const { host, root } = renderModal()
+    try {
+      openChatDataSection(host)
+      const cleanup = () => host.querySelector<HTMLInputElement>('input[aria-label="Remove unused worktrees and setup copies"]')
+      expect(cleanup()).toBeTruthy()
+      act(() => cleanup()!.click())
+      openAgentsSection(host)
+      expect(document.body.textContent).toContain('Discard unsaved cleanup changes?')
+      expect(cleanup()).toBeTruthy()
+      const discard = Array.from(document.body.querySelectorAll('button')).find((button) => button.textContent === 'Discard and leave')!
+      act(() => discard.click())
+      expect(cleanup()).toBeNull()
+      expect(host.querySelector('[aria-label="Source provider"]')).toBeTruthy()
+    } finally {
+      act(() => root.unmount())
+      host.remove()
+    }
+  })
+
   it('toggles sidebar provider icons and worktree paths independently', () => {
     const { host, root } = renderModal()
     const providerIcons = host.querySelector<HTMLInputElement>('input[aria-label="Show provider icons in sidebar"]')
