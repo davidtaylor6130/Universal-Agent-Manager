@@ -243,9 +243,9 @@ namespace uam::chat_pages
 
 	std::optional<Index> ReadIndex(const std::filesystem::path& path, std::string_view revision)
 	{
-		std::ifstream input(path, std::ios::binary);
+		io::ReadFileStream input;
 		std::string magic(kMagic.size(), '\0');
-		if (!input.read(magic.data(), magic.size()) || magic != kMagic) return std::nullopt;
+		if (!io::OpenReadFile(path, input) || !input.read(magic.data(), magic.size()) || magic != kMagic) return std::nullopt;
 		Index index;
 		std::uint64_t users = 0;
 		if (!ReadString(input, index.source_revision) || index.source_revision != revision ||
@@ -298,7 +298,8 @@ namespace uam::chat_pages
 	    std::size_t begin, std::size_t end, std::vector<Span>& spans)
 	{
 		if (begin > end || end > index.message_count) return false;
-		std::ifstream input(path, std::ios::binary);
+		io::ReadFileStream input;
+		if (!io::OpenReadFile(path, input)) return false;
 		input.seekg(static_cast<std::streamoff>(index.records_begin + begin * kRecordBytes));
 		spans.clear();
 		for (std::size_t ordinal = begin; ordinal < end; ++ordinal)
@@ -352,7 +353,7 @@ namespace uam::chat_pages
 		{
 			if (failed || !sealed || digest.empty() || !stamp || stamp->bytes != bytes ||
 			    ReadStamp(path) != stamp) return false;
-			std::ifstream input;
+			io::ReadFileStream input;
 			if (!io::OpenReadFile(path, input)) return false;
 			platform::IncrementalSha256 actual;
 			std::array<char, 65536> buffer{};
@@ -513,7 +514,8 @@ namespace uam::chat_pages
 	{
 		if (!m_recordsOwned) return false;
 		if (index.attachment_owner != m_attachmentOwner) return false;
-		std::ifstream input(path, std::ios::binary);
+		io::ReadFileStream input;
+		if (!io::OpenReadFile(path, input)) return false;
 		input.seekg(static_cast<std::streamoff>(index.records_begin));
 		for (std::uint64_t ordinal = 0; ordinal < index.message_count; ++ordinal)
 		{
@@ -599,7 +601,7 @@ namespace uam::chat_pages
 				return append(bytes) && (!emitted_observer || emitted_observer(bytes));
 			};
 			if (!emit(header)) return false;
-			std::ifstream input;
+			io::ReadFileStream input;
 			if (!io::OpenReadFile(m_recordsPath, input)) return false;
 			std::array<char, 65536> buffer{};
 			while (input.read(buffer.data(), buffer.size()) || input.gcount() != 0)
@@ -641,7 +643,7 @@ namespace uam::chat_pages
 				return append(bytes) && (!emitted_observer || emitted_observer(bytes));
 			};
 			if (!emit(header)) return false;
-			std::ifstream input;
+			io::ReadFileStream input;
 			if (!io::OpenReadFile(m_recordsPath, input)) return false;
 			std::array<char, 65536> buffer{};
 			while (input.read(buffer.data(), buffer.size()) || input.gcount() != 0)
@@ -755,7 +757,7 @@ namespace uam::chat_pages
 	    const std::function<std::optional<Message>(std::string_view)>& decode,
 	    std::uint64_t& array_begin, std::uint64_t& array_end, const std::function<bool()>& cancelled)
 	{
-		std::ifstream input;
+		io::ReadFileStream input;
 		if (!io::OpenReadFile(primary, input)) return false;
 		SavedChatReader reader(input, cancelled);
 		const auto alive = [&]() { return !cancelled || !cancelled(); };

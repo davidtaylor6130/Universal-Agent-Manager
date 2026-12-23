@@ -289,7 +289,7 @@ UAM_TEST(GeminiJournalOpenedStreamBoundaryIncludesHeldReplacement)
 	auto waiting = at_open.get_future();
 	auto reader = std::async(std::launch::async, [&]
 	{
-		return uam::gemini::FoldHistoryJournalFile(file, 0, true, [&](const fs::path& requested, std::ifstream& input)
+		return uam::gemini::FoldHistoryJournalFile(file, 0, true, [&](const fs::path& requested, uam::io::ReadFileStream& input)
 		{
 			at_open.set_value();
 			release.wait();
@@ -629,7 +629,7 @@ UAM_TEST(GeminiCanceledParentReadsAndDiscoveryPreserveAuthoritativeHistory)
 	UAM_ASSERT_EQ(uam::io::ReadTextFile(file), original);
 	// Hold a real opened stream, then cancel before the initial bounded read.
 	std::stop_source after_open;
-	const auto interrupted = uam::gemini::detail::ReadHistoryFile(file, 0, true, true, [&](const fs::path& requested, std::ifstream& input)
+	const auto interrupted = uam::gemini::detail::ReadHistoryFile(file, 0, true, true, [&](const fs::path& requested, uam::io::ReadFileStream& input)
 	{
 		const bool opened = uam::io::OpenReadFile(requested, input);
 		after_open.request_stop();

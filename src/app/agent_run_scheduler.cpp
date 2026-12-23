@@ -2064,7 +2064,7 @@ namespace uam
 			const auto modified = std::filesystem::last_write_time(path, error);
 			if (error)
 				return {};
-			std::ifstream input;
+			io::ReadFileStream input;
 			if (!io::OpenReadFile(path, input))
 				return {};
 			platform::IncrementalSha256 digest;

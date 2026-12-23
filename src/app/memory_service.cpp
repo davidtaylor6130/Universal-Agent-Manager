@@ -1789,7 +1789,7 @@ namespace
 
 	std::string MemoryFilePreview(const fs::path& path)
 	{
-		std::ifstream file;
+		uam::io::ReadFileStream file;
 		if (!uam::io::OpenReadFile(path, file)) return {};
 		return uam::memory::ReadFactPreview(file);
 	}
@@ -1876,7 +1876,7 @@ namespace
 
 	std::string ReadLastObserved(const fs::path& path)
 	{
-		std::ifstream in;
+		uam::io::ReadFileStream in;
 		if (!uam::io::OpenReadFile(path, in)) return "";
 		std::string line;
 		while (std::getline(in, line))

@@ -2,6 +2,8 @@
 
 Saved records (chats, settings, folders, memory entries, instruction files and their `.bak` companions) are written through `uam::io` in [`io_utils.h`](../../src/common/utils/io_utils.h): a complete private temporary sibling is written and synced (`F_FULLFSYNC` on macOS), then published, then the directory is synced before the write reports success. A failed save leaves the previous file in place; success is reported only after the commit. The temporary for a large chat can begin with the unchanged start of the file it replaces: shared by the volume where it can (`clonefile` on macOS, `FICLONE` on Linux), copied otherwise, and synced with the rest before publication; a source that ends early fails the save. A `.bak` that shares its contents with the chat file still protects against a bad save, but not against damage to the part of the disk they share. The [data authority agreement](../architecture/source-of-truth.md) owns which file is authoritative.
 
+A reader does not hold up a writer: saved chats and their indexes are opened for reading through `OpenReadFile`, which on Windows also shares deletion, so a chat file can be renamed, replaced or deleted while a save or a page read is still reading it. The reader keeps the file it opened. A save that takes unchanged messages from the old file checks afterwards that it is still the same revision, and fails without publishing when it is not.
+
 ## Replacing an existing file
 
 The first write of a file is a plain rename. Replacing an existing file uses an atomic exchange (`renameatx_np(RENAME_SWAP)` on macOS, `renameat2(RENAME_EXCHANGE)` on Linux, `ReplaceFileW` on Windows), which leaves the previous file at the temporary name for the `.bak` companion or the conditional publication evidence path.

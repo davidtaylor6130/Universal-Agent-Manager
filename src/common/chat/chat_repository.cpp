@@ -1926,8 +1926,8 @@ namespace
 		const std::optional<uam::chat_pages::Index> index = revision ? uam::chat_pages::ReadIndex(uam::chat_pages::IndexPath(primary), *revision) : std::nullopt;
 		if (index)
 		{
-			std::ifstream input(primary, std::ios::binary);
-			if (uam::chat_pages::ReadMetadata(input, *index, text))
+			uam::io::ReadFileStream input;
+			if (uam::io::OpenReadFile(primary, input) && uam::chat_pages::ReadMetadata(input, *index, text))
 			{
 				std::optional<JsonValue> root = ParseJson(text);
 				if (root && root->type == JsonValue::Type::Object && JsonStringOrEmpty(root->Find(kChatIdField)) == chat_id)
@@ -3467,7 +3467,7 @@ namespace
 		const std::optional<uam::chat_pages::Index> index = uam::chat_pages::ReadIndex(index_path, *revision);
 		std::error_code error;
 		if (!index || fs::file_size(path, error) != index->source_size || error) return {};
-		std::ifstream input;
+		uam::io::ReadFileStream input;
 		std::string text;
 		if (!uam::io::OpenReadFile(path, input) || !uam::chat_pages::ReadMetadata(input, *index, text)) return {};
 		std::istringstream metadata(std::move(text));
@@ -3489,7 +3489,7 @@ namespace
 			return {CanonicalBirthKind::Missing, {}};
 		if (error || !fs::is_regular_file(status) || uam::paths::IsLinkOrReparsePointNoThrow(native)) return {};
 		const auto before = ReadBirthFileStamp(native);
-		std::ifstream input;
+		uam::io::ReadFileStream input;
 		if (!before || !uam::io::OpenReadFile(native, input)) return {};
 		BirthEnvelopeReader reader(input);
 		BirthEnvelopeParser parser(reader);
@@ -3523,9 +3523,9 @@ namespace
 
 	std::optional<ChatSession> ReadIndexedMetadata(const fs::path& primary, const uam::chat_pages::Index& index)
 	{
-		std::ifstream input(primary, std::ios::binary);
+		uam::io::ReadFileStream input;
 		std::string text;
-		if (!uam::chat_pages::ReadMetadata(input, index, text)) return std::nullopt;
+		if (!uam::io::OpenReadFile(primary, input) || !uam::chat_pages::ReadMetadata(input, index, text)) return std::nullopt;
 		std::optional<JsonValue> root = ParseJson(text);
 		if (!root || root->type != JsonValue::Type::Object) return std::nullopt;
 		root->object_value.erase(std::string(kChatMessagesField));
@@ -3549,9 +3549,9 @@ namespace
 		    index->source_size - index->array_end - 1 > kMaxPassiveMetadataReadBytes - 2 - index->array_begin) return {};
 		std::error_code error;
 		if (fs::file_size(primary, error) != index->source_size || error) return {};
-		std::ifstream input(primary, std::ios::binary);
+		uam::io::ReadFileStream input;
 		std::string text;
-		if (!uam::chat_pages::ReadMetadata(input, *index, text) || StorageRevision(primary) != revision) return {};
+		if (!uam::io::OpenReadFile(primary, input) || !uam::chat_pages::ReadMetadata(input, *index, text) || StorageRevision(primary) != revision) return {};
 		return text;
 	}
 
@@ -3631,8 +3631,8 @@ namespace
 		// ordinary passive metadata. Unknown/order-beyond-cap policy fails closed.
 		constexpr std::size_t kMaxPolicyProbeBytes = 64U * 1024U;
 		if (uam::paths::IsLinkOrReparsePointNoThrow(primary)) return false;
-		std::ifstream input(primary, std::ios::binary);
-		if (!input) return false;
+		uam::io::ReadFileStream input;
+		if (!uam::io::OpenReadFile(primary, input)) return false;
 		std::string prefix(kMaxPolicyProbeBytes, '\0');
 		input.read(prefix.data(), static_cast<std::streamsize>(prefix.size()));
 		if (input.bad() || input.gcount() <= 0) return false;
@@ -3725,8 +3725,8 @@ namespace
 		if (!index && !uam::io::TryReadTextFile(primary, metadata, 4 * 1024 * 1024)) return false;
 		if (index)
 		{
-			std::ifstream input(primary, std::ios::binary);
-			if (!uam::chat_pages::ReadMetadata(input, *index, metadata)) return false;
+			uam::io::ReadFileStream input;
+			if (!uam::io::OpenReadFile(primary, input) || !uam::chat_pages::ReadMetadata(input, *index, metadata)) return false;
 		}
 		const std::optional<JsonValue> document = ParseJson(metadata);
 		return document && document->type == JsonValue::Type::Object &&
@@ -3790,8 +3790,8 @@ try
 		page.user_message_indices = index->user_indices;
 		std::vector<uam::chat_pages::Span> spans;
 		if (!uam::chat_pages::ReadMessageSpans(uam::chat_pages::IndexPath(primary), *index, page.start_index, end, spans)) continue;
-		std::ifstream input(primary, std::ios::binary);
-		bool valid = true;
+		uam::io::ReadFileStream input;
+		bool valid = uam::io::OpenReadFile(primary, input);
 		for (const uam::chat_pages::Span span : spans)
 		{
 			if (cancelled && cancelled()) return failure();
@@ -3926,7 +3926,7 @@ namespace
 		if (ec || size > std::numeric_limits<std::uint64_t>::max()) return {};
 		const auto modified = fs::last_write_time(native, ec);
 		if (ec) return {};
-		std::ifstream input;
+		uam::io::ReadFileStream input;
 		if (!uam::io::OpenReadFile(native, input)) return {};
 		uam::platform::IncrementalSha256 hash;
 		std::array<char, 65536> buffer{};
@@ -4250,7 +4250,7 @@ namespace
 {
 	bool StartsAsStreamedTranscript(const fs::path& file)
 	{
-		std::ifstream input;
+		uam::io::ReadFileStream input;
 		std::string bytes;
 		return uam::io::OpenReadFile(file, input) && uam::chat_pages::ReadSpan(input, {0, kStreamedTranscriptStart.size()}, bytes) && bytes == kStreamedTranscriptStart;
 	}
@@ -4258,7 +4258,7 @@ namespace
 	/// A cheap check of the assumption behind reuse: the last reused message still reads back from where it was.
 	bool SavedRowsAreReadable(const fs::path& primary, const uam::SavedTranscript& saved, std::size_t count, std::string_view owner)
 	{
-		std::ifstream input;
+		uam::io::ReadFileStream input;
 		std::string bytes;
 		if (uam::paths::IsLinkOrReparsePointNoThrow(primary) || !uam::io::OpenReadFile(primary, input) ||
 		    !uam::chat_pages::ReadSpan(input, saved.rows[count - 1].span, bytes)) return false;
@@ -6457,7 +6457,7 @@ std::optional<ChatMessagePage> ChatRepository::ReadPreparedMessageTail(const Pre
 	page.storage_revision = prepared.primary_revision;
 	page.user_message_indices = index->user_indices;
 	std::vector<uam::chat_pages::Span> spans;
-	std::ifstream input;
+	uam::io::ReadFileStream input;
 	if (!uam::chat_pages::ReadMessageSpans(prepared.index_temp, *index, page.total_count - std::min(limit, page.total_count), page.total_count, spans) ||
 	    !uam::io::OpenReadFile(prepared.primary_temp, input)) return std::nullopt;
 	std::vector<Message> newest_first;

@@ -2475,6 +2475,46 @@ UAM_TEST(IoUtilsWindowsLongPathFailureRetainsPrimaryAndCleansUncommittedTemp)
 }
 #endif
 
+UAM_TEST(IoUtilsOpenReaderLetsItsFileBeRenamedReplacedAndDeleted)
+{
+	TempDir temp("uam-io-open-reader");
+	const fs::path file = temp.root / "chat.json";
+	const std::string first(256 * 1024, 'a');
+	UAM_ASSERT(uam::io::WriteTextFile(file, first));
+	const auto reads_on = [](uam::io::ReadFileStream& input, const std::string& expected)
+	{
+		std::string rest(expected.size() - 1, '\0');
+		return static_cast<bool>(input.read(rest.data(), static_cast<std::streamsize>(rest.size()))) && rest == expected.substr(1);
+	};
+	char start = 0;
+	{
+		uam::io::ReadFileStream input;
+		UAM_ASSERT(uam::io::OpenReadFile(file, input) && input.get(start));
+		UAM_ASSERT(uam::io::AtomicWriteFileDetailed(file, "second", {}, true).success);
+		UAM_ASSERT(reads_on(input, first));
+	}
+	UAM_ASSERT_EQ(uam::io::ReadTextFile(file), std::string("second"));
+	{
+		uam::io::ReadFileStream input;
+		UAM_ASSERT(uam::io::OpenReadFile(file, input) && input.get(start));
+		fs::rename(file, temp.root / "moved.json");
+		UAM_ASSERT(uam::io::WriteTextFile(file, "third"));
+		UAM_ASSERT(reads_on(input, "second"));
+	}
+	{
+		uam::io::ReadFileStream input;
+		UAM_ASSERT(uam::io::OpenReadFile(file, input) && input.get(start));
+		UAM_ASSERT(fs::remove(file));
+		UAM_ASSERT(reads_on(input, "third"));
+	}
+	UAM_ASSERT(!fs::exists(file));
+	uam::io::ReadFileStream missing;
+	UAM_ASSERT(!uam::io::OpenReadFile(file, missing) && !missing);
+	// Nothing above left a handle behind that would keep the folder.
+	fs::remove_all(temp.root);
+	UAM_ASSERT(!fs::exists(temp.root));
+}
+
 UAM_TEST(IoUtilsDurableReplacementKeepsACompleteGenerationAtEveryFaultStage)
 {
 	TempDir temp("uam-durable-atomic-write");

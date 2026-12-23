@@ -599,7 +599,7 @@ namespace
 		uam::io::AtomicWriteResult result;
 		return uam::io::WriteAndSyncAtomicTemp(staged, [&source](const std::function<bool(std::string_view)>& sink)
 		{
-			std::ifstream input;
+			uam::io::ReadFileStream input;
 			if (!uam::io::OpenReadFile(source, input)) return false;
 			std::vector<char> buffer(256 * 1024);
 			while (input.good())

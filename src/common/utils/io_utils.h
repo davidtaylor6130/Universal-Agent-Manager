@@ -26,6 +26,10 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+#if defined(_MSC_VER)
+#include <fcntl.h>
+#include <io.h>
+#endif
 #elif defined(__APPLE__) || defined(__linux__)
 #include <cerrno>
 #include <fcntl.h>
@@ -117,20 +121,55 @@ namespace uam::io
 	}
 #endif
 
-	/// <summary>Open all file readers through the same platform path conversion.</summary>
-	inline bool OpenReadFile(const std::filesystem::path& path, std::ifstream& file)
+#if defined(_MSC_VER)
+	/// <summary>A stream on a file that others may rename, replace or delete meanwhile, as on POSIX; it keeps reading the file it opened.</summary>
+	/// std::ifstream opens without FILE_SHARE_DELETE, so those operations would fail for as long as a read lasts.
+	class ReadFileStream : public std::ifstream
+	{
+	public:
+		ReadFileStream() = default;
+		// A stream made from a FILE does not close it by itself.
+		~ReadFileStream() override { if (is_open()) close(); }
+
+		bool OpenShared(const std::filesystem::path& native_path)
+		{
+			const HANDLE handle = CreateFileW(native_path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+			const int descriptor = handle == INVALID_HANDLE_VALUE ? -1 : _open_osfhandle(reinterpret_cast<std::intptr_t>(handle), _O_RDONLY | _O_BINARY);
+			FILE* const opened = descriptor < 0 ? nullptr : _fdopen(descriptor, "rb");
+			if (opened != nullptr)
+			{
+				std::ifstream::operator=(std::ifstream(opened));
+				return true;
+			}
+			if (descriptor >= 0) (void)_close(descriptor);
+			else if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+			setstate(std::ios::failbit);
+			return false;
+		}
+	};
+#else
+	// Elsewhere an open file never blocks these. MinGW builds only the remote helpers, which read no saved chats.
+	using ReadFileStream = std::ifstream;
+#endif
+
+	/// <summary>Open all file readers through the same platform path conversion and sharing.</summary>
+	inline bool OpenReadFile(const std::filesystem::path& path, ReadFileStream& file)
 	{
 		std::filesystem::path native_path;
 		std::string error;
 		if (!NativeFilePath(path, native_path, error)) return false;
+#if defined(_MSC_VER)
+		return file.OpenShared(native_path);
+#else
 		file.open(native_path, std::ios::in | std::ios::binary);
 		return static_cast<bool>(file);
+#endif
 	}
 
 	inline bool TryReadFile(const std::filesystem::path& path, std::string& out)
 	{
 		out.clear();
-		std::ifstream file;
+		ReadFileStream file;
 		if (!OpenReadFile(path, file))
 		{
 			return false;
@@ -163,7 +202,7 @@ namespace uam::io
 		if (!NativeFilePath(path, native_path, path_error)) return false;
 		const std::uintmax_t size = std::filesystem::file_size(native_path, size_error);
 		if (!size_error && size > max_bytes) return false;
-		std::ifstream file;
+		ReadFileStream file;
 		if (!OpenReadFile(path, file)) return false;
 
 		// Room for the whole file at once: growing step by step needs up to three times the size of a large one.
@@ -289,7 +328,7 @@ namespace uam::io
 
 	template <typename LineVisitor> inline bool ForEachTextFileLine(const std::filesystem::path& path, LineVisitor visitor)
 	{
-		std::ifstream file;
+		ReadFileStream file;
 		if (!OpenReadFile(path, file))
 		{
 			return false;
@@ -320,7 +359,7 @@ namespace uam::io
 
 	template <typename ByteVisitor> inline bool ForEachBinaryFileByte(const std::filesystem::path& path, ByteVisitor visitor)
 	{
-		std::ifstream file;
+		ReadFileStream file;
 		if (!OpenReadFile(path, file))
 		{
 			return false;
@@ -1063,7 +1102,7 @@ namespace uam::io
 	inline bool AppendFileRange(const std::filesystem::path& path, std::uint64_t offset, std::uint64_t bytes, const std::function<bool(std::string_view)>& append)
 	{
 		if (bytes == 0) return true;
-		std::ifstream source;
+		ReadFileStream source;
 		if (offset > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()) || !OpenReadFile(path, source)) return false;
 		source.seekg(static_cast<std::streamoff>(offset));
 		std::string buffer(static_cast<std::size_t>(std::min<std::uint64_t>(bytes, 1024U * 1024U)), '\0');
