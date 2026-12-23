@@ -3247,7 +3247,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const draftLocalCommand = localCommandFor(draftCommand)?.name
   const localCommandLabels: Record<string, string> = {
     permission: 'Change permission mode', memory: 'Change memory level', reasoning: 'Change reasoning', speed: 'Change speed', variants: 'Change model variant',
-    model: 'Choose model', attach: 'Attach files', skills: 'Open Skills', computer: `Turn ${computerUseMode ? 'off' : 'on'} computer use`,
+    model: 'Choose model', attach: 'Attach files', skills: 'Open Skills', ...(COMPUTER_USE_ENABLED ? { computer: `Turn ${computerUseMode ? 'off' : 'on'} computer use` } : {}),
     goal: activeGoal ? 'Pause goal' : displayedGoal?.status === 'paused' || displayedGoal?.status === 'blocked' ? 'Resume goal' : goalArmNextMessage ? 'Cancel goal for next message' : 'Use next message as goal',
   }
   // Local commands neither queue nor steer, so Send names what the command does instead of Queue or Steer (#750).
