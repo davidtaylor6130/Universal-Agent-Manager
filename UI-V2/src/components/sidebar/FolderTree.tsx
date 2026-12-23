@@ -373,13 +373,14 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
     return families
   }, [sessions, nativeChildIds])
   useLayoutEffect(() => { previousFamiliesRef.current = familySessionIdsByRootId }, [familySessionIdsByRootId])
-  // An Active row stands for its branch family, so the counts, the attention strip and Clear all read the family's
-  // status in the row's own order: attention, then running, then done.
+  // An Active row stands for its branch family, so the counts of the open list and Clear all read the family's
+  // status in the row's own order: attention, then running, then done. A closed list counts each chat alone.
   const activeStatusById = useMemo(() => new Map(searchModel.activeSessionIds.map((id): [string, CompactRuntimeStatus | 'attention:automation'] => {
     if (sessionsById.get(id)?.automationPendingPrompt) return [id, 'attention:automation']
+    if (!activeExpanded) return [id, runtimeStatusBySessionId.get(id) ?? '']
     const statuses = (familySessionIdsByRootId.get(id) ?? [id]).map((member) => runtimeStatusBySessionId.get(member) ?? '')
     return [id, statuses.find((status) => status.startsWith('attention:')) ?? statuses.find((status) => status === 'processing') ?? statuses.find((status) => status === 'done') ?? '']
-  })), [familySessionIdsByRootId, runtimeStatusBySessionId, searchModel.activeSessionIds, sessionsById])
+  })), [activeExpanded, familySessionIdsByRootId, runtimeStatusBySessionId, searchModel.activeSessionIds, sessionsById])
   const activeStatusCounts = useMemo(() => {
     const counts = { running: 0, attention: 0, done: 0 }
     for (const status of activeStatusById.values()) {

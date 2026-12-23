@@ -7799,6 +7799,95 @@ UAM_TEST(OpenCodeAcpPreservesAndConfirmsProviderModelVariants)
 	PlatformServicesFactory::Instance().process_service.CloseStdioProcessHandles(*raw_session);
 }
 
+UAM_TEST(OpenCodeEffortChosenWhileStoppedIsSentBeforeTheNextMessage)
+{
+	TempDir temp("uam-opencode-effort-while-stopped");
+	uam::AppState app;
+	app.data_root = temp.root;
+	ChatSession chat;
+	chat.id = "chat-opencode-effort";
+	chat.provider_id = uam::provider_ids::kOpenCodeCli;
+	app.chats.push_back(std::move(chat));
+	const std::string chat_id = app.chats.front().id;
+
+	std::string error;
+	UAM_ASSERT(uam::SetAcpSessionConfigOption(app, chat_id, "effort", "high", &error));
+	const std::vector<ChatSession> saved = ChatRepository::LoadLocalChats(temp.root);
+	UAM_ASSERT_EQ(saved.size(), static_cast<std::size_t>(1));
+	UAM_ASSERT_EQ(saved.front().provider_option_choices.at("effort"), std::string("high"));
+	UAM_ASSERT_EQ(uam_test::SerializeStateInline(app)["chats"][0]["providerOptionChoices"].value("effort", ""), std::string("high"));
+
+	auto session = std::make_unique<uam::AcpSessionState>();
+	session->chat_id = chat_id;
+	session->provider_id = uam::provider_ids::kOpenCodeCli;
+	session->protocol_kind = uam::provider_profile_constants::kProtocolOpenCodeAcp;
+	session->running = session->initialized = session->session_ready = true;
+	session->session_id = "opencode-session-effort";
+	session->lifecycle_state = uam::acp_detail::kAcpLifecycleReady;
+	uam::AcpSessionState* raw_session = session.get();
+	app.acp_sessions.push_back(std::move(session));
+#if defined(_WIN32)
+	const std::vector<std::string> sink_argv = {"cmd", "/C", "more > NUL"};
+#else
+	const std::vector<std::string> sink_argv = {"/bin/sh", "-c", "cat >/dev/null"};
+#endif
+	UAM_ASSERT(PlatformServicesFactory::Instance().process_service.StartStdioProcess(*raw_session, temp.root, sink_argv, &error));
+	const auto effort = [](const char* current)
+	{
+		return nlohmann::json::array({{{"id", "effort"}, {"name", "Effort"}, {"category", "thought_level"}, {"currentValue", current},
+		    {"options", {{{"value", "low"}, {"name", "Low"}}, {{"value", "high"}, {"name", "High"}}}}}});
+	};
+	const auto offer = [&](const char* current)
+	{
+		return uam::ProcessAcpLineForTests(app, *raw_session, app.chats.front(), nlohmann::json({{"jsonrpc", "2.0"}, {"method", "session/update"},
+		    {"params", {{"update", {{"sessionUpdate", "config_option_update"}, {"configOptions", effort(current)}}}}}}).dump());
+	};
+	const auto answer = [&](nlohmann::json body)
+	{
+		body["jsonrpc"] = "2.0";
+		body["id"] = raw_session->config_option_change_request_id;
+		return uam::ProcessAcpLineForTests(app, *raw_session, app.chats.front(), body.dump());
+	};
+	const auto queue_message = [&](const char* text)
+	{
+		raw_session->prompt_request_id = 0;
+		raw_session->processing = true;
+		raw_session->queued_prompt = text;
+	};
+
+	// The waiting message goes only after the saved effort was accepted.
+	queue_message("First message");
+	UAM_ASSERT(offer("low"));
+	UAM_ASSERT(raw_session->config_option_change_request_id != 0);
+	UAM_ASSERT_EQ(raw_session->config_option_change_requested_value, std::string("high"));
+	UAM_ASSERT_EQ(raw_session->prompt_request_id, 0);
+	UAM_ASSERT(answer({{"result", {{"configOptions", effort("high")}}}}));
+	UAM_ASSERT_EQ(raw_session->config_option_change_request_id, 0);
+	UAM_ASSERT(raw_session->prompt_request_id != 0);
+	UAM_ASSERT_EQ(app.chats.front().provider_option_choices.at("effort"), std::string("high"));
+
+	// An answer without options must not leave the message waiting or ask again.
+	queue_message("Second message");
+	UAM_ASSERT(offer("low"));
+	UAM_ASSERT(answer({{"result", nlohmann::json::object()}}));
+	UAM_ASSERT_EQ(raw_session->config_option_change_request_id, 0);
+	UAM_ASSERT(raw_session->prompt_request_id != 0);
+
+	// A refused effort is reported and forgotten, so the next message is not stopped by it.
+	queue_message("Third message");
+	UAM_ASSERT(offer("low"));
+	UAM_ASSERT(answer({{"error", {{"code", -32602}, {"message", "Effort is not available."}}}}));
+	UAM_ASSERT(raw_session->last_error.find("Effort is not available.") != std::string::npos);
+	UAM_ASSERT(app.chats.front().provider_option_choices.empty());
+	queue_message("Fourth message");
+	UAM_ASSERT(offer("low"));
+	UAM_ASSERT_EQ(raw_session->config_option_change_request_id, 0);
+	UAM_ASSERT(raw_session->prompt_request_id != 0);
+
+	PlatformServicesFactory::Instance().process_service.StopStdioProcess(*raw_session, true);
+	PlatformServicesFactory::Instance().process_service.CloseStdioProcessHandles(*raw_session);
+}
+
 UAM_TEST(OpenCodeAcpBlocksStaleStartupModelWithoutRetry)
 {
 	TempDir temp("uam-opencode-stale-startup-model");

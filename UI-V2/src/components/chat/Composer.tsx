@@ -58,19 +58,12 @@ export function acpRuntimeBlocksControlChanges(acp?: AcpBinding | null): boolean
   )
 }
 
-export function providerConfigVariantOptions(acp: AcpBinding | undefined, providerId: string): AcpConfigOption[] {
+/** The chat's own choice reads as current even before its session starts; a value this model does not offer leaves the provider's. */
+export function providerConfigVariantOptions(acp: AcpBinding | undefined, providerId: string, chosen?: Record<string, string>): AcpConfigOption[] {
   if (providerId !== OPENCODE_CLI_PROVIDER_ID) return []
   return (acp?.configOptions ?? []).filter((option) =>
     ['effort', 'thought_level'].includes(option.id.toLowerCase()) && option.options.length > 0
-  )
-}
-
-/** Why effort and variant choices cannot be made now, or '' when they can: they apply to a running session, so with none the provider refuses every one. A failed turn leaves its session running. */
-export function configOptionBlockReason(acp: AcpBinding | undefined, providerName: string): string {
-  if (acpRuntimeBlocksControlChanges(acp) || (acp?.running && acp.lifecycleState !== 'starting')) return ''
-  return acp?.lifecycleState === 'starting'
-    ? `${providerName} is still starting. Choose again when it is ready.`
-    : `${providerName} is not running in this chat. Send a message to start it, then choose.`
+  ).map((option) => option.options.some((choice) => choice.value === chosen?.[option.id]) ? { ...option, currentValue: chosen![option.id] } : option)
 }
 
 export function ComposerIcon({ name, size = 14 }: { name: ComposerIconName; size?: number }) {
@@ -206,6 +199,7 @@ export function ComposerToolbar({
   reviewerModelId,
   includeDefaultModel,
   reasoningEffort,
+  optionChoices,
   serviceTier,
   serviceTierExplicit,
   providerModeId,
@@ -279,6 +273,8 @@ export function ComposerToolbar({
   reviewerModelId?: string
   includeDefaultModel?: boolean
   reasoningEffort?: string
+  /** Provider options the chat chose, such as OpenCode effort. */
+  optionChoices?: Record<string, string>
   serviceTier?: string
   serviceTierExplicit?: boolean
   providerModeId?: string
@@ -330,7 +326,6 @@ export function ComposerToolbar({
   dictationAvailable: boolean
   onToggleDictation: () => void
 }) {
-  const variantReasonId = useId()
   const goalToggleId = useId()
   const modelVisibility = useAppStore((state) => state.providerChatDefaults[providerId])
   const caps = providerCapabilities(providerId, provider)
@@ -349,17 +344,13 @@ export function ComposerToolbar({
     canonicalProviderId === GEMINI_CLI_PROVIDER_ID ? reasoningEffort : reasoningEffortForModel(acp, currentModel.id, reasoningEffort, canonicalProviderId === COPILOT_CLI_PROVIDER_ID)
   )
   const currentSpeed = modelOptionFor(speedOptions, speedExplicit ? serviceTier : CODEX_SPEED_INHERIT_ID)
-  const variantOptions = providerConfigVariantOptions(acp, providerId)
-  const variantBlockReason = variantOptions.length > 0 ? configOptionBlockReason(acp, providerShortName(provider, providerId)) : ''
-  // The list still opens without a session, so the saved choice and the reason stay readable; its options are unavailable.
+  const variantOptions = providerConfigVariantOptions(acp, providerId, optionChoices)
   const variantMenuProps = (option: AcpConfigOption) => ({
     label: option.name || option.id,
     value: option.currentValue,
-    options: option.options.map((choice) => ({ value: choice.value, label: choice.name || choice.value, description: choice.description, disabled: Boolean(variantBlockReason) })),
+    options: option.options.map((choice) => ({ value: choice.value, label: choice.name || choice.value, description: choice.description })),
     onChange: (value: string) => onSelectConfigOption(option.id, value),
     disabled: modelDisabled,
-    listHeader: variantBlockReason || undefined,
-    describedBy: variantBlockReason ? variantReasonId : undefined,
   })
   const goalPairLocked = featurePreference === 'uam' && smallModelMode && goalActive
   const modelDisabled = acpRuntimeBlocksControlChanges(acp) || goalPairLocked
@@ -704,7 +695,6 @@ export function ComposerToolbar({
         {featurePreference === 'uam' && smallModelMode && <ActiveModeChip label={`Reviewer: ${currentReviewerModel.label}`} compactLabel={`Review: ${currentReviewerModel.shortLabel}`} icon={<Sparkles size={12} aria-hidden style={{ color: 'var(--purple)' }} />} />}
         {hasReasoningEffort && <ComposerChoice label="Reasoning" chipLabel={`Reasoning: ${currentReasoning.label}`} value={currentReasoning.id} icon={<Cpu size={12} aria-hidden />} options={reasoningOptions.map((option) => ({ value: option.id, label: option.label, description: option.detail, disabled: option.disabled }))} onChange={onSelectReasoning} disabled={modelDisabled} />}
         {variantOptions.map((option) => <ComposerChoice key={option.id} {...variantMenuProps(option)} icon={<Cpu size={12} aria-hidden />} />)}
-        {variantBlockReason && <span id={variantReasonId} className="sr-only">{variantBlockReason}</span>}
         {speedExplicit && <ComposerChoice label="Speed" chipLabel={`Speed: ${currentSpeed.label}`} value={currentSpeed.id} icon={<Sparkles size={12} aria-hidden />} options={speedOptions.map((option) => ({ value: option.id, label: option.label, description: option.detail }))} onChange={onSelectSpeed} disabled={modelDisabled} />}
 
       </fieldset>

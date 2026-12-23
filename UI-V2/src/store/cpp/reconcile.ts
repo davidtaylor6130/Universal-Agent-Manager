@@ -182,6 +182,7 @@ export function sessionsEquivalent(previous: Session, next: Session): boolean {
     (previous.modelId ?? '') === (next.modelId ?? '') &&
     (previous.reviewerModelId ?? '') === (next.reviewerModelId ?? '') &&
     (previous.reasoningEffort ?? '') === (next.reasoningEffort ?? '') &&
+    JSON.stringify(previous.providerOptionChoices ?? {}) === JSON.stringify(next.providerOptionChoices ?? {}) &&
     (previous.serviceTier ?? '') === (next.serviceTier ?? '') &&
     (previous.serviceTierExplicit ?? (previous.serviceTier ?? '') !== '') === (next.serviceTierExplicit ?? false) &&
     (previous.approvalMode ?? 'default') === next.approvalMode &&
@@ -267,6 +268,7 @@ export function sessionFromCppChat(
     modelId: chat.modelId ?? '',
     reviewerModelId: chat.reviewerModelId ?? '',
     reasoningEffort: normalizeCodexReasoningEffort(chat.reasoningEffort),
+    providerOptionChoices: chat.providerOptionChoices,
     serviceTier: normalizeCodexServiceTier(chat.serviceTier),
     serviceTierExplicit: chat.serviceTierExplicit ?? normalizeCodexServiceTier(chat.serviceTier) !== '',
     approvalMode: normalizeAcpApprovalMode(chat.approvalMode),

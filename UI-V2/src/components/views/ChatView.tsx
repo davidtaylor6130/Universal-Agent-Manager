@@ -49,7 +49,7 @@ import type { QuestionSubmitState } from '../chat/QuestionInput'
 import { questionKeyFor, useQuestionMemory } from '../chat/questionMemoryStore'
 import { RepositoryDiffDialog } from '../shared/RepositoryDiffDialog'
 import { attachmentChipKind, AttachmentList, PersistedMessageContent, TurnTimelineContent, formatWorkedDuration, stoppedResponseLabel, attachmentLabel, goalReviewForMessage, type WorkingDisplayMode } from '../chat/MessageBlocks'
-import { acpRuntimeBlocksControlChanges, PERMISSION_MODES, ComposerIcon, ComposerSendButton, ComposerToolbar, ComposerAgentSelector, permissionModeIcon, permissionModeForTier, configOptionBlockReason, providerConfigVariantOptions, type DictationState } from '../chat/Composer'
+import { acpRuntimeBlocksControlChanges, PERMISSION_MODES, ComposerIcon, ComposerSendButton, ComposerToolbar, ComposerAgentSelector, permissionModeIcon, permissionModeForTier, providerConfigVariantOptions, type DictationState } from '../chat/Composer'
 import { MenuItem, Notice, ViewportMenu, type NoticeTone } from '../ui'
 import { CustomIcon } from '../shared/CustomIcon'
 import { ChatBranchPicker } from '../chat/ChatBranchPicker'
@@ -2228,8 +2228,8 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     && isCefContext() && manualCompactionForChat(session, providerAcp))
   const providerRuntime = cli?.running ? cli : providerAcp
   const providerVariants = useMemo(
-    () => providerConfigVariantOptions(providerAcp, currentProviderId),
-    [providerAcp, currentProviderId]
+    () => providerConfigVariantOptions(providerAcp, currentProviderId, session.providerOptionChoices),
+    [providerAcp, currentProviderId, session.providerOptionChoices]
   )
   const currentProviderName = providerShortName(currentProvider, currentProviderId)
   const providerHandoffTarget = providers.find((candidate) => candidate.id === providerHandoffTargetId)
@@ -2855,12 +2855,10 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
       setSlashNotice(noticeFor(`${currentProviderName} is still working.`, 'warning'))
       return
     }
-    const blockReason = configOptionBlockReason(providerAcp, currentProviderName)
-    if (blockReason) { setSlashNotice(noticeFor(blockReason, 'warning')); return }
     // One notice names the change, so it carries the refusal reason.
     let refusal = ''
     const changed = await setAcpConfigOption(session.id, configId, value, (reason) => { refusal = reason })
-    setSlashNotice(changed ? noticeFor(`${label} requested.`, 'success') : null)
+    setSlashNotice(changed ? noticeFor(providerAcp?.running ? `${label} requested.` : `${label} will be used when ${currentProviderName} starts.`, 'success') : null)
     if (!changed) reportAppFailure(`Failed to change ${label}. ${refusal || 'Try again.'}`, '')
   }
   const supportsPlanActions = isCodexProvider(currentProvider, currentProviderId) && currentModeId === 'plan'
@@ -4624,6 +4622,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
               reviewerModelId={session.smallModelMode ? activeGoal?.reviewerModelId || currentReviewerModelId : currentReviewerModelId}
               includeDefaultModel={showUnresolvedDefaultModel}
               reasoningEffort={session.reasoningEffort ?? ''}
+              optionChoices={session.providerOptionChoices}
               serviceTier={session.serviceTier ?? ''}
               serviceTierExplicit={serviceTierExplicit}
               providerModeId={currentModeId}

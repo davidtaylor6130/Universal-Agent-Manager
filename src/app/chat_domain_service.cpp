@@ -1019,6 +1019,7 @@ bool ChatDomainService::CreateBranchFromMessage(uam::AppState& app, const std::s
 	branch.model_id = source.model_id;
 	branch.reviewer_model_id = source.reviewer_model_id;
 	branch.reasoning_effort = source.reasoning_effort;
+	branch.provider_option_choices = source.provider_option_choices;
 	branch.service_tier = source.service_tier;
 	branch.service_tier_explicit = source.service_tier_explicit;
 	branch.extra_flags = source.extra_flags;

@@ -1875,8 +1875,9 @@ describe('FolderTree', () => {
       expect(host.querySelector('[aria-label="Active chat status counts"]')?.textContent).toBe('1 running · 1 attention')
       act(() => host.querySelector<HTMLButtonElement>('button[aria-label="Clear all active chats"]')!.click())
       expect(setChatSettled.mock.calls).toEqual([['chat-2', true]])
+      // Closed, the list says nothing about a branch.
       act(() => host.querySelector<HTMLButtonElement>('button[aria-label="Collapse Active chats"]')!.click())
-      expect(host.querySelector('[data-testid="active-attention-strip"]')?.textContent).toContain('1 chat needs attention')
+      expect(host.querySelector('[data-testid="active-attention-strip"]')).toBeNull()
     } finally { act(() => root.unmount()); host.remove(); useAppStore.setState({ setChatSettled: original }) }
   })
 

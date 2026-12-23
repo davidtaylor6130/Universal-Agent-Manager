@@ -1381,6 +1381,7 @@ std::optional<ChatSession> uam::BuildTemporarySideChatCandidate(AppState& app, c
 	side.approval_mode = parent->approval_mode;
 	side.command_safety_tier = parent->command_safety_tier;
 	side.reasoning_effort = parent->reasoning_effort;
+	side.provider_option_choices = parent->provider_option_choices;
 	side.service_tier = parent->service_tier;
 	side.service_tier_explicit = parent->service_tier_explicit;
 	side.small_model_mode = parent->small_model_mode;
@@ -2089,6 +2090,7 @@ uam::ChatProviderSwitchResult uam::SwitchChatProvider(AppState& app, std::string
 	chat->provider_handoff_context = std::move(handoff_context);
 	chat->provider_handoff_session_id.clear();
 	chat->provider_id = provider->id;
+	chat->provider_option_choices.clear();
 	uam::provider_chat_defaults::ApplyToChat(app.settings, *chat);
 	// The chat keeps its own permission level and memory; only model, reasoning and speed come from the new provider's defaults.
 	uam::provider_chat_defaults::KeepPermissionLevel(*chat, previous_chat);

@@ -3485,6 +3485,42 @@ bool SendStartupModelIfNeeded(AcpSessionState& session, ChatSession& chat)
 	return true;
 }
 
+bool SendSavedConfigOptionIfNeeded(AcpSessionState& session, const ChatSession& chat)
+{
+	// A goal turn on its own model keeps that model's settings.
+	if (chat.provider_option_choices.empty() || !session.goal_turn_model_id.empty() ||
+	    !ProviderRuntimeRegistry::ResolveById(session.provider_id).IsGenericAcpSession()) return false;
+	for (const AcpConfigOptionState& option : session.available_config_options)
+	{
+		const auto saved = chat.provider_option_choices.find(option.id);
+		// A value this model does not offer stays saved for a model that does.
+		if (saved == chat.provider_option_choices.end() || saved->second == option.current_value ||
+		    std::ranges::none_of(option.choices, [&](const AcpConfigOptionChoiceState& choice) { return choice.value == saved->second; })) continue;
+		const int id = NextAcpRequestId(session, uam::acp_methods::kSessionSetConfigOption);
+		session.config_option_change_request_id = id;
+		session.config_option_change_id = option.id;
+		session.config_option_change_previous_value = option.current_value;
+		session.config_option_change_requested_value = saved->second;
+		if (!WriteAcpMessage(session, BuildSetConfigOptionRequest(id, session.session_id, option.id, saved->second)))
+		{
+			session.pending_request_methods.erase(id);
+			ClearAcpConfigOptionChangeRequest(session);
+		}
+		return true;
+	}
+	return false;
+}
+
+void KeepConfirmedConfigOption(AppState& app, AcpSessionState& session, ChatSession& chat)
+{
+	std::string& saved = chat.provider_option_choices[session.config_option_change_id];
+	const bool changed = saved != session.config_option_change_requested_value;
+	saved = session.config_option_change_requested_value;
+	ClearAcpConfigOptionChangeRequest(session);
+	// Saved now: a scheduled save would hold back a waiting message.
+	if (changed) SaveChatQuietly(app, chat);
+}
+
 static MemoryRecallIdentity MemoryRecallSnapshot(const AppState& app, const AcpSessionState& session, const ChatSession& chat)
 {
 	return {app.data_root, paths::Utf8PathString(paths::ResolveWorkspaceRootPath(app, chat)),
@@ -4225,7 +4261,7 @@ bool SendQueuedPromptIfReady(AppState& app, AcpSessionState& session, ChatSessio
 	{
 		return false;
 	}
-	if (SendStartupModelIfNeeded(session, chat))
+	if (SendStartupModelIfNeeded(session, chat) || SendSavedConfigOptionIfNeeded(session, chat))
 	{
 		return false;
 	}

@@ -16,7 +16,6 @@ import { readChatComposerDraft, removeComposerDrafts, writeChatComposerDraft } f
 import { resetOutgoingPresentation } from '../../utils/outgoingMessagePresentation'
 import { ManagedSubagentConversation } from '../chat/ManagedSubagentConversation'
 import { NativeConversation } from '../chat/SubagentPaneContent'
-import { configOptionBlockReason } from '../chat/Composer'
 import { composerInput, inputValue, inputDisabled, inputSelection, setInputSelection, setInputValue } from '../../test/composerInput'
 
 const realSendAcpPrompt = useAppStore.getState().sendAcpPrompt
@@ -4895,7 +4894,6 @@ describe('ChatView', () => {
     expect(dialog.textContent).toContain('Focused')
     expect(dialog.textContent).not.toContain('Any extra detail?')
     act(() => dialog.querySelector<HTMLInputElement>('input[type="radio"]')!.click())
-    act(() => Array.from(dialog.querySelectorAll('button')).find((button) => button.textContent === 'Next')!.click())
     const noteInput = dialog.querySelector<HTMLInputElement>('input[aria-label="Any extra detail?"]')!
     expect(noteInput).toBeTruthy()
     act(() => {
@@ -5046,7 +5044,6 @@ describe('ChatView', () => {
     const panel = () => host.querySelector<HTMLElement>('.qr-panel')!
     const radio = (label: string) => Array.from(panel().querySelectorAll<HTMLInputElement>('input[type="radio"]')).find((input) => input.closest('label')?.textContent?.includes(label))!
     act(() => radio('Broad').click())
-    act(() => Array.from(panel().querySelectorAll('button')).find((button) => button.textContent === 'Next')!.click())
     act(() => radio('Focused').click())
 
     setLifecycle('waitingPermission')
@@ -11066,16 +11063,10 @@ describe('ChatView', () => {
     } finally { chat.leave(); removeComposerDrafts(['chat-1']); useAppStore.setState({ markdownStoreEntries: [] }) }
   })
 
-  it('keeps effort choices available after a turn that failed but left its session running', () => {
-    const acp = { ...useAppStore.getState().acpBindingBySessionId['chat-1'], running: true, processing: false, processingStartedAtMs: null, pendingPermission: null, pendingUserInput: null }
-    expect(configOptionBlockReason({ ...acp, lifecycleState: 'error' }, 'OpenCode')).toBe('')
-    expect(configOptionBlockReason({ ...acp, running: false, lifecycleState: 'error' }, 'OpenCode')).toContain('OpenCode is not running')
-  })
-
   it.each([
-    { state: 'stopped', running: false, reason: 'OpenCode is not running in this chat. Send a message to start it, then choose.' },
-    { state: 'starting', running: true, reason: 'OpenCode is still starting. Choose again when it is ready.' },
-  ])('says why OpenCode effort cannot change while the provider is $state', async ({ state: lifecycleState, running, reason }) => {
+    { state: 'stopped', running: false, notice: 'Effort High will be used when OpenCode starts.' },
+    { state: 'starting', running: true, notice: 'Effort High requested.' },
+  ])('chooses OpenCode effort while the provider is $state and shows the saved choice', async ({ state: lifecycleState, running, notice }) => {
     const setAcpConfigOption = vi.fn(() => Promise.resolve(true))
     useAppStore.setState((state) => ({
       setAcpConfigOption,
@@ -11086,17 +11077,24 @@ describe('ChatView', () => {
       { id: 'effort', name: 'Effort', description: '', category: 'thought_level', currentValue: 'low', options: [{ value: 'low', name: 'Low', description: '' }, { value: 'high', name: 'High', description: '' }] },
     ] })
     const chat = await openChat()
+    const trigger = () => chat.host.querySelector<HTMLButtonElement>('button[aria-label="Effort"]')!
     try {
-      const trigger = chat.host.querySelector<HTMLButtonElement>('button[aria-label="Effort"]')!
-      act(() => trigger.click())
-      expect(document.body.textContent).toContain(reason)
+      expect(trigger().textContent).toContain('Low')
+      act(() => trigger().click())
       const high = Array.from(document.body.querySelectorAll<HTMLElement>('[role="option"]')).find((option) => option.textContent?.startsWith('High'))!
       await act(async () => { high.click(); await Promise.resolve() })
+      expect(setAcpConfigOption).toHaveBeenCalledExactlyOnceWith('chat-1', 'effort', 'high')
       setDraftText(chat.host, '/variants high')
       await act(async () => { sendButton(chat.host).click(); await Promise.resolve() })
-      expect(setAcpConfigOption).not.toHaveBeenCalled()
-      expect(reportedText()).toContain(reason)
+      expect(setAcpConfigOption).toHaveBeenCalledTimes(2)
+      expect(reportedText()).toContain(notice)
     } finally { chat.leave(); removeComposerDrafts(['chat-1']) }
+    // A choice this model does not offer leaves the provider's own value showing.
+    for (const [effort, shown] of [['high', 'High'], ['maximum', 'Low']]) {
+      useAppStore.setState((state) => ({ sessions: state.sessions.map((session) => session.id === 'chat-1' ? { ...session, providerOptionChoices: { effort } } : session) }))
+      const reopened = await openChat()
+      try { expect(reopened.host.querySelector('button[aria-label="Effort"]')?.textContent).toContain(shown) } finally { reopened.leave() }
+    }
   })
 
   it('does not block normal text paste in the composer', async () => {

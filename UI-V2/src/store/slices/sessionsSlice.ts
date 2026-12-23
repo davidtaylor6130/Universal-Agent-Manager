@@ -3537,7 +3537,10 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
         reportRefusal(title, 'The provider no longer offers that choice.', onFailure)
         return false
       }
-      if (!isCefContext()) return false
+      if (!isCefContext()) {
+        set((state) => ({ sessions: state.sessions.map((session) => session.id === sessionId ? { ...session, providerOptionChoices: { ...session.providerOptionChoices, [configId]: value } } : session) }))
+        return true
+      }
       const response = await sendToCEF({
         action: 'setAcpConfigOption',
         payload: { chatId: sessionId, configId, value },

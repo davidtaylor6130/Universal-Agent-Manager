@@ -132,6 +132,7 @@ export interface CppChat {
   modelId?: string
   reviewerModelId?: string
   reasoningEffort?: string
+  providerOptionChoices?: Record<string, string>
   serviceTier?: string
   serviceTierExplicit?: boolean
   approvalMode?: string

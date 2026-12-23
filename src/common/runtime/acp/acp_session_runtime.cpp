@@ -23,6 +23,7 @@
 
 #include "app/chat_domain_service.h"
 #include "app/chat_lifecycle_service.h"
+#include "app/runtime_orchestration_services.h"
 #include "common/chat/conversation_handoff.h"
 #include "common/runtime/terminal/terminal_provider_cli.h"
 #include "app/agent_definition_service.h"
@@ -7978,7 +7979,17 @@ For desktop observation and input, use only the provider's built-in controller; 
 		AcpSessionState* session = FindAcpSessionForChat(app, chat_id);
 		if (session == nullptr || !session->running || !session->session_ready || session->session_id.empty())
 		{
-			if (error_out != nullptr) *error_out = "ACP session is not ready.";
+			// Nothing to ask yet: the choice is saved with the chat and sent before the next message.
+			ChatSession* chat = ChatDomainService().FindChatById(app, chat_id);
+			if (chat == nullptr)
+			{
+				if (error_out != nullptr) *error_out = "Chat not found.";
+				return false;
+			}
+			std::map<std::string, std::string> previous = chat->provider_option_choices;
+			chat->provider_option_choices[config_id] = value;
+			if (ChatHistorySyncService().SaveChatWithStatus(app, *chat, "", "", error_out)) return true;
+			chat->provider_option_choices = std::move(previous);
 			return false;
 		}
 		if (uam::AcpSessionHasCancelableWork(*session) || session->config_option_change_request_id != 0 || session->reasoning_change_request_id != 0 || session->mode_change_request_id != 0 || session->model_change_request_id != 0 || session->awaiting_model_config_options)
