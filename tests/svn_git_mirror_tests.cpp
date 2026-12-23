@@ -1700,6 +1700,12 @@ namespace
 		Check(Trimmed(f.Git({"rev-parse", "refs/remotes/svn/trunk"}, repository)) == Trimmed(f.Git({"rev-parse", "HEAD"}, worktree)), "the chat sees its own commit upstream");
 		state = uam::ReadSvnGitMirrorChatState(f.Scope(), repository, "uam/chat-1", f.runner);
 		Check(state.ok && state.commits.empty(), "nothing is left to publish");
+		// The mirror's own records name a published commit even when the chat's references do not show it.
+		const std::string sent = published.published[0].first;
+		Check(uam::SvnGitMirrorPublished({f.data}, repository, {sent}, f.runner) && !uam::SvnGitMirrorPublished({f.data}, repository, {shown}, f.runner), "a published commit is known by the mirror's record");
+		LeavePublishInProgress(published, "trunk", shown, 4, "awaiting-pull");
+		Check(uam::SvnGitMirrorPublished({f.data}, repository, {shown}, f.runner), "so is one that waits for a pull");
+		fs::remove(published.git_dir.parent_path() / "publish-journal.json");
 		const auto plain = uam::ReadSvnGitMirrorChatState(f.Scope(), f.root, "main", f.runner);
 		Check(plain.ok && !plain.mirror, "a folder that is no chat repository is not in the mode");
 		std::cout << "PASS: MirrorChatWorksInItsOwnCloneAndPublishesWhatWasShown\n";

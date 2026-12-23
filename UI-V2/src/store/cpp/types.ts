@@ -248,6 +248,8 @@ export interface GitTurnCheckpointResult {
   parentSha: string
   /** Commits made during the turn, newest first, as "<short id> <subject>". */
   commits?: string[]
+  /** How many there are; `commits` names at most the newest 50. */
+  commitCount?: number
   /** Why those commits cannot be undone; empty when they can. */
   undoCommitsBlocked?: string
   /** What rolling back changes when those commits are kept; empty when the turn left nothing else. */

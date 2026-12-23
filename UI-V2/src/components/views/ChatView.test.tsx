@@ -10518,10 +10518,11 @@ describe('ChatView', () => {
   it.each([
     { title: 'undoes the commit by default', preferred: true, blocked: '', left: ' app.txt | 2 +-', ticked: true, undo: true },
     { title: 'keeps the commit when that is preferred', preferred: false, blocked: '', left: ' app.txt | 2 +-', ticked: false, undo: false },
+    { title: 'counts more commits than it names', preferred: true, blocked: '', left: ' app.txt | 2 +-', ticked: true, undo: true, count: 60 },
     { title: 'keeps a pushed commit', preferred: true, blocked: 'Already pushed.', left: ' app.txt | 2 +-', ticked: false, undo: false },
     { title: 'has nothing to do when a kept commit is all the turn left', preferred: true, blocked: 'Already published to SVN.', left: '', ticked: false, undo: null },
-  ])('names a commit made during the turn: $title', async ({ preferred, blocked, left, ticked, undo }) => {
-    const answer = { message: 'Rolled back.', diff: ' app.txt | 2 +-\n made.txt | 1 +', diffKeepingCommits: left, commits: ['1234567 Add made'], undoCommitsBlocked: blocked, reachesTurnStart: true, checkpointSha: 'a'.repeat(40), parentSha: 'b'.repeat(40) }
+  ])('names a commit made during the turn: $title', async ({ preferred, blocked, left, ticked, undo, count = 1 }) => {
+    const answer = { message: 'Rolled back.', diff: ' app.txt | 2 +-\n made.txt | 1 +', diffKeepingCommits: left, commits: ['1234567 Add made'], commitCount: count, undoCommitsBlocked: blocked, reachesTurnStart: true, checkpointSha: 'a'.repeat(40), parentSha: 'b'.repeat(40) }
     const rollbackChatTurn = vi.fn(() => Promise.resolve(answer))
     useAppStore.setState((state) => ({
       gitRollbackUndoCommits: preferred,
@@ -10540,8 +10541,8 @@ describe('ChatView', () => {
     const dialog = document.body.querySelector('[role="alertdialog"]')!
     const box = dialog.querySelector<HTMLInputElement>('input[type="checkbox"]')!
     const confirm = Array.from(dialog.querySelectorAll('button')).find((button) => button.textContent === 'Roll back turn')!
-    expect(dialog.textContent).toContain('The agent made a commit during this turn:1234567 Add made')
-    expect(box.closest('label')?.textContent).toBe('Also undo that commit')
+    expect(dialog.textContent).toContain(count === 1 ? 'The agent made a commit during this turn:1234567 Add made' : 'The agent made 60 commits during this turn:1234567 Add madeand 59 more')
+    expect(box.closest('label')?.textContent).toBe(count === 1 ? 'Also undo that commit' : 'Also undo those commits')
     expect(box.checked).toBe(ticked)
     expect(box.disabled).toBe(blocked !== '')
     if (blocked) expect(dialog.textContent).toContain(blocked)

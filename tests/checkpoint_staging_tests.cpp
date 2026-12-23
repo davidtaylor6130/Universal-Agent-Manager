@@ -297,6 +297,43 @@ UAM_TEST(TurnRollbackNamesTheAgentsCommitsAndUndoesThemOnlyWhenAsked)
 	UAM_ASSERT(fs::exists(fixture.worktree / "left.txt"));
 	UAM_ASSERT(fixture.service.RollbackTurn(fixture.app, fixture.Chat(), reply).ok);
 	UAM_ASSERT_EQ(fixture.Git("rev-parse HEAD"), committed);
+	UAM_ASSERT(RunGitForTest(fixture.worktree, "update-ref -d refs/remotes/svn/trunk"));
+
+	// UAM's own checkpoint stays as well once it was pushed with the branch.
+	reply = fixture.Turn([&] { UAM_ASSERT(uam::io::WriteTextFile(fixture.worktree / "edited.txt", "edited\n")); });
+	UAM_ASSERT(fixture.service.PreviewTurnRollback(fixture.app, fixture.Chat(), reply).ok);
+	UAM_ASSERT(RunGitForTest(fixture.worktree, "push origin HEAD:refs/heads/edited"));
+	UAM_ASSERT_EQ(fixture.service.RollbackTurn(fixture.app, fixture.Chat(), reply).message, std::string("Already pushed. This turn can no longer be rolled back."));
+	UAM_ASSERT(fs::exists(fixture.worktree / "edited.txt"));
+
+	// A clone of one branch keeps no reference for a push to another, and a server that cannot be asked is no permission.
+	UAM_ASSERT(RunGitForTest(fixture.worktree, "config --replace-all remote.origin.fetch +refs/heads/main:refs/remotes/origin/main"));
+	reply = fixture.Turn([&] { fixture.Commit("narrow.txt", "Add narrow"); });
+	UAM_ASSERT(fixture.service.PreviewTurnRollback(fixture.app, fixture.Chat(), reply).undo_commits_blocked.empty());
+	UAM_ASSERT(RunGitForTest(fixture.worktree, "push origin HEAD:refs/heads/narrow"));
+	UAM_ASSERT_EQ(fixture.service.PreviewTurnRollback(fixture.app, fixture.Chat(), reply).undo_commits_blocked, std::string("Already pushed."));
+	UAM_ASSERT(RunGitForTest(fixture.worktree, "remote set-url origin " + ShellQuoteForTest((fixture.temp.root / "gone.git").string())));
+	UAM_ASSERT_EQ(fixture.service.PreviewTurnRollback(fixture.app, fixture.Chat(), reply).undo_commits_blocked, std::string("UAM could not check whether the commits were pushed."));
+	// Only the commits are in doubt: a turn without any still rolls back.
+	reply = fixture.Turn([&] { UAM_ASSERT(uam::io::WriteTextFile(fixture.worktree / "offline.txt", "offline\n")); });
+	UAM_ASSERT(fixture.service.RollbackTurn(fixture.app, fixture.Chat(), reply).ok);
+	UAM_ASSERT(!fs::exists(fixture.worktree / "offline.txt"));
+}
+
+UAM_TEST(TurnRollbackKeepsAFileTheTurnStoppedTracking)
+{
+	if (!GitAvailableForTests()) return;
+	TurnFixture fixture;
+	fixture.Turn([&] { fixture.Commit("local.env", "Add settings"); });
+	const int reply = fixture.Turn([&]
+	{
+		UAM_ASSERT(RunGitForTest(fixture.worktree, "rm --cached local.env"));
+		fixture.Commit(".gitignore", "local.env");
+	});
+	UAM_ASSERT(uam::io::WriteTextFile(fixture.worktree / "local.env", "private value\n"));
+	const uam::GitTurnCheckpointResult refused = fixture.service.RollbackTurn(fixture.app, fixture.Chat(), reply, true);
+	UAM_ASSERT(!refused.ok && refused.message.find("local.env") != std::string::npos);
+	UAM_ASSERT_EQ(uam::io::ReadTextFile(fixture.worktree / "local.env"), std::string("private value\n"));
 }
 
 UAM_TEST(BranchFromAMessageKeepsTheAgentsOwnCommits)

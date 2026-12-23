@@ -35,6 +35,8 @@ namespace uam
 		/// SVN's own default when the configuration sets no `global-ignores` (svn 1.14).
 		constexpr std::string_view kSvnDefaultGlobalIgnores = "*.o *.lo *.la *.al .libs *.so *.so.[0-9]* *.a *.pyc *.pyo __pycache__ *.rej *~ #*# .#* .*.swp .DS_Store [Tt]humbs.db";
 		constexpr std::string_view kUpstreamPrefix = "refs/uam-svn/upstream";
+		constexpr const char* kRevisionMapFile = "revmap.jsonl";
+		constexpr const char* kPublishJournalFile = "publish-journal.json";
 		constexpr std::string_view kStartPrefix = "refs/uam-svn/start";
 		constexpr std::size_t kArgumentChunk = 200;
 		constexpr std::string_view kCommitProperty = "uam:git-commit";
@@ -774,8 +776,8 @@ namespace uam
 			// ----- Paths of the mirror.
 
 			fs::path StatePath() const { return m_home / "state.json"; }
-			fs::path RevisionMapPath() const { return m_home / "revmap.jsonl"; }
-			fs::path JournalPath() const { return m_home / "publish-journal.json"; }
+			fs::path RevisionMapPath() const { return m_home / kRevisionMapFile; }
+			fs::path JournalPath() const { return m_home / kPublishJournalFile; }
 			fs::path Bridge(const std::string& svn_path) const { return m_home / "bridges" / HashName(svn_path); }
 			fs::path Index(const std::string& svn_path) const { return m_home / ("index-" + HashName(svn_path)); }
 			/// Present while the bridge is being moved between revisions; a later operation that finds it restages in full.
@@ -2675,6 +2677,25 @@ namespace uam
 		// Only a mirror UAM owns: <data-root>/svn-mirrors/<hash>/mirror.git.
 		if (relative.empty() || relative.begin() == relative.end() || *relative.begin() == ".." || mirror.filename() != "mirror.git") return {};
 		return mirror;
+	}
+
+	bool SvnGitMirrorPublished(const AppPathsForMirror& paths, const fs::path& repository, const std::vector<std::string>& commits, const SvnGitMirrorRunner& run)
+	{
+		const fs::path mirror = SvnGitMirrorOfChatRepository(paths, repository, run);
+		if (mirror.empty()) return false;
+		const auto records = [&](const char* file, const char* key)
+		{
+			std::string text;
+			if (!ReadFileBytes(mirror.parent_path() / file, text)) return false;
+			std::istringstream lines(text);
+			for (std::string line; std::getline(lines, line);)
+			{
+				const Json value = Json::parse(line, nullptr, false);
+				if (value.is_object() && value.contains(key) && value[key].is_string() && std::ranges::find(commits, value[key].get<std::string>()) != commits.end()) return true;
+			}
+			return false;
+		};
+		return records(kRevisionMapFile, "published_from") || records(kPublishJournalFile, "commit");
 	}
 
 	bool RefreshSvnGitMirrorChatRepository(const fs::path& repository, const SvnGitMirrorRunner& run, std::string& error)

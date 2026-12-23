@@ -143,7 +143,7 @@ namespace
 	nlohmann::json SerializeTurnCheckpointResult(const uam::GitTurnCheckpointResult& result)
 	{
 		return {{"message", result.message}, {"diff", result.diff}, {"checkpointSha", result.checkpoint_sha}, {"parentSha", result.parent_sha},
-		    {"commits", result.commits}, {"undoCommitsBlocked", result.undo_commits_blocked}, {"diffKeepingCommits", result.diff_keeping_commits},
+		    {"commits", result.commits}, {"commitCount", result.commit_count}, {"undoCommitsBlocked", result.undo_commits_blocked}, {"diffKeepingCommits", result.diff_keeping_commits},
 		    {"reachesTurnStart", result.reaches_turn_start}};
 	}
 

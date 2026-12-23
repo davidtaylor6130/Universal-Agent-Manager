@@ -439,20 +439,19 @@ const parentViewportVisits = new Map<string, ParentViewportDetails & { top: numb
 
 const receiptRetryAvailable = (prompt: AcpQueuedPrompt) => prompt.retryAllowed === true || (prompt.retryAllowed !== false && Number.isSafeInteger(prompt.existingUserMessageIndex) && prompt.existingUserMessageIndex! >= 0)
 
-/** Composer tab that enters and leaves with the shared subagent disclosure motion; reduced motion skips the exit wait. */
-interface TurnRollback { messageIndex: number; diff: string; diffKeepingCommits: string; commits: string[]; undoBlocked: string; undoCommits: boolean; reachesTurnStart: boolean }
+interface TurnRollback { messageIndex: number; diff: string; diffKeepingCommits: string; commits: string[]; commitCount: number; undoBlocked: string; undoCommits: boolean; reachesTurnStart: boolean }
 
 /** What rolling a turn back changes, and the choice about commits the agent made during it. */
 function TurnRollbackDetails({ rollback, onUndoCommitsChange }: { rollback: TurnRollback; onUndoCommitsChange: (undoCommits: boolean) => void }) {
   const reasonId = useId()
-  const { commits, undoCommits, undoBlocked, diffKeepingCommits, reachesTurnStart } = rollback
-  const one = commits.length === 1
+  const { commits, commitCount, undoCommits, undoBlocked, diffKeepingCommits, reachesTurnStart } = rollback
+  const one = commitCount === 1
   const keeping = commits.length > 0 && !undoCommits
   const kept = one ? 'the commit is kept' : 'the commits are kept'
   return <div className="grid gap-2">
     {commits.length > 0 && <>
-      <p>{one ? 'The agent made a commit during this turn:' : `The agent made ${commits.length} commits during this turn:`}</p>
-      <ul className="max-h-24 overflow-y-auto font-mono text-xs">{commits.map((commit) => <li key={commit} className="truncate" title={commit}>{commit}</li>)}</ul>
+      <p>{one ? 'The agent made a commit during this turn:' : `The agent made ${commitCount} commits during this turn:`}</p>
+      <ul className="max-h-24 overflow-y-auto font-mono text-xs">{commits.map((commit) => <li key={commit} className="truncate" title={commit}>{commit}</li>)}{commitCount > commits.length && <li>and {commitCount - commits.length} more</li>}</ul>
       <label className="flex items-center gap-2" style={{ color: undoBlocked ? 'var(--text-3)' : 'var(--text)' }}>
         <input type="checkbox" className="uam-rv-check" style={{ marginTop: 0 }} checked={undoCommits} disabled={Boolean(undoBlocked)} aria-describedby={undoBlocked ? reasonId : undefined} onChange={(event) => onUndoCommitsChange(event.currentTarget.checked)} />
         {one ? 'Also undo that commit' : 'Also undo those commits'}
@@ -470,6 +469,7 @@ function TurnRollbackDetails({ rollback, onUndoCommitsChange }: { rollback: Turn
   </div>
 }
 
+/** Composer tab that enters and leaves with the shared subagent disclosure motion; reduced motion skips the exit wait. */
 function ComposerTab({ open, children }: { open: boolean; children: ReactElement<{ className?: string; 'data-state'?: string }> }) {
   const { mounted, closing } = usePresence(open)
   const last = useRef(children)
@@ -2281,6 +2281,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
       diff: preview.diff || 'This checkpoint contains repository changes.',
       diffKeepingCommits: preview.diffKeepingCommits ?? '',
       commits: preview.commits ?? [],
+      commitCount: preview.commitCount ?? preview.commits?.length ?? 0,
       undoBlocked: preview.undoCommitsBlocked ?? '',
       undoCommits: !preview.undoCommitsBlocked && useAppStore.getState().gitRollbackUndoCommits,
       reachesTurnStart: preview.reachesTurnStart ?? false,

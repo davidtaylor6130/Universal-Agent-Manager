@@ -214,6 +214,19 @@ namespace uam
 			return true;
 		}
 
+		/// A Git command that may reach a server but never prompts or runs user hooks; the environment affects only this child command.
+		std::string UnattendedGitCommand(const std::filesystem::path& repository, const std::string& arguments)
+		{
+#if defined(_WIN32)
+			const std::string environment = "set \"GIT_TERMINAL_PROMPT=0\" && set \"GIT_ASKPASS=\" && set \"SSH_ASKPASS=\" && set \"SSH_ASKPASS_REQUIRE=never\" && set \"GIT_SSH_COMMAND=ssh -oBatchMode=yes -oStrictHostKeyChecking=yes\" && ";
+			const std::string hooks = "NUL";
+#else
+			const std::string environment = "GIT_TERMINAL_PROMPT=0 GIT_ASKPASS='' SSH_ASKPASS='' SSH_ASKPASS_REQUIRE=never GIT_SSH_COMMAND='ssh -oBatchMode=yes -oStrictHostKeyChecking=yes' ";
+			const std::string hooks = "/dev/null";
+#endif
+			return environment + BuildGitCommandInDirectory(repository, "-c credential.interactive=false -c core.askPass= -c core.hooksPath=" + uam::shell::EscapeArg(hooks) + " " + arguments);
+		}
+
 		bool PullCheckedOutBase(const std::filesystem::path& repository, const std::string& configured_base, std::string& error, std::string& warning, std::stop_token stop)
 		{
 			std::string branch, tracking, dirty;
@@ -264,17 +277,8 @@ namespace uam
 					return true;
 				}
 			}
-			// Automatic preparation never prompts or runs user hooks; environment overrides affect only this child command.
-#if defined(_WIN32)
-			const std::string environment = "set \"GIT_TERMINAL_PROMPT=0\" && set \"GIT_ASKPASS=\" && set \"SSH_ASKPASS=\" && set \"SSH_ASKPASS_REQUIRE=never\" && set \"GIT_SSH_COMMAND=ssh -oBatchMode=yes -oStrictHostKeyChecking=yes\" && ";
-			const std::string hooks = "NUL";
-#else
-			const std::string environment = "GIT_TERMINAL_PROMPT=0 GIT_ASKPASS='' SSH_ASKPASS='' SSH_ASKPASS_REQUIRE=never GIT_SSH_COMMAND='ssh -oBatchMode=yes -oStrictHostKeyChecking=yes' ";
-			const std::string hooks = "/dev/null";
-#endif
-			const std::string command = environment + BuildGitCommandInDirectory(repository,
-			    "-c credential.interactive=false -c core.askPass= -c core.hooksPath=" + uam::shell::EscapeArg(hooks) +
-			    " pull --ff-only --no-rebase --no-autostash --recurse-submodules=no");
+			// Automatic preparation never prompts or runs user hooks.
+			const std::string command = UnattendedGitCommand(repository, "pull --ff-only --no-rebase --no-autostash --recurse-submodules=no");
 			const ProcessExecutionResult result = RunCommand(command, kVcsCommandTimeoutMs, stop);
 			if (!CommandSucceeded(result))
 			{ error = CommandOutputAndErrorOr(result, "Pull before chat failed; no chat workspace was created."); return false; }
@@ -3685,37 +3689,62 @@ namespace uam
 		struct TurnCommits
 		{
 			std::string end; ///< The last commit that UAM did not make.
-			std::vector<std::string> named;
-			std::string oldest; ///< The first commit on the chat's own line of history after the start.
+			std::vector<std::string> named; ///< The newest of them, for people to read.
+			std::vector<std::string> ids; ///< All of them on the chat's own line of history, newest first; a merged branch counts as its merge.
 		};
 
-		bool ReadTurnCommits(const std::filesystem::path& worktree, const std::string& start, const std::string& checkpoint, TurnCommits& commits, std::string* error)
+		bool ReadTurnCommits(const std::filesystem::path& worktree, const std::string& chat_id, const std::string& start, const std::string& checkpoint, TurnCommits& commits, std::string* error)
 		{
 			std::string subject;
 			if (!GitOutput(worktree, "show -s --no-show-signature --format=%s " + uam::shell::EscapeArg(checkpoint), &subject, error)) return false;
 			commits.end = checkpoint;
-			if (subject.starts_with(kCheckpointSubjectPrefix) && !GitOutput(worktree, "rev-parse --verify " + uam::shell::EscapeArg(checkpoint + "^1"), &commits.end, error)) return false;
+			if (subject.starts_with(std::string(kCheckpointSubjectPrefix) + chat_id + " turn ") && !GitOutput(worktree, "rev-parse --verify " + uam::shell::EscapeArg(checkpoint + "^1"), &commits.end, error)) return false;
 			if (commits.end == start) return true;
 			std::string listed, line_of_history;
 			const std::string range = uam::shell::EscapeArg(start + ".." + commits.end);
-			if (!GitOutput(worktree, "log --max-count=50 --no-show-signature --no-decorate --no-color --oneline " + range, &listed, error) ||
+			if (!GitOutput(worktree, "log --first-parent --max-count=50 --no-show-signature --no-decorate --no-color --oneline " + range, &listed, error) ||
 			    !GitOutput(worktree, "rev-list --first-parent " + range, &line_of_history, error)) return false;
 			std::istringstream lines(listed);
 			for (std::string line; std::getline(lines, line);)
 				if (!uam::strings::Trim(line).empty()) commits.named.push_back(uam::strings::Trim(line));
-			commits.oldest = uam::strings::Trim(line_of_history.substr(line_of_history.find_last_of('\n') + 1));
+			std::istringstream ids(line_of_history);
+			for (std::string id; std::getline(ids, id);)
+				if (id = uam::strings::Trim(id); IsGitObjectId(id)) commits.ids.push_back(id);
 			return true;
 		}
 
-		/// Undoing a commit that others can already have would only make the two histories differ.
-		std::string UndoTurnCommitsRefusal(const std::filesystem::path& worktree, const std::string& start, const TurnCommits& commits)
+		constexpr std::string_view kPushedUnknown = "UAM could not check whether the commits were pushed.";
+		constexpr std::string_view kPublishedToSvn = "Already published to SVN.";
+
+		/// Why others can already have one of these commits (newest first, one line of history); empty when nothing says so.
+		/// Undoing such a commit would only make the two histories differ.
+		std::string PublishedReason(const std::filesystem::path& data_root, const std::filesystem::path& worktree, const std::vector<std::string>& ids)
 		{
-			std::string refs;
-			if (!CommandSucceeded(RunCommand(BuildGitCommandInDirectory(worktree, "merge-base --is-ancestor " + uam::shell::EscapeArg(start) + " " + uam::shell::EscapeArg(commits.end)))) || !IsGitObjectId(commits.oldest) ||
-			    !GitOutput(worktree, "for-each-ref --format=" + uam::shell::EscapeArg("%(refname)") + " --contains " + uam::shell::EscapeArg(commits.oldest) + " refs/remotes", &refs))
-				return "UAM could not check whether the commits were pushed.";
-			if (refs.empty()) return {};
-			return refs.starts_with("refs/remotes/svn") ? "Already published to SVN." : "Already pushed.";
+			std::string refs, remotes;
+			if (ids.empty() || !GitOutput(worktree, "for-each-ref --format=" + uam::shell::EscapeArg("%(refname)") + " --contains " + uam::shell::EscapeArg(ids.back()) + " refs/remotes", &refs) ||
+			    !GitOutput(worktree, "remote", &remotes)) return std::string(kPushedUnknown);
+			if (!refs.empty()) return std::string(refs.starts_with("refs/remotes/svn") ? kPublishedToSvn : "Already pushed.");
+			// A commit SVN has can wait for a Pull before the chat's own references show it.
+			if (SvnGitMirrorPublished({data_root}, worktree, ids, CreateSvnGitMirrorRunner())) return std::string(kPublishedToSvn);
+			std::istringstream names(remotes);
+			for (std::string name; std::getline(names, name);)
+			{
+				name = uam::strings::Trim(name);
+				if (name.empty()) continue;
+				// A clone of a single branch keeps no reference for what is pushed to another, so the server has to be asked.
+				const std::string fetched = RunCommand(BuildGitCommandInDirectory(worktree, "config --get-all " + uam::shell::EscapeArg("remote." + name + ".fetch"))).output;
+				if (fetched.find("refs/heads/*:") != std::string::npos || fetched.find("refs/uam-svn/") != std::string::npos) continue;
+				const ProcessExecutionResult heads = RunCommand(UnattendedGitCommand(worktree, "ls-remote --heads -- " + uam::shell::EscapeArg(name)), 10000);
+				if (!CommandSucceeded(heads) || heads.output_truncated) return std::string(kPushedUnknown);
+				if (std::ranges::any_of(ids, [&](const std::string& id) { return heads.output.find(id) != std::string::npos; })) return "Already pushed.";
+			}
+			return {};
+		}
+
+		std::string UndoTurnCommitsRefusal(const std::filesystem::path& data_root, const std::filesystem::path& worktree, const std::string& start, const TurnCommits& commits)
+		{
+			if (!CommandSucceeded(RunCommand(BuildGitCommandInDirectory(worktree, "merge-base --is-ancestor " + uam::shell::EscapeArg(start) + " " + uam::shell::EscapeArg(commits.end))))) return std::string(kPushedUnknown);
+			return PublishedReason(data_root, worktree, commits.ids);
 		}
 
 		std::string CountOfCommits(const std::size_t count) { return count == 1 ? "1 commit" : std::to_string(count) + " commits"; }
@@ -3882,11 +3911,20 @@ namespace uam
 			break;
 		}
 		TurnCommits commits;
-		if (!ReadTurnCommits(worktree, result.parent_sha, result.checkpoint_sha, commits, &result.message)) return result;
-		if (!commits.named.empty())
+		if (!ReadTurnCommits(worktree, chat.id, result.parent_sha, result.checkpoint_sha, commits, &result.message)) return result;
+		// UAM's own checkpoint is a commit like any other once it was pushed or published with the branch. Not knowing, as when
+		// offline, is no reason to keep it: undoing it loses nothing that the turn's diff does not show.
+		if (commits.end != result.checkpoint_sha)
+			if (const std::string published = PublishedReason(app.data_root, worktree, {result.checkpoint_sha}); !published.empty() && published != kPushedUnknown)
+			{
+				result.message = published + " This turn can no longer be rolled back.";
+				return result;
+			}
+		if (!commits.ids.empty())
 		{
 			result.commits = std::move(commits.named);
-			result.undo_commits_blocked = UndoTurnCommitsRefusal(worktree, result.parent_sha, commits);
+			result.commit_count = commits.ids.size();
+			result.undo_commits_blocked = UndoTurnCommitsRefusal(app.data_root, worktree, result.parent_sha, commits);
 			if (commits.end != result.checkpoint_sha && !changes_since(commits.end, result.diff_keeping_commits)) return result;
 		}
 		result.ok = true;
@@ -3919,7 +3957,7 @@ namespace uam
 		if (keep_commits)
 		{
 			TurnCommits commits;
-			if (!ReadTurnCommits(worktree, result.parent_sha, result.checkpoint_sha, commits, &result.message) || commits.end == result.checkpoint_sha)
+			if (!ReadTurnCommits(worktree, chat.id, result.parent_sha, result.checkpoint_sha, commits, &result.message) || commits.end == result.checkpoint_sha)
 			{
 				result.ok = result.changed = false;
 				if (commits.end == result.checkpoint_sha) result.message = "This turn left only commits, so there is nothing to roll back while they are kept.";
@@ -3928,6 +3966,13 @@ namespace uam
 			result.head_sha = commits.end;
 		}
 
+		// A file the turn stopped tracking is only on disk now, and resetting would put its old content over it.
+		if (std::string refusal = GitResetOverwriteRefusal(LocalGitRunner(worktree, {}), result.head_sha); !refusal.empty())
+		{
+			result.ok = result.changed = false;
+			result.message = std::move(refusal);
+			return result;
+		}
 		if (!GitCommand(worktree, "reset --hard " + uam::shell::EscapeArg(result.head_sha), &result.message))
 		{
 			result.ok = false;
@@ -3944,9 +3989,9 @@ namespace uam
 			return result;
 		}
 		result.ok = true;
-		const std::string count = CountOfCommits(result.commits.size());
+		const std::string count = CountOfCommits(result.commit_count);
 		result.message = result.commits.empty() ? (result.reaches_turn_start ? "Rolled the isolated worktree back to before this turn." : "Rolled back the changes this turn left uncommitted.")
-		    : keep_commits ? "Rolled back this turn's uncommitted changes. " + count + " made during it " + (result.commits.size() == 1 ? "was" : "were") + " kept."
+		    : keep_commits ? "Rolled back this turn's uncommitted changes. " + count + " made during it " + (result.commit_count == 1 ? "was" : "were") + " kept."
 		    : "Rolled the isolated worktree back to before this turn and undid " + count + " made during it.";
 		return result;
 	}

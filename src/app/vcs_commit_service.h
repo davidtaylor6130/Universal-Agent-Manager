@@ -279,6 +279,8 @@ namespace uam
 	/// <summary>Why merging `ref` into the current branch would lose local files, naming them; empty when it would not. Git
 	/// silently replaces or deletes ignored files in a merge's way, so every merge UAM runs checks this first.</summary>
 	std::string GitMergeOverwriteRefusal(const VcsCommandRunner& run, const std::string& ref);
+	/// <summary>The same for resetting a worktree without tracked changes to `ref`.</summary>
+	std::string GitResetOverwriteRefusal(const VcsCommandRunner& run, const std::string& ref);
 
 	std::string VcsTypeToString(VcsType type);
 	VcsType VcsTypeFromString(std::string_view value);

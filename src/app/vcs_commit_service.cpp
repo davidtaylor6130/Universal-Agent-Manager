@@ -3551,9 +3551,10 @@ namespace uam
 		};
 	}
 
-	std::string GitMergeOverwriteRefusal(const VcsCommandRunner& run, const std::string& ref)
+	namespace
 	{
-		const auto changes = [&](const std::string& filter, const std::vector<std::string>& range, std::vector<GitRawChange>& found)
+		/// Raw changes that `filter` selects; returns why they could not be listed, or nothing.
+		std::string ListGitRawChanges(const VcsCommandRunner& run, const std::string& filter, const std::vector<std::string>& range, std::vector<GitRawChange>& found)
 		{
 			std::vector<std::string> selection{"--diff-filter=" + filter};
 			selection.insert(selection.end(), range.begin(), range.end());
@@ -3562,8 +3563,19 @@ namespace uam
 			if (!CommandSucceeded(listed) || listed.output_truncated)
 				return listed.canceled ? std::string("Canceled.") : listed.output_truncated ? std::string(kUntrackedUnchecked) : CommandOutputAndErrorOr(listed, std::string(kUntrackedUnchecked));
 			found = ParseGitRawDiff(listed.output);
-			return std::string{};
-		};
+			return {};
+		}
+	}
+
+	std::string GitResetOverwriteRefusal(const VcsCommandRunner& run, const std::string& ref)
+	{
+		std::vector<GitRawChange> incoming;
+		if (std::string error = ListGitRawChanges(run, "ADT", {"HEAD", ref}, incoming); !error.empty()) return error;
+		return UntrackedOverwriteRefusal(run, incoming, "this rollback");
+	}
+
+	std::string GitMergeOverwriteRefusal(const VcsCommandRunner& run, const std::string& ref)
+	{
 		// Git 2.38 and later can name the tree a merge produces, conflicts included, so files moved with a renamed folder count too.
 		std::string tree;
 		const ProcessExecutionResult predicted = run({"merge-tree", "--write-tree", "--name-only", "--no-messages", "HEAD", ref}, kVcsMergeTimeoutMs);
@@ -3575,12 +3587,12 @@ namespace uam
 				if (line = uam::strings::Trim(line); IsGitObjectId(line)) tree = line;
 		}
 		std::vector<GitRawChange> incoming;
-		if (std::string error = changes("ADT", {"HEAD", tree.empty() ? ref : tree}, incoming); !error.empty()) return error;
+		if (std::string error = ListGitRawChanges(run, "ADT", {"HEAD", tree.empty() ? ref : tree}, incoming); !error.empty()) return error;
 		if (tree.empty())
 		{
 			// An older Git: a file only the other branch has is written only if that branch changed it since they parted.
 			std::vector<GitRawChange> changed;
-			if (std::string error = changes("d", {"HEAD..." + ref}, changed); !error.empty()) return error;
+			if (std::string error = ListGitRawChanges(run, "d", {"HEAD..." + ref}, changed); !error.empty()) return error;
 			std::set<std::string> written;
 			for (const GitRawChange& change : changed) written.insert(change.path);
 			std::erase_if(incoming, [&](const GitRawChange& change) { return change.status != 'D' && !written.contains(change.path); });

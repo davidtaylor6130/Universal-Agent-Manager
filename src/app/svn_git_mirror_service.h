@@ -239,6 +239,9 @@ namespace uam
 	    const std::filesystem::path& repository, const SvnGitMirrorRunner&);
 	/// The mirror a chat repository was cloned from, when it is one UAM owns under the data root; empty otherwise.
 	std::filesystem::path SvnGitMirrorOfChatRepository(const AppPathsForMirror&, const std::filesystem::path& repository, const SvnGitMirrorRunner&);
+	/// Whether SVN has, or may have, one of these commits of a mirror chat by the mirror's own records. The chat's references
+	/// can lack such a commit: after someone else's newer revision until the next Pull, or when SVN stored it differently.
+	bool SvnGitMirrorPublished(const AppPathsForMirror&, const std::filesystem::path& repository, const std::vector<std::string>& commits, const SvnGitMirrorRunner&);
 	/// Fetches the mirror's upstream and start refs into the chat repository: remote-tracking refs and ignore rules only.
 	bool RefreshSvnGitMirrorChatRepository(const std::filesystem::path& repository, const SvnGitMirrorRunner&, std::string& error);
 	std::string SvnGitMirrorRemoteRef(std::string_view svn_path);

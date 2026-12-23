@@ -79,6 +79,8 @@ namespace uam
 		std::string message;
 		/// Commits made during the turn by the agent or the user, newest first, each as "<short id> <subject>".
 		std::vector<std::string> commits;
+		/// How many there are; `commits` names at most the newest 50.
+		std::size_t commit_count = 0;
 		/// Whether undoing everything returns the worktree to where the turn started. False when UAM did not record that, or
 		/// when the turn rewrote history or changed branch: then only the changes it left uncommitted can be rolled back.
 		bool reaches_turn_start = false;
