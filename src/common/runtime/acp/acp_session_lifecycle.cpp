@@ -3329,6 +3329,7 @@ bool SendOwnedSessionSetupIfReady(AppState& app, AcpSessionState& session, ChatS
 	session.session_id = resume_chat.native_session_id;
 	session.codex_thread_id = resume_chat.native_session_id;
 
+	(void)msg.dump(); // Text that is not UTF-8 throws here and holds the queue; as a failed write it would start the provider again.
 	const bool written = WriteAcpMessage(session, msg);
 	if (!written)
 	{
