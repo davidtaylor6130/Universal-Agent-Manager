@@ -136,6 +136,49 @@ UAM_TEST(AttachedSkillLocalDispatchUsesCapturedImmutableReference)
 	UAM_ASSERT(found);
 }
 
+UAM_TEST(AttachedSkillThatIsNotUtf8IsStillDelivered)
+{
+	AttachedSkillFixture fixture;
+	const std::string saved = "---\ntitle: Legacy\n---\n\nUse the caf\xE9 rules.\n";
+	UAM_ASSERT(uam::io::WriteTextFile(fixture.skill.file_path, saved));
+	std::string error;
+	UAM_ASSERT(uam::SendAcpPrompt(fixture.app, fixture.app.chats.front().id, "Use the attached skill.", {fixture.skill.file_path.string()}, {}, false, &error));
+	(void)fixture.Deliver();
+	UAM_ASSERT(fixture.app.chats.front().messages.back().markdown_store_prompt_blocks.front().find("Use the caf\xEF\xBF\xBD rules.") != std::string::npos);
+	UAM_ASSERT_EQ(ReadFile(fixture.skill.file_path), saved);
+}
+
+UAM_TEST(UnsendablePromptEndsOnlyItsOwnTurn)
+{
+	AttachedSkillFixture broken;
+	AttachedSkillFixture healthy;
+	const std::string healthy_id = "healthy-chat";
+	healthy.session->chat_id = healthy_id;
+	healthy.app.chats.front().id = healthy_id;
+	// Both chats share one application, so one poll serves the broken chat first and then the healthy one.
+	broken.app.chats.push_back(healthy.app.chats.front());
+	UAM_ASSERT(ChatRepository::SaveChat(broken.app.data_root, broken.app.chats.back()));
+	broken.app.acp_sessions.push_back(std::move(healthy.app.acp_sessions.front()));
+	healthy.app.acp_sessions.clear();
+	std::string error;
+	UAM_ASSERT(uam::SendAcpPrompt(broken.app, broken.app.chats.front().id, "First message", {}, {}, false, &error));
+	UAM_ASSERT(uam::SendAcpPrompt(broken.app, healthy_id, "Second message", {}, {}, false, &error));
+	broken.session->queued_prompt += "\xE9";
+	const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+	while ((healthy.session->prompt_request_id == 0 || broken.session->processing) && std::chrono::steady_clock::now() < deadline)
+	{
+		(void)uam::FlushPendingChatSaves(broken.app);
+		(void)uam::PollAllAcpSessions(broken.app);
+		std::this_thread::sleep_for(std::chrono::milliseconds(2));
+	}
+	UAM_ASSERT(!broken.session->processing);
+	UAM_ASSERT(!broken.session->last_error.empty());
+	UAM_ASSERT(broken.app.chats.front().messages.back().acp_prompt_not_sent);
+	UAM_ASSERT_EQ(broken.app.chats.front().messages.back().content, std::string("First message"));
+	UAM_ASSERT(healthy.session->prompt_request_id != 0);
+	UAM_ASSERT(!broken.app.chats.back().messages.back().acp_prompt_not_sent);
+}
+
 UAM_TEST(AttachedSkillQuotedIdenticalAuthoredTextIsNeverRewritten)
 {
 	AttachedSkillFixture fixture;

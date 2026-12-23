@@ -3720,6 +3720,9 @@ static bool DeliverPreparedPrompt(AppState& app, AcpSessionState& session, ChatS
 	const bool remote = chat.execution_host_id != uam::execution_hosts::kLocalHostId;
 	if (remote && !marker_committed)
 	{
+		// Before anything records a delivery: text that cannot be sent as JSON must fail while the prompt is still plainly unsent.
+		std::string delivery_payload;
+		if (session.remote_runner_protocol_version >= 3) delivery_payload = SerializeStructuredMessage(session, msg);
 		const bool staged_prompt = chat.acp_dispatched_queued_prompt_count == 1 &&
 		    !chat.acp_queued_prompts.empty() &&
 		    chat.acp_queued_prompts.front().prepared_for_delivery &&
@@ -3764,7 +3767,7 @@ static bool DeliverPreparedPrompt(AppState& app, AcpSessionState& session, ChatS
 			if (chat.remote_prompt_delivery_id.empty())
 				chat.remote_prompt_delivery_id =
 				    uam::time::SteadyEpochNanosecondsTokenNow();
-			chat.remote_prompt_delivery_payload = SerializeStructuredMessage(session, msg);
+			chat.remote_prompt_delivery_payload = std::move(delivery_payload);
 			session.pending_remote_delivery_input_ids.clear();
 			for (const std::size_t index : unsent_messages)
 				if (index < chat.messages.size() && chat.messages[index].native_input_id)
@@ -4044,7 +4047,7 @@ bool CanStageRemoteGoalPromptAdmission(const AppState& app, const AcpSessionStat
 	    CaptureGoalPromptReceiptScope(app, session, chat).has_value();
 }
 
-bool SendQueuedPromptIfReady(AppState& app, AcpSessionState& session, ChatSession& chat, AcpPromptFailurePurpose* failure_purpose)
+static bool SendQueuedPromptIfReadyUnguarded(AppState& app, AcpSessionState& session, ChatSession& chat, AcpPromptFailurePurpose* failure_purpose)
 {
 	if (failure_purpose)
 		*failure_purpose = AcpPromptFailurePurpose::Admission;
@@ -4630,6 +4633,30 @@ bool SendQueuedPromptIfReady(AppState& app, AcpSessionState& session, ChatSessio
 		return true;
 	}
 	return DeliverPreparedPrompt(app, session, chat, msg, method, id, unsent_messages, false, failure_purpose, session.saved_image_retry && session.claude_input_preparation ? session.claude_input_preparation->state : nullptr);
+}
+
+/// <summary>Ends only this chat's turn when its prompt cannot be prepared: an escaped exception would skip every other chat, again on every poll.</summary>
+bool SendQueuedPromptIfReady(AppState& app, AcpSessionState& session, ChatSession& chat, AcpPromptFailurePurpose* failure_purpose)
+{
+	std::vector<std::size_t> unsent;
+	const int first = session.turn_first_user_message_index >= 0 ? session.turn_first_user_message_index : session.turn_user_message_index;
+	for (int index = first; index >= 0 && index <= session.turn_user_message_index && index < static_cast<int>(chat.messages.size()); ++index)
+		if (chat.messages[static_cast<std::size_t>(index)].acp_prompt_not_sent) unsent.push_back(static_cast<std::size_t>(index));
+	try
+	{
+		return SendQueuedPromptIfReadyUnguarded(app, session, chat, failure_purpose);
+	}
+	catch (const std::exception& exception)
+	{
+		AppendAcpDiagnostic(session, "prompt", "preparation_failed", "", "", false, 0, provider_setup::ValidText(exception.what()));
+	}
+	// A request that was already written keeps its delivery state; only a prompt that never left returns as unsent.
+	if (session.prompt_request_id == 0 && !session.queued_prompt.empty())
+		for (const std::size_t index : unsent)
+			if (index < chat.messages.size() && !chat.messages[index].input_write_completed) chat.messages[index].acp_prompt_not_sent = true;
+	FailAcpTurnOrSession(session, &chat, "The message was not sent because it could not be prepared. Check attached skills and memories for text that is not saved as UTF-8, then try again.");
+	ScheduleChatSave(app, chat, 0.0);
+	return true;
 }
 
 void InterruptUnconfirmedAcpSteers(AppState& app, AcpSessionState& session, ChatSession& chat)
