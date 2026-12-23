@@ -446,6 +446,13 @@ namespace uam
 		std::string kind;
 	};
 
+	struct AcpPermissionArgumentState
+	{
+		std::string name;
+		std::string value;
+		bool nested = false; // `value` is the JSON text of a list or group.
+	};
+
 	struct AcpPendingPermissionState
 	{
 		std::string request_id_json;
@@ -459,6 +466,9 @@ namespace uam
 		std::string kind;
 		std::string status;
 		std::string content;
+		// Set together for an MCP tool: `content` without the arguments, and the arguments one by one.
+		std::string summary;
+		std::vector<AcpPermissionArgumentState> arguments;
 		std::string safety_risk;
 		std::string safety_tier;
 		bool safety_requires_approval = false;
@@ -508,6 +518,8 @@ namespace uam
 		/// Present only for an agent's `svn_publish` card (#521): {svnPath, commits: [{commit, subject, files}]}, exactly what
 		/// Allow approves; the question text stays as the fallback and the accessible description.
 		nlohmann::json svn_publish;
+		/// An MCP server's form: the whole request may be declined instead of answered.
+		bool can_decline = false;
 		/// A Computer Use request: answered only on the computer it would control, never from the phone.
 		bool desktop_only = false;
 	};

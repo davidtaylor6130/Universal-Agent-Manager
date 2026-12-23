@@ -838,7 +838,7 @@ void HandleClaudeResult(AppState& app, AcpSessionState& session, ChatSession& ch
 	session.cancel_request_id = 0;
 	if (!cancelled && (is_error || uam::acp_claude_stream::IsResultErrorSubtype(subtype)))
 	{
-		const std::string result_text = uam::strings::JoinNonEmpty(std::vector<std::string>{ContentTextFromJson(JsonArrayValue(message, "errors")), JsonDiagnosticStringValue(message, "error"), uam::nlohmann_json::TrimmedStringValueOr(message, "result", ""), ClaudeLimitNotice(app, chat, quota_wait)}, "\n");
+		const std::string result_text = uam::strings::JoinNonEmpty(std::vector<std::string>{ContentTextFromJson(JsonArrayValue(message, "errors")), JsonDiagnosticStringValue(message, "error"), uam::nlohmann_json::TrimmedStringValueOr(message, "result", "")}, "\n");
 		// Parent failure does not prove that its process-owned background tasks failed.
 		for (AcpToolCallState& tool : session.tool_calls)
 		{

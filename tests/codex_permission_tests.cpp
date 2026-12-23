@@ -442,7 +442,7 @@ namespace
 	{
 		return {{"threadId", kPermissionThread}, {"turnId", "turn"}, {"serverName", server}, {"mode", "form"}, {"message", "Allow the docs MCP server to run tool \"search\"?"},
 		    {"requestedSchema", {{"type", "object"}, {"properties", nlohmann::json::object()}}},
-		    {"_meta", {{"codex_approval_kind", "mcp_tool_call"}, {"persist", {"session", "always"}}, {"tool_description", "Searches the docs."}, {"tool_params", {{"query", "blue door"}}}}}};
+		    {"_meta", {{"codex_approval_kind", "mcp_tool_call"}, {"persist", {"session", "always"}}, {"tool_description", "Searches the docs."}, {"tool_params", {{"query", "blue door"}, {"filters", {{"year", 2026}}}}}}}};
 	}
 
 	nlohmann::json McpForm(const nlohmann::json& properties, const std::vector<std::string>& required)
@@ -457,7 +457,7 @@ UAM_TEST(CodexMcpToolApprovalIsAnOrdinaryCardWithTypedReplies)
 {
 #if UAM_ENABLE_RUNTIME_CODEX_CLI
 	for (const auto& [option, action, meta] : std::vector<std::tuple<std::string, std::string, nlohmann::json>>{
-	         {"accept", "accept", nullptr}, {"acceptForSession", "accept", {{"persist", "session"}}}, {"decline", "decline", nullptr}, {"cancelled", "cancel", nullptr}})
+	         {"accept", "accept", nullptr}, {"acceptForSession", "accept", {{"persist", "session"}}}, {"decline", "decline", nullptr}})
 	{
 		McpRequestFixture fixture;
 		fixture.Ask(McpToolApproval());
@@ -467,9 +467,13 @@ UAM_TEST(CodexMcpToolApprovalIsAnOrdinaryCardWithTypedReplies)
 		UAM_ASSERT(pending.content.find("run tool \"search\"?") != std::string::npos && pending.content.find("blue door") != std::string::npos);
 		UAM_ASSERT_EQ(pending.tool_call_id, std::string("mcp-call"));
 		UAM_ASSERT_EQ(fixture.session->tool_calls.front().title, std::string("search")); // The call keeps its own name.
-		UAM_ASSERT_EQ(pending.options.size(), std::size_t{4});
+		UAM_ASSERT_EQ(pending.options.size(), std::size_t{3}); // Cancel would do the same as Deny.
+		UAM_ASSERT(pending.content.ends_with("\n\nfilters: {\n      \"year\": 2026\n    }\nquery: blue door"));
+		UAM_ASSERT(pending.summary.ends_with("Searches the docs."));
+		UAM_ASSERT(pending.arguments.size() == 2 && pending.arguments.front().nested && !pending.arguments.back().nested);
+		UAM_ASSERT_EQ(pending.arguments.back().value, std::string("blue door"));
 		std::string error;
-		UAM_ASSERT(uam::ResolveAcpPermission(fixture.app, fixture.Chat().id, "91", option, option == "cancelled", &error));
+		UAM_ASSERT(uam::ResolveAcpPermission(fixture.app, fixture.Chat().id, "91", option, false, &error));
 		const nlohmann::json result = fixture.Reply();
 		UAM_ASSERT_EQ(result["action"], nlohmann::json(action));
 		UAM_ASSERT_EQ(result["_meta"], meta);
@@ -539,6 +543,11 @@ UAM_TEST(CodexMcpFormIsAskedAsQuestionsAndAnsweredWithTypedValues)
 	const nlohmann::json result = fixture.Reply();
 	UAM_ASSERT_EQ(result["action"], nlohmann::json("accept"));
 	UAM_ASSERT_EQ(result["content"], (nlohmann::json{{"confirm", true}, {"count", 3}, {"region", "eu"}, {"tags", {"a", "b"}}}));
+	McpRequestFixture refused;
+	refused.Ask(McpForm(properties, {"confirm", "count", "region"}));
+	UAM_ASSERT(refused.session->pending_user_input.can_decline);
+	UAM_ASSERT(uam::ResolveAcpUserInput(refused.app, refused.Chat().id, "91", {{"mcp:action", {"Decline"}}}, &error));
+	UAM_ASSERT_EQ(refused.Reply()["action"], nlohmann::json("decline"));
 #endif
 }
 

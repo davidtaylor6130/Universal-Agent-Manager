@@ -65,15 +65,14 @@ struct PendingInputView: View
                                         if let text = freeText[id]?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty { values.append(text) }
                                         answers[id] = values
                                     }
-                                    Task
-                                    {
-                                        guard model.draftContextID == originContextID, model.activeChatID == originChatID,
-                                              !inputRequestID.isEmpty, let current = model.chat,
-                                              current.id == originChatID,
-                                              current.runtime.object("pendingUserInput").text("requestId") == inputRequestID else { return }
-                                        await model.perform("resolveAcpUserInput", ["chatId": originChatID, "requestId": inputRequestID, "answers": answers])
-                                    }
+                                    send(answers, chatID: originChatID, requestID: inputRequestID, contextID: originContextID)
                                 }.buttonStyle(.borderedProminent).disabled(!canAnswer(input) || model.busyActions.contains("resolveAcpUserInput"))
+                                // An MCP server's form may be refused as a whole; no field can use this id.
+                                if input.flag("canDecline")
+                                {
+                                    Button("Decline") { send(["mcp:action": ["Decline"]], chatID: originChatID, requestID: inputRequestID, contextID: originContextID) }
+                                        .buttonStyle(.bordered).disabled(model.busyActions.contains("resolveAcpUserInput"))
+                                }
                             }
                         }
                     }.padding(.top, 10)
@@ -83,6 +82,17 @@ struct PendingInputView: View
             }
         }.padding(15).background(UAMTheme.surface, in: .rect(cornerRadius: UAMTheme.Radius.xl))
             .id(permission.text("requestId", input.text("requestId")))
+    }
+
+    private func send(_ answers: [String: [String]], chatID: String, requestID: String, contextID: String)
+    {
+        Task
+        {
+            guard model.draftContextID == contextID, model.activeChatID == chatID, !requestID.isEmpty,
+                  let current = model.chat, current.id == chatID,
+                  current.runtime.object("pendingUserInput").text("requestId") == requestID else { return }
+            await model.perform("resolveAcpUserInput", ["chatId": chatID, "requestId": requestID, "answers": answers])
+        }
     }
 
     private func desktopOnly(_ input: WireObject) -> Bool

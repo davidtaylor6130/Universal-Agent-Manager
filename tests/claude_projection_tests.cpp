@@ -1298,8 +1298,8 @@ UAM_TEST(ClaudeFiveHourQuotaOwnsSettledTurnWithoutReplayingAcceptedWork)
 	    {"type", "result"}, {"session_id", chat.native_session_id}, {"subtype", "success"},
 	    {"is_error", true}, {"result", "You've hit your session limit"}}).dump()));
 	UAM_ASSERT(session.last_error.find("You've hit your session limit") != std::string::npos);
-	UAM_ASSERT(session.last_error.find("UAM continues this chat when Claude's five-hour limit resets at ") != std::string::npos);
 	UAM_ASSERT_EQ(session.lifecycle_state, std::string("waiting_quota"));
+	UAM_ASSERT_EQ(uam::acp_detail::ClaudeLimitResetsAt(app, app.chats.front(), &session), reset);
 	UAM_ASSERT(session.queued_prompt.empty());
 	UAM_ASSERT_EQ(app.chats.front().messages.front().content, user.content);
 #endif
@@ -1484,7 +1484,14 @@ UAM_TEST(ClaudeQuotaKeepsAGoalWaitingWhenItsOwnTurnMeetsTheLimit)
 		UAM_ASSERT_EQ(limited.limit_resets_at_epoch_s, fixture.now + 60);
 		UAM_ASSERT_EQ(limited.unreviewed_resume_count, 1); // The refused resume does not count toward stopping the goal.
 		UAM_ASSERT(limited.last_diagnostic.find("five-hour limit") != std::string::npos);
-		UAM_ASSERT(session.last_error.find("The goal continues when Claude's five-hour limit resets at ") != std::string::npos);
+		session.running = true;
+		const nlohmann::json waiting = uam::StateSerializer::Serialize(fixture.app)["chats"][0]["acpSession"];
+		UAM_ASSERT_EQ(waiting["lifecycleState"], nlohmann::json("waiting_quota"));
+		UAM_ASSERT_EQ(waiting["limitResetsAt"], nlohmann::json(fixture.now + 60));
+		chat.goals.front().status = GoalStatus::Paused; // A paused goal waits for the user, so its error is shown again.
+		const nlohmann::json paused = uam::StateSerializer::Serialize(fixture.app)["chats"][0]["acpSession"];
+		UAM_ASSERT(paused["lifecycleState"] == "error" && !paused.contains("limitResetsAt"));
+		chat.goals.front().status = GoalStatus::Active;
 		const std::optional<ChatSession> saved = ChatRepository::LoadLocalChat(fixture.temp.root, chat.id);
 		UAM_ASSERT(saved && saved->goals.front().limit_resets_at_epoch_s == limited.limit_resets_at_epoch_s);
 
@@ -1851,6 +1858,7 @@ UAM_TEST(ClaudeQuotaSnapshotReportsWaitAsBusyWithoutChangingNativeTurnState)
 	const nlohmann::json stopped = uam::StateSerializer::Serialize(fixture.app)["chats"][0]["acpSession"];
 	UAM_ASSERT(stopped["processing"] == true);
 	UAM_ASSERT_EQ(stopped["lifecycleState"], nlohmann::json("waiting_quota"));
+	UAM_ASSERT_EQ(stopped["limitResetsAt"], nlohmann::json(fixture.app.chats.front().claude_quota_continuation.resets_at_epoch_s));
 	UAM_ASSERT(uam::CancelAcpTurn(fixture.app, "quota-boundary"));
 	UAM_ASSERT(uam::StateSerializer::Serialize(fixture.app)["chats"][0]["acpSession"]["processing"] == false);
 #endif

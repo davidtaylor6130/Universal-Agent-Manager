@@ -55,6 +55,16 @@ namespace uam::codex::elicitation
 		return server.find("computer-use") != std::string::npos || server.find("uam-computer") != std::string::npos;
 	}
 
+	/// The arguments of a tool call as name and value rows; a list or group keeps its JSON text.
+	inline std::vector<AcpPermissionArgumentState> Arguments(const nlohmann::json& arguments)
+	{
+		std::vector<AcpPermissionArgumentState> rows;
+		for (nlohmann::json::const_iterator argument = arguments.cbegin(); argument != arguments.cend(); ++argument)
+			rows.push_back({argument.key(), argument->is_string() ? argument->get<std::string>() : argument->dump(2, ' ', false, nlohmann::json::error_handler_t::replace),
+			    argument->is_structured() && !argument->empty()});
+		return rows;
+	}
+
 	inline nlohmann::json Result(const char* action, nlohmann::json content = nullptr, nlohmann::json meta = nullptr)
 	{
 		return {{"action", action}, {"content", std::move(content)}, {"_meta", std::move(meta)}};
@@ -162,6 +172,7 @@ namespace uam::codex::elicitation
 			}
 			return Result("accept", nlohmann::json::object());
 		}
+		if (const auto action = answers.find(kActionId); action != answers.end() && action->second == std::vector<std::string>{kDeclineLabel}) return Result("decline");
 		nlohmann::json content = nlohmann::json::object();
 		for (nlohmann::json::const_iterator field = properties.cbegin(); field != properties.cend(); ++field)
 		{

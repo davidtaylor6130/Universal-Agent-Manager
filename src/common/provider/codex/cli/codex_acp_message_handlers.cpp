@@ -18,6 +18,7 @@
 #include "common/provider/codex/cli/codex_tool_item.h"
 #include "common/provider/codex/cli/codex_thread_id.h"
 #include "common/provider/codex/codex_options.h"
+#include "common/provider/runtime/provider_runtime_internal.h"
 #include "common/utils/string_utils.h"
 #include "common/utils/sensitive_text.h"
 #include "common/utils/time_utils.h"
@@ -679,7 +680,11 @@ void HandleCodexPendingPermission(AppState& app, AcpSessionState& session, ChatS
 		if (const std::string description = JsonDiagnosticStringValue(meta, "tool_description"); !description.empty()) pending.content += "\n\n" + description;
 		if (const nlohmann::json* arguments = uam::nlohmann_json::FindObjectField(meta, "tool_params"); arguments != nullptr && !arguments->empty())
 		{
-			pending.content += "\n\n" + arguments->dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
+			pending.summary = pending.content;
+			pending.arguments = uam::codex::elicitation::Arguments(*arguments);
+			pending.content += "\n";
+			for (const AcpPermissionArgumentState& argument : pending.arguments)
+				pending.content += "\n" + argument.name + ": " + ::uam::provider_runtime_internal::ReplaceAll(argument.value, "\n", "\n    ");
 			pending.provider_input_json = arguments->dump();
 		}
 		pending.options.push_back(AcpPermissionOptionState{uam::acp_permissions::kAcceptDecision, uam::acp_permissions::CodexDecisionLabel(uam::acp_permissions::kAcceptDecision), uam::acp_permissions::kDecisionOptionKind});
@@ -699,7 +704,8 @@ void HandleCodexPendingPermission(AppState& app, AcpSessionState& session, ChatS
 		pending.options.push_back(AcpPermissionOptionState{uam::acp_permissions::kAcceptDecision, "Allow", uam::acp_permissions::kDecisionOptionKind});
 		pending.options.push_back(AcpPermissionOptionState{uam::acp_permissions::kDeclineDecision, "Deny", uam::acp_permissions::kDecisionOptionKind});
 	}
-	pending.options.push_back(AcpPermissionOptionState{uam::acp_permissions::kCancelledOptionId, "Cancel", uam::acp_permissions::kCancelOptionKind});
+	// Codex skips an MCP call and carries on with the turn for Deny and Cancel alike, so that card offers only Deny.
+	if (!mcp_tool) pending.options.push_back(AcpPermissionOptionState{uam::acp_permissions::kCancelledOptionId, "Cancel", uam::acp_permissions::kCancelOptionKind});
 
 	ApplyCommandSafetyDecision(app, chat, pending); // Before replay: saved responses are checked against the captured scope.
 	if (ReplayPersistedInteractionResponseIfMatched(app, session, chat, message, &pending)) return;
@@ -850,6 +856,7 @@ void HandleCodexMcpElicitation(AppState& app, AcpSessionState& session, ChatSess
 		pending.provider_input_json = params.dump();
 		pending.status = uam::acp_statuses::kPending;
 		pending.attention_kind = "question";
+		pending.can_decline = pending.questions.front().id != uam::codex::elicitation::kActionId; // The other requests list Decline as an answer.
 		pending.desktop_only = uam::codex::elicitation::FromComputerUse(params);
 		AppendUserInputTurnEventIfNeeded(session, pending.request_id_json, pending.item_id);
 		session.pending_user_input = std::move(pending);

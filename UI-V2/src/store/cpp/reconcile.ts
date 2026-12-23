@@ -545,6 +545,8 @@ function pendingPermissionEquivalent(existing: AcpPendingPermission | null, next
     existing.safetyTier === next.safetyTier &&
     existing.safetyRequiresApproval === next.safetyRequiresApproval &&
     existing.ruleNotice === next.ruleNotice &&
+    existing.summary === next.summary &&
+    JSON.stringify(existing.arguments) === JSON.stringify(next.arguments) &&
     existing.options.length === next.options.length &&
     existing.options.every((option, index) => {
       const other = next.options[index]
@@ -644,6 +646,7 @@ export function acpBindingsEquivalent(existing: AcpBinding | undefined, next: Ac
     existing.waitIsStale === next.waitIsStale &&
     existing.waitStaleReason === next.waitStaleReason &&
     existing.waitSeconds === next.waitSeconds &&
+    (existing.limitResetsAt ?? 0) === (next.limitResetsAt ?? 0) &&
     pendingPermissionEquivalent(existing.pendingPermission, next.pendingPermission) &&
     pendingUserInputEquivalent(existing.pendingUserInput, next.pendingUserInput) &&
     agentInfoEquivalent(existing.agentInfo, next.agentInfo) &&
@@ -788,6 +791,7 @@ export function acpBindingFromCppChat(chat: CppChat, previous: AcpBinding | unde
     waitIsStale: Boolean(acp?.waitIsStale),
     waitStaleReason: typeof acp?.waitStaleReason === 'string' ? acp.waitStaleReason : '',
     waitSeconds: typeof acp?.waitSeconds === 'number' ? acp.waitSeconds : 0,
+    limitResetsAt: acp?.limitResetsAt ?? 0,
     pendingPermission: acp?.pendingPermission ?? null,
     pendingUserInput: acp?.pendingUserInput ?? null,
     providerUsage: acp?.providerUsage ?? null,

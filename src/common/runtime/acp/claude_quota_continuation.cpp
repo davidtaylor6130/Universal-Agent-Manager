@@ -44,11 +44,6 @@ namespace uam::acp_detail
 			    owner.resets_at_epoch_s <= owner.observed_at_epoch_s + 18060;
 		}
 
-		std::string ResetClock(int64_t epoch_s)
-		{
-			return time::detail::FormatTimestamp(time::detail::LocalTimeSnapshot(static_cast<std::time_t>(epoch_s)), "%H:%M");
-		}
-
 		const ChatSession* GoalOwner(const AppState& app, const ChatSession& chat)
 		{
 			return ChatDomainService().FindChatById(app, chat.goal_owner_chat_id.empty() ? chat.id : chat.goal_owner_chat_id);
@@ -64,7 +59,7 @@ namespace uam::acp_detail
 			Goal* goal = owner == nullptr ? nullptr : GoalService::FindActiveGoal(app, owner->id);
 			if (goal == nullptr || GoalService::IsProviderManaged(*goal) || session.goal_command_revision != owner->goal_command_revision) return;
 			goal->limit_resets_at_epoch_s = reset_s;
-			goal->last_diagnostic = "Waiting for Claude's five-hour limit to reset at " + ResetClock(reset_s) + ".";
+			goal->last_diagnostic = "Waiting for Claude's five-hour limit to reset.";
 			if (goal->unreviewed_resume_count > 0) --goal->unreviewed_resume_count;
 		}
 
@@ -319,18 +314,16 @@ namespace uam::acp_detail
 		}
 	}
 
-	std::string ClaudeLimitNotice(const AppState& app, const ChatSession& chat, bool waiting)
+	int64_t ClaudeLimitResetsAt(const AppState& app, const ChatSession& chat, const AcpSessionState* session)
 	{
-		if (waiting)
-			return chat.claude_quota_continuation.state == "waiting"
-			    ? "UAM continues this chat when Claude's five-hour limit resets at " + ResetClock(chat.claude_quota_continuation.resets_at_epoch_s) + "."
-			    : std::string{};
+		if (chat.claude_quota_continuation.state == "waiting") return chat.claude_quota_continuation.resets_at_epoch_s;
+		// A goal waits only while the refused turn is the last thing that happened and its loop may still continue.
+		if (session == nullptr || !session->running || session->processing || session->goal_resume_suppressed || session->lifecycle_state != kAcpLifecycleError) return 0;
 		const ChatSession* owner = GoalOwner(app, chat);
-		if (owner == nullptr) return {};
+		if (owner == nullptr) return 0;
 		for (const Goal& goal : owner->goals)
-			if (goal.id == owner->active_goal_id && goal.status == GoalStatus::Active && goal.limit_resets_at_epoch_s > 0)
-				return "The goal continues when Claude's five-hour limit resets at " + ResetClock(goal.limit_resets_at_epoch_s) + ".";
-		return {};
+			if (goal.id == owner->active_goal_id && goal.status == GoalStatus::Active) return goal.limit_resets_at_epoch_s;
+		return 0;
 	}
 
 	std::string ClaudeQuotaContext(const AppState& app, const ChatSession& chat)

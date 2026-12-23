@@ -357,6 +357,13 @@ export interface AcpPermissionOption {
   kind: string
 }
 
+export interface AcpPermissionArgument {
+  name: string
+  value: string
+  /** The value is the JSON text of a list or group. */
+  nested: boolean
+}
+
 export interface AcpPendingPermission {
   requestId: string
   toolCallId: string
@@ -369,6 +376,9 @@ export interface AcpPendingPermission {
   safetyRequiresApproval?: boolean
   /** One-line reason a permission rule holds this request, such as a push waiting for approval. */
   ruleNotice?: string
+  /** An MCP tool's request without its arguments, and those arguments as rows. `content` holds both as text. */
+  summary?: string
+  arguments?: AcpPermissionArgument[]
   options: AcpPermissionOption[]
 }
 
@@ -397,6 +407,8 @@ export interface AcpPendingUserInput {
   secretRequest?: AcpSecretRequest
   /** UAM-control `svn_publish` card (#521): exactly the commits and SVN path Allow approves; the question text is the fallback. */
   svnPublish?: AcpSvnPublishCard
+  /** An MCP server's form: the whole request may be declined instead of answered. */
+  canDecline?: boolean
 }
 
 export interface AcpSvnPublishCard {
@@ -604,6 +616,8 @@ export interface CppAcpSession {
   waitIsStale?: boolean
   waitStaleReason?: string
   waitSeconds?: number
+  /** Epoch seconds at which UAM continues after the provider's limit; only while it waits for one. */
+  limitResetsAt?: number
   pendingPermission?: AcpPendingPermission | null
   pendingUserInput?: AcpPendingUserInput | null
   providerUsage?: AcpProviderUsage | null
@@ -1467,6 +1481,8 @@ export interface AcpBinding {
   waitIsStale?: boolean
   waitStaleReason?: string
   waitSeconds?: number
+  /** Epoch seconds at which UAM continues after the provider's limit; only while it waits for one. */
+  limitResetsAt?: number
   pendingPermission: AcpPendingPermission | null
   pendingUserInput: AcpPendingUserInput | null
   agentInfo: AcpAgentInfo | null

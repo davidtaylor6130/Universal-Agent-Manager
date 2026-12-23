@@ -1,6 +1,7 @@
 #include "app/vcs_provider.h"
 #include "app/host_admission_integration.h"
 #include "common/utils/uuid.h"
+#include "common/runtime/acp/claude_quota_continuation.h"
 #include "common/runtime/acp/compute_pool_gate.h"
 #include "common/chat/chat_repository.h"
 #include "common/chat/chat_message_page_index.h"
@@ -1735,6 +1736,14 @@ namespace uam
 			permission_json["kind"] = permission.kind;
 			permission_json["status"] = permission.status;
 			permission_json["content"] = permission.content;
+			if (!permission.arguments.empty())
+			{
+				permission_json["summary"] = permission.summary;
+				nlohmann::json arguments = JsonArrayWithCapacity(permission.arguments.size());
+				for (const AcpPermissionArgumentState& argument : permission.arguments)
+					arguments.push_back({{"name", argument.name}, {"value", argument.value}, {"nested", argument.nested}});
+				permission_json["arguments"] = std::move(arguments);
+			}
 			permission_json["safetyRisk"] = permission.safety_risk;
 			permission_json["safetyTier"] = permission.safety_tier;
 			permission_json["safetyRequiresApproval"] = permission.safety_requires_approval;
@@ -1800,6 +1809,7 @@ namespace uam
 			if (!input.secret_request.is_null()) input_json["secretRequest"] = input.secret_request;
 			if (!input.svn_publish.is_null()) input_json["svnPublish"] = input.svn_publish;
 			if (input.desktop_only) input_json["desktopOnly"] = true;
+			if (input.can_decline) input_json["canDecline"] = true;
 			return input_json;
 		}
 
@@ -1886,6 +1896,7 @@ namespace uam
 			w.Set("lastStopReason", chat.last_stop_reason);
 			w.Set("attentionKind", nullptr);
 			w.Set("lifecycleState", chat.claude_quota_continuation.state == "waiting" ? "waiting_quota" : chat.claude_quota_continuation.state == "held" ? "quota_held" : "stopped");
+			if (const int64_t resets_at = acp_detail::ClaudeLimitResetsAt(app, chat, nullptr); resets_at > 0) w.Set("limitResetsAt", resets_at);
 			w.Set("lastError", "");
 			w.Set("timeoutStop", nullptr);
 			w.Set("recentStderr", "");
@@ -1973,6 +1984,11 @@ namespace uam
 					: AcpAttentionKindForFrontend(*session);
 			acp_json["attentionKind"] = uam::nlohmann_json::StringOrNull(attention_kind);
 			acp_json["lifecycleState"] = chat.claude_quota_continuation.state == "waiting" ? "waiting_quota" : chat.claude_quota_continuation.state == "held" ? "quota_held" : session->lifecycle_state;
+			if (const int64_t resets_at = acp_detail::ClaudeLimitResetsAt(app, chat, session); resets_at > 0)
+			{
+				acp_json["lifecycleState"] = "waiting_quota"; // A goal's refused turn ended in an error, but the goal is only waiting.
+				acp_json["limitResetsAt"] = resets_at;
+			}
 			if (uam::compute_pools::IsWaiting(*session, GetAppTimeSeconds()) || uam::compute_pools::HostStartHeld(*session, GetAppTimeSeconds()))
 			{
 				acp_json["computePoolWait"] = {{"poolName", session->compute_pool_wait_name}, {"inUse", session->compute_pool_wait_in_use}, {"limit", session->compute_pool_wait_limit}};
