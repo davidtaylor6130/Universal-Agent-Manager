@@ -400,6 +400,8 @@ function ProviderHandoffDialog({
       onCancel={onCancel}
     >
       <div className="space-y-4">
+        {/* First, so it is in view even when a short window makes this message scroll. */}
+        {uncertainDelivery && <Notice tone="warning" role="alert" title="Delivery unconfirmed" dismissible={false}>UAM cannot confirm whether the provider received this chat's latest message. If it did, switching may run that prompt twice.{override.startsWith('stranded') && ' A held message has not been sent and will not be sent; its text stays in this chat.'}{override.endsWith('disconnected') && ' The previous provider keeps running until the host can be reached. UAM then stops it, and new messages wait for that.'}{activeGoal && ' The active goal will be blocked.'} Cancel to leave this chat unchanged.</Notice>}
         <p>UAM keeps the recorded conversation, but provider-native state cannot move between providers.</p>
         <div>
           <div className="mb-1 text-xs font-semibold uppercase tracking-wide" style={{ color: 'var(--green)' }}>Kept</div>
@@ -423,7 +425,6 @@ function ProviderHandoffDialog({
         <p className="text-xs" style={{ color: 'var(--text-3)' }}>Anything the current provider did not record in UAM will not transfer.</p>
         {blockedReason && <Notice tone="warning" role="alert" title="Cannot switch yet" dismissible={false}>{blockedReason}</Notice>}
         {versionNote && <p className="text-xs" style={{ color: 'var(--text-2)' }}>{versionNote}</p>}
-        {uncertainDelivery && <Notice tone="warning" role="alert" title="Delivery unconfirmed" dismissible={false}>UAM cannot confirm whether the provider received this chat's latest message. If it did, switching may run that prompt twice.{override.startsWith('stranded') && ' A held message has not been sent and will not be sent; its text stays in this chat.'}{override.endsWith('disconnected') && ' The previous provider keeps running until the host can be reached. UAM then stops it, and new messages wait for that.'}{activeGoal && ' The active goal will be blocked.'} Cancel to leave this chat unchanged.</Notice>}
       </div>
     </ConfirmDialog>
   )
