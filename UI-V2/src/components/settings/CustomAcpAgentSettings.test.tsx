@@ -203,4 +203,13 @@ describe('Custom ACP agent settings', () => {
     expect(failure).toHaveBeenCalledWith('The command for Fixture now finds a different program. Review it again before allowing it.', 'Review the command and try again.')
     expect(host.textContent).toContain('Runs /opt/other/python3.')
   })
+
+  it('does not save a new agent without a command, from the page or when leaving', async () => {
+    await act(async () => { button('Add agent').click() })
+    setValue(host.querySelector<HTMLInputElement>('#custom-acp-name')!, 'Half done')
+    expect(button('Save agent').disabled).toBe(true)
+    act(() => handle.current!.requestLeave(vi.fn()))
+    const leave = [...document.querySelectorAll<HTMLButtonElement>('[role="alertdialog"] button, [role="dialog"] button')].find(item => item.textContent?.trim() === 'Save and leave')!
+    expect(leave.disabled).toBe(true)
+  })
 })

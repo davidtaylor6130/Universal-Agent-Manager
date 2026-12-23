@@ -25,6 +25,7 @@ const EMPTY_DRAFT: MarkdownStoreDraft = { title: '', maker: '', review: '', body
 const PROVIDER_OPTIONS = SUPPORTED_TEXT_WORKER_PROVIDER_IDS.map((id) => ({
   id, label: providerMetadataForId(id).name, icon: <ProviderLogo providerId={id} size={24} />,
 }))
+const LOAD_FAILED = 'Skills did not load.'
 const FOLDER_ACTIONS: MenuSelectOption[] = [{ value: 'choose', label: 'Choose folder…' }, { value: 'enter', label: 'Enter path…' }]
 
 /** Lets Settings (and the standalone close button) ask before an unsaved skill draft is left behind. */
@@ -108,11 +109,14 @@ export const MarkdownStoreModal = forwardRef<MarkdownStoreHandle, { embedded?: b
   const openAddChoices = () => { editorTriggerRef.current = addTriggerRef.current; resetError(); setAddView('choose') }
   const previousChildOpenRef = useRef(false)
   const visibleError = error || operationError
+  /** What failed when it was an action rather than reading the library. */
+  const [failedAction, setFailedAction] = useState('')
   useEffect(() => { if (visibleError) reportAppFailure('Skills action failed.', visibleError) }, [visibleError])
 
   function resetError() {
     clearError()
     setOperationError('')
+    setFailedAction('')
   }
 
   /** Keep native error details; rejected promises also leave a visible failure. */
@@ -120,10 +124,11 @@ export const MarkdownStoreModal = forwardRef<MarkdownStoreHandle, { embedded?: b
     resetError()
     try {
       const ok = await action()
-      if (!ok) setOperationError(fallback)
+      if (!ok) { setOperationError(fallback); setFailedAction(fallback) }
       return ok
     } catch (failure) {
       setOperationError(failure instanceof Error ? failure.message : fallback)
+      setFailedAction(fallback)
       return false
     }
   }
@@ -458,7 +463,7 @@ export const MarkdownStoreModal = forwardRef<MarkdownStoreHandle, { embedded?: b
       </>}</div></div></Swap>
   </div>
 
-  const reload = async () => { setRefreshing(true); await runAction(refresh, 'Could not refresh Skills.'); setRefreshing(false) }
+  const reload = async () => { setRefreshing(true); await runAction(refresh, LOAD_FAILED); setRefreshing(false) }
   const readingFirstTime = loading || (refreshing && entries.length === 0)
   const listView = <>
     <div className="uam-store-toolbar">
@@ -474,7 +479,7 @@ export const MarkdownStoreModal = forwardRef<MarkdownStoreHandle, { embedded?: b
     </div>
     <Swap swapKey={readingFirstTime ? 'loading' : listed.length === 0 ? 'empty' : 'list'} className="flex min-h-0 flex-1 flex-col">{readingFirstTime ? <div className="p-4"><SettingsLoadingRows label="Loading skills" rows={5} /></div> : listed.length === 0 ? (search.trim() || filter !== 'all' || folderKey
       ? <StoreEmpty>No skills match this view.</StoreEmpty>
-      : visibleError ? <div className="p-4"><Notice tone="error" title={error ? 'Skills did not load' : undefined} dismissible={false} actions={<Button size="sm" disabled={refreshing} onClick={() => { searchRef.current?.focus(); void reload() }}>Retry</Button>}>{visibleError}</Notice></div>
+      : visibleError ? <div className="p-4"><Notice tone="error" title={(failedAction || LOAD_FAILED).replace(/\.$/, '')} dismissible={false} actions={<Button size="sm" disabled={refreshing} onClick={() => { searchRef.current?.focus(); void reload() }}>Retry</Button>}>{visibleError}</Notice></div>
       : <StoreEmpty action={<Button variant="primary" size="sm" leadingIcon={<Plus size={14} aria-hidden />} disabled={!markdownStoreDirectory} onClick={openAddChoices}>New skill</Button>}>No skills yet.</StoreEmpty>)
       : <SkillRows entries={listed} onOpen={setOpenPath} onPin={(entry) => void runAction(() => setFavorite(entry, !entry.favorite), 'Could not update the pinned skill.')} />}</Swap>
   </>

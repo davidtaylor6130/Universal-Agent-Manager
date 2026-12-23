@@ -113,6 +113,8 @@ export const CustomAcpAgentSettings = /* @__PURE__ */ forwardRef<CustomAcpAgentS
   const dirty = Boolean(saved && draft && selectedId !== null && JSON.stringify(draft) !== JSON.stringify(draftFrom(current)))
   const environment = draft ? parseEnvironment(draft.environmentText) : []
   const environmentError = typeof environment === 'string' ? environment : ''
+  /** A new agent needs a command; one saved without it can still be renamed. */
+  const saveBlocked = Boolean(environmentError) || (selectedId === NEW_AGENT && !draft?.command.trim())
   const icons = CUSTOM_ACP_ICONS.filter((icon) => saved?.icons.includes(icon.id))
 
   const select = (id: string | null, view: CustomAcpAgentsView | null = saved) => {
@@ -158,7 +160,7 @@ export const CustomAcpAgentSettings = /* @__PURE__ */ forwardRef<CustomAcpAgentS
   }
 
   const save = async (next?: () => void) => {
-    if (!draft || selectedId === null || saving || typeof environment === 'string') return
+    if (!draft || selectedId === null || saving || saveBlocked || typeof environment === 'string') return
     setSaving(true)
     try {
       const response = await sendToCEF<CustomAcpAgentsView>({ action: 'setCustomAcpAgent', payload: {
@@ -234,7 +236,7 @@ export const CustomAcpAgentSettings = /* @__PURE__ */ forwardRef<CustomAcpAgentS
               {current && <Button size="sm" variant="danger" disabled={saving || removing} onClick={() => setConfirmRemove(true)}>Remove agent</Button>}
               <Button size="sm" disabled={saving || (!dirty && selectedId !== NEW_AGENT)}
                 onClick={() => selectedId === NEW_AGENT ? select(null) : setDraft(draftFrom(current))}>Discard</Button>
-              <SaveButton saving={saving} disabled={(!dirty && selectedId !== NEW_AGENT) || saving || Boolean(environmentError) || !draft.command.trim()} onClick={() => void save()}>Save agent</SaveButton>
+              <SaveButton saving={saving} disabled={(!dirty && selectedId !== NEW_AGENT) || saving || saveBlocked} onClick={() => void save()}>Save agent</SaveButton>
             </>}>
             <SettingsField label="Name" htmlFor="custom-acp-name">
               <input id="custom-acp-name" className={field} value={draft.displayName} placeholder="Custom ACP agent" maxLength={80} disabled={saving}
@@ -295,7 +297,7 @@ export const CustomAcpAgentSettings = /* @__PURE__ */ forwardRef<CustomAcpAgentS
         onConfirm={() => void remove()} onCancel={() => setConfirmRemove(false)}>
         Chats that use this agent stop working and say so when you next send to them.
       </ConfirmDialog>
-      <Presence open={Boolean(exit)}>{exit && <UnsavedChangesDialog title="Unsaved custom ACP agent" busy={saving} saveDisabled={Boolean(environmentError)}
+      <Presence open={Boolean(exit)}>{exit && <UnsavedChangesDialog title="Unsaved custom ACP agent" busy={saving} saveDisabled={saveBlocked}
         onStay={() => setExit(null)} onDiscard={() => { const next = exit; setExit(null); setDraft(draftFrom(current)); next() }} onSave={() => void save(exit)} />}</Presence>
     </div>
   )
