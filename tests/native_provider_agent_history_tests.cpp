@@ -1,6 +1,5 @@
 #include "test_harness.h"
 #include "app/native_agent_history_service.h"
-#include "common/provider/claude/cli/claude_native_agent_history.h"
 #include "common/provider/native_provider_agent_history.h"
 #include "remote/native_history_snapshot.h"
 
