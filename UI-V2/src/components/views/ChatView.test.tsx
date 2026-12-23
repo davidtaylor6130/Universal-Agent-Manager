@@ -2305,7 +2305,7 @@ describe('ChatView', () => {
       scrollTop: { configurable: true, writable: true, value: 800 },
     })
     expect(observe).toHaveBeenCalledWith(dock)
-    expect(observe).toHaveBeenCalledWith(content)
+    expect(observe).toHaveBeenCalledWith(content, { box: 'border-box' })
     expect(observe).toHaveBeenCalledWith(transcript)
     act(notifyResize)
     expect(dock.parentElement?.style.getPropertyValue('--composer-dock-h')).toBe('150px')
@@ -2340,6 +2340,97 @@ describe('ChatView', () => {
     vi.unstubAllGlobals()
   })
 
+  it('keeps the newest message in view when content grows before the scroll it caused is reported', async () => {
+    let notifyResize = () => {}
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(callback: () => void) { notifyResize = callback }
+      observe() {}
+      disconnect() {}
+    })
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
+    const transcript = host.querySelector('.uam-chat-transcript') as HTMLDivElement
+    let scrollHeight = 950
+    let scrollTop = 0
+    Object.defineProperties(transcript, {
+      scrollHeight: { configurable: true, get: () => scrollHeight },
+      clientHeight: { configurable: true, value: 812 },
+      scrollTop: { configurable: true, get: () => scrollTop, set: (top: number) => { scrollTop = Math.min(top, scrollHeight - 812) } },
+    })
+    const reportScroll = () => act(async () => {
+      transcript.dispatchEvent(new Event('scroll', { bubbles: true }))
+      await new Promise(window.requestAnimationFrame)
+    })
+    act(notifyResize)
+    expect(scrollTop).toBe(138)
+
+    // The composer's space arrives after the scroll to the end, but before that scroll is reported.
+    scrollHeight = 1094
+    await reportScroll()
+    expect(host.querySelector('button[aria-label="Scroll to bottom"]')).toBeNull()
+    act(notifyResize)
+    expect(scrollTop).toBe(282)
+    scrollHeight = 1341
+    act(notifyResize)
+    expect(scrollTop).toBe(529)
+
+    // Scrolling up in the same moment as content grows still leaves the reader there.
+    scrollTop = 420
+    scrollHeight = 1500
+    await reportScroll()
+    act(notifyResize)
+    expect(scrollTop).toBe(420)
+    expect(host.querySelector('button[aria-label="Scroll to bottom"]')).not.toBeNull()
+    act(() => root.unmount())
+    host.remove()
+    vi.unstubAllGlobals()
+  })
+
+  it('offers the way back to the latest message when reading on after a jump, and returns to the end after a provider change', async () => {
+    const session = useAppStore.getState().sessions[0]
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    act(() => root.render(<ChatView session={session} navigationKey="pane-end" />))
+    const transcript = host.querySelector('.uam-chat-transcript') as HTMLDivElement
+    let scrollHeight = 1000
+    let scrollTop = 800
+    Object.defineProperties(transcript, {
+      scrollHeight: { configurable: true, get: () => scrollHeight },
+      clientHeight: { configurable: true, value: 200 },
+      scrollTop: { configurable: true, get: () => scrollTop, set: (top: number) => { scrollTop = Math.min(top, scrollHeight - 200) } },
+    })
+    const scrollTo = (top: number) => act(async () => {
+      scrollTop = top
+      transcript.dispatchEvent(new Event('scroll', { bubbles: true }))
+      await new Promise(window.requestAnimationFrame)
+    })
+    const button = () => host.querySelector('button[aria-label="Scroll to bottom"]')
+
+    const bottom = transcript.lastElementChild as HTMLDivElement
+    bottom.scrollIntoView = () => { transcript.scrollTop = scrollHeight }
+
+    // A chat left at its end returns to its end, not to where the end used to be.
+    await scrollTo(800)
+    act(() => root.render(<ChatView session={{ ...session, providerId: 'other-provider' }} navigationKey="pane-end" />))
+    scrollHeight = 1464
+    act(() => root.render(<ChatView session={session} navigationKey="pane-end" />))
+    expect(scrollTop).toBe(1264)
+
+    act(() => useAppStore.setState({ chatSearchNavigation: { generation: 105, queryRequestId: 'search', chatId: 'chat-1', messageIndex: 1, messagesDigest: 'live', phase: 'ready', anchored: true } }))
+    await scrollTo(1264)
+    expect(button()).toBeNull()
+    scrollHeight = 3000
+    await scrollTo(1500)
+    expect(button()).not.toBeNull()
+    act(() => useAppStore.setState({ chatSearchNavigation: null }))
+    expect(scrollTop).toBe(1500)
+    act(() => root.unmount())
+    host.remove()
+  })
+
   it('offers a jump to the latest message only while scrolled away from the bottom', async () => {
     const host = document.createElement('div')
     document.body.appendChild(host)
@@ -2356,31 +2447,28 @@ describe('ChatView', () => {
     Object.defineProperties(transcript, {
       scrollHeight: { configurable: true, value: 1000 },
       clientHeight: { configurable: true, value: 200 },
-      scrollTop: { configurable: true, writable: true, value: 100 },
+      scrollTop: { configurable: true, writable: true, value: 800 },
     })
+    const scrollTo = async (top: number) => {
+      transcript.scrollTop = top
+      await act(async () => {
+        transcript.dispatchEvent(new Event('scroll', { bubbles: true }))
+        await new Promise(window.requestAnimationFrame)
+      })
+    }
 
-    await act(async () => {
-      transcript.dispatchEvent(new Event('scroll', { bubbles: true }))
-      await new Promise(window.requestAnimationFrame)
-    })
+    await scrollTo(800)
+    await scrollTo(100)
     const jumpButton = host.querySelector('button[aria-label="Scroll to bottom"]') as HTMLButtonElement | null
     expect(jumpButton).not.toBeNull()
     expect(transcript.classList.contains('relative')).toBe(true)
     expect(transcript.classList.contains('z-0')).toBe(true)
     expect(jumpButton?.parentElement?.classList.contains('z-10')).toBe(true)
 
-    transcript.scrollTop = 800
-    await act(async () => {
-      transcript.dispatchEvent(new Event('scroll', { bubbles: true }))
-      await new Promise(window.requestAnimationFrame)
-    })
+    await scrollTo(800)
     expect(host.querySelector('button[aria-label="Scroll to bottom"]')).toBeNull()
 
-    transcript.scrollTop = 100
-    await act(async () => {
-      transcript.dispatchEvent(new Event('scroll', { bubbles: true }))
-      await new Promise(window.requestAnimationFrame)
-    })
+    await scrollTo(100)
     act(() => (host.querySelector('button[aria-label="Scroll to bottom"]') as HTMLButtonElement | null)
       ?.dispatchEvent(new MouseEvent('click', { bubbles: true })))
     expect(scrollIntoView).toHaveBeenCalledWith({ block: 'end', behavior: 'smooth' })
@@ -2389,10 +2477,8 @@ describe('ChatView', () => {
     // Motion Off jumps to the bottom instantly.
     document.documentElement.setAttribute('data-motion', 'off')
     try {
-      await act(async () => {
-        transcript.dispatchEvent(new Event('scroll', { bubbles: true }))
-        await new Promise(window.requestAnimationFrame)
-      })
+      await scrollTo(800)
+      await scrollTo(100)
       act(() => (host.querySelector('button[aria-label="Scroll to bottom"]') as HTMLButtonElement | null)
         ?.dispatchEvent(new MouseEvent('click', { bubbles: true })))
       expect(scrollIntoView).toHaveBeenLastCalledWith({ block: 'end', behavior: 'auto' })
