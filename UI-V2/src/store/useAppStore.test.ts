@@ -1184,7 +1184,7 @@ describe('useAppStore Gemini CLI slice', () => {
     vi.resetModules()
     testWindow.dispatchEvent = vi.fn(() => true)
     const initial = makeCppState(1)
-    const hostAdmissionWait = { message: 'Waiting for a free slot on this computer.', runAnyway: true }
+    const hostAdmissionWait = { message: '8 of 8 agents are running on this computer. This one starts when one finishes.', runAnyway: true }
     initial.chats[0].cliTerminal = {
       terminalId: 'term-chat-1', startupTime: 0, sourceChatId: 'chat-1', running: false,
       lifecycleState: 'stopped', turnState: 'idle', processing: false,

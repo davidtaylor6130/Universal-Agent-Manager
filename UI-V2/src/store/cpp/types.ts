@@ -764,7 +764,7 @@ export interface ComputePoolWait {
   poolName: string
   inUse: number
   limit: number
-  /** Host admission hold: one plain line, for example "Waiting for host A (8/8)". Absent for a compute pool wait. */
+  /** Host admission hold: one plain line, for example "8 of 8 agents are running on host A. This one starts when one finishes.". Absent for a compute pool wait. */
   message?: string
   /** The hold may be skipped by the user (their own turn on a full or overloaded computer). */
   runAnyway?: boolean

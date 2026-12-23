@@ -464,7 +464,7 @@ UAM_TEST(HostAdmissionHoldsAnExplicitTurnAtTheLocalLimitAndRunAnywayStartsIt)
 	UAM_ASSERT_EQ(third.queued_prompt, std::string("Hello"));
 	const nlohmann::json state = uam::StateSerializer::Serialize(fixture.app);
 	const nlohmann::json held = AcpJson(state, "three").at("computePoolWait");
-	UAM_ASSERT_EQ(held.at("message").get<std::string>(), std::string("Waiting for this computer (2/2)"));
+	UAM_ASSERT_EQ(held.at("message").get<std::string>(), std::string("2 of 2 agents are running on this computer. This one starts when one finishes."));
 	UAM_ASSERT(held.at("runAnyway").get<bool>());
 	UAM_ASSERT_EQ(state.at("hostAdmissionUsage").at("local").at("interactive").get<int>(), 2);
 	UAM_ASSERT_EQ(state.at("hostAdmissionUsage").at("local").at("waiting").get<int>(), 1);
@@ -492,7 +492,7 @@ UAM_TEST(HostAdmissionServesUserTurnsBeforeAgentsAndOffersAgentsNoRunAnyway)
 	UAM_ASSERT(!PoolFixture::Delivered(agent));
 	UAM_ASSERT(!PoolFixture::Delivered(user));
 	const nlohmann::json agent_wait = AcpJson(uam::StateSerializer::Serialize(fixture.app), "agent").at("computePoolWait");
-	UAM_ASSERT_EQ(agent_wait.at("message").get<std::string>(), std::string("Waiting for this computer (1/1)"));
+	UAM_ASSERT_EQ(agent_wait.at("message").get<std::string>(), std::string("1 of 1 agent is running on this computer. This one starts when one finishes."));
 	UAM_ASSERT(!agent_wait.at("runAnyway").get<bool>());
 	uam::acp_detail::CompletePromptTurn(busy, "ready");
 	// The agent asked first, but the freed slot goes to the user's own turn.
