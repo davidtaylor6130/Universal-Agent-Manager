@@ -53,6 +53,18 @@ describe('LeftoverShellActionPrompt', () => {
     view.close()
   })
 
+  it('lets long paths wrap only after their separators, in the question and in the error', async () => {
+    const parts = (root: Element | null | undefined) => root?.innerHTML.split('<wbr>')
+    const view = await mount([{ id: '1.json', label: 'Bug Fix', paths: ['C:\\Users\\José\\My project'] }], async () => ({ ok: false, error: 'Could not remove /work/app/1.json' }))
+    const question = view.dialog()?.querySelector('p')
+    expect(parts(question)?.slice(1)).toEqual(['Users\\', 'José\\', expect.stringMatching(/^My project, but/)])
+    expect(view.dialog()?.querySelector('.break-all')).toBeNull()
+    await act(async () => button('Run').click())
+    expect(parts(view.dialog()?.querySelector('[role="alert"]'))).toHaveLength(4)
+    expect(view.dialog()?.querySelector('[role="alert"]')?.textContent).toBe('Could not remove /work/app/1.json')
+    view.close()
+  })
+
   it('shows nothing when no action was left over', async () => {
     const view = await mount([])
     expect(view.dialog()).toBeNull()

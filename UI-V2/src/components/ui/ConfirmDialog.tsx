@@ -18,7 +18,7 @@ export interface ConfirmDialogProps {
   label?: string
   tone?: 'danger' | 'primary'
   busy?: boolean
-  error?: string
+  error?: ReactNode
   /** Defaults to Cancel. */
   cancelLabel?: string
   /** Optional middle action between cancel and confirm. */

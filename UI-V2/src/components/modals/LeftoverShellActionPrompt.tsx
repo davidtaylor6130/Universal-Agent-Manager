@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { sendToCEF } from '../../ipc/cefBridge'
-import { ConfirmDialog } from '../ui'
+import { ConfirmDialog, pathText } from '../ui'
 
 interface LeftoverShellAction { id: string; label: string; paths: string[] }
 
@@ -41,11 +41,11 @@ export function LeftoverShellActionPrompt() {
       cancelLabel="Don't run"
       dismissible={false}
       busy={busy}
-      error={error}
+      error={pathText(error)}
       onConfirm={() => void resolve(true)}
       onCancel={() => void resolve(false)}
     >
-      <p>{action.label ? <>“{action.label}”</> : 'A shell action'} was chosen{action.paths[0] ? <> for <span className="break-all">{action.paths[0]}</span></> : null}{others > 0 ? ` and ${others} more` : ''}, but Universal Agent Manager closed before it finished starting.</p>
+      <p>{action.label ? <>“{action.label}”</> : 'A shell action'} was chosen{action.paths[0] ? <> for {pathText(action.paths[0])}</> : null}{others > 0 ? ` and ${others} more` : ''}, but Universal Agent Manager closed before it finished starting.</p>
       <p className="mt-2">Run starts it in a new chat. Don't run forgets it.</p>
     </ConfirmDialog>
   )
