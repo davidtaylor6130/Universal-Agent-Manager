@@ -235,10 +235,7 @@ namespace
 	    bool include_quota_settlement = true)
 	{
 		const ProviderProfile& provider = ProviderResolutionService().ProviderForChatOrDefault(app, chat);
-		nlohmann::json settings = settings_frontend_json::SerializeLaunchSettingsFields(app.settings);
-		// The delivery configuration below already carries this chat's part of these two.
-		settings.erase("providerChatDefaults");
-		settings.erase("hostScopedSettingsValues");
+		nlohmann::json settings = settings_frontend_json::SerializeLaunchSettingsFields(app.settings, chat.provider_id, chat.execution_host_id);
 		// Health observations can be published by compatibility polling between the two
 		// ownership checks; they do not change launch configuration or host identity.
 		for (nlohmann::json& host : settings["executionHosts"])

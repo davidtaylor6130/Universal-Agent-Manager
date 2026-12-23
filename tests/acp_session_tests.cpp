@@ -15,6 +15,7 @@
 #include <functional>
 #include "app/uam_control_service.h"
 #include "common/config/mcp_server_config.h"
+#include "common/config/settings_frontend_json.h"
 #include "common/runtime/acp/acp_goal_loop.h"
 #include "common/runtime/acp/acp_session_internal.h"
 #include "common/runtime/acp/acp_session_state_helpers.h"
@@ -12746,7 +12747,7 @@ namespace
 UAM_TEST(AcpMessageSentAgainAfterAFailedStartKeepsItsAttachmentAndIsNotMarkedUnsent)
 {
 	// A refused setup, a stray output line, an exit before the first answer and a start that never answers.
-	for (const std::string failure : {std::string(kRejectStart), std::string("echo stray output"), std::string("exit 1"), std::string(":")})
+	for (const std::string& failure : {std::string(kRejectStart), std::string("echo stray output"), std::string("exit 1"), std::string(":")})
 	{
 		StartingProviderFixture fixture(failure, 1);
 		if (failure == ":") fixture.app.settings.acp_setup_inactivity_timeout_seconds = 1;
@@ -12792,6 +12793,8 @@ UAM_TEST(AcpRepeatedStartupFailureStopsAndReturnsTheMessageWithQueuedInputHeld)
 		UAM_ASSERT(saved->acp_queue_held && saved->acp_dispatched_queued_prompt_count == 0);
 		UAM_ASSERT_EQ(saved->acp_queued_prompts.size(), static_cast<std::size_t>(1));
 		UAM_ASSERT_EQ(saved->acp_queued_prompts.front().text, std::string("Then the next one."));
+		// The user's next start has the full number of attempts again.
+		UAM_ASSERT_EQ(fixture.Session().reconnect_attempts, 0);
 	}
 }
 
@@ -12839,12 +12842,47 @@ UAM_TEST(AcpMessageGivenUpByALaunchSettingChangeCanBeRetried)
 		UAM_ASSERT_EQ(fixture.Launches(), 1);
 	}
 }
+
+UAM_TEST(AcpLaunchRefusedWithOnlyQueuedInputSettlesOnceAndHoldsIt)
+{
+	StartingProviderFixture fixture("exit 1", 0);
+	std::unique_ptr<uam::AcpSessionState> owned = std::make_unique<uam::AcpSessionState>();
+	owned->chat_id = fixture.Chat().id;
+	owned->provider_id = "gemini-cli";
+	// Central setup is prepared on a worker, so the start is still pending when the provider is turned off.
+	fixture.app.settings.central_provider_configuration.enabled = true;
+	owned->reconnect_pending = true;
+	owned->queued_user_prompts.push_back({.text = "Waiting in the queue.", .id = "queued-first", .revision = 1});
+	fixture.Chat().acp_queued_prompts.assign(owned->queued_user_prompts.begin(), owned->queued_user_prompts.end());
+	fixture.app.acp_sessions.push_back(std::move(owned));
+	UAM_ASSERT(fixture.PollUntil([&] { return fixture.Session().pending_local_launch != nullptr; }));
+	UAM_ASSERT(uam::provider_availability::Set(fixture.app.settings, "gemini-cli", "local", false));
+	UAM_ASSERT(fixture.PollUntil([&] { return fixture.Session().queue_held; }));
+	(void)fixture.PollUntil([] { return false; }, 0.3);
+	UAM_ASSERT(fixture.Session().pending_local_launch == nullptr && !fixture.Session().reconnect_pending);
+	UAM_ASSERT_EQ(std::ranges::count(fixture.Session().diagnostics, std::string("exhausted"), &uam::AcpDiagnosticEntryState::reason), 1);
+	UAM_ASSERT_EQ(fixture.Session().queued_user_prompts.size(), static_cast<std::size_t>(1));
+	UAM_ASSERT_EQ(fixture.Launches(), 0);
+}
+
+UAM_TEST(AcpLaunchSettingsFollowTheChatsOwnProviderAndHost)
+{
+	const auto fingerprint = [](const AppSettings& settings) { return uam::settings_frontend_json::SerializeLaunchSettingsFields(settings, "gemini-cli", "ssh-one"); };
+	AppSettings settings;
+	const nlohmann::json original = fingerprint(settings);
+	settings.provider_chat_defaults["codex-cli"].feature_preference = "provider";
+	settings.host_scoped_settings["ssh-two"].provider_chat_defaults["gemini-cli"].feature_preference = "provider";
+	settings.default_new_chat_provider_id = "codex-cli";
+	UAM_ASSERT(fingerprint(settings) == original);
+	settings.host_scoped_settings["ssh-one"].provider_chat_defaults["gemini-cli"].feature_preference = "provider";
+	UAM_ASSERT(fingerprint(settings) != original);
+}
 #endif
 
 UAM_TEST(AcpUnresponsiveTurnThatIsStoppedKeepsQueuedInputHeldAndSaved)
 {
 	// The provider ignores a person's Cancel, or goes quiet until the turn limit and ignores UAM's own cancel.
-	for (const std::string provider : {"gemini-cli", "codex-cli", "claude-cli", "copilot-cli", "antigravity-cli"})
+	for (const std::string provider : {"gemini-cli", "codex-cli", "claude-cli", "copilot-cli", "opencode-cli", "antigravity-cli"})
 	for (const bool person_cancelled : {true, false})
 	{
 		TempDir temp("uam-unresponsive-held-queue");

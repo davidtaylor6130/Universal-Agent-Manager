@@ -229,8 +229,8 @@ namespace uam::settings_frontend_json
 		return settings_json;
 	}
 
-	/// <summary>Settings a provider start can depend on. Saving any other setting never takes a starting provider's message away.</summary>
-	inline nlohmann::json SerializeLaunchSettingsFields(const AppSettings& settings)
+	/// <summary>Settings a start of this provider on this host can depend on. Saving any other setting never takes a starting provider's message away.</summary>
+	inline nlohmann::json SerializeLaunchSettingsFields(const AppSettings& settings, const std::string& provider_id, const std::string& host_id)
 	{
 		nlohmann::json settings_json = SerializeFingerprintSettingsFields(settings);
 		// Nothing reads these while a provider starts. A setting missing from this list counts as a launch setting.
@@ -243,6 +243,10 @@ namespace uam::settings_frontend_json
 		    "voiceInputApiKeyEnv", "voiceInputMode", "voiceInputServerBaseUrl", "voiceInputServerEndpoint", "voiceInputServerModel",
 		    "worktreeCleanupEnabled", "worktreeRetentionDays"})
 			settings_json.erase(unrelated);
+		// Defaults for another provider or host do not matter either. A chat keeps its own model, effort and approval.
+		settings_json.erase("providerChatDefaults");
+		settings_json["featurePreference"] = uam::provider_chat_defaults::ForProvider(settings, provider_id, host_id).feature_preference;
+		settings_json["hostScopedSettingsValues"] = uam::mcp_server_config::Serialize(uam::host_scoped_settings::VisibleMcpServers(settings, host_id));
 		return settings_json;
 	}
 } // namespace uam::settings_frontend_json

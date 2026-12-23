@@ -35,7 +35,7 @@ export async function restartWithRaisedTimeout({ previous, raised, queued, retry
 }): Promise<TimeoutRestartOutcome | undefined> {
   if (!await saveTimeout(raised)) return { tone: 'error', message: `Could not save the new ${limitName.toLowerCase()}. Nothing was restarted.` }
   const raisedText = `${limitName} raised to ${formatTimeoutDuration(raised)}.`
-  if (queued) return { tone: 'info', message: `${raisedText} Queued messages are sent first, so this turn was not restarted; send a follow-up afterwards to continue it.` }
+  if (queued) return { tone: 'info', message: `${raisedText} Queued messages are held, so this turn was not restarted; resume the queue or remove them, then send a follow-up to continue it.` }
   if (!retryable) return { tone: 'info', message: `${raisedText} This turn already produced output, so send a follow-up to continue it.` }
   const result = await retry()
   if (result.ok) return undefined

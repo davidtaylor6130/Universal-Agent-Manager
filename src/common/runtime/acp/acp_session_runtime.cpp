@@ -823,8 +823,21 @@ namespace uam
 			(void)FinalizeActiveAcpToolCallsAsFailed(chat, session);
 			// A never-sent prompt returns exactly as one returned while staged, with input queued behind it held.
 			ReturnUnwrittenPromptAsUnsent(app, session, chat, message);
+			session.reconnect_attempts = 0; // The next start is the user's own, with the full number of attempts.
 			AppendAcpDiagnostic(session, "reconnect", "exhausted", "", "", false, 0, message);
 			BlockActiveGoalForSetupFailure(app, session, chat, message);
+			if (chat.execution_host_id == uam::execution_hosts::kLocalHostId)
+			{
+				// Nothing here gates a remote process, so the transcript is written off the poll.
+				if (session.queue_held && !session.queued_user_prompts.empty())
+				{
+					chat.acp_queued_prompts.assign(session.queued_user_prompts.begin(), session.queued_user_prompts.end());
+					chat.acp_dispatched_queued_prompt_count = 0;
+				}
+				ScheduleChatSave(app, chat, 0.0);
+				MarkAcpChatUnseenIfBackground(app, chat, true);
+				return;
+			}
 			MarkAcpChatUnseenIfBackground(app, chat);
 			acp_detail::SaveChatQuietly(app, chat, session.queue_held && !session.queued_user_prompts.empty()
 			    ? AcpChatSavePurpose::PreserveQueuedIntent : AcpChatSavePurpose::SettleFailedDirect);
@@ -1653,7 +1666,7 @@ namespace uam
 			    chat.workspace_branch_name, chat.routing_mode, chat.active_goal_id, chat.goal_command_revision,
 			    chat.uam_agent_id, provider.interactive_command, provider.runtime_flags, provider.resume_argument,
 			    provider.supports_structured, provider.structured_protocol, AcpProcessHandleLabel(session),
-			    settings_frontend_json::SerializeLaunchSettingsFields(app.settings), app.settings.git_auto_worktree,
+			    settings_frontend_json::SerializeLaunchSettingsFields(app.settings, chat.provider_id, chat.execution_host_id), app.settings.git_auto_worktree,
 			    PromptDeliveryConfiguration(app, session, chat)}).dump();
 		}
 
@@ -8671,10 +8684,11 @@ For desktop observation and input, use only the provider's built-in controller; 
 						session.reconnect_pending = false;
 						ScheduleChatSave(app, *launch_chat, 0.0);
 					}
-					else if (!session.managed_agent_run_id.empty()) acp_detail::CompletePromptTurn(session, kAcpLifecycleError);
+					else if (session.model_discovery_only || !session.managed_agent_run_id.empty()) acp_detail::CompletePromptTurn(session, kAcpLifecycleError);
 					else
 					{
 						// The launch already said why it can't start, so nothing waiting for it is left behind without a state.
+						session.pending_local_launch.reset();
 						acp_detail::RecordAcpStartupFailure(app, session, *launch_chat,
 						    uam::strings::NonEmptyOrFallback(session.last_error, "The provider could not be started."), false);
 					}

@@ -89,4 +89,6 @@ it('puts the previous timeout back when the restart is refused', async () => {
   expect((await restartWithRaisedTimeout({ ...base, retryable: false, retry: async () => ({ ok: true }) }))?.message).toContain('Timeout raised to 30 min.')
   expect(saved).toEqual([1800])
   expect((await restartWithRaisedTimeout({ ...base, retryable: false, limitName: 'Tool call limit', retry: async () => ({ ok: true }) }))?.message).toContain('Tool call limit raised to 30 min.')
+  // A limit stop holds the queue, so nothing is sent until the user resumes it.
+  expect((await restartWithRaisedTimeout({ ...base, queued: true, retry: async () => ({ ok: true }) }))?.message).toContain('Queued messages are held')
 })
