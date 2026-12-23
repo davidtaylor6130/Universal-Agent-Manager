@@ -677,8 +677,8 @@ bool WriteAcpMessage(AcpSessionState& session, const nlohmann::json& message, st
 	    : PlatformServicesFactory::Instance().process_service.WriteToStdioProcess(session, line.data(), line.size(), &write_error);
 	if (!enqueued)
 	{
-		const std::string runtime_name = RuntimeDisplayName(session);
-		session.last_error = write_error.empty() ? ("Failed to write message to " + runtime_name + ".") : ("Failed to write message to " + runtime_name + ": " + write_error);
+		// The error notice's title already names the provider.
+		session.last_error = write_error.empty() ? "The message was not sent." : "The message was not sent. " + write_error;
 		session.lifecycle_state = kAcpLifecycleError;
 		AppendAcpDiagnostic(session, "write", "write_failed", method, request_id, false, 0, session.last_error, detail);
 		if (error_out != nullptr)

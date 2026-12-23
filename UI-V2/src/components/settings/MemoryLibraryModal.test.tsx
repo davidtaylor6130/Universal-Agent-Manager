@@ -167,10 +167,14 @@ describe('MemoryLibraryModal all memory scope', () => {
     expect(document.body.textContent).toContain('Memory in Global memory could not be read.')
     expect(document.body.textContent).toContain('The memory saved here could not be read. Nothing was deleted.')
     expect(document.body.textContent).not.toContain('No memory saved here yet.')
+    const globalRow = () => document.body.querySelector('nav[aria-label="Memory locations"] button')!
+    expect(globalRow().textContent).toBe('Global?number of memories unknown')
     clickButton(document.body, 'Details')
     expect(document.body.textContent).toContain('Failed to enumerate memory files.')
     clickButton(document.body, 'Try again')
     expect(useAppStore.getState().refreshMemoryLibrary).toHaveBeenCalledOnce()
+    act(() => useAppStore.setState({ memoryLibraryFailures: [] }))
+    expect(globalRow().textContent).toBe('Global0')
     act(() => root.unmount())
   })
 

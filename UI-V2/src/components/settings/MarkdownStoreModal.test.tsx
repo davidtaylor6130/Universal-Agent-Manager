@@ -291,7 +291,7 @@ describe('MarkdownStoreModal', () => {
     expect(document.activeElement).toBe(importTrigger)
 
     await openProviderImports()
-    act(() => (host.querySelector('button[role="combobox"][aria-label="If a skill with this name exists"]') as HTMLButtonElement).click())
+    act(() => (host.querySelector('button[role="combobox"][aria-label^="If “"]') as HTMLButtonElement).click())
     act(() => Array.from(document.querySelectorAll<HTMLButtonElement>('[role="option"]')).find((item) => item.textContent === 'Keep both')!.click())
     await act(async () => { Array.from(host.querySelectorAll('button')).find((button) => button.textContent === 'Import selected')?.click(); await new Promise((resolve) => setTimeout(resolve, 0)) })
     expect(importEntries).toHaveBeenCalledWith([{ sourceProvider: 'codex', sourcePath: '/tmp/source.md', conflictAction: 'separate' }])
@@ -374,14 +374,16 @@ describe('MarkdownStoreModal', () => {
     expect(preview).toBeTruthy()
     expect(preview.querySelector('[data-step-scroll]')?.className).toContain('overflow-y-auto')
     expect(preview.querySelector('[data-import-candidates]')?.className).toContain('min-h-0')
+    expect(preview.querySelector('.uam-set-field__label')?.textContent).toBe('If “Skill 0” exists')
+    expect(preview.querySelector('[role="combobox"][aria-label="If “Skill 39” exists"]')).toBeTruthy()
 
     await act(async () => {
       Array.from(preview.querySelectorAll('button')).find((button) => button.textContent === 'Import selected')?.click()
       await Promise.resolve()
     })
     expect(host.querySelector('[role="group"][aria-label="Import skills"]')).toBeNull()
-    expect(reportAppNotice).toHaveBeenCalledWith('Skill 0: Already exists', 'info')
-    expect(reportAppNotice).toHaveBeenCalledWith('Skill 39: Already exists', 'info')
+    expect(reportAppNotice).toHaveBeenCalledOnce()
+    expect(reportAppNotice).toHaveBeenCalledWith('Skipped 40 skills, already in the library.', 'info', { detail: expect.stringContaining('“Skill 0”, “Skill 1”') })
   })
 
   it('keeps the most recently requested import preview', async () => {
@@ -685,11 +687,24 @@ describe('MarkdownStoreModal', () => {
     await openProviderImports()
     await act(async () => { button('Import selected').click(); await Promise.resolve() })
     expect(host.querySelector('[role="group"][aria-label="Import skills"]')).toBeTruthy()
-    expect(reportAppFailure).toHaveBeenCalledWith('Could not import two.', 'Permission denied')
+    expect(reportAppFailure).toHaveBeenCalledWith('Could not import “two”. Permission denied', 'Imported “one”.')
+    expect(reportAppFailure).toHaveBeenCalledOnce()
+    expect(reportAppNotice).not.toHaveBeenCalled()
     expect(host.querySelectorAll('[data-import-candidates] input').length).toBe(1)
     await act(async () => { button('Import selected').click(); await Promise.resolve() })
     expect(importEntries).toHaveBeenLastCalledWith([{ sourceProvider: 'codex', sourcePath: '/tmp/two.md', conflictAction: 'skip' }])
     expect(host.querySelector('[aria-label="Import skills"]')).toBeNull()
+  })
+
+  it('names every failed skill and its reason in one notice', async () => {
+    const candidates = ['one', 'two', 'three', 'four', 'five'].map((id) => ({ id, title: id, maker: '', review: '', preview: '', sourceProvider: 'codex', sourcePath: `/tmp/${id}.md`, supported: true, validationError: '', collisionPath: '' }))
+    useAppStore.setState({ previewMarkdownStoreImports: vi.fn(async () => candidates), importMarkdownStoreEntries: vi.fn(async () => candidates.map(({ id, sourcePath }) => id === 'one' ? { sourcePath, status: 'imported' as const, message: '' } : { sourcePath, status: 'error' as const, message: 'Cannot be read.' })) })
+    mountSkills()
+    await openProviderImports()
+    await act(async () => { button('Import selected').click(); await Promise.resolve() })
+    expect(reportAppFailure).toHaveBeenCalledOnce()
+    expect(reportAppFailure).toHaveBeenCalledWith('Could not import 4 of 5 skills. “two”: Cannot be read. “three”: Cannot be read. “four”: Cannot be read. And 1 more.', expect.stringMatching(/“five”: Cannot be read\. Imported “one”\.$/))
+    expect(reportAppNotice).not.toHaveBeenCalled()
   })
 
   it('ignores a native picker result after its chooser closes and preserves picker cancellation', async () => {

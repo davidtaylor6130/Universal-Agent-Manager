@@ -158,6 +158,7 @@ UAM_TEST(UnsendablePromptEndsOnlyItsOwnTurn)
 		const std::string healthy_id = "healthy-chat";
 		healthy.session->chat_id = healthy_id;
 		healthy.app.chats.front().id = healthy_id;
+		broken.app.chats.front().native_session_id = broken.session->session_id;
 		// Both chats share one application, so one poll serves the broken chat first and then the healthy one.
 		broken.app.chats.push_back(healthy.app.chats.front());
 		UAM_ASSERT(ChatRepository::SaveChat(broken.app.data_root, broken.app.chats.back()));
@@ -180,6 +181,18 @@ UAM_TEST(UnsendablePromptEndsOnlyItsOwnTurn)
 		if (with_skill) UAM_ASSERT(broken.session->goal_resume_suppressed);
 		UAM_ASSERT(broken.app.chats.front().messages.back().acp_prompt_not_sent);
 		UAM_ASSERT_EQ(broken.app.chats.front().messages.back().content, std::string("First message"));
+		const std::string& broken_id = broken.app.chats.front().id;
+		while ((broken.app.pending_chat_save_at_by_chat_id.contains(broken_id) || broken.app.pending_chat_save_tasks.contains(broken_id)) && std::chrono::steady_clock::now() < deadline)
+		{
+			(void)uam::FlushPendingChatSaves(broken.app);
+			std::this_thread::sleep_for(std::chrono::milliseconds(2));
+		}
+		// The unsent message offers resend and edit, and its reason leaves the provider's name to the notice title.
+		const std::vector<int> unsent{static_cast<int>(broken.app.chats.front().messages.size()) - 1};
+		UAM_ASSERT(uam::RecoverableUnsentAcpMessageIndices(broken.app, broken.app.chats.front()) == unsent);
+		UAM_ASSERT(uam::EditableUnsentAcpMessageIndices(broken.app, broken.app.chats.front()) == unsent);
+		UAM_ASSERT_EQ(broken.session->last_error.find("The message was not sent"), std::size_t{0});
+		UAM_ASSERT(broken.session->last_error.find("ACP") == std::string::npos);
 		UAM_ASSERT(healthy.session->prompt_request_id != 0);
 		UAM_ASSERT(!broken.app.chats.back().messages.back().acp_prompt_not_sent);
 	}

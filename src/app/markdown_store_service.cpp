@@ -843,7 +843,7 @@ std::vector<MarkdownStoreService::ImportCandidate> MarkdownStoreService::Preview
 			candidate.source_path = uam::paths::NormalizeExistingPath(path);
 			if (uam::paths::IsSameOrInsideRoot(root, candidate.source_path))
 			{
-				candidate.validation_error = "Source is already inside the managed Markdown Store.";
+				candidate.validation_error = "This file is already in the library.";
 			}
 			else
 			{
@@ -903,7 +903,7 @@ std::vector<MarkdownStoreService::ImportResult> MarkdownStoreService::ImportEntr
 		if (uam::paths::IsSameOrInsideRoot(root, result.source_path))
 		{
 			result.status = "error";
-			result.message = "Source is already inside the managed Markdown Store.";
+			result.message = "This file is already in the library.";
 			results.push_back(std::move(result));
 			continue;
 		}
@@ -939,7 +939,7 @@ std::vector<MarkdownStoreService::ImportResult> MarkdownStoreService::ImportEntr
 		if (!uam::io::WriteTextFile(target, BuildMarkdown(*draft, metadata)))
 		{
 			result.status = "error";
-			result.message = "Failed to atomically write imported .uam file.";
+			result.message = "The skill could not be saved in the library.";
 			results.push_back(std::move(result));
 			continue;
 		}

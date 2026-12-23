@@ -2304,8 +2304,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     Boolean(cliVersionManager.providers.find((candidate) => candidate.providerId === GEMINI_CLI_PROVIDER_ID && (candidate.executionHostId || 'local') === 'local')?.checkError)
   const errorProviderId = acp?.providerId || currentProviderId
   const errorProvider = providers.find((candidate) => candidate.id === errorProviderId) ?? fallbackProviderForId(errorProviderId)
-  const currentErrorSource = `Universal Agent Manager · ${providerShortName(errorProvider, errorProviderId)} ${providerRuntimeLabel(errorProvider, acp)}`
-  const currentErrorTitle = `${currentErrorSource} error`
+  const currentErrorTitle = `Universal Agent Manager · ${providerShortName(errorProvider, errorProviderId)} ${providerRuntimeLabel(errorProvider, acp)} error`
   // Desktop only: the phone has no confirmation for an override that can leave a process running on the host.
   const remoteStopForceAvailable = Boolean(acp?.remoteStopForceAvailable)
   const currentAcpError = acp?.promptActionError?.message || acp?.lastError || (remoteStopForceAvailable ? 'Remote stop could not be confirmed.' : '')
@@ -4208,7 +4207,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                   <CopyTextButton text={buildAcpErrorCopyText({ ...acp, lastError: currentAcpError }, currentErrorTitle)} label="Copy error" title="Copy error details" />
                 </>}
               >
-                {currentErrorSource}: {currentAcpError}
+                {currentAcpError}
               </Notice>
             )}
             <ConfirmDialog

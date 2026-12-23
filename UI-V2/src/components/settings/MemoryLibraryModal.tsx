@@ -224,7 +224,7 @@ export interface MemoryLibraryHandle { requestLeave(next: () => void): void }
 const LOCATION_ROW_CLASS = 'relative z-[1] flex w-full min-w-0 items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-[var(--text-2)] transition-colors duration-[var(--dur-fast)] data-[active=true]:text-[var(--text)]'
 
 /** One location in the rail. The root path is the tooltip, so the pane never repeats it. */
-function LocationRow({ location, active, icon: Icon, onChoose }: { location: MemoryLocationGroup; active: boolean; icon: LucideIcon; onChoose: () => void }) {
+function LocationRow({ location, countUnknown, active, icon: Icon, onChoose }: { location: MemoryLocationGroup; countUnknown: boolean; active: boolean; icon: LucideIcon; onChoose: () => void }) {
   return (
     <Tooltip label={location.rootPath}>
       <RowButton
@@ -236,7 +236,7 @@ function LocationRow({ location, active, icon: Icon, onChoose }: { location: Mem
       >
         <Icon size={14} aria-hidden style={{ color: active ? 'var(--accent)' : 'var(--text-3)', flexShrink: 0 }} />
         <span className="min-w-0 flex-1 truncate text-xs">{location.label}</span>
-        <span className="text-xs tabular-nums" style={{ color: 'var(--text-3)' }}>{location.count}</span>
+        <span className="text-xs tabular-nums" style={{ color: 'var(--text-3)' }}>{countUnknown ? <><span aria-hidden>?</span><span className="sr-only">number of memories unknown</span></> : location.count}</span>
       </RowButton>
     </Tooltip>
   )
@@ -512,8 +512,12 @@ export const MemoryLibraryModal = forwardRef<MemoryLibraryHandle, { embedded?: b
     : !draft.memory.trim() ? 'Add the memory text to save' : undefined
   const pendingCountLabel = `${pendingMassDeleteCount} ${pendingMassDeleteCount === 1 ? 'memory' : 'memories'}`
 
+  // A location that could not be read, or has not answered yet, must not claim to be empty.
+  const failureOf = (location?: MemoryLocationGroup) => memoryLibraryFailures.find((failure) => location?.key === (failure.scopeType === 'global' ? 'global' : `folder:${failure.folderId}`))
+  const isPending = (location?: MemoryLocationGroup) => memoryLibraryRemoteLoading &&
+    (folders.find((folder) => location?.key === `folder:${folder.id}`)?.executionHostId || 'local') !== 'local'
   const listNavItem = (location: MemoryLocationGroup, icon: LucideIcon) => (
-    <LocationRow key={location.key} location={location} active={location.key === selectedLocation?.key} icon={icon} onChoose={() => chooseLocation(location.key)} />
+    <LocationRow key={location.key} location={location} countUnknown={location.count === 0 && Boolean(failureOf(location) || isPending(location))} active={location.key === selectedLocation?.key} icon={icon} onChoose={() => chooseLocation(location.key)} />
   )
 
   const addForm = (
@@ -703,11 +707,8 @@ export const MemoryLibraryModal = forwardRef<MemoryLibraryHandle, { embedded?: b
     </div>
   )
 
-  // A location that could not be read, or has not answered yet, must not claim to be empty.
-  const selectedFailure = memoryLibraryFailures.find((failure) => selectedLocation?.key === (failure.scopeType === 'global' ? 'global' : `folder:${failure.folderId}`))
-  const selectedFolder = selectedLocation?.key.startsWith('folder:') ? folders.find((folder) => `folder:${folder.id}` === selectedLocation.key) : undefined
-  const locationPending = memoryLibraryRemoteLoading && (selectedFolder?.executionHostId || 'local') !== 'local'
-  const loadingView = memoryLibraryLoading || (locationPending && !selectedFailure)
+  const selectedFailure = failureOf(selectedLocation)
+  const loadingView = memoryLibraryLoading || (isPending(selectedLocation) && !selectedFailure)
   const hasEntries = Boolean(selectedLocation && selectedLocation.entries.length > 0)
   const renderBody = (): ReactNode => {
     if (isAdding) return addForm
