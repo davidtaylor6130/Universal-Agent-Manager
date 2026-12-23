@@ -180,6 +180,21 @@ describe('MarkdownStoreModal', () => {
     expect(useAppStore.getState().refreshMarkdownStore).toHaveBeenCalledTimes(1)
   })
 
+  it('names the step that failed when the folder changes but the library does not load', async () => {
+    useAppStore.setState({
+      markdownStoreEntries: [],
+      browseMarkdownStoreDirectory: vi.fn(() => Promise.resolve('/tmp/new-store')),
+      refreshMarkdownStore: vi.fn(() => Promise.resolve(false)),
+      markdownStoreDirectory: '',
+    })
+    useAppStore.setState({ setMarkdownStoreDirectory: vi.fn((directory: string) => { useAppStore.setState({ markdownStoreDirectory: directory }); return Promise.resolve(true) }) })
+    const { host } = mountSkills()
+    await act(async () => { Array.from(host.querySelectorAll('button')).find((item) => item.textContent === 'Choose folder')!.click() })
+    const alert = host.querySelector('[role="alert"]')!
+    expect(alert.textContent).toContain('Skills did not load')
+    expect(alert.textContent).not.toContain('Could not set the Skills folder')
+  })
+
   it('filters by favorites and provider and updates favorites inline', async () => {
     const { host } = mountSkills()
 

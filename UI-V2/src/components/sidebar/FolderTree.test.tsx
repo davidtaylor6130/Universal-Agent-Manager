@@ -2932,8 +2932,13 @@ describe('FolderTree', () => {
     listGrew()
     expect(scrollIntoView).toHaveBeenCalledWith({ block: 'nearest' })
     disconnect.mockClear()
-    window.dispatchEvent(new Event('wheel'))
-    expect(disconnect).toHaveBeenCalled()
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'a' }))
+    expect(disconnect).not.toHaveBeenCalled()
+    for (const event of [new Event('wheel'), new Event('pointerdown'), new KeyboardEvent('keydown', { key: 'PageUp' })]) {
+      disconnect.mockClear()
+      window.dispatchEvent(event)
+      expect(disconnect).toHaveBeenCalled()
+    }
 
     act(() => root.unmount())
     host.remove()

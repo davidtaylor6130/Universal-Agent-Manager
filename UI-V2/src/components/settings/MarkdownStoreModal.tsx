@@ -311,17 +311,21 @@ export const MarkdownStoreModal = forwardRef<MarkdownStoreHandle, { embedded?: b
   }
 
   async function chooseDirectory() {
+    let changed = false
     await runAction(async () => {
       const chosen = await browseDirectory(markdownStoreDirectory)
-      return chosen ? await setDirectory(chosen) && await refresh() : true
+      return chosen ? changed = await setDirectory(chosen) : true
     }, 'Could not set the Skills folder.')
+    if (changed) await runAction(refresh, LOAD_FAILED)
   }
 
   /** The typed path stays in its field until the store accepts it. */
   async function usePath() {
     const next = pathDraft.trim()
-    const ok = await runAction(async () => await setDirectory(next) && await refresh(), 'Could not set the Skills folder.')
-    if (ok) setPathOpen(false)
+    const ok = await runAction(() => setDirectory(next), 'Could not set the Skills folder.')
+    if (!ok) return
+    setPathOpen(false)
+    await runAction(refresh, LOAD_FAILED)
   }
 
   function changeFolder(action: string) {

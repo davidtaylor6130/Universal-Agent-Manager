@@ -311,9 +311,12 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
       const observer = new ResizeObserver(reveal)
       const stop = () => observer.disconnect()
       observer.observe(list)
-      window.addEventListener('wheel', stop, { once: true, passive: true })
+      const stopOnKey = (event: KeyboardEvent) => { if (/^(Page|Arrow|Home|End|Tab)/.test(event.key)) stop() }
+      const gestures = ['wheel', 'pointerdown', 'touchmove'] as const
+      gestures.forEach((name) => window.addEventListener(name, stop, { passive: true }))
+      window.addEventListener('keydown', stopOnKey)
       const timer = window.setTimeout(stop, 1000)
-      return () => { stop(); window.clearTimeout(timer); window.removeEventListener('wheel', stop) }
+      return () => { stop(); window.clearTimeout(timer); gestures.forEach((name) => window.removeEventListener(name, stop)); window.removeEventListener('keydown', stopOnKey) }
     }
   }, [addingCollection, addingFolder])
 

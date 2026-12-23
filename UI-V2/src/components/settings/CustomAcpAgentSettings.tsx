@@ -113,8 +113,8 @@ export const CustomAcpAgentSettings = /* @__PURE__ */ forwardRef<CustomAcpAgentS
   const dirty = Boolean(saved && draft && selectedId !== null && JSON.stringify(draft) !== JSON.stringify(draftFrom(current)))
   const environment = draft ? parseEnvironment(draft.environmentText) : []
   const environmentError = typeof environment === 'string' ? environment : ''
-  /** A new agent needs a command; one saved without it can still be renamed. */
-  const saveBlocked = Boolean(environmentError) || (selectedId === NEW_AGENT && !draft?.command.trim())
+  /** An agent needs a command; one already saved without it can still be renamed. */
+  const saveBlocked = Boolean(environmentError) || (!draft?.command.trim() && (selectedId === NEW_AGENT || Boolean(current?.command.trim())))
   const icons = CUSTOM_ACP_ICONS.filter((icon) => saved?.icons.includes(icon.id))
 
   const select = (id: string | null, view: CustomAcpAgentsView | null = saved) => {
