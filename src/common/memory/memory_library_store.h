@@ -44,6 +44,15 @@ class MemoryLibraryStore
 		std::filesystem::path root_path;
 	};
 
+	/// <summary>One location of a combined view that could not be read; the others are still listed.</summary>
+	struct Failure
+	{
+		std::string scope_type;
+		std::string folder_id;
+		std::string label;
+		std::string error;
+	};
+
 	struct Draft
 	{
 		std::string category;
@@ -55,7 +64,8 @@ class MemoryLibraryStore
 		std::string source_chat_id;
 	};
 
-	static std::vector<Entry> ListEntries(const Scope& scope, std::string* error_out = nullptr);
+	/// <summary>With failures_out, a root that cannot be read is reported there and the other roots are still listed.</summary>
+	static std::vector<Entry> ListEntries(const Scope& scope, std::string* error_out = nullptr, std::vector<Failure>* failures_out = nullptr);
 	static bool CreateEntry(const Scope& scope, const Draft& draft, Entry* created_entry = nullptr, std::string* error_out = nullptr);
-	static bool DeleteEntry(const Scope& scope, std::string_view entry_id, std::string* error_out = nullptr);
+	static bool DeleteEntry(const Scope& scope, std::string_view entry_id, std::string* error_out = nullptr, std::filesystem::path* deleted_file_out = nullptr);
 };

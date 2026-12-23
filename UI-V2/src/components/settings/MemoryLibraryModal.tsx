@@ -254,6 +254,8 @@ export const MemoryLibraryModal = forwardRef<MemoryLibraryHandle, { embedded?: b
   const memoryLibraryEntries = closing ? lastLibrary.current.entries : liveEntries
   const memoryLibraryLoading = useAppStore((s) => s.memoryLibraryLoading)
   const memoryLibraryError = useAppStore((s) => s.memoryLibraryError)
+  const memoryLibraryFailures = useAppStore((s) => s.memoryLibraryFailures)
+  const memoryLibraryRemoteLoading = useAppStore((s) => s.memoryLibraryRemoteLoading)
   const closeMemoryLibrary = useAppStore((s) => s.closeMemoryLibrary)
   const refreshMemoryLibrary = useAppStore((s) => s.refreshMemoryLibrary)
   const createMemoryEntry = useAppStore((s) => s.createMemoryEntry)
@@ -660,6 +662,12 @@ export const MemoryLibraryModal = forwardRef<MemoryLibraryHandle, { embedded?: b
     </div>
   )
 
+  const unreadableView = (
+    <div className="flex h-full min-h-[200px] items-center justify-center text-center">
+      <p className="text-sm" style={{ color: 'var(--text-3)' }}>The memory saved here could not be read. Nothing was deleted.</p>
+    </div>
+  )
+
   const listView = selectedLocation && (
     <div key={selectedLocation.key} className="grid gap-5">
       {selectedLocation.categories.map(({ label, entries }) => (
@@ -695,16 +703,22 @@ export const MemoryLibraryModal = forwardRef<MemoryLibraryHandle, { embedded?: b
     </div>
   )
 
+  // A location that could not be read, or has not answered yet, must not claim to be empty.
+  const selectedFailure = memoryLibraryFailures.find((failure) => selectedLocation?.key === (failure.scopeType === 'global' ? 'global' : `folder:${failure.folderId}`))
+  const selectedFolder = selectedLocation?.key.startsWith('folder:') ? folders.find((folder) => `folder:${folder.id}` === selectedLocation.key) : undefined
+  const locationPending = memoryLibraryRemoteLoading && (selectedFolder?.executionHostId || 'local') !== 'local'
+  const loadingView = memoryLibraryLoading || (locationPending && !selectedFailure)
   const hasEntries = Boolean(selectedLocation && selectedLocation.entries.length > 0)
   const renderBody = (): ReactNode => {
     if (isAdding) return addForm
     if (viewingEntry) return detailView
     // A refresh keeps the shown list in place; the skeleton is only for a list not read yet.
-    if (memoryLibraryLoading && !hasEntries) return <SettingsLoading label="Loading memory library" rows={4} />
+    if (loadingView && !hasEntries) return <SettingsLoading label="Loading memory library" rows={4} />
+    if (!hasEntries && selectedFailure) return unreadableView
     if (!hasEntries) return memoryLibraryError ? null : emptyView
     return listView
   }
-  const bodyKey = isAdding ? 'add' : viewingEntry ? `entry:${viewingEntry.id}` : !hasEntries ? (memoryLibraryLoading ? 'loading' : 'empty') : `list:${selectedLocation!.key}`
+  const bodyKey = isAdding ? 'add' : viewingEntry ? `entry:${viewingEntry.id}` : !hasEntries ? (loadingView ? 'loading' : selectedFailure ? 'unreadable' : 'empty') : `list:${selectedLocation!.key}`
   const toolbarKey = isAdding ? 'add' : viewingEntry ? 'entry' : 'list'
 
   const toolbar = isAdding ? (
@@ -822,6 +836,16 @@ export const MemoryLibraryModal = forwardRef<MemoryLibraryHandle, { embedded?: b
                   <Notice tone="error" dismissLabel="Dismiss memory error" onDismiss={() => useAppStore.setState({ memoryLibraryError: '' })}
                     actions={<Button size="sm" variant="ghost" disabled={memoryLibraryLoading} onClick={() => void refreshMemoryLibrary()}>Try again</Button>}>
                     {lastError.current}
+                  </Notice>
+                </div>
+              )}
+              {memoryLibraryFailures.length > 0 && !isAdding && !viewingEntry && (
+                <div className="mb-4">
+                  <Notice tone="warning" dismissible={false}
+                    title={memoryLibraryFailures.length === 1 ? `Memory in ${memoryLibraryFailures[0].label} could not be read.` : `Memory in ${memoryLibraryFailures.length} locations could not be read.`}
+                    actions={<Button size="sm" variant="ghost" disabled={memoryLibraryLoading || memoryLibraryRemoteLoading} onClick={() => void refreshMemoryLibrary()}>Try again</Button>}
+                    details={memoryLibraryFailures.map((failure) => <div key={`${failure.scopeType}:${failure.folderId}`}>{failure.label}: {failure.error}</div>)}>
+                    All other memories are shown.
                   </Notice>
                 </div>
               )}
