@@ -2,6 +2,7 @@
 #include "common/provider/provider_setup_location.h"
 #include "test_harness.h"
 #include <barrier>
+#include <future>
 #include <thread>
 #include "app/memory_library_service.h"
 #include "app/provider_configuration_service.h"
@@ -1024,7 +1025,14 @@ UAM_TEST(UnusedSetupCopiesAreRemovedAfterADayAndUsedOnesStay)
 	fs::last_write_time(temp.root / "outside" / "owner.json", now - std::chrono::hours(500));
 	fs::create_directory_symlink(temp.root / "outside", root / "0000000000000005");
 #endif
-	UAM_ASSERT_EQ(uam::provider_setup_copies::RemoveUnused(temp.root / "data", {"0000000000000002"}, {}, now), std::size_t(2));
+	{
+		// A launch being prepared postpones the removal instead of making other launches wait for it.
+		const std::shared_lock<std::shared_mutex> launching(uam::provider_setup_copies::Mutex());
+		const std::size_t removed = std::async(std::launch::async, [&]() { return uam::provider_setup_copies::RemoveUnused(temp.root / "data", {"0000000000000002"}, {}, now); }).get();
+		UAM_ASSERT_EQ(removed, std::size_t(1));
+		UAM_ASSERT(fs::exists(unused) && !fs::exists(interrupted));
+	}
+	UAM_ASSERT_EQ(uam::provider_setup_copies::RemoveUnused(temp.root / "data", {"0000000000000002"}, {}, now), std::size_t(1));
 	UAM_ASSERT(!fs::exists(unused) && !fs::exists(interrupted));
 	UAM_ASSERT(fs::exists(running / "memory/index.md") && fs::exists(recent / "memory/index.md") && fs::exists(foreign / "memory/index.md"));
 #if !defined(_WIN32)

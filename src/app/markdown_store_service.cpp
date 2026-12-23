@@ -348,6 +348,13 @@ namespace
 		return mutex;
 	}
 
+	/// Entries created one at a time, read and changed under LibraryWriteMutex: an import refreshes the names it read when one appears meanwhile.
+	std::size_t& CreatedEntryCount()
+	{
+		static std::size_t count = 0;
+		return count;
+	}
+
 	std::string UniqueCommandName(std::string_view title, const std::set<std::string>& used)
 	{
 		const std::string base = uam::strings::AsciiSlug(title, kCommandMaxChars, "skill");
@@ -671,6 +678,7 @@ bool MarkdownStoreService::CreateEntry(const fs::path& root, const Draft& input,
 	const fs::path target = ResolveCreateTarget(root, draft.title);
 	PersistedMetadata metadata;
 	metadata.command_name = UniqueCommandName(root, draft.title);
+	++CreatedEntryCount();
 	if (!uam::io::WriteTextFile(target, BuildMarkdown(draft, metadata)))
 	{
 		SetError(error_out, "Failed to write Markdown Store file.");
@@ -868,6 +876,12 @@ std::vector<MarkdownStoreService::ImportResult> MarkdownStoreService::ImportEntr
 {
 	ClearError(error_out);
 	if (!IsConfiguredRoot(root, error_out)) return {};
+	const auto created_count = []
+	{
+		const std::lock_guard<std::mutex> lock(LibraryWriteMutex());
+		return CreatedEntryCount();
+	};
+	std::size_t known_created = created_count();
 	std::string list_error;
 	std::vector<Entry> entries = ListEntries(root, &list_error);
 	if (!list_error.empty())
@@ -912,6 +926,11 @@ std::vector<MarkdownStoreService::ImportResult> MarkdownStoreService::ImportEntr
 			continue;
 		}
 		const std::lock_guard<std::mutex> lock(LibraryWriteMutex());
+		if (known_created != CreatedEntryCount())
+		{
+			known_created = CreatedEntryCount();
+			for (const Entry& entry : ListEntries(root)) command_names.insert(entry.command_name);
+		}
 		const fs::path target = !collision.empty() && request.conflict_action == ImportConflictAction::Replace ? collision : ResolveCreateTarget(root, draft->title);
 		Entry existing;
 		if (target == collision) (void)ParseEntryFile(target, existing);

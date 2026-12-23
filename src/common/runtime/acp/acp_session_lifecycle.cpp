@@ -4657,6 +4657,8 @@ bool SendQueuedPromptIfReady(AppState& app, AcpSessionState& session, ChatSessio
 	if (session.prompt_request_id == 0 && !session.queued_prompt.empty())
 		for (const std::size_t index : unsent)
 			if (index < chat.messages.size() && !chat.messages[index].input_write_completed) chat.messages[index].acp_prompt_not_sent = true;
+	// An active goal must not queue its next step over the failed message.
+	session.goal_resume_suppressed = true;
 	FailAcpTurnOrSession(session, &chat, "The message was not sent because it could not be prepared. Check attached skills and memories for text that is not saved as UTF-8, then try again.");
 	ScheduleChatSave(app, chat, 0.0);
 	return true;

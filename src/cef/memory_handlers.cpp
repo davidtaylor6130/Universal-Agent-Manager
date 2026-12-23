@@ -275,9 +275,8 @@ void UamQueryHandler::HandleDeleteMemoryEntry(CefRefPtr<CefBrowser> browser, con
 		uam::PushStateUpdateIfChanged(browser, m_app);
 	};
 	// An SSH entry is deleted on its host, which may not answer for 45 seconds (#870), and a local one also leaves every
-	// installed setup copy: neither runs on the UI thread.
-	const bool remote = scope.remote_host || (scope.scope_type == "all" && entry_id.starts_with("remote:"));
-	RunAsyncCefQuery(remote ? SlowQueryRunner(scope.remote_host ? scope.remote_host->id : std::string("memory-entry")) : nullptr, m_asyncLifetime, cb, remove, changed);
+	// installed setup copy, which may wait for a launch being prepared: neither runs on the UI thread or a shared file lane.
+	RunAsyncCefQuery(SlowQueryRunner(scope.remote_host ? scope.remote_host->id : std::string("memory-entry")), m_asyncLifetime, cb, remove, changed);
 }
 
 void UamQueryHandler::HandleOpenMemoryRoot(CefRefPtr<CefBrowser> /*browser*/, const nlohmann::json& payload, CefRefPtr<Callback> cb)

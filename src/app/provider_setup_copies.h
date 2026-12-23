@@ -10,6 +10,7 @@
 #include <set>
 #include <shared_mutex>
 #include <stop_token>
+#include <thread>
 
 /// <summary>Upkeep of the setup copies UAM installs for local launches: a deleted memory leaves every copy at once, and copies no launch has used for a day are removed.</summary>
 namespace uam::provider_setup_copies
@@ -69,7 +70,9 @@ namespace uam::provider_setup_copies
 		static std::mutex serial;
 		const std::lock_guard<std::mutex> lock(serial);
 		// A launch that read the memory before it was deleted finishes installing its copy first.
-		{ const std::unique_lock<std::shared_mutex> installed(Mutex()); }
+		// Never queue for the lock: a waiting writer would also hold up new launches, some of which start on the window thread.
+		while (!Mutex().try_lock()) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+		Mutex().unlock();
 		const std::string name = "memory/" + scope + "/" + relative;
 		if (!provider_setup::SafeRelativePath(name)) return false;
 		const std::string line_end = ": " + scope + "/" + relative;
@@ -142,8 +145,9 @@ namespace uam::provider_setup_copies
 				if (in_use.contains(name) || !unused(folder)) continue;
 				target = folder.parent_path() / (std::string(kRemovalPrefix) + name);
 				// The name is freed in one step, so a launch either refreshed the copy first or installs a new one.
-				const std::unique_lock<std::shared_mutex> lock(Mutex());
-				if (!unused(folder) || paths::PathExistsNoThrow(target) || !paths::RenameNoThrow(folder, target)) continue;
+				// While a launch is being prepared the copy waits for the next run.
+				const std::unique_lock<std::shared_mutex> lock(Mutex(), std::try_to_lock);
+				if (!lock.owns_lock() || !unused(folder) || paths::PathExistsNoThrow(target) || !paths::RenameNoThrow(folder, target)) continue;
 			}
 			if (paths::RemoveTreeWithoutFollowingLinksNoThrow(target)) ++removed;
 		}
