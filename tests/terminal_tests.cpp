@@ -589,7 +589,7 @@ UAM_TEST(ClaudeSavedSessionIsCreatedInsteadOfResumedOnlyWhenItsTranscriptIsKnown
 #if UAM_ENABLE_RUNTIME_CLAUDE_CLI
 	TempDir temp("uam-claude-unused-session");
 	const fs::path config = temp.root / uam::paths::PathFromUtf8("Clau dé");
-	ScopedEnvVar config_directory("CLAUDE_CONFIG_DIR", uam::paths::Utf8PathString(config));
+	ScopedEnvVar config_directory("CLAUDE_CONFIG_DIR", config.string()); // The environment is read as narrow text, which is not UTF-8 on Windows.
 	const ProviderProfile claude = ProviderProfileStore::DefaultClaudeProfile();
 	const IProviderRuntime& runtime = ProviderRuntimeRegistry::Resolve(claude);
 	ChatSession chat;
