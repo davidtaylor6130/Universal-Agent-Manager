@@ -747,6 +747,20 @@ UAM_TEST(CefInteractiveBridgeAndClipboardStayBounded)
 	const std::string handler = handlers.substr(clipboard_handler);
 	UAM_ASSERT(helper.find("StartStdioProcessWithInput") != std::string::npos);
 	UAM_ASSERT(helper.find("TerminateStdioProcess") != std::string::npos);
+	// A macOS app opened from Finder has no locale, and pbcopy then reads accented text as another encoding.
+	UAM_ASSERT(helper.find("{\"LC_ALL\", \"en_US.UTF-8\"}") != std::string::npos);
+	const std::string windows_editors = ReadFile(source_root / "src/common/platform/platform_dialogs_windows.cpp");
+	// An unquoted folder with a space opens as several paths.
+	const std::size_t open_editor = windows_editors.find("OpenFolderInEditorPreset");
+	UAM_ASSERT(open_editor != std::string::npos);
+	const std::string open_editor_body = windows_editors.substr(open_editor, windows_editors.find("\n\t}", open_editor) - open_editor);
+	UAM_ASSERT(open_editor_body.find("WideFromUtf8(QuoteWindowsArg(uam::paths::Utf8PathString(folder_path)))") != std::string::npos);
+	const std::string windows_process = ReadFile(source_root / "src/common/platform/platform_process_windows.cpp");
+	const std::size_t open_terminal = windows_process.find("LaunchShellAt");
+	UAM_ASSERT(open_terminal != std::string::npos);
+	const std::string open_terminal_body = windows_process.substr(open_terminal, windows_process.find("\n}", open_terminal) - open_terminal);
+	UAM_ASSERT(open_terminal_body.find("ShellExecuteExW") != std::string::npos);
+	UAM_ASSERT(open_terminal_body.find("WaitForSingleObject") == std::string::npos); // It runs on the interface thread.
 	UAM_ASSERT(handler.find("RunAsyncCefQuery") != std::string::npos);
 	UAM_ASSERT(handler.find("waitpid") == std::string::npos);
 

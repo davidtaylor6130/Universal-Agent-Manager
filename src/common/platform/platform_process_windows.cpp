@@ -954,7 +954,6 @@ class WindowsProcessService final : public IPlatformProcessService
 		const std::wstring working_directory_w = working_directory.wstring();
 		SHELLEXECUTEINFOW shim{};
 		shim.cbSize = sizeof(SHELLEXECUTEINFOW);
-		shim.fMask = SEE_MASK_NOCLOSEPROCESS;
 		shim.hwnd = nullptr;
 		shim.lpVerb = L"open";
 		shim.lpFile = L"cmd.exe";
@@ -969,12 +968,6 @@ class WindowsProcessService final : public IPlatformProcessService
 				*error_out = "Failed to launch terminal.";
 			}
 			return false;
-		}
-
-		if (shim.hProcess != nullptr)
-		{
-			WaitForSingleObject(shim.hProcess, 2000);
-			CloseHandle(shim.hProcess);
 		}
 
 		return true;

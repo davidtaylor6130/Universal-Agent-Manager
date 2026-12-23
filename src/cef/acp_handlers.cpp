@@ -99,7 +99,8 @@ namespace
 #if defined(__APPLE__)
 		auto& process_service = PlatformServicesFactory::Instance().process_service;
 		uam::platform::StdioProcessPlatformFields process;
-		if (!process_service.StartStdioProcessWithInput(process, {}, {"/usr/bin/pbcopy"}, text, error_out))
+		// Started from Finder or the Dock, UAM has no locale, and pbcopy then does not read its input as UTF-8.
+		if (!process_service.StartStdioProcessWithInput(process, {}, {"/usr/bin/pbcopy"}, text, error_out, {{"LC_ALL", "en_US.UTF-8"}}))
 		{
 			return false;
 		}
