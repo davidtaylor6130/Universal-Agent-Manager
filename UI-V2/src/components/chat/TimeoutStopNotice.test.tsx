@@ -29,14 +29,6 @@ it('explains a timeout stop with its name and value and restarts with one action
     // A refused restart can be tried again.
     expect(restart.isConnected).toBe(true)
     expect(restart.disabled).toBe(false)
-    restart.focus()
-    act(() => restart.click())
-    await act(async () => { finish({ tone: 'info', message: 'Timeout raised to 45 min. This turn already produced output, so send a follow-up to continue it.' }) })
-    expect(notice.textContent).toContain('Timeout raised to 45 min')
-    expect(notice.querySelectorAll('[role="status"], [role="alert"]')).toHaveLength(0)
-    // The limit is raised and only a follow-up helps now, so Restart is gone and focus stays in the notice.
-    expect(restart.isConnected).toBe(false)
-    expect(document.activeElement?.textContent).toContain('Timeout raised to 45 min')
     expect(notice.querySelector('[aria-label="Dismiss timeout notice"]')).not.toBeNull()
   } finally {
     act(() => root.unmount())
@@ -86,7 +78,7 @@ it('formats timeout values and reads the native timeout stop', () => {
 it('puts the previous timeout back when the restart is refused', async () => {
   const saved: number[] = []
   const saveTimeout = async (seconds: number) => { saved.push(seconds); return true }
-  const base = { previous: 900, raised: 1800, queued: false, retryable: true, saveTimeout }
+  const base = { previous: 900, raised: 1800, retryable: true, saveTimeout }
   expect(await restartWithRaisedTimeout({ ...base, retry: async () => ({ ok: false, error: 'refused.' }) })).toEqual({ tone: 'error', message: 'The turn did not restart: refused.' })
   expect(saved).toEqual([1800, 900])
   saved.length = 0
@@ -96,6 +88,4 @@ it('puts the previous timeout back when the restart is refused', async () => {
   expect((await restartWithRaisedTimeout({ ...base, retryable: false, retry: async () => ({ ok: true }) }))?.message).toContain('Timeout raised to 30 min.')
   expect(saved).toEqual([1800])
   expect((await restartWithRaisedTimeout({ ...base, retryable: false, limitName: 'Tool call limit', retry: async () => ({ ok: true }) }))?.message).toContain('Tool call limit raised to 30 min.')
-  // A limit stop holds the queue, so nothing is sent until the user resumes it.
-  expect((await restartWithRaisedTimeout({ ...base, queued: true, retry: async () => ({ ok: true }) }))?.message).toContain('Queued messages are held')
 })

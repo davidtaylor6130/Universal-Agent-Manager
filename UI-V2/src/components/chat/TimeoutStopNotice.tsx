@@ -23,10 +23,9 @@ export function formatTimeoutDuration(seconds: number) {
  * Raises the turn timeout, then restarts the turn in place. A refused restart puts the previous timeout back,
  * so Restart never leaves a changed setting behind a turn that did not run.
  */
-export async function restartWithRaisedTimeout({ previous, raised, queued, retryable, saveTimeout, retry, limitName = 'Timeout' }: {
+export async function restartWithRaisedTimeout({ previous, raised, retryable, saveTimeout, retry, limitName = 'Timeout' }: {
   previous: number
   raised: number
-  queued: boolean
   retryable: boolean
   saveTimeout: (seconds: number) => Promise<boolean>
   retry: () => Promise<{ ok: boolean; error?: string }>
@@ -35,17 +34,11 @@ export async function restartWithRaisedTimeout({ previous, raised, queued, retry
 }): Promise<TimeoutRestartOutcome | undefined> {
   if (!await saveTimeout(raised)) return { tone: 'error', message: `Could not save the new ${limitName.toLowerCase()}. Nothing was restarted.` }
   const raisedText = `${limitName} raised to ${formatTimeoutDuration(raised)}.`
-  if (queued) return { tone: 'info', message: `${raisedText} Queued messages are held, so this turn was not restarted; resume the queue or remove them, then send a follow-up to continue it.` }
-  if (!retryable) return { tone: 'info', message: `${raisedText} This turn already produced output, so send a follow-up to continue it.` }
+  if (!retryable) return { tone: 'info', message: `${raisedText} Send a message to continue.` }
   const result = await retry()
   if (result.ok) return undefined
   const refused = `The turn did not restart: ${result.error || 'retry was refused.'}`
   return { tone: 'error', message: await saveTimeout(previous) ? refused : `${raisedText} ${refused}` }
-}
-
-/** Restart is gone once its outcome shows, so keyboard focus moves to that outcome instead of being lost. */
-function keepFocusOnOutcome(node: HTMLParagraphElement | null) {
-  if (document.activeElement === document.body) node?.focus({ preventScroll: true })
 }
 
 /**
@@ -54,11 +47,13 @@ function keepFocusOnOutcome(node: HTMLParagraphElement | null) {
  * loop stop (#636) uses the same notice with the repeated content and a plain restart instead of +15 min.
  * A tool-call limit stop names the tool call, and its restart raises that limit instead of the turn timeout.
  */
-export function TimeoutStopNotice({ timeoutStop, onRestart, onDismiss, copyAction, restartLabel = 'Restart' }: {
+export function TimeoutStopNotice({ timeoutStop, onRestart, onDismiss, copyAction, restartLabel = 'Restart', queueHeld = false }: {
   timeoutStop: AcpTimeoutStop
   /** Loop stops only: what the restart action does (in place, or in a new branch chat). */
   restartLabel?: string
-  /** Resolves with what happened instead, or nothing when the turn restarted. */
+  /** Messages wait behind the stopped turn, so the action sends those instead. */
+  queueHeld?: boolean
+  /** Resolves with why nothing restarted, or nothing when the notice is finished with. */
   onRestart: () => Promise<TimeoutRestartOutcome | undefined>
   onDismiss: () => void
   copyAction?: ReactNode
@@ -79,8 +74,7 @@ export function TimeoutStopNotice({ timeoutStop, onRestart, onDismiss, copyActio
         actions={(
           <>
             {copyAction}
-            {/* The limit is already raised and only a follow-up continues the turn, so Restart no longer applies. */}
-            {owned && outcome?.tone !== 'info' && (
+            {owned && (
               <Button
                 size="sm"
                 variant="primary"
@@ -95,7 +89,7 @@ export function TimeoutStopNotice({ timeoutStop, onRestart, onDismiss, copyActio
                     .finally(() => setRestarting(false))
                 }}
               >
-                {loop ? restartLabel : 'Restart with +15 min'}
+                {loop ? restartLabel : queueHeld ? 'Resume queue with +15 min' : 'Restart with +15 min'}
               </Button>
             )}
           </>
@@ -116,9 +110,8 @@ export function TimeoutStopNotice({ timeoutStop, onRestart, onDismiss, copyActio
             ? `${restartLabel === 'Restart' ? '' : 'Continue in new chat re-runs your message in a branch chat; queued messages stay in this chat. '}You can change or turn off this limit in Settings, Goal Loops, Repeated output limit.`
             : owned ? `You can also change this limit in Settings, Goal Loops, ${tool ? 'Tool call limit' : 'Provider turn timeout'}.` : 'This limit is set in the provider’s own configuration, not by UAM.'}
         </p>
-        {outcome?.tone === 'info' && <p ref={keepFocusOnOutcome} tabIndex={-1} className="mt-1">{outcome.message}</p>}
       </Notice>
-      {outcome?.tone === 'error' && (
+      {outcome && (
         <FieldError className="mb-2 px-2">{outcome.message}</FieldError>
       )}
     </>
