@@ -663,6 +663,7 @@ describe('SVN merge', () => {
     await act(async () => button('Merge')!.click())
     await act(async () => dialogButton('Preview')!.click())
     expect(document.querySelector('[role="alertdialog"]')!.textContent).toContain('SVN stops at these conflicts: once they are resolved and committed, update and merge again for the later revisions.')
+    expect(document.querySelector<HTMLElement>('[role="alertdialog"] [role="status"] > span')!.style.color).toBe('var(--warning-text)')
     await act(async () => dialogButton('Merge')!.click())
     expect(host.querySelector('[role="status"]')!.textContent).toContain('Merging /trunk stopped at conflicts, before its later revisions.')
     expect(host.textContent).toContain('This merge stopped before later revisions of /trunk.')

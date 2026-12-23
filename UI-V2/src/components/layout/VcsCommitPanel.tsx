@@ -191,6 +191,11 @@ const RESOLVE_CHOICES: { accept: VcsResolveChoice; label: string; tone: 'primary
   },
 ]
 
+/** Red is for a choice that loses something; with an untracked item in the way, either choice keeps both versions. */
+function resolveTone(choice: (typeof RESOLVE_CHOICES)[number] | undefined, kind: ConflictKind | undefined): 'primary' | 'danger' {
+  return choice && kind !== 'blocked' ? choice.tone : 'primary'
+}
+
 /** Resolve menu for one conflicted row; the panel owns the confirmation so it outlives the menu. */
 function ConflictActions({ file, kind, disabledReason, onChoose }: { file: VcsChangedFile; kind: ConflictKind; disabledReason: string; onChoose: (accept: VcsResolveChoice) => void }) {
   const [open, setOpen] = useState(false)
@@ -232,7 +237,7 @@ function ConflictActions({ file, kind, disabledReason, onChoose }: { file: VcsCh
             label={choice.label}
             detail={choice.detail[kind]}
             detailLayout="stacked"
-            danger={choice.tone === 'danger'}
+            danger={resolveTone(choice, kind) === 'danger'}
             // Focus goes back to the trigger first, so the confirmation returns there rather than to the closed menu.
             onSelect={() => { setOpen(false); triggerRef.current?.focus(); onChoose(choice.accept) }}
           />
@@ -1196,7 +1201,7 @@ export function VcsCommitPanel() {
         title={resolveChoice ? `${resolveChoice.label}?` : 'Resolve conflict?'}
         label="Resolve conflict"
         confirmLabel={resolveChoice?.label ?? 'Resolve'}
-        tone={resolveChoice?.tone ?? 'primary'}
+        tone={resolveTone(resolveChoice, resolving?.kind)}
         busy={resolving?.busy}
         error={resolving?.error || undefined}
         onConfirm={() => { void confirmResolve() }}
@@ -1258,7 +1263,7 @@ export function VcsCommitPanel() {
             )}
             {merge.preview && merge.preview.branch === merge.branch && (
               <span className="mt-3 block text-xs" role="status">
-                <span className="block" style={{ color: merge.preview.conflicts ? 'var(--warning)' : 'var(--text-2)' }}>
+                <span className="block" style={{ color: merge.preview.conflicts ? 'var(--warning-text)' : 'var(--text-2)' }}>
                   Preview at r{merge.preview.revision}: {merge.preview.rows.length} path{merge.preview.rows.length === 1 ? '' : 's'}{merge.preview.conflicts ? ', with conflicts to resolve after merging' : ''}.{merge.preview.revisionsLeft ? ' SVN stops at these conflicts: once they are resolved and committed, update and merge again for the later revisions.' : ''}
                 </span>
                 <span className="mt-1 block max-h-32 overflow-auto font-mono" style={{ color: 'var(--text)' }}>
