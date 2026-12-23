@@ -1086,9 +1086,9 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const setSessionComputerUseEnabled = useAppStore((s) => s.setSessionComputerUseEnabled)
   const setSessionComputerUseControl = useAppStore((s) => s.setSessionComputerUseControl)
   const computerUseMode = COMPUTER_USE_ENABLED && Boolean(session.computerUseEnabled)
-  const computerUseControlledByUam = (session.computerUseEffectiveBackend ?? 'uam') === 'uam'
+  const computerUseControlledByUam = COMPUTER_USE_ENABLED && (session.computerUseEffectiveBackend ?? 'uam') === 'uam'
   const computerUsePaused = computerUseMode && computerUseControlledByUam && session.computerUse?.state === 'paused'
-  const computerUseHistory = session.computerUse?.history ?? EMPTY_COMPUTER_USE_HISTORY
+  const computerUseHistory = (COMPUTER_USE_ENABLED && session.computerUse?.history) || EMPTY_COMPUTER_USE_HISTORY
   const [computerUseHistoryOpen, setComputerUseHistoryOpen] = useState(false)
   const remoteComputerUseDisabled = SSH_ENABLED && (session.executionHostId ?? 'local') !== 'local'
   const recoveryHost = useAppStore((s) => s.executionHosts.find((host) => host.id === session.executionHostId))
@@ -3070,6 +3070,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   }
 
   const toggleComputerUsePause = async () => {
+    if (!COMPUTER_USE_ENABLED) return
     const result = await setSessionComputerUseControl(session.id, computerUsePaused ? 'running' : 'paused')
     // The toast shows only the message, so a refused control carries its reason there.
     if (!result.ok) reportAppFailure(`Computer use could not be ${computerUsePaused ? 'resumed' : 'paused'}. ${failureDetail(result.error) || 'Try again.'}`, '')
@@ -4666,7 +4667,6 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
               uamAgents={uamAgents}
               computerUseMode={computerUseMode}
               computerUseAwaitingTarget={computerUseMode && !session.computerUseTargetId}
-              computerUsePaused={computerUsePaused}
               memoryLevel={currentMemoryLevel}
               memoryLevelInForce={currentMemoryLevelInForce}
               defaultMemoryLevel={defaultMemoryLevel}
@@ -4706,8 +4706,11 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
               onSelectUamAgent={(agentId) => void setSessionUamAgent(session.id, agentId)}
               onSelectPermissionMode={(modeId) => void selectPermissionMode(modeId)}
               onToggleComputerUseMode={() => void setComputerUseActive(!computerUseMode)}
-              onToggleComputerUsePause={computerUseControlledByUam ? () => void toggleComputerUsePause() : undefined}
-              onOpenComputerUseHistory={computerUseControlledByUam && (computerUseMode || computerUseHistory.some(describeComputerUseEntry)) ? () => setComputerUseHistoryOpen(true) : undefined}
+              {...(COMPUTER_USE_ENABLED ? {
+                computerUsePaused,
+                onToggleComputerUsePause: computerUseControlledByUam ? () => void toggleComputerUsePause() : undefined,
+                onOpenComputerUseHistory: computerUseControlledByUam && (computerUseMode || computerUseHistory.some(describeComputerUseEntry)) ? () => setComputerUseHistoryOpen(true) : undefined,
+              } : {})}
               onSelectMemoryLevel={(level) => void setSessionMemoryLevel(session.id, level)}
               onToggleSmallModelMode={() => void setSessionSmallModelMode(session.id, !(session.smallModelMode ?? false))}
               goalArmed={goalArmNextMessage}
