@@ -1,5 +1,6 @@
 #include "test_harness.h"
 #include "app/chat_lifecycle_service.h"
+#include "cef/cef_push.h"
 
 using namespace uam_test;
 
@@ -87,6 +88,24 @@ UAM_TEST(DeletionProgressCountsOwnedChatsAndWorkspacesAfterCleanup)
 	UAM_ASSERT_EQ(last_completed, std::size_t(3));
 	UAM_ASSERT(fs::exists(workspace));
 	UAM_ASSERT(!fs::exists(app.data_root / "deletion-transaction.json"));
+}
+
+UAM_TEST(DeletionProgressReachesTheOpenPageWithStatePatchesAndClears)
+{
+	static std::string patch;
+	uam::SetStatePatchObserverForTests([](const std::string& message) { patch = message; });
+	struct Restore { ~Restore() { uam::SetStatePatchObserverForTests(nullptr); } } restore;
+	uam::AppState app;
+	uam::PushStateUpdate(nullptr, app);
+	app.deletion_progress = uam::DeletionProgress{1, 3, "alpha"};
+	UAM_ASSERT(uam::PushStateUpdateIfChanged(nullptr, app));
+	const nlohmann::json shown = nlohmann::json::parse(patch).at("data").at("deletionProgress");
+	UAM_ASSERT_EQ(shown.at("completed").get<int>(), 1);
+	UAM_ASSERT_EQ(shown.at("total").get<int>(), 3);
+	UAM_ASSERT(!uam::PushStateUpdateIfChanged(nullptr, app));
+	app.deletion_progress.reset();
+	UAM_ASSERT(uam::PushStateUpdateIfChanged(nullptr, app));
+	UAM_ASSERT(nlohmann::json::parse(patch).at("data").at("deletionProgress").is_null());
 }
 
 UAM_TEST(DeletionProgressDoesNotCountFailedStorageCleanup)

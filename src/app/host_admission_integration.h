@@ -34,7 +34,8 @@ namespace uam
 	void RefreshHostAdmission(AppState& app, double now_s);
 
 	/// The app poll: refreshes health about once a second even when nothing asks, so the hard-limit timer, the
-	/// back-off and routing's view of overloaded computers stay current, and drops stale background waits.
+	/// back-off and routing's view of overloaded computers stay current, and drops stale background waits. Returns
+	/// whether anything HostAdmissionUsageForFrontend shows has changed since the last refresh.
 	bool PollHostAdmission(AppState& app);
 
 	/// A chat turn's admission request: the chat's computer and class, and the user's Run anyway choice.

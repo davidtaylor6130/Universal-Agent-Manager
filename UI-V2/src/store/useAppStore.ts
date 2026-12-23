@@ -701,6 +701,7 @@ function applyStatePatch(patch: CppStatePatch, current: AppState): Partial<AppSt
     shellActionNotification: patch.shellActionNotification ?? current.shellActionNotification,
     statusLine: patch.statusLine ?? current.statusLine,
     // null clears it; only an absent value keeps the current one.
+    deletionProgress: patch.deletionProgress === undefined ? current.deletionProgress : patch.deletionProgress ?? undefined,
     pendingDeletion: patch.pendingDeletion === undefined ? current.pendingDeletion : patch.pendingDeletion,
   }
 }

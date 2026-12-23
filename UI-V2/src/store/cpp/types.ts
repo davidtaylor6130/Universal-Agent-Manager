@@ -1382,6 +1382,8 @@ export interface CppStatePatch {
   shellActionNotification?: string
   statusLine?: string
   /** Absent means unchanged; null means cleared. */
+  deletionProgress?: CppDeletionProgress | null
+  /** Absent means unchanged; null means cleared. */
   pendingDeletion?: CppPendingDeletion | null
 }
 

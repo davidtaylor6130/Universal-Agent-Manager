@@ -69,12 +69,11 @@ namespace uam
 		app.host_admission_next_refresh_s = now + 1.0;
 		RefreshHostAdmission(app, now);
 		std::erase_if(app.host_admission_waits, [now](const auto& wait) { return now - wait.second.second > kBackgroundWaitForgetSeconds; });
-		// A health change alone is pushed, so Settings shows it without waiting for other state to change.
-		std::string health;
-		for (const host_admission::HostUsage& usage : app.host_admission->Usage(now)) health += usage.host_id + '=' + host_admission::HealthName(usage.health) + ';';
-		const bool changed = health != app.host_admission_health_snapshot;
-		app.host_admission_health_snapshot = std::move(health);
-		return changed;
+		// Any change Settings shows is pushed on its own: a finished turn leaves the counts here, after its chat was already pushed.
+		std::string shown = HostAdmissionUsageForFrontend(app).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+		if (shown == app.host_admission_published) return false;
+		app.host_admission_published = std::move(shown);
+		return true;
 	}
 
 	std::string HostAdmissionLabel(const AppState& app, const std::string& host_id)
