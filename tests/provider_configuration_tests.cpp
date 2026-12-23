@@ -973,6 +973,8 @@ UAM_TEST(DeletedMemoryLeavesEveryInstalledSetupCopy)
 
 	MemoryLibraryService::Scope global;
 	UAM_ASSERT(MemoryLibraryService::ResolveScope(app, "global", "", global, &error));
+	const fs::path shared_file = global.root_path / uam::paths::PathFromUtf8(shared);
+	const std::string shared_text = ReadFile(shared_file);
 	UAM_ASSERT(MemoryLibraryService::DeleteEntry(global, shared, &error));
 	for (const fs::path& copy : {oldest, newest, other})
 	{
@@ -995,6 +997,7 @@ UAM_TEST(DeletedMemoryLeavesEveryInstalledSetupCopy)
 
 	// Saving the same memories again returns to the same copy with its complete index.
 	UAM_ASSERT_EQ(save("global", "", "Shared lesson"), shared);
+	UAM_ASSERT(uam::io::WriteTextFile(shared_file, shared_text)); // Its "Last observed" time can be a second later.
 	const fs::path again = prepare("second");
 	UAM_ASSERT_EQ(again, other);
 	UAM_ASSERT(fs::exists(again / "memory/global" / shared));
