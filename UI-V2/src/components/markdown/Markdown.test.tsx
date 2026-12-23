@@ -2,6 +2,13 @@ import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { describe, expect, it, vi } from 'vitest'
 import { MarkdownContent, MarkdownTextBlock, MessageSkillTokensContext } from './Markdown'
+import { replaceInlineLatexSymbols, textParts } from './markdownParsing'
+
+// Every paragraph, heading and list item passes through this once each time it is parsed.
+vi.mock('./markdownParsing', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./markdownParsing')>()
+  return { ...actual, replaceInlineLatexSymbols: vi.fn(actual.replaceInlineLatexSymbols) }
+})
 
 ;(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
@@ -128,6 +135,47 @@ it('does not mount an empty markdown row and preserves long code without extra p
     expect(host.querySelectorAll('p')).toHaveLength(0)
     expect(host.querySelectorAll('button')).toHaveLength(1)
   } finally { act(() => root.unmount()) }
+})
+
+describe('long and growing text', () => {
+  const section = (index: number) => [
+    `## Part ${index}`, '', `Some prose with **bold** and \`code\` for part ${index}. `.repeat(6), '',
+    '- first item', '', '- second item after a gap', '  continued', '', '  still the second item', '',
+    '1. ordered', '', '2. ordered after a gap', '', '> quoted', '> twice', '', '> another quote', '',
+    '| Tool | Status |', '| --- | --- |', '| rg | ok |', '', '-', '', '1.', '', '\u00a0', 'After an odd blank line.', '', '',
+  ].join(index % 2 ? '\n' : '\r\n')
+  const text = Array.from({ length: 24 }, (_, index) => section(index)).join('')
+
+  it('draws the same page in parts as in one piece, at every length on the way', () => {
+    const host = document.createElement('div')
+    const root = createRoot(host)
+    const html = (content: string) => {
+      act(() => root.render(<div className="prose-msg"><MarkdownTextBlock text={content} blockKey="whole" chips={false} /></div>))
+      const whole = host.querySelector('.prose-msg')!.innerHTML
+      act(() => root.render(<MarkdownContent content={content} />))
+      return [host.querySelector('.prose-msg')!.innerHTML, whole]
+    }
+    expect(textParts(text).length).toBeGreaterThan(4)
+    expect(textParts(text).join('')).toBe(text)
+    for (let length = 1900; length < text.length; length += 37) {
+      const [parts, whole] = html(text.slice(0, length))
+      expect(parts).toBe(whole)
+    }
+    act(() => root.unmount())
+  })
+
+  it('parses only the end of a long reply again when it grows', () => {
+    const paragraphs = Array.from({ length: 800 }, (_, index) => `Paragraph ${index} `.repeat(12).trim()).join('\n\n')
+    const host = document.createElement('div')
+    const root = createRoot(host)
+    act(() => root.render(<MarkdownContent content={paragraphs} />))
+    vi.mocked(replaceInlineLatexSymbols).mockClear()
+    act(() => root.render(<MarkdownContent content={`${paragraphs} and one more word`} />))
+    expect(host.querySelectorAll('p')).toHaveLength(800)
+    expect(host.textContent).toContain('and one more word')
+    expect(vi.mocked(replaceInlineLatexSymbols).mock.calls.length).toBeLessThan(30)
+    act(() => root.unmount())
+  })
 })
 
 describe('MarkdownContent chips', () => {

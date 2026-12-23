@@ -34,6 +34,8 @@ The sidebar, the window around the panes and every other list of chats read `lis
 
 Tokens and turn events carry the same reply twice. While a running turn's own events show the reply, the tokens only lengthen the transcript row that the timeline stands in for, so the chat view keeps the row it last read and does not render for them; the text on screen moves with the turn's patches. It reads the row again when the turn ends, when another row takes over or when anything but the row's text changes. A reply without turn events still renders from its tokens, every 48 ms at most.
 
+Reply text is parsed in parts of about 2,000 characters, cut between blocks at places that later text does not move (`textParts` in `components/markdown/markdownParsing.ts`), so a growing reply parses only its last part again however long it is. A part never ends inside a list, where a blank line does not close the block. `Markdown.test.tsx` checks that the parts draw exactly the page the whole text would, at every length on the way.
+
 ## Ownership and checks
 
 - Frontend transport and state: `UI-V2/src/ipc/cefBridge.ts`, `UI-V2/src/store/useAppStore.ts`, `UI-V2/src/store/push/`.
