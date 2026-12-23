@@ -7,7 +7,7 @@ import { providerShortName } from '../../utils/providerMetadata'
 import { formatCreditBalance } from '../../utils/providerAllowanceFormatting'
 import { useProviderAllowances } from '../../hooks/useProviderAllowances'
 import { preloadProviderAllowances, type ProviderAllowance } from '../../services/providerAllowances'
-import { CACHED_AFTER_MS, reportedStop, snapshotStale, validUpdateTime, windowRows } from '../usage/allowanceWindows'
+import { CACHED_AFTER_MS, moment, reportedStop, snapshotStale, validUpdateTime, windowRows } from '../usage/allowanceWindows'
 
 type Props = {
   providerId: string
@@ -24,8 +24,9 @@ type Props = {
 /** Model allowances listed in the tooltip, most used first; Usage has the rest. */
 const MAX_MODEL_ROWS = 4
 const validPercent = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 100
-const resetLabel = (seconds: number | null) => typeof seconds === 'number' && Number.isFinite(seconds) && seconds > 0 && Number.isFinite(new Date(seconds * 1000).getTime())
-  ? `Resets ${new Date(seconds * 1000).toLocaleString()}` : 'Reset time unavailable'
+/** The reset in the same short words as Limits. */
+const resetLabel = (seconds: number | null, now: number) => !(typeof seconds === 'number' && Number.isFinite(seconds) && seconds > 0 && Number.isFinite(new Date(seconds * 1000).getTime())) ? 'Reset time unavailable'
+  : seconds * 1000 > now ? `Resets ${moment(seconds * 1000, now)}` : 'Reset passed'
 
 /** The chat's account allowance, from the same account snapshot as Usage > Limits. Token counts are a separate source. */
 export function ProviderAllowanceIndicator({ providerId, executionHostId, processing, sourceProviderId, rateLimits, running, nowMs }: Props) {
@@ -98,10 +99,10 @@ export function ProviderAllowanceIndicator({ providerId, executionHostId, proces
     <span>{timestampValid ? ageMinutes ? `Updated ${ageMinutes} min ago${age >= CACHED_AFTER_MS ? ' (stale)' : ''}` : 'Updated just now' : 'Update time unavailable'}</span>
     {failure && <span>{failure}</span>}
     {resetPassed && <span>Reset time passed; awaiting a new snapshot</span>}
-    {listed.map(row => <span key={row.id}>{row.label}: {row.unlimited ? 'Unlimited' : <>{row.pace ? `${Math.floor(100 - row.window!.usedPercent)}% remaining` : 'Usage unavailable'}. {resetLabel(row.window!.resetsAt)}</>}</span>)}
+    {listed.map(row => <span key={row.id}>{row.label}: {row.unlimited ? 'Unlimited' : <>{row.pace ? `${Math.floor(100 - row.window!.usedPercent)}% remaining` : 'Usage unavailable'}. <span className="whitespace-nowrap">{resetLabel(row.window!.resetsAt, currentTime)}</span></>}</span>)}
     {rows.length > listed.length && <span>{rows.length - listed.length} more in Usage</span>}
     {limits.credits && <span title={limits.credits.balance ?? undefined}>{limits.credits.unlimited ? 'Unlimited credits' : limits.credits.hasCredits ? `Credits: ${limits.credits.balance === null ? 'balance unavailable' : formatCreditBalance(limits.credits.balance)}` : 'No credits available'}</span>}
-    {limits.individualLimit && <span>Spend limit: {limits.individualLimit.used} of {limits.individualLimit.limit}. {resetLabel(limits.individualLimit.resetsAt)}</span>}
+    {limits.individualLimit && <span>Spend limit: {limits.individualLimit.used} of {limits.individualLimit.limit}. <span className="whitespace-nowrap">{resetLabel(limits.individualLimit.resetsAt, currentTime)}</span></span>}
     {stop && <span>{stop === 'spend limit' ? 'Spend' : 'Usage'} limit reached</span>}
     {limits.planType && <span>Plan: {limits.planType}</span>}
   </div> : <span>{reading ? `Reading the ${name} account allowance.`

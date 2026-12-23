@@ -50,10 +50,26 @@ describe('ProviderAllowanceIndicator', () => {
       const tooltip = document.querySelector('[role="tooltip"]')?.textContent
       expect(tooltip).toContain('Codex account allowance, reported by this chat')
       expect(tooltip).toContain('Updated 1 min ago')
-      expect(tooltip).toContain('5-hour: 75% remaining')
-      expect(tooltip).toContain(new Date((now / 1000 + 3600) * 1000).toLocaleString())
+      expect(tooltip).toContain('5-hour: 75% remaining. Resets in 1h')
       expect(tooltip).toContain('Credits: 4.5')
       expect(document.querySelector('[title="4.50"]')?.textContent).toBe('Credits: 4.5')
+    } finally { view.close() }
+  })
+
+  it('gives reset times in the short words Limits uses', async () => {
+    const seconds = now / 1000, hour = 3600
+    const short = (at: number, options: Intl.DateTimeFormatOptions) => new Intl.DateTimeFormat(undefined, { ...options, hour: 'numeric', minute: '2-digit' }).format(at * 1000)
+    const view = render({ providerId: 'codex-cli', sourceProviderId: 'codex-cli', rateLimits: {
+      ...limits,
+      primary: { ...limits.primary!, resetsAt: seconds + 70 * hour }, secondary: { ...limits.secondary!, resetsAt: seconds + 216 * hour },
+      individualLimit: { used: 75, limit: 100, remainingPercent: 25, resetsAt: seconds - 1 },
+    }, running: true, nowMs: now })
+    try {
+      await act(async () => view.host.querySelector('button')!.focus())
+      const tooltip = document.querySelector('[role="tooltip"]')?.textContent
+      expect(tooltip).toContain(`Resets ${short(seconds + 70 * hour, { weekday: 'short' })}`)
+      expect(tooltip).toContain(`Resets ${short(seconds + 216 * hour, { day: 'numeric', month: 'short' })}`)
+      expect(tooltip).toContain('Spend limit: 75 of 100. Reset passed')
     } finally { view.close() }
   })
 

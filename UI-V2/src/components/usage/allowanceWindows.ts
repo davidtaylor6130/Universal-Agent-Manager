@@ -44,3 +44,22 @@ function windowLabel(minutes: number | null | undefined, key: 'primary' | 'secon
   if (minutes % 1440 === 0) return `${minutes / 1440}-day`
   return `${+(minutes / 60).toFixed(1)}-hour`
 }
+
+// Reset times read the same in both places.
+export function span(ms: number) {
+  const minutes = Math.max(1, Math.round(ms / 60000))
+  if (minutes < 60) return `${minutes}m`
+  const hours = Math.floor(minutes / 60)
+  if (hours < 48) return minutes % 60 ? `${hours}h ${minutes % 60}m` : `${hours}h`
+  return `${Math.round(hours / 24)}d`
+}
+/** How far off an exact moment is, without rounding the last seconds up to a minute. */
+export const inSpan = (ms: number) => ms < 60000 ? 'in under 1m' : `in ${span(ms)}`
+export const DAY = 86400000
+export const WEEK = 7 * DAY
+const dayTime = new Intl.DateTimeFormat(undefined, { weekday: 'short', hour: 'numeric', minute: '2-digit' })
+const dateTime = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' })
+/** A weekday can only mean the next one within a week; past that, a 30-day reset needs its date. */
+export const later = (at: number, now: number) => (at - now < WEEK ? dayTime : dateTime).format(at)
+/** A future moment in words: relative within a day, otherwise its weekday or date and time. */
+export const moment = (at: number, now: number) => at - now < DAY ? inSpan(at - now) : later(at, now)

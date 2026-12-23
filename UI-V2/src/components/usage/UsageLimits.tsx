@@ -8,7 +8,7 @@ import { preloadProviderAllowances, type ProviderAllowance } from '../../service
 import { Check, CircleAlert, Equal, Gauge, RefreshCw, Timer, TrendingUp } from 'lucide-react'
 import { Button, Card, Disclosure, Notice, ProgressFill, StatusDot, Tooltip, cx, Reveal } from '../ui'
 import type { AllowancePace } from './allowancePace'
-import { CACHED_AFTER_MS, reportedStop, snapshotStale, validUpdateTime, windowRows, type WindowRow } from './allowanceWindows'
+import { CACHED_AFTER_MS, DAY, WEEK, inSpan, later, moment, reportedStop, snapshotStale, span, validUpdateTime, windowRows, type WindowRow } from './allowanceWindows'
 import { ProviderLogo } from '../shared/ProviderLogo'
 import { formatCreditBalance } from '../../utils/providerAllowanceFormatting'
 import './usage.css'
@@ -401,26 +401,9 @@ function ProviderLimitCard({ provider, name, allowance, rows, off, useFirstRow, 
   </Card>
 }
 
-function span(ms: number) {
-  const minutes = Math.max(1, Math.round(ms / 60000))
-  if (minutes < 60) return `${minutes}m`
-  const hours = Math.floor(minutes / 60)
-  if (hours < 48) return minutes % 60 ? `${hours}h ${minutes % 60}m` : `${hours}h`
-  return `${Math.round(hours / 24)}d`
-}
-/** How far off an exact moment is, without rounding the last seconds up to a minute. */
-const inSpan = (ms: number) => ms < 60000 ? 'in under 1m' : `in ${span(ms)}`
-const DAY = 86400000
-const WEEK = 7 * DAY
-const dayTime = new Intl.DateTimeFormat(undefined, { weekday: 'short', hour: 'numeric', minute: '2-digit' })
 const weekday = new Intl.DateTimeFormat(undefined, { weekday: 'short' })
 const clock = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' })
 const date = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short' })
-const dateTime = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' })
-/** A weekday can only mean the next one within a week; past that, a 30-day reset needs its date. */
-const later = (at: number, now: number) => (at - now < WEEK ? dayTime : dateTime).format(at)
-/** A future moment in words: relative within a day, otherwise its weekday or date and time. */
-const moment = (at: number, now: number) => at - now < DAY ? inSpan(at - now) : later(at, now)
 /** How far off a projected moment is: minutes only under 3 hours, and days rounded down so 60h beside a weekday reads ~2d. */
 function roughSpan(ms: number) {
   const hours = Math.floor(ms / 3600000)
