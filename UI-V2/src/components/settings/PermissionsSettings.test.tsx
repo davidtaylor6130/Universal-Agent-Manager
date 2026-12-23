@@ -22,7 +22,7 @@ it('keeps network status unverified and reports native request failures', async 
     const network = [...host.querySelectorAll('.uam-set-row')].find((row) => row.textContent?.includes('Local network'))!
     expect(network.textContent).toContain('Check system settings')
     expect(network.querySelector('[aria-label="Allowed"]')).toBeNull()
-    await act(async () => network.querySelector('button')!.click())
+    await act(async () => [...network.querySelectorAll('button')].find((button) => button.textContent === 'Request')!.click())
     expect(sendToCEF).toHaveBeenCalledWith({ action: 'requestAppPermission', payload: { permission: 'localNetwork' } })
     expect(reportAppFailure).toHaveBeenCalledWith('Permission could not be requested.', 'Permission request failed.')
     const speech = [...host.querySelectorAll('.uam-set-row')].find((row) => row.textContent?.includes('Speech recognition'))!
@@ -50,6 +50,23 @@ it('reads the native per-permission Computer Use check instead of treating it as
     expect(row('Accessibility').querySelector('[role="img"][aria-label="Allowed"]')).toBeTruthy()
   } finally {
     flags.computerUse = false
+    await act(async () => root.unmount())
+    host.remove()
+  }
+})
+
+it('says when the permissions could not be read and offers Retry', async () => {
+  vi.mocked(sendToCEF).mockImplementation(async () => ({ ok: false, error: 'The system did not answer.' }))
+  const host = document.createElement('div')
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  try {
+    await act(async () => root.render(<PermissionsSettings />))
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain('The system did not answer.')
+    vi.mocked(sendToCEF).mockImplementation(async () => ({ ok: true, data: { platform: 'macos', localNetwork: 'allowed', microphone: 'allowed', speechRecognition: 'allowed' } }))
+    await act(async () => [...host.querySelectorAll('button')].find((button) => button.textContent === 'Retry')!.click())
+    expect(host.querySelector('[role="alert"]')).toBeNull()
+  } finally {
     await act(async () => root.unmount())
     host.remove()
   }

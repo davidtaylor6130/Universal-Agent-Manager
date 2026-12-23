@@ -1,5 +1,5 @@
 import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
-import { ArrowDownToLine, ArrowUpFromLine, CheckCircle2, Info, ChevronRight, Circle, ExternalLink, FileCheck2, FolderGit2, FolderOpen, GitBranch, GitCommitHorizontal, GitMerge, Globe, History, LoaderCircle, MessageSquareDiff, PanelRightClose, RotateCw, Sparkles, TriangleAlert, Undo2, Download } from 'lucide-react'
+import { ArrowDownToLine, ArrowUpFromLine, CheckCircle2, ChevronRight, Circle, ExternalLink, FileCheck2, FolderGit2, FolderOpen, GitBranch, GitCommitHorizontal, GitMerge, Globe, History, LoaderCircle, MessageSquareDiff, RefreshCw, Sparkles, Undo2, Download, X } from 'lucide-react'
 import { useAppStore, type VcsChangedFile, type VcsCommitStatus, type VcsType } from '../../store/useAppStore'
 import type { SvnMirrorCommit, SvnMirrorState, VcsMergeSource, VcsOpenInAction, VcsResolveChoice, VcsUpdateResult } from '../../store/cpp/types'
 import { createRequestId } from '../../ipc/cefBridge'
@@ -472,10 +472,14 @@ export function VcsCommitPanel() {
     const requestKey = `${activeSessionId}:${vcsType}:${Date.now()}`
     latestStatusRequestRef.current = requestKey
     setLoading(true)
-    const next = await getVcsCommitStatus(activeSessionId, vcsType, { includeLineStats, requestId: requestKey })
+    const read = () => getVcsCommitStatus(activeSessionId, vcsType, { includeLineStats, requestId: requestKey, reportFailure: true })
+    let next = await read()
+    // The workspace or host changed under the read, so its answer is stale rather than a failure: read once more.
+    if (next?.contextChanged && latestStatusRequestRef.current === requestKey) next = await read()
     if (latestStatusRequestRef.current !== requestKey) return
     setLoading(false)
-    const effective = next ?? emptyStatus(session?.workspaceDirectory ?? '')
+    const folder = session?.workspaceDirectory ?? ''
+    const effective = next ? { ...next, workspaceDirectory: next.workspaceDirectory || folder } : emptyStatus(folder)
     setStatus(effective)
     setSelectedVcsType(effective.activeVcsType)
     // Committed or reverted outside UAM: what was known about that merge no longer applies.
@@ -883,13 +887,13 @@ export function VcsCommitPanel() {
 
   // Nothing is known about the workspace until its first answer arrives.
   const unread = loading && status.warning === NO_REPOSITORY_WARNING
-  const shownTone = notice ? noticeTone : status.error ? 'error' : 'warning'
+  const readFailed = Boolean(status.error) && !status.available
 
   return (
     <aside aria-label="Commit" className="uam-rv-panel flex min-h-0 flex-1 flex-col overflow-hidden" style={{ borderLeft: '1px solid var(--border)' }}>
       <div className="uam-rv-panel__header">
         <div className="min-w-0 flex-1">
-          <div className="uam-rv-title">Commit</div>
+          <div className="flex items-center gap-1.5 text-sm font-semibold"><GitCommitHorizontal size={16} aria-hidden />Commit</div>
           <div className="truncate text-xs" title={status.workspaceDirectory} style={{ color: 'var(--text-3)' }}>{status.workspaceDirectory.split(/[\\/]/).filter(Boolean).pop() || 'No workspace selected'}</div>
         </div>
         {openInAvailable && activeSessionId && <OpenInActions
@@ -899,13 +903,13 @@ export function VcsCommitPanel() {
           onError={(message) => { setNoticeTone('error'); setNotice(message); setNoticeLines([]) }}
         />}
         <IconButton
-          icon={<RotateCw size={16} />}
+          icon={<RefreshCw size={16} />}
           label="Refresh VCS status"
           disabled={loading || updating || committing}
           onClick={() => { void refresh(selectedVcsType, true) }}
         />
         <IconButton
-          icon={<PanelRightClose size={16} aria-hidden />}
+          icon={<X size={16} aria-hidden />}
           label="Close commit panel"
           tooltip="Hide panel"
           tooltipSide="bottom"
@@ -941,21 +945,15 @@ export function VcsCommitPanel() {
         ) : <p className="px-3 py-3 text-xs">Select a chat to review recorded edits.</p>
       ) : <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
         <div className="shrink-0 px-3 pt-3">
-          {((status.warning && !unread) || status.error || notice) && (
-            /* .uam-rv-alert resets margins, so the gap to the branch row is set here. */
-            <div role="status" className="uam-rv-alert flex items-start gap-2" style={{ marginBottom: 'var(--sp-3)', background: `var(--${shownTone}-dim)`, border: `1px solid color-mix(in srgb, var(--${shownTone}) 42%, var(--border))`, color: 'var(--text)' }}>
-              {shownTone === 'success'
-                ? <CheckCircle2 size={14} aria-hidden className="mt-0.5 shrink-0" style={{ color: 'var(--success)' }} />
-                : shownTone === 'info' ? <Info size={14} aria-hidden className="mt-0.5 shrink-0" style={{ color: 'var(--info)' }} />
-                : <TriangleAlert size={14} aria-hidden className="mt-0.5 shrink-0" style={{ color: `var(--${shownTone})` }} />}
-              <span>
-                {notice || status.error || status.warning}
-                {notice && noticeLines.map((line) => <span key={line} className="block">{line}</span>)}
-              </span>
-            </div>
-          )}
+          {status.error && <Notice tone="error" title="Changes did not load." dismissible={false}
+            actions={<Button size="sm" disabled={loading} onClick={() => { void refresh(selectedVcsType, true) }}>Retry</Button>}>{status.error}</Notice>}
+          {notice ? <Notice tone={noticeTone} dismissible={false}>
+            {notice}
+            {noticeLines.map((line) => <span key={line} className="block">{line}</span>)}
+          </Notice> : status.warning && !status.error && !unread && <Notice tone="warning" dismissible={false}>{status.warning}</Notice>}
           {commitOutput && <Disclosure className="mb-3" summary="Command output"><pre className="max-h-32 overflow-auto whitespace-pre-wrap break-words font-mono text-xs" style={{ color: 'var(--text-2)' }}>{commitOutput}</pre></Disclosure>}
-          <div className="mb-2 flex items-center gap-2 text-xs" style={{ color: 'var(--text-2)' }}>
+          {!readFailed && <div className="mb-2 flex min-h-[26px] items-center gap-2 text-xs" style={{ color: 'var(--text-2)' }}>
+            {unread ? <span aria-hidden className="uam-skeleton h-3 w-40" /> : <>
             {snapshot ? (
               <span className="rounded-sm px-1.5 py-0.5 text-xs font-semibold" title={snapshot.sourceDirectory} style={{ background: 'var(--surface-up)', color: 'var(--text-2)' }}>Local snapshot (Git)</span>
             ) : status.vcsTypes.length > 1 ? (
@@ -979,7 +977,8 @@ export function VcsCommitPanel() {
             {mergeAvailable && (mergeInProgress
               ? <Button size="sm" variant="secondary" disabled={chatWorking || committing || updating || Boolean(merge)} disabledReason={chatWorking ? "Stop the chat's agent before aborting the merge." : undefined} leadingIcon={<Undo2 size={14} />} onClick={() => openMerge('abort')}>Abort merge</Button>
               : <Button size="sm" variant="secondary" disabled={Boolean(mergeBlockedReason) || loading || Boolean(merge) || (status.activeVcsType === 'git' && !currentBranch)} disabledReason={mergeBlockedReason || undefined} leadingIcon={<GitMerge size={14} />} onClick={() => openMerge('merge')}>Merge</Button>)}
-          </div>
+            </>}
+          </div>}
           {mirror && <div className="mb-2 flex flex-wrap items-center gap-2 text-xs" data-svn-mirror style={{ color: 'var(--text-2)' }}>
             {/* The path keeps the row's width: the buttons move below it when both do not fit, and a long path breaks only
                 after a slash (a single overlong folder name breaks where it must). */}
@@ -1024,14 +1023,14 @@ export function VcsCommitPanel() {
           >
             {allSelected ? <CheckCircle2 size={16} aria-hidden style={{ color: 'var(--accent)' }} /> : <Circle size={16} aria-hidden />}
           </button>}
-          <span className="min-w-0 flex-1 font-medium">{loading ? 'Refreshing changes' : `${status.changedFiles.length} changed file${status.changedFiles.length === 1 ? '' : 's'}`}</span>
+          <span className="min-w-0 flex-1 font-medium">{loading ? 'Refreshing changes' : readFailed ? 'Changes not read' : `${status.changedFiles.length} changed file${status.changedFiles.length === 1 ? '' : 's'}`}</span>
           {(loading || (!lineStatsReady && status.changedFiles.length > 0)) && <LoaderCircle size={13} role="img" aria-label="Loading VCS status" className="animate-spin motion-reduce:animate-none" />}
           {!mergeInProgress && <span style={{ color: 'var(--text-3)' }}>{selectedFiles.length} selected</span>}
         </div>
         {/* Sized to its rows (scrolling once full) so the form stays attached directly below; the bottom padding keeps the last row's focus ring inside this clip. */}
         <div className="mx-3 min-h-16 flex-initial overflow-y-auto pb-1" data-has-conflicts={unmergedCount > 0 ? '' : undefined}>
           {status.changedFiles.length === 0 ? (
-            <div className="px-3 py-6 text-center text-xs" style={{ color: 'var(--text-3)' }}>{unread ? 'Loading changes…' : 'No changed files.'}</div>
+            <div className="px-3 py-6 text-center text-xs" style={{ color: 'var(--text-3)' }}>{unread ? 'Loading changes…' : status.error ? '' : 'No changed files.'}</div>
           ) : status.changedFiles.map((file) => {
             const selected = selectedFileSet.has(file.path)
             const conflict = rowConflict(status.activeVcsType, file.status)

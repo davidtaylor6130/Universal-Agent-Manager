@@ -61,6 +61,23 @@ describe('workspace warning', () => {
   })
 })
 
+describe('failed workspace read', () => {
+  it('says the changes did not load, keeps that beside an action result, and reads again on Retry', async () => {
+    const good = await useAppStore.getState().getVcsCommitStatus('chat-a')
+    const read = vi.fn(async () => ({ ...good!, available: false, changedFiles: [], error: 'The remote helper is not ready.' }))
+    useAppStore.setState({ getVcsCommitStatus: read })
+    await act(async () => root.render(<VcsCommitPanel />))
+    expect(read).toHaveBeenCalledWith('chat-a', 'git', expect.objectContaining({ reportFailure: true }))
+    expect(host.querySelector('[role="alert"]')!.textContent).toContain('The remote helper is not ready.')
+    expect(host.textContent).not.toContain('No Git or SVN repository')
+    expect(host.textContent).not.toContain('No changed files.')
+    read.mockResolvedValue(good!)
+    await act(async () => [...host.querySelectorAll('button')].find((button) => button.textContent === 'Retry')!.click())
+    expect(host.querySelector('[role="alert"]')).toBeNull()
+    expect(host.textContent).toContain('owned-by-a.ts')
+  })
+})
+
 describe('commit diff ownership', () => {
   it.each(['chat', 'workspace', 'worktree', 'host'] as const)('closes the old diff before requesting it from a changed %s', async (change) => {
     await act(async () => root.render(<VcsCommitPanel />))
@@ -361,8 +378,6 @@ describe('branch merge', () => {
     expect(merge).toHaveBeenCalledWith('chat-a', 'git', { branch: 'feature' })
     expect(document.querySelector('[role="alertdialog"]')).toBeNull()
     expect(host.querySelector('[role="status"]')?.textContent).toContain('Merged feature into main. Nothing was pushed.')
-    // The notice keeps the standard gap above the branch row (.uam-rv-alert resets margins).
-    expect(host.querySelector<HTMLElement>('[role="status"]')!.style.marginBottom).toBe('var(--sp-3)')
   })
 
   it('shows why the branches could not be listed', async () => {
@@ -858,15 +873,15 @@ describe('SVN through Git', () => {
     await act(async () => buttonByText('Pull from SVN')!.click())
     expect(host.querySelector('[role="status"]')!.textContent).toContain('SVN has no newer revisions.')
     // Nothing happened, so the outcome is information rather than a success.
-    expect((host.querySelector('[role="status"]') as HTMLElement).style.background).toBe('var(--info-dim)')
+    expect(host.querySelector('[role="status"]')!.textContent).toMatch(/^Notice/)
     // Something Git cannot hold was left out: the outcome stays, with the reason below it as a warning.
     pull.mockResolvedValueOnce({ ok: true, error: '', imported: [8], revision: 8, warning: 'Left out of the Git mirror: trunk/lib/.git (SVN r8).' })
     await act(async () => buttonByText('Pull from SVN')!.click())
     expect(host.querySelector('[role="status"]')!.textContent).toContain('Pulled r8.Left out of the Git mirror: trunk/lib/.git (SVN r8).')
-    expect((host.querySelector('[role="status"]') as HTMLElement).style.background).toBe('var(--warning-dim)')
+    expect(host.querySelector('[role="status"]')!.textContent).toMatch(/^Warning/)
     pull.mockResolvedValueOnce({ ok: false, error: 'SVN could not be reached.', imported: [], revision: 0, warning: '' })
     await act(async () => buttonByText('Pull from SVN')!.click())
-    expect(host.querySelector('[role="status"]')!.textContent).toContain('SVN could not be reached.')
+    expect(host.querySelector('[role="alert"]')!.textContent).toContain('SVN could not be reached.')
   })
 
   it('lists every file of a long commit in full inside the scrolling dialog body', async () => {
@@ -938,7 +953,7 @@ describe('SVN through Git', () => {
     await act(async () => buttonByText('Publish 2 commits', dialog()!)!.click())
     expect(dialog()!.textContent).toContain('The branch changed; review the commits again.')
     expect(buttonByText('Publish 1 commit', dialog()!)).toBeDefined()
-    expect(host.querySelector('.uam-rv-alert')).toBeNull()
+    expect(host.querySelector('[role="alert"].uam-notice')).toBeNull()
   })
 
   it('names the commits already in SVN when a Publish fails part-way', async () => {
@@ -946,7 +961,7 @@ describe('SVN through Git', () => {
     await act(async () => root.render(<VcsCommitPanel />))
     await act(async () => buttonByText('Publish to SVN')!.click())
     await act(async () => buttonByText('Publish 2 commits', dialog()!)!.click())
-    const notice = host.querySelector('[role="status"]')!.textContent
+    const notice = host.querySelector('[role="alert"]')!.textContent
     expect(notice).toContain('SVN refused the commit.')
     expect(notice).toContain('Already in SVN: 2 of the commits (r12\u2060\u2013\u2060r14).')
   })
@@ -996,7 +1011,7 @@ describe('SVN through Git', () => {
     await act(async () => buttonByText('Publish to SVN')!.click())
     await act(async () => buttonByText('Publish 2 commits', dialog()!)!.click())
     expect(dialog()).toBeNull()
-    expect(host.querySelector('[role="status"]')!.textContent).toContain('SVN has newer revisions. Pull first.')
+    expect(host.querySelector('[role="alert"]')!.textContent).toContain('SVN has newer revisions. Pull first.')
   })
 })
 

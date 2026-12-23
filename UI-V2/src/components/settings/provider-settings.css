@@ -9,10 +9,12 @@
 
 .uam-prov-card {
   border: 1px solid var(--border);
-  border-radius: var(--r-md);
+  border-radius: var(--r-lg);
   background: var(--surface);
   overflow: hidden;
 }
+
+.uam-prov-card :is(th, td):first-child { padding-left: var(--sp-4); }
 
 .uam-prov-card tbody tr {
   transition: background var(--dur-fast) var(--ease-out-soft);
@@ -40,8 +42,8 @@
 }
 
 .uam-prov-status[data-tone='success'] { color: var(--success); }
-.uam-prov-status[data-tone='warning'] { color: var(--warning); }
-.uam-prov-status[data-tone='error'] { color: var(--error); }
+.uam-prov-status[data-tone='warning'] { color: var(--warning-text); }
+.uam-prov-status[data-tone='error'] { color: var(--error-text); }
 
 .uam-prov-card td:not(:first-child):not(:nth-child(2)), .uam-prov-card th:not(:first-child):not(:nth-child(2)) { text-align: center; }
 

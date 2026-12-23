@@ -6,7 +6,7 @@ import { reportAppFailure } from '../../utils/appFailure'
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, useMemo, useSyncExternalStore } from 'react'
 import type { MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent, ReactNode, RefObject } from 'react'
 import { automationStartPending, subscribeOutgoingAttempts } from '../../utils/outgoingMessagePresentation'
-import { Check, Plus, Folder as FolderIcon, FolderOpen as FolderOpenIcon, FolderSync, MoreHorizontal, MessageSquarePlus, Pencil, Trash2, TriangleAlert, ChevronRight, Library, SearchX, RefreshCw, Monitor, Server, SlidersHorizontal } from 'lucide-react'
+import { Check, Plus, Folder as FolderIcon, FolderOpen as FolderOpenIcon, FolderSync, MoreHorizontal, MessageSquarePlus, Pencil, SmilePlus, Trash2, TriangleAlert, ChevronRight, Library, SearchX, RefreshCw, Monitor, Server, SlidersHorizontal } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import { useAppStore, type AcpAttentionKind } from '../../store/useAppStore'
 import type { AppState } from '../../store/storeTypes'
@@ -1499,7 +1499,7 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
               </p>
             )}
             <div className="uam-inline-form__actions">
-              <Button variant="ghost" size="sm" aria-label="Cancel new workspace" onClick={cancelAddFolder}>Cancel</Button>
+              <Button variant="secondary" size="sm" aria-label="Cancel new workspace" onClick={cancelAddFolder}>Cancel</Button>
               <Button variant="primary" size="sm" aria-label="Create workspace" disabled={!newFolderName.trim() || !newFolderDirectory.trim()} onClick={commitAddFolder}>Create</Button>
             </div>
           </div>
@@ -1519,7 +1519,7 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
               className="uam-field w-full"
             />
             <div className="uam-inline-form__actions">
-              <Button variant="ghost" size="sm" aria-label="Cancel new collection" onClick={() => { setNewCollectionName(''); setAddingCollection(false) }}>Cancel</Button>
+              <Button variant="secondary" size="sm" aria-label="Cancel new collection" onClick={() => { setNewCollectionName(''); setAddingCollection(false) }}>Cancel</Button>
               <Button variant="primary" size="sm" aria-label="Create collection" disabled={!newCollectionName.trim()} onClick={commitAddCollection}>Create</Button>
             </div>
           </div>
@@ -1563,7 +1563,6 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
       >
         <p className="mt-2">{singleWorkspaceDelete ? 'The folder on disk is kept.' : 'Workspace directories stay on disk.'}</p>
         {singleWorkspaceDelete?.directory && <p className="mt-1 text-xs" style={{ color: 'var(--text-3)' }}>{singleWorkspaceDelete.directory}</p>}
-        {workspaceDeleteChatCount > 0 && <p className="mt-2 text-xs" style={{ color: 'var(--error)' }}>Deleted chats cannot be restored from this app.</p>}
         {deletingFolder && <DeletionProgressBar label={workspaceDeleteCount === 1 ? 'Deleting workspace' : 'Deleting workspaces'} className="mt-2" />}
       </DeleteConfirmDialog>
       {/* The sidebar's one polite live region: reorder results and Active chat status changes. */}
@@ -1624,7 +1623,7 @@ function CollectionDeleteDialog({ collection, open, onClose }: { collection: Res
   if (!offerMoveUp) {
     return (
       <DeleteConfirmDialog open={open} kind="collection" count={1} name={collection.name} onCancel={onClose} onConfirm={() => removeCollection(false)}>
-        <p className="mt-2">Workspaces remain, but this collection cannot be restored.{hasOtherLinks(collection) ? ' Its other links are removed.' : ''}</p>
+        <p className="mt-2">Its workspaces are kept.{hasOtherLinks(collection) ? ' Its other links are removed.' : ''}</p>
       </DeleteConfirmDialog>
     )
   }
@@ -1813,7 +1812,7 @@ function FolderCollection({ collection, folderCount, hiddenPaneColors, selected,
         <ViewportMenu ref={menuRef} {...(menuPoint ? { point: menuPoint } : { anchorRef: menuTriggerRef, align: 'end' as const })} role="menu" aria-label={`${collection.name} actions`} onRequestClose={() => { setMenuOpen(false); setMenuPoint(null) }} onClick={(e) => e.stopPropagation()}  style={{ minWidth: 168 }}>
           {selectionTargets ? <>
             <SingleOnlyMenuItem noun="collection" icon={<Pencil size={14} aria-hidden />} label="Rename" />
-            <FolderMenuItem icon={<Library size={14} aria-hidden />} label={`Change icon for ${selectionTargets.length} collections`} onClick={() => { setMenuOpen(false); iconPicker.open('collection', selectionTargets, `${selectionTargets.length} collections`) }} />
+            <FolderMenuItem icon={<SmilePlus size={14} aria-hidden />} label={`Change icon for ${selectionTargets.length} collections`} onClick={() => { setMenuOpen(false); iconPicker.open('collection', selectionTargets, `${selectionTargets.length} collections`) }} />
             <SingleOnlyMenuItem noun="collection" icon={<Plus size={14} aria-hidden />} label="New collection inside" />
             <SingleOnlyMenuItem noun="collection" icon={<Library size={14} aria-hidden />} label="Move to collection" />
             <SingleOnlyMenuItem noun="collection" icon={<Library size={14} aria-hidden />} label="Move to top level" />
@@ -1821,7 +1820,7 @@ function FolderCollection({ collection, folderCount, hiddenPaneColors, selected,
             <FolderMenuItem icon={<Trash2 size={14} aria-hidden />} label={`Delete ${selectionTargets.length} collections…`} danger onClick={() => { setMenuOpen(false); onDeleteSelected() }} />
           </> : <>
           <FolderMenuItem icon={<Pencil size={14} aria-hidden />} label="Rename" onClick={() => { setMenuOpen(false); setEditing(true) }} />
-          <FolderMenuItem icon={<Library size={14} aria-hidden />} label="Change icon" onClick={() => { setMenuOpen(false); iconPicker.open('collection', collection.id, collection.name) }} />
+          <FolderMenuItem icon={<SmilePlus size={14} aria-hidden />} label="Change icon" onClick={() => { setMenuOpen(false); iconPicker.open('collection', collection.id, collection.name) }} />
           {canNestInside && <FolderMenuItem icon={<Plus size={14} aria-hidden />} label="New collection inside" onClick={startChild} />}
           {moveTargets.length > 0 && (
             <RowSubmenu label="Move to collection" ariaLabel={`Move ${collection.name} to collection`} icon={<Library size={14} aria-hidden />}>
@@ -1869,7 +1868,7 @@ function FolderCollection({ collection, folderCount, hiddenPaneColors, selected,
                   className="uam-field w-full"
                 />
                 <div className="uam-inline-form__actions">
-                  <Button variant="ghost" size="sm" aria-label="Cancel new collection" onClick={cancelChild}>Cancel</Button>
+                  <Button variant="secondary" size="sm" aria-label="Cancel new collection" onClick={cancelChild}>Cancel</Button>
                   <Button variant="primary" size="sm" aria-label="Create collection" disabled={!childName.trim()} onClick={commitChild}>Create</Button>
                 </div>
               </div>
@@ -2287,19 +2286,21 @@ const FolderRow = memo(function FolderRow({
             <SingleOnlyMenuItem noun="workspace" icon={<MessageSquarePlus size={14} aria-hidden />} label="New chat" />
             <CollectionMenuItems target={folder.id} label={folder.name} targets={selectionTargets} onAdded={() => setMenuPos(null)} />
             <SingleOnlyMenuItem noun="workspace" icon={<RefreshCw size={14} aria-hidden />} label="Review chats" />
-            <FolderMenuItem icon={<Pencil size={14} aria-hidden />} label={`Change icon for ${selectionTargets.length} workspaces`} onClick={() => { setMenuPos(null); iconPicker.open('workspace', selectionTargets, `${selectionTargets.length} workspaces`) }} />
+            <FolderMenuItem icon={<SmilePlus size={14} aria-hidden />} label={`Change icon for ${selectionTargets.length} workspaces`} onClick={() => { setMenuPos(null); iconPicker.open('workspace', selectionTargets, `${selectionTargets.length} workspaces`) }} />
             <SingleOnlyMenuItem noun="workspace" icon={<Monitor size={14} aria-hidden />} label="Change host icon" />
-            <SingleOnlyMenuItem noun="workspace" icon={<Pencil size={14} aria-hidden />} label="Rename workspace" />
+            <SingleOnlyMenuItem noun="workspace" icon={<Pencil size={14} aria-hidden />} label="Rename" />
+            <MenuDivider />
             <FolderMenuItem icon={<Trash2 size={14} aria-hidden />} label={`Delete ${selectionTargets.length} workspaces…`} danger onClick={() => { setMenuPos(null); onDelete() }} />
           </> : <>
           <FolderMenuItem icon={<MessageSquarePlus size={14} aria-hidden />} label={`New chat in ${folder.name}`} onClick={() => { setMenuPos(null); onCreateChat() }} />
           {(folder.executionHostId || 'local') === 'local' && <FolderMenuItem icon={<SlidersHorizontal size={14} aria-hidden />} label="New chat with options…" onClick={() => { setMenuPos(null); useAppStore.getState().setNewChatModalOpen(true, folder.id) }} />}
           <CollectionMenuItems target={folder.id} label={folder.name} onAdded={() => setMenuPos(null)} />
           <FolderMenuItem icon={<RefreshCw size={14} aria-hidden />} label="Review chats" onClick={() => { setMenuPos(null); onRescan() }} />
-          <FolderMenuItem icon={<Pencil size={14} aria-hidden />} label="Change workspace icon" onClick={() => { setMenuPos(null); iconPicker.open('workspace', folder.id, folder.name) }} />
+          <FolderMenuItem icon={<SmilePlus size={14} aria-hidden />} label="Change icon" onClick={() => { setMenuPos(null); iconPicker.open('workspace', folder.id, folder.name) }} />
           <FolderMenuItem icon={<Monitor size={14} aria-hidden />} label="Change host icon" onClick={() => { setMenuPos(null); iconPicker.open('host', host?.id || 'local', host?.label || 'This computer') }} />
-          <FolderMenuItem icon={<Pencil size={14} aria-hidden />} label="Rename workspace" onClick={() => { setMenuPos(null); onStartRename() }} />
-          <FolderMenuItem icon={<Trash2 size={14} aria-hidden />} label={selected ? 'Delete selected workspace' : 'Delete workspace'} danger onClick={() => { setMenuPos(null); onDelete() }} />
+          <FolderMenuItem icon={<Pencil size={14} aria-hidden />} label="Rename" onClick={() => { setMenuPos(null); onStartRename() }} />
+          <MenuDivider />
+          <FolderMenuItem icon={<Trash2 size={14} aria-hidden />} label="Delete" danger onClick={() => { setMenuPos(null); onDelete() }} />
           </>}
         </ViewportMenu>
       )}
@@ -2308,6 +2309,7 @@ const FolderRow = memo(function FolderRow({
         <div
           className="uam-inline-form uam-reveal mx-3 mb-2"
         >
+          <div className="uam-inline-form__title">Edit workspace</div>
           <label className="grid gap-1 text-xs font-medium" style={{ color: 'var(--text-2)' }}>
             Runs on
             <input
@@ -2318,22 +2320,7 @@ const FolderRow = memo(function FolderRow({
             />
           </label>
           <label className="grid gap-1 text-xs font-medium" style={{ color: 'var(--text-2)' }}>
-            Name
-            <input
-              autoFocus
-              aria-label="Workspace name"
-              value={editFolderName}
-              onChange={(e) => onEditNameChange(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') onCommitRename()
-                if (e.key === 'Escape') onCancelEdit()
-              }}
-              placeholder="Folder name"
-              className="uam-field w-full"
-            />
-          </label>
-          <label className="grid gap-1 text-xs font-medium" style={{ color: 'var(--text-2)' }}>
-            Directory
+            Folder
           <div className="flex items-center gap-2">
             <input
               aria-label="Workspace directory"
@@ -2352,9 +2339,24 @@ const FolderRow = memo(function FolderRow({
 			</Button>}
           </div>
           </label>
+          <label className="grid gap-1 text-xs font-medium" style={{ color: 'var(--text-2)' }}>
+            Name
+            <input
+              autoFocus
+              aria-label="Workspace name"
+              value={editFolderName}
+              onChange={(e) => onEditNameChange(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') onCommitRename()
+                if (e.key === 'Escape') onCancelEdit()
+              }}
+              placeholder="Folder name"
+              className="uam-field w-full"
+            />
+          </label>
           <div className="uam-inline-form__actions">
             <Button
-              variant="ghost"
+              variant="secondary"
               size="sm"
               onClick={onCancelEdit}
             >

@@ -333,11 +333,7 @@ const ChatPane = memo(function ChatPane({ session, active, leafId, paneIndex, mu
         </div>
 
         <div
-          className="uam-chat-pane__view-switch flex items-center p-0.5 mr-2"
-          style={{
-            borderRadius: 'var(--r-sm)',
-            background: 'var(--surface-up)',
-          }}
+          className="uam-chat-pane__view-switch mr-2 flex items-center"
         >
           <SegmentedControl
             aria-label="Session view"

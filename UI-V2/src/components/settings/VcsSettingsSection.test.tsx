@@ -389,6 +389,9 @@ describe('SVN repository layouts', () => {
       expect(document.body.querySelector('[role="dialog"]')).not.toBeNull()
       expect(field('Branches folder').value).toBe('branches')
       // The reason is linked to the fields, and the editor cannot be applied until it is resolved.
+      // A new form is not an error before anything is typed.
+      expect(document.getElementById('svn-layout-problem')).toBeNull()
+      act(() => input(field('Main line folder'), 'main'))
       expect(document.getElementById('svn-layout-problem')!.textContent).toBe('Enter the repository root URL or its UUID.')
       expect(field('Main line folder').getAttribute('aria-describedby')).toBe('svn-layout-problem')
       expect(dialogButton('Add layout').disabled).toBe(true)

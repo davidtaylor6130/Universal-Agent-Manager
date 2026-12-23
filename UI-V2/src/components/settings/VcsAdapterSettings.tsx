@@ -133,7 +133,7 @@ export function VcsAdapterSettings() {
         </>}>
         {draft && <div className="grid gap-3">
           <SettingsField label="Name" htmlFor="vcs-adapter-name">
-            <input id="vcs-adapter-name" className={field} value={draft.name} maxLength={40} disabled={busy} placeholder="Perforce"
+            <input autoFocus id="vcs-adapter-name" className={field} value={draft.name} maxLength={40} disabled={busy} placeholder="Perforce"
               onChange={(event) => setDraft({ ...draft, name: event.currentTarget.value })} />
           </SettingsField>
           <SettingsField label="Program" htmlFor="vcs-adapter-program" hint="Full path, in a folder of its own outside every workspace.">

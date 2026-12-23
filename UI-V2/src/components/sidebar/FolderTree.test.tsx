@@ -620,7 +620,7 @@ describe('FolderTree', () => {
       ] }))
       const solo = openPrompt(host, 'Solo')
       expect(buttons(solo)).toEqual(['Cancel', 'Delete collection'])
-      expect(solo.textContent).toContain('cannot be restored. Its other links are removed.')
+      expect(solo.textContent).toContain('Its workspaces are kept. Its other links are removed.')
       expect(solo.getAttribute('aria-label')).toBe('Delete collection Solo')
       expect(solo.textContent).toContain('The collection “Solo” will be permanently deleted. This cannot be undone.')
       act(() => (Array.from(solo.querySelectorAll('button')).find((button) => button.textContent === 'Cancel') as HTMLButtonElement).click())
@@ -2132,7 +2132,7 @@ describe('FolderTree', () => {
     act(() => root.render(<FolderTree searchQuery="" />))
     const openDelete = () => {
       act(() => (host.querySelector('button[aria-label="Actions for Project"]') as HTMLButtonElement).click())
-      act(() => Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')).find((button) => button.textContent?.includes('Delete workspace'))!.click())
+      act(() => Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')).find((button) => button.textContent === 'Delete')!.click())
       return document.body.querySelector<HTMLElement>('[role="alertdialog"][aria-label^="Delete workspace Project"]')!
     }
     const dialog = openDelete()
@@ -2140,7 +2140,6 @@ describe('FolderTree', () => {
     expect(dialog.textContent).toContain('Delete workspace and chats?')
     expect(dialog.textContent).toMatch(/The workspace “Project” and \d+ chats? will be permanently deleted\. This cannot be undone\./)
     expect(dialog.textContent).toContain('The folder on disk is kept.')
-    expect(dialog.textContent).toContain('Deleted chats cannot be restored from this app.')
     expect(dialog.textContent).toContain('/tmp/project')
     expect(Array.from(dialog.querySelectorAll('button')).map((button) => button.textContent)).toEqual(['Cancel', 'Delete workspace'])
     expect(document.activeElement?.textContent).toBe('Cancel')
@@ -2170,7 +2169,7 @@ describe('FolderTree', () => {
     expect(document.activeElement).toBe(row)
 
     act(() => host.querySelector<HTMLElement>('[data-workspace-id="empty"]')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true })))
-    act(() => Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')).find((button) => button.textContent?.includes('Delete workspace'))!.click())
+    act(() => Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')).find((button) => button.textContent === 'Delete')!.click())
     const empty = document.body.querySelector<HTMLElement>('[role="alertdialog"][aria-label="Delete workspace Empty"]')!
     expect(empty.textContent).toContain('The workspace “Empty” will be permanently deleted.')
     expect(empty.textContent).not.toContain('0 chats')
@@ -2194,7 +2193,7 @@ describe('FolderTree', () => {
     act(() => root.render(<FolderTree searchQuery="" />))
 
     act(() => (host.querySelector('button[aria-label="Actions for Project"]') as HTMLButtonElement).click())
-    const rename = Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')).find((button) => button.textContent?.includes('Rename workspace'))!
+    const rename = Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')).find((button) => button.textContent === 'Rename')!
     act(() => rename.click())
     const directory = host.querySelector('input[placeholder="Workspace directory"]') as HTMLInputElement
     act(() => {
@@ -2206,7 +2205,7 @@ describe('FolderTree', () => {
     expect(host.querySelector('input[placeholder="Workspace directory"]')).toBeTruthy()
 
     act(() => (host.querySelector('button[aria-label="Actions for Project"]') as HTMLButtonElement).click())
-    const remove = Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')).find((button) => button.textContent?.includes('Delete workspace'))!
+    const remove = Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')).find((button) => button.textContent === 'Delete')!
     act(() => remove.click())
     await act(async () => Array.from(document.body.querySelectorAll<HTMLButtonElement>('button')).find((button) => button.textContent === 'Delete workspace')!.click())
     expect(document.body.querySelector('[role="alertdialog"][aria-label^="Delete workspace "]')?.textContent).toContain('workspace could not be deleted')
@@ -2266,7 +2265,7 @@ describe('FolderTree', () => {
 	  act(() => root.render(<FolderTree searchQuery="" />))
 
 	  act(() => (host.querySelector('button[aria-label="Actions for Containers"]') as HTMLButtonElement).click())
-	  act(() => Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')).find((button) => button.textContent?.includes('Rename workspace'))!.click())
+	  act(() => Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')).find((button) => button.textContent === 'Rename')!.click())
 	  const computer = host.querySelector<HTMLInputElement>('input[aria-label="Workspace computer"]')!
 	  const name = host.querySelector<HTMLInputElement>('input[aria-label="Workspace name"]')!
 	  const directory = host.querySelector<HTMLInputElement>('input[aria-label="Workspace directory"]')!
@@ -2693,7 +2692,7 @@ describe('FolderTree', () => {
       act(() => host.querySelector<HTMLElement>('[data-testid="folder-header-c"]')!.dispatchEvent(new MouseEvent('click', { bubbles: true, shiftKey: true })))
       act(() => host.querySelector<HTMLElement>(`[data-testid="folder-header-${target}"]`)!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true })))
       const selectedTarget = target === 'c'
-      const menuLabel = selectedTarget ? 'Delete 3 workspaces…' : 'Delete workspace'
+      const menuLabel = selectedTarget ? 'Delete 3 workspaces…' : 'Delete'
       const menuItem = Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="menu"] button')).find((button) => button.textContent === menuLabel)!
       expect(menuItem).toBeTruthy()
       act(() => menuItem.click())

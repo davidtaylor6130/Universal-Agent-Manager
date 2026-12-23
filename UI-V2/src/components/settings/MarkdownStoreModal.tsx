@@ -454,7 +454,7 @@ export const MarkdownStoreModal = forwardRef<MarkdownStoreHandle, { embedded?: b
         </ProgressFill>
       </div> : <>
         <SelectionGrid label="Provider" options={PROVIDER_OPTIONS} value={importProvider} onChange={(id) => { ++importPreviewRequestRef.current; setPreviewing(false); resetError(); setImportProvider(id) }} />
-        <ProgressFill label="Reading skills" indeterminate active={previewing} className="flex items-center justify-end gap-2"><Button variant="primary" disabled={!importProvider || previewing} onClick={() => void loadImports({ includeProviders: true }, importProvider)}>Review imports</Button></ProgressFill>
+        <ProgressFill label="Reading skills" indeterminate active={previewing} className="flex items-center justify-end gap-2"><Button size="sm" variant="primary" disabled={!importProvider || previewing} onClick={() => void loadImports({ includeProviders: true }, importProvider)}>Review imports</Button></ProgressFill>
       </>}</div></div></Swap>
   </div>
 
@@ -511,7 +511,7 @@ export const MarkdownStoreModal = forwardRef<MarkdownStoreHandle, { embedded?: b
   // The folder nav stays visible beside every step; only the pane's content changes.
   const library = <div ref={libraryRef} className="flex min-h-0 flex-1">
     <nav aria-label="Skill folders" className="uam-store-nav flex shrink-0 flex-col" {...(childOpen ? { inert: '' } : {})}>
-      <RowButton className="uam-store-nav__item" selected={folderKey === ''} onClick={() => setFolderKey('')}>
+      <RowButton className={`uam-store-nav__item${folderKey === '' ? ' uam-selected-item' : ''}`} selected={folderKey === ''} onClick={() => setFolderKey('')}>
         <span className="uam-store-truncate flex-1">All skills</span>
         <span className="uam-store-nav__count">{entries.length}</span>
       </RowButton>
@@ -627,8 +627,8 @@ function FolderTree({ nodes, depth, selectedKey, collapsed, onSelect, onToggle }
             ? <IconButton size="sm" icon={<ChevronRight size={13} aria-hidden className={open ? 'uam-store-chevron is-open' : 'uam-store-chevron'} />} label={`${open ? 'Collapse' : 'Expand'} ${node.name}`} aria-expanded={open} onClick={() => onToggle(node.key)} />
             : <span className="uam-store-nav__spacer" aria-hidden />}
           <Tooltip label={node.key.split('/').join(' / ')}>
-            <RowButton className="uam-store-nav__item" selected={selectedKey === node.key} onClick={() => onSelect(node.key)}>
-              <Folder size={14} aria-hidden className="shrink-0" />
+            <RowButton className={`uam-store-nav__item${selectedKey === node.key ? ' uam-selected-item' : ''}`} selected={selectedKey === node.key} onClick={() => onSelect(node.key)}>
+              <FolderOpen size={14} aria-hidden className="shrink-0" />
               <span className="uam-store-truncate flex-1">{node.name}</span>
               <span className="uam-store-nav__count">{node.count}</span>
             </RowButton>

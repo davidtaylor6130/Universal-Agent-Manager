@@ -75,7 +75,7 @@ export function PermissionRulesSettings() {
   useEffect(() => {
     if (!editorOpen) return
     const opener = document.activeElement as HTMLElement | null
-    dialogRef.current?.querySelector<HTMLElement>('button, input')?.focus()
+    dialogRef.current?.querySelector<HTMLElement>('.uam-set-field button, .uam-set-field input')?.focus()
     return () => opener?.focus()
   }, [editorOpen])
 

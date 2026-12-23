@@ -2,7 +2,7 @@
 /* Up to 820 by 680px; short output keeps the window short. Small screens use Dialog's full-height xl rule. */
 .uam-dialog.uam-tool-details { max-width: 820px; --dialog-max-h: min(680px, calc(100dvh - 40px)); font-size: var(--fs-base); }
 .tool-details-title { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-family: var(--font-mono); }
-.tool-details-icon { display: inline-flex; align-items: center; justify-content: center; width: 32px; height: 32px; border-radius: var(--r-md); background: var(--surface-up); border: 1px solid var(--border); color: var(--text); }
+.tool-details-icon { display: inline-flex; align-items: center; color: var(--text); }
 .tool-details-tabs { display: flex; flex-shrink: 0; gap: 4px; padding: 0 12px; border-bottom: 1px solid var(--border); }
 .tool-details-tabs .uam-tab { padding: 8px 10px; font-weight: 500; }
 .uam-tool-details button { cursor: pointer; }

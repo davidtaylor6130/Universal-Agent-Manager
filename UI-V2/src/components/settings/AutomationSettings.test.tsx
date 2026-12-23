@@ -8,7 +8,7 @@ import { useAppStore } from '../../store/useAppStore'
 
 const send = vi.hoisted(() => vi.fn())
 vi.mock('../../ipc/cefBridge', async importOriginal => ({ ...await importOriginal<typeof import('../../ipc/cefBridge')>(), sendToCEF: send }))
-vi.mock('../../utils/appFailure', () => ({ reportAppFailure: vi.fn() }))
+vi.mock('../../utils/appFailure', () => ({ reportAppFailure: vi.fn(), failureDetail: (detail?: string, fallback = '') => detail || fallback }))
 
 const token = { id: 'at_1', name: 'n8n homelab', trusted: false, workspaces: ['folder-a'], maxGitPermission: 'commit', createdAt: '2026-11-09', lifetimeDays: 90, expiresAt: Math.floor(Date.now() / 1000) + 86400 }
 const secret = `uamat_${'a'.repeat(64)}`
@@ -50,6 +50,23 @@ describe('Automation settings', () => {
     expect(host.textContent).toContain('Waits for approval')
     expect(host.textContent).toContain('workspaceId: folder-a')
     expect(host.textContent).toContain('https://uam.local:58950/automation/chats')
+  })
+
+  it('says that tokens could not be read instead of calling the list empty, and reads them again on Retry', async () => {
+    let failing = true
+    const answer = send.getMockImplementation()!
+    send.mockImplementation(async (request: { action: string }) => failing && request.action === 'getAutomationTokens' ? { ok: false, error: 'Tokens could not be read.' } : answer(request))
+    act(() => root.unmount()); root = createRoot(host)
+    act(() => root.render(<AutomationSettings />))
+    await flush()
+    const access = host.querySelector('section[aria-label="API access"]')!
+    expect(access.textContent).toContain('Automation tokens did not load.')
+    expect(access.textContent).not.toContain('No automation tokens.')
+    failing = false
+    act(() => [...access.querySelectorAll('button')].find(item => item.textContent === 'Retry')!.click())
+    await flush()
+    expect(access.textContent).toContain('n8n homelab')
+    expect(access.querySelector('[role="alert"]')).toBeNull()
   })
 
   it('shows a new secret once and forgets it when closed', async () => {

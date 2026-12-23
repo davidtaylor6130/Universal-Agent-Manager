@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Plus, RefreshCw, X } from 'lucide-react'
 import { useShallow } from 'zustand/react/shallow'
 import { sendToCEF } from '../../ipc/cefBridge'
@@ -7,7 +7,7 @@ import { failureDetail, reportAppFailure } from '../../utils/appFailure'
 import { copyTextToClipboard } from '../../utils/copySelection'
 import { Button, ConfirmDialog, Dialog, IconButton, MenuSelect, Notice, Presence, Switch } from '../ui'
 import { AutomationSchedules } from './AutomationSchedules'
-import { SettingRow, SettingsField, SettingsLoadingRows, SettingsSection } from './SettingsPrimitives'
+import { LoadFailure, SettingRow, SettingsField, SettingsLoadingRows, SettingsSection } from './SettingsPrimitives'
 
 export interface AutomationToken {
   id: string
@@ -59,18 +59,25 @@ export function AutomationSettings() {
   const [revoking, setRevoking] = useState<AutomationToken | null>(null)
   const [regenerating, setRegenerating] = useState<AutomationToken | null>(null)
 
+  const [loadError, setLoadError] = useState('')
+  const alive = useRef(true)
+  const loadTokens = async () => {
+    const response = await sendToCEF<{ tokens: AutomationToken[] }>({ action: 'getAutomationTokens' })
+    if (!alive.current) return
+    if (response.ok && response.data) { setTokens(response.data.tokens); setLoadError(''); return }
+    setLoadError(response.error || 'Try again.')
+    reportAppFailure('Could not load automation tokens.', failureDetail(response.error, 'Try again.'))
+  }
+
   useEffect(() => {
     let current = true
-    void sendToCEF<{ tokens: AutomationToken[] }>({ action: 'getAutomationTokens' }).then(response => {
-      if (!current) return
-      if (response.ok && response.data) setTokens(response.data.tokens)
-      else { setTokens([]); reportAppFailure('Could not load automation tokens.', failureDetail(response.error, 'Try again.')) }
-    })
+    alive.current = true
+    void loadTokens()
     void sendToCEF<{ effectiveUrl?: string; state?: string }>({ action: 'getCompanionSettings' }).then(response => {
       if (!current || !response.ok || !response.data?.effectiveUrl) return
       setEndpoint(`${new URL(response.data.effectiveUrl).origin}/automation/chats`)
     })
-    return () => { current = false }
+    return () => { current = false; alive.current = false }
   }, [])
 
   const close = () => {
@@ -105,7 +112,8 @@ export function AutomationSettings() {
   return <div className="grid gap-0">
     <SettingsSection title="API access" actions={<Button size="sm" variant="secondary" leadingIcon={<Plus size={14} aria-hidden />} onClick={open}>New token</Button>}>
       <SettingRow title="Endpoint" description={endpoint || 'Turn on Phone access to reach this API.'} />
-      {tokens === null && <SettingsLoadingRows label="Loading automation tokens" rows={2} />}
+      {loadError && <LoadFailure title="Automation tokens did not load." detail={loadError} onRetry={loadTokens} />}
+      {tokens === null && !loadError && <SettingsLoadingRows label="Loading automation tokens" rows={2} />}
       {tokens !== null && tokens.length === 0 && <p className="uam-prov-sub">No automation tokens.</p>}
       {tokens?.map(token => <SettingRow key={token.id} title={token.name} description={describeToken(token)} status={`workspaceId: ${token.workspaces.join(', ')}`}
         control={<div className="flex gap-1">

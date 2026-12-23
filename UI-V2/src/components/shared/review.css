@@ -15,8 +15,8 @@
   align-items: center;
   gap: var(--sp-3);
   flex-shrink: 0;
-  min-height: 48px;
-  padding: 6px var(--sp-4);
+  min-height: var(--pane-header-h);
+  padding: 4px var(--sp-4);
   border-bottom: 1px solid var(--border);
   background: var(--surface);
 }
@@ -472,22 +472,6 @@
 }
 
 .uam-rv-actions__spacer { flex: 1; }
-
-.uam-rv-alert {
-  margin: 0;
-  padding: 6px var(--sp-3);
-  border-radius: var(--r-sm);
-  font-size: var(--fs-sm);
-}
-
-/* Plain floating panel for small modals (routing settings). */
-.uam-rv-panel {
-  background: var(--surface);
-  color: var(--text);
-  border: 1px solid var(--border-bright);
-  border-radius: var(--r-lg);
-  box-shadow: var(--elev-3);
-}
 
 /* Per-chat import state: the chat row is the progress track (ProgressFill). Failed rows tint the whole row. */
 .uam-rv-row--failed { background: var(--error-dim); }

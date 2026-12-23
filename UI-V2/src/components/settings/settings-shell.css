@@ -92,7 +92,7 @@
 .uam-native-scope { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; padding: 0; list-style: none; }
 .uam-native-scope__chip { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 10px; border: 1px solid var(--border); border-radius: var(--r-full); font-size: var(--fs-xs); color: var(--text-2); }
 .uam-native-scope__chip[data-issues] { border-color: color-mix(in srgb, var(--warning) 45%, var(--border)); }
-.uam-native-scope__count { min-width: 16px; padding: 0 5px; border-radius: var(--r-full); background: color-mix(in srgb, var(--warning) 22%, transparent); color: var(--warning); font-size: var(--fs-xs); font-weight: var(--fw-medium); text-align: center; line-height: 16px; }
+.uam-native-scope__count { min-width: 16px; padding: 0 5px; border-radius: var(--r-full); background: color-mix(in srgb, var(--warning) 22%, transparent); color: var(--warning-text); font-size: var(--fs-xs); font-weight: var(--fw-medium); text-align: center; line-height: 16px; }
 .uam-native-notes { margin: 0; padding: var(--sp-1) 0 var(--sp-3) 18px; font-size: var(--fs-xs); color: var(--text-3); line-height: 1.6; }
 .uam-native-issues { display: grid; gap: var(--sp-2); margin: 0; padding: var(--sp-1) 0 var(--sp-3); list-style: none; font-size: var(--fs-xs); }
 .uam-native-issues > li { display: grid; grid-template-columns: 120px 1fr; column-gap: var(--sp-3); align-items: baseline; }

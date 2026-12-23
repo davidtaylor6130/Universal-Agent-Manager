@@ -22,7 +22,7 @@ function validLimit(limit: number) {
   return Number.isInteger(limit) && limit >= MIN_LIMIT && limit <= MAX_LIMIT
 }
 
-type LimitField = { key: keyof HostAdmissionSettings; label: string; min: number; max: number; hint?: string }
+type LimitField = { key: keyof HostAdmissionSettings; label: string; unit?: string; min: number; max: number; hint?: string }
 
 const HOST_LIMIT_FIELDS: LimitField[] = [
   { key: 'localSlotLimit', label: 'This computer', min: 0, max: 256, hint: 'User turns and agents at once. 0 uses processors minus two.' },
@@ -31,11 +31,11 @@ const HOST_LIMIT_FIELDS: LimitField[] = [
 ]
 
 const LOAD_FIELDS: LimitField[] = [
-  { key: 'softCpuPercent', label: 'Pause background above CPU %', min: 10, max: 100 },
-  { key: 'softFreeMemoryPercent', label: 'Pause background below free memory %', min: 1, max: 90 },
-  { key: 'hardCpuPercent', label: 'Hold new work above CPU %', min: 10, max: 100 },
-  { key: 'hardCpuSeconds', label: 'For at least (seconds)', min: 1, max: 300 },
-  { key: 'hardFreeMemoryPercent', label: 'Hold new work below free memory %', min: 1, max: 90 },
+  { key: 'softCpuPercent', label: 'Pause background above CPU %', unit: '%', min: 10, max: 100 },
+  { key: 'softFreeMemoryPercent', label: 'Pause background below free memory %', unit: '%', min: 1, max: 90 },
+  { key: 'hardCpuPercent', label: 'Hold new work above CPU %', unit: '%', min: 10, max: 100 },
+  { key: 'hardCpuSeconds', label: 'For at least (seconds)', unit: 'seconds', min: 1, max: 300 },
+  { key: 'hardFreeMemoryPercent', label: 'Hold new work below free memory %', unit: '%', min: 1, max: 90 },
 ]
 
 function hostLimitsError(draft: HostAdmissionSettings) {
@@ -60,10 +60,11 @@ function HostLimitsSettings() {
   useEffect(() => { setDraft(saved); setSaveError('') }, [savedKey]) // eslint-disable-line react-hooks/exhaustive-deps
   const dirty = JSON.stringify(draft) !== savedKey
   const error = hostLimitsError(draft)
-  const field = (spec: LimitField) => <SettingRow key={spec.key} title={spec.label} description={spec.hint} control={<>
-    <input className="uam-field tabular-nums" style={{ width: 80, minWidth: 0 }} aria-label={spec.label} type="number" min={spec.min} max={spec.max} step={1} disabled={busy}
+  const field = (spec: LimitField) => <SettingRow key={spec.key} title={spec.unit ? spec.label.replace(/ (%|\(seconds\))$/, '') : spec.label} description={spec.hint} control={<span className="relative flex items-center">
+    <input className="uam-field tabular-nums" style={{ width: 128, minWidth: 0, paddingRight: spec.unit === 'seconds' ? 64 : spec.unit ? 32 : undefined }} aria-label={spec.label} type="number" min={spec.min} max={spec.max} step={1} disabled={busy}
       value={Number.isNaN(draft[spec.key]) ? '' : draft[spec.key]} onChange={(event) => { const value = event.currentTarget.valueAsNumber; setSaveError(''); setDraft((current) => ({ ...current, [spec.key]: value })) }} />
-  </>} />
+    {spec.unit && <span aria-hidden className="pointer-events-none absolute right-3 text-xs" style={{ color: 'var(--text-3)' }}>{spec.unit}</span>}
+  </span>} />
   const persist = async () => {
     if (!dirty || error) return
     setBusy(true)

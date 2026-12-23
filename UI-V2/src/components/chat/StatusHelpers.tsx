@@ -146,7 +146,7 @@ export function ChatStatusStrip({ open, tone, scene, title, detail, timeMode = '
         <span className="chat-status-strip__scene">{shown.scene}</span>
         <span className="chat-status-strip__title">{shown.title}</span>
         {timeMode === 'since' && since.current !== null
-          ? <time className="chat-status-strip__time" dateTime={new Date(since.current).toISOString()}>since {new Date(since.current).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</time>
+          ? <time className="chat-status-strip__time" dateTime={new Date(since.current).toISOString()}>since {new Date(since.current).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}</time>
           : <span className="chat-status-strip__time" aria-label={`for ${formatElapsed(frozenElapsed.current)}`}>{formatElapsed(frozenElapsed.current)}</span>}
         {shown.detail && <span className="chat-status-strip__detail">{shown.detail}</span>}
       </span>

@@ -55,7 +55,7 @@ export function reviewAssistantLabel(provider: string, message?: Message) {
     const offset = date.getTimezoneOffset()
     let cached = reviewTimeLabels.get(date)
     if (!cached || cached.timestamp !== timestamp || cached.offset !== offset) {
-      cached = { timestamp, offset, label: date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) }
+      cached = { timestamp, offset, label: date.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) }
       reviewTimeLabels.set(date, cached)
     }
     time = cached.label

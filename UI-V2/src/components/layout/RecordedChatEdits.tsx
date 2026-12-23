@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { ChevronRight, RotateCw } from 'lucide-react'
+import { ChevronRight, RefreshCw } from 'lucide-react'
 import type { ChatFileChangeReceipt, ChatFileChangeReceiptsResponse } from '../../store/cpp/types'
 import { useAppStore } from '../../store/useAppStore'
 import { Button, Notice, Presence, RowButton } from '../ui'
@@ -94,9 +94,9 @@ export function RecordedChatEdits({ chatId, workspaceDirectory, workspaceWorktre
   return <div className="flex min-h-0 flex-1 flex-col px-3 py-3">
     <div className="mb-3 flex items-center gap-2 text-xs">
       <span className="min-w-0 flex-1">Completed Codex edits. Read-only saved changes.</span>
-      <Button type="button" size="sm" variant="ghost" leadingIcon={<RotateCw size={13} aria-hidden />} disabled={loading} onClick={() => { void refresh() }}>Refresh</Button>
+      <Button type="button" size="sm" variant="ghost" leadingIcon={<RefreshCw size={13} aria-hidden />} disabled={loading} onClick={() => { void refresh() }}>Refresh</Button>
     </div>
-    {loading ? <p role="status" className="text-xs">Loading recorded chat edits…</p> : error ? <Notice tone="error" title="Could not load edits" dismissible={false} dismissLabel="Dismiss" actions={<Button type="button" size="sm" variant="ghost" leadingIcon={<RotateCw size={13} aria-hidden />} onClick={() => { void refresh() }}>Retry</Button>}>
+    {loading ? <p role="status" className="text-xs">Loading recorded chat edits…</p> : error ? <Notice tone="error" title="Could not load edits" dismissible={false} dismissLabel="Dismiss" actions={<Button type="button" size="sm" variant="ghost" leadingIcon={<RefreshCw size={13} aria-hidden />} onClick={() => { void refresh() }}>Retry</Button>}>
       {error}
     </Notice> : <>
       {receipts.length === 0 && <p role="status" className="text-xs">No Codex edits recorded. Shell and other providers are not shown.</p>}

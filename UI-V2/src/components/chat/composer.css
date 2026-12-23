@@ -87,7 +87,8 @@
 }
 
 .uam-composer-agent {
-  color: hsl(var(--agent-hue) 70% 72%);
+  /* Mixed toward the text colour so the name reads on light and dark surfaces alike. */
+  color: color-mix(in srgb, hsl(var(--agent-hue) 70% 60%) 60%, var(--text));
   display: flex;
   align-items: center;
   gap: 8px;
@@ -121,7 +122,7 @@
   width: 3px;
   height: 3px;
   border-radius: 50%;
-  background: #fff;
+  background: var(--text-3);
 }
 
 .uam-composer-choice {

@@ -1045,7 +1045,7 @@ describe('ChatView', () => {
 
   it('attributes historical messages from recorded provider, model and time', () => {
     const historical = { ...useAppStore.getState().messages['chat-1'][1], providerId: 'codex-cli', modelId: 'historical-model' }
-    const time = historical.createdAt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    const time = historical.createdAt.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
     expect(reviewAssistantLabel('Codex', historical)).toBe(`Codex · historical-model · ${time}`)
     expect(reviewAssistantLabel('Codex', { ...historical, modelId: '', createdAt: new Date(NaN) })).toBe('Codex')
     const prompt = useAppStore.getState().messages['chat-1'][0]

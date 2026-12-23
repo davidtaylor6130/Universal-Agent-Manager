@@ -41,9 +41,11 @@
 .uam-store-nav { width: 220px; min-height: 0; overflow-y: auto; padding: var(--sp-2); border-right: 1px solid var(--border); }
 .uam-store-nav__row { display: flex; align-items: center; gap: 2px; min-width: 0; }
 .uam-store-nav__spacer { flex-shrink: 0; width: 26px; }
-.uam-store-nav__item { display: flex; flex: 1; align-items: center; gap: var(--sp-2); min-width: 0; height: 30px; padding: 0 var(--sp-2); border-radius: var(--r-md); color: var(--text-2); font-size: var(--fs-sm); text-align: left; }
+.uam-store-nav__item { position: relative; display: flex; flex: 1; align-items: center; gap: var(--sp-2); min-width: 0; height: 30px; padding: 0 var(--sp-2) 0 12px; border-radius: var(--r-md); color: var(--text-2); font-size: var(--fs-sm); text-align: left; }
 .uam-store-nav__item:hover { background: var(--surface-up); color: var(--text); }
-.uam-store-nav__item[aria-current="true"] { background: var(--accent-dim); color: var(--text); }
+.uam-store-nav__item[aria-current="true"] { color: var(--text); }
+/* A selected folder keeps its tint while hovered. */
+.uam-store-nav__item.uam-selected-item, .uam-store-nav__item.uam-selected-item:hover { background: var(--accent-dim); }
 .uam-store-nav__count { flex-shrink: 0; font-size: var(--fs-xs); color: var(--text-3); font-variant-numeric: tabular-nums; }
 .uam-store-chevron { transform: rotate(0deg); }
 .uam-store-chevron.is-open { transform: rotate(90deg); }

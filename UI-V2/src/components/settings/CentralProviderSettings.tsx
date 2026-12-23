@@ -284,7 +284,7 @@ export const CentralProviderSettings = forwardRef<CentralProviderSettingsHandle,
           <Reveal open={!shownEditor.loading} className="grid gap-3"><>
             <Reveal open={!!(shownEditor.error)}><Notice key={shownEditor.error} tone="error" dismissLabel="Dismiss">{shownEditor.error}</Notice></Reveal>
             <Reveal open={!shownEditor.readFailed}><SettingsField label={fileName(path)}>
-              <textarea ref={instructionTextarea} aria-label="Instruction file contents" className={field} rows={12} spellCheck={false} disabled={busy} style={{ minHeight: 180, resize: 'vertical', fontFamily: 'var(--font-mono)' }} value={shownEditor.content} onChange={event => setInstructionEditor({ ...shownEditor, content: event.currentTarget.value })} />
+              <textarea ref={instructionTextarea} aria-label="Instruction file contents" className={`${field} uam-field--area`} rows={12} spellCheck={false} disabled={busy} style={{ minHeight: 180, fontFamily: 'var(--font-mono)' }} value={shownEditor.content} onChange={event => setInstructionEditor({ ...shownEditor, content: event.currentTarget.value })} />
             </SettingsField></Reveal>
             <div className="flex justify-end gap-2">
               <Button size="sm" disabled={busy} onClick={() => setInstructionEditor(null)}>{instructionDirty ? 'Discard file changes' : 'Close file'}</Button>
@@ -370,7 +370,7 @@ export const CentralProviderSettings = forwardRef<CentralProviderSettingsHandle,
               </Reveal>
             </>}>
               <SettingsField label="Name" hint="Lowercase letters, numbers, - or _. Cannot be changed after saving.">
-                <input className={field} aria-label="Agent name" value={draft.id} placeholder="reviewer" disabled={busy || builtIn || !isNew} onChange={event => set({ id: event.currentTarget.value })} />
+                <input autoFocus={isNew} className={field} aria-label="Agent name" value={draft.id} placeholder="reviewer" disabled={busy || builtIn || !isNew} onChange={event => set({ id: event.currentTarget.value })} />
               </SettingsField>
               <SettingsField label="Description">
                 <input className={field} aria-label="Agent description" value={draft.description} placeholder="Reviews diffs for bugs" disabled={busy || builtIn} onChange={event => set({ description: event.currentTarget.value })} />
@@ -390,7 +390,7 @@ export const CentralProviderSettings = forwardRef<CentralProviderSettingsHandle,
                 </div>
               </SettingsField>
               <SettingsField label="Instructions">
-                <textarea className={field} rows={10} style={{ minHeight: 160, height: "auto", resize: "vertical", fontFamily: "var(--font-mono)", fontSize: "var(--fs-sm)" }} value={draft.instructions} disabled={busy || builtIn} onChange={event => set({ instructions: event.currentTarget.value })} />
+                <textarea className={`${field} uam-field--area`} rows={10} style={{ minHeight: 160, fontFamily: "var(--font-mono)", fontSize: "var(--fs-sm)" }} value={draft.instructions} disabled={busy || builtIn} onChange={event => set({ instructions: event.currentTarget.value })} />
               </SettingsField>
           </Dialog>
         })()}

@@ -71,8 +71,8 @@ export function GeminiChildBrowser({ chatId, onClose, returnFocusTo }: { chatId:
     description="Read-only history Gemini saved under this chat." onClose={dismiss} returnFocusTo={returnFocusTo} bodyPadding="compact">
     <div className="space-y-2" aria-busy={loading || undefined}>
         {loading && !listing && <p role="status" className="flex items-center gap-2 px-2 py-2 text-xs" style={{ color: 'var(--text-2)' }}><CircleDashed size={13} className="uam-working-ring" aria-hidden />Reading subagent conversations</p>}
-        {error && <Notice tone="error" dismissible={false} dismissLabel="Dismiss" actions={<Button size="sm" variant="secondary" disabled={loading} onClick={() => { void load() }}>Retry</Button>}>{error}</Notice>}
-        {openError && <Notice tone="error" dismissLabel="Dismiss" onDismiss={() => setOpenError('')}>{openError}</Notice>}
+        {error && <Notice tone="error" title="Subagent conversations did not load." dismissible={false} dismissLabel="Dismiss" actions={<Button size="sm" variant="secondary" disabled={loading} onClick={() => { void load() }}>Retry</Button>}>{error}</Notice>}
+        {openError && <Notice tone="error" title="The conversation did not open." dismissLabel="Dismiss" onDismiss={() => setOpenError('')}>{openError}</Notice>}
         {listing && !children.length && !error && !listing.unreadable && !listing.truncated && <p role="status" className="px-2 py-2 text-xs" style={{ color: 'var(--text-2)' }}>No subagent conversations are saved for this chat.</p>}
         {listing && (listing.unreadable > 0 || listing.truncated) && <Notice tone="warning" dismissible={false} dismissLabel="Dismiss">
           {listing.unreadable > 0 ? `${listing.unreadable} saved ${listing.unreadable === 1 ? 'journal' : 'journals'} could not be read. ` : ''}{listing.truncated ? 'Not every saved conversation is shown.' : ''}

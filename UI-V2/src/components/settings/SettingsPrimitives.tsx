@@ -1,6 +1,6 @@
-import { useId, useLayoutEffect, useRef } from 'react'
+import { useId, useLayoutEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
-import { Button, Reveal, StatusDot, Tooltip, cx } from '../ui'
+import { Button, Notice, Reveal, StatusDot, Tooltip, cx } from '../ui'
 import type { ButtonProps, StatusTone } from '../ui'
 import './settings-shell.css'
 import './settings-motion.css'
@@ -129,6 +129,25 @@ export function SettingsLoading({ label = 'Loading settings', rows = 3 }: { labe
       <div className="uam-set-card"><SkeletonRows rows={rows} /></div>
     </div>
   )
+}
+
+/** Shown in a settings card in place of a list that could not be read. It stays until the retry answers, and focus then stays in the section. */
+export function LoadFailure({ title, detail, onRetry }: { title: string; detail: string; onRetry: () => Promise<void> }) {
+  const [retrying, setRetrying] = useState(false)
+  const retry = async (button: HTMLElement) => {
+    if (retrying) return
+    const section = button.closest('section')
+    setRetrying(true)
+    await onRetry()
+    setRetrying(false)
+    requestAnimationFrame(() => {
+      if (!section || button.isConnected || document.activeElement !== document.body) return
+      section.tabIndex = -1
+      section.focus()
+    })
+  }
+  return <div className="py-3"><Notice tone="error" title={title} dismissible={false}
+    actions={<Button size="sm" aria-busy={retrying || undefined} onClick={(event) => void retry(event.currentTarget)}>Retry</Button>}>{detail}</Notice></div>
 }
 
 /** The same skeleton for a list inside a SettingsSection, whose heading and card are already on screen. */

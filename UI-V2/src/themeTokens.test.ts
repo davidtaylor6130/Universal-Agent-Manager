@@ -78,6 +78,19 @@ describe('one common style', () => {
     }
   })
 
+  it('writes warning and error text in the readable text colours', () => {
+    const settings = source('./components/settings/provider-settings.css')
+    expect(settings).toContain(".uam-prov-status[data-tone='warning'] { color: var(--warning-text); }")
+    expect(styles).toContain('.uam-menu-item--danger { color: var(--error-text); }')
+    expect(source('./components/sidebar/SessionItem.tsx')).not.toContain("color: 'var(--warning)'")
+  })
+
+  it('keeps the commit panel flat like the other side panels', () => {
+    const review = source('./components/shared/review.css')
+    expect(review.match(/^\.uam-rv-panel \{/gm)).toHaveLength(1)
+    expect(review).toContain('min-height: var(--pane-header-h);')
+  })
+
   it('keeps a segmented choice as wide as its options', () => {
     expect(value('.uam-seg', 'width')).toBe('fit-content')
     expect(value('.uam-tabs', 'width')).toBe('fit-content')

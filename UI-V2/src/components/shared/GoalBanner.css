@@ -2,7 +2,7 @@
 .uam-goal-meter {
   display: inline-block;
   width: 44px;
-  height: 4px;
+  height: 6px;
   border-radius: var(--r-full);
   background: var(--surface-high);
   overflow: hidden;
@@ -11,7 +11,7 @@
   display: block;
   height: 100%;
   border-radius: inherit;
-  background: var(--accent);
+  background: var(--text-3);
   transition: width var(--dur-base) var(--ease-out-soft), background var(--dur-fast) var(--ease);
 }
 .uam-goal-meter[data-level="warning"] > span { background: var(--warning); }
@@ -32,32 +32,14 @@
 }
 .uam-goal-pill[data-tone="info"] { background: var(--info-dim); color: var(--info); }
 .uam-goal-pill[data-tone="success"] { background: var(--success-dim); color: var(--success); }
-.uam-goal-pill[data-tone="warning"] { background: var(--warning-dim); color: var(--warning); }
-.uam-goal-pill[data-tone="error"] { background: var(--error-dim); color: var(--error); }
-
-/* Secondary icon button for the goal actions overflow menu. */
-.uam-goal-action {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 26px;
-  height: 26px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-sm);
-  background: transparent;
-  color: var(--text-2);
-  cursor: pointer;
-  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
-}
-.uam-goal-action:hover,
-.uam-goal-action[data-open] { background: var(--surface-up); color: var(--text); }
-.uam-goal-action:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-offset); }
+.uam-goal-pill[data-tone="warning"] { background: var(--warning-dim); color: var(--warning-text); }
+.uam-goal-pill[data-tone="error"] { background: var(--error-dim); color: var(--error-text); }
 
 .uam-goal-progress {
   appearance: none;
   -webkit-appearance: none;
   width: 64px;
-  height: 4px;
+  height: 6px;
   border: 0;
   border-radius: var(--r-full);
   overflow: hidden;
@@ -65,11 +47,11 @@
 }
 .uam-goal-progress::-webkit-progress-bar { background: var(--surface-high); border-radius: var(--r-full); }
 .uam-goal-progress::-webkit-progress-value {
-  background: var(--accent);
+  background: var(--text-3);
   border-radius: var(--r-full);
   transition: inline-size var(--dur-base) var(--ease-out-soft);
 }
-.uam-goal-progress::-moz-progress-bar { background: var(--accent); border-radius: var(--r-full); }
+.uam-goal-progress::-moz-progress-bar { background: var(--text-3); border-radius: var(--r-full); }
 
 /* Overflow menu pops in from the trigger and fades out faster than it enters. */
 .uam-goal-menu {
@@ -84,8 +66,7 @@
 }
 @media (prefers-reduced-motion: reduce) {
   .uam-goal-menu[data-state="closed"] { animation: none; }
-  .uam-goal-progress::-webkit-progress-value,
-  .uam-goal-action { transition: none; }
+  .uam-goal-progress::-webkit-progress-value { transition: none; }
 }
 
 /* Goal window body: stacked full-width rows so nothing collapses into a narrow column. */

@@ -46,6 +46,7 @@ const providerColor: Record<UsageProviderId, string> = {
   ...(COPILOT_ENABLED ? { [COPILOT_CLI_PROVIDER_ID]: 'var(--usage-copilot)' } : {}),
   ...(ANTIGRAVITY_ENABLED ? { [ANTIGRAVITY_CLI_PROVIDER_ID]: 'var(--usage-antigravity)' } : {}),
 }
+const colourOf = (id: UsageProviderId) => providerColor[id] ?? 'var(--text-3)'
 
 /** Every provider row and chip uses the same states, so a provider without figures never reads as $0.00. Missing sources are not zero usage. */
 const providerState = (provider: UsageProvider, collecting = false) => provider.records > 0 || provider.totalTokens > 0 ? 'used'
@@ -269,7 +270,7 @@ export function UsagePage({ onClose }: { onClose: () => void }) {
   const axisValue = (value: number) => cost ? axisMoney(value) : formatUsageCount(value)
   /** Provider segments of a total: cost on Cost (an unpriced provider has no share and no segment), tokens on Tokens. */
   const providerParts = (rows: readonly (UsageTotals & { providerId: UsageProviderId })[], whole: UsageTotals): Part[] => rows.map(row => ({
-    key: row.providerId, label: providerLabel(row.providerId), color: providerColor[row.providerId], value: numeric(row), text: amount(row),
+    key: row.providerId, label: providerLabel(row.providerId), color: colourOf(row.providerId), value: numeric(row), text: amount(row),
     exact: cost ? amount(row) : row.totalTokens.toLocaleString(), share: !cost || usageCost(row) !== null ? percentOf(numeric(row), numeric(whole)) : '',
   }))
   const periodProviders = (period: (typeof periods)[number]) => providerParts(period.bands.filter(band => band.totalTokens > 0), period)
@@ -514,7 +515,7 @@ export function UsagePage({ onClose }: { onClose: () => void }) {
   const chips = <div role="group" aria-label="Providers" className="uam-usage-chips">{(data?.providers ?? []).map(provider => {
     const off = hiddenProviders.has(provider.providerId)
     // Chip carries the toggle semantics (aria-pressed); usage.css keeps the provider colour dot, logo and value layout.
-    return <Chip key={provider.providerId} selected={!off} aria-label={`Include ${providerLabel(provider.providerId)} usage`} className={cx('uam-usage-chip', off && 'is-off')} style={{ '--c': providerColor[provider.providerId] } as CSSProperties} onClick={() => { setHiddenProviders(previous => { const next = new Set(previous); if (next.has(provider.providerId)) next.delete(provider.providerId); else next.add(provider.providerId); return next }); setSelectedModel(null); setEditingPrice(false) }}>
+    return <Chip key={provider.providerId} selected={!off} aria-label={`Include ${providerLabel(provider.providerId)} usage`} className={cx('uam-usage-chip', off && 'is-off')} style={{ '--c': colourOf(provider.providerId) } as CSSProperties} onClick={() => { setHiddenProviders(previous => { const next = new Set(previous); if (next.has(provider.providerId)) next.delete(provider.providerId); else next.add(provider.providerId); return next }); setSelectedModel(null); setEditingPrice(false) }}>
       <span className="uam-usage-chip-dot" aria-hidden />
       <ProviderLogo providerId={provider.providerId} size={14} />
       <span className="uam-usage-chip-name">{providerLabel(provider.providerId)}</span>

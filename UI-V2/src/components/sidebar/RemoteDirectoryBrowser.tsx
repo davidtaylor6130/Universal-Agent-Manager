@@ -169,7 +169,7 @@ export function RemoteDirectoryBrowser({ host, initialPath, onCancel, onSelect, 
               </>
             ) : null}
           </div>
-          {listing?.truncated && <p className="flex items-center gap-1.5 text-xs" style={{ color: 'var(--warning)' }}><AlertTriangle size={12} aria-hidden />Showing the first 200 directories. Enter a more specific path to continue.</p>}
+          {listing?.truncated && <p className="flex items-center gap-1.5 text-xs" style={{ color: 'var(--warning-text)' }}><AlertTriangle size={12} aria-hidden />Showing the first 200 directories. Enter a more specific path to continue.</p>}
           <p id={`${fieldId}-scope`} className="text-xs" style={{ color: 'var(--text-3)' }}>Read-only: UAM lists directories but does not create, rename, or modify anything on {host.label}.</p>
         </div>
 

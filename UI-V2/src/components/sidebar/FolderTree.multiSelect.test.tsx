@@ -144,7 +144,7 @@ describe('chat multi-selection actions', () => {
     const read = () => ({ label: open().getAttribute('aria-label'), text: open().textContent })
     const press = async (text: string) => { await act(async () => { Array.from(open().querySelectorAll('button')).find((button) => button.textContent === text)!.click(); await flush() }) }
     act(() => host.querySelector<HTMLElement>('[data-testid="folder-header-w1"]')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 20, clientY: 30 })))
-    act(() => item('Delete workspace').click())
+    act(() => item('Delete').click())
     const fromMenu = read()
     await press('Delete workspace')
     const menuFailure = read()
@@ -281,7 +281,7 @@ describe('workspace multi-selection actions', () => {
 
   it('disables single-workspace actions with an explanation and applies the rest to every workspace', async () => {
     selectWorkspaces()
-    for (const label of ['New chat', 'Review chats', 'Change host icon', 'Rename workspace']) {
+    for (const label of ['New chat', 'Review chats', 'Change host icon', 'Rename']) {
       const element = item(label)
       expect(element.getAttribute('aria-disabled')).toBe('true')
       expect(document.getElementById(element.getAttribute('aria-describedby')!)?.textContent).toBe('Select one workspace to use this')

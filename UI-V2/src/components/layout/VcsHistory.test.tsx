@@ -414,7 +414,7 @@ describe('commit panel SVN actions', () => {
 
     await act(async () => { useAppStore.setState({ updateVcsWorkspace: vi.fn(async () => ({ ok: false, conflicts: false, revision: '', output: '', error: 'Stop the active chat runtime before updating the working copy.' })) }) })
     await act(async () => button('Update').click())
-    expect(host.querySelector('[role="status"]')!.textContent).toContain('Stop the active chat runtime')
+    expect(host.querySelector('[role="alert"]')!.textContent).toContain('Stop the active chat runtime')
   })
 
   it('shows each external the update could not reach on its own line', async () => {
@@ -562,7 +562,7 @@ describe('commit panel SVN actions', () => {
     await act(async () => button('Stop').click())
     expect(useAppStore.getState().cancelVcsRequest).toHaveBeenCalledWith(updateVcsWorkspace.mock.calls[0][2])
     await act(async () => pending.resolve({ ok: false, conflicts: false, revision: '', output: '', error: 'The update was stopped.' }))
-    expect(host.querySelector('[role="status"]')!.textContent).toContain('The update was stopped.')
+    expect(host.querySelector('[role="alert"]')!.textContent).toContain('The update was stopped.')
   })
 
   it('keeps a running update visible with Stop after switching to another chat and back', async () => {

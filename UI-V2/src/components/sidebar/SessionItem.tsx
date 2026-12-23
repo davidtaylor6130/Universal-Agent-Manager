@@ -95,15 +95,15 @@ function useActivityBranch(session: Session | null | undefined, row: RefObject<H
 
 type ActivityStatus = { label: string; color: string; Icon: typeof CircleCheck }
 
-const AUTOMATION_HELD_STATUS: ActivityStatus = { label: 'Waiting for approval', color: 'var(--warning)', Icon: ShieldQuestion }
+const AUTOMATION_HELD_STATUS: ActivityStatus = { label: 'Waiting for approval', color: 'var(--warning-text)', Icon: ShieldQuestion }
 /** Shown between wakes while a pull request watch keeps the chat in Active Chats. */
 const WATCHING_STATUS: ActivityStatus = { label: 'Watching PR', color: 'var(--info)', Icon: Eye }
 
 /** T3-style at-a-glance label for a card that is not running. */
 export function activityStatusLabel(status: DisplayedChatStatus): ActivityStatus | null {
   if (status?.type === 'attention') {
-    if (status.kind === 'error') return { label: 'Failed', color: 'var(--error)', Icon: CircleAlert }
-    if (status.kind === 'permission' || status.kind === 'command' || status.kind === 'file') return { label: 'Approval', color: 'var(--warning)', Icon: ShieldQuestion }
+    if (status.kind === 'error') return { label: 'Failed', color: 'var(--error-text)', Icon: CircleAlert }
+    if (status.kind === 'permission' || status.kind === 'command' || status.kind === 'file') return { label: 'Approval', color: 'var(--warning-text)', Icon: ShieldQuestion }
     return { label: 'Input', color: 'var(--accent)', Icon: MessageCircleQuestion }
   }
   if (status?.type === 'done') return { label: 'Done', color: 'var(--success)', Icon: CircleCheck }
@@ -128,7 +128,7 @@ function formatSidebarTime(date: Date | null): string {
   const now = new Date()
   const isSameDay = date.toDateString() === now.toDateString()
   if (isSameDay) {
-    return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    return date.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
   }
 
   const yesterday = new Date(now)
@@ -152,7 +152,7 @@ function formatSidebarTimeTitle(date: Date | null): string {
     month: 'short',
     day: 'numeric',
     year: 'numeric',
-    hour: '2-digit',
+    hour: 'numeric',
     minute: '2-digit',
   })}`
 }

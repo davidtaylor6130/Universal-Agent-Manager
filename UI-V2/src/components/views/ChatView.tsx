@@ -411,7 +411,7 @@ function ProviderHandoffDialog({
           </ul>
         </div>
         <div>
-          <div className="uam-label mb-1" style={{ color: 'var(--yellow)' }}>Reset for {targetName}</div>
+          <div className="uam-label mb-1" style={{ color: 'var(--warning-text)' }}>Reset for {targetName}</div>
           <ul className="list-disc space-y-1 pl-5">
             <li>Native session and provider-specific live tool state</li>
             <li>Model, reviewer model, reasoning, speed and small model mode, from {targetName}'s defaults</li>

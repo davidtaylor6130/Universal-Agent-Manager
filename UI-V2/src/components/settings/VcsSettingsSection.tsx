@@ -1,7 +1,7 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import { FolderTree, Pencil, Plus, X } from 'lucide-react'
-import { Button, ConfirmDialog, Dialog, IconButton, Notice, Presence, SegmentedControl, Switch, usePresence } from '../ui'
+import { Button, ConfirmDialog, Dialog, FieldError, IconButton, Notice, Presence, SegmentedControl, Switch, usePresence } from '../ui'
 import { useAppStore } from '../../store/useAppStore'
 import { reportAppFailure, reportAppNotice } from '../../utils/appFailure'
 import { isSvnLayoutFolder, sanitizeGitBaseBranch } from '../../store/cpp/sanitizers'
@@ -48,10 +48,12 @@ export const VcsSettingsSection = forwardRef<VcsSettingsSectionHandle>(function 
     if (![layout.trunk, layout.branches, layout.tags].every((folder) => isSvnLayoutFolder(folder.trim()))) return 'Use folders inside the repository, such as main or lines/dev, without a leading slash.'
     return ''
   }
-  const [layoutEditor, setLayoutEditor] = useState<{ index: number | null; draft: Layout } | null>(null)
+  const [layoutEditor, setLayoutEditor] = useState<{ index: number | null; draft: Layout; touched?: boolean } | null>(null)
   const layoutDialogRef = useRef<HTMLDivElement>(null)
   const layoutListRef = useRef<HTMLDivElement>(null)
   const layoutEditorProblem = layoutEditor ? layoutProblem(layoutEditor.draft, layoutEditor.index) : ''
+  // A new form is not an error until something was typed in it.
+  const shownLayoutProblem = layoutEditor?.touched ? layoutEditorProblem : ''
   const layoutEditorOpen = layoutEditor !== null
   // Focus goes into the editor and back to whatever opened it, as in the other settings editors.
   useEffect(() => {
@@ -166,11 +168,11 @@ export const VcsSettingsSection = forwardRef<VcsSettingsSectionHandle>(function 
             ] as const).map(([field, label, placeholder]) => (
               <SettingsField key={field} label={label} htmlFor={`svn-layout-${field}`}>
                 <input id={`svn-layout-${field}`} className="uam-field w-full" maxLength={512} placeholder={placeholder} spellCheck={false}
-                  aria-invalid={Boolean(layoutEditorProblem) || undefined} aria-describedby={layoutEditorProblem ? 'svn-layout-problem' : undefined}
-                  value={layoutEditor.draft[field]} onChange={(event) => { const value = event.currentTarget.value; setLayoutEditor((current) => current && { ...current, draft: { ...current.draft, [field]: value } }) }} />
+                  aria-invalid={Boolean(shownLayoutProblem) || undefined} aria-describedby={shownLayoutProblem ? 'svn-layout-problem' : undefined}
+                  value={layoutEditor.draft[field]} onChange={(event) => { const value = event.currentTarget.value; setLayoutEditor((current) => current && { ...current, touched: true, draft: { ...current.draft, [field]: value } }) }} />
               </SettingsField>
             ))}
-            {layoutEditorProblem && <p id="svn-layout-problem" className="text-xs" style={{ color: 'var(--error)' }}>{layoutEditorProblem}</p>}
+            {shownLayoutProblem && <FieldError id="svn-layout-problem">{shownLayoutProblem}</FieldError>}
       </Dialog>}
     </Presence>
     <ConfirmDialog open={Boolean(exit)} busy={saving} title="Discard unsaved VCS changes?" confirmLabel="Discard and leave" cancelLabel="Keep editing"
