@@ -53,6 +53,8 @@ namespace uam
 		std::vector<std::string> commit_with;
 		/// SVN: why this row cannot be committed as it stands, for the person; empty when it can. Conflicts and externals show in `status`.
 		std::string commit_blocked;
+		/// SVN: a folder rather than a file. An unversioned folder on another computer is not recognised.
+		bool folder = false;
 		/// SVN: a deleted, copied, moved or replaced folder. SVN commits it whole, with contents the list does not show.
 		bool whole_folder = false;
 	};

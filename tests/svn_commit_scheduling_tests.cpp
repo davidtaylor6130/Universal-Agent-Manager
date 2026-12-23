@@ -653,6 +653,24 @@ UAM_TEST(SvnRealFolderReplacedByAFileIsConfirmedAsWhole)
 	UAM_ASSERT(Listed(svn).starts_with("dir\nplain/\n"));
 }
 
+UAM_TEST(SvnRealStatusTellsFoldersFromFiles)
+{
+	RealSvnCheckout svn;
+	if (!svn.ready) return;
+	AddFolders(svn, {"gone", "deleted", "props"});
+	for (const char* name : {"added", "loose"}) fs::create_directories(svn.workspace / name);
+	for (const char* name : {"added/f.txt", "loose.txt"}) UAM_ASSERT(uam::io::WriteTextFile(svn.workspace / name, "text\n"));
+	UAM_ASSERT(svn.Svn({"add", "--", "added"}));
+	UAM_ASSERT(svn.Svn({"delete", "--", "deleted"}));
+	UAM_ASSERT(svn.Svn({"propset", "note", "x", "--", "props", "props/a.txt"}));
+	fs::remove_all(svn.workspace / "gone");
+	std::set<std::string> folders;
+	for (const uam::VcsChangedFile& file : uam::VcsCommitService().Status(svn.app, svn.chat, uam::VcsType::Svn, false).changed_files)
+		if (file.folder) folders.insert(file.path);
+	UAM_ASSERT(folders.contains("added") && folders.contains("loose") && folders.contains("deleted") && folders.contains("props") && folders.contains("gone") && folders.contains("gone/sub"));
+	for (const char* file : {"added/f.txt", "loose.txt", "deleted/a.txt", "props/a.txt", "gone/a.txt"}) UAM_ASSERT(!folders.contains(file));
+}
+
 UAM_TEST(SvnRealNewWorkspaceFolderCommitsWithItsContents)
 {
 	RealSvnCheckout svn;

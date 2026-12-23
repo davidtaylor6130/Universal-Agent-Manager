@@ -767,7 +767,7 @@ describe('SVN merge review fixes', () => {
 })
 
 describe('SVN commit selection', () => {
-  type Row = { path: string; status: string; external?: boolean; commitWith?: string[]; commitBlocked?: string; wholeFolder?: boolean }
+  type Row = { path: string; status: string; external?: boolean; commitWith?: string[]; commitBlocked?: string; folder?: boolean; wholeFolder?: boolean }
   const svnStatus = (rows: Row[]) => ({
     available: true, vcsTypes: ['svn'], activeVcsType: 'svn', workspaceDirectory: '/tmp/a', branchOrRevision: '5', capabilities: ['status', 'commit'],
     changedFiles: rows.map((row) => ({ staged: false, additions: 0, deletions: 0, binary: false, ...row })),
@@ -787,7 +787,7 @@ describe('SVN commit selection', () => {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value)
     input.dispatchEvent(new Event('input', { bubbles: true }))
   })
-  const commitButton = () => [...host.querySelectorAll<HTMLButtonElement>('button')].find((candidate) => /^Commit \d+ file/.test(visibleText(candidate)))!
+  const commitButton = () => [...host.querySelectorAll<HTMLButtonElement>('button')].find((candidate) => /^Commit \d+ (file|folder)/.test(visibleText(candidate)))!
   const dialog = () => document.querySelector<HTMLElement>('[role="alertdialog"]')
   const dialogButton = (name: string) => [...dialog()!.querySelectorAll<HTMLButtonElement>('button')].find((candidate) => visibleText(candidate) === name)!
 
@@ -795,14 +795,15 @@ describe('SVN commit selection', () => {
     await show([
       { path: 'a.txt', status: 'M' }, { path: 'ext', status: 'X', external: true }, { path: 'ext/in.txt', status: 'M', external: true }, { path: 'pinned.txt', status: 'M   X' },
     ])
-    expect(host.textContent).toContain('1 changed file')
+    expect(host.textContent).toContain('1 changed file · 3 external')
     await click(host.querySelector<HTMLButtonElement>('[aria-label="Select all changed files"]')!)
     expect(host.textContent).toContain('1 selected')
     expect(ticked()).toContain('a.txt')
     for (const path of ['ext', 'ext/in.txt', 'pinned.txt'])
     {
       expect(box(path).getAttribute('aria-disabled')).toBe('true')
-      expect(box(path).getAttribute('aria-label')).toBe(`${path} cannot be selected. This comes from svn:externals. Commit it from its own checkout.`)
+      expect(box(path).closest('[data-blocked]')!.querySelector('.uam-rv-file__reason')!.textContent).toBe('From svn:externals. Commit it from its own checkout.')
+      expect(box(path).getAttribute('aria-label')).toBe(`${path} cannot be selected. From svn:externals. Commit it from its own checkout.`)
       await click(box(path))
       expect(box(path).getAttribute('aria-checked')).toBe('false')
     }
@@ -846,6 +847,21 @@ describe('SVN commit selection', () => {
     expect(ticked()).toEqual(['c.txt'])
   })
 
+  it('names files and folders apart, and marks only blocked rows', async () => {
+    await show([
+      { path: 'a.txt', status: 'M' }, { path: 'b.txt', status: 'M' }, { path: 'new', status: '?', folder: true }, { path: 'old', status: 'D', wholeFolder: true }, { path: 'clash', status: 'C' },
+    ])
+    expect(host.textContent).toContain('3 changed files and 2 folders')
+    expect(host.textContent).not.toContain('external')
+    // A conflict keeps its own word and actions.
+    expect(host.querySelectorAll('[data-blocked]')).toHaveLength(0)
+    await click(box('a.txt'))
+    await click(box('new'))
+    expect(visibleText(commitButton())).toBe('Commit 1 file and 1 folder')
+    await click(box('a.txt'))
+    expect(visibleText(commitButton())).toBe('Commit 1 folder')
+  })
+
   it('confirms folders SVN commits whole, but not files', async () => {
     const commit = vi.fn(async () => ({ ok: true, message: 'Committed' }))
     useAppStore.setState({ commitVcsChanges: commit as never })
@@ -867,7 +883,7 @@ describe('SVN commit selection', () => {
     expect(dialog()).toBeNull()
     expect(commit).not.toHaveBeenCalled()
     await click(commitButton())
-    await click(dialogButton('Commit'))
+    await click(dialogButton('Commit 3 folders'))
     expect(commit).toHaveBeenCalledWith('chat-a', 'svn', 'Tidy up', ['old', 'old/sub', 'copy'])
     await act(async () => { useAppStore.setState({ activeSessionId: 'chat-b' }) })
     commit.mockClear()

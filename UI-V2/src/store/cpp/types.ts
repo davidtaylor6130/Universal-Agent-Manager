@@ -1074,6 +1074,8 @@ export interface VcsChangedFile {
   commitWith?: string[]
   /** SVN: why this path cannot be committed as it stands. */
   commitBlocked?: string
+  /** SVN: a folder rather than a file. */
+  folder?: boolean
   /** SVN: a deleted, copied, moved or replaced folder, committed with contents the list does not show. */
   wholeFolder?: boolean
 }

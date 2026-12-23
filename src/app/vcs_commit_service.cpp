@@ -1640,7 +1640,7 @@ namespace uam
 				// Unversioned, yet svn knows it: a working copy of its own, such as an external left inside a copied folder.
 				if (file.status == "?" && kind != kinds.end()) file.commit_blocked = "It is an SVN working copy of its own. Commit it from there.";
 				// An unread kind counts as a folder, so its confirmation is never skipped.
-				if (takes_whole(file)) file.whole_folder = kind == kinds.end() || kind->second != "file";
+				if (takes_whole(file)) file.folder = file.whole_folder = kind == kinds.end() || kind->second != "file";
 				if (file.status.front() != 'R' || file.whole_folder) continue;
 				// Clients disagree on how to escape '@' for the read below, so such a name counts as a folder too.
 				if (file.path.find('@') != std::string::npos) file.whole_folder = true;
@@ -1663,6 +1663,25 @@ namespace uam
 			}
 			if (include_line_stats) ApplySvnLineStats(svn, status.changed_files);
 			return true;
+		}
+
+		/// Marks the folders PopulateSvnStatusDetails does not ask svn about, so the panel can name files and folders apart. `local_root`
+		/// answers from disk; svn is asked about what is missing there, or about every such row on another computer.
+		void MarkSvnFolders(const SvnRunner& svn, const std::filesystem::path* local_root, std::vector<VcsChangedFile>& files)
+		{
+			std::map<std::string, VcsChangedFile*> unknown;
+			for (VcsChangedFile& file : files)
+			{
+				if (IsSvnExternalRow(file) || file.folder || std::string_view("A!~? ").find(file.status.front()) == std::string_view::npos) continue;
+				std::error_code error;
+				const std::filesystem::file_status found = local_root == nullptr ? std::filesystem::file_status() : std::filesystem::symlink_status(*local_root / uam::paths::PathFromUtf8(file.path), error);
+				if (std::filesystem::exists(found)) file.folder = std::filesystem::is_directory(found);
+				else if (file.status.front() != '?') unknown[SlashKey(file.path)] = &file;
+			}
+			std::vector<std::string> asked;
+			for (const auto& [key, file] : unknown) asked.push_back(file->path);
+			for (const auto& [path, kind] : svn_history::Kinds([&svn](const std::vector<std::string>& args, int) { return svn(args); }, asked))
+				if (const auto row = unknown.find(path); row != unknown.end()) row->second->folder = kind == "dir";
 		}
 
 		/// The commit panel hides conflict leftovers, but a stale or scripted selection can still name one.
@@ -3396,6 +3415,7 @@ namespace uam
 				std::set<std::string> from_baseline;
 				SvnChatBaseline baseline;
 				if (!PopulateSvnStatusDetails(LocalSvnRunner(workspace), LocalSvnRunner(workspace, true), status, request.include_line_stats && !since_chat, request.context_only)) return;
+				MarkSvnFolders(LocalSvnRunner(workspace), &workspace, status.changed_files);
 				const bool compared = !since_chat || ApplySvnChatBaseline(request.app, request.chat, workspace, status, from_baseline, baseline);
 				if (compared && request.include_line_stats)
 				{
@@ -3455,7 +3475,9 @@ namespace uam
 					status.baseline_unavailable = true;
 					return;
 				}
-				if (PopulateSvnStatusDetails(RemoteSvnRunner(context, status.workspace_directory), RemoteSvnRunner(context, status.workspace_directory, true), status, request.include_line_stats, request.context_only) && request.include_line_stats)
+				if (!PopulateSvnStatusDetails(RemoteSvnRunner(context, status.workspace_directory), RemoteSvnRunner(context, status.workspace_directory, true), status, request.include_line_stats, request.context_only)) return;
+				MarkSvnFolders(RemoteSvnRunner(context, status.workspace_directory), nullptr, status.changed_files);
+				if (request.include_line_stats)
 					for (VcsChangedFile& file : status.changed_files)
 						if (IsSvnUnversioned(file)) ApplyRemoteUntrackedLineStats(context, status.workspace_directory, file);
 			}

@@ -8017,12 +8017,12 @@ describe('useAppStore Gemini CLI slice', () => {
   it('reads which SVN rows come from externals, commit together or take a whole folder', async () => {
     const testWindow = ensureTestWindow()
     testWindow.cefQuery = vi.fn(({ onSuccess }) => {
-      onSuccess?.(JSON.stringify({ available: true, vcsTypes: ['svn'], activeVcsType: 'svn', changedFiles: [{ path: 'ext', status: 'X', external: true }, { path: 'a.txt', status: 'M', external: false }, { path: 'old', status: 'D', commitWith: ['new', 7], commitBlocked: 'Not now.', wholeFolder: true }] }))
+      onSuccess?.(JSON.stringify({ available: true, vcsTypes: ['svn'], activeVcsType: 'svn', changedFiles: [{ path: 'ext', status: 'X', external: true }, { path: 'a.txt', status: 'M', external: false }, { path: 'old', status: 'D', commitWith: ['new', 7], commitBlocked: 'Not now.', folder: true, wholeFolder: true }] }))
     }) as TestWindow['cefQuery']
     const status = await useAppStore.getState().getVcsCommitStatus('chat-1', 'svn')
     expect(status?.changedFiles.map((file) => Boolean(file.external))).toEqual([true, false, false])
     expect(status?.changedFiles[1]).not.toHaveProperty('commitWith')
-    expect(status?.changedFiles[2]).toMatchObject({ commitWith: ['new'], commitBlocked: 'Not now.', wholeFolder: true })
+    expect(status?.changedFiles[2]).toMatchObject({ commitWith: ['new'], commitBlocked: 'Not now.', folder: true, wholeFolder: true })
   })
 
   it('rejects failed VCS file diff responses instead of rendering the error as a diff', async () => {
