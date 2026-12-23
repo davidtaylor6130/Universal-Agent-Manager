@@ -112,6 +112,7 @@ class Application
 	std::uint64_t m_pollGeneration = 0;
 	std::chrono::steady_clock::time_point m_nextPollAt{};
 	uam::MemoryPushThrottle m_memoryPush;
+	std::chrono::steady_clock::time_point m_nextIdleMemorySweep{};
 
 	// ---- CEF ready callback -----------------------------------------------
 	void OnRuntimeReady(CefRefPtr<CefBrowser> browser);

@@ -504,7 +504,10 @@ void Application::PollTickStages(std::chrono::steady_clock::time_point poll_star
 	const bool host_admission_changed = uam::PollHostAdmission(m_app);
 	const bool routing_changed = uam::PollExecutionRouting(m_app);
 	const std::chrono::steady_clock::time_point terminals_finished = std::chrono::steady_clock::now();
-	const bool memory_changed = MemoryService::ProcessDueMemoryWork(m_app);
+	// An idle app polls once a second; polling faster while an agent works is no reason to look through every chat more often.
+	const bool idle_memory_sweep = terminals_finished >= m_nextIdleMemorySweep;
+	if (idle_memory_sweep) m_nextIdleMemorySweep = terminals_finished + std::chrono::milliseconds(900);
+	const bool memory_changed = MemoryService::ProcessDueMemoryWork(m_app, idle_memory_sweep);
 	const std::chrono::steady_clock::time_point memory_finished = std::chrono::steady_clock::now();
 	const bool computer_use_changed = m_computerUseService.PollInBackground(m_app);
 	const std::chrono::steady_clock::time_point computer_use_finished = std::chrono::steady_clock::now();

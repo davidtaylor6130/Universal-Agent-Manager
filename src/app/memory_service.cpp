@@ -46,11 +46,14 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bitset>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -470,37 +473,98 @@ namespace
 		return true;
 	}
 
-	/// Scan canonical delta text with bounded scratch storage and complete boundary matches.
-	template <typename Predicate>
-	bool TranscriptDeltaMatches(const ChatSession& chat, Predicate predicate, std::size_t byte_limit = std::numeric_limits<std::size_t>::max())
+	/// <summary>
+	/// Every signal phrase, looked for in one pass over the text. A long unread history is read on the UI thread, so its
+	/// cost must not grow with the number of phrases: a place in the text is compared with a phrase only when its first
+	/// three characters can start one.
+	/// </summary>
+	class SignalPhrases
 	{
-		static const std::size_t overlap = []()
+	  public:
+		static constexpr unsigned kDurable = 1;
+		static constexpr unsigned kExplicitInstruction = 2;
+		static constexpr unsigned kProgressOnly = 4;
+
+		SignalPhrases()
 		{
-			std::size_t longest = 1;
-			for (const std::span<const std::string_view> phrases : {
-			         std::span<const std::string_view>(kExplicitMemoryInstructionPhrases),
-			         std::span<const std::string_view>(kPreferenceSignalPhrases),
-			         std::span<const std::string_view>(kUserDistressSignalPhrases),
-			         std::span<const std::string_view>(kFailureSignalPhrases),
-			         std::span<const std::string_view>(kCriticalLessonSignalPhrases),
-			         std::span<const std::string_view>(kProgressOnlySignalPhrases)})
+			Add(kPreferenceSignalPhrases, kDurable);
+			Add(kUserDistressSignalPhrases, kDurable);
+			Add(kFailureSignalPhrases, kDurable);
+			Add(kCriticalLessonSignalPhrases, kDurable);
+			Add(kExplicitMemoryInstructionPhrases, kExplicitInstruction);
+			Add(kProgressOnlySignalPhrases, kProgressOnly);
+			std::ranges::sort(m_phrases, {}, &Phrase::start);
+		}
+
+		std::size_t LongestPhrase() const { return m_longest; }
+
+		/// <summary>The kinds of phrase in the lowercase text; it stops at the first durable one, which decides on its own.</summary>
+		unsigned KindsIn(std::string_view lowered) const
+		{
+			unsigned kinds = 0;
+			std::uint32_t start = 0;
+			for (std::size_t read = 0; read < lowered.size();)
 			{
-				for (const std::string_view phrase : phrases)
-				{
-					longest = std::max(longest, phrase.size());
-				}
+				start = Next(start, lowered[read++]);
+				if (!m_starts[start] || read < kStartLength) continue;
+				const std::string_view rest = lowered.substr(read - kStartLength);
+				for (const Phrase& phrase : std::ranges::equal_range(m_phrases, start, {}, &Phrase::start))
+					if ((kinds & phrase.kind) == 0 && rest.starts_with(phrase.text)) kinds |= phrase.kind;
+				if ((kinds & kDurable) != 0) return kinds;
 			}
-			return longest - 1;
-		}();
+			return kinds;
+		}
+
+	  private:
+		static constexpr std::size_t kStartLength = 3;
+		static constexpr unsigned kCharacterBits = 6;
+
+		struct Phrase
+		{
+			std::uint32_t start = 0;
+			unsigned kind = 0;
+			std::string_view text;
+		};
+
+		/// The last three characters read. Different ones may share a value; that only costs a comparison.
+		static std::uint32_t Next(std::uint32_t start, char character)
+		{
+			constexpr std::uint32_t kept = (1U << ((kStartLength - 1) * kCharacterBits)) - 1U;
+			return ((start & kept) << kCharacterBits) | (static_cast<unsigned char>(character) & ((1U << kCharacterBits) - 1U));
+		}
+
+		void Add(std::span<const std::string_view> phrases, unsigned kind)
+		{
+			for (const std::string_view text : phrases)
+			{
+				if (text.size() < kStartLength) throw std::logic_error("A memory signal phrase is too short to look for.");
+				std::uint32_t start = 0;
+				for (const char character : text.substr(0, kStartLength)) start = Next(start, character);
+				m_phrases.push_back(Phrase{start, kind, text});
+				m_starts.set(start);
+				m_longest = std::max(m_longest, text.size());
+			}
+		}
+
+		std::bitset<(1U << (kStartLength * kCharacterBits))> m_starts;
+		std::vector<Phrase> m_phrases;
+		std::size_t m_longest = 1;
+	};
+
+	/// <summary>The kinds of signal phrase in the unprocessed text, read with bounded scratch storage and complete boundary matches.</summary>
+	unsigned SignalKindsInTranscriptDelta(const ChatSession& chat)
+	{
+		static const std::unique_ptr<const SignalPhrases> phrases = std::make_unique<const SignalPhrases>();
+		const std::size_t overlap = phrases->LongestPhrase() - 1;
 		constexpr std::size_t chunk_bytes = 64 * 1024;
 		std::string chunk;
 		chunk.reserve(chunk_bytes + overlap);
-		bool matched = false;
+		unsigned kinds = 0;
 		const auto feed = [&](std::string_view text)
 		{
-			while (!text.empty() && !matched && byte_limit > 0)
+			while (!text.empty() && (kinds & SignalPhrases::kDurable) == 0)
 			{
-				const std::size_t count = std::min({text.size(), chunk_bytes + overlap - chunk.size(), byte_limit});
+				const std::size_t count = std::min(text.size(), chunk_bytes + overlap - chunk.size());
 				const std::size_t previous_size = chunk.size();
 				chunk.resize(previous_size + count);
 				std::transform(text.begin(), text.begin() + count, chunk.begin() + previous_size, [](unsigned char ch)
@@ -516,7 +580,7 @@ namespace
 			}
 		};
 		const std::size_t start = static_cast<std::size_t>(std::max(0, chat.memory_last_processed_message_count));
-		for (std::size_t index = start; index < chat.messages.size() && !matched && byte_limit > 0; ++index)
+		for (std::size_t index = start; index < chat.messages.size() && (kinds & SignalPhrases::kDurable) == 0; ++index)
 		{
 			const Message& message = chat.messages[index];
 			if (message.acp_prompt_discarded) continue;
@@ -539,16 +603,11 @@ namespace
 		{
 			return true;
 		}
-		// A durable preference/failure wins even if later text describes unfinished work.
-		if (TranscriptDeltaMatches(chat, HasDurableNonProgressSignal, 64 * 1024))
-		{
-			return true;
-		}
-		if (TranscriptDeltaMatches(chat, ContainsProgressOnlySignal))
-		{
-			return TranscriptDeltaMatches(chat, HasDurableNonProgressSignal);
-		}
-		return level == uam::memory_levels::kBalanced || TranscriptDeltaMatches(chat, HasDurableMemorySignal);
+		const unsigned kinds = SignalKindsInTranscriptDelta(chat);
+		// A durable preference/failure wins even if other text describes unfinished work.
+		if ((kinds & SignalPhrases::kDurable) != 0) return true;
+		if ((kinds & SignalPhrases::kProgressOnly) != 0) return false;
+		return level == uam::memory_levels::kBalanced || (kinds & SignalPhrases::kExplicitInstruction) != 0;
 	}
 
 	std::optional<bool> TryClassifyAutomaticMemoryScan(const uam::AppState& app, const ChatSession& chat)
@@ -2409,7 +2468,7 @@ bool MemoryService::QueueManualScan(uam::AppState& app, const std::vector<std::s
 	return true;
 }
 
-bool MemoryService::ProcessDueMemoryWork(uam::AppState& app)
+bool MemoryService::ProcessDueMemoryWork(uam::AppState& app, bool look_for_idle_chats)
 {
 	bool changed = PollMemoryActivity(app);
 	bool memory_entries_may_have_changed = false;
@@ -2691,7 +2750,8 @@ bool MemoryService::ProcessDueMemoryWork(uam::AppState& app)
 	// Views stay valid: the sweep only adds at either end of the queue, which moves no deque element.
 	std::unordered_set<std::string_view> queued_ids;
 	for (const uam::QueuedMemoryExtractionTask& task : app.memory_extraction_queue) queued_ids.insert(task.chat_id);
-	for (const ChatSession& chat : app.chats)
+	const std::span<const ChatSession> idle_candidates = look_for_idle_chats ? std::span<const ChatSession>(app.chats.items()) : std::span<const ChatSession>();
+	for (const ChatSession& chat : idle_candidates)
 	{
 		if (!app.memory_failure_streak_by_chat_id.empty())
 		{

@@ -1,6 +1,7 @@
 #include "test_harness.h"
 #include "app/execution_routing_integration.h"
 #include "app/execution_routing_service.h"
+#include "app/memory_service.h"
 #include "app/persistence_coordinator.h"
 #include "app/transcript_retention_service.h"
 #include "app/uam_control_service.h"
@@ -2827,6 +2828,39 @@ UAM_TEST(ChatDigestTableRecomputesOnlyTheChatsThatMoved)
 }
 
 // On a large install a push looks only at the chats that changed, and checks what it reused a slice at a time.
+// Opening a chat with a long history that was never read for memories has the window's thread read all of it once.
+// Searching for one phrase after another took over a second for this one; a single pass takes a few hundredths.
+UAM_TEST(PerformanceMemoryGateReadsALongHistoryInOnePass)
+{
+	TempDir temp("uam-memory-gate-long");
+	uam::AppState app;
+	app.data_root = temp.root / "data";
+	app.settings.memory_idle_delay_seconds = 3600;
+	ChatSession chat = ChatDomainService().CreateNewChat("", "gemini-cli");
+	chat.workspace_directory = temp.root.string();
+	chat.memory_level = uam::memory_levels::kBalanced;
+	std::string text;
+	while (text.size() < 16 * 1024) text += "The listing shows the next entries, their sizes and when each was written. ";
+	for (int message = 0; message < 1024; ++message)
+		chat.messages.push_back(Message{message % 2 == 0 ? MessageRole::User : MessageRole::Assistant, text});
+	app.chats.push_back(std::move(chat));
+
+	const std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
+	(void)MemoryService::ProcessDueMemoryWork(app);
+	const double milliseconds = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+	std::cout << "[TIMING] memory gate over " << 1024 * text.size() / 1024 / 1024 << " MiB of unread history=" << milliseconds << " ms\n";
+	UAM_ASSERT(app.memory_idle_started_at_by_chat_id.contains(app.chats.front().id));
+	UAM_ASSERT(milliseconds < 400.0);
+
+	// A poll that is not asked to look for idle chats leaves a due one for the next that is.
+	app.settings.memory_idle_delay_seconds = -1;
+	(void)MemoryService::ProcessDueMemoryWork(app, false);
+	UAM_ASSERT(app.memory_extraction_queue.empty() && app.memory_extraction_tasks.empty());
+	(void)MemoryService::ProcessDueMemoryWork(app);
+	UAM_ASSERT_EQ(app.memory_extraction_queue.size(), std::size_t{1});
+	MemoryService::StopMemoryTasks(app);
+}
+
 // A poll that finds nothing to do opens only the chats that have a session, so nothing derived from the others is worked out again.
 UAM_TEST(IdlePollLeavesTheOtherChatsUnopened)
 {
