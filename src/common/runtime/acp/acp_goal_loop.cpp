@@ -1114,10 +1114,12 @@ bool PollPendingGoalIterations(AppState& app)
 {
 	bool changed = !app.pending_goal_iterations.empty();
 	app.pending_goal_iterations.clear();
-	for (ChatSession& chat : app.chats)
+	// Runs on every poll, so it reads the chats and opens only one it changes.
+	for (const ChatSession& chat : std::as_const(app.chats))
 	{
+		if (chat.active_goal_id.empty()) continue;
 		AcpSessionState* session = FindAcpSessionForChat(app, chat.id);
-		if (session == nullptr || session->provider_id != uam::provider_ids::kCodexCli || chat.active_goal_id.empty()) continue;
+		if (session == nullptr || session->provider_id != uam::provider_ids::kCodexCli) continue;
 		if ((!session->codex_goal_owner.goal_id.empty() || !session->codex_goal_pending_requests.empty()) &&
 			(chat.imported_read_only || chat.approval_mode == "plan" || session->current_mode_id == "plan" ||
 			 session->active_uam_agent_workspace_access != "write" || session->goal_review_turn))
@@ -1126,12 +1128,12 @@ bool PollPendingGoalIterations(AppState& app)
 			(void)GoalService::UpdateGoalStatus(app, chat.id, id, GoalStatus::Paused);
 			if (Goal* goal = GoalService::FindGoalById(app, chat.id, id); goal != nullptr)
 				goal->last_diagnostic = "native_goal_mode_hold";
-			SaveChatQuietly(app, chat);
+			SaveChatQuietly(app, app.chats.Edit(chat));
 			changed = true;
 		}
 	}
 	std::vector<std::string> ready_ids;
-	for (const ChatSession& chat : app.chats)
+	for (const ChatSession& chat : std::as_const(app.chats))
 	{
 		if (chat.goal_pending_continuation_id.empty() || chat.active_goal_id != chat.goal_pending_continuation_id) continue;
 		const AcpSessionState* session = FindAcpSessionForChat(app, chat.id);
@@ -1139,10 +1141,11 @@ bool PollPendingGoalIterations(AppState& app)
 		    (session->goal_queue_admission == AcpSessionState::GoalQueueAdmission::PendingContinuation ||
 		     session->goal_queue_admission == AcpSessionState::GoalQueueAdmission::HeldContinuation)) continue;
 		if (AcpStopInProgress(app, chat.id) || (session != nullptr && (session->pending_compaction || AcpSessionHasActiveTurn(*session) || session->turn_checkpoint_commit_pending))) continue;
-		const bool iteration_busy = std::ranges::any_of(app.chats, [&](const ChatSession& candidate)
+		const bool iteration_busy = std::ranges::any_of(std::as_const(app.chats), [&](const ChatSession& candidate)
 		{
+			if (candidate.goal_owner_chat_id != chat.id) return false;
 			const AcpSessionState* iteration = FindAcpSessionForChat(app, candidate.id);
-			return candidate.goal_owner_chat_id == chat.id && iteration != nullptr && AcpSessionHasActiveTurn(*iteration);
+			return iteration != nullptr && AcpSessionHasActiveTurn(*iteration);
 		});
 		if (!iteration_busy) ready_ids.push_back(chat.id);
 	}

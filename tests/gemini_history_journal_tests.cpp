@@ -1404,10 +1404,10 @@ UAM_TEST(GeminiTerminalFinalSyncKeepsChatSettings)
 		}
 		const auto before = ChatRepository::LoadLocalChat(app.data_root, chat.id, true);
 		UAM_ASSERT(before && before->acp_queued_prompts.size() == 1);
-		const auto live_row = std::ranges::find_if(app.chats, [&](const ChatSession& row) { return row.id == chat.id; });
-		*live_row = *before;
+		ChatSession& live_row = app.chats.Edit(*std::ranges::find_if(app.chats, [&](const ChatSession& row) { return row.id == chat.id; }));
+		live_row = *before;
 		// The Computer Use switch and its chosen window live only in memory.
-		live_row->computer_use_enabled = true; live_row->computer_use_target_id = "window-7";
+		live_row.computer_use_enabled = true; live_row.computer_use_target_id = "window-7";
 
 		auto terminal = std::make_unique<uam::CliTerminalState>();
 		terminal->terminal_id = "fixture-terminal"; terminal->frontend_chat_id = chat.id; terminal->attached_chat_id = chat.id; terminal->attached_session_id = kParent;

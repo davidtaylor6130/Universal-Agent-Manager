@@ -421,7 +421,7 @@ namespace uam
 			if (const ChatSession* chat = ChatDomainService().FindChatById(app, std::string(chat_id)))
 				ChatHistorySyncService().RetainHiddenAgentChatOwnership(app, *chat);
 			std::erase_if(app.acp_sessions, [&](const auto& session) { return session != nullptr && session->chat_id == chat_id; });
-			std::erase_if(app.chats, [&](const ChatSession& chat) { return chat.id == chat_id; });
+			app.chats.erase_if([&](const ChatSession& chat) { return chat.id == chat_id; });
 			app.chats_with_unseen_updates.erase(std::string(chat_id));
 			app.resolved_native_sessions_by_chat_id.erase(std::string(chat_id));
 		}
@@ -2245,9 +2245,10 @@ namespace uam
 			if (!transcript || !transcript->messages_loaded) return fail("transcript");
 			transcript->approval_mode = approval_modes::kPlanApprovalMode;
 			if (!ChatRepository::SaveChat(app.data_root, *transcript)) return fail("transcript save");
-			for (auto* chats : {&app.chats, &app.hidden_agent_chat_ownership.chats})
-				for (ChatSession& chat : *chats)
-					if (chat.id == run.transcript_chat_id) chat.approval_mode = approval_modes::kPlanApprovalMode;
+			for (const ChatSession& chat : app.chats)
+				if (chat.id == run.transcript_chat_id) app.chats.Edit(chat).approval_mode = approval_modes::kPlanApprovalMode;
+			for (ChatSession& chat : app.hidden_agent_chat_ownership.chats)
+				if (chat.id == run.transcript_chat_id) chat.approval_mode = approval_modes::kPlanApprovalMode;
 			if (!witnessed) return true;
 			auto proof = std::make_shared<ManagedFollowupCompletedOwnerWitness>(*previous);
 			proof->workspace_access = run.effective_workspace_access;

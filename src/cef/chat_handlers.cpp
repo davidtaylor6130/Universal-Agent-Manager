@@ -371,7 +371,7 @@ void UamQueryHandler::HandleSelectSession(CefRefPtr<CefBrowser> browser, const n
 	}
 	m_app.status_line.clear();
 
-	ChatDomainService().SortChatsByRecent(m_app.chats);
+	ChatDomainService().SortChatsByRecent(m_app);
 	ChatDomainService().SelectChatById(m_app, chat_id);
 	cb->Success("{}");
 	uam::PushStateUpdateIfChanged(browser, m_app);

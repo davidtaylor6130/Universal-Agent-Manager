@@ -1193,7 +1193,7 @@ UAM_TEST(DeleteFoldersBatchPreservesUnrelatedHistoryAndReparentsSurvivors)
 	hidden.folder_id.clear();
 	hidden.goal_owner_chat_id = a.id;
 	app.chats = {keep, a, b, child, hidden};
-	ChatBranching::Normalize(app.chats);
+	ChatBranching::Normalize(app.chats.EditAll());
 	for (const ChatSession& chat : app.chats) UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat));
 	const fs::path keep_path = AppPaths::UamChatFilePath(temp.root, keep.id);
 	const fs::file_time_type sentinel = fs::file_time_type::clock::now() - std::chrono::hours(24);
@@ -1238,7 +1238,7 @@ UAM_TEST(WorkspaceDeletionBackgroundPhasesPreserveLiveChangesAndRecoverBeforeCom
 	survivor.folder_id = "keep";
 	survivor.parent_chat_id = doomed.id;
 	app.chats = {doomed, survivor};
-	ChatBranching::Normalize(app.chats);
+	ChatBranching::Normalize(app.chats.EditAll());
 	for (const ChatSession& chat : app.chats) UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat));
 	uam::WorkspaceDeletionTask task;
 	UAM_ASSERT(uam::PrepareWorkspaceDeletion(app, {"delete"}, task));
@@ -1356,7 +1356,7 @@ UAM_TEST(DeletionRecoveryLeavesSurvivingTranscriptsUnloaded)
 	child.native_session_id.clear();
 	child.messages = {{MessageRole::User, std::string(64U * 1024U, 'c')}};
 	app.chats = {doomed, child};
-	ChatBranching::Normalize(app.chats);
+	ChatBranching::Normalize(app.chats.EditAll());
 	for (const ChatSession& chat : app.chats) UAM_ASSERT(ChatRepository::SaveChat(app.data_root, chat));
 	UAM_ASSERT(ChatRepository::LoadLocalChat(app.data_root, child.id, false).has_value()); // Publishes a current summary cache.
 
@@ -1506,7 +1506,7 @@ UAM_TEST(ChatDeletionPersistsRootNormalizationForSurvivingBranch)
 	survivor.branch_root_chat_id = root.id;
 	survivor.branch_from_message_index = 4;
 	app.chats = {root, survivor};
-	ChatBranching::Normalize(app.chats);
+	ChatBranching::Normalize(app.chats.EditAll());
 	UAM_ASSERT(ChatRepository::SaveChat(temp.root, app.chats[0]));
 	UAM_ASSERT(ChatRepository::SaveChat(temp.root, app.chats[1]));
 
@@ -1540,7 +1540,7 @@ UAM_TEST(WorkspaceDeletionKeepsSurvivingTranscriptStorage)
 	survivor.folder_id = "keep";
 	survivor.messages.push_back({MessageRole::User, std::string(4U * 1024U * 1024U, 'x')});
 	app.chats = {doomed, survivor};
-	ChatBranching::Normalize(app.chats);
+	ChatBranching::Normalize(app.chats.EditAll());
 	for (const ChatSession& chat : app.chats) UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat));
 	const char* body = app.chats[1].messages.front().content.data();
 	const std::string saved = uam::io::ReadTextFile(AppPaths::UamChatFilePath(temp.root, survivor.id));
@@ -1589,7 +1589,7 @@ UAM_TEST(DeletionPreservesNativeHistoryOwnedBySurvivingAliases)
 		survivor.workspace_directory = retained_workspace.string();
 		survivor.messages.front().content = "conflicting survivor";
 		app.chats = {doomed, survivor};
-		ChatBranching::Normalize(app.chats);
+		ChatBranching::Normalize(app.chats.EditAll());
 		for (const ChatSession& chat : app.chats) UAM_ASSERT(ChatRepository::SaveChat(app.data_root, chat));
 		const std::string saved = uam::io::ReadTextFile(AppPaths::UamChatFilePath(app.data_root, survivor.id));
 		if (recovery)
@@ -1637,7 +1637,7 @@ UAM_TEST(DeletionDoesNotTombstoneSurvivingNativeOwners)
 		survivor.id = "survivor";
 		survivor.messages.front().content = "different history";
 		app.chats = {doomed, survivor};
-		ChatBranching::Normalize(app.chats);
+		ChatBranching::Normalize(app.chats.EditAll());
 		for (const ChatSession& chat : app.chats) UAM_ASSERT(ChatRepository::SaveChat(app.data_root, chat));
 		const std::string saved = uam::io::ReadTextFile(AppPaths::UamChatFilePath(app.data_root, survivor.id));
 		if (recovery)
@@ -1731,7 +1731,7 @@ UAM_TEST(DeletionProtectsResolvedNativeOwnersBeforeAndAfterStaging)
 		survivor.provider_id = "gemini-cli";
 		survivor.workspace_directory = (workspace / "sub").string();
 		app.chats = {doomed, survivor};
-		ChatBranching::Normalize(app.chats);
+		ChatBranching::Normalize(app.chats.EditAll());
 		for (const ChatSession& chat : app.chats) UAM_ASSERT(ChatRepository::SaveChat(app.data_root, chat));
 		if (!resolve_late) app.resolved_native_sessions_by_chat_id[survivor.id] = "shared";
 		uam::WorkspaceDeletionTask task;
@@ -1972,7 +1972,7 @@ UAM_TEST(UnfinishedChatDeletionKeepsUamStartingHidesTheChatAndFinishesOnRetry)
 	survivor.native_session_id = "019a0000-0000-7000-8000-000000000003";
 	survivor.parent_chat_id = doomed.id;
 	app.chats = {ancestor, doomed, survivor};
-	ChatBranching::Normalize(app.chats);
+	ChatBranching::Normalize(app.chats.EditAll());
 	for (const ChatSession& chat : app.chats) UAM_ASSERT(ChatRepository::SaveChat(app.data_root, chat));
 	uam::WorkspaceDeletionTask interrupted;
 	UAM_ASSERT(uam::PrepareChatDeletion(app, {doomed.id}, interrupted));
@@ -2113,7 +2113,7 @@ UAM_TEST(ChatDeletionFinishesWhenAKeptBranchRefusesToBeSaved)
 	survivor.id = "chat-survivor";
 	survivor.parent_chat_id = doomed.id;
 	app.chats = {doomed, survivor};
-	ChatBranching::Normalize(app.chats);
+	ChatBranching::Normalize(app.chats.EditAll());
 	for (const ChatSession& chat : app.chats) UAM_ASSERT(ChatRepository::SaveChat(app.data_root, chat));
 	// Held queued input refuses every save of this chat until the user resolves it.
 	ChatSession& held = app.chats.back();
@@ -2150,7 +2150,7 @@ UAM_TEST(WorkspaceDeletionLargeBatchStagesAndCleansOutsideTheUiPhases)
 		UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat));
 		app.chats.push_back(std::move(chat));
 	}
-	ChatBranching::Normalize(app.chats);
+	ChatBranching::Normalize(app.chats.EditAll());
 	uam::WorkspaceDeletionTask task;
 	const std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
 	UAM_ASSERT(uam::PrepareWorkspaceDeletion(app, {"delete"}, task));

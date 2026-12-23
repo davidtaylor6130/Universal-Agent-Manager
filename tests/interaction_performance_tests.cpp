@@ -1,7 +1,10 @@
 #include "test_harness.h"
+#include "app/execution_routing_integration.h"
+#include "app/execution_routing_service.h"
 #include "app/persistence_coordinator.h"
 #include "app/transcript_retention_service.h"
 #include "app/uam_control_service.h"
+#include "cef/chat_digest_table.h"
 #include "computer_use/computer_use_mcp_server.h"
 #include "common/config/custom_icon.h"
 #include "common/memory/memory_levels.h"
@@ -780,7 +783,7 @@ UAM_TEST(StatePushPublishesEverySummaryInputChange)
 	TempDir temp("uam-summary-digest-coverage");
 	uam::AppState app;
 	BuildLargeCatalogFixture(app, temp.root, 40);
-	for (ChatSession& entry : app.chats) entry.memory_level = uam::memory_levels::kStrict;
+	for (ChatSession& entry : app.chats.EditAll()) entry.memory_level = uam::memory_levels::kStrict;
 	// These two chats follow the global memory default, which a mutation below changes.
 	app.chats[1].memory_level = uam::memory_levels::kDefault;
 	app.chats[2].memory_level = uam::memory_levels::kDefault;
@@ -1079,22 +1082,33 @@ UAM_TEST(PerformanceIdleInstallPushTick)
 		// Unchanged transcripts are vouched for by their revision stamps: nothing is hashed, whatever their size.
 		UAM_ASSERT_EQ(uam::StateSerializer::HashedTranscriptMessageCountForTests(), hashed_before);
 		UAM_ASSERT(uam::StateSerializer::TrustedCacheReadCount() > trusted_before);
-		// Trusting the stamps owes one verifying push when the reconciliation interval ends, and only one.
-		UAM_ASSERT(!uam::StateReconciliationDue());
-		clock.Advance(std::chrono::seconds(3));
-		UAM_ASSERT(uam::StateReconciliationDue());
-		UAM_ASSERT(!uam::PushStateUpdateIfChanged(nullptr, app));
-		UAM_ASSERT(!uam::StateReconciliationDue());
-		clock.Advance(std::chrono::seconds(3));
-		UAM_ASSERT(!uam::StateReconciliationDue());
-		UAM_ASSERT(!uam::PushStateUpdateIfChanged(nullptr, app));
-
+		// Let the check that started with the full state finish, so only this change is counted.
+		for (clock.Advance(std::chrono::milliseconds(100)); uam::StateReconciliationDue(); clock.Advance(std::chrono::milliseconds(100)))
+			UAM_ASSERT(!uam::PushStateUpdateIfChanged(nullptr, app));
 		clock.Advance(std::chrono::milliseconds(120));
 		app.chats[4].messages.back().content += " first token";
 		hashed_before = uam::StateSerializer::HashedTranscriptMessageCountForTests();
 		UAM_ASSERT(uam::PushStateUpdateIfChanged(nullptr, app));
-		// Only the changed transcript is hashed, and once: its summary build and catalog hydration reuse the new digest.
-		UAM_ASSERT_EQ(uam::StateSerializer::HashedTranscriptMessageCountForTests() - hashed_before, app.chats[4].messages.size());
+		// Only the message that grew is hashed, and once: the digest continues from the messages before it, and the chat's
+		// summary build and catalog hydration reuse the new digest.
+		UAM_ASSERT_EQ(uam::StateSerializer::HashedTranscriptMessageCountForTests() - hashed_before, std::size_t{1});
+
+		// Trusting the stamps owes one check when the reconciliation interval ends, and only one. It takes a bounded number
+		// of chats per push and goes on 100 ms later until every reused value was compared.
+		UAM_ASSERT(!uam::StateReconciliationDue());
+		clock.Advance(std::chrono::seconds(3));
+		int checks = 0;
+		for (; uam::StateReconciliationDue(); ++checks)
+		{
+			UAM_ASSERT(checks < 60);
+			UAM_ASSERT(!uam::PushStateUpdateIfChanged(nullptr, app));
+			UAM_ASSERT(!uam::StateReconciliationDue());
+			clock.Advance(std::chrono::milliseconds(100));
+		}
+		UAM_ASSERT(checks > chat_count / 256);
+		clock.Advance(std::chrono::seconds(3));
+		UAM_ASSERT(!uam::StateReconciliationDue());
+		UAM_ASSERT(!uam::PushStateUpdateIfChanged(nullptr, app));
 
 		const double slices = MedianMs(11, [&] { (void)uam::StateSerializer::SerializeFingerprint(app, true, false); });
 		const double digests = MedianMs(11, [&] { (void)uam::StateSerializer::SerializeChatFingerprintDigests(app); });
@@ -1899,14 +1913,15 @@ UAM_TEST(StatePushStampsAreNotPinnedByOtherReadersAndTheirCostIsVisible)
 	UAM_ASSERT(uam::PushStateUpdateIfChanged(nullptr, app));
 	UAM_ASSERT_EQ(nlohmann::json::parse(g_observed_state_patch)["data"]["chats"][0]["id"], "background");
 
-	// A non-const read restamps without changing anything: the push rehashes that transcript, publishes nothing, and counts it.
+	// A non-const read restamps without changing anything: the push rehashes what it could have reached (the last message),
+	// publishes nothing, and counts it.
 	const std::size_t restamped_before = uam::StateSerializer::RestampedUnchangedTranscriptCount();
 	const std::size_t hashed_before = uam::StateSerializer::HashedTranscriptMessageCountForTests();
 	(void)app.chats[1].messages.back();
 	clock.Advance(std::chrono::milliseconds(120));
 	UAM_ASSERT(!uam::PushStateUpdateIfChanged(nullptr, app));
 	UAM_ASSERT_EQ(uam::StateSerializer::RestampedUnchangedTranscriptCount(), restamped_before + 1);
-	UAM_ASSERT_EQ(uam::StateSerializer::HashedTranscriptMessageCountForTests(), hashed_before + app.chats[1].messages.size());
+	UAM_ASSERT_EQ(uam::StateSerializer::HashedTranscriptMessageCountForTests(), hashed_before + 1);
 
 	// The poll loop wakes for the owed reconciliation instead of sleeping through its idle second.
 	// The reconciling push's hashing shows in the hash count.
@@ -1989,14 +2004,166 @@ UAM_TEST(StatePushRebuildsModelCataloguesOnlyWhenTheirInputsChange)
 	(void)uam::PushStateUpdateIfChanged(nullptr, app);
 	UAM_ASSERT_EQ(uam::StateSerializer::CatalogSliceBuildCountForTests(), builds + 1);
 
-	// Settled again: no further builds until the three-second reconciliation push, which builds and compares it.
+	// Settled again: no further builds. The three-second reconciliation push compares each catalogue with its source instead.
 	builds = uam::StateSerializer::CatalogSliceBuildCountForTests();
 	clock.Advance(std::chrono::milliseconds(120));
 	UAM_ASSERT(!uam::PushStateUpdateIfChanged(nullptr, app));
 	UAM_ASSERT_EQ(uam::StateSerializer::CatalogSliceBuildCountForTests(), builds);
 	clock.Advance(std::chrono::seconds(3));
 	UAM_ASSERT(!uam::PushStateUpdateIfChanged(nullptr, app));
-	UAM_ASSERT_EQ(uam::StateSerializer::CatalogSliceBuildCountForTests(), builds + 1);
+	UAM_ASSERT_EQ(uam::StateSerializer::CatalogSliceBuildCountForTests(), builds);
+}
+
+namespace
+{
+	/// <summary>A running Gemini turn that is fed the provider's own output lines.</summary>
+	struct LiveTurn
+	{
+		uam::AppState app;
+		uam::AcpSessionState* session = nullptr;
+
+		explicit LiveTurn(const fs::path& root)
+		{
+			app.data_root = root;
+			app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+			ChatSession chat;
+			chat.id = "live-turn";
+			chat.provider_id = "gemini-cli";
+			chat.messages.push_back(Message{MessageRole::User, "Read the files"});
+			app.chats.push_back(std::move(chat));
+			auto owned = std::make_unique<uam::AcpSessionState>();
+			owned->chat_id = "live-turn";
+			owned->provider_id = "gemini-cli";
+			owned->session_id = "live-session";
+			owned->running = owned->session_ready = owned->processing = true;
+			owned->lifecycle_state = "processing";
+			owned->prompt_request_id = 7;
+			owned->turn_user_message_index = 0;
+			session = owned.get();
+			app.acp_sessions.push_back(std::move(owned));
+		}
+
+		const ChatSession& Chat() const { return app.chats[0]; }
+		const Message& Reply() const { return Chat().messages.back(); }
+
+		void Update(const nlohmann::json& update)
+		{
+			UAM_ASSERT(uam::acp_detail::AppendAcpStdoutChunk(*session, nlohmann::json{{"jsonrpc", "2.0"}, {"method", "session/update"},
+			    {"params", {{"sessionId", "live-session"}, {"update", update}}}}.dump() + "\n"));
+			UAM_ASSERT_EQ(uam::acp_detail::ProcessBufferedAcpStdoutForTests(app, *session, app.chats[0], nullptr, 1), std::size_t{1});
+		}
+		void Text(const std::string& text, bool thought = false)
+		{
+			Update({{"sessionUpdate", thought ? "agent_thought_chunk" : "agent_message_chunk"}, {"content", {{"type", "text"}, {"text", text}}}});
+		}
+		void Tool(const std::string& id, const std::string& status, const std::string& output)
+		{
+			Update({{"sessionUpdate", "tool_call_update"}, {"toolCallId", id}, {"title", "Read file"}, {"kind", "read"}, {"status", status},
+			    {"content", nlohmann::json::array({{{"type", "content"}, {"content", {{"type", "text"}, {"text", output}}}}})}});
+		}
+
+		/// <summary>The reply shows exactly what a comparison with everything the turn holds would give it.</summary>
+		void RequireReplyHoldsTurn() const
+		{
+			UAM_ASSERT(uam::acp_detail::MessageBlocksEqual(Reply().blocks, uam::acp_detail::MessageBlocksFromTurnEvents(*session)));
+			UAM_ASSERT_EQ(Reply().tool_calls.size(), std::as_const(*session).tool_calls.size());
+			for (std::size_t index = 0; index < Reply().tool_calls.size(); ++index)
+				UAM_ASSERT(Reply().tool_calls[index] == uam::acp_detail::PersistedToolCallFromAcpToolCall(std::as_const(*session).tool_calls[index]));
+		}
+	};
+}
+
+// A streamed word is added to the reply; the tool outputs and text the turn already holds are left alone, however much it has read.
+UAM_TEST(StreamedTextLeavesFinishedToolCallsAlone)
+{
+	TempDir temp("uam-streamed-text");
+	LiveTurn turn(temp.root);
+	turn.Tool("call-1", "completed", std::string(20 * 1024, 'a'));
+	turn.Tool("call-2", "completed", std::string(20 * 1024, 'b'));
+	turn.Text("The files say");
+	turn.RequireReplyHoldsTurn();
+
+	const auto tools = std::as_const(*turn.session).tool_calls.position();
+	const auto events = std::as_const(*turn.session).turn_events.position();
+	const auto words = [&turn]
+	{
+		for (const char* word : {" that", " the", " build", " works"}) turn.Text(word);
+	};
+	words();
+	UAM_ASSERT_EQ(turn.Reply().content, std::string("The files say that the build works"));
+	UAM_ASSERT_EQ(turn.Reply().blocks.back().text, turn.Reply().content);
+	turn.RequireReplyHoldsTurn();
+	UAM_ASSERT_EQ(std::as_const(*turn.session).tool_calls.revision(), tools.revision);
+	UAM_ASSERT_EQ(std::as_const(*turn.session).turn_events.UnchangedPrefix(events), std::as_const(*turn.session).turn_events.size() - 1);
+
+	// Looking for a secret someone typed reads the newest text; only finding one writes it.
+	struct Forget { ~Forget() { uam::secrets::ResetForTests(); } } forget;
+	UAM_ASSERT(uam::secrets::Register("hunter2-typed"));
+	words();
+	UAM_ASSERT_EQ(std::as_const(*turn.session).tool_calls.revision(), tools.revision);
+	turn.Text(" hunter2-");
+	turn.Text("typed");
+	UAM_ASSERT(turn.Reply().content.ends_with("[redacted secret]"));
+	turn.RequireReplyHoldsTurn();
+
+	const auto scrubbed = std::as_const(*turn.session).tool_calls.position();
+	// An update of the newest call does not open the finished ones before it, and one that says nothing new opens no message.
+	turn.Tool("call-3", "in_progress", "line 1");
+	turn.Tool("call-3", "in_progress", "line 1\nline 2");
+	UAM_ASSERT_EQ(std::as_const(*turn.session).tool_calls.UnchangedPrefix(scrubbed), std::size_t{1}); // call-2 was settled by the call after it.
+	turn.RequireReplyHoldsTurn();
+	const std::uint64_t messages = turn.Chat().messages.revision();
+	turn.Tool("call-3", "in_progress", "line 1\nline 2");
+	UAM_ASSERT_EQ(turn.Chat().messages.revision(), messages);
+}
+
+// Calls that arrive before the turn has a reply are all placed once it gets one, not only the newest.
+UAM_TEST(ToolCallsBeforeTheReplyAreAllPlacedInIt)
+{
+	TempDir temp("uam-calls-before-reply");
+	for (const bool by_text : {true, false})
+	{
+		LiveTurn turn(temp.root);
+		turn.Tool("call-1", "completed", "first");
+		turn.Tool("call-2", "completed", "second");
+		turn.Tool("call-3", "completed", "third");
+		UAM_ASSERT_EQ(turn.Chat().messages.size(), std::size_t{1});
+		if (by_text) turn.Text("Done.");
+		else UAM_ASSERT(uam::acp_detail::SyncAcpToolCallsToAssistantMessage(turn.app.chats[0], *turn.session, true));
+		turn.RequireReplyHoldsTurn();
+		UAM_ASSERT_EQ(turn.Reply().tool_calls.size(), std::size_t{3});
+	}
+}
+
+// Whatever order text, thoughts and tool calls arrive in, and whoever else writes to the reply in between.
+UAM_TEST(StreamedTurnAndSavedReplyStayTheSame)
+{
+	TempDir temp("uam-streamed-turn");
+	LiveTurn turn(temp.root);
+	turn.Text("Start.");
+	std::uint32_t random = 7;
+	const auto next = [&random](std::uint32_t bound) { random = random * 1103515245u + 12345u; return (random >> 16) % bound; };
+	for (int step = 0; step < 400; ++step)
+	{
+		switch (next(8))
+		{
+			case 0: turn.Tool("call-" + std::to_string(next(12)), next(2) == 0 ? "in_progress" : "completed", "output " + std::to_string(step)); break;
+			case 1: turn.Text(" thought " + std::to_string(step), true); break;
+			case 2:
+				// An event with nothing to show separates text that belongs together.
+				if (next(4) == 0) turn.session->turn_events.push_back({.type = "permission_request"});
+				break;
+			case 3:
+				if (next(4) == 0) turn.app.chats[0].messages.back().tool_calls.clear();
+				else if (next(4) == 0) turn.app.chats[0].messages.back().blocks.clear();
+				turn.Text(" after another writer");
+				break;
+			default: turn.Text(" word " + std::to_string(step));
+		}
+		if (std::as_const(turn).Reply().role != MessageRole::Assistant) continue;
+		turn.RequireReplyHoldsTurn();
+	}
+	UAM_ASSERT_EQ(turn.Chat().messages.size(), std::size_t{2});
 }
 
 UAM_TEST(StatePushSerializesLiveToolCallsOnlyWhenTheyChange)
@@ -2014,6 +2181,7 @@ UAM_TEST(StatePushSerializesLiveToolCallsOnlyWhenTheyChange)
 
 	// Streaming text changes the turn events of the three live chats, not their tool calls (40 calls of 50 KB each).
 	std::size_t serialized = uam::StateSerializer::LiveToolCallSerializationCountForTests();
+	std::size_t entries = uam::StateSerializer::LiveEntrySerializationCountForTests();
 	for (int token = 0; token < 5; ++token)
 	{
 		AppendStreamToken(app, token);
@@ -2035,8 +2203,11 @@ UAM_TEST(StatePushSerializesLiveToolCallsOnlyWhenTheyChange)
 		}
 	}
 	UAM_ASSERT_EQ(uam::StateSerializer::LiveToolCallSerializationCountForTests(), serialized);
+	// Each token costs each of the three chats its growing last event, not the events and tool calls before it.
+	UAM_ASSERT_EQ(uam::StateSerializer::LiveEntrySerializationCountForTests(), entries + 5 * 3);
 
 	// A tool call that changes is serialized again for its session only, and published.
+	entries = uam::StateSerializer::LiveEntrySerializationCountForTests();
 	app.acp_sessions[1]->tool_calls.back().status = "failed";
 	clock.Advance(std::chrono::milliseconds(120));
 	g_observed_state_patch.clear();
@@ -2047,6 +2218,57 @@ UAM_TEST(StatePushSerializesLiveToolCallsOnlyWhenTheyChange)
 	UAM_ASSERT_EQ(patch["chats"][0]["acpSession"]["toolCalls"].back()["status"], "failed");
 	UAM_ASSERT(uam::StateSerializer::LiveToolCallSerializationCountForTests() > serialized);
 	UAM_ASSERT(uam::StateSerializer::LiveToolCallSerializationCountForTests() <= serialized + 3);
+	// Only the call that changed was looked at; the page keeps the others.
+	UAM_ASSERT_EQ(uam::StateSerializer::LiveEntrySerializationCountForTests(), entries + 1);
+	UAM_ASSERT_EQ(patch["chats"][0]["acpSession"]["toolCalls"].size(), std::size_t{1});
+
+	// The models, commands and diagnostics a session reported are compared, not serialized; replacing one list serializes that list.
+	entries = uam::StateSerializer::LiveEntrySerializationCountForTests();
+	app.acp_sessions[1]->available_commands.push_back({.name = "review", .description = "Review the change"});
+	clock.Advance(std::chrono::milliseconds(120));
+	g_observed_state_patch.clear();
+	UAM_ASSERT(uam::PushStateUpdateIfChanged(nullptr, app));
+	UAM_ASSERT_EQ(uam::StateSerializer::LiveEntrySerializationCountForTests(), entries + 1);
+	UAM_ASSERT_EQ(nlohmann::json::parse(g_observed_state_patch)["data"]["chats"][0]["acpSession"]["availableCommands"].back()["name"], "review");
+}
+
+// The periodic check of what live turns remember reads about a mebibyte per push, and still finds a write that bypassed its stamp.
+UAM_TEST(StatePushChecksLongLiveTurnsAPartAtATime)
+{
+	const WithoutStateCacheVerification unverified;
+	FakeStatePushClock clock;
+	StatePatchObserver observer;
+	TempDir temp("uam-live-turn-check");
+	uam::AppState app;
+	BuildStreamingPushFixture(app, temp.root); // 40 calls of 50 KB in three live turns: two checks' worth.
+	clock.Advance(std::chrono::seconds(3));
+	uam::PushStateUpdate(nullptr, app);
+	std::size_t most = 0;
+	const auto push = [&]
+	{
+		clock.Advance(std::chrono::milliseconds(110));
+		const std::size_t before = uam::StateSerializer::LiveEntrySerializationCountForTests();
+		(void)uam::PushStateUpdateIfChanged(nullptr, app);
+		most = std::max(most, uam::StateSerializer::LiveEntrySerializationCountForTests() - before);
+	};
+	for (int step = 0; step < 60; ++step) push();
+	uam::AcpToolCallState& held = app.acp_sessions[0]->tool_calls[2];
+	most = 0;
+	for (int step = 0; step < 60; ++step) push();
+	std::size_t entries = 0;
+	for (const auto& session : app.acp_sessions) entries += std::as_const(*session).tool_calls.size() + std::as_const(*session).turn_events.size();
+	UAM_ASSERT(most > 0 && most < entries);
+
+	const std::size_t divergences = uam::StateSerializer::CacheDivergenceCount();
+	held.status = "failed";
+	g_observed_state_patch.clear();
+	int pushes = 0;
+	for (; pushes < 60 && uam::StateSerializer::CacheDivergenceCount() == divergences; ++pushes) push();
+	UAM_ASSERT_EQ(uam::StateSerializer::CacheDivergenceCount(), divergences + 1);
+	UAM_ASSERT_EQ(nlohmann::json::parse(g_observed_state_patch)["data"]["chats"][0]["acpSession"]["toolCalls"][2]["status"], "failed");
+	for (int step = 0; step < 60; ++step) push();
+	UAM_ASSERT_EQ(uam::StateSerializer::CacheDivergenceCount(), divergences + 1);
+	++uam_test::g_expected_state_cache_divergences;
 }
 
 namespace
@@ -2402,6 +2624,423 @@ UAM_TEST(StatePushCatalogueMemoReadsTheTrimmedHostOfAChat)
 	}));
 }
 
+// The list that holds the chats says which of them were opened for writing. Reading leaves every stamp alone.
+UAM_TEST(StampedElementsStampOnlyTheElementsHandedOutForWriting)
+{
+	uam::StampedElements<ChatSession> chats;
+	for (int index = 0; index < 4; ++index)
+	{
+		ChatSession chat;
+		chat.id = "chat-" + std::to_string(index);
+		chats.push_back(std::move(chat));
+	}
+	const auto stamps = [&chats]
+	{
+		std::vector<std::uint64_t> values;
+		for (const ChatSession& chat : chats.items()) values.push_back(chat.change_stamp.value());
+		return values;
+	};
+	const std::vector<std::uint64_t> before = stamps();
+	UAM_ASSERT_EQ(std::set<std::uint64_t>(before.begin(), before.end()).size(), std::size_t{4});
+	UAM_ASSERT(std::ranges::any_of(std::as_const(chats), [](const ChatSession& chat) { return chat.id == "chat-3"; }));
+	UAM_ASSERT_EQ(std::as_const(chats)[1].id, std::string("chat-1"));
+	UAM_ASSERT(stamps() == before);
+
+	chats[2].title = "Renamed";
+	std::vector<std::uint64_t> after = stamps();
+	UAM_ASSERT(after[2] > before[2] && after[0] == before[0] && after[1] == before[1] && after[3] == before[3]);
+	// Looking for a chat leaves every stamp alone, whatever the list's constness; writing the found one stamps only that one.
+	const auto position = std::ranges::find(chats, std::string("chat-1"), &ChatSession::id);
+	UAM_ASSERT(position != chats.end() && stamps() == after);
+	chats.Edit(*position).title = "Second";
+	UAM_ASSERT(stamps()[1] > after[1] && stamps()[0] == after[0]);
+	// Putting the list in another order writes no chat, and each keeps its own stamp.
+	after = stamps();
+	chats.Arrange([](std::vector<ChatSession>& items) { std::ranges::reverse(items); });
+	UAM_ASSERT((stamps() == std::vector<std::uint64_t>{after[3], after[2], after[1], after[0]}));
+	chats.Arrange([](std::vector<ChatSession>& items) { std::ranges::reverse(items); });
+	for (ChatSession& chat : chats.EditAll()) chat.pinned = true;
+	UAM_ASSERT(std::ranges::none_of(stamps(), [&after](std::uint64_t stamp) { return std::ranges::find(after, stamp) != after.end(); }));
+
+	// Moving elements carries their stamps, so the ones behind an erased chat keep theirs; a copy is another chat.
+	after = stamps();
+	chats.erase(chats.begin());
+	UAM_ASSERT((stamps() == std::vector<std::uint64_t>{after[1], after[2], after[3]}));
+	const ChatSession copy = std::as_const(chats)[0];
+	UAM_ASSERT(copy.change_stamp.value() > after[3]);
+}
+
+// A long transcript that grows at its end keeps what was derived from the messages before it.
+UAM_TEST(RevisionedVectorKnowsWhichLeadingMessagesAreUnchanged)
+{
+	uam::RevisionedVector<Message> messages;
+	for (int index = 0; index < 6; ++index) messages.push_back(Message{MessageRole::User, std::to_string(index)});
+	const auto start = messages.position();
+	UAM_ASSERT_EQ(messages.UnchangedPrefix(start), std::size_t{6});
+	messages.back().content += " token";
+	messages.back().content += " token";
+	UAM_ASSERT_EQ(messages.UnchangedPrefix(start), std::size_t{5});
+	messages.push_back(Message{MessageRole::Assistant, "reply"});
+	const auto grown = messages.position();
+	UAM_ASSERT_EQ(messages.UnchangedPrefix(start), std::size_t{5});
+	messages[2].content = "edited";
+	UAM_ASSERT_EQ(messages.UnchangedPrefix(start), std::size_t{2});
+	UAM_ASSERT_EQ(messages.UnchangedPrefix(grown), std::size_t{2});
+	// More openings than the list remembers one by one: the answer may only become more cautious, and the newest stay exact.
+	const auto edited = messages.position();
+	for (int index = 0; index < 20; ++index) messages.push_back(Message{MessageRole::Assistant, "burst"});
+	const auto burst = messages.position();
+	messages.back().content += "!";
+	UAM_ASSERT(messages.UnchangedPrefix(edited) <= 7);
+	UAM_ASSERT(messages.UnchangedPrefix(start) <= 2);
+	UAM_ASSERT_EQ(messages.UnchangedPrefix(burst), messages.size() - 1);
+
+	// A copy is written on its own, so an earlier state of the original says nothing about it.
+	uam::RevisionedVector<Message> copy = messages;
+	const auto original = messages.position();
+	copy[0].content = "copy";
+	UAM_ASSERT_EQ(copy.UnchangedPrefix(original), std::size_t{0});
+	UAM_ASSERT_EQ(messages.UnchangedPrefix(original), messages.size());
+	uam::RevisionedVector<Message> moved = std::move(messages);
+	UAM_ASSERT_EQ(moved.UnchangedPrefix(original), moved.size());
+	moved.clear();
+	UAM_ASSERT_EQ(moved.UnchangedPrefix(original), std::size_t{0});
+}
+
+UAM_TEST(ChatDigestTableRecomputesOnlyTheChatsThatMoved)
+{
+	using Table = uam::ChatDigestTable;
+	uam::StampedElements<ChatSession> chats;
+	const auto add = [&chats](const std::string& id) -> ChatSession&
+	{
+		ChatSession chat;
+		chat.id = id;
+		chat.title = id;
+		chats.push_back(std::move(chat));
+		return chats.back();
+	};
+	for (int index = 0; index < 100; ++index) (void)add("chat-" + std::to_string(index));
+	Table table;
+	Table::TimePoint now{std::chrono::hours(1)};
+	std::set<std::string> outside;
+	std::vector<std::string> computed;
+	const auto compute = [&](const ChatSession& chat, std::size_t) -> Table::Computed
+	{
+		computed.push_back(chat.id);
+		return {std::hash<std::string>{}(chat.id + chat.title), !outside.contains(chat.id)};
+	};
+	const auto pass = [&](std::chrono::milliseconds elapsed = std::chrono::milliseconds(100))
+	{
+		now += elapsed;
+		computed.clear();
+		table.Align(std::as_const(chats).items(), now);
+		table.Recompute(std::as_const(chats).items(), compute);
+		return computed;
+	};
+	UAM_ASSERT_EQ(pass().size(), std::size_t{100});
+	const std::uint64_t layout = table.Layout();
+	// Filling the list opened every chat; a bounded number of them is looked at again until they settle.
+	UAM_ASSERT_EQ(pass().size(), Table::kMaxSettlingChats);
+	(void)pass(std::chrono::seconds(4));
+	(void)pass(std::chrono::seconds(4));
+	UAM_ASSERT(pass().empty());
+	UAM_ASSERT_EQ(table.ReusedCount(), std::size_t{100});
+
+	// One edit: that chat, again while it settles, then nothing.
+	const std::uint64_t before = table.Digests()[40];
+	chats[40].title = "Renamed";
+	UAM_ASSERT((pass() == std::vector<std::string>{"chat-40"}));
+	UAM_ASSERT(table.Digests()[40] != before);
+	UAM_ASSERT((pass() == std::vector<std::string>{"chat-40"}));
+	(void)pass(std::chrono::seconds(4));
+	(void)pass(std::chrono::seconds(4));
+	UAM_ASSERT(pass().empty());
+	// A message appended through the transcript alone is seen as well.
+	ChatSession& appended = chats[41];
+	(void)pass();
+	appended.messages.push_back(Message{MessageRole::User, "hello"});
+	(void)pass();
+	UAM_ASSERT(std::ranges::find(computed, "chat-41") != computed.end());
+	UAM_ASSERT_EQ(table.Layout(), layout);
+
+	// A chat whose summary read something outside it is never remembered; a marked one is computed once more.
+	(void)pass(std::chrono::seconds(4));
+	(void)pass(std::chrono::seconds(4));
+	outside = {"chat-7"};
+	now += std::chrono::milliseconds(100);
+	computed.clear();
+	table.Align(std::as_const(chats).items(), now);
+	table.Mark("chat-7");
+	table.Mark("chat-9");
+	table.Mark("not-a-chat");
+	table.Recompute(std::as_const(chats).items(), compute);
+	UAM_ASSERT((computed == std::vector<std::string>{"chat-7", "chat-9"}));
+	UAM_ASSERT((pass() == std::vector<std::string>{"chat-7"}));
+	outside.clear();
+
+	// Removing, moving and hiding change the layout and keep the digests of the chats that stay.
+	const std::uint64_t kept = table.Digests()[60];
+	chats.erase(chats.begin() + 10);
+	(void)pass();
+	UAM_ASSERT(table.Layout() != layout);
+	UAM_ASSERT_EQ(table.Digests().size(), std::size_t{99});
+	UAM_ASSERT_EQ(table.Digests()[59], kept);
+	UAM_ASSERT(computed.size() <= 1);
+	const std::uint64_t shorter = table.Layout();
+	std::ranges::reverse(chats.EditAll());
+	(void)pass();
+	UAM_ASSERT(table.Layout() != shorter);
+	UAM_ASSERT_EQ(table.Digests()[98 - 59], kept);
+	const std::uint64_t reversed = table.Layout();
+	chats[0].agent_run_id = "run";
+	(void)pass();
+	UAM_ASSERT(table.Layout() != reversed);
+	UAM_ASSERT_EQ(table.Digests()[0], std::uint64_t{0});
+
+	// A sub-agent chat follows its parent's memory level, so the parent's change reaches it.
+	add("child").subagent_parent_chat_id = "chat-50";
+	(void)pass();
+	(void)pass(std::chrono::seconds(4));
+	(void)pass(std::chrono::seconds(4));
+	UAM_ASSERT(pass().empty());
+	const auto parent = std::ranges::find(std::as_const(chats).items(), "chat-50", &ChatSession::id);
+	chats.Edit(*parent).memory_level = "off";
+	(void)pass();
+	UAM_ASSERT((std::set<std::string>(computed.begin(), computed.end()) == std::set<std::string>{"child", "chat-50"}));
+
+	// A write through a reference kept for longer than chats take to settle is what the check is for: it goes through the
+	// list a slice at a time, repairs the digest and names the chat once.
+	ChatSession& held = chats[70];
+	for (int settle = 0; settle < 3; ++settle) (void)pass(std::chrono::seconds(4));
+	held.title = "Written late";
+	UAM_ASSERT(pass().empty());
+	std::vector<std::string> diverged;
+	int slices = 0;
+	for (bool finished = false; !finished; ++slices)
+	{
+		(void)pass();
+		finished = table.Verify(std::as_const(chats).items(), 1, 30, compute, [&](const ChatSession& chat) { diverged.push_back(chat.id); });
+		UAM_ASSERT(computed.size() <= 30);
+	}
+	UAM_ASSERT_EQ(slices, 4);
+	UAM_ASSERT((diverged == std::vector<std::string>{held.id}));
+}
+
+// On a large install a push looks only at the chats that changed, and checks what it reused a slice at a time.
+// A poll that finds nothing to do opens only the chats that have a session, so nothing derived from the others is worked out again.
+UAM_TEST(IdlePollLeavesTheOtherChatsUnopened)
+{
+	TempDir temp("uam-idle-poll");
+	uam::AppState app;
+	BuildLargeCatalogFixture(app, temp.root, 60);
+	for (ChatSession& chat : app.chats.EditAll()) chat.memory_level = uam::memory_levels::kOff;
+	for (const std::size_t index : {std::size_t{1}, std::size_t{7}})
+	{
+		auto session = std::make_unique<uam::AcpSessionState>();
+		session->chat_id = std::as_const(app.chats)[index].id;
+		session->provider_id = std::as_const(app.chats)[index].provider_id;
+		session->session_id = "idle-session-" + std::to_string(index);
+		session->lifecycle_state = "stopped";
+		app.acp_sessions.push_back(std::move(session));
+	}
+	app.execution_routing_service = std::make_shared<uam::ExecutionRoutingService>();
+	uam::ComputerUseService computer_use;
+	const auto poll = [&]
+	{
+		(void)uam::PollAllAcpSessions(app, nullptr);
+		(void)uam::UamControlService::ProcessPendingRequests(app);
+		(void)uam::AgentRunScheduler::Poll(app);
+		(void)uam::FlushPendingChatSaves(app);
+		(void)uam::PollAllCliTerminals(nullptr, app, true);
+		app.execution_routing_next_poll_s = 0.0;
+		(void)uam::PollExecutionRouting(app);
+		(void)MemoryService::ProcessDueMemoryWork(app);
+		(void)computer_use.PollInBackground(app);
+		(void)ShellActionService::ProcessPendingRequests(app);
+		ProviderCliCompatibilityService().Poll(app);
+		(void)uam::RetryCompatibilityBlockedAcpModelDiscoveries(app);
+	};
+	for (int settle = 0; settle < 3; ++settle) poll();
+	const auto stamps = [&app]
+	{
+		std::vector<std::uint64_t> values;
+		for (const ChatSession& chat : app.chats)
+			if (uam::FindAcpSessionForChat(std::as_const(app), chat.id) == nullptr) values.push_back(chat.change_stamp.value());
+		return values;
+	};
+	const std::vector<std::uint64_t> before = stamps();
+	UAM_ASSERT_EQ(before.size(), std::size_t{58});
+	for (int tick = 0; tick < 5; ++tick) poll();
+	UAM_ASSERT(stamps() == before);
+}
+
+// A chat is found by id wherever the list has put it since the last time someone asked.
+UAM_TEST(ChatLookupFollowsMovedAndRemovedChats)
+{
+	uam::AppState app;
+	const auto add = [&app](const std::string& id, const std::string& updated)
+	{
+		ChatSession chat;
+		chat.id = id;
+		chat.updated_at = updated;
+		app.chats.push_back(std::move(chat));
+	};
+	add("first", "2026-01-01T00:00:00Z");
+	add("second", "2026-03-01T00:00:00Z");
+	add("third", "2026-02-01T00:00:00Z");
+	const ChatDomainService chats;
+	const auto require_places = [&]
+	{
+		for (std::size_t index = 0; index < app.chats.size(); ++index)
+			UAM_ASSERT_EQ(chats.FindChatIndexById(app, " " + std::as_const(app.chats)[index].id + " "), static_cast<int>(index));
+	};
+	require_places();
+	chats.SortChatsByRecent(app);
+	UAM_ASSERT_EQ(std::as_const(app.chats).front().id, std::string("second"));
+	require_places();
+	app.chats.erase(app.chats.begin());
+	UAM_ASSERT_EQ(chats.FindChatIndexById(app, "second"), -1);
+	UAM_ASSERT(chats.FindChatById(std::as_const(app), "second") == nullptr);
+	require_places();
+	add("second", "2026-04-01T00:00:00Z");
+	require_places();
+	// A chat put in front moves every other one.
+	app.chats.insert(app.chats.begin(), ChatSession{});
+	app.chats.front().id = "fourth";
+	require_places();
+	UAM_ASSERT_EQ(chats.FindChatIndexById(app, ""), -1);
+	UAM_ASSERT_EQ(chats.FindChatIndexById(app, "   "), -1);
+	// Asking to read opens nothing; asking to write opens that chat only.
+	const std::uint64_t second = std::as_const(app.chats)[3].change_stamp.value();
+	const std::uint64_t third = std::as_const(app.chats)[1].change_stamp.value();
+	UAM_ASSERT(chats.FindChatById(std::as_const(app), "second") == &std::as_const(app.chats)[3]);
+	UAM_ASSERT_EQ(std::as_const(app.chats)[3].change_stamp.value(), second);
+	UAM_ASSERT(chats.FindChatById(app, "second") != nullptr);
+	UAM_ASSERT(std::as_const(app.chats)[3].change_stamp.value() != second);
+	UAM_ASSERT_EQ(std::as_const(app.chats)[1].change_stamp.value(), third);
+}
+
+UAM_TEST(StatePushCostFollowsTheChatsThatChanged)
+{
+	const WithoutStateCacheVerification unverified;
+	constexpr int kChats = 2000;
+	FakeStatePushClock clock;
+	FakePathProbeClock probe_clock;
+	StatePatchObserver observer;
+	TempDir temp("uam-push-cost-follows-changes");
+	uam::AppState app;
+	BuildLargeCatalogFixture(app, temp.root, kChats);
+	clock.Advance(std::chrono::seconds(10));
+	uam::PushStateUpdate(nullptr, app);
+	const auto settle = [&]
+	{
+		for (int step = 0; step < 100; ++step)
+		{
+			clock.Advance(std::chrono::milliseconds(100));
+			UAM_ASSERT(!uam::PushStateUpdateIfChanged(nullptr, app));
+		}
+		// Off the end of a check, so the next pushes trust what they remember.
+		while (uam::CapPollDelayForDeferredStatePush(1000) != 1000)
+		{
+			clock.Advance(std::chrono::milliseconds(100));
+			UAM_ASSERT(!uam::PushStateUpdateIfChanged(nullptr, app));
+		}
+	};
+	settle();
+	struct Work { std::size_t summaries, slices, catalogues, hashed; };
+	const auto work = [&](bool expect_payload) -> Work
+	{
+		const Work before{uam::StateSerializer::ScannedChatSummaryCountForTests(), uam::StateSerializer::PushedSliceBuildCountForTests(),
+		    uam::StateSerializer::CatalogSliceBuildCountForTests(), uam::StateSerializer::HashedTranscriptMessageCountForTests()};
+		UAM_ASSERT_EQ(uam::PushStateUpdateIfChanged(nullptr, app), expect_payload);
+		return {uam::StateSerializer::ScannedChatSummaryCountForTests() - before.summaries, uam::StateSerializer::PushedSliceBuildCountForTests() - before.slices,
+		    uam::StateSerializer::CatalogSliceBuildCountForTests() - before.catalogues, uam::StateSerializer::HashedTranscriptMessageCountForTests() - before.hashed};
+	};
+	Work done = work(false);
+	UAM_ASSERT_EQ(done.summaries, std::size_t{0});
+	UAM_ASSERT_EQ(done.slices, std::size_t{0});
+	UAM_ASSERT_EQ(done.catalogues, std::size_t{0});
+
+	clock.Advance(std::chrono::milliseconds(110));
+	app.chats[kChats - 1].title = "Renamed";
+	done = work(true);
+	UAM_ASSERT_EQ(done.summaries, std::size_t{1});
+	UAM_ASSERT_EQ(done.slices, std::size_t{0});
+	UAM_ASSERT_EQ(done.hashed, std::size_t{0});
+	// A streamed token hashes the message it is appended to, not the transcript before it.
+	clock.Advance(std::chrono::milliseconds(110));
+	app.chats[4].messages.back().content += " token";
+	done = work(true);
+	UAM_ASSERT(done.summaries <= 2);
+	UAM_ASSERT_EQ(done.hashed, std::size_t{1});
+	// A renamed folder rebuilds the folders; a theme change rebuilds the settings and what is identified by them.
+	clock.Advance(std::chrono::milliseconds(110));
+	app.folders[3].title = "Renamed folder";
+	done = work(true);
+	UAM_ASSERT_EQ(done.slices, std::size_t{1});
+	UAM_ASSERT(done.summaries <= 2);
+	clock.Advance(std::chrono::milliseconds(110));
+	app.settings.show_worktree_path_in_sidebar = !app.settings.show_worktree_path_in_sidebar;
+	done = work(true);
+	UAM_ASSERT(done.slices <= 2);
+	UAM_ASSERT(done.summaries <= 2);
+
+	// The check of 2,000 reused summaries is spread over pushes and still finds a write that bypassed its stamp, once.
+	settle();
+	ChatSession& held = app.chats[kChats - 5];
+	settle();
+	held.title = "Written through a kept reference";
+	clock.Advance(std::chrono::milliseconds(110));
+	UAM_ASSERT_EQ(work(false).summaries, std::size_t{0});
+	const std::size_t divergences = uam::StateSerializer::CacheDivergenceCount();
+	int pushes = 0;
+	std::size_t most = 0;
+	for (bool sent = false; !sent;)
+	{
+		UAM_ASSERT(++pushes < 60);
+		clock.Advance(std::chrono::milliseconds(110));
+		const std::size_t before = uam::StateSerializer::ScannedChatSummaryCountForTests();
+		g_observed_state_patch.clear();
+		sent = uam::PushStateUpdateIfChanged(nullptr, app);
+		most = std::max(most, uam::StateSerializer::ScannedChatSummaryCountForTests() - before);
+	}
+	UAM_ASSERT(most > 0 && most <= 300);
+	const nlohmann::json patch = nlohmann::json::parse(g_observed_state_patch)["data"];
+	UAM_ASSERT_EQ(patch["chats"].size(), std::size_t{1});
+	UAM_ASSERT_EQ(patch["chats"][0]["title"], std::string("Written through a kept reference"));
+	settle();
+	UAM_ASSERT_EQ(uam::StateSerializer::CacheDivergenceCount(), divergences + 1);
+	++uam_test::g_expected_state_cache_divergences;
+}
+
+// What a push leaves out must equal what the page has: a slice that changed and changed back, across a full state, is sent.
+UAM_TEST(StatePushSendsASliceThatReturnsToAnEarlierValueAfterAFullState)
+{
+	FakeStatePushClock clock;
+	StatePatchObserver observer;
+	TempDir temp("uam-slice-after-full-state");
+	uam::AppState app;
+	BuildLargeCatalogFixture(app, temp.root, 12);
+	uam::PushStateUpdate(nullptr, app);
+	clock.Advance(std::chrono::milliseconds(200));
+	(void)uam::PushStateUpdateIfChanged(nullptr, app);
+	const std::string title = app.folders[2].title;
+	const std::string theme = app.settings.ui_theme;
+	app.folders[2].title = "While away";
+	app.settings.ui_theme = theme == "light" ? "dark" : "light";
+	UAM_ASSERT(app.provider_model_catalog->RememberSuccessfulModels("claude-cli", nlohmann::json::array({{{"id", "fixture/away"}}}), app.folders[2].directory));
+	uam::PushStateUpdate(nullptr, app);
+	app.folders[2].title = title;
+	app.settings.ui_theme = theme;
+	clock.Advance(std::chrono::milliseconds(200));
+	g_observed_state_patch.clear();
+	UAM_ASSERT(uam::PushStateUpdateIfChanged(nullptr, app));
+	const nlohmann::json patch = nlohmann::json::parse(g_observed_state_patch)["data"];
+	UAM_ASSERT_EQ(patch["folders"][2]["title"], title);
+	UAM_ASSERT(patch.contains("settings"));
+	UAM_ASSERT(!patch.contains("shellActions"));
+}
+
 namespace
 {
 	/// <summary>Bytes of prompt text UAM wrapped around the typed prompt: every request string holding it, minus the prompt itself.</summary>
@@ -2520,193 +3159,4 @@ UAM_TEST(PerformanceSuiteUamRequestOverhead)
 			measure("cli", server);
 		}
 	}
-}
-
-// A long transcript that grows at its end keeps what was derived from the messages before it.
-UAM_TEST(RevisionedVectorKnowsWhichLeadingMessagesAreUnchanged)
-{
-	uam::RevisionedVector<Message> messages;
-	for (int index = 0; index < 6; ++index) messages.push_back(Message{MessageRole::User, std::to_string(index)});
-	const auto start = messages.position();
-	UAM_ASSERT_EQ(messages.UnchangedPrefix(start), std::size_t{6});
-	messages.back().content += " token";
-	messages.back().content += " token";
-	UAM_ASSERT_EQ(messages.UnchangedPrefix(start), std::size_t{5});
-	messages.push_back(Message{MessageRole::Assistant, "reply"});
-	const auto grown = messages.position();
-	UAM_ASSERT_EQ(messages.UnchangedPrefix(start), std::size_t{5});
-	messages[2].content = "edited";
-	UAM_ASSERT_EQ(messages.UnchangedPrefix(start), std::size_t{2});
-	UAM_ASSERT_EQ(messages.UnchangedPrefix(grown), std::size_t{2});
-	// More openings than the list remembers one by one: the answer may only become more cautious, and the newest stay exact.
-	const auto edited = messages.position();
-	for (int index = 0; index < 20; ++index) messages.push_back(Message{MessageRole::Assistant, "burst"});
-	const auto burst = messages.position();
-	messages.back().content += "!";
-	UAM_ASSERT(messages.UnchangedPrefix(edited) <= 7);
-	UAM_ASSERT(messages.UnchangedPrefix(start) <= 2);
-	UAM_ASSERT_EQ(messages.UnchangedPrefix(burst), messages.size() - 1);
-
-	// A copy is written on its own, so an earlier state of the original says nothing about it.
-	uam::RevisionedVector<Message> copy = messages;
-	const auto original = messages.position();
-	copy[0].content = "copy";
-	UAM_ASSERT_EQ(copy.UnchangedPrefix(original), std::size_t{0});
-	UAM_ASSERT_EQ(messages.UnchangedPrefix(original), messages.size());
-	uam::RevisionedVector<Message> moved = std::move(messages);
-	UAM_ASSERT_EQ(moved.UnchangedPrefix(original), moved.size());
-	moved.clear();
-	UAM_ASSERT_EQ(moved.UnchangedPrefix(original), std::size_t{0});
-}
-
-namespace
-{
-	/// <summary>A running Gemini turn that is fed the provider's own output lines.</summary>
-	struct LiveTurn
-	{
-		uam::AppState app;
-		uam::AcpSessionState* session = nullptr;
-
-		explicit LiveTurn(const fs::path& root)
-		{
-			app.data_root = root;
-			app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
-			ChatSession chat;
-			chat.id = "live-turn";
-			chat.provider_id = "gemini-cli";
-			chat.messages.push_back(Message{MessageRole::User, "Read the files"});
-			app.chats.push_back(std::move(chat));
-			auto owned = std::make_unique<uam::AcpSessionState>();
-			owned->chat_id = "live-turn";
-			owned->provider_id = "gemini-cli";
-			owned->session_id = "live-session";
-			owned->running = owned->session_ready = owned->processing = true;
-			owned->lifecycle_state = "processing";
-			owned->prompt_request_id = 7;
-			owned->turn_user_message_index = 0;
-			session = owned.get();
-			app.acp_sessions.push_back(std::move(owned));
-		}
-
-		const ChatSession& Chat() const { return app.chats[0]; }
-		const Message& Reply() const { return Chat().messages.back(); }
-
-		void Update(const nlohmann::json& update)
-		{
-			UAM_ASSERT(uam::acp_detail::AppendAcpStdoutChunk(*session, nlohmann::json{{"jsonrpc", "2.0"}, {"method", "session/update"},
-			    {"params", {{"sessionId", "live-session"}, {"update", update}}}}.dump() + "\n"));
-			UAM_ASSERT_EQ(uam::acp_detail::ProcessBufferedAcpStdoutForTests(app, *session, app.chats[0], nullptr, 1), std::size_t{1});
-		}
-		void Text(const std::string& text, bool thought = false)
-		{
-			Update({{"sessionUpdate", thought ? "agent_thought_chunk" : "agent_message_chunk"}, {"content", {{"type", "text"}, {"text", text}}}});
-		}
-		void Tool(const std::string& id, const std::string& status, const std::string& output)
-		{
-			Update({{"sessionUpdate", "tool_call_update"}, {"toolCallId", id}, {"title", "Read file"}, {"kind", "read"}, {"status", status},
-			    {"content", nlohmann::json::array({{{"type", "content"}, {"content", {{"type", "text"}, {"text", output}}}}})}});
-		}
-
-		/// <summary>The reply shows exactly what a comparison with everything the turn holds would give it.</summary>
-		void RequireReplyHoldsTurn() const
-		{
-			UAM_ASSERT(uam::acp_detail::MessageBlocksEqual(Reply().blocks, uam::acp_detail::MessageBlocksFromTurnEvents(*session)));
-			UAM_ASSERT_EQ(Reply().tool_calls.size(), std::as_const(*session).tool_calls.size());
-			for (std::size_t index = 0; index < Reply().tool_calls.size(); ++index)
-				UAM_ASSERT(Reply().tool_calls[index] == uam::acp_detail::PersistedToolCallFromAcpToolCall(std::as_const(*session).tool_calls[index]));
-		}
-	};
-}
-
-// A streamed word is added to the reply; the tool outputs and text the turn already holds are left alone, however much it has read.
-UAM_TEST(StreamedTextLeavesFinishedToolCallsAlone)
-{
-	TempDir temp("uam-streamed-text");
-	LiveTurn turn(temp.root);
-	turn.Tool("call-1", "completed", std::string(20 * 1024, 'a'));
-	turn.Tool("call-2", "completed", std::string(20 * 1024, 'b'));
-	turn.Text("The files say");
-	turn.RequireReplyHoldsTurn();
-
-	const auto tools = std::as_const(*turn.session).tool_calls.position();
-	const auto events = std::as_const(*turn.session).turn_events.position();
-	const auto words = [&turn]
-	{
-		for (const char* word : {" that", " the", " build", " works"}) turn.Text(word);
-	};
-	words();
-	UAM_ASSERT_EQ(turn.Reply().content, std::string("The files say that the build works"));
-	UAM_ASSERT_EQ(turn.Reply().blocks.back().text, turn.Reply().content);
-	turn.RequireReplyHoldsTurn();
-	UAM_ASSERT_EQ(std::as_const(*turn.session).tool_calls.revision(), tools.revision);
-	UAM_ASSERT_EQ(std::as_const(*turn.session).turn_events.UnchangedPrefix(events), std::as_const(*turn.session).turn_events.size() - 1);
-
-	// Looking for a secret someone typed reads the newest text; only finding one writes it.
-	struct Forget { ~Forget() { uam::secrets::ResetForTests(); } } forget;
-	UAM_ASSERT(uam::secrets::Register("hunter2-typed"));
-	words();
-	UAM_ASSERT_EQ(std::as_const(*turn.session).tool_calls.revision(), tools.revision);
-	turn.Text(" hunter2-");
-	turn.Text("typed");
-	UAM_ASSERT(turn.Reply().content.ends_with("[redacted secret]"));
-	turn.RequireReplyHoldsTurn();
-
-	const auto scrubbed = std::as_const(*turn.session).tool_calls.position();
-	// An update of the newest call does not open the finished ones before it, and one that says nothing new opens no message.
-	turn.Tool("call-3", "in_progress", "line 1");
-	turn.Tool("call-3", "in_progress", "line 1\nline 2");
-	UAM_ASSERT_EQ(std::as_const(*turn.session).tool_calls.UnchangedPrefix(scrubbed), std::size_t{1}); // call-2 was settled by the call after it.
-	turn.RequireReplyHoldsTurn();
-	const std::uint64_t messages = turn.Chat().messages.revision();
-	turn.Tool("call-3", "in_progress", "line 1\nline 2");
-	UAM_ASSERT_EQ(turn.Chat().messages.revision(), messages);
-}
-
-// Calls that arrive before the turn has a reply are all placed once it gets one, not only the newest.
-UAM_TEST(ToolCallsBeforeTheReplyAreAllPlacedInIt)
-{
-	TempDir temp("uam-calls-before-reply");
-	for (const bool by_text : {true, false})
-	{
-		LiveTurn turn(temp.root);
-		turn.Tool("call-1", "completed", "first");
-		turn.Tool("call-2", "completed", "second");
-		turn.Tool("call-3", "completed", "third");
-		UAM_ASSERT_EQ(turn.Chat().messages.size(), std::size_t{1});
-		if (by_text) turn.Text("Done.");
-		else UAM_ASSERT(uam::acp_detail::SyncAcpToolCallsToAssistantMessage(turn.app.chats[0], *turn.session, true));
-		turn.RequireReplyHoldsTurn();
-		UAM_ASSERT_EQ(turn.Reply().tool_calls.size(), std::size_t{3});
-	}
-}
-
-// Whatever order text, thoughts and tool calls arrive in, and whoever else writes to the reply in between.
-UAM_TEST(StreamedTurnAndSavedReplyStayTheSame)
-{
-	TempDir temp("uam-streamed-turn");
-	LiveTurn turn(temp.root);
-	turn.Text("Start.");
-	std::uint32_t random = 7;
-	const auto next = [&random](std::uint32_t bound) { random = random * 1103515245u + 12345u; return (random >> 16) % bound; };
-	for (int step = 0; step < 400; ++step)
-	{
-		switch (next(8))
-		{
-			case 0: turn.Tool("call-" + std::to_string(next(12)), next(2) == 0 ? "in_progress" : "completed", "output " + std::to_string(step)); break;
-			case 1: turn.Text(" thought " + std::to_string(step), true); break;
-			case 2:
-				// An event with nothing to show separates text that belongs together.
-				if (next(4) == 0) turn.session->turn_events.push_back({.type = "permission_request"});
-				break;
-			case 3:
-				if (next(4) == 0) turn.app.chats[0].messages.back().tool_calls.clear();
-				else if (next(4) == 0) turn.app.chats[0].messages.back().blocks.clear();
-				turn.Text(" after another writer");
-				break;
-			default: turn.Text(" word " + std::to_string(step));
-		}
-		if (std::as_const(turn).Reply().role != MessageRole::Assistant) continue;
-		turn.RequireReplyHoldsTurn();
-	}
-	UAM_ASSERT_EQ(turn.Chat().messages.size(), std::size_t{2});
 }

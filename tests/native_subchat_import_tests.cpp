@@ -156,7 +156,7 @@ UAM_TEST(NativeSubchatImportFollowsParentLinksNestedChildrenAndIsIdempotent)
 	// Both sub-chats follow the memory level of the chat they came with.
 	fixture.app.settings.memory_level_default = "strict";
 	UAM_ASSERT_EQ(uam::memory_policy::Resolve(fixture.app, *fixture.Chat("ses_grandchild")), std::string("strict"));
-	for (ChatSession& chat : fixture.app.chats)
+	for (ChatSession& chat : fixture.app.chats.EditAll())
 		if (chat.native_session_id == "ses_parent") chat.memory_level = "off";
 	UAM_ASSERT_EQ(uam::memory_policy::Resolve(fixture.app, *fixture.Chat("ses_child")), std::string("off"));
 	UAM_ASSERT_EQ(uam::memory_policy::Resolve(fixture.app, *fixture.Chat("ses_grandchild")), std::string("off"));

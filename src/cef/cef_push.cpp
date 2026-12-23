@@ -3,9 +3,9 @@
 #include "cef/state_serializer.h"
 
 #include "app/chat_domain_service.h"
+#include "common/runtime/acp/acp_session_runtime.h"
 
 #include "common/config/custom_icon.h"
-#include "common/config/settings_frontend_json.h"
 #include "include/cef_browser.h"
 #include "include/cef_frame.h"
 #include "include/wrapper/cef_helpers.h"
@@ -61,7 +61,25 @@ namespace
 	// Pending requests and CLI launch identities seen by the last poll rebuild; a change bypasses the window.
 	std::string g_last_runtime_urgent_signature;
 	std::size_t g_runtime_state_rebuild_count = 0;
-	std::unordered_map<std::string, nlohmann::json> g_last_pushed_chat_summaries_by_chat_id;
+	// What the page last received about the chats, by place in the chat list the digests came from (ChatDigestScan::layout).
+	struct PushedChats
+	{
+		std::uint64_t layout = 0;
+		// Digest of each chat's compact summary as pushed; zero for a chat the page does not have. A push builds JSON only where it differs.
+		std::vector<std::uint64_t> digests;
+		std::vector<std::string> ids;
+		// Every chat id in list order, as last sent.
+		std::vector<std::string> order;
+	};
+	PushedChats g_pushed_chats;
+	// The terminal launch each listed chat last showed; a new launch is published before its output, outside the throttle.
+	struct CliLaunchIdentity
+	{
+		std::string terminal_id;
+		double startup_time_s = 0.0;
+		bool operator==(const CliLaunchIdentity&) const = default;
+	};
+	std::unordered_map<std::string, CliLaunchIdentity> g_pushed_cli_launches_by_chat_id;
 	nlohmann::json g_last_pushed_folders_fingerprint;
 	nlohmann::json g_last_pushed_resource_collections_fingerprint;
 	nlohmann::json g_last_pushed_providers_fingerprint;
@@ -79,7 +97,6 @@ namespace
 	nlohmann::json g_last_pushed_pending_deletion;
 	std::string g_last_pushed_status_line;
 	std::string g_last_pushed_selected_chat_id;
-	nlohmann::json g_last_pushed_chat_order_fingerprint;
 	// Model catalogue ids the page holds from patches; patches send only catalogues missing here.
 	std::unordered_set<std::string> g_sent_model_catalog_ids;
 	// After the set is cleared, the next patch with chats tells the page to clear its table too, so both stay equal.
@@ -89,38 +106,46 @@ namespace
 	struct RetainedChatFields
 	{
 		std::uint64_t revision = 0;
-		nlohmann::json fields = nlohmann::json::object();
+		// One digest per array entry, or the value's own: a copy of each field here held every live tool output twice.
+		std::unordered_map<std::string, std::vector<std::uint64_t>> fields;
 	};
 	std::unordered_map<std::string, RetainedChatFields> g_retained_chat_fields_by_chat_id;
 	// Process-wide and never reused, so a page copy from before a reset can never match a later revision.
 	std::uint64_t g_last_retained_chat_fields_revision = 0;
 	// Live-session fields that grow with a turn or a session (tool calls carry up to 64 KB of content each) or are
 	// long lists that rarely change. Every other acpSession field is small and always sent.
-	constexpr const char* kRetainedAcpSessionFields[] = {"toolCalls", "turnEvents", "availableCommands", "availableModes",
-	    "diagnostics", "planEntries", "nativeModelOptions", "providerUsage", "recentStderr"};
+	// The lists among them come as LiveChatSummary::fields; these are single values.
+	constexpr const char* kRetainedAcpSessionValues[] = {"nativeModelOptions", "providerUsage", "recentStderr"};
 	// The first desktop full reply supplies the initial state; a prior poll must not duplicate that catalogue.
 	// Preparation is not a browser acknowledgement. Reloads and IPC recovery keep using full state pulls.
 	bool g_initial_desktop_snapshot_prepared = false;
 	std::optional<std::chrono::steady_clock::time_point> g_initial_desktop_snapshot_hold_started_at;
 	// ponytail: a cap instead of tracking which ids the page still references; a reset only resends catalogues.
 	constexpr std::size_t kMaxSentModelCatalogIds = 256;
-	// Digest of each chat's compact summary at its last push; a poll tick builds JSON only for chats whose digest moved.
-	std::unordered_map<std::string, std::uint64_t> g_last_pushed_chat_digests_by_chat_id;
 	// Pushes reuse values by revision stamp (see StateSerializer::StampedCacheMode). A push that starts at least
 	// this long after the last verifying one recomputes them instead, so a write that bypassed a stamp reaches the
 	// frontend with a [desync] log line instead of never: the poll loop wakes when the interval ends, and the
 	// reconciling push can then wait out one 100 ms rebuild window, so about 3.1 s after the push that missed it.
 	constexpr std::chrono::seconds kStateReconciliationInterval{3};
+	// One verifying push recomputes only a slice of a large install; until everything was compared the next slice follows after this pause.
+	constexpr std::chrono::milliseconds kStateReconciliationPause{100};
 	std::chrono::steady_clock::time_point g_last_state_reconciliation_at{};
+	// The last verifying push left something to compare; it ran at g_last_state_reconciliation_at.
+	bool g_state_reconciliation_unfinished = false;
 	// A push since then trusted a stamp; the poll loop runs one more push when the interval ends even if nothing reports a change.
 	bool g_state_reconciliation_pending = false;
 	// Tests: after every push, recompute everything the stamps vouch for and count differences.
 	bool g_verify_state_caches_after_every_push = false;
 
+	std::chrono::milliseconds ReconciliationInterval()
+	{
+		return g_state_reconciliation_unfinished ? kStateReconciliationPause : std::chrono::milliseconds(kStateReconciliationInterval);
+	}
+
 	/// <summary>A clock that moved backwards (stepped test clocks) counts as elapsed, so verification is never postponed by it.</summary>
 	bool ReconciliationIntervalElapsed(std::chrono::steady_clock::time_point now)
 	{
-		return now < g_last_state_reconciliation_at || now - g_last_state_reconciliation_at >= kStateReconciliationInterval;
+		return now < g_last_state_reconciliation_at || now - g_last_state_reconciliation_at >= ReconciliationInterval();
 	}
 
 	/// <summary>Shows in the log whether non-const reads are defeating the transcript stamps, at most once a minute.</summary>
@@ -155,16 +180,25 @@ namespace
 			if (m_verify)
 			{
 				g_last_state_reconciliation_at = m_now;
-				g_state_reconciliation_pending = false;
+				g_state_reconciliation_unfinished = m_unfinished;
+				g_state_reconciliation_pending = m_unfinished;
 				uam::StateSerializer::FlushCacheDivergenceReport();
 			}
 			else if (uam::StateSerializer::TrustedCacheReadCount() != m_trusted_before) g_state_reconciliation_pending = true;
 			ReportRestampedTranscripts();
 		}
+		/// <summary>The chats as this push sees them. Call it once: a verifying push compares its slice here.</summary>
+		uam::StateSerializer::ChatDigestScan ScanChats(const uam::AppState& app)
+		{
+			uam::StateSerializer::ChatDigestScan scan = uam::StateSerializer::ScanChatDigests(app, m_now);
+			m_unfinished = !scan.verified;
+			return scan;
+		}
 
 	  private:
 		std::chrono::steady_clock::time_point m_now;
 		bool m_verify;
+		bool m_unfinished = false;
 		uam::StateSerializer::ScopedStampedCacheMode m_mode;
 		std::size_t m_trusted_before;
 	};
@@ -173,10 +207,11 @@ namespace
 	{
 		if (!g_verify_state_caches_after_every_push) return;
 		const uam::StateSerializer::ScopedStampedCacheMode verification(uam::StateSerializer::StampedCacheMode::Verify);
+		const uam::StateSerializer::ScopedCompleteVerification complete;
 		const uam::StateSerializer::StablePass stable_pass;
 		uam::StateSerializer::CaptureCatalogInputs(app);
 		(void)uam::StateSerializer::SerializeFingerprint(app, true, false);
-		(void)uam::StateSerializer::SerializeChatFingerprintDigests(app);
+		(void)uam::StateSerializer::ScanChatDigests(app, g_state_push_clock());
 	}
 
 	// Tests observe every built statePatch message; nullptr in production.
@@ -221,27 +256,19 @@ namespace
 		return message;
 	}
 
-	nlohmann::json SerializeSettingsForPatch(const uam::AppState& app)
-	{
-		nlohmann::json settings = uam::settings_frontend_json::SerializeLiveSettingsFields(app.settings, app.memory_last_status);
-		settings["computerUseRevocationPending"] = !app.computer_use_revocation_pending_chat_ids.empty();
-		return settings;
-	}
+	void ResetPushedChats(const uam::AppState& app, const nlohmann::json& chats, const uam::StateSerializer::ChatDigestScan& scan);
 
-	void StripVolatileAcpWaitTelemetry(nlohmann::json& state);
-	nlohmann::json ChatOrderForPatch(const uam::AppState& app);
-
-	void ResetPatchBaselines(const uam::AppState& app, nlohmann::json fingerprint_state)
+	/// <summary>Takes a full state the page receives as what later patches are compared with. scan: the chats that state was built from.</summary>
+	void ResetPatchBaselines(const uam::AppState& app, nlohmann::json fingerprint_state, const uam::StateSerializer::ChatDigestScan& scan)
 	{
-		StripVolatileAcpWaitTelemetry(fingerprint_state);
 		g_last_pushed_folders_fingerprint = std::move(fingerprint_state.at("folders"));
 		g_last_pushed_resource_collections_fingerprint = std::move(fingerprint_state.at("resourceCollections"));
 		g_last_pushed_providers_fingerprint = std::move(fingerprint_state.at("providers"));
 		g_last_pushed_provider_model_catalogs_fingerprint = std::move(fingerprint_state.at("providerModelCatalogs"));
-		// The serializer may omit the slice only relative to a baseline it saw compared; this one came from elsewhere.
-		uam::StateSerializer::ForgetCatalogMemo();
+		// The serializer may omit a slice only relative to a baseline it saw compared; these came from elsewhere.
+		uam::StateSerializer::ForgetComparedSlices();
 		g_last_pushed_startup_native_imports_fingerprint = std::move(fingerprint_state.at("startupNativeImports"));
-		g_last_pushed_settings_fingerprint = SerializeSettingsForPatch(app);
+		g_last_pushed_settings_fingerprint = uam::StateSerializer::SerializeSettingsForPatch(app);
 		g_last_pushed_memory_fingerprint = std::move(fingerprint_state.at("memoryActivity"));
 		g_last_pushed_cli_version_manager_fingerprint = std::move(fingerprint_state.at("cliVersionManager"));
 		g_last_pushed_shell_actions_fingerprint = std::move(fingerprint_state.at("shellActions"));
@@ -253,8 +280,6 @@ namespace
 		g_last_pushed_pending_deletion = std::move(fingerprint_state.at("pendingDeletion"));
 		g_last_pushed_status_line = fingerprint_state.value("statusLine", std::string{});
 		g_last_pushed_selected_chat_id = ChatDomainService().SelectedChatId(app);
-		g_last_pushed_chat_order_fingerprint = ChatOrderForPatch(app);
-		g_last_pushed_chat_summaries_by_chat_id.clear();
 		g_last_summary_push_time_by_chat_id.clear();
 		g_sent_model_catalog_ids.clear();
 		g_model_catalogs_reset_pending = false;
@@ -266,32 +291,7 @@ namespace
 		g_last_runtime_urgent_signature.clear();
 		g_state_push_deferred = false;
 
-		// This snapshot is owned here and discarded after baseline extraction; transfer its summaries.
-		nlohmann::json& chats = fingerprint_state.at("chats");
-
-		for (nlohmann::json& chat : chats)
-		{
-			if (!chat.is_object())
-			{
-				continue;
-			}
-
-			const std::string chat_id = uam::nlohmann_json::TrimmedStringValue(chat, {"id"});
-			if (chat_id.empty())
-			{
-				continue;
-			}
-
-			g_last_pushed_chat_summaries_by_chat_id[chat_id] = std::move(chat);
-		}
-
-		// The pushed state covers every compact summary field, so its digests are the next tick's baseline.
-		g_last_pushed_chat_digests_by_chat_id.clear();
-		for (const uam::StateSerializer::ChatSummaryDigest& entry : uam::StateSerializer::SerializeChatFingerprintDigests(app))
-		{
-			const std::string chat_id = uam::strings::Trim(entry.chat->id);
-			if (!chat_id.empty()) g_last_pushed_chat_digests_by_chat_id[chat_id] = entry.digest;
-		}
+		ResetPushedChats(app, fingerprint_state.at("chats"), scan);
 	}
 
 	nlohmann::json BuildFullStateUpdateMessage(const uam::AppState& app)
@@ -336,13 +336,6 @@ namespace
 		last_value = value;
 	}
 
-	struct ChatPatchDiff
-	{
-		nlohmann::json changed_chats = nlohmann::json::array();
-		std::vector<std::uint64_t> changed_digests;
-		nlohmann::json removed_chat_ids = nlohmann::json::array();
-	};
-
 	bool ChatSummaryHasPendingInteraction(const nlohmann::json& chat)
 	{
 		const auto acp_it = chat.find("acpSession");
@@ -359,124 +352,149 @@ namespace
 		return user_input_it != acp_it->end() && !user_input_it->is_null();
 	}
 
-	nlohmann::json ChatOrderForPatch(const uam::AppState& app)
+	/// <summary>The terminal launch a chat summary shows, or nothing without a terminal.</summary>
+	std::optional<CliLaunchIdentity> CliLaunchIdentityOf(const nlohmann::json& chat)
 	{
-		nlohmann::json chat_order = nlohmann::json::array();
-		for (const ChatSession& chat : app.chats)
-		{
-			chat_order.push_back(chat.id);
-		}
-		return chat_order;
+		const nlohmann::json::const_iterator terminal = chat.find("cliTerminal");
+		if (terminal == chat.end() || !terminal->is_object() || !terminal->contains("terminalId")) return std::nullopt;
+		return CliLaunchIdentity{terminal->value("terminalId", std::string{}), terminal->value("startupTime", 0.0)};
+	}
+
+	void RememberCliLaunch(const std::string& chat_id, const nlohmann::json& chat)
+	{
+		if (std::optional<CliLaunchIdentity> launch = CliLaunchIdentityOf(chat)) g_pushed_cli_launches_by_chat_id[chat_id] = std::move(*launch);
+		else g_pushed_cli_launches_by_chat_id.erase(chat_id);
 	}
 
 	/// <summary>Publish launch ownership before output, independently of transcript throttling.</summary>
-	bool CliLaunchIdentityChanged(const nlohmann::json& previous, const nlohmann::json& current)
+	bool CliLaunchIdentityChanged(const std::string& chat_id, const nlohmann::json& chat)
 	{
-		const nlohmann::json::const_iterator before = previous.find("cliTerminal");
-		const nlohmann::json::const_iterator after = current.find("cliTerminal");
-		if (before == previous.end() || after == current.end())
-			return before != previous.end() || after != current.end();
-		if (!before->is_object() || !after->is_object()) return *before != *after;
-		return before->value("terminalId", nlohmann::json()) != after->value("terminalId", nlohmann::json()) ||
-		    before->value("startupTime", nlohmann::json()) != after->value("startupTime", nlohmann::json());
+		const auto before = g_pushed_cli_launches_by_chat_id.find(chat_id);
+		const std::optional<CliLaunchIdentity> after = CliLaunchIdentityOf(chat);
+		return before == g_pushed_cli_launches_by_chat_id.end() ? after.has_value() : !after || *after != before->second;
 	}
 
-	ChatPatchDiff BuildChatPatchDiff(const uam::AppState& app)
+	std::vector<std::string> ChatOrder(const uam::AppState& app)
 	{
-		ChatPatchDiff diff;
-		g_state_push_deferred = false;
-		std::unordered_set<std::string> current_chat_ids;
+		std::vector<std::string> order;
+		order.reserve(app.chats.size());
+		for (const ChatSession& chat : app.chats) order.push_back(chat.id);
+		return order;
+	}
 
-		// Digests come from the same field code as the summary JSON, so only chats whose digest moved are built.
-		std::vector<uam::StateSerializer::ChatSummaryDigest> changed;
-		std::vector<const ChatSession*> unbuilt;
-		for (uam::StateSerializer::ChatSummaryDigest& entry : uam::StateSerializer::SerializeChatFingerprintDigests(app))
+	/// <summary>The listed chats' ids by place; empty where the interface lists no chat.</summary>
+	std::vector<std::string> ListedChatIds(const uam::AppState& app, const std::vector<std::uint64_t>& digests)
+	{
+		std::vector<std::string> ids(digests.size());
+		for (std::size_t place = 0; place < digests.size(); ++place)
+			if (digests[place] != 0) ids[place] = uam::strings::Trim(app.chats[place].id);
+		return ids;
+	}
+
+	void ResetPushedChats(const uam::AppState& app, const nlohmann::json& chats, const uam::StateSerializer::ChatDigestScan& scan)
+	{
+		// The pushed state covers every compact summary field, so its digests are the next push's baseline.
+		g_pushed_chats = {scan.layout, *scan.digests, ListedChatIds(app, *scan.digests), ChatOrder(app)};
+		g_pushed_cli_launches_by_chat_id.clear();
+		for (const nlohmann::json& chat : chats)
 		{
-			const std::string chat_id = uam::strings::Trim(entry.chat->id);
-			if (chat_id.empty()) continue;
-			current_chat_ids.insert(chat_id);
-			const auto previous_digest = g_last_pushed_chat_digests_by_chat_id.find(chat_id);
-			if (previous_digest != g_last_pushed_chat_digests_by_chat_id.end() && previous_digest->second == entry.digest) continue;
-			if (entry.summary.is_null()) unbuilt.push_back(entry.chat);
-			changed.push_back(std::move(entry));
+			if (!chat.is_object()) continue;
+			if (const std::string chat_id = uam::nlohmann_json::TrimmedStringValue(chat, {"id"}); !chat_id.empty()) RememberCliLaunch(chat_id, chat);
 		}
-		std::vector<nlohmann::json> built = uam::StateSerializer::SerializeChatFingerprints(app, unbuilt);
-		nlohmann::json changed_state = {{"chats", nlohmann::json::array()}};
-		for (std::size_t index = 0, next_built = 0; index < changed.size(); ++index)
-			changed_state["chats"].push_back(changed[index].summary.is_null() ? std::move(built[next_built++]) : std::move(changed[index].summary));
-		StripVolatileAcpWaitTelemetry(changed_state);
-		std::size_t changed_index = 0;
-		for (nlohmann::json& chat : changed_state.at("chats"))
+	}
+
+	void ForgetPushedChat(const std::string& chat_id)
+	{
+		g_pushed_cli_launches_by_chat_id.erase(chat_id);
+		g_last_summary_push_time_by_chat_id.erase(chat_id);
+		g_retained_chat_fields_by_chat_id.erase(chat_id);
+	}
+
+	/// <summary>Moves what was pushed to the chats' present places after the list changed; adds the ids the page must drop and the new order.</summary>
+	void AlignPushedChats(const uam::AppState& app, const uam::StateSerializer::ChatDigestScan& scan, nlohmann::json& data)
+	{
+		if (g_pushed_chats.layout == scan.layout) return;
+		std::unordered_map<std::string_view, std::uint64_t> pushed;
+		pushed.reserve(g_pushed_chats.ids.size());
+		for (std::size_t place = 0; place < g_pushed_chats.ids.size(); ++place)
+			if (!g_pushed_chats.ids[place].empty() && g_pushed_chats.digests[place] != 0) pushed.emplace(g_pushed_chats.ids[place], g_pushed_chats.digests[place]);
+		std::vector<std::string> ids = ListedChatIds(app, *scan.digests);
+		std::vector<std::uint64_t> digests(ids.size(), 0);
+		for (std::size_t place = 0; place < ids.size(); ++place)
+			if (const auto known = pushed.find(ids[place]); known != pushed.end()) digests[place] = known->second;
+		const std::unordered_set<std::string_view> listed(ids.begin(), ids.end());
+		nlohmann::json removed = nlohmann::json::array();
+		for (const auto& [chat_id, digest] : pushed)
 		{
-			const std::uint64_t digest = changed[changed_index++].digest;
-			const std::string chat_id = uam::nlohmann_json::TrimmedStringValue(chat, {"id"});
-			const auto previous_chat_it = g_last_pushed_chat_summaries_by_chat_id.find(chat_id);
-			if (previous_chat_it != g_last_pushed_chat_summaries_by_chat_id.end() && previous_chat_it->second == chat)
+			if (listed.contains(chat_id)) continue;
+			removed.push_back(std::string(chat_id));
+			ForgetPushedChat(std::string(chat_id));
+		}
+		if (!removed.empty()) data["removedChatIds"] = std::move(removed);
+		std::vector<std::string> order = ChatOrder(app);
+		if (order != g_pushed_chats.order) data["chatOrder"] = order;
+		g_pushed_chats = {scan.layout, std::move(digests), std::move(ids), std::move(order)};
+	}
+
+	void ReuseRetainedChatFields(nlohmann::json& chat, const uam::AcpSessionState* session, const std::vector<uam::StateSerializer::LiveChatSummary::Field>& lists);
+
+	/// <summary>
+	/// The summaries of the chats that changed since they were pushed, ready for the page. A chat inside its 100 ms window
+	/// is left for a later push. catalogs receives every model catalogue stopped chats name; live_catalogs the chats whose
+	/// session names its own, which is built only if the page lacks it.
+	/// </summary>
+	nlohmann::json BuildChangedChats(const uam::AppState& app, uam::StateSerializer::ChatDigestScan& scan, nlohmann::json& catalogs, std::unordered_map<std::string, const ChatSession*>& live_catalogs)
+	{
+		nlohmann::json changed = nlohmann::json::array();
+		g_state_push_deferred = false;
+		const auto now = g_state_push_clock();
+		for (std::size_t place = 0; place < scan.digests->size(); ++place)
+		{
+			const std::uint64_t digest = (*scan.digests)[place];
+			if (digest == g_pushed_chats.digests[place] || g_pushed_chats.ids[place].empty()) continue;
+			const std::string& chat_id = g_pushed_chats.ids[place];
+			const ChatSession& source = app.chats[place];
+			nlohmann::json chat_catalogs = nlohmann::json::object();
+			nlohmann::json chat;
+			std::vector<uam::StateSerializer::LiveChatSummary::Field> lists;
+			const auto live = scan.live_summaries.find(place);
+			if (live != scan.live_summaries.end())
 			{
-				// Same JSON under a new digest (for example 1 and 1.0): nothing to publish, so only the digest moves.
-				g_last_pushed_chat_digests_by_chat_id[chat_id] = digest;
+				chat = std::move(live->second.summary);
+				lists = std::move(live->second.fields);
+			}
+			else
+			{
+				chat = uam::StateSerializer::SerializeChatSummary(app, source, &chat_catalogs);
+				// The scan already counted the chat's sub-agents.
+				chat["managedSubagentCount"] = scan.ManagedSubagentCount(source.id);
+			}
+			const auto last_summary_push_it = g_last_summary_push_time_by_chat_id.find(chat_id);
+			const bool launch_changed = g_pushed_chats.digests[place] == 0 || CliLaunchIdentityChanged(chat_id, chat);
+			const bool summary_throttled = !launch_changed &&
+			                               !ChatSummaryHasPendingInteraction(chat) &&
+			                               last_summary_push_it != g_last_summary_push_time_by_chat_id.end() &&
+			                               now - last_summary_push_it->second < kChatSummaryMinPushInterval;
+			if (summary_throttled)
+			{
+				// The pushed digest stays, so the deferred change is retried on a later tick instead of silently dropped.
+				const auto due = last_summary_push_it->second + kChatSummaryMinPushInterval;
+				if (!g_state_push_deferred || due < g_deferred_state_push_due_at) g_deferred_state_push_due_at = due;
+				g_state_push_deferred = true;
 				continue;
 			}
-			{
-				const auto now = g_state_push_clock();
-				const auto last_summary_push_it = g_last_summary_push_time_by_chat_id.find(chat_id);
-				const bool launch_changed = previous_chat_it == g_last_pushed_chat_summaries_by_chat_id.end() ||
-				    CliLaunchIdentityChanged(previous_chat_it->second, chat);
-				const bool summary_throttled = !launch_changed &&
-				                               !ChatSummaryHasPendingInteraction(chat) &&
-				                               last_summary_push_it != g_last_summary_push_time_by_chat_id.end() &&
-				                               now - last_summary_push_it->second < kChatSummaryMinPushInterval;
-				if (summary_throttled)
-				{
-					// Keep the previous summary baseline so the deferred change is
-					// retried on a later tick instead of silently dropped.
-					const auto due = last_summary_push_it->second + kChatSummaryMinPushInterval;
-					if (!g_state_push_deferred || due < g_deferred_state_push_due_at) g_deferred_state_push_due_at = due;
-					g_state_push_deferred = true;
-				}
-				else
-				{
-					diff.changed_chats.push_back(std::move(chat));
-					diff.changed_digests.push_back(digest);
-					g_last_summary_push_time_by_chat_id[chat_id] = now;
-				}
-			}
+			g_last_summary_push_time_by_chat_id[chat_id] = now;
+			g_pushed_chats.digests[place] = digest;
+			RememberCliLaunch(chat_id, chat);
+			catalogs.update(chat_catalogs);
+			if (live != scan.live_summaries.end()) live_catalogs.emplace(chat["acpSession"].value("modelCatalogId", ""), &source);
+			// The frontend replaces the whole chat, so a patched PNG icon needs its data URL as in stateUpdate.
+			uam::icons::AddFrontendAsset(chat, app.data_root, source.custom_icon);
+			// ...unless the page already holds it, or the chat's other large fields, from an earlier patch.
+			ReuseRetainedChatFields(chat, live != scan.live_summaries.end() ? FindAcpSessionForChat(app, chat_id) : nullptr, lists);
+			changed.push_back(std::move(chat));
 		}
-
-		for (const auto& entry : g_last_pushed_chat_summaries_by_chat_id)
-		{
-			if (!current_chat_ids.contains(entry.first))
-			{
-				diff.removed_chat_ids.push_back(entry.first);
-			}
-		}
-
-		return diff;
-	}
-
-	void ApplyChatPatchDiff(nlohmann::json& data, ChatPatchDiff diff)
-	{
-		if (!diff.changed_chats.empty())
-		{
-			for (std::size_t index = 0; index < diff.changed_chats.size(); ++index)
-			{
-				const nlohmann::json& chat = diff.changed_chats[index];
-				const std::string chat_id = uam::nlohmann_json::TrimmedStringValue(chat, {"id"});
-				g_last_pushed_chat_summaries_by_chat_id[chat_id] = chat;
-				g_last_pushed_chat_digests_by_chat_id[chat_id] = diff.changed_digests[index];
-			}
-			data["chats"] = std::move(diff.changed_chats);
-		}
-		if (!diff.removed_chat_ids.empty())
-		{
-			for (const nlohmann::json& chat_id : diff.removed_chat_ids)
-			{
-				g_last_pushed_chat_summaries_by_chat_id.erase(chat_id.get<std::string>());
-				g_last_pushed_chat_digests_by_chat_id.erase(chat_id.get<std::string>());
-				g_retained_chat_fields_by_chat_id.erase(chat_id.get<std::string>());
-			}
-			data["removedChatIds"] = std::move(diff.removed_chat_ids);
-		}
+		return changed;
 	}
 
 	bool IsEmptyRetainedField(const nlohmann::json& value)
@@ -486,52 +504,58 @@ namespace
 
 	/// <summary>
 	/// Leaves out of a patched chat the large fields the page already holds for it (#947): a PNG customIcon with its
-	/// data URL, and the live-session fields in kRetainedAcpSessionFields (named "acpSession.toolCalls" and so on).
+	/// data URL, the live session's lists and kRetainedAcpSessionValues (named "acpSession.toolCalls" and so on).
 	/// "reusedFields" maps a field to true (unchanged, omitted) or, for an array, to the count of leading entries the
 	/// page keeps from its copy, the patch carrying only the entries after them; "reusedFieldsFrom" names the
 	/// revision of that copy. While any such field is non-empty, "retainedFieldsRevision" asks the page to keep this
 	/// patch's values. A page without that revision leaves the chat out, applies the rest and pulls full state, which clears this record.
 	/// </summary>
-	void ReuseRetainedChatFields(nlohmann::json& chat)
+	void ReuseRetainedChatFields(nlohmann::json& chat, const uam::AcpSessionState* session, const std::vector<uam::StateSerializer::LiveChatSummary::Field>& lists)
 	{
 		const std::string chat_id = uam::nlohmann_json::TrimmedStringValue(chat, {"id"});
 		if (chat_id.empty()) return;
 		const auto known = g_retained_chat_fields_by_chat_id.find(chat_id);
-		nlohmann::json current = nlohmann::json::object();
+		std::unordered_map<std::string, std::vector<std::uint64_t>> current;
 		nlohmann::json reused = nlohmann::json::object();
-		const auto reuse = [&](nlohmann::json& owner, const char* field_name, const std::string& name)
+		// How many leading entries the page keeps; notes in the patch what it takes from its copy.
+		const auto kept_entries = [&](const std::string& name, const std::vector<std::uint64_t>& entries) -> std::size_t
+		{
+			if (known == g_retained_chat_fields_by_chat_id.end()) return 0;
+			const auto previous = known->second.fields.find(name);
+			if (previous == known->second.fields.end()) return 0;
+			const std::size_t kept = static_cast<std::size_t>(std::ranges::mismatch(entries, previous->second).in1 - entries.begin());
+			if (kept == entries.size() && kept == previous->second.size()) reused[name] = true;
+			// A streamed turn appends: earlier turn events and finished tool calls stay with the page.
+			else if (kept > 0) reused[name] = kept;
+			return kept;
+		};
+		const auto reuse_value = [&](nlohmann::json& owner, const char* field_name, const std::string& name)
 		{
 			const nlohmann::json::iterator field = owner.find(field_name);
 			if (field == owner.end() || IsEmptyRetainedField(*field)) return;
-			nlohmann::json value = std::move(*field);
-			const nlohmann::json* previous = nullptr;
-			if (known != g_retained_chat_fields_by_chat_id.end())
-				if (const nlohmann::json::const_iterator found = known->second.fields.find(name); found != known->second.fields.end()) previous = &*found;
-			std::size_t kept = 0;
-			const bool arrays = previous != nullptr && previous->is_array() && value.is_array();
-			if (arrays)
-				while (kept < value.size() && kept < previous->size() && (*previous)[kept] == value[kept]) ++kept;
-			// The prefix scan already compared every entry of two arrays; only other values need a full comparison.
-			if (arrays ? kept == value.size() && kept == previous->size() : previous != nullptr && *previous == value)
-			{
-				owner.erase(field);
-				reused[name] = true;
-			}
-			else if (kept > 0)
-			{
-				// A streamed turn appends: earlier turn events and finished tool calls stay with the page.
-				*field = nlohmann::json(value.begin() + static_cast<std::ptrdiff_t>(kept), value.end());
-				reused[name] = kept;
-			}
-			else
-				*field = value;
-			current[name] = std::move(value);
+			std::vector<std::uint64_t> digest{uam::StateSerializer::ValueDigest(*field)};
+			if (kept_entries(name, digest) != 0) owner.erase(field);
+			current[name] = std::move(digest);
 		};
 		// Other icons are a few bytes; a PNG icon carries its whole file as a data URL.
 		if (const nlohmann::json::const_iterator icon = chat.find("customIcon"); icon != chat.end() && icon->is_object() && icon->contains("dataUrl"))
-			reuse(chat, "customIcon", "customIcon");
-		if (const nlohmann::json::iterator acp = chat.find("acpSession"); acp != chat.end() && acp->is_object())
-			for (const char* field_name : kRetainedAcpSessionFields) reuse(*acp, field_name, std::string("acpSession.") + field_name);
+			reuse_value(chat, "customIcon", "customIcon");
+		if (const nlohmann::json::iterator acp = chat.find("acpSession"); session != nullptr && acp != chat.end() && acp->is_object())
+		{
+			for (const uam::StateSerializer::LiveChatSummary::Field& list : lists)
+			{
+				const std::string name = std::string("acpSession.") + list.name;
+				if (list.entries.empty())
+				{
+					(*acp)[list.name] = nlohmann::json::array();
+					continue;
+				}
+				const std::size_t kept = kept_entries(name, list.entries);
+				if (!reused.contains(name) || reused[name] != true) (*acp)[list.name] = uam::StateSerializer::LiveSessionFieldEntries(*session, list.name, kept);
+				current[name] = list.entries;
+			}
+			for (const char* field_name : kRetainedAcpSessionValues) reuse_value(*acp, field_name, std::string("acpSession.") + field_name);
+		}
 		if (!reused.empty())
 		{
 			chat["reusedFields"] = std::move(reused);
@@ -547,7 +571,7 @@ namespace
 		g_retained_chat_fields_by_chat_id[chat_id] = RetainedChatFields{revision, std::move(current)};
 	}
 
-	std::string BuildStatePatchMessage(const uam::AppState& app, const nlohmann::json& fingerprint_state, bool* has_payload = nullptr)
+	std::string BuildStatePatchMessage(const uam::AppState& app, const nlohmann::json& fingerprint_state, uam::StateSerializer::ChatDigestScan scan, bool* has_payload = nullptr)
 	{
 		const auto started = std::chrono::steady_clock::now();
 		const std::string selected_chat_id = ChatDomainService().SelectedChatId(app);
@@ -555,31 +579,25 @@ namespace
 
 		data["stateRevision"] = app.state_revision + 1;
 
-		AddChangedJsonField(data, "folders", fingerprint_state.at("folders"), g_last_pushed_folders_fingerprint);
-
-		AddChangedJsonField(data, "resourceCollections", fingerprint_state.at("resourceCollections"), g_last_pushed_resource_collections_fingerprint);
-
-		AddChangedJsonField(data, "providers", fingerprint_state.at("providers"), g_last_pushed_providers_fingerprint);
-
-		// Absent when the serializer vouches that the catalogue inputs are unchanged since the slice was last compared here.
-		if (const nlohmann::json::const_iterator catalogs = fingerprint_state.find("providerModelCatalogs"); catalogs != fingerprint_state.end())
-			AddChangedJsonField(data, "providerModelCatalogs", *catalogs, g_last_pushed_provider_model_catalogs_fingerprint);
-		AddChangedJsonField(data, "startupNativeImports", fingerprint_state.at("startupNativeImports"), g_last_pushed_startup_native_imports_fingerprint);
-
-		const nlohmann::json settings = SerializeSettingsForPatch(app);
-		AddChangedJsonField(data, "settings", settings, g_last_pushed_settings_fingerprint);
-
-		AddChangedJsonField(data, "memoryActivity", fingerprint_state.at("memoryActivity"), g_last_pushed_memory_fingerprint);
-
-		AddChangedJsonField(data, "cliVersionManager", fingerprint_state.at("cliVersionManager"), g_last_pushed_cli_version_manager_fingerprint);
-
-		AddChangedJsonField(data, "shellActions", fingerprint_state.at("shellActions"), g_last_pushed_shell_actions_fingerprint);
-		AddChangedJsonField(data, "computePoolUsage", fingerprint_state.at("computePoolUsage"), g_last_pushed_compute_pool_usage_fingerprint);
-		AddChangedJsonField(data, "executionHostLoad", fingerprint_state.at("executionHostLoad"), g_last_pushed_execution_host_load_fingerprint);
-		AddChangedJsonField(data, "prWatches", fingerprint_state.at("prWatches"), g_last_pushed_pr_watches_fingerprint);
-		AddChangedJsonField(data, "timers", fingerprint_state.at("timers"), g_last_pushed_timers_fingerprint);
-
-		AddChangedJsonField(data, "pendingDeletion", fingerprint_state.at("pendingDeletion"), g_last_pushed_pending_deletion);
+		// A slice is absent when the serializer vouches that it equals the one last compared here.
+		const auto compare_slice = [&](const char* name, nlohmann::json& baseline)
+		{
+			if (const nlohmann::json::const_iterator slice = fingerprint_state.find(name); slice != fingerprint_state.end()) AddChangedJsonField(data, name, *slice, baseline);
+		};
+		compare_slice("folders", g_last_pushed_folders_fingerprint);
+		compare_slice("resourceCollections", g_last_pushed_resource_collections_fingerprint);
+		compare_slice("providers", g_last_pushed_providers_fingerprint);
+		compare_slice("providerModelCatalogs", g_last_pushed_provider_model_catalogs_fingerprint);
+		compare_slice("startupNativeImports", g_last_pushed_startup_native_imports_fingerprint);
+		compare_slice("settings", g_last_pushed_settings_fingerprint);
+		compare_slice("memoryActivity", g_last_pushed_memory_fingerprint);
+		compare_slice("cliVersionManager", g_last_pushed_cli_version_manager_fingerprint);
+		compare_slice("shellActions", g_last_pushed_shell_actions_fingerprint);
+		compare_slice("computePoolUsage", g_last_pushed_compute_pool_usage_fingerprint);
+		compare_slice("executionHostLoad", g_last_pushed_execution_host_load_fingerprint);
+		compare_slice("prWatches", g_last_pushed_pr_watches_fingerprint);
+		compare_slice("timers", g_last_pushed_timers_fingerprint);
+		compare_slice("pendingDeletion", g_last_pushed_pending_deletion);
 
 		const std::string shell_notification = uam::nlohmann_json::TrimmedStringValue(fingerprint_state, {"shellActionNotification"});
 		if (shell_notification != g_last_pushed_shell_action_notification)
@@ -601,35 +619,13 @@ namespace
 			g_last_pushed_selected_chat_id = selected_chat_id;
 		}
 
-		ApplyChatPatchDiff(data, BuildChatPatchDiff(app));
-		if (nlohmann::json::iterator chats = data.find("chats"); chats != data.end())
+		AlignPushedChats(app, scan, data);
+		// Chats reference their catalogue by id; only catalogues the page has not been sent yet travel with them.
+		nlohmann::json catalogs = nlohmann::json::object();
+		std::unordered_map<std::string, const ChatSession*> live_catalogs;
+		if (nlohmann::json changed_chats = BuildChangedChats(app, scan, catalogs, live_catalogs); !changed_chats.empty())
 		{
-			// Chats reference their catalogue by id; only catalogues the page has not been sent yet travel with them.
-			nlohmann::json catalogs = nlohmann::json::object();
-			for (nlohmann::json& chat : *chats)
-			{
-				const ChatSession* source = ChatDomainService().FindChatById(app, chat.value("id", ""));
-				if (source == nullptr)
-				{
-					// Sent without a revision, so the page drops its copy; native must forget its own too.
-					g_retained_chat_fields_by_chat_id.erase(uam::nlohmann_json::TrimmedStringValue(chat, {"id"}));
-					continue;
-				}
-				const nlohmann::json::iterator acp = chat.find("acpSession");
-				if (acp != chat.end() && acp->contains("catalogDigest"))
-				{
-					// Hydration rebuilds the session summary only; keep the scan's managed subagent count.
-					const nlohmann::json managed_subagent_count = chat.value("managedSubagentCount", nlohmann::json(0));
-					chat = uam::StateSerializer::SerializeChatSummary(app, *source, &catalogs);
-					chat["managedSubagentCount"] = managed_subagent_count;
-				}
-				else if (acp != chat.end())
-					uam::StateSerializer::ReferenceModelCatalog(*acp, catalogs);
-				// The frontend replaces the whole chat, so a patched PNG icon needs its data URL as in stateUpdate.
-				uam::icons::AddFrontendAsset(chat, app.data_root, source->custom_icon);
-				// ...unless the page already holds it, or the chat's other large fields, from an earlier patch.
-				ReuseRetainedChatFields(chat);
-			}
+			data["chats"] = std::move(changed_chats);
 			nlohmann::json unsent = nlohmann::json::object();
 			if (g_model_catalogs_reset_pending || g_sent_model_catalog_ids.size() > kMaxSentModelCatalogIds)
 			{
@@ -639,9 +635,10 @@ namespace
 			}
 			for (auto& entry : catalogs.items())
 				if (g_sent_model_catalog_ids.insert(entry.key()).second) unsent[entry.key()] = std::move(entry.value());
+			for (const auto& [id, chat] : live_catalogs)
+				if (g_sent_model_catalog_ids.insert(id).second) unsent[id] = uam::StateSerializer::LiveSessionModelCatalog(app, *chat);
 			if (!unsent.empty()) data["modelCatalogs"] = std::move(unsent);
 		}
-		AddChangedJsonField(data, "chatOrder", ChatOrderForPatch(app), g_last_pushed_chat_order_fingerprint);
 		if (has_payload != nullptr)
 		{
 			*has_payload = data.size() > 1;
@@ -653,29 +650,6 @@ namespace
 		MaybeLogLargePatch(message, static_cast<int>(uam::nlohmann_json::ArrayFieldOrEmpty(msg["data"], "chats").size()), std::chrono::steady_clock::now() - started);
 		if (g_state_patch_observer != nullptr) g_state_patch_observer(message);
 		return message;
-	}
-
-	void StripVolatileAcpWaitTelemetry(nlohmann::json& state)
-	{
-		auto chats_it = state.find("chats");
-		if (chats_it == state.end() || !chats_it->is_array())
-		{
-			return;
-		}
-
-		for (auto& chat : *chats_it)
-		{
-			if (!chat.is_object())
-			{
-				continue;
-			}
-
-			auto acp_it = chat.find("acpSession");
-			if (acp_it != chat.end() && acp_it->is_object())
-			{
-				acp_it->erase("waitSeconds");
-			}
-		}
 	}
 
 	void BumpStateRevision(uam::AppState& app)
@@ -699,15 +673,13 @@ namespace uam
 
 	std::string SettingsPatchForTests(const AppState& app)
 	{
-		return DumpFrontendJson(SerializeSettingsForPatch(app));
+		return DumpFrontendJson(StateSerializer::SerializeSettingsForPatch(app));
 	}
 
 	std::string StatePatchForTests(const AppState& before, const AppState& after)
 	{
-		ResetPatchBaselines(before, StateSerializer::SerializeFingerprint(before, true));
-		nlohmann::json fingerprint_state = StateSerializer::SerializeFingerprint(after, true, false);
-		StripVolatileAcpWaitTelemetry(fingerprint_state);
-		return BuildStatePatchMessage(after, fingerprint_state);
+		ResetPatchBaselines(before, StateSerializer::SerializeFingerprint(before, true), StateSerializer::ScanChatDigests(before, g_state_push_clock()));
+		return BuildStatePatchMessage(after, StateSerializer::SerializeFingerprint(after, true, false), StateSerializer::ScanChatDigests(after, g_state_push_clock()));
 	}
 
 	void SetStatePatchObserverForTests(void (*observer)(const std::string& message))
@@ -732,7 +704,7 @@ namespace uam
 		const StateSerializer::ScopedStampedCacheMode exact(StateSerializer::StampedCacheMode::Exact);
 		const StateSerializer::StablePass stable_pass;
 		StateSerializer::CaptureCatalogInputs(app);
-		ResetPatchBaselines(app, std::move(snapshot));
+		ResetPatchBaselines(app, std::move(snapshot), StateSerializer::ScanChatDigests(app, g_state_push_clock()));
 		// Desktop pulls retain the existing reset/resend contract for the next patch that carries chats.
 		ForgetSentModelCatalogs();
 	}
@@ -754,8 +726,8 @@ namespace uam
 		// The reconciliation bound holds only if the poll loop wakes for it instead of on its idle interval.
 		if (g_state_reconciliation_pending)
 		{
-			const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(g_last_state_reconciliation_at + kStateReconciliationInterval - g_state_push_clock()).count();
-			delay_ms = std::min(delay_ms, remaining < 1 ? 1 : static_cast<int>(std::min<long long>(remaining, kStateReconciliationInterval / std::chrono::milliseconds(1))));
+			const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(g_last_state_reconciliation_at + ReconciliationInterval() - g_state_push_clock()).count();
+			delay_ms = std::min(delay_ms, remaining < 1 ? 1 : static_cast<int>(std::min<long long>(remaining, ReconciliationInterval().count())));
 		}
 		return delay_ms;
 	}
@@ -791,12 +763,12 @@ namespace uam
 
 	static bool PushStateUpdateIfChangedOnce(CefRefPtr<CefBrowser> browser, AppState& app)
 	{
-		const ReconciledPush reconciled_push;
+		ReconciledPush reconciled_push;
 		// The slices, the digest scan and the summaries built for changed chats read the same unchanged state.
 		const uam::StateSerializer::StablePass stable_pass;
 		uam::StateSerializer::CaptureCatalogInputs(app);
 		const auto fingerprint_started = std::chrono::steady_clock::now();
-		nlohmann::json fingerprint_state = uam::StateSerializer::SerializeFingerprint(app, true, false);
+		const nlohmann::json fingerprint_state = uam::StateSerializer::SerializeFingerprint(app, true, false);
 		const auto fingerprint_finished = std::chrono::steady_clock::now();
 		static auto last_slow_fingerprint_report = std::chrono::steady_clock::time_point::min();
 		const auto fingerprint_ms = std::chrono::duration_cast<std::chrono::milliseconds>(fingerprint_finished - fingerprint_started);
@@ -808,9 +780,8 @@ namespace uam
 			                        " ms across " + std::to_string(app.chats.size()) + " chats.");
 			last_slow_fingerprint_report = fingerprint_finished;
 		}
-		StripVolatileAcpWaitTelemetry(fingerprint_state);
 		bool has_payload = false;
-		const std::string message = BuildStatePatchMessage(app, fingerprint_state, &has_payload);
+		const std::string message = BuildStatePatchMessage(app, fingerprint_state, reconciled_push.ScanChats(app), &has_payload);
 		if (!has_payload)
 		{
 			return false;
@@ -820,7 +791,7 @@ namespace uam
 		return true;
 	}
 
-	/// <summary>Cheap key of the summary classes that bypass the 100 ms window inside BuildChatPatchDiff.</summary>
+	/// <summary>Cheap key of the summary classes that bypass the 100 ms window inside BuildChangedChats.</summary>
 	std::string RuntimeUrgentSignature(const AppState& app)
 	{
 		std::string signature;
@@ -894,14 +865,14 @@ namespace uam
 	{
 		BumpStateRevision(app);
 		{
-			const ReconciledPush reconciled_push;
+			ReconciledPush reconciled_push;
 			// The full state and the digest baselines taken from it read the same unchanged state.
 			const uam::StateSerializer::StablePass stable_pass;
 			uam::StateSerializer::CaptureCatalogInputs(app);
 			nlohmann::json message = BuildFullStateUpdateMessage(app);
 			const std::string serialized_message = DumpFrontendJson(message);
 			// Reuse this push snapshot; strip baseline telemetry only after serializing its wire payload.
-			ResetPatchBaselines(app, std::move(message["data"]));
+			ResetPatchBaselines(app, std::move(message["data"]), reconciled_push.ScanChats(app));
 			PostPush(browser, serialized_message);
 		}
 		VerifyStateCachesForTests(app);

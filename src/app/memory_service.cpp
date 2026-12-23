@@ -508,10 +508,9 @@ namespace
 					return uam::strings::ToLowerAsciiChar(ch);
 				});
 				text.remove_prefix(count);
-				byte_limit -= count;
 				if (chunk.size() == chunk_bytes + overlap)
 				{
-					matched = predicate(chunk);
+					kinds |= phrases->KindsIn(chunk);
 					chunk.erase(0, chunk.size() - overlap);
 				}
 			}
@@ -526,7 +525,7 @@ namespace
 			feed(uam::strings::TrimAsciiView(message.content));
 			feed("\n");
 		}
-		return matched || predicate(chunk);
+		return kinds | phrases->KindsIn(chunk);
 	}
 
 	bool ShouldQueueAutomaticMemoryScan(const ChatSession& chat, std::string_view resolved_level = {})
@@ -2551,14 +2550,12 @@ bool MemoryService::ProcessDueMemoryWork(uam::AppState& app)
 
 	// A blocked queue is revisited on every poll; one lookup table keeps that linear in chats rather than queue x chats.
 	const uam::memory_policy::ChatLookup find_chat(app.chats);
-	std::unordered_map<std::string_view, ChatSession*> chats_by_id;
-	const auto find_queued_chat = [&app, &chats_by_id](const std::string& chat_id) -> ChatSession*
+	// Reads only: a poll that starts nothing must not count as a write to the chats it asked about.
+	const auto find_queued_chat = [&app, &find_chat](const std::string& chat_id) -> const ChatSession*
 	{
-		if (chats_by_id.empty())
-			for (ChatSession& chat : app.chats) chats_by_id.emplace(chat.id, &chat);
-		const auto found = chats_by_id.find(chat_id);
+		const ChatSession* found = find_chat(chat_id);
 		// A padded or missing id takes the ordinary trimmed search.
-		return found != chats_by_id.end() ? found->second : ChatDomainService().FindChatById(app, chat_id);
+		return found != nullptr ? found : ChatDomainService().FindChatById(std::as_const(app), chat_id);
 	};
 	changed = RecheckMemoryFailureStreaks(app, uam::GetAppTimeSeconds(), find_queued_chat) || changed;
 	while (RunningMemoryTaskCount(app) < kMaxConcurrentMemoryWorkers && !app.memory_extraction_queue.empty())
@@ -2570,14 +2567,14 @@ bool MemoryService::ProcessDueMemoryWork(uam::AppState& app)
 			uam::QueuedMemoryExtractionTask queued = std::move(app.memory_extraction_queue.front());
 			app.memory_extraction_queue.pop_front();
 
-			ChatSession* chat_ptr = find_queued_chat(queued.chat_id);
+			const ChatSession* chat_ptr = find_queued_chat(queued.chat_id);
 			if (chat_ptr == nullptr)
 			{
 				changed = true;
 				continue;
 			}
 
-			ChatSession& chat = *chat_ptr;
+			const ChatSession& chat = *chat_ptr;
 			const std::string level = uam::memory_policy::Resolve(app.settings, chat, find_chat);
 			if (QueuedMemoryWorkNoLongerEligible(queued, chat, level) || !MemoryHostAvailable(app, chat))
 			{
@@ -2632,7 +2629,7 @@ bool MemoryService::ProcessDueMemoryWork(uam::AppState& app)
 			}
 			if (!automatic_scan_needed)
 			{
-				if (MarkLowSignalMemoryDeltaSkipped(app, chat))
+				if (MarkLowSignalMemoryDeltaSkipped(app, app.chats.Edit(chat)))
 				{
 					RecordMemorySuccess(app, chat.id);
 				}
@@ -2694,7 +2691,7 @@ bool MemoryService::ProcessDueMemoryWork(uam::AppState& app)
 	// Views stay valid: the sweep only adds at either end of the queue, which moves no deque element.
 	std::unordered_set<std::string_view> queued_ids;
 	for (const uam::QueuedMemoryExtractionTask& task : app.memory_extraction_queue) queued_ids.insert(task.chat_id);
-	for (ChatSession& chat : app.chats)
+	for (const ChatSession& chat : app.chats)
 	{
 		if (!app.memory_failure_streak_by_chat_id.empty())
 		{
@@ -2736,7 +2733,7 @@ bool MemoryService::ProcessDueMemoryWork(uam::AppState& app)
 		}
 		if (!automatic_scan_needed)
 		{
-			if (MarkLowSignalMemoryDeltaSkipped(app, chat))
+			if (MarkLowSignalMemoryDeltaSkipped(app, app.chats.Edit(chat)))
 			{
 				RecordMemorySuccess(app, chat.id);
 			}

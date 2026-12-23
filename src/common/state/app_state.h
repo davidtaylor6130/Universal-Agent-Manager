@@ -276,6 +276,7 @@ namespace uam
 		std::string content;
 		std::string priority;
 		std::string status;
+		bool operator==(const AcpPlanEntryState&) const = default;
 	};
 
 	struct AcpModeState
@@ -284,6 +285,7 @@ namespace uam
 		std::string name;
 		std::string description;
 		std::string provider_id;
+		bool operator==(const AcpModeState&) const = default;
 	};
 
 	struct AcpConfigOptionChoiceState
@@ -291,6 +293,7 @@ namespace uam
 		std::string value;
 		std::string name;
 		std::string description;
+		bool operator==(const AcpConfigOptionChoiceState&) const = default;
 	};
 
 	struct AcpConfigOptionState
@@ -301,6 +304,7 @@ namespace uam
 		std::string category;
 		std::string current_value;
 		std::vector<AcpConfigOptionChoiceState> choices;
+		bool operator==(const AcpConfigOptionState&) const = default;
 	};
 
 	struct AcpCommandState
@@ -308,6 +312,7 @@ namespace uam
 		std::string name;
 		std::string description;
 		std::string input_hint;
+		bool operator==(const AcpCommandState&) const = default;
 	};
 
 	struct AcpModelState
@@ -320,6 +325,7 @@ namespace uam
 		std::vector<std::string> additional_speed_tiers;
 		std::optional<std::int64_t> context_window_tokens;
 		std::optional<std::int64_t> max_output_tokens;
+		bool operator==(const AcpModelState&) const = default;
 	};
 
 	struct AcpTurnEventState
@@ -437,6 +443,7 @@ namespace uam
 		std::string message;
 		std::string detail;
 		std::string lifecycle_state;
+		bool operator==(const AcpDiagnosticEntryState&) const = default;
 	};
 
 	struct AcpPermissionOptionState
@@ -1501,6 +1508,8 @@ namespace uam
 		bool verify_failed_install = false;
 		// Numeric requested update floor; Homebrew still selects its current latest package.
 		std::string requested_minimum_version;
+
+		bool operator==(const CliProviderVersionState&) const = default;
 	};
 
 	struct PendingCliUpdate
@@ -1509,6 +1518,8 @@ namespace uam
 		std::string version;
 		ExecutionHost execution_host;
 		double deadline = 0;
+
+		bool operator==(const PendingCliUpdate&) const = default;
 	};
 
 	struct PendingGoalIterationState
@@ -1698,7 +1709,8 @@ namespace uam
 		std::string shell_action_notification;
 		std::vector<ProviderProfile> provider_profiles;
 
-		std::vector<ChatSession> chats;
+		/// Stamped, so a poll or a state push can skip every chat nothing has written since it last looked.
+		StampedElements<ChatSession> chats;
 		/// The side chat whose cleanup was requested last; its poll removes it ahead of older requests (Dismiss side chat).
 		std::string latest_side_cleanup_chat_id;
 		HiddenAgentChatOwnership hidden_agent_chat_ownership;

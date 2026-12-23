@@ -1286,7 +1286,7 @@ namespace uam
 	std::size_t RestoreRemoteAcpSessionsAfterRestart(AppState& app, bool initial_restore)
 	{
 		std::size_t restored = 0;
-		for (ChatSession& chat : app.chats)
+		for (ChatSession& chat : app.chats.EditAll())
 		{
 			if (chat.acp_queue_storage_error)
 			{
@@ -8088,15 +8088,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 		{
 			return false;
 		}
-		ChatSession* chat = nullptr;
-		for (ChatSession& candidate : app.chats)
-		{
-			if (candidate.id == chat_id)
-			{
-				chat = &candidate;
-				break;
-			}
-		}
+		ChatSession* chat = ChatDomainService().FindChatById(app, chat_id);
 		if (chat == nullptr)
 		{
 			if (error_out != nullptr)

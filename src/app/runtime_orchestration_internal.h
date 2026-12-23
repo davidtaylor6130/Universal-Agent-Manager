@@ -28,7 +28,7 @@ namespace uam::runtime_orch_impl
 	inline void ReplaceAppChatsWithNormalized(uam::AppState& app, std::vector<ChatSession> chats)
 	{
 		std::unordered_map<std::string, ChatSession> live_chats;
-		for (ChatSession& chat : app.chats)
+		for (ChatSession& chat : app.chats.EditAll())
 		{
 			if (ChatNeedsTranscriptPreserved(app, chat))
 				live_chats.emplace(chat.id, std::move(chat));
@@ -45,16 +45,16 @@ namespace uam::runtime_orch_impl
 
 		app.chats = ChatDomainService().DeduplicateChatsById(std::move(chats));
 		// Every chat list read from disk passes here, so an excluded provider's chats are set aside once for the whole app.
-		for (ChatSession& hidden : uam::excluded_provider_data::TakeChats(app.chats))
+		for (ChatSession& hidden : uam::excluded_provider_data::TakeChats(app.chats.EditAll()))
 		{
 			const auto existing = std::ranges::find(app.excluded_provider_chats, hidden.id, &ChatSession::id);
 			if (existing == app.excluded_provider_chats.end()) app.excluded_provider_chats.push_back(std::move(hidden));
 			else *existing = std::move(hidden);
 		}
 		uam::excluded_provider_data::RemoveRunsOfHiddenChats(app.agent_runs, app.excluded_provider_chats);
-		ChatBranching::Normalize(app.chats);
+		ChatBranching::Normalize(app.chats.EditAll());
 		ChatDomainService().NormalizeChatFolderAssignments(app);
-		std::ranges::stable_partition(app.chats, [](const ChatSession& chat) { return chat.agent_run_id.empty(); });
+		app.chats.Arrange([](std::vector<ChatSession>& chats) { std::ranges::stable_partition(chats, [](const ChatSession& chat) { return chat.agent_run_id.empty(); }); });
 
 		std::unordered_map<std::string, std::string> next_resolved_native_sessions_by_chat_id;
 		next_resolved_native_sessions_by_chat_id.reserve(app.chats.size());

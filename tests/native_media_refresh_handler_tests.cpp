@@ -3996,7 +3996,7 @@ UAM_TEST(ManagedInitialRestartHeldTranscriptCompletionRejectsChangedParentOwner)
 		else if (changed == "data-root")
 			fixture.app.data_root = fixture.crash.root / "different-root";
 		else
-			std::erase_if(fixture.app.chats, [&](const auto& chat) { return chat.id == fixture.root_id; });
+			fixture.app.chats.erase_if([&](const auto& chat) { return chat.id == fixture.root_id; });
 		CompleteAsyncCefQuery(query.callback, result, query.completion); // The actual held owner completion, never a replacement response.
 		UAM_ASSERT_EQ(callback->successes, 0);
 		UAM_ASSERT_EQ(callback->failures, 1);
