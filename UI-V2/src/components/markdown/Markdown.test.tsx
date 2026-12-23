@@ -144,9 +144,9 @@ describe('long and growing text', () => {
     '1. ordered', '', '2. ordered after a gap', '', '> quoted', '> twice', '', '> another quote', '',
     '| Tool | Status |', '| --- | --- |', '| rg | ok |', '', '-', '', '1.', '', '\u00a0', 'After an odd blank line.', '', '',
   ].join(index % 2 ? '\n' : '\r\n')
-  const text = Array.from({ length: 24 }, (_, index) => section(index)).join('')
+  const text = Array.from({ length: 5 }, (_, index) => section(index)).join('')
 
-  it('draws the same page in parts as in one piece, at every length on the way', () => {
+  it('draws the same page in parts as in one piece, wherever the cut falls and however far the text has grown', () => {
     const host = document.createElement('div')
     const root = createRoot(host)
     const html = (content: string) => {
@@ -155,13 +155,24 @@ describe('long and growing text', () => {
       act(() => root.render(<MarkdownContent content={content} />))
       return [host.querySelector('.prose-msg')!.innerHTML, whole]
     }
-    expect(textParts(text).length).toBeGreaterThan(4)
-    expect(textParts(text).join('')).toBe(text)
-    for (let length = 1900; length < text.length; length += 37) {
-      const [parts, whole] = html(text.slice(0, length))
-      expect(parts).toBe(whole)
+    // The lead moves the cut through every kind of gap in a section.
+    for (let lead = 0; lead < section(0).length; lead += 11) {
+      const content = `${'x'.repeat(lead)}\n\n${text}`
+      const cut = textParts(content)[0].length
+      expect(textParts(content).join('')).toBe(content)
+      expect(cut).toBeLessThan(content.length)
+      for (const length of [cut - 1, cut, cut + 1, cut + 2, cut + 3, cut + 12, content.length]) {
+        const [parts, whole] = html(content.slice(0, length))
+        expect(parts).toBe(whole)
+      }
     }
     act(() => root.unmount())
+  })
+
+  it('keeps every character of a reply that is cut many times', () => {
+    const long = Array.from({ length: 24 }, (_, index) => section(index)).join('')
+    expect(textParts(long).length).toBeGreaterThan(4)
+    expect(textParts(long).join('')).toBe(long)
   })
 
   it('parses only the end of a long reply again when it grows', () => {
