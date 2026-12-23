@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import os
 import subprocess
 import tempfile
 import unittest
@@ -55,8 +56,10 @@ set(UAM_LOCAL_VERSION_STATE_DIR "{self.state.as_posix()}")
 uam_reserve_local_build_version("{self.source.as_posix()}" "4.9.0" 0 reserved)
 execute_process(COMMAND "${{CMAKE_COMMAND}}" -E echo "${{reserved}}")
 ''')
+        # A macro reads its arguments again, so a Windows temp path must not bring backslashes.
+        env = {name: value.replace('\\', '/') if name in ('TEMP', 'TMP', 'TMPDIR') else value for name, value in os.environ.items()}
         with ThreadPoolExecutor(max_workers=4) as executor:
-            results = list(executor.map(lambda _: subprocess.run(['cmake', '-P', str(script)], capture_output=True, text=True), range(8)))
+            results = list(executor.map(lambda _: subprocess.run(['cmake', '-P', str(script)], capture_output=True, text=True, env=env), range(8)))
         self.assertEqual([result.stderr for result in results if result.returncode], [])
         self.assertEqual(sorted(int(result.stdout.strip().rsplit('-', 1)[1]) for result in results), list(range(1, 9)))
         self.assertEqual((self.state / '4.9.0.counter').read_text(), '8\n')
