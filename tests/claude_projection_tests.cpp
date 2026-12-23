@@ -1993,7 +1993,7 @@ UAM_TEST(ClaudeQuotaManualSendCancellationReturnsWithinInputBudget)
 	fixture.Wait();
 	uam::AppState& app = fixture.app;
 	uam::AcpSessionState& session = *fixture.session;
-	app.chats.front().memory_enabled = false;
+	app.chats.front().memory_enabled = false; app.chats.front().memory_level = "off";
 	const std::size_t original_count = app.chats.front().messages.size();
 	const std::string cancelled_owner = app.chats.front().claude_quota_continuation.id;
 	UAM_ASSERT(!cancelled_owner.empty());
@@ -2075,7 +2075,7 @@ namespace
 {
 	void StartManualQuotaSink(ClaudeQuotaFixture& fixture, bool injected = false)
 	{
-		fixture.app.chats.front().memory_enabled = false;
+		fixture.app.chats.front().memory_enabled = false; fixture.app.chats.front().memory_level = "off";
 		UAM_ASSERT(ChatRepository::SaveChat(fixture.app.data_root, fixture.app.chats.front()));
 		if (injected)
 		{
@@ -2162,7 +2162,7 @@ namespace
 		fixture.session->active_uam_agent_workspace_access = selected.definition.workspace_access;
 		fixture.session->active_uam_agent_execution_capability = remote_small_model ? "uam-prompt-injected" : uam::AgentDefinitionService::ExecutionCapabilityForProvider("claude-cli");
 		fixture.Wait();
-		fixture.app.chats.front().memory_enabled = false;
+		fixture.app.chats.front().memory_enabled = false; fixture.app.chats.front().memory_level = "off";
 		UAM_ASSERT(ChatRepository::SaveChat(fixture.app.data_root, fixture.app.chats.front()));
 		fixture.injected_input.Attach(*fixture.session);
 		fixture.session->current_mode_id = "default";
@@ -2668,7 +2668,7 @@ UAM_TEST(ClaudeQuotaStoppedManualCancellationPreservesFullFifoReceipt)
 	uam::AppState& app = fixture.app;
 	uam::AcpSessionState& session = *fixture.session;
 	ChatSession& chat = app.chats.front();
-	chat.memory_enabled = false;
+	chat.memory_enabled = false; chat.memory_level = "off";
 	chat.svn_update_pending = true; // Existing preparation gate retains raw input; no VCS/provider worker is polled.
 	UAM_ASSERT(!session.running && !session.processing);
 	UAM_ASSERT(ChatRepository::SaveChat(app.data_root, chat));
@@ -2726,7 +2726,7 @@ UAM_TEST(ClaudeQuotaPendingTransportSaveFailureRetainsWaitingPrimary)
 		uam::AcpSessionState& session = *fixture.session;
 		ChatSession& chat = app.chats.front();
 		session.session_ready = false;
-		chat.memory_enabled = false;
+		chat.memory_enabled = false; chat.memory_level = "off";
 		if (!starting) chat.svn_update_pending = true; // Existing preparation gate retains raw input; no VCS/provider worker is polled.
 		UAM_ASSERT(ChatRepository::SaveChat(app.data_root, chat));
 		const fs::path primary = AppPaths::UamChatFilePath(app.data_root, chat.id);
@@ -2773,7 +2773,7 @@ UAM_TEST(ClaudeQuotaNoSessionManualAdmissionRetainsFullFifoBeforeReceipt)
 		ChatSession& chat = app.chats.front();
 		app.acp_sessions.clear();
 		fixture.session = nullptr;
-		chat.memory_enabled = false;
+		chat.memory_enabled = false; chat.memory_level = "off";
 		if (already_cancelled) chat.claude_quota_continuation.state = "cancelled";
 		chat.svn_update_pending = true; // Existing preparation gate retains raw input; no VCS/provider worker is polled.
 		UAM_ASSERT(ChatRepository::SaveChat(app.data_root, chat));
@@ -2849,7 +2849,7 @@ UAM_TEST(ClaudeQuotaNoSessionFailedAdmissionRetainsRawInputAndPreviousPrimary)
 	ChatSession& chat = app.chats.front();
 	app.acp_sessions.clear();
 	fixture.session = nullptr;
-	chat.memory_enabled = false;
+	chat.memory_enabled = false; chat.memory_level = "off";
 	chat.svn_update_pending = true; // Existing preparation gate retains raw input; no VCS/provider worker is polled.
 	UAM_ASSERT(ChatRepository::SaveChat(app.data_root, chat));
 	const fs::path primary = AppPaths::UamChatFilePath(app.data_root, chat.id);

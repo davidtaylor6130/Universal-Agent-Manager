@@ -73,14 +73,14 @@ def main():
                        UAM_DATA_DIR=str(support / 'Universal Agent Manager'))
     if args.origin:
         environment['UAM_COMPANION_ORIGIN'] = args.origin
-    print('Open http://127.0.0.1:58948/companion and paste the connection token from ' + str(token), flush=True)
+    print('Companion API: http://127.0.0.1:58948/api; connection token in ' + str(token), flush=True)
     if not args.lan_host:
         os.execve(executable, [str(executable)], environment)
     proxy_environment = dict(os.environ, UAM_LAN_HOST=args.lan_host, UAM_COMPANION_PORT='58948',
                              XDG_DATA_HOME=str(directory / 'proxy-data'), XDG_CONFIG_HOME=str(directory / 'proxy-config'))
     config = Path(__file__).with_name('Caddyfile')
     subprocess.run(['caddy', 'validate', '--config', str(config)], env=proxy_environment, check=True)
-    print('Phone URL: ' + args.origin + '/companion', flush=True)
+    print('Phone address for the iPhone app: ' + args.origin, flush=True)
     print('Trust certificate: ' + str(directory / 'proxy-data/caddy/pki/authorities/local/root.crt'), flush=True)
     with subprocess.Popen(['caddy', 'run', '--config', str(config)], env=proxy_environment) as proxy:
         try:

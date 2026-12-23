@@ -1115,7 +1115,7 @@ namespace uam::remote
 				{
 					const std::filesystem::file_status status = iterator->symlink_status(ec);
 					if (ec || std::filesystem::is_symlink(status)) return ProcessError(request, "unsafe_path", "Project memory cannot contain linked files.");
-					if (iterator->path().extension() != ".md") continue;
+					if (iterator->path().extension() != ".md" || !uam::paths::ValidUtf8PathString(iterator->path().filename())) continue;
 					if (!std::filesystem::is_regular_file(status) || ++file_count > 200 || iterator->file_size(ec) > 256 * 1024 || ec)
 						return ProcessError(request, "too_large", "Project memory must contain at most 200 regular bounded markdown files.");
 				}
@@ -1190,6 +1190,8 @@ namespace uam::remote
 				for (; !error && iterator != std::filesystem::directory_iterator{}; iterator.increment(error))
 				{
 					if (iterator->path().extension() != ".md") continue;
+					// The memory list leaves such a file out too: nothing can name it in an answer.
+					if (!uam::paths::ValidUtf8PathString(iterator->path().filename())) continue;
 					if (files.size() == 200) return ProcessError(request, "too_large", "Remote project memory contains more than 200 files.");
 					files.push_back(directory / iterator->path().filename()); // Keep the caller's spelling for references.
 				}
@@ -1206,10 +1208,12 @@ namespace uam::remote
 			{
 				const std::filesystem::path read_path = resolved_error ? file : resolved_workspace / file.lexically_relative(workspace);
 				const nlohmann::json response = HandleProcessRequest({{"id", request["id"]}, {"type", "context.read"}, {"path", uam::paths::Utf8PathString(read_path)}});
-				if (!response.value("ok", false)) return response;
-				std::istringstream content(response["result"].value("text", ""));
-				const std::string preview = uam::memory::ReadFactPreview(content);
-				if (preview.empty()) continue;
+				// Its path and size passed; damaged text shows a replacement mark here as it does in the memory list.
+				const bool damaged_text = !response.value("ok", false) && response["error"].value("code", "") == "invalid_text";
+				if (!response.value("ok", false) && !damaged_text) return response;
+				std::istringstream content(damaged_text ? uam::io::ReadTextFile(FileSystemPath(read_path)) : response["result"].value("text", ""));
+				const std::string preview = WithValidUtf8(uam::memory::ReadFactPreview(content)).get<std::string>();
+				if (preview.empty() || preview.find('\0') != std::string::npos) continue;
 				std::string row = "- " + preview;
 				const std::string path = uam::paths::Utf8PathString(file);
 				if (fact_bytes + row.size() + 1 > static_cast<std::size_t>(requested_budget)) break;
@@ -1390,7 +1394,7 @@ namespace uam::remote
 			return ProcessSuccess(request, {{"providerId", provider}, {"sessionId", session}, {"agentId", agent}, {"workspace", snapshot->workspace},
 			    {"snapshotId", token}, {"fingerprint", snapshot->fingerprint}, {"offset", offset}, {"totalBytes", snapshot->text.size()},
 			    {"data", base64::Encode(std::string_view(snapshot->text).substr(offset, count))},
-			    {"workspaceYaml", offset == 0 ? snapshot->workspace_yaml : std::string{}}});
+			    {"workspaceYaml", offset == 0 ? WithValidUtf8(snapshot->workspace_yaml) : nlohmann::json(std::string{})}});
 		}
 		if (type == "context.read")
 		{
@@ -1402,8 +1406,15 @@ namespace uam::remote
 			if (!IsBoundedText(path_text, kMaxWorkingDirectoryBytes) || !path.is_absolute())
 				return ProcessError(request, "invalid_request", "An absolute bounded context file path is required.");
 			std::error_code error;
+			const std::filesystem::path requested_path = path;
+			const bool linked_ancestors = request.value("allowLinkedAncestors", false);
+			const auto problem = [&]
+			{
+				constexpr uam::provider_setup::ResourceUse use{"This file", "Restore it on the host, or change its path in UAM."};
+				return linked_ancestors ? uam::provider_setup::PathProblemBehindLinkedParent(requested_path, use) : uam::provider_setup::PathProblem(path, use);
+			};
 			// Host instruction files may sit behind a link above them; the file itself must still not be a link.
-			if (request.value("allowLinkedAncestors", false))
+			if (linked_ancestors)
 			{
 				std::error_code resolve_error;
 				const std::filesystem::path parent = std::filesystem::canonical(FileSystemPath(path.parent_path()), resolve_error);
@@ -1415,19 +1426,22 @@ namespace uam::remote
 			{
 				ancestor /= part;
 				if (std::filesystem::is_symlink(std::filesystem::symlink_status(FileSystemPath(ancestor), error)))
-					return ProcessError(request, "unsafe_path", "Context files cannot use symbolic links.");
-				if (error) return ProcessError(request, "read_failed", "The remote context file cannot be inspected.");
+					return ProcessError(request, "unsafe_path", problem());
+				if (error == std::errc::no_such_file_or_directory) return ProcessError(request, "not_found", problem());
+				if (error) return ProcessError(request, "read_failed", problem());
 			}
 			const std::filesystem::path native_path = FileSystemPath(path);
 			if (!std::filesystem::is_regular_file(native_path, error) || error)
-				return ProcessError(request, "not_found", "The remote context file does not exist or is not a regular file.");
+				return ProcessError(request, "not_found", problem());
 			const std::uintmax_t size = std::filesystem::file_size(native_path, error);
-			if (error || size > 256 * 1024)
-				return ProcessError(request, "too_large", "Context files must be at most 256 KiB.");
+			if (error) return ProcessError(request, "read_failed", problem());
+			if (size > 256 * 1024)
+				return ProcessError(request, "too_large", "This file is larger than 256 KiB: " + uam::paths::Utf8PathString(requested_path) + ". Shorten it, then try again.");
 			std::ifstream input(native_path, std::ios::binary);
 			std::string text(static_cast<std::size_t>(size), '\0');
-			if (!input || (size != 0 && !input.read(text.data(), static_cast<std::streamsize>(size))) || input.peek() != std::char_traits<char>::eof())
-				return ProcessError(request, "read_failed", "The remote context file could not be read consistently.");
+			if (!input) return ProcessError(request, "read_failed", problem());
+			if ((size != 0 && !input.read(text.data(), static_cast<std::streamsize>(size))) || input.peek() != std::char_traits<char>::eof())
+				return ProcessError(request, "read_failed", "This file changed while UAM was reading it: " + uam::paths::Utf8PathString(requested_path) + ". Try again.");
 			if (text.find('\0') != std::string::npos)
 				return ProcessError(request, "invalid_text", "Context files must contain text without NUL bytes.");
 			try { (void)nlohmann::json(text).dump(); }
@@ -1474,12 +1488,14 @@ namespace uam::remote
 				const std::filesystem::directory_entry& entry = *iterator;
 				std::error_code entry_error;
 				if (!entry.is_directory(entry_error) || entry_error) continue;
+				std::optional<std::string> name = uam::paths::ValidUtf8PathString(entry.path().filename());
+				if (!name) continue; // It could not be shown or opened again, and must not cost the listing.
 				if (directories.size() == kMaxListedDirectories)
 				{
 					truncated = true;
 					break;
 				}
-				directories.emplace_back(uam::paths::Utf8PathString(entry.path().filename()),
+				directories.emplace_back(std::move(*name),
 				                         uam::paths::Utf8PathString(entry.path().lexically_normal()));
 			}
 			if (error == std::errc::permission_denied)
@@ -2086,35 +2102,49 @@ namespace uam::remote
 				if (found != m_processes.end() && found->second == process)
 					m_processes.erase(found);
 			};
+			try
 			{
-				std::ofstream stdout_file(process->stdout_spool, std::ios::binary);
-				std::ofstream stderr_file(process->stderr_spool, std::ios::binary);
-				if (!stdout_file || !stderr_file)
+				{
+					std::ofstream stdout_file(process->stdout_spool, std::ios::binary);
+					std::ofstream stderr_file(process->stderr_spool, std::ios::binary);
+					if (!stdout_file || !stderr_file)
+					{
+						abandon_start();
+						return ProcessError(request, "spool_unavailable",
+						                    "The remote process output spool could not be created.");
+					}
+				}
+				// The marker is launch-only: the saved environment still compares equal to a repeated start request.
+				auto marked_environment = environment;
+				marked_environment.emplace_back(std::string(kRemoteSessionEnvironment), session_id);
+				// Agent and background work from the controller starts lowered here too; anything else keeps normal priority.
+				const uam::platform::ScopedChildProcessClass process_class(uam::platform::ParseChildProcessClass(
+				    request.contains("processClass") && request["processClass"].is_string() ? request["processClass"].get_ref<const std::string&>() : std::string_view()));
+				if (!ProcessService().StartStdioProcess(process->fields, working_directory,
+				                                                arguments, &error, marked_environment))
 				{
 					abandon_start();
-					return ProcessError(request, "spool_unavailable",
-					                    "The remote process output spool could not be created.");
+					return ProcessError(request, "start_failed",
+					                    error.empty() ? "The remote process could not start." : error);
 				}
+				// Restart the lease once running; a slow spawn must not consume it before the first renewal.
+				RenewLease(*process);
+				StartDrainer(*process);
+				process->ready.store(true, std::memory_order_release);
+				return ProcessSuccess(request, {{"sessionId", session_id}, {"running", true},
+				                                {"inputSequence", 0}});
 			}
-			// The marker is launch-only: the saved environment still compares equal to a repeated start request.
-			auto marked_environment = environment;
-			marked_environment.emplace_back(std::string(kRemoteSessionEnvironment), session_id);
-			// Agent and background work from the controller starts lowered here too; anything else keeps normal priority.
-			const uam::platform::ScopedChildProcessClass process_class(uam::platform::ParseChildProcessClass(
-			    request.contains("processClass") && request["processClass"].is_string() ? request["processClass"].get_ref<const std::string&>() : std::string_view()));
-			if (!ProcessService().StartStdioProcess(process->fields, working_directory,
-			                                                arguments, &error, marked_environment))
+			catch (...)
 			{
-				abandon_start();
-				return ProcessError(request, "start_failed",
-				                    error.empty() ? "The remote process could not start." : error);
+				// The program may already run, and a start that never finishes can be neither used nor stopped: retire it, which ends it and frees its session.
+				{
+					std::scoped_lock lock(m_stateMutex);
+					if (const auto found = m_processes.find(session_id); found != m_processes.end() && found->second == process)
+						m_retiringProcesses.insert(m_processes.extract(found));
+				}
+				SweepExpiredTransientProcesses();
+				throw;
 			}
-			// Restart the lease once running; a slow spawn must not consume it before the first renewal.
-			RenewLease(*process);
-			StartDrainer(*process);
-			process->ready.store(true, std::memory_order_release);
-			return ProcessSuccess(request, {{"sessionId", session_id}, {"running", true},
-			                                {"inputSequence", 0}});
 		}
 
 		if (!request.contains("sessionId") || !request["sessionId"].is_string() ||
@@ -2289,13 +2319,14 @@ namespace uam::remote
 
 		if (type == "process.stop")
 		{
+			const bool graceful = request.value("graceful", false); // Read first: a wrong type must not cost the process its drainer.
 			process.drainer.request_stop();
 			if (process.drainer.joinable()) process.drainer.join();
 			std::string outcome = "forced";
 			int exit_code = -1;
 			{
 				std::scoped_lock lock(process.mutex);
-				if (request.value("graceful", false))
+				if (graceful)
 				{
 					platform::ObservedProcessStopResult result;
 					if (process.exited.load(std::memory_order_acquire))

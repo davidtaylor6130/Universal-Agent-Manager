@@ -59,6 +59,21 @@ namespace uam::uam_control_svn_mirror
 			if (!result.diagnostic.empty()) uam::diagnostics::Write("SVN mirror (agent request): " + result.diagnostic);
 			return {.error = result.error.empty() ? std::string(fallback) : result.error};
 		}
+
+		/// What a publish really wrote, as counts and revisions only, so the log can hold it too: "2 of 5 commits (r3 to r4)".
+		std::string PublishedSummary(const SvnGitPublishResult& published, std::size_t requested)
+		{
+			std::string text = std::to_string(published.published.size()) + " of " + std::to_string(requested) + (requested == 1 ? " commit" : " commits");
+			if (published.published.empty()) return text;
+			const long long first = published.published.front().second, last = published.published.back().second;
+			return text + " (r" + std::to_string(first) + (first == last ? std::string{} : " to r" + std::to_string(last)) + ")";
+		}
+
+		/// Written by the worker itself, so a stopped chat, a closed connection or a quitting app cannot lose the outcome.
+		void LogOutcome(std::string_view action, const std::string& chat_id, const SvnGitMirrorResult& result, const std::string& summary)
+		{
+			uam::diagnostics::Write("SVN mirror (agent request): " + std::string(action) + " for chat " + chat_id + (result.ok ? " finished: " : result.stopped ? " was stopped: " : " failed: ") + summary + ".");
+		}
 	}
 
 	bool IsSvnMirrorMethod(std::string_view method) { return method == "svn_pull" || method == "svn_publish" || method == "svn_publish_preview"; }
@@ -158,12 +173,14 @@ namespace uam::uam_control_svn_mirror
 			}
 			if (method == "svn_pull")
 			{
-				const SvnGitMirrorResult pulled = PullSvnGitMirrorChat(scope, target.repository, run);
+				const SvnGitMirrorResult pulled = PullSvnGitMirrorChat(scope, target.repository, target.branch, run);
+				LogOutcome("pull", chat.id, pulled, pulled.ok ? std::to_string(pulled.imported.size()) + " revisions imported" : "revisions already read are kept for the next pull");
+				if (pulled.stopped) return {.error = "Pulling from SVN was stopped. SVN and this chat's branch are unchanged; the next pull continues."};
 				if (!pulled.ok) return Failed(pulled, "Pulling from SVN failed.");
-				return {.ok = true,
-				        .result = {{"imported", pulled.imported}, {"revision", pulled.revision}, {"upstream", "svn/" + pulled.svn_path},
-				                   {"note", "Your branch and files are unchanged; rebase onto the upstream to bring the revisions in."}},
-				        .reason = "Pulled SVN revisions into the mirror."};
+				nlohmann::json reply{{"imported", pulled.imported}, {"revision", pulled.revision}, {"upstream", "svn/" + pulled.svn_path},
+				                     {"note", "Your branch and files are unchanged; rebase onto the upstream to bring the revisions in."}};
+				if (!pulled.warning.empty()) reply["warning"] = pulled.warning;
+				return {.ok = true, .result = std::move(reply), .reason = "Pulled SVN revisions into the mirror."};
 			}
 			const std::vector<std::string> commits = CommitList(arguments.value("commits", nlohmann::json::array()));
 			SvnGitPublishRequest request;
@@ -181,16 +198,19 @@ namespace uam::uam_control_svn_mirror
 			if (previewed.size() < commits.size() || !std::equal(commits.begin(), commits.end(), previewed.begin()))
 				return {.error = "Call svn_publish_preview first and pass its commits in that order (all of them, or the first few)."};
 			const SvnGitPublishResult published = PublishSvnGitMirrorChat(scope, target.repository, chat.id, target.branch, previewed, approved_svn_path, request, run);
+			const std::string summary = PublishedSummary(published, commits.size());
+			LogOutcome("publish", chat.id, published, summary + " in SVN");
 			nlohmann::json revisions = nlohmann::json::array();
 			for (const auto& [commit, revision] : published.published) revisions.push_back({{"commit", commit}, {"revision", revision}});
 			if (!published.ok)
 			{
 				WorkResult failed = Failed(published, "Publishing to SVN failed.");
+				if (published.stopped) failed.error = revisions.empty() ? "Publishing to SVN was stopped before anything was written; the commits stay on the branch." : "Publishing to SVN was stopped.";
 				if (published.changed) failed.error = "The branch's commits or its SVN path changed since the preview, so nothing was published. Call svn_publish_preview again; the user approves the new list.";
-				else if (!revisions.empty()) failed.error += " Already in SVN: " + std::to_string(revisions.size()) + " of the commits.";
+				else if (!revisions.empty()) failed.error += " Already in SVN: " + summary + ".";
 				return failed;
 			}
-			return {.ok = true, .result = {{"published", std::move(revisions)}}, .reason = "Published commits to SVN."};
+			return {.ok = true, .result = {{"published", std::move(revisions)}}, .reason = "Published " + summary + " to SVN."};
 		};
 	}
 }

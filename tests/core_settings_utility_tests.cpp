@@ -1150,9 +1150,37 @@ UAM_TEST(LaunchArgvRedactionHidesPrivateConfiguration)
 	const std::vector<std::string> argv{"codex", "-c", R"(mcp_servers.docs.env={"API_KEY" = "env-secret"})", "-c", R"(mcp_servers.docs.env_http_headers={"X-Api-Key" = "UAM_CENTRAL_MCP_HEADER_1"})",
 	    "-c", "developer_instructions=\"private\"", "-c", R"(mcp_servers.docs.command="/usr/bin/node")", "--settings", R"({"env":{"TOKEN":"settings-secret"}})", "--settings={}", "--model", "gpt"};
 	const std::vector<std::string> redacted = uam::launch_argv::Redacted(argv);
-	const std::vector<std::string> expected{"codex", "-c", "[private configuration]", "-c", "[private configuration]", "-c", "[private configuration]", "-c",
-	    R"(mcp_servers.docs.command="/usr/bin/node")", "--settings", "[private configuration]", "[private configuration]", "--model", "gpt"};
+	const std::vector<std::string> expected{"codex", "-c", "mcp_servers.docs.env=[private configuration]", "-c", "mcp_servers.docs.env_http_headers=[private configuration]",
+	    "-c", "[private configuration]", "-c", "mcp_servers.docs.command=[private configuration]", "--settings", "[private configuration]", "[private configuration]", "--model", "gpt"};
 	UAM_ASSERT(redacted == expected);
+
+	// An MCP server keeps its name and which setting was passed; only its switches and variable names are shown in full.
+	const std::vector<std::pair<std::string, std::string>> cases{
+	    {R"(mcp_servers.docs.args=["--api-key", "argument-secret"])", "mcp_servers.docs.args=[private configuration]"},
+	    {R"(mcp_servers.docs.url="https://user:url-secret@docs.example/mcp?key=url-secret")", "mcp_servers.docs.url=[private configuration]"},
+	    {R"(mcp_servers.docs.tool_timeout_sec=300)", "mcp_servers.docs.tool_timeout_sec=[private configuration]"},
+	    {R"(mcp_servers.docs.env.enabled="env-secret")", "mcp_servers.docs.env.enabled=[private configuration]"},
+	    {R"(mcp_servers.docs.enabled=true)", R"(mcp_servers.docs.enabled=true)"},
+	    {R"(mcp_servers.docs.env_vars=["DOCS_TOKEN", "DOCS_REGION"])", R"(mcp_servers.docs.env_vars=["DOCS_TOKEN", "DOCS_REGION"])"},
+	    {R"(mcp_servers.docs.default_tools_approval_mode="approve")", R"(mcp_servers.docs.default_tools_approval_mode="approve")"},
+	    {R"(mcp_servers.docs.enabled=true -c mcp_servers.docs.command="node")", "[private configuration]"},
+	    {R"(instructions="private words")", "[private configuration]"},
+	};
+	for (const auto& [argument, shown] : cases) UAM_ASSERT_EQ(uam::launch_argv::Redacted({"codex", "-c", argument})[2], shown);
+
+	// The other providers' inline forms, a worker's prompt and a remote terminal's encoded launch.
+	const std::vector<std::string> other = uam::launch_argv::Redacted({"claude", "--mcp-config", R"({"mcpServers":{"docs":{"args":["inline-secret"]}}})",
+	    "--append-system-prompt", "typed-instructions", "--resume", "session-1", "--", "Summarise this chat.\nprivate message"});
+	UAM_ASSERT(other == (std::vector<std::string>{"claude", "--mcp-config", "[private configuration]", "--append-system-prompt", "[private configuration]",
+	    "--resume", "session-1", "--", "[private configuration]"}));
+	for (const char* option : {"-p", "--prompt", "--system-prompt", "--append-subagent-system-prompt"})
+		UAM_ASSERT_EQ(uam::launch_argv::Redacted({"copilot", option, "one line prompt"})[2], std::string("[private configuration]"));
+	UAM_ASSERT_EQ(uam::launch_argv::Redacted({"copilot", "--prompt=one line prompt"})[1], std::string("[private configuration]"));
+	UAM_ASSERT_EQ(uam::launch_argv::Redacted({"codex", "-p", "work"})[2], std::string("work"));
+	UAM_ASSERT_EQ(uam::launch_argv::Redacted({"claude", "--mcp-config", "/tmp/launch/mcp.json"})[2], std::string("/tmp/launch/mcp.json"));
+	const std::vector<std::string> remote = uam::launch_argv::Redacted({"ssh", "-tt", "build-host", "~/.uam/runner/5.3.0/uam-runner terminal eyJhcmd2IjpbXX0="});
+	UAM_ASSERT_EQ(remote[3], std::string("~/.uam/runner/5.3.0/uam-runner terminal [private configuration]"));
+	UAM_ASSERT_EQ(uam::launch_argv::Redacted({"ssh", "~/.uam/uam-runner terminal --channel terminal-1"})[1], std::string("~/.uam/uam-runner terminal --channel terminal-1"));
 }
 
 UAM_TEST(SettingsStoreRejectsPartialNumericValuesAndParsesStrictBooleans)
@@ -2645,6 +2673,19 @@ UAM_TEST(RemoteHelperUpdateBlocksEveryRemoteCleanupState)
 	UAM_ASSERT(body.find("remote_vcs_operation_leases_by_host_id") != std::string::npos);
 	UAM_ASSERT(body.find("!lease->second.expired()") != std::string::npos);
 
+	// Branch work over SSH holds the host too: listing and checking while they run, a create or switch from queueing to its end.
+	const std::string branch_source = ReadFile(source_root / "src/cef/chat_branch_handlers.cpp");
+	for (const auto& [method, hold] : {std::pair{"HandleListChatBranches", "remote_vcs.Hold(remote_vcs_lease)"}, std::pair{"HandleSwitchChatBranch", "remote_vcs.Hold(remote_vcs_lease)"},
+	         std::pair{"ContinueSwitchChatBranch", ".Hold(request->remote_vcs_lease)"}})
+	{
+		const std::size_t begin = branch_source.find(std::string("void UamQueryHandler::") + method + "(");
+		UAM_ASSERT(begin != std::string::npos);
+		const std::string handler = branch_source.substr(begin, branch_source.find("\nvoid UamQueryHandler::", begin + 1) - begin);
+		UAM_ASSERT(handler.find("QueueRemoteVcsWork(m_app, request->chat.execution_host_id)") != std::string::npos);
+		UAM_ASSERT(handler.find(hold) != std::string::npos);
+		UAM_ASSERT(handler.find("kRemoteHelperSetupRunning") != std::string::npos);
+	}
+
 	const std::string vcs_source = ReadFile(source_root / "src/cef/vcs_handlers.cpp");
 	for (const char* method : {"HandleGetVcsCommitStatus", "HandleGetVcsFileDiff", "HandleCommitVcsChanges", "HandleGenerateVcsCommitMessage"})
 	{
@@ -3013,6 +3054,10 @@ UAM_TEST(SharedAsciiStringUtilitiesBackStrictParsing)
 	UAM_ASSERT_EQ(uam::strings::Utf8Prefix("a😀", 4), std::string_view("a"));
 	UAM_ASSERT_EQ(uam::strings::Utf8Suffix("😀b", 4), std::string_view("b"));
 	UAM_ASSERT_EQ(uam::strings::Utf8Prefix("a\x80\x80\x80\x80\x80", 5).size(), std::size_t{2}); // Non-UTF-8 input never collapses to empty.
+	for (const char* text : {"", "plain", "caf\xC3\xA9", "\xE2\x82\xAC", "\xF0\x9F\x98\x80"})
+		UAM_ASSERT(uam::strings::IsValidUtf8(text));
+	for (const char* text : {"caf\xE9", "\x80", "\xC3", "\xC0\xAF", "\xE0\x80\xAF", "\xED\xA0\x80", "\xF4\x90\x80\x80", "\xF0\x9F\x98"})
+		UAM_ASSERT(!uam::strings::IsValidUtf8(text));
 	UAM_ASSERT_EQ(uam::strings::TrimAndLowerAscii(padded), std::string("yes"));
 	UAM_ASSERT_EQ(uam::strings::ToLowerAscii(std::string_view("xxMiXeDyy").substr(2, 5)), std::string("mixed"));
 	UAM_ASSERT_EQ(uam::strings::TrimAndLowerAscii(std::string_view("xx  CoDeX  yy").substr(2, 9)), std::string("codex"));
@@ -3327,6 +3372,16 @@ UAM_TEST(CommandSafetyClassifiesReadsWritesNetworkAndTierEnforcement)
 	UAM_ASSERT_EQ(ClassifyCommand("npm test"), RiskLevel::Warn);
 	UAM_ASSERT_EQ(ClassifyCommand("make build"), RiskLevel::Warn);
 	UAM_ASSERT_EQ(ClassifyCommand("mkdir build"), RiskLevel::Warn);
+	// The program is found through quotes, options before the verb, runners and blocks.
+	for (const char* command : {"\"npm\" install lodash", "npm --prefix app install", "npm --prefix=app install", "npm -C app i lodash", "npm --silent ci", "\"git\" reset --hard", "'rm' -rf build",
+	         "\"rm\" -rf build", "uv pip install x", "uv tool install x", "pip --quiet install x", "yarn", "yarn workspace app add x", "cargo +nightly install x", "npm exec x", "npm dlx x",
+	         "uv run git reset --hard", "uv run --with x rm -rf build", "poetry run python x.py", "hatch run rm x", "arch -x86_64 rm -rf build", "trap 'rm x' EXIT", "coproc rm x",
+	         "try { rm x }", "ForEach-Object { rm x }", "timeout 60 npm --prefix app install", "setsid rm x", "watch rm x", "cmd /d /c del x", "git-push", "hub push",
+	         "$TOOL x", "\"$TOOL\" x", "%TOOL% x", "npm \"install", "echo 'https://example.invalid'"})
+		if (ClassifyCommand(command) != RiskLevel::WarnHigh) throw TestFailure("Not high risk: " + std::string(command));
+	for (const char* command : {"npm run install-check", "npm --prefix app test", "npm --silent run build", "npm run ci", "\"npm\" test", "uv run pytest", "uv run ruff check src", "poetry run pytest -k rm",
+	         "yarn test", "yarn workspace app test", "cargo test add", "timeout 60 npm test", "echo rm", "mkdir git", "make -C app all", "tmux ls", "flock rm echo x"})
+		if (ClassifyCommand(command) != RiskLevel::Warn) throw TestFailure("Not left to the reviewer: " + std::string(command));
 
 	UAM_ASSERT(!RequiresApproval(Tier::Off));
 	UAM_ASSERT(!RequiresApproval(Tier::AcceptEdits));
@@ -3415,7 +3470,30 @@ UAM_TEST(CommandSafetyDecisionScopesAcceptEditsAndSendsHighRiskToTheUser)
 	UAM_ASSERT_EQ(decide("aiReview", "edit", {{"file_path", "src/main.cpp"}}).safety_risk, std::string("warn"));
 	UAM_ASSERT_EQ(decide("aiReview", "edit", {{"file_path", "../outside.txt"}}).safety_risk, std::string("warn_high"));
 	UAM_ASSERT_EQ(decide("aiReview", "edit", {{"file_path", ".zshrc"}}).safety_risk, std::string("warn_high"));
+	// Reads and searches inside the workspace stay unrated, so rules and the reviewer may decide them.
 	UAM_ASSERT(decide("aiReview", "read", {{"file_path", "src/main.cpp"}}).safety_risk.empty());
+	UAM_ASSERT(decide("aiReview", "read", {{"absolute_path", uam::paths::PortablePathString(workspace / "src" / "main.cpp")}}).safety_risk.empty());
+	UAM_ASSERT(decide("aiReview", "search", {{"pattern", "TODO"}}).safety_risk.empty());
+	UAM_ASSERT(decide("aiReview", "search", {{"pattern", "TODO"}, {"path", "src"}, {"glob", "**/*.cpp"}}).safety_risk.empty());
+	UAM_ASSERT(decide("aiReview", "other", {{"name", "/etc/hosts"}, {"note", "../outside.txt"}}).safety_risk.empty());
+	// Anything that names a place outside it, or UAM's own data, goes to the user, and so does a read that names nothing.
+	const std::string outside = uam::paths::PortablePathString(temp.root / "outside.txt");
+	for (const auto& [kind, input] : std::vector<std::pair<std::string, nlohmann::json>>{
+	         {"read", {{"file_path", outside}}}, {"read", {{"filePath", "../outside.txt"}}}, {"read", {{"absolute_path", outside}}}, {"read", {{"path", "~/notes.txt"}}},
+	         {"read", {{"paths", {"src/main.cpp", outside}}}}, {"read", {{"locations", {{{"path", outside}}}}}}, {"read", {{"file_path", "uam-data/settings.json"}}},
+	         {"read", nlohmann::json::object()}, {"search", {{"pattern", "TODO"}, {"path", ".."}}}, {"search", {{"dir_path", outside}}}, {"search", {{"pattern", "../*"}}},
+	         {"other", {{"path", outside}}}, {"other", {{"repo_path", outside}}}, {"other", {{"cwd", ".."}}}, {"other", {{"patterns", {uam::paths::PortablePathString(temp.root / "*")}}}}, {"think", {{"file_path", outside}}}})
+	{
+		const uam::AcpPendingPermissionState rated = decide("aiReview", kind, input);
+		if (rated.safety_risk != "warn_high" || !rated.safety_requires_approval) throw TestFailure("Not left for the user: " + kind + " " + input.dump());
+		for (const char* tier : {"off", "acceptEdits", "yolo"}) UAM_ASSERT(decide(tier, kind, input).safety_risk.empty());
+	}
+	// A workspace inside UAM's data folder, such as a chat's own worktree, is still that chat's workspace.
+	chat.workspace_directory = (app.data_root / "worktrees" / "chat").string();
+	fs::create_directories(chat.workspace_directory);
+	UAM_ASSERT(decide("aiReview", "read", {{"file_path", "main.cpp"}}).safety_risk.empty());
+	UAM_ASSERT_EQ(decide("aiReview", "read", {{"file_path", "../../settings.json"}}).safety_risk, std::string("warn_high"));
+	chat.workspace_directory = workspace.string();
 	// Every tier captures the read scope for the ceiling and replay.
 	const uam::AcpPendingPermissionState off = decide("off", "read", nlohmann::json::object());
 	UAM_ASSERT(!off.read_scope.workspace.empty());

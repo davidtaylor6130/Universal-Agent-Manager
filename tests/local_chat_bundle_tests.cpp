@@ -1388,6 +1388,31 @@ namespace
 	}
 }
 
+UAM_TEST(ImportedChatsKeepTheirMemoryLevelOrFollowTheSettings)
+{
+	TempDir temp("uam-import-memory-level");
+	const fs::path legacy = WriteV49DataRoot(temp.root / "legacy");
+	// The first chat was saved before chats had a memory level, and only mentions one in its text; the second was Off.
+	nlohmann::json document = V49ChatDocument("legacy-chat-a", "Old chat A", "legacy-folder");
+	document.erase("memory_level");
+	document["memory_enabled"] = true;
+	document["messages"][0]["content"] = "What does \"memory_level\": \"open\" do?";
+	UAM_ASSERT(uam::io::WriteTextFile(AppPaths::UamChatFilePath(legacy, "legacy-chat-a"), document.dump(2)));
+	const auto level = [](const fs::path& root, const std::string& id) { return ChatRepository::LoadLocalChat(root, id)->memory_level; };
+
+	const fs::path bundle = temp.root / "bundle";
+	UAM_ASSERT(uam::LocalChatBundleService::Export(legacy, bundle).ok);
+	const fs::path copied = temp.root / "copied";
+	UAM_ASSERT(uam::LocalChatBundleService::ImportLegacyDataRoot(copied, legacy).ok);
+	UAM_ASSERT_EQ(level(copied, "legacy-chat-a"), std::string("default"));
+	UAM_ASSERT_EQ(level(copied, "legacy-chat-b"), std::string("off"));
+
+	const fs::path shared = temp.root / "shared";
+	UAM_ASSERT(uam::LocalChatBundleService::Import(shared, bundle).ok);
+	UAM_ASSERT_EQ(level(shared, "legacy-chat-a"), std::string("default"));
+	UAM_ASSERT_EQ(level(shared, "legacy-chat-b"), std::string("off"));
+}
+
 UAM_TEST(LegacyDataRootImportCopiesV49ChatsOnceWithoutTouchingSource)
 {
 	TempDir temp("uam-legacy-data-root");

@@ -42,6 +42,7 @@ import type {
   CppChat,
   CppCliDebugState,
   CppDeletionProgress,
+  CppPendingDeletion,
   CppCliDebugTerminal,
   CppFolder,
   CppGoal,
@@ -1372,6 +1373,7 @@ export function sanitizeCppChat(value: unknown): CppChat | null {
       : undefined,
     memoryEnabled: memoryEnabledForLevel(value.memoryLevel, booleanOr(value.memoryEnabled, true)),
     memoryLevel: normalizeMemoryLevel(value.memoryLevel, booleanOr(value.memoryEnabled, true)),
+    memoryLevelInForce: isString(value.memoryLevelInForce) ? normalizeMemoryLevel(value.memoryLevelInForce, true, false) : undefined,
     smallModelMode: booleanOr(value.smallModelMode),
     memoryLastProcessedMessageCount: finiteNumberOr(value.memoryLastProcessedMessageCount, 0),
     memoryLastProcessedAt: isString(value.memoryLastProcessedAt) ? value.memoryLastProcessedAt : undefined,
@@ -1563,6 +1565,7 @@ export function sanitizeVcsCommitStatus(value: unknown): VcsCommitStatus | null 
                 deletions: finiteNumberOr(file.deletions, 0),
                 binary: booleanOr(file.binary),
                 contentFingerprint: stringOr(file.contentFingerprint),
+                ...(file.external === true ? { external: true } : {}),
               }]
             : []
         })
@@ -1697,6 +1700,7 @@ export function sanitizeSvnMirrorPullResult(value: unknown, fallbackError = ''):
     error: ok ? '' : stringOr(record.error) || fallbackError,
     imported: Array.isArray(record.imported) ? record.imported.filter((revision): revision is number => typeof revision === 'number' && Number.isSafeInteger(revision) && revision > 0) : [],
     revision: svnRevisionNumber(record.revision),
+    warning: ok ? stringOr(record.warning) : '',
   }
 }
 
@@ -2447,6 +2451,7 @@ export function sanitizeCppAppState(value: unknown): CppAppState | null {
     shellActionNotification: stringOr(value.shellActionNotification),
     statusLine: stringOr(value.statusLine),
     deletionProgress: sanitizeDeletionProgress(value.deletionProgress),
+    pendingDeletion: sanitizePendingDeletion(value.pendingDeletion) ?? null,
   }
 }
 
@@ -2463,6 +2468,14 @@ export function sanitizeDeletionProgress(value: unknown): CppDeletionProgress | 
     total: all,
     currentLabel: isString(value.currentLabel) ? value.currentLabel : undefined,
   }
+}
+
+/** null means nothing is pending; undefined means the value is absent or malformed, so a patch keeps the current one. */
+function sanitizePendingDeletion(value: unknown): CppPendingDeletion | null | undefined {
+  if (value === null) return null
+  if (!isRecord(value) || !isString(value.detail) || !value.detail.trim()) return undefined
+  if (!Number.isSafeInteger(value.attempt) || (value.attempt as number) < 1) return undefined
+  return { detail: value.detail, attempt: value.attempt as number, retrying: value.retrying === true }
 }
 
 function sanitizeProviderModelCatalogs(value: unknown): ProviderModelCatalog[] {
@@ -2736,5 +2749,6 @@ export function sanitizeCppStatePatch(value: unknown): CppStatePatch | null {
     timers: value.timers !== undefined ? sanitizeTimers(value.timers) : undefined,
     shellActionNotification: value.shellActionNotification !== undefined ? stringOr(value.shellActionNotification) : undefined,
     statusLine: value.statusLine !== undefined ? stringOr(value.statusLine) : undefined,
+    pendingDeletion: sanitizePendingDeletion(value.pendingDeletion),
   }
 }

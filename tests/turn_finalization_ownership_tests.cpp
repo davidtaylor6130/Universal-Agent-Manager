@@ -96,7 +96,7 @@ UAM_TEST(AsyncCheckpointKeepsNewQueuedIntentDurableAndRetriesOwnedMetadataBefore
 	chat.provider_id = "codex-cli";
 	chat.folder_id = "folder";
 	chat.workspace_directory = repo.string();
-	chat.memory_enabled = false;
+	chat.memory_enabled = false; chat.memory_level = "off";
 	chat.messages = {{MessageRole::User, "Change file.", "user-before"}, {MessageRole::Assistant, "Changed.", "assistant-before"}};
 	app.chats.push_back(chat);
 	UAM_ASSERT(uam::GitWorktreeService().CreateForChat(app, app.chats.front()).ok);

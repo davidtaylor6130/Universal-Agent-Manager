@@ -49,7 +49,7 @@ import type { ButtonVariant } from '../ui'
 import { useUpdateMonitor, type UpdateMonitor } from '../../hooks/useUpdateMonitor'
 import { FILE_MANAGER_NAME, matchShortcut, shortcutLabel } from '../../utils/shortcuts'
 import { focusActiveInput } from '../../utils/activeInputFocus'
-import { APP_FAILURE_EVENT, APP_NOTICE_RESOLVED_EVENT, reportAppFailure, type AppFailure } from '../../utils/appFailure'
+import { APP_FAILURE_EVENT, APP_NOTICE_RESOLVED_EVENT, reportAppFailure, reportAppNotice, resolveAppNotice, type AppFailure } from '../../utils/appFailure'
 import { reportPullRequestWatchNotices } from '../../utils/prWatchNotices'
 import { reportTimerNotices } from '../../utils/timerNotices'
 import { useNotificationClock, useNotificationTimes } from '../../hooks/useNotificationTimes'
@@ -926,6 +926,21 @@ export function AppShell() {
   useEffect(() => {
     reportTimerNotices(timerNotices, (chatId) => useAppStore.getState().sessions.find((candidate) => candidate.id === chatId)?.name)
   }, [timerNotices])
+  // Files a deletion could not remove. Each failed try is a new notice, so an earlier dismissal does not hide it.
+  const pendingDeletionNoticeId = useAppStore((s) => s.pendingDeletion ? `pending-deletion-${s.pendingDeletion.attempt}` : '')
+  const pendingDeletionDetail = useAppStore((s) => s.pendingDeletion?.detail ?? '')
+  const retryPendingDeletion = useAppStore((s) => s.retryPendingDeletion)
+  useEffect(() => {
+    if (!pendingDeletionNoticeId) return
+    reportAppNotice('Some deleted items could not be removed yet', 'warning', {
+      id: pendingDeletionNoticeId,
+      detail: pendingDeletionDetail,
+      actions: [{ label: 'Try again', run: retryPendingDeletion }],
+    })
+  }, [pendingDeletionNoticeId, pendingDeletionDetail, retryPendingDeletion])
+  useEffect(() => {
+    if (pendingDeletionNoticeId) return () => resolveAppNotice(pendingDeletionNoticeId)
+  }, [pendingDeletionNoticeId])
 
   const [dismissedNotificationIds, setDismissedNotificationIds] = useState<Set<string>>(() => new Set())
   const [updatesOpen, setUpdatesOpen] = useState(false)

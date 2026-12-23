@@ -16,6 +16,12 @@ This page records decisions already agreed with David. It also states whether th
 
 Do not mark either decision complete from documentation alone; completion requires the tracked review and user-test gates to clear.
 
+## Remove the browser companion
+
+**Agreed 2026-12-17:** David decided to “scrap the web app entirely”. The browser phone companion (the React phone shell at `/companion`, its browser transport, web manifest and service worker) is removed; the [native iPhone client](../phone-native.md) is UAM's phone interface. The companion server, pairing, tokens, HTTPS proxy and [protocol](../reference/companion-protocol.md) stay for the native client, and the pairing address keeps its `/companion` path, which the native client accepts. The server serves no files: every GET outside the automation API and its webhook route returns 404.
+
+**Implementation:** Implemented. Review and David's acceptance remain pending.
+
 ## Existing VCS panel
 
 **Decision, 2026-10-25:** David keeps the existing Git/SVN commit panel in V5 and asked for it to be fixed rather than removed (answer relayed through the V5 coordinator for the SVN support task). This resolves the 2026-10-16 discrepancy in which older release instructions excluded dedicated VCS panels. It keeps the existing panel only; new panel features such as branch, tag, revert, lock or changelist controls still need their own approval.

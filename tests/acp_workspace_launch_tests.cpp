@@ -29,7 +29,7 @@ namespace
 			chat.provider_id = "gemini-cli";
 			chat.workspace_directory = temp.root.string();
 			chat.approval_mode.clear();
-			chat.memory_enabled = false;
+			chat.memory_enabled = false; chat.memory_level = "off";
 			chat.messages.push_back({.role = MessageRole::User, .content = "Saved private history"});
 			app.chats.push_back(std::move(chat));
 			UAM_ASSERT(ChatRepository::SaveChat(app.data_root, app.chats.front()));
@@ -182,7 +182,7 @@ UAM_TEST(AcpPreparedSendToIdleWorktreeChatWaitsForItsOwnSave)
 	initial.native_session_id = "0b6a0d63-6a8e-4d4c-9d43-2f0c8f2a51e7";
 	initial.uam_agent_id = "build";
 	initial.approval_mode.clear();
-	initial.memory_enabled = false;
+	initial.memory_enabled = false; initial.memory_level = "off";
 	initial.workspace_directory = initial.workspace_source_directory = (temp.root / "source").string();
 	initial.workspace_worktree_directory = (temp.root / "worktree").string();
 	initial.workspace_isolation_kind = uam::paths::kGitWorktreeIsolationKind;
@@ -257,7 +257,7 @@ UAM_TEST(AcpRetryInIdleWorktreeChatWaitsForPendingSave)
 	initial.provider_id = "claude-cli";
 	initial.uam_agent_id = "build";
 	initial.approval_mode.clear();
-	initial.memory_enabled = false;
+	initial.memory_enabled = false; initial.memory_level = "off";
 	initial.created_at = initial.updated_at = "2026-11-17 12:32:00";
 	initial.workspace_directory = initial.workspace_source_directory = (temp.root / "source").string();
 	initial.workspace_worktree_directory = (temp.root / "worktree").string();
@@ -1050,6 +1050,97 @@ UAM_TEST(RemoteWorkspaceReferenceAdmissionSkipsOnlySettledFamilyChildren)
 		UAM_ASSERT(app.chats.front().workspace_worktree_directory.empty());
 	}
 }
+UAM_TEST(RemoteWorkspaceReferenceAdmissionJudgesFinishedChildByItsRetainedSession)
+{
+	// A finished child keeps its chat and its session in memory. Only work that session or its process still holds may
+	// stop the parent from sending; belonging to an agent run and having stopped are not work.
+	struct Case
+	{
+		std::string name;
+		bool running;
+		bool admitted;
+		std::function<void(uam::AppState&, ChatSession&, uam::AcpSessionState&)> arrange;
+	};
+	const auto attach = [](ChatSession& chat, uam::AcpSessionState& session)
+	{
+		chat.remote_process_exists = true;
+		chat.remote_process_control_token = session.remote_output_delivery_token = "private-helper-token";
+	};
+	const auto nothing = [](uam::AppState&, ChatSession&, uam::AcpSessionState&) {};
+	const std::vector<Case> cases = {
+	    {"idle running", true, true, nothing},
+	    {"idle running with its helper process", true, true, [&](auto&, auto& chat, auto& session) { attach(chat, session); }},
+	    {"stopped", false, true, nothing},
+	    {"stopped with identities kept after its process went", false, true, [](auto&, auto& chat, auto&)
+	        { chat.remote_process_control_token = "private-old-token"; chat.remote_active_turn_id = "private-old-turn"; }},
+	    {"active turn", true, false, [](auto&, auto&, auto& session) { session.processing = true; session.lifecycle_state = "processing"; }},
+	    {"starting", true, false, [](auto&, auto&, auto& session) { session.session_ready = false; session.lifecycle_state = "starting"; }},
+	    {"permission request", true, false, [](auto&, auto&, auto& session) { session.waiting_for_permission = true; }},
+	    {"unanswered provider request", true, false, [](auto&, auto&, auto& session) { session.pending_request_methods[7] = "session/load"; }},
+	    {"background task", true, false, [](auto&, auto&, auto& session) { session.claude_live_background_task_ids.insert("private-task"); }},
+	    {"background task after stopping", false, false, [](auto&, auto&, auto& session) { session.claude_live_background_task_ids.insert("private-task"); }},
+	    {"queued input", true, false, [](auto&, auto&, auto& session) { session.queued_user_prompts.emplace_back().id = "private-queued"; }},
+	    {"queued input after stopping", false, false, [](auto&, auto& chat, auto&) { chat.acp_queued_prompts.emplace_back().id = "private-queued"; }},
+	    {"undelivered input", false, false, [](auto&, auto& chat, auto&) { chat.remote_prompt_delivery_id = "private-delivery"; }},
+	    {"follow-up being prepared", false, false, [](auto& app, auto& chat, auto&) { app.managed_followups.emplace(chat.agent_run_id, nullptr); }},
+	    {"reconnect", false, false, [](auto&, auto&, auto& session) { session.reconnect_pending = true; }},
+	    {"saved reconnect", false, false, [](auto&, auto& chat, auto&) { chat.remote_turn_reconnect_pending = true; }},
+	    {"turn recovery", true, false, [](auto&, auto&, auto& session) { session.recovering_remote_turn = true; }},
+	    {"process recovery", true, false, [](auto&, auto&, auto& session) { session.recovering_remote_process = true; }},
+	    {"stop in progress", false, false, [](auto&, auto&, auto& session) { session.remote_stop_pending = true; }},
+	    {"local stop in progress", true, false, [](auto&, auto&, auto& session) { session.local_stop_pending = true; }},
+	    {"unconfirmed stop", false, false, [](auto&, auto&, auto& session) { session.remote_stop_unconfirmed = true; }},
+	    {"stop still owning the process", false, false, [](auto& app, auto& chat, auto&)
+	        { app.pending_acp_remote_stops.push_back(std::make_unique<uam::PendingAcpRemoteStop>()); app.pending_acp_remote_stops.back()->chat_id = chat.id; }},
+	    {"helper process left behind by a stopped session", false, false, [&](auto&, auto& chat, auto& session) { attach(chat, session); }},
+	    {"helper process of another runtime", true, false, [&](auto&, auto& chat, auto& session)
+	        { attach(chat, session); session.remote_output_delivery_token = "private-other-token"; }},
+	    {"helper process still holding a turn", true, false, [&](auto&, auto& chat, auto& session)
+	        { attach(chat, session); chat.remote_active_turn_id = "private-turn"; }},
+	};
+	for (const Case& entry : cases)
+	{
+		WorkspacePromptFixture fixture;
+		const std::shared_ptr<uam::WorktreeLaunchPreparationTask> task = SeedRemoteWorkspaceTask(fixture);
+		uam::AppState& app = fixture.app;
+		const ChatSession parent = app.chats.front();
+		uam::PreparedLaunchWorktree prepared{{.ok = true}, task->original};
+		prepared.metadata.workspace_isolation_kind = uam::paths::kGitWorktreeIsolationKind;
+		prepared.metadata.workspace_source_directory = "C:/Users/private/Source";
+		prepared.metadata.workspace_worktree_directory = "C:/Users/private/uam-worktree-0123456789abcdef";
+		prepared.metadata.workspace_branch_name = "uam/0123456789abcdef";
+		prepared.metadata.workspace_base_ref = std::string(40, 'a');
+		AgentRun run;
+		run.id = "run-finished";
+		run.root_chat_id = parent.id;
+		run.transcript_chat_id = "private-finished-child";
+		run.provider_id = "claude-cli";
+		run.status = "completed";
+		app.agent_runs.push_back(run);
+		ChatSession child;
+		child.id = run.transcript_chat_id;
+		child.provider_id = run.provider_id;
+		child.execution_host_id = parent.execution_host_id;
+		child.agent_run_id = run.id;
+		child.workspace_directory = prepared.metadata.workspace_worktree_directory;
+		child.workspace_source_directory = prepared.metadata.workspace_source_directory;
+		app.chats.push_back(std::move(child));
+		auto session = std::make_unique<uam::AcpSessionState>();
+		session->chat_id = run.transcript_chat_id;
+		session->provider_id = run.provider_id;
+		session->managed_agent_run_id = run.id;
+		session->running = session->session_ready = entry.running;
+		session->lifecycle_state = entry.running ? "ready" : "stopped";
+		entry.arrange(app, app.chats.back(), *session);
+		app.acp_sessions.push_back(std::move(session));
+		task->prepared = std::move(prepared);
+		(void)uam::PollWorktreeLaunchPreparations(app);
+		const bool admitted = task->merged && task->error.empty();
+		const bool refused = !task->merged && task->error.find(run.transcript_chat_id) != std::string::npos;
+		if (entry.admitted ? !admitted : !refused) uam_test::Fail(entry.name.c_str(), __FILE__, __LINE__);
+	}
+}
+
 UAM_TEST(RemoteWorkspaceReferenceAdmissionSkipsExpiredRunChildBySavedRootLink)
 {
 	// Issue #998: a finished child whose run record expired is recognised only by the root link saved at its birth.

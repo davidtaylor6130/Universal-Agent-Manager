@@ -27,6 +27,7 @@
 #include "app/svn_git_mirror_service.h"
 #include "remote/runner_client.h"
 
+#include <array>
 #include <atomic>
 #include <fstream>
 #include <functional>
@@ -130,6 +131,8 @@ namespace uam
 		using vcs_command::CommandOutputAndError;
 		using vcs_command::CommandOutputAndErrorOr;
 		using vcs_command::CommandSucceeded;
+		using vcs_command::GitPathList;
+		using vcs_command::GitRawChange;
 		using vcs_command::IsGitObjectId;
 		using vcs_command::kVcsCommandTimeoutMs;
 		using vcs_command::RunCommand;
@@ -564,6 +567,31 @@ namespace uam
 			return false;
 		}
 
+		/// `git clone` does not take a repository's own ignore rules along, so a branched chat's snapshot gets its parent's.
+		bool CopySnapshotExcludes(const std::filesystem::path& parent, const std::filesystem::path& repository, std::string& error)
+		{
+			const std::filesystem::path rules = parent / ".git" / "info" / "exclude";
+			if (!uam::paths::PathExistsNoThrow(rules)) return true;
+			std::error_code ec;
+			if (paths::CreateDirectoriesNoThrow(repository / ".git" / "info", &ec) &&
+			    std::filesystem::copy_file(rules, repository / ".git" / "info" / "exclude", std::filesystem::copy_options::overwrite_existing, ec)) return true;
+			error = "Could not copy the source chat's ignore rules to the new snapshot.";
+			return false;
+		}
+
+		/// The settings every managed snapshot repository needs, for a new one and for one cloned from a parent chat's.
+		bool ConfigureSnapshotRepository(const std::filesystem::path& repository, std::string& error, std::stop_token stop = {})
+		{
+			return GitCommand(repository, "config user.email uam@local.invalid", &error, stop) && GitCommand(repository, "config user.name UAM", &error, stop) &&
+			    GitCommand(repository, "config core.autocrlf false", &error, stop) && GitCommand(repository, "config core.symlinks true", &error, stop);
+		}
+
+		/// A plain `git rebase` (or `git pull --rebase`) in a chat on the SVN mirror brings pulled SVN revisions in.
+		void SetSvnMirrorUpstream(const std::filesystem::path& repository, const std::string& upstream_ref, const std::string& branch)
+		{
+			(void)GitCommand(repository, "branch --set-upstream-to=" + uam::shell::EscapeArg(upstream_ref.substr(std::string_view("refs/remotes/").size())) + " " + uam::shell::EscapeArg(branch));
+		}
+
 		/// skipped_links lists links left out because they leave the workspace; unreadable_repositories lists nested
 		/// folders copied whole because Git could not read their ignore rules.
 		bool CollectSnapshotFiles(const AppState& app, const std::filesystem::path& source_root, bool source_is_git, std::vector<SnapshotFile>& files, std::string& error,
@@ -931,31 +959,203 @@ namespace uam
 			return left.eof() && right.eof();
 		}
 
-		bool ManagedSourceHasConflicts(const std::filesystem::path& repository, const std::filesystem::path& source, const std::filesystem::path& worktree, const std::string& base_ref, std::string& error)
+		/// `git diff` against `args` as one entry per path, never shortened by a rename, a quoted name or a submodule setting.
+		bool GitRawDiff(const std::filesystem::path& repository, const std::string& args, std::vector<GitRawChange>& changes, std::string& error)
 		{
-			std::string changed;
-			if (!GitOutput(worktree, "diff --cached --name-only --diff-filter=ACDMRTUXB " + uam::shell::EscapeArg(base_ref), &changed, &error))
+			const ProcessExecutionResult result = RunCommand(BuildGitCommandInDirectory(repository, "-c diff.relative=false diff --raw --no-renames --no-abbrev -z --ignore-submodules=none " + args));
+			if (!CommandSucceeded(result) || result.output_truncated)
 			{
-				return true;
+				error = result.output_truncated ? "The chat's changes are too many to port as one patch." : CommandOutputAndErrorOr(result, "Git could not list the chat's changes.");
+				return false;
 			}
-			std::istringstream paths(changed);
-			std::string relative_text;
-			while (std::getline(paths, relative_text))
+			changes = vcs_command::ParseGitRawDiff(result.output);
+			return true;
+		}
+
+		/// Where the chat's branch and the source folder's branch last shared a commit: everything after it on the chat's
+		/// side is the chat's own work. The commit the chat started from is not used, as the source may lack it or have moved on.
+		bool SharedPortBase(const std::filesystem::path& source, const std::filesystem::path& worktree, std::string& base, std::string& error, std::stop_token stop = {})
+		{
+			std::string source_sha;
+			if (!GitOutput(source, "rev-parse HEAD", &source_sha, &error, stop)) return false;
+			if (GitOutput(worktree, "merge-base " + uam::shell::EscapeArg(source_sha) + " HEAD", &base, &error, stop) && IsGitObjectId(base)) return true;
+			if (error.empty()) error = "The chat's branch and the source folder's branch share no commit, so its changes cannot be ported back.";
+			return false;
+		}
+
+		/// Replaces a file's text in place, so its permissions stay.
+		bool RewriteFile(const std::filesystem::path& path, const std::string& text)
+		{
+			std::ofstream file(path, std::ios::binary | std::ios::trunc);
+			file << text;
+			file.close();
+			return !file.fail();
+		}
+
+		/// A source file whose expanded SVN keywords are contracted while the patch applies, as the mirror stores them.
+		struct ContractedSourceFile
+		{
+			std::filesystem::path path;
+			std::string original;
+			std::string contracted;
+		};
+
+		/// True when the source file still holds what the chat's branch started from, read from Git: an SVN mirror's
+		/// repository has no checked-out copy to compare with.
+		bool SourceMatchesMirror(const std::filesystem::path& repository, const std::filesystem::path& source, const GitRawChange& change, std::vector<ContractedSourceFile>& contracted)
+		{
+			const std::filesystem::path path = source / uam::paths::PathFromUtf8(change.path);
+			std::error_code ec;
+			const std::filesystem::file_status status = std::filesystem::symlink_status(path, ec);
+			if (!std::filesystem::exists(status)) return status.type() == std::filesystem::file_type::not_found && change.old_mode == "000000";
+			if (change.old_mode == "000000") return false;
+			const bool link = change.old_mode == "120000";
+			if (link != std::filesystem::is_symlink(status) || (!link && !std::filesystem::is_regular_file(status))) return false;
+			// By object id first, so a file too large to capture still compares.
+			std::string id;
+			if (!link && GitOutput(repository, "hash-object --no-filters -- " + uam::shell::EscapeArg(uam::paths::Utf8PathString(path)), &id) && id == change.old_id) return true;
+			const ProcessExecutionResult stored = RunCommand(BuildGitCommandInDirectory(repository, "cat-file blob " + uam::shell::EscapeArg(change.old_id)));
+			if (link) return CommandSucceeded(stored) && uam::paths::PortablePathString(std::filesystem::read_symlink(path, ec)) == stored.output && !ec;
+			const ProcessExecutionResult keywords = RunSvn(source, {"propget", "svn:keywords", "--non-interactive", "--", change.path + "@"}, kVcsCommandTimeoutMs);
+			ContractedSourceFile file{path, {}, {}};
+			if (!CommandSucceeded(stored) || !CommandSucceeded(keywords) || !uam::io::TryReadTextFile(path, file.original)) return false;
+			file.contracted = file.original;
+			if (!ContractSvnKeywords(file.contracted, keywords.output) || file.contracted != stored.output) return false;
+			contracted.push_back(std::move(file));
+			return true;
+		}
+
+		bool ManagedSourceHasConflicts(const std::filesystem::path& repository, const std::filesystem::path& source, const std::vector<GitRawChange>& changes, const bool mirror, std::vector<ContractedSourceFile>& contracted, std::string& error)
+		{
+			for (const GitRawChange& change : changes)
 			{
-				const std::filesystem::path relative = uam::paths::PathFromUtf8(relative_text);
+				const std::filesystem::path relative = uam::paths::PathFromUtf8(change.path);
 				if (HasUnsafeSnapshotName(relative) || IsExcludedSnapshotPath(relative))
 				{
-					diagnostics::Write("[Worktree port] Chat changes contain an unsafe path: " + relative_text);
+					diagnostics::Write("[Worktree port] Chat changes contain an unsafe path: " + change.path);
 					error = "The chat changes include an unsafe file path.";
 					return true;
 				}
-				if (!FilesHaveSameContents(repository / relative, source / relative))
+				if (mirror ? !SourceMatchesMirror(repository, source, change, contracted) : !FilesHaveSameContents(repository / relative, source / relative))
 				{
 					error = "Source changed after the isolation baseline at " + uam::paths::PortablePathString(relative) + "; resolve that conflict before porting.";
 					return true;
 				}
 			}
 			return false;
+		}
+
+		/// The folders `tree` tracks files in, or the submodules it names.
+		bool TrackedFolders(const std::filesystem::path& worktree, const std::string& tree, const bool submodules, std::vector<std::string>& folders)
+		{
+			const ProcessExecutionResult listed = RunCommand(BuildGitCommandInDirectory(worktree, "ls-tree -r -d -z " + uam::shell::EscapeArg(tree)));
+			if (!CommandSucceeded(listed) || listed.output_truncated) return false;
+			for (const std::string& entry : GitPathList(listed.output))
+			{
+				// `<mode> <type> <id>\t<path>`
+				const std::size_t tab = entry.find('\t');
+				if (tab != std::string::npos && entry.starts_with(GitRawChange::kSubmoduleMode) == submodules) folders.push_back(entry.substr(tab + 1));
+			}
+			return true;
+		}
+
+		/// Names what a patch cannot carry: nested repositories and submodule work. Empty when the staged changes are complete.
+		std::string UnportableWork(const std::filesystem::path& worktree, const std::vector<GitRawChange>& staged, const bool snapshot)
+		{
+			std::vector<GitRawChange> unstaged;
+			std::string error;
+			// Everything is staged by now, so what still differs is work inside a submodule.
+			if (!GitRawDiff(worktree, "-- . " + uam::shell::EscapeArg(":(exclude).UAM/attachments"), unstaged, error)) return error;
+			std::set<std::string> names;
+			for (const GitRawChange& change : staged) if (change.Submodule()) names.insert(change.path);
+			for (const GitRawChange& change : unstaged) names.insert(change.path);
+			// A repository made in a folder whose files are tracked here looks like ordinary edits to Git.
+			std::string tree;
+			std::vector<std::string> folders;
+			if (!GitOutput(worktree, "write-tree", &tree, &error) || !TrackedFolders(worktree, tree, false, folders)) return error.empty() ? "The worktree could not be checked for nested repositories." : error;
+			for (const std::string& folder : folders) if (uam::paths::PathExistsNoThrow(worktree / uam::paths::PathFromUtf8(folder) / ".git")) names.insert(folder);
+			if (names.empty()) return {};
+			return "The worktree has nested repositories or submodule changes that a patch cannot carry: " + vcs_command::NameSome({names.begin(), names.end()}) +
+			    ". Nothing was ported and the worktree was kept. Move a nested repository out of the worktree" +
+			    (snapshot ? ", then try again." : "; for submodule changes, commit them and port with Merge or Squash.");
+		}
+
+		/// What a port leaves behind: ignored files the source folder does not already hold, submodule folders with anything
+		/// in them, whose own branches and files Git does not list, and commits that only a branch or stash removed with the
+		/// worktree holds. False when they could not be listed.
+		bool WorkNotPorted(const std::filesystem::path& worktree, const std::filesystem::path& source, const std::string& branch, const std::string& base, const bool snapshot, std::vector<std::string>& left)
+		{
+			const ProcessExecutionResult ignored = RunCommand(BuildGitCommandInDirectory(worktree, "ls-files --others --ignored --exclude-standard --directory --no-empty-directory -z"));
+			if (!CommandSucceeded(ignored) || ignored.output_truncated) return false;
+			// UAM puts copies of chat input and provider setup here; anything else in the folder counts.
+			const auto uam_copy = [](const std::string& path)
+			{
+				return std::ranges::any_of(std::array{".UAM/attachments/", ".UAM/attached-skills/", ".UAM/provider-setup/", ".UAM/context/"}, [&](const std::string_view folder) { return path.starts_with(folder); });
+			};
+			std::error_code ec;
+			for (const std::string& path : GitPathList(ignored.output))
+			{
+				if (path == ".UAM/")
+				{
+					for (std::filesystem::directory_iterator it(worktree / ".UAM", ec), end; !ec && it != end; it.increment(ec))
+						if (const std::string child = path + uam::paths::Utf8PathString(it->path().filename()); !uam_copy(child + "/")) left.push_back(child);
+					if (ec) return false;
+					continue;
+				}
+				const std::filesystem::path relative = uam::paths::PathFromUtf8(path);
+				if (!uam_copy(path) && !(uam::paths::PathExistsNoThrow(source / relative) && FilesHaveSameContents(worktree / relative, source / relative))) left.push_back(path);
+			}
+			std::vector<std::string> submodules;
+			if (!TrackedFolders(worktree, "HEAD", true, submodules)) return false;
+			for (const std::string& path : submodules)
+			{
+				const std::filesystem::directory_iterator content(worktree / uam::paths::PathFromUtf8(path), ec);
+				if (!ec && content != std::filesystem::directory_iterator()) left.push_back(path);
+			}
+			// A snapshot's repository goes with its worktree; a real one only loses the chat's own branch.
+			if (!snapshot && branch.empty()) return true;
+			std::string refs;
+			if (!GitOutput(worktree, "for-each-ref --no-merged=HEAD " + (snapshot ? std::string("refs/heads refs/stash") : uam::shell::EscapeArg("refs/heads/" + branch)), &refs)) return false;
+			std::istringstream lines(refs);
+			for (std::string line; std::getline(lines, line);)
+			{
+				// `<id> <type>\t<ref>`
+				constexpr std::string_view heads = "refs/heads/";
+				const std::string ref = uam::strings::Trim(line.substr(std::min(line.size(), line.find('\t') + 1)));
+				// A branch still at the commit the chat started from, such as a snapshot's own, holds none of its work.
+				if (ref.empty() || line.starts_with(base + " ")) continue;
+				left.push_back(ref.starts_with(heads) ? "branch " + ref.substr(heads.size()) : "stashed changes");
+			}
+			return true;
+		}
+
+		/// Local files in the source folder that stand where the patch needs a folder, or in a folder it turns into a file.
+		/// Git's own check passes over both, and applying then stops half-way with files already removed.
+		std::vector<std::string> FilesInPatchWay(const std::filesystem::path& source, const std::vector<GitRawChange>& changes)
+		{
+			std::set<std::string> removed, in_the_way;
+			for (const GitRawChange& change : changes) if (change.new_mode == "000000") removed.insert(change.path);
+			std::error_code ec;
+			for (const GitRawChange& change : changes)
+			{
+				if (change.new_mode == "000000") continue;
+				for (std::size_t slash = change.path.find('/'); slash != std::string::npos; slash = change.path.find('/', slash + 1))
+				{
+					const std::string parent = change.path.substr(0, slash);
+					const std::filesystem::file_status status = std::filesystem::symlink_status(source / uam::paths::PathFromUtf8(parent), ec);
+					if (std::filesystem::is_directory(status)) continue;
+					if (std::filesystem::exists(status) && !removed.contains(parent)) in_the_way.insert(parent);
+					break;
+				}
+				const std::filesystem::path target = source / uam::paths::PathFromUtf8(change.path);
+				if (!std::filesystem::is_directory(std::filesystem::symlink_status(target, ec))) continue;
+				for (std::filesystem::recursive_directory_iterator it(target, ec), end; !ec && it != end; it.increment(ec))
+				{
+					const std::string inside = uam::paths::PortablePathString(it->path().lexically_relative(source));
+					if (!std::filesystem::is_directory(it->symlink_status(ec)) && !removed.contains(inside)) in_the_way.insert(inside);
+				}
+			}
+			return {in_the_way.begin(), in_the_way.end()};
 		}
 
 		bool SaveChat(AppState& app, const ChatSession& chat, std::string* error_out)
@@ -1112,8 +1312,10 @@ namespace uam
 			    (PhysicalWorktreeRootForChat(app, source, branch, physical, error) && actual == paths::AbsolutePathNoThrow(physical).lexically_normal());
 		}
 
+		/// Returns the chat to its source folder and removes its worktree, or with `keep_worktree` leaves the worktree and its
+		/// branch on disk for the files only it holds.
 		bool ClearWorktreeIsolation(AppState& app, ChatSession& chat, const GitWorktreeStatus& status, std::string* error_out,
-		    const std::function<void(GitWorktreeCleanupStage)>& observe)
+		    const std::function<void(GitWorktreeCleanupStage)>& observe, const bool keep_worktree = false)
 		{
 			const std::filesystem::path source = SourcePathFromStatusOrChat(app, chat, status);
 			const std::filesystem::path repository = status.managed_repository ? ManagedRepositoryRoot(app, source, chat.id) : source;
@@ -1162,13 +1364,13 @@ namespace uam
 			if (!current()) return false;
 			if (observe) observe(GitWorktreeCleanupStage::BeforeWorktreeRemoval);
 			if (!current()) return false;
-			if (!worktree.empty() && uam::paths::PathExistsNoThrow(worktree) &&
+			if (!keep_worktree && !worktree.empty() && uam::paths::PathExistsNoThrow(worktree) &&
 			    !GitCommand(repository, "worktree remove --force " + uam::shell::EscapeArg(uam::paths::Utf8PathString(worktree)), error_out))
 				return interrupted();
 			if (observe) observe(GitWorktreeCleanupStage::AfterWorktreeRemoval);
 			if (!current()) return interrupted();
 			const std::string branch_name = BranchNameFromStatusOrChat(status, chat);
-			if (!branch_name.empty() && OriginalWorktreeBranchPath(app, source, worktree, branch_name, chat.id))
+			if (!keep_worktree && !branch_name.empty() && OriginalWorktreeBranchPath(app, source, worktree, branch_name, chat.id))
 			{
 				// An already absent owned branch is an idempotent retry, not a reason to hide a
 				// different Git error (including a branch checked out by another worktree).
@@ -1196,7 +1398,16 @@ namespace uam
 			// Metadata commit is the completion boundary. A snapshot is retired only afterward,
 			// under the same recognized tombstone name used by retention. Failed retirement
 			// leaves a complete unreferenced baseline for ordinary retention, never a partial one.
-			if (status.managed_repository && uam::paths::PathExistsNoThrow(repository))
+			if (keep_worktree && status.managed_repository)
+			{
+				// The kept worktree needs its repository, whose folder name the chat's next snapshot would need too.
+				const std::filesystem::path kept = ManagedRepositoryRoot(app, source, chat.id + "-" + uam::time::SystemEpochMicrosecondsTokenNow());
+				std::error_code ec;
+				std::filesystem::rename(repository, kept, ec);
+				std::string repair_error = ec.message();
+				if (ec || !GitCommand(kept, "worktree repair", &repair_error)) diagnostics::Write("[Worktree] Could not move the repository of a kept worktree: " + repair_error);
+			}
+			else if (status.managed_repository && uam::paths::PathExistsNoThrow(repository))
 			{
 				const auto tombstone = repository.parent_path() / (std::string(kManagedSnapshotTombstonePrefix) +
 				    uam::paths::Utf8PathString(repository.filename()).substr(std::string_view("managed-repository-").size()));
@@ -2331,6 +2542,7 @@ namespace uam
 			}
 			override_head = created.start_commit;
 			svn_mirror_upstream = created.upstream_remote_ref;
+			snapshot_warning = created.warning;
 		}
 		else if (managed_repository)
 		{
@@ -2376,10 +2588,7 @@ namespace uam
 				uam::paths::RemoveAllNoThrow(repository, &cleanup_error);
 			};
 			if (!GitCommand(repository, "init", &result.message, stop) ||
-			    !GitCommand(repository, "config user.email uam@local.invalid", &result.message, stop) ||
-			    !GitCommand(repository, "config user.name UAM", &result.message, stop) ||
-			    !GitCommand(repository, "config core.autocrlf false", &result.message, stop) ||
-			    !GitCommand(repository, "config core.symlinks true", &result.message, stop) ||
+			    !ConfigureSnapshotRepository(repository, result.message, stop) ||
 			    !WriteSnapshotExcludes(repository, svn_ignored, result.message) ||
 			    !CopySnapshotFiles(files, repository, result.message) ||
 			    !GitCommand(repository, "add -A", &result.message, stop) ||
@@ -2470,8 +2679,7 @@ namespace uam
 			return result;
 		}
 
-		// A plain `git rebase` (or `git pull --rebase`) in the chat brings pulled SVN revisions in.
-		if (svn_mirror) (void)GitCommand(repository, "branch --set-upstream-to=" + uam::shell::EscapeArg(svn_mirror_upstream.substr(std::string_view("refs/remotes/").size())) + " " + uam::shell::EscapeArg(branch_name));
+		if (svn_mirror) SetSvnMirrorUpstream(repository, svn_mirror_upstream, branch_name);
 		const std::string previous_isolation_kind = chat.workspace_isolation_kind;
 		chat.workspace_isolation_kind = uam::paths::kGitWorktreeIsolationKind;
 		chat.workspace_source_directory = uam::paths::Utf8PathString(source_root);
@@ -2561,14 +2769,30 @@ namespace uam
 			result.message = "Could not create the worktree folder for this branch.";
 			return result;
 		}
-		if (managed_repository)
+		std::string svn_mirror_upstream;
+		const SvnGitMirrorRunner mirror_run = CreateSvnGitMirrorRunner();
+		if (managed_repository && !SvnGitMirrorOfChatRepository({app.data_root}, parent_repository, mirror_run).empty())
+		{
+			// A chat on the SVN mirror branches into another one, so the branch can pull and publish like its parent.
+			const SvnGitMirrorChatRepository created = BranchSvnGitMirrorChatRepository({app.data_root, source_root}, parent_repository, source.workspace_branch_name, checkpoint_sha, repository, mirror_run);
+			if (!created.ok)
+			{
+				if (!created.diagnostic.empty()) diagnostics::Write("[Worktree] SVN mirror: " + created.diagnostic);
+				(void)uam::paths::RemoveAllNoThrow(repository, &ec);
+				result.message = created.error;
+				return result;
+			}
+			svn_mirror_upstream = created.upstream_remote_ref;
+		}
+		else if (managed_repository)
 		{
 			const ProcessExecutionResult clone = RunCommand(uam::vcs::HardenedGitShellCommand("clone --no-hardlinks --quiet " +
 			    uam::shell::EscapeArg(uam::paths::Utf8PathString(parent_repository)) + " " +
 			    uam::shell::EscapeArg(uam::paths::Utf8PathString(repository))));
 			if (!CommandSucceeded(clone) ||
 			    !GitCommand(repository, "remote remove origin", &result.message) ||
-			    !GitCommand(repository, "config core.autocrlf false", &result.message))
+			    !ConfigureSnapshotRepository(repository, result.message) ||
+			    !CopySnapshotExcludes(parent_repository, repository, result.message))
 			{
 				if (!CommandSucceeded(clone)) result.message = CommandOutputAndErrorOr(clone, "Failed to clone the source chat's managed repository.");
 				(void)uam::paths::RemoveAllNoThrow(repository, &ec);
@@ -2589,6 +2813,7 @@ namespace uam
 			return result;
 		}
 
+		if (!svn_mirror_upstream.empty()) SetSvnMirrorUpstream(repository, svn_mirror_upstream, branch_name);
 		branch.workspace_isolation_kind = uam::paths::kGitWorktreeIsolationKind;
 		branch.workspace_source_directory = uam::paths::Utf8PathString(source_root);
 		branch.workspace_worktree_directory = uam::paths::Utf8PathString(worktree);
@@ -2905,7 +3130,7 @@ namespace uam
 			    !SamePortPath(uam::paths::PathFromUtf8(source_common), uam::paths::PathFromUtf8(worktree_common)) ||
 			    !GitOutput(worktree, "rev-parse --show-toplevel", &top, &result.message) ||
 			    !SamePortPath(uam::paths::PathFromUtf8(top), worktree) ||
-			    chat.workspace_base_ref.empty() || !GitCommand(worktree, "merge-base --is-ancestor " + uam::shell::EscapeArg(chat.workspace_base_ref) + " " + uam::shell::EscapeArg(worktree_sha), &result.message))
+			    chat.workspace_base_ref.empty())
 			{ result.message = "Workspace branch, baseline or repository ownership changed."; return result; }
 			for (const std::filesystem::path& directory : {source, worktree})
 			{
@@ -2920,7 +3145,9 @@ namespace uam
 				}
 			}
 			std::string common_base;
-			if (!GitOutput(source, "merge-base " + uam::shell::EscapeArg(source_sha) + " " + uam::shell::EscapeArg(worktree_sha), &common_base, &result.message)) return result;
+			if (!SharedPortBase(source, worktree, common_base, result.message, stop)) return result;
+			result.message = GitMergeOverwriteRefusal(LocalGitRunner(source, stop), worktree_sha);
+			if (!result.message.empty()) return result;
 			const std::filesystem::path receipt_root = app.data_root / ".worktree-ports";
 			if (uam::paths::IsLinkOrReparsePointNoThrow(receipt_root) || !uam::paths::CreateDirectoriesNoThrow(receipt_root))
 			{ result.message = "Could not create safe port operation storage."; return result; }
@@ -3083,7 +3310,7 @@ namespace uam
 
 			const std::filesystem::path source = SourcePathFromStatusOrChat(app, chat, result.status);
 			const std::filesystem::path worktree = WorktreePathFromStatus(result.status);
-			const std::string base_ref = uam::strings::Trim(result.status.base_ref);
+			std::string base_ref = uam::strings::Trim(result.status.base_ref);
 			if (base_ref.empty())
 			{
 				result.message = "Isolation baseline is missing.";
@@ -3102,39 +3329,76 @@ namespace uam
 					result.message = "Commit, stash or discard the source folder's uncommitted changes before porting chat changes.";
 					return result;
 				}
+				if (!SharedPortBase(source, worktree, base_ref, result.message)) return result;
+			}
+			// An SVN mirror's repository has nothing checked out, so it has no index.
+			const bool mirror = result.status.managed_repository && !uam::paths::PathExistsNoThrow(repository / ".git" / "index");
+			if (mirror)
+			{
+				// Rebasing onto pulled SVN revisions moves the chat's starting point past the recorded one. Only a branch that
+				// tracks SVN shows where to: another one could be the chat's own and hold work that is not in SVN.
+				std::string upstream, pulled;
+				if (GitOutput(worktree, "rev-parse --symbolic-full-name " + uam::shell::EscapeArg("@{upstream}"), &upstream) && upstream.starts_with("refs/remotes/svn/") &&
+				    GitOutput(worktree, "merge-base HEAD " + uam::shell::EscapeArg(upstream), &pulled) && IsGitObjectId(pulled)) base_ref = pulled;
 			}
 
 			if (!StageOutsideAttachmentCopies(worktree, &result.message))
 			{
 				return result;
 			}
-			if (result.status.managed_repository && ManagedSourceHasConflicts(repository, source, worktree, base_ref, result.message))
+			ProcessExecutionResult diff_result;
+			std::vector<ContractedSourceFile> contracted;
+			const bool complete = [&]
 			{
-				GitCommand(worktree, "reset --mixed HEAD");
+				std::vector<GitRawChange> staged;
+				if (!GitRawDiff(worktree, "--cached " + uam::shell::EscapeArg(base_ref), staged, result.message)) return false;
+				result.message = UnportableWork(worktree, staged, result.status.managed_repository);
+				if (!result.message.empty()) return false;
+				if (const std::vector<std::string> in_the_way = FilesInPatchWay(source, staged); !in_the_way.empty())
+				{
+					result.message = "Files in the source folder are in the way of the chat's changes: " + vcs_command::NameSome(in_the_way) + ". Move or rename them, then try again.";
+					return false;
+				}
+				if (result.status.managed_repository && ManagedSourceHasConflicts(repository, source, staged, mirror, contracted, result.message)) return false;
+				// Personal Git settings such as diff.noprefix must not change what git apply reads back.
+				diff_result = RunCommand(BuildGitCommandInDirectory(worktree, "diff --binary --no-color --no-ext-diff --no-textconv --src-prefix=a/ --dst-prefix=b/ --cached " + uam::shell::EscapeArg(base_ref)));
+				if (diff_result.output_truncated) result.message = "The chat's changes are too large to port as one patch.";
+				else if (!CommandSucceeded(diff_result)) result.message = CommandOutputAndErrorOr(diff_result, "Git could not write the chat's changes as a patch.");
+				return result.message.empty();
+			}();
+			// Whatever the outcome, the worktree's index goes back to the chat's own commit.
+			std::string reset_error;
+			if (!GitCommand(worktree, "reset --mixed HEAD", &reset_error) && complete)
+			{
+				result.message = reset_error;
 				return result;
 			}
+			if (!complete) return result;
 
-			ProcessExecutionResult diff_result = RunCommand(BuildGitCommandInDirectory(worktree, "diff --binary --cached " + uam::shell::EscapeArg(base_ref)));
-			if (!CommandSucceeded(diff_result))
+			// Removing the worktree deletes what the patch does not carry, so it stays when it holds any such work.
+			const auto return_to_source = [&](const std::string& message)
 			{
-				result.message = CommandOutputAndError(diff_result);
-				return result;
-			}
-			if (!GitCommand(worktree, "reset --mixed HEAD", &result.message))
-			{
-				return result;
-			}
+				std::vector<std::string> left;
+				// Only a branch made for this worktree is removed with it.
+				std::string branch = BranchNameFromStatusOrChat(result.status, chat);
+				if (!OriginalWorktreeBranchPath(app, source, worktree, branch, chat.id)) branch.clear();
+				const bool listed = WorkNotPorted(worktree, source, branch, uam::strings::Trim(result.status.base_ref), result.status.managed_repository, left);
+				const bool keep_worktree = !listed || !left.empty();
+				std::string save_error;
+				if (!ClearWorktreeIsolation(app, chat, result.status, &save_error, m_cleanup_hook_for_tests, keep_worktree))
+				{
+					result.message = save_error;
+					return;
+				}
+				CompleteSuccessfulResult(result, Status(app, chat), message + (!keep_worktree ? std::string() :
+				    " Its worktree was kept because " + (listed ? "it holds work that was not ported: " + vcs_command::NameSome(left) : std::string("it could not be checked for work that was not ported")) +
+				    ". Delete " + uam::paths::PortablePathString(worktree) + " when you no longer need it."));
+			};
 
 			const std::string patch = diff_result.output;
 			if (uam::strings::IsBlank(patch))
 			{
-				std::string save_error;
-				if (!ClearWorktreeIsolation(app, chat, result.status, &save_error, m_cleanup_hook_for_tests))
-				{
-					result.message = save_error;
-					return result;
-				}
-				CompleteSuccessfulResult(result, Status(app, chat), "There were no chat changes to port, so UAM returned to the source folder.");
+				return_to_source("There were no chat changes to port, so UAM returned to the source folder.");
 				return result;
 			}
 
@@ -3145,34 +3409,43 @@ namespace uam
 				return result;
 			}
 
+			// Expanded keywords are not in the patch's text; SVN sees no change in a file with contracted ones.
+			std::size_t rewritten = 0;
+			const auto restore_keywords = [&]
+			{
+				for (std::size_t index = 0; index < rewritten; ++index) (void)RewriteFile(contracted[index].path, contracted[index].original);
+			};
+			for (; rewritten < contracted.size(); ++rewritten)
+			{
+				if (RewriteFile(contracted[rewritten].path, contracted[rewritten].contracted)) continue;
+				result.message = "Could not update " + uam::paths::PortablePathString(contracted[rewritten].path) + " for porting.";
+				++rewritten;
+				restore_keywords();
+				return result;
+			}
 			if (result.status.managed_repository)
 			{
 				const ProcessExecutionResult check_result = RunCommand(BuildGitCommandInDirectory(source, "-c core.autocrlf=false apply --check " + uam::shell::EscapeArg(uam::paths::Utf8PathString(patch_path))));
 				if (!CommandSucceeded(check_result))
 				{
+					restore_keywords();
 					result.patch_path = patch_path;
 					result.message = CommandOutputAndErrorOr(check_result, "Chat changes cannot be applied cleanly to the source workspace.");
 					return result;
 				}
 			}
-			if (app.worktree_cleanup_family && !ManagedSubagentControlService::ValidateWorktreeFamily(*app.worktree_cleanup_family, &result.message)) return result;
+			if (app.worktree_cleanup_family && !ManagedSubagentControlService::ValidateWorktreeFamily(*app.worktree_cleanup_family, &result.message)) { restore_keywords(); return result; }
 			ProcessExecutionResult apply_result = RunCommand(BuildGitCommandInDirectory(source, std::string(result.status.managed_repository ? "-c core.autocrlf=false apply " : "apply --3way ") + uam::shell::EscapeArg(uam::paths::Utf8PathString(patch_path))));
 			if (!CommandSucceeded(apply_result))
 			{
+				restore_keywords();
 				result.patch_path = patch_path;
 				result.message = CommandOutputAndErrorOr(apply_result, "Failed to apply patch to source workspace.");
 				return result;
 			}
 
-			std::string save_error;
-			if (!ClearWorktreeIsolation(app, chat, result.status, &save_error, m_cleanup_hook_for_tests))
-			{
-				result.message = save_error;
-				return result;
-			}
-
-			result.patch_path = patch_path;
-			CompleteSuccessfulResult(result, Status(app, chat), "Applied chat worktree changes and returned to the source workspace.");
+			return_to_source("Applied chat worktree changes and returned to the source workspace.");
+			if (result.ok) result.patch_path = patch_path;
 			return result;
 		};
 		GitWorktreeOperationResult ported = port_as_patch();

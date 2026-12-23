@@ -199,6 +199,7 @@ export function sessionsEquivalent(previous: Session, next: Session): boolean {
     JSON.stringify(previous.computerUse) === JSON.stringify(next.computerUse) &&
     (previous.memoryEnabled ?? true) === next.memoryEnabled &&
     (previous.memoryLevel ?? ((previous.memoryEnabled ?? true) ? 'strict' : 'off')) === next.memoryLevel &&
+    previous.memoryLevelInForce === next.memoryLevelInForce &&
     (previous.smallModelMode ?? false) === (next.smallModelMode ?? false) &&
     (previous.memoryLastProcessedMessageCount ?? 0) === next.memoryLastProcessedMessageCount &&
     (previous.memoryLastProcessedAt ?? '') === next.memoryLastProcessedAt &&
@@ -283,6 +284,7 @@ export function sessionFromCppChat(
     computerUse: chat.computerUse,
     memoryLevel: normalizeMemoryLevel(chat.memoryLevel, chat.memoryEnabled ?? true),
     memoryEnabled: memoryEnabledForLevel(chat.memoryLevel, chat.memoryEnabled ?? true),
+    memoryLevelInForce: chat.memoryLevelInForce,
     smallModelMode: chat.smallModelMode ?? false,
     memoryLastProcessedMessageCount: chat.memoryLastProcessedMessageCount ?? 0,
     memoryLastProcessedAt: chat.memoryLastProcessedAt ?? '',

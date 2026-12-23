@@ -4,6 +4,7 @@
 #include <nlohmann/json_fwd.hpp>
 
 #include <cstddef>
+#include <functional>
 #include <iosfwd>
 #include <string>
 #include <string_view>
@@ -51,6 +52,16 @@ namespace uam::remote
 	                          std::string* error = nullptr);
 	bool WriteFrame(std::ostream& output, const nlohmann::json& message,
 	                std::string* error = nullptr);
+	/// The body of one frame, or empty when the message cannot be sent: text that is not valid UTF-8, or more than a frame holds.
+	std::string EncodeFrameBody(const nlohmann::json& message, std::string* error = nullptr);
+	/// The same value with every byte that is not valid UTF-8 replaced, for text that is only shown.
+	nlohmann::json WithValidUtf8(const nlohmann::json& value);
+	/// The request's type, or empty when it is missing or not text.
+	std::string RunnerRequestType(const nlohmann::json& request);
+	/// Answers one request so that nothing in it can end the helper or its connection: when `handle` throws or its answer
+	/// cannot be sent, the answer is an error for the same request. Returns that answer; `body` is the frame body to write.
+	nlohmann::json AnswerRunnerRequest(const nlohmann::json& request, const std::function<nlohmann::json()>& handle,
+	                                   std::string& body);
 	nlohmann::json HandleRunnerRequest(const nlohmann::json& request,
 	                                   std::string_view runner_version,
 	                                   RunnerState* state = nullptr);

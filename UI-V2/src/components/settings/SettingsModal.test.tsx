@@ -597,6 +597,19 @@ describe('SettingsModal memory settings', () => {
   })
 
 
+  it('says the chat’s own provider reviews when no reviewer provider is chosen', () => {
+    useAppStore.setState({ permissionReviewerProviderId: '', permissionReviewerModelId: '' })
+    const { host, root } = renderModal()
+    act(() => host.querySelector<HTMLButtonElement>('[aria-label="Chat defaults"]')?.click())
+    const control = host.querySelector<HTMLButtonElement>('button[title="AI permission reviewer provider"]')
+    expect(control?.textContent).toContain('Same as chat')
+    act(() => control!.click())
+    const listbox = document.body.querySelector('[role="listbox"][aria-label="AI permission reviewer provider"]')
+    expect(listbox?.textContent).toContain('asks you when it cannot review')
+    expect(listbox?.textContent).not.toContain('always falls back to you')
+    act(() => root.unmount()); host.remove()
+  })
+
   it('chooses what Send does while a turn is running in Chat Defaults', () => {
     const setSteerActiveTurnOnSend = vi.fn(() => Promise.resolve(true))
     useAppStore.setState({ steerActiveTurnOnSend: false, setSteerActiveTurnOnSend })
@@ -1030,6 +1043,86 @@ describe('SettingsModal memory settings', () => {
     expect(failures.at(-1)?.message).toBe('Remote helper setup failed.')
     expect(failures.at(-1)?.detail).toBe(refusal)
     expect(host.querySelector('[aria-label="Remote host task running on Homelab"]')).toBeNull()
+
+    act(() => root.unmount())
+    host.remove()
+  })
+
+  it('offers Stop and update when a helper reinstall is held back by work on the host', async () => {
+    useAppStore.setState({
+      executionHosts: [
+        { id: 'local', label: 'This computer', transport: 'local', sshAlias: '', runnerStatus: 'ready', runnerVersion: '', platform: '', architecture: '', lastSeenAt: '' },
+        { id: 'ssh-homelab', label: 'Homelab', transport: 'ssh', sshAlias: 'homelab', runnerStatus: 'ready', runnerVersion: '5.0.0', platform: 'linux', architecture: 'x64', lastSeenAt: '' },
+      ],
+    })
+    const reason = 'A terminal for \u201cNotes\u201d is open on this host; close it before updating the helper.'
+    const installs: Record<string, unknown>[] = []
+    window.cefQuery = ({ request, onSuccess, onFailure }) => {
+      const parsed = JSON.parse(request) as { action: string; payload: Record<string, unknown> }
+      if (parsed.action === 'previewRemoteHost') {
+        onSuccess(JSON.stringify({ host: { ...parsed.payload, transport: 'ssh', runnerStatus: 'ready', runnerVersion: '5.0.0', platform: 'linux', architecture: 'x64', lastSeenAt: '' }, preview: '1. Check remote platform' }))
+        return
+      }
+      if (parsed.action === 'installRemoteHost') {
+        installs.push(parsed.payload)
+        if (parsed.payload.force) onSuccess('{"ok":true}')
+        else onFailure(423, reason)
+        return
+      }
+      onSuccess('{}')
+    }
+    const { host, root } = renderModal()
+    openRemoteHostsSection(host)
+    await act(async () => { (host.querySelector('button[aria-label="Reinstall helper on Homelab"]') as HTMLButtonElement).click() })
+    await act(async () => {
+      Array.from(document.body.querySelectorAll('button')).find((button) => button.textContent?.includes('Connect and install'))?.click()
+    })
+    const dialog = Array.from(document.body.querySelectorAll('[role="alertdialog"]')).find((node) => node.textContent?.includes('Stop and update'))!
+    expect(dialog.textContent).toContain(reason)
+    expect(failures.some((failure) => failure.message === 'Remote helper setup failed.')).toBe(false)
+    expect(installs).toHaveLength(1)
+    expect(installs[0]).not.toHaveProperty('force')
+    await act(async () => { Array.from(dialog.querySelectorAll('button')).find((button) => button.textContent === 'Stop and update')?.click() })
+    expect(installs).toHaveLength(2)
+    expect(installs[1]).toMatchObject({ id: 'ssh-homelab', force: true })
+    expect(failures.at(-1)?.message).toBe('Remote helper is ready.')
+
+    act(() => root.unmount())
+    host.remove()
+  })
+
+  it('returns focus to the host row when a busy helper reinstall is left for later', async () => {
+    useAppStore.setState({
+      executionHosts: [
+        { id: 'local', label: 'This computer', transport: 'local', sshAlias: '', runnerStatus: 'ready', runnerVersion: '', platform: '', architecture: '', lastSeenAt: '' },
+        { id: 'ssh-homelab', label: 'Homelab', transport: 'ssh', sshAlias: 'homelab', runnerStatus: 'ready', runnerVersion: '5.0.0', platform: 'linux', architecture: 'x64', lastSeenAt: '' },
+      ],
+    })
+    let refuse: (() => void) | undefined
+    window.cefQuery = ({ request, onSuccess, onFailure }) => {
+      const parsed = JSON.parse(request) as { action: string; payload: Record<string, unknown> }
+      if (parsed.action === 'previewRemoteHost') {
+        onSuccess(JSON.stringify({ host: { ...parsed.payload, transport: 'ssh', runnerStatus: 'ready', runnerVersion: '5.0.0', platform: 'linux', architecture: 'x64', lastSeenAt: '' }, preview: '1. Check remote platform' }))
+        return
+      }
+      if (parsed.action === 'installRemoteHost') {
+        refuse = () => onFailure(423, 'A terminal for \u201cNotes\u201d is open on this host; close it before updating the helper.')
+        return
+      }
+      onSuccess('{}')
+    }
+    const { host, root } = renderModal()
+    openRemoteHostsSection(host)
+    await act(async () => { (host.querySelector('button[aria-label="Reinstall helper on Homelab"]') as HTMLButtonElement).click() })
+    await act(async () => {
+      Array.from(document.body.querySelectorAll('button')).find((button) => button.textContent?.includes('Connect and install'))?.click()
+    })
+    // The control that started the install was disabled while it ran, so nothing held focus when the choice opened.
+    ;(document.activeElement as HTMLElement | null)?.blur()
+    await act(async () => refuse?.())
+    const dialog = Array.from(document.body.querySelectorAll('[role="alertdialog"]')).find((node) => node.textContent?.includes('Stop and update'))!
+    await act(async () => { Array.from(dialog.querySelectorAll('button')).find((button) => button.textContent === 'Later')?.click() })
+    expect(document.activeElement).toBe(host.querySelector('[data-host-open="ssh-homelab"]'))
 
     act(() => root.unmount())
     host.remove()
@@ -2225,6 +2318,14 @@ describe('SettingsModal memory settings', () => {
     const chatPolicy = host.querySelector<HTMLButtonElement>('button[aria-label="Current chat memory policy"]')!
     act(() => chatPolicy.click())
     expect(Array.from(document.body.querySelectorAll('[role="option"]')).map((option) => option.querySelector('span.block')?.textContent)).toEqual(['Default', 'Off', 'Read only', 'Strict creation', 'Balanced creation', 'Remember everything'])
+    expect(host.textContent).not.toContain('In force now')
+    act(() => useAppStore.setState((state) => ({ sessions: state.sessions.map((session) => session.id === state.activeSessionId
+      ? { ...session, memoryLevel: 'default' as const, memoryEnabled: false, memoryLevelInForce: 'off' as const } : session) })))
+    expect(host.textContent).toContain('In force now: Off')
+    // Read-only history keeps its saved level, but memory is off for it.
+    act(() => useAppStore.setState((state) => ({ sessions: state.sessions.map((session) => session.id === state.activeSessionId
+      ? { ...session, memoryLevel: 'strict' as const, memoryEnabled: true, memoryLevelInForce: 'off' as const } : session) })))
+    expect(host.textContent).toContain('In force now: Off')
     act(() => root.unmount())
     host.remove()
   })

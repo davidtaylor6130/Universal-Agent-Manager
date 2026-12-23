@@ -122,12 +122,13 @@ export function useUpdateMonitor() {
     ...availableRemoteHelperUpdates(appVersion, runnerProtocolVersion, executionHosts, dismissedVersions, appBuildLabel),
   ], [appBuildLabel, appVersion, catalog, dismissedVersions, executionHosts, providerAvailability, providers, runnerProtocolVersion, versionManager])
 
-  const applyRemoteHelperUpdate = useCallback(async (hostId: string): Promise<CEFResponse> => {
+  // force is the user's Stop and update after a busy-host refusal (REMOTE_HELPER_BUSY_CODE); without it nothing is stopped.
+  const applyRemoteHelperUpdate = useCallback(async (hostId: string, force = false): Promise<CEFResponse> => {
     const host = executionHosts.find((candidate) => candidate.id === hostId)
     if (!host || !isSshHost(host) || remoteHelperUpdatingId) return { ok: false }
     setRemoteHelperUpdatingId(hostId)
     try {
-      const response = await sendToCEF({ action: 'installRemoteHost', payload: host })
+      const response = await sendToCEF({ action: 'installRemoteHost', payload: force ? { ...host, force: true } : host })
       // A success with a warning leaves the helper's state to the native push instead of claiming it is ready.
       const warning = response.ok ? response.warning?.replace(/\s+/g, ' ').trim() : ''
       if (warning) reportAppNotice(warning, 'warning')

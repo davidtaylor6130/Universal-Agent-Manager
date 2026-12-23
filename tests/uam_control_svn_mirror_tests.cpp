@@ -133,6 +133,59 @@ namespace
 			return ids;
 		}
 
+		/// Makes the next `svn commit` wait inside SVN until ReleaseCommit, so a case can act while it runs.
+		void HoldCommits()
+		{
+			const fs::path hook = repository / "hooks" / "pre-commit";
+			UAM_ASSERT(uam::io::WriteTextFile(hook, "#!/bin/sh\ntouch \"$1/held\"\nwhile [ ! -e \"$1/released\" ]; do sleep 0.05; done\nexit 0\n"));
+			fs::permissions(hook, fs::perms::owner_all, fs::perm_options::add);
+		}
+		void AwaitHeldCommit()
+		{
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+			while (!fs::exists(repository / "held") && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+			UAM_ASSERT(fs::exists(repository / "held"));
+		}
+		void ReleaseCommit() { UAM_ASSERT(uam::io::WriteTextFile(repository / "released", "")); }
+
+		/// Allows a publish of every commit and returns once its first `svn commit` is running.
+		void StartHeldPublish(const std::string& request_id)
+		{
+			const nlohmann::json preview = Preview(request_id + "-preview");
+			HoldCommits();
+			UAM_ASSERT(Call(request_id, "svn_publish", {{"commits", Ids(preview)}}).value("pendingApproval", false));
+			Answer("Allow");
+			AwaitHeldCommit();
+		}
+
+		void DrainBackgroundWork()
+		{
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
+			while (!app.uam_control_background_reads.empty() && std::chrono::steady_clock::now() < deadline)
+			{
+				(void)uam::UamControlService::ProcessPendingRequests(app);
+				std::this_thread::sleep_for(std::chrono::milliseconds(5));
+			}
+			UAM_ASSERT(app.uam_control_background_reads.empty());
+		}
+
+		/// The first commit is in SVN, the second is not, and the audit and the user's notice both say so.
+		void RequireStoppedAfterTheFirst(const std::string& request_id)
+		{
+			UAM_ASSERT_EQ(Youngest(), 3LL);
+			const auto records = std::ranges::count_if(Chat().uam_control_audit, [&](const auto& record) { return record.request_id == request_id; });
+			UAM_ASSERT_EQ(records, std::ptrdiff_t{1});
+			const auto record = std::ranges::find(Chat().uam_control_audit, request_id, &UamControlAuditRecord::request_id);
+			UAM_ASSERT_EQ(record->method, std::string("svn_publish"));
+			UAM_ASSERT_EQ(record->result, std::string("rejected"));
+			UAM_ASSERT_EQ(record->provider_id, std::string("codex-cli"));
+			UAM_ASSERT_EQ(record->reason, std::string("Publishing to SVN was stopped. Already in SVN: 1 of 2 commits (r3)."));
+			UAM_ASSERT_EQ(app.status_line, "SVN publish in \"SVN work\": " + record->reason);
+			const auto saved = ChatRepository::LoadLocalChats(app.data_root);
+			const auto chat = std::ranges::find(saved, Chat().id, &ChatSession::id);
+			UAM_ASSERT(chat != saved.end() && std::ranges::any_of(chat->uam_control_audit, [&](const auto& entry) { return entry.request_id == request_id; }));
+		}
+
 		void Answer(const std::string& answer)
 		{
 			const auto card = uam::UamControlService::PendingApprovalForChat(app, Chat().id);
@@ -151,6 +204,56 @@ namespace
 		return RealSvnAvailable() && GitAvailableForTests();
 #endif
 	}
+}
+
+UAM_TEST(BranchingAnSvnMirrorChatKeepsPullPublishAndIgnoreRules)
+{
+	if (!SvnMirrorToolsCanRun()) return;
+	SvnMirrorToolFixture f;
+	UAM_ASSERT(RunTestCommand("svn propset --non-interactive -q svn:ignore build -- " + ShellQuoteForTest(f.checkout.string() + "@")));
+	UAM_ASSERT(RunTestCommand("svn commit --non-interactive -q -m ignore -- " + ShellQuoteForTest(f.checkout.string() + "@")));
+	UAM_ASSERT(RunTestCommand("svn update --non-interactive -q -- " + ShellQuoteForTest(f.checkout.string() + "@")));
+	// The fixture's own mirror is older than the ignore rule.
+	f.app.data_root = f.temp.root / "new-data";
+	f.app.settings.svn_git_mirror_workspaces = {f.checkout.string()};
+	ChatSession parent = ChatDomainService().CreateNewChat("", "codex-cli");
+	parent.id = "svn-mirror-parent";
+	parent.title = "Parent";
+	parent.workspace_directory = f.checkout.string();
+	uam::GitWorktreeService service;
+	const uam::GitWorktreeOperationResult created = service.CreateForChat(f.app, parent);
+	if (!created.ok) uam_test::Fail(created.message.c_str(), __FILE__, __LINE__);
+	const fs::path parent_worktree = uam::paths::PathFromUtf8(parent.workspace_worktree_directory);
+	UAM_ASSERT(uam::io::WriteTextFile(parent_worktree / "work.txt", "work\n"));
+	UAM_ASSERT(RunGitForTest(parent_worktree, "add work.txt"));
+	UAM_ASSERT(RunGitForTest(parent_worktree, "commit -q -m Work"));
+	const std::string checkpoint = CommandOutput("git -C " + ShellQuoteForTest(parent_worktree.string()) + " rev-parse HEAD");
+
+	ChatSession branch = ChatDomainService().CreateNewChat("", "codex-cli", false);
+	branch.id = "svn-mirror-branch";
+	branch.title = "Branch";
+	branch.workspace_directory = f.checkout.string();
+	const uam::GitWorktreeOperationResult branched = service.CreateBranchForChat(f.app, parent, branch, checkpoint);
+	if (!branched.ok) uam_test::Fail(branched.message.c_str(), __FILE__, __LINE__);
+	const fs::path worktree = uam::paths::PathFromUtf8(branch.workspace_worktree_directory);
+	UAM_ASSERT_EQ(ReadFile(worktree / "work.txt"), std::string("work\n"));
+	const uam::SvnGitMirrorRunner run = uam::CreateSvnGitMirrorRunner();
+	const fs::path repository = uam::SvnGitMirrorChatRepositoryOf(worktree, run);
+	UAM_ASSERT(repository != uam::SvnGitMirrorChatRepositoryOf(parent_worktree, run));
+	UAM_ASSERT(!uam::SvnGitMirrorOfChatRepository({f.app.data_root}, repository, run).empty());
+	UAM_ASSERT_EQ(CommandOutput("git -C " + ShellQuoteForTest(worktree.string()) + " rev-parse --abbrev-ref @{upstream}"), std::string("svn/trunk"));
+	UAM_ASSERT(RunGitForTest(worktree, "check-ignore -q build"));
+	const uam::SvnGitMirrorScope scope{f.app.data_root, f.checkout};
+	const uam::SvnGitMirrorChatState state = uam::ReadSvnGitMirrorChatState(scope, repository, branch.workspace_branch_name, run);
+	UAM_ASSERT(state.ok && state.mirror);
+	UAM_ASSERT_EQ(state.svn_path, std::string("trunk"));
+	UAM_ASSERT_EQ(state.commits.size(), static_cast<std::size_t>(1));
+	UAM_ASSERT_EQ(state.commits.front().commit, checkpoint);
+	uam::SvnGitPublishRequest request;
+	request.approval = {uam::SvnGitMirrorRequester::Person};
+	const uam::SvnGitPublishResult published = uam::PublishSvnGitMirrorChat(scope, repository, branch.id, branch.workspace_branch_name, {checkpoint}, "trunk", request, run);
+	if (!published.ok) uam_test::Fail(published.error.c_str(), __FILE__, __LINE__);
+	UAM_ASSERT_EQ(CommandOutput("svn cat --non-interactive " + ShellQuoteForTest(f.url + "/trunk/work.txt")), std::string("work"));
 }
 
 UAM_TEST(UamSvnPublishAsksOnceForTheWholeListAndPublishesExactlyIt)
@@ -268,4 +371,139 @@ UAM_TEST(UamSvnToolsSkipTheCardOnlyInYoloOrWithTheHiddenSettingAndNeverInPlan)
 	refused = f.Call("pull-read-only", "svn_pull");
 	UAM_ASSERT(!refused.value("ok", true) && refused.value("error", "").find("read-only") != std::string::npos);
 	UAM_ASSERT(!uam::UamControlService::PendingApprovalForChat(f.app, f.Chat().id).has_value());
+}
+
+UAM_TEST(UamSvnPublishStopsWithItsTurnAndRepliesWithWhatWasPublished)
+{
+	if (!SvnMirrorToolsCanRun()) return;
+	SvnMirrorToolFixture f;
+	f.Commit("one.txt", "Add one");
+	f.Commit("two.txt", "Add two");
+	f.StartHeldPublish("publish-1");
+	// The person's Stop: the provider is still connected and waits for the call, so it gets the real outcome.
+	(void)uam::UamControlService::DeclinePendingApprovalForSession(f.app, *f.app.acp_sessions.front(), "The turn was stopped.");
+	f.ReleaseCommit();
+	const nlohmann::json reply = f.AwaitReply("publish-1");
+	UAM_ASSERT(!reply.value("ok", true));
+	UAM_ASSERT_EQ(reply.value("error", ""), std::string("Publishing to SVN was stopped. Already in SVN: 1 of 2 commits (r3)."));
+	f.RequireStoppedAfterTheFirst("publish-1");
+	// Nothing is left in doubt: the same chat previews and publishes only the other commit.
+	const nlohmann::json rest = f.Preview("preview-rest");
+	UAM_ASSERT_EQ(rest["commits"].size(), std::size_t{1});
+	UAM_ASSERT(f.Call("publish-rest", "svn_publish", {{"commits", SvnMirrorToolFixture::Ids(rest)}}).value("pendingApproval", false));
+	f.Answer("Allow");
+	UAM_ASSERT(f.AwaitReply("publish-rest").value("ok", false));
+	UAM_ASSERT_EQ(f.Youngest(), 4LL);
+}
+
+UAM_TEST(UamSvnPublishStopsAndIsRecordedWhenItsSessionEnds)
+{
+	if (!SvnMirrorToolsCanRun()) return;
+	SvnMirrorToolFixture f;
+	f.Commit("one.txt", "Add one");
+	f.Commit("two.txt", "Add two");
+	f.StartHeldPublish("publish-1");
+	uam::UamControlService::RevokeForSession(f.app, *f.app.acp_sessions.front());
+	UAM_ASSERT(f.app.uam_control_capabilities.empty());
+	f.ReleaseCommit();
+	f.DrainBackgroundWork();
+	f.RequireStoppedAfterTheFirst("publish-1");
+}
+
+UAM_TEST(UamSvnPublishStopsAndIsRecordedWhenItsCapabilityExpires)
+{
+	if (!SvnMirrorToolsCanRun()) return;
+	SvnMirrorToolFixture f;
+	f.Commit("one.txt", "Add one");
+	f.Commit("two.txt", "Add two");
+	f.StartHeldPublish("publish-1");
+	f.Capability().expires_at_epoch_ms = uam::time::SystemEpochMillisecondsNow() - 1;
+	(void)uam::UamControlService::ProcessPendingRequests(f.app);
+	UAM_ASSERT(f.app.uam_control_capabilities.empty());
+	f.ReleaseCommit();
+	f.DrainBackgroundWork();
+	f.RequireStoppedAfterTheFirst("publish-1");
+}
+
+UAM_TEST(UamSvnPublishCancelledByItsProviderIsRecordedWithoutAReply)
+{
+	if (!SvnMirrorToolsCanRun()) return;
+	SvnMirrorToolFixture f;
+	f.Commit("one.txt", "Add one");
+	f.Commit("two.txt", "Add two");
+	UAM_ASSERT(f.Call("connect", "_mcp_initialized", {{"connectionId", "connection-a"}}).value("ok", false));
+	f.StartHeldPublish("publish-1");
+	UAM_ASSERT(f.Call("cancel", "_mcp_cancel_request", {{"connectionId", "connection-a"}, {"requestId", "publish-1"}}).value("ok", false));
+	f.ReleaseCommit();
+	f.DrainBackgroundWork();
+	f.RequireStoppedAfterTheFirst("publish-1");
+	UAM_ASSERT(!fs::exists(f.Capability().directory / "responses" / "publish-1.json"));
+	// The connection's list is used up like after any publish.
+	UAM_ASSERT(f.Capability().svn_publish_preview.is_null());
+}
+
+UAM_TEST(UamSvnPublishStopsWhenItsToolConnectionIsReplaced)
+{
+	if (!SvnMirrorToolsCanRun()) return;
+	SvnMirrorToolFixture f;
+	f.Commit("one.txt", "Add one");
+	f.Commit("two.txt", "Add two");
+	UAM_ASSERT(f.Call("connect", "_mcp_initialized", {{"connectionId", "connection-a"}}).value("ok", false));
+	f.StartHeldPublish("publish-1");
+	UAM_ASSERT(f.Call("reconnect", "_mcp_initialized", {{"connectionId", "connection-b"}}).value("ok", false));
+	f.ReleaseCommit();
+	f.DrainBackgroundWork();
+	f.RequireStoppedAfterTheFirst("publish-1");
+}
+
+UAM_TEST(UamSvnPublishStopsWhenItsTurnEnds)
+{
+	if (!SvnMirrorToolsCanRun()) return;
+	SvnMirrorToolFixture f;
+	f.Commit("one.txt", "Add one");
+	f.Commit("two.txt", "Add two");
+	auto& session = *f.app.acp_sessions.front();
+	session.processing = true;
+	session.turn_serial = 1;
+	f.StartHeldPublish("publish-1");
+	// The provider gave up on the call without cancelling it and finished its turn.
+	session.processing = false;
+	(void)uam::UamControlService::ProcessPendingRequests(f.app);
+	f.ReleaseCommit();
+	UAM_ASSERT(!f.AwaitReply("publish-1").value("ok", true));
+	f.RequireStoppedAfterTheFirst("publish-1");
+}
+
+UAM_TEST(UamSvnPublishStoppedDuringItsLastCommitReportsSuccess)
+{
+	if (!SvnMirrorToolsCanRun()) return;
+	SvnMirrorToolFixture f;
+	f.Commit("one.txt", "Add one");
+	f.StartHeldPublish("publish-1");
+	uam::UamControlService::RevokeForSession(f.app, *f.app.acp_sessions.front());
+	f.ReleaseCommit();
+	f.DrainBackgroundWork();
+	UAM_ASSERT_EQ(f.Youngest(), 3LL);
+	UAM_ASSERT_EQ(f.Chat().uam_control_audit.back().result, std::string("ok"));
+	UAM_ASSERT_EQ(f.Chat().uam_control_audit.back().reason, std::string("Published 1 of 1 commit (r3) to SVN."));
+	UAM_ASSERT_EQ(f.app.status_line, std::string("SVN publish in \"SVN work\": Published 1 of 1 commit (r3) to SVN."));
+}
+
+UAM_TEST(UamSvnPublishStillRunningAtShutdownIsRecordedAsUnfinished)
+{
+	if (!SvnMirrorToolsCanRun()) return;
+	SvnMirrorToolFixture f;
+	f.Commit("one.txt", "Add one");
+	f.StartHeldPublish("publish-1");
+	const std::shared_ptr<uam::UamControlBackgroundRead> running = f.app.uam_control_background_reads.front();
+	uam::UamControlService::Shutdown(f.app);
+	UAM_ASSERT(f.app.uam_control_background_reads.empty());
+	UAM_ASSERT_EQ(f.Chat().uam_control_audit.back().request_id, std::string("publish-1"));
+	UAM_ASSERT(f.Chat().uam_control_audit.back().reason.find("UAM closed while this was running") != std::string::npos);
+	// The worker keeps its own state: let it end before the fixture's folders go.
+	f.ReleaseCommit();
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+	while (running.use_count() > 1 && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	UAM_ASSERT_EQ(running.use_count(), 1L);
+	UAM_ASSERT_EQ(f.Youngest(), 3LL);
 }

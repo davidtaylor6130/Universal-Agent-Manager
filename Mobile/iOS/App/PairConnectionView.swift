@@ -70,7 +70,7 @@ struct PairConnectionView: View
                         fieldRow("Address") { TextField("Address", text: $flow.address, prompt: Text(verbatim: "https://your-computer:58950").foregroundStyle(.secondary)).keyboardType(.URL).textContentType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled().accessibilityIdentifier("pairAddress").focused($focusedField, equals: .address).submitLabel(.next).onSubmit { focusedField = .token } }
                         Divider().padding(.leading, 16)
                         fieldRow("Token") { SecureField("Desktop access token", text: $flow.token).textInputAutocapitalization(.never).autocorrectionDisabled().accessibilityIdentifier("pairToken").focused($focusedField, equals: .token).submitLabel(.go).onSubmit { if flow.canSubmit { submit() } } }
-                    }.background(UAMTheme.surface, in: .rect(cornerRadius: 24))
+                    }.background(UAMTheme.surface, in: .rect(cornerRadius: UAMTheme.Radius.xl))
                     Text("On your computer, open Universal Agent Manager → Settings → Defaults → Phone Access. Use its current HTTPS address and access token.")
                         .font(.footnote).foregroundStyle(.secondary)
                     Text("Pairing an existing address updates its saved credential and keeps your local drafts.")
@@ -119,7 +119,7 @@ struct PairConnectionView: View
                     if !flow.checkedAddress.isEmpty { targetAddress }
                     Text(problem.message).foregroundStyle(.secondary)
                     if let detail = problem.detail
-                    { DisclosureGroup("Technical details") { Text(detail).font(.caption.monospaced()).textSelection(.enabled).padding(.top, 8) }.font(.footnote) }
+                    { DisclosureGroup("Technical details") { Text(detail).font(.uamMono(12, relativeTo: .caption)).textSelection(.enabled).padding(.top, 8) }.font(.footnote) }
                 }
                 incomingLinkNotice
             }.multilineTextAlignment(.center).frame(maxWidth: .infinity).padding(24)
@@ -127,7 +127,7 @@ struct PairConnectionView: View
     }
 
     private var targetAddress: some View
-    { Text(flow.checkedAddress).font(.callout.monospaced()).foregroundStyle(.secondary).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }
+    { Text(flow.checkedAddress).font(.uamMono(15, relativeTo: .callout)).foregroundStyle(.secondary).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }
 
     @ViewBuilder private var incomingLinkNotice: some View
     {
@@ -171,7 +171,7 @@ struct PairConnectionView: View
             { PairCodeScanner(onCode: { code in receiveCode(code); scanning = false }, onError: {
                 guard !closing, flow.phase == .entry else { return }
                 scanning = false; scanError = "The camera could not scan this code. Try scanning again or enter the connection details manually."
-            }).frame(height: 220).clipShape(.rect(cornerRadius: 22)) }
+            }).frame(height: 220).clipShape(.rect(cornerRadius: UAMTheme.Radius.lg)) }
             else
             {
                 Image(systemName: "qrcode.viewfinder").font(.system(size: 42, weight: .ultraLight)).foregroundStyle(.secondary).accessibilityHidden(true)
@@ -179,7 +179,7 @@ struct PairConnectionView: View
             }
             Text("Scan the code shown in Universal Agent Manager’s Phone Access settings.").font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
             if let scanError { Text(scanError).font(.footnote).foregroundStyle(.orange).accessibilityIdentifier("pairScanError") }
-        }.padding(22).frame(maxWidth: .infinity).background(UAMTheme.surface, in: .rect(cornerRadius: 28))
+        }.padding(22).frame(maxWidth: .infinity).background(UAMTheme.surface, in: .rect(cornerRadius: UAMTheme.Radius.xl))
     }
 
     private func fieldRow<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View

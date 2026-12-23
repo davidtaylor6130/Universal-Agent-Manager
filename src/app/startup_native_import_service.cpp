@@ -721,6 +721,14 @@ namespace uam
 		    [&](const Candidate& candidate) { return candidate.summary.execution_host_id == host_id; });
 	}
 
+	bool StartupNativeImportService::StopSelectedImport(AppState& app)
+	{
+		if (m_phase != "importing") return false;
+		m_import.CancelPending();
+		FinishImport(app);
+		return true;
+	}
+
 	bool StartupNativeImportService::Poll(AppState& app)
 	{
 		const bool settled = m_phase == "ready" || m_phase == "complete";
@@ -921,7 +929,8 @@ namespace uam
 			return std::ranges::find(result.confirmed_empty_native_keys, chat_identity::NativeIdentityKeyForHistoryImport(candidate.chat)) != result.confirmed_empty_native_keys.end();
 		});
 		m_omitted_error_count += result.omitted_error_count;
-		for (const std::string& error : result.errors) AddError(error);
+		// A sub-chat's title can be its first prompt, so that failure is already logged by its session id instead.
+		for (const std::string& error : result.errors) AddError(error, !error.starts_with("Sub-chat \""));
 		if (!m_import.Pending()) FinishImport(app);
 		return result.imported_count > 0 || !result.errors.empty() || result.omitted_error_count > 0 || m_phase != "importing";
 	}
@@ -1083,6 +1092,8 @@ namespace uam
 			return false;
 		};
 		if (m_phase != "ready" || generation != m_generation) return reject("The history list changed; review the current list.");
+		// Imports wait for fenced chats, and another try at the deletion waits for imports: neither would ever finish.
+		if (app.pending_deletion && !app.pending_deletion->open_chat_ids.empty()) return reject("Finish the earlier deletion first: choose Try again in its notification.");
 		if (import_all && (!selected_ids.empty() || !declined_ids.empty())) return reject("Import all cannot be combined with selected decisions.");
 		std::vector<std::string> selected_candidates = selected_ids;
 		if (import_all)
@@ -1219,6 +1230,7 @@ namespace uam
 	{
 		// Only a scan the user started brings in sub-chats of chats already in UAM, once, when that scan settles. Startup
 		// never adds chats nobody asked for, and neither does a background remote retry that follows a manual scan.
+		if (app.pending_deletion && !app.pending_deletion->open_chat_ids.empty()) return false; // It would hold up another try at the deletion.
 		if (!std::exchange(m_backfill_due, false) || m_children.empty() || !m_selected.empty() || m_import.Pending()) return false;
 		const bool planned = PlannedKeysCurrent(app);
 		const std::unordered_map<std::string, ChatSession*> saved = SavedChatsNamedByChildren(app, planned);

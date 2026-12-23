@@ -1366,7 +1366,7 @@ UAM_TEST(AcpRemoteDeliveryRecordsInputIdsAndReceiptSettlesOnlyThoseRows)
 		chat.execution_host_id = host.id;
 		chat.workspace_directory = "/private/workspace-628";
 		chat.approval_mode.clear();
-		chat.memory_enabled = false;
+		chat.memory_enabled = false; chat.memory_level = "off";
 		chat.messages_loaded = true;
 		Message with_id{.role = MessageRole::User, .content = "first", .acp_prompt_not_sent = true};
 		with_id.native_input_id = "input-628";
@@ -11251,7 +11251,7 @@ UAM_TEST(RemotePromptMarkerAtomicallyReplacesPreparedOutboxEntry)
 	chat.id = "remote-prepared-prompt";
 	chat.provider_id = uam::provider_ids::kGeminiCli;
 	chat.execution_host_id = "ssh-test";
-	chat.memory_enabled = false;
+	chat.memory_enabled = false; chat.memory_level = "off";
 	ExecutionHost host;
 	host.id = chat.execution_host_id;
 	host.ssh_alias = "ssh-test";
@@ -18247,7 +18247,7 @@ UAM_TEST(RemoteWorktreeTurnNativePartsNameTheWorktreeNotTheSource)
 	chat.workspace_isolation_kind = "gitWorktree";
 	chat.workspace_worktree_directory = "/srv/worktree";
 	chat.approval_mode.clear();
-	chat.memory_enabled = false;
+	chat.memory_enabled = false; chat.memory_level = "off";
 	chat.messages_loaded = true;
 	Message user{.role = MessageRole::User, .content = "first", .acp_prompt_not_sent = true};
 	user.native_input_id = "input-806";
@@ -18575,7 +18575,7 @@ namespace
 		chat.workspace_directory = temp.root.string();
 		chat.remote_process_exists = true;
 		chat.remote_process_control_token = "owned-stop-authority";
-		chat.memory_enabled = false;
+		chat.memory_enabled = false; chat.memory_level = "off";
 		// Captured inert proxy ownership; no SSH alias or usable runner is configured.
 		ExecutionHost fixture_host;
 		fixture_host.id = chat.execution_host_id;
@@ -19523,7 +19523,7 @@ namespace
 			chat.native_session_id = "ses_private_restart";
 			chat.remote_process_exists = true;
 			chat.remote_process_control_token = "private-batch-captured-control";
-			chat.memory_enabled = false; chat.uam_control_enabled = false;
+			chat.memory_enabled = false; chat.memory_level = "off"; chat.uam_control_enabled = false;
 			Message user; user.role = MessageRole::User; user.content = "Earlier request";
 			chat.messages.push_back(user);
 			Message assistant; assistant.role = MessageRole::Assistant; assistant.content = "Earlier answer";
@@ -20053,7 +20053,7 @@ UAM_TEST(ClaudeChatRestartsAroundACustomAgentSoEachTurnHasItsOwnLimits)
 	chat.workspace_directory = temp.root.string();
 	chat.model_id = "opus";
 	chat.uam_agent_id = "build";
-	chat.memory_enabled = false;
+	chat.memory_enabled = false; chat.memory_level = "off";
 	chat.uam_control_enabled = true;
 	app.chats.push_back(chat);
 	std::string error;
@@ -21080,7 +21080,7 @@ namespace
 		chat.id = id;
 		chat.provider_id = "opencode-cli";
 		chat.created_at = chat.updated_at = "2026-10-17T00:00:00.000Z";
-		chat.memory_enabled = false;
+		chat.memory_enabled = false; chat.memory_level = "off";
 		chat.acp_queue_held = true;
 		chat.messages = {
 		    {.role = MessageRole::User, .content = "Earlier delivered input.", .created_at = "2026-10-17T00:00:01.000Z"},
@@ -21395,7 +21395,7 @@ namespace
 			chat.provider_id = "claude-cli";
 			chat.workspace_directory = temp.root.string();
 			chat.native_session_id = "08f433b8-6172-4ef6-b3b7-6c2846412b17";
-			chat.memory_enabled = false;
+			chat.memory_enabled = false; chat.memory_level = "off";
 			chat.uam_control_enabled = false;
 			if (remote)
 			{
@@ -21606,7 +21606,7 @@ UAM_TEST(CodexInvalidSavedResumeRealLaunchRetainsOwnedWriteFailureCleanup)
 	chat.id = "private-invalid-resume-cleanup"; chat.created_at = "2026-10-17T00:00:00Z";
 	chat.provider_id = "codex-cli"; chat.workspace_directory = temp.root.string();
 	chat.native_session_id = "invalid-thread-id";
-	chat.memory_enabled = false; chat.uam_control_enabled = false;
+	chat.memory_enabled = false; chat.memory_level = "off"; chat.uam_control_enabled = false;
 	chat.messages.push_back({.role = MessageRole::User, .content = "Preserve this authored input", .created_at = "2026-10-17T00:00:01Z", .acp_prompt_not_sent = true});
 	app.chats.push_back(chat);
 	UAM_ASSERT(ChatRepository::SaveChat(app.data_root, app.chats.front()));
@@ -23085,7 +23085,7 @@ namespace
 			chat.remote_process_exists = true;
 			chat.remote_process_control_token = "private-copilot-migration-capability";
 			chat.remote_structured_protocol = "copilot-acp";
-			chat.memory_enabled = false; chat.uam_control_enabled = false;
+			chat.memory_enabled = false; chat.memory_level = "off"; chat.uam_control_enabled = false;
 			app.chats.push_back(chat);
 			resolved_id = conflicting_cache ? "550e8400-e29b-41d4-a716-446655440001" : raw_id;
 			app.resolved_native_sessions_by_chat_id[chat.id] = resolved_id;
@@ -23375,7 +23375,7 @@ UAM_TEST(AcpRemoteInitializeRefusalIsFinalWithoutRemoteRecovery)
 			fixture.app.provider_model_catalog->MarkDiscoveryLaunchStarted(chat.provider_id,
 			    chat.workspace_directory, chat.execution_host_id);
 		}
-		const std::string refusal = "This Copilot CLI uses protocol 2; UAM supports 3.";
+		const std::string refusal = "This Copilot CLI uses protocol 2; UAM supports 3 and 4.";
 		(void)uam::ProcessAcpLineForTests(fixture.app, session, chat,
 		    nlohmann::json{{"jsonrpc", "2.0"}, {"id", 1}, {"result", {{"protocolVersion", 2}}}}.dump());
 		fixture.FlushWire();
@@ -25413,6 +25413,49 @@ UAM_TEST(AcpPendingWorkspaceSelectionDriftHoldsOriginalDirectIntent)
 			fixture.AssertNoLaunch();
 		}
 	}
+#endif
+}
+
+UAM_TEST(AcpPendingWorkspaceFailureKeepsItsReasonOnHeldDirectInput)
+{
+#if UAM_ENABLE_RUNTIME_CODEX_CLI
+	// The workspace fails while the message is still being saved. The save then finds the message no longer admitted; it
+	// stays held with the reason the workspace gave, not the generic one.
+	WorkspacePendingDirectFixture fixture;
+	const auto captured = fixture.Admit();
+	fixture.AwaitActualFuture(false, true);
+	fixture.AssertHeldOwner(captured);
+	const std::string reason = "Other chats still use this workspace (private-other-chat); stop them or let them finish, then retry.";
+	const auto task = std::make_shared<uam::WorktreeLaunchPreparationTask>();
+	task->data_root = fixture.app.data_root;
+	task->original = fixture.Chat();
+	task->base_branch = fixture.app.settings.git_default_base_branch;
+	task->pull_before_chat = fixture.app.settings.git_pull_before_chat;
+	task->git_enabled = fixture.app.settings.git_enabled;
+	task->automatic_worktree = fixture.app.settings.git_auto_worktree;
+	task->snapshot_svn = fixture.app.settings.git_snapshot_svn;
+	task->snapshot_plain_folders = fixture.app.settings.git_snapshot_plain_folders;
+	task->svn_enabled = fixture.app.settings.svn_enabled;
+	task->svn_update_before_chat = fixture.app.settings.svn_update_before_chat;
+	task->resolved_source = uam::paths::Utf8PathString(uam::paths::ResolveWorkspaceRootPath(fixture.app, fixture.Chat()));
+	task->update_only = true;
+	task->error = reason;
+	fixture.app.worktree_launch_preparations.emplace(fixture.Chat().id, task);
+	(void)uam::PollAllAcpSessions(fixture.app);
+	UAM_ASSERT_EQ(fixture.Session().last_error, reason);
+	UAM_ASSERT_EQ(fixture.receipt->calls, 0);
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+	while (fixture.receipt->calls == 0 && std::chrono::steady_clock::now() < deadline)
+	{
+		(void)uam::FlushPendingChatSaves(fixture.app);
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+	UAM_ASSERT_EQ(fixture.receipt->calls, 1);
+	UAM_ASSERT(fixture.Session().queue_held && fixture.Chat().acp_queue_held);
+	UAM_ASSERT_EQ(fixture.Session().last_error, reason);
+	UAM_ASSERT_EQ(fixture.Session().queued_user_prompts, (std::deque<uam::AcpQueuedUserPromptState>{captured}));
+	UAM_ASSERT_EQ(fixture.Chat().acp_queued_prompts, (std::vector<uam::AcpQueuedUserPromptState>{captured}));
+	fixture.AssertNoLaunch();
 #endif
 }
 

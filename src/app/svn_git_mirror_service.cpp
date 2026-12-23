@@ -7,6 +7,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cctype>
 #include <charconv>
 #include <cstdint>
@@ -40,6 +41,7 @@ namespace uam
 		constexpr std::string_view kBranchProperty = "uam:git-branch";
 		/// The one line UAM adds to an SVN log message when the server refuses its revision properties.
 		constexpr std::string_view kCommitTrailer = "UAM-Git-Commit: ";
+		constexpr const char* kPublishMessage = "publish-message.txt";
 		/// svn's out-of-date errors: SVN refused the commit atomically, so nothing was written.
 		constexpr std::string_view kOutOfDateCodes[] = {"E155011", "E160028", "E170004", "E160024", "E155015", "E160020"};
 		/// A start-commit or pre-commit hook blocked the commit.
@@ -51,7 +53,12 @@ namespace uam
 			std::string message;
 			/// For the diagnostic log only: which step refused and svn's or Git's first line, never shown to the person.
 			std::string detail = {};
+			/// The caller's stop ended the action, always between two changes to SVN.
+			bool stopped = false;
 		};
+
+		/// A stopped action ends with one line; whatever it left in the bridge is cleaned up by the next one.
+		MirrorError StoppedError() { return {"The SVN mirror action was stopped; the next one tidies up after it.", {}, true}; }
 
 		/// What the diagnostic log may hold about a failed step: the tool, the step and svn's error code, never the tool's
 		/// text, which carries repository URLs, paths and branch names.
@@ -616,6 +623,78 @@ namespace uam
 			std::string path, commit, published_from;
 		};
 
+		/// Removes the lock files a Git process left in the mirror when it was killed or lost its power: Git refuses every
+		/// later step that needs one, however often it is retried. A lock is only taken away when no running process names
+		/// this mirror, so one still in use stays.
+		void RemoveStaleGitLocks(const fs::path& home)
+		{
+			std::vector<fs::path> locks;
+			const auto collect = [&locks](auto files)
+			{
+				std::error_code error;
+				for (const decltype(files) end{}; files != end; files.increment(error))
+				{
+					if (error) return;
+					std::error_code status_error;
+					if (files->path().extension() == ".lock" && fs::is_regular_file(files->symlink_status(status_error))) locks.push_back(files->path());
+				}
+			};
+			std::error_code error;
+			collect(fs::directory_iterator(home, error));
+			collect(fs::directory_iterator(home / "mirror.git", error));
+			collect(fs::recursive_directory_iterator(home / "mirror.git" / "refs", error));
+			if (locks.empty() || uam::platform::RunningCommandLineContains(uam::paths::Utf8PathString(home.filename()) + "/mirror.git")) return;
+			for (const auto& lock : locks) fs::remove(lock, error);
+		}
+
+		/// The part of `path` up to and including the first name Git refuses to hold at any depth because its own files use
+		/// it, or empty: `.git` in any case or with characters macOS ignores in names, and its Windows forms (`git~1`, dots,
+		/// spaces or a `:` stream after either, or behind a backslash). Git applies the Windows forms on every system. With
+		/// `link`, the names Git refuses for a symbolic link only: `.gitmodules` in the same forms.
+		std::string GitOwnPath(const std::string& path, bool link = false)
+		{
+			for (std::size_t start = 0; start < path.size();)
+			{
+				const std::size_t end = std::min(path.find('/', start), path.size());
+				std::string name;
+				for (std::size_t index = start; index < end; ++index)
+				{
+					const std::string_view ignored = std::string_view(path).substr(index, 3);
+					const auto third = ignored.size() == 3 ? static_cast<unsigned char>(ignored[2]) : 0;
+					if (ignored == "\xEF\xBB\xBF" || (ignored.starts_with("\xE2\x80") && ((third >= 0x8C && third <= 0x8F) || (third >= 0xAA && third <= 0xAE))) ||
+					    (ignored.starts_with("\xE2\x81") && third >= 0xAA && third <= 0xAF))
+						index += 2;
+					else name += path[index] >= 'A' && path[index] <= 'Z' ? static_cast<char>(path[index] - 'A' + 'a') : path[index];
+				}
+				for (std::size_t part = 0; part <= name.size();)
+				{
+					const std::size_t part_end = std::min(name.find('\\', part), name.size());
+					std::string item = name.substr(part, part_end - part);
+					item = item.substr(0, item.find(':'));
+					while (item.ends_with('.') || item.ends_with(' ')) item.pop_back();
+					if (link ? item == ".gitmodules" || item.starts_with("gitmod~") || item.starts_with("gi7eba~") : item == ".git" || item == "git~1") return path.substr(0, end);
+					part = part_end + 1;
+				}
+				start = end + 1;
+			}
+			return {};
+		}
+
+		std::string LeftOutWarning(const std::vector<SvnGitMirrorLeftOut>& left_out)
+		{
+			constexpr std::size_t kNamed = 10;
+			if (left_out.empty()) return {};
+			const bool one = left_out.size() == 1;
+			std::string text = "Left out of the Git mirror: ";
+			for (std::size_t index = 0; index < std::min(left_out.size(), kNamed); ++index)
+				text += (index == 0 ? "" : ", ") + left_out[index].path + " (SVN r" + std::to_string(left_out[index].revision) + ")";
+			if (left_out.size() > kNamed) text += " and " + std::to_string(left_out.size() - kNamed) + " more";
+			text += std::string(". Git keeps ") + (one ? "that name" : "those names") + " for its own files, so " + (one ? "it stays" : "they stay") + " in SVN only.";
+			// Only a folder with its own `.git` could follow either system.
+			if (std::none_of(left_out.begin(), left_out.end(), [](const SvnGitMirrorLeftOut& item) { return !GitOwnPath(item.path).empty(); })) return text;
+			return text + " With both Git's and SVN's own files there, UAM cannot tell which of the two " + (one ? "that folder" : "those folders") + " should follow, so it keeps following SVN.";
+		}
+
 		/// svn's errors for a working copy an interrupted svn left locked or unfinished; `svn cleanup` clears them.
 		bool NeedsCleanup(const std::string& error)
 		{
@@ -643,16 +722,24 @@ namespace uam
 					throw MirrorError{"The workspace folder is not an SVN working copy UAM can read."};
 				checkout.svn_path = PercentDecode(relative.substr(2));
 				while (checkout.svn_path.ends_with('/')) checkout.svn_path.pop_back();
+				if (m_scope.svn_path) checkout.svn_path = *m_scope.svn_path;
 				return checkout;
+			}
+
+			/// Points at the mirror of the checkout's repository without changing anything in it, for reads.
+			void Locate(const Checkout& checkout)
+			{
+				m_checkout = checkout;
+				m_home = SvnGitMirrorDirectory(m_scope.data_root, checkout.root_url, checkout.uuid);
+				m_git_dir = m_home / "mirror.git";
 			}
 
 			/// Binds the mirror for the checkout's repository, creating the bare repository on first use. The settings that
 			/// keep Git from rewriting content are applied every time, in case something changed them.
 			void Bind(const Checkout& checkout)
 			{
-				m_checkout = checkout;
-				m_home = SvnGitMirrorDirectory(m_scope.data_root, checkout.root_url, checkout.uuid);
-				m_git_dir = m_home / "mirror.git";
+				Locate(checkout);
+				RemoveStaleGitLocks(m_home);
 				std::error_code error;
 				if (!fs::exists(m_git_dir / "HEAD", error))
 				{
@@ -702,17 +789,36 @@ namespace uam
 					argv.push_back(PathArgument(m_scope.svn_config));
 				}
 				argv.insert(argv.end(), args.begin() + 1, args.end());
-				ThrowIfStopped();
 				// A commit or copy runs to its end: no time limit, no inactivity stop and no caller stop.
-				if (changes_repository) return m_run(SvnGitMirrorCommand{false, directory, std::move(argv), {}, true, 0, {}}, output);
-				return m_run(SvnGitMirrorCommand{false, directory, std::move(argv), {}, long_running, long_running ? m_scope.inactivity_timeout_ms : 0, m_scope.stop}, output);
+				if (changes_repository)
+				{
+					if (m_scope.stop.stop_requested()) throw StoppedError();
+					return m_run(SvnGitMirrorCommand{false, directory, std::move(argv), {}, true, 0, {}}, output);
+				}
+				ThrowIfStopped();
+				const bool ok = m_run(SvnGitMirrorCommand{false, directory, std::move(argv), {}, long_running, long_running ? m_scope.inactivity_timeout_ms : 0, StopToken()}, output);
+				if (!ok) ThrowIfStopped();
+				return ok;
 			}
 
-			/// A stopped action ends with one line; whatever it left in the bridge is cleaned up by the next one.
+			/// Also checked after a command fails: one the stop ended says nothing about the mirror or SVN.
 			void ThrowIfStopped() const
 			{
-				if (m_scope.stop.stop_requested()) throw MirrorError{"The SVN mirror action was stopped; the next one tidies up after it."};
+				if (!m_finishing_step && m_scope.stop.stop_requested()) throw StoppedError();
 			}
+
+			std::stop_token StopToken() const { return m_finishing_step ? std::stop_token{} : m_scope.stop; }
+
+			/// While one exists, a stop waits: undoing a step that wrote nothing, or an SVN commit and the record of it, is
+			/// finished first, so a stop never leaves a revision unrecorded. No further commit to SVN starts meanwhile.
+			struct FinishStep
+			{
+				explicit FinishStep(Mirror& owner) : mirror(owner) { mirror.m_finishing_step = true; }
+				~FinishStep() { mirror.m_finishing_step = false; }
+				FinishStep(const FinishStep&) = delete;
+				FinishStep& operator=(const FinishStep&) = delete;
+				Mirror& mirror;
+			};
 
 			/// `svn propget` fails with W200017 when no path has the property (svn 1.15 also with -R): that means no values.
 			std::string Propget(const fs::path& directory, std::vector<std::string> args)
@@ -735,12 +841,16 @@ namespace uam
 				throw MirrorError{"SVN refused a step the mirror needs; the diagnostic log has the reason.", Detail("svn", args.front(), output)};
 			}
 
+			/// Every commit is read exactly as it will be published (`HEAD/none` is a path that cannot exist).
 			bool Git(const fs::path& directory, std::vector<std::string> args, std::string& output, std::vector<std::pair<std::string, std::string>> environment = {})
 			{
-				std::vector<std::string> argv{"--literal-pathspecs"};
+				std::vector<std::string> argv{"--literal-pathspecs", "--no-replace-objects"};
 				argv.insert(argv.end(), args.begin(), args.end());
+				environment.emplace_back("GIT_GRAFT_FILE", PathArgument(m_git_dir / "HEAD" / "none"));
 				ThrowIfStopped();
-				return m_run(SvnGitMirrorCommand{true, directory, std::move(argv), std::move(environment), false, 0, m_scope.stop}, output);
+				const bool ok = m_run(SvnGitMirrorCommand{true, directory, std::move(argv), std::move(environment), false, 0, StopToken()}, output);
+				if (!ok) ThrowIfStopped();
+				return ok;
 			}
 
 			/// Git against the bare mirror only (refs, objects, configuration).
@@ -762,6 +872,13 @@ namespace uam
 				if (!Git(Bridge(svn_path), std::move(args), output, {{"GIT_INDEX_FILE", PathArgument(Index(svn_path))}}))
 					throw MirrorError{"Git refused a step of the SVN mirror; the diagnostic log has the reason.", Detail("git", step, output)};
 				return output;
+			}
+
+			/// Brings the chat branch's commits into the mirror, as `ref` when given. What UAM shows, checks and publishes is
+			/// then read from the mirror alone.
+			void FetchChatBranch(const fs::path& repository, const std::string& branch, const std::string& ref = {})
+			{
+				GitOrThrow({"fetch", "-q", "--no-tags", "--no-write-fetch-head", "--", PathArgument(repository), ref.empty() ? "refs/heads/" + branch : "+refs/heads/" + branch + ":" + ref});
 			}
 
 			std::optional<std::string> Tip(const std::string& ref)
@@ -1043,12 +1160,59 @@ namespace uam
 				}
 			}
 
-			/// The index holds exactly SVN's versioned files of the bridge; returns the tree.
-			std::string StageWholeTree(const std::string& svn_path)
+			static std::map<std::string, long long> LeftOutPaths(const Json& state, const std::string& svn_path)
+			{
+				std::map<std::string, long long> paths;
+				const auto found = state["paths"].find(svn_path);
+				if (found == state["paths"].end() || !found->is_object() || !found->contains("left_out") || !(*found)["left_out"].is_object()) return paths;
+				for (const auto& [path, revision] : (*found)["left_out"].items())
+					if (revision.is_number_integer()) paths[path] = revision.get<long long>();
+				return paths;
+			}
+
+			/// The mirror's record of paths left out that no result has named yet, repository-relative: a step that fails, or a
+			/// publish, may meet one first, and the next Pull still has to say so.
+			static constexpr const char* kUntoldLeftOut = "left_out_untold";
+
+			/// Takes what Git cannot hold out of `files`, the files being staged at `revision`, and records it: Git would
+			/// otherwise refuse the whole step, however often it is retried. A link named `.gitmodules` is one of those too,
+			/// though a file of that name is not. `removed` are paths SVN no longer has; without
+			/// it `files` is the whole path. A start commit, which is no step of the path's own history, records nothing.
+			void LeaveOutGitPaths(const std::string& svn_path, std::vector<std::string>& files, long long revision, const std::vector<std::string>* removed, bool record = true)
+			{
+				const auto known = LeftOutPaths(State(), svn_path);
+				std::map<std::string, long long> paths = removed == nullptr ? std::map<std::string, long long>{} : known;
+				if (removed != nullptr)
+					for (const auto& gone : *removed)
+						std::erase_if(paths, [&](const auto& entry) { return entry.first == gone || entry.first.starts_with(gone + "/"); });
+				const std::size_t told = m_left_out.size();
+				std::erase_if(files, [&](const std::string& file)
+				{
+					std::string own = GitOwnPath(file);
+					std::error_code error;
+					if (own.empty() && !GitOwnPath(file, true).empty() && fs::is_symlink(fs::symlink_status(Bridge(svn_path) / uam::paths::PathFromUtf8(file), error))) own = file;
+					if (own.empty()) return false;
+					const auto before = known.find(own);
+					if (paths.emplace(own, before == known.end() ? revision : before->second).second && before == known.end())
+						m_left_out[svn_path.empty() ? own : svn_path + "/" + own] = revision;
+					return true;
+				});
+				if (!record || paths == known) return;
+				Json state = State();
+				if (m_left_out.size() != told)
+					for (const auto& [path, first] : m_left_out) state[kUntoldLeftOut][path] = first;
+				state["paths"][svn_path]["left_out"] = paths;
+				SaveState(state);
+			}
+
+			/// The index holds exactly SVN's versioned files of the bridge, which is at `revision`; returns the tree.
+			std::string StageWholeTree(const std::string& svn_path, long long revision, bool record = true)
 			{
 				ContractKeywords(svn_path);
 				BridgeGit(svn_path, {"read-tree", "--empty"});
-				AddToIndex(svn_path, VersionedFiles(svn_path));
+				std::vector<std::string> files = VersionedFiles(svn_path);
+				LeaveOutGitPaths(svn_path, files, revision, nullptr, record);
+				AddToIndex(svn_path, files);
 				return Trim(BridgeGit(svn_path, {"write-tree"}));
 			}
 
@@ -1138,12 +1302,16 @@ namespace uam
 				return head;
 			}
 
-			/// Revisions in `first..last` that changed the path, oldest first.
-			std::vector<long long> RevisionsOnPath(const std::string& svn_path, long long first, long long last)
+			/// Revisions in `first..last` that changed the path, oldest first, from the copy that made it when it was deleted
+			/// and made again in that range: SVN's log would otherwise go on with the revisions of whatever was copied. With
+			/// `follow_copies` it does, which finds a commit made before the path was renamed away and back.
+			std::vector<long long> RevisionsOnPath(const std::string& svn_path, long long first, long long last, bool follow_copies = false)
 			{
 				std::vector<long long> revisions;
 				if (first > last) return revisions;
-				const std::string xml = SvnOrThrow(m_home, {"log", "-q", "--xml", "-r", std::to_string(first) + ":" + std::to_string(last), "--", Peg(Url(svn_path)) + std::to_string(last)});
+				std::vector<std::string> args{"log", "-q", "--xml", "-r", std::to_string(first) + ":" + std::to_string(last), "--", Peg(Url(svn_path)) + std::to_string(last)};
+				if (!follow_copies) args.insert(args.begin() + 1, "--stop-on-copy");
+				const std::string xml = SvnOrThrow(m_home, std::move(args));
 				for (const auto& entry : XmlElements(xml, "logentry"))
 				{
 					long long revision = 0;
@@ -1173,18 +1341,71 @@ namespace uam
 			}
 
 			/// After an operation stopped while moving the bridge: clean up, return it to the last mapped revision and
-			/// restage its index in full from SVN's record.
-			void SettleBridge(const std::string& svn_path)
+			/// restage its index in full from SVN's record. Returns the revision CorrectRemadePath corrected, if any.
+			/// `opening` a mirror for a new chat needs no server, so there that check waits while SVN cannot be reached.
+			std::optional<long long> SettleBridge(const std::string& svn_path, bool opening = false)
 			{
 				std::error_code error;
-				if (!fs::exists(MovingMarker(svn_path), error)) return;
 				const auto entries = PathEntries(svn_path);
-				if (entries.empty()) return;
-				std::string ignored;
-				Svn(Bridge(svn_path), {"cleanup", "--", "."}, ignored, true);
-				SvnOrThrow(Bridge(svn_path), {"update", "--ignore-externals", "--accept", "postpone", "-r", std::to_string(entries.back().revision), "--", "."}, true);
-				StageWholeTree(svn_path);
-				ClearMoving(svn_path);
+				if (entries.empty()) return std::nullopt;
+				if (fs::exists(MovingMarker(svn_path), error))
+				{
+					CleanBridge(svn_path);
+					SvnOrThrow(Bridge(svn_path), {"update", "--ignore-externals", "--accept", "postpone", "-r", std::to_string(entries.back().revision), "--", "."}, true);
+					StageWholeTree(svn_path, entries.back().revision);
+					ClearMoving(svn_path);
+				}
+				return CorrectRemadePath(svn_path, opening);
+			}
+
+			/// Mirrors from before Pull compared a path that was deleted and made again with what the mirror held can still carry
+			/// the deleted path's files. Checked once per path: when the path was made again after the mirror started, its last
+			/// revision is staged in full, and where SVN's files differ a correcting commit follows. Returns its revision.
+			std::optional<long long> CorrectRemadePath(const std::string& svn_path, bool opening)
+			{
+				const auto entries = PathEntries(svn_path);
+				const Json state = State();
+				const auto found = state["paths"].find(svn_path);
+				std::error_code error;
+				if (entries.empty() || (found != state["paths"].end() && found->value("remade_checked", false)) || fs::exists(JournalPath(), error)) return std::nullopt;
+				const long long last = entries.back().revision;
+				std::optional<long long> corrected;
+				if (entries.size() > 1)
+				{
+					const std::vector<std::string> log{"log", "-q", "--xml", "--stop-on-copy", "--limit", "1", "-r", "1:" + std::to_string(last), "--", Peg(Url(svn_path)) + std::to_string(last)};
+					std::string xml;
+					if (!opening) xml = SvnOrThrow(m_home, log);
+					else if (!Svn(m_home, log, xml)) return std::nullopt;
+					const auto first = XmlElements(xml, "logentry");
+					long long made = 0;
+					if (!first.empty() && ParseRevision(XmlAttribute(first.front().tag, "revision"), made) && made > entries.front().revision)
+					{
+						const std::string parent = entries.back().commit;
+						MoveBridge(svn_path, last);
+						const std::string tree = StageWholeTree(svn_path, last);
+						if (tree != TreeOf(parent))
+						{
+							const std::string commit = CommitRevision(svn_path, last, tree, parent, RevisionInfo{"UAM", {}, "Correct the mirror to SVN's files at r" + std::to_string(last), {}});
+							MapRevision(last, svn_path, commit, {});
+							GitOrThrow({"update-ref", Ref(svn_path), commit, parent});
+							corrected = last;
+						}
+						ClearMoving(svn_path);
+					}
+				}
+				SetPathState(svn_path, "remade_checked", true);
+				return corrected;
+			}
+
+			/// A fresh private checkout of `svn_path` at `revision`, in place of whatever is there. Links are removed, never followed.
+			void CheckOutBridge(const std::string& svn_path, long long revision)
+			{
+				const fs::path bridge = Bridge(svn_path);
+				if (!uam::paths::RemoveTreeWithoutFollowingLinksNoThrow(bridge)) throw MirrorError{"UAM could not replace the SVN mirror's private checkout."};
+				std::error_code error;
+				fs::create_directories(bridge.parent_path(), error);
+				// A relative destination: svn reads an '@' in a checkout destination as a peg revision.
+				SvnOrThrow(bridge.parent_path(), {"checkout", "--ignore-externals", Peg(Url(svn_path)) + std::to_string(revision), "--", PathArgument(bridge.filename())}, true);
 			}
 
 			/// Starts mirroring `svn_path` at `revision`: a private checkout of exactly that revision, one commit without a
@@ -1198,20 +1419,15 @@ namespace uam
 				const bool resumable = fs::exists(bridge / ".svn", error) && Svn(bridge, {"cleanup", "--", "."}, url, true) &&
 				    Svn(bridge, {"info", "--show-item", "url", "--", "."}, url) && PercentDecode(Trim(url)) == PercentDecode(Url(svn_path));
 				if (resumable) SvnOrThrow(bridge, {"update", "--ignore-externals", "-r", std::to_string(revision), "--", "."}, true);
-				else
-				{
-					fs::remove_all(bridge, error);
-					fs::create_directories(bridge.parent_path(), error);
-					// A relative destination: svn reads an '@' in a checkout destination as a peg revision.
-					SvnOrThrow(bridge.parent_path(), {"checkout", "--ignore-externals", Peg(Url(svn_path)) + std::to_string(revision), "--", PathArgument(bridge.filename())}, true);
-				}
+				else CheckOutBridge(svn_path, revision);
 				fs::remove(Index(svn_path), error);
-				const std::string tree = StageWholeTree(svn_path);
+				const std::string tree = StageWholeTree(svn_path, revision);
 				// A server-side copy changes no content, so a new branch starts at the commit it was copied from.
 				const std::string commit = origin && TreeOf(*origin) == tree ? *origin : CommitRevision(svn_path, revision, tree, origin);
 				MapRevision(revision, svn_path, commit, {});
 				GitOrThrow({"update-ref", Ref(svn_path), commit, ""});
 				SetLastRevision(svn_path, revision);
+				SetPathState(svn_path, "remade_checked", true);
 				WriteExcludes(svn_path);
 				return commit;
 			}
@@ -1223,12 +1439,19 @@ namespace uam
 				const std::string ref = SvnPathToGitRef(kStartPrefix, svn_path) + "/r" + std::to_string(revision);
 				if (const auto existing = Tip(ref)) return *existing;
 				const auto entries = PathEntries(svn_path);
+				// A publish that was stopped, and is settled by the next Pull or Publish, may have left its changes here.
+				std::error_code error;
+				if (fs::exists(JournalPath(), error))
+				{
+					RequirePublishEnded();
+					CleanBridge(svn_path);
+				}
 				MoveBridge(svn_path, revision);
-				const std::string tree = StageWholeTree(svn_path);
+				const std::string tree = StageWholeTree(svn_path, revision, false);
 				const std::string commit = CommitRevision(svn_path, revision, tree, std::nullopt);
 				GitOrThrow({"update-ref", ref, commit, ""});
 				MoveBridge(svn_path, entries.back().revision);
-				StageWholeTree(svn_path);
+				StageWholeTree(svn_path, entries.back().revision);
 				ClearMoving(svn_path);
 				return commit;
 			}
@@ -1241,12 +1464,13 @@ namespace uam
 			};
 
 			/// Moves the bridge from `previous` to `revision` and stages exactly the paths SVN's summary of that change
-			/// names. The summary is XML (UTF-8 on every platform) and does not depend on what an earlier, interrupted update
+			/// names. The summary compares the path as it was with the path as it is, not with the history of what it is now:
+			/// after a delete and a new copy those are two different things. The summary is XML (UTF-8 on every platform) and does not depend on what an earlier, interrupted update
 			/// already printed or applied.
 			Staged StageRevision(const std::string& svn_path, long long previous, long long revision, const std::string& parent)
 			{
 				const fs::path bridge = Bridge(svn_path);
-				const std::string xml = SvnOrThrow(m_home, {"diff", "--summarize", "--xml", "-r", std::to_string(previous) + ":" + std::to_string(revision), "--", Peg(Url(svn_path)) + std::to_string(revision)}, true);
+				const std::string xml = SvnOrThrow(m_home, {"diff", "--summarize", "--xml", "--old=" + Peg(Url(svn_path)) + std::to_string(previous), "--new=" + Peg(Url(svn_path)) + std::to_string(revision)}, true);
 				// The bridge's index matches the parent commit unless a stop came between staging and the map line.
 				BridgeGit(svn_path, {"read-tree", parent});
 				MoveBridge(svn_path, revision);
@@ -1275,6 +1499,7 @@ namespace uam
 				}
 				std::sort(present.begin(), present.end());
 				present.erase(std::unique(present.begin(), present.end()), present.end());
+				LeaveOutGitPaths(svn_path, present, revision, &removed);
 				RemoveFromIndex(svn_path, removed);
 				ContractKeywords(svn_path, &present);
 				AddToIndex(svn_path, present);
@@ -1287,7 +1512,7 @@ namespace uam
 			std::vector<long long> PullPath(const std::string& svn_path, long long up_to = -1)
 			{
 				std::vector<long long> imported;
-				SettleBridge(svn_path);
+				if (const auto corrected = SettleBridge(svn_path)) imported.push_back(*corrected);
 				const long long last = LastRevision(svn_path);
 				const long long head = up_to < 0 ? HeadRevision() : std::min(HeadRevision(), up_to);
 				if (head <= last) return imported;
@@ -1413,34 +1638,113 @@ namespace uam
 				Git(Bridge(svn_path), {"--git-dir=" + PathArgument(m_git_dir), "--work-tree=" + PathArgument(Bridge(svn_path)), "update-index", "-q", "--refresh"}, output, {{"GIT_INDEX_FILE", PathArgument(Index(svn_path))}});
 			}
 
-			/// Returns the bridge to `parent`'s tree. cleanup comes first: a checkout an interrupted svn left behind refuses revert.
-			void ResetBridge(const std::string& svn_path, const std::string& parent, std::optional<long long> base_revision = std::nullopt)
+			/// Removes every link in the bridge, the link itself and never what it points to, without entering one. svn's
+			/// commands reach through a link that covers a versioned folder, however `svn status` reports that folder; the
+			/// links SVN has come back with `svn revert`.
+			void RemoveBridgeLinks(const fs::path& bridge)
+			{
+				std::vector<fs::path> folders{bridge};
+				while (!folders.empty())
+				{
+					const fs::path folder = std::move(folders.back());
+					folders.pop_back();
+					std::error_code error;
+					for (fs::directory_iterator items(folder, error), end; !error && items != end; items.increment(error))
+					{
+						const fs::path item = items->path();
+						std::error_code status_error;
+						if (uam::paths::IsLinkOrReparsePointNoThrow(item))
+						{
+							if (!uam::paths::RemoveFileNoThrow(item)) throw MirrorError{"UAM could not remove a link from the SVN mirror's private checkout."};
+						}
+						else if (fs::is_directory(fs::symlink_status(item, status_error)) && item != bridge / ".svn") folders.push_back(item);
+					}
+					if (error) throw MirrorError{"UAM could not read the SVN mirror's private checkout."};
+				}
+			}
+
+			/// Undoes what a stopped or refused publish left in the bridge. Links go before any svn command runs; cleanup
+			/// comes next, because a checkout an interrupted svn left behind refuses revert.
+			void CleanBridge(const std::string& svn_path)
 			{
 				const fs::path bridge = Bridge(svn_path);
+				RemoveBridgeLinks(bridge);
 				SvnOrThrow(bridge, {"cleanup", "--", "."});
 				SvnOrThrow(bridge, {"revert", "-q", "-R", "--", "."});
 				SvnOrThrow(bridge, {"cleanup", "--remove-unversioned", "--remove-ignored", "--", "."});
-				// A stop after the commit leaves a mixed-revision checkout; return it to the revision the journal recorded.
-				if (base_revision) SvnOrThrow(bridge, {"update", "-q", "--ignore-externals", "-r", std::to_string(*base_revision), "--", "."});
-				ContractKeywords(svn_path);
+			}
+
+			/// Returns the bridge to `parent`'s tree at `base_revision`, or at the last revision checked. A bridge svn cannot
+			/// clean any more, for example one holding a file name svn cannot read, is replaced by a fresh checkout.
+			void ResetBridge(const std::string& svn_path, const std::string& parent, std::optional<long long> base_revision = std::nullopt)
+			{
+				const fs::path bridge = Bridge(svn_path);
+				const auto require_clean = [&]()
+				{
+					ContractKeywords(svn_path);
+					if (!Trim(SvnOrThrow(bridge, {"status", "--", "."})).empty())
+						throw MirrorError{"The mirror's private SVN checkout could not be returned to its last revision; the diagnostic log has the reason."};
+				};
+				try
+				{
+					CleanBridge(svn_path);
+					// A stop after the commit leaves a mixed-revision checkout; return it to the revision the journal recorded.
+					if (base_revision) SvnOrThrow(bridge, {"update", "-q", "--ignore-externals", "-r", std::to_string(*base_revision), "--", "."});
+					require_clean();
+				}
+				catch (const MirrorError&)
+				{
+					ThrowIfStopped();
+					// Throws while SVN cannot be reached, so the old checkout is only given up when a new one can take its place.
+					HeadRevision();
+					CheckOutBridge(svn_path, base_revision.value_or(LastRevision(svn_path)));
+					require_clean();
+				}
 				BridgeGit(svn_path, {"read-tree", parent});
 				RefreshIndex(svn_path);
-				if (!Trim(SvnOrThrow(bridge, {"status", "--", "."})).empty())
-					throw MirrorError{"The mirror's private SVN checkout could not be returned to its last revision; the diagnostic log has the reason."};
+			}
+
+			/// The `svn commit` of a publish UAM did not see the end of may still be running: its checkout stays as it is until
+			/// then. It is known by the message file it was given. (Windows has no such check.)
+			void RequirePublishEnded()
+			{
+				if (uam::platform::RunningCommandLineContains(uam::paths::Utf8PathString(m_home.filename()) + "/" + kPublishMessage))
+					throw MirrorError{"An earlier publish to SVN is still running; try again when it has finished."};
+			}
+
+			/// SVN no longer has `svn_path` at `revision`. A server that cannot be reached says nothing about it.
+			bool GoneFromSvn(const std::string& svn_path, long long revision)
+			{
+				std::string output;
+				return !Svn(m_home, {"log", "-q", "-r", std::to_string(revision), "--", Peg(Url(svn_path)) + std::to_string(revision)}, output) && output.find("E160013") != std::string::npos;
 			}
 
 			/// Settles an interrupted publish from SVN's own record of it, before any pull, publish or branch copy. A publish
-			/// waiting for a Pull is left for that Pull.
+			/// waiting for a Pull is left for that Pull. A path SVN no longer has takes its publish with it: nothing of it is
+			/// left to bring in, and other paths must not wait for it.
 			void Recover()
 			{
 				auto journal = ReadJournal();
-				if (!journal || journal->value("state", std::string{}) == "awaiting-pull") return;
+				if (!journal) return;
+				if (journal->value("state", std::string{}) == "awaiting-pull")
+				{
+					if (GoneFromSvn(journal->value("path", std::string{}), HeadRevision())) WriteJournal(std::nullopt);
+					return;
+				}
+				RequirePublishEnded();
 				const std::string svn_path = journal->value("path", std::string{}), commit = journal->value("commit", std::string{}), parent = journal->value("parent", std::string{});
 				const long long base = journal->value("base_rev", 0LL);
 				if (PathEntries(svn_path).empty() || !CommitId(commit) || !CommitId(parent)) throw MirrorError{"UAM could not read the SVN mirror's records."};
-				const auto candidates = RevisionsOnPath(svn_path, base + 1, HeadRevision());
+				const long long head = HeadRevision();
+				if (GoneFromSvn(svn_path, head))
+				{
+					ResetBridge(svn_path, parent, base);
+					WriteJournal(std::nullopt);
+					return;
+				}
+				const auto candidates = RevisionsOnPath(svn_path, base + 1, head);
 				std::optional<long long> own;
-				for (const long long revision : candidates)
+				for (const long long revision : RevisionsOnPath(svn_path, base + 1, head, true))
 					if (PublishedFrom(ReadRevision(revision)) == commit)
 					{
 						own = revision;
@@ -1452,7 +1756,8 @@ namespace uam
 					WriteJournal(std::nullopt);
 					return;
 				}
-				if (std::any_of(candidates.begin(), candidates.end(), [&](long long revision) { return revision < *own; }))
+				// Someone else's revision came first, or the path was renamed away and back since: a Pull brings the result in.
+				if (candidates.empty() || candidates.front() != *own)
 				{
 					(*journal)["state"] = "awaiting-pull";
 					(*journal)["rev"] = *own;
@@ -1581,6 +1886,19 @@ namespace uam
 				return {};
 			}
 
+			static bool ValidUtf8(const std::string& text)
+			{
+				try
+				{
+					(void)Json(text).dump();
+					return true;
+				}
+				catch (const Json::exception&)
+				{
+					return false;
+				}
+			}
+
 			static std::string IgnoredMessage(const std::string& path) { return path + " is ignored by SVN and would not be published; remove it from the branch."; }
 
 			/// Refuses the whole branch, before anything is written, for anything SVN cannot record as the agent committed it.
@@ -1610,6 +1928,7 @@ namespace uam
 						if (wrapped.find("/.svn/") != std::string::npos) throw MirrorError{subject + " writes inside a .svn folder."};
 						if (std::any_of(change.path.begin(), change.path.end(), [](char ch) { return static_cast<unsigned char>(ch) < 32 || ch == 127; }))
 							throw MirrorError{subject + " has a file name with a control character, which SVN cannot store."};
+						if (!ValidUtf8(change.path)) throw MirrorError{subject + " has a file name that is not valid UTF-8, which SVN cannot store."};
 						if (change.status == 'T') throw MirrorError{subject + " changes a file into a link or back, which UAM does not publish yet."};
 						if (change.status == 'A') added.push_back(change.path);
 						if (change.status == 'A' || change.status == 'M')
@@ -1664,6 +1983,15 @@ namespace uam
 			{
 				const fs::path bridge = Bridge(target);
 				const auto changes = ChangedPaths(parent, commit);
+				// Git never shows an SVN folder that holds no files, so a commit can add a file or link with its name. SVN would
+				// refuse that only after the link had covered the folder; the checks before publishing cannot tell, because an
+				// earlier commit of the same branch may still delete the folder.
+				for (const auto& change : changes)
+				{
+					std::error_code error;
+					if (change.status == 'A' && fs::is_directory(fs::symlink_status(bridge / uam::paths::PathFromUtf8(change.path), error)))
+						throw MirrorError{Subject(commit) + " adds " + change.path + ", but SVN has a folder of that name that Git does not show; use another name, or delete the folder in SVN first."};
+				}
 				RefreshIndex(target);
 				BridgeGit(target, {"read-tree", "-m", "-u", parent, commit});
 				std::vector<std::string> added, deleted;
@@ -1753,7 +2081,7 @@ namespace uam
 			{
 				std::string message = GitOrThrow({"log", "-1", "--format=%B", commit});
 				while (!message.empty() && (message.back() == '\n' || message.back() == '\r')) message.pop_back();
-				const fs::path message_file = m_home / "publish-message.txt";
+				const fs::path message_file = m_home / kPublishMessage;
 				std::string output;
 				const bool ok = CommitWithFallback(Bridge(target), [&](bool property)
 				{
@@ -1802,6 +2130,7 @@ namespace uam
 				Reconcile(source);
 				SettleBridge(source);
 				const std::string& branch = request.branch;
+				if (!request.source_repository.empty()) FetchChatBranch(request.source_repository, branch, request.source);
 				// A chat publishes from the commit the person or the card approved, fetched under a ref of that chat's own.
 				const std::string source_ref = request.source.empty() ? "refs/heads/" + branch : request.source;
 				const std::optional<std::string> tip = source_ref.empty() || source_ref.front() == '-' || branch.empty() || branch.front() == '-' ? std::nullopt : Tip(source_ref);
@@ -1911,17 +2240,35 @@ namespace uam
 					}
 					catch (const MirrorError&)
 					{
+						const FinishStep undo(*this);
 						ResetBridge(target, parent);
 						WriteJournal(std::nullopt);
 						throw;
 					}
 					catch (const std::exception&)
 					{
+						const FinishStep undo(*this);
 						ResetBridge(target, parent);
 						WriteJournal(std::nullopt);
 						throw MirrorError{"Publishing " + subject + " failed; the diagnostic log has the reason."};
 					}
-					const CommitOutcome outcome = CommitToSvn(target, commit);
+					// From here a stop waits until this commit is recorded, then ends the publish before the next one.
+					const FinishStep finish(*this);
+					CommitOutcome outcome;
+					try
+					{
+						outcome = CommitToSvn(target, commit);
+					}
+					catch (const MirrorError& error)
+					{
+						if (error.stopped)
+						{
+							// The stop came before `svn commit` started, so SVN has nothing of this commit.
+							ResetBridge(target, parent);
+							WriteJournal(std::nullopt);
+						}
+						throw;
+					}
 					if (!outcome.revision && outcome.out_of_date)
 					{
 						// SVN refused the whole commit, which is atomic: nothing was written.
@@ -1957,6 +2304,8 @@ namespace uam
 						throw MirrorError{"SVN refused " + subject + "; the diagnostic log has SVN's reason."};
 					}
 					const long long revision = *outcome.revision;
+					// SVN has it, whatever the steps that record it in the mirror do.
+					result.published.emplace_back(commit, revision);
 					// Publish never brings in anyone else's revision (David, 2026-11-23): one that landed first waits for a Pull,
 					// which maps this commit's revision too.
 					auto others = RevisionsOnPath(target, base_revision + 1, revision);
@@ -1966,27 +2315,37 @@ namespace uam
 						journal["state"] = "awaiting-pull";
 						journal["rev"] = revision;
 						WriteJournal(journal);
-						result.published.emplace_back(commit, revision);
 						throw MirrorError{subject + " is in SVN, but SVN also has newer revisions from someone else; pull them, rebase and publish the rest."};
 					}
 					PullPath(target, revision);
 					WriteJournal(std::nullopt);
-					result.published.emplace_back(commit, revision);
 					if (Tip(Ref(target)) != commit) throw MirrorError{"SVN stored " + subject + " differently; rebase onto the pulled revisions and check it."};
 				}
 			}
 
-			SvnGitMirrorResult Result(const std::string& svn_path)
+			/// `all`: everything the path leaves out, not only what this call came across for the first time.
+			SvnGitMirrorResult Result(const std::string& svn_path, bool all = false)
 			{
 				SvnGitMirrorResult result;
 				result.ok = true;
 				result.git_dir = m_git_dir;
 				result.svn_path = svn_path;
 				result.upstream_ref = Ref(svn_path);
-				const Json state = State();
+				Json state = State();
 				const auto found = state["paths"].find(svn_path);
 				result.revision = found == state["paths"].end() ? -1 : found->value("last_rev", -1LL);
 				result.externals_skipped = found != state["paths"].end() && found->value("externals", false);
+				if (all)
+					for (const auto& [path, revision] : LeftOutPaths(state, svn_path)) m_left_out[svn_path.empty() ? path : svn_path + "/" + path] = revision;
+				if (const auto untold = state.find(kUntoldLeftOut); untold != state.end() && untold->is_object())
+				{
+					for (const auto& [path, revision] : untold->items())
+						if (revision.is_number_integer()) m_left_out[path] = revision.get<long long>();
+					state.erase(kUntoldLeftOut);
+					SaveState(state);
+				}
+				for (const auto& [path, revision] : m_left_out) result.left_out.push_back({path, revision});
+				result.warning = LeftOutWarning(result.left_out);
 				return result;
 			}
 
@@ -1996,6 +2355,9 @@ namespace uam
 			Checkout m_checkout;
 			fs::path m_home, m_git_dir;
 			std::map<std::string, std::string> m_auto_props;
+			/// Repository-relative paths this call left out for the first time, with the revision each was met in.
+			std::map<std::string, long long> m_left_out;
+			bool m_finishing_step = false;
 		};
 
 		template <typename Result = SvnGitMirrorResult, typename Operation> Result Guarded(const SvnGitMirrorScope& scope, const SvnGitMirrorRunner& run, Operation operation)
@@ -2015,6 +2377,7 @@ namespace uam
 				Result result;
 				result.error = error.message;
 				result.diagnostic = error.detail;
+				result.stopped = error.stopped;
 				return result;
 			}
 			catch (const std::exception& error)
@@ -2066,11 +2429,11 @@ namespace uam
 			if (mirror.PathEntries(path).empty()) start = mirror.Attach(path, checkout.revision);
 			else
 			{
-				mirror.SettleBridge(path);
+				mirror.SettleBridge(path, true);
 				start = mirror.WorkspaceStart(path, checkout.revision);
 				mirror.WriteExcludes(path);
 			}
-			SvnGitMirrorResult result = mirror.Result(path);
+			SvnGitMirrorResult result = mirror.Result(path, true);
 			result.start_commit = start;
 			return result;
 		});
@@ -2131,7 +2494,10 @@ namespace uam
 			const std::string step = args.empty() ? std::string{} : args.front();
 			args.insert(args.begin(), "--literal-pathspecs");
 			if (!run(SvnGitMirrorCommand{true, directory, std::move(args), {}, false, 0, stop}, output))
+			{
+				if (stop.stop_requested()) throw StoppedError();
 				throw MirrorError{"Git refused a step of the SVN mirror; the diagnostic log has the reason.", Detail("git", step, output)};
+			}
 			return output;
 		}
 
@@ -2147,6 +2513,25 @@ namespace uam
 			ReplaceFile(repository / ".git" / "info" / "exclude", text);
 		}
 
+		/// Removes the locks a Pull's own fetch left in the chat repository when it was killed; Git refuses that ref for good
+		/// otherwise. Git holds such a lock for moments, so one a minute old has no owner. The chat's other locks stay.
+		void RemoveStaleRemoteRefLocks(const fs::path& repository)
+		{
+			for (const char* remote : {"svn", "svn-start"})
+			{
+				std::vector<fs::path> locks;
+				std::error_code error;
+				for (fs::recursive_directory_iterator files(repository / ".git" / "refs" / "remotes" / remote, error), end; !error && files != end; files.increment(error))
+				{
+					std::error_code file_error;
+					if (files->path().extension() != ".lock" || !fs::is_regular_file(files->symlink_status(file_error))) continue;
+					const auto written = fs::last_write_time(files->path(), file_error);
+					if (!file_error && fs::file_time_type::clock::now() - written > std::chrono::minutes(1)) locks.push_back(files->path());
+				}
+				for (const auto& lock : locks) fs::remove(lock, error);
+			}
+		}
+
 		template <typename Result, typename Operation> Result ChatGuarded(Operation operation)
 		{
 			try
@@ -2158,6 +2543,7 @@ namespace uam
 				Result result;
 				result.error = error.message;
 				result.diagnostic = error.detail;
+				result.stopped = error.stopped;
 				return result;
 			}
 			catch (const std::exception& error)
@@ -2167,6 +2553,51 @@ namespace uam
 				result.diagnostic = "unexpected error";
 				return result;
 			}
+		}
+	}
+
+	namespace
+	{
+		/// The chat repository's note of the upstream ref it was made on.
+		constexpr const char* kChatUpstreamKey = "uam.svnUpstream";
+
+		/// `scope` for a chat: on the SVN path the chat was made on. Chats from before that was noted follow their branch's
+		/// Git upstream, which was set when they were made; without either, the checkout's own path stays.
+		SvnGitMirrorScope ChatScope(SvnGitMirrorScope scope, const fs::path& repository, const std::string& branch, const SvnGitMirrorRunner& run)
+		{
+			const std::string prefix = std::string(kUpstreamPrefix) + "/";
+			for (const std::string& key : {std::string(kChatUpstreamKey), "branch." + branch + ".merge"})
+			{
+				std::string ref;
+				if (repository.empty() || !run(SvnGitMirrorCommand{true, repository, {"config", "--local", "--get", key}, {}, false, 0, scope.stop}, ref)) continue;
+				ref = Trim(ref);
+				if (!ref.starts_with(prefix)) continue;
+				const std::string encoded = ref.substr(prefix.size());
+				const std::string path = encoded == "%2F" ? std::string{} : PercentDecode(encoded);
+				if (SvnPathToGitRef(kUpstreamPrefix, path) != ref) continue;
+				scope.svn_path = path;
+				break;
+			}
+			return scope;
+		}
+	}
+
+	namespace
+	{
+		/// `repository` as a shared clone of the mirror for a chat on `svn_path`. It keeps the mirror as its remote `svn`,
+		/// whose fetch brings the upstream and start refs, never branches.
+		void CloneMirrorForChat(const SvnGitMirrorRunner& run, const fs::path& mirror_git, const std::string& svn_path, const fs::path& repository)
+		{
+			ChatGit(run, repository.parent_path(), {"clone", "--shared", "--no-checkout", "-q", "-o", "svn", "--", Utf8(mirror_git), Utf8(repository)});
+			ChatGit(run, repository, {"config", "remote.svn.fetch", "+refs/uam-svn/upstream/*:refs/remotes/svn/*"});
+			ChatGit(run, repository, {"config", "--add", "remote.svn.fetch", "+refs/uam-svn/start/*:refs/remotes/svn-start/*"});
+			ChatGit(run, repository, {"config", "core.autocrlf", "false"});
+			ChatGit(run, repository, {"config", "core.symlinks", "true"});
+			ChatGit(run, repository, {"config", "user.email", "uam@local.invalid"});
+			ChatGit(run, repository, {"config", "user.name", "UAM"});
+			ChatGit(run, repository, {"config", kChatUpstreamKey, SvnPathToGitRef(kUpstreamPrefix, svn_path)});
+			ChatGit(run, repository, {"fetch", "-q", "svn"});
+			CopyExcludes(mirror_git, repository);
 		}
 	}
 
@@ -2189,18 +2620,31 @@ namespace uam
 		created.ok = false;
 		return ChatGuarded<SvnGitMirrorChatRepository>([&]()
 		{
-			// The clone keeps the mirror as its remote `svn`; its fetch brings the upstream and start refs, never branches.
-			ChatGit(run, repository.parent_path(), {"clone", "--shared", "--no-checkout", "-q", "-o", "svn", "--", Utf8(mirror.git_dir), Utf8(repository)});
-			ChatGit(run, repository, {"config", "remote.svn.fetch", "+refs/uam-svn/upstream/*:refs/remotes/svn/*"});
-			ChatGit(run, repository, {"config", "--add", "remote.svn.fetch", "+refs/uam-svn/start/*:refs/remotes/svn-start/*"});
-			ChatGit(run, repository, {"config", "core.autocrlf", "false"});
-			ChatGit(run, repository, {"config", "core.symlinks", "true"});
-			ChatGit(run, repository, {"config", "user.email", "uam@local.invalid"});
-			ChatGit(run, repository, {"config", "user.name", "UAM"});
-			ChatGit(run, repository, {"fetch", "-q", "svn"});
-			CopyExcludes(mirror.git_dir, repository);
+			CloneMirrorForChat(run, mirror.git_dir, mirror.svn_path, repository);
 			created.ok = true;
 			created.upstream_remote_ref = SvnGitMirrorRemoteRef(mirror.svn_path);
+			return created;
+		});
+	}
+
+	SvnGitMirrorChatRepository BranchSvnGitMirrorChatRepository(const SvnGitMirrorScope& workspace, const fs::path& parent, const std::string& parent_branch, const std::string& checkpoint,
+	    const fs::path& repository, const SvnGitMirrorRunner& run)
+	{
+		return ChatGuarded<SvnGitMirrorChatRepository>([&]()
+		{
+			const fs::path mirror_git = SvnGitMirrorOfChatRepository({workspace.data_root}, parent, run);
+			if (mirror_git.empty()) throw MirrorError{"This chat does not work through the SVN mirror."};
+			const SvnGitMirrorScope scope = ChatScope(workspace, parent, parent_branch, run);
+			SvnGitMirrorChatRepository created;
+			created.git_dir = mirror_git;
+			created.svn_path = scope.svn_path ? *scope.svn_path : Mirror(scope, run).Identify().svn_path;
+			created.upstream_ref = SvnPathToGitRef(kUpstreamPrefix, created.svn_path);
+			created.upstream_remote_ref = SvnGitMirrorRemoteRef(created.svn_path);
+			created.start_commit = checkpoint;
+			CloneMirrorForChat(run, mirror_git, created.svn_path, repository);
+			// Any commit of the parent chat, whether or not a branch still names it; protocol 2 serves a commit by its id.
+			ChatGit(run, repository, {"-c", "protocol.version=2", "fetch", "-q", "--no-tags", "--", Utf8(parent), checkpoint});
+			created.ok = true;
 			return created;
 		});
 	}
@@ -2221,6 +2665,7 @@ namespace uam
 	{
 		const auto refreshed = ChatGuarded<SvnGitMirrorResult>([&]()
 		{
+			RemoveStaleRemoteRefLocks(repository);
 			ChatGit(run, repository, {"fetch", "-q", "--prune", "svn"});
 			std::string url;
 			if (run(SvnGitMirrorCommand{true, repository, {"config", "--get", "remote.svn.url"}}, url)) CopyExcludes(uam::paths::PathFromUtf8(Trim(url)), repository);
@@ -2232,17 +2677,20 @@ namespace uam
 		return refreshed.ok;
 	}
 
-	SvnGitMirrorChatState ReadSvnGitMirrorChatState(const SvnGitMirrorScope& scope, const fs::path& repository, const std::string& branch, const SvnGitMirrorRunner& run)
+	SvnGitMirrorChatState ReadSvnGitMirrorChatState(const SvnGitMirrorScope& workspace, const fs::path& repository, const std::string& branch, const SvnGitMirrorRunner& run)
 	{
-		// Read-only and without the mirror's lock, so a panel refresh never blocks or fails a Pull or Publish: the person's
-		// checkout through `svn info`, the mirror's state file and refs, and the chat repository's branch.
+		// Without the mirror's lock, so a panel refresh never blocks or fails a Pull or Publish: it reads the person's
+		// checkout through `svn info`, the mirror's state file and refs and the chat repository's branch, and changes no ref
+		// or file; the mirror only gains the branch's commits, which Publish would bring in anyway.
 		return ChatGuarded<SvnGitMirrorChatState>([&]()
 		{
 			SvnGitMirrorChatState state;
-			const fs::path mirror_git = SvnGitMirrorOfChatRepository({scope.data_root}, repository, run);
+			const fs::path mirror_git = SvnGitMirrorOfChatRepository({workspace.data_root}, repository, run);
 			if (mirror_git.empty()) { state.ok = true; return state; }
+			const SvnGitMirrorScope scope = ChatScope(workspace, repository, branch, run);
 			Mirror reader(scope, run);
 			const Checkout checkout = reader.Identify();
+			reader.Locate(checkout);
 			const fs::path home = SvnGitMirrorDirectory(scope.data_root, checkout.root_url, checkout.uuid);
 			if ((home / "mirror.git").lexically_normal() != mirror_git) throw MirrorError{"This chat's SVN mirror is not the one for its workspace's repository."};
 			state.mirror = true;
@@ -2253,14 +2701,18 @@ namespace uam
 			std::string text;
 			const Json records = ReadFileBytes(home / "state.json", text) ? Json::parse(text, nullptr, false) : Json();
 			if (records.is_object() && records.contains("paths") && records["paths"].is_object() && records["paths"].contains(checkout.svn_path) && records["paths"][checkout.svn_path].is_object())
+			{
 				state.revision = records["paths"][checkout.svn_path].value("last_rev", 0LL);
-			// The list is taken against the mirror's own upstream commit, never the chat repository's remote ref.
+				for (const auto& [path, revision] : Mirror::LeftOutPaths(records, checkout.svn_path)) state.left_out.push_back({checkout.svn_path.empty() ? path : checkout.svn_path + "/" + path, revision});
+			}
+			// The list is taken against the mirror's own upstream commit, never the chat repository's remote ref, and the
+			// commits are read in the mirror, exactly as they will be published. The fetch moves no ref, so it needs no lock.
+			const auto upstream = reader.Tip(state.upstream_ref);
+			if (!upstream) throw MirrorError{"The mirror has no revisions of this path yet; pull from SVN first."};
+			const std::string tip = Trim(ChatGit(run, repository, {"rev-parse", "--verify", "refs/heads/" + branch}, scope.stop));
+			reader.FetchChatBranch(repository, branch);
 			std::string output;
-			if (!run(SvnGitMirrorCommand{true, home, {"--git-dir=" + Utf8(mirror_git), "rev-parse", "--verify", "-q", state.upstream_ref + "^{commit}"}, {}, false, 0, scope.stop}, output))
-				throw MirrorError{"The mirror has no revisions of this path yet; pull from SVN first."};
-			const std::string upstream = Trim(output);
-			const std::string tip = Trim(ChatGit(run, repository, {"rev-parse", "--verify", "refs/heads/" + branch + "^{commit}"}, scope.stop));
-			if (!run(SvnGitMirrorCommand{true, repository, {"merge-base", "--is-ancestor", upstream, tip}, {}, false, 0, scope.stop}, output))
+			if (!reader.Git(home, {"--git-dir=" + Utf8(mirror_git), "merge-base", "--is-ancestor", *upstream, tip}, output))
 			{
 				if (!Trim(output).empty()) throw MirrorError{"Git refused a step of the SVN mirror; the diagnostic log has the reason.", Detail("git", "merge-base", output)};
 				// A chat started from its own start commit (its checkout was newer than the mirror), or behind a rewrite.
@@ -2268,15 +2720,15 @@ namespace uam
 				state.ok = true;
 				return state;
 			}
-			std::istringstream commits(ChatGit(run, repository, {"rev-list", "--reverse", "--topo-order", upstream + ".." + tip}, scope.stop));
+			std::istringstream commits(reader.GitOrThrow({"rev-list", "--reverse", "--topo-order", *upstream + ".." + tip}));
 			for (std::string commit; std::getline(commits, commit);)
 			{
 				commit = Trim(commit);
 				if (commit.empty()) continue;
 				SvnGitMirrorChatCommit entry;
 				entry.commit = commit;
-				entry.subject = Trim(ChatGit(run, repository, {"log", "-1", "--format=%s", commit}, scope.stop));
-				std::istringstream files(ChatGit(run, repository, {"-c", "core.quotePath=false", "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", commit}, scope.stop));
+				entry.subject = Trim(reader.GitOrThrow({"log", "-1", "--format=%s", commit}));
+				std::istringstream files(reader.GitOrThrow({"-c", "core.quotePath=false", "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", commit}));
 				for (std::string file; std::getline(files, file);)
 					if (!Trim(file).empty()) entry.files.push_back(Trim(file));
 				state.commits.push_back(std::move(entry));
@@ -2286,9 +2738,9 @@ namespace uam
 		});
 	}
 
-	SvnGitMirrorResult PullSvnGitMirrorChat(const SvnGitMirrorScope& scope, const fs::path& repository, const SvnGitMirrorRunner& run)
+	SvnGitMirrorResult PullSvnGitMirrorChat(const SvnGitMirrorScope& scope, const fs::path& repository, const std::string& branch, const SvnGitMirrorRunner& run)
 	{
-		SvnGitMirrorResult pulled = PullSvnGitMirror(scope, run);
+		SvnGitMirrorResult pulled = PullSvnGitMirror(ChatScope(scope, repository, branch, run), run);
 		if (!pulled.ok) return pulled;
 		// The chat sees the new revisions as remote-tracking refs only; its branch and files stay as they are.
 		std::string error;
@@ -2296,6 +2748,7 @@ namespace uam
 		{
 			pulled.ok = false;
 			pulled.error = "Pulled from SVN, but the chat could not see the new revisions yet; pull again.";
+			if (!pulled.warning.empty()) pulled.error += " " + pulled.warning;
 			pulled.diagnostic = error;
 		}
 		return pulled;
@@ -2316,30 +2769,21 @@ namespace uam
 			result.error = "Choose the commits to publish.";
 			return result;
 		}
-		const auto fetched = ChatGuarded<SvnGitMirrorResult>([&]()
-		{
-			// The chat's branch goes into the mirror under a ref of this chat's own, so two chats with the same branch name
-			// never see each other's commits; the mirror then decides what would be published (PublishSvnGitBranch).
-			ChatGit(run, mirror_git, {"--git-dir=" + Utf8(mirror_git), "fetch", "-q", "--no-tags", "--", Utf8(repository),
-			    "+refs/heads/" + branch + ":" + SvnPathToGitRef("refs/uam-svn/chats", chat_id)}, scope.stop);
-			SvnGitMirrorResult ok;
-			ok.ok = true;
-			return ok;
-		});
-		if (!fetched.ok)
-		{
-			result.error = fetched.error;
-			result.diagnostic = fetched.diagnostic;
-			return result;
-		}
 		request.branch = branch;
-		// The mirror lists the chat's branch from that chat's own ref and compares it with what was approved.
+		// The chat's branch goes into the mirror under a ref of this chat's own, so two chats with the same branch name never
+		// see each other's commits; the mirror then lists it from there and compares it with what was approved.
+		request.source_repository = repository;
 		request.source = SvnPathToGitRef("refs/uam-svn/chats", chat_id);
 		request.expected_commits = expected;
 		request.expected_svn_path = expected_svn_path;
-		result = PublishSvnGitBranch(scope, request, run);
+		result = PublishSvnGitBranch(ChatScope(scope, repository, branch, run), request, run);
 		std::string error;
 		RefreshSvnGitMirrorChatRepository(repository, run, error);
 		return result;
+	}
+
+	bool ContractSvnKeywords(std::string& text, const std::string& keywords)
+	{
+		return ContractKeywordText(text, keywords);
 	}
 }

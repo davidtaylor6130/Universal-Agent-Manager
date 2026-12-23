@@ -47,6 +47,12 @@ namespace uam::cef
 	inline constexpr const char* kNetworkPredictionPreference = "net.network_prediction_options";
 	inline constexpr int kNetworkPredictionNever = 2;
 
+	/// <summary>Whether a console message's script belongs to UAM's own interface, not to an agent's HTML view.</summary>
+	inline bool IsUamInterfaceScript(std::string_view source)
+	{
+		return (source.starts_with(kUamUiUrlPrefix) || source.starts_with(kFileUrlPrefix)) && !source.starts_with(kHtmlViewFrameUrl);
+	}
+
 	inline std::string StripUrlQueryAndFragment(std::string url)
 	{
 		const std::size_t query_pos = url.find('?');

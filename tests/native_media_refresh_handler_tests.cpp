@@ -9272,7 +9272,7 @@ namespace
         elif evidence == 'status-malformed-version': value['version'] = '1.0.98-not-a-stable-version'
         elif evidence == 'status-old-version': value['version'] = '1.0.97'
         elif evidence == 'status-wrong-protocol': value['protocolVersion'] = 2
-        elif evidence == 'status-protocol-4': value['protocolVersion'] = 4
+        elif evidence == 'status-newer-protocol': value['protocolVersion'] = 5
     elif method == 'session.managedSettings.get' and evidence.startswith('policy-'):
         targeted = True
         if evidence == 'policy-missing-provenance':
@@ -9351,7 +9351,7 @@ namespace
 
 UAM_TEST(ManagedInitialCopilotUnsupportedOrIncompleteReadPolicyRemainsTruthfulOneShot)
 {
-	for (const std::string evidence : {"status-unsupported", "status-missing-version", "status-malformed-version", "status-old-version", "status-wrong-protocol", "status-protocol-4", "policy-missing-provenance", "policy-bypass-enabled"})
+	for (const std::string evidence : {"status-unsupported", "status-missing-version", "status-malformed-version", "status-old-version", "status-wrong-protocol", "status-newer-protocol", "policy-missing-provenance", "policy-bypass-enabled"})
 	{
 		ManagedCopilotBindingFixtureR124 fixture;
 		ConfigureCopilotNegativeReadPolicyPeer(fixture, evidence, false);
@@ -12800,7 +12800,7 @@ namespace
 			chat.workspace_directory = (temp.root / "workspace").string();
 			chat.workspace_source_directory = chat.workspace_directory;
 			chat.workspace_isolation_kind = uam::paths::kPendingGitWorktreeIsolationKind;
-			chat.memory_enabled = false;
+			chat.memory_enabled = false; chat.memory_level = "off";
 			fs::create_directories(chat.workspace_directory);
 			Message row{MessageRole::User, "Synthetic retained input: remove only this exact receipt."};
 			row.created_at = chat.created_at;

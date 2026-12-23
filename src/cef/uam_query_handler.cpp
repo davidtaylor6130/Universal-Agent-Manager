@@ -222,6 +222,9 @@ bool UamQueryHandler::StartCompanion(CefRefPtr<CefBrowser> browser)
 		nlohmann::json payload = request.value("payload", nlohmann::json::object());
 		if (action == "getProviderAllowances") uam::companion::ApplyKeychainPromptPolicy(action, payload, CompanionAllowsKeychainPrompts());
 		if (action == "resolveCompanionConfirmation") { callback->Failure(403, "Phone requests are confirmed on the desktop."); return; }
+#if UAM_ENABLE_COMPUTER_USE
+		if (uam::companion::AnswersComputerUse(action, payload)) { callback->Failure(403, "Computer Use is allowed or denied only on the computer."); return; }
+#endif
 		if (HoldCompanionLoosening(browser, action, payload, callback)) return;
 		m_dispatchingCompanion = true;
 		struct CompanionDispatchReset { bool& flag; ~CompanionDispatchReset() { flag = false; } } reset{m_dispatchingCompanion};
@@ -294,13 +297,16 @@ bool UamQueryHandler::DispatchAction(std::string_view action, CefRefPtr<CefBrows
 		}
 		cb = new WorkspaceMutationCallback(cb, std::move(lease));
 	}
-	if (const std::string_view refusal = uam::cef::UnfinishedDeletionRefusal(action, m_deletionAwaitsRestart); !refusal.empty())
+	if (const std::string_view refusal = uam::cef::UnfinishedDeletionRefusal(action, m_app.pending_deletion.has_value()); !refusal.empty())
 	{
+		// The refusal names the notice's button, so show the notice again in case it was dismissed.
+		m_app.pending_deletion->attempt = ++m_app.pending_deletion_attempts;
+		uam::PushStateUpdateIfChanged(browser, m_app);
 		cb->Failure(409, std::string(refusal));
 		return true;
 	}
 	if (const std::string_view refusal = uam::cef::PendingOperationRefusal(action, !chat_id.empty() && m_app.worktree_operation_chat_ids.contains(chat_id),
-	        !m_app.worktree_operation_chat_ids.empty(), m_workspaceDeletionPending, !chat_id.empty() && m_chatsDeletedAtRestart.contains(chat_id)); !refusal.empty())
+	        !m_app.worktree_operation_chat_ids.empty(), m_workspaceDeletionPending, !chat_id.empty() && m_app.pending_deletion && m_app.pending_deletion->open_chat_ids.contains(chat_id)); !refusal.empty())
 	{
 		cb->Failure(409, std::string(refusal));
 		return true;
@@ -500,6 +506,7 @@ bool UamQueryHandler::DispatchAction(std::string_view action, CefRefPtr<CefBrows
 		{"renameFolder", &UamQueryHandler::HandleRenameFolder},
 		{"deleteFolder", &UamQueryHandler::HandleDeleteFolder},
 		{"deleteFolders", &UamQueryHandler::HandleDeleteFolders},
+		{"retryPendingDeletion", &UamQueryHandler::HandleRetryPendingDeletion},
 		{"toggleFolder", &UamQueryHandler::HandleToggleFolder},
 		{"reorderFolders", &UamQueryHandler::HandleReorderFolders},
 		{"rescanFolderChats", &UamQueryHandler::HandleRescanFolderChats},

@@ -724,42 +724,8 @@ void UamCompanionServer::OnHttpRequest(CefRefPtr<CefServer> server, int connecti
 	if ((request->GetMethod() != "GET" || automation_path) && ClientOwnership(client_address).value_or(automation_path))
 	{ reply->Failure(403, "Phone and automation access refuse programs started by Universal Agent Manager, such as agents and terminals."); return; }
 	if (automation_path) { HandleAutomationRequest(request, path, reply); return; }
-	if (request->GetMethod() == "GET")
-	{
-		const std::filesystem::path executable = PlatformServicesFactory::Instance().process_service.ResolveCurrentExecutablePath();
-#if defined(__APPLE__)
-		const std::filesystem::path root = executable.parent_path().parent_path() / "Resources/UI-V2/dist";
-#else
-		const std::filesystem::path root = executable.parent_path() / "UI-V2/dist";
-#endif
-		const std::string relative = path == "/companion" || path == "/companion/" ? "index.html" :
-		                             path == "/apple-touch-icon.png" ? "app_icon-180.png" :
-		                             path.substr(path.starts_with("/companion/") ? 11 : 1);
-		std::error_code error;
-		const std::filesystem::path canonical_root = std::filesystem::weakly_canonical(root, error);
-		if (error) { reply->Failure(404, "Companion UI unavailable."); return; }
-		const std::filesystem::path file = std::filesystem::weakly_canonical(root / relative, error);
-		const std::filesystem::path within = file.lexically_relative(canonical_root);
-		if (error || within.empty() || *within.begin() == ".." || !std::filesystem::is_regular_file(file, error))
-		{ reply->Failure(404, "Not found."); return; }
-		const std::map<std::string, std::string> types = {{".webmanifest", "application/manifest+json"}, {".html", "text/html"}, {".js", "text/javascript"}, {".css", "text/css"}, {".woff", "font/woff"}, {".woff2", "font/woff2"}, {".png", "image/png"}, {".svg", "image/svg+xml"}, {".ico", "image/x-icon"}};
-		const std::map<std::string, std::string>::const_iterator type = types.find(file.extension().string());
-		if (type == types.end() || std::filesystem::file_size(file, error) > 16 * 1024 * 1024 || error)
-		{ reply->Failure(404, "Not found."); return; }
-		std::ifstream input(file, std::ios::binary);
-		const std::string bytes((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
-		if (!input || input.bad()) { reply->Failure(404, "Companion asset unavailable."); return; }
-		// The client closes after Content-Length bytes; closing here truncates queued socket writes.
-		std::string wire_bytes;
-		const BodyEncodingResult encoding = EncodeBody(bytes, accepts_gzip, &wire_bytes);
-		if (encoding == BodyEncodingResult::Failed) { reply->Failure(500, "Response compression failed."); return; }
-		if (encoding == BodyEncodingResult::TooLarge) { reply->Failure(413, "Response exceeds 900 KiB."); return; }
-		CefServer::HeaderMap headers = {{"Cache-Control", "no-store"}, {"Connection", "close"}, {"X-Content-Type-Options", "nosniff"}, {"Content-Security-Policy", "frame-ancestors 'none'"}};
-		if (encoding == BodyEncodingResult::Gzip) { headers.emplace("Content-Encoding", "gzip"); headers.emplace("Vary", "Accept-Encoding"); }
-		server->SendHttpResponse(connection_id, 200, type->second, static_cast<int64_t>(wire_bytes.size()), headers);
-		server->SendRawData(connection_id, wire_bytes.data(), wire_bytes.size());
-		return;
-	}
+	// The phone browser UI was removed; only POST /api, the automation API and automation webhooks remain.
+	if (request->GetMethod() == "GET") { reply->Failure(404, "Not found."); return; }
 	const std::string authorization = request->GetHeaderByName("Authorization");
 	const std::string expected = "Bearer " + CurrentToken();
 	unsigned int difference = static_cast<unsigned int>(authorization.size() ^ expected.size());

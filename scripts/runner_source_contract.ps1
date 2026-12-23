@@ -1,8 +1,9 @@
 function Get-UamRunnerSourceContract([string]$SourceRoot) {
-    $SourceRoot = [IO.Path]::GetFullPath($SourceRoot)
+    # Windows PowerShell 5.1 has no [IO.Path]::GetRelativePath.
+    $SourceRoot = [IO.Path]::GetFullPath($SourceRoot).TrimEnd('\', '/')
     $paths = [Collections.Generic.List[string]]::new()
     foreach ($area in @('src/common','src/remote')) {
-        Get-ChildItem -LiteralPath (Join-Path $SourceRoot $area) -File -Recurse | Where-Object { $_.Extension -in @('.h','.cpp','.mm') } | ForEach-Object { $paths.Add([IO.Path]::GetRelativePath($SourceRoot, $_.FullName).Replace('\','/')) }
+        Get-ChildItem -LiteralPath (Join-Path $SourceRoot $area) -File -Recurse | Where-Object { $_.Extension -in @('.h','.cpp','.mm') } | ForEach-Object { $paths.Add($_.FullName.Substring($SourceRoot.Length).Replace('\','/').TrimStart('/')) }
     }
     $paths.Add('CMakeLists.txt')
     $sorted = $paths.ToArray()

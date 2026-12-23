@@ -941,7 +941,8 @@ namespace uam::remote
 	}
 
 	bool RunnerClient::WriteProcess(const std::string& session_id, std::string_view bytes,
-	                                std::string* error_out, std::string_view delivery_id)
+	                                std::string* error_out, std::string_view delivery_id,
+	                                const std::function<bool()>& interrupt)
 	{
 		nlohmann::json request = {{"type", "process.write"}, {"sessionId", session_id},
 		                          {"dataBase64", uam::base64::Encode(bytes)}};
@@ -951,9 +952,9 @@ namespace uam::remote
 		if (m_expectedProtocolVersion >= 3 && !delivery_id.empty())
 			request["deliveryId"] = delivery_id;
 		nlohmann::json response;
-		bool written = Request(request, response, error_out);
-		if (!written && m_expectedProtocolVersion >= 3 && !m_connected && Connect(error_out))
-			written = Request(std::move(request), response, error_out);
+		bool written = Request(request, response, error_out, interrupt);
+		if (!written && m_expectedProtocolVersion >= 3 && !m_connected && Connect(error_out, {}, interrupt))
+			written = Request(std::move(request), response, error_out, interrupt);
 		if (written)
 		{
 			const std::uint64_t accepted_sequence = response.value(
@@ -2102,7 +2103,8 @@ namespace uam::remote
 
 	bool RunnerClient::AcknowledgeProcessOutput(const std::string& session_id,
 	                                            const ProcessPollResult& result,
-	                                            std::string* error_out)
+	                                            std::string* error_out,
+	                                            const std::function<bool()>& interrupt)
 	{
 		if (!result.acknowledgement_required) return true;
 		nlohmann::json request = {{"type", "process.ack"}, {"sessionId", session_id},
@@ -2110,9 +2112,9 @@ namespace uam::remote
 		                          {"stderrCursor", result.stderr_cursor}};
 		if (!AddProcessControlToken(request, session_id, error_out)) return false;
 		nlohmann::json response;
-		bool acknowledged = Request(request, response, error_out);
-		if (!acknowledged && !m_connected && Connect(error_out))
-			acknowledged = Request(std::move(request), response, error_out);
+		bool acknowledged = Request(request, response, error_out, interrupt);
+		if (!acknowledged && !m_connected && Connect(error_out, {}, interrupt))
+			acknowledged = Request(std::move(request), response, error_out, interrupt);
 		return acknowledged;
 	}
 

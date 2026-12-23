@@ -1,6 +1,7 @@
 #include "test_harness.h"
 #include "cef/state_serializer.h"
 #include "app/agent_run_ledger.h"
+#include "app/uam_control_service.h"
 #include "common/runtime/acp/acp_goal_loop.h"
 #include "common/runtime/acp/acp_session_internal.h"
 #include "common/provider/provider_runtime.h"
@@ -1661,6 +1662,7 @@ UAM_TEST(RemoteRestartRestoresRootGoalReviewIdentity)
 	UAM_ASSERT(session != nullptr);
 	UAM_ASSERT_EQ(session->goal_turn_kind, std::string("review"));
 	UAM_ASSERT(session->goal_review_turn);
+	UAM_ASSERT(session->goal_internal_session);
 	UAM_ASSERT(session->goal_review_scheduled);
 	UAM_ASSERT_EQ(session->goal_review_goal_id, std::string("goal-review"));
 	UAM_ASSERT_EQ(session->goal_review_repair_attempts, 1);
@@ -3096,6 +3098,37 @@ UAM_TEST(AcpGoalReviewSessionReplacementCannotChargeAnEarlierReceipt)
 	}
 }
 
+namespace
+{
+	/// <summary>The "host=..., argv=..., nativeSessionId=..." detail of the newest provider launch.</summary>
+	std::string LastGoalProviderLaunch(const uam::AcpSessionState& session)
+	{
+		std::string detail;
+		for (const auto& entry : session.diagnostics)
+			if (entry.event == "process_launch" && entry.reason == "starting") detail = entry.detail;
+		return detail;
+	}
+}
+
+UAM_TEST(AcpGoalReviewWithoutAConversationBlocksInsteadOfWaitingForARepair)
+{
+	TempDir temp("uam-review-no-conversation-repair");
+	GoalReviewBudgetFixture fixture(temp.root);
+	auto& session = fixture.Session();
+	session.running = true;
+	session.processing = false;
+	session.prompt_request_id = 0;
+	session.pending_request_methods.clear();
+	session.session_id.clear();
+	session.goal_internal_session = true;
+	fixture.ReviewChat().messages.push_back(Message{MessageRole::Assistant, "Not a decision."});
+	session.turn_assistant_message_index = static_cast<int>(fixture.ReviewChat().messages.size()) - 1;
+	UAM_ASSERT(uam::acp_detail::HandleGoalReviewCompletion(fixture.app, session, fixture.ReviewChat(), nullptr));
+	UAM_ASSERT(session.queued_prompt.empty());
+	UAM_ASSERT(!session.goal_review_scheduled);
+	UAM_ASSERT(fixture.ReviewedGoal().status == GoalStatus::Blocked);
+}
+
 UAM_TEST(AcpGoalReviewUndeliveredStartupRetryStartsANewUsageReceipt)
 {
 	TempDir temp("uam-review-startup-retry-usage");
@@ -3113,6 +3146,7 @@ UAM_TEST(AcpGoalReviewUndeliveredStartupRetryStartsANewUsageReceipt)
 	session.pending_request_methods.clear();
 	session.queued_prompt = "Read-only review of the completed work.";
 	session.goal_internal_session = true;
+	fixture.ReviewChat().native_session_id = "budget-conversation";
 	session.turn_started_time_s = session.last_runtime_activity_time_s = uam::GetAppTimeSeconds();
 	std::string error;
 #if defined(_WIN32)
@@ -3129,6 +3163,11 @@ UAM_TEST(AcpGoalReviewUndeliveredStartupRetryStartsANewUsageReceipt)
 	UAM_ASSERT_EQ(session.crash_restart_attempts, 1);
 	UAM_ASSERT_EQ(session.turn_serial, 2);
 	UAM_ASSERT(session.goal_review_turn);
+	UAM_ASSERT(session.goal_internal_session);
+	UAM_ASSERT(session.session_id.empty());
+	UAM_ASSERT_EQ(fixture.ReviewChat().native_session_id, std::string("budget-conversation"));
+	const std::string relaunch = LastGoalProviderLaunch(session);
+	UAM_ASSERT(relaunch.find("--approval-mode plan") != std::string::npos);
 	session.session_id = "restarted-review-native";
 	session.session_ready = true;
 	session.queued_prompt.clear();
@@ -3139,6 +3178,163 @@ UAM_TEST(AcpGoalReviewUndeliveredStartupRetryStartsANewUsageReceipt)
 	UAM_ASSERT_EQ(fixture.ReviewedGoal().tokens_used, std::int64_t{90});
 	UAM_ASSERT_EQ(fixture.ReviewedGoal().loop_count, 1);
 }
+
+#if UAM_ENABLE_RUNTIME_CLAUDE_CLI
+namespace
+{
+	/// <summary>A running Claude chat with a saved conversation and one prompt its fresh process has not received.</summary>
+	struct UndeliveredClaudeTurnFixture : GoalReviewBudgetFixture
+	{
+		static constexpr const char* kConversation = "6a6f0f3b-1a0b-4a9c-8a01-444444444444";
+		ScopedEnvVar home;
+		ScopedEnvVar user_profile;
+		ScopedEnvVar path;
+
+		UndeliveredClaudeTurnFixture(const TempDir& temp, bool review)
+		    : GoalReviewBudgetFixture(temp.root), home("HOME", temp.root.string()), user_profile("USERPROFILE", temp.root.string()),
+		      path("PATH", InstallClaudeShim(temp))
+		{
+			app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+			app.settings.execution_hosts = {uam::execution_hosts::LocalHost()};
+			ReviewChat().provider_id = "claude-cli";
+			ReviewChat().native_session_id = kConversation;
+			ReviewChat().approval_mode = "acceptEdits";
+			app.uam_control_manager_id = "goal-review-control";
+			ReviewChat().uam_control_enabled = true;
+			app.settings.acp_setup_inactivity_timeout_seconds = 60;
+			ReviewChat().metadata_incarnation = std::make_shared<const std::uint8_t>(0);
+			auto& session = Session();
+			session.provider_id = "claude-cli";
+			session.protocol_kind = "claude-code-stream-json";
+			session.session_id.clear();
+			session.session_ready = false;
+			session.prompt_request_id = 0;
+			session.pending_request_methods.clear();
+			session.queued_prompt = "Undelivered prompt.";
+			session.goal_internal_session = true;
+			session.turn_started_time_s = session.last_runtime_activity_time_s = uam::GetAppTimeSeconds();
+			if (!review)
+			{
+				uam::acp_detail::ClearGoalReviewState(session);
+				session.goal_turn_kind.clear();
+			}
+		}
+		~UndeliveredClaudeTurnFixture() { (void)uam::StopAcpSession(app, ReviewChat().id); }
+
+		static std::string InstallClaudeShim(const TempDir& temp)
+		{
+			const std::string existing = InstallSilentGoalProviderShims(temp);
+#if defined(_WIN32)
+			UAM_ASSERT(uam::io::WriteTextFile(temp.root / "claude.cmd", "@echo off\r\nmore > NUL\r\n"));
+#else
+			const fs::path shim = temp.root / "claude";
+			UAM_ASSERT(uam::io::WriteTextFile(shim, "#!/bin/sh\ncat >/dev/null\n"));
+			std::error_code error;
+			fs::permissions(shim, fs::perms::owner_all, fs::perm_options::replace, error);
+			UAM_ASSERT(!error);
+#endif
+			return existing;
+		}
+
+		/// <summary>Replaces the running provider with one that exits before it reads anything.</summary>
+		void ExitBeforeDelivery()
+		{
+			std::string error;
+#if defined(_WIN32)
+			const std::vector<std::string> argv{"cmd.exe", "/d", "/s", "/c", "exit /b 1"};
+#else
+			const std::vector<std::string> argv{"/bin/sh", "-c", "exit 1"};
+#endif
+			UAM_ASSERT(PlatformServicesFactory::Instance().process_service.StartStdioProcess(Session(), app.data_root, argv, &error));
+			Session().running = true;
+		}
+
+		void WaitForLaunch()
+		{
+			WaitUntilGoalReady([&]()
+			{
+				(void)uam::PollAllAcpSessions(app);
+				return !LastGoalProviderLaunch(Session()).empty();
+			});
+		}
+
+		void AssertPrivateReviewLaunch()
+		{
+			const std::string launch = LastGoalProviderLaunch(Session());
+			UAM_ASSERT(launch.find("--permission-mode plan") != std::string::npos);
+			UAM_ASSERT(launch.find("--strict-mcp-config") != std::string::npos);
+			UAM_ASSERT(launch.find("--resume") == std::string::npos);
+			UAM_ASSERT(launch.find(kConversation) == std::string::npos);
+			UAM_ASSERT(Session().goal_internal_session && Session().goal_review_turn);
+			UAM_ASSERT_EQ(Session().goal_turn_kind, std::string("review"));
+			UAM_ASSERT_EQ(Session().goal_review_goal_id, std::string("budget-goal"));
+			UAM_ASSERT_EQ(Session().queued_prompt, std::string("Undelivered prompt."));
+			UAM_ASSERT_EQ(ReviewChat().native_session_id, std::string(kConversation));
+			UAM_ASSERT_EQ(ReviewChat().approval_mode, std::string("acceptEdits"));
+			const auto control = std::ranges::find(app.uam_control_capabilities, Session().uam_control_capability_id, &uam::UamControlCapability::id);
+			UAM_ASSERT(control != app.uam_control_capabilities.end());
+			UAM_ASSERT(control->read_only_at_launch);
+		}
+	};
+}
+
+UAM_TEST(AcpGoalReviewUndeliveredStartupRetryStaysPrivateAndReadOnly)
+{
+	TempDir temp("uam-review-startup-retry-private");
+	UndeliveredClaudeTurnFixture fixture(temp, true);
+	fixture.ExitBeforeDelivery();
+	fixture.WaitForLaunch();
+	UAM_ASSERT_EQ(fixture.Session().crash_restart_attempts, 1);
+	fixture.AssertPrivateReviewLaunch();
+}
+
+UAM_TEST(AcpOrdinaryUndeliveredStartupRetryResumesTheChatConversation)
+{
+	TempDir temp("uam-ordinary-startup-retry-resume");
+	UndeliveredClaudeTurnFixture fixture(temp, false);
+	fixture.ExitBeforeDelivery();
+	fixture.WaitForLaunch();
+	auto& session = fixture.Session();
+	UAM_ASSERT_EQ(session.crash_restart_attempts, 1);
+	UAM_ASSERT(!session.goal_internal_session && !session.goal_review_turn);
+	const std::string launch = LastGoalProviderLaunch(session);
+	UAM_ASSERT(launch.find(std::string("--resume ") + UndeliveredClaudeTurnFixture::kConversation) != std::string::npos);
+	UAM_ASSERT(launch.find("--permission-mode plan") == std::string::npos);
+	UAM_ASSERT(launch.find("--strict-mcp-config") == std::string::npos);
+	const auto control = std::ranges::find(fixture.app.uam_control_capabilities, session.uam_control_capability_id, &uam::UamControlCapability::id);
+	UAM_ASSERT(control != fixture.app.uam_control_capabilities.end());
+	UAM_ASSERT(!control->read_only_at_launch);
+}
+
+UAM_TEST(AcpGoalReviewUndeliveredReconnectStaysPrivateAndReadOnly)
+{
+	TempDir temp("uam-review-reconnect-private");
+	UndeliveredClaudeTurnFixture fixture(temp, true);
+	auto& session = fixture.Session();
+	session.process_execution_host_id = "local";
+	uam::acp_detail::InvalidateAcpTransport(fixture.app, session, fixture.ReviewChat(), "Setup was rejected.");
+	UAM_ASSERT(session.reconnect_pending && session.processing);
+	fixture.WaitForLaunch();
+	fixture.AssertPrivateReviewLaunch();
+}
+
+UAM_TEST(AcpGoalReviewFailedStartupRetryLeavesNoReviewStateBehind)
+{
+	TempDir temp("uam-review-startup-retry-refused");
+	UndeliveredClaudeTurnFixture fixture(temp, true);
+	fixture.ExitBeforeDelivery();
+	fixture.ReviewChat().side_cleanup_requested = true;
+	auto& session = fixture.Session();
+	WaitUntilGoalReady([&]()
+	{
+		(void)uam::PollAllAcpSessions(fixture.app);
+		return !session.running;
+	});
+	UAM_ASSERT(!session.running && !session.processing);
+	UAM_ASSERT(!session.goal_internal_session && !session.goal_review_turn && !session.goal_review_scheduled);
+	UAM_ASSERT_EQ(fixture.ReviewChat().native_session_id, std::string(UndeliveredClaudeTurnFixture::kConversation));
+}
+#endif
 
 UAM_TEST(GoalTurnUsageSaturatesWithoutReturningBudgetCapacity)
 {

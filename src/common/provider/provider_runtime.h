@@ -193,7 +193,7 @@ class IProviderRuntime
   public:
 	virtual ~IProviderRuntime() = default;
 	/// Converts native setup payloads immediately before wire encoding; must be idempotent.
-	virtual void PrepareStructuredMessage(nlohmann::json&) const {}
+	virtual void PrepareStructuredMessage(const uam::AcpSessionState&, nlohmann::json&) const {}
 	/// Native side channels may accept a provider-owned response without writing it to ACP stdio.
 	virtual std::optional<bool> TryWriteAcpOutOfBandMessage(uam::AcpSessionState&, const nlohmann::json&, std::string*) const { return std::nullopt; }
 	/// Prepare a native decision before the shared caller durably admits any policy change.
@@ -686,6 +686,8 @@ class IProviderRuntime
 	virtual nlohmann::json OnAcpBuildUserInputResponse(const uam::AcpSessionState& session, const std::map<std::string, std::vector<std::string>>& answers) const;
 
 	/// <summary>Preserves provider recovery decisions that must not be automatically approved.</summary>
+	/// False when the request's meaning is unknown: a read-only or Plan ceiling refuses it, otherwise only the user can allow it.
+	virtual bool AcpPermissionIsUnderstood(const uam::AcpPendingPermissionState&) const { return true; }
 	virtual bool AcpPermissionRequiresUserDecision(const uam::AcpPendingPermissionState&) const { return false; }
 
 	/// <summary>Identifies a native continuation question that grants no tool or filesystem action.</summary>

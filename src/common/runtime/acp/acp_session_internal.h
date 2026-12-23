@@ -183,18 +183,21 @@ std::optional<PermissionReviewDecision> ParsePermissionReviewOutput(std::string_
 std::string BuildPermissionReviewPrompt(const AcpPendingPermissionState& pending);
 /// <summary>Key for this run's in-memory AI review verdict cache: reviewer, model, chat provider, ceiling, kind,
 /// workspace, working directory and the typed command. Empty for requests that must not be cached.</summary>
-std::string PermissionReviewCacheKey(const AppState& app, const AcpSessionState& session, const ChatSession& chat, std::string_view reviewer_provider_id);
+std::string PermissionReviewCacheKey(const AppState& app, const AcpSessionState& session, const ChatSession& chat);
 bool TryAutoApprovePendingPermission(AppState& app, AcpSessionState& session, const ChatSession& chat, std::string* error_out = nullptr);
 void QueueAcpPermission(AppState& app, AcpSessionState& session, ChatSession& chat, AcpPendingPermissionState pending);
 void AdvanceAcpPermissionQueue(AppState& app, AcpSessionState& session, const ChatSession& chat, std::string* error_out = nullptr);
 bool PollPermissionReviewTasks(AppState& app);
 /// <summary>Starts UAM's isolated text-only reviewer for one request that did not come from a provider permission
 /// prompt (a UAM tool call). False, with the reason, when no review can run: AI review off, unreadable or
-/// sensitive input, or no available reviewer. The worker honours its stop token and the usual 20-second limit.</summary>
-bool StartIsolatedPermissionReview(AppState& app, const AcpPendingPermissionState& request, std::shared_ptr<AsyncProcessTaskState>& state,
+/// sensitive input, or no available reviewer. <paramref name="chat_provider_id"/> reviews when Settings choose no
+/// reviewer provider. The worker honours its stop token and the usual 20-second limit.</summary>
+bool StartIsolatedPermissionReview(AppState& app, std::string_view chat_provider_id, const AcpPendingPermissionState& request, std::shared_ptr<AsyncProcessTaskState>& state,
                                    std::unique_ptr<std::jthread>& worker, std::string* reason_out = nullptr);
 /// <summary>The verdict of a finished isolated review, or nothing when it failed, timed out or gave no valid answer.</summary>
 std::optional<PermissionReviewDecision> IsolatedPermissionReviewDecision(const AsyncProcessTaskState& state);
+/// <summary>What the user is told when a review that ran gave no valid verdict: its error or exit code, redacted.</summary>
+std::string PermissionReviewFailureReason(const ProcessExecutionResult& result);
 void StopPermissionReviewTasks(AppState& app, std::string_view chat_id = {}, std::string_view request_id_json = {});
 void CancelPendingAcpPermissions(AcpSessionState& session, std::string* error_out = nullptr);
 void AppendIgnoredRequestDuringCancelDiagnostic(AcpSessionState& session, const nlohmann::json& message, const char* reason, const char* diagnostic_message);
@@ -433,8 +436,9 @@ void RecordRemoteBuiltInTurnAgentPolicy(const AcpSessionState& session, ChatSess
 bool SavedImageRetrySourceMatches(const AppState& app, const AcpSessionState& session, const ChatSession& chat, const SavedImageRetryPermission& permission);
 void RevokeSavedImageRetry(AcpSessionState& session);
 // Only send admission opts into defer_until_saved; other callers launch and report errors synchronously.
+// relaunching_review keeps the session's goal review private and read-only when an exit already settled its turn.
 bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession& chat, std::string* error_out = nullptr, const SavedImageRetryPermission* starting_saved_retry = nullptr,
-    bool defer_until_saved = false);
+    bool defer_until_saved = false, bool relaunching_review = false);
 /// <summary>Apply the same captured instructions and current MCP authority to initial and replacement setup.</summary>
 bool DecorateAcpSessionSetupRequest(AppState& app, AcpSessionState& session, std::string_view method,
     const std::string& cwd, nlohmann::json& request);

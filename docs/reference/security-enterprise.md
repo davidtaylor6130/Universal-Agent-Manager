@@ -6,7 +6,7 @@ This document captures the current security posture for Universal Agent Managerâ
 
 ## Trust Model
 
-- UAM is a local desktop application with optional explicitly enabled Phone Access, which publishes a restricted authenticated browser interface. Provider and SSH connections have their own network boundaries.
+- UAM is a local desktop application with optional explicitly enabled Phone Access, which publishes a restricted authenticated HTTP API for the native iPhone client. Provider and SSH connections have their own network boundaries.
 - The React UI is loaded from bundled `UI-V2/dist` resources through the private `uam://app/` CEF scheme.
 - The native bridge is privileged and is restricted to the trusted bundled UI URL and the main frame.
 - Provider CLI processes run with the current user's operating-system permissions.
@@ -79,7 +79,7 @@ Before an enterprise release:
 2. Run native tests:
 
    ```bash
-   cmake -S . -B Builds/tests -DCMAKE_BUILD_TYPE=Debug -DUAM_BUILD_TESTS=ON
+   cmake -S . -B Builds/tests -DCMAKE_BUILD_TYPE=Debug -DUAM_BUILD_TESTS=ON -DUAM_PACKAGE_REMOTE_RUNNERS=OFF
    cmake --build Builds/tests --config Debug
    ctest --test-dir Builds/tests -C Debug --output-on-failure
    ```

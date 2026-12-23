@@ -3,7 +3,7 @@ import { ExecutionRoutingDialog } from '../modals/ExecutionRoutingDialog'
 import { RUNNER_STATUS } from '../settings/ExecutionRoutingSettings'
 import { canRouteAutomatically, sanitizeRepositoryMatches, type WorkspaceRepositoryMatches } from '../../types/executionRouting'
 import { isCefContext, sendToCEF } from '../../ipc/cefBridge'
-import { COMPUTER_USE_ENABLED, MOBILE_COMPANION_ENABLED, SSH_ENABLED } from '../../config/buildFeatures'
+import { COMPUTER_USE_ENABLED, SSH_ENABLED } from '../../config/buildFeatures'
 import { useState, useEffect, useId, useRef, useCallback, useMemo } from 'react'
 import { CircleAlert, FolderPlus, Monitor, RefreshCw, Route, SquareTerminal, X } from 'lucide-react'
 import { useAppStore } from '../../store/useAppStore'
@@ -34,7 +34,7 @@ const RUNNER_UNAVAILABLE: Record<Exclude<keyof typeof RUNNER_STATUS, 'ready'>, s
 const runnerIssue = (status: keyof typeof RUNNER_STATUS) =>
   status === 'ready' ? '' : `${RUNNER_UNAVAILABLE[status]} Open Settings to configure this computer.`
 
-export function NewChatModal({ companion = false, onCreated }: { companion?: boolean; onCreated?: () => void }) {
+export function NewChatModal({ onCreated }: { onCreated?: () => void }) {
   // Focus on open (the New chat button, a menu item or the composer), restored on close even after a replaced step.
   // A row menu item closes with its menu, so the dialog then returns to the workspace it was opened for (its sidebar
   // header) or the open chat's row.
@@ -258,11 +258,11 @@ export function NewChatModal({ companion = false, onCreated }: { companion?: boo
   const availability = providerAvailability(selectedProvider)
   const structuredCreationBlocked = Boolean(hostIssue) || availability.structuredBlocked
   const terminalCreationBlocked = Boolean(hostIssue) || availability.terminalBlocked
-  const terminalFallback = !companion && structuredCreationBlocked && !terminalCreationBlocked
-  const providerBlocksCreate = companion ? availability.structuredBlocked : availability.structuredBlocked && availability.terminalBlocked
+  const terminalFallback = structuredCreationBlocked && !terminalCreationBlocked
+  const providerBlocksCreate = availability.structuredBlocked && availability.terminalBlocked
 
   const handleCreate = async () => {
-    if (creatingChatRef.current || !canCreate || (companion ? structuredCreationBlocked : structuredCreationBlocked && terminalCreationBlocked)) return
+    if (creatingChatRef.current || !canCreate || (structuredCreationBlocked && terminalCreationBlocked)) return
     creatingChatRef.current = true
     setCreatingChat(true)
     setChatError('')
@@ -296,7 +296,7 @@ export function NewChatModal({ companion = false, onCreated }: { companion?: boo
 
 	const workspaceKey = (value: string | undefined) => newChatWorkspaceKey(selectedExecutionHost?.platform, value)
 	const selectedWorkspace = newChatWorktreeContext?.expectedWorkspaceDirectory ?? (isRemote ? selectedFolder?.directory ?? remoteWorkspace.trim() : selectedFolder?.directory ?? '')
-  const branchUnavailableReason = companion || !isCefContext() ? 'Branch selection is available in the desktop app.'
+  const branchUnavailableReason = !isCefContext() ? 'Branch selection is available in the desktop app.'
     : routingMode === 'automatic' ? 'Choose a computer explicitly to select a starting branch.'
     : isRemote ? 'Starting branch selection is available for local workspaces.'
     : !gitEnabled || !gitAutoWorktree ? 'Enable Git and automatic worktrees in Version Control settings to choose a branch.'
@@ -306,7 +306,7 @@ export function NewChatModal({ companion = false, onCreated }: { companion?: boo
   // Fence both rendered choices and Create immediately; effects alone allow one stale render.
   const selectedGitBaseBranch = !branchUnavailableReason && branchChoice?.scope === branchScope ? branchChoice.branch : undefined
   // SVN working copies list their branches locally and over SSH alike; switching applies once the chat exists.
-  const svnBranchesAvailable = !companion && isCefContext() && routingMode === 'explicit' && svnEnabled && Boolean(selectedFolder?.id) && !newChatWorktreeContext && !sourceContextInvalid
+  const svnBranchesAvailable = isCefContext() && routingMode === 'explicit' && svnEnabled && Boolean(selectedFolder?.id) && !newChatWorktreeContext && !sourceContextInvalid
   const selectedSvnBranch = svnBranchesAvailable && svnBranchChoice?.scope === branchScope ? svnBranchChoice.branch : undefined
   useEffect(() => { setBranchChoice(null) }, [branchScope])
 	const cachedAcp = newChatModelCatalog({ sessions, providerModelCatalogs, acpBindingBySessionId }, providerId, executionHostId, selectedWorkspace, selectedExecutionHost?.platform)
@@ -379,15 +379,13 @@ export function NewChatModal({ companion = false, onCreated }: { companion?: boo
         setRemoteBrowserOpen(false)
       }}
       returnFocusTo={returnFocus}
-      className={MOBILE_COMPANION_ENABLED && companion ? 'uam-companion-overlay' : undefined}
     />
   }
   if (SSH_ENABLED && routingOpen) return <ExecutionRoutingDialog onClose={() => { setStepReturn('routing'); setRoutingOpen(false) }} />
 
   return (
     // label as well as the visible title: scripts/perf_driven.py finds this dialog by [aria-label="New chat"].
-    // The phone browser's overlay class keeps its 16px fields once the dialog is portalled out of the companion shell.
-    <Overlay open zIndex={50} label="New chat" labelledBy={`${fieldId}-title`} className={MOBILE_COMPANION_ENABLED && companion ? 'uam-companion-overlay' : undefined} onBackdropMouseDown={requestClose} returnFocusTo={returnFocus}>
+    <Overlay open zIndex={50} label="New chat" labelledBy={`${fieldId}-title`} onBackdropMouseDown={requestClose} returnFocusTo={returnFocus}>
       <Card
         elevation={2}
         flush
@@ -531,7 +529,7 @@ export function NewChatModal({ companion = false, onCreated }: { companion?: boo
             </div>
           )}
 
-          {!companion && !selectedFolder && !isRemote && <div className="flex items-center gap-2">
+          {!selectedFolder && !isRemote && <div className="flex items-center gap-2">
             <Button className="flex-1" variant="secondary" size="sm" leadingIcon={<FolderPlus size={14} />} disabled={creatingWorkspace} onClick={() => void createWorkspace()}>
               {creatingWorkspace ? 'Choosing…' : 'Choose workspace'}
             </Button>
@@ -630,7 +628,7 @@ export function NewChatModal({ companion = false, onCreated }: { companion?: boo
             variant="primary"
             size="md"
             onClick={() => void handleCreate()}
-            disabled={creatingChat || !canCreate || (companion ? structuredCreationBlocked : structuredCreationBlocked && terminalCreationBlocked)}
+            disabled={creatingChat || !canCreate || (structuredCreationBlocked && terminalCreationBlocked)}
             disabledReason={createBlockedReason || undefined}
             aria-busy={creatingChat || undefined}
           >

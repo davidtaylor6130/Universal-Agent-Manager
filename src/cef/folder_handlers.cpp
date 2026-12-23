@@ -171,6 +171,28 @@ void UamQueryHandler::HandleDeleteFolders(CefRefPtr<CefBrowser> browser, const n
 	StartWorkspaceDeletion(browser, ids->get<std::vector<std::string>>(), cb);
 }
 
+void UamQueryHandler::HandleRetryPendingDeletion(CefRefPtr<CefBrowser> browser, const nlohmann::json&, CefRefPtr<Callback> cb)
+{
+	if (HasActiveDeletionHistoryLoad())
+	{
+		cb->Failure(409, "Wait for native history loading to finish.");
+		return;
+	}
+	const std::shared_ptr<uam::WorkspaceDeletionTask> task = std::make_shared<uam::WorkspaceDeletionTask>();
+	if (!uam::PreparePendingDeletionRetry(m_app, *task))
+	{
+		if (m_app.pending_deletion)
+		{
+			cb->Failure(409, m_app.status_line);
+			return;
+		}
+		uam::PushStateUpdateIfChanged(browser, m_app);
+		cb->Success("{}");
+		return;
+	}
+	StartPreparedDeletion(browser, task, true, cb);
+}
+
 bool UamQueryHandler::HasActiveDeletionHistoryLoad() const
 {
 	return m_app.native_chat_load_task.running ||
@@ -233,7 +255,8 @@ void UamQueryHandler::StartPreparedDeletion(CefRefPtr<CefBrowser> browser,
 	const std::filesystem::path data_root = task->snapshot.data_root;
 	const std::weak_ptr<void> lifetime = m_asyncLifetime;
 	const std::weak_ptr<uam::WorkspaceDeletionTask> weak_task = task;
-	m_app.deletion_progress = uam::DeletionProgress{0, task->snapshot.chats.size() + task->folder_ids.size(), {}};
+	m_app.deletion_progress = uam::DeletionProgress{0, task->deleted_ids.size() + task->folder_ids.size(), {}};
+	if (m_app.pending_deletion) m_app.pending_deletion->retrying = true;
 	uam::PushStateUpdateIfChanged(browser, m_app);
 	task->progress = [this, browser, lifetime, weak_task, data_root, last_push = std::chrono::steady_clock::time_point{}](std::size_t completed, std::size_t total, const std::string& label) mutable
 	{
@@ -254,15 +277,12 @@ void UamQueryHandler::StartPreparedDeletion(CefRefPtr<CefBrowser> browser,
 	{
 		const std::shared_ptr<uam::WorkspaceDeletionTask> current = weak_task.lock();
 		if (!current || m_workspaceDeletionTask.lock() != current) return;
-		// A rejected commit keeps its recovery record, which completes the deletion at restart: its chats stay fenced
-		// until then and no other deletion can start. The app-wide lock itself is released on every path.
-		if (current->commit_rejected)
-		{
-			m_deletionAwaitsRestart = true;
-			m_chatsDeletedAtRestart.insert(current->deleted_ids.begin(), current->deleted_ids.end());
-		}
-		else if (m_app.data_root == data_root)
-			for (const std::string& id : current->deleted_ids) m_app.worktree_operation_chat_ids.erase(id);
+		// A rejected commit keeps its record for another try: its chats stay fenced until then, also when that try fails
+		// before it reaches them. The app-wide lock itself is released on every path.
+		if (m_app.data_root == data_root)
+			for (const std::string& id : current->deleted_ids)
+				if (!m_app.pending_deletion || !m_app.pending_deletion->open_chat_ids.contains(id)) m_app.worktree_operation_chat_ids.erase(id);
+		if (m_app.pending_deletion) m_app.pending_deletion->retrying = false;
 		m_workspaceDeletionTask.reset();
 		m_workspaceDeletionPending = false;
 		m_app.deletion_progress.reset();
@@ -315,8 +335,8 @@ void UamQueryHandler::StartPreparedDeletion(CefRefPtr<CefBrowser> browser,
 		    if (CefPostTask(TID_FILE_BACKGROUND, new uam::query_handler_async::CefQueryWorkerTask(task, nullptr,
 		        [task]()
 		        {
-			        (void)uam::CleanupWorkspaceDeletion(*task);
-			        return uam::query_handler_async::AsyncSuccess({});
+			        return uam::CleanupWorkspaceDeletion(*task) ? uam::query_handler_async::AsyncSuccess({})
+			                                                    : uam::query_handler_async::AsyncFailure(500, task->snapshot.status_line);
 		        },
 		        [this, browser, cb, task, unlock, lifetime, data_root, result_body](uam::query_handler_async::AsyncCefResult& result)
 		        {
@@ -327,10 +347,9 @@ void UamQueryHandler::StartPreparedDeletion(CefRefPtr<CefBrowser> browser,
 				        cb->Failure(409, "The deletion changed before it finished, so its recovery data was kept.");
 				        return;
 			        }
-			        m_app.status_line = result.ok ? task->snapshot.status_line
-			            : (task->deleting_chats
-			                ? "The chat was deleted; disk cleanup will finish when UAM restarts."
-			                : "The workspace was deleted; disk cleanup will finish when UAM restarts.");
+			        // The items are deleted for the user either way; files that stayed behind become a notice with another try.
+			        m_app.status_line = task->snapshot.status_line;
+			        uam::PublishDeletionOutcome(m_app, *task, result.ok);
 			        unlock();
 			        cb->Success(result_body);
 		        })))
@@ -340,9 +359,7 @@ void UamQueryHandler::StartPreparedDeletion(CefRefPtr<CefBrowser> browser,
 		    }
 		    else
 		    {
-			    m_app.status_line = task->deleting_chats
-			        ? "The chat was deleted; disk cleanup will finish when UAM restarts."
-			        : "The workspace was deleted; disk cleanup will finish when UAM restarts.";
+			    uam::PublishDeletionOutcome(m_app, *task, false);
 			    response = uam::query_handler_async::AsyncSuccess(nlohmann::json::parse(result_body));
 		    }
 	    })) unlock();

@@ -48,10 +48,22 @@ namespace uam
 		std::filesystem::path checkout;
 		/// SVN configuration folder whose `global-ignores` applies; empty means the person's own.
 		std::filesystem::path svn_config;
-		/// Stops the action between and during reads, checkouts and updates; the next action cleans the bridge up.
+		/// Stops the action between and during reads, checkouts and updates; the next action cleans the bridge up. A publish
+		/// stops before its next `svn commit`; one already running is finished and recorded first.
 		std::stop_token stop;
 		/// A checkout or update that writes nothing for this long is stopped (a server that stopped answering).
 		int inactivity_timeout_ms = 10 * 60 * 1000;
+		/// The repository-relative SVN path to work on instead of the checkout's own; the chat functions set it to the path
+		/// the chat was made on, so the checkout only says which repository it is (it may be switched to another path since).
+		std::optional<std::string> svn_path;
+	};
+
+	/// A path in SVN whose name Git keeps for its own files (`.git` at any depth), so Git cannot hold it: the
+	/// repository-relative path and the revision in which the mirror first met it.
+	struct SvnGitMirrorLeftOut
+	{
+		std::string path;
+		long long revision = 0;
 	};
 
 	struct SvnGitMirrorResult
@@ -61,6 +73,8 @@ namespace uam
 		std::string error;
 		/// When `ok` is false, the step that refused and the tool's first line, for the diagnostic log only.
 		std::string diagnostic;
+		/// `ok` is false because the caller's stop ended the action; no change to SVN is in doubt.
+		bool stopped = false;
 		std::filesystem::path git_dir;
 		/// Repository-relative SVN path of the checkout, decoded (`trunk`, `branches/a b`); empty for the repository root.
 		std::string svn_path;
@@ -73,6 +87,11 @@ namespace uam
 		std::vector<long long> imported;
 		/// The path has `svn:externals`, which the mirror does not follow.
 		bool externals_skipped = false;
+		/// What the mirror leaves out because Git cannot hold it: for Pull, what this call came across for the first time;
+		/// otherwise everything the path has.
+		std::vector<SvnGitMirrorLeftOut> left_out;
+		/// `left_out` in plain words for the person, naming each path and revision; empty when nothing was left out.
+		std::string warning;
 	};
 
 	/// Stops a long checkout or update that the caller cancels, or that writes nothing for `limit` (a hung server), so
@@ -170,6 +189,8 @@ namespace uam
 		std::function<bool(const SvnGitPublishStep&)> approve;
 		/// The commit to publish up to (a commit id or a ref in the mirror); empty: `refs/heads/<branch>`.
 		std::string source;
+		/// When set, a chat's repository: its branch is first brought into the mirror as `source`, under the mirror's lock.
+		std::filesystem::path source_repository;
 		/// The approved identity: when set, the commits Publish would write must be exactly these, in order, onto exactly this
 		/// SVN path, checked in the mirror under its lock before anything is written; otherwise `changed` is set.
 		std::optional<std::vector<std::string>> expected_commits;
@@ -211,6 +232,11 @@ namespace uam
 	/// objects are borrowed, nothing is copied from the person's checkout, and the mirror's ignore rules apply. The chat's
 	/// worktree then starts from `start_commit`, the checkout's own revision.
 	SvnGitMirrorChatRepository CreateSvnGitMirrorChatRepository(const SvnGitMirrorScope&, const std::filesystem::path& repository, const SvnGitMirrorRunner&);
+	/// The repository of a chat branched from the chat in `parent`, whose branch is `parent_branch`: another shared clone of
+	/// the same mirror on the parent's SVN path, which also holds the parent's commit `checkpoint` to start from. Nothing is
+	/// pulled, and SVN is only read (`svn info` of the checkout) for a parent that has no note of its path.
+	SvnGitMirrorChatRepository BranchSvnGitMirrorChatRepository(const SvnGitMirrorScope&, const std::filesystem::path& parent, const std::string& parent_branch, const std::string& checkpoint,
+	    const std::filesystem::path& repository, const SvnGitMirrorRunner&);
 	/// The mirror a chat repository was cloned from, when it is one UAM owns under the data root; empty otherwise.
 	std::filesystem::path SvnGitMirrorOfChatRepository(const AppPathsForMirror&, const std::filesystem::path& repository, const SvnGitMirrorRunner&);
 	/// Fetches the mirror's upstream and start refs into the chat repository: remote-tracking refs and ignore rules only.
@@ -237,15 +263,20 @@ namespace uam
 		bool rebase_required = false;
 	};
 
+	/// State, Pull and Publish of a chat stay on the SVN path the chat was made on, whatever its workspace's checkout has
+	/// been switched to since. `branch` is the chat's.
 	SvnGitMirrorChatState ReadSvnGitMirrorChatState(const SvnGitMirrorScope&, const std::filesystem::path& repository, const std::string& branch, const SvnGitMirrorRunner&);
 	/// Pull, then the chat's remote-tracking refs follow; the chat's branch, worktree and files never change.
-	SvnGitMirrorResult PullSvnGitMirrorChat(const SvnGitMirrorScope&, const std::filesystem::path& repository, const SvnGitMirrorRunner&);
+	SvnGitMirrorResult PullSvnGitMirrorChat(const SvnGitMirrorScope&, const std::filesystem::path& repository, const std::string& branch, const SvnGitMirrorRunner&);
 	/// Publishes the chat branch's commits only when they are exactly `expected` (the list the person or the approval card
 	/// saw, in order); otherwise `changed` is set and nothing is written.
 	/// `expected` is the whole list that was shown; `request.publish_first` may limit the write to its first few.
 	SvnGitPublishResult PublishSvnGitMirrorChat(const SvnGitMirrorScope&, const std::filesystem::path& repository, const std::string& chat_id,
 	    const std::string& branch, const std::vector<std::string>& expected, const std::string& expected_svn_path, SvnGitPublishRequest request, const SvnGitMirrorRunner&);
 
+	/// Contracts expanded keywords as the mirror stores them, for a file whose `svn:keywords` value is `keywords`. False,
+	/// with `text` unchanged, when one is a keyword UAM does not know.
+	bool ContractSvnKeywords(std::string& text, const std::string& keywords);
 	/// One SVN ignore pattern as a Git exclude line (design note "Ignore rules"); empty when SVN could never match it.
 	/// `recursive` is for svn:global-ignores and the client list; `folder` is relative to the mirrored path.
 	std::string SvnIgnorePatternToGitExclude(std::string_view folder, std::string_view pattern, bool recursive);

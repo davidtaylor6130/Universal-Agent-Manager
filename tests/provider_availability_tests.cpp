@@ -45,7 +45,7 @@ namespace
 			chat.provider_id = provider;
 			chat.execution_host_id = host;
 			chat.workspace_directory = temp.root.string();
-			chat.memory_enabled = false;
+			chat.memory_enabled = false; chat.memory_level = "off";
 			return chat;
 		}
 	};

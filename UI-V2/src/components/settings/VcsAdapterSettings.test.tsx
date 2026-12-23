@@ -8,7 +8,7 @@ import { VcsAdapterSettings, parseArguments, type VcsAdapterView } from './VcsAd
 const send = vi.hoisted(() => vi.fn())
 const failure = vi.hoisted(() => vi.fn())
 const notice = vi.hoisted(() => vi.fn())
-vi.mock('../../ipc/cefBridge', async importOriginal => ({ ...await importOriginal<typeof import('../../ipc/cefBridge')>(), isCompanionContext: () => false, sendToCEF: send }))
+vi.mock('../../ipc/cefBridge', async importOriginal => ({ ...await importOriginal<typeof import('../../ipc/cefBridge')>(), sendToCEF: send }))
 vi.mock('../../utils/appFailure', () => ({ reportAppFailure: failure, reportAppNotice: notice }))
 
 const adapter = (patch: Partial<VcsAdapterView> = {}): VcsAdapterView => ({

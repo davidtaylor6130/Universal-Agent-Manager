@@ -1,4 +1,5 @@
 # Exercise packaging validation with disposable artifacts, including replacements after validation.
+cmake_minimum_required(VERSION 3.20) # Quoted names below are text, never variables.
 set(UAM_REMOTE_RUNNER_ARTIFACT_DIR "${CMAKE_CURRENT_BINARY_DIR}/runner-validation-fixture")
 set(UAM_PRODUCT_VERSION "test-version")
 include("${SOURCE_ROOT}/cmake/runner_source_contract.cmake")
@@ -45,5 +46,12 @@ foreach(failure IN ITEMS checksum version source protocol missing)
   if(NOT error MATCHES "${expected}")
     message(FATAL_ERROR "Unexpected ${failure} rejection: ${error}")
   endif()
+  # Every rejection says how to continue.
+  foreach(recovery IN ITEMS "run ./build.sh" "build.ps1" "-DUAM_PACKAGE_REMOTE_RUNNERS=OFF")
+    string(FIND "${error}" "${recovery}" found)
+    if(found EQUAL -1)
+      message(FATAL_ERROR "The ${failure} rejection does not mention ${recovery}: ${error}")
+    endif()
+  endforeach()
 endforeach()
 file(REMOVE_RECURSE "${UAM_REMOTE_RUNNER_ARTIFACT_DIR}")

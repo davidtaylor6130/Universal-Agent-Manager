@@ -14,6 +14,7 @@
 #include "common/provider/provider_ids.h"
 #include "common/provider/provider_profile.h"
 #include "common/utils/diagnostic_log.h"
+#include "common/utils/log_redaction.h"
 #include "common/runtime/acp/acp_model_json.h"
 
 #include <cstring>
@@ -739,7 +740,7 @@ void HandleAcpResponse(AppState& app, AcpSessionState& session, ChatSession& cha
 	const nlohmann::json result = uam::nlohmann_json::ValueOrNull(uam::nlohmann_json::FindField(message, "result"));
 	if (uam::acp_methods::IsLifecycleResultMethod(method))
 	{
-		AppendAcpDiagnostic(session, "response", "jsonrpc_result", method, request_id, false, 0, "", "result=" + CapDiagnosticString(result.dump(), kMaxAcpDiagnosticDetailBytes));
+		AppendAcpDiagnostic(session, "response", "jsonrpc_result", method, request_id, false, 0, "", "result=" + uam::log_redaction::Outline(result));
 	}
 	else if (uam::acp_methods::IsSessionModeOrModelUpdateMethod(method))
 	{
@@ -767,7 +768,7 @@ void HandleAcpResponse(AppState& app, AcpSessionState& session, ChatSession& cha
 				RecoverDisconnectedRemoteAcpTransport(app, session, chat, session.last_error);
 				return;
 			}
-			// The provider answered and refused (Copilot without SDK protocol 3): the transport is healthy, so this is
+			// The provider answered and refused (Copilot with an SDK protocol UAM does not support): the transport is healthy, so this is
 			// not a disconnect. Remote recovery relaunched the same refusal and then read the replacement's reply as
 			// a broken frame, hiding the real message. Unlike an initialize error response, whose undelivered prompt
 			// is retried on a fresh process, this refusal is deterministic and nothing relaunches it.

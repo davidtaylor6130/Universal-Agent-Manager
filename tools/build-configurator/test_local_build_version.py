@@ -40,6 +40,28 @@ class LocalBuildVersionTests(unittest.TestCase):
         self.assertEqual(sorted(int(result.stdout.strip().rsplit('-', 1)[1]) for result in results), list(range(1, 9)))
         self.assertEqual((self.state / '4.9.0.counter').read_text(), '8\n')
 
+    def test_a_share_that_refuses_file_locks_still_counts_without_reusing_a_number(self):
+        # macOS answers "Operation not supported" for every lock on an SMB share.
+        script = self.source / 'share.cmake'
+        script.write_text(f'''macro(file)
+  if("${{ARGV0}}" STREQUAL "LOCK" AND "${{ARGV1}}" STREQUAL "{self.state.as_posix()}/4.9.0.counter.lock")
+    set(lock_result "Operation not supported")
+  else()
+    _file(${{ARGV}})
+  endif()
+endmacro()
+include("{ALLOCATOR.as_posix()}")
+set(UAM_LOCAL_VERSION_STATE_DIR "{self.state.as_posix()}")
+uam_reserve_local_build_version("{self.source.as_posix()}" "4.9.0" 0 reserved)
+execute_process(COMMAND "${{CMAKE_COMMAND}}" -E echo "${{reserved}}")
+''')
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            results = list(executor.map(lambda _: subprocess.run(['cmake', '-P', str(script)], capture_output=True, text=True), range(8)))
+        self.assertEqual([result.stderr for result in results if result.returncode], [])
+        self.assertEqual(sorted(int(result.stdout.strip().rsplit('-', 1)[1]) for result in results), list(range(1, 9)))
+        self.assertEqual((self.state / '4.9.0.counter').read_text(), '8\n')
+        self.assertEqual(list(self.state.glob('*.tmp')), [])
+
     def test_corrupt_or_exhausted_state_is_preserved_and_rejected(self):
         self.state.mkdir(parents=True)
         counter = self.state / '4.9.0.counter'
@@ -50,7 +72,7 @@ class LocalBuildVersionTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn('Invalid local version counter', result.stderr)
                 self.assertEqual(counter.read_text(), invalid)
-                self.assertFalse(counter.with_suffix('.counter.tmp').exists())
+                self.assertEqual(list(self.state.glob('*.tmp')), [])
 
     def test_invalid_minimum_does_not_create_counter(self):
         for minimum in ['-1', '018', 'invalid', '2147483647']:

@@ -166,7 +166,7 @@ namespace
 		if (status == "failed" || status == "cancelled")
 		{
 			if (status == "failed")
-				uam::diagnostics::Write("[ACP] Compaction failed for " + session.provider_id + ": " +
+				uam::diagnostics::Write("[ACP] Compaction failed for " + session.provider_id + ": error=" +
 				    JsonDiagnosticStringValue(details, "error"));
 			if (event != session.turn_events.end() && event->type == "context_compaction_pending") session.turn_events.erase(event);
 			sync_live_state();

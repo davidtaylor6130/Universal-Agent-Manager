@@ -27,6 +27,7 @@
 
 #include "app/managed_subagent_control_service.h"
 #include "app/chat_domain_service.h"
+#include "app/chat_lifecycle_service.h"
 #include "app/runtime_orchestration_services.h"
 #include "common/chat/chat_repository.h"
 #include "common/chat/chat_transcript_snapshot.h"
@@ -1148,6 +1149,8 @@ namespace uam
 		    approval_modes::AppApprovalModeOrEmpty(root->approval_mode) == approval_modes::kPlanApprovalMode;
 		transcript.approval_mode = read_only ? approval_modes::kPlanApprovalMode : root->approval_mode;
 		transcript.command_safety_tier = root->command_safety_tier;
+		transcript.memory_level = root->memory_level;
+		transcript.memory_enabled = root->memory_enabled;
 		transcript.uam_agent_id = definition->id;
 		transcript.uam_control_enabled = root->uam_control_enabled;
 		transcript.uam_control_explicitly_disabled = root->uam_control_explicitly_disabled;
@@ -3728,6 +3731,8 @@ namespace uam
 			transcript.reasoning_effort = normalized;
 		}
 		transcript.command_safety_tier = root_chat->command_safety_tier;
+		transcript.memory_level = root_chat->memory_level;
+		transcript.memory_enabled = root_chat->memory_enabled;
 		transcript.approval_mode = read_only ? approval_modes::kPlanApprovalMode : root_chat->approval_mode;
 		transcript.uam_agent_id = requested_agent;
 		transcript.uam_control_enabled = root_chat->uam_control_enabled;
@@ -3953,6 +3958,8 @@ namespace uam
 		transcript.folder_id = root_chat->folder_id;
 		transcript.execution_host_id = root_chat->execution_host_id;
 		transcript.workspace_directory = root_chat->workspace_directory;
+		transcript.memory_level = root_chat->memory_level;
+		transcript.memory_enabled = root_chat->memory_enabled;
 		transcript.native_session_id.clear();
 		transcript.routing_mode = root_chat->routing_mode;
 		transcript.routing_source_folder_id = root_chat->routing_source_folder_id;
@@ -4134,11 +4141,13 @@ namespace uam
 	std::size_t AgentRunScheduler::RequestStartupStops(AppState& app, const std::vector<std::string>& interrupted_run_ids)
 	{
 		std::size_t requested = 0;
+		const PendingDeletionItems pending_deletion = ReadPendingDeletionItems(app.data_root);
 		for (const std::string& id : interrupted_run_ids)
 		{
 			const AgentRun* run = FindRun(app, id);
 			// A version-2 record has no runtime owner after a restart, so the ordinary Stop path cannot be asked for it.
 			if (!run || run->managed_continuation || run->status != "interrupted" || ChatDomainService().FindChatById(app, run->transcript_chat_id)) continue;
+			if (pending_deletion.chat_ids.contains(run->transcript_chat_id)) continue; // Already deleted; only its files are left.
 			auto chat = ChatRepository::LoadLocalChat(app.data_root, run->transcript_chat_id, false, nullptr, false);
 			// A local child has no saved identity that proves a surviving process is the same one, so none is killed.
 			if (!chat || chat->agent_run_id != id || chat->imported_read_only || chat->execution_host_id.empty() || chat->execution_host_id == execution_hosts::kLocalHostId ||
@@ -4277,7 +4286,8 @@ namespace uam
 				acp_detail::AppendAcpDiagnostic(*session, "process_launch", "managed_launch_failed", "", "", false, 0,
 				    session->last_error, "agentRunId=" + run.id);
 				FinishRun(app, run, "failed", "managed_launch_failed",
-				          "The managed provider launch failed before it started; managed runs are not relaunched.");
+				          "The managed provider launch failed before it started; managed runs are not relaunched." +
+				              (session->last_error.empty() ? std::string{} : " " + session->last_error));
 				changed = true;
 				continue;
 			}

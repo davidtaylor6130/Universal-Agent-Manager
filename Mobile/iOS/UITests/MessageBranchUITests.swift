@@ -105,8 +105,9 @@ import XCTest
         XCTAssertTrue(computer.waitForExistence(timeout: 5))
         XCTAssertEqual(computer.label, "Choose computer")
         XCTAssertEqual(computer.value as? String, computerName)
-        XCTAssertTrue(computer.staticTexts["Computer"].exists)
-        XCTAssertFalse(app.staticTexts[computerName].exists)
+        // The box names the computer, capped in width; the full name stays in the menu and VoiceOver value.
+        XCTAssertTrue(computer.staticTexts[computerName].exists)
+        XCTAssertLessThanOrEqual(computer.frame.width, 220)
         XCTAssertFalse(app.staticTexts["Test Mac"].exists)
         computer.tap()
         let selected = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", computerName)).firstMatch
@@ -123,7 +124,7 @@ import XCTest
         XCTAssertTrue(computer.waitForExistence(timeout: 5))
         XCTAssertEqual(computer.label, "Choose computer")
         XCTAssertEqual(computer.value as? String, computerName)
-        XCTAssertFalse(computer.staticTexts["Computer"].exists, "Accessibility sizes use the labelled laptop icon without a wide visual text pill.")
+        XCTAssertFalse(computer.staticTexts[computerName].exists, "Accessibility sizes use the labelled computer icon without a wide visual text box.")
         assertTouchSize(computer)
         let projects = app.buttons["projectFilter"]
         XCTAssertTrue(projects.exists && projects.isHittable)

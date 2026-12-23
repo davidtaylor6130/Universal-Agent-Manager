@@ -231,7 +231,7 @@ UAM_TEST(OpenCodePermissionFeedbackDoesNotWaitForInteractionTimestampStorage)
 	});
 	UAM_ASSERT(locked.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
 	const std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
-	const bool handled = uam::ProcessAcpLineForTests(app, session, app.chats.front(), R"({"jsonrpc":"2.0","id":51,"method":"session/request_permission","params":{"toolCall":{"toolCallId":"private-read","title":"Read controlled fixture","kind":"read","status":"pending","rawInput":{"command":"cat private-fixture.txt"}},"options":[{"optionId":"once","name":"Allow once","kind":"allow_once"},{"optionId":"reject","name":"Reject","kind":"reject_once"}]}})");
+	const bool handled = uam::ProcessAcpLineForTests(app, session, app.chats.front(), R"({"jsonrpc":"2.0","id":51,"method":"session/request_permission","params":{"toolCall":{"toolCallId":"private-read","title":"Read controlled fixture","kind":"read","status":"pending","rawInput":{"filePath":"private-fixture.txt"}},"options":[{"optionId":"once","name":"Allow once","kind":"allow_once"},{"optionId":"reject","name":"Reject","kind":"reject_once"}]}})");
 	const std::chrono::steady_clock::duration elapsed = std::chrono::steady_clock::now() - started;
 	publication.join();
 	UAM_ASSERT(handled);
@@ -300,7 +300,7 @@ UAM_TEST(OpenCodePermissionReviewUsesIsolatedVerdictsAndPersistsOwnedResults)
 		nlohmann::json frame = {{"jsonrpc", "2.0"}, {"id", 88}, {"method", "session/request_permission"},
 		    {"params", {{"toolCall", {{"toolCallId", "reviewed-tool"}, {"title", scenario == "doom" ? "doom_loop" : "Read controlled fixture"},
 		    {"kind", "read"}, {"status", "pending"}, {"rawInput", scenario == "sensitive" ?
-		    nlohmann::json{{"password", "fixture-private"}} : nlohmann::json{{"command", "cat private-fixture.txt"}}}}},
+		    nlohmann::json{{"password", "fixture-private"}} : nlohmann::json{{"filePath", "private-fixture.txt"}}}}},
 		    {"options", nlohmann::json::array({{{"optionId", "once"}, {"name", "Allow once"}, {"kind", "allow_once"}},
 		    {{"optionId", "always"}, {"name", "Allow always"}, {"kind", "allow_always"}},
 		    {{"optionId", "reject"}, {"name", "Reject"}, {"kind", "reject_once"}}})}}}};
@@ -634,7 +634,7 @@ UAM_TEST(ManualCompactionRejectionDrainsQueuedUserFollowup)
 	chat.id = "compact";
 	chat.provider_id = "codex-cli";
 	chat.workspace_directory = temp.root.string();
-	chat.memory_enabled = false;
+	chat.memory_enabled = false; chat.memory_level = "off";
 	app.chats.push_back(chat);
 	app.acp_sessions.push_back(std::make_unique<uam::AcpSessionState>());
 	uam::AcpSessionState& session = *app.acp_sessions.back();
@@ -3772,6 +3772,8 @@ UAM_TEST(AgentRunSchedulerResumesInterruptedRunsAsNewDurableContinuations)
 	root.workspace_directory = "/opt/containers/project";
 	root.created_at = uam::time::TimestampNow();
 	root.updated_at = root.created_at;
+	root.memory_level = "off";
+	root.memory_enabled = false;
 	app.folders.push_back({root.folder_id, "Homelab workspace", root.workspace_directory,
 	                       false, root.execution_host_id});
 	app.chats.push_back(root);
@@ -3829,6 +3831,7 @@ UAM_TEST(AgentRunSchedulerResumesInterruptedRunsAsNewDurableContinuations)
 	UAM_ASSERT_EQ(app.chats.back().folder_id, root.folder_id);
 	UAM_ASSERT_EQ(app.chats.back().execution_host_id, root.execution_host_id);
 	UAM_ASSERT_EQ(app.chats.back().workspace_directory, root.workspace_directory);
+	UAM_ASSERT_EQ(app.chats.back().memory_level, std::string("off"));
 	UAM_ASSERT(app.chats.back().native_session_id.empty());
 	UAM_ASSERT_EQ(app.queued_agent_run_ids.back(), resumed_id);
 	UAM_ASSERT(!uam::AgentRunScheduler::ResumeInterrupted(
@@ -4462,6 +4465,14 @@ UAM_TEST(HtmlViewOpenedCopyFolderRefusesLinksAndExpiresOldCopies)
 	if (!link_error) UAM_ASSERT(!uam::html_view::PrepareOpenedCopyFolder(linked));
 	UAM_ASSERT(uam::io::WriteTextFile(temp.root / "plain-file", "x"));
 	UAM_ASSERT(!uam::html_view::PrepareOpenedCopyFolder(temp.root / "plain-file"));
+}
+
+UAM_TEST(ConsoleMessagesAreQuotedOnlyForUamsOwnInterface)
+{
+	for (const std::string own : {"uam://app/assets/index-1a2b.js", "uam://app/index.html", "file:///Applications/UAM/UI-V2/dist/assets/index.js"})
+		UAM_ASSERT(uam::cef::IsUamInterfaceScript(own));
+	for (const std::string page : {"uam://app/html-view-frame.html", "uam://app/html-view-frame.html?1#x", "about:srcdoc", "data:text/html,x", "https://example.com/a.js", ""})
+		UAM_ASSERT(!uam::cef::IsUamInterfaceScript(page));
 }
 
 UAM_TEST(UiNavigationAllowsTheFrameHostOnlyInSubframesAndNeverOpensSubframeUrls)

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "common/utils/string_utils.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -239,6 +241,19 @@ namespace uam::paths
 	{
 		const std::u8string value = path.u8string();
 		return std::string(reinterpret_cast<const char*>(value.data()), value.size());
+	}
+
+	/// The path as text, or nothing when it has no UTF-8 form: stray bytes on Linux, an unpaired surrogate on Windows.
+	/// Such a name cannot be sent, shown, or opened again from its text.
+	inline std::optional<std::string> ValidUtf8PathString(const std::filesystem::path& path)
+	{
+		try
+		{
+			std::string text = Utf8PathString(path);
+			if (uam::strings::IsValidUtf8(text)) return text;
+		}
+		catch (const std::system_error&) {} // Windows converts strictly.
+		return std::nullopt;
 	}
 
 #if defined(_WIN32)

@@ -13,6 +13,7 @@
 #include "common/chat/chat_ids.h"
 #include "common/chat/chat_repository.h"
 #include "common/chat/native_chat_identity.h"
+#include "common/memory/memory_policy.h"
 #include "common/paths/path_utils.h"
 #include "common/paths/workspace_root.h"
 #include "common/provider/provider_runtime.h"
@@ -1025,8 +1026,7 @@ bool ChatDomainService::CreateBranchFromMessage(uam::AppState& app, const std::s
 	branch.uam_agent_id = source.uam_agent_id;
 	branch.command_safety_tier = source.command_safety_tier;
 	branch.computer_use_backend = source.computer_use_backend;
-	branch.memory_level = source.memory_level;
-	branch.memory_enabled = source.memory_enabled;
+	uam::memory_policy::CopyToSeparateChat(app, source, branch);
 	branch.small_model_mode = source.small_model_mode;
 	branch.imported_read_only = source.imported_read_only;
 	branch.active_goal_id.clear();

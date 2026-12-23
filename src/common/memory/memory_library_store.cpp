@@ -297,6 +297,10 @@ namespace
 				{
 					continue;
 				}
+				if (!uam::paths::ValidUtf8PathString(item.path().filename()))
+				{
+					continue; // Its id is its file name, so it could not be read or deleted from the list.
+				}
 
 				MemoryLibraryStore::Entry entry;
 				if (ParseEntryFile(item.path(), entry))

@@ -1,4 +1,5 @@
 #include "test_harness.h"
+#include "common/memory/memory_policy.h"
 #include "app/chat_lifecycle_service.h"
 #include "app/opencode_import_stream.h"
 #include "app/startup_native_import_service.h"
@@ -6,6 +7,7 @@
 #include "common/provider/copilot_native_history.h"
 #include "common/provider/native_agent_history.h"
 #include "common/provider/opencode_v2_session.h"
+#include "common/utils/diagnostic_log.h"
 
 #include <thread>
 
@@ -135,6 +137,11 @@ UAM_TEST(NativeSubchatImportFollowsParentLinksNestedChildrenAndIsIdempotent)
 		for (const auto& candidate : ready.candidates) UAM_ASSERT(candidate.native_session_id == "ses_parent" || candidate.native_session_id == "ses_other");
 		const auto parent_row = std::ranges::find_if(ready.candidates, [](const auto& candidate) { return candidate.native_session_id == "ses_parent"; });
 		std::string error;
+		// An import would wait for chats a refused deletion still holds, and another try at that deletion for the import.
+		fixture.app.pending_deletion = uam::PendingDeletion{"Nothing was deleted yet.", 1, false, {"chat-held"}};
+		UAM_ASSERT(!service.Decide(fixture.app, ready.generation, {parent_row->candidate_id}, {}, &error));
+		UAM_ASSERT(error.find("Try again") != std::string::npos);
+		fixture.app.pending_deletion.reset();
 		UAM_ASSERT(service.Decide(fixture.app, ready.generation, {parent_row->candidate_id}, {}, &error));
 		fixture.Wait(service);
 		UAM_ASSERT_EQ(Joined(service.Snapshot().errors), std::string{});
@@ -146,6 +153,13 @@ UAM_TEST(NativeSubchatImportFollowsParentLinksNestedChildrenAndIsIdempotent)
 	UAM_ASSERT(fixture.Chat("ses_parent")->subagent_parent_chat_id.empty());
 	fixture.AssertLinked("ses_child", "ses_parent");
 	fixture.AssertLinked("ses_grandchild", "ses_child");
+	// Both sub-chats follow the memory level of the chat they came with.
+	fixture.app.settings.memory_level_default = "strict";
+	UAM_ASSERT_EQ(uam::memory_policy::Resolve(fixture.app, *fixture.Chat("ses_grandchild")), std::string("strict"));
+	for (ChatSession& chat : fixture.app.chats)
+		if (chat.native_session_id == "ses_parent") chat.memory_level = "off";
+	UAM_ASSERT_EQ(uam::memory_policy::Resolve(fixture.app, *fixture.Chat("ses_child")), std::string("off"));
+	UAM_ASSERT_EQ(uam::memory_policy::Resolve(fixture.app, *fixture.Chat("ses_grandchild")), std::string("off"));
 	// The parent hint is discovery data only; the saved link is the UAM parent, never a native ID.
 	UAM_ASSERT(ReadFile(AppPaths::UamChatFilePath(fixture.app.data_root, fixture.Chat("ses_child")->id)).find("native_parent_session_id") == std::string::npos);
 
@@ -489,6 +503,10 @@ UAM_TEST(NativeSubchatImportClaudeSubagentJournalsFollowTheirSession)
 	UAM_ASSERT(uam::io::WriteTextFile(project / kParentId / "subagents" / ("agent-" + agent + ".jsonl"), JsonLines({
 	    row("user", "c1", nullptr, "Inspect the tests", agent), row("assistant", "c2", "c1", "Child answer", agent)})));
 	const std::string child_id = uam::native_agents::BuildHistoryId("claude-cli", kParentId, agent, "local");
+	const fs::path log = fixture.temp.root / "uam.log";
+	std::string error;
+	UAM_ASSERT(uam::diagnostics::StartFileLog(log, error, 0));
+	struct StopLog { ~StopLog() { uam::diagnostics::StopFileLog(); } } stop_log;
 
 	uam::StartupNativeImportService service([](const uam::StartupNativeImportScanRequest&, std::stop_token stop)
 	{
@@ -496,13 +514,17 @@ UAM_TEST(NativeSubchatImportClaudeSubagentJournalsFollowTheirSession)
 	});
 	const auto ready = fixture.Scan(service);
 	UAM_ASSERT_EQ(ready.total_count, std::size_t{1});
-	std::string error;
 	UAM_ASSERT(service.Decide(fixture.app, ready.generation, {}, {}, &error, {}, true));
 	fixture.Wait(service);
 	// The journal that no longer exists is reported by name; the parent and the readable child still import.
 	const auto errors = service.Snapshot().errors;
 	UAM_ASSERT_EQ(errors.size(), std::size_t{1});
 	UAM_ASSERT(errors.front().find("Cleaned up journal") != std::string::npos);
+	// A title can be the first prompt, so the log names the sub-chat by its id.
+	uam::diagnostics::FlushFileLog();
+	const std::string logged = uam::io::ReadTextFile(log);
+	UAM_ASSERT(logged.find("Sub-chat " + uam::native_agents::BuildHistoryId("claude-cli", kParentId, missing_agent, "local") + " (claude-cli) was not imported") != std::string::npos);
+	UAM_ASSERT(logged.find("Cleaned up journal") == std::string::npos);
 	UAM_ASSERT_EQ(fixture.app.chats.size(), std::size_t{2});
 	fixture.AssertLinked(child_id, kParentId);
 	const auto child = ChatRepository::LoadLocalChat(fixture.app.data_root, child_id, true);

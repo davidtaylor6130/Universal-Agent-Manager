@@ -112,6 +112,17 @@ std::optional<int> RunProxyProviderFixture(int argc, char** argv)
 		}
 		return 0;
 	}
+	if (mode == "line-sizes")
+	{
+		std::size_t size = 0;
+		for (int character = std::fgetc(stdin); character != EOF; character = std::fgetc(stdin))
+		{
+			if (character != '\n') { ++size; continue; }
+			std::fputs(("size:" + std::to_string(std::exchange(size, 0)) + "\n").c_str(), stdout);
+			std::fflush(stdout);
+		}
+		return 0;
+	}
 	if (mode == "echo-lines")
 	{
 		std::string line;
@@ -931,6 +942,100 @@ UAM_TEST(RemoteRunnerListsOnlyBoundedDirectChildDirectories)
 	UAM_ASSERT_EQ(file["error"].value("code", ""), std::string("not_directory"));
 }
 
+UAM_TEST(RemoteRunnerAnswersARequestItCannotHandleOrSendWithAnError)
+{
+	const nlohmann::json request = {{"id", "bad-answer"}, {"type", "directory.list"}};
+	const auto answer = [&request](const std::function<nlohmann::json()>& handle)
+	{
+		std::string body;
+		const nlohmann::json response = uam::remote::AnswerRunnerRequest(request, handle, body);
+		UAM_ASSERT(!body.empty() && body.size() <= uam::remote::kMaxRunnerFrameBytes);
+		UAM_ASSERT_EQ(nlohmann::json::parse(body), response); // What is sent is what the caller sees as sent.
+		UAM_ASSERT_EQ(response["id"], request["id"]);
+		return response;
+	};
+	const nlohmann::json good = {{"id", "bad-answer"}, {"ok", true}, {"result", {{"name", "caf\xC3\xA9"}}}};
+	UAM_ASSERT_EQ(answer([&good] { return good; }), good);
+
+	for (const nlohmann::json& refused : {
+	         answer([]() -> nlohmann::json { throw std::runtime_error("caf\xE9"); }),
+	         answer([]() -> nlohmann::json { throw 1; }),
+	         answer([]() -> nlohmann::json { return {{"id", "bad-answer"}, {"ok", true}, {"result", "caf\xE9"}}; }),
+	         answer([]() -> nlohmann::json { return {{"id", "bad-answer"}, {"ok", true}, {"result", std::string(uam::remote::kMaxRunnerFrameBytes, 'x')}}; })})
+	{
+		UAM_ASSERT(!refused.value("ok", true));
+		UAM_ASSERT(!refused["error"].value("message", "").empty());
+	}
+	// A refusal keeps its own code and reason: clients act on the code, and the reason names what to look at.
+	const nlohmann::json reason = answer([]() -> nlohmann::json
+	{ return {{"id", "bad-answer"}, {"ok", false}, {"error", {{"code", "start_failed"}, {"message", "Cannot open caf\xE9."}}}}; });
+	UAM_ASSERT_EQ(reason["error"].value("code", ""), std::string("start_failed"));
+	UAM_ASSERT_EQ(reason["error"].value("message", ""), std::string("Cannot open caf\xEF\xBF\xBD."));
+
+	std::ostringstream wire;
+	std::string error;
+	UAM_ASSERT(!uam::remote::WriteFrame(wire, {{"name", "caf\xE9"}}, &error));
+	UAM_ASSERT(wire.str().empty() && !error.empty());
+	UAM_ASSERT_EQ(uam::remote::RunnerRequestType({{"type", 5}}), std::string());
+	UAM_ASSERT_EQ(uam::remote::RunnerRequestType(request), std::string("directory.list"));
+}
+
+UAM_TEST(RemoteRunnerKeepsListingsWhenOneNameOrMemoryIsNotText)
+{
+	TempDir temp("uam-runner-unreadable-text");
+	uam::remote::RunnerState state;
+	const std::string workspace = uam::paths::Utf8PathString(fs::canonical(temp.root));
+	const auto request = [&](const char* type, const char* field)
+	{
+		std::string body;
+		const nlohmann::json message = {{"id", type}, {"type", type}, {field, workspace}};
+		return uam::remote::AnswerRunnerRequest(message, [&] { return uam::remote::HandleRunnerRequest(message, "test-version", &state); }, body);
+	};
+	const std::string category = uam::memory::SupportedCategories().front();
+	const fs::path memories = temp.root / ".UAM" / category;
+	fs::create_directories(memories);
+	const auto entry = [&category](const std::string& title, const std::string& memory)
+	{ return "# " + title + "\n\nCategory: " + category + "\n\n## Memory\n\n" + memory + "\n"; };
+	UAM_ASSERT(uam::io::WriteTextFile(memories / "readable.md", entry("Caf\xE9 order", "One caf\xE9 to go")));
+#if defined(_WIN32)
+	const fs::path unreadable(L"caf\xD800");
+#else
+	const fs::path unreadable("caf\xE9");
+#endif
+	UAM_ASSERT(!uam::paths::ValidUtf8PathString(unreadable));
+	std::error_code refused;
+	const bool created = fs::create_directory(temp.root / unreadable, refused);
+#if !defined(__APPLE__)
+	UAM_ASSERT(created); // Windows and Linux file systems accept a name that is not text; macOS refuses to create one.
+#endif
+	if (created)
+	{
+		fs::path unreadable_memory = memories / unreadable;
+		unreadable_memory += ".md";
+		std::ofstream(unreadable_memory, std::ios::binary) << entry("Unreadable name", "Hidden");
+		UAM_ASSERT(fs::exists(unreadable_memory));
+	}
+	fs::create_directory(temp.root / "alpha");
+
+	const nlohmann::json directories = request("directory.list", "path");
+	UAM_ASSERT(directories.value("ok", false));
+	std::vector<std::string> names;
+	for (const nlohmann::json& directory : directories["result"]["directories"]) names.push_back(directory.value("name", ""));
+	UAM_ASSERT_EQ(names, (std::vector<std::string>{".UAM", "alpha"}));
+
+	const nlohmann::json listed = request("memory.list", "workspace");
+	UAM_ASSERT(listed.value("ok", false));
+	UAM_ASSERT_EQ(listed["result"]["entries"].size(), std::size_t{1});
+	UAM_ASSERT_EQ(listed["result"]["entries"][0].value("id", ""), category + "/readable.md");
+	UAM_ASSERT_EQ(listed["result"]["entries"][0].value("title", ""), std::string("Caf\xEF\xBF\xBD order"));
+	UAM_ASSERT_EQ(listed["result"]["entries"][0].value("preview", ""), std::string("One caf\xEF\xBF\xBD to go"));
+
+	const nlohmann::json recalled = request("context.memory", "workspace");
+	UAM_ASSERT(recalled.value("ok", false));
+	UAM_ASSERT(recalled["result"].value("text", "").find("One caf\xEF\xBF\xBD to go") != std::string::npos);
+	UAM_ASSERT(recalled["result"].value("text", "").find("Hidden") == std::string::npos);
+}
+
 UAM_TEST(RemoteDirectoryAttachmentAcceptsOnlyTheRequestedHelperDirectory)
 {
 	TempDir temp("uam-runner-directory-attachment");
@@ -1518,7 +1623,7 @@ UAM_TEST(RemoteEphemeralDiscoveryLeasePreservesOwnedAuthorityAndDurableChats)
 		chat.provider_id = "opencode-cli";
 		chat.execution_host_id = host.id;
 		chat.workspace_directory = temp.root.string();
-		chat.memory_enabled = false;
+		chat.memory_enabled = false; chat.memory_level = "off";
 		chat.remote_process_control_token = "private-owned-discovery-token";
 		const bool ephemeral = kind >= 3;
 		if (ephemeral) app.model_discovery_chats.push_back(chat);
@@ -3684,9 +3789,200 @@ namespace
 		UAM_ASSERT(diagnostics.find(outcome + "graceful\n") != std::string::npos ||
 		           diagnostics.find(outcome + "forced\n") != std::string::npos);
 	}
+
+	/// One proxy driven as the app drives it: output batches are acknowledged and a failed or stalled input ends the wait.
+	struct AppSideProxy
+	{
+		uam::platform::StdioProcessPlatformFields process;
+		std::string token;
+		std::string output;
+		std::string diagnostics;
+		int exit_code = -1;
+		bool exited = false;
+
+		explicit AppSideProxy(std::string delivery_token) : token(std::move(delivery_token)) {}
+		~AppSideProxy()
+		{
+			auto& service = PlatformServicesFactory::Instance().process_service;
+			service.StopStdioProcess(process, true);
+			service.CloseStdioProcessHandles(process);
+		}
+
+		void Send(std::string_view line)
+		{
+			std::string error;
+			if (!PlatformServicesFactory::Instance().process_service.WriteToStdioProcess(process, line.data(), line.size(), &error))
+				throw TestFailure("The proxy input was refused: " + error + " stderr=" + diagnostics);
+		}
+
+		bool Until(const std::function<bool()>& done)
+		{
+			auto& service = PlatformServicesFactory::Instance().process_service;
+			const std::string marker = std::string(uam::remote::kRemoteOutputMarkerPrefix) + token + " ";
+			std::string error;
+			std::array<char, 4096> bytes{};
+			for (int attempt = 0; attempt < ProxyPollAttempts(3000); ++attempt)
+			{
+				// Looked at before the reads, so the last bytes of an exited proxy are still collected.
+				const bool ended = exited || service.PollStdioProcessExited(process, &exit_code);
+				bool read_any = false;
+				for (auto count = service.ReadStdioProcessStdout(process, bytes.data(), bytes.size(), &error); count > 0;
+				     count = service.ReadStdioProcessStdout(process, bytes.data(), bytes.size(), &error))
+					{ output.append(bytes.data(), static_cast<std::size_t>(count)); read_any = true; }
+				for (auto count = service.ReadStdioProcessStderr(process, bytes.data(), bytes.size(), &error); count > 0;
+				     count = service.ReadStdioProcessStderr(process, bytes.data(), bytes.size(), &error))
+					{ diagnostics.append(bytes.data(), static_cast<std::size_t>(count)); read_any = true; }
+				exited = ended && !read_any;
+				for (std::size_t start = output.find(marker); start != std::string::npos; start = output.find(marker))
+				{
+					const std::size_t end = output.find('\n', start);
+					if (end == std::string::npos) break;
+					if (!ended) Send(std::string(uam::remote::kRemoteOutputAckPrefix) + token + " " + output.substr(start + marker.size(), end - start - marker.size()) + "\n");
+					output.erase(start, end - start + 1);
+				}
+				if (done()) return true;
+				if (exited || (!ended && process.stdin_writer->FailureOrStall(&error))) break;
+				std::this_thread::sleep_for(std::chrono::milliseconds(10));
+			}
+			diagnostics += " exit=" + std::to_string(exit_code) + " transport=" + error;
+			return false;
+		}
+	};
+
+	// The longest delivery line the app can send, for a prompt of the largest accepted size.
+	std::string LargestDeliveryLine(const std::string& token, const std::string& id)
+	{
+		return uam::remote::BuildRemoteInputDeliveryLine(token, id, std::string(uam::remote::kMaxRemoteInputDeliveryBytes - 1, 'x') + "\n");
+	}
+
+	std::string DeliveryReceipt(const std::string& token, const std::string& id)
+	{
+		return std::string(uam::remote::kRemoteInputReceiptPrefix) + token + " " + id + "\n";
+	}
+}
+
+// Windows gave up on more than 1 MiB of waiting input, so a prompt near the 2 MiB limit ended the proxy, and the
+// reconnect sent it again to end the next one. A stop queued behind the prompt never reached the host.
+UAM_TEST(RemoteRunnerProxyDeliversTheLargestPromptAndStopsBehindIt)
+{
+	TempDir temp("uam-proxy-large-prompt");
+	const ProxyTestHost host(temp.root);
+	const std::string token = "large-prompt-token";
+	const std::string size = "size:" + std::to_string(uam::remote::kMaxRemoteInputDeliveryBytes - 1) + "\n";
+	AppSideProxy proxy(token);
+	host.StartProxy(proxy.process, uam::remote::BuildProcessProxySpec(
+	    "large-prompt", temp.root, ProxyProvider({"line-sizes"}), {}, false, token));
+	proxy.Send(LargestDeliveryLine(token, "prompt-1"));
+	if (!proxy.Until([&] { return proxy.output.find(DeliveryReceipt(token, "prompt-1")) != std::string::npos && proxy.output.find(size) != std::string::npos; }))
+		throw TestFailure("The largest prompt was not delivered: " + proxy.diagnostics);
+
+	proxy.Send(LargestDeliveryLine(token, "prompt-2"));
+	proxy.Send(uam::remote::kRemoteStopControlLine);
+	if (!proxy.Until([&] { return proxy.exited; }) || proxy.exit_code != 0)
+		throw TestFailure("The stop behind the largest prompt was lost: " + proxy.diagnostics);
+	const std::string outcome = std::string(uam::remote::kRemoteStopOutcomePrefix) + token + " ";
+	UAM_ASSERT(proxy.diagnostics.find(outcome + "graceful\n") != std::string::npos || proxy.diagnostics.find(outcome + "forced\n") != std::string::npos);
+}
+
+// The app replays an unconfirmed prompt as soon as it starts a reattaching proxy and ends a proxy whose input does not
+// move for five seconds, while a connection can take longer than that. The proxy must take the prompt before it is through.
+UAM_TEST(RemoteRunnerProxyTakesLargePromptsWhileTheHostIsStillConnecting)
+{
+	TempDir temp("uam-proxy-slow-connect");
+	const ProxyTestHost host(temp.root);
+	const std::string token = "slow-connect-token";
+	std::string error;
+	uam::remote::RunnerClient client(PlatformServicesFactory::Instance().process_service, host.bridge, host.version);
+	const std::vector<std::string> command = ProxyProvider({"line-sizes"});
+	UAM_ASSERT(client.Connect(&error));
+	UAM_ASSERT(client.StartProcess("slow-connect", temp.root, command, {}, &error, false, token));
+	client.Disconnect();
+
+	const fs::path gate = temp.root / "connected";
+	std::string bridge;
+	for (const std::string& argument : host.bridge) bridge += (bridge.empty() ? "\"" : " \"") + argument + "\"";
+#if defined(_WIN32)
+	UAM_ASSERT(uam::io::WriteTextFile(temp.root / "ssh.cmd", "@echo off\r\n:wait\r\nif exist \"" + gate.string() +
+	    "\" goto open\r\nping -n 2 127.0.0.1 >nul\r\ngoto wait\r\n:open\r\n" + bridge + "\r\n"));
+#else
+	UAM_ASSERT(uam::io::WriteTextFile(temp.root / "ssh", "#!/bin/sh\nwhile [ ! -e \"" + gate.string() + "\" ]; do sleep 0.05; done\nexec " + bridge + "\n"));
+	fs::permissions(temp.root / "ssh", fs::perms::owner_read | fs::perms::owner_write | fs::perms::owner_exec);
+#endif
+	AppSideProxy proxy(token);
+	host.StartProxy(proxy.process, uam::remote::BuildProcessProxySpec("slow-connect", temp.root, command, {}, true, token));
+	proxy.Send(LargestDeliveryLine(token, "prompt-1"));
+	if (!proxy.Until([&] { return proxy.process.stdin_writer->PendingBytes() == 0; }))
+		throw TestFailure("The prompt did not leave the app while the host was connecting: " + proxy.diagnostics);
+	// More than Windows holds at once: the rest waits in the pipe instead of ending the proxy.
+	proxy.Send(LargestDeliveryLine(token, "prompt-2"));
+	const auto queued_at = std::chrono::steady_clock::now();
+	UAM_ASSERT(proxy.Until([&] { return proxy.process.stdin_writer->PendingBytes() == 0 || std::chrono::steady_clock::now() - queued_at > std::chrono::seconds(3); }));
+	UAM_ASSERT(proxy.output.empty());
+	UAM_ASSERT(uam::io::WriteTextFile(gate, "x"));
+	if (!proxy.Until([&] { return proxy.output.find(DeliveryReceipt(token, "prompt-1")) != std::string::npos && proxy.output.find(DeliveryReceipt(token, "prompt-2")) != std::string::npos; }))
+		throw TestFailure("The prompts were not delivered after the host connected: " + proxy.diagnostics);
+	proxy.Send(uam::remote::kRemoteStopControlLine);
+	UAM_ASSERT(proxy.Until([&] { return proxy.exited; }));
+	UAM_ASSERT_EQ(proxy.exit_code, 0);
 }
 
 #if !defined(_WIN32)
+UAM_TEST(RemoteRunnerProxyTakesALargePromptWhileTheHostConfirmsOutput)
+{
+	TempDir temp("uam-proxy-slow-ack");
+	const ProxyTestHost host(temp.root);
+	const std::string token = "slow-ack-token";
+	const std::vector<std::string> command = ProxyProvider({"line-sizes"});
+	std::string error;
+	uam::remote::RunnerClient client(PlatformServicesFactory::Instance().process_service, host.bridge, host.version);
+	UAM_ASSERT(client.Connect(&error));
+	UAM_ASSERT(client.StartProcess("slow-ack", temp.root, command, {}, &error, false, token));
+	client.Disconnect();
+
+	// The stand-in for ssh records its process id, so the test can hold the link still the way a stalled network does.
+	const fs::path links = temp.root / "links";
+	std::string script = "#!/bin/sh\necho $$ >> " + ShellQuoteForTest(links.string()) + "\nexec";
+	for (const std::string& argument : host.bridge) script += " " + ShellQuoteForTest(argument);
+	UAM_ASSERT(uam::io::WriteTextFile(temp.root / "ssh", script + "\n"));
+	fs::permissions(temp.root / "ssh", fs::perms::owner_read | fs::perms::owner_write | fs::perms::owner_exec);
+	const auto signal_links = [&links](int signal)
+	{
+		std::ifstream pids(links);
+		for (pid_t pid = 0; pids >> pid;) (void)::kill(pid, signal);
+	};
+
+	AppSideProxy proxy(token);
+	host.StartProxy(proxy.process, uam::remote::BuildProcessProxySpec("slow-ack", temp.root, command, {}, true, token));
+	proxy.Send(LargestDeliveryLine(token, "prompt-1"));
+	// Read without answering, so the confirmation of this output is still to come when the link stops.
+	const std::string marker = std::string(uam::remote::kRemoteOutputMarkerPrefix) + token + " ";
+	std::array<char, 4096> bytes{};
+	for (int attempt = 0; attempt < ProxyPollAttempts(3000); ++attempt)
+	{
+		const auto count = PlatformServicesFactory::Instance().process_service.ReadStdioProcessStdout(proxy.process, bytes.data(), bytes.size(), &error);
+		if (count > 0) proxy.output.append(bytes.data(), static_cast<std::size_t>(count));
+		const std::size_t start = proxy.output.find(marker);
+		if (start != std::string::npos && proxy.output.find('\n', start) != std::string::npos) break;
+		if (count <= 0) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	}
+	UAM_ASSERT(proxy.output.find(marker) != std::string::npos);
+	signal_links(SIGSTOP);
+	bool queued = false;
+	const bool taken = proxy.Until([&]
+	{
+		if (!queued) proxy.Send(LargestDeliveryLine(token, "prompt-2"));
+		queued = true;
+		return proxy.process.stdin_writer->PendingBytes() == 0;
+	});
+	signal_links(SIGCONT);
+	if (!taken) throw TestFailure("The prompt did not leave the app while the host was confirming output: " + proxy.diagnostics);
+	if (!proxy.Until([&] { return proxy.output.find(DeliveryReceipt(token, "prompt-2")) != std::string::npos; }))
+		throw TestFailure("The prompt was not delivered after the link recovered: " + proxy.diagnostics);
+	proxy.Send(uam::remote::kRemoteStopControlLine);
+	UAM_ASSERT(proxy.Until([&] { return proxy.exited; }));
+	UAM_ASSERT_EQ(proxy.exit_code, 0);
+}
+
 // Over SSH every connection is a new bridge to the one resident helper, so a connection that drops (a lost network,
 // a sleeping laptop, a killed ssh) ends only that bridge, in the middle of whatever it carried. A streamed upload cut
 // off that way left its partial temporary file and upload record on the host, and the attachment batch could not
@@ -5675,8 +5971,13 @@ UAM_TEST(RemoteContextReadUsesTargetFilesAndRejectsUnsafeOrUnboundedInputs)
 		};
 		UAM_ASSERT_EQ(read(file)["result"].value("text", ""), "Host instructions\n");
 		UAM_ASSERT(!read("relative.md").value("ok", true));
-		UAM_ASSERT(!read(temp.root / "missing.md").value("ok", true));
-		UAM_ASSERT(!read(temp.root).value("ok", true));
+		const fs::path missing = workspace / "missing.md";
+		const nlohmann::json missing_error = read(missing)["error"];
+		UAM_ASSERT_EQ(missing_error.value("code", ""), "not_found");
+		UAM_ASSERT(missing_error.value("message", "").starts_with("This file is missing: " + uam::paths::Utf8PathString(missing)));
+		const nlohmann::json folder_error = read(workspace)["error"];
+		UAM_ASSERT_EQ(folder_error.value("code", ""), "not_found");
+		UAM_ASSERT(folder_error.value("message", "").starts_with("This file is a folder, not a file: " + uam::paths::Utf8PathString(workspace)));
 		UAM_ASSERT(uam::io::WriteTextFile(file, std::string(256 * 1024 + 1, 'x')));
 		UAM_ASSERT_EQ(read(file)["error"].value("code", ""), "too_large");
 		UAM_ASSERT(uam::io::WriteTextFile(file, std::string("bad\0text", 8)));
@@ -5685,6 +5986,7 @@ UAM_TEST(RemoteContextReadUsesTargetFilesAndRejectsUnsafeOrUnboundedInputs)
 		const fs::path link = workspace / "linked.md";
 		fs::create_symlink(file, link);
 		UAM_ASSERT_EQ(read(link)["error"].value("code", ""), "unsafe_path");
+		UAM_ASSERT(read(link)["error"].value("message", "").find(uam::paths::Utf8PathString(link) + " is a symbolic link") != std::string::npos);
 		const fs::path linked_directory = workspace / "linked directory";
 		fs::create_directory_symlink(workspace, linked_directory);
 		UAM_ASSERT_EQ(read(linked_directory / file.filename())["error"].value("code", ""), "unsafe_path");
@@ -7057,7 +7359,7 @@ namespace
 			chat.execution_host_id = "private-host";
 			chat.workspace_directory = temp.root.string();
 			chat.native_session_id = "private-native-session";
-			chat.memory_enabled = false;
+			chat.memory_enabled = false; chat.memory_level = "off";
 			chat.messages.push_back({.role = MessageRole::User, .content = "Previously saved remote history"});
 			ExecutionHost host;
 			host.id = chat.execution_host_id;
@@ -7199,7 +7501,7 @@ namespace
 			chat.native_session_id = "private-native-session";
 			chat.remote_process_exists = true;
 			chat.remote_process_control_token = token;
-			chat.memory_enabled = false;
+			chat.memory_enabled = false; chat.memory_level = "off";
 			chat.messages.push_back({.role = MessageRole::User, .content = "Previously saved remote history"});
 			ExecutionHost host;
 			host.id = chat.execution_host_id;
@@ -9483,6 +9785,57 @@ UAM_TEST(AcpRemotePersistedUntransportedMarkerDeliversOnceAfterRestart)
 	UAM_ASSERT(receipt_confirmed_row);
 }
 
+UAM_TEST(AcpRemoteReattachOnlyToStopNeverReplaysTheSavedPrompt)
+{
+	RemoteAdmissionFixture fixture;
+	uam::AppState& app = fixture.app;
+	IPlatformProcessService& service = PlatformServicesFactory::Instance().process_service;
+	const std::string chat_id = app.chats.front().id;
+	app.chats.front().remote_process_control_token = fixture.token;
+	app.chats.front().remote_process_exists = true;
+	UAM_ASSERT(ChatRepository::SaveChat(app.data_root, app.chats.front()));
+	const std::string prompt = "Saved but never confirmed";
+	std::string error;
+	UAM_ASSERT(uam::SendAcpPrompt(app, chat_id, prompt, &error));
+	fixture.AwaitSave();
+	UAM_ASSERT(uam::acp_detail::SendQueuedPromptIfReady(app, *fixture.session, app.chats.front()));
+	fixture.AwaitSave();
+	UAM_ASSERT(fixture.session->pending_prompt_delivery && !fs::exists(fixture.input_log));
+	// The connection drops with the prompt unconfirmed and the app stops the turn before it is back.
+	service.CloseStdioProcessInput(*fixture.session);
+	int code = -1;
+	std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+	while (!service.PollStdioProcessExited(*fixture.session, &code) && std::chrono::steady_clock::now() < deadline)
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	service.StopStdioProcess(*fixture.session, true);
+	service.CloseStdioProcessHandles(*fixture.session);
+	fixture.session = nullptr;
+	app.acp_sessions.clear();
+	std::optional<ChatSession> persisted = ChatRepository::LoadLocalChat(app.data_root, chat_id);
+	UAM_ASSERT(persisted && !persisted->remote_prompt_delivery_id.empty() && !persisted->remote_prompt_delivery_payload.empty());
+	persisted->remote_stop_cleanup_pending = true;
+	// No delivery line can carry this, so an attach that tries to replay it fails and its stop is never sent.
+	persisted->remote_prompt_delivery_payload.assign(uam::remote::kMaxRemoteInputDeliveryBytes + 1, 'x');
+	app.chats.front() = std::move(*persisted);
+	ChatSession& chat = app.chats.front();
+
+	RemoteRelaunchEnvironment relaunch(fixture);
+	UAM_ASSERT_EQ(uam::RestoreRemoteAcpSessionsAfterRestart(app), std::size_t{1});
+	UAM_ASSERT_EQ(app.pending_acp_remote_stops.size(), std::size_t{1});
+	deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+	while (chat.remote_stop_cleanup_pending && std::chrono::steady_clock::now() < deadline)
+	{
+		uam::FlushPendingChatSaves(app);
+		(void)uam::PollAllAcpSessions(app);
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	}
+	UAM_ASSERT(!chat.remote_stop_cleanup_pending && !chat.remote_process_exists);
+	UAM_ASSERT(!fs::exists(fixture.input_log) || ReadFile(fixture.input_log).empty());
+	// The prompt stays in the chat, still marked as one the host never confirmed.
+	UAM_ASSERT_EQ(chat.messages.back().content, prompt);
+	UAM_ASSERT(!chat.messages.back().input_write_completed);
+}
+
 UAM_TEST(AcpRemoteUntransportedPromptStopsReconnectingAfterElapsedBudget)
 {
 	// written: the delivery marker exists, so the prompt may have reached the provider and recovery stays unbounded.
@@ -9815,7 +10168,7 @@ UAM_TEST(AcpRemoteDiscoveryCleanupGivesUpAfterBoundedAttempts)
 	chat.provider_id = "gemini-cli";
 	chat.execution_host_id = host.id;
 	chat.workspace_directory = temp.root.string();
-	chat.memory_enabled = false;
+	chat.memory_enabled = false; chat.memory_level = "off";
 	chat.remote_process_exists = true;
 	chat.remote_process_control_token = "private-discovery-authority";
 	app.model_discovery_chats.push_back(std::move(chat));

@@ -45,7 +45,7 @@ import {
   type WindowsPowerShellPreference,
 } from '../../store/useAppStore'
 import { useTheme } from '../../hooks/useTheme'
-import { isCompanionContext, sendToCEF } from '../../ipc/cefBridge'
+import { sendToCEF } from '../../ipc/cefBridge'
 import {
   applyDocumentTheme,
   BUILT_IN_THEMES,
@@ -59,7 +59,7 @@ import {
 } from '../../utils/themeStorage'
 import type { Provider } from '../../types/provider'
 import type { ComputerUseBackend, ExecutionHost, Session } from '../../types/session'
-import type { MemoryLevel } from '../../types/memory'
+import { memoryLevelInForce, type MemoryLevel } from '../../types/memory'
 import { MAX_ACTIVE_TURN_INACTIVITY_TIMEOUT_SECONDS, STREAM_LOOP_REPEAT_LIMIT_OPTIONS, sanitizeVoiceInputSettings } from '../../store/cpp/sanitizers'
 import { formatTimeoutDuration, TIMEOUT_RESTART_STEP_SECONDS } from '../chat/TimeoutStopNotice'
 import type { VoiceInputSettingsRequest } from '../../store/cpp/types'
@@ -67,6 +67,7 @@ import { ProviderLogo } from '../shared/ProviderLogo'
 import { useShallow } from 'zustand/react/shallow'
 import { Cpu, Search, ShieldCheck, ArrowDown, ArrowLeft, ArrowUp, BookOpen, Brain, Check, ChevronRight, ClipboardList, Copy, Download, GripVertical, Upload, FolderOpen, Info, MemoryStick, MessageSquare, Mic, Minus, MousePointerClick, Palette, Pencil, Plus, RefreshCw, Route, Save, Server, Smartphone, Target, TerminalSquare, Trash2, TriangleAlert, Workflow, X, type LucideIcon } from 'lucide-react'
 import { Button, Card, ConfirmDialog, Dialog, Disclosure, EXIT_MS, IconButton, MenuItem, MenuSelect, Notice, Presence, ProgressFill, RowButton, SegmentedControl, StatusDot, Swap, Switch, ViewportMenu, cx, motionAllowed, scaledMs, Reveal, FieldError } from '../ui'
+import { REMOTE_HELPER_BUSY_CODE, RemoteHelperBusyDialog, type RemoteHelperBusyChoice } from '../shared/RemoteHelperBusyDialog'
 import { ShellActionsSettings, type ShellActionsHandle } from './ShellActionsSettings'
 import { ComputePoolsSettings } from './ComputePoolsSettings'
 import { MemoryLibraryModal, type MemoryLibraryHandle } from './MemoryLibraryModal'
@@ -449,9 +450,6 @@ interface SettingsSection {
   icon: LucideIcon
 }
 
-/** Token management is desktop-only; the phone shares this page but has no route to it. */
-const AUTOMATION_SETTINGS_ENABLED = MOBILE_COMPANION_ENABLED && !isCompanionContext()
-
 const SETTINGS_SECTIONS: SettingsSection[] = [
   { id: 'permissions', label: 'Permissions', icon: Check },
   { id: 'permission-rules', label: 'Permission rules', icon: ShieldCheck },
@@ -462,7 +460,7 @@ const SETTINGS_SECTIONS: SettingsSection[] = [
   ...SUPPORTED_CLI_PROVIDER_IDS.map(id => ({ id: `provider:${id}` as SettingsSectionId, label: providerMetadataForId(id).shortName, icon: TerminalSquare })),
   ...(SSH_ENABLED ? [{ id: 'remote-hosts', label: 'Remote hosts', icon: Server }, { id: 'routing', label: 'SSH routing', icon: Route }] as SettingsSection[] : []),
   ...(MOBILE_COMPANION_ENABLED ? [{ id: 'phone', label: 'Phone', icon: Smartphone }] as SettingsSection[] : []),
-  ...(AUTOMATION_SETTINGS_ENABLED ? [{ id: 'automation', label: 'Automation', icon: Workflow }] as SettingsSection[] : []),
+  ...(MOBILE_COMPANION_ENABLED ? [{ id: 'automation', label: 'Automation', icon: Workflow }] as SettingsSection[] : []),
   { id: 'voice-input', label: 'Voice input', icon: Mic },
   { id: 'memory-settings', label: 'Memory settings', icon: Brain },
   { id: 'memory-store', label: 'Memory store', icon: MemoryStick },
@@ -484,7 +482,7 @@ const SETTINGS_SECTIONS: SettingsSection[] = [
 const SETTINGS_SECTION_ALIASES: Partial<Record<string, SettingsSectionId>> = { typography: 'appearance' }
 
 const SETTINGS_GROUPS: { label: string; sections: SettingsSectionId[] }[] = [
-  { label: 'General', sections: ['appearance', 'defaults', ...(MOBILE_COMPANION_ENABLED ? ['phone' as const] : []), ...(AUTOMATION_SETTINGS_ENABLED ? ['automation' as const] : []), 'voice-input'] },
+  { label: 'General', sections: ['appearance', 'defaults', ...(MOBILE_COMPANION_ENABLED ? ['phone' as const] : []), ...(MOBILE_COMPANION_ENABLED ? ['automation' as const] : []), 'voice-input'] },
   { label: 'Providers', sections: ['provider-summary', ...SUPPORTED_CLI_PROVIDER_IDS.map(id => `provider:${id}` as SettingsSectionId)] },
   { label: 'Connections', sections: [...(SSH_ENABLED ? ['remote-hosts' as const, 'routing' as const] : []), 'mcp-servers'] },
   { label: 'Agent preferences', sections: ['central-configuration', 'agents', 'markdown-store', 'memory-settings', 'memory-store', 'shell-actions', 'goal-loops', 'compute-pools'] },
@@ -906,6 +904,8 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
   const setRemoteHostBusy = (hostId: string, busy: boolean) => setRemoteBusyHostIds(current => busy ? [...current.filter(id => id !== hostId), hostId] : current.filter(id => id !== hostId))
   const [remoteMessage, setRemoteMessage] = useState<StatusMessage | null>(null)
   const [remotePreview, setRemotePreview] = useState<{ host: ExecutionHost; preview: string } | null>(null)
+  // A helper install held back by work on its host waits here for Stop and update or Later.
+  const [busyRemoteInstall, setBusyRemoteInstall] = useState<(RemoteHelperBusyChoice & { host: ExecutionHost; runnerDirectory: string }) | null>(null)
   const [remoteCustomDirectory, setRemoteCustomDirectory] = useState(false)
   const [remoteDirectory, setRemoteDirectory] = useState('uam-helper')
   const remoteDirectoryValidation = remoteCustomDirectory ? runnerDirectoryError(remoteDirectory) : ''
@@ -1166,12 +1166,22 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
     const { host } = remotePreview
     // The dialog closes on confirm; the host row carries the progress and focus moves to it once it renders.
     setRemotePreview(null)
+    await runRemoteHostInstall(host, runnerDirectory)
+  }
+
+  // force is the user's Stop and update after a busy-host refusal; without it nothing on the host is stopped.
+  const runRemoteHostInstall = async (host: ExecutionHost, runnerDirectory: string, force = false) => {
+    if (isRemoteHostBusy(host.id)) return
     installFocusHostId.current = host.id
     setRemoteHostBusy(host.id, true)
-    const response = await sendToCEF({ action: 'installRemoteHost', payload: { ...host, runnerDirectory } })
+    const response = await sendToCEF({ action: 'installRemoteHost', payload: { ...host, runnerDirectory, ...(force ? { force: true } : {}) } })
     setRemoteHostBusy(host.id, false)
     setRemoteMessage(null)
     if (installFocusHostId.current === host.id) installFocusHostId.current = null
+    if (!response.ok && !force && response.code === REMOTE_HELPER_BUSY_CODE) {
+      setBusyRemoteInstall({ host, runnerDirectory, name: `${host.label} SSH helper`, reason: response.error?.trim() ?? '' })
+      return
+    }
     if (!response.ok) {
       failedInstallHostId.current = host.id
       settleFailedInstallFocus()
@@ -1801,7 +1811,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
           control={<Switch hideLabel label="Allow Keychain prompts from phone" checked={companionSettings?.allowKeychainPrompts === true}
             disabled={!companionSettings?.configured || companionBusy} onChange={(event) => void changeCompanion('setCompanionKeychainPrompts', { allowed: event.target.checked })} />}
         /></Reveal>
-        <SettingRow title="Access token" description="For manual entry in the iPhone app or browser. Copying keeps the current token, so paired devices stay connected. QR pairing also sets up certificate trust."
+        <SettingRow title="Access token" description="For manual entry in the iPhone app. Copying keeps the current token, so paired devices stay connected. QR pairing also sets up certificate trust."
           control={<Button size="sm" variant="secondary" leadingIcon={copyIcon('token')} aria-label="Copy token" disabled={!companionSettings?.configured || companionBusy} onClick={() => void copyCompanion('token')}>{copyLabel('token', 'Copy token')}</Button>} />
         <PhoneTokenRegenerateRow configured={Boolean(companionSettings?.configured)} disabled={companionBusy} />
         <Reveal open={Boolean(address)}><PhonePairingPanel url={companionSettings?.effectiveUrl || address} enabled={Boolean(ready)} /></Reveal>
@@ -1904,7 +1914,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
       >
         <SettingRow
           title="Only listed apps"
-          description={computerUseAllowlistEnabled ? 'Chats can target only the apps checked below.' :'Each chat asks before targeting an app.'}
+          description={computerUseAllowlistEnabled ? 'Chats can use only the apps checked below, without asking.' : 'Each chat asks before it uses an app that is not checked below.'}
           control={<Switch hideLabel label="Restrict Computer Use to allowed applications" checked={computerUseAllowlistEnabled} disabled={computerUseSaveBusy} onChange={(event) => void saveComputerUseSettings(event.target.checked, computerUseAllowedApplications)} />}
         />
         <Reveal open={computerUseApps.length === 0}><SettingRow title={<span style={{ color: 'var(--text-3)' }}>Refresh to list apps UAM can target.</span>} /></Reveal>
@@ -2135,7 +2145,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
                     permissionReviewerProviderId,
                     'AI permission reviewer provider',
                     [
-                      { id: '', label: 'Not configured', detail: 'AI review always falls back to you.' },
+                      { id: '', label: 'Same as chat', detail: 'Uses the small model of each chat’s provider; asks you when it cannot review.' },
                       ...providers.filter((provider) => providerSupportsTextWorkers(provider.id)).map((provider) => ({ id: provider.id, label: providerDisplayName(provider, provider.id), detail: provider.name ?? provider.id })),
                     ],
                     (providerId) => void setMemorySettings({ permissionReviewerProviderId: providerId, permissionReviewerModelId: '' }),
@@ -2334,7 +2344,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
     }
 
     if (MOBILE_COMPANION_ENABLED && selectedSection === 'phone') return <div className="grid gap-0">{renderPhoneAccess()}</div>
-    if (MOBILE_COMPANION_ENABLED && selectedSection === 'automation' && AUTOMATION_SETTINGS_ENABLED) return <AutomationSettings />
+    if (MOBILE_COMPANION_ENABLED && selectedSection === 'automation') return <AutomationSettings />
 
     if (selectedSection === 'agents') {
       const selectableCustomAgents = activeUamAgents
@@ -2818,7 +2828,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
               status={remoteHostStatus(openRemoteHost)}
               control={<div className="flex items-center gap-1">{remoteHostActions(openRemoteHost)}</div>}
             />
-            <div ref={installFocusRef(openRemoteHost.id)} tabIndex={-1} role="group" aria-label={`${openRemoteHost.label} helper`}>
+            <div ref={installFocusRef(openRemoteHost.id)} data-host-helper={openRemoteHost.id} tabIndex={-1} role="group" aria-label={`${openRemoteHost.label} helper`}>
               <ProgressFill label={`Remote host task running on ${openRemoteHost.label}`} indeterminate active={isRemoteHostBusy(openRemoteHost.id)}>
                 <SettingRow title="Helper location" description={<span className="font-mono">home / {openRemoteHost.runnerDirectory || (openRemoteHost.platform === 'windows' ? '.uam/runner' : '.local/share/uam/runner')}</span>} />
               </ProgressFill>
@@ -2902,6 +2912,8 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
     }
 
     if (selectedSection === 'memory-settings') {
+      const activeSession = sessions.find((session) => session.id === activeSessionId)
+      const activeLevelInForce = activeSession && memoryLevelInForce(activeSession, memoryLevelDefault)
       return (
         <div className="grid gap-0">
           <SettingsSection title="Memory defaults">
@@ -2919,9 +2931,10 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
               }
             />
             
-            <Reveal open={Boolean(sessions.find((session) => session.id === activeSessionId))}><SettingRow title="Current chat memory" description="Default follows the provider policy."
-              status={memoryPolicySaving.chat ? 'Saving…' : undefined}
-              control={<MenuSelect label="Current chat memory policy" value={sessions.find((session) => session.id === activeSessionId)?.memoryLevel ?? 'default'} disabled={memoryPolicySaving.chat}
+            <Reveal open={activeSession !== undefined}><SettingRow title="Current chat memory" description="Default follows the parent chat or the provider policy."
+              status={memoryPolicySaving.chat ? 'Saving…' : activeSession?.memoryLevel && activeSession.memoryLevel !== activeLevelInForce
+                ? `In force now: ${MEMORY_POLICY_CHOICES.find((option) => option.id === activeLevelInForce)?.label}` : undefined}
+              control={<MenuSelect label="Current chat memory policy" value={activeSession?.memoryLevel ?? 'default'} disabled={memoryPolicySaving.chat}
                 options={MEMORY_POLICY_CHOICES.map((option) => ({ value: option.id, label: option.label, description: option.detail }))}
                 onChange={(level) => { if (activeSessionId) void saveMemoryPolicy('chat', () => setSessionMemoryLevel(activeSessionId, level as MemoryLevel)) }} />}>
 
@@ -3362,6 +3375,19 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
   			  <pre className="max-h-32 overflow-auto whitespace-pre-wrap rounded p-2 text-[length:var(--fs-xs)]" style={{ background: 'var(--bg)', color: 'var(--text-3)', border: '1px solid var(--border)' }}>{remotePreview.preview.split('\n').filter((line) => !line.startsWith('Install UAM runner')).join('\n')}</pre>
         </Dialog>}
       </Presence>}
+      {SSH_ENABLED && <RemoteHelperBusyDialog
+        choice={busyRemoteInstall}
+        settingsOwned
+        // The host's Open button (list) or helper status (host page); the Install button is disabled while the request ran.
+        returnFocusTo={() => [...(dialogRef.current?.querySelectorAll<HTMLElement>('.uam-settings-page:not(.uam-settings-page--leaving) [data-host-open], .uam-settings-page:not(.uam-settings-page--leaving) [data-host-helper]') ?? [])]
+          .find((element) => (element.dataset.hostOpen ?? element.dataset.hostHelper) === busyRemoteInstall?.host.id) ?? dialogRef.current}
+        onLater={() => setBusyRemoteInstall(null)}
+        onStopAndUpdate={() => {
+          if (!busyRemoteInstall) return
+          setBusyRemoteInstall(null)
+          void runRemoteHostInstall(busyRemoteInstall.host, busyRemoteInstall.runnerDirectory, true)
+        }}
+      />}
       <ConfirmDialog open={confirmDiscard} tone="danger" title={selectedSection === 'chat-data' ? 'Discard import filter changes?' : SSH_ENABLED && selectedSection === 'remote-hosts' ? 'Discard host option changes?' : 'Discard MCP changes?'} label={selectedSection === 'chat-data' ? 'Discard unsaved import filters' : SSH_ENABLED && selectedSection === 'remote-hosts' ? 'Discard unsaved host options' : 'Discard unsaved MCP changes'}
         cancelLabel="Keep editing" confirmLabel="Discard changes"
         onCancel={() => { setConfirmDiscard(false); dialogRef.current?.focus() }}

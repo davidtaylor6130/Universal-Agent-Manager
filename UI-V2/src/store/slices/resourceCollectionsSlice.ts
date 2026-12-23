@@ -159,7 +159,7 @@ export function createResourceCollectionsSlice(set: ZustandSet, get: ZustandGet)
         if (!isLatestPendingRequest(requestKey, response.requestId)) return false
         clearPendingRequest(requestKey, response.requestId)
         if (!response.ok) return false
-        // A desktop/companion push may already contain a later authoritative rename.
+        // A state push (another window or a paired phone) may already contain a later authoritative rename.
         const current = get().resourceCollections.find((item) => item.id === collectionId)
         if (!current || (current.name !== previous.name && current.name !== normalized)) return false
       }

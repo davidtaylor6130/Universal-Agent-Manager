@@ -268,6 +268,7 @@ namespace uam
 		double stream_watch_finished_s = 0.0; // Runtime-only: when the stream watch first saw this call finished.
 		bool stream_watch_observed = false; // Runtime-only: its terminal result has been fed to the stream watch.
 		double declared_timeout_s = 0.0; // Runtime-only: the timeout this call declared for itself; 0 when it declared none.
+		std::string input_json; // Runtime-only: the call's latest small native input, for a permission request that repeats none of it.
 	};
 
 	struct AcpPlanEntryState
@@ -467,6 +468,7 @@ namespace uam
 		std::string execution_command;
 		// Captured from the chat when the request arrives: where admitted reads and automatic edits may reach.
 		command_safety::ReadScope read_scope;
+		bool content_search = false; // The tool looks for text in files, so its pattern is not a place.
 		// Transient: an ask rule (or an unresolvable program name) keeps this request for the user, so neither
 		// automatic approval nor AI review may answer it.
 		bool command_rule_hold = false;
@@ -1523,6 +1525,11 @@ namespace uam
 		std::string target_process_id;
 		std::string target_title;
 		std::string target_input_mode;
+		/// The app the agent is waiting to use. Shown only until the expiry, which the companion renews while it waits.
+		std::string application_request_id;
+		std::string application_request_identity;
+		std::string application_request_title;
+		std::int64_t application_request_expires_at_ms = 0;
 		std::vector<ComputerUseHistoryEntry> history;
 		std::string fingerprint;
 		std::string source_signature;
@@ -1550,6 +1557,18 @@ namespace uam
 		std::size_t completed = 0;
 		std::size_t total = 0;
 		std::string current_label;
+	};
+
+	/// <summary>A confirmed deletion that could not finish. Its record on disk keeps the work; this tells the user what is left.</summary>
+	struct PendingDeletion
+	{
+		/// One line per item that could not be removed, with its reason. Shown to the user as it is.
+		std::string detail;
+		/// Rises with every failed try and is never reused while UAM runs, so each failure is a new notice.
+		std::uint64_t attempt = 0;
+		bool retrying = false;
+		/// Chats still open because the deletion was refused before it removed anything. They stay fenced until the next try.
+		std::unordered_set<std::string> open_chat_ids;
 	};
 
 	/// Unreachable says nothing about the host's processes; only SessionMissing is the helper's own answer.
@@ -1845,6 +1864,8 @@ namespace uam
 		std::shared_ptr<MemoryActivityRefreshTask> memory_activity_refresh_task;
 		std::unordered_map<std::string, double> remote_recovery_hydration_retry_not_before_by_chat_id;
 		std::optional<DeletionProgress> deletion_progress;
+		std::optional<PendingDeletion> pending_deletion;
+		std::uint64_t pending_deletion_attempts = 0;
 		std::unordered_set<std::string> worktree_operation_chat_ids;
 		std::shared_ptr<const ManagedWorktreeFamily> worktree_cleanup_family;
 		std::unordered_map<std::string, std::shared_ptr<ChatBaselinePreparation>> repository_baseline_preparations;

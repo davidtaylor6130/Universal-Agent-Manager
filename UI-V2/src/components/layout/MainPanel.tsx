@@ -9,7 +9,7 @@ import { Panel, PanelGroup, PanelResizeHandle } from 'react-resizable-panels'
 import { useAppStore } from '../../store/useAppStore'
 import { useShallow } from 'zustand/react/shallow'
 import { ChatView } from '../views/ChatView'
-import { isCefContext, isCompanionContext, sendToCEF } from '../../ipc/cefBridge'
+import { isCefContext, sendToCEF } from '../../ipc/cefBridge'
 import { Button, IconButton, Notice, SegmentedControl, StatusDot, Tooltip } from '../ui'
 import { shortcutLabel } from '../../utils/shortcuts'
 import { reportAppFailure } from '../../utils/appFailure'
@@ -541,7 +541,7 @@ export function MainPanel() {
       if (acp && (acp.running || acp.processing || !['stopped', 'failed', 'error'].includes(acp.lifecycleState))) continue
       if (cli && (cli.running || cli.processing || !['stopped', 'failed', 'error'].includes(cli.lifecycleState))) continue
       pendingNativeReleaseIds.current.delete(id)
-      if (isCefContext() && !isCompanionContext()) void sendToCEF({ action: 'releaseChatMessages', payload: { chatId: id } })
+      if (isCefContext()) void sendToCEF({ action: 'releaseChatMessages', payload: { chatId: id } })
     }
   }), [])
 
@@ -586,7 +586,7 @@ export function MainPanel() {
   }, [activeSessionId, sessions, subagentNavigationVersion])
 
   useEffect(() => {
-    if (isCefContext() && !isCompanionContext()) {
+    if (isCefContext()) {
       void sendToCEF({ action: 'setVisibleChatIds', payload: { chatIds: visibleIds.filter((id): id is string => Boolean(id)) } })
     }
   }, [visibleIds.join('|')])
@@ -615,7 +615,7 @@ export function MainPanel() {
     for (const id of previous) {
       if (current.has(id)) continue
       const state = useAppStore.getState()
-      if (isCefContext() && !isCompanionContext() && (state.acpBindingBySessionId[id]?.running || state.cliBindingBySessionId[id]?.running || state.acpBindingBySessionId[id]?.processing || state.cliBindingBySessionId[id]?.processing)) {
+      if (isCefContext() && (state.acpBindingBySessionId[id]?.running || state.cliBindingBySessionId[id]?.running || state.acpBindingBySessionId[id]?.processing || state.cliBindingBySessionId[id]?.processing)) {
         pendingNativeReleaseIds.current.add(id)
       }
       if (state.acpBindingBySessionId[id]?.processing || state.cliBindingBySessionId[id]?.processing) {

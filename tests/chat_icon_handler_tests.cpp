@@ -7,6 +7,7 @@
 #include "remote/native_history_snapshot.h"
 #include "cef/uam_query_handler_async.h"
 #include "cef/cef_push.h"
+#include "cef/remote_host_install_guard.h"
 #include "cef/state_serializer.h"
 #include "app/agent_definition_service.h"
 #include "app/storage_retention_service.h"
@@ -845,7 +846,7 @@ namespace
 			chat.branch_root_chat_id = "original";
 			chat.execution_host_id = "missing-host";
 			chat.workspace_directory = temp.root.string();
-			chat.memory_enabled = false;
+			chat.memory_enabled = false; chat.memory_level = "off";
 			chat.messages.clear();
 			for (int index = 0; index < user_index; ++index)
 				chat.messages.push_back({.role = index % 2 ? MessageRole::Assistant : MessageRole::User,
@@ -1152,7 +1153,9 @@ UAM_TEST(HelperInstallRefusalKeepsRunningBackgroundScan)
 	const CefRefPtr<RecordingInstructionCallback> refused = new RecordingInstructionCallback;
 	ChatIconHandlerTestAccess::InstallRemoteHost(*handler, {{"id", host.id}, {"label", host.label}, {"sshAlias", host.ssh_alias}, {"runnerDirectory", ""}}, refused, 51);
 	UAM_ASSERT_EQ(refused->failures, 1);
-	UAM_ASSERT_EQ(refused->status, 409);
+	// The busy-host status lets the app offer Stop and update; without force nothing on the host was stopped.
+	UAM_ASSERT_EQ(refused->status, uam::remote_install::kHostBusyStatus);
+	UAM_ASSERT(app.chats.front().remote_process_exists);
 	UAM_ASSERT(refused->body.find("Private handler fixture") != std::string::npos);
 	UAM_ASSERT(!running.stop_requested());
 	UAM_ASSERT(app.startup_native_import_service->BackgroundScanPendingOnHost(host.id));
@@ -2879,7 +2882,7 @@ namespace
 			source.execution_host_id = "local";
 			source.workspace_directory = workspace.string();
 			source.native_session_id = "ffffffff-ffff-4fff-8fff-ffffffffffff";
-			source.memory_enabled = false;
+			source.memory_enabled = false; source.memory_level = "off";
 			source.messages = {{MessageRole::User, "Inspect the retained source."}, {MessageRole::Assistant, "Recorded answer with retained context."}, {MessageRole::User, "Continue from this selected message."}};
 			for (std::size_t index = 0; index < source.messages.size(); ++index)
 			{

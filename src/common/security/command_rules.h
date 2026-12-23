@@ -15,6 +15,7 @@
 #include <array>
 #include <bitset>
 #include <cstddef>
+#include <deque>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -235,6 +236,14 @@ namespace detail
 		return p == pattern.size();
 	}
 
+	/// <summary>Whether a word is message or search text of its command, never the name of a file (MarkMessages).</summary>
+	enum class Message : char
+	{
+		No,
+		Likely, // Unless an option takes it as its value, or some shell splits the text into several arguments.
+		Certain,
+	};
+
 	struct Word
 	{
 		std::string text;
@@ -242,6 +251,11 @@ namespace detail
 		bool dynamic = false; // Contains a parameter, command or ANSI-C expansion: its run-time value is unknown.
 		bool quoted = false;
 		bool brace_list = false; // Holds an unquoted {a,b} or {1..3} list: the shell turns it into several words.
+		Message message = Message::No;
+		bool message_only = false; // The command reads no file that a further word of that message could name.
+		bool from_quotes = false; // Quote-blind reading only: the text was quoted before the quotes were removed.
+		std::size_t begin = 0;   // Where the word sits in the text that was read, quotes included.
+		std::size_t end = 0;
 		std::vector<unsigned char> meta; // Per character of text: kGlobMark, kDynamicMark or 0 for plain text.
 	};
 
@@ -266,24 +280,82 @@ namespace detail
 		return false;
 	}
 
+	/// <summary>A command or process substitution and the word that holds its output.</summary>
+	struct Substitution
+	{
+		std::string body;
+		std::size_t segment = 0; // Index into Lexed::segments.
+		std::size_t word = 0;
+	};
+
 	struct Lexed
 	{
 		std::vector<std::vector<Word>> segments; // Simple commands split at control operators.
-		std::vector<std::string> nested;         // Command and process substitution bodies.
+		std::vector<Substitution> nested;        // Command and process substitution bodies.
 		bool ok = true;                          // Quotes and substitutions were closed.
 		bool compound = false;                   // Operators, redirection, subshells or substitutions appeared.
 		bool dynamic = false;                    // Any expansion whose value is only known at run time.
 	};
+
+	/// <summary>The lines of a here-document (`<<TAG` up to the line that holds only TAG) whose operator is at text[at].</summary>
+	struct HereDocument
+	{
+		std::size_t end = std::string_view::npos; // Just past the closing tag; npos when there is no such document.
+		bool quoted = false;                      // A quoted tag: the shell expands nothing in the lines.
+	};
+
+	inline HereDocument ReadHereDocument(std::string_view text, std::size_t at)
+	{
+		HereDocument document;
+		if (!text.substr(at).starts_with("<<") || (at > 0 && text[at - 1] == '<')) return document;
+		at += 2;
+		const bool tabs = at < text.size() && text[at] == '-'; // <<- ignores tabs before the closing tag.
+		if (tabs) ++at;
+		while (at < text.size() && Space(text[at])) ++at;
+		const std::size_t line = text.find('\n', at);
+		if (line == std::string_view::npos) return document;
+		std::string_view tag = text.substr(at, line - at);
+		if (tag.ends_with('\r')) tag.remove_suffix(1);
+		if (tag.size() > 2 && (tag.front() == '\'' || tag.front() == '"') && tag.back() == tag.front())
+		{
+			document.quoted = true;
+			tag = tag.substr(1, tag.size() - 2);
+		}
+		if (tag.empty() || !std::all_of(tag.begin(), tag.end(), [](char ch) { return ch == '_' || (ch >= '0' && ch <= '9') || (Lower(ch) >= 'a' && Lower(ch) <= 'z'); })) return document;
+		for (std::size_t begin = line + 1; begin < text.size();)
+		{
+			const std::size_t end = std::min(text.find('\n', begin), text.size());
+			std::string_view content = text.substr(begin, end - begin);
+			while (tabs && content.starts_with('\t')) content.remove_prefix(1);
+			if (content.ends_with('\r')) content.remove_suffix(1);
+			// The closing parenthesis of $( can share the last line.
+			if (content == tag || (content.starts_with(tag) && content.substr(tag.size()).starts_with(')')))
+			{
+				document.end = static_cast<std::size_t>(content.data() - text.data()) + tag.size();
+				return document;
+			}
+			begin = end + 1;
+		}
+		return document;
+	}
 
 	/// <summary>Returns the index just past the `)` closing a `$(` or `<(` body that starts at `begin`,
 	/// skipping quoted text, or npos when it is unterminated.</summary>
 	inline std::size_t SubstitutionEnd(std::string_view text, std::size_t begin)
 	{
 		int depth = 1;
+		bool documents = true; // Stops looking after one without an end, so the scan stays linear.
 		for (std::size_t i = begin; i < text.size(); ++i)
 		{
 			const char ch = text[i];
 			if (ch == '\\') { ++i; continue; }
+			if (documents && text.substr(i, 2) == "<<")
+			{
+				const HereDocument document = ReadHereDocument(text, i);
+				documents = document.end != std::string_view::npos;
+				if (documents) i = document.end - 1;
+				continue;
+			}
 			if (ch == '\'')
 			{
 				const std::size_t close = text.find('\'', i + 1);
@@ -325,8 +397,10 @@ namespace detail
 		Word word;
 		bool in_word = false;
 		bool skip_next_word = false; // The word after a redirection operator names a file, not an argument.
+		std::size_t i = 0;
 		const auto put = [&](char value, unsigned char meta = 0)
 		{
+			if (word.text.empty() && !word.quoted) word.begin = i;
 			word.text.push_back(value);
 			word.meta.push_back(meta);
 		};
@@ -339,8 +413,9 @@ namespace detail
 			if (j < text.size() && (text[j] == '{' || (text[j] == '\'' && !in_double_quotes)))
 			{
 				const char close = text[j] == '{' ? '}' : '\'';
-				const std::size_t end = text.find(close, j + 1);
-				const std::size_t stop = end == std::string_view::npos ? text.size() : end + 1;
+				std::size_t end = j + 1;
+				while (end < text.size() && text[end] != close) end += close == '\'' && text[end] == '\\' ? 2 : 1; // $'\'' holds an escaped quote.
+				const std::size_t stop = std::min(end + 1, text.size());
 				for (; j < stop; ++j) put(text[j], kDynamicMark);
 				return j;
 			}
@@ -370,6 +445,7 @@ namespace detail
 		{
 			if (!in_word) return;
 			if (HasBraceList(word)) word.literal = false, word.brace_list = true;
+			word.end = i;
 			if (skip_next_word) skip_next_word = false;
 			else segment.push_back(std::move(word));
 			word = Word{};
@@ -386,17 +462,16 @@ namespace detail
 			if (end == std::string_view::npos)
 			{
 				out.ok = false;
-				out.nested.emplace_back(text.substr(body_begin));
+				out.nested.push_back({std::string(text.substr(body_begin)), out.segments.size(), segment.size()});
 				return text.size();
 			}
-			out.nested.emplace_back(text.substr(body_begin, end - body_begin - trim_tail));
+			out.nested.push_back({std::string(text.substr(body_begin, end - body_begin - trim_tail)), out.segments.size(), segment.size()});
 			out.compound = out.dynamic = true;
 			word.dynamic = true;
 			put('$', kDynamicMark); // Stands for the substitution's output inside the word.
 			in_word = true;
 			return end;
 		};
-		std::size_t i = 0;
 		while (i < text.size())
 		{
 			const char ch = text[i];
@@ -413,6 +488,7 @@ namespace detail
 			if (ch == '\'')
 			{
 				const std::size_t close = text.find('\'', i + 1);
+				if (!in_word) word.begin = i;
 				if (close == std::string_view::npos) { out.ok = false; put_text(text.substr(i + 1)); in_word = true; break; }
 				put_text(text.substr(i + 1, close - i - 1));
 				word.quoted = in_word = true;
@@ -421,6 +497,7 @@ namespace detail
 			}
 			if (ch == '"')
 			{
+				if (!in_word) word.begin = i;
 				word.quoted = in_word = true;
 				std::size_t j = i + 1;
 				bool closed = false;
@@ -587,84 +664,6 @@ namespace detail
 		    [](char ch) { return ch == '_' || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9'); });
 	}
 
-	/// <summary>Words that run the program named after them (with their own options first).</summary>
-	inline bool Wrapper(std::string_view name)
-	{
-		constexpr std::string_view wrappers[] = {
-		    "command", "builtin", "exec", "time", "nice", "ionice", "timeout", "gtimeout", "stdbuf", "caffeinate", "chrt", "taskset", "unbuffer",
-		    "nohup", "setsid", "sudo", "doas", "env", "xargs", "watch", "strace", "ltrace", "then", "do", "else", "elif", "if", "while", "until",
-		    "!", "{", "}", "start", "start-process", "runas", "flock", "chroot", "systemd-run", "script", "busybox", "nsenter", "unshare", "firejail", "parallel", "call", "wsl"};
-		return std::find(std::begin(wrappers), std::end(wrappers), name) != std::end(wrappers);
-	}
-
-	/// <summary>Wrapper options whose value is the next word.</summary>
-	inline bool WrapperOptionTakesValue(std::string_view wrapper, std::string_view option)
-	{
-		if (wrapper == "doas") return option == "-u" || option == "-C";
-		if (wrapper == "sudo") return option == "-u" || option == "-g" || option == "-C" || option == "-D" || option == "-h" || option == "-p" || option == "-r" || option == "-t" || option == "-U" || option == "-T";
-		if (wrapper == "timeout" || wrapper == "gtimeout") return option == "-s" || option == "-k" || option == "--signal" || option == "--kill-after";
-		if (wrapper == "nice") return option == "-n" || option == "--adjustment";
-		if (wrapper == "ionice") return option == "-c" || option == "-n" || option == "-p" || option == "-P" || option == "-u";
-		if (wrapper == "env") return option == "-u" || option == "-C" || option == "--unset" || option == "--chdir";
-		if (wrapper == "xargs") return option == "-I" || option == "-L" || option == "-n" || option == "-P" || option == "-d" || option == "-E" || option == "-s" || option == "-a" || option == "--arg-file" || option == "--delimiter" || option == "--max-args" || option == "--max-procs" || option == "--replace";
-		if (wrapper == "stdbuf") return option == "-i" || option == "-o" || option == "-e";
-		if (wrapper == "watch") return option == "-n" || option == "--interval" || option == "-d";
-		if (wrapper == "chroot" || wrapper == "flock" || wrapper == "runas") return false;
-		if (wrapper == "start-process")
-		{
-			std::string lower;
-			for (char ch : option) lower.push_back(Lower(ch));
-			return lower == "-argumentlist" || lower == "-workingdirectory";
-		}
-		return false;
-	}
-
-	inline bool ShellProgram(std::string_view name)
-	{
-		constexpr std::string_view shells[] = {"bash", "sh", "zsh", "dash", "ksh", "mksh", "csh", "tcsh", "fish", "ash", "busybox", "cmd", "powershell", "pwsh", "wsl", "su", "eval", "script", "iex", "invoke-expression"};
-		return std::find(std::begin(shells), std::end(shells), name) != std::end(shells);
-	}
-
-	/// <summary>Options after which a shell reads a command string: -c, combined -lc/-ec, /c, /k, -Command.</summary>
-	inline bool CommandStringOption(std::string_view word)
-	{
-		std::string lower;
-		for (char ch : word) lower.push_back(Lower(ch));
-		if (lower == "/c" || lower == "/k" || lower == "/r" || lower == "-command" || lower == "-c" || lower == "--command" || lower == "-encodedcommand") return true;
-		return lower.size() > 1 && lower[0] == '-' && lower[1] != '-' && lower.find('c') != std::string::npos &&
-		       std::all_of(lower.begin() + 1, lower.end(), [](char ch) { return ch >= 'a' && ch <= 'z'; });
-	}
-
-	struct Invocation
-	{
-		std::size_t segment = 0; // Index into CommandView::segments.
-		std::size_t start = 0;   // Word where the program starts.
-	};
-
-	struct CommandView
-	{
-		std::vector<std::vector<Word>> segments;  // Simple commands from every lexing pass and nested body.
-		std::vector<Invocation> invocations;      // Each starts at a program word; ranges, never copies.
-		std::vector<std::string> nested;          // Command strings run by shells, eval and substitutions.
-		std::size_t total_words = 0;
-		std::size_t nested_bodies = 0;
-		bool unresolved = false;                  // A program word is computed at run time, or the text is too
-		                                          // large or malformed to analyse completely.
-	};
-
-	inline void AddInvocation(CommandView& view, std::size_t segment, std::size_t start)
-	{
-		if (view.invocations.size() >= kMaxInvocations) { view.unresolved = true; return; }
-		view.invocations.push_back({segment, start});
-	}
-
-	inline void AddNested(CommandView& view, std::string body, int depth)
-	{
-		if (depth >= kMaxNesting || view.nested_bodies >= kMaxNestedBodies) { view.unresolved = true; return; }
-		++view.nested_bodies;
-		view.nested.push_back(std::move(body));
-	}
-
 	inline std::string LowerText(std::string_view text)
 	{
 		std::string lower;
@@ -675,6 +674,146 @@ namespace detail
 	inline bool OneOf(std::string_view value, std::initializer_list<std::string_view> list)
 	{
 		return std::find(list.begin(), list.end(), value) != list.end();
+	}
+
+	inline bool IsOption(std::string_view word) { return word.size() > 1 && word.starts_with('-'); }
+
+	/// <summary>A program, shell keyword or subcommand that runs the program named after it.</summary>
+	struct Runner
+	{
+		std::string_view name;
+		std::string_view verb;    // The subcommand that runs something (`uv run`); empty when the program always does.
+		std::size_t operands = 0; // Operands of its own before the program, such as a duration, a lock file or a host.
+	};
+
+	inline constexpr Runner kRunners[] = {
+	    {"command", "", 0}, {"builtin", "", 0}, {"exec", "", 0}, {"time", "", 0}, {"nice", "", 0}, {"ionice", "", 0}, {"timeout", "", 1}, {"gtimeout", "", 1},
+	    {"stdbuf", "", 0}, {"caffeinate", "", 0}, {"chrt", "", 1}, {"taskset", "", 1}, {"unbuffer", "", 0}, {"nohup", "", 0}, {"setsid", "", 0}, {"sudo", "", 0},
+	    {"doas", "", 0}, {"env", "", 0}, {"xargs", "", 0}, {"watch", "", 0}, {"strace", "", 0}, {"ltrace", "", 0}, {"then", "", 0}, {"do", "", 0}, {"else", "", 0},
+	    {"elif", "", 0}, {"if", "", 0}, {"while", "", 0}, {"until", "", 0}, {"!", "", 0}, {"{", "", 0}, {"}", "", 0}, {"start", "", 1}, {"start-process", "", 0},
+	    {"runas", "", 0}, {"flock", "", 1}, {"chroot", "", 1}, {"systemd-run", "", 0}, {"script", "", 1}, {"busybox", "", 0}, {"nsenter", "", 0}, {"unshare", "", 0},
+	    {"firejail", "", 0}, {"parallel", "", 0}, {"call", "", 0}, {"wsl", "", 0}, {"arch", "", 0}, {"xcrun", "", 0}, {"coproc", "", 0}, {"try", "", 0},
+	    {"foreach-object", "", 0}, {".", "", 0}, {"ssh", "", 1}, {"pkexec", "", 0}, {"gosu", "", 1}, {"su-exec", "", 1}, {"setpriv", "", 0}, {"prlimit", "", 0},
+	    {"numactl", "", 0}, {"fakeroot", "", 0}, {"xvfb-run", "", 0}, {"winpty", "", 0}, {"forfiles", "", 0}, {"screen", "", 0}, {"tmux", "", 1}, {"npx", "", 0},
+	    {"uv", "run", 0}, {"poetry", "run", 0}, {"pipenv", "run", 0}, {"pdm", "run", 0}, {"hatch", "run", 0}, {"rye", "run", 0}, {"pixi", "run", 0},
+	    {"conda", "run", 0}, {"mamba", "run", 0}, {"micromamba", "run", 0}, {"bundle", "exec", 0}, {"npm", "exec", 0}, {"npm", "x", 0}, {"pnpm", "exec", 0},
+	    {"yarn", "exec", 0}, {"mise", "exec", 0}, {"mise", "x", 0}, {"asdf", "exec", 0}, {"pyenv", "exec", 0}, {"rbenv", "exec", 0}, {"direnv", "exec", 1},
+	    {"rustup", "run", 1}, {"op", "run", 0}, {"doppler", "run", 0}, {"docker", "exec", 1}, {"docker", "run", 1}, {"podman", "exec", 1},
+	    {"podman", "run", 1}, {"kubectl", "exec", 1}, {"devbox", "run", 0}};
+
+	/// <summary>A word that can be the command a program takes, and whether it cannot be anything else.</summary>
+	struct CommandWord
+	{
+		std::size_t at = 0;
+		bool certain = false;
+	};
+
+	/// <summary>Where a program's command word can be, from words[start], after its `own` operands: the first operand that no
+	/// option precedes, and each one before it that UAM cannot tell from an own operand or an option's value.</summary>
+	inline std::vector<CommandWord> CommandWords(const std::vector<Word>& words, std::size_t start, std::size_t own = 0)
+	{
+		std::vector<CommandWord> found;
+		bool after_option = false;
+		for (std::size_t i = start; i < words.size(); ++i)
+		{
+			const std::string_view text = words[i].text;
+			if (text == "--" || Assignment(words[i])) { after_option = false; continue; }
+			if (IsOption(text)) { after_option = text.find('=') == std::string_view::npos; continue; }
+			const bool certain = !after_option && own == 0;
+			if (!after_option && own > 0)
+			{
+				--own;
+				if (found.empty()) continue; // No option came before it, so it is an own operand.
+			}
+			found.push_back({i, certain});
+			if (certain) break;
+			after_option = false;
+		}
+		return found;
+	}
+
+	/// <summary>Where the value of an option sits: its word, and the offset of the value in it.</summary>
+	struct OptionValue
+	{
+		std::size_t word = 0;
+		std::size_t offset = 0;
+	};
+
+	/// <summary>The value words[at] gives to the option `letter` or one of the long `names`: the next word, the text after `=`
+	/// or the rest of the word. `flags` are letters without a value that may come first in the same word (-am text).</summary>
+	inline std::optional<OptionValue> ValueOf(const std::vector<Word>& words, std::size_t at, char letter, std::string_view flags, std::initializer_list<std::string_view> names)
+	{
+		const std::string_view text = words[at].text;
+		std::size_t end = 0;
+		if (text.starts_with("--"))
+		{
+			end = std::min(text.find('='), text.size());
+			if (!OneOf(text.substr(0, end), names)) return std::nullopt;
+		}
+		else
+		{
+			if (!IsOption(text)) return std::nullopt;
+			end = 1;
+			while (end < text.size() && text[end] != letter && flags.find(text[end]) != std::string_view::npos) ++end;
+			if (end == text.size() || text[end] != letter) return std::nullopt;
+		}
+		if (end + 1 < text.size() || (end < text.size() && text[end] == '=')) return OptionValue{at, end + 1};
+		if (at + 1 < words.size()) return OptionValue{at + 1, 0};
+		return std::nullopt;
+	}
+
+	/// <summary>Programs that run a command string the way a POSIX shell does, after -c.</summary>
+	inline bool PosixShell(std::string_view name)
+	{
+		return OneOf(name, {"bash", "sh", "zsh", "dash", "ksh", "mksh", "csh", "tcsh", "fish", "ash", "nu", "busybox", "wsl", "su", "script", "npx", "npm", "nix", "nix-shell"});
+	}
+
+	/// <summary>Options after which such a program reads a command string: -c, a flag cluster holding it (-lc, -ec) and the
+	/// long names.</summary>
+	inline bool CommandStringOption(std::string_view word)
+	{
+		if (OneOf(word, {"--command", "--session-command", "--call", "--run"})) return true;
+		return IsOption(word) && word.find('c') != std::string_view::npos &&
+		       std::all_of(word.begin() + 1, word.end(), [](char ch) { return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z'); });
+	}
+
+	/// <summary>How sure it is that a word is a program the command runs.</summary>
+	enum class Position : char
+	{
+		Possible, // Any later word of a runner, in case its options hide where the program is. Rules check it; risk does not.
+		Likely,   // The program, unless a runner's option takes the word as its value.
+		Certain,
+	};
+
+	struct Invocation
+	{
+		std::size_t segment = 0; // Index into CommandView::segments.
+		std::size_t start = 0;   // Word where the program starts.
+		Position position = Position::Certain;
+	};
+
+	struct CommandView
+	{
+		std::deque<std::vector<Word>> segments;   // Simple commands from every lexing pass and nested body.
+		std::vector<Invocation> invocations;      // Each starts at a program word; ranges, never copies.
+		std::vector<std::string> nested;          // Command strings run by shells, eval and substitutions.
+		std::size_t total_words = 0;
+		std::size_t nested_bodies = 0;
+		bool unresolved = false;                  // A program word is computed at run time, or the text is too
+		                                          // large or malformed to analyse completely.
+	};
+
+	inline void AddInvocation(CommandView& view, std::size_t segment, std::size_t start, Position position)
+	{
+		if (view.invocations.size() >= kMaxInvocations) { view.unresolved = true; return; }
+		view.invocations.push_back({segment, start, position});
+	}
+
+	inline void AddNested(CommandView& view, std::string body, int depth)
+	{
+		if (depth >= kMaxNesting || view.nested_bodies >= kMaxNestedBodies) { view.unresolved = true; return; }
+		++view.nested_bodies;
+		view.nested.push_back(std::move(body));
 	}
 
 	/// <summary>Git subcommands that only change the local repository or read from a remote. Any other
@@ -712,25 +851,158 @@ namespace detail
 		return operands;
 	}
 
-	/// <summary>Git's operands after `start`, skipping the values of its global options.</summary>
-	inline std::vector<std::size_t> GitOperands(const std::vector<Word>& words, std::size_t start)
+	/// <summary>The version-control program a command runs. `gh` counts because its commands merge and publish.</summary>
+	enum class VcsProgram
 	{
-		return Operands(words, start, {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env", "--super-prefix", "--attr-source"});
+		None,
+		Git,
+		Svn,
+		GitHub,
+	};
+
+	/// <summary>A Git, SVN or GitHub CLI command, read past the program's own options. Every rule that names one of these
+	/// programs works from this reading.</summary>
+	struct VcsCommand
+	{
+		VcsProgram program = VcsProgram::None;
+		std::string subcommand;            // Lower-cased; empty when the command names none.
+		std::size_t at = 0;                // Its word: the program itself for `git-push`.
+		bool expanded = false;             // The shell expands it, so it is only known at run time.
+		std::vector<std::size_t> operands; // Every operand after the subcommand.
+	};
+
+	inline VcsCommand ReadVcsCommand(const std::vector<Word>& words, std::size_t start)
+	{
+		VcsCommand command;
+		const std::string name = ProgramName(words[start].text);
+		const auto git_operands = [&] { return Operands(words, start + 1, {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env", "--super-prefix", "--attr-source", "--shallow-file"}); };
+		if (name.starts_with("git-") && name.size() > 4)
+		{
+			// Git's own programs: git-push, git-send-pack, git-svn, git-subtree, git-lfs and the rest.
+			command.program = VcsProgram::Git;
+			command.subcommand = name.substr(4);
+			command.at = start;
+			command.operands = git_operands();
+			return command;
+		}
+		if (name == "git" || name == "hub") // hub is git with GitHub commands.
+		{
+			command.program = VcsProgram::Git;
+			command.operands = git_operands();
+		}
+		else if (name == "svn")
+		{
+			command.program = VcsProgram::Svn;
+			command.operands = Operands(words, start + 1, {"-m", "--message", "-F", "--file", "--username", "--password", "--config-dir",
+			    "--config-option", "-r", "--revision", "--depth", "--set-depth", "--targets", "--encoding", "--with-revprop", "--changelist", "--cl", "--accept",
+			    "--native-eol", "-c", "--change", "--editor-cmd", "--diff-cmd", "--diff3-cmd", "-l", "--limit", "-x", "--extensions",
+			    "--trust-server-cert-failures", "--show-item", "--search", "--search-and", "--strip", "--old", "--new", "--show-revs"});
+		}
+		else if (name == "gh")
+		{
+			command.program = VcsProgram::GitHub;
+			command.operands = Operands(words, start + 1, {"-R", "--repo", "-h", "--hostname", "-u", "--user", "-X", "--method", "-f", "-F", "--field", "--raw-field",
+			    "--input", "-H", "--header", "-q", "--jq", "-t", "--template", "--cache", "-p", "--preview"});
+		}
+		if (command.operands.empty()) return command;
+		command.at = command.operands.front();
+		command.operands.erase(command.operands.begin());
+		command.expanded = words[command.at].dynamic || !words[command.at].literal;
+		command.subcommand = LowerText(words[command.at].text);
+		return command;
+	}
+
+	/// <summary>Marks the words of the command at words[start] that are commit or review messages, or text to search for.
+	/// They name no file, so file patterns for any program skip them. Anything unclear stays unmarked.</summary>
+	inline void MarkMessages(std::vector<Word>& words, std::size_t start, const VcsCommand& command)
+	{
+		// The command ends early inside find -exec ... ; or a block.
+		const auto ends = [&](std::size_t i) { return OneOf(words[i].text, {"--", ";", "}"}) || (words[i].text == "+" && words[i - 1].text == "{}"); };
+		// Marks words[at], which words[option] supplies. An option UAM does not know before that one may have taken it as its value.
+		const auto mark = [&](std::size_t at, std::size_t option, std::string_view flags)
+		{
+			const std::string_view before = words[option - 1].text;
+			const bool known = !IsOption(before) || before.find('=') != std::string_view::npos ||
+			                   (before.starts_with("--") ? OneOf(before, {"--all", "--allow-empty", "--amend", "--annotate", "--approve", "--cached", "--draft", "--fill", "--files-with-matches", "--hidden", "--ignore-case",
+			                                                   "--line-number", "--no-commit", "--no-edit", "--no-ff", "--no-gpg-sign", "--no-verify", "--oneline", "--patch", "--quiet", "--recursive", "--request-changes", "--signoff",
+			                                                   "--squash", "--staged", "--stat", "--verbose", "--web"})
+			                                             : before.find_first_not_of(flags, 1) == std::string_view::npos);
+			words[at].message = known && !words[at].from_quotes ? Message::Certain : Message::Likely;
+		};
+		const auto mark_values = [&](char letter, std::string_view flags, std::initializer_list<std::string_view> names, bool message_only = false)
+		{
+			for (std::size_t i = start + 1; i < words.size() && !ends(i); ++i)
+				if (const std::optional<OptionValue> value = ValueOf(words, i, letter, flags, names))
+				{
+					mark(value->word, i, flags);
+					words[value->word].message_only = message_only;
+					i = value->word;
+				}
+		};
+		// A search takes its patterns from -e, or else from the first operand unless they come from a file (-f, rg --files).
+		const auto mark_pattern = [&](std::size_t from, std::string_view valued, std::string_view flags)
+		{
+			bool supplied = false;
+			for (std::size_t i = from; i < words.size() && !ends(i); ++i)
+			{
+				const std::string_view text = words[i].text;
+				const std::string_view name = text.substr(0, text.find('='));
+				if (const std::optional<OptionValue> value = ValueOf(words, i, 'e', flags, {"--regexp"}))
+				{
+					supplied = true;
+					mark(value->word, i, flags);
+					i = value->word;
+				}
+				else if (text.starts_with("--") ? std::string_view("--regexp").starts_with(name) || std::string_view("--file").starts_with(name) || name.starts_with("--file")
+				                                : IsOption(text) && text.find_first_of("ef") != std::string_view::npos) supplied = true;
+			}
+			for (std::size_t i = from; i < words.size() && !supplied; ++i)
+			{
+				const std::string_view text = words[i].text;
+				if (text == "--" && i + 1 < words.size()) return mark(i + 1, i + 1, flags);
+				if (ends(i)) return;
+				if (!IsOption(text)) return mark(i, i, flags);
+				if (text.size() == 2 && valued.find(text[1]) != std::string_view::npos) ++i;
+			}
+		};
+		const std::string name = ProgramName(words[start].text);
+		const std::string_view sub = command.subcommand;
+		constexpr std::string_view grep_flags = "EFGHILPRUZabchilnopqrsvwxyz";
+		if (OneOf(name, {"grep", "egrep", "fgrep"})) mark_pattern(start + 1, "ABm", grep_flags);
+		else if (name == "rg") mark_pattern(start + 1, "ABCmgtTjMr", "FHILNPSUabchilnopqsuvwxz");
+		else if (command.program == VcsProgram::Git && sub == "grep") mark_pattern(command.at + 1, "ABCm", grep_flags);
+		else if (command.program == VcsProgram::Git && OneOf(sub, {"commit", "commit-tree", "tag", "merge", "notes", "stash"})) mark_values('m', "aeinopqsvz", {"--message"}, true);
+		else if (command.program == VcsProgram::Git && OneOf(sub, {"log", "show", "shortlog", "rev-list", "whatchanged", "diff", "reflog"}))
+		{
+			mark_values('S', "0123456789pu", {"--grep", "--grep-reflog", "--author", "--committer"});
+			mark_values('G', "0123456789pu", {});
+		}
+		else if (command.program == VcsProgram::Svn) mark_values('m', "gNqRuv", {"--message", "--search", "--search-and"}, OneOf(sub, {"commit", "ci"}));
+		else if (command.program == VcsProgram::GitHub && OneOf(sub, {"pr", "issue", "release"}))
+		{
+			mark_values('t', "dfsw", {"--title", "--subject"}, sub != "release");
+			mark_values('b', "dfsw", {"--body"}, sub != "release");
+			mark_values('n', "dp", {"--notes"});
+			mark_values('S', "", {"--search"});
+		}
 	}
 
 	/// <summary>Everything a program starting at words[i] could run: the program itself, shell -c, cmd /c,
-	/// PowerShell -Command, eval and iex strings, find -exec targets and, after a wrapper such as sudo, env,
-	/// xargs or timeout, every later word as a possible program (so unknown wrapper options cannot hide it).
-	/// Over-approximates on purpose (deny side); `visited` keeps it linear in the segment's words.</summary>
-	inline void CollectFrom(std::size_t segment_index, std::size_t i, CommandView& view, int depth, std::vector<char>& visited)
+	/// PowerShell -Command, eval and iex strings, find -exec targets and the program behind a runner such as sudo, env,
+	/// xargs or `uv run`. After a runner that always runs something, every later word is also a possible program, so an
+	/// option UAM does not know cannot hide it. Over-approximates on purpose (deny side); `visited` keeps it linear in
+	/// the segment's words.</summary>
+	inline void CollectFrom(std::size_t segment_index, std::size_t i, CommandView& view, int depth, std::vector<char>& visited, Position position)
 	{
-		const std::vector<Word>& words = view.segments[segment_index];
-		while (i < words.size() && Assignment(words[i])) ++i;
-		if (i >= words.size() || visited[i]) return;
-		visited[i] = 1;
-		// A program computed at run time ($X, %X%, a glob or a brace list) cannot be checked against rules.
-		if (words[i].dynamic || !words[i].literal) view.unresolved = true;
-		AddInvocation(view, segment_index, i);
+		std::vector<Word>& words = view.segments[segment_index];
+		while (i < words.size() && (Assignment(words[i]) || words[i].text == "--")) ++i;
+		if (i >= words.size() || visited[i] > static_cast<char>(position)) return;
+		visited[i] = static_cast<char>(static_cast<char>(position) + 1);
+		// A program computed at run time ($X, %X%, a glob or a brace list) cannot be checked against rules. It might be a
+		// shell, so its -c or /c string is checked too.
+		const bool computed = words[i].dynamic || !words[i].literal;
+		if (computed) view.unresolved = true;
+		AddInvocation(view, segment_index, i, position);
 		const std::string name = ProgramName(words[i].text);
 		const auto rest_of_line = [&](std::size_t from, std::string first)
 		{
@@ -738,51 +1010,86 @@ namespace detail
 			return first;
 		};
 		if (name == "invoke-command") view.unresolved = true; // Runs a script block UAM does not parse.
-		if (name == "powershell" || name == "pwsh")
+		if ((name == "eval" || name == "trap") && i + 1 < words.size()) AddNested(view, rest_of_line(i + 2, words[i + 1].text), depth);
+		if (name == "cmd" || computed)
 		{
-			// -EncodedCommand and its abbreviations carry base64 code UAM cannot read.
+			// cmd runs the rest of the line after /c, /k or /r, which other switches can precede in the same word (/d/c)
+			// and the command can follow (/crm). Git Bash needs the slash doubled (//c).
 			for (std::size_t j = i + 1; j < words.size(); ++j)
 			{
-				std::string option;
-				for (char ch : words[j].text) option.push_back(Lower(ch));
-				if (option.size() >= 2 && (option[0] == '-' || option[0] == '/') &&
-				    (std::string_view("-encodedcommand").substr(1).starts_with(std::string_view(option).substr(1)) || option.substr(1) == "ec"))
-					view.unresolved = true;
+				std::string_view text = words[j].text;
+				bool run = false;
+				while (!run && text.size() > 1 && (text[0] == '/' || text[0] == '-'))
+				{
+					text.remove_prefix(std::min(text.find_first_not_of("/-"), text.size()));
+					run = !text.empty() && (Lower(text[0]) == 'c' || Lower(text[0]) == 'k' || Lower(text[0]) == 'r');
+					text.remove_prefix(run ? 1 : std::min(text.find('/'), text.size()));
+				}
+				if (!run) continue;
+				AddNested(view, rest_of_line(j + 1, std::string(text)), depth);
+				break;
 			}
 		}
-		if (name == "cmd")
+		const bool powershell = OneOf(name, {"powershell", "pwsh", "iex", "invoke-expression"});
+		if (powershell || computed)
 		{
-			// cmd accepts the command glued to its switch: `cmd /crm x`.
+			// PowerShell accepts any clear beginning of an option name after -, --, / or a typographic dash. It runs the rest
+			// of the line after -Command, or from the first word that is neither an option nor an option's value.
+			bool after_option = false, placed = computed;
 			for (std::size_t j = i + 1; j < words.size(); ++j)
 			{
-				const std::string_view word = words[j].text;
-				if (word.size() > 2 && (word[0] == '/' || word[0] == '-') && (Lower(word[1]) == 'c' || Lower(word[1]) == 'k' || Lower(word[1]) == 'r'))
+				const std::string text = LowerText(words[j].text);
+				std::string_view option = text;
+				while (option.starts_with('-') || (option.size() == text.size() && option.starts_with('/')) ||
+				       option.starts_with("\xE2\x80\x93") || option.starts_with("\xE2\x80\x94") || option.starts_with("\xE2\x80\x95"))
+					option.remove_prefix(option.starts_with('-') || option.starts_with('/') ? 1 : 3);
+				if (option.size() == text.size())
 				{
-					AddNested(view, rest_of_line(j + 1, std::string(word.substr(2))), depth);
+					if (!placed) AddNested(view, rest_of_line(j + 1, words[j].text), depth);
+					placed = placed || !after_option;
+					after_option = false;
+					continue;
+				}
+				after_option = true;
+				const std::size_t colon = std::min(option.find(':'), option.size());
+				const std::string_view key = option.substr(0, colon);
+				const auto begins = [&](std::string_view full) { return !key.empty() && full.starts_with(key); };
+				// - reads the script from standard input, and -EncodedCommand carries base64 code UAM cannot read.
+				if (powershell && (key.empty() || begins("encodedcommand") || key == "ec")) view.unresolved = true;
+				else if (begins("commandwithargs") || key == "cwa")
+				{
+					if (colon < option.size()) AddNested(view, rest_of_line(j + 1, words[j].text.substr(text.size() - option.size() + colon + 1)), depth);
+					else if (j + 1 < words.size() && words[j + 1].text != "-") AddNested(view, rest_of_line(j + 2, words[j + 1].text), depth);
+					else view.unresolved = true;
 					break;
 				}
+				else if (begins("file")) break; // A script file and its arguments.
 			}
 		}
-		// A program computed at run time might be a shell, so its -c or /c string is checked too.
-		if (ShellProgram(name) || words[i].dynamic || !words[i].literal)
+		if (PosixShell(name) || computed)
 		{
-			if (name == "eval" || name == "iex" || name == "invoke-expression") AddNested(view, rest_of_line(i + 2, i + 1 < words.size() ? words[i + 1].text : std::string{}), depth);
-			for (std::size_t j = i + 1; j + 1 < words.size(); ++j)
-				if (CommandStringOption(words[j].text))
+			for (std::size_t j = i + 1; j < words.size(); ++j)
+			{
+				const std::string& text = words[j].text;
+				if (CommandStringOption(text))
 				{
-					// POSIX shells run the next word; cmd /c and PowerShell -Command run the rest of the line.
-					AddNested(view, words[j + 1].text, depth);
-					if (j + 2 < words.size()) AddNested(view, rest_of_line(j + 2, words[j + 1].text), depth);
-					break;
+					// The string is the next operand; more options, some with a value, can come first (-c -o pipefail 'x').
+					const std::vector<CommandWord> strings = CommandWords(words, j + 1);
+					for (const CommandWord& string : strings) AddNested(view, words[string.at].text, depth);
+					if (!strings.empty() && strings.front().at + 1 < words.size()) AddNested(view, rest_of_line(strings.front().at + 1, words[strings.front().at].text), depth);
 				}
+				else if (text.starts_with("--command=") || text.starts_with("--call=") || text.starts_with("--session-command=")) AddNested(view, text.substr(text.find('=') + 1), depth);
+				else if (text.starts_with("-c") && text.size() > 2) AddNested(view, text.substr(2), depth);
+			}
 		}
-		if (name == "git")
+		const VcsCommand vcs = ReadVcsCommand(words, i);
+		if (position == Position::Certain) MarkMessages(words, i, vcs);
+		if (vcs.program == VcsProgram::Git && !vcs.subcommand.empty())
 		{
 			// Subcommands that run other commands: `submodule foreach <cmd>`, `bisect run <cmd>`, `rebase -x <cmd>`
 			// and `difftool -x/--extcmd <cmd>`.
-			const std::vector<std::size_t> git_operands = GitOperands(words, i + 1);
-			const std::string sub = git_operands.empty() ? std::string{} : LowerText(words[git_operands[0]].text);
-			for (std::size_t j = git_operands.empty() ? words.size() : git_operands[0] + 1; j < words.size(); ++j)
+			const std::string_view sub = vcs.subcommand;
+			for (std::size_t j = vcs.at + 1; j < words.size(); ++j)
 			{
 				const std::string_view text = words[j].text;
 				if ((sub == "submodule" && text == "foreach") || (sub == "bisect" && text == "run"))
@@ -792,84 +1099,255 @@ namespace detail
 					if (k < words.size()) AddNested(view, rest_of_line(k + 1, words[k].text), depth);
 					break;
 				}
-				const bool runner = sub == "rebase" || sub == "difftool";
-				if (runner && (text == "-x" || text == "--exec" || text == "--extcmd") && j + 1 < words.size()) AddNested(view, words[j + 1].text, depth);
-				else if (runner && text.starts_with("--exec=")) AddNested(view, std::string(text.substr(7)), depth);
-				else if (runner && text.starts_with("--extcmd=")) AddNested(view, std::string(text.substr(9)), depth);
+				const std::optional<OptionValue> run = sub == "rebase" ? ValueOf(words, j, 'x', "fikmnqrv", {"--exec"})
+				    : sub == "difftool" ? ValueOf(words, j, 'x', "dgy", {"--extcmd"}) : std::nullopt;
+				if (run) AddNested(view, words[run->word].text.substr(run->offset), depth);
 			}
+		}
+		if (vcs.program == VcsProgram::Git)
+		{
 			// `git -c alias.x='push --force' x` defines and runs an alias on the command line; a `!` alias runs a shell.
 			for (std::size_t j = i + 1; j + 1 < words.size(); ++j)
 			{
-				if (words[j].text != "-c") continue;
-				std::string setting;
-				for (char ch : words[j + 1].text) setting.push_back(Lower(ch));
-				if (!setting.starts_with("alias.")) continue;
+				if (words[j].text != "-c" || !LowerText(words[j + 1].text).starts_with("alias.")) continue;
 				const std::size_t equals = words[j + 1].text.find('=');
 				if (equals == std::string::npos) continue;
 				const std::string body = words[j + 1].text.substr(equals + 1);
 				AddNested(view, body.starts_with('!') ? body.substr(1) : "git " + body, depth);
 			}
 		}
+		if (!vcs.subcommand.empty() && !vcs.expanded && (vcs.at != i + 1 || name == "hub"))
+		{
+			// The same command with the program's own options left out and its usual name, so `git push` also covers
+			// `git -C repo push`, `git-push` and `hub push`.
+			const std::string_view program = vcs.program == VcsProgram::Git ? "git" : vcs.program == VcsProgram::Svn ? "svn" : "gh";
+			std::vector<Word> plain(vcs.at == i ? 2 : 1);
+			plain.front().text = program;
+			if (vcs.at == i) plain.back().text = vcs.subcommand;
+			plain.insert(plain.end(), words.begin() + static_cast<std::ptrdiff_t>(vcs.at == i ? i + 1 : vcs.at), words.end());
+			if (view.total_words + plain.size() > kMaxTotalWords) view.unresolved = true;
+			else
+			{
+				view.total_words += plain.size();
+				view.segments.push_back(std::move(plain));
+				AddInvocation(view, view.segments.size() - 1, 0, position);
+			}
+		}
 		if (name == "find" || name == "fd" || name == "parallel")
 		{
 			for (std::size_t j = i + 1; j + 1 < words.size(); ++j)
-			{
-				const std::string option = ProgramName(words[j].text);
-				if (option == "-exec" || option == "-execdir" || option == "-ok" || option == "-okdir" || option == "--exec" || option == "-x" || option == "--exec-batch" || option == ":::")
-					CollectFrom(segment_index, j + 1, view, depth, visited);
-			}
+				if (OneOf(ProgramName(words[j].text), {"-exec", "-execdir", "-ok", "-okdir", "--exec", "-x", "--exec-batch", ":::"}))
+					CollectFrom(segment_index, j + 1, view, depth, visited, position);
 		}
-		if (!Wrapper(name)) return;
 		if (name == "env")
 		{
 			// env -S / --split-string runs its value as a command line.
 			for (std::size_t j = i + 1; j < words.size(); ++j)
+				if (const std::optional<OptionValue> line = ValueOf(words, j, 'S', "i0v", {"--split-string"})) AddNested(view, words[line->word].text.substr(line->offset), depth);
+		}
+		for (const Runner& runner : kRunners)
+		{
+			if (runner.name != name) continue;
+			std::size_t first = i + 1;
+			if (!runner.verb.empty())
 			{
-				const std::string_view word = words[j].text;
-				if (word == "-S" || word == "--split-string") { if (j + 1 < words.size()) AddNested(view, words[j + 1].text, depth); }
-				else if (word.starts_with("--split-string=")) AddNested(view, std::string(word.substr(15)), depth);
-				else if (word.starts_with("-S")) AddNested(view, std::string(word.substr(2)), depth);
+				const std::vector<CommandWord> verbs = CommandWords(words, first);
+				const auto verb = std::find_if(verbs.begin(), verbs.end(), [&](const CommandWord& word) { return LowerText(words[word.at].text) == runner.verb; });
+				if (verb == verbs.end()) continue;
+				first = verb->at + 1;
+			}
+			const std::vector<CommandWord> programs = CommandWords(words, first, runner.operands);
+			auto program = programs.begin();
+			for (std::size_t j = first; j < words.size(); ++j)
+			{
+				if (program != programs.end() && program->at == j) CollectFrom(segment_index, j, view, depth, visited, std::min(position, (program++)->certain ? Position::Certain : Position::Likely));
+				else if (runner.verb.empty() && !Assignment(words[j]) && words[j].text != "--") CollectFrom(segment_index, j, view, depth, visited, Position::Possible);
 			}
 		}
-		for (std::size_t j = i + 1; j < words.size(); ++j) CollectFrom(segment_index, j, view, depth, visited);
 	}
 
-	inline void CollectInvocations(std::size_t segment_index, CommandView& view, int depth)
+	/// <summary>Whether an unquoted `{` starts the word and opens a block, rather than `{}` or a brace list.</summary>
+	inline bool OpensBlock(const Word& word)
 	{
-		std::vector<char> visited(view.segments[segment_index].size(), 0);
-		CollectFrom(segment_index, 0, view, depth, visited);
+		return !word.from_quotes && word.text.starts_with('{') && word.meta.front() == kGlobMark && !word.brace_list && !word.text.starts_with("{}");
 	}
+
+	/// <summary>Removes the unquoted braces that open a block at the start of a longer word: {git.</summary>
+	inline void DropBlockStart(Word& word)
+	{
+		std::size_t count = 0;
+		while (count + 1 < word.text.size() && word.text[count] == '{' && word.meta[count] == kGlobMark) ++count;
+		word.text.erase(0, count);
+		word.meta.erase(word.meta.begin(), word.meta.begin() + static_cast<std::ptrdiff_t>(count));
+	}
+
+	/// <summary>Removes the unquoted braces that close a block at the end of a longer word: push}.</summary>
+	inline void DropBlockEnd(Word& word)
+	{
+		while (!word.from_quotes && word.text.size() > 1 && word.text.back() == '}' && word.meta.back() == kGlobMark && word.text.find('{') == std::string::npos)
+		{
+			word.text.pop_back();
+			word.meta.pop_back();
+		}
+	}
+
+	/// <summary>Adds one simple command and every program it could run. `position` is that of its first word.</summary>
+	inline void AddSegment(CommandView& view, std::vector<Word> segment, int depth, Position position)
+	{
+		if (segment.size() > kMaxWordsPerSegment) { segment.resize(kMaxWordsPerSegment); view.unresolved = true; }
+		if (view.total_words + segment.size() > kMaxTotalWords) { view.unresolved = true; return; }
+		view.total_words += segment.size();
+		// A brace list turns one word into several, which word-by-word patterns cannot follow.
+		if (std::any_of(segment.begin(), segment.end(), [](const Word& word) { return word.brace_list; })) view.unresolved = true;
+		view.segments.push_back(std::move(segment));
+		const std::size_t index = view.segments.size() - 1;
+		const std::vector<Word>& words = view.segments[index];
+		std::vector<char> visited(words.size(), 0);
+		CollectFrom(index, 0, view, depth, visited, position);
+		// PowerShell runs the commands of a script block wherever it stands: ForEach-Object { git push }.
+		for (std::size_t k = 1; k < words.size(); ++k)
+		{
+			if (!OpensBlock(words[k])) continue;
+			if (words[k].text == "{") { CollectFrom(index, k + 1, view, depth, visited, Position::Likely); continue; }
+			std::vector<Word> block(words.begin() + static_cast<std::ptrdiff_t>(k), words.end());
+			DropBlockStart(block.front());
+			DropBlockEnd(block.front());
+			AddSegment(view, std::move(block), depth, Position::Likely);
+			break;
+		}
+	}
+
+	/// <summary>Whether a substitution only prints the lines of a here-document: cat <<'EOF'.</summary>
+	inline bool PrintsText(std::string_view body)
+	{
+		const std::size_t at = body.find("<<");
+		if (at == std::string_view::npos || body.substr(0, std::min(body.find_last_not_of(" \t", at == 0 ? 0 : at - 1) + 1, at)) != "cat") return false;
+		const HereDocument document = ReadHereDocument(body, at);
+		return document.end != std::string_view::npos && body.find_first_not_of(" \t\r\n", document.end) == std::string_view::npos &&
+		       (document.quoted || (body.find('`') == std::string_view::npos && body.find("$(") == std::string_view::npos));
+	}
+
+	/// <summary>How POSIX shells, cmd.exe and PowerShell read the message at command[begin, end): Certain when it is one text in
+	/// all of them, Likely when one may split it into arguments but none can start a command in it, No when one could. With
+	/// `message_only`, further arguments matter only when they are options.</summary>
+	inline Message ReadsAsText(std::string_view command, std::size_t begin, std::size_t end, bool message_only)
+	{
+		constexpr std::string_view separators = ";&|<>(){}\r\n";
+		std::string_view word = command.substr(begin, end - begin);
+		const bool plain = word.find_first_of(separators) == std::string_view::npos;
+		if (plain && word.find_first_of(" \t\v\f\xC2") == std::string_view::npos) return Message::Certain;
+		const Message otherwise = plain ? Message::Likely : Message::No;
+		// A PowerShell here-string (@' to '@, each on its own line) is one quoted word between two plain characters elsewhere.
+		if (word.size() > 5 && word.front() == '@' && word.back() == '@' && (word[2] == '\n' || word[2] == '\r') && word[word.size() - 3] == '\n') word = word.substr(1, word.size() - 2);
+		// The quotes before it must open and close in the same places everywhere: none escaped, none in a comment, and
+		// cmd.exe has only ".
+		const std::string_view before = command.substr(0, begin);
+		if (before.find('`') != std::string_view::npos || std::count(before.begin(), before.end(), '"') % 2 != 0) return otherwise;
+		char quoted = 0;
+		for (std::size_t i = 0; i < before.size(); ++i)
+		{
+			const char previous = i == 0 ? ' ' : before[i - 1];
+			if (before[i] == '#' && quoted == 0 && (Space(previous) || separators.find(previous) != std::string_view::npos)) return otherwise;
+			if (before[i] != '"' && before[i] != '\'') continue;
+			if (previous == '\\' || previous == '^') return otherwise;
+			if (quoted == 0) quoted = before[i];
+			else if (quoted == before[i]) quoted = 0;
+		}
+		const std::size_t open = word.find_first_of("\"'"); // After an option in the same word: --message="text".
+		if (open == std::string_view::npos || word.find_first_of(separators) < open || word.size() < open + 2 || word.back() != word[open]) return otherwise;
+		const std::string_view text = word.substr(open + 1, word.size() - open - 2);
+		// PowerShell takes typographic quotes as quotes too: U+2018 to U+201B as ', and U+201C to U+201F as ".
+		const auto typographic = [](std::string_view part, unsigned char first, unsigned char last)
+		{
+			for (std::size_t i = part.find("\xE2\x80"); i != std::string_view::npos && i + 2 < part.size(); i = part.find("\xE2\x80", i + 2))
+				if (static_cast<unsigned char>(part[i + 2]) >= first && static_cast<unsigned char>(part[i + 2]) <= last) return true;
+			return false;
+		};
+		if (typographic(before, 0x98, 0x9F) || (word[open] == '"' ? typographic(text, 0x9C, 0x9F) : typographic(text, 0x98, 0x9B))) return otherwise;
+		if (word[open] == '\'')
+		{
+			// cmd.exe reads ' as text, so it splits the first line at its blanks. It stops at the end of that line.
+			if (text.find_first_of("'&|<>") != std::string_view::npos) return otherwise;
+			const std::string_view line = text.substr(0, text.find_first_of("\r\n"));
+			for (std::size_t blank = line.find_first_of(" \t"); blank != std::string_view::npos; blank = line.find_first_of(" \t", blank + 1))
+				if (!message_only || line.substr(blank + 1).starts_with('-')) return Message::Likely;
+			return Message::Certain;
+		}
+		if (text.starts_with("$(") && text.ends_with(')') && PrintsText(text.substr(2, text.size() - 3))) return Message::Certain;
+		return text.find('"') == std::string_view::npos && text.find("\\$") == std::string_view::npos ? Message::Certain : otherwise;
+	}
+
+	/// <summary>Where a message sits in a command, and whether every shell reads it as one text.</summary>
+	struct TextRange
+	{
+		std::size_t begin = 0;
+		std::size_t end = 0;
+		bool certain = false;
+	};
 
 	/// <summary>The command with quote characters and the cmd.exe escape removed and backslashes read as path
 	/// separators. Lexing it as well exposes operators that only POSIX quoting hides (cmd.exe treats ' as text
-	/// and has no backslash escape) and Windows paths, so deny and ask rules over-approximate across shells.</summary>
-	inline std::string QuoteBlind(std::string_view command)
+	/// and has no backslash escape) and Windows paths, so deny and ask rules over-approximate across shells. A placeholder
+	/// stands for a message that is one text in every shell, and other `messages` keep their words. `origin` receives, per
+	/// character, 0 for plain text, 1 for quoted text and 2 for a message.</summary>
+	inline std::string QuoteBlind(std::string_view command, const std::vector<TextRange>& messages, std::vector<char>& origin)
 	{
 		std::string blind;
-		for (char ch : command)
+		char open = 0;
+		bool escaped = false;
+		auto message = messages.begin();
+		for (std::size_t i = 0; i < command.size(); ++i)
 		{
-			if (ch == '\\') blind.push_back('/');
-			else if (ch == '\v' || ch == '\f') blind.push_back(' '); // PowerShell separates words with these.
-			else if (ch != '\'' && ch != '"' && ch != '^') blind.push_back(ch);
+			if (message != messages.end() && i >= message->end) ++message;
+			const bool inside = message != messages.end() && i >= message->begin;
+			if (inside && message->certain)
+			{
+				i = message->end - 1;
+				blind.push_back('_');
+				origin.push_back(1);
+				continue;
+			}
+			char ch = command[i];
+			const bool quote = (ch == '\'' || ch == '"') && !escaped;
+			if (quote && open == 0) open = ch;
+			else if (quote && open == ch) open = 0;
+			escaped = ch == '\\' && !escaped && open != '\'';
+			if (ch == '\'' || ch == '"' || ch == '^') continue;
+			if (ch == '\\') ch = '/';
+			else if (ch == '\v' || ch == '\f') ch = ' '; // PowerShell separates words with these.
+			else if (command.substr(i, 2) == "\xC2\xA0") { ch = ' '; ++i; } // So does a no-break space.
+			else if (inside && std::string_view(";(){}`\r\n").find(ch) != std::string_view::npos) ch = ' ';
+			blind.push_back(ch);
+			origin.push_back(inside ? 2 : open != 0 ? 1 : 0);
 		}
-		// A no-break space (UTF-8 C2 A0) also separates PowerShell words.
-		for (std::size_t at = blind.find("\xC2\xA0"); at != std::string::npos; at = blind.find("\xC2\xA0", at)) blind.replace(at, 2, " ");
 		return blind;
 	}
 
-	inline void AddSegments(Lexed& lexed, CommandView& view, int depth)
+	/// <summary>Adds every simple command and nested body that was read. `messages` receives the message and search words in
+	/// which no shell can start a command.</summary>
+	inline void AddSegments(Lexed& lexed, CommandView& view, int depth, std::string_view command, std::vector<TextRange>& messages)
 	{
+		std::vector<std::size_t> added; // Where each simple command went; past the end when the limits left it out.
 		for (std::vector<Word>& segment : lexed.segments)
 		{
-			if (segment.size() > kMaxWordsPerSegment) { segment.resize(kMaxWordsPerSegment); view.unresolved = true; }
-			if (view.total_words + segment.size() > kMaxTotalWords) { view.unresolved = true; break; }
-			view.total_words += segment.size();
-			// A brace list turns one word into several, which word-by-word patterns cannot follow.
-			if (std::any_of(segment.begin(), segment.end(), [](const Word& word) { return word.brace_list; })) view.unresolved = true;
-			view.segments.push_back(std::move(segment));
-			CollectInvocations(view.segments.size() - 1, view, depth);
+			// PowerShell writes a block without spaces too: try {git push}.
+			if (OpensBlock(segment.front())) DropBlockStart(segment.front());
+			for (Word& word : segment) DropBlockEnd(word);
+			const std::size_t index = view.segments.size();
+			AddSegment(view, std::move(segment), depth, Position::Certain);
+			added.push_back(view.segments.size() > index ? index : std::string_view::npos);
+			if (added.back() == std::string_view::npos) continue;
+			for (const Word& word : view.segments[index])
+				if (word.message != Message::No)
+					if (const Message text = ReadsAsText(command, word.begin, word.end, word.message_only); text != Message::No) messages.push_back({word.begin, word.end, text == Message::Certain && word.message == Message::Certain});
 		}
-		for (std::string& body : lexed.nested) AddNested(view, std::move(body), depth);
+		for (Substitution& nested : lexed.nested)
+		{
+			// The message of git commit -m "$(cat <<'EOF' ...)" is text, not commands, and known in full.
+			std::vector<Word>* words = nested.segment < added.size() && added[nested.segment] != std::string_view::npos ? &view.segments[added[nested.segment]] : nullptr;
+			if (words == nullptr || nested.word >= words->size() || (*words)[nested.word].message == Message::No || !PrintsText(nested.body)) AddNested(view, std::move(nested.body), depth);
+			else if ((*words)[nested.word].text == "$") (*words)[nested.word].dynamic = false;
+		}
 	}
 
 	inline void Collect(std::string_view command, CommandView& view, int depth)
@@ -877,12 +1355,21 @@ namespace detail
 		if (command.size() > kMaxCommandBytes) { view.unresolved = true; command = command.substr(0, kMaxCommandBytes); }
 		Lexed lexed = Lex(command);
 		if (!lexed.ok) view.unresolved = true;
-		AddSegments(lexed, view, depth);
-		if (const std::string blind = QuoteBlind(command); blind != command)
+		std::vector<TextRange> messages, unused;
+		AddSegments(lexed, view, depth, command, messages);
+		std::vector<char> origin;
+		if (const std::string blind = QuoteBlind(command, messages, origin); blind != command)
 		{
 			Lexed extra = Lex(blind);
 			if (!extra.ok) view.unresolved = true;
-			AddSegments(extra, view, depth);
+			for (std::vector<Word>& segment : extra.segments)
+				for (Word& word : segment)
+				{
+					const char from = word.end > 0 ? origin[word.end - 1] : '\0';
+					word.from_quotes = from != 0;
+					if (from == 2) word.message = Message::Likely;
+				}
+			AddSegments(extra, view, depth, blind, unused);
 		}
 		std::vector<std::string> nested = std::move(view.nested);
 		view.nested.clear();
@@ -1023,21 +1510,43 @@ namespace detail
 		kDefiniteMatch = 2,
 	};
 
-	/// <summary>Compares one rule pattern word with one command word.</summary>
-	inline Certainty WordMatches(const Word& part, const Word& word, bool program_position, bool deny_side)
+	/// <summary>Whether a pattern word describes files: it holds a separator or names an extension, as in *.ssh/* or *.env.</summary>
+	inline bool FilePattern(std::string_view part) { return part.find_first_of("/\\") != std::string_view::npos || part.starts_with("*."); }
+
+	/// <summary>Whether a pattern word covers everything in a folder it names, as in *.ssh/*.</summary>
+	inline bool FolderPattern(std::string_view part)
+	{
+		return part.size() > 2 && part.ends_with("/*") && std::string_view("*?]/").find(part[part.size() - 3]) == std::string_view::npos;
+	}
+
+	/// <summary>Compares one rule pattern word with one command word. `any_program` is a pattern that starts with `**`.</summary>
+	inline Certainty WordMatches(const Word& part, const Word& word, bool program_position, bool deny_side, bool any_program = false)
 	{
 		if (!deny_side) return GlobMatch(part.text, word.text) ? kDefiniteMatch : kNoMatch;
+		// A file pattern for any program is about the files a command names, not about the text of a message or a search. Text
+		// that is only known at run time could come from such a file, and text that may not be text waits for the user.
+		const bool file = any_program && FilePattern(part.text);
+		if (file && word.message == Message::Certain && !word.dynamic) return kNoMatch;
+		const Certainty match = word.message == Message::Likely && (file || word.from_quotes) ? kPossibleMatch : kDefiniteMatch;
 		// Program words that expand are already unresolved; compare them as written.
 		if (program_position && part.text.find_first_of("/\\") == std::string::npos)
-			return GlobMatch(ProgramName(part.text), ProgramName(word.text), true) ? kDefiniteMatch : kNoMatch;
+			return GlobMatch(ProgramName(part.text), ProgramName(word.text), true) ? match : kNoMatch;
 		if (word.literal && !word.dynamic)
 		{
 			std::string normalized = word.text;
 			std::replace(normalized.begin(), normalized.end(), '\\', '/');
-			return GlobMatch(part.text, normalized, true) ? kDefiniteMatch : kNoMatch;
+			if (GlobMatch(part.text, normalized, true)) return match;
+			// The folder itself (cp -r ~/.ssh .) might be read with everything in it, or only listed.
+			return FolderPattern(part.text) && GlobMatch(part.text, normalized + "/", true) ? kPossibleMatch : kNoMatch;
 		}
 		if (word.text.size() > kMaxGlobWordBytes || part.text.size() > kMaxGlobWordBytes) return kPossibleMatch; // Too large to compare.
-		return GlobsIntersect(PatternTokens(part.text), ExpansionTokens(word)) ? kPossibleMatch : kNoMatch;
+		const std::vector<GlobToken> pattern = PatternTokens(part.text);
+		std::vector<GlobToken> expansion = ExpansionTokens(word);
+		if (GlobsIntersect(pattern, expansion)) return kPossibleMatch;
+		if (!FolderPattern(part.text)) return kNoMatch;
+		expansion.emplace_back();
+		AddChar(expansion.back().set, '/', false);
+		return GlobsIntersect(pattern, expansion) ? kPossibleMatch : kNoMatch;
 	}
 
 	inline bool IsSpan(const Word& part) { return part.text == "**" && !part.quoted; }
@@ -1066,7 +1575,7 @@ namespace detail
 					if (!current[w]) continue;
 					const char matched = argument_table != nullptr && w > 0
 					    ? (*argument_table)[p * words.size() + start + w]
-					    : static_cast<char>(WordMatches(pattern[p], words[start + w], w == 0, deny_side));
+					    : static_cast<char>(WordMatches(pattern[p], words[start + w], w == 0, deny_side, IsSpan(pattern.front())));
 					if (matched) next[w + 1] = std::max(next[w + 1], std::min(current[w], matched));
 				}
 			}
@@ -1102,7 +1611,7 @@ namespace detail
 				table.assign(pattern.size() * words.size(), 0);
 				for (std::size_t p = 0; p < pattern.size(); ++p)
 					if (!IsSpan(pattern[p]))
-						for (std::size_t w = 0; w < words.size(); ++w) table[p * words.size() + w] = static_cast<char>(WordMatches(pattern[p], words[w], false, true));
+						for (std::size_t w = 0; w < words.size(); ++w) table[p * words.size() + w] = static_cast<char>(WordMatches(pattern[p], words[w], false, true, IsSpan(pattern.front())));
 			}
 			best = std::max(best, MatchFrom(pattern, words, invocation.start, true, &table));
 			if (best == kDefiniteMatch) break;
@@ -1119,88 +1628,81 @@ namespace detail
 	/// and so does a subcommand UAM does not recognise.</summary>
 	inline Certainty RemoteCommitAt(const std::vector<Word>& words, std::size_t start)
 	{
-		std::string name = ProgramName(words[start].text);
+		const std::string name = ProgramName(words[start].text);
+		const VcsCommand vcs = ReadVcsCommand(words, start);
+		const std::vector<std::size_t>& operands = vcs.operands;
 		const auto expanded = [](const Word& word) { return word.dynamic || !word.literal; };
-		const auto any_word = [&](std::string_view text) { return std::any_of(words.begin() + static_cast<std::ptrdiff_t>(start + 1), words.end(), [&](const Word& word) { return LowerText(word.text) == text; }); };
+		const auto any_word = [&](std::string_view text) { return std::any_of(words.begin() + static_cast<std::ptrdiff_t>(start + 1), words.end(), [&](const Word& word) { const std::string lower = LowerText(word.text); return lower == text || (lower.starts_with(text) && lower[text.size()] == '='); }); };
 		const auto remote_target = [](const Word& word) { return word.text.find("://") != std::string::npos || word.text.starts_with("^/"); };
-		// Arguments appended by xargs or parallel are invisible here.
-		const bool fed = std::any_of(words.begin(), words.begin() + static_cast<std::ptrdiff_t>(start), [](const Word& word) { const std::string wrapper = ProgramName(word.text); return wrapper == "xargs" || wrapper == "parallel"; });
-
-		if (name == "hub")
+		if (vcs.program != VcsProgram::None)
 		{
-			// hub is git with GitHub commands: `hub pr merge` merges, everything else behaves like git.
-			const std::vector<std::size_t> operands = GitOperands(words, start + 1);
-			if (operands.size() > 1 && LowerText(words[operands[0]].text) == "pr" && any_word("merge")) return kDefiniteMatch;
-			name = "git";
+			// Arguments appended by xargs or parallel are invisible here.
+			if (vcs.subcommand.empty())
+				return std::any_of(words.begin(), words.begin() + static_cast<std::ptrdiff_t>(start), [](const Word& word) { return OneOf(ProgramName(word.text), {"xargs", "parallel"}); }) ? kPossibleMatch : kNoMatch;
+			if (vcs.expanded) return kPossibleMatch;
 		}
-		std::string git_command;
-		std::size_t git_next = 0; // Index into operands of the word after the subcommand.
-		std::vector<std::size_t> operands;
-		if (name == "git")
+		// hub merges with `hub pr merge`; everything else it does is git's.
+		if (name == "hub" && vcs.subcommand == "pr" && any_word("merge")) return kDefiniteMatch;
+		if (vcs.program == VcsProgram::Git)
 		{
-			operands = GitOperands(words, start + 1);
-			if (operands.empty()) return fed ? kPossibleMatch : kNoMatch;
-			const Word& sub = words[operands[0]];
-			if (expanded(sub)) return kPossibleMatch;
-			git_command = LowerText(sub.text);
-			git_next = 1;
+			// The subcommand's own command word can follow its options: `git subtree --prefix lib push`.
+			const auto next = [&](std::initializer_list<std::string_view> verbs) -> Certainty
+			{
+				Certainty result = kNoMatch;
+				for (const CommandWord& word : CommandWords(words, vcs.at + 1))
+				{
+					if (OneOf(LowerText(words[word.at].text), verbs)) return kDefiniteMatch;
+					if (expanded(words[word.at])) result = kPossibleMatch;
+				}
+				return result;
+			};
+			const std::string_view command = vcs.subcommand;
+			if (OneOf(command, {"push", "send-pack", "http-push"})) return kDefiniteMatch;
+			if (command == "svn") return next({"dcommit", "commit-diff", "set-tree", "branch", "tag"});
+			if (command == "p4") return next({"submit"});
+			if (OneOf(command, {"subtree", "lfs"})) return next({"push"});
+			if (command == "annex") return next({"sync", "copy", "move", "export"}) == kNoMatch ? kNoMatch : kPossibleMatch;
+			return LocalGitSubcommand(command) ? kNoMatch : kPossibleMatch;
 		}
-		else if (name.starts_with("git-") && name.size() > 4)
+		if (vcs.program == VcsProgram::GitHub)
 		{
-			// Git's own programs: git-push, git-send-pack, git-svn, git-subtree, git-lfs and the rest.
-			operands = GitOperands(words, start + 1);
-			git_command = name.substr(4);
-			git_next = 0;
-		}
-		if (!git_command.empty())
-		{
-			const std::string next = operands.size() > git_next ? LowerText(words[operands[git_next]].text) : std::string{};
-			if (OneOf(git_command, {"push", "send-pack", "http-push"})) return kDefiniteMatch;
-			if (git_command == "svn") return OneOf(next, {"dcommit", "commit-diff", "set-tree", "branch", "tag"}) ? kDefiniteMatch : kNoMatch;
-			if (git_command == "p4") return next == "submit" ? kDefiniteMatch : kNoMatch;
-			if (OneOf(git_command, {"subtree", "lfs"})) return next == "push" ? kDefiniteMatch : kNoMatch;
-			if (git_command == "annex") return OneOf(next, {"sync", "copy", "move", "export"}) ? kPossibleMatch : kNoMatch;
-			return LocalGitSubcommand(git_command) ? kNoMatch : kPossibleMatch;
-		}
-		if (name == "gh")
-		{
-			operands = Operands(words, start + 1, {"-R", "--repo", "--hostname", "-X", "--method", "-f", "-F", "--field", "--raw-field",
-			    "--input", "-H", "--header", "-q", "--jq", "-t", "--template", "--cache", "-p", "--preview"});
-			if (operands.empty()) return fed ? kPossibleMatch : kNoMatch;
-			if (std::any_of(operands.begin(), operands.begin() + std::min<std::ptrdiff_t>(2, static_cast<std::ptrdiff_t>(operands.size())), [&](std::size_t at) { return expanded(words[at]); })) return kPossibleMatch;
+			if (!operands.empty() && expanded(words[operands.front()])) return kPossibleMatch;
 			// gh skips a flag it does not know together with its value while finding the command, so a value can
 			// sit before the command words: look for them in order anywhere among the operands.
+			std::vector<std::size_t> named{vcs.at};
+			named.insert(named.end(), operands.begin(), operands.end());
 			const auto then = [&](std::string_view first, std::initializer_list<std::string_view> second)
 			{
-				for (std::size_t a = 0; a < operands.size(); ++a)
-					if (LowerText(words[operands[a]].text) == first)
-						for (std::size_t b = a + 1; b < operands.size(); ++b)
-							if (OneOf(LowerText(words[operands[b]].text), second)) return true;
+				for (std::size_t a = 0; a < named.size(); ++a)
+					if (LowerText(words[named[a]].text) == first)
+						for (std::size_t b = a + 1; b < named.size(); ++b)
+							if (OneOf(LowerText(words[named[b]].text), second)) return true;
 				return false;
 			};
-			if (then("pr", {"merge"}) || then("release", {"create", "delete"}) || then("repo", {"sync"})) return kDefiniteMatch;
-			if (then("pr", {"close"}) && any_word("--delete-branch")) return kDefiniteMatch;
-			if (then("repo", {"create"}) && any_word("--push")) return kDefiniteMatch;
-			const std::string group = LowerText(words[operands[0]].text);
+			if (then("pr", {"merge"}) || then("release", {"create", "new", "delete"}) || then("repo", {"sync"})) return kDefiniteMatch;
+			// -d is --delete-branch; it can also end up in one word with the comment (-dc text).
+			if (then("pr", {"close"}) && (any_word("--delete-branch") || std::any_of(words.begin() + static_cast<std::ptrdiff_t>(start + 1), words.end(), [](const Word& word) { return word.text.starts_with("-d"); }))) return kDefiniteMatch;
+			if (then("repo", {"create", "new"}) && any_word("--push")) return kDefiniteMatch;
 			// A command gh does not ship may be an alias or an extension.
-			if (!OneOf(group, {"alias", "api", "attestation", "auth", "browse", "cache", "co", "codespace", "completion", "config", "gist", "gpg-key", "help",
+			if (!OneOf(vcs.subcommand, {"alias", "api", "attestation", "auth", "browse", "cache", "co", "codespace", "completion", "config", "gist", "gpg-key", "help",
 			        "issue", "label", "org", "pr", "project", "release", "repo", "ruleset", "run", "search", "secret", "ssh-key", "status", "variable",
 			        "workflow", "version"}))
 				return kPossibleMatch;
-			if (group != "api") return kNoMatch;
+			if (vcs.subcommand != "api") return kNoMatch;
 			// gh api is a GET unless a method says otherwise, or fields or an input body make it a POST.
 			Certainty result = kNoMatch;
 			bool explicit_get = false, body = false, mutating_method = false;
 			for (std::size_t i = start + 1; i < words.size(); ++i)
 			{
-				const std::string text = words[i].text;
-				std::string method;
-				if ((text == "-X" || text == "--method") && i + 1 < words.size()) { if (expanded(words[i + 1])) result = kPossibleMatch; method = words[i + 1].text; }
-				else if (text.starts_with("--method=")) method = text.substr(9);
-				else if (text.starts_with("-X") && text.size() > 2) method = text.substr(2);
-				if (!method.empty()) { if (LowerText(method) == "get") explicit_get = true; else mutating_method = true; }
-				if (OneOf(text, {"-f", "-F", "--field", "--raw-field", "--input"}) || text.starts_with("--field=") || text.starts_with("--raw-field=") ||
-				    text.starts_with("--input=") || (text.starts_with("-f") && text.size() > 2) || (text.starts_with("-F") && text.size() > 2)) body = true;
+				if (const std::optional<OptionValue> method = ValueOf(words, i, 'X', "i", {"--method"}))
+				{
+					if (expanded(words[method->word])) result = kPossibleMatch;
+					std::string value = LowerText(words[method->word].text.substr(method->offset));
+					if (value.starts_with('=')) value.erase(0, 1);
+					if (value == "get") explicit_get = true;
+					else mutating_method = true;
+				}
+				body = body || ValueOf(words, i, 'f', "i", {"--field", "--raw-field", "--input"}) || ValueOf(words, i, 'F', "i", {});
 			}
 			if (mutating_method || (body && !explicit_get)) return kDefiniteMatch;
 			return result;
@@ -1208,16 +1710,9 @@ namespace detail
 		if (name == "svnmucc") return Operands(words, start + 1, {"-m", "--message", "-F", "--file", "-U", "--root-url", "-r", "--revision", "-u", "--username", "-p", "--password", "--config-dir", "--config-option", "-X", "--extra-args"}).empty() ? kNoMatch : kDefiniteMatch;
 		if (name == "svnrdump") return any_word("load") ? kDefiniteMatch : kNoMatch;
 		if (name == "svnsync") return any_word("init") || any_word("initialize") || any_word("sync") || any_word("synchronize") || any_word("copy-revprops") ? kDefiniteMatch : kNoMatch;
-		if (name == "svn")
+		if (vcs.program == VcsProgram::Svn)
 		{
-			operands = Operands(words, start + 1, {"-m", "--message", "-F", "--file", "--username", "--password", "--config-dir",
-			    "--config-option", "-r", "--revision", "--depth", "--set-depth", "--targets", "--encoding", "--with-revprop", "--changelist", "--cl", "--accept",
-			    "--native-eol", "-c", "--change", "--editor-cmd", "--diff-cmd", "--diff3-cmd", "-l", "--limit", "-x", "--extensions",
-			    "--trust-server-cert-failures", "--show-item", "--search", "--search-and", "--strip", "--old", "--new", "--password-from-stdin"});
-			if (operands.empty()) return fed ? kPossibleMatch : kNoMatch;
-			const Word& sub = words[operands[0]];
-			if (expanded(sub)) return kPossibleMatch;
-			const std::string command = LowerText(sub.text);
+			const std::string_view command = vcs.subcommand;
 			if (OneOf(command, {"commit", "ci", "import"})) return kDefiniteMatch;
 			const auto targets = [&](std::size_t from) -> Certainty
 			{
@@ -1231,11 +1726,11 @@ namespace detail
 				return result;
 			};
 			// Copy and move commit only when the destination (the last operand) is in the repository.
-			if (OneOf(command, {"copy", "cp", "move", "mv", "rename", "ren"})) return operands.size() > 1 ? targets(operands.size() - 1) : kNoMatch;
+			if (OneOf(command, {"copy", "cp", "move", "mv", "rename", "ren"})) return operands.empty() ? kNoMatch : targets(operands.size() - 1);
 			if (OneOf(command, {"mkdir", "delete", "del", "remove", "rm", "lock", "unlock"}))
-				return OneOf(command, {"lock", "unlock"}) ? kNoMatch : targets(1);
+				return OneOf(command, {"lock", "unlock"}) ? kNoMatch : targets(0);
 			if (OneOf(command, {"propset", "pset", "ps", "propdel", "pdel", "pd", "propedit", "pedit", "pe"}))
-				return any_word("--revprop") ? kDefiniteMatch : targets(1);
+				return any_word("--revprop") ? kDefiniteMatch : targets(0);
 			// A subcommand svn does not ship (or an option value UAM cannot place) cannot be ruled out.
 			return OneOf(command, {"add", "auth", "blame", "praise", "annotate", "ann", "cat", "changelist", "cl", "checkout", "co", "cleanup", "diff", "di",
 			           "export", "help", "h", "?", "info", "list", "ls", "log", "merge", "mergeinfo", "patch", "propget", "pget", "pg", "proplist", "plist", "pl",
@@ -1404,17 +1899,34 @@ inline std::vector<Rule> DefaultRules()
 	    rule("default-env-local", Action::Ask, Tool::Command, "** *.env.local"),
 	    rule("default-env-production", Action::Ask, Tool::Command, "** *.env.production"),
 	    rule("default-env-development", Action::Ask, Tool::Command, "** *.env.development"),
-	    rule("default-force-push", Action::Deny, Tool::Command, "git ** push ** --force*"),
-	    rule("default-force-push-short", Action::Deny, Tool::Command, "git ** push ** -f"),
-	    rule("default-force-push-combined", Action::Deny, Tool::Command, "git ** push ** -[!-]*f*"),
-	    rule("default-force-push-refspec", Action::Deny, Tool::Command, "git ** push ** +*"),
+	    rule("default-force-push", Action::Deny, Tool::Command, "git push ** --force*"),
+	    rule("default-force-push-short", Action::Deny, Tool::Command, "git push ** -f*"),
+	    rule("default-force-push-combined", Action::Deny, Tool::Command, "git push ** -[!-]*f*"),
+	    rule("default-force-push-refspec", Action::Deny, Tool::Command, "git push ** +*"),
 	    rule("default-ssh-keys", Action::Deny, Tool::Command, "** *.ssh/*"),
 	    rule("default-aws-credentials", Action::Deny, Tool::Command, "** *.aws/credentials*"),
 	    rule("default-keychain-passwords", Action::Deny, Tool::Command, "security find-*-password"),
 	    rule("default-keychain-dump", Action::Deny, Tool::Command, "security dump-keychain"),
-	    rule("default-git-credentials", Action::Deny, Tool::Command, "git ** credential*"),
-	    rule("default-gh-token", Action::Deny, Tool::Command, "gh ** auth ** token"),
+	    rule("default-git-credentials", Action::Deny, Tool::Command, "git credential*"),
+	    rule("default-gh-token", Action::Deny, Tool::Command, "gh auth ** token"),
 	};
+}
+
+/// <summary>Gives default rules saved with an earlier pattern the current one. The user's action, scope and switch stay,
+/// and a default whose pattern the user changed is left alone.</summary>
+inline void UpdateDefaultPatterns(std::vector<Rule>& rules)
+{
+	constexpr std::string_view earlier[][2] = {
+	    {"default-force-push", "git ** push ** --force*"}, {"default-force-push-short", "git ** push ** -f"}, {"default-force-push-combined", "git ** push ** -[!-]*f*"},
+	    {"default-force-push-refspec", "git ** push ** +*"}, {"default-git-credentials", "git ** credential*"}, {"default-gh-token", "gh ** auth ** token"}};
+	const std::vector<Rule> defaults = DefaultRules();
+	for (Rule& rule : rules)
+		for (const auto& [id, pattern] : earlier)
+			if (rule.id == id && rule.tool == Tool::Command && rule.pattern == pattern)
+			{
+				rule.pattern = std::find_if(defaults.begin(), defaults.end(), [&](const Rule& current) { return current.id == rule.id; })->pattern;
+				break;
+			}
 }
 
 /// <summary>How surely the rule matches the request (ignoring whether an allow would be permitted). Allow and
@@ -1488,7 +2000,7 @@ inline Decision Evaluate(const std::vector<Rule>& rules, const Context& context)
 	{
 		decision.outcome = Outcome::AskUser;
 		decision.rule_id = possible->id;
-		decision.reason = "Once the shell expands it, this command might match a rule, so it waits for you.";
+		decision.reason = "This command might match a rule once it runs, so it waits for you.";
 		return decision;
 	}
 	if (command && !context.command.empty() && view.unresolved && command_guard)

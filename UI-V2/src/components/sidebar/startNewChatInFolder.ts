@@ -1,4 +1,3 @@
-import { isCompanionContext } from '../../ipc/cefBridge'
 import { useAppStore } from '../../store/useAppStore'
 import { focusActiveInput } from '../../utils/activeInputFocus'
 import { reportAppFailure } from '../../utils/appFailure'
@@ -46,8 +45,8 @@ export async function startNewChatInFolder(folderId: string): Promise<boolean> {
   const state = useAppStore.getState()
   const openDialog = () => { useAppStore.getState().setNewChatModalOpen(true, folderId); return false }
   const folder = state.folders.find((candidate) => candidate.id === folderId)
-  // The companion keeps its own New chat flow; remote and directory-less workspaces need the dialog's choices.
-  if (!folder || (folder.executionHostId || 'local') !== 'local' || !folder.directory.trim() || isCompanionContext()) return openDialog()
+  // Remote and directory-less workspaces need the dialog's choices.
+  if (!folder || (folder.executionHostId || 'local') !== 'local' || !folder.directory.trim()) return openDialog()
   const defaults = defaultsForExecutionHost(state, 'local')
   const providers = state.providers.filter((provider) => !providerDisabledOn(state.providerAvailability, provider.id, 'local'))
   const providerId = newChatInitialProviderId(providers, defaults.defaultNewChatProviderId)

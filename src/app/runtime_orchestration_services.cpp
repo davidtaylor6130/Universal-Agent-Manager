@@ -1,3 +1,4 @@
+#include "common/chat/acp_prompt_recovery.h"
 #include "common/chat/managed_parent_input_history.h"
 #include "common/platform/background_thread_priority.h"
 #include "runtime_orchestration_services.h"
@@ -61,6 +62,7 @@
 #include "common/runtime/terminal_polling.h"
 #include "common/utils/diagnostic_log.h"
 #include "common/utils/io_utils.h"
+#include "common/utils/log_redaction.h"
 #include "common/utils/nlohmann_json_utils.h"
 #include "common/utils/string_utils.h"
 #include "common/utils/time_utils.h"
@@ -520,7 +522,8 @@ namespace
 	    const std::unordered_set<std::string>* live_chat_ids = nullptr, chat_identity::NativeWorkspaceCache* shared_workspaces = nullptr)
 	{
 		const fs::path& data_root = app.data_root;
-		const std::vector<ChatSession> loaded = sidebar == nullptr ? ChatRepository::LoadLocalChatSummaries(data_root) : std::vector<ChatSession>{};
+		std::vector<ChatSession> loaded = sidebar == nullptr ? ChatRepository::LoadLocalChatSummaries(data_root) : std::vector<ChatSession>{};
+		uam::HidePendingDeletionChats(data_root, loaded);
 		const std::vector<ChatSession>& local_chats = sidebar != nullptr ? *sidebar : loaded;
 		NativeImportIndex import_index;
 		// Many chats share a workspace; resolve each distinct path once per index build.
@@ -558,7 +561,19 @@ namespace
 			}
 		}
 
-		for (const ChatSession& chat : app.excluded_provider_chats)
+		// Chats of an unfinished deletion are hidden but still own their sessions, so no import can bring them back.
+		// Neither can sessions UAM never imported bring back a workspace whose provider history is still being removed.
+		const std::vector<ChatSession> pending_deletion = uam::ReadPendingDeletionChats(data_root);
+		for (const ChatFolder& folder : uam::ReadPendingDeletionFolders(data_root))
+		{
+			ChatSession workspace;
+			workspace.provider_id = kDefaultNativeHistoryProviderId;
+			workspace.execution_host_id = folder.execution_host_id;
+			workspace.workspace_directory = folder.directory;
+			import_index.pending_native_workspace_keys.insert(chat_identity::NativeIdentityKeyForHistoryImport(workspace, workspaces));
+		}
+		for (const std::vector<ChatSession>* hidden : {&app.excluded_provider_chats, &pending_deletion})
+		for (const ChatSession& chat : *hidden)
 		{
 			import_index.existing_ids.insert(chat.id);
 			if (uam::strings::IsBlank(chat.native_session_id)) continue;
@@ -1905,6 +1920,8 @@ namespace
 	bool NativeChatShouldBeImported(const fs::path& chats_dir, const ChatSession& native_chat, const std::string& target_id, bool delete_native_after_import)
 	{
 		if (native_chat.messages_loaded && !uam::HasImportedConversationContent(native_chat.messages)) return false;
+		// The saved chat was reset or is read-only, so it no longer continues this session: never copy it under a new ID.
+		if (native_chat.native_session_reset_pending || native_chat.imported_read_only) return false;
 		if (IsUamMemoryWorkerNativeChat(native_chat))
 		{
 			DeleteNativeImportSourceIfRequested(chats_dir, native_chat, delete_native_after_import);
@@ -2257,109 +2274,68 @@ namespace
 		return local_count > 0 && (local_count > native_count || (local_count == native_count && (recency.order == uam::time::HistoryTimestampOrder::After || (local_chat.messages_loaded && recency.order == uam::time::HistoryTimestampOrder::Unknown))));
 	}
 
+	/// The saved chat is the record; provider history supplies only its transcript, its times and its native identity.
+	/// Every other field, including one added later, therefore stays exactly as UAM saved it.
 	void OverlayLocalChatState(const ChatSession& local, ChatSession& native)
 	{
 		// A passive legacy/custom export cannot erase a same-owner V2 refusal.
-		// Check native identity before the general overlay changes provider/workspace.
 		// Presence includes malformed-present data; absence must retain a new V2 observation.
-		if (local.opencode_v2_session_id.has_value() &&
+		const bool keep_saved_v2 = local.opencode_v2_session_id.has_value() &&
 		    uam::provider_ids::IsCliProviderAliasOf(local.provider_id, uam::provider_ids::kOpenCodeCli) &&
 		    uam::provider_ids::IsCliProviderAliasOf(native.provider_id, uam::provider_ids::kOpenCodeCli) &&
 		    !local.native_session_id.empty() && local.native_session_id == native.native_session_id &&
 		    uam::strings::NonEmptyOrFallback(uam::strings::Trim(local.execution_host_id), "local") ==
 		        uam::strings::NonEmptyOrFallback(uam::strings::Trim(native.execution_host_id), "local") &&
 		    !chat_identity::NativeWorkspaceForHistoryImport(local).empty() &&
-		    chat_identity::NativeIdentityKeyForHistoryImport(local) == chat_identity::NativeIdentityKeyForHistoryImport(native))
-			native.opencode_v2_session_id = local.opencode_v2_session_id;
+		    chat_identity::NativeIdentityKeyForHistoryImport(local) == chat_identity::NativeIdentityKeyForHistoryImport(native);
 		const NativeSessionLinkService native_session_links;
 		const std::string local_session_id = native_session_links.RealNativeSessionId(local);
-		if (!local_session_id.empty() && !uam::strings::IsBlank(local.id) && local_session_id == native_session_links.RealNativeSessionId(native))
-		{
-			native.id = local.id;
-			if (!uam::strings::IsBlank(local.created_at))
-			{
-				native.created_at = local.created_at;
-			}
-		}
+		const bool same_session = !local_session_id.empty() && !uam::strings::IsBlank(local.id) &&
+		    local_session_id == native_session_links.RealNativeSessionId(native);
 
-		if (!uam::strings::IsBlank(local.provider_id))
-		{
-			native.provider_id = local.provider_id;
-		}
+		ChatSession merged = local;
+		merged.messages = std::move(native.messages);
+		merged.messages_loaded = native.messages_loaded;
+		merged.persisted_message_count = native.persisted_message_count;
+		merged.persisted_messages_digest = std::move(native.persisted_messages_digest);
+		merged.updated_at = std::move(native.updated_at);
+		merged.native_session_id = std::move(native.native_session_id);
+		merged.native_parent_session_id = std::move(native.native_parent_session_id);
+		merged.execution_host_id = std::move(native.execution_host_id);
+		merged.metadata_incarnation = std::move(native.metadata_incarnation);
+		if (!keep_saved_v2) merged.opencode_v2_session_id = std::move(native.opencode_v2_session_id);
+		if (!same_session) merged.id = std::move(native.id);
+		if (!same_session || uam::strings::IsBlank(local.created_at)) merged.created_at = std::move(native.created_at);
+		if (uam::strings::IsBlank(local.provider_id)) merged.provider_id = std::move(native.provider_id);
+		if (uam::strings::IsBlank(local.last_opened_at)) merged.last_opened_at = std::move(native.last_opened_at);
+		native = std::move(merged);
+	}
 
-		native.title = local.title;
-		native.folder_id = local.folder_id;
-		native.native_session_reset_pending = local.native_session_reset_pending;
-		native.provider_handoff_context = local.provider_handoff_context;
-		native.provider_handoff_session_id = local.provider_handoff_session_id;
-		native.remote_recovery_enabled = local.remote_recovery_enabled;
-		native.remote_recovery_state = local.remote_recovery_state;
-		native.pinned = local.pinned;
-		native.linked_files = local.linked_files;
-		native.temporary_parent_chat_id = local.temporary_parent_chat_id;
-		native.provider_handoff_context = local.provider_handoff_context;
-		native.provider_handoff_session_id = local.provider_handoff_session_id;
-		native.provider_handoff_cli_contexts = local.provider_handoff_cli_contexts;
-		native.side_cleanup_requested = local.side_cleanup_requested;
-		native.side_cleanup_retry_time_s = local.side_cleanup_retry_time_s;
-		native.parent_chat_id = local.parent_chat_id;
-		native.branch_root_chat_id = local.branch_root_chat_id;
-		native.subagent_parent_chat_id = local.subagent_parent_chat_id;
-		native.subagent_parent_created_at = local.subagent_parent_created_at;
-		native.branch_from_message_index = local.branch_from_message_index;
-		native.branch_message_edited = local.branch_message_edited;
-		native.goal_owner_chat_id = local.goal_owner_chat_id;
-		native.goal_iteration_goal_id = local.goal_iteration_goal_id;
-		native.goal_iteration_turn_kind = local.goal_iteration_turn_kind;
-		native.goal_iteration_repair_attempts = local.goal_iteration_repair_attempts;
-		native.workspace_directory = local.workspace_directory;
-		native.workspace_isolation_kind = local.workspace_isolation_kind;
-		native.workspace_source_directory = local.workspace_source_directory;
-		native.workspace_base_ref = local.workspace_base_ref;
-		native.workspace_branch_name = local.workspace_branch_name;
-		native.pending_git_branch_name = local.pending_git_branch_name;
-#if UAM_ENABLE_RUNTIME_CUSTOM_ACP
-		native.custom_acp_agent_id = local.custom_acp_agent_id;
-#endif
-		native.workspace_worktree_directory = local.workspace_worktree_directory;
-		native.svn_update_pending = local.svn_update_pending;
-		native.imported_read_only = local.imported_read_only;
-		native.approval_mode = local.approval_mode;
-		native.command_safety_tier = local.command_safety_tier;
-		native.model_id = local.model_id;
-		native.reviewer_model_id = local.reviewer_model_id;
-		native.reasoning_effort = local.reasoning_effort;
-		native.service_tier = local.service_tier;
-		native.service_tier_explicit = local.service_tier_explicit;
-		native.provider_handoff_context = local.provider_handoff_context;
-		native.provider_handoff_session_id = local.provider_handoff_session_id;
-		native.provider_handoff_cli_contexts = local.provider_handoff_cli_contexts;
-		native.small_model_mode = local.small_model_mode;
-		native.extra_flags = local.extra_flags;
-		native.memory_enabled = local.memory_enabled;
-		native.memory_level = local.memory_level;
-		native.memory_last_processed_message_count = local.memory_last_processed_message_count;
-		native.memory_last_processed_at = local.memory_last_processed_at;
-		native.managed_parent_result = local.managed_parent_result;
-		native.managed_parent_input_receipts = local.managed_parent_input_receipts;
-		native.managed_parent_input_receipts_present = local.managed_parent_input_receipts_present;
-		native.goals = local.goals;
-		native.active_goal_id = local.active_goal_id;
-		native.automation_token_id = local.automation_token_id;
-		native.automation_token_name = local.automation_token_name;
-		native.automation_pending_prompt = local.automation_pending_prompt;
-		native.automation_max_iterations = local.automation_max_iterations;
-		native.automation_git_permission = local.automation_git_permission;
-		native.interaction_at = local.interaction_at;
-		if (!uam::strings::IsBlank(local.last_opened_at))
+	/// Live state that is never written to disk, so a row rebuilt from its saved file has to take it from the row it replaces.
+	void CarryUnsavedChatState(const ChatSession& live, ChatSession& replacement)
+	{
+		replacement.managed_subagent_revision = live.managed_subagent_revision;
+		replacement.side_cleanup_retry_time_s = live.side_cleanup_retry_time_s;
+		replacement.side_cleanup_stop_finished = live.side_cleanup_stop_finished;
+		replacement.computer_use_globally_enabled = live.computer_use_globally_enabled;
+		replacement.launch_command_ceiling = live.launch_command_ceiling;
+		replacement.computer_use_enabled = live.computer_use_enabled;
+		replacement.computer_use_target_kind = live.computer_use_target_kind;
+		replacement.computer_use_target_id = live.computer_use_target_id;
+		replacement.computer_use_target_process_id = live.computer_use_target_process_id;
+		replacement.computer_use_target_title = live.computer_use_target_title;
+		replacement.computer_use_target_input_mode = live.computer_use_target_input_mode;
+	}
+
+	/// The saved settings of an unsent prompt belong to one exact message. Provider history can replace that message, and a
+	/// record that no longer matches any message would refuse Retry for the whole chat.
+	void DropReplacedUnsentPromptRecords(ChatSession& chat)
+	{
+		if (!chat.messages_loaded) return;
+		std::erase_if(chat.acp_unsent_prompt_recoveries, [&chat](const uam::AcpUnsentPromptRecovery& record)
 		{
-			native.last_opened_at = local.last_opened_at;
-			native.attention_revision = local.attention_revision;
-			native.attention_source = local.attention_source;
-			native.last_stop_reason = local.last_stop_reason;
-			native.goal_command_revision = local.goal_command_revision;
-			native.goal_pending_continuation_id = local.goal_pending_continuation_id;
-		}
+			return record.version == 1 && !uam::prompt_recovery::BindingMatches(chat, record) && !uam::prompt_recovery::BoundToEarlierProvider(chat, record);
+		});
 	}
 
 	bool RemoveNativeSessionFileIfPresent(const fs::path& chats_dir, const std::string& native_session_id, std::error_code* error_out)
@@ -2983,10 +2959,7 @@ namespace
 								(void)ReconcileDiscoveredLocalGeminiMedia(work->root, *baseline, *source, reads, stop,
 								    work->final ? std::optional<std::string_view>(work->conversation_updated_at) : std::nullopt);
 								OverlayLocalChatState(*baseline, *source);
-								// Summary overlays are durable UAM metadata, not native history.
-								source->settled_at = baseline->settled_at;
-								source->snoozed_until_ms = baseline->snoozed_until_ms;
-								source->custom_icon = baseline->custom_icon;
+								DropReplacedUnsentPromptRecords(*source);
 								source->updated_at = SelectHistoryMetadataTimestamp(baseline->updated_at, source->updated_at);
 								source->metadata_incarnation = work->expected.metadata_incarnation;
 								if (chat_identity::NativeIdentityKeyForHistoryImport(*source) != work->native_key)
@@ -3841,7 +3814,10 @@ bool ChatHistorySyncService::PollTerminalNativeMedia(uam::AppState& app) const
 			}
 			work->projection.acp_queue_full_save_revision = work->prepared->Candidate().acp_queue_full_save_revision;
 			if (ChatSession* live = ChatDomainService().FindChatById(app, work->expected.id))
+			{
+				CarryUnsavedChatState(*live, work->projection);
 				std::swap(*live, work->projection); // Old heavy history retires on the same worker owner.
+			}
 			const auto selected = ChatDomainService().SelectedChatId(app);
 			if (!uam::FinalizeChatSyncSelection(app, selected, work->expected.native_session_id,
 			    work->preserve_selection || selected != work->selected_before)) work->error = "Native history was saved, but selected history could not be loaded.";
@@ -4479,7 +4455,11 @@ ChatHistorySyncService::ImportResult ChatHistorySyncService::ImportDiscoveredPro
 			if (chat.folder_id.empty()) { result.Fail("Could not save imported workspace."); continue; }
 			if (app.folders.size() > prior_folder_count) generated_folder_id = chat.folder_id;
 		}
-		if (const ChatSession* live = ChatDomainService().FindChatById(app, chat.id)) OverlayLocalChatState(*live, chat);
+		if (const ChatSession* live = ChatDomainService().FindChatById(app, chat.id))
+		{
+			OverlayLocalChatState(*live, chat);
+			DropReplacedUnsentPromptRecords(chat);
+		}
 		bool saved = false;
 #if UAM_ENABLE_RUNTIME_OPENCODE_CLI
 		if (source != discovery.open_code_exports.end() && !chat.messages_loaded)
@@ -4504,7 +4484,6 @@ ChatHistorySyncService::ImportResult ChatHistorySyncService::ImportDiscoveredPro
 			++result.imported_count;
 			if (ChatSession* live = ChatDomainService().FindChatById(app, chat.id))
 			{
-				OverlayLocalChatState(*live, chat);
 				if (!live->messages_loaded) UnloadPersistedTranscript(chat);
 				*live = chat;
 			}
@@ -4834,6 +4813,7 @@ namespace
 		const auto fail = [&](const std::string& reason)
 		{
 			candidate.error = "Sub-chat \"" + uam::strings::SafeLine(chat.title, 120, true) + "\" was not imported: " + reason;
+			uam::diagnostics::Write("[history import] Sub-chat " + uam::strings::NonEmptyOrFallback(chat.native_session_id, chat.id) + " (" + chat.provider_id + ") was not imported: " + reason);
 			return false;
 		};
 		if (!chat.imported_read_only)
@@ -5432,6 +5412,7 @@ ChatHistorySyncService::ImportResult ChatHistorySyncService::ImportDiscoveredPro
 						                                   continue;
 					                                   }
 					                                   OverlayLocalChatState(*candidate.expected_live, candidate.chat);
+					                                   DropReplacedUnsentPromptRecords(candidate.chat);
 					                                   candidate.expected_fingerprint = ChatRepository::ChatMetadataFingerprint(root, *candidate.expected_live);
 				                                   }
 				                                   if (!candidate.chat.messages_loaded || !uam::HasImportedConversationContent(candidate.chat.messages))
@@ -5559,7 +5540,7 @@ ChatHistorySyncService::RemoteOpenCodeDiscovery ChatHistorySyncService::Discover
 					uam::diagnostics::Write("[history import] Remote OpenCode session discovery failed (exit " +
 					                        std::to_string(polled.exit_code) + "): " +
 					                        uam::strings::TrimAndElide(uam::strings::NonEmptyOrFallback(
-					                            uam::strings::Trim(diagnostic), "no stderr; " + std::to_string(output.size()) + " output bytes"), 512));
+					                            uam::log_redaction::FailureLines(diagnostic), "no stderr; " + std::to_string(output.size()) + " output bytes"), 512));
 					result.error = "Could not list remote OpenCode sessions.";
 					return result;
 				}
@@ -5680,7 +5661,7 @@ namespace
 			if (!import_index.tombstones_available)
 			{ result.Fail("Deletion records changed while history was being imported."); break; }
 			const std::optional<std::string> native_key = PrepareNativeChatForImport(app.data_root, import_index, chat, "");
-			if (native_key && branch_root_follows_id) chat.branch_root_chat_id = chat.id;
+			if (native_key && branch_root_follows_id && chat.parent_chat_id.empty()) chat.branch_root_chat_id = chat.id;
 			if (native_key && SaveImportedNativeChat(app, import_index, chat, *native_key, {}, false))
 				++result.imported_count;
 			else if (native_key)
@@ -6192,7 +6173,7 @@ ChatHistorySyncService::LoadRemoteOpenCodeTranscript(
 				uam::diagnostics::Write("[history import] OpenCode could not export the remote session (exit " +
 				                        std::to_string(polled.exit_code) + "): " +
 				                        uam::strings::TrimAndElide(uam::strings::NonEmptyOrFallback(
-				                            uam::strings::Trim(diagnostic), "no stderr; " + std::to_string(output.size()) + " output bytes"), 512));
+				                            uam::log_redaction::FailureLines(diagnostic), "no stderr; " + std::to_string(output.size()) + " output bytes"), 512));
 				result.error = "OpenCode could not export the remote session.";
 				return result;
 			}
@@ -6777,6 +6758,7 @@ void ChatHistorySyncService::LoadSidebarChats(uam::AppState& app) const
 
 void ChatHistorySyncService::LoadSidebarChats(uam::AppState& app, std::vector<ChatSession> chats, std::string warning) const
 {
+	uam::HidePendingDeletionChats(app.data_root, chats);
 	RetainHiddenAgentChats(app, chats);
 	NormalizeLegacyOpenCodeChatsForSidebar(app, chats);
 	app.excluded_provider_chats.clear(); // A full reload, possibly of another data folder.
@@ -6793,6 +6775,7 @@ void ChatHistorySyncService::MergeSidebarChatsPreservingCurrent(uam::AppState& a
 	const std::unordered_set<std::string> published(published_chat_ids.begin(), published_chat_ids.end());
 	std::string warning;
 	std::vector<ChatSession> chats = ChatRepository::LoadLocalChatSummaries(app.data_root, &warning);
+	uam::HidePendingDeletionChats(app.data_root, chats);
 	// Validate retained retirement proofs against the still-visible original live owners.
 	RetainHiddenAgentChats(app, chats);
 	std::unordered_map<std::string, ChatSession> current_by_id;
@@ -6811,6 +6794,8 @@ void ChatHistorySyncService::MergeSidebarChatsPreservingCurrent(uam::AppState& a
 		}
 		if (!published.contains(chat.id))
 			chat = std::move(current->second);
+		else
+			CarryUnsavedChatState(current->second, chat);
 		current_by_id.erase(current);
 	}
 	for (auto& [id, chat] : current_by_id)
@@ -7614,7 +7599,15 @@ ChatSession* ChatHistorySyncService::FindOrImportNativeSessionChatForOpen(uam::A
 			app.resolved_native_sessions_by_chat_id.erase(existing.id);
 			return &existing;
 		}
-		app.chats.push_back(*native_snapshot);
+		ChatSession added = *native_snapshot;
+		// A saved child that is missing from the open chats still owns its title, pin and other settings.
+		if (prepared_local_summaries != nullptr && std::ranges::any_of(*prepared_local_summaries, [&](const ChatSession& saved) { return saved.id == added.id && saved.imported_read_only; }))
+		{
+			const std::optional<ChatSession> saved = ChatRepository::LoadLocalChat(app.data_root, added.id, true, nullptr, false);
+			if (!saved) return nullptr;
+			OverlayPreparedLocalHistory(*saved, added);
+		}
+		app.chats.push_back(std::move(added));
 		app.resolved_native_sessions_by_chat_id.erase(app.chats.back().id);
 		return &app.chats.back();
 	}
@@ -7669,7 +7662,11 @@ ChatSession* ChatHistorySyncService::FindOrImportNativeSessionChatForOpen(uam::A
 				candidate_chats.push_back(std::move(*native_chat));
 			}
 		}
-		if (candidate_chats.empty()) candidate_chats = prepared_local_summaries == nullptr ? ChatRepository::LoadLocalChats(app.data_root) : *prepared_local_summaries;
+		if (candidate_chats.empty())
+		{
+			candidate_chats = prepared_local_summaries == nullptr ? ChatRepository::LoadLocalChats(app.data_root) : *prepared_local_summaries;
+			uam::HidePendingDeletionChats(app.data_root, candidate_chats);
+		}
 		if (prepared_local_summaries != nullptr)
 			for (ChatSession& candidate : candidate_chats)
 				if (!ChatRepository::HydrateChatMessages(app.data_root, candidate)) return nullptr;
@@ -7708,6 +7705,7 @@ ChatSession* ChatHistorySyncService::FindOrImportNativeSessionChatForOpen(uam::A
 				candidate.id = local->id;
 				OverlayLocalChatState(*local, candidate);
 				PreserveEquivalentLocalMessageDetails(*local, candidate);
+				DropReplacedUnsentPromptRecords(candidate);
 			}
 		}
 
@@ -7921,6 +7919,7 @@ void ChatHistorySyncService::OverlayPreparedLocalHistory(const ChatSession& loca
 			native_chat.updated_at = local_chat.updated_at;
 		}
 	}
+	DropReplacedUnsentPromptRecords(native_chat);
 }
 
 std::vector<ChatSession> ChatHistorySyncService::OverlayLocalHistory(const uam::AppState& app, std::vector<ChatSession>& native_chats, bool persist_local_draft_links, const std::vector<ChatSession>* prepared_local_summaries, std::string* error_out) const
@@ -7937,6 +7936,7 @@ std::vector<ChatSession> ChatHistorySyncService::OverlayLocalHistory(const uam::
 	};
 	native_chats = ChatDomainService().DeduplicateChatsById(std::move(native_chats));
 	std::vector<ChatSession> local_chats = prepared_local_summaries == nullptr ? ChatRepository::LoadLocalChatSummaries(app.data_root) : *prepared_local_summaries;
+	uam::HidePendingDeletionChats(app.data_root, local_chats);
 
 	for (ChatSession& local_chat : local_chats)
 	{
