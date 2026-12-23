@@ -231,7 +231,7 @@ UAM_TEST(OpenCodePermissionFeedbackDoesNotWaitForInteractionTimestampStorage)
 	});
 	UAM_ASSERT(locked.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
 	const std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
-	const bool handled = uam::ProcessAcpLineForTests(app, session, app.chats.front(), R"({"jsonrpc":"2.0","id":51,"method":"session/request_permission","params":{"toolCall":{"toolCallId":"private-read","title":"Read controlled fixture","kind":"read","status":"pending","rawInput":{"command":"cat private-fixture.txt"}},"options":[{"optionId":"once","name":"Allow once","kind":"allow_once"},{"optionId":"reject","name":"Reject","kind":"reject_once"}]}})");
+	const bool handled = uam::ProcessAcpLineForTests(app, session, app.chats.front(), R"({"jsonrpc":"2.0","id":51,"method":"session/request_permission","params":{"toolCall":{"toolCallId":"private-read","title":"Read controlled fixture","kind":"read","status":"pending","rawInput":{"filePath":"private-fixture.txt"}},"options":[{"optionId":"once","name":"Allow once","kind":"allow_once"},{"optionId":"reject","name":"Reject","kind":"reject_once"}]}})");
 	const std::chrono::steady_clock::duration elapsed = std::chrono::steady_clock::now() - started;
 	publication.join();
 	UAM_ASSERT(handled);
@@ -300,7 +300,7 @@ UAM_TEST(OpenCodePermissionReviewUsesIsolatedVerdictsAndPersistsOwnedResults)
 		nlohmann::json frame = {{"jsonrpc", "2.0"}, {"id", 88}, {"method", "session/request_permission"},
 		    {"params", {{"toolCall", {{"toolCallId", "reviewed-tool"}, {"title", scenario == "doom" ? "doom_loop" : "Read controlled fixture"},
 		    {"kind", "read"}, {"status", "pending"}, {"rawInput", scenario == "sensitive" ?
-		    nlohmann::json{{"password", "fixture-private"}} : nlohmann::json{{"command", "cat private-fixture.txt"}}}}},
+		    nlohmann::json{{"password", "fixture-private"}} : nlohmann::json{{"filePath", "private-fixture.txt"}}}}},
 		    {"options", nlohmann::json::array({{{"optionId", "once"}, {"name", "Allow once"}, {"kind", "allow_once"}},
 		    {{"optionId", "always"}, {"name", "Allow always"}, {"kind", "allow_always"}},
 		    {{"optionId", "reject"}, {"name", "Reject"}, {"kind", "reject_once"}}})}}}};
@@ -634,7 +634,7 @@ UAM_TEST(ManualCompactionRejectionDrainsQueuedUserFollowup)
 	chat.id = "compact";
 	chat.provider_id = "codex-cli";
 	chat.workspace_directory = temp.root.string();
-	chat.memory_enabled = false;
+	chat.memory_enabled = false; chat.memory_level = "off";
 	app.chats.push_back(chat);
 	app.acp_sessions.push_back(std::make_unique<uam::AcpSessionState>());
 	uam::AcpSessionState& session = *app.acp_sessions.back();
@@ -1184,11 +1184,12 @@ UAM_TEST(UamControlCapabilityBoundsGoalAuthorityReplayRateCancellationAndRestart
 		const std::string name = tool.value("name", "");
 		const bool read_only = name == "agent_list" || name == "agent_status" || name == "agent_wait" || name == "skill_list" ||
 		    name == "skill_read" || name == "goal_get" || name == "user_question" || name == "notify" || name == "usage_report" ||
-		    name == "worktree_status" || name == "memory_search" || name == "html_view_preview" || name == "html_view_publish";
+		    name == "worktree_status" || name == "memory_search" || name == "html_view_preview" || name == "html_view_publish" ||
+		    name == "svn_publish_preview";
 		UAM_ASSERT_EQ(tool.contains("annotations") && tool["annotations"].value("readOnlyHint", false), read_only);
 		hinted += read_only ? 1 : 0;
 	}
-	UAM_ASSERT_EQ(hinted, std::size_t{13});
+	UAM_ASSERT_EQ(hinted, std::size_t{14});
 	const nlohmann::json read_only_goal = call(capability, "policy-read", "goal_get");
 	UAM_ASSERT(read_only_goal.value("ok", false));
 	UAM_ASSERT(!read_only_goal["result"].value("mutationToolsEnabled", true));
@@ -1713,21 +1714,32 @@ UAM_TEST(UamControlListsOnlyToolsTheSessionCanUse)
 
 	// A local root build chat keeps every tool.
 	UAM_ASSERT_EQ(hidden_for(raw), std::string(UAM_ENABLE_COMPUTER_USE ? "" : "computer_use_request"));
-	UAM_ASSERT_EQ(uam::UamControlService::ToolDefinitionsForTests("").size(), std::size_t{22});
+	UAM_ASSERT_EQ(uam::UamControlService::ToolDefinitionsForTests("").size(), std::size_t{27});
+	// SVN through Git (#521): the preview is read-only; pull and publish change SVN and ask below YOLO.
+	for (const std::string name : {"svn_publish_preview", "svn_pull", "svn_publish"})
+		UAM_ASSERT(uam::ranges::Contains(names(uam::UamControlService::ToolDefinitionsForTests("")), name));
 
 	// A chat started by another chat cannot start chats, so chat_create is not offered.
 	app.chats.front().created_by_chat_id = "creator";
 	std::string hidden = hidden_for(raw);
 	UAM_ASSERT(hidden.find("chat_create") != std::string::npos && hidden.find("agent_") == std::string::npos);
 	UAM_ASSERT(!uam::ranges::Contains(names(uam::UamControlService::ToolDefinitionsForTests(hidden)), "chat_create"));
+	// handoff is chat_create, so it is hidden with it; such a chat may still send an approved chat_message.
+	UAM_ASSERT(hidden.find("handoff") != std::string::npos && hidden.find("chat_message") == std::string::npos);
 	app.chats.front().created_by_chat_id.clear();
 
 	// A read-only agent loses mutations and Computer Use; Plan-mode switching stays a server-side check.
 	raw.active_uam_agent_workspace_access = "read";
 	hidden = hidden_for(raw);
-	for (const std::string name : {"agent_cancel", "goal_create", "chat_create", "computer_use_request", "secret_request"})
+	for (const std::string name : {"agent_cancel", "goal_create", "chat_create", "computer_use_request", "secret_request", "chat_message", "handoff"})
 		UAM_ASSERT(hidden.find(name) != std::string::npos);
 	UAM_ASSERT(hidden.find("agent_delegate") == std::string::npos);
+	// A read-only agent cannot ask to change SVN, but may still list what a publish would write.
+	{
+		const std::vector<std::string> offered = names(uam::UamControlService::ToolDefinitionsForTests(hidden));
+		UAM_ASSERT(!uam::ranges::Contains(offered, "svn_pull") && !uam::ranges::Contains(offered, "svn_publish"));
+		UAM_ASSERT(uam::ranges::Contains(offered, "svn_publish_preview"));
+	}
 	// Read-only insight stays available to a read-only agent.
 	UAM_ASSERT(hidden.find("usage_report") == std::string::npos && hidden.find("worktree_status") == std::string::npos &&
 	           hidden.find("memory_search") == std::string::npos);
@@ -1788,7 +1800,8 @@ UAM_TEST(UamControlListsOnlyToolsTheSessionCanUse)
 	UAM_ASSERT_EQ(refused["error"]["message"].get<std::string>(), std::string("This UAM tool is not available in this session."));
 	UAM_ASSERT(fs::is_empty(app.uam_control_capabilities.back().directory / "requests"));
 	raw.goal_review_turn = false;
-	UAM_ASSERT_EQ(uam::UamControlService::ToolDefinitionsForTests(hidden_for(raw)).size(), std::size_t{UAM_ENABLE_COMPUTER_USE ? 22 : 21});
+	// A local root chat also gets the three SVN through Git tools (#521).
+	UAM_ASSERT_EQ(uam::UamControlService::ToolDefinitionsForTests(hidden_for(raw)).size(), std::size_t{UAM_ENABLE_COMPUTER_USE ? 27 : 26});
 
 	// A temporary side chat cannot watch pull requests, schedule follow-ups or notify, so it is not offered those tools.
 	app.chats.front().temporary_parent_chat_id = "parent";
@@ -1796,6 +1809,7 @@ UAM_TEST(UamControlListsOnlyToolsTheSessionCanUse)
 	UAM_ASSERT(hidden.find("pr_watch") != std::string::npos && hidden.find("pr_unwatch") != std::string::npos);
 	UAM_ASSERT(hidden.find("schedule") != std::string::npos && hidden.find("notify") != std::string::npos);
 	UAM_ASSERT(hidden.find("secret_request") != std::string::npos);
+	UAM_ASSERT(hidden.find("chat_message") != std::string::npos && hidden.find("handoff") != std::string::npos);
 	app.chats.front().temporary_parent_chat_id.clear();
 
 	// Automation chats have no one to type a secret; Plan mode keeps it behind its one-time Allow.
@@ -3758,6 +3772,8 @@ UAM_TEST(AgentRunSchedulerResumesInterruptedRunsAsNewDurableContinuations)
 	root.workspace_directory = "/opt/containers/project";
 	root.created_at = uam::time::TimestampNow();
 	root.updated_at = root.created_at;
+	root.memory_level = "off";
+	root.memory_enabled = false;
 	app.folders.push_back({root.folder_id, "Homelab workspace", root.workspace_directory,
 	                       false, root.execution_host_id});
 	app.chats.push_back(root);
@@ -3815,6 +3831,7 @@ UAM_TEST(AgentRunSchedulerResumesInterruptedRunsAsNewDurableContinuations)
 	UAM_ASSERT_EQ(app.chats.back().folder_id, root.folder_id);
 	UAM_ASSERT_EQ(app.chats.back().execution_host_id, root.execution_host_id);
 	UAM_ASSERT_EQ(app.chats.back().workspace_directory, root.workspace_directory);
+	UAM_ASSERT_EQ(app.chats.back().memory_level, std::string("off"));
 	UAM_ASSERT(app.chats.back().native_session_id.empty());
 	UAM_ASSERT_EQ(app.queued_agent_run_ids.back(), resumed_id);
 	UAM_ASSERT(!uam::AgentRunScheduler::ResumeInterrupted(
@@ -4448,6 +4465,14 @@ UAM_TEST(HtmlViewOpenedCopyFolderRefusesLinksAndExpiresOldCopies)
 	if (!link_error) UAM_ASSERT(!uam::html_view::PrepareOpenedCopyFolder(linked));
 	UAM_ASSERT(uam::io::WriteTextFile(temp.root / "plain-file", "x"));
 	UAM_ASSERT(!uam::html_view::PrepareOpenedCopyFolder(temp.root / "plain-file"));
+}
+
+UAM_TEST(ConsoleMessagesAreQuotedOnlyForUamsOwnInterface)
+{
+	for (const std::string own : {"uam://app/assets/index-1a2b.js", "uam://app/index.html", "file:///Applications/UAM/UI-V2/dist/assets/index.js"})
+		UAM_ASSERT(uam::cef::IsUamInterfaceScript(own));
+	for (const std::string page : {"uam://app/html-view-frame.html", "uam://app/html-view-frame.html?1#x", "about:srcdoc", "data:text/html,x", "https://example.com/a.js", ""})
+		UAM_ASSERT(!uam::cef::IsUamInterfaceScript(page));
 }
 
 UAM_TEST(UiNavigationAllowsTheFrameHostOnlyInSubframesAndNeverOpensSubframeUrls)

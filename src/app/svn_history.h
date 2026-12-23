@@ -28,7 +28,12 @@ namespace uam::svn_history
 	/// <summary>The patch `revision` applied to the repository path `path` (as listed in that revision's entry).</summary>
 	std::string RevisionDiff(const VcsCommandRunner& svn, std::string_view revision, std::string_view path, std::string& error);
 
-	/// <summary>`svn update` with conflicts postponed for the user. A broken `svn:externals` definition is a warning, not a failure.</summary>
+	inline constexpr std::string_view kUpdateDuringMerge = "Commit or abort the merge before updating.";
+	/// <summary>True while a merge waits to be committed or aborted: the working copy's root has an uncommitted `svn:mergeinfo` change,
+	/// whether or not another of its properties conflicts. `files` are the working copy's `svn status` rows.</summary>
+	bool MergePending(const VcsCommandRunner& svn, const std::vector<VcsChangedFile>& files);
+	/// <summary>`svn update` with conflicts postponed for the user. While a merge on the working copy's root is uncommitted it is refused,
+	/// unless the working copy's own branch has newer commits, without which svn would refuse the merge's commit. A broken `svn:externals` definition is a warning, not a failure.</summary>
 	VcsUpdateResult Update(const VcsCommandRunner& svn);
 
 	/// <summary>Whether an `svn update` run finished updating the working copy. svn exits 1 with only E205011 when an
@@ -40,6 +45,8 @@ namespace uam::svn_history
 	/// <summary>One "External 'x' could not be updated." line per external svn reported (W205011), in order.</summary>
 	std::vector<std::string> ExternalUpdateWarnings(std::string_view output);
 
+	/// <summary>True for the row of a file that comes from `svn:externals` (column 5), changed here or not.</summary>
+	bool IsExternalFile(const VcsChangedFile& file);
 	/// <summary>True when a status row is text- (column 1), property- (column 2) or tree- (column 7) conflicted.</summary>
 	bool IsConflicted(const VcsChangedFile& file);
 	/// <summary>Workspace-relative leftover files (`.mine`, `.rN`, `.prej` and the like) named by one `svn info --xml`
@@ -59,6 +66,10 @@ namespace uam::svn_history
 
 	inline constexpr std::size_t kMaxBehindRevisions = 5000;
 
+	/// <summary>One step of merging into the working copy (sync from its origin, or reintegrate a branch into a main line),
+	/// as approved in docs/reference/svn-merge-design.md: Sources, Preview (a pinned dry run), Merge, Abort and Commit.</summary>
+	VcsMergeResult Merge(const VcsCommandRunner& svn, const VcsMergeRequest& request);
+
 	/// <summary>Relates the working copy's branch or tag to the path it was copied from, for the history graph. Reads committed state at HEAD only.</summary>
 	VcsOriginReply Origin(const VcsCommandRunner& svn, const VcsOriginRequest& request);
 } // namespace uam::svn_history
@@ -66,7 +77,7 @@ namespace uam::svn_history
 namespace uam
 {
 	/// <summary>Strict `svn status` text parser. Rows need seven valid status columns and a separator; headers and
-	/// tree-conflict details are skipped, as are rows that report only a lock. Codes keep their column positions (right-trimmed). Absolute paths under
+	/// tree-conflict details are skipped, as are rows that report only a lock. Rows of externals are marked `external`. Codes keep their column positions (right-trimmed). Absolute paths under
 	/// `workspace` become workspace-relative.</summary>
 	std::vector<VcsChangedFile> ParseSvnStatusOutput(std::string_view output, std::string_view workspace = {});
 } // namespace uam

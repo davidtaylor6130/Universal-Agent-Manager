@@ -5,7 +5,7 @@ import { useAppStore } from '../../store/useAppStore'
 import { reportAppFailure, reportAppNotice } from '../../utils/appFailure'
 import { parseStartupNativeImportPage, sanitizeStartupNativeImportStatus, type StartupNativeImportPage } from '../../types/startupNativeImports'
 import { ANTIGRAVITY_CLI_PROVIDER_ID, OPENCODE_CLI_PROVIDER_ID, SUPPORTED_CLI_PROVIDER_IDS, normalizeCliProviderIdAlias, providerMetadataForId } from '../../utils/providerMetadata'
-import { Button, Disclosure, ProgressFill, usePresence, Reveal } from '../ui'
+import { Button, Disclosure, ProgressFill, usePresence, Reveal, FieldError } from '../ui'
 import { ProviderLogo } from '../shared/ProviderLogo'
 import { ANTIGRAVITY_ENABLED, OPENCODE_ENABLED, SSH_ENABLED } from '../../config/buildFeatures'
 import { SaveButton, SettingRow, SettingsField, SettingsSection } from './SettingsPrimitives'
@@ -80,7 +80,7 @@ export function NativeImportFilters({ onDirtyChange }: { onDirtyChange?: (dirty:
         <span className="text-xs" style={{ color: 'var(--text-3)' }}>days</span>
       </div>
     </SettingsField>
-    <Reveal open={!daysValid}><p id="native-import-startup-age-error" className="text-xs" role="alert" style={{ color: 'var(--error)' }}>Enter a whole number of days from 0 to 3650.</p></Reveal>
+    <Reveal open={!daysValid}><FieldError id="native-import-startup-age-error">Enter a whole number of days from 0 to 3650.</FieldError></Reveal>
   </SettingsSection>
 }
 

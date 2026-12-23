@@ -2,6 +2,7 @@
 #include "app/agent_definition_service.h"
 #include "app/markdown_store_service.h"
 #include "common/runtime/acp/acp_session_internal.h"
+#include "common/provider/attached_skill_resources.h"
 #include "common/provider/provider_setup.h"
 #include "remote/runner_client.h"
 #include "remote/runner_state.h"
@@ -40,13 +41,14 @@ namespace
 			UAM_ASSERT_EQ(skill.title, std::string("Private skill"));
 			UAM_ASSERT(skill.body.find("CAPTURED_PRIVATE_SKILL_BODY") != std::string::npos);
 			UAM_ASSERT(fs::is_regular_file(skill.file_path));
-			block = "--- BEGIN ATTACHED SKILL: " + skill.title + " ---\n" + skill.body + "\n--- END ATTACHED SKILL ---";
+			UAM_ASSERT(!skill.command_name.empty());
+			block = "--- BEGIN ATTACHED SKILL: " + skill.title + " ---\nCommand: /" + skill.command_name + "\n" + skill.body + "\n--- END ATTACHED SKILL ---";
 			ChatSession chat;
 			chat.id = "private-attached-skill";
 			chat.provider_id = "gemini-cli";
 			chat.workspace_directory = fs::canonical(temp.root).string();
 			chat.approval_mode.clear();
-			chat.memory_enabled = false;
+			chat.memory_enabled = false; chat.memory_level = "off";
 			chat.messages.push_back({MessageRole::User, "Previously saved input"});
 			app.chats.push_back(chat);
 			UAM_ASSERT(ChatRepository::SaveChat(app.data_root, app.chats.front()));
@@ -124,8 +126,8 @@ UAM_TEST(AttachedSkillLocalDispatchUsesCapturedImmutableReference)
 	UAM_ASSERT(wire.find("CAPTURED_PRIVATE_SKILL_BODY") == std::string::npos);
 	UAM_ASSERT(wire.find("Private skill") != std::string::npos);
 	UAM_ASSERT(wire.find(".UAM/attached-skills/") != std::string::npos);
-	UAM_ASSERT(wire.find("denied") != std::string::npos);
-	UAM_ASSERT(wire.find("do not use") != std::string::npos);
+	UAM_ASSERT(wire.find("if you cannot read it, ask the user to grant access") != std::string::npos);
+	UAM_ASSERT(wire.find("do not use") == std::string::npos);
 	UAM_ASSERT(fixture.session->queued_prompt.empty() || fixture.session->queued_prompt.find(fixture.block) != std::string::npos);
 	UAM_ASSERT_EQ(fixture.app.chats.front().messages.back().markdown_store_prompt_blocks, std::vector<std::string>{fixture.block});
 	bool found = false;
@@ -144,6 +146,261 @@ UAM_TEST(AttachedSkillQuotedIdenticalAuthoredTextIsNeverRewritten)
 	UAM_ASSERT(wire.find(authored) != std::string::npos);
 	UAM_ASSERT_EQ(CountSubstring(wire, fixture.block), std::size_t{1});
 	UAM_ASSERT_EQ(fixture.app.chats.front().messages.back().content, authored);
+}
+
+UAM_TEST(AttachedSkillInlineTokenKeepsReferenceInAuthoredSentence)
+{
+	AttachedSkillFixture fixture;
+	std::string error;
+	const std::string token = "/" + fixture.skill.command_name;
+	const std::string authored = token + " the parser, then summarise.";
+	UAM_ASSERT(uam::SendAcpPrompt(fixture.app, fixture.app.chats.front().id, authored, {fixture.skill.file_path.string()}, {}, false, &error));
+	const std::string wire = fixture.Deliver();
+	// The provider never sees a leading slash command for a UAM skill; the reference replaces the token in place.
+	const std::size_t reference = wire.find("[Skill \"Private skill\": read ");
+	UAM_ASSERT(reference != std::string::npos);
+	UAM_ASSERT(wire.find("ask the user to grant access] the parser, then summarise.") > reference);
+	UAM_ASSERT(wire.find("ask the user to grant access] the parser, then summarise.") != std::string::npos);
+	UAM_ASSERT(wire.find(token) == std::string::npos);
+	UAM_ASSERT(wire.find("Attached skill") == std::string::npos);
+	UAM_ASSERT(wire.find("CAPTURED_PRIVATE_SKILL_BODY") == std::string::npos);
+	// The transcript keeps what the user typed.
+	UAM_ASSERT_EQ(fixture.app.chats.front().messages.back().content, authored);
+	UAM_ASSERT_EQ(fixture.app.chats.front().messages.back().markdown_store_prompt_blocks, std::vector<std::string>{fixture.block});
+}
+
+UAM_TEST(AttachedSkillWithoutInlineTokenStillAppendsReference)
+{
+	AttachedSkillFixture fixture;
+	std::string error;
+	// A path-like or glued slash is not the skill's token.
+	const std::string authored = "Look at src/" + fixture.skill.command_name + " and x/" + fixture.skill.command_name + "-extra.";
+	UAM_ASSERT(uam::SendAcpPrompt(fixture.app, fixture.app.chats.front().id, authored, {fixture.skill.file_path.string()}, {}, false, &error));
+	const std::string wire = fixture.Deliver();
+	UAM_ASSERT(wire.find(authored + "\n\nAttached skill \"Private skill\": read ") != std::string::npos);
+	UAM_ASSERT(wire.find("[Skill") == std::string::npos);
+}
+
+UAM_TEST(AttachedSkillInlineTokenMatchingIsBounded)
+{
+	using uam::attached_skills::FindInlineTokens;
+	using uam::attached_skills::CommandFromBlock;
+	UAM_ASSERT_EQ(CommandFromBlock("--- BEGIN ATTACHED SKILL: T ---\nCommand: /code-review\nbody\n--- END ATTACHED SKILL ---"), std::string("code-review"));
+	UAM_ASSERT_EQ(CommandFromBlock("--- BEGIN ATTACHED SKILL: T ---\nbody\n--- END ATTACHED SKILL ---"), std::string());
+	UAM_ASSERT_EQ(CommandFromBlock("--- BEGIN ATTACHED SKILL: T ---\nCommand: /Bad Name\nbody"), std::string());
+	const std::string text = "Run (/Code-Review) on a/code-review and /code-reviewer, then /code-review. Also /tests";
+	const std::vector<uam::attached_skills::InlineToken> tokens = FindInlineTokens(text, {"code-review", "tests", "missing", "code-review"});
+	UAM_ASSERT_EQ(tokens.size(), std::size_t{4});
+	UAM_ASSERT_EQ(tokens[0].offset, text.find("/Code-Review"));
+	UAM_ASSERT_EQ(tokens[0].length, std::string("/code-review").size());
+	UAM_ASSERT_EQ(tokens[1].offset, text.find("/tests"));
+	UAM_ASSERT_EQ(tokens[2].offset, std::string::npos);
+	// A repeated skill claims the next free token rather than the one already used.
+	UAM_ASSERT_EQ(tokens[3].offset, text.rfind("/code-review."));
+
+	// One grammar, two implementations: these rows mirror BOUNDARY_VECTORS in UI-V2/src/utils/skillTokens.test.ts, in
+	// the same order. A drift draws a chip native never resolves, or the reverse. Each row is the first token of that
+	// command in the text, or none; every row with a token is ASCII up to it, so byte and UTF-16 offsets agree.
+	struct TokenVector
+	{
+		std::string text;
+		std::string command;
+		std::size_t offset;
+		std::size_t length;
+	};
+	const std::size_t none = std::string::npos;
+	const std::vector<TokenVector> vectors = {
+	    {"/code-review", "code-review", 0, 12},
+	    {"run /code-review", "code-review", 4, 12},
+	    {"/code-review the parser", "code-review", 0, 12},
+	    {"run /Code-Review now", "code-review", 4, 12},
+	    {"a (/code-review b", "code-review", 3, 12},
+	    {"a [/code-review b", "code-review", 3, 12},
+	    {"a {/code-review b", "code-review", 3, 12},
+	    {"a \"/code-review b", "code-review", 3, 12},
+	    {"a '/code-review b", "code-review", 3, 12},
+	    {"(/code-review", "code-review", 1, 12},
+	    {"[/code-review", "code-review", 1, 12},
+	    {"{/code-review", "code-review", 1, 12},
+	    {"\"/code-review", "code-review", 1, 12},
+	    {"'/code-review", "code-review", 1, 12},
+	    {"/code-review.", "code-review", 0, 12},
+	    {"/code-review,", "code-review", 0, 12},
+	    {"/code-review;", "code-review", 0, 12},
+	    {"/code-review:", "code-review", 0, 12},
+	    {"/code-review!", "code-review", 0, 12},
+	    {"/code-review?", "code-review", 0, 12},
+	    {"/code-review)", "code-review", 0, 12},
+	    {"/code-review]", "code-review", 0, 12},
+	    {"/code-review}", "code-review", 0, 12},
+	    {"/code-review\"", "code-review", 0, 12},
+	    {"/code-review'", "code-review", 0, 12},
+	    {"a /code-review; b", "code-review", 2, 12},
+	    {"a /code-review: b", "code-review", 2, 12},
+	    {"a /code-review! b", "code-review", 2, 12},
+	    {"a /code-review? b", "code-review", 2, 12},
+	    {"a /code-review] b", "code-review", 2, 12},
+	    {"a /code-review} b", "code-review", 2, 12},
+	    {"a /code-review\" b", "code-review", 2, 12},
+	    {"a /code-review' b", "code-review", 2, 12},
+	    {"a\t/code-review\tb", "code-review", 2, 12},
+	    {"a\n/code-review\nb", "code-review", 2, 12},
+	    {"a\r\n/code-review\r\nb", "code-review", 3, 12},
+	    {"a\n/code-review", "code-review", 2, 12},
+	    {"\t/code-review\n", "code-review", 1, 12},
+	    {"/code-review/x", "code-review", none, 0},
+	    {"a /code-review/", "code-review", none, 0},
+	    {"a//code-review", "code-review", none, 0},
+	    {"//code-review", "code-review", none, 0},
+	    {"a/code-review", "code-review", none, 0},
+	    {"src/code-review b", "code-review", none, 0},
+	    {"/code-reviewer", "code-review", none, 0},
+	    {"/code-review-2", "code-review", none, 0},
+	    {"/code-review_x", "code-review", none, 0},
+	    {"/code", "code-review", none, 0},
+	    {"`/code-review`", "code-review", none, 0},
+	    {"</code-review>", "code-review", none, 0},
+	    {"*/code-review*", "code-review", none, 0},
+	    {"=/code-review", "code-review", none, 0},
+	    {"/code-review=", "code-review", none, 0},
+	    {"/code-review|", "code-review", none, 0},
+	    {"|/code-review", "code-review", none, 0},
+	    {"\\/code-review", "code-review", none, 0},
+	    {"/code-review\\", "code-review", none, 0},
+	    {"caf\xc3" "\xa9" "/code-review", "code-review", none, 0},
+	    {"/code-review\xc3" "\xa9", "code-review", none, 0},
+	    {"/unknown now", "code-review", none, 0},
+	    {"use /my_skill now", "my_skill", 4, 9},
+	    {"use /my_skill.", "my_skill", 4, 9},
+	    {"use /my_skill-2 now", "my_skill", none, 0},
+	    {"/v2 now", "v2", 0, 3},
+	    {"(/a-b_c)", "a-b_c", 1, 6},
+	    {"/code-review and /code-review", "code-review", 0, 12},
+	    {"a/code-review then /code-review", "code-review", 19, 12},
+	    {"/code-review/x then (/code-review)", "code-review", 21, 12},
+	    {"Command: /code-review", "code-review", none, 0},
+	    {"x\nCommand: /code-review", "code-review", none, 0},
+	    {"My Command: /code-review", "code-review", 12, 12},
+	    {"Command:  /code-review", "code-review", 10, 12},
+	    {"Summarise this file\n\nReferenced context (quoted snapshot):\n{\"kind\":\"file\",\"text\":\"Use /code-review, then commit.\"}", "code-review", none, 0},
+	    {"Referenced context (quoted snapshot):\n{\"kind\":\"file\",\"text\":\"Use /code-review, then commit.\"}", "code-review", none, 0},
+	    {"run /code-review first\n\nReferenced context (quoted snapshot):\n{\"kind\":\"file\",\"text\":\"Use /code-review, then commit.\"}", "code-review", 4, 12},
+	    {"see\nReferenced context (quoted snapshot):\n{\"kind\":\"file\",\"text\":\"Use /code-review, then commit.\"}", "code-review", none, 0},
+	    {"x Referenced context (quoted snapshot):\n{\"text\":\"/code-review\"}", "code-review", 49, 12},
+	    {"Referenced context: /code-review", "code-review", 20, 12},
+	    {"Referenced context (quoted snapshot):\n/code-review", "code-review", 38, 12},
+	};
+	UAM_ASSERT_EQ(vectors.size(), std::size_t{79});
+	for (const TokenVector& vector : vectors)
+	{
+		const uam::attached_skills::InlineToken found = FindInlineTokens(vector.text, {vector.command})[0];
+		if (found.offset != vector.offset || found.length != vector.length) throw TestFailure("Inline token vector mismatch: " + vector.text);
+	}
+
+	// Quoted reference snapshots the composer appends are data: the search for every command ends where the first one opens.
+	const std::string authored_and_quoted = "Run /code-review now\n\nReferenced context (quoted snapshot):\n{\"text\":\"/tests and /code-review\"}";
+	const std::vector<uam::attached_skills::InlineToken> bounded = FindInlineTokens(authored_and_quoted, {"code-review", "tests"});
+	UAM_ASSERT_EQ(bounded[0].offset, std::size_t{4});
+	UAM_ASSERT_EQ(bounded[1].offset, none);
+
+	using uam::attached_skills::TokenPointer;
+	UAM_ASSERT_EQ(TokenPointer("--- BEGIN ATTACHED SKILL: Code \"review\" ---\nCommand: /code-review\nbody\n--- END ATTACHED SKILL ---", true), std::string("[Skill \"Code \\\"review\\\"\": given above]"));
+	UAM_ASSERT_EQ(TokenPointer("not a captured block", false), std::string("[Skill: given below]"));
+}
+
+UAM_TEST(AttachedSkillQuotedContextIsNeverSearchedForTokens)
+{
+	for (const bool authored_token : {false, true})
+	{
+		AttachedSkillFixture fixture;
+		std::string error;
+		const std::string token = "/" + fixture.skill.command_name;
+		// What the composer appends for an @file reference whose text happens to name the skill's command.
+		const nlohmann::json snapshot = {{"kind", "file"}, {"label", "README.md"}, {"text", "Intro\nUse " + token + ", then commit."}};
+		const std::string quoted = "\n\nReferenced context (quoted snapshot):\n" + snapshot.dump();
+		const std::string authored = (authored_token ? token + " this file" : std::string("Summarise this file")) + quoted;
+		UAM_ASSERT(uam::SendAcpPrompt(fixture.app, fixture.app.chats.front().id, authored, {fixture.skill.file_path.string()}, {}, false, &error));
+		const std::string wire = fixture.Deliver();
+		// The quoted snapshot reaches the provider byte for byte; its `/word` is never replaced.
+		UAM_ASSERT_EQ(CountSubstring(wire, quoted), std::size_t{1});
+		if (authored_token)
+		{
+			UAM_ASSERT(wire.find("ask the user to grant access] this file" + quoted) != std::string::npos);
+			UAM_ASSERT(wire.find("Attached skill") == std::string::npos);
+		}
+		else
+		{
+			UAM_ASSERT(wire.find(authored + "\n\nAttached skill \"Private skill\": read ") != std::string::npos);
+			UAM_ASSERT(wire.find("[Skill") == std::string::npos);
+		}
+		UAM_ASSERT_EQ(fixture.app.chats.front().messages.back().content, authored);
+	}
+}
+
+UAM_TEST(AttachedSkillRepeatedBlockTokenPointsAtTheFirstReference)
+{
+	AttachedSkillFixture fixture;
+	std::string error;
+	const std::string token = "/" + fixture.skill.command_name;
+	const std::string file = fixture.skill.file_path.string();
+	// The block is deduplicated across one wire prompt (a later batched message, or the same file sent twice as here).
+	const std::string authored = token + " the parser, then " + token + " the tests.";
+	UAM_ASSERT(uam::SendAcpPrompt(fixture.app, fixture.app.chats.front().id, authored, {file, file}, {}, false, &error));
+	const std::string wire = fixture.Deliver();
+	// One published file, counted once; the second token points at it and no raw command reaches the provider.
+	UAM_ASSERT_EQ(CountSubstring(wire, "[Skill \"Private skill\": read "), std::size_t{1});
+	UAM_ASSERT(wire.find("ask the user to grant access] the parser, then [Skill \"Private skill\": given above] the tests.") != std::string::npos);
+	UAM_ASSERT(wire.find(token) == std::string::npos);
+	UAM_ASSERT(wire.find("Attached skill") == std::string::npos);
+	UAM_ASSERT(wire.find("CAPTURED_PRIVATE_SKILL_BODY") == std::string::npos);
+	std::size_t published = 0;
+	for (const fs::directory_entry& entry : fs::recursive_directory_iterator(fixture.temp.root / ".UAM" / "attached-skills"))
+		if (entry.path().extension() == ".md") ++published;
+	UAM_ASSERT_EQ(published, std::size_t{1});
+	UAM_ASSERT_EQ(fixture.app.chats.front().messages.back().content, authored);
+}
+
+UAM_TEST(AttachedSkillSteerKeepsBlockAfterAuthoredText)
+{
+	AttachedSkillFixture fixture;
+	ChatSession& chat = fixture.app.chats.front();
+	uam::AcpSessionState& session = *fixture.session;
+	// Codex steers a running turn natively, and a steer publishes no file reference (same setup as CodexNativeSteerKeepsTurnAndTranscriptOrder).
+	fixture.app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+	chat.provider_id = "codex-cli";
+	session.provider_id = "codex-cli";
+	session.protocol_kind = "codex-app-server";
+	session.process_execution_host_id = "local";
+	session.session_id = "6a6f0f3b-1a0b-4a9c-8a01-111111111111";
+	session.codex_turn_id = "turn-one";
+	session.processing = true;
+	session.lifecycle_state = "processing";
+	session.turn_serial = 7;
+	session.turn_started_time_s = 123;
+	session.last_process_id = uam::acp_detail::AcpProcessHandleLabel(session);
+	UAM_ASSERT(ChatRepository::SaveChat(fixture.app.data_root, chat));
+	const std::string token = "/" + fixture.skill.command_name;
+	const std::string authored = "Now run " + token + " on src/auth";
+	std::string error;
+	if (!uam::SteerAcpPrompt(fixture.app, chat.id, authored, {fixture.skill.file_path.string()}, {}, false, &error))
+		throw TestFailure("Steer with an inline skill token: " + error);
+	const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+	std::string bytes;
+	while (bytes.find('\n') == std::string::npos && std::chrono::steady_clock::now() < deadline)
+	{
+		(void)uam::FlushPendingChatSaves(fixture.app);
+		bytes = ReadFile(fixture.output);
+		std::this_thread::yield();
+	}
+	UAM_ASSERT(bytes.find('\n') != std::string::npos);
+	const nlohmann::json sent = nlohmann::json::parse(bytes.substr(0, bytes.find('\n')));
+	UAM_ASSERT_EQ(sent.at("method").get<std::string>(), std::string("turn/steer"));
+	const std::string text = sent.at("params").at("input").at(0).at("text").get<std::string>();
+	// The whole block follows the user's text; the sentence keeps a short pointer, never the body or a raw command.
+	UAM_ASSERT(text.find("Now run [Skill \"Private skill\": given below] on src/auth\n\n" + fixture.block) != std::string::npos);
+	UAM_ASSERT_EQ(CountSubstring(text, fixture.block), std::size_t{1});
+	UAM_ASSERT(text.find(".UAM/attached-skills/") == std::string::npos);
+	UAM_ASSERT_EQ(chat.messages.back().content, authored);
 }
 
 UAM_TEST(AttachedSkillRemoteInstallationRequiresFinalVerification)
@@ -328,7 +585,7 @@ UAM_TEST(AttachedSkillNativeReadDenialNeverResendsInlineBody)
 	std::string error;
 	UAM_ASSERT(uam::SendAcpPrompt(fixture.app, fixture.app.chats.front().id, "Use skill only after its permitted read.", {fixture.skill.file_path.string()}, {}, false, &error));
 	const std::string wire = fixture.Deliver();
-	UAM_ASSERT(wire.find("denied or unavailable, do not use this skill") != std::string::npos);
+	UAM_ASSERT(wire.find("if you cannot read it, ask the user to grant access") != std::string::npos);
 	fixture.app.chats.front().command_safety_tier = "off";
 	const std::size_t marker = wire.find(": read ");
 	UAM_ASSERT(marker != std::string::npos);

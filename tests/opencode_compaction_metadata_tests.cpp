@@ -47,7 +47,7 @@ namespace
 			chat.id = "native-metadata-owner"; chat.created_at = "2026-10-15T00:00:00Z";
 			chat.provider_id = "opencode-cli"; chat.execution_host_id = "local";
 			chat.native_session_id = "ses_owned";
-			chat.approval_mode.clear(); chat.memory_enabled = false;
+			chat.approval_mode.clear(); chat.memory_enabled = false; chat.memory_level = "off";
 			chat.workspace_directory = uam::paths::Utf8PathString(temp.root);
 			Message user;
 			user.role = MessageRole::User; user.content = "Private fixture input";

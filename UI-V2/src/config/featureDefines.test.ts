@@ -4,8 +4,10 @@ import * as buildFeatures from './buildFeatures'
 
 describe('build feature defines', () => {
   it('turns CMake 0/1 values into one compile-time boolean per feature and defaults standalone builds to the release set', () => {
-    expect(buildFeatureDefines({})).toEqual(Object.fromEntries(BUILD_FEATURE_NAMES.map((name) => [`__UAM_FEATURE_${name}__`, name === 'CUSTOM_ACP' ? 'false' : 'true'])))
+    expect(buildFeatureDefines({})).toEqual(Object.fromEntries(BUILD_FEATURE_NAMES.map((name) => [`__UAM_FEATURE_${name}__`, name === 'CUSTOM_ACP' || name === 'WEBHOOKS' || name === 'VCS_ADAPTERS' ? 'false' : 'true'])))
     expect(buildFeatureDefines({ UAM_FEATURE_CUSTOM_ACP: '1' }).__UAM_FEATURE_CUSTOM_ACP__).toBe('true')
+    expect(buildFeatureDefines({ UAM_FEATURE_WEBHOOKS: '1' }).__UAM_FEATURE_WEBHOOKS__).toBe('true')
+    expect(buildFeatureDefines({ UAM_FEATURE_VCS_ADAPTERS: '1' }).__UAM_FEATURE_VCS_ADAPTERS__).toBe('true')
     const defines = buildFeatureDefines({ UAM_FEATURE_SSH: '0', UAM_FEATURE_CODEX: '0', UAM_FEATURE_CLAUDE: '1' })
     expect(defines.__UAM_FEATURE_SSH__).toBe('false')
     expect(defines.__UAM_FEATURE_CODEX__).toBe('false')
@@ -21,7 +23,7 @@ describe('build feature defines', () => {
       COMPUTER_USE: buildFeatures.COMPUTER_USE_ENABLED, SSH: buildFeatures.SSH_ENABLED, MOBILE_COMPANION: buildFeatures.MOBILE_COMPANION_ENABLED,
       GEMINI: buildFeatures.GEMINI_ENABLED, CODEX: buildFeatures.CODEX_ENABLED, CLAUDE: buildFeatures.CLAUDE_ENABLED,
       OPENCODE: buildFeatures.OPENCODE_ENABLED, COPILOT: buildFeatures.COPILOT_ENABLED, ANTIGRAVITY: buildFeatures.ANTIGRAVITY_ENABLED,
-      CUSTOM_ACP: buildFeatures.CUSTOM_ACP_ENABLED,
+      CUSTOM_ACP: buildFeatures.CUSTOM_ACP_ENABLED, WEBHOOKS: buildFeatures.WEBHOOKS_ENABLED, VCS_ADAPTERS: buildFeatures.VCS_ADAPTERS_ENABLED,
     }
     expect(Object.keys(exported).sort()).toEqual([...BUILD_FEATURE_NAMES].sort())
     // The same environment vite.config.ts read, so a run with an opt-in feature turned on also matches.

@@ -1,6 +1,7 @@
 import { returnToSubagentParent, subagentRouteFor, subscribeSubagentNavigation, subagentNavigationRevision, hasNativeSubagentLineage, subagentParentFor } from '../../utils/subagentNavigation'
 import { SnoozeMenu } from './SnoozeMenu'
 import { RowSubmenu } from './RowSubmenu'
+import { startNewChatInFolder } from './startNewChatInFolder'
 import { isCefContext, sendToCEF } from '../../ipc/cefBridge'
 import { useState, useRef, useEffect, useLayoutEffect, useSyncExternalStore, memo, useContext } from 'react'
 import type { FocusEvent as ReactFocusEvent, KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent, RefObject } from 'react'
@@ -52,6 +53,13 @@ function WorkingDuration({ startedAtMs }: { startedAtMs: number }) {
 
 const branchCache = new Map<string, string>()
 
+/** An SVN working copy's sidebar label: its repository path without `^/`, decoded (`branches/feature a`); '' when unknown. */
+export function svnSidebarBranch(location: string | undefined): string {
+  if (!location?.startsWith('^/')) return ''
+  const path = location.slice(2)
+  try { return decodeURIComponent(path) } catch { return path }
+}
+
 /** Cache branches by workspace scope; discard replies from a prior scope or refresh. */
 function useActivityBranch(session: Session | null | undefined, row: RefObject<HTMLDivElement>): string {
   const sessionId = session?.id
@@ -75,7 +83,8 @@ function useActivityBranch(session: Session | null | undefined, row: RefObject<H
     let cancelled = false
     void useAppStore.getState().getVcsCommitStatus(sessionId, 'git', { includeLineStats: false, contextOnly: true, requestId: `sidebar-branch:${scope}:${refresh}` }).then((status) => {
       if (cancelled) return
-      const next = status?.available && status.activeVcsType !== 'svn' ? status.branchOrRevision || '' : ''
+      // SVN shows where its working copy is switched to (`branches/x`, `trunk`), Git its checked-out branch.
+      const next = !status?.available ? '' : status.activeVcsType === 'svn' ? svnSidebarBranch(status.svnLocation) : status.branchOrRevision || ''
       branchCache.set(scope, next)
       setBranch({ scope, name: next })
     })
@@ -995,7 +1004,7 @@ export const SessionItem = memo(function SessionItem({ sessionId, session, famil
             />
           ) : <>
           {workspaceFolderId && <MenuItem className="uam-sb-menu-item" icon={<MessageSquarePlus size={13} aria-hidden />} label="New chat in this workspace"
-            onSelect={() => { setMenuPos(null); useAppStore.getState().setNewChatModalOpen(true, workspaceFolderId) }} />}
+            onSelect={() => { setMenuPos(null); void startNewChatInFolder(workspaceFolderId) }} />}
           <MenuItem className="uam-sb-menu-item" nativeDisabled disabled={!canReuseWorktree} icon={<MessageSquarePlus size={13} aria-hidden />} label="New chat in this worktree"
             onSelect={() => {
               const current = useAppStore.getState()

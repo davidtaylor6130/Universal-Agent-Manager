@@ -151,7 +151,8 @@ namespace uam::remote
 		                            std::string control_token);
 		bool WriteProcess(const std::string& session_id, std::string_view bytes,
 		                  std::string* error_out = nullptr,
-		                  std::string_view delivery_id = {});
+		                  std::string_view delivery_id = {},
+		                  const std::function<bool()>& interrupt = {});
 		bool CloseProcessInput(const std::string& session_id, std::string* error_out = nullptr);
 		bool PollProcess(const std::string& session_id, ProcessPollResult& result,
 		                 std::string* error_out = nullptr,
@@ -161,7 +162,8 @@ namespace uam::remote
 		                 bool* missing_out = nullptr);
 		bool AcknowledgeProcessOutput(const std::string& session_id,
 		                              const ProcessPollResult& result,
-		                              std::string* error_out = nullptr);
+		                              std::string* error_out = nullptr,
+		                              const std::function<bool()>& interrupt = {});
 		bool StopProcess(const std::string& session_id, std::string* error_out = nullptr, bool graceful = false, std::string* outcome_out = nullptr);
 		bool RemoveProcess(const std::string& session_id, std::string* error_out = nullptr);
 		/// <summary>Leased handoffs require a fresh, never-reused UUID and attach_if_exists=false.</summary>
@@ -241,6 +243,9 @@ namespace uam::remote
 		/// Reads one exact immutable native transcript, releasing its bounded runner snapshot on success or cancellation.
 		bool ReadNativeHistory(const std::string& provider, const std::string& session, const std::string& workspace,
 		    nlohmann::json& snapshot, std::string* error_out = nullptr, std::stop_token stop_token = {}, const std::string& agent_id = {});
+		/// Lists the root sessions Claude Code, Gemini or Copilot stored for one workspace on this host. A helper
+		/// without the call reports `unsupported_out` and no error: its histories are simply not listed.
+		bool ListNativeHistorySessions(const std::string& provider, const std::string& workspace, nlohmann::json& listing, bool* unsupported_out = nullptr, std::string* error_out = nullptr, std::stop_token stop_token = {});
 #if UAM_ENABLE_RUNTIME_GEMINI_CLI
 		/// Lists the attested Gemini child journals stored under one exact parent session on this host.
 		bool ListGeminiChildren(const std::string& session, const std::string& workspace, nlohmann::json& listing, std::string* error_out = nullptr, std::stop_token stop_token = {});
@@ -302,6 +307,7 @@ namespace uam::remote
 		bool m_safePathInspection = false;
 		bool m_contextRead = false;
 		bool m_providerHistoryRead = false;
+		std::vector<std::string> m_providerHistorySessions;
 #if UAM_ENABLE_RUNTIME_GEMINI_CLI
 		bool m_providerHistoryChildren = false;
 #endif

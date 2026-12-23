@@ -6,7 +6,7 @@ import { reportAppFailure } from '../../utils/appFailure'
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, useMemo, useSyncExternalStore } from 'react'
 import type { MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent, ReactNode, RefObject } from 'react'
 import { automationStartPending, subscribeOutgoingAttempts } from '../../utils/outgoingMessagePresentation'
-import { Check, Plus, Folder as FolderIcon, FolderOpen as FolderOpenIcon, FolderSync, X, MoreHorizontal, MessageSquarePlus, Pencil, Trash2, TriangleAlert, ChevronRight, Library, SearchX, RefreshCw, Monitor, Server } from 'lucide-react'
+import { Check, Plus, Folder as FolderIcon, FolderOpen as FolderOpenIcon, FolderSync, X, MoreHorizontal, MessageSquarePlus, Pencil, Trash2, TriangleAlert, ChevronRight, Library, SearchX, RefreshCw, Monitor, Server, SlidersHorizontal } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import { useAppStore, type AcpAttentionKind } from '../../store/useAppStore'
 import type { AppState } from '../../store/storeTypes'
@@ -17,7 +17,7 @@ import { chatRowStatusText } from './chatRowStatus'
 import { sidebarIconPaint } from './sidebarIconPaint'
 import { DeleteConfirmDialog, chatDeleteFailure, countLabel, relatedBranchContents } from './DeleteConfirmDialog'
 import './sidebar.css'
-import { Button, ConfirmDialog, IconButton, MenuItem, MenuSelect, Notice, ProgressFill, RowButton, Tooltip, ViewportMenu } from '../ui'
+import { Button, ConfirmDialog, Dialog, IconButton, MenuItem, MenuSelect, Notice, ProgressFill, RowButton, Tooltip, ViewportMenu } from '../ui'
 import {
   type ChatSearchFilters,
   type ChatSearchFilterContext,
@@ -30,6 +30,7 @@ import type { Folder, Session, WorkspaceFolderRecoveryPreview } from '../../type
 import { chatGridLeaves, chatPaneColors, readChatGridLayout, setChatInLeaf, subscribeChatGridLayout, writeChatGridLayout } from '../../utils/chatGridStorage'
 import { CollectionMenuItems, moveFolderToCollection } from './CollectionMenuItems'
 import { RowSubmenu } from './RowSubmenu'
+import { startNewChatInFolder } from './startNewChatInFolder'
 import { applyManualOrder, ChatSortContext, glideAfter, isSorting, MAX_SORTED_CHATS, startSortableDrag, type ChatSortList } from './sortableDrag'
 import { ChatSelectionContext, MenuDivider, SingleOnlyMenuItem, type ChatSelection } from './bulkActions'
 import { runForEach, type BulkTarget } from '../../utils/runForEach'
@@ -38,7 +39,7 @@ import { canNestCollection, collectionPath, collectionSubtreeIds } from '../../u
 import { fromViewportMenu } from '../../utils/modalFocus'
 import { isAbsoluteRemoteWorkspace, isRemoteDirectoryBrowseAvailable, isSshHost } from '../../utils/remoteWorkspace'
 import { RemoteDirectoryBrowser } from './RemoteDirectoryBrowser'
-import { Overlay, usePresence } from '../ui/Overlay'
+import { usePresence } from '../ui/Overlay'
 import { SSH_ENABLED } from '../../config/buildFeatures'
 
 interface FolderTreeProps {
@@ -197,7 +198,6 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
   const deleteFolder        = useAppStore((s) => s.deleteFolder)
   const rescanFolderChats    = useAppStore((s) => s.rescanFolderChats)
   const browseFolderDirectory = useAppStore((s) => s.browseFolderDirectory)
-  const setNewChatModalOpen = useAppStore((s) => s.setNewChatModalOpen)
   const reorderFolders = useAppStore((s) => s.reorderFolders)
   const reorderResourceReferences = useAppStore((s) => s.reorderResourceReferences)
   const createResourceCollection = useAppStore((s) => s.createResourceCollection)
@@ -298,19 +298,6 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
       document.removeEventListener('keydown', closeOnEscape)
     }
   }, [unsortedMenuPoint])
-
-  useEffect(() => {
-    if (!recoveryDialogOpen) return
-    recoveryDialogRef.current?.focus()
-    const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || recoveryApplying) return
-      recoveryRequestRef.current++
-      setRecoveryDialogOpen(false)
-      unsortedMenuTriggerRef.current?.focus()
-    }
-    window.addEventListener('keydown', closeOnEscape)
-    return () => window.removeEventListener('keydown', closeOnEscape)
-  }, [recoveryApplying, recoveryDialogOpen])
 
   useEffect(() => {
     if (addingFolder || addingCollection) {
@@ -965,27 +952,36 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
   const saveChatOrder = (list: ChatSortList, ids: string[]) => useAppStore.getState().setSidebarChatOrder(list,
     list === 'pinned' ? [...ids, ...pinnedChatOrder.filter((id) => !ids.includes(id))] : ids)
   chatSortRef.current = {
-    start: (list, sessionId, event) => startSortableDrag(event, {
-      // Dragging a Pinned or Active chat onto a chat pane still opens it there, as dragging any chat row does.
-      targetAt: (x, y) => {
-        const leafId = document.elementFromPoint?.(x, y)?.closest<HTMLElement>('[data-leaf-id]')?.dataset.leafId
-        return leafId ? `pane:${leafId}` : null
-      },
-      onTargetChange: (target) => showPaneDropTarget(target?.slice('pane:'.length) ?? null),
-      onStart: () => setMoveAnnouncement(`Moving ${chatName(sessionId)}. Press Escape to cancel.`),
-      onCancel: () => setMoveAnnouncement(`Move of ${chatName(sessionId)} cancelled`),
-      onDrop: async ({ order, target }) => {
-        if (target !== null) {
-          writeChatGridLayout(setChatInLeaf(readChatGridLayout(), sessionId, target.slice('pane:'.length)))
-          useAppStore.getState().setActiveSession(sessionId)
-          setMoveAnnouncement(`${chatName(sessionId)} opened in the pane`)
-          return true
-        }
-        const saved = await saveChatOrder(list, order)
-        if (saved) announceChatPosition(sessionId, order)
-        return saved
-      },
-    }),
+    start: (list, sessionId, event) => {
+      const announceCancel = () => setMoveAnnouncement(`Move of ${chatName(sessionId)} cancelled`)
+      startSortableDrag(event, {
+        // Dragging a Pinned or Active chat onto a chat pane still opens it there, as dragging any chat row does.
+        // Only its own section (header and list) sorts, along with the gaps between sections; anywhere else
+        // ('outside') holds the order, and dropping there changes nothing.
+        targetAt: (x, y) => {
+          const under = document.elementFromPoint?.(x, y)
+          const leafId = under?.closest<HTMLElement>('[data-leaf-id]')?.dataset.leafId
+          if (leafId) return `pane:${leafId}`
+          return under && (under === treeRef.current || chatListElement(list)?.parentElement?.contains(under)) ? null : 'outside'
+        },
+        label: chatName(sessionId),
+        onTargetChange: (target) => showPaneDropTarget(target?.startsWith('pane:') ? target.slice('pane:'.length) : null),
+        onStart: () => setMoveAnnouncement(`Moving ${chatName(sessionId)}. Press Escape to cancel.`),
+        onCancel: announceCancel,
+        onDrop: async ({ order, target }) => {
+          if (target === 'outside') { announceCancel(); return false }
+          if (target !== null) {
+            writeChatGridLayout(setChatInLeaf(readChatGridLayout(), sessionId, target.slice('pane:'.length)))
+            useAppStore.getState().setActiveSession(sessionId)
+            setMoveAnnouncement(`${chatName(sessionId)} opened in the pane`)
+            return true
+          }
+          const saved = await saveChatOrder(list, order)
+          if (saved) announceChatPosition(sessionId, order)
+          return saved
+        },
+      })
+    },
     move: (list, sessionId, direction) => {
       if (isSorting()) return
       const ids = [...chatSortIds[list]]
@@ -1069,7 +1065,7 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
       onCommitRename={() => commitRenameFolder(folder.id)}
       onCancelEdit={() => setEditingFolderId(null)}
       onChooseDirectory={() => void chooseEditFolderDirectory()}
-      onCreateChat={() => setNewChatModalOpen(true, folder.id)}
+      onCreateChat={() => void startNewChatInFolder(folder.id)}
       sessionsById={sessionsById}
       familySessionIdsByRootId={familySessionIdsByRootId}
       selectedSessionIds={selectedSessionIds}
@@ -1990,32 +1986,28 @@ function WorkspaceFolderRecoveryModal({
   const hasResults = (preview?.groups.length ?? 0) > 0 || attentionSections.length > 0
 
   return (
-    <Overlay open zIndex={80} onBackdropMouseDown={() => { if (!applying) onCancel() }}>
-      <div
-        ref={dialogRef}
-        role="dialog"
-        aria-modal="true"
-        aria-label="Rebuild workspace folders"
-        tabIndex={-1}
-        className="flex max-h-[calc(100vh-2rem)] w-full max-w-2xl flex-col overflow-hidden rounded-xl"
-        style={{ background: 'var(--surface)', border: '1px solid var(--border-bright)', boxShadow: 'var(--elev-3)' }}
-      >
-        <div className="flex items-start justify-between gap-4 px-5 py-4" style={{ borderBottom: '1px solid var(--border)' }}>
-          <div>
-            <div className="text-sm font-semibold" style={{ color: 'var(--text)' }}>Rebuild workspace folders</div>
-            <div className="mt-1 text-xs" style={{ color: 'var(--text-3)' }}>Review what will change before organising Unsorted chats.</div>
-          </div>
-          <IconButton icon={<X size={16} />} label="Close workspace recovery" disabled={applying} onClick={onCancel} />
-        </div>
-
-        <div className="min-h-0 flex-1 overflow-y-auto p-5">
+    <Dialog size="lg" zIndex={80} panelRef={dialogRef} busy={applying} label="Rebuild workspace folders" title="Rebuild workspace folders" closeLabel="Close workspace recovery"
+      description="Review what will change before organising Unsorted chats." onClose={onCancel}
+      actions={<>
+        {unavailableIds.length > 0 && (
+          <Button variant="danger" size="sm" disabled={applying} onClick={() => onDeleteUnavailable(unavailableIds)}>
+            Delete {unavailableIds.length} unavailable…
+          </Button>
+        )}
+        <Button variant="ghost" size="sm" disabled={applying} onClick={onCancel}>Keep unchanged</Button>
+        <Button variant="primary" size="sm" loading={applying} disabled={loading || readyChatCount === 0} onClick={onApply}>
+          {newFolderCount > 0
+            ? `Create ${newFolderCount} folder${newFolderCount === 1 ? '' : 's'} and organise ${readyChatCount} chat${readyChatCount === 1 ? '' : 's'}`
+            : `Organise ${readyChatCount} chat${readyChatCount === 1 ? '' : 's'}`}
+        </Button>
+      </>}>
           {loading && (
             <div role="status" className="flex items-center gap-2 rounded-md p-3 text-sm" style={{ color: 'var(--text-2)', background: 'var(--surface-up)', border: '1px solid var(--border)' }}>
               <FolderSync size={16} aria-hidden />
               Checking saved workspace locations…
             </div>
           )}
-          {error && <div role="alert" className="rounded-md p-3 text-sm" style={{ color: 'var(--error)', background: 'var(--surface-up)', border: '1px solid var(--border)' }}>{error}</div>}
+          {error && <Notice tone="error" title="Recovery check failed" dismissible={false}>{error}</Notice>}
           {!loading && preview && (
             <div className="grid gap-4">
               {preview.groups.length > 0 && (
@@ -2067,23 +2059,7 @@ function WorkspaceFolderRecoveryModal({
               {!hasResults && <div className="rounded-md p-4 text-center text-sm" style={{ color: 'var(--text-3)', background: 'var(--surface-up)', border: '1px solid var(--border)' }}>No Unsorted chats need workspace recovery.</div>}
             </div>
           )}
-        </div>
-
-        <div className="flex flex-wrap items-center justify-end gap-2 px-5 py-4" style={{ borderTop: '1px solid var(--border)' }}>
-          {unavailableIds.length > 0 && (
-            <Button variant="danger" size="sm" disabled={applying} onClick={() => onDeleteUnavailable(unavailableIds)}>
-              Delete {unavailableIds.length} unavailable…
-            </Button>
-          )}
-          <Button variant="ghost" size="sm" disabled={applying} onClick={onCancel}>Keep unchanged</Button>
-          <Button variant="primary" size="sm" loading={applying} disabled={loading || readyChatCount === 0} onClick={onApply}>
-            {newFolderCount > 0
-              ? `Create ${newFolderCount} folder${newFolderCount === 1 ? '' : 's'} and organise ${readyChatCount} chat${readyChatCount === 1 ? '' : 's'}`
-              : `Organise ${readyChatCount} chat${readyChatCount === 1 ? '' : 's'}`}
-          </Button>
-        </div>
-      </div>
-    </Overlay>
+    </Dialog>
   )
 }
 
@@ -2319,6 +2295,7 @@ const FolderRow = memo(function FolderRow({
           className="fixed z-50 rounded-md py-1 animate-fade-in"
           style={{
             minWidth: 168,
+            maxWidth: 280,
             background: 'var(--surface-up)',
             border: '1px solid var(--border-bright)',
             boxShadow: 'var(--elev-2)',
@@ -2334,7 +2311,8 @@ const FolderRow = memo(function FolderRow({
             <SingleOnlyMenuItem noun="workspace" icon={<Pencil size={14} aria-hidden />} label="Rename folder" />
             <FolderMenuItem icon={<Trash2 size={14} aria-hidden />} label={`Delete ${selectionTargets.length} workspaces…`} danger onClick={() => { setMenuPos(null); onDelete() }} />
           </> : <>
-          <FolderMenuItem icon={<MessageSquarePlus size={14} aria-hidden />} label="New chat" onClick={() => { setMenuPos(null); onCreateChat() }} />
+          <FolderMenuItem icon={<MessageSquarePlus size={14} aria-hidden />} label={`New chat in ${folder.name}`} onClick={() => { setMenuPos(null); onCreateChat() }} />
+          {(folder.executionHostId || 'local') === 'local' && <FolderMenuItem icon={<SlidersHorizontal size={14} aria-hidden />} label="New chat with options…" onClick={() => { setMenuPos(null); useAppStore.getState().setNewChatModalOpen(true, folder.id) }} />}
           <CollectionMenuItems target={folder.id} label={folder.name} onAdded={() => setMenuPos(null)} />
           <FolderMenuItem icon={<RefreshCw size={14} aria-hidden />} label="Review chats" onClick={() => { setMenuPos(null); onRescan() }} />
           <FolderMenuItem icon={<Pencil size={14} aria-hidden />} label="Change workspace icon" onClick={() => { setMenuPos(null); iconPicker.open('workspace', folder.id, folder.name) }} />

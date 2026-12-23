@@ -1,9 +1,9 @@
 /** Build feature names in CMake's canonical order (cmake/build_features.cmake). */
-export const BUILD_FEATURE_NAMES = ['COMPUTER_USE', 'SSH', 'MOBILE_COMPANION', 'GEMINI', 'CODEX', 'CLAUDE', 'OPENCODE', 'COPILOT', 'ANTIGRAVITY', 'CUSTOM_ACP'] as const
+export const BUILD_FEATURE_NAMES = ['COMPUTER_USE', 'SSH', 'MOBILE_COMPANION', 'GEMINI', 'CODEX', 'CLAUDE', 'OPENCODE', 'COPILOT', 'ANTIGRAVITY', 'CUSTOM_ACP', 'WEBHOOKS', 'VCS_ADAPTERS'] as const
 export type BuildFeatureName = typeof BUILD_FEATURE_NAMES[number]
 
-/** Opt-in features: off unless the build turns them on (the best-effort Custom ACP agent, #523). */
-const OPT_IN_FEATURES: ReadonlySet<BuildFeatureName> = new Set(['CUSTOM_ACP'])
+/** Opt-in features: off unless the build turns them on (the best-effort Custom ACP agent, #523; webhook triggers, #518; VCS adapters, #522). */
+const OPT_IN_FEATURES: ReadonlySet<BuildFeatureName> = new Set(['CUSTOM_ACP', 'WEBHOOKS', 'VCS_ADAPTERS'])
 
 /**
  * Vite `define` constants (`__UAM_FEATURE_<NAME>__`) from CMake's normalised UAM_FEATURE_<NAME>=0|1 environment.

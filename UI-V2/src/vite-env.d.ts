@@ -15,3 +15,5 @@ declare const __UAM_FEATURE_OPENCODE__: boolean
 declare const __UAM_FEATURE_COPILOT__: boolean
 declare const __UAM_FEATURE_ANTIGRAVITY__: boolean
 declare const __UAM_FEATURE_CUSTOM_ACP__: boolean
+declare const __UAM_FEATURE_WEBHOOKS__: boolean
+declare const __UAM_FEATURE_VCS_ADAPTERS__: boolean

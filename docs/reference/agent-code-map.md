@@ -37,6 +37,7 @@ src/                                 C++ backend (CMake target: universal_agent_
     svn_history.*                    SVN log paging, per-revision patch, update, conflict leftovers and resolve, status parsing and branch origin behind the SVN provider
     svn_failure.*                    One-line SVN failure messages (credentials, out of date, most specific E line); sanitised svn error lines to the log
     svn_branch_service.* / svn_branch_process.cpp  Composer SVN folder discovery and switch; RunSvn-backed runner
+    svn_git_mirror_service.* / svn_git_mirror_process.cpp  SVN through a Git mirror (#521): create, ignore rules, Pull; argv-only runner
   cef/
     uam_cef_app.*                    Browser-process CefApp, command line switches
     uam_cef_renderer_app.*           Subprocess CefApp, renderer router (window.cefQuery)
@@ -136,6 +137,7 @@ Current bridge actions, grouped by domain (the live dispatch table is `UamQueryH
 | `getVcsFileDiff` | Return a file diff for the commit panel |
 | `commitVcsChanges` | Commit staged changes |
 | `resolveVcsConflict` | Mark one conflicted SVN path resolved (`working`, `theirs-full` or `mine-full`) |
+| `mergeVcsBranch` | List what the workspace can merge from (`sources`), merge a local branch into the chat's current Git branch (`branch`), or abort the merge in progress (`abort`) |
 | `getVcsHistory` | Return one page of revision history for the commit panel |
 | `getVcsRevisionDiff` | Return the patch one revision applied to a path |
 | `updateVcsWorkspace` | Update the working copy to the latest revision |
@@ -195,6 +197,7 @@ CMake options (all default `ON`):
 -DUAM_ENABLE_RUNTIME_CLAUDE_CLI=ON
 -DUAM_ENABLE_RUNTIME_OPENCODE_CLI=ON
 -DUAM_ENABLE_RUNTIME_COPILOT_CLI=ON
+-DUAM_ENABLE_RUNTIME_ANTIGRAVITY_CLI=ON
 ```
 
 Disabling a flag excludes that runtime from the registry. Removed runtime flags for old structured providers, Ollama, and RAG intentionally fail configuration.
@@ -226,7 +229,7 @@ Builds/Release/universal_agent_manager.exe   (CEF's bootstrap.exe; loads univers
 Tests:
 
 ```bash
-cmake -S . -B Builds/tests -DCMAKE_BUILD_TYPE=Debug -DUAM_BUILD_TESTS=ON
+cmake -S . -B Builds/tests -DCMAKE_BUILD_TYPE=Debug -DUAM_BUILD_TESTS=ON -DUAM_PACKAGE_REMOTE_RUNNERS=OFF
 cmake --build Builds/tests --config Debug
 ctest --test-dir Builds/tests -C Debug --output-on-failure
 ```

@@ -132,6 +132,16 @@ namespace uam::acp_detail
 			const bool undelivered_prompt = session.prompt_request_id == 0 && !session.queued_prompt.empty();
 			const bool model_discovery_only = session.model_discovery_only;
 			std::string queued_prompt = undelivered_prompt ? session.queued_prompt : std::string{};
+			// An undelivered review waits for the fresh transport as the same private review, not as an ordinary prompt.
+			const bool undelivered_review = undelivered_prompt && session.goal_review_turn;
+			const bool goal_internal_session = session.goal_internal_session;
+			const std::string goal_turn_kind = session.goal_turn_kind;
+			const std::string goal_turn_model_id = session.goal_turn_model_id;
+			const bool goal_review_scheduled = session.goal_review_scheduled;
+			const std::string goal_review_goal_id = session.goal_review_goal_id;
+			const std::string goal_review_user_prompt = session.goal_review_user_prompt;
+			const std::string goal_review_assistant_text = session.goal_review_assistant_text;
+			const auto goal_review_decision = session.goal_review_decision;
 			std::deque<AcpQueuedUserPromptState> queued_prompts = std::move(session.queued_user_prompts);
 			(void)FinalizeActiveAcpToolCallsAsFailed(chat, session);
 			FailAcpTurnOrSession(session, &chat, message);
@@ -155,6 +165,18 @@ namespace uam::acp_detail
 			}
 			session.running = false;
 			ResetAcpRuntimeState(app, session, chat);
+			if (undelivered_review)
+			{
+				session.goal_internal_session = goal_internal_session;
+				session.goal_review_turn = true;
+				session.goal_turn_kind = goal_turn_kind;
+				session.goal_turn_model_id = goal_turn_model_id;
+				session.goal_review_scheduled = goal_review_scheduled;
+				session.goal_review_goal_id = goal_review_goal_id;
+				session.goal_review_user_prompt = goal_review_user_prompt;
+				session.goal_review_assistant_text = goal_review_assistant_text;
+				session.goal_review_decision = goal_review_decision;
+			}
 			if (model_discovery_only)
 			{
 				session.model_discovery_only = false;

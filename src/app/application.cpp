@@ -948,8 +948,8 @@ bool Application::InitializeState()
 	m_app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
 #if UAM_ENABLE_RUNTIME_CUSTOM_ACP
 	{
-		// The custom agent's launch comes only from the file its Settings form writes in this data folder.
-		uam::custom_acp::AgentConfig custom_acp;
+		// The custom agents' launches come only from the file their Settings form writes in this data folder.
+		std::vector<uam::custom_acp::AgentConfig> custom_acp;
 		std::string custom_acp_error;
 		if (!uam::custom_acp::Load(m_app.data_root, custom_acp, &custom_acp_error))
 		{
@@ -960,12 +960,8 @@ bool Application::InitializeState()
 		ApplyCustomAcpConfiguration(m_app.provider_profiles, std::move(custom_acp));
 	}
 #endif
-	if (!uam::RecoverPendingDeletionTransaction(m_app))
-	{
-		uam::diagnostics::Write(m_app.status_line);
-		m_exitCode = 1;
-		return false;
-	}
+	// Anything that still cannot be removed stays recorded and hidden, and is shown as a notice; it never stops the start.
+	(void)uam::RecoverPendingDeletionTransaction(m_app);
 	const std::chrono::steady_clock::time_point settings_finished = std::chrono::steady_clock::now();
 	ProviderCliCompatibilityService().StartVersionCheck(m_app, false);
 	const std::chrono::steady_clock::time_point compatibility_finished = std::chrono::steady_clock::now();
@@ -990,6 +986,7 @@ bool Application::InitializeState()
 	m_app.pending_legacy_data_roots = uam::LocalChatBundleService::PendingLegacyDataRoots(
 	    m_app.data_root, m_platformServices->path_service.DefaultDataRootPath(), executable_path);
 	m_app.folders = ChatFolderStore::Load(m_app.data_root, &m_app.folders_load, uam::io::StoreFenceMode::Arm);
+	uam::HidePendingDeletionFolders(m_app.data_root, m_app.folders);
 	std::string shell_action_warning;
 	m_app.shell_actions = ShellActionService::Load(m_app.data_root, {}, &shell_action_warning, &m_app.shell_actions_unreadable);
 	if (!shell_action_warning.empty())

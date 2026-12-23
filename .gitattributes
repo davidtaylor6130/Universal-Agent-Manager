@@ -1,2 +1,6 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+# These must run whichever computer checked the folder out, such as one source folder on a share used by both.
+*.sh text eol=lf
+*.command text eol=lf
+*.bat text eol=crlf

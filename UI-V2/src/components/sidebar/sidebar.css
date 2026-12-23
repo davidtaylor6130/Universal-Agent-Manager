@@ -19,10 +19,21 @@
 [data-sorting] > [data-sort-id]:not([data-sort-dragging]) { transition: transform var(--dur-base) var(--ease); }
 [data-drop-collection-id] { transition: background var(--dur-fast) var(--ease); }
 .uam-sb-drop-target { background: var(--sidebar-item-hover); outline: 1px solid var(--accent); outline-offset: -1px; }
+/* A chat dragged off its list follows the pointer as its title (sortableDrag.ts), since the sidebar clips the row. */
+.uam-sb-drag-chip {
+  position: fixed; left: 0; top: 0; z-index: 2000; pointer-events: none;
+  max-width: 240px; padding: 4px 8px; border-radius: 6px;
+  overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+  font-size: var(--fs-sm); color: var(--text); background: var(--surface);
+  box-shadow: var(--elev-2), 0 0 0 1px var(--border);
+  transition: opacity var(--dur-fast) var(--ease), scale var(--dur-fast) var(--ease);
+}
+@starting-style { .uam-sb-drag-chip { opacity: 0; scale: 0.9; } }
 @media (forced-colors: active) {
   /* Forced colours drop the lift shadow; an outline keeps the dragged row distinct. */
   [data-sort-dragging] { outline: 1px solid Highlight; }
   .uam-sb-drop-target { outline-color: Highlight; }
+  .uam-sb-drag-chip { outline: 1px solid Highlight; }
 }
 /* The collapse clips during its animation, so everything inside draws the focus ring inside its own shape. */
 .uam-sb-collapse__inner :focus-visible { outline-offset: var(--focus-inset); }

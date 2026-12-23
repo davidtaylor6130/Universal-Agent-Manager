@@ -2,6 +2,7 @@
 #include "common/provider/excluded_provider_data.h"
 
 #include "app/runtime_orchestration_services.h"
+#include "app/chat_lifecycle_service.h"
 
 #include "common/chat/chat_folder_store.h"
 #include "common/chat/chat_ids.h"
@@ -9,6 +10,7 @@
 #include "common/chat/message_attachment_sources.h"
 #include "common/chat/native_chat_identity.h"
 #include "common/chat/native_attachment_assets.h"
+#include "common/memory/memory_levels.h"
 #include "common/paths/app_paths.h"
 #include "common/paths/path_utils.h"
 #include "common/paths/workspace_root.h"
@@ -45,6 +47,7 @@ namespace uam
 		constexpr std::size_t kMaxTotalChatBytes = 256ULL * 1024ULL * 1024ULL;
 		constexpr std::size_t kMaxNativeMetadataBytes = 1024U * 1024U;
 		constexpr std::string_view kLegacyImportLedgerFilename = "legacy-data-imports.json";
+		constexpr const char* kMemoryLevelField = "memory_level"; // As saved by ChatRepository.
 		constexpr std::size_t kMaxLegacyChatBytes = 256ULL * 1024ULL * 1024ULL; // Matches the repository chat limit.
 
 		// legacy-data-imports.json: copied and declined ("Brand new") sources plus every chat/folder ID
@@ -512,6 +515,8 @@ namespace uam
 			{
 				return {};
 			}
+			const PendingDeletionItems pending_deletion = ReadPendingDeletionItems(data_root);
+			std::erase_if(chat_ids, [&](const std::string& id) { return pending_deletion.chat_ids.contains(id); });
 #if !UAM_ALL_PROVIDERS_INCLUDED
 			{
 				// Export reads the disk itself, so it leaves out the chats this build hides; they stay on disk unchanged.
@@ -905,14 +910,18 @@ namespace uam
 			chat.uam_control_enabled = false;
 			chat.command_safety_tier = "off";
 			chat.extra_flags.clear();
-			chat.memory_enabled = false;
-			chat.memory_level = "off";
 			chat.memory_last_processed_message_count = 0;
 			chat.memory_last_processed_at.clear();
 			chat.small_model_mode = false;
 			chat.goals.clear();
 			chat.active_goal_id.clear();
 			chat.uam_control_audit.clear();
+		}
+
+		/// <summary>For an imported chat saved without a memory level. The loader gives this computer's own old chats Strict.</summary>
+		void FollowMemorySettings(ChatSession& chat)
+		{
+			if (chat.memory_enabled) chat.memory_level = uam::memory_levels::kDefault;
 		}
 	} // namespace
 
@@ -1052,6 +1061,8 @@ namespace uam
 
 			std::unordered_set<std::string> used_ids;
 			AppendStoredChatIds(data_root, used_ids, result.warnings);
+			// An unfinished deletion removes by ID, so an imported chat must not take one of its IDs.
+			used_ids.merge(ReadPendingDeletionItems(data_root).chat_ids);
 			std::unordered_map<std::string, std::string> id_map;
 			for (ImportCandidate& candidate : candidates)
 			{
@@ -1083,7 +1094,8 @@ namespace uam
 					return result;
 				}
 			}
-			const std::vector<ChatFolder> folders = ChatFolderStore::Load(data_root);
+			std::vector<ChatFolder> folders = ChatFolderStore::Load(data_root);
+			HidePendingDeletionFolders(data_root, folders);
 			// Complete validation of every incoming original happened above. Prepare
 			// all destination generations before publishing the first chat, binding
 			// each batch to the exact collision-resolved UAM identity.
@@ -1094,6 +1106,7 @@ namespace uam
 				candidate.chat.id = candidate.imported_id;
 				candidate.chat.title = candidate.imported_title;
 				StripImportedExecutionAuthority(candidate.chat);
+				if (!candidate.document.contains(kMemoryLevelField)) FollowMemorySettings(candidate.chat);
 				if (const ChatFolder* folder = uam::FindImportedWorkspaceFolder(folders, uam::paths::PathFromUtf8(uam::strings::Trim(candidate.chat.workspace_directory))))
 					candidate.chat.folder_id = folder->id;
 				candidate.document["id"] = candidate.imported_id;
@@ -1192,6 +1205,7 @@ namespace uam
 			uam::io::StoreLoadResult legacy_folders_load;
 			std::vector<ChatFolder> folders = ChatFolderStore::Load(data_root, &current_folders_load);
 			std::vector<ChatFolder> legacy_folders = ChatFolderStore::Load(legacy_root, &legacy_folders_load);
+			const PendingDeletionItems pending_deletion = ReadPendingDeletionItems(data_root);
 			const std::size_t existing_folder_count = folders.size();
 			// A damaged workspace file on either side is reported, never merged from a partial read. No chats are
 			// copied either, since they could name workspaces that were not imported; retry at the next start.
@@ -1202,7 +1216,7 @@ namespace uam
 			}
 			for (ChatFolder& folder : legacy_folders)
 			{
-				if (!LedgerContains(*imported_folders, folder.id) &&
+				if (!LedgerContains(*imported_folders, folder.id) && !pending_deletion.folder_ids.contains(folder.id) &&
 				    std::none_of(folders.begin(), folders.end(), [&](const ChatFolder& existing) { return existing.id == folder.id; }))
 					folders.push_back(std::move(folder));
 			}
@@ -1228,7 +1242,7 @@ namespace uam
 				if (!uam::paths::IsRegularFileWithExtensionNoThrow(*it, ".json") || !uam::chat_ids::IsSafeStorageChatId(id)) continue;
 				++result.total_count;
 				const fs::path stored = AppPaths::UamChatFilePath(data_root, id);
-				if (LedgerContains(*imported_chats, id) || uam::paths::PathExistsNoThrow(stored) || uam::paths::PathExistsNoThrow(uam::io::MakeBackupPath(stored))) continue;
+				if (LedgerContains(*imported_chats, id) || pending_deletion.chat_ids.contains(id) || uam::paths::PathExistsNoThrow(stored) || uam::paths::PathExistsNoThrow(uam::io::MakeBackupPath(stored))) continue;
 				LocalChatBundleImportItem item;
 				item.source_id = id;
 				item.imported_id = id;
@@ -1239,6 +1253,10 @@ namespace uam
 				    tombstones->contains(chat_identity::NativeIdentityKeyForHistoryImport(*chat)))
 					continue; // Provider sessions the user already deleted here stay deleted.
 				if (chat) item.imported_title = chat->title;
+				// Quotes inside message text are escaped, so this finds only a saved field.
+				std::string saved_text;
+				if (chat && uam::io::TryReadTextFile(it->path(), saved_text, kMaxLegacyChatBytes) &&
+				    saved_text.find('"' + std::string(kMemoryLevelField) + '"') == std::string::npos) FollowMemorySettings(*chat);
 				item.imported = chat && chat->id == id && ChatRepository::SaveChatIfAbsent(data_root, *chat);
 				if (item.imported)
 				{

@@ -1,4 +1,5 @@
 #include "test_harness.h"
+#include "common/memory/memory_policy.h"
 #include "app/chat_lifecycle_service.h"
 #include "app/opencode_import_stream.h"
 #include "app/startup_native_import_service.h"
@@ -6,6 +7,7 @@
 #include "common/provider/copilot_native_history.h"
 #include "common/provider/native_agent_history.h"
 #include "common/provider/opencode_v2_session.h"
+#include "common/utils/diagnostic_log.h"
 
 #include <thread>
 
@@ -135,6 +137,11 @@ UAM_TEST(NativeSubchatImportFollowsParentLinksNestedChildrenAndIsIdempotent)
 		for (const auto& candidate : ready.candidates) UAM_ASSERT(candidate.native_session_id == "ses_parent" || candidate.native_session_id == "ses_other");
 		const auto parent_row = std::ranges::find_if(ready.candidates, [](const auto& candidate) { return candidate.native_session_id == "ses_parent"; });
 		std::string error;
+		// An import would wait for chats a refused deletion still holds, and another try at that deletion for the import.
+		fixture.app.pending_deletion = uam::PendingDeletion{"Nothing was deleted yet.", 1, false, {"chat-held"}};
+		UAM_ASSERT(!service.Decide(fixture.app, ready.generation, {parent_row->candidate_id}, {}, &error));
+		UAM_ASSERT(error.find("Try again") != std::string::npos);
+		fixture.app.pending_deletion.reset();
 		UAM_ASSERT(service.Decide(fixture.app, ready.generation, {parent_row->candidate_id}, {}, &error));
 		fixture.Wait(service);
 		UAM_ASSERT_EQ(Joined(service.Snapshot().errors), std::string{});
@@ -146,6 +153,13 @@ UAM_TEST(NativeSubchatImportFollowsParentLinksNestedChildrenAndIsIdempotent)
 	UAM_ASSERT(fixture.Chat("ses_parent")->subagent_parent_chat_id.empty());
 	fixture.AssertLinked("ses_child", "ses_parent");
 	fixture.AssertLinked("ses_grandchild", "ses_child");
+	// Both sub-chats follow the memory level of the chat they came with.
+	fixture.app.settings.memory_level_default = "strict";
+	UAM_ASSERT_EQ(uam::memory_policy::Resolve(fixture.app, *fixture.Chat("ses_grandchild")), std::string("strict"));
+	for (ChatSession& chat : fixture.app.chats)
+		if (chat.native_session_id == "ses_parent") chat.memory_level = "off";
+	UAM_ASSERT_EQ(uam::memory_policy::Resolve(fixture.app, *fixture.Chat("ses_child")), std::string("off"));
+	UAM_ASSERT_EQ(uam::memory_policy::Resolve(fixture.app, *fixture.Chat("ses_grandchild")), std::string("off"));
 	// The parent hint is discovery data only; the saved link is the UAM parent, never a native ID.
 	UAM_ASSERT(ReadFile(AppPaths::UamChatFilePath(fixture.app.data_root, fixture.Chat("ses_child")->id)).find("native_parent_session_id") == std::string::npos);
 
@@ -489,6 +503,10 @@ UAM_TEST(NativeSubchatImportClaudeSubagentJournalsFollowTheirSession)
 	UAM_ASSERT(uam::io::WriteTextFile(project / kParentId / "subagents" / ("agent-" + agent + ".jsonl"), JsonLines({
 	    row("user", "c1", nullptr, "Inspect the tests", agent), row("assistant", "c2", "c1", "Child answer", agent)})));
 	const std::string child_id = uam::native_agents::BuildHistoryId("claude-cli", kParentId, agent, "local");
+	const fs::path log = fixture.temp.root / "uam.log";
+	std::string error;
+	UAM_ASSERT(uam::diagnostics::StartFileLog(log, error, 0));
+	struct StopLog { ~StopLog() { uam::diagnostics::StopFileLog(); } } stop_log;
 
 	uam::StartupNativeImportService service([](const uam::StartupNativeImportScanRequest&, std::stop_token stop)
 	{
@@ -496,13 +514,17 @@ UAM_TEST(NativeSubchatImportClaudeSubagentJournalsFollowTheirSession)
 	});
 	const auto ready = fixture.Scan(service);
 	UAM_ASSERT_EQ(ready.total_count, std::size_t{1});
-	std::string error;
 	UAM_ASSERT(service.Decide(fixture.app, ready.generation, {}, {}, &error, {}, true));
 	fixture.Wait(service);
 	// The journal that no longer exists is reported by name; the parent and the readable child still import.
 	const auto errors = service.Snapshot().errors;
 	UAM_ASSERT_EQ(errors.size(), std::size_t{1});
 	UAM_ASSERT(errors.front().find("Cleaned up journal") != std::string::npos);
+	// A title can be the first prompt, so the log names the sub-chat by its id.
+	uam::diagnostics::FlushFileLog();
+	const std::string logged = uam::io::ReadTextFile(log);
+	UAM_ASSERT(logged.find("Sub-chat " + uam::native_agents::BuildHistoryId("claude-cli", kParentId, missing_agent, "local") + " (claude-cli) was not imported") != std::string::npos);
+	UAM_ASSERT(logged.find("Cleaned up journal") == std::string::npos);
 	UAM_ASSERT_EQ(fixture.app.chats.size(), std::size_t{2});
 	fixture.AssertLinked(child_id, kParentId);
 	const auto child = ChatRepository::LoadLocalChat(fixture.app.data_root, child_id, true);
@@ -619,6 +641,47 @@ UAM_TEST(NativeSubchatImportGeminiSubagentFilesFollowTheirSession)
 }
 #endif
 
+#if UAM_ENABLE_RUNTIME_GEMINI_CLI && (defined(__APPLE__) || defined(_WIN32))
+UAM_TEST(GeminiChildWithInlineImageImported)
+{
+	SubchatFixture fixture;
+	ScopedEnvVar gemini{"GEMINI_CLI_HOME", (fixture.temp.root / "gemini").string()};
+	const std::string workspace = uam::paths::Utf8PathString(fixture.workspace);
+	const fs::path chats = fixture.temp.root / "gemini" / ".gemini" / "tmp" / "project" / "chats";
+	const std::string png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+	UAM_ASSERT(uam::io::WriteTextFile(chats.parent_path() / ".project_root", workspace));
+	UAM_ASSERT(uam::io::WriteTextFile(chats / (kParentId + ".json"), nlohmann::json{{"sessionId", kParentId}, {"startTime", "2026-11-01T10:00:00Z"}, {"lastUpdated", "2026-11-01T10:05:00Z"},
+	    {"messages", nlohmann::json::array({{{"id", "m1"}, {"timestamp", "2026-11-01T10:00:00Z"}, {"type", "user"}, {"content", "Parent request"}},
+	        {{"id", "m2"}, {"timestamp", "2026-11-01T10:05:00Z"}, {"type", "gemini"}, {"content", "Parent answer"},
+	            {"toolCalls", nlohmann::json::array({{{"id", "call_spawn"}, {"name", "codebase_investigator"}, {"status", "success"}, {"args", {{"objective", "Inspect the screenshot"}}},
+	                {"result", "Child finished"}, {"agentId", kChildId}, {"resultDisplay", {{"agentName", "Codebase Investigator"}, {"state", "completed"}}}}})}}})}}.dump()));
+	// The child's request carries an inline image, which only the passive media save may keep.
+	UAM_ASSERT(uam::io::WriteTextFile(chats / kParentId / (kChildId + ".json"), nlohmann::json{{"sessionId", kChildId}, {"kind", "subagent"}, {"startTime", "2026-11-01T10:01:00Z"},
+	    {"lastUpdated", "2026-11-01T10:04:00Z"}, {"directories", nlohmann::json::array({workspace})},
+	    {"messages", nlohmann::json::array({{{"id", "c1"}, {"timestamp", "2026-11-01T10:01:00Z"}, {"type", "user"},
+	            {"content", nlohmann::json::array({{{"text", "Inspect the screenshot"}}, {{"inlineData", {{"mimeType", "image/png"}, {"data", png}}}}})}},
+	        {{"id", "c2"}, {"timestamp", "2026-11-01T10:04:00Z"}, {"type", "gemini"}, {"content", "Child answer"}}})}}.dump()));
+	const std::string child_id = uam::native_agents::BuildHistoryId("gemini-cli", kParentId, kChildId, "local");
+
+	uam::StartupNativeImportService service([](const uam::StartupNativeImportScanRequest&, std::stop_token stop)
+	{
+		return ChatHistorySyncService().DiscoverProviderChatsForFolder({}, nullptr, stop, 0, false, {}, {}, "gemini-cli");
+	});
+	const auto imported = fixture.Import(service);
+	UAM_ASSERT_EQ(Joined(imported.errors), std::string{});
+	UAM_ASSERT_EQ(fixture.app.chats.size(), std::size_t{2});
+	fixture.AssertLinked(child_id, kParentId);
+	const auto child = ChatRepository::LoadLocalChat(fixture.app.data_root, child_id, true);
+	UAM_ASSERT(child->imported_read_only && child->native_session_id.empty());
+	UAM_ASSERT_EQ(child->messages.back().content, std::string("Child answer"));
+	// The image is saved as an owned original, not dropped and not kept as a pending inline payload.
+	const auto& attachments = child->messages.front().attachments;
+	UAM_ASSERT_EQ(attachments.size(), std::size_t{1});
+	UAM_ASSERT_EQ(attachments.front().source, AttachmentSource::OwnedNativeAsset);
+	UAM_ASSERT(attachments.front().native_inline_payload == nullptr && !attachments.front().native_asset_key.empty());
+}
+#endif
+
 #if UAM_ENABLE_RUNTIME_COPILOT_CLI
 UAM_TEST(NativeSubchatImportCopilotSubagentEventsBecomeReadOnlySubchats)
 {
@@ -667,11 +730,11 @@ namespace
 		{
 #if defined(_WIN32)
 			const fs::path executable = base.temp.root / "fixture.cmd";
-			const std::string script = "@echo off\r\nfor %%a in (%*) do if exist \"export-%%~a.json\" (type \"export-%%~a.json\" & exit /b 0)\r\n"
+			const std::string script = "@echo off\r\nfor %%a in (%*) do if exist \"export-%%~a.json\" (>>exports.log echo %%~a& type \"export-%%~a.json\" & exit /b 0)\r\n"
 			    "for %%a in (%*) do if \"%%~a\"==\"list\" (type list.json & exit /b 0)\r\nexit /b 1\r\n";
 #else
 			const fs::path executable = base.temp.root / "fixture";
-			const std::string script = "#!/bin/sh\nfor a in \"$@\"; do [ -f \"export-$a.json\" ] && exec /bin/cat \"export-$a.json\"; done\n"
+			const std::string script = "#!/bin/sh\nfor a in \"$@\"; do [ -f \"export-$a.json\" ] && { echo \"$a\" >> exports.log; exec /bin/cat \"export-$a.json\"; }; done\n"
 			    "for a in \"$@\"; do [ \"$a\" = list ] && exec /bin/cat list.json; done\nexit 1\n";
 #endif
 			UAM_ASSERT(uam::io::WriteTextFile(executable, script));
@@ -706,12 +769,23 @@ namespace
 
 		uam::StartupNativeImportService::Scanner Scanner() const
 		{
-			return [profile = profile, workspace = uam::paths::Utf8PathString(base.workspace)](const uam::StartupNativeImportScanRequest&, std::stop_token stop)
+			return [profile = profile, workspace = uam::paths::Utf8PathString(base.workspace)](const uam::StartupNativeImportScanRequest& request, std::stop_token stop)
 			{
 				ChatFolder folder;
 				folder.directory = workspace;
-				return ChatHistorySyncService().DiscoverProviderChatsForFolder(folder, &profile, stop, 0, false, {}, {}, "opencode-cli");
+				// As the startup scan does: histories UAM already holds are not read again.
+				const auto known = ChatHistorySyncService().KnownNativeImportKeys(request.saved_native_keys ? *request.saved_native_keys : std::unordered_set<std::string>{}, request.data_root);
+				return ChatHistorySyncService().DiscoverProviderChatsForFolder(folder, &profile, stop, 0, false, {}, {}, "opencode-cli", {}, {}, &known);
 			};
+		}
+
+		/// How often the fixture CLI exported each session since the log was last cleared.
+		std::size_t Exports(const std::string& id) const
+		{
+			std::istringstream lines(ReadFile(base.workspace / "exports.log"));
+			std::size_t count = 0;
+			for (std::string line; std::getline(lines, line);) count += uam::strings::Trim(line) == id;
+			return count;
 		}
 	};
 }
@@ -747,6 +821,66 @@ UAM_TEST(NativeSubchatImportOpenCodeTaskCallsNameChildSessions)
 	UAM_ASSERT_EQ(child->native_session_id, std::string("ses_child"));
 	UAM_ASSERT_EQ(child->messages.back().content, std::string("Child answer"));
 	UAM_ASSERT(!child->created_at.empty());
+}
+
+UAM_TEST(NestedOpenCodeChildImported)
+{
+	OpenCodeCliFixture fixture;
+	const std::string workspace = uam::paths::Utf8PathString(fixture.base.workspace);
+	UAM_ASSERT(uam::io::WriteTextFile(fixture.base.workspace / "list.json", nlohmann::json::array({
+	    {{"id", "ses_parent"}, {"title", "Parent session"}, {"directory", workspace}, {"created", 1793527200000}, {"updated", 1793527260000}}}).dump()));
+	// The child's own task call names a grandchild, which no session list shows.
+	fixture.WriteExport("ses_parent", {}, nlohmann::json::array({fixture.Text("user", "Parent request"), fixture.Task("ses_child")}));
+	fixture.WriteExport("ses_child", "ses_parent", nlohmann::json::array({fixture.Text("user", "Inspect the tests."), fixture.Task("ses_grandchild")}));
+	fixture.WriteExport("ses_grandchild", "ses_child", nlohmann::json::array({fixture.Text("user", "Inspect one test."), fixture.Text("assistant", "Grandchild answer")}));
+
+	uam::StartupNativeImportService service(fixture.Scanner());
+	const auto imported = fixture.base.Import(service);
+	UAM_ASSERT_EQ(Joined(imported.errors), std::string{});
+	UAM_ASSERT_EQ(imported.imported_count, 1);
+	UAM_ASSERT_EQ(fixture.base.app.chats.size(), std::size_t{3});
+	fixture.base.AssertLinked("ses_child", "ses_parent");
+	fixture.base.AssertLinked("ses_grandchild", "ses_child");
+	const auto grandchild = ChatRepository::LoadLocalChat(fixture.base.app.data_root, fixture.base.Chat("ses_grandchild")->id, true);
+	UAM_ASSERT_EQ(grandchild->messages.back().content, std::string("Grandchild answer"));
+
+	// A later scan imports nothing new and does not export the children UAM already holds.
+	fs::remove(fixture.base.workspace / "exports.log");
+	uam::StartupNativeImportService again(fixture.Scanner());
+	UAM_ASSERT_EQ(fixture.base.Scan(again).total_count, std::size_t{0});
+	UAM_ASSERT_EQ(fixture.base.app.chats.size(), std::size_t{3});
+	UAM_ASSERT_EQ(fixture.Exports("ses_child"), std::size_t{0});
+	UAM_ASSERT_EQ(fixture.Exports("ses_grandchild"), std::size_t{0});
+}
+
+UAM_TEST(NestedOpenCodeDepthCapStops)
+{
+	OpenCodeCliFixture fixture;
+	const std::string workspace = uam::paths::Utf8PathString(fixture.base.workspace);
+	UAM_ASSERT(uam::io::WriteTextFile(fixture.base.workspace / "list.json", nlohmann::json::array({
+	    {{"id", "ses_parent"}, {"title", "Parent session"}, {"directory", workspace}, {"created", 1793527200000}, {"updated", 1793527260000}}}).dump()));
+	// A chain four levels deep: sub-chats are followed three levels below the root, and no further.
+	fixture.WriteExport("ses_parent", {}, nlohmann::json::array({fixture.Text("user", "Parent request"), fixture.Task("ses_level1")}));
+	// A task call naming an ancestor again is a cycle; it adds nothing.
+	fixture.WriteExport("ses_level1", "ses_parent", nlohmann::json::array({fixture.Text("user", "Level one"), fixture.Task("ses_level2"), fixture.Task("ses_parent")}));
+	fixture.WriteExport("ses_level2", "ses_level1", nlohmann::json::array({fixture.Text("user", "Level two"), fixture.Task("ses_level3"), fixture.Task("ses_level1")}));
+	fixture.WriteExport("ses_level3", "ses_level2", nlohmann::json::array({fixture.Text("user", "Level three"), fixture.Task("ses_level4")}));
+	fixture.WriteExport("ses_level4", "ses_level3", nlohmann::json::array({fixture.Text("user", "Level four"), fixture.Text("assistant", "Too deep")}));
+
+	uam::StartupNativeImportService service(fixture.Scanner());
+	const auto imported = fixture.base.Import(service);
+	UAM_ASSERT_EQ(Joined(imported.errors), std::string{});
+	UAM_ASSERT_EQ(fixture.base.app.chats.size(), std::size_t{4});
+	fixture.base.AssertLinked("ses_level1", "ses_parent");
+	fixture.base.AssertLinked("ses_level2", "ses_level1");
+	fixture.base.AssertLinked("ses_level3", "ses_level2");
+	UAM_ASSERT(fixture.base.Chat("ses_level4") == nullptr);
+	UAM_ASSERT(fixture.base.Chat("ses_parent")->subagent_parent_chat_id.empty());
+	// The root is exported once, by its own listing: the task calls naming it again are a cycle and are not read.
+	UAM_ASSERT_EQ(fixture.Exports("ses_parent"), std::size_t{1});
+	// The third level is read only when it is staged, and the fourth never.
+	UAM_ASSERT_EQ(fixture.Exports("ses_level3"), std::size_t{1});
+	UAM_ASSERT_EQ(fixture.Exports("ses_level4"), std::size_t{0});
 }
 
 UAM_TEST(NativeSubchatImportTreatsOnlyOpenCodeV2SubagentToolsAsSubAgents)

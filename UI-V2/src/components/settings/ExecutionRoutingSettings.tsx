@@ -4,7 +4,7 @@ import { useAppStore } from '../../store/useAppStore'
 import { boundedRead, sendToCEF, type CEFResponse } from '../../ipc/cefBridge'
 import { NO_EXECUTION_ROUTING, routingConfigurationError, routingFolderRows, sanitizeRepositoryMatches, shortRepositoryIdentity, type ExecutionRoutingSettings as RoutingSettings, type RoutingFolderGroup, type RoutingHostPolicy, type RoutingWorkspaceMapping, type WorkspaceRepositoryMatches } from '../../types/executionRouting'
 import type { ExecutionHost, Folder } from '../../types/session'
-import { Button, Disclosure, IconButton, Presence, Switch, type StatusTone, Reveal } from '../ui'
+import { Button, Disclosure, IconButton, Presence, Switch, type StatusTone, Reveal, FieldError } from '../ui'
 import { NumberField } from './NumberField'
 import { SaveButton, SettingRow, SettingsSection, StatusMark } from './SettingsPrimitives'
 import { MapFolderChooser, type FolderMappingChoice } from './MapFolderChooser'
@@ -190,9 +190,9 @@ export const ExecutionRoutingSettings = /* @__PURE__ */ forwardRef<ExecutionRout
     // A group's default open state is fixed once the repository check settles, so late matches cannot leave it open or closed for the wrong reason; the user's toggle wins.
     const settledOpen = useRef(new Map<string, boolean>())
     const [toggledOpen, setToggledOpen] = useState<Record<string, boolean>>({})
-    const errorText = <Reveal open={!!validationError}><p role="alert" className="uam-rt-dialog__error">{validationError}</p></Reveal>
+    const errorText = <Reveal open={!!validationError} className="mr-auto"><FieldError>{validationError}</FieldError></Reveal>
     const footer = variant === 'dialog'
-      ? <div className="uam-rt-dialog__foot">
+      ? <div className="uam-rt-foot">
           {errorText}
           <Button variant="ghost" size="md" disabled={busy} onClick={onClose}>Cancel</Button>
           <SaveButton size="md" saving={busy} disabled={busy || !dirty || Boolean(validationError)} loading={busy} onClick={() => void submit(() => onClose?.())}>Save routing</SaveButton>
@@ -235,14 +235,14 @@ export const ExecutionRoutingSettings = /* @__PURE__ */ forwardRef<ExecutionRout
       {/* Outside the chooser step's inert wrapper, so the check's status is announced while the chooser is open. */}
       <span className="sr-only" role="status" aria-live="polite">{announced}</span>
       {/* The dialog's chooser step hides the list without unmounting it, so disclosures keep their open state and focus returns to the opener. */}
-      <Reveal open={!(variant === 'dialog' && exit)} className="grid min-w-0 gap-0"><div className={stepOpen ? 'hidden' : 'contents'} {...(stepOpen ? { inert: '' } : {})}><fieldset ref={root} disabled={busy} className={variant === 'dialog' ? 'uam-rt-dialog__body' : 'grid min-w-0 gap-0 m-0 p-0 border-0'}>
+      <Reveal open={!(variant === 'dialog' && exit)} className={variant === 'dialog' ? 'uam-rt-main' : 'grid min-w-0 gap-0'}><div className={stepOpen ? 'hidden' : 'contents'} {...(stepOpen ? { inert: '' } : {})}><fieldset ref={root} disabled={busy} className={variant === 'dialog' ? 'uam-rt-body' : 'grid min-w-0 gap-0 m-0 p-0 border-0'}>
         <SettingsSection title="Automatic routing" actions={variant === 'page' ? footer : undefined}>
           <SettingRow htmlFor="routing-enabled" title="Route new chats automatically" description="Only computers you allow below, with folders mapped, are used."
             control={<Switch id="routing-enabled" hideLabel label="Enable automatic routing" checked={draft.enabled} onChange={(event) => setDraft({ ...draft, enabled: event.target.checked })} />} />
         </SettingsSection>
 
         <SettingsSection title="Computers" actions={onAddComputer && <Button size="sm" leadingIcon={<Plus size={13} />} onClick={onAddComputer}>Add computer</Button>}>
-          <Reveal open={sshHosts.length === 0}><SettingRow title={<span className="uam-rt-dialog__empty">No SSH computers yet.</span>} /></Reveal>
+          <Reveal open={sshHosts.length === 0}><SettingRow title={<span className="uam-rt-empty">No SSH computers yet.</span>} /></Reveal>
           {removedHosts.map((policy) => <SettingRow key={policy.hostId}
             title={<span className="inline-flex items-center gap-2"><StatusMark tone="error" label="Problem" size={7} /><span>Removed computer</span><span className="uam-rt-alias">{hosts.find((host) => host.id === policy.hostId)?.label ?? policy.hostId}</span></span>}
             description={<span className="uam-rt-map-row__error">Computer removed</span>}
@@ -279,9 +279,9 @@ export const ExecutionRoutingSettings = /* @__PURE__ */ forwardRef<ExecutionRout
             <Reveal open={localFolders.length > 0 && !checking} as="span" className="uam-rt-summary">{groups.filter((group) => group.entries.some((entry) => !entry.error)).length} of {plural(localFolders.length, 'workspace')} mapped</Reveal>
             <Button size="sm" leadingIcon={<Plus size={13} />} data-routing-map-folder disabled={localFolders.length === 0} onClick={() => openChooser('all')}>Map folder…</Button>
           </>}>
-            <Reveal open={localFolders.length === 0}><SettingRow title={<span className="uam-rt-dialog__empty">Give a local folder a path first, then it can be mapped here.</span>} /></Reveal>
+            <Reveal open={localFolders.length === 0}><SettingRow title={<span className="uam-rt-empty">Give a local folder a path first, then it can be mapped here.</span>} /></Reveal>
             <Reveal open={checking}><SettingRow title={<span className="inline-flex items-center gap-1.5"><LoaderCircle size={13} aria-hidden className="animate-spin motion-reduce:animate-none" />Checking repositories… You can map folders by hand meanwhile.</span>} /></Reveal>
-            <Reveal open={matchingUnavailable}><SettingRow title={<span className="uam-rt-dialog__empty">Repository matching is unavailable right now. Choose folders by hand.</span>}
+            <Reveal open={matchingUnavailable}><SettingRow title={<span className="uam-rt-empty">Repository matching is unavailable right now. Choose folders by hand.</span>}
               control={<Button size="sm" onClick={() => { root.current?.querySelector<HTMLElement>('[data-routing-map-folder]')?.focus({ preventScroll: true }); setRepositoryAttempt((value) => value + 1) }}>Retry</Button>} /></Reveal>
             {groups.map((group, index) => {
               const problems = group.entries.filter((entry) => entry.error)
@@ -320,15 +320,15 @@ export const ExecutionRoutingSettings = /* @__PURE__ */ forwardRef<ExecutionRout
       </fieldset>
       {variant === 'dialog' && footer}</div></Reveal>
       {/* The dialog never opens a second dialog: the Map folder chooser is an in-place step in the same panel. */}
-      <Reveal open={variant === 'dialog' && chooser !== null && !exit} className="uam-rt-dialog__step">{variant === 'dialog' && chooserView}</Reveal>
+      <Reveal open={variant === 'dialog' && chooser !== null && !exit} className="uam-rt-step">{variant === 'dialog' && chooserView}</Reveal>
       {variant === 'page' && <Presence open={chooser !== null}>{chooserView}</Presence>}
       {/* The dialog never opens a second dialog: leaving with unsaved edits is an in-place step in the same panel. */}
-      <Reveal open={variant === 'dialog' && exit !== null} className="uam-rt-dialog__body">
+      <Reveal open={variant === 'dialog' && exit !== null} className="uam-rt-body">
         {exit && <div role="group" aria-label="Unsaved routing settings">
             <p className="m-0 text-sm font-semibold">Unsaved routing settings</p>
             <p className="m-0 text-sm" style={{ color: 'var(--text-2)' }}>Your changes have not been saved.</p>
-            <Reveal open={!!(validationError)}><p role="alert" className="uam-rt-dialog__error">{validationError}</p></Reveal>
-            <div className="uam-rt-dialog__foot">
+            <Reveal open={!!(validationError)} className="mr-auto"><FieldError>{validationError}</FieldError></Reveal>
+            <div className="uam-rt-foot">
               <Button variant="ghost" size="md" disabled={busy} onClick={() => setExit(null)}>Keep editing</Button>
               <Button variant="secondary" size="md" disabled={busy} onClick={() => { const next = exit; setDraft(structuredClone(saved)); setBaseline(saved); setExit(null); next() }}>Discard</Button>
               <SaveButton size="md" saving={busy} disabled={busy || !dirty || Boolean(validationError)} loading={busy} onClick={() => void submit(exit)}>Save and leave</SaveButton>

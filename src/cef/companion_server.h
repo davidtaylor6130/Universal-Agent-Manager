@@ -14,6 +14,8 @@
 #include <thread>
 #include <unordered_map>
 #include <chrono>
+#include "common/config/build_features.h"
+
 #include <optional>
 #include <atomic>
 #include <cstdint>
@@ -43,11 +45,16 @@ private:
 	UamCompanionServer(std::string token, std::filesystem::path data_root, std::string origin, Dispatch dispatch, int port, std::filesystem::path proxy_executable = {}, std::filesystem::path proxy_config = {})
 		: m_token(std::move(token)), m_data_root(std::move(data_root)), m_origin(std::move(origin)), m_dispatch(std::move(dispatch)), m_port(port), m_proxy_executable(std::move(proxy_executable)), m_proxy_config(std::move(proxy_config)) {}
 	std::string CurrentToken();
-	bool ClientLaunchedByUam(const CefString& client_address);
+	/// Whether the loopback client is a program UAM started; nullopt when that cannot be established. Phone requests
+	/// treat unknown as not started (their token is the boundary); automation and webhook requests refuse it.
+	std::optional<bool> ClientOwnership(const CefString& client_address);
 	void StartProxy();
 	void DrainProxy(std::stop_token stop_token);
 	void ProcessApiRequest(std::string body, CefRefPtr<Callback> reply, bool transferred = false);
 	void HandleAutomationRequest(CefRefPtr<CefRequest> request, const std::string& path, CefRefPtr<Callback> reply);
+#if UAM_ENABLE_WEBHOOKS
+	void HandleAutomationWebhook(CefRefPtr<CefRequest> request, const std::string& path, std::optional<bool> client_launched_by_uam, CefRefPtr<Callback> reply);
+#endif
 	void DispatchCompanion(nlohmann::json envelope, CefRefPtr<Callback> reply);
 	void ScheduleTransferExpiry(CefRefPtr<CefServer> server);
 	std::optional<std::string> StoreTransfer(std::string body);

@@ -1,4 +1,5 @@
 #include "test_harness.h"
+#include "app/svn_git_mirror_service.h"
 #include "app/svn_history.h"
 #include "common/security/command_safety.h"
 #include "common/security/read_only_command.h"
@@ -189,6 +190,8 @@ UAM_TEST(SvnStatusParserAcceptsOnlyValidStatusRows)
 	    "\n--- Changelist 'review':\n"
 	    "M       in-list.txt\n"
 	    "X       vendor\n"
+	    "    X   shared.h\n"
+	    "M   X   shared-edit.h\n"
 	    "\nPerforming status on external item at 'vendor':\n"
 	    "M       vendor/lib.c\n"
 	    "Summary of conflicts:\n"
@@ -199,12 +202,14 @@ UAM_TEST(SvnStatusParserAcceptsOnlyValidStatusRows)
 	const std::vector<uam::VcsChangedFile> files = uam::ParseSvnStatusOutput(output, "/workspace/root");
 	const std::vector<std::pair<std::string, std::string>> expected = {
 	    {"plain.txt", "M"}, {"props-only", " M"}, {"copied.txt", "A  +"}, {"tree.txt", "      C"}, {"locked-edit.txt", "M    K"}, {"in-list.txt", "M"},
-	    {"vendor", "X"}, {"vendor/lib.c", "M"}, {"caf\xC3\xA9 name.txt", "?"}, {"absolute.txt", "?"}};
+	    {"vendor", "X"}, {"shared.h", "    X"}, {"shared-edit.h", "M   X"}, {"vendor/lib.c", "M"}, {"caf\xC3\xA9 name.txt", "?"}, {"absolute.txt", "?"}};
 	UAM_ASSERT_EQ(files.size(), expected.size());
 	for (std::size_t index = 0; index < expected.size(); ++index)
 	{
 		UAM_ASSERT_EQ(files[index].path, expected[index].first);
 		UAM_ASSERT_EQ(files[index].status, expected[index].second);
+		// Unchanged externals and everything inside an external folder are no change here; an edited file external is.
+		UAM_ASSERT_EQ(files[index].external, files[index].path == "vendor" || files[index].path == "shared.h" || files[index].path == "vendor/lib.c");
 	}
 }
 
@@ -503,6 +508,13 @@ UAM_TEST(SvnRealChatChangesCountAndOpenTrackedAndNewFiles)
 	UAM_ASSERT(uam::io::WriteTextFile(svn.workspace / "image.bin", std::string("a\0b", 3)));
 	UAM_ASSERT(svn.Svn({"add", "--", "tracked.txt", "at@name.txt@", "image.bin"}));
 	UAM_ASSERT(svn.Svn({"commit", "-m", "baseline"}));
+	// "Changes from this chat" needs the chat's baseline (#310); without one it reports the baseline unavailable rather
+	// than listing the working copy. Record it here, so the edits below are the chat's.
+	svn.app.data_root = svn.temporary.root / "data";
+	svn.chat.id = "svn-real-chat-changes";
+	std::string baseline_error;
+	if (!uam::VcsCommitService().CaptureChatBaseline(svn.app, svn.chat, &baseline_error)) std::fprintf(stderr, "baseline: %s\n", baseline_error.c_str());
+	UAM_ASSERT(baseline_error.empty());
 	UAM_ASSERT(uam::io::WriteTextFile(svn.workspace / "image.bin", std::string("c\0d", 3)));
 	fs::create_directories(svn.workspace / "added");
 	UAM_ASSERT(uam::io::WriteTextFile(svn.workspace / "added" / "f.txt", "x\ny\n"));
@@ -515,6 +527,7 @@ UAM_TEST(SvnRealChatChangesCountAndOpenTrackedAndNewFiles)
 	UAM_ASSERT(uam::io::WriteTextFile(svn.workspace / "newdir" / "inner.txt", "inner\n"));
 
 	const uam::VcsCommitStatus status = uam::VcsCommitService().Status(svn.app, svn.chat, uam::VcsType::Svn, true, "chat");
+	if (!status.error.empty()) std::fprintf(stderr, "status: %s\n", status.error.c_str());
 	UAM_ASSERT(status.error.empty());
 	std::map<std::string, uam::VcsChangedFile> files;
 	for (const uam::VcsChangedFile& file : status.changed_files) files[file.path] = file;
@@ -661,6 +674,85 @@ UAM_TEST(SvnSnapshotReadsAndUpdatesSourceWorkingCopyAndPortsBackAsPatchUnderMerg
 	UAM_ASSERT(ported.ok && ported.message.find(uam::kSnapshotPatchPortNotice) != std::string::npos);
 	UAM_ASSERT_EQ(ReadFile(svn.workspace / "app.txt"), std::string("chat change\n"));
 	UAM_ASSERT_EQ(svn.ChangedPaths(), (std::set<std::string>{"app.txt"}));
+}
+
+namespace
+{
+void PortMirrorChatBack(const bool own_branch)
+{
+	RealSvnCheckout svn;
+	if (!svn.ready || !GitAvailableForTests()) return;
+	UAM_ASSERT(uam::io::WriteTextFile(svn.workspace / "app.txt", "$Id$\nfirst\n"));
+	UAM_ASSERT(uam::io::WriteTextFile(svn.workspace / "plain.txt", "plain\n"));
+	UAM_ASSERT(uam::io::WriteTextFile(svn.workspace / "old@2.txt", "$Rev$\n"));
+	UAM_ASSERT(svn.Svn({"add", "--", "app.txt", "plain.txt", "old@2.txt@"}));
+	UAM_ASSERT(svn.Svn({"propset", "svn:keywords", "Id Rev", "--", "app.txt", "old@2.txt@"}));
+	UAM_ASSERT(svn.Svn({"commit", "-m", "first"}));
+	UAM_ASSERT(svn.Svn({"update"}));
+	const std::string expanded = ReadFile(svn.workspace / "app.txt");
+	UAM_ASSERT(expanded.starts_with("$Id: app.txt "));
+
+	svn.app.settings.git_enabled = true;
+	svn.app.settings.svn_git_mirror_workspaces = {svn.workspace.string()};
+	svn.app.data_root = svn.temporary.root / "data";
+	svn.app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+	ChatSession chat = ChatDomainService().CreateNewChat("", "codex-cli");
+	chat.workspace_directory = svn.workspace.string();
+	svn.app.chats.push_back(chat);
+	ChatSession& isolated = svn.app.chats.front();
+	const uam::GitWorktreeOperationResult created = uam::GitWorktreeService().CreateForChat(svn.app, isolated);
+	if (!created.ok) throw TestFailure(created.message);
+	const fs::path worktree = isolated.workspace_worktree_directory;
+	UAM_ASSERT_EQ(ReadFile(worktree / "app.txt"), std::string("$Id$\nfirst\n"));
+
+	// Another person commits; the chat pulls the revision and moves its work on top of it.
+	const fs::path other = svn.temporary.root / "other";
+	UAM_ASSERT(svn.Svn(svn.temporary.root, {"checkout", svn.url, "other"}));
+	UAM_ASSERT(uam::io::WriteTextFile(other / "plain.txt", "theirs\n"));
+	UAM_ASSERT(svn.Svn(other, {"commit", "-m", "second"}));
+	UAM_ASSERT(uam::io::WriteTextFile(worktree / "app.txt", "$Id$\nfirst\nchat line\n"));
+	fs::remove(worktree / "old@2.txt");
+	UAM_ASSERT(RunGitForTest(worktree, "-c user.email=fixture@example.test -c user.name=Fixture commit -am chat"));
+	const fs::path repository = uam::SvnGitMirrorChatRepositoryOf(worktree, uam::CreateSvnGitMirrorRunner());
+	const uam::SvnGitMirrorResult pulled = uam::PullSvnGitMirrorChat({svn.app.data_root, svn.workspace, {}, {}}, repository, isolated.workspace_branch_name, uam::CreateSvnGitMirrorRunner());
+	if (!pulled.ok) throw TestFailure(pulled.error);
+	UAM_ASSERT(RunGitForTest(worktree, "-c user.email=fixture@example.test -c user.name=Fixture rebase"));
+	UAM_ASSERT_EQ(ReadFile(worktree / "plain.txt"), std::string("theirs\n"));
+	if (own_branch)
+	{
+		// The chat carries on in another branch that tracks its first one, named as the mirror's own empty branch.
+		const std::string head = uam::strings::Trim(ReadFile(repository / ".git" / "HEAD"));
+		const std::string name = head.substr(head.rfind('/') + 1);
+		UAM_ASSERT(!name.empty());
+		UAM_ASSERT(RunGitForTest(worktree, "switch -c " + name + " --track " + isolated.workspace_branch_name));
+	}
+	UAM_ASSERT(uam::io::WriteTextFile(worktree / "new.txt", "chat file\n"));
+
+	// An edit in the working copy to a file the chat also changed is refused and stays as it was.
+	UAM_ASSERT(uam::io::WriteTextFile(svn.workspace / "app.txt", expanded + "mine\n"));
+	const uam::GitWorktreeOperationResult conflicted = uam::GitWorktreeService().PortChatChanges(svn.app, isolated);
+	UAM_ASSERT(!conflicted.ok && conflicted.message.find("Source changed after the isolation baseline at app.txt") != std::string::npos);
+	UAM_ASSERT_EQ(ReadFile(svn.workspace / "app.txt"), expanded + "mine\n");
+	UAM_ASSERT(svn.Svn({"revert", "--", "app.txt"}));
+
+	const uam::GitWorktreeOperationResult ported = uam::GitWorktreeService().PortChatChanges(svn.app, isolated);
+	if (!ported.ok) throw TestFailure(ported.message);
+	UAM_ASSERT_EQ(ReadFile(svn.workspace / "app.txt"), std::string("$Id$\nfirst\nchat line\n"));
+	UAM_ASSERT(!fs::exists(svn.workspace / "old@2.txt"));
+	UAM_ASSERT_EQ(ReadFile(svn.workspace / "new.txt"), std::string("chat file\n"));
+	UAM_ASSERT(isolated.workspace_worktree_directory.empty() && !fs::exists(worktree));
+	std::set<std::string> changed{"app.txt", "old@2.txt", "new.txt"};
+	// The other person's revision still comes from SVN, not from the port. Only a branch that tracks SVN shows which that is.
+	if (own_branch) changed.insert("plain.txt");
+	UAM_ASSERT_EQ(ReadFile(svn.workspace / "plain.txt"), own_branch ? std::string("theirs\n") : std::string("plain\n"));
+	UAM_ASSERT_EQ(svn.ChangedPaths(), changed);
+}
+}
+
+UAM_TEST(SvnMirrorChatPortsBackToItsWorkingCopy)
+{
+	PortMirrorChatBack(false);
+	PortMirrorChatBack(true);
 }
 #endif
 

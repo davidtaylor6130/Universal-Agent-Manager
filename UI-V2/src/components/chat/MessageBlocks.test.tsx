@@ -53,6 +53,90 @@ it.each(['plain', 'blocks', 'legacy'] as const)('keeps images above text and ord
   } finally { act(() => root.unmount()); host.remove() }
 })
 
+describe('skills written inline in a sent message', () => {
+  const entry = { id: 'review', title: 'Code review', commandName: 'code-review', maker: '', review: '', dateCreated: '', dateUpdated: '', preview: '', filePath: '/skills/review.md' }
+  const skillAttachment = { id: '/skills/review.md', name: 'review.md', type: 'markdown-store' as const, size: 0, path: '/skills/review.md' }
+  function renderMessage(message: { role?: 'user' | 'assistant'; content: string; attachments?: typeof skillAttachment[] }, library = [entry]) {
+    const previous = useAppStore.getState().markdownStoreEntries
+    useAppStore.setState({ markdownStoreEntries: library })
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    act(() => root.render(<PersistedMessageContent message={{ id: 'sent', sessionId: 'chat', role: message.role ?? 'user', content: message.content,
+      createdAt: new Date(0), attachments: message.attachments ?? [skillAttachment] }} onSelectTool={() => undefined} />))
+    return { host, commands: Array.from(host.querySelectorAll('.uam-context-chip.is-command'), (chip) => chip.textContent),
+      below: host.querySelector('[aria-label="Skills context"]'),
+      done: () => { act(() => root.unmount()); host.remove(); useAppStore.setState({ markdownStoreEntries: previous }) } }
+  }
+
+  it('draws the token as one command chip and shows no second chip for that skill below', () => {
+    const sent = renderMessage({ content: '/code-review the parser' })
+    expect(sent.commands).toEqual(['/code-review'])
+    expect(sent.host.querySelector('.uam-context-chip.is-command')?.getAttribute('data-detail')).toBe('Code review\n/skills/review.md')
+    expect(sent.below).toBeNull()
+    expect(sent.host.textContent).toBe('/code-review the parser')
+    sent.done()
+
+    // Native keeps its own spelling of the path; the same file still matches.
+    const windows = renderMessage({ content: 'run /code-review', attachments: [{ ...skillAttachment, id: 'C:\\skills\\review.md', path: 'C:\\skills\\review.md' }] },
+      [{ ...entry, filePath: 'C:/skills/review.md' }])
+    expect(windows.commands).toEqual(['/code-review'])
+    expect(windows.below).toBeNull()
+    windows.done()
+  })
+
+  it('draws a repeated token once, and a token inside code as its chip, so the skill always shows exactly once', () => {
+    const repeated = renderMessage({ content: '/code-review `x` then /code-review\n\nAlso /code-review here.' })
+    expect(repeated.commands).toEqual(['/code-review'])
+    expect(repeated.below).toBeNull()
+    repeated.done()
+
+    const inCode = renderMessage({ content: 'see ` /code-review ` there' })
+    expect(inCode.commands).toEqual(['/code-review'])
+    expect(inCode.host.querySelector('code .uam-context-chip.is-command')).not.toBeNull()
+    expect(inCode.below).toBeNull()
+    inCode.done()
+  })
+
+  it('keeps the skill chip below when the text has no token for it', () => {
+    // An older message, or a skill sent as a chip: nothing in the text to draw.
+    const chipOnly = renderMessage({ content: 'review the parser' })
+    expect(chipOnly.commands).toEqual([])
+    expect(chipOnly.below?.textContent).toContain('review.md')
+    chipOnly.done()
+
+    // Not a token by the grammar native uses, so the skill was appended, not placed there.
+    const glued = renderMessage({ content: 'see `x`/code-review and src/code-review' })
+    expect(glued.commands).toEqual([])
+    expect(glued.below?.textContent).toContain('review.md')
+    glued.done()
+
+    // Only the quoted context spells the command.
+    const quoted = renderMessage({ content: 'Summarise\n\nReferenced context (quoted snapshot):\n{"kind":"file","text":"Use /code-review, then commit."}' })
+    expect(quoted.commands).toEqual([])
+    expect(quoted.below?.textContent).toContain('review.md')
+    quoted.done()
+
+    // The library has not loaded, so the command cannot be matched to the file yet.
+    const unloaded = renderMessage({ content: '/code-review the parser' }, [])
+    expect(unloaded.commands).toEqual([])
+    expect(unloaded.below?.textContent).toContain('review.md')
+    unloaded.done()
+  })
+
+  it('draws no command chip without the skill attachment or in an assistant message', () => {
+    const notCarried = renderMessage({ content: '/code-review the parser', attachments: [] })
+    expect(notCarried.commands).toEqual([])
+    expect(notCarried.host.textContent).toBe('/code-review the parser')
+    notCarried.done()
+
+    const assistant = renderMessage({ role: 'assistant', content: 'Run /code-review next' })
+    expect(assistant.commands).toEqual([])
+    expect(assistant.below?.textContent).toContain('review.md')
+    assistant.done()
+  })
+})
+
 describe('working transcript', () => {
   it('keeps two provider sub-agent transcripts independently expanded', () => {
     const host = document.createElement('div')

@@ -268,6 +268,7 @@ namespace uam
 		double stream_watch_finished_s = 0.0; // Runtime-only: when the stream watch first saw this call finished.
 		bool stream_watch_observed = false; // Runtime-only: its terminal result has been fed to the stream watch.
 		double declared_timeout_s = 0.0; // Runtime-only: the timeout this call declared for itself; 0 when it declared none.
+		std::string input_json; // Runtime-only: the call's latest small native input, for a permission request that repeats none of it.
 	};
 
 	struct AcpPlanEntryState
@@ -467,6 +468,7 @@ namespace uam
 		std::string execution_command;
 		// Captured from the chat when the request arrives: where admitted reads and automatic edits may reach.
 		command_safety::ReadScope read_scope;
+		bool content_search = false; // The tool looks for text in files, so its pattern is not a place.
 		// Transient: an ask rule (or an unresolvable program name) keeps this request for the user, so neither
 		// automatic approval nor AI review may answer it.
 		bool command_rule_hold = false;
@@ -501,6 +503,9 @@ namespace uam
 		std::vector<AcpUserInputQuestionState> questions;
 		/// Present only for a UAM `secret_request` card: its display details, never the value.
 		nlohmann::json secret_request;
+		/// Present only for an agent's `svn_publish` card (#521): {svnPath, commits: [{commit, subject, files}]}, exactly what
+		/// Allow approves; the question text stays as the fallback and the accessible description.
+		nlohmann::json svn_publish;
 	};
 
 	struct PendingModelDiscoveryRetry
@@ -550,6 +555,8 @@ namespace uam
 			/// validated arguments only after the user's Allow.
 			bool rule_hold = false;
 			nlohmann::json tool_arguments;
+			/// An svn_publish card's commits and SVN path, from the preview it was asked from.
+			nlohmann::json svn_publish;
 			/// Present while UAM's AI reviewer judges this request; the card shows only if it returns no verdict.
 			std::shared_ptr<UamControlToolReview> review;
 		};
@@ -615,6 +622,8 @@ namespace uam
 		std::shared_ptr<UamAgentWait> pending_agent_wait;
 		/// The one worktree_status or memory_search read this capability has running off the app thread; empty when none.
 		std::string background_read_request_id;
+		/// The commits the last svn_publish_preview listed (#521): svn_publish must name exactly these, and its card shows them.
+		nlohmann::json svn_publish_preview;
 		// Captured by real setup; wait admission cannot adopt a changed host/workspace selection.
 		std::optional<ExecutionHost> wait_host_at_launch;
 		std::shared_ptr<const std::uint8_t> wait_root_incarnation_at_launch, wait_chat_incarnation_at_launch;
@@ -799,6 +808,10 @@ namespace uam
 		std::string chat_id;
 		std::string provider_id;
 		std::string process_execution_host_id;
+#if defined(UAM_ENABLE_RUNTIME_CUSTOM_ACP) && UAM_ENABLE_RUNTIME_CUSTOM_ACP
+		/// The Custom ACP agent the chat named when this process was prepared (#523); never persisted.
+		std::string custom_acp_agent_id;
+#endif
 		/// Volatile shutdown projection fence captured at runtime creation, never native/input authority.
 		std::shared_ptr<const std::uint8_t> shutdown_chat_incarnation;
 		std::filesystem::path shutdown_data_root;
@@ -1512,6 +1525,11 @@ namespace uam
 		std::string target_process_id;
 		std::string target_title;
 		std::string target_input_mode;
+		/// The app the agent is waiting to use. Shown only until the expiry, which the companion renews while it waits.
+		std::string application_request_id;
+		std::string application_request_identity;
+		std::string application_request_title;
+		std::int64_t application_request_expires_at_ms = 0;
 		std::vector<ComputerUseHistoryEntry> history;
 		std::string fingerprint;
 		std::string source_signature;
@@ -1539,6 +1557,18 @@ namespace uam
 		std::size_t completed = 0;
 		std::size_t total = 0;
 		std::string current_label;
+	};
+
+	/// <summary>A confirmed deletion that could not finish. Its record on disk keeps the work; this tells the user what is left.</summary>
+	struct PendingDeletion
+	{
+		/// One line per item that could not be removed, with its reason. Shown to the user as it is.
+		std::string detail;
+		/// Rises with every failed try and is never reused while UAM runs, so each failure is a new notice.
+		std::uint64_t attempt = 0;
+		bool retrying = false;
+		/// Chats still open because the deletion was refused before it removed anything. They stay fenced until the next try.
+		std::unordered_set<std::string> open_chat_ids;
 	};
 
 	/// Unreachable says nothing about the host's processes; only SessionMissing is the helper's own answer.
@@ -1674,6 +1704,11 @@ namespace uam
 		// Private volatile origin proof retained only from genuinely completed/reaped owners, never startup-loaded.
 		std::unordered_map<std::string, std::shared_ptr<const ManagedFollowupCompletedOwnerWitness>> managed_followup_completed_owners;
 		std::unordered_map<std::string, std::shared_ptr<ManagedInitialRuntimeOwner>> managed_initial_runtime_owners;
+		// Managed runs whose root was in Plan during a turn: narrowed to Plan once that turn ends (D19, tighten-only).
+		// Volatile like the follow-up witnesses above, since native follow-up never outlives this controller lifetime.
+		std::unordered_set<std::string> managed_plan_tightening_run_ids;
+		// Runs whose narrowing could not be saved: their follow-up witness is withdrawn, so they are not retried each poll.
+		std::unordered_set<std::string> managed_plan_tightening_failed_run_ids;
 		bool managed_initial_shutdown = false;
 		std::vector<UamControlCapability> uam_control_capabilities;
 		std::uint64_t compute_pool_next_ticket = 0;
@@ -1681,7 +1716,8 @@ namespace uam
 		std::shared_ptr<html_view::RenderChecker> html_view_render_checker;
 		/// The desktop's account allowance cache, read by the usage_report tool without starting a read. Empty outside the desktop app.
 		std::weak_ptr<usage::AccountAllowanceService> account_allowances;
-		/// A chat_create whose first prompt is sent after control requests finish; its reply and audit wait for that send.
+		/// A chat_create (or handoff) whose first prompt, or an approved chat_message whose note, is sent after control
+		/// requests finish; its reply and audit wait for that send.
 		struct UamChatCreateLaunch
 		{
 			std::string chat_id, task, request_id, capability_id;
@@ -1689,6 +1725,8 @@ namespace uam
 			// Audit owner captured at creation; the capability may be gone when the send settles.
 			std::string root_chat_id, provider_id, agent_id, agent_run_id;
 			nlohmann::json result;
+			/// chat_create, handoff or chat_message; chat_message targets an existing chat that a failed send never removes.
+			std::string method = "chat_create";
 		};
 		std::vector<UamChatCreateLaunch> uam_chat_create_launches;
 		std::deque<std::shared_ptr<UamAgentWait>> uam_wait_retirements;
@@ -1826,6 +1864,8 @@ namespace uam
 		std::shared_ptr<MemoryActivityRefreshTask> memory_activity_refresh_task;
 		std::unordered_map<std::string, double> remote_recovery_hydration_retry_not_before_by_chat_id;
 		std::optional<DeletionProgress> deletion_progress;
+		std::optional<PendingDeletion> pending_deletion;
+		std::uint64_t pending_deletion_attempts = 0;
 		std::unordered_set<std::string> worktree_operation_chat_ids;
 		std::shared_ptr<const ManagedWorktreeFamily> worktree_cleanup_family;
 		std::unordered_map<std::string, std::shared_ptr<ChatBaselinePreparation>> repository_baseline_preparations;

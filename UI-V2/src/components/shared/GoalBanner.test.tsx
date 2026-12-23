@@ -194,6 +194,15 @@ describe('GoalBanner', () => {
 		act(() => root.unmount())
 	})
 
+	it('marks a blocked goal with a circle alert, never the dismiss cross', () => {
+		const { host, root } = renderGoal({ status: 'blocked', lastBlocker: 'Needs approval.', lastBlockerKind: 'permission' })
+		const pill = host.querySelector('.uam-goal-pill')!
+		expect(pill.textContent).toBe('Blocked')
+		expect(pill.querySelector('svg')?.getAttribute('class')).toContain('lucide-circle-alert')
+		expect(pill.querySelector('.lucide-x, .uam-status-box')).toBeNull()
+		act(() => root.unmount())
+	})
+
 	it('recognizes legacy remote blockers without a stored kind', () => {
 		const { host, root } = renderGoal({
 			status: 'blocked',

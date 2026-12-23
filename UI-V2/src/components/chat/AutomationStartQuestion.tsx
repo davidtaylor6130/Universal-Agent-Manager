@@ -1,6 +1,6 @@
 import { MessageSquare } from 'lucide-react'
 import type { Session } from '../../types/session'
-import { Button } from '../ui'
+import { Button, FieldError } from '../ui'
 import { QuestionCollapse } from './QuestionInput'
 import './QuestionInput.css'
 
@@ -17,7 +17,7 @@ export function AutomationStartQuestion({ session, open, error, onStart }: { ses
           <legend>Start this chat?</legend>
           <p className="qr-multiple-hint">Started by {session.automationTokenName}. Up to {session.automationMaxIterations} iterations, {session.automationGitPermission === 'pr' ? 'may open a pull request' : 'commit only'}.</p>
         </fieldset>
-        {error && <p role="alert" className="qr-error">{error}</p>}
+        <FieldError className="qr-error">{error}</FieldError>
       </div>
       <footer className="qr-footer">
         <span className="qr-status" role="status"></span>

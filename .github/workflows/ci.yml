@@ -1,7 +1,9 @@
 name: CI
 
 on:
+  # A draft pull request runs nothing; marking it ready for review starts the checks.
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main, uam/v5-improvements, uam/v5.1-improvements]
   workflow_dispatch:
@@ -19,6 +21,7 @@ jobs:
   # with the core cases mapped from the change; macOS Intel and the full Windows suite run after merge.
   changes:
     name: Select platform jobs
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     outputs:
       native: ${{ steps.scope.outputs.native }}
@@ -51,6 +54,7 @@ jobs:
 
   security-evidence:
     name: Dependency evidence
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -69,6 +73,7 @@ jobs:
 
   docs:
     name: Documentation and script checks
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -88,6 +93,7 @@ jobs:
 
   custom-acp:
     name: Custom ACP agent (Linux)
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -98,6 +104,7 @@ jobs:
 
   frontend:
     name: Frontend
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -129,6 +136,7 @@ jobs:
   # Native jobs wait for all three rows (scripts/wait_for_remote_runners.py 3); keep that count in step with this matrix.
   remote-runner:
     name: Remote runner ${{ matrix.platform }} ${{ matrix.arch }}
+    if: ${{ !github.event.pull_request.draft }}
     strategy:
       fail-fast: false
       matrix:
@@ -246,7 +254,7 @@ jobs:
           key: macOS-arm64-uam-native
           max-size: 3G
           save: false
-      - run: cmake -S . -B Builds/tests -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 -DUAM_BUILD_TESTS=ON -DUAM_PACKAGE_REMOTE_RUNNERS=OFF -DUAM_REMOTE_RUNNER_ARTIFACT_DIR="$GITHUB_WORKSPACE/Builds/remote-artifacts"
+      - run: cmake -S . -B Builds/tests -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 -DUAM_BUILD_TESTS=ON -DUAM_ENABLE_WEBHOOKS=ON -DUAM_ENABLE_VCS_ADAPTERS=ON -DUAM_PACKAGE_REMOTE_RUNNERS=OFF -DUAM_REMOTE_RUNNER_ARTIFACT_DIR="$GITHUB_WORKSPACE/Builds/remote-artifacts"
       - run: cmake --build Builds/tests --config Release --target uam_core_tests --parallel 4
       # The cases find uam-runner and its metadata beside the binary, read the runner's generated build header, and
       # resolve source paths from the build folder (CMakeCache.txt). Gemini Plan and goal-review launches refuse to
@@ -307,14 +315,20 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.changes.outputs.rows) }}
     runs-on: ${{ matrix.os }}
+    # Intel compiles everything and runs every core case in about 90 minutes; stop a stuck job well before GitHub's six hours.
+    timeout-minutes: 180
     permissions:
       contents: read
       actions: read
+    # Homebrew has no prebuilt packages for the Intel runner: SVN takes about an hour to compile there and ccache's
+    # dependencies (LLVM, Rust) never finish. Intel therefore builds without a compiler cache and skips the real-svn
+    # cases, which macOS ARM, Windows and Linux run.
     env:
-      UAM_REQUIRE_SVN: '1'
+      UAM_REQUIRE_SVN: ${{ matrix.arch == 'x86_64' && '0' || '1' }}
     steps:
       - uses: actions/checkout@v4
       - name: Install the SVN client
+        if: matrix.arch != 'x86_64'
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
           HOMEBREW_NO_INSTALL_CLEANUP: '1'
@@ -341,6 +355,7 @@ jobs:
       # cache and evicted entries mid-build (about 70% hits on base pushes). Entries unused for two days are dropped
       # before a push saves, so a failed build cannot empty the cache and one copy per platform stays well under 10 GB.
       - uses: hendrikmuhs/ccache-action@5ebbd400eff9e74630f759d94ddd7b6c26299639 # v1.2.20
+        if: matrix.arch != 'x86_64'
         with:
           key: ${{ runner.os }}-${{ matrix.arch }}-uam-native
           max-size: 3G
@@ -348,7 +363,7 @@ jobs:
           save: ${{ github.event_name == 'push' }}
       - run: npm --prefix UI-V2 ci
       # The connected chat, goal and remote-refresh handler programs build with the app and run in their own step.
-      - run: cmake -S . -B Builds/tests -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=${{ matrix.arch }} -DUAM_BUILD_TESTS=ON -DUAM_BUILD_CONNECTED_HANDLER_TESTS=ON -DUAM_PACKAGE_REMOTE_RUNNERS=OFF -DUAM_REMOTE_RUNNER_ARTIFACT_DIR="$GITHUB_WORKSPACE/Builds/remote-artifacts"
+      - run: cmake -S . -B Builds/tests -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=${{ matrix.arch }} -DUAM_BUILD_TESTS=ON -DUAM_ENABLE_WEBHOOKS=ON -DUAM_ENABLE_VCS_ADAPTERS=ON -DUAM_BUILD_CONNECTED_HANDLER_TESTS=ON -DUAM_PACKAGE_REMOTE_RUNNERS=OFF -DUAM_REMOTE_RUNNER_ARTIFACT_DIR="$GITHUB_WORKSPACE/Builds/remote-artifacts"
       - run: cmake --build Builds/tests --config Release --target uam_core_tests --parallel 4
       # The helper builds run in parallel. Configure validates helpers only when packaging them, so the job configures
       # with packaging off (compile flags are identical), compiles the core test binary, waits for the helper
@@ -520,7 +535,7 @@ jobs:
       - run: vcpkg install zlib:x64-windows-static
       # Ninja Multi-Config keeps the Release/ output layout and, unlike Visual Studio, supports ccache.
       # /Z7 keeps CEF wrapper debug information inside objects so ccache can store them.
-      - run: cmake -S . -B Builds/tests -G "Ninja Multi-Config" -DCEF_DEBUG_INFO_FLAG=/Z7 -DUAM_BUILD_TESTS=ON -DUAM_PACKAGE_REMOTE_RUNNERS=OFF -DUAM_REMOTE_RUNNER_ARTIFACT_DIR="$env:GITHUB_WORKSPACE/Builds/remote-artifacts" -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static
+      - run: cmake -S . -B Builds/tests -G "Ninja Multi-Config" -DCEF_DEBUG_INFO_FLAG=/Z7 -DUAM_BUILD_TESTS=ON -DUAM_ENABLE_WEBHOOKS=ON -DUAM_PACKAGE_REMOTE_RUNNERS=OFF -DUAM_REMOTE_RUNNER_ARTIFACT_DIR="$env:GITHUB_WORKSPACE/Builds/remote-artifacts" -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static
       - run: cmake --build Builds/tests --config Release --target uam_core_tests --parallel 4
       # The helper builds run in parallel. Configure validates helpers only when packaging them, so the job configures
       # with packaging off (compile flags are identical), compiles the core test binary, waits for the helper

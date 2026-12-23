@@ -170,6 +170,7 @@ namespace uam::companion
 		if (state.contains("shellActions"))
 			state["shellActions"] = nlohmann::json::array();
 		state.erase("shellActionNotification");
+		state.erase("pendingDeletion"); // Names files on the main device; only its desktop notice offers another try.
 		state.erase("timers"); // Desktop notices about schedules and follow-ups; the desktop panel reports them.
 		state.erase("companionConfirmations"); // Desktop-only; the phone never sees or answers its own held requests.
 		return state;
@@ -323,9 +324,10 @@ namespace uam::companion
 			return {400, "An explicit chatId is required."};
 		if (action == "getVcsCommitStatus" || action == "getVcsFileDiff")
 		{
-			if (payload.value("comparisonRef", nlohmann::json{}) != "chat" ||
-			    payload.value("vcsType", nlohmann::json("git")) != "git")
-				return {403, "Only the saved chat Git comparison is available to the companion."};
+			const nlohmann::json vcs_type = payload.value("vcsType", nlohmann::json("git"));
+			// The saved chat comparison is read-only for Git and SVN alike (#310).
+			if (payload.value("comparisonRef", nlohmann::json{}) != "chat" || (vcs_type != "git" && vcs_type != "svn"))
+				return {403, "Only the saved chat comparison is available to the companion."};
 			if (action == "getVcsFileDiff")
 			{
 				if (!NonBlankString(payload, "path", 32768)) return {400, "A relative review file is required."};

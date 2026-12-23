@@ -1,6 +1,6 @@
 # Companion protocol, version 1
 
-Technical reference for the restricted transport used by the native iPhone client. The main UAM process owns chats, provider processes, downstream SSH and persistence. This extends the existing HTTP protocol; it does not add a provider runtime, standalone service or WebSocket. Product agreements remain in [Phone access](../phone-access.md), [Native iPhone client](../phone-native.md) and [Phone settings](../settings/phone-access.md). The server serves no web page: every GET outside the automation API returns 404, and only `POST /api` and the automation API answer. Native-client product wording and acceptance are maintained by the parent implementation task.
+Technical reference for the restricted transport used by the native iPhone client. The main UAM process owns chats, provider processes, downstream SSH and persistence. This extends the existing HTTP protocol; it does not add a provider runtime, standalone service or WebSocket. Product agreements remain in [Phone access](../phone-access.md), [Native iPhone client](../phone-native.md) and [Phone settings](../settings/phone-access.md). The server serves no web page: every GET outside the automation API and its webhook route returns 404, and only `POST /api`, the [automation API](../automation-api.md) and, in builds that turn them on, [webhook triggers](../automation-api.md#webhooks) answer. Native-client product wording and acceptance are maintained by the parent implementation task.
 
 ## Connection and authorization
 
@@ -243,11 +243,11 @@ Commit consumes the ID **before** parsing, policy checks or action dispatch. Inc
 |---|---|
 | 400 | Invalid envelope, fields, offset type or strict base64 |
 | 401 | Missing/incorrect bearer or rejected origin |
-| 403 | Disallowed action, nested transfer, read-only chat or unowned attachment descriptor |
+| 403 | Disallowed action, nested transfer, read-only chat, unowned attachment descriptor, or `resolveAcpUserInput` answering a `uam-control:` Computer Use request, Allow or Deny, which stays pending for the desktop |
 | 404 | Unknown, expired or consumed transfer ID / missing chat |
 | 409 | Noncontiguous offset, incomplete consumed commit, or existing handler revision/runtime conflict |
 | 413 | Wire body over 64 KiB, declared total/chunk/attachment too large or chunk overruns total |
-| 428 | Held for [desktop confirmation](../phone-access.md): a raise above Default, leaving Plan, agent change, enabling UAM Control, provider-default change, or `resolveAcpUserInput` answering Allow to a `uam-control:` Computer Use, chat or goal request; not applied yet |
+| 428 | Held for [desktop confirmation](../phone-access.md): a raise above Default, leaving Plan, agent change, enabling UAM Control, provider-default change, a new chat with looser defaults, an MCP server change or a permission-like provider option; not applied yet |
 | 429 | Eight such requests already wait for desktop confirmation |
 | 503 | Upload count/aggregate capacity, UUID generation/collision, attachment descriptor capacity or shutdown |
 

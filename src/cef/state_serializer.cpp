@@ -1,3 +1,4 @@
+#include "app/vcs_provider.h"
 #include "app/host_admission_integration.h"
 #include "common/utils/uuid.h"
 #include "common/runtime/acp/compute_pool_gate.h"
@@ -78,6 +79,16 @@ namespace uam
 
 	namespace
 	{
+		/// <summary>Ids of the version-control systems whose declaration includes branch switching; the composer greys its
+		/// branch tab for any other system instead of hiding it.</summary>
+		nlohmann::json BranchSwitchSystems()
+		{
+			nlohmann::json ids = nlohmann::json::array();
+			for (const VcsProvider* provider : VcsProviders())
+				if (DeclaresCapability(*provider, vcs::VcsCapability::BranchSwitch)) ids.push_back(std::string(provider->Declaration().id));
+			return ids;
+		}
+
 		namespace attachment_fields = uam::message_attachment_json;
 		namespace attachment_frontend_fields = uam::message_attachment_json::frontend;
 
@@ -167,6 +178,8 @@ namespace uam
 			std::map<std::string, std::string, std::less<>> execution_capabilities;
 			// Queued and running managed runs per root chat, counted once instead of scanning every run for every chat.
 			std::optional<std::unordered_map<std::string, std::size_t>> active_run_counts;
+			// Finds the parent whose memory level a sub-agent chat follows, indexed once instead of scanned for every chat.
+			std::optional<uam::memory_policy::ChatLookup> chat_lookup;
 			// A chat's summary reads its attention revision three times; unopened chats compare two timestamps for it.
 			bool attention_known = false;
 			std::string attention_chat_id;
@@ -183,6 +196,14 @@ namespace uam
 				cache.attention_known = true;
 			}
 			return cache.attention_revision;
+		}
+
+		/// <summary>The memory level that really applies to the chat now. Read-only transcripts never create or recall memories.</summary>
+		std::string MemoryLevelInForce(const AppState& app, const ChatSession& chat, CatalogSnapshotCache& cache)
+		{
+			if (chat.imported_read_only) return uam::memory_levels::kOff;
+			if (!cache.chat_lookup) cache.chat_lookup.emplace(app.chats);
+			return uam::memory_policy::Resolve(app.settings, chat, *cache.chat_lookup);
 		}
 
 		/// <summary>Results that stay valid while AppState is unchanged; shared by every serialization inside one StablePass.</summary>
@@ -746,6 +767,9 @@ namespace uam
 			w.Set("serviceTierExplicit", session.service_tier_explicit);
 			w.Set("approvalMode", session.approval_mode);
 			w.Set("uamAgentId", uam::strings::NonEmptyOrFallback(session.uam_agent_id, "build"));
+#if UAM_ENABLE_RUNTIME_CUSTOM_ACP
+			if (!session.custom_acp_agent_id.empty()) w.Set("customAcpAgentId", session.custom_acp_agent_id);
+#endif
 			w.Set("uamControlEnabled", session.uam_control_enabled);
 			w.Set("commandSafetyTier", session.command_safety_tier);
 			w.Set("computerUseEnabled", session.computer_use_enabled);
@@ -1773,6 +1797,7 @@ namespace uam
 			}
 			input_json["questions"] = std::move(questions);
 			if (!input.secret_request.is_null()) input_json["secretRequest"] = input.secret_request;
+			if (!input.svn_publish.is_null()) input_json["svnPublish"] = input.svn_publish;
 			return input_json;
 		}
 
@@ -1890,8 +1915,8 @@ namespace uam
 			w.Set("waitSeconds", 0);
 			w.Set("pendingPermission", nullptr);
 			w.Set("pendingUserInput", nullptr);
-			// Without any control capability there is no approval to find, and looking reads the system clock per chat.
-			const auto approval = app.uam_control_capabilities.empty() ? std::optional<AcpPendingUserInputState>{} : UamControlService::PendingApprovalForChat(app, chat.id);
+			// Without any control capability or Computer Use state there is no approval to find, and looking reads the system clock per chat.
+			const auto approval = app.uam_control_capabilities.empty() && !app.computer_use_by_chat_id.contains(chat.id) ? std::optional<AcpPendingUserInputState>{} : UamControlService::PendingApprovalForChat(app, chat.id);
 			if (approval.has_value())
 			{
 				w.Set("pendingUserInput", SerializePendingAcpUserInput(*approval));
@@ -2063,7 +2088,9 @@ namespace uam
 		                             CatalogSnapshotCache& cache, bool cache_selected = false)
 		{
 			WriteSessionSummaryFields(w, chat, uam::paths::Utf8PathString(WorkspaceSnapshotForChat(app, chat, cache)), cache_selected);
-			w.Set("memoryEnabled", uam::memory_levels::IsEnabled(uam::memory_policy::Resolve(app.settings, chat)));
+			const std::string memory_level = MemoryLevelInForce(app, chat, cache);
+			w.Set("memoryEnabled", uam::memory_levels::IsEnabled(memory_level));
+			w.Set("memoryLevelInForce", memory_level);
 			const std::unordered_map<std::string, std::string>::const_iterator routing_wait = app.execution_routing_waits.find(chat.id);
 			w.Set("routingWaitReason", routing_wait == app.execution_routing_waits.end() ? "" : routing_wait->second);
 			// Almost always empty, so the key is sent only with reasons; the interface reads a missing key as none.
@@ -2372,6 +2399,13 @@ namespace uam
 			return providers_json;
 		}
 
+		/// Null when nothing is waiting, so a patch can also withdraw the notice.
+		nlohmann::json PendingDeletionForFrontend(const AppState& app)
+		{
+			if (!app.pending_deletion) return nullptr;
+			return {{"detail", app.pending_deletion->detail}, {"attempt", app.pending_deletion->attempt}, {"retrying", app.pending_deletion->retrying}};
+		}
+
 		nlohmann::json SerializeShellActionsForFrontend(const std::vector<ShellAction>& actions)
 		{
 			nlohmann::json result = JsonArrayWithCapacity(actions.size());
@@ -2615,6 +2649,7 @@ namespace uam
 		j["timers"] = app.timer_service != nullptr ? app.timer_service->SerializeForFrontend() : nlohmann::json{{"notices", nlohmann::json::array()}};
 		j["shellActionNotification"] = app.shell_action_notification;
 		j["statusLine"] = app.status_line;
+		j["pendingDeletion"] = PendingDeletionForFrontend(app);
 		if (app.deletion_progress)
 		{
 			j["deletionProgress"] = {{"completed", app.deletion_progress->completed},
@@ -2639,7 +2674,9 @@ namespace uam
 			if (selected_chat && chat.messages_loaded && !summary_only)
 			{
 				chat_json = SerializeSession(chat, chat.id == selected_chat_id);
-				chat_json["memoryEnabled"] = uam::memory_levels::IsEnabled(uam::memory_policy::Resolve(app.settings, chat));
+				const std::string memory_level = MemoryLevelInForce(app, chat, catalog_cache);
+				chat_json["memoryEnabled"] = uam::memory_levels::IsEnabled(memory_level);
+				chat_json["memoryLevelInForce"] = memory_level;
 				const std::unordered_map<std::string, std::string>::const_iterator routing_wait = app.execution_routing_waits.find(chat.id);
 				chat_json["routingWaitReason"] = routing_wait == app.execution_routing_waits.end() ? "" : routing_wait->second;
 				if (nlohmann::json wait_hosts = uam::RoutingWaitHostsForFrontend(app, chat.id); !wait_hosts.empty()) chat_json["routingWaitHosts"] = std::move(wait_hosts);
@@ -2677,6 +2714,7 @@ namespace uam
 			j["settings"] = uam::settings_frontend_json::SerializeLiveSettingsFields(app.settings, app.memory_last_status);
 			j["settings"]["computerUseRevocationPending"] = !app.computer_use_revocation_pending_chat_ids.empty();
 			j["settings"]["branchSwitching"] = true;
+			j["settings"]["branchSwitchSystems"] = BranchSwitchSystems();
 			for (nlohmann::json& host : j["settings"]["executionHosts"])
 			{
 				const ExecutionHost* configured = uam::execution_hosts::Find(app.settings.execution_hosts, host.value("id", ""));
@@ -2758,6 +2796,7 @@ namespace uam
 		j["timers"] = app.timer_service != nullptr ? app.timer_service->SerializeForFrontend() : nlohmann::json{{"notices", nlohmann::json::array()}};
 		j["shellActionNotification"] = app.shell_action_notification;
 		j["statusLine"] = app.status_line;
+		j["pendingDeletion"] = PendingDeletionForFrontend(app);
 		if (app.deletion_progress)
 		{
 			j["deletionProgress"] = {{"completed", app.deletion_progress->completed},
@@ -2805,6 +2844,7 @@ namespace uam
 			j["settings"] = uam::settings_frontend_json::SerializeFingerprintSettingsFields(app.settings);
 			j["settings"]["computerUseRevocationPending"] = !app.computer_use_revocation_pending_chat_ids.empty();
 			j["settings"]["branchSwitching"] = true;
+			j["settings"]["branchSwitchSystems"] = BranchSwitchSystems();
 			for (nlohmann::json& host : j["settings"]["executionHosts"])
 			{
 				const ExecutionHost* configured = uam::execution_hosts::Find(app.settings.execution_hosts, host.value("id", ""));

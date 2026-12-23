@@ -4,6 +4,7 @@
 
 #include <nlohmann/json_fwd.hpp>
 
+#include <cstddef>
 #include <filesystem>
 #include <string>
 #include <string_view>
@@ -16,6 +17,13 @@ namespace uam::computer_use
 	inline constexpr const char* kBackendAuto = "auto";
 	inline constexpr const char* kBackendProvider = "provider";
 	inline constexpr const char* kBackendUam = "uam";
+	/// Limit for control.json, which UAM and the companion both read and write; it lists every app the user answered for.
+	inline constexpr std::size_t kMaxControlBytes = 64 * 1024;
+	/// The companion's open question about one app, beside control.json. UAM shows it as the chat's approval card.
+	inline constexpr const char* kApplicationRequestFile = "approval.json";
+	/// Lists of application identities in control.json, written by UAM when the user answers that card.
+	inline constexpr const char* kApprovedApplicationsField = "approvedApplications";
+	inline constexpr const char* kDeniedApplicationsField = "deniedApplications";
 
 	std::string BackendPreference(std::string_view value);
 	bool ProviderBackendAvailable(std::string_view provider_id);

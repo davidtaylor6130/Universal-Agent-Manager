@@ -1,4 +1,5 @@
 #include "test_harness.h"
+#include "common/config/provider_availability.h"
 #include "common/runtime/acp/acp_session_internal.h"
 #include "common/security/command_rules.h"
 
@@ -63,12 +64,19 @@ namespace
 
 		void Request(int id, const std::string& kind, const std::string& command)
 		{
-			const nlohmann::json frame = {
+			Request(id, kind, "Run a command", {{"command", command}});
+		}
+
+		void Request(int id, const std::string& kind, const std::string& title, const nlohmann::json& input)
+		{
+			nlohmann::json frame = {
 			    {"jsonrpc", "2.0"}, {"id", id}, {"method", "session/request_permission"},
 			    {"params", {{"sessionId", session->session_id},
-			        {"toolCall", {{"toolCallId", "tool-" + std::to_string(id)}, {"title", "Run a command"}, {"kind", kind}, {"rawInput", {{"command", command}}}}},
+			        {"toolCall", {{"toolCallId", "tool-" + std::to_string(id)}, {"title", title}, {"kind", kind}, {"rawInput", input}}},
 			        {"options", nlohmann::json::array({{{"optionId", "allow-once"}, {"name", "Allow once"}, {"kind", "allow_once"}},
 			                                           {{"optionId", "reject-once"}, {"name", "Reject"}, {"kind", "reject_once"}}})}}}};
+			// Copilot names what it asks for; UAM leaves a request without a kind it knows to the user.
+			if (session->provider_id == uam::provider_ids::kCopilotCli && kind == "execute") frame["params"].update({{"kind", "shell"}, {"fullCommandText", input.value("command", "")}});
 			uam::acp_detail::HandlePermissionRequest(app, *session, app.chats.front(), frame);
 		}
 
@@ -117,7 +125,118 @@ UAM_TEST(PermissionRulesAllowCannotApproveHighRiskRequests)
 		UAM_ASSERT(fixture.Waiting(1));
 		UAM_ASSERT(!fixture.Diagnostic("approved_by_rule"));
 	}
+	// Quoting the program, putting options before the verb or going through a runner does not change the level.
+	for (const std::string_view command : {"\"npm\" install left-pad", "npm --prefix app install", "\"git\" reset --hard", "uv run git reset --hard"})
+	{
+		PermissionRuleFixture fixture("aiReview", {CommandRule("allow-npm", rules::Action::Allow, "npm **"), CommandRule("allow-git", rules::Action::Allow, "git **"),
+		                                           CommandRule("allow-uv", rules::Action::Allow, "uv run **")});
+		fixture.Request(1, "execute", std::string(command));
+		UAM_ASSERT(fixture.Waiting(1));
+		UAM_ASSERT(!fixture.Diagnostic("approved_by_rule"));
+		UAM_ASSERT(fixture.app.permission_review_tasks.empty());
+	}
 }
+
+UAM_TEST(AiReviewLeavesReadsOutsideTheWorkspaceForTheUser)
+{
+	rules::Rule allow_reads;
+	allow_reads.id = "allow-reads";
+	allow_reads.action = rules::Action::Allow;
+	allow_reads.tool = rules::Tool::ReadOnly;
+	const auto left_for_user = [](const PermissionRuleFixture& fixture)
+	{
+		return fixture.Waiting(1) && fixture.Diagnostic("user_decision_required") && !fixture.Diagnostic("approved_by_rule") &&
+		       fixture.session->pending_permission.safety_risk == "warn_high" && fixture.app.permission_review_tasks.empty();
+	};
+	for (const nlohmann::json& input : {nlohmann::json{{"file_path", "../outside.txt"}}, nlohmann::json{{"file_path", "data/settings.txt"}}, nlohmann::json::object()})
+	{
+		PermissionRuleFixture fixture("aiReview", {allow_reads});
+		fixture.Request(1, "read", "Read a file", input);
+		if (!left_for_user(fixture)) throw TestFailure("Read was not left for the user: " + input.dump());
+	}
+	// A search without a path runs in its working directory, so that must be inside the workspace too.
+	PermissionRuleFixture elsewhere("aiReview", {allow_reads});
+	elsewhere.Request(1, "search", "Search", {{"pattern", "TODO"}, {"cwd", ".."}});
+	UAM_ASSERT(left_for_user(elsewhere));
+
+	for (const auto& [kind, input] : std::vector<std::pair<std::string, nlohmann::json>>{{"read", {{"file_path", "notes.txt"}}}, {"search", {{"pattern", "TODO"}}}})
+	{
+		PermissionRuleFixture fixture("aiReview", {allow_reads});
+		fixture.Request(1, kind, "Look", input);
+		UAM_ASSERT(!fixture.Waiting(1));
+		UAM_ASSERT(fixture.Diagnostic("approved_by_rule"));
+	}
+	PermissionRuleFixture yolo("yolo", {});
+	yolo.Request(1, "read", "Read a file", {{"file_path", "../outside.txt"}});
+	UAM_ASSERT(!yolo.Waiting(1));
+}
+
+#if UAM_ENABLE_RUNTIME_OPENCODE_CLI
+UAM_TEST(AiReviewLeavesOpenCodeExternalDirectoryAccessForTheUser)
+{
+	// OpenCode V1 and V2 title the request differently and need not say which directory they mean.
+	for (const char* title : {"external_directory", "External directory access"})
+	{
+		PermissionRuleFixture fixture("aiReview", {});
+		fixture.app.chats.front().provider_id = fixture.session->provider_id = "opencode-cli";
+		fixture.Request(1, "other", title, {{"command", "make build"}});
+		UAM_ASSERT(fixture.Waiting(1));
+		UAM_ASSERT_EQ(fixture.session->pending_permission.safety_risk, std::string("warn_high"));
+		UAM_ASSERT(fixture.Diagnostic("user_decision_required"));
+	}
+	PermissionRuleFixture question("aiReview", {});
+	question.app.chats.front().provider_id = question.session->provider_id = "opencode-cli";
+	question.Request(1, "other", "doom_loop", {{"tool", "read"}, {"input", {{"filePath", "../outside.txt"}}}});
+	UAM_ASSERT(question.Waiting(1));
+	UAM_ASSERT(question.session->pending_permission.safety_risk.empty());
+}
+
+UAM_TEST(AiReviewReadsOpenCodeRequestsAsOpenCodeSendsThem)
+{
+	rules::Rule allow_reads;
+	allow_reads.id = "allow-reads";
+	allow_reads.action = rules::Action::Allow;
+	allow_reads.tool = rules::Tool::ReadOnly;
+	// V1 names the file on the tool call and then asks with an empty input.
+	for (const auto& [file, asks] : std::vector<std::pair<std::string, bool>>{{"notes.txt", false}, {"../outside.txt", true}, {"", true}})
+	{
+		PermissionRuleFixture fixture("aiReview", {allow_reads});
+		fixture.app.chats.front().provider_id = fixture.session->provider_id = "opencode-cli";
+		if (!file.empty())
+			UAM_ASSERT(uam::ProcessAcpLineForTests(fixture.app, *fixture.session, fixture.app.chats.front(), nlohmann::json{{"jsonrpc", "2.0"}, {"method", "session/update"},
+			    {"params", {{"sessionId", fixture.session->session_id}, {"update", {{"sessionUpdate", "tool_call_update"}, {"toolCallId", "tool-1"}, {"kind", "read"},
+			        {"status", "in_progress"}, {"title", "read"}, {"rawInput", {{"filePath", file}}}}}}}}.dump()));
+		fixture.Request(1, "read", "read", nlohmann::json::object());
+		UAM_ASSERT_EQ(fixture.Waiting(1), asks);
+		UAM_ASSERT_EQ(fixture.Diagnostic("approved_by_rule"), !asks);
+	}
+	// The text a content search looks for is not a place; the folder it searches is.
+	for (const auto& [title, kind, input, high] : std::vector<std::tuple<std::string, std::string, nlohmann::json, bool>>{
+	         {"grep", "search", {{"pattern", "/api/users"}, {"path", "src"}}, false}, {"grep", "search", {{"pattern", "x"}, {"path", ".."}}, true},
+	         {"Child agent: grep", "read", {{"permission", "grep"}, {"patterns", {"std::vector"}}}, false}, {"glob", "search", {{"pattern", "../*"}}, true}})
+	{
+		PermissionRuleFixture fixture("aiReview", {});
+		fixture.app.settings.permission_ai_review_enabled = false;
+		fixture.app.chats.front().provider_id = fixture.session->provider_id = "opencode-cli";
+		fixture.Request(1, kind, title, input);
+		UAM_ASSERT(fixture.Waiting(1));
+		if ((fixture.session->pending_permission.safety_risk == "warn_high") != high) throw TestFailure("Wrong rating: " + title + " " + input.dump());
+	}
+	// V1 titles both searches with their pattern; only the call that began tells them apart.
+	for (const auto& [tool, high] : std::vector<std::pair<std::string, bool>>{{"grep", false}, {"glob", true}})
+	{
+		PermissionRuleFixture fixture("aiReview", {});
+		fixture.app.settings.permission_ai_review_enabled = false;
+		fixture.app.chats.front().provider_id = fixture.session->provider_id = "opencode-cli";
+		UAM_ASSERT(uam::ProcessAcpLineForTests(fixture.app, *fixture.session, fixture.app.chats.front(), nlohmann::json{{"jsonrpc", "2.0"}, {"method", "session/update"},
+		    {"params", {{"sessionId", fixture.session->session_id}, {"update", {{"sessionUpdate", "tool_call"}, {"toolCallId", "tool-1"}, {"kind", "search"},
+		        {"status", "pending"}, {"title", tool}, {"rawInput", nlohmann::json::object()}}}}}}.dump()));
+		fixture.Request(1, "search", "/api/users", {{"pattern", "/api/users"}, {"path", "src"}});
+		UAM_ASSERT(fixture.Waiting(1));
+		UAM_ASSERT_EQ(fixture.session->pending_permission.safety_risk == "warn_high", high);
+	}
+}
+#endif
 
 UAM_TEST(PermissionRulesRunAfterThePlanCeiling)
 {
@@ -223,7 +342,7 @@ UAM_TEST(PermissionReviewCacheReplaysAnIdenticalVerdictWithoutAWorker)
 		fixture.Request(1, "execute", "npm test");
 		UAM_ASSERT(fixture.Waiting(1));
 		const ChatSession& chat = fixture.app.chats.front();
-		const std::string key = uam::acp_detail::PermissionReviewCacheKey(fixture.app, *fixture.session, chat, "gemini-cli");
+		const std::string key = uam::acp_detail::PermissionReviewCacheKey(fixture.app, *fixture.session, chat);
 		UAM_ASSERT(!key.empty());
 		fixture.app.permission_review_cache[key] = verdict;
 		fixture.app.permission_review_cache_order.push_back(key);
@@ -246,29 +365,155 @@ UAM_TEST(PermissionReviewCacheReplaysAnIdenticalVerdictWithoutAWorker)
 	}
 }
 
+namespace
+{
+	/// <summary>The recorded detail of the latest review diagnostic with this reason.</summary>
+	nlohmann::json ReviewDetail(const PermissionRuleFixture& fixture, std::string_view reason)
+	{
+		for (auto entry = fixture.session->diagnostics.rbegin(); entry != fixture.session->diagnostics.rend(); ++entry)
+			if (entry->event == "permission_review" && entry->reason == reason) return nlohmann::json::parse(entry->detail);
+		std::string found;
+		for (const uam::AcpDiagnosticEntryState& entry : fixture.session->diagnostics) found += "\n  " + entry.event + " " + entry.reason + " " + entry.detail;
+		throw TestFailure("No review diagnostic: " + std::string(reason) + " for " + fixture.session->provider_id + ", only:" + found);
+	}
+
+	/// <summary>Asks for one command with a cached verdict, so a chosen reviewer shows in the diagnostics without a worker.</summary>
+	nlohmann::json CachedReviewDetail(PermissionRuleFixture& fixture)
+	{
+		fixture.app.settings.permission_ai_review_enabled = false;
+		fixture.Request(1, "execute", "npm test");
+		fixture.app.permission_review_cache[uam::acp_detail::PermissionReviewCacheKey(fixture.app, *fixture.session, fixture.app.chats.front())] = "approve";
+		fixture.app.settings.permission_ai_review_enabled = true;
+		(void)uam::acp_detail::TryAutoApprovePendingPermission(fixture.app, *fixture.session, fixture.app.chats.front());
+		return ReviewDetail(fixture, "cached");
+	}
+
+	/// <summary>The reason shown with the tool call the user is asked about.</summary>
+	std::string ShownReason(const PermissionRuleFixture& fixture)
+	{
+		for (const Message& message : fixture.app.chats.front().messages)
+			for (const ToolCall& tool : message.tool_calls)
+				if (tool.id == "tool-1") return tool.result_text;
+		return {};
+	}
+}
+
+UAM_TEST(PermissionReviewUsesTheChatProvidersSmallModelWhenNoReviewerIsChosen)
+{
+	// OpenCode and Copilot have no small model name, so their own default model reviews.
+	for (const auto& [provider, model] : std::vector<std::pair<std::string, std::string>>{
+#if UAM_ENABLE_RUNTIME_CODEX_CLI
+	         {"codex-cli", "gpt-5.4-mini"},
+#endif
+#if UAM_ENABLE_RUNTIME_CLAUDE_CLI
+	         {"claude-cli", "haiku"},
+#endif
+#if UAM_ENABLE_RUNTIME_OPENCODE_CLI
+	         {"opencode-cli", ""},
+#endif
+#if UAM_ENABLE_RUNTIME_COPILOT_CLI
+	         {"copilot-cli", ""},
+#endif
+	         {"gemini-cli", "flash-lite"}})
+	{
+		PermissionRuleFixture fixture("aiReview", {});
+		fixture.app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+		fixture.app.chats.front().provider_id = fixture.session->provider_id = provider;
+		// A model saved without a provider belongs to no provider and is not sent to this one.
+		fixture.app.settings.permission_reviewer_model_id = "another-providers-model";
+		const nlohmann::json detail = CachedReviewDetail(fixture);
+		UAM_ASSERT_EQ(detail.value("reviewerProviderId", ""), provider);
+		UAM_ASSERT_EQ(detail.value("requestedModelId", "missing"), model);
+		UAM_ASSERT_EQ(fixture.app.permission_review_tasks.front().requested_model_id, model);
+	}
+}
+
+#if UAM_ENABLE_RUNTIME_CODEX_CLI
+UAM_TEST(PermissionReviewKeepsAnExplicitlyChosenReviewer)
+{
+	for (const std::string model : {"chosen-model", ""})
+	{
+		PermissionRuleFixture fixture("aiReview", {});
+		fixture.app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+		fixture.app.settings.permission_reviewer_provider_id = "codex-cli";
+		fixture.app.settings.permission_reviewer_model_id = model;
+		const nlohmann::json detail = CachedReviewDetail(fixture);
+		UAM_ASSERT_EQ(detail.value("reviewerProviderId", ""), std::string("codex-cli"));
+		UAM_ASSERT_EQ(detail.value("requestedModelId", ""), model.empty() ? std::string("gpt-5.4-mini") : model);
+	}
+}
+#endif
+
+UAM_TEST(PermissionReviewSaysWhyNoReviewerCanRun)
+{
+	const auto refused = [](PermissionRuleFixture& fixture, std::string_view why)
+	{
+		fixture.Request(1, "execute", "npm test");
+		UAM_ASSERT(fixture.Waiting(1));
+		UAM_ASSERT(fixture.app.permission_review_tasks.empty());
+		UAM_ASSERT(fixture.Diagnostic("reviewer_unavailable"));
+		const std::string shown = ShownReason(fixture);
+		if (shown.find("AI Review (unavailable): ") == std::string::npos || shown.find(why) == std::string::npos) throw TestFailure("Reason not shown: " + shown);
+	};
+	{
+		PermissionRuleFixture disabled("aiReview", {});
+		disabled.app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+		UAM_ASSERT(uam::provider_availability::Set(disabled.app.settings, "gemini-cli", "local", false));
+		refused(disabled, uam::provider_availability::DisabledReason());
+	}
+#if UAM_ENABLE_RUNTIME_ANTIGRAVITY_CLI
+	{
+		PermissionRuleFixture unsupported("aiReview", {});
+		unsupported.app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+		unsupported.app.chats.front().provider_id = unsupported.session->provider_id = "antigravity-cli";
+		refused(unsupported, "does not support text workers");
+		std::shared_ptr<AsyncProcessTaskState> state;
+		std::unique_ptr<std::jthread> worker;
+		std::string reason;
+		UAM_ASSERT(!uam::acp_detail::StartIsolatedPermissionReview(unsupported.app, "antigravity-cli", unsupported.session->pending_permission, state, worker, &reason));
+		UAM_ASSERT(reason.find("does not support text workers") != std::string::npos);
+	}
+#endif
+#if UAM_ENABLE_RUNTIME_CODEX_CLI
+	{
+		// A chosen reviewer that is unavailable is never replaced by the chat's own provider.
+		PermissionRuleFixture chosen("aiReview", {});
+		chosen.app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+		chosen.app.settings.permission_reviewer_provider_id = "codex-cli";
+		UAM_ASSERT(uam::provider_availability::Set(chosen.app.settings, "codex-cli", "local", false));
+		refused(chosen, uam::provider_availability::DisabledReason());
+		UAM_ASSERT_EQ(ReviewDetail(chosen, "reviewer_unavailable").value("reviewerProviderId", ""), std::string("codex-cli"));
+	}
+#endif
+	PermissionRuleFixture excluded("aiReview", {});
+	excluded.app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+	excluded.app.settings.excluded_provider_selections["permission_reviewer_provider_id"] = {"codex-cli", ""};
+	refused(excluded, "does not include the chosen reviewer provider");
+}
+
 UAM_TEST(PermissionReviewCacheKeyCoversOnlyPlainTypedCommands)
 {
 	PermissionRuleFixture fixture("aiReview", {});
 	fixture.app.settings.permission_ai_review_enabled = false;
 	const ChatSession& chat = fixture.app.chats.front();
 	fixture.Request(1, "execute", "npm test");
-	const std::string first = uam::acp_detail::PermissionReviewCacheKey(fixture.app, *fixture.session, chat, "gemini-cli");
+	const std::string first = uam::acp_detail::PermissionReviewCacheKey(fixture.app, *fixture.session, chat);
 	// Per-call ids do not split the key; anything else in the tool input the reviewer judged does.
 	const std::string original_input = fixture.session->pending_permission.provider_input_json;
 	fixture.session->pending_permission.provider_input_json = R"({"command":"npm test","toolCallId":"another-call"})";
-	UAM_ASSERT_EQ(uam::acp_detail::PermissionReviewCacheKey(fixture.app, *fixture.session, chat, "gemini-cli"), first);
+	UAM_ASSERT_EQ(uam::acp_detail::PermissionReviewCacheKey(fixture.app, *fixture.session, chat), first);
 	fixture.session->pending_permission.provider_input_json = R"({"command":"npm test","dangerouslyDisableSandbox":true})";
-	UAM_ASSERT(uam::acp_detail::PermissionReviewCacheKey(fixture.app, *fixture.session, chat, "gemini-cli") != first);
+	UAM_ASSERT(uam::acp_detail::PermissionReviewCacheKey(fixture.app, *fixture.session, chat) != first);
 	fixture.session->pending_permission.provider_input_json = R"({"command":"npm test","workdir":"/elsewhere"})";
-	UAM_ASSERT(uam::acp_detail::PermissionReviewCacheKey(fixture.app, *fixture.session, chat, "gemini-cli") != first);
+	UAM_ASSERT(uam::acp_detail::PermissionReviewCacheKey(fixture.app, *fixture.session, chat) != first);
 	fixture.session->pending_permission.provider_input_json = original_input;
 	fixture.session->pending_permission.execution_command = "npm test -- --watch";
-	UAM_ASSERT(uam::acp_detail::PermissionReviewCacheKey(fixture.app, *fixture.session, chat, "gemini-cli") != first);
+	UAM_ASSERT(uam::acp_detail::PermissionReviewCacheKey(fixture.app, *fixture.session, chat) != first);
 	fixture.session->pending_permission.codex_approval_payload_json = R"({"grantRoot":"/"})";
-	UAM_ASSERT(uam::acp_detail::PermissionReviewCacheKey(fixture.app, *fixture.session, chat, "gemini-cli").empty());
+	UAM_ASSERT(uam::acp_detail::PermissionReviewCacheKey(fixture.app, *fixture.session, chat).empty());
 	fixture.session->pending_permission.codex_approval_payload_json.clear();
 	fixture.session->pending_permission.kind = "edit";
-	UAM_ASSERT(uam::acp_detail::PermissionReviewCacheKey(fixture.app, *fixture.session, chat, "gemini-cli").empty());
+	UAM_ASSERT(uam::acp_detail::PermissionReviewCacheKey(fixture.app, *fixture.session, chat).empty());
 }
 
 UAM_TEST(PermissionRulesRemoteCommitsAskBelowYoloWithNoUserRules)
@@ -342,7 +587,7 @@ UAM_TEST(PermissionReviewCacheIsNotConsultedForHeldOrHighRiskRequests)
 	high_risk.app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
 	high_risk.app.settings.permission_reviewer_provider_id = "gemini-cli";
 	high_risk.Request(1, "execute", "git push origin main");
-	const std::string key = uam::acp_detail::PermissionReviewCacheKey(high_risk.app, *high_risk.session, high_risk.app.chats.front(), "gemini-cli");
+	const std::string key = uam::acp_detail::PermissionReviewCacheKey(high_risk.app, *high_risk.session, high_risk.app.chats.front());
 	high_risk.app.permission_review_cache[key] = "approve";
 	(void)uam::acp_detail::TryAutoApprovePendingPermission(high_risk.app, *high_risk.session, high_risk.app.chats.front());
 	UAM_ASSERT(high_risk.Waiting(1));
@@ -428,6 +673,15 @@ UAM_TEST(PermissionRulesPersistAndAreValidatedAtLoad)
 	AppSettings emptied;
 	(void)SettingsStore::Load(file, emptied);
 	UAM_ASSERT(emptied.permission_command_rules.empty());
+
+	// A default rule saved with its earlier pattern loads with the current one; an edited pattern stays.
+	saved.permission_command_rules = {CommandRule("default-git-credentials", rules::Action::Deny, "git ** credential*"), CommandRule("default-force-push", rules::Action::Deny, "git ** push ** --mirror")};
+	UAM_ASSERT(SettingsStore::Save(file, saved));
+	AppSettings updated;
+	(void)SettingsStore::Load(file, updated);
+	UAM_ASSERT_EQ(updated.permission_command_rules.size(), std::size_t{2});
+	UAM_ASSERT_EQ(updated.permission_command_rules[0].pattern, std::string("git credential*"));
+	UAM_ASSERT_EQ(updated.permission_command_rules[1].pattern, std::string("git ** push ** --mirror"));
 
 	// Hand-edited invalid entries are dropped at load, never widened.
 	std::string text;

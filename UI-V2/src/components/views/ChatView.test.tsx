@@ -16,6 +16,7 @@ import { readChatComposerDraft, removeComposerDrafts, writeChatComposerDraft } f
 import { resetOutgoingPresentation } from '../../utils/outgoingMessagePresentation'
 import { ManagedSubagentConversation } from '../chat/ManagedSubagentConversation'
 import { NativeConversation } from '../chat/SubagentPaneContent'
+import { composerInput, inputValue, inputDisabled, inputSelection, setInputSelection, setInputValue } from '../../test/composerInput'
 
 const realSendAcpPrompt = useAppStore.getState().sendAcpPrompt
 
@@ -134,15 +135,15 @@ describe('ChatView', () => {
       act(render)
       expect(host.textContent).toContain('Loading chat history…')
       expect(host.querySelector('.uam-message-list')?.getAttribute('aria-busy')).toBe('true')
-      const input = host.querySelector<HTMLTextAreaElement>('textarea')!
+      const input = composerInput(host)!
       act(() => {
-        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, 'Draft while history loads')
+        setInputValue(input, 'Draft while history loads')
         input.dispatchEvent(new Event('input', { bubbles: true }))
       })
       act(() => useAppStore.setState({ messages: { 'chat-1': [{ id: 'loaded', role: 'user', content: 'Loaded history', createdAt: new Date() }] } }))
       expect(host.textContent).toContain('Loaded history')
       expect(host.textContent).not.toContain('Loading chat history…')
-      expect(input.value).toBe('Draft while history loads')
+      expect(inputValue(input)).toBe('Draft while history loads')
       act(() => {
         useAppStore.setState((state) => ({ messages: { 'chat-1': [] }, sessions: state.sessions.map((session) => ({ ...session, messageCount: 0 })) }))
         render()
@@ -297,10 +298,10 @@ describe('ChatView', () => {
     try {
       act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
       expect(dockCentred(host)).toBe(true)
-      const input = host.querySelector('textarea')
+      const input = composerInput(host)
       act(() => useAppStore.setState({ messages: { 'chat-1': [{ id: 'first', role: 'user', content: 'Hello', createdAt: new Date() }] } }))
       expect(dockCentred(host)).toBe(false)
-      expect(host.querySelector('textarea')).toBe(input)
+      expect(composerInput(host)).toBe(input)
       act(() => useAppStore.setState((state) => ({ messages: {}, sessions: state.sessions.map((session) => ({ ...session, messageCount: 50 })) })))
       act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
       expect(dockCentred(host)).toBe(false)
@@ -320,8 +321,8 @@ describe('ChatView', () => {
     useAppStore.setState({ setGoal: create, sendAcpPrompt: send })
     const host = document.createElement('div'); document.body.appendChild(host); const root = createRoot(host)
     const enter = (text: string) => act(() => {
-      const input = host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, text)
+      const input = composerInput(host)!
+      setInputValue(input, text)
       input.dispatchEvent(new Event('input', { bubbles: true }))
     })
     const submit = () => act(() => host.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })))
@@ -331,7 +332,7 @@ describe('ChatView', () => {
       expect(create).toHaveBeenCalledTimes(1)
       await act(async () => finishCreate({ ok: true, goalId: 'strict-goal' }))
       expect(send).toHaveBeenCalledWith(session.id, 'First objective', [], undefined, expect.any(Function))
-      expect(host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!.value).toBe('')
+      expect(inputValue(composerInput(host))).toBe('')
       enter('/goal Next objective'); submit()
       expect(create).toHaveBeenCalledTimes(2)
     } finally { act(() => root.unmount()); host.remove(); useAppStore.setState({ setGoal: originalCreate, sendAcpPrompt: originalSend }) }
@@ -355,25 +356,25 @@ describe('ChatView', () => {
       expect(tab.classList.contains('uam-composer-goal-tab')).toBe(true)
       expect(tab.parentElement?.classList.contains('uam-composer-tabs')).toBe(true)
       expect(tab.previousElementSibling?.classList.contains('uam-composer-workspace-tab')).toBe(true)
-      const composer = host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!
-      act(() => { Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(composer, 'Unsent next prompt'); composer.dispatchEvent(new Event('input', { bubbles: true })) })
+      const composer = composerInput(host)!
+      act(() => { setInputValue(composer, 'Unsent next prompt'); composer.dispatchEvent(new Event('input', { bubbles: true })) })
       openComposerGoals(host)
       let popup = document.querySelector<HTMLElement>('[aria-label="Chat goals"]')!
       expect(popup.getAttribute('role')).toBe('dialog')
       expect(popup.getAttribute('aria-modal')).toBe('true')
       act(() => { composer.focus(); composer.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })) })
       expect(document.querySelector('[aria-label="Chat goals"]')).toBeNull()
-      expect(composer.value).toBe('Unsent next prompt')
+      expect(inputValue(composer)).toBe('Unsent next prompt')
       openComposerGoals(host)
       popup = document.querySelector<HTMLElement>('[aria-label="Chat goals"]')!
       act(() => popup.querySelector<HTMLButtonElement>('[aria-label="Goal actions"]')!.click())
       act(() => document.querySelector<HTMLButtonElement>('[role="menu"] button[aria-label="Edit goal"]')!.click())
       const input = popup.querySelector<HTMLTextAreaElement>('textarea')!
-      act(() => { Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, 'Updated goal'); input.dispatchEvent(new Event('input', { bubbles: true })) })
+      act(() => { setInputValue(input, 'Updated goal'); input.dispatchEvent(new Event('input', { bubbles: true })) })
       await act(async () => Array.from(document.querySelectorAll<HTMLButtonElement>('[aria-label="Chat goals"] button')).find((b) => b.textContent === 'Save')!.click())
       expect(edit).toHaveBeenCalledWith('chat-1', goal.id, 'Updated goal')
       expect(send).not.toHaveBeenCalled()
-      expect(composer.value).toBe('Unsent next prompt')
+      expect(inputValue(composer)).toBe('Unsent next prompt')
       act(() => popup.querySelector<HTMLButtonElement>('[aria-label="Goal actions"]')!.click())
       act(() => document.querySelector<HTMLButtonElement>('[role="menu"] button[aria-label="Edit goal"]')!.click())
       act(() => document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })))
@@ -392,7 +393,7 @@ describe('ChatView', () => {
       expect(document.querySelector('#goal-objective-edit')).toBeNull()
       expect(document.querySelector('[aria-label="Chat goals"]')).toBeNull()
       expect(trigger.textContent).toContain('Replacement goal')
-      expect(composer.value).toBe('Unsent next prompt')
+      expect(inputValue(composer)).toBe('Unsent next prompt')
     } finally { act(() => root.unmount()); host.remove(); useAppStore.setState({ sendAcpPrompt: originalSend, updateGoalObjective: originalEdit }) }
   })
   it('edits and stops the goal from the composer goal tab', async () => {
@@ -420,7 +421,7 @@ describe('ChatView', () => {
       act(() => editButton.click())
       const reopened = document.querySelector<HTMLElement>('[aria-label="Chat goals"]')!
       const field = reopened.querySelector<HTMLTextAreaElement>('textarea')!
-      act(() => { Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, 'Edited from tab'); field.dispatchEvent(new Event('input', { bubbles: true })) })
+      act(() => { setInputValue(field, 'Edited from tab'); field.dispatchEvent(new Event('input', { bubbles: true })) })
       await act(async () => Array.from(reopened.querySelectorAll<HTMLButtonElement>('button')).find((b) => b.textContent === 'Save')!.click())
       expect(edit).toHaveBeenCalledWith('chat-1', goal.id, 'Edited from tab')
       expect(reopened.querySelector('textarea')).toBeNull()
@@ -443,7 +444,7 @@ describe('ChatView', () => {
       act(() => host.querySelector<HTMLButtonElement>('.uam-composer-goal-tab button[aria-label="Edit goal"]')!.click())
       const popup = document.querySelector<HTMLElement>('[aria-label="Chat goals"]')!
       const field = popup.querySelector<HTMLTextAreaElement>('textarea')!
-      act(() => { Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, 'Draft goal'); field.dispatchEvent(new Event('input', { bubbles: true })) })
+      act(() => { setInputValue(field, 'Draft goal'); field.dispatchEvent(new Event('input', { bubbles: true })) })
       await act(async () => Array.from(popup.querySelectorAll<HTMLButtonElement>('button')).find((b) => b.textContent === 'Save')!.click())
       act(() => field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })))
       expect(popup.querySelector('textarea')).toBe(field)
@@ -473,10 +474,10 @@ describe('ChatView', () => {
       expect(edit).toHaveBeenCalledWith(first.id, goal.id, 'First goal')
       act(() => { useAppStore.setState({ activeSessionId: second.id }); root.render(<ChatView session={second} />) })
       expect(document.querySelector('[aria-label="Chat goals"]')).toBeNull()
-      const composer = host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!
-      act(() => { Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(composer, 'Second chat draft'); composer.dispatchEvent(new Event('input', { bubbles: true })) })
+      const composer = composerInput(host)!
+      act(() => { setInputValue(composer, 'Second chat draft'); composer.dispatchEvent(new Event('input', { bubbles: true })) })
       await act(async () => finish({ ok: false, error: 'Old chat failed' }))
-      expect(composer.value).toBe('Second chat draft')
+      expect(inputValue(composer)).toBe('Second chat draft')
       expect(document.querySelector('#goal-objective-edit')).toBeNull()
       expect(host.textContent).not.toContain('Old chat failed')
       await saveGoal()
@@ -497,14 +498,14 @@ describe('ChatView', () => {
       act(() => root.render(<><div data-test-pane="a"><ChatView session={first} /></div><div data-test-pane="b"><ChatView session={second} /></div></>))
       for (const [pane, chatId, goalId] of [['a', first.id, 'goal-a'], ['b', second.id, 'goal-b']]) {
         const element = host.querySelector<HTMLElement>(`[data-test-pane="${pane}"]`)!
-        const composer = element.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!
-        act(() => { Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(composer, `${pane} draft`); composer.dispatchEvent(new Event('input', { bubbles: true })) })
+        const composer = composerInput(element)!
+        act(() => { setInputValue(composer, `${pane} draft`); composer.dispatchEvent(new Event('input', { bubbles: true })) })
         openComposerGoals(element)
         const popup = Array.from(document.querySelectorAll<HTMLElement>('[aria-label="Chat goals"]')).find((candidate) => candidate.textContent?.includes(pane === 'a' ? 'First pane goal' : 'Second pane goal'))!
         act(() => popup.querySelector<HTMLButtonElement>('[aria-label="Goal actions"]')!.click())
         await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Pause goal"]')!.click())
         expect(pause).toHaveBeenLastCalledWith(chatId, goalId, 'paused')
-        expect(composer.value).toBe(`${pane} draft`)
+        expect(inputValue(composer)).toBe(`${pane} draft`)
       }
       expect(send).not.toHaveBeenCalled()
       expect(useAppStore.getState().activeSessionId).toBe(first.id)
@@ -524,8 +525,8 @@ describe('ChatView', () => {
       acpBindingBySessionId: { 'chat-1': { ...state.acpBindingBySessionId['chat-1'], lifecycleState: 'ready', processing: false, pendingPermission: null, currentModeId: 'default' } } }))
     const host = document.createElement('div'); document.body.appendChild(host); const root = createRoot(host)
     const enter = (text: string) => act(() => {
-      const input = host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, text)
+      const input = composerInput(host)!
+      setInputValue(input, text)
       input.dispatchEvent(new Event('input', { bubbles: true }))
     })
     const submit = () => act(() => host.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })))
@@ -545,7 +546,7 @@ describe('ChatView', () => {
       expect(create).toHaveBeenCalledTimes(2)
       await act(async () => finishSend(false))
       expect(host.textContent).not.toContain('Goal was created, but')
-      expect((host.querySelector('.uam-composer-textarea') as HTMLTextAreaElement).value).toBe('/goal New objective')
+      expect(inputValue(composerInput(host))).toBe('/goal New objective')
       submit()
       expect(create).toHaveBeenCalledTimes(2)
     } finally { act(() => root.unmount()); host.remove(); useAppStore.setState({ setGoal: originalCreate, sendAcpPrompt: originalSend }) }
@@ -891,9 +892,9 @@ describe('ChatView', () => {
     document.body.appendChild(host)
     const root = createRoot(host)
     act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
-    const textarea = host.querySelector('textarea')!
+    const textarea = composerInput(host)!
     act(() => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(textarea, 'Retry this prompt')
+      setInputValue(textarea, 'Retry this prompt')
       textarea.dispatchEvent(new Event('input', { bubbles: true }))
     })
     const send = async () => act(async () => {
@@ -906,7 +907,7 @@ describe('ChatView', () => {
     expect(host.querySelector('[role="alert"]')).toBeNull()
     await send()
     expect(host.querySelector('[role="alert"]')?.textContent).toContain('Native session is busy.')
-    expect(textarea.value).toBe('Retry this prompt')
+    expect(inputValue(textarea)).toBe('Retry this prompt')
     act(() => root.unmount())
     host.remove()
   })
@@ -964,7 +965,7 @@ describe('ChatView', () => {
     const root = createRoot(host)
     const render = () => root.render(<ChatView session={useAppStore.getState().sessions[0]} />)
     act(render)
-    const textarea = host.querySelector('textarea')!
+    const textarea = composerInput(host)!
     const prefix = () => host.querySelector<HTMLButtonElement>('.uam-composer-agent button')!
     expect(prefix().textContent).toBe('Build')
     expect(host.querySelector('.uam-composer-agent')?.textContent).toBe('Build')
@@ -981,7 +982,7 @@ describe('ChatView', () => {
     expect(host.querySelector('button[aria-label="Options"]')).toBeTruthy()
     expect(host.querySelector('button[aria-label="Workspace actions"]')).toBeTruthy()
     act(() => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(textarea, 'Inspect this file\nthen report findings')
+      setInputValue(textarea, 'Inspect this file\nthen report findings')
       textarea.dispatchEvent(new Event('input', { bubbles: true }))
     })
     act(() => prefix().click())
@@ -992,7 +993,7 @@ describe('ChatView', () => {
     expect(setSessionUamAgent).toHaveBeenCalledWith('chat-1', 'custom-accessibility-reviewer')
     expect(prefix().textContent).toBe('Custom Accessibility Reviewer')
     expect(prefix().title).toBe('UAM agent: Custom Accessibility Reviewer')
-    expect(textarea.value).toBe('Inspect this file\nthen report findings')
+    expect(inputValue(textarea)).toBe('Inspect this file\nthen report findings')
     const shiftEnter = new KeyboardEvent('keydown', { key: 'Enter', shiftKey: true, bubbles: true, cancelable: true })
     act(() => textarea.dispatchEvent(shiftEnter))
     expect(shiftEnter.defaultPrevented).toBe(false)
@@ -1099,7 +1100,7 @@ describe('ChatView', () => {
     document.body.appendChild(host)
     const root = createRoot(host)
     act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
-    const textarea = host.querySelector('textarea') as HTMLTextAreaElement
+    const textarea = composerInput(host)
 
     act(() => textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, repeat: true, bubbles: true })))
     act(() => textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, isComposing: true, bubbles: true })))
@@ -1113,15 +1114,15 @@ describe('ChatView', () => {
 
     // A prose @mention at the caret must not disable the agent shortcut.
     act(() => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(textarea, 'thanks @claude')
-      textarea.setSelectionRange(14, 14)
+      setInputValue(textarea, 'thanks @claude')
+      setInputSelection(textarea, 14, 14)
       textarea.dispatchEvent(new Event('input', { bubbles: true }))
     })
     const mentionShortcut = new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true })
     act(() => textarea.dispatchEvent(mentionShortcut))
     expect(mentionShortcut.defaultPrevented).toBe(true)
     expect(setSessionUamAgent).toHaveBeenCalledTimes(2)
-    expect(textarea.value).toBe('thanks @claude')
+    expect(inputValue(textarea)).toBe('thanks @claude')
 
     act(() => root.unmount())
     host.remove()
@@ -1134,8 +1135,8 @@ describe('ChatView', () => {
     document.body.appendChild(host)
     const root = createRoot(host)
     act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
-    const textarea = host.querySelector('textarea') as HTMLTextAreaElement
-    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(textarea, '未確定')
+    const textarea = composerInput(host)
+    setInputValue(textarea, '未確定')
     act(() => textarea.dispatchEvent(new Event('input', { bubbles: true })))
 
     const composingEnter = new KeyboardEvent('keydown', {
@@ -1636,8 +1637,8 @@ describe('ChatView', () => {
     document.body.appendChild(host)
     const root = createRoot(host)
     const typeDraft = (value: string) => {
-      const textarea = host.querySelector('textarea') as HTMLTextAreaElement
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(textarea, value)
+      const textarea = composerInput(host)
+      setInputValue(textarea, value)
       textarea.dispatchEvent(new Event('input', { bubbles: true }))
     }
 
@@ -1646,12 +1647,12 @@ describe('ChatView', () => {
     act(() => root.render(<ChatView key={second.id} session={second} />))
     act(() => typeDraft('Second unsent draft'))
     act(() => root.render(<ChatView key={first.id} session={first} />))
-    expect((host.querySelector('textarea') as HTMLTextAreaElement).value).toBe('First unsent draft')
+    expect(inputValue(composerInput(host))).toBe('First unsent draft')
 
     act(() => root.unmount())
     const remounted = createRoot(host)
     act(() => remounted.render(<ChatView key={second.id} session={second} />))
-    expect((host.querySelector('textarea') as HTMLTextAreaElement).value).toBe('Second unsent draft')
+    expect(inputValue(composerInput(host))).toBe('Second unsent draft')
 
     act(() => remounted.unmount())
     host.remove()
@@ -1670,10 +1671,10 @@ describe('ChatView', () => {
     document.body.appendChild(host)
     const root = createRoot(host)
     act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
-    const textarea = host.querySelector('textarea') as HTMLTextAreaElement
+    const textarea = composerInput(host)
 
     for (const value of ['a', 'ab', 'abc']) {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(textarea, value)
+      setInputValue(textarea, value)
       act(() => textarea.dispatchEvent(new Event('input', { bubbles: true })))
     }
 
@@ -1701,8 +1702,8 @@ describe('ChatView', () => {
     document.body.appendChild(host)
     const root = createRoot(host)
     act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
-    const textarea = host.querySelector('textarea') as HTMLTextAreaElement
-    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(textarea, 'discard me')
+    const textarea = composerInput(host)
+    setInputValue(textarea, 'discard me')
     act(() => textarea.dispatchEvent(new Event('input', { bubbles: true })))
 
     await act(async () => { await useAppStore.getState().deleteSession('chat-1') })
@@ -1749,7 +1750,7 @@ describe('ChatView', () => {
     }
   })
 
-  it.each(['svn', 'git-error', 'git-error-naming-baseline', 'ssh-failure'] as const)('labels SVN review honestly and offers Retry for other read failures (%s)', async (kind) => {
+  it.each(['svn', 'git-error', 'git-error-naming-baseline', 'ssh-failure'] as const)('labels SVN review as this chat\'s changes and offers Retry for other read failures (%s)', async (kind) => {
     const errors = {
       svn: '',
       'git-error': 'fatal: Unable to create index.lock: File exists.',
@@ -1761,7 +1762,7 @@ describe('ChatView', () => {
       available: kind !== 'ssh-failure', vcsTypes: [kind === 'svn' ? 'svn' as const : 'git' as const], activeVcsType: kind === 'svn' ? 'svn' as const : 'git' as const,
       workspaceDirectory: '/tmp/project', branchOrRevision: 'main',
       changedFiles: [{ path: 'src/wc.ts', status: 'M', staged: false, additions: 1, deletions: 0, binary: false }],
-      lineStatsReady: true, warning: '', error: errors[kind],
+      lineStatsReady: true, warning: kind === 'svn' ? 'Changes inside build are not listed: too large to record when this chat began.' : '', error: errors[kind],
     }
     const getVcsCommitStatus = vi.fn(() => Promise.resolve(status))
     const getVcsFileDiff = vi.fn(() => Promise.resolve('@@ -0,0 +1 @@\n+wc'))
@@ -1777,12 +1778,16 @@ describe('ChatView', () => {
       await act(async () => { root.render(<ChatView session={useAppStore.getState().sessions[0]} />); await Promise.resolve() })
       const summary = host.querySelector('[aria-label="Review changes"]') as HTMLElement
       if (kind === 'svn') {
-        expect(summary.textContent).toContain('Working copy changes')
-        expect(summary.textContent).not.toContain('Changes from this chat')
+        // SVN chats record a baseline too (#310), so their summary is scoped to the chat like Git's.
+        expect(summary.textContent).toContain('Changes from this chat')
+        expect(summary.textContent).not.toContain('Working copy changes')
+        // A folder too large to record at chat start is named rather than silently left out.
+        expect(summary.querySelector('[role="status"]')?.textContent).toContain('Changes inside build are not listed')
         await act(async () => { (summary.querySelector('[aria-label="Review changes to src/wc.ts"]') as HTMLElement).click(); await Promise.resolve() })
+        expect(getVcsFileDiff).toHaveBeenCalledWith('chat-1', 'src/wc.ts', 'svn', 'chat')
         const dialog = document.body.querySelector('[aria-label="Changes in src/wc.ts"]') as HTMLElement
-        expect(dialog.textContent).toContain('Working copy')
-        expect(dialog.textContent).not.toContain('Since this chat began')
+        expect(dialog.textContent).toContain('Since this chat began')
+        expect(dialog.textContent).not.toContain('Working copy')
       } else {
         expect(summary.textContent).not.toContain('Unavailable for this chat')
         expect(summary.querySelector('[role="alert"]')?.textContent).toContain(errors[kind])
@@ -1820,7 +1825,8 @@ describe('ChatView', () => {
       expect(getVcsCommitStatus).toHaveBeenCalledWith('chat-1', 'git', expect.objectContaining({ comparisonRef: 'chat', reportFailure: true }))
       const summary = host.querySelector('[aria-label="Review changes"]') as HTMLElement
       expect(summary).not.toBeNull()
-      expect(summary.querySelector('[role="alert"]')?.textContent).toContain('Could not read changes. The remote runner request failed.')
+      expect(summary.querySelector('[role="alert"] .font-semibold')?.textContent).toBe('Could not read changes')
+      expect(summary.querySelector('[role="alert"]')?.textContent).toContain('The remote runner request failed.')
       const retry = [...summary.querySelectorAll('button')].find((button) => button.textContent === 'Retry') as HTMLButtonElement
       await act(async () => { retry.click(); await Promise.resolve() })
       expect(summaryReads).toBe(2)
@@ -2128,9 +2134,9 @@ describe('ChatView', () => {
       act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
       const initialFormats = format.mock.calls.length
       expect(initialFormats).toBeGreaterThanOrEqual(100)
-      const textarea = host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!
+      const textarea = composerInput(host)!
       for (const value of ['a', 'ab', 'abc']) act(() => {
-        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(textarea, value)
+        setInputValue(textarea, value)
         textarea.dispatchEvent(new Event('input', { bubbles: true }))
       })
       expect(format).toHaveBeenCalledTimes(initialFormats)
@@ -2182,7 +2188,7 @@ describe('ChatView', () => {
       expect(scroll.mock.calls.filter(([options]) => options.block === 'center')).toHaveLength(2)
       act(() => useAppStore.setState({ chatSearchNavigation: null }))
       expect(scroll.mock.calls.filter(([options]) => options.block === 'center')).toHaveLength(2)
-      expect((host.querySelector('textarea') as HTMLTextAreaElement).value).toBe(draft)
+      expect(inputValue(composerInput(host))).toBe(draft)
       expect(readChatComposerDraft('chat-1')?.text).toBe(draft)
     } finally {
       act(() => root.unmount()); host.remove()
@@ -2786,9 +2792,9 @@ describe('ChatView', () => {
     const root = createRoot(host)
     act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
 
-    const textarea = host.querySelector('textarea') as HTMLTextAreaElement
+    const textarea = composerInput(host)
     act(() => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(textarea, 'Change direction now')
+      setInputValue(textarea, 'Change direction now')
       textarea.dispatchEvent(new Event('input', { bubbles: true }))
     })
     const queue = host.querySelector('button[aria-label="Queue prompt"]') as HTMLButtonElement
@@ -2796,7 +2802,7 @@ describe('ChatView', () => {
     await act(async () => { queue.click(); await Promise.resolve() })
 
     expect(sendAcpPrompt).toHaveBeenCalledWith('chat-1', 'Change direction now', [], undefined, expect.any(Function))
-    expect(textarea.value).toBe('Change direction now')
+    expect(inputValue(textarea)).toBe('Change direction now')
     expect(host.querySelector('button[aria-label="Steering prompt"]')).toBeNull()
 
     act(() => root.unmount())
@@ -2806,9 +2812,9 @@ describe('ChatView', () => {
   describe('active-turn Send preference (#688)', () => {
     const queued = (id: string, text: string) => ({ id, revision: 1, text, uamAgentId: '', attachments: [], markdownStoreFiles: [], goalMode: false, goalId: '' })
     const typeDraft = (host: HTMLElement, text: string) => {
-      const textarea = host.querySelector('textarea') as HTMLTextAreaElement
+      const textarea = composerInput(host)
       act(() => {
-        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(textarea, text)
+        setInputValue(textarea, text)
         textarea.dispatchEvent(new Event('input', { bubbles: true }))
       })
       return textarea
@@ -2820,7 +2826,7 @@ describe('ChatView', () => {
       act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
       return { host, done: () => { act(() => root.unmount()); host.remove() } }
     }
-    const enter = (textarea: HTMLTextAreaElement) => textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    const enter = (textarea: HTMLElement) => textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
     afterEach(() => useAppStore.setState({ steerActiveTurnOnSend: false }))
 
     it('queues by default and offers an interrupting Steer as an accessible alternative that sends exactly once', async () => {
@@ -2866,7 +2872,7 @@ describe('ChatView', () => {
         await act(async () => { send.click(); await Promise.resolve() })
         expect(sendAcpPrompt).toHaveBeenLastCalledWith('chat-1', 'Stop and use Postgres', [], true, expect.any(Function))
         // A failed steer keeps the authored draft.
-        expect(textarea.value).toBe('Stop and use Postgres')
+        expect(inputValue(textarea)).toBe('Stop and use Postgres')
 
         await act(async () => { enter(textarea); await Promise.resolve() })
         expect(sendAcpPrompt).toHaveBeenCalledTimes(2)
@@ -2957,7 +2963,7 @@ describe('ChatView', () => {
         expect(call[2].map((item) => item.id)).toEqual(['shot'])
         expect(call[3]).toBe(true)
         expect(host.textContent).toContain('shot.png')
-        expect((host.querySelector('textarea') as HTMLTextAreaElement).value).toBe('See screenshot')
+        expect(inputValue(composerInput(host))).toBe('See screenshot')
       } finally { done() }
     })
 
@@ -3083,7 +3089,7 @@ describe('ChatView', () => {
         expect(sendAcpPrompt).toHaveBeenCalledTimes(1)
         expect(sendAcpPrompt).toHaveBeenCalledWith('chat-1', sent, [], true, expect.any(Function))
         expect(document.body.textContent).not.toContain('Claude Plan mode is read-only')
-        expect(textarea.value).toBe('')
+        expect(inputValue(textarea)).toBe('')
       } finally { done() }
     })
 
@@ -3114,7 +3120,7 @@ describe('ChatView', () => {
           expect(setGoal).not.toHaveBeenCalled()
           expect(sendAcpPrompt).not.toHaveBeenCalled()
           expect(setSessionApprovalMode).not.toHaveBeenCalled()
-          expect(textarea.value).toBe('/goal Ship it')
+          expect(inputValue(textarea)).toBe('/goal Ship it')
         } finally { done() }
       })
 
@@ -3126,7 +3132,7 @@ describe('ChatView', () => {
           expect(setGoal).toHaveBeenCalledTimes(1)
           expect(sendAcpPrompt).toHaveBeenCalledTimes(1)
           expect(sendAcpPrompt).toHaveBeenCalledWith('chat-1', 'Ship it', [], true, expect.any(Function))
-          expect(textarea.value).toBe('')
+          expect(inputValue(textarea)).toBe('')
         } finally { done() }
       })
     })
@@ -3147,7 +3153,7 @@ describe('ChatView', () => {
         await act(async () => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); await Promise.resolve() })
         expect(document.body.textContent).not.toContain('Claude Plan mode is read-only')
         expect(sendAcpPrompt).not.toHaveBeenCalled()
-        expect(textarea.value).toBe('Plan this')
+        expect(inputValue(textarea)).toBe('Plan this')
       } finally { done() }
     })
 
@@ -3182,16 +3188,16 @@ describe('ChatView', () => {
     const root = createRoot(host)
     try {
       act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
-      const textarea = host.querySelector('textarea') as HTMLTextAreaElement
-      expect(textarea.value).toBe('My draft')
+      const textarea = composerInput(host)
+      expect(inputValue(textarea)).toBe('My draft')
       await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Queue prompt"]')!.click())
       expect(send).toHaveBeenCalledTimes(1)
       const submitted = send.mock.calls[0] as unknown as [string, string]
       expect(submitted[1]).toContain('My draft')
-      expect(textarea.value).toBe('My draft')
-      expect(textarea.disabled).toBe(false)
+      expect(inputValue(textarea)).toBe('My draft')
+      expect(inputDisabled(textarea)).toBe(false)
       act(() => {
-        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(textarea, 'New unsent draft')
+        setInputValue(textarea, 'New unsent draft')
         textarea.dispatchEvent(new Event('input', { bubbles: true }))
       })
       const fileInput = host.querySelector('input[type="file"]') as HTMLInputElement
@@ -3203,7 +3209,7 @@ describe('ChatView', () => {
       await act(async () => finishSend(accepted))
       expect(host.textContent).toContain('new.png')
       expect(host.textContent?.includes('sent.png')).toBe(!accepted)
-      expect(textarea.value).toBe('New unsent draft')
+      expect(inputValue(textarea)).toBe('New unsent draft')
 
     } finally {
       act(() => root.unmount())
@@ -3220,9 +3226,9 @@ describe('ChatView', () => {
     const root = createRoot(host)
     act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
 
-    const textarea = host.querySelector('textarea') as HTMLTextAreaElement
+    const textarea = composerInput(host)
     act(() => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(textarea, 'Queue only once')
+      setInputValue(textarea, 'Queue only once')
       textarea.dispatchEvent(new Event('input', { bubbles: true }))
     })
     const queue = host.querySelector('button[aria-label="Queue prompt"]') as HTMLButtonElement
@@ -3271,17 +3277,17 @@ describe('ChatView', () => {
     const root = createRoot(host)
     act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
 
-    let textarea = host.querySelector('textarea') as HTMLTextAreaElement
+    let textarea = composerInput(host)
     act(() => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(textarea, 'First chat prompt')
+      setInputValue(textarea, 'First chat prompt')
       textarea.dispatchEvent(new Event('input', { bubbles: true }))
     })
     act(() => (host.querySelector('button[aria-label="Queue prompt"]') as HTMLButtonElement).click())
 
     act(() => root.render(<ChatView session={useAppStore.getState().sessions[1]} />))
-    textarea = host.querySelector('textarea') as HTMLTextAreaElement
+    textarea = composerInput(host)
     act(() => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(textarea, 'Second chat draft')
+      setInputValue(textarea, 'Second chat draft')
       textarea.dispatchEvent(new Event('input', { bubbles: true }))
     })
     await act(async () => {
@@ -3289,7 +3295,7 @@ describe('ChatView', () => {
       await Promise.resolve()
     })
 
-    expect(textarea.value).toBe('Second chat draft')
+    expect(inputValue(textarea)).toBe('Second chat draft')
 
     act(() => root.unmount())
     host.remove()
@@ -3386,7 +3392,7 @@ describe('ChatView', () => {
       act(() => editor.click())
       if (readOnly) expect(host.querySelector('[aria-label="Edit message"]')).toBeNull()
       else {
-        expect(host.querySelector<HTMLTextAreaElement>('[aria-label="Edit message"]')!.value).toBe('Earlier unsent attempt')
+        expect(inputValue(composerInput(host, 'Edit message'))).toBe('Earlier unsent attempt')
         expect(retryButton.disabled).toBe(true)
         expect(host.querySelector('[aria-label="Remove retained.png from edited message"]')).toBeTruthy()
       }
@@ -3610,7 +3616,7 @@ describe('ChatView', () => {
       expect(host.querySelector('.uam-message-list')?.textContent).not.toContain('Unsent first request')
       expect(host.querySelector('article[aria-label="You"]')).toBeNull()
       expect(host.textContent).not.toContain('Message was not sent')
-      expect(host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!.value).toBe('Independent draft')
+      expect(inputValue(composerInput(host))).toBe('Independent draft')
       const resume = Array.from(queue.querySelectorAll<HTMLButtonElement>('button')).find((button) => button.textContent === 'Resume queue')!
       expect(resume.disabled).toBe(readOnly)
       expect(queue.querySelector<HTMLButtonElement>('[aria-label="Edit queued prompt"]')!.disabled).toBe(readOnly)
@@ -3878,13 +3884,13 @@ describe('ChatView', () => {
     const root = createRoot(host)
     try {
       act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
-      const composer = host.querySelector('textarea:not([aria-label="Edit queued prompt text"])') as HTMLTextAreaElement
+      const composer = composerInput(host)
       const queue = host.querySelector('[aria-label="Queued prompt"]')!
       expect(queue.querySelectorAll('button[aria-label="Edit queued prompt"]')).toHaveLength(2)
       await act(async () => queue.querySelector<HTMLButtonElement>('button[aria-label="Edit queued prompt"]')!.click())
       const editor = queue.querySelector<HTMLTextAreaElement>('textarea')!
       act(() => {
-        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(editor, 'Updated queue text')
+        setInputValue(editor, 'Updated queue text')
         editor.dispatchEvent(new Event('input', { bubbles: true }))
       })
       await act(async () => queue.querySelector<HTMLButtonElement>('button[aria-label="Remove remove.txt attachment"]')!.click())
@@ -3896,7 +3902,7 @@ describe('ChatView', () => {
       expect(removeQueuedAcpPrompt).toHaveBeenCalledWith('chat-1', 0, { id: 'one', revision: 2 })
       await act(async () => queue.querySelectorAll<HTMLButtonElement>('button[aria-label="Steer with this prompt now"]')[1].click())
       expect(steerQueuedAcpPrompt).toHaveBeenCalledWith('chat-1', 1, { id: 'two', revision: 2 })
-      expect(composer.value).toBe('Unsent composer text')
+      expect(inputValue(composer)).toBe('Unsent composer text')
       expect(host.textContent).toContain('draft.png')
     } finally { act(() => root.unmount()); host.remove() }
   })
@@ -3933,13 +3939,13 @@ describe('ChatView', () => {
     expect(revertButton).toBeTruthy()
     expect(editButton?.parentElement?.classList.contains('conversation-turn__actions')).toBe(true)
 
-    const composer = host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')
+    const composer = composerInput(host)
     act(() => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(composer, 'Unsent draft stays here')
+      setInputValue(composer, 'Unsent draft stays here')
       composer?.dispatchEvent(new Event('input', { bubbles: true }))
     })
     act(() => editButton?.dispatchEvent(new MouseEvent('click', { bubbles: true })))
-    const editTextarea = host.querySelector('textarea[aria-label="Edit message"]') as HTMLTextAreaElement | null
+    const editTextarea = composerInput(host, 'Edit message')
     expect(editTextarea).toBe(composer)
     // Edit tab sits in the composer tab row, left of the side-chat tab; the send button saves with a pencil.
     const editTab = host.querySelector('.uam-composer-tabs__end > [role="group"][aria-label="Editing message"]')
@@ -3957,20 +3963,20 @@ describe('ChatView', () => {
     const endTabs = Array.from(host.querySelector('.uam-composer-tabs__end')!.children).map((child) => child.getAttribute('aria-label'))
     expect(endTabs).toEqual(['Editing message', 'Side chat'])
     act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
-    expect(host.querySelectorAll('textarea')).toHaveLength(1)
-    expect(editTextarea?.value).toBe('Please inspect the workspace')
+    expect(host.querySelectorAll('textarea, .uam-composer-input')).toHaveLength(1)
+    expect(inputValue(editTextarea)).toBe('Please inspect the workspace')
     expect(document.activeElement).toBe(composer)
     act(() => composer?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
-    expect(composer?.value).toBe('Unsent draft stays here')
+    expect(inputValue(composer)).toBe('Unsent draft stays here')
     act(() => editButton?.dispatchEvent(new MouseEvent('click', { bubbles: true })))
     act(() => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(editTextarea, 'Inspect only the tests')
+      setInputValue(editTextarea, 'Inspect only the tests')
       editTextarea?.dispatchEvent(new Event('input', { bubbles: true }))
     })
     const saveButton = host.querySelector<HTMLButtonElement>('button[aria-label="Save edit"]')
     if (historyOffset === 0) await act(async () => editTextarea?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })))
     else await act(async () => saveButton?.dispatchEvent(new MouseEvent('click', { bubbles: true })))
-    expect(composer?.value).toBe('Unsent draft stays here')
+    expect(inputValue(composer)).toBe('Unsent draft stays here')
     expect(branchFromMessage).toHaveBeenCalledWith('chat-1', historyOffset, 'Inspect only the tests', [])
 
     await act(async () => revertButton?.dispatchEvent(new MouseEvent('click', { bubbles: true })))
@@ -4008,11 +4014,11 @@ describe('ChatView', () => {
       expect(save().disabled).toBe(false)
       await act(async () => save().click())
       expect(branch).toHaveBeenLastCalledWith('chat-1', 0, '', ['second'])
-      expect(host.querySelector('textarea[aria-label="Edit message"]')).toBeTruthy()
+      expect(composerInput(host, 'Edit message')).toBeTruthy()
       expect(reportedText()).toContain('Source image no longer exists.')
       expect(useAppStore.getState().messages['chat-1'][0].attachments).toEqual(attachments)
       await act(async () => save().click())
-      expect(host.querySelector('textarea[aria-label="Edit message"]')).toBeNull()
+      expect(composerInput(host, 'Edit message')).toBeNull()
       edit()
       act(() => host.querySelector<HTMLButtonElement>('button[aria-label="Remove photo.png from edited message"]')!.click())
       act(() => Array.from(host.querySelectorAll<HTMLButtonElement>('button')).find((button) => button.getAttribute('aria-label') === 'Cancel edit')!.click())
@@ -4051,13 +4057,13 @@ describe('ChatView', () => {
       act(() => root.render(<ChatView session={sessionB} />))
       act(() => root.render(<ChatView session={sessionA} />))
       edit()
-      const textarea = host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Edit message"]')!
+      const textarea = composerInput(host, 'Edit message')!
       act(() => {
-        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(textarea, 'New edit must survive')
+        setInputValue(textarea, 'New edit must survive')
         textarea.dispatchEvent(new Event('input', { bubbles: true }))
       })
       await act(async () => settle(retry ? { ok: operation.endsWith('success'), error: 'Old retry failure' } : operation.endsWith('success') ? 'old-branch' : null))
-      expect(host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Edit message"]')?.value).toBe('New edit must survive')
+      expect(inputValue(composerInput(host, 'Edit message'))).toBe('New edit must survive')
       expect(host.querySelector('button[aria-label="Remove keep.png from edited message"]')).toBeTruthy()
       expect(host.textContent).not.toContain('Old retry failure')
       expect(host.textContent).not.toContain('Could not create the message branch.')
@@ -4089,7 +4095,7 @@ describe('ChatView', () => {
       expect(reportedText()).toContain('huge.MOV is larger than the 25 MB limit') // The desktop app adds a hint after this.
       expect(stageChatAttachments).not.toHaveBeenCalled()
       // The failed chips and the draft stay; nothing can be sent until they are removed.
-      expect(host.querySelector<HTMLTextAreaElement>('textarea')?.value).toBe('Keep my text')
+      expect(inputValue(composerInput(host))).toBe('Keep my text')
       expect(host.textContent).toContain('clip.MOV')
       expect(host.querySelector('button[type="submit"]:not([disabled])')).toBeNull()
     } finally { vi.unstubAllGlobals(); act(() => root.unmount()); host.remove() }
@@ -4157,7 +4163,7 @@ describe('ChatView', () => {
       })
       expect(reportedText()).toContain('New image could not be staged.')
       expect(host.textContent).toContain('Provider rejected the old image.')
-      expect(host.querySelector<HTMLTextAreaElement>('textarea')?.value).toBe('Keep my text')
+      expect(inputValue(composerInput(host))).toBe('Keep my text')
       expect(host.textContent).toContain('old.png')
       expect(host.textContent).toContain('new.png')
     } finally { act(() => root.unmount()); host.remove() }
@@ -4433,13 +4439,13 @@ describe('ChatView', () => {
       expect(host.querySelector('[data-message-index="1"]')).toBeNull()
       expect(hiddenOutputChecks).toBeGreaterThan(0)
       const initialChecks = hiddenOutputChecks
-      const composer = host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!
+      const composer = composerInput(host)!
       for (const text of ['a', 'ab', 'abc']) {
         act(() => {
-          Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(composer, text)
+          setInputValue(composer, text)
           composer.dispatchEvent(new Event('input', { bubbles: true }))
         })
-        expect(composer.value).toBe(text)
+        expect(inputValue(composer)).toBe(text)
       }
       expect(hiddenOutputChecks).toBe(initialChecks)
       act(() => useAppStore.setState((state) => ({ messages: { ...state.messages, 'chat-1': [user, { ...assistant, content: '' }] } })))
@@ -4474,9 +4480,9 @@ describe('ChatView', () => {
     act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
     const editButton = host.querySelector<HTMLButtonElement>('button[aria-label="Edit message in new branch"]')!
     act(() => editButton.click())
-    const editTextarea = host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Edit message"]')!
+    const editTextarea = composerInput(host, 'Edit message')!
     act(() => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(editTextarea, 'Edited prompt')
+      setInputValue(editTextarea, 'Edited prompt')
       editTextarea.dispatchEvent(new Event('input', { bubbles: true }))
     })
     await act(async () => {
@@ -4592,13 +4598,20 @@ describe('ChatView', () => {
       toolButton?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
     })
     expect(document.body.textContent).toContain('Searching workspace symbols')
-    expect(document.body.querySelector('[role="dialog"]')?.parentElement?.className).toContain('tool-details-backdrop')
-    expect(document.body.querySelector('[role="dialog"]')?.parentElement?.parentElement).toBe(document.body)
-
-    const closeToolButton = document.body.querySelector('button[aria-label="Close tool details"]')
-    expect(closeToolButton).toBeTruthy()
+    // The tool details window is the shared modal Dialog: portalled, named by its title, focused, and it keeps Tab inside.
+    const toolDialog = document.body.querySelector<HTMLElement>('[role="dialog"]')!
+    expect(toolDialog.parentElement?.parentElement).toBe(document.body)
+    expect(toolDialog.getAttribute('aria-modal')).toBe('true')
+    expect(document.getElementById(toolDialog.getAttribute('aria-labelledby')!)?.textContent).toContain('Search symbols')
+    expect(toolDialog.contains(document.activeElement)).toBe(true)
+    const closeToolButton = toolDialog.querySelector<HTMLButtonElement>('button[aria-label="Close tool details"]')!
+    closeToolButton.focus()
+    const toolControls = Array.from(toolDialog.querySelectorAll<HTMLElement>('button:not([disabled]), [tabindex]:not([tabindex="-1"])'))
+    toolControls[toolControls.length - 1].focus()
+    act(() => { document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true })) })
+    expect(toolDialog.contains(document.activeElement)).toBe(true)
     act(() => {
-      closeToolButton?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+      closeToolButton.dispatchEvent(new MouseEvent('click', { bubbles: true }))
     })
     expect(document.body.textContent).not.toContain('Searching workspace symbols')
 
@@ -4606,7 +4619,8 @@ describe('ChatView', () => {
       button.textContent?.includes('Allow once')
     )
     expect(allowButton).toBeTruthy()
-    expect(host.querySelector('[role="alert"]')?.textContent).toContain('Command safety warning (low tier)')
+    expect(host.querySelector('[role="alert"] .font-semibold')?.textContent).toBe('Command safety warning')
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain('Safety tier: low. Approve or deny this action.')
 
     act(() => {
       allowButton?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
@@ -4872,7 +4886,7 @@ describe('ChatView', () => {
     expect(host.querySelectorAll('.qr-panel')).toHaveLength(1)
     expect(host.querySelector('.uam-composer-surface > .qr-panel[data-variant="composer"]')).toBeTruthy()
     expect(host.querySelector('.uam-composer-tabs__end [role="group"][aria-label="Question"]')?.textContent).toBe('Question')
-    expect(host.querySelector('.uam-composer-textarea')?.closest('[hidden]')).toBeTruthy()
+    expect(composerInput(host)?.closest('[hidden]')).toBeTruthy()
     expect(document.querySelector('[aria-modal="true"]')).toBeNull()
     const dialog = document.body.querySelector<HTMLElement>('.qr-panel')!
     const composerSend = () => host.querySelector<HTMLButtonElement>('button[type="submit"][aria-label="Submit answers"]')
@@ -4898,7 +4912,7 @@ describe('ChatView', () => {
     })
     // Answering restores the normal composer before the native push clears the request.
     expect(host.querySelector('.qr-panel')).toBeNull()
-    expect(host.querySelector('.uam-composer-textarea')?.closest('[hidden]')).toBeNull()
+    expect(composerInput(host)?.closest('[hidden]')).toBeNull()
 
     act(() => {
       root.unmount()
@@ -4929,7 +4943,7 @@ describe('ChatView', () => {
     // UAM control questions do not block the turn: they float above a composer that stays usable, with no Question tab.
     expect(dialog.dataset.variant).toBe('float')
     expect(dialog.closest('.uam-composer-surface')).toBeNull()
-    expect(host.querySelector('.uam-composer-textarea')?.closest('[hidden]')).toBeNull()
+    expect(composerInput(host)?.closest('[hidden]')).toBeNull()
     expect(host.querySelector('[role="group"][aria-label="Question"]')).toBeNull()
     expect(Boolean(dialog.compareDocumentPosition(host.querySelector('.uam-composer-surface')!) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true)
     act(() => dialog.querySelector<HTMLInputElement>('input[type="radio"]')!.click())
@@ -5004,7 +5018,7 @@ describe('ChatView', () => {
     await act(async () => { submitButton()!.click(); await Promise.resolve() })
     expect(resolveAcpUserInput).toHaveBeenCalledTimes(2)
     expect(document.body.querySelector('.qr-panel')).toBeNull()
-    expect(host.querySelector('.uam-composer-textarea')?.closest('[hidden]')).toBeNull()
+    expect(composerInput(host)?.closest('[hidden]')).toBeNull()
 
     act(() => root.unmount())
     host.remove()
@@ -5163,7 +5177,7 @@ describe('ChatView', () => {
     expect(host.textContent).toContain('Codex')
     expect(host.textContent).not.toContain('App Server')
     expect(host.querySelector('button[aria-label="Select provider and model"]')?.textContent).toContain('Default')
-    expect(host.querySelector('textarea')?.getAttribute('placeholder')).toBe('Message Codex · / for commands · @ for context')
+    expect(composerInput(host)?.getAttribute('aria-placeholder')).toBe('Message Codex · / for commands · @ for context')
 
     act(() => {
       root.unmount()
@@ -5534,9 +5548,9 @@ describe('ChatView', () => {
     document.body.appendChild(host)
     const root = createRoot(host)
     act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
-    const textarea = host.querySelector('textarea') as HTMLTextAreaElement
+    const textarea = composerInput(host)
     const setDraft = (value: string) => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(textarea, value)
+      setInputValue(textarea, value)
       textarea.dispatchEvent(new Event('input', { bubbles: true }))
     }
 
@@ -5553,7 +5567,7 @@ describe('ChatView', () => {
       textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
     })
     const permissionMenu = document.body.querySelector('[aria-label="Permission modes"]')
-    expect(textarea.value).toBe('/permission ')
+    expect(inputValue(textarea)).toBe('/permission ')
     expect(permissionMenu?.textContent).toContain('Default')
     expect(permissionMenu?.textContent).not.toContain('Plan')
     expect(permissionMenu?.textContent).toContain('YOLO')
@@ -5588,14 +5602,14 @@ describe('ChatView', () => {
     expect(appFailures.filter((failure) => `${failure.message} ${failure.detail}`.includes('Unsupported permission mode "unrestricted"'))).toHaveLength(1)
 
     act(() => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(textarea, 'keep /permission yo tail')
-      textarea.setSelectionRange(18, 18)
+      setInputValue(textarea, 'keep /permission yo tail')
+      setInputSelection(textarea, 18, 18)
       textarea.dispatchEvent(new Event('input', { bubbles: true }))
     })
     const middleYolo = Array.from(document.body.querySelectorAll('[aria-label="Permission modes"] [role="option"]')).find((option) => option.textContent?.includes('YOLO')) as HTMLButtonElement
     await act(async () => { middleYolo.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })) })
     await act(async () => { (Array.from(document.body.querySelectorAll('button')).find((button) => button.textContent === 'Enable YOLO') as HTMLButtonElement).click(); await Promise.resolve() })
-    expect(textarea.value).toBe('keep  tail')
+    expect(inputValue(textarea)).toBe('keep  tail')
     expect(setSessionCommandSafetyTier).toHaveBeenLastCalledWith('chat-1', 'yolo')
 
     act(() => root.unmount())
@@ -5617,9 +5631,9 @@ describe('ChatView', () => {
     document.body.appendChild(host)
     const root = createRoot(host)
     act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
-    const textarea = host.querySelector('textarea') as HTMLTextAreaElement
+    const textarea = composerInput(host)
     const requestYolo = async () => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(textarea, '/permission yolo')
+      setInputValue(textarea, '/permission yolo')
       textarea.dispatchEvent(new Event('input', { bubbles: true }))
       textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
       await Promise.resolve()
@@ -5655,10 +5669,10 @@ describe('ChatView', () => {
     document.body.appendChild(host)
     const root = createRoot(host)
     act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
-    const textarea = host.querySelector('textarea') as HTMLTextAreaElement
+    const textarea = composerInput(host)
 
     act(() => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(textarea, '/computer')
+      setInputValue(textarea, '/computer')
       textarea.dispatchEvent(new Event('input', { bubbles: true }))
       textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
     })
@@ -5676,7 +5690,7 @@ describe('ChatView', () => {
     host.remove()
   })
 
-  it('labels an enabled Computer Use chat as awaiting target approval until MCP grants one', () => {
+  it('says an enabled Computer Use chat asks before each app until one is in use', () => {
     useAppStore.setState((state) => ({
       sessions: state.sessions.map((session) => ({ ...session, computerUseEnabled: true, computerUseTargetId: '', computerUse: { enabled: true, state: 'armed', history: [] } })),
     }))
@@ -5684,7 +5698,7 @@ describe('ChatView', () => {
     document.body.appendChild(host)
     const root = createRoot(host)
     act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
-    expect(host.querySelector('[data-mode-chip="Computer use: awaiting target approval"]')).toBeTruthy()
+    expect(host.querySelector('[data-mode-chip="Computer use: asks before each app"]')).toBeTruthy()
     act(() => root.unmount())
     host.remove()
   })
@@ -5704,9 +5718,9 @@ describe('ChatView', () => {
     document.body.appendChild(host)
     const root = createRoot(host)
     act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
-    const textarea = host.querySelector('textarea') as HTMLTextAreaElement
+    const textarea = composerInput(host)
     await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(textarea, '/')
+      setInputValue(textarea, '/')
       textarea.dispatchEvent(new Event('input', { bubbles: true }))
       await Promise.resolve()
     })
@@ -5723,7 +5737,14 @@ describe('ChatView', () => {
 
     const reviewTwo = Array.from(palette?.querySelectorAll('[role="option"]') ?? []).find((option) => option.textContent?.includes('/github-release')) as HTMLElement
     act(() => reviewTwo.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })))
-    expect(attachMarkdownStoreEntry).toHaveBeenCalledWith('chat-1', expect.objectContaining({ id: 'two' }))
+    // The skill stays in the sentence as its token, drawn as a pill; nothing is attached as a chip.
+    expect(inputValue(textarea)).toBe('/github-release ')
+    expect(attachMarkdownStoreEntry).not.toHaveBeenCalled()
+    const pill = textarea.querySelector('.uam-composer-chip')
+    expect(pill?.getAttribute('contenteditable')).toBe('false')
+    expect(pill?.querySelector('.uam-composer-chip__name')?.textContent).toBe('/github-release')
+    expect(pill?.getAttribute('data-skill')).toBe('/tmp/two.uam')
+    expect(host.querySelector('.uam-context-chip')).toBeNull()
 
     act(() => root.unmount())
     host.remove()
@@ -5740,13 +5761,13 @@ describe('ChatView', () => {
     const root = createRoot(host)
     try {
       act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
-      const textarea = host.querySelector('textarea') as HTMLTextAreaElement
-      expect(textarea.placeholder).toContain('@ for context')
+      const textarea = composerInput(host)
+      expect(textarea.getAttribute('aria-placeholder')).toContain('@ for context')
       // No reference or voice actions sit above the input.
       expect(Array.from(host.querySelectorAll('button')).some((button) => /Reference (branch|worktree)|voice mode|Read response/.test(button.textContent ?? ''))).toBe(false)
       const type = async (value: string) => act(async () => {
-        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(textarea, value)
-        textarea.setSelectionRange(value.length, value.length)
+        setInputValue(textarea, value)
+        setInputSelection(textarea, value.length, value.length)
         textarea.dispatchEvent(new Event('input', { bubbles: true }))
         await Promise.resolve()
       })
@@ -5760,7 +5781,7 @@ describe('ChatView', () => {
       expect(palette()?.querySelector('[aria-selected="true"]')).toBeNull()
       await act(async () => { textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); await Promise.resolve() })
       expect(palette()).toBeNull()
-      expect(textarea.value).toBe('Check @')
+      expect(inputValue(textarea)).toBe('Check @')
       // Editing the closed word reopens the list.
       await type('Check @b')
       expect(palette()).toBeTruthy()
@@ -5782,7 +5803,7 @@ describe('ChatView', () => {
       await type('Check @b')
       const shiftTab = new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true })
       await act(async () => { textarea.dispatchEvent(shiftTab); await Promise.resolve() })
-      expect(textarea.value).toBe('Check @b')
+      expect(inputValue(textarea)).toBe('Check @b')
       expect(requests.some((request) => request.action === 'captureChatReferenceContext')).toBe(false)
       await act(async () => { textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true })); await Promise.resolve() })
       expect(textarea.getAttribute('aria-activedescendant')).toBe(option('@branch')?.id)
@@ -5790,23 +5811,23 @@ describe('ChatView', () => {
       // Keyboard: Tab picks the highlighted @branch option (Enter keeps sending until the user arrows through the list).
       // Moving the caret off the @ word closes the list, so Enter/Tab cannot act on text the caret has left.
       await type('Check @br')
-      await act(async () => { textarea.focus(); textarea.setSelectionRange(0, 0); textarea.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })); textarea.dispatchEvent(new MouseEvent('mouseup', { bubbles: true })); await Promise.resolve() })
+      await act(async () => { textarea.focus(); setInputSelection(textarea, 0, 0); textarea.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })); textarea.dispatchEvent(new MouseEvent('mouseup', { bubbles: true })); await Promise.resolve() })
       expect(palette()).toBeNull()
       await type('Check @b now')
       // Caret inside the word, with text after it, so a lost caret restore would leave it at the end.
       await act(async () => {
-        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(textarea, 'Check @br now')
-        textarea.setSelectionRange(9, 9)
+        setInputValue(textarea, 'Check @br now')
+        setInputSelection(textarea, 9, 9)
         textarea.dispatchEvent(new Event('input', { bubbles: true }))
         await Promise.resolve()
       })
       expect(option('@worktree')).toBeUndefined()
       await act(async () => { textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true })); await Promise.resolve() })
       expect(requests.find((request) => request.action === 'captureChatReferenceContext')?.payload).toEqual({ chatId: 'chat-1', kind: 'branch' })
-      expect(textarea.value).toBe('Check now')
+      expect(inputValue(textarea)).toBe('Check now')
       // The real caret returns to where the @ word was.
       await act(async () => { await new Promise((resolve) => requestAnimationFrame(() => resolve(null))) })
-      expect(textarea.selectionStart).toBe(6)
+      expect(inputSelection(textarea).start).toBe(6)
       expect(palette()).toBeNull()
     } finally {
       act(() => root.unmount())
@@ -5826,10 +5847,10 @@ describe('ChatView', () => {
     const root = createRoot(host)
     try {
       act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
-      const textarea = host.querySelector('textarea') as HTMLTextAreaElement
+      const textarea = composerInput(host)
       const type = async (value: string) => act(async () => {
-        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(textarea, value)
-        textarea.setSelectionRange(value.length, value.length)
+        setInputValue(textarea, value)
+        setInputSelection(textarea, value.length, value.length)
         textarea.dispatchEvent(new Event('input', { bubbles: true }))
         await Promise.resolve()
       })
@@ -5862,18 +5883,18 @@ describe('ChatView', () => {
     const root = createRoot(host)
     try {
       act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
-      const textarea = host.querySelector('textarea') as HTMLTextAreaElement
+      const textarea = composerInput(host)
       const value = 'Read @"release notes/draft one.md"'
       await act(async () => {
-        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(textarea, value)
-        textarea.setSelectionRange(value.length - 4, value.length - 4)
+        setInputValue(textarea, value)
+        setInputSelection(textarea, value.length - 4, value.length - 4)
         textarea.dispatchEvent(new Event('input', { bubbles: true }))
         await Promise.resolve()
       })
       const file = Array.from(document.body.querySelectorAll<HTMLElement>('[aria-label="Context references"] [role="option"]')).find((item) => item.textContent?.startsWith('@"release notes/draft one.md"'))!
       await act(async () => { file.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })); await Promise.resolve() })
       expect(getWorkspaceFilePreview).toHaveBeenCalledWith('chat-1', 'release notes/draft one.md')
-      expect(textarea.value).toBe(value)
+      expect(inputValue(textarea)).toBe(value)
     } finally {
       act(() => root.unmount())
       host.remove()
@@ -5888,10 +5909,10 @@ describe('ChatView', () => {
     const root = createRoot(host)
     try {
       act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
-      const textarea = host.querySelector('textarea') as HTMLTextAreaElement
+      const textarea = composerInput(host)
       await act(async () => {
-        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(textarea, 'Summarise @docs/readme.md')
-        textarea.setSelectionRange(25, 25)
+        setInputValue(textarea, 'Summarise @docs/readme.md')
+        setInputSelection(textarea, 25, 25)
         textarea.dispatchEvent(new Event('input', { bubbles: true }))
         await Promise.resolve()
       })
@@ -5899,14 +5920,14 @@ describe('ChatView', () => {
       expect(file.textContent).toContain('current text')
       await act(async () => { file.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })); await Promise.resolve() })
       expect(getWorkspaceFilePreview).toHaveBeenCalledWith('chat-1', 'docs/readme.md')
-      expect(textarea.value).toBe('Summarise @docs/readme.md')
+      expect(inputValue(textarea)).toBe('Summarise @docs/readme.md')
       expect(host.querySelector('[data-reference-status]')?.textContent).toContain('Reading docs/readme.md')
       expect(document.body.querySelector('[aria-label="Context references"]')).toBeNull()
       // A path after four prose handles is still offered, and leaving the input closes the list.
       await act(async () => {
         const value = 'cc @alice @bob @carol @dave review @src/app.ts'
-        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(textarea, value)
-        textarea.setSelectionRange(value.length, value.length)
+        setInputValue(textarea, value)
+        setInputSelection(textarea, value.length, value.length)
         textarea.dispatchEvent(new Event('input', { bubbles: true }))
         await Promise.resolve()
       })
@@ -5934,8 +5955,8 @@ describe('ChatView', () => {
     document.body.appendChild(host)
     const root = createRoot(host)
     act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
-    const textarea = host.querySelector('textarea') as HTMLTextAreaElement
-    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(textarea, '/compact')
+    const textarea = composerInput(host)
+    setInputValue(textarea, '/compact')
     await act(async () => { textarea.dispatchEvent(new Event('input', { bubbles: true })) })
     const row = Array.from(document.body.querySelectorAll('[aria-label="Slash commands"] [role="option"]')).find((option) => option.textContent?.includes('/compact')) as HTMLElement
     await act(async () => { row.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })) })
@@ -5984,9 +6005,9 @@ describe('ChatView', () => {
     document.body.appendChild(host)
     const root = createRoot(host)
     act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
-    const textarea = host.querySelector('textarea') as HTMLTextAreaElement
+    const textarea = composerInput(host)
     const setDraft = (value: string) => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(textarea, value)
+      setInputValue(textarea, value)
       textarea.dispatchEvent(new Event('input', { bubbles: true }))
     }
     await act(async () => {
@@ -6005,7 +6026,7 @@ describe('ChatView', () => {
     expect(sendAcpPrompt).not.toHaveBeenCalled()
     if (operation === 'new-draft') act(() => setDraft('My next prompt'))
     await act(async () => finish())
-    expect(textarea.value).toBe(operation === 'failure' || operation === 'not-accepted' ? '/compact' : operation === 'new-draft' ? 'My next prompt' : '')
+    expect(inputValue(textarea)).toBe(operation === 'failure' || operation === 'not-accepted' ? '/compact' : operation === 'new-draft' ? 'My next prompt' : '')
     expect(readChatComposerDraft('chat-1').attachments).toHaveLength(1)
     expect(useAppStore.getState().markdownStoreAttachedBySessionId['chat-1']).toEqual([skill])
     expect(useAppStore.getState().messages['chat-1']).toHaveLength(2)
@@ -6046,7 +6067,7 @@ describe('ChatView', () => {
     act(() => root.render(<ChatView key={second.id} session={second} />))
     if (returnToFirst) act(() => root.render(<ChatView key={first.id} session={first} />))
     await act(async () => finish())
-    expect((host.querySelector('textarea') as HTMLTextAreaElement).value).toBe(returnToFirst ? '/compact' : 'Second chat draft')
+    expect(inputValue(composerInput(host))).toBe(returnToFirst ? '/compact' : 'Second chat draft')
     expect(readChatComposerDraft('chat-1').text).toBe('/compact')
     expect(host.textContent).not.toContain('Compaction requested.')
     act(() => root.unmount())
@@ -6078,9 +6099,9 @@ describe('ChatView', () => {
     document.body.appendChild(host)
     const root = createRoot(host)
     act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
-    const textarea = host.querySelector('textarea') as HTMLTextAreaElement
+    const textarea = composerInput(host)
     const setDraft = (value: string) => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(textarea, value)
+      setInputValue(textarea, value)
       textarea.dispatchEvent(new Event('input', { bubbles: true }))
     }
 
@@ -6094,7 +6115,7 @@ describe('ChatView', () => {
     expect(command.textContent).toContain('Review the current changes for security issues')
     expect(command.textContent).toContain('[focus]')
     act(() => command.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })))
-    expect(textarea.value).toBe('/security-review ')
+    expect(inputValue(textarea)).toBe('/security-review ')
 
     act(() => root.unmount())
     host.remove()
@@ -6114,9 +6135,9 @@ describe('ChatView', () => {
     document.body.appendChild(host)
     const root = createRoot(host)
     act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
-    const textarea = host.querySelector('textarea') as HTMLTextAreaElement
+    const textarea = composerInput(host)
     await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(textarea, '/github')
+      setInputValue(textarea, '/github')
       textarea.dispatchEvent(new Event('input', { bubbles: true }))
       await Promise.resolve()
     })
@@ -6135,7 +6156,9 @@ describe('ChatView', () => {
     expect(textarea.getAttribute('aria-controls')?.split(' ')).toContain(submenu.id)
     expect(submenu.contains(document.getElementById(textarea.getAttribute('aria-activedescendant') ?? ''))).toBe(true)
     act(() => textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })))
-    expect(attachMarkdownStoreEntry).toHaveBeenCalledWith('chat-1', expect.objectContaining({ id: 'one' }))
+    // The inline token is the skill's full command name, which native matches exactly.
+    expect(inputValue(textarea)).toBe('/github-fix-issue-3aa611dd ')
+    expect(attachMarkdownStoreEntry).not.toHaveBeenCalled()
     act(() => root.unmount())
     host.remove()
   })
@@ -6152,9 +6175,9 @@ describe('ChatView', () => {
     document.body.appendChild(host)
     const root = createRoot(host)
     act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
-    const textarea = host.querySelector('textarea') as HTMLTextAreaElement
+    const textarea = composerInput(host)
     await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(textarea, '/release')
+      setInputValue(textarea, '/release')
       textarea.dispatchEvent(new Event('input', { bubbles: true }))
       await Promise.resolve()
     })
@@ -6185,9 +6208,9 @@ describe('ChatView', () => {
     document.body.appendChild(host)
     const root = createRoot(host)
     act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
-    const textarea = host.querySelector('textarea') as HTMLTextAreaElement
+    const textarea = composerInput(host)
     await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(textarea, '/github')
+      setInputValue(textarea, '/github')
       textarea.dispatchEvent(new Event('input', { bubbles: true }))
       await Promise.resolve()
     })
@@ -6267,9 +6290,9 @@ describe('ChatView', () => {
     expect(setSessionCodexOptions).toHaveBeenNthCalledWith(2, 'chat-1', { serviceTier: 'fast', serviceTierExplicit: true })
 
     openComposerOptions(host)
-    const textarea = host.querySelector('textarea') as HTMLTextAreaElement
+    const textarea = composerInput(host)
     const setDraft = (value: string) => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(textarea, value)
+      setInputValue(textarea, value)
       textarea.dispatchEvent(new Event('input', { bubbles: true }))
     }
 
@@ -6352,9 +6375,9 @@ describe('ChatView', () => {
     expect(setSessionCodexOptions).toHaveBeenCalledWith('chat-1', { reasoningEffort: 'high' })
 
     // The /reasoning hint names no provider in a non-Codex chat, and the command changes this chat's reasoning.
-    const textarea = host.querySelector('textarea') as HTMLTextAreaElement
+    const textarea = composerInput(host)
     const setDraft = (value: string) => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(textarea, value)
+      setInputValue(textarea, value)
       textarea.dispatchEvent(new Event('input', { bubbles: true }))
     }
     act(() => setDraft('/rea'))
@@ -6409,9 +6432,9 @@ describe('ChatView', () => {
     expect(host.querySelector('[data-mode-chip="Speed: Flex"]')).toBeTruthy()
     act(() => clearSpeed?.click())
 
-    const textarea = host.querySelector('textarea') as HTMLTextAreaElement
+    const textarea = composerInput(host)
     await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(textarea, '/speed fast')
+      setInputValue(textarea, '/speed fast')
       textarea.dispatchEvent(new Event('input', { bubbles: true }))
       textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
       await Promise.resolve()
@@ -6996,9 +7019,9 @@ describe('ChatView', () => {
     expect((document.body.querySelector('button[aria-label="Thinking Style"]') as HTMLButtonElement).textContent).toContain('Balanced 2.0')
     act(() => (document.body.querySelector('button[aria-label="Options"]') as HTMLButtonElement)?.click())
 
-    const textarea = host.querySelector('textarea') as HTMLTextAreaElement
+    const textarea = composerInput(host)
     await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(textarea, '/variants custom')
+      setInputValue(textarea, '/variants custom')
       textarea.dispatchEvent(new Event('input', { bubbles: true }))
       await Promise.resolve()
     })
@@ -7588,11 +7611,10 @@ describe('ChatView', () => {
       root.render(<ChatView session={useAppStore.getState().sessions[0]} />)
     })
 
-    const textarea = host.querySelector('textarea') as HTMLTextAreaElement | null
+    const textarea = composerInput(host)
     expect(textarea).toBeTruthy()
     act(() => {
-      const valueSetter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set
-      valueSetter?.call(textarea, 'proceed')
+            setInputValue(textarea, 'proceed')
       textarea!.dispatchEvent(new Event('input', { bubbles: true }))
     })
 
@@ -7634,9 +7656,9 @@ describe('ChatView', () => {
     document.body.appendChild(host)
     const root = createRoot(host)
     act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
-    const textarea = host.querySelector('textarea') as HTMLTextAreaElement
+    const textarea = composerInput(host)
     act(() => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(textarea, 'held prompt')
+      setInputValue(textarea, 'held prompt')
       textarea.dispatchEvent(new Event('input', { bubbles: true }))
     })
     await act(async () => { (host.querySelector('form') as HTMLFormElement).dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })) })
@@ -7688,10 +7710,9 @@ describe('ChatView', () => {
     })
     expect(host.querySelector('[data-mode-chip="Goal: next message"]')).toBeTruthy()
 
-    const textarea = host.querySelector('textarea') as HTMLTextAreaElement | null
+    const textarea = composerInput(host)
     act(() => {
-      const valueSetter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set
-      valueSetter?.call(textarea, 'Ship the goal loop')
+            setInputValue(textarea, 'Ship the goal loop')
       textarea!.dispatchEvent(new Event('input', { bubbles: true }))
     })
 
@@ -7736,9 +7757,9 @@ describe('ChatView', () => {
       activeGoalIdByChatId: { ...state.activeGoalIdByChatId, 'chat-1': 'late-goal' },
     })))
 
-    const textarea = host.querySelector('textarea') as HTMLTextAreaElement
+    const textarea = composerInput(host)
     await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(textarea, '/goal')
+      setInputValue(textarea, '/goal')
       textarea.dispatchEvent(new Event('input', { bubbles: true }))
       textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
       await Promise.resolve()
@@ -7774,9 +7795,9 @@ describe('ChatView', () => {
     const root = createRoot(host)
     act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
 
-    const textarea = host.querySelector('textarea')!
+    const textarea = composerInput(host)!
     act(() => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(textarea, '/goal Replacement goal')
+      setInputValue(textarea, '/goal Replacement goal')
       textarea.dispatchEvent(new Event('input', { bubbles: true }))
       host.querySelector('form')?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
     })
@@ -7810,10 +7831,9 @@ describe('ChatView', () => {
 	  document.body.appendChild(host)
 	  const root = createRoot(host)
 	  act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
-	  const textarea = host.querySelector('textarea')!
+	  const textarea = composerInput(host)!
 	  act(() => {
-		const valueSetter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set
-		valueSetter?.call(textarea, '/goal Keep the objective literal')
+				setInputValue(textarea, '/goal Keep the objective literal')
 		textarea.dispatchEvent(new Event('input', { bubbles: true }))
 	  })
 	  act(() => {
@@ -7847,9 +7867,9 @@ describe('ChatView', () => {
 	  document.body.appendChild(host)
 	  const root = createRoot(host)
 	  act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
-	  const textarea = host.querySelector('textarea')!
+	  const textarea = composerInput(host)!
 	  act(() => {
-		Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(textarea, '/ralph Keep this draft')
+		setInputValue(textarea, '/ralph Keep this draft')
 		textarea.dispatchEvent(new Event('input', { bubbles: true }))
 	  })
 	  await act(async () => {
@@ -7859,8 +7879,8 @@ describe('ChatView', () => {
 
 	  expect(setGoal).toHaveBeenCalledTimes(1)
 	  expect(reportedText()).toContain('Failed to create goal.')
-	  expect(textarea.value).toBe('/ralph Keep this draft')
-	  expect(textarea.disabled).toBe(false)
+	  expect(inputValue(textarea)).toBe('/ralph Keep this draft')
+	  expect(inputDisabled(textarea)).toBe(false)
 	  act(() => root.unmount())
 	  host.remove()
 	})
@@ -7875,10 +7895,9 @@ describe('ChatView', () => {
 	  const root = createRoot(host)
 	  act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
 
-	  const textarea = host.querySelector('textarea')!
+	  const textarea = composerInput(host)!
 	  act(() => {
-		const valueSetter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set
-		valueSetter?.call(textarea, '/goal First line.\n\nSecond line.')
+				setInputValue(textarea, '/goal First line.\n\nSecond line.')
 		textarea.dispatchEvent(new Event('input', { bubbles: true }))
 	  })
 	  await act(async () => {
@@ -8032,7 +8051,7 @@ describe('ChatView', () => {
     host.remove()
   })
 
-  it('keeps the composer branch display-only unless the backend advertises branch switching', async () => {
+  it('greys the composer branch unless the backend advertises branch switching', async () => {
     const getVcsCommitStatus = vi.fn(() => Promise.resolve({
       available: true, vcsTypes: ['git'], activeVcsType: 'git', workspaceDirectory: '/tmp/project',
       branchOrRevision: 'feature/composer', changedFiles: [], lineStatsReady: true, warning: '', error: '',
@@ -8046,10 +8065,18 @@ describe('ChatView', () => {
     document.body.appendChild(host)
     const root = createRoot(host)
     await act(async () => { root.render(<ChatView session={useAppStore.getState().sessions[0]} />) })
-    expect(host.querySelector('.uam-composer-workspace-tab button[aria-haspopup="dialog"]')).toBeNull()
-    expect(host.querySelector('.uam-composer-workspace-tab')?.textContent).toContain('feature/composer')
+    const greyed = host.querySelector('.uam-composer-workspace-tab button[aria-haspopup="dialog"]')
+    expect(greyed?.getAttribute('aria-disabled')).toBe('true')
+    expect(greyed?.textContent).toContain('feature/composer')
+    expect(document.getElementById(greyed!.getAttribute('aria-describedby')!)?.textContent).toBe('This version of UAM cannot switch branches.')
     await act(async () => { useAppStore.setState({ branchSwitching: true }) })
-    expect(host.querySelector('.uam-composer-workspace-tab button[aria-haspopup="dialog"]')?.textContent).toContain('feature/composer')
+    const enabled = host.querySelector('.uam-composer-workspace-tab button[aria-haspopup="dialog"]')
+    expect(enabled?.textContent).toContain('feature/composer')
+    // This fixture's agent is busy, so only that holds it now, with the busy reason and the switchable tab's own box.
+    expect(enabled?.getAttribute('aria-disabled')).toBe('true')
+    expect(document.getElementById(enabled!.getAttribute('aria-describedby')!)?.textContent).toBe('Wait for the agent to finish before switching branches.')
+    expect(enabled?.className).toContain('px-1')
+    expect(enabled?.className.split(' ')).toContain('opacity-50')
     act(() => root.unmount())
     host.remove()
     useAppStore.setState({ branchSwitching: undefined })
@@ -8057,9 +8084,9 @@ describe('ChatView', () => {
 
   it.each([
     { label: 'shows the chosen base that differs from the checked-out branch', gitBaseBranch: 'build/x', shown: 'build/x', aria: 'Base branch build/x, local copy on main' },
-    { label: 'keeps the checked-out branch without a base override', gitBaseBranch: null, shown: 'main', aria: 'Branch main' },
-    { label: 'keeps the checked-out branch when the base matches it', gitBaseBranch: 'main', shown: 'main', aria: 'Branch main' },
-    { label: 'keeps the checked-out branch for an explicit HEAD base', gitBaseBranch: '', shown: 'main', aria: 'Branch main' },
+    { label: 'keeps the checked-out branch without a base override', gitBaseBranch: null, shown: 'main', aria: 'Switch branch, current main' },
+    { label: 'keeps the checked-out branch when the base matches it', gitBaseBranch: 'main', shown: 'main', aria: 'Switch branch, current main' },
+    { label: 'keeps the checked-out branch for an explicit HEAD base', gitBaseBranch: '', shown: 'main', aria: 'Switch branch, current main' },
     { label: 'shows the chosen base while the branch read has failed', gitBaseBranch: 'build/x', shown: 'build/x', aria: 'Base branch build/x', readFails: true },
     { label: 'shows no branch while the read has failed without a base override', gitBaseBranch: null, shown: undefined, aria: undefined, readFails: true },
   ])('$label before the first message (#1029)', async ({ gitBaseBranch, shown, aria, readFails }) => {
@@ -8075,7 +8102,7 @@ describe('ChatView', () => {
     const root = createRoot(host)
     try {
       await act(async () => { root.render(<ChatView session={useAppStore.getState().sessions[0]} />) })
-      const branch = host.querySelector('.uam-composer-workspace-tab [aria-label^="B"]')
+      const branch = host.querySelector('.uam-composer-workspace-tab [aria-label^="B"], .uam-composer-workspace-tab [aria-label^="Switch branch"]')
       expect(branch?.getAttribute('aria-label') ?? undefined).toBe(aria)
       expect(branch?.textContent ?? undefined).toBe(shown)
     } finally { act(() => root.unmount()); host.remove(); useAppStore.setState({ branchSwitching: undefined }) }
@@ -8125,10 +8152,12 @@ describe('ChatView', () => {
   })
 
   it.each([
-    { label: 'plain workspace', workspaceIsolationKind: '', executionHostId: 'local', temporaryParentChatId: undefined },
-    { label: 'remote worktree', workspaceIsolationKind: 'gitWorktree', executionHostId: 'remote', temporaryParentChatId: undefined },
-    { label: 'side chat', workspaceIsolationKind: 'gitWorktree', executionHostId: 'local', temporaryParentChatId: 'parent' },
-  ])('keeps the branch read-only for a $label despite the global capability', async (context) => {
+    { label: 'plain workspace', workspaceIsolationKind: '', executionHostId: 'local', temporaryParentChatId: undefined, reason: "Branch switching needs this chat's own worktree; create one from the workspace menu." },
+    { label: 'remote worktree', workspaceIsolationKind: 'gitWorktree', executionHostId: 'remote', temporaryParentChatId: undefined, reason: 'Branch switching is available only for chats on this computer, not on an SSH host.' },
+    { label: 'side chat', workspaceIsolationKind: 'gitWorktree', executionHostId: 'local', temporaryParentChatId: 'parent', reason: 'Side chats keep the branch of the chat they belong to.' },
+    { label: 'imported chat', workspaceIsolationKind: 'gitWorktree', executionHostId: 'local', temporaryParentChatId: undefined, importedReadOnly: true, reason: 'Imported chats are read-only, so their branch cannot be switched.' },
+    { label: 'new chat whose worktree is pending', workspaceIsolationKind: 'pendingGitWorktree', executionHostId: 'local', temporaryParentChatId: undefined, reason: "Branch switching is available once the first message creates this chat's worktree." },
+  ])('greys the branch with its reason for a $label despite the global capability', async ({ reason, ...context }) => {
     useAppStore.setState((state) => ({
       sessions: state.sessions.map((session) => session.id === 'chat-1' ? { ...session, ...context, workspaceBranchName: 'feature/composer' } : session),
       branchSwitching: true,
@@ -8138,8 +8167,15 @@ describe('ChatView', () => {
     const root = createRoot(host)
     try {
       await act(async () => { root.render(<ChatView session={useAppStore.getState().sessions[0]} />) })
-      expect(host.querySelector('.uam-composer-workspace-tab button[aria-haspopup="dialog"]')).toBeNull()
-      expect(host.querySelector('.uam-composer-workspace-tab')?.textContent).toContain('feature/composer')
+      const trigger = host.querySelector<HTMLButtonElement>('.uam-composer-workspace-tab button[aria-haspopup="dialog"]')!
+      expect(trigger.textContent).toContain('feature/composer')
+      expect(trigger.disabled).toBe(false)
+      expect(trigger.getAttribute('aria-disabled')).toBe('true')
+      expect(document.getElementById(trigger.getAttribute('aria-describedby')!)?.textContent).toBe(reason)
+      // Same box as the old display-only label: no padding, so the composer row keeps its width.
+      expect(trigger.className).not.toContain('px-1')
+      act(() => trigger.focus())
+      expect(document.activeElement).toBe(trigger)
     } finally { act(() => root.unmount()); host.remove() }
   })
 
@@ -8155,8 +8191,12 @@ describe('ChatView', () => {
     try {
       await act(async () => { root.render(<ChatView session={useAppStore.getState().sessions[0]} />) })
       const tab = host.querySelector('.uam-composer-workspace-tab')!
-      expect(tab.querySelector('button[aria-haspopup="dialog"]')).toBeNull()
-      expect(tab.querySelector('[aria-label="SVN revision 42"]')?.textContent).toBe('SVN r42')
+      const trigger = tab.querySelector('button[aria-haspopup="dialog"]')!
+      expect(trigger.getAttribute('aria-disabled')).toBe('true')
+      expect(trigger.getAttribute('aria-label')).toBe('Switch SVN folder, current revision 42')
+      expect(trigger.textContent).toBe('SVN r42')
+      expect(document.getElementById(trigger.getAttribute('aria-describedby')!)?.textContent).toBe('SVN folder switching needs the working copy itself, not an isolated copy.')
+      expect(trigger.querySelector('svg')).toBeNull()
       expect(tab.textContent).not.toContain('old-git-branch')
     } finally { act(() => root.unmount()); host.remove() }
   })
@@ -8175,6 +8215,48 @@ describe('ChatView', () => {
       expect(trigger?.getAttribute('aria-label')).toBe('Switch SVN folder, current revision 42')
       expect(trigger?.textContent).toBe('SVN r42')
     } finally { act(() => root.unmount()); host.remove() }
+  })
+
+  it('offers SVN folder selection on an idle SSH chat, reading its branch without waiting for a turn', async () => {
+    const getVcsCommitStatus = vi.fn(async (): Promise<VcsCommitStatus> => ({ available: true, vcsTypes: ['svn'], activeVcsType: 'svn', workspaceDirectory: '/srv/project', branchOrRevision: '42', changedFiles: [], lineStatsReady: true, warning: '', error: '' }))
+    useAppStore.setState((state) => ({
+      sessions: state.sessions.map((session) => session.id === 'chat-1' ? { ...session, executionHostId: 'build-host', workspaceDirectory: '/srv/project' } : session),
+      // Idle: no turn, permission or queued input.
+      acpBindingBySessionId: {},
+      cliBindingBySessionId: {},
+      branchSwitching: true,
+      getVcsCommitStatus,
+    }))
+    const host = document.createElement('div')
+    document.body.append(host)
+    const root = createRoot(host)
+    try {
+      await act(async () => { root.render(<ChatView session={useAppStore.getState().sessions[0]} />) })
+      expect(getVcsCommitStatus).toHaveBeenCalledWith('chat-1', 'git', expect.objectContaining({ contextOnly: true }))
+      const trigger = host.querySelector<HTMLButtonElement>('.uam-composer-workspace-tab button[aria-haspopup="dialog"]')
+      expect(trigger?.getAttribute('aria-label')).toBe('Switch SVN folder, current revision 42')
+      // Remote computer use does not apply to branch switching: an idle SSH chat's picker is enabled.
+      expect(trigger?.disabled).toBe(false)
+    } finally { act(() => root.unmount()); host.remove() }
+  })
+
+  it('greys SVN folder selection when the SVN declaration has no branch switching', async () => {
+    useAppStore.setState({
+      branchSwitching: true,
+      branchSwitchSystems: ['git'],
+      getVcsCommitStatus: vi.fn(async (): Promise<VcsCommitStatus> => ({ available: true, vcsTypes: ['svn'], activeVcsType: 'svn', workspaceDirectory: '/tmp/project', branchOrRevision: '42', changedFiles: [], lineStatsReady: true, warning: '', error: '' })),
+    })
+    const host = document.createElement('div')
+    document.body.append(host)
+    const root = createRoot(host)
+    try {
+      await act(async () => { root.render(<ChatView session={useAppStore.getState().sessions[0]} />) })
+      const trigger = host.querySelector<HTMLButtonElement>('.uam-composer-workspace-tab button[aria-haspopup="dialog"]')!
+      expect(trigger.getAttribute('aria-disabled')).toBe('true')
+      expect(document.getElementById(trigger.getAttribute('aria-describedby')!)?.textContent).toBe('SVN cannot switch branches here.')
+      await act(async () => { trigger.click() })
+      expect(document.body.querySelector('[role="dialog"][aria-label="Switch SVN folder"]')).toBeNull()
+    } finally { act(() => root.unmount()); host.remove(); useAppStore.setState({ branchSwitchSystems: undefined }) }
   })
 
   it('clears a stale saved branch when the current workspace has no repository', async () => {
@@ -8248,9 +8330,9 @@ describe('ChatView', () => {
     act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
     expect(host.querySelector('[data-mode-chip="Memory On"]')?.textContent).toContain('Strict')
 
-    const textarea = host.querySelector('textarea') as HTMLTextAreaElement
+    const textarea = composerInput(host)
     await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(textarea, '/memory open')
+      setInputValue(textarea, '/memory open')
       textarea.dispatchEvent(new Event('input', { bubbles: true }))
       textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
       await Promise.resolve()
@@ -8260,6 +8342,44 @@ describe('ChatView', () => {
     act(() => {
       root.unmount()
     })
+    host.remove()
+  })
+
+  it('shows the memory level in force for a chat left on Default', async () => {
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    const show = (level: 'off' | 'readOnly' | 'strict') => {
+      useAppStore.setState((state) => ({
+        // The app default is deliberately different: a parent chat or a provider policy can decide instead.
+        memoryLevelDefault: 'open',
+        sessions: state.sessions.map((session) => session.id === 'chat-1'
+          ? { ...session, memoryLevel: 'default' as const, memoryEnabled: level !== 'off', memoryLevelInForce: level } : session),
+      }))
+      act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
+    }
+
+    show('off')
+    const chip = () => host.querySelector<HTMLButtonElement>('.uam-composer-status-chips button[data-mode-chip^="Memory"]')!
+    expect(chip().textContent).toBe('Memory Off')
+    expect(chip().getAttribute('aria-pressed')).toBe('false')
+    openComposerOptions(host)
+    const menu = () => document.body.querySelector<HTMLButtonElement>('button[aria-label="Memory"]')!
+    expect(menu().textContent).toContain('Default (Off)')
+
+    show('readOnly')
+    expect(chip().textContent).toBe('Memory On · Read only')
+    expect(menu().textContent).toContain('Default (Read only)')
+
+    show('strict')
+    expect(chip().textContent).toBe('Memory On · Strict')
+    await act(async () => {
+      setInputValue(composerInput(host), '/memory de')
+      await Promise.resolve()
+    })
+    expect(document.body.textContent).toContain('Current: Strict · Follow the parent chat, or the default setting.')
+
+    act(() => root.unmount())
     host.remove()
   })
 
@@ -10597,10 +10717,9 @@ describe('ChatView', () => {
     ])
     expect(host.textContent).toContain('diagram.png')
 
-    const textarea = host.querySelector('textarea') as HTMLTextAreaElement
+    const textarea = composerInput(host)
     await act(async () => {
-      const valueSetter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set
-      valueSetter?.call(textarea, prompt)
+            setInputValue(textarea, prompt)
       textarea.dispatchEvent(new Event('input', { bubbles: true }))
     })
 
@@ -10761,7 +10880,7 @@ describe('ChatView', () => {
       root.render(<ChatView session={useAppStore.getState().sessions[0]} />)
     })
 
-    const textarea = host.querySelector('textarea') as HTMLTextAreaElement
+    const textarea = composerInput(host)
     const textPaste = new Event('paste', { bubbles: true, cancelable: true })
     Object.defineProperty(textPaste, 'clipboardData', {
       value: { files: [], getData: () => 'plain text' },
@@ -10769,11 +10888,15 @@ describe('ChatView', () => {
     await act(async () => {
       textarea.dispatchEvent(textPaste)
     })
-    expect(textPaste.defaultPrevented).toBe(false)
+    // The composer inserts the plain text itself (never the clipboard's markup) instead of the browser.
+    expect(textPaste.defaultPrevented).toBe(true)
+    expect(inputValue(textarea)).toBe('plain text')
 
     expect(stageChatAttachments).not.toHaveBeenCalled()
 
     act(() => {
+      // The saved draft outlives this view; later cases start from an empty one.
+      setInputValue(textarea, '')
       root.unmount()
     })
     host.remove()
@@ -10956,13 +11079,13 @@ describe('ChatView', () => {
     try {
       act(() => root.render(<ChatView session={session} />))
       expect(discover).not.toHaveBeenCalled()
-      const textarea = host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!
-      expect(textarea.value).toBe(savedDraft.text)
+      const textarea = composerInput(host)!
+      expect(inputValue(textarea)).toBe(savedDraft.text)
       await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Select provider and model"]')!.click())
       expect(discover).toHaveBeenCalledTimes(1)
       expect(discover).toHaveBeenCalledWith('', 'opencode-cli', workspaceDirectory, expectedHost, true)
-      expect(host.querySelector('.uam-composer-textarea')).toBe(textarea)
-      expect(textarea.value).toBe(savedDraft.text)
+      expect(composerInput(host)).toBe(textarea)
+      expect(inputValue(textarea)).toBe(savedDraft.text)
       expect(readChatComposerDraft(session.id)).toEqual(savedDraft)
       expect(useAppStore.getState().sessions).toEqual([session])
       expect(useAppStore.getState().activeSessionId).toBe(session.id)
@@ -11010,9 +11133,9 @@ describe('ChatView', () => {
     const root = createRoot(host)
     act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
 
-    const textarea = host.querySelector('textarea') as HTMLTextAreaElement
+    const textarea = composerInput(host)
     act(() => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(textarea, 'Please')
+      setInputValue(textarea, 'Please')
       textarea.dispatchEvent(new Event('input', { bubbles: true }))
     })
 
@@ -11043,12 +11166,12 @@ describe('ChatView', () => {
     expect(listeningButton.dataset.dictationState).toBe('listening')
     expect(listeningButton.querySelector('.uam-dictation-listening-indicator')).toBeTruthy()
     expect(host.querySelector('[role="status"]')?.textContent).toContain('Listening')
-    expect(textarea.disabled).toBe(true)
+    expect(inputDisabled(textarea)).toBe(true)
 
     act(() => window.dispatchEvent(new CustomEvent('uam-dictation', {
       detail: { type: 'dictation', dictationId: 'previous-recording', event: 'interim', text: 'Wrong pane' },
     })))
-    expect(textarea.value).toBe('Please')
+    expect(inputValue(textarea)).toBe('Please')
     act(() => window.dispatchEvent(new CustomEvent('uam-dictation', {
       detail: { type: 'dictation', dictationId: 'previous-recording', event: 'end' },
     })))
@@ -11059,14 +11182,14 @@ describe('ChatView', () => {
       expect(parsed.ok).toBe(true)
       if (parsed.ok) window.dispatchEvent(new CustomEvent('uam-dictation', { detail: parsed.message }))
     })
-    expect(textarea.value).toBe('Please write')
+    expect(inputValue(textarea)).toBe('Please write')
 
     act(() => {
       window.dispatchEvent(new CustomEvent('uam-dictation', {
         detail: { type: 'dictation', dictationId: requests.filter((request) => request.action === 'startDictation').at(-1)?.payload?.dictationId, event: 'final', text: 'write tests' },
       }))
     })
-    expect(textarea.value).toBe('Please write tests')
+    expect(inputValue(textarea)).toBe('Please write tests')
 
     await act(async () => {
       ;(host.querySelector('button[aria-label="Stop dictation"]') as HTMLButtonElement).click()
@@ -11086,7 +11209,7 @@ describe('ChatView', () => {
       await Promise.resolve()
     })
     expect(sendAcpPrompt).not.toHaveBeenCalled()
-    expect(textarea.value).toBe('Please write tests')
+    expect(inputValue(textarea)).toBe('Please write tests')
 
     await act(async () => {
       ;(host.querySelector('button[aria-label="Start dictation"]') as HTMLButtonElement).click()
@@ -11162,7 +11285,7 @@ describe('ChatView', () => {
     const errorButton = host.querySelector('button[aria-label="Retry dictation"]') as HTMLButtonElement
     expect(errorButton.dataset.dictationState).toBe('error')
     expect(errorButton.querySelector('.uam-dictation-listening-indicator')).toBeNull()
-    expect((host.querySelector('textarea') as HTMLTextAreaElement).disabled).toBe(false)
+    expect(inputDisabled(composerInput(host))).toBe(false)
 
     const dismissButton = host.querySelector('button[aria-label="Dismiss dictation error"]') as HTMLButtonElement
     await act(async () => {
@@ -11171,8 +11294,8 @@ describe('ChatView', () => {
     })
     expect(host.querySelector('[role="alert"][data-dictation-state="error"]')).toBeNull()
     expect(host.querySelector('button[aria-label="Start dictation"]')).toBeTruthy()
-    expect((host.querySelector('textarea') as HTMLTextAreaElement).disabled).toBe(false)
-    expect(document.activeElement).toBe(host.querySelector('textarea'))
+    expect(inputDisabled(composerInput(host))).toBe(false)
+    expect(document.activeElement).toBe(composerInput(host))
 
     await act(async () => {
       window.dispatchEvent(new CustomEvent('uam-dictation', {
@@ -11206,10 +11329,10 @@ describe('ChatView', () => {
       await Promise.resolve()
     })
 
-    const textarea = host.querySelector('textarea') as HTMLTextAreaElement
+    const textarea = composerInput(host)
     expect(host.querySelector('[role="alert"][data-dictation-state="error"]')?.textContent).toContain('Microphone permission was denied by policy.')
     expect(host.querySelector('button[aria-label="Retry dictation"]')).toBeTruthy()
-    expect(textarea.disabled).toBe(false)
+    expect(inputDisabled(textarea)).toBe(false)
 
     await act(async () => {
       ;(host.querySelector('button[aria-label="Dismiss dictation error"]') as HTMLButtonElement).click()
@@ -11233,7 +11356,7 @@ describe('ChatView', () => {
     act(() => root.render(<ChatView session={session} />))
 
     expect(host.textContent).toContain('This portable transcript is read-only')
-    expect((host.querySelector('textarea') as HTMLTextAreaElement).disabled).toBe(true)
+    expect(inputDisabled(composerInput(host))).toBe(true)
 
     act(() => root.unmount())
     host.remove()
@@ -11246,8 +11369,8 @@ describe('ChatView', () => {
     window.cefQuery = ({ request, onSuccess }) => { const parsed = JSON.parse(request); requests.push(parsed); onSuccess(JSON.stringify(parsed.action === 'createSideChat' ? { chatId: 'side-1' } : {})) }
     const host = document.createElement('div'); document.body.appendChild(host); const root = createRoot(host)
     await act(async () => root.render(<ChatView session={session} />))
-    const input = host.querySelector('textarea')!
-    act(() => { Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, '/side'); input.dispatchEvent(new Event('input', { bubbles: true })) })
+    const input = composerInput(host)!
+    act(() => { setInputValue(input, '/side'); input.dispatchEvent(new Event('input', { bubbles: true })) })
     await act(async () => input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })))
     expect(requests.filter(request => request.action === 'createSideChat')).toEqual([expect.objectContaining({ payload: { chatId: session.id } })])
     expect(select).toHaveBeenCalledWith('side-1')
@@ -11278,8 +11401,8 @@ describe('ChatView', () => {
     const host = document.createElement('div'); document.body.appendChild(host); const root = createRoot(host)
     try {
       act(() => root.render(<ChatView session={session} />))
-      const input = host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!
-      act(() => { Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, 'Do not send this draft'); input.dispatchEvent(new Event('input', { bubbles: true })) })
+      const input = composerInput(host)!
+      act(() => { setInputValue(input, 'Do not send this draft'); input.dispatchEvent(new Event('input', { bubbles: true })) })
       if (journey === 'YOLO Cancel') {
         openComposerOptions(host)
         act(() => document.body.querySelector<HTMLButtonElement>('button[aria-label="Permissions"]')!.click())
@@ -11292,7 +11415,7 @@ describe('ChatView', () => {
         expect(select).toHaveBeenCalledWith('main-chat')
       }
       expect(send).not.toHaveBeenCalled()
-      expect(input.value).toBe('Do not send this draft')
+      expect(inputValue(input)).toBe('Do not send this draft')
     } finally { act(() => root.unmount()); host.remove(); useAppStore.setState({ sendAcpPrompt: originalSend, setActiveSession: originalSelect }) }
   })
 
@@ -11313,17 +11436,17 @@ describe('ChatView', () => {
     const host = document.createElement('div'); document.body.appendChild(host); const root = createRoot(host)
     try {
       act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
-      expect((host.querySelector('.uam-composer-textarea') as HTMLTextAreaElement).value).toBe('Unsent composer draft')
+      expect(inputValue(composerInput(host))).toBe('Unsent composer draft')
       const queue = host.querySelector('[role="group"][aria-label="Queued prompt"]')!
       const action = (label: string) => Array.from(queue.querySelectorAll<HTMLButtonElement>('button')).find((button) => button.textContent === label)!
       act(() => queue.querySelector<HTMLButtonElement>('[aria-label="Edit queued prompt"]')!.click())
       const queuedEdit = queue.querySelector<HTMLTextAreaElement>('[aria-label="Edit queued prompt text"]')!
-      act(() => { Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(queuedEdit, 'Revised restored prompt'); queuedEdit.dispatchEvent(new Event('input', { bubbles: true })) })
+      act(() => { setInputValue(queuedEdit, 'Revised restored prompt'); queuedEdit.dispatchEvent(new Event('input', { bubbles: true })) })
       await act(async () => action('Save').click())
       expect(edit).toHaveBeenNthCalledWith(1, 'chat-1', 'restored', 3, 'Revised restored prompt', undefined)
       expect(queuedEdit.value).toBe('Revised restored prompt')
       expect(send).not.toHaveBeenCalled()
-      expect((host.querySelector('.uam-composer-textarea') as HTMLTextAreaElement).value).toBe('Unsent composer draft')
+      expect(inputValue(composerInput(host))).toBe('Unsent composer draft')
       await act(async () => action('Save').click())
       expect(edit).toHaveBeenNthCalledWith(2, 'chat-1', 'restored', 3, 'Revised restored prompt', undefined)
       expect(queue.querySelector('[aria-label="Edit queued prompt text"]')).toBeNull()
@@ -11331,11 +11454,11 @@ describe('ChatView', () => {
       act(() => queue.querySelector<HTMLButtonElement>('[aria-label="Edit queued prompt"]')!.click())
       act(() => action('Cancel').click())
       expect(send).not.toHaveBeenCalled()
-      expect((host.querySelector('.uam-composer-textarea') as HTMLTextAreaElement).value).toBe('Unsent composer draft')
+      expect(inputValue(composerInput(host))).toBe('Unsent composer draft')
       await act(async () => Array.from(host.querySelectorAll<HTMLButtonElement>('button')).find((button) => button.textContent === 'Resume queue')!.click())
       expect(resume).toHaveBeenCalledWith('chat-1', [{ id: 'restored', revision: 3 }])
       expect(send).not.toHaveBeenCalled()
-      expect((host.querySelector('.uam-composer-textarea') as HTMLTextAreaElement).value).toBe('Unsent composer draft')
+      expect(inputValue(composerInput(host))).toBe('Unsent composer draft')
       expect(readChatComposerDraft('chat-1')?.text).toBe('Unsent composer draft')
       expect(reportedText()).toContain('could not be resumed')
     } finally { act(() => root.unmount()); host.remove(); useAppStore.setState({ resumeQueuedAcpPrompts: original, sendAcpPrompt: originalSend, editQueuedAcpPrompt: originalEdit }) }
@@ -11392,8 +11515,8 @@ describe('ChatView', () => {
       const waitStatus = host.querySelector<HTMLElement>('.chat-status-strip[data-tone="agents"]')!
       expect(waitStatus).not.toBeNull()
       expect(slot.compareDocumentPosition(waitStatus) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-      const input = host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!
-      act(() => { Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, 'Keep my parent draft'); input.dispatchEvent(new Event('input', { bubbles: true })) })
+      const input = composerInput(host)!
+      act(() => { setInputValue(input, 'Keep my parent draft'); input.dispatchEvent(new Event('input', { bubbles: true })) })
       await act(async () => launchOpen.click())
       expect(host.textContent).not.toContain('Managed child result with context')
       // Inline Open carries the exact run; the child pane resolves its transcript, never a native ID.
@@ -11404,7 +11527,7 @@ describe('ChatView', () => {
       expect(requests.some(value => value.action === 'getManagedAgentTranscript')).toBe(false)
       expect(requests.some(value => ['cancelManagedSubagent', 'sendAcpPrompt', 'startAcpSession'].includes(value.action))).toBe(false)
       act(() => clearSubagentView(readChatGridLayout().activeLeafId))
-      expect(input.value).toBe('Keep my parent draft')
+      expect(inputValue(input)).toBe('Keep my parent draft')
       expect(useAppStore.getState().activeSessionId).toBe(session.id)
       expect(openSubAgentSession).not.toHaveBeenCalled()
     } finally { act(() => root.unmount()); host.remove(); clearSubagentView(readChatGridLayout().activeLeafId); window.cefQuery = previousCef; useAppStore.setState({ openSubAgentSession: originalOpen }) }
@@ -11504,7 +11627,7 @@ describe('ChatView', () => {
         else await act(async () => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
       }
       expect(requests.filter(request => /sendAcp|resume|startAcp|openSubAgent|AttachmentImage|ToolCallContent|resolve.*Permission/i.test(request.action))).toEqual([])
-      expect(host.querySelector<HTMLTextAreaElement>('[data-surface="main"] .uam-composer-textarea')?.value).toBe('Preserve the independent parent draft.')
+      expect(inputValue(composerInput(host.querySelector('[data-surface="main"]')!))).toBe('Preserve the independent parent draft.')
       expect(useAppStore.getState().activeSessionId).toBe(parent.id)
       expect(useAppStore.getState().sessions).toEqual([parent, child])
     } finally {
@@ -11626,7 +11749,7 @@ describe('ChatView', () => {
       expect(requests.some(request => /listManagedSubagents|cancelManaged|openSubAgent|sendAcp|resume|AttachmentImage|ToolCallContent/i.test(request.action))).toBe(false)
       expect(openNative).not.toHaveBeenCalled()
       expect(load.mock.calls.every(([id]) => id === child.id)).toBe(true)
-      expect(surface('main').querySelector<HTMLTextAreaElement>('.uam-composer-textarea')?.value).toBe('Independent parent draft remains.')
+      expect(inputValue(composerInput(surface('main')))).toBe('Independent parent draft remains.')
       expect(useAppStore.getState().activeSessionId).toBe(parent.id)
       expect(useAppStore.getState().sessions).toEqual([parent, child])
     } finally { act(() => root.unmount()); host.remove(); window.cefQuery = oldCef; removeComposerDrafts([parent.id]); useAppStore.setState(previous, true) }
@@ -11717,8 +11840,8 @@ describe('ChatView', () => {
         expect(f.sends()).toHaveLength(0)
         const newerDraft = 'A different request for the next message'
         act(() => {
-          const textarea = f.host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!
-          Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(textarea, newerDraft)
+          const textarea = composerInput(f.host)!
+          setInputValue(textarea, newerDraft)
           textarea.dispatchEvent(new Event('input', { bubbles: true }))
         })
         act(() => writeChatComposerDraft('chat-1', { ...readChatComposerDraft('chat-1'), text: newerDraft, references: [reference, later] }))
@@ -11756,7 +11879,7 @@ describe('ChatView', () => {
         expect(row.querySelector('article')).toBe(article)
         expect(article.getAttribute('data-delivery')).toBe('sending')
         expect(useAppStore.getState().messages['chat-1']).toHaveLength(2)
-        expect(f.host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!.value).toBe(newerDraft)
+        expect(inputValue(composerInput(f.host))).toBe(newerDraft)
         expect(readChatComposerDraft('chat-1').text).toBe(newerDraft)
         expect(readChatComposerDraft('chat-1').references).toEqual(remaining)
         expect(f.sends()).toHaveLength(1)
@@ -11806,7 +11929,7 @@ describe('ChatView', () => {
         expect(f.sends()).toHaveLength(0)
         expect(changeSafety).toHaveBeenCalledTimes(route === 'claude-permission' ? 1 : 0)
         expect(readChatComposerDraft('chat-1')).toEqual({ text: prompt, attachments: [], references: [reference] })
-        expect(f.host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!.value).toBe(prompt)
+        expect(inputValue(composerInput(f.host))).toBe(prompt)
         if (route !== 'goal') {
           expect(f.host.textContent).not.toContain('Claude Plan mode is read-only')
           if (change !== 'birth') {
@@ -11861,11 +11984,11 @@ describe('ChatView', () => {
         expect(f.sends()).toHaveLength(2)
         expect(f.sends()[1].payload).toMatchObject({ text: text + '\n\n' + formatContextReferences([fresh]), attachments: [attachment] })
         await act(async () => accepted ? f.pending[0].ack() : f.pending[0].reject('Abandoned synthetic send refused'))
-        expect(f.host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!.value).toBe(text)
+        expect(inputValue(composerInput(f.host))).toBe(text)
         expect(f.host.querySelector('[aria-label="Remove retained.txt attachment"]')).toBeTruthy()
         expect(readChatComposerDraft('chat-1')).toEqual({ text, attachments: [attachment], references: [fresh] })
         expect(f.host.querySelector<HTMLButtonElement>('button[aria-label="Send prompt"]')!.disabled).toBe(true)
-        act(() => f.host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })))
+        act(() => composerInput(f.host)!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })))
         expect(f.sends()).toHaveLength(2)
         await act(async () => f.pending[1].ack())
         expect(readChatComposerDraft('chat-1')).toEqual({ text: '', attachments: [] })
@@ -11915,8 +12038,8 @@ describe('ChatView', () => {
         const fresh = { ...reference, id: 'new-birth-reference', sourceChatCreatedAt: useAppStore.getState().sessions[0].createdAt.toISOString(), text: 'New birth context' }
         const freshDraft = route === 'goal' ? `/goal ${freshPrompt}` : freshPrompt
         act(() => {
-          const textarea = f.host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!
-          Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(textarea, freshDraft)
+          const textarea = composerInput(f.host)!
+          setInputValue(textarea, freshDraft)
           textarea.dispatchEvent(new Event('input', { bubbles: true }))
         })
         act(() => writeChatComposerDraft('chat-1', { text: freshDraft, attachments: [], references: [fresh] }))
@@ -11933,7 +12056,7 @@ describe('ChatView', () => {
         expect(f.host.textContent).not.toContain('Goal was created, but the first prompt failed to send.')
         await act(async () => f.pending[0].ack())
         expect(readChatComposerDraft('chat-1')).toEqual({ text: '', attachments: [] })
-        expect(f.host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!.value).toBe('')
+        expect(inputValue(composerInput(f.host))).toBe('')
         expect(f.sideEffects()).toEqual([])
       } finally {
         f.cleanup()
@@ -11962,7 +12085,7 @@ describe('ChatView', () => {
         expect(recovery).toBeTruthy()
         expect(recovery!.tone).toBe('warning')
         expect(readChatComposerDraft('chat-1')).toEqual(draft)
-        expect(f.host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!.value).toBe(draft.text)
+        expect(inputValue(composerInput(f.host))).toBe(draft.text)
         expect(f.sends()).toHaveLength(1)
         expect(f.sideEffects()).toEqual([])
       } finally {
@@ -12059,7 +12182,7 @@ describe('ChatView', () => {
         expect(row.querySelector('article')).toBe(article)
         expect(article.getAttribute('data-delivery')).toBe('sending')
         expect(useAppStore.getState().messages['chat-1']).toHaveLength(2)
-        expect(f.host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!.value).toBe(draftText)
+        expect(inputValue(composerInput(f.host))).toBe(draftText)
         expect(readChatComposerDraft('chat-1')).toEqual(independentDraft)
         expect(f.sends()).toHaveLength(1)
         expect(f.sideEffects()).toEqual([])
@@ -12140,7 +12263,7 @@ describe('ChatView', () => {
         await act(async () => f.pending[0].reject('Private bridge lost reply'))
         await f.send() // Deliberate second user action, never automatic replay.
         await act(async () => f.pending[1].ack())
-        expect(f.host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!.value).toBe('')
+        expect(inputValue(composerInput(f.host))).toBe('')
         expect(first.isConnected).toBe(true)
         expect(first.querySelector('article')?.getAttribute('data-delivery')).toBe('unconfirmed')
         expect(first.textContent).toContain(outgoing.content)
@@ -12175,7 +12298,7 @@ describe('ChatView', () => {
         expect(attempt!.getAttribute('data-delivery')).toBe('sending')
         expect(row.querySelector('.conversation-turn__delivery')?.textContent).toContain('waiting for the provider to confirm delivery')
         expect(f.occurrences()).toBe(1)
-        expect(f.host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!.value).toBe('')
+        expect(inputValue(composerInput(f.host))).toBe('')
         push([...history, { ...outgoing, ...f.inputIdentity() }])
         expect(f.host.querySelector('[data-message-index="2"]')).toBe(row)
         expect(row.querySelector('article')).toBe(attempt)
@@ -12240,7 +12363,7 @@ describe('ChatView', () => {
         expect(row.querySelector('button')).toBeNull()
         expect(f.occurrences()).toBe(1)
         expect(useAppStore.getState().messages['chat-1']).toHaveLength(2)
-        expect(f.host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!.value).toBe(outgoing.content)
+        expect(inputValue(composerInput(f.host))).toBe(outgoing.content)
         expect(f.host.querySelector('[aria-label="Retry message"]')).toBeNull()
         expect(f.sends()).toHaveLength(1)
         expect(f.sideEffects()).toEqual([])
@@ -12415,7 +12538,7 @@ describe('ChatView', () => {
         await f.send()
         const first = f.host.querySelector('[data-outgoing-message]')!
         await act(async () => f.pending[0].reject('Bridge lost'))
-        expect(f.host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!.value).toBe(outgoing.content)
+        expect(inputValue(composerInput(f.host))).toBe(outgoing.content)
         await f.send()
         expect(f.sends()).toHaveLength(2)
         await act(async () => f.pending[1].ack())
@@ -12453,6 +12576,191 @@ describe('ChatView', () => {
         expect(f.sends()).toHaveLength(1)
         expect(f.sideEffects()).toEqual([])
       } finally { f.cleanup() }
+    })
+
+    describe('skills written inline as /command', () => {
+      const skill = (command: string, filePath: string, extra: Record<string, unknown> = {}) => ({ id: command, title: command, commandName: command, maker: '', review: '', dateCreated: '', dateUpdated: '', preview: '', filePath, ...extra })
+      const review = skill('code-review', '/skills/review.md')
+      const quotedReference = (text: string) => captureContextReference({ id: 'quoted-skill-reference', kind: 'branch', sourceChatId: 'chat-1', sourceChatCreatedAt: '2026-10-23T12:00:00Z',
+        executionHostId: 'local', workspaceDirectory: '/workspace', branchName: 'feature/context', capturedAt: '2026-10-23T12:00:00Z', label: 'Captured branch', text })!
+      // The newest sending row: rows of an earlier send in the same test stay in the transcript.
+      const outgoingRow = (host: HTMLElement) => Array.from(host.querySelectorAll<HTMLElement>('[data-outgoing-message]')).at(-1)!
+      // The surrounding suite keeps store state (and some replaced actions) between tests; each case here starts
+      // from an unloaded library and the real skill actions.
+      const SKILL_STATE = ['markdownStoreEntries', 'markdownStoreAttachedBySessionId', 'refreshMarkdownStore', 'attachMarkdownStoreEntry', 'detachMarkdownStoreEntry'] as const
+      const pickSkillState = (state: ReturnType<typeof useAppStore.getState>) => Object.fromEntries(SKILL_STATE.map((key) => [key, state[key]]))
+      let leftover: ReturnType<typeof pickSkillState>
+      beforeEach(() => {
+        leftover = pickSkillState(useAppStore.getState())
+        useAppStore.setState({ ...pickSkillState(useAppStore.getInitialState()), markdownStoreEntries: [], markdownStoreAttachedBySessionId: {} })
+      })
+      afterEach(() => useAppStore.setState(leftover))
+      const commandChips = (root: ParentNode) => Array.from(root.querySelectorAll('.uam-context-chip.is-command'), (chip) => chip.textContent)
+      /** Answers the skill library listing from `library()`; `hold` keeps each reply until the test releases it. */
+      const serveLibrary = (library: () => unknown[], hold?: Array<() => void>) => {
+        const listed: string[] = []
+        const base = window.cefQuery!
+        window.cefQuery = (query) => {
+          if (JSON.parse(query.request).action !== 'listMarkdownStoreEntries') return base(query)
+          listed.push('listMarkdownStoreEntries')
+          const reply = () => query.onSuccess(JSON.stringify({ ok: true, data: { directory: '/skills', entries: library() } }))
+          if (hold) hold.push(reply); else reply()
+        }
+        return listed
+      }
+
+      it('resolves skills from the authored text only, in the request and in the sending row alike', async () => {
+        const context = quotedReference('Use /code-review, then commit.')
+        const quotedOnly = mount({ text: 'Summarise this file', attachments: [], references: [context] }, () => useAppStore.setState({ markdownStoreEntries: [review] }))
+        try {
+          await quotedOnly.send()
+          const payload = quotedOnly.sends()[0].payload
+          expect(payload.text).toBe(`Summarise this file\n\n${formatContextReferences([context])}`)
+          expect(payload.text).toContain('/code-review')
+          expect(payload.markdownStoreFiles).toEqual([])
+          expect(outgoingRow(quotedOnly.host).textContent).toContain('Summarise this file')
+          expect(commandChips(outgoingRow(quotedOnly.host))).toEqual([])
+          expect(outgoingRow(quotedOnly.host).querySelector('[aria-label="Skills context"]')).toBeNull()
+          await act(async () => quotedOnly.pending[0].ack())
+        } finally { quotedOnly.cleanup() }
+
+        const authored = mount({ text: 'Now /code-review it', attachments: [], references: [context] }, () => useAppStore.setState({ markdownStoreEntries: [review] }))
+        try {
+          await authored.send()
+          expect(authored.sends()[0].payload.markdownStoreFiles).toEqual(['/skills/review.md'])
+          // One chip: the authored token. The same command inside the quoted snapshot stays quoted text.
+          expect(commandChips(outgoingRow(authored.host))).toEqual(['/code-review'])
+          expect(outgoingRow(authored.host).querySelector('[aria-label="Skills context"]')).toBeNull()
+          await act(async () => authored.pending[0].ack())
+        } finally { authored.cleanup() }
+      })
+
+      it('loads the skill library when the chat opens with a draft that holds a /, and not otherwise', async () => {
+        let listed: string[] = []
+        const plain = mount({ text: 'No command here', attachments: [] }, () => { listed = serveLibrary(() => [review]) })
+        try {
+          expect(listed).toEqual([])
+          await plain.send()
+          expect(listed).toEqual([])
+          expect(plain.sends()[0].payload.markdownStoreFiles).toEqual([])
+          await act(async () => plain.pending[0].ack())
+        } finally { plain.cleanup() }
+
+        // A restored draft: the caret is not on the token, so the / list never opens to load the library.
+        const restored = mount({ text: 'Now run (/code-review) on src/auth', attachments: [] }, () => { listed = serveLibrary(() => [review]) })
+        try {
+          await act(async () => { await Promise.resolve() })
+          expect(listed).toEqual(['listMarkdownStoreEntries'])
+          expect(useAppStore.getState().markdownStoreEntries).toEqual([review])
+          expect(composerInput(restored.host).querySelector('[data-skill="/skills/review.md"]')).not.toBeNull()
+          await restored.send()
+          expect(restored.sends()[0].payload).toMatchObject({ text: 'Now run (/code-review) on src/auth', markdownStoreFiles: ['/skills/review.md'] })
+          expect(commandChips(outgoingRow(restored.host))).toEqual(['/code-review'])
+          expect(listed).toEqual(['listMarkdownStoreEntries'])
+          await act(async () => restored.pending[0].ack())
+        } finally { restored.cleanup() }
+      })
+
+      it('waits for a library that is still loading at Send, then sends the skill and draws it in the sending row', async () => {
+        const held: Array<() => void> = []
+        let listed: string[] = []
+        const f = mount({ text: 'Now run /code-review on src/auth', attachments: [] }, () => { listed = serveLibrary(() => [review], held) })
+        try {
+          expect(listed).toHaveLength(1)
+          await f.send()
+          // Send asked for the library itself instead of sending the command unresolved.
+          expect(listed).toHaveLength(2)
+          expect(f.sends()).toEqual([])
+          expect(outgoingRow(f.host).textContent).toContain('Now run /code-review on src/auth')
+          expect(commandChips(outgoingRow(f.host))).toEqual([])
+          await act(async () => { held[1](); await Promise.resolve() })
+          expect(f.sends()).toHaveLength(1)
+          expect(f.sends()[0].payload.markdownStoreFiles).toEqual(['/skills/review.md'])
+          expect(commandChips(outgoingRow(f.host))).toEqual(['/code-review'])
+          expect(outgoingRow(f.host).querySelector('[aria-label="Skills context"]')).toBeNull()
+          await act(async () => { held[0](); f.pending[0].ack() })
+        } finally { f.cleanup() }
+      })
+
+      it('turns a skill picked in the Skills window into a trailing token and keeps one the library does not list as a chip that is still sent', async () => {
+        const unlisted = skill('not-listed-yet', '/skills/unlisted.md', { title: 'Unlisted skill' })
+        const f = mount({ text: 'abc', attachments: [] }, () => useAppStore.setState({ markdownStoreEntries: [review] }))
+        try {
+          act(() => useAppStore.getState().attachMarkdownStoreEntry('chat-1', review))
+          expect(inputValue(composerInput(f.host))).toBe('abc /code-review ')
+          expect(composerInput(f.host).querySelector('[data-skill="/skills/review.md"]')).not.toBeNull()
+          expect(useAppStore.getState().markdownStoreAttachedBySessionId['chat-1']).toEqual([])
+          expect(f.host.querySelector('[aria-label="Remove code-review attachment"]')).toBeNull()
+          // Picking it again while its token is still written adds nothing.
+          act(() => useAppStore.getState().attachMarkdownStoreEntry('chat-1', review))
+          expect(inputValue(composerInput(f.host))).toBe('abc /code-review ')
+
+          act(() => useAppStore.getState().attachMarkdownStoreEntry('chat-1', unlisted))
+          expect(inputValue(composerInput(f.host))).toBe('abc /code-review ')
+          expect(useAppStore.getState().markdownStoreAttachedBySessionId['chat-1'].map((entry) => entry.filePath)).toEqual(['/skills/unlisted.md'])
+          expect(f.host.querySelector('[aria-label="Remove Unlisted skill attachment"]')).not.toBeNull()
+
+          await f.send()
+          expect(f.sends()[0].payload).toMatchObject({ text: 'abc /code-review', markdownStoreFiles: ['/skills/review.md', '/skills/unlisted.md'] })
+          await act(async () => f.pending[0].ack())
+          expect(useAppStore.getState().markdownStoreAttachedBySessionId['chat-1']).toEqual([])
+        } finally { f.cleanup() }
+      })
+
+      it('offers no provider command that shares a library skill\'s name', async () => {
+        const f = mount({ text: '', attachments: [] }, () => useAppStore.setState((state) => ({
+          markdownStoreEntries: [skill('code-review', '/skills/review.md', { favorite: true }), skill('quiet-skill', '/skills/quiet.md')],
+          acpBindingBySessionId: { 'chat-1': { ...state.acpBindingBySessionId['chat-1'], availableCommands: [
+            { name: 'code-review', description: 'Provider review command' }, { name: 'quiet-skill', description: 'Provider quiet command' },
+            { name: 'provider-only', description: 'Provider only command' }] } } })))
+        try {
+          await act(async () => { setInputValue(composerInput(f.host), '/'); await Promise.resolve() })
+          const options = Array.from(document.body.querySelectorAll('[aria-label="Slash commands"] [role="option"]'), (option) => option.textContent ?? '')
+          expect(options.filter((option) => option.includes('/provider-only'))).toHaveLength(1)
+          expect(options.join('\n')).toContain('Provider only command')
+          // The skill's own entry is offered once; the provider's same-named command never is, favourite skill or not.
+          expect(options.filter((option) => option.includes('/code-review'))).toHaveLength(1)
+          expect(options.join('\n')).not.toContain('Provider review command')
+          expect(options.join('\n')).not.toContain('Provider quiet command')
+        } finally { f.cleanup() }
+      })
+
+      it.each(['delivered', 'unsent'] as const)('drops an inline skill from an edited %s message when its token is removed and keeps it while the token stays', async (kind) => {
+        const previous = useAppStore.getState()
+        const branchFromMessage = vi.fn<typeof previous.branchFromMessage>(async () => null)
+        const editUnsentMessage = vi.fn<typeof previous.editUnsentMessage>(async () => ({ ok: false, error: 'Kept open for the next save.' }))
+        const file = { id: 'F1', name: 'notes.txt', type: 'file', mimeType: 'text/plain', size: 4, path: '/tmp/notes.txt' }
+        const sent = { role: 'user' as const, content: '/code-review the parser with /write-tests', createdAt: '2026-01-01T00:00:07.000Z', attachments: [file],
+          markdownStoreFiles: ['/skills/review.md', '/skills/tests.md', '/skills/chip-only.md'], ...(kind === 'unsent' ? { acpPromptNotSent: true, interrupted: true } : {}) }
+        const f = mount({ text: 'Independent draft', attachments: [] }, () => useAppStore.setState((state) => ({
+          markdownStoreEntries: [review, skill('write-tests', '/skills/tests.md'), skill('chip-only', '/skills/chip-only.md')], branchFromMessage, editUnsentMessage,
+          sessions: state.sessions.map((session) => ({ ...session, messageCount: 2, messagesDigest: '0123456789abcdef', userMessageIndices: [0] })),
+          messages: { 'chat-1': reconcileCppMessages('chat-1', undefined, kind === 'unsent' ? [sent] : [sent, history[1]], true, 0) },
+          acpBindingBySessionId: { 'chat-1': { ...state.acpBindingBySessionId['chat-1'], ...(kind === 'unsent'
+            ? { unsentMessageIndices: [0], editableUnsentMessageIndices: [0], recoverableUnsentMessageIndices: [0] } : {}) } } })))
+        try {
+          const savedSkills = () => kind === 'delivered' ? branchFromMessage.mock.calls.at(-1)?.[4]
+            : editUnsentMessage.mock.calls.at(-1)?.[4].filter((attachment) => attachment.type === 'markdown-store').map((attachment) => attachment.id)
+          const savedText = () => kind === 'delivered' ? branchFromMessage.mock.calls.at(-1)?.[2] : editUnsentMessage.mock.calls.at(-1)?.[3]
+          await act(async () => f.host.querySelector<HTMLButtonElement>(`button[aria-label="${kind === 'delivered' ? 'Edit message in new branch' : 'Edit unsent message'}"]`)!.click())
+          const editor = composerInput(f.host, 'Edit message')
+          expect(inputValue(editor)).toBe(sent.content)
+          // Skills written inline show as their tokens; only the one sent without a token has a chip to remove.
+          expect(Array.from(f.host.querySelectorAll('[aria-label$=" from edited message"]'), (button) => button.getAttribute('aria-label')))
+            .toEqual(['Remove chip-only.md from edited message', 'Remove notes.txt from edited message'])
+
+          act(() => setInputValue(editor, 'Now /code-review the lexer'))
+          await act(async () => editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })))
+          expect(savedText()).toBe('Now /code-review the lexer')
+          expect(savedSkills()).toEqual(['/skills/review.md', '/skills/chip-only.md'])
+
+          act(() => setInputValue(editor, 'Now review the lexer'))
+          await act(async () => editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })))
+          expect(savedText()).toBe('Now review the lexer')
+          expect(savedSkills()).toEqual(['/skills/chip-only.md'])
+          expect(kind === 'delivered' ? branchFromMessage : editUnsentMessage).toHaveBeenCalledTimes(2)
+        } finally { f.cleanup(); useAppStore.setState({ branchFromMessage: previous.branchFromMessage, editUnsentMessage: previous.editUnsentMessage }) }
+      })
     })
   })
 
@@ -12674,29 +12982,29 @@ describe('ChatView definite unsent local editing', () => {
       expect(row.textContent).toContain('drop.txt')
       expect(row.textContent).toContain('inspect.md')
       expect(host.querySelectorAll('article[aria-label="You"][data-delivery="unsent"]')).toHaveLength(1)
-      const composer = host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')
+      const composer = composerInput(host)
       expect(composer).not.toBeNull()
-      expect(composer!.value).toBe(independentDraft.text)
+      expect(inputValue(composer)).toBe(independentDraft.text)
       const edit = row.querySelector<HTMLButtonElement>('button[aria-label="Edit unsent message"]')
       expect(edit).not.toBeNull()
       expect(edit!.disabled).toBe(false)
       await act(async () => edit!.click())
-      const editor = host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Edit message"]')
+      const editor = composerInput(host, 'Edit message')
       expect(editor).toBe(composer)
-      expect(editor!.disabled).toBe(false)
-      expect(editor!.value).toBe(originalMessage.content)
-      expect(host.querySelectorAll('textarea')).toHaveLength(1)
+      expect(inputDisabled(editor)).toBe(false)
+      expect(inputValue(editor)).toBe(originalMessage.content)
+      expect(host.querySelectorAll('textarea, .uam-composer-input')).toHaveLength(1)
       for (const name of ['keep.txt', 'drop.txt', 'inspect.md']) {
         const remove = host.querySelector<HTMLButtonElement>(`button[aria-label="Remove ${name} from edited message"]`)
         expect(remove).not.toBeNull()
         expect(remove!.disabled).toBe(false)
       }
       act(() => {
-        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(editor, 'Edited definitely-unsent input')
+        setInputValue(editor, 'Edited definitely-unsent input')
         editor!.dispatchEvent(new Event('input', { bubbles: true }))
       })
       await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Remove drop.txt from edited message"]')!.click())
-      expect(editor!.value).toBe('Edited definitely-unsent input')
+      expect(inputValue(editor)).toBe('Edited definitely-unsent input')
       expect(host.querySelector('button[aria-label="Remove drop.txt from edited message"]')).toBeNull()
       expect(host.querySelector('button[aria-label="Remove keep.txt from edited message"]')).not.toBeNull()
       expect(host.querySelector('button[aria-label="Remove inspect.md from edited message"]')).not.toBeNull()
@@ -12775,20 +13083,20 @@ describe('ChatView committed unsent editing', () => {
       folders: [{ id: 'default', name: 'Project', parentId: null, directory: '/tmp/project', isExpanded: true, createdAt: new Date(0) }],
       acpBindingBySessionId: { 'chat-1': binding, 'chat-2': { ...binding, unsentMessageIndices: [], recoverableUnsentMessageIndices: [] } },
       cliBindingBySessionId: {}, uamAgentsBySessionId: { 'chat-1': [{ id: 'current-agent', description: 'Current agent', builtIn: false }] },
-      refreshUamAgents: vi.fn(async () => true), getVcsCommitStatus: vi.fn(async () => null),
+      refreshUamAgents: vi.fn(async () => true), getVcsCommitStatus: vi.fn(async () => null), refreshMarkdownStore: vi.fn(async () => true),
       branchFromMessage: branch, retryFailedMessage: retry, sendAcpPrompt: send,
     }, true)
     const host = document.createElement('div'); document.body.append(host); const root = createRoot(host)
     let mounted = true
     const editor = () => {
-      const textarea = host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Edit message"]')
+      const textarea = composerInput(host, 'Edit message')
       expect(textarea).not.toBeNull()
       return textarea!
     }
     const changeText = (text = 'Edited local input') => act(() => {
       const textarea = editor()
-      expect(textarea.disabled).toBe(false)
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(textarea, text)
+      expect(inputDisabled(textarea)).toBe(false)
+      setInputValue(textarea, text)
       textarea.dispatchEvent(new Event('input', { bubbles: true }))
     })
     const open = async () => {
@@ -12800,7 +13108,7 @@ describe('ChatView committed unsent editing', () => {
       const remove = host.querySelector<HTMLButtonElement>('button[aria-label="Remove drop.txt from edited message"]')
       expect(remove).not.toBeNull(); expect(remove!.disabled).toBe(false)
       await act(async () => remove!.click())
-      expect(editor().value).toBe('Edited local input')
+      expect(inputValue(editor())).toBe('Edited local input')
       expect(host.querySelector('[aria-label="Remove keep.txt from edited message"]')).not.toBeNull()
       expect(host.querySelector('[aria-label="Remove original.md from edited message"]')).not.toBeNull()
     }
@@ -12830,7 +13138,7 @@ describe('ChatView committed unsent editing', () => {
       expect(edit.getAttribute('aria-disabled')).toBe('true')
       expect(edit.getAttribute('aria-describedby')).toBeTruthy()
       act(() => edit.click())
-      expect(f.host.querySelector('textarea[aria-label="Edit message"]')).toBeNull()
+      expect(composerInput(f.host, 'Edit message')).toBeNull()
       expect(useAppStore.getState().messages['chat-1'][0]).toBe(f.row)
       expect(readChatComposerDraft('chat-1')).toEqual(f.draft)
       expect(f.requests).toEqual([])
@@ -12855,7 +13163,7 @@ describe('ChatView committed unsent editing', () => {
       expect(f.host.querySelector<HTMLButtonElement>('button[aria-label="Save edit"]')!.disabled).toBe(true)
       await f.enter()
       expect(f.requests).toEqual([])
-      expect(f.editor().value).toBe('Edited local input')
+      expect(inputValue(f.editor())).toBe('Edited local input')
       expect(f.host.querySelector('[aria-label="Remove keep.txt from edited message"]')).not.toBeNull()
       expect(f.host.querySelector('[aria-label="Remove original.md from edited message"]')).not.toBeNull()
       expect(f.host.querySelector('[aria-label="Remove drop.txt from edited message"]')).toBeNull()
@@ -12865,7 +13173,7 @@ describe('ChatView committed unsent editing', () => {
       if (transition === 'refreshed' || transition === 'completed') {
         expect(action).toBeTruthy()
         await act(async () => action!.run())
-        expect(f.editor().value).toBe('Edited local input')
+        expect(inputValue(f.editor())).toBe('Edited local input')
         f.noExecution()
         await f.enter()
         if (transition === 'completed') {
@@ -12902,7 +13210,7 @@ describe('ChatView committed unsent editing', () => {
       expect(f.host.querySelector<HTMLButtonElement>('button[aria-label="Save edit"]')!.disabled).toBe(true)
       await f.enter()
       expect(useAppStore.getState().branchFromMessage).not.toHaveBeenCalled()
-      expect(f.editor().value).toBe('Edited local input')
+      expect(inputValue(f.editor())).toBe('Edited local input')
       expect(f.host.querySelector('[aria-label="Remove keep.txt from edited message"]')).not.toBeNull()
       expect(f.host.querySelector('[aria-label="Remove original.md from edited message"]')).not.toBeNull()
       expect(readChatComposerDraft('chat-1')).toEqual(f.draft)
@@ -12928,7 +13236,7 @@ describe('ChatView committed unsent editing', () => {
       expect(useAppStore.getState().branchFromMessage).not.toHaveBeenCalled()
       expect(recover()).toBeTruthy()
       await act(async () => recover()!.run())
-      expect(f.editor().value).toBe('Edited local input')
+      expect(inputValue(f.editor())).toBe('Edited local input')
       expect(readChatComposerDraft('chat-1')).toEqual(f.draft)
       await f.enter()
       expect(useAppStore.getState().branchFromMessage).toHaveBeenCalledWith('chat-1', 7, 'Edited local input', ['keep'], ['/skills/original.md'],
@@ -12950,8 +13258,8 @@ describe('ChatView committed unsent editing', () => {
       expect(f.requests[1].payload).toEqual({ chatId: 'chat-1', operation: 'editUnsent', messageIndex: 7,
         expectedMessagesDigest: '0123456789abcdef', text: 'Edited local input', retainedAttachmentIds: ['keep'], retainedMarkdownStoreFiles: ['/skills/original.md'] })
       expect(useAppStore.getState().messages['chat-1'][0]).toBe(f.row)
-      expect(f.editor().value).toBe('Edited local input')
-      expect(f.editor().disabled).toBe(true)
+      expect(inputValue(f.editor())).toBe('Edited local input')
+      expect(inputDisabled(f.editor())).toBe(true)
       const warningCount = appFailures.filter(item => item.tone === 'warning').length
       if (order === 'commit-push-first') act(() => useAppStore.setState(state => ({
         messages: { ...state.messages, 'chat-1': reconcileCppMessages('chat-1', state.messages['chat-1'], f.committed.messages, true, 7) },
@@ -12964,8 +13272,8 @@ describe('ChatView committed unsent editing', () => {
       expect(saved).toMatchObject({ id: f.row.id, nativeMessageIndex: 7, content: 'Edited local input', acpPromptNotSent: true, createdAt: f.row.createdAt })
       expect(saved.attachments?.map(attachment => attachment.id)).toEqual(['/skills/original.md', 'keep'])
       expect(f.row.attachments?.map(attachment => attachment.id)).toEqual(['/skills/original.md', 'keep', 'drop'])
-      expect(f.host.querySelector('textarea[aria-label="Edit message"]')).toBeNull()
-      expect(f.host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!.value).toBe(f.draft.text)
+      expect(composerInput(f.host, 'Edit message')).toBeNull()
+      expect(inputValue(composerInput(f.host))).toBe(f.draft.text)
       expect(f.host.querySelector('[data-unsent-message-index="7"]')?.textContent).toContain('Edited local input')
       expect(f.host.querySelector('[data-unsent-message-index="7"]')?.textContent).not.toContain('drop.txt')
       expect(useAppStore.getState().sessions).toHaveLength(2)
@@ -12985,8 +13293,8 @@ describe('ChatView committed unsent editing', () => {
       })
       expect(f.requests.filter(request => request.action === 'manageQueuedAcpPrompt')).toHaveLength(1)
       await f.reply({ ok: false, error: 'The edited input could not be saved.' })
-      expect(f.editor().disabled).toBe(false)
-      expect(f.editor().value).toBe('Edited local input')
+      expect(inputDisabled(f.editor())).toBe(false)
+      expect(inputValue(f.editor())).toBe('Edited local input')
       expect(f.host.querySelector('[aria-label="Remove drop.txt from edited message"]')).toBeNull()
       expect(f.host.querySelector('[aria-label="Remove keep.txt from edited message"]')).not.toBeNull()
       expect(f.host.querySelector('[aria-label="Remove original.md from edited message"]')).not.toBeNull()
@@ -12996,7 +13304,7 @@ describe('ChatView committed unsent editing', () => {
       await f.enter()
       expect(f.requests.filter(request => request.action === 'manageQueuedAcpPrompt')).toHaveLength(2)
       await f.reply(f.committed)
-      expect(f.host.querySelector('textarea[aria-label="Edit message"]')).toBeNull()
+      expect(composerInput(f.host, 'Edit message')).toBeNull()
       f.noExecution()
     } finally { f.cleanup() }
   })
@@ -13008,7 +13316,7 @@ describe('ChatView committed unsent editing', () => {
       act(() => useAppStore.setState({ messages: { ...useAppStore.getState().messages, 'chat-1': [replacement] } }))
       await f.enter()
       expect(f.requests).toHaveLength(0)
-      expect(f.editor().value).toBe('Edited local input')
+      expect(inputValue(f.editor())).toBe('Edited local input')
       expect((f.host.textContent ?? '') + reportedText()).toContain('Message changed. Editing paused.')
       expect(useAppStore.getState().messages['chat-1'][0]).toBe(replacement)
       expect(readChatComposerDraft('chat-1')).toEqual(f.draft)
@@ -13025,8 +13333,8 @@ describe('ChatView committed unsent editing', () => {
       await f.reply(f.committed)
       expect(useAppStore.getState().messages['chat-1'][0]).toBe(pushed)
       expect(useAppStore.getState().sessions[0].messagesDigest).toBe('aaaaaaaaaaaaaaaa')
-      expect(f.editor().value).toBe('Edited local input')
-      expect(f.editor().disabled).toBe(false)
+      expect(inputValue(f.editor())).toBe('Edited local input')
+      expect(inputDisabled(f.editor())).toBe(false)
       expect((f.host.textContent ?? '') + reportedText()).toContain('unsent message changed')
       expect(readChatComposerDraft('chat-1')).toEqual(f.draft)
       f.noExecution()
@@ -13040,12 +13348,12 @@ describe('ChatView committed unsent editing', () => {
       else {
         act(() => useAppStore.setState({ activeSessionId: 'chat-2' }))
         await act(async () => f.root.render(<ChatView key={f.second.id} session={f.second} />))
-        expect(f.host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!.value).toBe('Second pane draft')
+        expect(inputValue(composerInput(f.host))).toBe('Second pane draft')
       }
       await f.reply(f.committed)
       if (departure === 'pane-change') {
-        expect(f.host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!.value).toBe('Second pane draft')
-        expect(f.host.querySelector('textarea[aria-label="Edit message"]')).toBeNull()
+        expect(inputValue(composerInput(f.host))).toBe('Second pane draft')
+        expect(composerInput(f.host, 'Edit message')).toBeNull()
         expect(f.host.querySelector('[role="alert"]')).toBeNull()
       }
       expect(readChatComposerDraft('chat-1')).toEqual(f.draft)
@@ -13087,17 +13395,17 @@ describe('ChatView committed unsent editing', () => {
       frames = controlledUnsentFocusFrames()
       await f.enter()
       expect(f.editor()).toBe(textarea)
-      expect(textarea.disabled).toBe(true)
+      expect(inputDisabled(textarea)).toBe(true)
       // jsdom ignores blur() on this disabled input. Focus a real control to model
       // browser focus exit; this tests restoration, not actual browser behaviour.
       expect(document.activeElement).toBe(textarea)
       act(() => sink.focus())
       expect(document.activeElement).toBe(sink)
       await f.reply(outcome === 'committed' ? f.committed : { ok: false, error: 'The edited input could not be saved.' })
-      const target = outcome === 'rejected' ? f.editor() : f.host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!
+      const target = outcome === 'rejected' ? f.editor() : composerInput(f.host)!
       expect(target).toBe(textarea)
-      expect(target.disabled).toBe(false)
-      expect(target.value).toBe(outcome === 'rejected' ? 'Edited local input' : f.draft.text)
+      expect(inputDisabled(target)).toBe(false)
+      expect(inputValue(target)).toBe(outcome === 'rejected' ? 'Edited local input' : f.draft.text)
       await frames.flush()
       expect(document.activeElement).toBe(target)
       expect(readChatComposerDraft('chat-1')).toEqual(f.draft)
@@ -13120,37 +13428,37 @@ describe('ChatView committed unsent editing', () => {
       frames = controlledUnsentFocusFrames()
       // Positive control proves that this fixture reaches an owned restoration.
       await f.enter()
-      expect(textarea.disabled).toBe(true)
+      expect(inputDisabled(textarea)).toBe(true)
       expect(document.activeElement).toBe(textarea)
       act(() => sink.focus()) // Real focus-exit model; jsdom alone is not browser verification.
       expect(document.activeElement).toBe(sink)
       await f.reply({ ok: false, error: 'First save was refused.' })
       expect(f.editor()).toBe(textarea)
-      expect(textarea.disabled).toBe(false)
+      expect(inputDisabled(textarea)).toBe(false)
       await frames.flush()
       expect(document.activeElement).toBe(textarea)
 
       await f.enter()
-      expect(textarea.disabled).toBe(true)
+      expect(inputDisabled(textarea)).toBe(true)
       expect(document.activeElement).toBe(textarea)
       act(() => sink.focus())
       expect(document.activeElement).toBe(sink)
       await f.reply({ ok: false, error: 'Second save was refused.' })
       expect(f.requests.filter(request => request.action === 'manageQueuedAcpPrompt')).toHaveLength(2)
-      expect(textarea.disabled).toBe(false)
+      expect(inputDisabled(textarea)).toBe(false)
       expect(frames.pending()).toBeGreaterThan(0)
       // Invalidate ownership after the response schedules focus but before its callback runs.
       if (departure === 'generation-change') {
         await act(async () => textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
-        expect(f.host.querySelector('textarea[aria-label="Edit message"]')).toBeNull()
+        expect(composerInput(f.host, 'Edit message')).toBeNull()
       } else if (departure === 'pane-change') {
         act(() => useAppStore.setState({ activeSessionId: 'chat-2' }))
         await act(async () => f.root.render(<ChatView key={f.second.id} session={f.second} />))
-        expect(f.host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!.value).toBe('Second pane draft')
+        expect(inputValue(composerInput(f.host))).toBe('Second pane draft')
       } else f.unmount()
       act(() => sink.focus())
       expect(document.activeElement).toBe(sink)
-      const textareaFocus = vi.spyOn(HTMLTextAreaElement.prototype, 'focus')
+      const textareaFocus = vi.spyOn(HTMLElement.prototype, 'focus')
       restoreTextareaFocus = () => textareaFocus.mockRestore()
       await frames.flush()
       expect(document.activeElement).toBe(sink)
@@ -13273,29 +13581,29 @@ describe('ChatView delivered edit skill selection', () => {
       expect(host.querySelector('[data-unsent-receipt-id]')).toBeNull()
       expect(host.querySelector('[aria-label="Edit unsent message"]')).toBeNull()
       expect(host.querySelectorAll('article[aria-label="You"]')).toHaveLength(1)
-      const composer = host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')
+      const composer = composerInput(host)
       expect(composer).not.toBeNull()
-      expect(composer!.value).toBe(independentDraft.text)
+      expect(inputValue(composer)).toBe(independentDraft.text)
       const delivered = host.querySelector('article[aria-label="You"]')!
       const edit = delivered.querySelector<HTMLButtonElement>('button[aria-label="Edit message in new branch"]')
       expect(edit).not.toBeNull(); expect(edit!.disabled).toBe(false)
       await act(async () => edit!.click())
-      const editor = host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Edit message"]')
+      const editor = composerInput(host, 'Edit message')
       expect(editor).toBe(composer)
-      expect(editor!.disabled).toBe(false)
-      expect(editor!.value).toBe(source.content)
+      expect(inputDisabled(editor)).toBe(false)
+      expect(inputValue(editor)).toBe(source.content)
       expect(host.querySelector('[role="group"][aria-label="Editing message"] [title="Saving creates a new branch"]')).not.toBeNull()
       for (const name of ['first.txt', 'second.txt', 'review.md']) {
         const remove = host.querySelector<HTMLButtonElement>(`button[aria-label="Remove ${name} from edited message"]`)
         expect(remove).not.toBeNull(); expect(remove!.disabled).toBe(false)
       }
       act(() => {
-        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(editor, 'Revised delivered request')
+        setInputValue(editor, 'Revised delivered request')
         editor!.dispatchEvent(new Event('input', { bubbles: true }))
       })
       if (removedNativeName) await act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="Remove ${removedNativeName} from edited message"]`)!.click())
       if (removedSkill) await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Remove review.md from edited message"]')!.click())
-      expect(editor!.value).toBe('Revised delivered request')
+      expect(inputValue(editor)).toBe('Revised delivered request')
       for (const name of ['first.txt', 'second.txt']) expect(Boolean(host.querySelector(`[aria-label="Remove ${name} from edited message"]`))).toBe(name !== removedNativeName)
       expect(Boolean(host.querySelector('[aria-label="Remove review.md from edited message"]'))).toBe(!removedSkill)
       const save = host.querySelector<HTMLButtonElement>('button[aria-label="Save edit"]')
@@ -13322,9 +13630,9 @@ describe('ChatView delivered edit skill selection', () => {
       expect(useAppStore.getState().sessions).toHaveLength(1)
       expect(useAppStore.getState().activeSessionId).toBe('chat-1')
       expect(readChatComposerDraft('chat-1')).toEqual(independentDraft)
-      expect(host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Edit message"]')).toBe(editor)
-      expect(editor!.value).toBe('Revised delivered request')
-      expect(editor!.disabled).toBe(false)
+      expect(composerInput(host, 'Edit message')).toBe(editor)
+      expect(inputValue(editor)).toBe('Revised delivered request')
+      expect(inputDisabled(editor)).toBe(false)
       expect(reportedText()).toContain('Could not create the message branch.')
       for (const name of ['first.txt', 'second.txt']) expect(Boolean(host.querySelector(`[aria-label="Remove ${name} from edited message"]`))).toBe(name !== removedNativeName)
       expect(Boolean(host.querySelector('[aria-label="Remove review.md from edited message"]'))).toBe(!removedSkill)
@@ -13359,8 +13667,8 @@ describe('managed initial composer acknowledgement R83', () => {
     let mounted = true
     const host = document.createElement('div'); document.body.append(host); let root = createRoot(host)
     const enter = (text: string) => act(() => {
-      const input = host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, text)
+      const input = composerInput(host)!
+      setInputValue(input, text)
       input.dispatchEvent(new Event('input', { bubbles: true }))
     })
     try {
@@ -13398,7 +13706,7 @@ describe('managed initial composer acknowledgement R83', () => {
       await act(async () => { acknowledge(); await Promise.resolve() })
       if (mounted) {
         const expected = (scenario === 'newer-draft' || scenario === 'remount-with-newer-draft') ? 'My newer draft' : scenario === 'parent-rejected' ? prompt : ''
-        expect(host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!.value).toBe(expected)
+        expect(inputValue(composerInput(host))).toBe(expected)
         expect(host.textContent).toContain(scenario === 'parent-rejected' ? 'Parent publication failed.' : 'Child creation failed after saving the request.')
         act(() => window.dispatchEvent(new Event('pagehide')))
       }
@@ -13472,10 +13780,10 @@ describe('ChatView conditional manual compaction offer', () => {
     }
     try {
       await act(async () => root.render(<ChatView key={chat.id} session={useAppStore.getState().sessions[0]} />))
-      const textarea = host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')
+      const textarea = composerInput(host)
       expect(textarea).not.toBeNull()
-      expect(textarea!.disabled).toBe(false)
-      expect(textarea!.value).toBe(draft)
+      expect(inputDisabled(textarea)).toBe(false)
+      expect(inputValue(textarea)).toBe(draft)
       const binding = useAppStore.getState().acpBindingBySessionId[chat.id]
       expect(binding).toMatchObject({ providerId: 'opencode-cli', running: true, processing: false, lifecycleState: 'ready', pendingPermission: null, pendingUserInput: null })
       expect(binding.queuedPrompts).toEqual([])
@@ -13499,7 +13807,7 @@ describe('ChatView conditional manual compaction offer', () => {
       expect(options.find(option => option.textContent?.includes('/compact'))).toBeUndefined()
       expect(f.requests.filter(request => request.action === 'compactAcpSession')).toEqual([])
       expect(f.sendAcpPrompt).not.toHaveBeenCalled()
-      expect(f.textarea.value).toBe('/')
+      expect(inputValue(f.textarea)).toBe('/')
       expect(readChatComposerDraft(f.chat.id).attachments).toEqual(f.persistedDraft.attachments)
       expect(useAppStore.getState().markdownStoreAttachedBySessionId[f.chat.id]).toEqual([f.skill])
     } finally { f.cleanup() }
@@ -13519,7 +13827,7 @@ describe('ChatView conditional manual compaction offer', () => {
       expect(f.requests.filter(request => request.action === 'compactAcpSession')).toEqual([])
       expect(f.sendAcpPrompt).not.toHaveBeenCalled()
       expect(f.requests.filter(request => request.action === 'sendAcpPrompt')).toEqual([])
-      expect(f.textarea.value).toBe('/compact')
+      expect(inputValue(f.textarea)).toBe('/compact')
       act(() => window.dispatchEvent(new Event('pagehide')))
       expect(readChatComposerDraft(f.chat.id)).toEqual(f.persistedDraft)
       expect(useAppStore.getState().markdownStoreAttachedBySessionId[f.chat.id]).toEqual([f.skill])
@@ -13563,7 +13871,7 @@ describe('ChatView conditional manual compaction offer', () => {
       ])
       expect(f.sendAcpPrompt).not.toHaveBeenCalled()
       expect(f.requests.filter(request => request.action === 'sendAcpPrompt')).toEqual([])
-      expect(f.textarea.value).toBe('')
+      expect(inputValue(f.textarea)).toBe('')
       act(() => window.dispatchEvent(new Event('pagehide')))
       expect(readChatComposerDraft(f.chat.id).attachments).toEqual([f.file])
       expect(useAppStore.getState().markdownStoreAttachedBySessionId[f.chat.id]).toEqual([f.skill])
@@ -13582,7 +13890,7 @@ describe('ChatView conditional manual compaction offer', () => {
       ])
       expect(f.sendAcpPrompt).not.toHaveBeenCalled()
       expect(f.requests.filter(request => request.action === 'sendAcpPrompt')).toEqual([])
-      expect(f.textarea.value).toBe('')
+      expect(inputValue(f.textarea)).toBe('')
       expect(appNotices.filter(message => message === 'This provider compacts without instructions, so yours were not used.')).toHaveLength(used ? 0 : 1)
     } finally { f.cleanup() }
   })
@@ -13600,7 +13908,7 @@ describe('ChatView conditional manual compaction offer', () => {
       await act(async () => f.host.querySelector<HTMLButtonElement>('button[aria-label="Compact context"]')!.click())
       expect(f.requests.filter(request => request.action === 'compactAcpSession')).toHaveLength(1)
       expect(f.sendAcpPrompt).not.toHaveBeenCalled()
-      expect(f.textarea.value).toBe('/compact keep the API notes')
+      expect(inputValue(f.textarea)).toBe('/compact keep the API notes')
       expect(reportedText()).toContain('Compaction failed. This provider can compact only chats that run on this computer.')
       expect(appNotices.some(message => message.includes('yours were not used'))).toBe(false)
     } finally { f.cleanup() }
@@ -13613,7 +13921,7 @@ describe('ChatView conditional manual compaction offer', () => {
       expect(f.requests.filter(request => request.action === 'compactAcpSession')).toEqual([])
       expect(f.sendAcpPrompt).not.toHaveBeenCalled()
       expect(f.requests.filter(request => request.action === 'sendAcpPrompt')).toEqual([])
-      expect(f.textarea.value).toBe('/compact keep the API notes')
+      expect(inputValue(f.textarea)).toBe('/compact keep the API notes')
       expect(reportedText()).toContain('Manual compaction is unavailable for this chat.')
     } finally { f.cleanup() }
   })
@@ -13643,7 +13951,7 @@ describe('ChatView conditional manual compaction offer', () => {
         })
         expect(f.requests.filter(request => request.action === 'compactAcpSession')).toEqual([])
         expect(f.sendAcpPrompt).not.toHaveBeenCalled()
-        expect(f.textarea.value).toBe('/compact')
+        expect(inputValue(f.textarea)).toBe('/compact')
         act(() => window.dispatchEvent(new Event('pagehide')))
         expect(readChatComposerDraft(f.chat.id)).toEqual(f.persistedDraft)
         expect(useAppStore.getState().markdownStoreAttachedBySessionId[f.chat.id]).toEqual([f.skill])
@@ -13675,7 +13983,7 @@ describe('ChatView conditional manual compaction offer', () => {
       await act(async () => f.host.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })))
       expect(f.requests.filter(request => request.action === 'compactAcpSession')).toEqual([])
       expect(f.sendAcpPrompt).not.toHaveBeenCalled()
-      expect(f.textarea.value).toBe('/compact')
+      expect(inputValue(f.textarea)).toBe('/compact')
       act(() => window.dispatchEvent(new Event('pagehide')))
       expect(readChatComposerDraft(f.chat.id)).toEqual(f.persistedDraft)
       expect(useAppStore.getState().markdownStoreAttachedBySessionId[f.chat.id]).toEqual([f.skill])
@@ -13699,8 +14007,8 @@ describe('ChatView conditional manual compaction offer', () => {
         : { ...supported, acpSession: { ...supported.acpSession, sessionId: 'replacement-native', threadId: 'replacement-native' } }
       await act(async () => { publishCompactionChat(changed); f.render() })
       await act(async () => acknowledge())
-      expect(f.textarea.value).toBe('/compact')
-      expect(f.textarea.disabled).toBe(false)
+      expect(inputValue(f.textarea)).toBe('/compact')
+      expect(inputDisabled(f.textarea)).toBe(false)
       expect(f.host.querySelector<HTMLButtonElement>('button[aria-label="Compact context"]')!.disabled).toBe(false)
       expect(f.sendAcpPrompt).not.toHaveBeenCalled()
       act(() => window.dispatchEvent(new Event('pagehide')))

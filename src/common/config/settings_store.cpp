@@ -5,6 +5,7 @@
 #include "common/config/settings_store.h"
 
 #include "common/config/editor_file_associations.h"
+#include "common/config/svn_git_mirror_workspaces.h"
 #include "common/config/svn_repository_layout.h"
 #include "common/config/execution_host_config.h"
 #include "common/config/approval_modes.h"
@@ -73,6 +74,7 @@ constexpr std::string_view kActiveProviderIdKey = "active_provider_id";
 	constexpr std::string_view kSvnEnabledKey = "svn_enabled";
 	constexpr std::string_view kSvnUpdateBeforeChatKey = "svn_update_before_chat";
 	constexpr std::string_view kSvnRepositoryLayoutsKey = "svn_repository_layouts";
+	constexpr std::string_view kSvnGitMirrorWorkspacesKey = "svn_git_mirror_workspaces";
 	constexpr std::string_view kConfirmDeleteChatKey = "confirm_delete_chat";
 	constexpr std::string_view kConfirmDeleteFolderKey = "confirm_delete_folder";
 	constexpr std::string_view kRememberLastChatKey = "remember_last_chat";
@@ -628,9 +630,13 @@ constexpr std::string_view kActiveProviderIdKey = "active_provider_id";
 		for (const ComputerUseApplicationRule& rule : settings.computer_use_allowed_applications)
 		{
 			const std::string kind = uam::strings::ToLowerAscii(uam::strings::Trim(rule.identity_kind));
-			const std::string identity = uam::strings::Trim(rule.identity);
-			if ((kind == "bundleid" || kind == "executablepath") && !identity.empty())
-				allowed.push_back({kind, identity});
+			std::string identity = uam::strings::Trim(rule.identity);
+			// Rules saved with a leading "pid:<number>|" named one run of the application; keep only the application.
+			if (const std::size_t separator = identity.find('|'); identity.starts_with("pid:") && separator != std::string::npos && separator > 4 && identity.find_first_not_of("0123456789", 4) == separator)
+				identity.erase(0, separator + 1);
+			const ComputerUseApplicationRule normalized{kind, identity};
+			if ((kind == "bundleid" || kind == "executablepath") && !identity.empty() && std::ranges::find(allowed, normalized) == allowed.end())
+				allowed.push_back(normalized);
 		}
 		settings.computer_use_allowed_applications = std::move(allowed);
 		uam::editor_file_associations::AppendMissingDefaultEditorGroups(settings);
@@ -715,6 +721,7 @@ bool SettingsStore::SaveInternal(const std::filesystem::path& settings_file, con
 		WriteBoolSetting(lines, kSvnEnabledKey, normalized.svn_enabled);
 		WriteBoolSetting(lines, kSvnUpdateBeforeChatKey, normalized.svn_update_before_chat);
 		if (!normalized.svn_repository_layouts.empty()) WriteEncodedSetting(lines, kSvnRepositoryLayoutsKey, uam::svn_layout::ToJson(normalized.svn_repository_layouts).dump());
+		if (!normalized.svn_git_mirror_workspaces.empty()) WriteEncodedSetting(lines, kSvnGitMirrorWorkspacesKey, uam::svn_git_mirror::ToJson(normalized.svn_git_mirror_workspaces).dump());
 		WriteBoolSetting(lines, kConfirmDeleteChatKey, normalized.confirm_delete_chat);
 		WriteBoolSetting(lines, kConfirmDeleteFolderKey, normalized.confirm_delete_folder);
 		WriteBoolSetting(lines, kRememberLastChatKey, normalized.remember_last_chat);
@@ -1060,6 +1067,11 @@ SettingsLoadResult SettingsStore::LoadInternal(const std::filesystem::path& sett
 			// A damaged entry list keeps the standard layout for every repository rather than failing the load.
 			(void)uam::svn_layout::Parse(nlohmann::json::parse(decoded_value, nullptr, false), settings.svn_repository_layouts);
 		}
+		else if (key == kSvnGitMirrorWorkspacesKey)
+		{
+			// A damaged list leaves every workspace on the managed snapshot rather than failing the load.
+			(void)uam::svn_git_mirror::ParseWorkspaces(nlohmann::json::parse(decoded_value, nullptr, false), settings.svn_git_mirror_workspaces);
+		}
 		else if (key == kConfirmDeleteChatKey)
 		{
 			settings.confirm_delete_chat = uam::parse::BoolOr(value, settings.confirm_delete_chat);
@@ -1190,6 +1202,7 @@ SettingsLoadResult SettingsStore::LoadInternal(const std::filesystem::path& sett
 			else
 			{
 				settings.permission_command_rules = uam::permission_command_rules::ParseLenient(parsed);
+				uam::command_rules::UpdateDefaultPatterns(settings.permission_command_rules);
 				if (settings.permission_command_rules.size() != parsed.size())
 					append_warning("Some saved permission rules were invalid, duplicated or over the 200-rule limit and were ignored.");
 			}

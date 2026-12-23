@@ -778,6 +778,7 @@ UAM_TEST(StatePushPublishesEverySummaryInputChange)
 	TempDir temp("uam-summary-digest-coverage");
 	uam::AppState app;
 	BuildLargeCatalogFixture(app, temp.root, 40);
+	for (ChatSession& entry : app.chats) entry.memory_level = uam::memory_levels::kStrict;
 	// These two chats follow the global memory default, which a mutation below changes.
 	app.chats[1].memory_level = uam::memory_levels::kDefault;
 	app.chats[2].memory_level = uam::memory_levels::kDefault;

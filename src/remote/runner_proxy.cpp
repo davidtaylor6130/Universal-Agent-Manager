@@ -110,9 +110,16 @@ namespace uam::remote
 		class WindowsPipeInput
 		{
 		  public:
+			/// Appends what is waiting, one read per call. A full buffer that holds a complete line leaves the rest in the
+			/// pipe until the caller has used that line; without one, no later read could complete it.
 			void Drain(std::string& output)
 			{
 				if (m_closed || m_failed) return;
+				if (output.size() >= kMaxProxyInputBytes)
+				{
+					m_failed = output.find('\n') == std::string::npos;
+					return;
+				}
 				HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
 				DWORD available = 0;
 				if (!PeekNamedPipe(input, nullptr, 0, nullptr, &available, nullptr))
@@ -123,13 +130,9 @@ namespace uam::remote
 					return;
 				}
 				if (available == 0) return;
-				if (output.size() + available > 1024 * 1024)
-				{
-					m_failed = true;
-					return;
-				}
 				std::array<char, 16 * 1024> buffer{};
-				const DWORD requested = std::min<DWORD>(available, static_cast<DWORD>(buffer.size()));
+				const DWORD requested = std::min<DWORD>(available, static_cast<DWORD>(std::min<std::size_t>(
+				    buffer.size(), kMaxProxyInputBytes - output.size())));
 				DWORD read = 0;
 				if (!ReadFile(input, buffer.data(), requested, &read, nullptr))
 				{
@@ -484,8 +487,8 @@ namespace uam::remote
 	    std::string_view delivery_token, std::string_view delivery_id,
 	    std::string_view payload)
 	{
-		if (!IsControlField(delivery_token, 256) || !IsControlField(delivery_id, 96) ||
-		    payload.empty() || payload.size() > 2 * 1024 * 1024)
+		if (!IsControlField(delivery_token, kMaxRemoteDeliveryTokenBytes) || !IsControlField(delivery_id, kMaxRemoteDeliveryIdBytes) ||
+		    payload.empty() || payload.size() > kMaxRemoteInputDeliveryBytes)
 			return {};
 		return std::string(kRemoteInputDeliveryPrefix) + std::string(delivery_token) + " " +
 		       std::string(delivery_id) + " " + uam::base64::Encode(payload) + "\n";
@@ -700,7 +703,8 @@ namespace uam::remote
 				const std::string name = tool_call && message.contains("params") && message["params"].is_object() && message["params"].contains("name") && message["params"]["name"].is_string()
 				    ? message["params"]["name"].get<std::string>() : std::string{};
 				// Same list as the desktop tool server's card methods: these wait for the user.
-				const bool card = name == "user_question" || name == "goal_create" || name == "chat_create" || name == "computer_use_request";
+				const bool card = name == "user_question" || name == "goal_create" || name == "chat_create" || name == "computer_use_request" ||
+				    name == "secret_request" || name == "chat_message" || name == "handoff";
 				m_pending[message["id"].dump()] = {message["id"], {}, tool_call, card, false};
 			}
 			// The tool server sends no reply for a call its provider cancelled, so stop waiting for one.
@@ -1025,7 +1029,39 @@ $e
 		// The newest cursor the app is known to hold: its saved cursor on attach, then each acknowledged batch.
 		// Only durable delivery (a delivery token) keeps it; otherwise the proxy acknowledges output itself.
 		std::optional<ProcessPollResult> delivered_cursor;
-		if (!client.Connect(&error))
+		#if defined(_WIN32)
+		WindowsPipeInput windows_input;
+		#else
+		const int previous_flags = fcntl(STDIN_FILENO, F_GETFL, 0);
+		if (previous_flags < 0 || fcntl(STDIN_FILENO, F_SETFL, previous_flags | O_NONBLOCK) < 0)
+		{
+			std::cerr << "Remote process proxy could not configure stdin.\n";
+			return 70;
+		}
+		std::array<char, 16 * 1024> input{};
+		#endif
+		std::string pending_input;
+		const auto read_proxy_input = [&]() -> int
+		{
+		#if defined(_WIN32)
+			windows_input.Drain(pending_input);
+			if (windows_input.Failed()) return -1;
+			return windows_input.Closed() ? 0 : 1;
+		#else
+			const ssize_t count = read(STDIN_FILENO, input.data(), input.size());
+			if (count > 0) pending_input.append(input.data(), static_cast<std::size_t>(count));
+			if (count < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return -1;
+			return count == 0 ? 0 : 1;
+		#endif
+		};
+		// The app gives up on this proxy when its input stops moving, and a large prompt does not fit in the pipe. So input
+		// is taken while the host is slow to answer; it is used, and any read failure reported, by the loop below.
+		const std::function<bool()> take_input = [&]
+		{
+			(void)read_proxy_input();
+			return false;
+		};
+		if (!client.Connect(&error, {}, take_input))
 		{
 			std::cerr << (error.empty() ? "Remote process could not start." : error) << '\n';
 			facts.bridge_failed = true;
@@ -1053,7 +1089,7 @@ $e
 			const bool resume_persisted_output = !spec->delivery_token.empty() ||
 			    persisted.stdout_cursor != 0 || persisted.stderr_cursor != 0;
 			ProcessPollResult existing;
-			if (!client.PollProcess(session_id, existing, &error, {}, nullptr,
+			if (!client.PollProcess(session_id, existing, &error, take_input, nullptr,
 			                        resume_persisted_output ? &persisted : nullptr))
 			{
 				std::cerr << (error.empty() ? "The remote process is no longer available." : error) << '\n';
@@ -1078,22 +1114,10 @@ $e
 			return 70;
 		}
 
-		#if defined(_WIN32)
-		WindowsPipeInput windows_input;
-		#else
-		const int previous_flags = fcntl(STDIN_FILENO, F_GETFL, 0);
-		if (previous_flags < 0 || fcntl(STDIN_FILENO, F_SETFL, previous_flags | O_NONBLOCK) < 0)
-		{
-			std::cerr << "Remote process proxy could not configure stdin.\n";
-			return 70;
-		}
-		#endif
 		bool input_closed = false;
 		const bool native_framing = std::ranges::find(spec->argv, "--headless") != spec->argv.end() &&
 		    std::ranges::find(spec->argv, "--stdio") != spec->argv.end();
-		std::string pending_input;
 		std::optional<std::jthread> mcp_relay;
-		std::array<char, 16 * 1024> input{};
 		bool stop_completed = false;
 		std::string pending_stdout;
 		std::string pending_stderr;
@@ -1175,24 +1199,11 @@ $e
 				const std::string chunk_delivery_id = std::string(delivery_id) + "." +
 				    std::to_string(chunk_index) + "." + std::to_string(chunk_count);
 				if (!client.WriteProcess(session_id, bytes.substr(0, size), &error,
-				                         chunk_delivery_id))
+				                         chunk_delivery_id, take_input))
 					return false;
 				bytes.remove_prefix(size);
 			}
 			return true;
-		};
-		const auto read_proxy_input = [&]() -> int
-		{
-		#if defined(_WIN32)
-			windows_input.Drain(pending_input);
-			if (windows_input.Failed()) return -1;
-			return windows_input.Closed() ? 0 : 1;
-		#else
-			const ssize_t count = read(STDIN_FILENO, input.data(), input.size());
-			if (count > 0) pending_input.append(input.data(), static_cast<std::size_t>(count));
-			if (count < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return -1;
-			return count == 0 ? 0 : 1;
-		#endif
 		};
 		const auto stop_owned_process = [&]
 		{
@@ -1298,7 +1309,7 @@ $e
 				{
 					if (native_framing && pending_input.front() != '\x1e')
 					{
-						const auto frame = uam::structured_framing::Read(pending_input, 4 * 1024 * 1024);
+						const auto frame = uam::structured_framing::Read(pending_input, kMaxRemoteNativeFrameBytes);
 						if (frame.status == uam::structured_framing::Status::Incomplete) break;
 						if (frame.status == uam::structured_framing::Status::Invalid)
 						{
@@ -1330,7 +1341,7 @@ $e
 					    line == expected_output_ack(*awaiting_output_ack))
 					{
 						if (!poll_channel->AcknowledgeProcessOutput(
-						        session_id, *awaiting_output_ack, &error))
+						        session_id, *awaiting_output_ack, &error, take_input))
 						{
 							std::cerr << error << '\n';
 							return 70;
@@ -1380,9 +1391,9 @@ $e
 						const std::string delivery_id(fields.substr(
 						    token_end + 1, id_end - token_end - 1));
 						std::string payload;
-						if (!IsControlField(delivery_id, 96) ||
+						if (!IsControlField(delivery_id, kMaxRemoteDeliveryIdBytes) ||
 						    !uam::base64::Decode(fields.substr(id_end + 1), payload) ||
-						    payload.empty() || payload.size() > 2 * 1024 * 1024)
+						    payload.empty() || payload.size() > kMaxRemoteInputDeliveryBytes)
 						{
 							std::cerr << (error.empty()
 							    ? "Remote input delivery is invalid.\n" : error + "\n");

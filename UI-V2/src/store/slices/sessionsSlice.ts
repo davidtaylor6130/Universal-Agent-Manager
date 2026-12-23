@@ -17,7 +17,7 @@ import { defaultsForExecutionHost, withSettingsScope } from '../../utils/setting
 import type { Attachment, Message, MessageBranchWitness } from '../../types/message'
 import type { Provider } from '../../types/provider'
 import type { MemoryLevel } from '../../types/memory'
-import type { WindowsPowerShellPreference, CreateSessionOptions, VoiceInputMode, VcsStorageSettings, ChatFileChangeReceiptsResponse, McpServerConfiguration } from '../cpp/types'
+import type { WindowsPowerShellPreference, CreateSessionOptions, VoiceInputMode, VcsStorageSettings, SvnMirrorPublishResult, SvnMirrorPullResult, SvnMirrorState, ChatFileChangeReceiptsResponse, McpServerConfiguration } from '../cpp/types'
 import type { CEFResponse } from '../../ipc/cefBridge'
 import { sendWhenRemoteStopSettles, sendToCEF, isCefContext, createRequestId } from '../../ipc/cefBridge'
 import { COMPUTER_USE_ENABLED, SSH_ENABLED } from '../../config/buildFeatures'
@@ -35,7 +35,7 @@ import {
   providerCapabilities,
   providerMetadataForId,
 } from '../../utils/providerMetadata'
-import { AGENT_MODE_IDS, cefPayloadOrRawResponse, clampedFiniteNumberOr, DEFAULT_GOAL_MAX_LOOP_ITERATIONS, DEFAULT_ACP_SETUP_INACTIVITY_TIMEOUT_SECONDS, DEFAULT_ACTIVE_TURN_INACTIVITY_TIMEOUT_SECONDS, DEFAULT_TOOL_CALL_TIMEOUT_SECONDS, DEFAULT_STREAM_LOOP_REPEAT_LIMIT, DEFAULT_ACP_TURN_OUTPUT_LIMIT_MIB, DEFAULT_MEMORY_IDLE_DELAY_SECONDS, DEFAULT_MEMORY_RECALL_BUDGET_BYTES, defaultEditorFileAssociations, emptyCliVersionManager, emptyMemoryActivity, failedGitWorktreeResult, isAllowedAcpModelId, isRecord, messageAttachments, MAX_MEMORY_IDLE_DELAY_SECONDS, MAX_MEMORY_RECALL_BUDGET_BYTES, MIN_MEMORY_IDLE_DELAY_SECONDS, MIN_MEMORY_RECALL_BUDGET_BYTES, normalizeAcpApprovalMode, normalizeCodexReasoningEffort, normalizeCodexServiceTier, normalizeMemoryLevel, normalizeGoalMaxLoopIterations, normalizeAcpSetupInactivityTimeoutSeconds, normalizeAcpTurnOutputLimitMiB, providerChatDefaultsForNewChat, sanitizeAttachment, sanitizeCppMessage, sanitizeManagedOriginRunId, sanitizeEditorFileAssociations, sanitizeEditorPresetId, sanitizeWindowsPowerShell, sanitizeGitBaseBranch, sanitizeGitWorktreeResult, sanitizeGitWorktreeStatus, sanitizeProviderChatDefaults, sanitizeProviderChatDefaultsMap, sanitizeVcsCommitResult, sanitizeVcsCommitStatus, sanitizeVcsHistoryPage, sanitizeVcsOriginReply, stringOr } from '../cpp/sanitizers'
+import { AGENT_MODE_IDS, cefPayloadOrRawResponse, clampedFiniteNumberOr, DEFAULT_GOAL_MAX_LOOP_ITERATIONS, DEFAULT_ACP_SETUP_INACTIVITY_TIMEOUT_SECONDS, DEFAULT_ACTIVE_TURN_INACTIVITY_TIMEOUT_SECONDS, DEFAULT_TOOL_CALL_TIMEOUT_SECONDS, DEFAULT_STREAM_LOOP_REPEAT_LIMIT, DEFAULT_ACP_TURN_OUTPUT_LIMIT_MIB, DEFAULT_MEMORY_IDLE_DELAY_SECONDS, DEFAULT_MEMORY_RECALL_BUDGET_BYTES, defaultEditorFileAssociations, emptyCliVersionManager, emptyMemoryActivity, failedGitWorktreeResult, isAllowedAcpModelId, isRecord, messageAttachments, MAX_MEMORY_IDLE_DELAY_SECONDS, MAX_MEMORY_RECALL_BUDGET_BYTES, MIN_MEMORY_IDLE_DELAY_SECONDS, MIN_MEMORY_RECALL_BUDGET_BYTES, normalizeAcpApprovalMode, normalizeCodexReasoningEffort, normalizeCodexServiceTier, normalizeMemoryLevel, normalizeGoalMaxLoopIterations, normalizeAcpSetupInactivityTimeoutSeconds, normalizeAcpTurnOutputLimitMiB, providerChatDefaultsForNewChat, sanitizeAttachment, sanitizeCppMessage, sanitizeManagedOriginRunId, sanitizeEditorFileAssociations, sanitizeEditorPresetId, sanitizeWindowsPowerShell, sanitizeGitBaseBranch, sanitizeGitWorktreeResult, sanitizeGitWorktreeStatus, sanitizeProviderChatDefaults, sanitizeProviderChatDefaultsMap, sanitizeVcsCommitResult, sanitizeVcsCommitStatus, sanitizeVcsHistoryPage, sanitizeVcsOriginReply, sanitizeSvnMirrorPublishResult, sanitizeSvnMirrorPullResult, sanitizeSvnMirrorState, stringOr } from '../cpp/sanitizers'
 import {
   acpBindingsEquivalent,
   attachmentsEquivalent,
@@ -83,7 +83,10 @@ import type {
   VcsHistoryPage,
   VcsOriginReply,
   VcsOriginView,
+  VcsOpenInAction,
   VcsUpdateResult,
+  VcsMergeResult,
+  VcsMergeBridgeRequest,
   VcsResolveChoice,
   VcsResolveResult,
   VcsType,
@@ -91,6 +94,7 @@ import type {
 import type { AppState, AcceptedHistoryPage, AcpPromptPresentationObserver, ZustandSet, ZustandGet } from '../storeTypes'
 import { removeChatsFromGrid, writeChatViewMode } from '../../utils/chatGridStorage'
 import { removeComposerDrafts } from '../../utils/composerDraftStorage'
+import { authoredText, promptSkillEntries } from '../../utils/skillTokens'
 import { discardPendingPushesForChats, discardPendingTranscriptPushesForChat } from '../push/pushBuffers'
 
 const initialFolders = [
@@ -673,6 +677,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
     gitPullBeforeChat: false,
     svnUpdateBeforeChat: false,
     svnRepositoryLayouts: [],
+    svnGitMirrorWorkspaces: [],
     gitPortMethod: 'patch' as VcsStorageSettings['gitPortMethod'],
     worktreeCleanupEnabled: true,
     worktreeRetentionDays: 14,
@@ -1025,7 +1030,11 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
         console.error('[UAM] createSession requires a workspace folder')
         return false
       }
-      if (!isRecord(options) || Object.keys(options).some((key) => !['gitBaseBranch', 'sourceChatId', 'expectedWorkspaceDirectory', 'expectedExecutionHostId'].includes(key))) return false
+      if (!isRecord(options) || Object.keys(options).some((key) => !['gitBaseBranch', 'svnBranch', 'sourceChatId', 'expectedWorkspaceDirectory', 'expectedExecutionHostId'].includes(key))) return false
+      const svnBranch = options.svnBranch
+      // An SVN starting branch is a guarded switch of an explicitly chosen workspace's working copy, never a Git override.
+      if (svnBranch !== undefined && (!isRecord(svnBranch) || typeof svnBranch.path !== 'string' || !svnBranch.path.startsWith('^/') || !isRecord(svnBranch.context) ||
+        !isCefContext() || routingMode !== 'explicit' || !selectedFolder || !current.svnEnabled || options.gitBaseBranch !== undefined || options.sourceChatId !== undefined)) return false
       const hasWorktreeContext = ['sourceChatId', 'expectedWorkspaceDirectory', 'expectedExecutionHostId'].some((key) => options[key as keyof CreateSessionOptions] !== undefined)
       if (hasWorktreeContext) {
         const source = current.sessions.find((session) => session.id === options.sourceChatId)
@@ -1079,6 +1088,13 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
         }
 
         const chatId = resp.data?.chatId ?? ''
+        if (chatId && svnBranch) {
+          // Switch before the view mode applies: CLI View starts its terminal on mount, and a running terminal would both
+          // refuse the switch and work in the working copy before it moved. Branch choice never blocks creation: the chat
+          // exists either way, and a refused switch is reported.
+          const switched = await sendToCEF({ action: 'switchChatBranch', payload: { chatId, vcsType: 'svn', branch: svnBranch.path, svnContext: svnBranch.context }, requestId: createRequestId('new-chat-svn-branch') })
+          if (!switched.ok) reportAppFailure(`The new chat stayed on the working copy's current branch. ${switched.error || `It could not switch to ${svnBranch.path}.`}`, '')
+        }
 		if (chatId) writeChatViewMode(chatId, viewMode)
         let appliedViewMode = viewMode === 'chat'
         set((state) => ({
@@ -1703,6 +1719,22 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       return reply
     },
 
+    getVcsOpenIn: async (id: string, vcsType: VcsType): Promise<VcsOpenInAction[]> => {
+      // Browser preview only: a folder with no remote to open.
+      if (!isCefContext()) return [{ id: 'reveal', label: 'Reveal folder', url: '', disabledReason: '' }]
+      const response = await sendToCEF({ action: 'getVcsOpenIn', payload: { chatId: id, vcsType } }, false)
+      if (!response.ok) throw new Error(response.error || 'Failed to read where this repository can be opened.')
+      const data = cefPayloadOrRawResponse(response)
+      const actions = isRecord(data) && Array.isArray(data.actions) ? data.actions : []
+      return actions.flatMap((action): VcsOpenInAction[] => {
+        if (!isRecord(action) || (action.id !== 'browser' && action.id !== 'reveal')) return []
+        const url = stringOr(action.url)
+        // Only a web address may reach window.open; the native side already refuses anything else.
+        if (action.id === 'browser' && !/^https?:\/\//i.test(url)) return []
+        return [{ id: action.id, label: stringOr(action.label) || (action.id === 'browser' ? 'Open remote in browser' : 'Reveal folder'), url, disabledReason: stringOr(action.disabledReason) }]
+      })
+    },
+
     updateVcsWorkspace: async (id: string, vcsType: VcsType, requestId?: string): Promise<VcsUpdateResult> => {
       if (!isCefContext()) return { ok: true, conflicts: false, revision: '42', output: '', error: '' }
       const response = await sendToCEF({ action: 'updateVcsWorkspace', payload: { chatId: id, vcsType, requestId } }, false)
@@ -1711,6 +1743,69 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       return isRecord(data)
         ? { ok: true, conflicts: data.conflicts === true, revision: stringOr(data.revision), output: stringOr(data.output), warnings: Array.isArray(data.warnings) ? data.warnings.filter((line): line is string => typeof line === 'string' && line.length > 0) : [], error: '' }
         : { ok: true, conflicts: false, revision: '', output: '', warnings: [], error: '' }
+    },
+
+    getSvnMirrorState: async (chatId: string): Promise<SvnMirrorState> => {
+      if (!isCefContext()) return sanitizeSvnMirrorState({ ok: true, mirror: false })
+      const fallback = 'Failed to read the SVN mirror.'
+      try {
+        const response = await sendToCEF({ action: 'getSvnMirrorState', payload: { chatId } }, false)
+        if (!response.ok) return sanitizeSvnMirrorState({ ok: false, error: response.error }, fallback)
+        return sanitizeSvnMirrorState(cefPayloadOrRawResponse(response), fallback)
+      } catch { return sanitizeSvnMirrorState({ ok: false }, fallback) }
+    },
+
+    pullSvnMirror: async (chatId: string, requestId = createRequestId('svn-mirror-pull')): Promise<SvnMirrorPullResult> => {
+      const fallback = 'Failed to pull from SVN.'
+      if (!isCefContext()) return sanitizeSvnMirrorPullResult({ ok: false }, fallback)
+      try {
+        const response = await sendToCEF({ action: 'pullSvnMirror', payload: { chatId, requestId } }, false)
+        if (!response.ok) return sanitizeSvnMirrorPullResult({ ok: false, error: response.error }, fallback)
+        return sanitizeSvnMirrorPullResult(cefPayloadOrRawResponse(response), fallback)
+      } catch { return sanitizeSvnMirrorPullResult({ ok: false }, fallback) }
+    },
+
+    publishSvnMirror: async (chatId: string, commits: string[], svnPath: string): Promise<SvnMirrorPublishResult> => {
+      const fallback = 'Failed to publish to SVN.'
+      if (!isCefContext() || commits.length === 0 || !svnPath) return sanitizeSvnMirrorPublishResult({ ok: false }, fallback)
+      try {
+        const response = await sendToCEF({ action: 'publishSvnMirror', payload: { chatId, commits: [...commits], svnPath } }, false)
+        // Native's refusals arrive as a body with ok:false that the bridge passes up whole (changed, published, error at the top
+        // level); a transport failure has only error. Either way the fields are read from where they are.
+        const body = cefPayloadOrRawResponse(response)
+        return sanitizeSvnMirrorPublishResult(isRecord(body) ? { ...body, ok: response.ok && body.ok !== false, error: response.ok ? body.error : body.error ?? response.error } : { ok: response.ok }, fallback)
+      } catch { return sanitizeSvnMirrorPublishResult({ ok: false }, fallback) }
+    },
+
+    mergeVcsBranch: async (id: string, vcsType: VcsType, request: VcsMergeBridgeRequest): Promise<VcsMergeResult> => {
+      const abort = 'abort' in request
+      if (!isCefContext()) return { ok: true, conflicts: false, conflictedFiles: [], revision: abort ? '' : 'abc1234', output: '', error: '' }
+      const response = await sendToCEF({ action: 'mergeVcsBranch', payload: { chatId: id, vcsType, ...request } }, false)
+      const refusedMerge = (error: unknown, updateNeeded: boolean): VcsMergeResult => ({ ok: false, conflicts: false, conflictedFiles: [], revision: '', output: '', error: stringOr(error) || (abort ? 'Failed to abort the merge.' : 'commit' in request ? 'Failed to commit the merge.' : 'Failed to merge the branch.'), ...(updateNeeded ? { updateNeeded } : {}) })
+      // Native's refusal of a commit that needs an update first is a body with ok:false, which the bridge passes up whole.
+      if (!response.ok) return refusedMerge(response.error, isRecord(response) && response.updateNeeded === true)
+      const data = cefPayloadOrRawResponse(response)
+      if (!isRecord(data)) return { ok: true, conflicts: false, conflictedFiles: [], revision: '', output: '', error: '' }
+      if (data.ok === false) return refusedMerge(data.error, data.updateNeeded === true)
+      return {
+        ok: true,
+        conflicts: data.conflicts === true,
+        conflictedFiles: Array.isArray(data.conflictedFiles) ? data.conflictedFiles.filter((path): path is string => typeof path === 'string' && path.length > 0) : [],
+        remainingFiles: Array.isArray(data.remainingFiles) ? data.remainingFiles.filter((path): path is string => typeof path === 'string' && path.length > 0) : [],
+        revision: stringOr(data.revision),
+        output: stringOr(data.output),
+        error: '',
+        target: stringOr(data.target),
+        sources: Array.isArray(data.sources)
+          ? data.sources.flatMap((source) => isRecord(source) && typeof source.path === 'string' && source.path
+            ? [{ path: source.path, reintegrate: source.reintegrate === true, eligible: typeof source.eligible === 'number' ? source.eligible : 0, blocked: stringOr(source.blocked) }]
+            : [])
+          : [],
+        previewed: Array.isArray(data.previewed)
+          ? data.previewed.flatMap((row) => isRecord(row) && typeof row.path === 'string' ? [{ action: stringOr(row.action), path: row.path }] : [])
+          : [],
+        skipped: Array.isArray(data.skipped) ? data.skipped.filter((path): path is string => typeof path === 'string' && path.length > 0) : [],
+      }
     },
 
     resolveVcsConflict: async (id: string, vcsType: VcsType, path: string, accept: VcsResolveChoice): Promise<VcsResolveResult> => {
@@ -1751,9 +1846,10 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
         const response = await sendToCEF<VcsCommitMessageSuggestion>({
           action: 'generateVcsCommitMessage',
           payload: { chatId: id, vcsType, files },
-        })
+        }, false)
         if (!response.ok) {
-          console.error('[CEF] generateVcsCommitMessage failed:', response.error)
+          // The failure text can be the provider's own reply, and console errors reach the diagnostic log.
+          console.error(`[CEF] generateVcsCommitMessage failed (${response.code ?? 'no code'}, ${response.error?.length ?? 0} characters).`)
           return null
         }
         if (!isRecord(response.data)) {
@@ -2592,7 +2688,14 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       const applyMemory = () => {
         set((state) => ({
           sessions: state.sessions.map((s) =>
-            s.id === id ? { ...s, memoryLevel: requestedLevel, memoryEnabled: enabled, updatedAt: new Date() } : s
+            s.id === id ? {
+              ...s,
+              memoryLevel: requestedLevel,
+              memoryEnabled: enabled,
+              // Only the app knows what Default gives this chat; its next update says.
+              memoryLevelInForce: requestedLevel === 'default' ? undefined : requestedLevel,
+              updatedAt: new Date(),
+            } : s
           ),
         }))
       }
@@ -2619,6 +2722,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
               ...s,
               memoryLevel: previousSession.memoryLevel,
               memoryEnabled: previousSession.memoryEnabled,
+              memoryLevelInForce: previousSession.memoryLevelInForce,
             } : s)),
           }))
           pendingRequestIdsByKey.delete(requestKey)
@@ -3061,7 +3165,12 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
           [sessionId]: { ...binding, promptActionError: undefined },
         } } : state
       })
-      const sentMarkdownEntries = new Set(get().markdownStoreAttachedBySessionId[sessionId] ?? [])
+      // The library loads lazily, so a restored, pasted or dictated draft can name a skill before anything has opened it.
+      // ponytail: a library that really is empty is listed again on each send with a `/`; keep a loaded flag if that ever shows in a profile.
+      if (authoredText(prompt).includes('/') && get().markdownStoreEntries.length === 0) await get().refreshMarkdownStore()
+      // Skills travel as `/command` tokens in the text the user wrote (never in quoted context appended after it);
+      // native puts each reference where its token was written.
+      const sentMarkdownEntries = new Set(promptSkillEntries(prompt, get().markdownStoreEntries, get().markdownStoreAttachedBySessionId[sessionId] ?? []))
       const markdownStoreFiles = [...sentMarkdownEntries].map((entry) => entry.filePath)
       const state = get()
       const stateAtAdmission = state

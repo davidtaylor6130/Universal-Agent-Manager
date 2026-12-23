@@ -1,7 +1,7 @@
-import { forwardRef, useEffect, useImperativeHandle, useRef, useState, type KeyboardEvent } from 'react'
+import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import { FolderTree, Pencil, Plus, X } from 'lucide-react'
-import { Button, ConfirmDialog, IconButton, Notice, Overlay, Presence, SegmentedControl, Switch, usePresence } from '../ui'
+import { Button, ConfirmDialog, Dialog, IconButton, Notice, Presence, SegmentedControl, Switch, usePresence } from '../ui'
 import { useAppStore } from '../../store/useAppStore'
 import { reportAppFailure, reportAppNotice } from '../../utils/appFailure'
 import { isSvnLayoutFolder, sanitizeGitBaseBranch } from '../../store/cpp/sanitizers'
@@ -15,8 +15,9 @@ export const VcsSettingsSection = forwardRef<VcsSettingsSectionHandle>(function 
     gitSnapshotSvn: state.gitSnapshotSvn, gitSnapshotPlainFolders: state.gitSnapshotPlainFolders,
     gitAutoWorktree: state.gitAutoWorktree, gitDefaultBaseBranch: state.gitDefaultBaseBranch,
     gitPortMethod: state.gitPortMethod, gitPullBeforeChat: state.gitPullBeforeChat, svnUpdateBeforeChat: state.svnUpdateBeforeChat,
-    svnRepositoryLayouts: state.svnRepositoryLayouts,
+    svnRepositoryLayouts: state.svnRepositoryLayouts, svnGitMirrorWorkspaces: state.svnGitMirrorWorkspaces,
   })))
+  const folders = useAppStore((state) => state.folders)
   const saveSettings = useAppStore((state) => state.setVcsSettings)
   const [draft, setDraft] = useState(saved)
   const [baseline, setBaseline] = useState(saved)
@@ -73,14 +74,24 @@ export const VcsSettingsSection = forwardRef<VcsSettingsSectionHandle>(function 
       ;(edits?.[Math.min(index, (edits?.length ?? 1) - 1)] ?? layoutListRef.current?.closest('section')?.querySelector<HTMLButtonElement>('button[data-add-layout]'))?.focus()
     })
   }
-  const trapLayoutFocus = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); setLayoutEditor(null); return }
-    if (event.key !== 'Tab') return
-    const focusable = Array.from(layoutDialogRef.current?.querySelectorAll<HTMLElement>('input, button:not([disabled])') ?? [])
-    if (!focusable.length) return
-    const first = focusable[0], last = focusable[focusable.length - 1]
-    if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus() }
-    else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus() }
+  // One row per local workspace directory; a saved directory with no folder left keeps a row so it can still be turned off.
+  const mirrorKey = (directory: string) => directory.replace(/(.)[\\/]+$/, '$1')
+  const mirrored = draft.svnGitMirrorWorkspaces
+  const mirrorRows = (() => {
+    const rows: { directory: string; title: string }[] = []
+    for (const folder of folders) {
+      const directory = folder.directory.trim()
+      if (!directory || (folder.executionHostId && folder.executionHostId !== 'local')) continue
+      if (!rows.some((row) => mirrorKey(row.directory) === mirrorKey(directory))) rows.push({ directory, title: folder.name || directory })
+    }
+    for (const directory of mirrored) {
+      if (!rows.some((row) => mirrorKey(row.directory) === mirrorKey(directory))) rows.push({ directory, title: directory.split(/[\\/]/).filter(Boolean).pop() || directory })
+    }
+    return rows
+  })()
+  const setMirror = (directory: string, on: boolean) => {
+    const others = mirrored.filter((candidate) => mirrorKey(candidate) !== mirrorKey(directory))
+    edit({ svnGitMirrorWorkspaces: on ? [...others, directory] : others })
   }
   const layoutInvalid = layouts.some((layout, index) => Boolean(layoutProblem(layout, index)))
   const validationNotice = usePresence(Boolean(validation))
@@ -94,7 +105,7 @@ export const VcsSettingsSection = forwardRef<VcsSettingsSectionHandle>(function 
       const current = useAppStore.getState()
       const accepted = { gitEnabled: current.gitEnabled, svnEnabled: current.svnEnabled,
         gitSnapshotSvn: current.gitSnapshotSvn, gitSnapshotPlainFolders: current.gitSnapshotPlainFolders, gitAutoWorktree: current.gitAutoWorktree,
-        gitDefaultBaseBranch: current.gitDefaultBaseBranch, gitPortMethod: current.gitPortMethod, gitPullBeforeChat: current.gitPullBeforeChat, svnUpdateBeforeChat: current.svnUpdateBeforeChat, svnRepositoryLayouts: current.svnRepositoryLayouts }
+        gitDefaultBaseBranch: current.gitDefaultBaseBranch, gitPortMethod: current.gitPortMethod, gitPullBeforeChat: current.gitPullBeforeChat, svnUpdateBeforeChat: current.svnUpdateBeforeChat, svnRepositoryLayouts: current.svnRepositoryLayouts, svnGitMirrorWorkspaces: current.svnGitMirrorWorkspaces }
       setDraft(accepted); setBaseline(accepted); setExit(null)
       reportAppNotice('VCS settings saved.', 'success')
     } catch { reportAppFailure('Could not save VCS settings.', 'Your changes are retained.') }
@@ -124,6 +135,11 @@ export const VcsSettingsSection = forwardRef<VcsSettingsSectionHandle>(function 
       <SettingRow title="Update before new chat" description="Run svn update before a new chat." control={toggle('Update before new chat', draft.svnUpdateBeforeChat, (value) => edit({ svnUpdateBeforeChat: value }), !draft.svnEnabled)} />
       <SettingRow title="Local snapshot Git" description="Off means new chats edit the original working copy." control={toggle('Local snapshot Git for SVN', draft.gitSnapshotSvn, (value) => edit({ gitSnapshotSvn: value }))} />
     </SettingsSection>
+    <SettingsSection title="SVN through Git" description="Chats work in Git; Pull and Publish cross to SVN.">
+      {mirrorRows.length === 0 && <SettingRow title="No local workspace folders" description="Add a workspace folder to use SVN through Git." />}
+      {mirrorRows.map((row) => <SettingRow key={row.directory} title={row.title} description={<span title={row.directory}>{row.directory}</span>}
+        control={toggle(`SVN through Git for ${row.title}`, mirrored.some((candidate) => mirrorKey(candidate) === mirrorKey(row.directory)), (value) => setMirror(row.directory, value), !draft.svnEnabled)} />)}
+    </SettingsSection>
     <SettingsSection title="SVN repository layouts" actions={
       <Button size="sm" data-add-layout leadingIcon={<Plus size={14} aria-hidden />} disabled={saving || layouts.length >= 64} onClick={() => setLayoutEditor({ index: null, draft: { repository: '', trunk: 'trunk', branches: 'branches', tags: 'tags' } })}>Add repository</Button>}>
       <div ref={layoutListRef} className="contents">
@@ -136,13 +152,12 @@ export const VcsSettingsSection = forwardRef<VcsSettingsSectionHandle>(function 
       </div>
     </SettingsSection>
     <Presence open={layoutEditor !== null}>
-      <Overlay open zIndex={60} onBackdropMouseDown={() => setLayoutEditor(null)}>
-        {layoutEditor && <div role="dialog" aria-modal="true" aria-label={layoutEditor.index === null ? 'New SVN repository layout' : 'Edit SVN repository layout'} tabIndex={-1} className="uam-mcp-dialog uam-central-dialog" ref={layoutDialogRef} onKeyDown={trapLayoutFocus}>
-          <header className="uam-central-dialog__head">
-            <span className="text-sm font-semibold">{layoutEditor.index === null ? 'New repository layout' : 'Edit repository layout'}</span>
-            <IconButton size="sm" icon={<X size={14} />} label="Close repository layout editor" onClick={() => setLayoutEditor(null)} />
-          </header>
-          <div className="uam-central-dialog__body">
+      {layoutEditor && <Dialog size="lg" zIndex={60} panelRef={layoutDialogRef} label={layoutEditor.index === null ? 'New SVN repository layout' : 'Edit SVN repository layout'}
+        title={layoutEditor.index === null ? 'New repository layout' : 'Edit repository layout'} closeLabel="Close repository layout editor" onClose={() => setLayoutEditor(null)}
+        actions={<>
+          <Button size="sm" onClick={() => setLayoutEditor(null)}>Cancel</Button>
+          <Button size="sm" variant="primary" disabled={Boolean(layoutEditorProblem)} onClick={applyLayout}>{layoutEditor.index === null ? 'Add layout' : 'Apply'}</Button>
+        </>}>
             {([
               ['repository', 'Repository root URL or UUID', 'https://svn.example.com/repo'],
               ['trunk', 'Main line folder', 'trunk'],
@@ -156,15 +171,7 @@ export const VcsSettingsSection = forwardRef<VcsSettingsSectionHandle>(function 
               </SettingsField>
             ))}
             {layoutEditorProblem && <p id="svn-layout-problem" className="text-xs" style={{ color: 'var(--error)' }}>{layoutEditorProblem}</p>}
-          </div>
-          <footer className="uam-central-dialog__foot">
-            <div className="flex items-center justify-end gap-2">
-              <Button size="sm" onClick={() => setLayoutEditor(null)}>Cancel</Button>
-              <Button size="sm" variant="primary" disabled={Boolean(layoutEditorProblem)} onClick={applyLayout}>{layoutEditor.index === null ? 'Add layout' : 'Apply'}</Button>
-            </div>
-          </footer>
-        </div>}
-      </Overlay>
+      </Dialog>}
     </Presence>
     <ConfirmDialog open={Boolean(exit)} busy={saving} title="Discard unsaved VCS changes?" confirmLabel="Discard and leave" cancelLabel="Keep editing"
       onCancel={() => setExit(null)}

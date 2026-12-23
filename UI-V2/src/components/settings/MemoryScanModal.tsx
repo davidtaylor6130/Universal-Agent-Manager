@@ -1,8 +1,7 @@
 import { useEffect, useRef } from 'react'
-import { X } from 'lucide-react'
 import { useAppStore } from '../../store/useAppStore'
 import { useShallow } from 'zustand/react/shallow'
-import { Button, IconButton, Notice, Overlay, Swap, Switch, useOverlayState } from '../ui'
+import { Button, Dialog, Notice, Swap, Switch, useOverlayState } from '../ui'
 import { reportAppFailure } from '../../utils/appFailure'
 import { providerMetadataForId } from '../../utils/providerMetadata'
 import { SettingRow, SettingsLoading, SettingsSection } from './SettingsPrimitives'
@@ -30,51 +29,29 @@ export function MemoryScanModal() {
     if (memoryScanError) reportAppFailure('Memory scan did not run.', memoryScanError)
   }, [memoryScanError])
 
-  useEffect(() => {
-    if (!isMemoryScanModalOpen) {
-      return
-    }
-
-    const handler = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !memoryScanRunning) {
-        closeMemoryScanModal()
-      }
-    }
-
-    window.addEventListener('keydown', handler)
-    return () => window.removeEventListener('keydown', handler)
-  }, [closeMemoryScanModal, isMemoryScanModalOpen, memoryScanRunning])
-
   if (!isMemoryScanModalOpen && overlayState === 'open') {
     return null
   }
 
   return (
-    <Overlay open zIndex={60} onBackdropMouseDown={() => { if (!memoryScanRunning) closeMemoryScanModal() }}>
-      <div
-        ref={dialogRef}
-        role="dialog"
-        aria-modal="true"
-        aria-label="Scan current chats"
-        tabIndex={-1}
-        className="uam-scan-dialog uam-mcp-dialog"
-      >
-        <div className="uam-scan-head">
-          <div className="uam-scan-title min-w-0">Scan current chats</div>
-          <IconButton
-            icon={<X size={16} />}
-            label="Close scan modal"
-            onClick={closeMemoryScanModal}
-            disabled={memoryScanRunning}
-          />
-        </div>
-
-        <div className="uam-scan-body">
+    <Dialog size="lg" zIndex={60} panelRef={dialogRef} busy={memoryScanRunning} title="Scan current chats" closeLabel="Close scan modal" onClose={closeMemoryScanModal}
+      actions={<>
+        <Button variant="secondary" size="sm" onClick={closeMemoryScanModal} disabled={memoryScanRunning}>Cancel</Button>
+        <Button
+          variant="primary"
+          size="sm"
+          loading={memoryScanRunning}
+          onClick={() => void startMemoryScan()}
+          disabled={memoryScanRunning || selectedMemoryScanChatIds.length === 0}
+        >
+          {memoryScanRunning ? 'Starting scan…' : `Scan ${selectedMemoryScanChatIds.length} chat${selectedMemoryScanChatIds.length === 1 ? '' : 's'}`}
+        </Button>
+      </>}>
           <Swap swapKey={memoryScanLoading ? 'loading' : memoryScanLoadError ? 'error' : memoryScanCandidates.length === 0 ? 'empty' : 'list'}>
           {memoryScanLoading ? (
             <SettingsLoading label="Loading eligible chats" rows={3} />
           ) : memoryScanLoadError ? (
-            <Notice tone="error" dismissible={false} title="Eligible chats could not be loaded."
+            <Notice tone="error" dismissible={false} title="Eligible chats could not be loaded"
               actions={<Button size="sm" onClick={() => { dialogRef.current?.focus(); void openMemoryScanModal() }}>Try again</Button>}>{memoryScanLoadError}</Notice>
           ) : (
             <SettingsSection
@@ -117,28 +94,6 @@ export function MemoryScanModal() {
             </SettingsSection>
           )}
           </Swap>
-        </div>
-
-        <div className="uam-scan-foot">
-          <Button
-            variant="secondary"
-            size="sm"
-            onClick={closeMemoryScanModal}
-            disabled={memoryScanRunning}
-          >
-            Cancel
-          </Button>
-          <Button
-            variant="primary"
-            size="sm"
-            loading={memoryScanRunning}
-            onClick={() => void startMemoryScan()}
-            disabled={memoryScanRunning || selectedMemoryScanChatIds.length === 0}
-          >
-            {memoryScanRunning ? 'Starting scan…' : `Scan ${selectedMemoryScanChatIds.length} chat${selectedMemoryScanChatIds.length === 1 ? '' : 's'}`}
-          </Button>
-        </div>
-      </div>
-    </Overlay>
+    </Dialog>
   )
 }

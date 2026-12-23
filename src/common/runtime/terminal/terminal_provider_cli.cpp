@@ -3,6 +3,7 @@
 #include "common/chat/staged_attachment_folder.h"
 #include "common/config/host_scoped_settings.h"
 #include "common/config/provider_availability.h"
+#include "common/memory/memory_policy.h"
 #include "app/uam_control_service.h"
 #include "app/provider_configuration_service.h"
 #include "common/config/central_provider_configuration.h"
@@ -796,7 +797,7 @@ static bool ValidateAntigravityTerminalConfiguration(const ChatSession& chat, st
 bool PrepareConfiguredCliProviderHandoff(AppState& app, ChatSession& chat, const ExecutionHost& host,
     std::vector<std::string>& argv, std::vector<std::pair<std::string, std::string>>& environment,
     std::string& launch_channel, std::string& error, std::stop_token stop_token, const nlohmann::json& native_servers,
-    const CliViewAgent& agent, std::filesystem::path* installed_directory = nullptr)
+    const CliViewAgent& agent, const std::string& memory_level, std::filesystem::path* installed_directory = nullptr)
 {
 	if (!ValidateAntigravityTerminalConfiguration(chat, error)) return false;
 	if (!PrepareUnboundCodexHistory(app, chat, argv, error, stop_token)) return false;
@@ -816,7 +817,11 @@ bool PrepareConfiguredCliProviderHandoff(AppState& app, ChatSession& chat, const
 	// itself or CLI View is refused; they are never dropped. Codex's argv route precedes setup's fold below.
 	std::string agent_context;
 	if (!StageCliViewAgent(settings, chat, host, false, agent, argv, agent_context, error)) return false;
-	if (!PrepareProviderConfiguration(app.data_root, settings, chat, host, workspace, bundle, error, agent.instructions.empty() ? nullptr : &agent.instructions,
+	// Setup sees this chat alone, so a copy carries the level in force; the chat itself is saved and keeps its choice.
+	ChatSession launch_chat = chat;
+	launch_chat.memory_level = memory_level;
+	launch_chat.memory_enabled = uam::memory_levels::IsEnabled(memory_level);
+	if (!PrepareProviderConfiguration(app.data_root, settings, launch_chat, host, workspace, bundle, error, agent.instructions.empty() ? nullptr : &agent.instructions,
 	                                 CheckedProviderConfigurationVersion(app, chat.provider_id, host))) return false;
 	if (installed_directory) *installed_directory = bundle.local_directory;
 	std::filesystem::path target;
@@ -855,7 +860,7 @@ bool PrepareCliProviderHandoff(AppState& app, ChatSession& chat, const Execution
 {
 	CliViewAgent agent;
 	if (!ResolveCliViewAgent(app, chat, agent, error)) return false;
-	return PrepareConfiguredCliProviderHandoff(app, chat, host, argv, environment, launch_channel, error, stop_token, nlohmann::json::array(), agent);
+	return PrepareConfiguredCliProviderHandoff(app, chat, host, argv, environment, launch_channel, error, stop_token, nlohmann::json::array(), agent, uam::memory_policy::Resolve(app, chat));
 }
 
 // The worker uses a private snapshot. Only the UI owner registers durable cleanup metadata.
@@ -898,7 +903,7 @@ static bool PrepareCliProviderHandoffAsyncImpl(AppState& app, CliTerminalState& 
 	    !uam::ranges::Contains(chat.provider_handoff_cli_contexts, location);
 	if (!launch_option_override && !uam::execution_hosts::HasInstructions(host) && terminal.context_preparation == nullptr && (host.id == uam::execution_hosts::kLocalHostId || environment.empty()) && (!prepare_history || history_prepared) && !uam::central_configuration::McpEnabled(app.settings.central_provider_configuration, chat.provider_id, host.id, "shared-setup", app.settings.central_provider_configuration.enabled) && uam::mcp_server_config::SelectForWorkspace(uam::host_scoped_settings::McpServers(app.settings, host.id), uam::paths::Utf8PathString(uam::paths::ResolveWorkspaceRootPath(app, chat)), host.id).empty() && (chat.workspace_source_directory.empty() || uam::mcp_server_config::SelectForWorkspace(uam::host_scoped_settings::McpServers(app.settings, host.id), chat.workspace_source_directory, host.id).empty()) && !chat.uam_control_enabled && agent.instructions.empty() && (chat.provider_handoff_context.empty() || ReusesCodexHandoffSession(chat)))
 		return true;
-	const std::function<std::string()> capture_baseline = [&]() { return nlohmann::json::array({chat.id, chat.provider_id, uam::paths::Utf8PathString(uam::paths::ResolveWorkspaceRootPath(app, chat)), ContextConnectionIdentity(host), host.instruction_file, host.instruction_text ? nlohmann::json(*host.instruction_text) : nlohmann::json(nullptr), chat.uam_control_enabled, chat.uam_agent_id, chat.provider_handoff_context, chat.native_session_id, chat.provider_handoff_session_id, ChatRepository::ChatMetadataFingerprint(app.data_root, chat), chat.model_id, chat.reasoning_effort, chat.service_tier, chat.service_tier_explicit, CheckedProviderConfigurationVersion(app, chat.provider_id, host), argv, environment, uam::central_configuration::Serialize(app.settings.central_provider_configuration), uam::mcp_server_config::Serialize(uam::host_scoped_settings::McpServers(app.settings, host.id))}).dump(); };
+	const std::function<std::string()> capture_baseline = [&]() { return nlohmann::json::array({chat.id, chat.provider_id, uam::paths::Utf8PathString(uam::paths::ResolveWorkspaceRootPath(app, chat)), ContextConnectionIdentity(host), host.instruction_file, host.instruction_text ? nlohmann::json(*host.instruction_text) : nlohmann::json(nullptr), chat.uam_control_enabled, chat.uam_agent_id, chat.provider_handoff_context, chat.native_session_id, chat.provider_handoff_session_id, ChatRepository::ChatMetadataFingerprint(app.data_root, chat), uam::memory_policy::Resolve(app, chat), chat.model_id, chat.reasoning_effort, chat.service_tier, chat.service_tier_explicit, CheckedProviderConfigurationVersion(app, chat.provider_id, host), argv, environment, uam::central_configuration::Serialize(app.settings.central_provider_configuration), uam::mcp_server_config::Serialize(uam::host_scoped_settings::McpServers(app.settings, host.id))}).dump(); };
 	const std::string baseline = capture_baseline();
 	if (terminal.context_preparation != nullptr)
 	{
@@ -1021,7 +1026,7 @@ static bool PrepareCliProviderHandoffAsyncImpl(AppState& app, CliTerminalState& 
 	CliContextPreparationTask task;
 	task.state = state;
 	task.worker = std::make_unique<std::jthread>(
-		[state, data_root = app.data_root, settings = app.settings, folders = app.folders, snapshot = chat, host, native_servers, agent, stages_agent_context, checked_versions = app.runtime_cli_versions_by_provider_id](std::stop_token stop) mutable
+		[state, data_root = app.data_root, settings = app.settings, folders = app.folders, snapshot = chat, host, native_servers, agent, memory_level = uam::memory_policy::Resolve(app, chat), stages_agent_context, checked_versions = app.runtime_cli_versions_by_provider_id](std::stop_token stop) mutable
 		{
 			std::stop_callback cancel(stop, [state]() { state->cancellation.request_stop(); });
 			AppState isolated;
@@ -1048,7 +1053,7 @@ static bool PrepareCliProviderHandoffAsyncImpl(AppState& app, CliTerminalState& 
 					}
 				}
 				else
-					state->succeeded = PrepareConfiguredCliProviderHandoff(isolated, snapshot, host, state->argv, state->environment, state->channel, state->error, state->cancellation.get_token(), native_servers, agent, &state->provider_configuration_directory);
+					state->succeeded = PrepareConfiguredCliProviderHandoff(isolated, snapshot, host, state->argv, state->environment, state->channel, state->error, state->cancellation.get_token(), native_servers, agent, memory_level, &state->provider_configuration_directory);
 				if (state->succeeded && !state->history_preparation && snapshot.provider_id == uam::provider_ids::kCodexCli && host.id == uam::execution_hosts::kLocalHostId && !snapshot.provider_handoff_context.empty() && !ReusesCodexHandoffSession(snapshot))
 				{
 					const std::vector<std::string>::const_iterator resume = std::find(state->argv.cbegin() + 1, state->argv.cend(), "resume");
@@ -1064,6 +1069,10 @@ static bool PrepareCliProviderHandoffAsyncImpl(AppState& app, CliTerminalState& 
 				}
 				if (state->cancellation.stop_requested())
 					state->succeeded = false;
+			}
+			catch (const std::exception& exception)
+			{
+				state->error = std::string("Provider context preparation failed; retry opening the terminal. ") + uam::provider_setup::ValidText(exception.what());
 			}
 			catch (...)
 			{

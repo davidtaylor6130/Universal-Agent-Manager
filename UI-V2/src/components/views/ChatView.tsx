@@ -13,6 +13,7 @@ import { chatHasUnfinishedWork, providerSwitchLockReason, providerSwitchOverride
 import { MessageNavigationRail } from '../chat/MessageNavigationRail'
 import { motionScrollBehavior } from '../../utils/motionStorage'
 import { ChangedFilesTree } from '../chat/ChangedFilesTree'
+import { isSvnMergeTrackingRow } from '../shared/svnMergeTracking'
 import { changedLineTotals } from '../chat/changedFilesTreeModel'
 import { SubagentWaitStatus, isWaitingOnSubagents } from '../chat/SubagentWaitStatus'
 import { isManagedSubagentTool } from '../chat/managedSubagents'
@@ -53,8 +54,8 @@ import { CustomIcon } from '../shared/CustomIcon'
 import { ChatBranchPicker } from '../chat/ChatBranchPicker'
 import { composerWorkspaceName } from '../../utils/workspacePresentation'
 import { AlertTriangle, ArrowDown, AtSign, CircleAlert, FolderGit2, CornerUpLeft, GitBranch, Brain, BookOpen, ChevronRight, CornerUpRight, Cpu, Eye, FileText, LoaderCircle, MessageSquare, MessageSquareDashed, MousePointer2, Paperclip, Pencil, Shield, Square, Target, X } from 'lucide-react'
-import { MEMORY_LEVEL_OPTIONS, type MemoryLevel } from '../../types/memory'
-import { Button, ConfirmDialog, IconButton, Overlay, Reveal, Tooltip, motionAllowed, scaledMs, usePresence } from '../ui'
+import { MEMORY_LEVEL_OPTIONS, memoryLevelInForce, memoryLevelLabel, type MemoryLevel } from '../../types/memory'
+import { Button, ConfirmDialog, Dialog, IconButton, Reveal, Tooltip, motionAllowed, scaledMs, usePresence } from '../ui'
 import { messageMotionPhase, type MessageMotionPhase } from '../chat/messageMotion'
 import '../chat/SubagentDisclosure.css'
 import { isCefContext, sendToCEF, createRequestId } from '../../ipc/cefBridge'
@@ -63,11 +64,12 @@ import { ContextChip } from '../chat/ContextChip'
 import { ComposerReferenceChips, useComposerReferences } from '../chat/ComposerContextReferences'
 import { draftFileMentions } from '../../utils/fileContextReferences'
 import { createComposerDraftStore, useComposerDraftSelector, type ComposerDraftSnapshot } from '../chat/composerDraftStore'
-import { ComposerDraftTextarea, type ComposerDraftTextareaHandlers } from '../chat/ComposerDraftTextarea'
+import { ComposerRichInput, composerInputEditable, setComposerInputSelection, type ComposerInputHandlers } from '../chat/ComposerRichInput'
 import { mentionActionToken, replaceSlashAction, slashActionToken } from '../../utils/slashActionToken'
 import { compactCommandInstructions } from '../../utils/compactCommand'
+import { findSkillTokens, promptSkillEntries, retainedSkillFiles, sameSkillPath, skillCommandName, slashName } from '../../utils/skillTokens'
 import { acknowledgeChatComposerDraft, readChatComposerDraft, subscribeComposerDraftAcknowledgements, withoutAcknowledgedComposerDraft, writeChatComposerDraft } from '../../utils/composerDraftStorage'
-import { fromViewportMenu, getTopmostModal, trapModalTab } from '../../utils/modalFocus'
+import { getTopmostModal } from '../../utils/modalFocus'
 
 // Confirmed pre-send refusals only; a replaced chat's in-flight outcome is unknown and keeps its own notice.
 const UNSENT_PROMPT_NOTICE = /this prompt wasn't sent/i
@@ -88,6 +90,8 @@ type SlashCommand = {
   hint: string
   icon: ReactNode
   run: () => void
+  /** Picking from a typed `/` token writes this into the draft in its place (a skill's inline token). */
+  insertText?: string
   groupEntries?: SlashCommand[]
   /** Listed with its reason but not selectable. */
   disabled?: boolean
@@ -122,12 +126,17 @@ const EMPTY_GOALS: Goal[] = []
 const RENDERED_MESSAGE_BATCH_SIZE = 100
 const IDLE_PALETTE_DRAFT: ComposerDraftSnapshot = { text: '', selection: { start: 0, end: 0 } }
 const draftHasTextSelector = (draft: ComposerDraftSnapshot) => draft.text.trim().length > 0
-/** The draft while a command, `/` token or `@` token can change what ChatView shows; otherwise null, so plain typing skips ChatView. */
+/** The draft while the caret is on a `/` or `@` token, which is when a palette can show; otherwise null, so plain typing skips ChatView. */
 function paletteDraftSelector(draft: ComposerDraftSnapshot): ComposerDraftSnapshot | null {
   const { text, selection } = draft
-  return text.trimStart().startsWith('/') || slashActionToken(text, selection.start, selection.end) || mentionActionToken(text, selection.start, selection.end)
-    ? draft : null
+  return slashActionToken(text, selection.start, selection.end) || mentionActionToken(text, selection.start, selection.end) ? draft : null
 }
+/** The local command the whole draft is, so Send can name it. A string, so typing a message after a leading `/skill` changes nothing here. */
+function draftCommandSelector(draft: ComposerDraftSnapshot): string {
+  const text = draft.text.trim()
+  return compactCommandInstructions(text) !== null ? '/compact' : /^\/side(-return|-dismiss)?$/.test(text) ? text : ''
+}
+const draftHasSlashSelector = (draft: ComposerDraftSnapshot) => draft.text.includes('/')
 const SCROLL_NEAR_BOTTOM_THRESHOLD = 100
 
 export { buildVisibleWorkSections, reviewAssistantLabel }
@@ -151,7 +160,7 @@ export function buildUamAgentCycle(agents: UamAgentSummary[], favoriteIds: strin
 
 export function matchesUamAgentCycleShortcut(
   shortcut: UamAgentCycleShortcut,
-  event: Pick<KeyboardEvent<HTMLTextAreaElement>, 'key' | 'shiftKey' | 'ctrlKey' | 'altKey' | 'metaKey'>,
+  event: Pick<KeyboardEvent<HTMLElement>, 'key' | 'shiftKey' | 'ctrlKey' | 'altKey' | 'metaKey'>,
 ) {
   if (shortcut === 'disabled' || event.key !== 'Tab' || !event.shiftKey) return false
   return event.ctrlKey === (shortcut === 'control+shift+tab') &&
@@ -228,13 +237,6 @@ function joinedDictationText(base: string, finalText: string, interimText: strin
   return [base.trimEnd(), finalText.trim(), interimText.trim()].filter(Boolean).join(' ')
 }
 
-function slashName(value: string, fallback = 'skill') {
-  return value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || fallback
-}
-
-function skillCommandName(entry: { commandName?: string; title: string }) {
-  return entry.commandName || slashName(entry.title)
-}
 
 function fileUriToPath(uri: string): string {
   if (!uri.startsWith('file://')) return uri
@@ -419,9 +421,9 @@ function ProviderHandoffDialog({
         </div>
         {loweredPermissionNotice && <Notice tone="warning" title="Permission level lowered" dismissible={false}>{loweredPermissionNotice}</Notice>}
         <p className="text-xs" style={{ color: 'var(--text-3)' }}>Anything the current provider did not record in UAM will not transfer.</p>
-        {blockedReason && <div role="alert" className="rounded-md p-2 text-xs" style={{ border: '1px solid var(--yellow)', color: 'var(--yellow)' }}>{blockedReason}</div>}
+        {blockedReason && <Notice tone="warning" role="alert" title="Cannot switch yet" dismissible={false}>{blockedReason}</Notice>}
         {versionNote && <p className="text-xs" style={{ color: 'var(--text-2)' }}>{versionNote}</p>}
-        {uncertainDelivery && <div role="alert" className="rounded-md p-2 text-xs" style={{ border: '1px solid var(--yellow)', color: 'var(--yellow)' }}>UAM cannot confirm whether the provider received this chat's latest message. If it did, switching may run that prompt twice.{override.startsWith('stranded') && ' A held message has not been sent and will not be sent; its text stays in this chat.'}{override.endsWith('disconnected') && ' The previous provider keeps running until the host can be reached. UAM then stops it, and new messages wait for that.'}{activeGoal && ' The active goal will be blocked.'} Cancel to leave this chat unchanged.</div>}
+        {uncertainDelivery && <Notice tone="warning" role="alert" title="Delivery unconfirmed" dismissible={false}>UAM cannot confirm whether the provider received this chat's latest message. If it did, switching may run that prompt twice.{override.startsWith('stranded') && ' A held message has not been sent and will not be sent; its text stays in this chat.'}{override.endsWith('disconnected') && ' The previous provider keeps running until the host can be reached. UAM then stops it, and new messages wait for that.'}{activeGoal && ' The active goal will be blocked.'} Cancel to leave this chat unchanged.</Notice>}
       </div>
     </ConfirmDialog>
   )
@@ -476,8 +478,10 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const setDraft = draftStore.setText
   const setComposerSelection = draftStore.setSelection
   const draftHasText = useComposerDraftSelector(draftStore, draftHasTextSelector)
-  // The palettes and command label read the draft only while it is a command or holds a `/` or `@` token.
+  // The palettes read the draft only while the caret is on a `/` or `@` token; the Send label reads only which local command it is.
   const paletteDraft = useComposerDraftSelector(draftStore, paletteDraftSelector) ?? IDLE_PALETTE_DRAFT
+  const draftCommand = useComposerDraftSelector(draftStore, draftCommandSelector)
+  const draftHasSlash = useComposerDraftSelector(draftStore, draftHasSlashSelector)
   const [submitting, setSubmitting] = useState(false)
   const [referenceCaptureLoading, setReferenceCaptureLoading] = useState(false)
   // The @ word the list was closed for (position and text); editing the word reopens the list.
@@ -517,6 +521,8 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const [dismissedAcpErrorKey, setDismissedAcpErrorKey] = useState('')
   const [editingMessageIndex, setEditingMessageIndex] = useState<number | null>(null)
   const [editingMessageText, setEditingMessageText] = useState('')
+  // The text as it was when editing began: a skill it wrote inline is kept only while its token stays.
+  const [editingOriginalText, setEditingOriginalText] = useState('')
   const [editingMessageAttachments, setEditingMessageAttachments] = useState<Attachment[]>([])
   const [editingMessageSource, setEditingMessageSource] = useState<{ kind: 'branch'; hadMarkdownStoreAttachments?: boolean; recovered?: { message: Message; owner: Session; witness: MessageBranchWitness } } | { kind: 'unsent'; message: Message; owner: Session }>({ kind: 'branch' })
   const unsentEditInFlightRef = useRef<number | null>(null)
@@ -899,11 +905,17 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     const binding = state.acpBindingBySessionId[chatId]
     const owner = state.sessions.find((candidate) => candidate.id === chatId)
     const scope = owner ? outgoingScope(chatId, owner.createdAt) : ''
+    // The same resolution the store's send makes: skills named in the authored text, never in the quoted context after it.
+    const skillFiles = () => {
+      const current = useAppStore.getState()
+      return promptSkillEntries(submittedText, current.markdownStoreEntries, current.markdownStoreAttachedBySessionId[chatId]).map((entry) => entry.filePath)
+    }
+    const skillFilesAtCapture = skillFiles()
     const attempt: OutgoingAttempt | null = binding?.processing || !owner ? null : {
       key: nextOutgoingKey(), text: submittedText.trim(),
       nativeIndex: Math.max((state.historyStartIndexBySessionId[chatId] ?? 0) + (state.messages[chatId]?.length ?? 0),
         state.sessions.find((candidate) => candidate.id === chatId)?.messageCount ?? 0),
-      attachments: messageAttachments({ markdownStoreFiles: (state.markdownStoreAttachedBySessionId[chatId] ?? []).map((entry) => entry.filePath), attachments: attachments ?? [] }),
+      attachments: messageAttachments({ markdownStoreFiles: skillFilesAtCapture, attachments: attachments ?? [] }),
       receiptIds: new Set([...(binding?.pendingDirectPrompts ?? []), ...(binding?.unsentDirectPrompts ?? []), ...(binding?.queuedPrompts ?? [])].flatMap((prompt) => prompt.id ? [prompt.id] : [])),
       nativeInputIdsAtCapture: new Set([
         ...(state.messages[chatId] ?? []), ...(binding?.pendingDirectPrompts ?? []), ...(binding?.unsentDirectPrompts ?? []), ...(binding?.queuedPrompts ?? []),
@@ -917,7 +929,10 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
           identity.createdAtMs !== owner?.createdAt.getTime() || !identity.requestId || identity.requestId.length > 128) return
       startedRequestId = identity.requestId
       // Existing presentation record only; the store calls this before IPC, never from its ACK callback.
-      updateOutgoingAttempts(scope, new Map([[attempt.key, { actionCorrelationId: identity.requestId }]]))
+      // The send loads a skill library that was still empty first, so the row takes the skills it resolved with it.
+      const sentSkillFiles = skillFiles()
+      updateOutgoingAttempts(scope, new Map([[attempt.key, { actionCorrelationId: identity.requestId,
+        ...(sentSkillFiles.join('\n') === skillFilesAtCapture.join('\n') ? {} : { attachments: messageAttachments({ markdownStoreFiles: sentSkillFiles, attachments: attachments ?? [] }) }) }]]))
     }
     let recordedInputObserved = false
     onStarted.onInputRecorded = (identity) => {
@@ -1014,10 +1029,20 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const composerChosenBase = composerVcsType === 'git' && session.workspaceIsolationKind === 'pendingGitWorktree'
     && session.gitBaseBranch && session.gitBaseBranch !== composerBranch ? session.gitBaseBranch : ''
   const branchSwitching = useAppStore((s) => s.branchSwitching === true)
-  // The global bridge flag is not a per-workspace capability; native validation remains authoritative.
-  const canSwitchComposerBranch = branchSwitching && (session.executionHostId || 'local') === 'local'
-    && !session.importedReadOnly && !session.temporaryParentChatId
-    && (composerVcsType === 'git' ? session.workspaceIsolationKind === 'gitWorktree' : !session.workspaceIsolationKind && !session.workspaceWorktreeDirectory)
+  const branchSwitchSystems = useAppStore((s) => s.branchSwitchSystems)
+  // Why this chat's branch tab is greyed, or '' when it can switch. Native validation remains authoritative; the system's
+  // own declaration (sent per system) and the chat's host and isolation decide what the tab offers. SVN selection runs on
+  // the workspace's own computer (locally or through the SSH runner); Git switching is local only.
+  const composerBranchSwitchReason = !branchSwitching ? 'This version of UAM cannot switch branches.'
+    : branchSwitchSystems && !branchSwitchSystems.includes(composerVcsType) ? `${composerVcsType === 'svn' ? 'SVN' : 'Git'} cannot switch branches here.`
+    : (session.executionHostId || 'local') !== 'local' && composerVcsType !== 'svn' ? (__UAM_FEATURE_SSH__ ? 'Branch switching is available only for chats on this computer, not on an SSH host.' : 'Branch switching is available only for chats on this computer.')
+    : session.importedReadOnly ? 'Imported chats are read-only, so their branch cannot be switched.'
+    : session.temporaryParentChatId ? 'Side chats keep the branch of the chat they belong to.'
+    : composerVcsType === 'git' ? session.workspaceIsolationKind === 'gitWorktree' ? ''
+      : session.workspaceIsolationKind === 'pendingGitWorktree' ? 'Branch switching is available once the first message creates this chat\'s worktree.'
+      : 'Branch switching needs this chat\'s own worktree; create one from the workspace menu.'
+    : !session.workspaceIsolationKind && !session.workspaceWorktreeDirectory ? '' : 'SVN folder switching needs the working copy itself, not an isolated copy.'
+  const canSwitchComposerBranch = !composerBranchSwitchReason
   const setCommitPanelOpen = useAppStore((s) => s.setCommitPanelOpen)
   const removeQueuedAcpPrompt = useAppStore((s) => s.removeQueuedAcpPrompt)
   const retryUnsentAcpPrompt = useAppStore((s) => s.retryUnsentAcpPrompt)
@@ -1089,6 +1114,29 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const attachMarkdownStoreEntry = useAppStore((s) => s.attachMarkdownStoreEntry)
   const markdownStoreAttachments = useAppStore(useShallow((s) => s.markdownStoreAttachedBySessionId[session.id] ?? []))
   const detachMarkdownStoreEntry = useAppStore((s) => s.detachMarkdownStoreEntry)
+  // Skills draw as pills, and resolve at send, by matching their `/command` against the library. Load it once as soon as
+  // a sent message carries a skill or the draft or an edit holds a `/` (a restored or pasted draft never opens the `/` list).
+  const transcriptHasSkills = useMemo(() => messages.some((message) => message.attachments?.some((attachment) => attachment.type === 'markdown-store')), [messages])
+  const needsSkillLibrary = transcriptHasSkills || draftHasSlash || editingMessageText.includes('/')
+  const requestedSkillLibraryRef = useRef(false)
+  useEffect(() => {
+    if (!needsSkillLibrary || requestedSkillLibraryRef.current || useAppStore.getState().markdownStoreEntries.length > 0) return
+    requestedSkillLibraryRef.current = true
+    void refreshMarkdownStore()
+  }, [needsSkillLibrary, refreshMarkdownStore])
+  // The Skills window hands a skill over here; it joins the end of the draft as its inline token.
+  // One the library list does not hold yet stays a chip until it does, so it is never silently dropped.
+  useEffect(() => {
+    const known = markdownStoreAttachments.filter((entry) => markdownStoreEntries.some((candidate) => sameSkillPath(candidate.filePath, entry.filePath)))
+    if (known.length === 0) return
+    const { text } = draftStore.get()
+    const tokens = known.filter((entry) => findSkillTokens(text, [entry]).length === 0).map((entry) => `/${skillCommandName(entry)}`)
+    if (tokens.length > 0) {
+      const next = `${text}${text && !/\s$/.test(text) ? ' ' : ''}${tokens.join(' ')} `
+      draftStore.setText(next, { start: next.length, end: next.length })
+    }
+    for (const entry of known) detachMarkdownStoreEntry(session.id, entry.filePath)
+  }, [markdownStoreAttachments, markdownStoreEntries, draftStore, detachMarkdownStoreEntry, session.id])
   const goals = useAppStore((s) => s.goalsByChatId[session.id] ?? EMPTY_GOALS)
   const activeGoalId = useAppStore((s) => s.activeGoalIdByChatId[session.id] ?? null)
   const setGoalStore = useAppStore((s) => s.setGoal)
@@ -1110,7 +1158,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const [showScrollToBottom, setShowScrollToBottom] = useState(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const attachmentDialogOpenRef = useRef(false)
-  const composerTextareaRef = useRef<HTMLTextAreaElement>(null)
+  const composerInputRef = useRef<HTMLDivElement>(null)
   const modelMenuRef = useRef<HTMLDivElement>(null)
   const workspaceMenuRef = useRef<HTMLDivElement>(null)
   const dictationActiveRef = useRef(false)
@@ -1149,10 +1197,10 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     // Use only this ChatView's existing scoped ref; global focus cannot distinguish nested child panes.
     // Mounting a normal main chat (default true) does not gain autofocus.
     if (previous.owner === composerFocusOwner && !previous.visible && showComposer && currentSessionIdRef.current === session.id) {
-      const input = composerTextareaRef.current
-      if (input && !input.disabled && !input.readOnly) input.focus({ preventScroll: true })
+      const input = composerInputRef.current
+      if (input && composerInputEditable(input)) input.focus({ preventScroll: true })
     }
-    if (!showComposer && editingMessageIndex !== null) composerTextareaRef.current?.focus({ preventScroll: true })
+    if (!showComposer && editingMessageIndex !== null) composerInputRef.current?.focus({ preventScroll: true })
   }, [showComposer, editingMessageIndex, composerFocusOwner])
   const removedAttachmentIdsRef = useRef(new Set<string>())
 
@@ -1723,8 +1771,8 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     }, () => { attachmentDialogOpenRef.current = false; fileInputRef.current?.click() })
   }
 
-  const onComposerPaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
-    const files = Array.from(event.clipboardData.files)
+  const onComposerPaste = (event: ClipboardEvent<HTMLElement>) => {
+    const files = Array.from(event.clipboardData?.files ?? [])
     if (files.length === 0) return
     void stageFiles(files)
   }
@@ -1861,12 +1909,11 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   }
 
   // Local commands neither queue nor steer, so Send names what the command does instead of Queue or Steer (#750).
-  const commandDraft = paletteDraft.text.trim()
   const commandSendLabel = editingMessageIndex !== null ? undefined
-    : compactCommandInstructions(commandDraft) !== null ? 'Compact context'
-    : !session.temporaryParentChatId && commandDraft === '/side' ? 'Open side chat'
-    : session.temporaryParentChatId && commandDraft === '/side-return' ? 'Return to parent chat'
-    : session.temporaryParentChatId && commandDraft === '/side-dismiss' ? 'Dismiss side chat'
+    : draftCommand === '/compact' ? 'Compact context'
+    : !session.temporaryParentChatId && draftCommand === '/side' ? 'Open side chat'
+    : session.temporaryParentChatId && draftCommand === '/side-return' ? 'Return to parent chat'
+    : session.temporaryParentChatId && draftCommand === '/side-dismiss' ? 'Dismiss side chat'
     : undefined
   const submit = async (event?: FormEvent, promptOverride?: string, steerOverride?: boolean) => {
     event?.preventDefault()
@@ -1879,7 +1926,8 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
         if (editingMessageSource.kind === 'unsent') await saveEditedUnsentMessage()
         else {
           const nativeIds = editingMessageAttachments.filter((attachment) => attachment.type !== 'markdown-store').map((attachment) => attachment.id)
-          const skillFiles = editingMessageAttachments.filter((attachment) => attachment.type === 'markdown-store').map((attachment) => attachment.id)
+          const skillFiles = retainedSkillFiles(editingMessageAttachments.filter((attachment) => attachment.type === 'markdown-store'),
+            useAppStore.getState().markdownStoreEntries, editingOriginalText, editingMessageText)
           await createMessageBranch(editingMessageIndex, editingMessageText, nativeIds,
             editingMessageSource.hadMarkdownStoreAttachments || skillFiles.length > 0 ? skillFiles : undefined, editingMessageSource.recovered?.witness)
         }
@@ -2011,18 +2059,18 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     })
     return () => { cancelled = true }
   }, [completedTurnKey, getVcsCommitStatus, repositoryComparisonRef, repositoryReviewRetry, session.id, workspaceDirectory])
-  const svnRepositoryReview = repositoryChanges?.activeVcsType === 'svn'
   const repositoryBaselineMissing = repositoryChanges?.baselineUnavailable === true
   useEffect(() => {
     let cancelled = false
-    if (remoteComputerUseDisabled || !workspaceDirectory) return
-    // One light read per chat/workspace open (no polling): feeds the composer's repository branch.
+    if (!workspaceDirectory) return
+    // One light read per chat/workspace open (no polling): feeds the composer's repository branch. An SSH chat's read
+    // runs natively through its host's runner, off the UI thread, so a fresh SSH chat shows its branch too.
     void getVcsCommitStatus(session.id, 'git', { includeLineStats: false, contextOnly: true, requestId: `composer-branch:${composerBranchScope}` }).then((status) => {
       if (cancelled) return
       setComposerVcsBranch({ scope: composerBranchScope, status })
     })
     return () => { cancelled = true }
-  }, [composerBranchScope, getVcsCommitStatus, remoteComputerUseDisabled, session.id, workspaceDirectory])
+  }, [composerBranchScope, getVcsCommitStatus, session.id, workspaceDirectory])
   const handleBranchSwitched = (branch: string, vcsType: 'git' | 'svn' = 'git') => {
     setComposerVcsBranch({ scope: composerBranchScope, status: { available: true, activeVcsType: vcsType, branchOrRevision: branch } })
     void getVcsCommitStatus(session.id, vcsType, { includeLineStats: false, contextOnly: true, requestId: `composer-branch:${composerBranchScope}` }).then((status) => {
@@ -2092,10 +2140,11 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   useEffect(() => {
     if (questionInComposer) { questionWasInComposer.current = true; return }
     // Answering removes the focused question; give focus back to the restored composer.
-    if (questionWasInComposer.current && (!document.activeElement || document.activeElement === document.body)) composerTextareaRef.current?.focus({ preventScroll: true })
+    if (questionWasInComposer.current && (!document.activeElement || document.activeElement === document.body)) composerInputRef.current?.focus({ preventScroll: true })
   }, [questionInComposer])
   const isGitWorktree = session.workspaceIsolationKind === 'gitWorktree'
-  const workspaceActionsDisabled = remoteComputerUseDisabled || workspaceActionBusy || Boolean(
+  // Agent or workspace work in progress; branch switching waits for it, independent of remote computer use.
+  const agentWorkInProgress = Boolean(
     acp?.processing ||
     acp?.pendingPermission ||
     acp?.pendingUserInput ||
@@ -2104,6 +2153,11 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     (acp?.unsentDirectPrompts?.length ?? 0) > 0 ||
     cli?.running
   )
+  const workspaceActionsDisabled = remoteComputerUseDisabled || workspaceActionBusy || agentWorkInProgress
+  const branchSwitchDisabled = workspaceActionBusy || agentWorkInProgress
+  const branchSwitchDisabledReason = workspaceActionBusy
+    ? 'Wait for the workspace operation to finish before switching branches.'
+    : 'Wait for the agent to finish before switching branches.'
   const remoteMoveDisabled = workspaceActionBusy || !recoveryHost || recoveryHost.runnerStatus !== 'ready' ||
     session.importedReadOnly || Boolean(acp?.running || cli?.running || acp?.processing || acp?.pendingPermission ||
       acp?.pendingUserInput || (acp?.queuedPrompts?.length ?? 0) > 0 ||
@@ -2326,6 +2380,13 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     })
   }, [staleUnsentEditor, branchingMessageIndex, canRebindUnsentEdit, canBranchRefreshedEdit, editNoticeId])
   useEffect(() => () => { editRecoveryAction.current = null; resolveAppNotice(editNoticeId) }, [editNoticeId])
+  // An edit can keep only the skills the message already carried, so only those draw as pills while editing.
+  const editingSkillEntries = useMemo(() => markdownStoreEntries.filter((entry) => editingMessageAttachments.some((attachment) =>
+    attachment.type === 'markdown-store' && sameSkillPath(entry.filePath, attachment.path ?? attachment.id))), [markdownStoreEntries, editingMessageAttachments])
+  // Skills the original text wrote inline leave with their token, so the edit row shows no chip for them.
+  const inlineEditingSkillIds = useMemo(() => new Set(editingMessageAttachments.filter((attachment) => attachment.type === 'markdown-store' &&
+    retainedSkillFiles([attachment], markdownStoreEntries, editingOriginalText, '').length === 0).map((attachment) => attachment.id)),
+  [editingMessageAttachments, markdownStoreEntries, editingOriginalText])
   const canSaveEdit = !staleUnsentEditor && branchingMessageIndex === null && canChangeProvider && (editingMessageText.trim().length > 0 || editingMessageAttachments.length > 0)
   const unsentActionsDisabled = session.importedReadOnly || !canManageUnsent || branchingMessageIndex !== null || editingMessageIndex !== null
   const unsentReceiptDeleteDisabled = session.importedReadOnly || !canDeleteUnsentReceipt || branchingMessageIndex !== null || editingMessageIndex !== null
@@ -2434,7 +2495,10 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     setBranchingMessageIndex(editingMessageIndex)
     setMessageBranchError('')
     try {
-      const result = await editUnsentMessage(session.id, editingMessageIndex, editingMessageSource.message, editingMessageText, editingMessageAttachments)
+      const keptSkills = new Set(retainedSkillFiles(editingMessageAttachments.filter((attachment) => attachment.type === 'markdown-store'),
+        useAppStore.getState().markdownStoreEntries, editingOriginalText, editingMessageText))
+      const result = await editUnsentMessage(session.id, editingMessageIndex, editingMessageSource.message, editingMessageText,
+        editingMessageAttachments.filter((attachment) => attachment.type !== 'markdown-store' || keptSkills.has(attachment.id)))
       if (!ownsFeedback()) return
       if (!result.ok) {
         setMessageBranchError(result.error || 'Could not save the unsent message. Your edit is kept.')
@@ -2451,7 +2515,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
       if (ownsFeedback()) {
         setBranchingMessageIndex(null)
         window.requestAnimationFrame(() => {
-          if (ownsFeedback()) composerTextareaRef.current?.focus()
+          if (ownsFeedback()) composerInputRef.current?.focus()
         })
       }
     }
@@ -2500,11 +2564,12 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     setBranchingMessageIndex(null)
     setEditingMessageIndex(messageIndex)
     setEditingMessageText(content)
+    setEditingOriginalText(content)
     const message = useAppStore.getState().messages[session.id]?.[messageIndex - historyStartIndex]
     setEditingMessageSource({ kind: 'branch', hadMarkdownStoreAttachments: Boolean(message?.attachments?.some((attachment) => attachment.type === 'markdown-store')) })
     setEditingMessageAttachments([...(message?.attachments ?? [])])
     setMessageBranchError('')
-    composerTextareaRef.current?.focus()
+    composerInputRef.current?.focus()
   }, [session.id, historyStartIndex])
   const beginEditingUnsentMessage = useCallback((messageIndex: number, content: string) => {
     // Anchor the row/resources that produced this rendered action, never a newer same-ID store row.
@@ -2515,9 +2580,10 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     setEditingMessageIndex(messageIndex)
     setEditingMessageSource({ kind: 'unsent', message, owner: session })
     setEditingMessageText(content)
+    setEditingOriginalText(content)
     setEditingMessageAttachments([...(message.attachments ?? [])])
     setMessageBranchError('')
-    composerTextareaRef.current?.focus()
+    composerInputRef.current?.focus()
   }, [historyStartIndex, messages, session.id])
   const removeEditingAttachment = useCallback((id: string, markdownStore: boolean) => {
     setEditingMessageAttachments((current) => current.filter((attachment) => attachment.id !== id || (attachment.type === 'markdown-store') !== markdownStore))
@@ -2606,7 +2672,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     setDictationState('idle')
     setDictationError('')
     if (wasActive) void sendToCEF({ action: 'stopDictation', payload: { dictationId: dictationIdRef.current } })
-    window.setTimeout(() => { if (showComposerRef.current) composerTextareaRef.current?.focus() }, 0)
+    window.setTimeout(() => { if (showComposerRef.current) composerInputRef.current?.focus() }, 0)
   }
 
   // Large attachments are copied from disk in chunks; the native side reports how far each copy has got.
@@ -2894,27 +2960,12 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
       setGoalError('')
     }
   }, [goalOwner])
-  useEffect(() => {
-    if (!goalsPopupOpen) return
-    const dialog = goalsPopupRef.current
-    // Edit mode has already focused the objective field.
-    if (!dialog?.contains(document.activeElement)) dialog?.focus()
-    const onKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (event.defaultPrevented || fromViewportMenu(event) || getTopmostModal() !== dialog) return
-      if (event.key === 'Escape') {
-        event.preventDefault(); event.stopPropagation()
-        // Escape cancels an in-place edit first (never while it saves, so a failed save keeps its draft), then closes the window.
-        if (goalEditingRef.current) { if (!goalMutationInFlightRef.current) setGoalEditing(false) }
-        else setGoalsPopupOwner(null)
-      }
-      else trapModalTab(event)
-    }
-    window.addEventListener('keydown', onKeyDown, true)
-    return () => {
-      window.removeEventListener('keydown', onKeyDown, true)
-      if (!document.activeElement || document.activeElement === document.body || dialog?.contains(document.activeElement)) goalsTriggerRef.current?.focus()
-    }
-  }, [goalsPopupOpen])
+  // Escape cancels an in-place edit first (never while it saves, so a failed save keeps its draft); Dialog then closes the window.
+  const escapeGoalEdit = useCallback(() => {
+    if (!goalEditingRef.current) return false
+    if (!goalMutationInFlightRef.current) setGoalEditing(false)
+    return true
+  }, [])
   const displayedGoalWorkerLabel = session.smallModelMode && displayedGoal?.workerModelId
     ? modelOptionFor(buildModelOptions(providerAcp, displayedGoal.workerModelId, currentProvider, currentProviderId), displayedGoal.workerModelId).label
     : ''
@@ -3014,6 +3065,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   // Slash command palette: typing "/" at the start of an empty-ish draft opens
   // a traversable menu of UAM actions (Codex-style), filtered by what follows.
   const currentMemoryLevel: MemoryLevel = session.memoryLevel ?? ((session.memoryEnabled ?? true) ? 'strict' : 'off')
+  const currentMemoryLevelInForce = memoryLevelInForce(session, defaultMemoryLevel)
   const runMemoryCommand = (level: MemoryLevel) => {
     setSlashIndex(0)
     void setSessionMemoryLevel(session.id, level)
@@ -3026,6 +3078,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
         label: `/${label}`,
         hint: `${entry.title}${entry.sourceProvider ? ` · ${entry.sourceProvider}` : ''}`,
         icon: <FileText size={15} />,
+        insertText: `/${skillCommandName(entry)}`,
         run: () => attachMarkdownStoreEntry(session.id, entry),
       })
       const groupName = (entry: typeof favorites[number]) => entry.group?.split('/').map((part) => part.trim()).filter(Boolean).join('/') || ''
@@ -3076,7 +3129,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
         {
           id: 'memory',
           label: '/memory',
-          hint: `Choose memory level · current: ${currentMemoryLevel}`,
+          hint: `Choose memory level · current: ${memoryLevelLabel(currentMemoryLevelInForce)}`,
           icon: <Brain size={15} />,
           run: () => setDraft('/memory '),
         },
@@ -3085,6 +3138,8 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
         ...groupedSkills(favorites),
       ]
       const usedLabels = new Set(commands.map((command) => command.label.toLowerCase()))
+      // Any library skill's `/command` resolves to that skill at send, so a same-named provider command could never run.
+      for (const entry of markdownStoreEntries) usedLabels.add(`/${skillCommandName(entry)}`)
       for (const command of providerAcp?.availableCommands ?? []) {
         const label = `/${command.name}`
         if (label.toLowerCase() === '/compact' || usedLabels.has(label.toLowerCase())) continue
@@ -3100,7 +3155,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
       return commands
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [session.id, session.providerId, session.modelId, manualCompactionAvailable, providerAcp?.sessionId, providerAcp?.manualCompaction, session.temporaryParentChatId, liveSideChatId, currentMemoryLevel, session.commandSafetyTier, session.reasoningEffort, session.serviceTier, session.serviceTierExplicit, session.computerUseEnabled, session.computerUseTargetId, markdownStoreEntries, providerAcp?.availableCommands, currentModeId, permissionModes, providerSupported, currentProviderName, reasoningOptions, speedOptions, providerVariants, activeGoal?.id, displayedGoal?.id, displayedGoal?.status]
+    [session.id, session.providerId, session.modelId, manualCompactionAvailable, providerAcp?.sessionId, providerAcp?.manualCompaction, session.temporaryParentChatId, liveSideChatId, currentMemoryLevelInForce, session.commandSafetyTier, session.reasoningEffort, session.serviceTier, session.serviceTierExplicit, session.computerUseEnabled, session.computerUseTargetId, markdownStoreEntries, providerAcp?.availableCommands, currentModeId, permissionModes, providerSupported, currentProviderName, reasoningOptions, speedOptions, providerVariants, activeGoal?.id, displayedGoal?.id, displayedGoal?.status]
   )
   const composerReferences = useComposerReferences({ chatId: session.id, ownerKey: `${session.id}:${session.createdAt.getTime()}`,
     disabled: submitting || goalSubmitting || session.importedReadOnly === true, onBusyChange: setReferenceCaptureLoading })
@@ -3118,7 +3173,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     setDraft((current) => current.slice(token.start, token.end) === draft.slice(token.start, token.end)
       ? `${current.slice(0, token.start)}${current.slice(token.end).replace(/^ /, '')}` : current)
     setComposerSelection({ start: token.start, end: token.start })
-    requestAnimationFrame(() => composerTextareaRef.current?.setSelectionRange(token.start, token.start))
+    requestAnimationFrame(() => { if (composerInputRef.current) setComposerInputSelection(composerInputRef.current, token.start) })
   }
   const mentionMatches: SlashCommand[] = mentionQuery === undefined || !activeMentionToken ? [] : [
     ...(['branch', 'worktree'] as const).filter((kind) => kind.startsWith(mentionQuery.toLowerCase())).map((kind) => {
@@ -3165,11 +3220,11 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
         }))
     : memoryLevelQuery !== undefined
       ? MEMORY_LEVEL_OPTIONS
-          .filter((option) => option.id.startsWith(memoryLevelQuery) || option.label.toLowerCase().startsWith(memoryLevelQuery))
+          .filter((option) => option.id.toLowerCase().startsWith(memoryLevelQuery) || option.label.toLowerCase().startsWith(memoryLevelQuery))
           .map((option) => ({
             id: `memory:${option.id}`,
             label: option.label,
-            hint: `${option.id === currentMemoryLevel ? 'Current · ' : ''}${option.detail}`,
+            hint: `${option.id !== currentMemoryLevel ? '' : option.id === 'default' ? `Current: ${memoryLevelLabel(currentMemoryLevelInForce)} · ` : 'Current · '}${option.detail}`,
             icon: <Brain size={15} />,
             run: () => runMemoryCommand(option.id),
           }))
@@ -3219,6 +3274,15 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
       setSlashGroupIndex(0)
       return
     }
+    if (activeSlashToken && command.insertText && !slashSubPalette) {
+      // A skill stays in the sentence as its `/command` token; send resolves it, and the composer draws it as a pill.
+      const replacement = `${command.insertText} `
+      setDraft(replaceSlashAction(draft, activeSlashToken, replacement))
+      setComposerSelection({ start: activeSlashToken.commandStart + replacement.length, end: activeSlashToken.commandStart + replacement.length })
+      setSlashIndex(0)
+      setSlashGroup('')
+      return
+    }
     if (activeSlashToken) {
       const opensSubPalette = !slashSubPalette && ['permission', 'memory', 'reasoning', 'speed', 'variants'].includes(command.id)
       const insertsProviderCommand = !slashSubPalette && command.id.startsWith('acp:')
@@ -3256,7 +3320,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     ? [slashListboxId, ...activeSlashGroups.map((_, index) => `${slashListboxId}-group-${index}`)].join(' ')
     : undefined
 
-  const onComposerKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+  const onComposerKeyDown = (event: KeyboardEvent<HTMLElement>) => {
     if (!showComposerRef.current && editingMessageIndex === null) return
     if (editingMessageIndex !== null) {
       if (event.key === 'Escape') { event.preventDefault(); cancelEditingMessage() }
@@ -3723,27 +3787,25 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   }, [messageMotionAnchor, transcriptRows])
 
   // The memoized input calls these through a ref, so stream renders keep its props equal and skip it.
-  const composerTextareaHandlers: ComposerDraftTextareaHandlers = {
-    onChange: (event) => {
-      if (editingMessageIndex !== null) { setEditingMessageText(event.target.value); return }
-      setDraft(event.target.value, { start: event.target.selectionStart, end: event.target.selectionEnd })
+  const composerInputHandlers: ComposerInputHandlers = {
+    onChange: (value, selection) => {
+      if (editingMessageIndex !== null) { setEditingMessageText(value); return }
+      setDraft(value, selection)
       // Plain typing only reaches ChatView when one of these is open.
       if (slashGroup) setSlashGroup('')
       if (permissionMenuOpen) setPermissionMenuOpen(false)
     },
-    onSelect: (event) => {
+    onSelect: (selection) => {
       const text = draftStore.get().text
-      if (text.includes('/') || text.includes('@')) {
-        setComposerSelection({ start: event.currentTarget.selectionStart, end: event.currentTarget.selectionEnd })
-      }
+      if (text.includes('/') || text.includes('@')) setComposerSelection(selection)
     },
     onKeyDown: onComposerKeyDown,
     // Leaving the input closes the @ list for this word instead of leaving it drawn over the chips.
     onBlur: () => { if (activeMentionToken) setDismissedMention(`${activeMentionToken.start}:${activeMentionToken.query}`) },
     onPaste: (event) => { if (editingMessageIndex === null) onComposerPaste(event) },
   }
-  const composerTextareaHandlersRef = useRef(composerTextareaHandlers)
-  composerTextareaHandlersRef.current = composerTextareaHandlers
+  const composerInputHandlersRef = useRef(composerInputHandlers)
+  composerInputHandlersRef.current = composerInputHandlers
 
   return (
     <FileInspectionProvider chatId={session.id}>
@@ -3802,7 +3864,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
           file={selectedRepositoryFile}
           vcsType={repositoryChanges.activeVcsType}
           comparisonRef={repositoryComparisonRef}
-          comparisonLabel={svnRepositoryReview ? 'Working copy' : repositoryComparisonRef === 'chat' ? 'Since this chat began' : undefined}
+          comparisonLabel={repositoryComparisonRef === 'chat' ? 'Since this chat began' : undefined}
           getDiff={getVcsFileDiff}
           onClose={() => setSelectedRepositoryFile(null)}
         />
@@ -3969,7 +4031,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 font-medium" style={{ borderBottom: '1px solid var(--border)', color: 'var(--text)' }}>
                     <div className="flex min-w-0 items-baseline gap-2">
-                      <span>{svnRepositoryReview ? 'Working copy changes' : 'Changes from this chat'}</span>
+                      <span>Changes from this chat</span>
                       {repositoryChanges && !repositoryChanges.error && (
                         <span className="font-normal" style={{ color: 'var(--text-3)' }}>
                           {repositoryChanges.changedFiles.length} changed file{repositoryChanges.changedFiles.length === 1 ? '' : 's'} · +{repositoryChanges.changedFiles.reduce((total, file) => total + file.additions, 0)} / -{repositoryChanges.changedFiles.reduce((total, file) => total + file.deletions, 0)}
@@ -3992,16 +4054,18 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                   {repositoryChanges?.error && (repositoryBaselineMissing ? (
                     <p role="status" className="px-3 py-2" style={{ color: 'var(--text-2)' }}>Unavailable for this chat. {repositoryChanges.error}</p>
                   ) : (
-                    <div role="alert" className="flex flex-wrap items-center justify-between gap-2 px-3 py-2" style={{ color: 'var(--error)' }}>
-                      <span>Could not read changes. {repositoryChanges.error}</span>
-                      <Button type="button" size="sm" variant="secondary" onClick={() => setRepositoryReviewRetry((count) => count + 1)}>Retry</Button>
-                    </div>
+                    <div className="px-3 pt-2"><Notice tone="error" title="Could not read changes" dismissible={false}
+                      actions={<Button type="button" size="sm" variant="secondary" onClick={() => setRepositoryReviewRetry((count) => count + 1)}>Retry</Button>}>{repositoryChanges.error}</Notice></div>
                   ))}
+                  {repositoryChanges?.warning && !repositoryChanges.error && (
+                    <p role="status" className="px-3 py-2" style={{ color: 'var(--text-2)' }}>{repositoryChanges.warning}</p>
+                  )}
                   {repositoryChanges && (
                     <ChangedFilesTree
                       files={repositoryChanges.changedFiles}
                       selectedPath={selectedRepositoryFile?.path}
                       onOpenFile={setSelectedRepositoryFile}
+                      mergeTrackingPath={isSvnMergeTrackingRow(repositoryChanges, '.') ? '.' : undefined}
                     />
                   )}
                   {isGitWorktree && latestAssistantMessage?.checkpointSha && (
@@ -4056,15 +4120,9 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
         </div>
 
         <div ref={showComposer ? composerDockRef : undefined} className={showComposer ? `uam-composer-dock${composerCentred ? ' uam-composer-dock--centred' : ''}` : 'contents'}>
-        <Overlay open={Boolean(displayedGoal && goalsPopupOpen)} zIndex={1000} onBackdropMouseDown={() => setGoalsPopupOwner(null)}>
-          {displayedGoal && <div ref={goalsPopupRef} id={goalsPopupId} role="dialog" aria-modal="true" aria-label="Chat goals" tabIndex={-1}
-            className="w-full max-w-xl rounded-xl p-4"
-            style={{ maxHeight: 'min(640px, calc(100dvh - 32px))', overflowY: 'auto', background: 'var(--surface)', border: '1px solid var(--border-bright)', boxShadow: 'var(--elev-3)', color: 'var(--text)' }}
-            onMouseDown={(event) => event.stopPropagation()}>
-            <div className="mb-3 flex items-center gap-3">
-              <h2 className="flex-1 text-base font-semibold" style={{ color: 'var(--text)' }}>Goal</h2>
-              <IconButton icon={<X size={17} aria-hidden />} label="Close goal" onClick={() => setGoalsPopupOwner(null)} />
-            </div>
+        <Dialog open={Boolean(displayedGoal && goalsPopupOpen)} zIndex={1000} id={goalsPopupId} panelRef={goalsPopupRef} label="Chat goals" title="Goal" closeLabel="Close goal"
+          onEscape={escapeGoalEdit} onClose={() => setGoalsPopupOwner(null)} finalFocus={() => goalsTriggerRef.current} onMouseDown={(event) => event.stopPropagation()}>
+          {displayedGoal && <>
             <GoalBanner key={goalOwner}
               goal={displayedGoal}
               onComplete={handleCompleteGoal}
@@ -4083,8 +4141,8 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
               editing={goalEditing}
               onEditingChange={setGoalEditing}
             />
-          </div>}
-        </Overlay>
+          </>}
+        </Dialog>
 
         {composerCentred && <div className="uam-composer-region uam-composer-centre-heading">What would you like to work on?</div>}
         <form
@@ -4301,11 +4359,11 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                 </div>
                 <span className="inline-flex min-w-0 items-center gap-1 truncate text-xs" title={workspaceDirectory}>
                   <span className="max-w-[12rem] shrink-0 truncate">{workspaceName}</span>
-                  {(composerBranch || composerChosenBase) && (canSwitchComposerBranch
-                    ? <ChatBranchPicker key={`${composerBranchScope}:${composerVcsType}`} chatId={session.id} branch={composerBranch} vcsType={composerVcsType} disabled={workspaceActionsDisabled} pendingBranch={session.pendingGitBranch} disabledReason="Wait for the agent to finish before switching branches." onSwitched={handleBranchSwitched} />
-                    : <Tooltip label={composerVcsType === 'svn' ? 'SVN folder switching needs a local working copy outside imported, temporary or isolated chats.' : composerChosenBase ? `Starts from ${composerChosenBase}.${composerBranch ? ` Local copy is on ${composerBranch}.` : ''}` : composerBranch}>
-                      <span tabIndex={0} className="inline-flex min-w-0 items-center gap-1 truncate rounded-sm" aria-label={composerVcsType === 'svn' ? `SVN revision ${composerBranch}` : composerChosenBase ? `Base branch ${composerChosenBase}${composerBranch ? `, local copy on ${composerBranch}` : ''}` : `Branch ${composerBranch}`}>
-                        {composerVcsType !== 'svn' && <GitBranch size={12} aria-hidden />}<span className="truncate font-mono">{composerVcsType === 'svn' ? `SVN r${composerBranch}` : composerChosenBase || composerBranch}</span>
+                  {(composerBranch || composerChosenBase) && (!composerChosenBase
+                    ? <ChatBranchPicker key={`${composerBranchScope}:${composerVcsType}`} chatId={session.id} branch={composerBranch} vcsType={composerVcsType} disabled={!canSwitchComposerBranch || branchSwitchDisabled} displayOnly={!canSwitchComposerBranch} pendingBranch={session.pendingGitBranch} disabledReason={composerBranchSwitchReason || branchSwitchDisabledReason} onSwitched={handleBranchSwitched} />
+                    : <Tooltip label={`Starts from ${composerChosenBase}.${composerBranch ? ` Local copy is on ${composerBranch}.` : ''}`}>
+                      <span tabIndex={0} className="inline-flex min-w-0 items-center gap-1 truncate rounded-sm" aria-label={`Base branch ${composerChosenBase}${composerBranch ? `, local copy on ${composerBranch}` : ''}`}>
+                        <GitBranch size={12} aria-hidden /><span className="truncate font-mono">{composerChosenBase}</span>
                       </span>
                     </Tooltip>)}
                   {isGitWorktree && <span className="uam-composer-workspace-tab__badge">Worktree</span>}
@@ -4389,6 +4447,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
             {editingMessageIndex === null && <ComposerReferenceChips key={`${session.id}:${session.createdAt.getTime()}`} references={composerReferences} />}
             {editingMessageIndex === null && (markdownStoreAttachments.length > 0 || composerAttachments.length > 0) && (
               <div className="flex flex-wrap gap-2 px-3 pt-3">
+                {/* Only a skill the library list has not loaded yet waits here; the rest are inline tokens in the draft. */}
                 {markdownStoreAttachments.map((entry) => (
                   <ContextChip
                     key={entry.filePath}
@@ -4423,11 +4482,11 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
             )}
             {slashOpen && (
                 <ViewportMenu
-                  anchorRef={composerTextareaRef}
+                  anchorRef={composerInputRef}
                   side="top"
                   id={slashListboxId}
                   className="overflow-hidden rounded-lg animate-fade-in"
-                  style={{ width: composerTextareaRef.current?.getBoundingClientRect().width ?? 320, border: '1px solid var(--border-bright)', background: 'var(--surface)', boxShadow: 'var(--elev-3)' }}
+                  style={{ width: composerInputRef.current?.getBoundingClientRect().width ?? 320, border: '1px solid var(--border-bright)', background: 'var(--surface)', boxShadow: 'var(--elev-3)' }}
                   role="listbox"
                   aria-label={permissionModeQuery !== undefined ? 'Permission modes' : codexOptionKind === 'reasoning' ? 'Reasoning options' : codexOptionKind === 'speed' ? 'Speed options' : OPENCODE_ENABLED && variantQuery !== undefined ? 'OpenCode variants' : mentionQuery !== undefined ? 'Context references' : 'Slash commands'}
                 >
@@ -4521,11 +4580,11 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                 onSelectUamAgent={(agentId) => void setSessionUamAgent(session.id, agentId)}
               />}
 
-            <ComposerDraftTextarea
+            <ComposerRichInput
               draftStore={draftStore}
               editingText={editingMessageIndex !== null ? editingMessageText : null}
-              textareaRef={composerTextareaRef}
-              handlersRef={composerTextareaHandlersRef}
+              inputRef={composerInputRef}
+              handlersRef={composerInputHandlersRef}
               ariaLabel={editingMessageIndex !== null ? "Edit message" : undefined}
               placeholder={`Message ${currentProviderName} · / for commands · @ for context`}
               disabled={dictationActive || session.importedReadOnly === true || branchingMessageIndex !== null}
@@ -4533,11 +4592,12 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
               ariaExpanded={slashOpen}
               ariaControls={controlledSlashMenuIds}
               ariaActiveDescendant={activeSlashOptionId}
+              skillEntries={editingMessageIndex !== null ? editingSkillEntries : markdownStoreEntries}
             />
             </div>
             {editingMessageIndex !== null && (
               <div className="flex flex-wrap items-center justify-end gap-2 px-3 pb-2">
-                {editingMessageAttachments.map((attachment) => (
+                {editingMessageAttachments.filter((attachment) => !inlineEditingSkillIds.has(attachment.id)).map((attachment) => (
                   <div key={`${attachment.type === 'markdown-store' ? 'skill' : 'native'}:${attachment.id}`} className="inline-flex items-center gap-1">
                     <AttachmentList attachments={[attachment]} chatId={session.id} nativeMessageIndex={messages[editingMessageIndex - historyStartIndex]?.nativeMessageIndex} />
                     <IconButton icon={<X size={14} />} label={`Remove ${attachment.name} from edited message`} disabled={branchingMessageIndex !== null} onClick={() => removeEditingAttachment(attachment.id, attachment.type === 'markdown-store')} />
@@ -4593,6 +4653,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
               computerUseMode={computerUseMode}
               computerUseAwaitingTarget={computerUseMode && !session.computerUseTargetId}
               memoryLevel={currentMemoryLevel}
+              memoryLevelInForce={currentMemoryLevelInForce}
               defaultMemoryLevel={defaultMemoryLevel}
               smallModelMode={session.smallModelMode ?? false}
               modelOpen={modelOpen}
@@ -4639,7 +4700,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
               onCancelTurn={cancelLiveTurn}
               onSendAlternate={() => {
                 void submit(undefined, undefined, !useAppStore.getState().steerActiveTurnOnSend)
-                composerTextareaRef.current?.focus({ preventScroll: true })
+                composerInputRef.current?.focus({ preventScroll: true })
               }}
               onAttachFile={pickAttachmentFiles}
               onOpenMarkdownStore={() => void openMarkdownStore()}

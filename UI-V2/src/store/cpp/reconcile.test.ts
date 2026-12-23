@@ -46,6 +46,15 @@ const message: CppMessage = {
   createdAt: '2026-01-01T00:00:00.000Z',
 }
 
+describe('branchSwitchSystems sanitization', () => {
+  it('keeps only string system ids and leaves an older backend absent', () => {
+    expect(sanitizeCppSettings({ branchSwitchSystems: ['git', 'svn'] }).branchSwitchSystems).toEqual(['git', 'svn'])
+    expect(sanitizeCppSettings({ branchSwitchSystems: ['git', 3, null] }).branchSwitchSystems).toEqual(['git'])
+    expect(sanitizeCppSettings({ branchSwitchSystems: 'git' }).branchSwitchSystems).toBeUndefined()
+    expect(sanitizeCppSettings({}).branchSwitchSystems).toBeUndefined()
+  })
+})
+
 describe('reconcileCppMessages attachments', () => {
   it('adopts a persisted unsent discard without changing its native position or delivery flag', () => {
     const original = sanitizeCppMessage({ ...message, acpPromptNotSent: true })!

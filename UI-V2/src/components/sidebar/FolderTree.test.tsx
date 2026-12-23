@@ -6,11 +6,18 @@ import { useAppStore } from '../../store/useAppStore'
 import { APP_FAILURE_EVENT } from '../../utils/appFailure'
 import type { Folder, Session } from '../../types/session'
 import { FolderTree } from './FolderTree'
+import { cancelNewChatComposerFocus, startNewChatInFolder } from './startNewChatInFolder'
+import { sanitizeProviderChatDefaults } from '../../store/cpp/sanitizers'
 
 const stubRect = (element: HTMLElement, top: number, height: number) =>
   vi.spyOn(element, 'getBoundingClientRect').mockReturnValue({ top, bottom: top + height, height, left: 0, right: 100, width: 100, x: 0, y: top, toJSON: () => ({}) })
 const pointer = (target: EventTarget, type: string, clientX: number, clientY: number) =>
   target.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, clientX, clientY, button: 0, buttons: type === 'pointerup' ? 0 : 1 }))
+/** Answers the drag's hit-test with `under(x, y)` for the rest of the test; jsdom has no layout to hit. */
+const pointAt = (under: (x: number, y: number) => Element | null) => {
+  Object.defineProperty(document, 'elementFromPoint', { configurable: true, value: under })
+  onTestFinished(() => { delete (document as { elementFromPoint?: unknown }).elementFromPoint })
+}
 /** A drag swallows the click that follows its release until the next task; let that pass before later clicks. */
 const releaseClickGuard = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)) })
 import { chatGridLeaves, defaultChatGridLayout, readChatGridLayout, setChatInLeaf, splitChatLeaf, subscribeChatGridLayout, writeChatGridLayout, type ChatGridLayout } from '../../utils/chatGridStorage'
@@ -31,6 +38,7 @@ const originalSetActiveSession = useAppStore.getState().setActiveSession
 const originalSetSidebarChatOrder = useAppStore.getState().setSidebarChatOrder
 const originalDeleteFolder = useAppStore.getState().deleteFolder
 const originalDeleteFolders = useAppStore.getState().deleteFolders
+const originalAddSession = useAppStore.getState().addSession
 
 function makeFolder(): Folder {
   return {
@@ -84,6 +92,7 @@ describe('FolderTree', () => {
       workspaceFolderRecoveryError: '',
       workspaceDeletionError: '',
       addFolder: originalAddFolder,
+      addSession: originalAddSession,
       listRemoteDirectories: originalListRemoteDirectories,
     })
   })
@@ -1041,6 +1050,7 @@ describe('FolderTree', () => {
     expect(pinned().map((row) => row.dataset.sortId)).toEqual(['chat-1', 'chat-2', 'chat-3'])
     pinned().forEach((row, index) => stubRect(row, index * 30, 30))
     const [first, second, third] = pinned()
+    pointAt(() => second)
     // Pinned rows drag by pointer, not by the native split-pane drag.
     expect(first.draggable).toBe(false)
 
@@ -1159,6 +1169,7 @@ describe('FolderTree', () => {
     const pinned = () => [...host.querySelectorAll<HTMLElement>('#pinned-chat-list [data-sort-id]')]
     pinned().forEach((row, index) => stubRect(row, index * 30, 30))
     const [first, second, third] = pinned()
+    pointAt(() => second)
     act(() => pointer(first.querySelector('[data-session-id]')!, 'pointerdown', 10, 10))
     act(() => pointer(document, 'pointermove', 10, 85))
     await act(async () => { pointer(document, 'pointerup', 10, 85); await Promise.resolve() })
@@ -1185,16 +1196,19 @@ describe('FolderTree', () => {
     const pane = document.createElement('div')
     pane.dataset.leafId = leafId
     document.body.appendChild(pane)
-    Object.defineProperty(document, 'elementFromPoint', { configurable: true, value: () => pane })
+    const list = host.querySelector<HTMLElement>('#pinned-chat-list')!
+    pointAt((x) => x > 200 ? pane : list)
     try {
       const row = host.querySelector<HTMLElement>('#pinned-chat-list [data-sort-id="chat-2"]')!
       act(() => pointer(row.querySelector('[data-session-id]')!, 'pointerdown', 10, 10))
       act(() => pointer(document, 'pointermove', 400, 10))
       expect(pane.hasAttribute('data-pointer-drop')).toBe(true)
+      // The sidebar clips the lifted row, so the chat's title follows the pointer over the pane.
+      expect(document.querySelector('.uam-sb-drag-chip')?.textContent).toBe('Chat 2')
       await act(async () => { pointer(document, 'pointerup', 400, 10); await Promise.resolve() })
       expect(pane.hasAttribute('data-pointer-drop')).toBe(false)
+      expect(document.querySelector('.uam-sb-drag-chip')).toBeNull()
     } finally {
-      delete (document as { elementFromPoint?: unknown }).elementFromPoint
       pane.remove()
     }
     unsubscribe()
@@ -1204,6 +1218,91 @@ describe('FolderTree', () => {
     await releaseClickGuard()
     useAppStore.setState({ setActiveSession: originalSetActiveSession })
 
+    act(() => root.unmount())
+    host.remove()
+  })
+
+  it('holds the Pinned order off the list and saves nothing when a chat is dropped off its list and off a pane', async () => {
+    const settled = new Date(now).toISOString()
+    const setSidebarChatOrder = vi.fn(async () => true)
+    useAppStore.setState({ sessions: [1, 2, 3].map((index) => ({ ...makeSession(index), isPinned: true, settledAt: settled })), setSidebarChatOrder })
+    onTestFinished(() => useAppStore.setState({ setSidebarChatOrder: originalSetSidebarChatOrder }))
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    act(() => root.render(<FolderTree searchQuery="" />))
+    const pinned = () => [...host.querySelectorAll<HTMLElement>('#pinned-chat-list [data-sort-id]')]
+    pinned().forEach((row, index) => stubRect(row, index * 30, 30))
+    const [first, second, third] = pinned()
+    // A pane's title strip or resize handle, or the gap beside the sidebar: neither the list nor a pane.
+    const elsewhere = document.createElement('div')
+    document.body.appendChild(elsewhere)
+    pointAt((x) => x > 200 ? elsewhere : second)
+
+    act(() => pointer(first.querySelector('[data-session-id]')!, 'pointerdown', 10, 10))
+    act(() => pointer(document, 'pointermove', 10, 85))
+    expect(second.style.transform).toBe('translate3d(0, -30px, 0)')
+    // Leaving the list puts the siblings back rather than sorting by the pointer's height.
+    act(() => pointer(document, 'pointermove', 400, 85))
+    expect([second, third].map((row) => row.style.transform)).toEqual(['', ''])
+    expect(document.querySelector('.uam-sb-drag-chip')?.textContent).toBe('Chat 1')
+    await act(async () => { pointer(document, 'pointerup', 400, 85); await Promise.resolve() })
+
+    expect(setSidebarChatOrder).not.toHaveBeenCalled()
+    expect(pinned().map((row) => row.dataset.sortId)).toEqual(['chat-1', 'chat-2', 'chat-3'])
+    expect(first.hasAttribute('data-sort-dragging')).toBe(false)
+    expect(document.querySelector('.uam-sb-drag-chip')).toBeNull()
+    expect(host.querySelector('[data-testid="sidebar-move-status"]')?.textContent).toBe('Move of Chat 1 cancelled')
+    await releaseClickGuard()
+    elsewhere.remove()
+    act(() => root.unmount())
+    host.remove()
+  })
+
+  it('still sorts a Pinned chat to first place when the pointer overshoots onto the section header', async () => {
+    const settled = new Date(now).toISOString()
+    useAppStore.setState({ sessions: [1, 2, 3].map((index) => ({ ...makeSession(index), isPinned: true, settledAt: settled })) })
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    act(() => root.render(<FolderTree searchQuery="" />))
+    const pinned = () => [...host.querySelectorAll<HTMLElement>('#pinned-chat-list [data-sort-id]')]
+    pinned().forEach((row, index) => stubRect(row, index * 30, 30))
+    const header = host.querySelector('[data-testid="pinned-chats"]')!.firstElementChild!
+    expect(header.closest('#pinned-chat-list')).toBeNull()
+    pointAt(() => header)
+
+    act(() => pointer(pinned()[2].querySelector('[data-session-id]')!, 'pointerdown', 10, 70))
+    act(() => pointer(document, 'pointermove', 10, -10))
+    await act(async () => { pointer(document, 'pointerup', 10, -10); await Promise.resolve() })
+
+    expect(useAppStore.getState().sidebarPinnedChatOrder).toEqual(['chat-3', 'chat-1', 'chat-2'])
+    expect(host.querySelector('[data-testid="sidebar-move-status"]')?.textContent).toBe('Chat 3 moved to position 1 of 3')
+    await releaseClickGuard()
+    act(() => root.unmount())
+    host.remove()
+  })
+
+  it('reorders Active chats by drag', async () => {
+    const recent = (index: number) => { const at = new Date(Date.now() - index * 60_000); return { ...makeSession(index), createdAt: at, updatedAt: at, lastOpenedAt: at } }
+    useAppStore.setState({ sessions: [recent(1), recent(2)], sidebarActiveChatOrder: [] })
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    act(() => root.render(<FolderTree searchQuery="" />))
+    const active = () => [...host.querySelectorAll<HTMLElement>('#active-chat-list [data-sort-id]')]
+    active().forEach((row, index) => stubRect(row, index * 30, 30))
+    const [first, second] = active()
+    pointAt(() => second)
+
+    act(() => pointer(first.querySelector('[data-session-id]')!, 'pointerdown', 10, 10))
+    act(() => pointer(document, 'pointermove', 10, 55))
+    expect(second.style.transform).toBe('translate3d(0, -30px, 0)')
+    await act(async () => { pointer(document, 'pointerup', 10, 55); await Promise.resolve() })
+
+    expect(useAppStore.getState().sidebarActiveChatOrder).toEqual(['chat-2', 'chat-1'])
+    expect(active().map((row) => row.dataset.sortId)).toEqual(['chat-2', 'chat-1'])
+    await releaseClickGuard()
     act(() => root.unmount())
     host.remove()
   })
@@ -2012,9 +2111,9 @@ describe('FolderTree', () => {
     act(() => trigger.click())
     const menu = document.body.querySelector('[role="menu"][aria-label="Project actions"]')
     expect(trigger.getAttribute('aria-expanded')).toBe('true')
-    expect(document.activeElement?.textContent).toContain('New chat')
+    expect(document.activeElement?.textContent).toBe('New chat in Project')
     act(() => document.activeElement?.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true })))
-    expect(document.activeElement?.textContent).toContain('Review chats')
+    expect(document.activeElement?.textContent).toBe('New chat with options…')
     act(() => document.activeElement?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
     expect(document.body.contains(menu)).toBe(false)
     expect(document.activeElement).toBe(trigger)
@@ -2246,21 +2345,134 @@ describe('FolderTree', () => {
 	  host.remove()
 	})
 
-  it('opens the shared new-chat flow from the folder context menu', () => {
-    const host = document.createElement('div')
-    document.body.appendChild(host)
-    const root = createRoot(host)
-    act(() => root.render(<FolderTree searchQuery="" />))
+  describe('New chat from the folder menu', () => {
+    const provider = (id: string, name: string, supportsStructured = true) => ({ id, name, shortName: name, color: '', description: '', supportsCli: true, supportsStructured, structuredProtocol: 'acp' as const })
+    const readiness = (status: string) => ({ providerId: 'codex-cli', installedVersion: '1.0.0', selectedVersion: '1.0.0', availableVersions: [], preferredVersion: '1.0.0', status, message: '', running: false, lastCommand: '', lastOutput: '' })
+    const openMenu = () => {
+      const host = document.createElement('div')
+      document.body.appendChild(host)
+      const root = createRoot(host)
+      act(() => root.render(<FolderTree searchQuery="" />))
+      act(() => host.querySelector('[data-testid="folder-row-project"]')?.firstElementChild?.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true })))
+      onTestFinished(() => { act(() => root.unmount()); host.remove() })
+      return Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="menu"][aria-label="Project actions"] button'))
+    }
+    const clickFolderMenuItem = async (label: string) => {
+      const item = openMenu().find((button) => button.textContent === label)
+      expect(item).toBeTruthy()
+      await act(async () => { item!.click(); await Promise.resolve(); await Promise.resolve() })
+    }
+    const expectDialog = () => expect(useAppStore.getState()).toMatchObject({ isNewChatModalOpen: true, newChatFolderId: 'project' })
+    beforeEach(() => {
+      useAppStore.setState({
+        providers: [provider('claude-cli', 'Claude'), provider('codex-cli', 'Codex')],
+        providerAvailability: [],
+        defaultNewChatProviderId: 'codex-cli',
+        providerChatDefaults: { 'codex-cli': { ...sanitizeProviderChatDefaults(null), modelId: 'gpt-default' } },
+        cliVersionManager: { providers: [] },
+      })
+      onTestFinished(cancelNewChatComposerFocus)
+    })
 
-    const folderHeader = host.querySelector('[data-testid="folder-row-project"]')?.firstElementChild
-    act(() => folderHeader?.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true })))
-    const newChat = Array.from(document.body.querySelectorAll('button')).find((button) => button.textContent?.includes('New chat'))
-    act(() => newChat?.click())
+    it('starts a blank chat in a local folder with the default provider and model, skipping the dialog', async () => {
+      await clickFolderMenuItem('New chat in Project')
+      const state = useAppStore.getState()
+      const created = state.sessions.find((session) => session.id === state.activeSessionId)!
+      expect(created).toMatchObject({ name: 'New chat', folderId: 'project', providerId: 'codex-cli', modelId: 'gpt-default', executionHostId: 'local' })
+      expect(state.isNewChatModalOpen).toBe(false)
+    })
 
-    expect(useAppStore.getState()).toMatchObject({ isNewChatModalOpen: true, newChatFolderId: 'project' })
+    it('opens the dialog for a remote folder and offers no separate options item', async () => {
+      const addSession = vi.fn(() => Promise.resolve(true))
+      useAppStore.setState((state) => ({
+        addSession,
+        executionHosts: [...state.executionHosts, { ...state.executionHosts[0], id: 'ssh-a', label: 'Remote A', transport: 'ssh' as const }],
+        folders: [{ ...makeFolder(), executionHostId: 'ssh-a' }],
+      }))
+      expect(openMenu().some((button) => button.textContent === 'New chat with options…')).toBe(false)
+      await clickFolderMenuItem('New chat in Project')
+      expect(addSession).not.toHaveBeenCalled()
+      expectDialog()
+    })
 
-    act(() => root.unmount())
-    host.remove()
+    it('opens the dialog for a workspace without a directory', async () => {
+      const addSession = vi.fn(() => Promise.resolve(true))
+      useAppStore.setState({ addSession, folders: [{ ...makeFolder(), directory: ' ' }] })
+      await clickFolderMenuItem('New chat in Project')
+      expect(addSession).not.toHaveBeenCalled()
+      expectDialog()
+    })
+
+    it.each([
+      { caseName: 'known-incompatible', state: { cliVersionManager: { providers: [readiness('known-incompatible')] } } },
+      { caseName: 'installing', state: { cliVersionManager: { providers: [readiness('installing')] } } },
+      { caseName: 'confirmed missing', state: { cliVersionManager: { providers: [readiness('unavailable')] } } },
+      { caseName: 'terminal-only', state: { providers: [provider('claude-cli', 'Claude'), provider('codex-cli', 'Codex', false)] } },
+    ])('opens the dialog when the default provider is $caseName', async ({ state }) => {
+      const addSession = vi.fn(() => Promise.resolve(true))
+      useAppStore.setState({ addSession, ...state })
+      await clickFolderMenuItem('New chat in Project')
+      expect(addSession).not.toHaveBeenCalled()
+      expectDialog()
+    })
+
+    it('uses the first offered provider when the default is switched off on this computer', async () => {
+      const addSession = vi.fn(() => Promise.resolve(true))
+      useAppStore.setState({ addSession, providerAvailability: [{ providerId: 'codex-cli', executionHostId: 'local', enabled: false }] })
+      await clickFolderMenuItem('New chat in Project')
+      expect(addSession).toHaveBeenCalledWith('New chat', 'project', 'claude-cli', '', '')
+      expect(useAppStore.getState().isNewChatModalOpen).toBe(false)
+    })
+
+    it('reports a failed creation and falls back to the dialog', async () => {
+      const addSession = vi.fn(() => Promise.resolve(false))
+      const failures: string[] = []
+      const listener = (event: Event) => failures.push((event as CustomEvent<{ message: string }>).detail.message)
+      window.addEventListener(APP_FAILURE_EVENT, listener)
+      onTestFinished(() => window.removeEventListener(APP_FAILURE_EVENT, listener))
+      useAppStore.setState({ addSession })
+      await clickFolderMenuItem('New chat in Project')
+      expect(addSession).toHaveBeenCalledWith('New chat', 'project', 'codex-cli', 'gpt-default', '')
+      expect(failures).toEqual(['Could not create a chat in Project.'])
+      expectDialog()
+    })
+
+    it('ignores a second request for the same folder while the first is creating', async () => {
+      let finish!: (created: boolean) => void
+      const addSession = vi.fn(() => new Promise<boolean>((resolve) => { finish = resolve }))
+      useAppStore.setState({ addSession })
+      const first = startNewChatInFolder('project')
+      await expect(startNewChatInFolder('project')).resolves.toBe(false)
+      finish(true)
+      await expect(first).resolves.toBe(true)
+      expect(addSession).toHaveBeenCalledTimes(1)
+      expect(useAppStore.getState().isNewChatModalOpen).toBe(false)
+    })
+
+    it.each([false, true])('focuses the created chat composer unless a key is pressed first (key pressed: %s)', async (keyPressed) => {
+      const pane = document.createElement('div')
+      pane.className = 'uam-chat-pane'
+      pane.dataset.focused = 'true'
+      const composer = document.createElement('div')
+      composer.className = 'uam-composer-input'
+      composer.setAttribute('contenteditable', 'true')
+      composer.tabIndex = 0
+      pane.appendChild(composer)
+      document.body.appendChild(pane)
+      onTestFinished(() => pane.remove())
+      await expect(startNewChatInFolder('project')).resolves.toBe(true)
+      if (keyPressed) window.dispatchEvent(new KeyboardEvent('keydown', { key: 'a' }))
+      for (let i = 0; i < 3; i++) await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
+      expect(document.activeElement === composer).toBe(!keyPressed)
+    })
+
+    it('keeps the dialog reachable as New chat with options', async () => {
+      const addSession = vi.fn(() => Promise.resolve(true))
+      useAppStore.setState({ addSession })
+      await clickFolderMenuItem('New chat with options…')
+      expect(addSession).not.toHaveBeenCalled()
+      expectDialog()
+    })
   })
 
   it('opens native history review from the folder context menu', () => {

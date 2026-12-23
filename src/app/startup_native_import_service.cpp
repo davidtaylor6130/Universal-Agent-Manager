@@ -210,14 +210,19 @@ namespace uam
 		const Scanner local = m_scanner ? std::move(m_scanner) : Scanner([](const StartupNativeImportScanRequest& request, std::stop_token stop)
 		{
 			return ChatHistorySyncService().DiscoverProviderChatsForFolder({}, request.open_code_profile && request.open_code_local_enabled ? &*request.open_code_profile : nullptr,
-			    stop, request.open_code_offset, request.open_code_only, request.open_code_remaining, request.open_code_list_fingerprint);
+			    stop, request.open_code_offset, request.open_code_only, request.open_code_remaining, request.open_code_list_fingerprint, {}, {}, {}, request.known_native_keys.get());
 		});
 		if (!remote_scanner) remote_scanner = [](const StartupNativeImportRemoteScope& scope, const ProviderProfile* profile, ChatHistorySyncService::RemoteHistoryScanContext& host_scan, std::stop_token stop)
 		{
-			return ChatHistorySyncService().DiscoverRemoteProviderChatsForFolder(scope.folder, scope.host, profile, stop, &host_scan);
+			return ChatHistorySyncService().DiscoverRemoteProviderChatsForFolder(scope.folder, scope.host, profile, stop, &host_scan, scope.known_native_keys.get());
 		};
-		m_scanner = [local, remote = std::move(remote_scanner), retry](const StartupNativeImportScanRequest& request, std::stop_token stop)
+		m_scanner = [local, remote = std::move(remote_scanner), retry](const StartupNativeImportScanRequest& launched, std::stop_token stop)
 		{
+			// Deletion and decline records are read here, off the app thread, once per scan.
+			StartupNativeImportScanRequest request = launched;
+			if (request.saved_native_keys)
+				request.known_native_keys = std::make_shared<const std::unordered_set<std::string>>(ChatHistorySyncService().KnownNativeImportKeys(*request.saved_native_keys, request.data_root));
+			for (StartupNativeImportRemoteScope& scope : request.remote_scopes) scope.known_native_keys = request.known_native_keys;
 			ChatHistorySyncService::LocalHistoryDiscovery discovery = request.remote_only ? ChatHistorySyncService::LocalHistoryDiscovery{} : local(request, stop);
 			std::vector<std::vector<const StartupNativeImportRemoteScope*>> hosts;
 			for (const StartupNativeImportRemoteScope& scope : request.remote_scopes)
@@ -446,10 +451,13 @@ namespace uam
 	std::future<StartupNativeImportService::ScanOutcome> StartupNativeImportService::LaunchScan(const AppState& app, StartupNativeImportScanRequest request)
 	{
 		auto snapshot = std::make_shared<const StartupNativeImportPlanningSnapshot>(CapturePlanningSnapshot(app));
-		return std::async(std::launch::async, [scanner = m_scanner, request = std::move(request), stop = m_stop.get_token(), snapshot = std::move(snapshot)]()
+		return std::async(std::launch::async, [scanner = m_scanner, request = std::move(request), stop = m_stop.get_token(), snapshot = std::move(snapshot)]() mutable
 		{
 			uam::platform::LowerCurrentThreadToBackgroundPriority();
 			const uam::platform::ScopedChildProcessClass background_children(uam::platform::ChildProcessClass::Background);
+			// Import keys resolve workspace paths, so they are made here from the planning snapshot, never on the app thread.
+			request.saved_native_keys = std::make_shared<const std::unordered_set<std::string>>(ChatHistorySyncService::SavedNativeImportKeys(snapshot->app));
+			request.data_root = snapshot->app.data_root;
 			ScanOutcome outcome;
 			outcome.discovery = scanner(request, stop);
 			// Filtering, owner resolution, identity keys and workspace planning all probe the file system; keep them here.
@@ -559,7 +567,7 @@ namespace uam
 			const auto existing = std::ranges::find_if(request.remote_scopes, [&](const StartupNativeImportRemoteScope& scope) { return scope.host.id == host->id; });
 			const std::shared_ptr<StartupNativeImportRemoteScanGate> gate = existing == request.remote_scopes.end()
 			    ? std::make_shared<StartupNativeImportRemoteScanGate>() : existing->gate;
-			request.remote_scopes.push_back({folder, *host, gate, std::make_shared<std::atomic<bool>>(false), 0, provider_availability::IsEnabled(app.settings, provider_ids::kOpenCodeCli, host->id)});
+			request.remote_scopes.push_back({folder, *host, gate, std::make_shared<std::atomic<bool>>(false), 0, provider_availability::IsEnabled(app.settings, provider_ids::kOpenCodeCli, host->id), {}});
 		}
 		if (include_remote) m_remote_scopes = request.remote_scopes;
 		m_scan_request = request;
@@ -921,7 +929,8 @@ namespace uam
 			return std::ranges::find(result.confirmed_empty_native_keys, chat_identity::NativeIdentityKeyForHistoryImport(candidate.chat)) != result.confirmed_empty_native_keys.end();
 		});
 		m_omitted_error_count += result.omitted_error_count;
-		for (const std::string& error : result.errors) AddError(error);
+		// A sub-chat's title can be its first prompt, so that failure is already logged by its session id instead.
+		for (const std::string& error : result.errors) AddError(error, !error.starts_with("Sub-chat \""));
 		if (!m_import.Pending()) FinishImport(app);
 		return result.imported_count > 0 || !result.errors.empty() || result.omitted_error_count > 0 || m_phase != "importing";
 	}
@@ -1083,6 +1092,8 @@ namespace uam
 			return false;
 		};
 		if (m_phase != "ready" || generation != m_generation) return reject("The history list changed; review the current list.");
+		// Imports wait for fenced chats, and another try at the deletion waits for imports: neither would ever finish.
+		if (app.pending_deletion && !app.pending_deletion->open_chat_ids.empty()) return reject("Finish the earlier deletion first: choose Try again in its notification.");
 		if (import_all && (!selected_ids.empty() || !declined_ids.empty())) return reject("Import all cannot be combined with selected decisions.");
 		std::vector<std::string> selected_candidates = selected_ids;
 		if (import_all)
@@ -1219,6 +1230,7 @@ namespace uam
 	{
 		// Only a scan the user started brings in sub-chats of chats already in UAM, once, when that scan settles. Startup
 		// never adds chats nobody asked for, and neither does a background remote retry that follows a manual scan.
+		if (app.pending_deletion && !app.pending_deletion->open_chat_ids.empty()) return false; // It would hold up another try at the deletion.
 		if (!std::exchange(m_backfill_due, false) || m_children.empty() || !m_selected.empty() || m_import.Pending()) return false;
 		const bool planned = PlannedKeysCurrent(app);
 		const std::unordered_map<std::string, ChatSession*> saved = SavedChatsNamedByChildren(app, planned);

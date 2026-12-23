@@ -86,6 +86,21 @@ with tempfile.TemporaryDirectory(prefix="uam-svn-composer-@") as temporary:
     lowest, highest = revisions(working_copy)
     assert lowest == highest, "the pinned switch must leave one revision across the working copy, not %d to %d" % (lowest, highest)
 
+    # Default branch recency (#520): a standard trunk/branches layout where the older branch was changed most recently.
+    standard = root / "standard"
+    subprocess.run(["svnadmin", "create", str(standard)], check=True, timeout=30)
+    standard_url = standard.as_uri()
+    run("mkdir", standard_url + "/trunk", standard_url + "/branches", "-m", "standard layout")
+    run("copy", standard_url + "/trunk", standard_url + "/branches/older", "-m", "older branch")
+    run("copy", standard_url + "/trunk", standard_url + "/branches/newer", "-m", "newer branch")
+    older_edit = root / "older-edit"
+    run("checkout", standard_url + "/branches/older", "older-edit", cwd=root)
+    (older_edit / "work.txt").write_text("latest work\n")
+    run("add", str(older_edit / "work.txt") + "@")
+    run("commit", str(older_edit) + "@", "-m", "latest work on the older branch")
+    run("checkout", standard_url + "/trunk", "recency copy", cwd=root)
+    subprocess.run([str(binary), "--recency-integration", str(root / "recency copy"), str(config)], check=True, timeout=120)
+
     if posix:
         # A non-ASCII working copy with no locale in the launch environment: it fails without the shared SVN environment
         # (the control), then discovers, switches and refuses exactly like the ASCII copy with it.

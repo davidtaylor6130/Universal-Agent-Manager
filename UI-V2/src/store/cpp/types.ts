@@ -85,8 +85,21 @@ export interface NewChatWorktreeContext {
   expectedExecutionHostId: string
 }
 
+/** The SVN working copy as a branch listing read it; native switching refuses it once anything has changed. */
+export interface SvnBranchContext {
+  directory: string
+  url: string
+  repository: string
+  uuid: string
+  revision: string
+  parent: string
+  repositoryRevision: string
+}
+
 export interface CreateSessionOptions extends Partial<NewChatWorktreeContext> {
   gitBaseBranch?: string
+  /** SVN starting branch: the new chat's working copy is switched to `path` (from that listing) right after creation. */
+  svnBranch?: { path: string; context: SvnBranchContext }
 }
 
 export interface CppChat {
@@ -123,6 +136,8 @@ export interface CppChat {
   serviceTierExplicit?: boolean
   approvalMode?: string
   uamAgentId?: string
+  /** Custom ACP agent the chat chose; absent uses the first agent in Settings. */
+  customAcpAgentId?: string
   uamControlEnabled?: boolean
   commandSafetyTier?: 'off' | 'acceptEdits' | 'aiReview' | 'yolo'
   computerUseEnabled?: boolean
@@ -136,6 +151,7 @@ export interface CppChat {
   computerUse?: ComputerUseState
   memoryEnabled?: boolean
   memoryLevel?: MemoryLevel
+  memoryLevelInForce?: MemoryLevel
   smallModelMode?: boolean
   memoryLastProcessedMessageCount?: number
   memoryLastProcessedAt?: string
@@ -375,6 +391,13 @@ export interface AcpPendingUserInput {
   questions: AcpUserInputQuestion[]
   /** UAM-control `secret_request`: the value is typed into the card and goes straight to native, never into this state. */
   secretRequest?: AcpSecretRequest
+  /** UAM-control `svn_publish` card (#521): exactly the commits and SVN path Allow approves; the question text is the fallback. */
+  svnPublish?: AcpSvnPublishCard
+}
+
+export interface AcpSvnPublishCard {
+  svnPath: string
+  commits: Array<{ commit: string; subject: string; files: string[] }>
 }
 
 export interface AcpSecretRequest {
@@ -852,6 +875,8 @@ export interface VcsStorageSettings {
   svnUpdateBeforeChat: boolean
   /** Repositories that do not use trunk/branches/tags; display only. */
   svnRepositoryLayouts: SvnRepositoryLayout[]
+  /** Local workspace directories whose chats work in Git and cross to SVN only through Pull and Publish. */
+  svnGitMirrorWorkspaces: string[]
   gitPortMethod: 'patch' | 'merge' | 'squash'
   worktreeCleanupEnabled: boolean
   worktreeRetentionDays: number
@@ -921,6 +946,8 @@ export interface CppSettings extends VoiceInputSettings, Partial<VcsStorageSetti
 
   /** Backend supports listing and switching a chat workspace's git branch. Tab stays display-only when absent or false. */
   branchSwitching?: boolean
+  /** Version-control systems whose declaration includes branch switching; the composer greys the tab for any other system. */
+  branchSwitchSystems?: string[]
   /** Backend accepts scopeExecutionHostId on settings saves. Hidden/disabled when absent or false. */
   hostScopedSettings?: boolean
   hostScopedSettingsValues?: Record<string, HostScopedSettingsValues>
@@ -1041,6 +1068,8 @@ export interface VcsChangedFile {
   deletions: number
   binary: boolean
   contentFingerprint?: string
+  /** SVN: an unchanged item of svn:externals, or anything inside an external folder: no local change of this working copy. */
+  external?: boolean
 }
 
 export interface VcsCommitStatus {
@@ -1049,10 +1078,16 @@ export interface VcsCommitStatus {
   activeVcsType: VcsType
   workspaceDirectory: string
   branchOrRevision: string
+  /** SVN context reads: the working copy's repository-relative URL (`^/branches/x`). */
+  svnLocation?: string
   changedFiles: VcsChangedFile[]
   lineStatsReady: boolean
   /** The chat comparison has no usable baseline, so Retry cannot help. */
   baselineUnavailable?: boolean
+  /** Git: a merge is in progress until it is committed whole or aborted, even once its conflicts are staged. */
+  mergeInProgress?: boolean
+  /** Git: the checkout is not on a branch; `branchOrRevision` is then a commit. */
+  detachedHead?: boolean
   /** Renderer-only: the read was refused because the chat's workspace or host changed while it ran, so the result is stale rather than a failure. */
   contextChanged?: boolean
   /** What the active system offers beyond status, diff and commit, such as `history` and `update`. */
@@ -1130,6 +1165,15 @@ export interface VcsOriginReply extends VcsOriginSummary {
   page: VcsHistoryPage
 }
 
+/** One commit panel "open in" action: `browser` opens `url` (the repository's web page), `reveal` shows the workspace folder. */
+export interface VcsOpenInAction {
+  id: 'browser' | 'reveal'
+  label: string
+  url: string
+  /** Non-empty: shown but unavailable, for this reason. */
+  disabledReason: string
+}
+
 export interface VcsUpdateResult {
   ok: boolean
   conflicts: boolean
@@ -1138,6 +1182,86 @@ export interface VcsUpdateResult {
   /** The update finished, but something it covers did not, one line each (an external that could not be updated). */
   warnings?: string[]
   error: string
+}
+
+/** One Git commit a Publish would turn into an SVN revision, in the order shown. */
+export interface SvnMirrorCommit {
+  commit: string
+  subject: string
+  files: string[]
+}
+
+/** A chat's SVN-through-Git state; `mirror` false means the chat is not in this mode and nothing is shown. */
+export interface SvnMirrorState {
+  ok: boolean
+  error: string
+  mirror: boolean
+  svnPath: string
+  branch: string
+  revision: number
+  commits: SvnMirrorCommit[]
+  /** The branch must be rebased onto svn/<svnPath> before it can be published; `commits` is then empty. */
+  rebaseRequired: boolean
+}
+
+export interface SvnMirrorPullResult {
+  ok: boolean
+  error: string
+  imported: number[]
+  revision: number
+  /** What this Pull left out of the mirror because Git cannot hold it, in plain words; empty when nothing was. */
+  warning: string
+}
+
+export interface SvnMirrorPublishResult {
+  ok: boolean
+  error: string
+  published: { commit: string; revision: number }[]
+  /** The branch's commits differ from the ones shown: nothing was published. */
+  changed: boolean
+}
+
+/** One merge step the commit panel asks native for. */
+export type VcsMergeBridgeRequest =
+  | { branch: string }
+  | { branch: string; preview: true }
+  | { branch: string; revision: string }
+  | { sources: true }
+  | { abort: true }
+  | { commit: true; message: string }
+
+/** What the workspace can merge from. Git: a local branch. SVN: a path, its origin (sync) or a branch copied from this main line (reintegrate). */
+export interface VcsMergeSource {
+  path: string
+  reintegrate: boolean
+  /** Revisions merge tracking still has to merge from it. */
+  eligible: number
+  /** Why it cannot be merged now; empty when it can. */
+  blocked: string
+}
+
+/** A branch merge into the chat's current branch, or aborting the merge in progress. */
+export interface VcsMergeResult {
+  ok: boolean
+  /** The merge stopped with conflicts; the workspace stays mid-merge until they are resolved and committed, or the merge is aborted. */
+  conflicts: boolean
+  conflictedFiles: string[]
+  /** The merge commit after a clean merge or a committed one; for an SVN preview, the repository revision it pinned. */
+  revision: string
+  /** After an abort. Git: tracked files it kept changed (edits that were never staged), so the workspace is not fully restored.
+   * SVN: the person's own files that were kept and are unversioned now. */
+  remainingFiles?: string[]
+  output: string
+  error: string
+  /** Sources: what the merge would go into (Git's current branch, the SVN working copy's repository path) and what it can merge from. */
+  target?: string
+  sources?: VcsMergeSource[]
+  /** SVN preview: what the merge would do, one row per path with svn's action letter. */
+  previewed?: { action: string; path: string }[]
+  /** SVN merge: incoming paths svn left out because something it does not track was in the way; the merge is not complete. */
+  skipped?: string[]
+  /** SVN commit: refused because the branch has newer commits. Update works despite the merge, and then the commit can. */
+  updateNeeded?: boolean
 }
 
 /** How `svn resolve` settles a conflicted path: keep the file as it is now, take the repository's version or keep the local one. */
@@ -1215,6 +1339,7 @@ export interface CppAppState {
   shellActionNotification?: string
   statusLine?: string
   deletionProgress?: CppDeletionProgress
+  pendingDeletion?: CppPendingDeletion | null
 }
 
 export interface CppDeletionProgress {
@@ -1222,6 +1347,13 @@ export interface CppDeletionProgress {
   completed: number
   total: number
   currentLabel?: string
+}
+
+/** Deleted items whose files could not be removed yet; `attempt` grows each time a try fails. */
+export interface CppPendingDeletion {
+  detail: string
+  attempt: number
+  retrying: boolean
 }
 
 export interface CppStatePatch {
@@ -1249,6 +1381,8 @@ export interface CppStatePatch {
   timers?: { notices: TimerNotice[] }
   shellActionNotification?: string
   statusLine?: string
+  /** Absent means unchanged; null means cleared. */
+  pendingDeletion?: CppPendingDeletion | null
 }
 
 export interface CliBinding {

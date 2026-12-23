@@ -1,4 +1,8 @@
 #include "app/host_admission_integration.h"
+#include "common/config/build_features.h"
+#if UAM_ENABLE_RUNTIME_CUSTOM_ACP
+#include "common/provider/custom_acp/custom_acp_provider_runtime.h"
+#endif
 #include "app/managed_parent_continuation_service.h"
 #include "common/platform/background_thread_priority.h"
 #include "common/chat/chat_process_class.h"
@@ -889,7 +893,7 @@ std::string SavedImageRetryExecutionOwnership(const AppState& app, const AcpSess
 	        chat.workspace_branch_name, chat.svn_update_pending, chat.routing_mode, chat.routing_assigned_connection_identity,
 	        chat.model_id, chat.reasoning_effort, chat.service_tier, chat.service_tier_explicit, chat.approval_mode,
 	        chat.command_safety_tier, chat.extra_flags, chat.active_goal_id, chat.goal_command_revision, chat.uam_agent_id,
-	        chat.small_model_mode, chat.memory_level, memory_policy::Resolve(app.settings, chat), chat.uam_control_enabled,
+	        chat.small_model_mode, chat.memory_level, memory_policy::Resolve(app, chat), chat.uam_control_enabled,
 	        chat.uam_control_explicitly_disabled, chat.computer_use_enabled, chat.computer_use_backend,
 	        chat.computer_use_target_kind, chat.computer_use_target_id, chat.computer_use_target_process_id, chat.computer_use_target_input_mode}),
 	    include_runtime ? nlohmann::json::array({session.session_id, session.process_execution_host_id, AcpProcessHandleLabel(session),
@@ -950,7 +954,7 @@ namespace
 		return nlohmann::json::array({chat.model_id, chat.reasoning_effort, chat.service_tier, chat.service_tier_explicit,
 		    chat.approval_mode, chat.command_safety_tier, session.current_model_id,
 		    session.current_mode_id, session.goal_turn_model_id, session.active_uam_agent_id,
-		    session.active_uam_agent_definition_hash, chat.memory_level, memory_policy::Resolve(app.settings, chat),
+		    session.active_uam_agent_definition_hash, chat.memory_level, memory_policy::Resolve(app, chat),
 		    app.settings.memory_recall_budget_bytes, app.settings.computer_use_globally_enabled, chat.computer_use_enabled,
 		    chat.computer_use_backend, chat.computer_use_target_id,
 		    chat.computer_use_target_process_id, chat.computer_use_target_input_mode,
@@ -1976,7 +1980,7 @@ static bool SavedImageRetryLaunchAllowed(const AppState& app, const AcpSessionSt
 }
 
 bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession& chat, std::string* error_out, const SavedImageRetryPermission* starting_saved_retry,
-    bool defer_until_saved)
+    bool defer_until_saved, bool relaunching_review)
 {
 	if (const char* refusal = chat.AutomationLaunchRefusal())
 	{
@@ -2531,6 +2535,12 @@ bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession
 		session.goal_review_assistant_text = goal_review_assistant_text;
 		session.goal_review_decision = goal_review_decision;
 	}
+	else if (relaunching_review)
+	{
+		// The resume identity, approval mode and tool access below depend on both.
+		session.goal_internal_session = goal_internal_session;
+		session.goal_review_turn = goal_review_turn;
+	}
 	session.chat_id = chat.id;
 	session.provider_usage.context_usage = {};
 	session.provider_id = provider.id;
@@ -2586,6 +2596,19 @@ bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession
 
 	std::string startup_error;
 	const std::filesystem::path workspace_root = uam::paths::ResolveWorkspaceRootPath(app, chat);
+#if UAM_ENABLE_RUNTIME_CUSTOM_ACP
+	// A Custom ACP chat records the agent it starts with before its first launch (#523), so a later removal or reorder
+	// of agents fails it plainly rather than resuming its session with another agent.
+	if (!recovering_remote_turn && !recovering_remote_process && provider.id == uam::provider_ids::kCustomAcp && BindCustomAcpChatAgent(chat) &&
+	    !SaveChatQuietly(app, chat))
+	{
+		chat.custom_acp_agent_id.clear();
+		session.lifecycle_state = kAcpLifecycleError;
+		session.last_error = "Could not save which custom ACP agent this chat uses.";
+		if (error_out) *error_out = session.last_error;
+		return false;
+	}
+#endif
 	ChatSession launch_chat = remote ? chat : LocalLaunchMetadata(chat);
 	if (session.goal_internal_session)
 		launch_chat.native_session_id.clear();
@@ -2594,6 +2617,9 @@ bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession
 	if (session.goal_review_turn || session.active_uam_agent_workspace_access != "write") launch_chat.approval_mode = uam::approval_modes::kPlanApprovalMode;
 	// Keep Computer Use outside a captured command ceiling and restart a process launched without it.
 	launch_chat.launch_command_ceiling = !session.active_uam_agent_command_limits.empty();
+	// The setup worker sees this chat alone, so it is given the level in force rather than a parent to follow.
+	launch_chat.memory_level = memory_policy::Resolve(app, chat);
+	launch_chat.memory_enabled = memory_levels::IsEnabled(launch_chat.memory_level);
 	session.launch_command_ceiling = launch_chat.launch_command_ceiling;
 	if (!session.goal_turn_model_id.empty()) launch_chat.model_id = session.goal_turn_model_id;
 	if (runtime.ModelOptionsRequireRestart() && launch_chat.model_id != chat.model_id)
@@ -2779,7 +2805,7 @@ bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession
 					result->environment.insert(result->environment.end(), launch_environment.begin(), launch_environment.end());
 					result->success = PrepareProviderConfiguration(result->root, configuration_settings, launch_chat, result->host, workspace_root, result->bundle, result->error, central_native ? &central_instructions : nullptr, configuration_provider_version, !launch_control_servers.empty(), ProviderRuntimeRegistry::ResolveById(provider.id).DeliversHostInstructionsInFirstPrompt()) && (result->bundle.local_directory.empty() || uam::provider_setup::Apply(provider.id, result->bundle.local_directory, workspace_root, result->argv, result->environment, result->error, launch_control_servers, &result->instructions));
 				}
-				catch (const std::exception& exception) { uam::diagnostics::Write(std::string("[acp] Local configuration preparation failed: ") + exception.what()); result->error = "Local configuration preparation failed."; }
+				catch (const std::exception& exception) { uam::diagnostics::Write(std::string("[acp] Local configuration preparation failed: ") + exception.what()); result->error = "Local configuration preparation failed: " + uam::provider_setup::ValidText(exception.what()); }
 				catch (...) { result->error = "Local configuration preparation failed."; }
 				result->bundle.files.clear();
 				result->finished.store(true, std::memory_order_release);
@@ -2841,6 +2867,9 @@ bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession
 	const std::string structured_provider_version = structured_version != app.runtime_cli_versions_by_provider_id.end() &&
 	    structured_version->second.checked && structured_version->second.check_error.empty() && execution_hosts::SameConnection(structured_version->second.execution_host, *execution_host)
 	    ? structured_version->second.installed_version : std::string{};
+#if UAM_ENABLE_RUNTIME_CUSTOM_ACP
+	session.custom_acp_agent_id = chat.custom_acp_agent_id;
+#endif
 	if (!session.recovering_remote_turn && !session.recovering_remote_process &&
 	    !ProviderRuntimeRegistry::Resolve(provider).PrepareStructuredLaunch(session, provider, structured_provider_version, remote, launch_argv, launch_environment, startup_error))
 	{
@@ -3102,6 +3131,9 @@ bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession
 			session.initialized = true;
 			session.session_ready = true;
 			session.lifecycle_state = session.processing ? kAcpLifecycleProcessing : kAcpLifecycleReady;
+			// The stop follows this attach. Input the host may not have must not start work ahead of it; it stays saved and
+			// marked as not confirmed.
+			if (session.remote_stop_unconfirmed && chat.remote_stop_cleanup_pending) return true;
 			if (session.remote_runner_protocol_version >= 3 &&
 			    !chat.remote_prompt_delivery_id.empty() &&
 			    !chat.remote_prompt_delivery_payload.empty())
@@ -3458,7 +3490,7 @@ static MemoryRecallIdentity MemoryRecallSnapshot(const AppState& app, const AcpS
 	return {app.data_root, paths::Utf8PathString(paths::ResolveWorkspaceRootPath(app, chat)),
 	    chat.id, session.provider_id, session.session_id, session.queued_prompt, session.memory_recall_query,
 	    session.memory_recall_position.value_or(0), session.turn_serial, app.settings.memory_recall_budget_bytes,
-	    memory_policy::Resolve(app.settings, chat), chat.small_model_mode};
+	    memory_policy::Resolve(app, chat), chat.small_model_mode};
 }
 
 static std::string PreparedPromptText(const AcpSessionState& session)
@@ -4070,7 +4102,7 @@ bool SendQueuedPromptIfReady(AppState& app, AcpSessionState& session, ChatSessio
 	if (app.pending_chat_save_at_by_chat_id.contains(chat.id)) return false;
 	if (session.memory_recall_preparation != nullptr &&
 	    (!paths::IsControllerLocalWorkspace(chat) || !session.memory_recall_position.has_value() ||
-	     session.queued_prompt.empty() || !memory_levels::IsEnabled(memory_policy::Resolve(app.settings, chat)) ||
+	     session.queued_prompt.empty() || !memory_levels::IsEnabled(memory_policy::Resolve(app, chat)) ||
 	     app.settings.memory_recall_budget_bytes <= 0 ||
 	     session.memory_recall_preparation->state->identity != MemoryRecallSnapshot(app, session, chat)))
 		session.memory_recall_preparation.reset();
@@ -4078,14 +4110,14 @@ bool SendQueuedPromptIfReady(AppState& app, AcpSessionState& session, ChatSessio
 	if (session.remote_context_preparation != nullptr)
 	{
 		const ExecutionHost* host = execution_hosts::Find(app.settings.execution_hosts, chat.execution_host_id);
-		const int memory_budget = session.turn_first_user_message_index <= 0 && memory_levels::IsEnabled(memory_policy::Resolve(app.settings, chat))
+		const int memory_budget = session.turn_first_user_message_index <= 0 && memory_levels::IsEnabled(memory_policy::Resolve(app, chat))
 		    ? app.settings.memory_recall_budget_bytes : 0;
 		const std::shared_ptr<RemoteContextPreparation>& preparation = session.remote_context_preparation;
 		if (chat.execution_host_id == execution_hosts::kLocalHostId || host == nullptr ||
 		    !execution_hosts::SameConnection(preparation->host, *host) ||
 		    preparation->workspace != paths::Utf8PathString(paths::ResolveWorkspaceRootPath(app, chat)) ||
 		    preparation->prompt != session.queued_prompt || preparation->memory_budget != memory_budget ||
-		    preparation->memory_level != memory_policy::Resolve(app.settings, chat))
+		    preparation->memory_level != memory_policy::Resolve(app, chat))
 		{
 			preparation->cancel.request_stop();
 			session.remote_context_preparation.reset();
@@ -4233,7 +4265,7 @@ bool SendQueuedPromptIfReady(AppState& app, AcpSessionState& session, ChatSessio
 			return AbortSavedImageRetry(app, session, chat, strings::NonEmptyOrFallback(error, "The prompt was not sent because the provider could not confirm saved-image support."));
 	}
 	if (paths::IsControllerLocalWorkspace(chat) && session.memory_recall_position.has_value() &&
-	    memory_levels::IsEnabled(memory_policy::Resolve(app.settings, chat)) && app.settings.memory_recall_budget_bytes > 0)
+	    memory_levels::IsEnabled(memory_policy::Resolve(app, chat)) && app.settings.memory_recall_budget_bytes > 0)
 	{
 		if (*session.memory_recall_position > session.queued_prompt.size())
 		{
@@ -4299,7 +4331,7 @@ bool SendQueuedPromptIfReady(AppState& app, AcpSessionState& session, ChatSessio
 		const ExecutionHost* host = execution_hosts::Find(app.settings.execution_hosts, chat.execution_host_id);
 		const std::string workspace = paths::Utf8PathString(paths::ResolveWorkspaceRootPath(app, chat));
 		const bool first_prompt = session.turn_first_user_message_index <= 0;
-		const int memory_budget = first_prompt && memory_levels::IsEnabled(memory_policy::Resolve(app.settings, chat))
+		const int memory_budget = first_prompt && memory_levels::IsEnabled(memory_policy::Resolve(app, chat))
 		    ? app.settings.memory_recall_budget_bytes : 0;
 		if (host == nullptr)
 		{
@@ -4313,7 +4345,7 @@ bool SendQueuedPromptIfReady(AppState& app, AcpSessionState& session, ChatSessio
 			std::shared_ptr<RemoteContextPreparation>& preparation = session.remote_context_preparation;
 			if (preparation != nullptr && (!execution_hosts::SameConnection(preparation->host, *host) ||
 			    preparation->workspace != workspace || preparation->prompt != prompt ||
-		    preparation->memory_budget != memory_budget || preparation->memory_level != memory_policy::Resolve(app.settings, chat)))
+		    preparation->memory_budget != memory_budget || preparation->memory_level != memory_policy::Resolve(app, chat)))
 			{
 				preparation->cancel.request_stop();
 				preparation.reset();
@@ -4324,7 +4356,7 @@ bool SendQueuedPromptIfReady(AppState& app, AcpSessionState& session, ChatSessio
 				preparation->host = *host; preparation->workspace = workspace; preparation->prompt = prompt;
 				preparation->memory_budget = memory_budget;
 				preparation->capture_host_text = capture_host_text;
-				preparation->memory_level = memory_policy::Resolve(app.settings, chat);
+				preparation->memory_level = memory_policy::Resolve(app, chat);
 				RemoteContextTask task;
 				task.state = preparation;
 				task.worker = std::make_unique<std::jthread>([state = preparation, memory_budget](std::stop_token shutdown)
@@ -4482,12 +4514,12 @@ bool SendQueuedPromptIfReady(AppState& app, AcpSessionState& session, ChatSessio
 						const bool remote_owned = state->identity.saved_image_retry->remote_scope.has_value();
 						state->message = uam::claude_input::BuildSavedImageRetry(state->identity.original_root, state->identity.saved_image_retry->chat_id, paths::PathFromUtf8(state->identity.workspace), state->identity.prompt, state->identity.saved_image_retry->attachments, state->error, state->cancel.get_token(),
 						    remote_owned ? uam::claude_input::SavedImageSourcePolicy::OwnedImagesOnly : uam::claude_input::SavedImageSourcePolicy::LocalCompatible,
-						    remote_owned ? 2 * 1024 * 1024 - 16 * 1024 : platform::kAsyncInputMaxQueuedBytes);
+						    remote_owned ? uam::remote::kMaxRemoteInputDeliveryBytes - 16 * 1024 : platform::kAsyncInputMaxQueuedBytes);
 					}
 					else if (state->host.id == execution_hosts::kLocalHostId)
 						state->message = uam::claude_input::Build(state->identity.prompt, paths::PathFromUtf8(state->identity.workspace), state->identity.images, state->error, true, state->cancel.get_token());
 					else
-						state->message = uam::claude_input::BuildWithReader(state->identity.prompt, state->identity.images, state->error, true, state->cancel.get_token(), [&client, &state](const MessageAttachment& image, std::string& bytes, std::size_t max_bytes, std::string& error) { return client->ReadWorkspaceAttachment(state->identity.workspace, image.path, bytes, max_bytes, &error, state->cancel.get_token()); }, 2 * 1024 * 1024 - 16 * 1024);
+						state->message = uam::claude_input::BuildWithReader(state->identity.prompt, state->identity.images, state->error, true, state->cancel.get_token(), [&client, &state](const MessageAttachment& image, std::string& bytes, std::size_t max_bytes, std::string& error) { return client->ReadWorkspaceAttachment(state->identity.workspace, image.path, bytes, max_bytes, &error, state->cancel.get_token()); }, uam::remote::kMaxRemoteInputDeliveryBytes - 16 * 1024);
 				}
 				catch (...) { state->error = "Image preparation failed; remove or replace the image."; }
 				state->finished.store(true, std::memory_order_release);
@@ -4548,7 +4580,7 @@ bool SendQueuedPromptIfReady(AppState& app, AcpSessionState& session, ChatSessio
 			FailAcpTurnOrSession(session, &chat, session.last_error);
 			return true;
 		}
-		if (remote && SerializeStructuredMessage(session, msg).size() > 2 * 1024 * 1024)
+		if (remote && SerializeStructuredMessage(session, msg).size() > uam::remote::kMaxRemoteInputDeliveryBytes)
 		{
 			FailAcpTurnOrSession(session, &chat, "The prompt and images exceed the 2 MiB SSH limit; shorten it or send fewer images.");
 			return true;

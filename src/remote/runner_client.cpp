@@ -414,6 +414,11 @@ namespace uam::remote
 		m_safePathInspection = m_expectedProtocolVersion >= 3 && response["capabilities"].value("safePathInspection", false);
 		m_contextRead = response["capabilities"].value("contextRead", false);
 		m_providerHistoryRead = response["capabilities"].value("providerHistoryRead", false);
+		m_providerHistorySessions.clear();
+		// The providers this helper lists sessions for; an older helper names none.
+		if (const auto listed = response["capabilities"].find("providerHistorySessions"); listed != response["capabilities"].end() && listed->is_array())
+			for (const nlohmann::json& provider : *listed)
+				if (provider.is_string() && provider.get_ref<const std::string&>() != provider_ids::kExcludedCliProviderId) m_providerHistorySessions.push_back(provider.get<std::string>());
 #if UAM_ENABLE_RUNTIME_GEMINI_CLI
 		m_providerHistoryChildren = response["capabilities"].value("providerHistoryChildren", false);
 #endif
@@ -936,7 +941,8 @@ namespace uam::remote
 	}
 
 	bool RunnerClient::WriteProcess(const std::string& session_id, std::string_view bytes,
-	                                std::string* error_out, std::string_view delivery_id)
+	                                std::string* error_out, std::string_view delivery_id,
+	                                const std::function<bool()>& interrupt)
 	{
 		nlohmann::json request = {{"type", "process.write"}, {"sessionId", session_id},
 		                          {"dataBase64", uam::base64::Encode(bytes)}};
@@ -946,9 +952,9 @@ namespace uam::remote
 		if (m_expectedProtocolVersion >= 3 && !delivery_id.empty())
 			request["deliveryId"] = delivery_id;
 		nlohmann::json response;
-		bool written = Request(request, response, error_out);
-		if (!written && m_expectedProtocolVersion >= 3 && !m_connected && Connect(error_out))
-			written = Request(std::move(request), response, error_out);
+		bool written = Request(request, response, error_out, interrupt);
+		if (!written && m_expectedProtocolVersion >= 3 && !m_connected && Connect(error_out, {}, interrupt))
+			written = Request(std::move(request), response, error_out, interrupt);
 		if (written)
 		{
 			const std::uint64_t accepted_sequence = response.value(
@@ -1783,6 +1789,34 @@ namespace uam::remote
 		return true;
 	}
 
+	bool RunnerClient::ListNativeHistorySessions(const std::string& provider, const std::string& workspace, nlohmann::json& listing, bool* unsupported_out, std::string* error_out, std::stop_token stop_token)
+	{
+		listing = nullptr;
+		if (unsupported_out) *unsupported_out = false;
+		if (!Connect(error_out, stop_token)) return false;
+		if (std::ranges::find(m_providerHistorySessions, provider) == m_providerHistorySessions.end() || !m_providerHistoryRead)
+		{
+			if (unsupported_out) *unsupported_out = true;
+			if (error_out) error_out->clear();
+			return false;
+		}
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+		nlohmann::json response;
+		if (!Request({{"type", "provider.history.sessions"}, {"providerId", provider}, {"workspace", workspace}}, response, error_out,
+		    [&]() { return stop_token.stop_requested() || std::chrono::steady_clock::now() >= deadline; })) return false;
+		const auto result = response.find("result");
+		const nlohmann::json* sessions = result != response.end() && result->is_object() && result->contains("sessions") ? &(*result)["sessions"] : nullptr;
+		if (sessions == nullptr || !sessions->is_array() || sessions->size() > native_history::kMaxListedSessions ||
+		    native_history::String(*result, "providerId") != provider || native_history::String(*result, "workspace") != workspace ||
+		    !std::ranges::all_of(*sessions, [](const nlohmann::json& id) { return id.is_string() && native_history::SafeId(id.get_ref<const std::string&>()); }))
+		{
+			if (error_out) *error_out = "The runner returned an invalid native session list.";
+			return false;
+		}
+		listing = *result;
+		return true;
+	}
+
 #if UAM_ENABLE_RUNTIME_GEMINI_CLI
 	bool RunnerClient::ListGeminiChildren(const std::string& session, const std::string& workspace, nlohmann::json& listing, std::string* error_out, std::stop_token stop_token)
 	{
@@ -2069,7 +2103,8 @@ namespace uam::remote
 
 	bool RunnerClient::AcknowledgeProcessOutput(const std::string& session_id,
 	                                            const ProcessPollResult& result,
-	                                            std::string* error_out)
+	                                            std::string* error_out,
+	                                            const std::function<bool()>& interrupt)
 	{
 		if (!result.acknowledgement_required) return true;
 		nlohmann::json request = {{"type", "process.ack"}, {"sessionId", session_id},
@@ -2077,9 +2112,9 @@ namespace uam::remote
 		                          {"stderrCursor", result.stderr_cursor}};
 		if (!AddProcessControlToken(request, session_id, error_out)) return false;
 		nlohmann::json response;
-		bool acknowledged = Request(request, response, error_out);
-		if (!acknowledged && !m_connected && Connect(error_out))
-			acknowledged = Request(std::move(request), response, error_out);
+		bool acknowledged = Request(request, response, error_out, interrupt);
+		if (!acknowledged && !m_connected && Connect(error_out, {}, interrupt))
+			acknowledged = Request(std::move(request), response, error_out, interrupt);
 		return acknowledged;
 	}
 
@@ -2133,6 +2168,7 @@ namespace uam::remote
 		m_safePathInspection = false;
 		m_contextRead = false;
 		m_providerHistoryRead = false;
+		m_providerHistorySessions.clear();
 #if UAM_ENABLE_RUNTIME_GEMINI_CLI
 		m_providerHistoryChildren = false;
 #endif

@@ -5,6 +5,7 @@
 
 #include "app/goal_service.h"
 #include "app/git_worktree_service.h"
+#include "app/vcs_provider.h"
 #include "app/persistence_coordinator.h"
 #include "app/provider_resolution_service.h"
 #include "common/chat/chat_branching.h"
@@ -12,6 +13,7 @@
 #include "common/chat/chat_ids.h"
 #include "common/chat/chat_repository.h"
 #include "common/chat/native_chat_identity.h"
+#include "common/memory/memory_policy.h"
 #include "common/paths/path_utils.h"
 #include "common/paths/workspace_root.h"
 #include "common/provider/provider_runtime.h"
@@ -1024,8 +1026,7 @@ bool ChatDomainService::CreateBranchFromMessage(uam::AppState& app, const std::s
 	branch.uam_agent_id = source.uam_agent_id;
 	branch.command_safety_tier = source.command_safety_tier;
 	branch.computer_use_backend = source.computer_use_backend;
-	branch.memory_level = source.memory_level;
-	branch.memory_enabled = source.memory_enabled;
+	uam::memory_policy::CopyToSeparateChat(app, source, branch);
 	branch.small_model_mode = source.small_model_mode;
 	branch.imported_read_only = source.imported_read_only;
 	branch.active_goal_id.clear();
@@ -1115,7 +1116,7 @@ bool ChatDomainService::CreateBranchFromMessage(uam::AppState& app, const std::s
 			}
 		}
 		const uam::GitWorktreeOperationResult created =
-		    uam::GitWorktreeService().CreateBranchForChat(app, source, branch, checkpoint_sha);
+		    uam::IsolationProviderFor(app, source).CreateBranchIsolation(app, source, branch, checkpoint_sha);
 		if (!created.ok)
 		{
 			app.status_line = created.message;
@@ -1127,7 +1128,7 @@ bool ChatDomainService::CreateBranchFromMessage(uam::AppState& app, const std::s
 	if (!ProviderRuntime::SaveHistory(branch_provider, app.data_root, branch))
 	{
 		std::string cleanup_error;
-		if (branch_from_git_worktree && !uam::GitWorktreeService().RemoveUnusedBranchWorktree(app, branch, &cleanup_error))
+		if (branch_from_git_worktree && !uam::IsolationProviderFor(app, branch).RemoveUnusedBranchIsolation(app, branch, &cleanup_error))
 		{
 			uam::diagnostics::Write("[chat-branch] Could not remove the unsaved branch's worktree: " + cleanup_error);
 			app.status_line = "Failed to save branch chat; its isolated worktree was kept.";
@@ -1153,7 +1154,7 @@ bool ChatDomainService::CreateBranchFromMessage(uam::AppState& app, const std::s
 	if (!PersistenceCoordinator().SaveSettings(app))
 	{
 		std::string cleanup_error;
-		if (branch_from_git_worktree && !uam::GitWorktreeService().RemoveUnusedBranchWorktree(app, branch, &cleanup_error))
+		if (branch_from_git_worktree && !uam::IsolationProviderFor(app, branch).RemoveUnusedBranchIsolation(app, branch, &cleanup_error))
 		{
 			uam::diagnostics::Write("[chat-branch] Could not remove the unselected branch's worktree: " + cleanup_error);
 			app.status_line = "Could not save the branch selection, and the branch was kept because its worktree could not be removed.";

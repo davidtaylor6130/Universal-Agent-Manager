@@ -171,6 +171,36 @@ it('requires an explicit SVN repository folder without guessing a layout', async
   } finally { cleanup() }
 })
 
+it('starts at the layout\'s branches folder, shows each folder\'s last change and greys switching in a shared working copy', async () => {
+  const refusal = 'Another chat uses this SVN working copy; use a separate working copy before switching.'
+  send.mockImplementation(async (request) => {
+    const payload = request.payload as { svnParent?: string }
+    if (request.action !== 'listChatBranches') return { ok: true, data: {} }
+    return payload.svnParent
+      ? { ok: true, data: { vcsType: 'svn', svnSwitchRefusal: refusal, svnContext: { ...svnContext, parent: payload.svnParent }, branches: [{ name: 'feature a', path: '^/branches/feature a', current: false, revision: '44' }, { name: 'trunk', path: '^/trunk', current: true, revision: '40' }] } }
+      : { ok: true, data: { vcsType: 'svn', branches: [], svnContext: { ...svnContext, parent: '' }, svnBranchLocations: { branches: '^/branches', mainLine: '^/trunk' } } }
+  })
+  const { host, cleanup } = render({ vcsType: 'svn', branch: '42' })
+  try {
+    await open(host)
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ action: 'listChatBranches', payload: { chatId: 'chat-1', vcsType: 'svn', svnParent: '^/branches' } }))
+    expect(options().map((option) => option.textContent)).toEqual(['feature ar44', 'trunkr40'])
+    expect(document.body.textContent).toContain(refusal)
+    expect(options()[0].disabled).toBe(true)
+    // Greyed rows use the standard disabled look and never take the highlight, which starts on the usable row.
+    expect(options()[0].className).toContain('disabled:opacity-50')
+    expect(options()[0].getAttribute('aria-selected')).toBe('false')
+    expect(options()[0].querySelector('.uam-badge')?.textContent).toBe('r44')
+    expect(options()[1].getAttribute('aria-selected')).toBe('true')
+    const search = document.body.querySelector<HTMLInputElement>('input[aria-label="Search SVN folders"]')!
+    await act(async () => { search.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true })) })
+    expect(options()[1].getAttribute('aria-selected')).toBe('true')
+    await act(async () => options()[0].click())
+    expect(send).not.toHaveBeenCalledWith(expect.objectContaining({ action: 'switchChatBranch' }))
+    expect(document.body.textContent).not.toContain('Create SVN branch')
+  } finally { cleanup() }
+})
+
 it('does not steal focus when a picker in a background chat finishes loading', async () => {
   useAppStore.setState({ activeSessionId: 'other-chat' })
   svnResponses()
@@ -299,12 +329,56 @@ it('keeps a Git snapshot label when its SVN source has no Git selection route', 
   } finally { cleanup() }
 })
 
-it('does not open while the agent is working', async () => {
-  const { host, cleanup } = render({ disabled: true })
-  expect(trigger(host).disabled).toBe(true)
-  await act(async () => { trigger(host).click() })
-  expect(send).not.toHaveBeenCalled()
-  cleanup()
+it('stays focusable and explains why while it cannot open', async () => {
+  const reason = 'Branch switching is available only for chats on this computer, not on an SSH host.'
+  const { host, cleanup } = render({ disabled: true, disabledReason: reason })
+  try {
+    const button = trigger(host)
+    expect(button.disabled).toBe(false)
+    expect(button.getAttribute('aria-disabled')).toBe('true')
+    expect(document.getElementById(button.getAttribute('aria-describedby')!)?.textContent).toBe(reason)
+    act(() => button.focus())
+    expect(document.activeElement).toBe(button)
+    await act(async () => { button.click() })
+    expect(send).not.toHaveBeenCalled()
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull()
+    expect(button.textContent).toBe('main')
+  } finally { cleanup() }
+})
+
+it('greys a switchable tab while the agent is busy, keeping its padding and focus', () => {
+  const { host, cleanup } = render({ disabled: true, disabledReason: 'Wait for the agent to finish before switching branches.' })
+  try {
+    const button = trigger(host)
+    expect(button.getAttribute('aria-disabled')).toBe('true')
+    expect(button.disabled).toBe(false)
+    expect(button.className.split(' ')).toEqual(expect.arrayContaining(['opacity-50', 'px-1']))
+    expect(button.className).not.toContain('hover:')
+  } finally { cleanup() }
+  const enabled = render()
+  try { expect(trigger(enabled.host).className.split(' ')).not.toContain('opacity-50') } finally { enabled.cleanup() }
+})
+
+it('keeps the branch name in the greyed tooltip with the reason and the display-only box', async () => {
+  const reason = 'Imported chats are read-only, so their branch cannot be switched.'
+  const { host, cleanup } = render({ branch: 'feature/a-very-long-branch-name', disabled: true, displayOnly: true, disabledReason: reason })
+  try {
+    const button = trigger(host)
+    expect(button.className).not.toContain('px-1')
+    await act(async () => { button.focus(); button.dispatchEvent(new FocusEvent('focus', { bubbles: true })) })
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 400)) })
+    const tooltip = Array.from(document.body.querySelectorAll('[role="tooltip"]')).map((node) => node.textContent).join(' ')
+    expect(tooltip).toContain(`feature/a-very-long-branch-name — ${reason}`)
+  } finally { cleanup() }
+})
+
+it('shows a greyed SVN revision without the Git branch icon', () => {
+  const { host, cleanup } = render({ vcsType: 'svn', branch: '42', disabled: true, displayOnly: true, disabledReason: 'SVN cannot switch branches here.' })
+  try {
+    expect(trigger(host).textContent).toBe('SVN r42')
+    expect(trigger(host).querySelector('svg')).toBeNull()
+    expect(send).not.toHaveBeenCalled()
+  } finally { cleanup() }
 })
 
 it('focuses SVN confirmation after combobox keyboard selection', async () => {
@@ -660,4 +734,20 @@ it('copies only the main line from a repository-root working copy, saying why', 
     await flush()
     expect(send).toHaveBeenCalledWith(expect.objectContaining({ action: 'switchChatBranch', payload: expect.objectContaining({ svnSource: 'mainLine' }) }))
   } finally { cleanup() }
+})
+
+it('keeps the popover clear of the whole workspace tab, not just the branch text', async () => {
+  const rect = (top: number, bottom: number) => ({ top, bottom, left: 300, right: 400, width: 100, height: bottom - top, x: 300, y: top, toJSON: () => ({}) }) as DOMRect
+  const { host, cleanup } = render()
+  try {
+    // The tab's border sits 3 px above the trigger's text.
+    host.classList.add('uam-composer-workspace-tab')
+    vi.spyOn(host, 'getBoundingClientRect').mockReturnValue(rect(696, 718))
+    vi.spyOn(trigger(host), 'getBoundingClientRect').mockReturnValue(rect(699, 714))
+    await open(host)
+    const menu = document.body.querySelector<HTMLElement>('[data-viewport-menu]')!
+    const height = menu.getBoundingClientRect().height
+    // Placed 6 px above the tab's edge: 699 - (6 + 3) - height.
+    expect(menu.style.top).toBe(`${699 - 9 - height}px`)
+  } finally { cleanup(); vi.restoreAllMocks() }
 })

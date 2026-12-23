@@ -6,15 +6,19 @@
 
 #include <algorithm>
 #include <cctype>
+#include <sstream>
 #include <stop_token>
 #include <string>
 #include <string_view>
+#include <vector>
 
 /// <summary>Process helpers shared by the Git worktree and VCS commit services. Each text helper's name says which
 /// streams it returns: Git and SVN put their failure detail on stderr, so error messages use the OutputAndError forms.</summary>
 namespace uam::vcs_command
 {
 	inline constexpr int kVcsCommandTimeoutMs = 120000;
+	/// <summary>A merge, its abort or its commit rewrites the working tree and can run long on a large repository; a stop still ends it.</summary>
+	inline constexpr int kVcsMergeTimeoutMs = 15 * 60 * 1000;
 
 	inline ProcessExecutionResult RunCommand(const std::string& command, int timeout_ms = kVcsCommandTimeoutMs, std::stop_token stop_token = {})
 	{
@@ -55,5 +59,62 @@ namespace uam::vcs_command
 	inline bool IsGitObjectId(std::string_view value)
 	{
 		return (value.size() == 40 || value.size() == 64) && std::ranges::all_of(value, [](unsigned char ch) { return std::isxdigit(ch) != 0; });
+	}
+
+	/// <summary>The paths of a Git command run with `-z`. A captured command also returns stderr, so a warning printed before
+	/// a path is dropped.</summary>
+	inline std::vector<std::string> GitPathList(std::string_view output)
+	{
+		std::vector<std::string> paths;
+		while (!output.empty())
+		{
+			const std::size_t end = output.find('\0');
+			std::string_view path = output.substr(0, end);
+			if (path.starts_with("warning: ")) path.remove_prefix(std::min(path.size(), path.rfind('\n') + 1));
+			if (!path.empty()) paths.emplace_back(path);
+			if (end == std::string_view::npos) break;
+			output.remove_prefix(end + 1);
+		}
+		return paths;
+	}
+
+	/// <summary>One path of `git diff --raw --no-renames -z`. A side without the path has mode 000000 and an all-zero id.</summary>
+	struct GitRawChange
+	{
+		static constexpr std::string_view kSubmoduleMode = "160000";
+		std::string old_mode;
+		std::string new_mode;
+		std::string old_id;
+		char status = 0;
+		std::string path;
+
+		bool Submodule() const { return old_mode == kSubmoduleMode || new_mode == kSubmoduleMode; }
+	};
+
+	inline std::vector<GitRawChange> ParseGitRawDiff(std::string_view output)
+	{
+		std::vector<GitRawChange> changes;
+		const std::vector<std::string> fields = GitPathList(output);
+		for (std::size_t index = 0; index + 1 < fields.size(); index += 2)
+		{
+			// `:<old mode> <new mode> <old id> <new id> <status>`
+			std::istringstream header(fields[index].substr(fields[index].rfind(':') + 1));
+			GitRawChange change;
+			std::string new_id;
+			header >> change.old_mode >> change.new_mode >> change.old_id >> new_id >> change.status;
+			change.path = fields[index + 1];
+			changes.push_back(std::move(change));
+		}
+		return changes;
+	}
+
+	/// <summary>`names` for a sentence, naming at most ten.</summary>
+	inline std::string NameSome(const std::vector<std::string>& names)
+	{
+		constexpr std::size_t kNamed = 10;
+		std::string text;
+		for (std::size_t index = 0; index < std::min(names.size(), kNamed); ++index) text += (index == 0 ? "" : ", ") + names[index];
+		if (names.size() > kNamed) text += " and " + std::to_string(names.size() - kNamed) + " more";
+		return text;
 	}
 }

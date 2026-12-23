@@ -611,8 +611,7 @@ code, pre, kbd, samp, .mono, .cli, .terminal, .xterm {
   container-type: inline-size;
 }
 
-.uam-composer-textarea {
-  field-sizing: content;
+.uam-composer-input {
   min-height: 40px;
   max-height: 160px;
   overflow-y: auto;
@@ -721,7 +720,7 @@ code, pre, kbd, samp, .mono, .cli, .terminal, .xterm {
     box-shadow: none !important;
   }
 
-  .uam-chat-pane[data-multi-pane="true"] .uam-composer-textarea {
+  .uam-chat-pane[data-multi-pane="true"] .uam-composer-input {
     min-height: 38px !important;
     max-height: 112px !important;
     padding: 8px 10px !important;
@@ -794,7 +793,7 @@ code, pre, kbd, samp, .mono, .cli, .terminal, .xterm {
     scrollbar-width: thin;
   }
 
-  .uam-chat-pane[data-multi-pane="true"] .uam-composer-textarea {
+  .uam-chat-pane[data-multi-pane="true"] .uam-composer-input {
     min-height: 36px !important;
   }
 }
@@ -1002,10 +1001,6 @@ code, pre, kbd, samp, .mono, .cli, .terminal, .xterm {
 
 .uam-working-summary__update.is-tool {
   color: var(--text-3);
-}
-
-.uam-tool-modal-backdrop {
-  backdrop-filter: blur(3px);
 }
 
 .uam-tool-modal__header {
@@ -1649,6 +1644,8 @@ summary,
 }
 .uam-iconbtn:disabled, .uam-iconbtn[aria-disabled="true"] { opacity: 0.45; cursor: not-allowed; }
 .uam-iconbtn.is-active { background: var(--accent-dim); color: var(--accent); }
+/* A menu trigger stays held while its menu is open. */
+.uam-iconbtn[aria-haspopup="menu"][aria-expanded="true"] { background: var(--sidebar-item-hover); color: var(--text); }
 .uam-iconbtn--solid { background: var(--surface); border-color: var(--border-bright); }
 .uam-iconbtn--danger:hover:not(:disabled) { background: var(--error-dim); color: color-mix(in srgb, var(--error) 72%, var(--text)); }
 
@@ -1753,7 +1750,13 @@ summary,
 }
 .uam-menu-item:hover:not([aria-disabled="true"]) { background: var(--sidebar-item-hover); color: var(--text); }
 .uam-menu-item:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-inset); }
-.uam-menu-item[aria-disabled="true"] { opacity: .5; cursor: default; }
+/* A disabled item dims its icon and label only; its detail keeps its token, and a reason reads as secondary text. */
+.uam-menu-item[aria-disabled="true"] { cursor: default; }
+.uam-menu-item[aria-disabled="true"] .uam-menu-item__icon,
+.uam-menu-item[aria-disabled="true"] .uam-menu-item__label,
+.uam-menu-item[aria-disabled="true"] .uam-menu-item__trailing,
+.uam-menu-item[aria-disabled="true"] .uam-menu-kbd { opacity: .5; }
+.uam-menu-item.has-reason .uam-menu-item__detail { color: var(--text-2); white-space: normal; overflow-wrap: anywhere; text-overflow: clip; }
 .uam-menu-item--danger { color: var(--error); }
 .uam-menu-item--danger:hover:not([aria-disabled="true"]) { background: var(--error-dim); color: var(--error); }
 .uam-menu-item.is-selected { color: var(--text); }
@@ -2020,26 +2023,12 @@ summary,
 .uam-selection-status { position:absolute; top:2px; right:2px; }
 .uam-search-field:focus-within { outline: var(--focus-ring); outline-offset: var(--focus-inset); }
 .uam-search-field input:focus-visible { outline:none; }
+/* ── FieldError: inline error text under or beside its control ── */
+.uam-field-error { display: flex; align-items: flex-start; gap: 6px; margin: 0; font-size: var(--fs-xs); line-height: 1.45; color: var(--error); overflow-wrap: anywhere; }
+.uam-field-error__icon { flex-shrink: 0; margin-top: 2px; }
 .uam-iconbtn[aria-label^="Close"]:hover,
 .uam-iconbtn[aria-label^="Dismiss"]:hover { color:var(--red); background:color-mix(in srgb,var(--red) 12%,transparent); }
 
-/* ── ConfirmDialog ──────────────────────────────────────────── */
-.uam-confirm-dialog {
-  background: var(--surface);
-  border: 1px solid var(--border-bright);
-  box-shadow: var(--elev-3);
-}
-.uam-confirm-dialog__icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex: 0 0 32px;
-  width: 32px;
-  height: 32px;
-  border-radius: 999px;
-  background: var(--error-dim);
-  color: var(--error);
-}
 .uam-menu-kbd {
   margin-left: auto;
   padding-left: 16px;
@@ -2290,8 +2279,6 @@ button.uam-commit-check { cursor: pointer; }
 .uam-field--select { height: 34px; padding-right: 6px; cursor: pointer; }
 
 .uam-field--area { height: auto; padding: 8px 9px; line-height: 1.5; resize: vertical; }
-.uam-form-dialog { background: var(--surface); border: 1px solid var(--border-bright); box-shadow: var(--elev-3); }
-.uam-form-dialog label { color: var(--text-2); font-weight: var(--fw-medium); }
 
 /* ── Composer "+" menu ──────────────────────────────────────── */
 .uam-composer-plus svg { transition: transform var(--dur-base) var(--ease-out-soft); }

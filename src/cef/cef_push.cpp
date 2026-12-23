@@ -76,6 +76,7 @@ namespace
 	nlohmann::json g_last_pushed_pr_watches_fingerprint;
 	nlohmann::json g_last_pushed_timers_fingerprint;
 	std::string g_last_pushed_shell_action_notification;
+	nlohmann::json g_last_pushed_pending_deletion;
 	std::string g_last_pushed_status_line;
 	std::string g_last_pushed_selected_chat_id;
 	nlohmann::json g_last_pushed_chat_order_fingerprint;
@@ -249,6 +250,7 @@ namespace
 		g_last_pushed_pr_watches_fingerprint = std::move(fingerprint_state.at("prWatches"));
 		g_last_pushed_timers_fingerprint = std::move(fingerprint_state.at("timers"));
 		g_last_pushed_shell_action_notification = uam::nlohmann_json::TrimmedStringValue(fingerprint_state, {"shellActionNotification"});
+		g_last_pushed_pending_deletion = std::move(fingerprint_state.at("pendingDeletion"));
 		g_last_pushed_status_line = fingerprint_state.value("statusLine", std::string{});
 		g_last_pushed_selected_chat_id = ChatDomainService().SelectedChatId(app);
 		g_last_pushed_chat_order_fingerprint = ChatOrderForPatch(app);
@@ -577,6 +579,8 @@ namespace
 		AddChangedJsonField(data, "prWatches", fingerprint_state.at("prWatches"), g_last_pushed_pr_watches_fingerprint);
 		AddChangedJsonField(data, "timers", fingerprint_state.at("timers"), g_last_pushed_timers_fingerprint);
 
+		AddChangedJsonField(data, "pendingDeletion", fingerprint_state.at("pendingDeletion"), g_last_pushed_pending_deletion);
+
 		const std::string shell_notification = uam::nlohmann_json::TrimmedStringValue(fingerprint_state, {"shellActionNotification"});
 		if (shell_notification != g_last_pushed_shell_action_notification)
 		{
@@ -831,6 +835,10 @@ namespace uam
 		for (const UamControlCapability& capability : app.uam_control_capabilities)
 		{
 			if (capability.pending_approval.has_value()) signature += "a" + capability.pending_approval->request_id + ';';
+		}
+		for (const auto& [chat_id, state] : app.computer_use_by_chat_id)
+		{
+			if (!state.application_request_id.empty()) signature += "r" + chat_id + state.application_request_id + ';';
 		}
 		for (const auto& terminal : app.cli_terminals)
 		{

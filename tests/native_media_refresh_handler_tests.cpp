@@ -5845,6 +5845,126 @@ UAM_TEST(ManagedFollowupAsyncResumesTheGenuineCompletedNativeChild)
 	UAM_ASSERT(kill(input.at("pid").get<pid_t>(), 0) < 0 && errno == ESRCH);
 	UAM_ASSERT(fixture.StopAndReap());
 }
+namespace
+{
+	// The resume peer with a per-turn permission mode: turn 1 starts in Build, turn 2 must resume in Plan.
+	std::string ManagedFollowupModePeerD19()
+	{
+		std::string peer = ManagedFollowupResumePeerR98();
+		const auto replace = [&](const std::string& from, const std::string& to)
+		{
+			const auto at = peer.find(from);
+			UAM_ASSERT(at != std::string::npos && peer.find(from, at + 1) == std::string::npos);
+			peer.replace(at, from.size(), to);
+		};
+		replace("    assert transcript['approval_mode'] == 'plan' and",
+		        "    assert transcript['approval_mode'] == config['modes'][number - 1] and");
+		replace("    assert args[args.index('--permission-mode') + 1] == 'plan' and '--mcp-config' not in args\n"
+		        "    number = 2 if (root / 'private-native-history.json').exists() else 1\n",
+		        "    number = 2 if (root / 'private-native-history.json').exists() else 1\n"
+		        "    assert args[args.index('--permission-mode') + 1] == config['modes'][number - 1] and '--mcp-config' not in args\n");
+		replace("permissionMode='plan'", "permissionMode=config['modes'][number - 1]");
+		return peer;
+	}
+}
+
+UAM_TEST(ManagedFollowupResumesInPlanAfterRootPlanDuringRunningBuildTurn)
+{
+	// D19 (#757): the root moves to Plan while a Build child's turn runs and back to Build before it ends. The child keeps
+	// its running turn, is narrowed when it ends, and Follow up resumes the same native conversation in Plan.
+	ManagedClaudeLifecycleFixture fixture(true);
+	const std::string next_task = "Continue read-only and report only the second answer.";
+	const std::string next_answer = "PRIVATE-MANAGED-D19-PLAN-SECOND-ANSWER";
+	UAM_ASSERT(uam::io::WriteTextFile(fixture.temp.root / "peer.py", ManagedFollowupModePeerD19()));
+	fs::permissions(fixture.temp.root / "peer.py", fs::perms::owner_all, fs::perm_options::replace);
+	fixture.AssertPeerFiles();
+	auto config = nlohmann::json::parse(ReadFile(fixture.temp.root / "peer-config.json"));
+	config["followup_task"] = next_task;
+	config["followup_answer"] = next_answer;
+	config["modes"] = nlohmann::json::array({"default", "plan"});
+	UAM_ASSERT(uam::io::WriteTextFile(fixture.temp.root / "peer-config.json", config.dump()));
+	fixture.definition.workspace_access = "write";
+	std::string error;
+	UAM_ASSERT(uam::AgentDefinitionService::SaveGlobalAgent(fixture.app.data_root, fixture.definition, &error));
+	const auto catalog = uam::AgentDefinitionService::Load(fixture.app.data_root, fixture.temp.root / "workspace");
+	const auto loaded = std::ranges::find(catalog.definitions, fixture.definition.id, &uam::AgentDefinition::id);
+	UAM_ASSERT(loaded != catalog.definitions.end() && loaded->workspace_access == "write");
+	fixture.definition = *loaded;
+	const auto root = [&]() -> ChatSession&
+	{
+		ChatSession* chat = ChatDomainService().FindChatById(fixture.app, fixture.root_id);
+		UAM_ASSERT(chat != nullptr);
+		return *chat;
+	};
+	root().approval_mode = "default";
+	root().command_safety_tier = "off";
+	UAM_ASSERT(ChatRepository::SaveChat(fixture.app.data_root, root()));
+
+	const auto first = ManagedBindingBeginR96(fixture);
+	UAM_ASSERT_EQ(first.held.effective_workspace_access, std::string("write"));
+	const std::string run_id = first.initial.id;
+	// Plan during the running turn is remembered without touching that turn.
+	root().approval_mode = "plan";
+	(void)uam::AgentRunScheduler::Poll(fixture.app);
+	UAM_ASSERT(fixture.app.managed_plan_tightening_run_ids.contains(run_id));
+	UAM_ASSERT_EQ(fixture.ReadRun().status, std::string("running"));
+	UAM_ASSERT_EQ(fixture.ReadRun().effective_workspace_access, std::string("write"));
+	root().approval_mode = "default";
+	ManagedBindingReleaseAndSettleR96(fixture, first);
+	fixture.Await([&]
+	{
+		const auto run = fixture.ReadRun();
+		return run.status == "completed" && run.root_result_delivered && fixture.app.managed_initial_runtime_owners.empty() && fixture.app.acp_sessions.empty() && run.effective_workspace_access == "read";
+	});
+	const AgentRun narrowed = fixture.ReadRun();
+	UAM_ASSERT(narrowed.managed_continuation && narrowed.managed_continuation->execution);
+	UAM_ASSERT_EQ(narrowed.managed_continuation->execution->approval_mode, std::string("plan"));
+	UAM_ASSERT_EQ(narrowed.managed_continuation->turns.size(), std::size_t{1});
+	UAM_ASSERT(!fixture.app.managed_plan_tightening_run_ids.contains(run_id));
+	UAM_ASSERT_EQ(root().approval_mode, std::string("default"));
+	const auto transcript = ChatRepository::LoadLocalChatBounded(fixture.app.data_root, narrowed.transcript_chat_id, 4 * 1024 * 1024);
+	UAM_ASSERT(transcript && transcript->approval_mode == "plan");
+	UAM_ASSERT_EQ(std::ranges::count(transcript->messages, fixture.answer, &Message::content), 1);
+	// The follow-up witness was taken again over the narrowed files rather than dropped.
+	UAM_ASSERT(fixture.app.managed_followup_completed_owners.contains(run_id));
+	const auto state = uam::AgentRunScheduler::GetFollowupState(fixture.app, fixture.root_id, run_id);
+	if (!state.can_send) std::cerr << "Narrowed follow-up unavailable; code=" << static_cast<int>(state.code) << '\n';
+	UAM_ASSERT(state.can_send);
+
+	uam::ManagedFollowupRequest request;
+	request.after_turn_id = narrowed.managed_continuation->current_turn_id;
+	request.client_request_id = PlatformServicesFactory::Instance().process_service.GenerateUuid();
+	request.text = next_task;
+	const auto completion = std::make_shared<std::optional<uam::ManagedFollowupSubmitResult>>();
+	uam::ManagedFollowupCode rejection = uam::ManagedFollowupCode::None;
+	const auto admission = uam::ManagedSubagentFollowupService::TrySubmit(fixture.app, fixture.root_id, run_id, request,
+	    [completion](const uam::ManagedFollowupSubmitResult& result)
+	    {
+		    *completion = result;
+		    return true;
+	    }, &rejection);
+	if (admission == uam::ManagedFollowupAdmission::Rejected) std::cerr << "Narrowed follow-up rejected; code=" << static_cast<int>(rejection) << '\n';
+	UAM_ASSERT_EQ(admission, uam::ManagedFollowupAdmission::Pending);
+	fixture.Await([&] { return completion->has_value(); });
+	UAM_ASSERT((*completion)->accepted && (*completion)->code == uam::ManagedFollowupCode::None);
+	fixture.Await([&] { return fs::exists(fixture.temp.root / "followup-input-witness.json"); });
+	const auto launch = nlohmann::json::parse(ReadFile(fixture.temp.root / "resume-launch-witness.json"));
+	const auto args = launch.at("args").get<std::vector<std::string>>();
+	const auto mode = std::ranges::find(args, std::string("--permission-mode"));
+	UAM_ASSERT(mode != args.end() && std::next(mode) != args.end() && *std::next(mode) == "plan");
+	const auto resume = std::ranges::find(args, std::string("--resume"));
+	UAM_ASSERT(resume != args.end() && std::next(resume) != args.end() && *std::next(resume) == narrowed.managed_continuation->execution->native_session_id);
+	UAM_ASSERT(uam::io::WriteTextFile(fixture.temp.root / "allow-followup-completion", "release only this owned resumed turn\n"));
+	fixture.Await([&]
+	{
+		const auto run = fixture.ReadRun();
+		return run.managed_continuation && run.managed_continuation->turns.size() == 2 && run.status == "completed" && run.managed_continuation->turns.back().result_delivered && fixture.app.managed_initial_runtime_owners.empty() && fixture.app.acp_sessions.empty();
+	});
+	const AgentRun completed = fixture.ReadRun();
+	UAM_ASSERT_EQ(completed.effective_workspace_access, std::string("read"));
+	UAM_ASSERT_EQ(completed.managed_continuation->execution->approval_mode, std::string("plan"));
+	UAM_ASSERT(fixture.StopAndReap());
+}
 #endif
 
 #if UAM_ENABLE_RUNTIME_CLAUDE_CLI && defined(__APPLE__)
@@ -9152,7 +9272,7 @@ namespace
         elif evidence == 'status-malformed-version': value['version'] = '1.0.98-not-a-stable-version'
         elif evidence == 'status-old-version': value['version'] = '1.0.97'
         elif evidence == 'status-wrong-protocol': value['protocolVersion'] = 2
-        elif evidence == 'status-protocol-4': value['protocolVersion'] = 4
+        elif evidence == 'status-newer-protocol': value['protocolVersion'] = 5
     elif method == 'session.managedSettings.get' and evidence.startswith('policy-'):
         targeted = True
         if evidence == 'policy-missing-provenance':
@@ -9231,7 +9351,7 @@ namespace
 
 UAM_TEST(ManagedInitialCopilotUnsupportedOrIncompleteReadPolicyRemainsTruthfulOneShot)
 {
-	for (const std::string evidence : {"status-unsupported", "status-missing-version", "status-malformed-version", "status-old-version", "status-wrong-protocol", "status-protocol-4", "policy-missing-provenance", "policy-bypass-enabled"})
+	for (const std::string evidence : {"status-unsupported", "status-missing-version", "status-malformed-version", "status-old-version", "status-wrong-protocol", "status-newer-protocol", "policy-missing-provenance", "policy-bypass-enabled"})
 	{
 		ManagedCopilotBindingFixtureR124 fixture;
 		ConfigureCopilotNegativeReadPolicyPeer(fixture, evidence, false);
@@ -12680,7 +12800,7 @@ namespace
 			chat.workspace_directory = (temp.root / "workspace").string();
 			chat.workspace_source_directory = chat.workspace_directory;
 			chat.workspace_isolation_kind = uam::paths::kPendingGitWorktreeIsolationKind;
-			chat.memory_enabled = false;
+			chat.memory_enabled = false; chat.memory_level = "off";
 			fs::create_directories(chat.workspace_directory);
 			Message row{MessageRole::User, "Synthetic retained input: remove only this exact receipt."};
 			row.created_at = chat.created_at;

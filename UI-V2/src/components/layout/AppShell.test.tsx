@@ -29,6 +29,7 @@ import { moveResourceToCollection } from '../sidebar/CollectionMenuItems'
 import { FILE_MANAGER_NAME } from '../../utils/shortcuts'
 import { APP_FAILURE_EVENT, reportAppFailure, reportAppNotice, resolveAppNotice } from '../../utils/appFailure'
 import { retainUnconfirmedFolderChoice, retainUnconfirmedFolderRestart } from '../settings/dataFolderSettings'
+import { setInputValue } from '../../test/composerInput'
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
@@ -66,6 +67,7 @@ describe('AppShell', () => {
       commitPanelWidthPx: 420,
       shellActionNotification: '',
       statusLine: '',
+      pendingDeletion: null,
       appVersion: 'V4.1.0',
       updateChecksEnabled: true,
       updateLastCheckedAt: new Date().toISOString(),
@@ -75,6 +77,68 @@ describe('AppShell', () => {
       acpBindingBySessionId: {},
       cliBindingBySessionId: {},
     })
+  })
+
+  it('names what a deletion could not remove, retries it once and withdraws the notice when it finishes', async () => {
+    const message = 'Some deleted items could not be removed yet'
+    const pending = { detail: 'Chat “Alpha”: /home/me/.gemini/tmp/a belongs to another user.', attempt: 1, retrying: false }
+    const actions: string[] = []
+    let finishRetry = () => {}
+    useAppStore.setState({ updateChecksEnabled: false, pendingDeletion: pending })
+    const host = document.createElement('div')
+    document.body.append(host)
+    const root = createRoot(host)
+    try {
+      await act(async () => root.render(<AppShell />))
+      window.cefQuery = ({ request, onSuccess }) => {
+        const { action } = JSON.parse(request)
+        actions.push(action)
+        if (action === 'retryPendingDeletion') finishRetry = () => onSuccess('{}')
+        else onSuccess('{}')
+      }
+      const retries = () => actions.filter((action) => action === 'retryPendingDeletion')
+      const toasts = () => Array.from(host.querySelectorAll('[data-testid="transient-alert"]')).filter((alert) => alert.textContent?.includes(message))
+      expect(toasts()).toHaveLength(1)
+      await act(async () => (host.querySelector('[data-notification-bell]') as HTMLButtonElement).click())
+      const panel = host.querySelector('[data-testid="notifications-panel"]')!
+      const rows = () => Array.from(panel.querySelectorAll<HTMLElement>('.uam-np-row')).filter((row) => row.textContent?.includes(message))
+      const tryAgain = () => rows()[0].querySelector<HTMLButtonElement>('button[aria-label="Try again"]')!
+      expect(rows()).toHaveLength(1)
+      expect(rows()[0].textContent).toContain(pending.detail)
+
+      // The whole try is one request, and a retrying flip changes neither the row nor the alert.
+      await act(async () => tryAgain().click())
+      expect(tryAgain().getAttribute('aria-busy')).toBe('true')
+      const reported = vi.fn()
+      window.addEventListener(APP_FAILURE_EVENT, reported)
+      act(() => useAppStore.setState({ pendingDeletion: { ...pending, retrying: true } }))
+      await act(async () => tryAgain().click())
+      expect(retries()).toHaveLength(1)
+      await act(async () => finishRetry())
+      act(() => useAppStore.setState({ pendingDeletion: { ...pending } }))
+      window.removeEventListener(APP_FAILURE_EVENT, reported)
+      expect(reported).not.toHaveBeenCalled()
+      expect(rows()).toHaveLength(1)
+
+      // A dismissal covers that try only.
+      await act(async () => rows()[0].querySelector<HTMLButtonElement>(`button[aria-label="Dismiss ${message}"]`)!.click())
+      await vi.waitFor(() => expect(rows()).toHaveLength(0))
+      act(() => useAppStore.setState({ pendingDeletion: { detail: 'Second try: still not removed.', attempt: 2, retrying: false } }))
+      expect(rows()).toHaveLength(1)
+      expect(rows()[0].textContent).toContain('Second try: still not removed.')
+
+      act(() => useAppStore.setState({ pendingDeletion: { detail: 'Third try: still not removed.', attempt: 3, retrying: false } }))
+      expect(rows()).toHaveLength(1)
+      expect(rows()[0].textContent).toContain('Third try')
+
+      act(() => useAppStore.setState({ pendingDeletion: null }))
+      expect(rows()).toHaveLength(0)
+      expect(toasts()).toHaveLength(0)
+    } finally {
+      act(() => root.unmount())
+      host.remove()
+      delete window.cefQuery
+    }
   })
 
   it('shows the update count and opens a full sidebar panel', async () => {
@@ -286,7 +350,7 @@ describe('AppShell', () => {
       act(() => Array.from(host.querySelectorAll<HTMLButtonElement>('button')).find(button => button.textContent === 'JSON')!.click())
       const editor = host.querySelector<HTMLTextAreaElement>('[aria-label="MCP JSON"]')!
       act(() => {
-        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(editor, '[{"name":"draft"}]')
+        setInputValue(editor, '[{"name":"draft"}]')
         editor.dispatchEvent(new Event('input', { bubbles: true }))
       })
       await act(async () => { host.querySelector<HTMLButtonElement>('[aria-label="Usage"]')!.click(); await import('../usage/UsagePage') })
@@ -2301,9 +2365,9 @@ describe('AppShell', () => {
     try {
       await act(async () => root.render(<AppShell />))
       const panes = document.createElement('div')
-      panes.innerHTML = '<div class="uam-chat-pane" data-focused="false"><textarea class="uam-composer-textarea">Other</textarea></div><div class="uam-chat-pane" data-focused="true"><textarea class="uam-composer-textarea">Draft</textarea></div>'
+      panes.innerHTML = '<div class="uam-chat-pane" data-focused="false"><div class="uam-composer-input" contenteditable="true" tabindex="0">Other</div></div><div class="uam-chat-pane" data-focused="true"><div class="uam-composer-input" contenteditable="true" tabindex="0">Draft</div></div>'
       host.appendChild(panes)
-      const input = panes.querySelectorAll('textarea')[1]
+      const input = panes.querySelectorAll('.uam-composer-input')[1]
       const key = () => new KeyboardEvent('keydown', { key: 'L', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true })
       const event = key()
       act(() => host.dispatchEvent(event))
@@ -2315,7 +2379,7 @@ describe('AppShell', () => {
       act(() => modal.dispatchEvent(blocked))
       expect(document.activeElement).toBe(modal)
       expect(blocked.defaultPrevented).toBe(false)
-      expect(input.value).toBe('Draft')
+      expect(input.textContent).toBe('Draft')
     } finally { act(() => root.unmount()); host.remove() }
   })
 

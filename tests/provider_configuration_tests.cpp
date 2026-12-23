@@ -1015,6 +1015,297 @@ UAM_TEST(CentralResourcesPreserveFullSkillAssetsAndDetectTampering)
 	UAM_ASSERT(!uam::provider_setup::SafeRelativePath("C:\\outside"));
 }
 
+namespace
+{
+	/// One refusal must name the resource, the path the user knows and exactly one cause.
+	void CheckProblem(const std::string& error, std::string_view resource, const fs::path& path, std::string_view cause)
+	{
+		if (!error.starts_with(resource) || error.find(uam::paths::Utf8PathString(path)) == std::string::npos || error.find(cause) == std::string::npos)
+			throw std::runtime_error("expected \"" + std::string(resource) + "\" and \"" + std::string(cause) + "\" for " + uam::paths::Utf8PathString(path) + ", got: " + error);
+		std::size_t causes = 0;
+		for (const std::string_view known : {" is missing", " does not exist or is not connected", " is a file, not a folder", " is a symbolic link", " is a folder, not a file",
+		         " is larger than 2 MiB", " no permission to read ", " could not be reached", " could not be read", " is not an ordinary file"})
+			if (error.find(known) != std::string::npos) ++causes;
+		UAM_ASSERT_EQ(causes, std::size_t{1});
+		// Something to do follows the path.
+		UAM_ASSERT(error.find(". ", error.find(cause)) != std::string::npos && error.ends_with("."));
+	}
+
+	struct FileFault
+	{
+		fs::path path;
+		std::string cause;
+	};
+
+	/// Each way a file the user named can be unusable, with the words that must describe it.
+	std::vector<FileFault> FileFaults(const fs::path& root)
+	{
+		std::vector<FileFault> faults;
+		faults.push_back({root / "missing" / "Agent.md", " is missing"});
+		fs::create_directories(root / "missing");
+		faults.push_back({root / "absent folder" / "nested" / "Agent.md", "the folder " + uam::paths::Utf8PathString(root / "absent folder") + " does not exist or is not connected"});
+		UAM_ASSERT(uam::io::WriteTextFile(root / "plain", "a file"));
+		faults.push_back({root / "plain" / "Agent.md", uam::paths::Utf8PathString(root / "plain") + " is a file, not a folder"});
+		fs::create_directories(root / "folder" / "Agent.md");
+		faults.push_back({root / "folder" / "Agent.md", " is a folder, not a file"});
+		UAM_ASSERT(uam::io::WriteTextFile(root / "large" / "Agent.md", std::string(uam::provider_setup::kMaxFileBytes + 1, 'x')));
+		faults.push_back({root / "large" / "Agent.md", " is larger than 2 MiB"});
+#if !defined(_WIN32)
+		fs::create_directories(root / "linked");
+		fs::create_symlink(root / "plain", root / "linked" / "Agent.md");
+		faults.push_back({root / "linked" / "Agent.md", uam::paths::Utf8PathString(root / "linked" / "Agent.md") + " is a symbolic link"});
+		if (::geteuid() != 0) // Root opens files without read permission.
+		{
+			UAM_ASSERT(uam::io::WriteTextFile(root / "private" / "Agent.md", "private"));
+			fs::permissions(root / "private" / "Agent.md", fs::perms::none);
+			faults.push_back({root / "private" / "Agent.md", " no permission to read it"});
+		}
+#endif
+		return faults;
+	}
+}
+
+UAM_TEST(UnusableSetupFilesNameTheirOwnCauseForEveryResourceType)
+{
+	TempDir temp("uam-setup-file-causes");
+	const fs::path root = fs::canonical(temp.root);
+	const std::vector<FileFault> faults = FileFaults(root);
+	namespace setup = uam::provider_setup;
+	std::string bytes;
+	for (const FileFault& fault : faults)
+	{
+		for (const setup::ResourceUse* use : {&setup::kInstalledSetupFile, &setup::kSharedInstructionFile, &setup::kSharedSkillFile, &setup::kLibrarySkillFile, &setup::kHostInstructionFile,
+		         &setup::kWorkspaceInstructions, &setup::kClaudePromptFile, &setup::kClaudeMcpFile, &setup::kGeminiSettingsFile, &setup::kMemoryFile})
+		{
+			std::string error;
+			UAM_ASSERT(!setup::ReadFile(fault.path, bytes, error, {}, *use));
+			CheckProblem(error, use->name, fault.path, fault.cause);
+		}
+		// Host and launch-option files may sit behind a linked folder; the refusal keeps the path the user configured.
+		std::string error;
+		UAM_ASSERT(!setup::ReadFileBehindLinkedParent(fault.path, bytes, error, setup::kHostInstructionFile));
+		CheckProblem(error, "Host instruction file", fault.path, fault.cause);
+	}
+	std::string error;
+	UAM_ASSERT(setup::ReadFile(root / "plain", bytes, error, {}, setup::kSharedInstructionFile));
+	UAM_ASSERT_EQ(bytes, std::string("a file"));
+	UAM_ASSERT(error.empty());
+}
+
+UAM_TEST(UnreadableSetupFileKeepsTheSystemReasonAsValidText)
+{
+	struct Localised : std::error_category
+	{
+		const char* name() const noexcept override { return "localised"; }
+		std::string message(int) const override { return "Acc\xe8s refus\xe9"; }
+	} category;
+	TempDir temp("uam-setup-system-reason");
+	const fs::path file = fs::canonical(temp.root) / "Agent.md";
+	UAM_ASSERT(uam::io::WriteTextFile(file, "text"));
+	const std::string error = uam::provider_setup::PathProblem(file, uam::provider_setup::kSharedInstructionFile, {}, false, std::error_code(1, category));
+	CheckProblem(error, "Shared instruction file", file, " could not be read (Acc");
+	UAM_ASSERT(!nlohmann::json(error).dump().empty()); // Throws when the text is not valid UTF-8.
+}
+
+UAM_TEST(UnusableSharedFilesStopEveryProviderWithTheirOwnCause)
+{
+	TempDir temp("uam-shared-file-causes");
+	const fs::path root = fs::canonical(temp.root);
+	const std::vector<FileFault> faults = FileFaults(root);
+	ExecutionHost host;
+	for (const std::string provider : {"gemini-cli", "codex-cli", "claude-cli", "opencode-cli", "copilot-cli", "antigravity-cli"})
+	{
+		ChatSession chat;
+		chat.id = "chat";
+		chat.provider_id = provider;
+		for (const FileFault& fault : faults)
+		{
+			AppSettings settings;
+			settings.central_provider_configuration.enabled = true;
+			settings.central_provider_configuration.instruction_files = {uam::paths::Utf8PathString(fault.path)};
+			uam::ProviderConfigurationBundle bundle;
+			std::string error;
+			UAM_ASSERT(!uam::PrepareProviderConfiguration(root / "data", settings, chat, host, root, bundle, error));
+			CheckProblem(error, "Shared instruction file", fault.path, fault.cause);
+			UAM_ASSERT(error.find("Settings > Central setup") != std::string::npos || error.find("try again") != std::string::npos || error.find("real path") != std::string::npos);
+		}
+		AppSettings settings;
+		settings.central_provider_configuration.enabled = true;
+		for (const FileFault& fault : std::vector<FileFault>{{root / "no skills", " is missing"}, {root / "plain", " is a file, not a folder"}})
+		{
+			settings.central_provider_configuration.skill_directories = {uam::paths::Utf8PathString(fault.path)};
+			uam::ProviderConfigurationBundle bundle;
+			std::string error;
+			UAM_ASSERT(!uam::PrepareProviderConfiguration(root / "data", settings, chat, host, root, bundle, error));
+			CheckProblem(error, "Shared skill folder", fault.path, fault.cause);
+		}
+	}
+}
+
+UAM_TEST(SharedSkillFolderIgnoresFoldersThatHoldNoSkill)
+{
+	TempDir temp("uam-shared-skill-folders");
+	UAM_ASSERT(uam::io::WriteTextFile(temp.root / "skills/example/SKILL.md", "Skill"));
+	// Whichever order the folder lists in, a last entry without a skill must not stop the launch.
+	for (const std::string name : {"0-notes", "a-notes", "m-notes", "z-notes"}) fs::create_directories(temp.root / "skills" / name);
+	AppSettings settings;
+	settings.central_provider_configuration.enabled = true;
+	settings.central_provider_configuration.skill_directories = {uam::paths::Utf8PathString(temp.root / "skills")};
+	uam::ProviderConfigurationBundle bundle;
+	std::string error;
+	if (!uam::PrepareProviderConfiguration(temp.root / "data", settings, ChatSession{}, ExecutionHost{}, temp.root, bundle, error)) throw std::runtime_error(error);
+	UAM_ASSERT(bundle.files.contains("skills/example/SKILL.md"));
+#if !defined(_WIN32)
+	if (::geteuid() == 0) return; // Root opens folders without read permission.
+	// A skill this account cannot reach is reported, never left out silently.
+	const fs::path locked = fs::canonical(temp.root) / "skills" / "locked";
+	UAM_ASSERT(uam::io::WriteTextFile(locked / "SKILL.md", "Skill"));
+	settings.central_provider_configuration.skill_directories = {uam::paths::Utf8PathString(locked.parent_path())};
+	fs::permissions(locked, fs::perms::none);
+	const bool prepared = uam::PrepareProviderConfiguration(temp.root / "data", settings, ChatSession{}, ExecutionHost{}, temp.root, bundle, error);
+	fs::permissions(locked, fs::perms::owner_all);
+	UAM_ASSERT(!prepared);
+	CheckProblem(error, "Shared skill file", locked / "SKILL.md", " no permission to read " + uam::paths::Utf8PathString(locked));
+#endif
+}
+
+UAM_TEST(UnusableLaunchFilesNameTheirOwnCauseAndConfiguredPath)
+{
+	TempDir temp("uam-launch-file-causes");
+	const fs::path root = fs::canonical(temp.root);
+	const fs::path workspace = root / "workspace";
+	fs::create_directories(workspace);
+	const std::vector<FileFault> faults = FileFaults(root);
+	AppSettings settings;
+	settings.central_provider_configuration.enabled = true;
+	settings.central_provider_configuration.instructions = "Shared";
+	uam::ProviderConfigurationBundle bundle;
+	std::string error;
+	if (!uam::PrepareProviderConfiguration(root / "data", settings, ChatSession{}, ExecutionHost{}, workspace, bundle, error)) throw std::runtime_error(error);
+	const auto refuse = [&](const std::string& provider, std::vector<std::string> argv, uam::provider_setup::Environment environment = {})
+	{
+		std::string problem;
+		UAM_ASSERT(!uam::provider_setup::Apply(provider, bundle.local_directory, workspace, argv, environment, problem));
+		return problem;
+	};
+	for (const FileFault& fault : faults)
+	{
+		const std::string path = uam::paths::Utf8PathString(fault.path);
+		CheckProblem(refuse("claude-cli", {"claude", "--append-system-prompt-file", path}), "Claude --append-system-prompt-file file", fault.path, fault.cause);
+		CheckProblem(refuse("claude-cli", {"claude", "--mcp-config", path}), "Claude --mcp-config file", fault.path, fault.cause);
+		// Settings files may be links, and an optional Gemini file may be absent.
+		if (fault.cause.find("symbolic link") != std::string::npos) continue;
+		std::vector<std::string> argv{"claude", "--settings", path};
+		UAM_ASSERT(!uam::provider_setup::ApplyClaudeTerminalFastMode(root, workspace, argv, true, error));
+		CheckProblem(error, "Claude --settings file", fault.path, fault.cause);
+		if (!fs::exists(fault.path)) continue;
+		CheckProblem(refuse("gemini-cli", {"gemini"}, {{"GEMINI_CLI_SYSTEM_SETTINGS_PATH", path}}), "Gemini settings file", fault.path, fault.cause);
+	}
+	fs::create_directory(workspace / "AGENTS.md");
+	for (const std::string provider : {"claude-cli", "gemini-cli"})
+		CheckProblem(refuse(provider, {provider}), "Workspace AGENTS.md", workspace / "AGENTS.md", " is a folder, not a file");
+}
+
+UAM_TEST(MissingInstructionFileReasonReachesTheChat)
+{
+	TempDir temp("uam-missing-instruction-chat");
+	const fs::path root = fs::canonical(temp.root);
+	const fs::path missing = root / "share" / "Agent.md";
+	uam::AppState app;
+	app.data_root = root / "data";
+	app.provider_profiles = {ProviderProfileStore::DefaultClaudeProfile()};
+	app.settings.git_auto_worktree = false;
+	app.settings.central_provider_configuration.enabled = true;
+	app.settings.central_provider_configuration.uam_control_enabled = false;
+	app.settings.central_provider_configuration.instruction_files = {uam::paths::Utf8PathString(missing)};
+	ChatSession chat;
+	chat.id = "missing-instructions";
+	chat.provider_id = "claude-cli";
+	chat.workspace_directory = uam::paths::Utf8PathString(root);
+	app.chats.push_back(chat);
+	app.acp_sessions.push_back(std::make_unique<uam::AcpSessionState>());
+	uam::AcpSessionState& session = *app.acp_sessions.front();
+	session.chat_id = chat.id;
+	session.provider_id = chat.provider_id;
+	uam::CliProviderVersionState& version = app.runtime_cli_versions_by_provider_id[CliProviderVersionStateKey("claude-cli", "local")];
+	version.checked = true;
+	version.supported = true;
+	version.installed_version = "2.1.0";
+	version.execution_host = uam::execution_hosts::LocalHost();
+	std::string error;
+	bool started = uam::acp_detail::StartAcpProcessForChat(app, session, app.chats.front(), &error);
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+	while (started && session.last_error.empty() && std::chrono::steady_clock::now() < deadline)
+	{
+		(void)uam::PollAllAcpSessions(app);
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	}
+	UAM_ASSERT(!session.running);
+	const std::size_t at = session.last_error.find("Shared instruction file");
+	if (at == std::string::npos) throw std::runtime_error("chat error: " + session.last_error + " / " + error);
+	CheckProblem(session.last_error.substr(at), "Shared instruction file", missing, uam::paths::Utf8PathString(root / "share") + " does not exist or is not connected");
+	// CLI View shows the same reason in its terminal.
+	uam::CliTerminalState terminal;
+	std::vector<std::string> argv{"claude"};
+	uam::provider_setup::Environment environment;
+	std::string channel;
+	error.clear();
+	UAM_ASSERT(!FinishCliViewPreparation(app, terminal, app.chats.front(), ExecutionHost{}, argv, environment, channel, error));
+	CheckProblem(error, "Shared instruction file", missing, uam::paths::Utf8PathString(root / "share") + " does not exist or is not connected");
+}
+
+UAM_TEST(InstructionFileEditorNamesTheCauseAndPath)
+{
+	TempDir temp("uam-instruction-editor-causes");
+	for (const FileFault& fault : FileFaults(fs::canonical(temp.root)))
+	{
+		CentralProviderConfiguration configuration;
+		configuration.instruction_files = {uam::paths::Utf8PathString(fault.path)};
+		const auto result = uam::central_instruction_files::Read(configuration, configuration.instruction_files.front());
+		UAM_ASSERT(!result.ok && result.content.empty());
+		CheckProblem(result.error, "Shared instruction file", fault.path, fault.cause);
+	}
+}
+
+UAM_TEST(UnavailableAgentNamesItsFileAndCause)
+{
+	TempDir temp("uam-agent-file-causes");
+	const fs::path root = fs::canonical(temp.root);
+	const fs::path data = root / "data";
+	fs::create_directories(data / "agents");
+	ChatSession chat;
+	chat.provider_id = "claude-cli";
+	chat.uam_agent_id = "reviewer";
+	AppSettings settings;
+	settings.central_provider_configuration.enabled = true;
+	const auto problem = [&]
+	{
+		uam::ProviderConfigurationBundle bundle;
+		uam::SelectedPrimaryAgentSnapshot snapshot;
+		std::string launch_error, selected_error;
+		UAM_ASSERT(!uam::PrepareProviderConfiguration(data, settings, chat, ExecutionHost{}, root, bundle, launch_error));
+		UAM_ASSERT(!uam::AgentDefinitionService::CaptureSelectedPrimary(data, root, "reviewer", snapshot, selected_error));
+		UAM_ASSERT_EQ(launch_error, selected_error);
+		return launch_error;
+	};
+	std::string error = problem();
+	UAM_ASSERT(error.find("reviewer.md is missing") != std::string::npos);
+	UAM_ASSERT(error.find(uam::paths::Utf8PathString(data / "agents")) != std::string::npos);
+	const fs::path file = data / "agents" / "reviewer.md";
+	UAM_ASSERT(uam::io::WriteTextFile(file, "No frontmatter"));
+	error = problem();
+	UAM_ASSERT(error.find(uam::paths::Utf8PathString(file)) != std::string::npos);
+	UAM_ASSERT(error.find("requires frontmatter") != std::string::npos);
+	UAM_ASSERT(error.find("is missing") == std::string::npos);
+#if !defined(_WIN32)
+	fs::rename(file, root / "real.md");
+	fs::create_symlink(root / "real.md", file);
+	error = problem();
+	UAM_ASSERT(error.find(uam::paths::Utf8PathString(file)) != std::string::npos);
+	UAM_ASSERT(error.find("not a link") != std::string::npos);
+#endif
+}
+
 UAM_TEST(CentralSkillManifestPathsStayPortableForDirectoriesAndImportedLibraries)
 {
 	TempDir temp("uam-central-portable-assets");
@@ -2176,6 +2467,46 @@ UAM_TEST(CliViewPreparesMcpInheritedFromSourceWorkspace)
 	UAM_ASSERT_EQ(generated["mcp"][server.name]["url"], nlohmann::json(server.url));
 }
 
+UAM_TEST(CliViewGivesASubagentMemoryDetailsOnlyWhileItsParentHasMemoryOn)
+{
+	for (const bool parent_on : {false, true})
+	{
+		TempDir temp("uam-cli-view-parent-memory");
+		uam::AppState app;
+		app.data_root = temp.root / "data";
+		app.settings.central_provider_configuration.enabled = true;
+		app.settings.memory_level_default = parent_on ? "off" : "strict";
+		const fs::path category = MemoryService::GlobalMemoryRoot(app.data_root) / "Lessons/User_Lessons";
+		fs::create_directories(category);
+		UAM_ASSERT(uam::io::WriteTextFile(category / "example.md", "# Example\n\n## Memory\nUse Allman braces."));
+		ChatSession parent;
+		parent.id = "parent";
+		parent.memory_level = parent_on ? "balanced" : "off";
+		parent.memory_enabled = parent_on;
+		ChatSession child;
+		child.id = "child";
+		child.provider_id = "opencode-cli";
+		child.uam_control_enabled = false;
+		child.workspace_directory = temp.root.string();
+		child.subagent_parent_chat_id = parent.id;
+		app.chats = {parent, child};
+		ChatSession& chat = app.chats.back();
+		ExecutionHost host;
+		uam::CliTerminalState terminal;
+		std::vector<std::string> argv{"opencode"};
+		uam::provider_setup::Environment environment;
+		std::string channel, error;
+		UAM_ASSERT(!uam::PrepareCliProviderHandoffAsync(app, terminal, chat, host, argv, environment, channel, error));
+		UAM_ASSERT(terminal.context_preparation != nullptr);
+		app.cli_context_preparation_tasks.back().worker->join();
+		const fs::path installed = terminal.context_preparation->provider_configuration_directory;
+		UAM_ASSERT(uam::PrepareCliProviderHandoffAsync(app, terminal, chat, host, argv, environment, channel, error));
+		UAM_ASSERT(!installed.empty());
+		UAM_ASSERT_EQ(fs::exists(installed / "memory/index.md"), parent_on);
+		UAM_ASSERT_EQ(chat.memory_level, std::string("default"));
+	}
+}
+
 UAM_TEST(CodexSetupInputCoversAThreadStartAfterARejectedResume)
 {
 	const auto frame = [](const std::string& method) { return nlohmann::json{{"id", 1}, {"method", method}, {"params", nlohmann::json::object()}}.dump() + "\n"; };
@@ -2854,7 +3185,7 @@ UAM_TEST(ClaudeTerminalExpertFileFastRejectsInvalidUnreadableAndOversizedSetting
 	fs::remove(source);
 	std::vector<std::string> missing{"claude", "--settings", source.string()};
 	UAM_ASSERT(!uam::provider_setup::ApplyClaudeTerminalFastMode(runtime, temp.root, missing, false, error));
-	UAM_ASSERT(error.find("unreadable") != std::string::npos);
+	UAM_ASSERT(error.starts_with("Claude --settings file is missing: "));
 	fs::create_directory(source);
 	UAM_ASSERT(!uam::provider_setup::ApplyClaudeTerminalFastMode(runtime, temp.root, missing, false, error));
 	fs::remove(source);
@@ -3422,7 +3753,7 @@ UAM_TEST(PreparedVersionWaitExpiredBranchReservationKeepsLaunch)
 		RemoteOpenCodeVersionLaunchFixture fixture;
 		fixture.app.settings.provider_chat_defaults["opencode-cli"].feature_preference = "provider";
 		fixture.app.chats.front().model_id = "private/selected-model";
-		fixture.app.chats.front().memory_enabled = false;
+		fixture.app.chats.front().memory_enabled = false; fixture.app.chats.front().memory_level = "off";
 		fixture.Session().goal_turn_model_id = "private/previous-model";
 		std::string error;
 		UAM_ASSERT(uam::SendAcpPrompt(fixture.app, fixture.app.chats.front().id, "Private authored version-wait input", &error));

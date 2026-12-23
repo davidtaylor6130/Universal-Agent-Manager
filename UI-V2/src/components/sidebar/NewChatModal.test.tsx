@@ -33,6 +33,8 @@ describe('NewChatModal', () => {
       newChatFolderId: 'project',
       newChatWorktreeContext: null,
       gitEnabled: false,
+      // SVN listing has its own cases below; the others count only Git context reads.
+      svnEnabled: false,
       gitAutoWorktree: false,
       gitDefaultBaseBranch: '',
       resourceCollections: [],
@@ -194,6 +196,26 @@ describe('NewChatModal', () => {
       } finally { act(() => root.unmount()); host.remove(); delete window.cefQuery }
     },
   )
+
+  it('creates an SVN chat with its chosen starting branch, even where Git offers no base', async () => {
+    const addSession = vi.fn().mockResolvedValue(false)
+    const context = { directory: '/tmp/project', url: 'file:///repo/trunk', repository: 'file:///repo', uuid: 'u', revision: '5', parent: '', repositoryRevision: '' }
+    window.cefQuery = ({ request, onSuccess }) => {
+      const parsed = JSON.parse(request)
+      onSuccess(JSON.stringify(parsed.action !== 'listChatBranches' ? {}
+        : parsed.payload.svnParent === '' ? { vcsType: 'svn', branches: [], svnContext: context, svnBranchLocations: { branches: '^/branches', mainLine: '^/trunk' } }
+        : { vcsType: 'svn', svnContext: { ...context, parent: '^/branches', repositoryRevision: '9' }, branches: [{ name: 'newest', path: '^/branches/newest', current: false, revision: '9' }, { name: 'trunk', path: '^/trunk', current: true, revision: '4' }] }))
+    }
+    useAppStore.setState({ addSession, svnEnabled: true })
+    const host = document.createElement('div'); document.body.appendChild(host); const root = createRoot(host)
+    try {
+      await act(async () => root.render(<NewChatModal />))
+      act(() => document.body.querySelector<HTMLButtonElement>('[aria-label="Starting branch"]')!.click())
+      act(() => Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="option"]')).find((option) => option.textContent?.startsWith('newest'))!.click())
+      await act(async () => Array.from(document.body.querySelectorAll<HTMLButtonElement>('button')).find((button) => button.textContent?.startsWith('Create chat'))!.click())
+      expect(addSession.mock.calls[0].slice(6)).toEqual(['local', '', 'explicit', { svnBranch: { path: '^/branches/newest', context: { ...context, parent: '^/branches', repositoryRevision: '9' } } }])
+    } finally { act(() => root.unmount()); host.remove(); delete window.cefQuery }
+  })
 
   it.each(['detached', 'unborn', 'plain', 'svn'])(
     'keeps inherited creation available without an override for %s workspaces', async (vcs) => {

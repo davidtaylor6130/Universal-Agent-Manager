@@ -687,21 +687,23 @@ std::string UamCompanionServer::CurrentToken()
 	return m_token;
 }
 
-bool UamCompanionServer::ClientLaunchedByUam(const CefString& client_address)
+std::optional<bool> UamCompanionServer::ClientOwnership(const CefString& client_address)
 {
 	if (g_allow_descendant_clients_for_tests) return false;
 	const std::string address = client_address.ToString();
 	const std::size_t separator = address.rfind(':');
 	int client_port = 0;
 	if (separator == std::string::npos ||
-	    std::from_chars(address.data() + separator + 1, address.data() + address.size(), client_port).ec != std::errc{}) return false;
+	    std::from_chars(address.data() + separator + 1, address.data() + address.size(), client_port).ec != std::errc{}) return std::nullopt;
 #if defined(_WIN32)
 	const std::int64_t proxy = m_proxy_process.process_info.dwProcessId;
 #else
 	const std::int64_t proxy = m_proxy_process.child_pid;
 #endif
-	// Unknown ownership is allowed: the bearer token remains the boundary there.
-	return uam::platform::LoopbackClientDescendsFromThisProcess(client_port, m_port, proxy > 0 ? proxy : -1).value_or(false);
+	// The listener is bound to 127.0.0.1, so every client is either the phone-access proxy (never a UAM-started
+	// program, by its own exclusion) or a local program connecting directly, which this lookup can identify. A
+	// program reaching this computer's network address goes through the proxy and cannot be told apart here.
+	return uam::platform::LoopbackClientDescendsFromThisProcess(client_port, m_port, proxy > 0 ? proxy : -1);
 }
 
 void UamCompanionServer::OnHttpRequest(CefRefPtr<CefServer> server, int connection_id, const CefString& client_address, CefRefPtr<CefRequest> request)
@@ -713,11 +715,16 @@ void UamCompanionServer::OnHttpRequest(CefRefPtr<CefServer> server, int connecti
 	if (!CefParseURL(request->GetURL(), url)) { reply->Failure(400, "Invalid URL."); return; }
 	const std::string path = CefString(&url.path);
 	if (path.empty() || path.front() != '/') { reply->Failure(400, "Invalid path."); return; }
-	// Agents and terminals UAM started must not drive phone or automation access, even holding a token.
-	if ((request->GetMethod() != "GET" || uam::AutomationApiService::IsApiPath(path)) && ClientLaunchedByUam(client_address))
+#if UAM_ENABLE_WEBHOOKS
+	if (uam::AutomationApiService::IsWebhookPath(path)) { HandleAutomationWebhook(request, path, ClientOwnership(client_address), reply); return; }
+#endif
+	// Agents and terminals UAM started must not drive phone or automation access, even holding a token. Automation
+	// callers fail closed when the owner cannot be established; phone requests keep the token as their boundary.
+	const bool automation_path = uam::AutomationApiService::IsApiPath(path);
+	if ((request->GetMethod() != "GET" || automation_path) && ClientOwnership(client_address).value_or(automation_path))
 	{ reply->Failure(403, "Phone and automation access refuse programs started by Universal Agent Manager, such as agents and terminals."); return; }
-	if (uam::AutomationApiService::IsApiPath(path)) { HandleAutomationRequest(request, path, reply); return; }
-	// The phone browser UI was removed; only POST /api and the automation API remain.
+	if (automation_path) { HandleAutomationRequest(request, path, reply); return; }
+	// The phone browser UI was removed; only POST /api, the automation API and automation webhooks remain.
 	if (request->GetMethod() == "GET") { reply->Failure(404, "Not found."); return; }
 	const std::string authorization = request->GetHeaderByName("Authorization");
 	const std::string expected = "Bearer " + CurrentToken();
@@ -784,6 +791,44 @@ void UamCompanionServer::HandleAutomationRequest(CefRefPtr<CefRequest> request, 
 	std::function<void()> dispatch_request = [self, envelope = std::move(envelope), reply]() { self->m_dispatch(envelope, reply); };
 	if (!CefPostTask(TID_UI, new Task(std::move(dispatch_request)))) reply->Failure(503, "UAM is shutting down.");
 }
+
+#if UAM_ENABLE_WEBHOOKS
+void UamCompanionServer::HandleAutomationWebhook(CefRefPtr<CefRequest> request, const std::string& path, std::optional<bool> client_launched_by_uam, CefRefPtr<Callback> reply)
+{
+	// Webhook senders are servers; the schedule's signature, checked on the UI thread, is the credential.
+	CefRefPtr<CefPostData> post = request->GetPostData();
+	CefPostData::ElementVector elements;
+	if (post) post->GetElements(elements);
+	std::size_t body_bytes = 0;
+	bool bytes_only = true;
+	for (CefRefPtr<CefPostDataElement> element : elements)
+	{
+		bytes_only = bytes_only && element->GetType() == PDE_TYPE_BYTES;
+		body_bytes += element->GetBytesCount();
+	}
+	if (const std::optional<uam::AutomationApiResponse> refusal = uam::AutomationApiService::WebhookTransportRefusal(request->GetMethod().ToString(),
+	        !request->GetHeaderByName("Origin").empty(), client_launched_by_uam, bytes_only ? body_bytes : uam::AutomationApiService::kMaxWebhookBodyBytes + 1))
+	{ reply->Failure(refusal->status, refusal->body.value("error", std::string("Webhook refused."))); return; }
+	std::string body;
+	body.reserve(body_bytes);
+	for (CefRefPtr<CefPostDataElement> element : elements)
+	{
+		const std::size_t offset = body.size();
+		body.resize(offset + element->GetBytesCount());
+		element->GetBytes(element->GetBytesCount(), body.data() + offset);
+	}
+	const auto admission = m_request_admission.Acquire(std::max<std::size_t>(body.size(), 1));
+	if (!admission) { reply->Failure(503, "Too many phone requests are in progress; wait for current actions to finish."); return; }
+	reply = new AdmittedReply(reply, admission);
+	nlohmann::json envelope = {{"action", "automationWebhookRequest"},
+	    {"payload", {{"scheduleId", path.substr(uam::AutomationApiService::kWebhookPathPrefix.size())}, {"body", std::move(body)},
+	                    {"signature", request->GetHeaderByName("X-UAM-Signature").ToString()}, {"timestamp", request->GetHeaderByName("X-UAM-Timestamp").ToString()},
+	                    {"deliveryId", request->GetHeaderByName("X-UAM-Delivery").ToString()}}}};
+	CefRefPtr<UamCompanionServer> self = this;
+	std::function<void()> dispatch_request = [self, envelope = std::move(envelope), reply]() { self->m_dispatch(envelope, reply); };
+	if (!CefPostTask(TID_UI, new Task(std::move(dispatch_request)))) reply->Failure(503, "UAM is shutting down.");
+}
+#endif
 
 void UamCompanionServer::ProcessApiRequest(std::string body, CefRefPtr<Callback> reply, bool transferred)
 {

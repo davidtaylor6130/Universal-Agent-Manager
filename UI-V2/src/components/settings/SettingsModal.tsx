@@ -1,4 +1,5 @@
 import { VcsSettingsSection } from './VcsSettingsSection'
+import { VcsAdapterSettings } from './VcsAdapterSettings'
 import { StorageCleanupSettingsSection } from './StorageCleanupSettingsSection'
 import { NativeHistorySettings } from './NativeHistorySettings'
 import { DataFolderSettingsSection, type DataFolderSettingsHandle } from './DataFolderSettingsSection'
@@ -23,7 +24,7 @@ import { ComputerUseSettingRow } from './ComputerUseSettingRow'
 import { ExecutionRoutingSettings, type ExecutionRoutingSettingsHandle } from './ExecutionRoutingSettings'
 import { UnsavedChangesDialog } from './UnsavedChangesDialog'
 import { NumberField } from './NumberField'
-import { ANTIGRAVITY_ENABLED, CLAUDE_ENABLED, CODEX_ENABLED, COMPUTER_USE_ENABLED, COPILOT_ENABLED, CUSTOM_ACP_ENABLED, GEMINI_ENABLED, MOBILE_COMPANION_ENABLED, OPENCODE_ENABLED, SSH_ENABLED } from '../../config/buildFeatures'
+import { ANTIGRAVITY_ENABLED, CLAUDE_ENABLED, CODEX_ENABLED, COMPUTER_USE_ENABLED, COPILOT_ENABLED, CUSTOM_ACP_ENABLED, GEMINI_ENABLED, MOBILE_COMPANION_ENABLED, OPENCODE_ENABLED, SSH_ENABLED, VCS_ADAPTERS_ENABLED } from '../../config/buildFeatures'
 import { copyTextToClipboard } from '../../utils/copySelection'
 import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import {
@@ -58,14 +59,14 @@ import {
 } from '../../utils/themeStorage'
 import type { Provider } from '../../types/provider'
 import type { ComputerUseBackend, ExecutionHost, Session } from '../../types/session'
-import type { MemoryLevel } from '../../types/memory'
+import { memoryLevelInForce, type MemoryLevel } from '../../types/memory'
 import { MAX_ACTIVE_TURN_INACTIVITY_TIMEOUT_SECONDS, STREAM_LOOP_REPEAT_LIMIT_OPTIONS, sanitizeVoiceInputSettings } from '../../store/cpp/sanitizers'
 import { formatTimeoutDuration, TIMEOUT_RESTART_STEP_SECONDS } from '../chat/TimeoutStopNotice'
 import type { VoiceInputSettingsRequest } from '../../store/cpp/types'
 import { ProviderLogo } from '../shared/ProviderLogo'
 import { useShallow } from 'zustand/react/shallow'
 import { Cpu, Search, ShieldCheck, ArrowDown, ArrowLeft, ArrowUp, BookOpen, Brain, Check, ChevronRight, ClipboardList, Copy, Download, GripVertical, Upload, FolderOpen, Info, MemoryStick, MessageSquare, Mic, Minus, MousePointerClick, Palette, Pencil, Plus, RefreshCw, Route, Save, Server, Smartphone, Target, TerminalSquare, Trash2, TriangleAlert, Workflow, X, type LucideIcon } from 'lucide-react'
-import { Button, Card, ConfirmDialog, Disclosure, EXIT_MS, IconButton, MenuItem, MenuSelect, Notice, Overlay, Presence, ProgressFill, RowButton, SegmentedControl, StatusDot, Swap, Switch, ViewportMenu, cx, motionAllowed, scaledMs, Reveal } from '../ui'
+import { Button, Card, ConfirmDialog, Dialog, Disclosure, EXIT_MS, IconButton, MenuItem, MenuSelect, Notice, Presence, ProgressFill, RowButton, SegmentedControl, StatusDot, Swap, Switch, ViewportMenu, cx, motionAllowed, scaledMs, Reveal, FieldError } from '../ui'
 import { REMOTE_HELPER_BUSY_CODE, RemoteHelperBusyDialog, type RemoteHelperBusyChoice } from '../shared/RemoteHelperBusyDialog'
 import { ShellActionsSettings, type ShellActionsHandle } from './ShellActionsSettings'
 import { ComputePoolsSettings } from './ComputePoolsSettings'
@@ -367,12 +368,12 @@ function RemoteHostOptionsForm({ host, busy, onDirtyChange, onSave, onCheck }: {
       </Reveal>
       <SettingsField label="Host instructions" htmlFor={`remote-host-instructions-${host.id}`} hint={textHint}>
         <textarea id={`remote-host-instructions-${host.id}`} name="instructionText" aria-label={`Host instructions on ${host.label}`} aria-invalid={Boolean(textError) || undefined} value={inlineText ?? ''} onChange={(event) => changeText(event.currentTarget.value)} disabled={busy} rows={5} spellCheck={false} placeholder="Describe how agents should work on this host." className="uam-field w-full" style={{ minHeight: 96, height: 'auto', resize: 'vertical' }} />
-        <Reveal open={Boolean(textError)}><span role="alert" className="uam-set-field__hint" style={{ color: 'var(--error)' }}>{textError}</span></Reveal>
+        <Reveal open={Boolean(textError)}><FieldError className="uam-set-field__hint">{textError}</FieldError></Reveal>
         <Reveal open={inlineText !== null}><div><Button size="sm" variant="ghost" type="button" disabled={busy} onClick={() => setInlineText(null)}>Use instruction file instead</Button></div></Reveal>
       </SettingsField>
       <SettingsField label="Instruction file (fallback)" htmlFor={`remote-host-instruction-${host.id}`} hint="Used only while the host instructions above are not set. Empty skips it.">
         <input id={`remote-host-instruction-${host.id}`} name="instructionFile" aria-label={`Instruction file on ${host.label}`} aria-invalid={Boolean(instructionError) || undefined} value={instructionFile} onChange={(event) => setInstructionFile(event.currentTarget.value)} disabled={busy} placeholder={host.platform === 'windows' ? 'C:\\Users\\you\\AGENTS.md' : '/home/you/AGENTS.md'} maxLength={4096} spellCheck={false} className="uam-field w-full font-mono" />
-        <Reveal open={Boolean(instructionError)}><span role="alert" className="uam-set-field__hint" style={{ color: 'var(--error)' }}>{instructionError}</span></Reveal>
+        <Reveal open={Boolean(instructionError)}><FieldError className="uam-set-field__hint">{instructionError}</FieldError></Reveal>
       </SettingsField>
       <div className="uam-set-actions pt-3">
         <Reveal as="span" open={Boolean(textError || instructionError)} className="mr-auto"><span id={`remote-host-save-reason-${host.id}`} className="text-xs" style={{ color: 'var(--text-3)' }}>{saveReason}</span></Reveal>
@@ -580,8 +581,6 @@ const THEME_COLOR_FIELDS: Array<{ key: keyof ThemeColors; label: string }> = [
   { key: 'tokenReasoning', label: 'Reasoning tokens' },
 ]
 const THEME_COLOR_PATTERN = /^#[0-9A-Fa-f]{6}$/
-// Shared surface for settings dialogs: title, body, then actions right-aligned with the primary last.
-const SETTINGS_DIALOG_STYLE = { background: 'var(--surface)', border: '1px solid var(--border-bright)', boxShadow: 'var(--elev-3)' }
 
 // ponytail: matches the 120ms leave animation in settings-shell.css; scaled by Motion speed at use.
 const PAGE_EXIT_MS = 120
@@ -1915,7 +1914,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
       >
         <SettingRow
           title="Only listed apps"
-          description={computerUseAllowlistEnabled ? 'Chats can target only the apps checked below.' :'Each chat asks before targeting an app.'}
+          description={computerUseAllowlistEnabled ? 'Chats can use only the apps checked below, without asking.' : 'Each chat asks before it uses an app that is not checked below.'}
           control={<Switch hideLabel label="Restrict Computer Use to allowed applications" checked={computerUseAllowlistEnabled} disabled={computerUseSaveBusy} onChange={(event) => void saveComputerUseSettings(event.target.checked, computerUseAllowedApplications)} />}
         />
         <Reveal open={computerUseApps.length === 0}><SettingRow title={<span style={{ color: 'var(--text-3)' }}>Refresh to list apps UAM can target.</span>} /></Reveal>
@@ -2101,7 +2100,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
       )
     }
 
-    if (selectedSection === 'vcs') return <VcsSettingsSection ref={vcsRef} />
+    if (selectedSection === 'vcs') return <div className="grid gap-0"><VcsSettingsSection ref={vcsRef} />{VCS_ADAPTERS_ENABLED && <VcsAdapterSettings />}</div>
     if (selectedSection === 'storage-cleanup') return <div className="grid gap-0"><DataFolderSettingsSection ref={dataFolderRef} /><StorageCleanupSettingsSection ref={cleanupRef} /></div>
 
     if (selectedSection === 'defaults') {
@@ -2146,7 +2145,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
                     permissionReviewerProviderId,
                     'AI permission reviewer provider',
                     [
-                      { id: '', label: 'Not configured', detail: 'AI review always falls back to you.' },
+                      { id: '', label: 'Same as chat', detail: 'Uses the small model of each chat’s provider; asks you when it cannot review.' },
                       ...providers.filter((provider) => providerSupportsTextWorkers(provider.id)).map((provider) => ({ id: provider.id, label: providerDisplayName(provider, provider.id), detail: provider.name ?? provider.id })),
                     ],
                     (providerId) => void setMemorySettings({ permissionReviewerProviderId: providerId, permissionReviewerModelId: '' }),
@@ -2913,6 +2912,8 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
     }
 
     if (selectedSection === 'memory-settings') {
+      const activeSession = sessions.find((session) => session.id === activeSessionId)
+      const activeLevelInForce = activeSession && memoryLevelInForce(activeSession, memoryLevelDefault)
       return (
         <div className="grid gap-0">
           <SettingsSection title="Memory defaults">
@@ -2930,9 +2931,10 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
               }
             />
             
-            <Reveal open={Boolean(sessions.find((session) => session.id === activeSessionId))}><SettingRow title="Current chat memory" description="Default follows the provider policy."
-              status={memoryPolicySaving.chat ? 'Saving…' : undefined}
-              control={<MenuSelect label="Current chat memory policy" value={sessions.find((session) => session.id === activeSessionId)?.memoryLevel ?? 'default'} disabled={memoryPolicySaving.chat}
+            <Reveal open={activeSession !== undefined}><SettingRow title="Current chat memory" description="Default follows the parent chat or the provider policy."
+              status={memoryPolicySaving.chat ? 'Saving…' : activeSession?.memoryLevel && activeSession.memoryLevel !== activeLevelInForce
+                ? `In force now: ${MEMORY_POLICY_CHOICES.find((option) => option.id === activeLevelInForce)?.label}` : undefined}
+              control={<MenuSelect label="Current chat memory policy" value={activeSession?.memoryLevel ?? 'default'} disabled={memoryPolicySaving.chat}
                 options={MEMORY_POLICY_CHOICES.map((option) => ({ value: option.id, label: option.label, description: option.detail }))}
                 onChange={(level) => { if (activeSessionId) void saveMemoryPolicy('chat', () => setSessionMemoryLevel(activeSessionId, level as MemoryLevel)) }} />}>
 
@@ -3346,14 +3348,12 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
         <p>Your theme edits have not been saved.</p>
       </ConfirmDialog>
       {SSH_ENABLED && <Presence open={Boolean(remotePreview)}>
-        {/* ponytail: accepted exception (audit 3071). This dialog keeps its own panel: the SSH helper preview needs a wider body and a scrollable pre block that the shared ConfirmDialog surface does not provide. */}
-        {remotePreview && <Overlay open zIndex={70} onBackdropMouseDown={() => setRemotePreview(null)}>
-          <div role="dialog" aria-modal="true" data-settings-owned-overlay aria-label="Remote helper setup" className="w-full max-w-lg rounded-xl" style={SETTINGS_DIALOG_STYLE}>
-            <div className="px-5 pt-5">
-              <div className="text-sm font-semibold" style={{ color: 'var(--text)' }}>Install helper on {remotePreview.host.label}?</div>
-              <div className="mt-1 text-xs" style={{ color: 'var(--text-3)' }}>SSH alias: <code>{remotePreview.host.sshAlias}</code></div>
-            </div>
-            <div className="grid gap-4 px-5 pt-4 pb-5 text-sm" style={{ color: 'var(--text-2)' }}>
+        {remotePreview && <Dialog size="md" zIndex={70} settingsOwned label="Remote helper setup" title={`Install helper on ${remotePreview.host.label}?`} closeLabel="Close remote helper setup"
+          description={<>SSH alias: <code>{remotePreview.host.sshAlias}</code></>} onClose={() => setRemotePreview(null)} bodyGap="lg" bodyClassName="text-sm text-[color:var(--text-2)]"
+          actions={<>
+            <Button size="sm" onClick={() => setRemotePreview(null)}>Cancel</Button>
+            <Button size="sm" variant="primary" aria-busy={isRemoteHostBusy(remotePreview.host.id) || undefined} disabled={isRemoteHostBusy(remotePreview.host.id) || Boolean(remoteDirectoryValidation)} onClick={() => void installRemoteHost()}>Connect and install</Button>
+          </>}>
   			  <p>Uses your existing SSH login, copies the matching helper, checks its SHA-256, and starts it. Unsupported systems stop before copying.</p>
   			  <fieldset className="grid gap-2">
   				<legend className="mb-1 text-xs font-medium" style={{ color: 'var(--text)' }}>Install location</legend>
@@ -3368,18 +3368,12 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
   				<Reveal open={remoteCustomDirectory} className="grid gap-1">
   				  <input aria-label="Remote helper folder" aria-invalid={Boolean(remoteDirectoryValidation)} aria-describedby={remoteDirectoryValidation ? 'remote-helper-folder-help remote-helper-folder-error' : 'remote-helper-folder-help'} value={remoteDirectory} onChange={(event) => setRemoteDirectory(event.currentTarget.value)} placeholder="uam-helper" spellCheck={false} className="uam-field w-full font-mono" style={remoteDirectoryValidation ? { borderColor: 'var(--error)' } : undefined} />
   				  <span id="remote-helper-folder-help" className="block text-[length:var(--fs-xs)]" style={{ color: 'var(--text-3)' }}>Relative path only. Use letters, numbers, dots, dashes, underscores, and /.</span>
-  				  <Reveal open={Boolean(remoteDirectoryValidation)}><span id="remote-helper-folder-error" role="alert" className="block text-[length:var(--fs-xs)]" style={{ color: 'var(--error)' }}>{remoteDirectoryValidation}</span></Reveal>
+  				  <Reveal open={Boolean(remoteDirectoryValidation)}><FieldError id="remote-helper-folder-error">{remoteDirectoryValidation}</FieldError></Reveal>
   				  <Reveal open={!remoteDirectoryValidation}><span className="block break-all font-mono text-[length:var(--fs-xs)]" style={{ color: 'var(--accent)' }}>Linux: ~/{remoteDirectory.trim()}/{appVersion.replace(/^v/i, '')}<br />Windows: %USERPROFILE%\{remoteDirectory.trim().replace(/\//g, '\\')}\{appVersion.replace(/^v/i, '')}</span></Reveal>
   				</Reveal>
   			  </fieldset>
   			  <pre className="max-h-32 overflow-auto whitespace-pre-wrap rounded p-2 text-[length:var(--fs-xs)]" style={{ background: 'var(--bg)', color: 'var(--text-3)', border: '1px solid var(--border)' }}>{remotePreview.preview.split('\n').filter((line) => !line.startsWith('Install UAM runner')).join('\n')}</pre>
-            </div>
-            <div className="flex justify-end gap-2 px-5 pb-5">
-              <Button size="sm" onClick={() => setRemotePreview(null)}>Cancel</Button>
-              <Button size="sm" variant="primary" aria-busy={isRemoteHostBusy(remotePreview.host.id) || undefined} disabled={isRemoteHostBusy(remotePreview.host.id) || Boolean(remoteDirectoryValidation)} onClick={() => void installRemoteHost()}>Connect and install</Button>
-            </div>
-          </div>
-        </Overlay>}
+        </Dialog>}
       </Presence>}
       {SSH_ENABLED && <RemoteHelperBusyDialog
         choice={busyRemoteInstall}

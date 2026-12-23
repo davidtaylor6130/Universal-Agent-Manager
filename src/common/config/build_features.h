@@ -19,6 +19,19 @@
 #ifndef UAM_ENABLE_RUNTIME_CUSTOM_ACP
 #define UAM_ENABLE_RUNTIME_CUSTOM_ACP 0
 #endif
+// Signed webhook triggers for automation schedules (#518) are opt-in and off by default, like the Custom ACP agent:
+// a translation unit without the definition compiles them out. CMake refuses them without UAM_ENABLE_MOBILE_COMPANION,
+// whose listener serves them.
+#ifndef UAM_ENABLE_WEBHOOKS
+#define UAM_ENABLE_WEBHOOKS 0
+#endif
+#if UAM_ENABLE_WEBHOOKS && !UAM_ENABLE_MOBILE_COMPANION
+#error "UAM_ENABLE_WEBHOOKS requires UAM_ENABLE_MOBILE_COMPANION."
+#endif
+// External VCS adapters (#522) are opt-in and off by default in the same way.
+#ifndef UAM_ENABLE_VCS_ADAPTERS
+#define UAM_ENABLE_VCS_ADAPTERS 0
+#endif
 // A full build rejects unknown provider ids in saved data; a build that excludes providers keeps them inert.
 // The opt-in Custom ACP agent is not one of the six release providers, so it does not change this.
 #define UAM_ALL_PROVIDERS_INCLUDED (UAM_ENABLE_RUNTIME_GEMINI_CLI && UAM_ENABLE_RUNTIME_CODEX_CLI && UAM_ENABLE_RUNTIME_CLAUDE_CLI && \

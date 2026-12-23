@@ -281,6 +281,54 @@ UAM_TEST(SvnUpdatePostponesConflictsAndReportsThem)
 	UAM_ASSERT(failed.error.find("E155004") != std::string::npos);
 }
 
+UAM_TEST(SvnUpdateIsRefusedWhileAMergeIsUncommitted)
+{
+	bool updated = false;
+	bool merge_pending = true;
+	std::string root_row = " M      .\n", newest = "14", version = "14M", eligible = "r4\n";
+	const uam::VcsCommandRunner svn = [&](const std::vector<std::string>& args, int)
+	{
+		if (args.front() == "info" && std::ranges::find(args, "last-changed-revision") != args.end()) return newest.empty() ? Exit(1, "svn: E170013: Unable to connect\n") : Exit(0, newest + "\n");
+		if (args.front() == "info") return Exit(0, InfoXml("14", "^/branches/x"));
+		if (args.front() == "svnversion") return Exit(0, version);
+		if (args.front() == "status") return Exit(0, root_row);
+		if (args.front() == "mergeinfo") return Exit(0, eligible);
+		if (args.front() == "diff") return Exit(0, merge_pending ? "Property changes on: .\nModified: svn:mergeinfo\n   Merged /trunk:r3-5\n" : "Property changes on: .\nAdded: custom\n");
+		updated = true;
+		return Exit(0, "Updating '.':\nAt revision 14.\n");
+	};
+	const uam::VcsUpdateResult refused = uam::svn_history::Update(svn);
+	UAM_ASSERT(!refused.ok);
+	UAM_ASSERT_EQ(refused.error, std::string(uam::svn_history::kUpdateDuringMerge));
+	// The merge also left another root property in conflict: still a merge.
+	root_row = " C      .\n";
+	UAM_ASSERT_EQ(uam::svn_history::Update(svn).error, std::string(uam::svn_history::kUpdateDuringMerge));
+	// Whether the branch has newer commits is unknown, so the update waits rather than guesses.
+	newest.clear();
+	UAM_ASSERT(uam::svn_history::Update(svn).error.find("E170013") != std::string::npos);
+	UAM_ASSERT(!updated);
+	// Newer commits on the merge's own branch: without them svn refuses the merge's commit, so this update runs.
+	newest = "15";
+	UAM_ASSERT(uam::svn_history::Update(svn).ok);
+	UAM_ASSERT(updated);
+	// One that was stopped leaves items behind although the root already says the newest revision; it can be run again.
+	updated = false;
+	version = "14:15M";
+	UAM_ASSERT(uam::svn_history::Update(svn).ok);
+	UAM_ASSERT(updated);
+	// The newer commits are this same merge: nothing of it is left for the branch, so an update would only bury it under conflicts.
+	updated = false;
+	eligible.clear();
+	UAM_ASSERT(uam::svn_history::Update(svn).error.find("Abort this merge, then update") != std::string::npos);
+	UAM_ASSERT(!updated);
+	// Another root property change is not a merge, so the update runs.
+	newest = "14";
+	version = "14M";
+	merge_pending = false;
+	UAM_ASSERT(uam::svn_history::Update(svn).ok);
+	UAM_ASSERT(updated);
+}
+
 UAM_TEST(SvnUpdateTreatsABrokenExternalAsAWarningAndStillReportsConflicts)
 {
 	// What svn 1.14 and 1.15 print when an svn:externals definition cannot be reached: the working copy itself was updated.

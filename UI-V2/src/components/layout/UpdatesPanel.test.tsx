@@ -369,7 +369,7 @@ describe('UpdatesPanel', () => {
   it('reports a forced helper update that still fails instead of asking again', async () => {
     const host = document.createElement('div')
     const root = createRoot(host)
-    const apply = vi.fn(async (_hostId: string, force?: boolean) => ({ ok: false, code: force ? 409 : 423, error: 'A Git operation is running on this host; update the helper after it finishes.' }))
+    const apply = vi.fn(async (_hostId: string, force?: boolean) => ({ ok: false, code: force ? 409 : 423, error: 'A Git or SVN operation is running on this host; update the helper after it finishes.' }))
     const state = monitor({
       updates: [{ id: 'remote-helper-lab', remoteHostId: 'lab', name: 'Homelab SSH helper', currentVersion: '5.2.2', latestVersion: '5.2.3', url: '', installable: true }],
       applyRemoteHelperUpdate: apply,
@@ -381,7 +381,7 @@ describe('UpdatesPanel', () => {
       await act(async () => stop.click())
       expect(apply).toHaveBeenLastCalledWith('lab', true)
       expect(host.querySelector('.uam-update-row--error')?.textContent).toContain('Homelab SSH helper update failed')
-      expect(reportedText()).toContain('A Git operation is running on this host')
+      expect(reportedText()).toContain('A Git or SVN operation is running on this host')
     } finally {
       act(() => root.unmount())
     }

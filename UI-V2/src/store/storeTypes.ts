@@ -28,6 +28,7 @@ import type {
   CppSettings,
   CppCliDebugState,
   CppDeletionProgress,
+  CppPendingDeletion,
   EditorFileAssociation,
   GitWorktreeResult,
   GitWorktreeStatus,
@@ -67,7 +68,13 @@ import type {
   VcsHistoryPage,
   VcsOriginReply,
   VcsOriginView,
+  VcsOpenInAction,
   VcsUpdateResult,
+  SvnMirrorState,
+  SvnMirrorPullResult,
+  SvnMirrorPublishResult,
+  VcsMergeResult,
+  VcsMergeBridgeRequest,
   VcsResolveChoice,
   VcsResolveResult,
   VcsType,
@@ -209,6 +216,8 @@ export interface AppState extends VoiceInputSettings, VcsStorageSettings {
   computerUseAllowlistEnabled: boolean
   computerUseAllowedApplications: ComputerUseAllowedApplication[]
   branchSwitching?: boolean
+  /** Version-control systems whose declaration includes branch switching (`git`, `svn`). Absent from an older backend. */
+  branchSwitchSystems?: string[]
   /** Backend accepts scopeExecutionHostId on settings saves. Scope selector is disabled when absent. */
   hostScopedSettings?: boolean
   hostScopedSettingsValues: NonNullable<CppSettings['hostScopedSettingsValues']>
@@ -229,6 +238,8 @@ export interface AppState extends VoiceInputSettings, VcsStorageSettings {
   shellActionNotification: string
   statusLine: string
   deletionProgress?: CppDeletionProgress
+  /** Deleted items whose files could not be removed yet; native-owned, null when nothing is pending. */
+  pendingDeletion: CppPendingDeletion | null
   workspaceFolderRecoveryError: string
 
   // UI
@@ -374,8 +385,19 @@ export interface AppState extends VoiceInputSettings, VcsStorageSettings {
   getVcsRevisionDiff: (id: string, vcsType: VcsType, revision: string, path: string, requestId?: string) => Promise<string>
   /** One part of how the workspace's branch or tag relates to the path it was copied from. Throws with the system's own error. */
   getVcsOrigin: (id: string, vcsType: VcsType, view: VcsOriginView, options?: { before?: string; limit?: number; revisions?: string[]; requestId?: string }) => Promise<VcsOriginReply>
+  /** The system's "open in" actions for the chat's workspace. Throws with the system's own error. */
+  getVcsOpenIn: (id: string, vcsType: VcsType) => Promise<VcsOpenInAction[]>
   /** `requestId` lets cancelVcsRequest stop it; a stopped update may leave the working copy needing cleanup. */
   updateVcsWorkspace: (id: string, vcsType: VcsType, requestId?: string) => Promise<VcsUpdateResult>
+  /** The chat's SVN-through-Git state; `mirror` false (also outside the app) means the chat is not in this mode. */
+  getSvnMirrorState: (chatId: string) => Promise<SvnMirrorState>
+  /** The person's own Pull from SVN into the mirror; it never writes to SVN or touches the chat's branch. */
+  pullSvnMirror: (chatId: string, requestId?: string) => Promise<SvnMirrorPullResult>
+  /** Publishes exactly `commits`, the ids the person was shown, in order, to the `svnPath` shown with them; `changed` means the
+   * branch moved and nothing was published. A refusal keeps `published`, the commits that already reached SVN. */
+  publishSvnMirror: (chatId: string, commits: string[], svnPath: string) => Promise<SvnMirrorPublishResult>
+  /** Merges `branch` into the chat's current branch, abandons the merge in progress (`abort`) or commits it whole (`commit`). */
+  mergeVcsBranch: (id: string, vcsType: VcsType, request: VcsMergeBridgeRequest) => Promise<VcsMergeResult>
   /** Marks one conflicted path resolved; the commit panel refreshes afterwards. */
   resolveVcsConflict: (id: string, vcsType: VcsType, path: string, accept: VcsResolveChoice) => Promise<VcsResolveResult>
   /** Stops a history or revision-diff request that is still running. */
@@ -404,6 +426,8 @@ export interface AppState extends VoiceInputSettings, VcsStorageSettings {
   workspaceDeletionError: string
   deleteFolder: (id: string) => Promise<boolean>
   deleteFolders: (ids: string[]) => Promise<boolean>
+  /** Tries again to remove what an earlier deletion left; settles when the try ended. */
+  retryPendingDeletion: () => Promise<void>
   browseFolderDirectory: (currentValue: string) => Promise<string | null>
   listRemoteDirectories: (executionHostId: string, directory: string) => Promise<RemoteDirectoryBrowseResult>
   setCustomIcon: (targetType: CustomIconTarget, targetId: string, icon: CustomIconInput) => Promise<boolean>

@@ -118,6 +118,8 @@ export interface Session {
   serviceTierExplicit?: boolean
   approvalMode?: string
   uamAgentId?: string
+  /** Custom ACP agent the chat chose; absent uses the first agent in Settings. */
+  customAcpAgentId?: string
   uamControlEnabled?: boolean
   commandSafetyTier?: 'off' | 'acceptEdits' | 'aiReview' | 'yolo'
   computerUseEnabled?: boolean
@@ -131,6 +133,8 @@ export interface Session {
   computerUse?: ComputerUseState
   memoryEnabled?: boolean
   memoryLevel?: MemoryLevel
+  /** The level that applies now, after a parent chat and the settings are followed. */
+  memoryLevelInForce?: MemoryLevel
   smallModelMode?: boolean
   memoryLastProcessedMessageCount?: number
   memoryLastProcessedAt?: string

@@ -12,6 +12,72 @@
 
 namespace uam::attached_skills
 {
+	std::string CommandFromBlock(std::string_view captured_block)
+	{
+		const std::size_t header_end = captured_block.find('\n');
+		if (header_end == std::string_view::npos) return {};
+		std::string_view line = captured_block.substr(header_end + 1);
+		line = line.substr(0, line.find('\n'));
+		if (!line.starts_with(kCommandLinePrefix)) return {};
+		const std::string_view command = line.substr(kCommandLinePrefix.size());
+		if (command.empty() || command.size() > 128) return {};
+		for (const char character : command)
+		{
+			const bool allowed = (character >= 'a' && character <= 'z') || (character >= '0' && character <= '9') || character == '-' || character == '_';
+			if (!allowed) return {};
+		}
+		return std::string(command);
+	}
+
+	std::vector<InlineToken> FindInlineTokens(std::string_view text, const std::vector<std::string>& commands)
+	{
+		std::vector<InlineToken> tokens(commands.size());
+		// The composer appends quoted reference snapshots after the authored text and sends no authored length, so the
+		// search stops at the first line that opens one (QUOTED_CONTEXT in UI-V2/src/utils/skillTokens.ts is the same
+		// rule): a `/word` inside quoted data is never a request for a skill.
+		constexpr std::string_view quoted_context = "Referenced context (quoted snapshot):\n{";
+		for (std::size_t at = text.find(quoted_context); at != std::string_view::npos; at = text.find(quoted_context, at + 1))
+		{
+			if (at > 0 && text[at - 1] != '\n') continue;
+			text = text.substr(0, at);
+			break;
+		}
+		std::vector<bool> claimed(text.size(), false);
+		const auto lower = [](char character) { return character >= 'A' && character <= 'Z' ? static_cast<char>(character - 'A' + 'a') : character; };
+		const auto is_space = [](char character) { return character == ' ' || character == '\t' || character == '\n' || character == '\r'; };
+		const auto ends_token = [&](char character) { return is_space(character) || std::string_view(".,;:!?)]}\"'").find(character) != std::string_view::npos; };
+		for (std::size_t index = 0; index < commands.size(); ++index)
+		{
+			const std::string& command = commands[index];
+			if (command.empty()) continue;
+			for (std::size_t start = text.find('/'); start != std::string_view::npos; start = text.find('/', start + 1))
+			{
+				const std::size_t end = start + 1 + command.size();
+				if (end > text.size() || claimed[start]) continue;
+				if (start > 0 && !is_space(text[start - 1]) && std::string_view("([{\"'").find(text[start - 1]) == std::string_view::npos) continue;
+				// A quoted captured block's own command line is authored text, not a request for the skill.
+				const std::size_t line_start = text.rfind('\n', start) == std::string_view::npos ? 0 : text.rfind('\n', start) + 1;
+				if (text.substr(line_start, start + 1 - line_start) == kCommandLinePrefix) continue;
+				if (end < text.size() && !ends_token(text[end])) continue;
+				bool same = true;
+				for (std::size_t offset = 0; offset < command.size() && same; ++offset) same = lower(text[start + 1 + offset]) == command[offset];
+				if (!same) continue;
+				tokens[index] = {start, end - start};
+				for (std::size_t offset = start; offset < end; ++offset) claimed[offset] = true;
+				break;
+			}
+		}
+		return tokens;
+	}
+
+	std::string TokenPointer(std::string_view captured_block, bool given_above)
+	{
+		// ponytail: Capture also digests the block; split the title parse out if this ever runs hot.
+		const std::string title = Capture(0, captured_block).title;
+		const std::string name = title.empty() ? std::string{} : " " + nlohmann::json(title).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+		return "[Skill" + name + (given_above ? ": given above]" : ": given below]");
+	}
+
 	Span Capture(std::size_t offset, std::string_view captured_block)
 	{
 		Span span{offset, captured_block.size(), provider_setup::Digest(captured_block), {}};
@@ -131,8 +197,10 @@ namespace uam::attached_skills
 			wire_prompt.append(prompt, cursor, span.offset - cursor);
 			const std::string file = local ? paths::Utf8PathString(target / (span.digest + ".md"))
 			    : execution_hosts::JoinRemotePath(host.platform, target_text, span.digest + ".md");
-			wire_prompt += "Attached skill" + (span.title.empty() ? std::string{} : " " + nlohmann::json(span.title).dump()) + ": read " + nlohmann::json(file).dump() +
-			    " before using it; if read is denied or unavailable, do not use this skill.";
+			const std::string reference = (span.title.empty() ? std::string{} : " " + nlohmann::json(span.title).dump()) + ": read " + nlohmann::json(file).dump() +
+			    " before using it; if you cannot read it, ask the user to grant access";
+			// An inline token keeps the reference in the user's sentence; an appended skill stays its own line.
+			wire_prompt += span.inline_reference ? "[Skill" + reference + "]" : "Attached skill" + reference + ".";
 			cursor = span.offset + span.length;
 		}
 		wire_prompt.append(prompt, cursor, std::string::npos);

@@ -65,6 +65,34 @@
       "path": "companion/caddy",
       "max": 510,
       "reason": "Caddy 2.11.9 (companion/caddy), the pinned upstream HTTPS transport that phone access bundles, is a third-party Go executable UAM does not author. Its bundled smallstep certificate authority and golang.org/x/crypto/ssh packages carry SSH certificate, key and template symbols and text, and its HTTP placeholders include {remote_host}. None of it names or reaches a UAM provider or feature; the budget is the count in that exact release, so a Caddy update is reviewed again."
+    },
+    {
+      "flag": "WEBHOOKS",
+      "scope": "ui",
+      "path": "assets/webhook-*.js",
+      "reason": "lucide-react's 'webhook' and 'webhook-off' icon modules, emitted for the custom chat icon picker in every build; they are icon artwork named after the symbol, not UAM's webhook triggers."
+    },
+    {
+      "flag": "WEBHOOKS",
+      "scope": "ui",
+      "pattern": "^(\\./|assets/|node_modules/lucide-react/dist/esm/icons/)?webhook(-off)?(-<hash>\\.js|\\.mjs|:)?$",
+      "max": 16,
+      "reason": "The custom chat icon picker's lucide-react index (LucideIcons) and the Vite manifest name the 'webhook' and 'webhook-off' icons and their files. Icon names only; the budget is the count in a webhooks-off bundle."
+    },
+    {
+      "flag": "WEBHOOKS",
+      "scope": "ui",
+      "path": "assets/SettingsModal-*.js",
+      "match": "webhook",
+      "max": 1,
+      "reason": "Settings search keywords for the Automation page ('automation api token n8n workflow webhook revoke'), present whenever phone access is built; a search word, not a webhook control. Drop it when SettingsModal gates the word on the webhooks flag."
+    },
+    {
+      "flag": "WEBHOOKS",
+      "scope": "resources",
+      "path": "companion/caddy",
+      "max": 186,
+      "reason": "Caddy 2.11.9 (companion/caddy), the pinned upstream HTTPS transport that phone access bundles, is a third-party Go executable UAM does not author. Its bundled smallstep certificate authority has webhook provisioner types, fields and messages. None of it reaches UAM's webhook triggers; the budget is the count in that exact release (186 on macOS arm64 and amd64), so a Caddy update is reviewed again."
     }
   ]
 }

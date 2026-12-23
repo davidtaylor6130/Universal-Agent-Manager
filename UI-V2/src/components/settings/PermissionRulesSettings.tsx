@@ -1,10 +1,10 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Ban, CircleCheck, CircleHelp, Lock, Pencil, Plus, X } from 'lucide-react'
 import { useAppStore } from '../../store/useAppStore'
 import { permissionRuleError, type PermissionCommandRule, type PermissionRuleAction, type PermissionRuleTestResult, type PermissionRuleTool } from '../../types/permissionRules'
 import { providerShortName } from '../../utils/providerMetadata'
 import { ProviderLogo } from '../shared/ProviderLogo'
-import { Button, ConfirmDialog, EXIT_MS, IconButton, MenuSelect, Overlay, Presence, Reveal, Switch, motionAllowed, scaledMs } from '../ui'
+import { Button, ConfirmDialog, Dialog, EXIT_MS, IconButton, MenuSelect, Presence, Reveal, Switch, motionAllowed, scaledMs, FieldError } from '../ui'
 import { SaveButton, SettingRow, SettingsField, SettingsSection } from './SettingsPrimitives'
 import './provider-settings.css'
 
@@ -90,15 +90,6 @@ export function PermissionRulesSettings() {
     return () => { cancelled = true; window.clearTimeout(timer) }
   }, [testCommand, rules, testRules])
 
-  const keepFocusInDialog = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.key !== 'Tab') return
-    const focusable = Array.from(dialogRef.current?.querySelectorAll<HTMLElement>('button:not([disabled]), input:not([disabled])') ?? [])
-    const edge = focusable[event.shiftKey ? 0 : focusable.length - 1]
-    if (document.activeElement !== edge && !(event.shiftKey && document.activeElement === dialogRef.current)) return
-    event.preventDefault()
-    focusable[event.shiftKey ? focusable.length - 1 : 0]?.focus()
-  }
-
   const providerName = (id: string) => providerShortName(providers.find((provider) => provider.id === id), id)
   const describe = (rule: PermissionCommandRule) => [
     ACTION_OPTIONS.find((option) => option.value === rule.action)?.label,
@@ -172,7 +163,7 @@ export function PermissionRulesSettings() {
 
     <SettingsSection title="AI review">
       <SettingRow title="Ask the AI reviewer" description="Only for requests no rule decides, under AI Review."
-        status={switchError ? <span role="alert" style={{ color: 'var(--error)' }}>{switchError}</span> : undefined}
+        status={switchError ? <FieldError>{switchError}</FieldError> : undefined}
         control={<Switch hideLabel label="Ask the AI reviewer" checked={aiReviewEnabled} disabled={busy} onChange={(event) => void toggleAiReview(event.target.checked)} />} />
     </SettingsSection>
 
@@ -191,7 +182,7 @@ export function PermissionRulesSettings() {
             <IconButton size="sm" icon={<X size={14} />} label={`Delete rule ${title}`} disabled={busy} onClick={() => setPendingDelete(rule)} />
           </>} /></Reveal>
       })}
-      <Reveal open={Boolean(listError)}><p role="alert" className="text-xs" style={{ color: 'var(--error)' }}>{listError}</p></Reveal>
+      <Reveal open={Boolean(listError)}><FieldError>{listError}</FieldError></Reveal>
     </SettingsSection>
 
     <SettingsSection title="Test a command">
@@ -206,14 +197,18 @@ export function PermissionRulesSettings() {
     </SettingsSection>
 
     <Presence open={editing !== null}>
-      <Overlay open zIndex={60} onBackdropMouseDown={closeEditor}>
-        {editing && draft && <div role="dialog" aria-modal="true" aria-label={editing.isNew ? 'New permission rule' : 'Edit permission rule'} tabIndex={-1} className="uam-mcp-dialog uam-central-dialog" ref={dialogRef}
-          onKeyDown={(event) => { if ((event.target as HTMLElement).closest('[data-viewport-menu]')) return; keepFocusInDialog(event); if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closeEditor() } }}>
-          <header className="uam-central-dialog__head">
-            <span className="text-sm font-semibold">{editing.isNew ? 'New permission rule' : 'Edit permission rule'}</span>
-            <IconButton size="sm" icon={<X size={14} />} label="Close rule editor" disabled={busy} onClick={closeEditor} />
-          </header>
-          <div className="uam-central-dialog__body">
+      {editing && draft && <Dialog size="lg" zIndex={60} panelRef={dialogRef} label={editing.isNew ? 'New permission rule' : 'Edit permission rule'} title={editing.isNew ? 'New permission rule' : 'Edit permission rule'} closeLabel="Close rule editor" onClose={closeEditor} busy={busy}
+        actions={<>
+            <Reveal open={exitPrompt} className="flex min-w-0 flex-1 items-center justify-end gap-2">
+              <p className="mr-auto text-sm" role="status">Your changes have not been saved.</p>
+              <Button size="sm" onClick={() => { setExitPrompt(false); dialogRef.current?.focus() }}>Keep editing</Button>
+              <Button size="sm" variant="secondary" onClick={() => setEditing(null)}>Discard</Button>
+            </Reveal>
+            <Reveal open={!exitPrompt} className="flex items-center justify-end gap-2">
+              <Button size="sm" disabled={busy} onClick={closeEditor}>Cancel</Button>
+              <SaveButton saving={busy} loading={busy} disabled={busy || !dirty || Boolean(draftError)} onClick={() => void saveDraft()}>Save rule</SaveButton>
+            </Reveal>
+        </>}>
             <SettingsField label="Action">
               <MenuSelect label="Rule action" value={draft.action} disabled={busy} options={ACTION_OPTIONS.map((option) => ({ ...option, icon: (() => { const Icon = ACTION_ICONS[option.value]; return <Icon size={15} /> })() }))} onChange={(value) => setDraft({ action: value as PermissionRuleAction })} />
             </SettingsField>
@@ -233,21 +228,8 @@ export function PermissionRulesSettings() {
             <SettingsField label="Workspace" hint="Leave empty for every workspace; a folder also covers everything inside it.">
               <input className="uam-field w-full" aria-label="Rule workspace" value={draft.workspace} maxLength={1024} spellCheck={false} placeholder="All workspaces" disabled={busy} onChange={(event) => setDraft({ workspace: event.currentTarget.value })} />
             </SettingsField>
-            <Reveal open={Boolean(draftError && dirty) || Boolean(saveError)}><p role="alert" className="text-xs" style={{ color: 'var(--error)' }}>{saveError || draftError}</p></Reveal>
-          </div>
-          <footer className="uam-central-dialog__foot">
-            <Reveal open={exitPrompt} className="flex min-w-0 flex-1 items-center justify-end gap-2">
-              <p className="mr-auto text-sm" role="status">Your changes have not been saved.</p>
-              <Button size="sm" onClick={() => { setExitPrompt(false); dialogRef.current?.focus() }}>Keep editing</Button>
-              <Button size="sm" variant="secondary" onClick={() => setEditing(null)}>Discard</Button>
-            </Reveal>
-            <Reveal open={!exitPrompt} className="flex items-center justify-end gap-2">
-              <Button size="sm" disabled={busy} onClick={closeEditor}>Cancel</Button>
-              <SaveButton saving={busy} loading={busy} disabled={busy || !dirty || Boolean(draftError)} onClick={() => void saveDraft()}>Save rule</SaveButton>
-            </Reveal>
-          </footer>
-        </div>}
-      </Overlay>
+            <Reveal open={Boolean(draftError && dirty) || Boolean(saveError)}><FieldError>{saveError || draftError}</FieldError></Reveal>
+      </Dialog>}
     </Presence>
   </div>
 }

@@ -1,4 +1,5 @@
 #include "test_harness.h"
+#include "common/memory/memory_policy.h"
 #include "common/paths/workspace_root.h"
 
 using namespace uam_test;
@@ -59,6 +60,25 @@ UAM_TEST(AgentChildSameProviderAliasesInheritModelOptionsAndExplicitOverride)
 	}
 	AgentProviderFixture fixture;
 	UAM_ASSERT_EQ(fixture.Enqueue("codex", "explicit-child-model").model_id, std::string("explicit-child-model"));
+}
+
+UAM_TEST(AgentChildStartsWithTheMemoryLevelOfItsRootChat)
+{
+	for (const std::string& provider : {"codex-cli", "claude-cli"})
+		for (const std::string& level : {"off", "readOnly", "balanced", "default"})
+		{
+			AgentProviderFixture fixture;
+			fixture.app.settings.memory_level_default = "strict";
+			fixture.app.chats.front().memory_level = level;
+			fixture.app.chats.front().memory_enabled = level != "off";
+			const ChatSession& child = fixture.Enqueue(provider);
+			UAM_ASSERT_EQ(child.memory_level, level);
+			UAM_ASSERT_EQ(child.memory_enabled, level != "off");
+			UAM_ASSERT_EQ(uam::memory_policy::Resolve(fixture.app, child), level == "default" ? std::string("strict") : level);
+			const auto saved = ChatRepository::LoadLocalChat(fixture.app.data_root, child.id);
+			UAM_ASSERT(saved.has_value());
+			UAM_ASSERT_EQ(saved->memory_level, level);
+		}
 }
 
 UAM_TEST(AgentCrossProviderDefaultsDoNotInheritParentModelOptionsOrWeakenSafety)

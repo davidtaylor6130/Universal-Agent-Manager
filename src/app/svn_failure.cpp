@@ -233,6 +233,11 @@ namespace uam
 		return std::string(fallback);
 	}
 
+	bool SvnFailureOutOfDate(const ProcessExecutionResult& result)
+	{
+		return !OutOfDateMessage(ParseLines(result), {}).empty();
+	}
+
 	void LogSvnFailure(const ProcessExecutionResult& result, std::string_view operation, std::string_view workspace)
 	{
 		if (result.canceled) return;

@@ -191,6 +191,7 @@ function deserializeState(
     computerUseAllowlistEnabled: boolean
     computerUseAllowedApplications: AppState['computerUseAllowedApplications']
     branchSwitching?: boolean
+    branchSwitchSystems?: string[]
     hostScopedSettings?: boolean
     hostScopedSettingsValues: AppState['hostScopedSettingsValues']
     uamAgentsBySessionId: AppState['uamAgentsBySessionId']
@@ -396,6 +397,7 @@ function deserializeState(
     gitPullBeforeChat: cpp.settings.gitPullBeforeChat ?? existing.gitPullBeforeChat,
     svnUpdateBeforeChat: cpp.settings.svnUpdateBeforeChat ?? existing.svnUpdateBeforeChat,
     svnRepositoryLayouts: cpp.settings.svnRepositoryLayouts ?? existing.svnRepositoryLayouts,
+    svnGitMirrorWorkspaces: cpp.settings.svnGitMirrorWorkspaces ?? existing.svnGitMirrorWorkspaces,
     gitPortMethod: cpp.settings.gitPortMethod ?? existing.gitPortMethod,
     worktreeCleanupEnabled: cpp.settings.worktreeCleanupEnabled ?? existing.worktreeCleanupEnabled,
     worktreeRetentionDays: cpp.settings.worktreeRetentionDays ?? existing.worktreeRetentionDays,
@@ -416,6 +418,7 @@ function deserializeState(
     computerUseAllowlistEnabled: cpp.settings.computerUseAllowlistEnabled ?? false,
     computerUseAllowedApplications: cpp.settings.computerUseAllowedApplications ?? [],
     branchSwitching: cpp.settings.branchSwitching === true,
+    branchSwitchSystems: cpp.settings.branchSwitchSystems,
     hostScopedSettings: cpp.settings.hostScopedSettings,
     hostScopedSettingsValues: cpp.settings.hostScopedSettingsValues ?? {},
     uamAgentsBySessionId: existing.uamAgentsBySessionId,
@@ -431,6 +434,7 @@ function deserializeState(
     statusLine: cpp.statusLine ?? existing.statusLine,
     // Full-state only: absent means no deletion is running, so do not keep the previous value.
     deletionProgress: cpp.deletionProgress,
+    pendingDeletion: cpp.pendingDeletion ?? null,
   }
 }
 
@@ -660,6 +664,7 @@ function applyStatePatch(patch: CppStatePatch, current: AppState): Partial<AppSt
     gitPullBeforeChat: patch.settings?.gitPullBeforeChat ?? current.gitPullBeforeChat,
     svnUpdateBeforeChat: patch.settings?.svnUpdateBeforeChat ?? current.svnUpdateBeforeChat,
     svnRepositoryLayouts: patch.settings?.svnRepositoryLayouts ?? current.svnRepositoryLayouts,
+    svnGitMirrorWorkspaces: patch.settings?.svnGitMirrorWorkspaces ?? current.svnGitMirrorWorkspaces,
     gitPortMethod: patch.settings?.gitPortMethod ?? current.gitPortMethod,
     worktreeCleanupEnabled: patch.settings?.worktreeCleanupEnabled ?? current.worktreeCleanupEnabled,
     worktreeRetentionDays: patch.settings?.worktreeRetentionDays ?? current.worktreeRetentionDays,
@@ -681,6 +686,7 @@ function applyStatePatch(patch: CppStatePatch, current: AppState): Partial<AppSt
     computerUseAllowlistEnabled: patch.settings?.computerUseAllowlistEnabled ?? current.computerUseAllowlistEnabled,
     computerUseAllowedApplications: patch.settings?.computerUseAllowedApplications ?? current.computerUseAllowedApplications,
     branchSwitching: patch.settings?.branchSwitching ?? current.branchSwitching,
+    branchSwitchSystems: patch.settings?.branchSwitchSystems ?? current.branchSwitchSystems,
     hostScopedSettings: patch.settings?.hostScopedSettings ?? current.hostScopedSettings,
     hostScopedSettingsValues: patch.settings?.hostScopedSettingsValues ?? current.hostScopedSettingsValues,
     uamAgentsBySessionId: sameRecordEntries(current.uamAgentsBySessionId, uamAgentsBySessionId) ? current.uamAgentsBySessionId : uamAgentsBySessionId,
@@ -694,6 +700,8 @@ function applyStatePatch(patch: CppStatePatch, current: AppState): Partial<AppSt
     timerNotices: patch.timers?.notices ?? current.timerNotices,
     shellActionNotification: patch.shellActionNotification ?? current.shellActionNotification,
     statusLine: patch.statusLine ?? current.statusLine,
+    // null clears it; only an absent value keeps the current one.
+    pendingDeletion: patch.pendingDeletion === undefined ? current.pendingDeletion : patch.pendingDeletion,
   }
 }
 
@@ -946,6 +954,7 @@ export const useAppStore = create<AppState>((set, get) => {
           gitPullBeforeChat: current.gitPullBeforeChat,
           svnUpdateBeforeChat: current.svnUpdateBeforeChat,
           svnRepositoryLayouts: current.svnRepositoryLayouts,
+          svnGitMirrorWorkspaces: current.svnGitMirrorWorkspaces,
           gitPortMethod: current.gitPortMethod,
           worktreeCleanupEnabled: current.worktreeCleanupEnabled,
           worktreeRetentionDays: current.worktreeRetentionDays,
@@ -968,6 +977,7 @@ export const useAppStore = create<AppState>((set, get) => {
           computerUseAllowlistEnabled: current.computerUseAllowlistEnabled,
           computerUseAllowedApplications: current.computerUseAllowedApplications,
           branchSwitching: current.branchSwitching,
+          branchSwitchSystems: current.branchSwitchSystems,
           hostScopedSettings: current.hostScopedSettings,
           hostScopedSettingsValues: current.hostScopedSettingsValues,
           uamAgentsBySessionId: current.uamAgentsBySessionId,
@@ -1546,6 +1556,7 @@ export const useAppStore = create<AppState>((set, get) => {
       gitPullBeforeChat: current.gitPullBeforeChat,
       svnUpdateBeforeChat: current.svnUpdateBeforeChat,
       svnRepositoryLayouts: current.svnRepositoryLayouts,
+      svnGitMirrorWorkspaces: current.svnGitMirrorWorkspaces,
       gitPortMethod: current.gitPortMethod,
       worktreeCleanupEnabled: current.worktreeCleanupEnabled,
       worktreeRetentionDays: current.worktreeRetentionDays,
@@ -1568,6 +1579,7 @@ export const useAppStore = create<AppState>((set, get) => {
       computerUseAllowlistEnabled: current.computerUseAllowlistEnabled,
       computerUseAllowedApplications: current.computerUseAllowedApplications,
       branchSwitching: current.branchSwitching,
+      branchSwitchSystems: current.branchSwitchSystems,
       hostScopedSettings: current.hostScopedSettings,
       hostScopedSettingsValues: current.hostScopedSettingsValues,
       uamAgentsBySessionId: current.uamAgentsBySessionId,

@@ -1,4 +1,6 @@
-cmake_minimum_required(VERSION 3.20)
+# Dependency downloads use options that CMake 3.24 added; older versions stop with an unclear error about them.
+cmake_minimum_required(VERSION 3.24)
+cmake_policy(VERSION 3.20)
 if(POLICY CMP0091)
   cmake_policy(SET CMP0091 NEW)
 endif()
@@ -9,7 +11,7 @@ set(UAM_MACOS_MINIMUM_VERSION "13.0")
 if(CMAKE_HOST_APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
   set(CMAKE_OSX_DEPLOYMENT_TARGET "${UAM_MACOS_MINIMUM_VERSION}" CACHE STRING "Minimum macOS version for UAM binaries." FORCE)
 endif()
-project(universal_agent_manager VERSION 5.2.3 LANGUAGES C CXX)
+project(universal_agent_manager VERSION 5.3.0 LANGUAGES C CXX)
 # Make and Ninja ignore `cmake --build --config Release`: with no build type they compile without optimisation
 # and without NDEBUG, which shipped a local app whose state pushes ran several times slower than a release build.
 get_property(_uam_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
@@ -24,7 +26,7 @@ if(MSVC)
   # Sources and narrow literals are UTF-8; without this MSVC encodes "\u00e9" in the ANSI code page.
   add_compile_options(/utf-8)
 endif()
-set(UAM_PRODUCT_VERSION "5.2.3")
+set(UAM_PRODUCT_VERSION "5.3.0")
 include("${CMAKE_SOURCE_DIR}/cmake/runner_source_contract.cmake")
 include("${CMAKE_SOURCE_DIR}/cmake/local_build_version.cmake")
 set(UAM_LOCAL_BUILD_VERSION "" CACHE STRING "Optional local X.Y.Z-alpha-Q presentation version; release and runner versions remain unchanged.")
@@ -125,8 +127,8 @@ if(NOT UAM_BUILD_DIR_IN_REQUIRED_ROOT)
     message(FATAL_ERROR
       "Build directory must be inside '${UAM_REQUIRED_BUILD_ROOT}'.\n"
       "Use one of:\n"
-      "  cmake -S . -B Builds\n"
-      "  cmake -S . -B Builds/<name>\n"
+      "  cmake -S . -B Builds -DUAM_PACKAGE_REMOTE_RUNNERS=OFF\n"
+      "  cmake -S . -B Builds/<name> -DUAM_PACKAGE_REMOTE_RUNNERS=OFF\n"
       "\n"
       "CLion default profiles are also accepted (for example: cmake-build-debug)."
     )
@@ -145,6 +147,17 @@ if(UAM_SVN_BRANCH_TESTS_ONLY)
     message(FATAL_ERROR "UAM_SVN_BRANCH_TESTS_ONLY requires UAM_BUILD_TESTS=ON.")
   endif()
   enable_testing()
+  # The SVN Git mirror service (#521) keeps its records as JSON.
+  include(FetchContent)
+  FetchContent_Declare(
+    nlohmann_json
+    URL https://github.com/nlohmann/json/releases/download/v3.11.3/json.tar.xz
+    URL_HASH SHA256=d6c65aca6b1ed68e7a182f4757257b107ae403032760ed6ef121c9d55e81757d
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+  )
+  set(JSON_BuildTests OFF CACHE INTERNAL "")
+  set(JSON_Install OFF CACHE INTERNAL "")
+  FetchContent_MakeAvailable(nlohmann_json)
   add_subdirectory(tests/svn-branch)
   return()
 endif()
@@ -439,19 +452,31 @@ if(UAM_ENABLE_SSH)
     src/remote/runner_bootstrap.cpp
   )
 endif()
+set(UAM_WEBHOOK_CORE_SOURCES)
 if(UAM_ENABLE_MOBILE_COMPANION)
   list(APPEND UAM_FEATURE_APP_SOURCES
     src/cef/companion_server.cpp
     src/cef/automation_handlers.cpp
     src/common/platform/companion_network_platform.cpp
-    src/common/platform/app_secret_store.cpp
   )
+  # Webhook signing secrets are kept by timer_service.cpp, a core source, so with webhooks the app secret store moves
+  # to the core objects (linked by both the app and uam_core_tests) instead of the app-only feature sources.
+  if(UAM_ENABLE_WEBHOOKS)
+    list(APPEND UAM_WEBHOOK_CORE_SOURCES src/common/platform/app_secret_store.cpp)
+  else()
+    list(APPEND UAM_FEATURE_APP_SOURCES src/common/platform/app_secret_store.cpp)
+  endif()
 endif()
 if(UAM_ENABLE_COMPUTER_USE)
   list(APPEND UAM_FEATURE_APP_SOURCES src/computer_use/computer_use_mcp_server.cpp)
 endif()
 if(UAM_ENABLE_RUNTIME_CUSTOM_ACP)
   list(APPEND UAM_FEATURE_APP_SOURCES src/cef/custom_acp_handlers.cpp)
+endif()
+if(UAM_ENABLE_VCS_ADAPTERS)
+  # Opt-in external VCS adapters (#522); core tests compile the registry themselves when this is off.
+  list(APPEND UAM_PROVIDER_SOURCES src/app/vcs_adapter_registry.cpp)
+  list(APPEND UAM_FEATURE_APP_SOURCES src/cef/vcs_adapter_handlers.cpp)
 endif()
 
 # ---------------------------------------------------------------------------
@@ -661,6 +686,7 @@ endif()
 # Shared objects compile once for the app, core tests and connected handler fixtures.
 add_library(uam_core_objects OBJECT
   src/app/attachment_preview_service.cpp
+  ${UAM_WEBHOOK_CORE_SOURCES}
   ${UAM_ATTACHMENT_PREVIEW_PLATFORM}
   ${UAM_PLATFORM_IMPL_SOURCES}
   ${UAM_COMPUTER_USE_PLATFORM_SOURCES}
@@ -673,9 +699,11 @@ add_library(uam_core_objects OBJECT
   src/app/managed_subagent_control_service.cpp
   src/app/managed_subagent_followup_service.cpp
   src/app/uam_control_service.cpp
+  src/app/uam_control_chat_messages.cpp
   src/app/secret_request_service.cpp
   src/app/automation_api_service.cpp
   src/common/utils/diagnostic_log.cpp
+  src/common/utils/log_redaction.cpp
   src/common/secrets/secret_redactor.cpp
   src/app/chat_domain_service.cpp
   src/app/chat_lifecycle_service.cpp
@@ -727,6 +755,9 @@ add_library(uam_core_objects OBJECT
   src/app/svn_branch_service.cpp
   src/app/svn_history.cpp
   src/app/svn_branch_process.cpp
+  src/app/svn_git_mirror_service.cpp
+  src/app/svn_git_mirror_process.cpp
+  src/app/uam_control_svn_mirror.cpp
   src/app/svn_failure.cpp
   src/cef/uam_cef_command_line_config.cpp
   src/cef/uam_bridge_request.cpp
@@ -958,6 +989,7 @@ elseif(WIN32)
     user32
     uiautomationcore
     windowscodecs
+    version
     ws2_32
     # Last, so the libraries above (kernel32 named here, because MSVC appends its standard libraries after every
     # target library) resolve first: the umbrella would otherwise bind user32 and similar functions to load-time
@@ -973,7 +1005,7 @@ if((APPLE AND UAM_MACOS_BUNDLE) OR WIN32)
 endif()
 if(WIN32)
   # Product system libraries that are not in CEF's list are delay-loaded too; the linker ignores unused entries.
-  target_link_options(universal_agent_manager PRIVATE ${UAM_CEF_DELAYLOAD_FLAGS} /DELAYLOAD:dnsapi.dll /DELAYLOAD:windowscodecs.dll)
+  target_link_options(universal_agent_manager PRIVATE ${UAM_CEF_DELAYLOAD_FLAGS} /DELAYLOAD:dnsapi.dll /DELAYLOAD:version.dll /DELAYLOAD:windowscodecs.dll)
   # bootstrap.exe loads the DLL named after itself, so the name must stay universal_agent_manager.dll. Keep the
   # DLL's import library out of the packaged folder; nothing links against it.
   set_target_properties(universal_agent_manager PROPERTIES PREFIX "" ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/uam-import-library")
@@ -1676,7 +1708,8 @@ if(UAM_BUILD_TESTS)
       PolicyQueueRequiresBoundedIdentity PolicyQueueExistingEditAndReorderOwnership
       SettingsProviderDefaultsPartialAndScoped SettingsMemoryAndWorkerPartialUpdates SettingsMemoryFenceAndOutcomeProjection SettingsPreferencesStorageAndAvailability
       SettingsRejectPrivilegedAndMalformedUpdates SettingsMcpAndNestedProjectionRedaction SettingsTransferredEnvelopeUsesFinalPolicy
-      DesktopConfirmationGatesOnlyLoosening DesktopConfirmationHoldsUamApprovalAllow DesktopConfirmationQueueBoundsAndExpiry)
+      DesktopConfirmationGatesOnlyLoosening PhoneApprovalsApplyExceptComputerUse ComputerUseIsAnsweredOnlyOnTheDesktop
+      DesktopConfirmationQueueBoundsAndExpiry)
     add_test(NAME uam_companion_${companion_case} COMMAND uam_companion_protocol_tests ${companion_case})
   endforeach()
   add_executable(uam_ui_asset_snapshot_tests tests/ui_asset_snapshot_tests.cpp)
@@ -1706,7 +1739,7 @@ if(UAM_BUILD_TESTS)
   add_test(NAME uam_build_flag_leak_gate
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/build_flag_leak_gate_test.py")
   # A reduced profile's id tables and saved-data handling; the all-provider core tests cannot observe them.
-  add_executable(uam_build_flag_profile_tests tests/build_flag_profile_tests.cpp src/common/config/settings_store.cpp)
+  add_executable(uam_build_flag_profile_tests tests/build_flag_profile_tests.cpp src/common/config/settings_store.cpp src/common/scheduling/schedule_rules.cpp)
   target_include_directories(uam_build_flag_profile_tests PRIVATE src)
   target_link_libraries(uam_build_flag_profile_tests PRIVATE nlohmann_json::nlohmann_json)
   target_compile_definitions(uam_build_flag_profile_tests PRIVATE NOMINMAX
@@ -1772,6 +1805,8 @@ if(UAM_BUILD_TESTS)
 
   # Provider files whose build flag is OFF are not in the shared objects, so core tests compile them.
   set(UAM_CORE_TEST_UNSHARED_PROVIDER_SOURCES
+    # In the shared objects only when UAM_ENABLE_VCS_ADAPTERS is ON; the REMOVE_ITEM below then drops it here.
+    src/app/vcs_adapter_registry.cpp
     src/app/copilot_agent_history_service.cpp
     src/app/opencode_native_activity_service.cpp
     src/common/provider/opencode/cli/opencode_terminal_activity.cpp
@@ -1824,6 +1859,7 @@ if(UAM_BUILD_TESTS)
     tests/svn_commit_scheduling_tests.cpp
     tests/svn_history_tests.cpp
     tests/svn_working_copy_tests.cpp
+    tests/svn_chat_baseline_tests.cpp
     tests/svn_failure_tests.cpp
     tests/native_import_failure_tests.cpp
     tests/empty_native_import_tests.cpp
@@ -1868,6 +1904,8 @@ if(UAM_BUILD_TESTS)
     tests/agent_target_metadata_tests.cpp
     tests/provider_agent_import_tests.cpp
     tests/uam_control_chat_create_tests.cpp
+    tests/uam_control_chat_message_tests.cpp
+    tests/uam_control_svn_mirror_tests.cpp
     tests/pr_watch_tests.cpp
     tests/automation_api_tests.cpp
     tests/timer_service_tests.cpp
@@ -1923,6 +1961,7 @@ if(UAM_BUILD_TESTS)
     tests/chat_title_tests.cpp
     tests/vcs_provider_tests.cpp
     tests/vcs_settings_tests.cpp
+    tests/vcs_adapter_registry_tests.cpp
     tests/chat_snooze_tests.cpp
     tests/workspace_file_preview_tests.cpp
     tests/workspace_lease_tests.cpp
@@ -2003,6 +2042,8 @@ if(UAM_BUILD_TESTS)
     tests/provider_child_activity_tests.cpp
     tests/theme_tests.cpp
     tests/resource_collection_tests.cpp
+    tests/agent_child_approval_mode_tests.cpp
+    tests/vcs_merge_tests.cpp
 	    src/computer_use/computer_use_mcp_server.cpp
     src/remote/runner_protocol.cpp
     src/remote/runner_bootstrap.cpp
@@ -2062,6 +2103,7 @@ if(UAM_BUILD_TESTS)
       user32
       uiautomationcore
       windowscodecs
+      version
       ws2_32
     )
     add_custom_command(TARGET uam_core_tests POST_BUILD

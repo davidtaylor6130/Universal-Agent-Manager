@@ -26,6 +26,7 @@ import type {
   AcpPendingPermission,
   AcpPendingUserInput,
   AcpSecretRequest,
+  AcpSvnPublishCard,
   AcpPermissionOption,
   AcpPlanEntry,
   AcpProviderUsage,
@@ -41,6 +42,7 @@ import type {
   CppChat,
   CppCliDebugState,
   CppDeletionProgress,
+  CppPendingDeletion,
   CppCliDebugTerminal,
   CppFolder,
   CppGoal,
@@ -61,6 +63,10 @@ import type {
   VoiceInputCapabilities,
   VoiceInputSettings,
   VcsStorageSettings,
+  SvnMirrorCommit,
+  SvnMirrorPublishResult,
+  SvnMirrorPullResult,
+  SvnMirrorState,
   ProviderModelCatalog,
   ShellAction,
   ComputePool,
@@ -87,7 +93,7 @@ import {
   SUPPORTED_CLI_PROVIDER_IDS,
   providerCapabilities,
 } from '../../utils/providerMetadata'
-import { SSH_ENABLED } from '../../config/buildFeatures'
+import { CUSTOM_ACP_ENABLED, SSH_ENABLED } from '../../config/buildFeatures'
 
 // ---------------------------------------------------------------------------
 // Memory settings constants (re-exported so useAppStore.ts and slices can use them)
@@ -712,14 +718,27 @@ export function sanitizeSecretRequest(value: unknown): AcpSecretRequest | undefi
   }
 }
 
+/** An svn_publish card's data, whole or not at all: a card that cannot show every commit falls back to its text. */
+export function sanitizeSvnPublishCard(value: unknown): AcpSvnPublishCard | undefined {
+  if (!isRecord(value) || !isString(value.svnPath) || !Array.isArray(value.commits) || value.commits.length === 0 || value.commits.length > 1000) return undefined
+  const commits: AcpSvnPublishCard['commits'] = []
+  for (const item of value.commits) {
+    if (!isRecord(item) || !isString(item.commit) || !item.commit || !isString(item.subject) || !Array.isArray(item.files) || !item.files.every(isString)) return undefined
+    commits.push({ commit: item.commit, subject: item.subject, files: [...item.files] as string[] })
+  }
+  return { svnPath: value.svnPath, commits }
+}
+
 export function sanitizePendingUserInput(value: unknown): AcpPendingUserInput | null {
   if (value == null) return null
   if (!isRecord(value)) return null
   const requestId = stringOr(value.requestId)
   if (!requestId) return null
   const secretRequest = sanitizeSecretRequest(value.secretRequest)
+  const svnPublish = sanitizeSvnPublishCard(value.svnPublish)
   return {
     ...(secretRequest ? { secretRequest } : {}),
+    ...(svnPublish ? { svnPublish } : {}),
     requestId,
     itemId: stringOr(value.itemId),
     status: stringOr(value.status),
@@ -1323,6 +1342,7 @@ export function sanitizeCppChat(value: unknown): CppChat | null {
     serviceTierExplicit: booleanOr(value.serviceTierExplicit, normalizeCodexServiceTier(value.serviceTier) !== ''),
     approvalMode: normalizeAgentMode(value.approvalMode),
     uamAgentId: stringOr(value.uamAgentId).trim() || 'build',
+    ...(CUSTOM_ACP_ENABLED && isString(value.customAcpAgentId) && value.customAcpAgentId.trim() ? { customAcpAgentId: value.customAcpAgentId.trim() } : {}),
     uamControlEnabled: booleanOr(value.uamControlEnabled),
     commandSafetyTier: normalizeCommandSafetyTier(
       isString(value.commandSafetyTier)
@@ -1353,6 +1373,7 @@ export function sanitizeCppChat(value: unknown): CppChat | null {
       : undefined,
     memoryEnabled: memoryEnabledForLevel(value.memoryLevel, booleanOr(value.memoryEnabled, true)),
     memoryLevel: normalizeMemoryLevel(value.memoryLevel, booleanOr(value.memoryEnabled, true)),
+    memoryLevelInForce: isString(value.memoryLevelInForce) ? normalizeMemoryLevel(value.memoryLevelInForce, true, false) : undefined,
     smallModelMode: booleanOr(value.smallModelMode),
     memoryLastProcessedMessageCount: finiteNumberOr(value.memoryLastProcessedMessageCount, 0),
     memoryLastProcessedAt: isString(value.memoryLastProcessedAt) ? value.memoryLastProcessedAt : undefined,
@@ -1530,6 +1551,7 @@ export function sanitizeVcsCommitStatus(value: unknown): VcsCommitStatus | null 
     activeVcsType: sanitizeVcsType(value.activeVcsType),
     workspaceDirectory: stringOr(value.workspaceDirectory),
     branchOrRevision: stringOr(value.branchOrRevision),
+    ...(typeof value.svnLocation === 'string' && value.svnLocation.startsWith('^/') ? { svnLocation: value.svnLocation } : {}),
     changedFiles: Array.isArray(value.changedFiles)
       ? value.changedFiles.flatMap((file) => {
           if (!isRecord(file)) return []
@@ -1543,12 +1565,15 @@ export function sanitizeVcsCommitStatus(value: unknown): VcsCommitStatus | null 
                 deletions: finiteNumberOr(file.deletions, 0),
                 binary: booleanOr(file.binary),
                 contentFingerprint: stringOr(file.contentFingerprint),
+                ...(file.external === true ? { external: true } : {}),
               }]
             : []
         })
       : [],
     lineStatsReady: typeof value.lineStatsReady === 'boolean' ? value.lineStatsReady : true,
     baselineUnavailable: value.baselineUnavailable === true,
+    mergeInProgress: value.mergeInProgress === true,
+    detachedHead: value.detachedHead === true,
     capabilities: Array.isArray(value.capabilities) ? value.capabilities.filter((capability): capability is string => typeof capability === 'string') : [],
     localSnapshot: sanitizeVcsLocalSnapshot(value.localSnapshot),
     warning: stringOr(value.warning),
@@ -1628,6 +1653,66 @@ export function sanitizeSvnRepositoryLayouts(value: unknown): SvnRepositoryLayou
     layouts.push(layout)
   }
   return layouts
+}
+
+/** Absolute local directories in SVN-through-Git mode; an invalid list is rejected whole, as native would. */
+export function sanitizeSvnGitMirrorWorkspaces(value: unknown): string[] | undefined {
+  if (!Array.isArray(value) || value.length > 64) return undefined
+  const directories: string[] = []
+  for (const item of value) {
+    if (typeof item !== 'string' || !item.trim() || item.length > 4096 || /[\u0000-\u001f\u007f]/.test(item)) return undefined
+    if (!directories.includes(item)) directories.push(item)
+  }
+  return directories
+}
+
+function svnRevisionNumber(value: unknown): number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : 0
+}
+
+function stringList(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string' && item.length > 0) : []
+}
+
+export function sanitizeSvnMirrorState(value: unknown, fallbackError = ''): SvnMirrorState {
+  const record = isRecord(value) ? value : {}
+  const ok = record.ok !== false
+  return {
+    ok,
+    error: ok ? '' : stringOr(record.error) || fallbackError,
+    mirror: ok && record.mirror === true,
+    svnPath: stringOr(record.svnPath),
+    branch: stringOr(record.branch),
+    revision: svnRevisionNumber(record.revision),
+    rebaseRequired: ok && record.rebaseRequired === true,
+    commits: record.rebaseRequired === true ? [] : Array.isArray(record.commits) ? record.commits.flatMap((commit): SvnMirrorCommit[] => {
+      if (!isRecord(commit) || typeof commit.commit !== 'string' || !commit.commit) return []
+      return [{ commit: commit.commit, subject: stringOr(commit.subject), files: stringList(commit.files) }]
+    }) : [],
+  }
+}
+
+export function sanitizeSvnMirrorPullResult(value: unknown, fallbackError = ''): SvnMirrorPullResult {
+  const record = isRecord(value) ? value : {}
+  const ok = record.ok !== false
+  return {
+    ok,
+    error: ok ? '' : stringOr(record.error) || fallbackError,
+    imported: Array.isArray(record.imported) ? record.imported.filter((revision): revision is number => typeof revision === 'number' && Number.isSafeInteger(revision) && revision > 0) : [],
+    revision: svnRevisionNumber(record.revision),
+    warning: ok ? stringOr(record.warning) : '',
+  }
+}
+
+export function sanitizeSvnMirrorPublishResult(value: unknown, fallbackError = ''): SvnMirrorPublishResult {
+  const record = isRecord(value) ? value : {}
+  const ok = record.ok !== false
+  return {
+    ok,
+    error: ok ? '' : stringOr(record.error) || fallbackError,
+    published: Array.isArray(record.published) ? record.published.flatMap((entry) => isRecord(entry) && typeof entry.commit === 'string' && entry.commit ? [{ commit: entry.commit, revision: svnRevisionNumber(entry.revision) }] : []) : [],
+    changed: record.changed === true,
+  }
 }
 
 export function sanitizeVcsCommitResult(value: unknown): VcsCommitResult {
@@ -2020,6 +2105,8 @@ export function sanitizeVcsStorageSettings(value: unknown): Partial<VcsStorageSe
   if (branch !== undefined) settings.gitDefaultBaseBranch = branch
   const layouts = sanitizeSvnRepositoryLayouts(value.svnRepositoryLayouts)
   if (layouts !== undefined) settings.svnRepositoryLayouts = layouts
+  const mirrorWorkspaces = sanitizeSvnGitMirrorWorkspaces(value.svnGitMirrorWorkspaces)
+  if (mirrorWorkspaces !== undefined) settings.svnGitMirrorWorkspaces = mirrorWorkspaces
   if (value.gitPortMethod === 'patch' || value.gitPortMethod === 'merge' || value.gitPortMethod === 'squash') settings.gitPortMethod = value.gitPortMethod
   for (const key of ['worktreeRetentionDays', 'backupLogRetentionDays', 'httpCacheClearIntervalDays'] as const) {
     const days = value[key]
@@ -2270,6 +2357,7 @@ export function sanitizeCppSettings(value: unknown): CppSettings {
     computerUseRevocationPending: typeof value.computerUseRevocationPending === 'boolean' ? value.computerUseRevocationPending : undefined,
     computerUseAllowlistEnabled: booleanOr(value.computerUseAllowlistEnabled, false),
     branchSwitching: typeof value.branchSwitching === 'boolean' ? value.branchSwitching : undefined,
+    branchSwitchSystems: Array.isArray(value.branchSwitchSystems) ? value.branchSwitchSystems.filter((id): id is string => typeof id === 'string') : undefined,
     hostScopedSettings: typeof value.hostScopedSettings === 'boolean' ? value.hostScopedSettings : undefined,
     hostScopedSettingsValues: isRecord(value.hostScopedSettingsValues)
       ? Object.fromEntries(Object.entries(value.hostScopedSettingsValues).flatMap(([hostId, entry]) => {
@@ -2363,6 +2451,7 @@ export function sanitizeCppAppState(value: unknown): CppAppState | null {
     shellActionNotification: stringOr(value.shellActionNotification),
     statusLine: stringOr(value.statusLine),
     deletionProgress: sanitizeDeletionProgress(value.deletionProgress),
+    pendingDeletion: sanitizePendingDeletion(value.pendingDeletion) ?? null,
   }
 }
 
@@ -2379,6 +2468,14 @@ export function sanitizeDeletionProgress(value: unknown): CppDeletionProgress | 
     total: all,
     currentLabel: isString(value.currentLabel) ? value.currentLabel : undefined,
   }
+}
+
+/** null means nothing is pending; undefined means the value is absent or malformed, so a patch keeps the current one. */
+function sanitizePendingDeletion(value: unknown): CppPendingDeletion | null | undefined {
+  if (value === null) return null
+  if (!isRecord(value) || !isString(value.detail) || !value.detail.trim()) return undefined
+  if (!Number.isSafeInteger(value.attempt) || (value.attempt as number) < 1) return undefined
+  return { detail: value.detail, attempt: value.attempt as number, retrying: value.retrying === true }
 }
 
 function sanitizeProviderModelCatalogs(value: unknown): ProviderModelCatalog[] {
@@ -2652,5 +2749,6 @@ export function sanitizeCppStatePatch(value: unknown): CppStatePatch | null {
     timers: value.timers !== undefined ? sanitizeTimers(value.timers) : undefined,
     shellActionNotification: value.shellActionNotification !== undefined ? stringOr(value.shellActionNotification) : undefined,
     statusLine: value.statusLine !== undefined ? stringOr(value.statusLine) : undefined,
+    pendingDeletion: sanitizePendingDeletion(value.pendingDeletion),
   }
 }

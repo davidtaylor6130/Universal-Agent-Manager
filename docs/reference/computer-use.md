@@ -17,8 +17,8 @@ packaged UAM computer-use companion directly.
 flowchart LR
     Model["Selected provider / model"] <--> Provider["Provider CLI process"]
     Provider <-->|"stdio MCP: observations and actions"| Companion["Packaged UAM computer-use companion"]
-    Companion <--> OS["Selected window or display through native OS APIs"]
-    UI["UAM main process and UI"] <-->|"write and poll"| Files["control.json and history.jsonl"]
+    Companion <--> OS["Selected window through native OS APIs"]
+    UI["UAM main process and UI"] <-->|"write and poll"| Files["control.json, approval.json and history.jsonl"]
     Companion <-->|"read and write"| Files
 ```
 
@@ -77,21 +77,24 @@ selected for the chat.
 
 ### Target restriction
 
-The user grants one exact visible window or display. For a window, the companion
-records both its OS window identifier and owning process identifier. It
-revalidates the PID, target availability, and geometry before input, rejects
+A grant covers one exact visible window of an application the user allowed. The
+companion records both its OS window identifier and owning process identifier.
+It revalidates the PID, target availability, and geometry before input, rejects
 stale frame identifiers, and requires a new observation after a resize or
-target change. A full-display grant is broader than a window grant: it can
-capture the whole display and use pointer actions in any visible application on
-it. Typing and hotkeys require an exact window grant so keyboard focus cannot
-escape the selected target.
+target change. A whole display is never granted.
+
+An application is identified by its bundle identifier on macOS (its executable
+path when it has none) and by its executable path on Windows, never by a process
+identifier or window title. Saved application rules and task locks compare that
+identity without regard to letter case, and a rule saved earlier with a leading
+`pid:<number>|` is reduced to the application when settings load or save. The
+Windows name comes from the executable's version resource, else its file name; a
+packaged app is identified by the process inside its shared frame window, and a
+frame whose application cannot be resolved is refused.
 
 On macOS, exact-window pointer actions are posted to the owning process and
 Accessibility presses are preferred, so they do not normally move the user's
-physical cursor. A display has no owning process; its pointer actions use
-system-wide HID events and visibly move the physical cursor. Use a display to
-discover or open the intended target, then grant its exact window for
-nonintrusive control.
+physical cursor.
 
 For local control and history paths, the companion accepts only portable chat
 identifiers containing 1–128 ASCII letters, digits, hyphens, or underscores.
@@ -99,23 +102,36 @@ It also rejects Windows reserved device names before constructing a path.
 
 ### Approval and control
 
-The model names its intended application, window, or display in its first
-`computer_observe` call. UAM resolves that live target and presents one
-OS-native **Deny/Allow** decision before returning any screenshot or
-accessibility data. The provider cannot answer the dialog, and Deny is the
-default button so an Enter key already in flight cannot approve control.
+The model names its intended application or window in its first
+`computer_observe` call. The companion resolves it, checks that the user's
+message names the application and that Computer Use Settings do not exclude it,
+and then needs the user's own Allow for that application before it opens the
+application or returns any screenshot or accessibility data.
 
-Allow grants observation and input only for that exact target for the current
-chat runtime. The same observation continues immediately after approval, and
-later observations and actions do not prompt again. Pause, Stop, turning
-Computer Use off, or closing the target revokes the grant. Typed content stays
-redacted from local history.
+The approval travels through two files in the chat's control directory:
+
+1. The companion writes `approval.json` with a request id, the application's
+   identity and name, and an expiry. The main process polls it and shows it as
+   the chat's pending UAM question, with the request id prefix
+   `uam-control:app-access:`.
+2. On an answer, the main process adds the identity to `approvedApplications` or
+   `deniedApplications` in `control.json` and removes `approval.json`.
+3. The waiting call sees the answer, a changed state or task, or the missing
+   request within a quarter of a second, and continues or returns the reason.
+
+A call waits at most 45 seconds and leaves the request open for two more
+minutes, so the agent's next call for the same application continues on the same
+card. Saved application rules count as an Allow. Anything that writes the
+`stopped` state clears the answers: Stop, turning Computer Use off, the
+companion releasing a closed window, and the UAM startup reset. A new user
+message clears the denials.
+Every later observation and action checks again that the window's application is
+allowed. Typed content stays redacted from local history.
 
 UAM configures its trusted Computer Use tools to bypass redundant provider
 approval prompts. OpenCode receives a two-minute MCP request budget and Codex a
-five-minute per-server tool budget so the native Allow/Deny decision can remain
-open without creating a provider timeout/retry loop. Other provider tools keep
-their normal approval policy.
+five-minute per-server tool budget; the other providers use their own default.
+Other provider tools keep their normal approval policy.
 
 An action may return an updated screenshot and accessibility map in its result.
 A bounded wait injects no input, returns no screenshot or accessibility map,
@@ -136,10 +152,8 @@ already delivered to the operating system. UAM does not claim a global Escape
 key or global emergency hotkey.
 
 The provider child inherits UAM's data-root location and can access the
-per-chat control directory, so the JSON state is a cooperative stop signal, not
-an authorization boundary. The one native target approval is the authorization
-boundary for the UAM companion; it grants observation and input only for that
-resolved target until revoked.
+per-chat control directory, so the JSON state, the user's answers included, is
+cooperative and not an isolation boundary around the provider process.
 Disabling the feature clears consent and attempts structured-provider shutdown,
 terminal shutdown and control-file revocation independently. If any step fails,
 the request reports failure and retains pending revocation ownership. Polling
@@ -179,7 +193,7 @@ guarantees separately.
 
 For the UAM backend, each observation can include:
 
-- a PNG screenshot of the selected window or display;
+- a PNG screenshot of the selected window;
 - visible accessibility labels, roles, enabled state, and element geometry; and
 - tool results and error details needed to continue the task.
 
@@ -197,7 +211,7 @@ The UAM companion appends local action metadata and results to:
 <data-root>/computer-use/<chat-id>/history.jsonl
 ```
 
-Control-file reads are capped at 4 KiB; an unreadable, oversized, malformed, or
+Control-file reads are capped at 64 KiB; an unreadable, oversized, malformed, or
 unknown control value fails closed as `stopped`. History reads and writes are
 bounded to 512 KiB, and UAM exposes at most the most recent 50 valid entries.
 Typed text is recorded only as redacted metadata, not as its contents. These
@@ -209,14 +223,13 @@ secure-deletion policy used for the rest of the UAM data root.
 
 Treat all text shown in the controlled application as untrusted. A page,
 document, message, or image can attempt to redirect the model or request data
-outside the user's task. Native approval reduces risk but does not make an
+outside the user's task. Approval reduces risk but does not make an
 unsafe instruction trustworthy.
 
 Do not use computer use for passwords, authentication secrets, payment or
 investment activity, health or legal records, privileged administration, or
 other consequential operations unless exposure and execution are explicitly
-intended and independently supervised. Close unrelated sensitive applications
-before granting a display.
+intended and independently supervised.
 
 ## Platform permissions and packaging
 
@@ -346,12 +359,13 @@ apply to Windows.
 - The UAM history file is bounded and redacted but not tamper-evident.
 - On macOS, keyboard input to a window grant may visibly raise and focus that
   exact window.
-- On macOS, pointer actions against a display grant move the physical cursor;
-  exact-window control does not normally do so.
-- Typing and hotkeys require an exact window grant; display grants are
-  observation and pointer-action only.
+- Only application windows can be granted, never a whole display.
 - Windows input requires an interactive foreground desktop and cannot control
   the UAC secure desktop.
+- UAM opens applications on macOS only. On Windows the application must already
+  have a window, and tool descriptions say so.
+- A packaged Windows app's executable path contains its version, so a saved rule
+  for it must be saved again after the app updates.
 - No local model engine, Linux implementation, remote desktop service, or
   unattended service-mode controller is included.
 
@@ -372,15 +386,19 @@ apply to Windows.
       interactive Claude computer use.
 - [ ] Review provider contracts for screenshot and accessibility-data egress,
       retention, residency, logging, and model training.
-- [ ] Exercise window and full-display selection, resize, close, PID reuse,
+- [ ] Exercise window selection, resize, close, PID reuse,
       multi-monitor, and stale-frame rejection.
-- [ ] Deny and approve standalone observations; confirm denial returns no
-      screenshot or accessibility map.
-- [ ] Deny and approve every UAM action type; confirm denial sends no input,
-      an approved action can safely return its updated observation, and typed
-      text is previewed in the native dialog but redacted from local history.
+- [ ] Deny and allow an application that is open and one that is not running;
+      confirm denial opens nothing and returns no screenshot or accessibility
+      map, a second application asks again, and an application saved in settings
+      does not ask.
+- [ ] Repeat in every permission mode including YOLO, leave a card unanswered
+      past one call, and confirm the phone shows the card without answering it.
+- [ ] Confirm every UAM action type stays inside the allowed window, an action
+      can return its updated observation, and typed text is redacted from local
+      history.
 - [ ] Confirm a wait returns no observation, invalidates its prior frame, and
-      requires a separately approved observation before more input.
+      requires another observation before more input.
 - [ ] Pause and stop between calls and during longer work; verify the documented
       cooperative boundary and that provider shutdown ends its companion.
 - [ ] Crash and restart with a stale `running` control file; confirm startup

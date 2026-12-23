@@ -26,6 +26,7 @@
 #include "computer_use/computer_use_mcp_config.h"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cmath>
 #include <unordered_set>
@@ -45,6 +46,13 @@ std::string Text(const nlohmann::json& object, const char* key)
 bool Flag(const nlohmann::json& object, const char* key)
 {
 	return uam::nlohmann_json::BoolFieldStrict(object, key).value_or(false);
+}
+
+/// A restriction holds unless it is absent, null or exactly false; an unexpected value never lifts it.
+bool Marked(const nlohmann::json& object, const char* key)
+{
+	const nlohmann::json* value = uam::nlohmann_json::FindField(object, key);
+	return value != nullptr && !value->is_null() && *value != false;
 }
 
 std::optional<std::int64_t> Count(const nlohmann::json& object, const char* key)
@@ -86,7 +94,7 @@ void FinishMaintenance(AcpSessionState& session)
 	session.lifecycle_state = kAcpLifecycleReady;
 }
 
-/// SDK protocol v3 emits an event and expects a separate native permission RPC.
+/// SDK protocols 3 and 4 emit an event and expect a separate native permission RPC.
 /// Protocol v2 used a JSON-RPC callback; accepting that callback remains fail-closed.
 nlohmann::json PermissionResponse(const AcpSessionState& session,
     const AcpPendingPermissionState& pending, const std::string& option, bool cancelled)
@@ -107,7 +115,16 @@ nlohmann::json PermissionResponse(const AcpSessionState& session,
 void RequestPermission(AppState& app, AcpSessionState& session, ChatSession& chat,
     const nlohmann::json& id, const nlohmann::json& request, const std::string& method)
 {
-	if (!id.is_string() && !id.is_number_integer()) return;
+	if (!id.is_number_integer() && (!id.is_string() || id.get_ref<const std::string&>().empty()))
+	{
+		// Nothing can answer a request that has no ID, so its tool would wait for ever: stop the turn and say why.
+		if (uam::AcpSessionHasPendingCancel(session) || session.remote_source_exit_reported) return;
+		const int abort = NextAcpRequestId(session, "session.abort");
+		(void)WriteAcpMessage(session, uam::acp_json_rpc::Request(abort, "session.abort", {{"sessionId", session.session_id}}));
+		FailAcpTurnOrSession(session, &chat, "Copilot asked for permission without a request ID, so UAM could not answer it and stopped the turn. Nothing was approved.");
+		(void)SaveChatQuietly(app, chat);
+		return;
+	}
 	const std::string stable_id = JsonRpcIdToStableString(id);
 	AcpPendingPermissionState pending;
 	pending.request_id_json = JsonRpcIdToStableString(id);
@@ -117,7 +134,7 @@ void RequestPermission(AppState& app, AcpSessionState& session, ChatSession& cha
 	pending.provider_input_json = request.dump();
 	pending.tool_call_id = Text(request, "toolCallId");
 	pending.title = Text(request, "intention");
-	if (pending.title.empty()) pending.title = "Copilot " + pending.provider_request_kind + " permission";
+	if (pending.title.empty()) pending.title = pending.provider_request_kind.empty() ? "Copilot permission" : "Copilot " + pending.provider_request_kind + " permission";
 	pending.kind = pending.provider_request_kind == "shell" ? "execute" :
 	    pending.provider_request_kind == "write" ? "edit" : pending.provider_request_kind == "read" ? "read" : "other";
 	pending.content = Text(request, "fullCommandText");
@@ -1098,6 +1115,37 @@ nlohmann::json& McpPresentationOrigins(AcpSessionState& session)
 	return frame["state"];
 }
 
+/// The tool call that started the sub-agent an event belongs to; empty for the main agent. Protocol 4 names only the
+/// sub-agent, whose subagent.started tied that id to its tool call.
+std::string ParentToolCallId(const AcpSessionState& session, const ChatSession& chat, const nlohmann::json& event, const nlohmann::json& data)
+{
+	const std::string parent = Text(data, "parentToolCallId");
+	const std::string agent = Text(event, "agentId");
+	if (!parent.empty() || agent.empty()) return parent;
+	for (auto tool = session.tool_calls.rbegin(); tool != session.tool_calls.rend(); ++tool)
+		if (tool->is_sub_agent && tool->task_id == agent) return tool->id;
+	for (auto message = chat.messages.rbegin(); message != chat.messages.rend(); ++message)
+		for (auto tool = message->tool_calls.rbegin(); tool != message->tool_calls.rend(); ++tool)
+			if (tool->is_sub_agent && tool->task_id == agent) return tool->id;
+	return {};
+}
+
+/// Appends live shell output. Copilot also sends the deprecated tool.execution_partial_result on newer protocol 3
+/// versions, so once a tool call streams tool.shell_output its partial results are ignored. The completed result
+/// replaces whatever was shown live.
+void ApplyShellOutput(AcpSessionState& session, ChatSession& chat, const nlohmann::json& data)
+{
+	const std::string id = Text(data, "toolCallId");
+	if (id.empty()) return;
+	AcpToolCallState& tool = RestoreToolCallFromChat(session, chat, id);
+	if (tool.status == uam::acp_statuses::kCompleted || tool.status == uam::acp_statuses::kFailed || tool.status == uam::acp_statuses::kCancelled) return;
+	session.copilot_native_state["shellOutputTools"][id] = true;
+	if (Count(data, "sequence").value_or(-1) == 0) tool.content.clear();
+	tool.content += Text(data, "text");
+	AppendTrackedToolEvent(session, id);
+	(void)SyncAcpToolCallsToAssistantMessage(chat, session, true);
+}
+
 void ApplyToolEvent(AcpSessionState& session, ChatSession& chat, const nlohmann::json& event, const nlohmann::json& data, const std::string& type)
 {
 	const std::string id = Text(data, "toolCallId");
@@ -1128,15 +1176,16 @@ void ApplyToolEvent(AcpSessionState& session, ChatSession& chat, const nlohmann:
 			if (!error.empty()) tool.content = error;
 		}
 		tool.content = uam::copilot::presentation::Consume(McpPresentationOrigins(session), event, data, Flag(data, "success"), tool.content);
+		if (auto streamed = session.copilot_native_state.find("shellOutputTools"); streamed != session.copilot_native_state.end()) streamed->erase(id);
 	}
 	else
 	{
 		const std::string output = Text(data, "partialOutput");
-		if (!output.empty()) tool.content += output;
+		if (!output.empty() && !Flag(JsonObjectValue(session.copilot_native_state, "shellOutputTools"), id.c_str())) tool.content += output;
 	}
-	const std::string parent = Text(data, "parentToolCallId");
+	const std::string parent = ParentToolCallId(session, chat, event, data);
 	const std::string agent = Text(event, "agentId");
-	if (!parent.empty())
+	if (!parent.empty() && parent != id)
 	{
 		const std::string activity = tool.title;
 		AcpToolCallState& owner = RestoreToolCallFromChat(session, chat, parent);
@@ -1218,6 +1267,56 @@ void ApplyTokenUsage(AcpSessionState& session, const nlohmann::json& data)
 	RecordGoalReviewTurnUsage(session, usage.last.total_tokens, true);
 }
 
+/// Protocol 4 takes setup options in groups and lets setup choose the permission mode.
+bool UsesGroupedOptions(const AcpSessionState& session)
+{
+	return Count(session.copilot_native_state, "protocolVersion").value_or(3) >= 4;
+}
+
+/// Stops a session whose tools could run without asking UAM. The saved chat, its native session and unsent input are kept.
+void StopSessionThatDoesNotAsk(AppState& app, AcpSessionState& session, ChatSession& chat, const std::string& mode)
+{
+	const std::string error = "Copilot is using its \"" + mode + "\" permission mode, which can run tools without asking you, so UAM stopped this session. "
+	    "Send again to start it with manual approval; if this repeats, check your Copilot settings and organisation policy.";
+	session.session_ready = false;
+	session.last_error = error;
+	(void)FailAcpSessionSetupWrite(app, session, chat, error);
+	if (session.queued_user_prompts.empty()) InvalidateAcpTransport(app, session, chat, error);
+	else HoldAcpTransportForExplicitRecovery(app, session, chat, error);
+}
+
+/// Turns the setup's MCP server list into the object keyed by server name that Copilot reads.
+void NameMcpServers(nlohmann::json& params)
+{
+	const auto servers = params.find("mcpServers");
+	if (servers == params.end() || !servers->is_array()) return;
+	nlohmann::json normalized = nlohmann::json::object();
+	for (const nlohmann::json& server : *servers)
+	{
+		if (!server.is_object()) continue;
+		const std::string name = Text(server, "name");
+		if (name.empty()) continue;
+		nlohmann::json entry = server;
+		entry.erase("name");
+		if (!entry.contains("tools")) entry["tools"] = nlohmann::json::array({"*"});
+		for (const char* field : {"env", "headers"})
+		{
+			const auto env = entry.find(field);
+			if (env == entry.end() || !env->is_array()) continue;
+			nlohmann::json environment = nlohmann::json::object();
+			for (const nlohmann::json& value : *env)
+			{
+				const std::string key = Text(value, "name");
+				if (!key.empty() && value.contains("value") && value["value"].is_string()) environment[key] = value["value"];
+			}
+			entry[field] = std::move(environment);
+		}
+		if (const auto cwd = entry.find("workingDirectory"); cwd != entry.end()) { entry["cwd"] = *cwd; entry.erase("workingDirectory"); }
+		normalized[name] = std::move(entry);
+	}
+	params["mcpServers"] = std::move(normalized);
+}
+
 }
 
 std::string CopilotCliProviderRuntime::AcpTurnIdentity(const uam::AcpSessionState& session) const
@@ -1265,40 +1364,18 @@ void CopilotCliProviderRuntime::RestoreAcpTurnIdentity(uam::AcpSessionState& ses
 	}
 }
 
-void CopilotCliProviderRuntime::PrepareStructuredMessage(nlohmann::json& message) const
+void CopilotCliProviderRuntime::PrepareStructuredMessage(const uam::AcpSessionState& session, nlohmann::json& message) const
 {
 	const std::string method = Text(message, "method");
 	if (method != "session.create" && method != "session.resume") return;
-	const auto params_it = message.find("params");
-	if (params_it == message.end() || !params_it->is_object()) return;
-	nlohmann::json* params = &*params_it;
-	const auto servers = params->find("mcpServers");
-	if (servers == params->end() || !servers->is_array()) return;
-	nlohmann::json normalized = nlohmann::json::object();
-	for (const nlohmann::json& server : *servers)
-	{
-		if (!server.is_object()) continue;
-		const std::string name = Text(server, "name");
-		if (name.empty()) continue;
-		nlohmann::json entry = server;
-		entry.erase("name");
-		if (!entry.contains("tools")) entry["tools"] = nlohmann::json::array({"*"});
-		for (const char* field : {"env", "headers"})
-		{
-			const auto env = entry.find(field);
-			if (env == entry.end() || !env->is_array()) continue;
-			nlohmann::json environment = nlohmann::json::object();
-			for (const nlohmann::json& value : *env)
-			{
-				const std::string key = Text(value, "name");
-				if (!key.empty() && value.contains("value") && value["value"].is_string()) environment[key] = value["value"];
-			}
-			entry[field] = std::move(environment);
-		}
-		if (const auto cwd = entry.find("workingDirectory"); cwd != entry.end()) { entry["cwd"] = *cwd; entry.erase("workingDirectory"); }
-		normalized[name] = std::move(entry);
-	}
-	(*params)["mcpServers"] = std::move(normalized);
+	const auto params = message.find("params");
+	if (params == message.end() || !params->is_object()) return;
+	NameMcpServers(*params);
+	if (!UsesGroupedOptions(session)) return;
+	// Setup is built and decorated with protocol 3's flat names; only the wire form differs for protocol 4.
+	uam::copilot::GroupSessionOptions(*params);
+	// Without a mode Copilot applies the user's default or the resumed session's last one, and "allow-all" never asks UAM.
+	(*params)["permissions"]["mode"] = "manual";
 }
 
 nlohmann::json CopilotCliProviderRuntime::OnAcpBuildInitialize(uam::AcpSessionState& session, int request_id) const
@@ -1516,10 +1593,21 @@ nlohmann::json CopilotCliProviderRuntime::OnAcpBuildPermissionResponse(const uam
 	return PermissionResponse(session, pending, option_id, cancelled);
 }
 
+bool CopilotCliProviderRuntime::AcpPermissionIsUnderstood(const uam::AcpPendingPermissionState& pending) const
+{
+	const nlohmann::json request = nlohmann::json::parse(pending.provider_request_params_json, nullptr, false);
+	// The request kinds whose meaning is checked; a newer CLI can add others.
+	static constexpr std::array<std::string_view, 12> kKnownKinds{"shell", "write", "read", "mcp", "url", "memory", "custom-tool", "hook",
+	    "workflow", "extension-management", "extension-permission-access", "extension-env-access"};
+	const std::string kind = Text(request, "kind");
+	return !request.is_discarded() && std::ranges::find(kKnownKinds, kind) != kKnownKinds.end() &&
+	    (kind != "shell" || !Text(request, "fullCommandText").empty());
+}
+
 bool CopilotCliProviderRuntime::AcpPermissionRequiresUserDecision(const uam::AcpPendingPermissionState& pending) const
 {
 	const nlohmann::json request = nlohmann::json::parse(pending.provider_request_params_json, nullptr, false);
-	return request.is_discarded() || Flag(request, "managedApprovalRequired") ||
+	return !AcpPermissionIsUnderstood(pending) || Marked(request, "managedApprovalRequired") ||
 	    Flag(request, "requestSandboxBypass") || Flag(request, "requiresUserInteraction") || Flag(request, "mustPrompt");
 }
 
@@ -1719,6 +1807,16 @@ bool CopilotCliProviderRuntime::OnAcpHandleError(uam::AppState& app, uam::AcpSes
 bool CopilotCliProviderRuntime::OnAcpHandleResult(uam::AppState& app, uam::AcpSessionState& session,
     ChatSession& chat, const std::string& method, const std::string& request_id, const nlohmann::json& result) const
 {
+	if ((method == "session.create" || method == "session.resume") && UsesGroupedOptions(session))
+	{
+		// Copilot reports here when it refused manual approval, for example because of an organisation policy.
+		const nlohmann::json* reported = uam::nlohmann_json::FindField(result, "permissionModeResult");
+		if (reported != nullptr && !reported->is_null())
+		{
+			const std::string mode = Text(*reported, "mode");
+			if (mode != "manual") { StopSessionThatDoesNotAsk(app, session, chat, mode.empty() ? "unknown" : mode); return true; }
+		}
+	}
 	if (uam::copilot::managed_read::HandleResult(app, session, chat, method, request_id, result)) return true;
 	if (HandleSavedImageResponse(app, session, chat, method, request_id, result)) return true;
 	if (AutoRoutingMethod(method))
@@ -2074,10 +2172,14 @@ bool CopilotCliProviderRuntime::OnAcpHandleMessage(uam::AppState& app, uam::AcpS
 	}
 	// Unanswered interactions are intentionally replayed after a transport reset;
 	// their pending queues and saved decisions provide their own stable-ID dedupe.
-	if (type == "permission.requested")
+	// A program's own tool calls ask with program.permission_requested, which carries the same request and takes the same answer.
+	if (type == "permission.requested" || type == "program.permission_requested")
 	{
-		if (!Flag(data, "resolvedByHook"))
-			RequestPermission(app, session, chat, uam::nlohmann_json::ValueOrNull(uam::nlohmann_json::FindField(data, "requestId")), JsonObjectValue(data, "permissionRequest"), type);
+		if (Flag(data, "resolvedByHook")) return true;
+		nlohmann::json request = JsonObjectValue(data, "permissionRequest");
+		// An organisation policy that needs the user's own decision can be marked only on the prompt.
+		if (Marked(JsonObjectValue(data, "promptRequest"), "managedApprovalRequired")) request["managedApprovalRequired"] = true;
+		RequestPermission(app, session, chat, uam::nlohmann_json::ValueOrNull(uam::nlohmann_json::FindField(data, "requestId")), request, "permission.requested");
 		return true;
 	}
 	if (!AcceptEvent(session, chat, event)) return true;
@@ -2096,11 +2198,14 @@ bool CopilotCliProviderRuntime::OnAcpHandleMessage(uam::AppState& app, uam::AcpS
 		(void)SyncAcpToolCallsToAssistantMessage(chat, session, true);
 		ScheduleChatSave(app, chat, 0, true);
 	}
+	const bool shell_output = type == "tool.shell_output";
 	const bool projects_content = type.starts_with("assistant.message") || type.starts_with("assistant.reasoning") ||
-	    type.starts_with("tool.execution_") || type.starts_with("subagent.") || type == "session.compaction_complete";
+	    type.starts_with("tool.execution_") || shell_output || type.starts_with("subagent.") || type == "session.compaction_complete";
 	if (projects_content)
 	{
 		const Message* current = CurrentAssistantMessage(chat, session);
+		// Live output is only a preview of the completed result, so a very chatty command stops previewing instead of stopping the turn.
+		if (shell_output && current && current->provider_event_ids.size() >= 32768) return true;
 		if (current && current->provider_event_ids.size() >= 65536)
 		{
 			const int request_id = NextAcpRequestId(session, "session.abort");
@@ -2110,6 +2215,13 @@ bool CopilotCliProviderRuntime::OnAcpHandleMessage(uam::AppState& app, uam::AcpS
 		}
 	}
 	MarkAcpRuntimeActivity(session);
+	// A session reattached on a remote host has no recorded protocol, so only a known protocol 3 session skips this.
+	if (type == "session.permissions_changed" && !child && session.session_ready &&
+	    Count(session.copilot_native_state, "protocolVersion").value_or(4) >= 4)
+	{
+		if (const std::string mode = Text(data, "mode"); !mode.empty() && mode != "manual") StopSessionThatDoesNotAsk(app, session, chat, mode);
+		return true;
+	}
 	if (type == "session.mode_changed" && !child)
 	{
 		const std::string mode = Text(data, "newMode");
@@ -2259,14 +2371,15 @@ bool CopilotCliProviderRuntime::OnAcpHandleMessage(uam::AppState& app, uam::AcpS
 		ScheduleChatSave(app, chat, 0, true);
 		return true;
 	}
-	if (type.starts_with("tool.execution_"))
+	if (type.starts_with("tool.execution_") || shell_output)
 	{
 		const std::string id = Text(data, "toolCallId");
 		const bool known = session.tool_call_message_indices.contains(id) || std::ranges::any_of(chat.messages, [&](const Message& message)
 		    { return std::ranges::any_of(message.tool_calls, [&](const ToolCall& tool) { return tool.id == id; }); });
 		if (!session.processing && !known) return true;
 		session.copilot_native_state["turnObserved"] = true;
-		ApplyToolEvent(session, chat, event, data, type);
+		if (shell_output) ApplyShellOutput(session, chat, data);
+		else ApplyToolEvent(session, chat, event, data, type);
 		RecordEventReceipt(session, chat, event);
 		ScheduleChatSave(app, chat, 0, true);
 		return true;

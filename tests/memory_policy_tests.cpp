@@ -3,6 +3,7 @@
 #include "common/config/provider_chat_defaults.h"
 #include "cef/uam_query_handler_internal.h"
 #include "common/runtime/acp/acp_session_internal.h"
+#include <set>
 
 using namespace uam_test;
 
@@ -422,7 +423,7 @@ UAM_TEST(HostScopedMemoryPolicyPreservesExplicitChatSelections)
 		UAM_ASSERT_EQ(uam::memory_policy::Resolve(settings, chat), level);
 	}
 	chat.memory_level.clear();
-	chat.memory_enabled = false;
+	chat.memory_enabled = false; chat.memory_level = "off";
 	UAM_ASSERT_EQ(uam::memory_policy::Resolve(settings, chat), std::string("off"));
 }
 
@@ -546,4 +547,197 @@ UAM_TEST(HostScopedMemoryPolicyCancelsPendingRemoteRecallBeforeStartupWait)
 	UAM_ASSERT_EQ(session.queued_prompt, std::string("accepted fixture prompt"));
 	UAM_ASSERT_EQ(session.prompt_request_id, 0);
 	UAM_ASSERT(app.remote_context_tasks.empty());
+}
+
+namespace
+{
+	ChatSession PolicyChat(const std::string& id, const std::string& level)
+	{
+		ChatSession chat;
+		chat.id = id;
+		chat.title = id;
+		chat.provider_id = "codex-cli";
+		chat.created_at = "2026-01-01T00:00:00.000Z";
+		chat.updated_at = chat.created_at;
+		chat.memory_level = level;
+		chat.memory_enabled = level != "off";
+		chat.messages.push_back(Message{MessageRole::User, "Remember this durable preference."});
+		return chat;
+	}
+
+	ChatSession ManagedPolicyChild(const std::string& id, const ChatSession& root, const std::string& level)
+	{
+		ChatSession child = PolicyChat(id, level);
+		child.agent_run_id = "run-" + id;
+		child.managed_root_chat_id = root.id;
+		child.managed_root_created_at = root.created_at;
+		return child;
+	}
+
+	ChatSession NativePolicyChild(const std::string& id, const ChatSession& parent, const std::string& level)
+	{
+		ChatSession child = PolicyChat(id, level);
+		child.subagent_parent_chat_id = parent.id;
+		child.subagent_parent_created_at = parent.created_at;
+		return child;
+	}
+
+	std::string ScannableChats(const uam::AppState& app)
+	{
+		std::set<std::string> ids; // Candidates are listed by title.
+		for (const MemoryService::ManualScanCandidate& candidate : MemoryService::ListManualScanCandidates(app)) ids.insert(candidate.chat_id);
+		std::string text;
+		for (const std::string& id : ids) text += id + " ";
+		return text;
+	}
+}
+
+UAM_TEST(NewChatRecordsFollowTheMemorySettingsUntilALevelIsChosen)
+{
+	AppSettings settings;
+	const ChatSession chat;
+	UAM_ASSERT_EQ(chat.memory_level, std::string("default"));
+	for (const std::string level : {"off", "readOnly", "strict", "balanced", "open"})
+	{
+		settings.memory_level_default = level;
+		UAM_ASSERT_EQ(uam::memory_policy::Resolve(settings, chat), level);
+	}
+}
+
+UAM_TEST(ManagedSubagentMemoryFollowsItsParentChat)
+{
+	uam::AppState app;
+	app.settings.memory_level_default = "strict";
+	app.chats.push_back(PolicyChat("root", "off"));
+	app.chats.push_back(ManagedPolicyChild("child", app.chats.front(), "strict"));
+	app.chats.push_back(NativePolicyChild("nested", app.chats[1], "default"));
+	const auto level = [&app](std::size_t index) { return uam::memory_policy::Resolve(app, app.chats[index]); };
+	UAM_ASSERT_EQ(level(1), std::string("off"));
+	UAM_ASSERT_EQ(level(2), std::string("off"));
+	UAM_ASSERT_EQ(ScannableChats(app), std::string());
+	int queued = 0;
+	std::string error;
+	(void)MemoryService::QueueManualScan(app, {"child", "nested"}, &queued, &error);
+	UAM_ASSERT_EQ(queued, 0);
+	UAM_ASSERT(app.memory_extraction_queue.empty());
+
+	// The parent's later choice reaches the chat it started too.
+	app.chats.front().memory_level = "balanced";
+	app.chats.front().memory_enabled = true;
+	UAM_ASSERT_EQ(level(1), std::string("balanced"));
+	UAM_ASSERT_EQ(level(2), std::string("balanced"));
+	UAM_ASSERT_EQ(ScannableChats(app), std::string("child nested root "));
+
+	// Without a choice of its own the parent follows its provider's policy, and so does a child on another provider.
+	app.settings.provider_chat_defaults["codex-cli"].memory_level = "off";
+	app.settings.provider_chat_defaults["claude-cli"].memory_level = "open";
+	app.chats.front().memory_level = "default";
+	app.chats[1].provider_id = "claude-cli";
+	UAM_ASSERT_EQ(level(1), std::string("off"));
+
+	// A chat that only reuses the parent's ID is not the parent.
+	app.settings.provider_chat_defaults.clear();
+	app.chats.front().memory_level = "open";
+	app.chats[1].memory_level = "balanced";
+	app.chats.front().created_at = "2026-02-02T00:00:00.000Z";
+	UAM_ASSERT_EQ(level(1), std::string("balanced"));
+}
+
+UAM_TEST(HiddenChatWithoutItsParentCreatesMemoriesOnlyWhileTheSettingsDo)
+{
+	uam::AppState app;
+	const ChatSession gone = PolicyChat("gone", "strict");
+	ChatSession goal = PolicyChat("goal", "strict");
+	goal.goal_owner_chat_id = gone.id;
+	app.chats = {ManagedPolicyChild("child", gone, "strict"), goal};
+	for (const ChatSession& chat : app.chats)
+	{
+		app.settings.memory_level_default = "off";
+		UAM_ASSERT_EQ(uam::memory_policy::Resolve(app, chat), std::string("off"));
+		app.settings.memory_level_default = "readOnly";
+		UAM_ASSERT_EQ(uam::memory_policy::Resolve(app, chat), std::string("readOnly"));
+		app.settings.memory_level_default = "open";
+		UAM_ASSERT_EQ(uam::memory_policy::Resolve(app, chat), std::string("strict"));
+	}
+	app.chats.front().memory_level = "off";
+	UAM_ASSERT_EQ(uam::memory_policy::Resolve(app, app.chats.front()), std::string("off"));
+	// While the owner is there its level applies.
+	app.chats.push_back(PolicyChat("gone", "off"));
+	UAM_ASSERT_EQ(uam::memory_policy::Resolve(app, app.chats[1]), std::string("off"));
+}
+
+UAM_TEST(ListedSubagentChatFollowsItsParentUntilItHasALevelOfItsOwn)
+{
+	uam::AppState app;
+	app.settings.memory_level_default = "strict";
+	app.chats.push_back(PolicyChat("parent", "off"));
+	app.chats.push_back(NativePolicyChild("child", app.chats.front(), "default"));
+	UAM_ASSERT_EQ(uam::memory_policy::Resolve(app, app.chats[1]), std::string("off"));
+	app.chats[1].memory_level = "readOnly";
+	UAM_ASSERT_EQ(uam::memory_policy::Resolve(app, app.chats[1]), std::string("readOnly"));
+	app.chats[1].memory_level = "default";
+	app.chats.erase(app.chats.begin());
+	UAM_ASSERT_EQ(uam::memory_policy::Resolve(app, app.chats.front()), std::string("strict"));
+
+	// Damaged links that point at each other still end in a level.
+	app.chats.push_back(NativePolicyChild("parent", app.chats.front(), "default"));
+	UAM_ASSERT_EQ(uam::memory_policy::Resolve(app, app.chats.front()), std::string("strict"));
+}
+
+UAM_TEST(SeparateChatKeepsTheMemoryLevelOfTheChatItCameFrom)
+{
+	uam::AppState app;
+	app.settings.memory_level_default = "strict";
+	app.chats.push_back(PolicyChat("parent", "off"));
+	app.chats.push_back(NativePolicyChild("child", app.chats.front(), "default"));
+	app.chats.push_back(PolicyChat("plain", "default"));
+	app.chats.push_back(PolicyChat("chosen", "open"));
+	const auto copied = [&app](std::size_t index)
+	{
+		ChatSession target;
+		uam::memory_policy::CopyToSeparateChat(app, app.chats[index], target);
+		return target.memory_level;
+	};
+	UAM_ASSERT_EQ(copied(1), std::string("off")); // It has no parent to follow afterwards.
+	UAM_ASSERT_EQ(copied(2), std::string("default"));
+	UAM_ASSERT_EQ(copied(3), std::string("open"));
+
+	TempDir temp("uam-memory-policy-branch");
+	app.data_root = temp.root / "data";
+	app.chats[1].messages_loaded = true;
+	std::string branch_id;
+	UAM_ASSERT(ChatDomainService().CreateBranchFromMessage(app, "child", 0, std::nullopt, std::nullopt, nullptr, std::nullopt,
+	    nullptr, nullptr, nullptr, std::nullopt, true, &branch_id));
+	const ChatSession* branch = ChatDomainService().FindChatById(app, branch_id);
+	UAM_ASSERT(branch != nullptr);
+	UAM_ASSERT_EQ(branch->memory_level, std::string("off"));
+	UAM_ASSERT(!branch->memory_enabled);
+}
+
+UAM_TEST(StateReportsTheMemoryLevelInForceBesideTheChoice)
+{
+	uam::AppState app;
+	app.settings.memory_level_default = "balanced";
+	app.chats.push_back(PolicyChat("parent", "off"));
+	app.chats.push_back(NativePolicyChild("child", app.chats.front(), "default"));
+	app.chats.push_back(PolicyChat("plain", "default"));
+	app.chats.push_back(PolicyChat("history", "strict"));
+	app.chats.back().imported_read_only = true;
+	for (int selected : {-1, 1, 2, 3})
+	{
+		app.selected_chat_index = selected;
+		const nlohmann::json state = uam::StateSerializer::Serialize(app);
+		const auto expect = [&state](const std::string& id, const std::string& choice, const std::string& in_force)
+		{
+			const auto found = std::ranges::find_if(state["chats"], [&id](const nlohmann::json& chat) { return chat.value("id", "") == id; });
+			UAM_ASSERT(found != state["chats"].end());
+			UAM_ASSERT_EQ(found->value("memoryLevel", ""), choice);
+			UAM_ASSERT_EQ(found->value("memoryLevelInForce", ""), in_force);
+			UAM_ASSERT_EQ(found->value("memoryEnabled", in_force == "off"), in_force != "off");
+		};
+		expect("parent", "off", "off");
+		expect("child", "default", "off");
+		expect("plain", "default", "balanced");
+		expect("history", "strict", "off"); // Read-only history is never scanned.
+	}
 }

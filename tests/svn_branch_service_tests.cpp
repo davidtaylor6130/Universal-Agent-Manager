@@ -87,6 +87,8 @@ namespace
 	{
 		std::filesystem::path directory = std::filesystem::canonical(std::filesystem::temp_directory_path()) / ("uam-svn-branch-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
 		uam::SvnBranchScope scope;
+		/// The working-copy root svn reports; a remote scope's path need not exist on this computer.
+		std::filesystem::path wcroot;
 		std::string url = "file:///private/repository/lines/main", revision = "2", head = "3", uuid = "same-repository";
 		std::string listing = "<lists><list path=\"file:///private/repository/lines\"><entry kind=\"dir\"><name>main</name></entry><entry kind=\"dir\"><name>feature &amp; fix</name></entry><entry kind=\"file\"><name>readme</name></entry></list></lists>";
 		std::string status;
@@ -120,7 +122,7 @@ namespace
 					{
 						++inventory_reads;
 						const auto depth = sparse_inventory_read == inventory_reads ? "empty" : inventory_depth;
-						output = inventory_xml.empty() ? "<?xml version=\"1.0\"?><info><entry kind=\"dir\" path=\"copy\"><wc-info><wcroot-abspath>" + uam::paths::Utf8PathString(directory) + "</wcroot-abspath><depth>infinity</depth></wc-info></entry><entry kind=\"dir\" path=\"copy/child\"><wc-info><depth>" + depth + "</depth></wc-info></entry></info>" : inventory_xml;
+						output = inventory_xml.empty() ? "<?xml version=\"1.0\"?><info><entry kind=\"dir\" path=\"copy\"><wc-info><wcroot-abspath>" + uam::paths::Utf8PathString(wcroot.empty() ? directory : wcroot) + "</wcroot-abspath><depth>infinity</depth></wc-info></entry><entry kind=\"dir\" path=\"copy/child\"><wc-info><depth>" + depth + "</depth></wc-info></entry></info>" : inventory_xml;
 						return true;
 					}
 					const auto& field = args[3];
@@ -130,6 +132,7 @@ namespace
 					else if (field == "repos-uuid") output = uuid;
 					else if (field == "kind") output = "dir";
 					else if (field == "revision") output = args.back().starts_with("file:") ? head : revision;
+					else if (field == "last-changed-revision") output = "7";
 					else return false;
 					output += '\n';
 					return true;
@@ -166,8 +169,15 @@ namespace
 			else { other.workspace_worktree_directory.clear(); other.folder_id = fallback.id; }
 			f.scope = uam::BuildSvnBranchScope(true, selected, {folder, fallback}, {selected, other});
 			const auto found = uam::DiscoverSvnBranches(f.scope, "^/lines", f.Runner());
-			if (relationship < 3) Check(!found.ok && f.reads == 0 && f.switches == 0, "real scope builder refuses another snapshot's equal/ancestor/descendant source before any SVN operation");
-			else Check(found.ok, "unrelated snapshot source remains eligible");
+			if (relationship < 3)
+			{
+				// Listing only reads, so a shared working copy is listed with the reason its choices are greyed.
+				Check(found.ok && found.switch_refusal.find("Another chat uses this SVN working copy") != std::string::npos, "shared working copy is listed with its switch refusal");
+				const int reads = f.reads;
+				const auto refused = uam::SwitchSvnBranch(f.scope, found.context, "^/lines/feature & fix", f.Runner());
+				Check(!refused.ok && f.reads == reads && f.switches == 0 && refused.error == found.switch_refusal, "real scope builder refuses switching another snapshot's equal/ancestor/descendant source before any SVN operation");
+			}
+			else Check(found.ok && found.switch_refusal.empty(), "unrelated snapshot source remains eligible");
 		}
 		{
 			Fixture f; ChatSession selected; selected.id = "selected"; selected.folder_id = "folder";
@@ -297,8 +307,83 @@ namespace
 #endif
 		std::cout << "PASS: SVN failure log keeps svn's lines only, sanitised and rate limited\n";
 	}
+	/// Newest last-changed revision first, and the layout's branches folder offers the main line, which can be switched to.
+	void RecencyAndMainLineCases()
+	{
+		Fixture f;
+		f.listing = "<lists><list path=\"file:///private/repository/lines\"><entry kind=\"dir\"><name>main</name><commit revision=\"2\"><author>a</author></commit></entry><entry kind=\"dir\"><name>feature &amp; fix</name><commit revision=\"5\"></commit></entry><entry kind=\"dir\"><name>undated</name></entry></list></lists>";
+		const auto plain = uam::DiscoverSvnBranches(f.scope, "^/lines", f.Runner());
+		Check(plain.ok && plain.branches.size() == 3 && plain.branches[0].name == "feature & fix" && plain.branches[0].revision == "5" && plain.branches[1].name == "main" && plain.branches[2].revision.empty(), "newest last-changed revision first, unknown last");
+		SvnRepositoryLayout layout;
+		layout.repository = "file:///private/repository";
+		layout.trunk = "trunk";
+		layout.branches = "lines";
+		const std::vector<SvnRepositoryLayout> layouts{layout};
+		const auto listed = uam::DiscoverSvnBranches(f.scope, "^/lines", f.Runner(), &layouts);
+		Check(listed.ok && listed.branches.size() == 4 && listed.branches[0].path == "^/trunk" && listed.branches[0].name == "trunk" && listed.branches[0].revision == "7" && !listed.branches[0].current, "the layout's branches folder lists its main line by its last change");
+		Check(uam::DiscoverSvnBranches(f.scope, "^/elsewhere", f.Runner(), &layouts).branches.size() == 3, "another folder does not offer the main line");
+		const auto switched = uam::SwitchSvnBranch(f.scope, listed.context, "^/trunk", f.Runner(), &layouts);
+		Check(switched.ok && f.switches == 1 && f.switch_args[f.switch_args.size() - 2] == "file:///private/repository/trunk@3", "the main line can be switched to from the branches list: " + switched.error);
+		std::cout << "PASS: SVN branches newest first, main line offered with the layout's branches folder\n";
+	}
+	/// An SSH workspace's scope compares the host's own paths and never inspects this computer.
+	void RemoteScopeCases()
+	{
+		const std::string remote_root = "/srv/uam-remote-copy-that-is-not-here";
+		{
+			Fixture f;
+			f.wcroot = remote_root;
+			f.scope = {remote_root, remote_root, {}, true, "build-host"};
+			const auto found = uam::DiscoverSvnBranches(f.scope, "^/lines", f.Runner());
+			Check(found.ok && found.switch_refusal.empty() && found.context.directory == remote_root, "remote working copy discovered through the runner: " + found.error);
+			Check(uam::SwitchSvnBranch(f.scope, found.context, found.branches[1].path, f.Runner()).ok && f.switches == 1, "remote working copy switches");
+		}
+		{
+			Fixture f;
+			f.wcroot = remote_root + "/nested";
+			f.scope = {remote_root, remote_root, {}, true, "build-host"};
+			Check(!uam::DiscoverSvnBranches(f.scope, "^/lines", f.Runner()).ok, "a remote folder inside a working copy is not its root");
+		}
+		{
+			Fixture f;
+			f.wcroot = remote_root;
+			f.scope = {remote_root, remote_root, {remote_root + "/child"}, true, "build-host"};
+			const auto found = uam::DiscoverSvnBranches(f.scope, "^/lines", f.Runner());
+			Check(found.ok && !found.switch_refusal.empty(), "another chat on the same host makes the remote working copy shared");
+			const int reads = f.reads;
+			Check(!uam::SwitchSvnBranch(f.scope, found.context, found.branches[1].path, f.Runner()).ok && f.reads == reads && f.switches == 0, "shared remote working copy refuses before any svn command");
+		}
+		{
+			// A Windows host: svn reports its root with `\` and another letter case; a chat in a differently cased child shares it.
+			const std::string windows_root = "C:/Work/Copy";
+			Fixture f;
+			f.wcroot = "c:\\work\\copy";
+			f.scope = {windows_root, windows_root, {}, true, "windows-host"};
+			const auto found = uam::DiscoverSvnBranches(f.scope, "^/lines", f.Runner());
+			Check(found.ok && found.switch_refusal.empty() && found.context.directory == windows_root, "Windows host root matches regardless of case and keeps its spelling: " + found.error);
+			f.scope.other_workspaces = {"c:\\WORK\\copy\\child"};
+			Check(!uam::DiscoverSvnBranches(f.scope, "^/lines", f.Runner()).switch_refusal.empty(), "a Windows host's paths overlap regardless of case");
+		}
+		{
+			Fixture f;
+			f.scope = {"relative/copy", "relative/copy", {}, true, "build-host"};
+			Check(!uam::DiscoverSvnBranches(f.scope, "^/lines", f.Runner()).ok && f.reads == 0, "a relative remote path never probes");
+		}
+		{
+			ChatSession selected; selected.id = "selected"; selected.folder_id = "folder"; selected.execution_host_id = "build-host";
+			ChatFolder folder; folder.id = "folder"; folder.directory = remote_root; folder.execution_host_id = "build-host";
+			ChatSession same_host; same_host.id = "same"; same_host.execution_host_id = "build-host"; same_host.workspace_directory = remote_root;
+			ChatSession local; local.id = "local"; local.workspace_directory = remote_root + "/local-only";
+			const auto scope = uam::BuildSvnBranchScope(true, selected, {folder}, {selected, same_host, local});
+			Check(scope.editable && scope.host == "build-host" && scope.directory == uam::paths::PathFromUtf8(remote_root), "an SSH chat's working copy is editable on its own host");
+			Check(scope.other_workspaces.size() == 1 && scope.other_workspaces[0] == uam::paths::PathFromUtf8(remote_root), "only chats on the same host share it");
+		}
+		std::cout << "PASS: SSH working copies are checked on their own host's paths\n";
+	}
 	void InjectedCases()
 	{
+		RecencyAndMainLineCases();
+		RemoteScopeCases();
 		LogSanitisingCases();
 		BranchDispatchFailureCases();
 		SourceOwnershipCases();
@@ -433,6 +518,26 @@ namespace
 		Check(!ok && failure.starts_with("SVN needs your credentials. Run svn info " + url), "batch ssh refusal asks for credentials: " + failure);
 		std::cout << "PASS: svn+ssh refusal asks for credentials: " << failure << "\n";
 	}
+	/// Real svn, standard layout: the branches list puts the branch changed most recently first, includes trunk, and both
+	/// a branch and trunk can be switched to from it.
+	void SvnDefaultBranchPrefersMostRecent(const std::filesystem::path& directory, const std::string& config)
+	{
+		Check(uam::paths::Utf8PathString(directory.filename()) == "recency copy" && directory.parent_path().filename().string().starts_with("uam-svn-composer-"), "integration requires the disposable harness working copy");
+		uam::SvnBranchScope scope{directory, directory, {}, true};
+		const uam::SvnBranchRunner run = RealRunner(config, true);
+		const std::vector<SvnRepositoryLayout> layouts;
+		auto found = uam::DiscoverSvnBranches(scope, "^/branches", run, &layouts);
+		Check(found.ok && found.branches.size() == 3, "real SVN layout listing: " + found.error);
+		Check(found.branches[0].name == "older" && found.branches[1].name == "newer" && found.branches[2].name == "trunk", "most recently changed first: " + found.branches[0].name + ", " + found.branches[1].name + ", " + found.branches[2].name);
+		Check(found.branches[2].current && found.branches[2].path == "^/trunk" && !found.branches[0].current, "trunk is the working copy's current line");
+		const auto switched = uam::SwitchSvnBranch(scope, found.context, found.branches[0].path, run, &layouts);
+		Check(switched.ok && switched.context.url.ends_with("/branches/older"), "real switch to the most recent branch: " + switched.error);
+		found = uam::DiscoverSvnBranches(scope, "^/branches", run, &layouts);
+		Check(found.ok && found.branches[0].current, "the switched-to branch is now current");
+		const auto back = uam::SwitchSvnBranch(scope, found.context, "^/trunk", run, &layouts);
+		Check(back.ok && back.context.url.ends_with("/trunk"), "real switch back to trunk from the same list: " + back.error);
+		std::cout << "PASS: real SVN branches listed most recent first with trunk, switched to and back\n";
+	}
 	void RealWorkingCopy(const std::filesystem::path& directory, const std::string& config, bool sparse = false)
 	{
 		const auto name = uam::paths::Utf8PathString(directory.filename());
@@ -468,6 +573,7 @@ int main(int argc, char** argv)
 	try
 	{
 		if (argc == 4 && std::string(argv[1]) == "--integration") RealWorkingCopy(uam::paths::PathFromUtf8(argv[2]), argv[3]);
+		else if (argc == 4 && std::string(argv[1]) == "--recency-integration") SvnDefaultBranchPrefersMostRecent(uam::paths::PathFromUtf8(argv[2]), argv[3]);
 		else if (argc == 4 && std::string(argv[1]) == "--sparse-integration") RealWorkingCopy(uam::paths::PathFromUtf8(argv[2]), argv[3], true);
 		else if (argc == 4 && std::string(argv[1]) == "--locale-off-integration") LocaleOffWorkingCopy(uam::paths::PathFromUtf8(argv[2]), argv[3]);
 		else if (argc == 4 && std::string(argv[1]) == "--credentials-integration") CredentialsWorkingCopy(uam::paths::PathFromUtf8(argv[2]), argv[3]);

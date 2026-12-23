@@ -466,7 +466,7 @@ bool HandleResult(AppState& app, AcpSessionState& session, ChatSession& chat, co
 		}
 		if (phase == "version" && method == kStatus)
 		{
-			if (!IsVerifiedSdkProtocolResult(result) || Text(result, "version") != kCommandPolicyVersion)
+			if (ReportedSdkProtocol(result) != 3 || Text(result, "version") != kCommandPolicyVersion)
 			{
 				RejectCommandPolicy(app, session, chat, *policy, "This agent's command limits require Copilot CLI 1.0.112 (SDK protocol 3).");
 				return true;
@@ -643,7 +643,7 @@ bool ObserveCommandPolicyEvent(AppState& app, AcpSessionState& session, ChatSess
 		return true;
 	}
 	const auto request = data->find("permissionRequest");
-	if (type == "permission.requested" && Flag(*data, "resolvedByHook") &&
+	if ((type == "permission.requested" || type == "program.permission_requested") && Flag(*data, "resolvedByHook") &&
 	    request != data->end() && Text(*request, "kind") == "shell")
 	{
 		RejectCommandPolicy(app, session, chat, *policy, "Copilot reported that a hook answered a command permission. The session was stopped.");

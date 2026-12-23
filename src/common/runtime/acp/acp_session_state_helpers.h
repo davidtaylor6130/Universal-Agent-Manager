@@ -137,6 +137,24 @@ inline bool AcpSessionHasBlockingRuntimeWork(const AcpSessionState& session)
 	    ProviderRuntimeRegistry::ResolveById(session.provider_id).AcpBackgroundTaskCount(session) > 0;
 }
 
+/// <summary>
+/// Whether a finished managed child's retained session holds no work of its own. Unlike the idle-shutdown rule it accepts a
+/// session that belongs to an agent run and one that has already stopped: the child keeps both after its run ends. The
+/// caller checks the chat's saved claims and any process stop still in progress.
+/// </summary>
+inline bool AcpSessionHasNoLiveWork(const AcpSessionState& session)
+{
+	if (session.model_discovery_only || session.reconnect_pending || session.recovering_remote_turn || session.recovering_remote_process ||
+	    session.local_stop_pending || session.remote_stop_pending || session.remote_stop_unconfirmed || session.restart_marker_save_pending ||
+	    session.managed_cancellation_pending || AcpSessionHasActiveTurn(session) || AcpSessionHasPendingCancel(session) || session.claude_self_started_turn ||
+	    session.queue_held || session.queued_rollback_save_pending || session.pending_prompt_delivery || session.pending_agent_input ||
+	    session.pending_local_launch || session.pending_local_session_receipt || session.pending_queued_history || session.worktree_launch_pending ||
+	    session.managed_parent_continuation || session.pending_compaction || session.manual_compaction_pending || session.context_compaction_in_progress ||
+	    session.turn_checkpoint_preflight_pending || session.turn_checkpoint_commit_pending || session.goal_review_scheduled ||
+	    !session.pending_steer_requests.empty() || !session.claude_live_background_task_ids.empty() || !session.codex_live_background_thread_ids.empty()) return false;
+	// Provider requests and a provider's own agent list can outlive a stopped process, so they mean work only while one runs.
+	return !session.running || (session.session_ready && session.lifecycle_state == "ready" && session.pending_request_methods.empty() && !AcpSessionHasBlockingRuntimeWork(session));
+}
 
 /// <summary>Only ready, unblocked structured sessions may enter the idle grace period.</summary>
 inline bool AcpSessionCanIdleShutdown(const AcpSessionState& session, const ChatSession& chat)

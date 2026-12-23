@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <sstream>
 #include <thread>
 
 using namespace uam_test;
@@ -194,6 +195,119 @@ UAM_TEST(VcsProviderReadOnlyListsApplyOnlyToTheirOwnExecutable)
 	UAM_ASSERT(!IsReadOnlyCommand("hg status"));
 }
 
+namespace
+{
+	/// The provider's "open in" actions for a repository whose address read prints `address`, recording what it ran.
+	std::vector<uam::VcsOpenInAction> OpenInFor(const uam::VcsType type, const std::string& address, const bool local = true, std::vector<std::string>* ran = nullptr, const bool read_ok = true)
+	{
+		const uam::VcsCommandRunner run = [&](const std::vector<std::string>& args, int)
+		{
+			if (ran != nullptr) *ran = args;
+			ProcessExecutionResult result;
+			result.ok = read_ok;
+			result.exit_code = read_ok ? 0 : 1;
+			result.output = address + "\n";
+			return result;
+		};
+		return uam::VcsProviderFor(type).OpenIn(run, local);
+	}
+
+	std::string BrowserUrlOf(const std::vector<uam::VcsOpenInAction>& actions)
+	{
+		const auto found = std::ranges::find_if(actions, [](const uam::VcsOpenInAction& action) { return action.id == "browser"; });
+		return found == actions.end() ? std::string("<none>") : found->url;
+	}
+}
+
+UAM_TEST(OpenInActionsRejectNonHttpUrls)
+{
+	for (const uam::VcsType type : {uam::VcsType::Git, uam::VcsType::Svn})
+		UAM_ASSERT(uam::ranges::Contains(uam::VcsProviderFor(type).Declaration().capabilities, uam::vcs::VcsCapability::OpenIn));
+	UAM_ASSERT_EQ(std::string(uam::vcs::VcsCapabilityId(uam::vcs::VcsCapability::OpenIn)), std::string("openIn"));
+
+	std::vector<std::string> ran;
+	const std::vector<uam::VcsOpenInAction> svn = OpenInFor(uam::VcsType::Svn, "https://svn.example.org/repos/project/trunk", true, &ran);
+	UAM_ASSERT_EQ(ran, (std::vector<std::string>{"info", "--non-interactive", "--show-item", "url", "--", "."}));
+	UAM_ASSERT_EQ(svn.size(), std::size_t{2});
+	UAM_ASSERT_EQ(svn[0].id, std::string("browser"));
+	UAM_ASSERT_EQ(svn[0].url, std::string("https://svn.example.org/repos/project/trunk"));
+	UAM_ASSERT_EQ(svn[1].id, std::string("reveal"));
+	UAM_ASSERT_EQ(OpenInFor(uam::VcsType::Git, "http://git.example.org/team/app.git", true, &ran)[0].url, std::string("http://git.example.org/team/app"));
+	UAM_ASSERT_EQ(ran, (std::vector<std::string>{"remote", "get-url", "origin"}));
+
+	// Only http(s) reaches the browser: SVN's own protocols, local repositories and Git's daemon protocol give no web page.
+	for (const char* address : {"svn://svn.example.org/repos/project/trunk", "svn+ssh://alice@svn.example.org/repos/project/trunk", "file:///srv/svn/project/trunk", "javascript:alert(1)"})
+	{
+		const std::vector<uam::VcsOpenInAction> actions = OpenInFor(uam::VcsType::Svn, address);
+		UAM_ASSERT_EQ(BrowserUrlOf(actions), std::string("<none>"));
+		UAM_ASSERT_EQ(actions.size(), std::size_t{1});
+		UAM_ASSERT_EQ(actions[0].id, std::string("reveal"));
+	}
+	for (const char* address : {"git://github.com/owner/repo.git", "file:///srv/git/repo.git", "/srv/git/repo.git", "C:/repos/app", "../shared/repo.git", "ftp://example.org/repo", "https://exa mple.org/repo", ""})
+		UAM_ASSERT_EQ(BrowserUrlOf(OpenInFor(uam::VcsType::Git, address)), std::string("<none>"));
+	// A repository without an origin offers only the folder.
+	UAM_ASSERT_EQ(BrowserUrlOf(OpenInFor(uam::VcsType::Git, "https://github.com/owner/repo", true, nullptr, false)), std::string("<none>"));
+}
+
+UAM_TEST(OpenInStripsCredentialsFromRemote)
+{
+	UAM_ASSERT_EQ(BrowserUrlOf(OpenInFor(uam::VcsType::Git, "https://user:ghp_secret@github.com/owner/repo.git")), std::string("https://github.com/owner/repo"));
+	UAM_ASSERT_EQ(BrowserUrlOf(OpenInFor(uam::VcsType::Git, "https://oauth2:p@ss@gitlab.example.com:8443/group/repo/")), std::string("https://gitlab.example.com:8443/group/repo"));
+	UAM_ASSERT_EQ(BrowserUrlOf(OpenInFor(uam::VcsType::Svn, "https://alice:hunter2@svn.example.org/repos/project/branches/feature")), std::string("https://svn.example.org/repos/project/branches/feature"));
+	UAM_ASSERT_EQ(BrowserUrlOf(OpenInFor(uam::VcsType::Svn, "HTTP://bob@svn.example.org:8080/repos/p")), std::string("http://svn.example.org:8080/repos/p"));
+	// A password with an unencoded `/`, `?` or `#` cuts the authority short; the rest of it must never reach the browser.
+	for (const char* address : {"https://u:12/x@github.com/owner/repo", "https://u:12#x@github.com/owner/repo", "https://u:12?x@github.com/owner/repo"})
+	{
+		UAM_ASSERT_EQ(BrowserUrlOf(OpenInFor(uam::VcsType::Git, address)), std::string("<none>"));
+		UAM_ASSERT_EQ(BrowserUrlOf(OpenInFor(uam::VcsType::Svn, address)), std::string("<none>"));
+	}
+	for (const uam::VcsOpenInAction& action : OpenInFor(uam::VcsType::Git, "git@github.com:owner/repo.git"))
+		UAM_ASSERT(action.url.find('@') == std::string::npos);
+}
+
+UAM_TEST(OpenInGitSshRemoteMapsToHttps)
+{
+	UAM_ASSERT_EQ(BrowserUrlOf(OpenInFor(uam::VcsType::Git, "git@github.com:owner/repo.git")), std::string("https://github.com/owner/repo"));
+	UAM_ASSERT_EQ(BrowserUrlOf(OpenInFor(uam::VcsType::Git, "github.com:owner/repo")), std::string("https://github.com/owner/repo"));
+	UAM_ASSERT_EQ(BrowserUrlOf(OpenInFor(uam::VcsType::Git, "ssh://git@gitlab.example.com/group/sub/repo.git")), std::string("https://gitlab.example.com/group/sub/repo"));
+	UAM_ASSERT_EQ(BrowserUrlOf(OpenInFor(uam::VcsType::Git, "ssh://git@github.com:22/owner/repo.git")), std::string("https://github.com/owner/repo"));
+	// Ambiguous: another SSH port, a host alias from ssh config, an absolute or home path, or a single path segment.
+	for (const char* address : {"ssh://git@git.example.com:2222/owner/repo.git", "gh:owner/repo", "git@github.com:/srv/repo.git", "git@github.com:~alice/repo.git",
+	         "ssh://git@github.com/~alice/repo", "git@github.com:repo.git", "ssh://git@github.com/repo", "git@github.com:owner/../repo", "git@github.com:owner/repo?x=1"})
+		UAM_ASSERT_EQ(BrowserUrlOf(OpenInFor(uam::VcsType::Git, address)), std::string("<none>"));
+	// SVN addresses are never rewritten: an scp-style string is not an SVN URL.
+	UAM_ASSERT_EQ(BrowserUrlOf(OpenInFor(uam::VcsType::Svn, "git@github.com:owner/repo.git")), std::string("<none>"));
+}
+
+UAM_TEST(OpenInRevealRefusedForSshChat)
+{
+	for (const uam::VcsType type : {uam::VcsType::Git, uam::VcsType::Svn})
+	{
+		const std::vector<uam::VcsOpenInAction> local = OpenInFor(type, "https://example.org/owner/repo", true);
+		const std::vector<uam::VcsOpenInAction> remote = OpenInFor(type, "https://example.org/owner/repo", false);
+		UAM_ASSERT_EQ(remote.size(), std::size_t{2});
+		UAM_ASSERT_EQ(remote.back().id, std::string("reveal"));
+		UAM_ASSERT(local.back().disabled_reason.empty());
+		UAM_ASSERT(!remote.back().disabled_reason.empty());
+		// The web page stays available for an SSH chat: it is the repository's, not the host's.
+		UAM_ASSERT(remote.front().disabled_reason.empty());
+	}
+
+	// Through the service: an SSH chat whose host cannot be reached still offers the folder action, unavailable with its reason.
+	uam::AppState app;
+	ChatSession chat;
+	chat.execution_host_id = "missing-remote-host";
+	chat.workspace_directory = "/home/alice/project";
+	app.settings.git_enabled = true;
+	const uam::VcsOpenInReply reply = uam::VcsCommitService().OpenIn(app, chat, uam::VcsType::Git);
+	UAM_ASSERT(reply.error.empty());
+	UAM_ASSERT_EQ(reply.actions.size(), std::size_t{1});
+	UAM_ASSERT_EQ(reply.actions[0].id, std::string("reveal"));
+	UAM_ASSERT(!reply.actions[0].disabled_reason.empty());
+	app.settings.git_enabled = false;
+	UAM_ASSERT(uam::VcsCommitService().OpenIn(app, chat, uam::VcsType::Git).error.find("disabled") != std::string::npos);
+}
+
 UAM_TEST(VcsBranchPickerRoutesThroughEachSystemsProvider)
 {
 	const uam::VcsProvider& git = uam::VcsProviderFor(uam::VcsType::Git);
@@ -345,6 +459,100 @@ UAM_TEST(RemoteSvnStatusDiffAndCommitGoThroughTheSvnProvider)
 	UAM_ASSERT(uam::RunSvn(checkout, {"log", "--non-interactive", "-l", "1", url}).output.find("remote svn publish") != std::string::npos);
 }
 
+UAM_TEST(RemoteSvnMergePreviewsMergesAndCommitsThroughTheRunner)
+{
+	if (!RealSvnAvailable()) return;
+	RemoteVcsHost host;
+	const fs::path repository = host.temp.root / "repository";
+	const fs::path trunk = host.temp.root / "trunk";
+	const fs::path branch = host.temp.root / "branch";
+	UAM_ASSERT(RunTestCommand("svnadmin create " + ShellQuoteForTest(repository.string())));
+	const std::string url = SvnFileUrlForTest(repository);
+	UAM_ASSERT(uam::RunSvn(host.temp.root, {"mkdir", "--non-interactive", "-m", "layout", url + "/trunk", url + "/branches"}).exit_code == 0);
+	UAM_ASSERT(uam::RunSvn(host.temp.root, {"checkout", "--non-interactive", url + "/trunk", trunk.string()}).exit_code == 0);
+	UAM_ASSERT(uam::io::WriteTextFile(trunk / "a.txt", "base\n"));
+	UAM_ASSERT(uam::RunSvn(trunk, {"add", "--non-interactive", "--", "a.txt"}).exit_code == 0);
+	UAM_ASSERT(uam::RunSvn(trunk, {"commit", "--non-interactive", "-m", "base"}).exit_code == 0);
+	UAM_ASSERT(uam::RunSvn(host.temp.root, {"copy", "--non-interactive", "-m", "branch", url + "/trunk", url + "/branches/feature"}).exit_code == 0);
+	UAM_ASSERT(uam::io::WriteTextFile(trunk / "a.txt", "trunk\n"));
+	UAM_ASSERT(uam::RunSvn(trunk, {"commit", "--non-interactive", "-m", "trunk change"}).exit_code == 0);
+	UAM_ASSERT(uam::RunSvn(host.temp.root, {"checkout", "--non-interactive", url + "/branches/feature", branch.string()}).exit_code == 0);
+	host.app.settings.svn_enabled = true;
+	host.chat.workspace_directory = branch.string();
+
+	// Every step, including the svnversion check, runs on the host through the runner.
+	const uam::VcsCommitService vcs;
+	uam::VcsMergeRequest request;
+	request.kind = uam::VcsMergeRequest::Kind::Preview;
+	request.branch = "/trunk";
+	const uam::VcsMergeResult preview = vcs.RunMerge(host.app, host.chat, uam::VcsType::Svn, request);
+	if (!preview.ok) throw TestFailure(preview.error);
+	request.kind = uam::VcsMergeRequest::Kind::Merge;
+	request.revision = preview.revision;
+	const uam::VcsMergeResult merged = vcs.RunMerge(host.app, host.chat, uam::VcsType::Svn, request);
+	if (!merged.ok) throw TestFailure(merged.error);
+	UAM_ASSERT(vcs.Status(host.app, host.chat, uam::VcsType::Svn).merge_in_progress);
+	request.kind = uam::VcsMergeRequest::Kind::Commit;
+	request.message = "remote merge";
+	const uam::VcsMergeResult committed = vcs.RunMerge(host.app, host.chat, uam::VcsType::Svn, request);
+	if (!committed.ok) throw TestFailure(committed.error);
+	UAM_ASSERT(uam::RunSvn(branch, {"log", "--non-interactive", "-l", "1", url + "/branches/feature"}).output.find("remote merge") != std::string::npos);
+}
+
+UAM_TEST(SvnBranchListOverSshUsesRemoteRunner)
+{
+	if (!RealSvnAvailable()) return;
+	// The repository and working copy exist before the runner starts, so only branch selection runs through the wrapper below.
+	TempDir fixture("uam-vcs-svn-ssh-branches");
+	const fs::path root = fs::canonical(fixture.root);
+	const fs::path repository = root / "repository";
+	const fs::path checkout = root / "checkout";
+	UAM_ASSERT(RunTestCommand("svnadmin create " + ShellQuoteForTest(repository.string())));
+	const std::string url = "file://" + uam::paths::Utf8PathString(repository);
+	UAM_ASSERT(uam::RunSvn(root, {"mkdir", "--non-interactive", "-m", "layout", url + "/trunk", url + "/branches"}).exit_code == 0);
+	UAM_ASSERT(uam::RunSvn(root, {"copy", "--non-interactive", "-m", "branch", url + "/trunk", url + "/branches/feature"}).exit_code == 0);
+	UAM_ASSERT(uam::RunSvn(root, {"checkout", "--non-interactive", url + "/trunk", checkout.string()}).exit_code == 0);
+	// The runner runs each command in the remote workspace; this computer's branch runner runs in the temporary folder.
+	TempDir tools("uam-vcs-svn-ssh-tools");
+	const fs::path record = tools.root / "svn-directories";
+	UAM_ASSERT(uam::io::WriteTextFile(tools.root / "svn", "#!/bin/sh\npwd -P >> '" + record.string() + "'\nexec \"" + ResolvedTool("svn") + "\" \"$@\"\n"));
+	fs::permissions(tools.root / "svn", fs::perms::owner_all);
+	RemoteVcsHost host(tools.root);
+	host.app.settings.svn_enabled = true;
+	ChatFolder folder;
+	folder.id = "ssh-svn-folder";
+	folder.directory = uam::paths::Utf8PathString(checkout);
+	folder.execution_host_id = host.chat.execution_host_id;
+	host.app.folders.push_back(folder);
+	host.chat.folder_id = folder.id;
+	host.chat.workspace_directory = folder.directory;
+	const uam::VcsProvider& svn = uam::VcsProviderForId("svn");
+
+	const uam::VcsBranchListing listing = svn.ListBranches(host.app, host.chat, "^/branches");
+	if (!listing.ok) throw TestFailure(listing.error);
+	UAM_ASSERT(listing.switch_refusal.empty());
+	UAM_ASSERT_EQ(listing.branches.size(), std::size_t{2});
+	UAM_ASSERT_EQ(listing.branches[0].name, std::string("feature"));
+	UAM_ASSERT_EQ(listing.branches[1].path, std::string("^/trunk"));
+	UAM_ASSERT(listing.branches[1].current);
+	const std::string directories = ReadFile(record);
+	UAM_ASSERT(!directories.empty());
+	std::istringstream lines(directories);
+	for (std::string line; std::getline(lines, line);) UAM_ASSERT_EQ(line, checkout.string());
+
+	const uam::VcsBranchSelection selection{listing.branches[0].path, false, listing.context};
+	const uam::VcsBranchOutcome checked = svn.CheckBranchSelection(host.app, host.chat, selection);
+	if (!checked.ok) throw TestFailure(checked.error);
+	const uam::VcsBranchOutcome switched = svn.SwitchBranch(host.app, host.chat, selection);
+	if (!switched.ok) throw TestFailure(switched.error);
+	UAM_ASSERT(switched.context.url.ends_with("/branches/feature"));
+	UAM_ASSERT(uam::RunSvn(root, {"info", "--non-interactive", "--show-item", "url", "--", checkout.string()}).output.find("/branches/feature") != std::string::npos);
+	// The sidebar's context read names where the working copy now is, with its revision, from the same svn info.
+	const uam::VcsCommitStatus context = uam::VcsCommitService().Status(host.app, host.chat, uam::VcsType::Svn, false, {}, true);
+	UAM_ASSERT_EQ(context.svn_location, std::string("^/branches/feature"));
+	UAM_ASSERT_EQ(context.branch_or_revision, std::string("2"));
+}
+
 UAM_TEST(RemoteGitStatusDiffAndCommitGoThroughTheGitProvider)
 {
 	if (!GitAvailableForTests()) return;
@@ -380,6 +588,64 @@ UAM_TEST(RemoteGitStatusDiffAndCommitGoThroughTheGitProvider)
 	UAM_ASSERT(RunGitForTest(repository, "log -1 --format=%s | grep -qx 'remote git publish'"));
 	UAM_ASSERT(ChangedPathStatus(committed.status, "new.txt", "??"));
 	UAM_ASSERT(!ChangedPathStatus(committed.status, "tracked.txt", " M"));
+}
+
+UAM_TEST(RemoteGitMergeRunsThroughTheRunnerAndReportsAMergeInProgress)
+{
+	if (!GitAvailableForTests()) return;
+	RemoteVcsHost host;
+	const fs::path repository = host.temp.root / "repository";
+	fs::create_directories(repository);
+	UAM_ASSERT(RunTestCommand("git init " + ShellQuoteForTest(repository.string())));
+	UAM_ASSERT(RunGitForTest(repository, "symbolic-ref HEAD refs/heads/main"));
+	UAM_ASSERT(RunGitForTest(repository, "config user.email uam@example.test"));
+	UAM_ASSERT(RunGitForTest(repository, "config user.name UAM"));
+	UAM_ASSERT(uam::io::WriteTextFile(repository / "shared.txt", "base\n"));
+	UAM_ASSERT(RunGitForTest(repository, "add shared.txt"));
+	UAM_ASSERT(RunGitForTest(repository, "commit -m base"));
+	UAM_ASSERT(RunGitForTest(repository, "checkout -b feature"));
+	UAM_ASSERT(uam::io::WriteTextFile(repository / "shared.txt", "feature\n"));
+	UAM_ASSERT(RunGitForTest(repository, "commit -am feature"));
+	UAM_ASSERT(RunGitForTest(repository, "checkout main"));
+	UAM_ASSERT(uam::io::WriteTextFile(repository / ".gitignore", ".env\n"));
+	UAM_ASSERT(uam::io::WriteTextFile(repository / "shared.txt", "main\n"));
+	UAM_ASSERT(RunGitForTest(repository, "add .gitignore shared.txt"));
+	UAM_ASSERT(RunGitForTest(repository, "commit -m main"));
+	UAM_ASSERT(RunGitForTest(repository, "checkout -b tracked-env"));
+	UAM_ASSERT(uam::io::WriteTextFile(repository / ".env", "from the branch\n"));
+	UAM_ASSERT(RunGitForTest(repository, "add -f .env"));
+	UAM_ASSERT(RunGitForTest(repository, "commit -m environment"));
+	UAM_ASSERT(RunGitForTest(repository, "checkout main"));
+	host.app.settings.git_enabled = true;
+	host.chat.workspace_directory = repository.string();
+
+	const uam::VcsCommitService vcs;
+	// The branch list and the check for local files in the way read the remote repository too.
+	uam::VcsMergeRequest request;
+	request.kind = uam::VcsMergeRequest::Kind::Sources;
+	const uam::VcsMergeResult listed = vcs.RunMerge(host.app, host.chat, uam::VcsType::Git, request);
+	if (!listed.ok) throw TestFailure(listed.error);
+	UAM_ASSERT_EQ(listed.target, std::string("main"));
+	std::set<std::string> branches;
+	for (const uam::VcsMergeSource& source : listed.sources) branches.insert(source.path);
+	UAM_ASSERT_EQ(branches, (std::set<std::string>{"feature", "tracked-env"}));
+	UAM_ASSERT(uam::io::WriteTextFile(repository / ".env", "my only copy\n"));
+	const uam::VcsMergeResult refused = vcs.Merge(host.app, host.chat, uam::VcsType::Git, "tracked-env");
+	UAM_ASSERT(!refused.ok && refused.error.find(".env") != std::string::npos);
+	UAM_ASSERT_EQ(uam::io::ReadTextFile(repository / ".env"), std::string("my only copy\n"));
+
+	const uam::VcsMergeResult merged = vcs.Merge(host.app, host.chat, uam::VcsType::Git, "feature");
+	if (!merged.ok) throw TestFailure(merged.error);
+	UAM_ASSERT(merged.conflicts);
+	UAM_ASSERT(merged.conflicted_files == std::vector<std::string>{"shared.txt"});
+	const uam::VcsCommitStatus status = vcs.Status(host.app, host.chat, uam::VcsType::Git);
+	if (!status.error.empty()) throw TestFailure(status.error);
+	UAM_ASSERT(status.merge_in_progress);
+	UAM_ASSERT(ChangedPathStatus(status, "shared.txt", "UU"));
+
+	const uam::VcsMergeResult aborted = vcs.AbortMerge(host.app, host.chat, uam::VcsType::Git);
+	if (!aborted.ok) throw TestFailure(aborted.error);
+	UAM_ASSERT(!vcs.Status(host.app, host.chat, uam::VcsType::Git).merge_in_progress);
 }
 
 UAM_TEST(RemoteGitStatusUsesTheWorkspaceWhenTheRootIsReportedEmpty)
@@ -519,3 +785,117 @@ UAM_TEST(RemoteVcsStatusStillReportsAPlainFolderAsHavingNoRepository)
 	UAM_ASSERT_EQ(status.warning, std::string("No Git or SVN repository detected for this remote workspace."));
 }
 #endif
+
+UAM_TEST(ProviderIsolationRoutesGitAndSvn)
+{
+	const ScopedCleanSvnStatus clean_svn;
+	if (!GitAvailableForTests()) return;
+	const uam::VcsProvider& git = uam::VcsProviderFor(uam::VcsType::Git);
+	const uam::VcsProvider& svn = uam::VcsProviderFor(uam::VcsType::Svn);
+	UAM_ASSERT(uam::DeclaresCapability(git, uam::vcs::VcsCapability::WorkspaceIsolation));
+	UAM_ASSERT(uam::DeclaresCapability(svn, uam::vcs::VcsCapability::WorkspaceIsolation));
+	TempDir temp("uam-vcs-isolation");
+	// A Git repository isolates in a linked worktree through Git; an SVN working copy in a managed snapshot through SVN;
+	// a plain folder's snapshot is a managed Git repository, so Git isolates it.
+	for (const std::string_view kind : {"git", "svn", "plain"})
+	{
+		const fs::path source = temp.root / std::string(kind);
+		fs::create_directories(kind == "svn" ? source / ".svn" : source);
+		UAM_ASSERT(uam::io::WriteTextFile(source / "keep.txt", "original"));
+		if (kind == "git")
+		{
+			UAM_ASSERT(RunGitForTest(source, "init --template="));
+			UAM_ASSERT(RunGitForTest(source, "config user.email uam@example.test"));
+			UAM_ASSERT(RunGitForTest(source, "config user.name UAM"));
+			UAM_ASSERT(RunGitForTest(source, "add keep.txt"));
+			UAM_ASSERT(RunGitForTest(source, "commit -m baseline"));
+		}
+		uam::AppState app;
+		app.data_root = temp.root / ("data-" + std::string(kind));
+		app.settings.git_auto_worktree = false;
+		ChatSession chat = ChatDomainService().CreateNewChat("", "codex-cli", false);
+		chat.workspace_directory = source.string();
+		const uam::VcsProvider* const expected = kind == "svn" ? &svn : &git;
+		// A chat with no isolated or pending copy gets the default system without looking at the disk.
+		UAM_ASSERT_EQ(&uam::IsolationProviderFor(app, chat), &git);
+		// A pending copy is routed by the workspace it will be made from.
+		ChatSession pending = chat;
+		pending.workspace_isolation_kind = uam::paths::kPendingGitWorktreeIsolationKind;
+		const uam::VcsProvider& isolating = uam::IsolationProviderFor(app, pending);
+		UAM_ASSERT_EQ(&isolating, expected);
+		const uam::GitWorktreeOperationResult created = isolating.CreateIsolation(app, chat);
+		if (!created.ok) throw TestFailure(created.message);
+		UAM_ASSERT_EQ(created.status.managed_repository, kind != "git");
+		UAM_ASSERT_EQ(ReadFile(fs::path(chat.workspace_worktree_directory) / "keep.txt"), std::string("original"));
+		// The isolated chat keeps routing to the system it was isolated from.
+		UAM_ASSERT_EQ(&uam::IsolationProviderFor(app, chat), expected);
+		const uam::GitWorktreeStatus status = isolating.IsolationStatus(app, chat);
+		UAM_ASSERT(status.isolated);
+		UAM_ASSERT_EQ(status.worktree_directory, chat.workspace_worktree_directory);
+	}
+
+	// Callers reach isolation through the provider, not GitWorktreeService by name.
+	const fs::path src = fs::path(__FILE__).parent_path().parent_path() / "src";
+	for (const char* file : {"cef/vcs_handlers.cpp", "app/chat_domain_service.cpp", "app/chat_lifecycle_service.cpp",
+	         "app/worktree_launch_preparation_service.cpp", "common/runtime/terminal/terminal_launch.h"})
+	{
+		const std::string text = ReadFile(src / file);
+		for (const char* direct : {"GitWorktreeService::CreateForChat", "GitWorktreeService::DiscardChatChanges", "GitWorktreeService::PortChatChanges",
+		         "GitWorktreeService().Status(", "GitWorktreeService().PortCommittedChanges(", "GitWorktreeService().PrepareForChat(",
+		         "GitWorktreeService().PrepareForFirstLaunch(", "GitWorktreeService().CreateBranchForChat(", "GitWorktreeService().RemoveUnusedBranchWorktree(",
+		         "const uam::GitWorktreeService service;"})
+			if (text.find(direct) != std::string::npos) throw TestFailure(std::string(file) + " calls " + direct);
+	}
+}
+
+// Needs only the svn client tools, not SSH; RealSvnAvailable skips it where they are missing.
+UAM_TEST(ReferenceContextCapturesSvnBranch)
+{
+	if (!RealSvnAvailable()) return;
+	TempDir temp("uam-vcs-svn-reference");
+	const fs::path root = fs::canonical(temp.root);
+	const fs::path repository = root / "repository";
+	const fs::path checkout = root / "checkout";
+	UAM_ASSERT(RunTestCommand("svnadmin create " + ShellQuoteForTest(repository.string())));
+	const std::string url = SvnFileUrlForTest(repository);
+	UAM_ASSERT(uam::RunSvn(root, {"mkdir", "--non-interactive", "-m", "layout", url + "/trunk"}).exit_code == 0);
+	UAM_ASSERT(uam::RunSvn(root, {"checkout", "--non-interactive", url + "/trunk", checkout.string()}).exit_code == 0);
+	uam::AppState snapshot;
+	snapshot.settings.svn_enabled = true;
+	ChatSession chat;
+	chat.id = "chat-1";
+	chat.workspace_directory = uam::paths::Utf8PathString(checkout);
+
+	// An SVN working copy is referenced by its revision, read through the SVN provider rather than refused as "not Git".
+	const uam::VcsChatReference branch = uam::CaptureVcsChatReference(snapshot, chat, "branch");
+	if (!branch.ok) throw TestFailure(branch.error);
+	UAM_ASSERT_EQ(branch.type, uam::VcsType::Svn);
+	UAM_ASSERT_EQ(branch.branch_name, std::string("1"));
+	UAM_ASSERT(fs::equivalent(uam::paths::PathFromUtf8(branch.workspace_directory), checkout));
+	UAM_ASSERT(branch.worktree_directory.empty());
+	// SVN declares no worktree a reference can name, so that kind is refused with its reason.
+	const uam::VcsChatReference worktree = uam::CaptureVcsChatReference(snapshot, chat, "worktree");
+	UAM_ASSERT(!worktree.ok);
+	UAM_ASSERT(!worktree.conflict);
+	UAM_ASSERT_EQ(worktree.error, std::string(uam::VcsProviderFor(uam::VcsType::Svn).WorktreeReferenceRefusal()));
+
+	// Git keeps its named-branch and worktree references.
+	if (!GitAvailableForTests()) return;
+	const fs::path git_root = root / "git";
+	fs::create_directories(git_root);
+	UAM_ASSERT(uam::io::WriteTextFile(git_root / "keep.txt", "original"));
+	UAM_ASSERT(RunGitForTest(git_root, "init --template="));
+	UAM_ASSERT(RunGitForTest(git_root, "checkout -b reference-line"));
+	UAM_ASSERT(RunGitForTest(git_root, "config user.email uam@example.test"));
+	UAM_ASSERT(RunGitForTest(git_root, "config user.name UAM"));
+	UAM_ASSERT(RunGitForTest(git_root, "add keep.txt"));
+	UAM_ASSERT(RunGitForTest(git_root, "commit -m baseline"));
+	chat.workspace_directory = uam::paths::Utf8PathString(git_root);
+	const uam::VcsChatReference git_branch = uam::CaptureVcsChatReference(snapshot, chat, "branch");
+	if (!git_branch.ok) throw TestFailure(git_branch.error);
+	UAM_ASSERT_EQ(git_branch.type, uam::VcsType::Git);
+	UAM_ASSERT_EQ(git_branch.branch_name, std::string("reference-line"));
+	const uam::VcsChatReference git_worktree = uam::CaptureVcsChatReference(snapshot, chat, "worktree");
+	if (!git_worktree.ok) throw TestFailure(git_worktree.error);
+	UAM_ASSERT_EQ(git_worktree.worktree_directory, git_worktree.workspace_directory);
+}

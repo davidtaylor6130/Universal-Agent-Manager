@@ -1534,7 +1534,7 @@ UAM_TEST(InstallerForceStopsSelectedImportsButRefusesGitAndSavingInputFirst)
 	// A running Git operation is refused, not stopped.
 	const std::shared_ptr<void> git = app.remote_vcs_operation_leases_by_host_id[host].Hold();
 	UAM_ASSERT(git != nullptr);
-	UAM_ASSERT(uam::remote_install::ForceRefusal(app, host).starts_with("A Git operation is running"));
+	UAM_ASSERT(uam::remote_install::ForceRefusal(app, host).starts_with("A Git or SVN operation is running"));
 }
 
 UAM_TEST(InstallerForceRestartMergesIntoANewerStopAndUpdate)

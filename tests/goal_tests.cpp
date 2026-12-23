@@ -1,6 +1,7 @@
 #include "test_harness.h"
 #include "cef/state_serializer.h"
 #include "app/agent_run_ledger.h"
+#include "app/uam_control_service.h"
 #include "common/runtime/acp/acp_goal_loop.h"
 #include "common/runtime/acp/acp_session_internal.h"
 #include "common/provider/provider_runtime.h"
@@ -942,9 +943,9 @@ UAM_TEST(GoalReviewPromptCarriesCappedWorkspaceChangesAndAcceptedGitReads)
 	UAM_ASSERT(uam::GoalService::SummarizeWorkspaceChanges({}).empty());
 	Goal goal;
 	goal.objective = "Add the parser.";
-	const std::string review = uam::GoalService::BuildReviewPrompt(goal, goal.objective, "Done.", 0, false, summary);
+	const std::string review = uam::GoalService::BuildReviewPrompt(goal, goal.objective, "Done.", 0, false, summary, uam::VcsType::Git);
 	UAM_ASSERT(review.find("<workspaceChanges>\nM src/file_0.cpp") != std::string::npos);
-	UAM_ASSERT(uam::GoalService::BuildReviewPrompt(goal, goal.objective, "Done.").find("<workspaceChanges>") == std::string::npos);
+	UAM_ASSERT(uam::GoalService::BuildReviewPrompt(goal, goal.objective, "Done.", 0, false, {}, uam::VcsType::Git).find("<workspaceChanges>") == std::string::npos);
 	// The commands the prompt names pass the reviewer's read-only ceiling; compound forms do not.
 	// Every command the prompt names passes the reviewer's read-only ceiling exactly as written; compound or
 	// unsafe forms do not.
@@ -989,7 +990,6 @@ UAM_TEST(GoalReviewPromptNamesReadsForTheWorkspaceVcs)
 	// Git keeps its reads; an undetected system (an SSH workspace) is given both.
 	const std::string git_review = uam::GoalService::BuildReviewPrompt(goal, goal.objective, "Done.", 0, false, {}, uam::VcsType::Git);
 	UAM_ASSERT(names(git_review, git) && git_review.find("`svn ") == std::string::npos);
-	UAM_ASSERT_EQ(git_review, uam::GoalService::BuildReviewPrompt(goal, goal.objective, "Done."));
 	const std::string unknown_review = uam::GoalService::BuildReviewPrompt(goal, goal.objective, "Done.", 0, false, {}, std::nullopt);
 	UAM_ASSERT(names(unknown_review, git) && names(unknown_review, svn));
 	UAM_ASSERT(unknown_review.find("in an SVN working copy") != std::string::npos);
@@ -1094,7 +1094,7 @@ UAM_TEST(GoalServiceSmallModelPromptPlansThenExecutesOneDurableStep)
 	UAM_ASSERT(worker_prompt.find("Parser test reproduces the failure") != std::string::npos);
 
 	goal.loop_count = 0;
-	const std::string review_prompt = uam::GoalService::BuildReviewPrompt(goal, goal.objective, "1. Inspect parser\n2. Add guard", 0, true);
+	const std::string review_prompt = uam::GoalService::BuildReviewPrompt(goal, goal.objective, "1. Inspect parser\n2. Add guard", 0, true, {}, uam::VcsType::Git);
 	UAM_ASSERT(review_prompt.find("mandatory planning turn") != std::string::npos);
 	UAM_ASSERT(review_prompt.find("ONLY output must be a single JSON object") != std::string::npos);
 	UAM_ASSERT(review_prompt.find("never add, remove, rename, split, merge, duplicate, or reorder steps") != std::string::npos);
@@ -1662,6 +1662,7 @@ UAM_TEST(RemoteRestartRestoresRootGoalReviewIdentity)
 	UAM_ASSERT(session != nullptr);
 	UAM_ASSERT_EQ(session->goal_turn_kind, std::string("review"));
 	UAM_ASSERT(session->goal_review_turn);
+	UAM_ASSERT(session->goal_internal_session);
 	UAM_ASSERT(session->goal_review_scheduled);
 	UAM_ASSERT_EQ(session->goal_review_goal_id, std::string("goal-review"));
 	UAM_ASSERT_EQ(session->goal_review_repair_attempts, 1);
@@ -2261,6 +2262,58 @@ UAM_TEST(AcpLegacyGoalIterationSwapsReviewerAndWorkerModelsFromOwner)
 	(void)uam::StopAcpSession(app, stored_iteration.id);
 }
 
+UAM_TEST(GoalReviewPromptUsesSvnReadsInSvnWorkspace)
+{
+	// The reviewer of a goal in an SVN working copy is given SVN's reads, detected from the workspace rather than assumed.
+	TempDir temp("uam-goal-review-svn");
+	ScopedEnvVar scoped_path("PATH", InstallSilentGoalProviderShims(temp));
+	const ScopedCleanSvnStatus clean_svn;
+	const fs::path working_copy = temp.root / "working-copy";
+	fs::create_directories(working_copy / ".svn");
+	uam::AppState app;
+	app.data_root = temp.root;
+	// Launching the reviewer must not isolate the working copy first; only the review prompt is under test.
+	app.settings.git_auto_worktree = false;
+	app.settings.git_snapshot_svn = false;
+
+	ChatSession owner;
+	owner.id = "goal-owner";
+	owner.provider_id = "gemini-cli";
+	owner.workspace_directory = working_copy.string();
+	Goal goal;
+	goal.id = "goal-svn-review";
+	goal.objective = "Fix the SVN parser.";
+	goal.status = GoalStatus::Active;
+	owner.active_goal_id = goal.id;
+	owner.goals.push_back(goal);
+	app.chats.push_back(std::move(owner));
+
+	ChatSession iteration;
+	iteration.id = "svn-iteration";
+	iteration.provider_id = "gemini-cli";
+	iteration.workspace_directory = working_copy.string();
+	iteration.goal_owner_chat_id = "goal-owner";
+	iteration.goal_iteration_goal_id = goal.id;
+	iteration.goal_iteration_turn_kind = "worker_continuation";
+	iteration.messages.push_back({MessageRole::User, "Fix the parser."});
+	iteration.messages.push_back({MessageRole::Assistant, "Fixed the parser."});
+	app.chats.push_back(std::move(iteration));
+
+	auto session = std::make_unique<uam::AcpSessionState>();
+	session->chat_id = "svn-iteration";
+	session->provider_id = "gemini-cli";
+	session->turn_user_message_index = 0;
+	session->turn_assistant_message_index = 1;
+	uam::AcpSessionState* raw_session = session.get();
+	app.acp_sessions.push_back(std::move(session));
+
+	uam::acp_detail::ScheduleGoalReviewAfterSuccessfulTurn(app, *raw_session, app.chats.back(), nullptr);
+	UAM_ASSERT_EQ(raw_session->goal_turn_kind, std::string("review"));
+	UAM_ASSERT(raw_session->queued_prompt.find("Accepted SVN reads: `svn status`") != std::string::npos);
+	UAM_ASSERT(raw_session->queued_prompt.find("`git ") == std::string::npos);
+	(void)uam::StopAcpSession(app, "svn-iteration");
+}
+
 UAM_TEST(ChatRepositoryPersistsPausedGoalProgressState)
 {
 	TempDir temp("uam-goal-progress-state");
@@ -2473,7 +2526,7 @@ UAM_TEST(GoalServiceReviewPromptKeepsTextTailsAndListsBlockerKinds)
 	goal.objective = "Ship the fix.";
 	const std::string assistant = std::string(20000, 'a') + "WORKER-END";
 	const std::string user = std::string(10000, 'u') + "USER-END";
-	const std::string prompt = uam::GoalService::BuildReviewPrompt(goal, user, assistant);
+	const std::string prompt = uam::GoalService::BuildReviewPrompt(goal, user, assistant, 0, false, {}, uam::VcsType::Git);
 	UAM_ASSERT(prompt.find("WORKER-END") != std::string::npos);
 	UAM_ASSERT(prompt.find("USER-END") != std::string::npos);
 	UAM_ASSERT(prompt.find("[... 12010 earlier characters omitted ...]") != std::string::npos);
@@ -2484,12 +2537,12 @@ UAM_TEST(GoalServiceReviewPromptKeepsTextTailsAndListsBlockerKinds)
 	// A cut never starts inside a UTF-8 character.
 	std::string wide;
 	for (int i = 0; i < 5000; ++i) wide += "\xC3\xA9"; // e-acute, two bytes
-	const std::string wide_prompt = uam::GoalService::BuildReviewPrompt(goal, goal.objective, wide);
+	const std::string wide_prompt = uam::GoalService::BuildReviewPrompt(goal, goal.objective, wide, 0, false, {}, uam::VcsType::Git);
 	const std::size_t marker = wide_prompt.find("omitted ...]\n");
 	UAM_ASSERT(marker != std::string::npos);
 	UAM_ASSERT_EQ(static_cast<unsigned char>(wide_prompt[marker + 13]), 0xC3u);
 	// Short text is unchanged.
-	UAM_ASSERT(uam::GoalService::BuildReviewPrompt(goal, goal.objective, "Done.").find("omitted") == std::string::npos);
+	UAM_ASSERT(uam::GoalService::BuildReviewPrompt(goal, goal.objective, "Done.", 0, false, {}, uam::VcsType::Git).find("omitted") == std::string::npos);
 }
 
 namespace
@@ -3045,6 +3098,37 @@ UAM_TEST(AcpGoalReviewSessionReplacementCannotChargeAnEarlierReceipt)
 	}
 }
 
+namespace
+{
+	/// <summary>The "host=..., argv=..., nativeSessionId=..." detail of the newest provider launch.</summary>
+	std::string LastGoalProviderLaunch(const uam::AcpSessionState& session)
+	{
+		std::string detail;
+		for (const auto& entry : session.diagnostics)
+			if (entry.event == "process_launch" && entry.reason == "starting") detail = entry.detail;
+		return detail;
+	}
+}
+
+UAM_TEST(AcpGoalReviewWithoutAConversationBlocksInsteadOfWaitingForARepair)
+{
+	TempDir temp("uam-review-no-conversation-repair");
+	GoalReviewBudgetFixture fixture(temp.root);
+	auto& session = fixture.Session();
+	session.running = true;
+	session.processing = false;
+	session.prompt_request_id = 0;
+	session.pending_request_methods.clear();
+	session.session_id.clear();
+	session.goal_internal_session = true;
+	fixture.ReviewChat().messages.push_back(Message{MessageRole::Assistant, "Not a decision."});
+	session.turn_assistant_message_index = static_cast<int>(fixture.ReviewChat().messages.size()) - 1;
+	UAM_ASSERT(uam::acp_detail::HandleGoalReviewCompletion(fixture.app, session, fixture.ReviewChat(), nullptr));
+	UAM_ASSERT(session.queued_prompt.empty());
+	UAM_ASSERT(!session.goal_review_scheduled);
+	UAM_ASSERT(fixture.ReviewedGoal().status == GoalStatus::Blocked);
+}
+
 UAM_TEST(AcpGoalReviewUndeliveredStartupRetryStartsANewUsageReceipt)
 {
 	TempDir temp("uam-review-startup-retry-usage");
@@ -3062,6 +3146,7 @@ UAM_TEST(AcpGoalReviewUndeliveredStartupRetryStartsANewUsageReceipt)
 	session.pending_request_methods.clear();
 	session.queued_prompt = "Read-only review of the completed work.";
 	session.goal_internal_session = true;
+	fixture.ReviewChat().native_session_id = "budget-conversation";
 	session.turn_started_time_s = session.last_runtime_activity_time_s = uam::GetAppTimeSeconds();
 	std::string error;
 #if defined(_WIN32)
@@ -3078,6 +3163,11 @@ UAM_TEST(AcpGoalReviewUndeliveredStartupRetryStartsANewUsageReceipt)
 	UAM_ASSERT_EQ(session.crash_restart_attempts, 1);
 	UAM_ASSERT_EQ(session.turn_serial, 2);
 	UAM_ASSERT(session.goal_review_turn);
+	UAM_ASSERT(session.goal_internal_session);
+	UAM_ASSERT(session.session_id.empty());
+	UAM_ASSERT_EQ(fixture.ReviewChat().native_session_id, std::string("budget-conversation"));
+	const std::string relaunch = LastGoalProviderLaunch(session);
+	UAM_ASSERT(relaunch.find("--approval-mode plan") != std::string::npos);
 	session.session_id = "restarted-review-native";
 	session.session_ready = true;
 	session.queued_prompt.clear();
@@ -3088,6 +3178,163 @@ UAM_TEST(AcpGoalReviewUndeliveredStartupRetryStartsANewUsageReceipt)
 	UAM_ASSERT_EQ(fixture.ReviewedGoal().tokens_used, std::int64_t{90});
 	UAM_ASSERT_EQ(fixture.ReviewedGoal().loop_count, 1);
 }
+
+#if UAM_ENABLE_RUNTIME_CLAUDE_CLI
+namespace
+{
+	/// <summary>A running Claude chat with a saved conversation and one prompt its fresh process has not received.</summary>
+	struct UndeliveredClaudeTurnFixture : GoalReviewBudgetFixture
+	{
+		static constexpr const char* kConversation = "6a6f0f3b-1a0b-4a9c-8a01-444444444444";
+		ScopedEnvVar home;
+		ScopedEnvVar user_profile;
+		ScopedEnvVar path;
+
+		UndeliveredClaudeTurnFixture(const TempDir& temp, bool review)
+		    : GoalReviewBudgetFixture(temp.root), home("HOME", temp.root.string()), user_profile("USERPROFILE", temp.root.string()),
+		      path("PATH", InstallClaudeShim(temp))
+		{
+			app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+			app.settings.execution_hosts = {uam::execution_hosts::LocalHost()};
+			ReviewChat().provider_id = "claude-cli";
+			ReviewChat().native_session_id = kConversation;
+			ReviewChat().approval_mode = "acceptEdits";
+			app.uam_control_manager_id = "goal-review-control";
+			ReviewChat().uam_control_enabled = true;
+			app.settings.acp_setup_inactivity_timeout_seconds = 60;
+			ReviewChat().metadata_incarnation = std::make_shared<const std::uint8_t>(0);
+			auto& session = Session();
+			session.provider_id = "claude-cli";
+			session.protocol_kind = "claude-code-stream-json";
+			session.session_id.clear();
+			session.session_ready = false;
+			session.prompt_request_id = 0;
+			session.pending_request_methods.clear();
+			session.queued_prompt = "Undelivered prompt.";
+			session.goal_internal_session = true;
+			session.turn_started_time_s = session.last_runtime_activity_time_s = uam::GetAppTimeSeconds();
+			if (!review)
+			{
+				uam::acp_detail::ClearGoalReviewState(session);
+				session.goal_turn_kind.clear();
+			}
+		}
+		~UndeliveredClaudeTurnFixture() { (void)uam::StopAcpSession(app, ReviewChat().id); }
+
+		static std::string InstallClaudeShim(const TempDir& temp)
+		{
+			const std::string existing = InstallSilentGoalProviderShims(temp);
+#if defined(_WIN32)
+			UAM_ASSERT(uam::io::WriteTextFile(temp.root / "claude.cmd", "@echo off\r\nmore > NUL\r\n"));
+#else
+			const fs::path shim = temp.root / "claude";
+			UAM_ASSERT(uam::io::WriteTextFile(shim, "#!/bin/sh\ncat >/dev/null\n"));
+			std::error_code error;
+			fs::permissions(shim, fs::perms::owner_all, fs::perm_options::replace, error);
+			UAM_ASSERT(!error);
+#endif
+			return existing;
+		}
+
+		/// <summary>Replaces the running provider with one that exits before it reads anything.</summary>
+		void ExitBeforeDelivery()
+		{
+			std::string error;
+#if defined(_WIN32)
+			const std::vector<std::string> argv{"cmd.exe", "/d", "/s", "/c", "exit /b 1"};
+#else
+			const std::vector<std::string> argv{"/bin/sh", "-c", "exit 1"};
+#endif
+			UAM_ASSERT(PlatformServicesFactory::Instance().process_service.StartStdioProcess(Session(), app.data_root, argv, &error));
+			Session().running = true;
+		}
+
+		void WaitForLaunch()
+		{
+			WaitUntilGoalReady([&]()
+			{
+				(void)uam::PollAllAcpSessions(app);
+				return !LastGoalProviderLaunch(Session()).empty();
+			});
+		}
+
+		void AssertPrivateReviewLaunch()
+		{
+			const std::string launch = LastGoalProviderLaunch(Session());
+			UAM_ASSERT(launch.find("--permission-mode plan") != std::string::npos);
+			UAM_ASSERT(launch.find("--strict-mcp-config") != std::string::npos);
+			UAM_ASSERT(launch.find("--resume") == std::string::npos);
+			UAM_ASSERT(launch.find(kConversation) == std::string::npos);
+			UAM_ASSERT(Session().goal_internal_session && Session().goal_review_turn);
+			UAM_ASSERT_EQ(Session().goal_turn_kind, std::string("review"));
+			UAM_ASSERT_EQ(Session().goal_review_goal_id, std::string("budget-goal"));
+			UAM_ASSERT_EQ(Session().queued_prompt, std::string("Undelivered prompt."));
+			UAM_ASSERT_EQ(ReviewChat().native_session_id, std::string(kConversation));
+			UAM_ASSERT_EQ(ReviewChat().approval_mode, std::string("acceptEdits"));
+			const auto control = std::ranges::find(app.uam_control_capabilities, Session().uam_control_capability_id, &uam::UamControlCapability::id);
+			UAM_ASSERT(control != app.uam_control_capabilities.end());
+			UAM_ASSERT(control->read_only_at_launch);
+		}
+	};
+}
+
+UAM_TEST(AcpGoalReviewUndeliveredStartupRetryStaysPrivateAndReadOnly)
+{
+	TempDir temp("uam-review-startup-retry-private");
+	UndeliveredClaudeTurnFixture fixture(temp, true);
+	fixture.ExitBeforeDelivery();
+	fixture.WaitForLaunch();
+	UAM_ASSERT_EQ(fixture.Session().crash_restart_attempts, 1);
+	fixture.AssertPrivateReviewLaunch();
+}
+
+UAM_TEST(AcpOrdinaryUndeliveredStartupRetryResumesTheChatConversation)
+{
+	TempDir temp("uam-ordinary-startup-retry-resume");
+	UndeliveredClaudeTurnFixture fixture(temp, false);
+	fixture.ExitBeforeDelivery();
+	fixture.WaitForLaunch();
+	auto& session = fixture.Session();
+	UAM_ASSERT_EQ(session.crash_restart_attempts, 1);
+	UAM_ASSERT(!session.goal_internal_session && !session.goal_review_turn);
+	const std::string launch = LastGoalProviderLaunch(session);
+	UAM_ASSERT(launch.find(std::string("--resume ") + UndeliveredClaudeTurnFixture::kConversation) != std::string::npos);
+	UAM_ASSERT(launch.find("--permission-mode plan") == std::string::npos);
+	UAM_ASSERT(launch.find("--strict-mcp-config") == std::string::npos);
+	const auto control = std::ranges::find(fixture.app.uam_control_capabilities, session.uam_control_capability_id, &uam::UamControlCapability::id);
+	UAM_ASSERT(control != fixture.app.uam_control_capabilities.end());
+	UAM_ASSERT(!control->read_only_at_launch);
+}
+
+UAM_TEST(AcpGoalReviewUndeliveredReconnectStaysPrivateAndReadOnly)
+{
+	TempDir temp("uam-review-reconnect-private");
+	UndeliveredClaudeTurnFixture fixture(temp, true);
+	auto& session = fixture.Session();
+	session.process_execution_host_id = "local";
+	uam::acp_detail::InvalidateAcpTransport(fixture.app, session, fixture.ReviewChat(), "Setup was rejected.");
+	UAM_ASSERT(session.reconnect_pending && session.processing);
+	fixture.WaitForLaunch();
+	fixture.AssertPrivateReviewLaunch();
+}
+
+UAM_TEST(AcpGoalReviewFailedStartupRetryLeavesNoReviewStateBehind)
+{
+	TempDir temp("uam-review-startup-retry-refused");
+	UndeliveredClaudeTurnFixture fixture(temp, true);
+	fixture.ExitBeforeDelivery();
+	fixture.ReviewChat().side_cleanup_requested = true;
+	auto& session = fixture.Session();
+	WaitUntilGoalReady([&]()
+	{
+		(void)uam::PollAllAcpSessions(fixture.app);
+		return !session.running;
+	});
+	UAM_ASSERT(!session.running && !session.processing);
+	UAM_ASSERT(!session.goal_internal_session && !session.goal_review_turn && !session.goal_review_scheduled);
+	UAM_ASSERT_EQ(fixture.ReviewChat().native_session_id, std::string(UndeliveredClaudeTurnFixture::kConversation));
+}
+#endif
 
 UAM_TEST(GoalTurnUsageSaturatesWithoutReturningBudgetCapacity)
 {
@@ -4732,13 +4979,13 @@ UAM_TEST(GoalPromptCompactionPreservesDistinctTasksAndVerificationRules)
 	UAM_ASSERT(no_duplicate.find("verifying every requirement against current state") != std::string::npos);
 	UAM_ASSERT(continuation.find("verifying every requirement against current state") != std::string::npos);
 	UAM_ASSERT(continuation.find("used=12 budget=100 remaining=88") != std::string::npos);
-	const std::string review = uam::GoalService::BuildReviewPrompt(goal, "  " + goal.objective + "\n", "Tests passed.", 0);
+	const std::string review = uam::GoalService::BuildReviewPrompt(goal, "  " + goal.objective + "\n", "Tests passed.", 0, false, {}, uam::VcsType::Git);
 	UAM_ASSERT(review.find("recentUserPrompt") == std::string::npos);
 	UAM_ASSERT(review.find(goal.objective) != std::string::npos);
 	UAM_ASSERT(review.find("Tests passed.") != std::string::npos);
 	UAM_ASSERT(review.find("Do not output") == std::string::npos);
 	UAM_ASSERT(review.find("do not edit files or run mutating commands") != std::string::npos);
-	const std::string distinct = uam::GoalService::BuildReviewPrompt(goal, "Check rollback safety too.", "Tests passed.", 3);
+	const std::string distinct = uam::GoalService::BuildReviewPrompt(goal, "Check rollback safety too.", "Tests passed.", 3, false, {}, uam::VcsType::Git);
 	UAM_ASSERT(distinct.find("<recentUserPrompt>\nCheck rollback safety too.") != std::string::npos);
 	UAM_ASSERT(distinct.find("<loopDetection>") != std::string::npos);
 	for (int index = 0; index < 15; ++index)
@@ -4746,7 +4993,7 @@ UAM_TEST(GoalPromptCompactionPreservesDistinctTasksAndVerificationRules)
 		goal.completed_items.push_back("Verified step " + std::to_string(index));
 		goal.remaining_items.push_back("Pending step " + std::to_string(index));
 	}
-	const std::string full_ledger = uam::GoalService::BuildReviewPrompt(goal, goal.objective, "Checked one step.", 0, true);
+	const std::string full_ledger = uam::GoalService::BuildReviewPrompt(goal, goal.objective, "Checked one step.", 0, true, {}, uam::VcsType::Git);
 	UAM_ASSERT(full_ledger.find("Verified step 0\n") != std::string::npos);
 	UAM_ASSERT(full_ledger.find("Pending step 14\n") != std::string::npos);
 	goal.completed_items.clear();

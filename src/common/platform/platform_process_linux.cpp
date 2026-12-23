@@ -145,9 +145,10 @@ namespace uam::platform_linux_impl
 			    const std::vector<std::string>& argv, std::string* error_out,
 			    const std::vector<std::pair<std::string, std::string>>& environment) const override
 			{
+				std::error_code directory_error; // A folder this user cannot search is a failed start, not an exception.
 				// An empty working directory inherits the current one, matching macOS and Windows.
 				if (argv.empty() || argv.front().empty() || (!working_directory.empty() &&
-				    (!working_directory.is_absolute() || !std::filesystem::is_directory(working_directory))))
+				    (!working_directory.is_absolute() || !std::filesystem::is_directory(working_directory, directory_error))))
 				{
 					if (error_out != nullptr) *error_out = "A valid command and an empty or absolute working directory are required.";
 					return false;

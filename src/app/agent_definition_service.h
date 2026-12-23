@@ -125,6 +125,8 @@ namespace uam
 	  public:
 		static AgentDefinitionCatalog Load(const std::filesystem::path& data_root,
 		                                   const std::filesystem::path& workspace_root);
+		/// Why the chosen agent cannot lead a chat: a file that is missing or unusable, or an agent that only works for others.
+		static std::string UnavailableMessage(const AgentDefinitionCatalog& catalog, const std::filesystem::path& data_root, const std::string& agent_id);
 		static bool CaptureSelectedPrimary(const std::filesystem::path& data_root,
 		    const std::filesystem::path& workspace_root, const std::string& agent_id,
 		    SelectedPrimaryAgentSnapshot& snapshot, std::string& error);

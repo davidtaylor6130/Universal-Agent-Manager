@@ -72,4 +72,12 @@ describe('Notice', () => {
       host.remove()
     }
   })
+
+  it('announces errors as alerts and other tones as status unless the caller asks for an alert', () => {
+    const host = document.createElement('div'); document.body.append(host); const root = createRoot(host)
+    try {
+      act(() => root.render(<><Notice tone="error" dismissible={false}>Failed</Notice><Notice tone="warning" dismissible={false}>Careful</Notice><Notice tone="warning" role="alert" dismissible={false}>Blocked</Notice></>))
+      expect(Array.from(host.querySelectorAll('.uam-notice')).map((notice) => notice.getAttribute('role'))).toEqual(['alert', 'status', 'alert'])
+    } finally { act(() => root.unmount()); host.remove() }
+  })
 })

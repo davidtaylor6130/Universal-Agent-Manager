@@ -1,11 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
-import { Check, Download, EyeOff, FolderPlus, Loader2, RefreshCw, X, XCircle } from 'lucide-react'
+import { Check, Download, EyeOff, FolderPlus, Loader2, RefreshCw, XCircle } from 'lucide-react'
 import { useAppStore } from '../../store/useAppStore'
 import { sendToCEF } from '../../ipc/cefBridge'
 import { parseStartupNativeImportPage, type StartupNativeImportPage, type StartupNativeImportStatus } from '../../types/startupNativeImports'
-import { fromViewportMenu, getTopmostModal, trapModalTab } from '../../utils/modalFocus'
 import { providerMetadataForId } from '../../utils/providerMetadata'
-import { Button, IconButton, Notice, Overlay, ProgressFill, Tooltip, cx } from '../ui'
+import { Button, Dialog, IconButton, Notice, ProgressFill, Tooltip, cx } from '../ui'
 import { ProviderLogo } from '../shared/ProviderLogo'
 import '../shared/review.css'
 
@@ -65,32 +64,15 @@ function ImportReview({ generation, folderId, onClose }: { generation: string; f
   const owns = (request: number) => mounted.current && requestSequence.current === request && useAppStore.getState().startupNativeImports.generation === generation
   useEffect(() => {
     mounted.current = true
-    const previous = document.activeElement as HTMLElement | null
-    const dialog = panel.current
-    dialog?.focus()
-    const key = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || fromViewportMenu(event) || getTopmostModal() !== panel.current) return
-      if (event.key === 'Escape') {
-        event.preventDefault(); event.stopPropagation()
-        if (!busyRef.current) {
-          if (assignmentRef.current) { assignmentFocus.current = assignmentRef.current; setAssignmentId(null) }
-          else closeRef.current()
-        }
-      }
-      else trapModalTab(event)
-    }
-    window.addEventListener('keydown', key, true)
-    return () => {
-      mounted.current = false; ++requestSequence.current
-      busyRef.current = false
-      window.removeEventListener('keydown', key, true)
-      if (!document.activeElement || document.activeElement === document.body || dialog?.contains(document.activeElement)) {
-        const returnTo = previous?.isConnected && previous !== document.body ? previous
-          : document.querySelector<HTMLButtonElement>('button[data-native-history-discovery]:not([disabled])')
-        returnTo?.focus()
-      }
-    }
+    return () => { mounted.current = false; ++requestSequence.current; busyRef.current = false }
   }, [])
+  // Escape first closes an open workspace assignment; Dialog closes the chooser otherwise.
+  const escape = () => {
+    if (busyRef.current) return true
+    if (!assignmentRef.current) return false
+    assignmentFocus.current = assignmentRef.current; setAssignmentId(null)
+    return true
+  }
   function publicationFailure(data: StartupNativeImportPage): { message: string; failed: number; total: number } | null {
     const pending = publication.current
     const imported = data.importedCount - pending.importedCount
@@ -249,16 +231,10 @@ function ImportReview({ generation, folderId, onClose }: { generation: string; f
   const batch = publication.current
   const batchDone = Math.max(0, Math.min(batch.expectedCount, status.importedCount - batch.importedCount))
   const partial = outcome !== null && outcome.failed < outcome.total
-  return <Overlay open onBackdropMouseDown={() => { if (!busyRef.current) onClose() }}>
-    <div ref={panel} tabIndex={-1} role="dialog" aria-modal="true" aria-label="Import chats" aria-busy={busy} className="uam-rv-dialog w-full max-w-2xl max-h-[85vh] text-xs">
-      <header className="uam-rv-dialog__header">
-        <div className="min-w-0 flex-1">
-          <h2 className="uam-rv-title">Import chats from other tools</h2>
-          <p className="uam-rv-muted">UAM found chats it hasn't imported yet. Select the ones you want.</p>
-        </div>
-        <IconButton icon={<X size={16} />} label="Close import chats" disabled={busy} onClick={onClose} />
-      </header>
-      <div className="uam-rv-dialog__body">
+  return <Dialog size="lg" flush busy={busy} panelRef={panel} label="Import chats" title="Import chats from other tools" closeLabel="Close import chats"
+    description="UAM found chats it hasn't imported yet. Select the ones you want." maxHeight="85vh" className="text-xs"
+    onEscape={escape} onClose={() => { if (!busyRef.current) onClose() }}
+    returnFocusTo={() => document.querySelector<HTMLButtonElement>('button[data-native-history-discovery]:not([disabled])')}>
         {candidates.length > 0 && <div className="uam-rv-selectbar">
           <label className="uam-rv-selectall">
             <input type="checkbox" className="uam-rv-check" aria-label="Select all chats on this page" checked={allOnPage} disabled={busy || importing} onChange={(event) => selectPage(event.target.checked)} />
@@ -349,7 +325,5 @@ function ImportReview({ generation, folderId, onClose }: { generation: string; f
           <span className="uam-rv-actions__spacer" />
           <Button type="button" size="sm" variant="primary" leadingIcon={<Download size={14} />} disabled={busy || importing || selected.length === 0 || needsAssignment > 0} onClick={() => void decide(true)}>{selected.length > 0 ? `Import ${selected.length}` : 'Import'}</Button>
         </div>
-      </div>
-    </div>
-  </Overlay>
+  </Dialog>
 }

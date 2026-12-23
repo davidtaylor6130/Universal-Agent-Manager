@@ -1,4 +1,4 @@
-import { COMPUTER_USE_ENABLED, COPILOT_ENABLED } from '../../config/buildFeatures'
+import { COMPUTER_USE_ENABLED, COPILOT_ENABLED, CUSTOM_ACP_ENABLED } from '../../config/buildFeatures'
 // ComposerToolbar: message input toolbar with model/mode pickers and
 // ComposerIcon SVG sprite. Extracted from ChatView.tsx (MO-3).
 import { KeyboardEvent as ReactKeyboardEvent, RefObject, type ReactNode, type CSSProperties, useEffect, useLayoutEffect, useId, useRef, useState } from 'react'
@@ -7,6 +7,7 @@ import { useAppStore, type AcpBinding, type AcpConfigOption } from '../../store/
 import type { Provider } from '../../types/provider'
 import {
   COPILOT_CLI_PROVIDER_ID,
+  CUSTOM_ACP_PROVIDER_ID,
   GEMINI_CLI_PROVIDER_ID,
   normalizeCliProviderIdAlias,
   CODEX_CLI_PROVIDER_ID,
@@ -24,10 +25,11 @@ import {
 } from './modelOptions'
 import { Button, IconButton, MenuSelect, Switch, Tooltip, ViewportMenu } from '../ui'
 import { ProviderAllowanceIndicator } from './ProviderAllowanceIndicator'
-import { MEMORY_LEVEL_OPTIONS, type MemoryLevel } from '../../types/memory'
+import { MEMORY_LEVEL_OPTIONS, memoryLevelLabel, type MemoryLevel } from '../../types/memory'
 import { ProviderLogo } from '../shared/ProviderLogo'
 import { ModelPickerContent } from './ModelPickerContent'
 import { CopilotAutoRoutingControl } from './CopilotAutoRoutingControl'
+import { CustomAcpAgentPicker } from './CustomAcpAgentPicker'
 import './composer.css'
 
 export type ComposerIconName = 'editor' | 'folder' | 'git-tree' | 'markdown' | 'plus' | 'send' | 'terminal'
@@ -37,7 +39,7 @@ export const PERMISSION_MODES = [
   { id: 'default', name: 'Default', description: 'Ask before commands and file changes.' },
   { id: 'acceptEdits', name: 'Accept edits', description: 'Automatically approve workspace file edits.' },
   { id: 'yolo', name: 'YOLO', description: 'Automatically approve commands and file changes.' },
-  { id: 'aiReview', name: 'AI review', description: 'Ask a configured isolated reviewer; failures and uncertainty come back to you.' },
+  { id: 'aiReview', name: 'AI review', description: 'Ask an isolated reviewer; failures and uncertainty come back to you.' },
 ] as const
 
 export type CommandSafetyTier = 'off' | 'acceptEdits' | 'aiReview' | 'yolo'
@@ -148,17 +150,17 @@ export function ComposerAgentSelector({ agents, agentId, nextTurn, onSelectUamAg
     const element = agentRef.current
     const row = element?.parentElement
     if (!element || !row) return
-    const textarea = row.querySelector('textarea')
-    const followScroll = () => { element.style.transform = `translateY(${-(textarea?.scrollTop ?? 0)}px)` }
+    const input = row.querySelector('.uam-composer-input')
+    const followScroll = () => { element.style.transform = `translateY(${-(input?.scrollTop ?? 0)}px)` }
     followScroll()
-    textarea?.addEventListener('scroll', followScroll, { passive: true })
+    input?.addEventListener('scroll', followScroll, { passive: true })
     const measure = () => row.style.setProperty('--agent-prefix-width', `${element.getBoundingClientRect().width}px`)
     measure()
     const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure)
     observer?.observe(element)
     return () => {
       observer?.disconnect()
-      textarea?.removeEventListener('scroll', followScroll)
+      input?.removeEventListener('scroll', followScroll)
       row.style.removeProperty('--agent-prefix-width')
     }
   }, [agentId, agents])
@@ -210,6 +212,7 @@ export function ComposerToolbar({
   computerUseMode,
   computerUseAwaitingTarget,
   memoryLevel,
+  memoryLevelInForce,
   defaultMemoryLevel,
   smallModelMode,
   modelOpen,
@@ -282,6 +285,8 @@ export function ComposerToolbar({
   computerUseMode: boolean
   computerUseAwaitingTarget: boolean
   memoryLevel: MemoryLevel
+  /** What the chosen level gives this chat now; only Default can differ. */
+  memoryLevelInForce: MemoryLevel
   defaultMemoryLevel: MemoryLevel
   smallModelMode: boolean
   modelOpen: boolean
@@ -424,7 +429,7 @@ export function ComposerToolbar({
     background: 'color-mix(in srgb, var(--surface-up) 72%, transparent)',
     color: 'var(--text-2)',
   }
-  const memoryOn = memoryLevel !== 'off'
+  const memoryOn = memoryLevelInForce !== 'off'
   // Turning memory back on uses the default level; a default of "off" falls back to Strict.
   const memoryRestoreLevel: MemoryLevel = defaultMemoryLevel === 'off' ? 'strict' : defaultMemoryLevel
   const iconChipStyle = {
@@ -556,6 +561,7 @@ export function ComposerToolbar({
               </div>
             )}
             {COPILOT_ENABLED && canonicalProviderId === COPILOT_CLI_PROVIDER_ID && acp && <CopilotAutoRoutingControl acp={acp} disabled={modelDisabled} />}
+            {CUSTOM_ACP_ENABLED && canonicalProviderId === CUSTOM_ACP_PROVIDER_ID && <CustomAcpAgentPicker acp={acp} executionHostId={executionHostId} />}
             {variantOptions.map((option) => (
               <div key={option.id} className="uam-cmenu__setting">
                 <span className="truncate">{option.name || option.id}</span>
@@ -616,7 +622,11 @@ export function ComposerToolbar({
               <MenuSelect
                 label="Memory"
                 value={memoryLevel}
-                options={MEMORY_LEVEL_OPTIONS.map((option) => ({ value: option.id, label: option.label, description: option.detail }))}
+                options={MEMORY_LEVEL_OPTIONS.map((option) => ({
+                  value: option.id,
+                  label: option.id === 'default' && memoryLevel === 'default' ? `Default (${memoryLevelLabel(memoryLevelInForce)})` : option.label,
+                  description: option.detail,
+                }))}
                 onChange={(level) => onSelectMemoryLevel(level as MemoryLevel)}
                 disabled={memoryDisabled}
               />
@@ -650,7 +660,7 @@ export function ComposerToolbar({
       ) : <>
       <fieldset style={{ border: 0, padding: 0, margin: 0 }} className="animate-fade-in uam-composer-status-chips flex min-w-0 flex-1 items-center gap-2 overflow-x-auto">
         {goalArmed && <ActiveModeChip label="Goal: next message" compactLabel="Goal" icon={<Target size={12} aria-hidden style={{ color: 'var(--purple)' }} />} onClear={onToggleGoal} />}
-        {COMPUTER_USE_ENABLED && computerUseMode && <ActiveModeChip label={computerUseAwaitingTarget ? 'Computer use: awaiting target approval' : 'Computer use'} compactLabel="Computer" icon={<MousePointer2 size={12} aria-hidden style={{ color: 'var(--accent)' }} />} onClear={onToggleComputerUseMode} />}
+        {COMPUTER_USE_ENABLED && computerUseMode && <ActiveModeChip label={computerUseAwaitingTarget ? 'Computer use: asks before each app' : 'Computer use'} compactLabel="Computer" icon={<MousePointer2 size={12} aria-hidden style={{ color: 'var(--accent)' }} />} onClear={onToggleComputerUseMode} />}
         {featurePreference === 'provider' && providerPlanActive && <ComposerChoice label="Provider mode" chipLabel="Provider Plan" value={providerModeId ?? 'default'} icon={<ClipboardList size={12} aria-hidden />} options={providerModes.map((mode) => ({ value: mode.id, label: mode.name, description: mode.description }))} onChange={onSelectProviderMode} disabled={modelDisabled} />}
         <ComposerChoice
           label="Permissions"
@@ -674,7 +684,7 @@ export function ComposerToolbar({
           className="uam-composer-action inline-flex h-[26px] min-w-0 shrink-0 items-center gap-1.5 px-2 text-xs"
           style={{ ...chipStyle, color: memoryOn ? 'var(--text)' : 'var(--text-3)' }}
         >
-          <span>{memoryOn ? `Memory On · ${MEMORY_LEVEL_OPTIONS.find((option) => option.id === memoryLevel)?.label ?? memoryLevel}` : 'Memory Off'}</span>
+          <span>{memoryOn ? `Memory On · ${memoryLevelLabel(memoryLevelInForce)}` : 'Memory Off'}</span>
         </Button></Tooltip>
         {featurePreference === 'uam' && smallModelMode && <ActiveModeChip label="Architect + worker" compactLabel="Architect" icon={<Cpu size={12} aria-hidden style={{ color: 'var(--accent)' }} />} onClear={modelDisabled ? undefined : onToggleSmallModelMode} />}
         {featurePreference === 'uam' && smallModelMode && <ActiveModeChip label={`Reviewer: ${currentReviewerModel.label}`} compactLabel={`Review: ${currentReviewerModel.shortLabel}`} icon={<Sparkles size={12} aria-hidden style={{ color: 'var(--purple)' }} />} />}
