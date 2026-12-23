@@ -1,5 +1,6 @@
 #include "test_harness.h"
 #include "common/chat/chat_message_page_index.h"
+#include "common/runtime/json_runtime.h"
 #include <array>
 #include <chrono>
 #include <limits>
@@ -334,6 +335,37 @@ namespace
 		for (std::size_t index = 0; index < count; ++index) chat.messages.push_back(PageMessage(index, 4096));
 		return chat;
 	}
+}
+
+UAM_TEST(OpeningALargeChatHoldsOneMessageTreeAtATime)
+{
+	TempDir temp("uam-large-chat-open");
+	const ChatSession chat = LargeChat(3);
+	UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat));
+	const std::string text = ReadFile(AppPaths::UamChatFilePath(temp.root, chat.id));
+	for (const std::string& document : {text, nlohmann::json::parse(text).dump(), std::string(R"({"a":[1,{"messages":[1]}],"messages":[],"messages":[2],"z":null})"),
+	         std::string(R"({"messages":{"not":"an array"},"b":[]})"), std::string(R"([{"messages":[1]}])"), std::string(R"({"messages" : [ 1 , "two\"]" , [3] , {"four":4} ] })")})
+	{
+		std::vector<JsonValue> elements;
+		std::vector<std::string> sources;
+		std::optional<JsonValue> streamed = ParseJsonStreamingArray(document, "messages", [&](JsonValue element, std::size_t begin, std::size_t end)
+		{
+			elements.push_back(std::move(element));
+			sources.push_back(document.substr(begin, end - begin));
+		});
+		std::optional<JsonValue> whole = ParseJson(document);
+		UAM_ASSERT(streamed && whole);
+		for (std::size_t index = 0; index < elements.size(); ++index) UAM_ASSERT_EQ(SerializeJson(*ParseJson(sources[index])), SerializeJson(elements[index]));
+		if (const auto array = streamed->object_value.find("messages"); array != streamed->object_value.end() && array->second.type == JsonValue::Type::Array)
+		{
+			UAM_ASSERT(array->second.array_value.empty());
+			array->second.array_value = std::move(elements);
+		}
+		else UAM_ASSERT(elements.empty());
+		UAM_ASSERT_EQ(SerializeJson(*streamed), SerializeJson(*whole));
+	}
+	for (const std::string& damaged : {text.substr(0, text.size() / 2), std::string(R"({"messages":[1,]})"), std::string(R"({"messages":[1 2]})"), std::string(R"({"messages":[1}})")})
+		UAM_ASSERT(!ParseJsonStreamingArray(damaged, "messages", [](JsonValue, std::size_t, std::size_t) {}));
 }
 
 UAM_TEST(SavedChatScanFindsTheSameMessagesInAnyLayout)

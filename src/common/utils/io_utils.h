@@ -163,7 +163,10 @@ namespace uam::io
 		std::ifstream file;
 		if (!OpenReadFile(path, file)) return false;
 
-		std::array<char, 8192> buffer{};
+		// Room for the whole file at once: growing step by step needs up to three times the size of a large one.
+		const std::size_t expected = size_error ? 0 : static_cast<std::size_t>(size);
+		out.reserve(expected);
+		std::string buffer(std::clamp<std::size_t>(expected, 8192, 65536), '\0');
 		while (file)
 		{
 			file.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));

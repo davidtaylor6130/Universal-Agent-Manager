@@ -2042,7 +2042,14 @@ namespace
 	    bool* recognized_managed_input = nullptr, bool apply_queue_journal = true)
 	try
 	{
-		auto root_opt = ParseJson(file_text);
+		// One message tree at a time: a whole transcript as one tree takes several times the file's size.
+		std::vector<Message> parsed_messages;
+		std::size_t message_elements = 0;
+		auto root_opt = ParseJsonStreamingArray(file_text, kChatMessagesField, [&](JsonValue element, std::size_t, std::size_t)
+		{
+			++message_elements;
+			if (include_messages && element.type == JsonValue::Type::Object) parsed_messages.push_back(JsonToMessage(element));
+		});
 		if (!root_opt || root_opt->type != JsonValue::Type::Object)
 		{
 			return {std::nullopt, "contains invalid JSON"};
@@ -2747,16 +2754,12 @@ namespace
 		const JsonValue* msgs = uam::json::ArrayOrNull(messages_value);
 		if (msgs != nullptr)
 		{
-			chat.persisted_message_count = msgs->array_value.size();
+			chat.persisted_message_count = message_elements;
 			if (include_messages)
 			{
-				for (const auto& m : msgs->array_value)
-				{
-					if (m.type == JsonValue::Type::Object)
-					{
-						chat.messages.push_back(JsonToMessage(m));
-					}
-				}
+				// Growth left up to half of this unused; a large transcript is held for a long time.
+				parsed_messages.shrink_to_fit();
+				chat.messages = std::move(parsed_messages);
 			}
 		}
 		else
