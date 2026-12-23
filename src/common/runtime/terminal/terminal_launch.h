@@ -20,7 +20,7 @@
 #include "common/chat/chat_repository.h"
 #include "common/config/execution_host_config.h"
 #include "common/paths/workspace_root.h"
-#include "common/provider/claude/cli/claude_cli_provider_runtime.h"
+#include "common/provider/claude_named_session.h"
 #include "common/provider/provider_ids.h"
 #include "common/provider/provider_runtime.h"
 #include "common/runtime/app_time.h"
