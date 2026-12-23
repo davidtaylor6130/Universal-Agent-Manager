@@ -32,6 +32,7 @@ interface StartCliTerminalResponse {
   turnState?: 'idle' | 'busy' | string
   lastError?: string
   pendingSteer?: boolean
+  hostAdmissionWait?: { message: string; runAnyway: boolean }
   replayData?: string
 }
 
@@ -288,6 +289,7 @@ export function CLIView({ session }: CLIViewProps) {
             pendingSteer: Boolean(data.pendingSteer),
             turnState: lifecycleState === 'unknown' ? 'unknown' : processing ? 'busy' : 'idle',
             lastError: data.lastError ?? '',
+            hostAdmissionWait: data.hostAdmissionWait,
           })
 
           if (!cliTranscript?.content && data.replayData) {

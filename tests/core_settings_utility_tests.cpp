@@ -761,6 +761,15 @@ UAM_TEST(CefInteractiveBridgeAndClipboardStayBounded)
 	const std::string open_terminal_body = windows_process.substr(open_terminal, windows_process.find("\n}", open_terminal) - open_terminal);
 	UAM_ASSERT(open_terminal_body.find("ShellExecuteExW") != std::string::npos);
 	UAM_ASSERT(open_terminal_body.find("WaitForSingleObject") == std::string::npos); // It runs on the interface thread.
+	const std::string start_view = ReadFile(source_root / "src/cef/terminal_handlers.cpp");
+	// A start that waited resumes for the view open now, not the one that asked.
+	UAM_ASSERT(start_view.find("HandleStartCli(browser, payload, cb)") == std::string::npos);
+	UAM_ASSERT(start_view.find("ui_attachment_id != attachment_id") == std::string::npos);
+	const std::size_t baseline_wait = start_view.find("WaitForChatRepositoryBaseline(");
+	const std::size_t baseline_failed = start_view.find("target->last_error = result.error;", baseline_wait);
+	UAM_ASSERT(baseline_wait != std::string::npos && baseline_failed != std::string::npos);
+	UAM_ASSERT(start_view.find("PushStateUpdateIfChanged", baseline_failed) < start_view.find("return;", baseline_failed));
+	UAM_ASSERT(start_view.find("data[\"hostAdmissionWait\"]") != std::string::npos);
 	UAM_ASSERT(handler.find("RunAsyncCefQuery") != std::string::npos);
 	UAM_ASSERT(handler.find("waitpid") == std::string::npos);
 

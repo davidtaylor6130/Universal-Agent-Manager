@@ -370,6 +370,30 @@ describe('CLIView', () => {
     }
   })
 
+  it('shows the wait for a free slot from the start reply and clears it once the terminal runs', async () => {
+    ;(window as TestWindow).cefQuery = ({ request, onSuccess }) => onSuccess(JSON.parse(request).action === 'startCliTerminal'
+      ? JSON.stringify({ terminalId: 'term-1', startupTime: 0, sourceChatId: 'chat-1', running: false, lifecycleState: 'stopped', turnState: 'idle', lastError: '', hostAdmissionWait: { message: 'Waiting for a free slot on this computer.', runAnyway: true } })
+      : '{}')
+    useAppStore.setState({ providers: [{ id: 'gemini-cli', name: 'Gemini CLI', shortName: 'Gemini', color: '#8ab4ff', description: '', outputMode: 'cli', supportsCli: true, supportsStructured: true, structuredProtocol: 'gemini-acp' }] })
+    const session = { id: 'chat-1', name: 'Gemini Session', providerId: 'gemini-cli', viewMode: 'cli' as const, folderId: null, createdAt: new Date(), updatedAt: new Date() }
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    try {
+      await act(async () => { root.render(<CLIView session={session} />); await new Promise((resolve) => setTimeout(resolve, 0)) })
+      const notice = () => host.querySelector('[data-testid="cli-host-admission-wait"]')
+      expect(notice()?.textContent).toContain('Waiting for a free slot on this computer.')
+      expect(notice()?.textContent).toContain('Run anyway')
+      act(() => useAppStore.getState().setCliBinding('chat-1', { startupTime: 5, running: true }))
+      expect(notice()).toBeNull()
+      act(() => useAppStore.getState().setCliBinding('chat-1', { running: false }))
+      expect(notice()).toBeNull()
+    } finally {
+      act(() => root.unmount())
+      host.remove()
+    }
+  })
+
   it('retries a transient terminal startup failure without remounting', async () => {
     let startCalls = 0
     ;(window as TestWindow).cefQuery = ({ request, onSuccess, onFailure }) => {

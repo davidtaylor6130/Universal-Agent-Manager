@@ -3053,6 +3053,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
         const existingBinding = state.cliBindingBySessionId[sessionId]
         const resolvedTerminalId = binding.terminalId ?? existingBinding?.terminalId ?? ''
         const startupTime = binding.startupTime ?? (resolvedTerminalId === existingBinding?.terminalId ? existingBinding?.startupTime : undefined)
+        const sameLaunch = resolvedTerminalId === existingBinding?.terminalId && startupTime === existingBinding?.startupTime
         const running = binding.running ?? existingBinding?.running ?? false
         const turnState = binding.turnState ?? existingBinding?.turnState ?? 'idle'
         const processing = binding.processing ?? existingBinding?.processing ?? false
@@ -3089,6 +3090,9 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
           cliBindingBySessionId: {
             ...state.cliBindingBySessionId,
             [sessionId]: {
+              // An answer about the same launch keeps what native state already reported, such as a wait for a free slot.
+              ...(sameLaunch ? existingBinding : {}),
+              hostAdmissionWait: running ? undefined : 'hostAdmissionWait' in binding ? binding.hostAdmissionWait : sameLaunch ? existingBinding?.hostAdmissionWait : undefined,
               terminalId: resolvedTerminalId,
               startupTime,
               boundChatId: binding.boundChatId ?? existingBinding?.boundChatId ?? sessionId,
