@@ -52,7 +52,7 @@ namespace uam::runtime_orch_impl
 			else *existing = std::move(hidden);
 		}
 		uam::excluded_provider_data::RemoveRunsOfHiddenChats(app.agent_runs, app.excluded_provider_chats);
-		ChatBranching::Normalize(app.chats.EditAll());
+		ChatBranching::Normalize(app.chats);
 		ChatDomainService().NormalizeChatFolderAssignments(app);
 		app.chats.Arrange([](std::vector<ChatSession>& chats) { std::ranges::stable_partition(chats, [](const ChatSession& chat) { return chat.agent_run_id.empty(); }); });
 

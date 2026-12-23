@@ -98,7 +98,38 @@ namespace
 		}
 	}
 
+	/// <summary>Runs a change of the branch links on a copy of the links, then writes back the ones it changed. A chat
+	/// that is only read keeps its stamp, so what was worked out for it stays valid.</summary>
+	template <class Change> void ChangeLinks(uam::StampedElements<ChatSession>& chats, Change&& change)
+	{
+		std::vector<ChatSession> links;
+		links.reserve(chats.size());
+		for (const ChatSession& chat : chats) links.push_back(ChatBranching::LineageOnly(chat));
+		change(links);
+		for (std::size_t index = 0; index < links.size(); ++index)
+		{
+			const ChatSession& current = std::as_const(chats)[index];
+			ChatSession& link = links[index];
+			if (current.parent_chat_id == link.parent_chat_id && current.branch_root_chat_id == link.branch_root_chat_id &&
+			    current.branch_from_message_index == link.branch_from_message_index) continue;
+			ChatSession& chat = chats[index];
+			chat.parent_chat_id = std::move(link.parent_chat_id);
+			chat.branch_root_chat_id = std::move(link.branch_root_chat_id);
+			chat.branch_from_message_index = link.branch_from_message_index;
+		}
+	}
+
 } // namespace
+
+void ChatBranching::Normalize(uam::StampedElements<ChatSession>& chats)
+{
+	ChangeLinks(chats, [](std::vector<ChatSession>& links) { Normalize(links); });
+}
+
+void ChatBranching::ReparentChildrenAfterDeletes(uam::StampedElements<ChatSession>& chats, const std::unordered_set<std::string>& deleted_ids)
+{
+	ChangeLinks(chats, [&deleted_ids](std::vector<ChatSession>& links) { ReparentChildrenAfterDeletes(links, deleted_ids); });
+}
 
 void ChatBranching::Normalize(std::vector<ChatSession>& chats)
 {

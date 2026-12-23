@@ -1180,7 +1180,7 @@ bool ChatDomainService::CreateBranchFromMessage(uam::AppState& app, const std::s
 	}
 	const std::string previous_selected_chat_id = SelectedChatId(app);
 	app.chats.push_back(branch);
-	ChatBranching::Normalize(app.chats.EditAll());
+	ChatBranching::Normalize(app.chats);
 	SortChatsByRecent(app);
 	// Reindex the existing selection before comparing IDs after the sort.
 	app.selected_chat_index = FindChatIndexById(app, previous_selected_chat_id);

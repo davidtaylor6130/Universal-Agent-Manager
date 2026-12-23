@@ -7851,7 +7851,7 @@ ChatSession* ChatHistorySyncService::FindOrImportNativeSessionChatForOpen(uam::A
 
 		app.chats.push_back(std::move(imported_chat));
 		app.resolved_native_sessions_by_chat_id[app.chats.back().id] = target_native_session_id;
-		ChatBranching::Normalize(app.chats.EditAll());
+		ChatBranching::Normalize(app.chats);
 		return &app.chats.back();
 	}
 	else

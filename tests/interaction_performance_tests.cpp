@@ -2671,6 +2671,28 @@ UAM_TEST(StampedElementsStampOnlyTheElementsHandedOutForWriting)
 	UAM_ASSERT(copy.change_stamp.value() > after[3]);
 }
 
+// Deleting or adding a chat checks the branch links of all chats. Only those whose links change count as changed.
+UAM_TEST(BranchLinkRepairMarksOnlyTheChatsItChanges)
+{
+	uam::StampedElements<ChatSession> chats;
+	for (const std::pair<const char*, const char*>& link : {std::pair{"root", ""}, {"middle", "root"}, {"leaf", "middle"}, {"other", ""}})
+	{
+		ChatSession chat;
+		chat.id = link.first;
+		chat.parent_chat_id = link.second;
+		chats.push_back(std::move(chat));
+	}
+	ChatBranching::Normalize(chats);
+	const auto stamp = [&chats](std::size_t index) { return std::as_const(chats)[index].change_stamp.value(); };
+	const std::vector<std::uint64_t> before{stamp(0), stamp(1), stamp(2), stamp(3)};
+	ChatBranching::Normalize(chats);
+	ChatBranching::ReparentChildrenAfterDeletes(chats, {"middle"});
+	UAM_ASSERT(stamp(0) == before[0] && stamp(1) == before[1] && stamp(3) == before[3]);
+	UAM_ASSERT(stamp(2) > before[2]);
+	UAM_ASSERT_EQ(std::as_const(chats)[2].parent_chat_id, std::string("root"));
+	UAM_ASSERT_EQ(std::as_const(chats)[2].branch_root_chat_id, std::string("root"));
+}
+
 // A long transcript that grows at its end keeps what was derived from the messages before it.
 UAM_TEST(RevisionedVectorKnowsWhichLeadingMessagesAreUnchanged)
 {

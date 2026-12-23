@@ -764,9 +764,9 @@ namespace
 		saved = tombstones_saved && saved;
 		if (!tombstones_saved) failures.push_back("UAM could not record which provider sessions were deleted, so nothing was removed.");
 
-		ChatBranching::ReparentChildrenAfterDeletes(app.chats.EditAll(), deleted_ids);
+		ChatBranching::ReparentChildrenAfterDeletes(app.chats, deleted_ids);
 		app.chats.erase_if([&deleted_ids](const ChatSession& chat) { return deleted_ids.contains(chat.id); });
-		ChatBranching::Normalize(app.chats.EditAll());
+		ChatBranching::Normalize(app.chats);
 		for (const ChatSession& chat : app.chats)
 		{
 			if (!tombstones_saved) break;
@@ -2331,7 +2331,7 @@ namespace
 		// Summaries only: loading every transcript here exhausted memory on large histories (#1232).
 		recovery.chats = ChatRepository::LoadLocalChatSummaries(app.data_root);
 		const std::unordered_set<std::string> relinked_ids = ChatsLinkedToDeleted(recovery.chats, intent.chat_ids);
-		ChatBranching::Normalize(recovery.chats.EditAll()); // As every load does, so only links this deletion changes are saved.
+		ChatBranching::Normalize(recovery.chats); // As every load does, so only links this deletion changes are saved.
 		uam::io::StoreLoadResult folders_load;
 		recovery.folders = ChatFolderStore::Load(app.data_root, &folders_load, uam::io::StoreFenceMode::Arm);
 		if (folders_load.Unrecovered() && !intent.folder_ids.empty())
