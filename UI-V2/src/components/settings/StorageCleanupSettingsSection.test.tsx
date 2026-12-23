@@ -122,7 +122,7 @@ describe('Cleanup policy controls', () => {
 })
 
 describe('Unused worktrees with work in them', () => {
-  const base = { id: 'one', state: 's1', folder: '/data/worktrees/one', source: '/repo', branch: 'uam/one', chatId: '', changed: ['src/app.ts'], changedCount: 1, ignored: [] as string[], ignoredCount: 0, commits: 2, snapshot: false, savedCopy: false, told: true }
+  const base = { id: 'one', state: 's1', folder: '/data/worktrees/one', source: '/repo', branch: 'uam/one', chatId: '', changed: ['src/app.ts'], changedCount: 1, ignored: [] as string[], ignoredCount: 0, commits: 2, snapshot: false, shared: false, savedCopy: false, told: true }
   function mountQuestions(...questions: (typeof base)[]) {
     useAppStore.setState({ worktreeCleanup: { questions, saved: [] }, sessions: [{ id: 'chat', name: 'Fix login' }] as never })
     const answers: Record<string, unknown>[] = []
@@ -157,6 +157,15 @@ describe('Unused worktrees with work in them', () => {
       reply.error = ''
       await act(async () => button(document.body, 'Remove worktree').click())
       expect(answers).toEqual(Array(2).fill({ id: 'one', state: 's1', answer: 'remove' }))
+    } finally { act(() => root.unmount()) }
+  })
+  it('says what goes with saved files and why a shared worktree cannot be removed here', () => {
+    const { host, root, labelled } = mountQuestions({ ...base, savedCopy: true, commits: 1 }, { ...base, id: 'two', folder: '/data/worktrees/two', shared: true })
+    try {
+      expect(labelled('Remove two')!.disabled).toBe(true)
+      expect(host.textContent).toContain('More than one chat uses it.')
+      act(() => labelled('Remove one')!.click())
+      for (const text of ['src/app.ts', 'One commit is on no branch and deleted too.']) expect(document.body.textContent).toContain(text)
     } finally { act(() => root.unmount()) }
   })
   it('keeps at once, offers the smaller copy only for a chat, and never removes ignored files it cannot name', async () => {

@@ -2524,7 +2524,7 @@ namespace uam
 		for (const WorktreeCleanupQuestion& question : app.worktree_cleanup_questions)
 			questions.push_back({{"id", question.id}, {"state", question.state}, {"folder", paths::Utf8PathString(question.folder)}, {"source", paths::Utf8PathString(question.source)},
 			    {"branch", question.branch_name}, {"chatId", question.chat_id}, {"changed", question.changed}, {"changedCount", question.changed_count},
-			    {"ignored", question.ignored}, {"ignoredCount", question.ignored_count}, {"commits", question.commits}, {"snapshot", question.snapshot},
+			    {"ignored", question.ignored}, {"ignoredCount", question.ignored_count}, {"commits", question.commits}, {"snapshot", question.snapshot}, {"shared", question.shared},
 			    {"savedCopy", question.saved_copy}, {"told", question.told}});
 		for (const SavedWorktreeSummary& copy : app.saved_worktrees)
 			if (!copy.chat_ids.empty()) saved.push_back({{"folder", paths::Utf8PathString(copy.folder)}, {"savedAt", copy.saved_at}, {"fileCount", copy.file_count}, {"chatIds", copy.chat_ids}});

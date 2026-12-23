@@ -1630,8 +1630,10 @@ namespace uam
 		std::vector<std::string> ignored;
 		std::size_t ignored_count = 0;
 		std::size_t commits = 0;
-		/// The branch lives in UAM's own snapshot of the source folder, which goes when its chat stops using it.
+		/// The branch lives in UAM's own snapshot of the source folder.
 		bool snapshot = false;
+		/// More than one chat works in it, so it cannot be removed for one of them.
+		bool shared = false;
 		bool saved_copy = false;
 		bool told = false;
 		bool operator==(const WorktreeCleanupQuestion&) const = default;

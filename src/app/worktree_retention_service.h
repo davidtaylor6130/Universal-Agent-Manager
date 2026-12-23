@@ -59,13 +59,15 @@ namespace uam
 		{
 			std::string chat_id;
 			std::filesystem::path folder;
+			/// False for a chat that only works there, such as a side chat.
+			bool owns = false;
 		};
 		struct Snapshot
 		{
 			std::filesystem::path data_root;
 			int retention_days = 14;
 			std::vector<std::filesystem::path> protected_paths;
-			/// Local worktrees of chats with no running provider or terminal. The person can be asked about these.
+			/// Local folders of chats with no running provider or terminal. The person can be asked about these.
 			std::vector<ChatWorktree> chat_worktrees;
 			std::vector<std::filesystem::path> running_folders;
 			std::vector<std::filesystem::path> workspace_folders;

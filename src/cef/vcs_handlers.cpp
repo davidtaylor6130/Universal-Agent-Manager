@@ -632,7 +632,7 @@ void UamQueryHandler::HandleAnswerWorktreeCleanup(CefRefPtr<CefBrowser> browser,
 		    uam::GitWorktreeOperationResult result;
 		    result.message = "This worktree changed since you were asked, or could not be checked. It was kept.";
 		    // Its commits stay on the branch, as with every other worktree cleanup removes.
-		    return uam::WorktreeRetentionService::StillAsShown(*task) ? uam::GitWorktreeService().DiscardChatChanges(snapshot, chat, true) : result;
+		    return uam::WorktreeRetentionService::StillAsShown(*task) ? uam::GitWorktreeService().DiscardChatChanges(snapshot, chat, task->questions.front().state) : result;
 	    },
 	    [live_app, browser, task](const bool done)
 	    {

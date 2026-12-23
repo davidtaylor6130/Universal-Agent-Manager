@@ -103,6 +103,9 @@ namespace uam
 	/// Drops the renamed worktree's Git record and deletes its files; false when some are left for a later try.
 	bool FinishWorktreeTombstone(const std::filesystem::path& tombstone, std::stop_token stop_token = {});
 
+	/// Puts back a worktree that was being checked for removal when UAM stopped. False when `folder` is not such a folder.
+	bool ReturnCheckedWorktree(const std::filesystem::path& folder);
+
 	struct GitWorktreeRetentionCandidate
 	{
 		std::filesystem::path directory;
@@ -143,10 +146,11 @@ namespace uam
 		std::string files_tree;
 		std::string staged_tree;
 		std::string saved_at;
+		std::vector<std::string> files;
 		std::size_t file_count = 0;
 	};
 	std::vector<SavedWorktreeChanges> ListSavedWorktreeChanges(const std::filesystem::path& data_root);
-	/// The saved changes that stand in for this chat's missing worktree folder; empty while the folder exists.
+	/// The saved changes that stand in for the missing worktree this chat works in, its own or its parent chat's; empty while that worktree exists.
 	std::optional<SavedWorktreeChanges> SavedChangesInPlaceOfWorktree(const std::filesystem::path& data_root, const ChatSession& chat);
 	/// Deletes the saved copy and the ref that keeps its commit.
 	bool RemoveSavedWorktreeChanges(const SavedWorktreeChanges& saved);
@@ -260,7 +264,7 @@ namespace uam
 		bool ValidatePreparedWorkspace(const std::filesystem::path& root, const std::filesystem::path& receipt, const ChatSession& metadata, std::string& error, std::stop_token stop = {}) const;
 		GitWorktreeOperationResult CreateBranchForChat(const AppState& app, const ChatSession& source, ChatSession& branch, const std::string& checkpoint_sha) const;
 		bool RemoveUnusedBranchWorktree(const AppState& app, const ChatSession& branch, std::string* error_out = nullptr) const;
-		GitWorktreeOperationResult DiscardChatChanges(AppState& app, ChatSession& chat, bool keep_branch = false) const;
+		GitWorktreeOperationResult DiscardChatChanges(AppState& app, ChatSession& chat, const std::string& answered_state = {}) const;
 		GitWorktreeOperationResult PortChatChanges(AppState& app, ChatSession& chat) const;
 		GitWorktreeOperationResult PortCommittedChanges(AppState& app, const ChatSession& chat, std::stop_token stop) const;
 		bool CanCheckpointTurn(const AppState& app, const ChatSession& chat, std::string* reason_out = nullptr, std::stop_token stop_token = {}) const;

@@ -80,7 +80,7 @@ describe('AppShell', () => {
   })
 
   it('says once which unused worktrees hold work and why, and opens the page that asks', async () => {
-    const question = { id: 'one', state: 's1', folder: '/data/worktrees/one', source: '/repo', branch: 'uam/one', chatId: '', changed: ['a.txt'], changedCount: 1, ignored: [], ignoredCount: 0, commits: 2, snapshot: false, savedCopy: false, told: false }
+    const question = { id: 'one', state: 's1', folder: '/data/worktrees/one', source: '/repo', branch: 'uam/one', chatId: '', changed: ['a.txt'], changedCount: 1, ignored: [], ignoredCount: 0, commits: 2, snapshot: false, shared: false, savedCopy: false, told: false }
     const answers: unknown[] = []
     useAppStore.setState({ updateChecksEnabled: false, worktreeCleanup: { questions: [question, { ...question, id: 'told', told: true }], saved: [] } })
     window.cefQuery = ({ request, onSuccess }) => { const { action, payload } = JSON.parse(request); if (action === 'answerWorktreeCleanup') answers.push(payload); onSuccess('{}') }

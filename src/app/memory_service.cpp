@@ -25,6 +25,7 @@
 #include "common/memory/memory_levels.h"
 #include "common/memory/memory_policy.h"
 #include "common/paths/path_utils.h"
+#include "app/git_worktree_service.h"
 #include "common/paths/workspace_root.h"
 #include "common/provider/provider_ids.h"
 #include "common/provider/provider_text_worker.h"
@@ -1612,6 +1613,11 @@ namespace
 			remote_workspace = !chat.workspace_directory.empty() ? chat.workspace_directory : folder != nullptr ? folder->directory : std::string{};
 			if (host == nullptr || remote_workspace.empty()) { app.memory_last_status = "The memory scan's SSH workspace is unavailable."; return false; }
 			remote_host = *host;
+		}
+		if (uam::SavedChangesInPlaceOfWorktree(app.data_root, chat))
+		{
+			app.memory_last_status = std::string(uam::kWorktreeReducedMessage);
+			return false;
 		}
 		if (chat.imported_read_only)
 		{

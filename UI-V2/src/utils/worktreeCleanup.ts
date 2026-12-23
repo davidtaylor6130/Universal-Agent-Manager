@@ -9,7 +9,7 @@ export function worktreeCleanupName(question: WorktreeCleanupQuestion, chatName?
 
 /** Why it was not removed by itself, such as "3 changed files, 1 commit on no other branch". */
 export function worktreeCleanupReason(question: WorktreeCleanupQuestion) {
-  if (question.savedCopy) return `${counted(question.changedCount, 'saved file', 'saved files')} from a deleted chat`
+  if (question.savedCopy) return `${counted(question.changedCount, 'saved file', 'saved files')} from a deleted chat${question.commits > 0 ? `, ${counted(question.commits, 'commit', 'commits')} on no branch` : ''}`
   return [
     question.changedCount > 0 && counted(question.changedCount, 'changed file', 'changed files'),
     question.commits > 0 && `${counted(question.commits, 'commit', 'commits')} on no other branch`,

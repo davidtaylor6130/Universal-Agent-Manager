@@ -83,6 +83,19 @@ namespace uam
 			return paths::CreateDirectoriesNoThrow(data_root / "worktrees") && io::AtomicWriteFile(AnswersPath(data_root), answers.dump(2) + "\n");
 		}
 
+		/// Commits that go with a saved copy because no branch holds them any more. Empty when that could not be found out.
+		std::optional<std::size_t> CommitsOnlyInCopy(const SavedWorktreeChanges& saved, std::stop_token stop)
+		{
+			if (!paths::PathExistsNoThrow(saved.repository)) return 0;
+			const ProcessExecutionResult result = PlatformServicesFactory::Instance().process_service.ExecuteCommand(
+			    vcs::HardenedGitShellCommandInDirectory(saved.repository, "--no-optional-locks rev-list --count " + saved.head_sha + " --not --branches --remotes"), 5000, stop);
+			const std::string count = strings::Trim(result.output);
+			if (!result.ok || result.exit_code != 0 || result.timed_out || result.canceled || count.empty() || count.size() > 9 || count.find_first_not_of("0123456789") != std::string::npos) return std::nullopt;
+			return static_cast<std::size_t>(std::stoul(count));
+		}
+
+		std::string SavedCopyState(const SavedWorktreeChanges& saved, const std::size_t commits) { return saved.files_tree + saved.staged_tree + std::to_string(commits); }
+
 		std::string ActivityText(const std::filesystem::file_time_type time) { return std::to_string(time.time_since_epoch().count()); }
 	}
 
@@ -119,10 +132,15 @@ namespace uam
 			if (!paths::IsControllerLocalWorkspace(chat)) continue;
 			for (const std::string* path : {&chat.workspace_directory, &chat.workspace_worktree_directory, &chat.workspace_source_directory})
 				if (!path->empty()) snapshot.protected_paths.push_back(paths::PathFromUtf8(*path));
-			if (paths::IsGitWorktreeIsolated(chat) && !chat.workspace_worktree_directory.empty() && !running.contains(chat.id))
-				snapshot.chat_worktrees.push_back({chat.id, paths::PathFromUtf8(chat.workspace_worktree_directory)});
-			else if (running.contains(chat.id) && !chat.workspace_worktree_directory.empty())
-				snapshot.running_folders.push_back(paths::PathFromUtf8(chat.workspace_worktree_directory));
+			// A side chat works in its parent's worktree without owning it.
+			const bool owns = paths::IsGitWorktreeIsolated(chat) && !chat.workspace_worktree_directory.empty();
+			if (running.contains(chat.id))
+			{
+				for (const std::string* path : {&chat.workspace_directory, &chat.workspace_worktree_directory})
+					if (!path->empty()) snapshot.running_folders.push_back(paths::PathFromUtf8(*path));
+			}
+			else if (owns || !chat.workspace_directory.empty())
+				snapshot.chat_worktrees.push_back({chat.id, paths::PathFromUtf8(owns ? chat.workspace_worktree_directory : chat.workspace_directory), owns});
 		}
 		// Archived agent transcripts are deliberately excluded from the sidebar catalogue.
 		for (const AgentRun& run : app.agent_runs)
@@ -245,7 +263,13 @@ namespace uam
 		const GitWorktreeService worktrees;
 		const nlohmann::json answers = LoadAnswers(snapshot.data_root);
 		std::unordered_map<std::string, std::string> chat_by_folder;
-		for (const ChatWorktree& chat : snapshot.chat_worktrees) chat_by_folder.emplace(WorktreeFolderKey(chat.folder), chat.chat_id);
+		std::unordered_map<std::string, std::vector<std::string>> chats_by_folder;
+		for (const ChatWorktree& chat : snapshot.chat_worktrees)
+		{
+			const std::string folder_key = WorktreeFolderKey(chat.folder);
+			if (chat.owns) chat_by_folder.emplace(folder_key, chat.chat_id);
+			chats_by_folder[folder_key].push_back(chat.chat_id);
+		}
 		const std::filesystem::path storage = snapshot.data_root / "worktrees";
 		if (paths::IsLinkOrReparsePointNoThrow(storage) || paths::IsLinkOrReparsePointNoThrow(snapshot.data_root)) return result;
 		std::error_code error;
@@ -274,6 +298,7 @@ namespace uam
 						(void)paths::RemoveTreeWithoutFollowingLinksNoThrow(path);
 						continue;
 					}
+					if (directory.second == 0 && ReturnCheckedWorktree(path)) continue;
 					if (directory.second == 0 && IsWorktreeTombstoneName(name))
 					{
 						(void)FinishWorktreeTombstone(path, stop);
@@ -330,10 +355,13 @@ namespace uam
 						if (owned)
 						{
 							// A conversation that changed no file still used its worktree.
-							std::error_code time_error;
-							const std::filesystem::file_time_type saved = std::filesystem::last_write_time(AppPaths::UamChatFilePath(snapshot.data_root, chat->second), time_error);
-							if (!time_error && saved >= std::filesystem::file_time_type::clock::now() - std::chrono::hours(24 * snapshot.retention_days)) break;
-							if (!time_error) activity = std::max(activity, saved);
+							for (const std::string& user : chats_by_folder[chat->first])
+							{
+								std::error_code time_error;
+								const std::filesystem::file_time_type saved = std::filesystem::last_write_time(AppPaths::UamChatFilePath(snapshot.data_root, user), time_error);
+								if (!time_error) activity = std::max(activity, saved);
+							}
+							if (activity >= std::filesystem::file_time_type::clock::now() - std::chrono::hours(24 * snapshot.retention_days)) break;
 						}
 						// Only ignored files: left alone without a question.
 						if (work.changed_count == 0 && work.commits == 0) break;
@@ -351,6 +379,7 @@ namespace uam
 						question.ignored_count = work.ignored_count;
 						question.commits = work.commits;
 						question.snapshot = managed_source;
+						question.shared = owned && chats_by_folder[chat->first].size() > 1;
 						if (StillAsks(answers, question)) result.questions.push_back(std::move(question));
 						break;
 					}
@@ -366,9 +395,13 @@ namespace uam
 			std::error_code time_error;
 			const std::filesystem::file_time_type saved_at = std::filesystem::last_write_time(saved.folder / "copy.json", time_error);
 			if (used.contains(saved.id) || time_error || saved_at >= std::filesystem::file_time_type::clock::now() - std::chrono::hours(24 * snapshot.retention_days)) continue;
+			const std::optional<std::size_t> commits = CommitsOnlyInCopy(saved, stop);
+			if (!commits) continue;
 			WorktreeCleanupQuestion question;
 			question.id = "saved-" + saved.id;
-			question.state = saved.files_tree + saved.staged_tree;
+			question.state = SavedCopyState(saved, *commits);
+			question.commits = *commits;
+			question.changed = saved.files;
 			question.activity = ActivityText(saved_at);
 			question.folder = saved.folder;
 			question.source = saved.repository;
@@ -386,12 +419,12 @@ namespace uam
 	{
 		std::vector<SavedWorktreeSummary> saved;
 		for (SavedWorktreeChanges& copy : ListSavedWorktreeChanges(app.data_root))
-			if (!paths::PathExistsNoThrow(copy.worktree)) saved.push_back({copy.id, std::move(copy.folder), std::move(copy.saved_at), copy.file_count, {}});
+			if (!paths::PathExistsNoThrow(copy.worktree / ".git")) saved.push_back({copy.id, std::move(copy.folder), std::move(copy.saved_at), copy.file_count, {}});
 		if (!saved.empty())
 			for (const ChatSession& chat : app.chats)
 			{
-				if (!paths::IsControllerLocalWorkspace(chat) || !paths::IsGitWorktreeIsolated(chat)) continue;
-				const std::string key = WorktreeFolderKey(paths::PathFromUtf8(chat.workspace_worktree_directory));
+				if (!paths::IsControllerLocalWorkspace(chat)) continue;
+				const std::string key = WorktreeFolderKey(paths::PathFromUtf8(paths::IsGitWorktreeIsolated(chat) ? chat.workspace_worktree_directory : chat.workspace_directory));
 				for (SavedWorktreeSummary& copy : saved) if (copy.id == key) copy.chat_ids.push_back(chat.id);
 			}
 		if (saved == app.saved_worktrees) return false;
@@ -433,6 +466,8 @@ namespace uam
 			for (const ChatWorktree& chat : snapshot->chat_worktrees) if (WorktreeFolderKey(chat.folder) == question.id) task->chat_ids.push_back(chat.chat_id);
 			if (std::ranges::find(task->chat_ids, question.chat_id) == task->chat_ids.end()) { error = "The chat is using this worktree, so it was kept."; return {}; }
 			if (std::ranges::any_of(task->chat_ids, [&](const std::string& chat) { return app.pending_chat_save_at_by_chat_id.contains(chat) || app.pending_chat_save_tasks.contains(chat); })) { error = busy; return {}; }
+			if (std::ranges::any_of(snapshot->running_folders, [&](const std::filesystem::path& folder) { return WorktreeFolderKey(folder) == question.id; })) { error = "A chat is using this worktree, so it was kept."; return {}; }
+			if (answer == WorktreeCleanupAnswer::Remove && task->chat_ids.size() > 1) { error = "More than one chat uses this worktree. Delete the other chats first."; return {}; }
 			if (answer == WorktreeCleanupAnswer::Remove) { task->discard_chat_id = question.chat_id; return task; }
 		}
 		task->lease = app.worktree_retention_gate.TryAcquireCleanup();
@@ -452,8 +487,8 @@ namespace uam
 		snapshot->data_root = app.data_root;
 		task->snapshot = snapshot;
 		for (const ChatSession& other : app.chats)
-			if (paths::IsControllerLocalWorkspace(other) && paths::IsGitWorktreeIsolated(other) &&
-			    WorktreeFolderKey(paths::PathFromUtf8(other.workspace_worktree_directory)) == task->saved->id) task->chat_ids.push_back(other.id);
+			if (paths::IsControllerLocalWorkspace(other) &&
+			    WorktreeFolderKey(paths::PathFromUtf8(paths::IsGitWorktreeIsolated(other) ? other.workspace_worktree_directory : other.workspace_directory)) == task->saved->id) task->chat_ids.push_back(other.id);
 		if (std::ranges::any_of(task->chat_ids, [&](const std::string& id) { return app.worktree_operation_chat_ids.contains(id); })) { error = "Wait for the chat's workspace operation to finish."; return {}; }
 		return task;
 	}
@@ -493,7 +528,8 @@ namespace uam
 		{
 			for (const SavedWorktreeChanges& saved : ListSavedWorktreeChanges(data_root))
 			{
-				if (saved.folder != question.folder || saved.files_tree + saved.staged_tree != question.state ||
+				const std::optional<std::size_t> commits = saved.folder == question.folder ? CommitsOnlyInCopy(saved, stop) : std::nullopt;
+				if (!commits || SavedCopyState(saved, *commits) != question.state ||
 				    std::ranges::any_of(protected_paths, [&](const std::filesystem::path& path) { return WorktreeFolderKey(path) == saved.id; })) continue;
 				if (!RemoveSavedWorktreeChanges(saved)) { error = "The saved files could not be deleted."; return false; }
 				error.clear();

@@ -49,8 +49,9 @@ export function UnusedWorktreesSettingsSection() {
           control={<div className="flex flex-wrap justify-end gap-2">
             <Button size="sm" disabled={Boolean(busyId)} aria-label={`Keep ${name}`} onClick={() => void answer(question, 'keep')}>Keep</Button>
             {question.chatId && question.ignoredCount === 0 && <Button size="sm" disabled={Boolean(busyId)} aria-label={`Keep only the changed files of ${name}`} onClick={() => { setError(''); setConfirm({ question, answer: 'saveChanges' }) }}>Keep only the changed files</Button>}
-            <Button size="sm" variant="danger" disabled={Boolean(busyId) || question.ignoredCount > question.ignored.length} aria-label={`Remove ${name}`} onClick={() => { setError(''); setConfirm({ question, answer: 'remove' }) }}>Remove…</Button>
+            <Button size="sm" variant="danger" disabled={Boolean(busyId) || question.shared || question.ignoredCount > question.ignored.length} aria-label={`Remove ${name}`} onClick={() => { setError(''); setConfirm({ question, answer: 'remove' }) }}>Remove…</Button>
           </div>}>
+          {question.shared && <p className="m-0 text-xs" style={{ color: 'var(--text-3)' }}>More than one chat uses it. Delete the other chats to remove it here.</p>}
           {question.ignoredCount > question.ignored.length && <p className="m-0 text-xs" style={{ color: 'var(--text-3)' }}>It holds too many ignored files to name here. Remove it yourself if none of them matter.</p>}
         </SettingRow>
       })}
@@ -61,13 +62,13 @@ export function UnusedWorktreesSettingsSection() {
       onCancel={() => setConfirm(null)}
       onConfirm={() => { if (confirm) void answer(confirm.question, confirm.answer) }}>
       {asked && (removing ? <>
-        <p className="m-0">{nameOf(asked)} will lose the files below. This cannot be undone.{asked.chatId && ' The chat stays and works in its original folder from then on.'}</p>
-        <FileNames title="Changed files" names={asked.changed} count={asked.changedCount} />
+        <p className="m-0">“{nameOf(asked)}”: {asked.savedCopy ? asked.changed.length > 0 ? 'the saved files below are' : 'its saved files are' : asked.changedCount + asked.ignoredCount > 0 ? 'the folder and the files below are' : 'the folder is'} deleted. This cannot be undone.{asked.chatId && ' The chat stays and works in its original folder from then on.'}</p>
+        {(!asked.savedCopy || asked.changed.length > 0) && <FileNames title={asked.savedCopy ? 'Saved files' : 'Changed files'} names={asked.changed} count={asked.changedCount} />}
         <FileNames title="Ignored files" names={asked.ignored} count={asked.ignoredCount} />
-        {asked.commits > 0 && <p className="m-0 mt-2">{asked.snapshot
-          ? `Its ${asked.commits === 1 ? 'commit exists' : `${asked.commits} commits exist`} only in UAM and can be removed later too.`
-          : `Its ${asked.commits === 1 ? 'commit stays' : `${asked.commits} commits stay`} on branch ${asked.branch}.`}</p>}
-      </> : <p className="m-0">UAM saves the changed files and commits of {nameOf(asked)}, checks the copy, then removes the folder. Restore it from the chat before you continue there. If anything cannot be saved exactly, the whole worktree stays.</p>)}
+        {asked.commits > 0 && <p className="m-0 mt-2">{asked.savedCopy
+          ? `${asked.commits === 1 ? 'One commit is' : `${asked.commits} commits are`} on no branch and deleted too.`
+          : `Its ${asked.commits === 1 ? 'commit stays' : `${asked.commits} commits stay`} on branch ${asked.branch}${asked.snapshot ? ' in UAM’s own copy of the folder' : ''}.`}</p>}
+      </> : <p className="m-0">UAM saves the changed files and commits of “{nameOf(asked)}”, checks the copy, then removes the folder. Restore it from the chat before you continue there. If anything cannot be saved exactly, the whole worktree stays.</p>)}
     </ConfirmDialog>
   </>
 }

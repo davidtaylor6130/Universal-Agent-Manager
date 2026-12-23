@@ -911,8 +911,10 @@ export interface WorktreeCleanupQuestion {
   ignoredCount: number
   /** Commits that no other branch holds. */
   commits: number
-  /** The branch lives in UAM's own snapshot of the folder and goes with it. */
+  /** The branch lives in UAM's own snapshot of the folder. */
   snapshot: boolean
+  /** More than one chat works in it, so it cannot be removed for one of them. */
+  shared: boolean
   /** Changed files saved earlier, whose chat no longer exists. */
   savedCopy: boolean
   told: boolean
