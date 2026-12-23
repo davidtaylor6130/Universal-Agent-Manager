@@ -1,0 +1,1 @@
+Takes a light and a dark picture of every desktop screen with made-up data: after `npm --prefix UI-V2 ci` in the checkout and with Playwright and its Chromium installed, run `node scripts/gui-capture/capture.mjs <checkout> <output folder outside the repository> [part of a screen name ...]`.
