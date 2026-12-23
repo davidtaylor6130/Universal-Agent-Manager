@@ -2509,7 +2509,16 @@ UAM_TEST(StatePushReconciliationRepairsABypassedToolCallStampAndCatalogueMemo)
 	UAM_ASSERT(uam::StateReconciliationDue());
 	g_observed_state_patch.clear();
 	++uam_test::g_expected_state_cache_divergences;
-	UAM_ASSERT(uam::PushStateUpdateIfChanged(nullptr, app));
+	// One verifying push compares 1 MiB of live text, in the order of a hash table, so this chat may come after the 1.5 MiB
+	// of the selected one. The rest follows 100 ms later each time.
+	bool repaired = uam::PushStateUpdateIfChanged(nullptr, app);
+	for (int slice = 0; !repaired && slice < 2; ++slice)
+	{
+		clock.Advance(std::chrono::milliseconds(100));
+		UAM_ASSERT(uam::StateReconciliationDue());
+		repaired = uam::PushStateUpdateIfChanged(nullptr, app);
+	}
+	UAM_ASSERT(repaired);
 	UAM_ASSERT_EQ(uam::StateSerializer::CacheDivergenceCount(), divergences + 1);
 	nlohmann::json patch = nlohmann::json::parse(g_observed_state_patch)["data"];
 	UAM_ASSERT_EQ(patch["chats"].size(), std::size_t{1});
