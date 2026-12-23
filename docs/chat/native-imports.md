@@ -20,6 +20,7 @@ An imported or refreshed chat holds the whole conversation the provider recorded
 - When Claude Code runs several tools at once, every tool call and every result is kept with its own call.
 - A Claude Code session belongs to the workspace it started in. Changing folder during the session neither hides it from an SSH scan nor refuses it or its sub-chats, locally or over SSH.
 - Claude Code histories are found for a workspace whose path has accented letters, non-Latin scripts or emoji, on this computer and over SSH.
+- A Codex session that begins with a copy of its parent's history, such as a fork or a sub-agent, imports under its own session identity, never its parent's.
 
 **Implementation: Needs verification.** Native tests cover each case with synthetic histories; histories from the live provider CLIs have not been checked.
 

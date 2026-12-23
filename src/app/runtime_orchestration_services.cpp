@@ -1550,7 +1550,7 @@ namespace
 		    uam::managed_parent_history::ValidCollection(input_receipt_owner->managed_parent_input_receipts))
 		{
 			CodexUserTurnProvenance provenance;
-			bool same_scope = false;
+			bool scope_seen = false, same_scope = false;
 			const bool counted = VisitCodexRolloutRecords(records, snapshot_bytes, [&](const std::string& line)
 			{
 				if (uam::strings::TrimAsciiView(line).empty()) return true;
@@ -1561,8 +1561,9 @@ namespace
 					const auto type = uam::nlohmann_json::StringViewOrEmpty(record, "type");
 					const auto payload = record.find("payload");
 					if (payload == record.end() || !payload->is_object()) return true;
-					if (type == "session_meta")
+					if (type == "session_meta" && !scope_seen)
 					{
+						scope_seen = true;
 						const auto native = uam::codex::ValidThreadIdOrEmpty(uam::nlohmann_json::StringViewOrEmpty(*payload, "id"));
 						const auto workspace = uam::nlohmann_json::StringViewOrEmpty(*payload, "cwd");
 						same_scope = native == input_receipt_owner->native_session_id && workspace == input_receipt_owner->workspace_directory &&
@@ -1603,6 +1604,9 @@ namespace
 
 				    if (record_type == "session_meta")
 				    {
+					    // A forked or sub-agent rollout opens with its own session, then copies the parent's history with
+					    // the parent's session record in it. Only the first record says whose rollout this is.
+					    if (metadata_seen) return true;
 					    metadata_seen = true;
 					    chat.native_session_id = uam::codex::ValidThreadIdOrEmpty(uam::nlohmann_json::StringViewOrEmpty(payload, "id"));
 					    if (chat.native_session_id.empty())

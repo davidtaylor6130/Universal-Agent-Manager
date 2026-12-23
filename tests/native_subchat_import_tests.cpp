@@ -401,6 +401,58 @@ UAM_TEST(NativeSubchatImportCodexRolloutsNameTheirParentThread)
 	UAM_ASSERT(spawn_names_child);
 }
 
+UAM_TEST(NativeSubchatImportCodexRolloutsWithCopiedParentHistoryKeepTheirOwnIdentity)
+{
+	SubchatFixture fixture;
+	const fs::path codex = fixture.temp.root / "codex";
+	ScopedEnvVar codex_home{"CODEX_HOME", codex.string()};
+	const std::string workspace = uam::paths::Utf8PathString(fixture.workspace);
+	const std::string& fork_id = kGrandchildId;
+	const auto message = [](const char* role, const std::string& text, const char* time)
+	{
+		return nlohmann::json{{"timestamp", time}, {"type", "response_item"},
+		    {"payload", {{"type", "message"}, {"role", role}, {"content", nlohmann::json::array({{{"type", role == std::string("user") ? "input_text" : "output_text"}, {"text", text}}})}}}};
+	};
+	const auto meta = [](const std::string& id, const std::string& cwd, const char* time, const nlohmann::json& extra)
+	{
+		nlohmann::json payload{{"id", id}, {"timestamp", time}, {"cwd", cwd}, {"originator", "codex_cli_rs"}, {"cli_version", "0.60.0"}};
+		payload.update(extra);
+		return nlohmann::json{{"timestamp", time}, {"type", "session_meta"}, {"payload", payload}};
+	};
+	const auto parent_meta = meta(kParentId, workspace, "2026-11-01T10:00:00Z", {{"source", "cli"}});
+	const auto question = message("user", "Parent request", "2026-11-01T10:00:01Z"), answer = message("assistant", "Parent answer", "2026-11-01T10:00:02Z");
+	const fs::path day = codex / "sessions" / "2026" / "11" / "01";
+	UAM_ASSERT(uam::io::WriteTextFile(day / ("rollout-2026-11-01T10-00-00-" + kParentId + ".jsonl"), JsonLines({parent_meta, question, answer})));
+	// Codex opens a fork or a full-history sub-agent with its own session record, then copies the parent's rollout,
+	// session record included.
+	UAM_ASSERT(uam::io::WriteTextFile(day / ("rollout-2026-11-01T11-00-00-" + fork_id + ".jsonl"), JsonLines({
+	    meta(fork_id, workspace, "2026-11-01T11:00:00Z", {{"source", "cli"}, {"forked_from_id", kParentId}}), parent_meta, question, answer,
+	    message("user", "Fork request", "2026-11-01T11:00:01Z"), message("assistant", "Fork answer", "2026-11-01T11:00:02Z")})));
+	UAM_ASSERT(uam::io::WriteTextFile(day / ("rollout-2026-11-01T12-00-00-" + kChildId + ".jsonl"), JsonLines({
+	    meta(kChildId, workspace, "2026-11-01T12:00:00Z", {{"parent_thread_id", kParentId}, {"thread_source", "subagent"},
+	        {"source", {{"subagent", {{"thread_spawn", {{"parent_thread_id", kParentId}, {"depth", 1}}}}}}}}), parent_meta, question, answer,
+	    message("user", "Child request", "2026-11-01T12:00:01Z"), message("assistant", "Child answer", "2026-11-01T12:00:02Z")})));
+
+	uam::StartupNativeImportService service([](const uam::StartupNativeImportScanRequest&, std::stop_token stop)
+	{
+		return ChatHistorySyncService().DiscoverProviderChatsForFolder({}, nullptr, stop, 0, false, {}, {}, "codex-cli");
+	});
+	const auto imported = fixture.Import(service);
+	UAM_ASSERT_EQ(Joined(imported.errors), std::string{});
+	UAM_ASSERT_EQ(fixture.app.chats.size(), std::size_t{3});
+	fixture.AssertLinked(kChildId, kParentId);
+	const auto load = [&](const std::string& id) { return *ChatRepository::LoadLocalChat(fixture.app.data_root, fixture.Chat(id)->id, true); };
+	UAM_ASSERT_EQ(load(kParentId).messages.back().content, std::string("Parent answer"));
+	const auto fork = load(fork_id);
+	UAM_ASSERT(fork.subagent_parent_chat_id.empty());
+	UAM_ASSERT_EQ(fork.created_at, std::string("2026-11-01T11:00:00Z"));
+	UAM_ASSERT_EQ(fork.messages.front().content, std::string("Parent request"));
+	UAM_ASSERT_EQ(fork.messages.back().content, std::string("Fork answer"));
+	const auto child = load(kChildId);
+	UAM_ASSERT_EQ(child.created_at, std::string("2026-11-01T12:00:00Z"));
+	UAM_ASSERT_EQ(child.messages.back().content, std::string("Child answer"));
+}
+
 UAM_TEST(NativeSubchatImportParentThatFailsStagingLeavesItsQueuedChildForALaterScan)
 {
 	SubchatFixture fixture;
