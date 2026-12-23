@@ -59,8 +59,11 @@ export function useComposerReferences({ chatId, ownerKey, disabled, onBusyChange
     const owned = ++generation.current
     busy.current = false; setPending(null); setError('')
     setReferences(readChatComposerDraft(chatId).references ?? [])
+    // Every pause in typing saves the draft, so its text alone must not render the chat view again.
     const unsubscribe = subscribeChatComposerDraft((id) => {
-      if (id === chatId) setReferences(readChatComposerDraft(chatId).references ?? [])
+      if (id !== chatId) return
+      const next = readChatComposerDraft(chatId).references ?? []
+      setReferences((shown) => JSON.stringify(shown) === JSON.stringify(next) ? shown : next)
     })
     return () => { if (generation.current === owned) generation.current++; unsubscribe(); onBusyChange(false) }
   }, [chatId, ownerKey, onBusyChange])
