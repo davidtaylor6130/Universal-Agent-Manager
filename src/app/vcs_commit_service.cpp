@@ -2488,14 +2488,17 @@ namespace uam
 			}
 
 			/// Git refuses a commit of selected paths mid-merge, so a merge is committed whole: every tracked change, staged or not.
+			/// Submodules are the exception. Git leaves their folders on the old commit after a merge, so `--all` would stage that
+			/// and undo an update the merged branch brought in; they are committed as staged, and those left behind are named.
 			static VcsMergeResult CommitMerge(const VcsCommandRunner& run, const std::string& message)
 			{
 				VcsMergeResult committed;
 				if (!MergeInProgress(run)) { committed.error = "There is no merge in progress to commit."; return committed; }
 				if (!UnmergedFiles(run).empty()) { committed.error = "Resolve every conflicted file and stage it (git add) before committing the merge."; return committed; }
 				const std::string text = uam::strings::Trim(message);
-				std::vector<std::string> args = {"commit", "--all"};
-				if (text.empty()) args.push_back("--no-edit");
+				std::vector<std::string> args = {"-c", "diff.ignoreSubmodules=all", "commit", "--all"};
+				// Without an editor Git would keep the `# Conflicts:` comment it adds to its own message.
+				if (text.empty()) args.insert(args.end(), {"--no-edit", "--cleanup=strip"});
 				else args.insert(args.end(), {"-m", text});
 				const ProcessExecutionResult result = run(args, kVcsMergeTimeoutMs);
 				committed.output = CommandOutputAndError(result);
@@ -2503,6 +2506,10 @@ namespace uam
 				if (!CommandSucceeded(result)) { committed.error = committed.output.empty() ? "The merge could not be committed." : committed.output; return committed; }
 				committed.ok = true;
 				committed.revision = uam::strings::Trim(run({"rev-parse", "--short", "HEAD"}, kVcsCommandTimeoutMs).output);
+				const ProcessExecutionResult behind = run(GitRawDiffArgs({"--ignore-submodules=dirty"}), kVcsCommandTimeoutMs);
+				if (CommandSucceeded(behind))
+					for (const GitRawChange& change : ParseGitRawDiff(behind.output))
+						if (change.Submodule()) committed.remaining_files.push_back(change.path);
 				return committed;
 			}
 

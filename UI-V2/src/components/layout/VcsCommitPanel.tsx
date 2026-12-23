@@ -806,8 +806,11 @@ export function VcsCommitPanel() {
       setTitle('')
       setDescription('')
     }
-    setNoticeTone('success')
-    setNotice(`Merge committed${result.revision ? ` as ${result.revision}` : ''}. Nothing was pushed.`)
+    // Git leaves a submodule's folder on its old commit, and committing that row next would undo the merged update.
+    const submodules = result.remainingFiles ?? []
+    setNoticeTone(submodules.length > 0 ? 'warning' : 'success')
+    setNotice(`Merge committed${result.revision ? ` as ${result.revision}` : ''}. Nothing was pushed.${submodules.length > 0 ? ` ${submodules.length === 1 ? 'This submodule folder is' : 'These submodule folders are'} on a different commit than the merge recorded. Run git submodule update before the next commit, or, if you moved ${submodules.length === 1 ? 'it' : 'one'} yourself, stage it (git add) and commit it.` : ''}`)
+    setNoticeLines(submodules)
     setHistoryEpoch((epoch) => epoch + 1)
     await refresh(selectedVcsType, true)
   }
