@@ -1979,8 +1979,77 @@ static bool SavedImageRetryLaunchAllowed(const AppState& app, const AcpSessionSt
 	return !permission->queued_id.empty() && std::ranges::any_of(session.queued_user_prompts, [&permission](const AcpQueuedUserPromptState& queued) { return queued.id == permission->queued_id && queued.revision == permission->queued_revision && !queued.append_user_message && queued.existing_user_message_index == permission->row_index && queued.text == permission->content && queued.attachments == permission->attachments; });
 }
 
+AcpTurnSnapshot CaptureAcpTurn(const AcpSessionState& session)
+{
+	AcpTurnSnapshot turn;
+	turn.undelivered = session.prompt_request_id == 0 && !session.queued_prompt.empty();
+	turn.processing = session.processing;
+	turn.queued_prompt = session.queued_prompt;
+	turn.queued_skill_spans = session.queued_skill_spans;
+	turn.turn_computer_use_mode = session.turn_computer_use_mode;
+	turn.memory_recall_position = session.memory_recall_position;
+	turn.memory_recall_query = session.memory_recall_query;
+	turn.turn_first_user_message_index = session.turn_first_user_message_index;
+	turn.turn_user_message_index = session.turn_user_message_index;
+	turn.current_assistant_message_index = session.current_assistant_message_index;
+	turn.turn_assistant_message_index = session.turn_assistant_message_index;
+	turn.turn_serial = session.turn_serial;
+	turn.last_settled_turn_serial = session.last_settled_turn_serial;
+	turn.last_turn_outcome = session.last_turn_outcome;
+	turn.last_turn_error = session.last_turn_error;
+	turn.goal_internal_session = session.goal_internal_session;
+	turn.goal_turn_kind = session.goal_turn_kind;
+	turn.goal_turn_model_id = session.goal_turn_model_id;
+	turn.goal_review_turn = session.goal_review_turn;
+	turn.goal_review_scheduled = session.goal_review_scheduled;
+	turn.goal_review_goal_id = session.goal_review_goal_id;
+	turn.goal_review_user_prompt = session.goal_review_user_prompt;
+	turn.goal_review_assistant_text = session.goal_review_assistant_text;
+	turn.goal_review_repair_attempts = session.goal_review_repair_attempts;
+	turn.goal_review_decision = session.goal_review_decision;
+	return turn;
+}
+
+void RestoreAcpTurn(AcpSessionState& session, ChatSession& chat, const AcpTurnSnapshot& turn)
+{
+	session.processing = turn.processing;
+	session.turn_first_user_message_index = turn.turn_first_user_message_index;
+	session.turn_user_message_index = turn.turn_user_message_index;
+	session.current_assistant_message_index = turn.current_assistant_message_index;
+	session.turn_assistant_message_index = turn.turn_assistant_message_index;
+	session.turn_serial = turn.turn_serial;
+	session.goal_internal_session = turn.goal_internal_session;
+	session.goal_turn_kind = turn.goal_turn_kind;
+	session.goal_turn_model_id = turn.goal_turn_model_id;
+	session.goal_review_turn = turn.goal_review_turn;
+	session.goal_review_scheduled = turn.goal_review_scheduled;
+	session.goal_review_goal_id = turn.goal_review_goal_id;
+	session.goal_review_user_prompt = turn.goal_review_user_prompt;
+	session.goal_review_assistant_text = turn.goal_review_assistant_text;
+	session.goal_review_repair_attempts = turn.goal_review_repair_attempts;
+	session.goal_review_decision = turn.goal_review_decision;
+	if (!turn.undelivered) return;
+	session.processing = true;
+	session.goal_internal_session = turn.goal_internal_session && turn.goal_review_turn; // Only a review runs privately; other turns resume the chat's own conversation.
+	session.queued_prompt = turn.queued_prompt;
+	session.queued_skill_spans = turn.queued_skill_spans;
+	session.turn_computer_use_mode = turn.turn_computer_use_mode;
+	session.memory_recall_position = turn.memory_recall_position;
+	session.memory_recall_query = turn.memory_recall_query;
+	// Failing the old transport settled the turn; it is open again.
+	session.last_settled_turn_serial = turn.last_settled_turn_serial;
+	session.last_turn_outcome = turn.last_turn_outcome;
+	session.last_turn_error = turn.last_turn_error;
+	const int first = turn.turn_first_user_message_index >= 0 ? turn.turn_first_user_message_index : turn.turn_user_message_index;
+	for (int index = first; index >= 0 && index <= turn.turn_user_message_index && index < static_cast<int>(chat.messages.size()); ++index)
+	{
+		Message& row = chat.messages[static_cast<std::size_t>(index)];
+		if (row.role == MessageRole::User && row.acp_prompt_not_sent && !row.acp_prompt_discarded) row.interrupted = false;
+	}
+}
+
 bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession& chat, std::string* error_out, const SavedImageRetryPermission* starting_saved_retry,
-    bool defer_until_saved, bool relaunching_review)
+    bool defer_until_saved)
 {
 	if (const char* refusal = chat.AutomationLaunchRefusal())
 	{
@@ -2125,7 +2194,7 @@ bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession
 			// The connection has been closing for the whole budget: return the prompt to the user as unsent.
 			AppendAcpDiagnostic(session, "persistence", "staged_prompt_returned_unsent", "", "", false, 0,
 			    "The remote connection closed before this prompt was sent; send it again.");
-			ReturnUnwrittenRemotePromptAsUnsent(app, session, chat, "The remote connection closed before this prompt was sent; send it again.");
+			ReturnUnwrittenPromptAsUnsent(app, session, chat, "The remote connection closed before this prompt was sent; send it again.");
 			if (error_out != nullptr) *error_out = session.last_error;
 			return false;
 		}
@@ -2462,23 +2531,8 @@ bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession
 	const bool retrying_undelivered_prompt = session.processing && session.prompt_request_id == 0 && !session.queued_prompt.empty();
 	const bool recovering_remote_turn = session.recovering_remote_turn;
 	const bool recovering_remote_process = session.recovering_remote_process;
-	const bool was_processing = session.processing;
-	const std::string pending_prompt = session.queued_prompt;
-	const std::vector<attached_skills::Span> pending_skill_spans = session.queued_skill_spans;
-	const int turn_first_user_message_index = session.turn_first_user_message_index;
-	const int turn_user_message_index = session.turn_user_message_index;
-	const int current_assistant_message_index = session.current_assistant_message_index;
-	const int turn_assistant_message_index = session.turn_assistant_message_index;
-	const int turn_serial = session.turn_serial;
-	const std::string goal_turn_kind = session.goal_turn_kind;
-	const std::string goal_turn_model_id = session.goal_turn_model_id;
-	const bool goal_internal_session = session.goal_internal_session;
-	const bool goal_review_turn = session.goal_review_turn;
-	const bool goal_review_scheduled = session.goal_review_scheduled;
-	const std::string goal_review_goal_id = session.goal_review_goal_id;
-	const std::string goal_review_user_prompt = session.goal_review_user_prompt;
-	const std::string goal_review_assistant_text = session.goal_review_assistant_text;
-	const auto goal_review_decision = session.goal_review_decision;
+	AcpTurnSnapshot turn = CaptureAcpTurn(session);
+	turn.undelivered = retrying_undelivered_prompt;
 
 	PlatformServicesFactory::Instance().process_service.CloseStdioProcessHandles(session);
 	if (recovering_remote_turn || recovering_remote_process)
@@ -2508,38 +2562,13 @@ bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession
 			session.saved_image_retry_turn_serial = saved_retry_serial;
 		}
 		// The selected launch model must survive transport reset before async ownership is captured.
-		session.goal_turn_model_id = goal_turn_model_id;
+		session.goal_turn_model_id = turn.goal_turn_model_id;
 	}
 	if (retrying_undelivered_prompt || recovering_remote_turn || recovering_remote_process)
 	{
-		if (retrying_undelivered_prompt)
-		{
-			session.queued_prompt = pending_prompt;
-			session.queued_skill_spans = pending_skill_spans;
-		}
-		session.processing = was_processing;
+		RestoreAcpTurn(session, chat, turn);
 		session.recovering_remote_turn = recovering_remote_turn;
 		session.recovering_remote_process = recovering_remote_process;
-		session.turn_first_user_message_index = turn_first_user_message_index;
-		session.turn_user_message_index = turn_user_message_index;
-		session.current_assistant_message_index = current_assistant_message_index;
-		session.turn_assistant_message_index = turn_assistant_message_index;
-		session.turn_serial = turn_serial;
-		session.goal_turn_kind = goal_turn_kind;
-		session.goal_turn_model_id = goal_turn_model_id;
-		session.goal_internal_session = goal_internal_session;
-		session.goal_review_turn = goal_review_turn;
-		session.goal_review_scheduled = goal_review_scheduled;
-		session.goal_review_goal_id = goal_review_goal_id;
-		session.goal_review_user_prompt = goal_review_user_prompt;
-		session.goal_review_assistant_text = goal_review_assistant_text;
-		session.goal_review_decision = goal_review_decision;
-	}
-	else if (relaunching_review)
-	{
-		// The resume identity, approval mode and tool access below depend on both.
-		session.goal_internal_session = goal_internal_session;
-		session.goal_review_turn = goal_review_turn;
 	}
 	session.chat_id = chat.id;
 	session.provider_usage.context_usage = {};
@@ -4083,7 +4112,7 @@ bool SendQueuedPromptIfReady(AppState& app, AcpSessionState& session, ChatSessio
 		// budget and cold-launch give-up return theirs. Holding the restored head instead left a hidden prepared prompt
 		// that Resume, Retry and Remove all refused, so the chat stayed held across restarts.
 		if (same_turn && remote)
-			ReturnUnwrittenRemotePromptAsUnsent(app, session, chat, "The remote prompt was not sent because UAM could not confirm it was saved.");
+			ReturnUnwrittenPromptAsUnsent(app, session, chat, "The remote prompt was not sent because UAM could not confirm it was saved.");
 		else if (same_turn) FailAcpTurnOrSession(session, &chat, pending_owned
 		    ? "The prompt is waiting to be saved before it is sent."
 		    : "The chat changed before the prompt was sent.");
@@ -5265,9 +5294,10 @@ void FailAcpTurnOrSession(AcpSessionState& session, ChatSession* chat,
 	session.lifecycle_state = kAcpLifecycleError;
 }
 
-void ReturnUnwrittenRemotePromptAsUnsent(AppState& app, AcpSessionState& session, ChatSession& chat, const std::string& message)
+void ReturnUnwrittenPromptAsUnsent(AppState& app, AcpSessionState& session, ChatSession& chat, const std::string& message)
 {
 	const std::string prompt = session.queued_prompt;
+	const bool turn_unwritten = session.prompt_request_id == 0 && (!prompt.empty() || session.pending_prompt_delivery);
 	session.reconnect_pending = false;
 	session.reconnect_not_before_time_s = 0.0;
 	session.goal_resume_suppressed = true;
@@ -5280,6 +5310,7 @@ void ReturnUnwrittenRemotePromptAsUnsent(AppState& app, AcpSessionState& session
 	{
 		Message& row = chat.messages[static_cast<std::size_t>(index)];
 		if (row.role != MessageRole::User || row.acp_prompt_discarded) continue; // A removed row stays removed.
+		if (!turn_unwritten && !row.acp_prompt_not_sent) continue; // The indices still name the last turn, which was delivered.
 		row.acp_prompt_not_sent = row.interrupted = true;
 		authored_rows = true;
 	}

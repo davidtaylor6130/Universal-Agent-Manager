@@ -495,9 +495,10 @@ namespace
 	void FailRefusedAcpTransport(AppState& app, AcpSessionState& session, ChatSession& chat, const std::string& refusal)
 	{
 		if (session.prompt_request_id == 0 && !session.queued_prompt.empty())
-			ReturnUnwrittenRemotePromptAsUnsent(app, session, chat, refusal);
+			ReturnUnwrittenPromptAsUnsent(app, session, chat, refusal);
 		if (session.queued_user_prompts.empty()) InvalidateAcpTransport(app, session, chat, refusal);
 		else HoldAcpTransportForExplicitRecovery(app, session, chat, refusal);
+		RecordAcpStartupFailure(app, session, chat, refusal, false);
 	}
 }
 
@@ -627,8 +628,8 @@ void HandleAcpResponse(AppState& app, AcpSessionState& session, ChatSession& cha
 		// A refusal of the account or client is the same for every workspace on this computer: record it once for the
 		// provider and host so automatic launches stop asking until it expires or the user retries. Recorded only once
 		// the provider's own handler has declined the error, so a recovery it owns leaves no block behind.
-		if (const account_refusal::Kind refusal = account_refusal::ClassifyAcpError(method, has_code, code, error_message);
-		    refusal != account_refusal::Kind::None && app.provider_model_catalog != nullptr)
+		const account_refusal::Kind refusal = account_refusal::ClassifyAcpError(method, has_code, code, error_message);
+		if (refusal != account_refusal::Kind::None && app.provider_model_catalog != nullptr)
 		{
 			const ProviderProfile* profile = ProviderProfileStore::FindById(app.provider_profiles, session.provider_id);
 			const std::string notice = ProviderRuntimeRegistry::ResolveById(session.provider_id).AccountRefusalNotice(
@@ -652,7 +653,10 @@ void HandleAcpResponse(AppState& app, AcpSessionState& session, ChatSession& cha
 		if (method == uam::acp_methods::kInitialize ||
 		    (id != 0 && id == session.session_setup_request_id))
 		{
-			InvalidateAcpTransport(app, session, chat, formatted_error);
+			// A provider that is not signed in, or refuses this account, refuses every start until the user acts.
+			if (refusal != account_refusal::Kind::None && session.managed_agent_run_id.empty())
+				FailRefusedAcpTransport(app, session, chat, formatted_error);
+			else InvalidateAcpTransport(app, session, chat, formatted_error);
 			return;
 		}
 		if (method == uam::acp_methods::kSessionSetConfigOption && id == session.reasoning_change_request_id)

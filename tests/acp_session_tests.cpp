@@ -12659,6 +12659,144 @@ UAM_TEST(AcpResumeSetupContinuesPreservedQueuedPromptsInOrder)
 	PlatformServicesFactory::Instance().process_service.CloseStdioProcessHandles(*raw_session);
 }
 
+#if !defined(_WIN32)
+namespace
+{
+	/// <summary>A local Gemini chat started through a stand-in command, whose failures are chosen per test.</summary>
+	struct StartingProviderFixture
+	{
+		TempDir temp{"uam-starting-provider"};
+		ScopedEnvVar home{"HOME", temp.root.string()};
+		ScopedEnvVar path{"PATH", temp.root.string() + ":/usr/bin:/bin"};
+		fs::path launches = temp.root / "launches";
+		fs::path received = temp.root / "received";
+		fs::path photo = temp.root / "photo.png";
+		uam::AppState app;
+		std::string error;
+
+		/// <param name="failure">Shell run for each line the provider reads, or before reading when it starts with "exit".</param>
+		/// <param name="failing_launches">How many launches fail before the stand-in answers normally.</param>
+		StartingProviderFixture(const std::string& failure, int failing_launches)
+		{
+			const fs::path shim = temp.root / "gemini";
+			UAM_ASSERT(uam::io::WriteTextFile(shim,
+			    "#!/bin/sh\n[ \"$1\" = --version ] && { echo 0.41.0; exit 0; }\n"
+			    "echo launch >> '" + launches.string() + "'\ncount=$(wc -l < '" + launches.string() + "')\n"
+			    "failing=0; [ \"$count\" -le " + std::to_string(failing_launches) + " ] && failing=1\n" +
+			    (failure.starts_with("exit") ? "[ $failing = 1 ] && " + failure + "\n" : std::string{}) +
+			    "while IFS= read -r line; do\n"
+			    "id=$(printf '%s' \"$line\" | sed -n 's/^{\"id\":\\([0-9]*\\),.*/\\1/p')\n" +
+			    (failure.starts_with("exit") ? std::string{} : "if [ $failing = 1 ]; then " + failure + "; continue; fi\n") +
+			    "case \"$line\" in\n"
+			    "*'\"method\":\"initialize\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"promptCapabilities\":{\"image\":true}}}}\\n' \"$id\";;\n"
+			    "*'\"method\":\"session/new\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"sessionId\":\"started-session\"}}\\n' \"$id\";;\n"
+			    "*'\"method\":\"session/prompt\"'*) printf '%s\\n' \"$line\" >> '" + received.string() + "';;\n"
+			    "esac\ndone\n"));
+			std::error_code permission_error;
+			fs::permissions(shim, fs::perms::owner_all, fs::perm_options::replace, permission_error);
+			UAM_ASSERT(!permission_error);
+			UAM_ASSERT(uam::io::WriteTextFile(photo, std::string("\x89PNG\r\n\x1a\n", 8) + "photo bytes"));
+			app.data_root = temp.root / "data";
+			app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+			ChatSession chat;
+			chat.id = "starting-provider";
+			chat.provider_id = "gemini-cli";
+			chat.workspace_directory = temp.root.string();
+			app.chats.push_back(std::move(chat));
+			UAM_ASSERT(ChatRepository::SaveChat(app.data_root, app.chats.front()));
+		}
+		~StartingProviderFixture()
+		{
+			SettleAppBackgroundWork(app);
+			uam::FastStopAcpSessionsForExit(app);
+		}
+
+		ChatSession& Chat() { return app.chats.front(); }
+		uam::AcpSessionState& Session() { return *app.acp_sessions.front(); }
+		int Launches() const
+		{
+			const std::string log = fs::exists(launches) ? ReadFile(launches) : std::string{};
+			return static_cast<int>(std::ranges::count(log, '\n'));
+		}
+		void Send()
+		{
+			MessageAttachment attachment;
+			attachment.id = "photo";
+			attachment.name = "photo.png";
+			attachment.kind = "image";
+			attachment.path = photo.string();
+			UAM_ASSERT(uam::SendAcpPrompt(app, Chat().id, "Describe the photo.", {}, {attachment}, false, &error));
+		}
+		bool PollUntil(const std::function<bool()>& done, double seconds = 20.0)
+		{
+			const double limit = uam::GetAppTimeSeconds() + seconds;
+			while (!done() && uam::GetAppTimeSeconds() < limit)
+			{
+				(void)uam::PollAllAcpSessions(app);
+				(void)uam::FlushPendingChatSaves(app);
+				std::this_thread::sleep_for(std::chrono::milliseconds(5));
+			}
+			return done();
+		}
+	};
+
+	constexpr const char* kRejectStart = "printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{\"code\":-32603,\"message\":\"Setup broke\"}}\\n' \"$id\"";
+}
+
+UAM_TEST(AcpMessageSentAgainAfterAFailedStartKeepsItsAttachmentAndIsNotMarkedUnsent)
+{
+	// A refused setup, a stray output line, an exit before the first answer and a start that never answers.
+	for (const std::string failure : {std::string(kRejectStart), std::string("echo stray output"), std::string("exit 1"), std::string(":")})
+	{
+		StartingProviderFixture fixture(failure, 1);
+		if (failure == ":") fixture.app.settings.acp_setup_inactivity_timeout_seconds = 1;
+		fixture.Send();
+		UAM_ASSERT(fixture.PollUntil([&] { return fs::exists(fixture.received) && ReadFile(fixture.received).ends_with('\n'); }));
+		UAM_ASSERT_EQ(fixture.Launches(), 2);
+		const std::string received = ReadFile(fixture.received);
+		UAM_ASSERT(received.find("Describe the photo.") != std::string::npos);
+		UAM_ASSERT(received.find("photo.png") != std::string::npos || received.find("\"type\":\"image\"") != std::string::npos);
+		UAM_ASSERT(fixture.PollUntil([&] { return !fixture.Chat().messages.front().acp_prompt_not_sent; }));
+		UAM_ASSERT(!fixture.Chat().messages.front().interrupted);
+		UAM_ASSERT(fixture.Session().processing && fixture.Session().last_error.empty());
+		UAM_ASSERT_EQ(fixture.Session().turn_user_message_index, 0);
+	}
+}
+
+UAM_TEST(AcpRepeatedStartupFailureStopsAndReturnsTheMessageWithQueuedInputHeld)
+{
+	struct Case { std::string failure; int launches; };
+	const std::string sign_in = "printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{\"code\":-32000,\"message\":\"Authentication required\"}}\\n' \"$id\"";
+	for (const Case& test : {Case{kRejectStart, 3}, Case{"echo stray output", 3}, Case{"exit 1", 2}, Case{":", 3}, Case{sign_in, 1}})
+	{
+		StartingProviderFixture fixture(test.failure, 1000);
+		if (test.failure == ":") fixture.app.settings.acp_setup_inactivity_timeout_seconds = 1;
+		std::string goal_id;
+		UAM_ASSERT(uam::GoalService::CreateGoal(fixture.app, fixture.Chat().id, "Describe every photo.", 0, &goal_id));
+		UAM_ASSERT(uam::GoalService::SetActiveGoal(fixture.app, fixture.Chat().id, goal_id));
+		fixture.Send();
+		UAM_ASSERT(fixture.PollUntil([&] { return fixture.Launches() > 0 || !fixture.Session().processing; }));
+		UAM_ASSERT(uam::SendAcpPrompt(fixture.app, fixture.Chat().id, "Then the next one.", {}, {}, true, &fixture.error));
+		UAM_ASSERT(fixture.PollUntil([&] { return !fixture.Session().processing && !fixture.Session().reconnect_pending && !fixture.Session().running; }));
+		// Nothing starts again until the person acts.
+		(void)fixture.PollUntil([] { return false; }, 1.5);
+		UAM_ASSERT_EQ(fixture.Launches(), test.launches);
+		UAM_ASSERT(!fixture.Session().last_error.empty());
+		UAM_ASSERT_EQ(fixture.Session().lifecycle_state, std::string("error"));
+		UAM_ASSERT(uam::GoalService::FindActiveGoal(fixture.app, fixture.Chat().id) == nullptr);
+		UAM_ASSERT_EQ(fixture.Chat().goals.front().status, GoalStatus::Blocked);
+		UAM_ASSERT(fixture.Session().queue_held);
+		UAM_ASSERT_EQ(fixture.Session().queued_user_prompts.size(), static_cast<std::size_t>(1));
+		const std::optional<ChatSession> saved = ChatRepository::LoadLocalChat(fixture.app.data_root, fixture.Chat().id);
+		UAM_ASSERT(saved && saved->messages.size() == 1 && saved->messages.front().acp_prompt_not_sent && saved->messages.front().interrupted);
+		UAM_ASSERT(saved->acp_queue_held && saved->acp_dispatched_queued_prompt_count == 0);
+		UAM_ASSERT_EQ(saved->acp_queued_prompts.size(), static_cast<std::size_t>(1));
+		UAM_ASSERT_EQ(saved->acp_queued_prompts.front().text, std::string("Then the next one."));
+	}
+}
+
+#endif
+
 UAM_TEST(AcpSetupInactivityTimeoutStopsAndReconnectsWithoutDroppingQueuedWork)
 {
 	TempDir temp("uam-acp-setup-timeout");

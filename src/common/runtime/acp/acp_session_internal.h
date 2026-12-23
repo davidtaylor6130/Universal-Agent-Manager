@@ -435,10 +435,42 @@ bool RestoreRemoteLaunchAgentPolicy(const AppState& app, AcpSessionState& sessio
 void RecordRemoteBuiltInTurnAgentPolicy(const AcpSessionState& session, ChatSession& chat);
 bool SavedImageRetrySourceMatches(const AppState& app, const AcpSessionState& session, const ChatSession& chat, const SavedImageRetryPermission& permission);
 void RevokeSavedImageRetry(AcpSessionState& session);
+/// The turn a session owns, kept while its provider process is replaced before the turn's message was written.
+struct AcpTurnSnapshot
+{
+	bool undelivered = false; // The message still waits to be written, so a fresh process may take the turn over.
+	bool processing = false;
+	std::string queued_prompt;
+	std::vector<attached_skills::Span> queued_skill_spans;
+	bool turn_computer_use_mode = false;
+	std::optional<std::size_t> memory_recall_position;
+	std::string memory_recall_query;
+	int turn_first_user_message_index = -1;
+	int turn_user_message_index = -1;
+	int current_assistant_message_index = -1;
+	int turn_assistant_message_index = -1;
+	int turn_serial = 0;
+	int last_settled_turn_serial = 0;
+	std::string last_turn_outcome;
+	std::string last_turn_error;
+	bool goal_internal_session = false;
+	std::string goal_turn_kind;
+	std::string goal_turn_model_id;
+	bool goal_review_turn = false;
+	bool goal_review_scheduled = false;
+	std::string goal_review_goal_id;
+	std::string goal_review_user_prompt;
+	std::string goal_review_assistant_text;
+	int goal_review_repair_attempts = 0;
+	decltype(AcpSessionState::goal_review_decision) goal_review_decision;
+};
+AcpTurnSnapshot CaptureAcpTurn(const AcpSessionState& session);
+/// Gives the captured turn back to the session after its transport was reset. An undelivered turn runs again, so its
+/// messages are no longer marked interrupted.
+void RestoreAcpTurn(AcpSessionState& session, ChatSession& chat, const AcpTurnSnapshot& turn);
 // Only send admission opts into defer_until_saved; other callers launch and report errors synchronously.
-// relaunching_review keeps the session's goal review private and read-only when an exit already settled its turn.
 bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession& chat, std::string* error_out = nullptr, const SavedImageRetryPermission* starting_saved_retry = nullptr,
-    bool defer_until_saved = false, bool relaunching_review = false);
+    bool defer_until_saved = false);
 /// <summary>Apply the same captured instructions and current MCP authority to initial and replacement setup.</summary>
 bool DecorateAcpSessionSetupRequest(AppState& app, AcpSessionState& session, std::string_view method,
     const std::string& cwd, nlohmann::json& request);
@@ -578,9 +610,13 @@ void RestorePendingPromptDelivery(AcpSessionState& session, ChatSession& chat);
 /// A remote prompt that never reached the connection keeps reconnecting this long before it returns as unsent,
 /// so a short network loss still recovers by itself.
 inline constexpr double kUntransportedPromptReconnectBudgetSeconds = 60.0;
-/// Gives up a remote prompt that was never written to its connection, staged or not: its rows become interrupted
+/// Gives up a prompt that was never written to its provider, staged or not: its rows become interrupted
 /// unsent rows, no prepared copy of it stays in the queue, input queued behind it is held, and the turn ends.
-void ReturnUnwrittenRemotePromptAsUnsent(AppState& app, AcpSessionState& session, ChatSession& chat, const std::string& message);
+void ReturnUnwrittenPromptAsUnsent(AppState& app, AcpSessionState& session, ChatSession& chat, const std::string& message);
+/// Records a provider that failed before it was given the waiting message. It is started again after a growing delay,
+/// up to a fixed number of failures in a row; then, or at once without retry, the message returns as unsent, input
+/// queued behind it is held, an active goal is blocked and the error stays.
+void RecordAcpStartupFailure(AppState& app, AcpSessionState& session, ChatSession& chat, const std::string& message, bool retry = true);
 void CompletePromptTurn(AcpSessionState& session, std::string_view lifecycle_state);
 bool QueueGoalInternalPrompt(AppState& app, AcpSessionState& session, ChatSession& chat,
                              const std::string& prompt, bool review_turn,
