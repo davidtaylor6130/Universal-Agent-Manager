@@ -126,4 +126,9 @@ describe('one common style', () => {
       expect(value('.uam-menu-select__trigger', property), property).toBe(value('.uam-field', property))
     }
   })
+
+  it('sets lists in messages in from the text around them', () => {
+    const conversation = source('./components/chat/conversation.css')
+    for (const list of ['ul', 'ol']) expect(conversation).toMatch(new RegExp(`\\.conversation-turn__body \\.prose-msg ${list} \\{[^}]*padding-left: 36px`))
+  })
 })
