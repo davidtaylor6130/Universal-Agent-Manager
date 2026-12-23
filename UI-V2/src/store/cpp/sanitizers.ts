@@ -2047,7 +2047,9 @@ export function sanitizeProviderAvailability(value: unknown): ProviderAvailabili
     if (!isRecord(item) || typeof item.providerId !== 'string' || typeof item.executionHostId !== 'string' || typeof item.enabled !== 'boolean') return undefined
     const providerId = normalizeCliProviderIdAlias(item.providerId)
     const executionHostId = item.executionHostId.trim() || 'local'
-    if (!SUPPORTED_CLI_PROVIDER_IDS.includes(providerId) || !/^[a-zA-Z0-9_-]{1,64}$/.test(executionHostId)) return undefined
+    if (!/^[a-zA-Z0-9_-]{1,64}$/.test(executionHostId)) return undefined
+    // Native keeps switches for providers this build leaves out; one of those must not discard everyone else's.
+    if (!SUPPORTED_CLI_PROVIDER_IDS.includes(providerId)) continue
     entries.set(JSON.stringify([providerId, executionHostId]), { providerId, executionHostId, enabled: item.enabled })
   }
   return [...entries.values()]

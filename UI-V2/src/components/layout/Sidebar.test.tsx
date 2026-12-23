@@ -61,6 +61,24 @@ describe('Sidebar', () => {
     } finally { act(() => root.unmount()) }
   })
 
+  it('offers a provider turned off on this computer while another computer has it on', () => {
+    const off = (executionHostId: string) => ({ providerId: 'antigravity-cli', executionHostId, enabled: false })
+    const executionHosts = useAppStore.getState().executionHosts
+    useAppStore.setState({
+      providers: [{ id: 'antigravity-cli', name: 'Antigravity CLI' }, { id: 'claude-cli', name: 'Claude Code' }] as ReturnType<typeof useAppStore.getState>['providers'],
+      executionHosts: [{ id: 'local', label: 'This computer', transport: 'local' }, { id: 'lab', label: 'Lab', transport: 'ssh' }] as ReturnType<typeof useAppStore.getState>['executionHosts'],
+      providerAvailability: [off('local')],
+    })
+    const host = document.createElement('div'), root = createRoot(host)
+    act(() => root.render(<Sidebar />))
+    const offered = () => host.querySelector('[data-testid="chat-search"]')!.getAttribute('data-providers')
+    try {
+      expect(offered()).toBe('antigravity-cli,claude-cli')
+      act(() => useAppStore.setState({ providerAvailability: [off('local'), off('lab')] }))
+      expect(offered()).toBe('claude-cli')
+    } finally { act(() => root.unmount()); useAppStore.setState({ executionHosts }) }
+  })
+
   it('distinguishes a failed deep search from no matches and retries', async () => {
     vi.useFakeTimers()
     const requests: string[] = []
