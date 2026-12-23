@@ -1791,4 +1791,17 @@ namespace uam::io
 	{
 		return AtomicWriteFileWithBackup(path, content);
 	}
+
+	/// <summary>Makes earlier renames and new names in these folders durable. Windows writes them through already.</summary>
+	inline bool SyncDirectories(const std::vector<std::filesystem::path>& directories)
+	{
+#if !defined(_WIN32)
+		AtomicWriteResult synced;
+		for (const std::filesystem::path& directory : directories)
+			if (uam::paths::PathExistsNoThrow(directory) && !SyncAtomicWriteDirectory(directory, synced)) return false;
+#else
+		(void)directories;
+#endif
+		return true;
+	}
 } // namespace uam::io

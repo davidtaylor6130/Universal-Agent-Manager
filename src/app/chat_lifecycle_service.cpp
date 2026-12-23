@@ -569,19 +569,6 @@ namespace
 		    ". Chats and workspaces cannot be deleted while it is there; to give up that earlier deletion, move the file elsewhere and choose Try again.";
 	}
 
-	/// <summary>Makes earlier renames and new names in these folders durable. Windows writes them through already.</summary>
-	bool SyncDirectories(const std::vector<std::filesystem::path>& directories)
-	{
-#if !defined(_WIN32)
-		uam::io::AtomicWriteResult synced;
-		for (const std::filesystem::path& directory : directories)
-			if (uam::paths::PathExistsNoThrow(directory) && !uam::io::SyncAtomicWriteDirectory(directory, synced)) return false;
-#else
-		(void)directories;
-#endif
-		return true;
-	}
-
 	/// <summary>Gives the staging folder its own name for a saved file. Saved files are replaced, never edited, so sharing
 	/// the content is as good as a copy; a volume without hard links gets a synced copy.</summary>
 	bool StageSavedFile(const std::filesystem::path& source, const std::filesystem::path& staged)
@@ -667,7 +654,7 @@ namespace
 				if (!StageDeletedChat(app.data_root, staging_root, chat)) return false;
 			if (!folder_ids.empty() && !ChatFolderStore::Save(staging_root, app.folders)) return false;
 			// Shared files are already on disk; their new names must be too before the record counts on them.
-			if (!SyncDirectories({AppPaths::UamChatsRootPath(staging_root), AppPaths::UamChatSummariesRootPath(staging_root), staging_root})) return false;
+			if (!uam::io::SyncDirectories({AppPaths::UamChatsRootPath(staging_root), AppPaths::UamChatSummariesRootPath(staging_root), staging_root})) return false;
 			nlohmann::json encoded = {
 			    {"version", 2},
 			    {"complete", true},
@@ -3179,7 +3166,7 @@ bool uam::PersistCommittedDeletion(WorkspaceDeletionTask& task)
 	if (!task.committed || task.metadata_persisted) return true;
 	task.released_transcripts.clear();
 	std::vector<std::string>& failures = task.commit_failures;
-	if (!task.folder_ids.empty()) (void)SyncDirectories({task.snapshot.data_root});
+	if (!task.folder_ids.empty()) (void)uam::io::SyncDirectories({task.snapshot.data_root});
 	if (task.tombstones_saved) (void)SaveRelinkedChats(task.snapshot.data_root, task.relinked_saves, task.newer_relinked_saves, failures);
 	else task.relinked_saves.clear();
 	if (!task.relinked_saves.empty()) return false;
