@@ -942,7 +942,28 @@ namespace uam
 			    uam::strings::NonEmptyOrFallback(label, uam::strings::NonEmptyOrFallback(WorktreeNameComponent(chat.id), "chat"));
 		}
 
-		/// Avoids both filesystem and branch collisions without adding IDs to readable names.
+		std::filesystem::path SavedWorktreesRoot(const std::filesystem::path& data_root) { return data_root / "worktrees" / "saved"; }
+
+		/// Folders that other chats work in, also when nothing is there now: a removed worktree can come back to its place.
+		std::set<std::string> WorktreeFoldersOfOtherChats(const AppState& app, const std::string& chat_id, std::stop_token stop)
+		{
+			std::set<std::string> folders;
+			const auto add = [&](const ChatSession& other)
+			{
+				if (other.id == chat_id || !uam::paths::IsControllerLocalWorkspace(other)) return;
+				for (const std::string* directory : {&other.workspace_worktree_directory, &other.workspace_directory})
+					// Only UAM's own folders matter. Resolving others could wait for a drive that is offline.
+					if (directory->find("worktrees") != std::string::npos) folders.insert(*directory);
+			};
+			for (const ChatSession& other : app.chats) add(other);
+			// Async operation snapshots contain only the target chat; consult persisted metadata too.
+			for (const ChatSession& other : ChatRepository::LoadLocalChatSummariesReadOnly(app.data_root, stop)) add(other);
+			std::set<std::string> keys;
+			for (const std::string& directory : folders) keys.insert(WorktreeFolderKey(uam::paths::PathFromUtf8(directory)));
+			return keys;
+		}
+
+		/// Avoids filesystem and branch collisions, and places that saved changes or another chat return to, without adding IDs to readable names.
 		bool ChooseWorktreeName(const AppState& app, const std::filesystem::path& source,
 		    const std::filesystem::path& repository, const ChatSession& chat, std::string& name,
 		    std::filesystem::path& worktree, std::string& error, std::stop_token stop = {})
@@ -976,12 +997,18 @@ namespace uam
 				prefix = agent + "-" + std::to_string(suffix);
 			}
 			const std::string base = prefix + preferred.substr(separator);
+			const std::set<std::string> other_chats = WorktreeFoldersOfOtherChats(app, chat.id, stop);
+			const auto awaited = [&](const std::filesystem::path& path)
+			{
+				const std::string key = WorktreeFolderKey(path);
+				return other_chats.contains(key) || uam::paths::PathExistsNoThrow(SavedWorktreesRoot(app.data_root) / key);
+			};
 			for (int suffix = 1; suffix < 10000; ++suffix)
 			{
 				name = base + (suffix == 1 ? "" : "-" + std::to_string(suffix));
 				if (!PhysicalWorktreeRootForChat(app, source, name, worktree, error)) return false;
 				bool collision = uam::paths::PathExistsNoThrow(worktree) ||
-				    uam::paths::PathExistsNoThrow(WorktreeRootForChat(app, source, name));
+				    uam::paths::PathExistsNoThrow(WorktreeRootForChat(app, source, name)) || awaited(worktree);
 				for (const std::string& branch : branches)
 				{
 					if (branch == name || branch.starts_with(name + "/") || name.starts_with(branch + "/")) collision = true;
@@ -3346,8 +3373,6 @@ namespace uam
 			return true;
 		}
 
-		std::filesystem::path SavedWorktreesRoot(const std::filesystem::path& data_root) { return data_root / "worktrees" / "saved"; }
-
 		std::string SavedWorktreeRef(const std::string& id) { return "refs/uam/saved/" + id; }
 
 		std::optional<SavedWorktreeChanges> ReadSavedWorktreeChanges(const std::filesystem::path& folder)
@@ -3369,12 +3394,38 @@ namespace uam
 			saved.files_tree = field("filesTree");
 			saved.staged_tree = field("stagedTree");
 			saved.saved_at = field("savedAt");
+			saved.worktree_token = field("worktreeToken");
 			if (value.contains("files") && value["files"].is_array())
 				for (const nlohmann::json& name : value["files"]) if (name.is_string()) saved.files.push_back(name.get<std::string>());
 			saved.file_count = value.value("fileCount", nlohmann::json(0)).is_number_unsigned() ? value["fileCount"].get<std::size_t>() : 0;
 			if (saved.worktree.empty() || saved.repository.empty() || saved.branch_name.empty() || !IsGitObjectId(saved.head_sha) ||
 			    !IsGitObjectId(saved.files_tree) || !IsGitObjectId(saved.staged_tree) || WorktreeFolderKey(saved.worktree) != id) return std::nullopt;
 			return saved;
+		}
+
+		/// Kept in a worktree's Git record and in the copy made from it. The folder alone does not tell whose copy it is: another worktree can have stood there.
+		constexpr const char* kWorktreeTokenFile = "uam-worktree-token";
+
+		std::string ReadWorktreeToken(const std::filesystem::path& worktree)
+		{
+			std::string admin, token;
+			if (!uam::paths::PathExistsNoThrow(worktree / ".git") || !GitOutput(worktree, "rev-parse --absolute-git-dir", &admin) ||
+			    !uam::io::TryReadTextFile(uam::paths::PathFromUtf8(admin) / kWorktreeTokenFile, token)) return {};
+			return uam::strings::Trim(token);
+		}
+
+		bool WriteWorktreeToken(const std::filesystem::path& worktree, const std::string& token)
+		{
+			std::string admin;
+			return GitOutput(worktree, "rev-parse --absolute-git-dir", &admin) && uam::io::AtomicWriteFile(uam::paths::PathFromUtf8(admin) / kWorktreeTokenFile, token + "\n");
+		}
+
+		/// The copy that an interrupted save or restore of this very worktree left. Never one saved from another worktree.
+		std::optional<SavedWorktreeChanges> LeftoverCopyOfWorktree(const std::filesystem::path& data_root, const std::filesystem::path& worktree)
+		{
+			std::optional<SavedWorktreeChanges> copy = ReadSavedWorktreeChanges(SavedWorktreesRoot(data_root) / WorktreeFolderKey(worktree));
+			if (copy && (copy->worktree_token.empty() || ReadWorktreeToken(worktree) != copy->worktree_token)) copy.reset();
+			return copy;
 		}
 
 		/// One entry of a worktree, compared by everything UAM must be able to put back.
@@ -3602,10 +3653,10 @@ namespace uam
 		    current.administrative_directory != candidate.administrative_directory || current.branch_name != candidate.branch_name ||
 		    current.head_sha != candidate.head_sha || current.activity_at != candidate.activity_at || (!answered_state.empty() && work.state != answered_state)) return false;
 		std::filesystem::path tombstone;
-		if (!MoveWorktreeAside(data_root, source_root, current.directory, [&](const std::filesystem::path& moved) { return IsInState(moved, work.state); }, tombstone, stop_token)) return false;
 		// The person chose to lose what is in it, which includes a copy left by a save that did not finish.
-		if (!answered_state.empty())
-			if (const std::optional<SavedWorktreeChanges> copy = ReadSavedWorktreeChanges(SavedWorktreesRoot(data_root) / WorktreeFolderKey(current.directory))) (void)RemoveSavedWorktreeChanges(*copy);
+		const std::optional<SavedWorktreeChanges> copy = answered_state.empty() ? std::nullopt : LeftoverCopyOfWorktree(data_root, current.directory);
+		if (!MoveWorktreeAside(data_root, source_root, current.directory, [&](const std::filesystem::path& moved) { return IsInState(moved, work.state); }, tombstone, stop_token)) return false;
+		if (copy) (void)RemoveSavedWorktreeChanges(*copy);
 		if (tombstone_out != nullptr) *tombstone_out = tombstone;
 		else (void)FinishWorktreeTombstone(tombstone, stop_token);
 		return true;
@@ -3637,6 +3688,11 @@ namespace uam
 		const std::string id = WorktreeFolderKey(worktree);
 		const std::filesystem::path root = uam::paths::AbsolutePathNoThrow(SavedWorktreesRoot(data_root)).lexically_normal();
 		const std::filesystem::path partial = root / (id + ".partial"), checkout = partial / "checkout", folder = root / id;
+		if (uam::paths::PathExistsNoThrow(folder / "copy.json") && !LeftoverCopyOfWorktree(data_root, worktree))
+		{
+			error = "Files saved from another worktree that stood in this folder are still kept in " + uam::paths::PortablePathString(folder) + ". The whole worktree was kept.";
+			return false;
+		}
 		const auto status = [&](const std::filesystem::path& directory, std::string& text)
 		{
 			const ProcessExecutionResult result = RunCommand(BuildGitCommandInDirectory(directory, "--no-optional-locks status --porcelain=v1 -z --no-renames --untracked-files=all"), kVcsCommandTimeoutMs, stop_token);
@@ -3688,14 +3744,20 @@ namespace uam
 			if (after != before) { error = changed_since; return false; }
 			error = "The saved copy could not be stored.";
 			if (!RemoveScratchCheckout(checkout) || !GitCommand(source_root, "update-ref " + SavedWorktreeRef(id) + " " + current.head_sha, &error, stop_token)) return false;
-			// A copy already here is from a save that stopped before its worktree was removed, and this one replaces it.
+			std::string token = ReadWorktreeToken(worktree);
+			if (token.empty())
+			{
+				token = PlatformServicesFactory::Instance().process_service.GenerateUuid();
+				if (token.empty() || !WriteWorktreeToken(worktree, token)) return false;
+			}
+			// A copy already here is from a save of this worktree that stopped before removing it, and this one replaces it.
 			std::error_code ec;
 			std::filesystem::remove(folder / "copy.json", ec);
 			if (ec || !uam::paths::RemoveTreeWithoutFollowingLinksNoThrow(folder)) return false;
 			std::filesystem::rename(partial, folder, ec);
 			const nlohmann::json copy = {{"version", 1}, {"worktree", uam::paths::Utf8PathString(worktree)}, {"repository", uam::paths::Utf8PathString(uam::paths::AbsolutePathNoThrow(source_root))},
 			    {"branch", current.branch_name}, {"commit", current.head_sha}, {"filesTree", files_tree}, {"stagedTree", staged_tree},
-			    {"fileCount", work.changed_count}, {"files", work.changed}, {"savedAt", uam::time::IsoUtcTimestampNow()}};
+			    {"fileCount", work.changed_count}, {"files", work.changed}, {"savedAt", uam::time::IsoUtcTimestampNow()}, {"worktreeToken", token}};
 			return !ec && uam::io::AtomicWriteFile(folder / "copy.json", copy.dump(2) + "\n") && ReadSavedWorktreeChanges(folder).has_value();
 		}();
 		if (!saved)
@@ -3759,6 +3821,8 @@ namespace uam
 		    GitCommand(saved.repository, "worktree add --force " + uam::shell::EscapeArg(uam::paths::Utf8PathString(checkout)) + " " + uam::shell::EscapeArg(saved.branch_name), &error, stop_token) &&
 		    GitOutput(checkout, "rev-parse HEAD", &head, &error, stop_token) && head == saved.head_sha &&
 		    RebuildWorktree(checkout, saved.folder, saved.files_tree, staged_tree, error, stop_token) &&
+		    // Should UAM stop before the copy is removed, the worktree still knows it as its own.
+		    (saved.worktree_token.empty() || WriteWorktreeToken(checkout, saved.worktree_token)) &&
 		    MakeRoomForWorktree(saved.worktree) && uam::paths::CreateDirectoriesNoThrow(saved.worktree.parent_path()) && OwnedAncestorsAreRealDirectories(saved.worktree.parent_path(), data_root) &&
 		    GitCommand(saved.repository, "worktree move " + uam::shell::EscapeArg(uam::paths::Utf8PathString(checkout)) + " " + uam::shell::EscapeArg(uam::paths::Utf8PathString(saved.worktree)), &error);
 		if (!restored)
@@ -3977,8 +4041,17 @@ namespace uam
 
 		if (RefuseSharedWorktreeMutation(app, chat, WorktreePathFromStatus(result.status), &result.message, true)) return result;
 
-		// Also a copy whose folder is still there, left by a save or restore that did not finish.
-		const std::optional<SavedWorktreeChanges> saved = ReadSavedWorktreeChanges(SavedWorktreesRoot(app.data_root) / WorktreeFolderKey(WorktreePathFromStatus(result.status)));
+		// Also a copy whose folder is still there, left by a save or restore that did not finish. One saved from another chat's worktree stays.
+		const std::filesystem::path worktree = WorktreePathFromStatus(result.status);
+		const bool away = !uam::paths::PathExistsNoThrow(worktree / ".git");
+		std::optional<SavedWorktreeChanges> saved = away ? SavedChangesInPlaceOfWorktree(app.data_root, chat) : LeftoverCopyOfWorktree(app.data_root, worktree);
+		if (saved && away)
+		{
+			// A snapshot repository belongs to one chat. Chats of the same Git repository are told apart by their branch.
+			const std::filesystem::path source = SourcePathFromStatusOrChat(app, chat, result.status);
+			if (!SamePhysicalPath(saved->repository, result.status.managed_repository ? ManagedRepositoryRoot(app, source, chat.id) : source) ||
+			    (!result.status.managed_repository && saved->branch_name != chat.workspace_branch_name)) saved.reset();
+		}
 		std::string save_error;
 		if (!ClearWorktreeIsolation(app, chat, result.status, &save_error, m_cleanup_hook_for_tests, false, answered_state))
 		{

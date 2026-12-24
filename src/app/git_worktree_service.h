@@ -169,6 +169,8 @@ namespace uam
 		std::string files_tree;
 		std::string staged_tree;
 		std::string saved_at;
+		/// Names the worktree it was saved from, in case another one has stood in the same folder.
+		std::string worktree_token;
 		std::vector<std::string> files;
 		std::size_t file_count = 0;
 	};
