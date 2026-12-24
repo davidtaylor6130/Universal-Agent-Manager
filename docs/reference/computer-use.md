@@ -154,7 +154,7 @@ checkpoints. Pause or Stop prevents subsequent work, but it cannot retract input
 already delivered to the operating system. UAM does not claim a global Escape
 key or global emergency hotkey.
 
-The composer's Pause and Resume send `setComputerUseControl` with `paused` or
+Pause and Resume in the composer's Computer use tab send `setComputerUseControl` with `paused` or
 `running`. Resuming a chat whose control file has no window writes `armed`.
 UAM refuses both when Computer Use is off or the file already says `stopped`.
 While paused, `computer_action` is refused and `computer_observe` waits up to 45

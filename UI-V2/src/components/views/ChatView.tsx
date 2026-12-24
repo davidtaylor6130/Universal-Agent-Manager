@@ -59,7 +59,7 @@ import { MenuItem, Notice, ViewportMenu, type NoticeTone } from '../ui'
 import { CustomIcon } from '../shared/CustomIcon'
 import { ChatBranchPicker } from '../chat/ChatBranchPicker'
 import { composerWorkspaceName } from '../../utils/workspacePresentation'
-import { AlertTriangle, ArrowDown, AtSign, CircleAlert, FolderGit2, CornerUpLeft, GitBranch, Brain, BookOpen, ChevronRight, CornerUpRight, Cpu, Eye, FileText, LoaderCircle, MessageSquare, MessageSquareDashed, MousePointer2, Paperclip, Pencil, Shield, Square, Target, X } from 'lucide-react'
+import { AlertTriangle, ArrowDown, AtSign, CircleAlert, FolderGit2, CornerUpLeft, GitBranch, Brain, BookOpen, ChevronRight, CornerUpRight, Cpu, Eye, FileText, History, LoaderCircle, MessageSquare, MessageSquareDashed, MousePointer2, Paperclip, Pause, Pencil, Play, Shield, Square, Target, X } from 'lucide-react'
 import { MEMORY_LEVEL_OPTIONS, memoryLevelInForce, memoryLevelLabel, type MemoryLevel } from '../../types/memory'
 import { Button, ConfirmDialog, Dialog, IconButton, Reveal, Tooltip, motionAllowed, scaledMs, usePresence } from '../ui'
 import { messageMotionPhase, type MessageMotionPhase } from '../chat/messageMotion'
@@ -4539,6 +4539,19 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                 <IconButton size="sm" icon={<Square size={11} aria-hidden />} label="Stop goal" disabled={goalSubmitting} onClick={handlePauseGoal} />}
             </div>}
             <div className="uam-composer-tabs__end">
+              {/* Leftmost, so the tabs beside it keep their place when Computer Use starts or ends. */}
+              {COMPUTER_USE_ENABLED && <ComposerTab open={showComposer && computerUseMode && computerUseControlledByUam}>
+                <div className="uam-composer-side-controls uam-composer-side-controls--neutral" role="group" aria-label="Computer use">
+                  <span className="uam-composer-side-controls__pill">
+                    <MousePointer2 size={12} aria-hidden />
+                    <span className="truncate">{computerUsePaused ? 'Computer use paused' : 'Computer use'}</span>
+                  </span>
+                  <Tooltip label={computerUsePaused ? 'Resume computer use' : 'Pause computer use'}>
+                    <Button type="button" size="sm" variant="ghost" className="uam-composer-pause" leadingIcon={computerUsePaused ? <Play size={12} aria-hidden /> : <Pause size={12} aria-hidden />} aria-label={computerUsePaused ? 'Resume computer use' : 'Pause computer use'} onClick={() => void toggleComputerUsePause()}>{computerUsePaused ? 'Resume' : 'Pause'}</Button>
+                  </Tooltip>
+                  <IconButton size="sm" icon={<History size={14} aria-hidden />} label="Computer use history" onClick={() => setComputerUseHistoryOpen(true)} />
+                </div>
+              </ComposerTab>}
               <ComposerTab open={questionInComposer}>
                 <div className="uam-composer-side-controls" role="group" aria-label="Question">
                   <span className="uam-composer-side-controls__pill" title="The agent is waiting for your answer">
@@ -4843,8 +4856,6 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
               onSelectPermissionMode={(modeId) => void selectPermissionMode(modeId)}
               onToggleComputerUseMode={() => void setComputerUseActive(!computerUseMode)}
               {...(COMPUTER_USE_ENABLED ? {
-                computerUsePaused,
-                onToggleComputerUsePause: computerUseControlledByUam ? () => void toggleComputerUsePause() : undefined,
                 onOpenComputerUseHistory: computerUseControlledByUam && (computerUseMode || computerUseHistory.some(describeComputerUseEntry)) ? () => setComputerUseHistoryOpen(true) : undefined,
               } : {})}
               onSelectMemoryLevel={(level) => void setSessionMemoryLevel(session.id, level)}

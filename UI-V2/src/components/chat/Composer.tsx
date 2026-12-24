@@ -2,7 +2,7 @@ import { COMPUTER_USE_ENABLED, COPILOT_ENABLED, CUSTOM_ACP_ENABLED } from '../..
 // ComposerToolbar: message input toolbar with model/mode pickers and
 // ComposerIcon SVG sprite. Extracted from ChatView.tsx (MO-3).
 import { KeyboardEvent as ReactKeyboardEvent, RefObject, type ReactNode, type CSSProperties, useEffect, useLayoutEffect, useId, useRef, useState } from 'react'
-import { Folder, Pencil, SquarePen, GitBranch, ArrowUp, SquareTerminal, Plus, Target, ClipboardList, Cpu, Brain, ShieldAlert, ShieldCheck, Sparkles, Mic, MousePointer2, Square, Paperclip, ChevronRight, CornerUpRight, History, ListPlus, Pause, Play } from 'lucide-react'
+import { Folder, Pencil, SquarePen, GitBranch, ArrowUp, SquareTerminal, Plus, Target, ClipboardList, Cpu, Brain, ShieldAlert, ShieldCheck, Sparkles, Mic, MousePointer2, Square, Paperclip, ChevronRight, CornerUpRight, History, ListPlus } from 'lucide-react'
 import { useAppStore, type AcpBinding, type AcpConfigOption } from '../../store/useAppStore'
 import type { Provider } from '../../types/provider'
 import {
@@ -213,7 +213,6 @@ export function ComposerToolbar({
   uamAgents,
   computerUseMode,
   computerUseAwaitingTarget,
-  computerUsePaused = false,
   memoryLevel,
   memoryLevelInForce,
   defaultMemoryLevel,
@@ -234,7 +233,6 @@ export function ComposerToolbar({
   onSelectUamAgent,
   onSelectPermissionMode,
   onToggleComputerUseMode,
-  onToggleComputerUsePause,
   onOpenComputerUseHistory,
   onSelectMemoryLevel,
   onToggleSmallModelMode,
@@ -291,7 +289,6 @@ export function ComposerToolbar({
   uamAgents: ComposerUamAgent[]
   computerUseMode: boolean
   computerUseAwaitingTarget: boolean
-  computerUsePaused?: boolean
   memoryLevel: MemoryLevel
   /** What the chosen level gives this chat now; only Default can differ. */
   memoryLevelInForce: MemoryLevel
@@ -313,8 +310,6 @@ export function ComposerToolbar({
   onSelectUamAgent: (agentId: string) => void
   onSelectPermissionMode: (modeId: string) => void
   onToggleComputerUseMode: () => void
-  /** Absent while the provider's own controls apply. */
-  onToggleComputerUsePause?: () => void
   /** Absent when this chat has no Computer Use history. */
   onOpenComputerUseHistory?: () => void
   onSelectMemoryLevel: (level: MemoryLevel) => void
@@ -686,23 +681,7 @@ export function ComposerToolbar({
       ) : <>
       <fieldset style={{ border: 0, padding: 0, margin: 0 }} className="animate-fade-in uam-composer-status-chips flex min-w-0 flex-1 items-center gap-2 overflow-x-auto">
         {goalArmed && <ActiveModeChip label="Goal: next message" compactLabel="Goal" icon={<Target size={12} aria-hidden style={{ color: 'var(--purple)' }} />} onClear={onToggleGoal} />}
-        {COMPUTER_USE_ENABLED && computerUseMode && <ActiveModeChip label={computerUsePaused ? 'Computer use: paused' : computerUseAwaitingTarget ? 'Computer use: asks before each app' : 'Computer use'} compactLabel={computerUsePaused ? 'Computer paused' : 'Computer'} icon={<MousePointer2 size={12} aria-hidden style={{ color: computerUsePaused ? 'var(--text-3)' : 'var(--accent)' }} />} onClear={onToggleComputerUseMode} />}
-        {COMPUTER_USE_ENABLED && computerUseMode && onToggleComputerUsePause && <Tooltip label={computerUsePaused ? 'Resume computer use' : 'Pause computer use'}><Button
-          variant="ghost"
-          size="sm"
-          leadingIcon={computerUsePaused ? <Play size={12} aria-hidden /> : <Pause size={12} aria-hidden />}
-          aria-label={computerUsePaused ? 'Resume computer use' : 'Pause computer use'}
-          onClick={onToggleComputerUsePause}
-          className="uam-composer-action uam-composer-pause inline-flex h-[26px] shrink-0 items-center gap-1.5 px-2 text-xs"
-          style={chipStyle}
-        >{computerUsePaused ? 'Resume' : 'Pause'}</Button></Tooltip>}
-        {COMPUTER_USE_ENABLED && computerUseMode && onOpenComputerUseHistory && <IconButton
-          icon={<History size={14} aria-hidden />}
-          label="Computer use history"
-          size="sm"
-          onClick={onOpenComputerUseHistory}
-          className="uam-composer-action h-[26px] w-[26px] shrink-0"
-        />}
+        {COMPUTER_USE_ENABLED && computerUseMode && <ActiveModeChip label={computerUseAwaitingTarget ? 'Computer use: asks before each app' : 'Computer use'} compactLabel="Computer" icon={<MousePointer2 size={12} aria-hidden style={{ color: 'var(--accent)' }} />} onClear={onToggleComputerUseMode} />}
         {featurePreference === 'provider' && providerPlanActive && <ComposerChoice label="Provider mode" chipLabel="Provider Plan" value={providerModeId ?? 'default'} icon={<ClipboardList size={12} aria-hidden />} options={providerModes.map((mode) => ({ value: mode.id, label: mode.name, description: mode.description }))} onChange={onSelectProviderMode} disabled={modelDisabled} />}
         <ComposerChoice
           label="Permissions"

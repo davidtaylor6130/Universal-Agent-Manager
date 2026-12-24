@@ -5841,7 +5841,7 @@ describe('ChatView', () => {
     host.remove()
   })
 
-  it('pauses and resumes Computer Use beside its chip and lists what the agent did', async () => {
+  it('pauses and resumes Computer Use from its composer tab and lists what the agent did', async () => {
     const setSessionComputerUseControl = vi.fn((id: string, state: 'armed' | 'running' | 'paused' | 'stopped') => {
       useAppStore.setState((current) => ({
         sessions: current.sessions.map((session) => session.id === id ? { ...session, computerUse: { enabled: true, state, history: session.computerUse?.history ?? [] } } : session),
@@ -5868,13 +5868,22 @@ describe('ChatView', () => {
     act(() => root.render(<Chat />))
     const button = (label: string) => host.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)
 
+    const tab = () => host.querySelector<HTMLElement>('.uam-composer-tabs__end > [role="group"][aria-label="Computer use"]')
+    const chip = () => host.querySelector('[data-mode-chip^="Computer use"]')!.outerHTML
+    const runningChip = chip()
+    expect(tab()!.classList.contains('uam-composer-side-controls--neutral')).toBe(true)
+    expect(tab()!.textContent).toBe('Computer usePause')
+    expect(Array.from(tab()!.querySelectorAll('button')).map((item) => item.getAttribute('aria-label'))).toEqual(['Pause computer use', 'Computer use history'])
+    // The bottom bar keeps only the chip.
+    expect(host.querySelectorAll('.uam-composer-toolbar [aria-label="Pause computer use"], .uam-composer-toolbar [aria-label="Computer use history"]')).toHaveLength(0)
     expect(button('Pause computer use')!.textContent).toBe('Pause')
     act(() => button('Pause computer use')!.focus())
     expect(document.body.querySelector('[role="tooltip"]')?.textContent).toContain('Pause computer use')
     await act(async () => { button('Pause computer use')!.click(); await Promise.resolve() })
     expect(button('Resume computer use')!.textContent).toBe('Resume')
     expect(setSessionComputerUseControl).toHaveBeenLastCalledWith('chat-1', 'paused')
-    expect(host.querySelector('[data-mode-chip="Computer use: paused"]')?.textContent).toContain('Computer paused')
+    expect(tab()!.textContent).toBe('Computer use pausedResume')
+    expect(chip()).toBe(runningChip)
     expect(button('Pause computer use')).toBeNull()
 
     setSessionComputerUseControl.mockResolvedValueOnce({ ok: false, error: 'Computer Use has already ended for this chat.' } as never)
@@ -5893,7 +5902,7 @@ describe('ChatView', () => {
     expect(rows()[3]).toContain('Allowed Notes')
     act(() => document.body.querySelector<HTMLButtonElement>('button[aria-label="Close Computer use history"]')!.click())
 
-    // The chip and its buttons go when control ends, so the history stays in the composer options.
+    // The chip and the tab go when control ends, so the history stays in the composer options.
     act(() => useAppStore.setState((state) => ({ sessions: state.sessions.map((session) => ({ ...session, computerUseEnabled: false, computerUse: { ...session.computerUse!, enabled: false, state: 'stopped' as const } })) })))
     expect(button('Pause computer use')).toBeNull()
     openComposerOptions(host)
@@ -5916,6 +5925,21 @@ describe('ChatView', () => {
     expect(host.querySelector('[data-mode-chip^="Computer use"]')).toBeTruthy()
     expect(host.querySelector('button[aria-label="Pause computer use"]')).toBeNull()
     expect(host.querySelector('button[aria-label="Computer use history"]')).toBeNull()
+    expect(host.querySelector('[role="group"][aria-label="Computer use"]')).toBeNull()
+    act(() => root.unmount())
+    host.remove()
+  })
+
+  it('keeps the Computer Use tab left of the side-chat tab', () => {
+    useAppStore.setState((state) => ({
+      sessions: state.sessions.map((session) => ({ ...session, computerUseEnabled: true, computerUseEffectiveBackend: 'uam' as const, temporaryParentChatId: 'parent' })),
+    }))
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
+    const labels = () => Array.from(host.querySelector('.uam-composer-tabs__end')!.children).map((child) => child.getAttribute('aria-label'))
+    expect(labels()).toEqual(['Computer use', 'Side chat'])
     act(() => root.unmount())
     host.remove()
   })
