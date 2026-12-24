@@ -516,6 +516,35 @@ UAM_TEST(ManagedSubagentRestartRequiredEffortInheritanceIsScopedToEffectiveModel
 	}
 }
 
+UAM_TEST(ManagedSubagentInheritsTheSavedEffortOfItsParentsModel)
+{
+	const std::map<std::string, std::string> choices = {{"effort", "high"}, {"thinking", "on"}};
+	const std::map<std::string, std::string> without_effort = {{"thinking", "on"}};
+	const auto child_choices = [&](const std::string& model, const std::optional<std::string>& effort)
+	{
+		ManagedControlFixture fixture;
+		const auto workspace = fixture.temp.root / "workspace";
+		fs::create_directories(workspace);
+		fixture.app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+		auto& root = fixture.app.chats.front();
+		root.provider_id = "opencode-cli";
+		root.model_id = "vendor/parent-model";
+		root.provider_option_choices = choices;
+		root.workspace_directory = workspace.string();
+		std::string run_id, error;
+		if (!uam::AgentRunScheduler::Enqueue(fixture.app, "root", {}, "plan", "Inspect.", &run_id, &error, "opencode-cli", model, false, effort))
+			throw TestFailure(error);
+		const auto saved = ChatRepository::LoadLocalChat(fixture.app.data_root, fixture.app.chats.back().id);
+		UAM_ASSERT(saved.has_value());
+		UAM_ASSERT(fixture.app.chats.front().provider_option_choices == choices);
+		return saved->provider_option_choices;
+	};
+	UAM_ASSERT(child_choices("", std::nullopt) == choices);
+	UAM_ASSERT(child_choices("vendor/parent-model", std::nullopt) == choices);
+	UAM_ASSERT(child_choices("vendor/other-model", std::nullopt).empty());
+	UAM_ASSERT(child_choices("", std::string{}) == without_effort);
+}
+
 UAM_TEST(ManagedSubagentFinishedEpochPersistsAndLegacyRecordsRemainUnknown)
 {
 	ManagedControlFixture fixture;
