@@ -1960,6 +1960,72 @@ describe('ChatView', () => {
     try { expect(closed.toggle().getAttribute('aria-expanded')).toBe('false') } finally { closed.close() }
   })
 
+  it('starts a worktree checkpoint closed before its changes are read, and never closes it by itself', async () => {
+    const status = { available: true, vcsTypes: ['git' as const], activeVcsType: 'git' as const, workspaceDirectory: '/tmp/project', branchOrRevision: 'main', changedFiles: [{ path: 'src/after.ts', status: 'M', staged: false, additions: 3, deletions: 2, binary: false }], lineStatsReady: true, warning: '', error: '' }
+    let finishRead!: (value: typeof status) => void
+    const read = new Promise<typeof status>((resolve) => { finishRead = resolve })
+    useAppStore.setState((state) => ({
+      repositoryReviewBySessionId: {},
+      getVcsCommitStatus: vi.fn(() => read),
+      sessions: state.sessions.map((session) => ({ ...session, workspaceDirectory: '/tmp/project', workspaceIsolationKind: 'gitWorktree' })),
+      messages: { ...state.messages, 'chat-1': state.messages['chat-1'].map((message) => message.role === 'assistant' ? { ...message, checkpointSha: 'a'.repeat(40) } : message) },
+      acpBindingBySessionId: { ...state.acpBindingBySessionId, 'chat-1': { ...state.acpBindingBySessionId['chat-1'], processing: false, lifecycleState: 'ready', pendingPermission: null, pendingUserInput: null, processingStartedAtMs: null, turnSerial: 2 } },
+    }))
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    try {
+      await act(async () => { root.render(<ChatView session={useAppStore.getState().sessions[0]} />); await Promise.resolve() })
+      const toggle = () => host.querySelector<HTMLButtonElement>('[aria-label="Review changes"] button[aria-expanded]')!
+      const rollback = () => Array.from(host.querySelectorAll<HTMLButtonElement>('[aria-label="Review changes"] button')).find((button) => button.textContent === 'Roll back turn')
+      expect(toggle().getAttribute('aria-expanded')).toBe('false')
+      expect(toggle().textContent).toBe('Changes from this chat')
+      expect(rollback()).toBeUndefined()
+      openChangesCard(host)
+      const focused = rollback()!
+      act(() => focused.focus())
+      await act(async () => { finishRead(status); await read })
+      expect(toggle().getAttribute('aria-expanded')).toBe('true')
+      expect(toggle().textContent).toContain('1 changed file')
+      expect(host.querySelector('[aria-label="Review changes"] [role="tree"]')).not.toBeNull()
+      expect(document.activeElement).toBe(focused)
+    } finally {
+      act(() => root.unmount())
+      host.remove()
+    }
+  })
+
+  it('keeps focus on a worktree checkpoint heading when its first read fails', async () => {
+    const failed = { available: false, vcsTypes: [], activeVcsType: 'git' as const, workspaceDirectory: '', branchOrRevision: '', changedFiles: [], lineStatsReady: true, warning: '', error: 'The remote runner request failed.' }
+    let finishRead!: (value: typeof failed) => void
+    const read = new Promise<typeof failed>((resolve) => { finishRead = resolve })
+    useAppStore.setState((state) => ({
+      repositoryReviewBySessionId: {},
+      getVcsCommitStatus: vi.fn(() => read),
+      sessions: state.sessions.map((session) => ({ ...session, workspaceDirectory: '/tmp/project', workspaceIsolationKind: 'gitWorktree' })),
+      messages: { ...state.messages, 'chat-1': state.messages['chat-1'].map((message) => message.role === 'assistant' ? { ...message, checkpointSha: 'a'.repeat(40) } : message) },
+      acpBindingBySessionId: { ...state.acpBindingBySessionId, 'chat-1': { ...state.acpBindingBySessionId['chat-1'], processing: false, lifecycleState: 'ready', pendingPermission: null, pendingUserInput: null, processingStartedAtMs: null, turnSerial: 2 } },
+    }))
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    try {
+      await act(async () => { root.render(<ChatView session={useAppStore.getState().sessions[0]} />); await Promise.resolve() })
+      const toggle = host.querySelector<HTMLButtonElement>('[aria-label="Review changes"] button[aria-expanded]')!
+      act(() => toggle.focus())
+      await act(async () => { finishRead(failed); await read })
+      expect(host.querySelector('[aria-label="Review changes"] [role="alert"]')?.textContent).toContain('Changes did not load')
+      expect(document.activeElement).toBe(toggle)
+      // A failed read is always shown, so the heading cannot close it.
+      expect(toggle.getAttribute('aria-disabled')).toBe('true')
+      act(() => toggle.click())
+      expect(toggle.getAttribute('aria-expanded')).toBe('true')
+    } finally {
+      act(() => root.unmount())
+      host.remove()
+    }
+  })
+
   it('shows no summary for a workspace that simply has no repository', async () => {
     const status = { available: false, vcsTypes: [], activeVcsType: 'git' as const, workspaceDirectory: '/tmp/project', branchOrRevision: '', changedFiles: [], lineStatsReady: true, warning: 'No Git or SVN repository detected for this workspace.', error: '' }
     useAppStore.setState((state) => ({
@@ -10779,6 +10845,7 @@ describe('ChatView', () => {
     document.body.appendChild(host)
     const root = createRoot(host)
     act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
+    openChangesCard(host)
 
     const rollback = Array.from(document.body.querySelectorAll<HTMLButtonElement>('button'))
       .find((button) => button.textContent === 'Roll back turn')
@@ -10827,6 +10894,7 @@ describe('ChatView', () => {
     document.body.appendChild(host)
     const root = createRoot(host)
     act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
+    openChangesCard(host)
     await act(async () => { Array.from(host.querySelectorAll('button')).find((button) => button.textContent === 'Roll back turn')?.click(); await Promise.resolve(); await Promise.resolve() })
 
     const dialog = document.body.querySelector('[role="alertdialog"]')!

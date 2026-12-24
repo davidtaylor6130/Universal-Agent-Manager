@@ -479,6 +479,9 @@ export function cliFromOwnInstaller(state?: { installMethod?: string; installedV
   return state?.installMethod === 'unknown' && Boolean(state.installedVersion)
 }
 
+/** The package manager behind an install method. UAM starts one install at a time with each, so a second one is refused. */
+export const cliInstallManager = (installMethod = 'npm') => installMethod.startsWith('homebrew-') ? 'homebrew' : installMethod
+
 /** Shown wherever a confirmed-missing CLI stops a chat. */
 export function missingCliMessage(name: string): string {
   return `${name} is not installed or not on PATH. A desktop app alone is not enough. Check Settings > CLI Version.`
