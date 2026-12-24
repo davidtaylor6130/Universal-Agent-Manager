@@ -4160,8 +4160,11 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
               {!chatWorking && !historyIncomplete && (repositoryChanges || (isGitWorktree && latestAssistantMessage?.checkpointSha)) && (() => {
                 const files = repositoryChanges && !repositoryChanges.error ? repositoryChanges.changedFiles : []
                 const totals = changedLineTotals(files)
-                const collapsible = files.length > 0
+                // Only a failed read is always open. Before the first read a worktree chat has its checkpoint to show already.
+                const collapsible = files.length > 0 || !repositoryChanges
                 const open = !collapsible || changesOpenFor === session.id
+                // The checkpoint shows the toggle before the first read, so it stays, with its focus, when that read fails.
+                const hasToggle = collapsible || Boolean(isGitWorktree && latestAssistantMessage?.checkpointSha)
                 const heading = (
                   <span className="flex min-w-0 flex-wrap items-baseline gap-x-2">
                     <span>Changes from this chat</span>
@@ -4181,9 +4184,9 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                   style={{ border: '1px solid var(--border)', background: 'var(--surface)' }}
                 >
                   <div className="uam-changes-card__header">
-                    {collapsible ? (
-                      <RowButton className="uam-changes-card__toggle" aria-expanded={open} aria-controls={changesPanelId} onClick={() => setChangesOpenFor(open ? '' : session.id)}>
-                        <ChevronRight className="uam-tree-chevron" data-open={open} size={14} aria-hidden style={{ color: 'var(--text-3)' }} />
+                    {hasToggle ? (
+                      <RowButton className="uam-changes-card__toggle" aria-expanded={open} aria-disabled={!collapsible || undefined} aria-controls={changesPanelId} onClick={() => { if (collapsible) setChangesOpenFor(open ? '' : session.id) }}>
+                        {collapsible && <ChevronRight className="uam-tree-chevron" data-open={open} size={14} aria-hidden style={{ color: 'var(--text-3)' }} />}
                         {heading}
                       </RowButton>
                     ) : <div className="uam-changes-card__toggle">{heading}</div>}
