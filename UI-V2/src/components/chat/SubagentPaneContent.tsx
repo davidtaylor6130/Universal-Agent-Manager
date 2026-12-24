@@ -1,3 +1,4 @@
+import { sessionById } from '../../utils/sessionIndex'
 import { useEffect, useRef, useState } from 'react'
 import { usePassiveHistoryWindow } from './usePassiveHistoryWindow'
 import { useAppStore } from '../../store/useAppStore'
@@ -45,7 +46,7 @@ type NativeConversationProps = { parent?: Session; chatId: string; autoFocus?: b
 export function NativeConversation(props: NativeConversationProps) {
   const { parent, chatId } = props
   const child = useAppStore(state => {
-    const candidate = state.sessions.find(session => session.id === chatId)
+    const candidate = sessionById(state.sessions, chatId)
     return candidate && (parent ? subagentParentFor(candidate, state.sessions)?.id === parent.id : hasNativeSubagentLineage(candidate) && !subagentParentFor(candidate, state.sessions)) ? candidate : undefined
   })
   return <NativeConversationContent key={JSON.stringify([props.navigationKey, chatId, readIdentity(parent), readIdentity(child)])} {...props} child={child} />

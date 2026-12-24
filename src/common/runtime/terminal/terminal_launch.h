@@ -148,6 +148,10 @@ namespace uam
 			const ExecutionRoutingDecision routing = AdmitExecutionRouting(app, chat, true);
 			if (routing.status == ExecutionRoutingStatus::Waiting || routing.status == ExecutionRoutingStatus::Invalid)
 			{
+				terminal.host_admission_wait = RepositoryCheckHeldForRouting(app, chat.id);
+				terminal.repository_check_held = !terminal.host_admission_wait.empty();
+				terminal.host_admission_run_anyway_offered = terminal.repository_check_held &&
+				    HostAdmissionClassForChat(nullptr, chat) == host_admission::WorkClass::Interactive;
 				terminal.last_error.clear();
 				terminal.should_launch = true;
 				return true;
@@ -174,22 +178,27 @@ namespace uam
 			{
 				terminal.host_admission_wait = admission.message;
 				terminal.host_admission_run_anyway_offered = admission.run_anyway_offered;
+				terminal.repository_check_held = false;
 				terminal.last_error.clear();
 				terminal.should_launch = true;
 				return true;
 			}
-			terminal.host_admission_wait.clear();
-			terminal.host_admission_run_anyway_offered = false;
-			terminal.host_admission_run_anyway = false;
 		}
 		std::string repository_error;
 		const RepositoryRouteLaunchState repository = PrepareRepositoryRouteLaunch(app, chat, repository_error);
-		if (repository == RepositoryRouteLaunchState::Pending)
+		if (repository == RepositoryRouteLaunchState::Pending || repository == RepositoryRouteLaunchState::Held)
 		{
+			terminal.host_admission_wait = repository_error;
+			terminal.repository_check_held = repository == RepositoryRouteLaunchState::Held;
+			terminal.host_admission_run_anyway_offered = terminal.repository_check_held &&
+			    HostAdmissionClassForChat(nullptr, chat) == host_admission::WorkClass::Interactive;
 			terminal.last_error.clear();
 			terminal.should_launch = true;
 			return true;
 		}
+		terminal.host_admission_wait.clear();
+		terminal.host_admission_run_anyway_offered = false;
+		terminal.host_admission_run_anyway = false;
 		if (repository == RepositoryRouteLaunchState::Failed)
 			return FailCliTerminalStart(terminal, CliTerminalLifecycleState::Stopped, repository_error);
 		const ExecutionHost* execution_host =

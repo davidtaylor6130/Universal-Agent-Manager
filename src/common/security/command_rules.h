@@ -61,6 +61,7 @@ struct Rule
 	std::string provider_id; // Empty: every provider.
 	std::string workspace;   // Empty: every workspace; otherwise this folder and everything inside it.
 	bool enabled = true;
+	bool operator==(const Rule&) const = default;
 };
 
 struct Context

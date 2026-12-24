@@ -101,6 +101,7 @@ export function Dialog({
   const presence = useOverlayState()
   const active = open && presence !== 'closed'
   const dialogRef = useRef<HTMLDivElement | null>(null)
+  const descriptionRef = useRef<HTMLDivElement>(null)
   const latest = useRef({ onClose, onEscape, busy, dismissible, returnFocusTo, finalFocus, initialFocusRef })
   latest.current = { onClose, onEscape, busy, dismissible, returnFocusTo, finalFocus, initialFocusRef }
 
@@ -164,6 +165,16 @@ export function Dialog({
     if (!focused || !dialog.contains(focused) || (focused as HTMLButtonElement).disabled || focused.getAttribute('aria-disabled') === 'true') dialog.focus()
   }, [active, busy])
 
+  // A confirmation's message scrolls in a short window; it joins the Tab order only while there is something to scroll.
+  useEffect(() => {
+    const text = descriptionRef.current
+    if (!open || !text || typeof ResizeObserver === 'undefined') return
+    const measure = () => { if (text.scrollHeight > text.clientHeight + 1 && getComputedStyle(text).overflowY === 'auto') text.tabIndex = 0; else text.removeAttribute('tabindex') }
+    const observer = new ResizeObserver(measure)
+    observer.observe(text)
+    return () => observer.disconnect()
+  }, [open])
+
   const accessibleTitle = label ?? (typeof title === 'string' ? title : undefined)
   return (
     <Overlay open={open} zIndex={zIndex} className={cx('uam-dialog-layer', overlayClassName)} onBackdropMouseDown={() => { if (!busy && dismissible) onClose() }}>
@@ -186,7 +197,7 @@ export function Dialog({
           {icon && <span className={cx('uam-dialog__icon', iconClassName)} aria-hidden>{icon}</span>}
           <div className="uam-dialog__heading">
             <h2 id={titleId} className="uam-dialog__title">{title}</h2>
-            {description != null && <div id={descriptionId} className="uam-dialog__description">{description}</div>}
+            {description != null && <div ref={descriptionRef} id={descriptionId} className="uam-dialog__description">{description}</div>}
           </div>
           {headerActions}
           {closeButton && <IconButton icon={<X size={16} />} label={closeLabel ?? `Close ${accessibleTitle ?? 'dialog'}`} disabled={busy} onClick={onClose} />}

@@ -142,7 +142,7 @@ UAM_TEST(ComputePoolReleasesOnCompleteFailStopDeathAndDeletion)
 			PlatformServicesFactory::Instance().process_service.StopStdioProcess(running, true);
 			PlatformServicesFactory::Instance().process_service.CloseStdioProcessHandles(running);
 			std::erase_if(fixture.app.acp_sessions, [&](const std::unique_ptr<uam::AcpSessionState>& session) { return session.get() == &running; });
-			std::erase_if(fixture.app.chats, [](const ChatSession& chat) { return chat.id == "running"; });
+			fixture.app.chats.erase_if([](const ChatSession& chat) { return chat.id == "running"; });
 		}
 		fixture.Tick(waiting);
 		UAM_ASSERT(PoolFixture::Delivered(waiting));

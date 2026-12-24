@@ -50,6 +50,7 @@ class ClaudeCliProviderRuntime final : public IProviderRuntime
 	/// The steer frame carries text only, so a steer with attachments keeps stop-then-send.
 	bool SupportsAcpSteeringAttachments() const override { return false; }
 	nlohmann::json OnAcpBuildSteer(uam::AcpSessionState& session, int request_id, const std::string& prompt, std::string& out_method) const override;
+	bool ReportsMissingConversation(std::string_view error_text) const override;
 	bool SupportsSavedImageRetry(const uam::AcpSessionState& session) const override;
 	bool SupportsRemoteOwnedImageRetry(const uam::AcpSessionState& session) const override;
 	nlohmann::json OnAcpBuildCancel(const uam::AcpSessionState& session, int request_id, std::string& out_method) const override;

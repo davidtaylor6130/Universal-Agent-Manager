@@ -61,7 +61,7 @@ UAM_TEST(WorkspaceVcsContextReadsOnlyLocalGitBranchesAndDetachedCommit)
 	UAM_ASSERT(RunGitForTest(repo, "branch feature/base"));
 	UAM_ASSERT(RunGitForTest(repo, "tag excluded-tag"));
 	UAM_ASSERT(RunGitForTest(repo, "update-ref refs/remotes/origin/excluded HEAD"));
-	const uam::WorkspaceVcsContext attached = uam::ReadWorkspaceVcsContext(repo, true, false);
+	const uam::WorkspaceVcsContext attached = uam::ReadWorkspaceVcsContext(repo, VcsSwitches(true, false));
 	UAM_ASSERT(attached.error.empty());
 	UAM_ASSERT_EQ(attached.vcs, "git");
 	UAM_ASSERT(!attached.detached);
@@ -76,7 +76,7 @@ UAM_TEST(WorkspaceVcsContextReadsOnlyLocalGitBranchesAndDetachedCommit)
 	}
 	UAM_ASSERT(found);
 	UAM_ASSERT(RunGitForTest(repo, "checkout --detach HEAD"));
-	const uam::WorkspaceVcsContext detached = uam::ReadWorkspaceVcsContext(repo, true, false);
+	const uam::WorkspaceVcsContext detached = uam::ReadWorkspaceVcsContext(repo, VcsSwitches(true, false));
 	UAM_ASSERT(detached.error.empty());
 	UAM_ASSERT(detached.detached);
 	UAM_ASSERT(detached.current_branch.empty());
@@ -105,7 +105,7 @@ UAM_TEST(WorkspaceVcsContextListsNewestCommitBranchFirst)
 		UAM_ASSERT(RunGitForTest(repo, "commit -am newer"));
 	}
 	UAM_ASSERT(RunGitForTest(repo, "checkout aaa-older"));
-	const uam::WorkspaceVcsContext context = uam::ReadWorkspaceVcsContext(repo, true, false);
+	const uam::WorkspaceVcsContext context = uam::ReadWorkspaceVcsContext(repo, VcsSwitches(true, false));
 	UAM_ASSERT(context.error.empty());
 	UAM_ASSERT_EQ(context.local_branches.size(), 3u);
 	// The furthest-ahead branch leads even though it sorts last by name and is not checked out.
@@ -116,15 +116,15 @@ UAM_TEST(WorkspaceVcsContextDisabledCanceledAndPlainDirectoryDoNotMutate)
 {
 	TempDir temp("uam-local-context-policies");
 	UAM_ASSERT(uam::io::WriteTextFile(temp.root / "keep.txt", "foreign survivor\n"));
-	const uam::WorkspaceVcsContext disabled = uam::ReadWorkspaceVcsContext(temp.root, false, false);
+	const uam::WorkspaceVcsContext disabled = uam::ReadWorkspaceVcsContext(temp.root, VcsSwitches(false, false));
 	UAM_ASSERT(disabled.vcs.empty() && disabled.error.empty());
 	std::stop_source cancel;
 	cancel.request_stop();
-	const uam::WorkspaceVcsContext canceled = uam::ReadWorkspaceVcsContext(temp.root, true, true, cancel.get_token());
+	const uam::WorkspaceVcsContext canceled = uam::ReadWorkspaceVcsContext(temp.root, VcsSwitches(true, true), cancel.get_token());
 	UAM_ASSERT(!canceled.error.empty());
-	const uam::WorkspaceVcsContext plain = uam::ReadWorkspaceVcsContext(temp.root, true, true);
+	const uam::WorkspaceVcsContext plain = uam::ReadWorkspaceVcsContext(temp.root, VcsSwitches(true, true));
 	UAM_ASSERT(plain.vcs.empty());
-	UAM_ASSERT(!uam::ReadWorkspaceVcsContext("relative", true, true).error.empty());
+	UAM_ASSERT(!uam::ReadWorkspaceVcsContext("relative", VcsSwitches(true, true)).error.empty());
 	UAM_ASSERT_EQ(ReadFile(temp.root / "keep.txt"), "foreign survivor\n");
 	UAM_ASSERT(!fs::exists(temp.root / ".git"));
 	UAM_ASSERT(!fs::exists(temp.root / ".svn"));
@@ -144,13 +144,31 @@ UAM_TEST(WorkspaceVcsContextSvnReportsActualCheckoutWithoutBranchInference)
 #endif
 	UAM_ASSERT(RunTestCommand("svn checkout --non-interactive " + ShellQuoteForTest(url) + " " + ShellQuoteForTest(checkout.string())));
 	UAM_ASSERT(uam::io::WriteTextFile(checkout / "keep.txt", "untracked survivor\n"));
-	const uam::WorkspaceVcsContext context = uam::ReadWorkspaceVcsContext(checkout, false, true);
+	const uam::WorkspaceVcsContext context = uam::ReadWorkspaceVcsContext(checkout, VcsSwitches(false, true));
 	UAM_ASSERT(context.error.empty());
 	UAM_ASSERT_EQ(context.vcs, "svn");
 	UAM_ASSERT_EQ(context.checkout_url, url);
 	UAM_ASSERT_EQ(context.revision, "0");
 	UAM_ASSERT(context.local_branches.empty() && context.current_branch.empty());
 	UAM_ASSERT_EQ(ReadFile(checkout / "keep.txt"), "untracked survivor\n");
+
+	// With Git files in the same folder a new chat is told about both and offered neither until one is chosen.
+	UAM_ASSERT(!context.conflict);
+	UAM_ASSERT(RunTestCommand("git init " + ShellQuoteForTest(checkout.string())));
+	UAM_ASSERT(RunGitForTest(checkout, "-c user.email=uam@example.test -c user.name=UAM commit --allow-empty -m base"));
+	AppSettings settings = VcsSwitches(true, true);
+	const uam::WorkspaceVcsContext undecided = uam::ReadWorkspaceVcsContext(checkout, settings);
+	UAM_ASSERT(undecided.error.empty() && undecided.vcs.empty() && undecided.local_branches.empty());
+	UAM_ASSERT(undecided.conflict && undecided.conflict->follow.empty());
+	UAM_ASSERT_EQ(undecided.conflict->svn_path, uam::paths::Utf8PathString(checkout / ".svn"));
+	for (const std::string followed : {"svn", "git"})
+	{
+		settings.vcs_workspace_choices = {{"local", checkout.string(), followed}};
+		const uam::WorkspaceVcsContext chosen = uam::ReadWorkspaceVcsContext(checkout, settings);
+		UAM_ASSERT(chosen.error.empty());
+		UAM_ASSERT_EQ(chosen.vcs, followed);
+		UAM_ASSERT_EQ(chosen.conflict->follow, followed);
+	}
 }
 
 UAM_TEST(WorkspaceVcsContextProbeSlotsReleaseSkippedAndCompletedWorkers)

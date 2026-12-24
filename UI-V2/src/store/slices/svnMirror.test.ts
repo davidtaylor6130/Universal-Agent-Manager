@@ -10,9 +10,9 @@ describe('SVN through Git bridge actions', () => {
   const actions = () => createSessionsSlice(vi.fn(), () => ({}) as unknown as AppState, true)
 
   it('reads the mirror state and drops malformed commits', async () => {
-    vi.mocked(sendToCEF).mockResolvedValueOnce({ ok: true, mirror: true, svnPath: 'trunk', branch: 'uam/chat-1', revision: 42,
+    vi.mocked(sendToCEF).mockResolvedValueOnce({ ok: true, mirror: true, svnPath: 'branches/rel-1.0', upstream: 'svn/branches/rel-1%2E0', branch: 'uam/chat-1', revision: 42,
       commits: [{ commit: 'a1', subject: 'Fix the parser', files: ['src/a.c', 3, ''] }, { subject: 'no id' }, 'junk'] } as never)
-    await expect(actions().getSvnMirrorState('chat-1')).resolves.toEqual({ ok: true, error: '', mirror: true, svnPath: 'trunk', branch: 'uam/chat-1', revision: 42, rebaseRequired: false,
+    await expect(actions().getSvnMirrorState('chat-1')).resolves.toEqual({ ok: true, error: '', mirror: true, svnPath: 'branches/rel-1.0', upstream: 'svn/branches/rel-1%2E0', branch: 'uam/chat-1', revision: 42, rebaseRequired: false,
       commits: [{ commit: 'a1', subject: 'Fix the parser', files: ['src/a.c'] }] })
     expect(sendToCEF).toHaveBeenLastCalledWith({ action: 'getSvnMirrorState', payload: { chatId: 'chat-1' } }, false)
   })

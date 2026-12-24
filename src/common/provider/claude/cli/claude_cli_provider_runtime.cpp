@@ -437,6 +437,11 @@ bool ClaudeCliProviderRuntime::OnAcpHandleResult(uam::AppState& app, uam::AcpSes
 	return true;
 }
 
+bool ClaudeCliProviderRuntime::ReportsMissingConversation(std::string_view error_text) const
+{
+	return error_text.find("No conversation found with session ID") != std::string_view::npos;
+}
+
 bool ClaudeCliProviderRuntime::SupportsSavedImageRetry(const uam::AcpSessionState& session) const
 {
 	return session.protocol_kind == "claude-code-stream-json";

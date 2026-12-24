@@ -6,6 +6,7 @@
 
 #include "app/computer_use_service.h"
 #include "app/provider_resolution_service.h"
+#include "app/uam_control_service.h"
 #include "cef/cef_push.h"
 #include "common/config/build_features.h"
 #include "common/chat/chat_repository.h"
@@ -639,6 +640,8 @@ void UamQueryHandler::HandleWriteCliInput(CefRefPtr<CefBrowser> browser, const n
 			}
 			if (CliInputLooksLikeTurnSubmit(data))
 			{
+				// Only a submitted line counts: the terminal answers a program's own queries through this path too, without one.
+				uam::UamControlService::RenewForUserActivity(m_app, term->uam_control_session != nullptr ? term->uam_control_session->chat_id : chat_id);
 #if UAM_ENABLE_COMPUTER_USE
 				// Input during a running turn answers that turn; otherwise it is the user's next message.
 				if (!uam::IsCliTerminalTurnBusy(*term)) (void)uam::ComputerUseService::ForgetDeniedApplications(m_app, chat_id);

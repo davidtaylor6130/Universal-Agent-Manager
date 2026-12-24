@@ -12,11 +12,13 @@
 #include "app/provider_resolution_service.h"
 #include "app/runtime_orchestration_services.h"
 #include "app/startup_native_import_service.h"
+#include "cef/state_serializer.h"
 #include "common/chat/chat_branching.h"
 #include "common/chat/conversation_handoff.h"
 #include "common/chat/chat_ids.h"
 #include "common/chat/chat_folder_store.h"
 #include "common/chat/chat_repository.h"
+#include "common/chat/chat_transcript_snapshot.h"
 #include "common/chat/native_chat_identity.h"
 #include "common/config/provider_chat_defaults.h"
 #include "common/memory/memory_levels.h"
@@ -43,7 +45,9 @@
 #include <algorithm>
 #include <cctype>
 #include <map>
+#include <fstream>
 #include <functional>
+#include <iterator>
 #include <optional>
 #include <string_view>
 #include <system_error>
@@ -54,10 +58,22 @@
 
 namespace
 {
+	/// <summary>Chats one deletion takes, still owned by the live list while its safeguards are checked.</summary>
 	struct DeletedChatsSelection
 	{
-		std::vector<ChatSession> chats;
+		std::vector<const ChatSession*> chats;
 		std::unordered_set<std::string> ids;
+	};
+
+	/// <summary>Lookups shared by every check of one request, so a selection costs one pass over the chats and runs.</summary>
+	struct DeletionLookup
+	{
+		std::unordered_map<std::string, const ChatSession*> chats_by_id;
+		std::unordered_map<std::string, std::vector<std::string>> dependents_by_owner;
+		std::unordered_map<std::string, std::vector<const ChatSession*>> chats_by_folder;
+		std::unordered_set<std::string> folder_ids;
+		std::vector<const AgentRun*> active_runs;
+		std::vector<const ChatSession*> unconfirmed_roots;
 	};
 
 	bool ContainsDeletedChatId(const std::unordered_set<std::string>& deleted_chat_ids, const std::string& chat_id)
@@ -198,32 +214,56 @@ namespace
 		       run.status == "cancelled" || run.status == "interrupted";
 	}
 
-	void ExpandDependentChatIds(const uam::AppState& app,
-	                            std::vector<std::string>& target_chat_ids,
-	                            std::unordered_set<std::string>& deleted_chat_ids)
+	/// <summary>Roots whose saved request is not confirmed yet; a deletion must not rewrite their lineage.</summary>
+	std::vector<const ChatSession*> UnconfirmedInitialRoots(const uam::AppState& app)
 	{
-		std::unordered_map<std::string, const ChatSession*> chats_by_id;
-		std::unordered_map<std::string, std::vector<std::string>> dependents_by_owner;
+		std::vector<const ChatSession*> roots;
+		if (app.managed_initial_mentions.empty() && app.managed_initial_runtime_owners.empty()) return roots;
+		for (const ChatSession& chat : app.chats)
+			if (uam::AgentRunScheduler::HasUnconfirmedInitialRootPublication(app, chat)) roots.push_back(&chat);
+		return roots;
+	}
+
+	DeletionLookup BuildDeletionLookup(const uam::AppState& app)
+	{
+		DeletionLookup lookup;
+		lookup.chats_by_id.reserve(app.chats.size());
 		for (const ChatSession& chat : app.chats)
 		{
-			chats_by_id.emplace(uam::strings::Trim(chat.id), &chat);
+			lookup.chats_by_id.emplace(uam::strings::Trim(chat.id), &chat);
+			lookup.chats_by_folder[uam::strings::Trim(chat.folder_id)].push_back(&chat);
 			const std::string owner = uam::strings::Trim(chat.goal_owner_chat_id);
-			if (!owner.empty()) dependents_by_owner[owner].push_back(chat.id);
+			if (!owner.empty()) lookup.dependents_by_owner[owner].push_back(chat.id);
 			const std::string parent = uam::strings::Trim(chat.temporary_parent_chat_id);
-			if (!parent.empty() && parent != owner) dependents_by_owner[parent].push_back(chat.id);
+			if (!parent.empty() && parent != owner) lookup.dependents_by_owner[parent].push_back(chat.id);
 		}
 		for (const AgentRun& run : app.agent_runs)
 		{
+			if (!IsTerminalAgentRun(run)) lookup.active_runs.push_back(&run);
 			const std::string owner = uam::strings::Trim(run.root_chat_id);
-			const std::string transcript_id = uam::strings::Trim(run.transcript_chat_id);
-			const std::unordered_map<std::string, const ChatSession*>::const_iterator transcript = chats_by_id.find(transcript_id);
-			if (!owner.empty() && transcript != chats_by_id.end() && uam::strings::TrimmedEquals(transcript->second->agent_run_id, run.id))
-				dependents_by_owner[owner].push_back(transcript->second->id);
+			const std::unordered_map<std::string, const ChatSession*>::const_iterator transcript = lookup.chats_by_id.find(uam::strings::Trim(run.transcript_chat_id));
+			if (!owner.empty() && transcript != lookup.chats_by_id.end() && uam::strings::TrimmedEquals(transcript->second->agent_run_id, run.id))
+				lookup.dependents_by_owner[owner].push_back(transcript->second->id);
 		}
+		for (const ChatFolder& folder : app.folders) lookup.folder_ids.insert(uam::strings::Trim(folder.id));
+		lookup.unconfirmed_roots = UnconfirmedInitialRoots(app);
+		return lookup;
+	}
+
+	const ChatSession* FindChat(const DeletionLookup& lookup, const std::string& id)
+	{
+		const std::unordered_map<std::string, const ChatSession*>::const_iterator found = lookup.chats_by_id.find(id);
+		return found == lookup.chats_by_id.end() ? nullptr : found->second;
+	}
+
+	void ExpandDependentChatIds(const DeletionLookup& lookup,
+	                            std::vector<std::string>& target_chat_ids,
+	                            std::unordered_set<std::string>& deleted_chat_ids)
+	{
 		for (std::size_t owner_index = 0; owner_index < target_chat_ids.size(); ++owner_index)
 		{
-			const std::unordered_map<std::string, std::vector<std::string>>::const_iterator dependents = dependents_by_owner.find(target_chat_ids[owner_index]);
-			if (dependents == dependents_by_owner.end()) continue;
+			const std::unordered_map<std::string, std::vector<std::string>>::const_iterator dependents = lookup.dependents_by_owner.find(target_chat_ids[owner_index]);
+			if (dependents == lookup.dependents_by_owner.end()) continue;
 			for (const std::string& id : dependents->second)
 			{
 				if (deleted_chat_ids.insert(id).second) target_chat_ids.push_back(id);
@@ -231,23 +271,20 @@ namespace
 		}
 	}
 
-	bool HasActiveDependentAgentRun(const uam::AppState& app,
+	bool HasActiveDependentAgentRun(const DeletionLookup& lookup,
 	                                const std::unordered_set<std::string>& chat_ids)
 	{
-		return std::ranges::any_of(app.agent_runs, [&](const AgentRun& run)
+		return std::ranges::any_of(lookup.active_runs, [&](const AgentRun* run)
 		{
-			return !IsTerminalAgentRun(run) &&
-			       (chat_ids.contains(run.root_chat_id) ||
-			        chat_ids.contains(run.transcript_chat_id));
+			return chat_ids.contains(run->root_chat_id) || chat_ids.contains(run->transcript_chat_id);
 		});
 	}
 
-	bool DeletionRewritesUnconfirmedInitialRoot(const uam::AppState& app, const std::unordered_set<std::string>& deleted_ids)
+	bool DeletionRewritesUnconfirmedInitialRoot(const uam::AppState& app, const std::vector<const ChatSession*>& unconfirmed_roots, const std::unordered_set<std::string>& deleted_ids)
 	{
 		std::unordered_map<std::string, const ChatSession*> protected_roots;
-		for (const ChatSession& chat : app.chats)
-			if (!deleted_ids.contains(chat.id) && uam::AgentRunScheduler::HasUnconfirmedInitialRootPublication(app, chat))
-				protected_roots.emplace(chat.id, &chat);
+		for (const ChatSession* chat : unconfirmed_roots)
+			if (!deleted_ids.contains(chat->id)) protected_roots.emplace(chat->id, chat);
 		if (protected_roots.empty())
 			return false;
 
@@ -280,26 +317,46 @@ namespace
 			snapshot.workspace_directory = uam::paths::Utf8PathString(uam::paths::ResolveWorkspaceRootPath(app, snapshot));
 	}
 
-	DeletedChatsSelection CollectChatsInFolder(const uam::AppState& app,
+	DeletedChatsSelection CollectChatsInFolder(const DeletionLookup& lookup,
 	                                           const std::unordered_set<std::string>& folder_ids)
 	{
 		DeletedChatsSelection selection;
-		selection.ids.reserve(app.chats.size());
 		std::vector<std::string> target_chat_ids;
-		for (const ChatSession& chat : app.chats)
+		for (const std::string& folder_id : folder_ids)
 		{
-			if (folder_ids.contains(uam::strings::Trim(chat.folder_id)) && selection.ids.insert(chat.id).second)
-				target_chat_ids.push_back(chat.id);
+			const auto members = lookup.chats_by_folder.find(folder_id);
+			if (members == lookup.chats_by_folder.end()) continue;
+			for (const ChatSession* chat : members->second)
+				if (selection.ids.insert(chat->id).second) target_chat_ids.push_back(chat->id);
 		}
-		ExpandDependentChatIds(app, target_chat_ids, selection.ids);
-		selection.chats.reserve(selection.ids.size());
-		for (const ChatSession& chat : app.chats)
-			if (selection.ids.contains(chat.id))
-			{
-				selection.chats.push_back(chat);
-				CaptureDeletionChatLocation(app, selection.chats.back());
-			}
+		ExpandDependentChatIds(lookup, target_chat_ids, selection.ids);
+		selection.chats.reserve(target_chat_ids.size());
+		for (const std::string& id : target_chat_ids)
+			if (const ChatSession* chat = FindChat(lookup, id)) selection.chats.push_back(chat);
 		return selection;
+	}
+
+	/// <summary>Snapshots the deleted chats and takes over their loaded transcripts instead of copying them. A chat whose
+	/// deletion stops before its commit gets its transcript back from RestoreDeletionTranscripts.</summary>
+	std::vector<ChatSession> TakeDeletedChats(uam::AppState& app, const std::unordered_set<std::string>& deleted_ids)
+	{
+		std::vector<ChatSession> taken;
+		taken.reserve(deleted_ids.size());
+		for (std::size_t index = 0; index < app.chats.size(); ++index)
+		{
+			if (!deleted_ids.contains(std::as_const(app.chats)[index].id)) continue;
+			ChatSession& chat = app.chats[index];
+			ChatSession& snapshot = taken.emplace_back(uam::chat_snapshot::CopyWithoutMessages(chat));
+			CaptureDeletionChatLocation(app, snapshot);
+			if (!chat.messages_loaded) continue;
+			// The open window keeps showing this history until the commit, so its count and digest must not change.
+			const uam::StateSerializer::ScopedStampedCacheMode stamped(uam::StateSerializer::StampedCacheMode::Trust);
+			chat.persisted_messages_digest = uam::StateSerializer::MessageDigest(chat);
+			chat.persisted_message_count = chat.messages.size();
+			snapshot.messages = std::move(chat.messages);
+			chat.messages_loaded = false;
+		}
+		return taken;
 	}
 
 	bool StopChatRuntimes(uam::AppState& app, const std::string& chat_id)
@@ -309,11 +366,11 @@ namespace
 		return acp_stopped && cli_stopped && !ChatHasDeletionBlockingRuntime(app, chat_id);
 	}
 
-	bool StopChatRuntimes(uam::AppState& app, const std::vector<ChatSession>& chats)
+	bool StopChatRuntimes(uam::AppState& app, const std::vector<const ChatSession*>& chats)
 	{
 		bool stopped = true;
-		for (const ChatSession& chat : chats)
-			stopped = StopChatRuntimes(app, chat.id) && stopped;
+		for (const ChatSession* chat : chats)
+			stopped = StopChatRuntimes(app, chat->id) && stopped;
 		return stopped;
 	}
 
@@ -326,7 +383,7 @@ namespace
 
 		for (const std::string& deleted_chat_id : deleted_chat_ids)
 		{
-			uam::DeleteChatRepositoryBaseline(app, deleted_chat_id);
+			uam::CancelChatRepositoryBaseline(app, deleted_chat_id);
 			app.resolved_native_sessions_by_chat_id.erase(deleted_chat_id);
 			app.chats_with_unseen_updates.erase(deleted_chat_id);
 			app.collapsed_branch_chat_ids.erase(deleted_chat_id);
@@ -512,6 +569,122 @@ namespace
 		    ". Chats and workspaces cannot be deleted while it is there; to give up that earlier deletion, move the file elsewhere and choose Try again.";
 	}
 
+	/// <summary>Gives the staging folder its own name for a saved file. Saved files are replaced, never edited, so sharing
+	/// the content is as good as a copy; a volume without hard links gets a synced copy.</summary>
+	bool StageSavedFile(const std::filesystem::path& source, const std::filesystem::path& staged)
+	{
+		std::error_code error;
+		std::filesystem::path native_source, native_staged;
+		std::string path_error;
+		if (!uam::io::NativeFilePath(source, native_source, path_error) || !uam::io::NativeFilePath(staged, native_staged, path_error)) return false;
+		if (!std::filesystem::is_regular_file(native_source, error) || !uam::paths::CreateDirectoriesNoThrow(staged.parent_path())) return false;
+		if (!uam::paths::IsLinkOrReparsePointNoThrow(source))
+		{
+			std::filesystem::create_hard_link(native_source, native_staged, error);
+			if (!error) return true;
+		}
+		uam::io::AtomicWriteResult result;
+		return uam::io::WriteAndSyncAtomicTemp(staged, [&source](const std::function<bool(std::string_view)>& sink)
+		{
+			uam::io::ReadFileStream input;
+			if (!uam::io::OpenReadFile(source, input)) return false;
+			std::vector<char> buffer(256 * 1024);
+			while (input.good())
+			{
+				input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+				if (input.gcount() > 0 && !sink(std::string_view(buffer.data(), static_cast<std::size_t>(input.gcount())))) return false;
+			}
+			return input.eof();
+		}, {}, result);
+	}
+
+	/// <summary>Stages a chat that cannot be opened (too large, damaged or missing) so that it can still be deleted.</summary>
+	/// <remarks>The recovery copy is the saved file and its backup exactly as they are, whatever their size. A chat
+	/// record without a transcript goes beside it, because an interrupted deletion still needs the chat's provider
+	/// session and workspace. Only a file that exists and cannot be copied stops the deletion.</remarks>
+	bool StageUnopenableChat(const std::filesystem::path& data_root, const std::filesystem::path& staging_root, const ChatSession& chat)
+	{
+		const std::filesystem::path primary = AppPaths::UamChatFilePath(data_root, chat.id);
+		const std::filesystem::path originals = staging_root / "originals";
+		if (!uam::paths::CreateDirectoriesNoThrow(originals)) return false;
+		for (const std::filesystem::path& source : {primary, uam::io::MakeBackupPath(primary)})
+		{
+			std::error_code error;
+			const std::filesystem::file_status status = std::filesystem::symlink_status(source, error);
+			if (status.type() == std::filesystem::file_type::not_found) continue;
+			if (error || !std::filesystem::is_regular_file(status)) return false;
+			if (!StageSavedFile(source, originals / source.filename()))
+			{
+				uam::diagnostics::Write("[deletion] Could not copy the saved file of chat " + chat.id + " before deleting it.");
+				return false;
+			}
+		}
+		if (!uam::io::SyncDirectories({originals})) return false;
+		ChatSession record = chat;
+		record.messages.clear();
+		record.messages_loaded = true;
+		record.persisted_message_count = 0;
+		record.persisted_messages_digest.clear();
+		record.memory_last_processed_message_count = 0;
+		record.acp_queued_prompts.clear();
+		record.acp_dispatched_queued_prompt_count = 0;
+		record.acp_queue_storage_error = false;
+		record.acp_unsent_prompt_recoveries.clear();
+		record.managed_followup_input_unavailable = false;
+		record.passive_queued_prompt_archive.reset();
+		return ChatRepository::SaveChatIfAbsent(staging_root, record);
+	}
+
+	/// <summary>Stages an unloaded transcript through its saved file, whatever its size.</summary>
+	bool StageSavedChat(const std::filesystem::path& data_root, const std::filesystem::path& staging_root, const ChatSession& chat)
+	{
+		const std::filesystem::path staged = AppPaths::UamChatFilePath(staging_root, chat.id);
+		const std::filesystem::path primary = AppPaths::UamChatFilePath(data_root, chat.id);
+		const bool primary_staged = StageSavedFile(primary, staged);
+		// The saved predecessor stays the fallback for a damaged file, in the copy as in the chat folder.
+		const bool backup_staged = StageSavedFile(uam::io::MakeBackupPath(primary), uam::io::MakeBackupPath(staged));
+		if (!primary_staged && !backup_staged) return false;
+		(void)StageSavedFile(AppPaths::UamChatSummaryFilePath(data_root, chat.id), AppPaths::UamChatSummaryFilePath(staging_root, chat.id));
+		const std::optional<ChatSession> saved = ChatRepository::LoadLocalChatSummaryReadOnly(staging_root, chat.id);
+		if (saved && ChatRepository::ChatMetadataFingerprint(staging_root, *saved) == ChatRepository::ChatMetadataFingerprint(staging_root, chat)) return true;
+		// Recovery reads the session and workspace from this copy, so it must hold what UAM knows now.
+		return ChatRepository::PublishPreparedChatSave(ChatRepository::PrepareChatSave(staging_root, chat), false);
+	}
+
+	/// <summary>Stages one deleted chat, whether or not it can be opened.</summary>
+	bool StageDeletedChat(const std::filesystem::path& data_root, const std::filesystem::path& staging_root, const ChatSession& chat)
+	{
+		// Two chats with one ID cannot both be recovered, so the first copy is never replaced.
+		if (chat.messages_loaded) return ChatRepository::SaveChatIfAbsent(staging_root, chat) || StageUnopenableChat(data_root, staging_root, chat);
+		const std::filesystem::path staged = AppPaths::UamChatFilePath(staging_root, chat.id);
+		if (uam::paths::PathExistsNoThrow(staged) || uam::paths::PathExistsNoThrow(uam::io::MakeBackupPath(staged))) return false;
+		if (StageSavedChat(data_root, staging_root, chat)) return true;
+		// A half-staged copy must not stand in for the record.
+		for (const std::filesystem::path& leftover : {staged, uam::io::MakeBackupPath(staged), AppPaths::UamChatSummaryFilePath(staging_root, chat.id)})
+		{
+			std::error_code error;
+			std::filesystem::remove(leftover, error);
+			if (error) return false;
+		}
+		return StageUnopenableChat(data_root, staging_root, chat);
+	}
+
+	bool RemoveDeletionTransactionFiles(const std::filesystem::path& data_root)
+	{
+		const std::filesystem::path intent_path = DeletionIntentPath(data_root);
+		std::error_code error;
+		std::filesystem::remove(uam::io::MakeBackupPath(intent_path), error);
+		if (error) return false;
+		std::filesystem::remove(intent_path, error);
+		if (error) return false;
+
+		// The deletion is finished once its record is gone. The next start clears recovery copies that stay behind.
+		const std::filesystem::path staging_root = DeletionStagingRoot(data_root);
+		const std::filesystem::file_status status = std::filesystem::symlink_status(staging_root, error);
+		if (!error && std::filesystem::exists(status) && !uam::paths::IsLinkOrReparsePointNoThrow(staging_root)) (void)uam::paths::RemoveTreeWithoutFollowingLinksNoThrow(staging_root);
+		return true;
+	}
+
 	bool BeginDeletionTransaction(const uam::AppState& app, const std::vector<ChatSession>& deleted_chats, const std::vector<std::string>& folder_ids,
 	                              const std::unordered_set<std::string>& retained_keys,
 	                              const std::vector<uam::NativeDeletionOwner>& retained_owners)
@@ -527,37 +700,35 @@ namespace
 			if (uam::paths::IsLinkOrReparsePointNoThrow(staging_root) || !uam::paths::RemoveTreeWithoutFollowingLinksNoThrow(staging_root)) return false;
 		}
 		if (!uam::paths::CreateDirectoriesNoThrow(staging_root)) return false;
-		for (const ChatSession& chat : deleted_chats)
+		const auto stage_and_record = [&]
 		{
-			// Hydrate only the current rollback snapshot, then release its transcript.
-			if (chat.messages_loaded)
-			{
-				if (!ChatRepository::SaveChatIfAbsent(staging_root, chat)) return false;
-			}
-			else
-			{
-				ChatSession snapshot = chat;
-				if (!ChatRepository::HydrateChatMessages(app.data_root, snapshot)) return false;
-				snapshot.native_session_id = chat.native_session_id;
-				if (!ChatRepository::SaveChatIfAbsent(staging_root, snapshot)) return false;
-			}
-		}
-		if (!folder_ids.empty() && !ChatFolderStore::Save(staging_root, app.folders)) return false;
-
-		nlohmann::json encoded = {
-		    {"version", 2},
-		    {"complete", true},
-		    {"folderIds", folder_ids},
-		    {"chatIds", nlohmann::json::array()},
+			for (const ChatSession& chat : deleted_chats)
+				if (!StageDeletedChat(app.data_root, staging_root, chat)) return false;
+			if (!folder_ids.empty() && !ChatFolderStore::Save(staging_root, app.folders)) return false;
+			// Shared files are already on disk; their new names must be too before the record counts on them.
+			if (!uam::io::SyncDirectories({AppPaths::UamChatsRootPath(staging_root), AppPaths::UamChatSummariesRootPath(staging_root), staging_root})) return false;
+			nlohmann::json encoded = {
+			    {"version", 2},
+			    {"complete", true},
+			    {"folderIds", folder_ids},
+			    {"chatIds", nlohmann::json::array()},
+			};
+			for (const ChatSession& chat : deleted_chats) encoded["chatIds"].push_back(chat.id);
+			EncodeDeletionOwnership(encoded, retained_keys, retained_owners, false);
+			return uam::io::WriteTextFileWithBackup(intent_path, encoded.dump());
 		};
-		for (const ChatSession& chat : deleted_chats) encoded["chatIds"].push_back(chat.id);
-		EncodeDeletionOwnership(encoded, retained_keys, retained_owners, false);
-		if (!uam::io::WriteTextFileWithBackup(intent_path, encoded.dump()))
+		// When nothing gets deleted, neither a record nor a second name of a kept chat's file may stay behind.
+		try
 		{
-			(void)uam::paths::RemoveTreeWithoutFollowingLinksNoThrow(staging_root);
-			return false;
+			if (stage_and_record()) return true;
 		}
-		return true;
+		catch (...)
+		{
+			(void)RemoveDeletionTransactionFiles(app.data_root);
+			throw;
+		}
+		(void)RemoveDeletionTransactionFiles(app.data_root);
+		return false;
 	}
 
 	std::vector<ChatSession> DeletedChatSnapshots(const std::filesystem::path& data_root, const DeletionIntent& intent, const std::vector<ChatSession>& current_chats)
@@ -583,22 +754,6 @@ namespace
 		return result;
 	}
 
-	bool RemoveDeletionTransactionFiles(const std::filesystem::path& data_root)
-	{
-		const std::filesystem::path intent_path = DeletionIntentPath(data_root);
-		std::error_code error;
-		std::filesystem::remove(uam::io::MakeBackupPath(intent_path), error);
-		if (error) return false;
-		std::filesystem::remove(intent_path, error);
-		if (error) return false;
-
-		// The deletion is finished once its record is gone. The next start clears recovery copies that stay behind.
-		const std::filesystem::path staging_root = DeletionStagingRoot(data_root);
-		const std::filesystem::file_status status = std::filesystem::symlink_status(staging_root, error);
-		if (!error && std::filesystem::exists(status) && !uam::paths::IsLinkOrReparsePointNoThrow(staging_root)) (void)uam::paths::RemoveTreeWithoutFollowingLinksNoThrow(staging_root);
-		return true;
-	}
-
 	/// <summary>True when an earlier try already moved this workspace's provider history aside, so only that copy is left to remove.</summary>
 	bool NativeWorkspaceHistoryIsSetAside(const std::filesystem::path& data_root, const ChatFolder& folder)
 	{
@@ -610,16 +765,51 @@ namespace
 		return uam::paths::PathExistsNoThrow(source.parent_path().parent_path() / (std::filesystem::path(".uam-deleted-") += source.filename()));
 	}
 
-	/// <summary>Retains native ownership without copying unrelated transcript bodies.</summary>
-	void CollectRetainedDeletionOwnership(const uam::AppState& app, const DeletionIntent& intent,
+	/// <summary>Copies what decides native ownership, as text only: resolving the paths reads the disk.</summary>
+	uam::DeletionOwnershipFacts CaptureDeletionOwnership(const uam::AppState& app, const std::unordered_set<std::string>& deleted_ids,
+	                                                     const std::vector<std::string>& deleted_folder_ids, bool include_archived_agents = false)
+	{
+		uam::DeletionOwnershipFacts facts;
+		const auto capture = [&app](const ChatSession& chat)
+		{
+			uam::DeletionOwnershipFacts::Chat owner{chat.provider_id, chat.execution_host_id, chat.workspace_directory, chat.workspace_worktree_directory,
+			    chat.native_session_id, uam::ResolvedNativeSessionIdForChat(app, chat), {}, false};
+			if (uam::paths::IsControllerLocalWorkspace(chat) && uam::strings::IsBlank(chat.workspace_directory) && uam::strings::IsBlank(chat.workspace_worktree_directory))
+				owner.default_directory = uam::paths::Utf8PathString(uam::paths::ResolveControllerWorkspaceRootPath(app, chat));
+			return owner;
+		};
+		facts.chats.reserve(app.chats.size() + app.excluded_provider_chats.size());
+		// An excluded provider's hidden chats are never deleted, so their sessions and workspaces stay owned.
+		for (const std::vector<ChatSession>* chats : {&app.chats.items(), &app.excluded_provider_chats})
+			for (const ChatSession& chat : *chats)
+				if (!deleted_ids.contains(chat.id)) facts.chats.push_back(capture(chat));
+		if (include_archived_agents && app.hidden_agent_chat_ownership.data_root == app.data_root)
+			for (const ChatSession& chat : app.hidden_agent_chat_ownership.chats)
+				if (!deleted_ids.contains(chat.id) && !uam::strings::IsBlank(chat.native_session_id))
+				{
+					facts.chats.push_back(capture(chat));
+					facts.chats.back().session_only = true;
+				}
+		facts.kept_folders = app.folders;
+		std::erase_if(facts.kept_folders, [&](const ChatFolder& folder) { return std::ranges::find(deleted_folder_ids, uam::strings::Trim(folder.id)) != deleted_folder_ids.end(); });
+		return facts;
+	}
+
+	bool SameDeletionOwnership(const uam::DeletionOwnershipFacts& lhs, const uam::DeletionOwnershipFacts& rhs)
+	{
+		return lhs.chats == rhs.chats && ChatFolderStore::Serialize(lhs.kept_folders) == ChatFolderStore::Serialize(rhs.kept_folders);
+	}
+
+	/// <summary>Retains native ownership without copying unrelated transcript bodies. Adds to the keys already retained.</summary>
+	void CollectRetainedDeletionOwnership(const uam::AppState& app, const uam::DeletionOwnershipFacts& facts,
 	                                     std::unordered_set<std::string>& native_keys,
 	                                     std::unordered_set<std::string>& workspace_keys,
-	                                     std::vector<uam::NativeDeletionOwner>* native_owners = nullptr)
+	                                     std::vector<uam::NativeDeletionOwner>& native_owners)
 	{
-		native_keys.clear();
 		workspace_keys.clear();
-		if (native_owners != nullptr) native_owners->clear();
+		native_owners.clear();
 		// Resolve repeated workspace paths once per collection, never across operations.
+		uam::chat_identity::NativeWorkspaceCache workspaces;
 		std::map<std::pair<std::string, std::string>, std::string> workspace_cache;
 		const std::function<void(const std::string&, const std::string&)> retain_workspace =
 		    [&app, &workspace_keys, &workspace_cache](const std::string& host, const std::string& directory)
@@ -630,70 +820,62 @@ namespace
 				found = workspace_cache.emplace(location, uam::paths::WorkspaceOwnershipKey(app, host, directory)).first;
 			workspace_keys.insert(found->second);
 		};
-		const std::unordered_set<std::string> deleted_ids(intent.chat_ids.begin(), intent.chat_ids.end());
-		const std::unordered_set<std::string> deleted_folders(intent.folder_ids.begin(), intent.folder_ids.end());
-		// An excluded provider's hidden chats are never deleted, so their sessions and workspaces stay owned.
-		for (const std::vector<ChatSession>* chats : {&app.chats, &app.excluded_provider_chats})
-		for (const ChatSession& chat : *chats)
+		ChatSession linked;
+		for (const uam::DeletionOwnershipFacts::Chat& chat : facts.chats)
 		{
-			if (deleted_ids.contains(chat.id)) continue;
-			if (!uam::strings::IsBlank(chat.native_session_id))
-				native_keys.insert(uam::chat_identity::NativeIdentityKeyForHistoryImport(chat));
-			ChatSession linked;
 			linked.provider_id = chat.provider_id;
 			linked.execution_host_id = chat.execution_host_id;
 			linked.workspace_directory = chat.workspace_directory;
 			linked.workspace_worktree_directory = chat.workspace_worktree_directory;
-			linked.folder_id = chat.folder_id;
-			if (uam::paths::IsControllerLocalWorkspace(chat) && uam::strings::IsBlank(linked.workspace_directory) &&
-			    uam::strings::IsBlank(linked.workspace_worktree_directory))
-				linked.workspace_directory = uam::paths::Utf8PathString(uam::paths::ResolveControllerWorkspaceRootPath(app, chat));
 			linked.native_session_id = chat.native_session_id;
-			if (!uam::strings::IsBlank(linked.native_session_id)) native_keys.insert(uam::chat_identity::NativeIdentityKeyForHistoryImport(linked));
-			const std::string resolved = uam::ResolvedNativeSessionIdForChat(app, chat);
-			if (!resolved.empty())
+			if (!uam::strings::IsBlank(chat.native_session_id)) native_keys.insert(uam::chat_identity::NativeIdentityKeyForHistoryImport(linked, workspaces));
+			if (chat.session_only) continue;
+			if (!chat.default_directory.empty())
 			{
-				linked.native_session_id = resolved;
-				native_keys.insert(uam::chat_identity::NativeIdentityKeyForHistoryImport(linked));
+				linked.workspace_directory = chat.default_directory;
+				if (!uam::strings::IsBlank(chat.native_session_id)) native_keys.insert(uam::chat_identity::NativeIdentityKeyForHistoryImport(linked, workspaces));
+			}
+			if (!chat.resolved_native_session_id.empty())
+			{
+				linked.native_session_id = chat.resolved_native_session_id;
+				native_keys.insert(uam::chat_identity::NativeIdentityKeyForHistoryImport(linked, workspaces));
 			}
 			const std::string& directory = uam::strings::IsBlank(chat.workspace_worktree_directory)
 			    ? chat.workspace_directory : chat.workspace_worktree_directory;
 			if (!uam::strings::IsBlank(directory))
 				retain_workspace(chat.execution_host_id, directory);
-			if (native_owners != nullptr && uam::paths::IsControllerLocalWorkspace(chat))
+			if (uam::paths::IsControllerLocalWorkspace(linked))
 			{
 				uam::NativeDeletionOwner owner;
-				owner.workspace_directory = directory.empty()
-				    ? uam::paths::Utf8PathString(uam::paths::ResolveControllerWorkspaceRootPath(app, chat)) : directory;
-				if (ProviderRuntime::UsesNativeOverlayHistory(ProviderResolutionService().ProviderForChatOrDefault(app, chat)))
-					{
+				owner.workspace_directory = uam::strings::IsBlank(directory) ? chat.default_directory : directory;
+				if (ProviderRuntime::UsesNativeOverlayHistory(ProviderResolutionService().ProviderForChatOrDefault(app, linked)))
+				{
 					owner.native_session_id = chat.native_session_id;
-					owner.unresolved_session = uam::strings::IsBlank(chat.native_session_id) && resolved.empty();
-					if (!resolved.empty() && resolved != chat.native_session_id)
-						native_owners->push_back({owner.workspace_directory, resolved});
+					owner.unresolved_session = uam::strings::IsBlank(chat.native_session_id) && chat.resolved_native_session_id.empty();
+					if (!chat.resolved_native_session_id.empty() && chat.resolved_native_session_id != chat.native_session_id)
+						native_owners.push_back({owner.workspace_directory, chat.resolved_native_session_id});
 				}
-				native_owners->push_back(std::move(owner));
+				native_owners.push_back(std::move(owner));
 			}
 		}
-		for (const ChatFolder& folder : app.folders)
-			if (!deleted_folders.contains(uam::strings::Trim(folder.id)) && !uam::strings::IsBlank(folder.directory))
+		for (const ChatFolder& folder : facts.kept_folders)
+			if (!uam::strings::IsBlank(folder.directory))
 			{
 				retain_workspace(folder.execution_host_id, folder.directory);
-				if (native_owners != nullptr && uam::paths::IsControllerLocalWorkspace(folder))
+				if (uam::paths::IsControllerLocalWorkspace(folder))
 				{
 					uam::NativeDeletionOwner owner;
 					owner.workspace_directory = folder.directory;
-					native_owners->push_back(std::move(owner));
+					native_owners.push_back(std::move(owner));
 				}
 			}
 	}
 
-	std::string NativeDeletionStore(const std::string& directory, std::unordered_map<std::string, std::string>& cache, bool allow_resolution = true)
+	std::string NativeDeletionStore(const std::string& directory, std::unordered_map<std::string, std::string>& cache)
 	{
 		if (directory.empty()) return {};
 		const std::unordered_map<std::string, std::string>::const_iterator found = cache.find(directory);
 		if (found != cache.end()) return found->second;
-		if (!allow_resolution) return {};
 		const std::optional<std::filesystem::path> store = AppPaths::ResolveGeminiProjectTmpDir(uam::paths::ExpandTrimmedWorkspacePath(directory));
 		const std::string key = store ? uam::paths::Utf8PathString(*store) : std::string{};
 		cache.emplace(directory, key);
@@ -703,11 +885,11 @@ namespace
 	void CollectRetainedNativeStores(const std::vector<uam::NativeDeletionOwner>& owners,
 	                                std::unordered_map<std::string, std::string>& cache,
 	                                std::unordered_set<std::string>& stores,
-	                                std::unordered_set<std::string>& sessions, bool allow_resolution = true)
+	                                std::unordered_set<std::string>& sessions)
 	{
 		for (const uam::NativeDeletionOwner& owner : owners)
 		{
-			const std::string store = NativeDeletionStore(owner.workspace_directory, cache, allow_resolution);
+			const std::string store = NativeDeletionStore(owner.workspace_directory, cache);
 			if (store.empty()) continue;
 			stores.insert(store);
 			if (!uam::strings::IsBlank(owner.native_session_id))
@@ -715,36 +897,35 @@ namespace
 		}
 	}
 
-	/// <summary>Resolves physical shared-session ownership on the staging worker, keeping opaque import keys intact.</summary>
+	/// <summary>Resolves physical shared-session ownership on a worker, keeping opaque import keys intact.</summary>
 	void ProtectSharedNativeDeletionKeys(const uam::AppState& app, const std::vector<ChatSession>& deleted_chats,
 	                                    const std::vector<uam::NativeDeletionOwner>& owners, std::unordered_set<std::string>& retained_keys,
-	                                    std::unordered_map<std::string, std::string>& cache, bool allow_resolution = true)
+	                                    std::unordered_map<std::string, std::string>& cache)
 	{
 		std::unordered_set<std::string> stores;
 		std::unordered_set<std::string> sessions;
-		CollectRetainedNativeStores(owners, cache, stores, sessions, allow_resolution);
+		CollectRetainedNativeStores(owners, cache, stores, sessions);
 		for (const ChatSession& chat : deleted_chats)
 		{
 			if (!uam::paths::IsControllerLocalWorkspace(chat) ||
 			    !ProviderRuntime::UsesNativeOverlayHistory(ProviderResolutionService().ProviderForChatOrDefault(app, chat))) continue;
 			const std::string directory = uam::paths::Utf8PathString(uam::paths::ResolveControllerWorkspaceRootPath(app, chat));
-			if (sessions.contains(NativeDeletionStore(directory, cache, allow_resolution) + "\n" + uam::strings::Trim(chat.native_session_id)) ||
-			    (!allow_resolution && std::ranges::any_of(owners, [&](const uam::NativeDeletionOwner& owner)
-			    {
-				    return !uam::strings::IsBlank(owner.native_session_id) && uam::strings::TrimmedEquals(owner.native_session_id, chat.native_session_id) &&
-				        NativeDeletionStore(owner.workspace_directory, cache, false).empty();
-			    })))
+			if (sessions.contains(NativeDeletionStore(directory, cache) + "\n" + uam::strings::Trim(chat.native_session_id)))
 				retained_keys.insert(uam::chat_identity::NativeIdentityKeyForHistoryImport(chat));
 		}
 	}
 
-	bool CommitDeletionMetadataInPlace(uam::AppState& app,
-	                                   const DeletionIntent& intent,
-	                                   std::vector<ChatFolder>& next_folders,
-	                                   const std::vector<ChatSession>& deleted_chats,
-	                                   const std::unordered_set<std::string>& retained_native_keys,
-	                                   std::vector<std::string>& failures,
-	                                   const std::unordered_set<std::string>& relinked_ids = {})
+	constexpr std::string_view kTombstonesNotSaved = "UAM could not record which provider sessions were deleted, so nothing was removed.";
+
+	std::string FolderListNotSaved(const std::filesystem::path& data_root)
+	{
+		return "The workspace list (" + uam::paths::Utf8PathString(data_root / "folders.txt") + ") could not be saved.";
+	}
+
+	/// <summary>Takes the deleted chats out of memory and relinks the kept ones. Returns the kept chats whose saved link must
+	/// follow, without their messages. Loaded transcripts of deleted chats move to released, because freeing them is slow.</summary>
+	std::vector<uam::RelinkedChatSave> RemoveDeletedChats(uam::AppState& app, const std::unordered_set<std::string>& deleted_ids,
+	                                                      const std::unordered_set<std::string>& relinked_ids, std::vector<uam::RevisionedVector<Message>>& released)
 	{
 		struct BranchMetadata
 		{
@@ -752,60 +933,101 @@ namespace
 			std::string branch_root_chat_id;
 			int branch_from_message_index = -1;
 		};
-		const std::unordered_set<std::string> deleted_ids(intent.chat_ids.begin(), intent.chat_ids.end());
 		std::unordered_map<std::string, BranchMetadata> original_branch_metadata;
 		original_branch_metadata.reserve(app.chats.size());
 		for (const ChatSession& chat : app.chats)
 			original_branch_metadata.emplace(chat.id, BranchMetadata{chat.parent_chat_id, chat.branch_root_chat_id, chat.branch_from_message_index});
 
-		bool saved = true;
-		std::vector<std::string> added_tombstones;
-		const bool tombstones_saved = ChatHistorySyncService().AddNativeImportTombstones(app.data_root, deleted_chats, added_tombstones, retained_native_keys);
-		saved = tombstones_saved && saved;
-		if (!tombstones_saved) failures.push_back("UAM could not record which provider sessions were deleted, so nothing was removed.");
-
 		ChatBranching::ReparentChildrenAfterDeletes(app.chats, deleted_ids);
-		std::erase_if(app.chats, [&deleted_ids](const ChatSession& chat) { return deleted_ids.contains(chat.id); });
+		for (std::size_t index = 0; index < app.chats.size(); ++index)
+			if (const ChatSession& chat = std::as_const(app.chats)[index]; !chat.messages.empty() && deleted_ids.contains(chat.id))
+				released.push_back(std::move(app.chats[index].messages));
+		app.chats.erase_if([&deleted_ids](const ChatSession& chat) { return deleted_ids.contains(chat.id); });
 		ChatBranching::Normalize(app.chats);
-		for (const ChatSession& chat : app.chats)
+		std::vector<uam::RelinkedChatSave> relinked;
+		for (std::size_t index = 0; index < app.chats.size(); ++index)
 		{
-			if (!tombstones_saved) break;
+			const ChatSession& chat = std::as_const(app.chats)[index];
 			const std::unordered_map<std::string, BranchMetadata>::const_iterator original = original_branch_metadata.find(chat.id);
 			if (!relinked_ids.contains(chat.id) && original != original_branch_metadata.end() && chat.parent_chat_id == original->second.parent_chat_id &&
 			    chat.branch_root_chat_id == original->second.branch_root_chat_id &&
 			    chat.branch_from_message_index == original->second.branch_from_message_index) continue;
+			uam::RelinkedChatSave& save = relinked.emplace_back();
+			save.chat = uam::chat_snapshot::CopyWithoutMessages(app.chats[index]);
+			save.transcript_in_memory = chat.messages_loaded;
+			if (chat.messages_loaded) save.chat.persisted_message_count = std::max(chat.persisted_message_count, chat.messages.size());
+			save.chat.messages_loaded = false;
+			save.storage_revision = ChatRepository::ChatStorageRevision(app.data_root, chat.id).value_or("");
+		}
+		return relinked;
+	}
+
+	/// <summary>Writes the new branch links into the saved files, keeping the messages saved there. A chat saved again since
+	/// the links changed keeps that newer file; its ID goes to newer_saves so that its own next save holds the link. What
+	/// stays in relinked needs the messages UAM has in memory, because its saved file lacks them.</summary>
+	bool SaveRelinkedChats(const std::filesystem::path& data_root, std::vector<uam::RelinkedChatSave>& relinked,
+	                       std::vector<std::string>& newer_saves, std::vector<std::string>& failures)
+	{
+		bool saved = true;
+		std::erase_if(relinked, [&](const uam::RelinkedChatSave& save)
+		{
 			ChatSaveFailure failure;
-			if (ChatRepository::SaveChat(app.data_root, chat, false, &failure)) continue;
+			if (ChatRepository::PublishPreparedChatSave(ChatRepository::PrepareChatSave(data_root, save.chat, save.storage_revision, &failure))) return true;
+			if (!save.storage_revision.empty() && ChatRepository::ChatStorageRevision(data_root, save.chat.id) != save.storage_revision)
+				newer_saves.push_back(save.chat.id);
+			else if (save.transcript_in_memory && !save.chat.messages_loaded) return false;
 			// Its next accepted save writes the new link. If UAM restarts before that, the chat loads as its own root.
-			if (failure.refused) uam::diagnostics::Write("[deletion] Kept chat " + chat.id + " with its earlier branch link: " + failure.reason);
+			else if (failure.refused) uam::diagnostics::Write("[deletion] Kept chat " + save.chat.id + " with its earlier branch link: " + failure.reason);
 			else
 			{
 				saved = false;
-				failures.push_back(DeletionItemLabel("Chat", chat.title, chat.id) + " is kept, but its branch link could not be updated.");
+				failures.push_back(DeletionItemLabel("Chat", save.chat.title, save.chat.id) + " is kept, but its branch link could not be updated.");
 			}
-		}
+			return true;
+		});
+		return saved;
+	}
 
-		next_folders = app.folders;
+	/// <summary>Stages the removal of the deleted chats' temporary provider files and attachment copies.</summary>
+	bool StageDeletedChatContexts(const uam::AppState& app, const std::vector<ChatSession>& deleted_chats, const std::unordered_set<std::string>& in_use_ids,
+	                              const uam::StagedAttachmentReferences& kept, std::vector<std::string>& failures)
+	{
+		bool saved = true;
+		for (const ChatSession& chat : deleted_chats)
+		{
+			if (!in_use_ids.contains(chat.id) && uam::StageDeletedChatContextCleanup(app, chat, kept)) continue;
+			saved = false;
+			failures.push_back(DeletionItemLabel("Chat", chat.title, chat.id) + ": its temporary provider files are still in use.");
+		}
+		return saved;
+	}
+
+	bool CommitDeletionMetadataInPlace(uam::AppState& app,
+	                                   const DeletionIntent& intent,
+	                                   const std::vector<ChatSession>& deleted_chats,
+	                                   const std::unordered_set<std::string>& retained_native_keys,
+	                                   std::vector<std::string>& failures,
+	                                   const std::unordered_set<std::string>& relinked_ids)
+	{
+		std::vector<std::string> added_tombstones;
+		const bool tombstones_saved = ChatHistorySyncService().AddNativeImportTombstones(app.data_root, deleted_chats, added_tombstones, retained_native_keys);
+		if (!tombstones_saved) failures.emplace_back(kTombstonesNotSaved);
+		std::vector<uam::RevisionedVector<Message>> released;
+		std::vector<std::string> newer_saves;
+		std::vector<uam::RelinkedChatSave> relinked = RemoveDeletedChats(app, {intent.chat_ids.begin(), intent.chat_ids.end()}, relinked_ids, released);
+		bool saved = tombstones_saved && SaveRelinkedChats(app.data_root, relinked, newer_saves, failures);
 		if (!intent.folder_ids.empty())
 		{
-			const std::unordered_set<std::string> folder_ids(intent.folder_ids.begin(), intent.folder_ids.end());
-			std::erase_if(next_folders, [&folder_ids](const ChatFolder& folder) { return folder_ids.contains(uam::strings::Trim(folder.id)); });
+			std::vector<ChatFolder> next_folders = app.folders;
+			std::erase_if(next_folders, [&intent](const ChatFolder& folder) { return std::ranges::find(intent.folder_ids, uam::strings::Trim(folder.id)) != intent.folder_ids.end(); });
 			if (!ChatFolderStore::Save(app.data_root, next_folders))
 			{
 				saved = false;
-				failures.push_back("The workspace list (" + uam::paths::Utf8PathString(app.data_root / "folders.txt") + ") could not be saved.");
+				failures.push_back(FolderListNotSaved(app.data_root));
 			}
 		}
-		// Cleanup staging can resolve a chat's workspace through its folder.
-		if (tombstones_saved && saved)
-			for (const ChatSession& chat : deleted_chats)
-				if (!uam::StageCliProviderContextCleanup(app, chat, app.chats))
-				{
-					saved = false;
-					failures.push_back(DeletionItemLabel("Chat", chat.title, chat.id) + ": its temporary provider files are still in use.");
-				}
-		app.folders = next_folders;
-		return saved;
+		// Cleanup staging can resolve a chat's workspace through its folder, so app.folders keeps the deleted ones.
+		return saved && StageDeletedChatContexts(app, deleted_chats, {}, uam::CollectStagedAttachmentReferences(app, app.chats), failures);
 	}
 
 	bool CleanupDeletionTransaction(uam::AppState& app, const DeletionIntent& intent, const std::vector<ChatSession>& deleted_chats, bool& native_cleanup_failed,
@@ -942,28 +1164,21 @@ namespace
 		std::unordered_set<std::string> retained_native_keys;
 		std::unordered_set<std::string> retained_workspace_keys;
 		std::vector<uam::NativeDeletionOwner> retained_native_owners;
-		CollectRetainedDeletionOwnership(app, intent, retained_native_keys, retained_workspace_keys, &retained_native_owners);
+		const uam::DeletionOwnershipFacts facts = CaptureDeletionOwnership(app, {intent.chat_ids.begin(), intent.chat_ids.end()}, intent.folder_ids);
+		CollectRetainedDeletionOwnership(app, facts, retained_native_keys, retained_workspace_keys, retained_native_owners);
 		std::unordered_map<std::string, std::string> native_stores_by_directory;
 		retained_native_keys.insert(intent.retained_native_keys.begin(), intent.retained_native_keys.end());
 		retained_native_owners.insert(retained_native_owners.end(), intent.retained_native_owners.begin(), intent.retained_native_owners.end());
 		ProtectSharedNativeDeletionKeys(app, deleted_chats, retained_native_owners, retained_native_keys, native_stores_by_directory);
 		if (!intent.ownership_finalized) RetainUnresolvedNativeSessions(app, deleted_chats, retained_native_owners, retained_native_keys, native_stores_by_directory);
-		// Native cleanup can still resolve a deleted chat's workspace through its deleted folder.
-		const std::vector<ChatFolder> original_folders = app.folders;
-		std::vector<ChatFolder> next_folders;
-		if (!CommitDeletionMetadataInPlace(app, intent, next_folders, deleted_chats, retained_native_keys, failures, relinked_ids)) return false;
-		app.folders = original_folders;
+		if (!CommitDeletionMetadataInPlace(app, intent, deleted_chats, retained_native_keys, failures, relinked_ids)) return false;
 		return CleanupDeletionTransaction(app, intent, deleted_chats, native_cleanup_failed, retained_native_keys, retained_workspace_keys, retained_native_owners, "deletion_recovery", failures);
 	}
 
-	std::string StatusAfterFolderDelete(std::size_t deleted_chat_count, bool settings_saved, bool native_cleanup_failed)
+	std::string StatusAfterFolderDelete(std::size_t deleted_chat_count, bool native_cleanup_failed)
 	{
 		std::string status_line = "Workspace deleted with " + std::to_string(deleted_chat_count) + " chat(s)";
 
-		if (!settings_saved)
-		{
-			status_line += "; settings could not be saved";
-		}
 		if (native_cleanup_failed)
 		{
 			status_line += "; some provider history could not be removed";
@@ -1381,6 +1596,7 @@ std::optional<ChatSession> uam::BuildTemporarySideChatCandidate(AppState& app, c
 	side.approval_mode = parent->approval_mode;
 	side.command_safety_tier = parent->command_safety_tier;
 	side.reasoning_effort = parent->reasoning_effort;
+	side.provider_option_choices = parent->provider_option_choices;
 	side.service_tier = parent->service_tier;
 	side.service_tier_explicit = parent->service_tier_explicit;
 	side.small_model_mode = parent->small_model_mode;
@@ -1503,7 +1719,7 @@ bool uam::PollTemporarySideChatCleanup(AppState& app)
 		if (ChatHasDeletionBlockingRuntime(app, id)) continue;
 		if (app.pending_deletion) continue; // Only one deletion can be recorded at a time; this one waits for the unfinished one.
 		++removals;
-		changed = RemoveChatById(app, id) || changed;
+		changed = (app.delete_side_chat_in_background ? app.delete_side_chat_in_background(id) : RemoveChatById(app, id)) || changed;
 	}
 	return changed;
 }
@@ -1646,7 +1862,7 @@ bool uam::MigrateWorkspaceFolderOwnership(AppState& app, const std::function<voi
 		const bool rollback_saved = outcome.rolled_back && ChatFolderStore::Save(app.data_root, original_folders);
 		if (rollback_saved) app.folders = original_folders;
 		app.chats = original_chats;
-		ApplyKeptChatMoves(app.chats, outcome);
+		ApplyKeptChatMoves(app.chats.EditAll(), outcome);
 		app.status_line = StatusAfterFolderDeletePreconditionFailure(
 		    "Could not split a mixed-machine workspace safely", rollback_saved);
 		return false;
@@ -1854,7 +2070,7 @@ bool uam::RebuildUnsortedWorkspaceFolders(AppState& app, WorkspaceFolderRecovery
 		// with the chats that stayed moved on disk moved in memory too.
 		const bool rollback_saved = outcome.rolled_back && ChatFolderStore::Save(app.data_root, app.folders);
 		if (!rollback_saved) app.folders = std::move(next_folders);
-		ApplyKeptChatMoves(app.chats, outcome);
+		ApplyKeptChatMoves(app.chats.EditAll(), outcome);
 		app.status_line = StatusAfterFolderDeletePreconditionFailure("Failed to save reorganized chats", rollback_saved);
 		return false;
 	}
@@ -2089,6 +2305,7 @@ uam::ChatProviderSwitchResult uam::SwitchChatProvider(AppState& app, std::string
 	chat->provider_handoff_context = std::move(handoff_context);
 	chat->provider_handoff_session_id.clear();
 	chat->provider_id = provider->id;
+	chat->provider_option_choices.clear();
 	uam::provider_chat_defaults::ApplyToChat(app.settings, *chat);
 	// The chat keeps its own permission level and memory; only model, reasoning and speed come from the new provider's defaults.
 	uam::provider_chat_defaults::KeepPermissionLevel(*chat, previous_chat);
@@ -2278,7 +2495,7 @@ bool uam::BranchFromMessageAndRetry(AppState& app, const std::string& source_cha
 		return false;
 	}
 
-	std::erase_if(app.chats, [&branch_id](const ChatSession& chat) { return chat.id == branch_id; });
+	app.chats.erase_if([&branch_id](const ChatSession& chat) { return chat.id == branch_id; });
 	if (select_chat) ChatDomainService().SelectChatById(app, previous_selected_chat_id);
 	else
 	{
@@ -2299,6 +2516,7 @@ bool RemoveChatsByIds(uam::AppState& app, const std::vector<std::string>& chat_i
 	if (!uam::PrepareChatDeletion(app, chat_ids, task)) return false;
 	if (!uam::StageWorkspaceDeletion(task))
 	{
+		uam::RestoreDeletionTranscripts(app, task);
 		app.status_line = task.snapshot.status_line.empty()
 		    ? "Failed to create a durable chat deletion transaction."
 		    : task.snapshot.status_line;
@@ -2432,248 +2650,243 @@ bool DeleteFolderById(uam::AppState& app, const std::string& folder_id)
 	return DeleteFoldersByIds(app, {folder_id});
 }
 
-bool uam::PrepareWorkspaceDeletion(AppState& app, const std::vector<std::string>& folder_ids, WorkspaceDeletionTask& task)
+namespace
 {
-	if (app.startup_native_import_service != nullptr && app.startup_native_import_service->ImportPending())
+	/// <summary>Checks the live safeguards of a workspace deletion and stops its idle runtimes. Copies nothing.</summary>
+	bool CheckWorkspaceDeletion(uam::AppState& app, const DeletionLookup& lookup, const std::vector<std::string>& folder_ids, DeletedChatsSelection& deleted)
 	{
-		app.status_line = "Wait for native history loading to finish.";
-		return false;
-	}
-	// Refuse before the deletion transaction is written: a committed intent whose folder save is
-	// refused would otherwise be replayed, and refused again, at every startup.
-	if (ChatFolderStore::IsSaveFenced(app.data_root))
-	{
-		app.status_line = "Workspaces can't be deleted until folders.txt is repaired and UAM restarts.";
-		return false;
-	}
+		// Refuse before the deletion transaction is written: a committed intent whose folder save is
+		// refused would otherwise be replayed, and refused again, at every startup.
+		if (ChatFolderStore::IsSaveFenced(app.data_root))
+		{
+			app.status_line = "Workspaces can't be deleted until folders.txt is repaired and UAM restarts.";
+			return false;
+		}
 
-	std::unordered_set<std::string> target_folder_ids;
-	for (const std::string& requested_id : folder_ids)
-	{
-		const std::string id = uam::strings::Trim(requested_id);
-		if (id.empty())
+		std::unordered_set<std::string> target_folder_ids;
+		for (const std::string& requested_id : folder_ids)
+		{
+			const std::string id = uam::strings::Trim(requested_id);
+			if (id.empty())
+			{
+				app.status_line = "Folder id is required.";
+				return false;
+			}
+			target_folder_ids.insert(id);
+		}
+		if (target_folder_ids.empty())
 		{
 			app.status_line = "Folder id is required.";
 			return false;
 		}
-		target_folder_ids.insert(id);
-	}
-	if (target_folder_ids.empty())
-	{
-		app.status_line = "Folder id is required.";
-		return false;
-	}
-	std::unordered_set<std::string> existing_folder_ids;
-	for (const ChatFolder& folder : app.folders) existing_folder_ids.insert(uam::strings::Trim(folder.id));
-	for (const std::string& id : target_folder_ids)
-	{
-		if (!existing_folder_ids.contains(id))
+		for (const std::string& id : target_folder_ids)
 		{
-			app.status_line = "Folder no longer exists.";
+			if (!lookup.folder_ids.contains(id))
+			{
+				app.status_line = "Folder no longer exists.";
+				return false;
+			}
+		}
+		deleted = CollectChatsInFolder(lookup, target_folder_ids);
+		if (DeletionRewritesUnconfirmedInitialRoot(app, lookup.unconfirmed_roots, deleted.ids))
+		{
+			app.status_line = "Wait for the saved request to be confirmed before deleting its ancestor.";
 			return false;
 		}
-	}
-	DeletedChatsSelection deleted = CollectChatsInFolder(app, target_folder_ids);
-	if (DeletionRewritesUnconfirmedInitialRoot(app, deleted.ids))
-	{
-		app.status_line = "Wait for the saved request to be confirmed before deleting its ancestor.";
-		return false;
-	}
-	for (const std::string& id : deleted.ids)
-	{
-		CancelWorktreeLaunchPreparation(app, id);
-		CancelGitPortRequest(app, id);
-		if (app.worktree_operation_chat_ids.contains(id))
+		for (const std::string& id : deleted.ids)
 		{
-			app.status_line = "Wait for the chat worktree operation to finish.";
+			CancelWorktreeLaunchPreparation(app, id);
+			CancelGitPortRequest(app, id);
+			if (app.worktree_operation_chat_ids.contains(id))
+			{
+				app.status_line = "Wait for the chat worktree operation to finish.";
+				return false;
+			}
+			if (app.pending_chat_save_at_by_chat_id.contains(id))
+			{
+				app.status_line = "Wait for chat history to finish saving.";
+				return false;
+			}
+		}
+		if (HasActiveDependentAgentRun(lookup, deleted.ids))
+		{
+			app.status_line = "Wait for managed agent runs in this folder to finish or cancel them first.";
 			return false;
 		}
-		if (app.pending_chat_save_at_by_chat_id.contains(id))
+		for (const std::string& chat_id : deleted.ids)
 		{
-			app.status_line = "Wait for chat history to finish saving.";
+			const uam::AcpSessionState* session = uam::FindAcpSessionForChat(app, chat_id);
+			if (session != nullptr && session->remote_stop_unconfirmed)
+			{
+				app.status_line = uam::strings::NonEmptyOrFallback(
+				    session->last_error, "Remote stop could not be confirmed.");
+				return false;
+			}
+		}
+		bool remote_stop_started = false;
+		for (const ChatSession* chat : deleted.chats)
+		{
+			const std::string host_id = uam::strings::NonEmptyOrFallback(uam::strings::Trim(chat->execution_host_id), "local");
+			const auto lease = app.remote_vcs_operation_leases_by_host_id.find(host_id);
+			if (lease != app.remote_vcs_operation_leases_by_host_id.end() && !lease->second.idle())
+			{
+				app.status_line = "Wait for the workspace operation to finish.";
+				return false;
+			}
+			remote_stop_started = BeginIdleRemoteStopForDeletion(app, chat->id, chat) || remote_stop_started;
+		}
+		if (remote_stop_started)
+		{
+			app.status_line = "Remote runtimes in this folder are stopping; retry deletion after they finish.";
 			return false;
 		}
-	}
-	if (HasActiveDependentAgentRun(app, deleted.ids))
-	{
-		app.status_line = "Wait for managed agent runs in this folder to finish or cancel them first.";
-		return false;
-	}
-	for (const std::string& chat_id : deleted.ids)
-	{
-		const uam::AcpSessionState* session = uam::FindAcpSessionForChat(app, chat_id);
-		if (session != nullptr && session->remote_stop_unconfirmed)
+		if (std::ranges::any_of(deleted.chats, [&app](const ChatSession* chat)
+		    { return ChatHasDeletionBlockingRuntime(app, chat->id, chat); }))
 		{
-			app.status_line = uam::strings::NonEmptyOrFallback(
-			    session->last_error, "Remote stop could not be confirmed.");
+			app.status_line = "Cannot delete a folder while one of its chats has a running runtime.";
 			return false;
 		}
+		StopChatRuntimes(app, deleted.chats);
+		return true;
 	}
-	bool remote_stop_started = false;
-	for (const ChatSession& chat : deleted.chats)
+
+	/// <summary>Checks the live safeguards of a chat deletion and stops its idle runtimes. Copies nothing.</summary>
+	bool CheckChatDeletion(uam::AppState& app, const DeletionLookup& lookup, const std::vector<std::string>& chat_ids, DeletedChatsSelection& deleted)
 	{
-		const std::string host_id = uam::strings::NonEmptyOrFallback(uam::strings::Trim(chat.execution_host_id), "local");
-		const auto lease = app.remote_vcs_operation_leases_by_host_id.find(host_id);
-		if (lease != app.remote_vcs_operation_leases_by_host_id.end() && !lease->second.idle())
+		std::vector<std::string> target_chat_ids;
+		for (const std::string& requested_id : chat_ids)
 		{
-			app.status_line = "Wait for the workspace operation to finish.";
+			const std::string id = uam::strings::Trim(requested_id);
+			if (!id.empty() && deleted.ids.insert(id).second) target_chat_ids.push_back(id);
+		}
+		ExpandDependentChatIds(lookup, target_chat_ids, deleted.ids);
+		if (target_chat_ids.empty())
+		{
+			app.status_line = "Chat id is required.";
 			return false;
 		}
-		remote_stop_started = BeginIdleRemoteStopForDeletion(app, chat.id, &chat) || remote_stop_started;
+		if (DeletionRewritesUnconfirmedInitialRoot(app, lookup.unconfirmed_roots, deleted.ids))
+		{
+			app.status_line = "Wait for the saved request to be confirmed before deleting its ancestor.";
+			return false;
+		}
+		if (HasActiveDependentAgentRun(lookup, deleted.ids))
+		{
+			app.status_line = "Wait for the selected managed agent run to finish or cancel it first.";
+			return false;
+		}
+		for (const std::string& id : target_chat_ids)
+		{
+			const ChatSession* chat = FindChat(lookup, id);
+			if (chat == nullptr)
+			{
+				app.status_line = "A selected chat no longer exists.";
+				return false;
+			}
+			deleted.chats.push_back(chat);
+			CancelWorktreeLaunchPreparation(app, id);
+			CancelGitPortRequest(app, id);
+			if (app.worktree_operation_chat_ids.contains(id))
+			{
+				app.status_line = "Wait for the chat worktree operation to finish.";
+				return false;
+			}
+			if (app.pending_chat_save_at_by_chat_id.contains(id))
+			{
+				app.status_line = "Wait for chat history to finish saving.";
+				return false;
+			}
+			const uam::AcpSessionState* session = uam::FindAcpSessionForChat(app, id);
+			if (session != nullptr && session->remote_stop_unconfirmed)
+			{
+				app.status_line = uam::strings::NonEmptyOrFallback(session->last_error, "Remote stop could not be confirmed.");
+				return false;
+			}
+			if (BeginIdleRemoteStopForDeletion(app, id, chat))
+			{
+				app.status_line = "The remote runtime is stopping; retry deletion after it finishes.";
+				return false;
+			}
+			if (ChatHasDeletionBlockingRuntime(app, id, chat))
+			{
+				app.status_line = "Cannot delete chats while a selected runtime is still running.";
+				return false;
+			}
+			const std::string host_id = uam::strings::NonEmptyOrFallback(uam::strings::Trim(chat->execution_host_id), "local");
+			const auto lease = app.remote_vcs_operation_leases_by_host_id.find(host_id);
+			if (lease != app.remote_vcs_operation_leases_by_host_id.end() && !lease->second.idle())
+			{
+				app.status_line = "Wait for the workspace operation to finish.";
+				return false;
+			}
+		}
+		if (!StopChatRuntimes(app, deleted.chats))
+		{
+			app.status_line = "Deletion is waiting for its runtime to stop; retry after it finishes.";
+			return false;
+		}
+		return true;
 	}
-	if (remote_stop_started)
+
+	/// <summary>Captures what the workers need: metadata of the deleted chats, their loaded transcripts and ownership facts.</summary>
+	void CaptureDeletionTask(uam::AppState& app, std::unordered_set<std::string> deleted_ids, uam::WorkspaceDeletionTask& task)
 	{
-		app.status_line = "Remote runtimes in this folder are stopping; retry deletion after they finish.";
-		return false;
+		task.deleted_ids = std::move(deleted_ids);
+		task.snapshot.data_root = app.data_root;
+		task.snapshot.settings = app.settings;
+		task.snapshot.provider_profiles = app.provider_profiles;
+		task.snapshot.folders = app.folders;
+		task.snapshot.chats = TakeDeletedChats(app, task.deleted_ids);
+		task.ownership = CaptureDeletionOwnership(app, task.deleted_ids, task.folder_ids);
 	}
-	if (std::ranges::any_of(deleted.chats, [&app](const ChatSession& chat)
-	    { return ChatHasDeletionBlockingRuntime(app, chat.id, &chat); }))
+
+	bool NativeHistoryLoadingBlocksDeletion(uam::AppState& app)
 	{
-		app.status_line = "Cannot delete a folder while one of its chats has a running runtime.";
-		return false;
+		if (app.startup_native_import_service == nullptr || !app.startup_native_import_service->ImportPending()) return false;
+		app.status_line = "Wait for native history loading to finish.";
+		return true;
 	}
-	StopChatRuntimes(app, deleted.chats);
-	task.folder_ids.assign(target_folder_ids.begin(), target_folder_ids.end());
-	task.deleted_ids = std::move(deleted.ids);
-	task.snapshot.data_root = app.data_root;
-	task.snapshot.settings = app.settings;
-	task.snapshot.provider_profiles = app.provider_profiles;
-	task.snapshot.folders = app.folders;
-	task.snapshot.chats = std::move(deleted.chats);
-	const DeletionIntent intent{{task.deleted_ids.begin(), task.deleted_ids.end()}, task.folder_ids};
-	CollectRetainedDeletionOwnership(app, intent, task.retained_native_keys, task.retained_workspace_keys, &task.retained_native_owners);
+} // namespace
+
+bool uam::PrepareWorkspaceDeletion(AppState& app, const std::vector<std::string>& folder_ids, WorkspaceDeletionTask& task)
+{
+	DeletedChatsSelection deleted;
+	if (NativeHistoryLoadingBlocksDeletion(app) || !CheckWorkspaceDeletion(app, BuildDeletionLookup(app), folder_ids, deleted)) return false;
+	std::unordered_set<std::string> seen;
+	for (const std::string& id : folder_ids)
+		if (seen.insert(uam::strings::Trim(id)).second) task.folder_ids.push_back(uam::strings::Trim(id));
+	CaptureDeletionTask(app, std::move(deleted.ids), task);
 	return true;
 }
 
 bool uam::PrepareChatDeletion(AppState& app, const std::vector<std::string>& chat_ids, WorkspaceDeletionTask& task)
 {
-	if (app.startup_native_import_service != nullptr && app.startup_native_import_service->ImportPending())
-	{
-		app.status_line = "Wait for native history loading to finish.";
-		return false;
-	}
-
-	std::vector<std::string> target_chat_ids;
-	std::unordered_set<std::string> deleted_chat_ids;
-	for (const std::string& requested_id : chat_ids)
-	{
-		const std::string id = uam::strings::Trim(requested_id);
-		if (!id.empty() && deleted_chat_ids.insert(id).second) target_chat_ids.push_back(id);
-	}
-	ExpandDependentChatIds(app, target_chat_ids, deleted_chat_ids);
-	if (target_chat_ids.empty())
-	{
-		app.status_line = "Chat id is required.";
-		return false;
-	}
-	if (DeletionRewritesUnconfirmedInitialRoot(app, deleted_chat_ids))
-	{
-		app.status_line = "Wait for the saved request to be confirmed before deleting its ancestor.";
-		return false;
-	}
-	if (HasActiveDependentAgentRun(app, deleted_chat_ids))
-	{
-		app.status_line = "Wait for the selected managed agent run to finish or cancel it first.";
-		return false;
-	}
-	for (const std::string& id : target_chat_ids)
-	{
-		const ChatSession* chat = ChatDomainService().FindChatById(app, id);
-		if (chat == nullptr)
-		{
-			app.status_line = "A selected chat no longer exists.";
-			return false;
-		}
-		CancelWorktreeLaunchPreparation(app, id);
-		CancelGitPortRequest(app, id);
-		if (app.worktree_operation_chat_ids.contains(id))
-		{
-			app.status_line = "Wait for the chat worktree operation to finish.";
-			return false;
-		}
-		if (app.pending_chat_save_at_by_chat_id.contains(id))
-		{
-			app.status_line = "Wait for chat history to finish saving.";
-			return false;
-		}
-		const uam::AcpSessionState* session = uam::FindAcpSessionForChat(app, id);
-		if (session != nullptr && session->remote_stop_unconfirmed)
-		{
-			app.status_line = uam::strings::NonEmptyOrFallback(session->last_error, "Remote stop could not be confirmed.");
-			return false;
-		}
-		if (BeginIdleRemoteStopForDeletion(app, id, chat))
-		{
-			app.status_line = "The remote runtime is stopping; retry deletion after it finishes.";
-			return false;
-		}
-		if (ChatHasDeletionBlockingRuntime(app, id, chat))
-		{
-			app.status_line = "Cannot delete chats while a selected runtime is still running.";
-			return false;
-		}
-		const std::string host_id = uam::strings::NonEmptyOrFallback(uam::strings::Trim(chat->execution_host_id), "local");
-		const auto lease = app.remote_vcs_operation_leases_by_host_id.find(host_id);
-		if (lease != app.remote_vcs_operation_leases_by_host_id.end() && !lease->second.idle())
-		{
-			app.status_line = "Wait for the workspace operation to finish.";
-			return false;
-		}
-	}
-
-	std::vector<ChatSession> targets;
-	targets.reserve(deleted_chat_ids.size());
-	for (const ChatSession& chat : app.chats)
-	{
-		if (!deleted_chat_ids.contains(chat.id)) continue;
-		ChatSession snapshot = chat;
-		CaptureDeletionChatLocation(app, snapshot);
-		if (!chat.messages_loaded)
-		{
-			snapshot.messages.clear();
-			snapshot.messages_loaded = false;
-		}
-		targets.push_back(std::move(snapshot));
-	}
-	if (!StopChatRuntimes(app, targets))
-	{
-		app.status_line = "Deletion is waiting for its runtime to stop; retry after it finishes.";
-		return false;
-	}
+	DeletedChatsSelection deleted;
+	if (NativeHistoryLoadingBlocksDeletion(app) || !CheckChatDeletion(app, BuildDeletionLookup(app), chat_ids, deleted)) return false;
 	task.deleting_chats = true;
-	task.deleted_ids = std::move(deleted_chat_ids);
-	task.snapshot.data_root = app.data_root;
-	task.snapshot.settings = app.settings;
-	task.snapshot.provider_profiles = app.provider_profiles;
-	task.snapshot.folders = app.folders;
-	task.snapshot.chats = std::move(targets);
-	const DeletionIntent intent{{task.deleted_ids.begin(), task.deleted_ids.end()}, task.folder_ids};
-	CollectRetainedDeletionOwnership(app, intent, task.retained_native_keys, task.retained_workspace_keys, &task.retained_native_owners);
+	CaptureDeletionTask(app, std::move(deleted.ids), task);
 	return true;
 }
 
 namespace
 {
+	using CheckDeletionGroup = bool (*)(uam::AppState&, const DeletionLookup&, const std::vector<std::string>&, DeletedChatsSelection&);
 	using PrepareDeletionGroup = bool (*)(uam::AppState&, const std::vector<std::string>&, uam::WorkspaceDeletionTask&);
 	using DeletionGroup = std::pair<std::string, std::vector<std::string>>;
 
 	// Admits each group atomically, so one blocked chat family or workspace cannot block the rest of a selection.
-	// ponytail: probes run the ordinary preflight, so idle runtimes of admitted groups are already stopped if the union is then refused.
-	bool PrepareDeletionGroups(uam::AppState& app, const std::vector<DeletionGroup>& groups, PrepareDeletionGroup prepare,
+	// ponytail: checks stop idle runtimes, so those of admitted groups are already stopped if the union is then refused.
+	bool PrepareDeletionGroups(uam::AppState& app, const DeletionLookup& lookup, const std::vector<DeletionGroup>& groups, CheckDeletionGroup check, PrepareDeletionGroup prepare,
 	                           const std::function<std::string(const std::string&)>& label, uam::WorkspaceDeletionTask& task)
 	{
-		if (app.startup_native_import_service != nullptr && app.startup_native_import_service->ImportPending())
-		{
-			app.status_line = "Wait for native history loading to finish.";
-			return false;
-		}
+		if (NativeHistoryLoadingBlocksDeletion(app)) return false;
 		const std::string previous_status = app.status_line;
 		std::vector<std::string> admitted;
 		std::vector<uam::DeletionRejection> rejected;
 		for (const auto& [key, ids] : groups)
 		{
-			uam::WorkspaceDeletionTask probe;
-			if (prepare(app, ids, probe)) admitted.insert(admitted.end(), ids.begin(), ids.end());
+			DeletedChatsSelection checked;
+			if (check(app, lookup, ids, checked)) admitted.insert(admitted.end(), ids.begin(), ids.end());
 			else rejected.push_back({key, app.status_line});
 		}
 		if (admitted.empty())
@@ -2697,13 +2910,14 @@ namespace
 
 bool uam::PrepareChatDeletionBatch(AppState& app, const std::vector<std::string>& chat_ids, WorkspaceDeletionTask& task)
 {
+	const DeletionLookup lookup = BuildDeletionLookup(app);
 	std::vector<DeletionGroup> families;
 	std::unordered_map<std::string, std::size_t> family_by_root;
 	for (const std::string& requested_id : chat_ids)
 	{
 		const std::string id = uam::strings::Trim(requested_id);
 		if (id.empty()) continue;
-		const ChatSession* chat = ChatDomainService().FindChatById(app, id);
+		const ChatSession* chat = FindChat(lookup, id);
 		// Rows represent branch families; a family is deleted together or not at all, and reported by its root.
 		const std::string root = chat == nullptr ? id : uam::strings::NonEmptyOrFallback(uam::strings::Trim(chat->branch_root_chat_id),
 		    uam::strings::NonEmptyOrFallback(uam::strings::Trim(chat->parent_chat_id), id));
@@ -2716,9 +2930,9 @@ bool uam::PrepareChatDeletionBatch(AppState& app, const std::vector<std::string>
 		app.status_line = "Chat id is required.";
 		return false;
 	}
-	return PrepareDeletionGroups(app, families, &uam::PrepareChatDeletion, [&app](const std::string& id)
+	return PrepareDeletionGroups(app, lookup, families, &CheckChatDeletion, &uam::PrepareChatDeletion, [&lookup](const std::string& id)
 	    {
-		    const ChatSession* chat = ChatDomainService().FindChatById(app, id);
+		    const ChatSession* chat = FindChat(lookup, id);
 		    return "\"" + (chat == nullptr || chat->title.empty() ? id : chat->title) + "\"";
 	    }, task);
 }
@@ -2737,21 +2951,43 @@ bool uam::PrepareWorkspaceDeletionBatch(AppState& app, const std::vector<std::st
 		app.status_line = "Folder id is required.";
 		return false;
 	}
-	return PrepareDeletionGroups(app, groups, &uam::PrepareWorkspaceDeletion, [&app](const std::string& id)
+	return PrepareDeletionGroups(app, BuildDeletionLookup(app), groups, &CheckWorkspaceDeletion, &uam::PrepareWorkspaceDeletion, [&app](const std::string& id)
 	    {
 		    const ChatFolder* folder = ChatDomainService().FindFolderById(app, id);
 		    return "\"" + (folder == nullptr || folder->title.empty() ? id : folder->title) + "\"";
 	    }, task);
 }
 
-void uam::PublishDeletionOutcome(AppState& app, const WorkspaceDeletionTask& task, bool completed)
+void uam::PublishDeletionOutcome(AppState& app, WorkspaceDeletionTask& task, bool completed)
 {
+	task.outcome_published = true;
+	// These chats were saved while their new link was being written, from a copy taken before it changed.
+	for (const std::string& id : task.newer_relinked_saves)
+		if (ChatDomainService().FindChatById(app, id) != nullptr) app.pending_chat_save_at_by_chat_id.try_emplace(id, GetAppTimeSeconds());
 	if (completed) app.pending_deletion.reset();
 	else
 	{
 		SetPendingDeletion(app, task.failure_detail);
 		if (task.commit_rejected) app.pending_deletion->open_chat_ids = task.deleted_ids;
 	}
+}
+
+void uam::SettleStoppedDeletion(AppState& app, WorkspaceDeletionTask& task)
+{
+	if (task.outcome_published) return;
+	if (!task.committed)
+	{
+		// Another try that stopped keeps the notice it started from.
+		if (app.pending_deletion || !DeletionRecordExists(app.data_root)) return;
+		// Every earlier record has a notice, so one that cannot be read right now is this deletion's. The next start may read it.
+		DeletionIntent intent;
+		if (LoadDeletionIntent(app.data_root, intent) && (intent.folder_ids != task.folder_ids ||
+		    std::unordered_set<std::string>(intent.chat_ids.begin(), intent.chat_ids.end()) != task.deleted_ids)) return;
+		task.commit_rejected = true;
+		task.failure_detail = "Nothing was deleted yet: the deletion stopped before it finished.";
+		(void)ChatHistorySyncService().RemoveNativeImportTombstones(app.data_root, task.added_tombstones);
+	}
+	PublishDeletionOutcome(app, task, false);
 }
 
 bool uam::PreparePendingDeletionRetry(AppState& app, WorkspaceDeletionTask& task)
@@ -2798,30 +3034,53 @@ bool uam::PreparePendingDeletionRetry(AppState& app, WorkspaceDeletionTask& task
 	task.snapshot.provider_profiles = app.provider_profiles;
 	task.snapshot.folders = app.folders;
 	// Only a deletion that was never committed still has its chats open.
-	for (const ChatSession& chat : app.chats)
+	for (std::size_t index = 0; index < app.chats.size(); ++index)
 	{
+		const ChatSession& chat = std::as_const(app.chats)[index];
 		if (!task.deleted_ids.contains(chat.id)) continue;
 		if (ChatHasDeletionBlockingRuntime(app, chat.id, &chat) || app.pending_chat_save_at_by_chat_id.contains(chat.id))
 		{
 			app.status_line = "Wait for " + DeletionItemLabel("chat", chat.title, chat.id) + " to stop and finish saving.";
 			return false;
 		}
-		task.snapshot.chats.push_back(chat);
-		CaptureDeletionChatLocation(app, task.snapshot.chats.back());
+		// The record already holds the transcript, so only the current metadata is needed.
+		ChatSession& snapshot = task.snapshot.chats.emplace_back(uam::chat_snapshot::CopyWithoutMessages(app.chats[index]));
+		snapshot.messages_loaded = false;
+		CaptureDeletionChatLocation(app, snapshot);
 	}
-	CollectRetainedDeletionOwnership(app, intent, task.retained_native_keys, task.retained_workspace_keys, &task.retained_native_owners);
 	// Archived agent chats are not in the sidebar list but still own their provider sessions, as recovery at startup sees them.
-	if (app.hidden_agent_chat_ownership.data_root == app.data_root)
-		for (const ChatSession& chat : app.hidden_agent_chat_ownership.chats)
-			if (!task.deleted_ids.contains(chat.id) && !uam::strings::IsBlank(chat.native_session_id))
-				task.retained_native_keys.insert(uam::chat_identity::NativeIdentityKeyForHistoryImport(chat));
+	task.ownership = CaptureDeletionOwnership(app, task.deleted_ids, task.folder_ids, true);
 	return true;
+}
+
+void uam::RestoreDeletionTranscripts(AppState& app, WorkspaceDeletionTask& task)
+{
+	for (ChatSession& snapshot : task.snapshot.chats.EditAll())
+	{
+		if (!snapshot.messages_loaded) continue;
+		ChatSession* chat = ChatDomainService().FindChatById(app, snapshot.id);
+		if (chat == nullptr || chat->metadata_incarnation != snapshot.metadata_incarnation || chat->created_at != snapshot.created_at) continue;
+		chat->messages = std::move(snapshot.messages);
+		chat->messages_loaded = true;
+		chat->persisted_message_count = snapshot.persisted_message_count;
+		chat->persisted_messages_digest = snapshot.persisted_messages_digest;
+		snapshot.messages_loaded = false;
+	}
+}
+
+void uam::ResolveDeletionOwnership(WorkspaceDeletionTask& task)
+{
+	// Keys stay retained once an earlier phase saw them owned.
+	CollectRetainedDeletionOwnership(task.snapshot, task.ownership, task.retained_native_keys, task.retained_workspace_keys, task.retained_native_owners);
+	std::unordered_map<std::string, std::string> native_stores_by_directory;
+	ProtectSharedNativeDeletionKeys(task.snapshot, task.snapshot.chats, task.retained_native_owners, task.retained_native_keys, native_stores_by_directory);
 }
 
 bool uam::StageWorkspaceDeletion(WorkspaceDeletionTask& task)
 {
 	if (task.resume_pending)
 	{
+		std::unordered_map<std::string, std::string> native_stores_by_directory;
 		DeletionIntent intent;
 		if (!LoadDeletionIntent(task.snapshot.data_root, intent))
 		{
@@ -2833,13 +3092,14 @@ bool uam::StageWorkspaceDeletion(WorkspaceDeletionTask& task)
 		task.relinked_ids = ChatsLinkedToDeleted(ChatRepository::LoadLocalChatSummariesReadOnly(task.snapshot.data_root), intent.chat_ids);
 		for (ChatFolder& folder : ChatFolderStore::Load(DeletionStagingRoot(task.snapshot.data_root)))
 			if (std::ranges::find(task.snapshot.folders, folder.id, &ChatFolder::id) == task.snapshot.folders.end()) task.snapshot.folders.push_back(std::move(folder));
+		CollectRetainedDeletionOwnership(task.snapshot, task.ownership, task.retained_native_keys, task.retained_workspace_keys, task.retained_native_owners);
 		task.retained_native_keys.insert(intent.retained_native_keys.begin(), intent.retained_native_keys.end());
 		task.retained_native_owners.insert(task.retained_native_owners.end(), intent.retained_native_owners.begin(), intent.retained_native_owners.end());
-		ProtectSharedNativeDeletionKeys(task.snapshot, task.snapshot.chats, task.retained_native_owners, task.retained_native_keys, task.native_stores_by_directory);
-		if (!intent.ownership_finalized) RetainUnresolvedNativeSessions(task.snapshot, task.snapshot.chats, task.retained_native_owners, task.retained_native_keys, task.native_stores_by_directory);
+		ProtectSharedNativeDeletionKeys(task.snapshot, task.snapshot.chats, task.retained_native_owners, task.retained_native_keys, native_stores_by_directory);
+		if (!intent.ownership_finalized) RetainUnresolvedNativeSessions(task.snapshot, task.snapshot.chats, task.retained_native_owners, task.retained_native_keys, native_stores_by_directory);
 		return true;
 	}
-	ProtectSharedNativeDeletionKeys(task.snapshot, task.snapshot.chats, task.retained_native_owners, task.retained_native_keys, task.native_stores_by_directory);
+	ResolveDeletionOwnership(task);
 	if (!BeginDeletionTransaction(task.snapshot, task.snapshot.chats, task.folder_ids, task.retained_native_keys, task.retained_native_owners))
 	{
 		task.snapshot.status_line = task.deleting_chats
@@ -2850,56 +3110,149 @@ bool uam::StageWorkspaceDeletion(WorkspaceDeletionTask& task)
 	return true;
 }
 
-void uam::CommitWorkspaceDeletion(AppState& app, WorkspaceDeletionTask& task)
+bool uam::RecordDeletionOwnership(WorkspaceDeletionTask& task)
 {
-	if (DeletionRewritesUnconfirmedInitialRoot(app, task.deleted_ids))
-	{
-		// A real protected survivor may have appeared while the worker staged selected ancestors.
-		// Preserve the existing transaction and commit-rejected recovery boundary; do not reparent or save it.
-		task.commit_rejected = true;
-		app.worktree_operation_chat_ids.insert(task.deleted_ids.begin(), task.deleted_ids.end());
-		app.status_line = "Deletion is pending because a surviving chat's saved request is still unconfirmed.";
-		task.failure_detail = "Nothing was deleted yet: a chat that is kept is still waiting for its saved request to be confirmed.";
-		PublishDeletionOutcome(app, task, false);
-		return;
-	}
-	const std::string selected_chat_id = ChatDomainService().SelectedChatId(app);
-	const int previous_selected_chat_index = app.selected_chat_index;
-	const DeletionIntent intent{{task.deleted_ids.begin(), task.deleted_ids.end()}, task.folder_ids};
-	const std::unordered_set<std::string> staged_retained_keys = std::move(task.retained_native_keys);
-	CollectRetainedDeletionOwnership(app, intent, task.retained_native_keys, task.retained_workspace_keys, &task.retained_native_owners);
-	task.retained_native_keys.insert(staged_retained_keys.begin(), staged_retained_keys.end());
-	ProtectSharedNativeDeletionKeys(task.snapshot, task.snapshot.chats, task.retained_native_owners, task.retained_native_keys, task.native_stores_by_directory, false);
+	const std::filesystem::path& data_root = task.snapshot.data_root;
+	ResolveDeletionOwnership(task);
 	nlohmann::json encoded = {{"version", 2}, {"complete", true}, {"folderIds", task.folder_ids},
 	    {"chatIds", std::vector<std::string>(task.deleted_ids.begin(), task.deleted_ids.end())}};
 	EncodeDeletionOwnership(encoded, task.retained_native_keys, task.retained_native_owners, true);
-	const std::filesystem::path intent_path = DeletionIntentPath(app.data_root);
+	const std::filesystem::path intent_path = DeletionIntentPath(data_root);
 	std::error_code backup_error;
 	const std::filesystem::file_status backup_status = std::filesystem::symlink_status(uam::io::MakeBackupPath(intent_path), backup_error);
 	const bool invalid_backup = backup_error && backup_error != std::errc::no_such_file_or_directory;
 	if (invalid_backup || (std::filesystem::exists(backup_status) && !std::filesystem::is_regular_file(backup_status)) ||
 	    !uam::io::WriteTextFileWithBackup(intent_path, encoded.dump()))
 	{
-		task.commit_rejected = true;
-		app.worktree_operation_chat_ids.insert(task.deleted_ids.begin(), task.deleted_ids.end());
-		app.status_line = "Could not save the deletion, so nothing was deleted yet.";
-		task.failure_detail = "Nothing was deleted yet: UAM could not save its deletion record at " + uam::paths::Utf8PathString(intent_path) + ".";
-		PublishDeletionOutcome(app, task, false);
-		return;
+		task.ownership_failed = true;
+		return false;
 	}
-	std::vector<ChatFolder> next_folders;
-	std::vector<std::string> failures;
-	task.metadata_saved = CommitDeletionMetadataInPlace(app, intent, next_folders, task.snapshot.chats, task.retained_native_keys, failures, task.relinked_ids);
-	task.failure_detail = JoinDeletionFailures(failures);
+	// Imports must already find the deleted sessions when the chats leave the list.
+	std::vector<std::string> added;
+	std::vector<std::string> owned_again;
+	std::ranges::copy_if(task.added_tombstones, std::back_inserter(owned_again), [&task](const std::string& key) { return task.retained_native_keys.contains(key); });
+	task.tombstones_saved = ChatHistorySyncService().RemoveNativeImportTombstones(data_root, owned_again) &&
+	    ChatHistorySyncService().AddNativeImportTombstones(data_root, task.snapshot.chats, added, task.retained_native_keys);
+	std::erase_if(task.added_tombstones, [&task](const std::string& key) { return task.retained_native_keys.contains(key); });
+	task.added_tombstones.insert(task.added_tombstones.end(), added.begin(), added.end());
+	if (!task.folder_ids.empty()) task.prepared_folders = ChatFolderStore::PrepareSave(data_root, task.ownership.kept_folders);
+	task.ownership_recorded = true;
+	return true;
+}
+
+uam::DeletionCommitStep uam::AdvanceDeletionCommit(AppState& app, WorkspaceDeletionTask& task)
+{
+	const auto reject = [&app, &task](const char* status, std::string detail)
+	{
+		task.commit_rejected = true;
+		RestoreDeletionTranscripts(app, task);
+		(void)ChatHistorySyncService().RemoveNativeImportTombstones(app.data_root, task.added_tombstones);
+		app.worktree_operation_chat_ids.insert(task.deleted_ids.begin(), task.deleted_ids.end());
+		app.status_line = status;
+		task.failure_detail = std::move(detail);
+		PublishDeletionOutcome(app, task, false);
+		return DeletionCommitStep::Rejected;
+	};
+	// A real protected survivor may have appeared while the worker staged selected ancestors.
+	// Preserve the existing transaction and commit-rejected recovery boundary; do not reparent or save it.
+	if (DeletionRewritesUnconfirmedInitialRoot(app, UnconfirmedInitialRoots(app), task.deleted_ids))
+		return reject("Deletion is pending because a surviving chat's saved request is still unconfirmed.",
+		    "Nothing was deleted yet: a chat that is kept is still waiting for its saved request to be confirmed.");
+	if (task.ownership_failed)
+		return reject("Could not save the deletion, so nothing was deleted yet.",
+		    "Nothing was deleted yet: UAM could not save its deletion record at " + uam::paths::Utf8PathString(DeletionIntentPath(app.data_root)) + ".");
+	// A chat or workspace that changed while a worker ran can own a session the record would let go.
+	DeletionOwnershipFacts current = CaptureDeletionOwnership(app, task.deleted_ids, task.folder_ids);
+	if (!task.ownership_recorded || !SameDeletionOwnership(current, task.ownership))
+	{
+		task.ownership = std::move(current);
+		task.ownership_recorded = false;
+		return DeletionCommitStep::RecordOwnership;
+	}
+
+	task.committed = true;
+	const std::string selected_chat_id = ChatDomainService().SelectedChatId(app);
+	const int previous_selected_chat_index = app.selected_chat_index;
+	if (!task.tombstones_saved) task.commit_failures.emplace_back(kTombstonesNotSaved);
+	for (const ChatSession& chat : task.snapshot.chats)
+		if (CliProviderContextInUse(app, chat)) task.context_in_use_ids.insert(chat.id);
+	task.relinked_saves = RemoveDeletedChats(app, task.deleted_ids, task.relinked_ids, task.released_transcripts);
+	// A chat with a save under way or a queued message writes the link with its own save, which owns its queue file.
+	std::erase_if(task.relinked_saves, [&app](const RelinkedChatSave& save)
+	{
+		if (!app.pending_chat_save_at_by_chat_id.contains(save.chat.id) && !app.pending_chat_save_tasks.contains(save.chat.id) &&
+		    (save.chat.acp_queue_storage_revision.empty() || save.chat.acp_queue_storage_error)) return false;
+		app.pending_chat_save_at_by_chat_id.try_emplace(save.chat.id, GetAppTimeSeconds());
+		return true;
+	});
+	if (!task.folder_ids.empty())
+	{
+		app.folders = std::move(current.kept_folders);
+		if (!ChatFolderStore::PublishPreparedSave(task.prepared_folders)) task.commit_failures.push_back(FolderListNotSaved(app.data_root));
+	}
+	task.kept_attachments = CollectStagedAttachmentReferences(app, app.chats);
 	ApplyDeletedChatsToUiState(app, task.deleted_ids, selected_chat_id, previous_selected_chat_index);
 	if (std::ranges::find(task.folder_ids, uam::strings::Trim(app.new_chat_folder_id)) != task.folder_ids.end())
 		app.new_chat_folder_id.clear();
-	task.settings_saved = PersistenceCoordinator().SaveSettings(app);
 	app.status_line = task.deleting_chats ? "Chats deleted; cleaning up history." : "Workspaces deleted; cleaning up history.";
+	return DeletionCommitStep::Committed;
+}
+
+bool uam::NeedsRelinkedTranscripts(const WorkspaceDeletionTask& task)
+{
+	return task.committed && std::ranges::any_of(task.relinked_saves, &RelinkedChatSave::transcript_in_memory);
+}
+
+void uam::SupplyRelinkedTranscripts(const AppState& app, WorkspaceDeletionTask& task)
+{
+	for (RelinkedChatSave& save : task.relinked_saves)
+	{
+		save.transcript_in_memory = false;
+		const ChatSession* chat = ChatDomainService().FindChatById(app, save.chat.id);
+		if (chat == nullptr || !chat->messages_loaded) continue;
+		save.chat.messages = chat->messages;
+		save.chat.messages_loaded = true;
+	}
+}
+
+bool uam::PersistCommittedDeletion(WorkspaceDeletionTask& task)
+{
+	if (!task.committed || task.metadata_persisted) return true;
+	task.released_transcripts.clear();
+	std::vector<std::string>& failures = task.commit_failures;
+	if (!task.folder_ids.empty()) (void)uam::io::SyncDirectories({task.snapshot.data_root});
+	if (task.tombstones_saved) (void)SaveRelinkedChats(task.snapshot.data_root, task.relinked_saves, task.newer_relinked_saves, failures);
+	else task.relinked_saves.clear();
+	if (!task.relinked_saves.empty()) return false;
+	task.metadata_persisted = true;
+	for (const std::string& id : task.deleted_ids) DeleteChatRepositoryBaseline(task.snapshot, id);
+	// Cleanup staging can resolve a chat's workspace through its folder, which the snapshot still holds.
+	if (failures.empty()) (void)StageDeletedChatContexts(task.snapshot, task.snapshot.chats, task.context_in_use_ids, task.kept_attachments, failures);
+	for (ChatSession& chat : task.snapshot.chats.EditAll())
+	{
+		chat.messages = uam::RevisionedVector<Message>();
+		chat.messages_loaded = false;
+	}
+	task.metadata_saved = failures.empty();
+	task.failure_detail = JoinDeletionFailures(failures);
+	return true;
+}
+
+void uam::CommitWorkspaceDeletion(AppState& app, WorkspaceDeletionTask& task)
+{
+	DeletionCommitStep step = AdvanceDeletionCommit(app, task);
+	while (step == DeletionCommitStep::RecordOwnership)
+	{
+		(void)RecordDeletionOwnership(task);
+		step = AdvanceDeletionCommit(app, task);
+	}
+	if (step != DeletionCommitStep::Committed) return;
+	while (!PersistCommittedDeletion(task)) SupplyRelinkedTranscripts(app, task);
 }
 
 bool uam::CleanupWorkspaceDeletion(WorkspaceDeletionTask& task)
 {
+	if (!PersistCommittedDeletion(task)) return false;
 	bool native_cleanup_failed = false;
 	std::vector<std::string> failures;
 	const DeletionIntent intent{{task.deleted_ids.begin(), task.deleted_ids.end()}, task.folder_ids};
@@ -2908,9 +3261,8 @@ bool uam::CleanupWorkspaceDeletion(WorkspaceDeletionTask& task)
 	task.snapshot.status_line = completed
 	    ? (task.deleting_chats
 	        ? std::to_string(task.deleted_ids.size()) + " chat(s) deleted." +
-	            (task.settings_saved ? std::string() : " Settings persistence also failed.") +
 	            (native_cleanup_failed ? " Some provider-native history could not be removed." : std::string())
-	        : StatusAfterFolderDelete(task.deleted_ids.size(), task.settings_saved, native_cleanup_failed))
+	        : StatusAfterFolderDelete(task.deleted_ids.size(), native_cleanup_failed))
 	    : (task.deleting_chats
 	        ? "Chats were deleted and hidden, but some of their files could not be removed yet."
 	        : "Workspaces were deleted and hidden, but some of their files could not be removed yet.");
@@ -2923,6 +3275,7 @@ bool DeleteFoldersByIds(uam::AppState& app, const std::vector<std::string>& fold
 	if (!uam::PrepareWorkspaceDeletion(app, folder_ids, task)) return false;
 	if (!uam::StageWorkspaceDeletion(task))
 	{
+		uam::RestoreDeletionTranscripts(app, task);
 		app.status_line = task.snapshot.status_line;
 		return false;
 	}
@@ -3053,6 +3406,7 @@ bool RenameFolderById(uam::AppState& app, const std::string& folder_id, const st
 	};
 	std::size_t chats_left_elsewhere = 0;
 	std::vector<std::string> reset_chat_ids;
+	std::vector<std::string> worktree_chat_titles;
 	if (directory_changed)
 	{
 		const bool roots_nested = RepointedFolderDirectory(app, original.execution_host_id, input.directory, original.directory, input.directory).has_value() || RepointedFolderDirectory(app, original.execution_host_id, original.directory, input.directory, input.directory).has_value();
@@ -3092,6 +3446,14 @@ bool RenameFolderById(uam::AppState& app, const std::string& folder_id, const st
 			{
 				continue;
 			}
+			// A worktree on the host stays linked to the folder it was made from, and its saved record names that folder.
+			if (original.execution_host_id != uam::execution_hosts::kLocalHostId &&
+			    (uam::paths::IsGitWorktreeIsolated(chat) || uam::IsWorktreeLaunchPreparationPending(app, chat.id) ||
+			     uam::HasRemoteWorktreeRecord(app.data_root, chat)))
+			{
+				worktree_chat_titles.push_back("\"" + uam::strings::NonEmptyOrFallback(uam::strings::Trim(chat.title), "Untitled chat") + "\"");
+				continue;
+			}
 			repointed_chats.push_back({index, chat});
 			if (repointed_directory.has_value())
 			{
@@ -3127,6 +3489,15 @@ bool RenameFolderById(uam::AppState& app, const std::string& folder_id, const st
 			{
 				chat.workspace_source_directory = *repointed_source_directory;
 			}
+		}
+		if (!worktree_chat_titles.empty())
+		{
+			restore_repointed_chats();
+			std::string named = worktree_chat_titles.front();
+			for (std::size_t index = 1; index < worktree_chat_titles.size() && index < 3; ++index) named += ", " + worktree_chat_titles[index];
+			if (worktree_chat_titles.size() > 3) named += " and " + std::to_string(worktree_chat_titles.size() - 3) + " more";
+			app.status_line = "The workspace was kept because these chats have a worktree made from the current folder on the host: " + named + ". Add the new folder as another workspace for new chats, or delete these chats first.";
+			return false;
 		}
 		// An idle terminal still belongs to the old directory's session; one that survives could relink it after the reset.
 		// A refusal or failed save below keeps the folder and chats, but terminals already stopped stay closed.
