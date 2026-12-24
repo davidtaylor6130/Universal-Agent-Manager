@@ -156,7 +156,7 @@ UAM_TEST(NativeSubchatImportFollowsParentLinksNestedChildrenAndIsIdempotent)
 	// Both sub-chats follow the memory level of the chat they came with.
 	fixture.app.settings.memory_level_default = "strict";
 	UAM_ASSERT_EQ(uam::memory_policy::Resolve(fixture.app, *fixture.Chat("ses_grandchild")), std::string("strict"));
-	for (ChatSession& chat : fixture.app.chats)
+	for (ChatSession& chat : fixture.app.chats.EditAll())
 		if (chat.native_session_id == "ses_parent") chat.memory_level = "off";
 	UAM_ASSERT_EQ(uam::memory_policy::Resolve(fixture.app, *fixture.Chat("ses_child")), std::string("off"));
 	UAM_ASSERT_EQ(uam::memory_policy::Resolve(fixture.app, *fixture.Chat("ses_grandchild")), std::string("off"));
@@ -226,6 +226,20 @@ UAM_TEST(NativeSubchatImportRespectsTombstonesDeclinesAndMissingParents)
 		const auto tombstones = ChatHistorySyncService().NativeImportTombstoneKeys(fixture.app.data_root);
 		UAM_ASSERT(tombstones && tombstones->empty());
 	}
+}
+
+UAM_TEST(NativeSubchatImportReportsAChildWhoseParentIsGoneAndNeverStallsOnACycle)
+{
+	SubchatFixture fixture;
+	ChatHistorySyncService::LocalHistoryDiscovery queued;
+	// Two histories naming each other as parents have no first one; the import still ends, and each is reported.
+	queued.chats = {fixture.History("ses_orphan", "ses_gone"), fixture.History("ses_first", "ses_second"), fixture.History("ses_second", "ses_first")};
+	const auto result = ChatHistorySyncService().ImportDiscoveredProviderChatsBatch(fixture.app, {}, queued, 8, ChatHistorySyncService::ImportPolicy::SelectedNewChatsOnly);
+	std::string errors = Joined(result.errors);
+	while (queued.Pending()) errors += Joined(ChatHistorySyncService().ImportDiscoveredProviderChatsBatch(fixture.app, {}, queued, 8, ChatHistorySyncService::ImportPolicy::SelectedNewChatsOnly).errors);
+	for (const char* title : {"Fixture ses_orphan", "Fixture ses_first", "Fixture ses_second"})
+		UAM_ASSERT(errors.find("Sub-chat \"" + std::string(title) + "\" was not imported: its parent chat was not imported.") != std::string::npos);
+	UAM_ASSERT(fixture.app.chats.empty());
 }
 
 UAM_TEST(NativeSubchatImportRelinksSavedOrphanWhenItsParentIsImported)
@@ -401,6 +415,58 @@ UAM_TEST(NativeSubchatImportCodexRolloutsNameTheirParentThread)
 	UAM_ASSERT(spawn_names_child);
 }
 
+UAM_TEST(NativeSubchatImportCodexRolloutsWithCopiedParentHistoryKeepTheirOwnIdentity)
+{
+	SubchatFixture fixture;
+	const fs::path codex = fixture.temp.root / "codex";
+	ScopedEnvVar codex_home{"CODEX_HOME", codex.string()};
+	const std::string workspace = uam::paths::Utf8PathString(fixture.workspace);
+	const std::string& fork_id = kGrandchildId;
+	const auto message = [](const char* role, const std::string& text, const char* time)
+	{
+		return nlohmann::json{{"timestamp", time}, {"type", "response_item"},
+		    {"payload", {{"type", "message"}, {"role", role}, {"content", nlohmann::json::array({{{"type", role == std::string("user") ? "input_text" : "output_text"}, {"text", text}}})}}}};
+	};
+	const auto meta = [](const std::string& id, const std::string& cwd, const char* time, const nlohmann::json& extra)
+	{
+		nlohmann::json payload{{"id", id}, {"timestamp", time}, {"cwd", cwd}, {"originator", "codex_cli_rs"}, {"cli_version", "0.60.0"}};
+		payload.update(extra);
+		return nlohmann::json{{"timestamp", time}, {"type", "session_meta"}, {"payload", payload}};
+	};
+	const auto parent_meta = meta(kParentId, workspace, "2026-11-01T10:00:00Z", {{"source", "cli"}});
+	const auto question = message("user", "Parent request", "2026-11-01T10:00:01Z"), answer = message("assistant", "Parent answer", "2026-11-01T10:00:02Z");
+	const fs::path day = codex / "sessions" / "2026" / "11" / "01";
+	UAM_ASSERT(uam::io::WriteTextFile(day / ("rollout-2026-11-01T10-00-00-" + kParentId + ".jsonl"), JsonLines({parent_meta, question, answer})));
+	// Codex opens a fork or a full-history sub-agent with its own session record, then copies the parent's rollout,
+	// session record included.
+	UAM_ASSERT(uam::io::WriteTextFile(day / ("rollout-2026-11-01T11-00-00-" + fork_id + ".jsonl"), JsonLines({
+	    meta(fork_id, workspace, "2026-11-01T11:00:00Z", {{"source", "cli"}, {"forked_from_id", kParentId}}), parent_meta, question, answer,
+	    message("user", "Fork request", "2026-11-01T11:00:01Z"), message("assistant", "Fork answer", "2026-11-01T11:00:02Z")})));
+	UAM_ASSERT(uam::io::WriteTextFile(day / ("rollout-2026-11-01T12-00-00-" + kChildId + ".jsonl"), JsonLines({
+	    meta(kChildId, workspace, "2026-11-01T12:00:00Z", {{"parent_thread_id", kParentId}, {"thread_source", "subagent"},
+	        {"source", {{"subagent", {{"thread_spawn", {{"parent_thread_id", kParentId}, {"depth", 1}}}}}}}}), parent_meta, question, answer,
+	    message("user", "Child request", "2026-11-01T12:00:01Z"), message("assistant", "Child answer", "2026-11-01T12:00:02Z")})));
+
+	uam::StartupNativeImportService service([](const uam::StartupNativeImportScanRequest&, std::stop_token stop)
+	{
+		return ChatHistorySyncService().DiscoverProviderChatsForFolder({}, nullptr, stop, 0, false, {}, {}, "codex-cli");
+	});
+	const auto imported = fixture.Import(service);
+	UAM_ASSERT_EQ(Joined(imported.errors), std::string{});
+	UAM_ASSERT_EQ(fixture.app.chats.size(), std::size_t{3});
+	fixture.AssertLinked(kChildId, kParentId);
+	const auto load = [&](const std::string& id) { return *ChatRepository::LoadLocalChat(fixture.app.data_root, fixture.Chat(id)->id, true); };
+	UAM_ASSERT_EQ(load(kParentId).messages.back().content, std::string("Parent answer"));
+	const auto fork = load(fork_id);
+	UAM_ASSERT(fork.subagent_parent_chat_id.empty());
+	UAM_ASSERT_EQ(fork.created_at, std::string("2026-11-01T11:00:00Z"));
+	UAM_ASSERT_EQ(fork.messages.front().content, std::string("Parent request"));
+	UAM_ASSERT_EQ(fork.messages.back().content, std::string("Fork answer"));
+	const auto child = load(kChildId);
+	UAM_ASSERT_EQ(child.created_at, std::string("2026-11-01T12:00:00Z"));
+	UAM_ASSERT_EQ(child.messages.back().content, std::string("Child answer"));
+}
+
 UAM_TEST(NativeSubchatImportParentThatFailsStagingLeavesItsQueuedChildForALaterScan)
 {
 	SubchatFixture fixture;
@@ -435,6 +501,8 @@ UAM_TEST(NativeSubchatImportParentThatFailsStagingLeavesItsQueuedChildForALaterS
 		fixture.Wait(service);
 		UAM_ASSERT(!service.Snapshot().errors.empty());
 		UAM_ASSERT_EQ(service.Snapshot().imported_count, 0);
+		// The child left out with it is named too.
+		UAM_ASSERT(Joined(service.Snapshot().errors).find("Sub-chat \"Child request\" was not imported: its parent chat was not imported.") != std::string::npos);
 		// The child is neither published under a missing parent nor saved as an ordinary chat, and nothing is marked deleted.
 		UAM_ASSERT(fixture.app.chats.empty());
 		UAM_ASSERT(ChatRepository::LoadLocalChats(fixture.app.data_root).empty());
@@ -641,6 +709,46 @@ UAM_TEST(NativeSubchatImportGeminiSubagentFilesFollowTheirSession)
 }
 #endif
 
+#if UAM_ENABLE_RUNTIME_GEMINI_CLI
+UAM_TEST(GeminiChildOfATextOnlyParentSurvivesAnImageHistoryStagedFirst)
+{
+	SubchatFixture fixture;
+	ScopedEnvVar gemini{"GEMINI_CLI_HOME", (fixture.temp.root / "gemini").string()};
+	const std::string workspace = uam::paths::Utf8PathString(fixture.workspace);
+	const fs::path chats = fixture.temp.root / "gemini" / ".gemini" / "tmp" / "project" / "chats";
+	UAM_ASSERT(uam::io::WriteTextFile(chats.parent_path() / ".project_root", workspace));
+	UAM_ASSERT(uam::io::WriteTextFile(chats / (kParentId + ".json"), nlohmann::json{{"sessionId", kParentId}, {"startTime", "2026-11-01T10:00:00Z"}, {"lastUpdated", "2026-11-01T10:05:00Z"},
+	    {"messages", nlohmann::json::array({{{"id", "m1"}, {"timestamp", "2026-11-01T10:00:00Z"}, {"type", "user"}, {"content", "Parent request"}},
+	        {{"id", "m2"}, {"timestamp", "2026-11-01T10:05:00Z"}, {"type", "gemini"}, {"content", "Parent answer"},
+	            {"toolCalls", nlohmann::json::array({{{"id", "call_spawn"}, {"name", "codebase_investigator"}, {"status", "success"}, {"args", {{"objective", "Inspect the tests"}}},
+	                {"result", "Child finished"}, {"agentId", kChildId}, {"resultDisplay", {{"agentName", "Codebase Investigator"}, {"state", "completed"}}}}})}}})}}.dump()));
+	UAM_ASSERT(uam::io::WriteTextFile(chats / kParentId / (kChildId + ".json"), nlohmann::json{{"sessionId", kChildId}, {"kind", "subagent"}, {"startTime", "2026-11-01T10:01:00Z"},
+	    {"lastUpdated", "2026-11-01T10:04:00Z"}, {"directories", nlohmann::json::array({workspace})},
+	    {"messages", nlohmann::json::array({{{"id", "c1"}, {"timestamp", "2026-11-01T10:01:00Z"}, {"type", "user"}, {"content", "Inspect the tests"}},
+	        {{"id", "c2"}, {"timestamp", "2026-11-01T10:04:00Z"}, {"type", "gemini"}, {"content", "Child answer"}}})}}.dump()));
+	const std::string child_id = uam::native_agents::BuildHistoryId("gemini-cli", kParentId, kChildId, "local");
+
+	// An unrelated session with a pasted image, so the import starts with the batch that may hold media.
+	ChatSession image = fixture.History(kGrandchildId);
+	image.provider_id = "gemini-cli";
+	image.messages.push_back({MessageRole::User, "Look at this"});
+	MessageAttachment pasted;
+	pasted.source = AttachmentSource::NativeInlinePending;
+	image.messages.front().attachments.push_back(pasted);
+	uam::StartupNativeImportService service([&image](const uam::StartupNativeImportScanRequest&, std::stop_token stop)
+	{
+		auto discovery = ChatHistorySyncService().DiscoverProviderChatsForFolder({}, nullptr, stop, 0, false, {}, {}, "gemini-cli");
+		// The import takes the last history first.
+		discovery.chats.push_back(image);
+		return discovery;
+	});
+	const auto imported = fixture.Import(service);
+	UAM_ASSERT(Joined(imported.errors).find("Sub-chat") == std::string::npos);
+	fixture.AssertLinked(child_id, kParentId);
+	UAM_ASSERT_EQ(ChatRepository::LoadLocalChat(fixture.app.data_root, child_id, true)->messages.back().content, std::string("Child answer"));
+}
+#endif
+
 #if UAM_ENABLE_RUNTIME_GEMINI_CLI && (defined(__APPLE__) || defined(_WIN32))
 UAM_TEST(GeminiChildWithInlineImageImported)
 {
@@ -775,7 +883,8 @@ namespace
 				folder.directory = workspace;
 				// As the startup scan does: histories UAM already holds are not read again.
 				const auto known = ChatHistorySyncService().KnownNativeImportKeys(request.saved_native_keys ? *request.saved_native_keys : std::unordered_set<std::string>{}, request.data_root);
-				return ChatHistorySyncService().DiscoverProviderChatsForFolder(folder, &profile, stop, 0, false, {}, {}, "opencode-cli", {}, {}, &known);
+				return ChatHistorySyncService().DiscoverProviderChatsForFolder(folder, &profile, stop, 0, false, {}, {}, "opencode-cli", {}, {}, &known,
+				    request.user_started ? request.saved_native_keys.get() : nullptr);
 			};
 		}
 
@@ -851,6 +960,45 @@ UAM_TEST(NestedOpenCodeChildImported)
 	UAM_ASSERT_EQ(fixture.base.app.chats.size(), std::size_t{3});
 	UAM_ASSERT_EQ(fixture.Exports("ses_child"), std::size_t{0});
 	UAM_ASSERT_EQ(fixture.Exports("ses_grandchild"), std::size_t{0});
+}
+
+UAM_TEST(NestedOpenCodeChildAddedBelowASavedChildIsImportedByTheScanTheUserStarts)
+{
+	OpenCodeCliFixture fixture;
+	const std::string workspace = uam::paths::Utf8PathString(fixture.base.workspace);
+	UAM_ASSERT(uam::io::WriteTextFile(fixture.base.workspace / "list.json", nlohmann::json::array({
+	    {{"id", "ses_parent"}, {"title", "Parent session"}, {"directory", workspace}, {"created", 1793527200000}, {"updated", 1793527260000}}}).dump()));
+	fixture.WriteExport("ses_parent", {}, nlohmann::json::array({fixture.Text("user", "Parent request"), fixture.Task("ses_child"), fixture.Task("ses_deleted")}));
+	fixture.WriteExport("ses_child", "ses_parent", nlohmann::json::array({fixture.Text("user", "Inspect the tests."), fixture.Text("assistant", "Child answer")}));
+	fixture.WriteExport("ses_deleted", "ses_parent", nlohmann::json::array({fixture.Text("user", "Unwanted work."), fixture.Text("assistant", "Unwanted answer")}));
+	{
+		uam::StartupNativeImportService service(fixture.Scanner());
+		(void)fixture.base.Import(service);
+		UAM_ASSERT_EQ(fixture.base.app.chats.size(), std::size_t{3});
+	}
+	std::vector<std::string> added;
+	UAM_ASSERT(ChatHistorySyncService().AddNativeImportTombstones(fixture.base.app.data_root, {*fixture.base.Chat("ses_deleted")}, added));
+	ChatRepository::DeleteChatStorageFiles(fixture.base.app.data_root, fixture.base.Chat("ses_deleted")->id);
+	fixture.base.app.chats.erase(std::ranges::find(fixture.base.app.chats, "ses_deleted", &ChatSession::native_session_id));
+	// Both saved sub-chats go on to start one of their own.
+	fixture.WriteExport("ses_child", "ses_parent", nlohmann::json::array({fixture.Text("user", "Inspect the tests."), fixture.Task("ses_grandchild")}));
+	fixture.WriteExport("ses_grandchild", "ses_child", nlohmann::json::array({fixture.Text("user", "Inspect one test."), fixture.Text("assistant", "Grandchild answer")}));
+	fixture.WriteExport("ses_deleted", "ses_parent", nlohmann::json::array({fixture.Text("user", "Unwanted work."), fixture.Task("ses_deleted_child")}));
+	fixture.WriteExport("ses_deleted_child", "ses_deleted", nlohmann::json::array({fixture.Text("user", "Unwanted detail."), fixture.Text("assistant", "Unwanted")}));
+
+	fs::remove(fixture.base.workspace / "exports.log");
+	uam::StartupNativeImportService service(fixture.Scanner());
+	(void)fixture.base.Scan(service);
+	UAM_ASSERT_EQ(fixture.Exports("ses_child"), std::size_t{0});
+	std::string error;
+	UAM_ASSERT(service.DiscoverLocalHistory(fixture.base.app, &error));
+	fixture.base.Wait(service);
+	UAM_ASSERT_EQ(Joined(service.Snapshot().errors), std::string{});
+	UAM_ASSERT_EQ(fixture.base.app.chats.size(), std::size_t{3});
+	fixture.base.AssertLinked("ses_grandchild", "ses_child");
+	// A deleted sub-chat stays deleted and is not read, so nothing below it comes back either.
+	UAM_ASSERT_EQ(fixture.Exports("ses_deleted"), std::size_t{0});
+	UAM_ASSERT_EQ(fixture.Exports("ses_deleted_child"), std::size_t{0});
 }
 
 UAM_TEST(NestedOpenCodeDepthCapStops)

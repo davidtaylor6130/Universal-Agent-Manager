@@ -419,9 +419,9 @@ UAM_TEST(UamSvnPublishStopsAndIsRecordedWhenItsCapabilityExpires)
 	f.StartHeldPublish("publish-1");
 	f.Capability().expires_at_epoch_ms = uam::time::SystemEpochMillisecondsNow() - 1;
 	(void)uam::UamControlService::ProcessPendingRequests(f.app);
-	UAM_ASSERT(f.app.uam_control_capabilities.empty());
+	UAM_ASSERT_EQ(f.app.uam_control_capabilities.size(), std::size_t{1}); // Its session is still running, so the agent still gets the outcome.
 	f.ReleaseCommit();
-	f.DrainBackgroundWork();
+	UAM_ASSERT_EQ(f.AwaitReply("publish-1").value("error", ""), std::string("Publishing to SVN was stopped. Already in SVN: 1 of 2 commits (r3)."));
 	f.RequireStoppedAfterTheFirst("publish-1");
 }
 

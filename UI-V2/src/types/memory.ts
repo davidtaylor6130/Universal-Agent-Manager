@@ -33,6 +33,14 @@ export interface MemoryScope {
   rootCount?: number
 }
 
+/** A location of the combined view whose memories could not be read; the others are still listed. */
+export interface MemoryLocationFailure {
+  scopeType: MemoryEntryTargetScopeType
+  folderId: string
+  label: string
+  error: string
+}
+
 export interface MemoryEntry {
   id: string
   title: string

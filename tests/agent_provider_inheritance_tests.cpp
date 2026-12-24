@@ -81,6 +81,24 @@ UAM_TEST(AgentChildStartsWithTheMemoryLevelOfItsRootChat)
 		}
 }
 
+#if UAM_ENABLE_RUNTIME_CUSTOM_ACP
+UAM_TEST(AgentChildOfACustomAcpChatKeepsItsAgentUnlessItUsesAnotherProvider)
+{
+	for (const std::string& provider : {"", "codex-cli"})
+	{
+		AgentProviderFixture fixture;
+		fixture.app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+		fixture.app.chats.front().provider_id = "custom-acp";
+		fixture.app.chats.front().custom_acp_agent_id = "agent-2";
+		std::string run_id;
+		std::string error;
+		// Custom ACP takes only built-in agents.
+		UAM_ASSERT(uam::AgentRunScheduler::Enqueue(fixture.app, "root", {}, "build", "Bounded task.", &run_id, &error, provider));
+		UAM_ASSERT_EQ(fixture.app.chats.back().custom_acp_agent_id, std::string(provider.empty() ? "agent-2" : ""));
+	}
+}
+#endif
+
 UAM_TEST(AgentCrossProviderDefaultsDoNotInheritParentModelOptionsOrWeakenSafety)
 {
 	for (const std::string& model : {"", "explicit-claude-model"})

@@ -25,6 +25,8 @@ export type AcpLifecycleState =
   | 'processing'
   | 'waitingPermission'
   | 'waitingUserInput'
+  /** The Claude turn met its five-hour limit and continues after the reset. */
+  | 'waiting_quota'
   | 'error'
 
 export type AcpAttentionKind =
@@ -132,6 +134,7 @@ export interface CppChat {
   modelId?: string
   reviewerModelId?: string
   reasoningEffort?: string
+  providerOptionChoices?: Record<string, string>
   serviceTier?: string
   serviceTierExplicit?: boolean
   approvalMode?: string
@@ -243,9 +246,20 @@ export interface GitWorktreeResult {
 
 export interface GitTurnCheckpointResult {
   message: string
+  /** What rolling back changes, one "<added>\t<removed>\t<path>" row per file; a binary file has "-" for both. */
   diff: string
   checkpointSha: string
   parentSha: string
+  /** Commits made during the turn, newest first, as "<short id> <subject>". */
+  commits?: string[]
+  /** How many there are; `commits` names at most the newest 50. */
+  commitCount?: number
+  /** Why those commits cannot be undone; empty when they can. */
+  undoCommitsBlocked?: string
+  /** What rolling back changes when those commits are kept; empty when the turn left nothing else. */
+  diffKeepingCommits?: string
+  /** False when only the changes the turn left uncommitted can be rolled back. */
+  reachesTurnStart?: boolean
 }
 
 export type AcpToolCall = MessageToolCall
@@ -340,6 +354,8 @@ export type AcpTurnEvent =
   | { type: 'assistant_text'; text: string; toolCallId?: string; requestId?: string }
   | { type: 'context_compaction_summary'; text: string; toolCallId?: string; requestId?: string }
   | { type: 'thought'; text: string; toolCallId?: string; requestId?: string }
+  /** The provider lost its own conversation, so this reply runs in a new one. `text` is the notice to show. */
+  | { type: 'session_replaced'; text: string; toolCallId?: string; requestId?: string }
   | { type: 'context_compaction' | 'context_compaction_interrupted'; text: string; toolCallId?: string; requestId?: string; tokensBefore?: number; tokensAfter?: number }
   | { type: 'plan'; text?: string; toolCallId?: string; requestId?: string }
   | { type: 'html_view'; text: string; title: string; requestId: string; toolCallId?: string }
@@ -351,6 +367,13 @@ export interface AcpPermissionOption {
   id: string
   name: string
   kind: string
+}
+
+export interface AcpPermissionArgument {
+  name: string
+  value: string
+  /** The value is the JSON text of a list or group. */
+  nested: boolean
 }
 
 export interface AcpPendingPermission {
@@ -365,6 +388,9 @@ export interface AcpPendingPermission {
   safetyRequiresApproval?: boolean
   /** One-line reason a permission rule holds this request, such as a push waiting for approval. */
   ruleNotice?: string
+  /** An MCP tool's request without its arguments, and those arguments as rows. `content` holds both as text. */
+  summary?: string
+  arguments?: AcpPermissionArgument[]
   options: AcpPermissionOption[]
 }
 
@@ -393,6 +419,8 @@ export interface AcpPendingUserInput {
   secretRequest?: AcpSecretRequest
   /** UAM-control `svn_publish` card (#521): exactly the commits and SVN path Allow approves; the question text is the fallback. */
   svnPublish?: AcpSvnPublishCard
+  /** An MCP server's form: the whole request may be declined instead of answered. */
+  canDecline?: boolean
 }
 
 export interface AcpSvnPublishCard {
@@ -600,6 +628,8 @@ export interface CppAcpSession {
   waitIsStale?: boolean
   waitStaleReason?: string
   waitSeconds?: number
+  /** Epoch seconds at which UAM continues after the provider's limit; only while it waits for one. */
+  limitResetsAt?: number
   pendingPermission?: AcpPendingPermission | null
   pendingUserInput?: AcpPendingUserInput | null
   providerUsage?: AcpProviderUsage | null
@@ -741,6 +771,8 @@ export interface CliVersionProviderState {
   /** unknown: not from npm, Homebrew or WinGet, or not identified yet. */
   installMethod?: 'npm' | 'homebrew-formula' | 'homebrew-cask' | 'winget' | 'unknown'
   lastInstallStatus?: 'none' | 'running' | 'awaiting-verification' | 'succeeded' | 'failed'
+  /** Counts installs asked for; tells a repeated failure from the same one sent again. */
+  installAttempt?: number
   lastCommand: string
   lastOutput: string
 }
@@ -767,7 +799,7 @@ export interface ComputePoolWait {
   poolName: string
   inUse: number
   limit: number
-  /** Host admission hold: one plain line, for example "Waiting for host A (8/8)". Absent for a compute pool wait. */
+  /** Host admission hold: one plain line, for example "8 of 8 agents are running on host A. This one starts when one finishes.". Absent for a compute pool wait. */
   message?: string
   /** The hold may be skipped by the user (their own turn on a full or overloaded computer). */
   runAnyway?: boolean
@@ -873,6 +905,8 @@ export interface VcsStorageSettings {
   gitAutoWorktree: boolean
   gitSnapshotSvn: boolean
   gitSnapshotPlainFolders: boolean
+  /** Whether Roll back turn starts with "Also undo that commit" ticked. */
+  gitRollbackUndoCommits: boolean
   gitDefaultBaseBranch: string
   gitPullBeforeChat: boolean
   svnUpdateBeforeChat: boolean
@@ -880,16 +914,48 @@ export interface VcsStorageSettings {
   svnRepositoryLayouts: SvnRepositoryLayout[]
   /** Local workspace directories whose chats work in Git and cross to SVN only through Pull and Publish. */
   svnGitMirrorWorkspaces: string[]
+  /** The system followed in each SVN working copy that also has Git files; SVN through Git is in `svnGitMirrorWorkspaces` instead. */
+  vcsWorkspaceChoices: VcsWorkspaceChoice[]
   gitPortMethod: 'patch' | 'merge' | 'squash'
   worktreeCleanupEnabled: boolean
   worktreeRetentionDays: number
   backupLogRetentionDays: number
   httpCacheClearIntervalDays: number
 }
+export interface VcsWorkspaceChoice { executionHostId: string; directory: string; vcsType: VcsType }
+/** An unused worktree that holds work and stays until the person answers. `state` names exactly what was shown. */
+export interface WorktreeCleanupQuestion {
+  id: string
+  state: string
+  folder: string
+  source: string
+  branch: string
+  /** The chat that works in it; empty when none does. */
+  chatId: string
+  changed: string[]
+  changedCount: number
+  ignored: string[]
+  ignoredCount: number
+  /** Commits that no other branch holds. */
+  commits: number
+  /** The branch lives in UAM's own snapshot of the folder. */
+  snapshot: boolean
+  /** More than one chat works in it, so it cannot be removed for one of them. */
+  shared: boolean
+  /** It holds submodules, which UAM cannot check completely. */
+  submodules: boolean
+  /** Changed files saved earlier, whose chat no longer exists. */
+  savedCopy: boolean
+  told: boolean
+}
+export interface SavedWorktree { folder: string; savedAt: string; fileCount: number; chatIds: string[] }
+export interface WorktreeCleanup { questions: WorktreeCleanupQuestion[]; saved: SavedWorktree[] }
+export type WorktreeCleanupAnswer = 'told' | 'keep' | 'remove' | 'saveChanges'
 export type VcsSettingsRequest = { gitEnabled: boolean; svnEnabled: boolean } & Partial<Omit<VcsStorageSettings, 'backupLogRetentionDays' | 'httpCacheClearIntervalDays'>>
 export type StorageSettingsRequest = Pick<VcsStorageSettings, 'backupLogRetentionDays' | 'httpCacheClearIntervalDays'>
 
 export interface CppSettings extends VoiceInputSettings, Partial<VcsStorageSettings> {
+  worktreeCleanup?: WorktreeCleanup
   providerAvailability?: ProviderAvailabilityOverride[]
   activeProviderId: string
   theme: StoredTheme
@@ -1073,9 +1139,31 @@ export interface VcsChangedFile {
   contentFingerprint?: string
   /** SVN: an unchanged item of svn:externals, or anything inside an external folder: no local change of this working copy. */
   external?: boolean
+  /** SVN: paths that must be committed with this one, such as the other side of a move. One missing from the list cannot be committed here. */
+  commitWith?: string[]
+  /** SVN: why this path cannot be committed as it stands. */
+  commitBlocked?: string
+  /** SVN: a folder rather than a file. */
+  folder?: boolean
+  /** SVN: a deleted, copied, moved or replaced folder, committed with contents the list does not show. */
+  wholeFolder?: boolean
+  /** SVN tree conflict: an update brought in an item where this unversioned one was; left as it is, a commit would delete the repository's. */
+  blocksIncoming?: boolean
+}
+
+export type VcsFollow = VcsType | 'svn-git'
+
+/** Git and SVN files that claim the same folder. `directory` is the SVN working copy, which a choice is saved for. */
+export interface VcsConflict {
+  directory: string
+  gitPath: string
+  svnPath: string
+  /** Empty until a system is chosen; UAM then uses neither. */
+  follow: VcsFollow | ''
 }
 
 export interface VcsCommitStatus {
+  conflict?: VcsConflict
   available: boolean
   vcsTypes: VcsType[]
   activeVcsType: VcsType
@@ -1200,10 +1288,12 @@ export interface SvnMirrorState {
   error: string
   mirror: boolean
   svnPath: string
+  /** The upstream as Git names it (`svn/branches/rel-1%2E0`): what the chat rebases onto. */
+  upstream: string
   branch: string
   revision: number
   commits: SvnMirrorCommit[]
-  /** The branch must be rebased onto svn/<svnPath> before it can be published; `commits` is then empty. */
+  /** The branch must be rebased onto `upstream` before it can be published; `commits` is then empty. */
   rebaseRequired: boolean
 }
 
@@ -1248,6 +1338,8 @@ export interface VcsMergeResult {
   ok: boolean
   /** The merge stopped with conflicts; the workspace stays mid-merge until they are resolved and committed, or the merge is aborted. */
   conflicts: boolean
+  /** Git: the current branch already held everything on the chosen branch, so nothing changed. */
+  upToDate?: boolean
   conflictedFiles: string[]
   /** The merge commit after a clean merge or a committed one; for an SVN preview, the repository revision it pinned. */
   revision: string
@@ -1263,6 +1355,8 @@ export interface VcsMergeResult {
   previewed?: { action: string; path: string }[]
   /** SVN merge: incoming paths svn left out because something it does not track was in the way; the merge is not complete. */
   skipped?: string[]
+  /** SVN preview and merge: svn stopped at conflicts before the source's later revisions; merging again afterwards brings them in. */
+  revisionsLeft?: boolean
   /** SVN commit: refused because the branch has newer commits. Update works despite the merge, and then the commit can. */
   updateNeeded?: boolean
 }
@@ -1385,6 +1479,8 @@ export interface CppStatePatch {
   shellActionNotification?: string
   statusLine?: string
   /** Absent means unchanged; null means cleared. */
+  deletionProgress?: CppDeletionProgress | null
+  /** Absent means unchanged; null means cleared. */
   pendingDeletion?: CppPendingDeletion | null
 }
 
@@ -1466,6 +1562,8 @@ export interface AcpBinding {
   waitIsStale?: boolean
   waitStaleReason?: string
   waitSeconds?: number
+  /** Epoch seconds at which UAM continues after the provider's limit; only while it waits for one. */
+  limitResetsAt?: number
   pendingPermission: AcpPendingPermission | null
   pendingUserInput: AcpPendingUserInput | null
   agentInfo: AcpAgentInfo | null

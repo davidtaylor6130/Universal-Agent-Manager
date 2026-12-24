@@ -161,6 +161,7 @@ namespace
 		{
 			return false;
 		}
+		text = uam::strings::ReplaceInvalidUtf8(std::move(text));
 
 		std::istringstream in(text);
 		std::string line;
@@ -335,7 +336,7 @@ namespace
 		return lhs.file_path.filename() < rhs.file_path.filename();
 	}
 
-	bool DeleteAggregateEntry(const MemoryLibraryStore::Scope& scope, std::string_view entry_id, std::string* error_out)
+	bool DeleteAggregateEntry(const MemoryLibraryStore::Scope& scope, std::string_view entry_id, std::string* error_out, fs::path* deleted_file_out)
 	{
 		std::string root_key;
 		std::string relative_id;
@@ -352,7 +353,7 @@ namespace
 				continue;
 			}
 
-			return MemoryLibraryStore::DeleteEntry(ScopeFromRoot(root), relative_id, error_out);
+			return MemoryLibraryStore::DeleteEntry(ScopeFromRoot(root), relative_id, error_out, deleted_file_out);
 		}
 
 		SetError(error_out, "Aggregate memory root is no longer known.");
@@ -398,7 +399,7 @@ namespace
 } // namespace
 
 
-std::vector<MemoryLibraryStore::Entry> MemoryLibraryStore::ListEntries(const Scope& scope, std::string* error_out)
+std::vector<MemoryLibraryStore::Entry> MemoryLibraryStore::ListEntries(const Scope& scope, std::string* error_out, std::vector<Failure>* failures_out)
 {
 	ClearError(error_out);
 	std::vector<Entry> entries;
@@ -412,10 +413,14 @@ std::vector<MemoryLibraryStore::Entry> MemoryLibraryStore::ListEntries(const Sco
 	const bool aggregate = scope.scope_type == "all";
 	for (const Root& root : roots)
 	{
-		if (!AppendEntriesFromRoot(root, aggregate, entries, error_out))
+		std::string root_error;
+		if (AppendEntriesFromRoot(root, aggregate, entries, &root_error)) continue;
+		if (failures_out == nullptr)
 		{
+			SetError(error_out, root_error);
 			return {};
 		}
+		failures_out->push_back({root.scope_type, root.folder_id, root.label, root_error});
 	}
 
 	std::ranges::sort(entries, MemoryEntryOrderLess);
@@ -511,12 +516,12 @@ bool MemoryLibraryStore::CreateEntry(const Scope& scope, const Draft& input, Ent
 	return true;
 }
 
-bool MemoryLibraryStore::DeleteEntry(const Scope& scope, std::string_view entry_id, std::string* error_out)
+bool MemoryLibraryStore::DeleteEntry(const Scope& scope, std::string_view entry_id, std::string* error_out, fs::path* deleted_file_out)
 {
 	ClearError(error_out);
 	if (scope.scope_type == "all")
 	{
-		return DeleteAggregateEntry(scope, entry_id, error_out);
+		return DeleteAggregateEntry(scope, entry_id, error_out, deleted_file_out);
 	}
 	std::lock_guard<std::mutex> lock(uam::memory::StorageMutex());
 
@@ -532,5 +537,6 @@ bool MemoryLibraryStore::DeleteEntry(const Scope& scope, std::string_view entry_
 		SetError(error_out, ec ? "Failed to delete memory file." : "Memory file no longer exists.");
 		return false;
 	}
+	if (deleted_file_out != nullptr) *deleted_file_out = entry_path;
 	return true;
 }

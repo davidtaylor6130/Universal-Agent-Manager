@@ -5,6 +5,7 @@
 //
 // Usage: uam_custom_acp_agent_tests <python3> <tests/fixtures/custom_acp_agent.py>
 #include "common/paths/path_utils.h"
+#include "common/provider/custom_acp_chat.h"
 #include "common/provider/custom_acp_config.h"
 #include "common/runtime/acp/acp_json_rpc.h"
 #include "common/runtime/acp/acp_permissions.h"
@@ -420,6 +421,7 @@ namespace
 		Check(removed.find("removed") != std::string::npos && chosen.id.empty(), "a chat whose agent was removed fails clearly and never falls back to another agent: " + removed);
 		const std::string none = uam::custom_acp::ResolveChatAgent({}, "", false, chosen);
 		CheckOneLine(none, "no agents");
+		Check(uam::custom_acp::ResolveChatAgent({}, "", true, chosen) == none, "a chat that names no agent is told to set one up, not that its agent was removed");
 	}
 
 	void StartedChatWithoutAgentUsesOnlyMigratedAgent()
@@ -440,6 +442,42 @@ namespace
 		// A new chat takes the first agent; the launch then records that id, so later list changes cannot move it.
 		Check(uam::custom_acp::ResolveChatAgent({other, migrated}, "", false, chosen).empty() && chosen.id == "agent-other", "a new chat takes the first agent");
 		Check(!uam::custom_acp::ResolveChatAgent({migrated}, chosen.id, true, chosen).empty(), "once recorded, removing that agent fails the chat rather than moving it");
+	}
+
+	void RelatedChatsKeepTheAgent()
+	{
+		const auto message = [](MessageRole role, const std::string& provider)
+		{
+			Message value;
+			value.role = role;
+			value.provider = provider;
+			return value;
+		};
+		ChatSession source;
+		source.provider_id = "custom-acp";
+		source.messages = {message(MessageRole::User, ""), message(MessageRole::Assistant, "codex-cli"), message(MessageRole::System, "")};
+		Check(!uam::custom_acp::ChatStarted(source), "replies from the provider a chat used before a switch do not count as a Custom ACP run");
+		ChatSession related;
+		related.provider_id = "custom-acp";
+		uam::custom_acp::InheritChatAgent(related, source, source);
+		Check(related.custom_acp_agent_id.empty(), "a source that has not run with an agent leaves the choice to the launch");
+		source.messages.push_back(message(MessageRole::Assistant, "custom-acp"));
+		Check(uam::custom_acp::ChatStarted(source), "a Custom ACP reply counts");
+		source.messages.back().provider.clear();
+		Check(uam::custom_acp::ChatStarted(source), "a reply saved before replies named their provider counts");
+		uam::custom_acp::InheritChatAgent(related, source, source);
+		Check(related.custom_acp_agent_id == uam::custom_acp::kMigratedAgentId, "a source from before chats recorded their agent passes on the migrated agent");
+		source.custom_acp_agent_id = "agent-2";
+		uam::custom_acp::InheritChatAgent(related, source, source);
+		Check(related.custom_acp_agent_id == "agent-2", "a related chat keeps the recorded agent");
+		ChatSession other;
+		other.provider_id = "codex-cli";
+		uam::custom_acp::InheritChatAgent(other, source, source);
+		Check(other.custom_acp_agent_id.empty(), "a related chat with another provider has no Custom ACP agent");
+		ChatSession unloaded;
+		unloaded.messages_loaded = false;
+		unloaded.persisted_message_count = 1;
+		Check(uam::custom_acp::ChatStarted(unloaded), "saved messages that are not loaded count as a run");
 	}
 
 	void SettingsEditsAndChatChoice()
@@ -739,6 +777,7 @@ int main(int argc, char** argv)
 		ChatWithDeletedAgentFailsClearly();
 		RemoteLaunchRefusedNamesAgent();
 		StartedChatWithoutAgentUsesOnlyMigratedAgent();
+		RelatedChatsKeepTheAgent();
 		SettingsEditsAndChatChoice();
 #if !defined(_WIN32)
 		StdioSessionCase(python, fixture);

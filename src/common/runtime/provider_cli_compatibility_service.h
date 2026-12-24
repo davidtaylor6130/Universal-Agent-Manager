@@ -64,8 +64,21 @@ std::string StripProviderCliProbeMarkers(std::string output);
 bool ValidateRemoteCliInstallProbeForTests(std::string_view previous, std::string_view current, std::string_view platform, std::string* error);
 std::string BuildInstallAwareCliProbeForTests(std::string_view provider_id, std::string_view platform);
 
+/// <summary>A UAM-owned session that uses a provider installation on one computer, including an idle process.</summary>
+struct ProviderCliBlockingChat
+{
+	std::string provider_id;
+	std::string execution_host_id;
+	std::string chat_id;
+
+	bool operator==(const ProviderCliBlockingChat&) const = default;
+};
+/// <summary>Every such session, for readers that ask about many installations at once.</summary>
+std::vector<ProviderCliBlockingChat> ProviderCliBlockingChats(const uam::AppState& app);
+
 /// <summary>Lists UAM-owned sessions using one provider installation, including idle processes.</summary>
 std::vector<std::string> ProviderCliBlockingChatIds(const uam::AppState& app, std::string_view provider_id, std::string_view execution_host_id = {});
+std::vector<std::string> ProviderCliBlockingChatIds(const std::vector<ProviderCliBlockingChat>& blocking, std::string_view provider_id, std::string_view execution_host_id);
 
 /// <summary>Builds one safe npm transaction from curated provider package/version pairs.</summary>
 std::string BuildBulkNpmInstallCommand(const std::vector<std::pair<std::string, std::string>>& targets);

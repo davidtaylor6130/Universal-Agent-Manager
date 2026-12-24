@@ -24,6 +24,13 @@ it('shows missing exact-chat connection and permits deliberate continuation', as
   await act(async () => [...host.querySelectorAll('button')].find(button => button.textContent === 'Continue without it')!.click())
   expect(host.textContent).toBe('')
 })
+it('says how to resume paused tools and offers nothing to enable or continue without', async () => {
+  bridge.mockResolvedValue({ ok: true, data: { executionHostId: 'local', providers: [{ providerId: 'claude-cli', status: 'missing', toolsPaused: true, detail: 'Send a message in the chat to resume them.' }] } })
+  await render()
+  expect(host.textContent).toContain('UAM tools are paused in this chat')
+  expect(host.textContent).toContain('Send a message in the chat to resume them.')
+  expect([...host.querySelectorAll('button')].map(button => button.textContent)).toEqual(['View settings'])
+})
 it.each(['connected', 'configured-unverified', 'unsupported', 'disabled'])('does not call %s a missing connection', async status => {
   bridge.mockResolvedValue({ ok: true, data: { executionHostId: 'local', providers: [{ providerId: 'claude-cli', status, detail: 'Status' }] } })
   await render()

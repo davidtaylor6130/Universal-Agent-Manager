@@ -761,14 +761,30 @@ inline bool TerminateCapturedCommandProcess(pid_t pid, int* raw_status_out)
 	return reaped;
 }
 
-inline ProcessExecutionResult ExecuteCapturedCommandPosix(const std::string& command, int timeout_ms, std::stop_token stop_token)
+/// Reads what standard error holds now, at most one read budget, so a flood cannot hold up the output pipe.
+inline void DrainDiagnosticPipe(int fd, ProcessExecutionResult& result)
+{
+	std::array<char, 4096> buffer{};
+	for (std::size_t drained = 0; fd >= 0 && drained < uam::platform::kCapturedCommandReadBudgetBytes;)
+	{
+		const ssize_t bytes_read = read(fd, buffer.data(), buffer.size());
+		if (bytes_read < 0 && IsInterruptedErrno()) continue;
+		if (bytes_read <= 0) return;
+		uam::platform::AppendDiagnosticTail(result, buffer.data(), static_cast<std::size_t>(bytes_read));
+		drained += static_cast<std::size_t>(bytes_read);
+	}
+}
+
+inline ProcessExecutionResult ExecuteCapturedCommandPosix(const std::string& command, int timeout_ms, std::stop_token stop_token, const bool separate_error)
 {
 	ProcessExecutionResult result;
 	int pipe_fds[2] = {-1, -1};
+	int error_pipe_fds[2] = {-1, -1};
 
-	if (pipe(pipe_fds) != 0)
+	if (pipe(pipe_fds) != 0 || (separate_error && pipe(error_pipe_fds) != 0))
 	{
 		ClosePipeFds(pipe_fds);
+		ClosePipeFds(error_pipe_fds);
 		result.error = "Failed to create capture pipe.";
 		return result;
 	}
@@ -786,12 +802,13 @@ inline ProcessExecutionResult ExecuteCapturedCommandPosix(const std::string& com
 	        shell_argv_ptrs.data(),
 	        environment_ptrs.data(),
 	        {},
-	        {{pipe_fds[1], STDOUT_FILENO}, {pipe_fds[1], STDERR_FILENO}},
+	        {{pipe_fds[1], STDOUT_FILENO}, {separate_error ? error_pipe_fds[1] : pipe_fds[1], STDERR_FILENO}},
 	        {},
 	        false,
 	        &result.error))
 	{
 		ClosePipeFds(pipe_fds);
+		ClosePipeFds(error_pipe_fds);
 		return result;
 	}
 
@@ -801,9 +818,11 @@ inline ProcessExecutionResult ExecuteCapturedCommandPosix(const std::string& com
 		int ignored_status = 0;
 		(void)TerminateCapturedCommandProcess(pid, &ignored_status);
 		ClosePipeFds(pipe_fds);
+		ClosePipeFds(error_pipe_fds);
 		return result;
 	}
 	CloseFdIfOpen(pipe_fds[1]);
+	CloseFdIfOpen(error_pipe_fds[1]);
 	const int read_fd = pipe_fds[0];
 	const int original_flags = fcntl(read_fd, F_GETFL, 0);
 
@@ -811,6 +830,8 @@ inline ProcessExecutionResult ExecuteCapturedCommandPosix(const std::string& com
 	{
 		(void)fcntl(read_fd, F_SETFL, original_flags | O_NONBLOCK);
 	}
+
+	SetFdNonBlockingIfOpen(error_pipe_fds[0]);
 
 	const auto started_at = std::chrono::steady_clock::now();
 	int raw_status = -1;
@@ -858,6 +879,8 @@ inline ProcessExecutionResult ExecuteCapturedCommandPosix(const std::string& com
 			break;
 		}
 
+		DrainDiagnosticPipe(error_pipe_fds[0], result);
+
 		const pid_t wait_result = CleanupExitedOwnedProcessGroup(pid) ? waitpid(pid, &raw_status, WNOHANG) : 0;
 
 		if (wait_result == pid)
@@ -893,6 +916,8 @@ inline ProcessExecutionResult ExecuteCapturedCommandPosix(const std::string& com
 		}
 	}
 	close(read_fd);
+	DrainDiagnosticPipe(error_pipe_fds[0], result);
+	CloseFdIfOpen(error_pipe_fds[0]);
 
 	if (result.canceled || result.timed_out || result.output_truncated || !result.error.empty())
 	{

@@ -79,7 +79,7 @@ namespace
 				version.execution_host = app.settings.execution_hosts.front();
 			}
 		}
-		ChatSession& Chat(const std::string& id) { return *std::ranges::find(app.chats, id, &ChatSession::id); }
+		ChatSession& Chat(const std::string& id) { return app.chats.Edit(*std::ranges::find(app.chats, id, &ChatSession::id)); }
 		/// Prompts accepted by the fake send, as (chat, text).
 		std::vector<std::pair<std::string, std::string>> sent;
 		nlohmann::json Call(const std::string& request_id, const std::string& method, nlohmann::json arguments)
@@ -200,6 +200,11 @@ UAM_TEST(ChatMessageRefusedForReaderOrSideChat)
 		fixture.Chat("receiver").agent_run_id.clear();
 		fixture.Chat("receiver").goal_owner_chat_id = "goal-owner";
 		fixture.AssertRefused("goal-target", "chat_message", {{"chatId", "receiver"}, {"text", "Hi."}}, "That chat is a goal iteration");
+		// A chat still waiting to create the branch the user chose would start on the wrong one.
+		fixture.Chat("receiver").goal_owner_chat_id.clear();
+		fixture.Chat("receiver").pending_git_branch_name = "feature/x";
+		fixture.AssertRefused("pending-branch-target", "chat_message", {{"chatId", "receiver"}, {"text", "Hi."}}, "feature/x");
+		UAM_ASSERT_EQ(fixture.Chat("receiver").pending_git_branch_name, std::string("feature/x"));
 	}
 	{
 		// A goal iteration cannot send.
@@ -320,7 +325,7 @@ UAM_TEST(ChatMessageRechecksRefusalsAfterAllow)
 	};
 	refused_after_allow([](CrossChatFixture& fixture) { fixture.Chat("caller").approval_mode = "plan"; }, "Chats cannot message other chats in Plan mode.");
 	refused_after_allow([](CrossChatFixture& fixture) { fixture.Chat("receiver").imported_read_only = true; }, "That chat is a read-only import");
-	refused_after_allow([](CrossChatFixture& fixture) { std::erase_if(fixture.app.chats, [](const ChatSession& chat) { return chat.id == "receiver"; }); },
+	refused_after_allow([](CrossChatFixture& fixture) { fixture.app.chats.erase_if([](const ChatSession& chat) { return chat.id == "receiver"; }); },
 	                    "No chat with that id exists");
 }
 

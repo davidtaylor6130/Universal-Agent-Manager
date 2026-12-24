@@ -147,6 +147,28 @@ UAM_TEST(AccountAllowanceServiceInvalidLoginErasesMemoryAndPersistedSnapshot)
 	UAM_ASSERT(CodexRow(restarted.Query())["limits"].is_null());
 }
 
+UAM_TEST(AccountAllowanceServiceFinishedTurnRetriesOnlyItsOwnFailedLogin)
+{
+	TempDir temp("uam-account-turn-retry"); std::atomic<int> codex{0}, copilot{0}, prompted{0}; std::atomic<std::int64_t> clock_ms{1000};
+	Service service(temp.root, {{"codex-cli", {"codex"}}, {"copilot-cli", {"copilot"}}}, [&](const auto& config, const auto&, std::stop_token, bool manual)
+	{
+		if (manual) ++prompted;
+		if (config.provider_id == "codex-cli" && ++codex > 1) return Snapshot();
+		if (config.provider_id == "copilot-cli") ++copilot;
+		uam::usage::AccountAllowanceFetchResult result; result.error = "Existing login has expired."; result.account_unavailable = true; return result;
+	}, [&] { return std::chrono::steady_clock::time_point(std::chrono::milliseconds(clock_ms.load())); });
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+	while (service.Query().value("refreshing", true) && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+	clock_ms = 300999;
+	UAM_ASSERT(!service.Query("local", false, true, "codex-cli").value("refreshing", true));
+	clock_ms = 301000;
+	UAM_ASSERT(!service.Query().value("refreshing", true));
+	UAM_ASSERT(service.Query("local", false, true, "codex-cli").value("refreshing", false));
+	const auto value = WaitAccount(service, [](const auto& row) { return row.value("status", "") == "ready"; });
+	UAM_ASSERT_EQ(CodexRow(value)["limits"]["primary"]["usedPercent"], nlohmann::json(29));
+	UAM_ASSERT_EQ(codex.load(), 2); UAM_ASSERT_EQ(copilot.load(), 1); UAM_ASSERT_EQ(prompted.load(), 0);
+}
+
 UAM_TEST(AccountAllowanceServicePreservesAndRestoresEveryModelWindow)
 {
 	TempDir temp("uam-account-model-windows");

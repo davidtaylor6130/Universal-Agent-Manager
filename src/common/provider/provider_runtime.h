@@ -500,6 +500,9 @@ class IProviderRuntime
 	virtual bool OnAcpHoldUnconfirmedInput(uam::AppState&, uam::AcpSessionState&, ChatSession&,
 	    const std::string&, std::optional<int> = std::nullopt) const { return false; }
 
+	/// <summary>True when provider error text says the conversation it was asked to resume no longer exists.</summary>
+	virtual bool ReportsMissingConversation(std::string_view) const { return false; }
+
 	/// <summary>Projects provider-owned child activity; managed UAM child runs are counted separately.</summary>
 	virtual std::size_t AcpBackgroundTaskCount(const uam::AcpSessionState& session) const;
 
@@ -636,6 +639,10 @@ class IProviderRuntime
 
 	/// <summary>Chooses mode-change transport, retaining provider-owned agent selection when needed.</summary>
 	virtual ProviderAcpSettingChangeAction AcpModeChangeAction(const uam::AcpSessionState&) const { return ProviderAcpSettingChangeAction::SendRequest; }
+
+	/// <summary>True when UAM may ask only for modes this agent listed for the session, because nothing else is known about
+	/// it. Named providers keep their own documented mode mapping.</summary>
+	virtual bool AcpUsesOnlyAdvertisedModes() const { return false; }
 
 	/// <summary>Chooses model-change transport and whether refreshed config options are required.</summary>
 	virtual ProviderAcpSettingChangeAction AcpModelChangeAction() const { return ProviderAcpSettingChangeAction::SendRequest; }

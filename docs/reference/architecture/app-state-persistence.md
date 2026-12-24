@@ -22,7 +22,8 @@ No measured whole-app persistence latency budget is recorded here. Keep writes b
 Cold summary regeneration atomically publishes caches derived from primary chat files without disk
 durability syncs. Missing, corrupt or stale caches fall back to the primary file. Normal chat saves,
 prepared saves and metadata-only summary updates remain durable; those summaries can hold recency,
-attention and snooze values absent from the primary. The cold 1,000-chat catalogue has a one-second
+attention and snooze values absent from the primary. Listing chats passes over the
+newest messages a summary keeps for opening its chat quickly. The cold 1,000-chat catalogue has a one-second
 service budget in `tests/interaction_performance_tests.cpp`, separate from whole-app startup.
 
 Turn completion and provider exit keep durable chat writes out of the provider poll for a local chat:

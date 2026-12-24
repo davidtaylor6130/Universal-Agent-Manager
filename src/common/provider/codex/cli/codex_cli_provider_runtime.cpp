@@ -1,5 +1,6 @@
 #include "app/managed_parent_continuation_service.h"
 #include "common/provider/codex/cli/codex_cli_provider_runtime.h"
+#include "common/provider/codex/cli/codex_mcp_elicitation.h"
 #include "app/agent_run_scheduler.h"
 #include "common/utils/uuid.h"
 
@@ -1071,7 +1072,8 @@ nlohmann::json CodexCliProviderRuntime::OnAcpBuildCancel(const uam::AcpSessionSt
 ProviderPermissionChoice CodexCliProviderRuntime::AcpPermissionChoice(const uam::AcpPendingPermissionState& pending, const uam::AcpPermissionOptionState& option) const
 {
 	if (uam::acp_permissions::IsCodexDecisionPermissionKind(pending.provider_request_kind) ||
-	    pending.provider_request_kind == uam::acp_permissions::kCodexPermissionsRequestKind)
+	    pending.provider_request_kind == uam::acp_permissions::kCodexPermissionsRequestKind ||
+	    pending.provider_request_kind == uam::acp_permissions::kCodexMcpToolRequestKind)
 	{
 		if (option.kind == uam::acp_permissions::kCancelOptionKind && option.id == uam::acp_permissions::kCancelledOptionId) return ProviderPermissionChoice::Denied;
 		if (option.kind == uam::acp_permissions::kDecisionOptionKind)
@@ -1122,11 +1124,50 @@ nlohmann::json CodexCliProviderRuntime::OnAcpBuildPermissionResponse(const uam::
 		    {uam::acp_permissions::kScopeField, option_id == uam::acp_permissions::kAcceptForSessionDecision ? uam::acp_permissions::kSessionScope : "turn"},
 		};
 	}
+	else if (kind == uam::acp_permissions::kCodexMcpToolRequestKind)
+	{
+		const bool for_session = !deny && option_id == uam::acp_permissions::kAcceptForSessionDecision;
+		response["result"] = uam::codex::elicitation::Result(cancelled || option_id == uam::acp_permissions::kCancelledOptionId ? uam::acp_permissions::kCancelDecision
+		        : deny ? uam::acp_permissions::kDeclineDecision : uam::acp_permissions::kAcceptDecision,
+		    deny ? nlohmann::json(nullptr) : nlohmann::json::object(),
+		    for_session ? nlohmann::json{{"persist", uam::acp_permissions::kSessionScope}} : nlohmann::json(nullptr));
+	}
 	else
 	{
 		response["result"] = nlohmann::json::object();
 	}
 	return response;
+}
+
+bool CodexCliProviderRuntime::AcpPermissionIsUnderstood(const uam::AcpPendingPermissionState& pending) const
+{
+	return !AcpPermissionRequiresUserDecision(pending);
+}
+
+bool CodexCliProviderRuntime::AcpPermissionRequiresUserDecision(const uam::AcpPendingPermissionState& pending) const
+{
+	return pending.desktop_only;
+}
+
+nlohmann::json CodexCliProviderRuntime::OnAcpBuildUserInputResponse(const uam::AcpSessionState& session, const std::map<std::string, std::vector<std::string>>& answers) const
+{
+	const uam::AcpPendingUserInputState& pending = session.pending_user_input;
+	if (pending.provider_input_json.empty()) return IProviderRuntime::OnAcpBuildUserInputResponse(session, answers);
+	std::string error;
+	return uam::acp_json_rpc::SuccessResponse(uam::acp_detail::StableStringToJsonRpcId(pending.request_id_json),
+	    uam::codex::elicitation::Answer(nlohmann::json::parse(pending.provider_input_json, nullptr, false), answers, error)
+	        .value_or(uam::codex::elicitation::Result(uam::acp_permissions::kCancelDecision)));
+}
+
+bool CodexCliProviderRuntime::PrepareAcpUserInputResponse(uam::AppState&, uam::AcpSessionState& session, ChatSession&,
+    const std::map<std::string, std::vector<std::string>>& answers, nlohmann::json&, std::string* error_out) const
+{
+	const uam::AcpPendingUserInputState& pending = session.pending_user_input;
+	if (pending.provider_input_json.empty()) return true;
+	std::string error;
+	if (uam::codex::elicitation::Answer(nlohmann::json::parse(pending.provider_input_json, nullptr, false), answers, error)) return true;
+	if (error_out != nullptr) *error_out = error;
+	return false;
 }
 
 bool CodexCliProviderRuntime::OnAcpTryAutoApprove(uam::AcpSessionState& session, const ChatSession& chat,

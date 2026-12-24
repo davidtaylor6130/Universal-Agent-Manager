@@ -2,6 +2,7 @@
 
 #include "common/models/app_models.h"
 
+#include <chrono>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -39,7 +40,8 @@ namespace uam
 			std::string sql;
 		};
 		using ExecuteQuery = std::function<ProcessExecutionResult(const Query&, std::stop_token)>;
-		explicit OpenCodeCompactionSyncService(ExecuteQuery execute = {});
+		/// <param name="summary_deadline">How long reading one summary's text may take; tests shorten it.</param>
+		explicit OpenCodeCompactionSyncService(ExecuteQuery execute = {}, std::chrono::milliseconds summary_deadline = std::chrono::seconds(90));
 		~OpenCodeCompactionSyncService();
 		OpenCodeCompactionSyncService(const OpenCodeCompactionSyncService&) = delete;
 		OpenCodeCompactionSyncService& operator=(const OpenCodeCompactionSyncService&) = delete;

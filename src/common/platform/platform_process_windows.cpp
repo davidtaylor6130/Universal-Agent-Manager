@@ -316,6 +316,33 @@ class WindowsProcessService final : public IPlatformProcessService
 
 	ProcessExecutionResult ExecuteCommand(const std::string& command, int timeout_ms = -1, std::stop_token stop_token = {}) const override
 	{
+		return ExecuteCapturedCommand(command, timeout_ms, stop_token, false);
+	}
+
+	ProcessExecutionResult ExecuteCommandForParsing(const std::string& command, int timeout_ms = -1, std::stop_token stop_token = {}) const override
+	{
+		return ExecuteCapturedCommand(command, timeout_ms, stop_token, true);
+	}
+
+  private:
+	/// Reads what standard error holds now, at most one read budget, so a flood cannot hold up the output pipe.
+	static void DrainDiagnosticPipe(HANDLE pipe, ProcessExecutionResult& result)
+	{
+		if (pipe == INVALID_HANDLE_VALUE) return;
+		std::array<char, 4096> buffer{};
+		for (std::size_t drained = 0; drained < uam::platform::kCapturedCommandReadBudgetBytes;)
+		{
+			DWORD available = 0;
+			DWORD bytes_read = 0;
+			if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr) || available == 0) return;
+			if (!ReadFile(pipe, buffer.data(), std::min(available, static_cast<DWORD>(buffer.size())), &bytes_read, nullptr) || bytes_read == 0) return;
+			uam::platform::AppendDiagnosticTail(result, buffer.data(), static_cast<std::size_t>(bytes_read));
+			drained += bytes_read;
+		}
+	}
+
+	ProcessExecutionResult ExecuteCapturedCommand(const std::string& command, int timeout_ms, std::stop_token stop_token, const bool separate_error) const
+	{
 		ProcessExecutionResult result;
 		RefreshProcessPathFromRegistry();
 		std::vector<wchar_t> environment_block;
@@ -329,20 +356,27 @@ class WindowsProcessService final : public IPlatformProcessService
 
 		HANDLE stdout_read = INVALID_HANDLE_VALUE;
 		HANDLE stdout_write = INVALID_HANDLE_VALUE;
+		HANDLE stderr_read = INVALID_HANDLE_VALUE;
+		HANDLE stderr_write = INVALID_HANDLE_VALUE;
 
-		if (!CreatePipe(&stdout_read, &stdout_write, &sa, 0))
+		if (!CreatePipe(&stdout_read, &stdout_write, &sa, 0) || (separate_error && !CreatePipe(&stderr_read, &stderr_write, &sa, 0)))
 		{
+			CloseInvalidHandleIfOpen(stdout_read);
+			CloseInvalidHandleIfOpen(stdout_write);
 			result.error = "Failed to create command output pipe.";
 			return result;
 		}
 
 		SetHandleInformation(stdout_read, HANDLE_FLAG_INHERIT, 0);
+		if (separate_error) SetHandleInformation(stderr_read, HANDLE_FLAG_INHERIT, 0);
 		const std::wstring command_w = WideFromUtf8("cmd.exe /D /V:OFF /S /C \"" + command + "\"");
 
 		if (command_w.empty())
 		{
 			CloseInvalidHandleIfOpen(stdout_read);
+			CloseInvalidHandleIfOpen(stderr_read);
 			CloseInvalidHandleIfOpen(stdout_write);
+			CloseInvalidHandleIfOpen(stderr_write);
 			result.error = "Failed to encode command line.";
 			return result;
 		}
@@ -351,10 +385,12 @@ class WindowsProcessService final : public IPlatformProcessService
 		command_line.push_back(L'\0');
 
 		ScopedThreadAttributeList attribute_list;
-		if (!attribute_list.Initialize({stdout_write}, &result.error))
+		if (!attribute_list.Initialize(separate_error ? std::vector<HANDLE>{stdout_write, stderr_write} : std::vector<HANDLE>{stdout_write}, &result.error))
 		{
 			CloseInvalidHandleIfOpen(stdout_read);
+			CloseInvalidHandleIfOpen(stderr_read);
 			CloseInvalidHandleIfOpen(stdout_write);
+			CloseInvalidHandleIfOpen(stderr_write);
 			return result;
 		}
 
@@ -363,18 +399,20 @@ class WindowsProcessService final : public IPlatformProcessService
 		startup_info.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
 		startup_info.StartupInfo.hStdInput = INVALID_HANDLE_VALUE;
 		startup_info.StartupInfo.hStdOutput = stdout_write;
-		startup_info.StartupInfo.hStdError = stdout_write;
+		startup_info.StartupInfo.hStdError = separate_error ? stderr_write : stdout_write;
 		startup_info.lpAttributeList = attribute_list.Get();
 
 		PROCESS_INFORMATION process_info{};
 		const DWORD creation_flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | ChildProcessPriorityCreationFlags();
 		const BOOL created = CreateProcessW(nullptr, command_line.data(), nullptr, nullptr, TRUE, creation_flags, environment_block.data(), nullptr, &startup_info.StartupInfo, &process_info);
 		CloseInvalidHandleIfOpen(stdout_write);
+		CloseInvalidHandleIfOpen(stderr_write);
 
 		if (!created)
 		{
 			const DWORD launch_error = GetLastError();
 			CloseInvalidHandleIfOpen(stdout_read);
+			CloseInvalidHandleIfOpen(stderr_read);
 			result.error = "Failed to launch command (Win32 error " + std::to_string(launch_error) + ").";
 			return result;
 		}
@@ -385,6 +423,7 @@ class WindowsProcessService final : public IPlatformProcessService
 		{
 			TerminateProcessAndWaitBriefly(process_info.hProcess, 1);
 			CloseInvalidHandleIfOpen(stdout_read);
+			CloseInvalidHandleIfOpen(stderr_read);
 			CloseInvalidHandleIfOpen(process_info.hProcess);
 			CloseInvalidHandleIfOpen(process_info.hThread);
 			result.error = uam::strings::NonEmptyOrFallback(job_error, "Failed to protect command process tree.");
@@ -395,6 +434,7 @@ class WindowsProcessService final : public IPlatformProcessService
 			const DWORD resume_error = GetLastError();
 			TerminateProcessTreeAndWaitBriefly(job_object, process_info.hProcess, 1);
 			CloseInvalidHandleIfOpen(stdout_read);
+			CloseInvalidHandleIfOpen(stderr_read);
 			CloseHandle(job_object);
 			CloseInvalidHandleIfOpen(process_info.hProcess);
 			CloseInvalidHandleIfOpen(process_info.hThread);
@@ -449,6 +489,8 @@ class WindowsProcessService final : public IPlatformProcessService
 				pipe_closed = true;
 			}
 
+			DrainDiagnosticPipe(stderr_read, result);
+
 			const DWORD wait_result = WaitForSingleObject(process_info.hProcess, 0);
 
 			if (wait_result == WAIT_OBJECT_0)
@@ -494,9 +536,11 @@ class WindowsProcessService final : public IPlatformProcessService
 			}
 		}
 
+		DrainDiagnosticPipe(stderr_read, result);
 		DWORD exit_code = 1;
 		GetExitCodeProcess(process_info.hProcess, &exit_code);
 		CloseInvalidHandleIfOpen(stdout_read);
+		CloseInvalidHandleIfOpen(stderr_read);
 		CloseHandle(job_object);
 		CloseInvalidHandleIfOpen(process_info.hProcess);
 		CloseInvalidHandleIfOpen(process_info.hThread);
@@ -510,6 +554,7 @@ class WindowsProcessService final : public IPlatformProcessService
 		return result;
 	}
 
+  public:
 	bool StartStdioProcess(uam::platform::StdioProcessPlatformFields& process, const std::filesystem::path& working_directory, const std::vector<std::string>& argv, std::string* error_out = nullptr, const std::vector<std::pair<std::string, std::string>>& environment_overrides = {}) const override
 	{
 		return StartStdioProcessInternal(process, working_directory, argv, nullptr, false, environment_overrides, error_out);
@@ -954,7 +999,6 @@ class WindowsProcessService final : public IPlatformProcessService
 		const std::wstring working_directory_w = working_directory.wstring();
 		SHELLEXECUTEINFOW shim{};
 		shim.cbSize = sizeof(SHELLEXECUTEINFOW);
-		shim.fMask = SEE_MASK_NOCLOSEPROCESS;
 		shim.hwnd = nullptr;
 		shim.lpVerb = L"open";
 		shim.lpFile = L"cmd.exe";
@@ -969,12 +1013,6 @@ class WindowsProcessService final : public IPlatformProcessService
 				*error_out = "Failed to launch terminal.";
 			}
 			return false;
-		}
-
-		if (shim.hProcess != nullptr)
-		{
-			WaitForSingleObject(shim.hProcess, 2000);
-			CloseHandle(shim.hProcess);
 		}
 
 		return true;
