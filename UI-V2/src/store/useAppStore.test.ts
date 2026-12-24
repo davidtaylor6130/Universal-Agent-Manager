@@ -1086,12 +1086,12 @@ describe('useAppStore Gemini CLI slice', () => {
     initial.cliVersionManager = { providers: [], remoteProviders: [{
       providerId: 'codex-cli', executionHostId: 'alpha', executionHostName: 'Alpha',
       installedVersion: '1.0.0', selectedVersion: '', availableVersions: [], preferredVersion: 'latest',
-      status: 'verified', message: '', running: false, lastCommand: '', lastOutput: '', lastInstallStatus: 'awaiting-verification',
+      status: 'verified', message: '', running: false, lastCommand: '', lastOutput: '', lastInstallStatus: 'awaiting-verification', installMethod: 'unknown', ownUpdateCommand: 'codex update',
     }] }
     testWindow.cefQuery = ({ onSuccess }) => onSuccess(JSON.stringify(initial))
     const { useAppStore: cefStore } = await import('./useAppStore')
     await new Promise((resolve) => setTimeout(resolve, 0))
-    expect(cefStore.getState().cliVersionManager.remoteProviders?.[0]).toMatchObject({ executionHostId: 'alpha', executionHostName: 'Alpha', providerId: 'codex-cli', lastInstallStatus: 'awaiting-verification' })
+    expect(cefStore.getState().cliVersionManager.remoteProviders?.[0]).toMatchObject({ executionHostId: 'alpha', executionHostName: 'Alpha', providerId: 'codex-cli', lastInstallStatus: 'awaiting-verification', installMethod: 'unknown', ownUpdateCommand: 'codex update' })
     const requests: { action: string; payload?: unknown }[] = []
     testWindow.cefQuery = ({ request, onSuccess }) => { requests.push(JSON.parse(request)); onSuccess('{}') }
     await cefStore.getState().refreshCliProviderVersion('codex-cli', 'alpha')
@@ -1177,6 +1177,85 @@ describe('useAppStore Gemini CLI slice', () => {
     cefStore.getState().setCliBinding('chat-1', { lifecycleState: 'busy', turnState: 'busy', processing: true })
     cefStore.getState().setCliBinding('chat-1', { turnState: 'unknown' })
     expectUnknown()
+  })
+
+  it('applies a one-chat patch and streamed tokens without going through the other chats', async () => {
+    const testWindow = ensureTestWindow()
+    vi.resetModules()
+    testWindow.dispatchEvent = vi.fn(() => true)
+    const initial = makeCppState(1)
+    const template = { ...initial.chats[0], messages: undefined, acpSession: { sessionId: 'native', running: true, processing: true, turnAssistantMessageIndex: 0 } }
+    initial.chats = Array.from({ length: 400 }, (_, index) => ({ ...template, id: `chat-${index}`, title: `Chat ${index}` }))
+    testWindow.cefQuery = ({ onSuccess }) => onSuccess(JSON.stringify(initial))
+    const { useAppStore: cefStore } = await import('./useAppStore')
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    let idReads = 0
+    cefStore.setState({ sessions: cefStore.getState().sessions.map(({ id, ...session }) =>
+      Object.defineProperty(session, 'id', { enumerable: true, configurable: true, get: () => { idReads += 1; return id } }) as typeof session & { id: string }) })
+    const patch = (stateRevision: number) => testWindow.uamPush?.({ type: 'statePatch', data: { stateRevision, chats: [
+      { ...template, id: 'chat-7', title: 'Chat 7', updatedAt: `2026-01-01T00:00:0${stateRevision}.000Z`, messagesDigest: `digest-${stateRevision}` }] } })
+    patch(2)
+    const before = cefStore.getState()
+    idReads = 0
+    patch(3)
+    const after = cefStore.getState()
+    expect(after.lastAppliedStateRevision).toBe(3)
+    expect(after.sessions[7].messagesDigest).toBe('digest-3')
+    expect(after.sessions[8]).toBe(before.sessions[8])
+    vi.useFakeTimers()
+    try {
+      testWindow.uamPush?.({ type: 'streamToken', chatId: 'chat-7', token: 'streamed' })
+      vi.advanceTimersByTime(100)
+    } finally { vi.useRealTimers() }
+    expect(cefStore.getState().messages['chat-7'].at(-1)?.content).toBe('streamed')
+    expect(idReads).toBeLessThan(20)
+
+    // Maps the patch leaves alone keep their identity, so nothing that reads them runs again.
+    const untouched = (state: typeof after) => [state.folders, state.providers, state.messages, state.historyStartIndexBySessionId, state.cliTranscriptBySessionId, state.goalsByChatId,
+      state.activeGoalIdByChatId, state.goalModeByChatId, state.markdownStoreAttachedBySessionId, state.repositoryReviewBySessionId, state.uamAgentsBySessionId, state.chatHistoryReadBySessionId]
+    untouched(after).forEach((map, index) => expect(map).toBe(untouched(before)[index]))
+  })
+
+  it('writes the theme to the page and to storage only when a patch carries one', async () => {
+    const testWindow = ensureTestWindow()
+    vi.resetModules()
+    testWindow.dispatchEvent = vi.fn(() => true)
+    const initial = makeCppState(1)
+    testWindow.cefQuery = ({ onSuccess }) => onSuccess(JSON.stringify(initial))
+    await import('./useAppStore')
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    const written: string[] = []
+    vi.stubGlobal('localStorage', { getItem: () => null, setItem: (key: string) => { written.push(key) }, removeItem: () => {} })
+    try {
+      testWindow.uamPush?.({ type: 'statePatch', data: { stateRevision: 2, statusLine: 'Streaming.' } })
+      expect(written).toEqual([])
+      testWindow.uamPush?.({ type: 'statePatch', data: { stateRevision: 3, settings: { ...initial.settings, theme: 'light' } } })
+      expect(written).toHaveLength(1)
+      expect(document.documentElement.dataset.theme ?? document.documentElement.className).toContain('light')
+    } finally { vi.unstubAllGlobals() }
+  })
+
+  it('keeps a pushed terminal wait through a partial update and drops it for another launch', async () => {
+    const testWindow = ensureTestWindow()
+    vi.resetModules()
+    testWindow.dispatchEvent = vi.fn(() => true)
+    const initial = makeCppState(1)
+    const hostAdmissionWait = { message: '8 of 8 agents are running on this computer. This one starts when one finishes.', runAnyway: true }
+    initial.chats[0].cliTerminal = {
+      terminalId: 'term-chat-1', startupTime: 0, sourceChatId: 'chat-1', running: false,
+      lifecycleState: 'stopped', turnState: 'idle', processing: false,
+      active: false, readySinceLastSelect: false, lastError: '', hostAdmissionWait,
+    }
+    testWindow.cefQuery = ({ onSuccess }) => onSuccess(JSON.stringify(initial))
+    const { useAppStore: cefStore } = await import('./useAppStore')
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    const wait = () => cefStore.getState().cliBindingBySessionId['chat-1']?.hostAdmissionWait
+    expect(wait()).toEqual(hostAdmissionWait)
+    cefStore.getState().setCliBinding('chat-1', { terminalId: 'term-chat-1', startupTime: 0, lastError: '' })
+    expect(wait()).toEqual(hostAdmissionWait)
+    cefStore.getState().setCliBinding('chat-1', { terminalId: 'term-other', startupTime: 0 })
+    expect(wait()).toBeUndefined()
   })
 
   it('merges statePatch updates without dropping existing messages', async () => {
@@ -6913,7 +6992,7 @@ describe('useAppStore Gemini CLI slice', () => {
     expect(state.lastAppliedStateRevision).toBe(2)
     expect(state.sessions[0].name).toBe('Updated Session')
     expect(state.messages['chat-1'].map((message) => message.content)).toEqual(['safe update'])
-    expect(state.providers.map((provider) => provider.id)).toEqual(['gemini-cli', 'codex-cli', 'claude-cli', 'opencode-cli', 'copilot-cli'])
+    expect(state.providers.map((provider) => provider.id)).toEqual(['gemini-cli', 'codex-cli', 'claude-cli', 'opencode-cli', 'copilot-cli', 'antigravity-cli'])
     expect(state.theme).toBe('focus')
   })
 
@@ -7229,7 +7308,7 @@ describe('useAppStore Gemini CLI slice', () => {
       requests.push(JSON.parse(request))
       onSuccess(JSON.stringify({ agents: [
         { id: 'build', description: 'Build', builtIn: true, mode: 'primary' },
-        { id: 'reviewer', description: 'Review', builtIn: false, mode: 'both' },
+        { id: 'reviewer', description: 'Review', builtIn: false, mode: 'both', workspaceAccess: 'write', allowCommands: ['@git-read'], denyCommands: [] },
         { id: 'helper', description: 'Help', builtIn: false, mode: 'subagent' },
       ] }))
     }
@@ -7238,7 +7317,7 @@ describe('useAppStore Gemini CLI slice', () => {
     expect(requests[0]).toMatchObject({ action: 'listUamAgents', payload: { chatId: 'chat-1', includeDelegateOnly: true } })
     expect(useAppStore.getState().uamAgentsBySessionId['chat-1']).toEqual([
       { id: 'build', description: 'Build', builtIn: true },
-      { id: 'reviewer', description: 'Review', builtIn: false },
+      { id: 'reviewer', description: 'Review', builtIn: false, permissions: 'Git read only' },
       { id: 'helper', description: 'Help', builtIn: false, delegateOnly: true },
     ])
   })
@@ -7316,6 +7395,15 @@ describe('useAppStore Gemini CLI slice', () => {
     // A refused save restores the previous choice instead of claiming it persisted.
     await expect(useAppStore.getState().setSteerActiveTurnOnSend(true)).resolves.toBe(false)
     expect(useAppStore.getState().steerActiveTurnOnSend).toBe(false)
+  })
+
+  it('hydrates the first-run guide state and treats an older native build as already seen', () => {
+    const firstRun = makeCppState(1)
+    firstRun.settings.gettingStartedPending = true
+    useAppStore.getState().loadFromCef(firstRun)
+    expect(useAppStore.getState().gettingStartedPending).toBe(true)
+    useAppStore.getState().loadFromCef(makeCppState(2))
+    expect(useAppStore.getState().gettingStartedPending).toBe(false)
   })
 
   it('hydrates and saves the manual Pinned and Active chat order through native settings', async () => {
@@ -7424,6 +7512,41 @@ describe('useAppStore Gemini CLI slice', () => {
     patch(6, { pendingDeletion: pending })
     cefStore.getState().loadFromCef(makeCppState(7))
     expect(cefStore.getState().pendingDeletion).toBeNull()
+  })
+
+  it('shows deletion progress sent in patches and ends it when the deletion does', async () => {
+    const testWindow = ensureTestWindow()
+    vi.resetModules()
+    testWindow.dispatchEvent = vi.fn(() => true)
+    testWindow.cefQuery = ({ onSuccess }) => onSuccess(JSON.stringify(makeCppState(1)))
+    const { useAppStore: cefStore } = await import('./useAppStore')
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    const patch = (stateRevision: number, fields: object) => testWindow.uamPush!({ type: 'statePatch', data: { stateRevision, ...fields } as never })
+    patch(2, { deletionProgress: { completed: 3, total: 12, currentLabel: 'Alpha' } })
+    expect(cefStore.getState().deletionProgress).toEqual({ completed: 3, total: 12, currentLabel: 'Alpha' })
+    patch(3, { statusLine: 'Unrelated' })
+    expect(cefStore.getState().deletionProgress?.completed).toBe(3)
+    patch(4, { deletionProgress: null })
+    expect(cefStore.getState().lastAppliedStateRevision).toBe(4)
+    expect(cefStore.getState().deletionProgress).toBeUndefined()
+  })
+
+  it('follows live host usage and deletion progress through patches', async () => {
+    const testWindow = ensureTestWindow()
+    vi.resetModules()
+    testWindow.dispatchEvent = vi.fn(() => true)
+    testWindow.cefQuery = ({ onSuccess }) => onSuccess(JSON.stringify(makeCppState(1)))
+    const { useAppStore: cefStore } = await import('./useAppStore')
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    const patch = (stateRevision: number, fields: object) => testWindow.uamPush!({ type: 'statePatch', data: { stateRevision, ...fields } as never })
+    const local = { label: 'this computer', interactive: 2, agent: 1, background: 0, waiting: 0, slotLimit: 8, backgroundBudget: 2, health: 'ready' }
+    patch(2, { hostAdmissionUsage: { local }, deletionProgress: { completed: 1, total: 3 } })
+    expect(cefStore.getState()).toMatchObject({ hostAdmissionUsage: { local: { interactive: 2, agent: 1 } }, deletionProgress: { completed: 1, total: 3 } })
+    patch(3, { statusLine: 'Unrelated' })
+    expect(cefStore.getState().deletionProgress).toEqual({ completed: 1, total: 3 })
+    patch(4, { hostAdmissionUsage: { local: { ...local, interactive: 0 } }, deletionProgress: null })
+    expect(cefStore.getState().hostAdmissionUsage.local.interactive).toBe(0)
+    expect(cefStore.getState().deletionProgress).toBeUndefined()
   })
 
   it('retries an unfinished deletion once at a time and reports a retry that could not start', async () => {
@@ -7822,6 +7945,45 @@ describe('useAppStore Gemini CLI slice', () => {
     expect(state.memoryLibraryEntries[0].scopeLabel).toBe('General')
   })
 
+  it('shows local memories at once and names the SSH workspace that could not be read', async () => {
+    const scope = { scopeType: 'all', folderId: '', label: 'All memory', rootPath: '' }
+    const memory = (id: string) => ({ id, title: id, category: 'Lessons/User_Lessons', scope: 'local', confidence: 'high', sourceChatId: '', lastObserved: '', occurrenceCount: 1, preview: '', filePath: id })
+    const failure = { scopeType: 'folder', folderId: 'offline', label: 'Offline · Lab', error: 'Host is down' }
+    const lists: Array<{ localOnly?: boolean; succeed: (response: string) => void }> = []
+    ensureTestWindow().cefQuery = vi.fn(({ request, onSuccess }) => {
+      const parsed = JSON.parse(request as string)
+      if (parsed.action === 'listMemoryEntries') lists.push({ localOnly: parsed.payload.localOnly, succeed: (response) => onSuccess?.(response) })
+      else onSuccess?.('{}')
+    }) as TestWindow['cefQuery']
+    const shown = () => useAppStore.getState().memoryLibraryEntries.map((entry) => entry.id)
+
+    const opening = useAppStore.getState().openAllMemoryLibrary()
+    expect(lists[0].localOnly).toBe(true)
+    lists[0].succeed(JSON.stringify({ scope, entries: [memory('all/local')], remoteWorkspaceCount: 2 }))
+    // Opening finishes while the SSH hosts are still being asked.
+    await expect(opening).resolves.toBe(true)
+    expect(shown()).toEqual(['all/local'])
+    expect(useAppStore.getState()).toMatchObject({ memoryLibraryLoading: false, memoryLibraryRemoteLoading: true })
+    expect(lists[1].localOnly).toBeUndefined()
+    lists[1].succeed(JSON.stringify({ scope, entries: [memory('all/local'), memory('remote:lab:one')], failures: [failure], remoteWorkspaceCount: 2 }))
+    await vi.waitFor(() => expect(useAppStore.getState().memoryLibraryRemoteLoading).toBe(false))
+    expect(shown()).toEqual(['all/local', 'remote:lab:one'])
+    expect(useAppStore.getState()).toMatchObject({ memoryLibraryFailures: [failure], memoryLibraryError: '' })
+
+    // A deleted SSH memory disappears although its host has not answered the refresh yet.
+    const deleting = useAppStore.getState().deleteMemoryEntry('remote:lab:one')
+    await vi.waitFor(() => expect(lists).toHaveLength(3))
+    lists[2].succeed(JSON.stringify({ scope, entries: [memory('all/local')], remoteWorkspaceCount: 2 }))
+    await expect(deleting).resolves.toBe(true)
+    expect(shown()).toEqual(['all/local'])
+
+    // Closing the library ignores the late answer.
+    useAppStore.getState().closeMemoryLibrary()
+    lists[3].succeed(JSON.stringify({ scope, entries: [memory('late')], failures: [failure], remoteWorkspaceCount: 2 }))
+    await Promise.resolve()
+    expect(useAppStore.getState()).toMatchObject({ memoryLibraryScope: null, memoryLibraryEntries: [], memoryLibraryFailures: [], memoryLibraryRemoteLoading: false })
+  })
+
   it.each(['all', 'global', 'folder'] as const)('keeps a failed initial %s memory load visible and retryable', async (scopeType) => {
     const requests: Array<{ payload: { scopeType: string; folderId?: string }; succeed: (response: string) => void; fail: (code: number, message: string) => void }> = []
     window.cefQuery = ({ request, onSuccess, onFailure }) => {
@@ -8014,13 +8176,15 @@ describe('useAppStore Gemini CLI slice', () => {
     expect(refused.updateNeeded).toBeUndefined()
   })
 
-  it('reads which SVN status rows only come from externals', async () => {
+  it('reads which SVN rows come from externals, commit together or take a whole folder', async () => {
     const testWindow = ensureTestWindow()
     testWindow.cefQuery = vi.fn(({ onSuccess }) => {
-      onSuccess?.(JSON.stringify({ available: true, vcsTypes: ['svn'], activeVcsType: 'svn', changedFiles: [{ path: 'ext', status: 'X', external: true }, { path: 'a.txt', status: 'M', external: false }] }))
+      onSuccess?.(JSON.stringify({ available: true, vcsTypes: ['svn'], activeVcsType: 'svn', changedFiles: [{ path: 'ext', status: 'X', external: true }, { path: 'a.txt', status: 'M', external: false }, { path: 'old', status: 'D', commitWith: ['new', 7], commitBlocked: 'Not now.', folder: true, wholeFolder: true }] }))
     }) as TestWindow['cefQuery']
     const status = await useAppStore.getState().getVcsCommitStatus('chat-1', 'svn')
-    expect(status?.changedFiles.map((file) => Boolean(file.external))).toEqual([true, false])
+    expect(status?.changedFiles.map((file) => Boolean(file.external))).toEqual([true, false, false])
+    expect(status?.changedFiles[1]).not.toHaveProperty('commitWith')
+    expect(status?.changedFiles[2]).toMatchObject({ commitWith: ['new'], commitBlocked: 'Not now.', folder: true, wholeFolder: true })
   })
 
   it('rejects failed VCS file diff responses instead of rendering the error as a diff', async () => {
@@ -8536,6 +8700,29 @@ describe('useAppStore Gemini CLI slice', () => {
     expect(useAppStore.getState().acpBindingBySessionId['chat-1'].configOptions?.[0].currentValue).toBe('balanced.v2')
   })
 
+  it('reports a refused ACP config choice with its reason, once', async () => {
+    const failures: AppFailure[] = []
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    ensureTestWindow().dispatchEvent = vi.fn((event: Event) => {
+      if (event.type === APP_FAILURE_EVENT) failures.push((event as CustomEvent<AppFailure>).detail)
+      return true
+    })
+    ensureTestWindow().cefQuery = ((params: { onFailure?: (code: number, message: string) => void }) => {
+      params.onFailure?.(409, 'OpenCode is not running.')
+    }) as unknown as TestWindow['cefQuery']
+    useAppStore.setState((state) => ({
+      acpBindingBySessionId: { ...state.acpBindingBySessionId, 'chat-1': { ...state.acpBindingBySessionId['chat-1'],
+        configOptions: [{ id: 'effort', name: 'Effort', description: '', category: 'thought_level', currentValue: 'low',
+          options: [{ value: 'low', name: 'Low', description: '' }, { value: 'high', name: 'High', description: '' }] }] } },
+    }))
+    await expect(useAppStore.getState().setAcpConfigOption('chat-1', 'effort', 'high')).resolves.toBe(false)
+    expect(failures.map(({ message, detail }) => `${message} ${detail}`)).toEqual([expect.stringMatching(/^Effort was not changed.*OpenCode is not running\./)])
+    const onFailure = vi.fn()
+    await expect(useAppStore.getState().setAcpConfigOption('chat-1', 'effort', 'high', onFailure)).resolves.toBe(false)
+    expect(onFailure).toHaveBeenCalledExactlyOnceWith('OpenCode is not running.')
+    expect(failures).toHaveLength(1)
+  })
+
   it('removes and prioritizes individual queued ACP prompts through one backend action', async () => {
     const requests: Array<{ action: string; payload?: Record<string, unknown> }> = []
     ensureTestWindow().cefQuery = ((params: { request: string; onSuccess?: (response: string) => void }) => {
@@ -8742,6 +8929,27 @@ describe('useAppStore Gemini CLI slice', () => {
       expect.objectContaining({ action: 'setComputerUseControl', payload: { chatId: 'chat-1', state: 'paused' } }),
       expect.objectContaining({ action: 'sendAcpPrompt', payload: expect.objectContaining({ text: 'Click Run', computerUseMode: true }) }),
     ])
+  })
+
+  it('resumes a chat without a window as waiting for one, and keeps control that ended meanwhile off', async () => {
+    const now = new Date()
+    const session = {
+      id: 'chat-1', name: 'Chat', viewMode: 'chat' as const, folderId: 'default', createdAt: now, updatedAt: now,
+      computerUseEnabled: true, computerUseEffectiveBackend: 'uam' as const, computerUse: { enabled: true, state: 'paused' as const, history: [] },
+    }
+    let endedMeanwhile = false
+    window.cefQuery = ({ onSuccess }) => {
+      if (endedMeanwhile) useAppStore.setState({ sessions: [{ ...session, computerUseEnabled: false, computerUse: { enabled: false, state: 'stopped', history: [] } }] })
+      onSuccess('{}')
+    }
+    useAppStore.setState({ sessions: [session] })
+    await useAppStore.getState().setSessionComputerUseControl('chat-1', 'running')
+    expect(useAppStore.getState().sessions[0].computerUse?.state).toBe('armed')
+
+    endedMeanwhile = true
+    useAppStore.setState({ sessions: [session] })
+    await useAppStore.getState().setSessionComputerUseControl('chat-1', 'running')
+    expect(useAppStore.getState().sessions[0].computerUse).toMatchObject({ enabled: false, state: 'stopped' })
   })
 
   it('allows UAM computer use to be enabled before target approval', async () => {

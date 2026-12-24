@@ -95,6 +95,58 @@ UAM_TEST(AgentCommandLimitsAllowOnlyDefiniteMatchesOfListedPatterns)
 	UAM_ASSERT(!limits::Check(layered, "git push").allowed);
 }
 
+UAM_TEST(AgentCommandLimitsCommandGroupsSeparateReadsFromWrites)
+{
+	const auto check = [](std::string group, bool allow, std::string_view command)
+	{
+		const std::vector<limits::Limits> layers{allow ? limits::Limits{{group}, {}} : limits::Limits{{}, {group}}};
+		return limits::Check(layers, command).allowed;
+	};
+	struct Case { std::string_view command; std::string_view read; std::string_view write; };
+	const Case plain[] = {
+	    {"git status", "@git-read", "@git-write"}, {"git -C sub diff --stat", "@git-read", "@git-write"}, {"git --no-pager log -5", "@git-read", "@git-write"},
+	    {"git branch -a", "@git-read", "@git-write"}, {"git branch --contains v1 rel", "@git-read", "@git-write"}, {"git tag -n5", "@git-read", "@git-write"}, {"git branch -avv", "@git-read", "@git-write"},
+	    {"git remote -v", "@git-read", "@git-write"}, {"git stash list", "@git-read", "@git-write"}, {"git config --get user.name", "@git-read", "@git-write"},
+	    {"svn st", "@svn-read", "@svn-write"}, {"svn log -r 1:HEAD", "@svn-read", "@svn-write"}, {"svn.exe info", "@svn-read", "@svn-write"},
+	    {"git push origin main", "@git-write", "@git-read"}, {"git branch topic", "@git-write", "@git-read"}, {"git tag v1", "@git-write", "@git-read"},
+	    {"git remote add up url", "@git-write", "@git-read"}, {"git stash", "@git-write", "@git-read"}, {"git fetch", "@git-write", "@git-read"},
+	    {"svn ci -m done", "@svn-write", "@svn-read"}, {"svn up", "@svn-write", "@svn-read"}};
+	for (const Case& entry : plain)
+	{
+		UAM_ASSERT(check(std::string(entry.read), true, entry.command));
+		UAM_ASSERT(!check(std::string(entry.write), true, entry.command));
+		UAM_ASSERT(!check(std::string(entry.read), false, entry.command));
+		UAM_ASSERT(check(std::string(entry.write), false, entry.command));
+	}
+	// A read that writes a file or starts a program is not a read; an allow list takes neither.
+	for (const std::string_view command : {"git log --output=notes", "git log --outp notes", "git grep -nO word", "git grep -e -- -O/tmp/x", "git ls-remote -o -- --upload-pack=/tmp/x repo", "git -c core.pager=x log", "svn diff --diff-cmd x",
+	         "git co main", "/tmp/git status", "GIT status", "gh pr merge 1", "ls"})
+		for (const std::string_view group : {"@git-read", "@svn-read"})
+			UAM_ASSERT(!check(std::string(group), true, command));
+	// Write commands that start another program stay out of the allow list and in the deny list.
+	for (const std::string_view command : {"git rebase -x make main", "git clone -c a.b=c url", "git submodule foreach ls", "git fetch --upload-pack=x", "git config a.b c", "git bisect run x",
+	         "git rebase -s -- -x make main", "git push -o -- --receive-pack=/tmp/x", "git clone -b -- -u /tmp/x url", "git grep -e -- -O/tmp/x"})
+	{
+		UAM_ASSERT(!check("@git-write", true, command));
+		UAM_ASSERT(!check("@git-write", false, command));
+	}
+	// The deny side sees through wrappers, quotes and full paths, and refuses what could be a write.
+	for (const std::string_view command : {"make && git commit -m x", "bash -c 'git push'", "\"git\" push", "/usr/bin/git add .", "\"C:\\Git\\bin\\git.exe\" commit", "git-push", "git $VERB",
+	         "git log $RANGE", "git lg", "git STATUS", "git log HEAD$X", "git log --grep -- $X", "xargs git", "git -c alias.x=y log"})
+		UAM_ASSERT(!check("@git-write", false, command));
+	for (const std::string_view command : {"ls", "git", "git --version", "echo git push", "git log -- *.cpp", "git log -- $FILE", "svn ci"})
+		UAM_ASSERT(check("@git-write", false, command));
+
+	UAM_ASSERT(limits::ListError({"@git-read", "@git-write", "npm test"}, true).empty());
+	UAM_ASSERT(limits::ListError({"@svn-write"}, false).empty());
+	for (const std::string pattern : {"@git", "@git-read status", "@Git-Read"})
+	{
+		UAM_ASSERT(!limits::PatternError(pattern, true).empty());
+		UAM_ASSERT(!limits::PatternError(pattern, false).empty());
+	}
+	UAM_ASSERT_EQ(limits::Check({{{}, {"@git-write"}}}, "git push").reason, std::string("This agent's command limits deny Git write commands."));
+}
+
 UAM_TEST(AgentFileCommandLimitsParseValidateAndSurviveSettingsEdits)
 {
 	TempDir temp("uam-agent-command-limits-parse");
@@ -128,6 +180,41 @@ UAM_TEST(AgentFileCommandLimitsParseValidateAndSurviveSettingsEdits)
 	UAM_ASSERT(reloaded.has_value());
 	UAM_ASSERT_EQ(reloaded->description, std::string("Edited"));
 	UAM_ASSERT(reloaded->command_limits == limited->command_limits);
+
+	// An editor that shows the limits replaces them, clearing included, and an invalid list changes nothing.
+	edited.command_limits = {{"@git-read"}, {"git push"}};
+	edited.outside_reads = "review";
+	UAM_ASSERT(uam::AgentDefinitionService::SaveGlobalAgent(data, edited, &error, true));
+	const std::optional<uam::AgentDefinition> replaced = LoadAgent(data, "limited");
+	UAM_ASSERT(replaced.has_value());
+	UAM_ASSERT(replaced->command_limits == edited.command_limits);
+	UAM_ASSERT_EQ(replaced->outside_reads, std::string("review"));
+	UAM_ASSERT_EQ(uam::AgentDefinitionService::CapturedOutsideReads("limited", replaced->markdown_snapshot), std::string("review"));
+	UAM_ASSERT_EQ(uam::AgentDefinitionService::CapturedOutsideReads("limited", "---\nbroken"), std::string("ask"));
+	UAM_ASSERT(uam::AgentDefinitionService::CapturedOutsideReads("build", "builtin:build:v2").empty());
+	UAM_ASSERT(!uam::AgentDefinitionService::SaveGlobalAgent(data, edited, &error, true, true)); // Creating never replaces a saved agent.
+	UAM_ASSERT(error.find("already exists") != std::string::npos);
+	uam::AgentDefinition invalid = edited;
+	invalid.command_limits = {{"* status"}, {}};
+	UAM_ASSERT(!uam::AgentDefinitionService::SaveGlobalAgent(data, invalid, &error, true));
+	invalid.command_limits = {};
+	invalid.outside_reads = "always";
+	UAM_ASSERT(!uam::AgentDefinitionService::SaveGlobalAgent(data, invalid, &error, true));
+	UAM_ASSERT(LoadAgent(data, "limited")->command_limits == edited.command_limits);
+	// Imported OpenCode tool rules and command limits run on different providers, so one agent cannot have both.
+	WriteAgentSource(agents / "imported.md", AgentFile("imported", "openCodePermission: {\"bash\":\"ask\"}\n"));
+	uam::AgentDefinition imported = *LoadAgent(data, "imported");
+	UAM_ASSERT(uam::AgentDefinitionService::SaveGlobalAgent(data, imported, &error, true));
+	imported.command_limits = {{"@git-read"}, {}};
+	UAM_ASSERT(!uam::AgentDefinitionService::SaveGlobalAgent(data, imported, &error, true));
+	fs::remove(agents / "imported.md");
+	edited.command_limits = {};
+	edited.outside_reads.clear();
+	UAM_ASSERT(uam::AgentDefinitionService::SaveGlobalAgent(data, edited, &error)); // Without the flag the file keeps both.
+	UAM_ASSERT_EQ(LoadAgent(data, "limited")->outside_reads, std::string("review"));
+	UAM_ASSERT(uam::AgentDefinitionService::SaveGlobalAgent(data, edited, &error, true));
+	UAM_ASSERT(LoadAgent(data, "limited")->command_limits.Empty());
+	UAM_ASSERT(LoadAgent(data, "limited")->outside_reads.empty());
 
 	// The captured snapshot carries them; an unreadable one counts as refusing every command.
 	limits::Limits captured;

@@ -10,10 +10,35 @@ import { reportAppFailure, reportAppNotice } from '../../utils/appFailure'
 import { fromViewportMenu } from '../../utils/modalFocus'
 import { SaveButton, SettingRow, SettingsField, SettingsLoadingRows } from './SettingsPrimitives'
 import { normalizeCliProviderIdAlias, providerMetadataForId, SUPPORTED_TEXT_WORKER_PROVIDER_IDS } from '../../utils/providerMetadata'
-import type { MarkdownStoreConflictAction, MarkdownStoreDraft, MarkdownStoreEntry, MarkdownStoreImportCandidate } from '../../types/markdownStore'
+import type { MarkdownStoreConflictAction, MarkdownStoreDraft, MarkdownStoreEntry, MarkdownStoreImportCandidate, MarkdownStoreImportResult } from '../../types/markdownStore'
 import { ArrowLeft, ChevronRight, Download, ExternalLink, FileInput, FileText, Folder, FolderInput, FolderOpen, Paperclip, Pencil, Pin, Plus, RefreshCw, Search, X } from 'lucide-react'
 import './stores.css'
 import './provider-settings.css'
+
+function importName({ title, sourcePath }: { title?: string; sourcePath: string }) {
+  return title || sourcePath.split(/[\\/]/).pop() || sourcePath
+}
+
+/** One notice for the whole import. A toast shows only the message, so it carries the reasons; the detail names the rest. */
+function reportImportResults(results: MarkdownStoreImportResult[], candidates: MarkdownStoreImportCandidate[]) {
+  const nameOf = (result: MarkdownStoreImportResult) => `“${importName(candidates.find((candidate) => candidate.sourcePath === result.sourcePath) ?? result)}”`
+  const failed = results.filter((result) => result.status === 'error')
+  const skipped = results.filter((result) => result.status === 'skipped')
+  const imported = results.filter((result) => result.status === 'imported')
+  const done = [
+    imported.length ? `Imported ${imported.length === 1 ? nameOf(imported[0]) : `${imported.length} skills`}.` : '',
+    skipped.length ? `Skipped ${skipped.length === 1 ? nameOf(skipped[0]) : `${skipped.length} skills`}, already in the library.` : '',
+  ].filter(Boolean).join(' ')
+  if (!failed.length) {
+    reportAppNotice(done, imported.length ? 'success' : 'info', { detail: skipped.length > 1 ? `Skipped: ${skipped.map(nameOf).join(', ')}` : '' })
+    return
+  }
+  const reasons = failed.map((result) => `${nameOf(result)}: ${result.message}`)
+  const message = failed.length === 1
+    ? `Could not import ${nameOf(failed[0])}. ${failed[0].message}`
+    : `Could not import ${failed.length} of ${results.length} skills. ${reasons.slice(0, 3).join(' ')}${failed.length > 3 ? ` And ${failed.length - 3} more.` : ''}`
+  reportAppFailure(message, [failed.length > 3 ? reasons.join(' ') : '', done].filter(Boolean).join(' '))
+}
 
 /** The detail header already shows the title; drop a leading Markdown heading that repeats it. */
 function withoutRepeatedTitle(body: string, title: string) {
@@ -391,10 +416,7 @@ export const MarkdownStoreModal = forwardRef<MarkdownStoreHandle, { embedded?: b
         sourceProvider: candidate.sourceProvider, sourcePath: candidate.sourcePath, conflictAction: conflicts[candidate.id] ?? 'skip',
       })))
       if (results.length) {
-        for (const result of results) {
-          if (result.status === 'error') reportAppFailure(`Could not import ${result.sourcePath.split(/[\\/]/).pop()}.`, result.message)
-          else reportAppNotice(result.message, result.status === 'imported' ? 'success' : 'info')
-        }
+        reportImportResults(results, selectedCandidates)
         // Successful items leave the review; failed or missing results stay available for retry.
         const completed = new Set(results.filter((result) => result.status !== 'error').map((result) => result.sourcePath))
         const remaining = imports.filter((candidate) => !completed.has(candidate.sourcePath))
@@ -441,10 +463,10 @@ export const MarkdownStoreModal = forwardRef<MarkdownStoreHandle, { embedded?: b
     </> : imports.length ? <>
       <div data-import-candidates className="grid min-h-0 gap-2">{imports.map((candidate) => <Reveal key={candidate.id} open><div title={candidate.sourcePath} className="flex flex-wrap items-start gap-2 py-2 text-xs" style={{ borderBottom: '1px solid var(--border)', color: 'var(--text-2)' }}>
         <div className="flex min-w-0 flex-1 flex-col gap-1">
-          <Switch label={candidate.title || candidate.sourcePath.split(/[\\/]/).pop() || candidate.sourcePath} disabled={!candidate.supported || importing} checked={candidate.supported && selectedImports.has(candidate.id)} onChange={(event) => setSelectedImports((current) => { const next = new Set(current); if (event.target.checked) next.add(candidate.id); else next.delete(candidate.id); return next })} />
+          <Switch label={importName(candidate)} disabled={!candidate.supported || importing} checked={candidate.supported && selectedImports.has(candidate.id)} onChange={(event) => setSelectedImports((current) => { const next = new Set(current); if (event.target.checked) next.add(candidate.id); else next.delete(candidate.id); return next })} />
           {candidate.validationError && <span className="flex items-center gap-1" style={{ color: 'var(--error)' }}><StatusDot tone="error" />{candidate.validationError}</span>}
         </div>
-        {candidate.collisionPath && <div className="w-40 shrink-0"><MenuSelect label="If a skill with this name exists" disabled={importing} value={conflicts[candidate.id] ?? 'skip'} onChange={(value) => setConflicts({ ...conflicts, [candidate.id]: value as MarkdownStoreConflictAction })} options={[{ value: 'skip', label: 'Skip' }, { value: 'replace', label: 'Replace' }, { value: 'separate', label: 'Keep both' }]} /></div>}
+        {candidate.collisionPath && <div className="w-40 shrink-0"><SettingsField label={`If “${importName(candidate)}” exists`}><MenuSelect label={`If “${importName(candidate)}” exists`} disabled={importing} value={conflicts[candidate.id] ?? 'skip'} onChange={(value) => setConflicts({ ...conflicts, [candidate.id]: value as MarkdownStoreConflictAction })} options={[{ value: 'skip', label: 'Skip' }, { value: 'replace', label: 'Replace' }, { value: 'separate', label: 'Keep both' }]} /></SettingsField></div>}
       </div></Reveal>)}</div>
       <div className="shrink-0 flex items-center justify-end gap-2"><Button variant="secondary" size="sm" disabled={importing} onClick={closeImportReview}>Cancel</Button><Button variant="primary" size="sm" disabled={importing || !imports.some((candidate) => candidate.supported && selectedImports.has(candidate.id))} onClick={() => void runImport()}>{importing ? 'Importing...' : 'Import selected'}</Button></div>
     </> : addView === 'choose' ? <div aria-label="Add skill choices" className="grid">

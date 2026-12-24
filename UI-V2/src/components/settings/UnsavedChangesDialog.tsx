@@ -16,7 +16,8 @@ export function UnsavedChangesDialog({ title, label, detail, busy = false, saveD
   return <ConfirmDialog
     open
     settingsOwned
-    tone={onSave ? 'primary' : 'danger'}
+    // Discard is a plain button here and beside Save; only Save is the main action.
+    tone={onSave ? 'primary' : 'neutral'}
     title={title}
     label={label}
     error={error}

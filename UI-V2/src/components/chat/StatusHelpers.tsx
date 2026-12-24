@@ -107,12 +107,14 @@ export function ReplyAnnouncement({ working, turnSerial = 0, waitingFor, failed,
   return null
 }
 
+const clockTime = (at: number) => new Date(at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+
 /**
  * One centred status divider above the composer, styled like the compacted-context line in the transcript:
  * a hairline either side of a tiny illustrated scene, the title and a ticking elapsed timer.
  * Keeps its last content mounted briefly so the exit can animate.
  */
-export function ChatStatusStrip({ open, tone, scene, title, detail, timeMode = 'elapsed' }: {
+export function ChatStatusStrip({ open, tone, scene, title, detail, timeMode = 'elapsed', continuesAt }: {
   open: boolean
   tone: ChatStatusTone
   scene: ReactNode
@@ -120,10 +122,12 @@ export function ChatStatusStrip({ open, tone, scene, title, detail, timeMode = '
   detail?: ReactNode
   /** 'elapsed' ticks while work runs; 'since' shows the clock time the state began (e.g. when it stopped). */
   timeMode?: 'elapsed' | 'since'
+  /** Epoch seconds at which the wait ends; shown in place of the elapsed time. */
+  continuesAt?: number
 }) {
   const { mounted: present } = usePresence(open)
-  const lastShown = useRef<{ tone: ChatStatusTone; scene: ReactNode; title: string; detail?: ReactNode } | null>(null)
-  if (open) lastShown.current = { tone, scene, title, detail }
+  const lastShown = useRef<{ tone: ChatStatusTone; scene: ReactNode; title: string; detail?: ReactNode; continuesAt?: number } | null>(null)
+  if (open) lastShown.current = { tone, scene, title, detail, continuesAt }
   const elapsed = useElapsedMs(open && timeMode === 'elapsed')
   // The provider reports no stop time, so 'since' records the moment the strip first appeared.
   const since = useRef<number | null>(null)
@@ -145,8 +149,9 @@ export function ChatStatusStrip({ open, tone, scene, title, detail, timeMode = '
       <span className="chat-status-strip__pill">
         <span className="chat-status-strip__scene">{shown.scene}</span>
         <span className="chat-status-strip__title">{shown.title}</span>
-        {timeMode === 'since' && since.current !== null
-          ? <time className="chat-status-strip__time" dateTime={new Date(since.current).toISOString()}>since {new Date(since.current).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}</time>
+        {shown.continuesAt ? <time className="chat-status-strip__time" dateTime={new Date(shown.continuesAt * 1000).toISOString()}>continues at {clockTime(shown.continuesAt * 1000)}</time>
+          : timeMode === 'since' && since.current !== null
+          ? <time className="chat-status-strip__time" dateTime={new Date(since.current).toISOString()}>since {clockTime(since.current)}</time>
           : <span className="chat-status-strip__time" aria-label={`for ${formatElapsed(frozenElapsed.current)}`}>{formatElapsed(frozenElapsed.current)}</span>}
         {shown.detail && <span className="chat-status-strip__detail">{shown.detail}</span>}
       </span>

@@ -112,6 +112,7 @@
 .uam-prov-provider-cell { min-width: 168px; }
 .uam-prov-glyph-cell { width: 1%; text-align: center; }
 
+/* The optional advanced disclosure inside a server row. */
 .uam-mcp-advanced > summary { color: var(--text-2); border-radius: var(--r-sm); }
 .uam-mcp-advanced > summary:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-offset); }
 
@@ -132,6 +133,17 @@
 .uam-central-editor { display: grid; gap: var(--sp-3); padding-block: var(--sp-3); border-top: 1px solid var(--border); }
 .uam-central-editor .uam-set-field { gap: 4px; }
 .uam-central-editor textarea.uam-field { font-family: var(--font-mono); font-size: var(--fs-xs); }
+
+/* Add-server chooser: descriptive option cards. */
+.uam-prov-option { display: flex; align-items: center; gap: var(--sp-3); width: 100%; padding: var(--sp-3); border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface); transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease); }
+.uam-prov-option:hover { background: var(--surface-up); border-color: var(--border-bright); }
+.uam-prov-option:active { transform: scale(.99); }
+.uam-prov-option:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-inset); }
+.uam-prov-option__icon { display: inline-grid; place-items: center; width: 32px; height: 32px; border-radius: var(--r-md); background: var(--surface-high); color: var(--text-2); flex-shrink: 0; }
+.uam-prov-option__label { font-size: var(--fs-base); font-weight: var(--fw-medium); color: var(--text); }
+.uam-prov-option__detail { font-size: var(--fs-xs); color: var(--text-3); }
+.uam-prov-option__chevron { margin-left: auto; color: var(--text-3); transition: transform var(--dur-fast) var(--ease); }
+.uam-prov-option:hover .uam-prov-option__chevron { transform: translateX(2px); }
 
 /* Scan current chats dialog: fixed head and foot, the candidate list scrolls. */
 .uam-scan-title-row { display: inline-flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; }

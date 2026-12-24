@@ -4,6 +4,7 @@
 #include "common/paths/path_utils.h"
 #include "common/platform/platform_services.h"
 #include "common/provider/provider_setup.h"
+#include "common/provider/provider_setup_copies.h"
 #include "remote/runner_client.h"
 #include "remote/runner_proxy.h"
 #include "common/utils/string_utils.h"
@@ -162,6 +163,7 @@ namespace uam::attached_skills
 		    : execution_hosts::JoinRemotePath(host.platform, workspace, relative);
 		const std::filesystem::path target = paths::PathFromUtf8(target_text);
 		const std::filesystem::path source = local ? target : data_root / "attached-skills" / provider_setup::Digest(manifest.dump());
+		if (!local) provider_setup_copies::MarkUsed(source);
 		std::vector<std::string> missing;
 		if (stop.stop_requested() || !provider_setup::Prepare(source, manifest, missing, error)) return false;
 		// Prepare fully verified the existing source directory; each file still checks every component below it.

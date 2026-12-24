@@ -17,7 +17,7 @@ interface McpStatus {
   connectedProofAvailable: boolean
   handshakeProofAvailable?: boolean
   computerUseBuiltInAvailable?: boolean
-  providers: Array<{ providerId: string; status: 'disabled' | 'missing' | 'configured-unverified' | 'failed' | 'handshake-confirmed' | 'connected'; detail: string; activeSessionCount: number; configuredSessionCount: number; uamControlEnabled?: boolean; sharedSetupEnabled?: boolean; progressiveMcpDiscoveryEnabled?: boolean; mcpServers?: Array<{ id: string; name: string; enabled: boolean }> }>
+  providers: Array<{ providerId: string; status: 'disabled' | 'missing' | 'configured-unverified' | 'failed' | 'handshake-confirmed' | 'connected'; detail: string; toolsPaused?: boolean; activeSessionCount: number; configuredSessionCount: number; uamControlEnabled?: boolean; sharedSetupEnabled?: boolean; progressiveMcpDiscoveryEnabled?: boolean; mcpServers?: Array<{ id: string; name: string; enabled: boolean }> }>
 }
 
 const PROGRESSIVE_MCP_SETTING = OPENCODE_ENABLED ? 'opencode-progressive-mcp' : ''
@@ -205,8 +205,8 @@ export function ProviderConnections({ providerId, selectedHostId, onProviderSele
           const terminalOnly = runtime?.supportsStructured === undefined ? metadata.structuredProtocol === 'none' : !runtime.supportsStructured
           const version = hostVersions.find(item => item.providerId === id)
           const health = status?.executionHostId === activeHostId ? status.providers.find(item => item.providerId === id) : undefined
-          const healthLabel = health?.status === 'connected' && status?.connectedProofAvailable ? 'Connected' : health?.status === 'handshake-confirmed' && status?.handshakeProofAvailable ? 'Responding' : health?.status === 'configured-unverified' ? 'Set up, not checked' : health?.status === 'failed' ? 'Failed' : health?.status === 'missing' ? 'Not configured' : health?.status === 'disabled' ? 'Disabled' : 'Unknown'
-          const healthTone: StatusTone = terminalOnly ? 'neutral' : healthLabel === 'Connected' ? 'success' : healthLabel === 'Failed' ? 'error' : healthLabel === 'Not configured' ? 'warning' : 'neutral'
+          const healthLabel = health?.status === 'connected' && status?.connectedProofAvailable ? 'Connected' : health?.status === 'handshake-confirmed' && status?.handshakeProofAvailable ? 'Responding' : health?.status === 'configured-unverified' ? 'Set up, not checked' : health?.status === 'failed' ? 'Failed' : health?.status === 'missing' ? health.toolsPaused ? 'Paused' : 'Not configured' : health?.status === 'disabled' ? 'Disabled' : 'Unknown'
+          const healthTone: StatusTone = terminalOnly ? 'neutral' : healthLabel === 'Connected' ? 'success' : healthLabel === 'Failed' ? 'error' : healthLabel === 'Not configured' || healthLabel === 'Paused' ? 'warning' : 'neutral'
           // The best-effort Custom ACP agent has no CLI to version, no UAM tool connection and no shared launch setup.
           const bestEffort = providerIsBestEffort(id)
           const cli = bestEffort ? 'No CLI' : version?.installedVersion || (version?.status === 'checking' ? 'Checking' : version?.status === 'unavailable' ? 'Not installed' : 'Not checked')

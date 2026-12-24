@@ -1,3 +1,4 @@
+import { sessionById } from '../../utils/sessionIndex'
 import { useState } from 'react'
 import type { FormEvent } from 'react'
 import { AlarmClockOff } from 'lucide-react'
@@ -49,7 +50,7 @@ export function SnoozeMenu({ chatId, familyIds, untilMs = 0, onSnoozed, targets 
   const blockedIds = useAppStore(useShallow((state) => bulk
     ? bulk.filter(({ id }) => state.sessions.some((chat) => (chat.id === id || (chat.branchRootChatId || chat.parentChatId || chat.id) === id) && (chat.automationPendingPrompt || awaitsUser(state.acpBindingBySessionId[chat.id])))).map(({ id }) => id)
     : familyIds.some((id) => awaitsUser(state.acpBindingBySessionId[id])) ? [chatId] : []))
-  const untilByRow = useAppStore(useShallow((state) => bulk ? bulk.map(({ id }) => state.sessions.find((chat) => chat.id === id)?.snoozedUntilMs ?? 0) : [untilMs]))
+  const untilByRow = useAppStore(useShallow((state) => bulk ? bulk.map(({ id }) => sessionById(state.sessions, id)?.snoozedUntilMs ?? 0) : [untilMs]))
   const blocked = blockedIds.length === (bulk?.length ?? 1)
   const [customOpen, setCustomOpen] = useState(false)
   const custom = usePresence(customOpen)

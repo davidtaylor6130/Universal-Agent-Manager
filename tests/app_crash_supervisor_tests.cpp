@@ -54,6 +54,9 @@ int main(int argc, char** argv)
 		int count = 0;
 		{ std::ifstream input(count_file); input >> count; }
 		{ std::ofstream output(count_file); output << count + 1; }
+		// Only a later start is marked, so a one-time launch request runs once.
+		if ((std::find(launch_arguments.begin(), launch_arguments.end(), uam::platform::kSupervisorRestartArgument) != launch_arguments.end()) != (count > 0))
+			return 3;
 		if (uam::platform::ConfirmedDataFolderRestart() != (mode == "folder_restart" && count == 1))
 			return 3;
 		if ((mode == "folder_restart" || mode == "folder_unconfirmed") && count == 0)

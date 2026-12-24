@@ -90,6 +90,72 @@ describe('Automation settings', () => {
     expect(document.querySelector('[aria-label="Automation token"]')).toBeNull()
   })
 
+  const question = () => document.querySelector<HTMLElement>('[role="alertdialog"]')
+  const nameField = () => document.querySelector<HTMLInputElement>('[aria-label="Token name"]')
+  const tokenField = () => document.querySelector<HTMLInputElement>('[aria-label="Automation token"]')
+  const clickOutside = () => act(() => { (nameField() ?? tokenField())!.closest('[role="dialog"]')!.parentElement!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true })) })
+  const escape = () => act(() => { (document.activeElement ?? document.body).dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })) })
+
+  it.each([
+    ['a click outside', clickOutside],
+    ['Escape', escape],
+    ['the close button', () => act(() => button('Close token dialog').click())],
+    ['Cancel', () => act(() => button('Cancel').click())],
+  ])('asks before %s drops a typed token, and closes at once when nothing was typed', (_way, leave) => {
+    act(() => button('New token').click())
+    leave()
+    expect(nameField()).toBeNull()
+    expect(question()).toBeNull()
+    act(() => button('New token').click())
+    type(nameField()!, 'New one')
+    leave()
+    expect(question()?.textContent).toContain('This token has not been created.')
+    // Discard is never the main button, here or in the schedule question.
+    expect([...question()!.querySelectorAll('button')].map(value => [value.textContent, value.classList.contains('uam-btn--secondary')])).toEqual([['Keep editing', true], ['Discard', true]])
+    act(() => button('Keep editing').click())
+    expect(nameField()?.value).toBe('New one')
+    leave()
+    act(() => button('Discard').click())
+    expect(nameField()).toBeNull()
+  })
+
+  it('keeps the draft and answers Escape itself after a refused create', async () => {
+    const outside = vi.fn((event: KeyboardEvent) => event.defaultPrevented)
+    window.addEventListener('keydown', outside)
+    try {
+      send.mockImplementation(async () => ({ ok: false, error: 'That name is taken.' }))
+      act(() => button('New token').click())
+      type(nameField()!, 'New one')
+      act(() => document.querySelector<HTMLElement>('[aria-label="Allow Parser"]')!.click())
+      button('Create token').focus()
+      await act(async () => { button('Create token').click(); await Promise.resolve() })
+      await flush()
+      expect(document.body.textContent).toContain('That name is taken.')
+      // Even with keyboard focus lost to the page, the key belongs to this dialog and never reaches Settings.
+      act(() => (document.activeElement as HTMLElement | null)?.blur())
+      escape()
+      expect(question()).not.toBeNull()
+      expect(nameField()?.value).toBe('New one')
+      expect(outside.mock.results.every(result => result.value === true)).toBe(true)
+    } finally { window.removeEventListener('keydown', outside) }
+  })
+
+  it('never drops an uncopied token without asking', async () => {
+    await act(async () => { button('Regenerate n8n homelab').click(); await Promise.resolve() })
+    await act(async () => { button('Regenerate token').click(); await Promise.resolve() })
+    await flush()
+    clickOutside()
+    expect(tokenField()?.value).toBe(fresh)
+    expect(question()).toBeNull()
+    escape()
+    expect(question()?.textContent).toContain('You cannot see it again.')
+    act(() => button('Keep open').click())
+    expect(tokenField()?.value).toBe(fresh)
+    act(() => button('Close token dialog').click())
+    act(() => button('Close anyway').click())
+    expect(tokenField()).toBeNull()
+  })
+
   it('shows when a token expires, and marks an expired one', async () => {
     expect(host.textContent).toContain('Expires ')
     act(() => root.unmount())

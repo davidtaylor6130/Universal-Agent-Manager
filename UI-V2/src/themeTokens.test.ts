@@ -116,7 +116,10 @@ describe('one common style', () => {
   })
 
   it('gives the tabs on top of the composer one height and a background the transcript cannot show through', () => {
-    for (const name of ['.uam-composer-side-controls', '.uam-composer-workspace-tab', '.uam-composer-goal-tab']) expect(value(name, 'height'), name).toBe('30px')
+    for (const name of ['.uam-composer-workspace-tab', '.uam-composer-goal-tab']) expect(value(name, 'height'), name).toBe('30px')
+    // One pixel more, hidden under the composer's edge, so 30px show.
+    expect(value('.uam-composer-side-controls', 'height')).toBe('31px')
+    expect(value('.uam-composer-tabs__end', 'margin-bottom')).toBe('-1px')
     expect(value('.uam-composer-side-controls', 'background')).toMatch(/, var\(--surface\)\)$/)
   })
 

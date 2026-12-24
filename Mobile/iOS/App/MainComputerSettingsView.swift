@@ -573,7 +573,7 @@ private struct ComputerStorageView: View
             Section
             {
                 NavigationLink("Backup logs and HTTP cache") { ComputerStoragePolicyView() }
-                NavigationLink("Managed worktrees") { ComputerWorktreePolicyView() }
+                NavigationLink("Automatic cleanup") { ComputerWorktreePolicyView() }
             } footer: { Text("Cleanup policies keep their own save state. They do not delete chats or provider histories.") }
         }.scrollContentBackground(.hidden).background(UAMTheme.background)
     }
@@ -613,15 +613,15 @@ private struct ComputerWorktreePolicyView: View
         {
             Section
             {
-                Toggle("Clean up managed worktrees", isOn: draft.toggle("enabled"))
-                NumericSettingRow(title: "Keep worktrees, days", value: draft.string("days"), range: 1...3650)
-            } footer: { Text("Removes eligible old managed working directories after UAM’s ownership and safety checks. Branches, commits and active or unresolved work are retained.") }
-        }.navigationTitle("Managed worktrees").navigationBarTitleDisplayMode(.inline)
-        .task { draft.load(["enabled": model.settings.flag("worktreeCleanupEnabled") ? "true" : "false", "days": numberString(model.settings, "worktreeRetentionDays", 30)], connectionID: model.activeConnectionID) }
-        .modifier(ComputerEditorChrome(draft: draft, action: "setVcsSettings", valid: Int(draft.values["days", default: ""]).map { (1...3650).contains($0) } ?? false, save: {
+                Toggle("Remove unused worktrees and setup copies", isOn: draft.toggle("enabled"))
+                NumericSettingRow(title: "Unused for, weeks", value: draft.string("weeks"), range: 1...521)
+            } footer: { Text("Worktrees with unsaved or ignored files, branches and commits are kept.") }
+        }.navigationTitle("Automatic cleanup").navigationBarTitleDisplayMode(.inline)
+        .task { draft.load(["enabled": model.settings.flag("worktreeCleanupEnabled") ? "true" : "false", "weeks": String(min(521, (((model.settings["worktreeRetentionDays"] as? NSNumber)?.intValue ?? 14) + 6) / 7))], connectionID: model.activeConnectionID) }
+        .modifier(ComputerEditorChrome(draft: draft, action: "setVcsSettings", valid: Int(draft.values["weeks", default: ""]).map { (1...521).contains($0) } ?? false, save: {
             var payload: WireObject = [:]
             if draft.values["enabled"] != draft.original["enabled"] { payload["worktreeCleanupEnabled"] = draft.values["enabled"] == "true" }
-            if draft.values["days"] != draft.original["days"], let days = Int(draft.values["days", default: ""]) { payload["worktreeRetentionDays"] = days }
+            if draft.values["weeks"] != draft.original["weeks"], let weeks = Int(draft.values["weeks", default: ""]) { payload["worktreeRetentionDays"] = weeks * 7 }
             Task { await draft.save(model: model, action: "setVcsSettings", payload: payload) }
         }))
     }

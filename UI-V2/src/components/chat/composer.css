@@ -199,3 +199,10 @@
   pointer-events: none;
   transition: opacity var(--dur-fast) var(--ease), visibility 0s linear var(--dur-fast);
 }
+
+/* Computer use history: time, action and result on one line; the action takes the space and wraps. */
+.uam-computer-history { margin: 0; padding: 0; list-style: none; font-size: var(--fs-sm); color: var(--text); }
+.uam-computer-history__row { display: flex; align-items: flex-start; gap: 12px; padding: 6px 4px; line-height: 20px; }
+.uam-computer-history__row + .uam-computer-history__row { border-top: 1px solid var(--border); }
+.uam-computer-history__text { display: flex; flex: 1; min-width: 0; flex-direction: column; overflow-wrap: anywhere; }
+.uam-computer-history__status { display: inline-flex; height: 20px; flex-shrink: 0; align-items: center; gap: 6px; }

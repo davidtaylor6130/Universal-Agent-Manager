@@ -254,6 +254,17 @@ describe('chat multi-selection actions', () => {
     expect(useAppStore.getState().isNewChatModalOpen).toBe(false)
   })
 
+  it('leaves the open subagent rows between two chats out of a Shift selection', () => {
+    act(() => useAppStore.setState((state) => ({ sessions: [...state.sessions,
+      chat('child', 'project', { subagentParentChatId: 'b', subagentParentCreatedAt: now.toISOString() })] } as never)))
+    act(() => host.querySelector<HTMLButtonElement>('button.uam-subagent-toggle')!.click())
+    expect(row('child')).not.toBeNull()
+    selectChats('a', 'c')
+    expect(selectedIds()).toEqual(['a', 'b', 'c'])
+    expect(host.querySelector('[aria-label="Delete 3 selected chats"]')).not.toBeNull()
+    expect(host.querySelector('[aria-label="Delete 4 selected chats"]')).toBeNull()
+  })
+
   it('applies the row pin and wake buttons to the whole selection', async () => {
     selectChats('b', 'c')
     await act(async () => { host.querySelector<HTMLButtonElement>('[data-testid="session-actions-b"] button[aria-label="Pin selected chats"]')!.click(); await flush() })

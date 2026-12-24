@@ -61,6 +61,7 @@ struct Rule
 	std::string provider_id; // Empty: every provider.
 	std::string workspace;   // Empty: every workspace; otherwise this folder and everything inside it.
 	bool enabled = true;
+	bool operator==(const Rule&) const = default;
 };
 
 struct Context
@@ -1594,6 +1595,253 @@ namespace detail
 		return words;
 	}
 
+	/// <summary>A ready-made set of Git or SVN commands, written as one word in a pattern (`@git-read`).</summary>
+	enum class CommandGroup
+	{
+		GitRead,
+		GitWrite,
+		SvnRead,
+		SvnWrite,
+	};
+
+	struct CommandGroupName
+	{
+		CommandGroup group;
+		std::string_view token;
+		std::string_view label;
+	};
+
+	inline constexpr CommandGroupName kCommandGroups[] = {
+	    {CommandGroup::GitRead, "@git-read", "Git read commands"},
+	    {CommandGroup::GitWrite, "@git-write", "Git write commands"},
+	    {CommandGroup::SvnRead, "@svn-read", "SVN read commands"},
+	    {CommandGroup::SvnWrite, "@svn-write", "SVN write commands"}};
+
+	inline const CommandGroupName* FindCommandGroup(std::string_view token)
+	{
+		for (const CommandGroupName& entry : kCommandGroups)
+			if (entry.token == token) return &entry;
+		return nullptr;
+	}
+
+	/// <summary>The group a whole pattern names, or null for an ordinary pattern.</summary>
+	inline const CommandGroupName* PatternGroup(const std::vector<Word>& pattern)
+	{
+		return pattern.size() == 1 && !pattern.front().quoted ? FindCommandGroup(pattern.front().text) : nullptr;
+	}
+
+	/// <summary>Whether an option word is one of the long `names`, also shortened (Git accepts `--out` for `--output`)
+	/// or with a value after `=`.</summary>
+	inline bool LongOptionIn(std::string_view word, std::initializer_list<std::string_view> names)
+	{
+		if (word.size() < 3 || !word.starts_with("--")) return false;
+		word = word.substr(0, word.find('='));
+		return std::any_of(names.begin(), names.end(), [&](std::string_view name) { return name.starts_with(word); });
+	}
+
+	/// <summary>Whether a short option word (-nO) holds one of the letters.</summary>
+	inline bool ShortOptionIn(std::string_view word, std::string_view letters)
+	{
+		return IsOption(word) && word[1] != '-' && word.find_first_of(letters, 1) != std::string_view::npos;
+	}
+
+	/// <summary>Git commands that only read in every form, apart from the options GitOnlyReads refuses.</summary>
+	inline bool GitReadSubcommand(std::string_view name)
+	{
+		return OneOf(name, {"status", "log", "show", "diff", "blame", "annotate", "shortlog", "describe", "ls-files", "ls-tree", "ls-remote", "rev-parse",
+		    "rev-list", "cat-file", "grep", "merge-base", "name-rev", "for-each-ref", "show-ref", "show-branch", "count-objects", "whatchanged", "cherry",
+		    "range-diff", "diff-tree", "diff-index", "diff-files", "check-ignore", "check-attr", "check-mailmap", "check-ref-format", "verify-commit",
+		    "verify-tag", "verify-pack", "version", "help", "var"});
+	}
+
+	/// <summary>Git commands that change the repository, the working copy or a remote. AllowGroupMatches leaves out
+	/// their options that start another program.</summary>
+	inline bool GitWriteSubcommand(std::string_view name)
+	{
+		return OneOf(name, {"add", "am", "apply", "archive", "branch", "bundle", "checkout", "cherry-pick", "clean", "clone", "commit", "fetch",
+		    "format-patch", "gc", "init", "merge", "mv", "notes", "prune", "pull", "push", "rebase", "reflog", "remote", "reset", "restore", "revert", "rm",
+		    "sparse-checkout", "stage", "stash", "submodule", "switch", "symbolic-ref", "tag", "update-index", "update-ref", "worktree"});
+	}
+
+	inline bool SvnReadSubcommand(std::string_view name)
+	{
+		return OneOf(name, {"status", "stat", "st", "info", "log", "list", "ls", "cat", "blame", "praise", "annotate", "ann", "diff", "di", "propget",
+		    "pget", "pg", "proplist", "plist", "pl", "mergeinfo", "help", "h", "?"});
+	}
+
+	inline bool SvnWriteSubcommand(std::string_view name)
+	{
+		return OneOf(name, {"add", "changelist", "cl", "checkout", "co", "cleanup", "commit", "ci", "copy", "cp", "delete", "del", "remove", "rm", "export",
+		    "import", "lock", "merge", "mkdir", "move", "mv", "rename", "ren", "patch", "propdel", "pdel", "pd", "propedit", "pedit", "pe", "propset", "pset",
+		    "ps", "relocate", "resolve", "resolved", "revert", "switch", "sw", "unlock", "update", "up", "upgrade"});
+	}
+
+	/// <summary>SVN options that start another program or load another configuration.</summary>
+	inline bool SvnRunsProgram(std::string_view word)
+	{
+		return LongOptionIn(word, {"--diff-cmd", "--diff3-cmd", "--editor-cmd", "--config-option", "--config-dir"});
+	}
+
+	/// <summary>Whether every word after `from` that starts with '-' is a listed option. A listed `valued` option takes the next word when it
+	/// carries no `=`. Other words are counted as operands. Used for the Git commands that list without arguments and change
+	/// something with them; `-n` and `-n5` ask `git tag` for message lines.</summary>
+	inline bool OnlyOptions(const std::vector<Word>& words, std::size_t from, std::initializer_list<std::string_view> flags,
+	    std::initializer_list<std::string_view> valued, std::size_t& operands)
+	{
+		operands = 0;
+		for (std::size_t i = from; i < words.size(); ++i)
+		{
+			const std::string_view text = words[i].text;
+			if (!IsOption(text)) { ++operands; continue; }
+			const std::string_view name = text.substr(0, text.find('='));
+			// Short options can be joined (-av); each letter must be a listed option of its own.
+			if (text[1] != '-' && std::all_of(text.begin() + 1, text.end(), [&](char letter) { return OneOf(std::string("-") + letter, flags); })) continue;
+			if (OneOf(name, valued)) { if (name.size() == text.size()) ++i; }
+			else if (!OneOf(name, flags) && !(name.starts_with("-n") && name.find_first_not_of("0123456789", 2) == std::string_view::npos)) return false;
+		}
+		return true;
+	}
+
+	/// <summary>Whether a Git command, as written, can only read. Commands with both forms, such as `git branch`, count only in the
+	/// form that lists.</summary>
+	inline bool GitOnlyReads(const std::vector<Word>& words, const VcsCommand& vcs)
+	{
+		const std::string_view command = vcs.subcommand;
+		const std::size_t from = vcs.at + 1;
+		const auto any_option = [&](auto&& matches)
+		{
+			// "--" ends nothing here: Git takes it as the value of an option such as `grep -e --` and reads options after it.
+			for (std::size_t i = from; i < words.size(); ++i)
+				if (matches(std::string_view(words[i].text))) return true;
+			return false;
+		};
+		// --output writes a file, and grep can hand its results to a program.
+		if (any_option([](std::string_view word) { return LongOptionIn(word, {"--output"}); })) return false;
+		if (command == "grep") return !any_option([](std::string_view word) { return ShortOptionIn(word, "O") || LongOptionIn(word, {"--open-files-in-pager"}); });
+		if (command == "ls-remote") return !any_option([](std::string_view word) { return LongOptionIn(word, {"--upload-pack", "--exec"}); });
+		if (GitReadSubcommand(command)) return true;
+		const std::string first = from < words.size() ? words[from].text : std::string{};
+		std::size_t operands = 0;
+		if (command == "branch" || command == "tag")
+		{
+			if (command == "tag" && (first == "-v" || first == "--verify")) return true;
+			const bool known = OnlyOptions(words, from, {"-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose", "-l", "--list", "-i", "--ignore-case",
+			    "--show-current", "--abbrev", "--no-abbrev", "--color", "--no-color", "--column", "--no-column", "--omit-empty"},
+			    {"--contains", "--no-contains", "--merged", "--no-merged", "--points-at", "--sort", "--format"}, operands);
+			// With an operand these create something, unless an option makes it a pattern to list.
+			return known && (operands == 0 || any_option([](std::string_view word) { return ShortOptionIn(word, "l") || word == "--list" || word.starts_with("-n") ||
+			    LongOptionIn(word, {"--contains", "--no-contains", "--merged", "--no-merged", "--points-at"}); }));
+		}
+		if (command == "remote") return OneOf(first, {"show", "get-url"}) || (OnlyOptions(words, from, {"-v", "--verbose"}, {}, operands) && operands == 0);
+		if (command == "stash") return OneOf(first, {"list", "show"});
+		if (command == "worktree" || command == "sparse-checkout") return first == "list";
+		if (command == "submodule") return OneOf(first, {"", "status", "summary"});
+		if (command == "reflog") return OneOf(first, {"", "show", "list", "exists"});
+		if (command == "notes") return OneOf(first, {"", "list", "show"});
+		if (command == "bundle") return OneOf(first, {"verify", "list-heads"});
+		if (command == "symbolic-ref") return OnlyOptions(words, from, {"--short", "-q", "--quiet", "--recurse", "--no-recurse"}, {}, operands) && operands == 1;
+		if (command == "config")
+		{
+			// The query comes first or right after the options that say which file to read.
+			std::size_t at = from;
+			while (at < words.size() && OneOf(words[at].text, {"--global", "--system", "--local", "--worktree", "--show-origin", "--show-scope", "--name-only", "-z", "--null", "--includes"})) ++at;
+			if (at == words.size()) return false;
+			const std::string_view query = words[at].text;
+			return OneOf(query, {"--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list", "-l", "get", "list"}) ||
+			       (at + 1 == words.size() && !IsOption(query) && query.find('.') != std::string_view::npos);
+		}
+		return false;
+	}
+
+	inline bool SvnOnlyReads(const std::vector<Word>& words, const VcsCommand& vcs, std::size_t start)
+	{
+		return SvnReadSubcommand(vcs.subcommand) && std::none_of(words.begin() + static_cast<std::ptrdiff_t>(start + 1), words.end(), [](const Word& word) { return SvnRunsProgram(word.text); });
+	}
+
+	/// <summary>How surely the program at words[start] is in the group, for a deny list or a Settings switch. Reads cover every form of a
+	/// reading command, and writes cover every form that is not known to only read. Anything the shell decides, or a command that can
+	/// be an alias, is a possible match.</summary>
+	inline Certainty DenyGroupAt(CommandGroup group, const std::vector<Word>& words, std::size_t start)
+	{
+		const bool git = group == CommandGroup::GitRead || group == CommandGroup::GitWrite;
+		const bool read = group == CommandGroup::GitRead || group == CommandGroup::SvnRead;
+		const std::string name = ProgramName(words[start].text);
+		if (!git && OneOf(name, {"svnversion", "svnlook"})) return read ? kDefiniteMatch : kNoMatch;
+		if (!git && OneOf(name, {"svnmucc", "svnsync", "svnadmin", "svndumpfilter"})) return read ? kNoMatch : kDefiniteMatch;
+		if (!git && name == "svnrdump")
+		{
+			const bool load = std::any_of(words.begin() + static_cast<std::ptrdiff_t>(start + 1), words.end(), [](const Word& word) { return word.text == "load"; });
+			return load != read ? kDefiniteMatch : kNoMatch;
+		}
+		const VcsCommand vcs = ReadVcsCommand(words, start);
+		if (vcs.program != (git ? VcsProgram::Git : VcsProgram::Svn)) return kNoMatch;
+		// xargs and parallel add words that are not visible here.
+		const bool fed = std::any_of(words.begin(), words.begin() + static_cast<std::ptrdiff_t>(start), [](const Word& word) { return OneOf(ProgramName(word.text), {"xargs", "parallel"}); });
+		if (vcs.subcommand.empty()) return fed ? kPossibleMatch : kNoMatch;
+		if (vcs.expanded) return kPossibleMatch;
+		// Git runs its own commands only in lower case; `git STATUS` starts an alias, which may do anything.
+		if (git && vcs.at != start && words[vcs.at].text != vcs.subcommand) return kPossibleMatch;
+		const std::string_view command = vcs.subcommand;
+		const bool only_reads = git ? GitOnlyReads(words, vcs) : SvnOnlyReads(words, vcs, start);
+		const bool reads = git ? GitReadSubcommand(command) : SvnReadSubcommand(command);
+		const bool known = reads || (git ? GitWriteSubcommand(command) || LocalGitSubcommand(command) || OneOf(command, {"send-pack", "http-push", "svn", "p4", "subtree", "lfs"})
+		                                 : SvnWriteSubcommand(command) || command == "auth");
+		if (read) return only_reads || reads ? kDefiniteMatch : known ? kNoMatch : kPossibleMatch;
+		// An SVN read with another program or configuration may do anything; every other form that is not a plain read writes.
+		if (!only_reads) return known && (git || !reads) ? kDefiniteMatch : kPossibleMatch;
+		if (fed) return kPossibleMatch;
+		bool options = true;
+		for (std::size_t i = start + 1; i < words.size(); ++i)
+		{
+			const Word& word = words[i];
+			// Git's own -c, --config-env and --exec-path can name a program that a read then starts.
+			if (git && i < vcs.at && (word.text == "-c" || LongOptionIn(word.text, {"--config-env", "--exec-path"}))) return kPossibleMatch;
+			// After an option, "--" can be that option's value instead of the end of the options.
+			if (word.text == "--" && !IsOption(words[i - 1].text)) options = false;
+			// A word the shell expands could become an option that writes; a variable can also split into further words.
+			if (options && (word.dynamic || !word.literal) && !word.text.empty() && (word.dynamic || word.text.front() == '-' || (!word.meta.empty() && word.meta.front() != 0))) return kPossibleMatch;
+		}
+		return kNoMatch;
+	}
+
+	/// <summary>Whether one plain literal command is surely in the group, for an allow list or an allow rule. Options that start another
+	/// program, or point Git or SVN at another configuration, are never included.</summary>
+	inline bool AllowGroupMatches(CommandGroup group, const std::vector<Word>& words)
+	{
+		const bool git = group == CommandGroup::GitRead || group == CommandGroup::GitWrite;
+		const std::string_view program = words.front().text;
+		if (git ? !OneOf(program, {"git", "git.exe"}) : !OneOf(program, {"svn", "svn.exe"})) return false;
+		std::size_t at = 1;
+		while (git && at < words.size() && IsOption(words[at].text))
+		{
+			const std::string_view option = words[at].text;
+			if (option == "-C" && at + 1 < words.size()) at += 2;
+			else if (OneOf(option, {"--no-pager", "-P", "--no-optional-locks", "--literal-pathspecs"})) ++at;
+			else return false;
+		}
+		const VcsCommand vcs = ReadVcsCommand(words, 0);
+		// Both readings must agree on the subcommand, written the way the program spells it.
+		if (at >= words.size() || vcs.at != at || vcs.subcommand != words[at].text) return false;
+		if (!git)
+		{
+			if (group == CommandGroup::SvnRead) return SvnOnlyReads(words, vcs, 0);
+			return SvnWriteSubcommand(vcs.subcommand) && std::none_of(words.begin() + 1, words.end(), [](const Word& word) { return SvnRunsProgram(word.text); });
+		}
+		if (group == CommandGroup::GitRead) return GitOnlyReads(words, vcs);
+		if (!GitWriteSubcommand(vcs.subcommand) || GitOnlyReads(words, vcs)) return false;
+		const std::string_view command = vcs.subcommand;
+		for (std::size_t i = at + 1; i < words.size(); ++i) // Past "--" too: it can be the value of the option before it.
+		{
+			const std::string_view word = words[i].text;
+			if (LongOptionIn(word, {"--exec", "--upload-pack", "--receive-pack"})) return false;
+			if (command == "rebase" && ShortOptionIn(word, "x")) return false;
+			if (command == "clone" && (ShortOptionIn(word, "cu") || LongOptionIn(word, {"--config", "--template"}))) return false;
+			if (command == "init" && LongOptionIn(word, {"--template"})) return false;
+			if (command == "submodule" && word == "foreach") return false;
+		}
+		return true;
+	}
+
 	/// <summary>Deny/ask side: how surely any program invocation anywhere in the command, including wrapped,
 	/// chained, substituted and shell -c commands, starts with the pattern. Argument comparisons are computed
 	/// once per segment and shared by every invocation inside it.</summary>
@@ -1601,6 +1849,15 @@ namespace detail
 	{
 		if (pattern.empty()) return kDefiniteMatch;
 		Certainty best = kNoMatch;
+		if (const CommandGroupName* group = PatternGroup(pattern); group != nullptr)
+		{
+			for (const Invocation& invocation : view.invocations)
+			{
+				best = std::max(best, DenyGroupAt(group->group, view.segments[invocation.segment], invocation.start));
+				if (best == kDefiniteMatch) break;
+			}
+			return best;
+		}
 		std::vector<std::vector<char>> tables(view.segments.size());
 		for (const Invocation& invocation : view.invocations)
 		{
@@ -1768,6 +2025,7 @@ namespace detail
 		// Every word must be literal and static, so no expansion (including a home-directory '~') can change what the
 		// matched words say.
 		if (std::any_of(words.begin(), words.end(), [](const Word& word) { return word.dynamic || !word.literal || word.text.starts_with('~'); })) return false;
+		if (const CommandGroupName* group = PatternGroup(pattern); group != nullptr) return AllowGroupMatches(group->group, words);
 		// The first word compares exactly (a case-sensitive bare name) on the allow side.
 		return MatchFrom(pattern, words, 0, false) == kDefiniteMatch;
 	}
@@ -1844,6 +2102,10 @@ inline std::string ValidationError(const Rule& rule)
 		const detail::Lexed lexed = detail::LexPattern(rule.pattern);
 		if (!lexed.ok) return "Close every quote in the pattern.";
 		if (lexed.compound || lexed.segments.size() != 1) return "A pattern is one command: no ;, &&, |, redirection or $( ).";
+		// A pattern that starts with @ names a ready-made group; a mistyped one would otherwise silently match nothing.
+		if (const detail::Word& first = lexed.segments.front().front(); !first.quoted && first.text.starts_with('@') &&
+		    detail::PatternGroup(lexed.segments.front()) == nullptr)
+			return "Unknown command group. Use @git-read, @git-write, @svn-read or @svn-write on its own.";
 	}
 	if (rule.action == Action::Allow && (rule.tool == Tool::Any || rule.tool == Tool::Fetch || rule.tool == Tool::Other))
 		return "Allow rules can target commands, read-only work or file edits only.";
@@ -1978,7 +2240,8 @@ inline Decision Evaluate(const std::vector<Rule>& rules, const Context& context)
 	{
 		decision.outcome = Outcome::Deny;
 		decision.rule_id = deny->id;
-		decision.reason = "A deny rule matched.";
+		const detail::CommandGroupName* group = deny->tool == Tool::Command ? detail::PatternGroup(detail::PatternWords(deny->pattern)) : nullptr;
+		decision.reason = group != nullptr ? std::string(group->label) + " are turned off in Settings." : "A deny rule matched.";
 		return decision;
 	}
 	if (remote == detail::kDefiniteMatch || (remote == detail::kPossibleMatch && ask == nullptr))

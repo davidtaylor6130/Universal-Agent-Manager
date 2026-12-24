@@ -10,7 +10,7 @@ vi.mock('../../utils/appFailure', async importOriginal => ({ ...await importOrig
 
 ;(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 const initial = useAppStore.getState()
-beforeEach(() => { useAppStore.setState({ ...initial, gitEnabled: true, svnEnabled: true, gitSnapshotSvn: true, gitSnapshotPlainFolders: true, gitAutoWorktree: true, gitDefaultBaseBranch: '', gitPortMethod: 'patch', gitPullBeforeChat: false, svnUpdateBeforeChat: false, svnRepositoryLayouts: [] }, true) })
+beforeEach(() => { useAppStore.setState({ ...initial, gitEnabled: true, svnEnabled: true, gitSnapshotSvn: true, gitSnapshotPlainFolders: true, gitRollbackUndoCommits: true, gitAutoWorktree: true, gitDefaultBaseBranch: '', gitPortMethod: 'patch', gitPullBeforeChat: false, svnUpdateBeforeChat: false, svnRepositoryLayouts: [] }, true) })
 afterEach(() => { delete window.cefQuery; document.body.replaceChildren(); useAppStore.setState(initial, true) })
 function input(element: HTMLInputElement, value: string) {
   Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(element, value)
@@ -34,7 +34,7 @@ describe('VCS defaults controls', () => {
       act(() => input(host.querySelector<HTMLInputElement>('[aria-label="Default local Git base branch"]')!, branch))
       expect(requests).toHaveLength(0)
       await act(async () => button(host, 'Save VCS settings').click())
-      expect(requests).toEqual([{ action: 'setVcsSettings', payload: { gitEnabled: true, svnEnabled: true, gitSnapshotSvn: true, gitSnapshotPlainFolders: true, gitAutoWorktree: true, gitDefaultBaseBranch: branch, gitPortMethod: 'patch', gitPullBeforeChat: false, svnUpdateBeforeChat: false, svnRepositoryLayouts: [], svnGitMirrorWorkspaces: [] } }])
+      expect(requests).toEqual([{ action: 'setVcsSettings', payload: { gitEnabled: true, svnEnabled: true, gitSnapshotSvn: true, gitSnapshotPlainFolders: true, gitRollbackUndoCommits: true, gitAutoWorktree: true, gitDefaultBaseBranch: branch, gitPortMethod: 'patch', gitPullBeforeChat: false, svnUpdateBeforeChat: false, svnRepositoryLayouts: [], svnGitMirrorWorkspaces: [], vcsWorkspaceChoices: [] } }])
       expect(button(host, 'Save VCS settings').disabled).toBe(true)
       expect(useAppStore.getState().gitDefaultBaseBranch).toBe(branch)
     } finally { act(() => root.unmount()) }
@@ -160,12 +160,12 @@ describe('separate Git and SVN sections', () => {
       expect(host.querySelector('[aria-label="Git and SVN"]')).toBeNull()
       const git = host.querySelector<HTMLElement>('section[aria-label="Git"]')!
       const svn = host.querySelector<HTMLElement>('section[aria-label="SVN"]')!
-      for (const label of ['Enable Git', 'Automatic isolation', 'Pull before first chat']) expect(git.contains(toggle(host, label)), label).toBe(true)
+      for (const label of ['Enable Git', 'Automatic isolation', 'Undo commits on rollback', 'Pull before first chat']) expect(git.contains(toggle(host, label)), label).toBe(true)
       expect(git.querySelector('[aria-label="Default local Git base branch"]')).not.toBeNull()
       expect(git.querySelector('[role="group"][aria-label="Port method"]')).not.toBeNull()
       for (const label of ['Enable SVN', 'Update before new chat']) expect(svn.contains(toggle(host, label)), label).toBe(true)
       expect(svn.textContent).not.toContain('branch and merge defaults')
-      expect(host.querySelectorAll('input[type="checkbox"]')).toHaveLength(7)
+      expect(host.querySelectorAll('input[type="checkbox"]')).toHaveLength(8)
       expect(Array.from(host.querySelectorAll('button')).filter((control) => control.textContent === 'Enabled' || control.textContent === 'Disabled')).toHaveLength(0)
       expect([toggle(host, 'Enable Git'), toggle(host, 'Automatic isolation'), toggle(host, 'Pull before first chat'), toggle(host, 'Enable SVN'), toggle(host, 'Update before new chat')].map((control) => control.checked))
         .toEqual([true, true, false, true, false])
@@ -424,6 +424,40 @@ describe('SVN repository layouts', () => {
   })
 })
 
+describe('Folders with both Git and SVN', () => {
+  it('offers all three answers in one row per folder, and forgets one, under Save', async () => {
+    const requests: { action: string; payload: Record<string, unknown> }[] = []
+    window.cefQuery = ({ request, onSuccess }) => { requests.push(JSON.parse(request)); onSuccess('{}'); return 1 }
+    const choice = (directory: string, vcsType: 'git' | 'svn', executionHostId = 'local') => ({ executionHostId, directory, vcsType })
+    useAppStore.setState({
+      svnGitMirrorWorkspaces: [], vcsWorkspaceChoices: [choice('/work/engine', 'svn'), choice('/work/tools', 'git'), choice('/work/tools', 'git', 'build-box')],
+      folders: [{ id: 'f1', name: 'Engine', parentId: null, directory: '/work/engine', isExpanded: true, createdAt: new Date() }],
+    })
+    const { host, root } = mount()
+    try {
+      const section = host.querySelector<HTMLElement>('section[aria-label="SVN through Git"]')!
+      expect(section.textContent).toContain('tools on build-box')
+      act(() => button(section.querySelector<HTMLElement>('[aria-label="System followed in Engine"]')!, 'Git').click())
+      act(() => section.querySelectorAll<HTMLButtonElement>('[aria-label="Forget the choice for tools and ask again"]')[0].click())
+      expect(requests).toHaveLength(0)
+      await act(async () => button(host, 'Save VCS settings').click())
+      expect(requests[0].payload.vcsWorkspaceChoices).toEqual([choice('/work/engine', 'git'), choice('/work/tools', 'git', 'build-box')])
+      // One row answers for the folder: no second switch, and the row stays while the change is unsaved.
+      expect(section.querySelectorAll('input[type="checkbox"]')).toHaveLength(0)
+      expect(section.querySelector('[aria-label="System followed in tools"]')!.textContent).toBe('GitSVN')
+      const engine = () => section.querySelector<HTMLElement>('[aria-label="System followed in Engine"]')!
+      act(() => button(engine(), 'SVN through Git').click())
+      act(() => button(engine(), 'Git').click())
+      expect(button(host, 'Save VCS settings').disabled).toBe(true)
+      act(() => button(engine(), 'SVN through Git').click())
+      expect(button(engine(), 'SVN through Git').getAttribute('aria-pressed')).toBe('true')
+      await act(async () => button(host, 'Save VCS settings').click())
+      expect(toggle(host, 'SVN through Git for Engine').checked).toBe(true)
+      expect(requests[1].payload).toMatchObject({ vcsWorkspaceChoices: [choice('/work/tools', 'git', 'build-box')], svnGitMirrorWorkspaces: ['/work/engine'] })
+    } finally { act(() => root.unmount()) }
+  })
+})
+
 describe('SVN through Git', () => {
   const folder = (id: string, name: string, directory: string, executionHostId?: string) => ({ id, name, parentId: null, directory, executionHostId, isExpanded: true, createdAt: new Date() })
   it('lists each local workspace folder once with its own switch and sends the toggled directories on save', async () => {
@@ -449,6 +483,22 @@ describe('SVN through Git', () => {
       expect(toggle(host, 'SVN through Git for Tools').checked).toBe(false)
       await act(async () => button(host, 'Save VCS settings').click())
       expect(requests[1]).toMatchObject({ action: 'setVcsSettings', payload: { svnGitMirrorWorkspaces: ['/work/engine'] } })
+    } finally { act(() => root.unmount()) }
+  })
+
+  it('shows a workspace inside a connected working copy as on, and turning it off disconnects that working copy', async () => {
+    const requests: { action: string; payload: Record<string, unknown> }[] = []
+    window.cefQuery = ({ request, onSuccess }) => { requests.push(JSON.parse(request)); onSuccess('{}') }
+    useAppStore.setState({ folders: [folder('f1', 'Engine', '/work/game/engine')], svnGitMirrorWorkspaces: ['/work/game'] })
+    const { host, root } = mount()
+    try {
+      const section = host.querySelector<HTMLElement>('section[aria-label="SVN through Git"]')!
+      expect(section.querySelectorAll('input[type="checkbox"]')).toHaveLength(1)
+      expect(toggle(host, 'SVN through Git for Engine').checked).toBe(true)
+      act(() => toggle(host, 'SVN through Git for Engine').click())
+      expect(toggle(host, 'SVN through Git for Engine').checked).toBe(false)
+      await act(async () => button(host, 'Save VCS settings').click())
+      expect(requests[0].payload.svnGitMirrorWorkspaces).toEqual([])
     } finally { act(() => root.unmount()) }
   })
 

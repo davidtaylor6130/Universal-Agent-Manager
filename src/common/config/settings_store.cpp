@@ -6,6 +6,7 @@
 
 #include "common/config/editor_file_associations.h"
 #include "common/config/svn_git_mirror_workspaces.h"
+#include "common/config/vcs_workspace_choices.h"
 #include "common/config/svn_repository_layout.h"
 #include "common/config/execution_host_config.h"
 #include "common/config/approval_modes.h"
@@ -66,6 +67,7 @@ constexpr std::string_view kActiveProviderIdKey = "active_provider_id";
 	constexpr std::string_view kGitAutoWorktreeKey = "git_auto_worktree";
 	constexpr std::string_view kGitSnapshotSvnKey = "git_snapshot_svn";
 	constexpr std::string_view kGitSnapshotPlainFoldersKey = "git_snapshot_plain_folders";
+	constexpr std::string_view kGitRollbackUndoCommitsKey = "git_rollback_undo_commits";
 	constexpr std::string_view kGitPortMethodKey = "git_port_method";
 	constexpr std::string_view kGitPullBeforeChatKey = "git_pull_before_chat";
 	constexpr std::string_view kGitDefaultBaseBranchKey = "git_default_base_branch";
@@ -75,6 +77,7 @@ constexpr std::string_view kActiveProviderIdKey = "active_provider_id";
 	constexpr std::string_view kSvnUpdateBeforeChatKey = "svn_update_before_chat";
 	constexpr std::string_view kSvnRepositoryLayoutsKey = "svn_repository_layouts";
 	constexpr std::string_view kSvnGitMirrorWorkspacesKey = "svn_git_mirror_workspaces";
+	constexpr std::string_view kVcsWorkspaceChoicesKey = "vcs_workspace_choices";
 	constexpr std::string_view kConfirmDeleteChatKey = "confirm_delete_chat";
 	constexpr std::string_view kConfirmDeleteFolderKey = "confirm_delete_folder";
 	constexpr std::string_view kRememberLastChatKey = "remember_last_chat";
@@ -96,6 +99,7 @@ constexpr std::string_view kActiveProviderIdKey = "active_provider_id";
 	constexpr std::string_view kGoalMaxLoopIterationsKey = "goal_max_loop_iterations";
 	constexpr std::string_view kGoalTokenBudgetKey = "goal_token_budget";
 	constexpr std::string_view kAcpTurnOutputLimitMiBKey = "acp_turn_output_limit_mib";
+	constexpr std::string_view kGettingStartedPendingKey = "getting_started_pending";
 	constexpr std::string_view kUpdateChecksEnabledKey = "update_checks_enabled";
 	constexpr std::string_view kUpdateLastCheckedAtKey = "update_last_checked_at";
 	constexpr std::string_view kDismissedUpdateVersionsKey = "dismissed_update_versions";
@@ -104,6 +108,7 @@ constexpr std::string_view kActiveProviderIdKey = "active_provider_id";
 	constexpr std::string_view kPermissionReviewerModelIdKey = "permission_reviewer_model_id";
 	constexpr std::string_view kPermissionCommandRulesKey = "permission_command_rules";
 	constexpr std::string_view kPermissionAiReviewEnabledKey = "permission_ai_review_enabled";
+	constexpr std::string_view kPermissionAiReviewOutsideReadsKey = "permission_ai_review_outside_reads";
 	constexpr std::string_view kPermissionRemoteCommitsWithoutApprovalKey = "permission_remote_commits_without_approval";
 	constexpr std::string_view kDefaultNewChatProviderIdKey = "default_new_chat_provider_id";
 	constexpr std::string_view kProviderChatDefaultsKey = "provider_chat_defaults";
@@ -602,7 +607,7 @@ constexpr std::string_view kActiveProviderIdKey = "active_provider_id";
 		settings.default_new_chat_provider_id = SelectIncludedProvider(settings, kDefaultNewChatProviderIdKey, settings.default_new_chat_provider_id, settings.active_provider_id);
 		uam::settings::ClampRuntimeTimeoutSettings(settings);
 		settings.git_default_base_branch = uam::strings::Trim(settings.git_default_base_branch);
-		if (settings.worktree_retention_days < 1 || settings.worktree_retention_days > 3650) settings.worktree_retention_days = 14;
+		settings.worktree_retention_days = uam::settings::CleanupRetentionDays(settings.worktree_retention_days);
 		settings.ui_theme = uam::settings::NormalizeThemeId(settings.ui_theme);
 		uam::settings::ClampWindowSettings(settings);
 		uam::settings::ClampMemorySettings(settings);
@@ -713,6 +718,7 @@ bool SettingsStore::SaveInternal(const std::filesystem::path& settings_file, con
 		WriteBoolSetting(lines, kGitAutoWorktreeKey, normalized.git_auto_worktree);
 		WriteBoolSetting(lines, kGitSnapshotSvnKey, normalized.git_snapshot_svn);
 		WriteBoolSetting(lines, kGitSnapshotPlainFoldersKey, normalized.git_snapshot_plain_folders);
+		WriteBoolSetting(lines, kGitRollbackUndoCommitsKey, normalized.git_rollback_undo_commits);
 		WriteBoolSetting(lines, kGitPullBeforeChatKey, normalized.git_pull_before_chat);
 		WriteRawSetting(lines, kGitPortMethodKey, normalized.git_port_method == GitPortMethod::Merge ? "merge" : normalized.git_port_method == GitPortMethod::Squash ? "squash" : "patch");
 		WriteEncodedSetting(lines, kGitDefaultBaseBranchKey, normalized.git_default_base_branch);
@@ -722,6 +728,7 @@ bool SettingsStore::SaveInternal(const std::filesystem::path& settings_file, con
 		WriteBoolSetting(lines, kSvnUpdateBeforeChatKey, normalized.svn_update_before_chat);
 		if (!normalized.svn_repository_layouts.empty()) WriteEncodedSetting(lines, kSvnRepositoryLayoutsKey, uam::svn_layout::ToJson(normalized.svn_repository_layouts).dump());
 		if (!normalized.svn_git_mirror_workspaces.empty()) WriteEncodedSetting(lines, kSvnGitMirrorWorkspacesKey, uam::svn_git_mirror::ToJson(normalized.svn_git_mirror_workspaces).dump());
+		if (!normalized.vcs_workspace_choices.empty()) WriteEncodedSetting(lines, kVcsWorkspaceChoicesKey, uam::vcs_choice::ToJson(normalized.vcs_workspace_choices).dump());
 		WriteBoolSetting(lines, kConfirmDeleteChatKey, normalized.confirm_delete_chat);
 		WriteBoolSetting(lines, kConfirmDeleteFolderKey, normalized.confirm_delete_folder);
 		WriteBoolSetting(lines, kRememberLastChatKey, normalized.remember_last_chat);
@@ -743,6 +750,7 @@ bool SettingsStore::SaveInternal(const std::filesystem::path& settings_file, con
 		WriteSettingValue(lines, kGoalMaxLoopIterationsKey, normalized.goal_max_loop_iterations);
 		WriteSettingValue(lines, kGoalTokenBudgetKey, normalized.goal_token_budget);
 		WriteSettingValue(lines, kAcpTurnOutputLimitMiBKey, normalized.acp_turn_output_limit_mib);
+		WriteBoolSetting(lines, kGettingStartedPendingKey, normalized.getting_started_pending);
 		WriteBoolSetting(lines, kUpdateChecksEnabledKey, normalized.update_checks_enabled);
 		WriteBoolSetting(lines, "automatic_provider_updates", normalized.automatic_provider_updates);
 		WriteEncodedSetting(lines, kUpdateLastCheckedAtKey, normalized.update_last_checked_at);
@@ -752,6 +760,7 @@ bool SettingsStore::SaveInternal(const std::filesystem::path& settings_file, con
 		WriteEncodedSetting(lines, kPermissionReviewerModelIdKey, normalized.permission_reviewer_model_id);
 		WriteEncodedSetting(lines, kPermissionCommandRulesKey, uam::permission_command_rules::Serialize(uam::command_rules::Normalize(normalized.permission_command_rules)).dump());
 		WriteBoolSetting(lines, kPermissionAiReviewEnabledKey, normalized.permission_ai_review_enabled);
+		WriteBoolSetting(lines, kPermissionAiReviewOutsideReadsKey, normalized.permission_ai_review_outside_reads);
 		// Hidden advanced override: written only once someone sets it, so ordinary files never show it.
 		if (normalized.permission_remote_commits_without_approval) WriteBoolSetting(lines, kPermissionRemoteCommitsWithoutApprovalKey, true);
 		WriteEncodedSetting(lines, kDefaultNewChatProviderIdKey, SavedProviderSelection(normalized, kDefaultNewChatProviderIdKey, normalized.default_new_chat_provider_id));
@@ -933,8 +942,13 @@ SettingsLoadResult SettingsStore::LoadInternal(const std::filesystem::path& sett
 		}
 		else
 		{
-			// A first run starts with the safe default rules; unreadable files are not overwritten here.
-			if (!primary_exists && !backup_exists) settings.permission_command_rules = uam::command_rules::DefaultRules();
+			// A first run starts with the safe default rules and the getting started guide; unreadable files are not
+			// overwritten here.
+			if (!primary_exists && !backup_exists)
+			{
+				settings.permission_command_rules = uam::command_rules::DefaultRules();
+				settings.getting_started_pending = true;
+			}
 			ClampSettings(settings);
 			result.unrecovered_error = primary_exists || backup_exists;
 			if (result.unrecovered_error)
@@ -1034,6 +1048,10 @@ SettingsLoadResult SettingsStore::LoadInternal(const std::filesystem::path& sett
 		{
 			settings.git_snapshot_plain_folders = uam::parse::BoolOr(value, settings.git_snapshot_plain_folders);
 		}
+		else if (key == kGitRollbackUndoCommitsKey)
+		{
+			settings.git_rollback_undo_commits = uam::parse::BoolOr(value, settings.git_rollback_undo_commits);
+		}
 		else if (key == kGitPortMethodKey)
 		{
 			settings.git_port_method = value == "merge" ? GitPortMethod::Merge : value == "squash" ? GitPortMethod::Squash : GitPortMethod::Patch;
@@ -1071,6 +1089,11 @@ SettingsLoadResult SettingsStore::LoadInternal(const std::filesystem::path& sett
 		{
 			// A damaged list leaves every workspace on the managed snapshot rather than failing the load.
 			(void)uam::svn_git_mirror::ParseWorkspaces(nlohmann::json::parse(decoded_value, nullptr, false), settings.svn_git_mirror_workspaces);
+		}
+		else if (key == kVcsWorkspaceChoicesKey)
+		{
+			// A damaged list asks again rather than failing the load.
+			(void)uam::vcs_choice::ParseChoices(nlohmann::json::parse(decoded_value, nullptr, false), settings.vcs_workspace_choices);
 		}
 		else if (key == kConfirmDeleteChatKey)
 		{
@@ -1156,6 +1179,10 @@ SettingsLoadResult SettingsStore::LoadInternal(const std::filesystem::path& sett
 		{
 			settings.acp_turn_output_limit_mib = uam::parse::IntOr(value, settings.acp_turn_output_limit_mib);
 		}
+		else if (key == kGettingStartedPendingKey)
+		{
+			settings.getting_started_pending = uam::parse::BoolOr(value, false);
+		}
 		else if (key == kUpdateChecksEnabledKey)
 		{
 			settings.update_checks_enabled = uam::parse::BoolOr(value, settings.update_checks_enabled);
@@ -1215,6 +1242,10 @@ SettingsLoadResult SettingsStore::LoadInternal(const std::filesystem::path& sett
 		else if (key == kPermissionAiReviewEnabledKey)
 		{
 			settings.permission_ai_review_enabled = uam::parse::BoolOr(value, settings.permission_ai_review_enabled);
+		}
+		else if (key == kPermissionAiReviewOutsideReadsKey)
+		{
+			settings.permission_ai_review_outside_reads = uam::parse::BoolOr(value, false);
 		}
 		else if (key == kDefaultNewChatProviderIdKey)
 		{

@@ -3,6 +3,8 @@
 #include "app/vcs_commit_service.h"
 
 #include <cstddef>
+#include <map>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -54,11 +56,18 @@ namespace uam::svn_history
 	/// inside) the entry that reported it.</summary>
 	std::vector<std::string> ParseConflictLeftovers(std::string_view info_xml);
 	/// <summary>Reads the leftover files svn left for every conflicted row in `files` and returns the unversioned rows among
-	/// them, in their status spelling. False with `error` when svn could not say, so the caller can refuse every new file.</summary>
-	bool ConflictLeftovers(const VcsCommandRunner& svn, const std::vector<VcsChangedFile>& files, std::vector<std::string>& leftovers, std::string& error);
+	/// them, in their status spelling. False with `error` when svn could not say, so the caller can refuse every new file.
+	/// `blocking` gets the `/` paths of unversioned items an update found in the way of an incoming one (VcsChangedFile::blocks_incoming).</summary>
+	bool ConflictLeftovers(const VcsCommandRunner& svn, const std::vector<VcsChangedFile>& files, std::vector<std::string>& leftovers, std::string& error, std::vector<std::string>* blocking = nullptr);
+
+	/// <summary>`file` or `dir` for each of `paths` svn knows, keyed with forward slashes. A deleted folder is no longer on disk to
+	/// ask, and `svn status` does not say. A path svn does not know or could not read is left out.</summary>
+	std::map<std::string, std::string> Kinds(const VcsCommandRunner& svn, const std::vector<std::string>& paths);
 
 	/// <summary>`svn resolve --accept <accept>` for one conflicted workspace-relative path. `accept` is `working`,
-	/// `theirs-full` or `mine-full`; a tree conflict accepts only `working`. Empty on success, otherwise the reason.</summary>
+	/// `theirs-full` or `mine-full`; a tree conflict accepts only `working`, except where an update found an unversioned item in its
+	/// way (VcsChangedFile::blocks_incoming): there the person picks a version, and theirs is never lost. Empty on success, otherwise
+	/// the reason.</summary>
 	std::string Resolve(const VcsCommandRunner& svn, std::string_view path, std::string_view accept, std::string& output);
 
 	/// <summary>The working-copy revision or mixed range (`5`, `3:5`) from `svnversion` output; empty when it has none.</summary>
@@ -77,7 +86,8 @@ namespace uam::svn_history
 namespace uam
 {
 	/// <summary>Strict `svn status` text parser. Rows need seven valid status columns and a separator; headers and
-	/// tree-conflict details are skipped, as are rows that report only a lock. Rows of externals are marked `external`. Codes keep their column positions (right-trimmed). Absolute paths under
+	/// tree-conflict details are skipped, as are rows that report only a lock or only a switched path. The other side of a move is
+	/// kept in `moved_from` and `moved_to`. Rows of externals are marked `external`. Codes keep their column positions (right-trimmed). Absolute paths under
 	/// `workspace` become workspace-relative.</summary>
 	std::vector<VcsChangedFile> ParseSvnStatusOutput(std::string_view output, std::string_view workspace = {});
 } // namespace uam

@@ -343,7 +343,7 @@ namespace uam::provider_mcp_settings
 			const bool no_uam_control = std::string_view(provider) == provider_ids::kCustomAcp;
 			const bool enabled = !no_uam_control && (selected == nullptr || !selected->uam_control_explicitly_disabled) && central_configuration::McpEnabled(app.settings.central_provider_configuration, provider, host, "uam-mcp", selected != nullptr ? selected->uam_control_enabled : app.settings.central_provider_configuration.uam_control_enabled);
 			std::size_t active = 0, setting_up = 0, configured = 0, connected = 0, live = 0;
-			bool provider_failed = false;
+			bool provider_failed = false, paused = false;
 			const auto observe = [&](const AcpSessionState& session, bool running)
 			{
 				const auto chat = std::ranges::find(app.chats, session.chat_id, &ChatSession::id);
@@ -356,8 +356,9 @@ namespace uam::provider_mcp_settings
 				if (session.lifecycle_state == "starting" && !session.session_ready && session.uam_control_capability_id.empty() && session.last_error.empty()) ++setting_up;
 				const auto capability = std::ranges::find(app.uam_control_capabilities, session.uam_control_capability_id, &UamControlCapability::id);
 				if (chat->uam_control_explicitly_disabled || capability == app.uam_control_capabilities.end() || capability->session_chat_id != session.chat_id || capability->provider_id != provider ||
-				    (!chat->uam_control_enabled && !capability->session_control_override_at_launch) || capability->expires_at_epoch_ms <= now || !paths::IsDirectoryNoThrow(capability->directory) ||
+				    (!chat->uam_control_enabled && !capability->session_control_override_at_launch) || !paths::IsDirectoryNoThrow(capability->directory) ||
 				    paths::IsLinkOrReparsePointNoThrow(capability->directory)) return;
+				if (capability->expires_at_epoch_ms <= now) { paused = true; return; }
 				++configured;
 				if (capability->mcp_initialized && capability->mcp_initialized_at_epoch_ms > 0)
 				{
@@ -370,13 +371,13 @@ namespace uam::provider_mcp_settings
 				if (terminal != nullptr && terminal->uam_control_session != nullptr) observe(*terminal->uam_control_session, terminal->running);
 			const std::string state = live > 0 ? "connected" : connected > 0 ? "handshake-confirmed" : configured > 0 ? "configured-unverified" : !enabled || (selected != nullptr && selected->uam_control_explicitly_disabled) ? "disabled" : active == 0 || active == setting_up ? "configured-unverified" : "missing";
 			const std::string detail = state == "disabled" ? (no_uam_control ? "This provider is never offered UAM tools." : "UAM tools are disabled for this scope.") : state == "connected" ? "The running provider MCP connection has a current heartbeat." : state == "handshake-confirmed" ? "UAM MCP connected to this running session and is waiting for a fresh heartbeat." :
-			    state == "configured-unverified" ? (configured > 0 ? "UAM MCP is installed for a running session but has not connected yet." : setting_up > 0 ? "UAM MCP setup is in progress and has not connected yet." : "UAM MCP is enabled for the next provider session and has not connected yet.") : provider_failed ? "The provider session failed; check its chat error, as UAM MCP may not be the cause." : "UAM MCP is installed when the next enabled session starts.";
+			    state == "configured-unverified" ? (configured > 0 ? "UAM MCP is installed for a running session but has not connected yet." : setting_up > 0 ? "UAM MCP setup is in progress and has not connected yet." : "UAM MCP is enabled for the next provider session and has not connected yet.") : paused ? "UAM pauses its tools after 24 hours without a message from you. Send a message in the chat to resume them." : provider_failed ? "The provider session failed; check its chat error, as UAM MCP may not be the cause." : "UAM MCP is installed when the next enabled session starts.";
 			nlohmann::json server_settings = nlohmann::json::array();
 			for (const McpServerConfiguration& server : host_scoped_settings::McpServers(app.settings, host))
 				if (server.execution_host_id.empty() || server.execution_host_id == host)
 					server_settings.push_back({{"id", server.id}, {"name", server.name}, {"enabled", central_configuration::McpEnabled(app.settings.central_provider_configuration, provider, host, server.id, server.enabled)}});
 			providers.push_back({{"providerId", provider}, {"uamControlEnabled", enabled}, {"sharedSetupEnabled", central_configuration::McpEnabled(app.settings.central_provider_configuration, provider, host, "shared-setup", app.settings.central_provider_configuration.enabled)}, {"mcpServers", server_settings}, {"status", state}, {"detail", detail}, {"activeSessionCount", active},
-			    {"configuredSessionCount", configured}, {"connectedSessionCount", connected}, {"additionalServerCount", servers.size()}, {"providerSessionFailed", provider_failed}});
+			    {"configuredSessionCount", configured}, {"connectedSessionCount", connected}, {"additionalServerCount", servers.size()}, {"providerSessionFailed", provider_failed}, {"toolsPaused", state == "missing" && paused}});
 			if (std::string_view(provider) == provider_ids::kOpenCodeCli)
 				providers.back()["progressiveMcpDiscoveryEnabled"] = central_configuration::OpenCodeProgressiveMcpEnabled(app.settings.central_provider_configuration, host);
 		}

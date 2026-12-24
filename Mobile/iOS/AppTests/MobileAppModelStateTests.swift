@@ -171,6 +171,148 @@ import UAMKit
         XCTAssertFalse(model.isAwaitingDesktopConfirmation(key), "The hold ends with its pending input")
     }
 
+    /// One chat whose reply finishes while the phone has it open.
+    @MainActor private final class ReplyFixture
+    {
+        var revision = ""
+        var processing = false
+        var readOnly = false
+        var historyFailure: CompanionError?
+        var acknowledgeFailure: CompanionError?
+        var acknowledged: [String] = []
+        func request(_ action: String, _ payload: WireObject) async throws -> WireObject
+        {
+            switch action
+            {
+            case "getInitialState":
+                return ["chats": [["id": "a", "attentionRevision": revision, "importedReadOnly": readOnly, "acpSession": ["processing": processing]]], "folders": [], "bootId": "test", "settings": [:], "providers": []]
+            case "getChatMessages":
+                if let historyFailure { throw historyFailure }
+                if payload.text("messagesDigest") == "digest" { return ["unchanged": true] }
+                return ["chatId": "a", "startIndex": 0, "totalCount": 1, "messagesDigest": "digest", "messages": [["role": "assistant", "content": "Done"]]]
+            case "acknowledgeChatAttention":
+                acknowledged.append(payload.text("chatId") + ":" + payload.text("attentionRevision"))
+                if let acknowledgeFailure { throw acknowledgeFailure }
+                if payload.text("attentionRevision") == revision { revision = "" }
+                return [:]
+            default: return ["actions": [["action": "acknowledgeChatAttention"]]]
+            }
+        }
+    }
+
+    private func openReply(_ fixture: ReplyFixture) async throws -> MobileAppModel
+    {
+        let model = try model(handler: fixture.request)
+        await model.refresh(force: true)
+        model.setForeground(true)
+        addTeardownBlock { @MainActor in model.setForeground(false) }
+        // Settle the poll that starts in the foreground, so each step below is one read.
+        await model.refresh(force: true)
+        _ = await model.openChat("a")
+        return model
+    }
+
+    func testReplyFinishingInTheOpenChatIsMarkedRead() async throws
+    {
+        let fixture = ReplyFixture()
+        fixture.processing = true
+        let model = try await openReply(fixture)
+        fixture.revision = "running"
+        await model.refresh(force: true)
+        XCTAssertTrue(fixture.acknowledged.isEmpty, "A running turn has no finished reply to mark")
+        fixture.processing = false; fixture.revision = "reply-1"
+        await model.refresh(force: true)
+        XCTAssertEqual(fixture.acknowledged, ["a:reply-1"], "Exactly the reply that was shown is marked read")
+        fixture.acknowledgeFailure = .network(code: -1001); fixture.revision = "reply-2"
+        await model.refresh()
+        fixture.acknowledgeFailure = nil
+        await model.refresh()
+        XCTAssertEqual(fixture.acknowledged, ["a:reply-1", "a:reply-2", "a:reply-2"], "A lost acknowledgement is repeated, also when the transcript did not change")
+    }
+
+    func testUnseenReplyStaysUnread() async throws
+    {
+        let fixture = ReplyFixture(), model = try await openReply(fixture)
+        fixture.revision = "reply"
+        fixture.historyFailure = .network(code: -1001)
+        await model.refresh(force: true)
+        XCTAssertTrue(fixture.acknowledged.isEmpty, "A reply that could not be loaded was not seen")
+        fixture.historyFailure = nil
+        fixture.readOnly = true
+        await model.refresh(force: true)
+        XCTAssertTrue(fixture.acknowledged.isEmpty, "The computer refuses changes to a read-only chat, so none is sent on every poll")
+        fixture.readOnly = false
+        model.setForeground(false)
+        await model.refresh(force: true)
+        XCTAssertTrue(fixture.acknowledged.isEmpty, "A reply loaded in the background was not seen")
+        model.closeChat()
+        model.setForeground(true)
+        await model.refresh(force: true)
+        XCTAssertTrue(fixture.acknowledged.isEmpty, "A closed chat keeps its unread reply")
+    }
+
+    func testSecretIsSentOnceExactlyAsTypedOnlyOverAVerifiedConnection() async throws
+    {
+        var pending: WireObject = ["requestId": "uam-control:secret", "secretRequest": ["label": "GitHub token"]]
+        var sent: [WireObject] = [], failure: CompanionError?
+        let model = try model(handler: { action, payload in
+            if action == "getInitialState" { return ["chats": [["id": "a", "acpSession": ["pendingUserInput": pending]]], "folders": [], "bootId": "test", "settings": [:], "providers": []] }
+            if action == "getCompanionCapabilities" { return ["actions": [["action": "submitSecretRequest"]]] }
+            if action == "submitSecretRequest" { sent.append(payload); if let failure { throw failure }; pending = [:] }
+            return [:]
+        })
+        let id = try XCTUnwrap(model.activeConnectionID)
+        model.connections = [.init(id: id, name: "Fixture", address: "https://uam.invalid")]
+        await model.refresh(force: true)
+        model.activeChatID = "a"
+        let context = model.draftContextID
+        func submit(_ value: String, request: String = "uam-control:secret") async -> Bool
+        { await model.submitSecret(value, chatID: "a", contextID: context, requestID: request) }
+
+        XCTAssertTrue(model.canEnterSecrets)
+        for invalid in ["", "two\nlines", "nul\0", "two\r\nlines", String(repeating: "x", count: 8193)]
+        { let ok = await submit(invalid); XCTAssertFalse(ok) }
+        let stale = await submit("value", request: "uam-control:other"); XCTAssertFalse(stale)
+        model.connections = [.init(id: id, name: "Fixture", address: "http://127.0.0.1:1")]
+        XCTAssertFalse(model.canEnterSecrets, "Cleartext never carries a secret")
+        let cleartext = await submit("value"); XCTAssertFalse(cleartext)
+        model.connections = [.init(id: id, name: "Fixture", address: "https://uam.invalid")]
+        model.capabilities = ["actions": [WireObject]()]
+        XCTAssertFalse(model.canEnterSecrets, "An older computer takes no secret from the phone")
+        model.capabilities = ["actions": [["action": "submitSecretRequest"]]]
+        XCTAssertTrue(sent.isEmpty)
+
+        failure = .conflict("The secret request is no longer waiting.")
+        let failed = await submit(" typed value "); XCTAssertFalse(failed)
+        XCTAssertEqual(model.error, "The secret request is no longer waiting.", "Only the computer's reason is shown")
+        failure = nil
+        let delivered = await submit(" typed value "); XCTAssertTrue(delivered)
+        XCTAssertEqual(sent.last?.text("value"), " typed value ")
+        XCTAssertEqual(sent.last.map { Set($0.keys) }, ["chatId", "requestId", "value"])
+        let repeated = await submit(" typed value "); XCTAssertFalse(repeated)
+        XCTAssertEqual(sent.count, 2, "A settled request takes no second value")
+    }
+
+    func testSecretRequestIsDeclinedOrAllowedWithoutAValue() async throws
+    {
+        var answers: [String] = []
+        let model = try model(handler: { action, payload in
+            if action == "resolveAcpUserInput" { answers.append(((payload["answers"] as? WireObject)?["secretRequest"] as? [String])?.joined() ?? "") }
+            if action == "getInitialState" { return ["chats": [["id": "a", "acpSession": ["pendingUserInput": ["requestId": "uam-control:secret"]]]], "folders": [], "bootId": "test", "settings": [:], "providers": []] }
+            return [:]
+        })
+        await model.refresh(force: true)
+        model.activeChatID = "a"
+        for allow in [false, true]
+        {
+            let ok = await model.answerSecretRequest(allow: allow, chatID: "a", contextID: model.draftContextID, requestID: "uam-control:secret")
+            XCTAssertTrue(ok)
+        }
+        let stale = await model.answerSecretRequest(allow: false, chatID: "a", contextID: model.draftContextID, requestID: "uam-control:other")
+        XCTAssertFalse(stale)
+        XCTAssertEqual(answers, ["Deny", "Allow"])
+    }
+
     func testOtherHeldChangesShowNoticeWithoutHolding() async throws
     {
         let model = try model(handler: { action, _ in

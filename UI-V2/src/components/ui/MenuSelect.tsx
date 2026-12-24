@@ -1,4 +1,4 @@
-import { KeyboardEvent, ReactNode, useEffect, useId, useRef, useState } from 'react'
+import { KeyboardEvent, ReactNode, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { Check, ChevronDown } from 'lucide-react'
 import { ViewportMenu } from './ViewportMenu'
 import { Badge } from './Badge'
@@ -58,6 +58,7 @@ export function MenuSelect({
   const triggerRef = useRef<HTMLButtonElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([])
+  const triggerWidth = useRef<number>()
   const listId = useId()
   const matchIndex = options.findIndex((option) => option.value === value)
   const selectedIndex = Math.max(0, matchIndex)
@@ -71,6 +72,16 @@ export function MenuSelect({
     reportedOpen.current = open
     onOpenChangeRef.current?.(open)
   }, [open])
+
+  // A list too tall for its cap ends after a whole option instead of cutting one in half.
+  useLayoutEffect(() => {
+    const list = listRef.current
+    if (!open || !list || list.scrollHeight <= list.clientHeight) return
+    const ends = optionRefs.current.slice(0, options.length).map((option) => option ? option.offsetTop + option.offsetHeight : 0)
+    const last = Math.max(0, ...ends.filter((end) => end <= list.clientHeight))
+    const maxHeight = last + list.offsetHeight - list.clientHeight
+    if (last > 0) setPlacement((current) => current.maxHeight === maxHeight ? current : { ...current, maxHeight })
+  }, [open, options, placement])
 
   useEffect(() => {
     if (!open) return
@@ -147,6 +158,9 @@ export function MenuSelect({
     }
   }
 
+  // Measuring forces a layout, so a closed picker measures nothing; a closing one keeps the width it had.
+  if (open) triggerWidth.current = triggerRef.current?.getBoundingClientRect().width
+
   return (
     <div ref={rootRef} className="relative">
       <button
@@ -189,7 +203,7 @@ export function MenuSelect({
           role="listbox"
           aria-label={label}
           onKeyDown={onListKeyDown}
-          style={{ minWidth: triggerRef.current?.getBoundingClientRect().width, width: matchTriggerWidth ? triggerRef.current?.getBoundingClientRect().width : undefined, maxHeight: placement.maxHeight }}
+          style={{ minWidth: triggerWidth.current, width: matchTriggerWidth ? triggerWidth.current : undefined, maxHeight: placement.maxHeight }}
         >
           {listHeader && <div role="note" className="sticky -top-1 z-[1] px-2 pb-1.5 pt-1 text-xs" style={{ color: 'var(--text-2)', background: 'var(--surface)', borderBottom: '1px solid var(--border)' }}>{listHeader}</div>}
           {options.map((option, index) => [

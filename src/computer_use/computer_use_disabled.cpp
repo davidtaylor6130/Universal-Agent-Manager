@@ -56,6 +56,9 @@ namespace uam::computer_use
 	void ConfigureVirtualCursorIdentity(const std::string&, const std::string&)
 	{
 	}
+	void HideVirtualCursor()
+	{
+	}
 	bool OpenPermissionSettings(const std::string&, std::string* error)
 	{
 		return Disabled(error);

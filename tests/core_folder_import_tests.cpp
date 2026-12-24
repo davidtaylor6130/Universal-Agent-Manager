@@ -16,6 +16,7 @@
 #include "app/transcript_retention_service.h"
 #include "app/startup_native_import_service.h"
 #include "app/runtime_orchestration_internal.h"
+#include "app/worktree_launch_preparation_service.h"
 #include "common/paths/workspace_root.h"
 #include "app/uam_control_service.h"
 #include "cef/state_serializer.h"
@@ -548,6 +549,141 @@ UAM_TEST(MarkdownStoreSkillImportExcludesReferenceMarkdown)
 	UAM_ASSERT_EQ(preview.front().title, std::string("Bug Find Swarm"));
 }
 
+UAM_TEST(MarkdownStoreImportNamesHeadinglessSkillsAndOffersAChoiceForRepeatedNames)
+{
+	TempDir temp("uam-markdown-import-names");
+	const fs::path root = temp.root / "store";
+	const fs::path skills = temp.root / "skills";
+	fs::create_directories(root);
+	const std::vector<std::pair<std::string, std::string>> files{
+	    {"from-folder", "Use this skill for the first job.\n"},
+	    {"from-name", "---\nname: Release helper\nmetadata:\n  title: Nested\n---\nUse this skill for the second job.\n"},
+	    {"heading-one", "# Overview\n\nFirst overview.\n"},
+	    {"heading-two", "# Overview\n\nSecond overview.\n"},
+	};
+	for (const auto& [folder, text] : files)
+	{
+		fs::create_directories(skills / folder);
+		UAM_ASSERT(uam::io::WriteTextFile(skills / folder / "SKILL.md", text));
+	}
+
+	std::string error;
+	const auto preview = MarkdownStoreService::PreviewImports(root, {{"codex", skills}}, &error);
+	UAM_ASSERT(error.empty());
+	UAM_ASSERT_EQ(preview.size(), static_cast<std::size_t>(4));
+	UAM_ASSERT_EQ(preview[0].title, std::string("from-folder"));
+	UAM_ASSERT_EQ(preview[1].title, std::string("Release helper"));
+	UAM_ASSERT(preview[0].collision_path.empty());
+	UAM_ASSERT(preview[1].collision_path.empty());
+	UAM_ASSERT(preview[2].collision_path.empty());
+	UAM_ASSERT_EQ(preview[3].collision_path, preview[2].source_path);
+
+	std::vector<MarkdownStoreService::ImportRequest> requests;
+	for (const auto& candidate : preview)
+		requests.push_back({candidate.source_provider, candidate.source_path, candidate.collision_path.empty() ? MarkdownStoreService::ImportConflictAction::Skip : MarkdownStoreService::ImportConflictAction::Separate});
+	const auto imported = MarkdownStoreService::ImportEntries(root, requests, &error);
+	UAM_ASSERT(std::ranges::all_of(imported, [](const auto& result) { return result.status == "imported"; }));
+	std::set<std::string> commands;
+	for (const auto& result : imported) UAM_ASSERT(commands.insert(result.entry.command_name).second);
+	UAM_ASSERT_EQ(MarkdownStoreService::ListEntries(root).size(), static_cast<std::size_t>(4));
+}
+
+UAM_TEST(MarkdownStoreKeepsOneDamagedFileFromAffectingTheLibrary)
+{
+	TempDir temp("uam-markdown-damaged");
+	const fs::path root = temp.root / "store";
+	fs::create_directories(root);
+	const fs::path damaged = root / "damaged.uam";
+	const std::string damaged_text = "---\ntitle: Caf\xE9 rules\ncommandName: cafe\n---\n\nServe caf\xE9 au lait.\n";
+	UAM_ASSERT(uam::io::WriteTextFile(damaged, damaged_text));
+	UAM_ASSERT(uam::io::WriteTextFile(root / "healthy.uam", "---\ntitle: Healthy\n---\n\nHealthy body.\n"));
+#if defined(__linux__)
+	UAM_ASSERT(uam::io::WriteTextFile(root / fs::path("bad-\xE9.uam"), "# Bad name\n\nBody.\n"));
+#endif
+
+	std::string error;
+	const auto entries = MarkdownStoreService::ListEntries(root, &error);
+	UAM_ASSERT(error.empty());
+	UAM_ASSERT_EQ(entries.size(), static_cast<std::size_t>(2));
+	for (const auto& entry : entries)
+	{
+		UAM_ASSERT(uam::strings::IsValidUtf8(entry.title));
+		UAM_ASSERT(uam::strings::IsValidUtf8(entry.body));
+		UAM_ASSERT(uam::strings::IsValidUtf8(entry.preview));
+	}
+	MarkdownStoreService::Entry loaded;
+	UAM_ASSERT(MarkdownStoreService::LoadEntry(root, damaged.string(), &loaded, &error));
+	UAM_ASSERT_EQ(loaded.title, std::string("Caf\xEF\xBF\xBD rules"));
+
+	// A favourite keeps the characters the file already has.
+	UAM_ASSERT(MarkdownStoreService::SetFavorite(root, damaged.string(), true, &loaded, &error));
+	UAM_ASSERT(loaded.favorite);
+	UAM_ASSERT(uam::strings::IsValidUtf8(loaded.body));
+	std::string stored;
+	UAM_ASSERT(uam::io::TryReadTextFile(damaged, stored));
+	UAM_ASSERT(stored.find("title: Caf\xE9 rules\n") != std::string::npos);
+	UAM_ASSERT(stored.find("Serve caf\xE9 au lait.\n") != std::string::npos);
+
+	// Saving the replacement marks would lose those characters for good.
+	const MarkdownStoreService::Draft marked{"Coffee rules", "", "", uam::strings::Trim(loaded.body), ""};
+	UAM_ASSERT(!MarkdownStoreService::UpdateEntry(root, damaged.string(), marked, nullptr, &error));
+	UAM_ASSERT(!error.empty());
+	std::string unchanged;
+	UAM_ASSERT(uam::io::TryReadTextFile(damaged, unchanged));
+	UAM_ASSERT_EQ(unchanged, stored);
+	const MarkdownStoreService::Draft corrected{"Coffee rules", "", "", "Serve caf\xC3\xA9 au lait.", ""};
+	UAM_ASSERT(MarkdownStoreService::UpdateEntry(root, damaged.string(), corrected, &loaded, &error));
+
+	const fs::path sources = temp.root / "sources";
+	fs::create_directories(sources);
+	UAM_ASSERT(uam::io::WriteTextFile(sources / "ansi.md", "# Ansi\n\nCaf\xE9.\n"));
+	UAM_ASSERT(uam::io::WriteTextFile(sources / "plain.md", "# Plain\n\nBody.\n"));
+	const auto results = MarkdownStoreService::ImportEntries(root, {{"manual", sources / "ansi.md"}, {"manual", sources / "plain.md"}}, &error);
+	UAM_ASSERT(error.empty());
+	UAM_ASSERT_EQ(results[0].status, std::string("error"));
+	UAM_ASSERT(results[0].message.find("UTF-8") != std::string::npos);
+	UAM_ASSERT_EQ(results[1].status, std::string("imported"));
+}
+
+UAM_TEST(MarkdownStoreFavoriteDoesNotAddBlankLines)
+{
+	TempDir temp("uam-markdown-favorite-lines");
+	const fs::path root = temp.root / "store";
+	fs::create_directories(root);
+	MarkdownStoreService::Entry entry;
+	std::string error;
+	UAM_ASSERT(MarkdownStoreService::CreateEntry(root, {"Steady", "", "", "First line.\n\n  Indented line.", ""}, &entry, &error));
+	const std::string body = entry.body;
+	for (int change = 0; change < 6; ++change)
+		UAM_ASSERT(MarkdownStoreService::SetFavorite(root, entry.file_path.string(), change % 2 == 0, &entry, &error));
+	UAM_ASSERT_EQ(entry.body, body);
+}
+
+UAM_TEST(MarkdownStoreBulkImportGivesEverySkillItsOwnCommandName)
+{
+	TempDir temp("uam-markdown-bulk-import");
+	const fs::path root = temp.root / "store";
+	const fs::path sources = temp.root / "sources";
+	fs::create_directories(root);
+	fs::create_directories(sources);
+	constexpr int kFiles = 40;
+	std::vector<MarkdownStoreService::ImportRequest> requests;
+	for (int index = 0; index < kFiles; ++index)
+	{
+		const fs::path path = sources / ("skill-" + std::to_string(index) + ".md");
+		UAM_ASSERT(uam::io::WriteTextFile(path, "# Same name\n\n" + std::string("Body") + "\n"));
+		requests.push_back({"manual", path, MarkdownStoreService::ImportConflictAction::Separate});
+	}
+	std::string error;
+	// The second import must also avoid the names the library already holds.
+	const auto first = MarkdownStoreService::ImportEntries(root, {requests.begin(), requests.begin() + kFiles / 4}, &error);
+	const auto rest = MarkdownStoreService::ImportEntries(root, {requests.begin() + kFiles / 4, requests.end()}, &error);
+	UAM_ASSERT_EQ(first.size() + rest.size(), static_cast<std::size_t>(kFiles));
+	std::set<std::string> commands;
+	for (const auto& entry : MarkdownStoreService::ListEntries(root, &error)) UAM_ASSERT(commands.insert(entry.command_name).second);
+	UAM_ASSERT_EQ(commands.size(), static_cast<std::size_t>(kFiles));
+}
+
 UAM_TEST(MarkdownStoreImportsEditsFavoritesAndResolvesConflictsWithoutChangingSources)
 {
 	TempDir temp("uam-markdown-library");
@@ -1048,6 +1184,60 @@ UAM_TEST(RemoteWorkspaceDirectoryChangeRepointsSubdirectoryChatsWithNativeReset)
 	const std::optional<ChatSession> saved = ChatRepository::LoadLocalChat(temp.root, nested.id);
 	UAM_ASSERT(saved.has_value() && saved->workspace_directory == "/srv/moved/api" && saved->native_session_reset_pending);
 	UAM_ASSERT_EQ(app.status_line, std::string("Folder settings saved. 1 chat in this workspace uses a directory outside the old folder and was left unchanged."));
+}
+
+UAM_TEST(RemoteWorkspaceDirectoryChangeIsRefusedWhileAChatHasAWorktreeOnTheHost)
+{
+	TempDir temp("uam-remote-workspace-move-worktree");
+	uam::AppState app;
+	app.data_root = temp.root;
+	app.folders = {{"homelab", "Homelab", "/srv/homelab", false, "ssh-homelab"}};
+	ExecutionHost host;
+	host.id = "ssh-homelab"; host.ssh_alias = "homelab"; host.platform = "linux";
+	app.settings.execution_hosts.push_back(host);
+	ChatSession plain = WorkspaceMoveChat("remote-plain", "homelab", "/srv/homelab");
+	plain.provider_id.clear();
+	plain.execution_host_id = "ssh-homelab";
+	plain.native_session_id = "previous-native";
+	ChatSession isolated = plain;
+	isolated.id = "remote-isolated";
+	isolated.title = "Login page";
+	isolated.workspace_isolation_kind = uam::paths::kGitWorktreeIsolationKind;
+	isolated.workspace_source_directory = "/srv/homelab";
+	isolated.workspace_worktree_directory = "/srv/uam-worktree-1";
+	isolated.workspace_branch_name = "uam/1";
+	isolated.workspace_base_ref = std::string(40, 'a');
+	// Creation was interrupted: the chat does not name its worktree yet, only the saved record does.
+	ChatSession interrupted = plain;
+	interrupted.id = "remote-interrupted";
+	interrupted.title = "Search box";
+	interrupted.workspace_isolation_kind = uam::paths::kPendingGitWorktreeIsolationKind;
+	fs::create_directories(temp.root / ".worktree-launch");
+	const fs::path record = temp.root / ".worktree-launch" / (uam::hashing::Hex64(uam::hashing::Fnv1a64(interrupted.id)) + "-1.json");
+	UAM_ASSERT(uam::io::WriteTextFile(record, "{}"));
+	app.chats = {plain, isolated, interrupted};
+	const std::vector<ChatSession> before = app.chats;
+
+	UAM_ASSERT(!RenameFolderById(app, "homelab", "Homelab", "/srv/moved"));
+	UAM_ASSERT_EQ(app.status_line, std::string("The workspace was kept because these chats have a worktree made from the current folder on the host: \"Login page\", \"Search box\". Add the new folder as another workspace for new chats, or delete these chats first."));
+	UAM_ASSERT_EQ(app.folders.front().directory, std::string("/srv/homelab"));
+	for (std::size_t index = 0; index < before.size(); ++index)
+	{
+		UAM_ASSERT_EQ(app.chats[index].workspace_directory, before[index].workspace_directory);
+		UAM_ASSERT_EQ(app.chats[index].workspace_source_directory, before[index].workspace_source_directory);
+		UAM_ASSERT_EQ(app.chats[index].native_session_id, before[index].native_session_id);
+		UAM_ASSERT(!ChatRepository::LoadLocalChat(temp.root, before[index].id).has_value());
+	}
+
+	// The name can still change, and so can the folder once nothing on the host depends on it.
+	UAM_ASSERT(RenameFolderById(app, "homelab", "Lab", "/srv/homelab"));
+	fs::rename(record, temp.root / ".worktree-launch" / (record.filename().string() + ".failed"));
+	app.chats.erase(app.chats.begin() + 1);
+	app.worktree_launch_preparations[interrupted.id] = std::make_shared<uam::WorktreeLaunchPreparationTask>();
+	UAM_ASSERT(!RenameFolderById(app, "homelab", "Lab", "/srv/moved")); // Being prepared, with no record written yet.
+	app.worktree_launch_preparations.clear();
+	UAM_ASSERT(RenameFolderById(app, "homelab", "Lab", "/srv/moved"));
+	UAM_ASSERT_EQ(app.chats.front().workspace_directory, std::string("/srv/moved"));
 }
 
 UAM_TEST(RenameRemoteFolderDirectoryKeepsHoldOfWorktreeChatWithPendingReset)
@@ -1683,7 +1873,7 @@ UAM_TEST(ClaudeNativeDiscoveryFollowsLatestBranchAndSkipsCorruptSessions)
 	};
 	UAM_ASSERT(uam::io::WriteTextFile(project / "session.jsonl", record("root", "", "user", "question") + record("discarded", "root", "assistant", "old branch") + record("chosen", "root", "assistant", "current branch")));
 	UAM_ASSERT(uam::io::WriteTextFile(project / "corrupt.jsonl", "{broken"));
-	const nlohmann::json boundary{{"uuid", "boundary"}, {"parentUuid", "chosen"}, {"type", "system"}, {"subtype", "compact_boundary"}};
+	const nlohmann::json boundary{{"uuid", "boundary"}, {"parentUuid", nullptr}, {"logicalParentUuid", "chosen"}, {"type", "system"}, {"subtype", "compact_boundary"}};
 	const nlohmann::json summary{{"uuid", "summary"}, {"parentUuid", "boundary"}, {"type", "user"}, {"isCompactSummary", true}, {"cwd", workspace.string()}, {"message", {{"role", "user"}, {"content", "compact summary"}}}};
 	UAM_ASSERT(uam::io::WriteTextFile(project / "session.jsonl", record("root", "", "user", "question") + record("chosen", "root", "assistant", "current branch") + boundary.dump() + "\n" + summary.dump() + "\n"));
 	ChatFolder folder{"folder", "Workspace", workspace.string(), false};
@@ -1944,7 +2134,7 @@ UAM_TEST(CodexHistoryDiscoveryDefersBodiesAndBoundsChangedSources)
 		return imported;
 	};
 	UAM_ASSERT_EQ(drain(discovery, true), 32);
-	for (ChatSession& chat : app.chats)
+	for (ChatSession& chat : app.chats.EditAll())
 	{
 		UAM_ASSERT(chat.messages.empty());
 		UAM_ASSERT(!chat.messages_loaded);
@@ -2652,14 +2842,14 @@ UAM_TEST(ImportedWorktreeFoldersPreserveProviderWorkingDirectories)
 		UAM_ASSERT(saved.has_value());
 		UAM_ASSERT_EQ(saved->workspace_directory, worktree.string());
 	}
-	for (ChatSession& chat : app.chats) chat.folder_id.clear();
+	for (ChatSession& chat : app.chats.EditAll()) chat.folder_id.clear();
 	ChatDomainService().NormalizeChatFolderAssignments(app);
 	for (const ChatSession& chat : app.chats)
 	{
 		UAM_ASSERT_EQ(chat.folder_id, folder.id);
 		UAM_ASSERT_EQ(chat.workspace_directory, worktree.string());
 	}
-	for (ChatSession& chat : app.chats) chat.folder_id.clear();
+	for (ChatSession& chat : app.chats.EditAll()) chat.folder_id.clear();
 	app.folders.clear();
 	const auto create_preview = uam::PreviewUnsortedWorkspaceFolders(app);
 	UAM_ASSERT_EQ(create_preview.groups.size(), static_cast<std::size_t>(1));

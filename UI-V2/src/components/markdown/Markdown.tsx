@@ -5,7 +5,7 @@ import { skillCommandName, skillTextSegments, type SkillTokenEntry } from '../..
 import { CopyTextButton } from '../chat/StatusHelpers'
 import { ContextChip } from '../chat/ContextChip'
 import { Tooltip } from '../ui'
-import { inlineChipFor, isPotentialTableRow, parseTableSeparator, replaceInlineLatexSymbols, safeHref, splitTableRow } from './markdownParsing'
+import { inlineChipFor, isPotentialTableRow, parseTableSeparator, replaceInlineLatexSymbols, safeHref, splitTableRow, textParts } from './markdownParsing'
 
 /** Skills a sent message carried; their `/command` tokens in its text render as command chips. Empty elsewhere. */
 export const MessageSkillTokensContext = createContext<readonly SkillTokenEntry[]>([])
@@ -150,7 +150,7 @@ function readListItems(lines: string[], start: number, marker: RegExp): { items:
   return { items, next: index }
 }
 
-// Settled text before a streaming code fence keeps its props, so memo skips re-parsing it.
+// Settled text before a streaming code fence, and settled parts of long text, keep their props, so memo skips re-parsing them.
 export const MarkdownTextBlock = memo(function MarkdownTextBlock({ text, blockKey, chips }: { text: string; blockKey: string; chips: boolean }) {
   const inspect = useContext(FileInspectionContext)
   const knownBranches = useContext(KnownBranchesContext)
@@ -240,11 +240,13 @@ export const MarkdownTextBlock = memo(function MarkdownTextBlock({ text, blockKe
     if (BULLET_ITEM.test(trimmed) || ORDERED_ITEM.test(trimmed)) {
       flushParagraph()
       const ordered = !BULLET_ITEM.test(trimmed)
+      // Sub-bullets and code blocks split a list, so each part keeps the number its first step was written with.
+      const start = ordered ? parseInt(trimmed, 10) : undefined
       const list = readListItems(lines, index, ordered ? ORDERED_ITEM : BULLET_ITEM)
       const key = `${blockKey}-${ordered ? 'ol' : 'ul'}-${index}`
       index = list.next
       const items = list.items.map((item, itemIndex) => <li key={`${key}-${itemIndex}`}>{renderInlineMarkdown(item, `${key}-${itemIndex}`, inspect, chipBranches, skills)}</li>)
-      nodes.push(ordered ? <ol key={key}>{items}</ol> : <ul key={key}>{items}</ul>)
+      nodes.push(ordered ? <ol key={key} start={start}>{items}</ol> : <ul key={key}>{items}</ul>)
       continue
     }
 
@@ -279,18 +281,16 @@ export const MarkdownContent = memo(function MarkdownContent({ content: source, 
   const fencePattern = /```(?:([A-Za-z0-9_-]+)\r?\n|\r?\n)?([\s\S]*?)```/g
   let lastIndex = 0
   let match: RegExpExecArray | null
+  const pushText = (start: number, end: number) => {
+    let at = start
+    for (const text of textParts(content.slice(start, end))) {
+      parts.push(<MarkdownTextBlock key={`text-${at}`} blockKey={`text-${at}`} text={text} chips={chips} />)
+      at += text.length
+    }
+  }
 
   while ((match = fencePattern.exec(content)) !== null) {
-    if (match.index > lastIndex) {
-      parts.push(
-        <MarkdownTextBlock
-          key={`text-${lastIndex}`}
-          blockKey={`text-${lastIndex}`}
-          text={content.slice(lastIndex, match.index)}
-          chips={chips}
-        />
-      )
-    }
+    if (match.index > lastIndex) pushText(lastIndex, match.index)
 
     const language = match[1]?.trim()
     const code = match[2].replace(/\r?\n$/, '')
@@ -306,16 +306,7 @@ export const MarkdownContent = memo(function MarkdownContent({ content: source, 
     lastIndex = match.index + match[0].length
   }
 
-  if (lastIndex < content.length) {
-    parts.push(
-      <MarkdownTextBlock
-        key={`text-${lastIndex}`}
-        blockKey={`text-${lastIndex}`}
-        text={content.slice(lastIndex)}
-        chips={chips}
-      />
-    )
-  }
+  if (lastIndex < content.length) pushText(lastIndex, content.length)
 
   return <div className="prose-msg">{parts}</div>
 })

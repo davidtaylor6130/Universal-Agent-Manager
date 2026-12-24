@@ -81,6 +81,33 @@ describe('AppShell', () => {
     })
   })
 
+  it('says once which unused worktrees hold work and why, and opens the page that asks', async () => {
+    const question = { id: 'one', state: 's1', folder: '/data/worktrees/one', source: '/repo', branch: 'uam/one', chatId: '', changed: ['a.txt'], changedCount: 1, ignored: [], ignoredCount: 0, commits: 2, snapshot: false, shared: false, submodules: false, savedCopy: false, told: false }
+    const answers: unknown[] = []
+    useAppStore.setState({ updateChecksEnabled: false, worktreeCleanup: { questions: [question, { ...question, id: 'told', told: true }], saved: [] } })
+    window.cefQuery = ({ request, onSuccess }) => { const { action, payload } = JSON.parse(request); if (action === 'answerWorktreeCleanup') answers.push(payload); onSuccess('{}') }
+    const host = document.createElement('div'); document.body.append(host)
+    const root = createRoot(host)
+    try {
+      await act(async () => root.render(<AppShell />))
+      const alerts = () => Array.from(host.querySelectorAll('[data-testid="transient-alert"]')).filter((alert) => alert.textContent?.includes('An unused worktree still holds work'))
+      expect(alerts()).toHaveLength(1)
+      expect(host.querySelector('[role="alertdialog"]')).toBeNull()
+      expect(answers).toEqual([{ id: 'one', state: 's1', answer: 'told' }])
+      act(() => useAppStore.setState({ worktreeCleanup: { questions: [{ ...question }], saved: [] } }))
+      expect(alerts()).toHaveLength(1)
+      expect(answers).toHaveLength(1)
+      await act(async () => (host.querySelector('[data-notification-bell]') as HTMLButtonElement).click())
+      const row = Array.from(host.querySelectorAll<HTMLElement>('.uam-np-row')).find((entry) => entry.textContent?.includes('An unused worktree still holds work'))!
+      expect(row.textContent).toContain('one: 1 changed file, 2 commits on no other branch')
+      await act(async () => row.querySelector<HTMLButtonElement>('button[aria-label="Review"]')!.click())
+      expect(useAppStore.getState().isSettingsOpen).toBe(true)
+    } finally {
+      act(() => root.unmount()); host.remove(); delete window.cefQuery
+      useAppStore.setState({ isSettingsOpen: false, requestedSettingsSection: null, worktreeCleanup: { questions: [], saved: [] } })
+    }
+  })
+
   it('names what a deletion could not remove, retries it once and withdraws the notice when it finishes', async () => {
     const message = 'Some deleted items could not be removed yet'
     const pending = { detail: 'Chat “Alpha”: /home/me/.gemini/tmp/a belongs to another user.', attempt: 1, retrying: false }
@@ -140,6 +167,94 @@ describe('AppShell', () => {
       act(() => root.unmount())
       host.remove()
       delete window.cefQuery
+    }
+  })
+
+  it('asks about existing history only after the first-run guide is closed', async () => {
+    const importsBefore = useAppStore.getState().startupNativeImports
+    const actions: string[] = []
+    window.cefQuery = ({ request, onSuccess }) => {
+      const { action } = JSON.parse(request)
+      actions.push(action)
+      onSuccess(action === 'getLegacyChatImports' ? '{"sources":[{"path":"/old","chatCount":2}]}' : '{}')
+    }
+    useAppStore.setState({ updateChecksEnabled: false, gettingStartedPending: true, gettingStartedView: 'auto', startupNativeImports: { ...importsBefore, generation: 'scan-1', phase: 'ready', totalCount: 1 } })
+    const host = document.createElement('div')
+    document.body.append(host)
+    const root = createRoot(host)
+    try {
+      await act(async () => root.render(<AppShell />))
+      expect(document.body.querySelectorAll('[aria-modal="true"]')).toHaveLength(1)
+      expect(actions).not.toContain('getLegacyChatImports')
+      expect(actions).not.toContain('getStartupNativeImports')
+      await act(async () => Array.from(document.body.querySelectorAll('button')).find((button) => button.textContent === 'Skip setup')!.click())
+      expect(actions).toContain('dismissGettingStarted')
+      expect(actions).toContain('getStartupNativeImports')
+      expect(document.body.textContent).toContain('Chat history from a previous version')
+    } finally {
+      act(() => root.unmount())
+      host.remove()
+      delete window.cefQuery
+      useAppStore.setState({ gettingStartedPending: false, gettingStartedView: 'auto', startupNativeImports: importsBefore })
+    }
+  })
+
+  it('asks about existing history only after the Settings page opened from the first-run guide is closed', async () => {
+    const importsBefore = useAppStore.getState().startupNativeImports
+    const actions: string[] = []
+    window.cefQuery = ({ request, onSuccess }) => {
+      const { action } = JSON.parse(request)
+      actions.push(action)
+      onSuccess(action === 'getLegacyChatImports' ? '{"sources":[{"path":"/old","chatCount":2}]}' : '{}')
+    }
+    useAppStore.setState({ updateChecksEnabled: false, gettingStartedPending: true, gettingStartedView: 'auto', startupNativeImports: { ...importsBefore, generation: 'scan-1', phase: 'ready', totalCount: 1 } })
+    const host = document.createElement('div')
+    document.body.append(host)
+    const root = createRoot(host)
+    try {
+      await act(async () => root.render(<AppShell />))
+      expect(document.body.querySelectorAll('[aria-modal="true"]')).toHaveLength(1)
+      expect(actions).not.toContain('getLegacyChatImports')
+      expect(actions).not.toContain('getStartupNativeImports')
+      for (let step = 0; step < 4; step++) await act(async () => Array.from(document.body.querySelectorAll('button')).find((button) => button.textContent === 'Next')!.click())
+      await act(async () => document.body.querySelector<HTMLButtonElement>('[aria-label="Open Agents"]')!.click())
+      expect(actions).toContain('dismissGettingStarted')
+      expect(useAppStore.getState().isSettingsOpen).toBe(true)
+      expect(actions).not.toContain('getStartupNativeImports')
+      expect(document.body.textContent).not.toContain('Chat history from a previous version')
+      await act(async () => useAppStore.getState().openStartupNativeImportReview())
+      expect(actions).toContain('getStartupNativeImports')
+      expect(document.body.textContent).not.toContain('Chat history from a previous version')
+      await act(async () => useAppStore.getState().setSettingsOpen(false))
+      expect(document.body.textContent).toContain('Chat history from a previous version')
+    } finally {
+      act(() => root.unmount())
+      host.remove()
+      delete window.cefQuery
+      useAppStore.setState({ gettingStartedPending: false, gettingStartedView: 'auto', isSettingsOpen: false, requestedSettingsSection: null, startupNativeImportReviewSequence: 0, startupNativeImports: importsBefore })
+    }
+  })
+
+  it('asks about existing history only after the New chat window opened from the first-run guide is closed', async () => {
+    const importsBefore = useAppStore.getState().startupNativeImports
+    window.cefQuery = ({ request, onSuccess }) => onSuccess(JSON.parse(request).action === 'getLegacyChatImports' ? '{"sources":[{"path":"/old","chatCount":2}]}' : '{}')
+    useAppStore.setState({ updateChecksEnabled: false, gettingStartedPending: true, gettingStartedView: 'auto' })
+    const host = document.createElement('div')
+    document.body.append(host)
+    const root = createRoot(host)
+    try {
+      await act(async () => root.render(<AppShell />))
+      for (let step = 0; step < 4; step++) await act(async () => Array.from(document.body.querySelectorAll('button')).find((button) => button.textContent === 'Next')!.click())
+      await act(async () => Array.from(document.body.querySelectorAll<HTMLButtonElement>('.uam-dialog__footer button')).find((button) => button.textContent === 'New chat')!.click())
+      expect(useAppStore.getState().isNewChatModalOpen).toBe(true)
+      expect(document.body.textContent).not.toContain('Chat history from a previous version')
+      await act(async () => useAppStore.getState().setNewChatModalOpen(false))
+      expect(document.body.textContent).toContain('Chat history from a previous version')
+    } finally {
+      act(() => root.unmount())
+      host.remove()
+      delete window.cefQuery
+      useAppStore.setState({ gettingStartedPending: false, gettingStartedView: 'auto', isNewChatModalOpen: false, startupNativeImports: importsBefore })
     }
   })
 

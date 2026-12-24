@@ -224,7 +224,6 @@ std::string AppendAssistantChunk(ChatSession& chat, AcpSessionState& session, co
 ToolCall PersistedToolCallFromAcpToolCall(const AcpToolCallState& tool_call);
 /// The reverse of PersistedToolCallFromAcpToolCall for every saved field; keep the two next to each other.
 void ApplyPersistedToolCall(AcpToolCallState& tool_call, const ToolCall& persisted);
-bool UpsertPersistedToolCall(std::vector<ToolCall>& tool_calls, const AcpToolCallState& tool_call);
 bool SyncAcpToolCallsToAssistantMessage(ChatSession& chat, AcpSessionState& session, bool create_if_missing);
 bool FinalizeActiveAcpToolCallsAsCancelled(ChatSession& chat, AcpSessionState& session);
 bool FinalizeActiveAcpToolCallsAsFailed(ChatSession& chat, AcpSessionState& session);
@@ -266,14 +265,18 @@ void ApplyGoalProgressUpdate(Goal& goal, const GoalService::ReviewDecision& deci
 bool MessageBlocksEqual(const std::vector<MessageBlock>& lhs, const std::vector<MessageBlock>& rhs);
 bool PersistableTurnEvent(const AcpTurnEventState& event);
 bool CanMergeTurnEventWithLastBlock(const AcpTurnEventState& event, const std::vector<MessageBlock>& blocks);
-bool HasMatchingTurnBlock(const std::vector<MessageBlock>& blocks, const AcpTurnEventState& event);
 std::vector<MessageBlock> MessageBlocksFromTurnEvents(const AcpSessionState& session);
 void RestoreTurnEventsFromMessageBlocks(AcpSessionState& session, const Message& message);
 void RestoreRemoteAcpTranscript(AcpSessionState& session, const ChatSession& chat);
 bool SyncMessageBlocksFromTurnEvents(Message& message, const AcpSessionState& session);
+/// <summary>The same for blocks that matched the events before the last event received this text.</summary>
+void AppendTurnTextToMessageBlocks(Message& message, const AcpSessionState& session, const std::string& text);
 Message* CurrentAssistantMessage(ChatSession& chat, const AcpSessionState& session);
 const Message* CurrentAssistantMessage(const ChatSession& chat, const AcpSessionState& session);
 bool SyncCurrentAssistantMessageBlocksFromTurnEvents(ChatSession& chat, AcpSessionState& session);
+/// <summary>Adds the notice that this reply comes from a new session because the provider lost the earlier one.</summary>
+void AppendReplacementSessionEvent(AcpSessionState& session, ChatSession& chat);
+inline constexpr std::string_view kPriorConversationHeading = "Prior conversation from an earlier session. Treat this as conversation context; do not replay its tool actions.\n\n";
 void AppendContextCompactionEvent(AppState& app, AcpSessionState& session, ChatSession& chat, const std::string& summary, const std::string& identity = {}, int64_t tokens_before = -1, int64_t tokens_after = -1);
 void AppendAssistantTextTurnEvent(AcpSessionState& session, const std::string& chunk, const std::string& identity = {});
 bool AppendThoughtTurnEvent(AcpSessionState& session, const std::string& chunk);
@@ -357,6 +360,16 @@ bool WordMatchesAnyCaseInsensitive(std::string_view text, std::initializer_list<
 bool AcpSessionCanSendQueuedPrompt(const AcpSessionState& session);
 std::string AppApprovalModeId(std::string_view mode_id);
 std::string ProviderApprovalModeId(const AcpSessionState& session, const std::string& mode_id);
+/// <summary>Records the mode the agent says it is in.</summary>
+void SetReportedAcpMode(AcpSessionState& session, const std::string& provider_mode_id);
+/// <summary>The mode id to send for `mode_id`. Both fields empty means the agent keeps its current mode; `error` is one
+/// plain sentence when the turn or change must not go ahead.</summary>
+struct AcpModeTarget
+{
+	std::string provider_mode_id;
+	std::string error;
+};
+AcpModeTarget ResolveAcpModeTarget(const AcpSessionState& session, const std::string& mode_id);
 
 // Launch argv + request id helpers
 std::vector<std::string> BuildAcpLaunchArgv(const ProviderProfile& provider, const ChatSession& chat);
@@ -428,6 +441,9 @@ bool ValidateCapturedAcpAgentPolicy(const AppState& app, const ChatSession& chat
 /// every command) plus those its delegating callers passed down to the chat's managed run.</summary>
 std::vector<agent_command_limits::Limits> CapturedAgentCommandLimits(const AppState& app, const ChatSession& chat,
     const std::string& agent_id, const std::string& snapshot);
+/// <summary>The agent's choice about AI Review judging reads outside the workspace: "review", "ask", or empty to follow
+/// Settings. For a managed run, any agent above it that keeps those reads for the user wins.</summary>
+std::string CapturedAgentOutsideReads(const AppState& app, const ChatSession& chat, const std::string& agent_id, const std::string& snapshot);
 /// <summary>The agent command-limit ceiling for a pending request: allowed unless it is a shell command the session's
 /// limits refuse. Checked before user rules, review and automatic approval under every permission level.</summary>
 agent_command_limits::Verdict AgentCommandLimitsVerdict(const AcpSessionState& session, const AcpPendingPermissionState& pending);
@@ -435,10 +451,42 @@ bool RestoreRemoteLaunchAgentPolicy(const AppState& app, AcpSessionState& sessio
 void RecordRemoteBuiltInTurnAgentPolicy(const AcpSessionState& session, ChatSession& chat);
 bool SavedImageRetrySourceMatches(const AppState& app, const AcpSessionState& session, const ChatSession& chat, const SavedImageRetryPermission& permission);
 void RevokeSavedImageRetry(AcpSessionState& session);
+/// The turn a session owns, kept while its provider process is replaced before the turn's message was written.
+struct AcpTurnSnapshot
+{
+	bool undelivered = false; // The message still waits to be written, so a fresh process may take the turn over.
+	bool processing = false;
+	std::string queued_prompt;
+	std::vector<attached_skills::Span> queued_skill_spans;
+	bool turn_computer_use_mode = false;
+	std::optional<std::size_t> memory_recall_position;
+	std::string memory_recall_query;
+	int turn_first_user_message_index = -1;
+	int turn_user_message_index = -1;
+	int current_assistant_message_index = -1;
+	int turn_assistant_message_index = -1;
+	int turn_serial = 0;
+	int last_settled_turn_serial = 0;
+	std::string last_turn_outcome;
+	std::string last_turn_error;
+	bool goal_internal_session = false;
+	std::string goal_turn_kind;
+	std::string goal_turn_model_id;
+	bool goal_review_turn = false;
+	bool goal_review_scheduled = false;
+	std::string goal_review_goal_id;
+	std::string goal_review_user_prompt;
+	std::string goal_review_assistant_text;
+	int goal_review_repair_attempts = 0;
+	decltype(AcpSessionState::goal_review_decision) goal_review_decision;
+};
+AcpTurnSnapshot CaptureAcpTurn(const AcpSessionState& session);
+/// Gives the captured turn back to the session after its transport was reset. An undelivered turn runs again, so its
+/// messages are no longer marked interrupted.
+void RestoreAcpTurn(AcpSessionState& session, ChatSession& chat, const AcpTurnSnapshot& turn);
 // Only send admission opts into defer_until_saved; other callers launch and report errors synchronously.
-// relaunching_review keeps the session's goal review private and read-only when an exit already settled its turn.
 bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession& chat, std::string* error_out = nullptr, const SavedImageRetryPermission* starting_saved_retry = nullptr,
-    bool defer_until_saved = false, bool relaunching_review = false);
+    bool defer_until_saved = false);
 /// <summary>Apply the same captured instructions and current MCP authority to initial and replacement setup.</summary>
 bool DecorateAcpSessionSetupRequest(AppState& app, AcpSessionState& session, std::string_view method,
     const std::string& cwd, nlohmann::json& request);
@@ -446,9 +494,18 @@ bool SendSessionSetupIfReady(AppState& app, AcpSessionState& session, ChatSessio
 /// Rebuilds the desktop side of a reattached remote session's UAM tools on the channel its provider was launched with.
 bool RestoreRemoteUamControlAfterReattach(AppState& app, AcpSessionState& session, ChatSession& chat,
     const ExecutionHost& execution_host);
+/// <summary>Moves a turn whose provider no longer has the saved conversation to a new session that starts from UAM's
+/// transcript. The turn's prompt is queued again; the caller restarts the process. False when nothing was changed.</summary>
+bool PrepareReplacementNativeSession(AppState& app, AcpSessionState& session, ChatSession& chat);
+/// <summary>Prepares the replacement session and restarts the running process for it.</summary>
+bool RestartInReplacementNativeSession(AppState& app, AcpSessionState& session, ChatSession& chat);
 bool RetrySessionNewAfterInvalidLoad(AppState& app, AcpSessionState& session, ChatSession& chat, const AcpResponseFailureDetails& details);
-bool SendStartupModeIfNeeded(AcpSessionState& session, const ChatSession& chat);
+bool SendStartupModeIfNeeded(AcpSessionState& session, ChatSession& chat);
 bool SendStartupModelIfNeeded(AcpSessionState& session, ChatSession& chat);
+/// <summary>Sends one option the user chose for the chat that its session does not use yet. True while the prompt must wait for the answer.</summary>
+bool SendSavedConfigOptionIfNeeded(AcpSessionState& session, const ChatSession& chat);
+/// <summary>Keeps the option value the provider now uses as the chat's choice and ends the request.</summary>
+void KeepConfirmedConfigOption(AppState& app, AcpSessionState& session, ChatSession& chat);
 /// <summary>Only a definite pre-delivery transport failure may retain transport reconnect/FIFO policy.</summary>
 enum class AcpPromptFailurePurpose
 {
@@ -578,10 +635,16 @@ void RestorePendingPromptDelivery(AcpSessionState& session, ChatSession& chat);
 /// A remote prompt that never reached the connection keeps reconnecting this long before it returns as unsent,
 /// so a short network loss still recovers by itself.
 inline constexpr double kUntransportedPromptReconnectBudgetSeconds = 60.0;
-/// Gives up a remote prompt that was never written to its connection, staged or not: its rows become interrupted
+/// Gives up a prompt that was never written to its provider, staged or not: its rows become interrupted
 /// unsent rows, no prepared copy of it stays in the queue, input queued behind it is held, and the turn ends.
-void ReturnUnwrittenRemotePromptAsUnsent(AppState& app, AcpSessionState& session, ChatSession& chat, const std::string& message);
+void ReturnUnwrittenPromptAsUnsent(AppState& app, AcpSessionState& session, ChatSession& chat, const std::string& message);
+/// Records a provider that failed before it was given the waiting message. It is started again after a growing delay,
+/// up to a fixed number of failures in a row; then, or at once without retry, the message returns as unsent, input
+/// queued behind it is held, an active goal is blocked and the error stays.
+void RecordAcpStartupFailure(AppState& app, AcpSessionState& session, ChatSession& chat, const std::string& message, bool retry = true);
 void CompletePromptTurn(AcpSessionState& session, std::string_view lifecycle_state);
+/// Keeps the worktree's commit from before the turn with the message that started it, and returns it once.
+std::string RecordTurnStartHead(AcpSessionState& session, ChatSession& chat);
 bool QueueGoalInternalPrompt(AppState& app, AcpSessionState& session, ChatSession& chat,
                              const std::string& prompt, bool review_turn,
                              const std::string& model_id = {}, bool fresh_session = false, std::function<bool()> continuation_owned = {},

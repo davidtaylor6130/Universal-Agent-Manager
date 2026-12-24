@@ -225,6 +225,8 @@
 
 .uam-rv-check-btn:disabled,
 .uam-rv-check-btn[aria-disabled="true"] { cursor: default; opacity: 0.5; }
+/* The icon already says it cannot be ticked, so it keeps its contrast. */
+.uam-rv-file .uam-rv-check-btn[aria-disabled="true"] { color: var(--text-3); cursor: not-allowed; opacity: 1; }
 .uam-rv-check-btn:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-inset); }
 
 /* Changed files list: fixed 28px rows. Columns: checkbox | status | name + muted dir | stats | chevron. */
@@ -241,6 +243,20 @@
 
 .uam-rv-file:hover { background: var(--surface-up); }
 .uam-rv-file[data-selected="true"] { background: var(--accent-dim); }
+
+/* A row that cannot be committed dims its name, letters and counts, and gives the reason on a line of its own. */
+.uam-rv-file[data-blocked] { flex-wrap: wrap; height: auto; }
+.uam-rv-file[data-blocked] .uam-rv-file__open { height: 27px; }
+.uam-rv-file[data-blocked] .uam-rv-file__name { color: var(--text-3); }
+.uam-rv-file[data-blocked] :is(.uam-rv-file__status, .uam-rv-file__stat) { opacity: 0.5; }
+.uam-rv-file__reason {
+  flex-basis: 100%;
+  padding: 0 var(--sp-1) 5px 60px;
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  overflow-wrap: anywhere;
+}
+[data-has-conflicts] .uam-rv-file__reason { padding-left: 100px; }
 
 .uam-rv-file__open {
   display: grid;
@@ -310,6 +326,28 @@
   font-family: var(--font-mono);
   font-size: var(--fs-xs);
 }
+
+/* A recorded move needs a second line: both folders share the row's width, and each gives way in its middle. */
+.uam-rv-file[data-moved] { height: 44px; }
+.uam-rv-file[data-moved] .uam-rv-file__open { align-content: center; row-gap: 2px; }
+
+.uam-rv-file__move {
+  display: grid;
+  grid-column: 2 / -1;
+  grid-row: 2;
+  grid-template-columns: minmax(0, max-content) auto minmax(0, max-content);
+  justify-content: start;
+  column-gap: 6px;
+  color: var(--text-3);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  white-space: nowrap;
+}
+
+.uam-rv-file__folder { display: flex; min-width: 0; }
+.uam-rv-file__folder > span { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.uam-rv-file__folder > [data-part] { flex-shrink: 1000; min-width: 2ch; }
+.uam-rv-file__folder > [data-part="start"] { flex-shrink: 1000000; }
 
 /* Stats cell is a fixed width so bars and +/- columns line up down the list. */
 .uam-rv-file__stat {
@@ -427,6 +465,15 @@
 
 .uam-rv-row .uam-rv-check { margin-top: 0; }
 .uam-rv-check:disabled { cursor: not-allowed; }
+/* The system's own disabled box all but disappears on dark surfaces. */
+.uam-rv-check:disabled:not(:checked) {
+  appearance: none;
+  width: 13px;
+  height: 13px;
+  background: var(--surface-up);
+  border: 1px solid var(--text-3);
+  border-radius: calc(var(--r-sm) - 2px);
+}
 
 .uam-rv-selectbar {
   display: flex;

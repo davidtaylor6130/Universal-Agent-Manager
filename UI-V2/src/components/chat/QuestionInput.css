@@ -100,7 +100,7 @@
 .qr-svn-commit__number { flex-shrink: 0; color: var(--text-3); font-variant-numeric: tabular-nums; }
 .qr-svn-commit__subject { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .qr-svn-commit__count { flex-shrink: 0; margin-left: auto; color: var(--text-3); font-size: var(--fs-xs); white-space: nowrap; }
-.qr-svn-commit__files { margin: 0 0 var(--sp-1); padding: 0 8px 0 44px; color: var(--text-2); font-family: var(--font-mono); font-size: var(--fs-xs); line-height: 1.5; list-style: none; overflow-wrap: anywhere; }
+.qr-svn-commit__files { margin: 0 0 var(--sp-1); padding: 0 8px 0 44px; color: var(--text-2); font-family: var(--font-mono); font-size: var(--fs-xs); line-height: 1.5; list-style: none; overflow-wrap: anywhere; white-space: pre-wrap; }
 .qr-svn-progress { margin: 0 0 var(--sp-1); color: var(--text-3); font-size: var(--fs-xs); }
 .qr-svn-progress:empty { margin: 0; }
 @media (prefers-reduced-motion: reduce) { .qr-svn-commit__chevron { transition: none; } }

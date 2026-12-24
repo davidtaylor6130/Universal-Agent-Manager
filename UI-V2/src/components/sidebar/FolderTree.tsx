@@ -1,6 +1,7 @@
 import { OrphanSubagentItem, SubagentSearchMatches, SubagentSessionItem } from './SubagentSessionItem'
 import { hasNativeSubagentLineage, subscribeSubagentNavigation, subagentNavigationRevision } from '../../utils/subagentNavigation'
 import { useSnoozeClock } from './useSnoozeClock'
+import { listedSessions } from '../../utils/listedSessions'
 import { CustomIcon, useCustomIconPicker } from '../shared/CustomIcon'
 import { reportAppFailure } from '../../utils/appFailure'
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, useMemo, useSyncExternalStore } from 'react'
@@ -16,8 +17,9 @@ import { SessionItem } from './SessionItem'
 import { chatRowStatusText } from './chatRowStatus'
 import { sidebarIconPaint } from './sidebarIconPaint'
 import { DeleteConfirmDialog, chatDeleteFailure, countLabel, relatedBranchContents } from './DeleteConfirmDialog'
+import { DeletionProgressBar } from './DeletionProgress'
 import './sidebar.css'
-import { Button, ConfirmDialog, Dialog, IconButton, MenuItem, MenuSelect, Notice, ProgressFill, RowButton, Tooltip, ViewportMenu } from '../ui'
+import { Button, ConfirmDialog, Dialog, IconButton, MenuItem, MenuSelect, Notice, RowButton, Tooltip, ViewportMenu } from '../ui'
 import {
   type ChatSearchFilters,
   type ChatSearchFilterContext,
@@ -37,6 +39,7 @@ import { runForEach, type BulkTarget } from '../../utils/runForEach'
 import type { ResourceCollection } from '../../types/resourceCollection'
 import { canNestCollection, collectionPath, collectionSubtreeIds } from '../../utils/collectionTree'
 import { fromViewportMenu } from '../../utils/modalFocus'
+import { changedKeys } from '../../utils/draftRecord'
 import { isAbsoluteRemoteWorkspace, isRemoteDirectoryBrowseAvailable, isSshHost } from '../../utils/remoteWorkspace'
 import { RemoteDirectoryBrowser } from './RemoteDirectoryBrowser'
 import { usePresence } from '../ui/Overlay'
@@ -160,37 +163,66 @@ function SidebarSectionHeader({ label, listId, expanded, onToggle, trailing, act
   return action ? <div className="group/section relative flex items-center">{toggle}<div className="absolute right-2 hidden group-hover/section:flex group-focus-within/section:flex">{action}</div></div> : toggle
 }
 
-const countAutomationStarts = (state: AppState) => state.sessions.filter((chat) => automationStartPending(chat, state.acpBindingBySessionId[chat.id]?.pendingDirectPrompts)).length
+const automationChats = new WeakMap<Session[], Session[]>()
+/** Chats an automation started, separated by newlines, while their first message is still being sent. */
+function startingAutomations(state: AppState, sessions: Session[]): string {
+  let chats = automationChats.get(sessions)
+  if (!chats) automationChats.set(sessions, chats = sessions.filter((chat) => chat.automationTokenName))
+  return chats.filter((chat) => automationStartPending(chat, state.acpBindingBySessionId[chat.id]?.pendingDirectPrompts)).map((chat) => chat.id).join('\n')
+}
+
+let runtimeStatuses: { cli: AppState['cliBindingBySessionId']; acp: AppState['acpBindingBySessionId']; byId: Map<string, CompactRuntimeStatus> } = { cli: {}, acp: {}, byId: new Map() }
+let displayedStatuses: { byId: Map<string, CompactRuntimeStatus> | null; starting: string; result: Map<string, CompactRuntimeStatus> } = { byId: null, starting: '', result: new Map() }
+/** The status of every chat that has one; the same map until a status changes, whatever else its bindings stream. */
+function runtimeStatusById(state: AppState, sessions: Session[]): Map<string, CompactRuntimeStatus> {
+  const [cli, acp] = [state.cliBindingBySessionId, state.acpBindingBySessionId]
+  if (runtimeStatuses.cli !== cli || runtimeStatuses.acp !== acp) {
+    const changedCli = changedKeys(runtimeStatuses.cli, cli)
+    const changedAcp = changedKeys(runtimeStatuses.acp, acp)
+    const previous = runtimeStatuses.byId
+    const known = changedCli && changedAcp
+    const byId = new Map(known ? previous : [])
+    for (const id of known ? [...changedCli, ...changedAcp] : [...Object.keys(acp), ...Object.keys(cli)]) {
+      const status = combinedRuntimeStatus(cli[id], acp[id])
+      if (status) byId.set(id, status)
+      else byId.delete(id)
+    }
+    const same = byId.size === previous.size && [...byId].every(([id, status]) => previous.get(id) === status)
+    runtimeStatuses = { cli, acp, byId: same ? previous : byId }
+  }
+  const starting = startingAutomations(state, sessions)
+  if (displayedStatuses.byId !== runtimeStatuses.byId || displayedStatuses.starting !== starting) {
+    let result = runtimeStatuses.byId
+    if (starting) {
+      result = new Map(result)
+      for (const id of starting.split('\n')) if ((result.get(id) ?? 'done') === 'done') result.set(id, 'processing')
+    }
+    displayedStatuses = { byId: runtimeStatuses.byId, starting, result }
+  }
+  return displayedStatuses.result
+}
 
 export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessionOpen }: FolderTreeProps) {
   const navigationRevision = useSyncExternalStore(subscribeSubagentNavigation, subagentNavigationRevision)
   const folders = useAppStore(useShallow((s) => s.folders))
-  const sessions = useAppStore(useShallow((s) => s.sessions))
+  const sessions = useAppStore((s) => listedSessions(s.sessions))
   const executionHosts = useAppStore(useShallow((s) => s.executionHosts))
   const resourceCollections = useAppStore(useShallow((s) => s.resourceCollections))
   // Attempts live outside the app store, so their changes need their own re-render; the selector then reads them.
-  useSyncExternalStore(subscribeOutgoingAttempts, () => countAutomationStarts(useAppStore.getState()))
-  const runtimeStatuses = useAppStore(useShallow((s) => sessions.map((chat) => {
-    const status = combinedRuntimeStatus(s.cliBindingBySessionId[chat.id], s.acpBindingBySessionId[chat.id])
-    return (!status || status === 'done') && automationStartPending(chat, s.acpBindingBySessionId[chat.id]?.pendingDirectPrompts) ? 'processing' : status
-  })))
-  const runtimeStatusBySessionId = useMemo(
-    () => new Map(sessions.map((session, index) => [session.id, runtimeStatuses[index]])),
-    [runtimeStatuses, sessions],
-  )
+  useSyncExternalStore(subscribeOutgoingAttempts, () => startingAutomations(useAppStore.getState(), sessions))
+  const runtimeStatusBySessionId = useAppStore((s) => runtimeStatusById(s, sessions))
   const snoozeNowMs = useSnoozeClock(sessions)
   const prWatches = useAppStore((s) => s.prWatches)
   const watchingSessionIds = useMemo(() => new Set(prWatches.filter((watch) => watch.watching).map((watch) => watch.chatId)), [prWatches])
   const runtimeBindings = useMemo<ChatSearchFilterContext>(() => {
     const acpBindingBySessionId: NonNullable<ChatSearchFilterContext['acpBindingBySessionId']> = {}
-    sessions.forEach((session, index) => {
-      const status = runtimeStatuses[index]
-      if (status === 'processing') acpBindingBySessionId[session.id] = { processing: true }
-      else if (status === 'done') acpBindingBySessionId[session.id] = { readySinceLastSelect: true }
-      else if (status) acpBindingBySessionId[session.id] = { attentionKind: status.slice('attention:'.length) as AcpAttentionKind }
-    })
+    for (const [sessionId, status] of runtimeStatusBySessionId) {
+      if (status === 'processing') acpBindingBySessionId[sessionId] = { processing: true }
+      else if (status === 'done') acpBindingBySessionId[sessionId] = { readySinceLastSelect: true }
+      else if (status) acpBindingBySessionId[sessionId] = { attentionKind: status.slice('attention:'.length) as AcpAttentionKind }
+    }
     return { acpBindingBySessionId, nowMs: snoozeNowMs, watchingSessionIds }
-  }, [runtimeStatuses, sessions, snoozeNowMs, watchingSessionIds])
+  }, [runtimeStatusBySessionId, snoozeNowMs, watchingSessionIds])
   const toggleFolder        = useAppStore((s) => s.toggleFolder)
   const addFolder           = useAppStore((s) => s.addFolder)
   const renameFolder        = useAppStore((s) => s.renameFolder)
@@ -221,7 +253,20 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
   const [editFolderDirectory, setEditFolderDirectory] = useState('')
   const [pendingDeleteFolderId, setPendingDeleteFolderId] = useState<string | null>(null)
   const [deleteFolderError, setDeleteFolderError] = useState('')
-  const [deletingFolder, setDeletingFolder] = useState(false)
+  // A delete goes on after its confirmation closes, so each confirmation is busy only with its own items. The ref
+  // refuses a second confirm before the busy state has rendered.
+  const [deletingIds, setDeletingIds] = useState<ReadonlySet<string>>(() => new Set())
+  const deletingIdsRef = useRef(new Set<string>())
+  const beginDelete = (ids: readonly string[]) => {
+    if (ids.some((id) => deletingIdsRef.current.has(id))) return false
+    ids.forEach((id) => deletingIdsRef.current.add(id))
+    setDeletingIds(new Set(deletingIdsRef.current))
+    return true
+  }
+  const endDelete = (ids: readonly string[]) => {
+    ids.forEach((id) => deletingIdsRef.current.delete(id))
+    setDeletingIds(new Set(deletingIdsRef.current))
+  }
   const [activeCollapsed, setActiveCollapsed] = useState(false)
   const [snoozedCollapsed, setSnoozedCollapsed] = useState(false)
   const [pinnedCollapsed, setPinnedCollapsed] = useState(false)
@@ -229,7 +274,6 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
   const [unsortedCollapsed, setUnsortedCollapsed] = useState(false)
   const [selectedFolderIds, setSelectedFolderIds] = useState<Set<string>>(() => new Set())
   const folderSelectionAnchorRef = useRef<HTMLElement | null>(null)
-  const workspaceDeleteInFlightRef = useRef(false)
   const [pendingDeleteFolderIds, setPendingDeleteFolderIds] = useState<string[] | null>(null)
   const [selectedSessionIds, setSelectedSessionIds] = useState<Set<string>>(() => new Set())
   const [selectedCollectionIds, setSelectedCollectionIds] = useState<Set<string>>(() => new Set())
@@ -238,8 +282,6 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
   const selectionAnchorRowRef = useRef<HTMLElement | null>(null)
   const [pendingBulkDeleteIds, setPendingBulkDeleteIds] = useState<string[] | null>(null)
   const [bulkDeleteFailed, setBulkDeleteFailed] = useState(false)
-  const [bulkDeleting, setBulkDeleting] = useState(false)
-  const bulkDeleteInFlightRef = useRef(false)
   const [unsortedMenuPoint, setUnsortedMenuPoint] = useState<{ x: number; y: number } | null>(null)
   const [recoveryDialogOpen, setRecoveryDialogOpen] = useState(false)
   const [recoveryPreview, setRecoveryPreview] = useState<WorkspaceFolderRecoveryPreview | null>(null)
@@ -356,21 +398,6 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
     () => new Map(sessions.map((session) => [session.id, session])),
     [sessions]
   )
-  const activeStatusCounts = useMemo(() => {
-    const counts = { running: 0, attention: 0, done: 0 }
-    for (const sessionId of searchModel.activeSessionIds) {
-      const status = sessionsById.get(sessionId)?.automationPendingPrompt ? 'attention:automation' : runtimeStatusBySessionId.get(sessionId)
-      if (status === 'processing') counts.running += 1
-      else if (status?.startsWith('attention:')) counts.attention += 1
-      else if (status === 'done') counts.done += 1
-    }
-    return counts
-  }, [runtimeStatusBySessionId, searchModel.activeSessionIds, sessionsById])
-  const activeStatusSummary = [
-    activeStatusCounts.running ? `${activeStatusCounts.running} running` : '',
-    activeStatusCounts.attention ? `${activeStatusCounts.attention} attention` : '',
-    activeStatusCounts.done ? `${activeStatusCounts.done} done` : '',
-  ].filter(Boolean).join(' · ')
   const snoozedExpanded = searchModel.isSearching || !snoozedCollapsed
   const activeExpanded = searchModel.isSearching || !activeCollapsed
   const pinnedExpanded = searchModel.isSearching || !pinnedCollapsed
@@ -403,6 +430,28 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
     return families
   }, [sessions, nativeChildIds])
   useLayoutEffect(() => { previousFamiliesRef.current = familySessionIdsByRootId }, [familySessionIdsByRootId])
+  // An Active row stands for its branch family, so the counts of the open list and Clear all read the family's
+  // status in the row's own order: attention, then running, then done. A closed list counts each chat alone.
+  const activeStatusById = useMemo(() => new Map(searchModel.activeSessionIds.map((id): [string, CompactRuntimeStatus | 'attention:automation'] => {
+    if (sessionsById.get(id)?.automationPendingPrompt) return [id, 'attention:automation']
+    if (!activeExpanded) return [id, runtimeStatusBySessionId.get(id) ?? '']
+    const statuses = (familySessionIdsByRootId.get(id) ?? [id]).map((member) => runtimeStatusBySessionId.get(member) ?? '')
+    return [id, statuses.find((status) => status.startsWith('attention:')) ?? statuses.find((status) => status === 'processing') ?? statuses.find((status) => status === 'done') ?? '']
+  })), [activeExpanded, familySessionIdsByRootId, runtimeStatusBySessionId, searchModel.activeSessionIds, sessionsById])
+  const activeStatusCounts = useMemo(() => {
+    const counts = { running: 0, attention: 0, done: 0 }
+    for (const status of activeStatusById.values()) {
+      if (status === 'processing') counts.running += 1
+      else if (status.startsWith('attention:')) counts.attention += 1
+      else if (status === 'done') counts.done += 1
+    }
+    return counts
+  }, [activeStatusById])
+  const activeStatusSummary = [
+    activeStatusCounts.running ? `${activeStatusCounts.running} running` : '',
+    activeStatusCounts.attention ? `${activeStatusCounts.attention} attention` : '',
+    activeStatusCounts.done ? `${activeStatusCounts.done} done` : '',
+  ].filter(Boolean).join(' · ')
   // Rows carry their status in their names, not in a live region each; the sidebar's one polite region
   // announces an Active row whose spoken status changes to waiting or done. Each row's status is worked out
   // as SessionItem does for its name (branch family bindings, held automation, pull request watch). Running
@@ -459,12 +508,18 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
   const singleWorkspaceDelete = pendingDeleteFolderIds
     ? (pendingDeleteFolderIds.length === 1 ? folders.find((folder) => folder.id === pendingDeleteFolderIds[0]) : undefined)
     : pendingDeleteFolder ?? undefined
+  const workspaceDeleteIds = useMemo(() => pendingDeleteFolderIds ?? (pendingDeleteFolderId === null ? [] : [pendingDeleteFolderId]), [pendingDeleteFolderIds, pendingDeleteFolderId])
+  const deletingFolder = workspaceDeleteIds.some((id) => deletingIds.has(id))
+  const bulkDeleting = pendingBulkDeleteIds?.some((id) => deletingIds.has(id)) ?? false
+  const openDeleteRef = useRef({ workspaces: workspaceDeleteIds, chats: pendingBulkDeleteIds })
+  openDeleteRef.current = { workspaces: workspaceDeleteIds, chats: pendingBulkDeleteIds }
   const workspaceDeleteChatCount = pendingDeleteFolderIds ? pendingDeleteWorkspaceChatCount : pendingDeleteChatCount
   const unsortedExpanded = searchModel.isSearching || !unsortedCollapsed
 
+  // Subagent rows open their chat but are never part of a bulk selection: they show no selected state and follow their parent.
   const visibleSessionRows = useCallback(() => Array.from(
     treeRef.current?.querySelectorAll<HTMLElement>('[data-session-id]') ?? []
-  ).filter((row) => !row.closest('[inert]')), [])
+  ).filter((row) => !row.closest('[inert], .uam-subagent-catalogue__children')), [])
   const visibleSessionIds = useCallback(() => visibleSessionRows()
     .map((row) => row.dataset.sessionId ?? '').filter(Boolean), [visibleSessionRows])
 
@@ -528,6 +583,11 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
 
   const visibleFolderRows = useCallback(() => Array.from(treeRef.current?.querySelectorAll<HTMLElement>('[data-workspace-id]') ?? []).filter((row) => !row.closest('[hidden], [inert], [aria-hidden="true"]')), [])
 
+  const closeWorkspaceDelete = useCallback(() => {
+    setPendingDeleteFolderIds(null)
+    setPendingDeleteFolderId(null)
+    setDeleteFolderError('')
+  }, [])
   const clearWorkspaceSelection = useCallback(() => {
     setSelectedFolderIds(new Set())
     folderSelectionAnchorRef.current = null
@@ -630,23 +690,29 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
     return () => document.removeEventListener('keydown', clear)
   }, [selectedFolderIds.size, pendingDeleteFolderIds, clearWorkspaceSelection])
 
-  const confirmDeleteWorkspaces = async () => {
-    if (!pendingDeleteFolderIds || workspaceDeleteInFlightRef.current) return
-    workspaceDeleteInFlightRef.current = true
-    setDeletingFolder(true)
+  const confirmWorkspaceDelete = async () => {
+    const ids = workspaceDeleteIds
+    if (ids.length === 0 || !beginDelete(ids)) return
     setDeleteFolderError('')
-    const failure = pendingDeleteFolderIds.length === 1 ? 'The workspace could not be deleted. Try again.' : 'The workspaces could not be deleted. Try again.'
+    const failure = ids.length === 1 ? 'The workspace could not be deleted.' : 'The workspaces could not be deleted.'
+    let deleted = false
+    let error = ''
     try {
-      const ids = pendingDeleteFolderIds
-      if (await deleteFolders(ids)) clearWorkspaceSelection()
+      deleted = pendingDeleteFolderIds ? await deleteFolders(ids) : await deleteFolder(ids[0])
+      const state = useAppStore.getState()
       // Partial deletion: refused workspaces were reported by name and stay selected for another try.
-      else if (ids.some((id) => !useAppStore.getState().folders.some((folder) => folder.id === id))) setPendingDeleteFolderIds(null)
-      else setDeleteFolderError(useAppStore.getState().workspaceDeletionError || failure)
-    } catch (error) {
-      setDeleteFolderError(error instanceof Error && error.message.trim() ? error.message : failure)
-    } finally {
-      workspaceDeleteInFlightRef.current = false
-      setDeletingFolder(false)
+      if (!deleted && ids.every((id) => state.folders.some((folder) => folder.id === id))) error = state.workspaceDeletionError || `${failure} Try again.`
+    } catch (cause) {
+      error = cause instanceof Error && cause.message.trim() ? cause.message : `${failure} Try again.`
+    }
+    endDelete(ids)
+    const open = openDeleteRef.current.workspaces.join('\n') === ids.join('\n')
+    if (error) {
+      if (open) setDeleteFolderError(error)
+      else reportAppFailure(failure, error)
+    } else if (open) {
+      if (deleted && pendingDeleteFolderIds) clearWorkspaceSelection()
+      closeWorkspaceDelete()
     }
   }
 
@@ -712,7 +778,6 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
     if (pendingDeleteFolderId !== null && !pendingDeleteFolder) {
       setPendingDeleteFolderId(null)
       setDeleteFolderError('')
-      setDeletingFolder(false)
     }
   }, [pendingDeleteFolder, pendingDeleteFolderId])
 
@@ -777,23 +842,6 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
       setEditingFolderId(null)
     } else {
       reportAppFailure('The workspace could not be updated.', 'Finish active work and try again.')
-    }
-  }
-
-  const confirmDeleteFolder = async () => {
-    if (!pendingDeleteFolder || deletingFolder) return
-    setDeletingFolder(true)
-    setDeleteFolderError('')
-    try {
-      if (await deleteFolder(pendingDeleteFolder.id)) {
-        setPendingDeleteFolderId(null)
-      } else {
-        setDeleteFolderError(useAppStore.getState().workspaceDeletionError || 'The workspace could not be deleted. Try again.')
-      }
-    } catch (error) {
-      setDeleteFolderError(error instanceof Error && error.message.trim() ? error.message : 'The workspace could not be deleted. Try again.')
-    } finally {
-      setDeletingFolder(false)
     }
   }
 
@@ -1149,7 +1197,7 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
                   const { setChatSettled } = useAppStore.getState()
                   // Questions and approvals stay: they need an answer, not a dismissal.
                   for (const id of searchModel.activeSessionIds) {
-                    if (!runtimeStatusBySessionId.get(id)?.startsWith('attention:')) void setChatSettled(id, true)
+                    if (!activeStatusById.get(id)?.startsWith('attention:')) void setChatSettled(id, true)
                   }
                 }}
               >
@@ -1380,25 +1428,26 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
         returnFocusTo={() => rowFocusTarget('data-session-id', pendingBulkDeleteIds?.[0])}
         error={bulkDeleteFailed ? chatDeleteFailure(pendingBulkDeleteIds?.length ?? 0) : ''}
         busy={bulkDeleting}
-        onCancel={() => { if (!bulkDeleteInFlightRef.current) setPendingBulkDeleteIds(null) }}
+        onCancel={() => setPendingBulkDeleteIds(null)}
         onConfirm={() => {
-          if (!pendingBulkDeleteFamilyIds || bulkDeleteInFlightRef.current) return
+          if (!pendingBulkDeleteFamilyIds || !beginDelete(pendingBulkDeleteFamilyIds)) return
           const ids = pendingBulkDeleteFamilyIds
-          bulkDeleteInFlightRef.current = true
-          setBulkDeleting(true)
+          const selected = pendingBulkDeleteIds
           setBulkDeleteFailed(false)
           void (async () => {
             try {
-              if (await deleteSessions(ids)) clearBulkSelection()
+              const deleted = await deleteSessions(ids)
+              // Refusals are also reported as notifications, which is all a closed dialog leaves.
+              if (openDeleteRef.current.chats !== selected) return
+              if (deleted) clearBulkSelection()
               // Partial deletion: refused chats were reported by name and stay selected for another try.
               else if (ids.some((id) => !useAppStore.getState().sessions.some((session) => session.id === id))) setPendingBulkDeleteIds(null)
               else setBulkDeleteFailed(true)
             } catch (cause) {
-              setBulkDeleteFailed(true)
+              if (openDeleteRef.current.chats === selected) setBulkDeleteFailed(true)
               reportAppFailure('Could not confirm chat deletion.', cause instanceof Error ? cause.message : 'Check the chat state before trying again.')
             } finally {
-              bulkDeleteInFlightRef.current = false
-              setBulkDeleting(false)
+              endDelete(ids)
             }
           })()
         }}
@@ -1568,13 +1617,8 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
         busy={deletingFolder}
         error={deleteFolderError || undefined}
         returnFocusTo={() => rowFocusTarget('data-workspace-id', pendingDeleteFolderIds?.[0] ?? pendingDeleteFolderId)}
-        onCancel={() => {
-          if (deletingFolder) return
-          setPendingDeleteFolderIds(null)
-          setPendingDeleteFolderId(null)
-          setDeleteFolderError('')
-        }}
-        onConfirm={() => { void (pendingDeleteFolderIds ? confirmDeleteWorkspaces() : confirmDeleteFolder()) }}
+        onCancel={closeWorkspaceDelete}
+        onConfirm={() => { void confirmWorkspaceDelete() }}
       >
         <p className="mt-2">{singleWorkspaceDelete ? 'The folder on disk is kept.' : 'Workspace directories stay on disk.'}</p>
         {singleWorkspaceDelete?.directory && <p className="mt-1 text-xs" style={{ color: 'var(--text-3)' }}>{singleWorkspaceDelete.directory}</p>}
@@ -1715,10 +1759,12 @@ function FolderCollection({ collection, folderCount, hiddenPaneColors, selected,
     }
   }, [menuOpen])
 
+  // The field starts from the saved name each time, so a refused rename is not offered or sent again.
+  const nameAtStartRef = useRef(collection.name)
+  const beginRename = () => { nameAtStartRef.current = collection.name; setName(collection.name); setEditing(true) }
   const commitName = () => {
     const trimmed = name.trim()
-    if (trimmed && trimmed !== collection.name) void rename(collection.id, trimmed)
-    else setName(collection.name)
+    if (trimmed && trimmed !== nameAtStartRef.current && trimmed !== collection.name) void rename(collection.id, trimmed)
     setEditing(false)
   }
   const cancelChild = () => { setChildName(''); setAddingChild(false) }
@@ -1834,7 +1880,7 @@ function FolderCollection({ collection, folderCount, hiddenPaneColors, selected,
             <MenuDivider />
             <FolderMenuItem icon={<Trash2 size={14} aria-hidden />} label={`Delete ${selectionTargets.length} collections…`} danger onClick={() => { setMenuOpen(false); onDeleteSelected() }} />
           </> : <>
-          <FolderMenuItem icon={<Pencil size={14} aria-hidden />} label="Rename" onClick={() => { setMenuOpen(false); setEditing(true) }} />
+          <FolderMenuItem icon={<Pencil size={14} aria-hidden />} label="Rename" onClick={() => { setMenuOpen(false); beginRename() }} />
           <FolderMenuItem icon={<SmilePlus size={14} aria-hidden />} label="Change icon" onClick={() => { setMenuOpen(false); iconPicker.open('collection', collection.id, collection.name) }} />
           {canNestInside && <FolderMenuItem icon={<Plus size={14} aria-hidden />} label="New collection inside" onClick={startChild} />}
           {moveTargets.length > 0 && (
@@ -1936,19 +1982,6 @@ function PaneColorIcon({ Icon, colors, testId }: { Icon: LucideIcon; colors: str
 function rowFocusTarget(attribute: 'data-session-id' | 'data-workspace-id', id: string | null | undefined): HTMLElement | null {
   if (!id) return null
   return Array.from(document.querySelectorAll<HTMLElement>(`[${attribute}]`)).find((row) => row.getAttribute(attribute) === id) ?? null
-}
-
-// Determinate only when the backend reports per-item progress; otherwise the indeterminate sweep (no fake percentage).
-function DeletionProgressBar({ label, className }: { label: string; className?: string }) {
-  const progress = useAppStore((s) => s.deletionProgress)
-  const row = `flex h-6 min-w-0 items-center justify-between gap-2 rounded-md px-2 text-xs${className ? ` ${className}` : ''}`
-  if (!progress || progress.total <= 0) {
-    return <ProgressFill label={label} indeterminate className={row} />
-  }
-  return <ProgressFill label={label} value={progress.completed} max={progress.total} className={row}>
-    <span className="shrink-0 tabular-nums">{progress.completed} of {progress.total} removed</span>
-    {progress.currentLabel && <span className="truncate" style={{ color: 'var(--text-3)' }}>{progress.currentLabel}</span>}
-  </ProgressFill>
 }
 
 interface WorkspaceFolderRecoveryModalProps {

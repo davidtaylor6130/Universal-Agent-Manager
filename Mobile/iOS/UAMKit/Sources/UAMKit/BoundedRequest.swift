@@ -117,7 +117,9 @@ final class BoundedRequest: NSObject, URLSessionDataDelegate, @unchecked Sendabl
         {
             let code = (error as NSError).code
             // Never retain the NSError: userInfo can include a request URL or sensitive server text.
-            finish(.failure(code == URLError.cancelled.rawValue ? CompanionError.cancelled : CompanionError.network(code: code)))
+            // cancel() settles the request before URLSession reports it, so a cancellation that arrives
+            // here was not the app's own and is a connection failure the user must see.
+            finish(.failure(CompanionError.network(code: code)))
             return
         }
         let snapshot = lock.withLock { (body, response) }

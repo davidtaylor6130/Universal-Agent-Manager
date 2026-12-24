@@ -287,14 +287,16 @@ it('keeps new agent Save disabled for invalid names and allows a valid new draft
   expect(save.disabled).toBe(false)
 })
 
-it('keeps read and write unavailable for an agent imported from a read-only source', async () => {
+it('keeps file changes unavailable for an agent imported from a read-only source', async () => {
   vi.mocked(bridge.sendToCEF).mockResolvedValue({ ok: true, data: { agents: [{ id: 'reader', description: 'Reads', mode: 'subagent', workspaceAccess: 'read', maxWorkspaceAccess: 'read', skills: [], delegates: [], instructions: '', builtIn: false }], errors: [] } })
   await act(async () => root.render(<CentralProviderSettings ref={handle} />))
   await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Edit reader"]')!.click())
-  await act(async () => document.querySelector<HTMLButtonElement>('button[aria-label="Workspace access"]')!.click())
-  const write = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find(option => option.textContent?.includes('Read and write'))!
-  expect(write.getAttribute('aria-disabled') === 'true' || (write as HTMLButtonElement).disabled).toBe(true)
-  expect(write.textContent).toContain('Imported from a read-only source.')
+  const write = choice('Can change files')
+  expect(write.checked).toBe(false)
+  expect(write.disabled).toBe(true)
+  expect(document.getElementById(write.getAttribute('aria-describedby')!)!.textContent).toBe('Not available: imported from a read-only source.')
+  const permissions = [...document.querySelectorAll<HTMLInputElement>('[role="radiogroup"][aria-label="Permissions"] input')]
+  expect(permissions.filter(input => !input.disabled).map(input => input.getAttribute('aria-label'))).toEqual(['No file edits'])
 })
 
 const storeAgent = (id: string, scope: 'global' | 'workspace', mode = 'primary', builtIn = false) =>
@@ -315,9 +317,9 @@ it("lists the open chat's workspace agents beside global ones with scope and Del
   expect(send).toHaveBeenCalledWith({ action: 'listAgentDefinitions', payload: { chatId: 'chat-1' } })
   const badges = (id: string) => [...rowFor(id)!.querySelectorAll('.uam-badge')].map(badge => badge.textContent)
   expect(badges('build')).toEqual([])
-  expect(badges('shared')).toEqual(['All workspaces'])
-  expect(badges('helper')).toEqual(['All workspaces', 'Delegate-only'])
-  expect(badges('local-reviewer')).toEqual(['This workspace'])
+  expect(badges('shared')).toEqual(['All workspaces', 'No file edits'])
+  expect(badges('helper')).toEqual(['All workspaces', 'Delegate-only', 'No file edits'])
+  expect(badges('local-reviewer')).toEqual(['This workspace', 'No file edits'])
   // Workspace agents live in that workspace's files: viewable here, never saved or deleted as global agents.
   expect(host.querySelector('[aria-label="View local-reviewer"]')).toBeTruthy()
   expect(host.querySelector('[aria-label="Delete agent local-reviewer"]')).toBeNull()
@@ -372,4 +374,147 @@ it('names the scope in the actions of a global and a workspace agent that share 
   await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Close agent editor"]')!.click())
   await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Delete agent reviewer (all workspaces)"]')!.click())
   expect(document.body.textContent).toContain('Delete reviewer (all workspaces)?')
+})
+
+const typeInto = (selector: string, value: string) => act(() => {
+  const element = document.querySelector<HTMLInputElement | HTMLTextAreaElement>(selector)!
+  Object.getOwnPropertyDescriptor(Object.getPrototypeOf(element), 'value')!.set!.call(element, value)
+  element.dispatchEvent(new Event('input', { bubbles: true }))
+})
+const choice = (name: string, group = '[role="dialog"]') => document.querySelector<HTMLInputElement>(`${group} input[aria-label="${name}"]`)!
+const pick = (name: string, group?: string) => act(async () => choice(name, group).click())
+const chosen = (group: string) => [...document.querySelectorAll<HTMLInputElement>(`[aria-label="${group}"] input:checked`)].map(input => input.getAttribute('aria-label'))
+const footer = (button: HTMLElement) => button.parentElement!.querySelector('[role="status"]')!.textContent
+const savedAgent = () => vi.mocked(bridge.sendToCEF).mock.calls.map(([request]) => request).find(request => request.action === 'saveAgentDefinition')?.payload
+const customAgent = { id: 'helper', description: 'Helps', mode: 'primary', workspaceAccess: 'write', skills: [], delegates: [], instructions: 'Help.', builtIn: false, allowCommands: ['@git-read', 'npm test'], denyCommands: ['git push'], outsideReads: 'ask' }
+
+it('fills an agent from a ready-made choice and keeps its limits visible and editable', async () => {
+  vi.mocked(bridge.sendToCEF).mockResolvedValue({ ok: true, data: { agents: [customAgent], errors: [], commandLimitsRunHere: true } })
+  await act(async () => root.render(<CentralProviderSettings ref={handle} />))
+  expect(host.textContent).toContain('Custom command limits')
+  await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Edit helper"]')!.click())
+  expect(chosen('Permissions')).toEqual(['Custom'])
+  expect(chosen('Allowed command groups')).toEqual(['Git read commands'])
+  expect(chosen('Denied command groups')).toEqual([])
+  expect(document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Allowed commands"]')!.value).toBe('npm test')
+  expect(document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Denied commands"]')!.value).toBe('git push')
+  expect(document.body.textContent).toContain('Starts only in a local Copilot CLI 1.0.112 chat, where every command asks you first.')
+
+  // The hint follows both lists.
+  const hint = () => document.querySelector('textarea[aria-label="Allowed commands"]')!.closest('.uam-set-field')!.querySelector('.uam-set-field__hint')!.textContent
+  expect(hint()).toBe('Only the commands listed here can run. One per line.')
+  await pick('No commands')
+  expect(hint()).toBe('Every command is denied.')
+  await pick('No limits of its own')
+  expect(hint()).toBe('One per line. Leave empty to allow any command.')
+  // The instructions come right after the description, before every limit.
+  const labels = [...document.querySelectorAll('[role="dialog"] .uam-set-field__label')].map(label => label.textContent)
+  expect(labels.slice(0, 5)).toEqual(['Name', 'Description', 'Instructions', 'Used as', 'Permissions'])
+
+  // Every choice is on show, one at a time; an agent that matches one of them has no Custom row.
+  expect(chosen('Permissions')).toEqual(['No limits of its own'])
+  expect(choice('Custom')).toBeNull()
+  await pick('SVN read and write')
+  expect(chosen('Allowed command groups')).toEqual(['SVN read commands', 'SVN write commands'])
+  typeInto('textarea[aria-label="Denied commands"]', ' svn delete \n\n')
+  await pick('AI Review may approve')
+  await click('Save agent')
+  expect(savedAgent()).toMatchObject({ id: 'helper', workspaceAccess: 'write', allowCommands: ['@svn-read', '@svn-write'], denyCommands: ['svn delete'], outsideReads: 'review', isNew: false })
+})
+
+it('ticks several command groups beside typed commands', async () => {
+  vi.mocked(bridge.sendToCEF).mockResolvedValue({ ok: true, data: { agents: [customAgent], errors: [], commandLimitsRunHere: true } })
+  await act(async () => root.render(<CentralProviderSettings ref={handle} />))
+  await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Edit helper"]')!.click())
+  const allowed = '[aria-label="Allowed command groups"]', denied = '[aria-label="Denied command groups"]'
+  await pick('SVN read commands', allowed)
+  await pick('Git read commands', allowed)
+  await pick('Git write commands', denied)
+  await pick('SVN write commands', denied)
+  // A ticked group typed by its token stays one entry.
+  typeInto('textarea[aria-label="Denied commands"]', 'git push\n@svn-write')
+  await click('Save agent')
+  expect(savedAgent()).toMatchObject({ workspaceAccess: 'write', allowCommands: ['@svn-read', 'npm test'], denyCommands: ['@git-write', '@svn-write', 'git push'], outsideReads: 'ask' })
+})
+
+it('says when limits cannot run and blocks a command list the app would refuse', async () => {
+  vi.mocked(bridge.sendToCEF).mockResolvedValue({ ok: true, data: { agents: [customAgent], errors: [], commandLimitsRunHere: false } })
+  await act(async () => root.render(<CentralProviderSettings ref={handle} />))
+  await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Edit helper"]')!.click())
+  expect(document.body.textContent).toContain('This agent cannot start with this setup.')
+  await pick('Can change files')
+  expect(document.body.textContent).toContain('command limits need Can change files ticked')
+  const save = () => [...document.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === 'Save agent')!
+  expect(footer(save())).toBe('Cannot start. Tick Can change files or remove the command limits.')
+  typeInto('textarea[aria-label="Allowed commands"]', '* status')
+  expect(document.body.textContent).toContain('* status: An allow pattern must start with a program name.')
+  expect(save().disabled).toBe(true)
+  await pick('No file edits')
+  expect(document.body.textContent).not.toContain('This agent cannot start')
+  expect(footer(save())).toBe('')
+  expect(save().disabled).toBe(false)
+})
+
+it('does not save an agent that cannot start, and still leaves with other changes', async () => {
+  const save = vi.fn(async () => ({ ok: true }))
+  useAppStore.setState({ setCentralProviderConfiguration: save })
+  vi.mocked(bridge.sendToCEF).mockResolvedValue({ ok: true, data: { agents: [customAgent], errors: [], commandLimitsRunHere: false } })
+  await act(async () => root.render(<CentralProviderSettings ref={handle} />))
+  await click('Choose file…')
+  await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Edit helper"]')!.click())
+  // Opened but untouched, it does not stop the other changes on the page from being saved.
+  act(() => handle.current!.requestLeave(vi.fn()))
+  expect([...document.querySelectorAll('button')].some(button => button.textContent === 'Save and leave')).toBe(true)
+  await click('Keep editing')
+  typeInto('[aria-label="Agent description"]', 'Helps more')
+  const button = [...document.querySelectorAll<HTMLButtonElement>('button')].find(item => item.textContent === 'Save agent')!
+  expect(button.disabled).toBe(true)
+  expect(footer(button)).toBe('Cannot start here. Remove the command limits.')
+  await pick('No limits of its own')
+  expect(button.disabled).toBe(false)
+  await click('Save agent')
+  expect(savedAgent()).toMatchObject({ description: 'Helps more', allowCommands: [], denyCommands: [] })
+})
+
+it('does not offer a first agent when the saved agents could not be read', async () => {
+  vi.mocked(bridge.sendToCEF).mockResolvedValue({ ok: false, error: 'Unavailable' })
+  await act(async () => root.render(<CentralProviderSettings ref={handle} />))
+  expect(host.textContent).toContain('Unavailable')
+  expect(host.textContent).not.toContain('Create your first agent')
+})
+
+it('walks through a first agent one question at a time', async () => {
+  await act(async () => root.render(<CentralProviderSettings ref={handle} />))
+  await click('Start')
+  const next = () => [...document.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === 'Next')!
+  expect(document.body.textContent).toContain('Step 1 of 3: Name it')
+  const missing = () => next()?.parentElement!.querySelector('[role="status"]')!.textContent
+  expect(next().disabled).toBe(true)
+  expect(missing()).toBe('Enter a name.')
+  typeInto('[aria-label="Agent name"]', 'My reader')
+  expect(missing()).toBe('Use lowercase letters, numbers, - or _.')
+  typeInto('[aria-label="Agent name"]', 'reader')
+  expect(next().disabled).toBe(true)
+  expect(missing()).toBe('Enter a description.')
+  typeInto('[aria-label="Agent description"]', 'Reads the code')
+  expect(missing()).toBe('')
+  await click('Next')
+  expect(document.querySelector('[aria-label="Agent name"]')).toBeNull()
+  expect(next().disabled).toBe(false)
+  // This computer cannot run command limits, so the step does not go on with them.
+  await pick('Git read only')
+  expect(next().disabled).toBe(true)
+  expect(missing()).toBe('Cannot start here. Remove the command limits.')
+  await pick('No file edits')
+  await click('Next')
+  await click('Back')
+  expect(chosen('Permissions')).toEqual(['No file edits'])
+  await click('Next')
+  const save = [...document.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === 'Save agent')!
+  expect(save.disabled).toBe(true)
+  expect(save.parentElement!.querySelector('[role="status"]')!.textContent).toBe('Enter instructions.')
+  typeInto('textarea[aria-label="Instructions"]', 'Explain what the code does.')
+  expect(save.parentElement!.querySelector('[role="status"]')!.textContent).toBe('')
+  await click('Save agent')
+  expect(savedAgent()).toMatchObject({ id: 'reader', description: 'Reads the code', workspaceAccess: 'read', allowCommands: [], denyCommands: [], outsideReads: '', instructions: 'Explain what the code does.', isNew: true })
 })

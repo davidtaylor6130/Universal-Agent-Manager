@@ -195,6 +195,9 @@ class ChatHistorySyncService
 		bool remote_host_unreachable = false;
 		std::map<std::string, uam::opencode_import::Spool> open_code_exports;
 		std::vector<std::pair<ChatSession, std::filesystem::path>> codex_rollouts;
+		/// Roots of an SSH scan the next scan the user starts must read: too old for a startup scan, naming OpenCode
+		/// sub-chats that may gain children, or unreadable in a scan of such roots. See RemoteHistoryReadPlan.
+		std::vector<ChatSession> remote_unread;
 		ImportResult result;
 		/// Antigravity's per-conversation refusals, so an exact read can report its plain reason.
 		std::vector<uam::antigravity::history::Refusal> antigravity_refusals;
@@ -212,11 +215,25 @@ class ChatHistorySyncService
 		bool Pending() const { return !chats.empty() || !codex_rollouts.empty() || preparation.valid() || publication_sync.valid(); }
 		void CancelPending();
 	};
+	/// <summary>What an SSH scan reads beyond listing. The default reads every new root the host lists.</summary>
+	struct RemoteHistoryReadPlan
+	{
+		/// Journal sessions the helper last saw change before this time (epoch seconds) are listed in remote_unread instead
+		/// of read. 0 reads every session, as does a session with no reported time.
+		std::int64_t unread_before = 0;
+		/// When set, the host is not listed again: only these roots, from an earlier scan's remote_unread, are read.
+		const std::vector<ChatSession>* only = nullptr;
+		/// Saved OpenCode sub-chats are read for children they have gained. Their roots are listed in remote_unread either way.
+		bool reread_saved_children = false;
+		/// Saved chats' import keys (SavedNativeImportKeys), which tell a saved sub-chat from a deleted or declined one.
+		const std::unordered_set<std::string>* saved_native_keys = nullptr;
+	};
 	/// `known_native_keys` (KnownNativeImportKeys) names histories UAM already holds or was told to leave out; a scan does not
-	/// read those journal roots or nested OpenCode children again.
-	LocalHistoryDiscovery DiscoverRemoteProviderChatsForFolder(const ChatFolder& folder, const ExecutionHost& host, const ProviderProfile* open_code_profile, std::stop_token stop_token = {}, RemoteHistoryScanContext* scan = nullptr, const std::unordered_set<std::string>* known_native_keys = nullptr) const;
+	/// read those journal roots or nested OpenCode children again. A scan the user starts passes the saved chats' keys as
+	/// `reread_native_keys`, so a saved OpenCode sub-chat is still read for children it has gained.
+	LocalHistoryDiscovery DiscoverRemoteProviderChatsForFolder(const ChatFolder& folder, const ExecutionHost& host, const ProviderProfile* open_code_profile, std::stop_token stop_token = {}, RemoteHistoryScanContext* scan = nullptr, const std::unordered_set<std::string>* known_native_keys = nullptr, const RemoteHistoryReadPlan* read_plan = nullptr) const;
 	/// Read provider transcripts without accessing live app state or writing local history.
-	LocalHistoryDiscovery DiscoverProviderChatsForFolder(const ChatFolder& folder, const ProviderProfile* open_code_profile = nullptr, std::stop_token stop_token = {}, std::size_t open_code_scan_offset = 0, bool open_code_only = false, std::optional<std::size_t> open_code_remaining = {}, const std::string& open_code_list_fingerprint = {}, const std::string& provider_filter = {}, const std::string& native_session_filter = {}, const std::filesystem::path& native_history_root = {}, const std::unordered_set<std::string>* known_native_keys = nullptr) const;
+	LocalHistoryDiscovery DiscoverProviderChatsForFolder(const ChatFolder& folder, const ProviderProfile* open_code_profile = nullptr, std::stop_token stop_token = {}, std::size_t open_code_scan_offset = 0, bool open_code_only = false, std::optional<std::size_t> open_code_remaining = {}, const std::string& open_code_list_fingerprint = {}, const std::string& provider_filter = {}, const std::string& native_session_filter = {}, const std::filesystem::path& native_history_root = {}, const std::unordered_set<std::string>* known_native_keys = nullptr, const std::unordered_set<std::string>* reread_native_keys = nullptr) const;
 	/// <summary>Resolves existing workspace ownership without creating folders. A local_folders index of app.folders resolves
 	/// each registered folder once for a whole pass; an index of another folder list is ignored.</summary>
 	const ChatFolder* StartupImportWorkspaceOwner(const uam::AppState& app, const ChatSession& chat, const uam::ImportedWorkspaceFolderIndex* local_folders = nullptr) const;

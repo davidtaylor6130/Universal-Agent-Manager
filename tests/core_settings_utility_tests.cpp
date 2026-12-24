@@ -747,6 +747,29 @@ UAM_TEST(CefInteractiveBridgeAndClipboardStayBounded)
 	const std::string handler = handlers.substr(clipboard_handler);
 	UAM_ASSERT(helper.find("StartStdioProcessWithInput") != std::string::npos);
 	UAM_ASSERT(helper.find("TerminateStdioProcess") != std::string::npos);
+	// A macOS app opened from Finder has no locale, and pbcopy then reads accented text as another encoding.
+	UAM_ASSERT(helper.find("{\"LC_ALL\", \"en_US.UTF-8\"}") != std::string::npos);
+	const std::string windows_editors = ReadFile(source_root / "src/common/platform/platform_dialogs_windows.cpp");
+	// An unquoted folder with a space opens as several paths.
+	const std::size_t open_editor = windows_editors.find("OpenFolderInEditorPreset");
+	UAM_ASSERT(open_editor != std::string::npos);
+	const std::string open_editor_body = windows_editors.substr(open_editor, windows_editors.find("\n\t}", open_editor) - open_editor);
+	UAM_ASSERT(open_editor_body.find("WideFromUtf8(QuoteWindowsArg(uam::paths::Utf8PathString(folder_path)))") != std::string::npos);
+	const std::string windows_process = ReadFile(source_root / "src/common/platform/platform_process_windows.cpp");
+	const std::size_t open_terminal = windows_process.find("LaunchShellAt");
+	UAM_ASSERT(open_terminal != std::string::npos);
+	const std::string open_terminal_body = windows_process.substr(open_terminal, windows_process.find("\n}", open_terminal) - open_terminal);
+	UAM_ASSERT(open_terminal_body.find("ShellExecuteExW") != std::string::npos);
+	UAM_ASSERT(open_terminal_body.find("WaitForSingleObject") == std::string::npos); // It runs on the interface thread.
+	const std::string start_view = ReadFile(source_root / "src/cef/terminal_handlers.cpp");
+	// A start that waited resumes for the view open now, not the one that asked.
+	UAM_ASSERT(start_view.find("HandleStartCli(browser, payload, cb)") == std::string::npos);
+	UAM_ASSERT(start_view.find("ui_attachment_id != attachment_id") == std::string::npos);
+	const std::size_t baseline_wait = start_view.find("WaitForChatRepositoryBaseline(");
+	const std::size_t baseline_failed = start_view.find("target->last_error = result.error;", baseline_wait);
+	UAM_ASSERT(baseline_wait != std::string::npos && baseline_failed != std::string::npos);
+	UAM_ASSERT(start_view.find("PushStateUpdateIfChanged", baseline_failed) < start_view.find("return;", baseline_failed));
+	UAM_ASSERT(start_view.find("data[\"hostAdmissionWait\"]") != std::string::npos);
 	UAM_ASSERT(handler.find("RunAsyncCefQuery") != std::string::npos);
 	UAM_ASSERT(handler.find("waitpid") == std::string::npos);
 
@@ -1681,6 +1704,67 @@ UAM_TEST(ShellActionOpenWorkspaceRequestCreatesAndSelectsPersistedChat)
 	UAM_ASSERT(uam::paths::PathExistsNoThrow(AppPaths::UamChatFilePath(app.data_root, app.chats.front().id)));
 }
 
+UAM_TEST(LeftoverShellActionsWaitForAnAnswerAndRestartsQueueNothing)
+{
+	TempDir temp("uam-shell-leftover");
+	const fs::path workspace = temp.root / uam::paths::PathFromUtf8("Project é with spaces");
+	fs::create_directories(workspace);
+	uam::AppState app;
+	app.data_root = temp.root / "data";
+	const fs::path requests = app.data_root / "shell-action-requests";
+	ShellAction action;
+	action.id = "open-workspace";
+	action.label = "Open in UAM";
+	action.provider_id = provider_build_config::FirstEnabledProviderId();
+	action.open_workspace = true;
+	app.shell_actions.push_back(action);
+	const std::vector<std::string> launch{"uam", "--uam-shell-action", action.id, uam::paths::Utf8PathString(workspace), "--uam-supervised-gui", "--uam-supervisor-pid=4242"};
+	bool recognized = false;
+	std::string error;
+	UAM_ASSERT(ShellActionService::PendingRequestNames(app.data_root).empty());
+
+	// A crash or in-app restart keeps the original command line; only the first start carries the action out.
+	std::vector<std::string> restarted = launch;
+	restarted.push_back("--uam-restarted");
+	UAM_ASSERT(ShellActionService::QueueLaunchRequest(app.data_root, restarted, &recognized, &error));
+	UAM_ASSERT(!recognized);
+	UAM_ASSERT(ShellActionService::PendingRequestNames(app.data_root).empty());
+
+	// Two requests an earlier run left behind, one of them unreadable.
+	UAM_ASSERT(ShellActionService::QueueLaunchRequest(app.data_root, launch, &recognized, &error));
+	const std::vector<std::string> kept = ShellActionService::PendingRequestNames(app.data_root);
+	UAM_ASSERT_EQ(kept.size(), static_cast<std::size_t>(1));
+	UAM_ASSERT(uam::io::WriteTextFile(requests / "broken.json", "not json"));
+	ShellActionService::HoldLeftoverRequests(app, ShellActionService::PendingRequestNames(app.data_root));
+	UAM_ASSERT_EQ(app.leftover_shell_actions.size(), static_cast<std::size_t>(1));
+	UAM_ASSERT_EQ(app.leftover_shell_actions.front().action_id, action.id);
+	UAM_ASSERT_EQ(app.leftover_shell_actions.front().paths, std::vector<std::string>{uam::paths::Utf8PathString(workspace)});
+
+	UAM_ASSERT(ShellActionService::ProcessPendingRequests(app));
+	UAM_ASSERT(app.shell_action_notification.find("Ignored an invalid") != std::string::npos);
+	UAM_ASSERT(app.chats.empty());
+	UAM_ASSERT(!ShellActionService::ProcessPendingRequests(app));
+	UAM_ASSERT(fs::exists(requests / kept.front())); // Still there to ask about after another quit.
+
+	// This launch's own request, and any that arrive later, run as before.
+	UAM_ASSERT(ShellActionService::QueueLaunchRequest(app.data_root, launch, &recognized, &error));
+	UAM_ASSERT(ShellActionService::ProcessPendingRequests(app));
+	UAM_ASSERT_EQ(app.chats.size(), static_cast<std::size_t>(1));
+
+	UAM_ASSERT(ShellActionService::ResolveLeftoverRequest(app, kept.front(), true, &error));
+	UAM_ASSERT_EQ(app.chats.size(), static_cast<std::size_t>(2));
+	UAM_ASSERT(ShellActionService::PendingRequestNames(app.data_root).empty());
+	UAM_ASSERT(!ShellActionService::ResolveLeftoverRequest(app, kept.front(), true, &error));
+	UAM_ASSERT_EQ(app.chats.size(), static_cast<std::size_t>(2));
+
+	UAM_ASSERT(ShellActionService::QueueLaunchRequest(app.data_root, launch, &recognized, &error));
+	ShellActionService::HoldLeftoverRequests(app, ShellActionService::PendingRequestNames(app.data_root));
+	UAM_ASSERT(ShellActionService::ResolveLeftoverRequest(app, std::string(app.leftover_shell_actions.front().id), false, &error));
+	UAM_ASSERT(!ShellActionService::ProcessPendingRequests(app));
+	UAM_ASSERT_EQ(app.chats.size(), static_cast<std::size_t>(2));
+	UAM_ASSERT(ShellActionService::PendingRequestNames(app.data_root).empty());
+}
+
 UAM_TEST(ShellActionSkillRequestFromSupervisedLaunchOpensChatAndSendsSkill)
 {
 	TempDir temp("uam-shell-skill-launch");
@@ -2475,6 +2559,46 @@ UAM_TEST(IoUtilsWindowsLongPathFailureRetainsPrimaryAndCleansUncommittedTemp)
 }
 #endif
 
+UAM_TEST(IoUtilsOpenReaderLetsItsFileBeRenamedReplacedAndDeleted)
+{
+	TempDir temp("uam-io-open-reader");
+	const fs::path file = temp.root / "chat.json";
+	const std::string first(256 * 1024, 'a');
+	UAM_ASSERT(uam::io::WriteTextFile(file, first));
+	const auto reads_on = [](uam::io::ReadFileStream& input, const std::string& expected)
+	{
+		std::string rest(expected.size() - 1, '\0');
+		return static_cast<bool>(input.read(rest.data(), static_cast<std::streamsize>(rest.size()))) && rest == expected.substr(1);
+	};
+	char start = 0;
+	{
+		uam::io::ReadFileStream input;
+		UAM_ASSERT(uam::io::OpenReadFile(file, input) && input.get(start));
+		UAM_ASSERT(uam::io::AtomicWriteFileDetailed(file, "second", {}, true).success);
+		UAM_ASSERT(reads_on(input, first));
+	}
+	UAM_ASSERT_EQ(uam::io::ReadTextFile(file), std::string("second"));
+	{
+		uam::io::ReadFileStream input;
+		UAM_ASSERT(uam::io::OpenReadFile(file, input) && input.get(start));
+		fs::rename(file, temp.root / "moved.json");
+		UAM_ASSERT(uam::io::WriteTextFile(file, "third"));
+		UAM_ASSERT(reads_on(input, "second"));
+	}
+	{
+		uam::io::ReadFileStream input;
+		UAM_ASSERT(uam::io::OpenReadFile(file, input) && input.get(start));
+		UAM_ASSERT(fs::remove(file));
+		UAM_ASSERT(reads_on(input, "third"));
+	}
+	UAM_ASSERT(!fs::exists(file));
+	uam::io::ReadFileStream missing;
+	UAM_ASSERT(!uam::io::OpenReadFile(file, missing) && !missing);
+	// Nothing above left a handle behind that would keep the folder.
+	fs::remove_all(temp.root);
+	UAM_ASSERT(!fs::exists(temp.root));
+}
+
 UAM_TEST(IoUtilsDurableReplacementKeepsACompleteGenerationAtEveryFaultStage)
 {
 	TempDir temp("uam-durable-atomic-write");
@@ -2725,7 +2849,7 @@ UAM_TEST(FolderDeleteStopsIdleRuntimesBeforeNativeCleanup)
 	const std::string source = ReadFile(source_root / "src/app/chat_lifecycle_service.cpp");
 	const std::size_t folder_delete = source.find("bool DeleteFolderById");
 	const std::size_t stop = source.find("StopChatRuntimes(app, deleted.chats)", folder_delete);
-	const std::size_t snapshot = source.find("task.snapshot.chats = std::move(deleted.chats)", stop);
+	const std::size_t snapshot = source.find("task.snapshot.chats = TakeDeletedChats(app, task.deleted_ids)", stop);
 	const std::size_t cleanup = source.find("bool uam::CleanupWorkspaceDeletion", snapshot);
 
 	UAM_ASSERT(folder_delete != std::string::npos);
@@ -3918,6 +4042,45 @@ UAM_TEST(SettingsStorePersistsUpdateCheckPreferences)
 	UAM_ASSERT_EQ(loaded.dismissed_update_versions["codex-cli"], std::string("0.130.0"));
 }
 
+UAM_TEST(SettingsStoreShowsGettingStartedGuideOnlyUntilAFirstRunClosesIt)
+{
+	TempDir temp("uam-getting-started");
+	const fs::path settings_file = temp.root / "settings.txt";
+
+	// No settings file yet: a first run, which stays pending across saves until the guide is closed.
+	AppSettings first_run;
+	SettingsStore::Load(settings_file, first_run);
+	UAM_ASSERT(first_run.getting_started_pending);
+	UAM_ASSERT(SettingsStore::Save(settings_file, first_run));
+	AppSettings restarted;
+	SettingsStore::Load(settings_file, restarted);
+	UAM_ASSERT(restarted.getting_started_pending);
+	restarted.getting_started_pending = false;
+	UAM_ASSERT(SettingsStore::Save(settings_file, restarted));
+	AppSettings closed;
+	SettingsStore::Load(settings_file, closed);
+	UAM_ASSERT(!closed.getting_started_pending);
+
+	// A file saved before the guide existed belongs to someone who already uses UAM.
+	std::string text = ReadFile(settings_file);
+	const std::string line = "getting_started_pending=0\n";
+	const std::size_t at = text.find(line);
+	UAM_ASSERT(at != std::string::npos);
+	text.erase(at, line.size());
+	UAM_ASSERT(uam::io::WriteTextFile(settings_file, text));
+	AppSettings upgraded;
+	SettingsStore::Load(settings_file, upgraded);
+	UAM_ASSERT(!upgraded.getting_started_pending);
+
+	// Unreadable settings are a problem to report, not a first run.
+	const fs::path broken_file = temp.root / "broken" / "settings.txt";
+	fs::create_directories(broken_file.parent_path());
+	UAM_ASSERT(uam::io::WriteTextFile(broken_file, "not settings"));
+	AppSettings broken;
+	UAM_ASSERT(SettingsStore::Load(broken_file, broken).unrecovered_error);
+	UAM_ASSERT(!broken.getting_started_pending);
+}
+
 UAM_TEST(SettingsStorePersistsSidebarDisplaySettings)
 {
 	TempDir temp("uam-sidebar-settings");
@@ -4061,6 +4224,36 @@ UAM_TEST(TemporarySideChatCleanupRemovesOneSideChatPerPoll)
 	UAM_ASSERT(!uam::PollTemporarySideChatCleanup(app));
 	UAM_ASSERT_EQ(app.chats.size(), std::size_t{1});
 	UAM_ASSERT(ChatDomainService().FindChatById(app, parent.id) != nullptr);
+}
+
+// The bridge deletes on its own thread, so the poll that finds a stopped side chat must not run the deletion itself.
+UAM_TEST(TemporarySideChatCleanupHandsTheDeletionToTheBridge)
+{
+	TempDir temp("uam-side-cleanup-background");
+	uam::AppState app;
+	app.data_root = temp.root;
+	ChatSession parent = ChatDomainService().CreateNewChat("project", "codex-cli");
+	parent.workspace_directory = temp.root.string();
+	app.chats.push_back(parent);
+	std::string side_id;
+	UAM_ASSERT(uam::CreateTemporarySideChat(app, parent.id, &side_id));
+	UAM_ASSERT(uam::RequestTemporarySideChatCleanup(app, side_id));
+	std::vector<std::string> started;
+	bool busy = true;
+	app.delete_side_chat_in_background = [&](const std::string& chat_id)
+	{
+		started.push_back(chat_id);
+		return !busy;
+	};
+	UAM_ASSERT(!uam::PollTemporarySideChatCleanup(app));
+	UAM_ASSERT(!uam::PollTemporarySideChatCleanup(app)); // A refused start keeps its retry delay.
+	UAM_ASSERT_EQ(started, (std::vector<std::string>{side_id}));
+	busy = false;
+	ChatDomainService().FindChatById(app, side_id)->side_cleanup_retry_time_s = 0.0;
+	UAM_ASSERT(uam::PollTemporarySideChatCleanup(app));
+	UAM_ASSERT_EQ(started.size(), std::size_t{2});
+	UAM_ASSERT(ChatDomainService().FindChatById(app, side_id) != nullptr);
+	UAM_ASSERT(fs::exists(AppPaths::UamChatFilePath(temp.root, side_id)));
 }
 
 UAM_TEST(TemporarySideChatCleanupSaveFailureKeepsItsRecoveryMetadata)
