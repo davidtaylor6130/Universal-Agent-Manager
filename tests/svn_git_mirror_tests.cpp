@@ -1979,6 +1979,49 @@ namespace
 		std::cout << "PASS: MirrorKeepsSpacesInIgnorePatterns\n";
 	}
 
+	/// SVN never ignores a versioned folder: a new file in one is Git's to show and Publish's to write, even when an
+	/// ignore pattern matches the folder's name. Everything else the rules match stays ignored.
+	void MirrorShowsNewFilesInVersionedFoldersARuleMatches()
+	{
+		Fixture f;
+		f.Svn({"propset", "svn:global-ignores", "*.gen\nbin\n", "--", "src@"}, f.checkout);
+		WriteAll(f.checkout / "build" / "make.txt", "make\n");
+		WriteAll(f.checkout / "src" / "bin" / "deep" / "tool.txt", "tool\n");
+		WriteAll(f.checkout / "odd [1].tmp" / "x.txt", "x\n");
+		f.Svn({"add", "-q", "--no-ignore", "--", "build@", "src/bin@", "odd [1].tmp@"}, f.checkout);
+		f.Svn({"commit", "-m", "Versioned folders with ignored names", "--", ".@"}, f.checkout); // r3
+		f.Svn({"update", "--", ".@"}, f.checkout);
+		const MirrorChat chat = MakeMirrorChat(f, "chat", "agents/folders");
+		const std::vector<std::pair<std::string, bool>> probes{{"build/new.txt", false}, {"src/bin/new.txt", false}, {"src/bin/deep/new.txt", false}, {"odd [1].tmp/new.txt", false},
+		    {"build/new.o", true}, {"src/bin/deep/new.gen", true}, {"src/bin/deep/bin", true}, {"other.tmp", true}};
+		for (const auto& [name, ignored] : probes)
+		{
+			WriteAll(f.checkout / name, "new\n");
+			Check(f.Svn({"status", "--no-ignore", "--", name + "@"}, f.checkout).starts_with(ignored ? "I" : "?"), "SVN on '" + name + "'");
+			WriteAll(chat.worktree / name, "new\n");
+			Check(f.GitOk({"check-ignore", "-q", "--", name}, chat.worktree) == ignored, "Git agrees on '" + name + "': " + ExcludeOf(chat));
+		}
+		// A plain `git add`, as an agent runs it.
+		f.Git({"add", "-A"}, chat.worktree);
+		f.Git({"commit", "-q", "-m", "New files"}, chat.worktree);
+		const auto published = PublishChat(f, chat, "trunk");
+		Check(published.ok && f.Youngest() == 4, "publish: " + published.error);
+		const std::set<std::string> files = SvnFilesAt(f, "trunk", 4);
+		for (const auto& [name, ignored] : probes) Check(files.contains(name) != ignored, "SVN after the publish, on '" + name + "'");
+		// Without its versioned folder the name is an ignored one again.
+		f.Git({"rm", "-r", "-q", "--", "build"}, chat.worktree);
+		f.Git({"commit", "-q", "-m", "Remove build"}, chat.worktree);
+		const auto removed = PublishChat(f, chat, "trunk");
+		Check(removed.ok && f.Youngest() == 5, "publish the removal: " + removed.error);
+		WriteAll(chat.worktree / "build" / "new.txt", "new\n");
+		Check(f.GitOk({"check-ignore", "-q", "--", "build/new.txt"}, chat.worktree), "build is ignored again: " + ExcludeOf(chat));
+		f.Git({"add", "-f", "--", "build/new.txt"}, chat.worktree);
+		f.Git({"commit", "-q", "-m", "Forced"}, chat.worktree);
+		const auto refused = PublishChat(f, chat, "trunk");
+		Check(!refused.ok && refused.error == "build/new.txt is ignored by SVN and would not be published; remove it from the branch.", "and refused: " + refused.error);
+		std::cout << "PASS: MirrorShowsNewFilesInVersionedFoldersARuleMatches\n";
+	}
+
 	/// A Pull that stops after the revision that changed the ignore rules: the next action applies them.
 	void MirrorAppliesIgnoreRulesOfAStoppedPull()
 	{
@@ -2365,6 +2408,7 @@ int main(int argc, char** argv)
 		    {"PublishLeavesLiteralKeywordTextAlone", PublishLeavesLiteralKeywordTextAlone},
 		    {"MirrorKeepsEachPathsOwnIgnoreRules", MirrorKeepsEachPathsOwnIgnoreRules},
 		    {"MirrorKeepsSpacesInIgnorePatterns", MirrorKeepsSpacesInIgnorePatterns},
+		    {"MirrorShowsNewFilesInVersionedFoldersARuleMatches", MirrorShowsNewFilesInVersionedFoldersARuleMatches},
 		    {"MirrorAppliesIgnoreRulesOfAStoppedPull", MirrorAppliesIgnoreRulesOfAStoppedPull},
 		    {"MirrorHandlesUnusualFileNames", MirrorHandlesUnusualFileNames},
 		    {"PublishRefusesWhenSvnWouldRecordOtherChanges", PublishRefusesWhenSvnWouldRecordOtherChanges},
