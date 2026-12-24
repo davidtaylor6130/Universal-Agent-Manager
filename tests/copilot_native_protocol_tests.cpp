@@ -741,6 +741,53 @@ UAM_TEST(CopilotNativeResumeFailureRetainsSavedIdentity)
 	UAM_ASSERT_EQ(session.last_error, failure.formatted_error);
 }
 
+UAM_TEST(CopilotNativeStreamedPiecesKeepNoReceiptsAfterTheTurn)
+{
+	CopilotProtocolFixture fixture(4);
+	const auto receipts = [&]
+	{
+		std::vector<std::string> all;
+		for (const Message& message : fixture.Chat().messages) all.insert(all.end(), message.provider_event_ids.begin(), message.provider_event_ids.end());
+		return all;
+	};
+	fixture.StartTurn();
+	for (int piece = 0; piece < 200; ++piece) fixture.Emit("assistant.message_delta", {{"messageId", "message"}, {"deltaContent", "x"}});
+	UAM_ASSERT_EQ(receipts().size(), std::size_t{200}); // A turn still running can be replayed after a restart.
+	fixture.Emit("assistant.message", {{"messageId", "message"}, {"content", std::string(200, 'x')}});
+	fixture.Emit("session.idle", nlohmann::json::object());
+	UAM_ASSERT(!fixture.Session().processing);
+	UAM_ASSERT_EQ(receipts(), (std::vector<std::string>{"native-session:event-201"}));
+	UAM_ASSERT_EQ(ChatRepository::LoadLocalChat(fixture.root.root, fixture.Chat().id)->messages.back().provider_event_ids, receipts());
+	// The final event is still recognised after the in-memory record of the session is gone.
+	fixture.Session().copilot_native_state["events"] = nlohmann::json::object();
+	fixture.StartTurn();
+	fixture.Receive(CopilotEvent("assistant.message", {{"messageId", "message"}, {"content", "again"}}, "event-201"));
+	UAM_ASSERT(std::ranges::none_of(fixture.Chat().messages, [](const Message& message) { return message.content.find("again") != std::string::npos; }));
+}
+
+UAM_TEST(CopilotNativeRemotePieceReceiptsStayUntilTheirOutputIsAcknowledged)
+{
+	CopilotProtocolFixture fixture(4);
+	fixture.StartTurn();
+	fixture.Session().remote_output_delivery_token = "delivery";
+	fixture.Chat().remote_process_exists = true;
+	fixture.Chat().remote_delivered_stdout_cursor = 100;
+	fixture.Emit("assistant.message_delta", {{"messageId", "message"}, {"deltaContent", "Hello"}});
+	fixture.Emit("session.idle", nlohmann::json::object());
+	const auto& receipts = fixture.Chat().messages.back().provider_event_ids;
+	(void)fixture.runtime.OnAcpPollNativeModelOptions(fixture.app, fixture.Session(), fixture.Chat());
+	UAM_ASSERT_EQ(receipts.size(), std::size_t{1});
+	// Saved with its new position, but the acknowledgement itself is still waiting.
+	fixture.Session().pending_remote_output_ack_line = "ack";
+	fixture.Chat().remote_delivered_stdout_cursor = 200;
+	(void)fixture.runtime.OnAcpPollNativeModelOptions(fixture.app, fixture.Session(), fixture.Chat());
+	UAM_ASSERT_EQ(receipts.size(), std::size_t{1});
+	fixture.Session().pending_remote_output_ack_line.clear();
+	(void)fixture.runtime.OnAcpPollNativeModelOptions(fixture.app, fixture.Session(), fixture.Chat());
+	UAM_ASSERT(receipts.empty());
+	UAM_ASSERT(fixture.app.pending_chat_save_at_by_chat_id.contains(fixture.Chat().id));
+}
+
 UAM_TEST(CopilotNativeDurableReceiptsPreventReplayAfterControllerRestart)
 {
 	TempDir root("uam-copilot-receipts");

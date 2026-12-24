@@ -5,6 +5,7 @@
 #include "common/paths/path_utils.h"
 #include "common/platform/platform_services.h"
 #include "common/provider/provider_ids.h"
+#include "common/provider/provider_setup_copies.h"
 #include "common/utils/hash_utils.h"
 #include "common/utils/io_utils.h"
 #include "common/utils/string_utils.h"
@@ -1101,6 +1102,7 @@ namespace uam
 		    uam::hashing::Fnv1a64(chat_id + "\n" + provider));
 		const std::string native_id = "uam-" + key;
 		adapter.directory = data_root / "runtime" / "agent-adapters" / key;
+		provider_setup_copies::MarkUsed(adapter.directory);
 		// Rewritten from the captured snapshot on every launch, so these are reconstructible launch files:
 		// a durable sync here would block prompt admission on the UI thread (#526).
 		if (uam::paths::IsLinkOrReparsePointNoThrow(adapter.directory) ||

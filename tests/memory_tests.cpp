@@ -4,6 +4,7 @@
 #include "common/memory/memory_entry_format.h"
 #include "common/memory/memory_levels.h"
 #include "common/memory/memory_policy.h"
+#include "common/memory/memory_recall_preview.h"
 #include "common/memory/memory_worker_failure_pause.h"
 #include "common/runtime/provider_cli_compatibility_service.h"
 #include "common/provider/provider_setup.h"
@@ -465,7 +466,11 @@ UAM_TEST(RemoteWorkspaceMemoryNeverUsesAControllerPathCollision)
 	MemoryLibraryService::Scope scope;
 	UAM_ASSERT(!MemoryLibraryService::ResolveScope(app, "folder", folder.id, scope, &error));
 	UAM_ASSERT(error.find("SSH host") != std::string::npos);
-	UAM_ASSERT(!MemoryLibraryService::ResolveScope(app, "all", "", scope, &error));
+	UAM_ASSERT(MemoryLibraryService::ResolveScope(app, "all", "", scope, &error));
+	UAM_ASSERT(scope.remote_scopes.empty());
+	UAM_ASSERT_EQ(scope.unavailable.size(), static_cast<std::size_t>(1));
+	UAM_ASSERT_EQ(scope.unavailable.front().folder_id, folder.id);
+	UAM_ASSERT(scope.unavailable.front().error.find("SSH host") != std::string::npos);
 	ExecutionHost remote_host;
 	remote_host.id = folder.execution_host_id;
 	remote_host.ssh_alias = "fixture";
@@ -1285,6 +1290,97 @@ UAM_TEST(MemoryLibraryServiceAllScopeReadRoutesByOwningScope)
 	UAM_ASSERT(!MemoryLibraryService::ReadEntryContent(all, "remote:unknown:" + all_id, content, &error));
 	UAM_ASSERT(error.find("SSH workspace") != std::string::npos);
 	UAM_ASSERT(content.empty());
+}
+
+#if !defined(_WIN32)
+UAM_TEST(MemoryLibraryServiceUnavailableHostLeavesEveryOtherMemoryListed)
+{
+	TempDir temp("uam-memory-library-offline-host");
+	const fs::path ssh = temp.root / "ssh";
+	const fs::path attempts = temp.root / "attempts";
+	UAM_ASSERT(uam::io::WriteTextFile(ssh, "#!/bin/sh\necho attempt >> '" + attempts.string() + "'\necho 'host is down' >&2\nexit 255\n"));
+	fs::permissions(ssh, fs::perms::owner_read | fs::perms::owner_write | fs::perms::owner_exec);
+	ScopedEnvVar path("PATH", temp.root.string() + ":/usr/bin:/bin");
+	uam::AppState app;
+	app.data_root = temp.root / "data";
+	for (const std::string id : {"offline-one", "offline-two"})
+	{
+		ExecutionHost host;
+		host.id = id; host.label = id; host.transport = "ssh"; host.ssh_alias = id; host.platform = "linux";
+		app.settings.execution_hosts.push_back(host);
+		for (const std::string workspace : {"first", "second"})
+		{
+			ChatFolder folder;
+			folder.id = id + "-" + workspace; folder.title = workspace; folder.directory = "/srv/" + workspace; folder.execution_host_id = id;
+			app.folders.push_back(folder);
+		}
+	}
+	MemoryLibraryService::Scope global;
+	std::string error;
+	UAM_ASSERT(MemoryLibraryService::ResolveScope(app, "global", "", global, &error));
+	UAM_ASSERT(MemoryLibraryService::CreateEntry(global, {"Lessons/User_Lessons", "Local entry", "Local memory body.", "", "", "high", ""}, nullptr, &error));
+
+	MemoryLibraryService::Scope all;
+	UAM_ASSERT(MemoryLibraryService::ResolveScope(app, "all", "", all, &error));
+	std::vector<MemoryLibraryService::Failure> failures;
+	const std::vector<MemoryLibraryService::Entry> entries = MemoryLibraryService::ListEntries(all, &error, &failures);
+	UAM_ASSERT(error.empty());
+	UAM_ASSERT_EQ(entries.size(), static_cast<std::size_t>(1));
+	UAM_ASSERT_EQ(entries.front().title, std::string("Local entry"));
+	UAM_ASSERT_EQ(failures.size(), static_cast<std::size_t>(4));
+	for (const MemoryLibraryService::Failure& failure : failures) UAM_ASSERT(!failure.error.empty() && failure.label.find("offline-") != std::string::npos);
+	const std::string both = ReadFile(attempts);
+
+	// A host's workspaces share its one connection: another workspace adds no wait.
+	all.remote_scopes.resize(1);
+	fs::remove(attempts);
+	failures.clear();
+	(void)MemoryLibraryService::ListEntries(all, &error, &failures);
+	UAM_ASSERT_EQ(failures.size(), static_cast<std::size_t>(1));
+	UAM_ASSERT_EQ(both.size(), ReadFile(attempts).size() * 2);
+
+	std::stop_source stopped;
+	stopped.request_stop();
+	fs::remove(attempts);
+	(void)MemoryLibraryService::ListEntries(all, &error, &failures, stopped.get_token());
+	UAM_ASSERT(!fs::exists(attempts));
+}
+#endif
+
+UAM_TEST(MemoryLibraryServiceKeepsAMemoryThatIsNotUtf8Usable)
+{
+	TempDir temp("uam-memory-library-legacy-text");
+	uam::AppState app;
+	app.data_root = temp.root / "data";
+	app.settings.memory_recall_budget_bytes = 2048;
+	const fs::path category = MemoryService::CategoryPath(MemoryService::GlobalMemoryRoot(app.data_root), "Lessons/User_Lessons");
+	fs::create_directories(category);
+	const std::string saved = "# Caf\xE9\n\nScope: global\nCategory: Lessons/User_Lessons\n\n## Memory\nThe caf\xE9 preference.\n";
+	UAM_ASSERT(uam::io::WriteTextFile(category / "legacy.md", saved));
+	UAM_ASSERT(uam::io::WriteTextFile(category / "long.md", "# Long\n\nCategory: Lessons/User_Lessons\n\n## Memory\nPreference " + std::string(400, '\xE9')));
+
+	MemoryLibraryService::Scope scope;
+	std::string error;
+	UAM_ASSERT(MemoryLibraryService::ResolveScope(app, "global", "", scope, &error));
+	const std::vector<MemoryLibraryService::Entry> entries = MemoryLibraryService::ListEntries(scope, &error);
+	UAM_ASSERT_EQ(entries.size(), static_cast<std::size_t>(2));
+	std::string content;
+	for (const MemoryLibraryService::Entry& entry : entries)
+	{
+		UAM_ASSERT(!nlohmann::json(entry.title + entry.preview).dump().empty());
+		UAM_ASSERT(MemoryLibraryService::ReadEntryContent(scope, entry.id, content, &error));
+		UAM_ASSERT(!nlohmann::json(content).dump().empty());
+	}
+	ChatSession chat;
+	chat.id = "legacy";
+	chat.memory_enabled = true;
+	chat.workspace_directory = (temp.root / "workspace").string();
+	const std::string preface = MemoryService::BuildRecallPreface(app, chat, "Which preference applies?");
+	UAM_ASSERT(preface.find("The caf\xEF\xBF\xBD preference.") != std::string::npos);
+	UAM_ASSERT(!nlohmann::json(preface).dump().empty());
+	UAM_ASSERT_EQ(ReadFile(category / "legacy.md"), saved);
+	std::ifstream long_file(category / "long.md", std::ios::binary);
+	UAM_ASSERT(uam::memory::ReadFactPreview(long_file).size() <= 320);
 }
 
 UAM_TEST(MemoryLibraryServiceAllScopeAggregatesKnownRootsAndDedupes)

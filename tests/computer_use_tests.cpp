@@ -24,10 +24,46 @@ UAM_TEST(ComputerUseMcpUsesNestedCompanionWhenPackaged)
 	UAM_ASSERT(fs::create_directories(companion.parent_path()));
 	std::ofstream(companion).put('\n');
 #if defined(__APPLE__)
-	UAM_ASSERT_EQ(uam::computer_use::ResolveMcpExecutablePath(current), companion.string());
+	UAM_ASSERT_EQ(uam::computer_use::ResolveMcpExecutablePath(current), uam::paths::Utf8PathString(companion));
 	fs::remove(companion);
 #endif
-	UAM_ASSERT_EQ(uam::computer_use::ResolveMcpExecutablePath(current), current.string());
+	UAM_ASSERT_EQ(uam::computer_use::ResolveMcpExecutablePath(current), uam::paths::Utf8PathString(current));
+
+	const fs::path accented = temp.root / uam::paths::PathFromUtf8("Jos\xC3\xA9 \xE6\x97\xA5\xE6\x9C\xAC/uam.exe");
+	const std::string resolved = uam::computer_use::ResolveMcpExecutablePath(accented);
+	UAM_ASSERT(resolved.ends_with("Jos\xC3\xA9 \xE6\x97\xA5\xE6\x9C\xAC/uam.exe") || resolved.ends_with("Jos\xC3\xA9 \xE6\x97\xA5\xE6\x9C\xAC\\uam.exe"));
+	UAM_ASSERT_EQ(nlohmann::json::parse(nlohmann::json{{"command", resolved}}.dump())["command"], nlohmann::json(resolved));
+	// Narrow path text is not UTF-8 on Windows, so neither launch path may use it.
+	const std::string source = ReadFile(fs::path(__FILE__).parent_path().parent_path() / "src/computer_use/computer_use_mcp_config.cpp");
+	UAM_ASSERT(!source.empty() && source.find(".string()") == std::string::npos);
+}
+
+UAM_TEST(SessionSetupThatCannotBeWrittenAsJsonEndsTheStartInsteadOfRepeating)
+{
+	TempDir temp("uam-setup-exception");
+	uam::AppState app;
+	app.data_root = temp.root;
+	app.settings.computer_use_globally_enabled = true;
+	uam::execution_hosts::Normalize(app.settings.execution_hosts);
+	ChatSession chat;
+	chat.id = "unwritable-setup";
+	chat.provider_id = "gemini-cli";
+	chat.title = "bad\xF6";
+	chat.computer_use_enabled = true;
+	chat.workspace_directory = uam::paths::Utf8PathString(temp.root);
+	app.chats.push_back(chat);
+	uam::AcpSessionState session;
+	session.chat_id = chat.id;
+	session.provider_id = chat.provider_id;
+	session.protocol_kind = "gemini-acp";
+	session.process_execution_host_id = "local";
+	session.running = true;
+	session.initialized = true;
+	session.queued_user_prompts.push_back({.text = "Keep this", .id = "queued"});
+	UAM_ASSERT(!uam::acp_detail::SendSessionSetupIfReady(app, session, app.chats.front()));
+	UAM_ASSERT_EQ(session.last_error, std::string("UAM could not prepare the provider session, so no task input was sent."));
+	UAM_ASSERT(!session.running); // Polling does not repeat it.
+	UAM_ASSERT(session.queue_held && session.queued_user_prompts.size() == 1);
 }
 
 UAM_TEST(ComputerUseBackendPreferenceAndEffectiveRoutingAreConservative)

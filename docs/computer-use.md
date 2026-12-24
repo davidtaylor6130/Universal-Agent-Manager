@@ -32,6 +32,8 @@ When UAM itself ends control, because the window closed, its application is no l
 
 An answer belongs to the application, not to a window title or a running process.
 
+Computer Use works wherever UAM is installed, including a folder whose path has spaces, accents or other non-English characters.
+
 UAM knows an application is part of the task only from messages sent in Chat. In CLI View the agent can use applications named in the last Computer Use message sent from Chat, and submitting new terminal input counts as the next message for a Deny. A message queued before Computer Use was turned on does not reset a Deny; the one after it does.
 
 The card is answered on the computer. The [phone](phone-access.md) shows it with the note to answer there, and UAM refuses an Allow or a Deny sent from the phone.

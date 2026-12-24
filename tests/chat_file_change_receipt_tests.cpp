@@ -31,7 +31,7 @@ namespace
 
 UAM_TEST(ChatFileReceiptsPreserveHistoricalPatchIdentityAndRenameDeleteEvidence)
 {
-	const nlohmann::json rename = {{"path", "src/old.cpp"}, {"diff", "recorded rename patch"}, {"kind", {{"type", "update"}, {"movePath", "src/new.cpp"}}}};
+	const nlohmann::json rename = {{"path", "src/old.cpp"}, {"diff", "recorded rename patch"}, {"kind", {{"type", "update"}, {"move_path", "src/new.cpp"}}}};
 	const nlohmann::json deletion = {{"path", "removed.cpp"}, {"diff", "-deleted\n"}, {"kind", {{"type", "delete"}}}};
 	ChatSession chat = ReceiptChat(nlohmann::json::array({ReceiptChange("/workspace/src/main.cpp"), rename, deletion}));
 	const auto result = uam::ChatFileChangeReceiptService::Extract(chat, "/workspace");
@@ -52,6 +52,20 @@ UAM_TEST(ChatFileReceiptsPreserveHistoricalPatchIdentityAndRenameDeleteEvidence)
 	other.id = "other-chat";
 	UAM_ASSERT_EQ(uam::ChatFileChangeReceiptService::Extract(other, "/workspace").receipts.front().chat_id, other.id);
 	UAM_ASSERT_EQ(uam::ChatFileChangeReceiptService::Extract(chat, "/workspace").receipts.front().patch, first.patch);
+}
+
+UAM_TEST(ChatFileReceiptsReadBothRenameSpellingsAndOmitOutsideDestinations)
+{
+	for (const char* field : {"move_path", "movePath"})
+	{
+		const auto change = [&](const nlohmann::json& destination)
+		{ return nlohmann::json{{"path", "src/old.cpp"}, {"diff", "@@ -1 +1 @@\n-a\n+b\n"}, {"kind", {{"type", "update"}, {field, destination}}}}; };
+		const auto result = uam::ChatFileChangeReceiptService::Extract(ReceiptChat(nlohmann::json::array({change("/workspace/src/new.cpp"), change("../outside.cpp"), change(nullptr)})), "/workspace");
+		UAM_ASSERT_EQ(result.receipts.size(), std::size_t{2});
+		UAM_ASSERT_EQ(result.omitted_count, std::size_t{1});
+		UAM_ASSERT_EQ(result.receipts[0].workspace_relative_destination, std::string("src/new.cpp"));
+		UAM_ASSERT(result.receipts[1].workspace_relative_destination.empty());
+	}
 }
 
 UAM_TEST(ChatFileReceiptsNeverAttributeReadLinksShellOrUncompletedEdits)

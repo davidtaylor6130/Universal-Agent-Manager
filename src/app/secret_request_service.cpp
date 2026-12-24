@@ -155,9 +155,10 @@ namespace uam
 		AcpUserInputQuestionState question;
 		question.id = "secretRequest";
 		question.header = "Secret";
-		// The phone and any client without the secret card read only this sentence: it cannot answer.
+		// A client without the secret card reads only this sentence, and masks anything typed below it: it cannot answer.
 		question.question = provider + " asks for a secret: " + label + ". Answer it on the computer.";
 		question.is_other = false;
+		question.is_secret = true;
 		input.questions.push_back(std::move(question));
 		const SecretDeliveryTarget target = Target(app, capability);
 		nlohmann::json host = nullptr;

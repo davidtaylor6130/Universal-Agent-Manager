@@ -79,6 +79,33 @@ describe('AppShell', () => {
     })
   })
 
+  it('says once which unused worktrees hold work and why, and opens the page that asks', async () => {
+    const question = { id: 'one', state: 's1', folder: '/data/worktrees/one', source: '/repo', branch: 'uam/one', chatId: '', changed: ['a.txt'], changedCount: 1, ignored: [], ignoredCount: 0, commits: 2, snapshot: false, shared: false, submodules: false, savedCopy: false, told: false }
+    const answers: unknown[] = []
+    useAppStore.setState({ updateChecksEnabled: false, worktreeCleanup: { questions: [question, { ...question, id: 'told', told: true }], saved: [] } })
+    window.cefQuery = ({ request, onSuccess }) => { const { action, payload } = JSON.parse(request); if (action === 'answerWorktreeCleanup') answers.push(payload); onSuccess('{}') }
+    const host = document.createElement('div'); document.body.append(host)
+    const root = createRoot(host)
+    try {
+      await act(async () => root.render(<AppShell />))
+      const alerts = () => Array.from(host.querySelectorAll('[data-testid="transient-alert"]')).filter((alert) => alert.textContent?.includes('An unused worktree still holds work'))
+      expect(alerts()).toHaveLength(1)
+      expect(host.querySelector('[role="alertdialog"]')).toBeNull()
+      expect(answers).toEqual([{ id: 'one', state: 's1', answer: 'told' }])
+      act(() => useAppStore.setState({ worktreeCleanup: { questions: [{ ...question }], saved: [] } }))
+      expect(alerts()).toHaveLength(1)
+      expect(answers).toHaveLength(1)
+      await act(async () => (host.querySelector('[data-notification-bell]') as HTMLButtonElement).click())
+      const row = Array.from(host.querySelectorAll<HTMLElement>('.uam-np-row')).find((entry) => entry.textContent?.includes('An unused worktree still holds work'))!
+      expect(row.textContent).toContain('one: 1 changed file, 2 commits on no other branch')
+      await act(async () => row.querySelector<HTMLButtonElement>('button[aria-label="Review"]')!.click())
+      expect(useAppStore.getState().isSettingsOpen).toBe(true)
+    } finally {
+      act(() => root.unmount()); host.remove(); delete window.cefQuery
+      useAppStore.setState({ isSettingsOpen: false, requestedSettingsSection: null, worktreeCleanup: { questions: [], saved: [] } })
+    }
+  })
+
   it('names what a deletion could not remove, retries it once and withdraws the notice when it finishes', async () => {
     const message = 'Some deleted items could not be removed yet'
     const pending = { detail: 'Chat “Alpha”: /home/me/.gemini/tmp/a belongs to another user.', attempt: 1, retrying: false }

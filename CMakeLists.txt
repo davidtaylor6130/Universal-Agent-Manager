@@ -1478,9 +1478,15 @@ if(UAM_ENABLE_COMPUTER_USE)
   else()
     set(_uam_gemini_policy_command COMMAND ${CMAKE_COMMAND} -E rm -f "${UAM_RESOURCE_DEST}/gemini-policy.toml")
   endif()
+  # Only the macOS overlay draws this cursor image; Windows clears a copy left by an earlier build.
+  if(APPLE)
+    set(_uam_cursor_command COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/assets/computer-use/SoftwareCursor.png" "${UAM_RESOURCE_DEST}/SoftwareCursor.png")
+  else()
+    set(_uam_cursor_command COMMAND ${CMAKE_COMMAND} -E rm -f "${UAM_RESOURCE_DEST}/SoftwareCursor.png")
+  endif()
   add_custom_command(TARGET universal_agent_manager POST_BUILD
     ${_uam_gemini_policy_command}
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/assets/computer-use/SoftwareCursor.png" "${UAM_RESOURCE_DEST}/SoftwareCursor.png"
+    ${_uam_cursor_command}
     VERBATIM
   )
 endif()
@@ -1502,7 +1508,6 @@ endif()
 # Window icon
 # ---------------------------------------------------------------------------
 
-set(UAM_WINDOW_ICON_BMP "${CMAKE_CURRENT_SOURCE_DIR}/assets/app_icon.bmp")
 # The approved icon tile; assets/app_icon.ico is generated from it, so the window and taskbar match the executable.
 set(UAM_WINDOW_ICON_PNG "${CMAKE_CURRENT_SOURCE_DIR}/assets/app_icon_macos.png")
 set(UAM_BUNDLE_ICON_ICNS "${CMAKE_CURRENT_SOURCE_DIR}/assets/app_icon.icns")
@@ -1514,21 +1519,11 @@ if(APPLE AND UAM_MACOS_BUNDLE)
     COMMENT "Removing stale executable-directory icon asset"
   )
 endif()
-if(EXISTS "${UAM_WINDOW_ICON_BMP}")
-  if(APPLE AND UAM_MACOS_BUNDLE)
-    add_custom_command(TARGET universal_agent_manager POST_BUILD
-      COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${UAM_WINDOW_ICON_BMP}"
-        "$<TARGET_BUNDLE_CONTENT_DIR:universal_agent_manager>/Resources/app_icon.bmp"
-    )
-  else()
-    add_custom_command(TARGET universal_agent_manager POST_BUILD
-      COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${UAM_WINDOW_ICON_BMP}"
-        "$<TARGET_FILE_DIR:universal_agent_manager>/app_icon.bmp"
-    )
-  endif()
-endif()
+# Nothing reads the old bitmap icon any more; clear it from a reused build folder so it cannot be packaged.
+add_custom_command(TARGET universal_agent_manager POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E rm -f "${UAM_RESOURCE_DEST}/app_icon.bmp"
+  VERBATIM
+)
 if(EXISTS "${UAM_WINDOW_ICON_PNG}")
   if(APPLE AND UAM_MACOS_BUNDLE)
     add_custom_command(TARGET universal_agent_manager POST_BUILD
@@ -1709,7 +1704,7 @@ if(UAM_BUILD_TESTS)
       SettingsProviderDefaultsPartialAndScoped SettingsMemoryAndWorkerPartialUpdates SettingsMemoryFenceAndOutcomeProjection SettingsPreferencesStorageAndAvailability
       SettingsRejectPrivilegedAndMalformedUpdates SettingsMcpAndNestedProjectionRedaction SettingsTransferredEnvelopeUsesFinalPolicy
       DesktopConfirmationGatesOnlyLoosening PhoneApprovalsApplyExceptComputerUse ComputerUseIsAnsweredOnlyOnTheDesktop
-      DesktopConfirmationQueueBoundsAndExpiry)
+      PolicySecretEntryTakesOnlyATypedValue DesktopConfirmationQueueBoundsAndExpiry)
     add_test(NAME uam_companion_${companion_case} COMMAND uam_companion_protocol_tests ${companion_case})
   endforeach()
   add_executable(uam_ui_asset_snapshot_tests tests/ui_asset_snapshot_tests.cpp)
@@ -1780,6 +1775,8 @@ if(UAM_BUILD_TESTS)
   endif()
   add_test(NAME uam_native_test_runner
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/native_test_runner_test.py")
+  add_test(NAME uam_cmake_check_scripts
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/cmake_check_scripts_test.py" "${CMAKE_COMMAND}")
   foreach(parent_stop terminate kill)
     add_test(NAME uam_crash_supervisor_parent_${parent_stop}
       COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/app_crash_supervisor_parent_test.py" "$<TARGET_FILE:uam_crash_supervisor_tests>" "${parent_stop}")

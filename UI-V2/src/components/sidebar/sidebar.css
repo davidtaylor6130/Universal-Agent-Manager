@@ -172,7 +172,7 @@
 
 /* Collapsed Active section: one calm warning strip that expands the section. */
 .uam-sb-attention-strip {
-  color: var(--warning);
+  color: var(--warning-text);
   background: var(--warning-dim);
   border: 1px solid color-mix(in srgb, var(--warning) 28%, transparent);
   cursor: pointer;

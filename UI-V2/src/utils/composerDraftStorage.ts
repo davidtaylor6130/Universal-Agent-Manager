@@ -4,6 +4,14 @@ import { sanitizeContextReferences } from './contextReferences'
 import type { Attachment } from '../types/message'
 import { sanitizeAttachment } from '../store/cpp/sanitizers'
 
+/** A composer chip: a finished copy (`ready`), one still being copied, or one whose copy failed. */
+export interface LocalAttachment extends Attachment {
+  status: 'ready' | 'staging' | 'failed'
+  error?: string
+  /** Percentage copied so far, while staging. */
+  progress?: number
+}
+
 export interface ChatComposerDraft {
   text: string
   attachments: Attachment[]
@@ -81,6 +89,7 @@ export function removeComposerDrafts(sessionIds: Iterable<string>): void {
   const ids = Array.from(sessionIds)
   for (const sessionId of ids) {
     chatDraftMemory.delete(sessionId)
+    if (composerAttachments.delete(sessionId)) notifyComposerAttachments()
   }
   const target = storage()
   for (const sessionId of ids) {
@@ -100,6 +109,82 @@ export function removeComposerDrafts(sessionIds: Iterable<string>): void {
   }
 }
 
+// The chips of each open composer. They outlive ChatView, which unmounts on every chat or view switch, so a copy still
+// running keeps its chip, its progress and its removal; the persisted draft holds finished copies only.
+const composerAttachments = new Map<string, readonly LocalAttachment[]>()
+const composerAttachmentListeners = new Set<() => void>()
+const NO_ATTACHMENTS: readonly LocalAttachment[] = []
+const notifyComposerAttachments = () => { for (const listener of [...composerAttachmentListeners]) listener() }
+
+export function subscribeComposerAttachments(listener: () => void): () => void {
+  composerAttachmentListeners.add(listener)
+  return () => { composerAttachmentListeners.delete(listener) }
+}
+
+export function composerAttachmentsFor(sessionId: string): readonly LocalAttachment[] {
+  return composerAttachments.get(sessionId) ?? NO_ATTACHMENTS
+}
+
+export function readyAttachments(attachments: readonly LocalAttachment[]): Attachment[] {
+  return attachments.filter((item) => item.status === 'ready').map(({ status: _status, error: _error, progress: _progress, ...item }) => item)
+}
+
+/** For a composer that is mounting: finished copies follow the saved draft, unfinished and failed ones keep their chip and place. */
+export function restoreComposerAttachments(sessionId: string): void {
+  const saved = readChatComposerDraft(sessionId).attachments
+  const kept = composerAttachmentsFor(sessionId).filter((item) => item.status !== 'ready' || saved.some((candidate) => candidate.id === item.id))
+  composerAttachments.set(sessionId, [
+    ...kept,
+    ...saved.filter((item) => !kept.some((candidate) => candidate.id === item.id)).map((item) => ({ ...item, status: 'ready' as const })),
+  ])
+}
+
+export function updateComposerAttachments(sessionId: string, update: (current: readonly LocalAttachment[]) => readonly LocalAttachment[]): void {
+  const before = composerAttachmentsFor(sessionId)
+  const after = update(before)
+  composerAttachments.set(sessionId, after)
+  // A removed copy leaves the saved draft at once, so a composer that mounts next cannot bring it back.
+  const removed = before.filter((item) => item.status === 'ready' && !after.some((candidate) => candidate.id === item.id))
+  const draft = removed.length > 0 ? readChatComposerDraft(sessionId) : undefined
+  if (draft?.attachments.some((item) => removed.some((gone) => gone.id === item.id)))
+    writeChatComposerDraft(sessionId, { ...draft, attachments: draft.attachments.filter((item) => !removed.some((gone) => gone.id === item.id)) })
+  notifyComposerAttachments()
+}
+
+/** Native reports how far each large copy has got; it reaches the chip whether or not its composer is mounted. */
+function onAttachmentProgress(event: Event): void {
+  const detail = (event as CustomEvent<{ chatId?: string; attachmentId?: string; copiedBytes?: number; totalBytes?: number }>).detail
+  if (!detail?.chatId || !detail.attachmentId || !detail.totalBytes) return
+  const progress = Math.min(100, Math.floor(((detail.copiedBytes ?? 0) / detail.totalBytes) * 100))
+  const target = composerAttachmentsFor(detail.chatId).find((item) => item.id === detail.attachmentId)
+  if (target?.status !== 'staging' || target.progress === progress) return
+  updateComposerAttachments(detail.chatId, (current) => current.map((item) => item.id === detail.attachmentId ? { ...item, progress } : item))
+}
+
+export function beginStagingAttachments(sessionId: string, pending: readonly LocalAttachment[]): void {
+  // Adding the same listener again is a no-op.
+  window.addEventListener('uam-attachment-progress', onAttachmentProgress)
+  updateComposerAttachments(sessionId, (current) => [...current, ...pending])
+}
+
+/** Swaps each chip that is still there for its finished copy, and saves those copies in the chat's draft. */
+export function finishStagingAttachments(sessionId: string, staged: readonly Attachment[]): void {
+  const wanted = staged.filter((item) => composerAttachmentsFor(sessionId).some((chip) => chip.id === item.id))
+  if (wanted.length === 0) return
+  const draft = readChatComposerDraft(sessionId)
+  writeChatComposerDraft(sessionId, { ...draft, attachments: [...draft.attachments, ...wanted.filter((item) => !draft.attachments.some((saved) => saved.id === item.id))] })
+  updateComposerAttachments(sessionId, (current) => current.map((chip) => {
+    const copy = wanted.find((item) => item.id === chip.id)
+    return copy ? { ...copy, status: 'ready' as const } : chip
+  }))
+}
+
+/** Marks the chips failed. False when every one was already removed: that copy was cancelled on purpose. */
+export function failStagingAttachments(sessionId: string, ids: readonly string[], error: string): boolean {
+  if (!composerAttachmentsFor(sessionId).some((chip) => ids.includes(chip.id))) return false
+  updateComposerAttachments(sessionId, (current) => current.map((chip) => ids.includes(chip.id) ? { ...chip, status: 'failed' as const, error } : chip))
+  return true
+}
 
 // Successful admission owns the submitted snapshot even if its composer has remounted.
 const acknowledgementListeners = new Set<(sessionId: string, createdAt: number, submitted: ChatComposerDraft) => void>()

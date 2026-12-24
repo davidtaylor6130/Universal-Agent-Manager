@@ -6,6 +6,7 @@
 #include "app/markdown_store_service.h"
 #include "app/memory_service.h"
 #include "common/provider/provider_setup.h"
+#include "common/provider/provider_setup_copies.h"
 #include "common/provider/gemini_options.h"
 #include "common/config/central_provider_configuration.h"
 #include "common/config/execution_host_config.h"
@@ -38,11 +39,10 @@ namespace uam
 		    (checked_version == "1.17.20" || checked_version == "1.18.35");
 	}
 
-	/// <summary>Compile native launch resources; preserve the queued agent instructions when supplied. SSH receives bytes and unresolved secret references.</summary>
-	inline bool PrepareProviderConfiguration(const std::filesystem::path& data_root, const AppSettings& settings,
+	inline bool CompileProviderConfiguration(const std::filesystem::path& data_root, const AppSettings& settings,
 	    const ChatSession& chat, const ExecutionHost& host, const std::filesystem::path& workspace,
-	    ProviderConfigurationBundle& bundle, std::string& error, const std::string* selected_agent_instructions = nullptr,
-	    std::string_view checked_provider_version = {}, bool require_session_mcp_configuration = false, bool host_instructions_in_prompt = false)
+	    ProviderConfigurationBundle& bundle, std::string& error, const std::string* selected_agent_instructions,
+	    std::string_view checked_provider_version, bool require_session_mcp_configuration, bool host_instructions_in_prompt)
 	{
 		bundle = {};
 		// Source workspace settings follow isolated worktrees; the active workspace can override them.
@@ -223,6 +223,8 @@ namespace uam
 				}
 			}
 			if (!host_instructions_in_prompt && host.instruction_text && !host.instruction_text->empty()) instructions += "\n\n" + *host.instruction_text;
+			// Instruction files are the user's own; text that is not UTF-8 must still reach a provider that takes JSON.
+			instructions = strings::ReplaceInvalidUtf8(std::move(instructions));
 			if (instructions.size() > provider_setup::kMaxFileBytes)
 			{ error = "Combined provider instructions exceed 2 MiB."; return false; }
 			bundle.files["AGENTS.md"] = std::move(instructions);
@@ -271,10 +273,14 @@ namespace uam
 		if (gemini_thinking_override) bundle.manifest["geminiThinking"] = {{"model", chat.model_id}, {"effort", chat.reasoning_effort}, {"cliVersion", checked_provider_version}};
 		for (const auto& [name, bytes] : bundle.files)
 			bundle.manifest["files"][name] = {{"size", bytes.size()}, {"digest", provider_setup::Digest(bytes)}, {"executable", executable_files.contains(name)}};
+		// Memories of different workspaces can share a file name; deleting one removes only its own copies.
+		if (std::ranges::any_of(bundle.files, [](const std::pair<const std::string, std::string>& file) { return file.first.starts_with("memory/workspace/"); }))
+			bundle.manifest["memoryWorkspace"] = strings::ReplaceInvalidUtf8(uam::paths::Utf8PathString(uam::paths::NormalizeExistingPath(MemoryService::LocalMemoryRoot(workspace))));
 		std::string memory_manifest_error;
 		if (memory_resources_added && !provider_setup::ValidateManifest(bundle.manifest, memory_manifest_error))
 		{
 			// Optional memory must not turn an otherwise valid launch into a manifest-limit failure.
+			bundle.manifest.erase("memoryWorkspace");
 			for (std::map<std::string, std::string>::iterator file = bundle.files.begin(); file != bundle.files.end();)
 			{
 				if (!file->first.starts_with("memory/")) { ++file; continue; }
@@ -296,17 +302,21 @@ namespace uam
 			    " progressiveMcp=" + (open_code_discovery ? "applied" : "not-applied") + " mcpServers=" + std::to_string(servers.size()) + " [" + names + "]" +
 			    " instructionsBytes=" + std::to_string(instructions == bundle.files.end() ? 0 : instructions->second.size()));
 		}
-		// A link above the data folder is the user's own path; links below it stay refused.
-		std::filesystem::path resolved_data_root = data_root;
-		std::error_code resolve_error;
-		if (!provider_setup::NoSymlinks(data_root))
+		bundle.local_directory = provider_setup_copies::Root(data_root) / provider_setup::Digest(bundle.manifest.dump());
+		// Deleting a memory shortens the index in this copy; if the same memory is saved again, the full index is installed again.
+		if (const auto index = bundle.files.find("memory/index.md"); index != bundle.files.end())
 		{
-			const std::filesystem::path resolved = std::filesystem::weakly_canonical(data_root, resolve_error);
-			if (!resolve_error) resolved_data_root = resolved;
+			const std::filesystem::path installed = bundle.local_directory / "memory" / "index.md";
+			std::string bytes;
+			std::string read_error;
+			std::error_code ec;
+			if (uam::paths::PathExistsNoThrow(installed) && provider_setup::ReadFile(installed, bytes, read_error) && bytes != index->second) std::filesystem::remove(installed, ec);
 		}
-		bundle.local_directory = resolved_data_root / "runtime" / "provider-setup" / provider_setup::Digest(bundle.manifest.dump());
 		std::vector<std::string> missing;
 		if (!provider_setup::Prepare(bundle.local_directory, bundle.manifest, missing, error)) return false;
+		// Marks the copy as used now, so upkeep never takes one that this launch is about to run with.
+		std::error_code used_error;
+		std::filesystem::last_write_time(bundle.local_directory / "owner.json", std::filesystem::file_time_type::clock::now(), used_error);
 		// Prepare fully verified the existing bundle directory; each install still checks every component below it.
 		for (const std::string& name : missing)
 		{
@@ -321,5 +331,30 @@ namespace uam
 			}
 		}
 		return true;
+	}
+
+	/// <summary>Compile native launch resources; preserve the queued agent instructions when supplied. SSH receives bytes and unresolved secret references.</summary>
+	/// <param name="setup_copy">Keeps upkeep out of the installed copy until the caller has applied it; pass it wherever the copy is applied on this computer.</param>
+	inline bool PrepareProviderConfiguration(const std::filesystem::path& data_root, const AppSettings& settings,
+	    const ChatSession& chat, const ExecutionHost& host, const std::filesystem::path& workspace,
+	    ProviderConfigurationBundle& bundle, std::string& error, const std::string* selected_agent_instructions = nullptr,
+	    std::string_view checked_provider_version = {}, bool require_session_mcp_configuration = false, bool host_instructions_in_prompt = false,
+	    std::shared_lock<std::shared_mutex>* setup_copy = nullptr)
+	{
+		std::shared_lock<std::shared_mutex> lock(provider_setup_copies::Mutex());
+		bool prepared = false;
+		// One unusable resource stops this launch with its reason; an escaped exception would also hold up every other chat.
+		try
+		{
+			prepared = CompileProviderConfiguration(data_root, settings, chat, host, workspace, bundle, error, selected_agent_instructions,
+			    checked_provider_version, require_session_mcp_configuration, host_instructions_in_prompt);
+		}
+		catch (const std::exception& exception)
+		{
+			diagnostics::Write("[central-config] Setup preparation failed: " + provider_setup::ValidText(exception.what()));
+			error = "The provider's setup could not be prepared because one of its files has a name or text UAM cannot use.";
+		}
+		if (prepared && setup_copy != nullptr) *setup_copy = std::move(lock);
+		return prepared;
 	}
 }

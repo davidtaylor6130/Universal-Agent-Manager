@@ -2279,6 +2279,8 @@ button.uam-commit-check { cursor: pointer; }
 .uam-field--select { height: 34px; padding-right: 6px; cursor: pointer; }
 
 .uam-field--area { height: auto; padding: 8px 9px; line-height: 1.5; resize: vertical; }
+/* Starts at four lines (12px × 1.5 leading × 4, plus padding and border) and grows with its text. */
+.uam-field--grow { field-sizing: content; width: 100%; min-height: calc(var(--fs-sm) * 6 + 18px); }
 
 /* ── Composer "+" menu ──────────────────────────────────────── */
 .uam-composer-plus svg { transition: transform var(--dur-base) var(--ease-out-soft); }

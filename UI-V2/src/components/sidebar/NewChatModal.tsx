@@ -13,7 +13,7 @@ import { SelectionGrid } from '../shared/SelectionGrid'
 import { WorkspacePicker } from './WorkspacePicker'
 import { newChatInitialProviderId, newChatModelCatalog, newChatModelChoice, newChatStructuredBlocked, newChatWorkspaceKey } from './newChatDefaults'
 import { StatusIndicator } from '../shared/StatusIndicator'
-import { COPILOT_CLI_PROVIDER_ID, OPENCODE_CLI_PROVIDER_ID, providerDisabledOn } from '../../utils/providerMetadata'
+import { COPILOT_CLI_PROVIDER_ID, OPENCODE_CLI_PROVIDER_ID, missingCliMessage, providerDisabledOn } from '../../utils/providerMetadata'
 import { Button, Card, IconButton, MenuSelect, Notice, Overlay, FieldError } from '../ui'
 import { reasoningEffortForModel } from '../chat/modelOptions'
 import { ModelPickerContent } from '../chat/ModelPickerContent'
@@ -239,8 +239,7 @@ export function NewChatModal({ onCreated }: { onCreated?: () => void }) {
       if (provider.supportsStructured === false) issues.push(provider.supportsCli !== false ? 'This provider supports terminal chat only.' : 'This provider does not support structured chat. Choose another provider or check Settings.')
       if (provider.supportsCli === false && provider.supportsStructured === false) issues.push('This provider does not support terminal chat. Choose another provider or check Settings.')
       if (routingMode !== 'automatic' && !isRemote && (provider.supportsStructured !== false || readiness) && (['checking', 'installing', 'known-incompatible', 'unavailable'].includes(status) || Boolean(readiness?.checkError))) {
-        // Native reports a confirmed-missing CLI with its generic check-failure text.
-        const message = confirmedUnavailable ? `${provider.name} is not installed or not on PATH.` : status === 'installing' ? 'Installing the provider CLI.' : readiness?.checkError || readiness?.message || ({
+        const message = status === 'installing' ? 'Installing the provider CLI.' : readiness?.checkError || readiness?.message || ({
           unknown: 'Provider readiness has not been checked.',
           checking: 'Checking provider compatibility.',
           installing: 'Installing the provider CLI.',
@@ -250,7 +249,7 @@ export function NewChatModal({ onCreated }: { onCreated?: () => void }) {
           unavailable: 'The provider CLI is unavailable.',
         } as Record<string, string>)[status]
         readinessOnlyInforms = status === 'checking' || checkFailed
-        issues.push(status === 'checking' ? message : `${message}${provider.id === COPILOT_CLI_PROVIDER_ID && status === 'known-incompatible' ? ' Terminal fallback is also unavailable.' : ''} Check Settings > CLI Version.`)
+        issues.push(confirmedUnavailable ? missingCliMessage(provider.name) : status === 'checking' ? message : `${message}${provider.id === COPILOT_CLI_PROVIDER_ID && status === 'known-incompatible' ? ' Terminal fallback is also unavailable.' : ''} Check Settings > CLI Version.`)
       }
     }
     return { structuredBlocked, terminalBlocked, issues, blockingIssue: issues[issues.length - (readinessOnlyInforms ? 2 : 1)] }
@@ -262,7 +261,7 @@ export function NewChatModal({ onCreated }: { onCreated?: () => void }) {
   const providerBlocksCreate = availability.structuredBlocked && availability.terminalBlocked
 
   const handleCreate = async () => {
-    if (creatingChatRef.current || !canCreate || (structuredCreationBlocked && terminalCreationBlocked)) return
+    if (creatingChatRef.current || !canCreate || vcsUndecided || (structuredCreationBlocked && terminalCreationBlocked)) return
     creatingChatRef.current = true
     setCreatingChat(true)
     setChatError('')
@@ -309,6 +308,7 @@ export function NewChatModal({ onCreated }: { onCreated?: () => void }) {
   const svnBranchesAvailable = isCefContext() && routingMode === 'explicit' && svnEnabled && Boolean(selectedFolder?.id) && !newChatWorktreeContext && !sourceContextInvalid
   const selectedSvnBranch = svnBranchesAvailable && svnBranchChoice?.scope === branchScope ? svnBranchChoice.branch : undefined
   useEffect(() => { setBranchChoice(null) }, [branchScope])
+  const [vcsUndecided, setVcsUndecided] = useState(false)
 	const cachedAcp = newChatModelCatalog({ sessions, providerModelCatalogs, acpBindingBySessionId }, providerId, executionHostId, selectedWorkspace, selectedExecutionHost?.platform)
 	const { modelOptions, selectedModelId, reasoningOptions, effort: createEffort } = newChatModelChoice(cachedAcp, selectedProvider ?? undefined, providerId, modelId, reasoningEffort, providerChatDefaults[providerId])
   useEffect(() => {
@@ -326,7 +326,8 @@ export function NewChatModal({ onCreated }: { onCreated?: () => void }) {
   // Every disabled Create names its cause in the footer. A stale worktree choice already shows its error there.
   const createBlockedFault = hostIssue || (providerBlocksCreate ? availability.blockingIssue ?? 'This provider cannot create chats here. Choose another provider.' : '')
   const createBlockedReason = sourceContextInvalid ? '' : createBlockedFault || remoteWorkspaceIssue ||
-    (!isRemote && !canCreate ? selectedFolder ? 'This workspace has no folder. Choose another workspace.' : 'Choose a workspace to create this chat.' : '')
+    (!isRemote && !canCreate ? selectedFolder ? 'This workspace has no folder. Choose another workspace.' : 'Choose a workspace to create this chat.' : '') ||
+    (vcsUndecided ? 'Choose Git or SVN first.' : '')
   const createWorkspace = async () => {
     if (creatingWorkspace) return
     setCreatingWorkspace(true)
@@ -482,10 +483,12 @@ export function NewChatModal({ onCreated }: { onCreated?: () => void }) {
             defaultBranch={gitDefaultBaseBranch}
             value={selectedGitBaseBranch}
             unavailableReason={branchUnavailableReason}
+            localFolder={!isRemote}
             disabled={creatingChat}
             onChange={(branch) => { setBranchChoice({ scope: branchScope, branch }); setChatError('') }}
             svnAvailable={svnBranchesAvailable}
             svnValue={selectedSvnBranch?.path}
+            onUndecidedChange={setVcsUndecided}
             onSvnChange={(branch) => { setSvnBranchChoice({ scope: branchScope, branch }); setChatError('') }}
           />}
 
@@ -628,7 +631,7 @@ export function NewChatModal({ onCreated }: { onCreated?: () => void }) {
             variant="primary"
             size="md"
             onClick={() => void handleCreate()}
-            disabled={creatingChat || !canCreate || (structuredCreationBlocked && terminalCreationBlocked)}
+            disabled={creatingChat || !canCreate || vcsUndecided || (structuredCreationBlocked && terminalCreationBlocked)}
             disabledReason={createBlockedReason || undefined}
             aria-busy={creatingChat || undefined}
           >

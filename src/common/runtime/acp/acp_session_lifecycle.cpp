@@ -57,6 +57,7 @@
 #include "common/runtime/acp/acp_protocol_methods.h"
 #include "common/runtime/provider_cli_compatibility_service.h"
 #include "common/runtime/terminal/terminal_identity.h"
+#include "common/runtime/terminal/terminal_provider_cli.h"
 #include "common/utils/string_utils.h"
 #include "common/utils/time_utils.h"
 #include "common/utils/hash_utils.h"
@@ -235,7 +236,7 @@ namespace
 	    bool include_quota_settlement = true)
 	{
 		const ProviderProfile& provider = ProviderResolutionService().ProviderForChatOrDefault(app, chat);
-		nlohmann::json settings = settings_frontend_json::SerializeFingerprintSettingsFields(app.settings);
+		nlohmann::json settings = settings_frontend_json::SerializeLaunchSettingsFields(app.settings, chat.provider_id, chat.execution_host_id);
 		// Health observations can be published by compatibility polling between the two
 		// ownership checks; they do not change launch configuration or host identity.
 		for (nlohmann::json& host : settings["executionHosts"])
@@ -652,6 +653,12 @@ namespace
 					    row.first <= static_cast<std::size_t>(task->cold_input_last) &&
 					    row.first < chat.messages.size() && chat.messages[row.first] == row.second)
 						chat.messages[row.first].acp_prompt_not_sent = chat.messages[row.first].interrupted = true;
+				if (!task->cold_recovery && task->cold_processing && chat.execution_host_id == execution_hosts::kLocalHostId &&
+				    session.managed_agent_run_id.empty() && session.processing && session.turn_serial == task->cold_serial)
+				{
+					// Nothing started, so the turn ends here: its message can be retried and only input queued behind it stays held.
+					RecordAcpStartupFailure(app, session, chat, "The provider launch was abandoned before it started, so the message was not sent.", false);
+				}
 				if (!task->cold_recovery && task->cold_authority == ColdLaunchAuthority(chat) && chat.execution_host_id != execution_hosts::kLocalHostId)
 				{
 					chat.remote_process_exists = false;
@@ -1594,6 +1601,7 @@ void ResetAcpRuntimeState(AppState& app, AcpSessionState& session, ChatSession& 
 	session.cancel_requested_time_s = 0.0;
 	session.inactivity_timeout_pending = false;
 	session.turn_checkpoint_eligible = false;
+	session.turn_start_head_sha.clear();
 	session.turn_checkpoint_preflight_pending = false;
 	session.turn_checkpoint_commit_pending = false;
 	session.initialize_request_id = 0;
@@ -1979,8 +1987,77 @@ static bool SavedImageRetryLaunchAllowed(const AppState& app, const AcpSessionSt
 	return !permission->queued_id.empty() && std::ranges::any_of(session.queued_user_prompts, [&permission](const AcpQueuedUserPromptState& queued) { return queued.id == permission->queued_id && queued.revision == permission->queued_revision && !queued.append_user_message && queued.existing_user_message_index == permission->row_index && queued.text == permission->content && queued.attachments == permission->attachments; });
 }
 
+AcpTurnSnapshot CaptureAcpTurn(const AcpSessionState& session)
+{
+	AcpTurnSnapshot turn;
+	turn.undelivered = session.prompt_request_id == 0 && !session.queued_prompt.empty();
+	turn.processing = session.processing;
+	turn.queued_prompt = session.queued_prompt;
+	turn.queued_skill_spans = session.queued_skill_spans;
+	turn.turn_computer_use_mode = session.turn_computer_use_mode;
+	turn.memory_recall_position = session.memory_recall_position;
+	turn.memory_recall_query = session.memory_recall_query;
+	turn.turn_first_user_message_index = session.turn_first_user_message_index;
+	turn.turn_user_message_index = session.turn_user_message_index;
+	turn.current_assistant_message_index = session.current_assistant_message_index;
+	turn.turn_assistant_message_index = session.turn_assistant_message_index;
+	turn.turn_serial = session.turn_serial;
+	turn.last_settled_turn_serial = session.last_settled_turn_serial;
+	turn.last_turn_outcome = session.last_turn_outcome;
+	turn.last_turn_error = session.last_turn_error;
+	turn.goal_internal_session = session.goal_internal_session;
+	turn.goal_turn_kind = session.goal_turn_kind;
+	turn.goal_turn_model_id = session.goal_turn_model_id;
+	turn.goal_review_turn = session.goal_review_turn;
+	turn.goal_review_scheduled = session.goal_review_scheduled;
+	turn.goal_review_goal_id = session.goal_review_goal_id;
+	turn.goal_review_user_prompt = session.goal_review_user_prompt;
+	turn.goal_review_assistant_text = session.goal_review_assistant_text;
+	turn.goal_review_repair_attempts = session.goal_review_repair_attempts;
+	turn.goal_review_decision = session.goal_review_decision;
+	return turn;
+}
+
+void RestoreAcpTurn(AcpSessionState& session, ChatSession& chat, const AcpTurnSnapshot& turn)
+{
+	session.processing = turn.processing;
+	session.turn_first_user_message_index = turn.turn_first_user_message_index;
+	session.turn_user_message_index = turn.turn_user_message_index;
+	session.current_assistant_message_index = turn.current_assistant_message_index;
+	session.turn_assistant_message_index = turn.turn_assistant_message_index;
+	session.turn_serial = turn.turn_serial;
+	session.goal_internal_session = turn.goal_internal_session;
+	session.goal_turn_kind = turn.goal_turn_kind;
+	session.goal_turn_model_id = turn.goal_turn_model_id;
+	session.goal_review_turn = turn.goal_review_turn;
+	session.goal_review_scheduled = turn.goal_review_scheduled;
+	session.goal_review_goal_id = turn.goal_review_goal_id;
+	session.goal_review_user_prompt = turn.goal_review_user_prompt;
+	session.goal_review_assistant_text = turn.goal_review_assistant_text;
+	session.goal_review_repair_attempts = turn.goal_review_repair_attempts;
+	session.goal_review_decision = turn.goal_review_decision;
+	if (!turn.undelivered) return;
+	session.processing = true;
+	session.goal_internal_session = turn.goal_internal_session && turn.goal_review_turn; // Only a review runs privately; other turns resume the chat's own conversation.
+	session.queued_prompt = turn.queued_prompt;
+	session.queued_skill_spans = turn.queued_skill_spans;
+	session.turn_computer_use_mode = turn.turn_computer_use_mode;
+	session.memory_recall_position = turn.memory_recall_position;
+	session.memory_recall_query = turn.memory_recall_query;
+	// Failing the old transport settled the turn; it is open again.
+	session.last_settled_turn_serial = turn.last_settled_turn_serial;
+	session.last_turn_outcome = turn.last_turn_outcome;
+	session.last_turn_error = turn.last_turn_error;
+	const int first = turn.turn_first_user_message_index >= 0 ? turn.turn_first_user_message_index : turn.turn_user_message_index;
+	for (int index = first; index >= 0 && index <= turn.turn_user_message_index && index < static_cast<int>(chat.messages.size()); ++index)
+	{
+		Message& row = chat.messages[static_cast<std::size_t>(index)];
+		if (row.role == MessageRole::User && row.acp_prompt_not_sent && !row.acp_prompt_discarded) row.interrupted = false;
+	}
+}
+
 bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession& chat, std::string* error_out, const SavedImageRetryPermission* starting_saved_retry,
-    bool defer_until_saved, bool relaunching_review)
+    bool defer_until_saved)
 {
 	if (const char* refusal = chat.AutomationLaunchRefusal())
 	{
@@ -2125,7 +2202,7 @@ bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession
 			// The connection has been closing for the whole budget: return the prompt to the user as unsent.
 			AppendAcpDiagnostic(session, "persistence", "staged_prompt_returned_unsent", "", "", false, 0,
 			    "The remote connection closed before this prompt was sent; send it again.");
-			ReturnUnwrittenRemotePromptAsUnsent(app, session, chat, "The remote connection closed before this prompt was sent; send it again.");
+			ReturnUnwrittenPromptAsUnsent(app, session, chat, "The remote connection closed before this prompt was sent; send it again.");
 			if (error_out != nullptr) *error_out = session.last_error;
 			return false;
 		}
@@ -2154,6 +2231,7 @@ bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession
 		const ExecutionRoutingDecision routing = AdmitExecutionRouting(app, chat);
 		if (routing.status == ExecutionRoutingStatus::Waiting || routing.status == ExecutionRoutingStatus::Invalid)
 		{
+			if (!session.running) HoldAcpStartForRepositoryCheck(app, session, chat, RepositoryCheckHeldForRouting(app, chat.id));
 			session.lifecycle_state = "waiting_routing";
 			return false;
 		}
@@ -2175,37 +2253,32 @@ bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession
 		const host_admission::Decision decision = app.host_admission->Admit(request);
 		if (!decision.admitted)
 		{
-			// Time spent held is not time spent running, as at the turn gate: a sub-agent's run limit waits too.
-			const bool continuing = !session.compute_pool_wait_message.empty() && now - session.compute_pool_ticket_seen_s < 5.0;
-			if (const auto deadline = app.agent_run_deadline_steady_ms.find(session.managed_agent_run_id); continuing && deadline != app.agent_run_deadline_steady_ms.end())
-				deadline->second += static_cast<std::int64_t>((now - session.compute_pool_ticket_seen_s) * 1000.0);
-			session.compute_pool_wait_name = HostAdmissionLabel(app, request.host_id);
-			session.compute_pool_wait_in_use = static_cast<int>(decision.in_use);
-			session.compute_pool_wait_limit = static_cast<int>(decision.limit);
-			session.compute_pool_wait_message = decision.message;
-			session.compute_pool_wait_run_anyway = decision.run_anyway_offered;
-			session.compute_pool_ticket_seen_s = now;
+			HoldAcpStart(app, session, HostAdmissionLabel(app, request.host_id), decision.in_use, decision.limit, decision.message, decision.run_anyway_offered);
 			session.lifecycle_state = "waiting_routing";
 			session.reconnect_pending = true;
 			session.reconnect_not_before_time_s = now + 1.0;
 			return true;
 		}
-		session.compute_pool_wait_name.clear();
-		session.compute_pool_wait_message.clear();
-		session.compute_pool_wait_run_anyway = false;
 	}
 
 	if (!session.model_discovery_only && !session.running && !session.recovering_remote_turn && !session.recovering_remote_process)
 	{
 		std::string repository_error;
 		const RepositoryRouteLaunchState repository = PrepareRepositoryRouteLaunch(app, chat, repository_error);
+		const bool repository_held = repository == RepositoryRouteLaunchState::Held;
+		if (repository_held)
+			HoldAcpStartForRepositoryCheck(app, session, chat, repository_error);
+		else if (repository == RepositoryRouteLaunchState::Pending)
+			HoldAcpStart(app, session, "repository check", 0, 0, repository_error, false);
+		else
+			ClearAcpStartHold(session);
 		if (repository != RepositoryRouteLaunchState::Ready)
 		{
-			if (repository == RepositoryRouteLaunchState::Pending)
+			if (repository_held || repository == RepositoryRouteLaunchState::Pending)
 			{
 				session.lifecycle_state = "waiting_routing";
 				session.reconnect_pending = true;
-				session.reconnect_not_before_time_s = GetAppTimeSeconds() + 0.1;
+				session.reconnect_not_before_time_s = GetAppTimeSeconds() + (repository_held ? 1.0 : 0.1);
 				return true;
 			}
 			session.last_error = repository_error;
@@ -2462,23 +2535,8 @@ bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession
 	const bool retrying_undelivered_prompt = session.processing && session.prompt_request_id == 0 && !session.queued_prompt.empty();
 	const bool recovering_remote_turn = session.recovering_remote_turn;
 	const bool recovering_remote_process = session.recovering_remote_process;
-	const bool was_processing = session.processing;
-	const std::string pending_prompt = session.queued_prompt;
-	const std::vector<attached_skills::Span> pending_skill_spans = session.queued_skill_spans;
-	const int turn_first_user_message_index = session.turn_first_user_message_index;
-	const int turn_user_message_index = session.turn_user_message_index;
-	const int current_assistant_message_index = session.current_assistant_message_index;
-	const int turn_assistant_message_index = session.turn_assistant_message_index;
-	const int turn_serial = session.turn_serial;
-	const std::string goal_turn_kind = session.goal_turn_kind;
-	const std::string goal_turn_model_id = session.goal_turn_model_id;
-	const bool goal_internal_session = session.goal_internal_session;
-	const bool goal_review_turn = session.goal_review_turn;
-	const bool goal_review_scheduled = session.goal_review_scheduled;
-	const std::string goal_review_goal_id = session.goal_review_goal_id;
-	const std::string goal_review_user_prompt = session.goal_review_user_prompt;
-	const std::string goal_review_assistant_text = session.goal_review_assistant_text;
-	const auto goal_review_decision = session.goal_review_decision;
+	AcpTurnSnapshot turn = CaptureAcpTurn(session);
+	turn.undelivered = retrying_undelivered_prompt;
 
 	PlatformServicesFactory::Instance().process_service.CloseStdioProcessHandles(session);
 	if (recovering_remote_turn || recovering_remote_process)
@@ -2508,38 +2566,13 @@ bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession
 			session.saved_image_retry_turn_serial = saved_retry_serial;
 		}
 		// The selected launch model must survive transport reset before async ownership is captured.
-		session.goal_turn_model_id = goal_turn_model_id;
+		session.goal_turn_model_id = turn.goal_turn_model_id;
 	}
 	if (retrying_undelivered_prompt || recovering_remote_turn || recovering_remote_process)
 	{
-		if (retrying_undelivered_prompt)
-		{
-			session.queued_prompt = pending_prompt;
-			session.queued_skill_spans = pending_skill_spans;
-		}
-		session.processing = was_processing;
+		RestoreAcpTurn(session, chat, turn);
 		session.recovering_remote_turn = recovering_remote_turn;
 		session.recovering_remote_process = recovering_remote_process;
-		session.turn_first_user_message_index = turn_first_user_message_index;
-		session.turn_user_message_index = turn_user_message_index;
-		session.current_assistant_message_index = current_assistant_message_index;
-		session.turn_assistant_message_index = turn_assistant_message_index;
-		session.turn_serial = turn_serial;
-		session.goal_turn_kind = goal_turn_kind;
-		session.goal_turn_model_id = goal_turn_model_id;
-		session.goal_internal_session = goal_internal_session;
-		session.goal_review_turn = goal_review_turn;
-		session.goal_review_scheduled = goal_review_scheduled;
-		session.goal_review_goal_id = goal_review_goal_id;
-		session.goal_review_user_prompt = goal_review_user_prompt;
-		session.goal_review_assistant_text = goal_review_assistant_text;
-		session.goal_review_decision = goal_review_decision;
-	}
-	else if (relaunching_review)
-	{
-		// The resume identity, approval mode and tool access below depend on both.
-		session.goal_internal_session = goal_internal_session;
-		session.goal_review_turn = goal_review_turn;
 	}
 	session.chat_id = chat.id;
 	session.provider_usage.context_usage = {};
@@ -2803,7 +2836,8 @@ bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession
 					const uam::provider_setup::Environment runtime_environment = ProviderRuntimeRegistry::ResolveById(provider.id).BuildStructuredLaunchEnvironment(provider, launch_chat);
 					result->environment.insert(result->environment.end(), runtime_environment.begin(), runtime_environment.end());
 					result->environment.insert(result->environment.end(), launch_environment.begin(), launch_environment.end());
-					result->success = PrepareProviderConfiguration(result->root, configuration_settings, launch_chat, result->host, workspace_root, result->bundle, result->error, central_native ? &central_instructions : nullptr, configuration_provider_version, !launch_control_servers.empty(), ProviderRuntimeRegistry::ResolveById(provider.id).DeliversHostInstructionsInFirstPrompt()) && (result->bundle.local_directory.empty() || uam::provider_setup::Apply(provider.id, result->bundle.local_directory, workspace_root, result->argv, result->environment, result->error, launch_control_servers, &result->instructions));
+					std::shared_lock<std::shared_mutex> setup_copy;
+					result->success = PrepareProviderConfiguration(result->root, configuration_settings, launch_chat, result->host, workspace_root, result->bundle, result->error, central_native ? &central_instructions : nullptr, configuration_provider_version, !launch_control_servers.empty(), ProviderRuntimeRegistry::ResolveById(provider.id).DeliversHostInstructionsInFirstPrompt(), &setup_copy) && (result->bundle.local_directory.empty() || uam::provider_setup::Apply(provider.id, result->bundle.local_directory, workspace_root, result->argv, result->environment, result->error, launch_control_servers, &result->instructions));
 				}
 				catch (const std::exception& exception) { uam::diagnostics::Write(std::string("[acp] Local configuration preparation failed: ") + exception.what()); result->error = "Local configuration preparation failed: " + uam::provider_setup::ValidText(exception.what()); }
 				catch (...) { result->error = "Local configuration preparation failed."; }
@@ -2848,13 +2882,15 @@ bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession
 			*error_out = session.last_error;
 		return false;
 	}
-	if (!prepared && !session.model_discovery_only && !session.recovering_remote_turn && !session.recovering_remote_process && runtime.UsesCentralLaunchConfiguration() && (!PrepareProviderConfiguration(app.data_root, configuration_settings, launch_chat, *execution_host, workspace_root, configuration_bundle, startup_error, session.active_uam_agent_execution_capability == "uam-central-native-setup" ? &session.active_uam_agent_instructions : nullptr, configuration_provider_version, !launch_control_servers.empty(), ProviderRuntimeRegistry::ResolveById(provider.id).DeliversHostInstructionsInFirstPrompt()) || (!remote && !configuration_bundle.local_directory.empty() && !uam::provider_setup::Apply(provider.id, configuration_bundle.local_directory, workspace_root, launch_argv, launch_environment, startup_error, launch_control_servers, &session.provider_protocol_instructions))))
+	std::shared_lock<std::shared_mutex> setup_copy;
+	if (!prepared && !session.model_discovery_only && !session.recovering_remote_turn && !session.recovering_remote_process && runtime.UsesCentralLaunchConfiguration() && (!PrepareProviderConfiguration(app.data_root, configuration_settings, launch_chat, *execution_host, workspace_root, configuration_bundle, startup_error, session.active_uam_agent_execution_capability == "uam-central-native-setup" ? &session.active_uam_agent_instructions : nullptr, configuration_provider_version, !launch_control_servers.empty(), ProviderRuntimeRegistry::ResolveById(provider.id).DeliversHostInstructionsInFirstPrompt(), &setup_copy) || (!remote && !configuration_bundle.local_directory.empty() && !uam::provider_setup::Apply(provider.id, configuration_bundle.local_directory, workspace_root, launch_argv, launch_environment, startup_error, launch_control_servers, &session.provider_protocol_instructions))))
 	{
 		session.lifecycle_state = kAcpLifecycleError;
 		session.last_error = startup_error;
 		if (error_out) *error_out = startup_error;
 		return false;
 	}
+	setup_copy = {};
 	if (!session.recovering_remote_turn && !session.recovering_remote_process) session.provider_configuration_directory = configuration_bundle.local_directory;
 	// A later turn restarts when the user changes the timeout this process was given (see the queued-turn restart check).
 	if (!session.recovering_remote_turn && !session.recovering_remote_process)
@@ -3217,7 +3253,30 @@ bool DecorateAcpSessionSetupRequest(AppState& app, AcpSessionState& session, std
 	return AddWorkspaceMcpServers(app, session, method, cwd, request);
 }
 
-bool SendSessionSetupIfReady(AppState& app, AcpSessionState& session, ChatSession& chat)
+/// The modes an agent listed belong to one session; a new or reloaded session that lists none has none.
+static void ForgetAcpModesOfEarlierSession(AcpSessionState& session)
+{
+	if (!ProviderRuntimeRegistry::ResolveById(session.provider_id).AcpUsesOnlyAdvertisedModes()) return;
+	session.available_modes.clear();
+	session.current_mode_id.clear();
+	session.agent_own_mode_id.clear();
+}
+
+namespace
+{
+// Setup repeats every poll while the process runs, and a process whose setup was refused cannot be used.
+// Queued input is held, because a relaunch would start and be rejected again without counting as a failed reconnect.
+// With no queue there is nothing to hold, and the failed message keeps its Retry.
+bool RetireRejectedSessionSetup(AppState& app, AcpSessionState& session, ChatSession& chat, const std::string& rejection)
+{
+	session.last_error = rejection;
+	(void)FailAcpSessionSetupWrite(app, session, chat, rejection);
+	if (session.queued_user_prompts.empty()) InvalidateAcpTransport(app, session, chat, rejection);
+	else HoldAcpTransportForExplicitRecovery(app, session, chat, rejection);
+	return false;
+}
+
+bool SendOwnedSessionSetupIfReady(AppState& app, AcpSessionState& session, ChatSession& chat)
 {
 	if (!AgentRunScheduler::InitialSessionOwned(app, session, chat))
 		return false;
@@ -3268,16 +3327,8 @@ bool SendSessionSetupIfReady(AppState& app, AcpSessionState& session, ChatSessio
 		return false;
 	if (setup_preflight == AcpRequestPreflight::Rejected)
 	{
-		session.last_error = uam::strings::NonEmptyOrFallback(
-		    setup_error, "The provider could not verify session setup, so no task input was sent.");
-		const std::string rejection = session.last_error;
-		(void)FailAcpSessionSetupWrite(app, session, chat, rejection);
-		// Setup repeats every poll while the process runs, and a process that failed preflight cannot be used.
-		// Queued input is held, because a relaunch would start and be rejected again without counting as a failed reconnect.
-		// With no queue there is nothing to hold, and the failed message keeps its Retry.
-		if (session.queued_user_prompts.empty()) InvalidateAcpTransport(app, session, chat, rejection);
-		else HoldAcpTransportForExplicitRecovery(app, session, chat, rejection);
-		return false;
+		return RetireRejectedSessionSetup(app, session, chat, uam::strings::NonEmptyOrFallback(
+		    setup_error, "The provider could not verify session setup, so no task input was sent."));
 	}
 
 	const int id = session.next_request_id++;
@@ -3309,20 +3360,25 @@ bool SendSessionSetupIfReady(AppState& app, AcpSessionState& session, ChatSessio
 		return true;
 	}
 
+	ForgetAcpModesOfEarlierSession(session);
 	session.pending_request_methods[id] = method;
 	session.session_setup_request_id = id;
 	session.ignore_session_updates_until_ready = method == uam::acp_methods::kSessionLoad;
 	session.load_replay_quiet_until_s = 0.0;
+	session.assistant_replay_prefixes.clear();
+	session.load_history_replay_updates.clear();
 	if (session.ignore_session_updates_until_ready)
 	{
 		const int history_end = uam::AcpSessionHasActiveTurn(session) && session.turn_first_user_message_index >= 0
 		    ? session.turn_first_user_message_index : static_cast<int>(chat.messages.size());
+		RememberAssistantReplayPrefixes(session, chat, history_end);
 		RememberLoadHistoryReplayUpdates(session, chat, history_end);
 	}
 	session.lifecycle_state = kAcpLifecycleStarting;
 	session.session_id = resume_chat.native_session_id;
 	session.codex_thread_id = resume_chat.native_session_id;
 
+	(void)msg.dump(); // Text that is not UTF-8 throws here and holds the queue; as a failed write it would start the provider again.
 	const bool written = WriteAcpMessage(session, msg);
 	if (!written)
 	{
@@ -3339,6 +3395,22 @@ bool SendSessionSetupIfReady(AppState& app, AcpSessionState& session, ChatSessio
 		return false;
 	}
 	return written;
+}
+}
+
+bool SendSessionSetupIfReady(AppState& app, AcpSessionState& session, ChatSession& chat)
+{
+	try
+	{
+		return SendOwnedSessionSetupIfReady(app, session, chat);
+	}
+	catch (const std::exception& exception)
+	{
+		// Text that cannot be written as JSON throws. Left to the poll it would throw again every tick, with the chat
+		// shown as starting until its setup timeout.
+		uam::diagnostics::Write(std::string("[acp] Session setup failed: ") + exception.what());
+		return RetireRejectedSessionSetup(app, session, chat, "UAM could not prepare the provider session, so no task input was sent.");
+	}
 }
 
 bool RetrySessionNewAfterInvalidLoad(AppState& app, AcpSessionState& session, ChatSession& chat, const AcpResponseFailureDetails& details)
@@ -3371,9 +3443,12 @@ bool RetrySessionNewAfterInvalidLoad(AppState& app, AcpSessionState& session, Ch
 	const std::filesystem::path workspace_root = uam::paths::ResolveWorkspaceRootPath(app, chat);
 	const std::string cwd = AcpWorkingDirectoryString(workspace_root);
 	const int retry_id = NextAcpRequestId(session, uam::acp_methods::kSessionNew);
+	ForgetAcpModesOfEarlierSession(session);
 	session.session_setup_request_id = retry_id;
 	session.ignore_session_updates_until_ready = false;
 	session.load_replay_quiet_until_s = 0.0;
+	session.assistant_replay_prefixes.clear();
+	session.load_history_replay_updates.clear();
 	session.lifecycle_state = kAcpLifecycleStarting;
 
 	ChatSession retry_chat = chat;
@@ -3401,7 +3476,125 @@ bool RetrySessionNewAfterInvalidLoad(AppState& app, AcpSessionState& session, Ch
 	return true;
 }
 
-bool SendStartupModeIfNeeded(AcpSessionState& session, const ChatSession& chat)
+bool PrepareReplacementNativeSession(AppState& app, AcpSessionState& session, ChatSession& chat)
+{
+	if (session.goal_internal_session || session.model_discovery_only || session.manual_compaction_pending || chat.native_session_id.empty())
+		return false;
+	// A conversation that produced output in this turn existed, and its prompt must not run twice.
+	if (!session.turn_events.empty() || AcpSessionHasPendingCancel(session)) return false;
+	RestorePendingPromptDelivery(session, chat);
+	std::string prompt = session.queued_prompt.empty() ? session.resumed_prompt : session.queued_prompt;
+	std::vector<attached_skills::Span> spans = session.queued_prompt.empty() ? session.resumed_skill_spans : session.queued_skill_spans;
+	if (session.processing && prompt.empty()) return false;
+	if (!AgentRunScheduler::ManagedResumeIdentityAllowed(app, session, chat, {})) return false;
+	if (!chat.messages_loaded && !ChatRepository::HydrateChatMessages(app.data_root, chat)) return false;
+
+	const std::size_t message_count = std::as_const(chat.messages).size();
+	const int first_row = session.turn_first_user_message_index >= 0 ? session.turn_first_user_message_index : session.turn_user_message_index;
+	const std::size_t history_count = session.processing && first_row >= 0 ? std::min(static_cast<std::size_t>(first_row), message_count) : message_count;
+	std::string error;
+	std::string context = BuildProviderHandoffContext(std::span<const Message>(std::as_const(chat.messages)).first(history_count), {}, &error);
+	if (!error.empty())
+	{
+		AppendAcpDiagnostic(session, "session", "replacement_context_unavailable", "", "", false, 0, error);
+		return false;
+	}
+	// A side chat's context is its parent's reference, which its own messages cannot rebuild.
+	if (!chat.temporary_parent_chat_id.empty() && !chat.provider_handoff_context.empty())
+		context = chat.provider_handoff_context + (context.empty() ? std::string{} : "\n\n" + context);
+
+	const std::string previous_context = std::exchange(chat.provider_handoff_context, context);
+	const std::string previous_handoff_session = std::exchange(chat.provider_handoff_session_id, std::string{});
+	const std::string previous_agent_hash = std::exchange(chat.last_prompt_agent_definition_hash, std::string{});
+	const bool previous_reset_pending = std::exchange(chat.native_session_reset_pending, true);
+	// A continuation after a usage limit belongs to the lost conversation; in the new one it is an ordinary prompt.
+	const ClaudeQuotaContinuation previous_quota = chat.claude_quota_continuation;
+	const std::string previous_quota_delivery = std::exchange(session.claude_quota_delivery_id, std::string{});
+	if (!previous_quota_delivery.empty() && previous_quota_delivery == previous_quota.id) chat.claude_quota_continuation.state = "completed";
+	if (session.processing)
+	{
+		// The provider never opened the conversation, so it did not read this input.
+		for (int index = first_row; index >= 0 && index <= session.turn_user_message_index && index < static_cast<int>(message_count); ++index)
+		{
+			Message& row = chat.messages[static_cast<std::size_t>(index)];
+			if (row.role != MessageRole::User || row.acp_prompt_discarded) continue;
+			row.acp_prompt_not_sent = true;
+			row.input_write_completed = false;
+		}
+		chat.remote_turn_reconnect_pending = false;
+		chat.remote_active_turn_id.clear();
+		chat.remote_pending_requests.clear();
+		chat.remote_prompt_delivery_session_id.clear();
+		chat.remote_prompt_delivery_id.clear();
+		chat.remote_prompt_delivery_payload.clear();
+		chat.remote_prompt_delivery_input_ids.clear();
+	}
+	if (!ClearSavedAcpResumeId(app, session, chat))
+	{
+		chat.provider_handoff_context = previous_context;
+		chat.provider_handoff_session_id = previous_handoff_session;
+		chat.last_prompt_agent_definition_hash = previous_agent_hash;
+		chat.native_session_reset_pending = previous_reset_pending;
+		chat.claude_quota_continuation = previous_quota;
+		session.claude_quota_delivery_id = previous_quota_delivery;
+		return true;
+	}
+	session.session_id.clear();
+	SyncResolvedNativeSessionIdForChat(app, chat, {});
+	session.resumed_prompt.clear();
+	session.resumed_skill_spans.clear();
+	session.announce_replacement_session = true;
+	AppendAcpDiagnostic(session, "session", "conversation_missing_new_session", "", "", false, 0,
+	    std::string(RuntimeDisplayName(session)) + " no longer has this conversation. Continuing in a new session from the saved transcript.");
+	if (!session.processing) return true;
+
+	std::string prefix;
+	if (session.active_uam_agent_execution_capability == "uam-prompt-injected" && !session.active_uam_agent_instructions.empty() &&
+	    !prompt.starts_with("--- BEGIN UAM AGENT: "))
+		prefix = "--- BEGIN UAM AGENT: " + session.active_uam_agent_id + " ---\n" + session.active_uam_agent_instructions + "\n--- END UAM AGENT ---\n\n";
+	if (!context.empty()) prefix += std::string(kPriorConversationHeading) + context + "\n\n";
+	attached_skills::Shift(spans, prefix.size());
+	session.queued_prompt = prefix + prompt;
+	session.queued_skill_spans = std::move(spans);
+	session.prompt_request_id = 0;
+	return true;
+}
+
+bool RestartInReplacementNativeSession(AppState& app, AcpSessionState& session, ChatSession& chat)
+{
+	if (!PrepareReplacementNativeSession(app, session, chat)) return false;
+	if (!session.running) return true; // The recovery data could not be saved, and that failure already ended the process.
+	const bool turn_active = session.processing;
+	const int first_row = session.turn_first_user_message_index;
+	const int last_row = session.turn_user_message_index;
+	const int turn_serial = session.turn_serial;
+	const std::string goal_turn_kind = session.goal_turn_kind;
+	const std::string goal_turn_model_id = session.goal_turn_model_id;
+	const std::vector<attached_skills::Span> spans = session.queued_skill_spans;
+	InvalidateAcpTransport(app, session, chat, std::string(RuntimeDisplayName(session)) + " no longer has this conversation.");
+	if (!turn_active)
+	{
+		session.last_error.clear();
+		session.lifecycle_state = kAcpLifecycleStopped;
+		return true;
+	}
+	if (!session.processing || session.queued_prompt.empty()) return true;
+	session.queued_skill_spans = spans;
+	session.turn_first_user_message_index = first_row;
+	session.turn_user_message_index = last_row;
+	session.turn_serial = turn_serial + 1;
+	session.goal_turn_kind = goal_turn_kind;
+	session.goal_turn_model_id = goal_turn_model_id;
+	if (!goal_turn_kind.empty()) BeginGoalReviewUsage(session, false);
+	if (session.reconnect_pending)
+	{
+		session.last_error.clear();
+		session.lifecycle_state = kAcpLifecycleStarting;
+	}
+	return true;
+}
+
+bool SendStartupModeIfNeeded(AcpSessionState& session, ChatSession& chat)
 {
 	const IProviderRuntime& runtime = ProviderRuntimeRegistry::ResolveById(session.provider_id);
 	if (!session.running || !session.session_ready || session.mode_change_request_id != 0 || session.session_id.empty() || runtime.AcpModeChangeAction(session) != ProviderAcpSettingChangeAction::SendRequest)
@@ -3419,11 +3612,19 @@ bool SendStartupModeIfNeeded(AcpSessionState& session, const ChatSession& chat)
 		return false;
 	}
 
+	const AcpModeTarget target = ResolveAcpModeTarget(session, desired_mode);
+	if (!target.error.empty())
+	{
+		FailAcpTurnOrSession(session, &chat, target.error);
+		return true;
+	}
+	if (target.provider_mode_id.empty()) return false;
+
 	const int id = NextAcpRequestId(session, uam::acp_methods::kSessionSetMode);
 	session.mode_change_request_id = id;
 	session.mode_change_previous_id = session.current_mode_id;
 	session.mode_change_requested_id = desired_mode;
-	if (!WriteAcpMessage(session, BuildSetModeRequest(id, session.session_id, ProviderApprovalModeId(session, desired_mode))))
+	if (!WriteAcpMessage(session, BuildSetModeRequest(id, session.session_id, target.provider_mode_id)))
 	{
 		session.pending_request_methods.erase(id);
 		session.current_mode_id = session.mode_change_previous_id;
@@ -3483,6 +3684,42 @@ bool SendStartupModelIfNeeded(AcpSessionState& session, ChatSession& chat)
 
 	session.current_model_id = model_id;
 	return true;
+}
+
+bool SendSavedConfigOptionIfNeeded(AcpSessionState& session, const ChatSession& chat)
+{
+	// A goal turn on its own model keeps that model's settings. Every other turn names the chat's own model there.
+	if (chat.provider_option_choices.empty() || (!session.goal_turn_model_id.empty() && session.goal_turn_model_id != chat.model_id) ||
+	    !ProviderRuntimeRegistry::ResolveById(session.provider_id).IsGenericAcpSession()) return false;
+	for (const AcpConfigOptionState& option : session.available_config_options)
+	{
+		const auto saved = chat.provider_option_choices.find(option.id);
+		// A value this model does not offer stays saved for a model that does.
+		if (saved == chat.provider_option_choices.end() || saved->second == option.current_value ||
+		    std::ranges::none_of(option.choices, [&](const AcpConfigOptionChoiceState& choice) { return choice.value == saved->second; })) continue;
+		const int id = NextAcpRequestId(session, uam::acp_methods::kSessionSetConfigOption);
+		session.config_option_change_request_id = id;
+		session.config_option_change_id = option.id;
+		session.config_option_change_previous_value = option.current_value;
+		session.config_option_change_requested_value = saved->second;
+		if (!WriteAcpMessage(session, BuildSetConfigOptionRequest(id, session.session_id, option.id, saved->second)))
+		{
+			session.pending_request_methods.erase(id);
+			ClearAcpConfigOptionChangeRequest(session);
+		}
+		return true;
+	}
+	return false;
+}
+
+void KeepConfirmedConfigOption(AppState& app, AcpSessionState& session, ChatSession& chat)
+{
+	std::string& saved = chat.provider_option_choices[session.config_option_change_id];
+	const bool changed = saved != session.config_option_change_requested_value;
+	saved = session.config_option_change_requested_value;
+	ClearAcpConfigOptionChangeRequest(session);
+	// Saved now: a scheduled save would hold back a waiting message.
+	if (changed) SaveChatQuietly(app, chat);
 }
 
 static MemoryRecallIdentity MemoryRecallSnapshot(const AppState& app, const AcpSessionState& session, const ChatSession& chat)
@@ -3720,6 +3957,9 @@ static bool DeliverPreparedPrompt(AppState& app, AcpSessionState& session, ChatS
 	const bool remote = chat.execution_host_id != uam::execution_hosts::kLocalHostId;
 	if (remote && !marker_committed)
 	{
+		// Before anything records a delivery: text that cannot be sent as JSON must fail while the prompt is still plainly unsent.
+		std::string delivery_payload;
+		if (session.remote_runner_protocol_version >= 3) delivery_payload = SerializeStructuredMessage(session, msg);
 		const bool staged_prompt = chat.acp_dispatched_queued_prompt_count == 1 &&
 		    !chat.acp_queued_prompts.empty() &&
 		    chat.acp_queued_prompts.front().prepared_for_delivery &&
@@ -3764,7 +4004,7 @@ static bool DeliverPreparedPrompt(AppState& app, AcpSessionState& session, ChatS
 			if (chat.remote_prompt_delivery_id.empty())
 				chat.remote_prompt_delivery_id =
 				    uam::time::SteadyEpochNanosecondsTokenNow();
-			chat.remote_prompt_delivery_payload = SerializeStructuredMessage(session, msg);
+			chat.remote_prompt_delivery_payload = std::move(delivery_payload);
 			session.pending_remote_delivery_input_ids.clear();
 			for (const std::size_t index : unsent_messages)
 				if (index < chat.messages.size() && chat.messages[index].native_input_id)
@@ -3891,6 +4131,10 @@ static bool DeliverPreparedPrompt(AppState& app, AcpSessionState& session, ChatS
 		session.provider_handoff_identity_pending = session.session_id.empty();
 		if (remote) ScheduleChatSave(app, chat, 0.0);
 	}
+	const bool resumed_conversation = !session.goal_internal_session && !chat.native_session_id.empty();
+	session.resumed_prompt = resumed_conversation ? std::move(session.queued_prompt) : std::string{};
+	session.resumed_skill_spans = resumed_conversation ? std::move(session.queued_skill_spans) : std::vector<attached_skills::Span>{};
+	if (std::exchange(session.announce_replacement_session, false)) AppendReplacementSessionEvent(session, chat);
 	session.queued_prompt.clear();
 	session.queued_skill_spans.clear();
 	RevokeSavedImageRetry(session);
@@ -4044,7 +4288,7 @@ bool CanStageRemoteGoalPromptAdmission(const AppState& app, const AcpSessionStat
 	    CaptureGoalPromptReceiptScope(app, session, chat).has_value();
 }
 
-bool SendQueuedPromptIfReady(AppState& app, AcpSessionState& session, ChatSession& chat, AcpPromptFailurePurpose* failure_purpose)
+static bool SendQueuedPromptIfReadyUnguarded(AppState& app, AcpSessionState& session, ChatSession& chat, AcpPromptFailurePurpose* failure_purpose)
 {
 	if (failure_purpose)
 		*failure_purpose = AcpPromptFailurePurpose::Admission;
@@ -4078,7 +4322,7 @@ bool SendQueuedPromptIfReady(AppState& app, AcpSessionState& session, ChatSessio
 		// budget and cold-launch give-up return theirs. Holding the restored head instead left a hidden prepared prompt
 		// that Resume, Retry and Remove all refused, so the chat stayed held across restarts.
 		if (same_turn && remote)
-			ReturnUnwrittenRemotePromptAsUnsent(app, session, chat, "The remote prompt was not sent because UAM could not confirm it was saved.");
+			ReturnUnwrittenPromptAsUnsent(app, session, chat, "The remote prompt was not sent because UAM could not confirm it was saved.");
 		else if (same_turn) FailAcpTurnOrSession(session, &chat, pending_owned
 		    ? "The prompt is waiting to be saved before it is sent."
 		    : "The chat changed before the prompt was sent.");
@@ -4223,9 +4467,14 @@ bool SendQueuedPromptIfReady(AppState& app, AcpSessionState& session, ChatSessio
 	}
 	if (SendStartupModeIfNeeded(session, chat))
 	{
+		if (session.mode_change_request_id == 0 && !session.processing) // Refused, so nothing later saves the failed turn.
+		{
+			ScheduleChatSave(app, chat, 0.0);
+			MarkAcpChatUnseenIfBackground(app, chat);
+		}
 		return false;
 	}
-	if (SendStartupModelIfNeeded(session, chat))
+	if (SendStartupModelIfNeeded(session, chat) || SendSavedConfigOptionIfNeeded(session, chat))
 	{
 		return false;
 	}
@@ -4632,6 +4881,32 @@ bool SendQueuedPromptIfReady(AppState& app, AcpSessionState& session, ChatSessio
 	return DeliverPreparedPrompt(app, session, chat, msg, method, id, unsent_messages, false, failure_purpose, session.saved_image_retry && session.claude_input_preparation ? session.claude_input_preparation->state : nullptr);
 }
 
+/// <summary>Ends only this chat's turn when its prompt cannot be prepared: an escaped exception would skip every other chat, again on every poll.</summary>
+bool SendQueuedPromptIfReady(AppState& app, AcpSessionState& session, ChatSession& chat, AcpPromptFailurePurpose* failure_purpose)
+{
+	std::vector<std::size_t> unsent;
+	const int first = session.turn_first_user_message_index >= 0 ? session.turn_first_user_message_index : session.turn_user_message_index;
+	for (int index = first; index >= 0 && index <= session.turn_user_message_index && index < static_cast<int>(chat.messages.size()); ++index)
+		if (chat.messages[static_cast<std::size_t>(index)].acp_prompt_not_sent) unsent.push_back(static_cast<std::size_t>(index));
+	try
+	{
+		return SendQueuedPromptIfReadyUnguarded(app, session, chat, failure_purpose);
+	}
+	catch (const std::exception& exception)
+	{
+		AppendAcpDiagnostic(session, "prompt", "preparation_failed", "", "", false, 0, provider_setup::ValidText(exception.what()));
+	}
+	// A request that was already written keeps its delivery state; only a prompt that never left returns as unsent.
+	if (session.prompt_request_id == 0 && !session.queued_prompt.empty())
+		for (const std::size_t index : unsent)
+			if (index < chat.messages.size() && !chat.messages[index].input_write_completed) chat.messages[index].acp_prompt_not_sent = true;
+	// An active goal must not queue its next step over the failed message.
+	session.goal_resume_suppressed = true;
+	FailAcpTurnOrSession(session, &chat, "The message was not sent because it could not be prepared. Check attached skills and memories for text that is not saved as UTF-8, then try again.");
+	ScheduleChatSave(app, chat, 0.0);
+	return true;
+}
+
 void InterruptUnconfirmedAcpSteers(AppState& app, AcpSessionState& session, ChatSession& chat)
 {
 	bool changed = false;
@@ -4972,6 +5247,15 @@ void SyncResolvedNativeSessionIdForChat(AppState& app, const ChatSession& chat, 
 	}
 }
 
+std::string RecordTurnStartHead(AcpSessionState& session, ChatSession& chat)
+{
+	std::string head_sha = std::exchange(session.turn_start_head_sha, {});
+	const int index = session.turn_first_user_message_index >= 0 ? session.turn_first_user_message_index : session.turn_user_message_index;
+	if (!head_sha.empty() && index >= 0 && index < static_cast<int>(chat.messages.size()) && chat.messages[static_cast<std::size_t>(index)].role == MessageRole::User)
+		chat.messages[static_cast<std::size_t>(index)].workspace_head_sha = head_sha;
+	return head_sha;
+}
+
 void CompletePromptTurn(AcpSessionState& session, std::string_view lifecycle_state)
 {
 	if (lifecycle_state != kAcpLifecycleReady && session.managed_parent_continuation)
@@ -5073,6 +5357,8 @@ bool QueueGoalInternalPrompt(AppState& app, AcpSessionState& session, ChatSessio
 		}
 		remote_stop_deferred = session.remote_stop_pending;
 	}
+	session.goal_review_wait.reset();
+	session.goal_background_work_seen_at.reset();
 	session.queued_prompt = prompt;
 	session.goal_turn_kind = review_turn ? std::string(kGoalTurnKindReview) : std::string(kGoalTurnKindWorkerContinuation);
 	session.goal_turn_model_id = uam::strings::Trim(model_id);
@@ -5206,6 +5492,7 @@ void ClearGoalReviewState(AcpSessionState& session)
 	session.goal_review_user_prompt.clear();
 	session.goal_review_assistant_text.clear();
 	session.goal_review_repair_attempts = 0;
+	session.goal_review_wait.reset();
 	session.goal_review_decision = {};
 }
 
@@ -5224,6 +5511,7 @@ void FailAcpTurnOrSession(AcpSessionState& session, ChatSession* chat,
 	session.last_error = message;
 	if (chat != nullptr)
 	{
+		(void)RecordTurnStartHead(session, *chat);
 		RestorePendingPromptDelivery(session, *chat);
 		// Retire rejected prepared wire text while retaining the authored unsent message.
 		// Unconfirmed deliveries and later queued prompts stay intact.
@@ -5260,9 +5548,10 @@ void FailAcpTurnOrSession(AcpSessionState& session, ChatSession* chat,
 	session.lifecycle_state = kAcpLifecycleError;
 }
 
-void ReturnUnwrittenRemotePromptAsUnsent(AppState& app, AcpSessionState& session, ChatSession& chat, const std::string& message)
+void ReturnUnwrittenPromptAsUnsent(AppState& app, AcpSessionState& session, ChatSession& chat, const std::string& message)
 {
 	const std::string prompt = session.queued_prompt;
+	const bool turn_unwritten = session.prompt_request_id == 0 && (!prompt.empty() || session.pending_prompt_delivery);
 	session.reconnect_pending = false;
 	session.reconnect_not_before_time_s = 0.0;
 	session.goal_resume_suppressed = true;
@@ -5275,6 +5564,7 @@ void ReturnUnwrittenRemotePromptAsUnsent(AppState& app, AcpSessionState& session
 	{
 		Message& row = chat.messages[static_cast<std::size_t>(index)];
 		if (row.role != MessageRole::User || row.acp_prompt_discarded) continue; // A removed row stays removed.
+		if (!turn_unwritten && !row.acp_prompt_not_sent) continue; // The indices still name the last turn, which was delivered.
 		row.acp_prompt_not_sent = row.interrupted = true;
 		authored_rows = true;
 	}

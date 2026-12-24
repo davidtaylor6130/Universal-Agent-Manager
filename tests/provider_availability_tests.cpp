@@ -247,3 +247,17 @@ UAM_TEST(DisabledProviderIsNeitherVersionCheckedNorAutomaticallyUpdated)
 	UAM_ASSERT(fixture.app.runtime_cli_versions_by_provider_id.contains(CliProviderVersionStateKey("codex-cli", "local")));
 	fixture.app.runtime_cli_version_check_task.running = false;
 }
+
+UAM_TEST(RefusedProviderInstallCountsEachAttempt)
+{
+	AvailabilityFixture fixture;
+	// A refused install fails again with the same text, so its attempt number is what tells the two apart.
+	const std::vector<std::tuple<std::string, std::string, std::string>> refused = {{"codex-cli", "latest", "lab"}};
+	for (int attempt = 1; attempt <= 2; ++attempt)
+	{
+		ProviderCliCompatibilityService().StartInstallProviderVersions(fixture.app, refused, false);
+		const uam::CliProviderVersionState& state = fixture.app.runtime_cli_versions_by_provider_id.at(CliProviderVersionStateKey("codex-cli", "lab"));
+		UAM_ASSERT_EQ(state.last_install_status, std::string("failed"));
+		UAM_ASSERT_EQ(state.install_attempt, attempt);
+	}
+}
