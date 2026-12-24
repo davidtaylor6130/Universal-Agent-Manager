@@ -4520,6 +4520,18 @@ namespace uam
 	namespace
 	{
 		constexpr std::string_view kCheckpointSubjectPrefix = "UAM checkpoint: ";
+		constexpr std::string_view kCheckpointAuthorEmail = "uam@local.invalid";
+
+		/// `commit` is an `<author email> <subject>` line. A chat branched from another inherits checkpoints that name the other
+		/// chat, so any ID counts when UAM itself is the author.
+		bool IsTurnCheckpoint(const std::string_view commit, const std::string& chat_id)
+		{
+			const std::size_t space = commit.find(' ');
+			const std::string_view author = commit.substr(0, space);
+			const std::string_view subject = space == std::string_view::npos ? std::string_view() : commit.substr(space + 1);
+			return subject.starts_with(kCheckpointSubjectPrefix) &&
+			    (author == kCheckpointAuthorEmail || subject.substr(kCheckpointSubjectPrefix.size()).starts_with(chat_id + " turn "));
+		}
 
 		/// A finished turn's own commits: from where it started to where it ended, UAM's checkpoint of the rest aside.
 		struct TurnCommits
@@ -4531,10 +4543,10 @@ namespace uam
 
 		bool ReadTurnCommits(const std::filesystem::path& worktree, const std::string& chat_id, const std::string& start, const std::string& checkpoint, TurnCommits& commits, std::string* error)
 		{
-			std::string subject;
-			if (!GitOutput(worktree, "show -s --no-show-signature --format=%s " + uam::shell::EscapeArg(checkpoint), &subject, error)) return false;
+			std::string commit;
+			if (!GitOutput(worktree, "show -s --no-show-signature --format=" + uam::shell::EscapeArg("%ae %s") + " " + uam::shell::EscapeArg(checkpoint), &commit, error)) return false;
 			commits.end = checkpoint;
-			if (subject.starts_with(std::string(kCheckpointSubjectPrefix) + chat_id + " turn ") && !GitOutput(worktree, "rev-parse --verify " + uam::shell::EscapeArg(checkpoint + "^1"), &commits.end, error)) return false;
+			if (IsTurnCheckpoint(commit, chat_id) && !GitOutput(worktree, "rev-parse --verify " + uam::shell::EscapeArg(checkpoint + "^1"), &commits.end, error)) return false;
 			if (commits.end == start) return true;
 			std::string listed, line_of_history;
 			const std::string range = uam::shell::EscapeArg(start + ".." + commits.end);
@@ -4661,7 +4673,7 @@ namespace uam
 			return result;
 		}
 		const std::string commit_message = std::string(kCheckpointSubjectPrefix) + chat.id + " turn " + std::to_string(assistant_message_index);
-		if (dirty && (!GitCommand(worktree, "-c user.name=UAM -c user.email=uam@local.invalid -c commit.gpgsign=false commit -m " + uam::shell::EscapeArg(commit_message), &result.message, stop_token) ||
+		if (dirty && (!GitCommand(worktree, "-c user.name=UAM -c user.email=" + std::string(kCheckpointAuthorEmail) + " -c commit.gpgsign=false commit -m " + uam::shell::EscapeArg(commit_message), &result.message, stop_token) ||
 		    !GitOutput(worktree, "rev-parse HEAD", &result.checkpoint_sha, &result.message, stop_token) || !IsGitObjectId(result.checkpoint_sha)))
 		{
 			undo_checkpoint();
