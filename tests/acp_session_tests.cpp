@@ -7827,6 +7827,25 @@ UAM_TEST(OpenCodeAcpPreservesAndConfirmsProviderModelVariants)
 	PlatformServicesFactory::Instance().process_service.CloseStdioProcessHandles(*raw_session);
 }
 
+UAM_TEST(ProviderOptionChoicesKeepOneValuePerOptionInOrder)
+{
+	ProviderOptionChoices choices;
+	choices["thinking"] = "on";
+	choices["effort"] = "low";
+	choices["effort"] = "high";
+	UAM_ASSERT_EQ(choices.size(), std::size_t{2});
+	UAM_ASSERT_EQ(choices.begin()->first, std::string("effort"));
+	UAM_ASSERT_EQ(choices.at("effort"), std::string("high"));
+	const std::map<std::string, std::string> expected = {{"thinking", "on"}, {"effort", "high"}};
+	UAM_ASSERT(choices == expected);
+	UAM_ASSERT(nlohmann::json(choices) == nlohmann::json(expected));
+	UAM_ASSERT(choices.find("model") == choices.end());
+	UAM_ASSERT_EQ(choices.erase("model"), std::size_t{0});
+	UAM_ASSERT_EQ(choices.erase("effort"), std::size_t{1});
+	choices.erase(choices.find("thinking"));
+	UAM_ASSERT(choices.empty());
+}
+
 UAM_TEST(OpenCodeEffortChosenWhileStoppedIsSentBeforeTheNextMessage)
 {
 	TempDir temp("uam-opencode-effort-while-stopped");
