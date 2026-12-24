@@ -5,6 +5,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace uam::vcs
 {
@@ -37,12 +38,33 @@ namespace uam::vcs
 			if (path.ends_with(".git")) path.resize(path.size() - 4);
 			return path;
 		}
+
+		/// The web page of a Git SSH remote. An SSH alias such as `github.com-work` is not a web host, which a last label that is
+		/// not all letters gives away. Azure DevOps serves SSH from its own host with a `v3/` path that is no web address.
+		inline std::optional<std::string> SshWebAddress(std::string_view host, std::string path)
+		{
+			path = GitWebPath(std::move(path));
+			const std::size_t dot = host.rfind('.');
+			if (dot == std::string_view::npos || !HostCharactersOnly(host) || !PlainPath(path, 2)) return std::nullopt;
+			const std::string_view last_label = host.substr(dot + 1);
+			if (last_label.empty() || !std::ranges::all_of(last_label, [](unsigned char c) { return std::isalpha(c) != 0; })) return std::nullopt;
+			std::string name(host);
+			std::ranges::transform(name, name.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+			if (name == "ssh.dev.azure.com" || name == "vs-ssh.visualstudio.com")
+			{
+				// v3/organisation/project/repository
+				if (!path.starts_with("v3/") || std::ranges::count(path, '/') != 3) return std::nullopt;
+				const std::size_t repository = path.rfind('/');
+				return "https://dev.azure.com/" + path.substr(3, repository - 3) + "/_git/" + path.substr(repository + 1);
+			}
+			return "https://" + std::string(host) + "/" + path;
+		}
 	} // namespace open_in_detail
 
 	/// <summary>The web address to open for a repository remote, or nothing when there is no unambiguous one. `http` and `https`
 	/// addresses are kept with any user name or password removed. For Git (`git`), `ssh://[user@]host[:22]/owner/repo(.git)` and
-	/// `[user@]host:owner/repo(.git)` map to `https://host/owner/repo` when the host is a domain name and the path is plain;
-	/// a non-default SSH port, a home-relative or absolute scp path and every other scheme (`svn://`, `svn+ssh://`, `file://`,
+	/// `[user@]host:owner/repo(.git)` map to `https://host/owner/repo` when the host is a domain name and the path is plain, and
+	/// an Azure DevOps SSH remote maps to its `dev.azure.com` page; an SSH alias, a non-default SSH port, a home-relative or absolute scp path and every other scheme (`svn://`, `svn+ssh://`, `file://`,
 	/// `git://`) give nothing.</summary>
 	inline std::optional<std::string> BrowserUrlForRemote(std::string_view remote, const bool git)
 	{
@@ -60,9 +82,7 @@ namespace uam::vcs
 			if (colon == std::string_view::npos || remote.substr(0, colon).find('/') != std::string_view::npos) return std::nullopt;
 			std::string_view host = remote.substr(0, colon);
 			if (const std::size_t at = host.rfind('@'); at != std::string_view::npos) host.remove_prefix(at + 1);
-			const std::string path = GitWebPath(std::string(remote.substr(colon + 1)));
-			if (host.find('.') == std::string_view::npos || !HostCharactersOnly(host) || !PlainPath(path, 2)) return std::nullopt;
-			return "https://" + std::string(host) + "/" + path;
+			return SshWebAddress(host, std::string(remote.substr(colon + 1)));
 		}
 
 		std::string scheme(remote.substr(0, protocol));
@@ -100,9 +120,7 @@ namespace uam::vcs
 		{
 			if (!port.empty() && port != "22") return std::nullopt;
 			if (after.empty() || after.front() != '/') return std::nullopt;
-			const std::string path = GitWebPath(std::string(after.substr(1)));
-			if (host.find('.') == std::string_view::npos || !PlainPath(path, 2)) return std::nullopt;
-			return "https://" + std::string(host) + "/" + path;
+			return SshWebAddress(host, std::string(after.substr(1)));
 		}
 		return std::nullopt;
 	}

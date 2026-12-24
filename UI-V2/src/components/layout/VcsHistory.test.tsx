@@ -485,10 +485,32 @@ describe('commit panel SVN actions', () => {
       expect(menu.style.boxShadow).toBe('var(--elev-3)')
       const items = () => [...document.body.querySelectorAll('[role="menuitem"]')].map((item) => item.textContent)
       expect(items().map((text) => text?.split(/(?=Keep|Discards)/)[0])).toEqual(['Mark resolved', 'Use the repository version', 'Keep my version'])
+      // For a tracked file these two still discard something.
+      expect([...document.body.querySelectorAll('[role="menuitem"]')].map((item) => item.classList.contains('uam-menu-item--danger'))).toEqual([false, true, true])
       await act(async () => button('Resolve conflict in a.txt').click())
       await act(async () => button('Resolve conflict in x.txt').click())
       expect(items()).toHaveLength(1)
       expect(items()[0]).toContain('Mark resolved')
+    })
+
+    it('makes the person choose a version where an update met a file SVN did not track, and says where theirs went', async () => {
+      useAppStore.setState({
+        getVcsCommitStatus: vi.fn(async () => ({ ...conflicted, changedFiles: [{ path: 'new.txt', status: 'D     C', staged: false, additions: 0, deletions: 0, binary: false, blocksIncoming: true }] })),
+        resolveVcsConflict: vi.fn(async () => ({ ok: true, output: "Your version of 'new.txt' was kept as 'new.txt.local', which SVN does not track.", error: '' })),
+      })
+      await act(async () => root.render(<VcsCommitPanel />))
+      await act(async () => button('Resolve conflict in new.txt').click())
+      const items = [...document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')]
+      expect(items.map((item) => item.textContent)).toEqual(['Use the repository versionKeeps yours beside it as .local', 'Keep my versionAs a change to the repository version'])
+      // Both versions are kept either way, so nothing here is red.
+      expect(items.some((item) => item.classList.contains('uam-menu-item--danger'))).toBe(false)
+      await act(async () => items[0].click())
+      const dialog = document.body.querySelector('[role="dialog"], [role="alertdialog"]')!
+      expect(dialog.querySelector('.uam-btn--danger')).toBeNull()
+      expect(dialog.textContent).toContain('stays beside it, not tracked by SVN')
+      await act(async () => [...dialog.querySelectorAll<HTMLButtonElement>('button')].find((candidate) => candidate.textContent === 'Use the repository version')!.click())
+      expect(useAppStore.getState().resolveVcsConflict).toHaveBeenCalledWith('chat-a', 'svn', 'new.txt', 'theirs-full')
+      expect(host.querySelector('[role="status"]')!.textContent).toContain("was kept as 'new.txt.local'")
     })
 
     it('resolves only after confirmation, then refreshes the changed files', async () => {

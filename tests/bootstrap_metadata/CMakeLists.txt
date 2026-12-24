@@ -42,13 +42,13 @@ target_compile_definitions(uam_bootstrap_metadata_tests PRIVATE UAM_ENABLE_COMPU
 # windows.h otherwise defines min/max macros that break std::numeric_limits<T>::max() and std::min/std::max.
 target_compile_definitions(uam_bootstrap_metadata_tests PRIVATE NOMINMAX)
 # This isolated executable uses client admission/file APIs, not accounting collection.
-# Discard unreachable client methods rather than link unrelated product services.
+# Discard unreachable client methods rather than link unrelated product services, and name the services
+# those methods refer to, because a linker can resolve a reference before it discards the code that makes it.
+target_sources(uam_bootstrap_metadata_tests PRIVATE unreachable_services.cpp)
 if(APPLE)
   target_link_options(uam_bootstrap_metadata_tests PRIVATE "LINKER:-dead_strip")
 elseif(MSVC)
   target_compile_options(uam_bootstrap_metadata_tests PRIVATE /Gy /Gw)
-  # MSVC resolves references before /OPT:REF discards code; name the unreachable services instead of linking them.
-  target_sources(uam_bootstrap_metadata_tests PRIVATE unreachable_services.cpp)
   target_link_options(uam_bootstrap_metadata_tests PRIVATE /OPT:REF)
 else()
   target_compile_options(uam_bootstrap_metadata_tests PRIVATE -ffunction-sections -fdata-sections)

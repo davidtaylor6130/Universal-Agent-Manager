@@ -233,22 +233,22 @@ namespace uam
 			catch (const std::exception& error) { diagnostics::Write(std::string("Computer-use background scan failed: ") + error.what()); m_nextScanTime = GetAppTimeSeconds() + 1.0; }
 			if (scan && app.settings.computer_use_globally_enabled && !scan->changed_indices.empty() && scan->state.data_root == app.data_root)
 			{
-				std::unordered_map<std::string, ChatSession*> current_by_id;
+				std::unordered_map<std::string, const ChatSession*> current_by_id;
 				current_by_id.reserve(app.chats.size());
-				for (ChatSession& chat : app.chats) current_by_id.emplace(chat.id, &chat);
+				for (const ChatSession& chat : app.chats) current_by_id.emplace(chat.id, &chat);
 				for (const std::size_t index : scan->changed_indices)
 				{
 					const ChatSession& baseline = scan->baseline[index];
-					const std::unordered_map<std::string, ChatSession*>::const_iterator found = current_by_id.find(baseline.id);
+					const std::unordered_map<std::string, const ChatSession*>::const_iterator found = current_by_id.find(baseline.id);
 					if (found == current_by_id.end() || app.computer_use_revocation_pending_chat_ids.contains(baseline.id)) continue;
-					ChatSession* const current = found->second;
-					if (!SameControlIdentity(*current, baseline)) continue;
+					if (!SameControlIdentity(*found->second, baseline)) continue;
 					const auto prior = app.computer_use_by_chat_id.find(baseline.id);
 					const std::string signature = prior == app.computer_use_by_chat_id.end() ? "" : prior->second.source_signature;
 					if (signature != scan->signatures[baseline.id]) continue;
 					const ChatSession& next = scan->state.chats[index];
-					if (!SameControlIdentity(*current, next))
+					if (!SameControlIdentity(*found->second, next))
 					{
+						ChatSession* const current = &app.chats.Edit(*found->second);
 						current->computer_use_enabled = next.computer_use_enabled;
 						current->computer_use_target_kind = next.computer_use_target_kind;
 						current->computer_use_target_id = next.computer_use_target_id;
@@ -343,7 +343,7 @@ namespace uam
 	bool ComputerUseService::ResetControlsForStartup(AppState& app)
 	{
 		bool reset = true;
-		for (ChatSession& chat : app.chats)
+		for (ChatSession& chat : app.chats.EditAll())
 		{
 			chat.computer_use_enabled = false;
 			if (!uam::computer_use::AvailableForChat(chat)) continue;
@@ -368,13 +368,16 @@ namespace uam
 		bool changed = false;
 		const std::optional<std::unordered_set<std::string>> existing_session_ids =
 		    chat_id.empty() ? ExistingSessionIds(app) : std::optional<std::unordered_set<std::string>>{{std::string(chat_id)}};
-		for (ChatSession& chat : app.chats)
+		for (const ChatSession& chat : app.chats)
 		{
 			if (!chat_id.empty() && chat.id != chat_id) continue;
 			if (!app.settings.computer_use_globally_enabled || app.computer_use_revocation_pending_chat_ids.contains(chat.id) || !uam::computer_use::AvailableForChat(chat))
 			{
-				changed = chat.computer_use_enabled || changed;
-				chat.computer_use_enabled = false;
+				if (chat.computer_use_enabled)
+				{
+					app.chats.Edit(chat).computer_use_enabled = false;
+					changed = true;
+				}
 				changed = app.computer_use_by_chat_id.erase(chat.id) > 0 || changed;
 				continue;
 			}
@@ -402,7 +405,8 @@ namespace uam
 			    current->second.source_signature == source_signature) continue;
 			ComputerUseRuntimeState next = ReadState(app, chat);
 			next.source_signature = source_signature;
-			const bool enabled = next.state == "armed" || (next.state != "stopped" && !next.target_id.empty());
+			// Control can be paused before the agent has selected a window; only running needs one.
+			const bool enabled = next.state == "armed" || next.state == "paused" || (next.state == "running" && !next.target_id.empty());
 			const bool target_approved = next.state != "stopped" && !next.target_id.empty();
 			if (chat.computer_use_enabled != enabled ||
 			    chat.computer_use_target_kind != (target_approved ? next.target_kind : "window") ||
@@ -411,12 +415,13 @@ namespace uam
 			    chat.computer_use_target_title != (target_approved ? next.target_title : "") ||
 			    chat.computer_use_target_input_mode != (target_approved ? next.target_input_mode : ""))
 			{
-				chat.computer_use_enabled = enabled;
-				chat.computer_use_target_kind = target_approved ? next.target_kind : "window";
-				chat.computer_use_target_id = target_approved ? next.target_id : "";
-				chat.computer_use_target_process_id = target_approved ? next.target_process_id : "";
-				chat.computer_use_target_title = target_approved ? next.target_title : "";
-				chat.computer_use_target_input_mode = target_approved ? next.target_input_mode : "";
+				ChatSession& updated = app.chats.Edit(chat);
+				updated.computer_use_enabled = enabled;
+				updated.computer_use_target_kind = target_approved ? next.target_kind : "window";
+				updated.computer_use_target_id = target_approved ? next.target_id : "";
+				updated.computer_use_target_process_id = target_approved ? next.target_process_id : "";
+				updated.computer_use_target_title = target_approved ? next.target_title : "";
+				updated.computer_use_target_input_mode = target_approved ? next.target_input_mode : "";
 				changed = true;
 			}
 			auto found = app.computer_use_by_chat_id.find(chat.id);
@@ -471,15 +476,34 @@ namespace uam
 		    kMaximumControlBytes);
 		nlohmann::json control = nlohmann::json::parse(control_text, nullptr, false);
 		if (!control.is_object()) control = nlohmann::json::object();
+		if (state == "paused" || state == "running")
+		{
+			// The companion may have ended control just before this pause or resume arrived; neither turns it on again.
+			if (NormalizeState(std::string(uam::nlohmann_json::StringViewOrEmpty(control, "state")), "stopped") == "stopped")
+			{
+				if (error != nullptr) *error = "Computer Use has already ended for this chat. Turn it on again to continue.";
+				return false;
+			}
+			if (state == "running" && uam::nlohmann_json::StringViewOrEmpty(control, "targetId").empty()) state = "armed";
+		}
 		if (state == "stopped")
 			control = nlohmann::json{{"state", "stopped"}};
 		else
+		{
 			control["state"] = state;
+			// The companion refuses a screenshot taken before the latest pause, also when no tool call came in between.
+			if (state == "paused")
+			{
+				nlohmann::json& count = control[uam::computer_use::kPauseCountField];
+				count = count.is_number_integer() ? count.get<std::int64_t>() + 1 : std::int64_t{1};
+			}
+			control.erase(uam::computer_use::kStopReasonField);
+		}
 		if (path_error || !uam::io::WriteTextFile(directory / "control.json",
 		                      control.dump() + "\n"))
 		{
 			if (state == "stopped") app.computer_use_revocation_pending_chat_ids.insert(chat_id);
-			if (error != nullptr) *error = "Failed to update computer-use controls.";
+			if (error != nullptr) *error = "The change could not be saved.";
 			return false;
 		}
 		if (state == "stopped") (void)uam::paths::RemoveFileNoThrow(directory / uam::computer_use::kApplicationRequestFile);

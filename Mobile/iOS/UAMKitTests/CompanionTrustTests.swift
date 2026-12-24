@@ -68,6 +68,48 @@ final class CompanionTrustTests: XCTestCase
         XCTAssertFalse(policy.evaluate(try trust(certificate: TrustFixture.longLeaf), host: "paired.example", port: 443, protocol: "https"))
     }
 
+    func testRefusedServerCertificateIsReportedAsACertificateFailure() async throws
+    {
+        let policy = try CompanionTrust(baseURL: URL(string: "https://paired.example")!, certificate: TrustFixture.root)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [CancelledURLProtocol.self]
+        let transport = BoundedTransport(configuration: configuration, trust: policy)
+        defer { transport.invalidate() }
+        func failure() async -> CompanionError?
+        {
+            do { _ = try await BoundedRequest(transport: transport, maximumBytes: 8).perform(URLRequest(url: URL(string: "https://paired.example/api")!)); return nil }
+            catch { return error as? CompanionError }
+        }
+        let unexplained = await failure()
+        XCTAssertEqual(unexplained, .network(code: URLError.cancelled.rawValue), "A cancellation the app did not ask for is a failure, not silence")
+
+        let space = URLProtectionSpace(host: "paired.example", port: 443, protocol: "https", realm: nil, authenticationMethod: NSURLAuthenticationMethodServerTrust)
+        let challenge = URLAuthenticationChallenge(protectionSpace: space, proposedCredential: nil, previousFailureCount: 0, failureResponse: nil, error: nil, sender: ChallengeSender())
+        let refused = expectation(description: "certificate refused")
+        transport.delegate.urlSession(.shared, didReceive: challenge) { disposition, _ in
+            XCTAssertEqual(disposition, .cancelAuthenticationChallenge)
+            refused.fulfill()
+        }
+        await fulfillment(of: [refused], timeout: 3)
+        let certificate = await failure()
+        XCTAssertEqual(certificate, .network(code: URLError.serverCertificateUntrusted.rawValue), "URLSession only says cancelled; the phone must learn that pairing again is needed")
+    }
+}
+
+/// Fails every request the way URLSession does after its delegate refuses the server's certificate.
+private final class CancelledURLProtocol: URLProtocol
+{
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() { client?.urlProtocol(self, didFailWithError: URLError(.cancelled)) }
+    override func stopLoading() { }
+}
+
+private final class ChallengeSender: NSObject, URLAuthenticationChallengeSender
+{
+    func use(_ credential: URLCredential, for challenge: URLAuthenticationChallenge) { }
+    func continueWithoutCredential(for challenge: URLAuthenticationChallenge) { }
+    func cancel(_ challenge: URLAuthenticationChallenge) { }
 }
 
 private enum TrustFixture

@@ -58,6 +58,7 @@ export function MenuSelect({
   const triggerRef = useRef<HTMLButtonElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([])
+  const triggerWidth = useRef<number>()
   const listId = useId()
   const matchIndex = options.findIndex((option) => option.value === value)
   const selectedIndex = Math.max(0, matchIndex)
@@ -157,6 +158,9 @@ export function MenuSelect({
     }
   }
 
+  // Measuring forces a layout, so a closed picker measures nothing; a closing one keeps the width it had.
+  if (open) triggerWidth.current = triggerRef.current?.getBoundingClientRect().width
+
   return (
     <div ref={rootRef} className="relative">
       <button
@@ -200,7 +204,7 @@ export function MenuSelect({
           aria-label={label}
           onKeyDown={onListKeyDown}
           className="rounded-md p-1"
-          style={{ minWidth: triggerRef.current?.getBoundingClientRect().width, width: matchTriggerWidth ? triggerRef.current?.getBoundingClientRect().width : undefined, maxHeight: placement.maxHeight, background: 'var(--surface)', border: '1px solid var(--border-bright)', boxShadow: 'var(--elev-3)' }}
+          style={{ minWidth: triggerWidth.current, width: matchTriggerWidth ? triggerWidth.current : undefined, maxHeight: placement.maxHeight, background: 'var(--surface)', border: '1px solid var(--border-bright)', boxShadow: 'var(--elev-3)' }}
         >
           {listHeader && <div role="note" className="sticky -top-1 z-[1] px-2 pb-1.5 pt-1 text-xs" style={{ color: 'var(--text-2)', background: 'var(--surface)', borderBottom: '1px solid var(--border)' }}>{listHeader}</div>}
           {options.map((option, index) => [

@@ -134,22 +134,7 @@
 .uam-prov-provider-cell { min-width: 168px; }
 .uam-prov-glyph-cell { width: 1%; text-align: center; }
 
-/* Legacy dialog shell kept only for settings/AutomationSchedules.tsx and AutomationSettings.tsx until they move to Dialog (#678 follow-up),
-   and the optional advanced disclosure inside a server row. */
-.uam-mcp-dialog {
-  display: grid;
-  gap: var(--sp-3);
-  width: min(560px, calc(100vw - 32px));
-  max-height: calc(100vh - 32px);
-  overflow-y: auto;
-  padding: var(--sp-5);
-  border: 1px solid var(--border-bright);
-  border-radius: var(--r-lg);
-  background: var(--surface);
-  color: var(--text);
-  box-shadow: var(--elev-3);
-}
-.uam-mcp-dialog:focus { outline: none; }
+/* The optional advanced disclosure inside a server row. */
 .uam-mcp-advanced > summary { color: var(--text-2); border-radius: var(--r-sm); }
 .uam-mcp-advanced > summary:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-offset); }
 
@@ -181,12 +166,6 @@
 .uam-prov-option__detail { font-size: var(--fs-xs); color: var(--text-3); }
 .uam-prov-option__chevron { margin-left: auto; color: var(--text-3); transition: transform var(--dur-fast) var(--ease); }
 .uam-prov-option:hover .uam-prov-option__chevron { transform: translateX(2px); }
-
-/* Agent editor dialog: fixed header and footer, the fields scroll between them. */
-.uam-central-dialog { width: min(680px, calc(100vw - 32px)); padding: 0; gap: 0; overflow: hidden; grid-template-rows: auto minmax(0, 1fr) auto; }
-.uam-central-dialog__head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--sp-3); padding: var(--sp-4) var(--sp-5); border-bottom: 1px solid var(--border); }
-.uam-central-dialog__body { display: grid; align-content: start; gap: var(--sp-3); min-height: 0; overflow-y: auto; padding: var(--sp-4) var(--sp-5); }
-.uam-central-dialog__foot { display: flex; align-items: center; justify-content: flex-end; gap: var(--sp-2); padding: var(--sp-3) var(--sp-5); border-top: 1px solid var(--border); }
 
 /* Scan current chats dialog: fixed head and foot, the candidate list scrolls. */
 .uam-scan-title-row { display: inline-flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; }

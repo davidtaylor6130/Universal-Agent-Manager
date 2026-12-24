@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <functional>
 #include <initializer_list>
+#include <optional>
 #include <set>
 #include <string>
 #include <stop_token>
@@ -68,6 +69,8 @@ namespace uam::remote
 	/// Quit must not wait on a remote host: from this call no new connection starts, and every wait already
 	/// under way in the process ends at one shared instant, wait_budget from now, however many are waiting.
 	void BeginRunnerShutdown(std::chrono::milliseconds wait_budget = std::chrono::seconds(2));
+	/// True from BeginRunnerShutdown on: waiting for a host to come back is then pointless.
+	bool RunnerShutdownStarted();
 	void ResetRunnerShutdownForTesting();
 
 	/// Work queued before its host's latest connection failure fails with that error at once, on this
@@ -129,6 +132,8 @@ namespace uam::remote
 		/// <summary>Asks the helper where handoff context can live; a helper that cannot choose keeps the requested folder.</summary>
 		bool ProviderContextLocation(const std::filesystem::path& requested, std::filesystem::path& directory, std::string* error_out = nullptr, std::stop_token stop_token = {});
 		bool InstallProviderConfiguration(const std::filesystem::path& source, const std::filesystem::path& target, std::string* error_out = nullptr, std::stop_token stop_token = {});
+		/// The helper's tool relay understands kUamControlHeldNotice; an older one would pass it on to the provider.
+		bool SupportsHeldToolNotice() const { return m_heldToolNotice; }
 		bool SupportsProviderNativeContext() const { return m_providerNativeContext; }
 		bool PrepareProviderContext(const std::filesystem::path& directory, std::string* error_out = nullptr, std::stop_token stop_token = {});
 		bool RemoveProviderContext(const std::filesystem::path& directory, std::string* error_out = nullptr, std::stop_token stop_token = {});
@@ -160,6 +165,8 @@ namespace uam::remote
 		                 bool* interrupted_out = nullptr,
 		                 const ProcessPollResult* resume_after = nullptr,
 		                 bool* missing_out = nullptr);
+		/// The helper keeps process output until it is acknowledged, so a repeated request neither loses nor repeats any.
+		bool SupportsProcessOutputAcknowledgement() const { return m_processOutputAcknowledgement; }
 		bool AcknowledgeProcessOutput(const std::string& session_id,
 		                              const ProcessPollResult& result,
 		                              std::string* error_out = nullptr,
@@ -214,7 +221,7 @@ namespace uam::remote
 		bool RemoveTextWorker(std::string_view id, std::string* error_out = nullptr);
 		/// Hands value to the helper's read-once drop; remote_path is the only thing an agent receives. Errors never contain the value.
 		bool DropSecret(std::string_view value, std::string& remote_path, std::string* error_out = nullptr, std::stop_token stop_token = {});
-		bool ListMemoryEntries(const std::filesystem::path& workspace, std::vector<MemoryLibraryStore::Entry>& entries, std::string* error_out = nullptr);
+		bool ListMemoryEntries(const std::filesystem::path& workspace, std::vector<MemoryLibraryStore::Entry>& entries, std::string* error_out = nullptr, std::stop_token stop_token = {});
 		bool CreateMemoryEntry(const std::filesystem::path& workspace, const MemoryLibraryStore::Draft& draft, MemoryLibraryStore::Entry& created, std::string* error_out = nullptr, std::stop_token stop_token = {});
 		bool DeleteMemoryEntry(const std::filesystem::path& workspace, std::string_view id, std::string* error_out = nullptr);
 		bool ReadProjectMemory(const std::filesystem::path& workspace, int budget, std::string& text,
@@ -243,7 +250,8 @@ namespace uam::remote
 		/// Reads one exact immutable native transcript, releasing its bounded runner snapshot on success or cancellation.
 		bool ReadNativeHistory(const std::string& provider, const std::string& session, const std::string& workspace,
 		    nlohmann::json& snapshot, std::string* error_out = nullptr, std::stop_token stop_token = {}, const std::string& agent_id = {});
-		/// Lists the root sessions Claude Code, Gemini or Copilot stored for one workspace on this host. A helper
+		/// Lists the root sessions Claude Code, Gemini or Copilot stored for one workspace on this host. `changedAt`, when
+		/// the helper reports it, holds each session file's last write in epoch seconds, 0 for unknown. A helper
 		/// without the call reports `unsupported_out` and no error: its histories are simply not listed.
 		bool ListNativeHistorySessions(const std::string& provider, const std::string& workspace, nlohmann::json& listing, bool* unsupported_out = nullptr, std::string* error_out = nullptr, std::stop_token stop_token = {});
 #if UAM_ENABLE_RUNTIME_GEMINI_CLI
@@ -264,10 +272,12 @@ namespace uam::remote
 		std::int64_t m_channelDesktopIdleMs = -1;
 		bool m_channelDesktopReported = false;
 		std::string m_channelDesktopEpoch;
+		/// `ends_at` replaces the ordinary request deadline for work the helper may take longer over, such as reading history.
 		bool Request(nlohmann::json request, nlohmann::json& response,
 		             std::string* error_out,
 		             const std::function<bool()>& interrupt = {},
-		             bool* interrupted_out = nullptr);
+		             bool* interrupted_out = nullptr,
+		             std::optional<std::chrono::steady_clock::time_point> ends_at = std::nullopt);
 		bool ReadResponse(nlohmann::json& response, std::string* error_out,
 		                  const std::function<bool()>& interrupt,
 		                  bool* interrupted_out, std::chrono::steady_clock::time_point deadline_at, std::chrono::milliseconds deadline);
@@ -324,6 +334,7 @@ namespace uam::remote
 		bool m_runnerStartup = false;
 		bool m_runnerStartupObservation = false;
 		bool m_leasedChannelTake = false;
+		bool m_heldToolNotice = false;
 		bool m_providerNativeContext = false;
 		bool m_centralProviderConfiguration = false;
 #if UAM_ENABLE_RUNTIME_GEMINI_CLI

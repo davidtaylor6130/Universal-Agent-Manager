@@ -14,7 +14,7 @@ These always go to the user, whatever the setting: anything in UAM's own data fo
 
 ## How the reviewer runs
 
-UAM's reviewer starts one isolated provider CLI process per eligible request, with a 20-second limit, one request at a time per chat. [Permission rules](rules.md) decide routine work such as read-only commands locally first, and an identical shell command request's approve or deny verdict is reused within the same app run, ignoring only per-call ids (never for Codex or non-command tools), so the model runs only for requests that need judgement.
+UAM's reviewer starts one isolated provider CLI process per eligible request, with a 20-second limit, one request at a time per chat. [Permission rules](rules.md) decide routine work such as read-only commands locally first, and an identical shell command request's approve or deny verdict is reused within the same app run, ignoring only per-call ids (never for Codex or non-command tools), so the model runs only for requests that need judgement. Stopping a turn, answering the request yourself or closing the chat ends a review that is still running without waiting for its process: the window stays responsive, the ended review can no longer decide anything, and its process is cleaned up in the background, or when UAM quits.
 
 UAM's reviewer also judges an agent's [`goal_create` and `chat_create`](../uam-tools.md#permissions) requests that no rule decided, with the request's arguments shown as untrusted data, before their card is shown: approve runs the request, deny refuses it, and anything else shows the card.
 

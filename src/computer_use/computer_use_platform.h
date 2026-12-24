@@ -91,6 +91,8 @@ namespace uam::computer_use
 	bool RequestActionPermission(std::string* error_out = nullptr);
 	ApplicationIdentity ApplicationIdentityForTarget(const std::string& kind, std::uint64_t id, std::uint64_t process_id = 0);
 	void ConfigureVirtualCursorIdentity(const std::string& label, const std::string& chat_id);
+	/// Removes the agent's cursor from the screen; the next pointer action shows it again. Safe from any thread.
+	void HideVirtualCursor();
 	bool OpenPermissionSettings(const std::string& permission, std::string* error_out = nullptr);
 	bool ExecuteAction(const Action& action, const Capture& reference, const std::function<bool()>& cancelled, std::string* error_out = nullptr, bool* input_applied_out = nullptr);
 	int RunWithUi(const std::function<int()>& work);
