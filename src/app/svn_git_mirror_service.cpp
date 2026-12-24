@@ -1288,6 +1288,21 @@ namespace uam
 				return Trim(BridgeGit(svn_path, {"write-tree"}));
 			}
 
+			/// SVN never ignores a versioned folder, whatever its name, while Git leaves out everything new below a folder its
+			/// rules match. One exception line for each folder of the upstream tree that holds a file `excludes` matches,
+			/// parents first; for a folder that was not ignored itself the line changes nothing.
+			std::vector<std::string> VersionedFolderExceptions(const std::string& svn_path, const fs::path& excludes)
+			{
+				BridgeGit(svn_path, {"read-tree", Ref(svn_path)});
+				std::istringstream files(BridgeGit(svn_path, {"ls-files", "-z", "-c", "-i", "--exclude-from=" + PathArgument(excludes)}));
+				std::set<std::string> folders;
+				for (std::string file; std::getline(files, file, '\0');)
+					for (std::size_t end = file.find('/'); end != std::string::npos; end = file.find('/', end + 1)) folders.insert(file.substr(0, end));
+				std::vector<std::string> lines;
+				for (const auto& folder : folders) lines.push_back("!/" + GlobEscape(folder) + "/");
+				return lines;
+			}
+
 			/// svn:ignore, svn:global-ignores (own and inherited) and the client's list as the path's exclude file, which the
 			/// path's chats copy and which is never published. Also records whether the path has externals. SVN's properties
 			/// hold one pattern per line, spaces included.
@@ -1298,6 +1313,10 @@ namespace uam
 					lines.push_back(std::move(line));
 				std::string text;
 				for (const auto& line : lines) text += line + "\n";
+				// Git reads the rules from a file of their own, so the path's file is only ever replaced by the finished list.
+				const fs::path rules = m_home / "exclude.rules";
+				if (!WriteFileBytes(rules, text)) throw MirrorError{"UAM could not write the SVN mirror's records."};
+				for (const auto& line : VersionedFolderExceptions(svn_path, rules)) text += line + "\n";
 				ReplaceFile(ExcludeFile(m_home, svn_path), text);
 				SetPathState(svn_path, "externals", !Properties(svn_path, "svn:externals").empty());
 				SetPathState(svn_path, "rules_current", true);
@@ -1595,7 +1614,7 @@ namespace uam
 			struct Staged
 			{
 				std::string tree;
-				/// A folder was added or its properties changed, so the ignore rules or externals may have too.
+				/// A folder was added or deleted or its properties changed, so the ignore rules or externals may have too.
 				bool folders_changed = false;
 			};
 
@@ -1621,8 +1640,7 @@ namespace uam
 					const std::string item = XmlAttribute(entry.tag, "item"), kind = XmlAttribute(entry.tag, "kind");
 					if (kind == "dir")
 					{
-						if (item != "deleted") staged.folders_changed = true;
-						if (XmlAttribute(entry.tag, "props") == "modified") staged.folders_changed = true;
+						staged.folders_changed = true;
 						if (path.empty()) continue;
 						if (item == "deleted" || item == "replaced") removed.push_back(path);
 						if (item == "replaced")
