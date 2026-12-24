@@ -272,6 +272,34 @@ UAM_TEST(AgentCommandLimitsRefuseProviderRoutesThatRunCommandsWithoutAskingUam)
 	UAM_ASSERT(!AgentDefinitionService::ValidateCapturedRuntimePolicy("build", "builtin:build:v2", uam::provider_ids::kClaudeCli, "terminal", &error, true));
 }
 
+UAM_TEST(AgentLaunchCapabilityFollowsTheSettingsThatReplaceUamAgentSetup)
+{
+	using uam::AgentDefinitionService;
+	const std::string copilot = uam::provider_ids::kCopilotCli;
+	const std::string native = AgentDefinitionService::ExecutionCapabilityForProvider(copilot);
+	const auto launches_with = [&](const AppSettings& settings, const std::string& host = "local")
+	{
+		return AgentDefinitionService::LaunchExecutionCapability(settings, copilot, host, native);
+	};
+	AppSettings settings;
+	UAM_ASSERT_EQ(launches_with(settings), native);
+	UAM_ASSERT_EQ(launches_with(settings, "devbox"), std::string("uam-prompt-injected"));
+	// Another provider's Shared setup changes nothing for Copilot; its own does, with Central Setup off.
+	settings.central_provider_configuration.mcp_overrides = {{uam::provider_ids::kClaudeCli, "local", "shared-setup", true}};
+	UAM_ASSERT_EQ(launches_with(settings), native);
+	settings.central_provider_configuration.mcp_overrides.push_back({copilot, "local", "shared-setup", true});
+	UAM_ASSERT_EQ(launches_with(settings), std::string("uam-central-native-setup"));
+	settings.central_provider_configuration = {};
+	settings.central_provider_configuration.enabled = true;
+	UAM_ASSERT_EQ(launches_with(settings), std::string("uam-central-native-setup"));
+	settings.provider_chat_defaults[copilot].feature_preference = "provider";
+	UAM_ASSERT_EQ(launches_with(settings), std::string("provider-native"));
+	settings.central_provider_configuration.enabled = false;
+	UAM_ASSERT_EQ(launches_with(settings), std::string("provider-native"));
+	// Provider features cannot hold command limits on any computer.
+	UAM_ASSERT(!AgentDefinitionService::CommandLimitsRouteRefusal(copilot, launches_with(settings), true).empty());
+}
+
 UAM_TEST(AgentCommandLimitsAdapterRefusesOwnAndInheritedLimitsWithoutAVerifiedRoute)
 {
 	TempDir temp("uam-agent-limit-adapter");

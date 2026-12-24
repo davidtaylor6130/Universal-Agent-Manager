@@ -1733,6 +1733,24 @@ UAM_TEST(ChatAgentListsAddDelegateOnlyAndWorkspaceAgentsOnRequest)
 		UAM_ASSERT(!HasHandlerAgentRow(global_only, "local-reviewer", "scope", "global"));
 	}
 
+	// Command limits only run here on Apple silicon, and only while no setting replaces UAM's own Copilot agent setup.
+	const auto limits_run_here = [&handler]
+	{
+		return CallAgentList(handler, &ChatIconHandlerTestAccess::ListAgentDefinitions, nlohmann::json::object()).at("commandLimitsRunHere").get<bool>();
+	};
+	const std::string copilot = uam::provider_ids::kCopilotCli;
+#if defined(__APPLE__) && defined(__aarch64__)
+	UAM_ASSERT(limits_run_here());
+#else
+	UAM_ASSERT(!limits_run_here());
+#endif
+	app.settings.central_provider_configuration.mcp_overrides = {{copilot, "local", "shared-setup", true}};
+	UAM_ASSERT(!limits_run_here());
+	app.settings.central_provider_configuration.mcp_overrides.clear();
+	app.settings.provider_chat_defaults[copilot].feature_preference = "provider";
+	UAM_ASSERT(!limits_run_here());
+	app.settings.provider_chat_defaults.clear();
+
 	// With the chat, workspace agents are added with their scope; a same-named global agent stays listed.
 	const nlohmann::json listed = CallAgentList(handler, &ChatIconHandlerTestAccess::ListAgentDefinitions, {{"chatId", "chat"}});
 	const nlohmann::json& rows = listed.at("agents");

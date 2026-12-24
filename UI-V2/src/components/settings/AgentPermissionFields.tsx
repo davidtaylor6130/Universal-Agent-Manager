@@ -1,6 +1,6 @@
 import { useId } from 'react'
 import { ChoiceList, ChoiceRow, FieldError, Notice, Reveal, type ChoiceListOption } from '../ui'
-import { AGENT_PERMISSION_PRESETS, COMMAND_GROUPS, agentCommandListError, agentPermissionPreset, agentStartProblem, cleanCommandList } from '../../types/permissionRules'
+import { AGENT_PERMISSION_PRESETS, COMMAND_GROUPS, agentCommandListError, agentPermissionPreset, agentStartProblem, cleanCommandList, type AgentPermissions } from '../../types/permissionRules'
 import type { AgentDefinition } from './agentDefinitions'
 import { SettingsField } from './SettingsPrimitives'
 
@@ -38,8 +38,10 @@ function CommandLimitField({ label, hint, allow, patterns, disabled, onChange }:
 }
 
 /** What the agent may do: a ready-made choice, then the same limits spelled out and editable. */
-export function AgentPermissionFields({ draft, disabled, runHere, onChange }: {
+export function AgentPermissionFields({ draft, disabled, runHere, custom, onKeepCustom, onChange }: {
   draft: AgentDefinition; disabled: boolean; runHere: boolean; onChange: (change: Partial<AgentDefinition>) => void
+  /** The limits a ready-made choice last replaced; the editor holds them, so the guide's steps keep them too. */
+  custom?: AgentPermissions; onKeepCustom: (limits: AgentPermissions) => void
 }) {
   const allow = draft.allowCommands ?? []
   const deny = draft.denyCommands ?? []
@@ -55,9 +57,12 @@ export function AgentPermissionFields({ draft, disabled, runHere, onChange }: {
       hint={imported ? 'Imported from a read-only source, so only No file edits is available.' : undefined}
       options={[
         ...AGENT_PERMISSION_PRESETS.map((option) => ({ value: option.value, label: option.label, description: option.description, disabled: imported && option.workspaceAccess !== 'read' })),
-        ...(preset ? [] : [{ value: 'custom', label: 'Custom', description: 'Set below.' }]),
+        ...(preset && !custom ? [] : [{ value: 'custom', label: 'Custom', description: 'Set below.' }]),
       ]}
       onChange={(value) => {
+        if (value === 'custom') { if (custom) onChange(custom); return }
+        // An arrow key moves the choice too, so typed limits must survive it.
+        if (!preset) onKeepCustom({ workspaceAccess: draft.workspaceAccess, allowCommands: draft.allowCommands, denyCommands: draft.denyCommands })
         const next = AGENT_PERMISSION_PRESETS.find((option) => option.value === value)
         if (next) onChange({ workspaceAccess: next.workspaceAccess, allowCommands: [...next.allowCommands], denyCommands: [...next.denyCommands] })
       }} />
