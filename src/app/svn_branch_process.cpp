@@ -23,14 +23,17 @@ namespace uam
 				failure = "Canceled.";
 				return false;
 			}
-			const ProcessExecutionResult result = RunSvn(directory, args, timeout_ms, changes_repository ? std::stop_token{} : stop);
+			const bool svnversion = !args.empty() && args.front() == "svnversion";
+			const ProcessExecutionResult result = svnversion ? RunSvnVersion(directory, {args.begin() + 1, args.end()}, timeout_ms, stop)
+			    : RunSvn(directory, args, timeout_ms, changes_repository ? std::stop_token{} : stop);
 			output = result.output;
 			const bool succeeded = result.ok && result.exit_code == 0 && !result.timed_out && !result.canceled && !result.output_truncated && result.error.empty();
 			if (succeeded) failure.clear();
 			else
 			{
 				failure = SvnFailureMessage(result, {});
-				LogSvnFailure(result, args.empty() ? "command" : args.front());
+				// Without svnversion the service reads the same from svn itself, so that is no failure to report.
+				if (!svnversion) LogSvnFailure(result, args.empty() ? "command" : args.front());
 			}
 			return succeeded;
 		};

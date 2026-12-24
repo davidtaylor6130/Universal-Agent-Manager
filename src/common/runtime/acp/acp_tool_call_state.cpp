@@ -4,19 +4,26 @@
 
 #include <cstddef>
 #include <string>
+#include <vector>
 
 namespace uam::acp_detail
 {
 
+namespace
+{
+	/// Searches without opening the list for writing: output streaming into the newest call must not make a push look at the others again.
+	AcpToolCallState* FindToolCall(AcpSessionState& session, const std::string& id)
+	{
+		const std::vector<AcpToolCallState>& tools = session.tool_calls.items();
+		for (std::size_t index = 0; index < tools.size(); ++index)
+			if (tools[index].id == id) return &session.tool_calls[index];
+		return nullptr;
+	}
+} // namespace
+
 AcpToolCallState& UpsertToolCall(AcpSessionState& session, const std::string& id)
 {
-	for (AcpToolCallState& tool_call : session.tool_calls)
-	{
-		if (tool_call.id == id)
-		{
-			return tool_call;
-		}
-	}
+	if (AcpToolCallState* const known = FindToolCall(session, id)) return *known;
 
 	AcpToolCallState tool_call;
 	tool_call.id = id;
@@ -26,7 +33,7 @@ AcpToolCallState& UpsertToolCall(AcpSessionState& session, const std::string& id
 
 AcpToolCallState& RestoreToolCallFromChat(AcpSessionState& session, const ChatSession& chat, const std::string& id)
 {
-	for (AcpToolCallState& tool : session.tool_calls) if (tool.id == id) return tool;
+	if (AcpToolCallState* const known = FindToolCall(session, id)) return *known;
 	AcpToolCallState& tool = UpsertToolCall(session, id);
 	for (std::size_t index = 0; index < chat.messages.size(); ++index)
 	{

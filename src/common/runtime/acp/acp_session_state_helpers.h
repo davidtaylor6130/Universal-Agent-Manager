@@ -44,6 +44,12 @@ namespace uam
 		Stop,
 	};
 
+/// <summary>The next newline in the unread provider output, skipping bytes an earlier search already covered.</summary>
+inline std::size_t FindBufferedAcpNewline(const AcpSessionState& session, std::size_t from = 0)
+{
+	return session.stdout_buffer.find('\n', std::max(from, session.stdout_searched_bytes));
+}
+
 inline bool AcpSessionIsWaitingForInput(const AcpSessionState& session)
 {
 	return session.waiting_for_permission || session.waiting_for_user_input;
@@ -88,6 +94,14 @@ inline AcpTurnInactivityRecoveryAction AcpTurnInactivityRecovery(const AcpSessio
 	const double latest_activity = std::max(session.turn_started_time_s, session.last_runtime_activity_time_s);
 	if (latest_activity <= 0.0 || now_seconds - latest_activity < timeout_seconds) return AcpTurnInactivityRecoveryAction::None;
 	return now_seconds >= AcpOpenToolCallDeadlineFor(session, timeout_seconds, tool_call_limit_seconds).time_s ? AcpTurnInactivityRecoveryAction::Cancel : AcpTurnInactivityRecoveryAction::None;
+}
+
+/// Forgets the child work of a provider process that is confirmed gone, so nothing keeps waiting for it.
+inline void ClearExitedProcessChildren(AcpSessionState& session)
+{
+	session.codex_known_child_thread_ids.clear();
+	session.codex_live_background_thread_ids.clear();
+	if (session.copilot_native_state.is_object()) session.copilot_native_state.erase("liveAgents");
 }
 
 inline bool AcpSessionHasActiveTurn(const AcpSessionState& session)

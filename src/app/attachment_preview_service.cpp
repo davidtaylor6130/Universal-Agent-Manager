@@ -28,16 +28,20 @@ namespace uam::attachment_preview
 			return chat.messages_loaded ? chat.messages.size() : chat.persisted_message_count;
 		}
 
-		std::optional<AttachmentSnapshot> FindAttachment(const ChatSession& chat, std::size_t index,
-		    std::string_view attachment_id)
+		std::optional<AttachmentSnapshot> FindAttachment(const Message& message, std::string_view attachment_id)
 		{
-			if (!chat.messages_loaded || index >= chat.messages.size() || attachment_id.empty()) return std::nullopt;
-			const Message& message = chat.messages[index];
 			const std::vector<MessageAttachment>::const_iterator found = std::find_if(message.attachments.begin(), message.attachments.end(),
 			    [attachment_id](const MessageAttachment& value) { return value.id == attachment_id; });
 			if (found == message.attachments.end() || std::count_if(message.attachments.begin(), message.attachments.end(),
 			    [attachment_id](const MessageAttachment& value) { return value.id == attachment_id; }) != 1) return std::nullopt;
 			return AttachmentSnapshot{*found};
+		}
+
+		std::optional<AttachmentSnapshot> FindAttachment(const ChatSession& chat, std::size_t index,
+		    std::string_view attachment_id)
+		{
+			if (!chat.messages_loaded || index >= chat.messages.size() || attachment_id.empty()) return std::nullopt;
+			return FindAttachment(chat.messages[index], attachment_id);
 		}
 
 		bool ReadRegular(const std::filesystem::path& path, std::size_t cap, std::string& bytes,
@@ -161,15 +165,21 @@ namespace uam::attachment_preview
 		    message_index >= expected.message_count ||
 		    (expected.storage_revision_required && (!expected.storage_revision ||
 		        ChatRepository::ChatStorageRevision(data_root, expected.chat_id) != expected.storage_revision))) return std::nullopt;
+		const auto matches_identity = [&](const ChatSession& saved, std::size_t message_count)
+		{
+			return saved.id == expected.chat_id && saved.execution_host_id == expected.execution_host_id &&
+			    uam::chat_identity::NativeIdentityKeyForHistoryImport(saved) == expected.native_identity_key &&
+			    message_count == expected.message_count && saved.persisted_messages_digest == expected.messages_digest &&
+			    (!expected.storage_revision_required || ChatRepository::ChatStorageRevision(data_root, expected.chat_id) == expected.storage_revision);
+		};
+		// Read the one message alone. The complete file is only the fallback for a page that cannot be read.
+		if (const std::optional<ChatMessagePage> page = ChatRepository::ReadSavedPrimaryMessagePage(data_root, expected.chat_id, 1, message_index + 1))
+		{
+			if (!matches_identity(page->chat, page->total_count) || page->start_index != message_index || page->chat.messages.size() != 1) return std::nullopt;
+			return FindAttachment(page->chat.messages.front(), attachment_id);
+		}
 		const std::optional<ChatSession> persisted = ChatRepository::LoadLocalChat(data_root, expected.chat_id, true);
-		if (!persisted || persisted->id != expected.chat_id || !persisted->messages_loaded ||
-		    persisted->execution_host_id != expected.execution_host_id ||
-		    uam::chat_identity::NativeIdentityKeyForHistoryImport(*persisted) != expected.native_identity_key ||
-		    persisted->messages.size() != expected.message_count ||
-		    persisted->persisted_messages_digest != expected.messages_digest)
-			return std::nullopt;
-		if (expected.storage_revision_required &&
-		    ChatRepository::ChatStorageRevision(data_root, expected.chat_id) != expected.storage_revision) return std::nullopt;
+		if (!persisted || !persisted->messages_loaded || !matches_identity(*persisted, persisted->messages.size())) return std::nullopt;
 		return FindAttachment(*persisted, message_index, attachment_id);
 	}
 
@@ -248,6 +258,20 @@ namespace uam::attachment_preview
 		if (WriteExclusive(path, image.png)) return key;
 		std::string existing;
 		return ReadRegular(path, kMaxPreviewBytes, existing) && Digest(existing) == key ? key : std::string{};
+	}
+
+	bool CopyStored(const std::filesystem::path& source_root, const std::filesystem::path& data_root, std::string_view key)
+	{
+		if (!IsKey(key)) return true;
+		const std::string name = std::string(key) + ".png";
+		std::filesystem::path source = source_root / "attachment-previews";
+		std::string png;
+		if (!CacheDirectory(source, false) || !ReadRegular(source / name, kMaxPreviewBytes, png) || Digest(png) != key) return true;
+		std::filesystem::path root = data_root / "attachment-previews";
+		if (!CacheDirectory(root, true)) return false;
+		if (WriteExclusive(root / name, png)) return true;
+		std::string existing;
+		return ReadRegular(root / name, kMaxPreviewBytes, existing) && Digest(existing) == key;
 	}
 
 	Image Read(const std::filesystem::path& data_root, const MessageAttachment& attachment, bool local_host,

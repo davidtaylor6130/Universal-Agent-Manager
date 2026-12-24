@@ -4,9 +4,29 @@
 
 namespace uam::cef
 {
+	inline bool IsDeletion(std::string_view action)
+	{
+		return action == "deleteSession" || action == "deleteSessions" || action == "deleteFolder" || action == "deleteFolders";
+	}
+
 	/// <summary>
-	/// The refusal for a bridge action blocked by a pending per-chat worktree operation or the app-wide workspace
-	/// deletion; empty when the action may run. Reads, selection and runtime stops stay available throughout.
+	/// Actions that add, move or take away chats and workspaces, or change which providers and hosts they use. A running
+	/// deletion has recorded who keeps which history, so they wait for it. Work inside a kept chat never does.
+	/// </summary>
+	inline bool WaitsForRunningDeletion(std::string_view action)
+	{
+		static constexpr std::string_view actions[] = {
+		    "createSession", "openNativeSessionChat", "moveChatWorkspace", "createFolder", "renameFolder", "rescanFolderChats",
+		    "rebuildUnsortedWorkspaceFolders", "applyOrganizationAction", "importLocalChats", "exportLocalChats", "resolveLegacyChatImport",
+		    "resolveStartupNativeImports", "assignSystemNativeImportWorkspace", "createChatWorktree", "discardChatWorktreeChanges",
+		    "setProviderAvailability", "removeRemoteHost", "setStorageSettings", "retryPendingDeletion"};
+		for (const std::string_view candidate : actions) if (action == candidate) return true;
+		return IsDeletion(action);
+	}
+
+	/// <summary>
+	/// The refusal for a bridge action blocked by a pending per-chat worktree operation or a running deletion; empty
+	/// when the action may run. Reads, selection and runtime stops stay available throughout.
 	/// </summary>
 	inline std::string_view PendingOperationRefusal(std::string_view action, bool chat_has_worktree_operation, bool any_worktree_operation, bool workspace_deletion_pending, bool chat_awaits_deletion = false)
 	{
@@ -20,9 +40,7 @@ namespace uam::cef
 		if ((!is_runtime_stop && !is_cached_history_read && !is_selection && chat_has_worktree_operation) ||
 		    (any_worktree_operation && (action == "deleteFolder" || action == "deleteFolders" || action == "rescanFolderChats")))
 			return "Wait for the chat worktree operation to finish.";
-		// Read-only queries and unrelated runtime cancellation stay available during disk work.
-		if (workspace_deletion_pending && !action.starts_with("get") && !action.starts_with("list") && !is_selection && !is_runtime_stop)
-			return "Wait for workspace deletion to finish.";
+		if (workspace_deletion_pending && WaitsForRunningDeletion(action)) return "Wait for workspace deletion to finish.";
 		return {};
 	}
 
@@ -33,8 +51,7 @@ namespace uam::cef
 	/// </summary>
 	inline std::string_view UnfinishedDeletionRefusal(std::string_view action, bool deletion_unfinished)
 	{
-		return deletion_unfinished && (action == "deleteSession" || action == "deleteSessions" || action == "deleteFolder" ||
-		        action == "deleteFolders" || action == "rescanFolderChats")
+		return deletion_unfinished && (IsDeletion(action) || action == "rescanFolderChats")
 		    ? "An earlier deletion is not finished. Choose Try again in its notification on the computer running UAM, then repeat this." : std::string_view{};
 	}
 

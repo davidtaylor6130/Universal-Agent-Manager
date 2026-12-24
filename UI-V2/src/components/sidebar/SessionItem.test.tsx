@@ -1161,6 +1161,33 @@ describe('SessionItem status icons', () => {
     } finally { act(() => root.unmount()); host.remove() }
   })
 
+  it('never writes an older title back when an open rename field is left untouched', () => {
+    const renameSession = vi.fn()
+    const original = useAppStore.getState().renameSession
+    useAppStore.setState({ renameSession })
+    const { host, root } = renderSessionItem()
+    const field = () => host.querySelector<HTMLInputElement>('input[aria-label^="Rename"]')
+    const open = () => act(() => { host.querySelector('[data-testid="session-row-chat-1"]')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'F2', bubbles: true })) })
+    const retitle = (name: string) => act(() => useAppStore.setState((state) => ({ sessions: state.sessions.map((session) => ({ ...session, name })) })))
+    try {
+      open()
+      retitle('Generated title')
+      act(() => field()!.blur())
+      expect(field()).toBeNull()
+      expect(renameSession).not.toHaveBeenCalled()
+
+      // A real edit is still saved, and the field opens on the current title.
+      open()
+      expect(field()!.value).toBe('Generated title')
+      act(() => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field()!, 'My title')
+        field()!.dispatchEvent(new Event('input', { bubbles: true }))
+      })
+      act(() => field()!.blur())
+      expect(renameSession).toHaveBeenCalledExactlyOnceWith('chat-1', 'My title')
+    } finally { act(() => root.unmount()); host.remove(); useAppStore.setState({ renameSession: original }) }
+  })
+
   it('moves a chat to a collection from its right-click menu', async () => {
     const moveResourceToCollection = vi.fn().mockResolvedValue(true)
     useAppStore.setState({

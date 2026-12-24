@@ -1,7 +1,10 @@
 import { useEffect, useState } from 'react'
 import { Check } from 'lucide-react'
 import { sendToCEF } from '../../ipc/cefBridge'
+import { useShallow } from 'zustand/react/shallow'
 import { useAppStore } from '../../store/useAppStore'
+import { listedSessions } from '../../utils/listedSessions'
+import { sessionById } from '../../utils/sessionIndex'
 import { Button, Notice } from '../ui'
 import '../settings/provider-settings.css'
 
@@ -9,18 +12,20 @@ type Connection = { providerId: string; status: string; detail: string; toolsPau
 
 /** A missing UAM connection is actionable without interrupting the provider's work. */
 export function ProviderMcpWarning() {
-  const session = useAppStore(state => state.sessions.find(item => item.id === state.activeSessionId))
+  const session = useAppStore(state => sessionById(listedSessions(state.sessions), state.activeSessionId))
   const centralConfiguration = useAppStore(state => state.centralProviderConfiguration)
   const servers = useAppStore(state => state.mcpServers)
-  const runtimes = useAppStore(state => state.acpBindingBySessionId)
-  const runtime = session ? runtimes[session.id] : undefined
+  const runtime = useAppStore(useShallow(state => {
+    const binding = session ? state.acpBindingBySessionId[session.id] : undefined
+    return { running: binding?.running, sessionId: binding?.sessionId, lifecycleState: binding?.lifecycleState }
+  }))
   const [notice, setNotice] = useState<{ key: string; connection: Connection } | null>(null)
   const [dismissed, setDismissed] = useState<Map<string, { chatId: string; runtimeId: string }>>(() => new Map())
   const [busy, setBusy] = useState(false)
   const [result, setResult] = useState<{ key: string; text: string; success?: boolean } | null>(null)
   const [refresh, setRefresh] = useState(0)
   const scopeKey = session ? JSON.stringify([session.id, session.providerId, session.executionHostId ?? 'local', session.workspaceDirectory ?? '']) : ''
-  const runtimeId = runtime?.sessionId ?? ''
+  const runtimeId = runtime.sessionId ?? ''
   const key = JSON.stringify([scopeKey, runtimeId])
   const isDismissed = dismissed.get(scopeKey)?.runtimeId === runtimeId
   const configurationSignature = JSON.stringify([
@@ -30,12 +35,12 @@ export function ProviderMcpWarning() {
     servers.map(server => [server.id, server.enabled, server.executionHostId, server.workspaceDirectory]),
   ])
 
-  useEffect(() => {
-    setDismissed(previous => {
-      if ([...previous.values()].every(item => runtimes[item.chatId]?.running)) return previous
-      return new Map([...previous].filter(([, item]) => runtimes[item.chatId]?.running))
-    })
-  }, [runtimes])
+  useEffect(() => dismissed.size === 0 ? undefined : useAppStore.subscribe((state, previousState) => {
+    const runtimes = state.acpBindingBySessionId
+    if (runtimes === previousState.acpBindingBySessionId) return
+    setDismissed(previous => [...previous.values()].every(item => runtimes[item.chatId]?.running) ? previous
+      : new Map([...previous].filter(([, item]) => runtimes[item.chatId]?.running)))
+  }), [dismissed])
 
   useEffect(() => {
     let canceled = false
@@ -55,12 +60,12 @@ export function ProviderMcpWarning() {
         setNotice(connection && ['missing', 'failed'].includes(connection.status) ? { key, connection } : null)
       }).catch(() => { if (!canceled) setNotice(null) })
     return () => { canceled = true }
-  }, [key, session?.viewMode, session?.uamControlEnabled, session?.workspaceDirectory, configurationSignature, runtime?.running, runtime?.sessionId, runtime?.lifecycleState, isDismissed, refresh])
+  }, [key, session?.viewMode, session?.uamControlEnabled, session?.workspaceDirectory, configurationSignature, runtime.running, runtime.sessionId, runtime.lifecycleState, isDismissed, refresh])
   useEffect(() => {
-    if (!session?.providerId || session.viewMode === 'cli' || isDismissed || (!notice && !runtime?.running)) return
+    if (!session?.providerId || session.viewMode === 'cli' || isDismissed || (!notice && !runtime.running)) return
     const timer = window.setInterval(() => setRefresh(value => value + 1), notice?.key === key ? 5000 : 30000)
     return () => window.clearInterval(timer)
-  }, [notice, key, session?.viewMode, runtime?.running, isDismissed])
+  }, [notice, key, session?.viewMode, runtime.running, isDismissed])
 
   if (session?.viewMode === 'cli' || !notice || notice.key !== key || isDismissed) return null
   const showResult = result?.key === key && !(result.success && notice.connection.status === 'failed')

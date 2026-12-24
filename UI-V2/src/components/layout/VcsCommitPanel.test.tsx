@@ -61,6 +61,31 @@ describe('commit diff ownership', () => {
   })
 })
 
+describe('a workspace with both Git and SVN files', () => {
+  it('asks which to follow, reads again once chosen, and offers a way to change it', async () => {
+    const base = await useAppStore.getState().getVcsCommitStatus('chat-a')
+    const conflict = { directory: '/tmp/a', gitPath: '/tmp/a/.git', svnPath: '/tmp/a/.svn' }
+    const read = vi.fn(async () => useAppStore.getState().vcsWorkspaceChoices.length > 0
+      ? { ...base!, conflict: { ...conflict, follow: 'git' as const } }
+      : { ...base!, available: false, vcsTypes: [], changedFiles: [], warning: 'Plain warning.', conflict: { ...conflict, follow: '' as const } })
+    useAppStore.setState({ vcsWorkspaceChoices: [], svnGitMirrorWorkspaces: [], getVcsCommitStatus: read })
+    await act(async () => root.render(<VcsCommitPanel />))
+    // The chat carries the warning; the panel only asks, with nothing to list or commit yet.
+    expect(host.textContent).toContain('Choose Git or SVN to see changes and commit.')
+    expect(host.textContent).not.toContain('does not know which to follow')
+    expect(host.querySelector('[aria-label="Commit summary"]')).toBeNull()
+    expect(host.textContent).not.toContain('Plain warning.')
+    expect(host.textContent).not.toContain('No changed files.')
+    await act(async () => Array.from(host.querySelectorAll('button')).find((value) => value.textContent === 'Choose')!.click())
+    await act(async () => document.querySelector<HTMLButtonElement>('[data-follow="git"]')!.click())
+    expect(useAppStore.getState().vcsWorkspaceChoices).toEqual([{ executionHostId: 'local', directory: '/tmp/a', vcsType: 'git' }])
+    expect(host.textContent).toContain('Follows Git. This folder also has SVN files.')
+    expect(host.querySelector('[aria-label="Commit summary"]')).not.toBeNull()
+    expect(host.querySelector('[aria-label="Select owned-by-a.ts"]')).not.toBeNull()
+    useAppStore.setState({ vcsWorkspaceChoices: [] })
+  })
+})
+
 describe('commit draft ownership', () => {
   function edit(label: string, value: string) {
     const input = host.querySelector<HTMLInputElement | HTMLTextAreaElement>(`[aria-label="${label}"]`)!
@@ -303,6 +328,62 @@ describe('open in actions', () => {
     await act(async () => trigger()!.click())
     expect(items()[0].classList.contains('has-reason')).toBe(true)
   })
+
+  it('moves focus from the reading row to the first usable action when the actions arrive', async () => {
+    withStatus(['openIn'])
+    let finish!: (actions: { id: 'browser' | 'reveal'; label: string; url: string; disabledReason: string }[]) => void
+    useAppStore.setState({ getVcsOpenIn: vi.fn(() => new Promise<never>((resolve) => { finish = resolve as never })) })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await act(async () => trigger()!.click())
+    expect(document.activeElement).toBe(items()[0])
+    await act(async () => finish([
+      { id: 'browser', label: 'Open remote in browser', url: '', disabledReason: 'No web page.' },
+      { id: 'reveal', label: 'Reveal folder', url: '', disabledReason: '' },
+    ]))
+    expect(document.activeElement).toBe(items()[1])
+    await act(async () => { document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })) })
+    expect(trigger()!.getAttribute('aria-expanded')).toBe('false')
+  })
+
+  it('leaves focus where the person moved it while the actions were read', async () => {
+    withStatus(['openIn'])
+    let finish!: (actions: never[]) => void
+    useAppStore.setState({ getVcsOpenIn: vi.fn(() => new Promise<never[]>((resolve) => { finish = resolve })) })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await act(async () => trigger()!.click())
+    const elsewhere = host.querySelector<HTMLButtonElement>('[aria-label="Refresh VCS status"]')!
+    act(() => elsewhere.focus())
+    await act(async () => finish([{ id: 'reveal', label: 'Reveal folder', url: '', disabledReason: '' } as never]))
+    expect(document.activeElement).toBe(elsewhere)
+  })
+
+  it('closes on a press outside the menu and its button, and stays open on a press inside', async () => {
+    withStatus(['openIn'])
+    useAppStore.setState({ getVcsOpenIn: vi.fn(async () => [{ id: 'reveal' as const, label: 'Reveal folder', url: '', disabledReason: '' }]) })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await act(async () => trigger()!.click())
+    const press = (target: Element) => act(async () => { target.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })) })
+    await press(items()[0])
+    await press(trigger()!)
+    expect(trigger()!.getAttribute('aria-expanded')).toBe('true')
+    await press(document.body)
+    expect(trigger()!.getAttribute('aria-expanded')).toBe('false')
+  })
+
+  it('closes a conflict menu on a press outside it', async () => {
+    useAppStore.setState({
+      getVcsCommitStatus: vi.fn(async () => ({
+        available: true, vcsTypes: ['svn'], activeVcsType: 'svn', workspaceDirectory: '/tmp/a', branchOrRevision: '3', capabilities: ['resolve'],
+        changedFiles: [{ path: 'a.txt', status: 'C', staged: false, additions: 0, deletions: 0, binary: false }], lineStatsReady: true, warning: '', error: '',
+      })) as never,
+    })
+    await act(async () => root.render(<VcsCommitPanel />))
+    const resolve = host.querySelector<HTMLButtonElement>('[aria-label="Resolve conflict in a.txt"]')!
+    await act(async () => resolve.click())
+    expect(resolve.getAttribute('aria-expanded')).toBe('true')
+    await act(async () => { document.body.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })) })
+    expect(resolve.getAttribute('aria-expanded')).toBe('false')
+  })
 })
 
 describe('branch merge', () => {
@@ -323,6 +404,17 @@ describe('branch merge', () => {
     useAppStore.setState({ getVcsCommitStatus: vi.fn(async () => gitStatus([], ['status', 'commit'])) as never })
     await act(async () => root.render(<VcsCommitPanel />))
     expect(button('Merge')).toBeUndefined()
+  })
+
+  it('says when the branch had nothing left to merge', async () => {
+    const merge = vi.fn(async (_id: string, _type: string, request: object) => 'sources' in request ? listed : { ok: true, conflicts: false, upToDate: true, conflictedFiles: [], revision: '', output: '', error: '' })
+    useAppStore.setState({ getVcsCommitStatus: vi.fn(async () => gitStatus([])) as never, mergeVcsBranch: merge })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await act(async () => button('Merge')!.click())
+    await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Merge from"]')!.click())
+    await act(async () => document.querySelector<HTMLElement>('[role="option"]')!.click())
+    await act(async () => dialogButton('Merge')!.click())
+    expect(host.querySelector('[role="status"]')?.textContent).toContain('main is already up to date with feature. Nothing was merged.')
   })
 
   it('confirms the chosen local branch, then reports the merge without pushing', async () => {
@@ -346,6 +438,26 @@ describe('branch merge', () => {
     expect(host.querySelector('[role="status"]')?.textContent).toContain('Merged feature into main. Nothing was pushed.')
     // The notice keeps the standard gap above the branch row (.uam-rv-alert resets margins).
     expect(host.querySelector<HTMLElement>('[role="status"]')!.style.marginBottom).toBe('var(--sp-3)')
+  })
+
+  it('keeps the current chat on screen when a merge in a chat left meanwhile finishes', async () => {
+    let finish!: (result: object) => void
+    const merge = vi.fn((_id: string, _type: string, request: object) => 'sources' in request ? Promise.resolve(listed) : new Promise((resolve) => { finish = resolve }))
+    const getStatus = vi.fn(async (id: string) => gitStatus([{ path: `${id}.ts`, status: '??' }]))
+    useAppStore.setState({ getVcsCommitStatus: getStatus as never, mergeVcsBranch: merge as never })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await act(async () => button('Merge')!.click())
+    await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Merge from"]')!.click())
+    await act(async () => document.querySelector<HTMLElement>('[role="option"]')!.click())
+    await act(async () => dialogButton('Merge')!.click())
+    await act(async () => useAppStore.setState({ activeSessionId: 'chat-b' }))
+    expect(host.textContent).toContain('chat-b.ts')
+    getStatus.mockClear()
+    await act(async () => finish({ ok: true, conflicts: false, conflictedFiles: [], revision: 'abc1234', output: '', error: '' }))
+    // The chat on screen may share the merged folder, so it is read again; the one left behind is not.
+    expect(getStatus.mock.calls.every(([id]) => id === 'chat-b')).toBe(true)
+    expect(host.textContent).toContain('chat-b.ts')
+    expect(host.textContent).not.toContain('chat-a.ts')
   })
 
   it('shows why the branches could not be listed', async () => {
@@ -462,8 +574,27 @@ describe('merge in progress', () => {
     await act(async () => commit.click())
     expect(merge).toHaveBeenCalledWith('chat-a', 'git', { commit: true, message: '' })
     expect(host.querySelector('[role="status"]')?.textContent).toContain('Merge committed as def5678. Nothing was pushed.')
+    expect(host.querySelector('[role="status"]')?.textContent).not.toContain('submodule')
     expect(button('Commit merge')).toBeUndefined()
     expect(button('Merge')).toBeDefined()
+  })
+
+  it('names the submodules a merge commit left on their old commit', async () => {
+    let inProgress = true
+    const merge = vi.fn(async () => { inProgress = false; return { ok: true, conflicts: false, conflictedFiles: [], remainingFiles: ['libs/module'], revision: 'def5678', output: '', error: '' } })
+    useAppStore.setState({ getVcsCommitStatus: vi.fn(async () => status(inProgress ? [{ path: 'shared.txt', status: 'M ' }] : [], inProgress)) as never, mergeVcsBranch: merge })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await act(async () => button('Commit merge')!.click())
+    const notice = host.querySelector('[role="status"]')?.textContent
+    expect(notice).toContain('Merge committed as def5678.')
+    expect(notice).toContain('This submodule does not match the merge:libs/moduleBefore the next commit, run:git submodule update')
+    expect(notice).toContain('If you moved it yourself, commit it first.')
+    expect([...host.querySelectorAll('[role="status"] code')].map((code) => code.textContent)).toEqual(['libs/module', 'git submodule update'])
+    const writeText = vi.fn(async () => undefined)
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
+    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Copy command"]')!.click())
+    vi.unstubAllGlobals()
+    expect(writeText).toHaveBeenCalledWith('git submodule update')
   })
 
   it('disables Merge while an update runs', async () => {
@@ -596,6 +727,80 @@ describe('SVN merge', () => {
     await act(async () => button('Abort merge')!.click())
     await act(async () => dialogButton('Abort merge')!.click())
     expect(host.textContent).not.toContain('This merge is not complete')
+  })
+
+  it('keeps the merge\'s message through a visit to another chat, also when the merge ends there, and shares it on the same working copy', async () => {
+    let waiting = false
+    let finish!: () => void
+    const merge = vi.fn(async (_id: string, _type: string, request: Record<string, unknown>) => {
+      if (request.sources) return { ...ok, target: '/branches/feature', sources: [{ path: '/trunk', reintegrate: false, eligible: 1, blocked: '' }] }
+      if (request.preview) return { ...ok, revision: '7', previewed: [{ action: 'A', path: 'n.txt' }] }
+      if (request.abort) { waiting = false; return ok }
+      await new Promise<void>((resolve) => { finish = resolve })
+      waiting = true
+      return { ...ok, revision: '7', output: "--- Merging r3 through r5 into '.':\nA    n.txt", skipped: ['n.txt'] }
+    })
+    const status = vi.fn(async (id: string) => id === 'chat-b' ? { ...svnStatus([], false), workspaceDirectory: '/tmp/b' } : svnStatus(waiting ? [{ path: '.', status: ' M' }] : [], waiting))
+    useAppStore.setState((state) => ({ getVcsCommitStatus: status as never, mergeVcsBranch: merge as never, sessions: [...state.sessions, { ...state.sessions[0], id: 'chat-c', name: 'C' }] }))
+    const summary = () => host.querySelector<HTMLInputElement>('[aria-label="Commit summary"]')!
+    const open = (chat: string) => act(async () => useAppStore.setState({ activeSessionId: chat }))
+    await startMerge()
+    await open('chat-b')
+    await act(async () => finish())
+    // The other chat's panel keeps showing its own working copy.
+    expect(summary().value).toBe('')
+    expect(button('Abort merge')).toBeUndefined()
+    await open('chat-a')
+    expect(summary().value).toBe('Merge ^/trunk r3:r5 into ^/branches/feature')
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(summary(), 'My own words')
+      summary().dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await open('chat-c')
+    expect(summary().value).toBe('My own words')
+    expect(host.textContent).toContain('This merge is not complete')
+    expect(button('Commit merge')!.disabled).toBe(true)
+    // Aborted from one chat, it is over for the other.
+    await act(async () => button('Abort merge')!.click())
+    await act(async () => dialogButton('Abort merge')!.click())
+    await open('chat-a')
+    expect(summary().value).toBe('')
+    expect(host.textContent).not.toContain('This merge is not complete')
+  })
+
+  it('keeps a message typed for a merge it did not start itself, as after a restart', async () => {
+    useAppStore.setState({ getVcsCommitStatus: vi.fn(async (id: string) => id === 'chat-b' ? { ...svnStatus([], false), workspaceDirectory: '/tmp/b' } : svnStatus([{ path: '.', status: ' M' }], true)) as never })
+    const summary = () => host.querySelector<HTMLInputElement>('[aria-label="Commit summary"]')!
+    await act(async () => root.render(<VcsCommitPanel />))
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(summary(), 'Typed after a restart')
+      summary().dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await act(async () => useAppStore.setState({ activeSessionId: 'chat-b' }))
+    expect(summary().value).toBe('')
+    await act(async () => useAppStore.setState({ activeSessionId: 'chat-a' }))
+    expect(summary().value).toBe('Typed after a restart')
+    // Leave no merge behind for the next test: it was committed outside UAM.
+    useAppStore.setState({ getVcsCommitStatus: vi.fn(async () => svnStatus([], false)) as never })
+    await act(async () => useAppStore.setState({ activeSessionId: 'chat-b' }))
+    await act(async () => useAppStore.setState({ activeSessionId: 'chat-a' }))
+  })
+
+  it('says that a merge stopped by conflicts has later revisions left, until they are merged too', async () => {
+    svnMerge({ conflicts: true, conflictedFiles: ['a.txt'], revisionsLeft: true })
+    const plain = useAppStore.getState().mergeVcsBranch
+    useAppStore.setState({ mergeVcsBranch: (async (...args: Parameters<typeof plain>) => ({ ...await plain(...args), ...('preview' in args[2] ? { conflicts: true, revisionsLeft: true } : {}) })) as never })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await act(async () => button('Merge')!.click())
+    await act(async () => dialogButton('Preview')!.click())
+    expect(document.querySelector('[role="alertdialog"]')!.textContent).toContain('SVN stops at these conflicts: once they are resolved and committed, update and merge again for the later revisions.')
+    expect(document.querySelector<HTMLElement>('[role="alertdialog"] [role="status"] > span')!.style.color).toBe('var(--warning-text)')
+    await act(async () => dialogButton('Merge')!.click())
+    expect(host.querySelector('[role="status"]')!.textContent).toContain('Merging /trunk stopped at conflicts, before its later revisions.')
+    expect(host.textContent).toContain('This merge stopped before later revisions of /trunk.')
+    await act(async () => button('Commit merge')!.click())
+    await act(async () => dialogButton('Commit to SVN')!.click())
+    expect(host.querySelector('[role="status"]')!.textContent).toContain('Merge committed to SVN as r8. /trunk has later revisions left: update, then merge it again.')
   })
 
   it('offers Update only when SVN refused the merge commit for want of it, and takes it back once updated', async () => {
@@ -766,6 +971,135 @@ describe('SVN merge review fixes', () => {
   })
 })
 
+describe('SVN commit selection', () => {
+  type Row = { path: string; status: string; external?: boolean; commitWith?: string[]; commitBlocked?: string; folder?: boolean; wholeFolder?: boolean }
+  const svnStatus = (rows: Row[]) => ({
+    available: true, vcsTypes: ['svn'], activeVcsType: 'svn', workspaceDirectory: '/tmp/a', branchOrRevision: '5', capabilities: ['status', 'commit'],
+    changedFiles: rows.map((row) => ({ staged: false, additions: 0, deletions: 0, binary: false, ...row })),
+    lineStatsReady: true, warning: '', error: '',
+  })
+  const original = useAppStore.getState().commitVcsChanges
+  afterEach(() => { useAppStore.setState({ commitVcsChanges: original }) })
+  const show = async (rows: Row[]) => {
+    useAppStore.setState({ getVcsCommitStatus: vi.fn(async () => svnStatus(rows)) as never })
+    await act(async () => root.render(<VcsCommitPanel />))
+  }
+  const box = (path: string) => [...host.querySelectorAll<HTMLButtonElement>('[role="checkbox"]')].find((candidate) => candidate.closest('.uam-rv-file')?.querySelector(`[data-vcs-row="${path}"]`))!
+  const ticked = () => [...host.querySelectorAll<HTMLButtonElement>('[role="checkbox"][aria-checked="true"]')].map((candidate) => candidate.getAttribute('aria-label')!.replace('Deselect ', ''))
+  const click = async (element: HTMLElement) => { await act(async () => element.click()) }
+  const summary = (value: string) => act(() => {
+    const input = host.querySelector<HTMLInputElement>('[aria-label="Commit summary"]')!
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value)
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  const commitButton = () => [...host.querySelectorAll<HTMLButtonElement>('button')].find((candidate) => /^Commit \d+ (file|folder)/.test(visibleText(candidate)))!
+  const dialog = () => document.querySelector<HTMLElement>('[role="alertdialog"]')
+  const dialogButton = (name: string) => [...dialog()!.querySelectorAll<HTMLButtonElement>('button')].find((candidate) => visibleText(candidate) === name)!
+
+  it('lists externals without counting them or letting them be selected', async () => {
+    await show([
+      { path: 'a.txt', status: 'M' }, { path: 'ext', status: 'X', external: true }, { path: 'ext/in.txt', status: 'M', external: true }, { path: 'pinned.txt', status: 'M   X' },
+    ])
+    expect(host.textContent).toContain('1 changed file · 3 external')
+    await click(host.querySelector<HTMLButtonElement>('[aria-label="Select all changed files"]')!)
+    expect(host.textContent).toContain('1 selected')
+    expect(ticked()).toContain('a.txt')
+    for (const path of ['ext', 'ext/in.txt', 'pinned.txt'])
+    {
+      expect(box(path).getAttribute('aria-disabled')).toBe('true')
+      expect(box(path).closest('[data-blocked]')!.querySelector('.uam-rv-file__reason')!.textContent).toBe('From svn:externals. Commit it from its own checkout.')
+      expect(box(path).getAttribute('aria-label')).toBe(`${path} cannot be selected. From svn:externals. Commit it from its own checkout.`)
+      await click(box(path))
+      expect(box(path).getAttribute('aria-checked')).toBe('false')
+    }
+  })
+
+  it('ticks and unticks what SVN commits together as one', async () => {
+    await show([
+      { path: 'old', status: 'D', commitWith: ['new'], wholeFolder: true }, { path: 'new', status: 'A  +', commitWith: ['old'], wholeFolder: true },
+      { path: 'new/edited.txt', status: 'M  +', commitWith: ['new'] }, { path: 'other.txt', status: 'M' },
+    ])
+    await click(box('new/edited.txt'))
+    expect(ticked().sort()).toEqual(['new', 'new/edited.txt', 'old'])
+    await click(box('new/edited.txt'))
+    expect(ticked().sort()).toEqual(['new', 'old'])
+    await click(box('new/edited.txt'))
+    await click(box('old'))
+    expect(ticked()).toEqual([])
+  })
+
+  it('keeps a row from being selected when what it needs is conflicted or outside this workspace', async () => {
+    await show([
+      { path: 'moved.txt', status: 'D', commitWith: ['../elsewhere.txt'] }, { path: 'copy', status: 'A  + C', commitWith: ['from'] }, { path: 'from', status: 'D', commitWith: ['copy'] },
+      { path: 'clash', status: 'C' }, { path: 'needs', status: 'D', commitWith: ['clash'] }, { path: 'needs-too', status: 'M', commitWith: ['needs'] }, { path: 'free.txt', status: 'M' },
+      { path: 'gone/new.txt', status: '?', commitBlocked: "Its folder 'gone' is being deleted. Commit that deletion first." },
+    ])
+    expect(box('gone/new.txt').getAttribute('aria-label')).toBe("gone/new.txt cannot be selected. Its folder 'gone' is being deleted. Commit that deletion first.")
+    expect(box('moved.txt').getAttribute('aria-label')).toBe('moved.txt cannot be selected. SVN commits this together with ../elsewhere.txt, which cannot be committed here.')
+    expect(box('needs').getAttribute('aria-disabled')).toBe('true')
+    expect(box('needs-too').getAttribute('aria-disabled')).toBe('true')
+    await click(host.querySelector<HTMLButtonElement>('[aria-label="Select all changed files"]')!)
+    expect(box('free.txt').getAttribute('aria-checked')).toBe('true')
+    expect(box('needs').getAttribute('aria-checked')).toBe('false')
+  })
+
+  it('drops a tick a refresh made impossible or left without what it needs', async () => {
+    await show([{ path: 'a.txt', status: 'D' }, { path: 'b.txt', status: 'M' }, { path: 'c.txt', status: 'M' }])
+    await click(host.querySelector<HTMLButtonElement>('[aria-label="Select all changed files"]')!)
+    expect(host.textContent).toContain('3 selected')
+    useAppStore.setState({ getVcsCommitStatus: vi.fn(async () => svnStatus([{ path: 'a.txt', status: 'D', commitWith: ['new.txt'] }, { path: 'new.txt', status: 'A  +', commitWith: ['a.txt'] }, { path: 'b.txt', status: 'M   X' }, { path: 'c.txt', status: 'M' }])) as never })
+    await click(host.querySelector<HTMLButtonElement>('[aria-label="Refresh VCS status"]')!)
+    expect(ticked()).toEqual(['c.txt'])
+  })
+
+  it('names files and folders apart, and marks only blocked rows', async () => {
+    await show([
+      { path: 'a.txt', status: 'M' }, { path: 'b.txt', status: 'M' }, { path: 'new', status: '?', folder: true }, { path: 'old', status: 'D', wholeFolder: true }, { path: 'clash', status: 'C' },
+    ])
+    expect(host.textContent).toContain('3 changed files and 2 folders')
+    expect(host.textContent).not.toContain('external')
+    // A conflict keeps its own word and actions.
+    expect(host.querySelectorAll('[data-blocked]')).toHaveLength(0)
+    await click(box('a.txt'))
+    await click(box('new'))
+    expect(visibleText(commitButton())).toBe('Commit 1 file and 1 folder')
+    await click(box('a.txt'))
+    expect(visibleText(commitButton())).toBe('Commit 1 folder')
+  })
+
+  it('confirms folders SVN commits whole, but not files', async () => {
+    const commit = vi.fn(async () => ({ ok: true, message: 'Committed' }))
+    useAppStore.setState({ commitVcsChanges: commit as never })
+    await show([
+      { path: 'file.txt', status: 'D' }, { path: 'old', status: 'D', wholeFolder: true }, { path: 'old/sub', status: 'D', wholeFolder: true }, { path: 'copy', status: 'A  +', wholeFolder: true },
+    ])
+    summary('Tidy up')
+    await click(box('old'))
+    await click(box('old/sub'))
+    await click(box('copy'))
+    await click(commitButton())
+    expect(commit).not.toHaveBeenCalled()
+    expect(dialog()!.textContent).toContain('everything inside them')
+    expect(dialog()!.textContent).toContain('old (deleted)')
+    expect(dialog()!.textContent).not.toContain('old/sub')
+    expect(dialog()!.textContent).toContain('copy (copied or moved)')
+    expect(dialog()!.textContent).toContain('only if they are selected too')
+    await click(dialogButton('Cancel'))
+    expect(dialog()).toBeNull()
+    expect(commit).not.toHaveBeenCalled()
+    await click(commitButton())
+    await click(dialogButton('Commit 3 folders'))
+    expect(commit).toHaveBeenCalledWith('chat-a', 'svn', 'Tidy up', ['old', 'old/sub', 'copy'])
+    await act(async () => { useAppStore.setState({ activeSessionId: 'chat-b' }) })
+    commit.mockClear()
+    summary('One file')
+    await click(box('file.txt'))
+    await click(commitButton())
+    expect(dialog()).toBeNull()
+    expect(commit).toHaveBeenCalledTimes(1)
+  })
+})
+
 describe('SVN through Git', () => {
   type MirrorState = Awaited<ReturnType<ReturnType<typeof useAppStore.getState>['getSvnMirrorState']>>
   type PublishResult = Awaited<ReturnType<ReturnType<typeof useAppStore.getState>['publishSvnMirror']>>
@@ -773,7 +1107,7 @@ describe('SVN through Git', () => {
     { commit: 'c1', subject: 'Add the parser', files: ['src/parser.c', 'src/parser.h'] },
     { commit: 'c2', subject: 'Wire the parser in', files: Array.from({ length: 11 }, (_, index) => `src/file${index}.c`) },
   ]
-  const state = (patch: Partial<MirrorState> = {}): MirrorState => ({ ok: true, error: '', mirror: true, svnPath: 'trunk', branch: 'uam/a', revision: 42, commits, rebaseRequired: false, ...patch })
+  const state = (patch: Partial<MirrorState> = {}): MirrorState => ({ ok: true, error: '', mirror: true, svnPath: 'trunk', upstream: 'svn/trunk', branch: 'uam/a', revision: 42, commits, rebaseRequired: false, ...patch })
   const original = useAppStore.getState()
   afterEach(() => { useAppStore.setState({ getSvnMirrorState: original.getSvnMirrorState, pullSvnMirror: original.pullSvnMirror, publishSvnMirror: original.publishSvnMirror }) })
   const buttonByText = (text: string, scope: ParentNode = host) => [...scope.querySelectorAll<HTMLButtonElement>('button')].find((button) => visibleText(button).trim() === text)
@@ -924,6 +1258,27 @@ describe('SVN through Git', () => {
     expect(host.querySelector('.uam-rv-alert')).toBeNull()
   })
 
+  it('names the SVN branch when the changed branch needs a rebase', async () => {
+    const getState = vi.fn(async () => state({ svnPath: 'branches/rel-1.0', upstream: 'svn/branches/rel-1%2E0' }))
+    useAppStore.setState({ getSvnMirrorState: getState, publishSvnMirror: vi.fn(async (): Promise<PublishResult> => ({ ok: false, error: '', published: [], changed: true })) })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await act(async () => buttonByText('Publish to SVN')!.click())
+    getState.mockImplementation(async () => state({ svnPath: 'branches/rel-1.0', upstream: 'svn/branches/rel-1%2E0', rebaseRequired: true, commits: [] }))
+    await act(async () => buttonByText('Publish 2 commits', dialog()!)!.click())
+    expect(dialog()).toBeNull()
+    expect(host.querySelector('.uam-rv-alert')!.textContent).toBe('The branch changed. Pull from SVN, then rebase onto branches/rel-1.0.')
+    expect(host.querySelector('[data-svn-mirror-rebase] code')!.textContent).toBe('git rebase svn/branches/rel-1%2E0')
+  })
+
+  it('shows the spaces that belong to a file name in the Publish list', async () => {
+    useAppStore.setState({ getSvnMirrorState: vi.fn(async () => state({ commits: [{ commit: 'c1', subject: 'Remove notes', files: [' notes.txt'] }] })) })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await act(async () => buttonByText('Publish to SVN')!.click())
+    const file = dialog()!.querySelector('ul[aria-label="Files in Remove notes"] > li')!
+    expect(file.textContent).toBe(' notes.txt')
+    expect(file.classList.contains('whitespace-pre-wrap')).toBe(true)
+  })
+
   it('names the commits already in SVN when a Publish fails part-way', async () => {
     useAppStore.setState({ getSvnMirrorState: vi.fn(async () => state()), publishSvnMirror: vi.fn(async (): Promise<PublishResult> => ({ ok: false, error: 'SVN refused the commit.', published: [{ commit: 'c1', revision: 12 }, { commit: 'c2', revision: 14 }], changed: false })) })
     await act(async () => root.render(<VcsCommitPanel />))
@@ -934,18 +1289,26 @@ describe('SVN through Git', () => {
     expect(notice).toContain('Already in SVN: 2 of the commits (r12\u2060\u2013\u2060r14).')
   })
 
-  it('says to rebase instead of offering a Publish list when the branch needs it', async () => {
-    useAppStore.setState({ getSvnMirrorState: vi.fn(async () => state({ svnPath: 'branches/feat', rebaseRequired: true, commits: [] })) })
+  it('says to pull and rebase instead of offering a Publish list when the branch needs it', async () => {
+    useAppStore.setState({ getSvnMirrorState: vi.fn(async () => state({ svnPath: 'branches/rel-1.0', upstream: 'svn/branches/rel-1%2E0', rebaseRequired: true, commits: [] })) })
     await act(async () => root.render(<VcsCommitPanel />))
     const publishButton = buttonByText('Publish to SVN')!
     expect(publishButton.disabled).toBe(true)
     // The visible line is the reason, linked for screen readers; no tooltip covers the branch row above it.
     const line = host.querySelector<HTMLElement>('[data-svn-mirror-rebase]')!
-    expect(line.textContent).toBe('Rebase onto svn/branches/feat first.')
+    expect(line.textContent).toBe('Pull from SVN, then rebase onto branches/rel-1.0: git rebase svn/branches/rel-1%2E0 (Git needs the % codes)')
+    // Only the command has the name as Git has it, so it works when run.
+    expect(line.querySelector('code')!.textContent).toBe('git rebase svn/branches/rel-1%2E0')
     expect(publishButton.getAttribute('aria-describedby')).toBe(line.id)
-    expect(publishButton.textContent).not.toContain('Rebase onto')
+    expect(publishButton.textContent).not.toContain('rebase onto')
     await act(async () => publishButton.click())
     expect(dialog()).toBeNull()
+  })
+
+  it('does not explain codes when the rebase command has none', async () => {
+    useAppStore.setState({ getSvnMirrorState: vi.fn(async () => state({ rebaseRequired: true, commits: [] })) })
+    await act(async () => root.render(<VcsCommitPanel />))
+    expect(host.querySelector('[data-svn-mirror-rebase]')!.textContent).toBe('Pull from SVN, then rebase onto trunk: git rebase svn/trunk')
   })
 
   it('keeps the shown row when a later state read fails, and hides it only when native says the chat left the mode', async () => {
@@ -971,6 +1334,19 @@ describe('SVN through Git', () => {
     await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Refresh VCS status"]')!.click())
     await act(async () => first(state()))
     expect(host.querySelector('[data-svn-mirror]')).not.toBeNull()
+  })
+
+  it('shows a read that finishes after a visit to another chat', async () => {
+    let finishFirst!: (value: MirrorState) => void
+    const refused = { ...state({ mirror: false }), ok: false, error: 'The SVN mirror state is already being read.' }
+    const getState = vi.fn((id: string) => Promise.resolve(id === 'chat-b' ? state({ mirror: false }) : refused))
+    getState.mockImplementationOnce(() => new Promise<MirrorState>((resolve) => { finishFirst = resolve }))
+    useAppStore.setState({ getSvnMirrorState: getState })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await act(async () => useAppStore.setState({ activeSessionId: 'chat-b' }))
+    await act(async () => useAppStore.setState({ activeSessionId: 'chat-a' }))
+    await act(async () => finishFirst(state()))
+    expect(host.querySelector('[data-svn-mirror]')!.textContent).toContain('trunk · r42')
   })
 
   it('shows a refused Publish in the panel notice', async () => {
