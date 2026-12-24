@@ -2279,7 +2279,7 @@ export function sanitizeCppSettings(value: unknown): CppSettings {
         if (transport !== 'stdio' && transport !== 'http' && transport !== 'sse') return []
         const references = (input: unknown) => Array.isArray(input)
           ? input.flatMap((reference) => isRecord(reference)
-            ? [{ name: stringOr(reference.name), environmentVariable: stringOr(reference.environmentVariable) }]
+            ? [{ name: stringOr(reference.name), environmentVariable: stringOr(reference.environmentVariable), ...(typeof reference.value === 'string' ? { value: reference.value } : {}) }]
             : [])
           : []
         return [{

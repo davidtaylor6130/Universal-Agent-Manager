@@ -7263,6 +7263,18 @@ describe('useAppStore Gemini CLI slice', () => {
     expect(requests[0]).toMatchObject({ action: 'setMcpServers', payload: { servers: [server] } })
     expect(JSON.stringify(requests[0])).not.toContain('secret-value')
 
+    // UAM tidies what it saves; the saved form replaces the sent one, so the next state from UAM matches it.
+    const tidied = { ...server, workspaceDirectory: '/tmp/project', headers: [{ name: 'Authorization', environmentVariable: '', value: 'Bearer kept' }] }
+    window.cefQuery = ({ onSuccess }) => onSuccess(JSON.stringify({ servers: [tidied] }))
+    await useAppStore.getState().setMcpServers([{ ...tidied, workspaceDirectory: '/tmp/project/' }])
+    expect(useAppStore.getState().mcpServers).toEqual([tidied])
+    const pushed = makeCppState(2)
+    pushed.settings.mcpServers = [tidied]
+    useAppStore.getState().loadFromCef(pushed)
+    expect(useAppStore.getState().mcpServers[0].headers).toEqual(tidied.headers)
+    window.cefQuery = ({ onSuccess }) => onSuccess('{}')
+    await useAppStore.getState().setMcpServers([server])
+
     window.cefQuery = ({ onFailure }) => onFailure(400, 'invalid MCP configuration')
     await expect(useAppStore.getState().setMcpServers([])).resolves.toEqual({ ok: false, error: 'invalid MCP configuration' })
     expect(useAppStore.getState().mcpServers).toEqual([server])

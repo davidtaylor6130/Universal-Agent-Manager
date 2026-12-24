@@ -2849,12 +2849,13 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       set({ mcpServers: servers })
       if (!isCefContext()) return { ok: true }
 
-      const response = await sendToCEF({
+      const response = await sendToCEF<{ servers?: McpServerConfiguration[] }>({
         action: 'setMcpServers',
         payload: withSettingsScope({ servers }, scopeExecutionHostId),
         requestId: createRequestId('setMcpServers'),
       })
-      if (!response.ok) set(latestOptimisticRollback({ mcpServers: previous }, optimisticRevision))
+      // UAM tidies what it saves (such as a folder's trailing slash), so the saved servers replace the sent ones.
+      set(latestOptimisticRollback({ mcpServers: response.ok ? response.data?.servers ?? servers : previous }, optimisticRevision))
       return { ok: response.ok, error: response.error }
     },
 

@@ -469,3 +469,26 @@ it('disables same-scope duplicate names until the new server is corrected', asyn
   await click('Save')
   expect(saveServers.mock.calls[0][0]).toHaveLength(2)
 })
+
+it.each(['*', 'lab'])('shows servers as UAM saved them, so nothing looks unsaved after a save for %s', async (scope) => {
+  const tidy = (servers: McpServerConfiguration[]) => servers.map(item => ({ ...item, workspaceDirectory: item.workspaceDirectory.replace(/\/$/, '') }))
+  const setServers = vi.fn(async (servers: McpServerConfiguration[]) => {
+    useAppStore.setState(scope === '*' ? { mcpServers: tidy(servers) } : { hostScopedSettingsValues: { lab: { defaultNewChatProviderId: '', providerChatDefaults: {}, mcpServers: tidy(servers) } } })
+    return { ok: true }
+  })
+  const dirty = vi.fn()
+  await act(async () => useAppStore.setState({ setMcpServers: setServers, hostScopedSettings: true, mcpServers: [server], hostScopedSettingsValues: { lab: { defaultNewChatProviderId: '', providerChatDefaults: {}, mcpServers: [server] } },
+    executionHosts: [{ id: 'lab', label: 'Lab', transport: 'ssh', sshAlias: 'lab', runnerStatus: 'ready', runnerVersion: '', platform: 'linux', architecture: '', lastSeenAt: '' }] }))
+  await act(async () => root.render(<McpServerSetup key={scope} scopeExecutionHostId={scope} onBusyChange={() => {}} onDirtyChange={dirty} />))
+  await click('JSON')
+  const editor = () => document.querySelector('textarea')!
+  await type(editor(), editor().value.replace('"enabled": true\n    }\n  }', '"enabled": true,\n      "workspace": "/tmp/project/"\n    }\n  }'))
+  await click('Save')
+  expect(setServers).toHaveBeenCalledTimes(1)
+  expect(setServers.mock.calls[0][0][0].workspaceDirectory).toBe('/tmp/project/')
+  expect(editor().value).toContain('"/tmp/project"')
+  expect(button('Save').disabled).toBe(true)
+  expect(dirty).toHaveBeenLastCalledWith(false)
+  await click('Form')
+  expect(button('Save').disabled).toBe(true)
+})

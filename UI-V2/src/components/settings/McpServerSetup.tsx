@@ -160,7 +160,8 @@ export function mergeMcpImport(text: string, previous: McpServerConfiguration[])
 export function McpServerSetup({ onBusyChange, onDirtyChange, scopeExecutionHostId = SETTINGS_ALL_ENVIRONMENTS }: { onBusyChange: (busy: boolean) => void; onDirtyChange: (dirty: boolean) => void; scopeExecutionHostId?: string }) {
   const hosts = useAppStore(state => state.executionHosts)
   const scoped = scopeExecutionHostId !== SETTINGS_ALL_ENVIRONMENTS && hosts.some(host => isSshHost(host) && host.id === scopeExecutionHostId)
-  const savedServers = useAppStore(state => (scoped && state.hostScopedSettings && state.hostScopedSettingsValues?.[scopeExecutionHostId]?.mcpServers) || state.mcpServers)
+  const readSaved = (state: ReturnType<typeof useAppStore.getState>) => (scoped && state.hostScopedSettings && state.hostScopedSettingsValues?.[scopeExecutionHostId]?.mcpServers) || state.mcpServers
+  const savedServers = useAppStore(readSaved)
   const savedUam = useAppStore(state => state.centralProviderConfiguration.uamControlEnabled)
   const [servers, setServers] = useState(savedServers)
   const [uamEnabled, setUamEnabled] = useState(savedUam)
@@ -257,8 +258,9 @@ export function McpServerSetup({ onBusyChange, onDirtyChange, scopeExecutionHost
         if (!ownsSave()) return
         if (!central.ok) { reportAppFailure('Servers saved, but the UAM MCP setting was not.', central.error || 'Try again.'); return }
       }
-      setServers(next); setUamEnabled(nextUam); setSetupHintId(null)
-      if (view === 'json') setJsonText(toJsonText(next, nextUam))
+      const accepted = readSaved(useAppStore.getState())
+      setServers(accepted); setUamEnabled(nextUam); setSetupHintId(null)
+      if (view === 'json') setJsonText(toJsonText(accepted, nextUam))
       reportAppNotice(MCP_SAVED_MESSAGE, 'success')
     } catch { if (ownsSave()) reportAppFailure('Could not save MCP servers.', 'Try again.') }
     finally { if (ownsSave()) { setBusy(false); onBusyChange(false) } }

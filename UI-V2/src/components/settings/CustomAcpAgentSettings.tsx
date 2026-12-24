@@ -1,4 +1,4 @@
-import { forwardRef, useEffect, useImperativeHandle, useState } from 'react'
+import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react'
 import { Plus } from 'lucide-react'
 import { Button, Chip, ConfirmDialog, Presence, Reveal, RowButton } from '../ui'
 import { sendToCEF } from '../../ipc/cefBridge'
@@ -100,6 +100,9 @@ export function isCustomAcpAgentsView(value: unknown): value is CustomAcpAgentsV
 // Pure, so a build without the Custom ACP agent drops this component entirely.
 export const CustomAcpAgentSettings = /* @__PURE__ */ forwardRef<CustomAcpAgentSettingsHandle>(function CustomAcpAgentSettings(_props, ref) {
   const [saved, setSaved] = useState<CustomAcpAgentsView | null>(null)
+  /** The newest list, for an exit that was held back while its save changed it. */
+  const latest = useRef(saved)
+  latest.current = saved
   /** The agent being edited: an id, NEW_AGENT for one not saved yet, or null for none. */
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [draft, setDraft] = useState<Draft | null>(null)
@@ -117,7 +120,7 @@ export const CustomAcpAgentSettings = /* @__PURE__ */ forwardRef<CustomAcpAgentS
   const saveBlocked = Boolean(environmentError) || (!draft?.command.trim() && (selectedId === NEW_AGENT || Boolean(current?.command.trim())))
   const icons = CUSTOM_ACP_ICONS.filter((icon) => saved?.icons.includes(icon.id))
 
-  const select = (id: string | null, view: CustomAcpAgentsView | null = saved) => {
+  const select = (id: string | null, view: CustomAcpAgentsView | null = latest.current) => {
     setSelectedId(id)
     setShowValues(false)
     setDraft(id === null ? null : draftFrom(view?.agents.find((agent) => agent.id === id)))
@@ -153,6 +156,7 @@ export const CustomAcpAgentSettings = /* @__PURE__ */ forwardRef<CustomAcpAgentS
       return false
     }
     setSaved(view)
+    latest.current = view
     window.dispatchEvent(new Event(CUSTOM_ACP_AGENTS_CHANGED_EVENT))
     select(nextId !== null && view.agents.some((agent) => agent.id === nextId) ? nextId : null, view)
     reportAppNotice(message, 'success')

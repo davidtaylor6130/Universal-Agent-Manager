@@ -59,6 +59,67 @@ describe('SSH routing controls', () => {
     expect(document.body.querySelector('.uam-rt-map-row')?.textContent).toContain('/remote')
   })
 
+  const escape = () => act(() => { (document.activeElement ?? document.body).dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })) })
+  it.each([
+    ['Escape', escape],
+    ['a click outside', () => act(() => { document.body.querySelector('[role="dialog"]')!.parentElement!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true })) })],
+    ['the close button', () => act(() => document.body.querySelector<HTMLButtonElement>('[aria-label="Close SSH routing"]')!.click())],
+    ['Cancel', () => act(() => buttonNamed('Cancel').click())],
+  ])('asks in place before %s drops routing changes, and closes at once when nothing changed', async (_way, leave) => {
+    const close = vi.fn(), save = vi.fn().mockResolvedValue(undefined)
+    useAppStore.setState({ setExecutionRoutingSettings: save })
+    mount(<ExecutionRoutingDialog onClose={close} />)
+    const closing = () => { const event = new Event('beforeunload', { cancelable: true }); act(() => { window.dispatchEvent(event) }); return event.defaultPrevented }
+    const route = () => document.body.querySelector<HTMLInputElement>('[aria-label="Route to Server A"]')!
+    const question = () => document.body.querySelector('[aria-label="Unsaved routing settings"]')
+    leave()
+    expect(close).toHaveBeenCalledTimes(1)
+    expect(closing()).toBe(false)
+
+    act(() => { route().focus(); route().click() })
+    expect(closing()).toBe(true)
+    leave()
+    expect(close).toHaveBeenCalledTimes(1)
+    expect(question()).not.toBeNull()
+    expect(document.activeElement).toBe(buttonNamed('Keep editing'))
+    escape()
+    expect(question()).toBeNull()
+    expect(route().checked).toBe(true)
+    expect(document.activeElement).toBe(route())
+    leave()
+    act(() => buttonNamed('Keep editing').click())
+    expect(route().checked).toBe(true)
+    leave()
+    await act(async () => buttonNamed('Save and leave').click())
+    expect(save).toHaveBeenCalledWith(expect.objectContaining({ hosts: [expect.objectContaining({ hostId: 'ssh-a', enabled: true })] }))
+    expect(close).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps the folder choices being made when Keep editing answers the question', () => {
+    mount(<ExecutionRoutingDialog onClose={vi.fn()} />)
+    act(() => document.body.querySelector<HTMLInputElement>('[aria-label="Route to Server A"]')!.click())
+    act(() => buttonNamed('Map folder…').click())
+    const source = () => document.body.querySelector<HTMLInputElement>('[aria-label="Select Source"]')!
+    act(() => source().click())
+    const closeButton = document.body.querySelector<HTMLButtonElement>('[aria-label="Close SSH routing"]')!
+    act(() => { closeButton.focus(); closeButton.click() })
+    act(() => buttonNamed('Keep editing').click())
+    expect(source().checked).toBe(true)
+    expect(source().closest('.hidden')).toBeNull()
+  })
+
+  it('discards routing changes from the question', () => {
+    const close = vi.fn(), save = vi.fn()
+    useAppStore.setState({ setExecutionRoutingSettings: save })
+    mount(<ExecutionRoutingDialog onClose={close} />)
+    act(() => document.body.querySelector<HTMLInputElement>('[aria-label="Route to Server A"]')!.click())
+    escape()
+    expect(close).not.toHaveBeenCalled()
+    act(() => buttonNamed('Discard').click())
+    expect(close).toHaveBeenCalledTimes(1)
+    expect(save).not.toHaveBeenCalled()
+  })
+
   it('shows an actionable wait and rejects release when the assignment changes during confirmation', async () => {
     const session: Session = { id: 'chat', name: 'Waiting', viewMode: 'chat', folderId: 'target', executionHostId: 'ssh-a', workspaceDirectory: '/remote', createdAt: new Date(), updatedAt: new Date(), routingWaitReason: 'All configured computers are busy.', routingReservationPending: true, routingUnresolvedReservation: true, routingAssignedConnectionIdentity: 'host-v1', routingAssignedProviderConfigurationIdentity: 'provider-v1' }
     useAppStore.setState({ sessions: [session], releaseExecutionRoutingReservation: createExecutionRoutingSlice(useAppStore.getState).releaseExecutionRoutingReservation })
