@@ -1,6 +1,7 @@
 #include "common/chat/managed_parent_input_history.h"
 #include "common/chat/acp_prompt_recovery.h"
 #include "common/chat/chat_message_page_index.h"
+#include "common/chat/saved_transcript.h"
 #include "common/chat/chat_repository.h"
 #include "common/config/build_features.h"
 #include "common/chat/empty_held_queue_recovery.h"
@@ -229,6 +230,8 @@ namespace
 	constexpr std::string_view kChatSummarySourceSizeField = "summary_source_size";
 	constexpr std::string_view kChatSmallModelModeField = "small_model_mode";
 	constexpr std::string_view kChatMessagesField = "messages";
+	// Most of a summary file. Only the message tail cache reads it, so listing chats passes over it.
+	constexpr std::string_view kChatSummaryMessageTailField = "frontendMessageTail";
 
 	MessageRole ParseLegacyMessageRoleFromFilename(const fs::path& message_file)
 	{
@@ -1923,8 +1926,8 @@ namespace
 		const std::optional<uam::chat_pages::Index> index = revision ? uam::chat_pages::ReadIndex(uam::chat_pages::IndexPath(primary), *revision) : std::nullopt;
 		if (index)
 		{
-			std::ifstream input(primary, std::ios::binary);
-			if (uam::chat_pages::ReadMetadata(input, *index, text))
+			uam::io::ReadFileStream input;
+			if (uam::io::OpenReadFile(primary, input) && uam::chat_pages::ReadMetadata(input, *index, text))
 			{
 				std::optional<JsonValue> root = ParseJson(text);
 				if (root && root->type == JsonValue::Type::Object && JsonStringOrEmpty(root->Find(kChatIdField)) == chat_id)
@@ -2035,11 +2038,107 @@ namespace
 		log_once("held", "Queued inputs held: journal is unreadable or does not match saved chat " + chat.id);
 	}
 
+	/// Saved transcripts read from start to end, for tests that count work instead of time.
+	std::atomic<std::uint64_t> g_transcript_bytes_read{0};
+	/// The same for message JSON produced for a saved file.
+	std::atomic<std::uint64_t> g_transcript_bytes_serialized{0};
+
+	// A streamed save starts like this: nothing but messages comes first, so the start of one can continue as another.
+	constexpr std::string_view kStreamedTranscriptStart = "{\"messages\":[";
+	// Below this much text a save is cheap as one document, without rows to remember or offsets to write.
+	constexpr std::size_t kLargeTranscriptBytes = 1024U * 1024U;
+	// Kept separately for chats saved here and chats only read here: a search reads every chat and must not push out the ones being saved.
+	constexpr std::size_t kMaxSavedTranscripts = 4;
+
+	struct SavedTranscriptEntry
+	{
+		fs::path primary;
+		std::shared_ptr<const uam::SavedTranscript> transcript;
+		bool saved_here = false;
+	};
+	struct SavedTranscriptCache
+	{
+		std::mutex mutex;
+		// Most recently used last.
+		std::vector<SavedTranscriptEntry> entries;
+	};
+	SavedTranscriptCache& SavedTranscripts()
+	{
+		// Leaked: a detached save worker may still use it while statics are destroyed at exit.
+		static SavedTranscriptCache* cache = new SavedTranscriptCache();
+		return *cache;
+	}
+	void ForgetSavedTranscript(const fs::path& primary)
+	{
+		SavedTranscriptCache& cache = SavedTranscripts();
+		std::lock_guard<std::mutex> lock(cache.mutex);
+		std::erase_if(cache.entries, [&](const SavedTranscriptEntry& entry) { return entry.primary == primary; });
+	}
+	void RememberSavedTranscript(const fs::path& primary, std::shared_ptr<const uam::SavedTranscript> transcript, bool saved_here)
+	{
+		SavedTranscriptCache& cache = SavedTranscripts();
+		std::lock_guard<std::mutex> lock(cache.mutex);
+		std::erase_if(cache.entries, [&](const SavedTranscriptEntry& entry) { return entry.primary == primary; });
+		if (!transcript || transcript->rows.empty()) return;
+		if (static_cast<std::size_t>(std::ranges::count(cache.entries, saved_here, &SavedTranscriptEntry::saved_here)) >= kMaxSavedTranscripts)
+			cache.entries.erase(std::ranges::find(cache.entries, saved_here, &SavedTranscriptEntry::saved_here));
+		cache.entries.push_back({primary, std::move(transcript), saved_here});
+	}
+	/// The rows this process knows the primary to hold, only while the file is still exactly the revision they describe.
+	std::shared_ptr<const uam::SavedTranscript> CurrentSavedTranscript(const fs::path& primary)
+	{
+		SavedTranscriptCache& cache = SavedTranscripts();
+		std::shared_ptr<const uam::SavedTranscript> found;
+		{
+			std::lock_guard<std::mutex> lock(cache.mutex);
+			const auto entry = std::ranges::find(cache.entries, primary, &SavedTranscriptEntry::primary);
+			if (entry == cache.entries.end()) return {};
+			found = entry->transcript;
+			std::rotate(entry, entry + 1, cache.entries.end());
+		}
+		if (StorageRevision(primary) == std::optional<std::string>(found->revision)) return found;
+		ForgetSavedTranscript(primary);
+		return {};
+	}
+
+	/// Whether the messages hold enough text for a save to stream them and reuse saved rows.
+	bool TranscriptIsLarge(const std::vector<Message>& messages)
+	{
+		std::size_t bytes = 0;
+		for (auto message = messages.rbegin(); message != messages.rend() && bytes < kLargeTranscriptBytes; ++message)
+		{
+			bytes += message->content.size() + message->thoughts.size() + 256;
+			for (const ToolCall& tool : message->tool_calls) bytes += tool.args_json.size() + tool.result_text.size() + 256;
+			for (const MessageBlock& block : message->blocks) bytes += block.text.size() + 64;
+		}
+		return bytes >= kLargeTranscriptBytes;
+	}
+
 	LoadChatResult ParseLocalChatDocument(const fs::path& path, std::string file_text, bool include_messages, std::uintmax_t expected_source_size, bool publish_summary_cache, std::size_t max_read_bytes,
-	    bool* recognized_managed_input = nullptr, bool apply_queue_journal = true)
+	    bool* recognized_managed_input = nullptr, bool apply_queue_journal = true, std::vector<uam::SavedTranscriptRow>* saved_rows = nullptr)
 	try
 	{
-		auto root_opt = ParseJson(file_text);
+		// One message tree at a time: a whole transcript as one tree takes several times the file's size.
+		std::vector<Message> parsed_messages;
+		std::size_t message_elements = 0;
+		std::uint64_t running_digest = uam::hashing::kFnv1a64OffsetBasis;
+		auto root_opt = ParseJsonStreamingArray(file_text, kChatMessagesField, [&](JsonValue element, std::size_t begin, std::size_t end)
+		{
+			++message_elements;
+			if (element.type != JsonValue::Type::Object)
+			{
+				// The file holds an element the transcript does not, so its rows cannot be matched by position.
+				saved_rows = nullptr;
+				return;
+			}
+			if (!include_messages) return;
+			parsed_messages.push_back(JsonToMessage(element));
+			if (saved_rows == nullptr) return;
+			const Message& message = parsed_messages.back();
+			std::uint64_t content_hash = uam::hashing::kFnv1a64OffsetBasis;
+			uam::chat_pages::AppendMessageDigest(content_hash, running_digest, message);
+			saved_rows->push_back({{begin, end - begin, content_hash}, running_digest, uam::FingerprintMessage(message), uam::chat_pages::IndexesUserMessage(message), true});
+		}, kChatSummaryMessageTailField);
 		if (!root_opt || root_opt->type != JsonValue::Type::Object)
 		{
 			return {std::nullopt, "contains invalid JSON"};
@@ -2626,6 +2725,7 @@ namespace
 				goal.last_next_prompt = JsonStringOrEmpty(goal_obj.Find("lastNextPrompt"));
 				goal.same_next_prompt_count = NonNegativeIntFieldOrZero(goal_obj.Find("sameNextPromptCount"));
 				goal.unreviewed_resume_count = NonNegativeIntFieldOrZero(goal_obj.Find("unreviewedResumeCount"));
+				goal.limit_resets_at_epoch_s = NonNegativeInt64FieldOrZero(goal_obj.Find("limitResetsAtEpochS"));
 				goal.last_assistant_text = JsonStringOrEmpty(goal_obj.Find("lastAssistantText"));
 				goal.same_assistant_text_count = NonNegativeIntFieldOrZero(goal_obj.Find("sameAssistantTextCount"));
 				goal.loop_count = NonNegativeIntFieldOrZero(goal_obj.Find("loopCount"));
@@ -2744,16 +2844,12 @@ namespace
 		const JsonValue* msgs = uam::json::ArrayOrNull(messages_value);
 		if (msgs != nullptr)
 		{
-			chat.persisted_message_count = msgs->array_value.size();
+			chat.persisted_message_count = message_elements;
 			if (include_messages)
 			{
-				for (const auto& m : msgs->array_value)
-				{
-					if (m.type == JsonValue::Type::Object)
-					{
-						chat.messages.push_back(JsonToMessage(m));
-					}
-				}
+				// Growth left up to half of this unused; a large transcript is held for a long time.
+				parsed_messages.shrink_to_fit();
+				chat.messages = std::move(parsed_messages);
 			}
 		}
 		else
@@ -2830,6 +2926,7 @@ namespace
 
 	LoadChatResult ParseLocalChatFile(const fs::path& path, bool include_messages = true, std::uintmax_t expected_source_size = 0, bool publish_summary_cache = true, std::size_t max_read_bytes = 0)
 	{
+		const std::optional<std::string> revision = include_messages && path.extension() == ".json" ? StorageRevision(path) : std::nullopt;
 		// Every full chat read is bounded: a caller's own limit can only tighten the chat read limit.
 		const std::size_t chat_limit = ChatRepository::MaxChatReadBytes();
 		const std::size_t read_limit = max_read_bytes != 0 ? std::min(max_read_bytes, chat_limit) : chat_limit;
@@ -2852,9 +2949,21 @@ namespace
 		}
 
 		bool recognized_managed_input = false;
+		std::shared_ptr<uam::SavedTranscript> transcript;
+		if (revision && file_text.size() >= kLargeTranscriptBytes && !CurrentSavedTranscript(path))
+		{
+			transcript = std::make_shared<uam::SavedTranscript>();
+			transcript->revision = *revision;
+		}
+		if (include_messages) g_transcript_bytes_read += file_text.size();
 		LoadChatResult result = ParseLocalChatDocument(path, std::move(file_text), include_messages,
-		    expected_source_size, publish_summary_cache, max_read_bytes, &recognized_managed_input);
+		    expected_source_size, publish_summary_cache, max_read_bytes, &recognized_managed_input, true, transcript ? &transcript->rows : nullptr);
 		result.managed_followup_input_unavailable = recognized_managed_input;
+		if (transcript && result.chat && transcript->rows.size() == result.chat->messages.size() && StorageRevision(path) == revision)
+		{
+			transcript->persisted_messages_digest = result.chat->persisted_messages_digest;
+			RememberSavedTranscript(path, std::move(transcript), false);
+		}
 		return result;
 	}
 
@@ -3068,7 +3177,7 @@ namespace
 	class BirthEnvelopeReader
 	{
 	public:
-		explicit BirthEnvelopeReader(std::ifstream& input) : m_input(input) {}
+		explicit BirthEnvelopeReader(std::istream& input) : m_input(input) {}
 		int Peek()
 		{
 			if (m_position == m_count && !Refill()) return -1;
@@ -3101,7 +3210,7 @@ namespace
 			m_eof = m_input.eof();
 			return m_count != 0;
 		}
-		std::ifstream& m_input;
+		std::istream& m_input;
 		std::array<char, 65536> m_buffer{};
 		std::size_t m_position = 0, m_count = 0;
 		std::uintmax_t m_bytes = 0;
@@ -3349,9 +3458,29 @@ namespace
 		if (error) return {};
 		return BirthFileStamp{size, modified};
 	}
-	CanonicalBirth ReadCanonicalBirth(const fs::path& path)
+	/// The birth is a root field, so an index of exactly this revision supplies it without the message bodies.
+	/// Anything unexpected returns nothing and the complete file decides.
+	std::optional<CanonicalBirth> ReadIndexedCanonicalBirth(const fs::path& path, const fs::path& index_path)
+	{
+		if (index_path.empty() || uam::paths::IsLinkOrReparsePointNoThrow(path) || uam::paths::IsLinkOrReparsePointNoThrow(index_path)) return {};
+		const std::optional<std::string> revision = StorageRevision(path);
+		if (!revision || *revision == "missing") return {};
+		const std::optional<uam::chat_pages::Index> index = uam::chat_pages::ReadIndex(index_path, *revision);
+		std::error_code error;
+		if (!index || fs::file_size(path, error) != index->source_size || error) return {};
+		uam::io::ReadFileStream input;
+		std::string text;
+		if (!uam::io::OpenReadFile(path, input) || !uam::chat_pages::ReadMetadata(input, *index, text)) return {};
+		std::istringstream metadata(std::move(text));
+		BirthEnvelopeReader reader(metadata);
+		BirthEnvelopeParser parser(reader);
+		if (!parser.Parse() || reader.Failed() || StorageRevision(path) != revision) return {};
+		return parser.Result();
+	}
+	CanonicalBirth ReadCanonicalBirth(const fs::path& path, const fs::path& index_path)
 	try
 	{
+		if (const std::optional<CanonicalBirth> indexed = ReadIndexedCanonicalBirth(path, index_path)) return *indexed;
 		fs::path native;
 		std::string path_error;
 		if (!uam::io::NativeFilePath(path, native, path_error)) return {};
@@ -3361,7 +3490,7 @@ namespace
 			return {CanonicalBirthKind::Missing, {}};
 		if (error || !fs::is_regular_file(status) || uam::paths::IsLinkOrReparsePointNoThrow(native)) return {};
 		const auto before = ReadBirthFileStamp(native);
-		std::ifstream input;
+		uam::io::ReadFileStream input;
 		if (!before || !uam::io::OpenReadFile(native, input)) return {};
 		BirthEnvelopeReader reader(input);
 		BirthEnvelopeParser parser(reader);
@@ -3369,6 +3498,7 @@ namespace
 		if (parser.ResourceLimit()) return {};
 		// Drain a syntax failure too: an IO failure/truncated observation is not legacy corruption permission.
 		reader.Drain();
+		g_transcript_bytes_read += reader.BytesRead();
 		if (reader.Failed() || reader.BytesRead() != before->size || ReadBirthFileStamp(native) != before) return {};
 		return complete ? parser.Result() : CanonicalBirth{CanonicalBirthKind::Corrupt, {}};
 	}
@@ -3377,26 +3507,30 @@ namespace
 		return {};
 	}
 
-	bool CanonicalBirthAllowsValue(const fs::path& primary, std::string_view candidate)
+	bool CanonicalBirthAllowsValue(const CanonicalBirth& current, std::string_view candidate)
 	{
-		const auto current = ReadCanonicalBirth(primary);
 		if (current.kind == CanonicalBirthKind::Unknown || current.kind == CanonicalBirthKind::Invalid) return false;
 		return current.kind != CanonicalBirthKind::Bound || current.value == candidate;
 	}
-	bool CanonicalBirthAllowsStage(const fs::path& primary, const fs::path& stage)
+	bool CanonicalBirthAllowsValue(const fs::path& primary, std::string_view candidate)
 	{
-		const auto current = ReadCanonicalBirth(primary);
+		return CanonicalBirthAllowsValue(ReadCanonicalBirth(primary, uam::chat_pages::IndexPath(primary)), candidate);
+	}
+	bool CanonicalBirthAllowsStage(const fs::path& primary, const fs::path& stage, const fs::path& stage_index = {}, bool* primary_damaged = nullptr)
+	{
+		const auto current = ReadCanonicalBirth(primary, uam::chat_pages::IndexPath(primary));
+		if (primary_damaged != nullptr) *primary_damaged = current.kind == CanonicalBirthKind::Corrupt;
 		if (current.kind == CanonicalBirthKind::Unknown || current.kind == CanonicalBirthKind::Invalid) return false;
 		if (current.kind != CanonicalBirthKind::Bound) return true;
-		const auto candidate = ReadCanonicalBirth(stage);
+		const auto candidate = ReadCanonicalBirth(stage, stage_index);
 		return candidate.kind == CanonicalBirthKind::Bound && candidate.value == current.value;
 	}
 
 	std::optional<ChatSession> ReadIndexedMetadata(const fs::path& primary, const uam::chat_pages::Index& index)
 	{
-		std::ifstream input(primary, std::ios::binary);
+		uam::io::ReadFileStream input;
 		std::string text;
-		if (!uam::chat_pages::ReadMetadata(input, index, text)) return std::nullopt;
+		if (!uam::io::OpenReadFile(primary, input) || !uam::chat_pages::ReadMetadata(input, index, text)) return std::nullopt;
 		std::optional<JsonValue> root = ParseJson(text);
 		if (!root || root->type != JsonValue::Type::Object) return std::nullopt;
 		root->object_value.erase(std::string(kChatMessagesField));
@@ -3420,9 +3554,9 @@ namespace
 		    index->source_size - index->array_end - 1 > kMaxPassiveMetadataReadBytes - 2 - index->array_begin) return {};
 		std::error_code error;
 		if (fs::file_size(primary, error) != index->source_size || error) return {};
-		std::ifstream input(primary, std::ios::binary);
+		uam::io::ReadFileStream input;
 		std::string text;
-		if (!uam::chat_pages::ReadMetadata(input, *index, text) || StorageRevision(primary) != revision) return {};
+		if (!uam::io::OpenReadFile(primary, input) || !uam::chat_pages::ReadMetadata(input, *index, text) || StorageRevision(primary) != revision) return {};
 		return text;
 	}
 
@@ -3502,8 +3636,8 @@ namespace
 		// ordinary passive metadata. Unknown/order-beyond-cap policy fails closed.
 		constexpr std::size_t kMaxPolicyProbeBytes = 64U * 1024U;
 		if (uam::paths::IsLinkOrReparsePointNoThrow(primary)) return false;
-		std::ifstream input(primary, std::ios::binary);
-		if (!input) return false;
+		uam::io::ReadFileStream input;
+		if (!uam::io::OpenReadFile(primary, input)) return false;
 		std::string prefix(kMaxPolicyProbeBytes, '\0');
 		input.read(prefix.data(), static_cast<std::streamsize>(prefix.size()));
 		if (input.bad() || input.gcount() <= 0) return false;
@@ -3570,6 +3704,7 @@ namespace
 		std::error_code error;
 		const std::uintmax_t size = fs::file_size(primary, error);
 		if (error || (cancelled && cancelled()) || StorageRevision(primary) != revision) return std::nullopt;
+		g_transcript_bytes_read += size;
 		const std::shared_ptr<PreparedChatSave> staged = std::make_shared<PreparedChatSave>();
 		staged->index_path = uam::chat_pages::IndexPath(primary);
 		staged->index_temp = uam::io::MakeTempWritePath(staged->index_path);
@@ -3595,8 +3730,8 @@ namespace
 		if (!index && !uam::io::TryReadTextFile(primary, metadata, 4 * 1024 * 1024)) return false;
 		if (index)
 		{
-			std::ifstream input(primary, std::ios::binary);
-			if (!uam::chat_pages::ReadMetadata(input, *index, metadata)) return false;
+			uam::io::ReadFileStream input;
+			if (!uam::io::OpenReadFile(primary, input) || !uam::chat_pages::ReadMetadata(input, *index, metadata)) return false;
 		}
 		const std::optional<JsonValue> document = ParseJson(metadata);
 		return document && document->type == JsonValue::Type::Object &&
@@ -3660,8 +3795,8 @@ try
 		page.user_message_indices = index->user_indices;
 		std::vector<uam::chat_pages::Span> spans;
 		if (!uam::chat_pages::ReadMessageSpans(uam::chat_pages::IndexPath(primary), *index, page.start_index, end, spans)) continue;
-		std::ifstream input(primary, std::ios::binary);
-		bool valid = true;
+		uam::io::ReadFileStream input;
+		bool valid = uam::io::OpenReadFile(primary, input);
 		for (const uam::chat_pages::Span span : spans)
 		{
 			if (cancelled && cancelled()) return failure();
@@ -3796,7 +3931,7 @@ namespace
 		if (ec || size > std::numeric_limits<std::uint64_t>::max()) return {};
 		const auto modified = fs::last_write_time(native, ec);
 		if (ec) return {};
-		std::ifstream input;
+		uam::io::ReadFileStream input;
 		if (!uam::io::OpenReadFile(native, input)) return {};
 		uam::platform::IncrementalSha256 hash;
 		std::array<char, 65536> buffer{};
@@ -4116,7 +4251,43 @@ bool ChatRepository::ChatContentRefusesSave(const ChatSession& chat)
 	    !uam::chat_ids::IsSafeStorageChatId(chat.id) || !ChatAttachmentsPersistable(chat);
 }
 
-bool ChatRepository::SaveChatImpl(const std::filesystem::path& data_root, const ChatSession& chat, bool fail_if_exists, bool skip_unchanged, PreparedChatSave* prepared, std::string* fingerprint, std::string* saved_revision, PreparedChatPublication* publication, SavedChatPrimaryWitness* primary_witness)
+namespace
+{
+	bool StartsAsStreamedTranscript(const fs::path& file)
+	{
+		uam::io::ReadFileStream input;
+		std::string bytes;
+		return uam::io::OpenReadFile(file, input) && uam::chat_pages::ReadSpan(input, {0, kStreamedTranscriptStart.size()}, bytes) && bytes == kStreamedTranscriptStart;
+	}
+
+	/// A cheap check of the assumption behind reuse: the last reused message still reads back from where it was.
+	bool SavedRowsAreReadable(const fs::path& primary, const uam::SavedTranscript& saved, std::size_t count, std::string_view owner)
+	{
+		uam::io::ReadFileStream input;
+		std::string bytes;
+		if (uam::paths::IsLinkOrReparsePointNoThrow(primary) || !uam::io::OpenReadFile(primary, input) ||
+		    !uam::chat_pages::ReadSpan(input, saved.rows[count - 1].span, bytes)) return false;
+		const std::optional<JsonValue> value = ParseJson(bytes);
+		if (!value || value->type != JsonValue::Type::Object) return false;
+		const Message message = JsonToMessage(*value);
+		std::uint64_t hash = uam::hashing::kFnv1a64OffsetBasis;
+		uam::chat_pages::AppendMessageDigest(hash, message);
+		return hash == saved.rows[count - 1].span.content_hash && AttachmentsPersistable(message.attachments, owner);
+	}
+
+	/// Publishes staged files under the save lock its caller holds: the transcript decides, its derived files follow.
+	uam::io::AtomicWriteResult CommitPreparedChatFiles(PreparedChatSave& prepared, bool sync_directory, const uam::io::AtomicWriteStageHook& primary_stage_hook)
+	{
+		const uam::io::AtomicWriteResult primary = uam::io::CommitSyncedAtomicTemp(prepared.primary_path, prepared.primary_temp, prepared.preserve_backup, primary_stage_hook, sync_directory);
+		if (!primary.success) return primary;
+		RememberSavedTranscript(prepared.primary_path, prepared.saved_transcript, true);
+		if (!prepared.index_temp.empty()) (void)uam::io::CommitSyncedAtomicTemp(prepared.index_path, prepared.index_temp, false, {}, sync_directory);
+		(void)uam::io::CommitSyncedAtomicTemp(prepared.summary_path, prepared.summary_temp, false, {}, sync_directory);
+		return primary;
+	}
+}
+
+bool ChatRepository::SaveChatImpl(const std::filesystem::path& data_root, const ChatSession& chat, bool fail_if_exists, bool skip_unchanged, PreparedChatSave* prepared, std::string* fingerprint, std::string* saved_revision, PreparedChatPublication* publication, SavedChatPrimaryWitness* primary_witness, const uam::ReusedTranscriptRows* captured_rows)
 try
 {
 	std::unique_lock<std::mutex> lock(ChatSaveMutex(), std::defer_lock);
@@ -4126,9 +4297,14 @@ try
 	if (ChatContentRefusesSave(chat)) return SaveRefused("content_not_storable");
 
 	const fs::path file_path = AppPaths::UamChatFilePath(data_root, chat.id);
-	if (fingerprint == nullptr && prepared == nullptr &&
-	    !CanonicalBirthAllowsValue(file_path, chat.managed_followup_incarnation))
-		return ReadCanonicalBirth(file_path).kind == CanonicalBirthKind::Unknown ? SaveFailed("primary_unreadable") : SaveRefused("managed_followup_identity_mismatch");
+	bool primary_damaged = false;
+	if (fingerprint == nullptr && prepared == nullptr)
+	{
+		const CanonicalBirth current = ReadCanonicalBirth(file_path, uam::chat_pages::IndexPath(file_path));
+		if (!CanonicalBirthAllowsValue(current, chat.managed_followup_incarnation))
+			return current.kind == CanonicalBirthKind::Unknown ? SaveFailed("primary_unreadable") : SaveRefused("managed_followup_identity_mismatch");
+		primary_damaged = current.kind == CanonicalBirthKind::Corrupt;
+	}
 	if (fingerprint == nullptr && !fail_if_exists && !chat.temporary_storage_owner_token.empty() &&
 		!PrimaryTemporaryOwnerMatches(file_path, chat.temporary_parent_chat_id, chat.temporary_storage_owner_token)) return SaveRefused("temporary_owner_mismatch");
 	const fs::path queue_path = QueueJournalPath(data_root, chat.id);
@@ -4143,7 +4319,14 @@ try
 	if (fingerprint == nullptr && *queue_revision != "missing")
 	{
 		const std::optional<JsonValue> saved = SavedQueueMetadata(data_root, chat.id);
-		if (!saved || (chat.acp_queue_full_save_revision != JsonStringOrEmpty(saved->Find(kQueueFullRevisionField)) &&
+		if (!saved)
+		{
+			// A primary that is gone or no longer JSON has no queue binding left to protect. This chat already carries
+			// the journal's own revision (checked above), so its save is the newest copy of both and replaces them.
+			const CanonicalBirthKind primary = ReadCanonicalBirth(file_path, uam::chat_pages::IndexPath(file_path)).kind;
+			if (primary != CanonicalBirthKind::Missing && primary != CanonicalBirthKind::Corrupt) return SaveRefused("queue_journal_not_bound_to_primary");
+		}
+		else if ((chat.acp_queue_full_save_revision != JsonStringOrEmpty(saved->Find(kQueueFullRevisionField)) &&
 		    QueuePayload(chat) != QueuePayload(*saved))) return SaveRefused("queue_journal_not_bound_to_primary");
 		full_queue_revision = uam::io::MakeTempWritePath(fs::path("queue-full")).filename().string();
 	}
@@ -4469,13 +4652,22 @@ try
 	uam::json::SetBool(root, "uamControlEnabled", chat.uam_control_enabled);
 	uam::json::SetBool(root, "uamControlExplicitlyDisabled", chat.uam_control_explicitly_disabled);
 
-	std::size_t persisted_message_count = chat.messages_loaded ? chat.messages.size() : chat.persisted_message_count;
+	const std::size_t first_row = captured_rows != nullptr ? captured_rows->first_row : 0;
+	std::size_t persisted_message_count = chat.messages_loaded ? first_row + chat.messages.size() : chat.persisted_message_count;
 	std::string persisted_messages_digest = chat.messages_loaded && fingerprint == nullptr
 	    ? SummaryDigest(chat, persisted_message_count)
 	    : chat.persisted_messages_digest;
-	bool preserve_existing_primary_as_backup = true;
-	const bool stream_primary = prepared != nullptr && fingerprint == nullptr &&
-	    !(publication && publication->m_inline_primary) && (chat.imported_read_only || (chat.messages_loaded && !chat.messages.empty()) || (!chat.messages_loaded && chat.persisted_message_count > 0));
+	// A damaged primary must not replace the last good backup.
+	bool preserve_existing_primary_as_backup = !primary_damaged;
+	// A synchronous save of a large transcript stages the same files as a prepared one and publishes them under the lock it holds.
+	const bool stream_synchronously = prepared == nullptr && fingerprint == nullptr && saved_revision == nullptr && !skip_unchanged && !fail_if_exists &&
+	    chat.messages_loaded && !chat.imported_read_only && TranscriptIsLarge(chat.messages);
+	std::optional<PreparedChatSave> synchronous;
+	PreparedChatSave* const staged = stream_synchronously ? &synchronous.emplace() : prepared;
+	const bool stream_primary = stream_synchronously || (prepared != nullptr && fingerprint == nullptr &&
+	    !(publication && publication->m_inline_primary) && (chat.imported_read_only || (chat.messages_loaded && persisted_message_count != 0) || (!chat.messages_loaded && chat.persisted_message_count > 0)));
+	// A capture without its unchanged first rows is only complete together with the rows the file already holds.
+	if (first_row != 0 && !stream_primary) return SaveRefused("partial_transcript_not_streamed");
 	if (fingerprint == nullptr && chat.messages_loaded && !chat.messages.empty() && !stream_primary)
 	{
 		JsonValue msgs = uam::json::Array();
@@ -4532,6 +4724,7 @@ try
 			uam::json::SetString(goal_obj, "lastNextPrompt", goal.last_next_prompt);
 			uam::json::SetNumber(goal_obj, "sameNextPromptCount", static_cast<double>(goal.same_next_prompt_count));
 			uam::json::SetNumber(goal_obj, "unreviewedResumeCount", static_cast<double>(goal.unreviewed_resume_count));
+			if (goal.limit_resets_at_epoch_s > 0) uam::json::SetNumber(goal_obj, "limitResetsAtEpochS", static_cast<double>(goal.limit_resets_at_epoch_s));
 			uam::json::SetString(goal_obj, "lastAssistantText", goal.last_assistant_text);
 			uam::json::SetNumber(goal_obj, "sameAssistantTextCount", static_cast<double>(goal.same_assistant_text_count));
 			uam::json::SetNumber(goal_obj, "loopCount", static_cast<double>(goal.loop_count));
@@ -4715,21 +4908,69 @@ try
 			}
 			if (!source_index) return false;
 		}
-		prepared->primary_path = file_path;
-		prepared->primary_temp = publication != nullptr ? publication->m_primary.path : uam::io::MakeTempWritePath(file_path);
-		prepared->summary_path = AppPaths::UamChatSummaryFilePath(data_root, chat.id);
-		prepared->summary_temp = publication != nullptr ? publication->m_summary.path : uam::io::MakeTempWritePath(prepared->summary_path);
-		prepared->index_path = uam::chat_pages::IndexPath(file_path);
-		prepared->index_temp = publication != nullptr ? publication->m_index.path : uam::io::MakeTempWritePath(prepared->index_path);
-		prepared->preserve_backup = preserve_existing_primary_as_backup;
-		prepared->transcript_source_path = source_path;
-		prepared->transcript_source_revision = source_revision;
-		if (!uam::paths::CreateDirectoriesNoThrow(prepared->summary_path.parent_path())) return false;
+		staged->primary_path = file_path;
+		staged->primary_temp = publication != nullptr ? publication->m_primary.path : uam::io::MakeTempWritePath(file_path);
+		staged->summary_path = AppPaths::UamChatSummaryFilePath(data_root, chat.id);
+		staged->summary_temp = publication != nullptr ? publication->m_summary.path : uam::io::MakeTempWritePath(staged->summary_path);
+		staged->index_path = uam::chat_pages::IndexPath(file_path);
+		staged->index_temp = publication != nullptr ? publication->m_index.path : uam::io::MakeTempWritePath(staged->index_path);
+		staged->preserve_backup = preserve_existing_primary_as_backup;
+		staged->transcript_source_path = source_path;
+		staged->transcript_source_revision = source_revision;
+		if (!uam::paths::CreateDirectoriesNoThrow(staged->summary_path.parent_path())) return false;
 		std::optional<uam::chat_pages::Builder> builder;
 		if (publication != nullptr) builder.emplace(file_path, chat.id, publication->m_records);
 		else builder.emplace(file_path, chat.id);
 		std::uint64_t array_begin = 0;
 		std::uint64_t written = 0, array_end = 0;
+		uam::ReusedTranscriptRows reuse;
+		const bool remember_rows = chat.messages_loaded && publication == nullptr && (captured_rows != nullptr || stream_synchronously || TranscriptIsLarge(chat.messages));
+		if (captured_rows != nullptr) reuse = *captured_rows;
+		else if (remember_rows)
+		{
+			reuse.fingerprints = uam::FingerprintMessages(chat.messages);
+			// A witness hashes every byte this save produces, so it cannot take any from the file.
+			if (primary_witness == nullptr) reuse.Match(CurrentSavedTranscript(file_path));
+		}
+		if (reuse.count != 0 && !SavedRowsAreReadable(file_path, *reuse.saved, reuse.count, chat.id))
+		{
+			// The rows no longer describe the file. A snapshot without the earlier messages needs a new capture.
+			ForgetSavedTranscript(file_path);
+			if (reuse.first_row != 0) return SaveFailed("saved_transcript_changed");
+			reuse.count = 0;
+		}
+		uam::io::AtomicTempPrefix prefix;
+		std::shared_ptr<uam::SavedTranscript> transcript;
+		if (remember_rows)
+		{
+			transcript = std::make_shared<uam::SavedTranscript>();
+			transcript->rows.reserve(persisted_message_count);
+		}
+		// Messages taken from an existing file are one range of it. When that file starts as this one will, the range and
+		// everything before it is a prefix the volume may be able to share instead of copy.
+		fs::path range_source;
+		std::uint64_t range_begin = 0, range_end = 0;
+		if (reuse.count != 0)
+		{
+			range_source = file_path;
+			range_begin = reuse.saved->rows.front().span.offset;
+			const uam::chat_pages::Span& last = reuse.saved->rows[reuse.count - 1].span;
+			range_end = last.offset + last.length;
+			for (std::size_t row = 0; row < reuse.count; ++row)
+			{
+				uam::SavedTranscriptRow known = reuse.saved->rows[row];
+				known.span.offset = known.span.offset - range_begin + kStreamedTranscriptStart.size();
+				transcript->rows.push_back(known);
+			}
+		}
+		else if (source_index)
+		{
+			range_source = source_path;
+			range_begin = source_index->array_begin + 1;
+			range_end = source_index->array_end;
+		}
+		if (publication == nullptr && range_begin == kStreamedTranscriptStart.size() && range_end > range_begin && StartsAsStreamedTranscript(range_source))
+			prefix = {range_source, range_end};
 		std::unique_ptr<uam::platform::IncrementalSha256> own_primary_hash;
 		if (primary_witness) own_primary_hash = std::make_unique<uam::platform::IncrementalSha256>();
 		const std::string fields = SerializeArchiveDocument(root, passive_archive, kMaxChatJsonBytes);
@@ -4745,41 +4986,57 @@ try
 				written += bytes.size();
 				return true;
 			};
-			if (!append("{\"messages\":[")) return false;
-			array_begin = written - 1;
+			array_begin = kStreamedTranscriptStart.size() - 1;
+			if (prefix.bytes != 0)
+			{
+				if (chat.messages_loaded && prefix.bytes > kMaxChatJsonBytes) return false;
+				written = prefix.bytes;
+			}
+			else if (!append(kStreamedTranscriptStart) || !uam::io::AppendFileRange(range_source, range_begin, range_end - range_begin, append)) return false;
 			if (source_index)
 			{
 				if (!builder->CopyRecords(source_index_path, *source_index, array_begin)) return false;
-				std::ifstream input(source_path, std::ios::binary);
-				input.seekg(static_cast<std::streamoff>(source_index->array_begin + 1));
-				std::uint64_t remaining = source_index->array_end - source_index->array_begin - 1;
-				std::array<char, 65536> buffer{};
-				while (remaining != 0)
-				{
-					const std::size_t size = static_cast<std::size_t>(std::min<std::uint64_t>(remaining, buffer.size()));
-					if (!input.read(buffer.data(), static_cast<std::streamsize>(size)) || !append(std::string_view(buffer.data(), size))) return false;
-					remaining -= size;
-				}
 			}
 			else
 			{
-				for (const Message& message : chat.messages)
+				for (std::size_t row = 0; row < reuse.count; ++row)
 				{
+					const uam::SavedTranscriptRow& known = transcript->rows[row];
+					if (!builder->AddKnown(known.span, known.running_digest, known.indexed_user)) return false;
+				}
+				for (std::size_t row = reuse.count; row < persisted_message_count; ++row)
+				{
+					const Message& message = chat.messages[row - first_row];
 					if (builder->Count() != 0 && !append(",")) return false;
 					const JsonValue value = MessageToJson(message);
 					const std::string text = SerializeJson(value, kMaxChatJsonBytes - static_cast<std::size_t>(written));
 					const uam::chat_pages::Span span{written, text.size()};
-					if (!append(text) || !builder->Add(span, JsonToMessage(value))) return false;
+					g_transcript_bytes_serialized += text.size();
+					const Message stored = JsonToMessage(value);
+					if (!append(text) || !builder->Add(span, stored)) return false;
+					if (transcript) transcript->rows.push_back({{span.offset, span.length, builder->LastContentHash()}, builder->RunningDigest(),
+					    reuse.fingerprints[row], uam::chat_pages::IndexesUserMessage(stored), uam::FingerprintMessage(stored) == reuse.fingerprints[row]});
 				}
 			}
 			array_end = written;
 			return append("],") && !fields.empty() && append(std::string_view(fields).substr(1));
 		};
 		if (publication != nullptr ? !publication->Write(publication->m_primary, writer) :
-		    !uam::io::WriteAndSyncAtomicTemp(prepared->primary_temp, writer, {}, result)) return false;
-		const std::optional<std::string> revision = StorageRevision(prepared->primary_temp);
+		    !uam::io::WriteAndSyncAtomicTemp(staged->primary_temp, writer, {}, result, prefix))
+			return stream_synchronously ? SaveFailed("write: " + (result.error.empty() ? std::string("unknown error") : result.error)) : false;
+		const std::optional<std::string> revision = StorageRevision(staged->primary_temp);
 		if (!revision || (!source_path.empty() && StorageRevision(source_path) != source_revision)) return false;
-		prepared->primary_revision = *revision;
+		// The copied rows are the ones compared only if the file stayed at their revision throughout.
+		if (reuse.count != 0 && StorageRevision(file_path) != std::optional<std::string>(reuse.saved->revision)) return SaveRefused("primary_changed_since_capture");
+		staged->primary_revision = *revision;
+		staged->primary_bytes_written = written - (result.shares_prefix ? prefix.bytes : 0);
+		if (transcript)
+		{
+			transcript->revision = *revision;
+			// Without a date of its own the chat gets one when it is loaded, which this save cannot know.
+			if (!chat.updated_at.empty()) transcript->persisted_messages_digest = persisted_messages_digest;
+			staged->saved_transcript = std::move(transcript);
+		}
 		if (primary_witness)
 		{
 			const std::string digest = own_primary_hash->Finish();
@@ -4787,21 +5044,27 @@ try
 			*primary_witness = {*revision, written, digest};
 		}
 		if (publication != nullptr ? !publication->FinishIndex(*builder, publication->m_index, *revision, written, array_begin, array_end) :
-		    !builder->Finish(prepared->index_temp, *revision, written, array_begin, array_end)) return false;
+		    !builder->Finish(staged->index_temp, *revision, written, array_begin, array_end)) return false;
 		uam::json::SetNumber(root, kChatPersistedMessageCountField, static_cast<double>(persisted_message_count));
 		uam::json::SetString(root, kChatPersistedMessagesDigestField, persisted_messages_digest);
 		uam::json::SetNumber(root, kChatSummarySourceSizeField, static_cast<double>(written));
 		const std::string summary = SerializeArchiveDocument(root, passive_archive, kMaxChatJsonBytes);
-		const bool staged = publication != nullptr ? publication->WriteText(publication->m_summary, summary) :
-		    uam::io::WriteAndSyncAtomicTemp(prepared->summary_temp, summary, {}, result);
-		if (staged && !chat.messages_loaded)
+		const bool summary_staged = publication != nullptr ? publication->WriteText(publication->m_summary, summary) :
+		    uam::io::WriteAndSyncAtomicTemp(staged->summary_temp, summary, {}, result);
+		if (summary_staged && !chat.messages_loaded)
 		{
 			// Count comes from the actual source index, not an assumed cold-summary count.
-			prepared->history_metadata = PreparedChatHistoryMetadata{chat.metadata_incarnation, chat.updated_at,
+			staged->history_metadata = PreparedChatHistoryMetadata{chat.metadata_incarnation, chat.updated_at,
 			    chat.persisted_message_count, chat.persisted_messages_digest,
 			    persisted_message_count, persisted_messages_digest};
 		}
-		return staged;
+		if (!summary_staged || !stream_synchronously) return summary_staged;
+		// The lock is held since the ownership and identity checks above, so nothing else published in between.
+		uam::io::CleanupAbandonedAtomicTempsThrottled(file_path);
+		const uam::io::AtomicWriteResult committed = CommitPreparedChatFiles(*staged, true, {});
+		if (!committed.success) return SaveFailed("write: " + (committed.error.empty() ? std::string("unknown error") : committed.error));
+		chat.acp_queue_full_save_revision = full_queue_revision;
+		return true;
 	}
 	const std::string json = SerializeArchiveDocument(root, passive_archive, kMaxChatJsonBytes);
 	const auto matches_file = [](const fs::path& path, const std::string& content)
@@ -4837,6 +5100,7 @@ try
 	const bool primary_unchanged = skip_unchanged && matches_file(file_path, json);
 	if (!primary_unchanged)
 	{
+		ForgetSavedTranscript(file_path);
 		// The detailed writer is what WriteTextFile(WithBackup) wraps; its error text names the step and OS error, not the path.
 		const uam::io::AtomicWriteResult written = uam::io::AtomicWriteFileDetailed(file_path, json, {}, preserve_existing_primary_as_backup);
 		if (!written.success) return SaveFailed("write: " + (written.error.empty() ? std::string("unknown error") : written.error));
@@ -4893,15 +5157,15 @@ std::optional<std::string> ChatRepository::ChatSummaryStorageRevision(const fs::
 	return StorageRevision(AppPaths::UamChatSummaryFilePath(data_root, chat_id));
 }
 
-std::shared_ptr<PreparedChatSave> ChatRepository::PrepareChatSave(const fs::path& data_root, const ChatSession& chat, std::string_view expected_storage_revision, ChatSaveFailure* failure)
+std::shared_ptr<PreparedChatSave> ChatRepository::PrepareChatSave(const fs::path& data_root, const ChatSession& chat, std::string_view expected_storage_revision, ChatSaveFailure* failure, const uam::ReusedTranscriptRows* captured_rows)
 {
 	const ScopedSaveFailure scope(failure);
-	std::shared_ptr<PreparedChatSave> prepared = PrepareChatSaveRecorded(data_root, chat, expected_storage_revision);
+	std::shared_ptr<PreparedChatSave> prepared = PrepareChatSaveRecorded(data_root, chat, expected_storage_revision, captured_rows);
 	(void)scope.Finish(prepared != nullptr);
 	return prepared;
 }
 
-std::shared_ptr<PreparedChatSave> ChatRepository::PrepareChatSaveRecorded(const fs::path& data_root, const ChatSession& chat, std::string_view expected_storage_revision)
+std::shared_ptr<PreparedChatSave> ChatRepository::PrepareChatSaveRecorded(const fs::path& data_root, const ChatSession& chat, std::string_view expected_storage_revision, const uam::ReusedTranscriptRows* captured_rows)
 {
 	if (!expected_storage_revision.empty())
 	{
@@ -4912,7 +5176,7 @@ std::shared_ptr<PreparedChatSave> ChatRepository::PrepareChatSaveRecorded(const 
 	std::shared_ptr<PreparedChatSave> prepared = std::make_shared<PreparedChatSave>();
 	prepared->passive_archive_worker_migration = chat.imported_read_only;
 	prepared->expected_storage_revision = expected_storage_revision.empty() ? ChatStorageRevision(data_root, chat.id).value_or("unreadable") : std::string(expected_storage_revision);
-	if (!SaveChatImpl(data_root, chat, false, false, prepared.get())) return SaveFailed("preparation_write"), nullptr;
+	if (!SaveChatImpl(data_root, chat, false, false, prepared.get(), nullptr, nullptr, nullptr, nullptr, captured_rows)) return SaveFailed("preparation_write"), nullptr;
 	const std::optional<std::string> revision = StorageRevision(prepared->primary_temp);
 	if (!revision) return SaveFailed("prepared_file_unreadable"), nullptr;
 	prepared->primary_revision = *revision;
@@ -5035,13 +5299,13 @@ bool ChatRepository::PublishPreparedChatSave(const std::shared_ptr<PreparedChatS
 	    !MatchesSavedChatPrimaryWitness(prepared->binding_data_root, prepared->chat_id, *prepared->binding_expected_primary)) return false;
 	if (prepared->primary_temp.empty())
 		return uam::io::CommitSyncedAtomicTemp(prepared->summary_path, prepared->summary_temp, false, {}, sync_directory).success;
-	if (!CanonicalBirthAllowsStage(prepared->primary_path, prepared->primary_temp)) return false;
+	bool primary_damaged = false;
+	if (!CanonicalBirthAllowsStage(prepared->primary_path, prepared->primary_temp, prepared->index_temp, &primary_damaged)) return false;
+	if (primary_damaged) prepared->preserve_backup = false;
 	if (primary_publication_state) *primary_publication_state = ChatPublicationState::Uncertain;
-	const uam::io::AtomicWriteResult primary = uam::io::CommitSyncedAtomicTemp(prepared->primary_path, prepared->primary_temp, prepared->preserve_backup, primary_stage_hook_for_tests, sync_directory);
+	const uam::io::AtomicWriteResult primary = CommitPreparedChatFiles(*prepared, sync_directory, primary_stage_hook_for_tests);
 	if (primary_publication_state && primary.primary_committed) *primary_publication_state = ChatPublicationState::Committed;
 	if (!primary.success) return false;
-	if (!prepared->index_temp.empty()) (void)uam::io::CommitSyncedAtomicTemp(prepared->index_path, prepared->index_temp, false, {}, sync_directory);
-	(void)uam::io::CommitSyncedAtomicTemp(prepared->summary_path, prepared->summary_temp, false, {}, sync_directory);
 	if (committed_chat != nullptr) committed_chat->acp_queue_full_save_revision = prepared->published_queue_full_revision;
 	if (prepared->binding_expected_primary)
 	{
@@ -5285,7 +5549,14 @@ try
 	const std::optional<std::string> current = QueueJournalRevision(queue_path);
 	if (!current || (*current != "missing" && *current != chat.acp_queue_storage_revision)) return false;
 	const std::optional<std::string> primary_revision = ChatStorageRevision(data_root, chat.id);
-	if (!primary_revision || (*primary_revision == "missing" && !chat.acp_queue_storage_revision.empty())) return false;
+	if (!primary_revision) return false;
+	if (*primary_revision == "missing" && !chat.acp_queue_storage_revision.empty())
+	{
+		// The saved chat disappeared: only a full save can put it back, and the journal alone would have no chat.
+		// Without the chats folder the data folder itself is unreachable, so the edit is only refused.
+		if (full_save_required != nullptr) *full_save_required = uam::paths::IsDirectoryNoThrow(AppPaths::UamChatsRootPath(data_root));
+		return false;
+	}
 	const fs::path primary = AppPaths::UamChatFilePath(data_root, chat.id);
 	const fs::path summary_path = AppPaths::UamChatSummaryFilePath(data_root, chat.id);
 	std::string text;
@@ -5495,6 +5766,35 @@ catch (...)
 	return std::nullopt;
 }
 
+ChatRepository::SavedQueueChange ChatRepository::ReadSavedQueueChange(
+    const fs::path& data_root, std::string_view chat_id, std::string_view chat_text)
+{
+	SavedQueueChange change;
+	bool exists = false;
+	const std::optional<QueueJournal> journal = ReadQueueJournal(QueueJournalPath(data_root, chat_id), exists);
+	if (!exists) return change;
+	const std::optional<JsonValue> root = ParseJson(chat_text);
+	if (!root || root->type != JsonValue::Type::Object || JsonBoolOrDefault(root->Find(kChatImportedReadOnlyField), false)) return change;
+	const std::string saved_revision = JsonStringOrEmpty(root->Find(kQueueRevisionField));
+	if (journal && journal->revision == saved_revision) return change;
+	const bool owned = journal && journal->owner == QueueOwner(*root);
+	const JsonValue* saved_prompts = uam::json::ArrayOrNull(root->Find(kChatAcpQueuedPromptsField));
+	const bool saved_input = saved_prompts != nullptr && !saved_prompts->array_value.empty();
+	// The same rule as ApplyQueueJournal: this owner's queue is what the chat shows, whether or not it extends the file.
+	change.uncertain = !journal || (owned ? journal->base_queue_revision != saved_revision && saved_input : !journal->prompts.empty());
+	if (!owned) return change;
+	JsonValue fields;
+	fields.type = JsonValue::Type::Object;
+	JsonValue prompts;
+	prompts.type = JsonValue::Type::Array;
+	for (const uam::AcpQueuedUserPromptState& prompt : journal->prompts) prompts.array_value.push_back(AcpQueuedPromptToJson(prompt));
+	fields.object_value[std::string(kChatAcpQueuedPromptsField)] = std::move(prompts);
+	uam::json::SetBool(fields, kChatAcpQueueHeldField, journal->held);
+	uam::json::SetNumber(fields, kChatAcpDispatchedQueuedPromptCountField, static_cast<double>(journal->dispatched));
+	change.fields_json = SerializeJson(fields);
+	return change;
+}
+
 std::shared_ptr<const uam::PassiveQueuedPromptArchive> ChatRepository::ParsePassiveQueuedPromptArchive(
     std::string_view canonical_json, std::string_view expected_owner)
 try
@@ -5580,6 +5880,7 @@ bool ChatRepository::DeleteTemporaryChatIfRevision(const fs::path& data_root, st
 ChatStorageDeleteResult ChatRepository::DeleteChatStorageFiles(const fs::path& data_root, std::string_view chat_id, std::string_view reason)
 {
 	std::lock_guard<std::mutex> lock(ChatSaveMutex());
+	if (uam::chat_ids::IsSafeStorageChatId(chat_id)) ForgetSavedTranscript(AppPaths::UamChatFilePath(data_root, chat_id));
 	return DeleteChatStorageFilesLocked(data_root, chat_id, reason);
 }
 
@@ -5918,6 +6219,40 @@ namespace
 		return recovered;
 	}
 
+	void ScrubLegacyOpenCodeNativeSecret(const fs::path& data_root, const std::string& chat_id);
+
+	/// <summary>Restores a validated backup as the saved chat while a queue journal exists.</summary>
+	/// <remarks>The journal was written beside the lost primary, so an ordinary save of the backup is refused. The backup
+	/// and journal are both kept, and the normal load then decides about the queued input. The backup is usually one
+	/// save older: when the journal belongs to the same chat, the restored file takes the journal's native session and
+	/// workspace, and the queue revision it extends, so its input is shown held and later saves work.</remarks>
+	bool RestoreBackupBesideQueueJournal(const fs::path& data_root, const fs::path& backup_path, const fs::path& primary_path, const ChatSession& recovered)
+	{
+		std::lock_guard<std::mutex> lock(ChatSaveMutex());
+		// A saved file that is still JSON may be newer than the backup, even when this version cannot load it.
+		const CanonicalBirthKind current = ReadCanonicalBirth(primary_path, uam::chat_pages::IndexPath(primary_path)).kind;
+		std::string text;
+		if ((current != CanonicalBirthKind::Missing && current != CanonicalBirthKind::Corrupt) || uam::paths::IsLinkOrReparsePointNoThrow(backup_path) ||
+		    !uam::io::TryReadTextFile(backup_path, text, kMaxChatJsonBytes)) return false;
+		if (recovered.imported_read_only) return uam::io::WriteTextFile(primary_path, text);
+		std::optional<JsonValue> root = ParseJson(text);
+		if (!root || root->type != JsonValue::Type::Object) return false;
+		uam::json::SetString(*root, kChatIdField, recovered.id);
+		uam::json::SetString(*root, kChatBranchRootChatIdField, recovered.branch_root_chat_id);
+		bool exists = false;
+		const std::optional<QueueJournal> journal = ReadQueueJournal(QueueJournalPath(data_root, recovered.id), exists);
+		if (journal && journal->revision != JsonStringOrEmpty(root->Find(kQueueRevisionField)))
+		{
+			JsonValue bound = *root;
+			if (const std::optional<JsonValue> owner = ParseJson(journal->owner); owner && owner->type == JsonValue::Type::Object)
+				for (const std::string_view key : {kChatNativeSessionIdField, kChatWorkspaceDirectoryField, kChatWorkspaceWorktreeDirectoryField})
+					uam::json::SetString(bound, key, JsonStringOrEmpty(owner->Find(key)));
+			uam::json::SetString(bound, kQueueRevisionField, journal->base_queue_revision);
+			if (QueueOwner(bound) == journal->owner) *root = std::move(bound);
+		}
+		return uam::io::WriteTextFile(primary_path, SerializeJson(*root, kMaxChatJsonBytes));
+	}
+
 	void RecoverChatFromBackup(const fs::path& data_root,
 	                              const fs::path& backup_path,
 	                              const fs::path& restored_primary_path,
@@ -5951,7 +6286,21 @@ namespace
 			return;
 		}
 
-		if (!ChatRepository::SaveChat(data_root, recovered))
+		const bool beside_journal = QueueJournalRevision(QueueJournalPath(data_root, recovered.id)) != std::optional<std::string>("missing") &&
+		    !recovered.managed_followup_input_unavailable && !ChatRepository::ChatContentRefusesSave(recovered);
+		bool saved = beside_journal && RestoreBackupBesideQueueJournal(data_root, backup_path, restored_primary_path, recovered);
+		if (saved)
+		{
+			LoadChatResult restored = ParseLocalChatFile(restored_primary_path, include_messages);
+			if (restored.legacy_opencode_native_secret)
+			{
+				ScrubLegacyOpenCodeNativeSecret(data_root, recovered.id);
+				restored = ParseLocalChatFile(restored_primary_path, include_messages);
+			}
+			saved = restored.chat.has_value();
+			if (saved) recovered = std::move(*restored.chat);
+		}
+		if (!saved && (beside_journal || !ChatRepository::SaveChat(data_root, recovered)))
 		{
 			uam::diagnostics::Write("[chatRepository] Recovered backup file " + backup_path.string() + ", but failed to save " + restored_primary_path.string());
 			AppendWarning(warning_out, "A chat was recovered from backup but could not be saved.");
@@ -6189,6 +6538,59 @@ std::size_t ChatRepository::MaxChatReadBytes()
 {
 	const std::size_t override_bytes = g_max_chat_read_bytes_for_tests.load(std::memory_order_relaxed);
 	return override_bytes != 0 ? override_bytes : kMaxChatJsonBytes;
+}
+
+std::uint64_t ChatRepository::TranscriptBytesReadForTests()
+{
+	return g_transcript_bytes_read.load();
+}
+
+std::uint64_t ChatRepository::TranscriptBytesSerializedForTests()
+{
+	return g_transcript_bytes_serialized.load();
+}
+
+std::optional<ChatMessagePage> ChatRepository::ReadPreparedMessageTail(const PreparedChatSave& prepared, std::string_view chat_id, std::size_t limit,
+    const std::function<bool(const Message&)>& keep)
+{
+	const std::optional<uam::chat_pages::Index> index = uam::chat_pages::ReadIndex(prepared.index_temp, prepared.primary_revision);
+	if (!index || index->attachment_owner != chat_id) return std::nullopt;
+	ChatMessagePage page;
+	page.chat.id = chat_id;
+	page.total_count = static_cast<std::size_t>(index->message_count);
+	page.messages_digest = index->messages_digest;
+	page.storage_revision = prepared.primary_revision;
+	page.user_message_indices = index->user_indices;
+	std::vector<uam::chat_pages::Span> spans;
+	uam::io::ReadFileStream input;
+	if (!uam::chat_pages::ReadMessageSpans(prepared.index_temp, *index, page.total_count - std::min(limit, page.total_count), page.total_count, spans) ||
+	    !uam::io::OpenReadFile(prepared.primary_temp, input)) return std::nullopt;
+	std::vector<Message> newest_first;
+	for (auto span = spans.rbegin(); span != spans.rend(); ++span)
+	{
+		std::string raw;
+		if (!uam::chat_pages::ReadSpan(input, *span, raw)) return std::nullopt;
+		const std::optional<JsonValue> value = ParseJson(raw);
+		if (!value || value->type != JsonValue::Type::Object) return std::nullopt;
+		Message message = JsonToMessage(*value);
+		if (!keep(message)) break;
+		newest_first.push_back(std::move(message));
+	}
+	std::ranges::reverse(newest_first);
+	page.start_index = page.total_count - newest_first.size();
+	page.chat.messages = std::move(newest_first);
+	return page;
+}
+
+bool ChatRepository::KeepsSavedTranscriptRows(const ChatSession& chat)
+{
+	return chat.messages_loaded && !chat.imported_read_only && TranscriptIsLarge(chat.messages);
+}
+
+std::shared_ptr<const uam::SavedTranscript> ChatRepository::CurrentSavedTranscriptRows(const fs::path& data_root, std::string_view chat_id)
+{
+	if (!uam::chat_ids::IsSafeStorageChatId(chat_id)) return {};
+	return CurrentSavedTranscript(AppPaths::UamChatFilePath(data_root, chat_id));
 }
 
 void ChatRepository::SetMaxChatReadBytesForTests(std::size_t max_bytes)
@@ -6620,8 +7022,11 @@ ChatPublicationResult ChatRepository::PublishPreparedChatPublication(
 			return outcome;
 		};
 
+		ForgetSavedTranscript(legacy.primary_path);
+		const bool primary_damaged = prepared->m_mode == ChatPublicationMode::UpdateExisting && !prepared->HasOwnPublicationPredecessor() &&
+		    ReadCanonicalBirth(legacy.primary_path, uam::chat_pages::IndexPath(legacy.primary_path)).kind == CanonicalBirthKind::Corrupt;
 		const auto primary = attempt(ChatPublicationFile::Primary, prepared->m_primary, legacy.primary_path,
-		    prepared->m_primary_recovery, legacy.preserve_backup, nullptr);
+		    prepared->m_primary_recovery, legacy.preserve_backup && !primary_damaged, nullptr);
 		primary_confirmed = primary.confirmed;
 		if (!primary_confirmed)
 		{

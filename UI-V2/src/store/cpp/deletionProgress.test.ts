@@ -30,6 +30,14 @@ describe('deletion progress contract', () => {
     expect(sanitizeCppAppState({ deletionProgress: { completed: 9, total: 5 } })?.deletionProgress).toBeUndefined()
     expect(sanitizeCppAppState({})?.deletionProgress).toBeUndefined()
   })
+
+  it('tells ended progress from unchanged progress in a patch', () => {
+    expect(sanitizeCppStatePatch({ stateRevision: 2, deletionProgress: { completed: 2, total: 5, currentLabel: 'alpha' } })?.deletionProgress)
+      .toEqual({ completed: 2, total: 5, currentLabel: 'alpha' })
+    expect(sanitizeCppStatePatch({ stateRevision: 2, deletionProgress: null })?.deletionProgress).toBeNull()
+    expect(sanitizeCppStatePatch({ stateRevision: 2 })?.deletionProgress).toBeUndefined()
+    expect(sanitizeCppStatePatch({ stateRevision: 2, deletionProgress: { completed: 9, total: 5 } })?.deletionProgress).toBeUndefined()
+  })
 })
 
 describe('unfinished deletion contract', () => {

@@ -8,9 +8,9 @@ The input is a rich text input whose draft stays plain text; [inline skills](com
 
 Composer controls live in its bottom bar and its tabs (see [terminology](../../ui/interaction.md)); actions are typed with `/` for commands and skills and `@` for context references rather than added as rows of buttons above the input.
 
-A confirmed send clears only the submitted draft and resources, including when the chat was switched or remounted while acknowledgement was pending; newer text and resources remain. An unconfirmed send retains the draft so its saved state can be checked before retrying.
+A confirmed send clears only the submitted draft and resources, including when the chat was switched or remounted while acknowledgement was pending; newer text and resources remain. Deleting a chat deletes its draft too, also when typing had only just stopped. An unconfirmed send retains the draft so its saved state can be checked before retrying.
 
-Typing stays responsive while agents stream: a keystroke re-renders only the composer input, and streamed transcript updates do not re-render that input. The rest of the chat view re-renders for typing only when what it shows changes: Send becoming available, the Draft marker, the caret standing on a `/` or `@` token (when a command palette or reference list can show), the draft becoming a local command that renames Send (`/compact`, `/side`, `/side-return`, `/side-dismiss`) and the first `/` appearing in the draft, which loads the skill library. A message typed after a leading skill token does not re-render it.
+Typing stays responsive while agents stream: a keystroke re-renders only the composer input, and streamed transcript updates do not re-render that input. The rest of the chat view re-renders for typing only when what it shows changes: Send becoming available, the Draft marker, the caret standing on a `/` or `@` token (when a command palette or reference list can show), the draft becoming a local command that renames Send (`/compact`, `/side`, `/side-return`, `/side-dismiss`) and the first `/` appearing in the draft, which loads the skill library. A message typed after a leading skill token does not re-render it. Saving the draft after a pause in typing does not re-render it either.
 
 - [Attachments](attachments.md)
 - [Voice input](voice-input.md)

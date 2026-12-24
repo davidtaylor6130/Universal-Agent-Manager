@@ -14,6 +14,8 @@ namespace uam::acp_detail
 	void ObserveClaudeQuota(AcpSessionState& session, const ChatSession& chat, const nlohmann::json& message, int64_t now_epoch_s);
 	bool OwnClaudeQuotaWait(AppState& app, AcpSessionState& session, ChatSession& chat, const nlohmann::json& result, int64_t now_epoch_s);
 	bool StartClaudeQuotaContinuation(AppState& app, ChatSession& chat, std::string* error_out);
+	/// <summary>When UAM continues after the limit this chat waits for: the chat's own wait, or its active goal's. 0 when neither waits.</summary>
+	int64_t ClaudeLimitResetsAt(const AppState& app, const ChatSession& chat, const AcpSessionState* session);
 	bool ValidateClaudeQuotaDelivery(const AppState& app, const AcpSessionState& session, const ChatSession& chat);
 	bool CancelClaudeQuotaWait(AppState& app, ChatSession& chat);
 	/// <summary>Eligible manual input persists its cancellation with the full unsent admission.</summary>
@@ -25,6 +27,7 @@ namespace uam::acp_detail
 	inline void ObserveClaudeQuota(AcpSessionState&, const ChatSession&, const nlohmann::json&, int64_t) {}
 	inline bool OwnClaudeQuotaWait(AppState&, AcpSessionState&, ChatSession&, const nlohmann::json&, int64_t) { return false; }
 	inline bool IsCurrentClaudeQuotaContinuationInput(const AppState&, const AcpSessionState&, const ChatSession&, const AcpQueuedUserPromptState&) { return false; }
+	inline int64_t ClaudeLimitResetsAt(const AppState&, const ChatSession&, const AcpSessionState*) { return 0; }
 	inline bool ValidateClaudeQuotaDelivery(const AppState&, const AcpSessionState&, const ChatSession&) { return true; }
 	inline bool CancelClaudeQuotaWait(AppState&, ChatSession&) { return true; }
 	inline bool PrepareClaudeQuotaCancellationForManualAdmission(AppState&, ChatSession&) { return true; }

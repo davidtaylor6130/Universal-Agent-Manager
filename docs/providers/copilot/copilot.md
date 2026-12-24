@@ -10,6 +10,10 @@ Every Copilot SDK reader (structured Chat, model refresh, saved-image Retry, man
 
 Chat behaves the same on both protocols. UAM sends session setup in the shape the running CLI reported, shows live shell output from either event and attaches a sub-agent's work to the task that started it. The wire differences and what still needs a live check are in the [protocol 4 assessment](../../reference/copilot-sdk-protocol-4-assessment.md).
 
+### Saved event receipts
+
+UAM saves a receipt with each message for every Copilot event it shows, so output sent again after a restart is not added twice. Streamed pieces keep their receipts only while the turn runs and, on an SSH host, until the helper has confirmed that the saved output was received. After that only the receipts of finished messages, tool calls and compactions remain, so a long chat stays small and quick to save. Receipts already saved by an earlier version, or by a turn that was still running when UAM closed, stay with their messages.
+
 ### Approval requests
 
 Every approval Copilot asks for, from the main agent, a sub-agent or a program it runs, goes through UAM's normal [permission rules and levels](../permissions/permissions.md). When UAM cannot understand a request it does not approve it:

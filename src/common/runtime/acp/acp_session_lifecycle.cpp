@@ -57,6 +57,7 @@
 #include "common/runtime/acp/acp_protocol_methods.h"
 #include "common/runtime/provider_cli_compatibility_service.h"
 #include "common/runtime/terminal/terminal_identity.h"
+#include "common/runtime/terminal/terminal_provider_cli.h"
 #include "common/utils/string_utils.h"
 #include "common/utils/time_utils.h"
 #include "common/utils/hash_utils.h"
@@ -3401,6 +3402,124 @@ bool RetrySessionNewAfterInvalidLoad(AppState& app, AcpSessionState& session, Ch
 	return true;
 }
 
+bool PrepareReplacementNativeSession(AppState& app, AcpSessionState& session, ChatSession& chat)
+{
+	if (session.goal_internal_session || session.model_discovery_only || session.manual_compaction_pending || chat.native_session_id.empty())
+		return false;
+	// A conversation that produced output in this turn existed, and its prompt must not run twice.
+	if (!session.turn_events.empty() || AcpSessionHasPendingCancel(session)) return false;
+	RestorePendingPromptDelivery(session, chat);
+	std::string prompt = session.queued_prompt.empty() ? session.resumed_prompt : session.queued_prompt;
+	std::vector<attached_skills::Span> spans = session.queued_prompt.empty() ? session.resumed_skill_spans : session.queued_skill_spans;
+	if (session.processing && prompt.empty()) return false;
+	if (!AgentRunScheduler::ManagedResumeIdentityAllowed(app, session, chat, {})) return false;
+	if (!chat.messages_loaded && !ChatRepository::HydrateChatMessages(app.data_root, chat)) return false;
+
+	const std::size_t message_count = std::as_const(chat.messages).size();
+	const int first_row = session.turn_first_user_message_index >= 0 ? session.turn_first_user_message_index : session.turn_user_message_index;
+	const std::size_t history_count = session.processing && first_row >= 0 ? std::min(static_cast<std::size_t>(first_row), message_count) : message_count;
+	std::string error;
+	std::string context = BuildProviderHandoffContext(std::span<const Message>(std::as_const(chat.messages)).first(history_count), {}, &error);
+	if (!error.empty())
+	{
+		AppendAcpDiagnostic(session, "session", "replacement_context_unavailable", "", "", false, 0, error);
+		return false;
+	}
+	// A side chat's context is its parent's reference, which its own messages cannot rebuild.
+	if (!chat.temporary_parent_chat_id.empty() && !chat.provider_handoff_context.empty())
+		context = chat.provider_handoff_context + (context.empty() ? std::string{} : "\n\n" + context);
+
+	const std::string previous_context = std::exchange(chat.provider_handoff_context, context);
+	const std::string previous_handoff_session = std::exchange(chat.provider_handoff_session_id, std::string{});
+	const std::string previous_agent_hash = std::exchange(chat.last_prompt_agent_definition_hash, std::string{});
+	const bool previous_reset_pending = std::exchange(chat.native_session_reset_pending, true);
+	// A continuation after a usage limit belongs to the lost conversation; in the new one it is an ordinary prompt.
+	const ClaudeQuotaContinuation previous_quota = chat.claude_quota_continuation;
+	const std::string previous_quota_delivery = std::exchange(session.claude_quota_delivery_id, std::string{});
+	if (!previous_quota_delivery.empty() && previous_quota_delivery == previous_quota.id) chat.claude_quota_continuation.state = "completed";
+	if (session.processing)
+	{
+		// The provider never opened the conversation, so it did not read this input.
+		for (int index = first_row; index >= 0 && index <= session.turn_user_message_index && index < static_cast<int>(message_count); ++index)
+		{
+			Message& row = chat.messages[static_cast<std::size_t>(index)];
+			if (row.role != MessageRole::User || row.acp_prompt_discarded) continue;
+			row.acp_prompt_not_sent = true;
+			row.input_write_completed = false;
+		}
+		chat.remote_turn_reconnect_pending = false;
+		chat.remote_active_turn_id.clear();
+		chat.remote_pending_requests.clear();
+		chat.remote_prompt_delivery_session_id.clear();
+		chat.remote_prompt_delivery_id.clear();
+		chat.remote_prompt_delivery_payload.clear();
+		chat.remote_prompt_delivery_input_ids.clear();
+	}
+	if (!ClearSavedAcpResumeId(app, session, chat))
+	{
+		chat.provider_handoff_context = previous_context;
+		chat.provider_handoff_session_id = previous_handoff_session;
+		chat.last_prompt_agent_definition_hash = previous_agent_hash;
+		chat.native_session_reset_pending = previous_reset_pending;
+		chat.claude_quota_continuation = previous_quota;
+		session.claude_quota_delivery_id = previous_quota_delivery;
+		return true;
+	}
+	session.session_id.clear();
+	SyncResolvedNativeSessionIdForChat(app, chat, {});
+	session.resumed_prompt.clear();
+	session.resumed_skill_spans.clear();
+	session.announce_replacement_session = true;
+	AppendAcpDiagnostic(session, "session", "conversation_missing_new_session", "", "", false, 0,
+	    std::string(RuntimeDisplayName(session)) + " no longer has this conversation. Continuing in a new session from the saved transcript.");
+	if (!session.processing) return true;
+
+	std::string prefix;
+	if (session.active_uam_agent_execution_capability == "uam-prompt-injected" && !session.active_uam_agent_instructions.empty() &&
+	    !prompt.starts_with("--- BEGIN UAM AGENT: "))
+		prefix = "--- BEGIN UAM AGENT: " + session.active_uam_agent_id + " ---\n" + session.active_uam_agent_instructions + "\n--- END UAM AGENT ---\n\n";
+	if (!context.empty()) prefix += std::string(kPriorConversationHeading) + context + "\n\n";
+	attached_skills::Shift(spans, prefix.size());
+	session.queued_prompt = prefix + prompt;
+	session.queued_skill_spans = std::move(spans);
+	session.prompt_request_id = 0;
+	return true;
+}
+
+bool RestartInReplacementNativeSession(AppState& app, AcpSessionState& session, ChatSession& chat)
+{
+	if (!PrepareReplacementNativeSession(app, session, chat)) return false;
+	if (!session.running) return true; // The recovery data could not be saved, and that failure already ended the process.
+	const bool turn_active = session.processing;
+	const int first_row = session.turn_first_user_message_index;
+	const int last_row = session.turn_user_message_index;
+	const int turn_serial = session.turn_serial;
+	const std::string goal_turn_kind = session.goal_turn_kind;
+	const std::string goal_turn_model_id = session.goal_turn_model_id;
+	const std::vector<attached_skills::Span> spans = session.queued_skill_spans;
+	InvalidateAcpTransport(app, session, chat, std::string(RuntimeDisplayName(session)) + " no longer has this conversation.");
+	if (!turn_active)
+	{
+		session.last_error.clear();
+		session.lifecycle_state = kAcpLifecycleStopped;
+		return true;
+	}
+	if (!session.processing || session.queued_prompt.empty()) return true;
+	session.queued_skill_spans = spans;
+	session.turn_first_user_message_index = first_row;
+	session.turn_user_message_index = last_row;
+	session.turn_serial = turn_serial + 1;
+	session.goal_turn_kind = goal_turn_kind;
+	session.goal_turn_model_id = goal_turn_model_id;
+	if (!goal_turn_kind.empty()) BeginGoalReviewUsage(session, false);
+	if (session.reconnect_pending)
+	{
+		session.last_error.clear();
+		session.lifecycle_state = kAcpLifecycleStarting;
+	}
+	return true;
+}
+
 bool SendStartupModeIfNeeded(AcpSessionState& session, const ChatSession& chat)
 {
 	const IProviderRuntime& runtime = ProviderRuntimeRegistry::ResolveById(session.provider_id);
@@ -3891,6 +4010,10 @@ static bool DeliverPreparedPrompt(AppState& app, AcpSessionState& session, ChatS
 		session.provider_handoff_identity_pending = session.session_id.empty();
 		if (remote) ScheduleChatSave(app, chat, 0.0);
 	}
+	const bool resumed_conversation = !session.goal_internal_session && !chat.native_session_id.empty();
+	session.resumed_prompt = resumed_conversation ? std::move(session.queued_prompt) : std::string{};
+	session.resumed_skill_spans = resumed_conversation ? std::move(session.queued_skill_spans) : std::vector<attached_skills::Span>{};
+	if (std::exchange(session.announce_replacement_session, false)) AppendReplacementSessionEvent(session, chat);
 	session.queued_prompt.clear();
 	session.queued_skill_spans.clear();
 	RevokeSavedImageRetry(session);
@@ -5073,6 +5196,8 @@ bool QueueGoalInternalPrompt(AppState& app, AcpSessionState& session, ChatSessio
 		}
 		remote_stop_deferred = session.remote_stop_pending;
 	}
+	session.goal_review_wait.reset();
+	session.goal_background_work_seen_at.reset();
 	session.queued_prompt = prompt;
 	session.goal_turn_kind = review_turn ? std::string(kGoalTurnKindReview) : std::string(kGoalTurnKindWorkerContinuation);
 	session.goal_turn_model_id = uam::strings::Trim(model_id);
@@ -5206,6 +5331,7 @@ void ClearGoalReviewState(AcpSessionState& session)
 	session.goal_review_user_prompt.clear();
 	session.goal_review_assistant_text.clear();
 	session.goal_review_repair_attempts = 0;
+	session.goal_review_wait.reset();
 	session.goal_review_decision = {};
 }
 

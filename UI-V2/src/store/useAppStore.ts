@@ -58,6 +58,8 @@ import { createUiSlice } from './slices/uiSlice'
 import { createResourceCollectionsSlice } from './slices/resourceCollectionsSlice'
 import type { ResourceCollection } from '../types/resourceCollection'
 import type { AppState } from './storeTypes'
+import { sessionById, upsertSessions } from '../utils/sessionIndex'
+import { draftRecord } from '../utils/draftRecord'
 export type { AppState }
 
 // ---------------------------------------------------------------------------
@@ -418,7 +420,7 @@ function deserializeState(
     timerNotices: cpp.timers?.notices ?? existing.timerNotices,
     shellActionNotification: cpp.shellActionNotification ?? existing.shellActionNotification,
     statusLine: cpp.statusLine ?? existing.statusLine,
-    // Full-state only: absent means no deletion is running, so do not keep the previous value.
+    // Absent or null means no deletion is running, so do not keep the previous value.
     deletionProgress: cpp.deletionProgress,
     pendingDeletion: cpp.pendingDeletion ?? null,
   }
@@ -462,34 +464,31 @@ function applyStatePatch(patch: CppStatePatch, current: AppState): Partial<AppSt
   if (!isNewerStateRevision(nextRevision, current.lastAppliedStateRevision)) return null
 
   const removedChatIds = new Set(patch.removedChatIds ?? [])
-  const existingFoldersById = Object.fromEntries(current.folders.map((folder) => [folder.id, folder]))
-  const existingSessionsById = Object.fromEntries(current.sessions.map((session) => [session.id, session]))
-  const existingProvidersById = Object.fromEntries(current.providers.map((provider) => [provider.id, provider]))
+  const patchedChats = patch.chats ?? []
 
-  const folders = patch.folders
-    ? patch.folders.map((folder) => folderFromCppFolder(folder, existingFoldersById[folder.id]))
-    : current.folders
+  let folders = current.folders
+  if (patch.folders) {
+    const existingFoldersById = Object.fromEntries(current.folders.map((folder) => [folder.id, folder]))
+    folders = patch.folders.map((folder) => folderFromCppFolder(folder, existingFoldersById[folder.id]))
+  }
   const resourceCollections = patch.resourceCollections ?? current.resourceCollections
 
-  const providers = patch.providers
-    ? patch.providers.map((provider) => providerFromCppProvider(provider, existingProvidersById[provider.id]))
-    : current.providers
+  let providers = current.providers
+  if (patch.providers) {
+    const existingProvidersById = Object.fromEntries(current.providers.map((provider) => [provider.id, provider]))
+    providers = patch.providers.map((provider) => providerFromCppProvider(provider, existingProvidersById[provider.id]))
+  }
   const visibleProviders = providers.length > 0
     ? providers
     : [{ id: DEFAULT_PROVIDER_ID }]
 
-  const patchedSessionsById = new Map(current.sessions.filter((session) => !removedChatIds.has(session.id)).map((session) => [session.id, session]))
-  for (const chat of patch.chats ?? []) {
-    patchedSessionsById.set(chat.id, sessionFromCppChat(chat, existingSessionsById[chat.id], visibleProviders))
-  }
+  // Several of these arrive every second while agents stream, so the work follows the chats a patch names, not every chat.
   let sessions = current.sessions
-    .filter((session) => patchedSessionsById.has(session.id))
-    .map((session) => patchedSessionsById.get(session.id)!)
-  for (const chat of patch.chats ?? []) {
-    if (!current.sessions.some((session) => session.id === chat.id)) {
-      sessions.push(patchedSessionsById.get(chat.id)!)
-    }
+  if (removedChatIds.size > 0) {
+    const patchedChatIds = new Set(patchedChats.map((chat) => chat.id))
+    sessions = sessions.filter((session) => !removedChatIds.has(session.id) || patchedChatIds.has(session.id))
   }
+  sessions = upsertSessions(sessions, patchedChats.map((chat) => sessionFromCppChat(chat, sessionById(current.sessions, chat.id), visibleProviders)))
   if (patch.chatOrder) {
     const order = new Map(patch.chatOrder.map((chatId, index) => [chatId, index]))
     sessions = sessions
@@ -497,108 +496,97 @@ function applyStatePatch(patch: CppStatePatch, current: AppState): Partial<AppSt
       .sort((a, b) => (order.get(a.id) ?? Number.MAX_SAFE_INTEGER) - (order.get(b.id) ?? Number.MAX_SAFE_INTEGER))
   }
 
-  const messages = { ...current.messages }
-  const historyStartIndexBySessionId = { ...current.historyStartIndexBySessionId }
+  const messages = draftRecord(current.messages)
+  const historyStartIndexBySessionId = draftRecord(current.historyStartIndexBySessionId)
+  const cliBindingBySessionId = draftRecord(current.cliBindingBySessionId)
+  const acpBindingBySessionId = draftRecord(current.acpBindingBySessionId)
+  const cliTranscriptBySessionId = draftRecord(current.cliTranscriptBySessionId)
+  const goalsByChatId = draftRecord(current.goalsByChatId)
+  const activeGoalIdByChatId = draftRecord(current.activeGoalIdByChatId)
+  const goalModeByChatId = draftRecord(current.goalModeByChatId)
+  const markdownStoreAttachedBySessionId = draftRecord(current.markdownStoreAttachedBySessionId)
+  const repositoryReviewBySessionId = draftRecord(current.repositoryReviewBySessionId)
+  const uamAgentsBySessionId = draftRecord(current.uamAgentsBySessionId)
   for (const chatId of removedChatIds) {
-    delete messages[chatId]
-    delete historyStartIndexBySessionId[chatId]
+    for (const record of [messages, historyStartIndexBySessionId, cliBindingBySessionId, acpBindingBySessionId, cliTranscriptBySessionId, goalsByChatId,
+      activeGoalIdByChatId, goalModeByChatId, markdownStoreAttachedBySessionId, repositoryReviewBySessionId, uamAgentsBySessionId]) record.delete(chatId)
   }
-  for (const chat of patch.chats ?? []) {
-    const retained = reconcileHeldOutboxHistory(chat, messages[chat.id], historyStartIndexBySessionId[chat.id] ?? 0, current.acpBindingBySessionId[chat.id], existingSessionsById[chat.id])
-    if (retained !== undefined) messages[chat.id] = retained
-    else if (messages[chat.id] !== undefined) {
-      delete messages[chat.id]
-      delete historyStartIndexBySessionId[chat.id]
+  for (const chat of patchedChats) {
+    const retained = reconcileHeldOutboxHistory(chat, messages.get(chat.id), historyStartIndexBySessionId.get(chat.id) ?? 0, current.acpBindingBySessionId[chat.id], sessionById(current.sessions, chat.id))
+    if (retained !== undefined) messages.set(chat.id, retained)
+    else if (messages.get(chat.id) !== undefined) {
+      messages.delete(chat.id)
+      historyStartIndexBySessionId.delete(chat.id)
     }
   }
   for (const [chatId, cppMessages] of Object.entries(patch.messagesByChatId ?? {})) {
     if (current.chatSearchNavigation?.chatId === chatId) continue
-    historyStartIndexBySessionId[chatId] = 0
-    messages[chatId] = reconcileCppMessages(chatId, current.messages[chatId], cppMessages, true)
+    historyStartIndexBySessionId.set(chatId, 0)
+    messages.set(chatId, reconcileCppMessages(chatId, current.messages[chatId], cppMessages, true))
   }
 
-  const cliBindingBySessionId = { ...current.cliBindingBySessionId }
-  const acpBindingBySessionId = { ...current.acpBindingBySessionId }
-  const cliTranscriptBySessionId = { ...current.cliTranscriptBySessionId }
-  for (const chatId of removedChatIds) {
-    delete cliBindingBySessionId[chatId]
-    delete acpBindingBySessionId[chatId]
-    delete cliTranscriptBySessionId[chatId]
-  }
-
-  for (const chat of patch.chats ?? []) {
-    const nextCli = cliBindingFromCppChat(chat, cliBindingBySessionId[chat.id])
+  for (const chat of patchedChats) {
+    const nextCli = cliBindingFromCppChat(chat, cliBindingBySessionId.get(chat.id))
     if (nextCli) {
-      cliBindingBySessionId[chat.id] = nextCli
+      cliBindingBySessionId.set(chat.id, nextCli)
       const nextTranscript = normalizeCliTranscript(
-        cliTranscriptBySessionId[chat.id],
+        cliTranscriptBySessionId.get(chat.id),
         nextCli.terminalId,
         nextCli.startupTime
       )
-      if (nextTranscript) cliTranscriptBySessionId[chat.id] = nextTranscript
-      else delete cliTranscriptBySessionId[chat.id]
+      if (nextTranscript) cliTranscriptBySessionId.set(chat.id, nextTranscript)
+      else cliTranscriptBySessionId.delete(chat.id)
     }
 
     if (chat.acpSession) {
-      acpBindingBySessionId[chat.id] = acpBindingFromCppChat(chat, acpBindingBySessionId[chat.id])
+      acpBindingBySessionId.set(chat.id, acpBindingFromCppChat(chat, acpBindingBySessionId.get(chat.id)))
     }
-  }
 
-  // Patch goal data
-  const goalsByChatId = { ...current.goalsByChatId }
-  const activeGoalIdByChatId = { ...current.activeGoalIdByChatId }
-  for (const chatId of removedChatIds) {
-    delete goalsByChatId[chatId]
-    delete activeGoalIdByChatId[chatId]
-  }
-  for (const chat of patch.chats ?? []) {
     if (chat.activeGoalId !== undefined) {
-      activeGoalIdByChatId[chat.id] = chat.activeGoalId
+      activeGoalIdByChatId.set(chat.id, chat.activeGoalId)
     }
     // Unlike a full load, a patch records [] for a chat without goals so earlier goals are cleared.
-    goalsByChatId[chat.id] = (chat.goals ?? []).map((cppGoal) => mapCppGoal(chat.id, cppGoal))
+    if (chat.goals?.length || goalsByChatId.get(chat.id)?.length !== 0) {
+      goalsByChatId.set(chat.id, (chat.goals ?? []).map((cppGoal) => mapCppGoal(chat.id, cppGoal)))
+    }
   }
 
   const activeSessionId =
     patch.selectedChatId !== undefined
-      ? patch.selectedChatId && sessions.some((session) => session.id === patch.selectedChatId)
+      ? patch.selectedChatId && sessionById(sessions, patch.selectedChatId)
         ? patch.selectedChatId
         : null
       : current.activeSessionId === null
         ? null
-        : sessions.some((session) => session.id === current.activeSessionId)
+        : sessionById(sessions, current.activeSessionId)
           ? current.activeSessionId
           : sessions[0]?.id ?? null
 
   const sessionsWithPendingCodexOptions = applyPendingCodexOptions(sessions)
-  const goalModeByChatId = withoutDeletedKeys(current.goalModeByChatId, removedChatIds)
-  const markdownStoreAttachedBySessionId = withoutDeletedKeys(current.markdownStoreAttachedBySessionId, removedChatIds)
-  const repositoryReviewBySessionId = withoutDeletedKeys(current.repositoryReviewBySessionId, removedChatIds)
-  const uamAgentsBySessionId = withoutDeletedKeys(current.uamAgentsBySessionId, removedChatIds)
   const historyReadMaps = historyReadMapsWithout(current, removedChatIds)
 
   return {
     folders,
     resourceCollections,
     sessions: sameArrayEntries(current.sessions, sessionsWithPendingCodexOptions) ? current.sessions : sessionsWithPendingCodexOptions,
-    messages: sameRecordEntries(current.messages, messages) ? current.messages : messages,
-    historyStartIndexBySessionId,
+    messages: messages.result(),
+    historyStartIndexBySessionId: historyStartIndexBySessionId.result(),
     ...historyReadMaps,
     chatSearchNavigation: current.chatSearchNavigation && removedChatIds.has(current.chatSearchNavigation.chatId) ? null : current.chatSearchNavigation,
-    goalsByChatId: sameRecordEntries(current.goalsByChatId, goalsByChatId) ? current.goalsByChatId : goalsByChatId,
-    activeGoalIdByChatId: sameRecordEntries(current.activeGoalIdByChatId, activeGoalIdByChatId) ? current.activeGoalIdByChatId : activeGoalIdByChatId,
-    goalModeByChatId: sameRecordEntries(current.goalModeByChatId, goalModeByChatId) ? current.goalModeByChatId : goalModeByChatId,
-    markdownStoreAttachedBySessionId: sameRecordEntries(current.markdownStoreAttachedBySessionId, markdownStoreAttachedBySessionId) ? current.markdownStoreAttachedBySessionId : markdownStoreAttachedBySessionId,
-    repositoryReviewBySessionId: sameRecordEntries(current.repositoryReviewBySessionId, repositoryReviewBySessionId) ? current.repositoryReviewBySessionId : repositoryReviewBySessionId,
+    goalsByChatId: goalsByChatId.result(),
+    activeGoalIdByChatId: activeGoalIdByChatId.result(),
+    goalModeByChatId: goalModeByChatId.result(),
+    markdownStoreAttachedBySessionId: markdownStoreAttachedBySessionId.result(),
+    repositoryReviewBySessionId: repositoryReviewBySessionId.result(),
     providers,
     providerModelCatalogs: patch.providerModelCatalogs ?? current.providerModelCatalogs,
     startupNativeImports: patch.startupNativeImports ?? current.startupNativeImports,
     activeSessionId,
     lastAppliedStateRevision: nextRevision,
     theme: patch.settings?.theme ?? current.theme,
-    cliBindingBySessionId: sameRecordEntries(current.cliBindingBySessionId, cliBindingBySessionId) ? current.cliBindingBySessionId : cliBindingBySessionId,
-    acpBindingBySessionId: sameRecordEntries(current.acpBindingBySessionId, acpBindingBySessionId) ? current.acpBindingBySessionId : acpBindingBySessionId,
-    cliTranscriptBySessionId: sameRecordEntries(current.cliTranscriptBySessionId, cliTranscriptBySessionId) ? current.cliTranscriptBySessionId : cliTranscriptBySessionId,
+    cliBindingBySessionId: cliBindingBySessionId.result(),
+    acpBindingBySessionId: acpBindingBySessionId.result(),
+    cliTranscriptBySessionId: cliTranscriptBySessionId.result(),
     memoryEnabledDefault: patch.settings?.memoryEnabledDefault ?? current.memoryEnabledDefault,
     memoryLevelDefault: patch.settings?.memoryLevelDefault ?? (patch.settings?.memoryEnabledDefault === undefined ? current.memoryLevelDefault : patch.settings.memoryEnabledDefault ? 'strict' : 'off'),
     memoryIdleDelaySeconds: patch.settings?.memoryIdleDelaySeconds ?? current.memoryIdleDelaySeconds,
@@ -675,7 +663,7 @@ function applyStatePatch(patch: CppStatePatch, current: AppState): Partial<AppSt
     branchSwitchSystems: patch.settings?.branchSwitchSystems ?? current.branchSwitchSystems,
     hostScopedSettings: patch.settings?.hostScopedSettings ?? current.hostScopedSettings,
     hostScopedSettingsValues: patch.settings?.hostScopedSettingsValues ?? current.hostScopedSettingsValues,
-    uamAgentsBySessionId: sameRecordEntries(current.uamAgentsBySessionId, uamAgentsBySessionId) ? current.uamAgentsBySessionId : uamAgentsBySessionId,
+    uamAgentsBySessionId: uamAgentsBySessionId.result(),
     shellActions: patch.shellActions ?? current.shellActions,
     computePools: patch.settings?.computePools ?? current.computePools,
     computePoolUsage: patch.computePoolUsage ?? current.computePoolUsage,
@@ -686,7 +674,8 @@ function applyStatePatch(patch: CppStatePatch, current: AppState): Partial<AppSt
     timerNotices: patch.timers?.notices ?? current.timerNotices,
     shellActionNotification: patch.shellActionNotification ?? current.shellActionNotification,
     statusLine: patch.statusLine ?? current.statusLine,
-    // null clears it; only an absent value keeps the current one.
+    // null clears these; only an absent value keeps the current one.
+    deletionProgress: patch.deletionProgress === undefined ? current.deletionProgress : patch.deletionProgress ?? undefined,
     pendingDeletion: patch.pendingDeletion === undefined ? current.pendingDeletion : patch.pendingDeletion,
   }
 }
@@ -724,10 +713,9 @@ export const useAppStore = create<AppState>((set, get) => {
 
     set((state) => {
       let nextTranscripts = state.cliTranscriptBySessionId
-      const liveSessionIds = new Set(state.sessions.map((session) => session.id))
 
       for (const [sessionId, pending] of entries) {
-        if (!liveSessionIds.has(sessionId)) continue
+        if (!sessionById(state.sessions, sessionId)) continue
         const chunk = pending.chunks.join('')
         if (!chunk) continue
         if (!cliOutputMatchesBinding(state.cliBindingBySessionId[sessionId], pending.terminalId, pending.startupTime)) {
@@ -766,14 +754,14 @@ export const useAppStore = create<AppState>((set, get) => {
 
     set((state) => {
       let nextMessages = state.messages
-      const liveSessionIds = new Set(state.sessions.map((session) => session.id))
 
       for (const [chatId, pending] of entries) {
-        if (!liveSessionIds.has(chatId)) continue
+        const session = sessionById(state.sessions, chatId)
+        if (!session) continue
         if (state.chatSearchNavigation?.chatId === chatId) continue
         // An unopened chat with saved history stays unloaded: a fragment would make streamDone read and keep its
         // latest page for the rest of the session. Opening it reads history, which already holds the streamed text.
-        if (nextMessages[chatId] === undefined && (state.sessions.find((session) => session.id === chatId)?.messageCount ?? 0) > 0) continue
+        if (nextMessages[chatId] === undefined && (session.messageCount ?? 0) > 0) continue
         const existingMessages = nextMessages[chatId] ?? []
         let lastMessage = existingMessages[existingMessages.length - 1]
         const token = pending.token
@@ -782,7 +770,7 @@ export const useAppStore = create<AppState>((set, get) => {
         const lastAbsoluteIndex = historyStartIndex + existingMessages.length - 1
         // A bounded historical page cannot absorb tokens from another part of the transcript.
         if (historyStartIndex > 0 && (currentAssistantIndex < lastAbsoluteIndex || currentAssistantIndex > lastAbsoluteIndex + 1 ||
-            (currentAssistantIndex === lastAbsoluteIndex + 1 && lastAbsoluteIndex + 1 < (state.sessions.find((session) => session.id === chatId)?.messageCount ?? 0)))) continue
+            (currentAssistantIndex === lastAbsoluteIndex + 1 && lastAbsoluteIndex + 1 < (session.messageCount ?? 0)))) continue
         const lastMessageIsCurrentAssistant = lastMessage?.streamMessageIndex === undefined
           ? currentAssistantIndex === lastAbsoluteIndex
           : lastMessage.streamMessageIndex === currentAssistantIndex
@@ -791,13 +779,14 @@ export const useAppStore = create<AppState>((set, get) => {
 
         if (lastMessage?.role === 'assistant' && !lastMessage.isStreaming && !state.acpBindingBySessionId[chatId]?.processing) continue
 
+        const updatedMessages = [...existingMessages]
         if (!lastMessage || lastMessage.role !== 'assistant' || (!lastMessageIsPlaceholder && !lastMessageIsCurrentAssistant)) {
           const placeholder: Message = {
             id: `stream-${chatId}-${Date.now()}-${existingMessages.length}`,
             sessionId: chatId,
             role: 'assistant',
             content: '',
-            providerId: state.sessions.find((session) => session.id === chatId)?.providerId,
+            providerId: session.providerId,
             thoughts: '',
             planSummary: '',
             planEntries: [],
@@ -809,14 +798,9 @@ export const useAppStore = create<AppState>((set, get) => {
             streamMessageIndex: pending.messageIndex,
           }
           lastMessage = placeholder
-          const updatedMessages = [...existingMessages, placeholder]
-          if (nextMessages === state.messages) {
-            nextMessages = { ...state.messages }
-          }
-          nextMessages[chatId] = updatedMessages
+          updatedMessages.push(placeholder)
         }
 
-        const updatedMessages = [...(nextMessages[chatId] ?? existingMessages)]
         updatedMessages[updatedMessages.length - 1] = {
           ...lastMessage,
           content: (lastMessage as Message).content + token,
@@ -1059,11 +1043,11 @@ export const useAppStore = create<AppState>((set, get) => {
       )
       const appendedTurnMessages = Boolean(
         activeBindingBefore?.processing && activeBindingAfter?.processing &&
-        (get().sessions.find((session) => session.id === activeChatId)?.messageCount ?? 0) >
-          (current.sessions.find((session) => session.id === activeChatId)?.messageCount ?? 0)
+        (sessionById(get().sessions, activeChatId)?.messageCount ?? 0) >
+          (sessionById(current.sessions, activeChatId)?.messageCount ?? 0)
       )
-      const activeSessionBefore = current.sessions.find((session) => session.id === activeChatId)
-      const activeSessionAfter = get().sessions.find((session) => session.id === activeChatId)
+      const activeSessionBefore = sessionById(current.sessions, activeChatId)
+      const activeSessionAfter = sessionById(get().sessions, activeChatId)
       // External history imports publish summaries. Refresh an already loaded idle
       // transcript when its count or content digest changes, just as turn completion does.
       const refreshedIdleHistory = Boolean(
@@ -1231,7 +1215,7 @@ export const useAppStore = create<AppState>((set, get) => {
       const next = applyStatePatch(patch, current)
       if (next) {
         set(current.reconcileMemorySettingsProjection(next, patch.settings))
-        if (next.theme) {
+        if (patch.settings?.theme && next.theme) {
           persistTheme(next.theme, get().customThemes)
         }
         reloadActiveTranscriptIfChanged(current, Boolean(current.activeSessionId && patch.messagesByChatId?.[current.activeSessionId]))
@@ -1348,7 +1332,7 @@ export const useAppStore = create<AppState>((set, get) => {
         case 'streamToken':
           {
             const { chatId, token, messageIndex } = msg
-            const session = get().sessions.find((s) => s.id === chatId)
+            const session = sessionById(get().sessions, chatId)
             if (!session) break
             // Not buffered either: a history page arriving before the flush already holds this text and would show it twice.
             if (get().messages[chatId] === undefined && (session.messageCount ?? 0) > 0) break
@@ -1365,7 +1349,7 @@ export const useAppStore = create<AppState>((set, get) => {
         case 'streamDone':
           {
             const { chatId } = msg
-            const session = get().sessions.find((s) => s.id === chatId)
+            const session = sessionById(get().sessions, chatId)
             if (!session) break
 
             flushPendingStreamTokens()

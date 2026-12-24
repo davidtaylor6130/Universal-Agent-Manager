@@ -61,6 +61,30 @@ describe('Sidebar', () => {
     } finally { act(() => root.unmount()) }
   })
 
+  it('shows a deletion that goes on for a while and leaves without a message when it ends', async () => {
+    vi.useFakeTimers()
+    const host = document.createElement('div'), root = createRoot(host)
+    const row = () => host.querySelector('[data-testid="sidebar-deletion-progress"]')
+    act(() => root.render(<Sidebar />))
+    try {
+      // A quick deletion never shows the row.
+      act(() => useAppStore.setState({ deletionProgress: { completed: 0, total: 1 } }))
+      await act(async () => { await vi.advanceTimersByTimeAsync(400) })
+      act(() => useAppStore.setState({ deletionProgress: undefined }))
+      await act(async () => { await vi.advanceTimersByTimeAsync(400) })
+      expect(row()).toBeNull()
+      act(() => useAppStore.setState({ deletionProgress: { completed: 1, total: 12 } }))
+      await act(async () => { await vi.advanceTimersByTimeAsync(400) })
+      act(() => useAppStore.setState({ deletionProgress: { completed: 3, total: 12, currentLabel: 'alpha' } }))
+      expect(row()).toBeNull()
+      await act(async () => { await vi.advanceTimersByTimeAsync(100) })
+      expect(row()?.querySelector('[role="progressbar"]')?.getAttribute('aria-valuenow')).toBe('3')
+      expect(row()?.textContent).toBe('Deleting · 3 of 12 removedalpha')
+      act(() => useAppStore.setState({ deletionProgress: undefined }))
+      expect(row()).toBeNull()
+    } finally { act(() => root.unmount()); vi.useRealTimers() }
+  })
+
   it('offers a provider turned off on this computer while another computer has it on', () => {
     const off = (executionHostId: string) => ({ providerId: 'antigravity-cli', executionHostId, enabled: false })
     const executionHosts = useAppStore.getState().executionHosts
