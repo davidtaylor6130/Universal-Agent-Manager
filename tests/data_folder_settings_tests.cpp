@@ -196,6 +196,10 @@ UAM_TEST(DataFolderSettingsStartupCapturesOverrideBeforeEffectiveExport)
 	const auto forwarded = source.find("ShellActionService::QueueLaunchRequest(", initialize);
 	const auto root_lock = source.find("m_dataRootLock =", forwarded);
 	UAM_ASSERT(forwarded != std::string::npos && root_lock != std::string::npos && forwarded < root_lock && root_lock < captured);
+	// Requests are leftovers only if they were there before this launch queued its own.
+	const auto leftovers = source.find("ShellActionService::PendingRequestNames(", initialize);
+	const auto held = source.find("ShellActionService::HoldLeftoverRequests(", captured);
+	UAM_ASSERT(leftovers < forwarded && held != std::string::npos);
 }
 
 #if !defined(_WIN32)

@@ -581,6 +581,7 @@ namespace
 		c.routing_reservation_pending = true; c.routing_reservation_runner_version = "1.2.3"; c.routing_identity_current_format = true;
 		c.claude_quota_continuation.id = "quota-1"; c.claude_quota_continuation.state = "waiting";
 		c.remote_claude_session_unstarted = c.remote_turn_reconnect_pending = c.remote_process_exists = c.remote_prompt_image_supported = true;
+		c.claude_named_session = "session-1 /home/fixture/.claude";
 		c.remote_structured_protocol = "claude-stream-json"; c.remote_manual_compaction_pending = true; c.remote_manual_compaction_boundary_json = "{\"a\":1}";
 		c.remote_stop_cleanup_pending = c.remote_restart_pending = c.remote_recovery_enabled = true; c.remote_recovery_state = "recovering";
 		c.remote_process_control_token = "token-1"; c.remote_launch_agent_policy = uam::AcpRemoteLaunchAgentPolicy{"token-1", "reviewer", "snapshot", "read"};
@@ -1043,6 +1044,30 @@ UAM_TEST(BoundedFileReadRefusesOversizedFileBeforeReadingIt)
 	UAM_ASSERT(missing.status == uam::io::BoundedReadStatus::Unreadable);
 }
 
+UAM_TEST(TemporaryFileContinuesTheStartOfAnExistingFile)
+{
+	TempDir temp("uam-atomic-prefix");
+	const fs::path source = temp.root / "source.json";
+	std::string text;
+	for (int index = 0; index < 400000; ++index) text += std::to_string(index) + ",";
+	UAM_ASSERT(uam::io::WriteTextFile(source, text));
+	const uam::io::AtomicTempProducer tail = [](const std::function<bool(std::string_view)>& append) { return append("tail"); };
+	for (const std::size_t bytes : {std::size_t{0}, std::size_t{1}, std::size_t{4096}, std::size_t{1024 * 1024 + 7}, text.size()})
+	{
+		const fs::path file = temp.root / "copy.tmp";
+		uam::io::AtomicWriteResult result;
+		UAM_ASSERT(uam::io::WriteAndSyncAtomicTemp(file, tail, {}, result, {source, bytes}));
+		UAM_ASSERT_EQ(uam::io::ReadTextFile(file), text.substr(0, bytes) + "tail");
+		UAM_ASSERT(uam::paths::RemoveFileNoThrow(file));
+	}
+	// A source that no longer holds the whole start is refused, never padded.
+	uam::io::AtomicWriteResult result;
+	UAM_ASSERT(!uam::io::WriteAndSyncAtomicTemp(temp.root / "short.tmp", tail, {}, result, {source, text.size() + 1}));
+	UAM_ASSERT(!result.error.empty());
+	UAM_ASSERT(!uam::io::WriteAndSyncAtomicTemp(temp.root / "missing.tmp", tail, {}, result, {temp.root / "missing.json", 1}));
+	UAM_ASSERT_EQ(uam::io::ReadTextFile(source), text);
+}
+
 UAM_TEST(ChatRepositoryRefusesOversizedChatWithoutChangingItsFiles)
 {
 	TempDir temp("uam-chat-oversized");
@@ -1354,6 +1379,119 @@ UAM_TEST(QueueJournalRejectsStaleFullAndPreparedSavesWithoutRevivingConsumedInpu
 	UAM_ASSERT(fs::exists(temp.root / "queue-outboxes" / (chat.id + ".json")));
 	// The retained record is consumed by the marker in primary storage, not by deleting it.
 	UAM_ASSERT_EQ(loaded->acp_queue_storage_revision, before_dispatch.acp_queue_storage_revision);
+}
+
+UAM_TEST(QueueJournalChatRecoversFromBackupWhenItsSavedFileIsLost)
+{
+	for (const bool missing_primary : {false, true})
+		for (const bool include_messages : {false, true})
+		{
+			TempDir temp("uam-queue-journal-backup-recovery");
+			ChatSession chat = QueueJournalFixture(temp.root);
+			UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat));
+			chat.acp_queued_prompts.front().text = "First edit";
+			UAM_ASSERT(ChatRepository::SaveQueuedPromptOutbox(temp.root, chat));
+			// The newer save has another native session and queue revision, so the backup matches the journal on neither.
+			chat.native_session_id = "native-newer";
+			UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat));
+			chat.acp_queued_prompts.front().text = "Newest queued edit";
+			UAM_ASSERT(ChatRepository::SaveQueuedPromptOutbox(temp.root, chat));
+			const fs::path primary = AppPaths::UamChatFilePath(temp.root, chat.id);
+			const std::string backup = ReadFile(uam::io::MakeBackupPath(primary));
+			if (missing_primary) UAM_ASSERT(fs::remove(primary));
+			else UAM_ASSERT(uam::io::WriteTextFile(primary, "{"));
+
+			std::string warning;
+			const std::vector<ChatSession> listed = include_messages ? ChatRepository::LoadLocalChats(temp.root, &warning)
+			                                                         : ChatRepository::LoadLocalChatSummaries(temp.root, &warning);
+			UAM_ASSERT_EQ(warning, std::string());
+			UAM_ASSERT_EQ(listed.size(), std::size_t{1});
+			UAM_ASSERT_EQ(ReadFile(uam::io::MakeBackupPath(primary)), backup);
+			std::optional<ChatSession> opened = ChatRepository::LoadLocalChat(temp.root, chat.id);
+			UAM_ASSERT(opened.has_value());
+			UAM_ASSERT_EQ(opened->messages, chat.messages);
+			UAM_ASSERT_EQ(opened->native_session_id, std::string("native-newer"));
+			UAM_ASSERT_EQ(opened->acp_queued_prompts.size(), std::size_t{1});
+			UAM_ASSERT_EQ(opened->acp_queued_prompts.front().text, std::string("Newest queued edit"));
+			UAM_ASSERT(opened->acp_queue_held && !opened->acp_queue_storage_error); // Shown, never sent on its own.
+			opened->title = "Saved after recovery";
+			UAM_ASSERT(ChatRepository::SaveChat(temp.root, *opened));
+			UAM_ASSERT_EQ(ChatRepository::LoadLocalChat(temp.root, chat.id)->title, std::string("Saved after recovery"));
+		}
+}
+
+UAM_TEST(QueueJournalOpenChatSavesAgainAfterItsSavedFileIsLost)
+{
+	for (const bool missing_primary : {false, true})
+	{
+		TempDir temp("uam-queue-journal-lost-primary");
+		ChatSession chat = QueueJournalFixture(temp.root);
+		UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat));
+		UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat));
+		chat.acp_queued_prompts.front().text = "Queued edit";
+		UAM_ASSERT(ChatRepository::SaveQueuedPromptOutbox(temp.root, chat));
+		const fs::path primary = AppPaths::UamChatFilePath(temp.root, chat.id);
+		const std::string backup = ReadFile(uam::io::MakeBackupPath(primary));
+		if (missing_primary)
+		{
+			UAM_ASSERT(fs::remove(primary));
+			bool full_save_required = false;
+			UAM_ASSERT(!ChatRepository::SaveQueuedPromptOutbox(temp.root, chat, &full_save_required));
+			UAM_ASSERT(full_save_required);
+		}
+		else UAM_ASSERT(uam::io::WriteTextFile(primary, "{"));
+		ChatSession stale = chat;
+		stale.acp_queue_storage_revision = "another-revision";
+		UAM_ASSERT(!ChatRepository::SaveChat(temp.root, stale)); // Only the chat that carries this journal may replace it.
+		chat.messages.push_back(Message{MessageRole::User, "Newest message"});
+		UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat));
+		UAM_ASSERT_EQ(ReadFile(uam::io::MakeBackupPath(primary)), backup); // The damaged file never replaces the good backup.
+		const std::optional<ChatSession> saved = ChatRepository::LoadLocalChat(temp.root, chat.id);
+		UAM_ASSERT(saved.has_value() && !saved->acp_queue_storage_error);
+		UAM_ASSERT_EQ(saved->messages, chat.messages);
+		UAM_ASSERT_EQ(saved->acp_queued_prompts.front().text, std::string("Queued edit"));
+	}
+}
+
+UAM_TEST(QueueJournalRecoveryKeepsASavedFileThatIsStillJson)
+{
+	TempDir temp("uam-queue-journal-unloadable-primary");
+	ChatSession chat = QueueJournalFixture(temp.root);
+	UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat));
+	UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat));
+	chat.acp_queued_prompts.front().text = "Queued edit";
+	UAM_ASSERT(ChatRepository::SaveQueuedPromptOutbox(temp.root, chat));
+	const fs::path primary = AppPaths::UamChatFilePath(temp.root, chat.id);
+	const std::string backup = ReadFile(uam::io::MakeBackupPath(primary));
+	// Valid JSON that this version refuses to load, as a later version could leave behind.
+	nlohmann::json newer = nlohmann::json::parse(ReadFile(primary));
+	newer["messages"][0]["attachments"] = nlohmann::json::array({{{"source", "from-a-later-version"}}});
+	newer["messages"][0]["content"] = "Newest text";
+	UAM_ASSERT(uam::io::WriteTextFile(primary, newer.dump()));
+	UAM_ASSERT(uam::io::WriteTextFile(uam::io::MakeBackupPath(primary), backup));
+	(void)ChatRepository::LoadLocalChats(temp.root);
+	UAM_ASSERT_EQ(ReadFile(primary), newer.dump());
+	UAM_ASSERT_EQ(ReadFile(uam::io::MakeBackupPath(primary)), backup);
+}
+
+UAM_TEST(BackgroundSavesNeverReplaceTheGoodBackupWithADamagedFile)
+{
+	TempDir temp("uam-background-save-damaged-primary");
+	ChatSession chat = QueueJournalFixture(temp.root);
+	UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat));
+	UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat));
+	const fs::path primary = AppPaths::UamChatFilePath(temp.root, chat.id);
+	const std::string backup = ReadFile(uam::io::MakeBackupPath(primary));
+	UAM_ASSERT(uam::io::WriteTextFile(primary, "{"));
+	UAM_ASSERT(uam::io::WriteTextFile(uam::io::MakeBackupPath(primary), backup));
+	chat.messages.push_back(Message{MessageRole::User, "Newest message"});
+	const auto prepared = ChatRepository::PrepareChatSave(temp.root, chat);
+	UAM_ASSERT(prepared != nullptr);
+	UAM_ASSERT(ChatRepository::PublishPreparedChatSave(prepared));
+	UAM_ASSERT_EQ(ReadFile(uam::io::MakeBackupPath(primary)), backup);
+	const std::optional<ChatSession> saved = ChatRepository::LoadLocalChat(temp.root, chat.id);
+	UAM_ASSERT(saved.has_value());
+	UAM_ASSERT_EQ(saved->messages, chat.messages);
 }
 
 UAM_TEST(QueueJournalCorruptionHoldsRecoveryWithoutProviderDispatch)
@@ -2474,6 +2612,19 @@ UAM_TEST(ColdPromptCompletionParsingFailureRespondsOnceBeforeDeferral)
 	UAM_ASSERT_EQ(callback->successes, 1);
 }
 
+UAM_TEST(RepositoryRepliesReplaceBytesThatAreNotUtf8InsteadOfFailing)
+{
+	using namespace uam::query_handler_async;
+	const AsyncCefResult shown = AsyncDisplaySuccess({{"diff", "-caf\xE9\n+caf\xC3\xA9"}});
+	UAM_ASSERT(shown.ok);
+	UAM_ASSERT_EQ(nlohmann::json::parse(shown.body)["diff"].get<std::string>(), std::string("-caf\xEF\xBF\xBD\n+caf\xC3\xA9"));
+	// Text the person can edit and save back is never altered this way.
+	bool refused = false;
+	try { (void)AsyncSuccess({{"content", "caf\xE9"}}); }
+	catch (const nlohmann::json::exception&) { refused = true; }
+	UAM_ASSERT(refused);
+}
+
 UAM_TEST(ColdPromptPreparationStopAndOldCompletionCannotReleaseNewAdmission)
 {
 	TempDir temp("uam-cold-prompt-stop");
@@ -3356,8 +3507,13 @@ UAM_TEST(WorktreeRetentionInspectionPreservesReferencesDirtyFilesAndBranches)
 	fs::last_write_time(worktree, old);
 	UAM_ASSERT(!service.RemoveRetentionCandidate(app.data_root, repo, eligible, {worktree}, *cleanup));
 	UAM_ASSERT(!service.RemoveRetentionCandidate(app.data_root, repo, eligible, {}, *cleanup, canceled.get_token()));
-	UAM_ASSERT(service.RemoveRetentionCandidate(app.data_root, repo, eligible, {}, *cleanup));
-	UAM_ASSERT(!fs::exists(worktree));
+	// The move is all that needs the gate; the files are deleted after it was released.
+	fs::path tombstone;
+	UAM_ASSERT(service.RemoveRetentionCandidate(app.data_root, repo, eligible, {}, *cleanup, {}, 14, &tombstone));
+	UAM_ASSERT(!fs::exists(worktree) && fs::exists(tombstone / "app.txt"));
+	cleanup.reset();
+	UAM_ASSERT(uam::FinishWorktreeTombstone(tombstone, {}));
+	UAM_ASSERT(!fs::exists(tombstone));
 	UAM_ASSERT(RunGitForTest(repo, "show-ref --verify " + ShellQuoteForTest("refs/heads/" + chat.workspace_branch_name)));
 }
 

@@ -183,6 +183,33 @@ namespace
 		return found == values.end() ? -1 : static_cast<int>(std::ranges::distance(values.begin(), found));
 	}
 
+	/// <summary>
+	/// The chat's place in the list, or -1. Most lookups ask for the same few chats while the list stands still, so the
+	/// place found last time is tried first; it only counts if that chat still sits there.
+	/// </summary>
+	int IndexOfChat(const uam::AppState& app, const std::string& chat_id)
+	{
+		constexpr std::size_t kMaxRememberedPlaces = 16384;
+		thread_local std::unordered_map<std::string, std::size_t> places;
+		const std::vector<ChatSession>& chats = app.chats.items();
+		if (chat_id.empty() || chats.empty()) return -1;
+		const auto known = places.find(chat_id);
+		if (known != places.end() && known->second < chats.size() && chats[known->second].id == chat_id) return static_cast<int>(known->second);
+		const int index = FindIndexById(chats, chat_id);
+		if (index < 0)
+		{
+			if (known != places.end()) places.erase(known);
+			return -1;
+		}
+		if (known != places.end()) known->second = static_cast<std::size_t>(index);
+		else
+		{
+			if (places.size() >= kMaxRememberedPlaces) places.clear();
+			places.emplace(chat_id, static_cast<std::size_t>(index));
+		}
+		return index;
+	}
+
 	template <typename Range> auto* PointerOrNull(Range& values, decltype(values.begin()) found)
 	{
 		return found == values.end() ? nullptr : &*found;
@@ -297,7 +324,7 @@ void ChatDomainService::EnsureNewChatFolderSelection(uam::AppState& app) const
 
 void ChatDomainService::NormalizeChatFolderAssignments(uam::AppState& app) const
 {
-	for (ChatSession& chat : app.chats)
+	for (ChatSession& chat : app.chats.EditAll())
 	{
 		if (!chat.folder_id.empty() || uam::strings::IsBlank(chat.workspace_directory))
 		{
@@ -376,17 +403,19 @@ std::string ChatDomainService::ChatTitleOrFallback(const ChatSession& chat) cons
 
 int ChatDomainService::FindChatIndexById(const uam::AppState& app, const std::string& chat_id) const
 {
-	return FindIndexById(app.chats, uam::strings::Trim(chat_id));
+	return IndexOfChat(app, uam::strings::Trim(chat_id));
 }
 
 const ChatSession* ChatDomainService::FindChatById(const uam::AppState& app, const std::string& chat_id) const
 {
-	return PointerOrNull(app.chats, FindById(app.chats, uam::strings::Trim(chat_id)));
+	const int index = IndexOfChat(app, uam::strings::Trim(chat_id));
+	return index < 0 ? nullptr : &app.chats[static_cast<std::size_t>(index)];
 }
 
 ChatSession* ChatDomainService::FindChatById(uam::AppState& app, const std::string& chat_id) const
 {
-	return const_cast<ChatSession*>(FindChatById(static_cast<const uam::AppState&>(app), chat_id));
+	const ChatSession* chat = FindChatById(static_cast<const uam::AppState&>(app), chat_id);
+	return chat != nullptr ? &app.chats.Edit(*chat) : nullptr;
 }
 
 const ChatSession* ChatDomainService::FindChatByNativeSessionId(const uam::AppState& app, const std::string& native_session_id) const
@@ -434,7 +463,8 @@ const ChatSession* ChatDomainService::FindChatByNativeSessionId(const uam::AppSt
 
 ChatSession* ChatDomainService::FindChatByNativeSessionId(uam::AppState& app, const std::string& native_session_id) const
 {
-	return const_cast<ChatSession*>(FindChatByNativeSessionId(static_cast<const uam::AppState&>(app), native_session_id));
+	const ChatSession* chat = FindChatByNativeSessionId(static_cast<const uam::AppState&>(app), native_session_id);
+	return chat != nullptr ? &app.chats.Edit(*chat) : nullptr;
 }
 
 ChatSession* ChatDomainService::SelectedChat(uam::AppState& app) const
@@ -483,7 +513,13 @@ void ChatDomainService::SelectRememberedOrFirstChat(uam::AppState& app) const
 		preferred_index = FindChatIndexById(app, app.settings.last_selected_chat_id);
 	}
 
+	app.chat_selection_pending = false;
 	SetSelectedChatIndexOrNearest(app, preferred_index);
+}
+
+void ChatDomainService::SortChatsByRecent(uam::AppState& app) const
+{
+	app.chats.Arrange([this](std::vector<ChatSession>& chats) { SortChatsByRecent(chats); });
 }
 
 void ChatDomainService::SortChatsByRecent(std::vector<ChatSession>& chats) const
@@ -673,6 +709,8 @@ void ChatDomainService::RefreshRememberedSelection(uam::AppState& app) const
 		return;
 	}
 
+	// Before startup has chosen a chat, nothing selected says nothing about the last one.
+	if (app.chat_selection_pending && app.selected_chat_index < 0) return;
 	app.settings.last_selected_chat_id = SelectedChatId(app);
 }
 
@@ -1020,6 +1058,7 @@ bool ChatDomainService::CreateBranchFromMessage(uam::AppState& app, const std::s
 	branch.model_id = source.model_id;
 	branch.reviewer_model_id = source.reviewer_model_id;
 	branch.reasoning_effort = source.reasoning_effort;
+	branch.provider_option_choices = source.provider_option_choices;
 	branch.service_tier = source.service_tier;
 	branch.service_tier_explicit = source.service_tier_explicit;
 	branch.extra_flags = source.extra_flags;
@@ -1101,24 +1140,39 @@ bool ChatDomainService::CreateBranchFromMessage(uam::AppState& app, const std::s
 	if (prepared_originals && !prepared_originals->ApplyTo(branch, app.status_line))
 		return false;
 	std::string original_ack_warning;
+	std::string branch_base_warning;
 	branch.updated_at = uam::time::TimestampNow();
 	branch.interaction_at = uam::time::InteractionTimestampNow();
 	branch.last_opened_at = branch.updated_at;
 	branch.title = BranchTitleFromMessage(branch.messages.back().content);
 	if (branch_from_git_worktree)
 	{
-		std::string checkpoint_sha = source.workspace_base_ref;
-		for (int previous = message_index - 1; previous >= 0; --previous)
+		// Newest first: where the worktree was when this message was sent, or else when the turn before it finished. Anything
+		// older can miss commits, so the branch then says so.
+		std::vector<std::string> starts;
+		std::size_t exact_starts = 0;
+		bool passed_a_turn = false;
+		for (int index = message_index; index >= 0; --index)
 		{
-			if ((*source_messages)[previous].role == MessageRole::Assistant &&
-			    !(*source_messages)[previous].checkpoint_sha.empty())
-			{
-				checkpoint_sha = (*source_messages)[previous].checkpoint_sha;
-				break;
-			}
+			const Message& message = (*source_messages)[index];
+			const bool finished_turn = message.role == MessageRole::Assistant;
+			if (finished_turn && index == message_index) continue;
+			const std::string& recorded = !message.workspace_head_sha.empty() || !finished_turn ? message.workspace_head_sha : message.checkpoint_sha;
+			if (!recorded.empty()) starts.push_back(recorded);
+			if (!passed_a_turn) exact_starts = starts.size();
+			passed_a_turn = passed_a_turn || finished_turn;
 		}
-		const uam::GitWorktreeOperationResult created =
-		    uam::IsolationProviderFor(app, source).CreateBranchIsolation(app, source, branch, checkpoint_sha);
+		starts.push_back(source.workspace_base_ref);
+		if (!passed_a_turn) exact_starts = starts.size();
+		uam::GitWorktreeOperationResult created;
+		std::size_t used = 0;
+		for (; used < starts.size(); ++used)
+		{
+			created = uam::IsolationProviderFor(app, source).CreateBranchIsolation(app, source, branch, starts[used]);
+			if (created.ok || !created.base_unavailable) break;
+		}
+		if (created.ok && used >= exact_starts)
+			branch_base_warning = " UAM has no record of the exact commit for this message, so commits made just before it may be missing from the new branch.";
 		if (!created.ok)
 		{
 			app.status_line = created.message;
@@ -1148,7 +1202,7 @@ bool ChatDomainService::CreateBranchFromMessage(uam::AppState& app, const std::s
 	const std::string previous_selected_chat_id = SelectedChatId(app);
 	app.chats.push_back(branch);
 	ChatBranching::Normalize(app.chats);
-	SortChatsByRecent(app.chats);
+	SortChatsByRecent(app);
 	// Reindex the existing selection before comparing IDs after the sort.
 	app.selected_chat_index = FindChatIndexById(app, previous_selected_chat_id);
 	if (select_chat) SelectChatById(app, branch.id);
@@ -1162,7 +1216,7 @@ bool ChatDomainService::CreateBranchFromMessage(uam::AppState& app, const std::s
 			app.status_line = "Could not save the branch selection, and the branch was kept because its worktree could not be removed.";
 			return false;
 		}
-		std::erase_if(app.chats, [&branch](const ChatSession& chat) { return chat.id == branch.id; });
+		app.chats.erase_if([&branch](const ChatSession& chat) { return chat.id == branch.id; });
 		if (select_chat) SelectChatById(app, previous_selected_chat_id);
 		else
 		{
@@ -1182,7 +1236,7 @@ bool ChatDomainService::CreateBranchFromMessage(uam::AppState& app, const std::s
 
 	if (branch_id_out != nullptr) *branch_id_out = branch.id;
 	app.status_line = replacement_content.has_value() ? "Edited message opened in a new branch." : "Chat reverted in a new branch.";
-	app.status_line += original_ack_warning;
+	app.status_line += branch_base_warning + original_ack_warning;
 	return true;
 }
 

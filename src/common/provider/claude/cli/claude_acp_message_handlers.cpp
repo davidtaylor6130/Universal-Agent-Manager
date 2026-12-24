@@ -254,8 +254,9 @@ namespace uam::acp_detail
 			// Normal progress uses the live association without rescanning history.
 			if (!task_id.empty())
 			{
-				const auto known = std::ranges::find(session.tool_calls, tool_id, &AcpToolCallState::id);
-				if (known != session.tool_calls.end() && !known->task_id.empty())
+				const std::vector<AcpToolCallState>& tools = session.tool_calls.items();
+				const auto known = std::ranges::find(tools, tool_id, &AcpToolCallState::id);
+				if (known != tools.end() && !known->task_id.empty())
 				{
 					if (known->task_id != task_id) return true;
 				}
@@ -334,7 +335,7 @@ namespace uam::acp_detail
 			if (parent.empty()) return false;
 			const std::string type = JsonDiagnosticStringValue(message, "type");
 			if (type != "assistant" && type != "user") return false;
-			bool known_parent = std::ranges::any_of(session.tool_calls, [&parent](const AcpToolCallState& tool) { return tool.id == parent; });
+			bool known_parent = std::ranges::any_of(session.tool_calls.items(), [&parent](const AcpToolCallState& tool) { return tool.id == parent; });
 			if (!known_parent)
 			{
 				for (const Message& saved : chat.messages)
@@ -729,7 +730,7 @@ void HandleClaudeResult(AppState& app, AcpSessionState& session, ChatSession& ch
 		std::optional<AcpTurnEventState> settled;
 		if (completed)
 			settled = *boundary;
-		std::erase_if(session.turn_events, [](const AcpTurnEventState& event) { return event.type == "claude_manual_compaction_boundary"; });
+		session.turn_events.erase_if([](const AcpTurnEventState& event) { return event.type == "claude_manual_compaction_boundary"; });
 		if (settled)
 			AppendContextCompactionEvent(app, session, chat, settled->text, settled->request_id_json, settled->compaction_tokens_before, settled->compaction_tokens_after);
 		else
@@ -767,6 +768,12 @@ void HandleClaudeResult(AppState& app, AcpSessionState& session, ChatSession& ch
 		(void)DrainNextQueuedAcpUserPrompt(app, session, chat);
 		return;
 	}
+	// The refusal names a session ID of its own; saving that one would make every later resume fail too.
+	if ((JsonBooleanValueOr(message, "is_error", false) || uam::acp_claude_stream::IsResultErrorSubtype(JsonDiagnosticStringValue(message, "subtype"))) &&
+	    ProviderRuntimeRegistry::ResolveById(session.provider_id).ReportsMissingConversation(uam::strings::JoinNonEmpty(std::vector<std::string>{
+	        ContentTextFromJson(JsonArrayValue(message, "errors")), JsonDiagnosticStringValue(message, "error"), uam::nlohmann_json::TrimmedStringValueOr(message, "result", "")}, "\n")) &&
+	    RestartInReplacementNativeSession(app, session, chat))
+		return;
 	ObserveManagedInitialClaudeExecution(app, session, chat, message, false);
 	const bool quota_wait = OwnClaudeQuotaWait(app, session, chat, message, uam::time::TimestampNowSec());
 	if (!quota_wait && chat.claude_quota_continuation.state == "continued")
@@ -849,6 +856,7 @@ void HandleClaudeResult(AppState& app, AcpSessionState& session, ChatSession& ch
 	else
 	{
 		(void)SyncAcpToolCallsToAssistantMessage(chat, session, true);
+		if (!cancelled) ClearGoalLimitWait(app, chat); // Claude answered, so the limit no longer applies.
 		if (completed_native_scope && completion_result_fresh && !cancelled && !is_error && !quota_wait && subtype == "success")
 		{
 			RecordCompletedAcpPromptRecoveries(app, session, chat);
@@ -883,7 +891,7 @@ void HandleClaudeMessage(AppState& app, AcpSessionState& session, ChatSession& c
 	if (session.manual_compaction_pending && (type == "assistant" || type == "user"))
 		return;
 	if (type == "assistant" && session.processing && session.turn_serial > 0 && session.queued_prompt.empty() &&
-	    JsonDiagnosticStringValue(message, "session_id") == session.session_id && session.session_id == chat.native_session_id &&
+	    JsonDiagnosticStringValue(message, "session_id") == session.session_id && (session.goal_internal_session || session.session_id == chat.native_session_id) &&
 	    JsonDiagnosticStringValue(message, "parent_tool_use_id").empty() && JsonDiagnosticStringValue(message, "error") == "rate_limit")
 		session.claude_quota_usage_error = true;
 	if (type == "rate_limit_event")
@@ -939,7 +947,7 @@ void HandleClaudeMessage(AppState& app, AcpSessionState& session, ChatSession& c
 			boundary.request_id_json = identity;
 			boundary.compaction_tokens_before = reported_count("pre_tokens");
 			boundary.compaction_tokens_after = reported_count("post_tokens");
-			std::erase_if(session.turn_events, [](const AcpTurnEventState& event) { return event.type == "claude_manual_compaction_boundary"; });
+			session.turn_events.erase_if([](const AcpTurnEventState& event) { return event.type == "claude_manual_compaction_boundary"; });
 			session.turn_events.push_back(std::move(boundary));
 			session.claude_manual_compaction_boundary_seen = true;
 			session.context_compaction_in_progress = true;

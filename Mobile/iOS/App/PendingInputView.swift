@@ -29,7 +29,10 @@ struct PendingInputView: View
                             Text(permission.text("title", "Permission requested")).font(.subheadline.weight(.medium))
                             if !permission.text("content").isEmpty
                             { Text(permission.text("content")).font(.uamMono(12, relativeTo: .caption)).textSelection(.enabled) }
-                            ForEach(permission.objects("options"), id: \.selfID) { option in
+                            // Computer Use is allowed or denied only on the computer it controls.
+                            if permission.flag("desktopOnly")
+                            { Text("Answer it on the computer.").font(.caption).foregroundStyle(.secondary) }
+                            ForEach(permission.flag("desktopOnly") ? [] : permission.objects("options"), id: \.selfID) { option in
                                 Button(option.text("name", option.text("id")))
                                 {
                                     Task
@@ -62,15 +65,14 @@ struct PendingInputView: View
                                         if let text = freeText[id]?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty { values.append(text) }
                                         answers[id] = values
                                     }
-                                    Task
-                                    {
-                                        guard model.draftContextID == originContextID, model.activeChatID == originChatID,
-                                              !inputRequestID.isEmpty, let current = model.chat,
-                                              current.id == originChatID,
-                                              current.runtime.object("pendingUserInput").text("requestId") == inputRequestID else { return }
-                                        await model.perform("resolveAcpUserInput", ["chatId": originChatID, "requestId": inputRequestID, "answers": answers])
-                                    }
+                                    send(answers, chatID: originChatID, requestID: inputRequestID, contextID: originContextID)
                                 }.buttonStyle(.borderedProminent).disabled(!canAnswer(input) || model.busyActions.contains("resolveAcpUserInput"))
+                                // An MCP server's form may be refused as a whole; no field can use this id.
+                                if input.flag("canDecline")
+                                {
+                                    Button("Decline") { send(["mcp:action": ["Decline"]], chatID: originChatID, requestID: inputRequestID, contextID: originContextID) }
+                                        .buttonStyle(.bordered).disabled(model.busyActions.contains("resolveAcpUserInput"))
+                                }
                             }
                         }
                     }.padding(.top, 10)
@@ -82,9 +84,20 @@ struct PendingInputView: View
             .id(permission.text("requestId", input.text("requestId")))
     }
 
+    private func send(_ answers: [String: [String]], chatID: String, requestID: String, contextID: String)
+    {
+        Task
+        {
+            guard model.draftContextID == contextID, model.activeChatID == chatID, !requestID.isEmpty,
+                  let current = model.chat, current.id == chatID,
+                  current.runtime.object("pendingUserInput").text("requestId") == requestID else { return }
+            await model.perform("resolveAcpUserInput", ["chatId": chatID, "requestId": requestID, "answers": answers])
+        }
+    }
+
     private func desktopOnly(_ input: WireObject) -> Bool
     {
-        input.objects("questions").contains { $0.text("id") == "computerUse" }
+        input.flag("desktopOnly") || input.objects("questions").contains { $0.text("id") == "computerUse" }
     }
 
     private func canAnswer(_ input: WireObject) -> Bool

@@ -470,14 +470,12 @@ UAM_TEST(TemporarySideChatDeletionStagesOwnedSnapshotAndKeepsSurvivor)
 		UAM_ASSERT(uam::PrepareChatDeletion(app, {child_id}, task));
 		const bool staged = uam::StageWorkspaceDeletion(task);
 		const std::optional<ChatSession> rollback = ChatRepository::LoadLocalChat(temp.root / ".deletion-transaction", child_id, true);
-		UAM_ASSERT(rollback.has_value());
-		UAM_ASSERT(rollback->temporary_storage_owner_token == token);
-		UAM_ASSERT(rollback->messages.size() == 1);
-		UAM_ASSERT(rollback->messages.front().content == "Owned rollback content");
 		if (mode >= 2)
 		{
+			// Two chats with one ID cannot both be recovered: the deletion is refused and leaves no copy that shares the kept file.
 			UAM_ASSERT(!staged);
-			UAM_ASSERT(rollback->title != "Conflicting rollback generation");
+			UAM_ASSERT(!rollback && !std::filesystem::exists(temp.root / ".deletion-transaction"));
+			UAM_ASSERT(!std::filesystem::exists(temp.root / "deletion-transaction.json"));
 			std::string retained_child;
 			UAM_ASSERT(uam::io::TryReadTextFile(child_primary, retained_child));
 			UAM_ASSERT(retained_child == child_bytes);
@@ -486,6 +484,10 @@ UAM_TEST(TemporarySideChatDeletionStagesOwnedSnapshotAndKeepsSurvivor)
 		else
 		{
 			UAM_ASSERT(staged);
+			UAM_ASSERT(rollback.has_value());
+			UAM_ASSERT(rollback->temporary_storage_owner_token == token);
+			UAM_ASSERT(rollback->messages.size() == 1);
+			UAM_ASSERT(rollback->messages.front().content == "Owned rollback content");
 			UAM_ASSERT(uam::RecoverPendingDeletionTransaction(app));
 			UAM_ASSERT(!ChatRepository::LoadLocalChat(temp.root, child_id));
 		}

@@ -1,4 +1,5 @@
 #include "test_harness.h"
+#include "app/svn_branch_service.h"
 #include "app/svn_history.h"
 #include "app/vcs_commit_service.h"
 #include "app/vcs_provider.h"
@@ -88,6 +89,12 @@ UAM_TEST(GitMergeFastForwardAndNoFf)
 	UAM_ASSERT((HeadParents(fixture.repo) == std::vector<std::string>{main_before, feature}));
 	UAM_ASSERT_EQ(GitOutput(fixture.repo, "symbolic-ref --short HEAD"), std::string("main"));
 	UAM_ASSERT_EQ(FileText(fixture.repo / "shared.txt"), std::string("feature\n"));
+
+	// A branch with nothing left to merge changes nothing and says so.
+	const std::string merged_head = GitOutput(fixture.repo, "rev-parse HEAD");
+	const uam::VcsMergeResult again = uam::VcsCommitService().Merge(fixture.app, fixture.chat, uam::VcsType::Git, "feature");
+	UAM_ASSERT(again.ok && again.up_to_date && !merged.up_to_date);
+	UAM_ASSERT_EQ(GitOutput(fixture.repo, "rev-parse HEAD"), merged_head);
 
 	// Merging the current branch, an unknown branch or an option-like name is refused before git merge runs.
 	UAM_ASSERT(!uam::VcsCommitService().Merge(fixture.app, fixture.chat, uam::VcsType::Git, "main").ok);
@@ -441,6 +448,64 @@ UAM_TEST(GitMergeCommitCommitsTheResolvedMergeWhole)
 	UAM_ASSERT(!uam::VcsCommitService().RunMerge(fixture.app, fixture.chat, uam::VcsType::Git, commit).ok);
 }
 
+UAM_TEST(GitMergeCommitUsesGitsMessageWithoutItsConflictComment)
+{
+	if (!GitAvailableForTests()) return;
+	MergeRepo fixture;
+	UAM_ASSERT(FileWrite(fixture.repo / "shared.txt", "main\n"));
+	UAM_ASSERT(RunGitForTest(fixture.repo, "commit -am main"));
+	UAM_ASSERT(uam::VcsCommitService().Merge(fixture.app, fixture.chat, uam::VcsType::Git, "feature").conflicts);
+	UAM_ASSERT(FileText(fixture.repo / ".git" / "MERGE_MSG").find("# Conflicts:") != std::string::npos);
+	UAM_ASSERT(FileWrite(fixture.repo / "shared.txt", "resolved\n"));
+	UAM_ASSERT(RunGitForTest(fixture.repo, "add -- shared.txt"));
+	uam::VcsMergeRequest commit;
+	commit.kind = uam::VcsMergeRequest::Kind::Commit;
+	UAM_ASSERT(uam::VcsCommitService().RunMerge(fixture.app, fixture.chat, uam::VcsType::Git, commit).ok);
+	UAM_ASSERT_EQ(GitOutput(fixture.repo, "log -1 --format=%B"), std::string("Merge branch 'feature' into main"));
+}
+
+UAM_TEST(GitMergeCommitKeepsTheSubmoduleUpdateItMerged)
+{
+	if (!GitAvailableForTests()) return;
+	MergeRepo fixture;
+	const fs::path module = fixture.temp.root / "module";
+	fs::create_directories(module);
+	UAM_ASSERT(RunTestCommand("git init " + ShellQuoteForTest(uam::paths::Utf8PathString(module))));
+	UAM_ASSERT(RunGitForTest(module, "config user.email uam@example.test"));
+	UAM_ASSERT(RunGitForTest(module, "config user.name UAM"));
+	UAM_ASSERT(FileWrite(module / "lib.txt", "v1\n"));
+	UAM_ASSERT(RunGitForTest(module, "add -- lib.txt"));
+	UAM_ASSERT(RunGitForTest(module, "commit -m v1"));
+	UAM_ASSERT(RunGitForTest(fixture.repo, "-c protocol.file.allow=always submodule add -q " + ShellQuoteForTest(uam::paths::Utf8PathString(module)) + " module"));
+	UAM_ASSERT(RunGitForTest(fixture.repo, "commit -qm submodule"));
+	const fs::path checkout = fixture.repo / "module";
+	const std::string old_version = GitOutput(checkout, "rev-parse HEAD");
+	// `update` branches off here, moves the submodule and changes the shared file; main changes the shared file too.
+	UAM_ASSERT(RunGitForTest(fixture.repo, "checkout -qb update"));
+	UAM_ASSERT(RunGitForTest(checkout, "-c user.email=uam@example.test -c user.name=UAM commit -q --allow-empty -m v2"));
+	const std::string new_version = GitOutput(checkout, "rev-parse HEAD");
+	UAM_ASSERT(FileWrite(fixture.repo / "shared.txt", "update\n"));
+	UAM_ASSERT(RunGitForTest(fixture.repo, "commit -qam update"));
+	UAM_ASSERT(RunGitForTest(fixture.repo, "checkout -q main"));
+	UAM_ASSERT(RunGitForTest(checkout, "checkout -q " + old_version));
+	UAM_ASSERT(FileWrite(fixture.repo / "shared.txt", "main\n"));
+	UAM_ASSERT(RunGitForTest(fixture.repo, "commit -qam main"));
+
+	UAM_ASSERT(uam::VcsCommitService().Merge(fixture.app, fixture.chat, uam::VcsType::Git, "update").conflicts);
+	UAM_ASSERT(FileWrite(fixture.repo / "shared.txt", "resolved\n"));
+	UAM_ASSERT(RunGitForTest(fixture.repo, "add -- shared.txt"));
+	UAM_ASSERT(FileWrite(fixture.repo / "shared.txt", "resolved, edited after staging\n"));
+	uam::VcsMergeRequest commit;
+	commit.kind = uam::VcsMergeRequest::Kind::Commit;
+	const uam::VcsMergeResult committed = uam::VcsCommitService().RunMerge(fixture.app, fixture.chat, uam::VcsType::Git, commit);
+	if (!committed.ok) throw TestFailure(committed.error);
+	UAM_ASSERT_EQ(GitOutput(fixture.repo, "rev-parse HEAD:module"), new_version);
+	UAM_ASSERT_EQ(GitOutput(fixture.repo, "show HEAD:shared.txt"), std::string("resolved, edited after staging"));
+	// The folder itself is still on the old commit, so it is named for `git submodule update`.
+	UAM_ASSERT_EQ(GitOutput(checkout, "rev-parse HEAD"), old_version);
+	UAM_ASSERT((committed.remaining_files == std::vector<std::string>{"module"}));
+}
+
 UAM_TEST(GitMergeRefusedWithAModifiedSubmodule)
 {
 	if (!GitAvailableForTests()) return;
@@ -597,6 +662,57 @@ namespace
 		}
 	};
 } // namespace
+
+#if !defined(_WIN32)
+UAM_TEST(CommitMessagesKeepTheirLineBreaksWithoutPassingThemAsArguments)
+{
+	if (!GitAvailableForTests()) return;
+	// Windows flattens line breaks in an argument, so here `git` and `svn` refuse one that has any.
+	TempDir wrappers("uam-vcs-arguments");
+	const bool svn_available = RealSvnAvailable();
+	const auto wrap = [&](const std::string& tool)
+	{
+		const std::string real = uam::strings::Trim(PlatformServicesFactory::Instance().process_service.ExecuteCommand("command -v " + tool, 120000).output);
+		UAM_ASSERT(FileWrite(wrappers.root / tool, "#!/bin/sh\ncase \"$*\" in *'\n'*) echo 'A line break in an argument.' >&2; exit 98;; esac\nexec \"" + real + "\" \"$@\"\n"));
+		fs::permissions(wrappers.root / tool, fs::perms::owner_all);
+	};
+	wrap("git");
+	if (svn_available) wrap("svn");
+	const ScopedEnvVar path("PATH", wrappers.root.string() + ":" + uam::env::GetNonEmptyString("PATH").value_or("/usr/bin:/bin"));
+	const std::string message = "Caf\xC3\xA9 title\n\n- first line\n- second line";
+
+	MergeRepo fixture;
+	UAM_ASSERT(FileWrite(fixture.repo / "shared.txt", "main\n"));
+	UAM_ASSERT(RunGitForTest(fixture.repo, "commit -am main"));
+	UAM_ASSERT(uam::VcsCommitService().Merge(fixture.app, fixture.chat, uam::VcsType::Git, "feature").conflicts);
+	UAM_ASSERT(FileWrite(fixture.repo / "shared.txt", "resolved\n"));
+	UAM_ASSERT(RunGitForTest(fixture.repo, "add -- shared.txt"));
+	uam::VcsMergeRequest commit;
+	commit.kind = uam::VcsMergeRequest::Kind::Commit;
+	commit.message = message;
+	const uam::VcsMergeResult merged = uam::VcsCommitService().RunMerge(fixture.app, fixture.chat, uam::VcsType::Git, commit);
+	if (!merged.ok) throw TestFailure(merged.error);
+	UAM_ASSERT_EQ(GitOutput(fixture.repo, "log -1 --format=%B"), message);
+	if (!svn_available) return;
+
+	SvnMergeRepo svn;
+	const auto logged = [&](const std::string& url) { return Svn(svn.temp.root, {"log", "--non-interactive", "-l", "1", url}).output.find("\n\n" + message + "\n---") != std::string::npos; };
+	// The merge commit.
+	(void)svn.MergeTrunk();
+	const uam::VcsMergeResult svn_merged = svn.Run(uam::VcsMergeRequest::Kind::Commit, {}, {}, message);
+	if (!svn_merged.ok) throw TestFailure(svn_merged.error);
+	UAM_ASSERT(logged(svn.url + "/branches/feature"));
+	// A commit of selected files.
+	UAM_ASSERT(FileWrite(svn.branch / "a.txt", "edited\n"));
+	const uam::VcsCommitResult selected = uam::VcsCommitService().Commit(svn.app, svn.chat, uam::VcsType::Svn, message, {"a.txt"});
+	if (!selected.ok) throw TestFailure(selected.error);
+	UAM_ASSERT(logged(svn.url + "/branches/feature"));
+	// Creating a branch.
+	std::string output, failure;
+	if (!uam::CreateSvnBranchRunner()({"copy", "--non-interactive", "--force-log", "-m", message, "--", svn.url + "/trunk", svn.url + "/branches/new"}, 120000, output, failure)) throw TestFailure(failure);
+	UAM_ASSERT(logged(svn.url + "/branches/new"));
+}
+#endif
 
 UAM_TEST(SvnMergeFromTrunkRecordsMergeinfo)
 {
@@ -1110,6 +1226,159 @@ UAM_TEST(SvnMergeRefusesTagsAndSubfolders)
 	const uam::VcsMergeResult inside = fixture.Run(Kind::Sources);
 	UAM_ASSERT(!inside.ok);
 	UAM_ASSERT(inside.error.find("folder inside /branches/second") != std::string::npos);
+}
+
+/// Already having one revision from the middle splits the merge: svn stops at the first part's conflicts and exits with an error.
+UAM_TEST(SvnMergeStoppedHalfwayByConflictsIsFinishedByMergingAgain)
+{
+	if (!RealSvnAvailable()) return;
+	SvnMergeRepo fixture;
+	using Kind = uam::VcsMergeRequest::Kind;
+	const auto commit = [](const fs::path& copy, const std::string& file, const std::string& text)
+	{
+		UAM_ASSERT(FileWrite(copy / file, text));
+		SvnOk(copy, {"commit", "--non-interactive", "-m", "edit " + file});
+		SvnOk(copy, {"update", "--non-interactive"});
+	};
+	// Trunk: a.txt edited (r5, conflicts), n.txt edited (taken over alone), then d/x.txt edited.
+	commit(fixture.trunk, "n.txt", "newer\n");
+	const std::string picked = uam::strings::Trim(Svn(fixture.trunk, {"info", "--show-item", "revision"}).output);
+	commit(fixture.trunk, "d/x.txt", "later\n");
+	commit(fixture.branch, "a.txt", "mine\n");
+	SvnOk(fixture.branch, {"merge", "--non-interactive", "--record-only", "-c", picked, "^/trunk", "."});
+	SvnOk(fixture.branch, {"commit", "--non-interactive", "-m", "one revision taken over"});
+	SvnOk(fixture.branch, {"update", "--non-interactive"});
+
+	const uam::VcsMergeResult preview = fixture.Run(Kind::Preview, "/trunk");
+	if (!preview.ok) throw TestFailure(preview.error);
+	UAM_ASSERT(preview.conflicts && preview.revisions_left && !preview.previewed.empty());
+	const uam::VcsMergeResult merged = fixture.Run(Kind::Merge, "/trunk", preview.revision);
+	if (!merged.ok) throw TestFailure(merged.error);
+	UAM_ASSERT(merged.conflicts && merged.revisions_left);
+	UAM_ASSERT_EQ(merged.conflicted_files, std::vector<std::string>{"a.txt"});
+
+	UAM_ASSERT(uam::VcsCommitService().Resolve(fixture.app, fixture.chat, uam::VcsType::Svn, "a.txt", "working").ok);
+	const uam::VcsMergeResult committed = fixture.Run(Kind::Commit, {}, {}, "first part");
+	if (!committed.ok) throw TestFailure(committed.error);
+	SvnOk(fixture.branch, {"update", "--non-interactive"});
+	const uam::VcsMergeResult rest = fixture.MergeTrunk();
+	UAM_ASSERT(!rest.conflicts && !rest.revisions_left);
+	UAM_ASSERT_EQ(FileText(fixture.branch / "d" / "x.txt"), std::string("later\n"));
+}
+
+/// `branches/team/feature` is a branch root: a folder that only groups branches is not one.
+UAM_TEST(SvnMergeAcceptsBranchesGroupedInAFolder)
+{
+	if (!RealSvnAvailable()) return;
+	SvnMergeRepo fixture;
+	using Kind = uam::VcsMergeRequest::Kind;
+	SvnOk(fixture.temp.root, {"mkdir", "--non-interactive", "-m", "group", fixture.url + "/branches/team"});
+	SvnOk(fixture.temp.root, {"copy", "--non-interactive", "-m", "grouped branch", fixture.url + "/trunk", fixture.url + "/branches/team/deep"});
+	const fs::path deep = fixture.temp.root / "deep";
+	SvnOk(fixture.temp.root, {"checkout", "--non-interactive", fixture.url + "/branches/team/deep", uam::paths::Utf8PathString(deep)});
+	SvnOk(fixture.trunk, {"update", "--non-interactive"});
+	UAM_ASSERT(FileWrite(fixture.trunk / "n.txt", "newer\n"));
+	SvnOk(fixture.trunk, {"commit", "--non-interactive", "-m", "trunk moves on"});
+
+	fixture.chat.workspace_directory = uam::paths::Utf8PathString(deep / "d");
+	UAM_ASSERT(fixture.Run(Kind::Sources).error.find("folder inside /branches/team/deep") != std::string::npos);
+	SvnOk(deep, {"update", "--non-interactive"});
+	fixture.chat.workspace_directory = uam::paths::Utf8PathString(deep);
+	(void)fixture.MergeTrunk();
+	UAM_ASSERT(fixture.Run(Kind::Commit, {}, {}, "sync").ok);
+	SvnOk(fixture.trunk, {"update", "--non-interactive"});
+	fixture.chat.workspace_directory = uam::paths::Utf8PathString(fixture.trunk);
+	const uam::VcsMergeResult sources = fixture.Run(Kind::Sources);
+	if (!sources.ok) throw TestFailure(sources.error);
+	std::vector<std::string> paths;
+	for (const uam::VcsMergeSource& source : sources.sources) paths.push_back(source.path);
+	UAM_ASSERT_EQ(paths, (std::vector<std::string>{"/branches/feature", "/branches/team/deep"}));
+	UAM_ASSERT(sources.sources[1].reintegrate && sources.sources[1].blocked.empty());
+	const uam::VcsMergeResult preview = fixture.Run(Kind::Preview, "/branches/team/deep");
+	if (!preview.ok) throw TestFailure(preview.error);
+}
+
+/// A branch, its main line, or both can be renamed: they still merge with each other under the names they have now.
+UAM_TEST(SvnMergeFollowsRenamedBranchesAndMainLines)
+{
+	if (!RealSvnAvailable()) return;
+	SvnMergeRepo fixture;
+	using Kind = uam::VcsMergeRequest::Kind;
+	SvnOk(fixture.temp.root, {"move", "--non-interactive", "-m", "rename branch", fixture.url + "/branches/feature", fixture.url + "/branches/renamed"});
+	SvnOk(fixture.branch, {"switch", "--non-interactive", fixture.url + "/branches/renamed"});
+	SvnOk(fixture.trunk, {"update", "--non-interactive"});
+	fixture.chat.workspace_directory = uam::paths::Utf8PathString(fixture.trunk);
+	const uam::VcsMergeResult branches = fixture.Run(Kind::Sources);
+	UAM_ASSERT(branches.ok && branches.sources.size() == 1 && branches.sources[0].path == "/branches/renamed");
+
+	SvnOk(fixture.temp.root, {"move", "--non-interactive", "-m", "rename main line", fixture.url + "/trunk", fixture.url + "/work"});
+	SvnOk(fixture.temp.root, {"mkdir", "--non-interactive", "-m", "unrelated", fixture.url + "/other"});
+	SvnOk(fixture.temp.root, {"move", "--non-interactive", "-m", "rename main line again", fixture.url + "/work", fixture.url + "/main"});
+	SvnOk(fixture.branch, {"update", "--non-interactive"});
+	fixture.chat.workspace_directory = uam::paths::Utf8PathString(fixture.branch);
+	const uam::VcsMergeResult sync = fixture.Run(Kind::Sources);
+	if (!sync.ok) throw TestFailure(sync.error);
+	UAM_ASSERT_EQ(sync.sources.size(), std::size_t{1});
+	UAM_ASSERT_EQ(sync.sources[0].path, std::string("/main"));
+	UAM_ASSERT(sync.sources[0].blocked.empty() && sync.sources[0].eligible > 0);
+	const uam::VcsMergeResult preview = fixture.Run(Kind::Preview, "/main");
+	if (!preview.ok) throw TestFailure(preview.error);
+	const uam::VcsMergeResult merged = fixture.Run(Kind::Merge, "/main", preview.revision);
+	if (!merged.ok) throw TestFailure(merged.error);
+	UAM_ASSERT_EQ(FileText(fixture.branch / "a.txt"), std::string("trunk\n"));
+	UAM_ASSERT(fixture.Run(Kind::Commit, {}, {}, "sync").ok);
+
+	SvnRepositoryLayout layout;
+	layout.repository = fixture.url;
+	layout.trunk = "main";
+	layout.branches = "branches";
+	fixture.app.settings.svn_repository_layouts = {layout};
+	SvnOk(fixture.trunk, {"switch", "--non-interactive", fixture.url + "/main"});
+	fixture.chat.workspace_directory = uam::paths::Utf8PathString(fixture.trunk);
+	const uam::VcsMergeResult back = fixture.Run(Kind::Preview, "/branches/renamed");
+	if (!back.ok) throw TestFailure(back.error);
+
+	// Gone altogether: nothing to merge from, said plainly.
+	SvnOk(fixture.temp.root, {"delete", "--non-interactive", "-m", "delete main line", fixture.url + "/main"});
+	fixture.chat.workspace_directory = uam::paths::Utf8PathString(fixture.branch);
+	const uam::VcsMergeResult gone = fixture.Run(Kind::Sources);
+	UAM_ASSERT(gone.ok && gone.sources.size() == 1 && gone.sources[0].blocked.find("was deleted from the repository") != std::string::npos);
+}
+
+/// svn refuses to bring a branch back while a folder in it with its own merge record lacks a trunk revision.
+UAM_TEST(SvnReintegrateWaitsForFoldersWithTheirOwnMergeRecord)
+{
+	if (!RealSvnAvailable()) return;
+	SvnMergeRepo fixture;
+	using Kind = uam::VcsMergeRequest::Kind;
+	(void)fixture.MergeTrunk();
+	UAM_ASSERT(fixture.Run(Kind::Commit, {}, {}, "sync").ok);
+	SvnOk(fixture.trunk, {"update", "--non-interactive"});
+	UAM_ASSERT(FileWrite(fixture.trunk / "d" / "x.txt", "trunk again\n"));
+	SvnOk(fixture.trunk, {"commit", "--non-interactive", "-m", "trunk edits the folder"});
+	SvnOk(fixture.trunk, {"update", "--non-interactive"});
+	SvnOk(fixture.branch, {"update", "--non-interactive"});
+	const std::string newest = uam::strings::Trim(Svn(fixture.trunk, {"info", "--show-item", "revision"}).output);
+	// The root records the revision, but the folder's own record says it does not have it.
+	SvnOk(fixture.branch, {"merge", "--non-interactive", "--record-only", "-c", newest, "^/trunk", "."});
+	SvnOk(fixture.branch, {"propset", "svn:mergeinfo", "/trunk/d:5", "d"});
+	SvnOk(fixture.branch, {"commit", "--non-interactive", "-m", "folder left behind"});
+	fixture.chat.workspace_directory = uam::paths::Utf8PathString(fixture.trunk);
+	SvnOk(fixture.trunk, {"update", "--non-interactive"});
+	const uam::VcsMergeResult sources = fixture.Run(Kind::Sources);
+	UAM_ASSERT(sources.ok && sources.sources.size() == 1);
+	UAM_ASSERT(sources.sources[0].blocked.find("Catch /branches/feature up") != std::string::npos);
+
+	SvnOk(fixture.branch, {"update", "--non-interactive"});
+	fixture.chat.workspace_directory = uam::paths::Utf8PathString(fixture.branch);
+	(void)fixture.MergeTrunk();
+	UAM_ASSERT(fixture.Run(Kind::Commit, {}, {}, "folder caught up").ok);
+	SvnOk(fixture.trunk, {"update", "--non-interactive"});
+	fixture.chat.workspace_directory = uam::paths::Utf8PathString(fixture.trunk);
+	const uam::VcsMergeResult preview = fixture.Run(Kind::Preview, "/branches/feature");
+	if (!preview.ok) throw TestFailure(preview.error);
+	const uam::VcsMergeResult merged = fixture.Run(Kind::Merge, "/branches/feature", preview.revision);
+	if (!merged.ok) throw TestFailure(merged.error);
 }
 
 UAM_TEST(SvnMergeRefusesWhatSvnWouldLeaveOut)

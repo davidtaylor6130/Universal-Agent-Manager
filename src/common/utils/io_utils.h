@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <random>
@@ -25,14 +26,20 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+#if defined(_MSC_VER)
+#include <fcntl.h>
+#include <io.h>
+#endif
 #elif defined(__APPLE__) || defined(__linux__)
 #include <cerrno>
 #include <fcntl.h>
 #include <sys/stat.h>
 #if defined(__APPLE__)
+#include <sys/clonefile.h>
 #include <sys/stdio.h>
 #else
 #include <linux/fs.h>
+#include <sys/ioctl.h>
 #include <sys/syscall.h>
 #endif
 #include <unistd.h>
@@ -114,20 +121,55 @@ namespace uam::io
 	}
 #endif
 
-	/// <summary>Open all file readers through the same platform path conversion.</summary>
-	inline bool OpenReadFile(const std::filesystem::path& path, std::ifstream& file)
+#if defined(_MSC_VER)
+	/// <summary>A stream on a file that others may rename, replace or delete meanwhile, as on POSIX; it keeps reading the file it opened.</summary>
+	/// std::ifstream opens without FILE_SHARE_DELETE, so those operations would fail for as long as a read lasts.
+	class ReadFileStream : public std::ifstream
+	{
+	public:
+		ReadFileStream() = default;
+		// A stream made from a FILE does not close it by itself.
+		~ReadFileStream() override { if (is_open()) close(); }
+
+		bool OpenShared(const std::filesystem::path& native_path)
+		{
+			const HANDLE handle = CreateFileW(native_path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+			const int descriptor = handle == INVALID_HANDLE_VALUE ? -1 : _open_osfhandle(reinterpret_cast<std::intptr_t>(handle), _O_RDONLY | _O_BINARY);
+			FILE* const opened = descriptor < 0 ? nullptr : _fdopen(descriptor, "rb");
+			if (opened != nullptr)
+			{
+				std::ifstream::operator=(std::ifstream(opened));
+				return true;
+			}
+			if (descriptor >= 0) (void)_close(descriptor);
+			else if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+			setstate(std::ios::failbit);
+			return false;
+		}
+	};
+#else
+	// Elsewhere an open file never blocks these. MinGW builds only the remote helpers, which read no saved chats.
+	using ReadFileStream = std::ifstream;
+#endif
+
+	/// <summary>Open all file readers through the same platform path conversion and sharing.</summary>
+	inline bool OpenReadFile(const std::filesystem::path& path, ReadFileStream& file)
 	{
 		std::filesystem::path native_path;
 		std::string error;
 		if (!NativeFilePath(path, native_path, error)) return false;
+#if defined(_MSC_VER)
+		return file.OpenShared(native_path);
+#else
 		file.open(native_path, std::ios::in | std::ios::binary);
 		return static_cast<bool>(file);
+#endif
 	}
 
 	inline bool TryReadFile(const std::filesystem::path& path, std::string& out)
 	{
 		out.clear();
-		std::ifstream file;
+		ReadFileStream file;
 		if (!OpenReadFile(path, file))
 		{
 			return false;
@@ -160,10 +202,13 @@ namespace uam::io
 		if (!NativeFilePath(path, native_path, path_error)) return false;
 		const std::uintmax_t size = std::filesystem::file_size(native_path, size_error);
 		if (!size_error && size > max_bytes) return false;
-		std::ifstream file;
+		ReadFileStream file;
 		if (!OpenReadFile(path, file)) return false;
 
-		std::array<char, 8192> buffer{};
+		// Room for the whole file at once: growing step by step needs up to three times the size of a large one.
+		const std::size_t expected = size_error ? 0 : static_cast<std::size_t>(size);
+		out.reserve(expected);
+		std::string buffer(std::clamp<std::size_t>(expected, 8192, 65536), '\0');
 		while (file)
 		{
 			file.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
@@ -283,7 +328,7 @@ namespace uam::io
 
 	template <typename LineVisitor> inline bool ForEachTextFileLine(const std::filesystem::path& path, LineVisitor visitor)
 	{
-		std::ifstream file;
+		ReadFileStream file;
 		if (!OpenReadFile(path, file))
 		{
 			return false;
@@ -314,7 +359,7 @@ namespace uam::io
 
 	template <typename ByteVisitor> inline bool ForEachBinaryFileByte(const std::filesystem::path& path, ByteVisitor visitor)
 	{
-		std::ifstream file;
+		ReadFileStream file;
 		if (!OpenReadFile(path, file))
 		{
 			return false;
@@ -376,6 +421,8 @@ namespace uam::io
 		/// POSIX only: the destination's volume refused an exchange rename, so the predecessor was kept by a
 		/// copy before a plain rename replaced the destination (see ReplaceExistingDestination).
 		bool replace_fallback = false;
+		/// The temporary file shares its AtomicTempPrefix with the source on disk instead of holding a copy.
+		bool shares_prefix = false;
 		AtomicWriteStage stage = AtomicWriteStage::None;
 		std::string error;
 	};
@@ -537,6 +584,62 @@ namespace uam::io
 		std::erase_if(listings[key].temp_names, [&removed](const std::string& name) { return std::ranges::find(removed, name) != removed.end(); });
 	}
 
+	/// <summary>What a failed two-step replacement (Windows ReplaceFileW) left behind, after recovery.</summary>
+	enum class InterruptedReplaceOutcome
+	{
+		Unchanged, // The destination holds its previous file; the candidate may be discarded.
+		Installed, // The previous file was gone, so the candidate was installed: the replacement is complete.
+		Held       // The destination is missing; every surviving copy is kept outside any sweep.
+	};
+
+	/// <summary>Recovers from a replacement that failed after it may already have moved the destination aside.</summary>
+	/// <remarks>ReplaceFileW is not atomic: it can fail with the previous file moved to predecessor and nothing at the
+	/// destination. The previous file is put back first, so a failed save leaves it in place; without one the candidate
+	/// is installed. If neither can be moved, both are renamed to "&lt;name&gt;.held.&lt;token&gt;" and named in the error.
+	/// predecessor_is_evidence marks a caller-reserved path whose owner reports it, so only the restore is attempted.
+	/// Paths are native; move must not replace an existing target.</remarks>
+	template <typename Move>
+	inline InterruptedReplaceOutcome RecoverInterruptedReplace(const std::filesystem::path& destination, const std::filesystem::path& candidate,
+	    const std::filesystem::path& predecessor, bool predecessor_is_evidence, const Move& move, AtomicWriteResult& result)
+	{
+		const auto missing = [](const std::filesystem::path& value)
+		{
+			std::error_code error;
+			return std::filesystem::symlink_status(value, error).type() == std::filesystem::file_type::not_found;
+		};
+		std::string kept;
+		const auto hold = [&](const std::filesystem::path& value)
+		{
+			if (missing(value)) return;
+			std::filesystem::path held = destination;
+			held += ".held." + MakeTempWritePath(std::filesystem::path("x")).extension().string().substr(1);
+			const std::filesystem::path& where = move(value, held) ? held : value;
+			kept += (kept.empty() ? "" : ", ") + uam::paths::Utf8PathString(where.filename());
+		};
+		if (!missing(destination))
+		{
+			// Another writer recreated the destination after the previous file was moved aside.
+			if (!predecessor_is_evidence) hold(predecessor);
+			if (!kept.empty()) result.error += "; its previous file is kept beside it as " + kept;
+			return InterruptedReplaceOutcome::Unchanged;
+		}
+		if (!missing(predecessor) && move(predecessor, destination))
+		{
+			result.error += "; its previous file was restored";
+			return InterruptedReplaceOutcome::Unchanged;
+		}
+		if (predecessor_is_evidence) return InterruptedReplaceOutcome::Held;
+		if (missing(predecessor) && !missing(candidate) && move(candidate, destination))
+		{
+			result.error.clear();
+			return InterruptedReplaceOutcome::Installed;
+		}
+		hold(predecessor);
+		hold(candidate);
+		result.error += "; the destination is missing and its surviving copies are kept beside it as " + (kept.empty() ? std::string("(none)") : kept);
+		return InterruptedReplaceOutcome::Held;
+	}
+
 #if defined(_WIN32)
 
 	inline bool WriteAndSyncAtomicTemp(
@@ -605,29 +708,45 @@ namespace uam::io
 		return !sync_to_disk || ContinueAtomicWrite(hook, AtomicWriteStage::AfterFileSync, result);
 	}
 
-	inline bool ReplaceAtomicTemp(
+	// Test-only: ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 (1177) moves the destination aside first, as ReplaceFileW does when
+	// it fails there; any other value fails the replacement before anything moved.
+	inline thread_local DWORD t_replace_file_error_for_tests = 0;
+
+	/// <summary>Installs the candidate, moving an existing destination to predecessor_path.</summary>
+	/// <remarks>The predecessor path is always given to ReplaceFileW: without one, a partial failure can delete the
+	/// previous file before the candidate is in place.</remarks>
+	inline InterruptedReplaceOutcome ReplaceAtomicTemp(
 	    const std::filesystem::path& path,
 	    const std::filesystem::path& temp_path,
-	    const std::filesystem::path& backup_temp_path,
+	    const std::filesystem::path& predecessor_path,
 	    bool destination_exists,
-	    bool preserve_backup,
+	    bool predecessor_is_evidence,
 	    AtomicWriteResult& result, bool sync_to_disk = true)
 	{
 		std::filesystem::path native_path;
 		std::filesystem::path native_temp_path;
-		std::filesystem::path native_backup_temp_path;
+		std::filesystem::path native_predecessor_path;
 		if (!NativeFilePath(path, native_path, result.error) ||
 		    !NativeFilePath(temp_path, native_temp_path, result.error) ||
-		    (preserve_backup && !NativeFilePath(backup_temp_path, native_backup_temp_path, result.error))) return false;
-		const bool replaced = destination_exists
-		    ? ReplaceFileW(native_path.c_str(), native_temp_path.c_str(), preserve_backup ? native_backup_temp_path.c_str() : nullptr, sync_to_disk ? REPLACEFILE_WRITE_THROUGH : 0, nullptr, nullptr)
-		    : MoveFileExW(native_temp_path.c_str(), native_path.c_str(), sync_to_disk ? MOVEFILE_WRITE_THROUGH : 0);
-		if (!replaced)
+		    (destination_exists && !NativeFilePath(predecessor_path, native_predecessor_path, result.error))) return InterruptedReplaceOutcome::Unchanged;
+		const DWORD move_flags = sync_to_disk ? MOVEFILE_WRITE_THROUGH : 0;
+		if (!destination_exists)
 		{
-			result.error = "Failed to atomically replace destination: " + AtomicWriteSystemError(GetLastError());
-			return false;
+			if (MoveFileExW(native_temp_path.c_str(), native_path.c_str(), move_flags)) return InterruptedReplaceOutcome::Installed;
+			result.error = "Failed to atomically install destination: " + AtomicWriteSystemError(GetLastError());
+			return InterruptedReplaceOutcome::Unchanged;
 		}
-		return true;
+		DWORD error = t_replace_file_error_for_tests;
+		if (error == ERROR_UNABLE_TO_MOVE_REPLACEMENT_2) (void)MoveFileExW(native_path.c_str(), native_predecessor_path.c_str(), move_flags);
+		if (error == 0)
+		{
+			if (ReplaceFileW(native_path.c_str(), native_temp_path.c_str(), native_predecessor_path.c_str(), sync_to_disk ? REPLACEFILE_WRITE_THROUGH : 0, nullptr, nullptr))
+				return InterruptedReplaceOutcome::Installed;
+			error = GetLastError();
+		}
+		result.error = "Failed to atomically replace destination: " + AtomicWriteSystemError(error);
+		return RecoverInterruptedReplace(native_path, native_temp_path, native_predecessor_path, predecessor_is_evidence,
+		    [move_flags](const std::filesystem::path& from, const std::filesystem::path& to) { return MoveFileExW(from.c_str(), to.c_str(), move_flags) != FALSE; }, result);
 	}
 
 	/// Installs a recovery backup over its predecessor. A retained attribute-only witness may still
@@ -1011,12 +1130,70 @@ namespace uam::io
 	/// <summary>Publishes an already synced temporary file with the normal atomic backup contract.</summary>
 	using AtomicTempProducer = std::function<bool(const std::function<bool(std::string_view)>&)>;
 
+	/// <summary>The first bytes of a new temporary file, taken from an existing file instead of from the producer.</summary>
+	/// The caller proves which revision of the source it read; the source is only read.
+	struct AtomicTempPrefix
+	{
+		std::filesystem::path source;
+		std::uint64_t bytes = 0;
+	};
+
+#if !defined(_WIN32)
+	/// Creates the temporary file with the prefix already in it, sharing the source's disk blocks, so the prefix costs no
+	/// copying and no disk space. Returns -1 and leaves no file when the volume cannot share blocks.
+	inline int CreateSharedPrefixTemp(const std::filesystem::path& temp_path, const AtomicTempPrefix& prefix)
+	{
+#if defined(__APPLE__)
+		if (clonefile(prefix.source.c_str(), temp_path.c_str(), CLONE_NOFOLLOW | CLONE_NOOWNERCOPY) != 0) return -1;
+		const int file = open(temp_path.c_str(), O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
+		const bool shared = file >= 0;
+#else
+		const int source = open(prefix.source.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+		if (source < 0) return -1;
+		const int file = open(temp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, S_IRUSR | S_IWUSR);
+		const bool shared = file >= 0 && ioctl(file, FICLONE, source) == 0;
+		close(source);
+		if (file < 0) return -1;
+#endif
+		struct stat status{};
+		// A source shorter than the prefix would be padded with zeros by the truncation.
+		if (shared && fstat(file, &status) == 0 && status.st_size >= 0 && static_cast<std::uint64_t>(status.st_size) >= prefix.bytes &&
+		    fchmod(file, S_IRUSR | S_IWUSR) == 0 && ftruncate(file, static_cast<off_t>(prefix.bytes)) == 0 && lseek(file, 0, SEEK_END) >= 0)
+			return file;
+		if (file >= 0) close(file);
+#if defined(__APPLE__)
+		// A clone keeps the source's flags, and a locked file cannot be removed.
+		(void)lchflags(temp_path.c_str(), 0);
+#endif
+		(void)unlink(temp_path.c_str());
+		return -1;
+	}
+#endif
+
+	/// <summary>Passes part of an existing file to a producer's sink in bounded chunks.</summary>
+	inline bool AppendFileRange(const std::filesystem::path& path, std::uint64_t offset, std::uint64_t bytes, const std::function<bool(std::string_view)>& append)
+	{
+		if (bytes == 0) return true;
+		ReadFileStream source;
+		if (offset > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()) || !OpenReadFile(path, source)) return false;
+		source.seekg(static_cast<std::streamoff>(offset));
+		std::string buffer(static_cast<std::size_t>(std::min<std::uint64_t>(bytes, 1024U * 1024U)), '\0');
+		while (bytes != 0)
+		{
+			const std::size_t count = static_cast<std::size_t>(std::min<std::uint64_t>(bytes, buffer.size()));
+			if (!source.read(buffer.data(), static_cast<std::streamsize>(count)) || !append(std::string_view(buffer.data(), count))) return false;
+			bytes -= count;
+		}
+		return true;
+	}
+
 	/// <summary>Produces a complete private temporary file in bounded chunks and syncs it before publication.</summary>
 	inline bool WriteAndSyncAtomicTemp(const std::filesystem::path& temp_path,
-	    const AtomicTempProducer& produce, const AtomicWriteStageHook& hook, AtomicWriteResult& result)
+	    const AtomicTempProducer& produce, const AtomicWriteStageHook& hook, AtomicWriteResult& result, const AtomicTempPrefix& prefix = {})
 	{
 		DelayDurableWriteForTests();
 		bool file_closed = false;
+		bool copy_prefix = prefix.bytes != 0;
 #if defined(_WIN32)
 		std::filesystem::path native_path;
 		if (!NativeFilePath(temp_path, native_path, result.error)) return false;
@@ -1033,7 +1210,13 @@ namespace uam::io
 			return closed;
 		};
 #else
-		const int file = open(temp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, S_IRUSR | S_IWUSR);
+		int file = copy_prefix ? CreateSharedPrefixTemp(temp_path, prefix) : -1;
+		if (file >= 0)
+		{
+			copy_prefix = false;
+			result.shares_prefix = true;
+		}
+		else file = open(temp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, S_IRUSR | S_IWUSR);
 		if (file < 0) { result.error = "Failed to create temporary file: " + AtomicWriteSystemError(errno); return false; }
 		const auto close_file = [&]()
 		{
@@ -1074,6 +1257,12 @@ namespace uam::io
 				}
 				return true;
 			};
+			if (copy_prefix && !AppendFileRange(prefix.source, 0, prefix.bytes, append))
+			{
+				if (result.error.empty() && !result.interrupted) result.error = "Failed to copy the unchanged start of the previous file.";
+				close_file();
+				return false;
+			}
 			if (!produce(append) || (!writing_started && !ContinueAtomicWrite(hook, AtomicWriteStage::DuringWrite, result)) ||
 			    !ContinueAtomicWrite(hook, AtomicWriteStage::AfterFlush, result)) { close_file(); return false; }
 #if defined(_WIN32)
@@ -1195,16 +1384,17 @@ namespace uam::io
 		const bool destination_exists = !ec && status.type() != std::filesystem::file_type::not_found;
 		if (destination_exists && !std::filesystem::is_regular_file(status)) { result.error = "Destination must be a regular file."; return result; }
 		const std::filesystem::path backup_path = MakeBackupPath(path);
-		const std::filesystem::path backup_temp_path = MakeTempWritePath(backup_path);
 		if (!ContinueAtomicWrite(hook, AtomicWriteStage::BeforeReplace, result))
 		{
 			return result;
 		}
 
 #if defined(_WIN32)
-		if (!ReplaceAtomicTemp(path, temp_path, backup_temp_path, destination_exists, preserve_backup, result, sync_replace))
+		const std::filesystem::path predecessor_path = MakeTempWritePath(preserve_backup ? backup_path : path);
+		const InterruptedReplaceOutcome replaced = ReplaceAtomicTemp(path, temp_path, predecessor_path, destination_exists, false, result, sync_replace);
+		if (replaced != InterruptedReplaceOutcome::Installed)
 		{
-			RemoveAtomicTempNoThrow(temp_path);
+			if (replaced == InterruptedReplaceOutcome::Unchanged) RemoveAtomicTempNoThrow(temp_path);
 			return result;
 		}
 		result.primary_committed = true;
@@ -1252,25 +1442,23 @@ namespace uam::io
 		{
 			if (!preserve_backup)
 			{
-#if !defined(_WIN32)
 				RemoveAtomicTempNoThrow(predecessor_path);
-#endif
 				result.success = true;
 				result.primary_committed = true;
 				result.stage = AtomicWriteStage::Complete;
 				return result;
 			}
 #if defined(_WIN32)
-			std::filesystem::path native_backup_temp_path;
+			std::filesystem::path native_predecessor_path;
 			std::filesystem::path native_backup_path;
-			if (!NativeFilePath(backup_temp_path, native_backup_temp_path, result.error) ||
+			if (!NativeFilePath(predecessor_path, native_predecessor_path, result.error) ||
 			    !NativeFilePath(backup_path, native_backup_path, result.error))
 			{
 				result.success = true;
 				result.backup_degraded = true;
 				return result;
 			}
-			if (!InstallBackupReplacing(native_backup_temp_path, native_backup_path))
+			if (!InstallBackupReplacing(native_predecessor_path, native_backup_path))
 			{
 				result.error = "Destination was saved, but its recovery backup could not be installed: " + AtomicWriteSystemError(GetLastError());
 				result.success = true;
@@ -1385,7 +1573,7 @@ namespace uam::io
 #if defined(_WIN32)
 		// Capture predecessors for secondary files too. Failed ReplaceFileW can be partial:
 		// do not delete either possible evidence location after replacement permission.
-		if (!ReplaceAtomicTemp(destination, candidate, evidence, destination_exists, destination_exists, result, sync_replace)) return result;
+		if (ReplaceAtomicTemp(destination, candidate, evidence, destination_exists, true, result, sync_replace) != InterruptedReplaceOutcome::Installed) return result;
 		result.primary_committed = true;
 #else
 		// The reserved private evidence path holds a fallback's kept predecessor, so retained evidence covers it.
@@ -1602,8 +1790,6 @@ namespace uam::io
 		CleanupAbandonedAtomicTempsThrottled(path);
 
 		const std::filesystem::path temp_path = MakeTempWritePath(path);
-		const std::filesystem::path backup_path = MakeBackupPath(path);
-		const std::filesystem::path backup_temp_path = MakeTempWritePath(backup_path);
 		if (!WriteAndSyncAtomicTemp(temp_path, content, hook, result, sync_to_disk))
 		{
 			if (!result.interrupted)
@@ -1673,5 +1859,18 @@ namespace uam::io
 	inline bool WriteBinaryFileWithBackup(const std::filesystem::path& path, std::string_view content)
 	{
 		return AtomicWriteFileWithBackup(path, content);
+	}
+
+	/// <summary>Makes earlier renames and new names in these folders durable. Windows writes them through already.</summary>
+	inline bool SyncDirectories(const std::vector<std::filesystem::path>& directories)
+	{
+#if !defined(_WIN32)
+		AtomicWriteResult synced;
+		for (const std::filesystem::path& directory : directories)
+			if (uam::paths::PathExistsNoThrow(directory) && !SyncAtomicWriteDirectory(directory, synced)) return false;
+#else
+		(void)directories;
+#endif
+		return true;
 	}
 } // namespace uam::io

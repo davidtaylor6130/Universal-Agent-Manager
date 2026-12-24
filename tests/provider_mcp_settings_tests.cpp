@@ -342,8 +342,11 @@ UAM_TEST(ProviderMcpExplicitOptOutRejectsAnOtherwiseLiveLaunchOverride)
 	capability.session_chat_id = "foreign-chat";
 	UAM_ASSERT_EQ(status()["status"].get<std::string>(), std::string("missing"));
 	capability.session_chat_id = chat.id;
+	UAM_ASSERT(!status()["toolsPaused"].get<bool>());
 	capability.expires_at_epoch_ms = uam::time::SystemEpochMillisecondsNow() - 1;
 	UAM_ASSERT_EQ(status()["status"].get<std::string>(), std::string("missing"));
+	UAM_ASSERT(status()["toolsPaused"].get<bool>());
+	UAM_ASSERT(status()["detail"].get<std::string>().find("Send a message in the chat to resume") != std::string::npos);
 	uam::UamControlService::Shutdown(app);
 }
 

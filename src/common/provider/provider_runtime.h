@@ -498,6 +498,9 @@ class IProviderRuntime
 	virtual bool OnAcpHoldUnconfirmedInput(uam::AppState&, uam::AcpSessionState&, ChatSession&,
 	    const std::string&, std::optional<int> = std::nullopt) const { return false; }
 
+	/// <summary>True when provider error text says the conversation it was asked to resume no longer exists.</summary>
+	virtual bool ReportsMissingConversation(std::string_view) const { return false; }
+
 	/// <summary>Projects provider-owned child activity; managed UAM child runs are counted separately.</summary>
 	virtual std::size_t AcpBackgroundTaskCount(const uam::AcpSessionState& session) const;
 

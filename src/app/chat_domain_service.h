@@ -89,6 +89,7 @@ class ChatDomainService
 	void SetSelectedChatIndexOrNearest(uam::AppState& app, int preferred_index) const;
 	void SelectRememberedOrFirstChat(uam::AppState& app) const;
 	void SortChatsByRecent(std::vector<ChatSession>& chats) const;
+	void SortChatsByRecent(uam::AppState& app) const;
 	bool ShouldReplaceChatForDuplicateId(const ChatSession& candidate, const ChatSession& existing) const;
 	std::vector<ChatSession> DeduplicateChatsById(std::vector<ChatSession> chats) const;
 	void RefreshRememberedSelection(uam::AppState& app) const;

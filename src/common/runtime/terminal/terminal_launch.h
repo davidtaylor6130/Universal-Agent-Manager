@@ -20,6 +20,7 @@
 #include "common/chat/chat_repository.h"
 #include "common/config/execution_host_config.h"
 #include "common/paths/workspace_root.h"
+#include "common/provider/claude_named_session.h"
 #include "common/provider/provider_ids.h"
 #include "common/provider/provider_runtime.h"
 #include "common/runtime/app_time.h"
@@ -56,46 +57,65 @@ namespace uam
 		return false;
 	}
 
-	/// <summary>Bind a new Claude terminal before launch, or open the native picker for a legacy chat.</summary>
-	inline bool PrepareFreshClaudeTerminalArgv(AppState& app, ChatSession& chat,
+	/// <summary>Choose the session a new Claude terminal creates, or open the native picker for a legacy chat.</summary>
+	/// The chat is not linked here: BindFreshClaudeTerminalSession does that once the launch is ready.
+	inline bool PrepareFreshClaudeTerminalArgv(CliTerminalState& terminal, const ChatSession& chat, const std::string& owner,
 	    std::vector<std::string>& argv, std::string& error)
 	{
-		if (!chat.native_session_id.empty()) return true;
-		if (!chat.remote_claude_session_unstarted && !chat.native_session_reset_pending)
+		if (!chat.native_session_id.empty() || (!chat.remote_claude_session_unstarted && !chat.native_session_reset_pending))
 		{
+			terminal.pending_claude_session_id.clear();
 			// Older chats may have launched before UAM recorded remote Claude IDs.
-			argv.push_back("--resume");
+			if (chat.native_session_id.empty()) argv.push_back("--resume");
 			return true;
 		}
 
-		// Claude has no empty-session creation command. Save the ID before launch
-		// starts so every later launch can target the same conversation.
-		const std::string session_id = PlatformServicesFactory::Instance().process_service.GenerateUuid();
-		if (session_id.empty())
+		// Claude has no empty-session creation command, so UAM names the session. Preparation re-enters the launch and
+		// compares its arguments, so the same ID is kept until the launch succeeds or the chat moves elsewhere.
+		if (terminal.pending_claude_session_id.empty() || terminal.pending_claude_session_owner != owner)
+		{
+			terminal.pending_claude_session_id = PlatformServicesFactory::Instance().process_service.GenerateUuid();
+			terminal.pending_claude_session_owner = owner;
+		}
+		if (terminal.pending_claude_session_id.empty())
 		{
 			error = "Could not create a Claude session ID.";
 			return false;
 		}
+		argv.push_back("--session-id");
+		argv.push_back(terminal.pending_claude_session_id);
+		return true;
+	}
+
+	/// <summary>Link and save the pending Claude session just before its process starts, so every later launch resumes it.</summary>
+	inline bool BindFreshClaudeTerminalSession(AppState& app, CliTerminalState& terminal, ChatSession& chat, std::string& error)
+	{
+		const std::string session_id = std::exchange(terminal.pending_claude_session_id, {});
 		const bool previous_reset_pending = chat.native_session_reset_pending;
+		const bool previous_unstarted = chat.remote_claude_session_unstarted;
 		chat.LinkNativeSessionId(session_id);
+		chat.claude_named_session = uam::paths::IsControllerLocalWorkspace(chat) ? ClaudeNamedSessionKey(session_id) : std::string{};
 		chat.remote_claude_session_unstarted = false;
 		if (!ChatRepository::SaveChat(app.data_root, chat))
 		{
 			chat.native_session_id.clear();
 			chat.native_session_reset_pending = previous_reset_pending;
-			chat.remote_claude_session_unstarted = true;
+			chat.remote_claude_session_unstarted = previous_unstarted;
 			error = "Could not save the Claude session ID; retry when storage is available.";
 			return false;
 		}
-		argv.push_back("--session-id");
-		argv.push_back(session_id);
+		terminal.attached_session_id = session_id;
 		return true;
 	}
 
-	inline bool PrepareRemoteClaudeTerminalArgv(AppState& app, ChatSession& chat,
-	    std::vector<std::string>& argv, std::string& error)
+	/// <summary>Undo BindFreshClaudeTerminalSession when its process never started, so the next launch creates a session.</summary>
+	inline void UnbindFreshClaudeTerminalSession(AppState& app, CliTerminalState& terminal, ChatSession& chat, bool reset_pending)
 	{
-		return PrepareFreshClaudeTerminalArgv(app, chat, argv, error);
+		chat.native_session_id.clear();
+		chat.native_session_reset_pending = reset_pending;
+		chat.remote_claude_session_unstarted = true;
+		terminal.attached_session_id.clear();
+		if (!ChatRepository::SaveChat(app.data_root, chat)) app.pending_chat_save_at_by_chat_id[chat.id] = GetAppTimeSeconds() + 1.0;
 	}
 
 	inline bool StartCliTerminalForChat(AppState& app, CliTerminalState& terminal, ChatSession& chat, int rows, int cols)
@@ -128,6 +148,10 @@ namespace uam
 			const ExecutionRoutingDecision routing = AdmitExecutionRouting(app, chat, true);
 			if (routing.status == ExecutionRoutingStatus::Waiting || routing.status == ExecutionRoutingStatus::Invalid)
 			{
+				terminal.host_admission_wait = RepositoryCheckHeldForRouting(app, chat.id);
+				terminal.repository_check_held = !terminal.host_admission_wait.empty();
+				terminal.host_admission_run_anyway_offered = terminal.repository_check_held &&
+				    HostAdmissionClassForChat(nullptr, chat) == host_admission::WorkClass::Interactive;
 				terminal.last_error.clear();
 				terminal.should_launch = true;
 				return true;
@@ -154,22 +178,27 @@ namespace uam
 			{
 				terminal.host_admission_wait = admission.message;
 				terminal.host_admission_run_anyway_offered = admission.run_anyway_offered;
+				terminal.repository_check_held = false;
 				terminal.last_error.clear();
 				terminal.should_launch = true;
 				return true;
 			}
-			terminal.host_admission_wait.clear();
-			terminal.host_admission_run_anyway_offered = false;
-			terminal.host_admission_run_anyway = false;
 		}
 		std::string repository_error;
 		const RepositoryRouteLaunchState repository = PrepareRepositoryRouteLaunch(app, chat, repository_error);
-		if (repository == RepositoryRouteLaunchState::Pending)
+		if (repository == RepositoryRouteLaunchState::Pending || repository == RepositoryRouteLaunchState::Held)
 		{
+			terminal.host_admission_wait = repository_error;
+			terminal.repository_check_held = repository == RepositoryRouteLaunchState::Held;
+			terminal.host_admission_run_anyway_offered = terminal.repository_check_held &&
+			    HostAdmissionClassForChat(nullptr, chat) == host_admission::WorkClass::Interactive;
 			terminal.last_error.clear();
 			terminal.should_launch = true;
 			return true;
 		}
+		terminal.host_admission_wait.clear();
+		terminal.host_admission_run_anyway_offered = false;
+		terminal.host_admission_run_anyway = false;
 		if (repository == RepositoryRouteLaunchState::Failed)
 			return FailCliTerminalStart(terminal, CliTerminalLifecycleState::Stopped, repository_error);
 		const ExecutionHost* execution_host =
@@ -332,17 +361,22 @@ namespace uam
 		{
 			return FailCliTerminalStart(terminal, CliTerminalLifecycleState::Stopped, "Active provider does not expose an interactive CLI command.");
 		}
-		if (provider.id == uam::provider_ids::kClaudeCli &&
-		    ResolveProviderInteractiveResumeId(app, chat, provider).empty())
+		const std::string resume_session_id = ResolveProviderInteractiveResumeId(app, chat, provider);
+		if (provider.id == uam::provider_ids::kClaudeCli && resume_session_id.empty())
 		{
 			std::string error;
-			if (!PrepareFreshClaudeTerminalArgv(app, chat, provider_argv, error))
+			const std::string owner = nlohmann::json::array({provider.id, execution_host->id, execution_host->ssh_alias, uam::paths::Utf8PathString(uam::paths::ResolveWorkspaceRootPath(app, chat))}).dump();
+			if (!PrepareFreshClaudeTerminalArgv(terminal, chat, owner, provider_argv, error))
 				return FailCliTerminalStart(terminal, CliTerminalLifecycleState::Stopped, error);
 		}
+		else terminal.pending_claude_session_id.clear();
+		const bool creates_claude_session = !terminal.pending_claude_session_id.empty();
+		// The session this launch will own. The terminal itself is attached to a new one only once it is saved.
+		const std::string launch_session_id = creates_claude_session ? terminal.pending_claude_session_id : resume_session_id;
 		terminal.rows = ClampCliTerminalLaunchRows(rows);
 		terminal.cols = ClampCliTerminalLaunchCols(cols);
 		terminal.attached_chat_id = chat.id;
-		terminal.attached_session_id = ResolveProviderInteractiveResumeId(app, chat, provider);
+		terminal.attached_session_id = resume_session_id;
 		terminal.linked_files_snapshot = chat.linked_files;
 
 		// Capture the provider baseline before an unbound native CLI starts.
@@ -351,7 +385,7 @@ namespace uam
 			ChatHistorySyncService().ExportChatToNative(app, chat);
 			terminal.session_ids_before = ChatHistorySyncService().SessionIdsFromChats(ChatHistorySyncService().LoadNativeSessionChats(native_history_chats_dir, provider));
 		}
-		else if (!remote && terminal.attached_session_id.empty())
+		else if (!remote && launch_session_id.empty())
 		{
 			terminal.session_ids_before = runtime.SnapshotInteractiveSessionIds();
 		}
@@ -370,7 +404,7 @@ namespace uam
 		terminal.last_polled_time_s = 0.0;
 		terminal.input_ready = false;
 		terminal.startup_time_s = launch_time_s;
-		terminal.native_identity_requires_owned_reply = terminal.attached_session_id.empty() &&
+		terminal.native_identity_requires_owned_reply = launch_session_id.empty() &&
 		    (provider.id == provider_ids::kCodexCli || provider.id == provider_ids::kGeminiCli);
 		terminal.native_identity_command.clear();
 		terminal.native_identity_output.clear();
@@ -380,7 +414,7 @@ namespace uam
 		terminal.composer_may_hold_draft = false;
 		terminal.composer_last_input_byte = 0;
 		const std::string version_key = CliProviderVersionStateKey(provider.id, execution_host->id);
-		if (terminal.attached_session_id.empty())
+		if (launch_session_id.empty())
 		{
 			const std::unordered_map<std::string, CliProviderVersionState>::const_iterator version = app.runtime_cli_versions_by_provider_id.find(version_key);
 			if (version != app.runtime_cli_versions_by_provider_id.end() && version->second.checked)
@@ -405,6 +439,14 @@ namespace uam
 			if (!startup_error.empty()) return FailCliTerminalStart(terminal, CliTerminalLifecycleState::Stopped, startup_error);
 			terminal.should_launch = true;
 			return true;
+		}
+		const bool reset_pending_before_bind = chat.native_session_reset_pending;
+		if (creates_claude_session && !BindFreshClaudeTerminalSession(app, terminal, chat, startup_error))
+		{
+			StopCliTerminal(terminal, false);
+			terminal.should_launch = false;
+			terminal.last_error = startup_error;
+			return false;
 		}
 		launch_argv = provider_argv;
 		if (remote && provider.id == provider_ids::kCodexCli && !context_launch_channel.empty() && !chat.provider_handoff_context.empty() && (chat.native_session_id.empty() || chat.provider_handoff_session_id != chat.native_session_id))
@@ -431,6 +473,7 @@ namespace uam
 				terminal.last_error = uam::strings::NonEmptyOrFallback(startup_error, "Failed to start provider terminal.");
 			}
 			LogCliDiagnosticEvent(app, "start_cli_terminal_for_chat", "process_launch_failed", &terminal, terminal.last_error);
+			if (creates_claude_session) UnbindFreshClaudeTerminalSession(app, terminal, chat, reset_pending_before_bind);
 			StopCliTerminal(terminal, false);
 			return false;
 		}
