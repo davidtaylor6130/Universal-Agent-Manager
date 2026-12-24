@@ -70,7 +70,7 @@ describe('getting started guide', () => {
       expect(document.activeElement?.textContent).toBe(title())
       titles.push(title())
     }
-    expect(titles).toEqual(['Welcome to UAM', 'Choose your AI tools', 'Choose when chats ask you', 'Add a project folder', 'Your setup'])
+    expect(titles).toEqual(['Welcome to UAM', 'Choose your AI tools', 'Choose when chats ask you', 'Add a workspace', 'Your setup'])
     expect(button('Next')).toBeUndefined()
     await click('Back')
     expect(progress()).toBe('Step 4 of 5')
@@ -257,6 +257,8 @@ describe('getting started guide', () => {
 
   it('adds a workspace from a chosen folder and refuses the same one twice', async () => {
     await next(3)
+    expect(step().textContent).toContain('Any folder you add to UAM.')
+    expect(step().textContent).toContain('A folder whose changes Git or SVN keeps track of')
     await click('Choose folder')
     expect(requests.at(-1)).toMatchObject({ action: 'createFolder', payload: { title: 'shop', directory: '/Users/me/code/shop', executionHostId: 'local' } })
     expect(step().textContent).toContain('/Users/me/code/shop')

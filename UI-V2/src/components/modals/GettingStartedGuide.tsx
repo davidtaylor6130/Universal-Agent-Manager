@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { ArrowUpRight, Download, Folder, FolderPlus, KeyRound, MessageSquare, Plus, RefreshCw, ShieldCheck, SlidersHorizontal, TerminalSquare } from 'lucide-react'
+import { ArrowUpRight, Download, Folder, FolderPlus, GitBranch, KeyRound, MessageSquare, Plus, RefreshCw, ShieldCheck, SlidersHorizontal, TerminalSquare } from 'lucide-react'
 import { CODEX_ENABLED, COMPUTER_USE_ENABLED, CUSTOM_ACP_ENABLED } from '../../config/buildFeatures'
 import { sendToCEF } from '../../ipc/cefBridge'
 import { useAppStore } from '../../store/useAppStore'
@@ -18,7 +18,7 @@ const STEPS = [
   { id: 'welcome', label: 'Welcome', title: 'Welcome to UAM' },
   { id: 'tools', label: 'AI tools', title: 'Choose your AI tools' },
   { id: 'permissions', label: 'Permissions', title: 'Choose when chats ask you' },
-  { id: 'workspace', label: 'Workspace', title: 'Add a project folder' },
+  { id: 'workspace', label: 'Workspace', title: 'Add a workspace' },
   { id: 'finish', label: 'Finish', title: 'Your setup' },
 ] as const
 
@@ -301,8 +301,12 @@ function WorkspaceStep({ onError }: { onError: (message: string) => void }) {
   // Newest first, so a folder that was just added is on screen.
   const shown = [...folders].reverse().slice(0, SHOWN_WORKSPACES)
   return <>
-    <p>A workspace is a project folder. Chats in it can read its files and, when you allow it, change them.</p>
-    <SettingsSection title="Workspaces" actions={<Button size="sm" leadingIcon={<FolderPlus size={14} aria-hidden />} onClick={() => void add()}>{folders.length ? 'Add another folder' : 'Choose folder'}</Button>}>
+    <SettingsSection title="Workspaces and projects">
+      <SettingRow icon={<Folder size={16} aria-hidden />} title="Workspace" description="Any folder you add to UAM. Chats in it can read its files and, when you allow it, change them." />
+      <SettingRow icon={<GitBranch size={16} aria-hidden />} title="Git or SVN project" description="A folder whose changes Git or SVN keeps track of, with or without UAM." />
+      <p className="uam-prov-sub">Add a Git or SVN project as a workspace to use branches and commits in UAM too.</p>
+    </SettingsSection>
+    <SettingsSection title="Your workspaces" actions={<Button size="sm" leadingIcon={<FolderPlus size={14} aria-hidden />} onClick={() => void add()}>{folders.length ? 'Add another folder' : 'Choose folder'}</Button>}>
       {folders.length === 0 && <p className="uam-prov-sub">No workspaces yet. You can also add one later from the sidebar.</p>}
       {shown.map((folder) => <SettingRow key={folder.id} icon={<Folder size={16} aria-hidden />} title={folder.name} description={folder.directory} />)}
       {folders.length > shown.length && <p className="uam-prov-sub">{`And ${folders.length - shown.length} more in the sidebar.`}</p>}
