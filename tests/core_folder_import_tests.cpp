@@ -1683,7 +1683,7 @@ UAM_TEST(ClaudeNativeDiscoveryFollowsLatestBranchAndSkipsCorruptSessions)
 	};
 	UAM_ASSERT(uam::io::WriteTextFile(project / "session.jsonl", record("root", "", "user", "question") + record("discarded", "root", "assistant", "old branch") + record("chosen", "root", "assistant", "current branch")));
 	UAM_ASSERT(uam::io::WriteTextFile(project / "corrupt.jsonl", "{broken"));
-	const nlohmann::json boundary{{"uuid", "boundary"}, {"parentUuid", "chosen"}, {"type", "system"}, {"subtype", "compact_boundary"}};
+	const nlohmann::json boundary{{"uuid", "boundary"}, {"parentUuid", nullptr}, {"logicalParentUuid", "chosen"}, {"type", "system"}, {"subtype", "compact_boundary"}};
 	const nlohmann::json summary{{"uuid", "summary"}, {"parentUuid", "boundary"}, {"type", "user"}, {"isCompactSummary", true}, {"cwd", workspace.string()}, {"message", {{"role", "user"}, {"content", "compact summary"}}}};
 	UAM_ASSERT(uam::io::WriteTextFile(project / "session.jsonl", record("root", "", "user", "question") + record("chosen", "root", "assistant", "current branch") + boundary.dump() + "\n" + summary.dump() + "\n"));
 	ChatFolder folder{"folder", "Workspace", workspace.string(), false};
