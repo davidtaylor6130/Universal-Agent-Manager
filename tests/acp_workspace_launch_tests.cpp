@@ -338,6 +338,24 @@ UAM_TEST(AcpWorkspaceFailureFailsManagedRunInsteadOfHolding)
 	AssertManagedLaunchFailed(fixture.app);
 }
 
+UAM_TEST(AcpManagedRunWithALongDamagedProviderErrorIsStillSavedAsFailed)
+{
+	WorkspacePromptFixture fixture;
+	const std::shared_ptr<uam::WorktreeLaunchPreparationTask> task = SeedOwnedAcpWorkspaceTask(fixture);
+	uam::AcpSessionState& session = *fixture.session;
+	const std::string run_id = BindManagedRunForLaunchFailure(fixture.app, session, fixture.app.chats.front().id);
+	session.worktree_launch_pending = true;
+	session.worktree_launch_cancellation = task->cancellation;
+	task->error = "Provider failed: " + std::string(1, '\0') + "\xff" + std::string(5U * 1024U, 'x');
+	UAM_ASSERT_EQ(uam::acp_detail::PrepareAcpWorkspaceForLaunch(fixture.app, session, fixture.app.chats.front()), uam::WorktreeLaunchPreparationState::Failed);
+	AssertManagedLaunchFailed(fixture.app);
+	const std::string& diagnostic = fixture.app.agent_runs.front().diagnostic;
+	UAM_ASSERT(diagnostic.find("Provider failed: \xEF\xBF\xBDxxx") != std::string::npos);
+	UAM_ASSERT(diagnostic.size() <= 4096U && diagnostic.find('\0') == std::string::npos);
+	const std::string saved = uam::io::ReadTextFile(fixture.app.data_root / "agent-runs" / (run_id + ".json"));
+	UAM_ASSERT_EQ(nlohmann::json::parse(saved).value("status", ""), std::string("failed"));
+}
+
 UAM_TEST(AcpRemoteStopAttachSkipsAFailingWorkspace)
 {
 	// Stop always works: a restored remote turn whose worktree no longer validates (its branch was switched) must still

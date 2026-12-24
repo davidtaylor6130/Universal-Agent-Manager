@@ -1,3 +1,5 @@
+import { sessionById } from '../../utils/sessionIndex'
+import { useListedSessions } from '../../hooks/useListedSessions'
 import { AutomationStartQuestion } from '../chat/AutomationStartQuestion'
 import { LinkedPullRequests, WatchPullRequestDialog } from '../chat/LinkedPullRequests'
 import type { AcpPromptPresentationObserver } from '../../store/storeTypes'
@@ -31,7 +33,9 @@ import { assignChatToPane, readChatGridLayout } from '../../utils/chatGridStorag
 import { ClipboardEvent, DragEvent, FormEvent, KeyboardEvent, type ReactElement, type ReactNode, cloneElement, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
 import { useShallow } from 'zustand/react/shallow'
+import { shallow } from 'zustand/shallow'
 import type { ComputerUseActionResult, Session } from '../../types/session'
+import { VcsFollowChoice, useVcsFollowKey } from '../shared/VcsFollowChoice'
 import { useAppStore, type ChatAttachmentInput, type DictationPushMessage, type VcsChangedFile, type VcsCommitStatus, type UamAgentCycleShortcut, type UamAgentSummary } from '../../store/useAppStore'
 import type { Attachment, Message, MessageBranchWitness } from '../../types/message'
 import type { Provider } from '../../types/provider'
@@ -45,7 +49,8 @@ import { buildAcpErrorCopyText, ChatAnnouncer, ChatStatusStrip, CopyTextButton, 
 import { restartWithRaisedTimeout, TIMEOUT_RESTART_STEP_SECONDS, TimeoutStopNotice, type TimeoutRestartOutcome } from '../chat/TimeoutStopNotice'
 import { SubAgentDisclosureProvider, WorkSectionContext, ConversationWork, type WorkTraceDisclosureState } from '../chat/ConversationWork'
 import { MessageFrame, ToolCallModal, UserInputInlineCard } from '../chat/ToolCallViews'
-import { createQuestionMemory, type QuestionMemory, type QuestionSubmitState } from '../chat/QuestionInput'
+import type { QuestionSubmitState } from '../chat/QuestionInput'
+import { questionKeyFor, useQuestionMemory } from '../chat/questionMemoryStore'
 import { RepositoryDiffDialog } from '../shared/RepositoryDiffDialog'
 import { attachmentChipKind, AttachmentList, PersistedMessageContent, TurnTimelineContent, formatWorkedDuration, stoppedResponseLabel, attachmentLabel, goalReviewForMessage, type WorkingDisplayMode } from '../chat/MessageBlocks'
 import { acpRuntimeBlocksControlChanges, PERMISSION_MODES, ComposerIcon, ComposerSendButton, ComposerToolbar, ComposerAgentSelector, permissionModeIcon, permissionModeForTier, providerConfigVariantOptions, type DictationState } from '../chat/Composer'
@@ -68,7 +73,7 @@ import { ComposerRichInput, composerInputEditable, setComposerInputSelection, ty
 import { mentionActionToken, replaceSlashAction, slashActionToken } from '../../utils/slashActionToken'
 import { compactCommandInstructions } from '../../utils/compactCommand'
 import { findSkillTokens, promptSkillEntries, retainedSkillFiles, sameSkillPath, skillCommandName, slashName } from '../../utils/skillTokens'
-import { acknowledgeChatComposerDraft, readChatComposerDraft, subscribeComposerDraftAcknowledgements, withoutAcknowledgedComposerDraft, writeChatComposerDraft } from '../../utils/composerDraftStorage'
+import { acknowledgeChatComposerDraft, beginStagingAttachments, composerAttachmentsFor, failStagingAttachments, finishStagingAttachments, readChatComposerDraft, readyAttachments as finishedAttachments, restoreComposerAttachments, subscribeComposerAttachments, subscribeComposerDraftAcknowledgements, updateComposerAttachments, withoutAcknowledgedComposerDraft, writeChatComposerDraft, type LocalAttachment } from '../../utils/composerDraftStorage'
 import { getTopmostModal } from '../../utils/modalFocus'
 
 // Confirmed pre-send refusals only; a replaced chat's in-flight outcome is unknown and keeps its own notice.
@@ -134,7 +139,22 @@ function paletteDraftSelector(draft: ComposerDraftSnapshot): ComposerDraftSnapsh
 /** The local command the whole draft is, so Send can name it. A string, so typing a message after a leading `/skill` changes nothing here. */
 function draftCommandSelector(draft: ComposerDraftSnapshot): string {
   const text = draft.text.trim()
-  return compactCommandInstructions(text) !== null ? '/compact' : /^\/side(-return|-dismiss)?$/.test(text) ? text : ''
+  return compactCommandInstructions(text) !== null ? '/compact' : /^\/side(-return|-dismiss)?$/.test(text) || parseLocalCommand(text) ? text : ''
+}
+/** Commands UAM applies itself. The first group takes one choice; the second is only ever the whole draft. */
+const LOCAL_CHOICE_COMMAND = /^\/(permission|memory|reasoning|speed|variants)(?:\s+(\S+))?$/i
+const LOCAL_PLAIN_COMMAND = /^\/(model|goal|computer|attach|skills)$/i
+function parseLocalCommand(text: string): { name: string; choice?: string; takesChoice: boolean } | null {
+  const match = LOCAL_CHOICE_COMMAND.exec(text) ?? LOCAL_PLAIN_COMMAND.exec(text)
+  return match && { name: match[1].toLowerCase(), choice: match[2], takesChoice: LOCAL_CHOICE_COMMAND.test(text) }
+}
+/** The choice typed after a local command: an exact id or name, else the only one it begins. */
+function matchLocalChoice<T extends { id: string; name: string }>(choices: readonly T[], typed: string): T | undefined {
+  const wanted = typed.toLowerCase()
+  const keys = (choice: T) => [choice.id.toLowerCase(), choice.name.toLowerCase().replace(/\s+/g, '-')]
+  const exact = choices.filter((choice) => keys(choice).includes(wanted))
+  const matches = exact.length > 0 ? exact : choices.filter((choice) => keys(choice).some((key) => key.startsWith(wanted)))
+  return matches.length === 1 ? matches[0] : undefined
 }
 const draftHasSlashSelector = (draft: ComposerDraftSnapshot) => draft.text.includes('/')
 const SCROLL_NEAR_BOTTOM_THRESHOLD = 100
@@ -187,13 +207,8 @@ interface PendingClaudePlanPrompt {
 const PLAN_APPROVE_PROMPT = 'Proceed with the plan.'
 const PLAN_DENY_PROMPT = 'Do not proceed with this plan. Please revise it before making changes.'
 
-type LocalAttachmentStatus = 'ready' | 'staging' | 'failed'
 /** `message` is one fixed sentence for the notice; backend text and next steps go in `detail`. */
 type WorkspaceFeedback = { message: string; tone: 'success' | 'warning' | 'error'; detail?: string }
-interface LocalAttachment extends Attachment {
-  status: LocalAttachmentStatus
-  error?: string
-}
 
 function filePathFromBrowserFile(file: File): string {
   const maybeFile = file as File & { path?: string }
@@ -270,6 +285,18 @@ function contentIsExactlyTurnText(content: string, events: readonly AcpTurnEvent
  * loses nothing, and keeping it would show its saved view cards beside the timeline's copies (#746). */
 function rowMatchesTextFreeTurn(content: string, events: readonly AcpTurnEvent[]) {
   return events.length > 0 && !events.some((event) => event.type === 'assistant_text' && event.text.trim()) && !content.trim()
+}
+
+/** Streamed text is appended to the last row while the turn's own events show it, so that row growing changes nothing on
+ * screen. Once the turn ends or another row takes over, the row's latest text is read again. */
+function onlyHiddenTailGrew(previous: Message[], next: Message[], acp: AcpBinding | undefined, historyStartIndex: number) {
+  const last = next.length - 1
+  if (last < 0 || previous.length !== next.length || !acp?.processing || !acp.turnEvents?.length) return false
+  const recorded = (acp.turnAssistantMessageIndex ?? -1) - historyStartIndex
+  if (recorded !== last && (recorded !== last - 1 || next[recorded]?.role !== 'assistant')) return false
+  const [before, after] = [previous[last], next[last]]
+  return after.role === 'assistant' && Boolean(before.isStreaming && after.isStreaming && before.content.trim()) &&
+    shallow({ ...before, content: after.content }, after) && previous.every((message, index) => index === last || message === next[index])
 }
 
 function lastMessageIndexWithRole(messages: Message[], role: Message['role']) {
@@ -400,6 +427,8 @@ function ProviderHandoffDialog({
       onCancel={onCancel}
     >
       <div className="space-y-4">
+        {/* First, so it is in view even when a short window makes this message scroll. */}
+        {uncertainDelivery && <Notice tone="warning" role="alert" title="Delivery unconfirmed" dismissible={false}>UAM cannot confirm whether the provider received this chat's latest message. If it did, switching may run that prompt twice.{override.startsWith('stranded') && ' A held message has not been sent and will not be sent; its text stays in this chat.'}{override.endsWith('disconnected') && ' The previous provider keeps running until the host can be reached. UAM then stops it, and new messages wait for that.'}{activeGoal && ' The active goal will be blocked.'} Cancel to leave this chat unchanged.</Notice>}
         <p>UAM keeps the recorded conversation, but provider-native state cannot move between providers.</p>
         <div>
           <div className="mb-1 text-xs font-semibold uppercase tracking-wide" style={{ color: 'var(--green)' }}>Kept</div>
@@ -423,7 +452,6 @@ function ProviderHandoffDialog({
         <p className="text-xs" style={{ color: 'var(--text-3)' }}>Anything the current provider did not record in UAM will not transfer.</p>
         {blockedReason && <Notice tone="warning" role="alert" title="Cannot switch yet" dismissible={false}>{blockedReason}</Notice>}
         {versionNote && <p className="text-xs" style={{ color: 'var(--text-2)' }}>{versionNote}</p>}
-        {uncertainDelivery && <Notice tone="warning" role="alert" title="Delivery unconfirmed" dismissible={false}>UAM cannot confirm whether the provider received this chat's latest message. If it did, switching may run that prompt twice.{override.startsWith('stranded') && ' A held message has not been sent and will not be sent; its text stays in this chat.'}{override.endsWith('disconnected') && ' The previous provider keeps running until the host can be reached. UAM then stops it, and new messages wait for that.'}{activeGoal && ' The active goal will be blocked.'} Cancel to leave this chat unchanged.</Notice>}
       </div>
     </ConfirmDialog>
   )
@@ -438,6 +466,69 @@ type ParentViewportDetails = {
 const parentViewportVisits = new Map<string, ParentViewportDetails & { top: number; nearBottom: boolean; renderedCount: number }>()
 
 const receiptRetryAvailable = (prompt: AcpQueuedPrompt) => prompt.retryAllowed === true || (prompt.retryAllowed !== false && Number.isSafeInteger(prompt.existingUserMessageIndex) && prompt.existingUserMessageIndex! >= 0)
+
+interface TurnRollback { messageIndex: number; diff: string; diffKeepingCommits: string; commits: string[]; commitCount: number; undoBlocked: string; undoCommits: boolean; reachesTurnStart: boolean }
+
+const ROLLBACK_FILES_SHOWN = 200
+
+/** The files a rollback changes, one row each, with the total below. */
+function TurnRollbackFiles({ diff }: { diff: string }) {
+  const files = [...diff.matchAll(/^(\d+|-)\t(\d+|-)\t(.+)$/gm)].map(([, added, removed, path]) =>
+    ({ path, binary: added === '-', additions: Number(added) || 0, deletions: Number(removed) || 0 }))
+  if (files.length === 0) return <p>No files change.</p>
+  const totals = changedLineTotals(files)
+  const counts = (additions: number, deletions: number) => <>
+    <span className="uam-rv-stat__add" style={{ color: 'var(--success)' }}>+{additions}</span>
+    <span className="uam-rv-stat__del" style={{ color: 'var(--error)' }}>-{deletions}</span>
+  </>
+  return <div className="text-xs">
+    <ul aria-label="Changed files" className="grid max-h-40 grid-cols-1 gap-1 overflow-y-auto">
+      {files.slice(0, ROLLBACK_FILES_SHOWN).map((file) => {
+        const cut = file.path.lastIndexOf('/')
+        return <li key={file.path} className="flex items-center justify-between gap-3" title={file.path}>
+          <span className="uam-rv-file__path">
+            <span className="uam-rv-file__name">{file.path.slice(cut + 1)}</span>
+            {cut > 0 && <>{' '}<span className="uam-rv-file__dir">{file.path.slice(0, cut)}</span></>}
+          </span>{' '}
+          <span className="uam-rv-stat shrink-0">{file.binary ? 'Binary' : counts(file.additions, file.deletions)}</span>
+        </li>
+      })}
+      {files.length > ROLLBACK_FILES_SHOWN && <li>and {files.length - ROLLBACK_FILES_SHOWN} more</li>}
+    </ul>
+    <div className="mt-1 flex items-center justify-between gap-3 pt-1" style={{ borderTop: '1px solid var(--border)', color: 'var(--text)' }}>
+      <span>{files.length} {files.length === 1 ? 'file' : 'files'} changed</span>{' '}
+      <span className="uam-rv-stat">{counts(totals.additions, totals.deletions)}</span>
+    </div>
+  </div>
+}
+
+/** What rolling a turn back changes, and the choice about commits the agent made during it. */
+function TurnRollbackDetails({ rollback, onUndoCommitsChange }: { rollback: TurnRollback; onUndoCommitsChange: (undoCommits: boolean) => void }) {
+  const reasonId = useId()
+  const { commits, commitCount, undoCommits, undoBlocked, diffKeepingCommits, reachesTurnStart } = rollback
+  const one = commitCount === 1
+  const keeping = commits.length > 0 && !undoCommits
+  const kept = one ? 'the commit is kept' : 'the commits are kept'
+  return <div className="grid grid-cols-1 gap-2">
+    {commits.length > 0 && <>
+      <p>{one ? 'The agent made a commit during this turn:' : `The agent made ${commitCount} commits during this turn:`}</p>
+      <ul className="max-h-24 overflow-y-auto font-mono text-xs">{commits.map((commit) => <li key={commit} className="truncate" title={commit}>{commit}</li>)}{commitCount > commits.length && <li>and {commitCount - commits.length} more</li>}</ul>
+      <label className="flex items-center gap-2" style={{ color: undoBlocked ? 'var(--text-3)' : 'var(--text)' }}>
+        <input type="checkbox" className="uam-rv-check" style={{ marginTop: 0 }} checked={undoCommits} disabled={Boolean(undoBlocked)} aria-describedby={undoBlocked ? reasonId : undefined} onChange={(event) => onUndoCommitsChange(event.currentTarget.checked)} />
+        {one ? 'Also undo that commit' : 'Also undo those commits'}
+      </label>
+      {undoBlocked && <p id={reasonId} className="text-xs">{undoBlocked} {one ? 'It stays' : 'They stay'} in this chat's branch.</p>}
+    </>}
+    <p>{keeping
+      ? diffKeepingCommits
+        ? `Only the changes this turn left uncommitted are undone; ${kept}.`
+        : `This turn left no other changes, so there is nothing to roll back while ${kept}.`
+      : reachesTurnStart
+        ? 'This returns the isolated workspace to before this turn.'
+        : 'This undoes the changes this turn left uncommitted. Commits made during it are kept.'}</p>
+    {(!keeping || diffKeepingCommits) && <TurnRollbackFiles diff={keeping ? diffKeepingCommits : rollback.diff} />}
+  </div>
+}
 
 /** Composer tab that enters and leaves with the shared subagent disclosure motion; reduced motion skips the exit wait. */
 function ComposerTab({ open, children }: { open: boolean; children: ReactElement<{ className?: string; 'data-state'?: string }> }) {
@@ -513,11 +604,10 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const [slashGroupIndex, setSlashGroupIndex] = useState(0)
   const [permissionMenuOpen, setPermissionMenuOpen] = useState(false)
   const [confirmYolo, setConfirmYolo] = useState(false)
-  const [composerAttachments, setComposerAttachments] = useState<LocalAttachment[]>(() =>
-    readChatComposerDraft(session.id).attachments.map((attachment) => ({ ...attachment, status: 'ready' }))
-  )
-  const [attachmentError, setAttachmentError] = useState('')
-  const [attachmentProgress, setAttachmentProgress] = useState<Record<string, number>>({})
+  // Chips live outside ChatView, so a copy still running keeps its chip when this view unmounts and comes back.
+  useMemo(() => restoreComposerAttachments(session.id), [session.id])
+  const composerAttachments = useSyncExternalStore(subscribeComposerAttachments, () => composerAttachmentsFor(session.id))
+  const setComposerAttachments = useCallback((update: (current: readonly LocalAttachment[]) => readonly LocalAttachment[]) => updateComposerAttachments(session.id, update), [session.id])
   const [dismissedAcpErrorKey, setDismissedAcpErrorKey] = useState('')
   const [editingMessageIndex, setEditingMessageIndex] = useState<number | null>(null)
   const [editingMessageText, setEditingMessageText] = useState('')
@@ -529,7 +619,8 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const messageBranchGenerationRef = useRef(0)
   const [branchingMessageIndex, setBranchingMessageIndex] = useState<number | null>(null)
   const [messageBranchError, setMessageBranchError] = useState('')
-  const [rollbackConfirmation, setRollbackConfirmation] = useState<{ messageIndex: number; diff: string } | null>(null)
+  const [rollbackConfirmation, setRollbackConfirmation] = useState<TurnRollback | null>(null)
+  const [confirmDiscardWorktree, setConfirmDiscardWorktree] = useState(false)
   // Holds the chat the confirmation was opened for, so it never carries over to another chat.
   const [forceStopConfirmFor, setForceStopConfirmFor] = useState('')
   const [forceStopBusy, setForceStopBusy] = useState(false)
@@ -553,17 +644,21 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const composerDraftRef = useRef({ text: draftStore.get().text, attachments: [] as Attachment[] })
   composerDraftRef.current = {
     text: draftStore.get().text,
-    attachments: composerAttachments
-      .filter((attachment) => attachment.status === 'ready')
-      .map(({ status: _status, error: _error, ...attachment }) => attachment),
+    attachments: finishedAttachments(composerAttachments),
   }
   const draftPersistTimerRef = useRef<number | undefined>(undefined)
+  // A chat can be deleted while its save still waits; its draft must stay deleted with it.
+  const saveComposerDraft = useCallback(() => {
+    if (!useAppStore.getState().sessions.some((candidate) => candidate.id === session.id)) return
+    // A copy that finished after the last render is in the chip store but not in the ref yet.
+    writeChatComposerDraft(session.id, { ...composerDraftRef.current, attachments: finishedAttachments(composerAttachmentsFor(session.id)) })
+  }, [session.id])
   useEffect(() => {
     const schedule = () => {
       window.clearTimeout(draftPersistTimerRef.current)
-      draftPersistTimerRef.current = window.setTimeout(() => writeChatComposerDraft(session.id, composerDraftRef.current), 250)
+      draftPersistTimerRef.current = window.setTimeout(saveComposerDraft, 250)
     }
-    schedule()
+    // Only this pane's own typing saves text. Chips are shared with another pane showing the chat and save themselves.
     let text = draftStore.get().text
     const unsubscribe = draftStore.subscribe(() => {
       if (draftStore.get().text === text) return
@@ -575,21 +670,22 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
       unsubscribe()
       window.clearTimeout(draftPersistTimerRef.current)
     }
-  }, [composerAttachments, draftStore, session.id])
+  }, [draftStore, saveComposerDraft])
   useEffect(() => {
-	const flush = () => {
-	  if (useAppStore.getState().sessions.some((candidate) => candidate.id === session.id)) {
-		writeChatComposerDraft(session.id, composerDraftRef.current)
-	  }
-	}
-    window.addEventListener('pagehide', flush)
+    window.addEventListener('pagehide', saveComposerDraft)
     return () => {
-      window.removeEventListener('pagehide', flush)
-      flush()
+      window.removeEventListener('pagehide', saveComposerDraft)
+      saveComposerDraft()
     }
-  }, [session.id])
+  }, [saveComposerDraft])
   const slashGroupButtonRefs = useRef<Record<string, HTMLSpanElement | null>>({})
-  const messages = useAppStore(useShallow((s) => s.messages[session.id] ?? []))
+  const shownMessages = useRef<Message[]>([])
+  const messages = useAppStore((s) => {
+    const previous = shownMessages.current
+    const next = s.messages[session.id] ?? []
+    if (shallow(previous, next) || onlyHiddenTailGrew(previous, next, s.acpBindingBySessionId[session.id], s.historyStartIndexBySessionId[session.id] ?? 0)) return previous
+    return shownMessages.current = next
+  })
   const acp = useAppStore((s) => s.acpBindingBySessionId[session.id])
   const historyStartIndex = useAppStore((s) => s.historyStartIndexBySessionId[session.id] ?? 0)
   const searchNavigation = useAppStore((s) => s.chatSearchNavigation?.chatId === session.id ? s.chatSearchNavigation : null)
@@ -603,7 +699,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const chatHistoryError = storedHistoryError || (historyPageMissing && (session.messageCount ?? 0) > 0 && !historyReadPending && searchNavigation?.phase !== 'loading'
     ? 'Saved chat history has not loaded. Retry to refresh it.' : '')
   const outgoingScopeKey = outgoingScope(session.id, session.createdAt)
-  const currentOutgoingBirth = useAppStore((state) => state.sessions.find((chat) => chat.id === session.id)?.createdAt.getTime())
+  const currentOutgoingBirth = useAppStore((state) => sessionById(state.sessions, session.id)?.createdAt.getTime())
   const readScopedAttempts = useCallback(() => readOutgoingAttempts(currentOutgoingBirth === session.createdAt.getTime() ? outgoingScopeKey : ''),
     [outgoingScopeKey, currentOutgoingBirth, session.createdAt])
   const outgoingAttempts = useSyncExternalStore(subscribeOutgoingAttempts, readScopedAttempts, readScopedAttempts)
@@ -1014,13 +1110,14 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   // Branch read once when the chat (or its workspace) is opened; see the composer branch effect below.
   const [composerVcsBranch, setComposerVcsBranch] = useState<{
     scope: string
-    status: Pick<VcsCommitStatus, 'available' | 'activeVcsType' | 'branchOrRevision'> | null
+    status: Pick<VcsCommitStatus, 'available' | 'activeVcsType' | 'branchOrRevision' | 'conflict'> | null
   }>({ scope: '', status: null })
   const composerBranchScope = `${session.id}\n${workspaceDirectory}\n${session.executionHostId ?? ''}`
   // The composer's own read (refreshed after a branch switch) wins over the last completed-turn snapshot.
   const composerRepository = composerVcsBranch.scope === composerBranchScope && composerVcsBranch.status
     ? composerVcsBranch.status
     : repositoryChanges?.workspaceDirectory === workspaceDirectory ? repositoryChanges : null
+  const vcsFollowKey = useVcsFollowKey()
   const composerBranch = composerRepository
     ? composerRepository.available ? composerRepository.branchOrRevision : ''
     : session.workspaceBranchName ?? ''
@@ -1055,9 +1152,9 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const branchFromMessage = useAppStore((s) => s.branchFromMessage)
   const setActiveSession = useAppStore((s) => s.setActiveSession)
   const branchRootChatId = session.branchRootChatId || session.parentChatId || session.id
-  const branchSessions = useAppStore(useShallow((s) => s.sessions
+  const branchSessions = useListedSessions((sessions) => sessions
     .filter((candidate) => (candidate.branchRootChatId || candidate.parentChatId || candidate.id) === branchRootChatId)
-    .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())))
+    .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime()), [branchRootChatId])
   const retryFailedMessage = useAppStore((s) => s.retryFailedMessage)
   const setMemorySettings = useAppStore((s) => s.setMemorySettings)
   const cancelAcpTurn = useAppStore((s) => s.cancelAcpTurn)
@@ -1091,8 +1188,8 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   useEffect(() => { setRemoteMoveFolderId(''); setRemoteBrowseKey('') }, [remoteContextKey])
   const setSessionMemoryLevel = useAppStore((s) => s.setSessionMemoryLevel)
   const setSessionSmallModelMode = useAppStore((s) => s.setSessionSmallModelMode)
-  const configuredApprovalMode = useAppStore((s) => s.sessions.find((candidate) => candidate.id === session.id)?.approvalMode)
-  const configuredUamAgentId = useAppStore((s) => s.sessions.find((candidate) => candidate.id === session.id)?.uamAgentId)
+  const configuredApprovalMode = useAppStore((s) => sessionById(s.sessions, session.id)?.approvalMode)
+  const configuredUamAgentId = useAppStore((s) => sessionById(s.sessions, session.id)?.uamAgentId)
 
   useEffect(() => {
     void refreshUamAgents(session.id)
@@ -1204,7 +1301,6 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     }
     if (!showComposer && editingMessageIndex !== null) composerInputRef.current?.focus({ preventScroll: true })
   }, [showComposer, editingMessageIndex, composerFocusOwner])
-  const removedAttachmentIdsRef = useRef(new Set<string>())
 
   useEffect(() => subscribeComposerDraftAcknowledgements((chatId, createdAt, submitted) => {
     if (chatId !== session.id || createdAt !== session.createdAt.getTime()) return
@@ -1238,6 +1334,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     setProviderHandoffTargetId('')
     setConfirmYolo(false)
     setRollbackConfirmation(null)
+    setConfirmDiscardWorktree(false)
   }, [session.id, sessionBirth])
 
   const renderedCountRef = useRef(renderedMessageCount)
@@ -1510,7 +1607,6 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
 
   useEffect(() => {
     setSteering(false)
-    setAttachmentError('')
     setGoalError('')
     goalMutationGenerationRef.current += 1
     goalMutationOwnerRef.current = null
@@ -1577,11 +1673,6 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     reportAppFailure(editingMessageSource.kind === 'unsent' ? 'The message edit was not saved.' : 'The message branch was not created.', messageBranchError)
     setMessageBranchError('')
   }, [messageBranchError])
-  useEffect(() => {
-    if (!attachmentError) return
-    reportAppFailure('The attachment could not be added.', attachmentError)
-    setAttachmentError('')
-  }, [attachmentError])
   // Toggling showComposer re-runs this effect; the reported ref keeps one alert per distinct dictation error.
   useEffect(() => {
     if (!dictationError) reportedDictationError.current = ''
@@ -1643,47 +1734,21 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   // Both staging paths share this prefix.
   const canStageAttachments = () => showComposerRef.current
 
-  const beginStagingAttachments = (pending: LocalAttachment[]) => {
-    setAttachmentError('')
-    setComposerAttachments((current) => [...current, ...pending])
-  }
-
-  /** Swap staged chips for their copies, or write them into the draft of the chat they were added to. */
-  const applyStagedAttachments = (stagingSessionId: string, staged: Awaited<ReturnType<typeof stageChatAttachments>>) => {
-    if (!mountedRef.current || currentSessionIdRef.current !== stagingSessionId) {
-      if (!useAppStore.getState().sessions.some((candidate) => candidate.id === stagingSessionId)) return
-      const stored = readChatComposerDraft(stagingSessionId)
-      writeChatComposerDraft(stagingSessionId, {
-        ...stored,
-        attachments: [...stored.attachments, ...staged.filter((candidate) =>
-          !removedAttachmentIdsRef.current.has(candidate.id) &&
-          !stored.attachments.some((attachment) => attachment.id === candidate.id)
-        )],
-      })
-      return
+  /** The copy may outlive this view, so its result goes to the chat it was added to, wherever the user is now. */
+  const stageInto = async (stagingSessionId: string, pending: LocalAttachment[], items: () => Promise<ChatAttachmentInput[]>, fallback: string) => {
+    beginStagingAttachments(stagingSessionId, pending)
+    const chat = () => useAppStore.getState().sessions.find((candidate) => candidate.id === stagingSessionId)
+    try {
+      const staged = await stageChatAttachments(stagingSessionId, await items())
+      if (chat()) finishStagingAttachments(stagingSessionId, staged)
+    } catch (err) {
+      const message = err instanceof Error ? err.message : fallback
+      const owner = chat()
+      if (!owner || !failStagingAttachments(stagingSessionId, pending.map((attachment) => attachment.id), message)) return
+      const shown = mountedRef.current && currentSessionIdRef.current === stagingSessionId
+      // The toast never shows a notice's detail, so the reason is in the message.
+      reportAppFailure(`${shown ? 'The attachment could not be added.' : `An attachment could not be added to ${owner.name || 'a chat'}.`} ${failureDetail(message) || 'Try again.'}`, '')
     }
-    setComposerAttachments((current) =>
-      current.map((attachment) => {
-        const replacement = staged.find((candidate) => candidate.id === attachment.id)
-        return replacement
-          ? { ...replacement, status: 'ready' as LocalAttachmentStatus }
-          : attachment
-      })
-    )
-  }
-
-  const failStagedAttachments = (stagingSessionId: string, pending: LocalAttachment[], err: unknown, fallback: string) => {
-    if (!mountedRef.current || currentSessionIdRef.current !== stagingSessionId) return
-    // Every chip of this request was removed while copying: the copy was canceled on purpose, so nothing to report.
-    if (pending.every((attachment) => removedAttachmentIdsRef.current.has(attachment.id))) return
-    const message = err instanceof Error ? err.message : fallback
-    setAttachmentError(message)
-    const failedIds = new Set(pending.map((attachment) => attachment.id))
-    setComposerAttachments((current) =>
-      current.map((attachment) =>
-        failedIds.has(attachment.id) ? { ...attachment, status: 'failed', error: message } : attachment
-      )
-    )
   }
 
   const stageFiles = async (files: File[], nativeEntries: NativeFileEntry[] = []) => {
@@ -1709,9 +1774,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
       path: source.path,
       status: 'staging',
     }))
-    beginStagingAttachments(pending)
-
-    try {
+    await stageInto(stagingSessionId, pending, async () => {
       const items: ChatAttachmentInput[] = []
       for (let index = 0; index < sources.length; index += 1) {
         const source = sources[index]
@@ -1726,10 +1789,8 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
           dataBase64: source.path || !source.file ? undefined : await readFileBase64(source.file),
         })
       }
-      applyStagedAttachments(stagingSessionId, await stageChatAttachments(stagingSessionId, items))
-    } catch (err) {
-      failStagedAttachments(stagingSessionId, pending, err, 'Failed to stage attachments.')
-    }
+      return items
+    }, 'Failed to stage attachments.')
   }
 
   const stageDirectoryPaths = async (paths: string[]) => {
@@ -1746,18 +1807,12 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
       path,
       status: 'staging',
     }))
-    beginStagingAttachments(pending)
-
-    try {
-      applyStagedAttachments(stagingSessionId, await stageChatAttachments(stagingSessionId, pending.map((attachment) => ({
-        id: attachment.id,
-        name: attachment.name,
-        kind: 'directory',
-        path: attachment.path,
-      }))))
-    } catch (err) {
-      failStagedAttachments(stagingSessionId, pending, err, 'Failed to stage directory references.')
-    }
+    await stageInto(stagingSessionId, pending, async () => pending.map((attachment) => ({
+      id: attachment.id,
+      name: attachment.name,
+      kind: 'directory',
+      path: attachment.path,
+    })), 'Failed to stage directory references.')
   }
 
   const onComposerDrop = (event: DragEvent<HTMLDivElement>) => {
@@ -1829,7 +1884,6 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
       if (request.disarm) setGoalArmNextMessage(false)
       setDraft((current) => current === submittedDraft ? '' : current)
       setComposerAttachments((current) => current.filter((attachment) => !request.attachments.some((sentAttachment) => attachmentsEquivalent([attachment], [sentAttachment]))))
-      setAttachmentError('')
     } catch {
       if (ownsFeedback()) setGoalError('Failed to create goal.')
     } finally {
@@ -1852,7 +1906,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     const providerManaged = featurePreference === 'provider' && Boolean(nativeGoalCommand)
     await createGoalAndSend({ objective, tokenBudget, executionOwner: providerManaged ? 'provider' : 'uam',
       prompt: providerManaged ? `${nativeGoalCommand} ${objective}` : objective,
-      attachments: composerAttachments.filter((attachment) => attachment.status === 'ready').map(({ status, error, ...attachment }) => attachment),
+      attachments: finishedAttachments(composerAttachments),
       sendFailure: 'Goal was created, but the first prompt failed to send.', steerNow: steerNow || undefined })
     return true
   }
@@ -1925,13 +1979,6 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     }
   }
 
-  // Local commands neither queue nor steer, so Send names what the command does instead of Queue or Steer (#750).
-  const commandSendLabel = editingMessageIndex !== null ? undefined
-    : draftCommand === '/compact' ? 'Compact context'
-    : !session.temporaryParentChatId && draftCommand === '/side' ? 'Open side chat'
-    : session.temporaryParentChatId && draftCommand === '/side-return' ? 'Return to parent chat'
-    : session.temporaryParentChatId && draftCommand === '/side-dismiss' ? 'Dismiss side chat'
-    : undefined
   const submit = async (event?: FormEvent, promptOverride?: string, steerOverride?: boolean) => {
     event?.preventDefault()
     const draft = draftStore.get().text
@@ -1957,6 +2004,11 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     // Typed `/compact` and `/compact <instructions>` always take the compact action, never an ordinary send.
     const compactInstructions = compactCommandInstructions(prompt)
     if (compactInstructions !== null) { await runCompact(promptOverride ?? draft, false, compactInstructions); return }
+    // Enter and Send share this route, so a local command is applied either way and never reaches the provider.
+    if (promptOverride !== undefined || !dictationActiveRef.current) {
+      const localCommand = localCommandFor(prompt)
+      if (localCommand) { runLocalCommand(localCommand); return }
+    }
     if (!providerSupported || session.importedReadOnly || (!prompt && composerAttachments.length === 0) || submitInFlightRef.current || goalSubmitting || referenceCaptureLoading ||
       useAppStore.getState().sessions.find((chat) => chat.id === session.id)?.createdAt.getTime() !== session.createdAt.getTime() ||
       composerAttachments.some((attachment) => attachment.status !== 'ready')) return
@@ -1964,9 +2016,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
 	  await stopDictation({ steerOverride })
 	  return
 	}
-	const readyAttachments = composerAttachments
-	  .filter((attachment) => attachment.status === 'ready')
-	  .map(({ status, error, ...attachment }) => attachment)
+	const readyAttachments = finishedAttachments(composerAttachments)
 
     if (prompt === '/side' && !session.temporaryParentChatId) { setDraft(''); await navigateSide(); return }
     if ((prompt === '/side-return' || prompt === '/side-dismiss') && session.temporaryParentChatId) { setDraft(''); await navigateSide(prompt === '/side-return' ? 'return' : 'dismiss'); return }
@@ -2026,7 +2076,6 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
       setDraft((current) => current === draft ? '' : current)
       setComposerAttachments((current) => current.filter((attachment) => !readyAttachments.some((sentAttachment) =>
         attachmentsEquivalent([attachment], [sentAttachment]))))
-      setAttachmentError('')
     }
   }
 
@@ -2087,7 +2136,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
       setComposerVcsBranch({ scope: composerBranchScope, status })
     })
     return () => { cancelled = true }
-  }, [composerBranchScope, getVcsCommitStatus, session.id, workspaceDirectory])
+  }, [composerBranchScope, getVcsCommitStatus, session.id, vcsFollowKey, workspaceDirectory])
   const handleBranchSwitched = (branch: string, vcsType: 'git' | 'svn' = 'git') => {
     setComposerVcsBranch({ scope: composerBranchScope, status: { available: true, activeVcsType: vcsType, branchOrRevision: branch } })
     void getVcsCommitStatus(session.id, vcsType, { includeLineStats: false, contextOnly: true, requestId: `composer-branch:${composerBranchScope}` }).then((status) => {
@@ -2104,7 +2153,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const [sideBusy, setSideBusy] = useState(false)
   // A main chat keeps at most one live side chat; reopening it is a local switch,
   // so it never re-copies the parent context through the backend.
-  const liveSideChatId = useAppStore((s) => session.temporaryParentChatId ? undefined : s.sessions.find((candidate) => candidate.temporaryParentChatId === session.id && !candidate.sideCleanupRequested)?.id)
+  const liveSideChatId = useListedSessions((sessions) => session.temporaryParentChatId ? undefined : sessions.find((candidate) => candidate.temporaryParentChatId === session.id && !candidate.sideCleanupRequested)?.id, [session.id, session.temporaryParentChatId])
   const showChatInPane = (id: string) => {
     if (useAppStore.getState().activeSessionId !== session.id) return
     assignChatToPane(id, readChatGridLayout().activeLeafId)
@@ -2126,26 +2175,18 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   }
   useSyncExternalStore(subscribeSubagentNavigation, subagentNavigationRevision)
   const subagentParent = useAppStore(state => subagentParentFor(session, state.sessions))
-  const startedBy = useAppStore(state => session.createdByChatId ? state.sessions.find(candidate => candidate.id === session.createdByChatId) : undefined)
+  const startedBy = useAppStore(state => session.createdByChatId ? sessionById(state.sessions, session.createdByChatId) : undefined)
   const showSideChatControls = Boolean(session.temporaryParentChatId || liveSideChatId)
   // Keeps the tab row mounted while the Editing tab plays its exit.
   const editTabMounted = usePresence(editingMessageIndex !== null).mounted
   // A question the running turn waits on replaces the composer body; any other pending question (UAM control, or one
   // arriving while editing or without a composer) floats above the composer so it stays usable.
-  const questionKey = pendingUserInput ? `${session.id}:${pendingUserInput.requestId}:${pendingUserInput.itemId}` : ''
+  const questionKey = pendingUserInput ? questionKeyFor(session, pendingUserInput) : ''
   const [answeredQuestionKey, setAnsweredQuestionKey] = useState('')
-  // Both card forms share one answer state per question, so a lifecycle flip (permission, message edit) never resets it.
-  const [questionMemories] = useState(() => new Map<string, QuestionMemory>())
-  if (questionKey && !questionMemories.has(questionKey)) questionMemories.set(questionKey, createQuestionMemory())
-  const questionMemory = questionMemories.get(questionKey)
-  // Once the chat has no pending question its answer state is dropped, so a provider that reuses a request id
-  // (Copilot's JSON-RPC ids restart with the runtime) opens a fresh, answerable question.
-  useEffect(() => {
-    if (pendingUserInput) return
-    const prefix = `${session.id}:`
-    for (const key of questionMemories.keys()) if (key.startsWith(prefix)) questionMemories.delete(key)
-    setAnsweredQuestionKey((key) => key.startsWith(prefix) ? '' : key)
-  }, [pendingUserInput, questionMemories, session.id])
+  // Both card forms share one answer state per question, so neither a lifecycle flip (permission, message edit) nor
+  // leaving the chat resets it.
+  const questionMemory = useQuestionMemory(session, pendingUserInput)
+  useEffect(() => { if (!pendingUserInput) setAnsweredQuestionKey('') }, [pendingUserInput])
   const showQuestion = Boolean(pendingUserInput && !session.importedReadOnly)
   // An answer accepted from the floating card keeps that card's "Answers submitted" until native clears the question.
   const questionInComposer = showQuestion && questionKey !== answeredQuestionKey && !questionMemory?.accepted && showComposer && editingMessageIndex === null &&
@@ -2247,7 +2288,11 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
         ? { message: 'Workspace action finished with a warning.', detail: warning, tone: 'warning' }
         : { message: result.message || (action === 'port' ? 'Applied chat changes and returned to the source workspace.' : 'Workspace action complete.'), tone: 'success' })
     } else {
-      setWorkspaceFeedback({ message: 'Workspace action failed.', detail: failureDetail(result.status?.error || result.message), tone: 'error' })
+      const reason = failureDetail(result.status?.error || result.message)
+      // The alert shows only the message, and a refused Port back needs its reason to be put right.
+      setWorkspaceFeedback(action === 'port'
+        ? { message: `Port back did not finish. ${reason || 'Try again.'}`, tone: 'error' }
+        : { message: 'Workspace action failed.', detail: reason, tone: 'error' })
     }
   }
   const rollbackLatestTurn = async () => {
@@ -2263,15 +2308,21 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     setWorkspaceActionBusy(false)
     setRollbackConfirmation({
       messageIndex: latestAssistantMessageIndex + historyStartIndex,
-      diff: preview.diff || 'This checkpoint contains repository changes.',
+      diff: preview.diff,
+      diffKeepingCommits: preview.diffKeepingCommits ?? '',
+      commits: preview.commits ?? [],
+      commitCount: preview.commitCount ?? preview.commits?.length ?? 0,
+      undoBlocked: preview.undoCommitsBlocked ?? '',
+      undoCommits: !preview.undoCommitsBlocked && useAppStore.getState().gitRollbackUndoCommits,
+      reachesTurnStart: preview.reachesTurnStart ?? false,
     })
   }
   const confirmLatestTurnRollback = async () => {
     if (!rollbackConfirmation) return
-    const { messageIndex } = rollbackConfirmation
+    const { messageIndex, commits, undoCommits } = rollbackConfirmation
     setRollbackConfirmation(null)
     setWorkspaceActionBusy(true)
-    const result = await rollbackChatTurn(session.id, messageIndex)
+    const result = await rollbackChatTurn(session.id, messageIndex, commits.length > 0 && undoCommits)
     setWorkspaceActionBusy(false)
     if (!result) {
       setWorkspaceFeedback({ message: 'Rollback failed.', detail: 'Any later or uncommitted work was left untouched.', tone: 'error' })
@@ -2292,8 +2343,8 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     && isCefContext() && manualCompactionForChat(session, providerAcp))
   const providerRuntime = cli?.running ? cli : providerAcp
   const providerVariants = useMemo(
-    () => providerConfigVariantOptions(providerAcp, currentProviderId),
-    [providerAcp, currentProviderId]
+    () => providerConfigVariantOptions(providerAcp, currentProviderId, session.providerOptionChoices),
+    [providerAcp, currentProviderId, session.providerOptionChoices]
   )
   const currentProviderName = providerShortName(currentProvider, currentProviderId)
   const providerHandoffTarget = providers.find((candidate) => candidate.id === providerHandoffTargetId)
@@ -2325,7 +2376,9 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const currentErrorTitle = `${currentErrorSource} error`
   // Desktop only: the phone has no confirmation for an override that can leave a process running on the host.
   const remoteStopForceAvailable = Boolean(acp?.remoteStopForceAvailable)
-  const currentAcpError = acp?.promptActionError?.message || acp?.lastError || (remoteStopForceAvailable ? 'Remote stop could not be confirmed.' : '')
+  // The status line at the end of the transcript reports this wait; the refused turn's error would only repeat it.
+  const waitingForLimit = acp?.lifecycleState === 'waiting_quota'
+  const currentAcpError = acp?.promptActionError?.message || (waitingForLimit ? '' : acp?.lastError) || (remoteStopForceAvailable ? 'Remote stop could not be confirmed.' : '')
   const currentAcpErrorKey = acp?.promptActionError ? `${session.id}:prompt:${acp.promptActionError.id}` : currentAcpError ? `${session.id}:${currentAcpError}` : ''
   const stoppedStatusLabel = acp && !acp.running && !currentAcpError && acp.lastStopReason &&
     !messages.some((message) => message.stopReason === acp.lastStopReason)
@@ -2335,7 +2388,8 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const timeoutStop = acp?.timeoutStop && currentAcpError && !acp.promptActionError ? acp.timeoutStop : undefined
   // While the stop's cancel is still settling, the turn is not yet restartable.
   const timeoutStopShown = Boolean(timeoutStop) && !acp?.processing && currentAcpErrorKey !== dismissedAcpErrorKey
-  const liveDividerOpen = Boolean(acp?.compacting) || isWaitingOnSubagents(acp) || Boolean(stoppedStatusLabel) || timeoutStopShown
+  const queueHeld = Boolean(acp?.queueHeld && acp.queuedPrompts?.length)
+  const liveDividerOpen = Boolean(acp?.compacting) || isWaitingOnSubagents(acp) || waitingForLimit || Boolean(stoppedStatusLabel) || timeoutStopShown
   useEffect(() => {
     // Live dividers sit at the end of the transcript; bring them into view as a new message would.
     if (liveDividerOpen && isNearBottomRef.current) showTranscriptEnd()
@@ -2352,7 +2406,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const unsupportedProviderMessage = providerSupported
     ? ''
     : `${currentProviderName} is not available in this app. Switch this chat to ${providerMetadataForId(DEFAULT_PROVIDER_ID).name} to continue.`
-  const canDeleteUnsentReceipt = !acp?.processing && !(acp?.pendingDirectPrompts?.length) && !acp?.pendingPermission && !acp?.pendingUserInput && !cli?.processing && cli?.turnState !== 'busy' && ['ready', 'stopped', 'error'].includes(acp?.lifecycleState ?? 'stopped')
+  const canDeleteUnsentReceipt = !acp?.processing && !(acp?.pendingDirectPrompts?.length) && !acp?.pendingPermission && !acp?.pendingUserInput && !cli?.processing && cli?.turnState !== 'busy' && ['ready', 'stopped', 'error', 'waiting_quota'].includes(acp?.lifecycleState ?? 'stopped')
   const canManageUnsent = !acp?.processing && !(acp?.queuedPrompts?.length) && !(acp?.pendingDirectPrompts?.length) && !acp?.pendingPermission && !acp?.pendingUserInput && !cli?.processing && cli?.turnState !== 'busy'
   const canChangeProvider = canManageUnsent && !(acp?.unsentDirectPrompts?.length)
   const providerLockReason = providerSwitchLockReason(acp, cli)
@@ -2475,20 +2529,30 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     // Decide whether an in-place restart is possible before any side effect.
     const chatMessages = useAppStore.getState().messages[session.id] ?? []
     const lastUser = lastUserMessageIndex(chatMessages)
-    const queued = (acp?.queuedPrompts?.length ?? 0) > 0
-    const retryable = lastUser >= 0 && canRetryMessageInPlace(chatMessages, lastUser) && !queued
+    // Messages waiting behind the stopped turn go on from it, so they are resumed instead of sending its own message again.
+    const queue = acp?.queueHeld ? acp.queuedPrompts ?? [] : []
+    const retryable = queue.length > 0 || (lastUser >= 0 && canRetryMessageInPlace(chatMessages, lastUser))
     // A tool-call limit stop raises that limit; any other owned timeout raises the turn timeout.
     const toolLimit = timeoutStop?.kind === 'tool'
     const previous = useAppStore.getState()[toolLimit ? 'toolCallTimeoutSeconds' : 'activeTurnInactivityTimeoutSeconds']
-    return restartWithRaisedTimeout({
+    const outcome = await restartWithRaisedTimeout({
       previous,
       raised: Math.min(MAX_ACTIVE_TURN_INACTIVITY_TIMEOUT_SECONDS, previous + TIMEOUT_RESTART_STEP_SECONDS),
-      queued,
       retryable,
       saveTimeout: (seconds) => setMemorySettings(toolLimit ? { toolCallTimeoutSeconds: seconds } : { activeTurnInactivityTimeoutSeconds: seconds }),
-      retry: () => retryFailedMessage(session.id, lastUser + historyStartIndex),
+      retry: async () => queue.length === 0
+        ? retryFailedMessage(session.id, lastUser + historyStartIndex)
+        : resumeQueuedAcpPrompts(session.id, queue.map((prompt) => ({ id: prompt.id!, revision: prompt.revision! })))
+          .then((ok) => ({ ok, error: 'The queue may have changed.' }), (error) => ({ ok: false, error: failureDetail(error) })),
       limitName: toolLimit ? 'Tool call limit' : 'Timeout',
     })
+    if (outcome?.tone === 'error') return outcome
+    // The turn or its queue goes on, or only a new message continues it: the notice has nothing left to offer.
+    setDismissedAcpErrorKey(currentAcpErrorKey)
+    if (!outcome) return undefined
+    reportAppNotice(outcome.message, 'info')
+    composerInputRef.current?.focus({ preventScroll: true })
+    return undefined
   }
   const retryUnsent = async (index: number) => {
     if (session.importedReadOnly || !canChangeProvider || branchingMessageIndex !== null || editingMessageIndex !== null) return false
@@ -2691,19 +2755,6 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     if (wasActive) void sendToCEF({ action: 'stopDictation', payload: { dictationId: dictationIdRef.current } })
     window.setTimeout(() => { if (showComposerRef.current) composerInputRef.current?.focus() }, 0)
   }
-
-  // Large attachments are copied from disk in chunks; the native side reports how far each copy has got.
-  useEffect(() => {
-    setAttachmentProgress({})
-    const onAttachmentProgress = (event: Event) => {
-      const detail = (event as CustomEvent<{ chatId?: string; attachmentId?: string; copiedBytes?: number; totalBytes?: number }>).detail
-      if (!detail || detail.chatId !== session.id || !detail.attachmentId || !detail.totalBytes) return
-      const percent = Math.min(100, Math.floor(((detail.copiedBytes ?? 0) / detail.totalBytes) * 100))
-      setAttachmentProgress((current) => current[detail.attachmentId!] === percent ? current : { ...current, [detail.attachmentId!]: percent })
-    }
-    window.addEventListener('uam-attachment-progress', onAttachmentProgress)
-    return () => window.removeEventListener('uam-attachment-progress', onAttachmentProgress)
-  }, [session.id])
 
   useEffect(() => {
     if (!showComposer) {
@@ -2932,8 +2983,11 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
       setSlashNotice(noticeFor(`${currentProviderName} is still working.`, 'warning'))
       return
     }
-    const changed = await setAcpConfigOption(session.id, configId, value)
-    setSlashNotice(noticeFor(changed ? `${label} requested.` : `Failed to change ${label}.`, changed ? 'success' : 'error'))
+    // One notice names the change, so it carries the refusal reason.
+    let refusal = ''
+    const changed = await setAcpConfigOption(session.id, configId, value, (reason) => { refusal = reason })
+    setSlashNotice(changed ? noticeFor(providerAcp?.running ? `${label} requested.` : `${label} will be used when ${currentProviderName} starts.`, 'success') : null)
+    if (!changed) reportAppFailure(`Failed to change ${label}. ${refusal || 'Try again.'}`, '')
   }
   const supportsPlanActions = isCodexProvider(currentProvider, currentProviderId) && currentModeId === 'plan'
   const latestPlanMessageIndex = useMemo(() => supportsPlanActions ? messages.reduce((latest, message, index) => {
@@ -3274,6 +3328,62 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const slashOpen = showComposer && editingMessageIndex === null && !questionInComposer && !appModalOpen && slashMatches.length > 0 && (slashQuery !== null || permissionModeQuery !== undefined || memoryLevelQuery !== undefined || codexOptionKind !== undefined || variantQuery !== undefined || mentionQuery !== undefined)
   const slashPaletteVisible = showComposer && (slashQuery !== null || permissionModeQuery !== undefined || memoryLevelQuery !== undefined || codexOptionKind !== undefined || variantQuery !== undefined || mentionQuery !== undefined)
   const commandPaletteVisible = slashPaletteVisible && mentionQuery === undefined
+  /** The local command a whole draft is, unless UAM does not offer it here: then a provider command or library skill of that name is sent. */
+  const localCommandFor = (text: string) => {
+    const command = parseLocalCommand(text)
+    if (!command || slashCommands.some((candidate) => candidate.id === command.name)) return command
+    if (providerAcp?.availableCommands?.some((candidate) => candidate.name.toLowerCase() === command.name)) return null
+    if (markdownStoreEntries.some((entry) => skillCommandName(entry).toLowerCase() === command.name)) return null
+    // These two explain why they are unavailable; any other unoffered name is ordinary text.
+    return command.name === 'reasoning' || command.name === 'speed' ? command : null
+  }
+  const openLocalChoices = (name: string) => {
+    const text = `/${name} `
+    setDraft(text, { start: text.length, end: text.length })
+    setSlashIndex(0)
+    requestAnimationFrame(() => { if (composerInputRef.current) { composerInputRef.current.focus({ preventScroll: true }); setComposerInputSelection(composerInputRef.current, text.length) } })
+  }
+  const runLocalCommand = ({ name, choice, takesChoice }: NonNullable<ReturnType<typeof parseLocalCommand>>) => {
+    setSlashNotice(null)
+    if (!takesChoice) { setDraft(''); slashCommands.find((command) => command.id === name)?.run(); return }
+    if (name === 'permission' || name === 'reasoning' || name === 'speed') {
+      const isPermission = name === 'permission'
+      const choices = isPermission ? permissionModes : (name === 'reasoning' ? reasoningOptions : speedOptions).map((option) => ({ id: option.id || 'default', name: option.label }))
+      // Without choices to offer, the command itself says why.
+      const unavailable = isPermission ? !permissionsManagedByUam || permissionControlsDisabled : choices.length === 0 || runtimeBlocksControlChanges
+      if (!choice && !unavailable) { openLocalChoices(name); return }
+      setDraft('')
+      const value = choice && (matchLocalChoice<{ id: string; name: string }>(choices, choice)?.id ?? choice)
+      void (isPermission ? runPermissionCommand(value) : runCodexOptionCommand(name, value))
+      return
+    }
+    if (!choice) { openLocalChoices(name); return }
+    if (name === 'memory') {
+      const level = matchLocalChoice(MEMORY_LEVEL_OPTIONS.map((option) => ({ id: option.id, name: option.label })), choice)
+      if (!level) { setSlashNotice(noticeFor(`Unsupported memory level "${choice}". Supported: ${MEMORY_LEVEL_OPTIONS.map((option) => option.id).join(', ')}.`, 'error')); return }
+      setDraft('')
+      runMemoryCommand(level.id)
+      return
+    }
+    const variant = matchLocalChoice(variantChoices.map((entry) => ({ ...entry, id: entry.choice.value, name: entry.choice.name || entry.choice.value })), choice)
+    if (!variant) { setSlashNotice(noticeFor(`Choose one model variant for "${choice}". Supported: ${variantChoices.map((entry) => entry.choice.value).join(', ')}.`, 'error')); return }
+    setDraft('')
+    void runVariantCommand(variant.option.id, variant.id, `${variant.option.name || variant.option.id} ${variant.name}`)
+  }
+  const draftLocalCommand = localCommandFor(draftCommand)?.name
+  const localCommandLabels: Record<string, string> = {
+    permission: 'Change permission mode', memory: 'Change memory level', reasoning: 'Change reasoning', speed: 'Change speed', variants: 'Change model variant',
+    model: 'Choose model', attach: 'Attach files', skills: 'Open Skills', ...(COMPUTER_USE_ENABLED ? { computer: `Turn ${computerUseMode ? 'off' : 'on'} computer use` } : {}),
+    goal: activeGoal ? 'Pause goal' : displayedGoal?.status === 'paused' || displayedGoal?.status === 'blocked' ? 'Resume goal' : goalArmNextMessage ? 'Cancel goal for next message' : 'Use next message as goal',
+  }
+  // Local commands neither queue nor steer, so Send names what the command does instead of Queue or Steer (#750).
+  const commandSendLabel = editingMessageIndex !== null ? undefined
+    : draftCommand === '/compact' ? 'Compact context'
+    : !session.temporaryParentChatId && draftCommand === '/side' ? 'Open side chat'
+    : session.temporaryParentChatId && draftCommand === '/side-return' ? 'Return to parent chat'
+    : session.temporaryParentChatId && draftCommand === '/side-dismiss' ? 'Dismiss side chat'
+    : draftLocalCommand ? localCommandLabels[draftLocalCommand]
+    : undefined
   useEffect(() => {
     if (commandPaletteVisible && markdownStoreEntries.length === 0) {
       void refreshMarkdownStore()
@@ -3422,20 +3532,6 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
         return
       }
     }
-    const permissionCommand = /^\/permission(?:\s+(\S+))?\s*$/i.exec(draftStore.get().text)
-    if (event.key === 'Enter' && !event.shiftKey && permissionCommand) {
-      event.preventDefault()
-      setDraft('')
-      void runPermissionCommand(permissionCommand[1])
-      return
-    }
-    const codexOptionCommand = /^\/(reasoning|speed)(?:\s+(\S+))?\s*$/i.exec(draftStore.get().text)
-    if (event.key === 'Enter' && !event.shiftKey && codexOptionCommand) {
-      event.preventDefault()
-      setDraft('')
-      void runCodexOptionCommand(codexOptionCommand[1].toLowerCase() as 'reasoning' | 'speed', codexOptionCommand[2])
-      return
-    }
     if (event.key === 'Enter' && !event.shiftKey) {
       event.preventDefault()
       void submit()
@@ -3504,7 +3600,6 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
       if (!ok) { setSlashNotice(noticeFor('Could not confirm the prompt. Check its saved state before retrying.', 'warning')); return }
       setDraft((current) => current === submission.draft ? '' : current)
       setComposerAttachments((current) => current.filter((attachment) => !readyAttachments.some((sentAttachment) => attachmentsEquivalent([attachment], [sentAttachment]))))
-      setAttachmentError('')
       setClaudePlanPrompt(null)
     } catch {
       if (ownsFeedback()) setSlashNotice(noticeFor('Could not confirm the prompt. Check its saved state before retrying.', 'warning'))
@@ -4097,6 +4192,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
               )}
               <ChatStatusStrip open={historyRefreshShown && historyRefreshing} tone="info" scene={<RefreshingScene />} title="Refreshing history" />
               <ChatStatusStrip open={Boolean(acp?.compacting)} tone="info" scene={<CompactingScene />} title="Compacting context" />
+              {CLAUDE_ENABLED && <ChatStatusStrip open={waitingForLimit} tone="info" scene={<SleepingScene />} title="Waiting for Claude's five-hour limit to reset" continuesAt={acp?.limitResetsAt} />}
               <SubagentWaitStatus binding={acp} />
               <ChatStatusStrip open={Boolean(stoppedStatusLabel)} tone="warning" scene={<SleepingScene />} title={stoppedStatusLabel} timeMode="since" />
               {acp && timeoutStop && timeoutStopShown && (
@@ -4105,6 +4201,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                   timeoutStop={timeoutStop}
                   onRestart={timeoutStop.kind === 'loop' ? restartLoopedTurn : restartTimedOutTurn}
                   restartLabel={loopRestartsInNewChat ? 'Continue in new chat' : 'Restart'}
+                  queueHeld={queueHeld}
                   onDismiss={() => setDismissedAcpErrorKey(currentAcpErrorKey)}
                   copyAction={<CopyTextButton text={buildAcpErrorCopyText({ ...acp, lastError: currentAcpError }, currentErrorTitle)} label="Copy error" title="Copy error details" />}
                 />
@@ -4192,9 +4289,21 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
               tone="danger"
               busy={workspaceActionBusy}
               onCancel={() => setRollbackConfirmation(null)}
+              confirmDisabled={rollbackConfirmation !== null && rollbackConfirmation.commits.length > 0 && !rollbackConfirmation.undoCommits && !rollbackConfirmation.diffKeepingCommits}
               onConfirm={() => void confirmLatestTurnRollback()}
             >
-              This returns the isolated workspace to before the selected turn. {rollbackConfirmation?.diff}
+              {rollbackConfirmation && <TurnRollbackDetails rollback={rollbackConfirmation}
+                onUndoCommitsChange={(undoCommits) => setRollbackConfirmation({ ...rollbackConfirmation, undoCommits })} />}
+            </ConfirmDialog>
+            <ConfirmDialog
+              open={confirmDiscardWorktree}
+              title="Discard this chat's worktree?"
+              confirmLabel="Discard & return"
+              tone="danger"
+              onCancel={() => setConfirmDiscardWorktree(false)}
+              onConfirm={() => { setConfirmDiscardWorktree(false); void runWorkspaceAction('discard') }}
+            >
+              This deletes the worktree and its branch{session.workspaceBranchName ? <> <span className="font-mono">{session.workspaceBranchName}</span></> : null}, with every uncommitted file and every commit made only there. The chat then works in its original folder again. This cannot be undone.
             </ConfirmDialog>
             {!providerSupported && (
               <Notice key={`unsupported:${currentProviderId}`} tone="warning" title="Provider unavailable" dismissLabel="Dismiss unsupported provider warning">
@@ -4206,6 +4315,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                 {currentProviderName}'s version could not be checked, so a launch now uses Default thinking instead of your saved level. Check Settings &gt; CLI Version.
               </Notice>
             )}
+            {!session.importedReadOnly && <VcsFollowChoice conflict={composerRepository?.conflict} executionHostId={session.executionHostId} />}
             {session.importedReadOnly && (
               <Notice tone="warning" title="Imported transcript" dismissLabel="Dismiss imported transcript notice">
                 This portable transcript is read-only and cannot start a provider. Create a new chat in a workspace to continue.
@@ -4258,7 +4368,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
               {claudePlanPrompt && claudePlanPrompt.context.references.length > 0 && <> The prompt keeps the reference snapshots selected when you pressed Send; new selections belong to your next message.</>}
             </ConfirmDialog>}
             <InlinePromptQueue key={session.id} steerUnavailable={Boolean(acp?.computePoolWait)}
-              held={Boolean(acp?.queueHeld && acp.queuedPrompts?.length)} onResume={(expected) => resumeQueuedAcpPrompts(session.id, expected)} prompts={acp?.queuedPrompts ?? []} disabled={steering || session.importedReadOnly}
+              held={queueHeld} resumeElsewhere={timeoutStopShown && timeoutStop?.kind !== 'loop' && (timeoutStop?.seconds ?? 0) > 0} onResume={(expected) => resumeQueuedAcpPrompts(session.id, expected)} prompts={acp?.queuedPrompts ?? []} disabled={steering || session.importedReadOnly}
               onEdit={(id, revision, text, retainedAttachmentIds) => editQueuedAcpPrompt(session.id, id, revision, text, retainedAttachmentIds)}
               onReorder={(expected, orderedIds) => reorderQueuedAcpPrompts(session.id, expected, orderedIds)}
               onRemove={(index, expected) => expected ? removeQueuedAcpPrompt(session.id, index, expected) : removeQueuedAcpPrompt(session.id, index)}
@@ -4363,7 +4473,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                             <MenuItem icon={<ComposerIcon name="git-tree" size={14} />} label="Create worktree" disabled={workspaceActionsDisabled} onSelect={() => { setWorkspaceMenuOpen(false); void runWorkspaceAction('create') }} />
                           ) : (
                             <>
-                              <MenuItem label={'Discard & return'} disabled={workspaceActionsDisabled} onSelect={() => { setWorkspaceMenuOpen(false); void runWorkspaceAction('discard') }} />
+                              <MenuItem label={'Discard & return'} disabled={workspaceActionsDisabled} onSelect={() => { setWorkspaceMenuOpen(false); setConfirmDiscardWorktree(true) }} />
                               <MenuItem label={'Port back'} disabled={workspaceActionsDisabled} onSelect={() => { setWorkspaceMenuOpen(false); void runWorkspaceAction('port') }} />
                             </>
                           )}
@@ -4482,10 +4592,9 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                     name={attachment.name}
                     detail={attachment.error || attachmentLabel(attachment)}
                     path={attachment.status === 'ready' ? attachment.path : undefined}
-                    meta={attachment.status === 'staging' ? (attachmentProgress[attachment.id] === undefined ? 'copying' : `copying ${attachmentProgress[attachment.id]}%`) : undefined}
+                    meta={attachment.status === 'staging' ? (attachment.progress === undefined ? 'copying' : `copying ${attachment.progress}%`) : undefined}
                     error={attachment.status === 'failed'}
                     onRemove={() => {
-                      removedAttachmentIdsRef.current.add(attachment.id)
                       // A copy still running stops between chunks and removes what it wrote.
                       if (attachment.status === 'staging' && isCefContext()) void sendToCEF({ action: 'cancelChatAttachmentStaging', payload: { attachmentId: attachment.id } }).catch(() => undefined)
                       // A finished copy that was never sent is deleted with its chip; the native side keeps anything a message or queue holds.
@@ -4656,6 +4765,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
               reviewerModelId={session.smallModelMode ? activeGoal?.reviewerModelId || currentReviewerModelId : currentReviewerModelId}
               includeDefaultModel={showUnresolvedDefaultModel}
               reasoningEffort={session.reasoningEffort ?? ''}
+              optionChoices={session.providerOptionChoices}
               serviceTier={session.serviceTier ?? ''}
               serviceTierExplicit={serviceTierExplicit}
               providerModeId={currentModeId}

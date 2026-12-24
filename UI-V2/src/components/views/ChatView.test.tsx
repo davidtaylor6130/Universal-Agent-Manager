@@ -748,6 +748,31 @@ describe('ChatView', () => {
     }
   })
 
+  it('says that a turn is waiting for the five-hour limit, and stops saying it once the turn resumes', () => {
+    const limitResetsAt = 1_800_000_000
+    const setLifecycle = (lifecycleState: string) => useAppStore.setState((state) => ({
+      messages: { 'chat-1': [] },
+      acpBindingBySessionId: { 'chat-1': acpBindingFromCppChat({ id: 'chat-1', title: '', folderId: '', acpSession: { running: true, processing: true, lifecycleState, limitResetsAt, lastError: 'You have hit your limit' } } as never, state.acpBindingBySessionId['chat-1']) },
+    }))
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    const strip = () => [...host.querySelectorAll('.chat-status-strip[data-state="open"]')].map((item) => item.textContent).join()
+    try {
+      setLifecycle('waiting_quota')
+      act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
+      const clock = new Date(limitResetsAt * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      expect(strip()).toContain(`Waiting for Claude's five-hour limit to resetcontinues at ${clock}`)
+      expect(host.textContent).not.toContain('You have hit your limit') // A wait is not reported as an error too.
+      act(() => setLifecycle('processing'))
+      expect(strip()).not.toContain('five-hour limit')
+      expect(host.textContent).toContain('You have hit your limit')
+    } finally {
+      act(() => root.unmount())
+      host.remove()
+    }
+  })
+
   it('retains the observed idle timeout status after native reconciliation', () => {
     useAppStore.setState((state) => ({
       messages: { 'chat-1': [] },
@@ -1707,6 +1732,9 @@ describe('ChatView', () => {
     act(() => textarea.dispatchEvent(new Event('input', { bubbles: true })))
 
     await act(async () => { await useAppStore.getState().deleteSession('chat-1') })
+    // Also not by the save that was still waiting for a pause in typing.
+    await act(async () => { await new Promise((resolve) => window.setTimeout(resolve, 300)) })
+    expect(readChatComposerDraft('chat-1')).toEqual({ text: '', attachments: [] })
     act(() => root.unmount())
 
     expect(readChatComposerDraft('chat-1')).toEqual({ text: '', attachments: [] })
@@ -4310,20 +4338,24 @@ describe('ChatView', () => {
     }
   })
 
-  it.each(['restart', 'output', 'refused'] as const)('presents a timeout stop as a notice and restarts it after saving the raised limit (%s)', async (branch) => {
+  it.each(['restart', 'output', 'queued', 'queue-changed', 'refused'] as const)('presents a timeout stop as a notice and restarts it after saving the raised limit (%s)', async (branch) => {
     const order: string[] = []
     const setMemorySettings = vi.fn(async () => { order.push('save'); return true })
     const retryFailedMessage = vi.fn(async () => { order.push('retry'); return branch === 'refused' ? { ok: false, error: 'Wait for pending runtime work.' } : { ok: true } })
+    const queued = branch === 'queued' || branch === 'queue-changed'
+    const resumeQueuedAcpPrompts = vi.fn(async () => { order.push('resume'); if (branch === 'queue-changed') throw new Error('The queue changed.'); return true })
     const user = { ...useAppStore.getState().messages['chat-1'][0] }
     useAppStore.setState((state) => ({
       setMemorySettings,
       retryFailedMessage,
+      resumeQueuedAcpPrompts,
       activeTurnInactivityTimeoutSeconds: 1800,
       messages: { ...state.messages, 'chat-1': branch === 'output' ? [user, { ...user, id: 'partial', role: 'assistant', content: 'Partial answer' }] : [user] },
       acpBindingBySessionId: {
         ...state.acpBindingBySessionId,
         'chat-1': { ...state.acpBindingBySessionId['chat-1'], lifecycleState: 'error', processing: false, running: true,
           lastError: 'Internal error: The operation timed out.', timeoutStop: { label: 'OpenCode request timeout', seconds: 1800 },
+          queueHeld: queued, queuedPrompts: queued ? [{ id: 'waiting', revision: 1, text: 'Next message', attachments: [], uamAgentId: '', markdownStoreFiles: [], goalMode: false, goalId: '' }] : [],
           pendingPermission: null, pendingUserInput: null, turnEvents: [] },
       },
     }))
@@ -4334,12 +4366,34 @@ describe('ChatView', () => {
       act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
       expect(host.querySelector('[aria-label="Dismiss composer error"]')).toBeNull()
       expect(host.textContent).toContain('OpenCode request timeout (30 min) expired')
-      const restart = Array.from(host.querySelectorAll('button')).find((button) => button.textContent === 'Restart with +15 min')!
+      const buttonNamed = (name: string) => Array.from(host.querySelectorAll('button')).find((button) => button.textContent === name)
+      const restart = buttonNamed(queued ? 'Resume queue with +15 min' : 'Restart with +15 min')!
+      // One notice at a time: its own action resumes the queue.
+      expect(host.querySelector('.uam-queue-held')).toBeNull()
       await act(async () => { restart.click() })
       expect(setMemorySettings).toHaveBeenCalledWith({ activeTurnInactivityTimeoutSeconds: 2700 })
       if (branch === 'output') {
         expect(retryFailedMessage).not.toHaveBeenCalled()
-        expect(host.textContent).toContain('This turn already produced output')
+        // Only a new message goes on from here, so the notice closes and says so once.
+        expect(host.querySelector('[aria-label="Dismiss timeout notice"]')).toBeNull()
+        expect(reportedText()).toContain('Timeout raised to 45 min. Send a message to continue.')
+      } else if (queued) {
+        expect(retryFailedMessage).not.toHaveBeenCalled()
+        expect(order).toEqual(branch === 'queued' ? ['save', 'resume'] : ['save', 'resume', 'save'])
+        expect(resumeQueuedAcpPrompts).toHaveBeenCalledExactlyOnceWith('chat-1', [{ id: 'waiting', revision: 1 }])
+        if (branch === 'queue-changed') expect(host.querySelector('[role="alert"]')?.textContent).toContain('The queue changed.')
+        if (branch === 'queued') {
+          // The queue goes on, so the notice closes before the provider clears its error; a later timeout shows again.
+          expect(host.querySelector('[aria-label="Dismiss timeout notice"]')).toBeNull()
+          const stopped = useAppStore.getState().acpBindingBySessionId['chat-1']
+          const show = (binding: Partial<typeof stopped>) => act(() => useAppStore.setState((state) => ({ acpBindingBySessionId: { ...state.acpBindingBySessionId, 'chat-1': { ...stopped, ...binding } } })))
+          show({ lifecycleState: 'processing', processing: true, lastError: '', timeoutStop: undefined, queueHeld: false, queuedPrompts: [] })
+          show({ queueHeld: false, queuedPrompts: [] })
+          expect(host.querySelector('[aria-label="Dismiss timeout notice"]')).not.toBeNull()
+        } else {
+          act(() => host.querySelector<HTMLButtonElement>('[aria-label="Dismiss timeout notice"]')!.click())
+          expect(buttonNamed('Resume queue')).toBeDefined()
+        }
       } else {
         // A refused restart saves the previous limit back, so the setting is not left raised.
         expect(order).toEqual(branch === 'refused' ? ['save', 'retry', 'save'] : ['save', 'retry'])
@@ -4980,7 +5034,6 @@ describe('ChatView', () => {
     expect(dialog.textContent).toContain('Focused')
     expect(dialog.textContent).not.toContain('Any extra detail?')
     act(() => dialog.querySelector<HTMLInputElement>('input[type="radio"]')!.click())
-    act(() => Array.from(dialog.querySelectorAll('button')).find((button) => button.textContent === 'Next')!.click())
     const noteInput = dialog.querySelector<HTMLInputElement>('input[aria-label="Any extra detail?"]')!
     expect(noteInput).toBeTruthy()
     act(() => {
@@ -5131,7 +5184,6 @@ describe('ChatView', () => {
     const panel = () => host.querySelector<HTMLElement>('.qr-panel')!
     const radio = (label: string) => Array.from(panel().querySelectorAll<HTMLInputElement>('input[type="radio"]')).find((input) => input.closest('label')?.textContent?.includes(label))!
     act(() => radio('Broad').click())
-    act(() => Array.from(panel().querySelectorAll('button')).find((button) => button.textContent === 'Next')!.click())
     act(() => radio('Focused').click())
 
     setLifecycle('waitingPermission')
@@ -10531,13 +10583,13 @@ describe('ChatView', () => {
   it('previews and confirms an isolated turn rollback before applying it', async () => {
     const previewChatTurnRollback = vi.fn(() => Promise.resolve({
       message: 'Rollback preview is ready.',
-      diff: ' app.txt | 2 +-',
+      diff: '1\t1\tapp.txt\n',
       checkpointSha: 'a'.repeat(40),
       parentSha: 'b'.repeat(40),
     }))
     const rollbackChatTurn = vi.fn(() => Promise.resolve({
       message: 'Rolled the isolated worktree back to before this turn.',
-      diff: ' app.txt | 2 +-',
+      diff: '1\t1\tapp.txt\n',
       checkpointSha: 'a'.repeat(40),
       parentSha: 'b'.repeat(40),
     }))
@@ -10585,7 +10637,7 @@ describe('ChatView', () => {
     })
 
     expect(previewChatTurnRollback).toHaveBeenCalledWith('chat-1', 1)
-    expect(document.body.textContent).toContain('app.txt | 2 +-')
+    expect(document.body.textContent).toContain('app.txt +1-11 file changed +1-1')
     expect(rollbackChatTurn).not.toHaveBeenCalled()
     const confirmRollback = Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="alertdialog"] button'))
       .find((button) => button.textContent === 'Roll back turn')
@@ -10594,9 +10646,78 @@ describe('ChatView', () => {
       await Promise.resolve()
       await Promise.resolve()
     })
-    expect(rollbackChatTurn).toHaveBeenCalledWith('chat-1', 1)
+    expect(rollbackChatTurn).toHaveBeenCalledWith('chat-1', 1, false)
     expect(appNotices).toContain('Rolled the isolated worktree back to before this turn.')
 
+    act(() => root.unmount())
+    host.remove()
+  })
+
+  it.each([
+    { title: 'undoes the commit by default', preferred: true, blocked: '', left: '1\t1\tapp.txt\n', ticked: true, undo: true },
+    { title: 'keeps the commit when that is preferred', preferred: false, blocked: '', left: '1\t1\tapp.txt\n', ticked: false, undo: false },
+    { title: 'counts more commits than it names', preferred: true, blocked: '', left: '1\t1\tapp.txt\n', ticked: true, undo: true, count: 60 },
+    { title: 'keeps a pushed commit', preferred: true, blocked: 'Already pushed.', left: '1\t1\tapp.txt\n', ticked: false, undo: false },
+    { title: 'has nothing to do when a kept commit is all the turn left', preferred: true, blocked: 'Already published to SVN.', left: '', ticked: false, undo: null },
+  ])('names a commit made during the turn: $title', async ({ preferred, blocked, left, ticked, undo, count = 1 }) => {
+    const answer = { message: 'Rolled back.', diff: '1\t1\tapp.txt\n12\t0\tsrc/deep/made.txt\n-\t-\tlogo.png\n', diffKeepingCommits: left, commits: ['1234567 Add made'], commitCount: count, undoCommitsBlocked: blocked, reachesTurnStart: true, checkpointSha: 'a'.repeat(40), parentSha: 'b'.repeat(40) }
+    const rollbackChatTurn = vi.fn(() => Promise.resolve(answer))
+    useAppStore.setState((state) => ({
+      gitRollbackUndoCommits: preferred,
+      previewChatTurnRollback: vi.fn(() => Promise.resolve(answer)),
+      rollbackChatTurn,
+      sessions: state.sessions.map((session) => ({ ...session, workspaceSourceDirectory: '/tmp/project', workspaceIsolationKind: 'gitWorktree' })),
+      messages: { ...state.messages, 'chat-1': state.messages['chat-1'].map((message) => message.role === 'assistant' ? { ...message, checkpointSha: 'a'.repeat(40) } : message) },
+      acpBindingBySessionId: { ...state.acpBindingBySessionId, 'chat-1': { ...state.acpBindingBySessionId['chat-1'], running: false, lifecycleState: 'ready', processing: false, pendingPermission: null, pendingUserInput: null, queuedPrompts: [], turnEvents: [] } },
+    }))
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
+    await act(async () => { Array.from(host.querySelectorAll('button')).find((button) => button.textContent === 'Roll back turn')?.click(); await Promise.resolve(); await Promise.resolve() })
+
+    const dialog = document.body.querySelector('[role="alertdialog"]')!
+    const box = dialog.querySelector<HTMLInputElement>('input[type="checkbox"]')!
+    const confirm = Array.from(dialog.querySelectorAll('button')).find((button) => button.textContent === 'Roll back turn')!
+    expect(dialog.textContent).toContain(count === 1 ? 'The agent made a commit during this turn:1234567 Add made' : 'The agent made 60 commits during this turn:1234567 Add madeand 59 more')
+    expect(box.closest('label')?.textContent).toBe(count === 1 ? 'Also undo that commit' : 'Also undo those commits')
+    expect(box.checked).toBe(ticked)
+    expect(box.disabled).toBe(blocked !== '')
+    if (blocked) expect(dialog.textContent).toContain(blocked)
+    expect(dialog.textContent?.includes('to before this turn')).toBe(ticked)
+    expect(dialog.textContent?.includes('made.txt')).toBe(ticked)
+    if (ticked) {
+      const list = dialog.querySelector('ul[aria-label="Changed files"]')!
+      expect(Array.from(list.children, (row) => row.textContent)).toEqual(['app.txt +1-1', 'made.txt src/deep +12-0', 'logo.png Binary'])
+      expect(list.nextElementSibling?.textContent).toBe('3 files changed +13-1')
+    }
+    expect(confirm.disabled).toBe(undo === null)
+    if (!blocked) {
+      act(() => box.click())
+      expect(dialog.textContent?.includes('to before this turn')).toBe(!ticked)
+      act(() => box.click())
+    }
+    await act(async () => { confirm.click(); await Promise.resolve(); await Promise.resolve() })
+    if (undo === null) expect(rollbackChatTurn).not.toHaveBeenCalled()
+    else expect(rollbackChatTurn).toHaveBeenCalledWith('chat-1', 1, undo)
+    act(() => root.unmount())
+    host.remove()
+  })
+
+  it('says in the alert itself why Port back was refused', async () => {
+    const reason = "The chat's worktree has files that were never committed: notes.txt."
+    useAppStore.setState((state) => ({
+      portChatWorktreeChanges: vi.fn(() => Promise.resolve({ ok: false, message: reason, patchPath: '' })),
+      sessions: state.sessions.map((session) => ({ ...session, workspaceSourceDirectory: '/tmp/project', workspaceIsolationKind: 'gitWorktree' })),
+      acpBindingBySessionId: { ...state.acpBindingBySessionId, 'chat-1': { ...state.acpBindingBySessionId['chat-1'], running: false, lifecycleState: 'ready', processing: false, pendingPermission: null, pendingUserInput: null, queuedPrompts: [], turnEvents: [] } },
+    }))
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
+    act(() => host.querySelector<HTMLButtonElement>('button[aria-label="Workspace actions"]')?.click())
+    await act(async () => { Array.from(document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')).find((item) => item.textContent === 'Port back')?.click(); await Promise.resolve(); await Promise.resolve() })
+    expect(appNotices).toEqual([`Port back did not finish. ${reason}`])
     act(() => root.unmount())
     host.remove()
   })
@@ -10612,6 +10733,7 @@ describe('ChatView', () => {
           workspaceDirectory: '/tmp/project/.uam-worktrees/chat-1',
           workspaceSourceDirectory: '/tmp/project',
           workspaceIsolationKind: 'gitWorktree',
+          workspaceBranchName: 'uam/chat-1',
         },
         {
           id: 'chat-2',
@@ -10661,8 +10783,13 @@ describe('ChatView', () => {
     const discardButton = Array.from(workspaceMenu?.querySelectorAll<HTMLButtonElement>('button') ?? []).find((button) => button.textContent === 'Discard & return')
     expect(discardButton).toBeTruthy()
 
+    act(() => discardButton?.click())
+    const confirmation = document.body.querySelector('[role="alertdialog"]')
+    expect(confirmation?.textContent).toContain('uam/chat-1')
+    expect(confirmation?.textContent).toContain('every uncommitted file and every commit made only there')
+    expect(discardChatWorktreeChanges).not.toHaveBeenCalled()
     await act(async () => {
-      discardButton?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+      Array.from(confirmation?.querySelectorAll('button') ?? []).find((button) => button.textContent === 'Discard & return')?.click()
       await Promise.resolve()
     })
 
@@ -10695,6 +10822,7 @@ describe('ChatView', () => {
               workspaceDirectory: '/tmp/project/.uam-worktrees/chat-1',
               workspaceSourceDirectory: '/tmp/project',
               workspaceIsolationKind: 'gitWorktree',
+          workspaceBranchName: 'uam/chat-1',
             }
           : session
       ),
@@ -10723,8 +10851,13 @@ describe('ChatView', () => {
     const discardButton = Array.from(workspaceMenu?.querySelectorAll<HTMLButtonElement>('button') ?? []).find((button) => button.textContent === 'Discard & return')
     expect(discardButton).toBeTruthy()
 
+    act(() => discardButton?.click())
+    const confirmation = document.body.querySelector('[role="alertdialog"]')
+    expect(confirmation?.textContent).toContain('uam/chat-1')
+    expect(confirmation?.textContent).toContain('every uncommitted file and every commit made only there')
+    expect(discardChatWorktreeChanges).not.toHaveBeenCalled()
     await act(async () => {
-      discardButton?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+      Array.from(confirmation?.querySelectorAll('button') ?? []).find((button) => button.textContent === 'Discard & return')?.click()
       await Promise.resolve()
     })
 
@@ -10933,6 +11066,256 @@ describe('ChatView', () => {
       expect(reportedText()).not.toContain('The notes folder could not be added.')
       expect(host.querySelector('button[aria-label="Remove notes attachment"]')).toBeNull()
     } finally { act(() => root.unmount()); host.remove() }
+  })
+
+  // ChatView unmounts on every chat and view switch, so each case leaves the chat by unmounting and comes back.
+  const openChat = async () => {
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    await act(async () => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
+    return { host, leave: () => { act(() => root.unmount()); host.remove() } }
+  }
+  const readyBinding = (extra: Partial<AcpBinding> = {}) => useAppStore.setState((state) => ({
+    acpBindingBySessionId: { ...state.acpBindingBySessionId, 'chat-1': { ...state.acpBindingBySessionId['chat-1'],
+      lifecycleState: 'ready', processing: false, pendingPermission: null, pendingUserInput: null, ...extra } },
+  }))
+  const setDraftText = (host: HTMLElement, text: string) => act(() => setInputValue(composerInput(host), text))
+  const sendButton = (host: HTMLElement) => host.querySelector<HTMLButtonElement>('.uam-composer-surface button[type="submit"]')!
+
+  it('keeps an unfinished copy and its progress across a chat switch, and sends it once finished', async () => {
+    let finish!: (items: Array<{ id: string; name: string; type: string; size: number; path: string }>) => void
+    const stageChatAttachments = vi.fn((_sessionId: string, _items: Array<{ id: string }>) => new Promise<never>((resolve) => { finish = resolve as never }))
+    const sendAcpPrompt = vi.fn(() => Promise.resolve(true))
+    useAppStore.setState({ stageChatAttachments, sendAcpPrompt })
+    readyBinding()
+    let chat = await openChat()
+    try {
+      await dropUriList(chat.host, 'file:///Users/me/large\n')
+      const id = stageChatAttachments.mock.calls[0][1][0].id
+      setDraftText(chat.host, 'Read the attached file')
+      chat.leave()
+      act(() => { window.dispatchEvent(new CustomEvent('uam-attachment-progress', { detail: { chatId: 'chat-1', attachmentId: id, copiedBytes: 40, totalBytes: 100 } })) })
+
+      chat = await openChat()
+      expect(chat.host.querySelector('button[aria-label="Remove large attachment"]')).toBeTruthy()
+      expect(chat.host.textContent).toContain('copying 40%')
+      expect(sendButton(chat.host).disabled).toBe(true)
+      expect(readChatComposerDraft('chat-1').attachments).toEqual([])
+
+      await act(async () => { finish([{ id, name: 'large', type: 'directory', size: 0, path: '/Users/me/large' }]); await Promise.resolve() })
+      expect(chat.host.textContent).not.toContain('copying')
+      expect(sendButton(chat.host).disabled).toBe(false)
+      await act(async () => { sendButton(chat.host).click(); await Promise.resolve() })
+      expect(sendAcpPrompt).toHaveBeenCalledTimes(1)
+      expect(JSON.stringify(sendAcpPrompt.mock.calls[0])).toContain(id)
+    } finally { chat.leave(); removeComposerDrafts(['chat-1']) }
+  })
+
+  it('cancels a copy that is removed after coming back to its chat', async () => {
+    let finish!: (items: Array<{ id: string; name: string; type: string; size: number; path: string }>) => void
+    const stageChatAttachments = vi.fn((_sessionId: string, _items: Array<{ id: string }>) => new Promise<never>((resolve) => { finish = resolve as never }))
+    useAppStore.setState({ stageChatAttachments })
+    readyBinding()
+    let chat = await openChat()
+    try {
+      await dropUriList(chat.host, 'file:///Users/me/large\n')
+      const id = stageChatAttachments.mock.calls[0][1][0].id
+      chat.leave()
+      chat = await openChat()
+      act(() => chat.host.querySelector<HTMLButtonElement>('button[aria-label="Remove large attachment"]')!.click())
+      await act(async () => { finish([{ id, name: 'large', type: 'directory', size: 0, path: '/Users/me/large' }]); await Promise.resolve() })
+      expect(chat.host.querySelector('button[aria-label="Remove large attachment"]')).toBeNull()
+      expect(readChatComposerDraft('chat-1').attachments).toEqual([])
+    } finally { chat.leave(); removeComposerDrafts(['chat-1']) }
+  })
+
+  it('reports a copy that fails while its chat is closed and still shows it there', async () => {
+    let fail!: (error: Error) => void
+    useAppStore.setState({ stageChatAttachments: vi.fn(() => new Promise<never>((_resolve, reject) => { fail = reject })) })
+    readyBinding()
+    let chat = await openChat()
+    try {
+      await dropUriList(chat.host, 'file:///Users/me/large\n')
+      chat.leave()
+      await act(async () => { fail(new Error('The disk is full.')); await Promise.resolve() })
+      const name = useAppStore.getState().sessions[0].name
+      expect(appFailures.map(({ message, detail }) => ({ message, detail }))).toEqual([{ message: `An attachment could not be added to ${name}. The disk is full.`, detail: '' }])
+      chat = await openChat()
+      expect(chat.host.querySelector('.uam-context-chip.is-error')?.getAttribute('data-detail')).toBe('The disk is full.')
+      expect(sendButton(chat.host).disabled).toBe(true)
+    } finally { chat.leave(); removeComposerDrafts(['chat-1']) }
+  })
+
+  it('keeps typed text and a removal when the chat is open in two panes', async () => {
+    vi.useFakeTimers()
+    const saved = { id: 'saved', name: 'saved.png', type: 'image', size: 4, path: '/tmp/saved.png' }
+    const stageChatAttachments = vi.fn((_sessionId: string, items: Array<{ id: string }>) => Promise.resolve([{ ...saved, id: items[0].id, name: 'second.png' }]))
+    useAppStore.setState({ stageChatAttachments })
+    readyBinding()
+    writeChatComposerDraft('chat-1', { text: '', attachments: [saved] })
+    const first = await openChat()
+    const second = await openChat()
+    let third: typeof first | undefined
+    try {
+      setDraftText(first.host, 'Typed in the first pane')
+      act(() => { vi.advanceTimersByTime(300) })
+      await dropUriList(first.host, 'file:///Users/me/second\n')
+      act(() => { vi.advanceTimersByTime(300) })
+      expect(readChatComposerDraft('chat-1').text).toBe('Typed in the first pane')
+      expect(second.host.textContent).toContain('second.png')
+
+      // Another pane that opens straight after a removal does not bring the attachment back.
+      act(() => first.host.querySelector<HTMLButtonElement>('button[aria-label="Remove saved.png attachment"]')!.click())
+      act(() => { vi.advanceTimersByTime(200) })
+      third = await openChat()
+      expect([first, second, third].map((pane) => Boolean(pane.host.querySelector('button[aria-label="Remove saved.png attachment"]')))).toEqual([false, false, false])
+      expect(readChatComposerDraft('chat-1').attachments.map((item) => item.name)).toEqual(['second.png'])
+    } finally { third?.leave(); second.leave(); first.leave(); removeComposerDrafts(['chat-1']); vi.useRealTimers() }
+  })
+
+  const question = (id: string, extra = {}) => ({ id, header: id, question: `${id}?`, isOther: true, isSecret: false, options: [], ...extra })
+  const typeAnswer = (host: HTMLElement, id: string, text: string) => act(() => {
+    const field = host.querySelector<HTMLInputElement>(`input[aria-label="${id}?"]`)!
+    setInputValue(field, text)
+    field.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  const answer = (host: HTMLElement, id: string) => host.querySelector<HTMLInputElement>(`input[aria-label="${id}?"]`)?.value
+
+  it('keeps a typed answer when the chat is left, until its question is gone', async () => {
+    const asked = { requestId: '7', itemId: 'ask', status: 'pending', questions: [question('note')] }
+    readyBinding({ lifecycleState: 'waitingUserInput', processing: true, pendingUserInput: asked })
+    let chat = await openChat()
+    try {
+      typeAnswer(chat.host, 'note', 'Half an answer')
+      chat.leave()
+      chat = await openChat()
+      expect(answer(chat.host, 'note')).toBe('Half an answer')
+      expect(JSON.stringify({ ...localStorage })).not.toContain('Half an answer')
+
+      // The question settles while the chat is closed; the provider then reuses its request id for a new one.
+      chat.leave()
+      act(() => readyBinding())
+      act(() => readyBinding({ lifecycleState: 'waitingUserInput', processing: true, pendingUserInput: asked }))
+      chat = await openChat()
+      expect(answer(chat.host, 'note')).toBe('')
+    } finally { chat.leave(); act(() => readyBinding()) }
+  })
+
+  it('keeps an answer while another question takes its place, but never a secret one after leaving', async () => {
+    const asked = { requestId: '8', itemId: 'ask', status: 'pending', questions: [question('token', { isSecret: true })] }
+    const plain = { requestId: '9', itemId: 'ask', status: 'pending', questions: [question('note')] }
+    const waiting = (pendingUserInput: typeof asked) => act(() => readyBinding({ lifecycleState: 'waitingUserInput', processing: true, pendingUserInput }))
+    waiting(plain)
+    let chat = await openChat()
+    try {
+      typeAnswer(chat.host, 'note', 'Kept')
+      waiting(asked)
+      typeAnswer(chat.host, 'token', 'hunter2')
+      chat.leave()
+      chat = await openChat()
+      expect(answer(chat.host, 'token')).toBe('')
+      waiting(plain)
+      expect(answer(chat.host, 'note')).toBe('Kept')
+    } finally { chat.leave(); act(() => readyBinding()) }
+  })
+
+  it('applies local commands from Send exactly as Enter does', async () => {
+    const setSessionPermissionMode = vi.fn(() => Promise.resolve(true))
+    const setSessionMemoryLevel = vi.fn(() => Promise.resolve(true))
+    const setSessionCodexOptions = vi.fn(() => Promise.resolve(true))
+    const sendAcpPrompt = vi.fn(() => Promise.resolve(true))
+    useAppStore.setState((state) => ({
+      setSessionMemoryLevel, setSessionCodexOptions, sendAcpPrompt, setAcpMode: setSessionPermissionMode as never,
+      sessions: state.sessions.map((session) => session.id === 'chat-1' ? { ...session, providerId: 'codex-cli', modelId: 'gpt-5.4' } : session),
+    }))
+    readyBinding({ providerId: 'codex-cli', protocolKind: 'codex-app-server', currentModelId: 'gpt-5.4',
+      availableModels: [{ id: 'gpt-5.4', name: 'GPT-5.4', description: '', supportedReasoningEfforts: ['low', 'high'], defaultReasoningEffort: 'low' }] as never })
+    const chat = await openChat()
+    const send = async (text: string) => {
+      setDraftText(chat.host, text)
+      const label = sendButton(chat.host).getAttribute('aria-label')
+      await act(async () => { sendButton(chat.host).click(); await Promise.resolve() })
+      return label
+    }
+    try {
+      expect(await send('/reasoning high')).toBe('Change reasoning')
+      expect(setSessionCodexOptions).toHaveBeenCalledWith('chat-1', { reasoningEffort: 'high' }, expect.any(Function))
+      expect(inputValue(composerInput(chat.host))).toBe('')
+      expect(await send('/memory off')).toBe('Change memory level')
+      expect(setSessionMemoryLevel).toHaveBeenCalledWith('chat-1', 'off')
+      expect(await send('/permission default')).toBe('Change permission mode')
+      expect(await send('/model')).toBe('Choose model')
+      // A command without its choice lists the choices, and a wrong one keeps the text and says so.
+      await send('/memory')
+      expect(inputValue(composerInput(chat.host))).toBe('/memory ')
+      await send('/memory nonsense')
+      expect(inputValue(composerInput(chat.host))).toBe('/memory nonsense')
+      expect(reportedText()).toContain('Unsupported memory level "nonsense"')
+      expect(sendAcpPrompt).not.toHaveBeenCalled()
+      // Text that only starts like a command is still a message.
+      await send('/memory off please')
+      expect(sendAcpPrompt).toHaveBeenCalledTimes(1)
+    } finally { chat.leave(); removeComposerDrafts(['chat-1']) }
+  })
+
+  it('sends a provider command that UAM does not offer itself', async () => {
+    const sendAcpPrompt = vi.fn(() => Promise.resolve(true))
+    useAppStore.setState({ sendAcpPrompt })
+    readyBinding({ availableCommands: [{ name: 'variants', description: 'Provider variants' }] as never })
+    const chat = await openChat()
+    try {
+      setDraftText(chat.host, '/variants')
+      await act(async () => { sendButton(chat.host).click(); await Promise.resolve() })
+      expect(sendAcpPrompt).toHaveBeenCalledTimes(1)
+      expect(JSON.stringify(sendAcpPrompt.mock.calls[0])).toContain('/variants')
+    } finally { chat.leave(); removeComposerDrafts(['chat-1']) }
+  })
+
+  it('sends a library skill named like a command UAM does not offer', async () => {
+    const sendAcpPrompt = vi.fn(() => Promise.resolve(true))
+    useAppStore.setState({ sendAcpPrompt, markdownStoreEntries: [{ id: 'skill-speed', title: 'Speed', filePath: '/skills/speed.md', command: 'speed', favorite: false }] as never })
+    readyBinding()
+    const chat = await openChat()
+    try {
+      setDraftText(chat.host, '/speed')
+      await act(async () => { sendButton(chat.host).click(); await Promise.resolve() })
+      expect(sendAcpPrompt).toHaveBeenCalledTimes(1)
+    } finally { chat.leave(); removeComposerDrafts(['chat-1']); useAppStore.setState({ markdownStoreEntries: [] }) }
+  })
+
+  it.each([
+    { state: 'stopped', running: false, notice: 'Effort High will be used when OpenCode starts.' },
+    { state: 'starting', running: true, notice: 'Effort High requested.' },
+  ])('chooses OpenCode effort while the provider is $state and shows the saved choice', async ({ state: lifecycleState, running, notice }) => {
+    const setAcpConfigOption = vi.fn(() => Promise.resolve(true))
+    useAppStore.setState((state) => ({
+      setAcpConfigOption,
+      providers: [...state.providers, { id: 'opencode-cli', name: 'OpenCode', shortName: 'OpenCode', color: '#14b8a6', description: '', outputMode: 'cli', supportsCli: true, supportsStructured: true, structuredProtocol: 'opencode-acp' }],
+      sessions: state.sessions.map((session) => session.id === 'chat-1' ? { ...session, providerId: 'opencode-cli' } : session),
+    }))
+    readyBinding({ providerId: 'opencode-cli', protocolKind: 'opencode-acp', running, lifecycleState: lifecycleState as AcpBinding['lifecycleState'], configOptions: [
+      { id: 'effort', name: 'Effort', description: '', category: 'thought_level', currentValue: 'low', options: [{ value: 'low', name: 'Low', description: '' }, { value: 'high', name: 'High', description: '' }] },
+    ] })
+    const chat = await openChat()
+    const trigger = () => chat.host.querySelector<HTMLButtonElement>('button[aria-label="Effort"]')!
+    try {
+      expect(trigger().textContent).toContain('Low')
+      act(() => trigger().click())
+      const high = Array.from(document.body.querySelectorAll<HTMLElement>('[role="option"]')).find((option) => option.textContent?.startsWith('High'))!
+      await act(async () => { high.click(); await Promise.resolve() })
+      expect(setAcpConfigOption).toHaveBeenCalledExactlyOnceWith('chat-1', 'effort', 'high')
+      setDraftText(chat.host, '/variants high')
+      await act(async () => { sendButton(chat.host).click(); await Promise.resolve() })
+      expect(setAcpConfigOption).toHaveBeenCalledTimes(2)
+      expect(reportedText()).toContain(notice)
+    } finally { chat.leave(); removeComposerDrafts(['chat-1']) }
+    // A choice this model does not offer leaves the provider's own value showing.
+    for (const [effort, shown] of [['high', 'High'], ['maximum', 'Low']]) {
+      useAppStore.setState((state) => ({ sessions: state.sessions.map((session) => session.id === 'chat-1' ? { ...session, providerOptionChoices: { effort } } : session) }))
+      const reopened = await openChat()
+      try { expect(reopened.host.querySelector('button[aria-label="Effort"]')?.textContent).toContain(shown) } finally { reopened.leave() }
+    }
   })
 
   it('does not block normal text paste in the composer', async () => {
@@ -13151,7 +13534,10 @@ describe('ChatView committed unsent editing', () => {
     removeComposerDrafts(['chat-1', 'chat-2']); writeChatComposerDraft('chat-1', draft)
     writeChatComposerDraft('chat-2', { text: 'Second pane draft', attachments: [] })
     window.cefQuery = ({ request, onSuccess }) => {
-      const parsed = JSON.parse(request); requests.push(parsed)
+      const parsed = JSON.parse(request)
+      // The composer's account allowance is read on its own and is not an editor request.
+      if (parsed.action === 'getProviderAllowances') return
+      requests.push(parsed)
       if (parsed.action === 'getChatMessages') onSuccess(JSON.stringify(page))
       else if (parsed.action === 'manageQueuedAcpPrompt') reply = data => onSuccess(JSON.stringify(data))
       else throw new Error(`Unexpected editor request: ${parsed.action}`)

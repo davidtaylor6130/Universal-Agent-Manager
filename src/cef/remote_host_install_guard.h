@@ -543,7 +543,7 @@ namespace uam::remote_install
 			const auto chat = std::ranges::find(app.chats, chat_id, &ChatSession::id);
 			if (chat == app.chats.end()) continue;
 			// Reattach to the saved process only to stop it; this launches nothing.
-			RetireRemoteHelper(app, *chat);
+			RetireRemoteHelper(app, app.chats.Edit(*chat));
 			if (const AcpSessionState* session = FindAcpSessionForChat(app, chat_id))
 				(*probes)[chat_id] = ReattachProbe{session->reconnect_attempts, GetAppTimeSeconds()};
 		}

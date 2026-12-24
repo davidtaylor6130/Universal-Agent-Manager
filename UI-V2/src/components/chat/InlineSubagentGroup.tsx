@@ -1,3 +1,4 @@
+import { sessionById } from '../../utils/sessionIndex'
 import { sanitizeManagedOriginRunId } from '../../store/cpp/sanitizers'
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { ChevronRight, Square, Users } from 'lucide-react'
@@ -30,7 +31,7 @@ export function InlineSubagentProvider({ sourceChatId, onOpenManagedRun, childre
   const mutating = useRef(false)
   const generation = useRef(0)
   const [failures, setFailures] = useState(0)
-  const revision = useAppStore(state => (state.sessions.find(session => session.id === sourceChatId) as { managedSubagentRevision?: number } | undefined)?.managedSubagentRevision ?? 0)
+  const revision = useAppStore(state => (sessionById(state.sessions, sourceChatId) as { managedSubagentRevision?: number } | undefined)?.managedSubagentRevision ?? 0)
   const register = useCallback((ids: string[]) => {
     ids.forEach(id => registered.current.set(id, (registered.current.get(id) ?? 0) + 1)); setMembership(n => n + 1)
     return () => { ids.forEach(id => { const left = (registered.current.get(id) ?? 1) - 1; if (left) registered.current.set(id, left); else registered.current.delete(id) }); setMembership(n => n + 1) }

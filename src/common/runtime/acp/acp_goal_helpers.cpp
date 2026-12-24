@@ -4,6 +4,7 @@
 #include "common/config/approval_modes.h"
 #include "app/chat_domain_service.h"
 
+#include "common/utils/diagnostic_log.h"
 #include "common/utils/string_utils.h"
 #include "common/utils/time_utils.h"
 
@@ -1034,7 +1035,8 @@ void RecordGoalReviewTurnUsage(AcpSessionState& session, std::int64_t tokens, bo
 {
 	auto& receipt = session.goal_review_usage;
 	// Worker and reviewer turns share the receipt; it only counts the turn it was opened for.
-	if (!session.processing || receipt.turn_serial != session.turn_serial || receipt.consumed || tokens < 0) return;
+	// A turn waiting for its background work is still being worked on, so what is added in the meantime belongs to it.
+	if ((!session.processing && !(incremental && session.goal_review_wait)) || receipt.turn_serial != session.turn_serial || receipt.consumed || tokens < 0) return;
 	if (session.session_id.empty() || (!receipt.session_id.empty() && receipt.session_id != session.session_id))
 	{
 		receipt.tokens.reset();
@@ -1060,7 +1062,7 @@ void RecordGoalReviewCumulativeUsage(AcpSessionState& session, std::int64_t toke
 	}
 	usage.goal_cumulative_total = std::max(usage.goal_cumulative_total.value_or(0), tokens);
 	auto& receipt = session.goal_review_usage;
-	if (!session.processing || receipt.turn_serial != session.turn_serial || receipt.consumed) return;
+	if ((!session.processing && !session.goal_review_wait) || receipt.turn_serial != session.turn_serial || receipt.consumed) return;
 	if (receipt.fresh_session && receipt.session_id.empty()) receipt.session_id = session.session_id;
 	if (session.session_id.empty() || receipt.session_id != session.session_id ||
 	    !receipt.cumulative_baseline)
@@ -1073,7 +1075,7 @@ void RecordGoalReviewCumulativeUsage(AcpSessionState& session, std::int64_t toke
 	if (tokens < *receipt.cumulative_baseline) return;
 	const std::int64_t delta = tokens - *receipt.cumulative_baseline;
 	if (receipt.tokens && delta < *receipt.tokens) return;
-	RecordGoalReviewTurnUsage(session, delta);
+	receipt.tokens = delta;
 }
 
 bool CanQueueGoalInternalPrompt(const AcpSessionState& session)
@@ -1091,6 +1093,8 @@ bool GoalBlockerStopsImmediately(const std::string& blocker_kind)
 	return blocker_kind != "transient";
 }
 
+/// The plan keeps exactly the same steps, finished steps stay finished, and the steps still to do keep their plan order.
+/// The completed list may come in either order: a step finished ahead of an earlier one has no single right place in it.
 bool PreservesGoalPlan(const Goal& goal, const GoalService::ReviewDecision& decision)
 {
 	std::vector<std::string> existing = goal.completed_items;
@@ -1099,18 +1103,28 @@ bool PreservesGoalPlan(const Goal& goal, const GoalService::ReviewDecision& deci
 
 	std::vector<std::string> updated = decision.completed_items;
 	updated.insert(updated.end(), decision.remaining_items.begin(), decision.remaining_items.end());
-	if (existing != updated) return false;
+	if (existing.size() != updated.size() || !std::ranges::is_permutation(existing, updated)) return false;
 
-	return std::ranges::all_of(goal.completed_items, [&](const std::string& item)
+	auto position = goal.remaining_items.begin();
+	for (const std::string& item : decision.remaining_items)
 	{
-		return std::ranges::find(decision.completed_items, item) != decision.completed_items.end();
-	});
+		position = std::find(position, goal.remaining_items.end(), item);
+		if (position == goal.remaining_items.end()) return false;
+		++position;
+	}
+	return true;
 }
 
 void ApplyGoalProgressUpdate(Goal& goal, const GoalService::ReviewDecision& decision)
 {
 	GoalService::RecordDecision(goal, decision.attribution);
-	if (decision.has_progress_update && PreservesGoalPlan(goal, decision))
+	if (decision.has_progress_update && !PreservesGoalPlan(goal, decision))
+	{
+		uam::diagnostics::Write("[goal] Kept the saved plan of goal " + goal.id + ": the review changed or reordered its steps (saved " +
+		    std::to_string(goal.completed_items.size()) + " completed, " + std::to_string(goal.remaining_items.size()) + " remaining; reported " +
+		    std::to_string(decision.completed_items.size()) + " completed, " + std::to_string(decision.remaining_items.size()) + " remaining).");
+	}
+	else if (decision.has_progress_update)
 	{
 		goal.completed_items = decision.completed_items;
 		goal.remaining_items = decision.remaining_items;
