@@ -47,6 +47,16 @@ describe('disabledReason (opt-in)', () => {
     expect(onClick).toHaveBeenCalledTimes(1)
   })
 
+  it('is the same focused button before, while and after its reason applies', () => {
+    const { root, button } = render(<Button disabledReason="Wait">Go</Button>)
+    act(() => button.focus())
+    for (const disabled of [true, false]) {
+      act(() => root.render(<Button disabled={disabled} disabledReason="Wait">Go</Button>))
+      expect(host!.querySelector('button')).toBe(button)
+      expect(document.activeElement).toBe(button)
+    }
+  })
+
   it('applies the same behaviour to IconButton and keeps its accessible name', () => {
     const onClick = vi.fn()
     const { button } = render(<IconButton icon={<span />} label="Microphone" disabled disabledReason="Dictation needs the desktop app" onClick={onClick} />)
