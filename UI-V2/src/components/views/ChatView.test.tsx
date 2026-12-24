@@ -748,6 +748,31 @@ describe('ChatView', () => {
     }
   })
 
+  it('says that a turn is waiting for the five-hour limit, and stops saying it once the turn resumes', () => {
+    const limitResetsAt = 1_800_000_000
+    const setLifecycle = (lifecycleState: string) => useAppStore.setState((state) => ({
+      messages: { 'chat-1': [] },
+      acpBindingBySessionId: { 'chat-1': acpBindingFromCppChat({ id: 'chat-1', title: '', folderId: '', acpSession: { running: true, processing: true, lifecycleState, limitResetsAt, lastError: 'You have hit your limit' } } as never, state.acpBindingBySessionId['chat-1']) },
+    }))
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    const strip = () => [...host.querySelectorAll('.chat-status-strip[data-state="open"]')].map((item) => item.textContent).join()
+    try {
+      setLifecycle('waiting_quota')
+      act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
+      const clock = new Date(limitResetsAt * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      expect(strip()).toContain(`Waiting for Claude's five-hour limit to resetcontinues at ${clock}`)
+      expect(host.textContent).not.toContain('You have hit your limit') // A wait is not reported as an error too.
+      act(() => setLifecycle('processing'))
+      expect(strip()).not.toContain('five-hour limit')
+      expect(host.textContent).toContain('You have hit your limit')
+    } finally {
+      act(() => root.unmount())
+      host.remove()
+    }
+  })
+
   it('retains the observed idle timeout status after native reconciliation', () => {
     useAppStore.setState((state) => ({
       messages: { 'chat-1': [] },

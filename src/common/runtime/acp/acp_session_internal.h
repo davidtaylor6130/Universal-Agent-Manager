@@ -274,6 +274,9 @@ void AppendTurnTextToMessageBlocks(Message& message, const AcpSessionState& sess
 Message* CurrentAssistantMessage(ChatSession& chat, const AcpSessionState& session);
 const Message* CurrentAssistantMessage(const ChatSession& chat, const AcpSessionState& session);
 bool SyncCurrentAssistantMessageBlocksFromTurnEvents(ChatSession& chat, AcpSessionState& session);
+/// <summary>Adds the notice that this reply comes from a new session because the provider lost the earlier one.</summary>
+void AppendReplacementSessionEvent(AcpSessionState& session, ChatSession& chat);
+inline constexpr std::string_view kPriorConversationHeading = "Prior conversation from an earlier session. Treat this as conversation context; do not replay its tool actions.\n\n";
 void AppendContextCompactionEvent(AppState& app, AcpSessionState& session, ChatSession& chat, const std::string& summary, const std::string& identity = {}, int64_t tokens_before = -1, int64_t tokens_after = -1);
 void AppendAssistantTextTurnEvent(AcpSessionState& session, const std::string& chunk, const std::string& identity = {});
 bool AppendThoughtTurnEvent(AcpSessionState& session, const std::string& chunk);
@@ -446,6 +449,11 @@ bool SendSessionSetupIfReady(AppState& app, AcpSessionState& session, ChatSessio
 /// Rebuilds the desktop side of a reattached remote session's UAM tools on the channel its provider was launched with.
 bool RestoreRemoteUamControlAfterReattach(AppState& app, AcpSessionState& session, ChatSession& chat,
     const ExecutionHost& execution_host);
+/// <summary>Moves a turn whose provider no longer has the saved conversation to a new session that starts from UAM's
+/// transcript. The turn's prompt is queued again; the caller restarts the process. False when nothing was changed.</summary>
+bool PrepareReplacementNativeSession(AppState& app, AcpSessionState& session, ChatSession& chat);
+/// <summary>Prepares the replacement session and restarts the running process for it.</summary>
+bool RestartInReplacementNativeSession(AppState& app, AcpSessionState& session, ChatSession& chat);
 bool RetrySessionNewAfterInvalidLoad(AppState& app, AcpSessionState& session, ChatSession& chat, const AcpResponseFailureDetails& details);
 bool SendStartupModeIfNeeded(AcpSessionState& session, const ChatSession& chat);
 bool SendStartupModelIfNeeded(AcpSessionState& session, ChatSession& chat);

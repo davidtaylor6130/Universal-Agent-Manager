@@ -410,6 +410,7 @@ bool ResumeGoal(AppState& app, const std::string& chat_id, const std::string& go
 			goal->tokens_used = 0;
 			goal->loop_count = 0;
 			goal->unreviewed_resume_count = 0;
+			goal->limit_resets_at_epoch_s = 0;
 			goal->blocked_turn_count = 0;
 			goal->last_blocker.clear();
 			goal->last_blocker_kind.clear();
@@ -862,6 +863,14 @@ void ScheduleGoalReviewAfterSuccessfulTurn(AppState& app, AcpSessionState& sessi
 	}
 }
 
+void ClearGoalLimitWait(AppState& app, const ChatSession& chat)
+{
+	Goal* goal = GoalService::FindActiveGoal(app, GoalOwnerChatId(chat));
+	if (goal == nullptr || goal->limit_resets_at_epoch_s == 0) return;
+	goal->limit_resets_at_epoch_s = 0;
+	goal->last_diagnostic.clear();
+}
+
 bool ResumeStalledGoalLoopIfNeeded(AppState& app, AcpSessionState& session, ChatSession& chat, CefRefPtr<CefBrowser> browser, double now_seconds)
 {
 	if (!chat.goal_owner_chat_id.empty())
@@ -893,6 +902,11 @@ bool ResumeStalledGoalLoopIfNeeded(AppState& app, AcpSessionState& session, Chat
 	{
 		return false;
 	}
+	if (session.provider_id == uam::provider_ids::kClaudeCli && active_goal->limit_resets_at_epoch_s > uam::time::TimestampNowSec())
+	{
+		return false;
+	}
+	ClearGoalLimitWait(app, chat);
 	if (BlockGoalAtIterationCap(app, session, chat, chat.id, active_goal->id, *active_goal, browser))
 	{
 		return true;

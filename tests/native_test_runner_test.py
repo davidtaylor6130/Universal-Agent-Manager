@@ -64,6 +64,16 @@ class NativeRunnerTests(unittest.TestCase):
         self.assertEqual(result, 0)
         self.assertCountEqual(calls, ['Case3', 'Case7'])
 
+    @unittest.skipIf(sys.platform == 'win32', 'uses a shell script as the test program')
+    def test_output_that_is_not_text_is_still_read(self):
+        binary = self.temp / 'binary'
+        binary.write_text('#!/bin/sh\n[ "$1" = --list-tests ] && echo Case0 && exit\nprintf "\\377\\n[PASS] Case0\\n"\n')
+        binary.chmod(0o755)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(runner.run_tests(binary, 1), 0)
+        self.assertIn('\\xff', output.getvalue())
+
     def test_shards_partition_the_selection(self):
         names = [f'Case{index}' for index in range(75)]
         serial = {'Case4', 'Case5', 'Case6', 'Case70'}

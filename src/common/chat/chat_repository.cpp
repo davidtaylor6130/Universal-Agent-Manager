@@ -2725,6 +2725,7 @@ namespace
 				goal.last_next_prompt = JsonStringOrEmpty(goal_obj.Find("lastNextPrompt"));
 				goal.same_next_prompt_count = NonNegativeIntFieldOrZero(goal_obj.Find("sameNextPromptCount"));
 				goal.unreviewed_resume_count = NonNegativeIntFieldOrZero(goal_obj.Find("unreviewedResumeCount"));
+				goal.limit_resets_at_epoch_s = NonNegativeInt64FieldOrZero(goal_obj.Find("limitResetsAtEpochS"));
 				goal.last_assistant_text = JsonStringOrEmpty(goal_obj.Find("lastAssistantText"));
 				goal.same_assistant_text_count = NonNegativeIntFieldOrZero(goal_obj.Find("sameAssistantTextCount"));
 				goal.loop_count = NonNegativeIntFieldOrZero(goal_obj.Find("loopCount"));
@@ -4723,6 +4724,7 @@ try
 			uam::json::SetString(goal_obj, "lastNextPrompt", goal.last_next_prompt);
 			uam::json::SetNumber(goal_obj, "sameNextPromptCount", static_cast<double>(goal.same_next_prompt_count));
 			uam::json::SetNumber(goal_obj, "unreviewedResumeCount", static_cast<double>(goal.unreviewed_resume_count));
+			if (goal.limit_resets_at_epoch_s > 0) uam::json::SetNumber(goal_obj, "limitResetsAtEpochS", static_cast<double>(goal.limit_resets_at_epoch_s));
 			uam::json::SetString(goal_obj, "lastAssistantText", goal.last_assistant_text);
 			uam::json::SetNumber(goal_obj, "sameAssistantTextCount", static_cast<double>(goal.same_assistant_text_count));
 			uam::json::SetNumber(goal_obj, "loopCount", static_cast<double>(goal.loop_count));

@@ -464,6 +464,13 @@ namespace uam
 		std::string kind;
 	};
 
+	struct AcpPermissionArgumentState
+	{
+		std::string name;
+		std::string value;
+		bool nested = false; // `value` is the JSON text of a list or group.
+	};
+
 	struct AcpPendingPermissionState
 	{
 		std::string request_id_json;
@@ -477,6 +484,9 @@ namespace uam
 		std::string kind;
 		std::string status;
 		std::string content;
+		// Set together for an MCP tool: `content` without the arguments, and the arguments one by one.
+		std::string summary;
+		std::vector<AcpPermissionArgumentState> arguments;
 		std::string safety_risk;
 		std::string safety_tier;
 		bool safety_requires_approval = false;
@@ -492,6 +502,8 @@ namespace uam
 		bool command_rule_hold = false;
 		// One-line notice shown on the approval card when a rule holds the request (a push waiting for approval).
 		std::string command_rule_notice;
+		// A Computer Use request: only the user, on the computer it would control, may answer it.
+		bool desktop_only = false;
 	};
 
 	struct AcpUserInputOptionState
@@ -524,6 +536,10 @@ namespace uam
 		/// Present only for an agent's `svn_publish` card (#521): {svnPath, commits: [{commit, subject, files}]}, exactly what
 		/// Allow approves; the question text stays as the fallback and the accessible description.
 		nlohmann::json svn_publish;
+		/// An MCP server's form: the whole request may be declined instead of answered.
+		bool can_decline = false;
+		/// A Computer Use request: answered only on the computer it would control, never from the phone.
+		bool desktop_only = false;
 	};
 
 	struct PendingModelDiscoveryRetry
@@ -1051,6 +1067,12 @@ namespace uam
 		bool goal_internal_session = false;
 		// Provider-switch context was written before this stream reported its native identity.
 		bool provider_handoff_identity_pending = false;
+		// The last prompt written to a resumed conversation, kept so it can go to a new session when the provider
+		// answers that the conversation no longer exists.
+		std::string resumed_prompt;
+		std::vector<attached_skills::Span> resumed_skill_spans;
+		// The next delivered prompt opens a replacement session, and its reply says so.
+		bool announce_replacement_session = false;
 		bool goal_review_turn = false;
 		// The turn_serial of the last goal review: its read-only limit also covers requests arriving after it ended, until a new turn starts.
 		int goal_review_ceiling_turn_serial = -1;
@@ -1098,6 +1120,8 @@ namespace uam
 		bool codex_resume_fallback_attempted = false;
 		bool acp_resume_fallback_attempted = false;
 		std::string stdout_buffer;
+		/// Leading bytes of stdout_buffer already known to hold no newline, so a very long line is not searched again on every read.
+		std::size_t stdout_searched_bytes = 0;
 		std::string stderr_buffer;
 		std::string remote_output_delivery_token;
 		int remote_runner_protocol_version = 0;

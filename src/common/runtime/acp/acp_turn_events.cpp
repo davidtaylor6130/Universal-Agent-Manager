@@ -40,6 +40,16 @@ void AppendContextCompactionEvent(AppState& app, AcpSessionState& session, ChatS
 	ScheduleChatSave(app, chat, 0.0);
 }
 
+void AppendReplacementSessionEvent(AcpSessionState& session, ChatSession& chat)
+{
+	AcpTurnEventState event;
+	event.type = "session_replaced";
+	event.text = std::string(RuntimeDisplayName(session)) + " no longer has this conversation. Continuing in a new session from UAM's saved copy.";
+	session.turn_events.push_back(std::move(event));
+	EnsureAssistantMessage(chat, session);
+	SyncCurrentAssistantMessageBlocksFromTurnEvents(chat, session);
+}
+
 bool MessageBlocksEqual(const std::vector<MessageBlock>& lhs, const std::vector<MessageBlock>& rhs)
 {
 	if (lhs.size() != rhs.size())
@@ -58,7 +68,7 @@ bool MessageBlocksEqual(const std::vector<MessageBlock>& lhs, const std::vector<
 
 bool PersistableTurnEvent(const AcpTurnEventState& event)
 {
-	if (event.type == "context_compaction" || event.type == "context_compaction_interrupted") return true;
+	if (event.type == "context_compaction" || event.type == "context_compaction_interrupted" || event.type == "session_replaced") return true;
 	if (event.type == uam::html_view::kBlockType) return !event.text.empty() && !event.request_id_json.empty();
 	if (event.type == "context_compaction_summary") return !event.text.empty() && event.request_id_json.starts_with("opencode-message:");
 	if (uam::acp_stream_types::IsTextTurnEventType(event.type))

@@ -363,9 +363,10 @@ namespace uam::acp_detail
 						break;
 					continue;
 				}
-				const std::size_t newline_pos = session.stdout_buffer.find('\n', consumed);
+				const std::size_t newline_pos = FindBufferedAcpNewline(session, consumed);
 				if (newline_pos == std::string::npos)
 				{
+					session.stdout_searched_bytes = session.stdout_buffer.size();
 					break;
 				}
 
@@ -430,6 +431,7 @@ namespace uam::acp_detail
 			if (consumed != 0)
 			{
 				session.stdout_buffer.erase(0, consumed);
+				session.stdout_searched_bytes = session.stdout_searched_bytes > consumed ? session.stdout_searched_bytes - consumed : 0;
 			}
 			return result;
 		}
@@ -484,6 +486,8 @@ bool AppendAcpStdoutChunk(AcpSessionState& session, std::string_view chunk)
 		session.stdout_buffer.clear();
 		return false;
 	}
+	// The buffer was emptied since the last search, so nothing of the new content has been searched yet.
+	if (session.stdout_searched_bytes > session.stdout_buffer.size()) session.stdout_searched_bytes = 0;
 	session.stdout_buffer.append(chunk);
 	return true;
 }
@@ -645,6 +649,7 @@ bool ProcessAcpLine(AppState& app, AcpSessionState& session, ChatSession& chat, 
 		    method == uam::acp_methods::kItemFileChangeRequestApproval ||
 		    method == uam::acp_methods::kItemPermissionsRequestApproval ||
 		    method == uam::acp_methods::kItemToolRequestUserInput ||
+		    method == uam::acp_methods::kMcpServerElicitationRequest ||
 		    (JsonDiagnosticStringValue(message, "type") == "control_request" &&
 		     JsonDiagnosticStringValue(JsonObjectValue(message, "request"), "subtype") == "can_use_tool");
 		if (interaction)

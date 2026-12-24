@@ -98,8 +98,9 @@ def run_tests(binary, jobs, requested=(), retry_failed_once=False, quarantine=No
     flaky_exits = []
 
     def execute(batch):
+        # A case may log damaged provider output, which is not valid text.
         return subprocess.run([str(binary), *batch], stdout=subprocess.PIPE,
-                              stderr=subprocess.STDOUT, text=True, timeout=600,
+                              stderr=subprocess.STDOUT, text=True, errors='backslashreplace', timeout=600,
                               cwd=workdir, env=environment)
 
     # Small batches balance slow process/timeout fixtures without one process per tiny assertion. Cases with

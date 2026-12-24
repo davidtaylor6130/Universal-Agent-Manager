@@ -25,6 +25,8 @@ export type AcpLifecycleState =
   | 'processing'
   | 'waitingPermission'
   | 'waitingUserInput'
+  /** The Claude turn met its five-hour limit and continues after the reset. */
+  | 'waiting_quota'
   | 'error'
 
 export type AcpAttentionKind =
@@ -340,6 +342,8 @@ export type AcpTurnEvent =
   | { type: 'assistant_text'; text: string; toolCallId?: string; requestId?: string }
   | { type: 'context_compaction_summary'; text: string; toolCallId?: string; requestId?: string }
   | { type: 'thought'; text: string; toolCallId?: string; requestId?: string }
+  /** The provider lost its own conversation, so this reply runs in a new one. `text` is the notice to show. */
+  | { type: 'session_replaced'; text: string; toolCallId?: string; requestId?: string }
   | { type: 'context_compaction' | 'context_compaction_interrupted'; text: string; toolCallId?: string; requestId?: string; tokensBefore?: number; tokensAfter?: number }
   | { type: 'plan'; text?: string; toolCallId?: string; requestId?: string }
   | { type: 'html_view'; text: string; title: string; requestId: string; toolCallId?: string }
@@ -351,6 +355,13 @@ export interface AcpPermissionOption {
   id: string
   name: string
   kind: string
+}
+
+export interface AcpPermissionArgument {
+  name: string
+  value: string
+  /** The value is the JSON text of a list or group. */
+  nested: boolean
 }
 
 export interface AcpPendingPermission {
@@ -365,6 +376,9 @@ export interface AcpPendingPermission {
   safetyRequiresApproval?: boolean
   /** One-line reason a permission rule holds this request, such as a push waiting for approval. */
   ruleNotice?: string
+  /** An MCP tool's request without its arguments, and those arguments as rows. `content` holds both as text. */
+  summary?: string
+  arguments?: AcpPermissionArgument[]
   options: AcpPermissionOption[]
 }
 
@@ -393,6 +407,8 @@ export interface AcpPendingUserInput {
   secretRequest?: AcpSecretRequest
   /** UAM-control `svn_publish` card (#521): exactly the commits and SVN path Allow approves; the question text is the fallback. */
   svnPublish?: AcpSvnPublishCard
+  /** An MCP server's form: the whole request may be declined instead of answered. */
+  canDecline?: boolean
 }
 
 export interface AcpSvnPublishCard {
@@ -600,6 +616,8 @@ export interface CppAcpSession {
   waitIsStale?: boolean
   waitStaleReason?: string
   waitSeconds?: number
+  /** Epoch seconds at which UAM continues after the provider's limit; only while it waits for one. */
+  limitResetsAt?: number
   pendingPermission?: AcpPendingPermission | null
   pendingUserInput?: AcpPendingUserInput | null
   providerUsage?: AcpProviderUsage | null
@@ -1464,6 +1482,8 @@ export interface AcpBinding {
   waitIsStale?: boolean
   waitStaleReason?: string
   waitSeconds?: number
+  /** Epoch seconds at which UAM continues after the provider's limit; only while it waits for one. */
+  limitResetsAt?: number
   pendingPermission: AcpPendingPermission | null
   pendingUserInput: AcpPendingUserInput | null
   agentInfo: AcpAgentInfo | null

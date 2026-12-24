@@ -768,6 +768,12 @@ void HandleClaudeResult(AppState& app, AcpSessionState& session, ChatSession& ch
 		(void)DrainNextQueuedAcpUserPrompt(app, session, chat);
 		return;
 	}
+	// The refusal names a session ID of its own; saving that one would make every later resume fail too.
+	if ((JsonBooleanValueOr(message, "is_error", false) || uam::acp_claude_stream::IsResultErrorSubtype(JsonDiagnosticStringValue(message, "subtype"))) &&
+	    ProviderRuntimeRegistry::ResolveById(session.provider_id).ReportsMissingConversation(uam::strings::JoinNonEmpty(std::vector<std::string>{
+	        ContentTextFromJson(JsonArrayValue(message, "errors")), JsonDiagnosticStringValue(message, "error"), uam::nlohmann_json::TrimmedStringValueOr(message, "result", "")}, "\n")) &&
+	    RestartInReplacementNativeSession(app, session, chat))
+		return;
 	ObserveManagedInitialClaudeExecution(app, session, chat, message, false);
 	const bool quota_wait = OwnClaudeQuotaWait(app, session, chat, message, uam::time::TimestampNowSec());
 	if (!quota_wait && chat.claude_quota_continuation.state == "continued")
@@ -850,6 +856,7 @@ void HandleClaudeResult(AppState& app, AcpSessionState& session, ChatSession& ch
 	else
 	{
 		(void)SyncAcpToolCallsToAssistantMessage(chat, session, true);
+		if (!cancelled) ClearGoalLimitWait(app, chat); // Claude answered, so the limit no longer applies.
 		if (completed_native_scope && completion_result_fresh && !cancelled && !is_error && !quota_wait && subtype == "success")
 		{
 			RecordCompletedAcpPromptRecoveries(app, session, chat);
@@ -884,7 +891,7 @@ void HandleClaudeMessage(AppState& app, AcpSessionState& session, ChatSession& c
 	if (session.manual_compaction_pending && (type == "assistant" || type == "user"))
 		return;
 	if (type == "assistant" && session.processing && session.turn_serial > 0 && session.queued_prompt.empty() &&
-	    JsonDiagnosticStringValue(message, "session_id") == session.session_id && session.session_id == chat.native_session_id &&
+	    JsonDiagnosticStringValue(message, "session_id") == session.session_id && (session.goal_internal_session || session.session_id == chat.native_session_id) &&
 	    JsonDiagnosticStringValue(message, "parent_tool_use_id").empty() && JsonDiagnosticStringValue(message, "error") == "rate_limit")
 		session.claude_quota_usage_error = true;
 	if (type == "rate_limit_event")

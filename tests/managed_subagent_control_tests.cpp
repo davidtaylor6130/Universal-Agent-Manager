@@ -1814,6 +1814,40 @@ UAM_TEST(ManagedInitialOwnerThatLosesOwnershipEndsItsRunAndFreesItsSlot)
 	UAM_ASSERT(!uam::AgentRunScheduler::HasPendingInitialMention(fixture.app, fixture.root_id));
 }
 
+UAM_TEST(ManagedInitialRunWithALongDamagedErrorIsStillSavedAsFailed)
+{
+	// The report below only counts while a provider process exists, so a waiting stand-in replaces any installed Codex.
+	TempDir provider("uam-initial-mention-codex");
+#if defined(_WIN32)
+	const std::filesystem::path shim = provider.root / "codex.cmd";
+	UAM_ASSERT(uam::io::WriteTextFile(shim, "@echo off\r\nmore > NUL\r\n"));
+	const char path_separator = ';';
+#else
+	const std::filesystem::path shim = provider.root / "codex";
+	UAM_ASSERT(uam::io::WriteTextFile(shim, "#!/bin/sh\ncat >/dev/null\n"));
+	std::error_code permissions_error;
+	std::filesystem::permissions(shim, std::filesystem::perms::owner_all, std::filesystem::perm_options::replace, permissions_error);
+	UAM_ASSERT(!permissions_error);
+	const char path_separator = ':';
+#endif
+	const char* existing_path = std::getenv("PATH");
+	ScopedEnvVar scoped_path("PATH", provider.root.string() + (existing_path == nullptr ? "" : (std::string(1, path_separator) + existing_path)));
+	InitialMentionFixture fixture(3);
+	const std::string run_id = fixture.Begin("Fail with a very long provider error.", {}, false);
+	const std::string transcript_id = fixture.LiveRun(run_id)->transcript_chat_id;
+	const std::string error = "Provider failed: " + std::string(1, '\0') + "\xff" + std::string(5U * 1024U, 'x');
+	UAM_ASSERT(PumpScheduler(fixture.app, [&]
+	{
+		// The turn fails as soon as its provider process exists; before that the report is ignored.
+		if (uam::AcpSessionState* session = uam::FindAcpSessionForChat(fixture.app, transcript_id))
+			uam::AgentRunScheduler::InitialTurnSettled(*session, "failed", error);
+		return SavedRun(fixture.app.data_root, run_id).status == "failed";
+	}));
+	const AgentRun saved = SavedRun(fixture.app.data_root, run_id);
+	UAM_ASSERT(saved.diagnostic.starts_with("Provider failed: \xEF\xBF\xBDxxx"));
+	UAM_ASSERT(saved.diagnostic.size() <= 4096U && saved.diagnostic.find('\0') == std::string::npos);
+}
+
 UAM_TEST(ManagedInitialTerminalResultIsDeliveredExactlyOnceAfterRestart)
 {
 	InitialMentionFixture fixture;

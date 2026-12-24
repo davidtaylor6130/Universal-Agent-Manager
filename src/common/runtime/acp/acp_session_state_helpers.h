@@ -44,6 +44,12 @@ namespace uam
 		Stop,
 	};
 
+/// <summary>The next newline in the unread provider output, skipping bytes an earlier search already covered.</summary>
+inline std::size_t FindBufferedAcpNewline(const AcpSessionState& session, std::size_t from = 0)
+{
+	return session.stdout_buffer.find('\n', std::max(from, session.stdout_searched_bytes));
+}
+
 inline bool AcpSessionIsWaitingForInput(const AcpSessionState& session)
 {
 	return session.waiting_for_permission || session.waiting_for_user_input;

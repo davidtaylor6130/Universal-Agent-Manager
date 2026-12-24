@@ -27,6 +27,7 @@ import type {
   AcpPendingUserInput,
   AcpSecretRequest,
   AcpSvnPublishCard,
+  AcpPermissionArgument,
   AcpPermissionOption,
   AcpPlanEntry,
   AcpProviderUsage,
@@ -366,7 +367,7 @@ export function sanitizeTurnEvent(value: unknown): AcpTurnEvent | null {
       requestId: isString(value.requestId) ? value.requestId : undefined,
       tokensBefore: count(value.tokensBefore), tokensAfter: count(value.tokensAfter) }
   }
-  if (type === 'assistant_text' || type === 'thought' || type === 'context_compaction_summary') {
+  if (type === 'assistant_text' || type === 'thought' || type === 'context_compaction_summary' || type === 'session_replaced') {
     return {
       type,
       text: stringOr(value.text),
@@ -641,6 +642,10 @@ export function sanitizePermissionOption(value: unknown): AcpPermissionOption | 
   }
 }
 
+// All or nothing: a card that cannot show every argument falls back to its text.
+const isPermissionArgument = (value: unknown): value is AcpPermissionArgument =>
+  isRecord(value) && isString(value.name) && isString(value.value) && typeof value.nested === 'boolean'
+
 export function sanitizePendingPermission(value: unknown): AcpPendingPermission | null {
   if (value == null) return null
   if (!isRecord(value)) return null
@@ -657,6 +662,9 @@ export function sanitizePendingPermission(value: unknown): AcpPendingPermission 
     safetyTier: value.safetyTier === 'low' || value.safetyTier === 'medium' || value.safetyTier === 'high' ? value.safetyTier : undefined,
     safetyRequiresApproval: booleanOr(value.safetyRequiresApproval),
     ruleNotice: typeof value.ruleNotice === 'string' && value.ruleNotice.trim() ? value.ruleNotice.trim().slice(0, 300) : undefined,
+    ...(Array.isArray(value.arguments) && value.arguments.length > 0 && value.arguments.every(isPermissionArgument)
+      ? { summary: stringOr(value.summary), arguments: value.arguments.map(({ name, value: text, nested }) => ({ name, value: text, nested })) }
+      : {}),
     options: Array.isArray(value.options)
       ? value.options.flatMap((option) => {
           const sanitized = sanitizePermissionOption(option)
@@ -739,6 +747,7 @@ export function sanitizePendingUserInput(value: unknown): AcpPendingUserInput | 
   return {
     ...(secretRequest ? { secretRequest } : {}),
     ...(svnPublish ? { svnPublish } : {}),
+    ...(value.canDecline === true ? { canDecline: true } : {}),
     requestId,
     itemId: stringOr(value.itemId),
     status: stringOr(value.status),
@@ -1242,6 +1251,7 @@ export function sanitizeCppAcpSession(value: unknown): CppAcpSession | undefined
     waitIsStale: Boolean(value.waitIsStale),
     waitStaleReason: stringOr(value.waitStaleReason),
     waitSeconds: finiteNumberOr(value.waitSeconds, 0),
+    limitResetsAt: nonNegativeInteger(value.limitResetsAt) ?? 0,
     pendingPermission: sanitizePendingPermission(value.pendingPermission),
     pendingUserInput: sanitizePendingUserInput(value.pendingUserInput),
     providerUsage: sanitizeProviderUsage(value.providerUsage),
