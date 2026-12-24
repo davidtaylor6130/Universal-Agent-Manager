@@ -14,6 +14,7 @@ import { ChatView } from '../views/ChatView'
 import { isCefContext, sendToCEF } from '../../ipc/cefBridge'
 import { Button, IconButton, Notice, SegmentedControl, StatusDot, Tooltip } from '../ui'
 import { shortcutLabel } from '../../utils/shortcuts'
+import { settleChatInputFocus } from '../../utils/activeInputFocus'
 import { reportAppFailure } from '../../utils/appFailure'
 import type { Session } from '../../types/session'
 import type { Message } from '../../types/message'
@@ -525,6 +526,8 @@ export function MainPanel() {
     target?.querySelector<HTMLElement>('.uam-composer-input')?.focus({ preventScroll: true })
     setReturnFocusLeaf('')
   }, [returnFocusLeaf])
+  // Every commit: the selection, layout and chat list that bring a side chat or its main chat on screen settle separately.
+  useLayoutEffect(() => settleChatInputFocus(useAppStore.getState().activeSessionId))
   useEffect(() => writeChatGridLayout(layout), [layout])
   useEffect(() => subscribeChatGridLayout((next) => setLayout((current) => current === next ? current : next)), [])
   useEffect(() => useAppStore.subscribe((state) => {

@@ -25,3 +25,26 @@ export function focusActiveInput(doc: Document = document): boolean {
   if (!terminal) return false
   return !terminal.dispatchEvent(new Event(FOCUS_ACTIVE_INPUT_EVENT, { cancelable: true }))
 }
+
+let pendingChatInput: { chatId: string; from: Element | null } | null = null
+
+/**
+ * Focuses a chat's input once its pane is on screen: now, or after the MainPanel commit that shows it.
+ * `from` is what had focus when the user asked; focus they have moved elsewhere since then stays there.
+ */
+export function requestChatInputFocus(chatId: string, from: Element | null, activeChatId: string | null) {
+  pendingChatInput = { chatId, from }
+  settleChatInputFocus(activeChatId)
+}
+
+/** Completes the waiting request, or drops it when the user is in another chat, a dialog or another control. */
+export function settleChatInputFocus(activeChatId: string | null) {
+  if (!pendingChatInput) return
+  const { chatId, from } = pendingChatInput
+  const focused = document.activeElement
+  if (activeChatId !== chatId || getTopmostModal() || (focused && focused !== document.body && focused !== from)) { pendingChatInput = null; return }
+  // The pane can still show the previous chat until its next commit.
+  if (!Array.from(document.querySelectorAll<HTMLElement>('.uam-chat-pane[data-focused="true"] [data-pane-content]')).some((pane) => pane.dataset.paneContent === chatId)) return
+  pendingChatInput = null
+  focusActiveInput()
+}

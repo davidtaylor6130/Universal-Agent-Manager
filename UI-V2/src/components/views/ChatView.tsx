@@ -32,7 +32,7 @@ import { addOutgoingAttempt, automationPromptRowKey, nextOutgoingKey, outgoingSc
 import { CLAUDE_ENABLED, CODEX_ENABLED, COMPUTER_USE_ENABLED, OPENCODE_ENABLED, SSH_ENABLED } from '../../config/buildFeatures'
 import { assignChatToPane, readChatGridLayout } from '../../utils/chatGridStorage'
 import { ClipboardEvent, DragEvent, FormEvent, KeyboardEvent, type ReactElement, type ReactNode, cloneElement, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
-import { createPortal } from 'react-dom'
+import { createPortal, flushSync } from 'react-dom'
 import { useShallow } from 'zustand/react/shallow'
 import { shallow } from 'zustand/shallow'
 import type { ComputerUseActionResult, ComputerUseHistoryEntry, Session } from '../../types/session'
@@ -66,6 +66,7 @@ import { messageMotionPhase, type MessageMotionPhase } from '../chat/messageMoti
 import '../chat/SubagentDisclosure.css'
 import { isCefContext, sendToCEF, createRequestId } from '../../ipc/cefBridge'
 import { setPreferredBranch } from '../../utils/branchPreferenceStorage'
+import { requestChatInputFocus } from '../../utils/activeInputFocus'
 import { ContextChip } from '../chat/ContextChip'
 import { ComposerReferenceChips, useComposerReferences } from '../chat/ComposerContextReferences'
 import { draftFileMentions } from '../../utils/fileContextReferences'
@@ -2020,6 +2021,8 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     }
     // Explicit row editing above remains available; a hidden ordinary draft cannot submit.
     if (!showComposerRef.current) return
+    // Text typed while a side chat is being made is meant for it, so Enter must not send it here.
+    if (sideBusyRef.current) return
     const prompt = (promptOverride ?? draft).trim()
     // Typed `/compact` and `/compact <instructions>` always take the compact action, never an ordinary send.
     const compactInstructions = compactCommandInstructions(prompt)
@@ -2180,9 +2183,16 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     useAppStore.getState().setActiveSession(id)
   }
   const navigateSide = async (action: 'open' | 'return' | 'dismiss' = 'open') => {
-    if (action === 'open' && liveSideChatId) { showChatInPane(liveSideChatId); return }
-    if (action === 'return') { if (session.temporaryParentChatId) showChatInPane(session.temporaryParentChatId); return }
+    const focusedAtStart = document.activeElement
+    const show = (id: string) => {
+      // One task for the switch and the focus, so no keystroke lands in the outgoing composer in between.
+      flushSync(() => showChatInPane(id))
+      requestChatInputFocus(id, focusedAtStart, useAppStore.getState().activeSessionId)
+    }
+    if (action === 'open' && liveSideChatId) { show(liveSideChatId); return }
+    if (action === 'return') { if (session.temporaryParentChatId) show(session.temporaryParentChatId); return }
     if (sideBusyRef.current) return
+    const draftWasEmpty = !draftStore.get().text
     sideBusyRef.current = true
     setSideBusy(true)
     try {
@@ -2190,7 +2200,18 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
       const response = await sendToCEF<{ chatId?: string; parentChatId?: string }>({ action: dismiss ? 'dismissSideChat' : 'createSideChat', payload: { chatId: session.id }, requestId: createRequestId('side') })
       if (!response.ok) { setSlashNotice(noticeFor('Side chat could not be changed.', 'error', failureDetail(response.error))); return }
       const id = dismiss ? response.data?.parentChatId : response.data?.chatId
-      if (id) showChatInPane(id)
+      // The reply can overtake the held state update that lists the new chat; an unlisted chat cannot stay selected.
+      if (id && !sessionById(useAppStore.getState().sessions, id)) await new Promise<void>((resolve) => {
+        const stop = useAppStore.subscribe((state) => {
+          if (sessionById(state.sessions, id) || state.activeSessionId !== session.id) { stop(); resolve() }
+        })
+      })
+      const typedMeanwhile = !dismiss && draftWasEmpty && useAppStore.getState().activeSessionId === session.id ? draftStore.get().text : ''
+      if (id && typedMeanwhile) {
+        writeChatComposerDraft(id, { text: typedMeanwhile, attachments: [] })
+        setDraft('')
+      }
+      if (id) show(id)
     } finally { sideBusyRef.current = false; setSideBusy(false) }
   }
   useSyncExternalStore(subscribeSubagentNavigation, subagentNavigationRevision)
