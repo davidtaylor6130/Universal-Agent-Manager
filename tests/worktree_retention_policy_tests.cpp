@@ -1145,3 +1145,80 @@ UAM_TEST(WorktreeCleanupRestoreThatStoppedBeforeRemovingItsCopyCanSaveAgain)
 	if (!fixture.Restore(error)) uam_test::Fail(error.c_str(), __FILE__, __LINE__);
 	UAM_ASSERT_EQ(uam::io::ReadTextFile(worktree / "notes.txt"), std::string("unsaved\n"));
 }
+
+namespace
+{
+	/// Stops a save right before its worktree is removed, as when UAM is killed there.
+	void InterruptSave(uam::AppState& app, const fs::path& worktree)
+	{
+		const auto found = std::ranges::find(app.worktree_cleanup_questions, uam::WorktreeFolderKey(worktree), &uam::WorktreeCleanupQuestion::id);
+		UAM_ASSERT(found != app.worktree_cleanup_questions.end());
+		std::string error;
+		const auto task = uam::WorktreeRetentionService::Begin(app, uam::WorktreeCleanupAnswer::SaveChanges, found->id, found->state, error);
+		if (!task) uam_test::Fail(error.c_str(), __FILE__, __LINE__);
+		const uam::GitWorktreeService stops([](const uam::GitWorktreeCleanupStage stage) { if (stage == uam::GitWorktreeCleanupStage::BeforeWorktreeRemoval) throw std::runtime_error("stopped"); });
+		bool stopped = false;
+		try { (void)uam::WorktreeRetentionService::Run(*task, error, stops); }
+		catch (const std::runtime_error&) { stopped = true; }
+		if (!stopped) uam_test::Fail(error.c_str(), __FILE__, __LINE__);
+	}
+}
+
+UAM_TEST(WorktreeCleanupRemovesASnapshotAfterAnInterruptedSave)
+{
+	if (!GitAvailableForTests()) return;
+	enum class Stopped { WithFinishedCopy, BeforeTheDescription, BeforeTheRename, DuringTheCheck };
+	for (const Stopped stopped : {Stopped::WithFinishedCopy, Stopped::BeforeTheDescription, Stopped::BeforeTheRename, Stopped::DuringTheCheck})
+	{
+		TempDir temp("uam-cleanup-interrupted-snapshot");
+		uam::AppState app;
+		app.data_root = temp.root / "data";
+		app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+		const PlainFolderSnapshot snapshot = CreatePlainFolderSnapshot(app, temp.root, "stopped-snapshot");
+		app.chats.push_back(snapshot.chat);
+		UAM_ASSERT(uam::io::WriteTextFile(snapshot.worktree / "notes.txt", "changed in the snapshot\n"));
+		UseOrdinaryPermissions(snapshot.worktree);
+		// Quitting and starting again in between: each scan is a new service.
+		const auto scan = [&]
+		{
+			uam::WorktreeRetentionService service;
+			std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+			RunRetentionPasses(service, app, now);
+			service.Stop();
+		};
+		AgeTree(app.data_root);
+		scan();
+		InterruptSave(app, snapshot.worktree);
+		const std::string id = uam::WorktreeFolderKey(snapshot.worktree);
+		const fs::path saved = app.data_root / "worktrees" / "saved", copy = saved / id, partial = saved / (id + ".partial");
+		UAM_ASSERT(RunGitForTest(snapshot.repository, "show-ref --verify refs/uam/saved/" + id));
+		if (stopped != Stopped::WithFinishedCopy) UAM_ASSERT(fs::remove(copy / "copy.json"));
+		if (stopped == Stopped::BeforeTheRename || stopped == Stopped::DuringTheCheck) fs::rename(copy, partial);
+		if (stopped == Stopped::DuringTheCheck)
+		{
+			UAM_ASSERT(RunGitForTest(snapshot.repository, "update-ref -d refs/uam/saved/" + id));
+			UAM_ASSERT(RunGitForTest(snapshot.repository, "worktree add --detach " + ShellQuoteForTest((partial / "checkout").string()) + " HEAD"));
+		}
+
+		// Removed soon after the restart, before what the save left behind is old enough to go by itself.
+		AgeTree(app.data_root);
+		for (const fs::directory_entry& entry : fs::directory_iterator(saved)) fs::last_write_time(entry.path(), fs::file_time_type::clock::now());
+		scan();
+		UAM_ASSERT_EQ(std::distance(fs::directory_iterator(saved), fs::directory_iterator()), std::ptrdiff_t{1});
+		UAM_ASSERT_EQ(app.worktree_cleanup_questions.size(), std::size_t{1});
+		const uam::GitWorktreeOperationResult removed = uam::GitWorktreeService().DiscardChatChanges(app, app.chats.front(), app.worktree_cleanup_questions.front().state);
+		if (!removed.ok) uam_test::Fail(removed.message.c_str(), __FILE__, __LINE__);
+		app.worktree_cleanup_questions.clear();
+		app.chats.clear();
+		UAM_ASSERT(!ChatRepository::DeleteChatStorageFiles(app.data_root, snapshot.chat.id).Failed());
+		for (int pass = 0; pass < 2; ++pass)
+		{
+			AgeTree(app.data_root);
+			scan();
+		}
+		// Only the empty folder that held the worktree remains.
+		for (const fs::directory_entry& entry : fs::directory_iterator(snapshot.repository.parent_path())) if (!fs::is_empty(entry.path())) uam_test::Fail(entry.path().string().c_str(), __FILE__, __LINE__);
+		UAM_ASSERT(fs::is_empty(saved) && app.worktree_cleanup_questions.empty());
+		UAM_ASSERT(fs::exists(snapshot.folder / "notes.txt"));
+	}
+}

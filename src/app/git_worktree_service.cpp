@@ -3403,6 +3403,13 @@ namespace uam
 			return saved;
 		}
 
+		/// A copy gets its description last and loses it first, so without one nothing can or needs to be put back from it. False when that is unknown.
+		bool SavedCopyIsGone(const std::filesystem::path& folder)
+		{
+			std::error_code ec;
+			return std::filesystem::symlink_status(folder / "copy.json", ec).type() == std::filesystem::file_type::not_found;
+		}
+
 		/// Kept in a worktree's Git record and in the copy made from it. The folder alone does not tell whose copy it is: another worktree can have stood there.
 		constexpr const char* kWorktreeTokenFile = "uam-worktree-token";
 
@@ -3633,9 +3640,10 @@ namespace uam
 		std::vector<std::filesystem::path> abandoned;
 		for (std::filesystem::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec))
 		{
-			const std::string extension = uam::paths::Utf8PathString(it->path().extension());
+			const std::string name = uam::paths::Utf8PathString(it->path().filename()), extension = uam::paths::Utf8PathString(it->path().extension());
+			const bool unfinished = name.find_first_not_of("0123456789abcdef") == std::string::npos && SavedCopyIsGone(it->path());
 			std::error_code time_error;
-			if ((extension == ".partial" || extension == ".restoring") && std::filesystem::last_write_time(it->path(), time_error) < cutoff && !time_error) abandoned.push_back(it->path());
+			if ((extension == ".partial" || extension == ".restoring" || unfinished) && std::filesystem::last_write_time(it->path(), time_error) < cutoff && !time_error) abandoned.push_back(it->path());
 		}
 		for (const std::filesystem::path& folder : abandoned)
 			if (!stop_token.stop_requested() && RemoveScratchCheckout(folder / "checkout")) (void)uam::paths::RemoveTreeWithoutFollowingLinksNoThrow(folder);
@@ -3926,8 +3934,13 @@ namespace uam
 		// (an agent branch with checkpoints, a stash) may hold commits beyond it.
 		if (!query("rev-list --count HEAD", commits) || commits != "1") return false;
 		if (!query("for-each-ref --no-merged=HEAD", unmerged) || !unmerged.empty()) return false;
-		// Changed files saved from one of its worktrees need this repository to be put back.
-		if (!query("for-each-ref refs/uam/saved", unmerged) || !unmerged.empty()) return false;
+		// Changed files saved from one of its worktrees need this repository to be put back. A reference whose copy is gone, or
+		// was never finished because UAM stopped, holds nothing.
+		std::string saved_refs;
+		if (!query("for-each-ref refs/uam/saved", saved_refs)) return false;
+		std::istringstream saved_lines(saved_refs);
+		for (std::string line; std::getline(saved_lines, line);)
+			if (!SavedCopyIsGone(SavedWorktreesRoot(data_root) / uam::strings::Trim(line.substr(line.rfind('/') + 1)))) return false;
 		// Ignored files in the snapshot are copies of the source folder's own (dependencies, build output): agents work in the
 		// linked worktree, so only tracked changes and new untracked files count as unsaved work here.
 		if (!query("status --porcelain --untracked-files=normal", status) || !status.empty() || HasUnreadableFolder(absolute, stop_token)) return false;
