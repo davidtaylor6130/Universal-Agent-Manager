@@ -670,7 +670,7 @@ struct OpenCodeCompactionSyncService::State
 		if (same_marker_owner)
 		{
 			const std::size_t before = session.turn_events.size();
-			std::erase_if(session.turn_events, [&](const AcpTurnEventState& event)
+			session.turn_events.erase_if([&](const AcpTurnEventState& event)
 			{
 				return event.type == "context_compaction_pending" &&
 				    context.native_pending_markers.contains(event.request_id_json) &&
@@ -850,7 +850,7 @@ struct OpenCodeCompactionSyncService::State
 		bool changed = RetypeSummaries(blocks, owner.completed);
 		if (changed && retained)
 		{
-			std::vector<AcpTurnEventState> events = session.turn_events;
+			std::vector<AcpTurnEventState> events = session.turn_events.items();
 			if (!RetypeSummaries(events, owner.completed)) return false;
 			// Updating retained events directly preserves every tool owner and delivery field.
 			session.turn_events = std::move(events);

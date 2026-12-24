@@ -1179,6 +1179,63 @@ describe('useAppStore Gemini CLI slice', () => {
     expectUnknown()
   })
 
+  it('applies a one-chat patch and streamed tokens without going through the other chats', async () => {
+    const testWindow = ensureTestWindow()
+    vi.resetModules()
+    testWindow.dispatchEvent = vi.fn(() => true)
+    const initial = makeCppState(1)
+    const template = { ...initial.chats[0], messages: undefined, acpSession: { sessionId: 'native', running: true, processing: true, turnAssistantMessageIndex: 0 } }
+    initial.chats = Array.from({ length: 400 }, (_, index) => ({ ...template, id: `chat-${index}`, title: `Chat ${index}` }))
+    testWindow.cefQuery = ({ onSuccess }) => onSuccess(JSON.stringify(initial))
+    const { useAppStore: cefStore } = await import('./useAppStore')
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    let idReads = 0
+    cefStore.setState({ sessions: cefStore.getState().sessions.map(({ id, ...session }) =>
+      Object.defineProperty(session, 'id', { enumerable: true, configurable: true, get: () => { idReads += 1; return id } }) as typeof session & { id: string }) })
+    const patch = (stateRevision: number) => testWindow.uamPush?.({ type: 'statePatch', data: { stateRevision, chats: [
+      { ...template, id: 'chat-7', title: 'Chat 7', updatedAt: `2026-01-01T00:00:0${stateRevision}.000Z`, messagesDigest: `digest-${stateRevision}` }] } })
+    patch(2)
+    const before = cefStore.getState()
+    idReads = 0
+    patch(3)
+    const after = cefStore.getState()
+    expect(after.lastAppliedStateRevision).toBe(3)
+    expect(after.sessions[7].messagesDigest).toBe('digest-3')
+    expect(after.sessions[8]).toBe(before.sessions[8])
+    vi.useFakeTimers()
+    try {
+      testWindow.uamPush?.({ type: 'streamToken', chatId: 'chat-7', token: 'streamed' })
+      vi.advanceTimersByTime(100)
+    } finally { vi.useRealTimers() }
+    expect(cefStore.getState().messages['chat-7'].at(-1)?.content).toBe('streamed')
+    expect(idReads).toBeLessThan(20)
+
+    // Maps the patch leaves alone keep their identity, so nothing that reads them runs again.
+    const untouched = (state: typeof after) => [state.folders, state.providers, state.messages, state.historyStartIndexBySessionId, state.cliTranscriptBySessionId, state.goalsByChatId,
+      state.activeGoalIdByChatId, state.goalModeByChatId, state.markdownStoreAttachedBySessionId, state.repositoryReviewBySessionId, state.uamAgentsBySessionId, state.chatHistoryReadBySessionId]
+    untouched(after).forEach((map, index) => expect(map).toBe(untouched(before)[index]))
+  })
+
+  it('writes the theme to the page and to storage only when a patch carries one', async () => {
+    const testWindow = ensureTestWindow()
+    vi.resetModules()
+    testWindow.dispatchEvent = vi.fn(() => true)
+    const initial = makeCppState(1)
+    testWindow.cefQuery = ({ onSuccess }) => onSuccess(JSON.stringify(initial))
+    await import('./useAppStore')
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    const written: string[] = []
+    vi.stubGlobal('localStorage', { getItem: () => null, setItem: (key: string) => { written.push(key) }, removeItem: () => {} })
+    try {
+      testWindow.uamPush?.({ type: 'statePatch', data: { stateRevision: 2, statusLine: 'Streaming.' } })
+      expect(written).toEqual([])
+      testWindow.uamPush?.({ type: 'statePatch', data: { stateRevision: 3, settings: { ...initial.settings, theme: 'light' } } })
+      expect(written).toHaveLength(1)
+      expect(document.documentElement.dataset.theme ?? document.documentElement.className).toContain('light')
+    } finally { vi.unstubAllGlobals() }
+  })
+
   it('merges statePatch updates without dropping existing messages', async () => {
     const testWindow = ensureTestWindow()
     vi.resetModules()
@@ -7424,6 +7481,23 @@ describe('useAppStore Gemini CLI slice', () => {
     patch(6, { pendingDeletion: pending })
     cefStore.getState().loadFromCef(makeCppState(7))
     expect(cefStore.getState().pendingDeletion).toBeNull()
+  })
+
+  it('applies, keeps and clears deletion progress across full state and patches', async () => {
+    const testWindow = ensureTestWindow()
+    vi.resetModules()
+    testWindow.dispatchEvent = vi.fn(() => true)
+    testWindow.cefQuery = ({ onSuccess }) => onSuccess(JSON.stringify(makeCppState(1)))
+    const { useAppStore: cefStore } = await import('./useAppStore')
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    const patch = (stateRevision: number, fields: object) => testWindow.uamPush!({ type: 'statePatch', data: { stateRevision, ...fields } as never })
+    patch(2, { deletionProgress: { completed: 2, total: 5 } })
+    expect(cefStore.getState().deletionProgress).toEqual({ completed: 2, total: 5 })
+    patch(3, { statusLine: 'Unrelated' })
+    expect(cefStore.getState().deletionProgress).toEqual({ completed: 2, total: 5 })
+    patch(4, { deletionProgress: null })
+    expect(cefStore.getState()).toMatchObject({ lastAppliedStateRevision: 4 })
+    expect(cefStore.getState().deletionProgress).toBeUndefined()
   })
 
   it('retries an unfinished deletion once at a time and reports a retry that could not start', async () => {

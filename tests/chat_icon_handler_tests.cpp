@@ -1549,7 +1549,7 @@ UAM_TEST(ComputerUseHandlerGlobalOffRetriesOwnedTerminal)
 	ChatIconHandlerTestAccess::ComputerUseSettings(handler, true, blocked);
 	UAM_ASSERT_EQ(blocked->failures, 1); UAM_ASSERT_EQ(blocked->successes, 0);
 	UAM_ASSERT(!ChatRepository::DeleteChatStorageFiles(app.data_root, "cu-owned").Failed());
-	std::erase_if(app.chats, [](const ChatSession& chat) { return chat.id == "cu-owned"; });
+	app.chats.erase_if([](const ChatSession& chat) { return chat.id == "cu-owned"; });
 	runtime.ConfirmExit("cu-owned");
 	CefRefPtr<RecordingIconCallback> callback = new RecordingIconCallback;
 	ChatIconHandlerTestAccess::ComputerUseSettings(handler, false, callback);

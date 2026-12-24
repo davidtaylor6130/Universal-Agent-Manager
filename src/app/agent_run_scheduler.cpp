@@ -421,7 +421,7 @@ namespace uam
 			if (const ChatSession* chat = ChatDomainService().FindChatById(app, std::string(chat_id)))
 				ChatHistorySyncService().RetainHiddenAgentChatOwnership(app, *chat);
 			std::erase_if(app.acp_sessions, [&](const auto& session) { return session != nullptr && session->chat_id == chat_id; });
-			std::erase_if(app.chats, [&](const ChatSession& chat) { return chat.id == chat_id; });
+			app.chats.erase_if([&](const ChatSession& chat) { return chat.id == chat_id; });
 			app.chats_with_unseen_updates.erase(std::string(chat_id));
 			app.resolved_native_sessions_by_chat_id.erase(std::string(chat_id));
 		}
@@ -750,7 +750,7 @@ namespace uam
 		bool InitialRootIdle(const AppState& app, const ChatSession& chat, bool require_loaded = true, const BranchPreparationOwnership* allowed = nullptr, bool allow_deferred_save = false)
 		{
 			const bool save_worker = allow_deferred_save ? acp_detail::HasActiveChatSaveWorker(app, chat.id) : app.pending_chat_save_tasks.contains(chat.id);
-			if (ChatHasBusyCliTerminal(app, chat.id) || app.deletion_progress || (require_loaded && !chat.messages_loaded) || !chat.metadata_incarnation || chat.imported_read_only || chat.side_cleanup_requested || !chat.agent_run_id.empty() || !chat.temporary_parent_chat_id.empty() || !chat.goal_owner_chat_id.empty() || chat.managed_followup_input_unavailable || chat.acp_queue_storage_error || !chat.acp_queued_prompts.empty() || !chat.remote_pending_requests.empty() || chat.remote_turn_reconnect_pending || chat.remote_stop_cleanup_pending || chat.remote_restart_pending || save_worker || (!allow_deferred_save && app.pending_chat_save_at_by_chat_id.contains(chat.id)) || app.worktree_operation_chat_ids.contains(chat.id) || app.worktree_launch_preparations.contains(chat.id) || app.execution_routing_restored_unresolved_chat_ids.contains(chat.id))
+			if (ChatHasBusyCliTerminal(app, chat.id) || (require_loaded && !chat.messages_loaded) || !chat.metadata_incarnation || chat.imported_read_only || chat.side_cleanup_requested || !chat.agent_run_id.empty() || !chat.temporary_parent_chat_id.empty() || !chat.goal_owner_chat_id.empty() || chat.managed_followup_input_unavailable || chat.acp_queue_storage_error || !chat.acp_queued_prompts.empty() || !chat.remote_pending_requests.empty() || chat.remote_turn_reconnect_pending || chat.remote_stop_cleanup_pending || chat.remote_restart_pending || save_worker || (!allow_deferred_save && app.pending_chat_save_at_by_chat_id.contains(chat.id)) || app.worktree_operation_chat_ids.contains(chat.id) || app.worktree_launch_preparations.contains(chat.id) || app.execution_routing_restored_unresolved_chat_ids.contains(chat.id))
 				return false;
 			const auto branch = app.branch_preparations.find(chat.id);
 			if (branch != app.branch_preparations.end() && !branch->second.expired() && branch->second.lock().get() != allowed)
@@ -2064,7 +2064,7 @@ namespace uam
 			const auto modified = std::filesystem::last_write_time(path, error);
 			if (error)
 				return {};
-			std::ifstream input;
+			io::ReadFileStream input;
 			if (!io::OpenReadFile(path, input))
 				return {};
 			platform::IncrementalSha256 digest;
@@ -2245,9 +2245,10 @@ namespace uam
 			if (!transcript || !transcript->messages_loaded) return fail("transcript");
 			transcript->approval_mode = approval_modes::kPlanApprovalMode;
 			if (!ChatRepository::SaveChat(app.data_root, *transcript)) return fail("transcript save");
-			for (auto* chats : {&app.chats, &app.hidden_agent_chat_ownership.chats})
-				for (ChatSession& chat : *chats)
-					if (chat.id == run.transcript_chat_id) chat.approval_mode = approval_modes::kPlanApprovalMode;
+			for (const ChatSession& chat : app.chats)
+				if (chat.id == run.transcript_chat_id) app.chats.Edit(chat).approval_mode = approval_modes::kPlanApprovalMode;
+			for (ChatSession& chat : app.hidden_agent_chat_ownership.chats)
+				if (chat.id == run.transcript_chat_id) chat.approval_mode = approval_modes::kPlanApprovalMode;
 			if (!witnessed) return true;
 			auto proof = std::make_shared<ManagedFollowupCompletedOwnerWitness>(*previous);
 			proof->workspace_access = run.effective_workspace_access;
@@ -2340,7 +2341,7 @@ namespace uam
 			if (!replay && run->managed_continuation->followup_retired) return ManagedFollowupCode::WorkspaceRetired;
 			if (!run->managed_continuation->execution || run->managed_continuation->execution->model_identity_source.empty()) return ManagedFollowupCode::ModelIdentityUnverified;
 			if (!FollowupShape(*run)) return ManagedFollowupCode::NativeResumeUnavailable;
-			if (app.managed_initial_shutdown || app.deletion_progress || app.managed_initial_mentions.contains(root_id) || app.managed_followups.contains(run_id)) return ManagedFollowupCode::Busy;
+			if (app.managed_initial_shutdown || app.worktree_operation_chat_ids.contains(root_id) || app.managed_initial_mentions.contains(root_id) || app.managed_followups.contains(run_id)) return ManagedFollowupCode::Busy;
 			if (replay) return ManagedFollowupCode::None; // Canonical immutable receipt replay is not a new execution admission.
 			// D19 safety net: admission narrows a write child to Plan first (TightenManagedChildren), so this refuses only
 			// when that narrowing could not be written; a child is never resumed wider than its root's Plan.

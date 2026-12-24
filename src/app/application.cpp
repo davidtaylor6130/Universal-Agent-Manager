@@ -169,93 +169,28 @@ namespace
 		app.runtime_cli_versions_by_provider_id.clear();
 	}
 
-	std::string CalculateCliVersionStateSignature(const std::unordered_map<std::string, uam::CliProviderVersionState>& states)
-	{
-		std::vector<const std::pair<const std::string, uam::CliProviderVersionState>*> ordered_states;
-		ordered_states.reserve(states.size());
-
-		for (const auto& entry : states)
-		{
-			ordered_states.push_back(&entry);
-		}
-
-		std::ranges::sort(ordered_states, [](const auto* lhs, const auto* rhs) {
-			return lhs->first < rhs->first;
-		});
-
-		std::string signature;
-		for (const auto* entry : ordered_states)
-		{
-			const std::string& provider_id = entry->first;
-			const uam::CliProviderVersionState& state = entry->second;
-			signature += provider_id;
-			signature.push_back('\0');
-			for (const std::string* field : {&state.provider_id, &state.execution_host.id, &state.execution_host.label,
-			     &state.execution_host.transport, &state.execution_host.ssh_alias, &state.execution_host.platform,
-			     &state.execution_host.architecture, &state.execution_host.runner_version, &state.execution_host.runner_directory,
-			     &state.install_method, &state.install_command, &state.last_install_status})
-			{
-				signature += *field;
-				signature.push_back('\0');
-			}
-			signature += std::to_string(state.execution_host.runner_protocol_version);
-			signature.push_back('\0');
-			signature += state.checked ? "1" : "0";
-			signature.push_back('\0');
-			signature += state.supported ? "1" : "0";
-			signature.push_back('\0');
-			signature += state.installed_version;
-			signature.push_back('\0');
-			signature += state.selected_version;
-			signature.push_back('\0');
-			signature += state.raw_output;
-			signature.push_back('\0');
-			signature += state.message;
-			signature.push_back('\0');
-			signature += state.install_output;
-			signature.push_back('\0');
-		}
-
-		return signature;
-	}
-
+	/// The provider version state the interface shows, as the poll last saw it. It is compared in place at the start and
+	/// the end of every poll and copied only when it moved.
 	struct RuntimeCliCompatibilitySnapshot
 	{
 		std::string runtime_cli_version_provider_id;
 		std::string check_execution_host_id;
 		bool check_running = false;
-		std::string provider_state_signature;
+		std::unordered_map<std::string, uam::CliProviderVersionState> provider_states;
 		std::string status_line;
+
+		/// <summary>Whether the state differs from the last one seen, which is replaced when it does.</summary>
+		bool Refresh(const uam::AppState& app)
+		{
+			if (runtime_cli_version_provider_id == app.runtime_cli_version_provider_id &&
+			    check_execution_host_id == app.runtime_cli_version_check_task.execution_host.id &&
+			    check_running == app.runtime_cli_version_check_task.running && status_line == app.status_line &&
+			    provider_states == app.runtime_cli_versions_by_provider_id) return false;
+			*this = {app.runtime_cli_version_provider_id, app.runtime_cli_version_check_task.execution_host.id, app.runtime_cli_version_check_task.running,
+			    app.runtime_cli_versions_by_provider_id, app.status_line};
+			return true;
+		}
 	};
-
-	RuntimeCliCompatibilitySnapshot CreateCliCompatibilitySnapshot(const uam::AppState& app)
-	{
-		RuntimeCliCompatibilitySnapshot snapshot;
-		snapshot.runtime_cli_version_provider_id = app.runtime_cli_version_provider_id;
-		snapshot.check_execution_host_id = app.runtime_cli_version_check_task.execution_host.id;
-		snapshot.check_running = app.runtime_cli_version_check_task.running;
-		snapshot.provider_state_signature = CalculateCliVersionStateSignature(app.runtime_cli_versions_by_provider_id);
-		snapshot.status_line = app.status_line;
-		return snapshot;
-	}
-
-	bool IsCliCompatibilitySnapshotChanged(const RuntimeCliCompatibilitySnapshot& before, const RuntimeCliCompatibilitySnapshot& after)
-	{
-		if (before.runtime_cli_version_provider_id != after.runtime_cli_version_provider_id)
-		{
-			return true;
-		}
-		if (before.check_execution_host_id != after.check_execution_host_id ||
-		    before.check_running != after.check_running)
-		{
-			return true;
-		}
-		if (before.provider_state_signature != after.provider_state_signature)
-		{
-			return true;
-		}
-		return before.status_line != after.status_line;
-	}
 
 	bool TerminalUiVisible(CefRefPtr<CefBrowser> browser)
 	{
@@ -427,9 +362,11 @@ bool Application::PollWorkspaceAvailability()
 			{
 				const std::vector<ChatFolder>::iterator current = std::ranges::find(m_app.folders, result.id, &ChatFolder::id);
 				if (current == m_app.folders.end() || current->directory != result.directory || current->execution_host_id != result.execution_host_id) continue;
-				changed = changed || current->directory_missing != result.directory_missing || current->project_icon != result.project_icon;
+				// The scan reuses an unchanged icon's string, so comparing the pointers settles nearly every folder.
+				const bool icon_changed = current->project_icon != result.project_icon && (current->project_icon == nullptr || result.project_icon == nullptr || *current->project_icon != *result.project_icon);
+				changed = changed || current->directory_missing != result.directory_missing || icon_changed;
 				current->directory_missing = result.directory_missing;
-				current->project_icon = std::move(result.project_icon);
+				if (icon_changed) current->project_icon = std::move(result.project_icon);
 				current->availability_directory = result.directory;
 				current->availability_host_id = result.execution_host_id;
 			}
@@ -443,7 +380,7 @@ bool Application::PollWorkspaceAvailability()
 			for (ChatFolder& folder : folders)
 			{
 				folder.directory_missing = false;
-				folder.project_icon.clear();
+				const std::shared_ptr<const std::string> known_icon = std::exchange(folder.project_icon, nullptr);
 				if (!folder.directory.empty() && uam::paths::IsControllerLocalWorkspace(folder))
 				{
 					const fs::path directory = uam::paths::PathFromUtf8(folder.directory);
@@ -453,7 +390,8 @@ bool Application::PollWorkspaceAvailability()
 					// so macOS asks for that access once anyway. Kept off the UI thread because slow mounts can block.
 					// Probed even with a custom icon, so removing it shows the project icon at once; the serializer hides it meanwhile.
 					if (!folder.directory_missing)
-						folder.project_icon = uam::icons::ProjectIconDataUrl(directory);
+						if (std::string icon = uam::icons::ProjectIconDataUrl(directory); !icon.empty())
+							folder.project_icon = known_icon != nullptr && *known_icon == icon ? known_icon : std::make_shared<const std::string>(std::move(icon));
 #endif
 				}
 			}
@@ -546,7 +484,9 @@ void Application::ReportPollTickFailure(const std::string& reason)
 
 void Application::PollTickStages(std::chrono::steady_clock::time_point poll_started, std::chrono::steady_clock::time_point stages_started)
 {
-	const RuntimeCliCompatibilitySnapshot provider_snapshot_before = CreateCliCompatibilitySnapshot(m_app);
+	// Only what changes during this poll counts; a bridge action that changed it has pushed it already.
+	static RuntimeCliCompatibilitySnapshot provider_snapshot;
+	(void)provider_snapshot.Refresh(m_app);
 	const bool side_chats_changed = uam::PollTemporarySideChatCleanup(m_app);
 	const std::chrono::steady_clock::time_point side_chats_finished = std::chrono::steady_clock::now();
 	const bool acp_sessions_changed = uam::PollAllAcpSessions(m_app, m_browser);
@@ -565,7 +505,10 @@ void Application::PollTickStages(std::chrono::steady_clock::time_point poll_star
 	const bool host_admission_changed = uam::PollHostAdmission(m_app);
 	const bool routing_changed = uam::PollExecutionRouting(m_app);
 	const std::chrono::steady_clock::time_point terminals_finished = std::chrono::steady_clock::now();
-	const bool memory_changed = MemoryService::ProcessDueMemoryWork(m_app);
+	// An idle app polls once a second; polling faster while an agent works is no reason to look through every chat more often.
+	const bool idle_memory_sweep = terminals_finished >= m_nextIdleMemorySweep;
+	if (idle_memory_sweep) m_nextIdleMemorySweep = terminals_finished + std::chrono::milliseconds(900);
+	const bool memory_changed = MemoryService::ProcessDueMemoryWork(m_app, idle_memory_sweep);
 	const std::chrono::steady_clock::time_point memory_finished = std::chrono::steady_clock::now();
 	const bool computer_use_changed = m_computerUseService.PollInBackground(m_app);
 	const std::chrono::steady_clock::time_point computer_use_finished = std::chrono::steady_clock::now();
@@ -617,7 +560,7 @@ void Application::PollTickStages(std::chrono::steady_clock::time_point poll_star
 		model_catalog_changed = m_app.provider_model_catalog->Poll();
 	}
 	const std::chrono::steady_clock::time_point catalogs_finished = std::chrono::steady_clock::now();
-	const bool provider_compatibility_changed = IsCliCompatibilitySnapshotChanged(provider_snapshot_before, CreateCliCompatibilitySnapshot(m_app));
+	const bool provider_compatibility_changed = provider_snapshot.Refresh(m_app);
 	// A memory backlog finishes a chat on almost every poll; publishing each rebuilt the whole state four times a second.
 	const bool memory_push_due = m_memoryPush.Due(memory_changed, catalogs_finished);
 	const bool runtime_state_changed = routing_changed || remote_recovery_changed || host_load_changed || side_chats_changed || acp_sessions_changed || compaction_sync_changed || opencode_native_changed || uam_control_changed || pr_watch_changed || timers_changed || agent_runs_changed || cli_terminals_changed || memory_push_due || computer_use_changed || shell_actions_changed || folder_availability_changed || model_discovery_retry_changed || startup_model_discovery_changed || history_discovery_changed || remote_host_health_changed || host_admission_changed;

@@ -254,8 +254,9 @@ namespace uam::acp_detail
 			// Normal progress uses the live association without rescanning history.
 			if (!task_id.empty())
 			{
-				const auto known = std::ranges::find(session.tool_calls, tool_id, &AcpToolCallState::id);
-				if (known != session.tool_calls.end() && !known->task_id.empty())
+				const std::vector<AcpToolCallState>& tools = session.tool_calls.items();
+				const auto known = std::ranges::find(tools, tool_id, &AcpToolCallState::id);
+				if (known != tools.end() && !known->task_id.empty())
 				{
 					if (known->task_id != task_id) return true;
 				}
@@ -334,7 +335,7 @@ namespace uam::acp_detail
 			if (parent.empty()) return false;
 			const std::string type = JsonDiagnosticStringValue(message, "type");
 			if (type != "assistant" && type != "user") return false;
-			bool known_parent = std::ranges::any_of(session.tool_calls, [&parent](const AcpToolCallState& tool) { return tool.id == parent; });
+			bool known_parent = std::ranges::any_of(session.tool_calls.items(), [&parent](const AcpToolCallState& tool) { return tool.id == parent; });
 			if (!known_parent)
 			{
 				for (const Message& saved : chat.messages)
@@ -729,7 +730,7 @@ void HandleClaudeResult(AppState& app, AcpSessionState& session, ChatSession& ch
 		std::optional<AcpTurnEventState> settled;
 		if (completed)
 			settled = *boundary;
-		std::erase_if(session.turn_events, [](const AcpTurnEventState& event) { return event.type == "claude_manual_compaction_boundary"; });
+		session.turn_events.erase_if([](const AcpTurnEventState& event) { return event.type == "claude_manual_compaction_boundary"; });
 		if (settled)
 			AppendContextCompactionEvent(app, session, chat, settled->text, settled->request_id_json, settled->compaction_tokens_before, settled->compaction_tokens_after);
 		else
@@ -939,7 +940,7 @@ void HandleClaudeMessage(AppState& app, AcpSessionState& session, ChatSession& c
 			boundary.request_id_json = identity;
 			boundary.compaction_tokens_before = reported_count("pre_tokens");
 			boundary.compaction_tokens_after = reported_count("post_tokens");
-			std::erase_if(session.turn_events, [](const AcpTurnEventState& event) { return event.type == "claude_manual_compaction_boundary"; });
+			session.turn_events.erase_if([](const AcpTurnEventState& event) { return event.type == "claude_manual_compaction_boundary"; });
 			session.turn_events.push_back(std::move(boundary));
 			session.claude_manual_compaction_boundary_seen = true;
 			session.context_compaction_in_progress = true;

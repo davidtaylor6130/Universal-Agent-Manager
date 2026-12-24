@@ -815,7 +815,7 @@ UAM_TEST(ManagedSubagentRevisionSignalsOnlyCommittedOwnedRunChanges)
 	UAM_ASSERT(uam::io::WriteTextFile(agents / "worker.md",
 	    "---\nversion: 1\nname: worker\ndescription: Worker\nmode: subagent\nworkspaceAccess: read\nskills: []\ndelegates: []\n---\nInspect.\n"));
 	fixture.app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
-	for (auto& chat : fixture.app.chats)
+	for (auto& chat : fixture.app.chats.EditAll())
 	{
 		chat.created_at = "1970-01-01 00:00:00";
 		chat.provider_id = "codex-cli";

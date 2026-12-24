@@ -520,6 +520,18 @@ UAM_TEST(StatePatchShowsAndWithdrawsAnUnfinishedDeletion)
 	UAM_ASSERT(!nlohmann::json::parse(uam::StatePatchForTests(pending, pending))["data"].contains("pendingDeletion"));
 }
 
+UAM_TEST(StatePatchShowsAndWithdrawsDeletionProgress)
+{
+	uam::AppState idle;
+	uam::AppState deleting;
+	deleting.deletion_progress = uam::DeletionProgress{3, 12, "alpha"};
+	const nlohmann::json expected = uam::StateSerializer::Serialize(deleting).at("deletionProgress");
+	UAM_ASSERT_EQ(expected.value("completed", 0), 3);
+	UAM_ASSERT_EQ(nlohmann::json::parse(uam::StatePatchForTests(idle, deleting))["data"].at("deletionProgress"), expected);
+	UAM_ASSERT(nlohmann::json::parse(uam::StatePatchForTests(deleting, idle))["data"].at("deletionProgress").is_null());
+	UAM_ASSERT(!nlohmann::json::parse(uam::StatePatchForTests(deleting, deleting))["data"].contains("deletionProgress"));
+}
+
 UAM_TEST(StatePushReplacesMalformedUtf8InsteadOfCrashing)
 {
 	uam::AppState before;

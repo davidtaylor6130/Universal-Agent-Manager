@@ -276,6 +276,7 @@ namespace uam
 		std::string content;
 		std::string priority;
 		std::string status;
+		bool operator==(const AcpPlanEntryState&) const = default;
 	};
 
 	struct AcpModeState
@@ -284,6 +285,7 @@ namespace uam
 		std::string name;
 		std::string description;
 		std::string provider_id;
+		bool operator==(const AcpModeState&) const = default;
 	};
 
 	struct AcpConfigOptionChoiceState
@@ -291,6 +293,7 @@ namespace uam
 		std::string value;
 		std::string name;
 		std::string description;
+		bool operator==(const AcpConfigOptionChoiceState&) const = default;
 	};
 
 	struct AcpConfigOptionState
@@ -301,6 +304,7 @@ namespace uam
 		std::string category;
 		std::string current_value;
 		std::vector<AcpConfigOptionChoiceState> choices;
+		bool operator==(const AcpConfigOptionState&) const = default;
 	};
 
 	struct AcpCommandState
@@ -308,6 +312,7 @@ namespace uam
 		std::string name;
 		std::string description;
 		std::string input_hint;
+		bool operator==(const AcpCommandState&) const = default;
 	};
 
 	struct AcpModelState
@@ -320,6 +325,7 @@ namespace uam
 		std::vector<std::string> additional_speed_tiers;
 		std::optional<std::int64_t> context_window_tokens;
 		std::optional<std::int64_t> max_output_tokens;
+		bool operator==(const AcpModelState&) const = default;
 	};
 
 	struct AcpTurnEventState
@@ -437,6 +443,7 @@ namespace uam
 		std::string message;
 		std::string detail;
 		std::string lifecycle_state;
+		bool operator==(const AcpDiagnosticEntryState&) const = default;
 	};
 
 	struct AcpPermissionOptionState
@@ -1215,7 +1222,18 @@ namespace uam
 		std::string model_change_previous_id;
 		std::optional<std::string> model_change_previous_chat_id;
 		std::string model_change_requested_id;
-		std::vector<AcpTurnEventState> turn_events;
+		/// Stamped for the same reason: a streamed token opens the last event only.
+		uam::RevisionedVector<AcpTurnEventState> turn_events;
+		/// The state in which the chat last received this turn's tool calls and events. While all of it stands still, streamed
+		/// text is appended to the message instead of comparing every tool output and rebuilding every block again.
+		struct MessageSyncPoint
+		{
+			uam::RevisionedVector<AcpToolCallState>::Position tool_calls;
+			std::uint64_t turn_events = 0;
+			std::uint64_t messages = 0;
+			int assistant_message_index = -1;
+		};
+		MessageSyncPoint message_sync_point;
 		std::uint64_t turn_protocol_bytes = 0;
 		bool turn_output_warning_emitted = false;
 		std::array<std::uint64_t, 60> turn_output_bytes_per_second{};
@@ -1504,6 +1522,8 @@ namespace uam
 		bool verify_failed_install = false;
 		// Numeric requested update floor; Homebrew still selects its current latest package.
 		std::string requested_minimum_version;
+
+		bool operator==(const CliProviderVersionState&) const = default;
 	};
 
 	struct PendingCliUpdate
@@ -1512,6 +1532,8 @@ namespace uam
 		std::string version;
 		ExecutionHost execution_host;
 		double deadline = 0;
+
+		bool operator==(const PendingCliUpdate&) const = default;
 	};
 
 	struct PendingGoalIterationState
@@ -1701,7 +1723,8 @@ namespace uam
 		std::string shell_action_notification;
 		std::vector<ProviderProfile> provider_profiles;
 
-		std::vector<ChatSession> chats;
+		/// Stamped, so a poll or a state push can skip every chat nothing has written since it last looked.
+		StampedElements<ChatSession> chats;
 		/// The side chat whose cleanup was requested last; its poll removes it ahead of older requests (Dismiss side chat).
 		std::string latest_side_cleanup_chat_id;
 		HiddenAgentChatOwnership hidden_agent_chat_ownership;
@@ -1811,6 +1834,8 @@ namespace uam
 		std::function<OpenCodeCompactionGateState(AcpSessionState&, ChatSession&, std::string&)> opencode_compaction_before_dispatch;
 		/// Brings the next poll forward when a bridge action started work; unset outside the desktop app.
 		std::function<void()> poll_after_action;
+		/// Starts removing one stopped side chat off the UI thread; false tries again later. Unset without a bridge.
+		std::function<bool(const std::string& chat_id)> delete_side_chat_in_background;
 		std::vector<std::unique_ptr<PendingAcpRemoteStop>> pending_acp_remote_stops;
 		std::vector<AsyncAcpProcessStopTask> acp_process_stop_tasks;
 		std::vector<CliContextPreparationTask> cli_context_preparation_tasks;
@@ -1870,9 +1895,6 @@ namespace uam
 		struct ChatSaveFailure { int attempts = 0; double retry_at = 0.0; bool barrier_logged = false; };
 		std::unordered_map<std::string, ChatSaveFailure> chat_save_failures_by_chat_id;
 		double chat_save_records_pruned_at = 0.0;
-		// Rows of the most recently saved transcripts, reused as the next save's unchanged prefix so each
-		// burst does not read and parse the whole file again. Only ever compared against live rows.
-		std::vector<std::pair<std::string, std::vector<std::shared_ptr<const Message>>>> saved_chat_rows;
 		std::unordered_map<std::string, std::shared_ptr<PendingChatSaveTask>> pending_chat_save_tasks;
 		std::unordered_map<std::string, std::shared_ptr<PendingAcpCompletedPromptRecoveries>> pending_acp_completed_prompt_recoveries;
 		// A failed durable barrier can retain a scoped retry after removing its active task.

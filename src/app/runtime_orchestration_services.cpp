@@ -388,6 +388,13 @@ namespace
 		return true;
 	}
 
+	/// <summary>Held from reading the tombstones to saving them, because deletions and imports change them on their own threads.</summary>
+	std::mutex& NativeImportTombstonesMutex()
+	{
+		static std::mutex mutex;
+		return mutex;
+	}
+
 	NativeImportTombstones LoadNativeImportTombstones(const fs::path& data_root)
 	{
 		NativeImportTombstones result;
@@ -2755,7 +2762,7 @@ namespace
 		    ChatRepository::ChatSummaryStorageRevision(app.data_root, live->id) != work.summary_revision) return false;
 		const auto resolved = app.resolved_native_sessions_by_chat_id.find(live->id);
 		if (resolved != app.resolved_native_sessions_by_chat_id.end() && !TrimmedIdMatches(resolved->second, live->native_session_id)) return false;
-		const auto index = LoadNativeImportIndex(app, publication_locked ? &app.chats : nullptr);
+		const auto index = LoadNativeImportIndex(app, publication_locked ? &app.chats.items() : nullptr);
 		const auto owner = index.existing_id_by_native_key.find(work.native_key);
 		if (!index.tombstones_available || index.tombstoned_native_keys.contains(work.native_key) ||
 		    owner == index.existing_id_by_native_key.end() || owner->second != live->id ||
@@ -3246,6 +3253,7 @@ bool ChatHistorySyncService::AddNativeImportTombstones(
 	{
 		return true;
 	}
+	const std::lock_guard<std::mutex> lock(NativeImportTombstonesMutex());
 	NativeImportTombstones tombstones = LoadNativeImportTombstones(data_root);
 	if (!tombstones.available)
 	{
@@ -3277,7 +3285,7 @@ std::optional<std::unordered_set<std::string>> ChatHistorySyncService::NativeImp
 std::unordered_set<std::string> ChatHistorySyncService::SavedNativeImportKeys(const uam::AppState& app)
 {
 	std::unordered_set<std::string> keys;
-	for (const std::vector<ChatSession>* group : {&app.chats, &app.excluded_provider_chats, &app.hidden_agent_chat_ownership.chats})
+	for (const std::vector<ChatSession>* group : {&app.chats.items(), &app.excluded_provider_chats, &app.hidden_agent_chat_ownership.chats})
 		for (const ChatSession& chat : *group)
 			if (!uam::strings::IsBlank(chat.native_session_id) || chat.imported_read_only) keys.insert(chat_identity::NativeChildIdentityKeyForHistoryImport(chat));
 	return keys;
@@ -3320,6 +3328,7 @@ bool ChatHistorySyncService::RemoveNativeImportTombstones(
 	{
 		return true;
 	}
+	const std::lock_guard<std::mutex> lock(NativeImportTombstonesMutex());
 	NativeImportTombstones tombstones = LoadNativeImportTombstones(data_root);
 	if (!tombstones.available) return false;
 	std::unordered_set<std::string>& keys = tombstones.keys;
@@ -3334,6 +3343,7 @@ std::unordered_set<std::string> ChatHistorySyncService::RecordNativeFormatRefusa
 {
 	std::unordered_set<std::string> already_reported;
 	if (refusals.empty()) return already_reported;
+	const std::lock_guard<std::mutex> lock(NativeImportTombstonesMutex());
 	NativeImportTombstones tombstones = LoadNativeImportTombstones(data_root);
 	// An unreadable record reports everything again rather than hiding a refusal.
 	if (!tombstones.available) return already_reported;
@@ -4357,7 +4367,7 @@ ChatHistorySyncService::ImportResult ChatHistorySyncService::ImportDiscoveredPro
 		result.Fail("The workspace changed while history was being scanned.");
 		return result;
 	}
-	NativeImportIndex import_index = LoadNativeImportIndex(app, sidebar_is_complete ? &app.chats : nullptr);
+	NativeImportIndex import_index = LoadNativeImportIndex(app, sidebar_is_complete ? &app.chats.items() : nullptr);
 	if (!import_index.tombstones_available)
 	{
 		result.Fail("Native-history deletion records could not be read; import stopped to avoid restoring deleted chats.");
@@ -4777,7 +4787,7 @@ bool ChatHistorySyncService::ClassifyStartupImportCandidates(const uam::AppState
 	// One pass shares resolved workspaces and registered folders: without this every candidate re-resolved every folder.
 	chat_identity::NativeWorkspaceCache owned_workspaces;
 	chat_identity::NativeWorkspaceCache& workspaces = context != nullptr && context->workspaces != nullptr ? *context->workspaces : owned_workspaces;
-	const NativeImportIndex index = LoadNativeImportIndex(app, &app.chats, false, context != nullptr ? context->live_chat_ids : nullptr, &workspaces);
+	const NativeImportIndex index = LoadNativeImportIndex(app, &app.chats.items(), false, context != nullptr ? context->live_chat_ids : nullptr, &workspaces);
 	if (!index.tombstones_available)
 	{
 		if (error_out != nullptr) *error_out = "History import is unavailable because deletion and decline records could not be read.";
@@ -4980,7 +4990,7 @@ ChatHistorySyncService::ImportResult ChatHistorySyncService::ImportDiscoveredPro
 		{ result.Fail("The import owner changed before history could be published."); return result; }
 		const NativeImportTombstones tombstones = LoadNativeImportTombstones(app.data_root);
 		if (!tombstones.available) { result.Fail("Deletion records could not be read; import stopped."); return result; }
-		const NativeImportIndex current_index = LoadNativeImportIndex(app, &app.chats);
+		const NativeImportIndex current_index = LoadNativeImportIndex(app, &app.chats.items());
 		if (!current_index.tombstones_available) { result.Fail("Deletion records changed while import was being published."); return result; }
 		for (const PreparedHistoryChat& candidate : prepared.chats)
 			if (!candidate.error.empty()) result.Fail(candidate.error);
@@ -5137,7 +5147,7 @@ ChatHistorySyncService::ImportResult ChatHistorySyncService::ImportDiscoveredPro
 		}
 		return result;
 	}
-	NativeImportIndex index = LoadNativeImportIndex(app, &app.chats);
+	NativeImportIndex index = LoadNativeImportIndex(app, &app.chats.items());
 	if (!index.tombstones_available) { discovery.CancelPending(); result.Fail("Deletion records could not be read; import stopped."); return result; }
 	// Histories that may hold inline originals stage in worker-owned batches of their own, so the others never wait for
 	// those bounded workers. The next history picks the kind of batch; while the media workers are busy the others go
@@ -6843,7 +6853,7 @@ void ChatHistorySyncService::MergeSidebarChatsPreservingCurrent(uam::AppState& a
 	RetainHiddenAgentChats(app, chats);
 	std::unordered_map<std::string, ChatSession> current_by_id;
 	current_by_id.reserve(app.chats.size());
-	for (ChatSession& chat : app.chats)
+	for (ChatSession& chat : app.chats.EditAll())
 	{
 		current_by_id.emplace(chat.id, std::move(chat));
 	}
@@ -7562,10 +7572,10 @@ ChatSession* ChatHistorySyncService::FindInMemoryNativeSessionChatForOpen(uam::A
 	}
 
 	const std::string source_provider_id = uam::provider_ids::NormalizeCliProviderAliasOrSelf(provider.id);
-	ChatSession* best_match = nullptr;
+	const ChatSession* best_match = nullptr;
 	int best_priority = 4;
 
-	for (ChatSession& chat : app.chats)
+	for (const ChatSession& chat : app.chats)
 	{
 		if (!NativeOpenWorkspacesMatch(app, source_chat, chat)) continue;
 		const std::string chat_provider_id = uam::provider_ids::NormalizeCliProviderAliasOrSelf(chat.provider_id);
@@ -7602,20 +7612,21 @@ ChatSession* ChatHistorySyncService::FindInMemoryNativeSessionChatForOpen(uam::A
 		}
 	}
 
-	if (best_match != nullptr)
+	ChatSession* const match = best_match == nullptr ? nullptr : &app.chats.Edit(*best_match);
+	if (match != nullptr)
 	{
-		if (persist_resolved_mapping && best_match->provider_id.empty())
+		if (persist_resolved_mapping && match->provider_id.empty())
 		{
-			best_match->provider_id = source_provider_id;
+			match->provider_id = source_provider_id;
 		}
 
 		if (persist_resolved_mapping)
 		{
-			app.resolved_native_sessions_by_chat_id[best_match->id] = target_native_session_id;
+			app.resolved_native_sessions_by_chat_id[match->id] = target_native_session_id;
 		}
 	}
 
-	return best_match;
+	return match;
 }
 
 ChatSession* ChatHistorySyncService::FindOrImportNativeSessionChatForOpen(uam::AppState& app,
@@ -7650,7 +7661,7 @@ ChatSession* ChatHistorySyncService::FindOrImportNativeSessionChatForOpen(uam::A
 		const NativeImportTombstones tombstones = LoadNativeImportTombstones(app.data_root);
 		if (!tombstones.available || tombstones.keys.contains(chat_identity::NativeIdentityKeyForHistoryImport(*native_snapshot)))
 			return nullptr;
-		for (ChatSession& existing : app.chats)
+		for (ChatSession& existing : app.chats.EditAll())
 		{
 			if (existing.id != target_native_session_id)
 				continue;
@@ -7786,10 +7797,10 @@ ChatSession* ChatHistorySyncService::FindOrImportNativeSessionChatForOpen(uam::A
 
 	auto find_loaded_raw_match = [&]() -> ChatSession*
 	{
-		ChatSession* best_match = nullptr;
+		const ChatSession* best_match = nullptr;
 		int best_priority = 2;
 
-		for (ChatSession& chat : app.chats)
+		for (const ChatSession& chat : app.chats)
 		{
 			if (!NativeOpenWorkspacesMatch(app, source_chat, chat)) continue;
 			const std::string chat_provider_id = uam::provider_ids::NormalizeCliProviderAliasOrSelf(chat.provider_id);
@@ -7819,7 +7830,7 @@ ChatSession* ChatHistorySyncService::FindOrImportNativeSessionChatForOpen(uam::A
 			}
 		}
 
-		return best_match;
+		return best_match == nullptr ? nullptr : &app.chats.Edit(*best_match);
 	};
 
 	if (matched != candidate_chats.end())
