@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -45,6 +46,31 @@ namespace uam
 		/// SVN: an unchanged item of `svn:externals`, or anything inside an external folder. It belongs to another working copy, so it
 		/// is no local change of this one. A changed file external is not marked: svn keeps it in this working copy.
 		bool external = false;
+		/// SVN: the other side of a move, as svn printed it (`../a` when it is outside the workspace). A replaced item can have both.
+		std::string moved_from;
+		std::string moved_to;
+		/// SVN: paths that must be committed with this one, such as the other side of its move or the copied folder it is in.
+		/// One that is not in the list of changed files means this row cannot be committed from this workspace.
+		std::vector<std::string> commit_with;
+		/// SVN: why this row cannot be committed as it stands, for the person; empty when it can. Conflicts and externals show in `status`.
+		std::string commit_blocked;
+		/// SVN: a folder rather than a file. An unversioned folder on another computer is not recognised.
+		bool folder = false;
+		/// SVN: a deleted, copied, moved or replaced folder. SVN commits it whole, with contents the list does not show.
+		bool whole_folder = false;
+		/// SVN tree conflict: an update brought in an item where this unversioned one was. svn has scheduled the repository's for
+		/// deletion, so the conflict is settled by keeping either version, never by leaving it as it is.
+		bool blocks_incoming = false;
+	};
+
+	/// Both Git and SVN files claim the workspace. `follow` is what the person chose: `git`, `svn`, `svn-git` for SVN
+	/// through Git, or empty while UAM waits for the choice and follows neither.
+	struct VcsConflictStatus
+	{
+		std::string directory;
+		std::string git_path;
+		std::string svn_path;
+		std::string follow;
 	};
 
 	struct VcsCommitStatus
@@ -79,6 +105,7 @@ namespace uam
 		std::string snapshot_source_directory;
 		/// The source system's read and update capabilities offered for that source (`history`, `update`, `originComparison`).
 		std::vector<std::string> snapshot_source_capabilities;
+		std::optional<VcsConflictStatus> conflict;
 	};
 
 	struct VcsCommitResult
@@ -258,6 +285,7 @@ namespace uam
 		/// After an abort: tracked files that still differ from the commit before the merge. Git's abort keeps edits that
 		/// were never staged, such as a resolution in progress, so the person is told rather than told all is restored.
 		/// SVN: the person's own files that the abort kept and that are unversioned now.
+		/// After a committed Git merge: submodules whose folder is on another commit than the merge recorded.
 		std::vector<std::string> remaining_files;
 		/// Sources: where a merge goes (SVN: the working copy's repository path, Git: the current branch) and what it can merge from.
 		std::string target;
@@ -266,6 +294,9 @@ namespace uam
 		std::vector<VcsHistoryPath> previewed;
 		/// SVN Merge: incoming paths svn left out because something it does not track was in the way. The merge is not complete.
 		std::vector<std::string> skipped;
+		/// SVN Preview and Merge: svn stops at the first conflicts when it merges in steps, so the source has later revisions that
+		/// this merge does not bring in. Merging again after this one is resolved and committed brings them in.
+		bool revisions_left = false;
 		/// SVN Commit: refused because this branch has newer commits; Update runs despite the merge, and then the commit can.
 		bool update_needed = false;
 		std::string output;
@@ -301,6 +332,9 @@ namespace uam
 	/// rewrites files in, go into `fenced`; returns a refusal when one of them is working or already inside another
 	/// operation, or a chat isolated in a snapshot of it is porting back. `action` completes "stop it before …".</summary>
 	std::string VcsFenceWorkingCopySharers(const AppState& app, const ChatSession& chat, const std::filesystem::path& workspace, std::string_view action, std::vector<std::string>& fenced);
+
+	/// <summary>How long a command on an SSH host is looked for again after its connection drops.</summary>
+	void SetRemoteVcsReconnectWindowForTests(std::chrono::milliseconds window);
 
 	class VcsCommitService
 	{

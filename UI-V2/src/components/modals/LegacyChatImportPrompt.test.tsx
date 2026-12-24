@@ -47,6 +47,13 @@ describe('LegacyChatImportPrompt', () => {
     view.close()
   })
 
+  it('names the Copy chats button when it asks to try again', async () => {
+    const view = await mount(async () => ({ ok: true, data: { status: 'failed', importedCount: 0, failedCount: 2, errors: [] } }))
+    await act(async () => button('Copy chats').click())
+    expect(view.dialog()?.querySelector('[role="alert"]')?.textContent).toBe('2 chats could not be copied. Choose Copy chats to try again.')
+    view.close()
+  })
+
   it('ignores Escape and asks native to close UAM on Stop', async () => {
     const view = await mount(async () => ({ ok: true, data: {} }))
     await act(async () => { document.activeElement?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })) })

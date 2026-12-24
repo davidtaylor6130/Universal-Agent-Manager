@@ -22,11 +22,16 @@ const SUCCESS_MS = 1_500
 // Module-level so a remounted panel does not re-alert the same persisting monitor error.
 let reportedMonitorError = ''
 
+/** One provider on one computer; it has at most one latest install result. */
+const ownerKey = (item: { providerId?: string; executionHostId?: string }) => JSON.stringify([item.executionHostId || '', item.providerId])
+/** One offered version step, so a finished update never hides a later one for the same provider. */
+const offerKey = (update: UpdateItem) => JSON.stringify([update.id, update.currentVersion, update.latestVersion])
+
 export function UpdatesPanel({ monitor, onClose, closing = false }: { monitor: UpdateMonitor; onClose: () => void; closing?: boolean }) {
   const [installError, setInstallError] = useState('')
   const [checkError, setCheckError] = useState('')
   const [outcomes, setOutcomes] = useState<Record<string, RowOutcome>>({})
-  const [doneIds, setDoneIds] = useState<ReadonlySet<string>>(() => new Set())
+  const [doneOffers, setDoneOffers] = useState<ReadonlySet<string>>(() => new Set())
   const [updatingAll, setUpdatingAll] = useState(false)
   // Failed results with no matching update row: they stay until dismissed.
   const [orphans, setOrphans] = useState<{ key: string; result: UpdateResult }[]>([])
@@ -35,15 +40,22 @@ export function UpdatesPanel({ monitor, onClose, closing = false }: { monitor: U
   // Busy-host choices wait in turn, so Update everything asks about each held-back helper.
   const [busyHelpers, setBusyHelpers] = useState<(RemoteHelperBusyChoice & { update: UpdateItem })[]>([])
   const busyHelper = busyHelpers[0] ?? null
-  const batchRef = useRef<AbortController | null>(null)
+  const batchRunning = useRef(false)
+  // Installs outlive the panel: once it is closed, failures still alert but no row or choice is left to update.
+  const mounted = useRef(false)
   const pendingInstalls = useRef(new Set<string>())
   const [pendingInstallIds, setPendingInstallIds] = useState<Set<string>>(() => new Set())
   const timers = useRef(new Map<string, number>())
-  const seenResults = useRef<Set<string> | null>(null)
+  // The latest handled result of each provider; null until the first snapshot.
+  const seenResults = useRef<Map<string, string> | null>(null)
+  const rowVersions = useRef(new Map<string, string>())
   const rows = useRowLeave()
-  useEffect(() => () => {
-    batchRef.current?.abort()
-    timers.current.forEach((timer) => window.clearTimeout(timer))
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+      timers.current.forEach((timer) => window.clearTimeout(timer))
+    }
   }, [])
 
   const checkFailure = monitor.error || checkError
@@ -65,7 +77,8 @@ export function UpdatesPanel({ monitor, onClose, closing = false }: { monitor: U
     reportAppFailure('Update failed', installError)
     setInstallError('')
   }, [installError])
-  const installableUpdates = monitor.updates.filter((update) => (__UAM_FEATURE_SSH__ && update.remoteHostId) || (update.providerId && update.installable))
+  const visibleUpdates = monitor.updates.filter((update) => !doneOffers.has(offerKey(update)))
+  const installableUpdates = visibleUpdates.filter((update) => (__UAM_FEATURE_SSH__ && update.remoteHostId) || (update.providerId && update.installable))
   const checked = monitor.lastCheckedAt ? new Date(monitor.lastCheckedAt) : null
   const checkedTime = checked && !Number.isNaN(checked.getTime()) ? checked.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : ''
 
@@ -87,40 +100,49 @@ export function UpdatesPanel({ monitor, onClose, closing = false }: { monitor: U
     window.clearTimeout(timers.current.get(id))
     timers.current.set(id, window.setTimeout(() => { timers.current.delete(id); run() }, ms))
   }
-  const failRow = (update: UpdateItem, reason: string, output?: string) => {
-    reportAppFailure(`${update.name} update failed`, reason)
+  const markFailed = (update: UpdateItem, reason: string, output?: string) => {
     setOutcomes((current) => ({ ...current, [update.id]: { tone: 'error', output: output || reason } }))
     settleAfter(update.id, FAILURE_MS, () => clearOutcome(update.id))
+  }
+  const failRow = (update: UpdateItem, reason: string, output?: string) => {
+    reportAppFailure(`${update.name} update failed`, reason)
+    if (mounted.current) markFailed(update, reason, output)
   }
 
   // Provider results arrive asynchronously from the monitor: a new result drives its row (the first snapshot is history, not a new event).
   useEffect(() => {
     const initial = seenResults.current === null
-    const seen = seenResults.current ?? new Set<string>()
+    const seen = seenResults.current ?? new Map<string, string>()
     seenResults.current = seen
     for (const result of monitor.providerUpdateResults) {
-      const key = JSON.stringify([result.executionHostId || '', result.providerId, result.status, result.message])
-      if (seen.has(key)) continue
-      seen.add(key)
+      const key = ownerKey(result)
+      // A version check rewrites the message or hides the result for a while; only a new attempt or outcome is an event.
+      const outcome = `${result.attempt}:${result.status}`
+      if (seen.get(key) === outcome) continue
+      seen.set(key, outcome)
       const update = findUpdate(result)
-      // Failures from before mount still count; successes from before mount are history.
+      // Failures from before mount still count; successes from before mount are history. The monitor raised the alert.
       if (result.status === 'failed') {
-        if (update) failRow(update, result.message, result.output)
-        else setOrphans((current) => [...current, { key, result }])
+        if (update) markFailed(update, result.message, result.output)
+        else setOrphans((current) => [...current.filter((orphan) => orphan.key !== key), { key, result }])
         continue
       }
       if (initial || !update) continue
+      // The install moved this row to its new version already; what it offers now is a further update.
+      if ((rowVersions.current.get(update.id) ?? update.currentVersion) !== update.currentVersion) { clearOutcome(update.id); continue }
       setOutcomes((current) => ({ ...current, [update.id]: { tone: 'success' } }))
       settleAfter(update.id, SUCCESS_MS, () => rows.leave([update.id], () => {
-        setDoneIds((current) => new Set(current).add(update.id))
+        setDoneOffers((current) => new Set(current).add(offerKey(update)))
         clearOutcome(update.id)
       }))
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [monitor.providerUpdateResults])
+  // After the effect above, which compares each row with the version it showed before.
+  useEffect(() => { rowVersions.current = new Map(monitor.updates.map((update) => [update.id, update.currentVersion])) }, [monitor.updates])
 
   async function installProvider(update: UpdateItem) {
-    if (pendingInstalls.current.has(update.id) || batchRef.current) return
+    if (pendingInstalls.current.has(update.id) || batchRunning.current) return
     setInstallError('')
     const providerState = findState(update)
     if (providerState?.blockingChatIds?.length) { setBlockedUpdate(update); return }
@@ -140,7 +162,7 @@ export function UpdatesPanel({ monitor, onClose, closing = false }: { monitor: U
 
   // A busy-host refusal offers the choice instead of failing the row; true when it did.
   const offerBusyHelper = (update: UpdateItem, result: { ok: boolean; code?: number; error?: string }) => {
-    if (result.ok || result.code !== REMOTE_HELPER_BUSY_CODE) return false
+    if (!mounted.current || result.ok || result.code !== REMOTE_HELPER_BUSY_CODE) return false
     const choice = { update, name: update.name, reason: result.error?.trim() ?? '' }
     setBusyHelpers((queued) => [...queued.filter((entry) => entry.update.id !== update.id), choice])
     return true
@@ -269,7 +291,7 @@ export function UpdatesPanel({ monitor, onClose, closing = false }: { monitor: U
           </div>
         ) : (
           <div className="grid min-w-0 max-w-full gap-2">
-            {monitor.updates.filter((update) => !doneIds.has(update.id)).map((update) => {
+            {visibleUpdates.map((update) => {
               const providerState = findState(update)
               const helper = Boolean(__UAM_FEATURE_SSH__ && update.remoteHostId)
               const providerInstallable = !helper && Boolean(update.providerId && update.installable)
@@ -357,9 +379,8 @@ export function UpdatesPanel({ monitor, onClose, closing = false }: { monitor: U
                 loading={updatingAll}
                 disabled={installableUpdates.length === 0 || updatingAll || pendingInstallIds.size > 0 || monitor.providerTaskRunning || (__UAM_FEATURE_SSH__ && Boolean(monitor.remoteHelperUpdatingId))}
                 onClick={async () => {
-                  if (batchRef.current || pendingInstalls.current.size > 0) return
-                  const batch = new AbortController()
-                  batchRef.current = batch
+                  if (batchRunning.current || pendingInstalls.current.size > 0) return
+                  batchRunning.current = true
                   setUpdatingAll(true)
                   setInstallError('')
                   try {
@@ -369,7 +390,6 @@ export function UpdatesPanel({ monitor, onClose, closing = false }: { monitor: U
                       ...(providers.length ? [monitor.installProviderUpdates(providers)] : []),
                       ...(__UAM_FEATURE_SSH__ ? helpers.map((update) => monitor.applyRemoteHelperUpdate(update.remoteHostId!)) : []),
                     ])
-                    if (batch.signal.aborted) return
                     results.forEach((result, index) => {
                       if (result.status === 'fulfilled' && result.value.ok) return
                       const reason = result.status === 'fulfilled' ? result.value.error?.trim() : ''
@@ -379,10 +399,10 @@ export function UpdatesPanel({ monitor, onClose, closing = false }: { monitor: U
                       targets.forEach((update) => failRow(update, reason || 'Check its update status and retry.', reason))
                     })
                   } catch {
-                    if (!batch.signal.aborted) installableUpdates.forEach((update) => failRow(update, 'Check each provider status and retry.'))
+                    installableUpdates.forEach((update) => failRow(update, 'Check each provider status and retry.'))
                   } finally {
-                    batchRef.current = null
-                    if (!batch.signal.aborted) setUpdatingAll(false)
+                    batchRunning.current = false
+                    setUpdatingAll(false)
                   }
                 }}
               >

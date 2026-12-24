@@ -1,6 +1,7 @@
 #include "common/provider/claude/cli/claude_cli_provider_runtime.h"
 #include "common/provider/claude_preinput_observation.h"
 #include "common/config/execution_host_config.h"
+#include "common/paths/workspace_root.h"
 #include "common/utils/uuid.h"
 
 #include <chrono>
@@ -134,6 +135,32 @@ bool ClaudeCliProviderRuntime::StageCliHandoffContext(const ProviderCliHandoffSt
 	return true;
 }
 
+namespace
+{
+	/// <summary>True only when a session saved by an earlier CLI View launch is known to have no Claude transcript.</summary>
+	/// Claude writes none until the first message, and then refuses to resume it. A remote or unreadable folder, or one
+	/// other than the session was started in, proves nothing, and a chat with replies did have a session. All keep resuming.
+	bool SavedSessionWasNeverCreated(const ChatSession& chat)
+	{
+		if (chat.remote_claude_session_unstarted || !uam::uuid::IsCanonicalUuid(chat.native_session_id) ||
+		    !uam::paths::IsControllerLocalWorkspace(chat)) return false;
+		if (chat.messages_loaded ? std::ranges::any_of(chat.messages, [](const Message& message) { return message.role == MessageRole::Assistant; }) : chat.persisted_message_count != 0) return false;
+		if (chat.claude_named_session.empty() || chat.claude_named_session != ClaudeNamedSessionKey(chat.native_session_id)) return false;
+		const std::filesystem::path projects = *LocalClaudeFolder() / "projects";
+		std::error_code error;
+		for (std::filesystem::directory_iterator project(projects, error), end; !error && project != end; project.increment(error))
+		{
+			std::error_code entry_error;
+			const std::filesystem::file_status status = std::filesystem::status(project->path() / (chat.native_session_id + ".jsonl"), entry_error);
+			if (status.type() != std::filesystem::file_type::not_found) return false;
+		}
+		if (!error) return true;
+		// Claude makes this folder with its first transcript, so its absence counts only inside an existing Claude folder.
+		std::error_code parent_error;
+		return error == std::errc::no_such_file_or_directory && std::filesystem::is_directory(projects.parent_path(), parent_error);
+	}
+}
+
 std::vector<std::string> ClaudeCliProviderRuntime::BuildInteractiveArgv(const ProviderProfile& profile, const ChatSession& chat, const AppSettings& settings) const
 {
 	if (!profile.supports_interactive)
@@ -143,7 +170,8 @@ std::vector<std::string> ClaudeCliProviderRuntime::BuildInteractiveArgv(const Pr
 
 	const AppSettings provider_settings = uam::provider_runtime_internal::MergeProviderSettings(profile, settings);
 	std::vector<std::string> argv = uam::provider_runtime_internal::SplitInteractiveCommandOrDefault(profile, "claude");
-	uam::provider_runtime_internal::AppendResumeArgs(argv, profile, chat.native_session_id);
+	if (SavedSessionWasNeverCreated(chat)) uam::provider_runtime_internal::AppendTrimmedOptionValue(argv, "--session-id", chat.native_session_id);
+	else uam::provider_runtime_internal::AppendResumeArgs(argv, profile, chat.native_session_id);
 
 	AppendClaudeModeArgs(argv, chat, provider_settings);
 	uam::provider_runtime_internal::AppendArgs(argv, uam::provider_runtime_internal::BuildProviderFlagsArgv(provider_settings, uam::provider_runtime_internal::LaunchHasReadCeiling(chat)));
@@ -265,7 +293,7 @@ std::vector<std::string> ClaudeCliProviderRuntime::BuildStructuredLaunchArgv(con
 	const std::string effort = uam::strings::ToLowerAscii(uam::strings::Trim(chat.reasoning_effort));
 	if (effort == "low" || effort == "medium" || effort == "high" || effort == "xhigh" || effort == "max")
 		uam::provider_runtime_internal::AppendTrimmedOptionValue(argv, "--effort", effort);
-	uam::provider_runtime_internal::AppendTrimmedOptionValue(argv, "--resume", chat.native_session_id);
+	uam::provider_runtime_internal::AppendTrimmedOptionValue(argv, SavedSessionWasNeverCreated(chat) ? "--session-id" : "--resume", chat.native_session_id);
 	uam::computer_use::AppendClaudeMcpLaunchArguments(argv, chat);
 	// User, project and local settings (allow rules, hooks, plugins) and unlisted MCP servers can pre-approve
 	// tools without asking UAM; a read ceiling loads none of them. Local auth keys and restrictive deny/ask
@@ -407,6 +435,11 @@ bool ClaudeCliProviderRuntime::OnAcpHandleResult(uam::AppState& app, uam::AcpSes
 	session.lifecycle_state = session.processing ? uam::acp_detail::kAcpLifecycleProcessing : uam::acp_detail::kAcpLifecycleReady;
 	(void)uam::acp_detail::ResumeQueuedUserPromptsAfterSessionSetup(app, session, chat);
 	return true;
+}
+
+bool ClaudeCliProviderRuntime::ReportsMissingConversation(std::string_view error_text) const
+{
+	return error_text.find("No conversation found with session ID") != std::string_view::npos;
 }
 
 bool ClaudeCliProviderRuntime::SupportsSavedImageRetry(const uam::AcpSessionState& session) const

@@ -200,22 +200,24 @@ namespace uam::settings
 		settings.memory_recall_budget_bytes = std::clamp(settings.memory_recall_budget_bytes, kMinMemoryRecallBudgetBytes, kMaxMemoryRecallBudgetBytes);
 	}
 
+	inline int NormalizedGoalMaxLoopIterations(int iterations)
+	{
+		return iterations <= 0 ? kDefaultGoalMaxLoopIterations : std::clamp(iterations, kMinGoalMaxLoopIterations, kMaxGoalMaxLoopIterations);
+	}
+
 	inline void ClampGoalSettings(AppSettings& settings)
 	{
 		settings.goal_token_budget = std::max(0, settings.goal_token_budget);
-		settings.goal_max_loop_iterations = settings.goal_max_loop_iterations <= 0
-		                                        ? kDefaultGoalMaxLoopIterations
-		                                        : std::clamp(settings.goal_max_loop_iterations,
-		                                                     kMinGoalMaxLoopIterations,
-		                                                     kMaxGoalMaxLoopIterations);
+		settings.goal_max_loop_iterations = NormalizedGoalMaxLoopIterations(settings.goal_max_loop_iterations);
+	}
+
+	inline int NormalizedAcpTurnOutputLimitMiB(int limit)
+	{
+		return limit <= 0 ? kDefaultAcpTurnOutputLimitMiB : std::clamp(limit, kMinAcpTurnOutputLimitMiB, kMaxAcpTurnOutputLimitMiB);
 	}
 
 	inline void ClampAcpOutputSettings(AppSettings& settings)
 	{
-		settings.acp_turn_output_limit_mib = settings.acp_turn_output_limit_mib <= 0
-		                                         ? kDefaultAcpTurnOutputLimitMiB
-		                                         : std::clamp(settings.acp_turn_output_limit_mib,
-		                                                      kMinAcpTurnOutputLimitMiB,
-		                                                      kMaxAcpTurnOutputLimitMiB);
+		settings.acp_turn_output_limit_mib = NormalizedAcpTurnOutputLimitMiB(settings.acp_turn_output_limit_mib);
 	}
 } // namespace uam::settings

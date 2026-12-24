@@ -2,8 +2,9 @@
 
 #include "common/paths/path_utils.h"
 #include "common/utils/shell_escape.h"
+#include "common/utils/string_utils.h"
 
-#include <algorithm>
+#include <array>
 #include <filesystem>
 #include <string>
 #include <string_view>
@@ -27,15 +28,16 @@ namespace uam::vcs
 		    "-c", "diff.external=", "-c", "core.pager=cat"};
 	}
 
-	/// <summary>Subcommands that render patches also take kGitPatchSafetyFlags, so attribute-selected text conversion and
-	/// external diff drivers never run. `diff.external=` alone makes an unflagged `git diff` fail rather than run anything.
-	/// The rest keep the patch text the same whatever colour, prefix or submodule format the user set for their own Git.</summary>
+	/// <summary>Subcommands that render patches also take `kGitPatchFlags`.</summary>
 	inline bool GitSubcommandRendersPatches(std::string_view subcommand)
 	{
 		return subcommand == "diff" || subcommand == "show";
 	}
 
-	inline constexpr std::string_view kGitPatchSafetyFlags = "--no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ --submodule=short";
+	/// <summary>Attribute-selected text conversion and external diff drivers never run; `diff.external=` alone makes an
+	/// unflagged `git diff` fail rather than run anything. The person's colour, path-prefix and submodule settings change
+	/// what a patch looks like, so UAM fixes them: it reads patches and applies them.</summary>
+	inline constexpr std::array<std::string_view, 6> kGitPatchFlags{"--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--submodule=short"};
 
 	/// <summary>The only way UAM builds a Git argv: `git`, the safety options, then `arguments` (everything after `git`),
 	/// with the patch flags right after a diff or show subcommand.</summary>
@@ -56,15 +58,7 @@ namespace uam::vcs
 			}
 			if (arguments[index].starts_with('-')) continue;
 			subcommand_seen = true;
-			if (GitSubcommandRendersPatches(arguments[index]))
-			{
-				for (std::size_t start = 0; start < kGitPatchSafetyFlags.size();)
-				{
-					const std::size_t end = std::min(kGitPatchSafetyFlags.find(' ', start), kGitPatchSafetyFlags.size());
-					argv.emplace_back(kGitPatchSafetyFlags.substr(start, end - start));
-					start = end + 1;
-				}
-			}
+			if (GitSubcommandRendersPatches(arguments[index])) argv.insert(argv.end(), kGitPatchFlags.begin(), kGitPatchFlags.end());
 		}
 		return argv;
 	}
@@ -89,7 +83,7 @@ namespace uam::vcs
 		}
 
 		/// <summary>Adds the patch flags after the subcommand of an already shell-escaped argument string.</summary>
-		inline std::string WithPatchSafetyFlags(std::string_view arguments)
+		inline std::string WithPatchFlags(std::string_view arguments)
 		{
 			std::size_t position = 0;
 			bool option_value = false;
@@ -104,7 +98,7 @@ namespace uam::vcs
 				if (token == "-C" || token == "-c") { option_value = true; continue; }
 				if (token.starts_with('-')) continue;
 				if (!GitSubcommandRendersPatches(token)) break;
-				return std::string(arguments.substr(0, end)) + " " + std::string(kGitPatchSafetyFlags) + std::string(arguments.substr(end));
+				return std::string(arguments.substr(0, end)) + " " + uam::strings::JoinNonEmpty(kGitPatchFlags, " ") + std::string(arguments.substr(end));
 			}
 			return std::string(arguments);
 		}
@@ -120,12 +114,12 @@ namespace uam::vcs
 	/// <summary>Local shell form of HardenedGitArgv. `arguments` is everything after `git`, already shell-escaped.</summary>
 	inline std::string HardenedGitShellCommand(std::string_view arguments)
 	{
-		return detail::GitShellPrefix() + " " + detail::WithPatchSafetyFlags(arguments);
+		return detail::GitShellPrefix() + " " + detail::WithPatchFlags(arguments);
 	}
 
 	/// <summary>HardenedGitShellCommand run in `cwd` through `git -C`.</summary>
 	inline std::string HardenedGitShellCommandInDirectory(const std::filesystem::path& cwd, std::string_view arguments)
 	{
-		return detail::GitShellPrefix() + " -C " + uam::shell::EscapeArg(uam::paths::Utf8PathString(cwd)) + " " + detail::WithPatchSafetyFlags(arguments);
+		return detail::GitShellPrefix() + " -C " + uam::shell::EscapeArg(uam::paths::Utf8PathString(cwd)) + " " + detail::WithPatchFlags(arguments);
 	}
 } // namespace uam::vcs

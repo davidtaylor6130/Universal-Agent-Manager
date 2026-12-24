@@ -506,9 +506,44 @@ static bool IsLocalHostId(const std::string& host_id)
 	return host_id.empty() || host_id == uam::execution_hosts::kLocalHostId;
 }
 
+StagedAttachmentReferences CollectStagedAttachmentReferences(const AppState& app, const std::vector<ChatSession>& survivors)
+{
+	namespace discard = uam::staged_attachment_discard;
+	constexpr std::string_view root = ".UAM/attachments/";
+	StagedAttachmentReferences references;
+	const auto note = [&](const std::string& path, const std::string& referring_chat_id)
+	{
+		const std::string portable = discard::Portable(path);
+		if (!portable.starts_with(root)) return;
+		const std::string owner = portable.substr(root.size(), portable.find('/', root.size()) - root.size());
+		if (owner != referring_chat_id && discard::IsStagedCopyPath(portable, owner)) references.names_by_chat_id[owner].insert(portable.substr(root.size() + owner.size() + 1));
+	};
+	const auto note_prompts = [&](const auto& prompts, const std::string& chat_id)
+	{
+		for (const auto& prompt : prompts)
+			for (const MessageAttachment& attachment : prompt.attachments) note(attachment.path, chat_id);
+	};
+	for (const std::vector<ChatSession>* chats : {&survivors, &app.excluded_provider_chats})
+		for (const ChatSession& chat : *chats)
+		{
+			for (const std::string& linked : chat.linked_files)
+			{
+				references.linked_files.insert(linked);
+				note(linked, chat.id);
+			}
+			for (const Message& message : std::as_const(chat.messages))
+				for (const MessageAttachment& attachment : message.attachments) note(attachment.path, chat.id);
+			note_prompts(chat.acp_queued_prompts, chat.id);
+		}
+	// Input still queued in another running session counts, as it does when a chip is removed.
+	for (const auto& session : app.acp_sessions)
+		if (session != nullptr) note_prompts(session->queued_user_prompts, session->chat_id);
+	return references;
+}
+
 // Staged copies live at <workspace>/.UAM/attachments/<chat id>/<file>. A branch inherits its
 // parent's paths, so any such copy stays while a surviving chat still references it.
-static std::vector<std::string> AttachmentCopiesToRemove(const AppState& app, const ChatSession& chat, const std::vector<ChatSession>& survivors)
+static std::vector<std::string> AttachmentCopiesToRemove(const AppState& app, const ChatSession& chat, const StagedAttachmentReferences& kept)
 {
 	std::vector<std::string> copies;
 	const ExecutionHost* host = uam::execution_hosts::Find(app.settings.execution_hosts, chat.execution_host_id);
@@ -523,8 +558,7 @@ static std::vector<std::string> AttachmentCopiesToRemove(const AppState& app, co
 		const std::size_t folder_end = portable.find('/', root.size());
 		if (!portable.starts_with(root) || folder_end == std::string::npos || portable.find('/', folder_end + 1) != std::string::npos ||
 		    portable.find("/../") != std::string::npos || portable.ends_with("/..")) continue;
-		const auto references = [&](const ChatSession& other) { return other.id != chat.id && uam::ranges::Contains(other.linked_files, linked); };
-		if (std::ranges::any_of(survivors, references) || std::ranges::any_of(app.excluded_provider_chats, references)) continue;
+		if (kept.linked_files.contains(linked)) continue;
 		// An image attached before the first send also has its original copy in the source checkout.
 		for (const std::string& root : {workspace, uam::paths::PreIsolationWorkspaceDirectory(app, chat)})
 			if (!root.empty())
@@ -537,38 +571,22 @@ static std::vector<std::string> AttachmentCopiesToRemove(const AppState& app, co
 
 // The chat's own staging folder is swept whole, unsent copies included, except names a surviving chat still references.
 // A sweep is one intent entry, {"sweep": absolute folder, "keep": [names]}, beside the listed copies.
-static void AppendAttachmentFolderSweeps(const AppState& app, const ChatSession& chat, const std::vector<ChatSession>& survivors, std::vector<std::string>& entries)
+static void AppendAttachmentFolderSweeps(const AppState& app, const ChatSession& chat, const StagedAttachmentReferences& kept, std::vector<std::string>& entries)
 {
 	namespace discard = uam::staged_attachment_discard;
 	const bool local = IsLocalHostId(chat.execution_host_id);
 	const ExecutionHost* host = uam::execution_hosts::Find(app.settings.execution_hosts, chat.execution_host_id);
 	if (chat.id.empty() || (!local && host == nullptr)) return;
 	const std::string prefix = ".UAM/attachments/" + chat.id + "/";
-	std::set<std::string> keep;
+	const auto names = kept.names_by_chat_id.find(chat.id);
+	const std::set<std::string> keep = names == kept.names_by_chat_id.end() ? std::set<std::string>{} : names->second;
 	bool named = discard::ExchangeUnsent(chat.id, discard::Unsent::AnyForChat);
-	const auto note = [&](const std::string& path, bool survivor)
-	{
-		const std::string portable = discard::Portable(path);
-		if (!discard::IsStagedCopyPath(portable, chat.id)) return;
-		if (survivor) keep.insert(portable.substr(prefix.size()));
-		else named = true;
-	};
-	const auto visit = [&](const ChatSession& other, bool survivor)
-	{
-		for (const std::string& linked : other.linked_files) note(linked, survivor);
-		for (const Message& message : other.messages)
-			for (const MessageAttachment& attachment : message.attachments) note(attachment.path, survivor);
-		for (const auto& prompt : other.acp_queued_prompts)
-			for (const MessageAttachment& attachment : prompt.attachments) note(attachment.path, survivor);
-	};
-	visit(chat, false);
-	for (const ChatSession& other : survivors) if (other.id != chat.id) visit(other, true);
-	for (const ChatSession& other : app.excluded_provider_chats) if (other.id != chat.id) visit(other, true);
-	// Input still queued in another running session counts, as it does when a chip is removed.
-	for (const auto& session : app.acp_sessions)
-		if (session != nullptr && session->chat_id != chat.id)
-			for (const auto& prompt : session->queued_user_prompts)
-				for (const MessageAttachment& attachment : prompt.attachments) note(attachment.path, true);
+	const auto note = [&](const std::string& path) { named = named || discard::IsStagedCopyPath(discard::Portable(path), chat.id); };
+	for (const std::string& linked : chat.linked_files) note(linked);
+	for (const Message& message : std::as_const(chat.messages))
+		for (const MessageAttachment& attachment : message.attachments) note(attachment.path);
+	for (const auto& prompt : chat.acp_queued_prompts)
+		for (const MessageAttachment& attachment : prompt.attachments) note(attachment.path);
 	for (const std::string& root : {uam::paths::Utf8PathString(uam::paths::ResolveWorkspaceRootPath(app, chat)), uam::paths::PreIsolationWorkspaceDirectory(app, chat)})
 	{
 		if (root.empty()) continue;
@@ -592,16 +610,24 @@ static std::optional<std::pair<std::string, std::set<std::string>>> FolderSweep(
 	return std::pair{sweep["sweep"].get<std::string>(), std::move(keep)};
 }
 
+bool CliProviderContextInUse(AppState& app, const ChatSession& chat)
+{
+	if (chat.provider_handoff_cli_contexts.empty()) return false;
+	if (AcpStopInProgress(app, chat.id)) return true;
+	const CliTerminalState* terminal = FindCliTerminalForChat(app, chat.id);
+	return terminal != nullptr && terminal->running;
+}
+
 bool StageCliProviderContextCleanup(AppState& app, const ChatSession& chat, const std::vector<ChatSession>& survivors)
 {
-	std::vector<std::string> copies = AttachmentCopiesToRemove(app, chat, survivors);
-	AppendAttachmentFolderSweeps(app, chat, survivors, copies);
+	return !CliProviderContextInUse(app, chat) && StageDeletedChatContextCleanup(app, chat, CollectStagedAttachmentReferences(app, survivors));
+}
+
+bool StageDeletedChatContextCleanup(const AppState& app, const ChatSession& chat, const StagedAttachmentReferences& kept)
+{
+	std::vector<std::string> copies = AttachmentCopiesToRemove(app, chat, kept);
+	AppendAttachmentFolderSweeps(app, chat, kept, copies);
 	if (chat.provider_handoff_cli_contexts.empty() && copies.empty()) return true;
-	if (!chat.provider_handoff_cli_contexts.empty())
-	{
-		if (AcpStopInProgress(app, chat.id)) return false;
-		if (const CliTerminalState* terminal = FindCliTerminalForChat(app, chat.id); terminal != nullptr && terminal->running) return false;
-	}
 	ChatSession intent;
 	intent.id = chat.id;
 	intent.provider_id = chat.provider_id;

@@ -242,9 +242,12 @@ namespace uam
 	/// Whether SVN has, or may have, one of these commits of a mirror chat by the mirror's own records. The chat's references
 	/// can lack such a commit: after someone else's newer revision until the next Pull, or when SVN stored it differently.
 	bool SvnGitMirrorPublished(const AppPathsForMirror&, const std::filesystem::path& repository, const std::vector<std::string>& commits, const SvnGitMirrorRunner&);
-	/// Fetches the mirror's upstream and start refs into the chat repository: remote-tracking refs and ignore rules only.
-	bool RefreshSvnGitMirrorChatRepository(const std::filesystem::path& repository, const SvnGitMirrorRunner&, std::string& error);
+	/// Fetches the mirror's upstream and start refs into the chat repository: remote-tracking refs, and the ignore rules of
+	/// the chat's SVN path when it is known.
+	bool RefreshSvnGitMirrorChatRepository(const std::filesystem::path& repository, const std::optional<std::string>& svn_path, const SvnGitMirrorRunner&, std::string& error);
 	std::string SvnGitMirrorRemoteRef(std::string_view svn_path);
+	/// The same ref as `git rebase` takes it and messages name it: `svn/trunk`, `svn/branches/rel-1%2E0`.
+	std::string SvnGitMirrorUpstreamName(std::string_view svn_path);
 	/// The repository a chat's worktree belongs to (the folder holding its common `.git`); empty when Git cannot say.
 	std::filesystem::path SvnGitMirrorChatRepositoryOf(const std::filesystem::path& worktree, const SvnGitMirrorRunner&);
 
@@ -262,7 +265,7 @@ namespace uam
 		/// The branch's commits not yet in SVN, oldest first: what Publish would write.
 		std::vector<SvnGitMirrorChatCommit> commits;
 		/// The branch does not contain the pulled upstream (it started from a newer checkout, or was rewritten): it must be
-		/// rebased onto `svn/<path>` before anything can be published, so no list is offered.
+		/// rebased onto its upstream (SvnGitMirrorUpstreamName) before anything can be published, so no list is offered.
 		bool rebase_required = false;
 	};
 

@@ -96,7 +96,7 @@ namespace uam
 
 		std::string SavedCopyState(const SavedWorktreeChanges& saved, const std::size_t commits) { return saved.files_tree + saved.staged_tree + std::to_string(commits); }
 
-		std::string ActivityText(const std::filesystem::file_time_type time) { return std::to_string(time.time_since_epoch().count()); }
+		std::string ActivityText(const std::filesystem::file_time_type time) { return std::to_string(static_cast<std::int64_t>(time.time_since_epoch().count())); }
 	}
 
 	WorktreeRetentionService::~WorktreeRetentionService() { Stop(); }
@@ -324,7 +324,7 @@ namespace uam
 					const std::filesystem::file_time_type modified = std::filesystem::last_write_time(path / ".git", list_error);
 					if (list_error || modified >= std::filesystem::file_time_type::clock::now() - std::chrono::hours(24 * snapshot.retention_days)) { list_error.clear(); continue; }
 					// Recover the original source even after its last sidebar folder was deleted. NUL records preserve quoted/Unicode paths.
-					const ProcessExecutionResult registration = PlatformServicesFactory::Instance().process_service.ExecuteCommand(
+					const ProcessExecutionResult registration = PlatformServicesFactory::Instance().process_service.ExecuteCommandForParsing(
 					    vcs::HardenedGitShellCommandInDirectory(path, "--no-optional-locks worktree list --porcelain -z"), 2000, stop);
 					if (!registration.ok || registration.exit_code != 0 || registration.timed_out || registration.canceled || registration.output_truncated) continue;
 					std::size_t offset = 0;

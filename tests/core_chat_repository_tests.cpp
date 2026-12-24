@@ -581,6 +581,7 @@ namespace
 		c.routing_reservation_pending = true; c.routing_reservation_runner_version = "1.2.3"; c.routing_identity_current_format = true;
 		c.claude_quota_continuation.id = "quota-1"; c.claude_quota_continuation.state = "waiting";
 		c.remote_claude_session_unstarted = c.remote_turn_reconnect_pending = c.remote_process_exists = c.remote_prompt_image_supported = true;
+		c.claude_named_session = "session-1 /home/fixture/.claude";
 		c.remote_structured_protocol = "claude-stream-json"; c.remote_manual_compaction_pending = true; c.remote_manual_compaction_boundary_json = "{\"a\":1}";
 		c.remote_stop_cleanup_pending = c.remote_restart_pending = c.remote_recovery_enabled = true; c.remote_recovery_state = "recovering";
 		c.remote_process_control_token = "token-1"; c.remote_launch_agent_policy = uam::AcpRemoteLaunchAgentPolicy{"token-1", "reviewer", "snapshot", "read"};
@@ -603,9 +604,7 @@ namespace
 		c.goal_owner_chat_id = "goal-owner"; c.goal_iteration_goal_id = "goal-1"; c.goal_iteration_turn_kind = "review"; c.goal_iteration_repair_attempts = 2; c.goal_command_revision = "command-1"; c.goal_pending_continuation_id = "continuation-1";
 		c.goals = {Goal{.id = "goal-1", .objective = "Finish"}}; c.active_goal_id = "goal-1";
 		c.workspace_isolation_kind = "gitWorktree"; c.workspace_source_directory = "/source"; c.workspace_base_ref = "abc123"; c.workspace_branch_name = "uam/x"; c.pending_git_branch_name = "pending/x"; c.git_base_branch_override = "release/2"; c.svn_update_pending = true;
-#if UAM_ENABLE_RUNTIME_CUSTOM_ACP
 		c.custom_acp_agent_id = "agent-1";
-#endif
 		c.provider_handoff_context = "User: carried"; c.provider_handoff_session_id = "handoff-session"; c.host_instructions_delivery = "native:digest";
 		c.provider_handoff_cli_contexts.emplace_back(); c.provider_handoff_cli_contexts.back().directory = "/handoff";
 		c.approval_mode = "plan"; c.uam_agent_id = "plan"; c.last_prompt_agent_definition_hash = "definition-hash"; c.command_safety_tier = "aiReview"; c.computer_use_backend = "uam";
@@ -1045,6 +1044,30 @@ UAM_TEST(BoundedFileReadRefusesOversizedFileBeforeReadingIt)
 	UAM_ASSERT(missing.status == uam::io::BoundedReadStatus::Unreadable);
 }
 
+UAM_TEST(TemporaryFileContinuesTheStartOfAnExistingFile)
+{
+	TempDir temp("uam-atomic-prefix");
+	const fs::path source = temp.root / "source.json";
+	std::string text;
+	for (int index = 0; index < 400000; ++index) text += std::to_string(index) + ",";
+	UAM_ASSERT(uam::io::WriteTextFile(source, text));
+	const uam::io::AtomicTempProducer tail = [](const std::function<bool(std::string_view)>& append) { return append("tail"); };
+	for (const std::size_t bytes : {std::size_t{0}, std::size_t{1}, std::size_t{4096}, std::size_t{1024 * 1024 + 7}, text.size()})
+	{
+		const fs::path file = temp.root / "copy.tmp";
+		uam::io::AtomicWriteResult result;
+		UAM_ASSERT(uam::io::WriteAndSyncAtomicTemp(file, tail, {}, result, {source, bytes}));
+		UAM_ASSERT_EQ(uam::io::ReadTextFile(file), text.substr(0, bytes) + "tail");
+		UAM_ASSERT(uam::paths::RemoveFileNoThrow(file));
+	}
+	// A source that no longer holds the whole start is refused, never padded.
+	uam::io::AtomicWriteResult result;
+	UAM_ASSERT(!uam::io::WriteAndSyncAtomicTemp(temp.root / "short.tmp", tail, {}, result, {source, text.size() + 1}));
+	UAM_ASSERT(!result.error.empty());
+	UAM_ASSERT(!uam::io::WriteAndSyncAtomicTemp(temp.root / "missing.tmp", tail, {}, result, {temp.root / "missing.json", 1}));
+	UAM_ASSERT_EQ(uam::io::ReadTextFile(source), text);
+}
+
 UAM_TEST(ChatRepositoryRefusesOversizedChatWithoutChangingItsFiles)
 {
 	TempDir temp("uam-chat-oversized");
@@ -1356,6 +1379,119 @@ UAM_TEST(QueueJournalRejectsStaleFullAndPreparedSavesWithoutRevivingConsumedInpu
 	UAM_ASSERT(fs::exists(temp.root / "queue-outboxes" / (chat.id + ".json")));
 	// The retained record is consumed by the marker in primary storage, not by deleting it.
 	UAM_ASSERT_EQ(loaded->acp_queue_storage_revision, before_dispatch.acp_queue_storage_revision);
+}
+
+UAM_TEST(QueueJournalChatRecoversFromBackupWhenItsSavedFileIsLost)
+{
+	for (const bool missing_primary : {false, true})
+		for (const bool include_messages : {false, true})
+		{
+			TempDir temp("uam-queue-journal-backup-recovery");
+			ChatSession chat = QueueJournalFixture(temp.root);
+			UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat));
+			chat.acp_queued_prompts.front().text = "First edit";
+			UAM_ASSERT(ChatRepository::SaveQueuedPromptOutbox(temp.root, chat));
+			// The newer save has another native session and queue revision, so the backup matches the journal on neither.
+			chat.native_session_id = "native-newer";
+			UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat));
+			chat.acp_queued_prompts.front().text = "Newest queued edit";
+			UAM_ASSERT(ChatRepository::SaveQueuedPromptOutbox(temp.root, chat));
+			const fs::path primary = AppPaths::UamChatFilePath(temp.root, chat.id);
+			const std::string backup = ReadFile(uam::io::MakeBackupPath(primary));
+			if (missing_primary) UAM_ASSERT(fs::remove(primary));
+			else UAM_ASSERT(uam::io::WriteTextFile(primary, "{"));
+
+			std::string warning;
+			const std::vector<ChatSession> listed = include_messages ? ChatRepository::LoadLocalChats(temp.root, &warning)
+			                                                         : ChatRepository::LoadLocalChatSummaries(temp.root, &warning);
+			UAM_ASSERT_EQ(warning, std::string());
+			UAM_ASSERT_EQ(listed.size(), std::size_t{1});
+			UAM_ASSERT_EQ(ReadFile(uam::io::MakeBackupPath(primary)), backup);
+			std::optional<ChatSession> opened = ChatRepository::LoadLocalChat(temp.root, chat.id);
+			UAM_ASSERT(opened.has_value());
+			UAM_ASSERT_EQ(opened->messages, chat.messages);
+			UAM_ASSERT_EQ(opened->native_session_id, std::string("native-newer"));
+			UAM_ASSERT_EQ(opened->acp_queued_prompts.size(), std::size_t{1});
+			UAM_ASSERT_EQ(opened->acp_queued_prompts.front().text, std::string("Newest queued edit"));
+			UAM_ASSERT(opened->acp_queue_held && !opened->acp_queue_storage_error); // Shown, never sent on its own.
+			opened->title = "Saved after recovery";
+			UAM_ASSERT(ChatRepository::SaveChat(temp.root, *opened));
+			UAM_ASSERT_EQ(ChatRepository::LoadLocalChat(temp.root, chat.id)->title, std::string("Saved after recovery"));
+		}
+}
+
+UAM_TEST(QueueJournalOpenChatSavesAgainAfterItsSavedFileIsLost)
+{
+	for (const bool missing_primary : {false, true})
+	{
+		TempDir temp("uam-queue-journal-lost-primary");
+		ChatSession chat = QueueJournalFixture(temp.root);
+		UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat));
+		UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat));
+		chat.acp_queued_prompts.front().text = "Queued edit";
+		UAM_ASSERT(ChatRepository::SaveQueuedPromptOutbox(temp.root, chat));
+		const fs::path primary = AppPaths::UamChatFilePath(temp.root, chat.id);
+		const std::string backup = ReadFile(uam::io::MakeBackupPath(primary));
+		if (missing_primary)
+		{
+			UAM_ASSERT(fs::remove(primary));
+			bool full_save_required = false;
+			UAM_ASSERT(!ChatRepository::SaveQueuedPromptOutbox(temp.root, chat, &full_save_required));
+			UAM_ASSERT(full_save_required);
+		}
+		else UAM_ASSERT(uam::io::WriteTextFile(primary, "{"));
+		ChatSession stale = chat;
+		stale.acp_queue_storage_revision = "another-revision";
+		UAM_ASSERT(!ChatRepository::SaveChat(temp.root, stale)); // Only the chat that carries this journal may replace it.
+		chat.messages.push_back(Message{MessageRole::User, "Newest message"});
+		UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat));
+		UAM_ASSERT_EQ(ReadFile(uam::io::MakeBackupPath(primary)), backup); // The damaged file never replaces the good backup.
+		const std::optional<ChatSession> saved = ChatRepository::LoadLocalChat(temp.root, chat.id);
+		UAM_ASSERT(saved.has_value() && !saved->acp_queue_storage_error);
+		UAM_ASSERT_EQ(saved->messages, chat.messages);
+		UAM_ASSERT_EQ(saved->acp_queued_prompts.front().text, std::string("Queued edit"));
+	}
+}
+
+UAM_TEST(QueueJournalRecoveryKeepsASavedFileThatIsStillJson)
+{
+	TempDir temp("uam-queue-journal-unloadable-primary");
+	ChatSession chat = QueueJournalFixture(temp.root);
+	UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat));
+	UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat));
+	chat.acp_queued_prompts.front().text = "Queued edit";
+	UAM_ASSERT(ChatRepository::SaveQueuedPromptOutbox(temp.root, chat));
+	const fs::path primary = AppPaths::UamChatFilePath(temp.root, chat.id);
+	const std::string backup = ReadFile(uam::io::MakeBackupPath(primary));
+	// Valid JSON that this version refuses to load, as a later version could leave behind.
+	nlohmann::json newer = nlohmann::json::parse(ReadFile(primary));
+	newer["messages"][0]["attachments"] = nlohmann::json::array({{{"source", "from-a-later-version"}}});
+	newer["messages"][0]["content"] = "Newest text";
+	UAM_ASSERT(uam::io::WriteTextFile(primary, newer.dump()));
+	UAM_ASSERT(uam::io::WriteTextFile(uam::io::MakeBackupPath(primary), backup));
+	(void)ChatRepository::LoadLocalChats(temp.root);
+	UAM_ASSERT_EQ(ReadFile(primary), newer.dump());
+	UAM_ASSERT_EQ(ReadFile(uam::io::MakeBackupPath(primary)), backup);
+}
+
+UAM_TEST(BackgroundSavesNeverReplaceTheGoodBackupWithADamagedFile)
+{
+	TempDir temp("uam-background-save-damaged-primary");
+	ChatSession chat = QueueJournalFixture(temp.root);
+	UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat));
+	UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat));
+	const fs::path primary = AppPaths::UamChatFilePath(temp.root, chat.id);
+	const std::string backup = ReadFile(uam::io::MakeBackupPath(primary));
+	UAM_ASSERT(uam::io::WriteTextFile(primary, "{"));
+	UAM_ASSERT(uam::io::WriteTextFile(uam::io::MakeBackupPath(primary), backup));
+	chat.messages.push_back(Message{MessageRole::User, "Newest message"});
+	const auto prepared = ChatRepository::PrepareChatSave(temp.root, chat);
+	UAM_ASSERT(prepared != nullptr);
+	UAM_ASSERT(ChatRepository::PublishPreparedChatSave(prepared));
+	UAM_ASSERT_EQ(ReadFile(uam::io::MakeBackupPath(primary)), backup);
+	const std::optional<ChatSession> saved = ChatRepository::LoadLocalChat(temp.root, chat.id);
+	UAM_ASSERT(saved.has_value());
+	UAM_ASSERT_EQ(saved->messages, chat.messages);
 }
 
 UAM_TEST(QueueJournalCorruptionHoldsRecoveryWithoutProviderDispatch)
@@ -2301,6 +2437,62 @@ UAM_TEST(ChatDomainServiceRefusesMessageBranchBeforeFirstUserMessage)
 	UAM_ASSERT(ChatRepository::LoadLocalChats(temp.root).empty());
 }
 
+UAM_TEST(CustomAcpAgentOfAChatSurvivesLoadAndSaveInEveryBuild)
+{
+	TempDir temp("uam-custom-acp-agent-kept");
+	ChatSession chat;
+	chat.id = "chat-custom-agent";
+	chat.provider_id = "custom-acp";
+	chat.custom_acp_agent_id = "agent-2";
+	chat.messages.push_back(Message{MessageRole::User, "Question"});
+	UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat));
+	UAM_ASSERT_EQ(nlohmann::json::parse(uam_test::ReadFile(temp.root / "chats" / "chat-custom-agent.json")).value("custom_acp_agent_id", ""), std::string("agent-2"));
+
+	// The sidebar loads a summary first; opening the chat hydrates it and later saves it again.
+	std::vector<ChatSession> chats = ChatRepository::LoadLocalChats(temp.root);
+	UAM_ASSERT_EQ(chats.size(), static_cast<std::size_t>(1));
+	UAM_ASSERT_EQ(chats.front().custom_acp_agent_id, std::string("agent-2"));
+	UAM_ASSERT(ChatRepository::HydrateChatMessages(temp.root, chats.front()));
+	UAM_ASSERT_EQ(chats.front().custom_acp_agent_id, std::string("agent-2"));
+	chats.front().title = "Renamed";
+	UAM_ASSERT(ChatRepository::SaveChat(temp.root, chats.front()));
+	const std::optional<ChatSession> reopened = ChatRepository::LoadLocalChat(temp.root, chat.id);
+	UAM_ASSERT(reopened.has_value());
+	UAM_ASSERT_EQ(reopened->title, std::string("Renamed"));
+	UAM_ASSERT_EQ(reopened->custom_acp_agent_id, std::string("agent-2"));
+}
+
+UAM_TEST(BranchOfACustomAcpChatKeepsItsAgent)
+{
+	struct Case { std::string source_agent; std::string reply_provider; std::string expected; };
+	for (const Case& item : {Case{"agent-2", "custom-acp", "agent-2"},
+	         Case{"", "", "agent-1"},             // Ran before chats recorded their agent.
+	         Case{"", "codex-cli", ""}})          // Only an earlier provider answered, so no agent has run yet.
+	{
+		TempDir temp("uam-custom-acp-branch");
+		uam::AppState app;
+		app.data_root = temp.root;
+		app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+		ChatSession source;
+		source.id = "chat-source";
+		source.folder_id = "folder-1";
+		source.provider_id = "custom-acp";
+		source.workspace_directory = temp.root.string();
+		source.custom_acp_agent_id = item.source_agent;
+		source.messages.push_back(Message{MessageRole::User, "First"});
+		source.messages.push_back(Message{MessageRole::Assistant, "Answer"});
+		source.messages.back().provider = item.reply_provider;
+		source.messages.push_back(Message{MessageRole::User, "Second"});
+		app.chats.push_back(source);
+
+		UAM_ASSERT(ChatDomainService().CreateBranchFromMessage(app, source.id, 0, std::string("Edited")));
+		const std::optional<ChatSession> saved = ChatRepository::LoadLocalChat(temp.root, ChatDomainService().SelectedChat(app)->id);
+		UAM_ASSERT(saved.has_value());
+		UAM_ASSERT_EQ(saved->provider_id, std::string("custom-acp"));
+		UAM_ASSERT_EQ(saved->custom_acp_agent_id, item.expected);
+	}
+}
+
 UAM_TEST(ChatDomainServiceBranchesPastUserMessagesWithoutOverwritingHistory)
 {
 	TempDir temp("uam-message-branch");
@@ -2418,6 +2610,19 @@ UAM_TEST(ColdPromptCompletionParsingFailureRespondsOnceBeforeDeferral)
 	});
 	UAM_ASSERT_EQ(callback->failures, 1);
 	UAM_ASSERT_EQ(callback->successes, 1);
+}
+
+UAM_TEST(RepositoryRepliesReplaceBytesThatAreNotUtf8InsteadOfFailing)
+{
+	using namespace uam::query_handler_async;
+	const AsyncCefResult shown = AsyncDisplaySuccess({{"diff", "-caf\xE9\n+caf\xC3\xA9"}});
+	UAM_ASSERT(shown.ok);
+	UAM_ASSERT_EQ(nlohmann::json::parse(shown.body)["diff"].get<std::string>(), std::string("-caf\xEF\xBF\xBD\n+caf\xC3\xA9"));
+	// Text the person can edit and save back is never altered this way.
+	bool refused = false;
+	try { (void)AsyncSuccess({{"content", "caf\xE9"}}); }
+	catch (const nlohmann::json::exception&) { refused = true; }
+	UAM_ASSERT(refused);
 }
 
 UAM_TEST(ColdPromptPreparationStopAndOldCompletionCannotReleaseNewAdmission)

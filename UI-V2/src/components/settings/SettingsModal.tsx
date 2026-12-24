@@ -26,6 +26,7 @@ import { ComputerUseSettingRow } from './ComputerUseSettingRow'
 import { ExecutionRoutingSettings, type ExecutionRoutingSettingsHandle } from './ExecutionRoutingSettings'
 import { UnsavedChangesDialog } from './UnsavedChangesDialog'
 import { NumberField } from './NumberField'
+import { useLeaveGuard, type SettingsDraftHandle } from './useLeaveGuard'
 import { ANTIGRAVITY_ENABLED, CLAUDE_ENABLED, CODEX_ENABLED, COMPUTER_USE_ENABLED, COPILOT_ENABLED, CUSTOM_ACP_ENABLED, GEMINI_ENABLED, MOBILE_COMPANION_ENABLED, OPENCODE_ENABLED, SSH_ENABLED, VCS_ADAPTERS_ENABLED } from '../../config/buildFeatures'
 import { copyTextToClipboard } from '../../utils/copySelection'
 import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
@@ -145,8 +146,6 @@ function StatusMessage({ message, className = 'text-xs' }: { message: StatusMess
     {message.text}
   </div>
 }
-
-interface SettingsDraftHandle { requestLeave: (next: () => void) => void }
 
 const VoiceInputControls = forwardRef<SettingsDraftHandle>(function VoiceInputControls(_props, ref) {
   const saved = useAppStore(useShallow((state) => ({
@@ -430,6 +429,150 @@ function memoryModelOptions(provider?: Provider, providerId = '', selectedModelI
     { id: selectedModelId, label: titleFromModelId(selectedModelId), detail: selectedModelId },
   ]
 }
+
+/** Memory defaults and workers share one draft, so one Save or Discard covers the page. */
+const MemorySettingsControls = forwardRef<SettingsDraftHandle, { providers: Provider[] }>(function MemorySettingsControls({ providers }, ref) {
+  const saved = useAppStore(useShallow((state) => ({
+    memoryLevelDefault: state.memoryLevelDefault,
+    memoryIdleDelaySeconds: state.memoryIdleDelaySeconds,
+    memoryRecallBudgetBytes: state.memoryRecallBudgetBytes,
+  })))
+  const savedBindings = useAppStore(useShallow((state) => state.memoryWorkerBindings))
+  const sessions = useAppStore(useShallow((state) => state.sessions))
+  const folders = useAppStore(useShallow((state) => state.folders))
+  const acpBindings = useAppStore(useShallow((state) => state.acpBindingBySessionId))
+  const providerModelCatalogs = useAppStore(useShallow((state) => state.providerModelCatalogs))
+  const activeSessionId = useAppStore((state) => state.activeSessionId)
+  const setMemorySettings = useAppStore((state) => state.setMemorySettings)
+  const setSessionMemoryLevel = useAppStore((state) => state.setSessionMemoryLevel)
+  const openMemoryScanModal = useAppStore((state) => state.openMemoryScanModal)
+  const [edits, setEdits] = useState<Partial<typeof saved>>({})
+  const [bindingEdits, setBindingEdits] = useState<Record<string, MemoryWorkerBinding>>({})
+  // A chat choice belongs to the chat it was made for, even if another chat becomes the current one meanwhile.
+  const [chatEdits, setChatEdits] = useState<Record<string, MemoryLevel>>({})
+  const [saving, setSaving] = useState(false)
+  const localWorkspace = folders.find((folder) => (folder.executionHostId || 'local') === 'local')?.directory || ''
+  const draft = { ...saved, ...edits }
+  const savedBinding = (providerId: string): MemoryWorkerBinding => savedBindings[providerId] ?? { workerProviderId: providerId, workerModelId: '' }
+  const changedSettings = Object.fromEntries(Object.entries(edits).filter(([key, value]) => value !== saved[key as keyof typeof saved])) as Partial<typeof saved>
+  const changedBindings = Object.fromEntries(Object.entries(bindingEdits).filter(([providerId, binding]) => {
+    const current = savedBinding(providerId)
+    return binding.workerProviderId !== current.workerProviderId || binding.workerModelId !== current.workerModelId
+  }))
+  const activeSession = sessions.find((session) => session.id === activeSessionId)
+  const activeLevelInForce = activeSession && memoryLevelInForce(activeSession, saved.memoryLevelDefault)
+  const changedChats = Object.entries(chatEdits).filter(([id, level]) => {
+    const session = sessions.find((candidate) => candidate.id === id)
+    return session && level !== (session.memoryLevel ?? 'default')
+  })
+  const chatChanged = changedChats.some(([id]) => id === activeSessionId)
+  const settingsChanged = Object.keys(changedSettings).length > 0 || Object.keys(changedBindings).length > 0
+  const dirty = settingsChanged || changedChats.length > 0
+  const [exit, setExit] = useLeaveGuard(ref, dirty, saving)
+  const edit = (patch: Partial<typeof saved>) => setEdits((current) => ({ ...current, ...patch }))
+  const discard = () => { setEdits({}); setBindingEdits({}); setChatEdits({}) }
+  const save = async (next?: () => void) => {
+    if (saving || !dirty) return
+    setSaving(true)
+    try {
+      // The memory settings save reports its own failure; a part that did not save stays in the draft.
+      if (settingsChanged && !await setMemorySettings({
+        ...changedSettings,
+        ...(Object.keys(changedBindings).length > 0 ? { memoryWorkerBindings: { ...savedBindings, ...changedBindings } } : {}),
+      })) return
+      for (const [id, level] of changedChats) if (!await setSessionMemoryLevel(id, level)) {
+        reportAppFailure('Could not save the chat memory setting.', 'Try again.')
+        return
+      }
+      // Anything edited again while the save ran is still unsaved.
+      setEdits((current) => current === edits ? {} : current)
+      setBindingEdits((current) => current === bindingEdits ? {} : current)
+      setChatEdits((current) => current === chatEdits ? {} : current)
+      if (next) { setExit(null); next() }
+    } catch { reportAppFailure('Could not save the memory settings.', 'Try again.') }
+    finally { setSaving(false) }
+  }
+  return <>
+    <SettingsSection title="Memory defaults" actions={<>
+        <Button size="sm" disabled={saving || !dirty} onClick={discard}>Discard</Button>
+        <SaveButton saving={saving} disabled={saving || !dirty} onClick={() => void save()}>Save memory settings</SaveButton>
+      </>}>
+      <SettingRow
+        title="Default memory level"
+        description={MEMORY_POLICY_CHOICES.find((option) => option.id === draft.memoryLevelDefault)?.detail}
+        control={
+          <MenuSelect
+            label="Default memory level"
+            value={draft.memoryLevelDefault}
+            disabled={saving}
+            options={MEMORY_POLICY_CHOICES.filter((option) => option.id !== 'default').map((option) => ({ value: option.id, label: option.label, description: option.detail }))}
+            onChange={(level) => edit({ memoryLevelDefault: level as MemoryLevel })}
+          />
+        }
+      />
+      <Reveal open={activeSession !== undefined}><SettingRow title="Current chat memory" description="Default follows the parent chat or the provider policy."
+        status={!chatChanged && activeSession?.memoryLevel && activeSession.memoryLevel !== activeLevelInForce
+          ? `In force now: ${MEMORY_POLICY_CHOICES.find((option) => option.id === activeLevelInForce)?.label}` : undefined}
+        control={<MenuSelect label="Current chat memory policy" value={(activeSessionId && chatEdits[activeSessionId]) || (activeSession?.memoryLevel ?? 'default')} disabled={saving}
+          options={MEMORY_POLICY_CHOICES.map((option) => ({ value: option.id, label: option.label, description: option.detail }))}
+          onChange={(level) => { if (activeSessionId) setChatEdits((current) => ({ ...current, [activeSessionId]: level as MemoryLevel })) }} />} /></Reveal>
+      <SettingRow
+        title="Idle delay"
+        description="Idle time before a chat's memory is processed."
+        control={
+          <NumberField label="Idle delay (seconds)" value={draft.memoryIdleDelaySeconds} min={MIN_MEMORY_IDLE_DELAY_SECONDS} max={MAX_MEMORY_IDLE_DELAY_SECONDS} unit="seconds"
+            onCommit={(value) => edit({ memoryIdleDelaySeconds: value })} />
+        }
+      />
+      <SettingRow
+        title="Recall budget"
+        description="Most saved memory added to each prompt."
+        control={
+          <NumberField label="Recall budget (bytes)" value={draft.memoryRecallBudgetBytes} min={MIN_MEMORY_RECALL_BUDGET_BYTES} max={MAX_MEMORY_RECALL_BUDGET_BYTES} step={256} unit="bytes"
+            onCommit={(value) => edit({ memoryRecallBudgetBytes: value })} />
+        }
+      />
+      <SettingRow
+        title="Scan current chats"
+        description="Choose chats to extract memories from older history."
+        control={<Button size="sm" variant="secondary" leadingIcon={<Search size={14} />} onClick={() => void openMemoryScanModal()}>Scan chats</Button>}
+      />
+    </SettingsSection>
+
+    <SettingsSection title="Memory workers">
+      <div>
+        {providers.filter((provider) => providerSupportsTextWorkers(provider.id)).map((provider) => {
+          const binding = bindingEdits[provider.id] ?? savedBinding(provider.id)
+          const workerProvider = providers.find((candidate) => candidate.id === binding.workerProviderId) ?? provider
+          const workerSession = latestLocalProviderSession(sessions, binding.workerProviderId)
+          const workerWorkspace = workerSession?.workspaceDirectory || localWorkspace
+          const workerAcp = (workerSession ? acpBindings[workerSession.id] : undefined)
+            ?? providerModelCatalogs.find((catalog) => (catalog.executionHostId || 'local') === 'local' && catalog.providerId === binding.workerProviderId && workspaceKey(catalog.workspaceDirectory) === workspaceKey(workerWorkspace))
+          const modelOptions = memoryModelOptions(workerProvider, binding.workerProviderId, binding.workerModelId, workerAcp?.availableModels)
+          return (
+            <SettingRow
+              key={provider.id}
+              icon={<ProviderLogo providerId={provider.id} />}
+              title={`${providerDisplayName(provider, provider.id)} chats`}
+              control={
+              <div className="grid grid-cols-2 gap-2" style={{ width: 380 }}>
+                <MenuSelect label={`${providerDisplayName(provider, provider.id)} memory worker provider`} value={binding.workerProviderId} disabled={saving}
+                  options={providers.filter((candidate) => providerSupportsTextWorkers(candidate.id)).map((candidate) => ({ value: candidate.id, label: providerDisplayName(candidate, candidate.id), icon: <ProviderLogo providerId={candidate.id} /> }))}
+                  onChange={(workerProviderId) => setBindingEdits((current) => ({ ...current, [provider.id]: { workerProviderId, workerModelId: '' } }))} />
+                <MenuSelect label={`${providerDisplayName(provider, provider.id)} memory worker model`} value={binding.workerModelId} disabled={saving}
+                  options={modelOptions.map((option) => ({ value: option.id, label: option.label, description: option.detail }))}
+                  onChange={(workerModelId) => setBindingEdits((current) => ({ ...current, [provider.id]: { ...binding, workerModelId } }))} />
+              </div>
+              }
+            />
+          )
+        })}
+      </div>
+    </SettingsSection>
+    <Presence open={Boolean(exit)}>{exit && <UnsavedChangesDialog title="Unsaved memory settings" busy={saving} onStay={() => setExit(null)}
+      onDiscard={() => { discard(); setExit(null); exit() }} onSave={() => void save(exit)} />}</Presence>
+  </>
+})
 
 type SettingsSectionId = `provider:${string}` | 'provider-summary' | 'permissions' | 'permission-rules' | 'central-configuration' | 'appearance' | 'typography' | 'defaults' | 'agents' | 'cli-version' | 'remote-hosts' | 'routing' | 'phone' | 'automation' | 'voice-input' | 'memory-settings' | 'memory-store' | 'markdown-store' | 'goal-loops' | 'mcp-servers' | 'vcs' | 'editors' | 'shell-actions' | 'compute-pools' | 'chat-data' | 'storage-cleanup' | 'computer-use' | 'about'
 
@@ -777,11 +920,9 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
   const localWorkspace = folders.find((folder) => (folder.executionHostId || 'local') === 'local')?.directory || ''
   const discoverProviderModels = useAppStore((s) => s.discoverProviderModels)
   const memoryEnabledDefault = useAppStore((s) => s.memoryEnabledDefault)
-  const memoryLevelDefault = useAppStore((s) => s.memoryLevelDefault)
   const memorySettingsUnconfirmedFields = useAppStore(useShallow((state) => state.memorySettingsUnconfirmedFields ?? []))
   const unconfirmedSettingsLabels = Array.from(new Set(memorySettingsUnconfirmedFields)).flatMap((field) =>
     Object.prototype.hasOwnProperty.call(MEMORY_SETTINGS_FIELD_LABELS, field) ? [MEMORY_SETTINGS_FIELD_LABELS[field]] : [])
-  const setSessionMemoryLevel = useAppStore((s) => s.setSessionMemoryLevel)
   const [memoryPolicySaving, setMemoryPolicySaving] = useState<Record<string, boolean>>({})
   const saveMemoryPolicy = async (key: string, save: () => Promise<boolean>) => {
     if (memoryPolicySaving[key]) return
@@ -793,8 +934,6 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
     } catch { if (ownsFeedback()) reportAppFailure('Could not save the memory policy.', 'Try again.') }
     finally { if (ownsFeedback()) setMemoryPolicySaving((current) => ({ ...current, [key]: false })) }
   }
-  const memoryIdleDelaySeconds = useAppStore((s) => s.memoryIdleDelaySeconds)
-  const memoryRecallBudgetBytes = useAppStore((s) => s.memoryRecallBudgetBytes)
   const goalMaxLoopIterations = useAppStore((s) => s.goalMaxLoopIterations)
   const goalTokenBudget = useAppStore((s) => s.goalTokenBudget)
   const acpSetupInactivityTimeoutSeconds = useAppStore((s) => s.acpSetupInactivityTimeoutSeconds)
@@ -822,7 +961,6 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
   const customThemes = useAppStore(useShallow((s) => s.customThemes))
   const saveCustomTheme = useAppStore((s) => s.saveCustomTheme)
   const deleteCustomTheme = useAppStore((s) => s.deleteCustomTheme)
-  const memoryWorkerBindings = useAppStore(useShallow((s) => s.memoryWorkerBindings))
   const permissionReviewerProviderId = useAppStore((s) => s.permissionReviewerProviderId)
   const permissionReviewerModelId = useAppStore((s) => s.permissionReviewerModelId)
   const memoryLastStatus = useAppStore((s) => s.memoryLastStatus)
@@ -847,7 +985,6 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
   const computerUseAllowedApplications = useAppStore(useShallow((s) => s.computerUseAllowedApplications))
   const activeUamAgents = useAppStore(useShallow((s) => activeSessionId ? s.uamAgentsBySessionId[activeSessionId] ?? [] : []))
   const setMemorySettings = useAppStore((s) => s.setMemorySettings)
-  const openMemoryScanModal = useAppStore((s) => s.openMemoryScanModal)
   const setProviderChatDefaults = useAppStore((s) => s.setProviderChatDefaults)
   const setEditorSettings = useAppStore((s) => s.setEditorSettings)
   const setSessionComputerUseBackend = useAppStore((s) => s.setSessionComputerUseBackend)
@@ -972,6 +1109,9 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
   const shellRef = useRef<ShellActionsHandle>(null)
   const centralRef = useRef<CentralProviderSettingsHandle>(null)
   const voiceRef = useRef<SettingsDraftHandle>(null)
+  const typographyRef = useRef<SettingsDraftHandle>(null)
+  const memorySettingsRef = useRef<SettingsDraftHandle>(null)
+  const computePoolsRef = useRef<SettingsDraftHandle>(null)
   const vcsRef = useRef<SettingsDraftHandle>(null)
   const routingRef = useRef<ExecutionRoutingSettingsHandle>(null)
   const cleanupRef = useRef<SettingsDraftHandle>(null)
@@ -1021,7 +1161,6 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
   const [pendingDelete, setPendingDelete] = useState<{ kind: 'theme' | 'editor'; id: string; name: string } | null>(null)
   // An imported theme whose id matches a saved custom theme waits for Replace or Keep both.
   const [pendingThemeImport, setPendingThemeImport] = useState<{ theme: CustomTheme; existing: CustomTheme } | null>(null)
-  const memoryMenuRef = useRef<HTMLDivElement>(null)
   const editorMenuRef = useRef<HTMLDivElement>(null)
   const cliVersionMenuRef = useRef<HTMLDivElement>(null)
   const popupAnchorsRef = useRef(new Map<string, HTMLButtonElement>())
@@ -1046,6 +1185,9 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
       else leaveCleanup()
     }
     else if (selectedSection === 'routing' && routingRef.current) routingRef.current.requestLeave(next)
+    else if (selectedSection === 'appearance' && typographyRef.current) typographyRef.current.requestLeave(next)
+    else if (selectedSection === 'memory-settings' && memorySettingsRef.current) memorySettingsRef.current.requestLeave(next)
+    else if (selectedSection === 'compute-pools' && computePoolsRef.current) computePoolsRef.current.requestLeave(next)
     else if (selectedSection === 'voice-input' && voiceRef.current) voiceRef.current.requestLeave(next)
     else if (CUSTOM_ACP_ENABLED && selectedSection === `provider:${CUSTOM_ACP_PROVIDER_ID}` && customAcpRef.current) {
       const leaveAvailability = () => providerAvailabilityRef.current ? providerAvailabilityRef.current.requestLeave(next) : next()
@@ -1133,16 +1275,16 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
     const detail = [...result.errors, ...result.warnings][0]
     if (operation === 'export') {
       const text = result.status === 'complete'
-        ? `Exported ${result.exportedCount ?? 0} chats.`
+        ? `Exported ${result.exportedCount ?? 0} chats${detail ? ' with a warning' : ''}.`
         : `Exported ${result.exportedCount ?? 0} of ${result.totalCount} chats.`
-      if (result.status === 'complete') reportAppNotice(text, 'success', { detail: result.folder })
+      if (result.status === 'complete') reportAppNotice(text, detail ? 'warning' : 'success', { detail: detail ? `${detail} Saved in ${result.folder}` : result.folder })
       else reportAppFailure(text, failureDetail(detail || 'The bundle is incomplete.', 'Check the chat data folder and try again.'))
       return
     }
     const text = result.status === 'complete'
-      ? `Imported ${result.importedCount ?? 0} chats${result.renamedCount ? `; ${result.renamedCount} were given new IDs` : ''}.`
+      ? `Imported ${result.importedCount ?? 0} chats${detail ? ' with a warning' : ''}${result.renamedCount ? `; ${result.renamedCount} were given new IDs` : ''}.`
       : `Imported ${result.importedCount ?? 0} of ${result.totalCount} chats${result.renamedCount ? `; ${result.renamedCount} were given new IDs` : ''}.`
-    if (result.status === 'complete') reportAppNotice(text, 'success')
+    if (result.status === 'complete') reportAppNotice(text, detail ? 'warning' : 'success', { detail })
     else reportAppFailure(text, failureDetail(detail || 'Some chats could not be imported.', 'Check the chat data folder and try again.'))
   }
 
@@ -1255,7 +1397,8 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if (e.defaultPrevented) return
+      // While text is being composed, Escape cancels the composition; that keypress belongs to the field.
+      if (e.defaultPrevented || e.isComposing) return
       const dialogs = document.querySelectorAll<HTMLElement>('[aria-modal="true"]')
       const top = dialogs.item(dialogs.length - 1)
       if (top && top !== dialogRef.current && !top.hasAttribute('data-settings-owned-overlay')) return
@@ -1290,14 +1433,13 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
     }
     window.addEventListener('keydown', handler)
     return () => window.removeEventListener('keydown', handler)
-  }, [isMarkdownStoreOpen, mcpDraftDirty, openCliVersionMenu, openMemoryMenu, remotePreview, selectedSection, themeDraft, themeDirty, themeSaving, themeExit, pendingDelete, editorSaving, editorExit, editorDirty, confirmDiscard, setSettingsOpen])
+  }, [isMarkdownStoreOpen, mcpDraftDirty, openCliVersionMenu, openMemoryMenu, remotePreview, selectedSection, themeDraft, themeDirty, themeSaving, themeExit, pendingDelete, editorSaving, editorExit, editorDirty, importFiltersDirty, remoteHostOptionsDirty, mcpSaving, remoteBusy, confirmDiscard, setSettingsOpen])
 
   useEffect(() => {
     const handler = (event: MouseEvent) => {
       const target = event.target
       if (!(target instanceof Node)) return
       if (target instanceof Element && target.closest('[data-viewport-menu]')) return
-      if (!memoryMenuRef.current?.contains(target)) setOpenMemoryMenu(null)
       if (!cliVersionMenuRef.current?.contains(target)) setOpenCliVersionMenu(null)
     }
     document.addEventListener('mousedown', handler)
@@ -1315,15 +1457,6 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
   useEffect(() => {
     if (activeSessionId) void refreshUamAgents(activeSessionId)
   }, [activeSessionId, refreshUamAgents])
-
-  const updateMemoryBinding = (providerId: string, binding: MemoryWorkerBinding) => {
-    void setMemorySettings({
-      memoryWorkerBindings: {
-        ...memoryWorkerBindings,
-        [providerId]: binding,
-      },
-    })
-  }
 
   const defaultsForProvider = (provider: Provider): ProviderChatDefaults => {
     const saved = providerChatDefaults[provider.id]
@@ -2047,9 +2180,9 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
               title="Manage themes"
               control={
                 <div className="flex flex-wrap justify-end gap-1">
-                  <IconButton icon={<Plus size={15}/>} label="Add theme" onClick={() => startNewTheme()}/>
-                  <IconButton icon={<Copy size={15}/>} label="Copy theme" onClick={cloneCurrentTheme}/>
-                  <IconButton icon={<Pencil size={15}/>} label={selectedCustomTheme ? 'Edit theme' : 'Clone built-in theme to edit'} onClick={() => { if (selectedCustomTheme) { setThemeDraft({...selectedCustomTheme,colors:{...selectedCustomTheme.colors}}); setThemeStep(0) } else cloneCurrentTheme() }}/>
+                  <IconButton icon={<Plus size={15}/>} label="Add theme" onClick={() => requestSectionExit(() => startNewTheme())}/>
+                  <IconButton icon={<Copy size={15}/>} label="Copy theme" onClick={() => requestSectionExit(cloneCurrentTheme)}/>
+                  <IconButton icon={<Pencil size={15}/>} label={selectedCustomTheme ? 'Edit theme' : 'Clone built-in theme to edit'} onClick={() => requestSectionExit(() => { if (selectedCustomTheme) { setThemeDraft({...selectedCustomTheme,colors:{...selectedCustomTheme.colors}}); setThemeStep(0) } else cloneCurrentTheme() })}/>
                   <IconButton icon={<Trash2 size={15}/>} label="Delete theme" variant="danger" disabled={!selectedCustomTheme} onClick={() => selectedCustomTheme && setPendingDelete({kind:'theme',id:selectedCustomTheme.id,name:selectedCustomTheme.name})}/>
                   <IconButton icon={<Upload size={15}/>} label="Import theme" onClick={() => themeImportRef.current?.click()}/>
                   <IconButton icon={<Download size={15}/>} label="Export theme" disabled={!selectedCustomTheme} onClick={exportSelectedTheme}/>
@@ -2108,7 +2241,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
               control={<Switch hideLabel label="Allow work sections to collapse" checked={collapsibleWorkSections} onChange={(event) => setCollapsibleWorkSections(event.target.checked)} />}
             />
           </SettingsSection>
-          <TypographySettings />
+          <TypographySettings ref={typographyRef} />
           <AppearanceDisplaySettings />
         </div>
       )
@@ -2926,86 +3059,9 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
     }
 
     if (selectedSection === 'memory-settings') {
-      const activeSession = sessions.find((session) => session.id === activeSessionId)
-      const activeLevelInForce = activeSession && memoryLevelInForce(activeSession, memoryLevelDefault)
       return (
         <div className="grid gap-0">
-          <SettingsSection title="Memory defaults">
-            <SettingRow
-              title="Default memory level"
-              description={MEMORY_POLICY_CHOICES.find((option) => option.id === memoryLevelDefault)?.detail}
-              control={
-                <MenuSelect
-                  label="Default memory level"
-                  value={memoryLevelDefault}
-                  disabled={memoryPolicySaving.app}
-                  options={MEMORY_POLICY_CHOICES.filter((option) => option.id !== 'default').map((option) => ({ value: option.id, label: option.label, description: option.detail }))}
-                  onChange={(level) => void saveMemoryPolicy('app', () => setMemorySettings({ memoryLevelDefault: level as MemoryLevel }))}
-                />
-              }
-            />
-            
-            <Reveal open={activeSession !== undefined}><SettingRow title="Current chat memory" description="Default follows the parent chat or the provider policy."
-              status={memoryPolicySaving.chat ? 'Saving…' : activeSession?.memoryLevel && activeSession.memoryLevel !== activeLevelInForce
-                ? `In force now: ${MEMORY_POLICY_CHOICES.find((option) => option.id === activeLevelInForce)?.label}` : undefined}
-              control={<MenuSelect label="Current chat memory policy" value={activeSession?.memoryLevel ?? 'default'} disabled={memoryPolicySaving.chat}
-                options={MEMORY_POLICY_CHOICES.map((option) => ({ value: option.id, label: option.label, description: option.detail }))}
-                onChange={(level) => { if (activeSessionId) void saveMemoryPolicy('chat', () => setSessionMemoryLevel(activeSessionId, level as MemoryLevel)) }} />}>
-
-            </SettingRow></Reveal>
-            <SettingRow
-              title="Idle delay"
-              description="Idle time before a chat's memory is processed."
-              control={
-                <NumberField label="Idle delay (seconds)" value={memoryIdleDelaySeconds} min={MIN_MEMORY_IDLE_DELAY_SECONDS} max={MAX_MEMORY_IDLE_DELAY_SECONDS} unit="seconds"
-                  onCommit={(value) => void setMemorySettings({ memoryIdleDelaySeconds: value })} />
-              }
-            />
-            <SettingRow
-              title="Recall budget"
-              description="Most saved memory added to each prompt."
-              control={
-                <NumberField label="Recall budget (bytes)" value={memoryRecallBudgetBytes} min={MIN_MEMORY_RECALL_BUDGET_BYTES} max={MAX_MEMORY_RECALL_BUDGET_BYTES} step={256} unit="bytes"
-                  onCommit={(value) => void setMemorySettings({ memoryRecallBudgetBytes: value })} />
-              }
-            />
-            <SettingRow
-              title="Scan current chats"
-              description="Choose chats to extract memories from older history."
-              control={<Button size="sm" variant="secondary" leadingIcon={<Search size={14} />} onClick={() => void openMemoryScanModal()}>Scan chats</Button>}
-            />
-          </SettingsSection>
-
-          <SettingsSection title="Memory workers">
-            <div ref={memoryMenuRef}>
-              {providers.filter((provider) => providerSupportsTextWorkers(provider.id)).map((provider) => {
-                const binding = memoryWorkerBindings[provider.id] ?? { workerProviderId: provider.id, workerModelId: '' }
-                const workerProvider = providers.find((candidate) => candidate.id === binding.workerProviderId) ?? provider
-                const workerSession = latestLocalProviderSession(sessions, binding.workerProviderId)
-                const workerWorkspace = workerSession?.workspaceDirectory || localWorkspace
-                const workerAcp = (workerSession ? acpBindings[workerSession.id] : undefined)
-                  ?? providerModelCatalogs.find((catalog) => (catalog.executionHostId || 'local') === 'local' && catalog.providerId === binding.workerProviderId && workspaceKey(catalog.workspaceDirectory) === workspaceKey(workerWorkspace))
-                const modelOptions = memoryModelOptions(workerProvider, binding.workerProviderId, binding.workerModelId, workerAcp?.availableModels)
-                return (
-                  <SettingRow
-                    key={provider.id}
-                    icon={<ProviderLogo providerId={provider.id} />}
-                    title={`${providerDisplayName(provider, provider.id)} chats`}
-                    control={
-                    <div className="grid grid-cols-2 gap-2" style={{ width: 380 }}>
-                      <MenuSelect label={`${providerDisplayName(provider, provider.id)} memory worker provider`} value={binding.workerProviderId}
-                        options={providers.filter((candidate) => providerSupportsTextWorkers(candidate.id)).map((candidate) => ({ value: candidate.id, label: providerDisplayName(candidate, candidate.id), icon: <ProviderLogo providerId={candidate.id} /> }))}
-                        onChange={(workerProviderId) => updateMemoryBinding(provider.id, { workerProviderId, workerModelId: '' })} />
-                      <MenuSelect label={`${providerDisplayName(provider, provider.id)} memory worker model`} value={binding.workerModelId}
-                        options={modelOptions.map((option) => ({ value: option.id, label: option.label, description: option.detail }))}
-                        onChange={(workerModelId) => updateMemoryBinding(provider.id, { ...binding, workerModelId })} />
-                    </div>
-                    }
-                  />
-                )
-              })}
-            </div>
-          </SettingsSection>
+          <MemorySettingsControls ref={memorySettingsRef} providers={providers} />
 
           {/* The last run and its log are their own card after the workers, so a failure is a row status, not inline text. */}
           <Reveal open={Boolean(memoryLastStatus) || hasWorkerLog}><SettingsSection title="Last worker log">
@@ -3224,7 +3280,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
       )
     }
 
-    if (selectedSection === 'compute-pools') return <ComputePoolsSettings />
+    if (selectedSection === 'compute-pools') return <ComputePoolsSettings ref={computePoolsRef} />
     if (selectedSection === 'shell-actions') {
       return <ShellActionsSettings ref={shellRef}/>
     }

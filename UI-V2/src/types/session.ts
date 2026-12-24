@@ -114,6 +114,8 @@ export interface Session {
   modelId?: string
   reviewerModelId?: string
   reasoningEffort?: string
+  /** Provider options chosen for this chat, such as OpenCode effort (option id to value); sent when its session starts. */
+  providerOptionChoices?: Record<string, string>
   serviceTier?: string
   serviceTierExplicit?: boolean
   approvalMode?: string

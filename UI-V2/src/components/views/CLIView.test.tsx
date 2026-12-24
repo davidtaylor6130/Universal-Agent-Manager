@@ -128,6 +128,32 @@ describe('CLIView', () => {
     host.remove()
   })
 
+  it('keeps a typed answer when CLI View is left and opened again', async () => {
+    const session = { id: 'native-chat', name: 'Native', providerId: 'gemini-cli', folderId: null, createdAt: new Date(0), updatedAt: new Date(0), viewMode: 'cli' as const }
+    useAppStore.setState({ sessions: [session], providers: [{ id: 'gemini-cli', name: 'Gemini CLI', shortName: 'Gemini', color: '#8ab4ff', description: '', outputMode: 'cli', supportsCli: true, supportsStructured: true, structuredProtocol: 'gemini-acp' }], acpBindingBySessionId: { 'native-chat': {
+      pendingUserInput: { status: 'pending', requestId: 'uam-control:kept', itemId: 'question', questions: [
+        { id: 'note', header: 'Note', question: 'Which note?', options: [], isOther: true, isSecret: false },
+      ] },
+    } } })
+    const open = async () => {
+      const host = document.createElement('div')
+      document.body.appendChild(host)
+      const root = createRoot(host)
+      await act(async () => root.render(<CLIView session={session} />))
+      await act(async () => Array.from(host.querySelectorAll('button')).find((button) => button.textContent?.includes('Answer questions'))!.click())
+      return { field: () => document.body.querySelector<HTMLInputElement>('input[aria-label="Which note?"]')!, leave: async () => { await act(async () => root.unmount()); host.remove() } }
+    }
+    let view = await open()
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(view.field(), 'Half a note')
+      view.field().dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await view.leave()
+    view = await open()
+    expect(view.field().value).toBe('Half a note')
+    await view.leave()
+  })
+
   it('scopes late cleanup to its old attachment after a replacement view mounts', async () => {
     const requests: Array<{ action: string; payload?: Record<string, unknown> }> = []
     let resolveStart: ((response: string) => void) | null = null
@@ -364,6 +390,30 @@ describe('CLIView', () => {
       })
       expect(useAppStore.getState().cliBindingBySessionId['chat-1']?.startupTime).toBe(2)
       expect(xtermState.writesByInstance[0]).toHaveLength(0)
+    } finally {
+      act(() => root.unmount())
+      host.remove()
+    }
+  })
+
+  it('shows the wait for a free slot from the start reply and clears it once the terminal runs', async () => {
+    ;(window as TestWindow).cefQuery = ({ request, onSuccess }) => onSuccess(JSON.parse(request).action === 'startCliTerminal'
+      ? JSON.stringify({ terminalId: 'term-1', startupTime: 0, sourceChatId: 'chat-1', running: false, lifecycleState: 'stopped', turnState: 'idle', lastError: '', hostAdmissionWait: { message: '8 of 8 agents are running on this computer. This one starts when one finishes.', runAnyway: true } })
+      : '{}')
+    useAppStore.setState({ providers: [{ id: 'gemini-cli', name: 'Gemini CLI', shortName: 'Gemini', color: '#8ab4ff', description: '', outputMode: 'cli', supportsCli: true, supportsStructured: true, structuredProtocol: 'gemini-acp' }] })
+    const session = { id: 'chat-1', name: 'Gemini Session', providerId: 'gemini-cli', viewMode: 'cli' as const, folderId: null, createdAt: new Date(), updatedAt: new Date() }
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    try {
+      await act(async () => { root.render(<CLIView session={session} />); await new Promise((resolve) => setTimeout(resolve, 0)) })
+      const notice = () => host.querySelector('[data-testid="cli-host-admission-wait"]')
+      expect(notice()?.textContent).toContain('8 of 8 agents are running on this computer. This one starts when one finishes.')
+      expect(notice()?.textContent).toContain('Run anyway')
+      act(() => useAppStore.getState().setCliBinding('chat-1', { startupTime: 5, running: true }))
+      expect(notice()).toBeNull()
+      act(() => useAppStore.getState().setCliBinding('chat-1', { running: false }))
+      expect(notice()).toBeNull()
     } finally {
       act(() => root.unmount())
       host.remove()

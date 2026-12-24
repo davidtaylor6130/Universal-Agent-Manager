@@ -22,14 +22,10 @@ import type { CEFResponse } from '../../ipc/cefBridge'
 import { sendWhenRemoteStopSettles, sendToCEF, isCefContext, createRequestId } from '../../ipc/cefBridge'
 import { COMPUTER_USE_ENABLED, SSH_ENABLED } from '../../config/buildFeatures'
 import {
-  CLAUDE_CLI_PROVIDER_ID,
   CODEX_CLI_PROVIDER_ID,
   COPILOT_CLI_PROVIDER_ID,
+  BUILT_IN_PROVIDERS,
   DEFAULT_PROVIDER_ID,
-  GEMINI_CLI_PROVIDER_ID,
-  OPENCODE_CLI_PROVIDER_ID,
-  SUPPORTED_CLI_PROVIDER_IDS,
-  fallbackProviderForId,
   normalizeCliProviderIdAlias,
   permissionTierForProvider,
   providerCapabilities,
@@ -118,18 +114,6 @@ const initialSessions: Session[] = [
     updatedAt: new Date(),
   },
 ]
-
-function initialProvider(providerId: string, color: string): Provider {
-  return { ...fallbackProviderForId(providerId), color }
-}
-
-const initialProviders: Provider[] = [
-  initialProvider(GEMINI_CLI_PROVIDER_ID, '#f97316'),
-  initialProvider(CODEX_CLI_PROVIDER_ID, '#0ea5e9'),
-  initialProvider(CLAUDE_CLI_PROVIDER_ID, '#7c3aed'),
-  initialProvider(OPENCODE_CLI_PROVIDER_ID, '#14b8a6'),
-  initialProvider(COPILOT_CLI_PROVIDER_ID, '#22c55e'),
-].filter((provider) => SUPPORTED_CLI_PROVIDER_IDS.includes(provider.id))
 
 let sessionCounter = 10
 
@@ -632,7 +616,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
     chatHistoryErrorWasRefreshBySessionId: {} as Record<string, boolean>,
     chatHistoryReadBySessionId: {} as Record<string, { requestId: string; birth: number; refreshNative?: boolean }>,
     chatHistoryPageBySessionId: {} as Record<string, AcceptedHistoryPage>,
-    providers: inCef ? [] : initialProviders,
+    providers: inCef ? [] : BUILT_IN_PROVIDERS,
     cliBindingBySessionId: {} as Record<string, CliBinding>,
     acpBindingBySessionId: {} as Record<string, AcpBinding>,
     providerModelCatalogs: [] as ProviderModelCatalog[],
@@ -679,6 +663,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
     svnUpdateBeforeChat: false,
     svnRepositoryLayouts: [],
     svnGitMirrorWorkspaces: [],
+    vcsWorkspaceChoices: [],
     gitPortMethod: 'patch' as VcsStorageSettings['gitPortMethod'],
     worktreeCleanupEnabled: true,
     worktreeRetentionDays: 14,
@@ -1820,6 +1805,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
           ? data.previewed.flatMap((row) => isRecord(row) && typeof row.path === 'string' ? [{ action: stringOr(row.action), path: row.path }] : [])
           : [],
         skipped: Array.isArray(data.skipped) ? data.skipped.filter((path): path is string => typeof path === 'string' && path.length > 0) : [],
+        revisionsLeft: data.revisionsLeft === true,
       }
     },
 
@@ -3068,6 +3054,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
         const existingBinding = state.cliBindingBySessionId[sessionId]
         const resolvedTerminalId = binding.terminalId ?? existingBinding?.terminalId ?? ''
         const startupTime = binding.startupTime ?? (resolvedTerminalId === existingBinding?.terminalId ? existingBinding?.startupTime : undefined)
+        const sameLaunch = resolvedTerminalId === existingBinding?.terminalId && startupTime === existingBinding?.startupTime
         const running = binding.running ?? existingBinding?.running ?? false
         const turnState = binding.turnState ?? existingBinding?.turnState ?? 'idle'
         const processing = binding.processing ?? existingBinding?.processing ?? false
@@ -3104,6 +3091,9 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
           cliBindingBySessionId: {
             ...state.cliBindingBySessionId,
             [sessionId]: {
+              // An answer about the same launch keeps what native state already reported, such as a wait for a free slot.
+              ...(sameLaunch ? existingBinding : {}),
+              hostAdmissionWait: running ? undefined : 'hostAdmissionWait' in binding ? binding.hostAdmissionWait : sameLaunch ? existingBinding?.hostAdmissionWait : undefined,
               terminalId: resolvedTerminalId,
               startupTime,
               boundChatId: binding.boundChatId ?? existingBinding?.boundChatId ?? sessionId,
@@ -3545,14 +3535,22 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       return Boolean(response.data?.started || response.data?.pending || response.data?.current)
     },
 
-    setAcpConfigOption: async (sessionId: string, configId: string, value: string): Promise<boolean> => {
+    setAcpConfigOption: async (sessionId: string, configId: string, value: string, onFailure?: (reason: string) => void): Promise<boolean> => {
       const option = get().acpBindingBySessionId[sessionId]?.configOptions?.find((candidate) => candidate.id === configId)
-      if (!option || !option.options.some((choice) => choice.value === value)) return false
-      if (!isCefContext()) return false
+      const title = `${option?.name || configId} was not changed`
+      if (!option || !option.options.some((choice) => choice.value === value)) {
+        reportRefusal(title, 'The provider no longer offers that choice.', onFailure)
+        return false
+      }
+      if (!isCefContext()) {
+        set((state) => ({ sessions: state.sessions.map((session) => session.id === sessionId ? { ...session, providerOptionChoices: { ...session.providerOptionChoices, [configId]: value } } : session) }))
+        return true
+      }
       const response = await sendToCEF({
         action: 'setAcpConfigOption',
         payload: { chatId: sessionId, configId, value },
       })
+      if (!response.ok) reportRefusal(title, response.error, onFailure)
       return response.ok
     },
 
