@@ -231,7 +231,7 @@ namespace
 					    uam::AcpQueuedUserPromptState queued;
 					    queued.text = text;
 					    queued.native_input_id = id;
-					    std::ranges::find(state.chats, chat_id, &ChatSession::id)->acp_queued_prompts.push_back(std::move(queued));
+					    state.chats.Edit(*std::ranges::find(state.chats, chat_id, &ChatSession::id)).acp_queued_prompts.push_back(std::move(queued));
 				    }
 				    return true;
 			    },

@@ -1,5 +1,5 @@
 import type { OrganizationChange, ResourceMembership } from '../../types/organization'
-import { reportAppFailure } from '../../utils/appFailure'
+import { failureDetail, reportAppFailure } from '../../utils/appFailure'
 import { sanitizeCustomIcon, type CustomIcon, type CustomIconInput, type CustomIconTarget } from '../../types/customIcon'
 import { createRequestId, isCefContext, sendToCEF } from '../../ipc/cefBridge'
 import type { ResourceCollection, ResourceReference, ResourceReferenceType } from '../../types/resourceCollection'
@@ -158,7 +158,11 @@ export function createResourceCollectionsSlice(set: ZustandSet, get: ZustandGet)
         })
         if (!isLatestPendingRequest(requestKey, response.requestId)) return false
         clearPendingRequest(requestKey, response.requestId)
-        if (!response.ok) return false
+        if (!response.ok) {
+          // Reported here because only this branch is a failure; the other false results mean a newer rename won.
+          reportAppFailure(`The collection “${previous.name}” was not renamed. ${failureDetail(response.error) || 'Try again.'}`, '')
+          return false
+        }
         // A state push (another window or a paired phone) may already contain a later authoritative rename.
         const current = get().resourceCollections.find((item) => item.id === collectionId)
         if (!current || (current.name !== previous.name && current.name !== normalized)) return false

@@ -1,4 +1,4 @@
-import { useRef } from 'react'
+import { useEffect, useRef } from 'react'
 import type { ReactNode } from 'react'
 import { TriangleAlert } from 'lucide-react'
 import { Button } from './Button'
@@ -18,7 +18,9 @@ export interface ConfirmDialogProps {
   label?: string
   tone?: 'danger' | 'primary' | 'neutral'
   busy?: boolean
-  error?: string
+  /** The action goes on without the dialog: while busy, Cancel reads Close and it, Escape and backdrop clicks close the dialog. */
+  background?: boolean
+  error?: ReactNode
   /** Defaults to Cancel. */
   cancelLabel?: string
   /** Optional middle action between cancel and confirm. */
@@ -34,13 +36,17 @@ export interface ConfirmDialogProps {
 }
 
 /** Small alert dialog for confirming a (usually destructive) action, built on Dialog. Escape cancels while idle unless dismissible is false. */
-export function ConfirmDialog({ open, title, children, confirmLabel, onConfirm, onCancel, onDismiss, label, tone = 'danger', busy = false, error, cancelLabel = 'Cancel', secondaryAction, dismissible = true, confirmDisabled = false, settingsOwned = false, returnFocusTo }: ConfirmDialogProps) {
+export function ConfirmDialog({ open, title, children, confirmLabel, onConfirm, onCancel, onDismiss, label, tone = 'danger', busy = false, background = false, error, cancelLabel = 'Cancel', secondaryAction, dismissible = true, confirmDisabled = false, settingsOwned = false, returnFocusTo }: ConfirmDialogProps) {
   const cancelRef = useRef<HTMLButtonElement>(null)
+  const locked = busy && !background
+  // The pressed confirm button is disabled while the action runs; Close is what the keyboard can use next.
+  useEffect(() => { if (open && busy && background) cancelRef.current?.focus() }, [open, busy, background])
   return (
     <Dialog
       open={open}
       role="alertdialog"
       size="sm"
+      className="uam-dialog--confirm"
       title={title}
       label={label ?? title}
       description={children}
@@ -48,13 +54,13 @@ export function ConfirmDialog({ open, title, children, confirmLabel, onConfirm, 
       iconClassName={tone === 'danger' ? 'uam-dialog__icon--danger' : undefined}
       closeButton={false}
       onClose={onDismiss ?? onCancel}
-      busy={busy}
+      busy={locked}
       dismissible={dismissible}
       settingsOwned={settingsOwned}
       initialFocusRef={cancelRef}
       returnFocusTo={returnFocusTo}
       actions={<>
-        <Button ref={cancelRef} size="sm" disabled={busy} onClick={onCancel}>{cancelLabel}</Button>
+        <Button ref={cancelRef} size="sm" disabled={locked} onClick={onCancel}>{busy && background ? 'Close' : cancelLabel}</Button>
         {secondaryAction && <Button size="sm" disabled={busy} onClick={secondaryAction.onClick}>{secondaryAction.label}</Button>}
         <Button size="sm" variant={tone === 'neutral' ? 'secondary' : tone} loading={busy} disabled={confirmDisabled} onClick={onConfirm}>{confirmLabel}</Button>
       </>}

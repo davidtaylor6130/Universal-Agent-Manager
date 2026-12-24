@@ -6,8 +6,10 @@
 #include "common/runtime/acp/acp_content.h"
 #include "common/runtime/acp/acp_json_rpc.h"
 #include "common/runtime/acp/acp_protocol_methods.h"
+#include "common/runtime/acp/acp_session_runtime.h"
 #include "common/utils/string_utils.h"
 
+#include <algorithm>
 #include <cctype>
 #include <initializer_list>
 #include <string>
@@ -194,6 +196,44 @@ std::string ProviderApprovalModeId(const AcpSessionState& session, const std::st
 		}
 	}
 	return ProviderRuntimeRegistry::ResolveById(session.provider_id).OnAcpMapApprovalModeId(mode_id);
+}
+
+void SetReportedAcpMode(AcpSessionState& session, const std::string& provider_mode_id)
+{
+	namespace modes = uam::approval_modes;
+	session.current_mode_id = AppApprovalModeId(provider_mode_id);
+	if (!ProviderRuntimeRegistry::ResolveById(session.provider_id).AcpUsesOnlyAdvertisedModes()) return;
+	// Autopilot by its older name; it must not pass for the agent's normal mode.
+	if (provider_mode_id == modes::kLegacyYoloApprovalMode) session.current_mode_id = modes::kAcpAutopilotMode;
+	if (session.current_mode_id != modes::kPlanApprovalMode && session.current_mode_id != modes::kAcceptEditsApprovalMode && session.current_mode_id != modes::kAcpAutopilotMode)
+		session.agent_own_mode_id = provider_mode_id;
+}
+
+AcpModeTarget ResolveAcpModeTarget(const AcpSessionState& session, const std::string& mode_id)
+{
+	namespace modes = uam::approval_modes;
+	if (!ProviderRuntimeRegistry::ResolveById(session.provider_id).AcpUsesOnlyAdvertisedModes())
+		return {ProviderApprovalModeId(session, mode_id), {}};
+	if (session.current_mode_id == mode_id) return {};
+
+	const auto advertised = [&session](std::string_view id) -> std::string
+	{
+		const auto mode = std::ranges::find(session.available_modes, id, &AcpModeState::id);
+		return mode == session.available_modes.end() ? std::string{} : mode->provider_id;
+	};
+	if (std::string target = advertised(mode_id); !target.empty()) return {std::move(target), {}};
+	if (mode_id == modes::kPlanApprovalMode) return {{}, std::string(kAgentHasNoPlanMode)};
+	// Default and Accept Edits need no mode of their own: the agent works in its own mode and UAM answers its permission
+	// requests. Only Plan, Accept Edits and autopilot are left, for a mode known to be the agent's own; another listed
+	// mode might allow more than the chat does, so it is never guessed.
+	const bool in_autopilot = session.current_mode_id == modes::kAcpAutopilotMode;
+	const bool accepts_edits = session.current_mode_id == modes::kAcceptEditsApprovalMode;
+	if (!in_autopilot && !accepts_edits && session.current_mode_id != modes::kPlanApprovalMode) return {};
+	if (std::string target = advertised(modes::kDefaultApprovalMode); !target.empty()) return {std::move(target), {}};
+	if (!session.agent_own_mode_id.empty()) return {session.agent_own_mode_id, {}};
+	if (in_autopilot) return {{}, std::string(kAgentStaysInAutopilot)};
+	if (accepts_edits) return {{}, std::string(kAgentStaysInAcceptEdits)};
+	return {};
 }
 
 } // namespace uam::acp_detail

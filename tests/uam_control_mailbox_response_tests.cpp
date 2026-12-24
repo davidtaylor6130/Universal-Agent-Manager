@@ -316,13 +316,14 @@ namespace
 		std::string error;
 		std::string output;
 
-		explicit WaitProxyFixture(bool resumed = false, const std::string& hidden_tools = {})
+		explicit WaitProxyFixture(bool resumed = false, const std::string& hidden_tools = {}, bool held_notice = false)
 		{
 			fs::create_directories(capability / "requests");
 			fs::create_directories(capability / "responses");
 			std::vector<std::pair<std::string, std::string>> environment{{"UAM_CONTROL_CAPABILITY_DIR", capability.string()}};
 			if (resumed) environment.emplace_back("UAM_CONTROL_RESUMED", "1");
 			if (!hidden_tools.empty()) environment.emplace_back("UAM_CONTROL_HIDDEN_TOOLS", hidden_tools);
+			if (held_notice) environment.emplace_back("UAM_CONTROL_HELD_NOTICE", "1");
 			UAM_ASSERT(service.StartStdioProcess(process, temp.root,
 			    {service.ResolveCurrentExecutablePath().string(), "--uam-test-control-mcp"}, &error, environment));
 		}
@@ -650,4 +651,27 @@ UAM_TEST(UamControlStdioWaitQueueOverflowAbortsWithoutReaderJoin)
 	fixture.Reply(cancel);
 	fixture.Exit(2); // Writer remains open; a blocked getline/thread join cannot pass.
 	UAM_ASSERT(!fixture.Read().has_value());
+}
+
+UAM_TEST(ControlToolServerTellsAHostRelayWhenACallWaitsForTheUser)
+{
+	for (const bool relayed : {true, false})
+	{
+		WaitProxyFixture fixture(false, {}, relayed);
+		(void)fixture.Initialize();
+		fixture.Call("cancel-1", "agent_cancel", {{"runId", "11111111-1111-4111-8111-111111111111"}});
+		const nlohmann::json request = fixture.Take("agent_cancel");
+		UAM_ASSERT(uam::io::WriteTextFile(fixture.capability / "responses" / (request.at("requestId").get<std::string>() + ".held"), "held"));
+		std::optional<nlohmann::json> notice;
+		const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(relayed ? 3000 : 300);
+		while (!notice && std::chrono::steady_clock::now() < end)
+		{
+			notice = fixture.Read();
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		}
+		UAM_ASSERT_EQ(notice.has_value(), relayed);
+		if (notice) UAM_ASSERT_EQ(*notice, (nlohmann::json{{"jsonrpc", "2.0"}, {"method", "notifications/uam_held"}, {"params", {{"requestId", "cancel-1"}}}}));
+		fixture.Reply(request, {{"cancelled", true}});
+		UAM_ASSERT_EQ(fixture.Native("cancel-1")["result"]["isError"], nlohmann::json(false));
+	}
 }

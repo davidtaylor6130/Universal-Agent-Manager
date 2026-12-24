@@ -27,7 +27,9 @@ namespace uam::usage
 		    AccountAllowanceClock clock = [] { return std::chrono::steady_clock::now(); });
 		~AccountAllowanceService();
 		// allow_prompt=false keeps an explicit refresh silent, as for phone requests when Phone settings disallow Keychain prompts.
-		nlohmann::json Query(std::string_view execution_host_id = "local", bool refresh = false, bool allow_prompt = true);
+		// A failed sign-in stops automatic reads. turn_finished_provider has just finished a turn, so its login may work again:
+		// that provider alone may be read again, silently and no more often than any other automatic read.
+		nlohmann::json Query(std::string_view execution_host_id = "local", bool refresh = false, bool allow_prompt = true, std::string_view turn_finished_provider = {});
 		/// One provider's cached row on this computer, exactly as Query reports it, without requesting a read. Null when the
 		/// provider is unknown or not turned on here, so an agent tool never starts an account read or a Keychain prompt.
 		nlohmann::json CachedRow(std::string_view provider_id);

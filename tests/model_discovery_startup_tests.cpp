@@ -1229,3 +1229,16 @@ UAM_TEST(PerformanceStartupModelDiscoveryOnLargeInstall)
 	UAM_ASSERT_EQ(fixture.launched.size(), std::size_t{4});
 	UAM_ASSERT_EQ(fixture.launched[3].workspace_directory, uam::paths::PortablePathString(fs::weakly_canonical(fixture.temp.root / "worktrees" / "worktree-0")));
 }
+
+UAM_TEST(ModelDiscoveryLaunchFailureOfAnyKindIsCleanedUpBeforeReturning)
+{
+	// Checked in the source: a launch that gets far enough to throw could otherwise start an installed provider.
+	const std::string source = ReadFile(fs::path(__FILE__).parent_path().parent_path() / "src/common/runtime/acp/acp_session_runtime.cpp");
+	const std::size_t begin = source.find("session.ephemeral_model_discovery = true;");
+	const std::size_t guarded = source.find("try", begin);
+	const std::size_t launch = source.find("StartAcpProcessForChat(app, session, discovery_chat, error_out)", begin);
+	const std::size_t caught = source.find("catch (const std::exception& exception)", launch);
+	const std::size_t cleanup = source.find("app.model_discovery_chats.erase(", launch);
+	UAM_ASSERT(begin != std::string::npos && launch != std::string::npos && cleanup != std::string::npos);
+	UAM_ASSERT(guarded < launch && launch < caught && caught < cleanup);
+}

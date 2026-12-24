@@ -16,6 +16,7 @@
 #include "app/transcript_retention_service.h"
 #include "app/startup_native_import_service.h"
 #include "app/runtime_orchestration_internal.h"
+#include "app/worktree_launch_preparation_service.h"
 #include "common/paths/workspace_root.h"
 #include "app/uam_control_service.h"
 #include "cef/state_serializer.h"
@@ -1050,6 +1051,60 @@ UAM_TEST(RemoteWorkspaceDirectoryChangeRepointsSubdirectoryChatsWithNativeReset)
 	UAM_ASSERT_EQ(app.status_line, std::string("Folder settings saved. 1 chat in this workspace uses a directory outside the old folder and was left unchanged."));
 }
 
+UAM_TEST(RemoteWorkspaceDirectoryChangeIsRefusedWhileAChatHasAWorktreeOnTheHost)
+{
+	TempDir temp("uam-remote-workspace-move-worktree");
+	uam::AppState app;
+	app.data_root = temp.root;
+	app.folders = {{"homelab", "Homelab", "/srv/homelab", false, "ssh-homelab"}};
+	ExecutionHost host;
+	host.id = "ssh-homelab"; host.ssh_alias = "homelab"; host.platform = "linux";
+	app.settings.execution_hosts.push_back(host);
+	ChatSession plain = WorkspaceMoveChat("remote-plain", "homelab", "/srv/homelab");
+	plain.provider_id.clear();
+	plain.execution_host_id = "ssh-homelab";
+	plain.native_session_id = "previous-native";
+	ChatSession isolated = plain;
+	isolated.id = "remote-isolated";
+	isolated.title = "Login page";
+	isolated.workspace_isolation_kind = uam::paths::kGitWorktreeIsolationKind;
+	isolated.workspace_source_directory = "/srv/homelab";
+	isolated.workspace_worktree_directory = "/srv/uam-worktree-1";
+	isolated.workspace_branch_name = "uam/1";
+	isolated.workspace_base_ref = std::string(40, 'a');
+	// Creation was interrupted: the chat does not name its worktree yet, only the saved record does.
+	ChatSession interrupted = plain;
+	interrupted.id = "remote-interrupted";
+	interrupted.title = "Search box";
+	interrupted.workspace_isolation_kind = uam::paths::kPendingGitWorktreeIsolationKind;
+	fs::create_directories(temp.root / ".worktree-launch");
+	const fs::path record = temp.root / ".worktree-launch" / (uam::hashing::Hex64(uam::hashing::Fnv1a64(interrupted.id)) + "-1.json");
+	UAM_ASSERT(uam::io::WriteTextFile(record, "{}"));
+	app.chats = {plain, isolated, interrupted};
+	const std::vector<ChatSession> before = app.chats;
+
+	UAM_ASSERT(!RenameFolderById(app, "homelab", "Homelab", "/srv/moved"));
+	UAM_ASSERT_EQ(app.status_line, std::string("The workspace was kept because these chats have a worktree made from the current folder on the host: \"Login page\", \"Search box\". Add the new folder as another workspace for new chats, or delete these chats first."));
+	UAM_ASSERT_EQ(app.folders.front().directory, std::string("/srv/homelab"));
+	for (std::size_t index = 0; index < before.size(); ++index)
+	{
+		UAM_ASSERT_EQ(app.chats[index].workspace_directory, before[index].workspace_directory);
+		UAM_ASSERT_EQ(app.chats[index].workspace_source_directory, before[index].workspace_source_directory);
+		UAM_ASSERT_EQ(app.chats[index].native_session_id, before[index].native_session_id);
+		UAM_ASSERT(!ChatRepository::LoadLocalChat(temp.root, before[index].id).has_value());
+	}
+
+	// The name can still change, and so can the folder once nothing on the host depends on it.
+	UAM_ASSERT(RenameFolderById(app, "homelab", "Lab", "/srv/homelab"));
+	fs::rename(record, temp.root / ".worktree-launch" / (record.filename().string() + ".failed"));
+	app.chats.erase(app.chats.begin() + 1);
+	app.worktree_launch_preparations[interrupted.id] = std::make_shared<uam::WorktreeLaunchPreparationTask>();
+	UAM_ASSERT(!RenameFolderById(app, "homelab", "Lab", "/srv/moved")); // Being prepared, with no record written yet.
+	app.worktree_launch_preparations.clear();
+	UAM_ASSERT(RenameFolderById(app, "homelab", "Lab", "/srv/moved"));
+	UAM_ASSERT_EQ(app.chats.front().workspace_directory, std::string("/srv/moved"));
+}
+
 UAM_TEST(RenameRemoteFolderDirectoryKeepsHoldOfWorktreeChatWithPendingReset)
 {
 	TempDir temp("uam-rename-remote-folder-worktree-hold");
@@ -1683,7 +1738,7 @@ UAM_TEST(ClaudeNativeDiscoveryFollowsLatestBranchAndSkipsCorruptSessions)
 	};
 	UAM_ASSERT(uam::io::WriteTextFile(project / "session.jsonl", record("root", "", "user", "question") + record("discarded", "root", "assistant", "old branch") + record("chosen", "root", "assistant", "current branch")));
 	UAM_ASSERT(uam::io::WriteTextFile(project / "corrupt.jsonl", "{broken"));
-	const nlohmann::json boundary{{"uuid", "boundary"}, {"parentUuid", "chosen"}, {"type", "system"}, {"subtype", "compact_boundary"}};
+	const nlohmann::json boundary{{"uuid", "boundary"}, {"parentUuid", nullptr}, {"logicalParentUuid", "chosen"}, {"type", "system"}, {"subtype", "compact_boundary"}};
 	const nlohmann::json summary{{"uuid", "summary"}, {"parentUuid", "boundary"}, {"type", "user"}, {"isCompactSummary", true}, {"cwd", workspace.string()}, {"message", {{"role", "user"}, {"content", "compact summary"}}}};
 	UAM_ASSERT(uam::io::WriteTextFile(project / "session.jsonl", record("root", "", "user", "question") + record("chosen", "root", "assistant", "current branch") + boundary.dump() + "\n" + summary.dump() + "\n"));
 	ChatFolder folder{"folder", "Workspace", workspace.string(), false};
@@ -1944,7 +1999,7 @@ UAM_TEST(CodexHistoryDiscoveryDefersBodiesAndBoundsChangedSources)
 		return imported;
 	};
 	UAM_ASSERT_EQ(drain(discovery, true), 32);
-	for (ChatSession& chat : app.chats)
+	for (ChatSession& chat : app.chats.EditAll())
 	{
 		UAM_ASSERT(chat.messages.empty());
 		UAM_ASSERT(!chat.messages_loaded);
@@ -2652,14 +2707,14 @@ UAM_TEST(ImportedWorktreeFoldersPreserveProviderWorkingDirectories)
 		UAM_ASSERT(saved.has_value());
 		UAM_ASSERT_EQ(saved->workspace_directory, worktree.string());
 	}
-	for (ChatSession& chat : app.chats) chat.folder_id.clear();
+	for (ChatSession& chat : app.chats.EditAll()) chat.folder_id.clear();
 	ChatDomainService().NormalizeChatFolderAssignments(app);
 	for (const ChatSession& chat : app.chats)
 	{
 		UAM_ASSERT_EQ(chat.folder_id, folder.id);
 		UAM_ASSERT_EQ(chat.workspace_directory, worktree.string());
 	}
-	for (ChatSession& chat : app.chats) chat.folder_id.clear();
+	for (ChatSession& chat : app.chats.EditAll()) chat.folder_id.clear();
 	app.folders.clear();
 	const auto create_preview = uam::PreviewUnsortedWorkspaceFolders(app);
 	UAM_ASSERT_EQ(create_preview.groups.size(), static_cast<std::size_t>(1));
