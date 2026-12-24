@@ -611,6 +611,22 @@ namespace uam
 				std::filesystem::remove(m_index, error);
 				std::filesystem::remove(m_index.string() + ".lock", error);
 			}
+			/// Deletes notes Git keeps in its own folder; one that is not there is no error.
+			void RemoveGitFiles(const std::vector<std::string>& names) const
+			{
+				std::vector<std::string> args{"rev-parse", "--path-format=absolute"};
+				for (const std::string& name : names) args.insert(args.end(), {"--git-path", name});
+				const ProcessExecutionResult located = Run(std::move(args), false);
+				if (!CommandSucceeded(located)) return;
+				std::istringstream lines(located.output);
+				for (std::string line; std::getline(lines, line);)
+				{
+					const std::string path = uam::strings::Trim(line);
+					if (path.empty()) continue;
+					if (m_remote) (void)m_remote->RemoveFile(path);
+					else (void)uam::paths::RemoveFileNoThrow(uam::paths::PathFromUtf8(path));
+				}
+			}
 			ProcessExecutionResult SeedSourceIndex() const
 			{
 				ProcessExecutionResult result = Run({"rev-parse", "--git-path", "index"}, false);
@@ -1052,14 +1068,18 @@ namespace uam
 			return stats;
 		}
 
+		/// Git knows these two ids without storing the object.
+		std::string EmptyTree(const VcsCommandRunner& run)
+		{
+			const ProcessExecutionResult format = run({"rev-parse", "--show-object-format"}, kVcsCommandTimeoutMs);
+			return CommandSucceeded(format) && uam::strings::Trim(format.output) == "sha256" ? "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321" : "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+		}
+
 		/// Before a repository's first commit there is no HEAD, and Git compares against the empty tree instead.
 		std::string HeadOrEmptyTree(const VcsCommandRunner& run)
 		{
 			const ProcessExecutionResult head = run({"rev-parse", "--verify", "--quiet", "HEAD"}, kVcsCommandTimeoutMs);
-			if (head.timed_out || head.canceled || head.exit_code != 1) return "HEAD";
-			// Git knows these two ids without storing the object.
-			const ProcessExecutionResult format = run({"rev-parse", "--show-object-format"}, kVcsCommandTimeoutMs);
-			return CommandSucceeded(format) && uam::strings::Trim(format.output) == "sha256" ? "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321" : "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+			return head.timed_out || head.canceled || head.exit_code != 1 ? "HEAD" : EmptyTree(run);
 		}
 
 		/// Line counts of the tracked `files` between `ref` and the working tree, in at most two Git processes whatever their number.
@@ -1377,42 +1397,24 @@ namespace uam
 			return std::nullopt;
 		}
 
-		/// <summary>Settles a `git commit` that did not report success. Once HEAD has moved, the saved staging area describes the
-		/// previous commit and restoring it would stage the reverse of the new one, so it is restored only while HEAD is unchanged.
-		/// Returns true when the commit was created and only its answer was lost.</summary>
-		bool SettleUnconfirmedGitCommit(const VcsCommandRunner& git, const std::string& previous_head, const std::string& message, const std::function<bool()>& restore_index,
-		                                const std::function<void()>& drop_backup, ProcessExecutionResult& committed, std::string& error)
+		/// <summary>Settles a commit that was not made. Once HEAD has moved, the saved staging area describes the previous commit
+		/// and restoring it would stage the reverse of the new one, so it is restored only while HEAD is unchanged.</summary>
+		void SettleFailedGitCommit(const VcsCommandRunner& git, const std::string& previous_head, const std::function<bool()>& restore_index,
+		                           const std::function<void()>& drop_backup, std::string& error)
 		{
 			const std::optional<std::string> head = GitHeadCommit(git);
 			if (!head)
 			{
 				error += " UAM could not check whether the commit was created, so it left the staging area alone. Check the history before you commit again.";
-				return false;
+				return;
 			}
 			if (*head == previous_head)
 			{
 				if (!restore_index()) error += " The previous Git staging area could not be restored.";
-				return false;
+				return;
 			}
 			drop_backup();
-			const bool git_answered = committed.exit_code >= 0 && !committed.timed_out && !committed.canceled;
-			if (!git_answered)
-			{
-				// Someone else can commit here during the drop, so the commit must follow ours and carry this message.
-				const ProcessExecutionResult created = git({"log", "-1", "--no-show-signature", "--encoding=UTF-8", "--format=%H %P%n%B", *head}, kVcsCommandTimeoutMs);
-				const std::string subject = uam::strings::Trim(message.substr(0, message.find('\n')));
-				if (CommandSucceeded(created) && uam::strings::Trim(created.output.substr(0, created.output.find('\n'))) == *head + (previous_head.empty() ? "" : " " + previous_head) &&
-				    created.output.find(subject) != std::string::npos)
-				{
-					committed = {};
-					committed.ok = true;
-					committed.exit_code = 0;
-					error.clear();
-					return true;
-				}
-			}
 			error += " The branch moved to a new commit in the meantime, so UAM left the staging area alone. Check the history before you commit again.";
-			return false;
 		}
 
 		bool OutputGitUntrackedDiff(const std::filesystem::path& workspace, const std::string& path, std::string* output_out, std::string* error_out)
@@ -2497,8 +2499,9 @@ namespace uam
 				if (!previous_head) { error = std::string(kGitHeadUnreadable); return false; }
 				GitIndexSnapshot index_snapshot;
 				if (!CaptureGitIndex(git_root, index_snapshot, error)) return false;
-				if (CommitGitSelection(GitReviewIndex(git_root), message, selection, committed, error)) return true;
-				return SettleUnconfirmedGitCommit(git, *previous_head, message, [&] { return RestoreGitIndex(index_snapshot); }, [] {}, committed, error);
+				if (CommitGitSelection(GitReviewIndex(git_root), *previous_head, message, selection, committed, error)) return true;
+				SettleFailedGitCommit(git, *previous_head, [&] { return RestoreGitIndex(index_snapshot); }, [] {}, error);
+				return false;
 			}
 
 			bool RemoteCommit(RemoteVcsContext& context, std::string cwd, const std::string& message, std::vector<std::string> selected_files, const VcsCommitStatus& status, ProcessExecutionResult& committed, std::string& error) const override
@@ -2520,19 +2523,20 @@ namespace uam
 				const bool had_index = context.CopyFile(index_path, backup_path, false, &error);
 				if (!had_index && error != "The source file does not exist.") return false;
 				if (!had_index) error.clear();
-				if (CommitGitSelection(GitReviewIndex(uam::paths::PathFromUtf8(cwd), {}, &context), message, selection, committed, error))
+				if (CommitGitSelection(GitReviewIndex(uam::paths::PathFromUtf8(cwd), {}, &context), *previous_head, message, selection, committed, error))
 				{
 					if (had_index) (void)context.RemoveFile(backup_path);
 					return true;
 				}
-				return SettleUnconfirmedGitCommit(git, *previous_head, message,
+				SettleFailedGitCommit(git, *previous_head,
 				    [&]
 				    {
 					    const bool restored = had_index ? context.CopyFile(backup_path, index_path, true, nullptr) : context.RemoveFile(index_path);
 					    if (restored && had_index) (void)context.RemoveFile(backup_path);
 					    return restored;
 				    },
-				    [&] { if (had_index) (void)context.RemoveFile(backup_path); }, committed, error);
+				    [&] { if (had_index) (void)context.RemoveFile(backup_path); }, error);
+				return false;
 			}
 
 			VcsMergeResult Merge(const VcsCommandRunner& run, const VcsMergeRequest& request) const override
@@ -2592,10 +2596,20 @@ namespace uam
 				return false;
 			}
 
-			/// Commits HEAD plus exactly the selected rows, built in the private index; `git commit -- <paths>` would read each path from
+			/// Whether `path` is one of `selected`, or one of the two is a folder holding the other, so that changing one can undo the other.
+			static bool TouchesSelection(const std::set<std::string>& selected, const std::string& path)
+			{
+				const auto below = selected.lower_bound(path + "/");
+				if (below != selected.end() && below->starts_with(path + "/")) return true;
+				for (std::size_t end = path.size(); end != std::string::npos && end > 0; end = path.rfind('/', end - 1))
+					if (selected.contains(path.substr(0, end))) return true;
+				return false;
+			}
+
+			/// Commits `parent`, what HEAD names, plus exactly the selected rows, built in the private index; `git commit -- <paths>` would read each path from
 			/// disk again and so refuse or misrecord staged deletions, renames and folders replaced by links. The repository's own
 			/// staging area keeps what was staged but not selected. The caller restores it when this fails.
-			static bool CommitGitSelection(const GitReviewIndex& index, const std::string& message, const GitCommitSelection& selection, ProcessExecutionResult& committed, std::string& error)
+			static bool CommitGitSelection(const GitReviewIndex& index, std::string parent, const std::string& message, const GitCommitSelection& selection, ProcessExecutionResult& committed, std::string& error)
 			{
 				// Git itself refuses a commit of selected files here, because it would end the operation without the rest.
 				for (const char* operation : {"MERGE_HEAD", "CHERRY_PICK_HEAD"})
@@ -2614,7 +2628,8 @@ namespace uam
 				if (!StageGitPaths(index, false, {"update-index", "--force-remove", "-z", "--stdin"}, path_list(selection.removed), error) ||
 				    !StageGitPaths(index, false, {"--literal-pathspecs", "add", "--force", "--pathspec-from-file=-", "--pathspec-file-nul"}, path_list(selection.added), error)) return false;
 				// The commit takes the selected entries as staged rather than from disk, which on Windows shows neither the executable bit nor a link.
-				ProcessExecutionResult step = index.Run(GitRawDiffArgs({"--cached"}), false);
+				const VcsCommandRunner git = [&index](const std::vector<std::string>& args, int) { return index.Run(args, false); };
+				ProcessExecutionResult step = index.Run(GitRawDiffArgs({"--cached", parent.empty() ? EmptyTree(git) : parent}), false);
 				if (!CommandSucceeded(step) || step.output_truncated)
 				{
 					error = step.output_truncated ? "Too many files are staged to commit a selection of them." : CommandOutputAndErrorOr(step, "Git could not read the staged files.");
@@ -2626,19 +2641,78 @@ namespace uam
 				std::string entries;
 				for (const GitRawChange& change : ParseGitRawDiff(step.output))
 					if (selected.contains(change.path)) entries += (change.status == 'D' ? "0 " + change.old_id : change.new_mode + " " + change.new_id) + "\t" + change.path + '\0';
-				step = index.SeedSourceIndex();
-				if (CommandSucceeded(step))
+				if (entries.empty()) { error = "The selected files have no changes to commit."; return false; }
+				// Only `git commit` reads this setting itself. Which key and program sign stays Git's own choice.
+				step = index.Run({"config", "--bool", "--get", "commit.gpgSign"}, false);
+				if (!CommandSucceeded(step) && step.exit_code != 1) { error = CommandOutputAndErrorOr(step, "Git could not read whether commits are signed."); return false; }
+				const bool sign = uam::strings::Trim(step.output) == "true";
+				const std::string text = uam::strings::Trim(message) + "\n";
+				const std::string history_note = "commit: " + std::string(uam::strings::Utf8Prefix(text.substr(0, text.find('\n')), 200));
+
+				// `git commit` takes whatever commit is newest as the parent, and so undoes one made since these files were read.
+				// This commit names its parent, and the branch moves to it only while it is still there.
+				constexpr int kAttempts = 20;
+				for (int attempt = 0; attempt < kAttempts; ++attempt)
 				{
-					const bool has_commit = CommandSucceeded(index.Run({"rev-parse", "--quiet", "--verify", "HEAD"}, false));
-					step = index.Run(has_commit ? std::vector<std::string>{"read-tree", "--reset", "--no-recurse-submodules", "HEAD"} : std::vector<std::string>{"read-tree", "--empty"});
+					step = index.Run(parent.empty() ? std::vector<std::string>{"read-tree", "--empty"} : std::vector<std::string>{"read-tree", "--no-recurse-submodules", parent});
+					if (!CommandSucceeded(step)) { error = CommandOutputAndErrorOr(step, "Git could not prepare the commit."); return false; }
+					if (!StageGitPaths(index, true, {"update-index", "-z", "--index-info"}, entries, error)) return false;
+					step = index.Run({"write-tree"});
+					const std::string tree = uam::strings::Trim(step.output);
+					if (!CommandSucceeded(step) || !IsGitObjectId(tree)) { error = CommandOutputAndErrorOr(step, "Git could not prepare the commit."); return false; }
+
+					std::vector<std::string> args{"commit-tree", tree, "-F", "-"};
+					if (sign) args.push_back("-S");
+					if (!parent.empty()) args.insert(args.end(), {"-p", parent});
+					step = index.Run(args, false, text);
+					// The id is the last line; a command that takes input returns its warnings with its output.
+					const std::string printed = uam::strings::Trim(step.output);
+					const std::string commit = printed.substr(printed.rfind('\n') + 1);
+					if (!CommandSucceeded(step) || !IsGitObjectId(commit)) { error = CommandOutputAndErrorOr(step, "Git did not commit the selected files."); return false; }
+
+					step = index.Run({"update-ref", "-m", history_note, "HEAD", commit, parent.empty() ? std::string(commit.size(), '0') : parent}, false);
+					if (!CommandSucceeded(step))
+					{
+						error = CommandOutputAndErrorOr(step, "Git did not commit the selected files.");
+						const std::optional<std::string> head = GitHeadCommit(git);
+						if (!head || *head == parent) return false;
+						// The answer can be lost after the branch moved, and someone can commit on top before this look.
+						if (!CommandSucceeded(index.Run({"merge-base", "--is-ancestor", commit, *head}, false)))
+						{
+							if (!SelectionUnchangedBetween(index, git, parent, *head, selected, error)) return false;
+							parent = *head;
+							continue;
+						}
+					}
+					error.clear();
+					// What a squash or a revert left for the next commit; `git commit` removes it too.
+					index.RemoveGitFiles({"SQUASH_MSG", "MERGE_MSG", "REVERT_HEAD", "AUTO_MERGE"});
+					committed = index.Run({"log", "-1", "--no-show-signature", "--shortstat", "--format=[%h] %s", commit}, false);
+					if (!CommandSucceeded(committed)) committed = {};
+					committed.ok = true;
+					committed.exit_code = 0;
+					return true;
 				}
-				if (!CommandSucceeded(step)) { error = CommandOutputAndErrorOr(step, "Git could not prepare the commit."); return false; }
-				if (!StageGitPaths(index, true, {"update-index", "-z", "--index-info"}, entries, error)) return false;
-				// Automatic cleanup would run against the private index and not see what only the real one still holds.
-				committed = index.Run({"-c", "maintenance.auto=false", "-c", "gc.auto=0", "commit", "-m", message});
-				if (CommandSucceeded(committed)) return true;
-				error = CommandOutputAndErrorOr(committed, "Git did not commit the selected files.");
+				error = "Other commits kept being made in this folder, so nothing was committed.";
 				return false;
+			}
+
+			/// Whether the selected rows still fit on `head`: nothing between `parent` and `head` changed one of them.
+			static bool SelectionUnchangedBetween(const GitReviewIndex& index, const VcsCommandRunner& git, const std::string& parent, const std::string& head, const std::set<std::string>& selected, std::string& error)
+			{
+				const ProcessExecutionResult step = index.Run(GitRawDiffArgs({parent.empty() ? EmptyTree(git) : parent, head.empty() ? EmptyTree(git) : head}), false);
+				if (!CommandSucceeded(step) || step.output_truncated)
+				{
+					error = "Another commit was made at the same moment and Git could not say what it changed, so nothing was committed.";
+					return false;
+				}
+				for (const GitRawChange& change : ParseGitRawDiff(step.output))
+					if (TouchesSelection(selected, change.path))
+					{
+						error = "Another commit changed '" + change.path + "' at the same moment, so nothing was committed.";
+						return false;
+					}
+				return true;
 			}
 
 			/// A stopped or timed-out merge step may leave Git mid-operation; say what to check rather than guess.

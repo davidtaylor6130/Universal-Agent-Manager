@@ -75,11 +75,12 @@ namespace
 #endif
 
 #if !defined(_WIN32) && UAM_ENABLE_SSH
-	/// Installs a same-named wrapper on PATH that hides the tool's output for `commit` only.
-	void WriteSilentCommitWrapper(const fs::path& directory, const std::string& tool, const std::string& real)
+	/// Installs a same-named wrapper on PATH that hides the tool's output for `subcommand` only.
+	void WriteSilentWrapper(const fs::path& directory, const std::string& tool, const std::string& subcommand)
 	{
+		const std::string real = ResolvedTool(tool);
 		const fs::path wrapper = directory / tool;
-		UAM_ASSERT(uam::io::WriteTextFile(wrapper, "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = commit ] && exec \"" + real + "\" \"$@\" >/dev/null 2>&1; done\nexec \"" + real + "\" \"$@\"\n"));
+		UAM_ASSERT(uam::io::WriteTextFile(wrapper, "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = " + subcommand + " ] && exec \"" + real + "\" \"$@\" >/dev/null 2>&1; done\nexec \"" + real + "\" \"$@\"\n"));
 		fs::permissions(wrapper, fs::perms::owner_all);
 	}
 
@@ -537,7 +538,7 @@ UAM_TEST(VcsCommitNoticeNamesGitWhenTheToolPrintsNothing)
 {
 	if (!GitAvailableForTests()) return;
 	TempDir wrappers("uam-vcs-tools");
-	WriteSilentCommitWrapper(wrappers.root, "git", ResolvedTool("git"));
+	WriteSilentWrapper(wrappers.root, "git", "log"); // The summary of the new commit.
 	RemoteVcsHost host(wrappers.root);
 
 	// Local Git cannot be covered here: its shell is a login shell, which reorders PATH ahead of the wrapper.
@@ -557,7 +558,7 @@ UAM_TEST(VcsCommitNoticeNamesSvnWhenTheToolPrintsNothing)
 {
 	if (!RealSvnAvailable()) return;
 	TempDir wrappers("uam-vcs-tools");
-	WriteSilentCommitWrapper(wrappers.root, "svn", ResolvedTool("svn"));
+	WriteSilentWrapper(wrappers.root, "svn", "commit");
 	RemoteVcsHost host(wrappers.root);
 	const uam::VcsCommitService vcs;
 
@@ -997,7 +998,7 @@ UAM_TEST(RemoteGitCommitAndDiffSurviveADroppedConnection)
 	const std::string half = ShellQuoteForTest((host.temp.root / "half").string());
 	WriteGitWrapper(tools.root,
 	    "*\" diff HEAD -- tracked.txt \"*) \"$real\" \"$@\" > " + half + "; head -c 900 " + half + "; sleep 0.3; " + DropConnection(host) + "; tail -c +901 " + half + "; echo note >&2; exit 0;; "
-	    "*\" commit -F - \"*) " + DropConnection(host) + "; sleep 0.5;;");
+	    "*\" update-ref -m \"*) " + DropConnection(host) + "; sleep 0.5;;");
 
 	const uam::VcsCommitService vcs;
 	std::string error;
@@ -1020,7 +1021,7 @@ UAM_TEST(RemoteGitCommitWhoseAnswerIsLostKeepsTheNewStagingArea)
 	RemoteVcsHost host(tools.root);
 	const fs::path repository = MakeChangedRepository(host, "repository");
 	host.chat.workspace_directory = repository.string();
-	const std::string commit = "*\" commit -F - \"*) ";
+	const std::string commit = "*\" update-ref -m \"*) ";
 	const std::string drop = "sleep 0.3; " + DropConnection(host) + "; sleep 2; exit 0;;";
 	const ScopedReconnectWindow no_reconnect(std::chrono::milliseconds(0));
 
@@ -1045,11 +1046,12 @@ UAM_TEST(RemoteGitCommitWhoseAnswerIsLostKeepsTheNewStagingArea)
 	for (const fs::directory_entry& entry : fs::directory_iterator(repository / ".git"))
 		UAM_ASSERT(entry.path().filename().string().find("uam-backup") == std::string::npos);
 
-	// Someone else's commit during the drop is not taken for this one.
-	WriteGitWrapper(tools.root, commit + "\"$real\" commit -q --allow-empty -m theirs; " + drop);
+	// Someone else's commit during the drop is not taken for this one, which then goes on top of it.
+	const std::string once = ShellQuoteForTest((host.temp.root / "once").string());
+	WriteGitWrapper(tools.root, commit + "if [ ! -e " + once + " ]; then : > " + once + "; \"$real\" commit -q --only --allow-empty -m theirs; " + drop.substr(0, drop.size() - 1) + " fi;;");
 	const uam::VcsCommitResult other = vcs.Commit(host.app, host.chat, uam::VcsType::Git, "ours", {"tracked.txt"});
-	UAM_ASSERT(!other.ok);
-	UAM_ASSERT(other.error.find("The branch moved to a new commit in the meantime") != std::string::npos);
+	if (!other.ok) throw TestFailure(other.error);
+	UAM_ASSERT_EQ(GitText(repository, {"log", "-3", "--format=%s"}), std::string("ours\ntheirs\nanswer lost\n"));
 }
 
 UAM_TEST(RemoteStatusCountsManyNewFilesInAFewCommands)
@@ -1439,6 +1441,150 @@ UAM_TEST(GitCommitIgnoresOnlyWhatStatusLeavesOut)
 		UAM_ASSERT(RunGitForTest(repository, "add --force wanted.log"));
 		CommitOk(app, chat, "forced", {"wanted.log"});
 		UAM_ASSERT((LastCommitChanges(repository) == std::set<std::string>{"A wanted.log"}));
+	});
+}
+
+#if !defined(_WIN32) && UAM_ENABLE_SSH
+UAM_TEST(GitCommitKeepsACommitMadeAtAnyMomentDuringIt)
+{
+	if (!GitAvailableForTests()) return;
+	TempDir tools("uam-vcs-other-commits");
+	ScopedEnvVar path("PATH", tools.root.string() + ":" + uam::env::GetNonEmptyString("PATH").value_or("/usr/bin:/bin"));
+	const auto check = [&](const uam::AppState& app, ChatSession& chat, const fs::path& root, const std::vector<bool>& whole_indexes)
+	{
+		const fs::path repository = root / "other-commits";
+		fs::remove(tools.root / "git");
+		StartGitRepository(repository, {{"ours.txt", "0\n"}, {"theirs.txt", "0\n"}});
+		chat.workspace_directory = uam::paths::Utf8PathString(repository);
+		// Someone else commits right before the command that `turn` numbers, so each round tries the next gap between two commands.
+		// The commands counted run from the check for a merge in progress to the summary of the new commit.
+		const std::string turn = ShellQuoteForTest((root / "turn").string()), count = ShellQuoteForTest((root / "count").string()), all = ShellQuoteForTest((root / "all").string()), begun = ShellQuoteForTest((root / "begun").string());
+		WriteGitWrapper(tools.root,
+		    "*) case \"$*\" in *'--quiet --verify MERGE_HEAD') : > " + begun + ";; esac; if [ -e " + turn + " ] && [ -e " + begun + " ]; then n=$(($(cat " + count + ") + 1)); echo $n > " + count + "; if [ $n = $(cat " + turn + ") ]; then "
+		    "(unset GIT_INDEX_FILE; cd " + ShellQuoteForTest(repository.string()) + " || exit; echo $n > theirs.txt; \"$real\" add theirs.txt; "
+		    "if [ -e " + all + " ]; then \"$real\" commit -q -m theirs; else \"$real\" commit -q -m theirs -- theirs.txt; fi) || exit 99; fi; case \"$*\" in *--shortstat*) rm " + turn + ";; esac; fi;;");
+		for (const bool whole_index : whole_indexes)
+		{
+			if (whole_index) UAM_ASSERT(uam::io::WriteTextFile(root / "all", ""));
+			int gaps = 0;
+			for (int round = 1;; ++round)
+			{
+				const std::string content = std::to_string(round) + (whole_index ? " all\n" : "\n"), subject = "ours " + std::to_string(round) + (whole_index ? " all" : "");
+				UAM_ASSERT(uam::io::WriteTextFile(repository / "ours.txt", content));
+				UAM_ASSERT(uam::io::WriteTextFile(root / "count", "0\n"));
+				UAM_ASSERT(uam::io::WriteTextFile(root / "turn", std::to_string(round) + "\n"));
+				const uam::VcsCommitResult result = uam::VcsCommitService().Commit(app, chat, uam::VcsType::Git, subject, {"ours.txt"});
+				fs::remove(root / "turn");
+				fs::remove(root / "begun");
+				const bool interrupted = std::stoi(ReadFile(root / "count")) >= round;
+				const std::string at = "round " + std::to_string(round) + (whole_index ? " (all staged): " : ": ");
+				// A plain `git commit` takes everything staged, so it can take the selected file as well. Nothing is lost then.
+				if (!result.ok && !(whole_index && interrupted && result.error.find("Another commit changed 'ours.txt' at the same moment") != std::string::npos)) throw TestFailure(at + result.error);
+				if (interrupted && GitText(repository, {"show", "HEAD:theirs.txt"}) != std::to_string(round) + "\n") throw TestFailure(at + "the other commit was undone");
+				if (GitText(repository, {"show", "HEAD:ours.txt"}) != content) throw TestFailure(at + "the selected file was not committed");
+				if (result.ok && GitText(repository, {"log", "-1", "--format=", "--name-only", "--grep=^" + subject + "$"}) != "ours.txt\n") throw TestFailure(at + "the commit holds more than the selected file");
+				if (!GitText(repository, {"status", "--porcelain"}).empty()) throw TestFailure(at + "the staging area does not match the commits");
+				if (!interrupted) break;
+				++gaps;
+			}
+			UAM_ASSERT(gaps > 8);
+		}
+	};
+	{
+		TempDir temp("uam-vcs-commit");
+		uam::AppState app;
+		ChatSession chat;
+		app.data_root = temp.root / "data";
+		chat.id = "local-commit-chat";
+		check(app, chat, temp.root, {false, true});
+	}
+	fs::remove(tools.root / "git");
+	RemoteVcsHost host;
+	check(host.app, host.chat, host.temp.root, {false}); // The steps are the same code; each round is slower.
+}
+#endif
+
+#if !defined(_WIN32) && UAM_ENABLE_SSH
+UAM_TEST(GitCommitIsRefusedWhenAnotherOneTouchesTheSelectionAtTheSameMoment)
+{
+	if (!GitAvailableForTests()) return;
+	TempDir tools("uam-vcs-same-file");
+	RemoteVcsHost host(tools.root);
+	const fs::path repository = host.temp.root / "same-file", once = host.temp.root / "once";
+	StartGitRepository(repository, {{"app.txt", "1\n"}, {"folder/old.txt", "old\n"}, {"other.txt", "1\n"}});
+	host.chat.workspace_directory = repository.string();
+	// The other commit is made elsewhere, as from another worktree: this workspace's staging area does not know it.
+	const auto other_commit = [&](const std::string& path)
+	{
+		fs::remove(once);
+		WriteGitWrapper(tools.root, "*\" update-ref -m \"*) if [ ! -e " + ShellQuoteForTest(once.string()) + " ]; then : > " + ShellQuoteForTest(once.string()) + "; "
+		    "(export GIT_INDEX_FILE=" + ShellQuoteForTest((host.temp.root / "elsewhere").string()) + "; cd " + ShellQuoteForTest(repository.string()) + " && \"$real\" read-tree HEAD && "
+		    "\"$real\" update-index --add --cacheinfo 100644,$(echo theirs | \"$real\" hash-object -w --stdin)," + path + " && \"$real\" commit -q -m theirs) || exit 99; fi;;");
+	};
+	const auto refused = [&](const std::string& subject, const std::vector<std::string>& files, const std::string& path)
+	{
+		const uam::VcsCommitResult result = uam::VcsCommitService().Commit(host.app, host.chat, uam::VcsType::Git, subject, files);
+		UAM_ASSERT(!result.ok);
+		if (result.error.find("Another commit changed '" + path + "' at the same moment, so nothing was committed.") == std::string::npos) throw TestFailure(result.error);
+		UAM_ASSERT_EQ(GitText(repository, {"log", "-1", "--format=%s"}), std::string("theirs\n"));
+		UAM_ASSERT_EQ(GitText(repository, {"show", "HEAD:" + path}), std::string("theirs\n"));
+	};
+	UAM_ASSERT(uam::io::WriteTextFile(repository / "app.txt", "ours\n"));
+	other_commit("app.txt");
+	refused("same file", {"app.txt"}, "app.txt");
+	UAM_ASSERT_EQ(ReadFile(repository / "app.txt"), std::string("ours\n"));
+
+	// A file that replaces a folder would also remove what was just added inside that folder.
+	UAM_ASSERT(RunGitForTest(repository, "reset -q --hard"));
+	fs::remove_all(repository / "folder");
+	UAM_ASSERT(uam::io::WriteTextFile(repository / "folder", "a file now\n"));
+	other_commit("folder/new.txt");
+	refused("same folder", {"folder", "folder/old.txt"}, "folder/new.txt");
+}
+#endif
+
+UAM_TEST(GitCommitIsSignedAndKeepsACommitMadeWhileItWaitsForTheSignature)
+{
+	ForLocalAndRemoteGit([](const uam::AppState& app, ChatSession& chat, const fs::path& root)
+	{
+		const fs::path repository = root / "commit-signed";
+		StartGitRepository(repository, {{"ours.txt", "1\n"}, {"theirs.txt", "1\n"}});
+		chat.workspace_directory = uam::paths::Utf8PathString(repository);
+		// Stands in for gpg: someone else commits while it runs, the first time.
+		UAM_ASSERT(uam::io::WriteTextFile(root / "sign",
+		    "#!/bin/sh\ncat > /dev/null\nunset GIT_INDEX_FILE\nif [ ! -e ../signed ]; then\n\t: > ../signed\n\techo 2 > theirs.txt\n\tgit -c commit.gpgsign=false commit -q -m theirs -- theirs.txt >&2 || exit 1\nfi\n"
+		    "printf '\\n[GNUPG:] SIG_CREATED D 1 8 00 1 UAM\\n' >&2\nprintf -- '-----BEGIN PGP SIGNATURE-----\\n\\nstand-in\\n-----END PGP SIGNATURE-----\\n'\n"));
+		fs::permissions(root / "sign", fs::perms::owner_all);
+		(void)GitText(repository, {"config", "gpg.program", uam::paths::Utf8PathString(root / "sign")});
+		(void)GitText(repository, {"config", "user.signingkey", "UAM"});
+		(void)GitText(repository, {"config", "commit.gpgsign", "true"});
+		UAM_ASSERT(uam::io::WriteTextFile(repository / "ours.txt", "2\n"));
+		CommitOk(app, chat, "ours", {"ours.txt"});
+		UAM_ASSERT(fs::exists(root / "signed"));
+		UAM_ASSERT_EQ(GitText(repository, {"log", "--no-show-signature", "--format=%s"}), std::string("ours\ntheirs\nbase\n"));
+		UAM_ASSERT((LastCommitChanges(repository) == std::set<std::string>{"M ours.txt"}));
+		UAM_ASSERT(GitText(repository, {"cat-file", "commit", "HEAD"}).find("\ngpgsig -----BEGIN PGP SIGNATURE-----\n") != std::string::npos);
+		UAM_ASSERT(GitText(repository, {"status", "--porcelain"}).empty());
+	});
+}
+
+UAM_TEST(GitCommitClearsTheMessageASquashLeft)
+{
+	ForLocalAndRemoteGit([](const uam::AppState& app, ChatSession& chat, const fs::path& root)
+	{
+		const fs::path repository = root / "commit-squash";
+		StartGitRepository(repository, {{"app.txt", "1\n"}});
+		UAM_ASSERT(RunGitForTest(repository, "checkout -q -b side"));
+		UAM_ASSERT(uam::io::WriteTextFile(repository / "app.txt", "2\n"));
+		UAM_ASSERT(RunGitForTest(repository, "commit -q -am side"));
+		UAM_ASSERT(RunGitForTest(repository, "checkout -q -"));
+		UAM_ASSERT(RunGitForTest(repository, "merge -q --squash side"));
+		UAM_ASSERT(fs::exists(repository / ".git" / "SQUASH_MSG"));
+		chat.workspace_directory = uam::paths::Utf8PathString(repository);
+		CommitOk(app, chat, "squashed", {"app.txt"});
+		// Git would offer it as the message of the next, unrelated commit.
+		UAM_ASSERT(!fs::exists(repository / ".git" / "SQUASH_MSG"));
+		UAM_ASSERT_EQ(uam::strings::Trim(GitText(repository, {"log", "-g", "-1", "--format=%gs"})), std::string("commit: squashed"));
 	});
 }
 
