@@ -1549,7 +1549,7 @@ UAM_TEST(ComputerUseHandlerGlobalOffRetriesOwnedTerminal)
 	ChatIconHandlerTestAccess::ComputerUseSettings(handler, true, blocked);
 	UAM_ASSERT_EQ(blocked->failures, 1); UAM_ASSERT_EQ(blocked->successes, 0);
 	UAM_ASSERT(!ChatRepository::DeleteChatStorageFiles(app.data_root, "cu-owned").Failed());
-	std::erase_if(app.chats, [](const ChatSession& chat) { return chat.id == "cu-owned"; });
+	app.chats.erase_if([](const ChatSession& chat) { return chat.id == "cu-owned"; });
 	runtime.ConfirmExit("cu-owned");
 	CefRefPtr<RecordingIconCallback> callback = new RecordingIconCallback;
 	ChatIconHandlerTestAccess::ComputerUseSettings(handler, false, callback);
@@ -2156,6 +2156,42 @@ UAM_TEST(GeminiModelChangeClearsUnsupportedEffortToDefaultAndStopsIdleRuntime)
 	UAM_ASSERT(app.chats.front().reasoning_effort.empty());
 	UAM_ASSERT_EQ(app.chats.front().model_id, std::string("gemini-3-pro-preview"));
 	UAM_ASSERT(!app.acp_sessions.front()->running);
+}
+
+UAM_TEST(ChoosingAModelThatNamesItsEffortForgetsTheSavedEffort)
+{
+	TempDir temp("uam-model-names-effort");
+	uam::AppState app;
+	app.data_root = temp.root;
+	app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+	ChatSession chat = HandlerChat("opencode-effort");
+	chat.provider_id = uam::provider_ids::kOpenCodeCli;
+	chat.model_id = "vendor/family/one";
+	chat.provider_option_choices["effort"] = "low";
+	app.chats.push_back(chat);
+	auto session = std::make_unique<uam::AcpSessionState>();
+	session->chat_id = chat.id;
+	session->provider_id = chat.provider_id;
+	session->protocol_kind = uam::provider_profile_constants::kProtocolOpenCodeAcp;
+	for (const char* id : {"vendor/family/one", "vendor/family/two", "vendor/family/two/high"})
+	{
+		uam::AcpModelState model;
+		model.id = id;
+		session->available_models.push_back(model);
+	}
+	app.acp_sessions.push_back(std::move(session));
+	auto handler = UamQueryHandlerTestAccess::Create(app, "file:///private/index.html");
+	const auto choose = [&](const char* model_id)
+	{
+		CefRefPtr<RecordingIconCallback> callback = new RecordingIconCallback;
+		UAM_ASSERT(ChatIconHandlerTestAccess::InstructionInvoke(*handler, "setChatModel", {{"chatId", chat.id}, {"modelId", model_id}}, callback));
+		UAM_ASSERT_EQ(callback->successes, 1);
+	};
+	choose("vendor/family/two");
+	UAM_ASSERT_EQ(app.chats.front().provider_option_choices.at("effort"), std::string("low"));
+	choose("vendor/family/two/high");
+	UAM_ASSERT(app.chats.front().provider_option_choices.empty());
+	UAM_ASSERT(ChatRepository::LoadLocalChats(temp.root).front().provider_option_choices.empty());
 }
 
 // Native child lineage handler packet: existing tests above remain unchanged.

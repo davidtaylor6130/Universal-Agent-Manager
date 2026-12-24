@@ -35,9 +35,9 @@ namespace uam::vcs
 	}
 
 	/// <summary>Attribute-selected text conversion and external diff drivers never run; `diff.external=` alone makes an
-	/// unflagged `git diff` fail rather than run anything. The person's colour and path-prefix settings change what a patch
-	/// looks like, so UAM fixes both: it reads patches and applies them.</summary>
-	inline constexpr std::array<std::string_view, 5> kGitPatchFlags{"--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/"};
+	/// unflagged `git diff` fail rather than run anything. The person's colour, path-prefix and submodule settings change
+	/// what a patch looks like, so UAM fixes them: it reads patches and applies them.</summary>
+	inline constexpr std::array<std::string_view, 6> kGitPatchFlags{"--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--submodule=short"};
 
 	/// <summary>The only way UAM builds a Git argv: `git`, the safety options, then `arguments` (everything after `git`),
 	/// with the patch flags right after a diff or show subcommand.</summary>

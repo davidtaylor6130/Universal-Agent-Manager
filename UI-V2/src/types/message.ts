@@ -64,6 +64,8 @@ export type MessageBlock =
   | { type: 'assistant_text'; text: string; toolCallId?: string; requestId?: string }
   | { type: 'context_compaction_summary'; text: string; toolCallId?: string; requestId?: string }
   | { type: 'thought'; text: string; toolCallId?: string; requestId?: string }
+  /** The provider lost its own conversation, so this reply runs in a new one. `text` is the notice to show. */
+  | { type: 'session_replaced'; text: string; toolCallId?: string; requestId?: string }
   | { type: 'context_compaction' | 'context_compaction_interrupted'; text: string; toolCallId?: string; requestId?: string; tokensBefore?: number; tokensAfter?: number }
   | { type: 'plan'; text?: string; toolCallId?: string; requestId?: string }
   | { type: 'html_view'; text: string; title: string; requestId: string; toolCallId?: string }

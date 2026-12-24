@@ -280,7 +280,7 @@ void UamQueryHandler::HandleSwitchChatBranch(CefRefPtr<CefBrowser> browser, cons
 {
 	ChatSession* chat = uam::query_handler_internal::FindPayloadChatOrFail(m_app, payload, cb);
 	if (!chat) return;
-	if (m_workspaceDeletionPending || m_app.worktree_operation_chat_ids.contains(chat->id))
+	if (m_app.worktree_operation_chat_ids.contains(chat->id))
 	{ cb->Failure(409, "Wait for the workspace operation to finish before switching branches."); return; }
 	if (!payload.contains("branch") || !payload["branch"].is_string() ||
 	    (payload.contains("create") && !payload["create"].is_boolean()))
@@ -363,7 +363,7 @@ void UamQueryHandler::ContinueSwitchChatBranch(CefRefPtr<CefBrowser> browser, co
 {
 	ChatSession* chat = uam::query_handler_internal::FindPayloadChatOrFail(m_app, payload, cb);
 	if (!chat) return;
-	if (m_workspaceDeletionPending || m_app.worktree_operation_chat_ids.contains(chat->id))
+	if (m_app.worktree_operation_chat_ids.contains(chat->id))
 	{ cb->Failure(409, "Wait for the workspace operation to finish before switching branches."); return; }
 	if (!payload.contains("branch") || !payload["branch"].is_string() ||
 	    (payload.contains("create") && !payload["create"].is_boolean()))
@@ -400,7 +400,7 @@ void UamQueryHandler::ContinueSwitchChatBranch(CefRefPtr<CefBrowser> browser, co
 		if (!CefPostDelayedTask(TID_UI, task, 50)) cb->Failure(409, "The runtime stop queue is unavailable; try again after the runtime exits.");
 		return;
 	}
-	if (!BranchRuntimeSettled(m_app, chat->id) || m_workspaceDeletionPending)
+	if (!BranchRuntimeSettled(m_app, chat->id))
 	{ cb->Failure(409, uam::AcpStopRefusalMessage(m_app, chat->id, "Stop the chat runtime and wait for history to save before switching branches.")); return; }
 	const uam::VcsProvider* provider = &BranchProvider(payload);
 	if (const std::string refusal = BranchCreateFieldsRefusal(*provider, payload); !refusal.empty()) { cb->Failure(400, refusal); return; }

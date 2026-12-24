@@ -79,6 +79,7 @@ namespace uam::vcs_command
 		std::string old_mode;
 		std::string new_mode;
 		std::string old_id;
+		std::string new_id;
 		char status = 0;
 		std::string path;
 
@@ -94,8 +95,7 @@ namespace uam::vcs_command
 			// `:<old mode> <new mode> <old id> <new id> <status>`
 			std::istringstream header(fields[index].substr(fields[index].rfind(':') + 1));
 			GitRawChange change;
-			std::string new_id;
-			header >> change.old_mode >> change.new_mode >> change.old_id >> new_id >> change.status;
+			header >> change.old_mode >> change.new_mode >> change.old_id >> change.new_id >> change.status;
 			change.path = fields[index + 1];
 			changes.push_back(std::move(change));
 		}

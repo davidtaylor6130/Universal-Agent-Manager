@@ -682,39 +682,50 @@ namespace
 
 } // namespace
 
-std::vector<std::string> ProviderCliBlockingChatIds(const uam::AppState& app, std::string_view provider_id, std::string_view execution_host_id)
+std::vector<ProviderCliBlockingChat> ProviderCliBlockingChats(const uam::AppState& app)
 {
-	const std::string_view host_id = execution_host_id.empty() ? "local" : execution_host_id;
-	std::vector<std::string> ids;
-	const auto add = [&ids](const std::string& id)
-	{
-		if (std::ranges::find(ids, id) == ids.end()) ids.push_back(id);
-	};
+	std::vector<ProviderCliBlockingChat> blocking;
 	for (const auto& session : app.acp_sessions)
 	{
-		if (!session || !uam::provider_ids::IsCliProviderAliasOf(session->provider_id, provider_id)) continue;
+		if (!session) continue;
 		const ChatSession* chat = ChatDomainService().FindChatById(app, session->chat_id);
 		if (!chat)
 		{
 			const auto found = std::ranges::find(app.model_discovery_chats, session->chat_id, &ChatSession::id);
 			if (found != app.model_discovery_chats.end()) chat = &*found;
 		}
-		if ((chat ? chat->execution_host_id == host_id : host_id == "local") &&
-		    (session->running || AcpSessionHasProviderInstallBlockingWork(app, *session, host_id == "local") || uam::AcpStopInProgress(app, session->chat_id))) add(session->chat_id);
+		const std::string host_id = chat ? chat->execution_host_id : "local";
+		if (session->running || AcpSessionHasProviderInstallBlockingWork(app, *session, host_id == "local") || uam::AcpStopInProgress(app, session->chat_id))
+			blocking.push_back({session->provider_id, host_id, session->chat_id});
 	}
 	for (const uam::AsyncAcpProcessStopTask& task : app.acp_process_stop_tasks)
 	{
-		if (task.finished && !task.finished->load() && task.execution_host_id == host_id &&
-		    uam::provider_ids::IsCliProviderAliasOf(task.provider_id, provider_id)) add(task.chat_id);
+		if (task.finished && !task.finished->load()) blocking.push_back({task.provider_id, task.execution_host_id, task.chat_id});
 	}
 	for (const auto& terminal : app.cli_terminals)
 	{
 		if (!terminal || (!terminal->running && !terminal->native_session_setup_cancel)) continue;
-		const ChatSession* chat = uam::FindChatForCliTerminal(app, *terminal);
-		if (chat && chat->execution_host_id == host_id &&
-		    uam::provider_ids::IsCliProviderAliasOf(ProviderResolutionService().ProviderForChatOrDefault(app, *chat).id, provider_id)) add(chat->id);
+		if (const ChatSession* chat = uam::FindChatForCliTerminal(app, *terminal))
+			blocking.push_back({ProviderResolutionService().ProviderForChatOrDefault(app, *chat).id, chat->execution_host_id, chat->id});
+	}
+	return blocking;
+}
+
+std::vector<std::string> ProviderCliBlockingChatIds(const std::vector<ProviderCliBlockingChat>& blocking, std::string_view provider_id, std::string_view execution_host_id)
+{
+	const std::string_view host_id = execution_host_id.empty() ? "local" : execution_host_id;
+	std::vector<std::string> ids;
+	for (const ProviderCliBlockingChat& chat : blocking)
+	{
+		if (chat.execution_host_id == host_id && uam::provider_ids::IsCliProviderAliasOf(chat.provider_id, provider_id) && std::ranges::find(ids, chat.chat_id) == ids.end())
+			ids.push_back(chat.chat_id);
 	}
 	return ids;
+}
+
+std::vector<std::string> ProviderCliBlockingChatIds(const uam::AppState& app, std::string_view provider_id, std::string_view execution_host_id)
+{
+	return ProviderCliBlockingChatIds(ProviderCliBlockingChats(app), provider_id, execution_host_id);
 }
 
 std::string ProviderCliLaunchBlockReason(const uam::AppState& app, std::string_view provider_id, std::string_view execution_host_id)

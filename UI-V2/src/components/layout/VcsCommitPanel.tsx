@@ -1,9 +1,12 @@
+import { sessionById } from '../../utils/sessionIndex'
 import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { ArrowDownToLine, ArrowUpFromLine, CheckCircle2, Info, ChevronRight, Circle, ExternalLink, FileCheck2, FolderGit2, FolderOpen, GitBranch, GitCommitHorizontal, GitMerge, Globe, History, LoaderCircle, MessageSquareDiff, PanelRightClose, RotateCw, Sparkles, TriangleAlert, Undo2, Download } from 'lucide-react'
 import { useAppStore, type VcsChangedFile, type VcsCommitStatus, type VcsType } from '../../store/useAppStore'
 import type { SvnMirrorCommit, SvnMirrorState, VcsMergeSource, VcsOpenInAction, VcsResolveChoice, VcsUpdateResult } from '../../store/cpp/types'
 import { createRequestId } from '../../ipc/cefBridge'
+import { VcsFollowChoice, useVcsFollowKey } from '../shared/VcsFollowChoice'
 import { Button, ConfirmDialog, Dialog, IconButton, MenuItem, MenuSelect, Notice, Presence, RowButton, SectionHeader, Tab, Tabs, Tooltip, ViewportMenu, usePresence } from '../ui'
+import { CopyTextButton } from '../chat/StatusHelpers'
 import { RepositoryDiffDialog } from '../shared/RepositoryDiffDialog'
 import { MERGE_TRACKING_LABEL, MERGE_TRACKING_NAME, MERGE_TRACKING_PROPERTY, MERGE_TRACKING_STAT, MERGE_TRACKING_TOOLTIP, MergeTrackingMark, isSvnMergeTrackingRow } from '../shared/svnMergeTracking'
 import { RecordedChatEdits } from './RecordedChatEdits'
@@ -378,7 +381,7 @@ export function VcsCommitPanel() {
   const gitEnabled = useAppStore((s) => s.gitEnabled)
   const svnEnabled = useAppStore((s) => s.svnEnabled)
   const activeSessionId = useAppStore((s) => s.activeSessionId)
-  const session = useAppStore((s) => s.sessions.find((candidate) => candidate.id === s.activeSessionId) ?? null)
+  const session = useAppStore((s) => sessionById(s.sessions, s.activeSessionId) ?? null)
   const getVcsCommitStatus = useAppStore((s) => s.getVcsCommitStatus)
   const commitVcsChanges = useAppStore((s) => s.commitVcsChanges)
   const generateVcsCommitMessage = useAppStore((s) => s.generateVcsCommitMessage)
@@ -424,7 +427,7 @@ export function VcsCommitPanel() {
   const [notice, setNotice] = useState('')
   const [noticeTone, setNoticeTone] = useState<'success' | 'info' | 'warning' | 'error'>('error')
   // Extra lines under the notice, one each, such as externals an update could not reach.
-  const [noticeLines, setNoticeLines] = useState<string[]>([])
+  const [noticeLines, setNoticeLines] = useState<ReactNode[]>([])
   const [resolving, setResolving] = useState<{ chatId: string; path: string; kind: ConflictKind; accept: VcsResolveChoice; busy: boolean; error: string } | null>(null)
   const latestResolveRequestRef = useRef(0)
   const [updating, setUpdating] = useState(false)
@@ -495,6 +498,7 @@ export function VcsCommitPanel() {
     return next
   }, [activeSessionId, getSvnMirrorState])
 
+  const vcsFollowKey = useVcsFollowKey()
   const refresh = useCallback(async (vcsType = selectedVcsType, includeLineStats = false) => {
     if (!activeSessionId) {
       setStatus(emptyStatus())
@@ -527,7 +531,7 @@ export function VcsCommitPanel() {
         setSelectedFiles((current) => current.filter((file) => detailed.changedFiles.some((changed) => changed.path === file)))
       }
     }
-  }, [activeSessionId, getVcsCommitStatus, loadMirror, selectedVcsType, session?.workspaceDirectory, session?.workspaceWorktreeDirectory, session?.executionHostId, gitEnabled, svnEnabled])
+  }, [activeSessionId, getVcsCommitStatus, loadMirror, selectedVcsType, session?.workspaceDirectory, session?.workspaceWorktreeDirectory, session?.executionHostId, gitEnabled, svnEnabled, vcsFollowKey])
 
   useEffect(() => {
     void refresh()
@@ -811,6 +815,7 @@ export function VcsCommitPanel() {
       : target.mode === 'commit' ? `Merge committed to SVN${result.revision ? ` as r${result.revision}` : ''}.${known?.reintegrate ? ` ${known.source} can now be deleted, or kept for reference; UAM does not delete it.` : ''}`
       : skipped.length > 0 ? `This merge is not complete. SVN left out ${skipped.length} incoming path${skipped.length === 1 ? '' : 's'}, because something it does not track is already there. Abort the merge, move what is in the way, then merge again.`
       : result.conflicts ? `Merging ${target.branch} stopped with conflicts. Resolve them and commit, or abort the merge.`
+      : result.upToDate ? `${into} is already up to date with ${target.branch}. Nothing was merged.`
       : svn ? `Merged ${target.branch} into ${into}. Commit the merge to record it in SVN; nothing has reached the server yet.`
       : `Merged ${target.branch} into ${into}. Nothing was pushed.`)
     setNoticeLines(skipped.length > 0 ? skipped : result.conflicts ? result.conflictedFiles : remaining)
@@ -841,8 +846,17 @@ export function VcsCommitPanel() {
       setTitle('')
       setDescription('')
     }
-    setNoticeTone('success')
+    // Git leaves a submodule's folder on its old commit, and committing that row next would undo the merged update.
+    const submodules = result.remainingFiles ?? []
+    setNoticeTone(submodules.length > 0 ? 'warning' : 'success')
     setNotice(`Merge committed${result.revision ? ` as ${result.revision}` : ''}. Nothing was pushed.`)
+    setNoticeLines(submodules.length === 0 ? [] : [
+      submodules.length === 1 ? 'This submodule does not match the merge:' : 'These submodules do not match the merge:',
+      ...submodules.map((folder) => <code>{folder}</code>),
+      'Before the next commit, run:',
+      <span className="flex items-center gap-1"><code className="rounded-md px-1" style={{ background: 'var(--surface-up)' }}>git submodule update</code><CopyTextButton size="sm" text="git submodule update" label="Copy command" title="Copy command" /></span>,
+      `If you moved ${submodules.length === 1 ? 'it' : 'one'} yourself, commit it first.`,
+    ])
     setHistoryEpoch((epoch) => epoch + 1)
     await refresh(selectedVcsType, true)
   }
@@ -972,8 +986,12 @@ export function VcsCommitPanel() {
             executionHostId={session?.executionHostId}
           />
         ) : <p className="px-3 py-3 text-xs">Select a chat to review recorded edits.</p>
+      ) : status.conflict?.follow === '' ? (
+        /* Neither system is read before the choice, so there is no list and nothing to commit. */
+        <VcsFollowChoice key={activeSessionId} conflict={status.conflict} executionHostId={session?.executionHostId} inPanel />
       ) : <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
         <div className="shrink-0 px-3 pt-3">
+          <VcsFollowChoice key={activeSessionId} conflict={status.conflict} executionHostId={session?.executionHostId} inPanel />
           {(status.warning || status.error || notice) && (
             /* .uam-rv-alert resets margins, so the gap to the branch row is set here. */
             <div role="status" className="uam-rv-alert flex items-start gap-2" style={{ marginBottom: 'var(--sp-3)', background: `var(--${shownTone}-dim)`, border: '1px solid var(--border)', color: 'var(--text)' }}>
@@ -983,7 +1001,7 @@ export function VcsCommitPanel() {
                 : <TriangleAlert size={14} aria-hidden className="mt-0.5 shrink-0" style={{ color: `var(--${shownTone})` }} />}
               <span>
                 {notice || status.error || status.warning}
-                {notice && noticeLines.map((line) => <span key={line} className="block">{line}</span>)}
+                {notice && noticeLines.map((line, index) => <span key={index} className="block">{line}</span>)}
               </span>
             </div>
           )}
