@@ -13054,6 +13054,10 @@ UAM_TEST(AcpLaunchSettingsFollowTheChatsOwnProviderAndHost)
 	settings.provider_chat_defaults["codex-cli"].feature_preference = "provider";
 	settings.host_scoped_settings["ssh-two"].provider_chat_defaults["gemini-cli"].feature_preference = "provider";
 	settings.default_new_chat_provider_id = "codex-cli";
+	settings.getting_started_pending = !settings.getting_started_pending;
+	settings.git_rollback_undo_commits = !settings.git_rollback_undo_commits;
+	settings.vcs_workspace_choices.push_back({});
+	UAM_ASSERT(uam::settings_frontend_json::SerializeFingerprintSettingsFields(settings) != uam::settings_frontend_json::SerializeFingerprintSettingsFields(AppSettings{}));
 	UAM_ASSERT(fingerprint(settings) == original);
 	settings.host_scoped_settings["ssh-one"].provider_chat_defaults["gemini-cli"].feature_preference = "provider";
 	UAM_ASSERT(fingerprint(settings) != original);
