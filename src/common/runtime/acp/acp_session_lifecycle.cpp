@@ -295,15 +295,8 @@ bool ValidateCapturedAcpAgentPolicy(const AppState& app, const ChatSession& chat
     const std::string& agent_id, const std::string& snapshot, const std::string& capability,
     std::string* error_out)
 {
-	std::string effective_capability = capability;
-	if (chat.execution_host_id != execution_hosts::kLocalHostId)
-		effective_capability = "uam-prompt-injected";
-	if (app.settings.central_provider_configuration.enabled ||
-	    central_configuration::McpEnabled(app.settings.central_provider_configuration, chat.provider_id,
-	        chat.execution_host_id, "shared-setup", app.settings.central_provider_configuration.enabled))
-		effective_capability = "uam-central-native-setup";
-	if (provider_chat_defaults::ForProvider(app.settings, chat.provider_id, chat.execution_host_id).feature_preference == "provider")
-		effective_capability = "provider-native";
+	const std::string effective_capability = AgentDefinitionService::LaunchExecutionCapability(app.settings, chat.provider_id,
+	    chat.execution_host_id, capability);
 	if (effective_capability == "provider-native" && AgentDefinitionService::IsCustomAgentId(agent_id))
 	{
 		if (error_out) *error_out = "Provider features cannot keep this custom agent's skills and delegates lists; choose Prefer UAM in the provider's settings.";

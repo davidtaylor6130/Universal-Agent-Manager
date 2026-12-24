@@ -8,6 +8,8 @@
 #include <utility>
 #include <vector>
 
+struct AppSettings;
+
 namespace uam
 {
 	struct AgentDefinition
@@ -152,6 +154,11 @@ namespace uam
 		                            bool replace_permissions = false, bool must_be_new = false);
 		static bool DeleteGlobalAgent(const std::filesystem::path& data_root, const std::string& id, std::string* error_out = nullptr);
 		static std::string ExecutionCapabilityForProvider(const std::string& provider_id);
+		/// <summary>The capability a chat really launches with: a remote computer, Central Setup (or the provider's own
+		/// Shared setup) and preferred provider features each replace the captured one. Settings and the launch check
+		/// share it, so an agent the editor saves is not refused at launch for its settings.</summary>
+		static std::string LaunchExecutionCapability(const AppSettings& settings, const std::string& provider_id,
+		    const std::string& execution_host_id, const std::string& captured_capability);
 		/// <summary>Read a validated provider-bound policy from the immutable canonical snapshot.</summary>
 		/// Decode an immutable primary snapshot without reading the current definition.
 		static bool DecodeCapturedPrimary(const std::string& agent_id, const std::string& snapshot,

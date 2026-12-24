@@ -95,6 +95,8 @@ export interface AgentPermissions {
   workspaceAccess: string
   allowCommands?: string[]
   denyCommands?: string[]
+  /** "read" for an agent imported from a read-only source; its access cannot be raised. */
+  maxWorkspaceAccess?: string
 }
 
 /** Ready-made agent permissions. A listed command still follows the chat's permission level; any other command is refused. */
@@ -127,6 +129,10 @@ export function agentPermissionSummary(agent: AgentPermissions): string {
 /** Why no chat could start this agent, in full and in short for a dialog footer; null when one can. `limitsRunHere` is the native answer for this computer. */
 export function agentStartProblem(agent: AgentPermissions, limitsRunHere: boolean): { message: string; short: string } | null {
   if (!cleanCommandList(agent.allowCommands).length && !cleanCommandList(agent.denyCommands).length) return null
+  if (agent.workspaceAccess === 'read' && agent.maxWorkspaceAccess === 'read') return {
+    message: 'This agent cannot start: it was imported from a read-only source, and command limits need an agent that can change files. Remove the command limits.',
+    short: 'Cannot start. Remove the command limits.',
+  }
   if (agent.workspaceAccess === 'read') return {
     message: 'This agent cannot start: command limits need Can change files ticked. For an agent that never changes files, choose No file edits.',
     short: 'Cannot start. Tick Can change files or remove the command limits.',
@@ -136,7 +142,7 @@ export function agentStartProblem(agent: AgentPermissions, limitsRunHere: boolea
     short: 'Cannot start here. Remove the command limits.',
   }
   return limitsRunHere ? null : {
-    message: 'This agent cannot start with this setup. Command limits need Copilot CLI 1.0.112 on a Mac with Apple silicon and Central setup off. No file edits works more widely.',
+    message: 'This agent cannot start with this setup. Command limits need Copilot CLI 1.0.112 on a Mac with Apple silicon, set to Prefer UAM, with its Shared setup and Central setup off. No file edits works more widely.',
     short: 'Cannot start here. Remove the command limits.',
   }
 }
