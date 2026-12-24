@@ -1821,6 +1821,7 @@ void UamQueryHandler::HandleSetVcsSettings(CefRefPtr<CefBrowser> browser, const 
 	if (has_svn_layouts) m_app.settings.svn_repository_layouts = std::move(svn_layouts);
 	if (has_mirror_workspaces) m_app.settings.svn_git_mirror_workspaces = std::move(mirror_workspaces);
 	if (has_workspace_choices) m_app.settings.vcs_workspace_choices = std::move(workspace_choices);
+	uam::vcs_choice::DropReplacedAnswers(previous, m_app.settings);
 	if (port_value) m_app.settings.git_port_method = port_method == "merge" ? GitPortMethod::Merge : port_method == "squash" ? GitPortMethod::Squash : GitPortMethod::Patch;
 	if (base_value) m_app.settings.git_default_base_branch = base_branch;
 	if (cleanup_enabled) m_app.settings.worktree_cleanup_enabled = *cleanup_enabled;
