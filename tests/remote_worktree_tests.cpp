@@ -1,6 +1,7 @@
 #include "test_harness.h"
 #include "app/worktree_launch_preparation_service.h"
 #include "app/vcs_commit_service.h"
+#include "app/vcs_provider.h"
 #include "common/runtime/acp/acp_session_internal.h"
 #include "remote/runner_protocol.h"
 #include "remote/runner_client.h"
@@ -467,6 +468,58 @@ UAM_TEST(RemoteBaselineRestartsOnlyForAChoiceThatChangesItsOwnFolder)
 	choices.front().vcs_type = "git";
 	UAM_ASSERT(uam::PrepareChatRepositoryBaseline(fixture.app, chat, &error) == uam::ChatBaselineReadiness::Pending);
 	UAM_ASSERT(settled() == uam::ChatBaselineReadiness::Ready);
+#endif
+}
+
+UAM_TEST(RemoteActionsWorkWhereTheHelperCannotInspectAFolder)
+{
+#if !defined(_WIN32) && UAM_ENABLE_SSH
+	if (!GitAvailableForTests() || !RealSvnAvailable()) return;
+	RemoteWorktreeFixture fixture;
+	const fs::path root = fs::canonical(fixture.temp.root);
+	ChatSession& chat = fixture.app.chats.front();
+	chat.workspace_isolation_kind.clear();
+	chat.messages.clear();
+	const uam::VcsCommitService service;
+	uam::VcsMergeRequest sources;
+	sources.kind = uam::VcsMergeRequest::Kind::Sources;
+	std::string error;
+
+	// A linked .git: Git reads it, while the helper refuses every link.
+	fs::rename(fixture.source / ".git", root / "metadata");
+	fs::create_directory_symlink(root / "metadata", fixture.source / ".git");
+	if (!service.CaptureChatBaseline(fixture.app, chat, &error)) throw TestFailure("A linked .git has no baseline: " + error);
+	UAM_ASSERT(uam::PrepareChatRepositoryBaseline(fixture.app, chat, &error) == uam::ChatBaselineReadiness::Pending);
+	UAM_ASSERT(uam::WaitForChatRepositoryBaseline(fixture.app.repository_baseline_preparations.at(chat.id), {}, &error) == uam::ChatBaselineReadiness::Ready);
+	const uam::VcsMergeResult git_sources = service.RunMerge(fixture.app, chat, uam::VcsType::Git, sources);
+	if (!git_sources.ok) throw TestFailure("A linked .git cannot merge: " + git_sources.error);
+
+	// An SVN working copy below a folder the helper cannot look into, as an installed older helper reports it.
+	const fs::path checkout = root / "closed" / "checkout";
+	const std::string url = SvnFileUrlForTest(root / "repository");
+	UAM_ASSERT(RunTestCommand("svnadmin create " + ShellQuoteForTest((root / "repository").string())));
+	UAM_ASSERT(RunTestCommand("svn mkdir --parents -m layout " + ShellQuoteForTest(url + "/trunk") + " " + ShellQuoteForTest(url + "/branches/topic")));
+	UAM_ASSERT(RunTestCommand("svn checkout " + ShellQuoteForTest(url + "/trunk") + " " + ShellQuoteForTest(checkout.string())));
+	chat.workspace_directory = checkout.string();
+	ScopedEnvVar executable("UAM_PRIVATE_WORKTREE_FIXTURE", PlatformServicesFactory::Instance().process_service.ResolveCurrentExecutablePath().string());
+	ScopedEnvVar log("UAM_PRIVATE_WORKTREE_BRIDGE_LOG", (root / "bridge.log").string());
+	ScopedEnvVar mode("UAM_PRIVATE_WORKTREE_OUTCOME", "inspection-error");
+	ScopedEnvVar target("UAM_PRIVATE_WORKTREE_TARGET", (root / "closed" / ".git").string());
+	fixture.UseReceiptRunner();
+	const uam::VcsUpdateResult update = service.Update(fixture.app, chat, uam::VcsType::Svn);
+	if (!update.ok) throw TestFailure("SVN Update was refused: " + update.error);
+	const uam::VcsMergeResult svn_sources = service.RunMerge(fixture.app, chat, uam::VcsType::Svn, sources);
+	if (!svn_sources.ok) throw TestFailure("SVN merge was refused: " + svn_sources.error);
+	const uam::VcsBranchListing branches = uam::VcsProviderFor(uam::VcsType::Svn).ListBranches(fixture.app, chat, "");
+	if (!branches.ok) throw TestFailure("The SVN branch list was refused: " + branches.error);
+	const uam::VcsResolveResult resolved = service.Resolve(fixture.app, chat, uam::VcsType::Svn, "file.txt", "working");
+	UAM_ASSERT(resolved.error.find("inspection") == std::string::npos);
+
+	// Both systems really answer, so an unknown folder still needs its check and nothing is changed.
+	UAM_ASSERT(RunTestCommand("git init " + ShellQuoteForTest(checkout.string())));
+	ScopedEnvVar marker("UAM_PRIVATE_WORKTREE_TARGET", (checkout / ".svn").string());
+	UAM_ASSERT(service.Update(fixture.app, chat, uam::VcsType::Svn).error.find("inspection") != std::string::npos);
+	UAM_ASSERT(!service.CaptureChatBaseline(fixture.app, chat, &error));
 #endif
 }
 

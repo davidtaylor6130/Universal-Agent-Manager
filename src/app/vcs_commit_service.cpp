@@ -379,6 +379,26 @@ namespace uam
 			    : "Lost the connection to the remote host while reading the repository.";
 		}
 
+		/// Decide for an action on an SSH workspace. A folder the helper may not look into, or a linked `.git`, does not claim
+		/// that both systems are there: as Status does, only a workspace both clients can read then needs the choice.
+		bool DecideOrDetectOne(RemoteVcsContext& context, const AppSettings& settings, uam::RemoteVcsDecision& decision, std::string& error, std::stop_token stop = {})
+		{
+			if (context.Decide(settings, decision, error, stop)) return true;
+			if (stop.stop_requested() || !context.Ready()) return false;
+			RemoteProbeFailure probe_failure = RemoteProbeFailure::None;
+			int detected = 0;
+			for (const VcsProvider* provider : VcsProviders())
+			{
+				std::string root;
+				if (provider->Enabled(settings) && provider->DetectRemote(context, context.WorkspaceDirectory(), root, probe_failure)) ++detected;
+			}
+			if (probe_failure != RemoteProbeFailure::None) error = RemoteProbeFailureMessage(probe_failure);
+			if (detected > 1 || probe_failure != RemoteProbeFailure::None) return false;
+			decision = {};
+			error.clear();
+			return true;
+		}
+
 		bool RemoteOutput(RemoteVcsContext& context, const std::string& cwd,
 		                  const std::vector<std::string>& argv, std::string* output_out,
 		                  std::string* error_out = nullptr, const bool raw = false)
@@ -1492,7 +1512,7 @@ namespace uam
 			{
 				RemoteVcsContext context(app, chat);
 				uam::RemoteVcsDecision decision;
-				if (!context.Decide(app.settings, decision, error)) return error;
+				if (!DecideOrDetectOne(context, app.settings, decision, error)) return error;
 				follow = decision.follow;
 				if (follow == uam::vcs_choice::Follow::Undecided) undecided = uam::vcs_choice::UndecidedMessage(decision.git_path, decision.svn_path);
 			}
@@ -4621,7 +4641,7 @@ namespace uam
 					// Git on the host is read, and written to, only once it is known to be the followed system.
 					if (remote && settings.svn_enabled)
 					{
-						if (remote->Decide(settings, remote_decision, error, target->cancellation->get_token())) roots = remote_decision;
+						if (DecideOrDetectOne(*remote, settings, remote_decision, error, target->cancellation->get_token())) roots = remote_decision;
 						git_followed = roots && FollowsGit(roots->follow);
 					}
 					const ProcessExecutionResult repository = !git_followed ? ProcessExecutionResult{} : probe.Run({"rev-parse", "--show-toplevel"});
