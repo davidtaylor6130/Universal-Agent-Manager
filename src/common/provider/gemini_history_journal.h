@@ -283,7 +283,7 @@ namespace uam::gemini
 		    bool include_messages, bool allow_legacy, OpenFile&& open_file, std::stop_token stop_token = {})
 		{
 			if (stop_token.stop_requested()) return std::nullopt;
-			std::ifstream input;
+			io::ReadFileStream input;
 			if (!open_file(path, input) || stop_token.stop_requested()) return std::nullopt;
 			return ReadHistoryStream(input, max_bytes, include_messages, allow_legacy, stop_token);
 		}

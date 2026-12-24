@@ -6,6 +6,8 @@ Recovery retains unfinished native summaries as saved evidence without replaying
 
 A saved handoff can match the safe projection of either the replay prefix or complete history, including a selected unsent row captured during a provider switch. A shorter prefix cannot by itself authorize cached text from quarantined history; unproved context remains held without rewriting the saved text or granting native continuation authority.
 
+When OpenCode does not return a compaction summary in time, the chat says so and offers Retry. Retry asks for every summary that is still missing again, each with its full waiting time, and keeps the ones already read.
+
 [UI notifications](../ui/notifications.md) · [Current compaction reference](../reference/architecture/provider-sessions.md#opencode-compaction-synchronization).
 
 A remote maintenance request is saved before delivery and reconnects to its exact owned process with the same delivery identity. Provider acknowledgement is separate from confirmed compaction; a successful command without a native completion boundary must remain an explicit no-op. A replayed maintenance result must remain maintenance after reconnect, without adding an ordinary answer, duplicate summary or goal/checkpoint completion.

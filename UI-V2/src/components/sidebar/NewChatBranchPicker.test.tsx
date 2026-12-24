@@ -57,6 +57,40 @@ describe('NewChatBranchPicker', () => {
     expect(send).toHaveBeenCalledTimes(1)
   })
 
+  it('asks Git or SVN before offering branches and lists them once Git is chosen', async () => {
+    const conflict = { directory: '/work/game', gitPath: '/work/game/.git', svnPath: '/work/game/.svn', follow: '' }
+    useAppStore.setState({ vcsWorkspaceChoices: [], svnGitMirrorWorkspaces: [] })
+    send.mockResolvedValue({ ok: true, data: { vcs: '', conflict } })
+    await act(async () => render())
+    expect(host.textContent).toContain('both Git (/work/game/.git) and SVN (/work/game/.svn) files')
+    expect(host.textContent).toContain('Branches are listed once you choose Git or SVN.')
+    expect(trigger().disabled).toBe(true)
+    send.mockResolvedValue({ ok: true, data: { ...context, conflict: { ...conflict, follow: 'git' } } })
+    await act(async () => useAppStore.setState({ vcsWorkspaceChoices: [{ executionHostId: 'local', directory: '/work/game', vcsType: 'git' }] }))
+    expect(host.textContent).not.toContain('does not know which to follow')
+    expect(trigger().disabled).toBe(false)
+    useAppStore.setState({ vcsWorkspaceChoices: [] })
+  })
+
+  it('asks Git or SVN even where Git offers no branch, and lists SVN branches only once SVN is followed', async () => {
+    const conflict = { directory: '/work/game', gitPath: '/work/game/.git', svnPath: '/work/game/.svn', follow: '' }
+    const listed = () => send.mock.calls.filter(([request]) => request.action === 'listChatBranches').length
+    useAppStore.setState({ vcsWorkspaceChoices: [], svnGitMirrorWorkspaces: [] })
+    send.mockResolvedValue({ ok: true, data: { vcs: '', conflict } })
+    await act(async () => render({ unavailableReason: 'Automatic worktrees are off.', localFolder: true, svnAvailable: true }))
+    expect(host.textContent).toContain('both Git (/work/game/.git) and SVN (/work/game/.svn) files')
+    expect(listed()).toBe(0)
+    const follow = async (vcsType: 'git' | 'svn') => {
+      send.mockResolvedValue({ ok: true, data: { vcs: vcsType, conflict: { ...conflict, follow: vcsType } } })
+      await act(async () => useAppStore.setState({ vcsWorkspaceChoices: [{ executionHostId: 'local', directory: '/work/game', vcsType }] }))
+    }
+    await follow('git')
+    expect(listed()).toBe(0)
+    await follow('svn')
+    expect(listed()).toBe(1)
+    useAppStore.setState({ vcsWorkspaceChoices: [] })
+  })
+
   it('preselects the furthest-ahead branch once, never another chat\'s worktree, keeping the default on an exact tie', async () => {
     const options = () => { act(() => trigger().click()); const labels = Array.from(document.body.querySelectorAll('[role="option"]')).map((entry) => entry.textContent); act(() => trigger().click()); return labels }
     const reason = 'Preselected: furthest ahead (newest commit).'

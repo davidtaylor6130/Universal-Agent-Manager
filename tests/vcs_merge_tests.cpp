@@ -1,4 +1,5 @@
 #include "test_harness.h"
+#include "app/svn_branch_service.h"
 #include "app/svn_history.h"
 #include "app/vcs_commit_service.h"
 #include "app/vcs_provider.h"
@@ -88,6 +89,12 @@ UAM_TEST(GitMergeFastForwardAndNoFf)
 	UAM_ASSERT((HeadParents(fixture.repo) == std::vector<std::string>{main_before, feature}));
 	UAM_ASSERT_EQ(GitOutput(fixture.repo, "symbolic-ref --short HEAD"), std::string("main"));
 	UAM_ASSERT_EQ(FileText(fixture.repo / "shared.txt"), std::string("feature\n"));
+
+	// A branch with nothing left to merge changes nothing and says so.
+	const std::string merged_head = GitOutput(fixture.repo, "rev-parse HEAD");
+	const uam::VcsMergeResult again = uam::VcsCommitService().Merge(fixture.app, fixture.chat, uam::VcsType::Git, "feature");
+	UAM_ASSERT(again.ok && again.up_to_date && !merged.up_to_date);
+	UAM_ASSERT_EQ(GitOutput(fixture.repo, "rev-parse HEAD"), merged_head);
 
 	// Merging the current branch, an unknown branch or an option-like name is refused before git merge runs.
 	UAM_ASSERT(!uam::VcsCommitService().Merge(fixture.app, fixture.chat, uam::VcsType::Git, "main").ok);
@@ -441,6 +448,64 @@ UAM_TEST(GitMergeCommitCommitsTheResolvedMergeWhole)
 	UAM_ASSERT(!uam::VcsCommitService().RunMerge(fixture.app, fixture.chat, uam::VcsType::Git, commit).ok);
 }
 
+UAM_TEST(GitMergeCommitUsesGitsMessageWithoutItsConflictComment)
+{
+	if (!GitAvailableForTests()) return;
+	MergeRepo fixture;
+	UAM_ASSERT(FileWrite(fixture.repo / "shared.txt", "main\n"));
+	UAM_ASSERT(RunGitForTest(fixture.repo, "commit -am main"));
+	UAM_ASSERT(uam::VcsCommitService().Merge(fixture.app, fixture.chat, uam::VcsType::Git, "feature").conflicts);
+	UAM_ASSERT(FileText(fixture.repo / ".git" / "MERGE_MSG").find("# Conflicts:") != std::string::npos);
+	UAM_ASSERT(FileWrite(fixture.repo / "shared.txt", "resolved\n"));
+	UAM_ASSERT(RunGitForTest(fixture.repo, "add -- shared.txt"));
+	uam::VcsMergeRequest commit;
+	commit.kind = uam::VcsMergeRequest::Kind::Commit;
+	UAM_ASSERT(uam::VcsCommitService().RunMerge(fixture.app, fixture.chat, uam::VcsType::Git, commit).ok);
+	UAM_ASSERT_EQ(GitOutput(fixture.repo, "log -1 --format=%B"), std::string("Merge branch 'feature' into main"));
+}
+
+UAM_TEST(GitMergeCommitKeepsTheSubmoduleUpdateItMerged)
+{
+	if (!GitAvailableForTests()) return;
+	MergeRepo fixture;
+	const fs::path module = fixture.temp.root / "module";
+	fs::create_directories(module);
+	UAM_ASSERT(RunTestCommand("git init " + ShellQuoteForTest(uam::paths::Utf8PathString(module))));
+	UAM_ASSERT(RunGitForTest(module, "config user.email uam@example.test"));
+	UAM_ASSERT(RunGitForTest(module, "config user.name UAM"));
+	UAM_ASSERT(FileWrite(module / "lib.txt", "v1\n"));
+	UAM_ASSERT(RunGitForTest(module, "add -- lib.txt"));
+	UAM_ASSERT(RunGitForTest(module, "commit -m v1"));
+	UAM_ASSERT(RunGitForTest(fixture.repo, "-c protocol.file.allow=always submodule add -q " + ShellQuoteForTest(uam::paths::Utf8PathString(module)) + " module"));
+	UAM_ASSERT(RunGitForTest(fixture.repo, "commit -qm submodule"));
+	const fs::path checkout = fixture.repo / "module";
+	const std::string old_version = GitOutput(checkout, "rev-parse HEAD");
+	// `update` branches off here, moves the submodule and changes the shared file; main changes the shared file too.
+	UAM_ASSERT(RunGitForTest(fixture.repo, "checkout -qb update"));
+	UAM_ASSERT(RunGitForTest(checkout, "-c user.email=uam@example.test -c user.name=UAM commit -q --allow-empty -m v2"));
+	const std::string new_version = GitOutput(checkout, "rev-parse HEAD");
+	UAM_ASSERT(FileWrite(fixture.repo / "shared.txt", "update\n"));
+	UAM_ASSERT(RunGitForTest(fixture.repo, "commit -qam update"));
+	UAM_ASSERT(RunGitForTest(fixture.repo, "checkout -q main"));
+	UAM_ASSERT(RunGitForTest(checkout, "checkout -q " + old_version));
+	UAM_ASSERT(FileWrite(fixture.repo / "shared.txt", "main\n"));
+	UAM_ASSERT(RunGitForTest(fixture.repo, "commit -qam main"));
+
+	UAM_ASSERT(uam::VcsCommitService().Merge(fixture.app, fixture.chat, uam::VcsType::Git, "update").conflicts);
+	UAM_ASSERT(FileWrite(fixture.repo / "shared.txt", "resolved\n"));
+	UAM_ASSERT(RunGitForTest(fixture.repo, "add -- shared.txt"));
+	UAM_ASSERT(FileWrite(fixture.repo / "shared.txt", "resolved, edited after staging\n"));
+	uam::VcsMergeRequest commit;
+	commit.kind = uam::VcsMergeRequest::Kind::Commit;
+	const uam::VcsMergeResult committed = uam::VcsCommitService().RunMerge(fixture.app, fixture.chat, uam::VcsType::Git, commit);
+	if (!committed.ok) throw TestFailure(committed.error);
+	UAM_ASSERT_EQ(GitOutput(fixture.repo, "rev-parse HEAD:module"), new_version);
+	UAM_ASSERT_EQ(GitOutput(fixture.repo, "show HEAD:shared.txt"), std::string("resolved, edited after staging"));
+	// The folder itself is still on the old commit, so it is named for `git submodule update`.
+	UAM_ASSERT_EQ(GitOutput(checkout, "rev-parse HEAD"), old_version);
+	UAM_ASSERT((committed.remaining_files == std::vector<std::string>{"module"}));
+}
+
 UAM_TEST(GitMergeRefusedWithAModifiedSubmodule)
 {
 	if (!GitAvailableForTests()) return;
@@ -597,6 +662,57 @@ namespace
 		}
 	};
 } // namespace
+
+#if !defined(_WIN32)
+UAM_TEST(CommitMessagesKeepTheirLineBreaksWithoutPassingThemAsArguments)
+{
+	if (!GitAvailableForTests()) return;
+	// Windows flattens line breaks in an argument, so here `git` and `svn` refuse one that has any.
+	TempDir wrappers("uam-vcs-arguments");
+	const bool svn_available = RealSvnAvailable();
+	const auto wrap = [&](const std::string& tool)
+	{
+		const std::string real = uam::strings::Trim(PlatformServicesFactory::Instance().process_service.ExecuteCommand("command -v " + tool, 120000).output);
+		UAM_ASSERT(FileWrite(wrappers.root / tool, "#!/bin/sh\ncase \"$*\" in *'\n'*) echo 'A line break in an argument.' >&2; exit 98;; esac\nexec \"" + real + "\" \"$@\"\n"));
+		fs::permissions(wrappers.root / tool, fs::perms::owner_all);
+	};
+	wrap("git");
+	if (svn_available) wrap("svn");
+	const ScopedEnvVar path("PATH", wrappers.root.string() + ":" + uam::env::GetNonEmptyString("PATH").value_or("/usr/bin:/bin"));
+	const std::string message = "Caf\xC3\xA9 title\n\n- first line\n- second line";
+
+	MergeRepo fixture;
+	UAM_ASSERT(FileWrite(fixture.repo / "shared.txt", "main\n"));
+	UAM_ASSERT(RunGitForTest(fixture.repo, "commit -am main"));
+	UAM_ASSERT(uam::VcsCommitService().Merge(fixture.app, fixture.chat, uam::VcsType::Git, "feature").conflicts);
+	UAM_ASSERT(FileWrite(fixture.repo / "shared.txt", "resolved\n"));
+	UAM_ASSERT(RunGitForTest(fixture.repo, "add -- shared.txt"));
+	uam::VcsMergeRequest commit;
+	commit.kind = uam::VcsMergeRequest::Kind::Commit;
+	commit.message = message;
+	const uam::VcsMergeResult merged = uam::VcsCommitService().RunMerge(fixture.app, fixture.chat, uam::VcsType::Git, commit);
+	if (!merged.ok) throw TestFailure(merged.error);
+	UAM_ASSERT_EQ(GitOutput(fixture.repo, "log -1 --format=%B"), message);
+	if (!svn_available) return;
+
+	SvnMergeRepo svn;
+	const auto logged = [&](const std::string& url) { return Svn(svn.temp.root, {"log", "--non-interactive", "-l", "1", url}).output.find("\n\n" + message + "\n---") != std::string::npos; };
+	// The merge commit.
+	(void)svn.MergeTrunk();
+	const uam::VcsMergeResult svn_merged = svn.Run(uam::VcsMergeRequest::Kind::Commit, {}, {}, message);
+	if (!svn_merged.ok) throw TestFailure(svn_merged.error);
+	UAM_ASSERT(logged(svn.url + "/branches/feature"));
+	// A commit of selected files.
+	UAM_ASSERT(FileWrite(svn.branch / "a.txt", "edited\n"));
+	const uam::VcsCommitResult selected = uam::VcsCommitService().Commit(svn.app, svn.chat, uam::VcsType::Svn, message, {"a.txt"});
+	if (!selected.ok) throw TestFailure(selected.error);
+	UAM_ASSERT(logged(svn.url + "/branches/feature"));
+	// Creating a branch.
+	std::string output, failure;
+	if (!uam::CreateSvnBranchRunner()({"copy", "--non-interactive", "--force-log", "-m", message, "--", svn.url + "/trunk", svn.url + "/branches/new"}, 120000, output, failure)) throw TestFailure(failure);
+	UAM_ASSERT(logged(svn.url + "/branches/new"));
+}
+#endif
 
 UAM_TEST(SvnMergeFromTrunkRecordsMergeinfo)
 {

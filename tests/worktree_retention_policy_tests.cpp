@@ -174,7 +174,12 @@ UAM_TEST(WorktreeRetentionRemovesOrphanedPlainFolderSnapshotsOnlyWhenNothingIsLo
 	app.data_root = temp.root / "data";
 	app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
 	PlainFolderSnapshot live = CreatePlainFolderSnapshot(app, temp.root, "snapshot-live");
-	PlainFolderSnapshot orphan = CreatePlainFolderSnapshot(app, temp.root, "snapshot-orphan");
+	// About one storage key in sixteen is shorter than the rest; those snapshots are cleaned up like any other.
+	const auto short_key = [](const std::string& value) { return uam::hashing::Hex64(uam::hashing::Fnv1a64(value)).size() < 16; };
+	std::string orphan_id = "snapshot-orphan";
+	for (int attempt = 0; !short_key(orphan_id) || !short_key(uam::paths::NormalizedPortablePathString(temp.root / (orphan_id + "-folder"))); ++attempt)
+		orphan_id = "snapshot-orphan-" + std::to_string(attempt);
+	PlainFolderSnapshot orphan = CreatePlainFolderSnapshot(app, temp.root, orphan_id);
 	PlainFolderSnapshot committed = CreatePlainFolderSnapshot(app, temp.root, "snapshot-committed");
 	PlainFolderSnapshot dirty = CreatePlainFolderSnapshot(app, temp.root, "snapshot-dirty");
 	// Agent work committed on the snapshot branch is kept with its repository, like any branch.
@@ -231,6 +236,35 @@ UAM_TEST(WorktreeRetentionRemovesOrphanedPlainFolderSnapshotsOnlyWhenNothingIsLo
 	UAM_ASSERT(fs::exists(patches / "notes.txt"));
 }
 
+#if !defined(_WIN32)
+UAM_TEST(WorktreeRetentionKeepsAWorktreeWithAFolderItCannotRead)
+{
+	if (!GitAvailableForTests()) return;
+	TempDir temp("uam-retention-unreadable");
+	uam::AppState app;
+	app.data_root = temp.root / "data";
+	app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+	const PlainFolderSnapshot snapshot = CreatePlainFolderSnapshot(app, temp.root, "snapshot-unreadable");
+	const fs::path closed = snapshot.worktree / "closed";
+	fs::create_directories(closed);
+	UAM_ASSERT(uam::io::WriteTextFile(closed / "work.txt", "unsaved\n"));
+	AgeTree(snapshot.repository);
+	AgeTree(snapshot.worktree);
+	fs::permissions(closed, fs::perms::none);
+	std::error_code readable;
+	const bool ignores_permissions = fs::directory_iterator(closed, readable) != fs::directory_iterator(); // Root reads it anyway.
+	uam::GitWorktreeRetentionCandidate candidate;
+	const bool offered = uam::GitWorktreeService().InspectRetentionCandidate(app.data_root, snapshot.repository, snapshot.worktree, {}, candidate);
+	fs::permissions(closed, fs::perms::owner_all);
+	UAM_ASSERT(!offered);
+	if (ignores_permissions) return;
+	// Git lists nothing for that folder and only warns, so the same worktree without it is offered.
+	fs::remove_all(closed);
+	AgeTree(snapshot.worktree);
+	UAM_ASSERT(uam::GitWorktreeService().InspectRetentionCandidate(app.data_root, snapshot.repository, snapshot.worktree, {}, candidate));
+}
+#endif
+
 UAM_TEST(WorktreeRetentionRefusesSnapshotsOutsideTheirOwnedLayout)
 {
 	if (!GitAvailableForTests()) return;
@@ -271,4 +305,51 @@ UAM_TEST(WorktreeRetentionRefusesSnapshotsOutsideTheirOwnedLayout)
 	UAM_ASSERT(git.RemoveManagedSnapshotRetentionCandidate(app.data_root, candidate, {}, *cleanup, {}, 1));
 	UAM_ASSERT(!fs::exists(snapshot.repository));
 	UAM_ASSERT(fs::exists(foreign / ".git"));
+}
+
+UAM_TEST(WorktreeRetentionFinishesAnInterruptedRemoval)
+{
+	if (!GitAvailableForTests()) return;
+	TempDir temp("uam-retention-interrupted");
+	const fs::path repo = temp.root / "repo";
+	UAM_ASSERT(uam::io::WriteTextFile(repo / "folder" / "app.txt", "baseline\n"));
+	UAM_ASSERT(RunGitForTest(repo, "init"));
+	UAM_ASSERT(RunGitForTest(repo, "add ."));
+	UAM_ASSERT(RunGitForTest(repo, "-c user.name=UAM -c user.email=uam@example.test commit -m initial"));
+	uam::AppState app;
+	app.data_root = temp.root / "data";
+	app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+	ChatSession chat;
+	chat.id = "interrupted-removal";
+	chat.workspace_directory = repo.string();
+	const uam::GitWorktreeService git;
+	UAM_ASSERT(git.CreateForChat(app, chat).ok);
+	UAM_ASSERT(!ChatRepository::DeleteChatStorageFiles(app.data_root, chat.id).Failed());
+	const fs::path worktree = uam::paths::PathFromUtf8(chat.workspace_worktree_directory);
+	AgeWorktree(repo, worktree);
+	uam::WorktreeRetentionService service;
+	std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+	RunRetentionPasses(service, app, now);
+	UAM_ASSERT(!fs::exists(worktree));
+	const std::string branch = ShellQuoteForTest(chat.workspace_branch_name);
+	UAM_ASSERT(RunGitForTest(repo, "rev-parse --verify " + branch));
+
+	// The app quit right after the rename: Git still lists the folder and every file is there. Nothing has aged.
+	const fs::path bucket = app.data_root / "worktrees" / uam::hashing::Hex64(uam::hashing::Fnv1a64(uam::paths::NormalizedPortablePathString(repo)));
+	const fs::path tombstone = bucket / (std::string(uam::kWorktreeTombstonePrefix) + "1766400000000000");
+	const fs::path named_alike = bucket / (std::string(uam::kWorktreeTombstonePrefix) + "ui") / "app.txt";
+	UAM_ASSERT(RunGitForTest(repo, "worktree add " + ShellQuoteForTest(tombstone.string()) + " " + branch));
+	UAM_ASSERT(uam::io::WriteTextFile(named_alike, "a real folder\n"));
+	RunRetentionPasses(service, app, now);
+	UAM_ASSERT(!fs::exists(tombstone));
+	UAM_ASSERT(fs::exists(named_alike));
+
+	// It quit half way through the files, so `.git` is gone too.
+	UAM_ASSERT(uam::io::WriteTextFile(tombstone / "folder" / "app.txt", "left over\n"));
+	RunRetentionPasses(service, app, now);
+	UAM_ASSERT(!fs::exists(tombstone));
+	service.Stop();
+	// The branch is free again: Git kept no record of the deleted folder.
+	UAM_ASSERT(RunGitForTest(repo, "switch " + branch));
+	UAM_ASSERT_EQ(uam::io::ReadTextFile(repo / "folder" / "app.txt"), "baseline\n");
 }

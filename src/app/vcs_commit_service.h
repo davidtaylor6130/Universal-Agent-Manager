@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -45,9 +46,31 @@ namespace uam
 		/// SVN: an unchanged item of `svn:externals`, or anything inside an external folder. It belongs to another working copy, so it
 		/// is no local change of this one. A changed file external is not marked: svn keeps it in this working copy.
 		bool external = false;
+		/// SVN: the other side of a move, as svn printed it (`../a` when it is outside the workspace). A replaced item can have both.
+		std::string moved_from;
+		std::string moved_to;
+		/// SVN: paths that must be committed with this one, such as the other side of its move or the copied folder it is in.
+		/// One that is not in the list of changed files means this row cannot be committed from this workspace.
+		std::vector<std::string> commit_with;
+		/// SVN: why this row cannot be committed as it stands, for the person; empty when it can. Conflicts and externals show in `status`.
+		std::string commit_blocked;
+		/// SVN: a folder rather than a file. An unversioned folder on another computer is not recognised.
+		bool folder = false;
+		/// SVN: a deleted, copied, moved or replaced folder. SVN commits it whole, with contents the list does not show.
+		bool whole_folder = false;
 		/// SVN tree conflict: an update brought in an item where this unversioned one was. svn has scheduled the repository's for
 		/// deletion, so the conflict is settled by keeping either version, never by leaving it as it is.
 		bool blocks_incoming = false;
+	};
+
+	/// Both Git and SVN files claim the workspace. `follow` is what the person chose: `git`, `svn`, `svn-git` for SVN
+	/// through Git, or empty while UAM waits for the choice and follows neither.
+	struct VcsConflictStatus
+	{
+		std::string directory;
+		std::string git_path;
+		std::string svn_path;
+		std::string follow;
 	};
 
 	struct VcsCommitStatus
@@ -82,6 +105,7 @@ namespace uam
 		std::string snapshot_source_directory;
 		/// The source system's read and update capabilities offered for that source (`history`, `update`, `originComparison`).
 		std::vector<std::string> snapshot_source_capabilities;
+		std::optional<VcsConflictStatus> conflict;
 	};
 
 	struct VcsCommitResult
@@ -254,11 +278,14 @@ namespace uam
 		bool conflicts = false;
 		/// Workspace-relative paths left conflicted, when `conflicts` is set.
 		std::vector<std::string> conflicted_files;
+		/// Git: the current branch already held everything on the chosen branch, so nothing changed.
+		bool up_to_date = false;
 		/// The merge commit after a clean merge or a committed one; for an SVN Preview, the pinned repository revision.
 		std::string revision;
 		/// After an abort: tracked files that still differ from the commit before the merge. Git's abort keeps edits that
 		/// were never staged, such as a resolution in progress, so the person is told rather than told all is restored.
 		/// SVN: the person's own files that the abort kept and that are unversioned now.
+		/// After a committed Git merge: submodules whose folder is on another commit than the merge recorded.
 		std::vector<std::string> remaining_files;
 		/// Sources: where a merge goes (SVN: the working copy's repository path, Git: the current branch) and what it can merge from.
 		std::string target;
@@ -283,6 +310,8 @@ namespace uam
 	/// <summary>Why merging `ref` into the current branch would lose local files, naming them; empty when it would not. Git
 	/// silently replaces or deletes ignored files in a merge's way, so every merge UAM runs checks this first.</summary>
 	std::string GitMergeOverwriteRefusal(const VcsCommandRunner& run, const std::string& ref);
+	/// <summary>The same for resetting a worktree without tracked changes to `ref`.</summary>
+	std::string GitResetOverwriteRefusal(const VcsCommandRunner& run, const std::string& ref);
 
 	std::string VcsTypeToString(VcsType type);
 	VcsType VcsTypeFromString(std::string_view value);
@@ -307,7 +336,8 @@ namespace uam
 	class VcsCommitService
 	{
 	  public:
-		bool CaptureChatBaseline(const AppState& app, const ChatSession& chat, std::string* error_out = nullptr, std::stop_token cancellation = {}) const;
+		/// <summary>`storage_failed_out` tells a record UAM could not save, which a retry can fix, from a repository Git could not read.</summary>
+		bool CaptureChatBaseline(const AppState& app, const ChatSession& chat, std::string* error_out = nullptr, std::stop_token cancellation = {}, bool* storage_failed_out = nullptr) const;
 		VcsCommitStatus Status(const AppState& app, const ChatSession& chat, VcsType requested_type = VcsType::Git, bool include_line_stats = true, std::string_view comparison_ref = {}, bool context_only = false) const;
 		std::string Diff(const AppState& app, const ChatSession& chat, const std::string& path, VcsType type, std::string* error_out = nullptr, std::string_view comparison_ref = {}) const;
 		VcsCommitResult Commit(const AppState& app, const ChatSession& chat, VcsType type, const std::string& message, const std::vector<std::string>& files) const;

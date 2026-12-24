@@ -1,3 +1,4 @@
+import { sessionById } from '../../utils/sessionIndex'
 import { useEffect, useState } from 'react'
 import { sendToCEF } from '../../ipc/cefBridge'
 import { useAppStore, type AcpBinding } from '../../store/useAppStore'
@@ -25,7 +26,7 @@ export const CustomAcpAgentPicker = /* @__PURE__ */ function CustomAcpAgentPicke
   executionHostId: string
   disabled?: boolean
 }) {
-  const session = useAppStore((state) => state.sessions.find((item) => item.id === state.activeSessionId))
+  const session = useAppStore((state) => sessionById(state.sessions, state.activeSessionId))
   const [agents, setAgents] = useState<CustomAcpAgentView[] | null>(null)
   const [sending, setSending] = useState(false)
 

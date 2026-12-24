@@ -1,9 +1,12 @@
-import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
-import { ArrowDownToLine, ArrowUpFromLine, CheckCircle2, Info, ChevronRight, Circle, ExternalLink, FileCheck2, FolderGit2, FolderOpen, GitBranch, GitCommitHorizontal, GitMerge, Globe, History, LoaderCircle, MessageSquareDiff, PanelRightClose, RotateCw, Sparkles, TriangleAlert, Undo2, Download } from 'lucide-react'
+import { sessionById } from '../../utils/sessionIndex'
+import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
+import { ArrowDownToLine, ArrowUpFromLine, Ban, CheckCircle2, Info, ChevronRight, Circle, ExternalLink, FileCheck2, FolderGit2, FolderOpen, GitBranch, GitCommitHorizontal, GitMerge, Globe, History, LoaderCircle, MessageSquareDiff, PanelRightClose, RotateCw, Sparkles, TriangleAlert, Undo2, Download } from 'lucide-react'
 import { useAppStore, type VcsChangedFile, type VcsCommitStatus, type VcsType } from '../../store/useAppStore'
 import type { SvnMirrorCommit, SvnMirrorState, VcsMergeSource, VcsOpenInAction, VcsResolveChoice, VcsUpdateResult } from '../../store/cpp/types'
 import { createRequestId } from '../../ipc/cefBridge'
+import { VcsFollowChoice, useVcsFollowKey } from '../shared/VcsFollowChoice'
 import { Button, ConfirmDialog, Dialog, IconButton, MenuItem, MenuSelect, Notice, Presence, RowButton, SectionHeader, Tab, Tabs, Tooltip, ViewportMenu, usePresence } from '../ui'
+import { CopyTextButton } from '../chat/StatusHelpers'
 import { RepositoryDiffDialog } from '../shared/RepositoryDiffDialog'
 import { MERGE_TRACKING_LABEL, MERGE_TRACKING_NAME, MERGE_TRACKING_PROPERTY, MERGE_TRACKING_STAT, MERGE_TRACKING_TOOLTIP, MergeTrackingMark, isSvnMergeTrackingRow } from '../shared/svnMergeTracking'
 import { RecordedChatEdits } from './RecordedChatEdits'
@@ -50,6 +53,71 @@ export function svnConflict(vcsType: VcsType, status: string): { content: boolea
 
 /** Git's porcelain codes for a path the merge left unmerged. */
 const GIT_UNMERGED = new Set(['DD', 'AU', 'UD', 'UA', 'DU', 'AA', 'UU'])
+
+const EXTERNAL_REASON = 'From svn:externals. Commit it from its own checkout.'
+
+/** An edited or missing file external is listed in this working copy, but still belongs to another place in the repository. */
+function isExternalRow(vcsType: VcsType, file: VcsChangedFile): boolean {
+  return file.external === true || (vcsType === 'svn' && file.status.charAt(4) === 'X')
+}
+
+/** Files and folders named apart, such as `2 files and 1 folder`; `prefix` goes before the first noun. */
+function countLabel(files: VcsChangedFile[], prefix = ''): string {
+  // Git lists a nested repository with a trailing slash.
+  const folders = files.filter((file) => file.folder || file.wholeFolder || file.path.endsWith('/')).length
+  const parts = [[files.length - folders, 'file'], [folders, 'folder']].filter(([count], index) => count !== 0 || (index === 0 && files.length === 0))
+  return parts.map(([count, noun], index) => `${count} ${index === 0 ? prefix : ''}${noun}${count === 1 ? '' : 's'}`).join(' and ')
+}
+
+/** Why each path that cannot be ticked for a commit cannot be, by path: a conflict, an SVN external, or a row SVN commits only
+ * together with one of those or with something outside this workspace. */
+function commitBlocks(status: VcsCommitStatus): Map<string, string> {
+  const blocks = new Map<string, string>()
+  const listed = new Set(status.changedFiles.map((file) => file.path))
+  for (const file of status.changedFiles) {
+    if (rowConflict(status.activeVcsType, file.status)) blocks.set(file.path, 'Resolve this conflict before committing.')
+    else if (isExternalRow(status.activeVcsType, file)) blocks.set(file.path, EXTERNAL_REASON)
+    else if (file.commitBlocked) blocks.set(file.path, file.commitBlocked)
+  }
+  for (let size = -1; size !== blocks.size;) {
+    size = blocks.size
+    for (const file of status.changedFiles) {
+      const missing = blocks.has(file.path) ? undefined : file.commitWith?.find((path) => !listed.has(path) || blocks.has(path))
+      if (missing !== undefined) blocks.set(file.path, `SVN commits this together with ${missing}, which cannot be committed here.`)
+    }
+  }
+  return blocks
+}
+
+/** `path` and every row that has to be ticked with it, or, when unticking, every row that cannot stay ticked without it. */
+function linkedPaths(files: VcsChangedFile[], path: string, unticking: boolean): Set<string> {
+  const linked = new Set([path])
+  const byPath = new Map(files.map((file) => [file.path, file]))
+  const dependents = new Map<string, string[]>()
+  if (unticking) for (const file of files) for (const other of file.commitWith ?? []) dependents.set(other, [...dependents.get(other) ?? [], file.path])
+  // A Set also visits what is added while it is iterated.
+  for (const current of linked) for (const other of (unticking ? dependents.get(current) : byPath.get(current)?.commitWith) ?? []) linked.add(other)
+  return linked
+}
+
+/** The ticked paths a fresh read still lists and lets be committed, each with everything it now has to be committed with. */
+function stillCommittable(paths: string[], status: VcsCommitStatus): string[] {
+  const blocks = commitBlocks(status)
+  const listed = new Set(status.changedFiles.map((file) => file.path))
+  let kept = paths.filter((path) => listed.has(path) && !blocks.has(path))
+  for (let size = -1; size !== kept.length;) {
+    size = kept.length
+    const ticked = new Set(kept)
+    const incomplete = new Set(status.changedFiles.filter((file) => file.commitWith?.some((other) => !ticked.has(other))).map((file) => file.path))
+    kept = kept.filter((path) => !incomplete.has(path))
+  }
+  return kept
+}
+
+/** How the commit confirmation names what happens to a folder SVN takes whole. */
+function wholeFolderAction(status: string): string {
+  return status.charAt(0) === 'D' ? 'deleted' : status.charAt(3) === '+' ? 'copied or moved' : 'replaced'
+}
 
 /** The branch merge dialog: choosing what to merge into the current branch, confirming an abort of the merge in progress, or
  * (SVN) confirming the merge's commit to the server. SVN offers sources with their state and requires a Preview first. */
@@ -191,6 +259,21 @@ const RESOLVE_CHOICES: { accept: VcsResolveChoice; label: string; tone: 'primary
   },
 ]
 
+/** Closes an open menu on a press outside it; a press on its own button is left to that button. */
+function useOutsidePress(open: boolean, triggerRef: RefObject<HTMLElement>, onClose: () => void) {
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
+  useEffect(() => {
+    if (!open) return
+    const onMouseDown = (event: MouseEvent) => {
+      if (event.target instanceof Element && (event.target.closest('[data-viewport-menu]') || triggerRef.current?.contains(event.target))) return
+      onCloseRef.current()
+    }
+    document.addEventListener('mousedown', onMouseDown)
+    return () => document.removeEventListener('mousedown', onMouseDown)
+  }, [open, triggerRef])
+}
+
 /** Red is for a choice that loses something; with an untracked item in the way, either choice keeps both versions. */
 function resolveTone(choice: (typeof RESOLVE_CHOICES)[number] | undefined, kind: ConflictKind | undefined): 'primary' | 'danger' {
   return choice && kind !== 'blocked' ? choice.tone : 'primary'
@@ -201,6 +284,7 @@ function ConflictActions({ file, kind, disabledReason, onChoose }: { file: VcsCh
   const [open, setOpen] = useState(false)
   const triggerRef = useRef<HTMLButtonElement>(null)
   const presence = usePresence(open)
+  useOutsidePress(open, triggerRef, () => setOpen(false))
   const name = file.path.split(/[\\/]/).pop() || file.path
   const menuId = useId()
   const choices = RESOLVE_CHOICES.filter((choice) => choice.detail[kind])
@@ -285,8 +369,11 @@ function OpenInActions({ chatId, vcsType, onError }: { chatId: string; vcsType: 
   // The menu opens leftwards from the button, so it may use only the panel's width to the button's left.
   const [maxWidth, setMaxWidth] = useState(420)
   const latestRequestRef = useRef(0)
+  const menuRef = useRef<HTMLDivElement>(null)
+  const placeholderFocusedRef = useRef(false)
   const triggerRef = useRef<HTMLButtonElement>(null)
   const presence = usePresence(open)
+  useOutsidePress(open, triggerRef, () => setOpen(false))
   const menuId = useId()
   const toggle = () => {
     if (open) { setOpen(false); return }
@@ -297,13 +384,24 @@ function OpenInActions({ chatId, vcsType, onError }: { chatId: string; vcsType: 
     setActions(null)
     setOpen(true)
     getVcsOpenIn(chatId, vcsType).then(
-      (read) => { if (latestRequestRef.current === request) setActions(read) },
+      (read) => {
+        if (latestRequestRef.current !== request) return
+        placeholderFocusedRef.current = menuRef.current?.contains(document.activeElement) ?? false
+        setActions(read)
+      },
       (error: unknown) => {
         if (latestRequestRef.current !== request) return
         setOpen(false)
         onError(error instanceof Error && error.message ? error.message : 'Failed to read where this repository can be opened.')
       })
   }
+  // The actions replace the "Reading…" row that held focus; without this the arrow keys and Escape would stop working.
+  useEffect(() => {
+    if (!actions || !placeholderFocusedRef.current) return
+    placeholderFocusedRef.current = false
+    const items = [...menuRef.current?.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? []]
+    ;(items.find((item) => item.getAttribute('aria-disabled') !== 'true') ?? items[0])?.focus()
+  }, [actions])
   const choose = (action: VcsOpenInAction) => {
     setOpen(false)
     triggerRef.current?.focus()
@@ -323,6 +421,7 @@ function OpenInActions({ chatId, vcsType, onError }: { chatId: string; vcsType: 
     />
     {presence.mounted && (
       <ViewportMenu
+        ref={menuRef}
         anchorRef={triggerRef}
         align="end"
         id={menuId}
@@ -376,7 +475,7 @@ export function VcsCommitPanel() {
   const gitEnabled = useAppStore((s) => s.gitEnabled)
   const svnEnabled = useAppStore((s) => s.svnEnabled)
   const activeSessionId = useAppStore((s) => s.activeSessionId)
-  const session = useAppStore((s) => s.sessions.find((candidate) => candidate.id === s.activeSessionId) ?? null)
+  const session = useAppStore((s) => sessionById(s.sessions, s.activeSessionId) ?? null)
   const getVcsCommitStatus = useAppStore((s) => s.getVcsCommitStatus)
   const commitVcsChanges = useAppStore((s) => s.commitVcsChanges)
   const generateVcsCommitMessage = useAppStore((s) => s.generateVcsCommitMessage)
@@ -401,7 +500,11 @@ export function VcsCommitPanel() {
   const [mirrorAction, setMirrorAction] = useState<'pull' | 'publish' | null>(null)
   const [publish, setPublish] = useState<PublishDialog | null>(null)
   const latestMirrorStateRef = useRef(0)
-  const appliedMirrorStateRef = useRef(0)
+  // By chat and workspace: another chat's reads never make this one's reply look old.
+  const mirrorKey = JSON.stringify([activeSessionId, session?.workspaceDirectory, session?.workspaceWorktreeDirectory, session?.executionHostId])
+  const mirrorKeyRef = useRef(mirrorKey)
+  mirrorKeyRef.current = mirrorKey
+  const appliedMirrorStateRef = useRef(new Map<string, number>())
   const latestMirrorActionRef = useRef(0)
   // Cancel takes focus first, as in the other confirmations, so Enter never publishes by accident.
   const publishCancelRef = useRef<HTMLButtonElement>(null)
@@ -414,11 +517,12 @@ export function VcsCommitPanel() {
   const [description, setDescription] = useState('')
   const [loading, setLoading] = useState(false)
   const [committing, setCommitting] = useState(false)
+  const [confirmingFolders, setConfirmingFolders] = useState(false)
   const [generating, setGenerating] = useState(false)
   const [notice, setNotice] = useState('')
   const [noticeTone, setNoticeTone] = useState<'success' | 'info' | 'warning' | 'error'>('error')
   // Extra lines under the notice, one each, such as externals an update could not reach.
-  const [noticeLines, setNoticeLines] = useState<string[]>([])
+  const [noticeLines, setNoticeLines] = useState<ReactNode[]>([])
   const [resolving, setResolving] = useState<{ chatId: string; path: string; kind: ConflictKind; accept: VcsResolveChoice; busy: boolean; error: string } | null>(null)
   const latestResolveRequestRef = useRef(0)
   const [updating, setUpdating] = useState(false)
@@ -458,8 +562,7 @@ export function VcsCommitPanel() {
     setLoading(false)
     setGenerating(false)
     setCommitting(false)
-    latestMirrorStateRef.current += 1
-    appliedMirrorStateRef.current = latestMirrorStateRef.current
+    setConfirmingFolders(false)
     latestMirrorActionRef.current += 1
     setMirror(null)
     setMirrorAction(null)
@@ -475,28 +578,31 @@ export function VcsCommitPanel() {
     setGenerating(false)
   }, [gitEnabled, svnEnabled])
 
-  /** Reads the chat's SVN-through-Git state; the newest read wins. */
   /** Reads the chat's SVN-through-Git state. A failed read (native refuses a second read in flight, or SVN is unreachable)
    * keeps the row as it was; only a reply that says the chat is not in this mode hides it. A newer reply wins over an older one. */
   const loadMirror = useCallback(async (): Promise<SvnMirrorState | null> => {
     const request = ++latestMirrorStateRef.current
     if (!activeSessionId) { setMirror(null); return null }
     const chatId = activeSessionId
+    const key = mirrorKeyRef.current
     const next = await getSvnMirrorState(chatId)
-    if (useAppStore.getState().activeSessionId !== chatId) return null
+    if (useAppStore.getState().activeSessionId !== chatId || mirrorKeyRef.current !== key) return null
     if (!next.ok) return next
-    if (request < appliedMirrorStateRef.current) return null
-    appliedMirrorStateRef.current = request
+    if (request < (appliedMirrorStateRef.current.get(key) ?? 0)) return null
+    appliedMirrorStateRef.current.set(key, request)
     setMirror(next.mirror ? next : null)
     return next
   }, [activeSessionId, getSvnMirrorState])
 
+  const vcsFollowKey = useVcsFollowKey()
   const refresh = useCallback(async (vcsType = selectedVcsType, includeLineStats = false) => {
     if (!activeSessionId) {
       setStatus(emptyStatus())
       setMirror(null)
       return
     }
+    // A reply for a chat the person has left calls this with that chat; the panel shows the chat they are in now.
+    if (useAppStore.getState().activeSessionId !== activeSessionId) return
     void loadMirror()
     const requestKey = `${activeSessionId}:${vcsType}:${Date.now()}`
     latestStatusRequestRef.current = requestKey
@@ -509,7 +615,7 @@ export function VcsCommitPanel() {
     setSelectedVcsType(effective.activeVcsType)
     // Committed or reverted outside UAM: what was known about that merge no longer applies.
     if (effective.available && effective.activeVcsType === 'svn' && !effective.mergeInProgress) svnMergesInProgress.delete(workingCopyKey(session?.executionHostId, effective.workspaceDirectory))
-    setSelectedFiles((current) => current.filter((file) => effective.changedFiles.some((changed) => changed.path === file && !rowConflict(effective.activeVcsType, changed.status))))
+    setSelectedFiles((current) => stillCommittable(current, effective))
     if (!includeLineStats && effective.available && effective.changedFiles.length > 0 && !effective.lineStatsReady) {
       const detailed = await getVcsCommitStatus(activeSessionId, effective.activeVcsType, {
         includeLineStats: true,
@@ -518,10 +624,10 @@ export function VcsCommitPanel() {
       if (latestStatusRequestRef.current !== requestKey) return
       if (detailed) {
         setStatus(detailed)
-        setSelectedFiles((current) => current.filter((file) => detailed.changedFiles.some((changed) => changed.path === file)))
+        setSelectedFiles((current) => stillCommittable(current, detailed))
       }
     }
-  }, [activeSessionId, getVcsCommitStatus, loadMirror, selectedVcsType, session?.workspaceDirectory, session?.workspaceWorktreeDirectory, session?.executionHostId, gitEnabled, svnEnabled])
+  }, [activeSessionId, getVcsCommitStatus, loadMirror, selectedVcsType, session?.workspaceDirectory, session?.workspaceWorktreeDirectory, session?.executionHostId, gitEnabled, svnEnabled, vcsFollowKey])
 
   // An action that outlives its chat refreshes whichever chat is shown when it ends.
   const refreshRef = useRef(refresh)
@@ -535,16 +641,29 @@ export function VcsCommitPanel() {
   const commitDisabled = !systemEnabled || committing || updating || !status.available || selectedFiles.length === 0 || title.trim().length === 0
   const generateDisabled = !systemEnabled || generating || !status.available || selectedFiles.length === 0
   const selectedFileSet = useMemo(() => new Set(selectedFiles), [selectedFiles])
-  // A conflicted path cannot be committed until it is resolved, so it is never selected.
-  const selectableFiles = useMemo(() => status.changedFiles.filter((file) => !rowConflict(status.activeVcsType, file.status)), [status.changedFiles, status.activeVcsType])
+  // What a commit would refuse, such as a conflict or an external, is never selected.
+  const blockedFiles = useMemo(() => commitBlocks(status), [status])
+  const selectableFiles = useMemo(() => status.changedFiles.filter((file) => !blockedFiles.has(file.path)), [status.changedFiles, blockedFiles])
+  // SVN publishes these with contents the list does not show, so committing them is confirmed.
+  const wholeFolders = useMemo(() => {
+    const folders = status.changedFiles.filter((file) => file.wholeFolder && selectedFileSet.has(file.path)).map((file) => ({ ...file, key: `${file.path.replace(/\\/g, '/')}/` }))
+    return folders.filter((file) => !folders.some((outer) => outer !== file && file.key.startsWith(outer.key)))
+  }, [status.changedFiles, selectedFileSet])
+  // A folder dialog a refresh left empty is over; it must not come back when another folder is ticked.
+  useEffect(() => { if (wholeFolders.length === 0) setConfirmingFolders(false) }, [wholeFolders])
+  const counted = status.changedFiles.filter((file) => !isExternalRow(status.activeVcsType, file))
+  const externalCount = status.changedFiles.length - counted.length
+  const commitLabel = `Commit ${countLabel(status.changedFiles.filter((file) => selectedFileSet.has(file.path)))}`
   const allSelected = selectableFiles.length > 0 && selectableFiles.every((file) => selectedFileSet.has(file.path))
   const lineStatsReady = status.lineStatsReady !== false
   const maxChange = Math.max(1, ...status.changedFiles.map((file) => file.additions + file.deletions))
 
   const toggleFile = (path: string) => {
-    setSelectedFiles((current) =>
-      current.includes(path) ? current.filter((candidate) => candidate !== path) : [...current, path]
-    )
+    setSelectedFiles((current) => {
+      const unticking = current.includes(path)
+      const linked = linkedPaths(status.changedFiles, path, unticking)
+      return unticking ? current.filter((candidate) => !linked.has(candidate)) : [...new Set([...current, ...linked])]
+    })
   }
 
   const toggleAllFiles = () => {
@@ -575,6 +694,7 @@ export function VcsCommitPanel() {
   }
 
   const commit = async () => {
+    setConfirmingFolders(false)
     if (!activeSessionId || commitDisabled) return
     const sourceSessionId = activeSessionId
     const request = ++latestCommitRequestRef.current
@@ -823,6 +943,7 @@ export function VcsCommitPanel() {
       : skipped.length > 0 ? `This merge is not complete. SVN left out ${skipped.length} incoming path${skipped.length === 1 ? '' : 's'}, because something it does not track is already there. Abort the merge, move what is in the way, then merge again.`
       : revisionsLeft ? `Merging ${target.branch} stopped at conflicts, before its later revisions. Resolve them and commit, then update and merge ${target.branch} again for the rest, or abort the merge.`
       : result.conflicts ? `Merging ${target.branch} stopped with conflicts. Resolve them and commit, or abort the merge.`
+      : result.upToDate ? `${into} is already up to date with ${target.branch}. Nothing was merged.`
       : svn ? `Merged ${target.branch} into ${into}. Commit the merge to record it in SVN; nothing has reached the server yet.`
       : `Merged ${target.branch} into ${into}. Nothing was pushed.`)
     setNoticeLines(skipped.length > 0 ? skipped : result.conflicts ? result.conflictedFiles : remaining)
@@ -853,8 +974,17 @@ export function VcsCommitPanel() {
       setTitle('')
       setDescription('')
     }
-    setNoticeTone('success')
+    // Git leaves a submodule's folder on its old commit, and committing that row next would undo the merged update.
+    const submodules = result.remainingFiles ?? []
+    setNoticeTone(submodules.length > 0 ? 'warning' : 'success')
     setNotice(`Merge committed${result.revision ? ` as ${result.revision}` : ''}. Nothing was pushed.`)
+    setNoticeLines(submodules.length === 0 ? [] : [
+      submodules.length === 1 ? 'This submodule does not match the merge:' : 'These submodules do not match the merge:',
+      ...submodules.map((folder) => <code>{folder}</code>),
+      'Before the next commit, run:',
+      <span className="flex items-center gap-1"><code className="rounded-md px-1" style={{ background: 'var(--surface-up)' }}>git submodule update</code><CopyTextButton size="sm" text="git submodule update" label="Copy command" title="Copy command" /></span>,
+      `If you moved ${submodules.length === 1 ? 'it' : 'one'} yourself, commit it first.`,
+    ])
     setHistoryEpoch((epoch) => epoch + 1)
     await refresh(selectedVcsType, true)
   }
@@ -984,8 +1114,12 @@ export function VcsCommitPanel() {
             executionHostId={session?.executionHostId}
           />
         ) : <p className="px-3 py-3 text-xs">Select a chat to review recorded edits.</p>
+      ) : status.conflict?.follow === '' ? (
+        /* Neither system is read before the choice, so there is no list and nothing to commit. */
+        <VcsFollowChoice key={activeSessionId} conflict={status.conflict} executionHostId={session?.executionHostId} inPanel />
       ) : <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
         <div className="shrink-0 px-3 pt-3">
+          <VcsFollowChoice key={activeSessionId} conflict={status.conflict} executionHostId={session?.executionHostId} inPanel />
           {(status.warning || status.error || notice) && (
             /* .uam-rv-alert resets margins, so the gap to the branch row is set here. */
             <div role="status" className="uam-rv-alert flex items-start gap-2" style={{ marginBottom: 'var(--sp-3)', background: `var(--${shownTone}-dim)`, border: '1px solid var(--border)', color: 'var(--text)' }}>
@@ -995,7 +1129,7 @@ export function VcsCommitPanel() {
                 : <TriangleAlert size={14} aria-hidden className="mt-0.5 shrink-0" style={{ color: `var(--${shownTone})` }} />}
               <span>
                 {notice || status.error || status.warning}
-                {notice && noticeLines.map((line) => <span key={line} className="block">{line}</span>)}
+                {notice && noticeLines.map((line, index) => <span key={index} className="block">{line}</span>)}
               </span>
             </div>
           )}
@@ -1069,7 +1203,7 @@ export function VcsCommitPanel() {
           >
             {allSelected ? <CheckCircle2 size={16} aria-hidden style={{ color: 'var(--accent)' }} /> : <Circle size={16} aria-hidden />}
           </button>}
-          <span className="min-w-0 flex-1 font-medium">{loading ? 'Refreshing changes' : `${status.changedFiles.length} changed file${status.changedFiles.length === 1 ? '' : 's'}`}</span>
+          <span className="min-w-0 flex-1 font-medium">{loading ? 'Refreshing changes' : `${countLabel(counted, 'changed ')}${externalCount > 0 ? ` · ${externalCount} external` : ''}`}</span>
           {(loading || (!lineStatsReady && status.changedFiles.length > 0)) && <LoaderCircle size={13} role="img" aria-label="Loading VCS status" className="animate-spin motion-reduce:animate-none" />}
           {!mergeInProgress && <span style={{ color: 'var(--text-3)' }}>{selectedFiles.length} selected</span>}
         </div>
@@ -1080,6 +1214,9 @@ export function VcsCommitPanel() {
           ) : status.changedFiles.map((file) => {
             const selected = selectedFileSet.has(file.path)
             const conflict = rowConflict(status.activeVcsType, file.status)
+            const blocked = blockedFiles.get(file.path)
+            // A conflict already says so in its row and has its own actions.
+            const reason = conflict || mergeInProgress ? undefined : blocked
             // An uncommitted SVN merge records itself as a property change on the root; it has no lines to count.
             const mergeTracking = isSvnMergeTrackingRow(status, file.path)
             const row = (
@@ -1119,21 +1256,22 @@ export function VcsCommitPanel() {
                 </RowButton>
             )
             return (
-              <div key={file.path} className="uam-rv-file group" data-selected={selected} style={{ color: selected ? 'var(--text)' : 'var(--text-2)' }}>
+              <div key={file.path} className="uam-rv-file group" data-selected={selected} data-blocked={reason ? '' : undefined} style={{ color: selected ? 'var(--text)' : 'var(--text-2)' }}>
                 {!mergeInProgress && /* ui: raw button kept — role=checkbox icon toggle; IconButton adds uam-iconbtn chrome over uam-rv-check-btn */
                 <button
                   type="button"
                   role="checkbox"
                   aria-checked={selected}
-                  aria-label={conflict ? `Resolve the conflict in ${file.path} before selecting it` : `${selected ? 'Deselect' : 'Select'} ${file.path}`}
+                  aria-label={conflict ? `Resolve the conflict in ${file.path} before selecting it` : blocked ? `${file.path} cannot be selected. ${blocked}` : `${selected ? 'Deselect' : 'Select'} ${file.path}`}
                   // Focusable while unavailable, so keyboard users still hear why it cannot be selected.
-                  aria-disabled={conflict ? true : undefined}
-                  onClick={() => { if (!conflict) toggleFile(file.path) }}
+                  aria-disabled={blocked ? true : undefined}
+                  onClick={() => { if (!blocked) toggleFile(file.path) }}
                   className="uam-rv-check-btn"
                 >
-                  {selected ? <CheckCircle2 size={15} aria-hidden style={{ color: 'var(--accent)' }} /> : <Circle size={15} aria-hidden style={{ color: 'var(--text-3)' }} />}
+                  {blocked ? <Ban size={15} aria-hidden /> : selected ? <CheckCircle2 size={15} aria-hidden style={{ color: 'var(--accent)' }} /> : <Circle size={15} aria-hidden style={{ color: 'var(--text-3)' }} />}
                 </button>}
                 {conflict ? <Tooltip label={status.activeVcsType === 'git' ? GIT_CONFLICT_TOOLTIP : file.blocksIncoming ? BLOCKED_TOOLTIP : CONFLICT_TOOLTIP}>{row}</Tooltip> : row}
+                {reason && <span className="uam-rv-file__reason">{reason}</span>}
                 {conflict && resolveAvailable && activeSessionId && (
                   <ConflictActions
                     file={file}
@@ -1181,8 +1319,8 @@ export function VcsCommitPanel() {
             <Button variant="primary" block disabled={committing || updating || unmergedCount > 0 || skippedCount > 0 || Boolean(merge) || (status.activeVcsType === 'svn' && !title.trim())} leadingIcon={committing ? <LoaderCircle size={15} className="animate-spin motion-reduce:animate-none" /> : <GitMerge size={15} />} onClick={() => { if (status.activeVcsType === 'svn') openMerge('commit'); else void commitMerge() }}>
               {committing ? 'Committing…' : 'Commit merge'}
             </Button>
-          </> : <Button variant="primary" block disabled={commitDisabled} leadingIcon={committing ? <LoaderCircle size={15} className="animate-spin motion-reduce:animate-none" /> : <GitCommitHorizontal size={15} />} onClick={() => { void commit() }}>
-            {committing ? 'Committing…' : `Commit ${selectedFiles.length} file${selectedFiles.length === 1 ? '' : 's'}`}
+          </> : <Button variant="primary" block disabled={commitDisabled} leadingIcon={committing ? <LoaderCircle size={15} className="animate-spin motion-reduce:animate-none" /> : <GitCommitHorizontal size={15} />} onClick={() => { if (wholeFolders.length > 0) setConfirmingFolders(true); else void commit() }}>
+            {committing ? 'Committing…' : commitLabel}
           </Button>}
         </div>
       </div>}
@@ -1210,6 +1348,20 @@ export function VcsCommitPanel() {
       >
         <span className="block font-mono text-xs" style={{ color: 'var(--text)' }}>{resolving?.path}</span>
         <span className="mt-2 block">{resolving && resolveChoice ? resolveChoice.confirm[resolving.kind] : ''}</span>
+      </ConfirmDialog>
+      <ConfirmDialog
+        open={confirmingFolders && wholeFolders.length > 0}
+        title="Commit whole folders?"
+        confirmLabel={commitLabel}
+        tone="primary"
+        onConfirm={() => { void commit() }}
+        onCancel={() => setConfirmingFolders(false)}
+      >
+        <span className="block">SVN commits these folders with everything inside them, including files not listed here:</span>
+        <span className="mt-2 block max-h-40 overflow-y-auto font-mono text-xs" style={{ color: 'var(--text)' }}>
+          {wholeFolders.map((file) => <span key={file.path} className="block break-all">{file.path} ({wholeFolderAction(file.status)})</span>)}
+        </span>
+        {wholeFolders.some((file) => file.status.charAt(3) === '+') && <span className="mt-2 block">Your edits inside a copied or moved folder are committed only if they are selected too.</span>}
       </ConfirmDialog>
       <ConfirmDialog
         open={Boolean(merge && merge.chatId === activeSessionId && !merge.refused)}

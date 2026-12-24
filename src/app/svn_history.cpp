@@ -768,6 +768,24 @@ namespace uam::svn_history
 		return true;
 	}
 
+	std::map<std::string, std::string> Kinds(const VcsCommandRunner& svn, const std::vector<std::string>& paths)
+	{
+		std::map<std::string, std::string> kinds;
+		for (std::size_t first = 0; first < paths.size(); first += kConflictTargetsPerInfo)
+		{
+			std::vector<std::string> args = {"info", "--xml", "--non-interactive", "--"};
+			for (std::size_t index = first; index < std::min(paths.size(), first + kConflictTargetsPerInfo); ++index) args.push_back(paths[index] + "@");
+			const std::string xml = svn(args, kReadTimeoutMs).output;
+			for (std::size_t at = xml.find("<entry"); at != std::string::npos; at = xml.find("<entry", at + 1))
+			{
+				const std::string_view head = std::string_view(xml).substr(at, xml.find('>', at) - at);
+				kinds[ForwardSlashes(Attribute(head, "path"))] = Attribute(head, "kind");
+			}
+		}
+		return kinds;
+	}
+
+
 	namespace
 	{
 		/// Settles a BlockedAdd by keeping the person's item as an edit of the repository's (`keep`), or by taking the repository's
@@ -1897,6 +1915,15 @@ namespace uam
 		static constexpr std::string_view columns[kSvnStatusCodeWidth] = {" ADMRCXI?!~", " MC", " L", " +", " SX", " KOTB", " C"};
 		std::vector<VcsChangedFile> files;
 		std::vector<std::string> external_folders;
+		// Defensive: svn echoes absolute targets; selections must stay workspace-relative.
+		const auto relative = [&](std::string path)
+		{
+			if (!workspace.empty() && path.size() > workspace.size() + 1 && path.starts_with(workspace) &&
+			    (path[workspace.size()] == '/' || path[workspace.size()] == '\\'))
+				path.erase(0, workspace.size() + 1);
+			return path;
+		};
+		bool after_row = false;
 		std::size_t position = 0;
 		while (position < output.size())
 		{
@@ -1905,6 +1932,18 @@ namespace uam
 			std::string_view line = output.substr(position, end - position);
 			position = end + 1;
 			if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+			// svn prints a move's other side below the row. UAM runs svn in English except on Windows, where a translated line is
+			// not recognised and a commit of one side alone gets svn's own refusal.
+			if (constexpr std::string_view detail = "        > "; after_row && line.starts_with(detail))
+			{
+				const std::string_view text = line.substr(detail.size());
+				constexpr std::string_view from = "moved from ", to = "moved to ", swapped = "swapped places with ";
+				if (text.starts_with(from)) files.back().moved_from = relative(std::string(text.substr(from.size())));
+				else if (text.starts_with(to)) files.back().moved_to = relative(std::string(text.substr(to.size())));
+				else if (text.starts_with(swapped)) files.back().moved_from = files.back().moved_to = relative(std::string(text.substr(swapped.size())));
+				continue;
+			}
+			after_row = false;
 			if (line.size() <= kSvnStatusPathOffset || line[kSvnStatusCodeWidth] != ' ') continue;
 			bool valid = true;
 			for (std::size_t column = 0; column < kSvnStatusCodeWidth && valid; ++column)
@@ -1912,19 +1951,17 @@ namespace uam
 			if (!valid || line.substr(0, kSvnStatusCodeWidth) == "       ") continue;
 			// A lock alone (sixth column) is not a change: committing it would publish nothing.
 			if (line.substr(0, 5) == "     " && line[6] == ' ') continue;
+			// Nor is a switched path (fifth column): only what changed at or below it can be committed.
+			if (line.substr(0, 5) == "    S" && line[6] == ' ') continue;
 			std::string code(line.substr(0, kSvnStatusCodeWidth));
 			while (!code.empty() && code.back() == ' ') code.pop_back();
-			std::string path(line.substr(kSvnStatusPathOffset));
-			// Defensive: svn echoes absolute targets; selections must stay workspace-relative.
-			if (!workspace.empty() && path.size() > workspace.size() + 1 && path.starts_with(workspace) &&
-			    (path[workspace.size()] == '/' || path[workspace.size()] == '\\'))
-				path.erase(0, workspace.size() + 1);
-			VcsChangedFile file{std::move(path), std::move(code), true};
+			VcsChangedFile file{relative(std::string(line.substr(kSvnStatusPathOffset))), std::move(code), true};
 			// svn lists an external folder first and what changed inside it afterwards.
 			const auto inside = [&](const std::string& folder) { return file.path.size() > folder.size() && file.path.starts_with(folder) && (file.path[folder.size()] == '/' || file.path[folder.size()] == '\\'); };
 			file.external = file.status.front() == 'X' || file.status == "    X" || std::ranges::any_of(external_folders, inside);
 			if (file.status.front() == 'X') external_folders.push_back(file.path);
 			files.push_back(std::move(file));
+			after_row = true;
 		}
 		return files;
 	}

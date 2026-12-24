@@ -30,6 +30,8 @@ struct ProviderProfile
 	std::vector<std::string> user_message_types;
 	std::vector<std::string> assistant_message_types;
 	std::string native_goal_command;
+
+	bool operator==(const ProviderProfile&) const = default;
 };
 
 /// <summary>
