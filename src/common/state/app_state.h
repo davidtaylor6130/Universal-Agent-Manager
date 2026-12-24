@@ -1899,6 +1899,8 @@ namespace uam
 		std::shared_ptr<const std::uint8_t> managed_subagent_control_incarnation = std::make_shared<const std::uint8_t>(0);
 		std::unordered_map<std::string, std::shared_ptr<const ManagedSubagentCancellationReceipt>> managed_subagent_cancellation_receipts;
 		std::unordered_map<std::string, int64_t> agent_run_deadline_steady_ms;
+		/// The previous scheduler poll, so a run's time limit stands still while a person has to answer it.
+		int64_t agent_run_last_poll_steady_ms = 0;
 		/// A run's result card found its saved parent out of step with memory: when to compare again, and the
 		/// parent state seen then, so a save or reload of the parent retries at once.
 		struct AgentResultRetry

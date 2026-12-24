@@ -4353,7 +4353,18 @@ UAM_TEST(AgentRunSchedulerEnforcesWallClockDeadlineAndReturnsOneDurableBoundedRe
 	transcript.messages.push_back(std::move(partial));
 	app.chats.push_back(std::move(transcript));
 
-	UAM_ASSERT(uam::AgentRunScheduler::PollAtForTests(app, 2000));
+	// Time a person takes to answer the child is not the child's: the limit moves by as long as it waited.
+	uam::AcpSessionState& child = uam::acp_detail::EnsureAcpSessionForChat(app, app.chats.back());
+	child.running = true;
+	child.pending_permission.request_id_json = "1";
+	app.agent_run_deadline_steady_ms[run.id] = 2000;
+	(void)uam::AgentRunScheduler::PollAtForTests(app, 1900);
+	(void)uam::AgentRunScheduler::PollAtForTests(app, 9000);
+	UAM_ASSERT_EQ(app.agent_run_deadline_steady_ms.at(run.id), std::int64_t{9100});
+	UAM_ASSERT_EQ(app.agent_runs.front().status, std::string("running"));
+	app.acp_sessions.clear();
+
+	UAM_ASSERT(uam::AgentRunScheduler::PollAtForTests(app, 9100));
 	UAM_ASSERT_EQ(app.agent_runs.front().status, std::string("failed"));
 	UAM_ASSERT_EQ(app.agent_runs.front().diagnostic_code,
 	              std::string("wall_clock_deadline_exceeded"));

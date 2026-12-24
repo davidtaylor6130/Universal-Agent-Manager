@@ -162,6 +162,15 @@ namespace uam
 			return uam::strings::Trim(chat.native_session_id);
 		}
 
+		/// <summary>A sub-agent's request as its parent chat shows it, in the place of the parent's own.</summary>
+		struct SubagentRequestSummary
+		{
+			std::string request_id;
+			std::string attention_kind;
+			nlohmann::json permission;
+			nlohmann::json user_input;
+		};
+
 		struct CatalogSnapshotCache
 		{
 			using WorkspaceKey = std::tuple<bool, bool, std::string, std::string, std::string, std::string>;
@@ -182,6 +191,8 @@ namespace uam
 			std::map<std::string, std::string, std::less<>> execution_capabilities;
 			// Queued and running managed runs per root chat, counted once instead of scanning every run for every chat.
 			std::optional<std::unordered_map<std::string, std::size_t>> active_run_counts;
+			// The sub-agent request each root chat shows, read once instead of scanning every run for every chat.
+			std::optional<std::unordered_map<std::string, SubagentRequestSummary>> subagent_requests;
 			// Finds the parent whose memory level a sub-agent chat follows, indexed once instead of scanned for every chat.
 			std::optional<uam::memory_policy::ChatLookup> chat_lookup;
 			// A chat's summary reads its attention revision three times; unopened chats compare two timestamps for it.
@@ -2049,6 +2060,33 @@ namespace uam
 			return input_json;
 		}
 
+		const std::unordered_map<std::string, SubagentRequestSummary>& SubagentRequests(const AppState& app, CatalogSnapshotCache& cache)
+		{
+			if (!cache.subagent_requests)
+			{
+				cache.subagent_requests.emplace();
+				for (const auto& [root_id, waiting] : ManagedSubagentControlService::WaitingRequests(app))
+				{
+					SubagentRequestSummary summary{waiting.request_id, AcpAttentionKindForFrontend(*waiting.session), nullptr, nullptr};
+					const auto asked = [&waiting](const nlohmann::json& text)
+					{ return "Sub-agent " + waiting.asker + " is asking" + (text.get_ref<const std::string&>().empty() ? "" : ": " + text.get_ref<const std::string&>()); };
+					if (summary.permission = SerializePendingAcpPermission(*waiting.session); !summary.permission.is_null())
+					{
+						summary.permission["requestId"] = waiting.request_id;
+						summary.permission["toolCallId"] = ""; // Names a tool of the sub-agent's own conversation.
+						summary.permission["title"] = asked(summary.permission["title"]);
+					}
+					else if (summary.user_input = SerializePendingAcpUserInput(waiting.session->pending_user_input); !summary.user_input.is_null())
+					{
+						summary.user_input["requestId"] = waiting.request_id;
+						for (nlohmann::json& question : summary.user_input["questions"]) question["header"] = asked(question["header"]);
+					}
+					cache.subagent_requests->emplace(root_id, std::move(summary));
+				}
+			}
+			return *cache.subagent_requests;
+		}
+
 		const std::unordered_map<std::string, std::size_t>& ActiveRunCounts(const AppState& app, CatalogSnapshotCache& cache)
 		{
 			if (!cache.active_run_counts)
@@ -2176,6 +2214,12 @@ namespace uam
 			{
 				w.Set("pendingUserInput", SerializePendingAcpUserInput(*approval));
 				w.Set("attentionKind", "question");
+			}
+			else if (const auto asked = SubagentRequests(app, cache).find(chat.id); asked != SubagentRequests(app, cache).end())
+			{
+				w.Set("pendingPermission", asked->second.permission);
+				w.Set("pendingUserInput", asked->second.user_input);
+				w.Set("attentionKind", asked->second.attention_kind);
 			}
 			w.Set("providerUsage", nullptr);
 		}
@@ -2348,6 +2392,14 @@ namespace uam
 			{
 				acp_json["pendingUserInput"] = SerializePendingAcpUserInput(session->pending_user_input);
 			}
+			// The chat's own request comes first; a sub-agent's takes the same place once there is none.
+			if (acp_json["pendingPermission"].is_null() && acp_json["pendingUserInput"].is_null())
+				if (const auto asked = SubagentRequests(app, cache).find(chat.id); asked != SubagentRequests(app, cache).end())
+				{
+					acp_json["pendingPermission"] = asked->second.permission;
+					acp_json["pendingUserInput"] = asked->second.user_input;
+					acp_json["attentionKind"] = asked->second.attention_kind;
+				}
 			acp_json["providerUsage"] = SerializeAcpProviderUsage(session->provider_usage);
 			if (cache.catalog_table != nullptr && cache.live_fields == nullptr) StateSerializer::ReferenceModelCatalog(acp_json, *cache.catalog_table);
 
@@ -2879,6 +2931,7 @@ namespace uam
 			std::unordered_map<std::string, std::string> resolved_native_sessions;
 			std::unordered_map<std::string, std::size_t> active_runs;
 			std::unordered_map<std::string, std::size_t> managed_subagents;
+			std::unordered_map<std::string, std::string> subagent_requests;
 		};
 		thread_local ChatSummaryInputs g_chat_summary_inputs;
 
@@ -2947,6 +3000,9 @@ namespace uam
 			MarkChangedKeys(table, seen.resolved_native_sessions, app.resolved_native_sessions_by_chat_id);
 			MarkChangedKeys(table, seen.active_runs, ActiveRunCounts(app, cache));
 			MarkChangedKeys(table, seen.managed_subagents, ManagedSubagentCounts(app));
+			std::unordered_map<std::string, std::string> subagent_requests;
+			for (const auto& [root_id, request] : SubagentRequests(app, cache)) subagent_requests.emplace(root_id, request.request_id);
+			MarkChangedKeys(table, seen.subagent_requests, subagent_requests);
 
 			std::unordered_set<std::string_view> live;
 			for (const auto& session : app.acp_sessions)

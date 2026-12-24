@@ -4192,6 +4192,10 @@ namespace uam
 	static bool PollAt(AppState& app, int64_t now_epoch_ms, int64_t now_steady_ms)
 	{
 		g_poll_steady_ms = now_steady_ms;
+		if (const int64_t elapsed_ms = now_steady_ms - std::exchange(app.agent_run_last_poll_steady_ms, now_steady_ms); elapsed_ms > 0 && elapsed_ms != now_steady_ms)
+			for (const AgentRun& run : app.agent_runs)
+				if (const auto deadline = app.agent_run_deadline_steady_ms.find(run.id); deadline != app.agent_run_deadline_steady_ms.end() && !ManagedSubagentControlService::WaitingFor(app, run).empty())
+					deadline->second += elapsed_ms;
 		app.agent_routing_held_this_poll.clear();
 		PruneFollowupWitnesses(app);
 		bool changed = TightenManagedChildren(app);

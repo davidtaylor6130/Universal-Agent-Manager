@@ -745,6 +745,53 @@ namespace uam
 				counts[root] += extra;
 	}
 
+	namespace
+	{
+		constexpr std::string_view kSubagentRequestPrefix = "subagent:";
+
+		/// The live session of a run's own chat while its provider waits for a person.
+		const AcpSessionState* WaitingSession(const AppState& app, const AgentRun& run)
+		{
+			const AcpSessionState* session = FindAcpSessionForChat(app, run.transcript_chat_id);
+			return session != nullptr && session->running && (!session->pending_permission.request_id_json.empty() || !session->pending_user_input.request_id_json.empty()) ? session : nullptr;
+		}
+	}
+
+	std::unordered_map<std::string, WaitingSubagentRequest> ManagedSubagentControlService::WaitingRequests(const AppState& app)
+	{
+		std::unordered_map<std::string, WaitingSubagentRequest> waiting;
+		for (const AgentRun& run : app.agent_runs)
+		{
+			const AcpSessionState* session = waiting.contains(run.root_chat_id) ? nullptr : WaitingSession(app, run);
+			if (session == nullptr) continue;
+			const std::string& request = session->pending_permission.request_id_json.empty() ? session->pending_user_input.request_id_json : session->pending_permission.request_id_json;
+			const std::string title = TaskTitle(run);
+			waiting.emplace(run.root_chat_id, WaitingSubagentRequest{session, std::string(kSubagentRequestPrefix) + run.transcript_chat_id + ":" + request, title.empty() ? run.agent_id : title});
+		}
+		return waiting;
+	}
+
+	bool ManagedSubagentControlService::ResolveRequestOwner(const AppState& app, std::string& chat_id, std::string& request_id)
+	{
+		if (!request_id.starts_with(kSubagentRequestPrefix)) return true;
+		for (const AgentRun& run : app.agent_runs)
+		{
+			const std::string prefix = std::string(kSubagentRequestPrefix) + run.transcript_chat_id + ":";
+			if (run.root_chat_id != chat_id || !request_id.starts_with(prefix)) continue;
+			chat_id = run.transcript_chat_id;
+			request_id.erase(0, prefix.size());
+			return true;
+		}
+		return false;
+	}
+
+	std::string_view ManagedSubagentControlService::WaitingFor(const AppState& app, const AgentRun& run)
+	{
+		if (const AcpSessionState* session = WaitingSession(app, run)) return session->pending_permission.request_id_json.empty() ? "answer" : "approval";
+		return std::ranges::any_of(app.uam_control_capabilities, [&run](const UamControlCapability& capability)
+		{ return capability.pending_approval.has_value() && capability.session_chat_id == run.transcript_chat_id; }) ? "approval" : "";
+	}
+
 	bool ManagedSubagentControlService::CaptureRestartTranscript(const AppState& app, std::string_view root_id, std::string_view transcript_id, ManagedAgentTranscriptReadIdentity& identity)
 	{
 		const auto history = app.managed_initial_history;

@@ -25,6 +25,7 @@
 #include "common/runtime/acp/acp_permissions.h"
 #include "common/runtime/acp/acp_session_runtime.h"
 #include "app/uam_control_service.h"
+#include "app/managed_subagent_control_service.h"
 #include "app/chat_domain_service.h"
 #include "common/utils/diagnostic_log.h"
 #include "app/attachment_preview_service.h"
@@ -1655,12 +1656,17 @@ void UamQueryHandler::HandleCancelAcpTurn(CefRefPtr<CefBrowser> browser, const n
 
 void UamQueryHandler::HandleResolveAcpPermission(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb)
 {
-	const std::string chat_id = payload.value("chatId", "");
-	const std::string request_id = payload.value("requestId", "");
+	std::string chat_id = payload.value("chatId", "");
+	std::string request_id = payload.value("requestId", "");
 	const std::string option_id = payload.value("optionId", "");
 	const bool cancelled = payload.value("cancelled", false) || option_id == uam::acp_permissions::kCancelledOptionId;
 
 	std::string error;
+	if (!uam::ManagedSubagentControlService::ResolveRequestOwner(m_app, chat_id, request_id))
+	{
+		cb->Failure(409, "This permission request is no longer active.");
+		return;
+	}
 	if (!uam::ResolveAcpPermission(m_app, chat_id, request_id, option_id, cancelled, &error))
 	{
 		cb->Failure(409, FailureDetailOrFallback(error, "Failed to resolve ACP permission request."));
@@ -1673,8 +1679,8 @@ void UamQueryHandler::HandleResolveAcpPermission(CefRefPtr<CefBrowser> browser, 
 
 void UamQueryHandler::HandleResolveAcpUserInput(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb)
 {
-	const std::string chat_id = payload.value("chatId", "");
-	const std::string request_id = payload.value("requestId", "");
+	std::string chat_id = payload.value("chatId", "");
+	std::string request_id = payload.value("requestId", "");
 	std::map<std::string, std::vector<std::string>> answers;
 
 	const nlohmann::json* raw_answers = uam::nlohmann_json::FindObjectField(payload, "answers");
@@ -1695,6 +1701,11 @@ void UamQueryHandler::HandleResolveAcpUserInput(CefRefPtr<CefBrowser> browser, c
 	}
 
 	std::string error;
+	if (!uam::ManagedSubagentControlService::ResolveRequestOwner(m_app, chat_id, request_id))
+	{
+		cb->Failure(409, "This question is no longer active.");
+		return;
+	}
 	const bool is_uam_control_request = request_id.rfind("uam-control:", 0) == 0;
 	const bool resolved = is_uam_control_request
 		? uam::UamControlService::ResolveApproval(m_app, chat_id, request_id, answers, &error)

@@ -1163,9 +1163,9 @@ namespace uam
 			        .reason = "Queued one bounded child run."};
 		}
 
-		nlohmann::json AgentStatusPayload(const AgentRun& run)
+		nlohmann::json AgentStatusPayload(const AppState& app, const AgentRun& run)
 		{
-			return {{"runId", run.id}, {"status", run.status}, {"agentId", run.agent_id},
+			nlohmann::json payload = {{"runId", run.id}, {"status", run.status}, {"agentId", run.agent_id},
 			                   {"providerId", run.provider_id}, {"modelId", run.model_id},
 			                   {"executionCapability", run.execution_capability},
 			                   {"resumedFromRunId", run.resumed_from_run_id},
@@ -1173,6 +1173,8 @@ namespace uam
 			                   {"transcriptChatId", run.transcript_chat_id},
 			                   {"result", run.result_excerpt}, {"diagnosticCode", run.diagnostic_code},
 			                   {"diagnostic", run.diagnostic}};
+			if (const std::string_view waiting = ManagedSubagentControlService::WaitingFor(app, run); !waiting.empty()) payload["waitingFor"] = waiting;
+			return payload;
 		}
 
 		ToolResult AgentStatus(const AppState& app, const UamControlCapability& capability,
@@ -1183,7 +1185,7 @@ namespace uam
 			if (run == nullptr || !IsOwnedDescendant(app, capability, *run))
 				return {.error = "Agent run is outside this capability's descendant scope."};
 			return {.ok = true,
-			        .result = AgentStatusPayload(*run),
+			        .result = AgentStatusPayload(app, *run),
 			        .reason = "Read one owned descendant status."};
 		}
 
@@ -2625,7 +2627,7 @@ namespace uam
 					if (!terminal && run->status != "running" && run->status != "queued") { RetireAgentWait(app, capability); continue; }
 					if (!terminal && UamAgentWait::Clock::now() < wait->semantic_deadline) continue;
 					// Same scoped serializer as immediate inspection; payload is never recomputed after sealing.
-					ToolResult observation{.ok = true, .result = AgentStatusPayload(*run)}; // WaitCurrent already proved the complete bounded scope.
+					ToolResult observation{.ok = true, .result = AgentStatusPayload(app, *run)}; // WaitCurrent already proved the complete bounded scope.
 					if (!observation.ok || !WaitCurrent(app, capability, *wait)) { RetireAgentWait(app, capability); continue; }
 					observation.result["timedOut"] = !terminal;
 					wait->sealed_response = nlohmann::json{{"ok", true}, {"result", std::move(observation.result)}}.dump();
