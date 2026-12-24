@@ -324,6 +324,15 @@ class ChatRepository
 	/// Pure bounded canonical archive decoder; never reads an outbox, resumes input or changes passive-load suppression.
 	static std::optional<std::vector<uam::AcpQueuedUserPromptState>> ParseArchivalQueuedPrompts(
 	    std::string_view canonical_json, std::string_view expected_owner);
+	struct SavedQueueChange
+	{
+		/// The queue fields that replace those in the chat text, as a JSON object; empty when it already holds them.
+		std::string fields_json;
+		/// Input saved for this chat may be missing from the result: its queue file is unreadable or does not match the chat.
+		bool uncertain = false;
+	};
+	/// Reads the queue saved beside a chat file since its last full save, as loading that chat would apply it.
+	static SavedQueueChange ReadSavedQueueChange(const std::filesystem::path& data_root, std::string_view chat_id, std::string_view chat_text);
 	/// Pure complete raw archive capture; a missing queue array produces a validated known-empty archive.
 	static std::shared_ptr<const uam::PassiveQueuedPromptArchive> ParsePassiveQueuedPromptArchive(
 	    std::string_view canonical_json, std::string_view expected_owner);

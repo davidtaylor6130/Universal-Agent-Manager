@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <filesystem>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -62,10 +63,15 @@ namespace uam
 		// Copies chats and folders from a previous version's data root into data_root,
 		// keeping their ids and leaving the source untouched. Existing ids are skipped,
 		// and a fully imported source is recorded so later runs never import it again.
+		// Saved originals and thumbnails a chat refers to are copied with it.
 		// Callers ask the user first (see LegacyDataRootPending).
 		static LocalChatBundleImportResult ImportLegacyDataRoot(
 		    const std::filesystem::path& data_root,
 		    const std::filesystem::path& legacy_root);
+		// Worker only. Fetches originals and thumbnails missing from chats an earlier release copied
+		// without them, from each source still present. Runs once per source, then only for chats
+		// whose files could not be read.
+		static void CopyMissingLegacyChatFiles(const std::filesystem::path& data_root, std::stop_token cancel = {});
 		// True when legacy_root holds earlier-release chats the user has neither copied nor declined.
 		static bool LegacyDataRootPending(
 		    const std::filesystem::path& data_root,

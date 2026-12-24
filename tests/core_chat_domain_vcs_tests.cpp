@@ -812,6 +812,34 @@ UAM_TEST(ChatDomainServiceSelectRememberedOrFirstChatTrimsPersistedId)
 	UAM_ASSERT_EQ(app.settings.last_selected_chat_id, std::string("chat-second"));
 }
 
+UAM_TEST(SavingSettingsBeforeStartupChoosesAChatKeepsTheRememberedChat)
+{
+	TempDir temp("uam-remembered-chat-startup");
+	uam::AppState app;
+	app.data_root = temp.root;
+	app.chat_selection_pending = true;
+	app.settings.remember_last_chat = true;
+	app.settings.last_selected_chat_id = "chat-second";
+	UAM_ASSERT(PersistenceCoordinator().SaveSettings(app));
+	UAM_ASSERT_EQ(app.settings.last_selected_chat_id, std::string("chat-second"));
+
+	app.chats.resize(2);
+	app.chats[0].id = "chat-first";
+	app.chats[1].id = "chat-second";
+	ChatDomainService().SelectRememberedOrFirstChat(app);
+	UAM_ASSERT_EQ(app.selected_chat_index, 1);
+	// Once a chat has been chosen, having none selected is the user's choice again.
+	app.selected_chat_index = -1;
+	ChatDomainService().RefreshRememberedSelection(app);
+	UAM_ASSERT(app.settings.last_selected_chat_id.empty());
+
+	app.chat_selection_pending = true;
+	app.settings.last_selected_chat_id = "chat-second";
+	app.settings.remember_last_chat = false;
+	ChatDomainService().RefreshRememberedSelection(app);
+	UAM_ASSERT(app.settings.last_selected_chat_id.empty());
+}
+
 UAM_TEST(ChatDomainServiceSelectChatByIdTrimsRequestedChatId)
 {
 	uam::AppState app;

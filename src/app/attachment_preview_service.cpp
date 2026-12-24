@@ -260,6 +260,20 @@ namespace uam::attachment_preview
 		return ReadRegular(path, kMaxPreviewBytes, existing) && Digest(existing) == key ? key : std::string{};
 	}
 
+	bool CopyStored(const std::filesystem::path& source_root, const std::filesystem::path& data_root, std::string_view key)
+	{
+		if (!IsKey(key)) return true;
+		const std::string name = std::string(key) + ".png";
+		std::filesystem::path source = source_root / "attachment-previews";
+		std::string png;
+		if (!CacheDirectory(source, false) || !ReadRegular(source / name, kMaxPreviewBytes, png) || Digest(png) != key) return true;
+		std::filesystem::path root = data_root / "attachment-previews";
+		if (!CacheDirectory(root, true)) return false;
+		if (WriteExclusive(root / name, png)) return true;
+		std::string existing;
+		return ReadRegular(root / name, kMaxPreviewBytes, existing) && Digest(existing) == key;
+	}
+
 	Image Read(const std::filesystem::path& data_root, const MessageAttachment& attachment, bool local_host,
 	    std::string_view saved_owner)
 	{

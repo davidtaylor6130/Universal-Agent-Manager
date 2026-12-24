@@ -31,7 +31,7 @@ export function LegacyChatImportPrompt() {
     }
     const result = response.data
     if (result?.status && result.status !== 'complete') {
-      setError(result.errors?.[0] || `${result.failedCount ?? 0} chats could not be copied. Copy again to retry.`)
+      setError(result.errors?.[0] || `${result.failedCount ?? 0} chats could not be copied. Choose Copy chats to try again.`)
       return
     }
     setSources((current) => current.slice(1))

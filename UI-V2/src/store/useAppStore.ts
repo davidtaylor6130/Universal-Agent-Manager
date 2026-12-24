@@ -434,7 +434,7 @@ function deserializeState(
     timerNotices: cpp.timers?.notices ?? existing.timerNotices,
     shellActionNotification: cpp.shellActionNotification ?? existing.shellActionNotification,
     statusLine: cpp.statusLine ?? existing.statusLine,
-    // Absent from full state means no deletion is running, so do not keep the previous value.
+    // Absent or null means no deletion is running, so do not keep the previous value.
     deletionProgress: cpp.deletionProgress,
     pendingDeletion: cpp.pendingDeletion ?? null,
   }

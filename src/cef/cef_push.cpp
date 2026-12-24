@@ -600,7 +600,7 @@ namespace
 		compare_slice("prWatches", g_last_pushed_pr_watches_fingerprint);
 		compare_slice("timers", g_last_pushed_timers_fingerprint);
 		compare_slice("pendingDeletion", g_last_pushed_pending_deletion);
-		// Its absence means that nothing is being deleted, so it is compared as null.
+		// null means that nothing is being deleted.
 		AddChangedJsonField(data, "deletionProgress", fingerprint_state.value("deletionProgress", nlohmann::json(nullptr)), g_last_pushed_deletion_progress);
 
 		const std::string shell_notification = uam::nlohmann_json::TrimmedStringValue(fingerprint_state, {"shellActionNotification"});

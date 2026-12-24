@@ -508,6 +508,17 @@ UAM_TEST(StatePatchIncludesEveryChangedTopLevelStateSlice)
 	UAM_ASSERT_EQ(patch.value("statusLine", ""), after.status_line);
 }
 
+UAM_TEST(StatePatchReportsDeletionProgressAndItsEnd)
+{
+	uam::AppState idle;
+	uam::AppState deleting;
+	deleting.deletion_progress = uam::DeletionProgress{3, 12, "Release notes"};
+	const nlohmann::json expected = {{"completed", 3}, {"total", 12}, {"currentLabel", "Release notes"}};
+	UAM_ASSERT_EQ(nlohmann::json::parse(uam::StatePatchForTests(idle, deleting))["data"].at("deletionProgress"), expected);
+	UAM_ASSERT(nlohmann::json::parse(uam::StatePatchForTests(deleting, idle))["data"].at("deletionProgress").is_null());
+	UAM_ASSERT(!nlohmann::json::parse(uam::StatePatchForTests(deleting, deleting))["data"].contains("deletionProgress"));
+}
+
 UAM_TEST(StatePatchShowsAndWithdrawsAnUnfinishedDeletion)
 {
 	uam::AppState idle;

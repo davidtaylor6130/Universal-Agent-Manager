@@ -512,6 +512,7 @@ void ChatDomainService::SelectRememberedOrFirstChat(uam::AppState& app) const
 		preferred_index = FindChatIndexById(app, app.settings.last_selected_chat_id);
 	}
 
+	app.chat_selection_pending = false;
 	SetSelectedChatIndexOrNearest(app, preferred_index);
 }
 
@@ -707,6 +708,8 @@ void ChatDomainService::RefreshRememberedSelection(uam::AppState& app) const
 		return;
 	}
 
+	// Before startup has chosen a chat, nothing selected says nothing about the last one.
+	if (app.chat_selection_pending && app.selected_chat_index < 0) return;
 	app.settings.last_selected_chat_id = SelectedChatId(app);
 }
 

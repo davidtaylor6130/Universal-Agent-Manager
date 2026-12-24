@@ -598,13 +598,47 @@ namespace
 		}, {}, result);
 	}
 
-	/// <summary>Stages one deleted chat. An unloaded transcript is staged through its saved file, whatever its size.</summary>
-	bool StageDeletedChat(const std::filesystem::path& data_root, const std::filesystem::path& staging_root, const ChatSession& chat)
+	/// <summary>Stages a chat that cannot be opened (too large, damaged or missing) so that it can still be deleted.</summary>
+	/// <remarks>The recovery copy is the saved file and its backup exactly as they are, whatever their size. A chat
+	/// record without a transcript goes beside it, because an interrupted deletion still needs the chat's provider
+	/// session and workspace. Only a file that exists and cannot be copied stops the deletion.</remarks>
+	bool StageUnopenableChat(const std::filesystem::path& data_root, const std::filesystem::path& staging_root, const ChatSession& chat)
 	{
-		// Two chats with one ID cannot both be recovered, so the first copy is never replaced.
-		if (chat.messages_loaded) return ChatRepository::SaveChatIfAbsent(staging_root, chat);
+		const std::filesystem::path primary = AppPaths::UamChatFilePath(data_root, chat.id);
+		const std::filesystem::path originals = staging_root / "originals";
+		if (!uam::paths::CreateDirectoriesNoThrow(originals)) return false;
+		for (const std::filesystem::path& source : {primary, uam::io::MakeBackupPath(primary)})
+		{
+			std::error_code error;
+			const std::filesystem::file_status status = std::filesystem::symlink_status(source, error);
+			if (status.type() == std::filesystem::file_type::not_found) continue;
+			if (error || !std::filesystem::is_regular_file(status)) return false;
+			if (!StageSavedFile(source, originals / source.filename()))
+			{
+				uam::diagnostics::Write("[deletion] Could not copy the saved file of chat " + chat.id + " before deleting it.");
+				return false;
+			}
+		}
+		if (!uam::io::SyncDirectories({originals})) return false;
+		ChatSession record = chat;
+		record.messages.clear();
+		record.messages_loaded = true;
+		record.persisted_message_count = 0;
+		record.persisted_messages_digest.clear();
+		record.memory_last_processed_message_count = 0;
+		record.acp_queued_prompts.clear();
+		record.acp_dispatched_queued_prompt_count = 0;
+		record.acp_queue_storage_error = false;
+		record.acp_unsent_prompt_recoveries.clear();
+		record.managed_followup_input_unavailable = false;
+		record.passive_queued_prompt_archive.reset();
+		return ChatRepository::SaveChatIfAbsent(staging_root, record);
+	}
+
+	/// <summary>Stages an unloaded transcript through its saved file, whatever its size.</summary>
+	bool StageSavedChat(const std::filesystem::path& data_root, const std::filesystem::path& staging_root, const ChatSession& chat)
+	{
 		const std::filesystem::path staged = AppPaths::UamChatFilePath(staging_root, chat.id);
-		if (uam::paths::PathExistsNoThrow(staged) || uam::paths::PathExistsNoThrow(uam::io::MakeBackupPath(staged))) return false;
 		const std::filesystem::path primary = AppPaths::UamChatFilePath(data_root, chat.id);
 		const bool primary_staged = StageSavedFile(primary, staged);
 		// The saved predecessor stays the fallback for a damaged file, in the copy as in the chat folder.
@@ -615,6 +649,24 @@ namespace
 		if (saved && ChatRepository::ChatMetadataFingerprint(staging_root, *saved) == ChatRepository::ChatMetadataFingerprint(staging_root, chat)) return true;
 		// Recovery reads the session and workspace from this copy, so it must hold what UAM knows now.
 		return ChatRepository::PublishPreparedChatSave(ChatRepository::PrepareChatSave(staging_root, chat), false);
+	}
+
+	/// <summary>Stages one deleted chat, whether or not it can be opened.</summary>
+	bool StageDeletedChat(const std::filesystem::path& data_root, const std::filesystem::path& staging_root, const ChatSession& chat)
+	{
+		// Two chats with one ID cannot both be recovered, so the first copy is never replaced.
+		if (chat.messages_loaded) return ChatRepository::SaveChatIfAbsent(staging_root, chat) || StageUnopenableChat(data_root, staging_root, chat);
+		const std::filesystem::path staged = AppPaths::UamChatFilePath(staging_root, chat.id);
+		if (uam::paths::PathExistsNoThrow(staged) || uam::paths::PathExistsNoThrow(uam::io::MakeBackupPath(staged))) return false;
+		if (StageSavedChat(data_root, staging_root, chat)) return true;
+		// A half-staged copy must not stand in for the record.
+		for (const std::filesystem::path& leftover : {staged, uam::io::MakeBackupPath(staged), AppPaths::UamChatSummaryFilePath(staging_root, chat.id)})
+		{
+			std::error_code error;
+			std::filesystem::remove(leftover, error);
+			if (error) return false;
+		}
+		return StageUnopenableChat(data_root, staging_root, chat);
 	}
 
 	bool RemoveDeletionTransactionFiles(const std::filesystem::path& data_root)
