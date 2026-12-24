@@ -12,10 +12,12 @@
 #include <string_view>
 #include <thread>
 #include <tuple>
+#include <type_traits>
 #include <vector>
 
 #include "common/provider/runtime/provider_build_config.h"
 #include "common/utils/uuid.h"
+#include "common/models/provider_option_choices.h"
 #include "common/models/revisioned_vector.h"
 #include "common/models/stamped_elements.h"
 #include "common/security/agent_command_limits.h"
@@ -904,7 +906,7 @@ struct ChatSession
 	std::string reviewer_model_id;
 	std::string reasoning_effort;
 	/// Provider options the user chose for this chat (option id to value), such as OpenCode's effort. Sent when the session does not already use them.
-	std::map<std::string, std::string> provider_option_choices;
+	ProviderOptionChoices provider_option_choices;
 	std::string service_tier;
 	bool service_tier_explicit = false;
 	std::string extra_flags;
@@ -917,6 +919,8 @@ struct ChatSession
 	std::string memory_level = "default";
 	bool small_model_mode = false;
 };
+// Checked here so every build finds it: on Windows a std::map, set, list, deque or unordered container may throw when moved.
+static_assert(std::is_nothrow_swappable_v<ChatSession>);
 
 struct MemoryWorkerBinding
 {
