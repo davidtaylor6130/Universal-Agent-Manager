@@ -98,6 +98,7 @@ import { buildProviderReasoningOptions, buildCodexSpeedOptions, buildModelOption
 import './settings-motion.css'
 import './settings-shell.css'
 import { isSshHost } from '../../utils/remoteWorkspace'
+import { getTopmostModal } from '../../utils/modalFocus'
 import { failureDetail, reportAppFailure, reportAppNotice } from '../../utils/appFailure'
 
 /** The 15-minute stepper shared by the provider turn timeout and the tool call limit. */
@@ -1382,7 +1383,8 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
 
   useEffect(() => {
     dialogRef.current?.focus()
-    return () => openerRef.current?.focus()
+    // A window that opened as Settings closed, such as New chat, keeps the focus.
+    return () => { if (!getTopmostModal()) openerRef.current?.focus() }
   }, [])
 
   // A link from another surface (the getting started guide, a notice) moves an open Settings through the usual unsaved-changes checks.

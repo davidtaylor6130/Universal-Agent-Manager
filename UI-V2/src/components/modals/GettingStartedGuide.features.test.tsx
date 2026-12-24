@@ -20,7 +20,7 @@ it('reaches the end in a build with one provider, without Codex and SSH', async 
   useAppStore.setState({ gettingStartedPending: true, gettingStartedView: 'auto', providers: BUILT_IN_PROVIDERS, providerAvailability: [], providerChatDefaults: {}, folders: [], cliVersionManager: { providers: [] } })
   const host = document.body.appendChild(document.createElement('div'))
   const root = createRoot(host)
-  act(() => root.render(<GettingStartedGuide />))
+  act(() => root.render(<GettingStartedGuide onNewChat={() => {}} />))
   const step = () => document.querySelector('.uam-swap__in')!
   const next = () => act(async () => Array.from(document.querySelectorAll('button')).find((button) => button.textContent === 'Next')!.click())
   await next()
