@@ -2484,6 +2484,8 @@ button.uam-commit-check { cursor: pointer; }
 }
 .uam-composer-side-controls > button { color: var(--text); }
 .uam-composer-side-controls > button svg { color: var(--warning); }
+/* The composer covers the tab's lower edge, so the ring is drawn inside each control. */
+.uam-composer-side-controls :focus-visible { outline-offset: var(--focus-inset); }
 .uam-composer-side-controls__pill {
   display: inline-flex;
   align-items: center;
