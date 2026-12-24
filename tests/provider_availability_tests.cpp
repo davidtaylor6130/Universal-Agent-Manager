@@ -276,6 +276,7 @@ UAM_TEST(ProviderInstallAttemptStaysNewAfterHelperUpdateErasesHostState)
 		state.execution_host = lab;
 		state.checked = true;
 		state.installed_version = "0.148.0";
+		state.install_method = "npm";
 		state.raw_output = "[UAM CLI PATH] /usr/local/bin/codex|../lib/node_modules/@openai/codex/bin/codex.js\n[UAM CLI RUNNING] 0\ncodex-cli 0.148.0\n";
 		std::string error;
 		UAM_ASSERT(ProviderCliCompatibilityService().StartInstallProviderVersion(fixture.app, "codex-cli", "latest", &error, "lab", false, true));
