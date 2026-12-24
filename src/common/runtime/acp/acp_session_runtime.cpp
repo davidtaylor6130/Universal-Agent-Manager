@@ -7501,8 +7501,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 		session.context_compaction_in_progress = false;
 		session.recovering_remote_turn = false;
 		session.recovering_remote_process = false;
-		session.codex_known_child_thread_ids.clear();
-		session.codex_live_background_thread_ids.clear();
+		ClearExitedProcessChildren(session);
 		session.turn_checkpoint_eligible = false;
 		session.cancel_requested = false;
 		session.cancel_requested_time_s = 0.0;
@@ -8713,6 +8712,11 @@ For desktop observation and input, use only the provider's built-in controller; 
 						}
 					}
 				}
+				if (reconnect_chat != nullptr && acp_detail::RunWaitingGoalReviewIfReady(app, session, *reconnect_chat, browser, GetAppTimeSeconds()))
+				{
+					changed = true;
+					continue;
+				}
 				if (reconnect_chat != nullptr && TryReconnectAcpSession(app, session, *reconnect_chat, GetAppTimeSeconds()))
 				{
 					changed = true;
@@ -8863,6 +8867,11 @@ For desktop observation and input, use only the provider's built-in controller; 
 			}
 
 			if (UpdateAcpStaleWait(session, GetAppTimeSeconds()))
+			{
+				changed = true;
+			}
+
+			if (acp_detail::RunWaitingGoalReviewIfReady(app, session, chat, browser, GetAppTimeSeconds()))
 			{
 				changed = true;
 			}
@@ -9407,8 +9416,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 			if (stop.confirmed)
 			{
 				(void)acp_detail::SettleClaudeBackgroundTasks(*stop.session, stop.chat, uam::acp_statuses::kCancelled);
-				stop.session->codex_known_child_thread_ids.clear();
-				stop.session->codex_live_background_thread_ids.clear();
+				ClearExitedProcessChildren(*stop.session);
 				stop.chat->remote_stop_cleanup_pending = false;
 				stop.chat->remote_process_exists = false;
 				stop.chat->remote_launch_agent_policy.reset();

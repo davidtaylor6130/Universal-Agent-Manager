@@ -3266,17 +3266,23 @@ namespace uam
 			j["settings"]["computerUseRevocationPending"] = !app.computer_use_revocation_pending_chat_ids.empty();
 			j["settings"]["branchSwitching"] = true;
 			j["settings"]["branchSwitchSystems"] = BranchSwitchSystems();
-			for (nlohmann::json& host : j["settings"]["executionHosts"])
-			{
-				const ExecutionHost* configured = uam::execution_hosts::Find(app.settings.execution_hosts, host.value("id", ""));
-				if (configured != nullptr) uam::icons::AddFrontendAsset(host, app.data_root, configured->custom_icon);
-				// The UI compares this with the host's installed runnerSha256 to offer rebuilt helpers.
-				if (configured != nullptr && configured->transport == "ssh")
-					host["bundledRunnerSha256"] = uam::remote::PackagedRunnerSha256(configured->platform, configured->architecture);
-			}
+			DecorateExecutionHosts(app, j["settings"]);
 		}
 
 		return j;
+	}
+
+	void StateSerializer::DecorateExecutionHosts(const AppState& app, nlohmann::json& settings)
+	{
+		for (nlohmann::json& host : settings["executionHosts"])
+		{
+			const ExecutionHost* configured = uam::execution_hosts::Find(app.settings.execution_hosts, host.value("id", ""));
+			if (configured == nullptr) continue;
+			uam::icons::AddFrontendAsset(host, app.data_root, configured->custom_icon);
+			// The UI compares this with the host's installed runnerSha256 to offer rebuilt helpers.
+			if (configured->transport == "ssh")
+				host["bundledRunnerSha256"] = uam::remote::PackagedRunnerSha256(configured->platform, configured->architecture);
+		}
 	}
 
 	nlohmann::json StateSerializer::SerializeChatSummary(const AppState& app, const ChatSession& chat, nlohmann::json* model_catalogs)
@@ -3512,7 +3518,7 @@ namespace uam
 			    {settings, profiles, known.cli_versions.Version(app.runtime_cli_versions_by_provider_id), known.cli_tasks.Version(CliTaskFields(app)), known.cli_blocking_chats.Version(ProviderCliBlockingChats(app))},
 			    app.provider_profiles.size() * (app.settings.execution_hosts.size() + 1), false, [&app] { return SerializeCliVersionManager(app); });
 			const bool revocation_pending = !app.computer_use_revocation_pending_chat_ids.empty();
-			AddPushedSlice(state, "settings", known.settings_slice, {settings, known.settings_status.Version((revocation_pending ? "1" : "0") + app.memory_last_status)}, app.settings.execution_hosts.size() + 1, false,
+			AddPushedSlice(state, "settings", known.settings_slice, {settings, known.settings_status.Version((revocation_pending ? "1" : "0") + app.memory_last_status)}, app.settings.execution_hosts.size() + 1, true,
 			    [&app] { return StateSerializer::SerializeSettingsForPatch(app); });
 		}
 	} // namespace
@@ -3527,6 +3533,7 @@ namespace uam
 	{
 		nlohmann::json settings = uam::settings_frontend_json::SerializeLiveSettingsFields(app.settings, app.memory_last_status);
 		settings["computerUseRevocationPending"] = !app.computer_use_revocation_pending_chat_ids.empty();
+		DecorateExecutionHosts(app, settings);
 		return settings;
 	}
 
@@ -3614,11 +3621,7 @@ namespace uam
 			j["settings"]["computerUseRevocationPending"] = !app.computer_use_revocation_pending_chat_ids.empty();
 			j["settings"]["branchSwitching"] = true;
 			j["settings"]["branchSwitchSystems"] = BranchSwitchSystems();
-			for (nlohmann::json& host : j["settings"]["executionHosts"])
-			{
-				const ExecutionHost* configured = uam::execution_hosts::Find(app.settings.execution_hosts, host.value("id", ""));
-				if (configured != nullptr) uam::icons::AddFrontendAsset(host, app.data_root, configured->custom_icon);
-			}
+			DecorateExecutionHosts(app, j["settings"]);
 		}
 
 		return j;

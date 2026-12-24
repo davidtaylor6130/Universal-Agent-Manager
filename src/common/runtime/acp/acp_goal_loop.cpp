@@ -279,6 +279,48 @@ namespace uam::acp_detail
 		}
 	}
 
+bool GoalBackgroundWorkIsLive(const AcpSessionState& session)
+{
+	return session.claude_self_started_turn || ProviderRuntimeRegistry::ResolveById(session.provider_id).AcpBackgroundTaskCount(session) > 0;
+}
+
+// A provider reports a finished background task before it starts its own turn about it; starting a new process in between would end that turn.
+constexpr double kGoalBackgroundSettleSeconds = 2.0;
+
+static bool GoalBackgroundWorkJustEnded(const AcpSessionState& session, double now_seconds)
+{
+	return session.running && session.goal_background_work_seen_at && now_seconds - *session.goal_background_work_seen_at < kGoalBackgroundSettleSeconds;
+}
+
+bool GoalContinuationMustWait(const AcpSessionState& session, const Goal& goal)
+{
+	return AcpSessionHasActiveTurn(session) || (!GoalService::IsProviderManaged(goal) &&
+	    (GoalBackgroundWorkIsLive(session) || GoalBackgroundWorkJustEnded(session, GetAppTimeSeconds())));
+}
+
+/// Starts the next worker turn after a review. The review process may still be ending because the reviewer left work of its own
+/// running; the poll then continues the goal once it is gone.
+static void QueueWorkerAfterReview(AppState& app, AcpSessionState& session, ChatSession& chat, const std::string& prompt, const std::string& model_id, const std::string& goal_id)
+{
+	if (QueueGoalInternalPrompt(app, session, chat, prompt, false, model_id, true) || !session.local_stop_pending || !chat.goal_owner_chat_id.empty()) return;
+	chat.goal_pending_continuation_id = goal_id;
+	SaveChatQuietly(app, chat);
+}
+
+/// Counts a finished worker turn's tokens for its goal, less what was counted when its review started waiting. Returns the turn's total.
+static std::int64_t ChargeGoalWorkerTurn(AppState& app, AcpSessionState& session, const ChatSession& chat, const std::string& goal_id, std::int64_t already_charged)
+{
+	if (ProviderRuntimeRegistry::ResolveById(session.provider_id).AcpAccountsGoalUsage()) return 0;
+	// Count the provider-reported usage of the worker turn, as reviews do; the text estimate is only a labelled fallback.
+	const auto& receipt = session.goal_review_usage;
+	const bool reported = !receipt.consumed && receipt.turn_serial == session.turn_serial && receipt.tokens &&
+	    !receipt.session_id.empty() && receipt.session_id == session.session_id;
+	const std::int64_t worker_tokens = reported ? *receipt.tokens : EstimateGoalTurnTokens(chat, session);
+	if (!reported) AppendGoalLoopDiagnostic(session, "goal_worker_usage_estimated", goal_id);
+	GoalService::RecordTurnCompletion(app, GoalOwnerChatId(chat), goal_id, std::max<std::int64_t>(0, worker_tokens - already_charged));
+	return std::max(worker_tokens, already_charged);
+}
+
 bool ResumeGoal(AppState& app, const std::string& chat_id, const std::string& goal_id, std::string* error_out, bool restart, bool user_action, bool replace_native, GoalResumeStage stage, std::function<bool()> admitted_owner, std::function<bool()> continuation_owned,
     std::function<void(bool, std::string)> completion)
 {
@@ -329,7 +371,7 @@ bool ResumeGoal(AppState& app, const std::string& chat_id, const std::string& go
 			*error_out = "Pause the current turn and wait for it to stop before restarting the goal budget.";
 		return false;
 	}
-	if (!GoalService::IsProviderManaged(*goal) && (session == nullptr || !AcpSessionHasActiveTurn(*session)))
+	if (!GoalService::IsProviderManaged(*goal) && (session == nullptr || !GoalContinuationMustWait(*session, *goal)))
 	{
 		const WorktreeLaunchPreparationResult workspace = PrepareWorktreeForLaunch(app, *chat);
 		if (workspace.state != WorktreeLaunchPreparationState::Ready)
@@ -348,7 +390,7 @@ bool ResumeGoal(AppState& app, const std::string& chat_id, const std::string& go
 		if (error_out != nullptr) *error_out = "The provider is not ready to resume this goal.";
 		return false;
 	}
-	if (stage == GoalResumeStage::Normal && !restart && !GoalService::IsProviderManaged(*goal) && goal->status == GoalStatus::Active && chat->active_goal_id == goal_id && session != nullptr && AcpSessionHasActiveTurn(*session)) return true;
+	if (stage == GoalResumeStage::Normal && !restart && !GoalService::IsProviderManaged(*goal) && goal->status == GoalStatus::Active && chat->active_goal_id == goal_id && session != nullptr && GoalContinuationMustWait(*session, *goal)) return true;
 	if (!restart && session->codex_goal_native_active && goal->status == GoalStatus::Active && chat->active_goal_id == goal_id &&
 		CodexGoalReceiptMatchesOwner(*session, *chat, session->codex_goal_owner, session->session_id)) return true;
 	std::string prompt = GoalService::IsProviderManaged(*goal)
@@ -402,7 +444,7 @@ bool ResumeGoal(AppState& app, const std::string& chat_id, const std::string& go
 			if (error_out != nullptr) *error_out = "Failed to activate the goal.";
 			return false;
 		}
-		const bool active_turn = AcpSessionHasActiveTurn(*session);
+		const bool active_turn = GoalContinuationMustWait(*session, *goal);
 		chat->goal_pending_continuation_id = active_turn && !(chat->provider_id == uam::provider_ids::kCodexCli && GoalService::IsProviderManaged(*goal)) ? goal_id : "";
 		if (stage == GoalResumeStage::PrepareOnly)
 		{
@@ -418,7 +460,7 @@ bool ResumeGoal(AppState& app, const std::string& chat_id, const std::string& go
 		}
 	}
 	const std::string model_id = GoalService::IsProviderManaged(*goal) ? chat->model_id : GoalService::WorkerModelId(*chat, *goal);
-	const bool active_turn = AcpSessionHasActiveTurn(*session);
+	const bool active_turn = GoalContinuationMustWait(*session, *goal);
 	if (chat->provider_id == uam::provider_ids::kCodexCli && GoalService::IsProviderManaged(*goal))
 	{
 		chat->goal_pending_continuation_id.clear();
@@ -635,8 +677,7 @@ bool HandleGoalReviewCompletion(AppState& app, AcpSessionState& session, ChatSes
 			const ChatSession* model_chat = GoalOwnerChat(app, chat);
 			if (model_chat == nullptr) model_chat = &chat;
 			const std::string worker_prompt = GoalService::BuildContinuationPrompt(*active_goal, active_goal->tokens_used, active_goal->token_budget, model_chat->small_model_mode, active_goal->current_step);
-			(void)QueueGoalInternalPrompt(app, session, chat, worker_prompt, false,
-			                              GoalService::WorkerModelId(*model_chat, *active_goal), true);
+			QueueWorkerAfterReview(app, session, chat, worker_prompt, GoalService::WorkerModelId(*model_chat, *active_goal), goal_id);
 		}
 		else
 		{
@@ -701,8 +742,7 @@ bool HandleGoalReviewCompletion(AppState& app, AcpSessionState& session, ChatSes
 	const std::string worker_prompt = model_chat->small_model_mode
 	                                  ? GoalService::BuildContinuationPrompt(*active_goal, active_goal->tokens_used, active_goal->token_budget, true, follow_up)
 	                                  : follow_up;
-	(void)QueueGoalInternalPrompt(app, session, chat, worker_prompt, false,
-	                              GoalService::WorkerModelId(*model_chat, *active_goal), true);
+	QueueWorkerAfterReview(app, session, chat, worker_prompt, GoalService::WorkerModelId(*model_chat, *active_goal), goal_id);
 	if (browser)
 	{
 		uam::PushStateUpdateIfChanged(browser, app);
@@ -773,17 +813,8 @@ void ScheduleGoalReviewAfterSuccessfulTurn(AppState& app, AcpSessionState& sessi
 		AppendGoalLoopDiagnostic(session, "goal_loop_detected_review_notified", active_goal->id, worker_text);
 	}
 
-	if (!ProviderRuntimeRegistry::ResolveById(session.provider_id).AcpAccountsGoalUsage())
-	{
-		// Count the provider-reported usage of the worker turn, as reviews do; the text estimate is only a labelled fallback.
-		auto& receipt = session.goal_review_usage;
-		const bool reported = !receipt.consumed && receipt.turn_serial == session.turn_serial && receipt.tokens &&
-		    !receipt.session_id.empty() && receipt.session_id == session.session_id;
-		const int64_t worker_tokens = reported ? *receipt.tokens : EstimateGoalTurnTokens(chat, session);
-		if (!reported) AppendGoalLoopDiagnostic(session, "goal_worker_usage_estimated", active_goal->id);
-		receipt.turn_serial = -1; // Charged once; a late usage report for this turn is ignored.
-		GoalService::RecordTurnCompletion(app, owner_chat_id, active_goal->id, worker_tokens);
-	}
+	(void)ChargeGoalWorkerTurn(app, session, chat, active_goal->id, session.goal_review_wait ? session.goal_review_wait->charged_tokens : 0);
+	if (!ProviderRuntimeRegistry::ResolveById(session.provider_id).AcpAccountsGoalUsage()) session.goal_review_usage.turn_serial = -1; // Charged once; a late usage report for this turn is ignored.
 	active_goal = GoalService::FindActiveGoal(app, owner_chat_id);
 	if (ChatSession* owner = GoalOwnerChat(app, chat); owner != nullptr) SaveChatQuietly(app, *owner);
 	if (active_goal == nullptr)
@@ -838,7 +869,7 @@ bool ResumeStalledGoalLoopIfNeeded(AppState& app, AcpSessionState& session, Chat
 		return false;
 	}
 	if (chat.claude_quota_continuation.state == "waiting" || chat.claude_quota_continuation.state == "held" ||
-	    session.goal_resume_suppressed || !CanQueueGoalInternalPrompt(session))
+	    session.goal_resume_suppressed || !CanQueueGoalInternalPrompt(session) || session.goal_review_wait || GoalBackgroundWorkIsLive(session))
 	{
 		return false;
 	}
@@ -908,6 +939,39 @@ bool ResumeStalledGoalLoopIfNeeded(AppState& app, AcpSessionState& session, Chat
 
 namespace
 {
+	/// Keeps a finished worker turn's review for later while the turn's background work runs. A turn the provider starts by
+	/// itself meanwhile replaces the reply under review and keeps the request it belongs to. False when nothing has to wait.
+	bool HoldGoalReviewForBackgroundWork(AppState& app, AcpSessionState& session, ChatSession& chat, const std::string& completed_goal_turn_kind)
+	{
+		const Goal* active_goal = GoalService::FindActiveGoal(app, GoalOwnerChatId(chat));
+		const bool waiting = session.goal_review_wait && !session.goal_review_wait->ready;
+		if (active_goal == nullptr || session.turn_assistant_message_index < 0 || (!waiting && !GoalBackgroundWorkIsLive(session))) return false;
+		const std::string goal_id = active_goal->id;
+		if (!session.goal_review_wait)
+		{
+			session.goal_review_wait = AcpSessionState::GoalReviewWait{goal_id, completed_goal_turn_kind, session.goal_review_user_prompt, session.turn_user_message_index};
+			AppendGoalLoopDiagnostic(session, "review_waits_for_background_work", goal_id);
+		}
+		session.goal_review_wait->assistant_message_index = session.turn_assistant_message_index;
+		session.goal_review_wait->ready = false;
+		session.goal_background_work_seen_at = GetAppTimeSeconds();
+		// Counted now, so the turn is not free when a new message, a pause or a restart replaces its review.
+		session.goal_review_wait->charged_tokens = ChargeGoalWorkerTurn(app, session, chat, goal_id, session.goal_review_wait->charged_tokens);
+		if (ChatSession* owner = GoalOwnerChat(app, chat); owner != nullptr) SaveChatQuietly(app, *owner);
+		return true;
+	}
+
+	/// Gives the session back the turn its waiting review belongs to, so it is reviewed as if it had just completed.
+	void RestoreWaitingGoalTurn(AcpSessionState& session)
+	{
+		if (!session.goal_review_wait) return;
+		const AcpSessionState::GoalReviewWait& wait = *session.goal_review_wait;
+		session.goal_turn_kind = wait.goal_turn_kind;
+		session.goal_review_user_prompt = wait.user_prompt;
+		session.turn_user_message_index = wait.user_message_index;
+		session.turn_assistant_message_index = std::max(session.turn_assistant_message_index, wait.assistant_message_index);
+	}
+
 	void ContinueCompletedTurn(AppState& app,
 	                           AcpSessionState& session,
 	                           ChatSession& chat,
@@ -994,12 +1058,37 @@ namespace
 			return;
 		}
 
-		ScheduleGoalReviewAfterSuccessfulTurn(app, session, chat, browser);
-		if (!session.processing && session.goal_turn_kind == completed_goal_turn_kind)
+		std::string turn_kind = completed_goal_turn_kind;
+		if (!HoldGoalReviewForBackgroundWork(app, session, chat, completed_goal_turn_kind))
+		{
+			if (session.goal_review_wait) turn_kind = session.goal_review_wait->goal_turn_kind;
+			RestoreWaitingGoalTurn(session);
+			ScheduleGoalReviewAfterSuccessfulTurn(app, session, chat, browser);
+			session.goal_review_wait.reset();
+		}
+		if (!session.processing && session.goal_turn_kind == turn_kind)
 		{
 			session.goal_turn_kind.clear();
 		}
 	}
+}
+
+bool RunWaitingGoalReviewIfReady(AppState& app, AcpSessionState& session, ChatSession& chat, CefRefPtr<CefBrowser> browser, double now_seconds)
+{
+	if (GoalBackgroundWorkIsLive(session)) session.goal_background_work_seen_at = now_seconds;
+	if (!session.goal_review_wait || session.goal_resume_suppressed || session.reconnect_pending || session.recovering_remote_turn ||
+	    session.recovering_remote_process || session.turn_checkpoint_commit_pending || GoalBackgroundWorkIsLive(session) || AcpStopInProgress(app, chat.id)) return false;
+	if (session.running)
+	{
+		if (!CanQueueGoalInternalPrompt(session) || GoalBackgroundWorkJustEnded(session, now_seconds)) return false;
+	}
+	// The provider exited during the wait. Its helper process on another host may still be there; only a confirmed exit is safe to follow.
+	else if (AcpSessionHasActiveTurn(session) || !session.queued_user_prompts.empty() || session.queue_held ||
+	         (chat.execution_host_id != uam::execution_hosts::kLocalHostId && (chat.remote_process_exists || chat.remote_turn_reconnect_pending))) return false;
+	const std::string goal_id = session.goal_review_wait->goal_id;
+	session.goal_review_wait->ready = true;
+	ContinueCompletedTurn(app, session, chat, browser, true, "", false, goal_id);
+	return true;
 }
 
 // ponytail: fixed window; a failing disk rarely recovers faster, and the turn's rollback point is all that is lost.
@@ -1141,6 +1230,8 @@ bool PollPendingGoalIterations(AppState& app)
 		    (session->goal_queue_admission == AcpSessionState::GoalQueueAdmission::PendingContinuation ||
 		     session->goal_queue_admission == AcpSessionState::GoalQueueAdmission::HeldContinuation)) continue;
 		if (AcpStopInProgress(app, chat.id) || (session != nullptr && (session->pending_compaction || AcpSessionHasActiveTurn(*session) || session->turn_checkpoint_commit_pending))) continue;
+		const auto pending_goal = std::ranges::find(chat.goals, chat.goal_pending_continuation_id, &Goal::id);
+		if (session != nullptr && pending_goal != chat.goals.end() && GoalContinuationMustWait(*session, *pending_goal)) continue;
 		const bool iteration_busy = std::ranges::any_of(std::as_const(app.chats), [&](const ChatSession& candidate)
 		{
 			if (candidate.goal_owner_chat_id != chat.id) return false;

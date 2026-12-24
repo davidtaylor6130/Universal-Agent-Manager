@@ -1591,6 +1591,7 @@ UAM_TEST(FailedDeletionStagingLeavesKeptChatFilesAsTheyWere)
 	const fs::path second = AppPaths::UamChatFilePath(app.data_root, "chat-1");
 	fs::remove(second);
 	fs::remove(uam::io::MakeBackupPath(second));
+	fs::create_directory(second); // Present, but not a file that can be copied.
 	uam::WorkspaceDeletionTask task;
 	UAM_ASSERT(uam::PrepareWorkspaceDeletion(app, {"delete"}, task));
 	UAM_ASSERT(!uam::StageWorkspaceDeletion(task));

@@ -63,6 +63,7 @@
 #include "common/provider/provider_profile.h"
 #include "common/provider/provider_runtime.h"
 #include "common/provider/runtime/provider_build_config.h"
+#include "common/runtime/acp/acp_session_internal.h"
 #include "common/runtime/acp/acp_session_state_helpers.h"
 #include "common/runtime/acp/acp_session_runtime.h"
 #include "common/runtime/terminal_common.h"
@@ -836,7 +837,7 @@ bool Application::InitializeState()
 		std::vector<ChatSession> chats = ChatRepository::LoadLocalChatSummaries(m_app.data_root);
 		const std::vector<ChatSession> hidden_chats = uam::excluded_provider_data::TakeChats(chats);
 		uam::excluded_provider_data::RemoveRunsOfHiddenChats(agent_runs.runs, hidden_chats);
-		uam::excluded_provider_data::RemoveRunsOfHiddenChats(agent_runs.inert_managed, hidden_chats);
+		uam::FilterInertAndOrphans(agent_runs, [&](std::vector<AgentRun>& runs) { uam::excluded_provider_data::RemoveRunsOfHiddenChats(runs, hidden_chats); });
 	}
 #endif
 	(void)uam::AgentRunLedger::PruneExpired(m_app.data_root, agent_runs, &agent_runs.errors);
@@ -845,6 +846,9 @@ bool Application::InitializeState()
 		if (run.status == "queued" || run.status == "running") startup_interrupted_run_ids.push_back(run.id);
 	(void)uam::AgentRunLedger::MarkNonterminalInterrupted(
 	    m_app.data_root, &agent_runs.runs, "manager_restarted", &agent_runs.errors);
+	// Orphans never enter runtime admission; closing them lets their records expire like any other finished run.
+	(void)uam::AgentRunLedger::MarkNonterminalInterrupted(
+	    m_app.data_root, &agent_runs.orphans, "manager_restarted", &agent_runs.errors);
 	// Version-2 records stay out of runtime admission. What a previous process left unfinished is closed, and a recent
 	// terminal run still owing its parent a result card is queued for one idempotent delivery by the scheduler.
 	for (AgentRun& owed : uam::AgentRunLedger::InterruptManagedRecords(m_app.data_root, std::move(agent_runs.inert_managed), "manager_restarted", &agent_runs.errors))
@@ -1281,11 +1285,9 @@ void Application::Shutdown()
 	m_app.resolved_native_sessions_by_chat_id.clear();
 	ResetRuntimeCliVersionState(m_app);
 	MemoryService::StopMemoryTasks(m_app);
-	for (uam::AsyncPermissionReviewTask& task : m_app.permission_review_tasks)
-	{
-		uam::StopAsyncPermissionReviewTask(task);
-	}
-	m_app.permission_review_tasks.clear();
+	// Ask every reviewer to stop before waiting for any of them.
+	uam::acp_detail::StopPermissionReviewTasks(m_app);
+	m_app.retiring_permission_review_tasks.clear();
 	m_app.permission_review_cache.clear();
 	m_app.permission_review_cache_order.clear();
 	uam::platform::ResetAsyncNativeChatLoadTask(m_app.native_chat_load_task);

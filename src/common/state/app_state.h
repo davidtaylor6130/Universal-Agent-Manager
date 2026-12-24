@@ -1047,6 +1047,20 @@ namespace uam
 		std::string goal_review_user_prompt;
 		std::string goal_review_assistant_text;
 		int goal_review_repair_attempts = 0;
+		// A finished goal worker turn whose private review waits for the background work the turn left running: starting the
+		// review ends the provider process and that work with it. The indexes outlive a provider exit during the wait.
+		struct GoalReviewWait
+		{
+			std::string goal_id;
+			std::string goal_turn_kind;
+			std::string user_prompt;
+			int user_message_index = -1;
+			int assistant_message_index = -1;
+			std::int64_t charged_tokens = 0; // Already counted for the goal; the review adds only what came later.
+			bool ready = false;              // The work is done and the provider stayed quiet, so the review may start.
+		};
+		std::optional<GoalReviewWait> goal_review_wait;
+		std::optional<double> goal_background_work_seen_at; // When an idle check last found background work running.
 		// One goal review decision, which can span its single JSON repair turn. Reset whenever no review is pending.
 		struct GoalReviewDecisionTiming
 		{
@@ -1846,6 +1860,8 @@ namespace uam
 		bool remote_host_health_changed = false;
 		std::vector<AsyncMemoryExtractionTask> memory_extraction_tasks;
 		std::vector<AsyncPermissionReviewTask> permission_review_tasks;
+		// Stopped reviews whose worker is still ending its provider process. They decide nothing and are joined once done, or at exit.
+		std::vector<AsyncPermissionReviewTask> retiring_permission_review_tasks;
 		// In-memory, this run only: approve/deny verdicts keyed by the exact reviewer input, reviewer, provider and
 		// workspace. Never persisted or logged; bounded by kPermissionReviewCacheLimit, oldest first out.
 		std::unordered_map<std::string, std::string> permission_review_cache;
