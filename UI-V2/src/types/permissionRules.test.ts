@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { AGENT_PERMISSION_PRESETS, agentCommandListError, agentPermissionSummary, permissionRuleError, sanitizePermissionCommandRules } from './permissionRules'
+import { AGENT_PERMISSION_PRESETS, agentCommandListError, agentPermissionSummary, agentStartProblem, permissionRuleError, sanitizePermissionCommandRules } from './permissionRules'
 
 describe('permission rules', () => {
   it('drops malformed, duplicate and multi-line rules instead of repairing them', () => {
@@ -51,5 +51,12 @@ describe('permission rules', () => {
     expect(agentPermissionSummary({ workspaceAccess: 'write', denyCommands: ['rm'] })).toBe('Custom command limits')
     expect(agentCommandListError(['rm', ' rm '], false)).toBe('rm is listed twice.')
     expect(agentCommandListError(Array.from({ length: 33 }, (_, index) => `tool${index}`), false)).toBe('List at most 32 commands.')
+  })
+  it('says when no chat could start an agent', () => {
+    expect(agentStartProblem({ workspaceAccess: 'read' }, false)).toBeNull()
+    expect(agentStartProblem({ workspaceAccess: 'write', allowCommands: [' '] }, false)).toBeNull()
+    expect(agentStartProblem({ workspaceAccess: 'write', allowCommands: ['@git-read'] }, true)).toBeNull()
+    expect(agentStartProblem({ workspaceAccess: 'write', denyCommands: ['rm'] }, false)?.short).toBe('Cannot start here. Remove the command limits.')
+    expect(agentStartProblem({ workspaceAccess: 'read', allowCommands: ['ls'] }, true)?.short).toContain('Tick Can change files')
   })
 })

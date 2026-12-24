@@ -10,13 +10,13 @@ Built-in definitions are read-only; custom definitions can be created, edited or
 
 1. Open Settings › Central Setup and find the agent store. Until an agent of your own exists it offers **Create your first agent**; choose **Start**. **Add agent** opens the same questions on one page.
 2. Name it, for example `reader`, and describe it in one line, such as “Explains the code”. The name cannot be changed later. A line beside **Next** says what is still missing.
-3. Choose what it may do. **No file edits** suits an agent that only answers questions. The Git and SVN choices limit which commands it runs; a note says whether an agent with command limits can start on this computer.
+3. Choose what it may do. **No file edits** suits an agent that only answers questions. The Git and SVN choices limit which commands it runs; a note says whether an agent with command limits can start on this computer, and **Next** stays off for one that cannot.
 4. Say how it works in the instructions, for example “Explain how the code works and name the files you used.” Skills are optional.
 5. Save it, then choose it in the Agent menu of a new chat. The menu shows its limits before you pick it.
 
 ## Agent permissions
 
-The agent editor offers ready-made permissions, then shows the same limits spelled out so they can be changed. Anything that matches no ready-made choice shows as Custom.
+The agent editor and step 2 of the first-agent guide show every choice openly, without menus: two columns where they fit, one in a narrow window. The ready-made permissions come first, one chosen at a time, each with a tick mark, name and short explanation. The same limits follow, spelled out so they can be changed. A Custom row appears only while the limits match no ready-made choice.
 
 | Choice | What the agent may do |
 | --- | --- |
@@ -28,9 +28,13 @@ The agent editor offers ready-made permissions, then shows the same limits spell
 | SVN read and write | Runs only SVN commands. |
 | No commands | Runs no shell command. |
 
-The Git, SVN and No commands choices limit shell commands, not file edits: edits still follow the chat's permission level. They keep Read and write workspace access because no provider can yet hold read-only access and command limits together, and the editor says so when both are chosen.
+The Git, SVN and No commands choices limit shell commands, not file edits: edits still follow the chat's permission level. They keep **Can change files** ticked because no provider can yet hold read-only access and command limits together, and the editor says so when both are chosen.
 
-**Allowed commands** and **Denied commands** hold whole command groups as removable chips and any other [command pattern](../../providers/permissions/rules.md#allow-rules-and-matching) as one line of text. A list UAM would refuse shows its reason and blocks saving. The hint under Allowed commands says whether any command, only the listed ones or none can run. **Reads outside the workspace** follows the [Permission rules](../permission-rules.md) switch, or lets [AI Review](../../providers/permissions/ai-review.md#reads-outside-the-workspace) judge them, or always asks, for this agent only; an agent file stores the choice as `outsideReads: review` or `outsideReads: ask`. A delegated run asks when any agent above it is set to ask.
+**Can change files** under Workspace access is ticked for read and write access and unticked for read only. For an agent imported from a read-only source it is off and cannot be ticked, with the reason beside it, and only No file edits can be chosen.
+
+**Allowed commands** and **Denied commands** have a tick box for each command group, with example commands, and a text box that holds any other [command pattern](../../providers/permissions/rules.md#allow-rules-and-matching) as one line each. A list UAM would refuse shows its reason and blocks saving. The hint under Allowed commands says whether any command, only the listed ones or none can run. **Reads outside the workspace** follows the [Permission rules](../permission-rules.md) switch, or lets [AI Review](../../providers/permissions/ai-review.md#reads-outside-the-workspace) judge them, or always asks, for this agent only; an agent file stores the choice as `outsideReads: review` or `outsideReads: ask`. A delegated run asks when any agent above it is set to ask.
+
+An agent that no chat could start is not saved. This is one with command limits and no file changes, or with command limits this computer or build cannot hold. The warning under Permissions explains it, **Save agent** (and **Next** in the guide) is off, and the line beside it gives the short reason. An agent saved earlier in that state still opens and can be fixed. The softer note that an agent starts only in a local Copilot CLI chat does not stop saving.
 
 The agent store, the read-only view of a workspace agent and the desktop agent pickers show the limits by name. Changes apply to new chats.
 

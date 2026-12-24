@@ -1,3 +1,5 @@
+import { COPILOT_ENABLED } from '../config/buildFeatures'
+
 /** User allow/ask/deny rules for permission requests; the native matcher in command_rules.h is authoritative. */
 export type PermissionRuleAction = 'allow' | 'ask' | 'deny'
 export type PermissionRuleTool = 'any' | 'command' | 'readOnly' | 'edit' | 'fetch' | 'other'
@@ -120,6 +122,23 @@ export function agentPermissionPreset(agent: AgentPermissions) {
 export function agentPermissionSummary(agent: AgentPermissions): string {
   const preset = agentPermissionPreset(agent)
   return preset ? (preset.value === 'open' ? '' : preset.label) : 'Custom command limits'
+}
+
+/** Why no chat could start this agent, in full and in short for a dialog footer; null when one can. `limitsRunHere` is the native answer for this computer. */
+export function agentStartProblem(agent: AgentPermissions, limitsRunHere: boolean): { message: string; short: string } | null {
+  if (!cleanCommandList(agent.allowCommands).length && !cleanCommandList(agent.denyCommands).length) return null
+  if (agent.workspaceAccess === 'read') return {
+    message: 'This agent cannot start: command limits need Can change files ticked. For an agent that never changes files, choose No file edits.',
+    short: 'Cannot start. Tick Can change files or remove the command limits.',
+  }
+  if (!COPILOT_ENABLED) return {
+    message: 'This agent cannot start: no provider in this build can enforce command limits. No file edits works more widely.',
+    short: 'Cannot start here. Remove the command limits.',
+  }
+  return limitsRunHere ? null : {
+    message: 'This agent cannot start with this setup. Command limits need Copilot CLI 1.0.112 on a Mac with Apple silicon and Central setup off. No file edits works more widely.',
+    short: 'Cannot start here. Remove the command limits.',
+  }
 }
 
 /** Mirrors the native checks on an agent's allowed or denied commands. */

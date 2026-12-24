@@ -10,7 +10,7 @@ import { failureDetail, reportAppFailure, reportAppNotice } from '../../utils/ap
 import { AGENT_SCOPE_LABEL, agentKey, listAgentDefinitions, type AgentDefinition } from './agentDefinitions'
 import { AgentPermissionFields } from './AgentPermissionFields'
 import { ChipAdd, ChipList, type ChipOption } from './ChipPicker'
-import { agentCommandListError, agentPermissionSummary, cleanCommandList } from '../../types/permissionRules'
+import { agentCommandListError, agentPermissionSummary, agentStartProblem, cleanCommandList } from '../../types/permissionRules'
 import type { AgentDefinitionScope } from '../../store/useAppStore'
 
 const AGENT_NAME = /^[a-z0-9][a-z0-9_-]*$/
@@ -124,7 +124,9 @@ export const CentralProviderSettings = forwardRef<CentralProviderSettingsHandle,
   // New agents are saved for all workspaces; a workspace agent with the same name keeps overriding it in that workspace.
   const nameError = !editing?.isNew ? '' : !draftId ? 'Enter a name.' : !AGENT_NAME.test(draftId) ? 'Use lowercase letters, numbers, - or _.' : agents.some(agent => agent.scope === 'global' && agent.id === draftId) ? `An agent named ${draftId} already exists.` : ''
   const commandError = editing ? agentCommandListError(editing.draft.allowCommands, true) || agentCommandListError(editing.draft.denyCommands, false) : ''
-  const agentBlocked = Boolean(nameError || commandError)
+  // An agent no chat could start is not saved; one saved earlier still opens so it can be fixed.
+  const startError = editing ? agentStartProblem(editing.draft, commandLimitsRunHere)?.short ?? '' : ''
+  const agentBlocked = Boolean(nameError || commandError || startError)
   const agentDirty = Boolean(editing && !same(editing.draft, editingOriginal.current))
   const saveAgent = async () => {
     if (!editing || agentBlocked) return false
@@ -241,7 +243,7 @@ export const CentralProviderSettings = forwardRef<CentralProviderSettingsHandle,
     busy={busy} error={instructionDirty && instructionEditor?.error ? instructionEditor.error : undefined}
     onStay={() => setPendingExit(null)}
     onDiscard={() => { undoDefaults(); setInstructionEditor(null); startEditing(null); const next = pendingExit.next; setPendingExit(null); next() }}
-    onSave={!agentBlocked ? async () => {
+    onSave={!(agentDirty && agentBlocked) ? async () => {
       if (instructionDirty && !await saveInstructionFile()) return
       if (defaultsDirty && !await saveDefaults()) return
       if (agentDirty && !await saveAgent()) return
@@ -334,10 +336,12 @@ export const CentralProviderSettings = forwardRef<CentralProviderSettingsHandle,
           const lastStep = !guided || guideStep === GUIDE_STEPS.length - 1
           const goToStep = (step: number) => setEditing(current => current && { ...current, guideStep: step })
           // Says why Next or Save is unavailable; a refused command list explains itself beside its field.
-          const missing = guideStep === 2 ? (draft.instructions.trim() ? '' : 'Enter instructions.')
-            : guideStep === 1 ? '' : nameError || (guided && !draft.description.trim() ? 'Enter a description.' : '')
+          const missing = guideStep === 0 ? nameError || (draft.description.trim() ? '' : 'Enter a description.')
+            : guideStep === 1 ? startError
+              : guideStep === 2 ? startError || (draft.instructions.trim() ? '' : 'Enter instructions.')
+                : nameError || startError
           // A step opens the next one only when its own answers are ready.
-          const stepReady = guideStep === 1 ? !commandError : !missing
+          const stepReady = !missing && !(guideStep === 1 && commandError)
           // Built-in and workspace agents open read-only: saving here would write an agent for all workspaces instead.
           const builtIn = draft.builtIn || draft.scope === 'workspace'
           const set = (change: Partial<Agent>) => setEditing(current => current && { ...current, draft: { ...current.draft, ...change } })
@@ -357,7 +361,7 @@ export const CentralProviderSettings = forwardRef<CentralProviderSettingsHandle,
                 <Button size="sm" onClick={closeEditor}>Close</Button>
               </Reveal>
               <Reveal open={!builtIn && agentExitPrompt} className="flex min-w-0 flex-1 items-center justify-end gap-2">
-                <p className="mr-auto text-sm" role="status">Save agent changes? Your changes have not been saved.</p>
+                <p className="mr-auto text-sm" role="status">Save agent changes? {startError || 'Your changes have not been saved.'}</p>
                 <Button size="sm" onClick={() => setAgentExitPrompt(false)}>Keep editing</Button>
                 <Button size="sm" variant="secondary" onClick={() => startEditing(null)}>Discard</Button>
                 <SaveButton saving={saving === 'agent'} loading={busy} disabled={busy || agentBlocked} onClick={() => void saveAgent()}>Save agent</SaveButton>
