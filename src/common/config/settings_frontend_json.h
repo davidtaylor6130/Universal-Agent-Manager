@@ -234,14 +234,14 @@ namespace uam::settings_frontend_json
 	inline nlohmann::json SerializeLaunchSettingsFields(const AppSettings& settings, const std::string& provider_id, const std::string& host_id)
 	{
 		nlohmann::json settings_json = SerializeFingerprintSettingsFields(settings);
-		// Nothing reads these while a provider starts. A setting missing from this list counts as a launch setting.
+		// Nothing reads these while a provider starts; preparing a workspace checks its own Git or SVN choice. A setting missing from this list counts as a launch setting.
 		for (const char* unrelated : {"activeProviderId", "acpTurnOutputLimitMiB", "automaticProviderUpdates", "backupLogRetentionDays",
 		    "defaultEditorPresetId", "defaultNewChatProviderId", "dismissedUpdateVersions", "editorFileAssociations", "favoriteUamAgentIds",
-		    "fileExplorerApplication", "gitPortMethod", "goalMaxLoopIterations", "goalTokenBudget", "httpCacheClearIntervalDays",
+		    "fileExplorerApplication", "gettingStartedPending", "gitPortMethod", "gitRollbackUndoCommits", "goalMaxLoopIterations", "goalTokenBudget", "httpCacheClearIntervalDays",
 		    "memoryIdleDelaySeconds", "nativeImportExcludedDirectories", "nativeImportExcludedTitlePrefixes", "nativeImportStartupMaxAgeDays",
 		    "showProviderIconsInSidebar", "showWorktreePathInSidebar", "sidebarActiveChatOrder", "sidebarPinnedChatOrder",
 		    "steerActiveTurnOnSend", "streamLoopRepeatLimit", "theme", "uamAgentCycleShortcut", "updateChecksEnabled", "updateLastCheckedAt",
-		    "voiceInputApiKeyEnv", "voiceInputMode", "voiceInputServerBaseUrl", "voiceInputServerEndpoint", "voiceInputServerModel",
+		    "vcsWorkspaceChoices", "voiceInputApiKeyEnv", "voiceInputMode", "voiceInputServerBaseUrl", "voiceInputServerEndpoint", "voiceInputServerModel",
 		    "worktreeCleanupEnabled", "worktreeRetentionDays"})
 			settings_json.erase(unrelated);
 		// Defaults for another provider or host do not matter either. A chat keeps its own model, effort and approval.
