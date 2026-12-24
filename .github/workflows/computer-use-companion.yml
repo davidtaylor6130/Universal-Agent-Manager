@@ -16,7 +16,7 @@ on:
   push:
     branches:
       - main
-      - uam/v5-improvements
+      - 'uam/v*'
     paths:
       - '.github/workflows/computer-use-companion.yml'
       - 'CMakeLists.txt'

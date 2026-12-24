@@ -35,6 +35,77 @@ std::string NativeContentText(const nlohmann::json& content)
 		for (const auto& item : content) AppendTranscriptText(text, NativeContentText(item));
 	return text;
 }
+
+// The content blocks of one kind in a transcript record's message.
+std::vector<const nlohmann::json*> ContentBlocks(const nlohmann::json& record, const char* type)
+{
+	std::vector<const nlohmann::json*> blocks;
+	const auto message = record.find("message");
+	if (message == record.end() || !message->is_object()) return blocks;
+	const auto content = message->find("content");
+	if (content != message->end() && content->is_array())
+		for (const nlohmann::json& block : *content)
+			if (block.is_object() && remote::native_history::String(block, "type") == type) blocks.push_back(&block);
+	return blocks;
+}
+
+// One response with parallel tool calls is several records, and each result hangs from its own call, so following
+// parents from the last record passes only one of them. This returns the chain oldest first with the rest of each
+// response's calls, and every result of a call on it, put back. Other branches answer other responses and stay out.
+std::vector<nlohmann::json> WithParallelToolRecords(std::vector<nlohmann::json> leaf_first, const std::unordered_map<std::string, nlohmann::json>& records,
+	const std::vector<std::string>& file_order)
+{
+	const auto response = [](const nlohmann::json& record)
+	{
+		const auto message = record.find("message");
+		return remote::native_history::String(record, "type") == "assistant" && message != record.end() && message->is_object() ? remote::native_history::String(*message, "id") : std::string{};
+	};
+	std::unordered_set<std::string> on_chain, answered;
+	std::unordered_map<std::string, std::string> last_of_response;
+	for (auto record = leaf_first.rbegin(); record != leaf_first.rend(); ++record)
+	{
+		const std::string uuid = remote::native_history::String(*record, "uuid");
+		on_chain.insert(uuid);
+		if (const std::string id = response(*record); !id.empty()) last_of_response[id] = uuid;
+		for (const nlohmann::json* block : ContentBlocks(*record, "tool_result")) answered.insert(remote::native_history::String(*block, "tool_use_id"));
+	}
+	std::unordered_map<std::string, std::vector<const nlohmann::json*>> calls;
+	std::unordered_map<std::string, nlohmann::json> results;
+	for (const std::string& uuid : file_order)
+	{
+		if (on_chain.contains(uuid)) continue;
+		const nlohmann::json& record = records.at(uuid);
+		if (const std::string id = response(record); !id.empty() && last_of_response.contains(id) && !ContentBlocks(record, "tool_use").empty()) calls[id].push_back(&record);
+		if (remote::native_history::String(record, "type") != "user") continue;
+		for (const nlohmann::json* block : ContentBlocks(record, "tool_result"))
+		{
+			const std::string id = remote::native_history::String(*block, "tool_use_id");
+			if (id.empty() || answered.contains(id)) continue;
+			// Only the result belongs to the call; anything else in that record is on its own branch.
+			nlohmann::json result = record;
+			result["message"]["content"] = nlohmann::json::array({*block});
+			results[id] = std::move(result);
+		}
+	}
+	std::vector<nlohmann::json> ordered;
+	const auto append = [&](nlohmann::json record)
+	{
+		std::vector<std::string> ids;
+		for (const nlohmann::json* block : ContentBlocks(record, "tool_use")) ids.push_back(remote::native_history::String(*block, "id"));
+		ordered.push_back(std::move(record));
+		for (const std::string& id : ids)
+			if (const auto result = results.find(id); result != results.end()) ordered.push_back(result->second);
+	};
+	for (auto record = leaf_first.rbegin(); record != leaf_first.rend(); ++record)
+	{
+		const std::string id = response(*record), uuid = remote::native_history::String(*record, "uuid");
+		append(std::move(*record)); // A long history is not held in memory twice over.
+		if (id.empty() || last_of_response.at(id) != uuid) continue;
+		if (const auto missing = calls.find(id); missing != calls.end())
+			for (const nlohmann::json* call : missing->second) append(*call);
+	}
+	return ordered;
+}
 }
 
 std::optional<ChatSession> ParseNativeTranscript(std::string_view text, const std::string& session_id, const std::string& workspace,
@@ -46,7 +117,8 @@ std::optional<ChatSession> ParseNativeTranscript(std::string_view text, const st
 	try
 	{
 	std::unordered_map<std::string, nlohmann::json> records;
-	std::string leaf;
+	std::vector<std::string> file_order;
+	std::string leaf, start_folder;
 	bool malformed = false;
 	const auto consume = [&](const std::string& line)
 	{
@@ -62,9 +134,10 @@ std::optional<ChatSession> ParseNativeTranscript(std::string_view text, const st
 		if (!record.contains("uuid") || !record["uuid"].is_string()) { if (conversational) malformed = true; return !malformed; }
 		if (conversational && (!record.contains("message") || !record["message"].is_object())) { malformed = true; return false; }
 		if (record.contains("cwd") && !record["cwd"].is_string()) return true;
+		if (conversational && start_folder.empty()) start_folder = remote::native_history::String(record, "cwd");
 		const std::string uuid = record["uuid"].get<std::string>();
 		if (conversational || record.value("subtype", "") == "compact_boundary") leaf = uuid;
-		records[uuid] = record;
+		if (records.insert_or_assign(uuid, record).second) file_order.push_back(uuid);
 		return true;
 	};
 	std::istringstream input{std::string(text)};
@@ -80,17 +153,17 @@ std::optional<ChatSession> ParseNativeTranscript(std::string_view text, const st
 	{
 		chain.push_back(records.at(leaf));
 		const nlohmann::json& record = chain.back();
-		leaf = record.contains("parentUuid") && record["parentUuid"].is_string() ? record["parentUuid"].get<std::string>() : "";
+		leaf = remote::native_history::String(record, "parentUuid");
+		// Claude starts a new chain at each compaction and names the message before it separately.
+		if (leaf.empty() && remote::native_history::String(record, "subtype") == "compact_boundary") leaf = remote::native_history::String(record, "logicalParentUuid");
 	}
 	if (chain.empty()) return std::nullopt;
 	ChatSession chat;
 	chat.id = session_id;
 	chat.native_session_id = chat.id;
 	chat.provider_id = uam::provider_ids::kClaudeCli;
-	// The chain is leaf-first; a session stays in the workspace where it started, even after a later cd.
-	for (auto record = chain.rbegin(); record != chain.rend(); ++record)
-		if (record->contains("cwd") && (*record)["cwd"].is_string()) { chat.workspace_directory = (*record)["cwd"].get<std::string>(); break; }
-	if (chat.workspace_directory.empty()) chat.workspace_directory = workspace;
+	// A session stays in the workspace where it started, even after a later cd.
+	chat.workspace_directory = start_folder.empty() ? workspace : start_folder;
 	if (chat.workspace_directory.empty() || (!workspace.empty() && !uam::ImportedWorkspaceMatchesFolder(uam::paths::PathFromUtf8(chat.workspace_directory), uam::paths::PathFromUtf8(workspace)))) return std::nullopt;
 	std::unordered_set<std::string> summarized_boundaries;
 	for (const nlohmann::json& record : chain)
@@ -117,7 +190,8 @@ std::optional<ChatSession> ParseNativeTranscript(std::string_view text, const st
 			chat.messages.push_back(std::move(notice));
 		}
 	};
-	for (auto record = chain.rbegin(); record != chain.rend(); ++record)
+	const std::vector<nlohmann::json> conversation = WithParallelToolRecords(std::move(chain), records, file_order);
+	for (auto record = conversation.begin(); record != conversation.end(); ++record)
 	{
 		if (!record->contains("message"))
 		{

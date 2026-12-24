@@ -22,10 +22,11 @@ if args.artifacts:
     if app.exists():
         resources = app / 'Contents/Resources'
         assert (app / 'Contents/Frameworks/UAM Computer Use.app').exists() == (flags['COMPUTER_USE'] == 'ON')
+        assert (resources / 'SoftwareCursor.png').exists() == (flags['COMPUTER_USE'] == 'ON')
     else:
         resources = args.build / args.config
         assert (resources / 'universal_agent_manager.exe').exists()
-    assert (resources / 'SoftwareCursor.png').exists() == (flags['COMPUTER_USE'] == 'ON')
+        assert not (resources / 'SoftwareCursor.png').exists(), 'Only the macOS app reads the cursor image'
     assert (resources / 'remote').exists() == (flags['SSH'] == 'ON')
     # The browser phone companion was removed; no build may ship its frontend chunk.
     assert not list((resources / 'UI-V2/dist/assets').glob('CompanionShell-*.js')), 'Removed browser companion chunk shipped'

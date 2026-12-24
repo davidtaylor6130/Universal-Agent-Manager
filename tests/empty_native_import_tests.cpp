@@ -69,6 +69,9 @@ std::optional<int> RunEmptyNativeImportFixture(int argc, char** argv)
 		auto response = type == "hello" || type.starts_with("provider.history.") ? uam::remote::HandleRunnerRequest(request, "test", &state)
 		    : nlohmann::json{{"id", request["id"]}, {"ok", true}, {"result", result}};
 		// An older helper that cannot list journal sessions.
+		if (type.starts_with("provider.history.") && data.contains("requestLog")) std::ofstream(data["requestLog"].get<std::string>(), std::ios::app | std::ios::binary) << type << "\n";
+		// A helper from before session change times were reported.
+		if (data.value("omitChangeTimes", false) && response.contains("result") && response["result"].is_object()) response["result"].erase("changedAt");
 		if (type == "hello" && data.value("legacyHelper", false) && response.contains("capabilities")) response["capabilities"].erase("providerHistorySessions");
 		if (!uam::remote::WriteFrame(std::cout, response)) return 3;
 		std::cout.flush();
@@ -701,10 +704,30 @@ namespace
 			}));
 		}
 
-		void WriteClaude(const std::string& agent) const
+		/// Waits for a scan, or the import that follows it, to settle.
+		void Settle(uam::StartupNativeImportService& service)
 		{
-			std::string encoded = workspace;
-			for (char& value : encoded) if (!uam::strings::IsAsciiAlnum(static_cast<unsigned char>(value))) value = '-';
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+			while (service.Snapshot().phase == "scanning" || service.ImportPending())
+			{
+				UAM_ASSERT(std::chrono::steady_clock::now() < deadline);
+				service.Poll(app);
+				std::this_thread::sleep_for(std::chrono::milliseconds(2));
+			}
+		}
+
+		/// A service whose local scan finds nothing and whose SSH scans run as the app runs them.
+		static uam::StartupNativeImportService::Scanner NoLocalHistory()
+		{
+			return [](const uam::StartupNativeImportScanRequest&, std::stop_token) { return ChatHistorySyncService::LocalHistoryDiscovery{}; };
+		}
+
+		/// `project` is the folder name Claude Code chose; empty derives it for a workspace path that is all ASCII.
+		void WriteClaude(const std::string& agent, const std::string& project_name = {}) const
+		{
+			std::string encoded = project_name.empty() ? workspace : project_name;
+			if (project_name.empty())
+				for (char& value : encoded) if (!uam::strings::IsAsciiAlnum(static_cast<unsigned char>(value))) value = '-';
 			const fs::path project = temp.root / "claude" / "projects" / encoded;
 			const auto row = [&](const char* type, const char* uuid, const char* previous, nlohmann::json content, const std::string& sidechain_agent = {})
 			{
@@ -857,6 +880,172 @@ UAM_TEST(RemoteGeminiChildWithInlineImageImported)
 	UAM_ASSERT(attachments.front().native_inline_payload == nullptr && !attachments.front().native_asset_key.empty());
 }
 #endif
+
+UAM_TEST(ClaudeHistoryIsFoundForAWorkspaceWithANonAsciiPathLocallyAndOverSsh)
+{
+#if UAM_ENABLE_RUNTIME_CLAUDE_CLI
+	RemoteJournalFixture fixture;
+	// Claude Code writes one dash for each UTF-16 unit outside A-Z, a-z and 0-9: one each for the accented and Chinese
+	// letters, two for the emoji.
+	std::string project = uam::paths::Utf8PathString(fixture.temp.root);
+	for (char& value : project) if (!uam::strings::IsAsciiAlnum(static_cast<unsigned char>(value))) value = '-';
+	project += "-Zo---------app";
+	fixture.workspace = uam::paths::Utf8PathString(fixture.temp.root / uam::paths::PathFromUtf8("Zo\xC3\xAB-\xE9\xA1\xB9\xE7\x9B\xAE-\xF0\x9F\x98\x80--app"));
+	fs::create_directories(uam::paths::PathFromUtf8(fixture.workspace));
+	fixture.app.folders.front().directory = fixture.workspace;
+	const std::string agent = "a1b2c3d4e5f60718";
+	fixture.WriteClaude(agent, project);
+	auto discovery = fixture.Discover();
+	UAM_ASSERT(discovery.result.success);
+	UAM_ASSERT_EQ(discovery.chats.size(), std::size_t{2});
+	const auto result = fixture.Import(discovery);
+	UAM_ASSERT(result.success);
+	UAM_ASSERT_EQ(result.imported_count, 2);
+	fixture.AssertImportedUnder(uam::native_agents::BuildHistoryId("claude-cli", kRemoteJournalParent, agent, fixture.Host().id), "Child answer");
+	// The same history found on this computer belongs to the same workspace.
+	ChatFolder local;
+	local.id = "local"; local.directory = fixture.workspace; local.execution_host_id = "local";
+	const auto found = ChatHistorySyncService().DiscoverProviderChatsForFolder(local, nullptr, {}, 0, false, {}, {}, "claude-cli");
+	UAM_ASSERT(found.result.success);
+	UAM_ASSERT(std::ranges::find(found.chats, kRemoteJournalParent, &ChatSession::native_session_id) != found.chats.end());
+#endif
+}
+
+UAM_TEST(RemoteStartupScanLeavesOldHistoriesUnreadUntilTheUserScans)
+{
+#if UAM_ENABLE_RUNTIME_CLAUDE_CLI
+	RemoteJournalFixture fixture;
+	const fs::path requests = fixture.temp.root / "requests.log";
+	fixture.data["requestLog"] = requests.string();
+	fixture.Write();
+	fixture.WriteClaude("a1b2c3d4e5f60718");
+	fs::path journal;
+	for (const fs::directory_entry& entry : fs::recursive_directory_iterator(fixture.temp.root / "claude"))
+		if (entry.path().filename() == kRemoteJournalParent + ".jsonl") journal = entry.path();
+	UAM_ASSERT(!journal.empty());
+	fs::last_write_time(journal, fs::file_time_type::clock::now() - std::chrono::hours(24 * 60));
+	fixture.app.settings.native_import_startup_max_age_days = 30;
+	const auto reads = [&]()
+	{
+		std::istringstream lines(uam::io::ReadTextFile(requests));
+		int count = 0;
+		for (std::string line; std::getline(lines, line);) count += line == "provider.history.read";
+		return count;
+	};
+	uam::StartupNativeImportService service(RemoteJournalFixture::NoLocalHistory(), uam::StartupNativeImportService::ReadRemoteWorkspace);
+	service.Initialize(fixture.app);
+	fixture.Settle(service);
+	// Listed, so its age is known, but never read or offered.
+	UAM_ASSERT(uam::io::ReadTextFile(requests).find("provider.history.sessions") != std::string::npos);
+	UAM_ASSERT_EQ(reads(), 0);
+	UAM_ASSERT(service.Snapshot().errors.empty());
+	UAM_ASSERT_EQ(service.Snapshot().total_count, std::size_t{0});
+	// A scan that leaves it out for an import filter does not lose it for the scan after the filter is removed.
+	std::string error;
+	fixture.app.settings.native_import_excluded_directories = {fixture.workspace};
+	UAM_ASSERT(service.DiscoverLocalHistory(fixture.app, &error));
+	fixture.Settle(service);
+	UAM_ASSERT_EQ(service.Snapshot().total_count, std::size_t{0});
+	fixture.app.settings.native_import_excluded_directories.clear();
+	// The scan the user starts reads it whatever its age, and a later one does not read it again.
+	UAM_ASSERT(service.DiscoverLocalHistory(fixture.app, &error));
+	fixture.Settle(service);
+	const auto offered = service.Snapshot();
+	UAM_ASSERT_EQ(offered.total_count, std::size_t{1});
+	UAM_ASSERT_EQ(offered.candidates.front().native_session_id, kRemoteJournalParent);
+	const int read_once = reads();
+	UAM_ASSERT(read_once > 0);
+	UAM_ASSERT(service.DiscoverLocalHistory(fixture.app, &error));
+	fixture.Settle(service);
+	UAM_ASSERT_EQ(service.Snapshot().total_count, std::size_t{1});
+	UAM_ASSERT_EQ(reads(), read_once);
+	// It imports with its sub-chat, like any other.
+	UAM_ASSERT(service.Decide(fixture.app, service.Snapshot().generation, {}, {}, &error, {}, true));
+	fixture.Settle(service);
+	UAM_ASSERT_EQ(fixture.app.chats.size(), std::size_t{2});
+
+	// A session changed within the limit, and one whose helper reports no change time, are read at startup.
+	RemoteJournalFixture recent;
+	recent.WriteClaude("a1b2c3d4e5f60718");
+	ChatHistorySyncService::RemoteHistoryReadPlan plan;
+	plan.unread_before = std::time(nullptr) - 86400;
+	const auto discover = [&]() { return ChatHistorySyncService().DiscoverRemoteProviderChatsForFolder(recent.app.folders.front(), recent.Host(), nullptr, {}, nullptr, nullptr, &plan); };
+	UAM_ASSERT_EQ(discover().chats.size(), std::size_t{2});
+	plan.unread_before = std::time(nullptr) + 86400;
+	const auto old = discover();
+	UAM_ASSERT(old.chats.empty());
+	UAM_ASSERT_EQ(old.remote_unread.size(), std::size_t{1});
+	recent.data["omitChangeTimes"] = true;
+	recent.Write();
+	UAM_ASSERT_EQ(discover().chats.size(), std::size_t{2});
+#endif
+}
+
+UAM_TEST(RemoteNestedOpenCodeChildAddedBelowASavedChildIsImportedByTheScanTheUserStarts)
+{
+#if UAM_ENABLE_RUNTIME_OPENCODE_CLI
+	// The sub-chat may have been imported in an earlier run of the app or in this one.
+	for (const bool saved_before_start : {true, false})
+	{
+	RemoteJournalFixture fixture;
+	const auto text = [](const char* role, const std::string& value)
+	{
+		return nlohmann::json{{"info", {{"role", role}, {"time", {{"created", 1793527200000}}}}}, {"parts", nlohmann::json::array({{{"type", "text"}, {"text", value}}})}};
+	};
+	const auto task = [](const std::string& child)
+	{
+		return nlohmann::json{{"info", {{"role", "assistant"}, {"time", {{"created", 1793527201000}}}}}, {"parts", nlohmann::json::array({{{"type", "tool"}, {"callID", "call_" + child}, {"tool", "task"},
+		    {"state", {{"status", "completed"}, {"title", "Delegate"}, {"output", "Done"}, {"metadata", {{"sessionId", child}}}}}}})}};
+	};
+	const auto exported = [&](const std::string& id, const std::string& parent, nlohmann::json messages)
+	{
+		nlohmann::json info{{"id", id}, {"directory", fixture.workspace}};
+		if (!parent.empty()) info["parentID"] = parent;
+		return nlohmann::json{{"info", info}, {"messages", std::move(messages)}};
+	};
+	fixture.data["openCodeList"] = nlohmann::json::array({{{"id", "ses_parent"}, {"title", "Parent"}, {"directory", fixture.workspace}, {"created", 1793527200000}, {"updated", 1793527260000}}});
+	fixture.data["openCodeExports"] = {
+	    {"ses_parent", exported("ses_parent", "", nlohmann::json::array({text("user", "Parent request"), task("ses_child")}))},
+	    {"ses_child", exported("ses_child", "ses_parent", nlohmann::json::array({text("user", "Child request")}))}};
+	fixture.Write();
+	const auto profile = ProviderProfileStore::DefaultOpenCodeProfile();
+	uam::StartupNativeImportService service(RemoteJournalFixture::NoLocalHistory(), uam::StartupNativeImportService::ReadRemoteWorkspace);
+	std::string error;
+	fixture.app.settings.native_import_startup_max_age_days = 0;
+	if (saved_before_start)
+	{
+		auto discovery = fixture.Discover(&profile);
+		UAM_ASSERT_EQ(discovery.chats.size(), std::size_t{2});
+		UAM_ASSERT_EQ(fixture.Import(discovery).imported_count, 2);
+		ChatHistorySyncService().LoadSidebarChats(fixture.app);
+	}
+	else
+	{
+		service.Initialize(fixture.app);
+		fixture.Settle(service);
+		UAM_ASSERT(service.Decide(fixture.app, service.Snapshot().generation, {}, {}, &error, {}, true));
+		fixture.Settle(service);
+	}
+	UAM_ASSERT_EQ(fixture.app.chats.size(), std::size_t{2});
+	// The saved sub-chat goes on to start one of its own.
+	fixture.data["openCodeExports"]["ses_child"] = exported("ses_child", "ses_parent", nlohmann::json::array({text("user", "Child request"), task("ses_grandchild")}));
+	fixture.data["openCodeExports"]["ses_grandchild"] = exported("ses_grandchild", "ses_child", nlohmann::json::array({text("user", "Grandchild request")}));
+	fixture.Write();
+	if (saved_before_start)
+	{
+		service.Initialize(fixture.app);
+		fixture.Settle(service);
+		UAM_ASSERT_EQ(fixture.app.chats.size(), std::size_t{2});
+	}
+	UAM_ASSERT(service.DiscoverLocalHistory(fixture.app, &error));
+	fixture.Settle(service);
+	UAM_ASSERT_EQ(fixture.app.chats.size(), std::size_t{3});
+	const auto by_native = [&](const std::string& id) { return std::ranges::find(fixture.app.chats, id, &ChatSession::native_session_id); };
+	UAM_ASSERT(by_native("ses_grandchild") != fixture.app.chats.end());
+	UAM_ASSERT_EQ(by_native("ses_grandchild")->subagent_parent_chat_id, by_native("ses_child")->id);
+	}
+#endif
+}
 
 UAM_TEST(RemoteNestedOpenCodeChildImported)
 {

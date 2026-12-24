@@ -265,7 +265,7 @@ void HandleSessionUpdate(AppState& app, AcpSessionState& session, ChatSession& c
 				const auto confirmed = std::ranges::find_if(session.available_config_options, [&](const AcpConfigOptionState& option) {
 					return option.id == session.config_option_change_id && option.current_value == session.config_option_change_requested_value;
 				});
-				if (confirmed != session.available_config_options.end()) ClearAcpConfigOptionChangeRequest(session);
+				if (confirmed != session.available_config_options.end()) KeepConfirmedConfigOption(app, session, chat);
 			}
 			session.awaiting_model_config_options = false;
 			(void)ProviderRuntimeRegistry::ResolveById(session.provider_id).OnAcpReconcileModelOptions(app, session, chat);

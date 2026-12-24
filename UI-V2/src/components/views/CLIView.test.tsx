@@ -128,6 +128,32 @@ describe('CLIView', () => {
     host.remove()
   })
 
+  it('keeps a typed answer when CLI View is left and opened again', async () => {
+    const session = { id: 'native-chat', name: 'Native', providerId: 'gemini-cli', folderId: null, createdAt: new Date(0), updatedAt: new Date(0), viewMode: 'cli' as const }
+    useAppStore.setState({ sessions: [session], providers: [{ id: 'gemini-cli', name: 'Gemini CLI', shortName: 'Gemini', color: '#8ab4ff', description: '', outputMode: 'cli', supportsCli: true, supportsStructured: true, structuredProtocol: 'gemini-acp' }], acpBindingBySessionId: { 'native-chat': {
+      pendingUserInput: { status: 'pending', requestId: 'uam-control:kept', itemId: 'question', questions: [
+        { id: 'note', header: 'Note', question: 'Which note?', options: [], isOther: true, isSecret: false },
+      ] },
+    } } })
+    const open = async () => {
+      const host = document.createElement('div')
+      document.body.appendChild(host)
+      const root = createRoot(host)
+      await act(async () => root.render(<CLIView session={session} />))
+      await act(async () => Array.from(host.querySelectorAll('button')).find((button) => button.textContent?.includes('Answer questions'))!.click())
+      return { field: () => document.body.querySelector<HTMLInputElement>('input[aria-label="Which note?"]')!, leave: async () => { await act(async () => root.unmount()); host.remove() } }
+    }
+    let view = await open()
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(view.field(), 'Half a note')
+      view.field().dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await view.leave()
+    view = await open()
+    expect(view.field().value).toBe('Half a note')
+    await view.leave()
+  })
+
   it('scopes late cleanup to its old attachment after a replacement view mounts', async () => {
     const requests: Array<{ action: string; payload?: Record<string, unknown> }> = []
     let resolveStart: ((response: string) => void) | null = null

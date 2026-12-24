@@ -110,6 +110,75 @@ UAM_TEST(DiagnosticAuditLogKeepsAppendingWhenCompactionFails)
 	UAM_ASSERT(fs::is_directory(temp.root / "uam-audit.log.tmp"));
 }
 
+namespace
+{
+	struct RotationSeam
+	{
+		RotationSeam(bool fail, std::chrono::milliseconds delay) { uam::diagnostics::SetRotationForTests(fail, delay); }
+		~RotationSeam() { uam::diagnostics::SetRotationForTests(false, std::chrono::minutes(1)); }
+	};
+
+	void WriteDiagnosticMebibytes(int count)
+	{
+		const std::string body(8 * 1024, 'x');
+		for (int line = 0; line < count * 128; ++line)
+		{
+			uam::diagnostics::Write(body);
+			if (line % 32 == 31) uam::diagnostics::FlushFileLog(); // Stay below the queue limit.
+		}
+		uam::diagnostics::FlushFileLog();
+	}
+}
+
+UAM_TEST(DiagnosticLogKeepsWritingAndKeepsItsBackupWhileRotationFails)
+{
+	TempDir temp("uam-log-held");
+	const fs::path log = temp.root / "uam.log";
+	const fs::path backup = temp.root / "uam.log.1";
+	UAM_ASSERT(uam::io::WriteTextFile(backup, "previous backup\n"));
+	RotationSeam held(true, std::chrono::hours(1));
+	std::string error;
+	UAM_ASSERT(uam::diagnostics::StartFileLog(log, error, 0));
+	struct StopLog { ~StopLog() { uam::diagnostics::StopFileLog(); } } stop_log;
+	WriteDiagnosticMebibytes(6);
+	uam::diagnostics::Write("written while the backup is held");
+	uam::diagnostics::FlushFileLog();
+	UAM_ASSERT(uam::strings::Contains(uam::io::ReadTextFile(log), "written while the backup is held"));
+	UAM_ASSERT_EQ(uam::io::ReadTextFile(backup), std::string("previous backup\n"));
+	WriteDiagnosticMebibytes(6); // A log that never rotates still has a limit.
+	UAM_ASSERT(fs::file_size(log) <= 2 * uam::diagnostics::kMaxFileBytes);
+	uam::diagnostics::StopFileLog();
+
+	// The next start appends to the oversized log rather than giving up on the file, and rotates once it can.
+	uam::diagnostics::SetRotationForTests(true, std::chrono::milliseconds(0));
+	UAM_ASSERT(uam::diagnostics::StartFileLog(log, error, 0));
+	uam::diagnostics::SetRotationForTests(false, std::chrono::milliseconds(0));
+	uam::diagnostics::Write("written after the backup was released");
+	uam::diagnostics::FlushFileLog();
+	UAM_ASSERT(uam::strings::Contains(uam::io::ReadTextFile(log), "written after the backup was released"));
+	UAM_ASSERT(fs::file_size(log) < 1024);
+	UAM_ASSERT(uam::strings::Contains(uam::io::ReadTextFile(backup), "written while the backup is held"));
+}
+
+UAM_TEST(DiagnosticLogResumesAfterItsFileBecomesUsableAgain)
+{
+	TempDir temp("uam-log-resume");
+	const fs::path log = temp.root / "uam.log";
+	fs::create_directories(temp.root / "uam.log.1"); // Never replaced, so the log has to stop at its limit.
+	RotationSeam retry(false, std::chrono::milliseconds(0));
+	std::string error;
+	UAM_ASSERT(uam::diagnostics::StartFileLog(log, error, 0));
+	struct StopLog { ~StopLog() { uam::diagnostics::StopFileLog(); } } stop_log;
+	WriteDiagnosticMebibytes(6);
+	UAM_ASSERT(fs::file_size(log) <= uam::diagnostics::kMaxFileBytes);
+	fs::remove(temp.root / "uam.log.1");
+	uam::diagnostics::Write("written after recovery");
+	uam::diagnostics::FlushFileLog();
+	const std::string text = uam::io::ReadTextFile(log);
+	UAM_ASSERT(uam::strings::Contains(text, "Diagnostic file logging resumed; about "));
+	UAM_ASSERT(uam::strings::Contains(text, "written after recovery"));
+}
+
 UAM_TEST(DiagnosticAuditTextCompactionDropsOldestToFitCap)
 {
 	const auto now = std::chrono::system_clock::now();
