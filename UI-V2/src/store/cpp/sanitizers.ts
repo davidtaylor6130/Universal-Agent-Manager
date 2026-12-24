@@ -2759,6 +2759,7 @@ export function sanitizeCppStatePatch(value: unknown): CppStatePatch | null {
     timers: value.timers !== undefined ? sanitizeTimers(value.timers) : undefined,
     shellActionNotification: value.shellActionNotification !== undefined ? stringOr(value.shellActionNotification) : undefined,
     statusLine: value.statusLine !== undefined ? stringOr(value.statusLine) : undefined,
+    deletionProgress: value.deletionProgress === null ? null : sanitizeDeletionProgress(value.deletionProgress),
     pendingDeletion: sanitizePendingDeletion(value.pendingDeletion),
   }
 }

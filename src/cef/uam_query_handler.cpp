@@ -7,6 +7,7 @@
 #include "common/chat/attachment_payload.h"
 #include "common/companion/protocol.h"
 #include "app/chat_domain_service.h"
+#include "app/chat_lifecycle_service.h"
 #include "common/runtime/acp/acp_session_runtime.h"
 #include "cef/cef_push.h"
 #include "common/utils/nlohmann_json_utils.h"
@@ -189,6 +190,7 @@ CefRefPtr<CefTaskRunner> UamQueryHandler::SlowQueryRunner(const ChatSession& cha
 UamQueryHandler::~UamQueryHandler()
 {
 	m_asyncLifetime.reset();
+	m_app.delete_side_chat_in_background = {};
 	// Before the slow-query threads are joined: a large attachment copy stops instead of holding up exit.
 	uam::attachment_payload::ShuttingDown().store(true);
 	for (const std::pair<const std::string, std::shared_ptr<std::stop_source>>& request : m_titleRequests) request.second->request_stop();
@@ -206,6 +208,11 @@ UamQueryHandler::~UamQueryHandler()
 
 bool UamQueryHandler::StartCompanion(CefRefPtr<CefBrowser> browser)
 {
+	m_app.delete_side_chat_in_background = [this, browser](const std::string& chat_id)
+	{
+		const std::shared_ptr<uam::WorkspaceDeletionTask> task = std::make_shared<uam::WorkspaceDeletionTask>();
+		return !m_workspaceDeletionPending && uam::PrepareChatDeletion(m_app, {chat_id}, *task) && StartPreparedDeletion(browser, task, true, nullptr);
+	};
 #if UAM_ENABLE_MOBILE_COMPANION
 	// Schedules are local timers: their launcher exists whether or not Phone access is on.
 	RegisterAutomationScheduleLauncher(browser);
@@ -293,6 +300,11 @@ bool UamQueryHandler::CompanionStartupFailed() const
 bool UamQueryHandler::DispatchAction(std::string_view action, CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb)
 {
 	const std::string chat_id = payload.value("chatId", "");
+	if (m_workspaceDeletionPending && uam::cef::IsDeletion(action))
+	{
+		m_queuedDeletions.push_back({std::string(action), payload, browser, cb});
+		return true;
+	}
 	if (uam::RequiresWorkspaceMutationLease(action))
 	{
 		std::shared_ptr<uam::WorkspaceLeaseGate::Lease> lease = m_app.worktree_retention_gate.TryAcquireMutation();
@@ -311,8 +323,9 @@ bool UamQueryHandler::DispatchAction(std::string_view action, CefRefPtr<CefBrows
 		cb->Failure(409, std::string(refusal));
 		return true;
 	}
+	const bool waits_for_deletion = m_workspaceDeletionPending && !(action == "createSession" && CreatesChatInKeptWorkspace(payload));
 	if (const std::string_view refusal = uam::cef::PendingOperationRefusal(action, !chat_id.empty() && m_app.worktree_operation_chat_ids.contains(chat_id),
-	        !m_app.worktree_operation_chat_ids.empty(), m_workspaceDeletionPending, !chat_id.empty() && m_app.pending_deletion && m_app.pending_deletion->open_chat_ids.contains(chat_id)); !refusal.empty())
+	        !m_app.worktree_operation_chat_ids.empty(), waits_for_deletion, !chat_id.empty() && m_app.pending_deletion && m_app.pending_deletion->open_chat_ids.contains(chat_id)); !refusal.empty())
 	{
 		cb->Failure(409, std::string(refusal));
 		return true;

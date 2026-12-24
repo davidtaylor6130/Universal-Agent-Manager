@@ -9,7 +9,7 @@ import type { Session, Folder } from '../../types/session'
 import type { Attachment, Message, MessageBlock } from '../../types/message'
 import type { Provider } from '../../types/provider'
 import { readChatViewMode } from '../../utils/chatGridStorage'
-import { COPILOT_ENABLED, CUSTOM_ACP_ENABLED } from '../../config/buildFeatures'
+import { COMPUTER_USE_ENABLED, COPILOT_ENABLED, CUSTOM_ACP_ENABLED } from '../../config/buildFeatures'
 import {
   DEFAULT_PROVIDER_ID,
   COPILOT_CLI_PROVIDER_ID,
@@ -153,6 +153,9 @@ export function providerFromCppProvider(provider: CppProvider, previous: Provide
   return nextProvider
 }
 
+const sameComputerUse = (previous: Session['computerUse'], next: Session['computerUse']) =>
+  previous === next || JSON.stringify(previous) === JSON.stringify(next)
+
 export function sessionsEquivalent(previous: Session, next: Session): boolean {
   return previous.gitBaseBranch === next.gitBaseBranch &&
     (previous.uamControlEnabled ?? false) === (next.uamControlEnabled ?? false) &&
@@ -196,7 +199,7 @@ export function sessionsEquivalent(previous: Session, next: Session): boolean {
     (previous.computerUseTargetId ?? '') === (next.computerUseTargetId ?? '') &&
     (previous.computerUseTargetTitle ?? '') === (next.computerUseTargetTitle ?? '') &&
     (previous.computerUseTargetInputMode ?? 'foreground') === (next.computerUseTargetInputMode ?? 'foreground') &&
-    JSON.stringify(previous.computerUse) === JSON.stringify(next.computerUse) &&
+    (!COMPUTER_USE_ENABLED || sameComputerUse(previous.computerUse, next.computerUse)) &&
     (previous.memoryEnabled ?? true) === next.memoryEnabled &&
     (previous.memoryLevel ?? ((previous.memoryEnabled ?? true) ? 'strict' : 'off')) === next.memoryLevel &&
     previous.memoryLevelInForce === next.memoryLevelInForce &&
@@ -253,7 +256,8 @@ export function sessionFromCppChat(
     remoteRecoveryEnabled: chat.remoteRecoveryEnabled ?? false,
     remoteRecoveryState: chat.remoteRecoveryState ?? '',
     name: chat.title || 'Untitled',
-    customIcon: chat.customIcon,
+    // A field parsed again with the same content keeps its object, so a reader of the chat list can compare by identity.
+    customIcon: customIconsEqual(previous?.customIcon, chat.customIcon) ? previous?.customIcon : chat.customIcon,
     viewMode: pendingViewMode ?? readChatViewMode(chat.id) ?? previous?.viewMode ?? 'chat',
     folderId: chat.folderId || null,
     isPinned: chat.pinned ?? false,
@@ -281,7 +285,7 @@ export function sessionFromCppChat(
     computerUseTargetId: chat.computerUseTargetId ?? '',
     computerUseTargetTitle: chat.computerUseTargetTitle ?? '',
     computerUseTargetInputMode: chat.computerUseTargetInputMode ?? 'foreground',
-    computerUse: chat.computerUse,
+    ...(COMPUTER_USE_ENABLED ? { computerUse: sameComputerUse(previous?.computerUse, chat.computerUse) ? previous?.computerUse : chat.computerUse } : {}),
     memoryLevel: normalizeMemoryLevel(chat.memoryLevel, chat.memoryEnabled ?? true),
     memoryEnabled: memoryEnabledForLevel(chat.memoryLevel, chat.memoryEnabled ?? true),
     memoryLevelInForce: chat.memoryLevelInForce,
@@ -300,7 +304,7 @@ export function sessionFromCppChat(
     routingAssignedConnectionIdentity: chat.routingAssignedConnectionIdentity,
     routingAssignedProviderConfigurationIdentity: chat.routingAssignedProviderConfigurationIdentity,
     routingWaitReason: chat.routingWaitReason,
-    routingWaitHosts: chat.routingWaitHosts,
+    routingWaitHosts: sameRoutingWaitHosts(previous?.routingWaitHosts, chat.routingWaitHosts) ? previous?.routingWaitHosts : chat.routingWaitHosts,
     routingReservationPending: chat.routingReservationPending,
     routingUnresolvedReservation: chat.routingUnresolvedReservation,
 

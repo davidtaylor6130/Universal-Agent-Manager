@@ -74,6 +74,8 @@ namespace uam::attachment_preview
 
 	/// Cache an immutable thumbnail from bytes already owned by attachment staging. Failure is optional.
 	std::string Store(const std::filesystem::path& data_root, std::string_view source);
+	/// Copy one cached thumbnail between data roots under the same key. A thumbnail the source lacks is not an error.
+	bool CopyStored(const std::filesystem::path& source_root, const std::filesystem::path& data_root, std::string_view key);
 	/// Resolve a native saved attachment, never a renderer-supplied filesystem path or execution host.
 	/// Owned originals require the final saved UAM owner admitted by exact attachment resolution.
 	/// Validate the original before selecting an explicit preview key; failed keys never fall back.

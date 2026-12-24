@@ -463,7 +463,7 @@ void UamQueryHandler::HandleResumeGoal(CefRefPtr<CefBrowser> browser, const nloh
 		const Goal* goal = uam::GoalService::FindGoalById(m_app, chat_id, goal_id);
 		const bool native = goal && goal->execution_owner == "provider" && ChatDomainService().FindChatById(m_app, chat_id)->provider_id == uam::provider_ids::kCodexCli;
 		const uam::AcpSessionState* session = uam::FindAcpSessionForChat(m_app, chat_id);
-		const bool deferred = !native && session && !uam::AcpSessionHasActiveTurn(*session);
+		const bool deferred = !native && session && goal && !uam::acp_detail::GoalContinuationMustWait(*session, *goal);
 		const bool resumed = uam::acp_detail::ResumeGoal(m_app, chat_id, goal_id, failure, restart, true, false,
 	        uam::acp_detail::GoalResumeStage::AfterReceipt, std::move(admitted), std::move(continuation_owned), deferred ? completion : std::function<void(bool, std::string)>{});
 		if (!deferred || !resumed) completion(resumed, failure ? *failure : std::string());

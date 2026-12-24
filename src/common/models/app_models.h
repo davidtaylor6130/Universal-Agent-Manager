@@ -17,6 +17,7 @@
 #include "common/provider/runtime/provider_build_config.h"
 #include "common/utils/uuid.h"
 #include "common/models/revisioned_vector.h"
+#include "common/models/stamped_elements.h"
 #include "common/security/agent_command_limits.h"
 #include "common/security/command_rules.h"
 
@@ -833,6 +834,8 @@ struct ChatSession
 	std::string interaction_at;
 	bool pinned = false;
 	std::vector<std::string> linked_files;
+	/// Runtime only: marks each version of this chat in AppState::chats, so an unchanged chat is not summarized again.
+	uam::ChangeStamp change_stamp;
 	/// Stamped so the transcript digest is recomputed only after the transcript was opened for writing.
 	uam::RevisionedVector<Message> messages;
 	bool messages_loaded = true;
@@ -914,6 +917,7 @@ struct MemoryWorkerBinding
 {
 	std::string worker_provider_id;
 	std::string worker_model_id;
+	bool operator==(const MemoryWorkerBinding&) const = default;
 };
 
 struct EditorFileAssociation
@@ -922,6 +926,7 @@ struct EditorFileAssociation
 	std::string name;
 	std::vector<std::string> extensions;
 	std::string editor_preset_id;
+	bool operator==(const EditorFileAssociation&) const = default;
 };
 
 struct ProviderChatDefaults
@@ -938,6 +943,7 @@ struct ProviderChatDefaults
 	std::string feature_preference = "uam";
 	std::vector<std::string> hidden_model_ids;
 	std::vector<std::string> hidden_provider_ids;
+	bool operator==(const ProviderChatDefaults&) const = default;
 };
 
 /// <summary>
@@ -955,9 +961,10 @@ struct ChatFolder
 	std::string availability_directory;
 	std::string availability_host_id;
 	bool directory_missing = false;
-	// Detected project icon data URL from the same worker probe; empty when none.
-	// ponytail: copied with the folder list on each 2 s scan; move to a side map if icon bytes grow.
-	std::string project_icon;
+	/// Detected project icon data URL from the same worker probe; null when none. Shared, because the folder list is copied for
+	/// each 2 s scan and compared on each state push.
+	std::shared_ptr<const std::string> project_icon;
+	bool operator==(const ChatFolder&) const = default;
 };
 
 struct ResourceReference
@@ -967,6 +974,7 @@ struct ResourceReference
 	std::string target;
 	std::string label;
 	CustomIcon custom_icon;
+	bool operator==(const ResourceReference&) const = default;
 };
 
 struct ResourceCollection
@@ -978,6 +986,7 @@ struct ResourceCollection
 	CustomIcon custom_icon;
 	/// Empty for a top-level collection; otherwise the containing collection's id. Last so positional initializers stay valid.
 	std::string parent_id;
+	bool operator==(const ResourceCollection&) const = default;
 };
 
 struct ShellAction
@@ -996,6 +1005,7 @@ struct ShellAction
 	/// its place, and is written back from `preserved_json` (its saved form) until the user deletes it.
 	std::string invalid_reason;
 	std::string preserved_json;
+	bool operator==(const ShellAction&) const = default;
 };
 
 struct McpSecretReference
@@ -1003,6 +1013,7 @@ struct McpSecretReference
 	std::string name;
 	std::string environment_variable;
 	std::string value; // Literal value stored in settings; used when environment_variable is empty.
+	bool operator==(const McpSecretReference&) const = default;
 };
 
 struct McpServerConfiguration
@@ -1018,6 +1029,7 @@ struct McpServerConfiguration
 	std::vector<McpSecretReference> environment;
 	std::vector<McpSecretReference> headers;
 	bool enabled = true;
+	bool operator==(const McpServerConfiguration&) const = default;
 };
 
 struct ExecutionRoutingProviderConfirmation
@@ -1025,6 +1037,7 @@ struct ExecutionRoutingProviderConfirmation
 	std::string provider_id;
 	std::string connection_identity;
 	std::string provider_configuration_identity;
+	bool operator==(const ExecutionRoutingProviderConfirmation&) const = default;
 };
 
 struct ExecutionRoutingWorkspaceMapping
@@ -1032,6 +1045,7 @@ struct ExecutionRoutingWorkspaceMapping
 	std::string source_folder_id;
 	std::string source_directory;
 	std::string destination_folder_id;
+	bool operator==(const ExecutionRoutingWorkspaceMapping&) const = default;
 };
 
 struct ExecutionRoutingHostPolicy
@@ -1041,12 +1055,14 @@ struct ExecutionRoutingHostPolicy
 	std::size_t max_active_turns = 0;
 	std::vector<ExecutionRoutingProviderConfirmation> provider_confirmations;
 	std::vector<ExecutionRoutingWorkspaceMapping> workspace_mappings;
+	bool operator==(const ExecutionRoutingHostPolicy&) const = default;
 };
 
 struct ExecutionRoutingSettings
 {
 	bool enabled = false;
 	std::vector<ExecutionRoutingHostPolicy> hosts;
+	bool operator==(const ExecutionRoutingSettings&) const = default;
 };
 
 struct ExecutionHost
@@ -1098,6 +1114,7 @@ struct ProviderMcpOverride
 	std::string server_id;
 	bool enabled = true;
 	bool is_preference = false;
+	bool operator==(const ProviderMcpOverride&) const = default;
 };
 
 /// <summary>Resources UAM installs privately for configured provider launches.</summary>
@@ -1112,6 +1129,7 @@ struct CentralProviderConfiguration
 	std::vector<ProviderMcpOverride> mcp_overrides;
 	std::vector<std::string> default_skills;
 	std::vector<std::string> default_agents;
+	bool operator==(const CentralProviderConfiguration&) const = default;
 };
 
 /// <summary>A provider's independent runtime availability on one configured execution host.</summary>
@@ -1120,6 +1138,7 @@ struct ProviderAvailabilityOverride
 	std::string provider_id;
 	std::string execution_host_id;
 	bool enabled = true;
+	bool operator==(const ProviderAvailabilityOverride&) const = default;
 };
 
 enum class GitPortMethod { Patch, Merge, Squash };
@@ -1129,12 +1148,14 @@ struct HostScopedSettings
 	std::optional<std::string> default_new_chat_provider_id;
 	std::map<std::string, ProviderChatDefaults> provider_chat_defaults;
 	std::optional<std::vector<McpServerConfiguration>> mcp_servers;
+	bool operator==(const HostScopedSettings&) const = default;
 };
 
 struct ComputePoolMember
 {
 	std::string provider_id;
 	std::string model_id; // Empty covers every model of the provider.
+	bool operator==(const ComputePoolMember&) const = default;
 };
 
 struct ComputePool
@@ -1143,6 +1164,7 @@ struct ComputePool
 	std::string name;
 	int limit = 1;
 	std::vector<ComputePoolMember> members;
+	bool operator==(const ComputePool&) const = default;
 };
 
 /// <summary>Per-computer admission limits; see docs/settings/compute-pools.md#host-limits.</summary>
@@ -1274,6 +1296,7 @@ struct AppSettings
 	int native_import_startup_max_age_days = 30;
 	std::string uam_agent_cycle_shortcut = "shift+tab";
 	std::string memory_level_default = "strict";
+	bool operator==(const AppSettings&) const = default;
 };
 
 /// <summary>

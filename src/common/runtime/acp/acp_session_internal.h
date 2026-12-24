@@ -224,7 +224,6 @@ std::string AppendAssistantChunk(ChatSession& chat, AcpSessionState& session, co
 ToolCall PersistedToolCallFromAcpToolCall(const AcpToolCallState& tool_call);
 /// The reverse of PersistedToolCallFromAcpToolCall for every saved field; keep the two next to each other.
 void ApplyPersistedToolCall(AcpToolCallState& tool_call, const ToolCall& persisted);
-bool UpsertPersistedToolCall(std::vector<ToolCall>& tool_calls, const AcpToolCallState& tool_call);
 bool SyncAcpToolCallsToAssistantMessage(ChatSession& chat, AcpSessionState& session, bool create_if_missing);
 bool FinalizeActiveAcpToolCallsAsCancelled(ChatSession& chat, AcpSessionState& session);
 bool FinalizeActiveAcpToolCallsAsFailed(ChatSession& chat, AcpSessionState& session);
@@ -266,11 +265,12 @@ void ApplyGoalProgressUpdate(Goal& goal, const GoalService::ReviewDecision& deci
 bool MessageBlocksEqual(const std::vector<MessageBlock>& lhs, const std::vector<MessageBlock>& rhs);
 bool PersistableTurnEvent(const AcpTurnEventState& event);
 bool CanMergeTurnEventWithLastBlock(const AcpTurnEventState& event, const std::vector<MessageBlock>& blocks);
-bool HasMatchingTurnBlock(const std::vector<MessageBlock>& blocks, const AcpTurnEventState& event);
 std::vector<MessageBlock> MessageBlocksFromTurnEvents(const AcpSessionState& session);
 void RestoreTurnEventsFromMessageBlocks(AcpSessionState& session, const Message& message);
 void RestoreRemoteAcpTranscript(AcpSessionState& session, const ChatSession& chat);
 bool SyncMessageBlocksFromTurnEvents(Message& message, const AcpSessionState& session);
+/// <summary>The same for blocks that matched the events before the last event received this text.</summary>
+void AppendTurnTextToMessageBlocks(Message& message, const AcpSessionState& session, const std::string& text);
 Message* CurrentAssistantMessage(ChatSession& chat, const AcpSessionState& session);
 const Message* CurrentAssistantMessage(const ChatSession& chat, const AcpSessionState& session);
 bool SyncCurrentAssistantMessageBlocksFromTurnEvents(ChatSession& chat, AcpSessionState& session);

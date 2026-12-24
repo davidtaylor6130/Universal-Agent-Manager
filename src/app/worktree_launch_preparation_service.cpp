@@ -24,6 +24,7 @@
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <chrono>
+#include <iterator>
 #include <thread>
 #include <sstream>
 
@@ -981,6 +982,8 @@ namespace uam
 				if (!operation.ok) return PreparedLaunchWorktree{std::move(operation), std::move(metadata)};
 				// Reference admission runs on the owner, which alone sees live runtimes, queues and saves.
 				auto ledger = AgentRunLedger::LoadAllReadOnly(root);
+				// An orphaned record still names a chat that may use this folder.
+				std::ranges::move(ledger.orphans, std::back_inserter(ledger.runs));
 				return PreparedLaunchWorktree{std::move(operation), std::move(metadata), ChatRepository::LoadLocalChatSummariesReadOnly(root), std::move(ledger.runs), ledger.errors.empty()};
 			}
 			std::string update_error;

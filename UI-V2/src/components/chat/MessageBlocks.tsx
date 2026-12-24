@@ -1,3 +1,4 @@
+import { sessionById } from '../../utils/sessionIndex'
 import { InlineSubagentGroup } from './InlineSubagentGroup'
 import { HtmlViewCard } from './HtmlViewCard'
 import { groupInlineSubagents, isInlineSubagentLaunch, managedLaunchRunId } from './inlineSubagents'
@@ -86,7 +87,7 @@ function NativeSubAgentHistory({ sourceChatId, tool }: { sourceChatId: string; t
     state.acpBindingBySessionId[sourceChatId]?.providerId || DEFAULT_PROVIDER_ID
   )
   const providers = useAppStore((state) => state.providers)
-  const session = useAppStore((state) => state.sessions.find((candidate) => candidate.id === chatId))
+  const session = useAppStore((state) => sessionById(state.sessions, chatId))
   const messages = useAppStore((state) => state.messages[chatId]) ?? []
   const historyStartIndex = useAppStore((state) => state.historyStartIndexBySessionId[chatId] ?? 0)
   const selectedTool = messages.find((message) => message.id === selectedToolRef?.messageId)
