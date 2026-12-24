@@ -4268,8 +4268,18 @@ describe('ChatView', () => {
         expect(order).toEqual(branch === 'queued' ? ['save', 'resume'] : ['save', 'resume', 'save'])
         expect(resumeQueuedAcpPrompts).toHaveBeenCalledExactlyOnceWith('chat-1', [{ id: 'waiting', revision: 1 }])
         if (branch === 'queue-changed') expect(host.querySelector('[role="alert"]')?.textContent).toContain('The queue changed.')
-        act(() => host.querySelector<HTMLButtonElement>('[aria-label="Dismiss timeout notice"]')!.click())
-        expect(buttonNamed('Resume queue')).toBeDefined()
+        if (branch === 'queued') {
+          // The queue goes on, so the notice closes before the provider clears its error; a later timeout shows again.
+          expect(host.querySelector('[aria-label="Dismiss timeout notice"]')).toBeNull()
+          const stopped = useAppStore.getState().acpBindingBySessionId['chat-1']
+          const show = (binding: Partial<typeof stopped>) => act(() => useAppStore.setState((state) => ({ acpBindingBySessionId: { ...state.acpBindingBySessionId, 'chat-1': { ...stopped, ...binding } } })))
+          show({ lifecycleState: 'processing', processing: true, lastError: '', timeoutStop: undefined, queueHeld: false, queuedPrompts: [] })
+          show({ queueHeld: false, queuedPrompts: [] })
+          expect(host.querySelector('[aria-label="Dismiss timeout notice"]')).not.toBeNull()
+        } else {
+          act(() => host.querySelector<HTMLButtonElement>('[aria-label="Dismiss timeout notice"]')!.click())
+          expect(buttonNamed('Resume queue')).toBeDefined()
+        }
       } else {
         // A refused restart saves the previous limit back, so the setting is not left raised.
         expect(order).toEqual(branch === 'refused' ? ['save', 'retry', 'save'] : ['save', 'retry'])

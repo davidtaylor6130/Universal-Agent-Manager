@@ -2476,9 +2476,10 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
           .then((ok) => ({ ok, error: 'The queue may have changed.' }), (error) => ({ ok: false, error: failureDetail(error) })),
       limitName: toolLimit ? 'Tool call limit' : 'Timeout',
     })
-    if (outcome?.tone !== 'info') return outcome
-    // The limit is raised and only a new message continues this turn, so the notice has nothing left to offer.
+    if (outcome?.tone === 'error') return outcome
+    // The turn or its queue goes on, or only a new message continues it: the notice has nothing left to offer.
     setDismissedAcpErrorKey(currentAcpErrorKey)
+    if (!outcome) return undefined
     reportAppNotice(outcome.message, 'info')
     composerInputRef.current?.focus({ preventScroll: true })
     return undefined
