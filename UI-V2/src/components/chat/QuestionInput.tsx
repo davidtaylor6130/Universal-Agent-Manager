@@ -276,7 +276,8 @@ function QuestionPanel({ input, drafts, step, onDraft, onPick, busy, error, svnC
                 movingRef.current = false
                 return
             }
-            if (typing || !/^[1-9]$/.test(event.key)) return
+            // A held number key answers one question, not the ones that follow it.
+            if (typing || event.repeat || !/^[1-9]$/.test(event.key)) return
             // Number keys follow the option's state: key 1 does nothing while Allow waits for every SVN commit to be opened.
             const option = choices[Number(event.key) - 1]
             if (option) { event.preventDefault(); if (!option.disabled) { option.focus(); option.click() } }
@@ -293,7 +294,8 @@ function QuestionPanel({ input, drafts, step, onDraft, onPick, busy, error, svnC
                 return <legend ref={headingRef} tabIndex={-1} className={text.includes('\n') ? 'qr-question-lines' : undefined}>{text}</legend>
             })()}
             {question.isMultiple && question.options.length > 0 && <p className="qr-multiple-hint">Select one or more.</p>}
-            {question.options.length > 0 && <div className="qr-options">
+            {/* The next question takes this one's place, so the second click of a double-click must not answer it. */}
+            {question.options.length > 0 && <div className="qr-options" onClickCapture={event => { if (event.detail > 1) { event.preventDefault(); event.stopPropagation() } }}>
                 {question.options.map((option, index) => { const locked = svnLocked && option.label === ALLOW; return <label className="qr-option" key={`${index}-${option.label}`}
                     title={locked ? 'Open every commit to enable Allow.' : undefined}>
                     <input type={question.isMultiple ? 'checkbox' : 'radio'} name={`${id}-${question.id}`} disabled={locked || undefined}

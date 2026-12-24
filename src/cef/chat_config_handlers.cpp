@@ -84,6 +84,17 @@ namespace
 		return metadata.dump();
 	}
 
+	/// OpenCode lists each effort of a model as a model too ("provider/model/high"), so picking one also picks the effort.
+	bool ModelNamesItsEffort(const uam::AppState& app, const uam::AcpSessionState* session, const ChatSession& chat, const std::string& model_id)
+	{
+		const std::string base = model_id.substr(0, model_id.rfind('/'));
+		if (base == model_id) return false;
+		if (session != nullptr && std::ranges::find(session->available_models, base, &uam::AcpModelState::id) != session->available_models.end()) return true;
+		return app.provider_model_catalog != nullptr && std::ranges::any_of(
+		    app.provider_model_catalog->GetCachedProviderModels(chat.provider_id, uam::paths::PortablePathString(uam::paths::ResolveWorkspaceRootPath(app, chat)), chat.execution_host_id),
+		    [&base](const nlohmann::json& model) { return uam::nlohmann_json::TrimmedStringValue(model, {"id"}) == base; });
+	}
+
 	bool NativeChildOpenWorkspacesMatch(const ChatSession& parent, const ChatSession& child)
 	{
 		return uam::strings::NonEmptyOrFallback(parent.execution_host_id, "local") ==
@@ -1315,6 +1326,8 @@ void UamQueryHandler::HandleSetChatModel(CefRefPtr<CefBrowser> browser, const nl
 	const std::string previous_service_tier = chat->service_tier;
 	const bool previous_service_tier_explicit = chat->service_tier_explicit;
 	const std::string previous_updated_at = chat->updated_at;
+	const auto previous_option_choices = chat->provider_option_choices;
+	if (chat->model_id != model_id && ModelNamesItsEffort(m_app, session, *chat, model_id)) chat->provider_option_choices.erase("effort");
 	chat->model_id = model_id;
 	chat->reasoning_effort = reasoning_effort;
 	chat->service_tier = service_tier;
@@ -1329,6 +1342,7 @@ void UamQueryHandler::HandleSetChatModel(CefRefPtr<CefBrowser> browser, const nl
 		chat->service_tier = previous_service_tier;
 		chat->service_tier_explicit = previous_service_tier_explicit;
 		chat->updated_at = previous_updated_at;
+		chat->provider_option_choices = previous_option_choices;
 		cb->Failure(500, save_refusal);
 		return;
 	}
@@ -1344,6 +1358,7 @@ void UamQueryHandler::HandleSetChatModel(CefRefPtr<CefBrowser> browser, const nl
 			chat->service_tier = previous_service_tier;
 			chat->service_tier_explicit = previous_service_tier_explicit;
 			chat->updated_at = previous_updated_at;
+			chat->provider_option_choices = previous_option_choices;
 			(void)ChatHistorySyncService().SaveChatWithStatus(m_app, *chat, "Chat model reverted.", "Chat model changed in UI, but failed to revert.");
 			cb->Failure(409, LiveModelRefusal(acp_error));
 			return;

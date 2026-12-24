@@ -328,6 +328,22 @@ describe('production sequential questions', () => {
         expect(asked()).toBe('third?')
     })
 
+    it('answers only one question with a double-click or a held number key', async () => {
+        const question = (id: string) => ({ ...request.questions[0], id, question: `${id}?` })
+        await render(<UserInputInlineCard input={{ ...request, questions: [question('first'), question('second'), question('third')] }} onResolve={vi.fn()} />)
+        const asked = () => document.querySelector('legend')?.textContent
+        const clickRow = (detail: number) => act(async () => { document.querySelector('.qr-option')!.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail })) })
+        const hold = (repeat: boolean) => act(async () => { document.querySelector('fieldset')!.dispatchEvent(new KeyboardEvent('keydown', { key: '1', repeat, bubbles: true })) })
+        await clickRow(1)
+        await clickRow(2)
+        expect(asked()).toBe('second?')
+        expect(document.querySelector('input[type="radio"]:checked')).toBeNull()
+        await hold(false)
+        await hold(true)
+        expect(asked()).toBe('third?')
+        expect(document.querySelector('input[type="radio"]:checked')).toBeNull()
+    })
+
     it('toggles multiple choices with number shortcuts and requires text when Other is selected', async () => {
         const onResolve = vi.fn().mockResolvedValue(true)
         await render(<UserInputInlineCard input={{ ...request, questions: [{ ...request.questions[0], isMultiple: true }] }} onResolve={onResolve} />)

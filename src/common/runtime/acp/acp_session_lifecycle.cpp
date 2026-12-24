@@ -3487,8 +3487,8 @@ bool SendStartupModelIfNeeded(AcpSessionState& session, ChatSession& chat)
 
 bool SendSavedConfigOptionIfNeeded(AcpSessionState& session, const ChatSession& chat)
 {
-	// A goal turn on its own model keeps that model's settings.
-	if (chat.provider_option_choices.empty() || !session.goal_turn_model_id.empty() ||
+	// A goal turn on its own model keeps that model's settings. Every other turn names the chat's own model there.
+	if (chat.provider_option_choices.empty() || (!session.goal_turn_model_id.empty() && session.goal_turn_model_id != chat.model_id) ||
 	    !ProviderRuntimeRegistry::ResolveById(session.provider_id).IsGenericAcpSession()) return false;
 	for (const AcpConfigOptionState& option : session.available_config_options)
 	{

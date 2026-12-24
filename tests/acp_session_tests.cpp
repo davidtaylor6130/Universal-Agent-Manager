@@ -7807,6 +7807,7 @@ UAM_TEST(OpenCodeEffortChosenWhileStoppedIsSentBeforeTheNextMessage)
 	ChatSession chat;
 	chat.id = "chat-opencode-effort";
 	chat.provider_id = uam::provider_ids::kOpenCodeCli;
+	chat.model_id = "provider/model";
 	app.chats.push_back(std::move(chat));
 	const std::string chat_id = app.chats.front().id;
 
@@ -7823,6 +7824,7 @@ UAM_TEST(OpenCodeEffortChosenWhileStoppedIsSentBeforeTheNextMessage)
 	session->protocol_kind = uam::provider_profile_constants::kProtocolOpenCodeAcp;
 	session->running = session->initialized = session->session_ready = true;
 	session->session_id = "opencode-session-effort";
+	session->current_model_id = "provider/model";
 	session->lifecycle_state = uam::acp_detail::kAcpLifecycleReady;
 	uam::AcpSessionState* raw_session = session.get();
 	app.acp_sessions.push_back(std::move(session));
@@ -7853,6 +7855,8 @@ UAM_TEST(OpenCodeEffortChosenWhileStoppedIsSentBeforeTheNextMessage)
 		raw_session->prompt_request_id = 0;
 		raw_session->processing = true;
 		raw_session->queued_prompt = text;
+		// An ordinary turn names the chat's own model here, as a real send does.
+		raw_session->goal_turn_model_id = app.chats.front().model_id;
 	};
 
 	// The waiting message goes only after the saved effort was accepted.
@@ -7872,6 +7876,23 @@ UAM_TEST(OpenCodeEffortChosenWhileStoppedIsSentBeforeTheNextMessage)
 	UAM_ASSERT(answer({{"result", nlohmann::json::object()}}));
 	UAM_ASSERT_EQ(raw_session->config_option_change_request_id, 0);
 	UAM_ASSERT(raw_session->prompt_request_id != 0);
+
+	// A goal turn on another model keeps that model's effort.
+	queue_message("Goal message");
+	raw_session->goal_turn_model_id = raw_session->current_model_id = "provider/goal-model";
+	UAM_ASSERT(offer("low"));
+	UAM_ASSERT_EQ(raw_session->config_option_change_request_id, 0);
+	UAM_ASSERT(raw_session->prompt_request_id != 0);
+	raw_session->current_model_id = "provider/model";
+
+	// Choosing what the provider already uses replaces an earlier saved choice, so nothing changes it back.
+	raw_session->prompt_request_id = 0;
+	raw_session->processing = false;
+	raw_session->goal_turn_model_id.clear();
+	UAM_ASSERT(uam::SetAcpSessionConfigOption(app, chat_id, "effort", "low", &error));
+	UAM_ASSERT_EQ(raw_session->config_option_change_request_id, 0);
+	UAM_ASSERT_EQ(ChatRepository::LoadLocalChats(temp.root).front().provider_option_choices.at("effort"), std::string("low"));
+	app.chats.front().provider_option_choices["effort"] = "high";
 
 	// A refused effort is reported and forgotten, so the next message is not stopped by it.
 	queue_message("Third message");
