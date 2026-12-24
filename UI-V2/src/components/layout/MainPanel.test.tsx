@@ -1077,7 +1077,7 @@ describe('MainPanel', () => {
       expect(useAppStore.getState().messages[owner.id][0].nativeMessageIndex).toBe(0)
       expect(useAppStore.getState().chatHistoryReadBySessionId[owner.id]).toBeUndefined()
       expect(useAppStore.getState().chatHistoryErrorBySessionId[owner.id]).toBeUndefined()
-      expect(requests.every(request => request.action === 'getChatMessages' || request.action === 'setVisibleChatIds')).toBe(true)
+      expect(requests.every(request => request.action === 'getChatMessages' || request.action === 'setVisibleChatIds' || request.action === 'getProviderAllowances')).toBe(true)
     } finally {
       await act(async () => { pending.forEach(read => read.fail()); root.unmount() })
       host.remove()
@@ -1129,7 +1129,7 @@ describe('MainPanel', () => {
       expect(useAppStore.getState().messages[first.id][0].content).toBe(first.id)
       expect(useAppStore.getState().messages[second.id][0].content).toBe(second.id)
       expect(useAppStore.getState().activeSessionId).toBe(first.id)
-      expect(actions.every(action => action === 'getChatMessages' || action === 'setVisibleChatIds')).toBe(true)
+      expect(actions.every(action => action === 'getChatMessages' || action === 'setVisibleChatIds' || action === 'getProviderAllowances')).toBe(true)
     } finally {
       await act(async () => { root.unmount(); reads.forEach(read => read.done()) })
       host.remove(); useAppStore.setState(previous, true); window.cefQuery = previousCef

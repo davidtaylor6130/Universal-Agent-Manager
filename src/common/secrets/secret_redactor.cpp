@@ -192,6 +192,13 @@ namespace uam::secrets
 		return true;
 	}
 
+	bool TailHoldsSecret(const std::string& text, std::size_t window)
+	{
+		if (!Active()) return false;
+		std::string tail = text.size() <= window ? text : text.substr(text.size() - window);
+		return ScrubInPlace(tail);
+	}
+
 	std::size_t MaxPatternBytes()
 	{
 		std::lock_guard lock(g_mutex);

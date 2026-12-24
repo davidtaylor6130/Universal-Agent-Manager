@@ -3,6 +3,7 @@
 #include "common/paths/path_utils.h"
 #include "common/utils/shell_escape.h"
 
+#include <algorithm>
 #include <filesystem>
 #include <string>
 #include <string_view>
@@ -26,14 +27,15 @@ namespace uam::vcs
 		    "-c", "diff.external=", "-c", "core.pager=cat"};
 	}
 
-	/// <summary>Subcommands that render patches also take these, so attribute-selected text conversion and external diff
-	/// drivers never run. `diff.external=` alone makes an unflagged `git diff` fail rather than run anything.</summary>
+	/// <summary>Subcommands that render patches also take kGitPatchSafetyFlags, so attribute-selected text conversion and
+	/// external diff drivers never run. `diff.external=` alone makes an unflagged `git diff` fail rather than run anything.
+	/// The rest keep the patch text the same whatever colour, prefix or submodule format the user set for their own Git.</summary>
 	inline bool GitSubcommandRendersPatches(std::string_view subcommand)
 	{
 		return subcommand == "diff" || subcommand == "show";
 	}
 
-	inline constexpr std::string_view kGitPatchSafetyFlags = "--no-ext-diff --no-textconv";
+	inline constexpr std::string_view kGitPatchSafetyFlags = "--no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ --submodule=short";
 
 	/// <summary>The only way UAM builds a Git argv: `git`, the safety options, then `arguments` (everything after `git`),
 	/// with the patch flags right after a diff or show subcommand.</summary>
@@ -56,8 +58,12 @@ namespace uam::vcs
 			subcommand_seen = true;
 			if (GitSubcommandRendersPatches(arguments[index]))
 			{
-				argv.emplace_back("--no-ext-diff");
-				argv.emplace_back("--no-textconv");
+				for (std::size_t start = 0; start < kGitPatchSafetyFlags.size();)
+				{
+					const std::size_t end = std::min(kGitPatchSafetyFlags.find(' ', start), kGitPatchSafetyFlags.size());
+					argv.emplace_back(kGitPatchSafetyFlags.substr(start, end - start));
+					start = end + 1;
+				}
 			}
 		}
 		return argv;

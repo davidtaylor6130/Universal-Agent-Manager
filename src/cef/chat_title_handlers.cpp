@@ -50,7 +50,7 @@ void UamQueryHandler::HandleRegenerateChatTitle(CefRefPtr<CefBrowser> browser, c
 		    if (!result.ok) return;
 		    ChatSession* current = ChatDomainService().FindChatById(m_app, identity.id);
 		    if (m_app.data_root != snapshot->data_root || current == nullptr || !update->identity.Matches(*current) ||
-		        m_workspaceDeletionPending || m_app.worktree_operation_chat_ids.contains(identity.id) ||
+		        m_app.worktree_operation_chat_ids.contains(identity.id) ||
 		        m_app.pending_chat_save_at_by_chat_id.contains(identity.id) || m_app.pending_chat_save_tasks.contains(identity.id))
 		    { result = AsyncFailure(409, "The chat changed, so its current name was kept."); return; }
 		    if (!ChatRepository::PublishPreparedChatSave(update->save, true, current))

@@ -2,13 +2,13 @@ import { useEffect, useMemo, useState, type CSSProperties, type ReactNode } from
 import { useAppStore } from '../../store/useAppStore'
 import { ALL_MACHINES_HOST_ID, USAGE_PROVIDERS, formatUsageCount, type UsageProvider, type UsageProviderId, type UsageWindowDays } from '../../services/usageHistory'
 import type { AcpContextUsage, AcpRateLimits, AcpRateLimitWindow, AcpTokenUsage } from '../../store/cpp/types'
-import { CODEX_ENABLED } from '../../config/buildFeatures'
-import { ANTIGRAVITY_CLI_PROVIDER_ID, CODEX_CLI_PROVIDER_ID, GEMINI_CLI_PROVIDER_ID, OPENCODE_CLI_PROVIDER_ID, providerDisabledOn, providerShortName } from '../../utils/providerMetadata'
+import { ANTIGRAVITY_CLI_PROVIDER_ID, GEMINI_CLI_PROVIDER_ID, OPENCODE_CLI_PROVIDER_ID, providerDisabledOn, providerShortName } from '../../utils/providerMetadata'
 import { useProviderAllowances } from '../../hooks/useProviderAllowances'
 import { preloadProviderAllowances, type ProviderAllowance } from '../../services/providerAllowances'
 import { Check, CircleAlert, Equal, Gauge, RefreshCw, Timer, TrendingUp } from 'lucide-react'
 import { Button, Card, Disclosure, Notice, ProgressFill, StatusDot, Tooltip, cx, Reveal } from '../ui'
-import { allowancePace, type AllowancePace } from './allowancePace'
+import type { AllowancePace } from './allowancePace'
+import { CACHED_AFTER_MS, DAY, WEEK, inSpan, later, moment, reportedStop, snapshotStale, span, validUpdateTime, windowRows, type WindowRow } from './allowanceWindows'
 import { ProviderLogo } from '../shared/ProviderLogo'
 import { formatCreditBalance } from '../../utils/providerAllowanceFormatting'
 import './usage.css'
@@ -27,7 +27,7 @@ const VERDICT_ICON = { out: CircleAlert, ahead: TrendingUp, on: Equal, under: Ch
 
 const percentFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 })
 const formatPercent = (percent: number) => percentFormat.format(percent)
-const isValidPercent = (percent: number) => Number.isFinite(percent) && percent >= 0 && percent <= 100
+
 
 export const PERIOD_PHRASE: Record<UsageWindowDays, string> = { 1: 'in the past 24 hours', 7: 'in the past 7 days', 30: 'in the past 30 days', 90: 'in the past 90 days', 0: 'in all recorded history' }
 
@@ -110,39 +110,12 @@ function AllowanceRow({ row, now, awaitingUpdate = false, pending = false, off =
   </div>
 }
 
-type WindowRow = { id: string; label: string; meterLabel: string; window: AcpRateLimitWindow | null; pace?: AllowancePace; unknownReset?: boolean; missingLabel?: string; unlimited?: boolean; period?: boolean; bucket?: boolean }
-
-/** Provider windows in display order, each with its pace. Model allowances replace primary/secondary when the provider reports them. */
-function windowRows(provider: UsageProviderId, name: string, allowance: ProviderAllowance | undefined, now: number): WindowRow[] {
-  const limits = allowance?.limits ?? undefined
-  const modelWindows = allowance?.windows ?? []
-  const paced = (row: WindowRow): WindowRow => row.window && isValidPercent(row.window.usedPercent) ? { ...row, pace: allowancePace(row.window, now) } : row
-  if (modelWindows.length) return modelWindows.map(window => paced({ id: window.id, label: window.label, meterLabel: `${name} ${window.label} usage`, window, unknownReset: true, bucket: true }))
-  // ponytail: plan-name match is an inference; drop it once Codex reports a real secondary window for Pro.
-  const noFiveHourCap = CODEX_ENABLED && provider === CODEX_CLI_PROVIDER_ID && !limits?.secondary && /pro/i.test(limits?.planType ?? '')
-  const rows: WindowRow[] = (['primary', 'secondary'] as const).map(key => {
-    const window = limits?.[key] ?? null
-    if (noFiveHourCap && key === 'secondary') return { id: key, label: '5-hour', meterLabel: '', window: null, unlimited: true }
-    // A window the provider did not report has no period to name, so it is "Allowance" rather than an invented Primary/Secondary window.
-    const declared = key === 'primary' ? allowance?.primaryLabel : allowance?.secondaryLabel
-    return paced({ id: key, label: declared || (window ? windowLabel(window.windowDurationMinutes, key) : 'Allowance'), period: !declared && !!window, meterLabel: `${name} ${key} usage`, window, missingLabel: allowance?.status === 'ready' ? 'Not reported by provider' : undefined })
-  })
-  // With no window reported, one unknown allowance stands in for the pair rather than two identical rows.
-  return rows.every(row => !row.window && !row.unlimited && row.label === 'Allowance') ? rows.slice(0, 1) : rows
-}
-
 /** The share left to use per millisecond before the window resets. Only for a future reset. */
 const neededRate = (row: WindowRow, now: number) => (100 - row.window!.usedPercent) / (row.window!.resetsAt! * 1000 - now)
 /** Least share left, in percent, for a window to be worth using first; with less there is little to lose at its reset. */
 const MIN_LEFT_TO_USE_FIRST = 10
 /** A window whose provider reports its length. These nest: a 5-hour allowance is spent from the weekly one. Quotas with no length (model buckets, Copilot's chat and completions) stand alone. */
 const isTimeWindow = (row: WindowRow) => !!row.pace && !!row.window!.windowDurationMinutes
-/** The provider's own stop, which holds whatever its windows say. */
-const reportedStop = (limits: AcpRateLimits | null | undefined) => limits?.spendControlReached ? 'spend limit' : limits?.rateLimitReachedType ? 'usage limit' : null
-const validUpdateTime = (limits: AcpRateLimits | null | undefined, now: number) => Boolean(limits && limits.updatedAt > 0 && limits.updatedAt <= now && Number.isFinite(new Date(limits.updatedAt).getTime()))
-const CACHED_AFTER_MS = 300000
-/** A cached rather than current snapshot: a failed refresh, a read not settled as ready, no valid time, or 5 minutes old. */
-const snapshotStale = (allowance: ProviderAllowance | undefined, refreshFailed: boolean, now: number) => refreshFailed || allowance?.status !== 'ready' || !validUpdateTime(allowance?.limits, now) || now - allowance!.limits!.updatedAt >= CACHED_AFTER_MS
 /** How long past the cached age a recommendation holds, to cover the 30-second poll and the read it starts. */
 const RE_READ_GRACE_MS = 60000
 /** Current enough to recommend from: read successfully, even if being read again, and within the grace period. A failed read stays out until one succeeds. */
@@ -428,34 +401,9 @@ function ProviderLimitCard({ provider, name, allowance, rows, off, useFirstRow, 
   </Card>
 }
 
-function windowLabel(minutes: number | null | undefined, key: 'primary' | 'secondary') {
-  if (!minutes) return key === 'primary' ? 'Primary' : 'Secondary'
-  if (minutes === 10080) return 'Weekly'
-  if (minutes === 1440) return 'Daily'
-  if (minutes % 1440 === 0) return `${minutes / 1440}-day`
-  return `${+(minutes / 60).toFixed(1)}-hour`
-}
-
-function span(ms: number) {
-  const minutes = Math.max(1, Math.round(ms / 60000))
-  if (minutes < 60) return `${minutes}m`
-  const hours = Math.floor(minutes / 60)
-  if (hours < 48) return minutes % 60 ? `${hours}h ${minutes % 60}m` : `${hours}h`
-  return `${Math.round(hours / 24)}d`
-}
-/** How far off an exact moment is, without rounding the last seconds up to a minute. */
-const inSpan = (ms: number) => ms < 60000 ? 'in under 1m' : `in ${span(ms)}`
-const DAY = 86400000
-const WEEK = 7 * DAY
-const dayTime = new Intl.DateTimeFormat(undefined, { weekday: 'short', hour: 'numeric', minute: '2-digit' })
 const weekday = new Intl.DateTimeFormat(undefined, { weekday: 'short' })
 const clock = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' })
 const date = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short' })
-const dateTime = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' })
-/** A weekday can only mean the next one within a week; past that, a 30-day reset needs its date. */
-const later = (at: number, now: number) => (at - now < WEEK ? dayTime : dateTime).format(at)
-/** A future moment in words: relative within a day, otherwise its weekday or date and time. */
-const moment = (at: number, now: number) => at - now < DAY ? inSpan(at - now) : later(at, now)
 /** How far off a projected moment is: minutes only under 3 hours, and days rounded down so 60h beside a weekday reads ~2d. */
 function roughSpan(ms: number) {
   const hours = Math.floor(ms / 3600000)

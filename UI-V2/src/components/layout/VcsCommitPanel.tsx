@@ -1,3 +1,4 @@
+import { sessionById } from '../../utils/sessionIndex'
 import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
 import { ArrowDownToLine, ArrowUpFromLine, CheckCircle2, Info, ChevronRight, Circle, ExternalLink, FileCheck2, FolderGit2, FolderOpen, GitBranch, GitCommitHorizontal, GitMerge, Globe, History, LoaderCircle, MessageSquareDiff, PanelRightClose, RotateCw, Sparkles, TriangleAlert, Undo2, Download } from 'lucide-react'
 import { useAppStore, type VcsChangedFile, type VcsCommitStatus, type VcsType } from '../../store/useAppStore'
@@ -348,7 +349,7 @@ export function VcsCommitPanel() {
   const gitEnabled = useAppStore((s) => s.gitEnabled)
   const svnEnabled = useAppStore((s) => s.svnEnabled)
   const activeSessionId = useAppStore((s) => s.activeSessionId)
-  const session = useAppStore((s) => s.sessions.find((candidate) => candidate.id === s.activeSessionId) ?? null)
+  const session = useAppStore((s) => sessionById(s.sessions, s.activeSessionId) ?? null)
   const getVcsCommitStatus = useAppStore((s) => s.getVcsCommitStatus)
   const commitVcsChanges = useAppStore((s) => s.commitVcsChanges)
   const generateVcsCommitMessage = useAppStore((s) => s.generateVcsCommitMessage)
@@ -777,6 +778,7 @@ export function VcsCommitPanel() {
       : target.mode === 'commit' ? `Merge committed to SVN${result.revision ? ` as r${result.revision}` : ''}.${known?.reintegrate ? ` ${known.source} can now be deleted, or kept for reference; UAM does not delete it.` : ''}`
       : skipped.length > 0 ? `This merge is not complete. SVN left out ${skipped.length} incoming path${skipped.length === 1 ? '' : 's'}, because something it does not track is already there. Abort the merge, move what is in the way, then merge again.`
       : result.conflicts ? `Merging ${target.branch} stopped with conflicts. Resolve them and commit, or abort the merge.`
+      : result.upToDate ? `${into} is already up to date with ${target.branch}. Nothing was merged.`
       : svn ? `Merged ${target.branch} into ${into}. Commit the merge to record it in SVN; nothing has reached the server yet.`
       : `Merged ${target.branch} into ${into}. Nothing was pushed.`)
     setNoticeLines(skipped.length > 0 ? skipped : result.conflicts ? result.conflictedFiles : remaining)

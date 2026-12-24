@@ -90,6 +90,12 @@ UAM_TEST(GitMergeFastForwardAndNoFf)
 	UAM_ASSERT_EQ(GitOutput(fixture.repo, "symbolic-ref --short HEAD"), std::string("main"));
 	UAM_ASSERT_EQ(FileText(fixture.repo / "shared.txt"), std::string("feature\n"));
 
+	// A branch with nothing left to merge changes nothing and says so.
+	const std::string merged_head = GitOutput(fixture.repo, "rev-parse HEAD");
+	const uam::VcsMergeResult again = uam::VcsCommitService().Merge(fixture.app, fixture.chat, uam::VcsType::Git, "feature");
+	UAM_ASSERT(again.ok && again.up_to_date && !merged.up_to_date);
+	UAM_ASSERT_EQ(GitOutput(fixture.repo, "rev-parse HEAD"), merged_head);
+
 	// Merging the current branch, an unknown branch or an option-like name is refused before git merge runs.
 	UAM_ASSERT(!uam::VcsCommitService().Merge(fixture.app, fixture.chat, uam::VcsType::Git, "main").ok);
 	UAM_ASSERT(!uam::VcsCommitService().Merge(fixture.app, fixture.chat, uam::VcsType::Git, "missing").ok);
