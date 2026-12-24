@@ -37,6 +37,7 @@ enum TranscriptSegments
                 if !id.isEmpty, seenTools.insert(id).inserted { append(.tools, toolID: id) }
             case "context_compaction", "context_compaction_interrupted":
                 append(.compaction, text: block.text("type") == "context_compaction_interrupted" ? "Context compaction interrupted" : "Context compacted")
+            case "session_replaced": append(.compaction, text: block.text("text"))
             case "plan": append(.plan, text: message.raw.text("planSummary"))
             // The phone does not render agent HTML; it names the view and points to the desktop.
             case "html_view": append(.htmlView, text: block.text("title").isEmpty ? "HTML view" : block.text("title"))

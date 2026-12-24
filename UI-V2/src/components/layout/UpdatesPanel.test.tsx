@@ -96,6 +96,91 @@ describe('UpdatesPanel', () => {
       copy.mockRestore()
     }
   })
+  describe('a CLI that npm does not list', () => {
+    const state = { providerId: 'codex-cli', installedVersion: '0.124.0', selectedVersion: '', availableVersions: [], preferredVersion: 'latest', status: 'verified' as const, message: '', running: false, blockingChatIds: [] as string[], installMethod: 'unknown' as const, ownUpdateCommand: 'codex update', lastCommand: '', lastOutput: '' }
+    const dialogButton = (text: string) => [...document.querySelectorAll<HTMLButtonElement>('[role="alertdialog"] button, [role="dialog"] button')].find((button) => button.textContent === text)
+    async function show(overrides: Partial<UpdateMonitor>, run: (host: HTMLElement, current: UpdateMonitor) => Promise<void>) {
+      const host = document.body.appendChild(document.createElement('div'))
+      const root = createRoot(host)
+      const current = monitor({ providerStates: [state], ...overrides })
+      try {
+        await act(async () => root.render(<UpdatesPanel monitor={current} onClose={vi.fn()} />))
+        await run(host, current)
+      } finally {
+        act(() => root.unmount())
+        host.remove()
+      }
+    }
+    const update = (host: HTMLElement) => act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Update Codex CLI to 0.130.0"]')!.click())
+
+    it('asks about its own installer and runs nothing when it is left alone', () => show({}, async (host, current) => {
+      await update(host)
+      const dialog = document.querySelector('[role="alertdialog"]')!
+      expect(dialog.textContent).toContain('Did you use Codex CLI’s own installer?')
+      expect(dialog.textContent).toContain('UAM found Codex CLI 0.124.0, and it did not come from npm.')
+      expect(dialog.textContent).toContain('codex update')
+      await act(async () => dialogButton('Leave it alone')!.click())
+      expect(current.requestCliProviderUpdate).not.toHaveBeenCalled()
+    }))
+
+    it('runs its own update command once confirmed', () => show({}, async (host, current) => {
+      await update(host)
+      await act(async () => dialogButton('Yes, update it')!.click())
+      expect(current.requestCliProviderUpdate).toHaveBeenCalledExactlyOnceWith('codex-cli', '0.130.0', undefined, true)
+    }))
+
+    it('keeps the confirmation when running sessions must stop first', () => show({ providerStates: [{ ...state, blockingChatIds: ['chat'] }] }, async (host, current) => {
+      await update(host)
+      await act(async () => dialogButton('Yes, update it')!.click())
+      expect(current.requestCliProviderUpdate).not.toHaveBeenCalled()
+      await act(async () => dialogButton('Stop session and install update')!.click())
+      expect(current.stopSessionsAndUpdate).toHaveBeenCalledExactlyOnceWith('codex-cli', '0.130.0', undefined, true)
+    }))
+
+    it('only explains when the CLI has no update command or is on another computer', async () => {
+      await show({ providerStates: [{ ...state, ownUpdateCommand: undefined }] }, async (host, current) => {
+        await update(host)
+        const dialog = document.querySelector('[role="dialog"]')!
+        expect(dialog.querySelector('h2')!.textContent).toBe('Codex CLI did not come from npm')
+        expect(dialog.textContent).toContain('Update it the way you installed it.')
+        expect([...dialog.querySelectorAll('button')].map((button) => button.textContent)).toEqual(['Close'])
+        await act(async () => dialogButton('Close')!.click())
+        expect(current.requestCliProviderUpdate).not.toHaveBeenCalled()
+      })
+      await show({
+        updates: [{ ...monitor().updates[0], shortName: 'Codex CLI', name: 'Codex CLI · Lab', executionHostId: 'lab' }],
+        providerStates: [{ ...state, executionHostId: 'lab', executionHostName: 'Lab' }],
+      }, async (host) => {
+        await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Update Codex CLI · Lab to 0.130.0"]')!.click())
+        const dialog = document.querySelector('[role="dialog"]')!
+        expect(dialog.querySelector('h2')!.textContent).toBe('Codex CLI did not come from npm')
+        expect(dialog.textContent).toContain('run codex update on Lab')
+        expect([...dialog.querySelectorAll('button')].map((button) => button.textContent)).toEqual(['Close'])
+      })
+    })
+
+    it('is left out of Update everything and asked about afterwards', () => show({
+      updates: [...monitor().updates, { ...monitor().updates[0], id: 'gemini-cli', providerId: 'gemini-cli', name: 'Gemini CLI' }],
+      providerStates: [state, { ...state, providerId: 'gemini-cli', installMethod: 'npm' }],
+    }, async (host, current) => {
+      await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Update everything"]')!.click())
+      expect(current.installProviderUpdates).toHaveBeenCalledExactlyOnceWith([expect.objectContaining({ providerId: 'gemini-cli' })])
+      expect(document.querySelector('[role="alertdialog"]')!.textContent).toContain('Did you use Codex CLI’s own installer?')
+    }))
+
+    it('puts focus back on the safe answer for each question', () => show({
+      updates: [...monitor().updates, { ...monitor().updates[0], id: 'claude-cli', providerId: 'claude-cli', name: 'Claude Code' }],
+      providerStates: [state, { ...state, providerId: 'claude-cli', ownUpdateCommand: 'claude update' }],
+    }, async (host) => {
+      await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Update everything"]')!.click())
+      const confirm = [...document.querySelectorAll('button')].find((button) => button.textContent === 'Yes, update it')!
+      confirm.focus()
+      await act(async () => confirm.click())
+      await vi.waitFor(() => expect(document.activeElement?.textContent).toBe('Leave it alone'))
+      expect(document.activeElement!.closest('[role="alertdialog"]')!.textContent).toContain('Did you use Claude Code’s own installer?')
+    }))
+  })
+
   it('renders version-matched UAM, npm and Homebrew excerpts from the update projection', async () => {
     const host = document.createElement('div')
     const root = createRoot(host)
@@ -385,6 +470,98 @@ describe('UpdatesPanel', () => {
     } finally {
       act(() => root.unmount())
     }
+  })
+
+  it('marks the row again when a retry fails the same way, but not for a version check', async () => {
+    vi.useFakeTimers()
+    const host = document.createElement('div')
+    const root = createRoot(host)
+    const failed = (attempt: number, message = 'npm exited with 1') => monitor({ providerUpdateResults: [{ providerId: 'codex-cli', name: 'Codex CLI', shortName: 'Codex', status: 'failed', message, output: 'log', installedVersion: '0.124.0', attempt }] })
+    const show = (state: UpdateMonitor) => act(async () => root.render(<UpdatesPanel monitor={state} onClose={vi.fn()} />))
+    const row = () => host.querySelector('.uam-update-row--error')
+    try {
+      await show(monitor())
+      await show(failed(1))
+      expect(row()?.textContent).toContain('Codex CLI update failed')
+      await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Retry Codex CLI update to 0.130.0"]')!.click())
+      expect(row()).toBeNull()
+      await show(failed(2))
+      expect(row()?.textContent).toContain('Codex CLI update failed')
+      await act(async () => { await vi.advanceTimersByTimeAsync(16_000) })
+      expect(row()).toBeNull()
+      await show(failed(2, 'Checking installed Codex CLI version...'))
+      expect(row()).toBeNull()
+      // The update monitor owns these alerts, so they do not depend on this panel being open.
+      expect(appFailures).toEqual([])
+    } finally {
+      act(() => root.unmount())
+      vi.useRealTimers()
+    }
+  })
+
+  it('does not take a version check after an earlier update as that update finishing again', async () => {
+    vi.useFakeTimers()
+    const host = document.createElement('div')
+    const root = createRoot(host)
+    const succeeded = [{ providerId: 'codex-cli', name: 'Codex CLI', shortName: 'Codex', status: 'succeeded' as const, message: 'Installed 0.124.0.', output: '', installedVersion: '0.124.0', attempt: 1 }]
+    const show = (state: UpdateMonitor) => act(async () => root.render(<UpdatesPanel monitor={state} onClose={vi.fn()} />))
+    try {
+      await show(monitor({ updates: [], providerUpdateResults: succeeded }))
+      // The result is held back while the version is checked, then returns next to a newer offer.
+      await show(monitor({ updates: [], providerUpdateResults: [] }))
+      await show(monitor({ providerUpdateResults: succeeded }))
+      await act(async () => { await vi.advanceTimersByTimeAsync(3_000) })
+      expect(host.querySelector('button[aria-label="Update Codex CLI to 0.130.0"]')).not.toBeNull()
+    } finally {
+      act(() => root.unmount())
+      vi.useRealTimers()
+    }
+  })
+
+  it('offers a newer update after an earlier one finished in the same panel', async () => {
+    vi.useFakeTimers()
+    const host = document.createElement('div')
+    const root = createRoot(host)
+    const succeeded = [{ providerId: 'codex-cli', name: 'Codex CLI', shortName: 'Codex', status: 'succeeded' as const, message: 'Updated', output: '', installedVersion: '0.130.0', attempt: 1 }]
+    const offer = (currentVersion: string, latestVersion: string) => [{ ...monitor().updates[0], currentVersion, latestVersion }]
+    try {
+      await act(async () => root.render(<UpdatesPanel monitor={monitor()} onClose={vi.fn()} />))
+      await act(async () => root.render(<UpdatesPanel monitor={monitor({ providerUpdateResults: succeeded })} onClose={vi.fn()} />))
+      await act(async () => { await vi.advanceTimersByTimeAsync(3_000) })
+      expect(host.querySelector('.uam-update-row')).toBeNull()
+      await act(async () => root.render(<UpdatesPanel monitor={monitor({ providerUpdateResults: succeeded, updates: offer('0.130.0', '0.131.0') })} onClose={vi.fn()} />))
+      expect(host.querySelector('button[aria-label="Update Codex CLI to 0.131.0"]')).not.toBeNull()
+      // An install that only reaches an intermediate version leaves the rest of the update on offer.
+      await act(async () => root.render(<UpdatesPanel monitor={monitor({ providerUpdateResults: [{ ...succeeded[0], attempt: 2 }], updates: offer('0.130.5', '0.131.0') })} onClose={vi.fn()} />))
+      await act(async () => { await vi.advanceTimersByTimeAsync(3_000) })
+      expect(host.querySelector('button[aria-label="Update Codex CLI to 0.131.0"]')).not.toBeNull()
+    } finally {
+      act(() => root.unmount())
+      vi.useRealTimers()
+    }
+  })
+
+  it.each([
+    ['fails', { ok: false, error: 'Host unreachable.' }, 'Host unreachable.'],
+    ['is held back by host work', { ok: false, code: 423, error: 'Work is running on lab.' }, 'Work is running on lab.'],
+  ])('alerts when an SSH helper %s after Update everything outlives the panel', async (_name, reply, detail) => {
+    const host = document.createElement('div')
+    const root = createRoot(host)
+    let finish!: (result: { ok: boolean; error?: string }) => void
+    const state = monitor({
+      updates: [...monitor().updates, { id: 'remote-helper-lab', remoteHostId: 'lab', name: 'Homelab SSH helper', currentVersion: '5.2.2', latestVersion: '5.2.3', url: '', installable: true }],
+      applyRemoteHelperUpdate: vi.fn(() => new Promise<{ ok: boolean; error?: string }>((resolve) => { finish = resolve })),
+      installProviderUpdates: vi.fn(async () => ({ ok: false, error: 'Another update is running.' })),
+    })
+    await act(async () => root.render(<UpdatesPanel monitor={state} onClose={vi.fn()} />))
+    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Update everything"]')!.click())
+    act(() => root.unmount())
+    expect(appFailures).toEqual([])
+    await act(async () => finish(reply))
+    expect(reportedText()).toContain('Homelab SSH helper update failed')
+    expect(reportedText()).toContain(detail)
+    expect(reportedText()).toContain('Codex CLI update failed Another update is running.')
+    expect(appFailures).toHaveLength(2)
   })
 
   it('updates every installable item from one button', async () => {

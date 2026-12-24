@@ -1,7 +1,9 @@
-import { useEffect, useState } from 'react'
+import { sessionById } from '../../utils/sessionIndex'
+import { useEffect, useId, useState } from 'react'
 import { sendToCEF } from '../../ipc/cefBridge'
 import { useAppStore, type AcpBinding } from '../../store/useAppStore'
 import { reportAppFailure } from '../../utils/appFailure'
+import { CUSTOM_ACP_PROVIDER_ID } from '../../utils/providerMetadata'
 import { MenuSelect, type MenuSelectOption } from '../ui'
 import { CustomAcpIcon } from '../settings/customAcpIcons'
 import { CUSTOM_ACP_AGENTS_CHANGED_EVENT, isCustomAcpAgentsView, type CustomAcpAgentView, type CustomAcpAgentsView } from '../settings/CustomAcpAgentSettings'
@@ -25,9 +27,11 @@ export const CustomAcpAgentPicker = /* @__PURE__ */ function CustomAcpAgentPicke
   executionHostId: string
   disabled?: boolean
 }) {
-  const session = useAppStore((state) => state.sessions.find((item) => item.id === state.activeSessionId))
+  const session = useAppStore((state) => sessionById(state.sessions, state.activeSessionId))
+  const messages = useAppStore((state) => state.messages[state.activeSessionId ?? ''])
   const [agents, setAgents] = useState<CustomAcpAgentView[] | null>(null)
   const [sending, setSending] = useState(false)
+  const reasonId = useId()
 
   useEffect(() => {
     let active = true
@@ -41,9 +45,13 @@ export const CustomAcpAgentPicker = /* @__PURE__ */ function CustomAcpAgentPicke
 
   if (!session || !agents) return null
   const started = (session.messageCount ?? 0) > 0 || Boolean(acp?.running)
-  // A new chat takes the first agent and records it at launch; a started chat that recorded none is an earlier
-  // build's chat and continues only with the migrated agent, matching the desktop app.
-  const chosen = session.customAcpAgentId || (started ? MIGRATED_CUSTOM_ACP_AGENT_ID : agents[0]?.id) || ''
+  // A chat without a recorded agent takes the first one at launch, unless a Custom ACP agent already answered in it:
+  // that is an earlier build's chat and continues only with the migrated agent, matching the desktop app. Replies
+  // from a provider the chat used before are not such answers.
+  const ranBefore = messages?.length
+    ? messages.some((message) => message.role === 'assistant' && (!message.providerId || message.providerId === CUSTOM_ACP_PROVIDER_ID))
+    : started
+  const chosen = session.customAcpAgentId || (ranBefore ? MIGRATED_CUSTOM_ACP_AGENT_ID : agents[0]?.id) || ''
   const chosenAgent = agents.find((agent) => agent.id === chosen)
   const choose = async (agentId: string) => {
     if (agentId === chosen || sending) return
@@ -59,17 +67,20 @@ export const CustomAcpAgentPicker = /* @__PURE__ */ function CustomAcpAgentPicke
   })
   if (chosen && !chosenAgent) options.push({ value: chosen, label: 'Removed agent', description: 'Start a new chat with another agent.', disabled: true })
   if (options.length === 0) return null
+  const lockedReason = !started ? '' : chosen && !chosenAgent ? 'This agent was removed. Start a new chat.' : 'Can’t change once the chat has started.'
 
-  return (
+  return <>
     <div className="uam-cmenu__setting">
       <span className="flex items-center gap-1"><CustomAcpIcon id={chosenAgent?.icon ?? 'bot'} />ACP agent</span>
       <MenuSelect
         label="Custom ACP agent"
+        describedBy={lockedReason ? reasonId : undefined}
         value={chosen}
         options={options}
         onChange={(value) => void choose(value)}
         disabled={disabled || started || sending}
       />
     </div>
-  )
+    {lockedReason && <p id={reasonId} className="px-2 pb-1 text-[11px]" style={{ color: 'var(--text-3)' }}>{lockedReason}</p>}
+  </>
 }

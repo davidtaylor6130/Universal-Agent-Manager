@@ -821,6 +821,12 @@ namespace
 		Require(answers("uam-control:cap:req", {{"userQuestion", "yes"}, {"computerUse", "Allow"}}), "Mixing it with another answer is refused too");
 		Require(!answers("uam-control:cap:req", {{"goalCreate", "Allow"}}) && !answers("uam-control:cap:req", {{"userQuestion", "computerUse"}}), "Other UAM cards stay answerable");
 		Require(!answers("acp-request-7", {{"computerUse", "Allow"}}) && !AnswersComputerUse("sendAcpPrompt", {{"requestId", "uam-control:app-access:17"}}), "Provider questions and other actions are untouched");
+		for (const char* action : {"resolveAcpPermission", "resolveAcpUserInput"})
+		{
+			Require(!AnswersDesktopOnlyRequest(action, {{"requestId", "7"}}, "", "") && !AnswersDesktopOnlyRequest(action, {{"requestId", ""}}, "", ""), "The phone answers ordinary provider requests");
+			Require(AnswersDesktopOnlyRequest(action, {{"requestId", "7"}}, "7", "") && AnswersDesktopOnlyRequest(action, {{"requestId", "7"}}, "", "7"), "A provider's own Computer Use request is answered on the desktop");
+		}
+		Require(!AnswersDesktopOnlyRequest("cancelAcpTurn", {{"requestId", "7"}}, "7", ""), "The phone can still stop the turn");
 		Require(!AnswersComputerUse("resolveAcpUserInput", Json::array()) && !AnswersComputerUse("resolveAcpUserInput", {{"requestId", 7}}), "Malformed requests fail in the handler instead");
 	}
 

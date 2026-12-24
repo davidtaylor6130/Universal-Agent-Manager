@@ -45,6 +45,7 @@ UAM_TEST(DeletionOwnershipCacheKeepsHostBoundariesAndRefreshesEachPreparation)
 		}
 		uam::WorkspaceDeletionTask task;
 		UAM_ASSERT(uam::PrepareChatDeletion(app, {"victim"}, task));
+		uam::ResolveDeletionOwnership(task);
 		const std::unordered_set<std::string> expected = {
 			uam::paths::WorkspaceOwnershipKey(app, "local", workspace.string()),
 			uam::paths::WorkspaceOwnershipKey(app, "linux-owner", "/Team/Shared"),

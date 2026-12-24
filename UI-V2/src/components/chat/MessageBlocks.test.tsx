@@ -1124,6 +1124,23 @@ describe('persisted context compaction', () => {
     }
   })
 
+  it('says that a reply began in a new provider session, both live and saved', async () => {
+    const notice = 'Claude Code no longer has this conversation. Continuing in a new session from UAM\'s saved copy.'
+    const saved = buildMessageFromCpp('chat', { role: 'assistant', content: 'The blue door.', blocks: [
+      { type: 'session_replaced', text: notice }, { type: 'assistant_text', text: 'The blue door.' }] } as CppMessage, 0)
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    const text = () => host.querySelector('.conversation-events')?.textContent ?? ''
+    await act(async () => root.render(<PersistedMessageContent message={saved} workingMode="compact" onSelectTool={vi.fn()} />))
+    expect(host.querySelector('.conversation-interrupted')?.textContent).toBe(notice)
+    expect(text().match(/The blue door\./g)).toHaveLength(1)
+    await act(async () => root.render(<TurnTimelineContent events={saved.blocks as never} tools={[]} active onSelectTool={vi.fn()} pendingPermission={null} pendingUserInput={null} />))
+    expect(host.querySelector('.conversation-interrupted')?.textContent).toBe(notice)
+    await act(async () => root.unmount())
+    host.remove()
+  })
+
   it('renders a collapsed clickable separator with the provider summary', async () => {
     const host = document.createElement('div')
     document.body.appendChild(host)

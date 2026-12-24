@@ -1,26 +1,31 @@
 import { useEffect, useState } from 'react'
 import { Check } from 'lucide-react'
 import { sendToCEF } from '../../ipc/cefBridge'
+import { useShallow } from 'zustand/react/shallow'
 import { useAppStore } from '../../store/useAppStore'
+import { listedSessions } from '../../utils/listedSessions'
+import { sessionById } from '../../utils/sessionIndex'
 import { Button, Notice } from '../ui'
 import '../settings/provider-settings.css'
 
-type Connection = { providerId: string; status: string; detail: string }
+type Connection = { providerId: string; status: string; detail: string; toolsPaused?: boolean }
 
 /** A missing UAM connection is actionable without interrupting the provider's work. */
 export function ProviderMcpWarning() {
-  const session = useAppStore(state => state.sessions.find(item => item.id === state.activeSessionId))
+  const session = useAppStore(state => sessionById(listedSessions(state.sessions), state.activeSessionId))
   const centralConfiguration = useAppStore(state => state.centralProviderConfiguration)
   const servers = useAppStore(state => state.mcpServers)
-  const runtimes = useAppStore(state => state.acpBindingBySessionId)
-  const runtime = session ? runtimes[session.id] : undefined
+  const runtime = useAppStore(useShallow(state => {
+    const binding = session ? state.acpBindingBySessionId[session.id] : undefined
+    return { running: binding?.running, sessionId: binding?.sessionId, lifecycleState: binding?.lifecycleState }
+  }))
   const [notice, setNotice] = useState<{ key: string; connection: Connection } | null>(null)
   const [dismissed, setDismissed] = useState<Map<string, { chatId: string; runtimeId: string }>>(() => new Map())
   const [busy, setBusy] = useState(false)
   const [result, setResult] = useState<{ key: string; text: string; success?: boolean } | null>(null)
   const [refresh, setRefresh] = useState(0)
   const scopeKey = session ? JSON.stringify([session.id, session.providerId, session.executionHostId ?? 'local', session.workspaceDirectory ?? '']) : ''
-  const runtimeId = runtime?.sessionId ?? ''
+  const runtimeId = runtime.sessionId ?? ''
   const key = JSON.stringify([scopeKey, runtimeId])
   const isDismissed = dismissed.get(scopeKey)?.runtimeId === runtimeId
   const configurationSignature = JSON.stringify([
@@ -30,12 +35,12 @@ export function ProviderMcpWarning() {
     servers.map(server => [server.id, server.enabled, server.executionHostId, server.workspaceDirectory]),
   ])
 
-  useEffect(() => {
-    setDismissed(previous => {
-      if ([...previous.values()].every(item => runtimes[item.chatId]?.running)) return previous
-      return new Map([...previous].filter(([, item]) => runtimes[item.chatId]?.running))
-    })
-  }, [runtimes])
+  useEffect(() => dismissed.size === 0 ? undefined : useAppStore.subscribe((state, previousState) => {
+    const runtimes = state.acpBindingBySessionId
+    if (runtimes === previousState.acpBindingBySessionId) return
+    setDismissed(previous => [...previous.values()].every(item => runtimes[item.chatId]?.running) ? previous
+      : new Map([...previous].filter(([, item]) => runtimes[item.chatId]?.running)))
+  }), [dismissed])
 
   useEffect(() => {
     let canceled = false
@@ -55,20 +60,22 @@ export function ProviderMcpWarning() {
         setNotice(connection && ['missing', 'failed'].includes(connection.status) ? { key, connection } : null)
       }).catch(() => { if (!canceled) setNotice(null) })
     return () => { canceled = true }
-  }, [key, session?.viewMode, session?.uamControlEnabled, session?.workspaceDirectory, configurationSignature, runtime?.running, runtime?.sessionId, runtime?.lifecycleState, isDismissed, refresh])
+  }, [key, session?.viewMode, session?.uamControlEnabled, session?.workspaceDirectory, configurationSignature, runtime.running, runtime.sessionId, runtime.lifecycleState, isDismissed, refresh])
   useEffect(() => {
-    if (!session?.providerId || session.viewMode === 'cli' || isDismissed || (!notice && !runtime?.running)) return
+    if (!session?.providerId || session.viewMode === 'cli' || isDismissed || (!notice && !runtime.running)) return
     const timer = window.setInterval(() => setRefresh(value => value + 1), notice?.key === key ? 5000 : 30000)
     return () => window.clearInterval(timer)
-  }, [notice, key, session?.viewMode, runtime?.running, isDismissed])
+  }, [notice, key, session?.viewMode, runtime.running, isDismissed])
 
   if (session?.viewMode === 'cli' || !notice || notice.key !== key || isDismissed) return null
   const showResult = result?.key === key && !(result.success && notice.connection.status === 'failed')
+  const paused = notice.connection.toolsPaused === true
   return <div role="alert" className="uam-prov-warning shrink-0 px-4 py-3 text-sm">
-    <Notice tone="warning" title="UAM tools are unavailable in this chat" dismissLabel="Dismiss" dismissible={false}>
+    <Notice tone="warning" title={paused ? 'UAM tools are paused in this chat' : 'UAM tools are unavailable in this chat'} dismissLabel="Dismiss" dismissible={false}>
     <p className="uam-prov-sub flex items-center gap-1.5">{showResult && result?.success && <Check size={14} aria-hidden style={{ color: 'var(--success)' }} />}{showResult ? result?.text : notice.connection.detail}</p>
     <div className="mt-2 flex flex-wrap gap-2">
-      <Button size="sm" variant="primary" loading={busy} onClick={() => {
+      {/* A paused connection resumes with the next message; there is nothing to enable or to continue without. */}
+      {!paused && <Button size="sm" variant="primary" loading={busy} onClick={() => {
         if (!session) return
         const selected = session; const submittedKey = key
         setBusy(true)
@@ -84,9 +91,9 @@ export function ProviderMcpWarning() {
           } catch (error) { setResult({ key: submittedKey, text: error instanceof Error ? error.message : 'Could not enable UAM MCP setup.' }) }
           finally { setBusy(false) }
         })()
-      }}>{busy ? 'Enabling…' : 'Enable UAM connection'}</Button>
+      }}>{busy ? 'Enabling…' : 'Enable UAM connection'}</Button>}
       <Button size="sm" onClick={() => useAppStore.getState().setSettingsOpen(true)}>View settings</Button>
-      <Button size="sm" variant="ghost" disabled={busy} onClick={() => { if (session) setDismissed(previous => new Map(previous).set(scopeKey, { chatId: session.id, runtimeId })) }}>Continue without it</Button>
+      {!paused && <Button size="sm" variant="ghost" disabled={busy} onClick={() => { if (session) setDismissed(previous => new Map(previous).set(scopeKey, { chatId: session.id, runtimeId })) }}>Continue without it</Button>}
     </div>
     </Notice>
   </div>

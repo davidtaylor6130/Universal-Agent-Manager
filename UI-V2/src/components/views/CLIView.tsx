@@ -16,6 +16,7 @@ import { COPILOT_ENABLED } from '../../config/buildFeatures'
 import { COPILOT_CLI_PROVIDER_ID, DEFAULT_PROVIDER_ID, providerMetadataForId } from '../../utils/providerMetadata'
 import { resolveDocumentTheme } from '../../utils/themeStorage'
 import { UserInputInlineCard } from '../chat/QuestionInput'
+import { useQuestionMemory } from '../chat/questionMemoryStore'
 import { useResolvedTheme } from '../../hooks/useTheme'
 
 interface CLIViewProps {
@@ -32,6 +33,7 @@ interface StartCliTerminalResponse {
   turnState?: 'idle' | 'busy' | string
   lastError?: string
   pendingSteer?: boolean
+  hostAdmissionWait?: { message: string; runAnyway: boolean }
   replayData?: string
 }
 
@@ -92,6 +94,7 @@ export function CLIView({ session }: CLIViewProps) {
   }))
   const runHeldWorkAnyway = useAppStore((s) => s.runHeldWorkAnyway)
   const pendingUserInput = useAppStore(s => s.acpBindingBySessionId[session.id]?.pendingUserInput)
+  const questionMemory = useQuestionMemory(session, pendingUserInput)
   const resolveAcpUserInput = useAppStore(s => s.resolveAcpUserInput)
   const setCliBinding = useAppStore((s) => s.setCliBinding)
   const refreshCliProviderVersion = useAppStore((s) => s.refreshCliProviderVersion)
@@ -288,6 +291,7 @@ export function CLIView({ session }: CLIViewProps) {
             pendingSteer: Boolean(data.pendingSteer),
             turnState: lifecycleState === 'unknown' ? 'unknown' : processing ? 'busy' : 'idle',
             lastError: data.lastError ?? '',
+            hostAdmissionWait: data.hostAdmissionWait,
           })
 
           if (!cliTranscript?.content && data.replayData) {
@@ -455,6 +459,7 @@ export function CLIView({ session }: CLIViewProps) {
       )}
 
       {pendingUserInput?.requestId.startsWith('uam-control:') && <UserInputInlineCard
+        memory={questionMemory}
         input={pendingUserInput}
         sessionId={session.id}
         autoOpen={false}

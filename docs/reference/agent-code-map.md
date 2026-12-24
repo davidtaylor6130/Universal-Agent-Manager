@@ -133,6 +133,8 @@ Current bridge actions, grouped by domain (the live dispatch table is `UamQueryH
 | `createChatWorktree` | Create a per-chat git worktree |
 | `discardChatWorktreeChanges` | Discard changes in a chat worktree |
 | `portChatWorktreeChanges` | Port worktree changes back to the base branch |
+| `answerWorktreeCleanup` | Answer about an unused worktree that holds work: `{id, state, answer}` with `told`, `keep`, `remove` or `saveChanges`; refused when `state` no longer matches |
+| `restoreChatWorktree` | Put back a chat's worktree that was reduced to its changed files |
 | `getVcsCommitStatus` | Return VCS status for the commit panel |
 | `getVcsFileDiff` | Return a file diff for the commit panel |
 | `commitVcsChanges` | Commit staged changes |
