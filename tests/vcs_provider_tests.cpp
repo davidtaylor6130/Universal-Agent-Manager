@@ -1044,7 +1044,7 @@ UAM_TEST(RemoteGitCommitWhoseAnswerIsLostKeepsTheNewStagingArea)
 	UAM_ASSERT(RunGitForTest(repository, "diff --cached --quiet"));
 	UAM_ASSERT_EQ(ReadFile(repository / "tracked.txt"), std::string("v3\n"));
 	for (const fs::directory_entry& entry : fs::directory_iterator(repository / ".git"))
-		UAM_ASSERT(entry.path().filename().string().find("uam-backup") == std::string::npos);
+		UAM_ASSERT(entry.path().filename().string().find("uam-") == std::string::npos);
 
 	// Someone else's commit during the drop is not taken for this one, which then goes on top of it.
 	const std::string once = ShellQuoteForTest((host.temp.root / "once").string());
@@ -1565,6 +1565,45 @@ UAM_TEST(GitCommitIsSignedAndKeepsACommitMadeWhileItWaitsForTheSignature)
 		UAM_ASSERT((LastCommitChanges(repository) == std::set<std::string>{"M ours.txt"}));
 		UAM_ASSERT(GitText(repository, {"cat-file", "commit", "HEAD"}).find("\ngpgsig -----BEGIN PGP SIGNATURE-----\n") != std::string::npos);
 		UAM_ASSERT(GitText(repository, {"status", "--porcelain"}).empty());
+	});
+}
+
+UAM_TEST(FailedGitCommitTakesBackOnlyItsOwnStaging)
+{
+	ForLocalAndRemoteGit([](const uam::AppState& app, ChatSession& chat, const fs::path& root)
+	{
+		for (const bool other_commit : {false, true})
+		{
+			const fs::path repository = root / (other_commit ? "commit-failed-behind" : "commit-failed");
+			StartGitRepository(repository, {{"partly.txt", "1\n"}, {"again.txt", "1\n"}, {"gone.txt", "1\n"}, {"kept.txt", "1\n"}, {"late.txt", "1\n"}, {"folder/a.txt", "1\n"}, {"other.txt", "1\n"}});
+			chat.workspace_directory = uam::paths::Utf8PathString(repository);
+			for (const char* path : {"partly.txt", "kept.txt"}) UAM_ASSERT(uam::io::WriteTextFile(repository / path, "staged before\n"));
+			UAM_ASSERT(RunGitForTest(repository, "add partly.txt kept.txt"));
+			for (const char* path : {"partly.txt", "again.txt", "new.txt"}) UAM_ASSERT(uam::io::WriteTextFile(repository / path, "selected\n"));
+			UAM_ASSERT(RunGitForTest(repository, "add --intent-to-add new.txt"));
+			fs::remove(repository / "gone.txt");
+			fs::remove_all(repository / "folder");
+			UAM_ASSERT(uam::io::WriteTextFile(repository / "folder", "a file now\n"));
+			// Stands in for gpg: someone else stages files while it runs, one of them selected, edits them again, and then it fails.
+			UAM_ASSERT(uam::io::WriteTextFile(root / "sign",
+			    "#!/bin/sh\ncat > /dev/null\nunset GIT_INDEX_FILE\nfor f in late.txt again.txt; do echo 'staged meanwhile' > $f; git add $f || exit 1; echo 'edited since' > $f; done\n" +
+			    std::string(other_commit ? "echo 2 > other.txt\ngit -c commit.gpgsign=false commit -q -m theirs -- other.txt || exit 1\n" : "") + "echo 'no signature' >&2\nexit 1\n"));
+			fs::permissions(root / "sign", fs::perms::owner_all);
+			(void)GitText(repository, {"config", "gpg.program", uam::paths::Utf8PathString(root / "sign")});
+			(void)GitText(repository, {"config", "user.signingkey", "UAM"});
+			(void)GitText(repository, {"config", "commit.gpgsign", "true"});
+
+			const uam::VcsCommitResult result = uam::VcsCommitService().Commit(app, chat, uam::VcsType::Git, "unsigned", {"partly.txt", "again.txt", "new.txt", "gone.txt", "folder"});
+			UAM_ASSERT(!result.ok);
+			if (result.error.find("no signature") == std::string::npos || result.error.find("staging area") != std::string::npos) throw TestFailure(result.error);
+			UAM_ASSERT_EQ(GitText(repository, {"log", "-1", "--format=%s"}), std::string(other_commit ? "theirs\n" : "base\n"));
+			UAM_ASSERT_EQ(GitText(repository, {"show", ":partly.txt"}), std::string("staged before\n"));
+			UAM_ASSERT_EQ(GitText(repository, {"show", ":kept.txt"}), std::string("staged before\n"));
+			UAM_ASSERT_EQ(GitText(repository, {"show", ":late.txt"}), std::string("staged meanwhile\n"));
+			UAM_ASSERT_EQ(GitText(repository, {"show", ":again.txt"}), std::string("staged meanwhile\n"));
+			UAM_ASSERT_EQ(GitText(repository, {"status", "--porcelain"}), std::string("MM again.txt\n D folder/a.txt\n D gone.txt\nM  kept.txt\nMM late.txt\n A new.txt\nMM partly.txt\n?? folder\n"));
+			UAM_ASSERT_EQ(ReadFile(repository / "late.txt"), std::string("edited since\n"));
+		}
 	});
 }
 

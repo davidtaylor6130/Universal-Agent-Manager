@@ -1358,36 +1358,6 @@ namespace uam
 
 		constexpr std::string_view kGitHeadUnreadable = "Git could not read the current commit, so nothing was committed. Try again.";
 
-		struct GitIndexSnapshot
-		{
-			std::filesystem::path path;
-			std::string content;
-			bool existed = false;
-		};
-
-		bool CaptureGitIndex(const std::filesystem::path& workspace, GitIndexSnapshot& snapshot, std::string& error)
-		{
-			std::string index_path;
-			if (!OutputCommand(BuildGitCommandInDirectory(workspace, "rev-parse --git-path index"), &index_path, &error)) return false;
-			snapshot.path = uam::paths::PathFromUtf8(index_path);
-			if (snapshot.path.is_relative()) snapshot.path = workspace / snapshot.path;
-			snapshot.existed = uam::paths::PathExistsNoThrow(snapshot.path);
-			if (snapshot.existed && !uam::io::TryReadBinaryFile(snapshot.path, snapshot.content))
-			{
-				error = "Failed to preserve the Git staging area before committing.";
-				return false;
-			}
-			return true;
-		}
-
-		bool RestoreGitIndex(const GitIndexSnapshot& snapshot)
-		{
-			if (snapshot.existed) return uam::io::WriteBinaryFile(snapshot.path, snapshot.content);
-			std::error_code error;
-			std::filesystem::remove(snapshot.path, error);
-			return !error;
-		}
-
 		/// <summary>The commit HEAD names, empty before the first commit, nothing when Git could not answer.</summary>
 		std::optional<std::string> GitHeadCommit(const VcsCommandRunner& git)
 		{
@@ -1395,26 +1365,6 @@ namespace uam
 			if (CommandSucceeded(head)) return uam::strings::Trim(head.output);
 			if (!head.timed_out && !head.canceled && !head.output_truncated && head.exit_code == 1) return std::string{};
 			return std::nullopt;
-		}
-
-		/// <summary>Settles a commit that was not made. Once HEAD has moved, the saved staging area describes the previous commit
-		/// and restoring it would stage the reverse of the new one, so it is restored only while HEAD is unchanged.</summary>
-		void SettleFailedGitCommit(const VcsCommandRunner& git, const std::string& previous_head, const std::function<bool()>& restore_index,
-		                           const std::function<void()>& drop_backup, std::string& error)
-		{
-			const std::optional<std::string> head = GitHeadCommit(git);
-			if (!head)
-			{
-				error += " UAM could not check whether the commit was created, so it left the staging area alone. Check the history before you commit again.";
-				return;
-			}
-			if (*head == previous_head)
-			{
-				if (!restore_index()) error += " The previous Git staging area could not be restored.";
-				return;
-			}
-			drop_backup();
-			error += " The branch moved to a new commit in the meantime, so UAM left the staging area alone. Check the history before you commit again.";
 		}
 
 		bool OutputGitUntrackedDiff(const std::filesystem::path& workspace, const std::string& path, std::string* output_out, std::string* error_out)
@@ -2494,14 +2444,7 @@ namespace uam
 				const std::filesystem::path git_root = root.empty() ? workspace : uam::paths::PathFromUtf8(root);
 				GitCommitSelection selection;
 				if (!SelectGitCommit(status, files, selection, error)) return false;
-				const VcsCommandRunner git = LocalGitRunner(git_root, {});
-				const std::optional<std::string> previous_head = GitHeadCommit(git);
-				if (!previous_head) { error = std::string(kGitHeadUnreadable); return false; }
-				GitIndexSnapshot index_snapshot;
-				if (!CaptureGitIndex(git_root, index_snapshot, error)) return false;
-				if (CommitGitSelection(GitReviewIndex(git_root), *previous_head, message, selection, committed, error)) return true;
-				SettleFailedGitCommit(git, *previous_head, [&] { return RestoreGitIndex(index_snapshot); }, [] {}, error);
-				return false;
+				return CommitGitSelection(GitReviewIndex(git_root), message, selection, committed, error);
 			}
 
 			bool RemoteCommit(RemoteVcsContext& context, std::string cwd, const std::string& message, std::vector<std::string> selected_files, const VcsCommitStatus& status, ProcessExecutionResult& committed, std::string& error) const override
@@ -2511,32 +2454,7 @@ namespace uam
 					cwd = std::move(root);
 				GitCommitSelection selection;
 				if (!SelectGitCommit(status, selected_files, selection, error)) return false;
-				const VcsCommandRunner git = RemoteGitRunner(context, cwd);
-				const std::optional<std::string> previous_head = GitHeadCommit(git);
-				if (!previous_head) { error = std::string(kGitHeadUnreadable); return false; }
-				std::string index_path;
-				if (!RemoteOutput(context, cwd,
-				                  {"git", "rev-parse", "--path-format=absolute", "--git-path", "index"},
-				                  &index_path, &error)) return false;
-				const std::string backup_path = index_path + ".uam-backup-" +
-				    PlatformServicesFactory::Instance().process_service.GenerateUuid();
-				const bool had_index = context.CopyFile(index_path, backup_path, false, &error);
-				if (!had_index && error != "The source file does not exist.") return false;
-				if (!had_index) error.clear();
-				if (CommitGitSelection(GitReviewIndex(uam::paths::PathFromUtf8(cwd), {}, &context), *previous_head, message, selection, committed, error))
-				{
-					if (had_index) (void)context.RemoveFile(backup_path);
-					return true;
-				}
-				SettleFailedGitCommit(git, *previous_head,
-				    [&]
-				    {
-					    const bool restored = had_index ? context.CopyFile(backup_path, index_path, true, nullptr) : context.RemoveFile(index_path);
-					    if (restored && had_index) (void)context.RemoveFile(backup_path);
-					    return restored;
-				    },
-				    [&] { if (had_index) (void)context.RemoveFile(backup_path); }, error);
-				return false;
+				return CommitGitSelection(GitReviewIndex(uam::paths::PathFromUtf8(cwd), {}, &context), message, selection, committed, error);
 			}
 
 			VcsMergeResult Merge(const VcsCommandRunner& run, const VcsMergeRequest& request) const override
@@ -2560,6 +2478,8 @@ namespace uam
 			{
 				std::vector<std::string> removed;
 				std::vector<std::string> added;
+				/// New files marked with `git add -N`. A list of what is staged leaves these out.
+				std::set<std::string> intended;
 			};
 
 			static bool SelectGitCommit(const VcsCommitStatus& status, const std::vector<std::string>& files, GitCommitSelection& selection, std::string& error)
@@ -2582,6 +2502,7 @@ namespace uam
 						if (row->status.find('R') != std::string::npos && !row->previous_path.empty()) selection.removed.push_back(row->previous_path);
 					const bool deleted = std::ranges::any_of(rows, [](const VcsChangedFile* row) { return row->status.find('D') != std::string::npos; });
 					(deleted ? selection.removed : selection.added).push_back(path);
+					if (rows.front()->status == " A") selection.intended.insert(path);
 				}
 				return true;
 			}
@@ -2606,11 +2527,66 @@ namespace uam
 				return false;
 			}
 
-			/// Commits `parent`, what HEAD names, plus exactly the selected rows, built in the private index; `git commit -- <paths>` would read each path from
-			/// disk again and so refuse or misrecord staged deletions, renames and folders replaced by links. The repository's own
-			/// staging area keeps what was staged but not selected. The caller restores it when this fails.
-			static bool CommitGitSelection(const GitReviewIndex& index, std::string parent, const std::string& message, const GitCommitSelection& selection, ProcessExecutionResult& committed, std::string& error)
+			/// What the staging area holds instead of `base`, by path.
+			static bool ReadStagedChanges(const GitReviewIndex& index, const std::string& base, std::map<std::string, GitRawChange>& staged, std::string& error)
 			{
+				const ProcessExecutionResult listed = index.Run(GitRawDiffArgs({"--cached", base}), false);
+				if (!CommandSucceeded(listed) || listed.output_truncated)
+				{
+					error = listed.output_truncated ? "Too many files are staged to commit a selection of them." : CommandOutputAndErrorOr(listed, "Git could not read the staged files.");
+					return false;
+				}
+				for (GitRawChange& change : ParseGitRawDiff(listed.output))
+				{
+					std::string path = change.path;
+					staged.emplace(std::move(path), std::move(change));
+				}
+				return true;
+			}
+
+			/// Puts the selected paths back to what was staged there `before`, where the staging area still holds what the commit
+			/// staged (`ours`). An entry someone staged since then, and every other path, stays.
+			static bool UndoGitStaging(const GitReviewIndex& index, const std::string& base, const std::set<std::string>& selected, const std::set<std::string>& intended,
+			                           const std::map<std::string, GitRawChange>& before, const std::map<std::string, GitRawChange>& ours)
+			{
+				std::map<std::string, GitRawChange> now;
+				std::string error;
+				if (!ReadStagedChanges(index, base, now, error)) return false;
+				// Without a change a path is staged as `base` has it.
+				const auto find = [](const std::map<std::string, GitRawChange>& staged, const std::string& path)
+				{
+					const auto found = staged.find(path);
+					return found == staged.end() ? nullptr : &found->second;
+				};
+				const auto same = [](const GitRawChange* left, const GitRawChange* right)
+				{
+					return left == nullptr || right == nullptr ? left == right : left->new_mode == right->new_mode && left->new_id == right->new_id;
+				};
+				std::set<std::string> paths;
+				for (const auto* staged : {&before, &ours})
+					for (const auto& [path, change] : *staged)
+						if (TouchesSelection(selected, path)) paths.insert(path);
+				std::string entries, marked;
+				for (const std::string& path : paths)
+				{
+					const GitRawChange* const was = find(before, path);
+					const GitRawChange* const staged = find(ours, path);
+					if (same(was, staged) || !same(staged, find(now, path))) continue;
+					entries += (was != nullptr ? was->new_mode + " " + was->new_id : staged->old_mode + " " + staged->old_id) + "\t" + path + '\0';
+					if (intended.contains(path)) (marked += path) += '\0';
+				}
+				return StageGitPaths(index, false, {"update-index", "-z", "--index-info"}, entries, error) &&
+				       StageGitPaths(index, false, {"--literal-pathspecs", "add", "--force", "--intent-to-add", "--pathspec-from-file=-", "--pathspec-file-nul"}, marked, error);
+			}
+
+			/// Commits what HEAD names plus exactly the selected rows, built in the private index; `git commit -- <paths>` would read each path from
+			/// disk again and so refuse or misrecord staged deletions, renames and folders replaced by links. The repository's own
+			/// staging area keeps what was staged but not selected, and a commit that fails takes back only its own staging.
+			static bool CommitGitSelection(const GitReviewIndex& index, const std::string& message, const GitCommitSelection& selection, ProcessExecutionResult& committed, std::string& error)
+			{
+				const VcsCommandRunner git = [&index](const std::vector<std::string>& args, int) { return index.Run(args, false); };
+				const std::optional<std::string> parent = GitHeadCommit(git);
+				if (!parent) { error = std::string(kGitHeadUnreadable); return false; }
 				// Git itself refuses a commit of selected files here, because it would end the operation without the rest.
 				for (const char* operation : {"MERGE_HEAD", "CHERRY_PICK_HEAD"})
 					if (CommandSucceeded(index.Run({"rev-parse", "--quiet", "--verify", operation}, false)))
@@ -2624,26 +2600,41 @@ namespace uam
 					for (const std::string& path : paths) (list += path) += '\0';
 					return list;
 				};
-				// Every added path is a changed file from status, so one that matches an ignore rule was staged on purpose.
-				if (!StageGitPaths(index, false, {"update-index", "--force-remove", "-z", "--stdin"}, path_list(selection.removed), error) ||
-				    !StageGitPaths(index, false, {"--literal-pathspecs", "add", "--force", "--pathspec-from-file=-", "--pathspec-file-nul"}, path_list(selection.added), error)) return false;
-				// The commit takes the selected entries as staged rather than from disk, which on Windows shows neither the executable bit nor a link.
-				const VcsCommandRunner git = [&index](const std::vector<std::string>& args, int) { return index.Run(args, false); };
-				ProcessExecutionResult step = index.Run(GitRawDiffArgs({"--cached", parent.empty() ? EmptyTree(git) : parent}), false);
-				if (!CommandSucceeded(step) || step.output_truncated)
-				{
-					error = step.output_truncated ? "Too many files are staged to commit a selection of them." : CommandOutputAndErrorOr(step, "Git could not read the staged files.");
-					return false;
-				}
 				std::set<std::string> selected(selection.removed.begin(), selection.removed.end());
 				// Status lists a nested repository with a trailing slash; its entry has none.
 				for (const std::string& path : selection.added) selected.insert(path.ends_with('/') ? path.substr(0, path.size() - 1) : path);
-				std::string entries;
-				for (const GitRawChange& change : ParseGitRawDiff(step.output))
-					if (selected.contains(change.path)) entries += (change.status == 'D' ? "0 " + change.old_id : change.new_mode + " " + change.new_id) + "\t" + change.path + '\0';
+				const std::string base = parent->empty() ? EmptyTree(git) : *parent;
+				std::map<std::string, GitRawChange> before, ours;
+				if (!ReadStagedChanges(index, base, before, error)) return false;
+				// Every added path is a changed file from status, so one that matches an ignore rule was staged on purpose.
+				const bool staged = StageGitPaths(index, false, {"update-index", "--force-remove", "-z", "--stdin"}, path_list(selection.removed), error) &&
+				                    StageGitPaths(index, false, {"--literal-pathspecs", "add", "--force", "--pathspec-from-file=-", "--pathspec-file-nul"}, path_list(selection.added), error);
+				std::string read_error;
+				const bool known = ReadStagedChanges(index, base, ours, read_error);
+				if (staged && !known) error = read_error;
+				if (staged && known)
+				{
+					// The commit takes the selected entries as staged rather than from disk, which on Windows shows neither the executable bit nor a link.
+					std::string entries;
+					for (const auto& [path, change] : ours)
+						if (selected.contains(path)) entries += (change.status == 'D' ? "0 " + change.old_id : change.new_mode + " " + change.new_id) + "\t" + path + '\0';
+					if (CreateGitCommit(index, git, *parent, message, selected, entries, committed, error)) return true;
+				}
+				const std::optional<std::string> head = GitHeadCommit(git);
+				std::string changed;
+				if (!head) error += " UAM could not check whether the commit was created, so it left the staging area alone. Check the history before you commit again.";
+				// Once a new commit holds a selected path, putting back what was staged before it would stage its reverse.
+				else if (*head != *parent && !SelectionUnchangedBetween(index, git, *parent, *head, selected, changed)) error += " The branch moved to a new commit in the meantime, so UAM left the staging area alone. Check the history before you commit again.";
+				else if (!known || !UndoGitStaging(index, base, selected, selection.intended, before, ours)) error += " The previous Git staging area could not be restored.";
+				return false;
+			}
+
+			/// Creates the commit of `entries` on top of `parent` and moves the branch to it.
+			static bool CreateGitCommit(const GitReviewIndex& index, const VcsCommandRunner& git, std::string parent, const std::string& message, const std::set<std::string>& selected, const std::string& entries, ProcessExecutionResult& committed, std::string& error)
+			{
 				if (entries.empty()) { error = "The selected files have no changes to commit."; return false; }
 				// Only `git commit` reads this setting itself. Which key and program sign stays Git's own choice.
-				step = index.Run({"config", "--bool", "--get", "commit.gpgSign"}, false);
+				ProcessExecutionResult step = index.Run({"config", "--bool", "--get", "commit.gpgSign"}, false);
 				if (!CommandSucceeded(step) && step.exit_code != 1) { error = CommandOutputAndErrorOr(step, "Git could not read whether commits are signed."); return false; }
 				const bool sign = uam::strings::Trim(step.output) == "true";
 				const std::string text = uam::strings::Trim(message) + "\n";

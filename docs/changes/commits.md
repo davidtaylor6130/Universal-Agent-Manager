@@ -15,7 +15,7 @@ For Git:
 - A deletion is committed whether or not it was staged first. A file Git was told to stop tracking (`git rm --cached`) is removed from the repository and stays on disk; it is then listed as untracked. The same holds for a file whose deletion was staged and that was then created again: the deletion is committed first, and the new file stays listed for the next commit.
 - A folder replaced by a link, or a file replaced by a folder, commits in one go when all its rows are selected. Selecting only the replacement also removes what it replaced, because Git cannot hold both. An executable bit or link that was staged is kept even where the disk cannot show it, as on Windows.
 - The number of selected files is not limited by the length of a command line.
-- Changes that were staged but not selected stay staged, and a failed commit puts the staging area back as it was. While a merge, or a cherry-pick or rebase stopped on a conflict, is in progress selected files cannot be committed on their own, and a file in conflict must be resolved and staged first.
+- Changes that were staged but not selected stay staged. A commit that fails or is cancelled takes back only its own staging: the selected files are staged again as they were before, and whatever someone else staged while it was running, for example while Git waited for a signature, stays staged. While a merge, or a cherry-pick or rebase stopped on a conflict, is in progress selected files cannot be committed on their own, and a file in conflict must be resolved and staged first.
 - A commit that an agent, another chat or a terminal makes in the same folder at the same moment is kept, and the panel's commit goes on top of it. If that commit changed one of the selected files, nothing is committed and the error names the file.
 - Commits are signed when Git is set to sign them (`commit.gpgSign`), with the key and program Git is set to use.
 
@@ -29,7 +29,7 @@ The changed-file list costs a handful of commands on the host however many files
 
 A brief drop of the connection does not end a command that is running: the panel reconnects for up to a minute and carries on with the same command and its output, whether that is a status read, a commit or an SVN update. A command is stopped only when it is cancelled, runs out of time or prints too much. When the connection stays away, the error says that the result is unknown and to check the workspace.
 
-A Git commit whose answer was lost is checked on the host before anything is put back. If the commit was created it is reported as created; the previous staging area is restored only when the branch has not moved, because restoring it after a commit would stage the reverse of that commit. When the branch moved to some other commit, or Git cannot say, the staging area is left alone and the error asks for the history to be checked. Commits on this computer follow the same rule.
+A Git commit whose answer was lost is checked on the host before anything is put back. If the commit was created it is reported as created. Its staging is not taken back once a new commit on the branch changed a selected file, because that would stage the reverse of that commit; then, or when Git cannot say, the staging area is left alone and the error asks for the history to be checked. Commits on this computer follow the same rule.
 
 ## History and update
 
