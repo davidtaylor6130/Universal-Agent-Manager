@@ -13,6 +13,7 @@ let root: ReturnType<typeof createRoot>
 let requests: { action: string; payload?: Record<string, unknown> }[]
 let failing: string[]
 const before = useAppStore.getState()
+const onNewChat = vi.fn()
 const actions = () => requests.map((request) => request.action)
 const dialog = () => document.body.querySelector<HTMLElement>('.uam-overlay:not([data-state="closed"]) [role="dialog"]')
 // The step that is leaving stays on screen for its exit; only the arriving one counts.
@@ -47,7 +48,8 @@ describe('getting started guide', () => {
     })
     host = document.body.appendChild(document.createElement('div'))
     root = createRoot(host)
-    act(() => root.render(<GettingStartedGuide />))
+    onNewChat.mockClear()
+    act(() => root.render(<GettingStartedGuide onNewChat={onNewChat} />))
   })
   afterEach(() => {
     act(() => root.unmount())
@@ -282,15 +284,7 @@ describe('getting started guide', () => {
     await click('New chat')
     expect(dialog()).toBeNull()
     expect(actions()).toEqual(['dismissGettingStarted'])
-    expect(useAppStore.getState().isNewChatModalOpen).toBe(true)
-  })
-
-  it('closes the Settings it was opened from before New chat', async () => {
-    act(() => useAppStore.setState({ gettingStartedPending: false, isSettingsOpen: true }))
-    act(() => useAppStore.getState().openGettingStarted())
-    await next(4)
-    await click('New chat')
-    expect(useAppStore.getState()).toMatchObject({ isSettingsOpen: false, isNewChatModalOpen: true })
+    expect(onNewChat).toHaveBeenCalledOnce()
   })
 
   it('leaves a tool that is too old out of what is set up', async () => {

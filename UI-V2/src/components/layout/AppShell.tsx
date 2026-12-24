@@ -1151,6 +1151,14 @@ export function AppShell() {
     else setSettingsOpen(!isSettingsOpen)
   }
 
+  // Opened from Settings › About, the guide still has Settings under it, which would cover the new chat. Unsaved edits
+  // there keep their question; New chat then waits for another click.
+  const newChatFromGuide = () => {
+    if (isSettingsOpen && settingsRef.current) settingsRef.current.requestClose()
+    else setSettingsOpen(false)
+    if (!useAppStore.getState().isSettingsOpen) useAppStore.getState().setNewChatModalOpen(true)
+  }
+
   const openNotifications = () => {
     setAlertsOpen(true)
     setCommitPanelOpen(false)
@@ -1338,7 +1346,7 @@ export function AppShell() {
         }}
       />
 
-      <GettingStartedGuide />
+      <GettingStartedGuide onNewChat={newChatFromGuide} />
       {/* The startup questions about existing history wait for the first-run guide and the Settings page or New chat window it opened. */}
       {(!startupQuestionsHeld.current || historyReviewRequested) && <StartupNativeImportChooser />}
       {!startupQuestionsHeld.current && <LegacyChatImportPrompt />}

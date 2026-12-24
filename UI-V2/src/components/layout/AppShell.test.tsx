@@ -569,6 +569,48 @@ describe('AppShell', () => {
     host.remove()
   })
 
+  it('opens New chat from the guide in Settings with the cursor in it, and only after unsaved edits are settled', async () => {
+    useAppStore.setState({ updateChecksEnabled: false, gettingStartedPending: false, gettingStartedView: 'closed', isNewChatModalOpen: false, refreshCustomThemes: vi.fn(async () => true), mcpServers: [] })
+    const host = document.body.appendChild(document.createElement('div'))
+    const outside = document.body.appendChild(document.createElement('input'))
+    const root = createRoot(host)
+    const button = (label: string, scope: ParentNode = document.body) => Array.from(scope.querySelectorAll<HTMLButtonElement>('button')).find((item) => item.textContent === label)!
+    const newChatFromGuide = async () => {
+      await act(async () => useAppStore.getState().openGettingStarted())
+      for (let step = 0; step < 4; step++) await act(async () => button('Next').click())
+      await act(async () => button('New chat', document.body.querySelector('.uam-dialog__footer')!).click())
+    }
+    try {
+      await act(async () => root.render(<AppShell />))
+      outside.focus()
+      await act(async () => { useAppStore.getState().setSettingsOpen(true); await import('../settings/SettingsModal') })
+      act(() => host.querySelector<HTMLButtonElement>('[aria-label="MCP servers"]')!.click())
+      act(() => button('JSON', host).click())
+      const editor = host.querySelector<HTMLTextAreaElement>('[aria-label="MCP JSON"]')!
+      act(() => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(editor, '[{"name":"draft"}]')
+        editor.dispatchEvent(new Event('input', { bubbles: true }))
+      })
+      await newChatFromGuide()
+      expect(document.body.querySelector('[aria-label="Discard unsaved MCP changes"]')).toBeTruthy()
+      expect(useAppStore.getState()).toMatchObject({ isSettingsOpen: true, isNewChatModalOpen: false })
+      await act(async () => button('Discard changes').click())
+
+      outside.focus()
+      await act(async () => useAppStore.getState().setSettingsOpen(true))
+      await newChatFromGuide()
+      await vi.waitFor(() => expect(host.querySelector('[aria-label="Settings workspace"]')).toBeNull())
+      expect(useAppStore.getState()).toMatchObject({ isSettingsOpen: false, isNewChatModalOpen: true })
+      expect(document.activeElement).not.toBe(outside)
+      expect(document.activeElement?.closest('[aria-modal="true"]')?.getAttribute('aria-label') ?? document.activeElement?.closest('[aria-modal="true"]')?.textContent).toContain('New chat')
+    } finally {
+      act(() => root.unmount())
+      host.remove()
+      outside.remove()
+      useAppStore.setState({ gettingStartedView: 'auto', isSettingsOpen: false, isNewChatModalOpen: false })
+    }
+  })
+
   it('offers notification-specific actions for missing workspace folders', async () => {
     const browseFolderDirectory = vi.fn().mockResolvedValue('/tmp/relinked project')
     const renameFolder = vi.fn(async () => true)
