@@ -5073,6 +5073,8 @@ bool QueueGoalInternalPrompt(AppState& app, AcpSessionState& session, ChatSessio
 		}
 		remote_stop_deferred = session.remote_stop_pending;
 	}
+	session.goal_review_wait.reset();
+	session.goal_background_work_seen_at.reset();
 	session.queued_prompt = prompt;
 	session.goal_turn_kind = review_turn ? std::string(kGoalTurnKindReview) : std::string(kGoalTurnKindWorkerContinuation);
 	session.goal_turn_model_id = uam::strings::Trim(model_id);
@@ -5206,6 +5208,7 @@ void ClearGoalReviewState(AcpSessionState& session)
 	session.goal_review_user_prompt.clear();
 	session.goal_review_assistant_text.clear();
 	session.goal_review_repair_attempts = 0;
+	session.goal_review_wait.reset();
 	session.goal_review_decision = {};
 }
 

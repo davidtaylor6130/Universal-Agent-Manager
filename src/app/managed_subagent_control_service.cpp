@@ -603,11 +603,12 @@ namespace uam
 					if (!captured_chats.emplace(chat.id, &chat).second)
 						captured_chats[chat.id] = nullptr;
 			const auto ledger = AgentRunLedger::LoadAllReadOnly(app.data_root);
-			for (const auto& run : ledger.runs)
-			{
-				history->retained_run_ids.insert(run.id);
-				history->retained_transcript_ids.insert(run.transcript_chat_id);
-			}
+			for (const std::vector<AgentRun>* records : {&ledger.runs, &ledger.orphans})
+				for (const auto& run : *records)
+				{
+					history->retained_run_ids.insert(run.id);
+					history->retained_transcript_ids.insert(run.transcript_chat_id);
+				}
 			history->ledger_complete = ledger.errors.empty();
 			if (!ledger.errors.empty())
 				history->error = "Saved managed initial ledger is unavailable or invalid.";
@@ -1203,13 +1204,16 @@ namespace uam
 		std::unordered_set<std::string> expected_runs;
 		for (const auto& run : family.ownership.records) expected_runs.insert(run.id);
 		if (!ledger.errors.empty()) return Fail(error, "Managed ledger could not be verified; cleanup refused.");
-		for (const auto& run : ledger.runs)
+		for (const std::vector<AgentRun>* records : {&ledger.runs, &ledger.orphans})
 		{
-			if (run.root_chat_id == family.identities.front().first && !expected_runs.erase(run.id))
-				return Fail(error, "Managed family membership changed; cleanup refused.");
-			// A child admitted by its saved root link must still have no record of any shape.
-			if (std::ranges::any_of(family.expired_run_children, [&](const auto& child) { return run.id == child.second || run.transcript_chat_id == child.first; }))
-				return Fail(error, "Managed family membership changed; cleanup refused.");
+			for (const auto& run : *records)
+			{
+				if (run.root_chat_id == family.identities.front().first && !expected_runs.erase(run.id))
+					return Fail(error, "Managed family membership changed; cleanup refused.");
+				// A child admitted by its saved root link must still have no record of any shape.
+				if (std::ranges::any_of(family.expired_run_children, [&](const auto& child) { return run.id == child.second || run.transcript_chat_id == child.first; }))
+					return Fail(error, "Managed family membership changed; cleanup refused.");
+			}
 		}
 		if (!expected_runs.empty()) return Fail(error, "Managed family membership changed; cleanup refused.");
 		if (!ReadDetached(family.ownership, false).ready)

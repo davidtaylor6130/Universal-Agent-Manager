@@ -736,47 +736,58 @@ namespace uam::remote
 		}
 	}
 
-	RunnerState::RunnerState(std::uintmax_t max_spool_bytes_per_stream, std::shared_ptr<uam::usage::Collector> usage_history)
+	RunnerState::RunnerState(std::uintmax_t max_spool_bytes_per_stream, std::shared_ptr<uam::usage::Collector> usage_history, std::filesystem::path spool_root)
 	    : m_usageHistory(std::move(usage_history)), m_maxSpoolBytesPerStream(max_spool_bytes_per_stream)
 	{
 		std::error_code error;
-		std::filesystem::path spool_root;
 #if defined(_WIN32)
 		// Windows can clean Temp while the detached runner service is still alive.
-		spool_root = ProcessService().ResolveCurrentExecutablePath().parent_path();
-		if (spool_root.empty()) return;
+		if (spool_root.empty()) spool_root = ProcessService().ResolveCurrentExecutablePath().parent_path();
 #else
-		spool_root = std::filesystem::temp_directory_path(error);
+		if (spool_root.empty()) spool_root = std::filesystem::temp_directory_path(error);
 #endif
-		m_spoolDirectory = spool_root /
-		                   ("uam-runner-spool-" + ProcessService().GenerateUuid());
+		const std::string identity = ProcessService().GenerateUuid();
+		if (error || spool_root.empty() || identity.empty()) return;
+		const std::filesystem::path directory = spool_root / (std::string(kSpoolPrefix) + identity);
 #if defined(_WIN32)
-		std::filesystem::path native_directory;
 		std::string path_error;
-		if (!uam::io::NativeFilePath(m_spoolDirectory, native_directory, path_error))
+		if (!uam::io::NativeFilePath(directory, m_spoolDirectory, path_error))
 		{
 			m_spoolDirectory.clear();
 			return;
 		}
-		m_spoolDirectory = std::move(native_directory);
+#else
+		m_spoolDirectory = directory;
 #endif
-		if (error || !std::filesystem::create_directory(m_spoolDirectory, error))
+		(void)EnsureSpoolDirectory(); // A failure is reported, after another try, by the first request that needs the folder.
+	}
+
+	bool RunnerState::EnsureSpoolDirectory()
+	{
+		if (m_spoolDirectory.empty()) return false;
+		std::error_code error;
+		if (m_spoolLock != -1 && std::filesystem::exists(m_spoolDirectory / kSpoolOwnerLock, error)) return true;
+#if defined(_WIN32)
+		const bool present = std::filesystem::is_directory(std::filesystem::symlink_status(m_spoolDirectory, error));
+#else
+		struct stat info{};
+		const bool present = lstat(m_spoolDirectory.c_str(), &info) == 0 && S_ISDIR(info.st_mode) && info.st_uid == geteuid();
+#endif
+		if (!present)
 		{
-			m_spoolDirectory.clear();
-			return;
+			if (!std::filesystem::create_directory(m_spoolDirectory, error) || error) return false;
+			std::filesystem::permissions(m_spoolDirectory, std::filesystem::perms::owner_all, std::filesystem::perm_options::replace, error);
+			if (error)
+			{
+				// Remove only this newly created empty directory.
+				std::error_code cleanup_error;
+				std::filesystem::remove(m_spoolDirectory, cleanup_error);
+				return false;
+			}
 		}
-		std::filesystem::permissions(
-		    m_spoolDirectory, std::filesystem::perms::owner_all,
-		    std::filesystem::perm_options::replace, error);
-		if (error)
-		{
-			// Remove only this newly created empty directory; never adopt an existing spool.
-			std::error_code cleanup_error;
-			std::filesystem::remove(m_spoolDirectory, cleanup_error);
-			m_spoolDirectory.clear();
-			return;
-		}
+		ReleaseSpoolOwnerLock(m_spoolLock); // It marked the removed folder.
 		m_spoolLock = AcquireSpoolOwnerLock(m_spoolDirectory);
+		return true; // Without a lock file the folder still works; a later helper only leaves it alone.
 	}
 
 	RunnerState::~RunnerState()
@@ -822,16 +833,25 @@ namespace uam::remote
 	void RunnerState::RemoveOrphanedSpools()
 	{
 		if (m_spoolDirectory.empty()) return;
-		std::error_code error;
-		std::filesystem::directory_iterator entry(m_spoolDirectory.parent_path(), std::filesystem::directory_options::skip_permission_denied, error);
-		for (; !error && entry != std::filesystem::directory_iterator{}; entry.increment(error))
+		std::vector<std::filesystem::path> roots{m_spoolDirectory.parent_path()};
+#if !defined(_WIN32)
+		std::error_code temporary_error;
+		const std::filesystem::path temporary = std::filesystem::temp_directory_path(temporary_error);
+		if (!temporary_error && temporary != roots.front()) roots.push_back(temporary);
+#endif
+		for (const std::filesystem::path& root : roots)
 		{
-			const std::filesystem::path path = entry->path();
-			std::error_code status_error;
-			if (!uam::paths::Utf8PathString(path.filename()).starts_with(kSpoolPrefix) || path == m_spoolDirectory ||
-			    !std::filesystem::is_directory(entry->symlink_status(status_error)) || status_error || !SpoolOwnerIsGone(path)) continue;
-			std::error_code remove_error; // A file still in use on Windows keeps its folder until a later start.
-			std::filesystem::remove_all(path, remove_error);
+			std::error_code error;
+			std::filesystem::directory_iterator entry(root, std::filesystem::directory_options::skip_permission_denied, error);
+			for (; !error && entry != std::filesystem::directory_iterator{}; entry.increment(error))
+			{
+				const std::filesystem::path path = entry->path();
+				std::error_code status_error;
+				if (!uam::paths::Utf8PathString(path.filename()).starts_with(kSpoolPrefix) || path == m_spoolDirectory ||
+				    !std::filesystem::is_directory(entry->symlink_status(status_error)) || status_error || !SpoolOwnerIsGone(path)) continue;
+				std::error_code remove_error; // A file still in use on Windows keeps its folder until a later start.
+				std::filesystem::remove_all(path, remove_error);
+			}
 		}
 	}
 
@@ -1010,7 +1030,10 @@ namespace uam::remote
 			if (!uam::base64::Decode(request["dataBase64"].get_ref<const std::string&>(), value) || value.empty() ||
 			    value.size() > uam::secrets::kMaxSecretBytes || value.find_first_of(std::string_view("\0\n\r", 3)) != std::string::npos)
 				return ProcessError(request, "invalid_request", "The secret must be 1 to 8192 bytes without NUL or line breaks.");
-			if (m_spoolDirectory.empty()) return ProcessError(request, "secret_unavailable", "The helper's private folder is unavailable.");
+			state_lock.lock();
+			const bool private_folder = EnsureSpoolDirectory();
+			state_lock.unlock();
+			if (!private_folder) return ProcessError(request, "secret_unavailable", "The helper's private folder is unavailable.");
 #if defined(_WIN32)
 			constexpr std::chrono::seconds ttl = uam::secrets::kWindowsDropTtl;
 #else
@@ -1066,7 +1089,7 @@ namespace uam::remote
 				if (worker.provider_id != provider) return ProcessError(request, "worker_conflict", "This worker identity belongs to another provider.");
 				return ProcessSuccess(request, {{"directory", uam::paths::Utf8PathString(worker.directory)}});
 			}
-			if (m_spoolDirectory.empty() || m_textWorkers.size() >= 16) return ProcessError(request, "worker_unavailable", "A private text worker directory is unavailable.");
+			if (m_textWorkers.size() >= 16 || !EnsureSpoolDirectory()) return ProcessError(request, "worker_unavailable", "A private text worker directory is unavailable.");
 			const std::filesystem::path directory = m_spoolDirectory / ("worker-" + id);
 			std::error_code error;
 			if (!std::filesystem::create_directory(directory, error) || error) return ProcessError(request, "worker_conflict", "The text worker directory already exists or cannot be created.");
@@ -2076,7 +2099,7 @@ namespace uam::remote
 			process->transient_lease = transient_lease_ms > 0;
 			process->lease_duration_ms = transient_lease_ms;
 			RenewLease(*process);
-			if (m_spoolDirectory.empty())
+			if (!EnsureSpoolDirectory())
 				return ProcessError(request, "spool_unavailable",
 				                    "The remote process output spool is unavailable.");
 			process->stdout_spool = m_spoolDirectory / (session_id + ".stdout");

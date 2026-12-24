@@ -92,6 +92,10 @@ def run_tests(binary, jobs, requested=(), retry_failed_once=False, quarantine=No
     retried_passes = set()
     first_failures = {}
     failed = False
+    # Batches whose process failed although its cases passed, as (passed cases, exit code). Kept apart from failed,
+    # which the case retry and the quarantine recalculate from case results alone.
+    bad_exits = []
+    flaky_exits = []
 
     def execute(batch):
         return subprocess.run([str(binary), *batch], stdout=subprocess.PIPE,
@@ -121,6 +125,17 @@ def run_tests(binary, jobs, requested=(), retry_failed_once=False, quarantine=No
                         failed = True
                         first_failures.update((name, failure_lines(name, result.stdout, result.returncode))
                                               for name in batch if counts[name] != 1)
+                        lines = result.stdout.splitlines()
+                        reported = [name for name in batch if any(line.startswith(f'[FAIL] {name}:') for line in lines)]
+                        clean = [name for name in batch if counts[name] == 1]
+                        # The harness reports a failed exit check as [FAIL] without a case name.
+                        outside = any(line.startswith('[FAIL] ') and not any(line.startswith(f'[FAIL] {name}:') for name in batch)
+                                      for line in lines)
+                        # A failed case explains exit code 1, and a case without a result explains a crash. Anything
+                        # else went wrong outside the cases, for example in teardown after the last one.
+                        if clean and set(clean) | set(reported) == set(batch) and \
+                                (outside or not reported or result.returncode not in (0, 1)):
+                            bad_exits.append((clean, result.returncode))
                 except (OSError, subprocess.TimeoutExpired) as error:
                     print(f'Native test batch failed: {error}', file=sys.stderr)
                     failed = True
@@ -131,7 +146,8 @@ def run_tests(binary, jobs, requested=(), retry_failed_once=False, quarantine=No
     if failed and retry_failed_once:
         # CI-only flake tolerance: each failed case gets exactly one fresh, isolated rerun.
         retry = [name for name in selected if name not in passed_names]
-        print(f'Retrying {len(retry)} failed native cases once: {" ".join(retry)}', flush=True)
+        if retry:
+            print(f'Retrying {len(retry)} failed native cases once: {" ".join(retry)}', flush=True)
         failed = False
         for name in retry:
             try:
@@ -145,7 +161,26 @@ def run_tests(binary, jobs, requested=(), retry_failed_once=False, quarantine=No
             except (OSError, subprocess.TimeoutExpired) as error:
                 print(f'Native case retry failed: {name}: {error}', file=sys.stderr)
                 failed = True
-        print(f'Retry {"failed" if failed else "passed"} for {len(retry)} native cases.')
+        if retry:
+            print(f'Retry {"failed" if failed else "passed"} for {len(retry)} native cases.')
+        # The cases of a badly ended process run together once more, and that process must also end cleanly.
+        first_exits, bad_exits = bad_exits, []
+        for names_run, returncode in first_exits:
+            label = f'process exit after {names_run[-1]} ({len(names_run)} cases)'
+            print(f'Retrying once: {label}, exit code {returncode}.', flush=True)
+            try:
+                result = execute(names_run)
+                print(result.stdout, end='', flush=True)
+                again = Counter(line[len('[PASS] '):] for line in result.stdout.splitlines() if line.startswith('[PASS] '))
+                problem = None if not result.returncode and again == Counter(names_run) else f'exit code {result.returncode}'
+            except (OSError, subprocess.TimeoutExpired) as error:
+                problem = str(error)
+            if problem:
+                print(f'Native test process failed again on retry: {label}: {problem}', file=sys.stderr)
+                bad_exits.append((names_run, returncode))
+            else:
+                flaky_exits.append(label)
+                first_failures[label] = [f'These cases passed, but their process exited with code {returncode}.']
     if quarantine:
         still_failing = [name for name in selected if name not in passed_names and name not in retried_passes]
         for name in selected:
@@ -159,9 +194,9 @@ def run_tests(binary, jobs, requested=(), retry_failed_once=False, quarantine=No
     if leftovers:
         print(f'Native cases left {len(leftovers)} temporary folder(s) behind (#751):', *(f'    {path}' for path in leftovers), sep='\n', file=sys.stderr)
         failed = True
-    if retried_passes:
-        report_flaky([name for name in selected if name in retried_passes], first_failures, quarantine or {}, flaky_report)
-    return 1 if failed else 0
+    if retried_passes or flaky_exits:
+        report_flaky([name for name in selected if name in retried_passes] + flaky_exits, first_failures, quarantine or {}, flaky_report)
+    return 1 if failed or bad_exits else 0
 
 
 def main():
@@ -174,7 +209,7 @@ def main():
     parser.add_argument('--serial', type=Path,
                         help='List of case names with tight wall-clock budgets; they run one at a time after the rest.')
     parser.add_argument('--retry-failed-once', action='store_true',
-                        help='Rerun each failed case once in its own process; for CI timing flakes only.')
+                        help='Rerun each failed case, and the cases of a process that failed after they passed, once; for CI timing flakes only.')
     parser.add_argument('--flaky-report', type=Path, metavar='PATH',
                         help='Write a JSON list of cases that passed only on retry; no file is written when none did.')
     parser.add_argument('--shard', default='1/1', metavar='I/N',
