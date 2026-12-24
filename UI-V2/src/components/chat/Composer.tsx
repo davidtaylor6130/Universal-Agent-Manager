@@ -58,11 +58,12 @@ export function acpRuntimeBlocksControlChanges(acp?: AcpBinding | null): boolean
   )
 }
 
-export function providerConfigVariantOptions(acp: AcpBinding | undefined, providerId: string): AcpConfigOption[] {
+/** The chat's own choice reads as current even before its session starts; a value this model does not offer leaves the provider's. */
+export function providerConfigVariantOptions(acp: AcpBinding | undefined, providerId: string, chosen?: Record<string, string>): AcpConfigOption[] {
   if (providerId !== OPENCODE_CLI_PROVIDER_ID) return []
   return (acp?.configOptions ?? []).filter((option) =>
     ['effort', 'thought_level'].includes(option.id.toLowerCase()) && option.options.length > 0
-  )
+  ).map((option) => option.options.some((choice) => choice.value === chosen?.[option.id]) ? { ...option, currentValue: chosen![option.id] } : option)
 }
 
 export function ComposerIcon({ name, size = 14 }: { name: ComposerIconName; size?: number }) {
@@ -198,6 +199,7 @@ export function ComposerToolbar({
   reviewerModelId,
   includeDefaultModel,
   reasoningEffort,
+  optionChoices,
   serviceTier,
   serviceTierExplicit,
   providerModeId,
@@ -271,6 +273,8 @@ export function ComposerToolbar({
   reviewerModelId?: string
   includeDefaultModel?: boolean
   reasoningEffort?: string
+  /** Provider options the chat chose, such as OpenCode effort. */
+  optionChoices?: Record<string, string>
   serviceTier?: string
   serviceTierExplicit?: boolean
   providerModeId?: string
@@ -322,6 +326,7 @@ export function ComposerToolbar({
   dictationAvailable: boolean
   onToggleDictation: () => void
 }) {
+  const goalToggleId = useId()
   const modelVisibility = useAppStore((state) => state.providerChatDefaults[providerId])
   const caps = providerCapabilities(providerId, provider)
   const modelOptions = buildModelOptions(acp, modelId ?? '', provider, providerId, includeDefaultModel, modelVisibility)
@@ -339,7 +344,14 @@ export function ComposerToolbar({
     canonicalProviderId === GEMINI_CLI_PROVIDER_ID ? reasoningEffort : reasoningEffortForModel(acp, currentModel.id, reasoningEffort, canonicalProviderId === COPILOT_CLI_PROVIDER_ID)
   )
   const currentSpeed = modelOptionFor(speedOptions, speedExplicit ? serviceTier : CODEX_SPEED_INHERIT_ID)
-  const variantOptions = providerConfigVariantOptions(acp, providerId)
+  const variantOptions = providerConfigVariantOptions(acp, providerId, optionChoices)
+  const variantMenuProps = (option: AcpConfigOption) => ({
+    label: option.name || option.id,
+    value: option.currentValue,
+    options: option.options.map((choice) => ({ value: choice.value, label: choice.name || choice.value, description: choice.description })),
+    onChange: (value: string) => onSelectConfigOption(option.id, value),
+    disabled: modelDisabled,
+  })
   const goalPairLocked = featurePreference === 'uam' && smallModelMode && goalActive
   const modelDisabled = acpRuntimeBlocksControlChanges(acp) || goalPairLocked
   const architectModelsInOptions = featurePreference === 'uam' && smallModelMode
@@ -396,7 +408,6 @@ export function ComposerToolbar({
   const modelTriggerRef = useRef<HTMLButtonElement>(null)
   const modelWasOpenRef = useRef(false)
   const modelListId = useId()
-  const goalToggleId = useId()
   const computerUseToggleId = useId()
   const architectToggleId = useId()
 
@@ -565,13 +576,7 @@ export function ComposerToolbar({
             {variantOptions.map((option) => (
               <div key={option.id} className="uam-cmenu__setting">
                 <span className="truncate">{option.name || option.id}</span>
-                <MenuSelect
-                  label={option.name || option.id}
-                  value={option.currentValue}
-                  options={option.options.map((choice) => ({ value: choice.value, label: choice.name || choice.value, description: choice.description }))}
-                  onChange={(value) => onSelectConfigOption(option.id, value)}
-                  disabled={modelDisabled}
-                />
+                <MenuSelect {...variantMenuProps(option)} />
               </div>
             ))}
             {featurePreference === 'uam' && (
@@ -689,13 +694,13 @@ export function ComposerToolbar({
         {featurePreference === 'uam' && smallModelMode && <ActiveModeChip label="Architect + worker" compactLabel="Architect" icon={<Cpu size={12} aria-hidden style={{ color: 'var(--accent)' }} />} onClear={modelDisabled ? undefined : onToggleSmallModelMode} />}
         {featurePreference === 'uam' && smallModelMode && <ActiveModeChip label={`Reviewer: ${currentReviewerModel.label}`} compactLabel={`Review: ${currentReviewerModel.shortLabel}`} icon={<Sparkles size={12} aria-hidden style={{ color: 'var(--purple)' }} />} />}
         {hasReasoningEffort && <ComposerChoice label="Reasoning" chipLabel={`Reasoning: ${currentReasoning.label}`} value={currentReasoning.id} icon={<Cpu size={12} aria-hidden />} options={reasoningOptions.map((option) => ({ value: option.id, label: option.label, description: option.detail, disabled: option.disabled }))} onChange={onSelectReasoning} disabled={modelDisabled} />}
-        {variantOptions.map((option) => <ComposerChoice key={option.id} label={option.name || option.id} value={option.currentValue} icon={<Cpu size={12} aria-hidden />} options={option.options.map((choice) => ({ value: choice.value, label: choice.name || choice.value, description: choice.description }))} onChange={(value) => onSelectConfigOption(option.id, value)} disabled={modelDisabled} />)}
+        {variantOptions.map((option) => <ComposerChoice key={option.id} {...variantMenuProps(option)} icon={<Cpu size={12} aria-hidden />} />)}
         {speedExplicit && <ComposerChoice label="Speed" chipLabel={`Speed: ${currentSpeed.label}`} value={currentSpeed.id} icon={<Sparkles size={12} aria-hidden />} options={speedOptions.map((option) => ({ value: option.id, label: option.label, description: option.detail }))} onChange={onSelectSpeed} disabled={modelDisabled} />}
 
       </fieldset>
       <div className="flex shrink-0 items-center gap-2">
         {draftPending && <Tooltip label="You have unsent text in the composer"><span data-draft-indicator className="text-xs" style={{ color: 'var(--text-3)' }}>Draft</span></Tooltip>}
-        <ProviderAllowanceIndicator providerId={providerId} sourceProviderId={acp?.providerId} rateLimits={acp?.providerUsage?.rateLimits} running={Boolean(acp?.running)} />
+        <ProviderAllowanceIndicator providerId={providerId} executionHostId={executionHostId || 'local'} processing={running} sourceProviderId={acp?.providerId} rateLimits={acp?.providerUsage?.rateLimits} running={Boolean(acp?.running)} />
         <div ref={modelMenuRef} className="relative">
           <Tooltip label={selectorDisabled ? undefined : `Model · ${providerName} · ${currentModel.label} · ${runtimeStatusLabel}`}><Button
             ref={modelTriggerRef}

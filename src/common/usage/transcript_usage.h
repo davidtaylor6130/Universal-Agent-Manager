@@ -71,7 +71,8 @@ namespace uam::usage
 	std::optional<Record> ClaudeRecord(const nlohmann::json& event);
 
 	/// <summary>Normalize OpenCode disjoint token buckets; its saved cost is a model-price estimate.</summary>
-	std::optional<Record> OpenCodeRecord(const nlohmann::json& message, std::string_view session_id, std::string_view message_id, std::int64_t timestamp_ms);
+	/// <param name="no_tokens">Set when the row is well formed but used no tokens, such as a stopped or failed reply.</param>
+	std::optional<Record> OpenCodeRecord(const nlohmann::json& message, std::string_view session_id, std::string_view message_id, std::int64_t timestamp_ms, bool* no_tokens = nullptr);
 
 	/// <summary>Normalize Gemini saved message counts, with cached input and reasoning kept as subsets.</summary>
 	std::optional<Record> GeminiRecord(const nlohmann::json& message, std::string_view session_id);

@@ -239,6 +239,9 @@ namespace uam
 	    const std::filesystem::path& repository, const SvnGitMirrorRunner&);
 	/// The mirror a chat repository was cloned from, when it is one UAM owns under the data root; empty otherwise.
 	std::filesystem::path SvnGitMirrorOfChatRepository(const AppPathsForMirror&, const std::filesystem::path& repository, const SvnGitMirrorRunner&);
+	/// Whether SVN has, or may have, one of these commits of a mirror chat by the mirror's own records. The chat's references
+	/// can lack such a commit: after someone else's newer revision until the next Pull, or when SVN stored it differently.
+	bool SvnGitMirrorPublished(const AppPathsForMirror&, const std::filesystem::path& repository, const std::vector<std::string>& commits, const SvnGitMirrorRunner&);
 	/// Fetches the mirror's upstream and start refs into the chat repository: remote-tracking refs and ignore rules only.
 	bool RefreshSvnGitMirrorChatRepository(const std::filesystem::path& repository, const SvnGitMirrorRunner&, std::string& error);
 	std::string SvnGitMirrorRemoteRef(std::string_view svn_path);
@@ -280,6 +283,10 @@ namespace uam
 	/// One SVN ignore pattern as a Git exclude line (design note "Ignore rules"); empty when SVN could never match it.
 	/// `recursive` is for svn:global-ignores and the client list; `folder` is relative to the mirrored path.
 	std::string SvnIgnorePatternToGitExclude(std::string_view folder, std::string_view pattern, bool recursive);
+	/// svn:ignore, svn:global-ignores (own and inherited) and the client's list for a whole working copy, as Git exclude lines.
+	/// `propget` runs svn with those arguments in `working_copy` and returns its XML, empty when no path has the property.
+	std::vector<std::string> SvnIgnoreRulesAsGitExcludes(const std::filesystem::path& working_copy, const std::filesystem::path& svn_config,
+	    const std::function<std::string(std::vector<std::string>)>& propget);
 	/// `prefix` plus the SVN path with every segment percent-encoded, so any SVN folder name is a valid ref name.
 	std::string SvnPathToGitRef(std::string_view prefix, std::string_view svn_path);
 	/// `<data_root>/svn-mirrors/<hash>`; the URL's scheme and host are compared without regard to case.

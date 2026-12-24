@@ -10,6 +10,7 @@
 #include "app/host_load_integration.h"
 #include "common/config/settings_store.h"
 #include "common/config/svn_git_mirror_workspaces.h"
+#include "common/config/vcs_workspace_choices.h"
 #include "common/config/svn_repository_layout.h"
 #include "common/config/host_scoped_settings.h"
 #include "common/config/provider_availability.h"
@@ -1740,6 +1741,12 @@ void UamQueryHandler::HandleSetVcsSettings(CefRefPtr<CefBrowser> browser, const 
 	{
 		cb->Failure(400, "SVN through Git takes at most 64 absolute workspace folders."); return;
 	}
+	std::vector<VcsWorkspaceChoice> workspace_choices;
+	const bool has_workspace_choices = payload.contains("vcsWorkspaceChoices");
+	if (has_workspace_choices && !uam::vcs_choice::ParseChoices(payload["vcsWorkspaceChoices"], workspace_choices))
+	{
+		cb->Failure(400, "Each remembered choice needs an absolute workspace folder and either Git or SVN."); return;
+	}
 	const nlohmann::json* port_value = uam::nlohmann_json::FindStringField(payload, "gitPortMethod");
 	const std::string port_method = port_value ? port_value->get<std::string>() : std::string();
 	if (payload.contains("gitPortMethod") && (!port_value || (port_method != "patch" && port_method != "merge" && port_method != "squash")))
@@ -1752,6 +1759,11 @@ void UamQueryHandler::HandleSetVcsSettings(CefRefPtr<CefBrowser> browser, const 
 	    (payload.contains("gitSnapshotPlainFolders") && !snapshot_plain_folders))
 	{
 		cb->Failure(400, "Managed Git snapshot settings must be booleans."); return;
+	}
+	const std::optional<bool> rollback_undo_commits = uam::nlohmann_json::BoolFieldStrict(payload, "gitRollbackUndoCommits");
+	if (payload.contains("gitRollbackUndoCommits") && !rollback_undo_commits)
+	{
+		cb->Failure(400, "Undoing commits on rollback must be a boolean."); return;
 	}
 	const std::optional<bool> automatic_worktree = uam::nlohmann_json::BoolFieldStrict(payload, "gitAutoWorktree");
 	const nlohmann::json* base_value = uam::nlohmann_json::FindStringField(payload, "gitDefaultBaseBranch");
@@ -1788,10 +1800,12 @@ void UamQueryHandler::HandleSetVcsSettings(CefRefPtr<CefBrowser> browser, const 
 	if (automatic_worktree) m_app.settings.git_auto_worktree = *automatic_worktree;
 	if (snapshot_svn) m_app.settings.git_snapshot_svn = *snapshot_svn;
 	if (snapshot_plain_folders) m_app.settings.git_snapshot_plain_folders = *snapshot_plain_folders;
+	if (rollback_undo_commits) m_app.settings.git_rollback_undo_commits = *rollback_undo_commits;
 	if (pull_before_chat) m_app.settings.git_pull_before_chat = *pull_before_chat;
 	if (svn_update_before_chat) m_app.settings.svn_update_before_chat = *svn_update_before_chat;
 	if (has_svn_layouts) m_app.settings.svn_repository_layouts = std::move(svn_layouts);
 	if (has_mirror_workspaces) m_app.settings.svn_git_mirror_workspaces = std::move(mirror_workspaces);
+	if (has_workspace_choices) m_app.settings.vcs_workspace_choices = std::move(workspace_choices);
 	if (port_value) m_app.settings.git_port_method = port_method == "merge" ? GitPortMethod::Merge : port_method == "squash" ? GitPortMethod::Squash : GitPortMethod::Patch;
 	if (base_value) m_app.settings.git_default_base_branch = base_branch;
 	if (cleanup_enabled) m_app.settings.worktree_cleanup_enabled = *cleanup_enabled;

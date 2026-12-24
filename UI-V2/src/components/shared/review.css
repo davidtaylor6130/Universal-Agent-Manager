@@ -338,6 +338,28 @@
   font-size: var(--fs-xs);
 }
 
+/* A recorded move needs a second line: both folders share the row's width, and each gives way in its middle. */
+.uam-rv-file[data-moved] { height: 44px; }
+.uam-rv-file[data-moved] .uam-rv-file__open { align-content: center; row-gap: 2px; }
+
+.uam-rv-file__move {
+  display: grid;
+  grid-column: 2 / -1;
+  grid-row: 2;
+  grid-template-columns: minmax(0, max-content) auto minmax(0, max-content);
+  justify-content: start;
+  column-gap: 6px;
+  color: var(--text-3);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  white-space: nowrap;
+}
+
+.uam-rv-file__folder { display: flex; min-width: 0; }
+.uam-rv-file__folder > span { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.uam-rv-file__folder > [data-part] { flex-shrink: 1000; min-width: 2ch; }
+.uam-rv-file__folder > [data-part="start"] { flex-shrink: 1000000; }
+
 /* Stats cell is a fixed width so bars and +/- columns line up down the list. */
 .uam-rv-file__stat {
   display: flex;
@@ -454,6 +476,15 @@
 
 .uam-rv-row .uam-rv-check { margin-top: 0; }
 .uam-rv-check:disabled { cursor: not-allowed; }
+/* The system's own disabled box all but disappears on dark surfaces. */
+.uam-rv-check:disabled:not(:checked) {
+  appearance: none;
+  width: 13px;
+  height: 13px;
+  background: var(--surface-up);
+  border: 1px solid var(--text-3);
+  border-radius: 3px;
+}
 
 .uam-rv-selectbar {
   display: flex;

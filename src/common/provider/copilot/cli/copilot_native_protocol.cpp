@@ -1,6 +1,7 @@
 #include "common/provider/copilot/cli/copilot_cli_provider_runtime.h"
 #include "common/security/permission_change_log.h"
 #include "common/provider/copilot/cli/copilot_child_lifecycle.h"
+#include "common/provider/copilot/cli/copilot_event_receipts.h"
 #include "common/provider/copilot/cli/copilot_mcp_presentation.h"
 #include "common/provider/copilot/cli/copilot_managed_read_policy.h"
 
@@ -332,10 +333,7 @@ bool AcceptEvent(AcpSessionState& session, const ChatSession& chat, const nlohma
 	if (id.empty()) return true;
 	nlohmann::json& seen = session.copilot_native_state["events"];
 	if (!seen.is_object()) seen = nlohmann::json::object();
-	if (seen.contains(id)) return false;
-	const std::string receipt = session.session_id + ":" + id;
-	for (const Message& message : chat.messages)
-		if (std::ranges::find(message.provider_event_ids, receipt) != message.provider_event_ids.end()) return false;
+	if (seen.contains(id) || uam::copilot::receipts::Contains(session, chat, id)) return false;
 	// Durable content receipts remain in their owning message when the bounded
 	// in-memory cache rotates, including after a controller restart before ACK.
 	if (seen.size() >= 16384) seen.clear();
@@ -1061,9 +1059,7 @@ void RecordEventReceipt(AcpSessionState& session, ChatSession& chat, const nlohm
 	if (!target && owner != session.tool_call_message_indices.end() && owner->second >= 0 && owner->second < static_cast<int>(chat.messages.size()))
 		message = &chat.messages[static_cast<std::size_t>(owner->second)];
 	if (message == nullptr) return;
-	const std::string receipt = session.session_id + ":" + id;
-	if (std::ranges::find(message->provider_event_ids, receipt) == message->provider_event_ids.end())
-		message->provider_event_ids.push_back(receipt);
+	uam::copilot::receipts::Record(session, chat, *message, id, Text(event, "type"));
 }
 
 void AppendTrackedToolEvent(AcpSessionState& session, const std::string& id)
@@ -2130,7 +2126,7 @@ bool CopilotCliProviderRuntime::OnAcpHandleMessage(uam::AppState& app, uam::AcpS
 	{
 		const auto id = Text(event, "id");
 		const auto seen = JsonObjectValue(session.copilot_native_state, "events");
-		const bool recorded = !id.empty() && (seen.contains(id) || std::ranges::any_of(chat.messages, [&](const Message& row) { return std::ranges::find(row.provider_event_ids, session.session_id + ":" + id) != row.provider_event_ids.end(); }));
+		const bool recorded = !id.empty() && (seen.contains(id) || uam::copilot::receipts::Contains(session, chat, id));
 		if (!recorded)
 			InvalidateSavedImageEvidence(session, "The Copilot model or session changed before the images were sent; retry the saved message.");
 	}
@@ -2337,6 +2333,8 @@ bool CopilotCliProviderRuntime::OnAcpHandleMessage(uam::AppState& app, uam::AcpS
 			// background agent, and the send can still be rejected afterwards.
 			if (Flag(session.copilot_native_state, "sendAccepted")) (void)ConfirmTurnInputReceived(session, chat);
 		}
+		uam::copilot::receipts::SettlePartials(session, chat);
+		(void)uam::copilot::receipts::DropSettledPartials(session, chat);
 		CompletePromptTurnAndHandleGoalLoop(app, session, chat, kAcpLifecycleReady, browser, !cancelled);
 		(void)FlushAutoRoutingRefresh(session, chat);
 		if (browser) uam::PushStreamDone(browser, chat.id);
@@ -2405,6 +2403,8 @@ bool CopilotCliProviderRuntime::OnAcpHandleMessage(uam::AppState& app, uam::AcpS
 bool CopilotCliProviderRuntime::OnAcpPollNativeModelOptions(uam::AppState& app, uam::AcpSessionState& session,
     ChatSession& chat) const
 {
+	if (!session.processing) uam::copilot::receipts::SettlePartials(session, chat);
+	if (uam::copilot::receipts::DropSettledPartials(session, chat)) ScheduleChatSave(app, chat);
 	const bool policy_changed = uam::copilot::managed_read::Poll(app, session, chat);
 	const bool images_changed = PollSavedImageEvidence(app, session, chat) || policy_changed;
 	auto* routing = AutoRoutingState(session);

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""The native runner service must survive bridges that close first and requests it cannot answer, keep its descriptors out of the processes it starts, and never hang on a socket nobody serves."""
+"""The native runner service must survive bridges that close first and requests it cannot answer, keep its descriptors out of the processes it starts, keep saved output through a cleaned temporary folder, outlast a handle shortage, and never hang on a socket nobody serves."""
 import argparse
 import base64
 import json
 import os
 import pathlib
+import resource
 import shutil
 import socket
 import struct
@@ -253,6 +254,113 @@ def check_thread_limit_keeps_sessions(runner, directory):
             service.wait()
 
 
+def check_output_survives_a_cleaned_temporary_folder(runner, directory):
+    """The system cleans its temporary folder while a helper runs for weeks; saved output and later starts must not notice."""
+    directory = directory / "own"  # Holds only this helper's output folder.
+    temporary, path, log = directory / "tmp", str(directory / "o.sock"), directory / "output.log"
+    temporary.mkdir(parents=True)
+    with log.open("wb") as errors:
+        service = subprocess.Popen([str(runner), "serve", "--socket", path], stdin=subprocess.DEVNULL, stderr=errors,
+                                   env={**os.environ, "TMPDIR": str(temporary)})
+    try:
+        deadline = time.monotonic() + 10
+        while not listening(path):
+            assert service.poll() is None and time.monotonic() < deadline, "Runner service did not start."
+            time.sleep(0.01)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as bridge, bridge.makefile("rb") as replies:
+            bridge.connect(path)
+
+            def request(kind, session, **fields):
+                body = json.dumps({"id": kind, "type": kind, "sessionId": session, "controlToken": "token", **fields}).encode()
+                bridge.sendall(struct.pack(">I", len(body)) + body)
+                reply = json.loads(replies.read(struct.unpack(">I", replies.read(4))[0]))
+                assert reply.get("ok"), f"{kind} failed: {reply}"
+                return reply["result"]
+
+            def output(session):
+                data = b""
+                while (poll := request("process.poll", session))["running"] or poll["stdoutBase64"]:
+                    data += base64.b64decode(poll["stdoutBase64"])
+                    assert time.monotonic() < deadline + 10, "The started process never finished."
+                    time.sleep(0.02)
+                return data
+
+            request("process.start", "before", cwd=str(directory), argv=["/bin/sh", "-c", "printf early; read reply; printf late"])
+            (spool,) = directory.glob("uam-runner-spool-*")
+            assert spool.stat().st_mode & 0o777 == 0o700, "The saved output is not private."
+            shutil.rmtree(temporary)
+            request("process.write", "before", dataBase64="Cg==")
+            assert output("before") == b"earlylate", "Output was lost with the temporary folder."
+            shutil.rmtree(spool)
+            request("process.start", "after", cwd=str(directory), argv=["/bin/sh", "-c", "printf again"])
+            assert output("after") == b"again", "A removed output folder was not recreated."
+            for session in ("before", "after"):
+                request("process.remove", session)
+        assert subprocess.run([str(runner), "stop", "--socket", path], timeout=15).returncode == 0
+        service.wait(timeout=15)
+        assert not list(directory.glob("uam-runner-spool-*")), "A stopped helper left its output folder."
+    finally:
+        if service.poll() is None:
+            service.kill()
+            service.wait()
+
+
+def check_handle_shortage_keeps_sessions(runner, directory):
+    """Out of file handles, new bridges wait; the helper and the processes it owns keep running."""
+    path, log = str(directory / "h.sock"), directory / "handles.log"
+    with log.open("wb") as errors:
+        service = subprocess.Popen([str(runner), "serve", "--socket", path], stdin=subprocess.DEVNULL, stderr=errors)
+    waiting = []
+    try:
+        deadline = time.monotonic() + 10
+        while not listening(path):
+            assert service.poll() is None and time.monotonic() < deadline, "Runner service did not start."
+            time.sleep(0.01)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as bridge, bridge.makefile("rb") as replies:
+            bridge.connect(path)
+
+            def exchange(client, frames, kind, **fields):
+                body = json.dumps({"id": kind, "type": kind, "sessionId": "owner", "controlToken": "token", **fields}).encode()
+                client.sendall(struct.pack(">I", len(body)) + body)
+                header = frames.read(4)
+                assert len(header) == 4, f"The helper ended on {kind} (exit {service.poll()})."
+                reply = json.loads(frames.read(struct.unpack(">I", header)[0]))
+                assert reply.get("ok"), f"{kind} failed: {reply}"
+                return reply["result"]
+
+            exchange(bridge, replies, "process.start", cwd=str(directory), argv=["/bin/cat"])
+            exchange(bridge, replies, "process.write", dataBase64=base64.b64encode(b"first ").decode())
+            handles = [int(name) for name in os.listdir(f"/proc/{service.pid}/fd")]
+            resource.prlimit(service.pid, resource.RLIMIT_NOFILE, (max(handles) + 1, resource.prlimit(service.pid, resource.RLIMIT_NOFILE)[1]))
+            for _ in range(3):
+                waiting.append(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+                waiting[-1].connect(path)
+            time.sleep(1)
+            assert service.poll() is None, f"The helper ended for want of a handle (exit {service.returncode})."
+            exchange(bridge, replies, "process.write", dataBase64=base64.b64encode(b"second").decode())  # The bridge that was served before still is.
+            assert log.read_text().count("short of handles") == 1, "The shortage was not logged once."
+
+            limit = resource.prlimit(service.pid, resource.RLIMIT_NOFILE)[1]
+            resource.prlimit(service.pid, resource.RLIMIT_NOFILE, (limit, limit))
+            waiting[-1].settimeout(10)
+            with waiting[-1].makefile("rb") as frames:
+                output = b""
+                while output != b"first second":
+                    output += base64.b64decode(exchange(waiting[-1], frames, "process.poll")["stdoutBase64"])
+                    assert time.monotonic() < deadline + 10, f"A waiting bridge read {output} from the owned process afterwards."
+                    time.sleep(0.02)
+            exchange(bridge, replies, "process.stop")
+            exchange(bridge, replies, "process.remove")
+        assert subprocess.run([str(runner), "stop", "--socket", path], timeout=15).returncode == 0
+        service.wait(timeout=15)
+    finally:
+        for client in waiting:
+            client.close()
+        if service.poll() is None:
+            service.kill()
+            service.wait()
+
+
 def check_unserved_socket_cannot_hang(runner, directory):
     """A listener nobody accepts on, as a dead service leaves in a process it started, must not hold stop, bridge or start, and start replaces it."""
     path = str(directory / "u.sock")
@@ -318,6 +426,8 @@ def verify(runner):
                 check_unserved_socket_cannot_hang(runner, directory)
                 check_children_reach_exec_safely(runner, directory)
                 check_thread_limit_keeps_sessions(runner, directory)
+                check_output_survives_a_cleaned_temporary_folder(runner, directory)
+                check_handle_shortage_keeps_sessions(runner, directory)
             assert subprocess.run([str(runner), "stop", "--socket", path], timeout=15).returncode == 0
             service.wait(timeout=15)
         finally:

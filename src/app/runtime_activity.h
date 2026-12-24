@@ -89,7 +89,7 @@ inline bool CliTerminalHasPendingWork(const CliTerminalState& terminal, double n
 /// Output a poll left unread: bytes over its per-poll budget, or complete lines it had no time to handle.
 inline bool AcpSessionHasUnreadOutput(const AcpSessionState& session)
 {
-	return session.stdout_poll_pending || session.stderr_poll_pending || session.stdout_buffer.find('\n') != std::string::npos;
+	return session.stdout_poll_pending || session.stderr_poll_pending || FindBufferedAcpNewline(session) != std::string::npos;
 }
 
 /// <summary>

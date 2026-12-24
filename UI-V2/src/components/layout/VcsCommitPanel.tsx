@@ -1,9 +1,12 @@
-import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
+import { sessionById } from '../../utils/sessionIndex'
+import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { ArrowDownToLine, ArrowUpFromLine, Ban, CheckCircle2, Info, ChevronRight, Circle, ExternalLink, FileCheck2, FolderGit2, FolderOpen, GitBranch, GitCommitHorizontal, GitMerge, Globe, History, LoaderCircle, MessageSquareDiff, PanelRightClose, RotateCw, Sparkles, TriangleAlert, Undo2, Download } from 'lucide-react'
 import { useAppStore, type VcsChangedFile, type VcsCommitStatus, type VcsType } from '../../store/useAppStore'
 import type { SvnMirrorCommit, SvnMirrorState, VcsMergeSource, VcsOpenInAction, VcsResolveChoice, VcsUpdateResult } from '../../store/cpp/types'
 import { createRequestId } from '../../ipc/cefBridge'
+import { VcsFollowChoice, useVcsFollowKey } from '../shared/VcsFollowChoice'
 import { Button, ConfirmDialog, Dialog, IconButton, MenuItem, MenuSelect, Notice, Presence, RowButton, SectionHeader, Tab, Tabs, Tooltip, ViewportMenu, usePresence } from '../ui'
+import { CopyTextButton } from '../chat/StatusHelpers'
 import { RepositoryDiffDialog } from '../shared/RepositoryDiffDialog'
 import { MERGE_TRACKING_LABEL, MERGE_TRACKING_NAME, MERGE_TRACKING_PROPERTY, MERGE_TRACKING_STAT, MERGE_TRACKING_TOOLTIP, MergeTrackingMark, isSvnMergeTrackingRow } from '../shared/svnMergeTracking'
 import { RecordedChatEdits } from './RecordedChatEdits'
@@ -232,11 +235,27 @@ const RESOLVE_CHOICES: { accept: VcsResolveChoice; label: string; tone: 'primary
   },
 ]
 
+/** Closes an open menu on a press outside it; a press on its own button is left to that button. */
+function useOutsidePress(open: boolean, triggerRef: RefObject<HTMLElement>, onClose: () => void) {
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
+  useEffect(() => {
+    if (!open) return
+    const onMouseDown = (event: MouseEvent) => {
+      if (event.target instanceof Element && (event.target.closest('[data-viewport-menu]') || triggerRef.current?.contains(event.target))) return
+      onCloseRef.current()
+    }
+    document.addEventListener('mousedown', onMouseDown)
+    return () => document.removeEventListener('mousedown', onMouseDown)
+  }, [open, triggerRef])
+}
+
 /** Resolve menu for one conflicted row; the panel owns the confirmation so it outlives the menu. */
 function ConflictActions({ file, kind, disabledReason, onChoose }: { file: VcsChangedFile; kind: ConflictKind; disabledReason: string; onChoose: (accept: VcsResolveChoice) => void }) {
   const [open, setOpen] = useState(false)
   const triggerRef = useRef<HTMLButtonElement>(null)
   const presence = usePresence(open)
+  useOutsidePress(open, triggerRef, () => setOpen(false))
   const name = file.path.split(/[\\/]/).pop() || file.path
   const menuId = useId()
   const choices = kind === 'tree' ? RESOLVE_CHOICES.filter((choice) => choice.accept === 'working') : RESOLVE_CHOICES
@@ -321,8 +340,11 @@ function OpenInActions({ chatId, vcsType, onError }: { chatId: string; vcsType: 
   // The menu opens leftwards from the button, so it may use only the panel's width to the button's left.
   const [maxWidth, setMaxWidth] = useState(420)
   const latestRequestRef = useRef(0)
+  const menuRef = useRef<HTMLDivElement>(null)
+  const placeholderFocusedRef = useRef(false)
   const triggerRef = useRef<HTMLButtonElement>(null)
   const presence = usePresence(open)
+  useOutsidePress(open, triggerRef, () => setOpen(false))
   const menuId = useId()
   const toggle = () => {
     if (open) { setOpen(false); return }
@@ -333,13 +355,24 @@ function OpenInActions({ chatId, vcsType, onError }: { chatId: string; vcsType: 
     setActions(null)
     setOpen(true)
     getVcsOpenIn(chatId, vcsType).then(
-      (read) => { if (latestRequestRef.current === request) setActions(read) },
+      (read) => {
+        if (latestRequestRef.current !== request) return
+        placeholderFocusedRef.current = menuRef.current?.contains(document.activeElement) ?? false
+        setActions(read)
+      },
       (error: unknown) => {
         if (latestRequestRef.current !== request) return
         setOpen(false)
         onError(error instanceof Error && error.message ? error.message : 'Failed to read where this repository can be opened.')
       })
   }
+  // The actions replace the "Reading…" row that held focus; without this the arrow keys and Escape would stop working.
+  useEffect(() => {
+    if (!actions || !placeholderFocusedRef.current) return
+    placeholderFocusedRef.current = false
+    const items = [...menuRef.current?.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? []]
+    ;(items.find((item) => item.getAttribute('aria-disabled') !== 'true') ?? items[0])?.focus()
+  }, [actions])
   const choose = (action: VcsOpenInAction) => {
     setOpen(false)
     triggerRef.current?.focus()
@@ -359,6 +392,7 @@ function OpenInActions({ chatId, vcsType, onError }: { chatId: string; vcsType: 
     />
     {presence.mounted && (
       <ViewportMenu
+        ref={menuRef}
         anchorRef={triggerRef}
         align="end"
         id={menuId}
@@ -412,7 +446,7 @@ export function VcsCommitPanel() {
   const gitEnabled = useAppStore((s) => s.gitEnabled)
   const svnEnabled = useAppStore((s) => s.svnEnabled)
   const activeSessionId = useAppStore((s) => s.activeSessionId)
-  const session = useAppStore((s) => s.sessions.find((candidate) => candidate.id === s.activeSessionId) ?? null)
+  const session = useAppStore((s) => sessionById(s.sessions, s.activeSessionId) ?? null)
   const getVcsCommitStatus = useAppStore((s) => s.getVcsCommitStatus)
   const commitVcsChanges = useAppStore((s) => s.commitVcsChanges)
   const generateVcsCommitMessage = useAppStore((s) => s.generateVcsCommitMessage)
@@ -437,7 +471,11 @@ export function VcsCommitPanel() {
   const [mirrorAction, setMirrorAction] = useState<'pull' | 'publish' | null>(null)
   const [publish, setPublish] = useState<PublishDialog | null>(null)
   const latestMirrorStateRef = useRef(0)
-  const appliedMirrorStateRef = useRef(0)
+  // By chat and workspace: another chat's reads never make this one's reply look old.
+  const mirrorKey = JSON.stringify([activeSessionId, session?.workspaceDirectory, session?.workspaceWorktreeDirectory, session?.executionHostId])
+  const mirrorKeyRef = useRef(mirrorKey)
+  mirrorKeyRef.current = mirrorKey
+  const appliedMirrorStateRef = useRef(new Map<string, number>())
   const latestMirrorActionRef = useRef(0)
   // Cancel takes focus first, as in the other confirmations, so Enter never publishes by accident.
   const publishCancelRef = useRef<HTMLButtonElement>(null)
@@ -455,7 +493,7 @@ export function VcsCommitPanel() {
   const [notice, setNotice] = useState('')
   const [noticeTone, setNoticeTone] = useState<'success' | 'info' | 'warning' | 'error'>('error')
   // Extra lines under the notice, one each, such as externals an update could not reach.
-  const [noticeLines, setNoticeLines] = useState<string[]>([])
+  const [noticeLines, setNoticeLines] = useState<ReactNode[]>([])
   const [resolving, setResolving] = useState<{ chatId: string; path: string; kind: ConflictKind; accept: VcsResolveChoice; busy: boolean; error: string } | null>(null)
   const latestResolveRequestRef = useRef(0)
   const [updating, setUpdating] = useState(false)
@@ -496,8 +534,6 @@ export function VcsCommitPanel() {
     setGenerating(false)
     setCommitting(false)
     setConfirmingFolders(false)
-    latestMirrorStateRef.current += 1
-    appliedMirrorStateRef.current = latestMirrorStateRef.current
     latestMirrorActionRef.current += 1
     setMirror(null)
     setMirrorAction(null)
@@ -513,28 +549,31 @@ export function VcsCommitPanel() {
     setGenerating(false)
   }, [gitEnabled, svnEnabled])
 
-  /** Reads the chat's SVN-through-Git state; the newest read wins. */
   /** Reads the chat's SVN-through-Git state. A failed read (native refuses a second read in flight, or SVN is unreachable)
    * keeps the row as it was; only a reply that says the chat is not in this mode hides it. A newer reply wins over an older one. */
   const loadMirror = useCallback(async (): Promise<SvnMirrorState | null> => {
     const request = ++latestMirrorStateRef.current
     if (!activeSessionId) { setMirror(null); return null }
     const chatId = activeSessionId
+    const key = mirrorKeyRef.current
     const next = await getSvnMirrorState(chatId)
-    if (useAppStore.getState().activeSessionId !== chatId) return null
+    if (useAppStore.getState().activeSessionId !== chatId || mirrorKeyRef.current !== key) return null
     if (!next.ok) return next
-    if (request < appliedMirrorStateRef.current) return null
-    appliedMirrorStateRef.current = request
+    if (request < (appliedMirrorStateRef.current.get(key) ?? 0)) return null
+    appliedMirrorStateRef.current.set(key, request)
     setMirror(next.mirror ? next : null)
     return next
   }, [activeSessionId, getSvnMirrorState])
 
+  const vcsFollowKey = useVcsFollowKey()
   const refresh = useCallback(async (vcsType = selectedVcsType, includeLineStats = false) => {
     if (!activeSessionId) {
       setStatus(emptyStatus())
       setMirror(null)
       return
     }
+    // A reply for a chat the person has left calls this with that chat; the panel shows the chat they are in now.
+    if (useAppStore.getState().activeSessionId !== activeSessionId) return
     void loadMirror()
     const requestKey = `${activeSessionId}:${vcsType}:${Date.now()}`
     latestStatusRequestRef.current = requestKey
@@ -559,7 +598,7 @@ export function VcsCommitPanel() {
         setSelectedFiles((current) => stillCommittable(current, detailed))
       }
     }
-  }, [activeSessionId, getVcsCommitStatus, loadMirror, selectedVcsType, session?.workspaceDirectory, session?.workspaceWorktreeDirectory, session?.executionHostId, gitEnabled, svnEnabled])
+  }, [activeSessionId, getVcsCommitStatus, loadMirror, selectedVcsType, session?.workspaceDirectory, session?.workspaceWorktreeDirectory, session?.executionHostId, gitEnabled, svnEnabled, vcsFollowKey])
 
   useEffect(() => {
     void refresh()
@@ -857,6 +896,7 @@ export function VcsCommitPanel() {
       : target.mode === 'commit' ? `Merge committed to SVN${result.revision ? ` as r${result.revision}` : ''}.${known?.reintegrate ? ` ${known.source} can now be deleted, or kept for reference; UAM does not delete it.` : ''}`
       : skipped.length > 0 ? `This merge is not complete. SVN left out ${skipped.length} incoming path${skipped.length === 1 ? '' : 's'}, because something it does not track is already there. Abort the merge, move what is in the way, then merge again.`
       : result.conflicts ? `Merging ${target.branch} stopped with conflicts. Resolve them and commit, or abort the merge.`
+      : result.upToDate ? `${into} is already up to date with ${target.branch}. Nothing was merged.`
       : svn ? `Merged ${target.branch} into ${into}. Commit the merge to record it in SVN; nothing has reached the server yet.`
       : `Merged ${target.branch} into ${into}. Nothing was pushed.`)
     setNoticeLines(skipped.length > 0 ? skipped : result.conflicts ? result.conflictedFiles : remaining)
@@ -887,8 +927,17 @@ export function VcsCommitPanel() {
       setTitle('')
       setDescription('')
     }
-    setNoticeTone('success')
+    // Git leaves a submodule's folder on its old commit, and committing that row next would undo the merged update.
+    const submodules = result.remainingFiles ?? []
+    setNoticeTone(submodules.length > 0 ? 'warning' : 'success')
     setNotice(`Merge committed${result.revision ? ` as ${result.revision}` : ''}. Nothing was pushed.`)
+    setNoticeLines(submodules.length === 0 ? [] : [
+      submodules.length === 1 ? 'This submodule does not match the merge:' : 'These submodules do not match the merge:',
+      ...submodules.map((folder) => <code>{folder}</code>),
+      'Before the next commit, run:',
+      <span className="flex items-center gap-1"><code className="rounded-md px-1" style={{ background: 'var(--surface-up)' }}>git submodule update</code><CopyTextButton size="sm" text="git submodule update" label="Copy command" title="Copy command" /></span>,
+      `If you moved ${submodules.length === 1 ? 'it' : 'one'} yourself, commit it first.`,
+    ])
     setHistoryEpoch((epoch) => epoch + 1)
     await refresh(selectedVcsType, true)
   }
@@ -1018,8 +1067,12 @@ export function VcsCommitPanel() {
             executionHostId={session?.executionHostId}
           />
         ) : <p className="px-3 py-3 text-xs">Select a chat to review recorded edits.</p>
+      ) : status.conflict?.follow === '' ? (
+        /* Neither system is read before the choice, so there is no list and nothing to commit. */
+        <VcsFollowChoice key={activeSessionId} conflict={status.conflict} executionHostId={session?.executionHostId} inPanel />
       ) : <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
         <div className="shrink-0 px-3 pt-3">
+          <VcsFollowChoice key={activeSessionId} conflict={status.conflict} executionHostId={session?.executionHostId} inPanel />
           {(status.warning || status.error || notice) && (
             /* .uam-rv-alert resets margins, so the gap to the branch row is set here. */
             <div role="status" className="uam-rv-alert flex items-start gap-2" style={{ marginBottom: 'var(--sp-3)', background: `var(--${shownTone}-dim)`, border: '1px solid var(--border)', color: 'var(--text)' }}>
@@ -1029,7 +1082,7 @@ export function VcsCommitPanel() {
                 : <TriangleAlert size={14} aria-hidden className="mt-0.5 shrink-0" style={{ color: `var(--${shownTone})` }} />}
               <span>
                 {notice || status.error || status.warning}
-                {notice && noticeLines.map((line) => <span key={line} className="block">{line}</span>)}
+                {notice && noticeLines.map((line, index) => <span key={index} className="block">{line}</span>)}
               </span>
             </div>
           )}

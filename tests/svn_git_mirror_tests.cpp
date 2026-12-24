@@ -1502,6 +1502,14 @@ namespace
 		const std::string first = published.published[0].first;
 		Check(Trimmed(SvnMessage(f, 3)) == "One\nUAM-Git-Commit: " + first, "one trailer line is the only change to the message: " + SvnMessage(f, 3));
 		Check(Trimmed(f.MirrorGit(published, {"rev-parse", published.upstream_ref})) == published.published[1].first, "the trailer maps the revisions to the chat's commits");
+		// A new branch's copy carries its trailer on a line of its own too. No argument holds a line break: Windows would drop it.
+		const fs::path branching = f.ChatWorktree(mirror, "chat/branched");
+		ChatCommit(f, branching, {{"three.txt", "3\n"}}, "Three");
+		f.log.clear();
+		const auto branched = Publish(f, "chat/branched", {uam::SvnGitMirrorRequester::Person}, "branches/branched");
+		Check(branched.ok && branched.copy_revision == 5, "the branch is created without the property: " + branched.error);
+		Check(Trimmed(SvnMessage(f, 5)).ends_with("\nUAM-Git-Branch: chat/branched"), "the copy's trailer has its own line: " + SvnMessage(f, 5));
+		Check(std::none_of(f.log.begin(), f.log.end(), [](const std::string& line) { return line.starts_with("svn ") && line.find('\n') != std::string::npos; }), "svn gets no line break in an argument");
 		std::cout << "PASS: PublishFallsBackWhenAHookRefusesRevisionProperties\n";
 	}
 
@@ -1700,6 +1708,12 @@ namespace
 		Check(Trimmed(f.Git({"rev-parse", "refs/remotes/svn/trunk"}, repository)) == Trimmed(f.Git({"rev-parse", "HEAD"}, worktree)), "the chat sees its own commit upstream");
 		state = uam::ReadSvnGitMirrorChatState(f.Scope(), repository, "uam/chat-1", f.runner);
 		Check(state.ok && state.commits.empty(), "nothing is left to publish");
+		// The mirror's own records name a published commit even when the chat's references do not show it.
+		const std::string sent = published.published[0].first;
+		Check(uam::SvnGitMirrorPublished({f.data}, repository, {sent}, f.runner) && !uam::SvnGitMirrorPublished({f.data}, repository, {shown}, f.runner), "a published commit is known by the mirror's record");
+		LeavePublishInProgress(published, "trunk", shown, 4, "awaiting-pull");
+		Check(uam::SvnGitMirrorPublished({f.data}, repository, {shown}, f.runner), "so is one that waits for a pull");
+		fs::remove(published.git_dir.parent_path() / "publish-journal.json");
 		const auto plain = uam::ReadSvnGitMirrorChatState(f.Scope(), f.root, "main", f.runner);
 		Check(plain.ok && !plain.mirror, "a folder that is no chat repository is not in the mode");
 		std::cout << "PASS: MirrorChatWorksInItsOwnCloneAndPublishesWhatWasShown\n";
