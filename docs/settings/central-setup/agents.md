@@ -16,7 +16,7 @@ Built-in definitions are read-only; custom definitions can be created, edited or
 
 ## Agent permissions
 
-The agent editor and step 2 of the first-agent guide show every choice openly, without menus: two columns where they fit, one in a narrow window. The ready-made permissions come first, one chosen at a time, each with a tick mark, name and short explanation. The same limits follow, spelled out so they can be changed. A Custom row appears only while the limits match no ready-made choice.
+The agent editor and step 2 of the first-agent guide show every choice openly, without menus: two columns where they fit, one in a narrow window. The ready-made permissions come first, one chosen at a time, each with a tick mark, name and short explanation. The same limits follow, spelled out so they can be changed. A Custom row appears once the limits match no ready-made choice. Choosing a ready-made one replaces them, but Custom stays while the editor is open and brings them back.
 
 | Choice | What the agent may do |
 | --- | --- |
@@ -34,7 +34,7 @@ The Git, SVN and No commands choices limit shell commands, not file edits: edits
 
 **Allowed commands** and **Denied commands** have a tick box for each command group, with example commands, and a text box that holds any other [command pattern](../../providers/permissions/rules.md#allow-rules-and-matching) as one line each. A list UAM would refuse shows its reason and blocks saving. The hint under Allowed commands says whether any command, only the listed ones or none can run. **Reads outside the workspace** follows the [Permission rules](../permission-rules.md) switch, or lets [AI Review](../../providers/permissions/ai-review.md#reads-outside-the-workspace) judge them, or always asks, for this agent only; an agent file stores the choice as `outsideReads: review` or `outsideReads: ask`. A delegated run asks when any agent above it is set to ask.
 
-An agent that no chat could start is not saved. This is one with command limits and no file changes, or with command limits this computer or build cannot hold. The warning under Permissions explains it, **Save agent** (and **Next** in the guide) is off, and the line beside it gives the short reason. An agent saved earlier in that state still opens and can be fixed. The softer note that an agent starts only in a local Copilot CLI chat does not stop saving.
+An agent that no chat could start is not saved. This is one with command limits and no file changes, or with command limits this computer, build or setup cannot hold. The editor asks what a launch would: Copilot has to be set to Prefer UAM, with its own Shared setup and Central Setup off. Saving Defaults turns Central Setup on, so an agent with command limits that is still being edited can no longer be saved, also when both are saved on leaving the page. The warning under Permissions explains it, **Save agent** (and **Next** in the guide) is off, and the line beside it gives the short reason. An agent saved earlier in that state still opens and can be fixed. An agent imported from a read-only source cannot be given file changes, so it is only told to remove its command limits. The softer note that an agent starts only in a local Copilot CLI chat does not stop saving.
 
 The agent store, the read-only view of a workspace agent and the desktop agent pickers show the limits by name. Changes apply to new chats.
 

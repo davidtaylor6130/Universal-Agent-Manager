@@ -1891,8 +1891,10 @@ void UamQueryHandler::HandleListAgentDefinitions(CefRefPtr<CefBrowser>, const nl
 		}
 	}
 	// Copilot CLI is the one provider route that can keep command limits; the editor says when this computer cannot use it.
-	const std::string limits_refusal = uam::AgentDefinitionService::CommandLimitsRouteRefusal(uam::provider_ids::kCopilotCli,
-	    m_app.settings.central_provider_configuration.enabled ? "uam-central-native-setup" : uam::AgentDefinitionService::ExecutionCapabilityForProvider(uam::provider_ids::kCopilotCli), true);
+	const std::string copilot = uam::provider_ids::kCopilotCli;
+	const std::string limits_refusal = uam::AgentDefinitionService::CommandLimitsRouteRefusal(copilot,
+	    uam::AgentDefinitionService::LaunchExecutionCapability(m_app.settings, copilot, std::string(uam::execution_hosts::kLocalHostId),
+	        uam::AgentDefinitionService::ExecutionCapabilityForProvider(copilot)), true);
 	cb->Success(nlohmann::json{{"agents", std::move(agents)}, {"errors", std::move(errors)}, {"commandLimitsRunHere", limits_refusal.empty()}}.dump());
 }
 

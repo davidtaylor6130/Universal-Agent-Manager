@@ -10,7 +10,7 @@ import { failureDetail, reportAppFailure, reportAppNotice } from '../../utils/ap
 import { AGENT_SCOPE_LABEL, agentKey, listAgentDefinitions, type AgentDefinition } from './agentDefinitions'
 import { AgentPermissionFields } from './AgentPermissionFields'
 import { ChipAdd, ChipList, type ChipOption } from './ChipPicker'
-import { agentCommandListError, agentPermissionSummary, agentStartProblem, cleanCommandList } from '../../types/permissionRules'
+import { agentCommandListError, agentPermissionSummary, agentStartProblem, cleanCommandList, type AgentPermissions } from '../../types/permissionRules'
 import type { AgentDefinitionScope } from '../../store/useAppStore'
 
 const AGENT_NAME = /^[a-z0-9][a-z0-9_-]*$/
@@ -47,7 +47,7 @@ export const CentralProviderSettings = forwardRef<CentralProviderSettingsHandle,
   const [agentsLoaded, setAgentsLoaded] = useState(false)
   const [agentErrors, setAgentErrors] = useState<string[]>([])
   const [commandLimitsRunHere, setCommandLimitsRunHere] = useState(false)
-  const [editing, setEditing] = useState<{ draft: Agent; isNew: boolean; guideStep?: number } | null>(null)
+  const [editing, setEditing] = useState<{ draft: Agent; isNew: boolean; guideStep?: number; customLimits?: AgentPermissions } | null>(null)
   const [busy, setBusy] = useState(false)
   const [saving, setSaving] = useState<'defaults' | 'agent' | null>(null)
   const [pendingDelete, setPendingDelete] = useState<string | null>(null)
@@ -125,11 +125,20 @@ export const CentralProviderSettings = forwardRef<CentralProviderSettingsHandle,
   const nameError = !editing?.isNew ? '' : !draftId ? 'Enter a name.' : !AGENT_NAME.test(draftId) ? 'Use lowercase letters, numbers, - or _.' : agents.some(agent => agent.scope === 'global' && agent.id === draftId) ? `An agent named ${draftId} already exists.` : ''
   const commandError = editing ? agentCommandListError(editing.draft.allowCommands, true) || agentCommandListError(editing.draft.denyCommands, false) : ''
   // An agent no chat could start is not saved; one saved earlier still opens so it can be fixed.
-  const startError = editing ? agentStartProblem(editing.draft, commandLimitsRunHere)?.short ?? '' : ''
+  // Saving Defaults turns Central setup on, which ends the listed answer, so it is read again each time.
+  const limitsRunHere = () => commandLimitsRunHere && !useAppStore.getState().centralProviderConfiguration.enabled
+  const startError = editing ? agentStartProblem(editing.draft, limitsRunHere())?.short ?? '' : ''
   const agentBlocked = Boolean(nameError || commandError || startError)
   const agentDirty = Boolean(editing && !same(editing.draft, editingOriginal.current))
   const saveAgent = async () => {
     if (!editing || agentBlocked) return false
+    // The leave dialog saves Defaults first. Back in the editor, its footer says why this agent cannot start any more;
+    // the guide's first step has no such footer, so it moves on to its permissions.
+    if (agentStartProblem(editing.draft, limitsRunHere())) {
+      setPendingExit(null)
+      setEditing(current => current && (current.guideStep === 0 ? { ...current, guideStep: 1 } : current))
+      return false
+    }
     const { scope: _scope, ...fields } = editing.draft
     const draft = { ...fields, id: draftId, description: editing.draft.description.trim(), allowCommands: cleanCommandList(fields.allowCommands), denyCommands: cleanCommandList(fields.denyCommands), outsideReads: fields.outsideReads ?? '', isNew: editing.isNew }
     if (!await run(() => sendToCEF({ action: 'saveAgentDefinition', payload: draft }), `Agent ${draft.id} saved.`, 'agent')) return false
@@ -387,7 +396,7 @@ export const CentralProviderSettings = forwardRef<CentralProviderSettingsHandle,
                   <MenuSelect label="Used as" value={draft.mode} disabled={busy || builtIn} options={USED_AS.map(option => ({ value: option.value, label: option.label, description: option.detail }))} onChange={mode => set({ mode })} />
                 </SettingsField>
               </>}
-              {(!guided || guideStep === 1) && <AgentPermissionFields draft={draft} disabled={busy || builtIn} runHere={commandLimitsRunHere} onChange={set} />}
+              {(!guided || guideStep === 1) && <AgentPermissionFields draft={draft} disabled={busy || builtIn} runHere={limitsRunHere()} custom={editing.customLimits} onKeepCustom={customLimits => setEditing(current => current && { ...current, customLimits })} onChange={set} />}
               {(!guided || guideStep === 2) && <>
                 {guided && instructions}
                 <SettingsField label="Skills for this agent">
