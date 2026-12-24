@@ -3639,7 +3639,8 @@ namespace uam
 				(void)reset_index();
 				return result;
 			}
-			// Git writes the patch itself, so its size is not limited to what UAM can capture.
+			// The shell sends Git's output straight to the patch file, so its size is not limited to what UAM can capture. Git
+			// fails when it cannot write all of that output; with --output= it would report success on a full disk.
 			const std::filesystem::path patch_path = uam::paths::AbsolutePathNoThrow(PatchPathForChat(app, chat.id));
 			const std::string patch_argument = uam::shell::EscapeArg(uam::paths::Utf8PathString(patch_path));
 			const auto remove_patch = [&] { std::error_code ec; std::filesystem::remove(patch_path, ec); };
@@ -3661,7 +3662,7 @@ namespace uam
 					result.message = "Failed to write patch file.";
 					return false;
 				}
-				const ProcessExecutionResult written = RunCommand(BuildGitCommandInDirectory(worktree, "diff --binary --unified=3 --inter-hunk-context=0 --cached --output=" + patch_argument + " " + uam::shell::EscapeArg(base_ref)));
+				const ProcessExecutionResult written = RunCommand(BuildGitCommandInDirectory(worktree, "diff --binary --unified=3 --inter-hunk-context=0 --cached " + uam::shell::EscapeArg(base_ref) + " > " + patch_argument));
 				if (CommandSucceeded(written)) return true;
 				remove_patch();
 				result.message = CommandOutputAndErrorOr(written, "Git could not write the chat's changes as a patch.");
