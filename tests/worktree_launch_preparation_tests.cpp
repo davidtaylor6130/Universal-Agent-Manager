@@ -590,6 +590,7 @@ info)
         printf '%s\n' dir ;;
     *) exit 2 ;;
     esac ;;
+propget) printf '%s\n' '<properties/>' ;;
 status)
     if [ "$UAM_TEST_SVN_MODE" = status-failure ]; then printf '%s\n' "svn: E155037: Previous operation has not finished" >&2; exit 1; fi
     if [ -f "$UAM_TEST_SVN_ROOT/locked" ]; then printf '%s\n' '  L     .'; fi

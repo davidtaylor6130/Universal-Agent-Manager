@@ -67,6 +67,7 @@ constexpr std::string_view kActiveProviderIdKey = "active_provider_id";
 	constexpr std::string_view kGitAutoWorktreeKey = "git_auto_worktree";
 	constexpr std::string_view kGitSnapshotSvnKey = "git_snapshot_svn";
 	constexpr std::string_view kGitSnapshotPlainFoldersKey = "git_snapshot_plain_folders";
+	constexpr std::string_view kGitRollbackUndoCommitsKey = "git_rollback_undo_commits";
 	constexpr std::string_view kGitPortMethodKey = "git_port_method";
 	constexpr std::string_view kGitPullBeforeChatKey = "git_pull_before_chat";
 	constexpr std::string_view kGitDefaultBaseBranchKey = "git_default_base_branch";
@@ -715,6 +716,7 @@ bool SettingsStore::SaveInternal(const std::filesystem::path& settings_file, con
 		WriteBoolSetting(lines, kGitAutoWorktreeKey, normalized.git_auto_worktree);
 		WriteBoolSetting(lines, kGitSnapshotSvnKey, normalized.git_snapshot_svn);
 		WriteBoolSetting(lines, kGitSnapshotPlainFoldersKey, normalized.git_snapshot_plain_folders);
+		WriteBoolSetting(lines, kGitRollbackUndoCommitsKey, normalized.git_rollback_undo_commits);
 		WriteBoolSetting(lines, kGitPullBeforeChatKey, normalized.git_pull_before_chat);
 		WriteRawSetting(lines, kGitPortMethodKey, normalized.git_port_method == GitPortMethod::Merge ? "merge" : normalized.git_port_method == GitPortMethod::Squash ? "squash" : "patch");
 		WriteEncodedSetting(lines, kGitDefaultBaseBranchKey, normalized.git_default_base_branch);
@@ -1036,6 +1038,10 @@ SettingsLoadResult SettingsStore::LoadInternal(const std::filesystem::path& sett
 		else if (key == kGitSnapshotPlainFoldersKey)
 		{
 			settings.git_snapshot_plain_folders = uam::parse::BoolOr(value, settings.git_snapshot_plain_folders);
+		}
+		else if (key == kGitRollbackUndoCommitsKey)
+		{
+			settings.git_rollback_undo_commits = uam::parse::BoolOr(value, settings.git_rollback_undo_commits);
 		}
 		else if (key == kGitPortMethodKey)
 		{

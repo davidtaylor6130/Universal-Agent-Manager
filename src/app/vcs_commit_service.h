@@ -263,11 +263,14 @@ namespace uam
 		bool conflicts = false;
 		/// Workspace-relative paths left conflicted, when `conflicts` is set.
 		std::vector<std::string> conflicted_files;
+		/// Git: the current branch already held everything on the chosen branch, so nothing changed.
+		bool up_to_date = false;
 		/// The merge commit after a clean merge or a committed one; for an SVN Preview, the pinned repository revision.
 		std::string revision;
 		/// After an abort: tracked files that still differ from the commit before the merge. Git's abort keeps edits that
 		/// were never staged, such as a resolution in progress, so the person is told rather than told all is restored.
 		/// SVN: the person's own files that the abort kept and that are unversioned now.
+		/// After a committed Git merge: submodules whose folder is on another commit than the merge recorded.
 		std::vector<std::string> remaining_files;
 		/// Sources: where a merge goes (SVN: the working copy's repository path, Git: the current branch) and what it can merge from.
 		std::string target;
@@ -289,6 +292,8 @@ namespace uam
 	/// <summary>Why merging `ref` into the current branch would lose local files, naming them; empty when it would not. Git
 	/// silently replaces or deletes ignored files in a merge's way, so every merge UAM runs checks this first.</summary>
 	std::string GitMergeOverwriteRefusal(const VcsCommandRunner& run, const std::string& ref);
+	/// <summary>The same for resetting a worktree without tracked changes to `ref`.</summary>
+	std::string GitResetOverwriteRefusal(const VcsCommandRunner& run, const std::string& ref);
 
 	std::string VcsTypeToString(VcsType type);
 	VcsType VcsTypeFromString(std::string_view value);
@@ -313,7 +318,8 @@ namespace uam
 	class VcsCommitService
 	{
 	  public:
-		bool CaptureChatBaseline(const AppState& app, const ChatSession& chat, std::string* error_out = nullptr, std::stop_token cancellation = {}) const;
+		/// <summary>`storage_failed_out` tells a record UAM could not save, which a retry can fix, from a repository Git could not read.</summary>
+		bool CaptureChatBaseline(const AppState& app, const ChatSession& chat, std::string* error_out = nullptr, std::stop_token cancellation = {}, bool* storage_failed_out = nullptr) const;
 		VcsCommitStatus Status(const AppState& app, const ChatSession& chat, VcsType requested_type = VcsType::Git, bool include_line_stats = true, std::string_view comparison_ref = {}, bool context_only = false) const;
 		std::string Diff(const AppState& app, const ChatSession& chat, const std::string& path, VcsType type, std::string* error_out = nullptr, std::string_view comparison_ref = {}) const;
 		VcsCommitResult Commit(const AppState& app, const ChatSession& chat, VcsType type, const std::string& message, const std::vector<std::string>& files) const;

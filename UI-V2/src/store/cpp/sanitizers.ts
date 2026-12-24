@@ -27,6 +27,7 @@ import type {
   AcpPendingUserInput,
   AcpSecretRequest,
   AcpSvnPublishCard,
+  AcpPermissionArgument,
   AcpPermissionOption,
   AcpPlanEntry,
   AcpProviderUsage,
@@ -368,7 +369,7 @@ export function sanitizeTurnEvent(value: unknown): AcpTurnEvent | null {
       requestId: isString(value.requestId) ? value.requestId : undefined,
       tokensBefore: count(value.tokensBefore), tokensAfter: count(value.tokensAfter) }
   }
-  if (type === 'assistant_text' || type === 'thought' || type === 'context_compaction_summary') {
+  if (type === 'assistant_text' || type === 'thought' || type === 'context_compaction_summary' || type === 'session_replaced') {
     return {
       type,
       text: stringOr(value.text),
@@ -643,6 +644,10 @@ export function sanitizePermissionOption(value: unknown): AcpPermissionOption | 
   }
 }
 
+// All or nothing: a card that cannot show every argument falls back to its text.
+const isPermissionArgument = (value: unknown): value is AcpPermissionArgument =>
+  isRecord(value) && isString(value.name) && isString(value.value) && typeof value.nested === 'boolean'
+
 export function sanitizePendingPermission(value: unknown): AcpPendingPermission | null {
   if (value == null) return null
   if (!isRecord(value)) return null
@@ -659,6 +664,9 @@ export function sanitizePendingPermission(value: unknown): AcpPendingPermission 
     safetyTier: value.safetyTier === 'low' || value.safetyTier === 'medium' || value.safetyTier === 'high' ? value.safetyTier : undefined,
     safetyRequiresApproval: booleanOr(value.safetyRequiresApproval),
     ruleNotice: typeof value.ruleNotice === 'string' && value.ruleNotice.trim() ? value.ruleNotice.trim().slice(0, 300) : undefined,
+    ...(Array.isArray(value.arguments) && value.arguments.length > 0 && value.arguments.every(isPermissionArgument)
+      ? { summary: stringOr(value.summary), arguments: value.arguments.map(({ name, value: text, nested }) => ({ name, value: text, nested })) }
+      : {}),
     options: Array.isArray(value.options)
       ? value.options.flatMap((option) => {
           const sanitized = sanitizePermissionOption(option)
@@ -741,6 +749,7 @@ export function sanitizePendingUserInput(value: unknown): AcpPendingUserInput | 
   return {
     ...(secretRequest ? { secretRequest } : {}),
     ...(svnPublish ? { svnPublish } : {}),
+    ...(value.canDecline === true ? { canDecline: true } : {}),
     requestId,
     itemId: stringOr(value.itemId),
     status: stringOr(value.status),
@@ -1244,6 +1253,7 @@ export function sanitizeCppAcpSession(value: unknown): CppAcpSession | undefined
     waitIsStale: Boolean(value.waitIsStale),
     waitStaleReason: stringOr(value.waitStaleReason),
     waitSeconds: finiteNumberOr(value.waitSeconds, 0),
+    limitResetsAt: nonNegativeInteger(value.limitResetsAt) ?? 0,
     pendingPermission: sanitizePendingPermission(value.pendingPermission),
     pendingUserInput: sanitizePendingUserInput(value.pendingUserInput),
     providerUsage: sanitizeProviderUsage(value.providerUsage),
@@ -1340,6 +1350,7 @@ export function sanitizeCppChat(value: unknown): CppChat | null {
     modelId: normalizeAcpModelId(value.modelId),
     reviewerModelId: normalizeAcpModelId(value.reviewerModelId),
     reasoningEffort: normalizeCodexReasoningEffort(value.reasoningEffort),
+    ...(isRecord(value.providerOptionChoices) ? { providerOptionChoices: Object.fromEntries(Object.entries(value.providerOptionChoices).filter((entry): entry is [string, string] => isString(entry[1]))) } : {}),
     serviceTier: normalizeCodexServiceTier(value.serviceTier),
     serviceTierExplicit: booleanOr(value.serviceTierExplicit, normalizeCodexServiceTier(value.serviceTier) !== ''),
     approvalMode: normalizeAgentMode(value.approvalMode),
@@ -2076,7 +2087,9 @@ export function sanitizeProviderAvailability(value: unknown): ProviderAvailabili
     if (!isRecord(item) || typeof item.providerId !== 'string' || typeof item.executionHostId !== 'string' || typeof item.enabled !== 'boolean') return undefined
     const providerId = normalizeCliProviderIdAlias(item.providerId)
     const executionHostId = item.executionHostId.trim() || 'local'
-    if (!SUPPORTED_CLI_PROVIDER_IDS.includes(providerId) || !/^[a-zA-Z0-9_-]{1,64}$/.test(executionHostId)) return undefined
+    if (!/^[a-zA-Z0-9_-]{1,64}$/.test(executionHostId)) return undefined
+    // Native keeps switches for providers this build leaves out; one of those must not discard everyone else's.
+    if (!SUPPORTED_CLI_PROVIDER_IDS.includes(providerId)) continue
     entries.set(JSON.stringify([providerId, executionHostId]), { providerId, executionHostId, enabled: item.enabled })
   }
   return [...entries.values()]
@@ -2127,7 +2140,7 @@ export function sanitizeVoiceInputSettings(value: unknown): VoiceInputSettings {
 export function sanitizeVcsStorageSettings(value: unknown): Partial<VcsStorageSettings> {
   if (!isRecord(value)) return {}
   const settings: Partial<VcsStorageSettings> = {}
-  for (const key of ['gitAutoWorktree', 'gitSnapshotSvn', 'gitSnapshotPlainFolders', 'gitPullBeforeChat', 'svnUpdateBeforeChat', 'worktreeCleanupEnabled'] as const) {
+  for (const key of ['gitAutoWorktree', 'gitSnapshotSvn', 'gitSnapshotPlainFolders', 'gitRollbackUndoCommits', 'gitPullBeforeChat', 'svnUpdateBeforeChat', 'worktreeCleanupEnabled'] as const) {
     if (typeof value[key] === 'boolean') settings[key] = value[key]
   }
   const branch = sanitizeGitBaseBranch(value.gitDefaultBaseBranch)
@@ -2780,6 +2793,7 @@ export function sanitizeCppStatePatch(value: unknown): CppStatePatch | null {
     timers: value.timers !== undefined ? sanitizeTimers(value.timers) : undefined,
     shellActionNotification: value.shellActionNotification !== undefined ? stringOr(value.shellActionNotification) : undefined,
     statusLine: value.statusLine !== undefined ? stringOr(value.statusLine) : undefined,
+    deletionProgress: value.deletionProgress === null ? null : sanitizeDeletionProgress(value.deletionProgress),
     pendingDeletion: sanitizePendingDeletion(value.pendingDeletion),
   }
 }

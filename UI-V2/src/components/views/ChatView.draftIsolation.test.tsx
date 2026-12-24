@@ -81,8 +81,10 @@ describe('ChatView composer draft isolation (#1025)', () => {
     expect(renders.chatView).toBe(chatViewRenders)
     expect(renders.input).toBe(inputRenders + words.length - 1)
     expect(host.textContent).toContain('Transcript message 19')
+    // Saving the draft, which also follows every pause in typing, changes nothing that ChatView shows.
     act(() => window.dispatchEvent(new Event('pagehide')))
     expect(readChatComposerDraft(session.id).text).toBe(words)
+    expect(renders.chatView).toBe(chatViewRenders)
   })
 
   it('re-renders only the composer input while a message is typed after a leading skill token', () => {

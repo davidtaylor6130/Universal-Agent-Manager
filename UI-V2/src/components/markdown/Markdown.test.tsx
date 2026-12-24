@@ -2,6 +2,13 @@ import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { describe, expect, it, vi } from 'vitest'
 import { MarkdownContent, MarkdownTextBlock, MessageSkillTokensContext } from './Markdown'
+import { replaceInlineLatexSymbols, textParts } from './markdownParsing'
+
+// Every paragraph, heading and list item passes through this once each time it is parsed.
+vi.mock('./markdownParsing', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./markdownParsing')>()
+  return { ...actual, replaceInlineLatexSymbols: vi.fn(actual.replaceInlineLatexSymbols) }
+})
 
 ;(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
@@ -130,6 +137,58 @@ it('does not mount an empty markdown row and preserves long code without extra p
   } finally { act(() => root.unmount()) }
 })
 
+describe('long and growing text', () => {
+  const section = (index: number) => [
+    `## Part ${index}`, '', `Some prose with **bold** and \`code\` for part ${index}. `.repeat(6), '',
+    '- first item', '', '- second item after a gap', '  continued', '', '  still the second item', '',
+    '1. ordered', '', '2. ordered after a gap', '', '> quoted', '> twice', '', '> another quote', '',
+    '| Tool | Status |', '| --- | --- |', '| rg | ok |', '', '-', '', '1.', '', '\u00a0', 'After an odd blank line.', '', '',
+  ].join(index % 2 ? '\n' : '\r\n')
+  const text = Array.from({ length: 5 }, (_, index) => section(index)).join('')
+
+  it('draws the same page in parts as in one piece, wherever the cut falls and however far the text has grown', () => {
+    const host = document.createElement('div')
+    const root = createRoot(host)
+    const html = (content: string) => {
+      act(() => root.render(<div className="prose-msg"><MarkdownTextBlock text={content} blockKey="whole" chips={false} /></div>))
+      const whole = host.querySelector('.prose-msg')!.innerHTML
+      act(() => root.render(<MarkdownContent content={content} />))
+      return [host.querySelector('.prose-msg')!.innerHTML, whole]
+    }
+    // The lead moves the cut through every kind of gap in a section.
+    for (let lead = 0; lead < section(0).length; lead += 11) {
+      const content = `${'x'.repeat(lead)}\n\n${text}`
+      const cut = textParts(content)[0].length
+      expect(textParts(content).join('')).toBe(content)
+      expect(cut).toBeLessThan(content.length)
+      for (const length of [cut - 1, cut, cut + 1, cut + 2, cut + 3, cut + 12, content.length]) {
+        const [parts, whole] = html(content.slice(0, length))
+        expect(parts).toBe(whole)
+      }
+    }
+    act(() => root.unmount())
+  })
+
+  it('keeps every character of a reply that is cut many times', () => {
+    const long = Array.from({ length: 24 }, (_, index) => section(index)).join('')
+    expect(textParts(long).length).toBeGreaterThan(4)
+    expect(textParts(long).join('')).toBe(long)
+  })
+
+  it('parses only the end of a long reply again when it grows', () => {
+    const paragraphs = Array.from({ length: 800 }, (_, index) => `Paragraph ${index} `.repeat(12).trim()).join('\n\n')
+    const host = document.createElement('div')
+    const root = createRoot(host)
+    act(() => root.render(<MarkdownContent content={paragraphs} />))
+    vi.mocked(replaceInlineLatexSymbols).mockClear()
+    act(() => root.render(<MarkdownContent content={`${paragraphs} and one more word`} />))
+    expect(host.querySelectorAll('p')).toHaveLength(800)
+    expect(host.textContent).toContain('and one more word')
+    expect(vi.mocked(replaceInlineLatexSymbols).mock.calls.length).toBeLessThan(30)
+    act(() => root.unmount())
+  })
+})
+
 describe('MarkdownContent chips', () => {
   it('renders file, folder and branch references as chips only when chips are enabled', () => {
     const content = 'See `src/main.cpp:3`, `src/components/`, `feature/chips` and `object.method`.\n\n```ts\nconst `src/x.ts` = 1\n```'
@@ -241,6 +300,12 @@ describe('MarkdownContent skill tokens', () => {
     const host = renderMarkdown('/deploy \uE000glyph\uE001 and `\uE000`')
     expect(host.querySelector('.uam-context-chip')).toBeNull()
     expect(host.textContent).toBe('/deploy \uE000glyph\uE001 and \uE000')
+    host.remove()
+  })
+
+  it('continues the written step numbers when sub-bullets or a code block split a numbered list', () => {
+    const host = renderMarkdown('1. First\n   - detail\n2. Second\n\n```sh\nmake\n```\n\n3. Third\n4. Fourth')
+    expect(Array.from(host.querySelectorAll('ol')).map((list) => [list.start, list.children.length])).toEqual([[1, 1], [2, 1], [3, 2]])
     host.remove()
   })
 

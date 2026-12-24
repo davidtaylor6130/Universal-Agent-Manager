@@ -14,7 +14,7 @@ export interface VcsSettingsSectionHandle { requestLeave: (next: () => void) => 
 export const VcsSettingsSection = forwardRef<VcsSettingsSectionHandle>(function VcsSettingsSection(_props, ref) {
   const saved = useAppStore(useShallow((state) => ({
     gitEnabled: state.gitEnabled, svnEnabled: state.svnEnabled,
-    gitSnapshotSvn: state.gitSnapshotSvn, gitSnapshotPlainFolders: state.gitSnapshotPlainFolders,
+    gitSnapshotSvn: state.gitSnapshotSvn, gitSnapshotPlainFolders: state.gitSnapshotPlainFolders, gitRollbackUndoCommits: state.gitRollbackUndoCommits,
     gitAutoWorktree: state.gitAutoWorktree, gitDefaultBaseBranch: state.gitDefaultBaseBranch,
     gitPortMethod: state.gitPortMethod, gitPullBeforeChat: state.gitPullBeforeChat, svnUpdateBeforeChat: state.svnUpdateBeforeChat,
     svnRepositoryLayouts: state.svnRepositoryLayouts, svnGitMirrorWorkspaces: state.svnGitMirrorWorkspaces, vcsWorkspaceChoices: state.vcsWorkspaceChoices,
@@ -130,7 +130,7 @@ export const VcsSettingsSection = forwardRef<VcsSettingsSectionHandle>(function 
       if (!await saveSettings({ ...draft, gitDefaultBaseBranch: base! })) { reportAppFailure('Could not save VCS settings.', 'Your changes are retained.'); return }
       const current = useAppStore.getState()
       const accepted = { gitEnabled: current.gitEnabled, svnEnabled: current.svnEnabled,
-        gitSnapshotSvn: current.gitSnapshotSvn, gitSnapshotPlainFolders: current.gitSnapshotPlainFolders, gitAutoWorktree: current.gitAutoWorktree,
+        gitSnapshotSvn: current.gitSnapshotSvn, gitSnapshotPlainFolders: current.gitSnapshotPlainFolders, gitRollbackUndoCommits: current.gitRollbackUndoCommits, gitAutoWorktree: current.gitAutoWorktree,
         gitDefaultBaseBranch: current.gitDefaultBaseBranch, gitPortMethod: current.gitPortMethod, gitPullBeforeChat: current.gitPullBeforeChat, svnUpdateBeforeChat: current.svnUpdateBeforeChat, svnRepositoryLayouts: current.svnRepositoryLayouts, svnGitMirrorWorkspaces: current.svnGitMirrorWorkspaces, vcsWorkspaceChoices: current.vcsWorkspaceChoices }
       setDraft(accepted); setBaseline(accepted); setExit(null)
       reportAppNotice('VCS settings saved.', 'success')
@@ -153,6 +153,7 @@ export const VcsSettingsSection = forwardRef<VcsSettingsSectionHandle>(function 
         control={<SegmentedControl aria-label="Port method" disabled={saving || !draft.gitEnabled} value={draft.gitPortMethod}
           options={[{ value: 'patch', label: 'Patch' }, { value: 'merge', label: 'Merge' }, { value: 'squash', label: 'Squash' }]}
           onChange={(method) => edit({ gitPortMethod: method })} />} />
+      <SettingRow title="Undo commits on rollback" description="Starts Roll back turn with that turn's commits selected to undo. Pushed and SVN commits are always kept." control={toggle('Undo commits on rollback', draft.gitRollbackUndoCommits, (value) => edit({ gitRollbackUndoCommits: value }), !draft.gitEnabled)} />
       <SettingRow title="Pull before first chat" description="Fast-forward only, on a clean tree with an upstream." control={toggle('Pull before first chat', draft.gitPullBeforeChat, (value) => edit({ gitPullBeforeChat: value }), !draft.gitEnabled || !draft.gitAutoWorktree)} />
       <SettingRow title="Enable local Git files" description="Off means new chats edit the original folder directly." control={toggle('Enable local Git files', draft.gitSnapshotPlainFolders, (value) => edit({ gitSnapshotPlainFolders: value }))} />
     </SettingsSection>

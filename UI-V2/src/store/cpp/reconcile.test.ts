@@ -573,6 +573,25 @@ describe('remote host startup applied state sanitization', () => {
   })
 })
 
+describe('chat fields parsed again', () => {
+  it('keep their object while their content is the same, so a list of chats can be compared by identity', () => {
+    const cpp = (extra: object) => sanitizeCppChat({ id: 'chat', providerId: 'codex-cli', createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:05:00Z',
+      customIcon: { type: 'text', value: '🚀' }, computerUse: { enabled: true, state: 'stopped', history: [] }, routingWaitHosts: [{ hostId: 'local', reason: 'off' }], ...extra })!
+    const first = sessionFromCppChat(cpp({}), undefined, [])
+    expect(first.computerUse).toBeDefined()
+    expect(first.customIcon).toBeDefined()
+    const streamed = sessionFromCppChat(cpp({ messagesDigest: 'later' }), first, [])
+    expect(streamed).not.toBe(first)
+    expect(streamed.computerUse).toBe(first.computerUse)
+    expect(streamed.customIcon).toBe(first.customIcon)
+    expect(first.routingWaitHosts).toHaveLength(1)
+    expect(streamed.routingWaitHosts).toBe(first.routingWaitHosts)
+    const changed = sessionFromCppChat(cpp({ computerUse: { enabled: false, state: 'stopped', history: [] }, customIcon: { type: 'text', value: '🐢' } }), streamed, [])
+    expect(changed.computerUse?.enabled).toBe(false)
+    expect(changed.customIcon?.value).toBe('🐢')
+  })
+})
+
 describe('chat custom icon data', () => {
   it('reconciles icon-only changes, removal and owned image changes without discarding unchanged sessions', () => {
     const chat = sanitizeCppChat({ id: 'icon-chat', title: 'Icon chat', createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z' })!

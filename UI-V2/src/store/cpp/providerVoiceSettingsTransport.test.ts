@@ -20,11 +20,17 @@ describe('provider and voice settings transport', () => {
   it('validates provider aliases and rejects malformed sets without turning a disabled override on', () => {
     expect(sanitizeProviderAvailability([{ providerId: 'codex', executionHostId: '', enabled: false }])).toEqual([{ providerId: 'codex-cli', executionHostId: 'local', enabled: false }])
     expect(sanitizeProviderAvailability([{ providerId: 'codex', executionHostId: 'lab', enabled: true }, { providerId: 'codex-cli', executionHostId: 'lab', enabled: false }])).toEqual([{ providerId: 'codex-cli', executionHostId: 'lab', enabled: false }])
-    for (const invalid of [{ providerId: 'unknown', executionHostId: 'lab', enabled: false }, { providerId: 'codex', executionHostId: '../lab', enabled: false }, { providerId: 'codex', executionHostId: 'lab', enabled: 'false' }]) {
+    for (const invalid of [{ providerId: 'codex', executionHostId: '../lab', enabled: false }, { providerId: 'codex', executionHostId: 'lab', enabled: 'false' }]) {
       expect(sanitizeProviderAvailability([{ providerId: 'codex', executionHostId: 'lab', enabled: false }, invalid])).toBeUndefined()
     }
     expect(sanitizeProviderAvailability(Array.from({ length: 4097 }, () => ({ providerId: 'codex', executionHostId: 'lab', enabled: false })))).toBeUndefined()
     expect(sanitizeProviderAvailability([])).toEqual([])
+  })
+
+  it('keeps every other provider switch when one belongs to a provider this build leaves out', () => {
+    const kept = { providerId: 'antigravity-cli', executionHostId: 'local', enabled: false }
+    expect(sanitizeProviderAvailability([{ providerId: 'left-out-agent', executionHostId: 'local', enabled: false }, kept])).toEqual([kept])
+    expect(sanitizeProviderAvailability([{ providerId: 'left-out-agent', executionHostId: 'local', enabled: false }])).toEqual([])
   })
 
   it('rejects unsafe voice fields and byte-limit violations without inferring platform support', () => {

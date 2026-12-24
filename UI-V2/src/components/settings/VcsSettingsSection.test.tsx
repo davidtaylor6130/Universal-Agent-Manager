@@ -10,7 +10,7 @@ vi.mock('../../utils/appFailure', async importOriginal => ({ ...await importOrig
 
 ;(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 const initial = useAppStore.getState()
-beforeEach(() => { useAppStore.setState({ ...initial, gitEnabled: true, svnEnabled: true, gitSnapshotSvn: true, gitSnapshotPlainFolders: true, gitAutoWorktree: true, gitDefaultBaseBranch: '', gitPortMethod: 'patch', gitPullBeforeChat: false, svnUpdateBeforeChat: false, svnRepositoryLayouts: [] }, true) })
+beforeEach(() => { useAppStore.setState({ ...initial, gitEnabled: true, svnEnabled: true, gitSnapshotSvn: true, gitSnapshotPlainFolders: true, gitRollbackUndoCommits: true, gitAutoWorktree: true, gitDefaultBaseBranch: '', gitPortMethod: 'patch', gitPullBeforeChat: false, svnUpdateBeforeChat: false, svnRepositoryLayouts: [] }, true) })
 afterEach(() => { delete window.cefQuery; document.body.replaceChildren(); useAppStore.setState(initial, true) })
 function input(element: HTMLInputElement, value: string) {
   Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(element, value)
@@ -34,7 +34,7 @@ describe('VCS defaults controls', () => {
       act(() => input(host.querySelector<HTMLInputElement>('[aria-label="Default local Git base branch"]')!, branch))
       expect(requests).toHaveLength(0)
       await act(async () => button(host, 'Save VCS settings').click())
-      expect(requests).toEqual([{ action: 'setVcsSettings', payload: { gitEnabled: true, svnEnabled: true, gitSnapshotSvn: true, gitSnapshotPlainFolders: true, gitAutoWorktree: true, gitDefaultBaseBranch: branch, gitPortMethod: 'patch', gitPullBeforeChat: false, svnUpdateBeforeChat: false, svnRepositoryLayouts: [], svnGitMirrorWorkspaces: [], vcsWorkspaceChoices: [] } }])
+      expect(requests).toEqual([{ action: 'setVcsSettings', payload: { gitEnabled: true, svnEnabled: true, gitSnapshotSvn: true, gitSnapshotPlainFolders: true, gitRollbackUndoCommits: true, gitAutoWorktree: true, gitDefaultBaseBranch: branch, gitPortMethod: 'patch', gitPullBeforeChat: false, svnUpdateBeforeChat: false, svnRepositoryLayouts: [], svnGitMirrorWorkspaces: [], vcsWorkspaceChoices: [] } }])
       expect(button(host, 'Save VCS settings').disabled).toBe(true)
       expect(useAppStore.getState().gitDefaultBaseBranch).toBe(branch)
     } finally { act(() => root.unmount()) }
@@ -160,12 +160,12 @@ describe('separate Git and SVN sections', () => {
       expect(host.querySelector('[aria-label="Git and SVN"]')).toBeNull()
       const git = host.querySelector<HTMLElement>('section[aria-label="Git"]')!
       const svn = host.querySelector<HTMLElement>('section[aria-label="SVN"]')!
-      for (const label of ['Enable Git', 'Automatic isolation', 'Pull before first chat']) expect(git.contains(toggle(host, label)), label).toBe(true)
+      for (const label of ['Enable Git', 'Automatic isolation', 'Undo commits on rollback', 'Pull before first chat']) expect(git.contains(toggle(host, label)), label).toBe(true)
       expect(git.querySelector('[aria-label="Default local Git base branch"]')).not.toBeNull()
       expect(git.querySelector('[role="group"][aria-label="Port method"]')).not.toBeNull()
       for (const label of ['Enable SVN', 'Update before new chat']) expect(svn.contains(toggle(host, label)), label).toBe(true)
       expect(svn.textContent).not.toContain('branch and merge defaults')
-      expect(host.querySelectorAll('input[type="checkbox"]')).toHaveLength(7)
+      expect(host.querySelectorAll('input[type="checkbox"]')).toHaveLength(8)
       expect(Array.from(host.querySelectorAll('button')).filter((control) => control.textContent === 'Enabled' || control.textContent === 'Disabled')).toHaveLength(0)
       expect([toggle(host, 'Enable Git'), toggle(host, 'Automatic isolation'), toggle(host, 'Pull before first chat'), toggle(host, 'Enable SVN'), toggle(host, 'Update before new chat')].map((control) => control.checked))
         .toEqual([true, true, false, true, false])

@@ -1760,6 +1760,11 @@ void UamQueryHandler::HandleSetVcsSettings(CefRefPtr<CefBrowser> browser, const 
 	{
 		cb->Failure(400, "Managed Git snapshot settings must be booleans."); return;
 	}
+	const std::optional<bool> rollback_undo_commits = uam::nlohmann_json::BoolFieldStrict(payload, "gitRollbackUndoCommits");
+	if (payload.contains("gitRollbackUndoCommits") && !rollback_undo_commits)
+	{
+		cb->Failure(400, "Undoing commits on rollback must be a boolean."); return;
+	}
 	const std::optional<bool> automatic_worktree = uam::nlohmann_json::BoolFieldStrict(payload, "gitAutoWorktree");
 	const nlohmann::json* base_value = uam::nlohmann_json::FindStringField(payload, "gitDefaultBaseBranch");
 	const std::string base_branch = base_value == nullptr ? std::string() : uam::strings::Trim(base_value->get<std::string>());
@@ -1795,6 +1800,7 @@ void UamQueryHandler::HandleSetVcsSettings(CefRefPtr<CefBrowser> browser, const 
 	if (automatic_worktree) m_app.settings.git_auto_worktree = *automatic_worktree;
 	if (snapshot_svn) m_app.settings.git_snapshot_svn = *snapshot_svn;
 	if (snapshot_plain_folders) m_app.settings.git_snapshot_plain_folders = *snapshot_plain_folders;
+	if (rollback_undo_commits) m_app.settings.git_rollback_undo_commits = *rollback_undo_commits;
 	if (pull_before_chat) m_app.settings.git_pull_before_chat = *pull_before_chat;
 	if (svn_update_before_chat) m_app.settings.svn_update_before_chat = *svn_update_before_chat;
 	if (has_svn_layouts) m_app.settings.svn_repository_layouts = std::move(svn_layouts);

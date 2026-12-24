@@ -398,6 +398,7 @@ UAM_TEST(RemoteFolderWithGitAndSvnIsNamedAndOnlyTheFollowedSystemIsUsed)
 {
 #if !defined(_WIN32) && UAM_ENABLE_SSH
 	if (!GitAvailableForTests()) return;
+	for (const bool through_link : {false, true})
 	for (const std::string choice : {"", "git", "svn"})
 	{
 		RemoteWorktreeFixture fixture;
@@ -407,6 +408,12 @@ UAM_TEST(RemoteFolderWithGitAndSvnIsNamedAndOnlyTheFollowedSystemIsUsed)
 		chat.workspace_isolation_kind.clear();
 		chat.messages.clear();
 		chat.persisted_message_count = 0;
+		if (through_link)
+		{
+			const fs::path link = fixture.temp.root / "linked-source";
+			fs::create_directory_symlink(fixture.source, link);
+			chat.workspace_directory = link.string();
+		}
 		if (!choice.empty()) fixture.app.settings.vcs_workspace_choices = {{chat.execution_host_id, fixture.source.string(), choice}};
 		const uam::VcsCommitService service;
 		const uam::VcsCommitStatus status = service.Status(fixture.app, chat);

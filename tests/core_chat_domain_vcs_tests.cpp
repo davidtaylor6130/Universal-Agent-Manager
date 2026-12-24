@@ -267,6 +267,41 @@ UAM_TEST(ChatBranchingTrimsStoredRelationshipIdsBeforeValidation)
 	UAM_ASSERT_EQ(chats[1].branch_from_message_index, 0);
 }
 
+UAM_TEST(ChatBranchingNormalizeReadsTheDiskOnlyForAChatWhoseParentIsMissing)
+{
+	TempDir temp("uam-branch-normalize-probes");
+	std::vector<ChatSession> chats;
+	for (int index = 0; index < 40; ++index)
+	{
+		ChatSession chat;
+		chat.id = "chat-" + std::to_string(index);
+		chat.provider_id = uam::provider_ids::kCodexCli;
+		chat.native_session_id = "session-" + std::to_string(index);
+		chat.workspace_directory = uam::paths::Utf8PathString(temp.root / ("workspace-" + std::to_string(index)));
+		if (index % 2 == 1) chat.parent_chat_id = chats.back().id;
+		chats.push_back(chat);
+	}
+	const std::size_t before = uam::paths::FileSystemProbeCountOnThisThread();
+	ChatBranching::Normalize(chats);
+	UAM_ASSERT_EQ(uam::paths::FileSystemProbeCountOnThisThread() - before, std::size_t{0});
+	UAM_ASSERT_EQ(chats[1].parent_chat_id, std::string("chat-0"));
+
+	// A parent named by its provider session is still found, and one that two chats share is never guessed.
+	ChatSession child = chats[0];
+	child.id = "native-child";
+	child.native_session_id = "child-session";
+	child.parent_chat_id = "session-0";
+	chats.push_back(child);
+	ChatBranching::Normalize(chats);
+	UAM_ASSERT_EQ(chats.back().parent_chat_id, std::string("chat-0"));
+	ChatSession twin = chats[0];
+	twin.id = "chat-twin";
+	chats.push_back(twin);
+	chats[chats.size() - 2].parent_chat_id = "session-0";
+	ChatBranching::Normalize(chats);
+	UAM_ASSERT(chats[chats.size() - 2].parent_chat_id.empty());
+}
+
 UAM_TEST(ChatBranchingNormalizeBreaksParentCycles)
 {
 	ChatSession first;
@@ -775,6 +810,34 @@ UAM_TEST(ChatDomainServiceSelectRememberedOrFirstChatTrimsPersistedId)
 	ChatDomainService().SelectRememberedOrFirstChat(app);
 	UAM_ASSERT_EQ(app.selected_chat_index, 1);
 	UAM_ASSERT_EQ(app.settings.last_selected_chat_id, std::string("chat-second"));
+}
+
+UAM_TEST(SavingSettingsBeforeStartupChoosesAChatKeepsTheRememberedChat)
+{
+	TempDir temp("uam-remembered-chat-startup");
+	uam::AppState app;
+	app.data_root = temp.root;
+	app.chat_selection_pending = true;
+	app.settings.remember_last_chat = true;
+	app.settings.last_selected_chat_id = "chat-second";
+	UAM_ASSERT(PersistenceCoordinator().SaveSettings(app));
+	UAM_ASSERT_EQ(app.settings.last_selected_chat_id, std::string("chat-second"));
+
+	app.chats.resize(2);
+	app.chats[0].id = "chat-first";
+	app.chats[1].id = "chat-second";
+	ChatDomainService().SelectRememberedOrFirstChat(app);
+	UAM_ASSERT_EQ(app.selected_chat_index, 1);
+	// Once a chat has been chosen, having none selected is the user's choice again.
+	app.selected_chat_index = -1;
+	ChatDomainService().RefreshRememberedSelection(app);
+	UAM_ASSERT(app.settings.last_selected_chat_id.empty());
+
+	app.chat_selection_pending = true;
+	app.settings.last_selected_chat_id = "chat-second";
+	app.settings.remember_last_chat = false;
+	ChatDomainService().RefreshRememberedSelection(app);
+	UAM_ASSERT(app.settings.last_selected_chat_id.empty());
 }
 
 UAM_TEST(ChatDomainServiceSelectChatByIdTrimsRequestedChatId)
@@ -2315,15 +2378,15 @@ UAM_TEST(VcsCommitServiceUsesResolvedWorkspaceForGitStatusDiffAndCommit)
 	UAM_ASSERT(!status.changed_files.front().binary);
 
 	std::string error = "stale error";
-	const std::string diff = service.Diff(app, chat, " app.txt ", uam::VcsType::Git, &error);
+	const std::string diff = service.Diff(app, chat, "app.txt", uam::VcsType::Git, &error);
 	UAM_ASSERT(error.empty());
 	UAM_ASSERT(diff.find("worktree") != std::string::npos);
 
 	error = "stale error";
-	UAM_ASSERT(service.Diff(app, chat, "   ", uam::VcsType::Git, &error).empty());
+	UAM_ASSERT(service.Diff(app, chat, "", uam::VcsType::Git, &error).empty());
 	UAM_ASSERT_EQ(error, std::string("No file selected."));
 
-	uam::VcsCommitResult committed = service.Commit(app, chat, uam::VcsType::Git, "worktree commit", {" app.txt "});
+	uam::VcsCommitResult committed = service.Commit(app, chat, uam::VcsType::Git, "worktree commit", {"app.txt"});
 	UAM_ASSERT(committed.ok);
 	UAM_ASSERT(RunGitForTest(worktree, "log --oneline --grep " + ShellQuoteForTest("worktree commit")));
 	UAM_ASSERT_EQ(ReadFile(source / "app.txt"), std::string("source\n"));
@@ -2681,7 +2744,7 @@ UAM_TEST(VcsChatBaselineReportsARemovedRefAsUnavailableBeforeAndAfterGc)
 }
 
 #ifndef _WIN32
-UAM_TEST(VcsChatBaselineKeepsARawGitFailureNamingABaselineFileRetryable)
+UAM_TEST(VcsChatComparisonNamesAnUnreadableFileAndKeepsTheRest)
 {
 	if (!GitAvailableForTests() || ::geteuid() == 0) return; // Root reads the unreadable file.
 	TempDir temp("uam-chat-baseline-raw-error");
@@ -2704,12 +2767,60 @@ UAM_TEST(VcsChatBaselineKeepsARawGitFailureNamingABaselineFileRetryable)
 	const fs::path unreadable = repo / "tests" / "baseline.json";
 	UAM_ASSERT(uam::io::WriteTextFile(unreadable, "{}\n"));
 	fs::permissions(unreadable, fs::perms::none);
+	UAM_ASSERT(uam::io::WriteTextFile(repo / "app.txt", "changed by the chat\n"));
 	const uam::VcsCommitStatus status = service.Status(app, chat, uam::VcsType::Git, true, "chat");
+	// Only the chat's own comparison leaves the file out, so the commit panel beside it has nothing to repeat.
+	UAM_ASSERT(service.Status(app, chat, uam::VcsType::Git, true).warning.empty());
+	const std::string patch = service.Diff(app, chat, "app.txt", uam::VcsType::Git, &error, "chat");
+	// A new chat still starts, and its comparison works for everything Git can read.
+	ChatSession later = chat;
+	later.id = "unreadable-start-chat";
+	UAM_ASSERT(uam::PrepareChatRepositoryBaseline(app, later, &error) == uam::ChatBaselineReadiness::Pending);
+	UAM_ASSERT(uam::WaitForChatRepositoryBaseline(app.repository_baseline_preparations.at(later.id), {}, &error) == uam::ChatBaselineReadiness::Ready);
 	fs::permissions(unreadable, fs::perms::owner_all);
-	UAM_ASSERT(status.error.find("baseline.json") != std::string::npos);
-	UAM_ASSERT(!status.baseline_unavailable);
+	UAM_ASSERT(status.error.empty() && !status.baseline_unavailable);
+	UAM_ASSERT(status.warning.find("baseline.json") != std::string::npos);
+	UAM_ASSERT(status.changed_files.size() == 1 && status.changed_files.front().path == "app.txt");
+	UAM_ASSERT(patch.find("+changed by the chat") != std::string::npos);
 }
 #endif
+
+UAM_TEST(VcsChatBaselineStartsBesideANestedRepositoryWithoutACommit)
+{
+	UAM_ASSERT(GitAvailableForTests());
+	TempDir temp("uam-chat-baseline-nested");
+	const fs::path repo = temp.root / "repo";
+	fs::create_directories(repo / "nested");
+	UAM_ASSERT(RunTestCommand("git init " + ShellQuoteForTest(repo.string())));
+	UAM_ASSERT(RunTestCommand("git init " + ShellQuoteForTest((repo / "nested").string())));
+	UAM_ASSERT(uam::io::WriteTextFile(repo / "nested" / "inside.txt", "inside\n"));
+	UAM_ASSERT(uam::io::WriteTextFile(repo / "app.txt", "base\n"));
+	uam::AppState app;
+	app.data_root = temp.root / "data";
+	ChatSession chat;
+	chat.id = "nested-repository-chat";
+	chat.workspace_directory = repo.string();
+	std::string error;
+	UAM_ASSERT(uam::PrepareChatRepositoryBaseline(app, chat, &error) == uam::ChatBaselineReadiness::Pending);
+	UAM_ASSERT(uam::WaitForChatRepositoryBaseline(app.repository_baseline_preparations.at(chat.id), {}, &error) == uam::ChatBaselineReadiness::Ready);
+	UAM_ASSERT(uam::io::WriteTextFile(repo / "app.txt", "changed by the chat\n"));
+	const uam::VcsCommitStatus status = uam::VcsCommitService().Status(app, chat, uam::VcsType::Git, true, "chat");
+	UAM_ASSERT(status.error.empty() && status.changed_files.size() == 1 && status.changed_files.front().path == "app.txt");
+	UAM_ASSERT(status.warning.find("nested/") != std::string::npos);
+	// Git's notes about line endings are not about files it cannot read.
+	UAM_ASSERT(RunGitForTest(repo, "config core.autocrlf true"));
+	const std::string warning = uam::VcsCommitService().Status(app, chat, uam::VcsType::Git, true, "chat").warning;
+	UAM_ASSERT(warning.find("nested/") != std::string::npos && warning.find("app.txt") == std::string::npos);
+	UAM_ASSERT(RunGitForTest(repo, "config --unset core.autocrlf"));
+
+	// Git failing altogether leaves the comparison unavailable and the chat able to start.
+	ChatSession broken = chat;
+	broken.id = "broken-index-chat";
+	UAM_ASSERT(uam::io::WriteTextFile(repo / ".git" / "index", "not an index"));
+	UAM_ASSERT(uam::PrepareChatRepositoryBaseline(app, broken, &error) == uam::ChatBaselineReadiness::Pending);
+	UAM_ASSERT(uam::WaitForChatRepositoryBaseline(app.repository_baseline_preparations.at(broken.id), {}, &error) == uam::ChatBaselineReadiness::Unavailable);
+	UAM_ASSERT(uam::VcsCommitService().Status(app, broken, uam::VcsType::Git, true, "chat").baseline_unavailable);
+}
 
 UAM_TEST(AcpInitialRepositoryBaselineQueuesDurablyBeforeProviderLaunch)
 {
@@ -3153,13 +3264,13 @@ UAM_TEST(VcsCommitServiceShowsDiffForUntrackedFilesFromWorkspaceSubdirectories)
 	UAM_ASSERT(diff.find("+second line") != std::string::npos);
 }
 
-UAM_TEST(VcsCommitServiceRejectsBlankCommitMessageSelectionsBeforeWorkerLookup)
+UAM_TEST(VcsCommitServiceRejectsEmptyCommitMessageSelectionsBeforeWorkerLookup)
 {
 	uam::AppState app;
 	ChatSession chat;
 	chat.id = "chat-vcs-message-selection";
 
-	const uam::VcsCommitMessageSuggestion suggestion = uam::VcsCommitService().GenerateMessage(app, chat, uam::VcsType::Git, {"   ", "\t"});
+	const uam::VcsCommitMessageSuggestion suggestion = uam::VcsCommitService().GenerateMessage(app, chat, uam::VcsType::Git, {"", ""});
 
 	UAM_ASSERT(!suggestion.ok);
 	UAM_ASSERT_EQ(suggestion.error, std::string("Select at least one changed file before generating a commit message."));
@@ -3193,17 +3304,19 @@ UAM_TEST(VcsCommitServiceBlocksCopilotWorkerWhileCompatibilityCheckIsPending)
 #endif
 }
 
-UAM_TEST(VcsCommitServiceTrimsSelectedFilesForCommitMessagePrompt)
+UAM_TEST(VcsCommitServiceUsesSelectedFileNamesExactlyInTheCommitMessagePrompt)
 {
 	uam::VcsCommitStatus status;
 	status.active_vcs_type = uam::VcsType::Git;
 	status.branch_or_revision = "main";
 	status.changed_files.push_back({"app.txt", " M", false, 2, 1, false});
+	status.changed_files.push_back({" app.txt ", " M", false, 3, 1, false});
 	status.changed_files.push_back({"other.txt", " M", false, 5, 0, false});
 
 	const std::string prompt = uam::VcsCommitService::BuildCommitMessagePromptForTests(status, {" app.txt ", ""});
 
-	UAM_ASSERT(prompt.find("-  M app.txt +2 -1") != std::string::npos);
+	UAM_ASSERT(prompt.find("-  M  app.txt  +3 -1") != std::string::npos);
+	UAM_ASSERT(prompt.find("-  M app.txt +2 -1") == std::string::npos);
 	UAM_ASSERT(prompt.find("other.txt") == std::string::npos);
 }
 
@@ -3423,8 +3536,8 @@ UAM_TEST(GitCommandBuildersNeutraliseRepositoryConfiguredPrograms)
 		return argv;
 	};
 	UAM_ASSERT(uam::vcs::HardenedGitArgv({"--literal-pathspecs", "-C", "/w s", "diff", "--numstat", "--", "show"}, false) ==
-	           with({"--literal-pathspecs", "-C", "/w s", "diff", "--no-ext-diff", "--no-textconv", "--numstat", "--", "show"}));
-	UAM_ASSERT(uam::vcs::HardenedGitArgv({"show", "HEAD"}, false) == with({"show", "--no-ext-diff", "--no-textconv", "HEAD"}));
+	           with({"--literal-pathspecs", "-C", "/w s", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--submodule=short", "--numstat", "--", "show"}));
+	UAM_ASSERT(uam::vcs::HardenedGitArgv({"show", "HEAD"}, false) == with({"show", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--submodule=short", "HEAD"}));
 	UAM_ASSERT(uam::vcs::HardenedGitArgv({"-c", "user.name=UAM", "show-ref", "diff"}, false) == with({"-c", "user.name=UAM", "show-ref", "diff"}));
 	UAM_ASSERT(uam::vcs::HardenedGitArgv({"status"}, true)[4] == std::string("core.hooksPath=NUL"));
 	UAM_ASSERT(uam::vcs::IsWindowsHostPlatform("Windows") && !uam::vcs::IsWindowsHostPlatform("linux"));
@@ -3434,15 +3547,15 @@ UAM_TEST(GitCommandBuildersNeutraliseRepositoryConfiguredPrograms)
 	const fs::path workspace = uam::paths::PathFromUtf8("/repo dir");
 	const std::string cwd = " -C " + uam::shell::EscapeArg(uam::paths::Utf8PathString(workspace)) + " ";
 	UAM_ASSERT_EQ(uam::vcs::HardenedGitShellCommandInDirectory(workspace, "--literal-pathspecs diff HEAD -- 'a b'"),
-	              prefix + cwd + "--literal-pathspecs diff --no-ext-diff --no-textconv HEAD -- 'a b'");
+	              prefix + cwd + "--literal-pathspecs diff --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ --submodule=short HEAD -- 'a b'");
 	UAM_ASSERT_EQ(uam::vcs::HardenedGitShellCommandInDirectory(workspace, "-c core.autocrlf=false apply --check p"),
 	              prefix + cwd + "-c core.autocrlf=false apply --check p");
 	UAM_ASSERT_EQ(uam::vcs::HardenedGitShellCommand("clone --quiet a b"), prefix + " clone --quiet a b");
 	// A quoted option value before the subcommand is one word, even when it contains spaces or the word diff.
 	UAM_ASSERT_EQ(uam::vcs::HardenedGitShellCommand("--work-tree='/a diff b' diff --name-status"),
-	              prefix + " --work-tree='/a diff b' diff --no-ext-diff --no-textconv --name-status");
+	              prefix + " --work-tree='/a diff b' diff --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ --submodule=short --name-status");
 	UAM_ASSERT_EQ(uam::vcs::HardenedGitShellCommand("--work-tree=\"C:\\a diff\\\\\" diff -z"),
-	              prefix + " --work-tree=\"C:\\a diff\\\\\" diff --no-ext-diff --no-textconv -z");
+	              prefix + " --work-tree=\"C:\\a diff\\\\\" diff --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ --submodule=short -z");
 	UAM_ASSERT_EQ(uam::vcs::HardenedGitShellCommandInDirectory(workspace, "status --porcelain=v1 -z"), prefix + cwd + "status --porcelain=v1 -z");
 }
 
