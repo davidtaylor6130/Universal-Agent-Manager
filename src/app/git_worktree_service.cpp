@@ -3933,7 +3933,11 @@ namespace uam
 		// Branches and commits are kept: the checkout must still be at its single snapshot commit, and no ref
 		// (an agent branch with checkpoints, a stash) may hold commits beyond it.
 		if (!query("rev-list --count HEAD", commits) || commits != "1") return false;
-		if (!query("for-each-ref --no-merged=HEAD", unmerged) || !unmerged.empty()) return false;
+		if (!query("for-each-ref --no-merged=HEAD", unmerged)) return false;
+		// Where a chat started is recorded only to compare with, and its chat is gone.
+		std::istringstream unmerged_lines(unmerged);
+		for (std::string line; std::getline(unmerged_lines, line);)
+			if (line.find("\trefs/uam/chat-baselines/") == std::string::npos) return false;
 		// Changed files saved from one of its worktrees need this repository to be put back. A reference whose copy is gone, or
 		// was never finished because UAM stopped, holds nothing.
 		std::string saved_refs;
