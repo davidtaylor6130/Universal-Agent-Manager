@@ -3565,15 +3565,29 @@ UAM_TEST(CommandSafetyDecisionScopesAcceptEditsAndSendsHighRiskToTheUser)
 	for (const char* protected_file : {".claude/settings.json", ".claude/settings.local.json", ".mcp.json", ".gemini/settings.json", "opencode.json",
 	         ".codex/config.toml", ".vscode/tasks.json", ".envrc", "src/.copilot/config.json", ".husky/pre-commit", ".pre-commit-config.yaml"})
 		UAM_ASSERT(!accepted({{"file_path", protected_file}}));
+	// UAM's own workspace agents carry their permissions and command limits, in any letter case.
+	for (const char* protected_file : {".uam/agents/build.md", ".UAM/Agents/build.md", ".uam./agents/build.md", "src/../.uam/agents/new.md", "src/.uam/agents/build.md"})
+		UAM_ASSERT(!accepted({{"file_path", protected_file}}));
+	UAM_ASSERT(!accepted({{"file_path", uam::paths::PortablePathString(workspace / ".uam" / "agents" / "build.md")}}));
+	UAM_ASSERT(accepted({{"file_path", "src/uam/agents/build.md"}}));
+	UAM_ASSERT_EQ(decide("aiReview", "edit", {{"file_path", ".uam/agents/build.md"}}).safety_risk, std::string("warn_high"));
+	// A remote Windows path may use backslashes.
+	chat.execution_host_id = "remote";
+	UAM_ASSERT(accepted({{"file_path", R"(src\main.cpp)"}}));
+	UAM_ASSERT(!accepted({{"file_path", R"(.uam\agents\build.md)"}}));
+	chat.execution_host_id = "local";
 	// A Codex rename names its destination separately from the source.
 	UAM_ASSERT(accepted({{"changes", {{{"path", "src/a.cpp"}, {"kind", {{"type", "update"}, {"move_path", "src/b.cpp"}}}}}}}));
-	for (const char* destination : {"../outside.txt", ".zshrc", ".git/hooks/pre-commit"})
+	for (const char* destination : {"../outside.txt", ".zshrc", ".git/hooks/pre-commit", ".uam/agents/build.md"})
 		UAM_ASSERT(!accepted({{"changes", {{{"path", "src/a.cpp"}, {"kind", {{"type", "update"}, {"movePath", destination}}}}}}}));
 #if !defined(_WIN32)
 	// The checks follow links: a committed link into repository metadata is still repository metadata.
 	fs::create_directories(workspace / ".git" / "hooks");
 	fs::create_directory_symlink(workspace / ".git" / "hooks", workspace / "hooks");
 	UAM_ASSERT(!accepted({{"file_path", "hooks/pre-commit"}}));
+	fs::create_directories(workspace / ".uam" / "agents");
+	fs::create_directory_symlink(workspace / ".uam" / "agents", workspace / "helpers");
+	UAM_ASSERT(!accepted({{"file_path", "helpers/build.md"}}));
 #endif
 	// A Codex extra writable root is never an ordinary edit.
 	UAM_ASSERT(accepted({{"changes", {{{"path", "src/main.cpp"}}}}}, R"({"itemId":"edit","grantRoot":null})"));
