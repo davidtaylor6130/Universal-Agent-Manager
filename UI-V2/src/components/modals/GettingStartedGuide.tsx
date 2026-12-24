@@ -34,12 +34,12 @@ const SHOWN_WORKSPACES = 5
 export const isFirstRunGuideOpen = (state: AppState) => state.gettingStartedView === 'auto' && state.gettingStartedPending
 
 /** Walks a new person through setup, one step at a time. Opens on a first run and from Settings › About. */
-export function GettingStartedGuide() {
+export function GettingStartedGuide({ onNewChat }: { onNewChat: () => void }) {
   const open = useAppStore((state) => state.gettingStartedView === 'open' || isFirstRunGuideOpen(state))
-  return <Presence open={open}><SetupWizard /></Presence>
+  return <Presence open={open}><SetupWizard onNewChat={onNewChat} /></Presence>
 }
 
-function SetupWizard() {
+function SetupWizard({ onNewChat }: { onNewChat: () => void }) {
   const pending = useAppStore((state) => state.gettingStartedPending)
   const close = useAppStore((state) => state.closeGettingStarted)
   const finish = useAppStore((state) => state.finishGettingStarted)
@@ -112,8 +112,7 @@ function SetupWizard() {
   }
   const back = () => { setError(''); setStep(step - 1) }
   const openPage = (section: LinkedSettingsSection) => { useAppStore.getState().openSettingsSection(section); void finish() }
-  // Opened from Settings › About, the guide still has Settings under it, which would cover the new chat.
-  const newChat = () => { useAppStore.getState().setSettingsOpen(false); useAppStore.getState().setNewChatModalOpen(true); void finish() }
+  const newChat = () => { void finish(); onNewChat() }
 
   return (
     <Dialog
