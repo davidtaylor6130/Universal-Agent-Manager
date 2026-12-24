@@ -439,6 +439,37 @@ UAM_TEST(RemoteFolderWithGitAndSvnIsNamedAndOnlyTheFollowedSystemIsUsed)
 #endif
 }
 
+UAM_TEST(RemoteBaselineRestartsOnlyForAChoiceThatChangesItsOwnFolder)
+{
+#if !defined(_WIN32) && UAM_ENABLE_SSH
+	if (!GitAvailableForTests()) return;
+	RemoteWorktreeFixture fixture;
+	fs::create_directory(fixture.source / ".svn");
+	ChatSession& chat = fixture.app.chats.front();
+	chat.workspace_isolation_kind.clear();
+	chat.messages.clear();
+	std::vector<VcsWorkspaceChoice>& choices = fixture.app.settings.vcs_workspace_choices;
+	choices = {{chat.execution_host_id, fixture.source.string(), "git"}};
+	std::string error;
+	const auto settled = [&] { return uam::WaitForChatRepositoryBaseline(fixture.app.repository_baseline_preparations.at(chat.id), {}, &error); };
+	UAM_ASSERT(uam::PrepareChatRepositoryBaseline(fixture.app, chat, &error) == uam::ChatBaselineReadiness::Pending);
+	if (settled() != uam::ChatBaselineReadiness::Ready) throw TestFailure("The SSH baseline was not recorded: " + error);
+	chat.persisted_message_count = 2; // The first goal turn has run.
+	choices.push_back({chat.execution_host_id, "/another/checkout", "svn"});
+	choices.push_back({"local", fixture.source.string(), "svn"});
+	UAM_ASSERT(uam::PrepareChatRepositoryBaseline(fixture.app, chat, &error) == uam::ChatBaselineReadiness::Ready);
+	choices.front().vcs_type = "svn";
+	UAM_ASSERT(uam::PrepareChatRepositoryBaseline(fixture.app, chat, &error) == uam::ChatBaselineReadiness::Pending);
+	UAM_ASSERT(settled() == uam::ChatBaselineReadiness::Unavailable);
+	// An answer that was no use to Git before is used as soon as it is changed back.
+	choices.erase(choices.begin() + 1);
+	UAM_ASSERT(uam::PrepareChatRepositoryBaseline(fixture.app, chat, &error) == uam::ChatBaselineReadiness::Unavailable);
+	choices.front().vcs_type = "git";
+	UAM_ASSERT(uam::PrepareChatRepositoryBaseline(fixture.app, chat, &error) == uam::ChatBaselineReadiness::Pending);
+	UAM_ASSERT(settled() == uam::ChatBaselineReadiness::Ready);
+#endif
+}
+
 UAM_TEST(RemoteWorktreePlainExplicitOverrideAndCorruptGitStillFailClosed)
 {
 #if !defined(_WIN32) && UAM_ENABLE_SSH

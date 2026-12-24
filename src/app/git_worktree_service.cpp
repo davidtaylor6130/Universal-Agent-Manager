@@ -2029,12 +2029,18 @@ namespace uam
 		std::string start;
 		if (!InspectRemoteDirectory(client, directory, start, error, stop) ||
 		    !FindRemoteVcsRoots(client, host, start, decision.git_root, decision.svn_root, error, stop)) return false;
-		if (decision.git_root.empty() || decision.svn_root.empty() || !settings.git_enabled || !settings.svn_enabled) return true;
+		decision.follow = FollowedRemoteSystem(host, settings, decision);
+		if (decision.follow == vcs_choice::Follow::NoConflict) return true;
 		decision.git_path = execution_hosts::JoinRemotePath(host.platform, decision.git_root, ".git");
 		decision.svn_path = execution_hosts::JoinRemotePath(host.platform, decision.svn_root, ".svn");
-		decision.follow = vcs_choice::SavedChoice(settings.vcs_workspace_choices, host.id,
-		    [&](const std::string& saved) { return execution_hosts::RemotePathsMatch(host.platform, saved, decision.svn_root); });
 		return true;
+	}
+
+	vcs_choice::Follow FollowedRemoteSystem(const ExecutionHost& host, const AppSettings& settings, const RemoteVcsDecision& decision)
+	{
+		if (decision.git_root.empty() || decision.svn_root.empty() || !settings.git_enabled || !settings.svn_enabled) return vcs_choice::Follow::NoConflict;
+		return vcs_choice::SavedChoice(settings.vcs_workspace_choices, host.id,
+		    [&](const std::string& saved) { return execution_hosts::RemotePathsMatch(host.platform, saved, decision.svn_root); });
 	}
 
 	bool GitWorktreeService::ValidateRemotePreparedWorkspace(const ExecutionHost& host, const std::filesystem::path& root,

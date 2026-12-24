@@ -47,6 +47,9 @@ namespace uam
 	bool DecideRemoteVcs(remote::RunnerClient& client, const ExecutionHost& host, const AppSettings& settings, const std::string& directory,
 	    RemoteVcsDecision& decision, std::string& error, std::stop_token stop = {});
 
+	/// The system followed now for roots DecideRemoteVcs already read, without asking the host again.
+	vcs_choice::Follow FollowedRemoteSystem(const ExecutionHost& host, const AppSettings& settings, const RemoteVcsDecision& decision);
+
 	struct GitWorktreeStatus
 	{
 		bool is_git_repository = false;

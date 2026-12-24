@@ -4436,7 +4436,10 @@ namespace uam
 	{
 		std::filesystem::path workspace;
 		std::string host_id;
-		/// The remembered Git or SVN choices it was prepared with; a new choice prepares it again.
+		/// Whether this workspace used Git when it was prepared, which decides the kind of baseline; a choice that changes that
+		/// prepares it again. An SSH host's folders are read by the worker, so `roots` stays empty until it knows.
+		bool git_followed = true;
+		std::optional<uam::RemoteVcsDecision> roots;
 		std::vector<VcsWorkspaceChoice> choices;
 		std::shared_ptr<std::stop_source> cancellation = std::make_shared<std::stop_source>();
 		std::mutex mutex;
@@ -4450,6 +4453,18 @@ namespace uam
 
 	namespace
 	{
+		bool FollowsGit(const uam::vcs_choice::Follow follow) { return follow != uam::vcs_choice::Follow::Undecided && !uam::vcs_choice::FollowsSvn(follow); }
+
+		/// Whether this SSH chat's own folder now uses the other system. A choice for another folder must not, because a
+		/// baseline prepared again stops the launch that needs it, for example a goal's next turn. Call with task.mutex held.
+		bool RemoteFollowChanged(const AppState& app, const ChatSession& chat, const ChatBaselinePreparation& task)
+		{
+			const ExecutionHost* host = uam::execution_hosts::Find(app.settings.execution_hosts, chat.execution_host_id);
+			// The host has not said which folder holds the SVN files, so any choice can be about this chat's.
+			if (host == nullptr || !task.roots) return app.settings.svn_enabled && task.choices != app.settings.vcs_workspace_choices;
+			return FollowsGit(uam::FollowedRemoteSystem(*host, app.settings, *task.roots)) != task.git_followed;
+		}
+
 		/// The SVN record and its saved copies; a Git baseline's small record is left as before.
 		void RemoveSvnChatBaseline(const AppState& app, const std::string& chat_id)
 		{
@@ -4536,21 +4551,24 @@ namespace uam
 		}
 		const std::filesystem::path workspace = uam::paths::ResolveWorkspaceRootPath(app, chat);
 		// With both Git and SVN files, only the followed system records a baseline; before the choice there is none.
-		const uam::vcs_choice::Follow follow = uam::paths::IsControllerLocalWorkspace(chat) ? uam::vcs_choice::Decide(app.settings, workspace).follow : uam::vcs_choice::Follow::NoConflict;
+		const bool local = uam::paths::IsControllerLocalWorkspace(chat);
+		const uam::vcs_choice::Follow follow = local ? uam::vcs_choice::Decide(app.settings, workspace).follow : uam::vcs_choice::Follow::NoConflict;
 		if (follow == uam::vcs_choice::Follow::Undecided) return ChatBaselineReadiness::Unavailable;
 		// A plain local SVN working copy gets its own kind of baseline (#310).
-		if (uam::paths::IsControllerLocalWorkspace(chat) && !uam::paths::FindNearestVcsRoot(workspace, uam::paths::VcsRootKinds::GitOnly).git &&
+		if (local && !uam::paths::FindNearestVcsRoot(workspace, uam::paths::VcsRootKinds::GitOnly).git &&
 		    !(app.settings.svn_enabled && uam::paths::FindNearestVcsRoot(workspace).svn))
 			return ChatBaselineReadiness::Unavailable;
 		auto found = app.repository_baseline_preparations.find(chat.id);
 		bool failed = false;
+		bool follow_changed = false;
 		if (found != app.repository_baseline_preparations.end())
 		{
 			std::scoped_lock lock(found->second->mutex);
 			failed = found->second->result == ChatBaselineReadiness::Failed;
+			follow_changed = local ? found->second->git_followed != FollowsGit(follow) : RemoteFollowChanged(app, chat, *found->second);
 		}
 		if (found != app.repository_baseline_preparations.end() &&
-		    ((retry_failed && failed) || found->second->workspace != workspace || found->second->choices != app.settings.vcs_workspace_choices || found->second->host_id != ChatBaselineHostIdentity(app, chat) || found->second->cancellation->stop_requested()))
+		    ((retry_failed && failed) || found->second->workspace != workspace || follow_changed || found->second->host_id != ChatBaselineHostIdentity(app, chat) || found->second->cancellation->stop_requested()))
 		{
 			found->second->cancellation->request_stop();
 			{
@@ -4574,6 +4592,7 @@ namespace uam
 			std::shared_ptr<ChatBaselinePreparation> task = std::make_shared<ChatBaselinePreparation>();
 			task->workspace = workspace;
 			task->host_id = ChatBaselineHostIdentity(app, chat);
+			task->git_followed = FollowsGit(follow);
 			task->choices = app.settings.vcs_workspace_choices;
 			const std::filesystem::path data_root = app.data_root;
 			const AppSettings settings = app.settings;
@@ -4591,6 +4610,8 @@ namespace uam
 				ChatBaselineReadiness result = ChatBaselineReadiness::Unavailable;
 				bool svn_capture = false;
 				bool already_saved = false;
+				bool git_followed = FollowsGit(follow);
+				std::optional<uam::RemoteVcsDecision> roots;
 				try
 				{
 					std::unique_ptr<RemoteVcsContext> remote;
@@ -4598,8 +4619,11 @@ namespace uam
 					GitReviewIndex probe(workspace, target->cancellation->get_token(), remote.get());
 					uam::RemoteVcsDecision remote_decision;
 					// Git on the host is read, and written to, only once it is known to be the followed system.
-					const bool git_followed = remote ? !settings.svn_enabled || (remote->Decide(settings, remote_decision, error, target->cancellation->get_token()) && remote_decision.follow != uam::vcs_choice::Follow::Undecided && !uam::vcs_choice::FollowsSvn(remote_decision.follow))
-					    : !uam::vcs_choice::FollowsSvn(follow);
+					if (remote && settings.svn_enabled)
+					{
+						if (remote->Decide(settings, remote_decision, error, target->cancellation->get_token())) roots = remote_decision;
+						git_followed = roots && FollowsGit(roots->follow);
+					}
 					const ProcessExecutionResult repository = !git_followed ? ProcessExecutionResult{} : probe.Run({"rev-parse", "--show-toplevel"});
 					if (CommandSucceeded(repository))
 					{
@@ -4636,6 +4660,8 @@ namespace uam
 					if (target->chat_deleted || !already_saved) RemoveSvnChatBaseline(snapshot, chat.id);
 					if (result == ChatBaselineReadiness::Ready) result = ChatBaselineReadiness::Failed;
 				}
+				target->git_followed = git_followed;
+				target->roots = std::move(roots);
 				target->result = result;
 				target->error = std::move(error);
 			});
