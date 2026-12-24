@@ -868,9 +868,9 @@ export function AppShell() {
   const isNewChatModalOpen = useAppStore((s) => s.isNewChatModalOpen)
   const isSettingsOpen = useAppStore((s) => s.isSettingsOpen)
   const firstRunGuideOpen = useAppStore(isFirstRunGuideOpen)
-  // A link in the first-run guide opens Settings, so the startup questions also wait until that page is closed.
+  // The first-run guide can end in Settings or New chat, so the startup questions also wait until that is closed.
   const startupQuestionsHeld = useRef(false)
-  startupQuestionsHeld.current = firstRunGuideOpen || (startupQuestionsHeld.current && isSettingsOpen)
+  startupQuestionsHeld.current = firstRunGuideOpen || (startupQuestionsHeld.current && (isSettingsOpen || isNewChatModalOpen))
   // Settings has its own button to review existing history; that request is answered at once.
   const historyReviewRequested = useAppStore((state) => state.startupNativeImportReviewSequence > 0)
   const [usageOpen, setUsageOpen] = useState(false)
@@ -1339,7 +1339,7 @@ export function AppShell() {
       />
 
       <GettingStartedGuide />
-      {/* The startup questions about existing history wait for the first-run guide and the Settings page it opened. */}
+      {/* The startup questions about existing history wait for the first-run guide and the Settings page or New chat window it opened. */}
       {(!startupQuestionsHeld.current || historyReviewRequested) && <StartupNativeImportChooser />}
       {!startupQuestionsHeld.current && <LegacyChatImportPrompt />}
       <LeftoverShellActionPrompt />

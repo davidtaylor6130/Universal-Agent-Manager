@@ -185,7 +185,7 @@ describe('AppShell', () => {
       expect(document.body.querySelectorAll('[aria-modal="true"]')).toHaveLength(1)
       expect(actions).not.toContain('getLegacyChatImports')
       expect(actions).not.toContain('getStartupNativeImports')
-      await act(async () => Array.from(document.body.querySelectorAll('button')).find((button) => button.textContent === 'Got it')!.click())
+      await act(async () => Array.from(document.body.querySelectorAll('button')).find((button) => button.textContent === 'Skip setup')!.click())
       expect(actions).toContain('dismissGettingStarted')
       expect(actions).toContain('getStartupNativeImports')
       expect(document.body.textContent).toContain('Chat history from a previous version')
@@ -214,6 +214,7 @@ describe('AppShell', () => {
       expect(document.body.querySelectorAll('[aria-modal="true"]')).toHaveLength(1)
       expect(actions).not.toContain('getLegacyChatImports')
       expect(actions).not.toContain('getStartupNativeImports')
+      for (let step = 0; step < 4; step++) await act(async () => Array.from(document.body.querySelectorAll('button')).find((button) => button.textContent === 'Next')!.click())
       await act(async () => document.body.querySelector<HTMLButtonElement>('[aria-label="Open Agents"]')!.click())
       expect(actions).toContain('dismissGettingStarted')
       expect(useAppStore.getState().isSettingsOpen).toBe(true)
@@ -229,6 +230,29 @@ describe('AppShell', () => {
       host.remove()
       delete window.cefQuery
       useAppStore.setState({ gettingStartedPending: false, gettingStartedView: 'auto', isSettingsOpen: false, requestedSettingsSection: null, startupNativeImportReviewSequence: 0, startupNativeImports: importsBefore })
+    }
+  })
+
+  it('asks about existing history only after the New chat window opened from the first-run guide is closed', async () => {
+    const importsBefore = useAppStore.getState().startupNativeImports
+    window.cefQuery = ({ request, onSuccess }) => onSuccess(JSON.parse(request).action === 'getLegacyChatImports' ? '{"sources":[{"path":"/old","chatCount":2}]}' : '{}')
+    useAppStore.setState({ updateChecksEnabled: false, gettingStartedPending: true, gettingStartedView: 'auto' })
+    const host = document.createElement('div')
+    document.body.append(host)
+    const root = createRoot(host)
+    try {
+      await act(async () => root.render(<AppShell />))
+      for (let step = 0; step < 4; step++) await act(async () => Array.from(document.body.querySelectorAll('button')).find((button) => button.textContent === 'Next')!.click())
+      await act(async () => Array.from(document.body.querySelectorAll<HTMLButtonElement>('.uam-dialog__footer button')).find((button) => button.textContent === 'New chat')!.click())
+      expect(useAppStore.getState().isNewChatModalOpen).toBe(true)
+      expect(document.body.textContent).not.toContain('Chat history from a previous version')
+      await act(async () => useAppStore.getState().setNewChatModalOpen(false))
+      expect(document.body.textContent).toContain('Chat history from a previous version')
+    } finally {
+      act(() => root.unmount())
+      host.remove()
+      delete window.cefQuery
+      useAppStore.setState({ gettingStartedPending: false, gettingStartedView: 'auto', isNewChatModalOpen: false, startupNativeImports: importsBefore })
     }
   })
 

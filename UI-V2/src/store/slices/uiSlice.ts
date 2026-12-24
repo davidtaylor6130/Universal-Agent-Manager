@@ -437,11 +437,12 @@ export function createUiSlice(set: ZustandSet, get: ZustandGet, inCef: boolean) 
     },
     openSettingsSection: (section: LinkedSettingsSection) => set({ isSettingsOpen: true, requestedSettingsSection: section }),
     openGettingStarted: () => set({ gettingStartedView: 'open' }),
-    closeGettingStarted: async () => {
+    closeGettingStarted: () => set({ gettingStartedView: 'closed' }),
+    finishGettingStarted: async () => {
       set({ gettingStartedView: 'closed' })
       if (!get().gettingStartedPending || !isCefContext()) return
       const response = await sendToCEF({ action: 'dismissGettingStarted', requestId: createRequestId('dismissGettingStarted') })
-      if (!response.ok) reportAppFailure('Could not save that you closed the getting started guide.', 'It opens again the next time you start UAM.')
+      if (!response.ok) reportAppFailure('Could not save that setup is finished.', 'It opens again the next time you start UAM.')
     },
     setWorkingDisplayMode: (workingDisplayMode: 'compact' | 'verbose') => set((state: AppState) => {
       writeStoredAppShellLayout({ ...state, workingDisplayMode })

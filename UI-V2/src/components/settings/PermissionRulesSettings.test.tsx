@@ -43,7 +43,7 @@ describe('PermissionRulesSettings', () => {
     show()
     const text = document.querySelector('section[aria-label="Saved Codex rules"]')?.textContent
     expect(text).toContain('This includes Plan, read-only agents and goal reviews.')
-    expect(text).toContain('the rules below cannot stop it')
+    expect(text).toContain('permission rules in UAM cannot stop it')
     expect(text).toContain('.codex/rules')
   })
 

@@ -533,7 +533,10 @@ export interface AppState extends VoiceInputSettings, VcsStorageSettings {
   setSettingsOpen: (open: boolean) => void
   openSettingsSection: (section: LinkedSettingsSection) => void
   openGettingStarted: () => void
-  closeGettingStarted: () => Promise<void>
+  /** Closes setup for this run only; an unfinished first run shows it again at the next start. */
+  closeGettingStarted: () => void
+  /** Closes setup for good: it was finished or skipped on purpose. */
+  finishGettingStarted: () => Promise<void>
   setSettingsScopeHostId: (hostId: string) => void
   setSidebarCollapsed: (collapsed: boolean) => void
   setCommitPanelOpen: (open: boolean) => void

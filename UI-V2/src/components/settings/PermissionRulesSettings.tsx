@@ -5,6 +5,7 @@ import { useAppStore } from '../../store/useAppStore'
 import { COMMAND_GROUPS, commandGroupRule, commandPatternLabel, isCommandGroupSwitch, permissionRuleError, type PermissionCommandRule, type PermissionRuleAction, type PermissionRuleTestResult, type PermissionRuleTool } from '../../types/permissionRules'
 import { providerShortName } from '../../utils/providerMetadata'
 import { ProviderLogo } from '../shared/ProviderLogo'
+import { SavedCodexRulesText } from '../shared/SavedCodexRulesText'
 import { Button, ConfirmDialog, Dialog, EXIT_MS, IconButton, MenuSelect, Presence, Reveal, Switch, motionAllowed, scaledMs, FieldError } from '../ui'
 import { SaveButton, SettingRow, SettingsField, SettingsSection } from './SettingsPrimitives'
 import './provider-settings.css'
@@ -197,8 +198,7 @@ export function PermissionRulesSettings() {
     </SettingsSection>
 
     {CODEX_ENABLED && <SettingsSection title="Saved Codex rules">
-      <p className="text-sm">If a rule saved in Codex allows a command, Codex can run it without asking and outside its read-only limits. This includes Plan, read-only agents and goal reviews. The command could change files or use the network, and the rules below cannot stop it.</p>
-      <p className="text-sm">Codex keeps these rules in <code>.codex/rules</code>, in your home folder and in projects you trust. UAM does not edit them. Remove a rule there to stop it.</p>
+      <SavedCodexRulesText />
     </SettingsSection>}
 
     <SettingsSection title="Rules"

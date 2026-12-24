@@ -16,6 +16,7 @@ import { PhonePairingPanel } from './PhonePairingPanel'
 import { PhoneTokenRegenerateRow } from './PhoneTokenRegenerateRow'
 import { PhoneRestartButton } from './PhoneRestartButton'
 import { AutomationSettings } from './AutomationSettings'
+import { PERMISSION_DEFAULT_OPTIONS, completeProviderDefaults } from '../../utils/permissionDefaults'
 import { SETTINGS_ALL_ENVIRONMENTS } from '../../utils/settingsScope'
 import { ProviderConnections } from './ProviderConnections'
 import { CustomAcpAgentSettings, type CustomAcpAgentSettingsHandle } from './CustomAcpAgentSettings'
@@ -279,13 +280,6 @@ interface MemoryModelOption {
   label: string
   detail: string
 }
-
-const PERMISSION_DEFAULT_OPTIONS: MemoryModelOption[] = [
-  { id: 'off', label: 'Ask every time', detail: 'Leave every permission request for you.' },
-  { id: 'acceptEdits', label: 'Accept edits', detail: 'Approve workspace file edits; ask for everything else.' },
-  { id: 'aiReview', label: 'AI review', detail: 'An AI reviewer decides. Failures and doubts return to you.' },
-  { id: 'yolo', label: 'YOLO', detail: 'Automatically approve commands and file changes.' },
-]
 
 function providerDisplayName(provider?: Provider, fallbackId = '') {
   return providerShortName(provider, fallbackId)
@@ -1469,23 +1463,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
     if (activeSessionId) void refreshUamAgents(activeSessionId)
   }, [activeSessionId, refreshUamAgents])
 
-  const defaultsForProvider = (provider: Provider): ProviderChatDefaults => {
-    const saved = providerChatDefaults[provider.id]
-    return {
-      modelId: saved?.modelId ?? '',
-      reviewerModelId: saved?.reviewerModelId ?? '',
-      featurePreference: saved?.featurePreference === 'provider' ? 'provider' : 'uam',
-      hiddenModelIds: saved?.hiddenModelIds ?? [],
-      hiddenProviderIds: saved?.hiddenProviderIds ?? [],
-      approvalMode: saved?.approvalMode ?? 'default',
-      commandSafetyTier: saved?.commandSafetyTier ?? 'off',
-      memoryLevel: saved?.memoryLevel ?? 'default',
-      memoryEnabled: saved?.memoryEnabled ?? memoryEnabledDefault,
-      smallModelMode: saved?.smallModelMode ?? false,
-      reasoningEffort: saved?.reasoningEffort ?? '',
-      serviceTier: saved?.serviceTier ?? '',
-    }
-  }
+  const defaultsForProvider = (provider: Provider) => completeProviderDefaults(providerChatDefaults[provider.id], memoryEnabledDefault)
 
   const updateProviderDefaults = (providerId: string, defaults: ProviderChatDefaults) => {
     void setProviderChatDefaults({
@@ -3374,7 +3352,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
         <SettingsSection title="Help">
           <SettingRow
             title="Getting started guide"
-            description="What UAM changes and where permissions come from."
+            description="Set up UAM step by step."
             control={<Button size="sm" onClick={openGettingStarted}>Open guide</Button>}
           />
         </SettingsSection>
