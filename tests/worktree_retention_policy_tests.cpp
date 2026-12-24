@@ -918,6 +918,78 @@ UAM_TEST(WorktreeCleanupCountsEveryChatThatWorksInTheFolder)
 	UAM_ASSERT_EQ(found, std::size_t{1});
 }
 
+UAM_TEST(WorktreeCleanupQuestionsFollowDeletedChatsWithoutWaitingForTheNextScan)
+{
+	if (!GitAvailableForTests()) return;
+	CleanupFixture fixture("uam-cleanup-deleted-chats");
+	uam::AppState& app = fixture.app;
+	const auto add_visitor = [&](const std::string& id, const fs::path& worktree)
+	{
+		ChatSession chat;
+		chat.id = id;
+		chat.workspace_directory = worktree.string();
+		app.chats.push_back(chat);
+		UAM_ASSERT(ChatRepository::SaveChat(app.data_root, chat));
+	};
+	const fs::path shared = fixture.AddWorktree("shared", true), own = fixture.AddWorktree("own", true), visited = fixture.AddWorktree("visited", true);
+	for (const fs::path& worktree : {shared, own, visited}) UAM_ASSERT(uam::io::WriteTextFile(worktree / "notes.txt", "unsaved\n"));
+	add_visitor("shared-other", shared);
+	add_visitor("visited-other", visited);
+	fixture.Age();
+	uam::WorktreeRetentionService service;
+	std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+	RunRetentionPasses(service, app, now);
+	UAM_ASSERT_EQ(app.worktree_cleanup_questions.size(), std::size_t{3});
+	UAM_ASSERT(fixture.QuestionFor(shared)->shared && fixture.QuestionFor(visited)->shared && !fixture.QuestionFor(own)->shared);
+	UAM_ASSERT(!service.Poll(app, now));
+
+	uam::WorkspaceDeletionTask deletion;
+	UAM_ASSERT(uam::PrepareChatDeletion(app, {"shared-other", "own", "visited"}, deletion));
+	UAM_ASSERT(uam::StageWorkspaceDeletion(deletion));
+	uam::CommitWorkspaceDeletion(app, deletion);
+	UAM_ASSERT(!deletion.commit_rejected);
+	UAM_ASSERT(uam::CleanupWorkspaceDeletion(deletion));
+	UAM_ASSERT(service.Poll(app, now));
+	UAM_ASSERT(!service.Poll(app, now));
+	UAM_ASSERT(!fixture.QuestionFor(shared)->shared);
+	UAM_ASSERT_EQ(fixture.QuestionFor(shared)->chat_id, std::string("shared"));
+	UAM_ASSERT(fixture.QuestionFor(own)->chat_id.empty());
+	// Only a chat that does not own the worktree is left in it, so it is in use and nobody can be asked.
+	UAM_ASSERT(fixture.QuestionFor(visited) == nullptr);
+
+	std::string error;
+	if (!fixture.Answer(uam::WorktreeCleanupAnswer::Remove, own, error)) uam_test::Fail(error.c_str(), __FILE__, __LINE__);
+	UAM_ASSERT(!fs::exists(own) && fs::exists(shared) && fs::exists(visited));
+	const uam::WorktreeCleanupQuestion question = *fixture.QuestionFor(shared);
+	const auto task = uam::WorktreeRetentionService::Begin(app, uam::WorktreeCleanupAnswer::Remove, question.id, question.state, error);
+	if (!task) uam_test::Fail(error.c_str(), __FILE__, __LINE__);
+	UAM_ASSERT_EQ(task->discard_chat_id, std::string("shared"));
+	UAM_ASSERT(uam::WorktreeRetentionService::StillAsShown(*task));
+	const uam::GitWorktreeOperationResult removed = uam::GitWorktreeService().DiscardChatChanges(app, *ChatDomainService().FindChatById(app, "shared"), question.state);
+	if (!removed.ok) uam_test::Fail(removed.message.c_str(), __FILE__, __LINE__);
+	UAM_ASSERT(!fs::exists(shared));
+	uam::WorktreeRetentionService::Finish(app, *task, true);
+	service.Stop();
+}
+
+UAM_TEST(WorktreeCleanupAnswerAfterAChatWasDeletedNeedsNoScanInBetween)
+{
+	if (!GitAvailableForTests()) return;
+	CleanupFixture fixture("uam-cleanup-deleted-now");
+	const fs::path worktree = fixture.AddWorktree("own", true);
+	UAM_ASSERT(uam::io::WriteTextFile(worktree / "notes.txt", "unsaved\n"));
+	fixture.Age();
+	fixture.Scan();
+	UAM_ASSERT_EQ(fixture.QuestionFor(worktree)->chat_id, std::string("own"));
+	fixture.app.chats.clear();
+	UAM_ASSERT(!ChatRepository::DeleteChatStorageFiles(fixture.app.data_root, "own").Failed());
+	std::string error;
+	UAM_ASSERT(!fixture.Answer(uam::WorktreeCleanupAnswer::SaveChanges, worktree, error) && fs::exists(worktree / "notes.txt"));
+	if (!fixture.Answer(uam::WorktreeCleanupAnswer::Remove, worktree, error)) uam_test::Fail(error.c_str(), __FILE__, __LINE__);
+	UAM_ASSERT(!fs::exists(worktree));
+	UAM_ASSERT(RunGitForTest(fixture.repo, "rev-parse --verify " + ShellQuoteForTest(fixture.branches["own"])));
+}
+
 UAM_TEST(WorktreeCleanupKeepsAWorktreeUsedWhileItIsSavedOrChecked)
 {
 	if (!GitAvailableForTests()) return;

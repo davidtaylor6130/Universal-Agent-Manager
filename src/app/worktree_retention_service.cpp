@@ -14,6 +14,7 @@
 #include "common/utils/string_utils.h"
 
 #include <deque>
+#include <map>
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <unordered_map>
@@ -96,6 +97,13 @@ namespace uam
 
 		std::string SavedCopyState(const SavedWorktreeChanges& saved, const std::size_t commits) { return saved.files_tree + saved.staged_tree + std::to_string(commits); }
 
+		/// The local folder a chat works in; empty when it has none here. A side chat works in its parent's worktree without owning it.
+		std::filesystem::path ChatWorkFolder(const ChatSession& chat, bool& owns)
+		{
+			owns = paths::IsGitWorktreeIsolated(chat) && !chat.workspace_worktree_directory.empty();
+			return paths::IsControllerLocalWorkspace(chat) ? paths::PathFromUtf8(owns ? chat.workspace_worktree_directory : chat.workspace_directory) : std::filesystem::path();
+		}
+
 		std::string ActivityText(const std::filesystem::file_time_type time) { return std::to_string(static_cast<std::int64_t>(time.time_since_epoch().count())); }
 	}
 
@@ -132,15 +140,14 @@ namespace uam
 			if (!paths::IsControllerLocalWorkspace(chat)) continue;
 			for (const std::string* path : {&chat.workspace_directory, &chat.workspace_worktree_directory, &chat.workspace_source_directory})
 				if (!path->empty()) snapshot.protected_paths.push_back(paths::PathFromUtf8(*path));
-			// A side chat works in its parent's worktree without owning it.
-			const bool owns = paths::IsGitWorktreeIsolated(chat) && !chat.workspace_worktree_directory.empty();
+			bool owns = false;
+			const std::filesystem::path folder = ChatWorkFolder(chat, owns);
 			if (running.contains(chat.id))
 			{
 				for (const std::string* path : {&chat.workspace_directory, &chat.workspace_worktree_directory})
 					if (!path->empty()) snapshot.running_folders.push_back(paths::PathFromUtf8(*path));
 			}
-			else if (owns || !chat.workspace_directory.empty())
-				snapshot.chat_worktrees.push_back({chat.id, paths::PathFromUtf8(owns ? chat.workspace_worktree_directory : chat.workspace_directory), owns});
+			else if (!folder.empty()) snapshot.chat_worktrees.push_back({chat.id, folder, owns});
 		}
 		// Archived agent transcripts are deliberately excluded from the sidebar catalogue.
 		for (const AgentRun& run : app.agent_runs)
@@ -417,6 +424,42 @@ namespace uam
 		return result;
 	}
 
+	bool WorktreeRetentionService::RefreshQuestionChats(AppState& app)
+	{
+		if (std::ranges::all_of(app.worktree_cleanup_questions, &WorktreeCleanupQuestion::saved_copy)) return false;
+		struct Users
+		{
+			std::string owner;
+			std::size_t count = 0;
+		};
+		std::unordered_map<std::string, Users> users_by_folder;
+		std::map<std::filesystem::path, std::string> keys;
+		for (const ChatSession& chat : app.chats)
+		{
+			bool owns = false;
+			const std::filesystem::path folder = ChatWorkFolder(chat, owns);
+			if (folder.empty()) continue;
+			std::string& key = keys[folder];
+			if (key.empty()) key = WorktreeFolderKey(folder);
+			Users& users = users_by_folder[key];
+			++users.count;
+			if (owns && users.owner.empty()) users.owner = chat.id;
+		}
+		std::vector<WorktreeCleanupQuestion> questions = app.worktree_cleanup_questions;
+		std::erase_if(questions, [&](WorktreeCleanupQuestion& question)
+		{
+			if (question.saved_copy) return false;
+			const Users& users = users_by_folder[question.id];
+			question.chat_id = users.owner;
+			question.shared = users.count > 1;
+			// Only a chat that does not own the folder is left in it, so there is nobody to ask, as in a scan.
+			return users.owner.empty() && users.count != 0;
+		});
+		if (questions == app.worktree_cleanup_questions) return false;
+		app.worktree_cleanup_questions = std::move(questions);
+		return true;
+	}
+
 	bool WorktreeRetentionService::RefreshSavedWorktrees(AppState& app)
 	{
 		std::vector<SavedWorktreeSummary> saved;
@@ -439,6 +482,8 @@ namespace uam
 	{
 		const std::shared_ptr<AnswerTask> task = std::make_shared<AnswerTask>();
 		task->answer = answer;
+		// The chats may have changed since the question was made or last shown.
+		if (answer == WorktreeCleanupAnswer::Remove || answer == WorktreeCleanupAnswer::SaveChanges) (void)RefreshQuestionChats(app);
 		for (const WorktreeCleanupQuestion& question : app.worktree_cleanup_questions)
 			if ((answer == WorktreeCleanupAnswer::Told && id.empty()) || (question.id == id && question.state == state)) task->questions.push_back(question);
 		if (task->questions.empty()) { error = "This worktree changed since you were asked. It was kept."; return {}; }
@@ -595,6 +640,8 @@ namespace uam
 			if (m_policyRevision > 1) m_nextScan = now;
 			m_nextCapture = {};
 		}
+		if (app.chats.size() < m_chatCount) changed = RefreshQuestionChats(app) || changed;
+		m_chatCount = app.chats.size();
 		if (m_worker.valid())
 		{
 			if (m_worker.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return changed;
@@ -617,6 +664,8 @@ namespace uam
 						app.worktree_cleanup_questions = std::move(result.questions);
 						changed = true;
 					}
+					// A chat may have been deleted while the scan ran.
+					changed = RefreshQuestionChats(app) || changed;
 					changed = RefreshSavedWorktrees(app) || changed;
 				}
 			}
