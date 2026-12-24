@@ -38,6 +38,22 @@ describe('Repository diff request ownership', () => {
   })
 })
 
+it('warns that a copied patch may not apply when the file has characters that are not UTF-8', async () => {
+  const host = document.createElement('div'); document.body.append(host)
+  const root = createRoot(host)
+  const file: VcsChangedFile = { path: 'latin.txt', status: 'M', staged: false, binary: false, additions: 1, deletions: 1 }
+  const show = async (path: string, diff: string) => act(async () => root.render(<RepositoryDiffDialog chatId="one" file={{ ...file, path }} vcsType="git" getDiff={async () => diff} onClose={() => {}} />))
+  try {
+    await show('latin.txt', '@@ -1 +1 @@\n-caf\uFFFD\n+tea')
+    expect(document.body.textContent).toContain('A copied patch may not apply to those lines.')
+    await show('utf8.txt', '@@ -1 +1 @@\n-café\n+tea')
+    expect(document.body.textContent).toContain('café')
+    expect(document.body.textContent).not.toContain('A copied patch may not apply')
+  } finally {
+    act(() => root.unmount())
+    host.remove()
+  }
+})
 
 it('remembers the layout without refetching the diff and tolerates unavailable preference storage', async () => {
   let preference = 'split'

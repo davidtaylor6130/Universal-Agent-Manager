@@ -147,6 +147,70 @@ namespace
 	}
 }
 
+UAM_TEST(DeletionRemovesChatsThatAreTooLargeOrDamagedToOpen)
+{
+	struct ReadLimit
+	{
+		~ReadLimit() { ChatRepository::SetMaxChatReadBytesForTests(0); }
+	} restore_limit;
+	for (const std::string kind : {"oversized", "damaged", "missing"})
+		for (const bool restart : {false, true})
+		{
+			TempDir temp("uam-delete-unopenable-" + kind);
+			ScopedEnvVar provider_home("GEMINI_CLI_HOME", (temp.root / "provider-home").string());
+			ChatRepository::SetMaxChatReadBytesForTests(0);
+			uam::AppState app;
+			app.data_root = temp.root / "data";
+			app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+			const std::string workspace = (temp.root / "workspace").string();
+			fs::create_directories(workspace);
+			ChatSession victim = BatchDeletionChat(app, "victim", "victim", "", workspace);
+			victim.native_session_id = "019c3c97-3c20-75d1-be43-2a6e4e67b02d";
+			victim.messages.push_back(Message{MessageRole::User, std::string(256 * 1024, 'x')});
+			UAM_ASSERT(ChatRepository::SaveChat(app.data_root, victim));
+			(void)BatchDeletionChat(app, "kept", "kept", "", workspace);
+			app.chats = ChatRepository::LoadLocalChatSummaries(app.data_root);
+			const fs::path primary = AppPaths::UamChatFilePath(app.data_root, victim.id);
+			if (kind == "oversized") ChatRepository::SetMaxChatReadBytesForTests(64 * 1024);
+			else
+			{
+				fs::remove(uam::io::MakeBackupPath(primary));
+				if (kind == "damaged") UAM_ASSERT(uam::io::WriteTextFile(primary, "{ damaged"));
+				else fs::remove(primary);
+			}
+			const std::string saved = kind == "missing" ? std::string() : ReadFile(primary);
+
+			uam::WorkspaceDeletionTask task;
+			UAM_ASSERT(uam::PrepareChatDeletion(app, {victim.id}, task));
+			UAM_ASSERT(uam::StageWorkspaceDeletion(task));
+			const fs::path staging = app.data_root / ".deletion-transaction";
+			// A readable file of any size is its own recovery copy; a damaged one is kept beside a record without messages.
+			const fs::path kept_copy = kind == "oversized" ? AppPaths::UamChatFilePath(staging, victim.id) : staging / "originals" / primary.filename();
+			if (kind != "missing") UAM_ASSERT_EQ(ReadFile(kept_copy), saved);
+			if (restart)
+			{
+				// UAM stopped right after staging: the next start finishes the deletion and still knows the provider session.
+				const std::vector<ChatSession> pending = uam::ReadPendingDeletionChats(app.data_root);
+				UAM_ASSERT_EQ(pending.size(), std::size_t{1});
+				UAM_ASSERT_EQ(pending.front().native_session_id, std::string("019c3c97-3c20-75d1-be43-2a6e4e67b02d"));
+				uam::AppState reopened;
+				reopened.data_root = app.data_root;
+				reopened.provider_profiles = app.provider_profiles;
+				UAM_ASSERT(uam::RecoverPendingDeletionTransaction(reopened));
+			}
+			else
+			{
+				uam::CommitWorkspaceDeletion(app, task);
+				UAM_ASSERT(uam::CleanupWorkspaceDeletion(task));
+				UAM_ASSERT_EQ(RemainingChatIds(app), (std::vector<std::string>{"kept"}));
+			}
+			UAM_ASSERT(!fs::exists(primary));
+			UAM_ASSERT(!fs::exists(staging));
+			UAM_ASSERT(!fs::exists(app.data_root / "deletion-transaction.json"));
+			UAM_ASSERT(fs::exists(AppPaths::UamChatFilePath(app.data_root, "kept")));
+		}
+}
+
 UAM_TEST(DeletionBatchDeletesEveryUnblockedFamilyAndReportsEachBlockedOne)
 {
 	TempDir temp("uam-deletion-batch-partial");

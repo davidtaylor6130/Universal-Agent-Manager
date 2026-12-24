@@ -7,6 +7,7 @@
 #include <atomic>
 
 #include <chrono>
+#include <cstdint>
 #include <condition_variable>
 #include <deque>
 #include <fstream>
@@ -34,6 +35,13 @@ namespace
 	std::ofstream g_file;
 	std::filesystem::path g_path;
 	std::uintmax_t g_bytes = 0;
+	// While backups cannot be rotated the log grows past kMaxFileBytes, but never past this.
+	constexpr std::uintmax_t kMaxUnrotatedBytes = 2 * static_cast<std::uintmax_t>(kMaxFileBytes);
+	// After a failed rotation, open, write or flush, file logging tries again at this time instead of for every line.
+	std::chrono::steady_clock::time_point g_retryAt{};
+	std::size_t g_missingEntries = 0;
+	std::atomic<std::int64_t> g_retryDelayMilliseconds{60 * 1000};
+	std::atomic<bool> g_failRotationForTests{false};
 	std::unique_ptr<std::jthread> g_worker;
 	uam::WorkspaceLeaseGate g_retentionGate;
 	std::atomic<int> g_backupRetentionDays{14};
@@ -75,6 +83,32 @@ namespace
 		return OpenRegular(g_path, g_file, mode);
 	}
 
+	void RetryLater()
+	{
+		g_retryAt = std::chrono::steady_clock::now() + std::chrono::milliseconds(g_retryDelayMilliseconds.load());
+	}
+
+	void SuspendFile(const char* what)
+	{
+		g_file.close();
+		g_file.clear();
+		RetryLater();
+		std::cerr << "Diagnostic log " << what << "; using stderr and trying the file again shortly.\n";
+	}
+
+	bool OpenForAppend()
+	{
+		if (!Open(std::ios::app)) return false;
+		g_file.seekp(0, std::ios::end);
+		const std::streampos end = g_file.tellp();
+		if (end < 0) { g_file.close(); return false; }
+		g_bytes = static_cast<std::uintmax_t>(end);
+		return true;
+	}
+
+	/// <summary>Moves the log over its backup and starts a new one. The previous backup stays until that move succeeds.
+	/// When a held or locked file prevents it, the oversized log is reopened for appending and rotation is retried later.
+	/// Returns false when no file is open afterwards.</summary>
 	bool Rotate()
 	{
 		g_file.close();
@@ -86,30 +120,39 @@ namespace
 		if (error && error != std::errc::no_such_file_or_directory) return false;
 		if (std::filesystem::exists(status) && !std::filesystem::is_regular_file(status)) return false;
 		error.clear();
-		std::filesystem::remove(previous, error);
-		if (error) return false;
-		std::filesystem::rename(g_path, previous, error);
-		if (error) return false;
+		if (g_failRotationForTests.load()) error = std::make_error_code(std::errc::device_or_resource_busy);
+		else std::filesystem::rename(g_path, previous, error);
+		if (error)
+		{
+			RetryLater();
+			std::cerr << "Diagnostic log could not be rotated; appending and trying again shortly.\n";
+			return OpenForAppend();
+		}
 		g_bytes = 0;
 		return Open(std::ios::trunc);
 	}
 
 	void WriteLine(const std::string& line)
 	{
-		if (g_file.is_open())
+		const bool may_retry = std::chrono::steady_clock::now() >= g_retryAt;
+		if (!g_file.is_open() && may_retry && !OpenForAppend()) SuspendFile("could not be opened");
+		if (g_file.is_open() && g_bytes + line.size() > kMaxFileBytes && may_retry && !Rotate()) SuspendFile("could not be rotated");
+		if (g_file.is_open() && g_bytes + line.size() <= kMaxUnrotatedBytes)
 		{
-			if (g_bytes + line.size() <= kMaxFileBytes || Rotate())
+			std::string text;
+			if (g_missingEntries != 0)
+				text = uam::time::IsoUtcTimestampNow() + " Diagnostic file logging resumed; about " + std::to_string(g_missingEntries) + " entries are missing here.\n";
+			text += line;
+			g_file.write(text.data(), static_cast<std::streamsize>(text.size()));
+			if (g_file)
 			{
-				g_file.write(line.data(), static_cast<std::streamsize>(line.size()));
-				if (g_file)
-				{
-					g_bytes += line.size();
-					return;
-				}
+				g_bytes += text.size();
+				g_missingEntries = 0;
+				return;
 			}
-			g_file.close();
-			std::cerr << "Diagnostic file logging failed; using stderr.\n";
+			SuspendFile("write failed");
 		}
+		++g_missingEntries;
 		std::cerr << line;
 	}
 
@@ -286,8 +329,8 @@ namespace
 				g_file.flush();
 				if (!g_file)
 				{
-					g_file.close();
-					std::cerr << "Diagnostic log flush failed; using stderr.\n";
+					g_missingEntries += batch.size();
+					SuspendFile("flush failed");
 				}
 			}
 			{
@@ -319,31 +362,25 @@ bool StartFileLog(const std::filesystem::path& path, std::string& error, int bac
 	}
 	if (!ConfigureBackupRetention(backup_retention_days)) { error = "Diagnostic backup retention is invalid or busy."; return false; }
 	g_path = path;
-	if (Open(std::ios::app))
+	if (OpenForAppend())
 	{
-		g_file.seekp(0, std::ios::end);
-		const std::streampos end = g_file.tellp();
-		if (end >= 0)
+		if (g_bytes > kMaxFileBytes && !Rotate())
 		{
-			g_bytes = static_cast<std::uintmax_t>(end);
-			if (g_bytes > kMaxFileBytes && !Rotate())
-			{
-				error = "Oversized diagnostic log could not be rotated; using stderr.";
-				return false;
-			}
-			try
-			{
-				g_worker = std::make_unique<std::jthread>(Drain);
-				std::lock_guard<std::mutex> queue_lock(g_queueMutex);
-				g_accepting = true;
-				return true;
-			}
-			catch (const std::system_error& exception)
-			{
-				error = "Diagnostic logging worker could not start: " + std::string(exception.what());
-				g_file.close();
-				return false;
-			}
+			error = "Oversized diagnostic log could not be rotated; using stderr.";
+			return false;
+		}
+		try
+		{
+			g_worker = std::make_unique<std::jthread>(Drain);
+			std::lock_guard<std::mutex> queue_lock(g_queueMutex);
+			g_accepting = true;
+			return true;
+		}
+		catch (const std::system_error& exception)
+		{
+			error = "Diagnostic logging worker could not start: " + std::string(exception.what());
+			g_file.close();
+			return false;
 		}
 	}
 	g_file.close();
@@ -376,6 +413,8 @@ void StopFileLog()
 	g_file.clear();
 	g_path.clear();
 	g_bytes = 0;
+	g_retryAt = {};
+	g_missingEntries = 0;
 	g_auditFile.close();
 	g_auditFile.clear();
 	g_auditBytes = 0;
@@ -384,6 +423,12 @@ void StopFileLog()
 	g_auditPath.clear();
 	g_auditQueue.clear();
 	g_auditCompactPending = false;
+}
+
+void SetRotationForTests(bool fail, std::chrono::milliseconds retry_delay)
+{
+	g_failRotationForTests.store(fail);
+	g_retryDelayMilliseconds.store(retry_delay.count());
 }
 
 void Write(std::string_view message)

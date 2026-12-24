@@ -1,7 +1,7 @@
 // Tool call inline rows, permission cards, user-input cards, tool modal, and
 // the MessageFrame wrapper. Extracted from ChatView.tsx (MO-3).
 
-import { ReactNode, useCallback, useEffect, useId, useRef, useState } from 'react'
+import { Fragment, ReactNode, useCallback, useEffect, useId, useRef, useState } from 'react'
 import { ConversationTurn, type ConversationDelivery } from './ConversationTurn'
 import { useSubAgentDisclosure } from './ConversationWork'
 import './ToolDetails.css'
@@ -13,7 +13,7 @@ import type {
   AcpToolCall,
 } from '../../store/useAppStore'
 import type { Message } from '../../types/message'
-import { Button, Chip, Dialog, EXIT_MS, IconButton, RowButton, Tab, Tabs, Tooltip, motionAllowed, usePresence, FieldError, Notice } from '../ui'
+import { Button, Chip, Dialog, Disclosure, EXIT_MS, IconButton, RowButton, Tab, Tabs, Tooltip, motionAllowed, usePresence, FieldError, Notice } from '../ui'
 import { isCefContext, sendToCEF } from '../../ipc/cefBridge'
 import { formatReadableToolOutput, redactSecretRequestTool } from './toolOutputFormat'
 import {
@@ -235,8 +235,20 @@ export function PermissionInlineCard({
           className="text-[11px] whitespace-pre-wrap mb-2"
           style={{ color: 'var(--text-2)', fontFamily: 'inherit', overflowWrap: 'anywhere' }}
         >
-          {permission.content}
+          {permission.arguments ? permission.summary : permission.content}
         </pre>
+      )}
+      {permission.arguments && (
+        <dl className="mb-2 grid grid-cols-[fit-content(40%)_minmax(0,1fr)] items-baseline gap-x-3 gap-y-1 text-[11px]" aria-label="Arguments">
+          {permission.arguments.map(({ name, value, nested }) => (
+            <Fragment key={name}>
+              <dt style={{ color: 'var(--text-3)', overflowWrap: 'anywhere' }}>{name}</dt>
+              <dd className="whitespace-pre-wrap" style={{ color: 'var(--text)', overflowWrap: 'anywhere' }}>
+                {nested ? <Disclosure summary="Raw value"><pre className="whitespace-pre-wrap" style={{ overflowWrap: 'anywhere' }}>{value}</pre></Disclosure> : value || '(empty)'}
+              </dd>
+            </Fragment>
+          ))}
+        </dl>
       )}
       {permission.ruleNotice && (
         <p className="mb-2 text-[11px]" data-testid="permission-rule-notice" style={{ color: 'var(--text-2)' }}>{permission.ruleNotice}</p>
@@ -341,7 +353,8 @@ export function normalizePermissionOptions(options: AcpPermissionOption[]) {
   }
 
   const normalized = Array.from(byId.values())
-  if (!hasCancelOption) {
+  // Codex offers its own exact decisions: without Cancel among them, Deny already does the same.
+  if (!hasCancelOption && !normalized.some((option) => option.kind === 'decision' && option.id === 'decline')) {
     normalized.push({ id: 'cancelled', name: 'Cancel', kind: 'cancel' })
   }
 

@@ -262,7 +262,7 @@ export function NewChatModal({ onCreated }: { onCreated?: () => void }) {
   const providerBlocksCreate = availability.structuredBlocked && availability.terminalBlocked
 
   const handleCreate = async () => {
-    if (creatingChatRef.current || !canCreate || (structuredCreationBlocked && terminalCreationBlocked)) return
+    if (creatingChatRef.current || !canCreate || vcsUndecided || (structuredCreationBlocked && terminalCreationBlocked)) return
     creatingChatRef.current = true
     setCreatingChat(true)
     setChatError('')
@@ -309,6 +309,7 @@ export function NewChatModal({ onCreated }: { onCreated?: () => void }) {
   const svnBranchesAvailable = isCefContext() && routingMode === 'explicit' && svnEnabled && Boolean(selectedFolder?.id) && !newChatWorktreeContext && !sourceContextInvalid
   const selectedSvnBranch = svnBranchesAvailable && svnBranchChoice?.scope === branchScope ? svnBranchChoice.branch : undefined
   useEffect(() => { setBranchChoice(null) }, [branchScope])
+  const [vcsUndecided, setVcsUndecided] = useState(false)
 	const cachedAcp = newChatModelCatalog({ sessions, providerModelCatalogs, acpBindingBySessionId }, providerId, executionHostId, selectedWorkspace, selectedExecutionHost?.platform)
 	const { modelOptions, selectedModelId, reasoningOptions, effort: createEffort } = newChatModelChoice(cachedAcp, selectedProvider ?? undefined, providerId, modelId, reasoningEffort, providerChatDefaults[providerId])
   useEffect(() => {
@@ -326,7 +327,8 @@ export function NewChatModal({ onCreated }: { onCreated?: () => void }) {
   // Every disabled Create names its cause in the footer. A stale worktree choice already shows its error there.
   const createBlockedFault = hostIssue || (providerBlocksCreate ? availability.blockingIssue ?? 'This provider cannot create chats here. Choose another provider.' : '')
   const createBlockedReason = sourceContextInvalid ? '' : createBlockedFault || remoteWorkspaceIssue ||
-    (!isRemote && !canCreate ? selectedFolder ? 'This workspace has no folder. Choose another workspace.' : 'Choose a workspace to create this chat.' : '')
+    (!isRemote && !canCreate ? selectedFolder ? 'This workspace has no folder. Choose another workspace.' : 'Choose a workspace to create this chat.' : '') ||
+    (vcsUndecided ? 'Choose Git or SVN first.' : '')
   const createWorkspace = async () => {
     if (creatingWorkspace) return
     setCreatingWorkspace(true)
@@ -482,10 +484,12 @@ export function NewChatModal({ onCreated }: { onCreated?: () => void }) {
             defaultBranch={gitDefaultBaseBranch}
             value={selectedGitBaseBranch}
             unavailableReason={branchUnavailableReason}
+            localFolder={!isRemote}
             disabled={creatingChat}
             onChange={(branch) => { setBranchChoice({ scope: branchScope, branch }); setChatError('') }}
             svnAvailable={svnBranchesAvailable}
             svnValue={selectedSvnBranch?.path}
+            onUndecidedChange={setVcsUndecided}
             onSvnChange={(branch) => { setSvnBranchChoice({ scope: branchScope, branch }); setChatError('') }}
           />}
 
@@ -628,7 +632,7 @@ export function NewChatModal({ onCreated }: { onCreated?: () => void }) {
             variant="primary"
             size="md"
             onClick={() => void handleCreate()}
-            disabled={creatingChat || !canCreate || (structuredCreationBlocked && terminalCreationBlocked)}
+            disabled={creatingChat || !canCreate || vcsUndecided || (structuredCreationBlocked && terminalCreationBlocked)}
             disabledReason={createBlockedReason || undefined}
             aria-busy={creatingChat || undefined}
           >

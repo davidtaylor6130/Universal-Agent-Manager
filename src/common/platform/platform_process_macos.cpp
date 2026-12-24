@@ -102,7 +102,12 @@ class MacProcessService final : public IPlatformProcessService
 
 	ProcessExecutionResult ExecuteCommand(const std::string& command, int timeout_ms = -1, std::stop_token stop_token = {}) const override
 	{
-		return ExecuteCapturedCommandPosix(command, timeout_ms, stop_token);
+		return ExecuteCapturedCommandPosix(command, timeout_ms, stop_token, false);
+	}
+
+	ProcessExecutionResult ExecuteCommandForParsing(const std::string& command, int timeout_ms = -1, std::stop_token stop_token = {}) const override
+	{
+		return ExecuteCapturedCommandPosix(command, timeout_ms, stop_token, true);
 	}
 
 	bool StartStdioProcess(uam::platform::StdioProcessPlatformFields& process, const std::filesystem::path& working_directory, const std::vector<std::string>& argv, std::string* error_out = nullptr, const std::vector<std::pair<std::string, std::string>>& environment_overrides = {}) const override

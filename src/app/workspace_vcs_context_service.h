@@ -1,8 +1,11 @@
 #pragma once
 
+#include "app/vcs_commit_service.h"
+
 #include <atomic>
 #include <memory>
 #include <filesystem>
+#include <optional>
 #include <stop_token>
 #include <string>
 #include <vector>
@@ -25,6 +28,8 @@ namespace uam
 		std::string checkout_url;
 		std::string revision;
 		std::string error;
+		/// Set when both Git and SVN files claim the folder; the system above is then the followed one, or empty.
+		std::optional<VcsConflictStatus> conflict;
 	};
 
 	/// <summary>Bounds read-only probes; skipped workers release their slot with the capture.</summary>
@@ -32,5 +37,5 @@ namespace uam
 
 	/// <summary>Reads local repository context without switching, fetching, or changing files; local branches are newest commit first.</summary>
 	WorkspaceVcsContext ReadWorkspaceVcsContext(const std::filesystem::path& directory,
-	    bool git_enabled, bool svn_enabled, std::stop_token stop = {});
+	    const AppSettings& settings, std::stop_token stop = {});
 }
