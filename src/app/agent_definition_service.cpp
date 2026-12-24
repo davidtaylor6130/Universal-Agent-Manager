@@ -2,6 +2,9 @@
 
 #include "app/provider_agent_import.h"
 
+#include "common/config/central_provider_configuration.h"
+#include "common/config/execution_host_config.h"
+#include "common/config/provider_chat_defaults.h"
 #include "common/paths/path_utils.h"
 #include "common/platform/platform_services.h"
 #include "common/provider/provider_ids.h"
@@ -913,6 +916,15 @@ namespace uam
 		if (provider == provider_ids::kOpenCodeCli) return "opencode-native-agent-config";
 		if (provider == provider_ids::kCopilotCli) return "copilot-native-agent-plugin";
 		return "uam-prompt-injected";
+	}
+
+	std::string AgentDefinitionService::LaunchExecutionCapability(const AppSettings& settings, const std::string& provider_id,
+	                                                              const std::string& execution_host_id, const std::string& captured_capability)
+	{
+		const CentralProviderConfiguration& central = settings.central_provider_configuration;
+		if (provider_chat_defaults::ForProvider(settings, provider_id, execution_host_id).feature_preference == "provider") return "provider-native";
+		if (central.enabled || central_configuration::McpEnabled(central, provider_id, execution_host_id, "shared-setup", central.enabled)) return "uam-central-native-setup";
+		return execution_host_id == execution_hosts::kLocalHostId ? captured_capability : "uam-prompt-injected";
 	}
 
 	bool AgentDefinitionService::DecodeCapturedPrimary(const std::string& agent_id, const std::string& snapshot,

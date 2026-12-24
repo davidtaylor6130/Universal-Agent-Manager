@@ -6,7 +6,7 @@ import { useAppStore } from '../../store/useAppStore'
 import type { CliVersionProviderState } from '../../store/cpp/types'
 import type { AppState, LinkedSettingsSection } from '../../store/storeTypes'
 import { PERMISSION_DEFAULT_OPTIONS, completeProviderDefaults, type PermissionTier } from '../../utils/permissionDefaults'
-import { CUSTOM_ACP_PROVIDER_ID, providerCapabilities, providerDisabledOn, providerShortName } from '../../utils/providerMetadata'
+import { CUSTOM_ACP_PROVIDER_ID, cliInstallManager, providerCapabilities, providerDisabledOn, providerShortName } from '../../utils/providerMetadata'
 import type { Provider } from '../../types/provider'
 import { ProviderLogo } from '../shared/ProviderLogo'
 import { SavedCodexRulesText } from '../shared/SavedCodexRulesText'
@@ -48,6 +48,7 @@ function SetupWizard() {
   const [step, setStep] = useState(0)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [failedSaves, setFailedSaves] = useState(0)
   // Choices wait here until Next saves them, so going back and forth keeps them.
   const [toolChoices, setToolChoices] = useState<Record<string, boolean>>({})
   const [tierChoice, setTierChoice] = useState<PermissionTier | null>(null)
@@ -63,8 +64,8 @@ function SetupWizard() {
     titleRef.current?.closest('.uam-dialog')?.querySelector('.uam-dialog__body')?.scrollTo?.(0, 0)
     titleRef.current?.focus()
   }, [step])
-  // The dialog takes focus while a save runs; a failed one hands it back to Next.
-  useEffect(() => { if (error && !busy) nextRef.current?.focus() }, [error, busy])
+  // The dialog takes focus while a save runs; a failed one hands it back to Next. Any other error leaves focus where it is.
+  useEffect(() => { if (failedSaves) nextRef.current?.focus() }, [failedSaves])
 
   const checkTools = async () => {
     setError('')
@@ -103,7 +104,7 @@ function SetupWizard() {
       setBusy(true)
       const failure = await save().catch(() => 'Could not save your choice. Try again.')
       setBusy(false)
-      if (failure) { setError(failure); return }
+      if (failure) { setError(failure); setFailedSaves((count) => count + 1); return }
     }
     if (current.id === 'tools') setToolChoices({})
     if (current.id === 'permissions') setTierChoice(null)
@@ -111,7 +112,8 @@ function SetupWizard() {
   }
   const back = () => { setError(''); setStep(step - 1) }
   const openPage = (section: LinkedSettingsSection) => { useAppStore.getState().openSettingsSection(section); void finish() }
-  const newChat = () => { useAppStore.getState().setNewChatModalOpen(true); void finish() }
+  // Opened from Settings › About, the guide still has Settings under it, which would cover the new chat.
+  const newChat = () => { useAppStore.getState().setSettingsOpen(false); useAppStore.getState().setNewChatModalOpen(true); void finish() }
 
   return (
     <Dialog
@@ -201,7 +203,7 @@ function ToolsStep({ providers, enabled, onEnabledChange, onCheck, onError }: {
     if (!started) onError('Installation could not start. Try again.')
   }
   return (
-    <SettingsSection title="On this computer" actions={<Button size="sm" variant="ghost" leadingIcon={<RefreshCw size={14} aria-hidden />} disabled={checking} onClick={onCheck}>Check again</Button>}>
+    <SettingsSection title="On this computer" actions={<Button size="sm" variant="ghost" leadingIcon={<RefreshCw size={14} aria-hidden />} disabled={checking} disabledReason="Already checking." onClick={onCheck}>Check again</Button>}>
       {providers.map((provider) => {
         const name = providerShortName(provider, provider.id)
         const control = <Switch hideLabel label={`Use ${name}`} checked={enabled(provider.id)} onChange={(event) => onEnabledChange(provider.id, event.currentTarget.checked)} />
@@ -214,18 +216,21 @@ function ToolsStep({ providers, enabled, onEnabledChange, onCheck, onError }: {
         const downloadable = missing && tool.canInstall !== false && tool.installMethod !== 'unknown'
         const failed = missing && tool.lastInstallStatus === 'failed'
         const version = tool?.preferredVersion || 'latest'
+        // UAM refuses a second install with the same package manager until the first one ends.
+        const installing = tools.find((entry) => entry.status === 'installing' && cliInstallManager(entry.installMethod) === cliInstallManager(tool?.installMethod))
+        const installWait = installing ? `Wait until ${providerShortName(providers.find((entry) => entry.id === installing.providerId), installing.providerId)} is installed.` : ''
         return (
           <ProgressFill key={provider.id} label={`Installing ${name}`} indeterminate active={tool?.status === 'installing'}>
             <SettingRow icon={icon} title={name}
               status={<><span className="uam-setup-mark"><StatusDot tone={tone} /></span>{failed ? 'Installation failed' : missing && !downloadable ? 'Not found. Install it yourself, then check again.' : text}</>}
               control={<>
-                {downloadable && <Button size="sm" leadingIcon={<Download size={14} aria-hidden />} aria-label={`Download ${name} CLI`} aria-expanded={confirming === provider.id} data-setup-download onClick={() => setConfirming(confirming === provider.id ? '' : provider.id)}>Download</Button>}
+                {downloadable && <Button size="sm" disabled={Boolean(installing)} disabledReason={installWait} leadingIcon={<Download size={14} aria-hidden />} aria-label={`Download ${name} CLI`} aria-expanded={confirming === provider.id} data-setup-download onClick={() => setConfirming(confirming === provider.id ? '' : provider.id)}>Download</Button>}
                 {control}
               </>}>
               {downloadable && confirming === provider.id && <div role="group" aria-label={`Install ${name}`} className="uam-setup-confirm flex flex-wrap items-center justify-end gap-2">
                 <span className="mr-auto text-xs" style={{ color: 'var(--text-2)' }}>{`Install ${name} ${version} using ${tool.installMethod || 'npm'}?`}</span>
                 <Button size="sm" onClick={(event) => { focusInRow(event.currentTarget, '[data-setup-download]'); setConfirming('') }}>Cancel</Button>
-                <Button size="sm" autoFocus onClick={(event) => { focusInRow(event.currentTarget, 'input'); void install(tool) }}>Install</Button>
+                <Button size="sm" autoFocus disabled={Boolean(installing)} disabledReason={installWait} onClick={(event) => { focusInRow(event.currentTarget, 'input'); void install(tool) }}>Install</Button>
               </div>}
               {failed && confirming !== provider.id && tool.lastOutput && <Disclosure summary="What went wrong"><pre className="uam-setup-output">{tool.lastOutput}</pre></Disclosure>}
             </SettingRow>
@@ -311,7 +316,10 @@ function FinishStep({ providers, onOpenPage }: { providers: Provider[]; onOpenPa
   const availability = useAppStore((state) => state.providerAvailability)
   const folders = useAppStore((state) => state.folders)
   const saved = useSavedTier(providers)
-  const ready = providers.filter((provider) => !providerDisabledOn(availability, provider.id, 'local') && isFound(tools.find((tool) => tool.providerId === provider.id)))
+  const ready = providers.filter((provider) => {
+    const tool = tools.find((entry) => entry.providerId === provider.id)
+    return !providerDisabledOn(availability, provider.id, 'local') && isFound(tool) && tool?.status !== 'known-incompatible'
+  })
   const level = permissionProviders(providers).length === 0 ? 'Set in each AI tool' : PERMISSION_DEFAULT_OPTIONS.find((option) => option.id === saved)?.label ?? 'Different for each AI tool'
   return <>
     <SettingsSection title="What is set up">

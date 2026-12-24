@@ -58,5 +58,10 @@ describe('permission rules', () => {
     expect(agentStartProblem({ workspaceAccess: 'write', allowCommands: ['@git-read'] }, true)).toBeNull()
     expect(agentStartProblem({ workspaceAccess: 'write', denyCommands: ['rm'] }, false)?.short).toBe('Cannot start here. Remove the command limits.')
     expect(agentStartProblem({ workspaceAccess: 'read', allowCommands: ['ls'] }, true)?.short).toContain('Tick Can change files')
+    // An imported read-only agent cannot get that tick, so it is only told what it can do.
+    const imported = agentStartProblem({ workspaceAccess: 'read', maxWorkspaceAccess: 'read', denyCommands: ['**'] }, true)!
+    expect(imported.short).toBe('Cannot start. Remove the command limits.')
+    expect(imported.message).toContain('Remove the command limits.')
+    expect(imported.message).not.toContain('ticked')
   })
 })

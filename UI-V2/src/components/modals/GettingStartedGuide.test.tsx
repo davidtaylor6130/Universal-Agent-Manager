@@ -17,7 +17,7 @@ const actions = () => requests.map((request) => request.action)
 const dialog = () => document.body.querySelector<HTMLElement>('.uam-overlay:not([data-state="closed"]) [role="dialog"]')
 // The step that is leaving stays on screen for its exit; only the arriving one counts.
 const step = () => dialog()!.querySelector<HTMLElement>('.uam-swap__in')!
-const button = (label: string) => Array.from(dialog()!.querySelectorAll<HTMLButtonElement>('button')).find((item) => !item.closest('[aria-hidden="true"]') && (item.textContent === label || item.getAttribute('aria-label') === label))!
+const button = (label: string) => Array.from(dialog()!.querySelectorAll<HTMLButtonElement>('button')).find((item) => !item.closest('[aria-hidden="true"]') && ((item.querySelector('.uam-btn__label') ?? item).textContent === label || item.getAttribute('aria-label') === label))!
 const click = (label: string) => act(async () => button(label).click())
 const next = async (times = 1) => { for (let index = 0; index < times; index++) await click('Next') }
 const progress = () => dialog()!.querySelector('[role="status"]')!.textContent
@@ -161,6 +161,55 @@ describe('getting started guide', () => {
     expect(actions()).toEqual(['refreshAllCliProviderVersions', 'refreshAllCliProviderVersions'])
   })
 
+  it('keeps focus on Check again while the check it started runs', async () => {
+    await next()
+    act(() => button('Check again').focus())
+    await click('Check again')
+    setTools(tool('codex-cli', { status: 'checking', running: true }), missing('claude-cli'))
+    expect(document.activeElement).toBe(button('Check again'))
+    expect(button('Check again').getAttribute('aria-disabled')).toBe('true')
+    await click('Check again')
+    expect(actions()).toEqual(['refreshAllCliProviderVersions'])
+    setTools(tool('codex-cli'), missing('claude-cli'))
+    expect(document.activeElement).toBe(button('Check again'))
+    expect(button('Check again').hasAttribute('aria-disabled')).toBe(false)
+  })
+
+  it('leaves focus where it is when anything but Next fails', async () => {
+    failing = ['refreshAllCliProviderVersions', 'applyCliProviderVersion']
+    await next()
+    act(() => button('Check again').focus())
+    await click('Check again')
+    expect(dialog()!.querySelector('[role="alert"]')?.textContent).toBe('Could not check your AI tools. Try again.')
+    expect(document.activeElement).toBe(button('Check again'))
+    await click('Download Claude CLI')
+    await click('Install')
+    expect(dialog()!.querySelector('[role="alert"]')?.textContent).toBe('Installation could not start. Try again.')
+    expect(document.activeElement).not.toBe(button('Next'))
+  })
+
+  it('offers a second install only where UAM would start it', async () => {
+    const reason = (control: HTMLElement) => document.getElementById(control.getAttribute('aria-describedby') ?? '')?.textContent
+    await next()
+    await click('Download Claude CLI')
+    // Another package manager works on its own tools, so it blocks nothing here.
+    setTools(tool('codex-cli', { status: 'installing', running: true, installMethod: 'homebrew-cask' }), missing('claude-cli'), missing('antigravity-cli'))
+    for (const label of ['Download Claude CLI', 'Install', 'Download Antigravity CLI']) expect(button(label).hasAttribute('aria-disabled'), label).toBe(false)
+
+    setTools(tool('codex-cli', { status: 'installing', running: true }), missing('claude-cli'), missing('antigravity-cli'))
+    for (const label of ['Download Claude CLI', 'Install', 'Download Antigravity CLI']) {
+      expect(button(label).getAttribute('aria-disabled'), label).toBe('true')
+      expect(reason(button(label)), label).toBe('Wait until Codex is installed.')
+    }
+    await click('Install')
+    expect(actions()).toEqual([])
+    act(() => button('Download Antigravity CLI').focus())
+    setTools(tool('codex-cli'), missing('claude-cli'), missing('antigravity-cli'))
+    expect(document.activeElement).toBe(button('Download Antigravity CLI'))
+    await click('Install')
+    expect(actions()).toEqual(['applyCliProviderVersion'])
+  })
+
   it('saves one permission level for every tool that takes one', async () => {
     useAppStore.setState({ defaultNewChatProviderId: 'codex-cli', providerChatDefaults: { 'claude-cli': { modelId: 'opus', approvalMode: 'default', commandSafetyTier: 'off', memoryEnabled: true, reasoningEffort: '', serviceTier: '' } } })
     await next(2)
@@ -234,6 +283,21 @@ describe('getting started guide', () => {
     expect(dialog()).toBeNull()
     expect(actions()).toEqual(['dismissGettingStarted'])
     expect(useAppStore.getState().isNewChatModalOpen).toBe(true)
+  })
+
+  it('closes the Settings it was opened from before New chat', async () => {
+    act(() => useAppStore.setState({ gettingStartedPending: false, isSettingsOpen: true }))
+    act(() => useAppStore.getState().openGettingStarted())
+    await next(4)
+    await click('New chat')
+    expect(useAppStore.getState()).toMatchObject({ isSettingsOpen: false, isNewChatModalOpen: true })
+  })
+
+  it('leaves a tool that is too old out of what is set up', async () => {
+    setTools(tool('codex-cli', { status: 'known-incompatible' }), missing('claude-cli'), tool('antigravity-cli'))
+    await next(4)
+    expect(step().textContent).toContain('Antigravity')
+    expect(step().textContent).not.toContain('Codex')
   })
 
   it.each([
