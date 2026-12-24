@@ -3,7 +3,7 @@ import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { useAppStore } from '../../store/useAppStore'
-import { APP_FAILURE_EVENT } from '../../utils/appFailure'
+import { APP_FAILURE_EVENT, type AppFailure } from '../../utils/appFailure'
 import type { Folder, Session } from '../../types/session'
 import { FolderTree } from './FolderTree'
 import { cancelNewChatComposerFocus, startNewChatInFolder } from './startNewChatInFolder'
@@ -1855,6 +1855,60 @@ describe('FolderTree', () => {
     host.remove()
   })
 
+  it('counts a branch waiting for approval as its row does, and Clear all leaves that row', () => {
+    const setChatSettled = vi.fn(() => Promise.resolve(true))
+    const original = useAppStore.getState().setChatSettled
+    act(() => useAppStore.setState((state) => ({
+      setChatSettled,
+      sessions: [...state.sessions, { ...makeSession(8), id: 'branch', parentChatId: 'chat-1', branchRootChatId: 'chat-1' }],
+      acpBindingBySessionId: {
+        'chat-1': { running: true, processing: true, lifecycleState: 'processing' } as never,
+        branch: { running: true, processing: false, lifecycleState: 'waitingPermission', attentionKind: 'permission' } as never,
+        'chat-2': { running: true, processing: true, lifecycleState: 'processing' } as never,
+      },
+    })))
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    try {
+      act(() => root.render(<FolderTree searchQuery="" />))
+      expect(host.querySelector('[aria-label="Active chat status counts"]')?.textContent).toBe('1 running · 1 attention')
+      act(() => host.querySelector<HTMLButtonElement>('button[aria-label="Clear all active chats"]')!.click())
+      expect(setChatSettled.mock.calls).toEqual([['chat-2', true]])
+      // Closed, the list says nothing about a branch.
+      act(() => host.querySelector<HTMLButtonElement>('button[aria-label="Collapse Active chats"]')!.click())
+      expect(host.querySelector('[data-testid="active-attention-strip"]')).toBeNull()
+    } finally { act(() => root.unmount()); host.remove(); useAppStore.setState({ setChatSettled: original }) }
+  })
+
+  it('opens the collection rename field on the saved name after a refused rename', async () => {
+    const renameResourceCollection = vi.fn(() => Promise.resolve(false))
+    const original = useAppStore.getState().renameResourceCollection
+    useAppStore.setState({ renameResourceCollection, resourceCollections: [{ id: 'work', name: 'Work', collapsed: false, references: [] }] })
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    const field = () => host.querySelector<HTMLInputElement>('input[aria-label="Rename Work"]')
+    const open = () => {
+      act(() => host.querySelector<HTMLButtonElement>('button[aria-label="Actions for Work"]')!.click())
+      act(() => Array.from(document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')).find((element) => element.textContent?.trim() === 'Rename')!.click())
+    }
+    try {
+      act(() => root.render(<FolderTree searchQuery="" />))
+      open()
+      act(() => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field()!, 'Refused')
+        field()!.dispatchEvent(new Event('input', { bubbles: true }))
+      })
+      await act(async () => field()!.blur())
+      expect(renameResourceCollection).toHaveBeenCalledExactlyOnceWith('work', 'Refused')
+      open()
+      expect(field()!.value).toBe('Work')
+      await act(async () => field()!.blur())
+      expect(renameResourceCollection).toHaveBeenCalledTimes(1)
+    } finally { act(() => root.unmount()); host.remove(); useAppStore.setState({ renameResourceCollection: original }) }
+  })
+
   it('shows a started automation chat as Working through the worktree wait even if it was settled', () => {
     const chat = useAppStore.getState().sessions.find((session) => session.id === 'chat-2')!
     const started = { ...chat, automationTokenName: 'n8n', updatedAt: new Date(0), settledAt: new Date().toISOString() }
@@ -2812,7 +2866,10 @@ describe('FolderTree', () => {
     host.remove()
   })
 
-  it('prevents duplicate workspace delete requests and dismissal while a batch is pending', async () => {
+  it('prevents duplicate workspace delete requests, and reports a refusal after the pending dialog was closed', async () => {
+    const failures: AppFailure[] = []
+    const collect = (event: Event) => failures.push((event as CustomEvent<AppFailure>).detail)
+    window.addEventListener(APP_FAILURE_EVENT, collect)
     let finish!: (deleted: boolean) => void
     const deleteFolders = vi.fn(() => new Promise<boolean>((resolve) => { finish = resolve }))
     useAppStore.setState({ deleteFolders })
@@ -2823,20 +2880,20 @@ describe('FolderTree', () => {
     act(() => host.querySelector<HTMLElement>('[data-testid="folder-header-project"]')!.dispatchEvent(new MouseEvent('click', { bubbles: true, shiftKey: true })))
     act(() => host.querySelector<HTMLButtonElement>('[aria-label="Delete 1 selected workspace"]')!.click())
     const confirm = Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="alertdialog"] button')).find((button) => button.textContent === 'Delete workspace')!
-    const dialog = document.body.querySelector<HTMLElement>('[role="alertdialog"]')!
     confirm.focus()
     await act(async () => { confirm.click(); await Promise.resolve() })
     expect(confirm.disabled).toBe(true)
-    expect(document.activeElement).toBe(dialog)
-    expect(document.body.querySelector('[role="alertdialog"] [role="status"]')?.textContent).toBe('Deleting 1 workspace and 7 chats…')
-    const tab = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true })
-    act(() => { confirm.click(); document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); document.dispatchEvent(tab) })
-    expect(tab.defaultPrevented).toBe(true)
-    expect(document.activeElement).toBe(dialog)
+    expect(document.activeElement?.textContent).toBe('Close')
+    expect(document.body.querySelector('[role="alertdialog"] [role="status"]')?.textContent).toBe('Deleting 1 workspace and 7 chats… You can close this; it continues in the background.')
+    act(() => confirm.click())
     expect(deleteFolders).toHaveBeenCalledTimes(1)
-    expect(document.body.querySelector('[role="alertdialog"]')).toBeTruthy()
-    await act(async () => finish(true))
+    act(() => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
     expect(document.body.querySelector('[role="alertdialog"]')).toBeNull()
+    useAppStore.setState({ workspaceDeletionError: 'Remote stop could not be confirmed.' })
+    await act(async () => finish(false))
+    window.removeEventListener(APP_FAILURE_EVENT, collect)
+    expect(document.body.querySelector('[role="alertdialog"]')).toBeNull()
+    expect(failures.map(({ message, detail }) => [message, detail])).toEqual([['The workspace could not be deleted.', 'Remote stop could not be confirmed.']])
     act(() => root.unmount())
     host.remove()
   })

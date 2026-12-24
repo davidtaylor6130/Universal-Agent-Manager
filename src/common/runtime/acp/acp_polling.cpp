@@ -343,9 +343,10 @@ namespace uam::acp_detail
 						break;
 					continue;
 				}
-				const std::size_t newline_pos = session.stdout_buffer.find('\n', consumed);
+				const std::size_t newline_pos = FindBufferedAcpNewline(session, consumed);
 				if (newline_pos == std::string::npos)
 				{
+					session.stdout_searched_bytes = session.stdout_buffer.size();
 					break;
 				}
 
@@ -410,6 +411,7 @@ namespace uam::acp_detail
 			if (consumed != 0)
 			{
 				session.stdout_buffer.erase(0, consumed);
+				session.stdout_searched_bytes = session.stdout_searched_bytes > consumed ? session.stdout_searched_bytes - consumed : 0;
 			}
 			return result;
 		}
@@ -464,6 +466,8 @@ bool AppendAcpStdoutChunk(AcpSessionState& session, std::string_view chunk)
 		session.stdout_buffer.clear();
 		return false;
 	}
+	// The buffer was emptied since the last search, so nothing of the new content has been searched yet.
+	if (session.stdout_searched_bytes > session.stdout_buffer.size()) session.stdout_searched_bytes = 0;
 	session.stdout_buffer.append(chunk);
 	return true;
 }
@@ -487,36 +491,46 @@ namespace
 		{
 			if (!uam::secrets::Active()) return;
 			const std::size_t window = line_bytes + uam::secrets::MaxPatternBytes();
-			const auto tail = [window](std::string& text) { (void)uam::secrets::ScrubTail(text, window); };
+			// Opening the lists would make the next push and the next token look at the whole turn again, so look first.
+			bool found = false;
+			VisitNewestText(std::as_const(session), std::as_const(chat), [&found, window](const std::string& text) { found = found || uam::secrets::TailHoldsSecret(text, window); });
+			if (found) VisitNewestText(session, chat, [window](std::string& text) { (void)uam::secrets::ScrubTail(text, window); });
+		}
+
+		template <class Session, class Chat, class Visit>
+		static void VisitNewestText(Session& session, Chat& chat, const Visit& visit)
+		{
 			// ponytail: the newest few entries are the only ones a delta can extend; older ones were scrubbed when newest.
-			const auto newest = [](auto& items, std::size_t count) { return items.size() > count ? items.size() - count : 0; };
+			const auto newest = [](const auto& items, std::size_t count) { return items.size() > count ? items.size() - count : 0; };
 			for (std::size_t index = newest(session.turn_events, 4); index < session.turn_events.size(); ++index)
 			{
-				tail(session.turn_events[index].text);
-				tail(session.turn_events[index].title);
+				auto& event = session.turn_events[index];
+				visit(event.text);
+				visit(event.title);
 			}
 			for (std::size_t index = newest(session.tool_calls, 8); index < session.tool_calls.size(); ++index)
 			{
-				tail(session.tool_calls[index].title);
-				tail(session.tool_calls[index].content);
-				tail(session.tool_calls[index].args_json);
+				auto& tool = session.tool_calls[index];
+				visit(tool.title);
+				visit(tool.content);
+				visit(tool.args_json);
 			}
-			tail(session.pending_assistant_thoughts);
+			visit(session.pending_assistant_thoughts);
 			for (std::size_t index = newest(chat.messages, 3); index < chat.messages.size(); ++index)
 			{
-				Message& message = chat.messages[index];
-				tail(message.content);
-				tail(message.thoughts);
-				tail(message.plan_summary);
+				auto& message = chat.messages[index];
+				visit(message.content);
+				visit(message.thoughts);
+				visit(message.plan_summary);
 				for (std::size_t block = newest(message.blocks, 4); block < message.blocks.size(); ++block)
 				{
-					tail(message.blocks[block].text);
-					tail(message.blocks[block].title);
+					visit(message.blocks[block].text);
+					visit(message.blocks[block].title);
 				}
 				for (std::size_t tool = newest(message.tool_calls, 8); tool < message.tool_calls.size(); ++tool)
 				{
-					tail(message.tool_calls[tool].args_json);
-					tail(message.tool_calls[tool].result_text);
+					visit(message.tool_calls[tool].args_json);
+					visit(message.tool_calls[tool].result_text);
 				}
 			}
 		}
@@ -615,6 +629,7 @@ bool ProcessAcpLine(AppState& app, AcpSessionState& session, ChatSession& chat, 
 		    method == uam::acp_methods::kItemFileChangeRequestApproval ||
 		    method == uam::acp_methods::kItemPermissionsRequestApproval ||
 		    method == uam::acp_methods::kItemToolRequestUserInput ||
+		    method == uam::acp_methods::kMcpServerElicitationRequest ||
 		    (JsonDiagnosticStringValue(message, "type") == "control_request" &&
 		     JsonDiagnosticStringValue(JsonObjectValue(message, "request"), "subtype") == "can_use_tool");
 		if (interaction)
@@ -1055,11 +1070,7 @@ void MarkAcpProcessExited(AcpSessionState& session, ChatSession* chat,
 	    ? session.process_execution_host_id != uam::execution_hosts::kLocalHostId
 	    : chat != nullptr && !uam::paths::IsControllerLocalWorkspace(*chat);
 	// A proxy exit alone does not establish that its runner-owned native process exited.
-	if (!remote_process || session.remote_source_exit_reported)
-	{
-		session.codex_known_child_thread_ids.clear();
-		session.codex_live_background_thread_ids.clear();
-	}
+	if (!remote_process || session.remote_source_exit_reported) uam::ClearExitedProcessChildren(session);
 	if ((!remote_process || session.remote_source_exit_reported) && !session.claude_live_background_task_ids.empty())
 	{
 		(void)SettleClaudeBackgroundTasks(session, chat, uam::acp_statuses::kFailed);

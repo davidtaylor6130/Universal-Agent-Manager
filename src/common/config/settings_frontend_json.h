@@ -154,13 +154,9 @@ namespace uam::settings_frontend_json
 		settings_json["memoryLevelDefault"] = uam::memory_levels::Normalize(settings.memory_level_default, settings.memory_enabled_default);
 		settings_json["memoryIdleDelaySeconds"] = std::clamp(settings.memory_idle_delay_seconds, uam::settings::kMinMemoryIdleDelaySeconds, uam::settings::kMaxMemoryIdleDelaySeconds);
 		settings_json["memoryRecallBudgetBytes"] = std::clamp(settings.memory_recall_budget_bytes, uam::settings::kMinMemoryRecallBudgetBytes, uam::settings::kMaxMemoryRecallBudgetBytes);
-		AppSettings normalized_goal_settings = settings;
-		uam::settings::ClampGoalSettings(normalized_goal_settings);
-		settings_json["goalMaxLoopIterations"] = normalized_goal_settings.goal_max_loop_iterations;
-		settings_json["goalTokenBudget"] = normalized_goal_settings.goal_token_budget;
-		AppSettings normalized_output_settings = settings;
-		uam::settings::ClampAcpOutputSettings(normalized_output_settings);
-		settings_json["acpTurnOutputLimitMiB"] = normalized_output_settings.acp_turn_output_limit_mib;
+		settings_json["goalMaxLoopIterations"] = uam::settings::NormalizedGoalMaxLoopIterations(settings.goal_max_loop_iterations);
+		settings_json["goalTokenBudget"] = std::max(0, settings.goal_token_budget);
+		settings_json["acpTurnOutputLimitMiB"] = uam::settings::NormalizedAcpTurnOutputLimitMiB(settings.acp_turn_output_limit_mib);
 		settings_json["streamLoopRepeatLimit"] = uam::stream_watch::NormalizeLoopRepeatLimit(settings.stream_loop_repeat_limit);
 		settings_json["activeTurnInactivityTimeoutSeconds"] = std::clamp(settings.active_turn_inactivity_timeout_seconds, uam::settings::kMinActiveTurnInactivityTimeoutSeconds, uam::settings::kMaxActiveTurnInactivityTimeoutSeconds);
 		settings_json["toolCallTimeoutSeconds"] = std::clamp(settings.tool_call_timeout_seconds, uam::settings::kMinActiveTurnInactivityTimeoutSeconds, uam::settings::kMaxActiveTurnInactivityTimeoutSeconds);

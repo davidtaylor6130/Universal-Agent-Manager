@@ -9,6 +9,7 @@ it('builds provider registries only from the providers this build includes', asy
   const metadata = await import('./providerMetadata')
   const { USAGE_PROVIDERS } = await import('../services/usageHistory')
   expect(metadata.SUPPORTED_CLI_PROVIDER_IDS).toEqual(['claude-cli', 'opencode-cli', 'copilot-cli', 'antigravity-cli'])
+  expect(metadata.BUILT_IN_PROVIDERS.map((provider) => provider.id)).toEqual(metadata.SUPPORTED_CLI_PROVIDER_IDS)
   expect(metadata.DEFAULT_PROVIDER_ID).toBe('claude-cli')
   expect([...USAGE_PROVIDERS].sort()).toEqual([...metadata.SUPPORTED_CLI_PROVIDER_IDS].sort())
   for (const id of [metadata.GEMINI_CLI_PROVIDER_ID, metadata.CODEX_CLI_PROVIDER_ID]) expect(id).not.toMatch(/gemini|codex/)

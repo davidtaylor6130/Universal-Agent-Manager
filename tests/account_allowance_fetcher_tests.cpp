@@ -21,6 +21,7 @@ namespace
 		bool silent = false;
 		bool output_flood = false;
 		bool rpc_error = false;
+		int rpc_error_code = -32601;
 		bool interaction = false;
 		bool fragmented = false;
 		nlohmann::json connect_result = {{"protocolVersion", 3}};
@@ -53,7 +54,7 @@ namespace
 			else if (interaction)
 				response = {{"jsonrpc", "2.0"}, {"id", "permission"}, {"method", "userInput.request"}, {"params", {{"secret", "do-not-leak"}}}};
 			else if (rpc_error)
-				response["error"] = {{"code", -32601}, {"message", "secret-auth-token-do-not-leak"}};
+				response["error"] = {{"code", rpc_error_code}, {"message", "secret-auth-token-do-not-leak"}};
 			else if (copilot)
 				response["result"] = {{"quotaSnapshots", {{"chat", {{"remainingPercentage", 75}, {"hasQuota", true}, {"entitlementRequests", 200}}}}}};
 			else
@@ -293,6 +294,22 @@ UAM_TEST(AccountAllowanceTransportCapsOutputAndRedactsProviderErrorsAndInteracti
 	AccountAllowanceProcessFixture unsupported;
 	UAM_ASSERT(!uam::usage::FetchCliAccountAllowanceWithProcessService(unsupported, "unknown", {"provider"}, {}).error.empty());
 	UAM_ASSERT_EQ(unsupported.starts, 0);
+}
+
+UAM_TEST(AccountAllowanceOnlyARefusedOrMissingRequestMarksTheAccountUnavailable)
+{
+	for (const int code : {-32600, -32601, -32603, -32000, 500})
+	{
+		AccountAllowanceProcessFixture fixture;
+		fixture.rpc_error = true; fixture.rpc_error_code = code;
+		const auto result = uam::usage::FetchCliAccountAllowanceWithProcessService(fixture, "codex-cli", {"codex"}, {});
+		UAM_ASSERT(result.limits.is_null()); UAM_ASSERT(!result.error.empty());
+		UAM_ASSERT(result.error.find("secret") == std::string::npos);
+		UAM_ASSERT_EQ(result.account_unavailable, code == -32600 || code == -32601);
+	}
+	AccountAllowanceProcessFixture copilot;
+	copilot.copilot = true; copilot.rpc_error = true; copilot.rpc_error_code = -32603;
+	UAM_ASSERT(uam::usage::FetchCliAccountAllowanceWithProcessService(copilot, "copilot-cli", {"copilot"}, {}).account_unavailable); // Copilot reports a missing sign-in with other codes.
 }
 
 UAM_TEST(AccountAllowanceCommandValidationPreservesKnownLaunchersAndStripsCodexPresentationFlag)

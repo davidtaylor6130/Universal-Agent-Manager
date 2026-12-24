@@ -3,9 +3,12 @@
 #include "common/provider/provider_profile.h"
 #include "common/state/app_state.h"
 
+#include <set>
 #include <string>
 #include <string_view>
 #include <span>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace uam
@@ -53,8 +56,19 @@ bool PrepareCliProviderHandoffAsync(AppState& app, CliTerminalState& terminal, C
     std::string& launch_channel, std::string& error);
 /// <summary>Removes only owned context files after runtime shutdown; false keeps deletion retryable.</summary>
 bool RemoveCliProviderHandoff(AppState& app, const ChatSession& chat, std::string& error, std::stop_token stop_token = {});
+/// <summary>Staged attachment copies that kept chats and queued input still name, collected once for a whole deletion.</summary>
+struct StagedAttachmentReferences
+{
+	std::unordered_set<std::string> linked_files;
+	std::unordered_map<std::string, std::set<std::string>> names_by_chat_id;
+};
+StagedAttachmentReferences CollectStagedAttachmentReferences(const AppState& app, const std::vector<ChatSession>& survivors);
+/// <summary>True while a runtime can still read the chat's owned context files, so they must not be removed.</summary>
+bool CliProviderContextInUse(AppState& app, const ChatSession& chat);
 /// <summary>Durably stages cleanup independently of chat deletion and retries it outside the UI thread.</summary>
 bool StageCliProviderContextCleanup(AppState& app, const ChatSession& chat, const std::vector<ChatSession>& survivors);
+/// <summary>The same without live runtime checks, so a worker can stage it from owned snapshots.</summary>
+bool StageDeletedChatContextCleanup(const AppState& app, const ChatSession& chat, const StagedAttachmentReferences& kept);
 void RetryCliProviderContextCleanup(AppState& app, double now_s);
 void RepairCliTerminalIdentityForChat(AppState& app, CliTerminalState& terminal, const ChatSession& chat, const ProviderProfile& provider);
 CliTerminalState& EnsureCliTerminalForChat(AppState& app, const ChatSession& chat);

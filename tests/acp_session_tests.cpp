@@ -7800,6 +7800,116 @@ UAM_TEST(OpenCodeAcpPreservesAndConfirmsProviderModelVariants)
 	PlatformServicesFactory::Instance().process_service.CloseStdioProcessHandles(*raw_session);
 }
 
+UAM_TEST(OpenCodeEffortChosenWhileStoppedIsSentBeforeTheNextMessage)
+{
+	TempDir temp("uam-opencode-effort-while-stopped");
+	uam::AppState app;
+	app.data_root = temp.root;
+	ChatSession chat;
+	chat.id = "chat-opencode-effort";
+	chat.provider_id = uam::provider_ids::kOpenCodeCli;
+	chat.model_id = "provider/model";
+	app.chats.push_back(std::move(chat));
+	const std::string chat_id = app.chats.front().id;
+
+	std::string error;
+	UAM_ASSERT(uam::SetAcpSessionConfigOption(app, chat_id, "effort", "high", &error));
+	const std::vector<ChatSession> saved = ChatRepository::LoadLocalChats(temp.root);
+	UAM_ASSERT_EQ(saved.size(), static_cast<std::size_t>(1));
+	UAM_ASSERT_EQ(saved.front().provider_option_choices.at("effort"), std::string("high"));
+	UAM_ASSERT_EQ(uam_test::SerializeStateInline(app)["chats"][0]["providerOptionChoices"].value("effort", ""), std::string("high"));
+
+	auto session = std::make_unique<uam::AcpSessionState>();
+	session->chat_id = chat_id;
+	session->provider_id = uam::provider_ids::kOpenCodeCli;
+	session->protocol_kind = uam::provider_profile_constants::kProtocolOpenCodeAcp;
+	session->running = session->initialized = session->session_ready = true;
+	session->session_id = "opencode-session-effort";
+	session->current_model_id = "provider/model";
+	session->lifecycle_state = uam::acp_detail::kAcpLifecycleReady;
+	uam::AcpSessionState* raw_session = session.get();
+	app.acp_sessions.push_back(std::move(session));
+#if defined(_WIN32)
+	const std::vector<std::string> sink_argv = {"cmd", "/C", "more > NUL"};
+#else
+	const std::vector<std::string> sink_argv = {"/bin/sh", "-c", "cat >/dev/null"};
+#endif
+	UAM_ASSERT(PlatformServicesFactory::Instance().process_service.StartStdioProcess(*raw_session, temp.root, sink_argv, &error));
+	const auto effort = [](const char* current)
+	{
+		return nlohmann::json::array({{{"id", "effort"}, {"name", "Effort"}, {"category", "thought_level"}, {"currentValue", current},
+		    {"options", {{{"value", "low"}, {"name", "Low"}}, {{"value", "high"}, {"name", "High"}}}}}});
+	};
+	const auto offer = [&](const char* current)
+	{
+		return uam::ProcessAcpLineForTests(app, *raw_session, app.chats.front(), nlohmann::json({{"jsonrpc", "2.0"}, {"method", "session/update"},
+		    {"params", {{"update", {{"sessionUpdate", "config_option_update"}, {"configOptions", effort(current)}}}}}}).dump());
+	};
+	const auto answer = [&](nlohmann::json body)
+	{
+		body["jsonrpc"] = "2.0";
+		body["id"] = raw_session->config_option_change_request_id;
+		return uam::ProcessAcpLineForTests(app, *raw_session, app.chats.front(), body.dump());
+	};
+	const auto queue_message = [&](const char* text)
+	{
+		raw_session->prompt_request_id = 0;
+		raw_session->processing = true;
+		raw_session->queued_prompt = text;
+		// An ordinary turn names the chat's own model here, as a real send does.
+		raw_session->goal_turn_model_id = app.chats.front().model_id;
+	};
+
+	// The waiting message goes only after the saved effort was accepted.
+	queue_message("First message");
+	UAM_ASSERT(offer("low"));
+	UAM_ASSERT(raw_session->config_option_change_request_id != 0);
+	UAM_ASSERT_EQ(raw_session->config_option_change_requested_value, std::string("high"));
+	UAM_ASSERT_EQ(raw_session->prompt_request_id, 0);
+	UAM_ASSERT(answer({{"result", {{"configOptions", effort("high")}}}}));
+	UAM_ASSERT_EQ(raw_session->config_option_change_request_id, 0);
+	UAM_ASSERT(raw_session->prompt_request_id != 0);
+	UAM_ASSERT_EQ(app.chats.front().provider_option_choices.at("effort"), std::string("high"));
+
+	// An answer without options must not leave the message waiting or ask again.
+	queue_message("Second message");
+	UAM_ASSERT(offer("low"));
+	UAM_ASSERT(answer({{"result", nlohmann::json::object()}}));
+	UAM_ASSERT_EQ(raw_session->config_option_change_request_id, 0);
+	UAM_ASSERT(raw_session->prompt_request_id != 0);
+
+	// A goal turn on another model keeps that model's effort.
+	queue_message("Goal message");
+	raw_session->goal_turn_model_id = raw_session->current_model_id = "provider/goal-model";
+	UAM_ASSERT(offer("low"));
+	UAM_ASSERT_EQ(raw_session->config_option_change_request_id, 0);
+	UAM_ASSERT(raw_session->prompt_request_id != 0);
+	raw_session->current_model_id = "provider/model";
+
+	// Choosing what the provider already uses replaces an earlier saved choice, so nothing changes it back.
+	raw_session->prompt_request_id = 0;
+	raw_session->processing = false;
+	raw_session->goal_turn_model_id.clear();
+	UAM_ASSERT(uam::SetAcpSessionConfigOption(app, chat_id, "effort", "low", &error));
+	UAM_ASSERT_EQ(raw_session->config_option_change_request_id, 0);
+	UAM_ASSERT_EQ(ChatRepository::LoadLocalChats(temp.root).front().provider_option_choices.at("effort"), std::string("low"));
+	app.chats.front().provider_option_choices["effort"] = "high";
+
+	// A refused effort is reported and forgotten, so the next message is not stopped by it.
+	queue_message("Third message");
+	UAM_ASSERT(offer("low"));
+	UAM_ASSERT(answer({{"error", {{"code", -32602}, {"message", "Effort is not available."}}}}));
+	UAM_ASSERT(raw_session->last_error.find("Effort is not available.") != std::string::npos);
+	UAM_ASSERT(app.chats.front().provider_option_choices.empty());
+	queue_message("Fourth message");
+	UAM_ASSERT(offer("low"));
+	UAM_ASSERT_EQ(raw_session->config_option_change_request_id, 0);
+	UAM_ASSERT(raw_session->prompt_request_id != 0);
+
+	PlatformServicesFactory::Instance().process_service.StopStdioProcess(*raw_session, true);
+	PlatformServicesFactory::Instance().process_service.CloseStdioProcessHandles(*raw_session);
+}
+
 UAM_TEST(OpenCodeAcpBlocksStaleStartupModelWithoutRetry)
 {
 	TempDir temp("uam-opencode-stale-startup-model");
@@ -10619,6 +10729,48 @@ UAM_TEST(CancellingPermissionWaitRemovesReviewerTask)
 	PlatformServicesFactory::Instance().process_service.CloseStdioProcessHandles(*raw_session);
 }
 
+UAM_TEST(StoppingAPermissionReviewDoesNotWaitForItsWorker)
+{
+	uam::AppState app;
+	std::atomic<bool> stop_seen = false;
+	std::atomic<bool> release = false;
+	for (const std::string request : {"7", "8"})
+	{
+		uam::AsyncPermissionReviewTask task;
+		task.chat_id = "chat-1";
+		task.request_id_json = request;
+		task.state = std::make_shared<AsyncProcessTaskState>();
+		task.worker = std::make_unique<std::jthread>([state = task.state, &stop_seen, &release](std::stop_token stop)
+		{
+			while (!stop.stop_requested()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			stop_seen = true;
+			// Like a reviewer process that takes a while to end after it was asked to. Bounded, so a waiting caller fails instead of hanging.
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+			while (!release && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			state->completed = true;
+		});
+		app.permission_review_tasks.push_back(std::move(task));
+	}
+	uam::acp_detail::StopPermissionReviewTasks(app, "chat-1", "7");
+	// The caller is back while the worker is still held, and only the stopped request left the active list.
+	UAM_ASSERT_EQ(app.retiring_permission_review_tasks.size(), std::size_t{1});
+	UAM_ASSERT(!app.retiring_permission_review_tasks.front().state->completed.load());
+	UAM_ASSERT_EQ(app.permission_review_tasks.size(), std::size_t{1});
+	UAM_ASSERT_EQ(app.permission_review_tasks.front().request_id_json, std::string("8"));
+	UAM_ASSERT(!uam::acp_detail::PollPermissionReviewTasks(app));
+	UAM_ASSERT_EQ(app.retiring_permission_review_tasks.size(), std::size_t{1});
+	release = true;
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+	while (!app.retiring_permission_review_tasks.empty() && std::chrono::steady_clock::now() < deadline)
+	{
+		(void)uam::acp_detail::PollPermissionReviewTasks(app);
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+	UAM_ASSERT(app.retiring_permission_review_tasks.empty() && stop_seen);
+	uam::acp_detail::StopPermissionReviewTasks(app);
+	UAM_ASSERT(app.permission_review_tasks.empty());
+}
+
 UAM_TEST(CopilotParallelPermissionRequestsRemainResolvableInOrder)
 {
 	TempDir temp("uam-copilot-parallel-permissions");
@@ -12696,7 +12848,9 @@ namespace
 			std::error_code permission_error;
 			fs::permissions(shim, fs::perms::owner_all, fs::perm_options::replace, permission_error);
 			UAM_ASSERT(!permission_error);
-			UAM_ASSERT(uam::io::WriteTextFile(photo, std::string("\x89PNG\r\n\x1a\n", 8) + "photo bytes"));
+			std::string png;
+			UAM_ASSERT(uam::base64::Decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==", png));
+			UAM_ASSERT(uam::io::WriteTextFile(photo, png));
 			app.data_root = temp.root / "data";
 			app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
 			ChatSession chat;

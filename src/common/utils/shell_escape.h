@@ -122,4 +122,17 @@ namespace uam::shell
 
 		return command;
 	}
+
+	/// <summary>One command for a remote account that runs a single-line POSIX script in sh whatever its login shell is (bash, dash, zsh, fish, tcsh).</summary>
+	inline std::string PosixShellCommand(std::string_view script)
+	{
+		// A backslash or `!` stays outside the quotes: fish unescapes backslashes and tcsh expands `!` inside single quotes.
+		std::string command = "exec sh -c '";
+		for (const char character : script)
+		{
+			if (character == '\'' || character == '\\' || character == '!') command.append("'\\").append(1, character).append("'");
+			else command += character;
+		}
+		return command + "'";
+	}
 } // namespace uam::shell
