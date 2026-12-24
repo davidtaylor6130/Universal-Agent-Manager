@@ -8047,7 +8047,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 				if (error_out != nullptr) *error_out = "Chat not found.";
 				return false;
 			}
-			std::map<std::string, std::string> previous = chat->provider_option_choices;
+			ProviderOptionChoices previous = chat->provider_option_choices;
 			chat->provider_option_choices[config_id] = value;
 			if (ChatHistorySyncService().SaveChatWithStatus(app, *chat, "", "", error_out)) return true;
 			chat->provider_option_choices = std::move(previous);
