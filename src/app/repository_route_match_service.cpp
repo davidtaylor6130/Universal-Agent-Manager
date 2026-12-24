@@ -219,7 +219,7 @@ namespace uam
 							in_directory.insert(in_directory.end(), git_arguments.begin(), git_arguments.end());
 							std::string command;
 							for (const std::string& argument : vcs::HardenedGitArgv(in_directory, vcs::kLocalHostIsWindows)) command += shell::EscapeArg(argument) + " ";
-							result = process.ExecuteCommand(command, timeout, stop);
+							result = process.ExecuteCommandForParsing(command, timeout, stop);
 						}
 						// svn needs the shared SVN environment to read a non-ASCII workspace path; RunSvn runs it in the workspace.
 						else result = RunSvn(paths::PathFromUtf8(workspace->directory), {argv.begin() + 1, argv.end()}, timeout, stop);

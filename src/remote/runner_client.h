@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <functional>
 #include <initializer_list>
+#include <optional>
 #include <set>
 #include <string>
 #include <stop_token>
@@ -249,7 +250,8 @@ namespace uam::remote
 		/// Reads one exact immutable native transcript, releasing its bounded runner snapshot on success or cancellation.
 		bool ReadNativeHistory(const std::string& provider, const std::string& session, const std::string& workspace,
 		    nlohmann::json& snapshot, std::string* error_out = nullptr, std::stop_token stop_token = {}, const std::string& agent_id = {});
-		/// Lists the root sessions Claude Code, Gemini or Copilot stored for one workspace on this host. A helper
+		/// Lists the root sessions Claude Code, Gemini or Copilot stored for one workspace on this host. `changedAt`, when
+		/// the helper reports it, holds each session file's last write in epoch seconds, 0 for unknown. A helper
 		/// without the call reports `unsupported_out` and no error: its histories are simply not listed.
 		bool ListNativeHistorySessions(const std::string& provider, const std::string& workspace, nlohmann::json& listing, bool* unsupported_out = nullptr, std::string* error_out = nullptr, std::stop_token stop_token = {});
 #if UAM_ENABLE_RUNTIME_GEMINI_CLI
@@ -270,10 +272,12 @@ namespace uam::remote
 		std::int64_t m_channelDesktopIdleMs = -1;
 		bool m_channelDesktopReported = false;
 		std::string m_channelDesktopEpoch;
+		/// `ends_at` replaces the ordinary request deadline for work the helper may take longer over, such as reading history.
 		bool Request(nlohmann::json request, nlohmann::json& response,
 		             std::string* error_out,
 		             const std::function<bool()>& interrupt = {},
-		             bool* interrupted_out = nullptr);
+		             bool* interrupted_out = nullptr,
+		             std::optional<std::chrono::steady_clock::time_point> ends_at = std::nullopt);
 		bool ReadResponse(nlohmann::json& response, std::string* error_out,
 		                  const std::function<bool()>& interrupt,
 		                  bool* interrupted_out, std::chrono::steady_clock::time_point deadline_at, std::chrono::milliseconds deadline);

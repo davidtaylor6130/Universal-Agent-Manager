@@ -5,6 +5,7 @@
 #include "app/uam_control_service.h"
 #include "common/chat/chat_repository.h"
 #include "common/chat/native_chat_identity.h"
+#include "common/chat/saved_transcript.h"
 #include "common/config/execution_host_config.h"
 #include "common/runtime/acp/acp_session_state_helpers.h"
 #include "common/runtime/terminal/terminal_chat_sync.h"
@@ -16,44 +17,60 @@
 
 namespace uam
 {
+	namespace
+	{
+		/// Newest messages fit until their text together passes a page's budget.
+		bool TakeTailMessage(const Message& message, std::size_t& text_bytes)
+		{
+			constexpr std::size_t text_budget = 256 * 1024;
+			if (message.content.size() > text_budget || message.thoughts.size() > text_budget - message.content.size()) return false;
+			std::size_t message_bytes = message.content.size() + message.thoughts.size();
+			for (const MessageBlock& block : message.blocks)
+			{
+				if (block.text.size() > text_budget - message_bytes) return false;
+				message_bytes += block.text.size();
+			}
+			if (message_bytes > text_budget - text_bytes) return false;
+			text_bytes += message_bytes;
+			return true;
+		}
+	}
+
 	bool MessageTailCache::Attach(const std::filesystem::path&, const ChatSession& chat, const std::shared_ptr<PreparedChatSave>& prepared)
 	try
 	{
 		if (!prepared || !chat.messages_loaded || prepared->primary_revision.empty()) return false;
-		constexpr std::size_t text_budget = 256 * 1024;
-		std::size_t text_bytes = 0;
-		std::size_t count = 0;
-		for (std::size_t index = chat.messages.size(); index > 0 && count < 50; --index)
-		{
-			const Message& message = chat.messages[index - 1];
-			if (message.content.size() > text_budget || message.thoughts.size() > text_budget - message.content.size()) break;
-			std::size_t message_bytes = message.content.size() + message.thoughts.size();
-			for (const MessageBlock& block : message.blocks)
-			{
-				if (block.text.size() > text_budget - message_bytes)
-				{
-					message_bytes = text_budget + 1;
-					break;
-				}
-				message_bytes += block.text.size();
-			}
-			if (message_bytes > text_budget - text_bytes) break;
-			text_bytes += message_bytes;
-			++count;
-		}
-		if (count == 0 && !chat.messages.empty()) return false;
 		std::string text;
 		if (!io::TryReadTextFile(prepared->summary_temp, text, 4 * 1024 * 1024)) return false;
 		nlohmann::json summary = nlohmann::json::parse(text, nullptr, false);
 		if (!summary.is_object() || summary.value("id", "") != chat.id) return false;
+		constexpr std::size_t message_limit = 50;
+		std::size_t text_bytes = 0;
+		std::size_t count = 0;
+		// A staged save already holds its newest messages, totals and digest; the snapshot may carry only the changed ones.
+		std::optional<ChatMessagePage> staged;
+		if (!prepared->index_temp.empty())
+		{
+			staged = ChatRepository::ReadPreparedMessageTail(*prepared, chat.id, message_limit, [&](const Message& message) { return TakeTailMessage(message, text_bytes); });
+			if (!staged) return false;
+			count = staged->chat.messages.size();
+		}
+		else
+			while (count < std::min(message_limit, chat.messages.size()) && TakeTailMessage(chat.messages[chat.messages.size() - count - 1], text_bytes)) ++count;
+		if (count == 0 && (staged ? staged->total_count : chat.messages.size()) != 0) return false;
 		for (;;)
 		{
 			summary["frontendMessageTail"] = {{"version", 2}, {"sourceRevision", prepared->primary_revision},
-			    {"page", StateSerializer::SerializeMessagePage(chat, count, std::nullopt, true)}};
+			    {"page", staged ? StateSerializer::SerializeDetachedMessagePage(*staged, true) : StateSerializer::SerializeMessagePage(chat, count, std::nullopt, true)}};
 			text = summary.dump();
 			if (text.size() <= 512 * 1024) break;
 			if (count <= 1) return false;
 			// Keep complete messages; metadata can exceed the text-only budget too.
+			if (staged)
+			{
+				staged->chat.messages.erase(staged->chat.messages.cbegin(), staged->chat.messages.cend() - static_cast<std::ptrdiff_t>(count / 2));
+				staged->start_index = staged->total_count - count / 2;
+			}
 			count /= 2;
 		}
 		const std::filesystem::path replacement = io::MakeTempWritePath(prepared->summary_path);
@@ -358,21 +375,39 @@ namespace uam
 		if (expected.chat_id.empty() || tool_call_id.empty() || tool_call_id.size() > 256 ||
 		    expected.messages_digest.empty() || (expected.message_index && *expected.message_index >= expected.message_count))
 			return std::nullopt;
-		const std::optional<ChatSession> loaded = ChatRepository::LoadLocalChat(data_root, expected.chat_id, true);
-		if (!loaded || loaded->id != expected.chat_id || !loaded->messages_loaded ||
-		    loaded->provider_id != expected.provider_id || loaded->execution_host_id != expected.execution_host_id ||
-		    loaded->native_session_id != expected.native_session_id ||
-		    loaded->workspace_directory != expected.workspace_directory ||
-		    loaded->workspace_isolation_kind != expected.workspace_isolation_kind ||
-		    loaded->workspace_source_directory != expected.workspace_source_directory ||
-		    loaded->workspace_base_ref != expected.workspace_base_ref ||
-		    loaded->workspace_branch_name != expected.workspace_branch_name ||
-		    loaded->workspace_worktree_directory != expected.workspace_worktree_directory ||
-		    loaded->updated_at != expected.updated_at || loaded->messages.size() != expected.message_count ||
-		    loaded->persisted_messages_digest != expected.messages_digest)
-			return std::nullopt;
-
+		const auto matches_identity = [&](const ChatSession& saved, std::size_t message_count)
+		{
+			return saved.id == expected.chat_id && saved.provider_id == expected.provider_id && saved.execution_host_id == expected.execution_host_id &&
+			    saved.native_session_id == expected.native_session_id &&
+			    saved.workspace_directory == expected.workspace_directory &&
+			    saved.workspace_isolation_kind == expected.workspace_isolation_kind &&
+			    saved.workspace_source_directory == expected.workspace_source_directory &&
+			    saved.workspace_base_ref == expected.workspace_base_ref &&
+			    saved.workspace_branch_name == expected.workspace_branch_name &&
+			    saved.workspace_worktree_directory == expected.workspace_worktree_directory &&
+			    saved.updated_at == expected.updated_at && message_count == expected.message_count &&
+			    saved.persisted_messages_digest == expected.messages_digest;
+		};
 		std::optional<ToolCallContentSnapshot> match;
+		if (expected.message_index)
+		{
+			// One known message: read it alone. The complete file is only the fallback for a page that cannot be read.
+			const std::optional<ChatMessagePage> page = ChatRepository::ReadSavedPrimaryMessagePage(data_root, expected.chat_id, 1, *expected.message_index + 1);
+			if (page && (!matches_identity(page->chat, page->total_count) || page->start_index != *expected.message_index || page->chat.messages.size() != 1)) return std::nullopt;
+			if (page)
+			{
+				for (const ToolCall& tool_call : page->chat.messages.front().tool_calls)
+				{
+					if (tool_call.id != tool_call_id) continue;
+					if (match) return std::nullopt;
+					match = ToolCallContentSnapshot{expected, *expected.message_index, tool_call};
+				}
+				return match;
+			}
+		}
+		const std::optional<ChatSession> loaded = ChatRepository::LoadLocalChat(data_root, expected.chat_id, true);
+		if (!loaded || !loaded->messages_loaded || !matches_identity(*loaded, loaded->messages.size())) return std::nullopt;
+
 		for (std::size_t message_index = 0; message_index < loaded->messages.size(); ++message_index)
 		{
 			if (expected.message_index && message_index != *expected.message_index) continue;
@@ -421,9 +456,30 @@ namespace uam
 	TranscriptRetentionService::SavedPageRead TranscriptRetentionService::ReadSavedPage(const std::filesystem::path& data_root, const ChatSession& expected, std::size_t limit, std::optional<std::size_t> before, const std::function<bool()>& cancelled)
 	{
 		SavedPageRead result;
+		result.by_page_only = OpensOnlyByPage(data_root, expected.id);
 		result.page = ChatRepository::ReadMessagePage(data_root, expected, limit, before, &result.warning, cancelled);
+		// No full read can answer for a file this large, so its own metadata replaces what memory expected of it.
+		if (!result.page && result.by_page_only && !(cancelled && cancelled()))
+			result.page = ChatRepository::ReadSavedPrimaryMessagePage(data_root, expected.id, limit, before, &result.warning, cancelled);
 		result.refused = !result.page && !(cancelled && cancelled());
 		return result;
+	}
+
+	bool TranscriptRetentionService::OpensOnlyByPage(const std::filesystem::path& data_root, std::string_view chat_id)
+	{
+		std::error_code error;
+		const std::uintmax_t bytes = std::filesystem::file_size(AppPaths::UamChatFilePath(data_root, chat_id), error);
+		return !error && bytes > ChatRepository::MaxChatReadBytes();
+	}
+
+	bool TranscriptRetentionService::CompletePageRead(ChatSession& current, const ChatMessagePage& page, std::size_t expected_count, std::string_view expected_digest, bool primary_is_authority)
+	{
+		if (ChatRepository::MatchesMessagePage(current, page)) return true;
+		if (!primary_is_authority || current.messages_loaded || current.persisted_message_count != expected_count || current.persisted_messages_digest != expected_digest ||
+		    !ChatRepository::MatchesSavedPrimaryObservation(current, page)) return false;
+		current.persisted_message_count = page.total_count;
+		current.persisted_messages_digest = page.chat.persisted_messages_digest;
+		return true;
 	}
 
 	bool TranscriptRetentionService::CompleteHistoryLoad(ChatSession& current, ChatSession&& loaded, std::size_t expected_count, std::string_view expected_digest, bool retain_history, bool primary_is_authority)
@@ -440,6 +496,18 @@ namespace uam
 			return ChatRepository::AdoptHydratedMessagesIfUnchanged(current, std::move(loaded), expected_count, expected_digest);
 		// A detached page keeps its buffers on the worker-owned snapshot.
 		return ChatRepository::CanAdoptHydratedMessages(current, loaded, expected_count, expected_digest);
+	}
+
+	namespace
+	{
+		void ReleaseMessages(ChatSession& chat, const std::string& persisted_messages_digest, std::vector<Message>* released)
+		{
+			chat.persisted_message_count = chat.messages.size();
+			chat.persisted_messages_digest = persisted_messages_digest;
+			if (released) released->swap(chat.messages);
+			else std::vector<Message>().swap(chat.messages);
+			chat.messages_loaded = false;
+		}
 	}
 
 	void TranscriptRetentionService::SetVisibleChatIds(const std::vector<std::string>& chat_ids)
@@ -500,11 +568,19 @@ namespace uam
 		ChatSession* chat = ChatDomainService().FindChatById(app, chat_id);
 		if (current == m_generations.end() || current->second != generation || !chat || !CanRelease(app, *chat) ||
 		    persisted.id != chat_id || !persisted.messages_loaded || persisted.messages != chat->messages) return false;
-		chat->persisted_message_count = persisted.messages.size();
-		chat->persisted_messages_digest = persisted.persisted_messages_digest;
-		if (released) released->swap(chat->messages);
-		else std::vector<Message>().swap(chat->messages);
-		chat->messages_loaded = false;
+		ReleaseMessages(*chat, persisted.persisted_messages_digest, released);
+		return true;
+	}
+
+	bool TranscriptRetentionService::CompleteRelease(AppState& app, const std::string& chat_id, std::uint64_t generation, const SavedTranscript& saved, std::vector<Message>* released)
+	{
+		const auto current = m_generations.find(chat_id);
+		ChatSession* chat = ChatDomainService().FindChatById(app, chat_id);
+		if (current == m_generations.end() || current->second != generation || !chat || !CanRelease(app, *chat) || saved.persisted_messages_digest.empty() ||
+		    ChatRepository::ChatStorageRevision(app.data_root, chat_id) != std::optional<std::string>(saved.revision) ||
+		    !std::equal(saved.rows.begin(), saved.rows.end(), std::as_const(chat->messages).begin(), std::as_const(chat->messages).end(),
+		        [](const SavedTranscriptRow& row, const Message& message) { return row.reads_back && row.fingerprint == FingerprintMessage(message); })) return false;
+		ReleaseMessages(*chat, saved.persisted_messages_digest, released);
 		return true;
 	}
 }

@@ -81,6 +81,7 @@
 #include <sstream>
 #include <system_error>
 #include <thread>
+#include <utility>
 
 namespace uam
 {
@@ -192,6 +193,8 @@ namespace uam
 		constexpr auto kAgentWaitSlice = std::chrono::seconds(80);
 		constexpr auto kAgentWaitPublicationBudget = std::chrono::seconds(100);
 		constexpr int64_t kCapabilityLifetimeMs = 24LL * 60LL * 60LL * 1000LL;
+		constexpr std::string_view kCapabilityExpired = "UAM tools are paused because the user has not used this chat for 24 hours. This call did nothing. "
+		    "Ask the user to send a message in this chat, which resumes the tools, then try again.";
 		constexpr int64_t kModelGoalTokenBudget = 200000;
 		constexpr std::string_view kServerFlag = "--uam-control-mcp";
 		constexpr const char* kCapabilityDirectoryEnvironment = "UAM_CONTROL_CAPABILITY_DIR";
@@ -1874,7 +1877,7 @@ namespace uam
 					const bool clean = chat == nullptr || (chat->messages.empty() && FindAcpSessionForChat(app, launch.chat_id) == nullptr);
 					if (clean)
 					{
-						std::erase_if(app.chats, [&](const ChatSession& value) { return value.id == launch.chat_id; });
+						app.chats.erase_if([&](const ChatSession& value) { return value.id == launch.chat_id; });
 						(void)ChatRepository::DeleteChatStorageFiles(app.data_root, launch.chat_id, "create_rollback");
 						result.error = "The new chat's first prompt could not be sent, so the chat was removed: " + cause;
 					}
@@ -2328,11 +2331,10 @@ namespace uam
 			return {.error = "Unknown UAM control method."};
 		}
 
-		bool HasAuthority(const AppState& app, const UamControlCapability& capability,
-		                  int64_t now_epoch_ms)
+		/// <summary>The session or terminal this connection was made for is still running, whether or not its access has expired.</summary>
+		bool HasLiveOwner(const AppState& app, const UamControlCapability& capability)
 		{
-			if (now_epoch_ms < 0 || now_epoch_ms >= capability.expires_at_epoch_ms ||
-			    !uam::paths::IsDirectoryNoThrow(capability.directory) ||
+			if (!uam::paths::IsDirectoryNoThrow(capability.directory) ||
 			    uam::paths::IsLinkOrReparsePointNoThrow(capability.directory)) return false;
 			const auto session = std::ranges::find_if(app.acp_sessions, [&](const auto& value) {
 				return value != nullptr && value->chat_id == capability.session_chat_id && value->running &&
@@ -2346,6 +2348,17 @@ namespace uam
 				    terminal->uam_control_session->provider_id == capability.provider_id &&
 				    (terminal->running || terminal->context_preparation != nullptr);
 			});
+		}
+
+		bool Expired(const UamControlCapability& capability, int64_t now_epoch_ms)
+		{
+			return now_epoch_ms < 0 || now_epoch_ms >= capability.expires_at_epoch_ms;
+		}
+
+		bool HasAuthority(const AppState& app, const UamControlCapability& capability,
+		                  int64_t now_epoch_ms)
+		{
+			return !Expired(capability, now_epoch_ms) && HasLiveOwner(app, capability);
 		}
 
 		const AcpSessionState* WaitSession(const AppState& app, const UamControlCapability& capability)
@@ -2421,7 +2434,7 @@ namespace uam
 			    capability.directory != wait.directory || capability.chat_id != wait.root_id ||
 			    capability.session_chat_id != wait.session_chat_id || capability.provider_id != wait.provider_id ||
 			    !capability.mcp_initialized || capability.mcp_connection_id != wait.connection_id ||
-			    !HasAuthority(app, capability, time::SystemEpochMillisecondsNow())) return false;
+			    !HasLiveOwner(app, capability)) return false; // A bounded read admitted before expiry still gets its answer.
 			const ChatSession* root = ChatDomainService().FindChatById(app, wait.root_id);
 			const ChatSession* chat = ChatDomainService().FindChatById(app, wait.session_chat_id);
 			const AcpSessionState* session = WaitSession(app, capability);
@@ -2756,7 +2769,7 @@ namespace uam
 			    request.dump().size() > RequestLimit(request.contains("method") && request["method"].is_string() ? request["method"].get_ref<const std::string&>() : std::string_view{}))
 				return reject("Malformed or oversized control request.");
 			UamControlCapability* capability = FindCapability(app, capability_id);
-			if (capability == nullptr || !HasAuthority(app, *capability, now_epoch_ms))
+			if (capability == nullptr || !HasLiveOwner(app, *capability))
 				return reject("Control capability is stale, expired, revoked, or outside its provider session.");
 
 			if (request.size() != 3 || !request.contains("requestId") || !request["requestId"].is_string() ||
@@ -2769,6 +2782,9 @@ namespace uam
 			if (!SafeRequestId(request_id) || method.empty() || method.size() > 64 ||
 			    !ValidToolArguments(method, arguments))
 				return reject("Control request has an unknown method or invalid arguments.");
+			// The tool server's own connection messages grant nothing and keep the connection ready to resume.
+			if (Expired(*capability, now_epoch_ms) && !method.starts_with("_mcp_"))
+				return reject(std::string(kCapabilityExpired));
 			// The session's tool server already refuses tools it does not list; the manager enforces the same list,
 			// so a request filed without that server (for example with its signing key) cannot reach them either.
 			if (std::ranges::binary_search(capability->hidden_tools, method))
@@ -3065,7 +3081,7 @@ namespace uam
 					return {{"pendingRenderCheck", true}};
 				}
 				html_view::RenderCheckResult unavailable;
-				unavailable.not_run_reason = method == "html_view_publish" ? "pages run only after the user chooses Run on the card in the chat." : "pages are not run before the user chooses Run on a published card.";
+				unavailable.not_run_reason = "this UAM process has no hidden browser.";
 				result.result["runtimeCheck"] = html_view::RenderCheckJson(unavailable);
 			}
 			if (result.ok && method == "agent_delegate")
@@ -3153,7 +3169,7 @@ namespace uam
 			    {"annotations", {{"readOnlyHint", true}}},
 			    {"description", "SVN through Git: list this chat's commits that svn_publish would write to SVN (subject and files, oldest first) with the SVN path. Changes nothing. Only for a chat that works on a UAM SVN mirror."}};
 			nlohmann::json svn_pull = MutationToolSchema("svn_pull", nlohmann::json::object(), nlohmann::json::array());
-			svn_pull["description"] = "SVN through Git: pull new SVN revisions into this chat's mirror. Writes nothing to SVN and never changes your branch or files; afterwards rebase onto the upstream (svn/<path>) yourself. Below YOLO the user must Allow it in UAM first.";
+			svn_pull["description"] = "SVN through Git: pull new SVN revisions into this chat's mirror. Writes nothing to SVN and never changes your branch or files; afterwards rebase onto the upstream the reply names (svn/<path>, percent-encoded where the SVN path has dots or spaces) yourself. Below YOLO the user must Allow it in UAM first.";
 			nlohmann::json svn_publish = MutationToolSchema("svn_publish", {{"commits", {{"type", "array"}, {"items", {{"type", "string"}}},
 			    {"description", "The commit ids exactly as the last svn_publish_preview listed them, in that order."}}}}, {"commits"});
 			svn_publish["description"] = "SVN through Git: publish this chat's commits as SVN revisions, one per commit, in order, with their messages. Call svn_publish_preview first and pass its list unchanged. Below YOLO the user approves the whole list on one card; a changed list (new commits, a rebase) needs a new preview and approval. Stops and asks for svn_pull when SVN has newer revisions; failures keep every Git commit.";
@@ -3179,9 +3195,9 @@ namespace uam
 			    {"title", {{"type", "string"}, {"description", "Short single-line title shown on the card (at most 120 bytes)."}}},
 			    {"html", {{"type", "string"}, {"description", "Complete self-contained HTML document (at most 131072 bytes). Inline all CSS, scripts, images (data: URLs) and data."}}}};
 			nlohmann::json html_view_preview = ToolSchema("html_view_preview", html_view_properties, {"title", "html"});
-			html_view_preview["description"] = "Check an HTML view before publishing. Returns publishable, size, validation errors and warnings about content the sandbox blocks (remote resources, network APIs, storage, frames, pop-ups). The page is not run, so runtimeCheck reports not_run. Publishes nothing; no screenshot is produced.";
+			html_view_preview["description"] = "Check an HTML view before publishing. Returns publishable, size, validation errors and warnings about content the sandbox blocks (remote resources, network APIs, storage, frames, pop-ups). A publishable page also runs once in a hidden sandbox, and runtimeCheck reports the script errors it raised in about its first second. Publishes nothing; no screenshot is produced.";
 			nlohmann::json html_view_publish = ToolSchema("html_view_publish", html_view_properties, {"title", "html"});
-			html_view_publish["description"] = "Show a self-contained HTML page (chart, table, diagram, mockup, small interactive view) as a sandboxed card in this chat's current turn, above your text reply. The page loads only after the user chooses Run on its card, and its scripts run only inside the sandbox; network, storage, cookies, pop-ups and the UAM app are unreachable. Rejected when over 131072 bytes, empty, in CLI View or outside an active turn. The page is not run on publish, so runtimeCheck reports not_run. Call html_view_preview first to check a page's size and blocked content without publishing it.";
+			html_view_publish["description"] = "Show a self-contained HTML page (chart, table, diagram, mockup, small interactive view) as a sandboxed card in this chat's current turn, above your text reply. The page loads straight away, and its scripts run only inside the sandbox; network, storage, cookies, pop-ups and the UAM app are unreachable. Rejected when over 131072 bytes, empty, in CLI View or outside an active turn. The page also runs once in a hidden sandbox, and runtimeCheck reports its script errors; a page with errors is still published. Call html_view_preview first to check a page without publishing it.";
 			nlohmann::json tools = nlohmann::json::array({
 			    std::move(html_view_preview),
 			    std::move(html_view_publish),
@@ -3869,6 +3885,19 @@ namespace uam
 		{ return capability.id == id; });
 	}
 
+	void UamControlService::RenewForUserActivity(AppState& app, std::string_view chat_id)
+	{
+		if (chat_id.empty()) return;
+		for (UamControlCapability& capability : app.uam_control_capabilities)
+		{
+			// A connection still being launched keeps the expiry its launch captured; it is new anyway.
+			if ((capability.chat_id != chat_id && capability.session_chat_id != chat_id) || !HasLiveOwner(app, capability)) continue;
+			capability.expires_at_epoch_ms = uam::time::SystemEpochMillisecondsNow() + kCapabilityLifetimeMs;
+			if (!std::exchange(capability.expiry_reported, false)) continue;
+			uam::diagnostics::Write("UAM control: tools for chat " + capability.session_chat_id + " resumed after user activity.");
+		}
+	}
+
 	bool UamControlService::DeclinePendingApprovalForSession(AppState& app, const AcpSessionState& session, std::string_view reason)
 	{
 #if UAM_ENABLE_COMPUTER_USE
@@ -3894,12 +3923,11 @@ namespace uam
 	std::optional<AcpPendingUserInputState> UamControlService::PendingApprovalForChat(
 	    const AppState& app, std::string_view chat_id)
 	{
-		const int64_t now = uam::time::SystemEpochMillisecondsNow();
 		for (const UamControlCapability& capability : app.uam_control_capabilities)
 		{
 			// While UAM's AI reviewer judges a request its card stays hidden; it shows only if the reviewer gives no verdict.
 			if (!capability.pending_approval.has_value() || capability.pending_approval->review != nullptr || ApprovalChatId(capability) != chat_id ||
-			    !HasAuthority(app, capability, now) || !ComputerUseApprovalCurrent(app, capability)) continue;
+			    !HasLiveOwner(app, capability) || !ComputerUseApprovalCurrent(app, capability)) continue;
 			const ChatSession* chat = ChatDomainService().FindChatById(app, std::string(chat_id));
 			if (chat == nullptr) continue;
 			if (HasGenericToolApproval(*capability.pending_approval))
@@ -4320,7 +4348,7 @@ namespace uam
 		for (std::size_t capability_index = 0; capability_index < app.uam_control_capabilities.size();)
 		{
 			UamControlCapability& capability = app.uam_control_capabilities[capability_index];
-			if (!HasAuthority(app, capability, now))
+			if (!HasLiveOwner(app, capability))
 			{
 				// Keep only the actual owned launch reservation. It cannot process requests yet.
 				if (acp_detail::ShouldRetainPendingLocalAcpControlCapability(app, capability, now, GetAppTimeSeconds()))
@@ -4335,6 +4363,15 @@ namespace uam
 				app.uam_control_capabilities.erase(app.uam_control_capabilities.begin() + static_cast<std::ptrdiff_t>(capability_index));
 				changed = true;
 				continue;
+			}
+			// Expired access keeps its connection, so calls are answered with how to resume and the user's next message renews it.
+			if (Expired(capability, now) && !capability.expiry_reported)
+			{
+				capability.expiry_reported = true;
+				StopSvnMirrorWork(app, capability);
+				uam::diagnostics::Write("UAM control: tools for chat " + capability.session_chat_id +
+				    " paused after 24 hours without user activity; a message in the chat resumes them.");
+				changed = true;
 			}
 			// A question or approval waits until it is answered; only its turn, session or caller ending declines it.
 			if (capability.pending_approval.has_value() && !ComputerUseApprovalCurrent(app, capability))

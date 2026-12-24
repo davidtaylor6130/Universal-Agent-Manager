@@ -43,6 +43,10 @@ namespace uam
 		bool snapshot_plain_folders = true;
 		bool svn_enabled = true;
 		bool svn_update_before_chat = false;
+		/// The system a local workspace is prepared from: `git`, `svn`, `svn-git`, or empty where only one system claims it.
+		std::string follows;
+		std::vector<VcsWorkspaceChoice> vcs_workspace_choices;
+		std::vector<std::string> svn_git_mirror_workspaces;
 		bool update_only = false;
 		bool explicit_create = false;
 		std::optional<ExecutionHost> remote_host;

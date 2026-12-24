@@ -295,7 +295,7 @@ namespace uam
 		// Saved now, because a later helper update would make the earlier-format identity unprovable. The saves go
 		// through the scheduled background path, a few each second, so a large chat list does not hold up startup.
 		double delay = 0.0;
-		for (ChatSession& chat : app.chats)
+		for (ChatSession& chat : app.chats.EditAll())
 			if (AdoptCurrentIdentityFormat(app, chat)) acp_detail::ScheduleChatSave(app, chat, delay += 0.05);
 		return settings_changed;
 	}
@@ -661,7 +661,7 @@ namespace uam
 		app.execution_routing_next_poll_s = now + 1.0;
 		bool changed = false;
 		std::vector<std::string> retry_ids;
-		for (ChatSession& chat : app.chats)
+		for (const ChatSession& chat : app.chats)
 		{
 			const AcpSessionState* attached = FindAcpSessionForChat(app, chat.id);
 			const ExecutionHost* owning_host = execution_hosts::Find(app.settings.execution_hosts, chat.execution_host_id);
@@ -690,10 +690,11 @@ namespace uam
 			if (terminal_pending) continue;
 			if (chat.routing_reservation_pending)
 			{
-				chat.routing_reservation_pending = false;
-				if (!ChatRepository::SaveChat(app.data_root, chat))
+				ChatSession& settled = app.chats.Edit(chat);
+				settled.routing_reservation_pending = false;
+				if (!ChatRepository::SaveChat(app.data_root, settled))
 				{
-					chat.routing_reservation_pending = true;
+					settled.routing_reservation_pending = true;
 					continue;
 				}
 				changed = true;

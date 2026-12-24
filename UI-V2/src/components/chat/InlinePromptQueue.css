@@ -1,4 +1,4 @@
-/* Queued prompts: compact rows, icon actions on the right, held state is a clear banner. */
+/* Queued prompts: compact rows, icon actions on the right, a held queue says so on one quiet row. */
 .uam-queue { font-size: var(--fs-sm); color: var(--text-2); }
 
 .uam-queue-held {
@@ -7,9 +7,8 @@
   gap: var(--sp-2);
   padding: var(--sp-2) var(--sp-2);
   margin-bottom: var(--sp-1);
-  border: 1px solid var(--warning-dim);
+  border: 1px solid var(--border);
   border-radius: var(--r-md);
-  background: color-mix(in srgb, var(--warning-dim) 55%, transparent);
   animation: uam-queue-row-in var(--dur-enter) var(--ease-out-soft) backwards;
 }
 .uam-queue-held__copy { display: flex; flex-direction: column; min-width: 0; flex: 1; }

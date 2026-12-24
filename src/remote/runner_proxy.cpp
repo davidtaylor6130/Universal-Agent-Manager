@@ -9,9 +9,11 @@
 #include "common/utils/base64.h"
 #include "common/utils/env_utils.h"
 #include "common/utils/io_utils.h"
+#include "common/utils/shell_escape.h"
 #include "common/utils/string_utils.h"
 #include "common/provider/provider_native_context.h"
 #include "common/provider/opencode_native_http.h"
+#include "remote/last_stderr_line.h"
 #include "remote/runner_client.h"
 #include "common/runtime/structured_framing.h"
 
@@ -25,7 +27,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
-#include <streambuf>
 #include <optional>
 #include <string>
 #include <thread>
@@ -849,12 +850,7 @@ namespace uam::remote
 			// - a process marked for another session belongs to that session and is ignored;
 			// - a process that hides its details from its own account cannot be judged: only the SSH server's own session
 			//   process (sshd) and systemd's per-user PAM holder (sd-pam), present on every systemd login, are known to be harmless.
-			std::string script = R"SH(LC_ALL=C; export LC_ALL; R=@R@; w=@W@; readlink "$R/self/exe" >/dev/null 2>&1 || exit 3; w=$(d=$w; t=; while [ -n "$d" ] && ! cd "$d" 2>/dev/null; do t="/${d##*/}$t"; d=${d%/*}; done; [ -n "$d" ] || cd / || exit 3; r=$(pwd -P) || exit 3; printf '%s' "${r%/}$t") || exit 3; [ -n "$w" ] || w=/; for p in "$R"/[0-9]*; do [ -O "$p" ] || continue; [ -r "$p/status" ] || continue; grep -q '^State:[[:space:]]*Z' "$p/status" 2>/dev/null && continue; [ "${p##*/}" = "$$" ] && continue; if l=$(readlink "$p/exe" 2>/dev/null); then @HELPER_EXE@ else [ -d "$p" ] || continue; case "$(sed -n 's/^Name:[[:space:]]*//p' "$p/status" 2>/dev/null)" in sshd*|'(sd-pam)') continue;; uam-runner*) @HELPER_NAME@;; *) [ -d "$p" ] && exit 3; continue;; esac; fi; e=$(tr '\000' '\n' < "$p/environ" 2>/dev/null) || { [ -d "$p" ] && exit 3; continue; }; case "
-$e
-" in *"
-@M@=@S@
-"*) echo UAM_SESSION_PROCESS_RUNNING; exit 0;; *"
-@M@="*) continue;; esac; c=$(readlink "$p/cwd" 2>/dev/null) || { [ -d "$p" ] && exit 3; continue; }; c=${c% (deleted)}; case "$c" in "$w"|"${w%/}"/*) echo UAM_SESSION_PROCESS_RUNNING; exit 0;; esac; done; echo @TOKEN@)SH";
+			std::string script = R"SH(LC_ALL=C; export LC_ALL; n=$(printf '\nx'); n=${n%x}; R=@R@; w=@W@; readlink "$R/self/exe" >/dev/null 2>&1 || exit 3; w=$(d=$w; t=; while [ -n "$d" ] && ! cd "$d" 2>/dev/null; do t="/${d##*/}$t"; d=${d%/*}; done; [ -n "$d" ] || cd / || exit 3; r=$(pwd -P) || exit 3; printf '%s' "${r%/}$t") || exit 3; [ -n "$w" ] || w=/; for p in "$R"/[0-9]*; do [ -O "$p" ] || continue; [ -r "$p/status" ] || continue; grep -q '^State:[[:space:]]*Z' "$p/status" 2>/dev/null && continue; [ "${p##*/}" = "$$" ] && continue; if l=$(readlink "$p/exe" 2>/dev/null); then @HELPER_EXE@ else [ -d "$p" ] || continue; case "$(sed -n 's/^Name:[[:space:]]*//p' "$p/status" 2>/dev/null)" in sshd*|'(sd-pam)') continue;; uam-runner*) @HELPER_NAME@;; *) [ -d "$p" ] && exit 3; continue;; esac; fi; e=$(tr '\000' '\n' < "$p/environ" 2>/dev/null) || { [ -d "$p" ] && exit 3; continue; }; case "$n$e$n" in *"${n}@M@=@S@$n"*) echo UAM_SESSION_PROCESS_RUNNING; exit 0;; *"${n}@M@="*) continue;; esac; c=$(readlink "$p/cwd" 2>/dev/null) || { [ -d "$p" ] && exit 3; continue; }; c=${c% (deleted)}; case "$c" in "$w"|"${w%/}"/*) echo UAM_SESSION_PROCESS_RUNNING; exit 0;; esac; done; echo @TOKEN@)SH";
 			script = replace_all(std::move(script), "@HELPER_EXE@", check_helper
 			    ? "case \"$l\" in *" + version + "*/uam-runner|*" + version + "*\"/uam-runner (deleted)\") echo UAM_HELPER_RUNNING; exit 0;; esac;" : std::string(":;"));
 			script = replace_all(std::move(script), "@HELPER_NAME@", check_helper ? std::string("echo UAM_HELPER_RUNNING; exit 0") : std::string("continue"));
@@ -862,7 +858,8 @@ $e
 			script = replace_all(std::move(script), "@S@", session_id);
 			script = replace_all(std::move(script), "@TOKEN@", std::string(kRemoteHelperNotRunningToken));
 			script = replace_all(std::move(script), "@R@", quoted(proc_root));
-			return replace_all(std::move(script), "@W@", quoted(workspace));
+			script = replace_all(std::move(script), "@W@", quoted(workspace));
+			return uam::shell::PosixShellCommand(script); // Another login shell can read a pattern differently and miss a survivor.
 		}
 		if ((platform == "windows" || platform == "Windows") && check_helper)
 		{
@@ -909,29 +906,6 @@ $e
 			service.CloseStdioProcessHandles(probe);
 			return exited && exit_code == 0 ? std::string(uam::strings::TrimAsciiView(output)) : std::string();
 		}
-
-		/// Remembers the last complete line this process wrote to stderr, which is the line the app reads its outcome from.
-		class LastStderrLine final : public std::streambuf
-		{
-		  public:
-			LastStderrLine() : m_target(std::cerr.rdbuf(this)) {}
-			~LastStderrLine() override { std::cerr.rdbuf(m_target); }
-			const std::string& Line() const { return m_last; }
-		  protected:
-			int_type overflow(int_type value) override
-			{
-				if (traits_type::eq_int_type(value, traits_type::eof())) return traits_type::not_eof(value);
-				const char character = traits_type::to_char_type(value);
-				if (character == '\n') { if (!uam::strings::TrimAsciiView(m_current).empty()) m_last = std::string(uam::strings::TrimAsciiView(m_current)); m_current.clear(); }
-				else m_current.push_back(character);
-				return m_target->sputc(character);
-			}
-			int sync() override { return m_target->pubsync(); }
-		  private:
-			std::streambuf* m_target;
-			std::string m_current;
-			std::string m_last;
-		};
 
 		/// What an attach learned that decides whether the host must be asked about surviving processes.
 		struct ProxyAttachFacts

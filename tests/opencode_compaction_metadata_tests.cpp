@@ -686,6 +686,41 @@ UAM_TEST(OpenCodeMetadataPublicRetryRetainsOriginalSettlementOwnerAcrossFailedAt
 	UAM_ASSERT(fixture.Session().turn_events.empty());
 }
 
+UAM_TEST(OpenCodeMetadataPublicRetryReadsSummaryTextAgainAfterItsDeadline)
+{
+	NativeMetadataFixture fixture;
+	std::atomic<int> text_reads{0};
+	std::atomic<bool> stalled{true};
+	fixture.service = std::make_unique<uam::OpenCodeCompactionSyncService>([&](const uam::OpenCodeCompactionSyncService::Query& query, std::stop_token)
+	{
+		if (query.sql.find("$.text") != std::string::npos && ++text_reads > 1 && stalled.load())
+		{
+			// The first page was read; the rest stalls until the summary's whole deadline has passed.
+			std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+			return ProcessExecutionResult{.timed_out = true};
+		}
+		return fixture.Execute(query.sql);
+	}, std::chrono::seconds(1));
+	fixture.BindPublicJourney();
+	fixture.Parent();
+	UAM_ASSERT(fixture.WaitGate() == uam::OpenCodeCompactionGateState::Ready);
+	fixture.Summary("cmp_deadline", 2);
+	fixture.SummaryText("cmp_deadline", std::string(9000, 'a'));
+	const std::string summary(9000, 'b');
+	fixture.Chat().messages[1].blocks.push_back({"assistant_text", summary, "", "opencode-message:cmp_deadline"});
+	fixture.Chat().messages[1].content += summary;
+	fixture.Settle(true);
+	fixture.AwaitPublicFailure("90 second deadline");
+	UAM_ASSERT_EQ(text_reads.load(), 2);
+	// The summary was finished meanwhile, so the page read before the failure no longer matches it.
+	stalled = false;
+	fixture.SummaryText("cmp_deadline", summary);
+	fixture.RetryFailed(2);
+	fixture.AwaitPublicReady();
+	UAM_ASSERT_EQ(fixture.Boundaries(), std::vector<std::string>{"acp-compaction:cmp_deadline"});
+	UAM_ASSERT_EQ(fixture.Chat().messages[1].blocks.back().text, summary);
+}
+
 UAM_TEST(OpenCodeMetadataPublicRetryDoesNotTrustMalformedSchema)
 {
 	NativeMetadataFixture fixture;

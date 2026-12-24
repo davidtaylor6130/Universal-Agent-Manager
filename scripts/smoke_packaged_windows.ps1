@@ -8,6 +8,13 @@ $packageRoot = Join-Path $env:RUNNER_TEMP ("uam-package-" + [guid]::NewGuid().To
 $dataRoot = Join-Path $env:RUNNER_TEMP ("uam-smoke-" + [guid]::NewGuid().ToString('N'))
 
 Expand-Archive -LiteralPath $ArchivePath -DestinationPath $packageRoot
+# Only the app and the SSH helpers are programs; test programs and linker files must never reach users.
+$programs = 'universal_agent_manager.exe', 'remote/uam-runner.exe', 'remote/windows-x86_64/uam-runner.exe'
+$unneeded = @(Get-ChildItem -LiteralPath $packageRoot -Recurse -File -Force |
+    Where-Object { $_.Extension -in '.exe', '.lib', '.exp', '.pdb', '.ilk' } |
+    ForEach-Object { [IO.Path]::GetRelativePath($packageRoot, $_.FullName).Replace('\', '/') } |
+    Where-Object { $_ -notin $programs })
+if ($unneeded.Count -gt 0) { throw "Packaged Windows artifact contains files the app does not need: $($unneeded -join ', ')." }
 $executable = Join-Path $packageRoot 'universal_agent_manager.exe'
 $packagedUi = Join-Path $packageRoot 'UI-V2/dist'
 $nativeRunner = Join-Path $packageRoot 'remote/uam-runner.exe'

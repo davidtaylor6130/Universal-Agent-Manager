@@ -1738,7 +1738,7 @@ UAM_TEST(ClaudeNativeDiscoveryFollowsLatestBranchAndSkipsCorruptSessions)
 	};
 	UAM_ASSERT(uam::io::WriteTextFile(project / "session.jsonl", record("root", "", "user", "question") + record("discarded", "root", "assistant", "old branch") + record("chosen", "root", "assistant", "current branch")));
 	UAM_ASSERT(uam::io::WriteTextFile(project / "corrupt.jsonl", "{broken"));
-	const nlohmann::json boundary{{"uuid", "boundary"}, {"parentUuid", "chosen"}, {"type", "system"}, {"subtype", "compact_boundary"}};
+	const nlohmann::json boundary{{"uuid", "boundary"}, {"parentUuid", nullptr}, {"logicalParentUuid", "chosen"}, {"type", "system"}, {"subtype", "compact_boundary"}};
 	const nlohmann::json summary{{"uuid", "summary"}, {"parentUuid", "boundary"}, {"type", "user"}, {"isCompactSummary", true}, {"cwd", workspace.string()}, {"message", {{"role", "user"}, {"content", "compact summary"}}}};
 	UAM_ASSERT(uam::io::WriteTextFile(project / "session.jsonl", record("root", "", "user", "question") + record("chosen", "root", "assistant", "current branch") + boundary.dump() + "\n" + summary.dump() + "\n"));
 	ChatFolder folder{"folder", "Workspace", workspace.string(), false};
@@ -1999,7 +1999,7 @@ UAM_TEST(CodexHistoryDiscoveryDefersBodiesAndBoundsChangedSources)
 		return imported;
 	};
 	UAM_ASSERT_EQ(drain(discovery, true), 32);
-	for (ChatSession& chat : app.chats)
+	for (ChatSession& chat : app.chats.EditAll())
 	{
 		UAM_ASSERT(chat.messages.empty());
 		UAM_ASSERT(!chat.messages_loaded);
@@ -2707,14 +2707,14 @@ UAM_TEST(ImportedWorktreeFoldersPreserveProviderWorkingDirectories)
 		UAM_ASSERT(saved.has_value());
 		UAM_ASSERT_EQ(saved->workspace_directory, worktree.string());
 	}
-	for (ChatSession& chat : app.chats) chat.folder_id.clear();
+	for (ChatSession& chat : app.chats.EditAll()) chat.folder_id.clear();
 	ChatDomainService().NormalizeChatFolderAssignments(app);
 	for (const ChatSession& chat : app.chats)
 	{
 		UAM_ASSERT_EQ(chat.folder_id, folder.id);
 		UAM_ASSERT_EQ(chat.workspace_directory, worktree.string());
 	}
-	for (ChatSession& chat : app.chats) chat.folder_id.clear();
+	for (ChatSession& chat : app.chats.EditAll()) chat.folder_id.clear();
 	app.folders.clear();
 	const auto create_preview = uam::PreviewUnsortedWorkspaceFolders(app);
 	UAM_ASSERT_EQ(create_preview.groups.size(), static_cast<std::size_t>(1));
