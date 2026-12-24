@@ -421,6 +421,20 @@ it('fills an agent from a ready-made choice and keeps its limits visible and edi
   expect(savedAgent()).toMatchObject({ id: 'helper', workspaceAccess: 'write', allowCommands: ['@svn-read', '@svn-write'], denyCommands: ['svn delete'], outsideReads: 'review', isNew: false })
 })
 
+it('edits an agent whose saved commands hold a symbol inside double quotes', async () => {
+  vi.mocked(bridge.sendToCEF).mockResolvedValue({ ok: true, data: { agents: [{ ...customAgent, allowCommands: ['rg "foo|bar" **'], denyCommands: ['git commit -m "a;b"'] }], errors: [], commandLimitsRunHere: true } })
+  await act(async () => root.render(<CentralProviderSettings ref={handle} />))
+  await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Edit helper"]')!.click())
+  typeInto('[aria-label="Agent description"]', 'Helps more')
+  const save = [...document.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === 'Save agent')!
+  expect(save.disabled).toBe(false)
+  typeInto('textarea[aria-label="Denied commands"]', 'git commit -m "a')
+  expect(save.disabled).toBe(true)
+  typeInto('textarea[aria-label="Denied commands"]', 'git commit -m "a;b"')
+  await click('Save agent')
+  expect(savedAgent()).toMatchObject({ description: 'Helps more', allowCommands: ['rg "foo|bar" **'], denyCommands: ['git commit -m "a;b"'] })
+})
+
 it('brings typed limits back after a ready-made choice replaced them', async () => {
   const plain = { ...customAgent, id: 'plain', allowCommands: [], denyCommands: [] }
   vi.mocked(bridge.sendToCEF).mockResolvedValue({ ok: true, data: { agents: [customAgent, plain], errors: [], commandLimitsRunHere: true } })
