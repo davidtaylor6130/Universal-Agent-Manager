@@ -259,103 +259,79 @@ std::filesystem::path AppPaths::GeminiHomePath()
 	return uam::gemini::HistoryHomePath();
 }
 
-std::optional<std::filesystem::path> AppPaths::ResolveGeminiProjectTmpDir(const std::filesystem::path& project_root)
+namespace
 {
-	namespace fs = std::filesystem;
-	const fs::path gemini_home = GeminiHomePath();
-	const fs::path tmp_root = gemini_home / "tmp";
-
-	if (!uam::paths::IsDirectoryNoThrow(tmp_root))
+	/// <summary>Visits every recorded Gemini project as its store and workspace, until visit returns true.</summary>
+	template <typename Visit>
+	void VisitGeminiProjects(const Visit& visit)
 	{
-		return std::nullopt;
+		const fs::path gemini_home = AppPaths::GeminiHomePath();
+		const fs::path tmp_root = gemini_home / "tmp";
+		if (!uam::paths::IsDirectoryNoThrow(tmp_root)) return;
+
+		std::error_code ec;
+		for (fs::directory_iterator it(tmp_root, ec), end; !ec && it != end; it.increment(ec))
+		{
+			if (!uam::paths::IsDirectoryEntryNoThrow(*it)) continue;
+			const fs::path project_root_file = it->path() / ".project_root";
+			if (!uam::paths::PathExistsNoThrow(project_root_file)) continue;
+			const std::string recorded = uam::strings::Trim(uam::io::ReadTextFile(project_root_file));
+			if (!recorded.empty() && visit(it->path(), fs::path(recorded))) return;
+		}
+		for (const ProjectMapping& entry : ReadProjectMappings(gemini_home))
+			if (const fs::path store = tmp_root / entry.second; uam::paths::IsDirectoryNoThrow(store) && visit(store, entry.first)) return;
 	}
 
-	const fs::path normalized_project = NormalizePathForCompare(project_root);
-	std::optional<fs::path> closest_match;
-	std::size_t closest_depth = 0;
-
-	auto consider_candidate = [&](const fs::path& candidate_tmp_path, const fs::path& recorded_project_root)
+	/// <summary>Keeps the store of the workspace itself, or else of its closest parent or subfolder.</summary>
+	struct ClosestGeminiProject
 	{
-		const fs::path normalized_recorded = NormalizePathForCompare(recorded_project_root);
+		fs::path project;
+		std::optional<fs::path> store;
+		std::size_t depth = 0;
 
-		if (PathsEquivalent(normalized_recorded, normalized_project))
+		/// <summary>True once the workspace itself is found, so nothing closer can follow.</summary>
+		bool Consider(const fs::path& candidate, const fs::path& recorded)
 		{
-			closest_match = candidate_tmp_path;
-			closest_depth = kExactPathMatchDepth;
-			return true;
-		}
-
-		const bool related = PathHasPrefix(normalized_recorded, normalized_project) || PathHasPrefix(normalized_project, normalized_recorded);
-
-		if (!related)
-		{
+			if (PathsEquivalent(recorded, project))
+			{
+				store = candidate;
+				return true;
+			}
+			if (!PathHasPrefix(recorded, project) && !PathHasPrefix(project, recorded)) return false;
+			if (const std::size_t shared = SharedPathDepth(recorded, project); shared > depth)
+			{
+				depth = shared;
+				store = candidate;
+			}
 			return false;
 		}
-
-		const std::size_t shared_depth = SharedPathDepth(normalized_recorded, normalized_project);
-
-		if (shared_depth > closest_depth)
-		{
-			closest_depth = shared_depth;
-			closest_match = candidate_tmp_path;
-		}
-
-		return false;
 	};
+} // namespace
 
-	std::error_code ec;
+std::optional<std::filesystem::path> AppPaths::ResolveGeminiProjectTmpDir(const std::filesystem::path& project_root)
+{
+	ClosestGeminiProject closest{NormalizePathForCompare(project_root)};
+	VisitGeminiProjects([&closest](const fs::path& store, const fs::path& recorded) { return closest.Consider(store, NormalizePathForCompare(recorded)); });
+	return closest.store;
+}
 
-	for (fs::directory_iterator it(tmp_root, ec), end; !ec && it != end; it.increment(ec))
+std::vector<AppPaths::GeminiProject> AppPaths::ReadGeminiProjects()
+{
+	std::vector<GeminiProject> projects;
+	VisitGeminiProjects([&projects](const fs::path& store, const fs::path& recorded)
 	{
-		const fs::directory_entry& item = *it;
-		if (!uam::paths::IsDirectoryEntryNoThrow(item))
-		{
-			continue;
-		}
+		projects.push_back({store, NormalizePathForCompare(recorded)});
+		return false;
+	});
+	return projects;
+}
 
-		const fs::path project_root_file = item.path() / ".project_root";
-
-		if (!uam::paths::PathExistsNoThrow(project_root_file))
-		{
-			continue;
-		}
-
-		const std::string recorded_path_raw = uam::strings::Trim(uam::io::ReadTextFile(project_root_file));
-
-		if (recorded_path_raw.empty())
-		{
-			continue;
-		}
-
-		if (consider_candidate(item.path(), fs::path(recorded_path_raw)))
-		{
-			return closest_match;
-		}
-	}
-
-	const ProjectMappings project_mappings = ReadProjectMappings(gemini_home);
-
-	for (const auto& entry : project_mappings)
-	{
-		const fs::path candidate_tmp_path = tmp_root / entry.second;
-
-		if (!uam::paths::IsDirectoryNoThrow(candidate_tmp_path))
-		{
-			continue;
-		}
-
-		if (consider_candidate(candidate_tmp_path, entry.first))
-		{
-			return closest_match;
-		}
-	}
-
-	if (closest_match)
-	{
-		return closest_match;
-	}
-
-	return std::nullopt;
+std::optional<std::filesystem::path> AppPaths::ResolveGeminiProjectTmpDir(const std::filesystem::path& project_root, const std::vector<GeminiProject>& projects)
+{
+	ClosestGeminiProject closest{NormalizePathForCompare(project_root)};
+	for (const GeminiProject& project : projects)
+		if (closest.Consider(project.store, project.normalized_root)) break;
+	return closest.store;
 }
 
 std::filesystem::path AppPaths::UamChatsRootPath(const std::filesystem::path& data_root)
