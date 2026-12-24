@@ -3945,6 +3945,44 @@ describe('SettingsModal memory settings', () => {
       } finally { done() }
     })
 
+    it.each(['Save', 'Save and leave', 'Discard'] as const)('counts memory values whose save was not confirmed as unsaved, so %s works', async (way) => {
+      const saved = { memoryEnabledDefault: true, memoryLevelDefault: 'strict', memoryIdleDelaySeconds: 60, memoryRecallBudgetBytes: 2048, goalMaxLoopIterations: 200, goalTokenBudget: 0, acpSetupInactivityTimeoutSeconds: 600,
+        acpTurnOutputLimitMiB: 1024, activeTurnInactivityTimeoutSeconds: 1800, toolCallTimeoutSeconds: 7200, streamLoopRepeatLimit: 20, memoryWorkerBindings: {}, permissionReviewerProviderId: '', permissionReviewerModelId: '' }
+      const scope = '11111111-1111-4111-8111-111111111111'
+      const sent: Record<string, unknown>[] = []
+      let busy = true
+      window.cefQuery = ({ request, onSuccess }) => {
+        const { action, payload } = JSON.parse(request)
+        if (action === 'getMemorySettings') { onSuccess(JSON.stringify({ scope, revision: 0, primaryValidated: true, values: saved })); return }
+        if (action !== 'setMemorySettings') { onSuccess('{}'); return }
+        sent.push(payload)
+        onSuccess(JSON.stringify({ memoryRequestId: payload.memoryRequestId, scope, revision: busy ? 0 : 1, ...(busy ? { outcome: 'unknown', primaryValidated: false }
+          : { outcome: 'committed', primaryValidated: true, values: { ...saved, memoryIdleDelaySeconds: payload.idleDelaySeconds, memoryWorkerBindings: payload.workerBindings } }) }))
+      }
+      useAppStore.setState({ ...saved, memoryLevelDefault: 'strict', memorySettingsUnconfirmedFields: [], setMemorySettings: original.setMemorySettings })
+      const { page, done } = show('Memory settings')
+      try {
+        type('Idle delay (seconds)', '900')
+        await choose('Gemini memory worker provider', 'Codex')
+        await close(page)
+        await click('Save and leave')
+        expect(useAppStore.getState().memorySettingsUnconfirmedFields).toEqual(['memoryIdleDelaySeconds', 'memoryWorkerBindings'])
+        // The value is still waiting to be saved, so the page can neither be left silently nor lose it.
+        expect(prompt('Unsaved memory settings')).toBeTruthy()
+        busy = false
+        if (way !== 'Save and leave') await click('Keep editing')
+        expect(input('Idle delay (seconds)').value).toBe('900')
+        expect(button('Discard').disabled).toBe(false)
+        await click(way === 'Save' ? 'Save memory settings' : way)
+        const request = expect.objectContaining({ idleDelaySeconds: 900, workerBindings: { 'gemini-cli': { workerProviderId: 'codex-cli', workerModelId: '' } } })
+        expect(sent).toEqual(way === 'Discard' ? [request] : [request, request])
+        expect(useAppStore.getState()).toMatchObject({ memoryIdleDelaySeconds: way === 'Discard' ? 60 : 900, memorySettingsUnconfirmedFields: [] })
+        if (way === 'Save and leave') { expect(prompt('Unsaved memory settings')).toBeNull(); return }
+        expect(input('Idle delay (seconds)').value).toBe(way === 'Discard' ? '60' : '900')
+        expect(button('Save memory settings').disabled).toBe(true)
+      } finally { done() }
+    })
+
     it('restores a number field on Escape without closing Settings', () => {
       const setSettingsOpen = vi.fn()
       useAppStore.setState({ setSettingsOpen })

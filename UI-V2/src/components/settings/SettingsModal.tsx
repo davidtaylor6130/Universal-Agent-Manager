@@ -427,6 +427,8 @@ function memoryModelOptions(provider?: Provider, providerId = '', selectedModelI
   ]
 }
 
+const MEMORY_PAGE_FIELDS = ['memoryEnabledDefault', 'memoryLevelDefault', 'memoryIdleDelaySeconds', 'memoryRecallBudgetBytes', 'memoryWorkerBindings']
+
 /** Memory defaults and workers share one draft, so one Save or Discard covers the page. */
 const MemorySettingsControls = forwardRef<SettingsDraftHandle, { providers: Provider[] }>(function MemorySettingsControls({ providers }, ref) {
   const saved = useAppStore(useShallow((state) => ({
@@ -435,12 +437,15 @@ const MemorySettingsControls = forwardRef<SettingsDraftHandle, { providers: Prov
     memoryRecallBudgetBytes: state.memoryRecallBudgetBytes,
   })))
   const savedBindings = useAppStore(useShallow((state) => state.memoryWorkerBindings))
+  // The store shows these requested values although their save was not confirmed, so they still count as unsaved.
+  const unconfirmed = useAppStore(useShallow((state) => (state.memorySettingsUnconfirmedFields ?? []).filter((field) => MEMORY_PAGE_FIELDS.includes(field))))
   const sessions = useAppStore(useShallow((state) => state.sessions))
   const folders = useAppStore(useShallow((state) => state.folders))
   const acpBindings = useAppStore(useShallow((state) => state.acpBindingBySessionId))
   const providerModelCatalogs = useAppStore(useShallow((state) => state.providerModelCatalogs))
   const activeSessionId = useAppStore((state) => state.activeSessionId)
   const setMemorySettings = useAppStore((state) => state.setMemorySettings)
+  const discardUnconfirmed = useAppStore((state) => state.discardUnconfirmedMemorySettings)
   const setSessionMemoryLevel = useAppStore((state) => state.setSessionMemoryLevel)
   const openMemoryScanModal = useAppStore((state) => state.openMemoryScanModal)
   const [edits, setEdits] = useState<Partial<typeof saved>>({})
@@ -451,7 +456,7 @@ const MemorySettingsControls = forwardRef<SettingsDraftHandle, { providers: Prov
   const localWorkspace = folders.find((folder) => (folder.executionHostId || 'local') === 'local')?.directory || ''
   const draft = { ...saved, ...edits }
   const savedBinding = (providerId: string): MemoryWorkerBinding => savedBindings[providerId] ?? { workerProviderId: providerId, workerModelId: '' }
-  const changedSettings = Object.fromEntries(Object.entries(edits).filter(([key, value]) => value !== saved[key as keyof typeof saved])) as Partial<typeof saved>
+  const changedSettings = Object.fromEntries(Object.entries(draft).filter(([key, value]) => value !== saved[key as keyof typeof saved] || unconfirmed.includes(key))) as Partial<typeof saved>
   const changedBindings = Object.fromEntries(Object.entries(bindingEdits).filter(([providerId, binding]) => {
     const current = savedBinding(providerId)
     return binding.workerProviderId !== current.workerProviderId || binding.workerModelId !== current.workerModelId
@@ -463,11 +468,12 @@ const MemorySettingsControls = forwardRef<SettingsDraftHandle, { providers: Prov
     return session && level !== (session.memoryLevel ?? 'default')
   })
   const chatChanged = changedChats.some(([id]) => id === activeSessionId)
-  const settingsChanged = Object.keys(changedSettings).length > 0 || Object.keys(changedBindings).length > 0
+  const bindingsChanged = Object.keys(changedBindings).length > 0 || unconfirmed.includes('memoryWorkerBindings')
+  const settingsChanged = Object.keys(changedSettings).length > 0 || bindingsChanged
   const dirty = settingsChanged || changedChats.length > 0
   const [exit, setExit] = useLeaveGuard(ref, dirty, saving)
   const edit = (patch: Partial<typeof saved>) => setEdits((current) => ({ ...current, ...patch }))
-  const discard = () => { setEdits({}); setBindingEdits({}); setChatEdits({}) }
+  const discard = () => { setEdits({}); setBindingEdits({}); setChatEdits({}); discardUnconfirmed(MEMORY_PAGE_FIELDS) }
   const save = async (next?: () => void) => {
     if (saving || !dirty) return
     setSaving(true)
@@ -475,8 +481,8 @@ const MemorySettingsControls = forwardRef<SettingsDraftHandle, { providers: Prov
       // The memory settings save reports its own failure; a part that did not save stays in the draft.
       if (settingsChanged && !await setMemorySettings({
         ...changedSettings,
-        ...(Object.keys(changedBindings).length > 0 ? { memoryWorkerBindings: { ...savedBindings, ...changedBindings } } : {}),
-      })) return
+        ...(bindingsChanged ? { memoryWorkerBindings: { ...savedBindings, ...changedBindings } } : {}),
+      }, ...unconfirmed.length > 0 ? [true] : [])) return
       for (const [id, level] of changedChats) if (!await setSessionMemoryLevel(id, level)) {
         reportAppFailure('Could not save the chat memory setting.', 'Try again.')
         return

@@ -2746,6 +2746,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       return memorySettingsWrites.overlay(projection)
     },
     setMemorySettings: memorySettingsWrites.save,
+    discardUnconfirmedMemorySettings: memorySettingsWrites.discardUnconfirmed,
 
     setUpdateSettings: async (settings: Partial<Pick<AppState, 'automaticProviderUpdates' | 'updateChecksEnabled' | 'updateLastCheckedAt' | 'dismissedUpdateVersions'>>): Promise<boolean> => {
       const previous = {
