@@ -3152,9 +3152,10 @@ namespace uam
 		}
 
 		/// Adds the files below `folder` that Git was told to overlook but that are on the disk, whatever was written in them since. A list
-		/// too long to read at once is read folder by folder. False when it could not be read.
+		/// too long to read at once is read folder by folder. With `deleted`, also those whose deletion Git overlooks; a sparse checkout
+		/// leaves out `skip-worktree` files by itself. False when it could not be read.
 		bool ReadOverlookedFiles(const std::filesystem::path& worktree, const std::filesystem::path& folder, std::vector<std::string>& found,
-		    const std::chrono::steady_clock::time_point deadline, std::stop_token stop, const bool only_direct = false)
+		    const std::chrono::steady_clock::time_point deadline, std::stop_token stop, const bool only_direct = false, const bool deleted = false)
 		{
 			const int remaining_ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count());
 			if (remaining_ms <= 0 || stop.stop_requested()) return false;
@@ -3162,11 +3163,11 @@ namespace uam
 			    (only_direct ? " -- " + uam::shell::EscapeArg(":(glob)*") : std::string())), remaining_ms, stop);
 			if (result.output_truncated && !only_direct)
 			{
-				if (!ReadOverlookedFiles(worktree, folder, found, deadline, stop, true)) return false;
+				if (!ReadOverlookedFiles(worktree, folder, found, deadline, stop, true, deleted)) return false;
 				std::error_code error;
 				for (std::filesystem::directory_iterator it(folder, error), end; !error && it != end; it.increment(error))
 					if (it->path().filename() != ".git" && !uam::paths::IsLinkOrReparsePointNoThrow(it->path()) && uam::paths::IsDirectoryNoThrow(it->path()) &&
-					    !uam::paths::PathExistsNoThrow(it->path() / ".git") && !ReadOverlookedFiles(worktree, it->path(), found, deadline, stop)) return false;
+					    !uam::paths::PathExistsNoThrow(it->path() / ".git") && !ReadOverlookedFiles(worktree, it->path(), found, deadline, stop, false, deleted)) return false;
 				return !error;
 			}
 			if (!CommandSucceeded(result) || result.output_truncated) return false;
@@ -3174,7 +3175,7 @@ namespace uam
 			{
 				if (entry.size() < 3 || (entry[0] != 'S' && (entry[0] < 'a' || entry[0] > 'z'))) continue;
 				const std::filesystem::path file = folder / uam::paths::PathFromUtf8(entry.substr(2));
-				if (uam::paths::PathExistsNoThrow(file)) found.push_back(uam::paths::PortablePathString(file.lexically_relative(worktree)));
+				if (uam::paths::PathExistsNoThrow(file) || (deleted && entry[0] != 'S' && entry[0] != 's')) found.push_back(uam::paths::PortablePathString(file.lexically_relative(worktree)));
 			}
 			return true;
 		}
@@ -4096,6 +4097,60 @@ namespace uam
 			return !left_error && !right_error && a == b;
 		}
 
+		/// Refuses a folder with a half-done merge, rebase or cherry-pick: a port would carry its conflict markers as ordinary changes.
+		bool GitOperationsFinished(const std::filesystem::path& directory, std::string& error)
+		{
+			const std::string folder = uam::paths::PortablePathString(directory);
+			for (const std::string_view marker : {"MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer", "index.lock"})
+			{
+				std::string path;
+				if (!GitOutput(directory, "rev-parse --path-format=absolute --git-path " + uam::shell::EscapeArg(std::string(marker)), &path, &error)) return false;
+				if (!uam::paths::PathExistsNoThrow(uam::paths::PathFromUtf8(path))) continue;
+				error = "A Git operation such as a merge or rebase is not finished in " + folder + ". Finish or abort it, then port again. Nothing was ported and the worktree was kept.";
+				return false;
+			}
+			// Applying a stash can stop at a conflict without leaving any of those files.
+			const ProcessExecutionResult conflicts = RunCommand(BuildGitCommandInDirectory(directory, "diff --name-only --diff-filter=U -z"));
+			if (!CommandSucceeded(conflicts))
+			{
+				error = CommandOutputAndErrorOr(conflicts, "The worktree could not be checked for conflicts.");
+				return false;
+			}
+			const std::vector<std::string> files = GitPathList(conflicts.output);
+			if (!files.empty()) error = "These files in " + folder + " are still in conflict: " + vcs_command::NameSome(files) + ". Resolve and stage them, then port again. Nothing was ported and the worktree was kept.";
+			return files.empty();
+		}
+
+		/// Adds the edits in files Git was told to overlook, which no patch carries and the source folder does not hold either. False when
+		/// they could not be listed.
+		bool OverlookedEdits(const std::filesystem::path& worktree, const std::filesystem::path& source, std::vector<std::string>& left)
+		{
+			std::vector<std::string> overlooked;
+			if (!ReadOverlookedFiles(worktree, worktree, overlooked, std::chrono::steady_clock::now() + std::chrono::milliseconds(kVcsCommandTimeoutMs), {}, false, true)) return false;
+			if (overlooked.empty()) return true;
+			// An index of its own, read from the last commit, has no such marks.
+			std::string index;
+			if (!GitOutput(worktree, "rev-parse --path-format=absolute --git-path uam-port-index", &index)) return false;
+#if defined(_WIN32)
+			const std::string environment = "set \"GIT_INDEX_FILE=" + index + "\" && ";
+#else
+			const std::string environment = "GIT_INDEX_FILE=" + uam::shell::EscapeArg(index) + " ";
+#endif
+			const ProcessExecutionResult read = RunCommand(environment + BuildGitCommandInDirectory(worktree, "read-tree HEAD"));
+			const ProcessExecutionResult changed = RunCommand(environment + BuildGitCommandInDirectory(worktree, "--no-optional-locks diff --name-only --no-renames --ignore-submodules=all -z"));
+			std::error_code ec;
+			std::filesystem::remove(uam::paths::PathFromUtf8(index), ec);
+			if (!CommandSucceeded(read) || !CommandSucceeded(changed) || changed.output_truncated) return false;
+			const std::vector<std::string> listed = GitPathList(changed.output);
+			const std::set<std::string> names(listed.begin(), listed.end());
+			for (const std::string& file : overlooked)
+			{
+				const std::filesystem::path relative = uam::paths::PathFromUtf8(file);
+				if (names.contains(file) && !FilesHaveSameContents(worktree / relative, source / relative)) left.push_back(file);
+			}
+			return true;
+		}
+
 		GitWorktreeOperationResult StageCommittedPort(AppState& app, const ChatSession& chat, GitWorktreeOperationResult result, std::stop_token stop)
 		{
 			if (stop.stop_requested()) { result.message = "Port operation was canceled before staging."; return result; }
@@ -4135,13 +4190,7 @@ namespace uam
 			{
 				if (!GitOutput(directory, "status --porcelain --untracked-files=no", &dirty, &result.message) || !dirty.empty())
 				{ result.message = "Commit the tracked workspace changes before merge or squash."; return result; }
-				for (const std::string_view marker : {"MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer", "index.lock"})
-				{
-					std::string path;
-					if (!GitOutput(directory, "rev-parse --path-format=absolute --git-path " + uam::shell::EscapeArg(std::string(marker)), &path, &result.message)) return result;
-					if (uam::paths::PathExistsNoThrow(uam::paths::PathFromUtf8(path)))
-					{ result.message = "Finish the current Git operation before porting changes."; return result; }
-				}
+				if (!GitOperationsFinished(directory, result.message)) return result;
 			}
 			std::string common_base;
 			if (!SharedPortBase(source, worktree, common_base, result.message, stop)) return result;
@@ -4347,6 +4396,8 @@ namespace uam
 				    GitOutput(worktree, "merge-base HEAD " + uam::shell::EscapeArg(upstream), &pulled) && IsGitObjectId(pulled)) base_ref = pulled;
 			}
 
+			// Before anything is staged: the reset below would end an open merge.
+			if (!GitOperationsFinished(worktree, result.message)) return result;
 			// Whatever the outcome, the worktree's index goes back to the chat's own commit.
 			std::string reset_error;
 			const auto reset_index = [&] { return GitCommand(worktree, "reset --mixed HEAD", &reset_error); };
@@ -4398,7 +4449,8 @@ namespace uam
 				// Only a branch made for this worktree is removed with it.
 				std::string branch = BranchNameFromStatusOrChat(result.status, chat);
 				if (!OriginalWorktreeBranchPath(app, source, worktree, branch, chat.id)) branch.clear();
-				const bool listed = WorkNotPorted(worktree, source, branch, uam::strings::Trim(result.status.base_ref), result.status.managed_repository, left);
+				const bool listed = WorkNotPorted(worktree, source, branch, uam::strings::Trim(result.status.base_ref), result.status.managed_repository, left) &&
+				    OverlookedEdits(worktree, source, left);
 				const bool keep_worktree = !listed || !left.empty();
 				std::string save_error;
 				if (!ClearWorktreeIsolation(app, chat, result.status, &save_error, m_cleanup_hook_for_tests, keep_worktree))
