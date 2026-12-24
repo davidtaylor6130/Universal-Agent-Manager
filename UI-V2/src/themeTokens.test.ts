@@ -123,6 +123,13 @@ describe('one common style', () => {
     expect(value('.uam-composer-side-controls', 'background')).toMatch(/, var\(--surface\)\)$/)
   })
 
+  it('draws the focus ring of the controls in those tabs inside them, where the composer cannot cover it', () => {
+    const inset = '.uam-composer-side-controls :focus-visible { outline-offset: var(--focus-inset); }'
+    expect(styles).toContain(inset)
+    // The button rules weigh the same, so the inset only wins by coming after them.
+    for (const button of ['.uam-btn:focus-visible {', '.uam-iconbtn:focus-visible {']) expect(styles.indexOf(inset), button).toBeGreaterThan(styles.lastIndexOf(button))
+  })
+
   it('gives text fields and select triggers one height, edge and radius', () => {
     for (const property of ['height', 'padding', 'border', 'border-radius', 'font-size', 'background']) {
       expect(value('.uam-field', property), property).toBeTruthy()
