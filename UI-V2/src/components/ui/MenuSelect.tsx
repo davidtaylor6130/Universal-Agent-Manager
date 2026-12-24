@@ -100,15 +100,11 @@ export function MenuSelect({
       setFocusIndex(options.findIndex((option) => !option.disabled))
       return
     }
-    const focusOption = () => {
-      if (options[focusIndex]) optionRefs.current[focusIndex]?.focus()
-      else triggerRef.current?.focus()
-    }
-    focusOption()
-    // ViewportMenu is hidden until its first layout pass; browsers reject focus there.
-    const frame = requestAnimationFrame(focusOption)
-    return () => cancelAnimationFrame(frame)
-  }, [focusIndex, open, options])
+    if (!options[focusIndex]) { triggerRef.current?.focus(); return }
+    optionRefs.current[focusIndex]?.focus()
+    // Runs again when the list shrinks to end after a whole option, which could leave this one partly cut off.
+    optionRefs.current[focusIndex]?.scrollIntoView?.({ block: 'nearest' })
+  }, [focusIndex, open, options, placement])
 
   /** Below the trigger unless the dialog it sits in has more room above; never taller than that room. */
   const listPlacement = (): { side: 'top' | 'bottom'; maxHeight: number } => {

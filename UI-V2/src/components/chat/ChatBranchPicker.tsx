@@ -425,6 +425,7 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
           onKeyDown={(event) => {
             if (event.key !== 'Escape') return
             if (svnSelection && !busy) { event.stopPropagation(); setSvnSelection(null); searchRef.current?.focus(); return }
+            event.stopPropagation()
             closeToTrigger()
           }}
           onBlur={(event) => {

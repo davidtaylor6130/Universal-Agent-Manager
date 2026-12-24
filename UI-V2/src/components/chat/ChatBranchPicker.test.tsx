@@ -437,7 +437,11 @@ it('returns to SVN search when confirmation is cancelled and to the trigger on E
     await act(async () => buttonNamed('Cancel').click())
     const search = document.body.querySelector<HTMLInputElement>('input[aria-label="Search SVN folders"]')!
     expect(document.activeElement).toBe(search)
+    const behind = vi.fn()
+    document.addEventListener('keydown', behind, { once: true })
     await act(async () => search.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
+    document.removeEventListener('keydown', behind)
+    expect(behind).not.toHaveBeenCalled()
     expect(document.body.querySelector('[role="dialog"]')).toBeNull()
     expect(document.activeElement).toBe(trigger(host))
     expect(send.mock.calls.every(([request]) => request.action === 'listChatBranches')).toBe(true)

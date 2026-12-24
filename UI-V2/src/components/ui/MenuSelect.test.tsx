@@ -2,6 +2,7 @@ import { act, createElement } from 'react'
 import { createRoot } from 'react-dom/client'
 import { describe, expect, it, vi } from 'vitest'
 import { MenuSelect } from './MenuSelect'
+import { refuseHiddenFocus } from '../../test/hiddenFocus'
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
@@ -36,20 +37,13 @@ describe('MenuSelect trigger width', () => {
 })
 
 describe('MenuSelect disabled options', () => {
-  it('retries option focus after a positioned menu becomes visible and cancels deferred focus on close', () => {
+  it('gives the keyboard to the open list at once, without waiting for a frame', () => {
     const host = document.createElement('div')
     document.body.appendChild(host)
     const root = createRoot(host)
-    const frames = new Map<number, FrameRequestCallback>()
-    let frameId = 0
-    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => { frames.set(++frameId, callback); return frameId })
-    vi.stubGlobal('cancelAnimationFrame', (id: number) => { frames.delete(id) })
-    const originalFocus = HTMLElement.prototype.focus
-    let menuHidden = true
-    const focus = vi.spyOn(HTMLElement.prototype, 'focus').mockImplementation(function (this: HTMLElement, options?: FocusOptions) {
-      if (menuHidden && this.getAttribute('role') === 'option') return
-      originalFocus.call(this, options)
-    })
+    refuseHiddenFocus()
+    // Reduced motion and Animation speed Off gave a hidden list a visibility transition, so a later frame was too early as well.
+    vi.stubGlobal('requestAnimationFrame', () => 0)
     try {
       act(() => root.render(createElement(MenuSelect, { label: 'Starting branch', value: 'default', options: [{ value: 'default', label: 'Default' }, { value: 'head', label: 'HEAD' }], onChange: vi.fn() })))
       const trigger = host.querySelector<HTMLButtonElement>('[role="combobox"]')!
@@ -57,18 +51,13 @@ describe('MenuSelect disabled options', () => {
       act(() => trigger.click())
       const menu = document.querySelector<HTMLElement>('[role="listbox"]')!
       const options = menu.querySelectorAll<HTMLButtonElement>('[role="option"]')
-      expect(document.activeElement).toBe(trigger)
-      menuHidden = false
-      act(() => { for (const [id, callback] of frames) { frames.delete(id); callback(0) } })
       expect(document.activeElement).toBe(options[0])
-      act(() => options[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true })))
+      act(() => { options[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true })) })
       expect(document.activeElement).toBe(options[1])
-      expect(frames.size).toBeGreaterThan(0)
-      act(() => menu.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
-      expect(frames.size).toBe(0)
+      act(() => { options[1].dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })) })
       expect(document.activeElement).toBe(trigger)
     } finally {
-      act(() => root.unmount()); host.remove(); focus.mockRestore(); vi.unstubAllGlobals()
+      act(() => root.unmount()); host.remove(); vi.restoreAllMocks(); vi.unstubAllGlobals()
     }
   })
 
@@ -165,6 +154,9 @@ describe('MenuSelect list height', () => {
     size('offsetHeight', (element) => element.getAttribute('role') === 'option' ? 44 : client + 2)
     vi.spyOn(Element.prototype, 'clientHeight', 'get').mockReturnValue(client)
     vi.spyOn(Element.prototype, 'scrollHeight', 'get').mockReturnValue(count * 44 + 8)
+    // The focused option is scrolled into view again at the final height, or a shrunk list could cut it off.
+    const heights: string[] = []
+    Element.prototype.scrollIntoView = function () { heights.push((this.closest('[role="listbox"]') as HTMLElement).style.maxHeight) }
     const host = document.createElement('div')
     document.body.appendChild(host)
     const root = createRoot(host)
@@ -172,7 +164,8 @@ describe('MenuSelect list height', () => {
       act(() => root.render(createElement(MenuSelect, { label: 'Agent', value: '0', options: Array.from({ length: count }, (_, index) => ({ value: String(index), label: `Agent ${index}` })), onChange: vi.fn() })))
       act(() => host.querySelector<HTMLButtonElement>('[role="combobox"]')!.click())
       expect(document.body.querySelector<HTMLElement>('[role="listbox"]')!.style.maxHeight).toBe(maxHeight)
-    } finally { act(() => root.unmount()); host.remove(); vi.restoreAllMocks() }
+      expect(heights.at(-1)).toBe(maxHeight)
+    } finally { act(() => root.unmount()); host.remove(); delete (Element.prototype as Partial<Element>).scrollIntoView; vi.restoreAllMocks() }
   })
 })
 
