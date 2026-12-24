@@ -60,6 +60,10 @@ function goalMenuItem(): HTMLInputElement | null {
   return Array.from(document.body.querySelectorAll<HTMLInputElement>('input[role="menuitemcheckbox"]')).find((input) => input.getAttribute('aria-label')?.startsWith('Goal')) ?? null
 }
 
+function openChangesCard(host: HTMLElement) {
+  act(() => host.querySelector<HTMLButtonElement>('[aria-label="Review changes"] button[aria-expanded="false"]')!.click())
+}
+
 function openComposerGoals(host: HTMLElement) {
   const trigger = host.querySelector<HTMLButtonElement>('button[aria-label="Goals"]')
   if (trigger?.getAttribute('aria-expanded') === 'false') act(() => trigger.click())
@@ -1768,6 +1772,8 @@ describe('ChatView', () => {
     const summary = host.querySelector('[aria-label="Review changes"]') as HTMLElement
     expect(summary.textContent).toContain('Changes from this chat')
     expect(summary.textContent).toContain('2 changed files+1-0')
+    expect(summary.querySelector('[role="tree"]')).toBeNull()
+    openChangesCard(host)
     expect(summary.querySelector('[aria-label="Review changes to scripts/run.sh"]')).not.toBeNull()
     await act(async () => { (host.querySelector('[aria-label="Review changes to src/chat.ts"]') as HTMLButtonElement).click(); await Promise.resolve() })
     expect(getVcsFileDiff).toHaveBeenCalledWith('chat-1', 'src/chat.ts', 'git', 'chat')
@@ -1809,6 +1815,7 @@ describe('ChatView', () => {
         // SVN chats record a baseline too (#310), so their summary is scoped to the chat like Git's.
         expect(summary.textContent).toContain('Changes from this chat')
         expect(summary.textContent).not.toContain('Working copy changes')
+        openChangesCard(host)
         // A folder too large to record at chat start is named rather than silently left out.
         expect(summary.querySelector('[role="status"]')?.textContent).toContain('Changes inside build are not listed')
         await act(async () => { (summary.querySelector('[aria-label="Review changes to src/wc.ts"]') as HTMLElement).click(); await Promise.resolve() })
@@ -1860,6 +1867,7 @@ describe('ChatView', () => {
       expect(summaryReads).toBe(2)
       const refreshed = host.querySelector('[aria-label="Review changes"]') as HTMLElement
       expect(refreshed.querySelector('[role="alert"]')).toBeNull()
+      openChangesCard(host)
       expect(refreshed.textContent).toContain('after.ts')
       expect(refreshed.textContent).toContain('1 changed file')
     } finally {
@@ -1896,6 +1904,7 @@ describe('ChatView', () => {
       expect(recovers.reads()).toBe(2)
       const summary = recovers.host.querySelector('[aria-label="Review changes"]') as HTMLElement
       expect(summary.querySelector('[role="alert"]')).toBeNull()
+      openChangesCard(recovers.host)
       expect(summary.textContent).toContain('after.ts')
     } finally {
       recovers.cleanup()
@@ -1911,6 +1920,44 @@ describe('ChatView', () => {
     } finally {
       staysStale.cleanup()
     }
+  })
+
+  it('starts the changes card as one row and remembers per chat whether it was opened', async () => {
+    const status = { available: true, vcsTypes: ['git' as const], activeVcsType: 'git' as const, workspaceDirectory: '/tmp/project', branchOrRevision: 'main', changedFiles: [{ path: 'src/after.ts', status: 'M', staged: false, additions: 3, deletions: 2, binary: false }], lineStatsReady: true, warning: '', error: '' }
+    useAppStore.setState((state) => ({
+      repositoryReviewBySessionId: {},
+      getVcsCommitStatus: vi.fn(() => Promise.resolve(status)),
+      sessions: state.sessions.map((session) => ({ ...session, workspaceDirectory: '/tmp/project', workspaceIsolationKind: undefined })),
+      acpBindingBySessionId: { ...state.acpBindingBySessionId, 'chat-1': { ...state.acpBindingBySessionId['chat-1'], processing: false, lifecycleState: 'ready', pendingPermission: null, pendingUserInput: null, processingStartedAtMs: null, turnSerial: 2 } },
+    }))
+    const show = async (navigationKey: string) => {
+      const host = document.createElement('div')
+      document.body.appendChild(host)
+      const root = createRoot(host)
+      await act(async () => { root.render(<ChatView session={useAppStore.getState().sessions[0]} navigationKey={navigationKey} />); await Promise.resolve() })
+      const toggle = () => host.querySelector<HTMLButtonElement>('[aria-label="Review changes"] button[aria-expanded]')!
+      return { host, toggle, close: () => { act(() => root.unmount()); host.remove() } }
+    }
+    const first = await show('changes-card-pane')
+    try {
+      expect(first.toggle().getAttribute('aria-expanded')).toBe('false')
+      expect(first.toggle().textContent).toBe('Changes from this chat1 changed file+3-2')
+      expect(first.toggle().parentElement!.textContent).toContain('Open commit panel')
+      expect(first.toggle().contains(first.host.querySelector('[aria-label="Open commit panel"]'))).toBe(false)
+      expect(first.host.querySelector('[role="tree"]')).toBeNull()
+      act(() => first.toggle().click())
+      expect(first.toggle().getAttribute('aria-expanded')).toBe('true')
+      const panel = first.host.querySelector(`[id="${first.toggle().getAttribute('aria-controls')}"]`)!
+      expect(panel.querySelector('[role="tree"]')).not.toBeNull()
+    } finally { first.close() }
+    const again = await show('changes-card-pane')
+    try {
+      expect(again.toggle().getAttribute('aria-expanded')).toBe('true')
+      act(() => again.toggle().click())
+      expect(again.host.querySelector('[role="tree"]')).toBeNull()
+    } finally { again.close() }
+    const closed = await show('changes-card-pane')
+    try { expect(closed.toggle().getAttribute('aria-expanded')).toBe('false') } finally { closed.close() }
   })
 
   it('shows no summary for a workspace that simply has no repository', async () => {
@@ -2051,6 +2098,8 @@ describe('ChatView', () => {
     await act(async () => useAppStore.setState({ goalsByChatId: { 'chat-1': [{ ...providerGoal, status: 'complete' }] } }))
     const summary = host.querySelector('[aria-label="Review changes"]') as HTMLElement
     expect(summary.textContent).toContain('Changes from this chat')
+    expect(summary.textContent).not.toContain('isolated Git checkpoint')
+    openChangesCard(host)
     expect(summary.querySelector('[aria-label="Review changes to src/exact.ts"]')?.textContent).toContain('exact.ts')
     expect(summary.textContent).toContain('isolated Git checkpoint')
     expect(host.querySelector('[aria-label="Turn checkpoint"]')).toBeNull()
@@ -2335,12 +2384,7 @@ describe('ChatView', () => {
     expect(observe).toHaveBeenCalledWith(dock)
     expect(observe).toHaveBeenCalledWith(content, { box: 'border-box' })
     expect(observe).toHaveBeenCalledWith(transcript)
-    const dockResized = vi.fn()
-    window.addEventListener('uam-composer-dock-resize', dockResized)
     act(notifyResize)
-    act(notifyResize)
-    window.removeEventListener('uam-composer-dock-resize', dockResized)
-    expect(dockResized).toHaveBeenCalledTimes(1)
     expect(dock.parentElement?.style.getPropertyValue('--composer-dock-h')).toBe('150px')
     expect(transcript.scrollTop).toBe(1000)
 

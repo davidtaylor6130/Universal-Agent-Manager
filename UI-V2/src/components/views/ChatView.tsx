@@ -61,7 +61,7 @@ import { ChatBranchPicker } from '../chat/ChatBranchPicker'
 import { composerWorkspaceName } from '../../utils/workspacePresentation'
 import { AlertTriangle, ArrowDown, AtSign, CircleAlert, FolderGit2, CornerUpLeft, GitBranch, Brain, BookOpen, ChevronRight, CornerUpRight, Cpu, Eye, FileText, History, LoaderCircle, MessageSquare, MessageSquareDashed, MousePointer2, Paperclip, Pause, Pencil, Play, Shield, Square, Target, X } from 'lucide-react'
 import { MEMORY_LEVEL_OPTIONS, memoryLevelInForce, memoryLevelLabel, type MemoryLevel } from '../../types/memory'
-import { Button, ConfirmDialog, Dialog, IconButton, Reveal, Tooltip, motionAllowed, scaledMs, usePresence } from '../ui'
+import { Button, ConfirmDialog, Dialog, IconButton, Reveal, RowButton, Tooltip, motionAllowed, scaledMs, usePresence } from '../ui'
 import { messageMotionPhase, type MessageMotionPhase } from '../chat/messageMotion'
 import '../chat/SubagentDisclosure.css'
 import { isCefContext, sendToCEF, createRequestId } from '../../ipc/cefBridge'
@@ -75,7 +75,6 @@ import { mentionActionToken, replaceSlashAction, slashActionToken } from '../../
 import { compactCommandInstructions } from '../../utils/compactCommand'
 import { findSkillTokens, promptSkillEntries, retainedSkillFiles, sameSkillPath, skillCommandName, slashName } from '../../utils/skillTokens'
 import { acknowledgeChatComposerDraft, beginStagingAttachments, composerAttachmentsFor, failStagingAttachments, finishStagingAttachments, readChatComposerDraft, readyAttachments as finishedAttachments, restoreComposerAttachments, subscribeComposerAttachments, subscribeComposerDraftAcknowledgements, updateComposerAttachments, withoutAcknowledgedComposerDraft, writeChatComposerDraft, type LocalAttachment } from '../../utils/composerDraftStorage'
-import { COMPOSER_DOCK_RESIZE_EVENT } from '../../utils/activeInputFocus'
 import { getTopmostModal } from '../../utils/modalFocus'
 
 // Confirmed pre-send refusals only; a replaced chat's in-flight outcome is unknown and keeps its own notice.
@@ -466,6 +465,7 @@ type ParentViewportDetails = {
   workDisclosures?: Map<string, WorkTraceDisclosureState>
   liveDisclosure?: { serial: number; state: WorkTraceDisclosureState }
   sectionChoices?: { sessionId: string; expanded: Record<string, boolean> }
+  changesOpenFor?: string
 }
 const parentViewportVisits = new Map<string, ParentViewportDetails & { top: number; nearBottom: boolean; renderedCount: number }>()
 
@@ -1406,7 +1406,10 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const expandWorkTraces = useAppStore((state) => state.expandWorkTraces)
   const collapsibleWorkSections = useAppStore((state) => state.collapsibleWorkSections)
   const [sectionChoices, setSectionChoices] = useState<{ sessionId: string; expanded: Record<string, boolean> }>(() => restoredViewport?.sectionChoices ?? { sessionId: session.id, expanded: {} })
-  viewportDetails.current = { subagentDisclosures, workDisclosures: savedWorkDisclosures, liveDisclosure: { serial: turnSerial, state: liveWorkDisclosure }, sectionChoices }
+  // The chat whose changes card is open; every other chat's card starts as its header row.
+  const [changesOpenFor, setChangesOpenFor] = useState(() => restoredViewport?.changesOpenFor ?? '')
+  const changesPanelId = useId()
+  viewportDetails.current = { subagentDisclosures, workDisclosures: savedWorkDisclosures, liveDisclosure: { serial: turnSerial, state: liveWorkDisclosure }, sectionChoices, changesOpenFor }
   const earliestRenderedMessageIndex = Math.max(0, messages.length - renderedMessageCount)
   const workSections = useMemo(
     () => buildVisibleWorkSections(messages, earliestRenderedMessageIndex),
@@ -1546,7 +1549,6 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
       if (height !== lastHeight) {
         lastHeight = height
         dock?.parentElement?.style.setProperty('--composer-dock-h', `${height}px`)
-        window.dispatchEvent(new Event(COMPOSER_DOCK_RESIZE_EVENT))
       }
       const el = scrollRef.current
       if (el && isNearBottomRef.current && !searchNavigationRef.current) {
@@ -4155,61 +4157,72 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                   </WorkSectionContext.Provider>
                 </MessageFrame>
               )}
-              {!chatWorking && !historyIncomplete && (repositoryChanges || (isGitWorktree && latestAssistantMessage?.checkpointSha)) && (
+              {!chatWorking && !historyIncomplete && (repositoryChanges || (isGitWorktree && latestAssistantMessage?.checkpointSha)) && (() => {
+                const files = repositoryChanges && !repositoryChanges.error ? repositoryChanges.changedFiles : []
+                const totals = changedLineTotals(files)
+                const collapsible = files.length > 0
+                const open = !collapsible || changesOpenFor === session.id
+                const heading = (
+                  <span className="flex min-w-0 flex-wrap items-baseline gap-x-2">
+                    <span>Changes from this chat</span>
+                    {repositoryChanges && !repositoryChanges.error && <>
+                      <span className="font-normal" style={{ color: 'var(--text-3)' }}>{files.length} changed file{files.length === 1 ? '' : 's'}</span>
+                      <span className="flex gap-2 font-mono font-normal">
+                        <span style={{ color: 'var(--success)' }}>+{totals.additions}</span>
+                        <span style={{ color: 'var(--error)' }}>-{totals.deletions}</span>
+                      </span>
+                    </>}
+                  </span>
+                )
+                return (
                 <section
                   aria-label="Review changes"
                   className="uam-changes-card overflow-hidden rounded-md text-xs"
                   style={{ border: '1px solid var(--border)', background: 'var(--surface)' }}
                 >
-                  <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 font-medium" style={{ borderBottom: '1px solid var(--border)', color: 'var(--text)' }}>
-                    <div className="flex min-w-0 flex-wrap items-baseline gap-x-2">
-                      <span>Changes from this chat</span>
-                      {repositoryChanges && !repositoryChanges.error && (
-                        <span className="font-normal" style={{ color: 'var(--text-3)' }}>
-                          {repositoryChanges.changedFiles.length} changed file{repositoryChanges.changedFiles.length === 1 ? '' : 's'}
-                        </span>
-                      )}
-                      {repositoryChanges && !repositoryChanges.error && (() => {
-                        const totals = changedLineTotals(repositoryChanges.changedFiles)
-                        return (
-                          <span className="flex gap-2 font-mono font-normal">
-                            <span style={{ color: 'var(--success)' }}>+{totals.additions}</span>
-                            <span style={{ color: 'var(--error)' }}>-{totals.deletions}</span>
-                          </span>
-                        )
-                      })()}
-                    </div>
+                  <div className="uam-changes-card__header">
+                    {collapsible ? (
+                      <RowButton className="uam-changes-card__toggle" aria-expanded={open} aria-controls={changesPanelId} onClick={() => setChangesOpenFor(open ? '' : session.id)}>
+                        <ChevronRight className="uam-tree-chevron" data-open={open} size={14} aria-hidden style={{ color: 'var(--text-3)' }} />
+                        {heading}
+                      </RowButton>
+                    ) : <div className="uam-changes-card__toggle">{heading}</div>}
                     <Button type="button" size="sm" variant="secondary" aria-label="Open commit panel" onClick={() => setCommitPanelOpen(true)}>
                       Open commit panel
                     </Button>
                   </div>
-                  {repositoryChanges?.error && (repositoryBaselineMissing ? (
-                    <p role="status" className="px-3 py-2" style={{ color: 'var(--text-2)' }}>Unavailable for this chat. {repositoryChanges.error}</p>
-                  ) : (
-                    <div className="px-3 pt-2"><Notice tone="error" title="Changes did not load" dismissible={false}
-                      actions={<Button type="button" size="sm" variant="secondary" onClick={() => setRepositoryReviewRetry((count) => count + 1)}>Retry</Button>}>{repositoryChanges.error}</Notice></div>
-                  ))}
-                  {repositoryChanges?.warning && !repositoryChanges.error && (
-                    <p role="status" className="px-3 py-2" style={{ color: 'var(--text-2)' }}>{repositoryChanges.warning}</p>
-                  )}
-                  {repositoryChanges && (
-                    <ChangedFilesTree
-                      files={repositoryChanges.changedFiles}
-                      selectedPath={selectedRepositoryFile?.path}
-                      onOpenFile={setSelectedRepositoryFile}
-                      mergeTrackingPath={isSvnMergeTrackingRow(repositoryChanges, '.') ? '.' : undefined}
-                    />
-                  )}
-                  {isGitWorktree && latestAssistantMessage?.checkpointSha && (
-                    <div className="flex flex-wrap items-center justify-between gap-3 px-3 py-2" style={{ borderTop: repositoryChanges ? '1px solid var(--border)' : undefined, color: 'var(--text-2)' }}>
-                      <span>This completed turn has an isolated Git checkpoint.</span>
-                      <Button type="button" size="sm" variant="secondary" disabled={workspaceActionsDisabled} loading={workspaceActionBusy} onClick={() => void rollbackLatestTurn()}>
-                        Roll back turn
-                      </Button>
-                    </div>
-                  )}
+                  <div id={changesPanelId} className="uam-changes-card__panel" data-open={open || undefined}>
+                    <Reveal open={open} className="uam-changes-card__body">
+                      {repositoryChanges?.error && (repositoryBaselineMissing ? (
+                        <p role="status" className="px-3 py-2" style={{ color: 'var(--text-2)' }}>Unavailable for this chat. {repositoryChanges.error}</p>
+                      ) : (
+                        <div className="px-3 pt-2"><Notice tone="error" title="Changes did not load" dismissible={false}
+                          actions={<Button type="button" size="sm" variant="secondary" onClick={() => setRepositoryReviewRetry((count) => count + 1)}>Retry</Button>}>{repositoryChanges.error}</Notice></div>
+                      ))}
+                      {repositoryChanges?.warning && !repositoryChanges.error && (
+                        <p role="status" className="px-3 py-2" style={{ color: 'var(--text-2)' }}>{repositoryChanges.warning}</p>
+                      )}
+                      {repositoryChanges && collapsible && (
+                        <ChangedFilesTree
+                          files={files}
+                          selectedPath={selectedRepositoryFile?.path}
+                          onOpenFile={setSelectedRepositoryFile}
+                          mergeTrackingPath={isSvnMergeTrackingRow(repositoryChanges, '.') ? '.' : undefined}
+                        />
+                      )}
+                      {isGitWorktree && latestAssistantMessage?.checkpointSha && (
+                        <div className="uam-changes-card__footer" style={{ color: 'var(--text-2)' }}>
+                          <span>This completed turn has an isolated Git checkpoint.</span>
+                          <Button type="button" size="sm" variant="secondary" disabled={workspaceActionsDisabled} loading={workspaceActionBusy} onClick={() => void rollbackLatestTurn()}>
+                            Roll back turn
+                          </Button>
+                        </div>
+                      )}
+                    </Reveal>
+                  </div>
                 </section>
-              )}
+                )
+              })()}
               <ChatStatusStrip open={historyRefreshShown && historyRefreshing} tone="info" scene={<RefreshingScene />} title="Refreshing history" />
               <ChatStatusStrip open={Boolean(acp?.compacting)} tone="info" scene={<CompactingScene />} title="Compacting context" />
               {CLAUDE_ENABLED && <ChatStatusStrip open={waitingForLimit} tone="info" scene={<SleepingScene />} title="Waiting for Claude's five-hour limit to reset" continuesAt={acp?.limitResetsAt} />}

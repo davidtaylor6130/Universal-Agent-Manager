@@ -633,7 +633,7 @@ button.uam-vh-path__open:focus-visible { outline: var(--focus-ring); outline-off
 .uam-rv-section {
   flex: none;
   align-items: center;
-  margin: var(--sp-3) 0 0;
+  margin: 0;
   padding: var(--sp-2) var(--sp-3);
   border-top: 1px solid var(--border);
   border-bottom: 1px solid var(--border);

@@ -230,6 +230,20 @@ describe('commit panel layout', () => {
     for (let i = 1; i < order.length; i += 1) expect(order[i - 1].compareDocumentPosition(order[i]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
   })
 
+  it('gives the file list the spare height and keeps the commit form whole at the bottom', async () => {
+    await act(async () => root.render(<VcsCommitPanel />))
+    const form = commitButton().parentElement!
+    const list = host.querySelector('.uam-rv-file')!.parentElement!
+    const panel = form.parentElement!
+    expect(panel.lastElementChild).toBe(form)
+    expect(list.parentElement).toBe(panel)
+    // Only the list grows; the panel itself scrolls once the list is down to its smallest height.
+    expect([...panel.children].filter((child) => child.classList.contains('flex-1'))).toEqual([list])
+    expect(form.classList.contains('shrink-0')).toBe(true)
+    expect(list.className).toMatch(/min-h-32.*overflow-y-auto/)
+    expect(panel.classList.contains('overflow-y-auto')).toBe(true)
+  })
+
   it('keeps command output collapsed after a commit', async () => {
     const original = useAppStore.getState().commitVcsChanges
     useAppStore.setState({ commitVcsChanges: vi.fn(async () => ({ ok: true, message: '[main abc123] Summary' })) })

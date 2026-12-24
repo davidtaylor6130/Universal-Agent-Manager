@@ -1,8 +1,6 @@
 import { getTopmostModal } from './modalFocus'
 
 export const FOCUS_ACTIVE_INPUT_EVENT = 'uam-focus-active-input'
-/** Sent when a chat's message box appears, hides or changes height, so notices can keep clear of it. */
-export const COMPOSER_DOCK_RESIZE_EVENT = 'uam-composer-dock-resize'
 
 /** Focus only an existing input in the currently focused visible chat pane. */
 export function focusActiveInput(doc: Document = document): boolean {

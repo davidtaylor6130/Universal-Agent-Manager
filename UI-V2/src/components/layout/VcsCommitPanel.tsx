@@ -1193,7 +1193,7 @@ export function VcsCommitPanel() {
           </p>}
         </div>
 
-        <div className="mx-3 flex items-center gap-2 py-2 text-xs" style={{ borderBottom: '1px solid var(--border)', color: 'var(--text-2)' }}>
+        <div className="mx-3 flex shrink-0 items-center gap-2 py-2 text-xs" style={{ borderBottom: '1px solid var(--border)', color: 'var(--text-2)' }}>
           {/* A merge commit takes every tracked change, so there is nothing to select while a merge is in progress. */}
           {!mergeInProgress && /* ui: raw button kept — role=checkbox icon toggle; IconButton adds uam-iconbtn chrome over uam-rv-check-btn */
           <button
@@ -1211,8 +1211,9 @@ export function VcsCommitPanel() {
           {(loading || (!lineStatsReady && status.changedFiles.length > 0)) && <LoaderCircle size={13} role="img" aria-label="Loading VCS status" className="animate-spin motion-reduce:animate-none" />}
           {!mergeInProgress && <span style={{ color: 'var(--text-3)' }}>{selectedFiles.length} selected</span>}
         </div>
-        {/* Sized to its rows (scrolling once full) so the form stays attached directly below; the bottom padding keeps the last row's focus ring inside this clip. */}
-        <div className="mx-3 min-h-16 flex-initial overflow-y-auto pb-1" data-has-conflicts={unmergedCount > 0 ? '' : undefined}>
+        {/* Takes the height the form leaves and scrolls on its own; in a short window it keeps a few rows and the whole panel
+            scrolls instead. The bottom padding keeps the last row's focus ring inside this clip. */}
+        <div className="mx-3 min-h-32 flex-1 overflow-y-auto pb-1" data-has-conflicts={unmergedCount > 0 ? '' : undefined}>
           {status.changedFiles.length === 0 ? (
             <div className="px-3 py-6 text-center text-xs" style={{ color: 'var(--text-3)' }}>{unread ? 'Loading changes…' : status.error ? '' : 'No changed files.'}</div>
           ) : status.changedFiles.map((file) => {
@@ -1291,7 +1292,7 @@ export function VcsCommitPanel() {
 
         {/* The one heading in the panel: it is what separates the form from the list of files above it. */}
         <SectionHeader className="uam-rv-section" icon={<GitCommitHorizontal size={14} aria-hidden />} title={mergeInProgress ? 'Commit merge' : 'Commit'} description={mergeInProgress ? (status.activeVcsType === 'svn' ? 'The merge commit sends the whole working copy to the SVN server' : 'The merge commit includes every tracked change in the workspace') : snapshot ? 'Commits only the selected files to the snapshot copy' : 'Publishes only the selected files'} />
-        <div className="flex flex-1 flex-col p-3">
+        <div className="shrink-0 p-3">
           <div className="mb-2 flex items-center gap-2">
             <input
               className="uam-field min-w-0 flex-1"
@@ -1308,7 +1309,7 @@ export function VcsCommitPanel() {
             />
           </div>
           <textarea
-            className="uam-field uam-field--area mb-2 min-h-16 max-h-40 w-full flex-1"
+            className="uam-field uam-field--area mb-2 block min-h-24 w-full"
             style={{ resize: 'none' }}
             placeholder="Description"
             aria-label="Commit description"
