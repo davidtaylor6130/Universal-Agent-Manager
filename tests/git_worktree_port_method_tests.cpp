@@ -585,6 +585,27 @@ UAM_TEST(GitWorktreeManagedFamilyChangedSavedRevisionRetainsFilesAndBranch)
 	fixture.AssertRetained();
 }
 
+UAM_TEST(GitWorktreeCleanupIsRefusedOnlyForTheChatThatOwnsARunRecordWithoutItsParent)
+{
+	if (!GitAvailableForTests()) return;
+	for (const bool same_chat : {false, true})
+	{
+		PortFixture fixture("patch");
+		AddFinishedWorktreeChild(fixture);
+		AdmitWorktreeFamily(fixture);
+		AgentRun orphan = fixture.app.agent_runs.front();
+		orphan.id = uam::AgentRunLedger::NewRunId();
+		orphan.parent_run_id = uam::AgentRunLedger::NewRunId();
+		orphan.depth = 2;
+		orphan.transcript_chat_id = "orphan-transcript";
+		orphan.result_delivery_id.clear();
+		if (!same_chat) orphan.root_chat_id = "another-chat";
+		UAM_ASSERT(uam::AgentRunLedger::Save(fixture.app.data_root, orphan));
+		std::string error;
+		UAM_ASSERT_EQ(uam::ManagedSubagentControlService::ValidateWorktreeFamily(*fixture.app.worktree_cleanup_family, &error), !same_chat);
+	}
+}
+
 UAM_TEST(GitWorktreeManagedFamilyDoesNotExemptUnrelatedLiveReferencesOrBranchRemoval)
 {
 	if (!GitAvailableForTests()) return;

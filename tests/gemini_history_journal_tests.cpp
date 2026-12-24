@@ -289,7 +289,7 @@ UAM_TEST(GeminiJournalOpenedStreamBoundaryIncludesHeldReplacement)
 	auto waiting = at_open.get_future();
 	auto reader = std::async(std::launch::async, [&]
 	{
-		return uam::gemini::FoldHistoryJournalFile(file, 0, true, [&](const fs::path& requested, std::ifstream& input)
+		return uam::gemini::FoldHistoryJournalFile(file, 0, true, [&](const fs::path& requested, uam::io::ReadFileStream& input)
 		{
 			at_open.set_value();
 			release.wait();
@@ -629,7 +629,7 @@ UAM_TEST(GeminiCanceledParentReadsAndDiscoveryPreserveAuthoritativeHistory)
 	UAM_ASSERT_EQ(uam::io::ReadTextFile(file), original);
 	// Hold a real opened stream, then cancel before the initial bounded read.
 	std::stop_source after_open;
-	const auto interrupted = uam::gemini::detail::ReadHistoryFile(file, 0, true, true, [&](const fs::path& requested, std::ifstream& input)
+	const auto interrupted = uam::gemini::detail::ReadHistoryFile(file, 0, true, true, [&](const fs::path& requested, uam::io::ReadFileStream& input)
 	{
 		const bool opened = uam::io::OpenReadFile(requested, input);
 		after_open.request_stop();
@@ -1404,10 +1404,10 @@ UAM_TEST(GeminiTerminalFinalSyncKeepsChatSettings)
 		}
 		const auto before = ChatRepository::LoadLocalChat(app.data_root, chat.id, true);
 		UAM_ASSERT(before && before->acp_queued_prompts.size() == 1);
-		const auto live_row = std::ranges::find_if(app.chats, [&](const ChatSession& row) { return row.id == chat.id; });
-		*live_row = *before;
+		ChatSession& live_row = app.chats.Edit(*std::ranges::find_if(app.chats, [&](const ChatSession& row) { return row.id == chat.id; }));
+		live_row = *before;
 		// The Computer Use switch and its chosen window live only in memory.
-		live_row->computer_use_enabled = true; live_row->computer_use_target_id = "window-7";
+		live_row.computer_use_enabled = true; live_row.computer_use_target_id = "window-7";
 
 		auto terminal = std::make_unique<uam::CliTerminalState>();
 		terminal->terminal_id = "fixture-terminal"; terminal->frontend_chat_id = chat.id; terminal->attached_chat_id = chat.id; terminal->attached_session_id = kParent;

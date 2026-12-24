@@ -1,3 +1,4 @@
+import { sessionById } from '../../utils/sessionIndex'
 import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
 import { ArrowDownToLine, ArrowUpFromLine, CheckCircle2, Info, ChevronRight, Circle, ExternalLink, FileCheck2, FolderGit2, FolderOpen, GitBranch, GitCommitHorizontal, GitMerge, Globe, History, LoaderCircle, MessageSquareDiff, PanelRightClose, RotateCw, Sparkles, TriangleAlert, Undo2, Download } from 'lucide-react'
 import { useAppStore, type VcsChangedFile, type VcsCommitStatus, type VcsType } from '../../store/useAppStore'
@@ -347,7 +348,7 @@ export function VcsCommitPanel() {
   const gitEnabled = useAppStore((s) => s.gitEnabled)
   const svnEnabled = useAppStore((s) => s.svnEnabled)
   const activeSessionId = useAppStore((s) => s.activeSessionId)
-  const session = useAppStore((s) => s.sessions.find((candidate) => candidate.id === s.activeSessionId) ?? null)
+  const session = useAppStore((s) => sessionById(s.sessions, s.activeSessionId) ?? null)
   const getVcsCommitStatus = useAppStore((s) => s.getVcsCommitStatus)
   const commitVcsChanges = useAppStore((s) => s.commitVcsChanges)
   const generateVcsCommitMessage = useAppStore((s) => s.generateVcsCommitMessage)

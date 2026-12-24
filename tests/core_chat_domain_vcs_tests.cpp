@@ -267,6 +267,41 @@ UAM_TEST(ChatBranchingTrimsStoredRelationshipIdsBeforeValidation)
 	UAM_ASSERT_EQ(chats[1].branch_from_message_index, 0);
 }
 
+UAM_TEST(ChatBranchingNormalizeReadsTheDiskOnlyForAChatWhoseParentIsMissing)
+{
+	TempDir temp("uam-branch-normalize-probes");
+	std::vector<ChatSession> chats;
+	for (int index = 0; index < 40; ++index)
+	{
+		ChatSession chat;
+		chat.id = "chat-" + std::to_string(index);
+		chat.provider_id = uam::provider_ids::kCodexCli;
+		chat.native_session_id = "session-" + std::to_string(index);
+		chat.workspace_directory = uam::paths::Utf8PathString(temp.root / ("workspace-" + std::to_string(index)));
+		if (index % 2 == 1) chat.parent_chat_id = chats.back().id;
+		chats.push_back(chat);
+	}
+	const std::size_t before = uam::paths::FileSystemProbeCountOnThisThread();
+	ChatBranching::Normalize(chats);
+	UAM_ASSERT_EQ(uam::paths::FileSystemProbeCountOnThisThread() - before, std::size_t{0});
+	UAM_ASSERT_EQ(chats[1].parent_chat_id, std::string("chat-0"));
+
+	// A parent named by its provider session is still found, and one that two chats share is never guessed.
+	ChatSession child = chats[0];
+	child.id = "native-child";
+	child.native_session_id = "child-session";
+	child.parent_chat_id = "session-0";
+	chats.push_back(child);
+	ChatBranching::Normalize(chats);
+	UAM_ASSERT_EQ(chats.back().parent_chat_id, std::string("chat-0"));
+	ChatSession twin = chats[0];
+	twin.id = "chat-twin";
+	chats.push_back(twin);
+	chats[chats.size() - 2].parent_chat_id = "session-0";
+	ChatBranching::Normalize(chats);
+	UAM_ASSERT(chats[chats.size() - 2].parent_chat_id.empty());
+}
+
 UAM_TEST(ChatBranchingNormalizeBreaksParentCycles)
 {
 	ChatSession first;
@@ -775,6 +810,34 @@ UAM_TEST(ChatDomainServiceSelectRememberedOrFirstChatTrimsPersistedId)
 	ChatDomainService().SelectRememberedOrFirstChat(app);
 	UAM_ASSERT_EQ(app.selected_chat_index, 1);
 	UAM_ASSERT_EQ(app.settings.last_selected_chat_id, std::string("chat-second"));
+}
+
+UAM_TEST(SavingSettingsBeforeStartupChoosesAChatKeepsTheRememberedChat)
+{
+	TempDir temp("uam-remembered-chat-startup");
+	uam::AppState app;
+	app.data_root = temp.root;
+	app.chat_selection_pending = true;
+	app.settings.remember_last_chat = true;
+	app.settings.last_selected_chat_id = "chat-second";
+	UAM_ASSERT(PersistenceCoordinator().SaveSettings(app));
+	UAM_ASSERT_EQ(app.settings.last_selected_chat_id, std::string("chat-second"));
+
+	app.chats.resize(2);
+	app.chats[0].id = "chat-first";
+	app.chats[1].id = "chat-second";
+	ChatDomainService().SelectRememberedOrFirstChat(app);
+	UAM_ASSERT_EQ(app.selected_chat_index, 1);
+	// Once a chat has been chosen, having none selected is the user's choice again.
+	app.selected_chat_index = -1;
+	ChatDomainService().RefreshRememberedSelection(app);
+	UAM_ASSERT(app.settings.last_selected_chat_id.empty());
+
+	app.chat_selection_pending = true;
+	app.settings.last_selected_chat_id = "chat-second";
+	app.settings.remember_last_chat = false;
+	ChatDomainService().RefreshRememberedSelection(app);
+	UAM_ASSERT(app.settings.last_selected_chat_id.empty());
 }
 
 UAM_TEST(ChatDomainServiceSelectChatByIdTrimsRequestedChatId)

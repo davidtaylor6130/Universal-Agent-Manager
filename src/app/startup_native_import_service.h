@@ -80,6 +80,15 @@ namespace uam
 		bool open_code_enabled = true;
 		/// Histories UAM holds or was told to leave out; the scan worker sets it and does not read them again.
 		std::shared_ptr<const std::unordered_set<std::string>> known_native_keys;
+		/// The saved chats among them, without deletion and decline records.
+		std::shared_ptr<const std::unordered_set<std::string>> saved_native_keys;
+		/// Startup scans leave journal sessions older than this (epoch seconds) unread; 0 in a scan the user started.
+		std::int64_t unread_before = 0;
+		bool user_started = false;
+		/// Roots a finished scan of this workspace left for the user's next one (remote_unread), guarded by the gate's
+		/// mutex. That scan reads exactly these, with only_unread set, instead of listing the host again.
+		std::shared_ptr<std::vector<ChatSession>> unread;
+		bool only_unread = false;
 	};
 
 	struct StartupNativeImportScanRequest
@@ -91,6 +100,8 @@ namespace uam
 		bool remote_only = false;
 		std::optional<std::size_t> open_code_remaining;
 		std::string open_code_list_fingerprint;
+		/// The user started this scan: saved OpenCode sub-chats are read again for children they have gained.
+		bool user_started = false;
 		std::vector<StartupNativeImportRemoteScope> remote_scopes;
 		/// Saved chats' import keys and the data root, made on the scan worker from the planning snapshot. The worker adds
 		/// the deletion and decline records and sets known_native_keys, so a scan skips reading histories UAM holds.
@@ -155,6 +166,9 @@ namespace uam
 	  public:
 		using Scanner = std::function<ChatHistorySyncService::LocalHistoryDiscovery(const StartupNativeImportScanRequest&, std::stop_token)>;
 		using RemoteScanner = std::function<ChatHistorySyncService::LocalHistoryDiscovery(const StartupNativeImportRemoteScope&, const ProviderProfile*, ChatHistorySyncService::RemoteHistoryScanContext&, std::stop_token)>;
+		/// <summary>The default remote scanner: lists one SSH workspace, or reads what an earlier scan of it left unread.</summary>
+		static ChatHistorySyncService::LocalHistoryDiscovery ReadRemoteWorkspace(const StartupNativeImportRemoteScope& scope, const ProviderProfile* profile,
+		    ChatHistorySyncService::RemoteHistoryScanContext& host_scan, std::stop_token stop);
 		explicit StartupNativeImportService(Scanner scanner = {}, RemoteScanner remote_scanner = {}, StartupNativeImportRemoteRetry retry = {});
 		~StartupNativeImportService();
 		void Initialize(const AppState& app);
@@ -257,6 +271,10 @@ namespace uam
 		void FinishImport(AppState& app);
 		std::vector<StartupNativeImportRemoteScope> PendingRemoteScopes(const AppState& app);
 		bool StartPendingRemoteScans(const AppState& app);
+		/// <summary>Queues the roots finished remote scans left unread for the scan the user starts.</summary>
+		void ResumeUnreadRemoteHistories();
+		/// <summary>Puts roots read from the unread list back when they were neither offered nor held back, so a later scan can still find them.</summary>
+		void ReturnUnreadRemoteHistories(const ChatHistorySyncService::LocalHistoryDiscovery& discovery, const std::vector<StartupNativeImportPlan::History>& offered);
 		/// <summary>True while a remote scope still needs a scan now; scopes of an unreachable host waiting for their retry time do not count.</summary>
 		bool RemoteScansOutstanding() const;
 		bool RemoteRetryDue() const;

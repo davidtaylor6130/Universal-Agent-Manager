@@ -130,6 +130,14 @@ describe('native settings data actions', () => {
     expect(useAppStore.getState().providerAvailability).toEqual(pushed)
   })
 
+  it('shows a provider as on again when native state also carries a switch for a provider this build leaves out', () => {
+    useAppStore.setState({ providerAvailability: [{ providerId: 'antigravity-cli', executionHostId: 'local', enabled: false }] })
+    useAppStore.getState().loadFromCef(sanitizeCppAppState({ stateRevision: useAppStore.getState().lastAppliedStateRevision + 1, folders: [], chats: [], providers: [], settings: { providerAvailability: [{ providerId: 'left-out-agent', executionHostId: 'local', enabled: false }] } })!)
+    expect(useAppStore.getState().providerAvailability).toEqual([])
+    // With no provider list in the state, every built-in provider stands in for it.
+    expect(useAppStore.getState().providers.map((provider) => provider.id)).toEqual(['gemini-cli', 'codex-cli', 'claude-cli', 'opencode-cli', 'copilot-cli', 'antigravity-cli'])
+  })
+
   it('maps voice saves to native keys without sending capabilities or secret values', async () => {
     const capabilities = { server: { supported: false, reason: 'Capture unavailable' } }
     useAppStore.setState({ voiceInputCapabilities: capabilities })

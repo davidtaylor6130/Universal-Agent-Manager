@@ -182,6 +182,33 @@ namespace
 		return found == values.end() ? -1 : static_cast<int>(std::ranges::distance(values.begin(), found));
 	}
 
+	/// <summary>
+	/// The chat's place in the list, or -1. Most lookups ask for the same few chats while the list stands still, so the
+	/// place found last time is tried first; it only counts if that chat still sits there.
+	/// </summary>
+	int IndexOfChat(const uam::AppState& app, const std::string& chat_id)
+	{
+		constexpr std::size_t kMaxRememberedPlaces = 16384;
+		thread_local std::unordered_map<std::string, std::size_t> places;
+		const std::vector<ChatSession>& chats = app.chats.items();
+		if (chat_id.empty() || chats.empty()) return -1;
+		const auto known = places.find(chat_id);
+		if (known != places.end() && known->second < chats.size() && chats[known->second].id == chat_id) return static_cast<int>(known->second);
+		const int index = FindIndexById(chats, chat_id);
+		if (index < 0)
+		{
+			if (known != places.end()) places.erase(known);
+			return -1;
+		}
+		if (known != places.end()) known->second = static_cast<std::size_t>(index);
+		else
+		{
+			if (places.size() >= kMaxRememberedPlaces) places.clear();
+			places.emplace(chat_id, static_cast<std::size_t>(index));
+		}
+		return index;
+	}
+
 	template <typename Range> auto* PointerOrNull(Range& values, decltype(values.begin()) found)
 	{
 		return found == values.end() ? nullptr : &*found;
@@ -296,7 +323,7 @@ void ChatDomainService::EnsureNewChatFolderSelection(uam::AppState& app) const
 
 void ChatDomainService::NormalizeChatFolderAssignments(uam::AppState& app) const
 {
-	for (ChatSession& chat : app.chats)
+	for (ChatSession& chat : app.chats.EditAll())
 	{
 		if (!chat.folder_id.empty() || uam::strings::IsBlank(chat.workspace_directory))
 		{
@@ -375,17 +402,19 @@ std::string ChatDomainService::ChatTitleOrFallback(const ChatSession& chat) cons
 
 int ChatDomainService::FindChatIndexById(const uam::AppState& app, const std::string& chat_id) const
 {
-	return FindIndexById(app.chats, uam::strings::Trim(chat_id));
+	return IndexOfChat(app, uam::strings::Trim(chat_id));
 }
 
 const ChatSession* ChatDomainService::FindChatById(const uam::AppState& app, const std::string& chat_id) const
 {
-	return PointerOrNull(app.chats, FindById(app.chats, uam::strings::Trim(chat_id)));
+	const int index = IndexOfChat(app, uam::strings::Trim(chat_id));
+	return index < 0 ? nullptr : &app.chats[static_cast<std::size_t>(index)];
 }
 
 ChatSession* ChatDomainService::FindChatById(uam::AppState& app, const std::string& chat_id) const
 {
-	return const_cast<ChatSession*>(FindChatById(static_cast<const uam::AppState&>(app), chat_id));
+	const ChatSession* chat = FindChatById(static_cast<const uam::AppState&>(app), chat_id);
+	return chat != nullptr ? &app.chats.Edit(*chat) : nullptr;
 }
 
 const ChatSession* ChatDomainService::FindChatByNativeSessionId(const uam::AppState& app, const std::string& native_session_id) const
@@ -433,7 +462,8 @@ const ChatSession* ChatDomainService::FindChatByNativeSessionId(const uam::AppSt
 
 ChatSession* ChatDomainService::FindChatByNativeSessionId(uam::AppState& app, const std::string& native_session_id) const
 {
-	return const_cast<ChatSession*>(FindChatByNativeSessionId(static_cast<const uam::AppState&>(app), native_session_id));
+	const ChatSession* chat = FindChatByNativeSessionId(static_cast<const uam::AppState&>(app), native_session_id);
+	return chat != nullptr ? &app.chats.Edit(*chat) : nullptr;
 }
 
 ChatSession* ChatDomainService::SelectedChat(uam::AppState& app) const
@@ -482,7 +512,13 @@ void ChatDomainService::SelectRememberedOrFirstChat(uam::AppState& app) const
 		preferred_index = FindChatIndexById(app, app.settings.last_selected_chat_id);
 	}
 
+	app.chat_selection_pending = false;
 	SetSelectedChatIndexOrNearest(app, preferred_index);
+}
+
+void ChatDomainService::SortChatsByRecent(uam::AppState& app) const
+{
+	app.chats.Arrange([this](std::vector<ChatSession>& chats) { SortChatsByRecent(chats); });
 }
 
 void ChatDomainService::SortChatsByRecent(std::vector<ChatSession>& chats) const
@@ -672,6 +708,8 @@ void ChatDomainService::RefreshRememberedSelection(uam::AppState& app) const
 		return;
 	}
 
+	// Before startup has chosen a chat, nothing selected says nothing about the last one.
+	if (app.chat_selection_pending && app.selected_chat_index < 0) return;
 	app.settings.last_selected_chat_id = SelectedChatId(app);
 }
 
@@ -1019,6 +1057,7 @@ bool ChatDomainService::CreateBranchFromMessage(uam::AppState& app, const std::s
 	branch.model_id = source.model_id;
 	branch.reviewer_model_id = source.reviewer_model_id;
 	branch.reasoning_effort = source.reasoning_effort;
+	branch.provider_option_choices = source.provider_option_choices;
 	branch.service_tier = source.service_tier;
 	branch.service_tier_explicit = source.service_tier_explicit;
 	branch.extra_flags = source.extra_flags;
@@ -1161,7 +1200,7 @@ bool ChatDomainService::CreateBranchFromMessage(uam::AppState& app, const std::s
 	const std::string previous_selected_chat_id = SelectedChatId(app);
 	app.chats.push_back(branch);
 	ChatBranching::Normalize(app.chats);
-	SortChatsByRecent(app.chats);
+	SortChatsByRecent(app);
 	// Reindex the existing selection before comparing IDs after the sort.
 	app.selected_chat_index = FindChatIndexById(app, previous_selected_chat_id);
 	if (select_chat) SelectChatById(app, branch.id);
@@ -1175,7 +1214,7 @@ bool ChatDomainService::CreateBranchFromMessage(uam::AppState& app, const std::s
 			app.status_line = "Could not save the branch selection, and the branch was kept because its worktree could not be removed.";
 			return false;
 		}
-		std::erase_if(app.chats, [&branch](const ChatSession& chat) { return chat.id == branch.id; });
+		app.chats.erase_if([&branch](const ChatSession& chat) { return chat.id == branch.id; });
 		if (select_chat) SelectChatById(app, previous_selected_chat_id);
 		else
 		{

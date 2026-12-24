@@ -594,7 +594,13 @@ namespace
 			chat.workspace_directory = uam::paths::Utf8PathString(branch);
 		}
 
-		std::string Status(const fs::path& copy) { return Svn(copy, {"status", "--non-interactive"}).output; }
+		// SVN prints backslashes on Windows.
+		std::string Status(const fs::path& copy)
+		{
+			std::string output = Svn(copy, {"status", "--non-interactive"}).output;
+			std::ranges::replace(output, '\\', '/');
+			return output;
+		}
 	};
 } // namespace
 
@@ -1305,7 +1311,10 @@ UAM_TEST(SvnMergeDoesNotCountExternalsAsLocalChanges)
 	UAM_ASSERT(FileWrite(library / "h.txt", "shared\n"));
 	SvnOk(library, {"add", "--non-interactive", "--", "h.txt"});
 	SvnOk(library, {"commit", "--non-interactive", "-m", "shared file"});
-	SvnOk(fixture.branch, {"propset", "--non-interactive", "svn:externals", "^/library ext\n^/library/h.txt h.txt", "."});
+	// From a file, because a Windows command line drops the line break.
+	const fs::path externals = fixture.branch.parent_path() / "externals.txt";
+	UAM_ASSERT(FileWrite(externals, "^/library ext\n^/library/h.txt h.txt\n"));
+	SvnOk(fixture.branch, {"propset", "--non-interactive", "svn:externals", "-F", externals.string(), "."});
 	SvnOk(fixture.branch, {"commit", "--non-interactive", "-m", "externals"});
 	SvnOk(fixture.branch, {"update", "--non-interactive"});
 	UAM_ASSERT(fs::exists(fixture.branch / "ext" / "h.txt"));
@@ -1315,7 +1324,7 @@ UAM_TEST(SvnMergeDoesNotCountExternalsAsLocalChanges)
 	const auto external = [&](const std::string& path)
 	{
 		const uam::VcsCommitStatus status = vcs.Status(fixture.app, fixture.chat, uam::VcsType::Svn);
-		const auto found = std::ranges::find_if(status.changed_files, [&](const uam::VcsChangedFile& file) { return file.path == path; });
+		const auto found = std::ranges::find_if(status.changed_files, [&](const uam::VcsChangedFile& file) { return fs::path(file.path).generic_string() == path; });
 		UAM_ASSERT(found != status.changed_files.end());
 		return found->external;
 	};

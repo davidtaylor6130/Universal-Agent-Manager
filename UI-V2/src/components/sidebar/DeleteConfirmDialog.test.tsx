@@ -41,10 +41,16 @@ describe('DeleteConfirmDialog', () => {
     expect(onCancel).toHaveBeenCalledOnce()
   })
 
-  it('reports progress while busy and keeps Escape from cancelling', () => {
-    const { dialog, onCancel } = render({ kind: 'workspace', count: 1, contents: '7 chats', busy: true })
-    expect(dialog.querySelector('[role="status"]')?.textContent).toBe('Deleting 1 workspace and 7 chats…')
+  it('reports progress while busy and can be closed, since the deletion goes on without it', () => {
+    const { dialog, onCancel, buttons } = render({ kind: 'workspace', count: 1, contents: '7 chats', busy: true })
+    expect(dialog.querySelector('[role="status"]')?.textContent).toBe('Deleting 1 workspace and 7 chats… You can close this; it continues in the background.')
+    expect(buttons).toEqual(['Close', 'Delete workspace'])
+    expect(document.activeElement?.textContent).toBe('Close')
     act(() => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
-    expect(onCancel).not.toHaveBeenCalled()
+    expect(onCancel).toHaveBeenCalledTimes(1)
+    act(() => dialog.closest('.uam-dialog-layer')!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })))
+    expect(onCancel).toHaveBeenCalledTimes(2)
+    act(() => dialog.querySelector('button')!.click())
+    expect(onCancel).toHaveBeenCalledTimes(3)
   })
 })
