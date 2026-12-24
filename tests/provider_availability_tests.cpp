@@ -261,3 +261,39 @@ UAM_TEST(RefusedProviderInstallCountsEachAttempt)
 		UAM_ASSERT_EQ(state.install_attempt, attempt);
 	}
 }
+
+UAM_TEST(ProviderInstallAttemptStaysNewAfterHelperUpdateErasesHostState)
+{
+	AvailabilityFixture fixture;
+	const std::string key = CliProviderVersionStateKey("codex-cli", "lab");
+	ExecutionHost& lab = fixture.app.settings.execution_hosts.back();
+	lab.runner_status = "ready";
+	lab.runner_version = "fixture-old";
+	lab.runner_protocol_version = 3;
+	const auto failed_update = [&]
+	{
+		uam::CliProviderVersionState& state = fixture.app.runtime_cli_versions_by_provider_id[key];
+		state.execution_host = lab;
+		state.checked = true;
+		state.installed_version = "0.148.0";
+		state.raw_output = "[UAM CLI PATH] /usr/local/bin/codex|../lib/node_modules/@openai/codex/bin/codex.js\n[UAM CLI RUNNING] 0\ncodex-cli 0.148.0\n";
+		std::string error;
+		UAM_ASSERT(ProviderCliCompatibilityService().StartInstallProviderVersion(fixture.app, "codex-cli", "latest", &error, "lab", false, true));
+		state.last_install_status = "failed";
+		return state.install_attempt;
+	};
+	const int first = failed_update();
+	lab.runner_version = "fixture-new";
+	ProviderCliCompatibilityService().Poll(fixture.app);
+	UAM_ASSERT(!fixture.app.runtime_cli_versions_by_provider_id.contains(key));
+	const int second = failed_update();
+	UAM_ASSERT(second > first);
+	// A refused update records its own failure, so it needs a new number after the host state is erased too.
+	lab.runner_version = "fixture-newer";
+	ProviderCliCompatibilityService().Poll(fixture.app);
+	UAM_ASSERT(!fixture.app.runtime_cli_versions_by_provider_id.contains(key));
+	ProviderCliCompatibilityService().StartInstallProviderVersions(fixture.app, {{"codex-cli", "latest", "lab"}}, false);
+	const uam::CliProviderVersionState& refused = fixture.app.runtime_cli_versions_by_provider_id.at(key);
+	UAM_ASSERT_EQ(refused.last_install_status, std::string("failed"));
+	UAM_ASSERT(refused.install_attempt > second);
+}
