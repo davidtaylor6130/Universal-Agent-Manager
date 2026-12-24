@@ -2431,6 +2431,18 @@ namespace
 			return uam::PublishSvnGitBranch(branch_scope, request, f.runner);
 		}
 
+		/// Whether the check behind Roll back turn knows that SVN has, or may have, the commit of chat/x.
+		bool XPublished()
+		{
+			const fs::path repository = f.root / "any chat repository";
+			if (!fs::exists(repository))
+			{
+				f.Git({"init", "-q", repository.string()});
+				f.Git({"config", "remote.svn.url", trunk.git_dir.string()}, repository);
+			}
+			return uam::SvnGitMirrorPublished({f.data}, repository, {Trimmed(f.MirrorGit(trunk, {"rev-parse", "chat/x"}))}, f.runner);
+		}
+
 		/// The commit lands in SVN and UAM stops before it records that.
 		void StopAfterTheCommit()
 		{
@@ -2485,15 +2497,18 @@ namespace
 				t.f.Svn({"commit", "-m", "Raced", "--", ".@"}, t.f.root / "x", "bob");
 				return std::nullopt;
 			};
+			Check(!t.XPublished(), "nothing of the branch is published yet");
 			Check(!t.PublishX().ok && fs::exists(t.journal), "the publish waits for a pull");
 			t.f.intercept = nullptr;
 			auto published = Publish(t.f, "chat/trunk");
 			Check(published.ok && published.published.size() == 1 && published.published[0].second == 6, "trunk publishes meanwhile: " + published.error);
+			Check(t.XPublished(), "and the branch's commit, which SVN has, still cannot be rolled back");
 			const auto refused = t.PublishX();
 			Check(!refused.ok && refused.error == "SVN has newer changes on branches/x; pull them and rebase before publishing." && t.f.Youngest() == 6, "the branch still waits for its pull: " + refused.error);
 			t.f.Svn({"delete", "-m", "Delete x", t.f.url + "/branches/x"}); // r7
 			const auto pulled = uam::PullSvnGitMirror(t.branch_scope, t.f.runner);
 			Check(pulled.ok && pulled.imported == std::vector<long long>{4, 5}, "which still finds both revisions: " + pulled.error);
+			Check(t.XPublished() && ReadAll(t.trunk.git_dir.parent_path() / "state.json").find("unpulled_publishes") == std::string::npos, "the pull's own record protects the commit from then on");
 			Check(ReadAll(t.trunk.git_dir.parent_path() / "revmap.jsonl").find("\"published_from\":\"" + Trimmed(t.f.MirrorGit(t.trunk, {"rev-parse", "chat/x"})) + "\"") != std::string::npos, "and which commit r5 came from");
 		}
 		{
@@ -2513,6 +2528,7 @@ namespace
 			Check(uam::PullSvnGitMirror(t.f.Scope(), t.f.runner).ok && fs::exists(t.journal), "trunk's pull leaves it while the branch exists");
 			t.f.Svn({"delete", "-m", "Delete x", t.f.url + "/branches/x"}); // r6
 			Check(uam::PullSvnGitMirror(t.f.Scope(), t.f.runner).ok && !fs::exists(t.journal), "and drops it once the branch is gone");
+			Check(t.XPublished(), "but not that SVN has its commit");
 			const auto pulled = uam::PullSvnGitMirror(t.branch_scope, t.f.runner);
 			Check(pulled.ok && pulled.imported == std::vector<long long>{4, 5} && pulled.warning == gone, "the branch's pull takes both revisions: " + pulled.error);
 			Check(ReadAll(t.trunk.git_dir.parent_path() / "revmap.jsonl").find("\"published_from\":\"" + Trimmed(t.f.MirrorGit(t.trunk, {"rev-parse", "chat/x"})) + "\"") != std::string::npos, "and which commit r5 came from");
@@ -2539,6 +2555,7 @@ namespace
 			};
 			const auto published = Publish(t.f, "chat/trunk");
 			Check(published.ok && published.published.size() == 1 && !fs::exists(t.journal), "trunk publishes: " + published.error);
+			Check(t.XPublished(), "and the commit SVN may have still cannot be rolled back");
 			t.f.intercept = nullptr;
 			const auto pulled = uam::PullSvnGitMirror(t.branch_scope, t.f.runner);
 			Check(pulled.ok && pulled.imported == std::vector<long long>{4} && Trimmed(t.f.MirrorGit(t.trunk, {"rev-parse", t.branch.upstream_ref})) == Trimmed(t.f.MirrorGit(t.trunk, {"rev-parse", "chat/x"})), "the branch's pull maps its commit: " + pulled.error);

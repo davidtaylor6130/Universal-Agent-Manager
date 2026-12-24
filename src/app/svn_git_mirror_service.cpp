@@ -38,6 +38,9 @@ namespace uam
 		constexpr std::string_view kUpstreamPrefix = "refs/uam-svn/upstream";
 		constexpr const char* kRevisionMapFile = "revmap.jsonl";
 		constexpr const char* kPublishJournalFile = "publish-journal.json";
+		constexpr const char* kStateFile = "state.json";
+		/// A path's commits in the state file that SVN has, or may have, and that only its next Pull maps.
+		constexpr const char* kUnpulledPublishes = "unpulled_publishes";
 		constexpr std::string_view kStartPrefix = "refs/uam-svn/start";
 		constexpr std::size_t kArgumentChunk = 200;
 		constexpr std::string_view kCommitProperty = "uam:git-commit";
@@ -837,7 +840,7 @@ namespace uam
 
 			// ----- Paths of the mirror.
 
-			fs::path StatePath() const { return m_home / "state.json"; }
+			fs::path StatePath() const { return m_home / kStateFile; }
 			fs::path RevisionMapPath() const { return m_home / kRevisionMapFile; }
 			fs::path JournalPath() const { return m_home / kPublishJournalFile; }
 			fs::path Bridge(const std::string& svn_path) const { return m_home / "bridges" / HashName(svn_path); }
@@ -1660,7 +1663,11 @@ namespace uam
 				else if (gone) m_gone_after = head;
 				// An earlier Pull recorded it but did not get to its last steps.
 				if (waiting >= 0 && waiting <= last) WriteJournal(std::nullopt);
-				if (head <= last) return imported;
+				if (head <= last)
+				{
+					ForgetUnpulledPublishes(svn_path);
+					return imported;
+				}
 				long long previous = PathEntries(svn_path).back().revision;
 				for (const long long revision : RevisionsOnPath(svn_path, last + 1, head))
 				{
@@ -1681,6 +1688,7 @@ namespace uam
 				}
 				SetLastRevision(svn_path, head);
 				if (waiting > last && waiting <= head) WriteJournal(std::nullopt);
+				ForgetUnpulledPublishes(svn_path);
 				return imported;
 			}
 
@@ -1719,6 +1727,26 @@ namespace uam
 				std::error_code error;
 				fs::remove(JournalPath(), error);
 				if (error) throw MirrorError{"UAM could not write the SVN mirror's records."};
+			}
+
+			/// Notes the commit of a journal another action is about to replace, so nobody rolls it back before its path's next Pull.
+			void KeepUnpulledPublish(const Json& journal)
+			{
+				const std::string commit = journal.value("commit", std::string{});
+				if (!CommitId(commit)) return;
+				Json state = State();
+				Json& commits = state["paths"][journal.value("path", std::string{})][kUnpulledPublishes];
+				if (!commits.is_array()) commits = Json::array();
+				if (std::find(commits.begin(), commits.end(), Json(commit)) != commits.end()) return;
+				commits.push_back(commit);
+				SaveState(state);
+			}
+
+			void ForgetUnpulledPublishes(const std::string& svn_path)
+			{
+				Json state = State();
+				const auto found = state["paths"].find(svn_path);
+				if (found != state["paths"].end() && found->erase(kUnpulledPublishes) > 0) SaveState(state);
 			}
 
 			std::string TreeOf(const std::string& commit) { return Trim(GitOrThrow({"rev-parse", "--verify", commit + "^{tree}"})); }
@@ -1866,7 +1894,11 @@ namespace uam
 				{
 					const std::string waiting = journal->value("path", std::string{});
 					std::string output;
-					if (waiting != wanted && !Svn(m_home, {"info", "--show-item", "kind", "--", Peg(Url(waiting))}, output) && PathMissing(output)) WriteJournal(std::nullopt);
+					if (waiting != wanted && !Svn(m_home, {"info", "--show-item", "kind", "--", Peg(Url(waiting))}, output) && PathMissing(output))
+					{
+						KeepUnpulledPublish(*journal);
+						WriteJournal(std::nullopt);
+					}
 					return;
 				}
 				// Before anything gives the journal up: it is what keeps that commit's checkout untouched.
@@ -1880,6 +1912,7 @@ namespace uam
 					const std::string svn_path = journal->value("path", std::string{});
 					if (error.stopped || svn_path == wanted) throw;
 					if (!WriteSynced(MovingMarker(svn_path), std::to_string(journal->value("base_rev", 0LL)), false)) throw MirrorError{"UAM could not write the SVN mirror's records."};
+					KeepUnpulledPublish(*journal);
 					WriteJournal(std::nullopt);
 				}
 			}
@@ -2626,6 +2659,7 @@ namespace uam
 						throw MirrorError{"Publishing " + subject + " was not approved; it and the commits after it stay on the branch."};
 					const long long base_revision = LastRevision(target);
 					Json journal{{"path", target}, {"branch", branch}, {"commit", commit}, {"parent", parent}, {"base_rev", base_revision}, {"state", "publishing"}};
+					if (const auto waiting = ReadJournal()) KeepUnpulledPublish(*waiting);
 					WriteJournal(journal);
 					std::vector<std::string> paths;
 					try
@@ -3118,7 +3152,18 @@ namespace uam
 			}
 			return false;
 		};
-		return records(kRevisionMapFile, "published_from") || records(kPublishJournalFile, "commit");
+		const auto unpulled = [&]()
+		{
+			std::string text;
+			const Json state = ReadFileBytes(mirror.parent_path() / kStateFile, text) ? Json::parse(text, nullptr, false) : Json();
+			if (!state.is_object() || !state.contains("paths") || !state["paths"].is_object()) return false;
+			for (const auto& path : state["paths"])
+				if (path.is_object() && path.contains(kUnpulledPublishes) && path[kUnpulledPublishes].is_array() &&
+				    std::ranges::any_of(path[kUnpulledPublishes], [&](const Json& commit) { return commit.is_string() && std::ranges::find(commits, commit.get<std::string>()) != commits.end(); })) return true;
+			return false;
+		};
+		// In the order a commit moves through these files, so one moving meanwhile is still found.
+		return records(kPublishJournalFile, "commit") || unpulled() || records(kRevisionMapFile, "published_from");
 	}
 
 	bool RefreshSvnGitMirrorChatRepository(const fs::path& repository, const std::optional<std::string>& svn_path, const SvnGitMirrorRunner& run, std::string& error)
@@ -3170,7 +3215,7 @@ namespace uam
 			state.branch = branch;
 			state.upstream_ref = SvnPathToGitRef(kUpstreamPrefix, checkout.svn_path);
 			std::string text;
-			const Json records = ReadFileBytes(home / "state.json", text) ? Json::parse(text, nullptr, false) : Json();
+			const Json records = ReadFileBytes(home / kStateFile, text) ? Json::parse(text, nullptr, false) : Json();
 			if (records.is_object() && records.contains("paths") && records["paths"].is_object() && records["paths"].contains(checkout.svn_path) && records["paths"][checkout.svn_path].is_object())
 			{
 				state.revision = records["paths"][checkout.svn_path].value("last_rev", 0LL);
