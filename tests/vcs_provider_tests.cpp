@@ -1695,3 +1695,154 @@ UAM_TEST(GitCommitOfSelectedFilesIsRefusedDuringACherryPick)
 		refused("other.txt", "cherry-pick or rebase is in progress");
 	});
 }
+
+UAM_TEST(GitCountsCompareOnlyListedRenamesWithTheirOldName)
+{
+	ForLocalAndRemoteGit([](const uam::AppState& app, ChatSession& chat, const fs::path& root)
+	{
+		const fs::path repository = root / "count-renames";
+		const std::string text = "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\n";
+		StartGitRepository(repository, {{"half.txt", "half " + text}, {"whole.txt", text}});
+		chat.workspace_directory = uam::paths::Utf8PathString(repository);
+		// Only the new name is staged, so status lists an added and a deleted file.
+		fs::rename(repository / "half.txt", repository / "half-new.txt");
+		UAM_ASSERT(uam::io::WriteTextFile(repository / "half-new.txt", "half " + text + "nine\n"));
+		UAM_ASSERT(RunGitForTest(repository, "add half-new.txt"));
+		UAM_ASSERT(RunGitForTest(repository, "mv whole.txt whole-new.txt"));
+		UAM_ASSERT(uam::io::WriteTextFile(repository / "whole-new.txt", text + "nine\n"));
+
+		const uam::VcsCommitStatus status = uam::VcsCommitService().Status(app, chat, uam::VcsType::Git);
+		if (!status.error.empty()) throw TestFailure(status.error);
+		std::map<std::string, std::string> counts;
+		for (const uam::VcsChangedFile& file : status.changed_files)
+			counts[file.path] = uam::strings::Trim(file.status) + " +" + std::to_string(file.additions) + " -" + std::to_string(file.deletions);
+		UAM_ASSERT((counts == std::map<std::string, std::string>{{"half-new.txt", "A +9 -0"}, {"half.txt", "D +0 -8"}, {"whole-new.txt", "RM +1 -0"}}));
+	});
+}
+
+#if !defined(_WIN32)
+namespace
+{
+	/// Runs `check` for a new SVN working copy on this computer and, where the test runner exists, for one on an SSH host. svn is held to a
+	/// Windows command line. The workspace is a folder inside the working copy, which holds the committed `tracked.txt`.
+	void ForLocalAndRemoteSvn(const std::function<void(const uam::AppState& app, ChatSession& chat, const fs::path& root, const fs::path& workspace)>& check)
+	{
+		if (!RealSvnAvailable()) return;
+		TempDir wrappers("uam-svn-limits");
+		WriteWindowsLimitsWrapper(wrappers.root, "svn");
+		ScopedEnvVar path("PATH", wrappers.root.string() + ":" + uam::env::GetNonEmptyString("PATH").value_or("/usr/bin:/bin"));
+		const auto run = [&](uam::AppState& app, ChatSession& chat, const fs::path& root)
+		{
+			const auto svn = [&](const fs::path& cwd, const std::vector<std::string>& args) { UAM_ASSERT(uam::vcs_command::CommandSucceeded(uam::RunSvn(cwd, args))); };
+			UAM_ASSERT(RunTestCommand("svnadmin create " + ShellQuoteForTest((root / "repository").string())));
+			svn(root, {"checkout", "--non-interactive", "file://" + uam::paths::Utf8PathString(root / "repository"), "checkout"});
+			const fs::path workspace = root / "checkout" / "workspace";
+			fs::create_directories(workspace);
+			UAM_ASSERT(uam::io::WriteTextFile(workspace / "tracked.txt", "1\n"));
+			svn(root / "checkout", {"add", "--non-interactive", "--", "workspace"});
+			svn(root / "checkout", {"commit", "--non-interactive", "-m", "base"});
+			app.settings.svn_enabled = true;
+			app.settings.git_enabled = false;
+			chat.workspace_directory = uam::paths::Utf8PathString(workspace);
+			check(app, chat, root, workspace);
+		};
+		{
+			TempDir temp("uam-svn-commit");
+			uam::AppState app;
+			ChatSession chat;
+			app.data_root = temp.root / "data";
+			chat.id = "local-svn-chat";
+			run(app, chat, temp.root);
+		}
+#if UAM_ENABLE_SSH
+		RemoteVcsHost host(wrappers.root);
+		run(host.app, host.chat, host.temp.root);
+#endif
+	}
+}
+
+UAM_TEST(SvnCommitTakesMoreFilesThanACommandLineHolds)
+{
+	ForLocalAndRemoteSvn([](const uam::AppState& app, ChatSession& chat, const fs::path& root, const fs::path& workspace)
+	{
+		const uam::VcsCommitService vcs;
+		const auto changed = [&]
+		{
+			const uam::VcsCommitStatus status = vcs.Status(app, chat, uam::VcsType::Svn, false);
+			if (!status.error.empty()) throw TestFailure(status.error);
+			return ChangedPaths(status);
+		};
+		// Names svn would read as an option or a revision, or in another encoding.
+		std::vector<std::string> names{"-dash.txt", "--targets", "at@2.txt", "end@", "sp ace.txt", "#hash.txt", "caf\xC3\xA9-\xE2\x98\x83.txt"};
+		for (int index = 0; index < 300; ++index) names.push_back("generated-file-with-a-long-name-" + std::to_string(index) + ".txt");
+		fs::create_directories(workspace / "many");
+		for (const std::string& name : names) UAM_ASSERT(uam::io::WriteTextFile(workspace / "many" / uam::paths::PathFromUtf8(name), "x\n"));
+		for (const char* name : {"-top.txt", "left.txt"}) UAM_ASSERT(uam::io::WriteTextFile(workspace / name, "x\n"));
+
+		// A refused commit leaves every file scheduled as a row of its own, and those commit too.
+		const fs::path refuse = root / "refuse";
+		const fs::path hook = root / "repository" / "hooks" / "pre-commit";
+		UAM_ASSERT(uam::io::WriteTextFile(refuse, "refuse\n"));
+		UAM_ASSERT(uam::io::WriteTextFile(hook, "#!/bin/sh\n[ ! -f " + ShellQuoteForTest(refuse.string()) + " ] || { echo not today >&2; exit 1; }\n"));
+		fs::permissions(hook, fs::perms::owner_all);
+		const uam::VcsCommitResult refused = vcs.Commit(app, chat, uam::VcsType::Svn, "many files", {"many", "-top.txt"});
+		UAM_ASSERT(!refused.ok);
+		if (refused.error.find("not today") == std::string::npos) throw TestFailure(refused.error);
+		const fs::path temporary = root / "checkout" / ".svn" / "tmp";
+		UAM_ASSERT(fs::is_empty(temporary));
+		fs::remove(refuse);
+
+		std::vector<std::string> rows = changed();
+		UAM_ASSERT_EQ(rows.size(), names.size() + 3);
+		std::erase(rows, "left.txt");
+		const std::string message = "Caf\xC3\xA9\n\n- second line";
+		const uam::VcsCommitResult committed = vcs.Commit(app, chat, uam::VcsType::Svn, message, rows);
+		if (!committed.ok) throw TestFailure(committed.error);
+		UAM_ASSERT(changed() == std::vector<std::string>{"left.txt"});
+		UAM_ASSERT(fs::is_empty(temporary));
+		UAM_ASSERT(uam::RunSvn(workspace, {"log", "--non-interactive", "-l", "1", "-r", "HEAD"}).output.find(message) != std::string::npos);
+	});
+}
+
+#if UAM_ENABLE_SSH
+UAM_TEST(RemoteSvnCommitThatLosesItsConnectionLeavesNoListFile)
+{
+	if (!RealSvnAvailable()) return;
+	TempDir tools("uam-svn-drop");
+	const std::string real = ResolvedTool("svn");
+	RemoteVcsHost host(tools.root);
+	const fs::path checkout = host.temp.root / "checkout";
+	const std::string listed = ShellQuoteForTest((host.temp.root / "listed").string());
+	UAM_ASSERT(uam::io::WriteTextFile(tools.root / "svn", "#!/bin/sh\nif [ \"$1\" = commit ]; then cat " + ShellQuoteForTest((checkout / ".svn" / "tmp").string()) + "/* > " + listed + "; sleep 0.3; " + DropConnection(host) + "; sleep 2; exit 0; fi\nexec \"" + real + "\" \"$@\"\n"));
+	fs::permissions(tools.root / "svn", fs::perms::owner_all);
+	UAM_ASSERT(RunTestCommand("svnadmin create " + ShellQuoteForTest((host.temp.root / "repository").string())));
+	UAM_ASSERT(uam::vcs_command::CommandSucceeded(uam::RunSvn(host.temp.root, {"checkout", "--non-interactive", "file://" + uam::paths::Utf8PathString(host.temp.root / "repository"), "checkout"})));
+	std::vector<std::string> files;
+	for (int index = 0; index < 250; ++index)
+	{
+		files.push_back("f" + std::to_string(index) + ".txt");
+		UAM_ASSERT(uam::io::WriteTextFile(checkout / files.back(), "x\n"));
+	}
+	host.chat.workspace_directory = uam::paths::Utf8PathString(checkout);
+	const ScopedReconnectWindow no_reconnect(std::chrono::milliseconds(0));
+	UAM_ASSERT(!uam::VcsCommitService().Commit(host.app, host.chat, uam::VcsType::Svn, "drop", files).ok);
+	UAM_ASSERT(ReadFile(host.temp.root / "listed").find("f249.txt@\n") != std::string::npos);
+	UAM_ASSERT(fs::is_empty(checkout / ".svn" / "tmp"));
+}
+#endif
+
+UAM_TEST(SvnCommitTakesALinkThatLeadsNowhere)
+{
+	ForLocalAndRemoteSvn([](const uam::AppState& app, ChatSession& chat, const fs::path&, const fs::path& workspace)
+	{
+		fs::create_symlink("gone", workspace / "link");
+		fs::create_directories(workspace / "folder");
+		fs::create_symlink("../gone", workspace / "folder" / "link");
+		const uam::VcsCommitResult committed = uam::VcsCommitService().Commit(app, chat, uam::VcsType::Svn, "links", {"link", "folder"});
+		if (!committed.ok) throw TestFailure(committed.error);
+		UAM_ASSERT(ChangedPaths(committed.status).empty());
+		UAM_ASSERT_EQ(uam::RunSvn(workspace, {"cat", "--non-interactive", "-r", "HEAD", "--", "link"}).output, std::string("link gone"));
+		UAM_ASSERT_EQ(uam::RunSvn(workspace, {"cat", "--non-interactive", "-r", "HEAD", "--", "folder/link"}).output, std::string("link ../gone"));
+	});
+}
+#endif

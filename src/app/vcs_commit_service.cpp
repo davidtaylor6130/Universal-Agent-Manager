@@ -326,6 +326,13 @@ namespace uam
 			    error_out);
 		}
 
+		bool WriteNewFile(const std::string& path, const std::string& text, std::string& error)
+		{
+			return Ready(&error) && m_client->UploadFile(
+			    "vcs-write-" + PlatformServicesFactory::Instance().process_service.GenerateUuid(),
+			    uam::paths::PathFromUtf8(path), text, &error);
+		}
+
 		bool RemoveFile(const std::string& path)
 		{
 			return Ready(nullptr) && m_client->RemoveFile(
@@ -421,12 +428,23 @@ namespace uam
 			std::function<ProcessExecutionResult(const std::vector<std::string>&)> run;
 			/// The workspace as svn prints it, so failure messages can name paths relative to it.
 			std::string workspace;
+			/// Write and delete a file, by absolute path, on the computer svn runs on.
+			std::function<bool(const std::string& path, const std::string& text, std::string& error)> write_file = {};
+			std::function<void(const std::string& path)> remove_file = {};
+			bool windows = false;
 			ProcessExecutionResult operator()(const std::vector<std::string>& args) const { return run(args); }
 		};
 
 		SvnRunner LocalSvnRunner(const std::filesystem::path& workspace, const bool svnversion = false)
 		{
-			return {[workspace, svnversion](const std::vector<std::string>& args) { return svnversion ? RunSvnVersion(workspace, args) : RunSvn(workspace, args); }, uam::paths::Utf8PathString(workspace)};
+			return {[workspace, svnversion](const std::vector<std::string>& args) { return svnversion ? RunSvnVersion(workspace, args) : RunSvn(workspace, args); }, uam::paths::Utf8PathString(workspace),
+			    [](const std::string& path, const std::string& text, std::string& error)
+			    {
+				    if (uam::io::WriteTextFile(uam::paths::PathFromUtf8(path), text)) return true;
+				    error = "UAM could not save the list of files for SVN.";
+				    return false;
+			    },
+			    [](const std::string& path) { (void)uam::paths::RemoveFileNoThrow(uam::paths::PathFromUtf8(path)); }, uam::vcs::kLocalHostIsWindows};
 		}
 
 		/// `svnversion` instead of `svn` reads the working copy's revision range on the host.
@@ -437,7 +455,9 @@ namespace uam
 				std::vector<std::string> argv = {svnversion ? "svnversion" : "svn"};
 				argv.insert(argv.end(), args.begin(), args.end());
 				return context.Run(cwd, argv, uam::vcs::SvnEnvironment(context.Platform()));
-			}, cwd};
+			}, cwd,
+			    [&context](const std::string& path, const std::string& text, std::string& error) { return context.WriteNewFile(path, text, error); },
+			    [&context](const std::string& path) { (void)context.RemoveFile(path); }, uam::vcs::IsWindowsHostPlatform(context.Platform())};
 		}
 
 		/// How a failure is logged: a failure the person sees is logged; one the caller expects or discards is not.
@@ -871,6 +891,14 @@ namespace uam
 			return std::nullopt;
 		}
 
+		/// Whether something is at `path` itself, so a link counts even when nothing is where it leads. Empty when that cannot be read.
+		std::optional<bool> ItemExists(const std::filesystem::path& path)
+		{
+			std::error_code ignored;
+			const std::filesystem::file_status found = std::filesystem::symlink_status(path, ignored);
+			return found.type() == std::filesystem::file_type::none ? std::nullopt : std::optional<bool>(std::filesystem::exists(found));
+		}
+
 		/// `local_root` enables symlink-resolving containment and on-disk race checks for controller-local workspaces.
 		bool PrepareSvnCommitTargets(const SvnRunner& svn, const std::filesystem::path* local_root, const std::vector<std::string>& files, SvnCommitPlan& plan, std::string& error)
 		{
@@ -902,11 +930,6 @@ namespace uam
 			const std::map<std::string, VcsChangedFile*> rows = SvnRowsByKey(changed);
 			LinkSvnCommitRows(rows);
 			std::set<std::string> removed_folders;
-			const auto exists_locally = [&](const std::filesystem::path& relative, bool& exists)
-			{
-				exists = std::filesystem::exists(root / relative, path_error);
-				return !path_error;
-			};
 			for (const std::string& file : selected)
 			{
 				const std::filesystem::path relative = uam::paths::PathFromUtf8(file).lexically_normal();
@@ -931,11 +954,10 @@ namespace uam
 					if (leaf ? code.find('C') != std::string::npos : row != rows.end() && IsSvnTreeConflict(*row->second)) { error = "'" + row->second->path + "' is in conflict. Resolve it before committing."; return false; }
 					if (item == '~') { error = "'" + row->second->path + "' is obstructed: something else is in its place. Move that away, then commit again."; return false; }
 					if (leaf && row != rows.end() && !row->second->commit_blocked.empty()) { error = "'" + file + "' cannot be committed. " + row->second->commit_blocked; return false; }
-					bool exists = true;
 					if (unversioned_parent || item == '?')
 					{
 						unversioned_parent = true;
-						if (local_root != nullptr && (!exists_locally(current, exists) || !exists)) { error = "A selected SVN addition no longer exists."; return false; }
+						if (local_root != nullptr && !ItemExists(root / current).value_or(false)) { error = "A selected SVN addition no longer exists."; return false; }
 						// svn add stops at a nested working copy, after it has already scheduled the rest of the folder.
 						if (leaf && local_root != nullptr)
 							if (const std::optional<std::filesystem::path> nested = NestedSvnWorkingCopy(root / current))
@@ -964,7 +986,7 @@ namespace uam
 						}
 					if (item == '!')
 					{
-						if (local_root != nullptr && (!exists_locally(current, exists) || exists)) { error = "A missing SVN path changed before scheduling."; return false; }
+						if (local_root != nullptr && ItemExists(root / current).value_or(true)) { error = "A missing SVN path changed before scheduling."; return false; }
 						plan.deletions.push_back(target);
 						removed_folders.insert(key);
 					}
@@ -973,6 +995,50 @@ namespace uam
 			}
 			return !plan.targets.empty();
 		}
+
+		/// Names the targets of one svn command: as arguments, or a long list in a file that is deleted with this object. An SSH host
+		/// takes 256 arguments and a Windows process about 32,000 characters.
+		class SvnTargetList
+		{
+		  public:
+			explicit SvnTargetList(const SvnRunner& svn) : m_svn(svn) {}
+			SvnTargetList(const SvnTargetList&) = delete;
+			SvnTargetList& operator=(const SvnTargetList&) = delete;
+			~SvnTargetList() { if (!m_file.empty()) m_svn.remove_file(m_file); }
+
+			/// `command` ends with `--`; false with `error` when the list could not be stored.
+			bool AddTo(std::vector<std::string>& command, const std::vector<std::string>& targets, std::string& error)
+			{
+				std::size_t bytes = 0;
+				for (const std::string& target : targets) bytes += target.size() + 3;
+				if (!m_svn.write_file || (targets.size() <= 200 && bytes <= 6 * 1024))
+				{
+					command.insert(command.end(), targets.begin(), targets.end());
+					return true;
+				}
+				// svn keeps its own temporary files here too: never listed as a change, and as private as the working copy.
+				std::string info;
+				if (!SvnOutput(m_svn, {"info", "--xml", "--non-interactive", "--", "."}, &info, error)) return false;
+				const std::string root = svn_history::WorkingCopyRoot(info);
+				if (root.empty()) { error = "SVN did not say where this working copy is."; return false; }
+				std::string listed;
+				for (const std::string& target : targets)
+				{
+					// ponytail: svn reads this file in its system's own encoding, which only Windows does not make UTF-8. Such a name stays
+					// an argument there, so a few hundred of them at once can still be too many for a Windows host.
+					if (m_svn.windows && std::ranges::any_of(target, [](const unsigned char byte) { return byte >= 0x80; })) command.push_back(target);
+					else listed += target + "\n";
+				}
+				m_file = root + "/.svn/tmp/uam-targets-" + PlatformServicesFactory::Instance().process_service.GenerateUuid();
+				if (!m_svn.write_file(m_file, listed, error)) return false;
+				command.insert(std::next(command.begin()), {"--targets", m_file});
+				return true;
+			}
+
+		  private:
+			const SvnRunner& m_svn;
+			std::string m_file;
+		};
 
 		/// Schedules only the selected paths, then publishes them in one commit with empty depth so unselected descendants stay local.
 		/// svn still takes a deleted or copied folder whole at that depth, while an edit inside a copied one waits for its own row.
@@ -988,8 +1054,7 @@ namespace uam
 			}
 			for (const std::string& target : plan.deletions)
 			{
-				std::error_code path_error;
-				if (local_root != nullptr && (std::filesystem::exists(*local_root / uam::paths::PathFromUtf8(target.substr(0, target.size() - 1)), path_error) || path_error))
+				if (local_root != nullptr && ItemExists(*local_root / uam::paths::PathFromUtf8(target.substr(0, target.size() - 1))).value_or(true))
 				{ error = "A missing SVN path changed before scheduling; local scheduling is retained."; return false; }
 				// --keep-local never removes a file that reappeared after the status check.
 				if (!SvnOutput(svn, {"delete", "--non-interactive", "--keep-local", "--", target}, nullptr, error))
@@ -999,7 +1064,6 @@ namespace uam
 			{
 				std::string output;
 				if (!SvnOutput(svn, {"status", "--non-interactive", "--ignore-externals", "--", "."}, &output, error)) { error += retained; return false; }
-				// ponytail: every added descendant becomes an argv target; very large new trees can reach OS argv limits.
 				std::set<std::string> listed;
 				for (const VcsChangedFile& added : ParseSvnStatusOutput(output, svn.workspace))
 				{
@@ -1014,7 +1078,8 @@ namespace uam
 				if (plan.targets.empty()) { error = "Nothing was sent to SVN: the selected items were only scheduled to be added and are already gone, so that scheduling was cancelled."; return false; }
 			}
 			std::vector<std::string> commit = {"commit", "--non-interactive", "--depth", "empty", "--force-log", "-m", message, "--"};
-			commit.insert(commit.end(), plan.targets.begin(), plan.targets.end());
+			SvnTargetList target_list(svn);
+			if (!target_list.AddTo(commit, plan.targets, error)) { error += retained; return false; }
 			committed = svn(commit);
 			if (CommandSucceeded(committed)) return true;
 			LogSvnFailure(committed, "commit", svn.workspace);
@@ -1094,14 +1159,20 @@ namespace uam
 		/// Line counts of the tracked `files` between `ref` and the working tree, in at most two Git processes whatever their number.
 		void ApplyTrackedLineStats(const VcsCommandRunner& run, const std::string& ref, std::vector<VcsChangedFile>& files)
 		{
-			const ProcessExecutionResult counted = run({"diff", "--numstat", "-z", ref, "--"}, kVcsCommandTimeoutMs);
+			const ProcessExecutionResult counted = run({"diff", "--numstat", "-z", "--no-renames", ref, "--"}, kVcsCommandTimeoutMs);
 			if (!CommandSucceeded(counted)) return;
 			std::map<std::string, LineStats> stats = ParseGitNumstat(counted.output);
-			// Git lists a file that this diff paired with another one as a rename only under its new name; counted one by one, each has its own row.
-			if (std::ranges::any_of(files, [&](const VcsChangedFile& file) { return file.status != "??" && !stats.contains(file.path); }))
+			// Only a row listed as a rename is compared with its old name. This diff can also pair two rows that status lists apart, such as
+			// a new name that is staged and an old one that is not.
+			if (std::ranges::any_of(files, IsRename))
 			{
-				const ProcessExecutionResult separate = run({"diff", "--numstat", "-z", "--no-renames", ref, "--"}, kVcsCommandTimeoutMs);
-				if (CommandSucceeded(separate)) stats.merge(ParseGitNumstat(separate.output));
+				const ProcessExecutionResult paired = run({"diff", "--numstat", "-z", ref, "--"}, kVcsCommandTimeoutMs);
+				if (CommandSucceeded(paired))
+				{
+					const std::map<std::string, LineStats> renames = ParseGitNumstat(paired.output);
+					for (const VcsChangedFile& file : files)
+						if (const auto found = renames.find(file.path); found != renames.end() && IsRename(file)) stats[file.path] = found->second;
+				}
 			}
 			for (VcsChangedFile& file : files)
 			{
