@@ -679,8 +679,9 @@ done
 			const std::string marker = "~/" + relative + "/uam-runner.activation-" + plan.nonce;
 			const std::string metadata = "~/" + relative + "/uam-runner.metadata-" + plan.nonce;
 			if (keep_new_runner)
-				// Removing the activation marker commits both the executable and its metadata.
-				command = "set -eu; test -f " + marker + "; test ! -L " + marker + "; rm -f " + marker + "; printf '%s\\n' 'UAM_INSTALL_COMMITTED:" + plan.nonce + "'; rm -f " + backup + " " + backup + ".receipt; rm -rf " + metadata;
+				// Removing the activation marker commits both the executable and its metadata. The journal goes last: without its marker it
+				// records nothing to recover.
+				command = "set -eu; test -f " + marker + "; test ! -L " + marker + "; rm -f " + marker + "; printf '%s\\n' 'UAM_INSTALL_COMMITTED:" + plan.nonce + "'; rm -f " + backup + " " + backup + ".receipt; rm -rf " + metadata + "; rm -f ~/" + root + "/install.transaction";
 			else
 			{
 				command = "set -eu; " + LinuxRunnerMetadataScript() + "installed=" + installed + "; backup=" + backup +
@@ -695,7 +696,7 @@ done
 		{
 			const std::string script = "$directory=Join-Path $HOME '" + relative + "'; "
 			    "$installed,$backup,$marker,$metadata=Get-UamTransactionPaths $directory '" + plan.nonce + "'; " +
-			    (keep_new_runner ? "Assert-UamPath $marker; if (-not (Test-Path -LiteralPath $marker)) { throw 'Activation is not pending.' }; Remove-UamOptional @($marker); [Console]::WriteLine('UAM_INSTALL_COMMITTED:" + plan.nonce + "'); Complete-UamTransaction $backup $marker $metadata" :
+			    (keep_new_runner ? "Assert-UamPath $marker; if (-not (Test-Path -LiteralPath $marker)) { throw 'Activation is not pending.' }; Remove-UamOptional @($marker); [Console]::WriteLine('UAM_INSTALL_COMMITTED:" + plan.nonce + "'); Complete-UamTransaction $backup $marker $metadata; Remove-UamOptional @((Join-Path $root 'install.transaction'))" :
 			                       "Undo-UamTransaction $installed $backup $marker $metadata");
 			command = wrap_powershell ? PowerShellUtf8Command(WindowsRunnerOwnedScript(root, plan.nonce, WindowsRunnerTransactionScript() + script)) : script;
 		}
@@ -760,18 +761,20 @@ done
 		return true;
 	}
 
+	/// Prints R only when the journalled activation was never committed or rolled back. A journal whose marker is gone is a finished
+	/// transaction's leftover and is dropped silently: reporting it would fence a host whose helper was never touched.
 	static std::string BootstrapRecoveryScript(std::string_view platform)
 	{
 		if (platform == "linux")
 		{
 			return
-			    "journal=\"$root/install.transaction\"; if test -f \"$journal\"; then printf 'R\\n'; test ! -L \"$journal\"; "
+			    "journal=\"$root/install.transaction\"; if test -f \"$journal\"; then test ! -L \"$journal\"; "
 			    "v=$(sed -n '1p' \"$journal\"); n=$(sed -n '2p' \"$journal\"); p=$(sed -n '3p' \"$journal\"); "
 			    "case \"$v:$n\" in *[!a-zA-Z0-9_.:-]*|:*) echo 'Invalid helper transaction receipt.' >&2; exit 2;; esac; "
 			    "case \"$v\" in .|..) exit 2;; esac; test -n \"$n\"; test \"${#v}\" -le 64; test \"${#n}\" -le 64; case \"$p\" in 2|3|4) :;; *) exit 2;; esac; "
 			    "installed=\"$root/$v/uam-runner\"; backup=\"$root/$v/uam-runner.rollback-$n\"; marker=\"$root/$v/uam-runner.activation-$n\"; metadata=\"$root/$v/uam-runner.metadata-$n\"; "
 			    "endpoint=\"$root/uam-$v-p$p.sock\"; if test \"$p\" = 2; then endpoint=\"$root/uam.sock\"; fi; "
-			    "if test -f \"$marker\"; then test ! -L \"$installed\"; test ! -L \"$backup\"; test ! -L \"$marker\"; "
+			    "if test -f \"$marker\"; then printf 'R\\n'; test ! -L \"$installed\"; test ! -L \"$backup\"; test ! -L \"$marker\"; "
 			    "if test -f \"$installed\"; then \"$installed\" stop --socket \"$endpoint\" 8>&-; fi; "
 			    "if test -f \"$backup\"; then uam_restore_runner; uam_restore_metadata; \"$installed\" start --socket \"$endpoint\" >/dev/null 9>&- 8>&-; "
 			    "else rm -f \"$installed\"; uam_restore_metadata; fi; rm -f \"$marker\" \"$backup\"; fi; rm -rf \"$metadata\"; rm -f \"$journal\"; fi; ";
@@ -779,10 +782,11 @@ done
 		else
 		{
 			return
-			    "$journal=Join-Path $root 'install.transaction'; Assert-UamPath $journal; if (Test-Path -LiteralPath $journal) { [Console]::WriteLine('R'); "
+			    "$journal=Join-Path $root 'install.transaction'; Assert-UamPath $journal; if (Test-Path -LiteralPath $journal) { "
 			    "$receipt=@(Get-Content -LiteralPath $journal); if ($receipt.Count -ne 3 -or $receipt[0] -cnotmatch '^[a-zA-Z0-9_.-]{1,64}$' -or "
 			    "$receipt[0] -in @('.','..') -or $receipt[1] -cnotmatch '^[a-zA-Z0-9_.-]{1,64}$' -or $receipt[2] -notin @('2','3','4')) { throw 'Invalid helper transaction receipt.' }; "
 			    "$installed,$backup,$marker,$metadata=Get-UamTransactionPaths (Join-Path $root $receipt[0]) $receipt[1]; "
+			    "if (Test-Path -LiteralPath $marker) { [Console]::WriteLine('R') }; "
 			    "Undo-UamTransaction $installed $backup $marker $metadata $true; Remove-UamOptional @($journal) }; ";
 		}
 	}
@@ -816,6 +820,8 @@ done
 			    "while line=$(uam_read); do id=${line%%:*}; line=${line#*:}; case \"$id\" in *[!0-9]*|'') exit 2;; esac; case \"$line\" in *[!a-zA-Z0-9+/=]*|'') exit 2;; esac; "
 			    "command=$(printf '%s' \"$line\" | base64 -d); if output=$(sh -c \"$command\" 9>&- 2>&1); then status=0; else status=$?; fi; "
 			    "printf 'UAM_INSTALL_RESULT:%s:%s:%s\\n' \"$id\" \"$status\" \"$(printf '%s' \"$output\" | base64 -w 0)\"; done";
+			// The guard is the one script the login shell itself would interpret; every later step runs through the guard's own sh.
+			command = uam::shell::PosixShellCommand(command);
 		}
 		else
 		{

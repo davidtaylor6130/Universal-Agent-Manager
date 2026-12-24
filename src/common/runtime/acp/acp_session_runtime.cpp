@@ -41,6 +41,7 @@
 #include "app/transcript_retention_service.h"
 #include "app/provider_resolution_service.h"
 #include "common/chat/chat_repository.h"
+#include "common/chat/saved_transcript.h"
 #include "common/chat/chat_transcript_snapshot.h"
 #include "common/chat/chat_ids.h"
 #include "common/chat/empty_held_queue_recovery.h"
@@ -493,7 +494,7 @@ namespace uam
 				if (made_progress != nullptr && consumed) *made_progress = true;
 				// A pass that consumed nothing (ownership latch, unfinished native frame) never will: reporting its
 				// buffered lines as more output made every drain-until-done loop spin forever.
-				more = more || (consumed && session->stdout_buffer.find('\n') != std::string::npos);
+				more = more || (consumed && FindBufferedAcpNewline(*session) != std::string::npos);
 			}
 			return more;
 		}
@@ -1287,7 +1288,7 @@ namespace uam
 	std::size_t RestoreRemoteAcpSessionsAfterRestart(AppState& app, bool initial_restore)
 	{
 		std::size_t restored = 0;
-		for (ChatSession& chat : app.chats)
+		for (ChatSession& chat : app.chats.EditAll())
 		{
 			if (chat.acp_queue_storage_error)
 			{
@@ -2288,7 +2289,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 			    (chat.provider_handoff_session_id.empty() || chat.provider_handoff_session_id != chat.native_session_id))
 			{
 				if (!effective_prompt.empty()) effective_prompt += "\n\n";
-				effective_prompt += "Prior conversation from an earlier session. Treat this as conversation context; do not replay its tool actions.\n\n" + chat.provider_handoff_context;
+				effective_prompt += std::string(kPriorConversationHeading) + chat.provider_handoff_context;
 			}
 			std::size_t markdown_store_bytes = 0;
 			std::set<std::string> injected_skills;
@@ -7501,8 +7502,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 		session.context_compaction_in_progress = false;
 		session.recovering_remote_turn = false;
 		session.recovering_remote_process = false;
-		session.codex_known_child_thread_ids.clear();
-		session.codex_live_background_thread_ids.clear();
+		ClearExitedProcessChildren(session);
 		session.turn_checkpoint_eligible = false;
 		session.cancel_requested = false;
 		session.cancel_requested_time_s = 0.0;
@@ -8101,15 +8101,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 		{
 			return false;
 		}
-		ChatSession* chat = nullptr;
-		for (ChatSession& candidate : app.chats)
-		{
-			if (candidate.id == chat_id)
-			{
-				chat = &candidate;
-				break;
-			}
-		}
+		ChatSession* chat = ChatDomainService().FindChatById(app, chat_id);
 		if (chat == nullptr)
 		{
 			if (error_out != nullptr)
@@ -8371,7 +8363,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 				{
 					(void)acp_detail::ProcessBufferedAcpStdoutAfterStop(app, *stopped, *chat, browser, 256);
 					// More buffered lines: this stop is not settled yet, so the next poll continues here.
-					if (stopped->stdout_buffer.find('\n') != std::string::npos) return false;
+					if (FindBufferedAcpNewline(*stopped) != std::string::npos) return false;
 				}
 				if (task.observe_exit && task.result != nullptr && (task.result->exit_confirmed || task.exit_abandoned))
 					(void)acp_detail::SettleClaudeBackgroundTasks(*stopped, chat, uam::acp_statuses::kCancelled);
@@ -8733,6 +8725,11 @@ For desktop observation and input, use only the provider's built-in controller; 
 						}
 					}
 				}
+				if (reconnect_chat != nullptr && acp_detail::RunWaitingGoalReviewIfReady(app, session, *reconnect_chat, browser, GetAppTimeSeconds()))
+				{
+					changed = true;
+					continue;
+				}
 				if (reconnect_chat != nullptr && TryReconnectAcpSession(app, session, *reconnect_chat, GetAppTimeSeconds()))
 				{
 					changed = true;
@@ -8887,6 +8884,11 @@ For desktop observation and input, use only the provider's built-in controller; 
 				changed = true;
 			}
 
+			if (acp_detail::RunWaitingGoalReviewIfReady(app, session, chat, browser, GetAppTimeSeconds()))
+			{
+				changed = true;
+			}
+
 			if (ResumeStalledGoalLoopIfNeeded(app, session, chat, browser, GetAppTimeSeconds()))
 			{
 				changed = true;
@@ -8918,6 +8920,13 @@ For desktop observation and input, use only the provider's built-in controller; 
 				// startup crash), the turn can be retried safely without risking a
 				// duplicate prompt reaching the provider.
 				const bool turn_was_active = uam::AcpSessionHasActiveTurn(session);
+				// The provider can exit without a result when it has lost the conversation; the turn then restarts below as undelivered.
+				if (exit_code != 0 && ProviderRuntimeRegistry::ResolveById(session.provider_id).ReportsMissingConversation(session.recent_stderr) &&
+				    acp_detail::PrepareReplacementNativeSession(app, session, chat) && !session.running)
+				{
+					changed = true;
+					continue;
+				}
 				if ((turn_was_active || AcpSessionHasPendingCancel(session)) &&
 				    ProviderRuntimeRegistry::ResolveById(session.provider_id).OnAcpHoldUnconfirmedInput(app, session, chat,
 				        "The provider exited before UAM could confirm it received the input.", exit_code))
@@ -8953,6 +8962,8 @@ For desktop observation and input, use only the provider's built-in controller; 
 				    (session.remote_stop_unconfirmed || chat.remote_stop_cleanup_pending) && remote_process_missing;
 				const bool undelivered_prompt = session.processing && session.prompt_request_id == 0 && !session.queued_prompt.empty();
 				const std::string pending_prompt = session.queued_prompt;
+				const std::vector<attached_skills::Span> pending_skill_spans = session.queued_skill_spans;
+				const int turn_first_user_message_index = session.turn_first_user_message_index;
 				const int turn_user_message_index = session.turn_user_message_index;
 				const int turn_serial = session.turn_serial;
 				const std::string goal_turn_kind = session.goal_turn_kind;
@@ -9137,7 +9148,9 @@ For desktop observation and input, use only the provider's built-in controller; 
 				{
 					session.crash_restart_attempts = 1;
 					session.queued_prompt = pending_prompt;
+					session.queued_skill_spans = pending_skill_spans;
 					session.processing = true;
+					session.turn_first_user_message_index = turn_first_user_message_index;
 					session.turn_user_message_index = turn_user_message_index;
 					session.turn_assistant_message_index = -1;
 					session.turn_serial = turn_serial + 1;
@@ -9427,8 +9440,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 			if (stop.confirmed)
 			{
 				(void)acp_detail::SettleClaudeBackgroundTasks(*stop.session, stop.chat, uam::acp_statuses::kCancelled);
-				stop.session->codex_known_child_thread_ids.clear();
-				stop.session->codex_live_background_thread_ids.clear();
+				ClearExitedProcessChildren(*stop.session);
 				stop.chat->remote_stop_cleanup_pending = false;
 				stop.chat->remote_process_exists = false;
 				stop.chat->remote_launch_agent_policy.reset();
@@ -9649,7 +9661,8 @@ For desktop observation and input, use only the provider's built-in controller; 
 	struct PendingOwnedChatPublication
 	{
 		std::shared_ptr<const StoppedChatLaunchStorageReceipt> predecessor;
-		ChatSession snapshot; // Metadata only; complete immutable bodies use the existing task vector.
+		ChatSession snapshot; // Metadata only.
+		std::vector<std::shared_ptr<const Message>> messages;
 		std::function<bool()> still_owned;
 		std::function<void(StoppedChatLaunchPublicationResult)> completion;
 		std::future<StoppedChatLaunchPublicationResult> publication;
@@ -9723,14 +9736,17 @@ For desktop observation and input, use only the provider's built-in controller; 
 		std::filesystem::path data_root;
 		std::string chat_id;
 		std::string metadata;
-		std::vector<std::shared_ptr<const Message>> messages;
+		// What every row was when the snapshot was captured, instead of a second copy of the transcript.
+		std::shared_ptr<const std::vector<MessageFingerprint>> captured_rows;
+		std::uint64_t captured_messages_revision = 0;
+		double capture_seconds = 0.0;
 		std::future<std::shared_ptr<PreparedChatSave>> prepared;
 		// Written by the preparation worker before its future is ready; read only after get().
 		std::shared_ptr<ChatSaveFailure> prepare_failure = std::make_shared<ChatSaveFailure>();
 		std::future<bool> published;
 		std::shared_ptr<PreparedChatSave> publishing;
 		std::shared_ptr<std::atomic<bool>> publication_owned = std::make_shared<std::atomic<bool>>(true);
-		std::future<std::vector<std::shared_ptr<const Message>>> baseline;
+		std::future<void> baseline;
 		bool baseline_requested = false;
 		bool queued_admission = false;
 		bool queue_full_save_required = false;
@@ -10100,8 +10116,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 		bool snapshot_captured = false, messages_loaded_at_capture = true;
 		std::size_t persisted_count_at_capture = 0;
 		std::string persisted_digest_at_capture;
-		// Retain existing immutable bodies, never recopy their contents during revocation.
-		std::vector<std::shared_ptr<const Message>> captured_bodies;
+		std::shared_ptr<const std::vector<MessageFingerprint>> captured_rows;
 
 		std::function<void(bool)> completion;
 		void Finish(bool saved)
@@ -10346,9 +10361,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 		}
 		if (!ticket->snapshot_captured) return WorkspaceChatSaveRevocation::NotOwned;
 		const bool bodies_match = chat->messages_loaded == ticket->messages_loaded_at_capture &&
-		    (chat->messages_loaded ? chat->messages.size() == ticket->captured_bodies.size() &&
-		        std::equal(chat->messages.begin(), chat->messages.end(), ticket->captured_bodies.begin(),
-		            [](const Message& live, const std::shared_ptr<const Message>& saved) { return live == *saved; })
+		    (chat->messages_loaded ? ticket->captured_rows && MessagesMatchFingerprints(chat->messages, *ticket->captured_rows)
 		        : chat->persisted_message_count == ticket->persisted_count_at_capture && chat->persisted_messages_digest == ticket->persisted_digest_at_capture);
 		if (!bodies_match || task->metadata != ticket->metadata || ChatRepository::ChatMetadataFingerprint(app.data_root, *chat) != ticket->metadata)
 			return WorkspaceChatSaveRevocation::ForeignNewer;
@@ -10670,7 +10683,16 @@ For desktop observation and input, use only the provider's built-in controller; 
 	// A stream that never pauses is still written this long after its first unsaved change.
 	static constexpr double kAppendOnlySaveMaxWaitSeconds = 2.0;
 
-	// A transcript is rewritten whole, so the next rewrite of a stream starts no sooner than half a second
+	// A save can finish quickly and still be dear: a volume that cannot share the unchanged start of the file writes all of it
+	// again, and the capture ran on the owner thread. Four times this cost keeps a stream near 32 MiB/s and 1% of that thread.
+	static double TranscriptSaveCostSeconds(const PendingChatSaveTask& task, double elapsed_seconds)
+	{
+		constexpr double kBytesPerSecond = 128.0 * 1024.0 * 1024.0;
+		const double written = task.publishing ? static_cast<double>(task.publishing->primary_bytes_written) / kBytesPerSecond : 0.0;
+		return std::max({elapsed_seconds, written, task.capture_seconds * 25.0});
+	}
+
+	// A new file is written for each save, so the next one of a stream starts no sooner than half a second
 	// after the last one finished, or four times what that one cost when longer (at most 30 s). The floor
 	// matters for zero-delay sites (tool status, plan rows): without it a cheap save re-arms many times a second.
 	static double AppendOnlySaveDueAt(const AppState& app, const PendingChatSaveTask& task, double now, double delay_seconds)
@@ -10743,13 +10765,11 @@ For desktop observation and input, use only the provider's built-in controller; 
 		ClearChatSaveStatusIfSettled(app);
 	}
 
-	// Per-chat save bookkeeping must not outlive its chat: a failure record would keep the status line
-	// set forever and the reused rows would keep a deleted transcript in memory.
+	// Per-chat save bookkeeping must not outlive its chat: a failure record would keep the status line set forever.
 	static void ForgetChatSaveRecords(AppState& app, const std::string& chat_id)
 	{
 		app.chat_save_failures_by_chat_id.erase(chat_id);
 		app.chat_save_pace_by_chat_id.erase(chat_id);
-		std::erase_if(app.saved_chat_rows, [&](const auto& rows) { return rows.first == chat_id; });
 		ClearChatSaveStatusIfSettled(app);
 	}
 
@@ -10762,7 +10782,6 @@ For desktop observation and input, use only the provider's built-in controller; 
 		const auto note = [&](const std::string& chat_id) { if (ChatDomainService().FindChatById(app, chat_id) == nullptr) gone.push_back(chat_id); };
 		for (const auto& entry : app.chat_save_failures_by_chat_id) note(entry.first);
 		for (const auto& entry : app.chat_save_pace_by_chat_id) note(entry.first);
-		for (const auto& entry : app.saved_chat_rows) note(entry.first);
 		for (const std::string& chat_id : gone) ForgetChatSaveRecords(app, chat_id);
 	}
 
@@ -10793,14 +10812,18 @@ For desktop observation and input, use only the provider's built-in controller; 
 		return task.append_only_since_capture && task.arm_count != task.arm_count_at_capture;
 	}
 
-	// The one whole-transcript comparison left on the owner thread: it decides clean versus owed when nothing
-	// was scheduled since capture, so an unscheduled change is never marked saved. When ChatSession::messages
-	// carries a revision stamp, compare the stamp captured with the snapshot first and return true on equality.
+	// The one whole-transcript check left on the owner thread: it decides clean versus owed when nothing
+	// was scheduled since capture, so an unscheduled change is never marked saved.
 	static bool TranscriptMatchesCapture(const PendingChatSaveTask& task, const ChatSession& chat)
 	{
-		return !chat.messages_loaded ||
-		    (chat.messages.size() == task.messages.size() && std::equal(chat.messages.begin(), chat.messages.end(), task.messages.begin(),
-		        [](const Message& live, const std::shared_ptr<const Message>& saved) { return live == *saved; }));
+		return !chat.messages_loaded || (task.captured_rows && MessagesMatchFingerprints(chat.messages, *task.captured_rows));
+	}
+
+	// Enough to publish the captured snapshot, which is a complete earlier state whatever happened since. A row changed through a
+	// reference taken before the capture keeps the stamp, so only TranscriptMatchesCapture may call the chat saved.
+	static bool TranscriptUntouchedSinceCapture(const PendingChatSaveTask& task, const ChatSession& chat)
+	{
+		return !chat.messages_loaded || (task.captured_rows && chat.messages.revision() == task.captured_messages_revision) || TranscriptMatchesCapture(task, chat);
 	}
 
 	// Fingerprints cover serialized metadata; explicit runtime/conditional fields must not disappear
@@ -10832,8 +10855,8 @@ For desktop observation and input, use only the provider's built-in controller; 
 		if (!live || own->retired || task->schedule_generation != own->generation || app.data_root != task->data_root ||
 		    !own->ownership->load(std::memory_order_acquire) || app.worktree_operation_chat_ids.contains(task->chat_id) ||
 		    AgentRunScheduler::HasUnconfirmedInitialRootPublication(app, *live) ||
-		    !OwnedPublicationRuntimeFieldsMatch(*live, own->snapshot) || live->messages.size() != task->messages.size() ||
-		    !std::equal(live->messages.begin(), live->messages.end(), task->messages.begin(),
+		    !OwnedPublicationRuntimeFieldsMatch(*live, own->snapshot) || live->messages.size() != own->messages.size() ||
+		    !std::equal(live->messages.begin(), live->messages.end(), own->messages.begin(),
 		        [](const Message& row, const std::shared_ptr<const Message>& captured) { return row == *captured; }) ||
 		    ChatRepository::ChatMetadataFingerprint(app.data_root, *live) != task->metadata) return false;
 		try { return own->still_owned && own->still_owned(); }
@@ -10877,7 +10900,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 			// Retain metadata for owner-thread comparisons; the worker owns its complete candidate.
 			own->snapshot = snapshot;
 			std::packaged_task<StoppedChatLaunchPublicationResult()> worker(
-			    [predecessor = own->predecessor, snapshot = std::move(snapshot), messages = task->messages, ownership = own->ownership]() mutable
+			    [predecessor = own->predecessor, snapshot = std::move(snapshot), messages = own->messages, ownership = own->ownership]() mutable
 			{
 				StoppedChatLaunchPublicationResult result;
 				if (!ownership->load(std::memory_order_acquire)) return result;
@@ -11017,16 +11040,14 @@ For desktop observation and input, use only the provider's built-in controller; 
 			own->still_owned = std::move(still_owned);
 			own->completion = std::move(completion);
 			own->ownership = std::make_shared<std::atomic<bool>>(true);
+			for (const Message& row : std::as_const(live->messages)) own->messages.push_back(std::make_shared<const Message>(row));
 			const auto cancellation = publication_cancellation
 			    ? std::shared_ptr<const OwnedChatPublicationCancellation>(new OwnedChatPublicationCancellation(own->ownership)) : nullptr;
-			std::vector<std::shared_ptr<const Message>> messages;
-			for (const Message& row : live->messages) messages.push_back(std::make_shared<const Message>(row));
 			auto root = app.data_root;
 			ScheduleChatSave(app, *live, 0.0);
 			const auto task = app.pending_chat_save_tasks.at(candidate.id);
 			task->data_root = std::move(root);
 			task->metadata = std::move(metadata);
-			task->messages = std::move(messages);
 			task->publication_owned = own->ownership;
 			own->generation = task->schedule_generation;
 			task->owned_publication = std::move(own);
@@ -11363,11 +11384,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 				CollectRemoteAckSaveResults(task, published);
 				if (published)
 				{
-					// ponytail: two transcripts, a second in-memory copy of each; widen if more chats stream at once.
-					std::erase_if(app.saved_chat_rows, [&](const auto& rows) { return rows.first == chat_id; });
-					if (app.saved_chat_rows.size() >= 2) app.saved_chat_rows.erase(app.saved_chat_rows.begin());
-					app.saved_chat_rows.emplace_back(chat_id, task->messages);
-					app.chat_save_pace_by_chat_id[chat_id] = {now, std::max(0.0, now - task->captured_at)};
+					app.chat_save_pace_by_chat_id[chat_id] = {now, TranscriptSaveCostSeconds(*task, std::max(0.0, now - task->captured_at))};
 					acp_detail::NoteChatSaveSucceeded(app, chat_id);
 				}
 				const bool metadata_matches = ChatRepository::ChatMetadataFingerprint(app.data_root, *chat) == task->metadata;
@@ -11434,7 +11451,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 			if (task && task->baseline.valid())
 			{
 				if (task->baseline.wait_for(std::chrono::seconds(0)) != std::future_status::ready) continue;
-				try { task->messages = task->baseline.get(); }
+				try { task->baseline.get(); }
 				catch (const std::exception& error) { diagnostics::Write(std::string("Background chat baseline failed: ") + error.what()); }
 			}
 
@@ -11445,7 +11462,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 				try { prepared = task->prepared.get(); }
 				catch (const std::exception& error) { diagnostics::Write(std::string("Background chat save failed: ") + error.what()); }
 				const bool streamed = StreamedPastCapture(*task);
-				const bool bodies_match = !streamed && TranscriptMatchesCapture(*task, *chat);
+				const bool bodies_match = !streamed && TranscriptUntouchedSinceCapture(*task, *chat);
 				const bool admission_matches = AdmissionSnapshotMatches(task, *chat);
 				const bool exact = (bodies_match || admission_matches) && (admission_matches || ChatRepository::ChatMetadataFingerprint(app.data_root, *chat) == task->metadata);
 				// An older snapshot rewrites the summary too, so it may only replace the summary file it was
@@ -11545,30 +11562,22 @@ For desktop observation and input, use only the provider's built-in controller; 
 			if (app.pending_chat_save_at_by_chat_id[chat_id] > now || app.worktree_operation_chat_ids.contains(chat_id)) continue;
 			// Bound serialization and disk pressure to one pending transcript preparation.
 			if (std::ranges::any_of(app.pending_chat_save_tasks, [](const auto& entry) { return TranscriptWorkerIsRunning(entry.second); })) continue;
-			if (!task || !task->baseline_requested)
+			if (!task) task = std::make_shared<PendingChatSaveTask>();
+			std::shared_ptr<const SavedTranscript> saved_rows = task->binding_expected_primary ? nullptr : ChatRepository::CurrentSavedTranscriptRows(app.data_root, chat_id);
+			if (!saved_rows && !task->baseline_requested && ChatRepository::KeepsSavedTranscriptRows(*chat))
 			{
-				if (!task) task = std::make_shared<PendingChatSaveTask>();
 				task->baseline_requested = true;
 				task->chat_id = chat_id;
 				task->data_root = app.data_root;
-				const auto rows = std::ranges::find(app.saved_chat_rows, chat_id, [](const auto& saved) -> const std::string& { return saved.first; });
-				if (rows != app.saved_chat_rows.end()) task->messages = rows->second;
-				else
-				{
-					// Build the durable immutable prefix on the worker, without copying archived bodies on UI.
-					std::packaged_task<std::vector<std::shared_ptr<const Message>>()> baseline([root = app.data_root, chat_id]()
-					{
-						std::vector<std::shared_ptr<const Message>> messages;
-						std::optional<ChatSession> saved = ChatRepository::LoadLocalChat(root, chat_id, true, nullptr, false);
-						if (saved)
-							for (Message& message : saved->messages) messages.push_back(std::make_shared<const Message>(std::move(message)));
-						return messages;
-					});
-					task->baseline = baseline.get_future();
-					StartChatSaveWorker(*task, std::move(baseline));
-					continue;
-				}
+				// Learn on the worker what the file holds, so the capture below copies only rows that changed.
+				std::packaged_task<void()> baseline([root = app.data_root, chat_id]() { (void)ChatRepository::LoadLocalChat(root, chat_id, true, nullptr, false); });
+				task->baseline = baseline.get_future();
+				StartChatSaveWorker(*task, std::move(baseline));
+				continue;
 			}
+			task->chat_id = chat_id;
+			// A later save may find the rows evicted and has to learn them again.
+			if (saved_rows) task->baseline_requested = false;
 			task->publication_owned = std::make_shared<std::atomic<bool>>(true);
 			task->data_root = app.data_root;
 			task->completed_recovery_save = acp_detail::PrepareCompletedAcpPromptRecoverySave(app, *chat);
@@ -11593,9 +11602,13 @@ For desktop observation and input, use only the provider's built-in controller; 
 			task->admission_queue_fingerprint = ChatRepository::QueueAdmissionFingerprint(*chat);
 			// Read only: non-const element access would restamp the transcript.
 			const std::vector<Message>& live_messages = std::as_const(chat->messages);
-			task->messages.resize(live_messages.size());
-			for (std::size_t index = 0; index < live_messages.size(); ++index)
-				if (!task->messages[index] || *task->messages[index] != live_messages[index]) task->messages[index] = std::make_shared<const Message>(live_messages[index]);
+			const double capture_started = GetAppTimeSeconds();
+			auto rows = std::make_shared<ReusedTranscriptRows>();
+			rows->fingerprints = FingerprintMessages(live_messages);
+			rows->Match(std::move(saved_rows));
+			rows->first_row = rows->count;
+			task->captured_rows = std::shared_ptr<const std::vector<MessageFingerprint>>(rows, &rows->fingerprints);
+			task->captured_messages_revision = chat->messages.revision();
 			if (const std::shared_ptr<WorkspaceChatSaveTicket> ticket = task->workspace_ticket.lock();
 			    ticket && !ticket->snapshot_captured && ticket->generation == task->schedule_generation)
 			{
@@ -11603,18 +11616,19 @@ For desktop observation and input, use only the provider's built-in controller; 
 				ticket->messages_loaded_at_capture = chat->messages_loaded;
 				ticket->persisted_count_at_capture = chat->persisted_message_count;
 				ticket->persisted_digest_at_capture = chat->persisted_messages_digest;
-				ticket->captured_bodies = task->messages;
+				ticket->captured_rows = task->captured_rows;
 			}
 			ChatSession snapshot = PendingSaveMetadata(*chat);
 			acp_detail::ApplyCompletedAcpPromptRecoverySave(snapshot, task->completed_recovery_save);
+			snapshot.messages.assign(live_messages.begin() + static_cast<std::ptrdiff_t>(rows->first_row), live_messages.end());
+			task->capture_seconds = GetAppTimeSeconds() - capture_started;
 			const std::optional<std::string> revision = ChatRepository::ChatStorageRevision(app.data_root, chat_id);
 			if (!revision) { const ChatSaveFailure cause{"primary_revision_unreadable", false}; CollectWorkspaceSaveResults(app, task, std::nullopt, {}, true, acknowledgements); defer_results(task, false); app.pending_chat_save_at_by_chat_id[chat_id] = now + acp_detail::NoteChatSaveFailed(app, chat_id, &cause); continue; }
 			task->prepare_failure = std::make_shared<ChatSaveFailure>();
-			std::packaged_task<std::shared_ptr<PreparedChatSave>()> worker([root = app.data_root, snapshot = std::move(snapshot), messages = task->messages, revision = *revision, binding = task->binding_expected_primary, failure = task->prepare_failure]() mutable
+			std::packaged_task<std::shared_ptr<PreparedChatSave>()> worker([root = app.data_root, snapshot = std::move(snapshot), rows = std::shared_ptr<const ReusedTranscriptRows>(rows), revision = *revision, binding = task->binding_expected_primary, failure = task->prepare_failure]()
 			{
-				for (const std::shared_ptr<const Message>& message : messages) snapshot.messages.push_back(*message);
 				std::shared_ptr<PreparedChatSave> result = binding ? ChatRepository::PrepareLoadedChatBindingSave(root, snapshot, *binding, failure.get())
-				    : ChatRepository::PrepareChatSave(root, snapshot, revision, failure.get());
+				    : ChatRepository::PrepareChatSave(root, snapshot, revision, failure.get(), rows->saved ? rows.get() : nullptr);
 				(void)MessageTailCache::Attach(root, snapshot, result);
 				return result;
 			});

@@ -1,6 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type MutableRefObject, type ReactNode } from 'react'
 import { Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, MessageSquare } from 'lucide-react'
-import { Button, IconButton, usePresence, FieldError } from '../ui'
+import { Button, IconButton, usePresence, FieldError, Tooltip } from '../ui'
 import type { AcpPendingUserInput, AcpUserInputAnswers } from '../../store/useAppStore'
 import type { AcpSvnPublishCard } from '../../store/cpp/types'
 import { SecretRequestCard } from './SecretRequestCard'
@@ -75,6 +75,8 @@ const choiceInputs = (root: Element) => Array.from(root.querySelectorAll<HTMLInp
 const svnCardFor = (input: AcpPendingUserInput, question?: Question) =>
     question?.id === 'uamTool' && input.svnPublish && input.svnPublish.commits.length > 0 ? input.svnPublish : undefined
 const ALLOW = 'Allow'
+/** Refuses an MCP server's whole form; no field can use this id. */
+const DECLINE: AcpUserInputAnswers = { 'mcp:action': ['Decline'] }
 
 function QuestionRequest({ input, onResolve, sessionId: _sessionId, autoOpen = true, variant = 'float', submitRef, onSubmitStateChange, onAnswered, memory, ...wait }: Props)
 {
@@ -83,6 +85,7 @@ function QuestionRequest({ input, onResolve, sessionId: _sessionId, autoOpen = t
     const [step, setStep] = useState(() => memory?.step ?? 0)
     const [submitting, setSubmitting] = useState(() => Boolean(memory?.inflight))
     const [accepted, setAccepted] = useState(() => memory?.accepted ?? false)
+    const [declining, setDeclining] = useState(false)
     const [error, setError] = useState('')
     const [restoreFocus, setRestoreFocus] = useState(false)
     const submittingRef = useRef(Boolean(memory?.inflight))
@@ -130,15 +133,18 @@ function QuestionRequest({ input, onResolve, sessionId: _sessionId, autoOpen = t
             if (!resolved && mountedRef.current) { submittingRef.current = false; setSubmitting(false) }
         }
     }
-    const submit = async () => {
-        if (!pending || !complete || submittingRef.current || memory?.inflight) return
+    const send = async (answers: AcpUserInputAnswers) => {
+        if (!pending || submittingRef.current || memory?.inflight) return
         submittingRef.current = true
         setSubmitting(true)
+        setDeclining(answers === DECLINE)
         setError('')
-        const answers: AcpUserInputAnswers = Object.fromEntries(input.questions.map(item => [item.id, answerFor(item, drafts[item.id])]))
         const request = (async () => onResolve(input.requestId, answers))()
         if (memory) memory.inflight = request
         await settle(request)
+    }
+    const submit = async () => {
+        if (complete) await send(Object.fromEntries(input.questions.map(item => [item.id, answerFor(item, drafts[item.id])])))
     }
     // Adopt a submit started by the instance this one replaced. A layout effect runs before the response can settle, and
     // a submit that already failed in between leaves nothing in flight, so the busy state seeded at render is dropped.
@@ -163,11 +169,14 @@ function QuestionRequest({ input, onResolve, sessionId: _sessionId, autoOpen = t
         if (!last) { if (answered && !busy) setStep(current + 1) }
         else void submit()
     }
-    const status = busy ? 'Submitting answers…' : question?.isMultiple ? `${drafts[question.id]?.selections?.length ?? 0} selected`
+    const status = busy ? declining ? 'Declining…' : 'Submitting answers…' : question?.isMultiple ? `${drafts[question.id]?.selections?.length ?? 0} selected`
         : input.questions.length > 1 ? `Question ${current + 1} of ${input.questions.length}` : ''
-    const steps = input.questions.length > 1 && <>
+    const steps = (input.questions.length > 1 || input.canDecline) && <>
+        {input.canDecline && <Tooltip label="Refuse this request without stopping the turn"><Button type="button" variant="ghost" size="sm" disabled={busy} onClick={() => void send(DECLINE)}>Decline</Button></Tooltip>}
+        {input.questions.length > 1 && <>
         <Button type="button" variant="ghost" size="sm" leadingIcon={<ChevronLeft size={14} aria-hidden />} disabled={current === 0 || busy} onClick={() => setStep(current - 1)}>Back</Button>
         {!last && <Button type="button" variant={variant === 'composer' ? 'ghost' : 'primary'} size="sm" disabled={busy || !answered} onClick={() => setStep(current + 1)} trailingIcon={<ChevronRight size={14} aria-hidden />}>Next</Button>}
+        </>}
     </>
     const body = <QuestionPanel input={input} drafts={drafts} step={current}
         onDraft={(id, draft) => setDrafts(currentDrafts => ({ ...currentDrafts, [id]: draft }))} onPick={() => { if (!last) setStep(current + 1) }} busy={busy} error={error}
@@ -192,7 +201,7 @@ function QuestionRequest({ input, onResolve, sessionId: _sessionId, autoOpen = t
     return <section ref={panelRef} className="qr-panel" data-variant="float" data-open={expanded} aria-label="Answer questions" data-testid="user-input-card" onKeyDown={onKeyDown}>
         <header className="qr-header">
             {accepted ? <Check size={14} aria-hidden className="qr-header__done" /> : <MessageSquare size={14} aria-hidden />}
-            <h2>{accepted ? 'Answers submitted' : question?.header || 'Question'}</h2>
+            <h2>{accepted ? declining ? 'Request declined' : 'Answers submitted' : question?.header || 'Question'}</h2>
             {!accepted && svnPath}
             {!accepted && (expanded
                 ? <IconButton ref={triggerRef} size="sm" icon={<ChevronDown size={14} aria-hidden />} label="Collapse questions" tooltip="Hide until you are ready to answer" aria-expanded onClick={() => close()} disabled={!pending} />

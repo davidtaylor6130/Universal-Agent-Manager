@@ -1,3 +1,5 @@
+import { sessionById } from '../../utils/sessionIndex'
+import { useListedSessions } from '../../hooks/useListedSessions'
 import { AutomationStartQuestion } from '../chat/AutomationStartQuestion'
 import { LinkedPullRequests, WatchPullRequestDialog } from '../chat/LinkedPullRequests'
 import type { AcpPromptPresentationObserver } from '../../store/storeTypes'
@@ -31,6 +33,7 @@ import { assignChatToPane, readChatGridLayout } from '../../utils/chatGridStorag
 import { ClipboardEvent, DragEvent, FormEvent, KeyboardEvent, type ReactElement, type ReactNode, cloneElement, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
 import { useShallow } from 'zustand/react/shallow'
+import { shallow } from 'zustand/shallow'
 import type { ComputerUseActionResult, Session } from '../../types/session'
 import { useAppStore, type ChatAttachmentInput, type DictationPushMessage, type VcsChangedFile, type VcsCommitStatus, type UamAgentCycleShortcut, type UamAgentSummary } from '../../store/useAppStore'
 import type { Attachment, Message, MessageBranchWitness } from '../../types/message'
@@ -281,6 +284,18 @@ function contentIsExactlyTurnText(content: string, events: readonly AcpTurnEvent
  * loses nothing, and keeping it would show its saved view cards beside the timeline's copies (#746). */
 function rowMatchesTextFreeTurn(content: string, events: readonly AcpTurnEvent[]) {
   return events.length > 0 && !events.some((event) => event.type === 'assistant_text' && event.text.trim()) && !content.trim()
+}
+
+/** Streamed text is appended to the last row while the turn's own events show it, so that row growing changes nothing on
+ * screen. Once the turn ends or another row takes over, the row's latest text is read again. */
+function onlyHiddenTailGrew(previous: Message[], next: Message[], acp: AcpBinding | undefined, historyStartIndex: number) {
+  const last = next.length - 1
+  if (last < 0 || previous.length !== next.length || !acp?.processing || !acp.turnEvents?.length) return false
+  const recorded = (acp.turnAssistantMessageIndex ?? -1) - historyStartIndex
+  if (recorded !== last && (recorded !== last - 1 || next[recorded]?.role !== 'assistant')) return false
+  const [before, after] = [previous[last], next[last]]
+  return after.role === 'assistant' && Boolean(before.isStreaming && after.isStreaming && before.content.trim()) &&
+    shallow({ ...before, content: after.content }, after) && previous.every((message, index) => index === last || message === next[index])
 }
 
 function lastMessageIndexWithRole(messages: Message[], role: Message['role']) {
@@ -567,10 +582,16 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     attachments: finishedAttachments(composerAttachments),
   }
   const draftPersistTimerRef = useRef<number | undefined>(undefined)
+  // A chat can be deleted while its save still waits; its draft must stay deleted with it.
+  const saveComposerDraft = useCallback(() => {
+    if (!useAppStore.getState().sessions.some((candidate) => candidate.id === session.id)) return
+    // A copy that finished after the last render is in the chip store but not in the ref yet.
+    writeChatComposerDraft(session.id, { ...composerDraftRef.current, attachments: finishedAttachments(composerAttachmentsFor(session.id)) })
+  }, [session.id])
   useEffect(() => {
     const schedule = () => {
       window.clearTimeout(draftPersistTimerRef.current)
-      draftPersistTimerRef.current = window.setTimeout(() => writeChatComposerDraft(session.id, { ...composerDraftRef.current, attachments: finishedAttachments(composerAttachmentsFor(session.id)) }), 250)
+      draftPersistTimerRef.current = window.setTimeout(saveComposerDraft, 250)
     }
     // Only this pane's own typing saves text. Chips are shared with another pane showing the chat and save themselves.
     let text = draftStore.get().text
@@ -584,22 +605,22 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
       unsubscribe()
       window.clearTimeout(draftPersistTimerRef.current)
     }
-  }, [draftStore, session.id])
+  }, [draftStore, saveComposerDraft])
   useEffect(() => {
-	const flush = () => {
-	  if (useAppStore.getState().sessions.some((candidate) => candidate.id === session.id)) {
-		// A copy that finished after the last render is in the chip store but not in the ref yet.
-		writeChatComposerDraft(session.id, { ...composerDraftRef.current, attachments: finishedAttachments(composerAttachmentsFor(session.id)) })
-	  }
-	}
-    window.addEventListener('pagehide', flush)
+    window.addEventListener('pagehide', saveComposerDraft)
     return () => {
-      window.removeEventListener('pagehide', flush)
-      flush()
+      window.removeEventListener('pagehide', saveComposerDraft)
+      saveComposerDraft()
     }
-  }, [session.id])
+  }, [saveComposerDraft])
   const slashGroupButtonRefs = useRef<Record<string, HTMLSpanElement | null>>({})
-  const messages = useAppStore(useShallow((s) => s.messages[session.id] ?? []))
+  const shownMessages = useRef<Message[]>([])
+  const messages = useAppStore((s) => {
+    const previous = shownMessages.current
+    const next = s.messages[session.id] ?? []
+    if (shallow(previous, next) || onlyHiddenTailGrew(previous, next, s.acpBindingBySessionId[session.id], s.historyStartIndexBySessionId[session.id] ?? 0)) return previous
+    return shownMessages.current = next
+  })
   const acp = useAppStore((s) => s.acpBindingBySessionId[session.id])
   const historyStartIndex = useAppStore((s) => s.historyStartIndexBySessionId[session.id] ?? 0)
   const searchNavigation = useAppStore((s) => s.chatSearchNavigation?.chatId === session.id ? s.chatSearchNavigation : null)
@@ -613,7 +634,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const chatHistoryError = storedHistoryError || (historyPageMissing && (session.messageCount ?? 0) > 0 && !historyReadPending && searchNavigation?.phase !== 'loading'
     ? 'Saved chat history has not loaded. Retry to refresh it.' : '')
   const outgoingScopeKey = outgoingScope(session.id, session.createdAt)
-  const currentOutgoingBirth = useAppStore((state) => state.sessions.find((chat) => chat.id === session.id)?.createdAt.getTime())
+  const currentOutgoingBirth = useAppStore((state) => sessionById(state.sessions, session.id)?.createdAt.getTime())
   const readScopedAttempts = useCallback(() => readOutgoingAttempts(currentOutgoingBirth === session.createdAt.getTime() ? outgoingScopeKey : ''),
     [outgoingScopeKey, currentOutgoingBirth, session.createdAt])
   const outgoingAttempts = useSyncExternalStore(subscribeOutgoingAttempts, readScopedAttempts, readScopedAttempts)
@@ -1065,9 +1086,9 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const branchFromMessage = useAppStore((s) => s.branchFromMessage)
   const setActiveSession = useAppStore((s) => s.setActiveSession)
   const branchRootChatId = session.branchRootChatId || session.parentChatId || session.id
-  const branchSessions = useAppStore(useShallow((s) => s.sessions
+  const branchSessions = useListedSessions((sessions) => sessions
     .filter((candidate) => (candidate.branchRootChatId || candidate.parentChatId || candidate.id) === branchRootChatId)
-    .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())))
+    .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime()), [branchRootChatId])
   const retryFailedMessage = useAppStore((s) => s.retryFailedMessage)
   const setMemorySettings = useAppStore((s) => s.setMemorySettings)
   const cancelAcpTurn = useAppStore((s) => s.cancelAcpTurn)
@@ -1101,8 +1122,8 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   useEffect(() => { setRemoteMoveFolderId(''); setRemoteBrowseKey('') }, [remoteContextKey])
   const setSessionMemoryLevel = useAppStore((s) => s.setSessionMemoryLevel)
   const setSessionSmallModelMode = useAppStore((s) => s.setSessionSmallModelMode)
-  const configuredApprovalMode = useAppStore((s) => s.sessions.find((candidate) => candidate.id === session.id)?.approvalMode)
-  const configuredUamAgentId = useAppStore((s) => s.sessions.find((candidate) => candidate.id === session.id)?.uamAgentId)
+  const configuredApprovalMode = useAppStore((s) => sessionById(s.sessions, session.id)?.approvalMode)
+  const configuredUamAgentId = useAppStore((s) => sessionById(s.sessions, session.id)?.uamAgentId)
 
   useEffect(() => {
     void refreshUamAgents(session.id)
@@ -2048,7 +2069,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const [sideBusy, setSideBusy] = useState(false)
   // A main chat keeps at most one live side chat; reopening it is a local switch,
   // so it never re-copies the parent context through the backend.
-  const liveSideChatId = useAppStore((s) => session.temporaryParentChatId ? undefined : s.sessions.find((candidate) => candidate.temporaryParentChatId === session.id && !candidate.sideCleanupRequested)?.id)
+  const liveSideChatId = useListedSessions((sessions) => session.temporaryParentChatId ? undefined : sessions.find((candidate) => candidate.temporaryParentChatId === session.id && !candidate.sideCleanupRequested)?.id, [session.id, session.temporaryParentChatId])
   const showChatInPane = (id: string) => {
     if (useAppStore.getState().activeSessionId !== session.id) return
     assignChatToPane(id, readChatGridLayout().activeLeafId)
@@ -2070,7 +2091,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   }
   useSyncExternalStore(subscribeSubagentNavigation, subagentNavigationRevision)
   const subagentParent = useAppStore(state => subagentParentFor(session, state.sessions))
-  const startedBy = useAppStore(state => session.createdByChatId ? state.sessions.find(candidate => candidate.id === session.createdByChatId) : undefined)
+  const startedBy = useAppStore(state => session.createdByChatId ? sessionById(state.sessions, session.createdByChatId) : undefined)
   const showSideChatControls = Boolean(session.temporaryParentChatId || liveSideChatId)
   // Keeps the tab row mounted while the Editing tab plays its exit.
   const editTabMounted = usePresence(editingMessageIndex !== null).mounted
@@ -2261,7 +2282,9 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const currentErrorTitle = `${currentErrorSource} error`
   // Desktop only: the phone has no confirmation for an override that can leave a process running on the host.
   const remoteStopForceAvailable = Boolean(acp?.remoteStopForceAvailable)
-  const currentAcpError = acp?.promptActionError?.message || acp?.lastError || (remoteStopForceAvailable ? 'Remote stop could not be confirmed.' : '')
+  // The status line at the end of the transcript reports this wait; the refused turn's error would only repeat it.
+  const waitingForLimit = acp?.lifecycleState === 'waiting_quota'
+  const currentAcpError = acp?.promptActionError?.message || (waitingForLimit ? '' : acp?.lastError) || (remoteStopForceAvailable ? 'Remote stop could not be confirmed.' : '')
   const currentAcpErrorKey = acp?.promptActionError ? `${session.id}:prompt:${acp.promptActionError.id}` : currentAcpError ? `${session.id}:${currentAcpError}` : ''
   const stoppedStatusLabel = acp && !acp.running && !currentAcpError && acp.lastStopReason &&
     !messages.some((message) => message.stopReason === acp.lastStopReason)
@@ -2271,7 +2294,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const timeoutStop = acp?.timeoutStop && currentAcpError && !acp.promptActionError ? acp.timeoutStop : undefined
   // While the stop's cancel is still settling, the turn is not yet restartable.
   const timeoutStopShown = Boolean(timeoutStop) && !acp?.processing && currentAcpErrorKey !== dismissedAcpErrorKey
-  const liveDividerOpen = Boolean(acp?.compacting) || isWaitingOnSubagents(acp) || Boolean(stoppedStatusLabel) || timeoutStopShown
+  const liveDividerOpen = Boolean(acp?.compacting) || isWaitingOnSubagents(acp) || waitingForLimit || Boolean(stoppedStatusLabel) || timeoutStopShown
   useEffect(() => {
     // Live dividers sit at the end of the transcript; bring them into view as a new message would.
     if (liveDividerOpen && isNearBottomRef.current) bottomRef.current?.scrollIntoView?.({ block: 'end' })
@@ -2288,7 +2311,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const unsupportedProviderMessage = providerSupported
     ? ''
     : `${currentProviderName} is not available in this app. Switch this chat to ${providerMetadataForId(DEFAULT_PROVIDER_ID).name} to continue.`
-  const canDeleteUnsentReceipt = !acp?.processing && !(acp?.pendingDirectPrompts?.length) && !acp?.pendingPermission && !acp?.pendingUserInput && !cli?.processing && cli?.turnState !== 'busy' && ['ready', 'stopped', 'error'].includes(acp?.lifecycleState ?? 'stopped')
+  const canDeleteUnsentReceipt = !acp?.processing && !(acp?.pendingDirectPrompts?.length) && !acp?.pendingPermission && !acp?.pendingUserInput && !cli?.processing && cli?.turnState !== 'busy' && ['ready', 'stopped', 'error', 'waiting_quota'].includes(acp?.lifecycleState ?? 'stopped')
   const canManageUnsent = !acp?.processing && !(acp?.queuedPrompts?.length) && !(acp?.pendingDirectPrompts?.length) && !acp?.pendingPermission && !acp?.pendingUserInput && !cli?.processing && cli?.turnState !== 'busy'
   const canChangeProvider = canManageUnsent && !(acp?.unsentDirectPrompts?.length)
   const providerLockReason = providerSwitchLockReason(acp, cli)
@@ -4064,6 +4087,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
               )}
               <ChatStatusStrip open={historyRefreshShown && historyRefreshing} tone="info" scene={<RefreshingScene />} title="Refreshing history" />
               <ChatStatusStrip open={Boolean(acp?.compacting)} tone="info" scene={<CompactingScene />} title="Compacting context" />
+              {CLAUDE_ENABLED && <ChatStatusStrip open={waitingForLimit} tone="info" scene={<SleepingScene />} title="Waiting for Claude's five-hour limit to reset" continuesAt={acp?.limitResetsAt} />}
               <SubagentWaitStatus binding={acp} />
               <ChatStatusStrip open={Boolean(stoppedStatusLabel)} tone="warning" scene={<SleepingScene />} title={stoppedStatusLabel} timeMode="since" />
               {acp && timeoutStop && timeoutStopShown && (

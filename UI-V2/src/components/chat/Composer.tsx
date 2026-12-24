@@ -700,7 +700,7 @@ export function ComposerToolbar({
       </fieldset>
       <div className="flex shrink-0 items-center gap-2">
         {draftPending && <Tooltip label="You have unsent text in the composer"><span data-draft-indicator className="text-xs" style={{ color: 'var(--text-3)' }}>Draft</span></Tooltip>}
-        <ProviderAllowanceIndicator providerId={providerId} sourceProviderId={acp?.providerId} rateLimits={acp?.providerUsage?.rateLimits} running={Boolean(acp?.running)} />
+        <ProviderAllowanceIndicator providerId={providerId} executionHostId={executionHostId || 'local'} processing={running} sourceProviderId={acp?.providerId} rateLimits={acp?.providerUsage?.rateLimits} running={Boolean(acp?.running)} />
         <div ref={modelMenuRef} className="relative">
           <Tooltip label={selectorDisabled ? undefined : `Model · ${providerName} · ${currentModel.label} · ${runtimeStatusLabel}`}><Button
             ref={modelTriggerRef}

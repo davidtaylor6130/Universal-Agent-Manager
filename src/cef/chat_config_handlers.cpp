@@ -575,7 +575,7 @@ void UamQueryHandler::HandleOpenNativeSessionChat(CefRefPtr<CefBrowser> browser,
 						        {
 							        if (work->staged_new)
 							        {
-								        std::erase_if(m_app.chats, [&](const ChatSession& row) { return row.id == native_id && row.metadata_incarnation == work->metadata.incarnation; });
+								        m_app.chats.erase_if([&](const ChatSession& row) { return row.id == native_id && row.metadata_incarnation == work->metadata.incarnation; });
 								        work->staged_new = false;
 							        }
 							        restore_selection();
@@ -624,7 +624,7 @@ void UamQueryHandler::HandleOpenNativeSessionChat(CefRefPtr<CefBrowser> browser,
 						        std::swap(*current, *work->retired); // Old heavy graph retires on the same worker owner.
 						        work->staged_new = false;
 						        request->cache_filled = true;
-						        ChatDomainService().SortChatsByRecent(m_app.chats);
+						        ChatDomainService().SortChatsByRecent(m_app);
 						        if (select) ChatDomainService().SelectChatById(m_app, native_id); else restore_selection();
 						        work->outcome = AsyncSuccess({{"chatId", native_id}});
 						        const auto complete_ack = [this, browser, work, request, finish](AsyncCefResult& ack)
@@ -1131,7 +1131,7 @@ uam::query_handler_async::AsyncCefResult UamQueryHandler::FinishOpenNativeSessio
 		return AsyncFailure(500, FailureDetailOrFallback(m_app.status_line, "Failed to persist selected chat."));
 	}
 
-	ChatDomainService().SortChatsByRecent(m_app.chats);
+	ChatDomainService().SortChatsByRecent(m_app);
 	if (select_chat) ChatDomainService().SelectChatById(m_app, target_chat_id);
 	else desktop_selection.Restore();
 	if (publish) uam::PushStateUpdateIfChanged(browser, m_app);
@@ -2479,7 +2479,7 @@ void UamQueryHandler::HandleSetComputerUseSettings(CefRefPtr<CefBrowser> browser
 			if ((chat == nullptr || uam::computer_use::AvailableForChat(*chat)) && HasComputerUseOwnership(m_app, chat_id, chat != nullptr && chat->computer_use_enabled))
 				owned_ids.insert(chat_id);
 		}
-		for (ChatSession& chat : m_app.chats)
+		for (ChatSession& chat : m_app.chats.EditAll())
 		{
 			if (uam::computer_use::AvailableForChat(chat) && HasComputerUseOwnership(m_app, chat.id, chat.computer_use_enabled))
 				owned_ids.insert(chat.id);

@@ -1,6 +1,7 @@
 import { act, type ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { sanitizePendingPermission, sanitizePendingUserInput } from '../../store/cpp/sanitizers'
 import { SubAgentRunningPanel, MessageFrame, PermissionInlineCard, ToolCallModal, UserInputInlineCard } from './ToolCallViews'
 import type { AcpPendingPermission, AcpPendingUserInput } from '../../store/useAppStore'
 import { sanitizePendingUserInput } from '../../store/cpp/sanitizers'
@@ -759,4 +760,33 @@ describe('SVN Publish approval card', () => {
         expect(toggles()).toHaveLength(0)
         expect(allow().disabled).toBe(false)
     })
+})
+
+it('shows MCP tool arguments as rows, keeps nested ones raw, and offers no Cancel beside Deny', async () => {
+    const permission = sanitizePendingPermission({ requestId: 'mcp', title: 'MCP tool approval', kind: 'mcpToolCall', status: 'pending', content: 'Allow search?\n\nquery: blue door', summary: 'Allow search?',
+        arguments: [{ name: 'query', value: 'blue door', nested: false }, { name: 'filters', value: '{\n  "year": 2026\n}', nested: true }, { name: 'note', value: '', nested: false }],
+        options: [{ id: 'accept', name: 'Allow', kind: 'decision' }, { id: 'decline', name: 'Deny', kind: 'decision' }] })!
+    await render(<PermissionInlineCard permission={permission} onResolve={vi.fn()} />)
+    expect([...host.querySelectorAll('dt')].map(item => item.textContent)).toEqual(['query', 'filters', 'note'])
+    const values = [...host.querySelectorAll('dd')]
+    expect([values[0].textContent, values[2].textContent]).toEqual(['blue door', '(empty)'])
+    const raw = values[1].querySelector('button')!
+    expect(raw.getAttribute('aria-expanded')).toBe('false')
+    await act(async () => raw.click())
+    expect(raw.getAttribute('aria-expanded')).toBe('true')
+    expect(values[1].querySelector('pre')?.textContent).toBe('{\n  "year": 2026\n}')
+    expect(host.textContent).not.toContain('query: blue door')
+    expect([...host.querySelectorAll('button')].map(item => item.textContent)).toEqual(['Raw value', 'Allow', 'Deny'])
+    // Arguments that cannot all be shown as rows fall back to the full text.
+    expect(sanitizePendingPermission({ ...permission, arguments: [{ name: 'query' }] })?.arguments).toBeUndefined()
+})
+
+it.each(['composer', 'float'] as const)('declines a whole MCP form without answering it (%s)', async (variant) => {
+    const input = sanitizePendingUserInput({ requestId: 'form', itemId: '', status: 'pending', canDecline: true, questions: [{ id: 'mcp-field:region', header: 'docs', question: 'Region', options: [{ label: 'Europe', description: '' }] }] })!
+    const onResolve = vi.fn().mockResolvedValue(true)
+    await render(<UserInputInlineCard input={input} variant={variant} onResolve={onResolve} />)
+    await click('Decline')
+    expect(onResolve).toHaveBeenCalledExactlyOnceWith('form', { 'mcp:action': ['Decline'] })
+    await render(<UserInputInlineCard input={{ ...input, requestId: 'other', canDecline: undefined }} variant={variant} onResolve={onResolve} />)
+    expect(host.textContent).not.toContain('Decline')
 })

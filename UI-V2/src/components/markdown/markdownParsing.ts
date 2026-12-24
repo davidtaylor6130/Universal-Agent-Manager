@@ -4,6 +4,26 @@
 import { parseFileReference, type FileReference } from '../../utils/fileReferences'
 import { CLAUDE_ENABLED, CODEX_ENABLED } from '../../config/buildFeatures'
 
+const TEXT_PART_CHARS = 2000
+// A blank line ends every block except a list, which runs on through items and indented lines after it.
+const BLOCK_GAP = /\n[^\S\n]*\n(?!\s|[-*]\s|\d+[.)]\s)/g
+
+/** Cuts long text between blocks, at the same places however much follows, so a growing reply only changes its last part. */
+export function textParts(text: string): string[] {
+  const parts: string[] = []
+  let start = 0
+  while (start + TEXT_PART_CHARS < text.length) {
+    BLOCK_GAP.lastIndex = start + TEXT_PART_CHARS
+    const gap = BLOCK_GAP.exec(text)
+    if (!gap || BLOCK_GAP.lastIndex >= text.length) break
+    parts.push(text.slice(start, BLOCK_GAP.lastIndex))
+    start = BLOCK_GAP.lastIndex
+  }
+  parts.push(text.slice(start))
+  // V8 keeps the whole string a slice came from; a part that outlives this version of the reply must not hold it.
+  return parts.length === 1 ? parts : parts.map((part) => ` ${part}`.slice(1))
+}
+
 export function safeHref(url: string): string | undefined {
   return /^(https?:|mailto:)/i.test(url) ? url : undefined
 }

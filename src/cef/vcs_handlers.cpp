@@ -873,7 +873,7 @@ void UamQueryHandler::HandleCaptureChatReferenceContext(CefRefPtr<CefBrowser> /*
 	const std::string kind = payload.value("kind", "");
 	if ((kind != "branch" && kind != "worktree") || chat->imported_read_only || chat->created_at.empty())
 	{ cb->Failure(400, "Choose an editable chat and a branch or worktree reference."); return; }
-	if (m_workspaceDeletionPending || m_app.worktree_operation_chat_ids.contains(chat->id))
+	if (m_app.worktree_operation_chat_ids.contains(chat->id))
 	{ cb->Failure(409, "The workspace is changing; try again shortly."); return; }
 	if (kind == "worktree" && !uam::paths::HasGitWorktreeDirectory(*chat))
 	{ cb->Failure(400, "This chat has no configured Git worktree to reference."); return; }
@@ -920,7 +920,7 @@ void UamQueryHandler::HandleCaptureChatReferenceContext(CefRefPtr<CefBrowser> /*
 		    const ChatSession* current = ChatDomainService().FindChatById(m_app, captured.id);
 		    const ExecutionHost* current_host = current == nullptr ? nullptr : uam::execution_hosts::Find(m_app.settings.execution_hosts, current->execution_host_id);
 		    if (current == nullptr || current_host == nullptr || m_app.data_root != data_root ||
-		        m_workspaceDeletionPending || m_app.worktree_operation_chat_ids.contains(captured.id) ||
+		        m_app.worktree_operation_chat_ids.contains(captured.id) ||
 		        !uam::SameChatReferenceContext(*current, captured) ||
 		        !uam::execution_hosts::SameConnection(*current_host, expected_host) ||
 		        uam::paths::ResolveWorkspaceRootPath(m_app, *current) != workspace)
@@ -936,7 +936,7 @@ void UamQueryHandler::HandleGetWorkspaceFilePreview(CefRefPtr<CefBrowser> /*brow
 	if (chat == nullptr) return;
 	if (m_pendingFilePreviews >= 8)
 	{ cb->Failure(429, "File previews are busy; try again shortly."); return; }
-	if (m_workspaceDeletionPending || m_app.worktree_operation_chat_ids.contains(chat->id))
+	if (m_app.worktree_operation_chat_ids.contains(chat->id))
 	{ cb->Failure(409, "The workspace is changing; try again shortly."); return; }
 	const std::string path = payload["path"].get<std::string>();
 	const std::string workspace = FilePreviewWorkspace(m_app, *chat);
@@ -981,7 +981,7 @@ void UamQueryHandler::HandleGetWorkspaceFilePreview(CefRefPtr<CefBrowser> /*brow
 		    const ChatSession* current = ChatDomainService().FindChatById(m_app, chat_id);
 		    const ExecutionHost* current_host = uam::execution_hosts::Find(m_app.settings.execution_hosts, host_id);
 		    if (current == nullptr || current->created_at != chat_created_at || current->metadata_incarnation != chat_incarnation ||
-		        m_app.data_root != data_root || m_workspaceDeletionPending ||
+		        m_app.data_root != data_root ||
 		        m_app.worktree_operation_chat_ids.contains(chat_id) ||
 		        uam::strings::NonEmptyOrFallback(current->execution_host_id, "local") != host_id || FilePreviewWorkspace(m_app, *current) != workspace ||
 		        (host_id != "local" && (!current_host || !expected_host || !uam::execution_hosts::SameConnection(*current_host, *expected_host))))
@@ -1622,8 +1622,6 @@ void UamQueryHandler::HandleGetWorkspaceVcsContext(CefRefPtr<CefBrowser> /*brows
 	{ cb->Failure(400, "Choose an existing workspace folder."); return; }
 	if (!folder->execution_host_id.empty() && folder->execution_host_id != "local")
 	{ cb->Failure(400, "Local repository context requires a local workspace."); return; }
-	if (m_workspaceDeletionPending)
-	{ cb->Failure(409, "The workspace is changing; try again shortly."); return; }
 	std::shared_ptr<void> slot = uam::AcquireWorkspaceVcsContextSlot(m_pendingWorkspaceVcsContexts);
 	if (!slot) { cb->Failure(429, "Repository context is busy; try again shortly."); return; }
 	const std::string directory = folder->directory;
@@ -1647,7 +1645,7 @@ void UamQueryHandler::HandleGetWorkspaceVcsContext(CefRefPtr<CefBrowser> /*brows
 	    [this, folder_id, directory, host, root, git_enabled, svn_enabled](AsyncCefResult& result)
 	    {
 		    const ChatFolder* current = ChatDomainService().FindFolderById(m_app, folder_id);
-		    if (!current || m_app.data_root != root || m_workspaceDeletionPending ||
+		    if (!current || m_app.data_root != root ||
 		        current->directory != directory || current->execution_host_id != host ||
 		        m_app.settings.git_enabled != git_enabled || m_app.settings.svn_enabled != svn_enabled)
 			    result = AsyncFailure(409, "The workspace changed while its repository context was loading.");

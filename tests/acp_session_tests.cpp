@@ -10665,6 +10665,48 @@ UAM_TEST(CancellingPermissionWaitRemovesReviewerTask)
 	PlatformServicesFactory::Instance().process_service.CloseStdioProcessHandles(*raw_session);
 }
 
+UAM_TEST(StoppingAPermissionReviewDoesNotWaitForItsWorker)
+{
+	uam::AppState app;
+	std::atomic<bool> stop_seen = false;
+	std::atomic<bool> release = false;
+	for (const std::string request : {"7", "8"})
+	{
+		uam::AsyncPermissionReviewTask task;
+		task.chat_id = "chat-1";
+		task.request_id_json = request;
+		task.state = std::make_shared<AsyncProcessTaskState>();
+		task.worker = std::make_unique<std::jthread>([state = task.state, &stop_seen, &release](std::stop_token stop)
+		{
+			while (!stop.stop_requested()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			stop_seen = true;
+			// Like a reviewer process that takes a while to end after it was asked to. Bounded, so a waiting caller fails instead of hanging.
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+			while (!release && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			state->completed = true;
+		});
+		app.permission_review_tasks.push_back(std::move(task));
+	}
+	uam::acp_detail::StopPermissionReviewTasks(app, "chat-1", "7");
+	// The caller is back while the worker is still held, and only the stopped request left the active list.
+	UAM_ASSERT_EQ(app.retiring_permission_review_tasks.size(), std::size_t{1});
+	UAM_ASSERT(!app.retiring_permission_review_tasks.front().state->completed.load());
+	UAM_ASSERT_EQ(app.permission_review_tasks.size(), std::size_t{1});
+	UAM_ASSERT_EQ(app.permission_review_tasks.front().request_id_json, std::string("8"));
+	UAM_ASSERT(!uam::acp_detail::PollPermissionReviewTasks(app));
+	UAM_ASSERT_EQ(app.retiring_permission_review_tasks.size(), std::size_t{1});
+	release = true;
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+	while (!app.retiring_permission_review_tasks.empty() && std::chrono::steady_clock::now() < deadline)
+	{
+		(void)uam::acp_detail::PollPermissionReviewTasks(app);
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+	UAM_ASSERT(app.retiring_permission_review_tasks.empty() && stop_seen);
+	uam::acp_detail::StopPermissionReviewTasks(app);
+	UAM_ASSERT(app.permission_review_tasks.empty());
+}
+
 UAM_TEST(CopilotParallelPermissionRequestsRemainResolvableInOrder)
 {
 	TempDir temp("uam-copilot-parallel-permissions");

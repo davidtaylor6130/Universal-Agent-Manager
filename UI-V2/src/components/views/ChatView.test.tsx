@@ -748,6 +748,31 @@ describe('ChatView', () => {
     }
   })
 
+  it('says that a turn is waiting for the five-hour limit, and stops saying it once the turn resumes', () => {
+    const limitResetsAt = 1_800_000_000
+    const setLifecycle = (lifecycleState: string) => useAppStore.setState((state) => ({
+      messages: { 'chat-1': [] },
+      acpBindingBySessionId: { 'chat-1': acpBindingFromCppChat({ id: 'chat-1', title: '', folderId: '', acpSession: { running: true, processing: true, lifecycleState, limitResetsAt, lastError: 'You have hit your limit' } } as never, state.acpBindingBySessionId['chat-1']) },
+    }))
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    const strip = () => [...host.querySelectorAll('.chat-status-strip[data-state="open"]')].map((item) => item.textContent).join()
+    try {
+      setLifecycle('waiting_quota')
+      act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
+      const clock = new Date(limitResetsAt * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      expect(strip()).toContain(`Waiting for Claude's five-hour limit to resetcontinues at ${clock}`)
+      expect(host.textContent).not.toContain('You have hit your limit') // A wait is not reported as an error too.
+      act(() => setLifecycle('processing'))
+      expect(strip()).not.toContain('five-hour limit')
+      expect(host.textContent).toContain('You have hit your limit')
+    } finally {
+      act(() => root.unmount())
+      host.remove()
+    }
+  })
+
   it('retains the observed idle timeout status after native reconciliation', () => {
     useAppStore.setState((state) => ({
       messages: { 'chat-1': [] },
@@ -1707,6 +1732,9 @@ describe('ChatView', () => {
     act(() => textarea.dispatchEvent(new Event('input', { bubbles: true })))
 
     await act(async () => { await useAppStore.getState().deleteSession('chat-1') })
+    // Also not by the save that was still waiting for a pause in typing.
+    await act(async () => { await new Promise((resolve) => window.setTimeout(resolve, 300)) })
+    expect(readChatComposerDraft('chat-1')).toEqual({ text: '', attachments: [] })
     act(() => root.unmount())
 
     expect(readChatComposerDraft('chat-1')).toEqual({ text: '', attachments: [] })
@@ -13313,7 +13341,10 @@ describe('ChatView committed unsent editing', () => {
     removeComposerDrafts(['chat-1', 'chat-2']); writeChatComposerDraft('chat-1', draft)
     writeChatComposerDraft('chat-2', { text: 'Second pane draft', attachments: [] })
     window.cefQuery = ({ request, onSuccess }) => {
-      const parsed = JSON.parse(request); requests.push(parsed)
+      const parsed = JSON.parse(request)
+      // The composer's account allowance is read on its own and is not an editor request.
+      if (parsed.action === 'getProviderAllowances') return
+      requests.push(parsed)
       if (parsed.action === 'getChatMessages') onSuccess(JSON.stringify(page))
       else if (parsed.action === 'manageQueuedAcpPrompt') reply = data => onSuccess(JSON.stringify(data))
       else throw new Error(`Unexpected editor request: ${parsed.action}`)
