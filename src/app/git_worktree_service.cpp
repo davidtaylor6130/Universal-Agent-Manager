@@ -3919,7 +3919,7 @@ namespace uam
 			output = uam::strings::Trim(result.output);
 			return true;
 		};
-		std::string top, common, worktrees, unmerged, status, commits;
+		std::string top, common, worktrees, status, commits;
 		if (!query("rev-parse --show-toplevel", top) || !query("rev-parse --path-format=absolute --git-common-dir", common)) return false;
 		const std::filesystem::path canonical = std::filesystem::canonical(absolute, error);
 		if (error || std::filesystem::canonical(uam::paths::PathFromUtf8(top), error) != canonical || error ||
@@ -3931,13 +3931,16 @@ namespace uam
 			if (at == 0 || worktrees[at - 1] == '\0') ++checkouts;
 		if (checkouts != 1) return false;
 		// Branches and commits are kept: the checkout must still be at its single snapshot commit, and no ref
-		// (an agent branch with checkpoints, a stash) may hold commits beyond it.
-		if (!query("rev-list --count HEAD", commits) || commits != "1") return false;
-		if (!query("for-each-ref --no-merged=HEAD", unmerged)) return false;
+		// (an agent branch with checkpoints, a stash) may hold commits beyond it. An SVN chat's repository never checks
+		// anything out, so its HEAD has no commit; there a commit that is not in SVN yet keeps it.
+		const SvnGitMirrorRunner read_config = [&query](const SvnGitMirrorCommand& command, std::string& output)
+		{
+			return query(uam::shell::JoinEscapedArgs(command.args), output);
+		};
+		const bool svn_chat = !query("rev-list --count HEAD", commits) && !SvnGitMirrorOfChatRepository({data_root}, absolute, read_config).empty();
+		if (!svn_chat && commits != "1") return false;
 		// Where a chat started is recorded only to compare with, and its chat is gone.
-		std::istringstream unmerged_lines(unmerged);
-		for (std::string line; std::getline(unmerged_lines, line);)
-			if (line.find("\trefs/uam/chat-baselines/") == std::string::npos) return false;
+		if (!query("rev-list --count " + uam::shell::EscapeArg("--exclude=refs/uam/chat-baselines/*") + " --all --not " + (svn_chat ? "--remotes" : "HEAD"), commits) || commits != "0") return false;
 		// Changed files saved from one of its worktrees need this repository to be put back. A reference whose copy is gone, or
 		// was never finished because UAM stopped, holds nothing.
 		std::string saved_refs;
@@ -3948,7 +3951,8 @@ namespace uam
 		// Ignored files in the snapshot are copies of the source folder's own (dependencies, build output): agents work in the
 		// linked worktree, so only tracked changes and new untracked files count as unsaved work here.
 		if (!query("status --porcelain --untracked-files=normal", status) || !status.empty() || HasUnreadableFolder(absolute, stop_token)) return false;
-		if (!query("rev-parse HEAD", inspected.head_sha) || !IsGitObjectId(inspected.head_sha) || stop_token.stop_requested()) return false;
+		if (!svn_chat && (!query("rev-parse HEAD", inspected.head_sha) || !IsGitObjectId(inspected.head_sha))) return false;
+		if (stop_token.stop_requested()) return false;
 		inspected.directory = absolute;
 		inspected.administrative_directory = git;
 		candidate = std::move(inspected);

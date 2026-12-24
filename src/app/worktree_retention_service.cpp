@@ -152,7 +152,8 @@ namespace uam
 		// Archived agent transcripts are deliberately excluded from the sidebar catalogue.
 		for (const AgentRun& run : app.agent_runs)
 		{
-			if (run.transcript_chat_id.empty() || chat_ids.contains(run.transcript_chat_id)) continue;
+			// A deleted chat took its agents' transcripts along; any that is still stored is found on disk.
+			if (run.transcript_chat_id.empty() || chat_ids.contains(run.transcript_chat_id) || !chat_ids.contains(run.root_chat_id)) continue;
 			if (snapshot.agent_transcript_ids.size() >= 4096) return false;
 			snapshot.agent_transcript_ids.push_back(run.transcript_chat_id);
 		}

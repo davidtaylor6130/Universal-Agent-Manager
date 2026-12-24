@@ -1,6 +1,7 @@
 #include "test_harness.h"
 #include "app/vcs_commit_service.h"
 #include "app/worktree_retention_service.h"
+#include "app/svn_git_mirror_service.h"
 #include "app/worktree_launch_preparation_service.h"
 #include "common/config/settings_frontend_json.h"
 #include "common/utils/hash_utils.h"
@@ -189,6 +190,9 @@ UAM_TEST(WorktreeRetentionRemovesOrphanedPlainFolderSnapshotsOnlyWhenNothingIsLo
 	for (int attempt = 0; !short_key(orphan_id) || !short_key(uam::paths::NormalizedPortablePathString(temp.root / (orphan_id + "-folder"))); ++attempt)
 		orphan_id = "snapshot-orphan-" + std::to_string(attempt);
 	PlainFolderSnapshot orphan = CreatePlainFolderSnapshot(app, temp.root, orphan_id);
+	// Every chat's first launch records how it found its files, in the snapshot's own repository.
+	std::string error;
+	if (!uam::VcsCommitService().CaptureChatBaseline(app, orphan.chat, &error)) uam_test::Fail(error.c_str(), __FILE__, __LINE__);
 	PlainFolderSnapshot committed = CreatePlainFolderSnapshot(app, temp.root, "snapshot-committed");
 	PlainFolderSnapshot dirty = CreatePlainFolderSnapshot(app, temp.root, "snapshot-dirty");
 	// Agent work committed on the snapshot branch is kept with its repository, like any branch.
@@ -245,6 +249,70 @@ UAM_TEST(WorktreeRetentionRemovesOrphanedPlainFolderSnapshotsOnlyWhenNothingIsLo
 	UAM_ASSERT(!fs::exists(patches / "old-chat-1.patch"));
 	UAM_ASSERT(fs::exists(patches / "new-chat-2.patch"));
 	UAM_ASSERT(fs::exists(patches / "notes.txt"));
+}
+
+UAM_TEST(WorktreeRetentionRemovesADeletedSvnChatsRepositoryOnceNothingIsLeftToPublish)
+{
+	if (!GitAvailableForTests() || !RealSvnAvailable()) return;
+	TempDir temp("uam-retention-svn-through-git");
+	const fs::path root = fs::canonical(temp.root), checkout = root / "checkout";
+	UAM_ASSERT(RunTestCommand("svnadmin create " + ShellQuoteForTest((root / "repository").string())));
+	UAM_ASSERT(RunTestCommand("svn checkout --non-interactive -q " + ShellQuoteForTest(SvnFileUrlForTest(root / "repository")) + " " + ShellQuoteForTest(checkout.string())));
+	UAM_ASSERT(uam::io::WriteTextFile(checkout / "source.txt", "from svn\n"));
+	UAM_ASSERT(RunTestCommand("svn add --non-interactive -q -- " + ShellQuoteForTest((checkout / "source.txt").string())));
+	UAM_ASSERT(RunTestCommand("svn commit --non-interactive -q -m source -- " + ShellQuoteForTest(checkout.string())));
+	UAM_ASSERT(RunTestCommand("svn update --non-interactive -q -- " + ShellQuoteForTest(checkout.string())));
+	uam::AppState app;
+	app.data_root = root / "data";
+	app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+	app.settings.svn_git_mirror_workspaces = {checkout.string()};
+	const uam::SvnGitMirrorRunner run = uam::CreateSvnGitMirrorRunner();
+	std::map<std::string, fs::path> worktrees, repositories;
+	std::string error, branch;
+	for (const std::string id : {"svn-published", "svn-unpublished"})
+	{
+		ChatSession chat;
+		chat.id = id;
+		chat.workspace_directory = checkout.string();
+		const uam::GitWorktreeOperationResult created = uam::GitWorktreeService().CreateForChat(app, chat);
+		if (!created.ok) uam_test::Fail(created.message.c_str(), __FILE__, __LINE__);
+		if (!uam::VcsCommitService().CaptureChatBaseline(app, chat, &error)) uam_test::Fail(error.c_str(), __FILE__, __LINE__);
+		worktrees[id] = uam::paths::PathFromUtf8(chat.workspace_worktree_directory);
+		repositories[id] = uam::SvnGitMirrorChatRepositoryOf(worktrees[id], run);
+		UAM_ASSERT(!uam::SvnGitMirrorOfChatRepository({app.data_root}, repositories[id], run).empty());
+		branch = chat.workspace_branch_name;
+		UAM_ASSERT(!ChatRepository::DeleteChatStorageFiles(app.data_root, id).Failed());
+	}
+	const fs::path worktree = worktrees["svn-unpublished"], repository = repositories["svn-unpublished"];
+	UAM_ASSERT(uam::io::WriteTextFile(worktree / "agent.txt", "not in SVN yet\n"));
+	UAM_ASSERT(RunGitForTest(worktree, "add agent.txt"));
+	UAM_ASSERT(RunGitForTest(worktree, "-c user.name=UAM -c user.email=uam@example.test commit -q -m work"));
+	const auto scan = [&]
+	{
+		AgeTree(app.data_root);
+		uam::WorktreeRetentionService service;
+		std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+		RunRetentionPasses(service, app, now);
+		service.Stop();
+	};
+	// The worktree goes first; that touches its repository, which then ages again before it can go.
+	scan();
+	UAM_ASSERT(!fs::exists(worktrees["svn-published"]));
+	scan();
+	UAM_ASSERT(!fs::exists(repositories["svn-published"]));
+
+	// A commit that is not in SVN is asked about, and outlives its folder.
+	UAM_ASSERT(fs::exists(worktree / "agent.txt"));
+	UAM_ASSERT_EQ(app.worktree_cleanup_questions.size(), std::size_t{1});
+	const uam::WorktreeCleanupQuestion question = app.worktree_cleanup_questions.front();
+	UAM_ASSERT_EQ(question.commits, std::size_t{1});
+	const auto task = uam::WorktreeRetentionService::Begin(app, uam::WorktreeCleanupAnswer::Remove, question.id, question.state, error);
+	if (!task || !uam::WorktreeRetentionService::Run(*task, error)) uam_test::Fail(error.c_str(), __FILE__, __LINE__);
+	if (!task->tombstone.empty()) UAM_ASSERT(uam::FinishWorktreeTombstone(task->tombstone));
+	uam::WorktreeRetentionService::Finish(app, *task, true);
+	scan();
+	UAM_ASSERT(!fs::exists(worktree));
+	UAM_ASSERT(RunGitForTest(repository, "cat-file -e " + ShellQuoteForTest(branch + ":agent.txt")));
 }
 
 #if !defined(_WIN32)
@@ -988,6 +1056,39 @@ UAM_TEST(WorktreeCleanupAnswerAfterAChatWasDeletedNeedsNoScanInBetween)
 	if (!fixture.Answer(uam::WorktreeCleanupAnswer::Remove, worktree, error)) uam_test::Fail(error.c_str(), __FILE__, __LINE__);
 	UAM_ASSERT(!fs::exists(worktree));
 	UAM_ASSERT(RunGitForTest(fixture.repo, "rev-parse --verify " + ShellQuoteForTest(fixture.branches["own"])));
+}
+
+UAM_TEST(WorktreeCleanupIsNotHeldUpByTheFinishedAgentsOfADeletedChat)
+{
+	if (!GitAvailableForTests()) return;
+	CleanupFixture fixture("uam-cleanup-finished-agents");
+	uam::AppState& app = fixture.app;
+	const fs::path clean = fixture.AddWorktree("clean", true), changed = fixture.AddWorktree("changed", true), orphan = fixture.AddWorktree("orphan", false);
+	UAM_ASSERT(uam::io::WriteTextFile(changed / "notes.txt", "unsaved\n"));
+	for (const auto& [root, worktree] : {std::pair<std::string, fs::path>("clean", clean), std::pair<std::string, fs::path>("changed", changed)})
+	{
+		ChatSession agent;
+		agent.id = root + "-agent";
+		agent.agent_run_id = agent.id + "-run";
+		agent.workspace_directory = worktree.string();
+		UAM_ASSERT(ChatRepository::SaveChat(app.data_root, agent));
+		ChatHistorySyncService().RetainHiddenAgentChatOwnership(app, agent);
+		AgentRun run;
+		run.id = agent.agent_run_id;
+		run.root_chat_id = root;
+		run.transcript_chat_id = agent.id;
+		run.status = "completed";
+		app.agent_runs.push_back(run);
+	}
+	for (const char* root : {"clean", "changed"}) UAM_ASSERT(RemoveChatById(app, root));
+	UAM_ASSERT(!fs::exists(AppPaths::UamChatFilePath(app.data_root, "clean-agent")) && !fs::exists(AppPaths::UamChatFilePath(app.data_root, "changed-agent")));
+	// The runs' own records outlive the chat and stop nothing.
+	UAM_ASSERT_EQ(app.agent_runs.size(), std::size_t{2});
+	fixture.Age();
+	fixture.Scan();
+	UAM_ASSERT(!fs::exists(clean) && !fs::exists(orphan) && fs::exists(changed / "notes.txt"));
+	UAM_ASSERT_EQ(app.worktree_cleanup_questions.size(), std::size_t{1});
+	UAM_ASSERT(fixture.QuestionFor(changed) != nullptr && fixture.QuestionFor(changed)->chat_id.empty());
 }
 
 UAM_TEST(WorktreeCleanupKeepsAWorktreeUsedWhileItIsSavedOrChecked)
