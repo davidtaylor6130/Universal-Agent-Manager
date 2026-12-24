@@ -255,9 +255,17 @@ namespace uam
 			}
 			// The runner accepts at most this much in one write.
 			constexpr std::size_t kInputChunkBytes = 256 * 1024;
-			for (; following && !standard_input.empty(); standard_input.remove_prefix(std::min(standard_input.size(), kInputChunkBytes)))
-				following = follow([&] { return m_client->WriteProcess(session_id, standard_input.substr(0, kInputChunkBytes), &request_error); });
-			following = following && follow([&] { return m_client->CloseProcessInput(session_id, &request_error); });
+			// A command that ended before it read its input refuses the rest, and its output says why. The input then stays open,
+			// so that a command that is still reading cannot take a cut-off message or file list as the whole.
+			std::string input_refused;
+			for (; following && input_refused.empty() && !standard_input.empty(); standard_input.remove_prefix(std::min(standard_input.size(), kInputChunkBytes)))
+				if (!follow([&] { return m_client->WriteProcess(session_id, standard_input.substr(0, kInputChunkBytes), &request_error); }))
+				{
+					following = m_client->IsConnected();
+					input_refused = uam::strings::NonEmptyOrFallback(request_error, std::string(kRemoteVcsResultUnknown));
+				}
+			const auto refusal_ends = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+			if (following && input_refused.empty()) following = follow([&] { return m_client->CloseProcessInput(session_id, &request_error); });
 			// Output is asked for from the last byte received, so a repeated request neither loses nor repeats any.
 			uam::remote::ProcessPollResult polled;
 			std::string stopped_because;
@@ -281,6 +289,7 @@ namespace uam
 					(void)m_client->RemoveProcess(session_id);
 					return result;
 				}
+				if (!input_refused.empty() && std::chrono::steady_clock::now() >= refusal_ends) { request_error = input_refused; following = false; break; }
 				// A dropped connection is picked up by the next poll, which reports what it has already received.
 				if (!m_client->AcknowledgeProcessOutput(session_id, polled, &request_error) && m_client->IsConnected()) following = false;
 				if (!following) break;

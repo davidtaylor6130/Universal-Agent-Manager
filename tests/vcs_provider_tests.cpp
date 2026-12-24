@@ -1054,6 +1054,44 @@ UAM_TEST(RemoteGitCommitWhoseAnswerIsLostKeepsTheNewStagingArea)
 	UAM_ASSERT_EQ(GitText(repository, {"log", "-3", "--format=%s"}), std::string("ours\ntheirs\nanswer lost\n"));
 }
 
+UAM_TEST(RemoteGitCommitShowsGitsOwnErrorWhenGitEndsBeforeItsInputArrives)
+{
+	if (!GitAvailableForTests()) return;
+	ScopedEnvVar global_config("GIT_CONFIG_GLOBAL", "/dev/null"), system_config("GIT_CONFIG_NOSYSTEM", "1"); // No name or email from this computer.
+	TempDir tools("uam-vcs-early-end");
+	RemoteVcsHost host(tools.root);
+	// Holds back what is sent to the host: every request by the first argument, one that carries input by the second as well.
+	UAM_ASSERT(uam::io::WriteTextFile(host.temp.root / "slow.py", R"PY(import os, subprocess, sys, time
+runner = subprocess.Popen([os.environ["UAM_TEST_RUNNER"], "bridge", "--socket", os.environ["UAM_TEST_SOCKET"]], stdin=subprocess.PIPE)
+while sent := os.read(0, 65536):
+    time.sleep(float(sys.argv[1]) + (float(sys.argv[2]) if b'"process.write"' in sent else 0))
+    runner.stdin.write(sent)
+    runner.stdin.flush()
+runner.stdin.close()
+sys.exit(runner.wait())
+)PY"));
+	const fs::path repository = MakeChangedRepository(host, "repository");
+	for (const char* setting : {"--unset user.name", "--unset user.email", "user.useConfigOnly true"}) UAM_ASSERT(RunGitForTest(repository, std::string("config ") + setting));
+	host.chat.workspace_directory = repository.string();
+	for (const char* delays : {"0 0", "0.01 0", "0.03 0", "0 0.5"})
+	{
+		UAM_ASSERT(uam::io::WriteTextFile(host.fake_ssh, "#!/bin/sh\nexec python3 -I " + ShellQuoteForTest((host.temp.root / "slow.py").string()) + " " + delays + "\n"));
+		fs::permissions(host.fake_ssh, fs::perms::owner_all);
+		const auto fails_with = [&](const std::string& reason)
+		{
+			const uam::VcsCommitResult result = uam::VcsCommitService().Commit(host.app, host.chat, uam::VcsType::Git, "refused", {"tracked.txt"});
+			UAM_ASSERT(!result.ok);
+			if (result.error.find(reason) == std::string::npos || result.error.find("has exited") != std::string::npos) throw TestFailure(std::string(delays) + ": " + result.error);
+			UAM_ASSERT_EQ(GitText(repository, {"status", "--porcelain"}), std::string(" M tracked.txt\n"));
+		};
+		fs::remove(tools.root / "git");
+		fails_with("auto-detection is disabled");
+		// A Git too old for this option refuses it before it reads the file list.
+		WriteGitWrapper(tools.root, "*\" --pathspec-from-file=- \"*) echo 'error: unknown option pathspec-from-file' >&2; exit 129;;");
+		fails_with("unknown option pathspec-from-file");
+	}
+}
+
 UAM_TEST(RemoteStatusCountsManyNewFilesInAFewCommands)
 {
 	if (!GitAvailableForTests()) return;

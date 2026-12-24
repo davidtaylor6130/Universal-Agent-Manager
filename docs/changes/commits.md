@@ -29,6 +29,8 @@ The changed-file list costs a handful of commands on the host however many files
 
 A brief drop of the connection does not end a command that is running: the panel reconnects for up to a minute and carries on with the same command and its output, whether that is a status read, a commit or an SVN update. A command is stopped only when it is cancelled, runs out of time or prints too much. When the connection stays away, the error says that the result is unknown and to check the workspace.
 
+When Git or SVN refuses a command on the host, the panel shows its own message, as on this computer, also when the command ended before the commit message or file list reached it.
+
 A Git commit whose answer was lost is checked on the host before anything is put back. If the commit was created it is reported as created. Its staging is not taken back once a new commit on the branch changed a selected file, because that would stage the reverse of that commit; then, or when Git cannot say, the staging area is left alone and the error asks for the history to be checked. Commits on this computer follow the same rule.
 
 ## History and update
